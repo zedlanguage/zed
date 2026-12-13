@@ -1,0 +1,79 @@
+//! Struct, type-alias, interface, and public-value compatibility comparison rules.
+//!
+//! Mirrors: crates/zed-driver/src/gardel/compat_diff_decls.rs 1-to-1 (`PortCaps = []`).
+
+import driver.gardel.compat_diff_types.{CompatChange, CompatClass};
+
+/// Classifies a `@foreign` struct ABI layout delta from `(old_sz, old_al)` to `(new_sz, new_al)`.
+///
+/// ## Params
+/// - [unit]: Relative unit label.
+/// - [name]: Struct name.
+/// - [old_sz]: Previous byte size.
+/// - [old_al]: Previous byte alignment.
+/// - [new_sz]: Revised byte size.
+/// - [new_al]: Revised byte alignment.
+///
+/// ## Returns
+/// Classified [CompatChange] (`#breaking` on layout drift).
+classify_foreign_struct_delta(
+  unit: Utf8String,
+  name: Utf8String,
+  old_sz: int,
+  old_al: int,
+  new_sz: int,
+  new_al: int,
+) -> CompatChange = if old_sz != new_sz || old_al != new_al {
+  CompatChange(
+    unit:,
+    name:,
+    kind: "struct",
+    class: #breaking,
+    reason: "abi-layout-drift",
+    detail: "foreign struct ABI layout drifted",
+  )
+} else {
+  CompatChange(
+    unit:,
+    name:,
+    kind: "struct",
+    class: #compatible,
+    reason: "abi-layout-preserved",
+    detail: "foreign struct ABI layout unchanged",
+  )
+};
+
+/// Classifies adding a new field [field_name] to a non-foreign struct [struct_name].
+///
+/// ## Params
+/// - [unit]: Relative unit label.
+/// - [struct_name]: Struct identifier.
+/// - [field_name]: Added field identifier.
+/// - [has_default]: `true` when the new field has a default value.
+///
+/// ## Returns
+/// `#compatible` when [has_default] is `true`, else `#breaking`.
+classify_struct_field_add(
+  unit: Utf8String,
+  struct_name: Utf8String,
+  field_name: Utf8String,
+  has_default: bool,
+) -> CompatChange = if has_default {
+  CompatChange(
+    unit:,
+    name: struct_name ++ "." ++ field_name,
+    kind: "struct",
+    class: #compatible,
+    reason: "struct-optional-field-added",
+    detail: "optional struct field added",
+  )
+} else {
+  CompatChange(
+    unit:,
+    name: struct_name ++ "." ++ field_name,
+    kind: "struct",
+    class: #breaking,
+    reason: "struct-required-field-added",
+    detail: "required struct field added",
+  )
+};

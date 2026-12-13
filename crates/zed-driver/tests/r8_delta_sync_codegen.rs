@@ -426,6 +426,7 @@ fn expected_ffi_and_gpu_oracle() -> Result<String, Box<dyn Error>> {
         signal_atom: 12,
         exit_atom: 13,
         none_atom: 14,
+        ret_refinement: None,
     };
     let ffi_hex = hex_bytes(&encode_ffi_desc(&imp)?);
 

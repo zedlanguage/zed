@@ -1,17 +1,21 @@
 //! Execute selected rows and properties, sharing native code across cache misses.
 #![forbid(unsafe_code)]
 use super::{
-    CacheOptions, PropertyOptions, TestArgs, harness, property,
+    CacheOptions, GardelTestOptions, PropertyOptions, TestArgs, harness,
+    mutate_sites::collect_mutation_sites,
+    property,
     verdict::{Cache, MutantSummary, MutantVerdict, UnitKeys, mutant_verdict_key},
 };
 use crate::repl::native;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use zed_codegen::JitModule;
-use zed_driver::{CompiledUnit, SyntaxMode, TestCaseOutcome, TestSuiteReport, format_word_surface};
+use zed_driver::{
+    CompiledUnit, SyntaxMode, TestCaseOutcome, TestSuiteReport, check_black_box_unit,
+    format_word_surface, render_black_box_report,
+};
 use zed_hash::{Digest, FastHashMap};
 use zed_intern::SymId;
 use zed_rt::{OwnedWord, RtContext};
-use zed_syntax::ast::{BinOp, Expr, ExprId};
 
 fn is_selected(args: &TestArgs, name: &str) -> bool {
     args.only.as_ref().is_none_or(|v| name.contains(v))
@@ -22,57 +26,47 @@ pub(super) fn run(
     args: &TestArgs,
     opts: &CacheOptions,
     prop: &PropertyOptions,
+    gardel: GardelTestOptions,
 ) -> Result<(TestSuiteReport, usize, Option<MutantSummary>)> {
     let mode = crate::syntax_mode_flag(args.dot_assign);
     let suite = harness::open(&args.file, mode, false)?;
+    if gardel.black_box {
+        let bb = check_black_box_unit(&suite.unit, suite.source_len);
+        if !bb.passed {
+            bail!("{}", render_black_box_report(&bb, args.json));
+        }
+    }
     let keys = UnitKeys::new(&suite.unit, mode, args.stack_limit)?;
     let cache = opts.open(&args.file);
-    let mut hits = 0;
-    let mut cases = Vec::new();
-    let mut jit = None;
+    let (mut hits, mut cases, mut jit) = (0, Vec::new(), None);
     for row in &suite.rows {
-        if !is_selected(args, &row.label) {
-            continue;
-        }
-        let names = row.names;
-        let key = keys.key("row", &names, &[]);
-        let result = cached(
-            &cache,
-            key,
-            &row.label,
-            &mut hits,
-            &mut jit,
-            &suite.unit,
-            |jit| compare(jit, &suite.unit, names, &row.label, args.stack_limit),
-        )?;
-        cases.push(result);
-    }
-    for &(name, def, _) in &suite
-        .unit
-        .elaborated()
-        .context("missing test unit")?
-        .kernel
-        .functions
-    {
-        let label = suite.unit.interner.resolve_or_empty(name);
-        if label.starts_with("prop_") && is_selected(args, label) {
-            let key = keys.key("property", &[name], &[prop.seed, prop.trials as u64]);
+        if is_selected(args, &row.label) {
+            let names = row.names;
+            let key = keys.key("row", &names, &[]);
             cases.push(cached(
                 &cache,
                 key,
-                label,
+                &row.label,
                 &mut hits,
                 &mut jit,
                 &suite.unit,
-                |jit| property::run(&suite.unit, jit, name, def, prop, args.stack_limit),
+                |j| compare(j, &suite.unit, names, &row.label, args.stack_limit),
             )?);
         }
     }
+    run_suite_props(
+        &suite, &keys, &cache, args, prop, &mut hits, &mut jit, &mut cases,
+    )?;
     let passed = cases.iter().filter(|c| c.passed).count();
     let failed = cases.len() - passed;
     let mutations = if args.mutate && failed == 0 {
         Some(run_cached_mutations_with_suite(
-            &suite, &keys, &cache, args, prop,
+            &suite,
+            &keys,
+            &cache,
+            args,
+            prop,
+            gardel.max_mutants,
         )?)
     } else {
         None
@@ -88,57 +82,33 @@ pub(super) fn run(
     ))
 }
 
-#[derive(Clone, Debug)]
-struct MutationSite {
-    rule: &'static str,
-    start: usize,
-    end: usize,
-    replacement: &'static str,
-}
-
-const fn mutation_pair(op: BinOp) -> Option<(&'static str, &'static str, &'static str)> {
-    match op {
-        BinOp::Lt => Some(("H1", "<", "<=")),
-        BinOp::Le => Some(("H1", "<=", "<")),
-        BinOp::Gt => Some(("H1", ">", ">=")),
-        BinOp::Ge => Some(("H1", ">=", ">")),
-        BinOp::Eq => Some(("H1", "==", "!=")),
-        BinOp::Ne => Some(("H1", "!=", "==")),
-        BinOp::And => Some(("H7", "&&", "||")),
-        BinOp::Or => Some(("H7", "||", "&&")),
-        BinOp::Add => Some(("H10", "+", "-")),
-        BinOp::Sub => Some(("H10", "-", "+")),
-        _ => None,
-    }
-}
-
-fn collect_mutation_sites(source: &str, mode: SyntaxMode) -> Vec<MutationSite> {
-    let mut interner = zed_intern::Interner::new();
-    let parsed =
-        zed_syntax::parse_module_with_mode(zed_span::FileId(0), source, &mut interner, mode);
-    let mut sites = Vec::new();
-    for raw in 0..parsed.arena.expr_count() {
-        if let Some(Expr::Binary { op, lhs, rhs }) = parsed.arena.expr(ExprId(raw as u32))
-            && let Some((rule, tok, repl)) = mutation_pair(*op)
-        {
-            let lo = parsed.arena.expr_span(*lhs).map_or(0, |s| s.end.as_usize());
-            let hi = parsed
-                .arena
-                .expr_span(*rhs)
-                .map_or(0, |s| s.start.as_usize());
-            if let Some(rel) = source.get(lo..hi).and_then(|s| s.find(tok)) {
-                sites.push(MutationSite {
-                    rule,
-                    start: lo + rel,
-                    end: lo + rel + tok.len(),
-                    replacement: repl,
-                });
-            }
+#[expect(clippy::too_many_arguments, reason = "internal test-runner pass state")]
+fn run_suite_props(
+    suite: &harness::Suite,
+    keys: &UnitKeys,
+    cache: &Cache,
+    args: &TestArgs,
+    prop: &PropertyOptions,
+    hits: &mut usize,
+    jit: &mut Option<JitModule>,
+    cases: &mut Vec<TestCaseOutcome>,
+) -> Result<()> {
+    for &(name, def, _) in &suite
+        .unit
+        .elaborated()
+        .context("missing test unit")?
+        .kernel
+        .functions
+    {
+        let label = suite.unit.interner.resolve_or_empty(name);
+        if label.starts_with("prop_") && is_selected(args, label) {
+            let key = keys.key("property", &[name], &[prop.seed, prop.trials as u64]);
+            cases.push(cached(cache, key, label, hits, jit, &suite.unit, |j| {
+                property::run(&suite.unit, j, name, def, prop, args.stack_limit)
+            })?);
         }
     }
-    sites.sort_by_key(|s| (s.start, s.end));
-    sites.dedup_by_key(|s| (s.start, s.end));
-    sites
+    Ok(())
 }
 
 fn selected_suite_syms(suite: &harness::Suite, args: &TestArgs) -> Vec<SymId> {
@@ -171,7 +141,7 @@ pub(super) fn run_cached_mutations(
     let suite = harness::open(&args.file, mode, false)?;
     let keys = UnitKeys::new(&suite.unit, mode, args.stack_limit)?;
     let cache = opts.open(&args.file);
-    run_cached_mutations_with_suite(&suite, &keys, &cache, args, prop)
+    run_cached_mutations_with_suite(&suite, &keys, &cache, args, prop, None)
 }
 
 fn checked_mutant_hash(
@@ -203,6 +173,7 @@ fn run_cached_mutations_with_suite(
     cache: &Cache,
     args: &TestArgs,
     prop: &PropertyOptions,
+    max_mutants: Option<usize>,
 ) -> Result<MutantSummary> {
     let mode = crate::syntax_mode_flag(args.dot_assign);
     let syms = selected_suite_syms(suite, args);
@@ -213,20 +184,30 @@ fn run_cached_mutations_with_suite(
         .get(suite.unit.file_id)
         .and_then(|f| f.text().get(..suite.source_len))
         .unwrap_or("");
-    let sites = collect_mutation_sites(source, mode);
+    let mut sites = collect_mutation_sites(source, mode);
+    let discovered_total = sites.len();
+    let truncated = max_mutants.is_some_and(|cap| sites.len() > cap);
+    if let Some(cap) = max_mutants {
+        sites.truncate(cap);
+    }
     let label = args.file.display().to_string();
     let mut summary = MutantSummary {
         total: sites.len(),
+        discovered_total,
+        truncated,
         ..MutantSummary::default()
     };
     let mut mem_cache: FastHashMap<Digest, MutantVerdict> = FastHashMap::default();
     for site in &sites {
-        let mut mutated = String::with_capacity(source.len() + 4);
+        let mut mutated = String::with_capacity(source.len() + site.replacement.len() + 4);
         mutated.push_str(&source[..site.start]);
-        mutated.push_str(site.replacement);
+        mutated.push_str(&site.replacement);
         mutated.push_str(&source[site.end..]);
         let Some((m_base, m_hash)) = checked_mutant_hash(&label, &mutated, mode) else {
-            summary.record(MutantVerdict::Skipped);
+            summary.record(MutantVerdict::CompileRejected);
+            summary
+                .compile_rejected_sites
+                .push((site.rule, site.start, site.replacement.clone()));
             continue;
         };
         let key = suite_hash.map(|sh| {
@@ -238,7 +219,7 @@ fn run_cached_mutations_with_suite(
             if verdict == MutantVerdict::Survived {
                 summary
                     .surviving_sites
-                    .push((site.rule, site.start, site.replacement));
+                    .push((site.rule, site.start, site.replacement.clone()));
             }
             continue;
         }
@@ -250,7 +231,7 @@ fn run_cached_mutations_with_suite(
         if verdict == MutantVerdict::Survived {
             summary
                 .surviving_sites
-                .push((site.rule, site.start, site.replacement));
+                .push((site.rule, site.start, site.replacement.clone()));
         }
     }
     Ok(summary)

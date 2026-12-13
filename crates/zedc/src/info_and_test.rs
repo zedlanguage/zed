@@ -7,12 +7,24 @@ pub(crate) mod hardening;
 mod hardening_faults;
 mod hardening_render;
 pub(crate) mod harness;
+mod mutate_sites;
 mod property;
 mod runner;
 pub(crate) mod verdict;
 pub(crate) use hardening::HardeningOptions;
 pub(crate) use property::PropertyOptions;
 pub(crate) use verdict::CacheOptions;
+
+/// Extra Gardel Tier-A testing options (`--max-mutants`, `--black-box`) augmented onto `zedc test`.
+#[derive(Default, Debug, Clone, Copy, Args)]
+pub(crate) struct GardelTestOptions {
+    /// Deterministic upper cap on evaluated mutants during `--mutate` (`O(M * T)`).
+    #[arg(long)]
+    pub(crate) max_mutants: Option<usize>,
+    /// Restrict all test blocks to public/exported declarations (reject `local` private access).
+    #[arg(long)]
+    pub(crate) black_box: bool,
+}
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -149,11 +161,12 @@ pub(crate) fn test_with_all_options(
     properties: PropertyOptions,
     bench: TestBenchOptions,
     hardening: HardeningOptions,
+    gardel: GardelTestOptions,
 ) -> Result<String> {
     if hardening.any_enabled() {
         return hardening::run_hardening_probes(&args, hardening);
     }
-    test_with_bench_options(args, cache, properties, bench)
+    test_with_gardel_options(args, cache, properties, bench, gardel)
 }
 
 pub(crate) fn test_with_bench_options(
@@ -162,11 +175,21 @@ pub(crate) fn test_with_bench_options(
     properties: PropertyOptions,
     bench: TestBenchOptions,
 ) -> Result<String> {
+    test_with_gardel_options(args, cache, properties, bench, GardelTestOptions::default())
+}
+
+pub(crate) fn test_with_gardel_options(
+    args: TestArgs,
+    cache: CacheOptions,
+    properties: PropertyOptions,
+    bench: TestBenchOptions,
+    gardel: GardelTestOptions,
+) -> Result<String> {
     if args.replay_only {
         let proof_path = default_proof_path(&args.file);
         return verify_proof_artifact(&args.file, &proof_path, args.dot_assign, args.json);
     }
-    let (filtered, hits, mutations) = runner::run(&args, &cache, &properties)?;
+    let (filtered, hits, mutations) = runner::run(&args, &cache, &properties, gardel)?;
     if args.mutate {
         return render_mutation_report(&filtered, mutations.as_ref(), hits, args.json);
     }
@@ -262,22 +285,49 @@ fn render_mutation_report(
     let empty = MutantSummary::default();
     let s = summary.unwrap_or(&empty);
     if json {
-        let mut w = JsonWriter::with_capacity(256);
+        let mut w = JsonWriter::with_capacity(384);
         w.begin_obj();
         w.field_str("schema", "zedc.mutate.v1");
         w.field_u64("total", s.total as u64);
+        w.field_u64("discovered_total", s.discovered_total as u64);
+        w.field_bool("truncated", s.truncated);
         w.field_u64("killed", s.killed as u64);
         w.field_u64("survived", s.survived as u64);
+        w.field_u64("compile_rejected", s.compile_rejected as u64);
         w.field_u64("skipped", s.skipped as u64);
+        w.field_raw("mutation_score", &format!("{:.4}", s.mutation_score()));
+        w.field_raw(
+            "effective_catch_rate",
+            &format!("{:.4}", s.effective_catch_rate()),
+        );
+        w.begin_field_arr("surviving_sites");
+        for (rule, off, repl) in &s.surviving_sites {
+            w.begin_obj();
+            w.field_str("rule", rule);
+            w.field_usize("byte_offset", *off);
+            w.field_str("replacement", repl);
+            w.end_obj();
+        }
+        w.end_arr();
         w.end_obj();
         return Ok(w.finish());
     }
     let mut out = format!(
-        "mutation summary: {} total, {} killed, {} survived, {} skipped",
-        s.total, s.killed, s.survived, s.skipped
+        "mutation summary: {} total ({} discovered{}), {} killed, {} survived, {} compile_rejected, {} skipped, score={:.1}%",
+        s.total,
+        s.discovered_total,
+        if s.truncated { ", capped" } else { "" },
+        s.killed,
+        s.survived,
+        s.compile_rejected,
+        s.skipped,
+        s.mutation_score() * 100.0
     );
-    for &(rule, off, repl) in &s.surviving_sites {
+    for (rule, off, repl) in &s.surviving_sites {
         let _ = write!(out, "\n  SURVIVED [{rule}] byte {off} -> `{repl}`");
+    }
+    for (rule, off, repl) in &s.compile_rejected_sites {
+        let _ = write!(out, "\n  COMPILE_REJECTED [{rule}] byte {off} -> `{repl}`");
     }
     Ok(out)
 }

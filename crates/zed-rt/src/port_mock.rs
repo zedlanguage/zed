@@ -53,6 +53,7 @@ pub struct MockPortHost {
     clock: ManualClock,
     clock_step_ns: u64,
     clock_ticked: bool,
+    clock_queue: VecDeque<ClockReading>,
     fs: MockFs,
     net: MockNet,
     net_table: MockNetTable,
@@ -86,6 +87,7 @@ impl MockPortHost {
             clock,
             clock_step_ns: 1,
             clock_ticked: false,
+            clock_queue: VecDeque::new(),
             fs: MockFs::new(),
             net: MockNet::new(),
             net_table: MockNetTable::default(),
@@ -159,6 +161,56 @@ impl MockPortHost {
     pub fn with_file(mut self, path: &str, bytes: &[u8]) -> Result<Self, FsError> {
         self.fs.seed_file(path, bytes)?;
         Ok(self)
+    }
+
+    /// Seeds a deterministic [`MockPortHost`] with all recorded input port
+    /// responses (`StdinRead`, `ClockNow`, `FileRead`, `Proc`) from `log`.
+    #[must_use]
+    pub fn from_replay_log(caps: PortCaps, log: &crate::replay_codec::ReplayLog) -> Self {
+        let mut host = Self::new(caps);
+        let mut seeded_files = std::collections::BTreeSet::new();
+        for ev in &log.events {
+            match ev {
+                crate::replay_codec::ReplayEvent::StdinRead { line: Some(line) } => {
+                    host.stdin_lines.push_back(line.clone());
+                }
+                crate::replay_codec::ReplayEvent::ClockNow(reading) => {
+                    if host.clock_queue.is_empty() {
+                        host.clock = ManualClock::from_reading(*reading);
+                    }
+                    host.clock_queue.push_back(*reading);
+                }
+                crate::replay_codec::ReplayEvent::FileRead {
+                    path,
+                    content: Some(bytes),
+                } => {
+                    if seeded_files.insert(path.clone()) {
+                        let _ = host.fs.seed_file(path, bytes);
+                    }
+                }
+                crate::replay_codec::ReplayEvent::Proc(pe) => {
+                    host.proc.script_run(
+                        pe.executable.clone(),
+                        pe.args.clone(),
+                        RunOutput {
+                            status: pe.status,
+                            stdout: pe.stdout.clone(),
+                            stderr: pe.stderr.clone(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some(mono) = log.initial_monotonic_ns
+            && host.clock_queue.is_empty()
+        {
+            host.clock = ManualClock::from_reading(ClockReading {
+                wall_ns: 1_000_000_000,
+                monotonic_ns: mono,
+            });
+        }
+        host
     }
 
     /// Current virtual [`ClockReading`].

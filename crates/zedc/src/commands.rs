@@ -303,6 +303,7 @@ pub(crate) fn command_wants_json(command: &crate::Command) -> bool {
             },
             ToolingCommand::Abi(a) => match &a.action {
                 AbiAction::Dump { header, .. } => !*header,
+                AbiAction::Bindings { .. } => false,
             },
             ToolingCommand::Cover(a) => a.json,
             ToolingCommand::Ports(a) => a.json,
@@ -314,11 +315,55 @@ pub(crate) fn command_wants_json(command: &crate::Command) -> bool {
             ToolingCommand::CheckExe(a) => a.json,
             ToolingCommand::Mcp(_) | ToolingCommand::Lsp(_) | ToolingCommand::Kernel(_) => false,
         },
-        Command::Run { .. }
-        | Command::Pin { .. }
-        | Command::Fmt { .. }
-        | Command::Replay { .. } => false,
+        Command::Replay { json, .. } => *json,
+        Command::Run { .. } | Command::Pin { .. } | Command::Fmt { .. } => false,
     }
+}
+
+pub(crate) fn execute_build_command(b: crate::BuildCliArgs) -> Result<String> {
+    let target = crate::gpu_commands::target_id(b.target.as_deref());
+    if target == Some("wasm") {
+        return build_wasm(&b, false);
+    }
+    if target == Some("gpu") || crate::gpu_commands::is_mlir(b.backend.as_deref()) {
+        return crate::gpu_commands::build(b);
+    }
+    if crate::pure_zed_cmd::is_pure_zed(b.backend.as_deref()) {
+        return crate::pure_zed_cmd::cmd_build_pure_zed(&b, false);
+    }
+    let middle_end = match b.opt {
+        CliOptLevel::Off => MiddleEndLevel::Off,
+        _ if b.debug => MiddleEndLevel::Debug,
+        opt => opt.middle_end(),
+    };
+    let args = BuildArgs {
+        file: &b.file,
+        output: &b.output,
+        strip: b.strip,
+        emit_dwarf: !b.no_dwarf,
+        no_dwarf_explicit: b.no_dwarf,
+        opt: b.opt.into(),
+        middle_end,
+        enable_proof_opts: true,
+        stack_limit: b.stack_limit,
+        output_mode: b.output_mode.into(),
+        remarks: b.remarks.as_deref(),
+        deny_warnings: b.deny_warnings,
+        cpu_tiers: b.cpu_tiers.as_deref(),
+        syntax_mode: crate::syntax_mode_flag(b.dot_assign),
+        c_library: b.c_library,
+        debug: b.debug,
+        debug_info: b.debug_info,
+        strict: b.strict,
+        target: b.target_spec.spec(),
+    };
+    crate::pkg_commands::cmd_build_pkg(
+        &args,
+        b.verify_pins,
+        b.target.as_deref(),
+        b.backend.as_deref(),
+        b.json,
+    )
 }
 
 pub(super) fn execute_target(cli: crate::Cli) -> Result<String> {

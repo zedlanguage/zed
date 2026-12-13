@@ -11,14 +11,18 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, CallArg, Decl, DeclId, Expr, StructField, Type as AstType};
+use zed_syntax::ast::{
+    AstArena, CallArg, Decl, DeclId, Expr, ExprId, RangeKind, StructField, Type as AstType,
+    TypeId as AstTypeId, UnaryOp,
+};
 use zed_types::{TypeArena, TypeId};
+use zed_zir::ZirFfiRetRefinement;
 
 use crate::env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 use crate::infer::CheckInputs;
 use crate::ty_lower::lower_type;
 
-use super::model::FfiTargetAbi;
+use super::model::{FfiTargetAbi, FfiViolation};
 use super::unit::check_unit_ffi;
 use super::wire_handles::audit_unit_ffi_handles;
 
@@ -260,4 +264,220 @@ pub(super) fn extract_bool_named_arg(
         }
     }
     None
+}
+
+fn flatten_ret_union(ast: &AstArena, root: AstTypeId) -> (Vec<AstTypeId>, Vec<SymId>) {
+    let (mut non_atoms, mut atoms) = (Vec::new(), Vec::new());
+    let mut stack = vec![root];
+    while let Some(tid) = stack.pop() {
+        match ast.ty(tid) {
+            Some(AstType::Or(arms)) => stack.extend(arms.iter().rev().copied()),
+            Some(AstType::Atom(sym)) => atoms.push(*sym),
+            _ => non_atoms.push(tid),
+        }
+    }
+    (non_atoms, atoms)
+}
+
+fn has_non_empty_facet(ast: &AstArena, tid: AstTypeId, interner: &Interner) -> bool {
+    ast.type_facets(tid).is_some_and(|fs| {
+        fs.iter()
+            .any(|f| matches!(interner.resolve(f.facet), Some("nonEmpty" | "nonNull")))
+    })
+}
+
+pub(super) fn has_ret_refinement(ast: &AstArena, root: AstTypeId, interner: &Interner) -> bool {
+    let (non_atoms, atoms) = flatten_ret_union(ast, root);
+    let has_empty_atom = atoms.iter().any(|s| interner.resolve(*s) == Some("empty"));
+    non_atoms.iter().any(|&t| {
+        matches!(ast.ty(t), Some(AstType::Range { .. }))
+            || has_non_empty_facet(ast, t, interner)
+            || (has_empty_atom
+                && matches!(ast.ty(t), Some(AstType::Apply { path, .. })
+                    if path.last().and_then(|&s| interner.resolve(s)) == Some("Ptr")))
+    })
+}
+
+fn eval_const_i64(ast: &AstArena, eid: ExprId, interner: &Interner) -> Option<i64> {
+    match ast.expr(eid)? {
+        Expr::Int(sym) => interner.resolve(*sym)?.replace('_', "").parse::<i64>().ok(),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => {
+            let Some(Expr::Int(sym)) = ast.expr(*operand) else {
+                return None;
+            };
+            let raw = interner.resolve(*sym)?.replace('_', "");
+            format!("-{raw}").parse::<i64>().ok()
+        }
+        _ => None,
+    }
+}
+
+fn pick_refine_fail_atom(atoms: &[SymId], interner: &Interner) -> Option<SymId> {
+    atoms
+        .iter()
+        .copied()
+        .find(|s| {
+            !matches!(
+                interner.resolve(*s),
+                Some("lost" | "signal" | "exit" | "none")
+            )
+        })
+        .or_else(|| {
+            atoms
+                .iter()
+                .copied()
+                .find(|s| matches!(interner.resolve(*s), Some("lost" | "none")))
+        })
+}
+
+fn parse_range_bounds(
+    ast: &AstArena,
+    low: Option<ExprId>,
+    kind: RangeKind,
+    high: Option<ExprId>,
+    interner: &Interner,
+) -> Option<(Option<i64>, Option<i64>)> {
+    let min = match low {
+        Some(e) => Some(eval_const_i64(ast, e, interner)?),
+        None => None,
+    };
+    let max = match high {
+        Some(e) => {
+            let raw = eval_const_i64(ast, e, interner)?;
+            Some(if kind == RangeKind::Below {
+                raw.checked_sub(1)?
+            } else {
+                raw
+            })
+        }
+        None => None,
+    };
+    Some((min, max))
+}
+
+fn is_refinable_ffi_base(ast: &AstArena, tid: AstTypeId, interner: &Interner) -> bool {
+    matches!(
+        ast.ty(tid),
+        Some(AstType::Name(path)) if matches!(
+            path.last().and_then(|&s| interner.resolve(s)),
+            Some(
+                "int"
+                    | "i8"
+                    | "u8"
+                    | "i16"
+                    | "u16"
+                    | "i32"
+                    | "u32"
+                    | "i64"
+                    | "u64"
+                    | "isize"
+                    | "usize"
+            )
+        )
+    )
+}
+
+pub(super) fn audit_foreign_ret_refinement(
+    ast: &AstArena,
+    interner: &Interner,
+    ret: AstTypeId,
+    ctx: &str,
+    span: Span,
+    violations: &mut Vec<FfiViolation>,
+) {
+    let (non_atoms, atoms) = flatten_ret_union(ast, ret);
+    if non_atoms.len() != 1 {
+        violations.push(FfiViolation::UnrepresentableType {
+            span,
+            context: ctx.to_owned(),
+            reason: "@foreign refined return must have exactly one non-atom payload type"
+                .to_owned(),
+            repair_snippet: None,
+            repair_label: None,
+        });
+        return;
+    }
+    let payload = non_atoms[0];
+    if pick_refine_fail_atom(&atoms, interner).is_none() {
+        violations.push(FfiViolation::UnrepresentableType {
+            span,
+            context: ctx.to_owned(),
+            reason: "@foreign post-condition return refinement requires a boundary failure atom (e.g. `| #ffiRangeError` or `| #lost`) so foreign code cannot smuggle out-of-domain values".to_owned(),
+            repair_snippet: Some("| #ffiRangeError".to_owned()),
+            repair_label: Some("add `| #ffiRangeError` boundary failure atom".to_owned()),
+        });
+        return;
+    }
+    if let Some(AstType::Range {
+        base,
+        low,
+        kind,
+        high,
+    }) = ast.ty(payload)
+    {
+        if !is_refinable_ffi_base(ast, *base, interner) {
+            violations.push(FfiViolation::UnrepresentableType {
+                span,
+                context: ctx.to_owned(),
+                reason: "@foreign return range refinement requires an integer base type".to_owned(),
+                repair_snippet: Some("int[0..=100] | #ffiRangeError".to_owned()),
+                repair_label: None,
+            });
+            return;
+        }
+        match parse_range_bounds(ast, *low, *kind, *high, interner) {
+            Some((Some(lo), Some(hi))) if lo > hi => violations.push(FfiViolation::InvalidAttr {
+                span,
+                detail: format!(
+                    "@foreign return refinement in {ctx} has empty range `{lo}..={hi}`"
+                ),
+            }),
+            None => violations.push(FfiViolation::InvalidAttr {
+                span,
+                detail: format!("@foreign return refinement in {ctx} requires constant i64 bounds"),
+            }),
+            Some(_) => {}
+        }
+    }
+}
+
+/// Extracts a post-condition return refinement descriptor from a `@foreign`
+/// AST return type so the FFI return wrapper checks out-of-domain values at runtime.
+pub(crate) fn extract_foreign_ret_refinement(
+    ast: &AstArena,
+    ret: AstTypeId,
+    interner: &Interner,
+) -> Option<ZirFfiRetRefinement> {
+    if !has_ret_refinement(ast, ret, interner) {
+        return None;
+    }
+    let (non_atoms, atoms) = flatten_ret_union(ast, ret);
+    if non_atoms.len() != 1 {
+        return None;
+    }
+    let payload = non_atoms[0];
+    let fail_atom = pick_refine_fail_atom(&atoms, interner)?.0;
+    let non_empty = has_non_empty_facet(ast, payload, interner)
+        || atoms.iter().any(|s| interner.resolve(*s) == Some("empty"));
+    if let Some(AstType::Range {
+        low, kind, high, ..
+    }) = ast.ty(payload)
+    {
+        let (min, max) = parse_range_bounds(ast, *low, *kind, *high, interner)?;
+        return Some(ZirFfiRetRefinement {
+            min,
+            max,
+            non_empty,
+            fail_atom,
+        });
+    }
+    Some(ZirFfiRetRefinement {
+        min: None,
+        max: None,
+        non_empty: true,
+        fail_atom,
+    })
 }

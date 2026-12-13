@@ -16,6 +16,7 @@ use zed_codegen::{OptLevel as CodegenOptLevel, RuntimeArchiveConfig};
 use zed_driver::{CompiledUnit, JsonWriter, OptLevel, PackageConfig, compile_workspace_file};
 use zed_syntax::ast::AstArena;
 mod artifact;
+pub(crate) mod bindings;
 mod bundle;
 pub(crate) mod c_spec;
 mod c_spec_types;
@@ -60,6 +61,29 @@ pub(crate) enum AbiAction {
         /// Target header language standard (`c11` or `cpp11`).
         #[arg(long)]
         std: Option<String>,
+    },
+    /// Emit typed C11 (`--lang c`) or Python `ctypes` (`--lang python`) ABI bindings.
+    Bindings {
+        /// Path to the `.zed` entry source file.
+        file: PathBuf,
+        /// Target binding language (`c` or `python`, defaults to `c`).
+        #[arg(long, default_value = "c")]
+        lang: String,
+        /// C symbol/type prefix (defaults to sanitized file stem).
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Optional output path to write generated bindings (prints to stdout when omitted).
+        #[arg(short = 'o', long = "out")]
+        out: Option<PathBuf>,
+        /// Target C psABI profile (`sysv-amd64`, `aarch64-aapcs64`, `win64`, `wasm32`, `rv32im`, `cortex-m`).
+        #[arg(long)]
+        target_abi: Option<String>,
+        /// Target header language standard (`c11` or `cpp11`).
+        #[arg(long)]
+        std: Option<String>,
+        /// Parse using `SyntaxMode::DotAssign`.
+        #[arg(long)]
+        dot_assign: bool,
     },
 }
 
@@ -122,15 +146,57 @@ pub(crate) enum ProofAction {
 
 /// Executes `zedc abi ...`.
 pub(crate) fn cmd_abi(args: AbiArgs) -> Result<String> {
-    let AbiAction::Dump {
-        file,
-        prefix,
-        header,
-        dot_assign,
-        target_abi,
-        std,
-        ..
-    } = args.action;
+    match args.action {
+        AbiAction::Dump {
+            file,
+            prefix,
+            header,
+            dot_assign,
+            target_abi,
+            std,
+            ..
+        } => {
+            let (arena, cache, manifest) =
+                plan_abi_file(&file, prefix, target_abi, std, dot_assign)?;
+            if header {
+                return emit_c_header(&arena, &cache, &manifest)
+                    .context("C header emission failed");
+            }
+            emit_abi_dump_json(&arena, &cache, &manifest).context("ABI JSON emission failed")
+        }
+        AbiAction::Bindings {
+            file,
+            lang,
+            prefix,
+            out,
+            target_abi,
+            std,
+            dot_assign,
+        } => {
+            let target_lang = bindings::BindingsLang::parse(&lang)?;
+            let (arena, cache, manifest) =
+                plan_abi_file(&file, prefix, target_abi, std, dot_assign)?;
+            let code = bindings::emit_bindings(target_lang, &arena, &cache, &manifest)?;
+            if let Some(out_path) = out {
+                crate::commands::write_bytes(&out_path, code.as_bytes())?;
+                return Ok(format!("wrote {} bindings -> {}", lang, out_path.display()));
+            }
+            Ok(code)
+        }
+    }
+}
+
+fn plan_abi_file(
+    file: &Path,
+    prefix: Option<String>,
+    target_abi: Option<String>,
+    std: Option<String>,
+    dot_assign: bool,
+) -> Result<(
+    CTypeArena,
+    zed_codegen::c_abi::LayoutCache,
+    zed_codegen::ffi_export::ExportManifest,
+)> {
     let target = match target_abi {
         Some(raw) => parse_target_abi(&raw)?,
         None => host_c_abi_target(),
@@ -141,14 +207,14 @@ pub(crate) fn cmd_abi(args: AbiArgs) -> Result<String> {
     };
     let mode = crate::syntax_mode_flag(dot_assign);
     let ws = compile_workspace_file(
-        &file,
+        file,
         PackageConfig {
             syntax_mode: mode,
             ..PackageConfig::default()
         },
     )?;
     let unit = ws.require_compiled()?;
-    let c_prefix = prefix.unwrap_or_else(|| sanitize_c_prefix(&file));
+    let c_prefix = prefix.unwrap_or_else(|| sanitize_c_prefix(file));
     let mut arena = CTypeArena::new();
     let spec = build_export_spec_checked(
         &mut arena,
@@ -161,10 +227,7 @@ pub(crate) fn cmd_abi(args: AbiArgs) -> Result<String> {
         false,
     )?;
     let (cache, manifest) = plan_c_exports(&arena, &spec).context("C ABI planning failed")?;
-    if header {
-        return emit_c_header(&arena, &cache, &manifest).context("C header emission failed");
-    }
-    emit_abi_dump_json(&arena, &cache, &manifest).context("ABI JSON emission failed")
+    Ok((arena, cache, manifest))
 }
 
 pub(crate) fn sanitize_c_prefix(file: &Path) -> String {

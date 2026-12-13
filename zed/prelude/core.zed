@@ -223,3 +223,146 @@ local bit_rev32(v: int, i: int, acc: int) -> int = if i >= 32 then acc else bit_
 /// Reverses all 64 bits of [x].
 @intrinsic("bit.bitreverse")
 bitreverse(x: int) -> int = bit_join64(bit_rev32(bit_lo32(x), 0, 0), bit_rev32(bit_hi32(x), 0, 0));
+
+/// Publicly visible node in a deterministic structured AST/value traversal tree.
+struct CursorNode {
+  /// Public node category (e.g. `"module"`, `"fn"`, `"struct"`, `"field"`, `"value"`).
+  kind: Utf8String,
+  /// Public node identifier or label.
+  name: Utf8String,
+  /// Public summary or scalar value representation.
+  summary: Utf8String,
+  /// Parent node index in the cursor arena (`-1` for the root node).
+  parent: int,
+  /// Ordered arena indices of publicly visible child nodes.
+  children: [int],
+}
+
+/// Immutable deterministic navigation cursor over a flat arena of public [CursorNode] entries.
+struct Cursor {
+  /// Arena of publicly visible tree nodes.
+  nodes: [CursorNode],
+  /// Index of the currently focused node in [nodes].
+  pos: int,
+}
+
+/// Creates a [Cursor] positioned at node `0` of [nodes], or `#emptyCursor` when empty.
+cursor_new(nodes: [CursorNode]) -> Cursor | #emptyCursor = if nodes.len <= 0 { #emptyCursor } else {
+  Cursor(nodes:, pos: 0)
+};
+
+/// Returns the public `kind` tag of the node currently focused by [c].
+cursor_kind(c: Cursor) -> Utf8String = match c.nodes[c.pos] { #outOfBounds -> "", node -> node.kind };
+
+/// Returns the public `name` of the node currently focused by [c].
+cursor_name(c: Cursor) -> Utf8String = match c.nodes[c.pos] { #outOfBounds -> "", node -> node.name };
+
+/// Returns the public `summary` payload of the node currently focused by [c].
+cursor_summary(c: Cursor) -> Utf8String = match c.nodes[c.pos] { #outOfBounds -> "", node -> node.summary };
+
+/// Returns the count of publicly visible children beneath the node focused by [c].
+cursor_child_count(c: Cursor) -> int = match c.nodes[c.pos] { #outOfBounds -> 0, node -> node.children.len };
+
+/// Moves [c] down to visible child [idx], returning `#outOfBounds` if invalid.
+cursor_enter(c: Cursor, idx: int) -> Cursor | #outOfBounds = match c.nodes[c.pos] {
+  #outOfBounds -> #outOfBounds,
+  node -> match node.children[idx] {
+    #outOfBounds -> #outOfBounds,
+    child_pos -> if child_pos >= 0 && child_pos < c.nodes.len {
+      Cursor(nodes: c.nodes, pos: child_pos)
+    } else { #outOfBounds },
+  },
+};
+
+/// Searches [children] from index [i] for a visible node in [nodes] whose `name == target`.
+local cursor_find_child(
+  nodes: [CursorNode],
+  children: [int],
+  i: int,
+  rem: int,
+  target: Utf8String,
+) -> int = if rem <= 0 || i >= children.len { -1 } else {
+  match children[i] {
+    #outOfBounds -> -1,
+    cid -> match nodes[cid] {
+      #outOfBounds -> cursor_find_child(nodes, children, i + 1, rem - 1, target),
+      child -> if child.name == target { cid } else {
+        cursor_find_child(nodes, children, i + 1, rem - 1, target)
+      },
+    },
+  }
+};
+
+/// Moves [c] down to the first visible child named [target], or `#notFound`.
+cursor_enter_named(c: Cursor, target: Utf8String) -> Cursor | #notFound = match c.nodes[c.pos] {
+  #outOfBounds -> #notFound,
+  node -> {
+    cid = cursor_find_child(c.nodes, node.children, 0, node.children.len, target);
+    if cid >= 0 && cid < c.nodes.len { Cursor(nodes: c.nodes, pos: cid) } else { #notFound }
+  },
+};
+
+/// Moves [c] up to its parent node, or `#atRoot` when already at the root.
+cursor_parent(c: Cursor) -> Cursor | #atRoot = match c.nodes[c.pos] {
+  #outOfBounds -> #atRoot,
+  node -> if node.parent >= 0 && node.parent < c.nodes.len { Cursor(nodes: c.nodes, pos: node.parent) } else {
+    #atRoot
+  },
+};
+
+/// Locates [needle] inside [xs] starting at index [i].
+local cursor_index_of(xs: [int], i: int, rem: int, needle: int) -> int = if rem <= 0 || i >= xs.len {
+  -1
+} else {
+  match xs[i] {
+    #outOfBounds -> -1,
+    v -> if v == needle { i } else { cursor_index_of(xs, i + 1, rem - 1, needle) },
+  }
+};
+
+/// Moves [c] to its next visible sibling under the same parent, or `#noSibling`.
+cursor_next_sibling(c: Cursor) -> Cursor | #noSibling = match c.nodes[c.pos] {
+  #outOfBounds -> #noSibling,
+  node -> match c.nodes[node.parent] {
+    #outOfBounds -> #noSibling,
+    par -> {
+      idx = cursor_index_of(par.children, 0, par.children.len, c.pos);
+      if idx < 0 { #noSibling } else {
+        match par.children[idx + 1] {
+          #outOfBounds -> #noSibling,
+          nxt -> if nxt >= 0 && nxt < c.nodes.len { Cursor(nodes: c.nodes, pos: nxt) } else { #noSibling },
+        }
+      }
+    },
+  },
+};
+
+/// Moves [c] to its previous visible sibling under the same parent, or `#noSibling`.
+cursor_prev_sibling(c: Cursor) -> Cursor | #noSibling = match c.nodes[c.pos] {
+  #outOfBounds -> #noSibling,
+  node -> match c.nodes[node.parent] {
+    #outOfBounds -> #noSibling,
+    par -> {
+      idx = cursor_index_of(par.children, 0, par.children.len, c.pos);
+      if idx <= 0 { #noSibling } else {
+        match par.children[idx - 1] {
+          #outOfBounds -> #noSibling,
+          prv -> if prv >= 0 && prv < c.nodes.len { Cursor(nodes: c.nodes, pos: prv) } else { #noSibling },
+        }
+      }
+    },
+  },
+};
+
+/// Bounded step helper computing the depth of [pos] from root inside [nodes].
+local cursor_depth_step(nodes: [CursorNode], pos: int, rem: int, acc: int) -> int = if rem <= 0 { acc } else {
+  match nodes[pos] {
+    #outOfBounds -> acc,
+    node -> if node.parent >= 0 && node.parent < nodes.len {
+      cursor_depth_step(nodes, node.parent, rem - 1, acc + 1)
+    } else { acc },
+  }
+};
+
+/// Returns the depth (`0` at root) of the node currently focused by [c].
+cursor_depth(c: Cursor) -> int = cursor_depth_step(c.nodes, c.pos, c.nodes.len, 0);

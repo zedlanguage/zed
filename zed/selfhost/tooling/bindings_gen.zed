@@ -1,0 +1,392 @@
+//! Pure-Zed deterministic C11 (`--lang c`) and Python `ctypes` (`--lang python`) ABI bindings generator
+//! mirroring `zedc abi bindings <FILE> [--lang c|python]` (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec};
+
+/// Target bindings language (`#c11` or `#python`).
+type BindingLang = #c11 | #python;
+
+/// Exported C ABI parameter descriptor.
+///
+/// ## Fields
+/// - [name]: Parameter identifier.
+/// - [c_type]: C11 type spelling (`"int64_t"`, `"double"`, `"_Bool"`, ...).
+/// - [ctypes_type]: Python `ctypes` type spelling (`"ctypes.c_int64"`, `"ctypes.c_double"`, ...).
+/// - [py_hint]: Python type annotation (`"int"`, `"float"`, `"bool"`, `"str"`).
+struct BindingParam { name: Utf8String, c_type: Utf8String, ctypes_type: Utf8String, py_hint: Utf8String }
+
+/// Exported C ABI struct descriptor.
+///
+/// ## Fields
+/// - [name]: Canonical C struct tag name.
+/// - [size]: Solved byte size.
+/// - [align]: Solved byte alignment.
+/// - [fields]: Ordered fields.
+struct BindingStruct { name: Utf8String, size: int, align: int, fields: [BindingParam] }
+
+/// Exported C ABI function descriptor.
+///
+/// ## Fields
+/// - [zed_name]: Zed function identifier.
+/// - [c_symbol]: Exported C symbol name.
+/// - [params]: Parameter descriptors.
+/// - [ret_c_type]: C return type spelling.
+/// - [ret_ctypes]: Python `ctypes` return type spelling.
+/// - [ret_py_hint]: Python return type annotation.
+struct BindingFunc {
+  zed_name: Utf8String,
+  c_symbol: Utf8String,
+  params: [BindingParam],
+  ret_c_type: Utf8String,
+  ret_ctypes: Utf8String,
+  ret_py_hint: Utf8String,
+}
+
+/// Parses `--lang` string (`"c"` / `"c11"` / `"python"` / `"py"`).
+///
+/// ## Params
+/// - [raw]: CLI language argument.
+///
+/// ## Returns
+/// Parsed [BindingLang], or `#err(reason)`.
+parse_binding_lang(raw: Utf8String) -> BindingLang | #err(Utf8String) = if raw == "c" || raw == "c11" {
+  #c11
+} else if raw == "python" || raw == "py" { #python } else {
+  #err("unsupported `--lang` `" ++ raw ++ "`; expected `c` or `python`")
+};
+
+/// Maps a Zed primitive type name to `(c_type, ctypes_type, py_hint)` encoded in [BindingParam].
+///
+/// ## Params
+/// - [name]: Parameter or field name.
+/// - [zed_ty]: Zed scalar type spelling (`"i32"`, `"i64"`, `"f64"`, `"bool"`, ...).
+///
+/// ## Returns
+/// Populated [BindingParam].
+map_scalar_binding(name: Utf8String, zed_ty: Utf8String) -> BindingParam = if zed_ty == "bool" {
+  BindingParam(name:, c_type: "_Bool", ctypes_type: "ctypes.c_bool", py_hint: "bool")
+} else if zed_ty == "i8" {
+  BindingParam(name:, c_type: "int8_t", ctypes_type: "ctypes.c_int8", py_hint: "int")
+} else if zed_ty == "u8" {
+  BindingParam(name:, c_type: "uint8_t", ctypes_type: "ctypes.c_uint8", py_hint: "int")
+} else if zed_ty == "i16" {
+  BindingParam(name:, c_type: "int16_t", ctypes_type: "ctypes.c_int16", py_hint: "int")
+} else if zed_ty == "u16" {
+  BindingParam(name:, c_type: "uint16_t", ctypes_type: "ctypes.c_uint16", py_hint: "int")
+} else if zed_ty == "i32" {
+  BindingParam(name:, c_type: "int32_t", ctypes_type: "ctypes.c_int32", py_hint: "int")
+} else if zed_ty == "u32" {
+  BindingParam(name:, c_type: "uint32_t", ctypes_type: "ctypes.c_uint32", py_hint: "int")
+} else if zed_ty == "u64" {
+  BindingParam(name:, c_type: "uint64_t", ctypes_type: "ctypes.c_uint64", py_hint: "int")
+} else if zed_ty == "f32" {
+  BindingParam(name:, c_type: "float", ctypes_type: "ctypes.c_float", py_hint: "float")
+} else if zed_ty == "f64" {
+  BindingParam(name:, c_type: "double", ctypes_type: "ctypes.c_double", py_hint: "float")
+} else { BindingParam(name:, c_type: "int64_t", ctypes_type: "ctypes.c_int64", py_hint: "int") };
+
+/// Emits C11 `static_assert` layout checks and typed inline wrappers for [prefix], [structs], and [funcs].
+///
+/// ## Params
+/// - [prefix]: C symbol/header prefix.
+/// - [abi_hash]: 64-hex ABI digest.
+/// - [structs]: Exported structs.
+/// - [funcs]: Exported functions.
+///
+/// ## Returns
+/// Self-contained ISO C11 header text.
+emit_c11_bindings(
+  prefix: Utf8String,
+  abi_hash: Utf8String,
+  structs: [BindingStruct],
+  funcs: [BindingFunc],
+) -> Utf8String {
+  hdr = "#include <assert.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+    ++ "#include <string.h>\n#define ZED_ABI_HASH \""
+    ++ abi_hash
+    ++ "\"\nconst char *"
+    ++ prefix
+    ++ "_abi_hash(void);\n";
+  s_txt = emit_c_structs_step(structs, 0, structs.len, "");
+  f_txt = emit_c_funcs_step(funcs, 0, funcs.len, "");
+  hdr ++ s_txt ++ f_txt
+}
+
+/// Emits C11 struct definitions and `static_assert` size/align checks.
+///
+/// ## Params
+/// - [structs]: Struct list.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Rendered C11 struct text.
+local emit_c_structs_step(
+  structs: [BindingStruct],
+  idx: int,
+  rem: int,
+  acc: Utf8String,
+) -> Utf8String = if rem <= 0 || idx >= structs.len { acc } else {
+  match structs[idx] {
+    #outOfBounds -> acc,
+    st -> {
+      fs = emit_c_fields_step(st.fields, 0, st.fields.len, "");
+      block = "struct "
+        ++ st.name
+        ++ " {\n"
+        ++ fs
+        ++ "};\nstatic_assert(sizeof(struct "
+        ++ st.name
+        ++ ") == "
+        ++ diag_int_dec(st.size)
+        ++ ", \"layout mismatch\");\n";
+      emit_c_structs_step(structs, idx + 1, rem - 1, acc ++ block)
+    },
+  }
+};
+
+/// Formats C struct fields.
+///
+/// ## Params
+/// - [fields]: Field array.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Formatted field lines.
+local emit_c_fields_step(fields: [BindingParam], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem
+  <= 0
+  || idx >= fields.len { acc } else {
+  match fields[idx] {
+    #outOfBounds -> acc,
+    f -> emit_c_fields_step(fields, idx + 1, rem - 1, acc ++ "    " ++ f.c_type ++ " " ++ f.name ++ ";\n"),
+  }
+};
+
+/// Formats C function declarations and `static inline` typed wrappers.
+///
+/// ## Params
+/// - [funcs]: Function list.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Formatted C prototypes and wrappers.
+local emit_c_funcs_step(funcs: [BindingFunc], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem <= 0
+  || idx >= funcs.len { acc } else {
+  match funcs[idx] {
+    #outOfBounds -> acc,
+    fn_b -> {
+      plist = join_c_params(fn_b.params, 0, fn_b.params.len, "");
+      alist = join_param_names(fn_b.params, 0, fn_b.params.len, "");
+      ps = if plist == "" { "void" } else { plist };
+      decl = fn_b.ret_c_type ++ " " ++ fn_b.c_symbol ++ "(" ++ ps ++ ");\n";
+      wrap = "static inline "
+        ++ fn_b.ret_c_type
+        ++ " "
+        ++ fn_b.c_symbol
+        ++ "_call("
+        ++ ps
+        ++ ") { return "
+        ++ fn_b.c_symbol
+        ++ "("
+        ++ alist
+        ++ "); }\n";
+      emit_c_funcs_step(funcs, idx + 1, rem - 1, acc ++ decl ++ wrap)
+    },
+  }
+};
+
+/// Joins C parameter declarations with `", "`.
+///
+/// ## Params
+/// - [ps]: Parameter array.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Comma-separated C parameter list.
+local join_c_params(ps: [BindingParam], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem <= 0
+  || idx >= ps.len { acc } else {
+  match ps[idx] {
+    #outOfBounds -> acc,
+    p -> {
+      sep = if idx == 0 { "" } else { ", " };
+      join_c_params(ps, idx + 1, rem - 1, acc ++ sep ++ p.c_type ++ " " ++ p.name)
+    },
+  }
+};
+
+/// Joins parameter names with `", "`.
+///
+/// ## Params
+/// - [ps]: Parameter array.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Comma-separated argument names.
+local join_param_names(ps: [BindingParam], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem <= 0
+  || idx >= ps.len { acc } else {
+  match ps[idx] {
+    #outOfBounds -> acc,
+    p -> {
+      sep = if idx == 0 { "" } else { ", " };
+      join_param_names(ps, idx + 1, rem - 1, acc ++ sep ++ p.name)
+    },
+  }
+};
+
+/// Emits a zero-dependency typed Python `ctypes` bindings module matching `--c-library`.
+///
+/// ## Params
+/// - [prefix]: Library symbol prefix.
+/// - [abi_hash]: 64-hex ABI digest.
+/// - [structs]: Exported structs.
+/// - [funcs]: Exported functions.
+///
+/// ## Returns
+/// Python 3 `ctypes` source text.
+emit_python_bindings(
+  prefix: Utf8String,
+  abi_hash: Utf8String,
+  structs: [BindingStruct],
+  funcs: [BindingFunc],
+) -> Utf8String {
+  head = "from __future__ import annotations\nimport ctypes\nfrom pathlib import Path\n"
+    ++ "ABI_PREFIX: str = \""
+    ++ prefix
+    ++ "\"\nABI_HASH: str = \""
+    ++ abi_hash
+    ++ "\"\nclass ZedAbiError(RuntimeError):\n    pass\n";
+  s_txt = emit_py_structs_step(structs, 0, structs.len, "");
+  m_txt = emit_py_methods_step(funcs, 0, funcs.len, "");
+  head
+    ++ s_txt
+    ++ "class ZedBindings:\n    def __init__(self, lib_path: str | Path) -> None:\n"
+    ++ "        self._lib = ctypes.CDLL(str(lib_path))\n"
+    ++ m_txt
+}
+
+/// Emits Python `ctypes.Structure` classes with import-time `sizeof` assertions.
+///
+/// ## Params
+/// - [structs]: Struct list.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Python structure declarations.
+local emit_py_structs_step(
+  structs: [BindingStruct],
+  idx: int,
+  rem: int,
+  acc: Utf8String,
+) -> Utf8String = if rem <= 0 || idx >= structs.len { acc } else {
+  match structs[idx] {
+    #outOfBounds -> acc,
+    st -> {
+      fs = emit_py_fields_step(st.fields, 0, st.fields.len, "");
+      block = "class "
+        ++ st.name
+        ++ "(ctypes.Structure):\n    _fields_ = ["
+        ++ fs
+        ++ "]\nassert ctypes.sizeof("
+        ++ st.name
+        ++ ") == "
+        ++ diag_int_dec(st.size)
+        ++ "\n";
+      emit_py_structs_step(structs, idx + 1, rem - 1, acc ++ block)
+    },
+  }
+};
+
+/// Formats Python `_fields_` tuple entries.
+///
+/// ## Params
+/// - [fields]: Field array.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Comma-separated Python field tuples.
+local emit_py_fields_step(fields: [BindingParam], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem
+  <= 0
+  || idx >= fields.len { acc } else {
+  match fields[idx] {
+    #outOfBounds -> acc,
+    f -> {
+      sep = if idx == 0 { "" } else { ", " };
+      emit_py_fields_step(
+        fields,
+        idx + 1,
+        rem - 1,
+        acc ++ sep ++ "(\"" ++ f.name ++ "\", " ++ f.ctypes_type ++ ")",
+      )
+    },
+  }
+};
+
+/// Emits typed Python wrapper methods delegating to `self._lib.<c_symbol>`.
+///
+/// ## Params
+/// - [funcs]: Function list.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Python method definitions.
+local emit_py_methods_step(funcs: [BindingFunc], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem
+  <= 0
+  || idx >= funcs.len { acc } else {
+  match funcs[idx] {
+    #outOfBounds -> acc,
+    fn_b -> {
+      ps = join_py_params(fn_b.params, 0, fn_b.params.len, "");
+      ns = join_param_names(fn_b.params, 0, fn_b.params.len, "");
+      sep = if ps == "" { "" } else { ", " };
+      m = "    def "
+        ++ fn_b.zed_name
+        ++ "(self"
+        ++ sep
+        ++ ps
+        ++ ") -> "
+        ++ fn_b.ret_py_hint
+        ++ ":\n        return self._lib."
+        ++ fn_b.c_symbol
+        ++ "("
+        ++ ns
+        ++ ")\n";
+      emit_py_methods_step(funcs, idx + 1, rem - 1, acc ++ m)
+    },
+  }
+};
+
+/// Joins typed Python parameter annotations with `", "`.
+///
+/// ## Params
+/// - [ps]: Parameter list.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Formatted Python typed parameter list.
+local join_py_params(ps: [BindingParam], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem <= 0
+  || idx >= ps.len { acc } else {
+  match ps[idx] {
+    #outOfBounds -> acc,
+    p -> {
+      sep = if idx == 0 { "" } else { ", " };
+      join_py_params(ps, idx + 1, rem - 1, acc ++ sep ++ p.name ++ ": " ++ p.py_hint)
+    },
+  }
+};

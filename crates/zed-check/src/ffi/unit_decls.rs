@@ -18,7 +18,7 @@ use super::unit_helpers::{
     AstLayoutCtx, ParsedStructAnnots, ast_type_c_layout, ast_type_has_atom,
     ast_type_has_secret_iter, ast_type_is_ptr_or_handle, extract_string_arg,
 };
-use super::wire::extract_bool_named_arg;
+use super::wire::{audit_foreign_ret_refinement, extract_bool_named_arg, has_ret_refinement};
 
 pub(super) fn populate_export_plain_structs(st: &mut UnitAuditState<'_>, top_decls: &[DeclId]) {
     st.export_struct_metrics = st.struct_metrics.clone();
@@ -196,7 +196,9 @@ pub(super) fn audit_foreign_decl(
         });
     }
     let rctx = format!("return type of `{fn_name}`");
-    if let Err(v) = ast_type_c_layout(&layout_ctx, *ret, &rctx, rspan) {
+    if has_ret_refinement(st.ast, *ret, st.interner) {
+        audit_foreign_ret_refinement(st.ast, st.interner, *ret, &rctx, rspan, &mut st.violations);
+    } else if let Err(v) = ast_type_c_layout(&layout_ctx, *ret, &rctx, rspan) {
         st.violations.push(v);
     }
 

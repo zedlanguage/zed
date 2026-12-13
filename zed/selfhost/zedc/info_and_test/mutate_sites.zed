@@ -1,0 +1,66 @@
+//! Deterministic single-site AST mutation rules for `zedc test --mutate [--max-mutants]`.
+//!
+//! Mirrors: crates/zedc/src/info_and_test/mutate_sites.rs 1-to-1 (`PortCaps = []`).
+
+/// One deterministic single-site source mutation splice.
+///
+/// ## Fields
+/// - [rule]: Rule tag (`"H1"`, `"H7"`, `"H10"`, `"M_NOT"`, `"M_CONST"`, `"M_GUARD"`).
+/// - [start]: Start byte offset.
+/// - [end]: Exclusive end byte offset.
+/// - [replacement]: Mutated source replacement string.
+struct MutationSite { rule: Utf8String, start: int, end: int, replacement: Utf8String }
+
+/// Maps a binary operator token to its mutated replacement, or `#none`.
+///
+/// ## Params
+/// - [op]: Binary operator lexeme (`"+"`, `"-"`, `"*"`, `"<"`, `"<="`, `">"`, `">="`, `"=="`, `"!="`, `"&&"`,
+///   `"||"`).
+///
+/// ## Returns
+/// Mutated operator lexeme, or `#none`.
+binary_mutation_repl(op: Utf8String) -> Utf8String | #none = if op == "+" { "-" } else if op == "-" {
+  "+"
+} else if op == "*" { "+" } else if op == "<" { "<=" } else if op == "<=" { "<" } else if op == ">" {
+  ">="
+} else if op == ">=" { ">" } else if op == "==" { "!=" } else if op == "!=" { "==" } else if op == "&&" {
+  "||"
+} else if op == "||" { "&&" } else { #none };
+
+/// Maps integer literal `"0"` / `"1"` to its constant-flip mutant, or `#none`.
+///
+/// ## Params
+/// - [lit]: Integer literal text.
+///
+/// ## Returns
+/// Flipped constant literal, or `#none`.
+const_mutation_repl(lit: Utf8String) -> Utf8String | #none = if lit == "0" { "1" } else if lit == "1" {
+  "0"
+} else { #none };
+
+/// Wraps guard expression [raw] in a deterministic negation site (`!(raw)`).
+///
+/// ## Params
+/// - [start]: Guard start byte offset.
+/// - [end]: Guard end byte offset.
+/// - [raw]: Original guard expression text.
+///
+/// ## Returns
+/// Guard-negation [MutationSite].
+guard_negation_site(start: int, end: int, raw: Utf8String) -> MutationSite = MutationSite(
+  rule: "M_GUARD",
+  start:,
+  end:,
+  replacement: "!(" ++ raw ++ ")",
+);
+
+/// Caps [sites] deterministically to at most [max_mutants] entries (`max_mutants < 0` disables cap).
+///
+/// ## Params
+/// - [sites]: Ordered mutation sites.
+/// - [max_mutants]: Cap limit (`< 0` = unbounded).
+///
+/// ## Returns
+/// Truncated prefix slice of [sites].
+cap_mutation_sites(sites: [MutationSite], max_mutants: int) -> [MutationSite] = if max_mutants < 0
+  || sites.len <= max_mutants { sites } else { sites.slice(0, max_mutants) };

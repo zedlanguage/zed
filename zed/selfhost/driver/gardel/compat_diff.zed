@@ -1,0 +1,133 @@
+//! Deterministic `zedc diff --compat` report assembly and JSON/plain rendering.
+//!
+//! Mirrors: crates/zed-driver/src/gardel/compat_diff.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+import driver.gardel.compat_diff_compare.{count_breaking_changes};
+
+import driver.gardel.compat_diff_types.{CompatChange, compat_class_str};
+
+/// Structured report produced by `zedc diff --compat`.
+///
+/// ## Fields
+/// - [old_label]: Base target label.
+/// - [new_label]: Revised target label.
+/// - [compatible]: `true` iff [breaking_count] equals `0`.
+/// - [breaking_count]: Count of breaking deltas.
+/// - [compatible_count]: Count of compatible deltas.
+/// - [changes]: Ordered compatibility deltas.
+struct CompatDiffReport {
+  old_label: Utf8String,
+  new_label: Utf8String,
+  compatible: bool,
+  breaking_count: int,
+  compatible_count: int,
+  changes: [CompatChange],
+}
+
+/// Builds a [CompatDiffReport] from labels and classified [changes].
+///
+/// ## Params
+/// - [old_label]: Base target label.
+/// - [new_label]: Revised target label.
+/// - [changes]: Classified deltas.
+///
+/// ## Returns
+/// Assembled [CompatDiffReport].
+build_compat_diff_report(
+  old_label: Utf8String,
+  new_label: Utf8String,
+  changes: [CompatChange],
+) -> CompatDiffReport {
+  brk = count_breaking_changes(changes);
+  CompatDiffReport(
+    old_label:,
+    new_label:,
+    compatible: brk == 0,
+    breaking_count: brk,
+    compatible_count: changes.len - brk,
+    changes:,
+  )
+}
+
+/// Renders a [CompatDiffReport] in deterministic JSON (`zedc.diff.compat.v1`).
+///
+/// ## Params
+/// - [rep]: Report to render.
+///
+/// ## Returns
+/// RFC 8259 JSON object string.
+render_compat_diff_json(rep: CompatDiffReport) -> Utf8String {
+  compat_str = if rep.compatible { "true" } else { "false" };
+  items = render_changes_json(rep.changes, 0, rep.changes.len, "");
+  "{\"schema\":\"zedc.diff.compat.v1\",\"old\":"
+    ++ json_quote_str(rep.old_label)
+    ++ ",\"new\":"
+    ++ json_quote_str(rep.new_label)
+    ++ ",\"compatible\":"
+    ++ compat_str
+    ++ ",\"breaking_count\":"
+    ++ diag_int_dec(rep.breaking_count)
+    ++ ",\"compatible_count\":"
+    ++ diag_int_dec(rep.compatible_count)
+    ++ ",\"changes\":["
+    ++ items
+    ++ "]}"
+}
+
+/// Iterative JSON array helper for [CompatChange] entries.
+///
+/// ## Params
+/// - [xs]: Change array.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated JSON elements.
+///
+/// ## Returns
+/// Comma-separated JSON objects.
+local render_changes_json(xs: [CompatChange], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem <= 0
+  || idx >= xs.len { acc } else {
+  match xs[idx] {
+    #outOfBounds -> acc,
+    c -> {
+      sep = if idx == 0 { "" } else { "," };
+      obj = "{\"unit\":"
+        ++ json_quote_str(c.unit)
+        ++ ",\"name\":"
+        ++ json_quote_str(c.name)
+        ++ ",\"kind\":"
+        ++ json_quote_str(c.kind)
+        ++ ",\"classification\":"
+        ++ json_quote_str(compat_class_str(c.class))
+        ++ ",\"reason\":"
+        ++ json_quote_str(c.reason)
+        ++ ",\"detail\":"
+        ++ json_quote_str(c.detail)
+        ++ "}";
+      render_changes_json(xs, idx + 1, rem - 1, acc ++ sep ++ obj)
+    },
+  }
+};
+
+/// Renders a [CompatDiffReport] as concise plain text.
+///
+/// ## Params
+/// - [rep]: Report to render.
+///
+/// ## Returns
+/// Human-readable compatibility summary.
+render_compat_diff_plain(rep: CompatDiffReport) -> Utf8String {
+  status = if rep.compatible { "COMPATIBLE" } else { "BREAKING" };
+  "compat diff "
+    ++ rep.old_label
+    ++ ".."
+    ++ rep.new_label
+    ++ ": "
+    ++ status
+    ++ " ("
+    ++ diag_int_dec(rep.breaking_count)
+    ++ " breaking, "
+    ++ diag_int_dec(rep.compatible_count)
+    ++ " compatible)"
+}

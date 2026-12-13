@@ -162,6 +162,20 @@ fn lower_foreign_params(
     out
 }
 
+fn fn_sig_types(
+    ctx: &ZirLowerer<'_>,
+    def_id: DefId,
+) -> (Vec<zed_types::TypeId>, zed_types::TypeId) {
+    match ctx
+        .typed
+        .def_type(def_id)
+        .and_then(|t| ctx.typed.arena.get(t).cloned())
+    {
+        Some(TypeNode::Fn { params, ret }) => (params.to_vec(), ret),
+        _ => (Vec::new(), ctx.typed.arena.any),
+    }
+}
+
 fn register_foreign_stub(
     ctx: &mut ZirLowerer<'_>,
     annot: &Annot,
@@ -185,14 +199,7 @@ fn register_foreign_stub(
         return Ok(());
     }
     let span = ctx.ast.decl_span(inner_id).unwrap_or_else(Span::synthetic);
-    let (fn_param_tys, ret_ty) = match ctx
-        .typed
-        .def_type(def_id)
-        .and_then(|t| ctx.typed.arena.get(t).cloned())
-    {
-        Some(TypeNode::Fn { params: ps, ret }) => (ps.to_vec(), ret),
-        _ => (Vec::new(), ctx.typed.arena.any),
-    };
+    let (fn_param_tys, ret_ty) = fn_sig_types(ctx, def_id);
     let lp = lower_foreign_params(ctx, params, &fn_param_tys, opaque_structs, span);
     let mut ret_fact = lower_type_to_edge_fact(&ctx.typed.arena, ret_ty);
     ret_fact.purity = Purity::Impure;
@@ -206,23 +213,23 @@ fn register_foreign_stub(
         span,
     )?;
     ctx.builder.set_region_results(body_rid, &[ret_vid])?;
-    let sym_or_max = |s: &str| ctx.interner.get(s).map_or(u32::MAX, |id| id.0);
+    let sym = |s: &str| ctx.interner.get(s).map_or(u32::MAX, |id| id.0);
     ctx.builder.record_foreign_import(ZirForeignImport {
         func: fid,
         library,
         symbol,
-        isolated: extract_bool_named(ctx.ast, &annot.args, "isolate", ctx.interner) == Some(true),
-        commutes_all: extract_atom_named(ctx.ast, &annot.args, "commutes", ctx.interner).as_deref()
-            == Some("all"),
+        isolated: matches!(named_arg_expr(ctx.ast, &annot.args, "isolate", ctx.interner), Some(Expr::Bool(true))),
+        commutes_all: matches!(named_arg_expr(ctx.ast, &annot.args, "commutes", ctx.interner), Some(Expr::Atom(s)) if ctx.interner.resolve(*s) == Some("all")),
         params: lp.ffi_params,
         param_consumes: lp.param_consumes,
         ret: classify_ast_ffi_prim(ctx.ast, *ret, ctx.interner, opaque_structs),
         ret_must_consume: type_tree_has_facet(ctx.ast, *ret, ctx.interner, "mustConsume"),
         release_symbol: extract_release_or_abort_sym(ctx.ast, *ret, ctx.interner, foreign_c_syms),
-        lost_atom: sym_or_max("lost"),
-        signal_atom: sym_or_max("signal"),
-        exit_atom: sym_or_max("exit"),
-        none_atom: sym_or_max("none"),
+        lost_atom: sym("lost"),
+        signal_atom: sym("signal"),
+        exit_atom: sym("exit"),
+        none_atom: sym("none"),
+        ret_refinement: crate::ffi::wire::extract_foreign_ret_refinement(ctx.ast, *ret, ctx.interner),
     });
     let _ = ctx.func_ids.insert(def_id, fid);
     ctx.func_meta.insert(
@@ -257,13 +264,15 @@ fn register_c_export_meta(ctx: &mut ZirLowerer<'_>, annot: &Annot, inner_id: Dec
         func: fid,
         c_symbol: extract_str_named(ctx.ast, &annot.args, "name", ctx.interner).unwrap_or_default(),
         zed_name: ctx.interner.resolve_or_empty(*name).to_owned(),
-        arena_mode: extract_bool_named(ctx.ast, &annot.args, "arena", ctx.interner) == Some(true),
+        arena_mode: matches!(
+            named_arg_expr(ctx.ast, &annot.args, "arena", ctx.interner),
+            Some(Expr::Bool(true))
+        ),
     });
 }
 
 fn placeholder_const_for(ty: &ZirType) -> ConstVal {
     match ty {
-        ZirType::Unit => ConstVal::Unit,
         ZirType::Bool => ConstVal::Bool(false),
         ZirType::Int => ConstVal::Int(zed_num::Int::zero()),
         ZirType::F64 => ConstVal::F64(zed_num::CanonF64::new(0.0)),
@@ -292,6 +301,10 @@ fn classify_ast_ffi_prim(
             _ => payload = tid,
         }
     }
+    let payload = match ast.ty(payload) {
+        Some(AstType::Range { base, .. }) => *base,
+        _ => payload,
+    };
     match ast.ty(payload) {
         Some(AstType::Tuple(xs)) if xs.is_empty() => ZirFfiPrim::Void,
         Some(AstType::Name(path)) => match path.last().and_then(|&s| interner.resolve(s)) {
@@ -464,28 +477,4 @@ fn extract_str_named(
         return None;
     };
     Some(interner.resolve(*sym)?.trim_matches('"').to_owned())
-}
-
-fn extract_bool_named(
-    ast: &AstArena,
-    args: &[CallArg],
-    key: &str,
-    interner: &Interner,
-) -> Option<bool> {
-    let Expr::Bool(b) = named_arg_expr(ast, args, key, interner)? else {
-        return None;
-    };
-    Some(*b)
-}
-
-fn extract_atom_named(
-    ast: &AstArena,
-    args: &[CallArg],
-    key: &str,
-    interner: &Interner,
-) -> Option<String> {
-    let Expr::Atom(sym) = named_arg_expr(ast, args, key, interner)? else {
-        return None;
-    };
-    interner.resolve(*sym).map(ToOwned::to_owned)
 }

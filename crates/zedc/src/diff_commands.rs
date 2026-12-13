@@ -28,6 +28,9 @@ pub(crate) struct DiffExtraOptions {
     /// Emit a deterministic `--dry-run` external effect plan preview for `<new>`.
     #[arg(long)]
     pub(crate) dry_run: bool,
+    /// Classify exported API/ABI changes as `Compatible` vs `Breaking` (exit non-zero if breaking).
+    #[arg(long)]
+    pub(crate) compat: bool,
 }
 
 /// CLI arguments for `zedc diff`.
@@ -65,18 +68,24 @@ pub(crate) fn cmd_diff(args: DiffArgs) -> Result<String> {
 /// Executes `zedc diff` with optional `--dry-run` effect-plan preview and
 /// `capability_escalation` authority auditing.
 pub(crate) fn cmd_diff_with_options(args: DiffArgs, extra: DiffExtraOptions) -> Result<String> {
-    let (old_path, new_path) = resolve_diff_paths(&args.old, args.new.as_deref())?;
+    let mode = crate::syntax_mode_flag(args.dot_assign);
+    let (old_s, new_s) = resolve_diff_specs(&args.old, args.new.as_deref())?;
+    if extra.compat {
+        return crate::trace_commands::cmd_diff_compat(&old_s, &new_s, args.json, mode);
+    }
+    let (old_path, new_path) = (PathBuf::from(&old_s), PathBuf::from(&new_s));
     let (_, old_src) = read_source(&old_path)?;
     let (_, new_src) = read_source(&new_path)?;
-    let mode = crate::syntax_mode_flag(args.dot_assign);
+    let old_s = old_path.display().to_string();
+    let new_s = new_path.display().to_string();
     let changes = compute_semantic_diff(&old_src, &new_src, mode)?;
-    let old_spec = extract_module_spec(&old_path.display().to_string(), &old_src, mode).ok();
-    let new_spec = extract_module_spec(&new_path.display().to_string(), &new_src, mode).ok();
+    let old_spec = extract_module_spec(&old_s, &old_src, mode).ok();
+    let new_spec = extract_module_spec(&new_s, &new_src, mode).ok();
     let authority = match (&old_spec, &new_spec) {
         (Some(o), Some(n)) => compute_authority_diff(o, n),
         _ => AuthorityDiffSummary::default(),
     };
-    let effect_plan = if extra.dry_run {
+    let plan = if extra.dry_run {
         new_spec
             .as_ref()
             .map(preview_dry_run_effects)
@@ -84,33 +93,44 @@ pub(crate) fn cmd_diff_with_options(args: DiffArgs, extra: DiffExtraOptions) -> 
     } else {
         Vec::new()
     };
+    let ctx = DiffRenderCtx {
+        old: &old_s,
+        new: &new_s,
+        changes: &changes,
+        impact: args.impact,
+        authority: &authority,
+        dry_run: extra.dry_run,
+        effect_plan: &plan,
+    };
     if args.json {
-        return Ok(render_diff_json(
-            &old_path,
-            &new_path,
-            &changes,
-            args.impact,
-            &authority,
-            extra.dry_run,
-            &effect_plan,
-        ));
+        return Ok(render_diff_json(&ctx));
     }
-    if changes.is_empty() && !authority.capability_escalation && !extra.dry_run {
-        return Ok(format!(
-            "diff {}..{}: 0 semantic changes",
-            old_path.display(),
-            new_path.display()
-        ));
+    Ok(render_diff_plain(&ctx))
+}
+
+struct DiffRenderCtx<'a> {
+    old: &'a str,
+    new: &'a str,
+    changes: &'a [SemanticChange],
+    impact: bool,
+    authority: &'a AuthorityDiffSummary,
+    dry_run: bool,
+    effect_plan: &'a [DryRunEffectStep],
+}
+
+fn render_diff_plain(r: &DiffRenderCtx<'_>) -> String {
+    if r.changes.is_empty() && !r.authority.capability_escalation && !r.dry_run {
+        return format!("diff {}..{}: 0 semantic changes", r.old, r.new);
     }
     let mut out = format!(
         "diff {}..{}: {} semantic change(s) (capability_escalation={})",
-        old_path.display(),
-        new_path.display(),
-        changes.len(),
-        authority.capability_escalation
+        r.old,
+        r.new,
+        r.changes.len(),
+        r.authority.capability_escalation
     );
-    for c in &changes {
-        if args.impact {
+    for c in r.changes {
+        if r.impact {
             let _ = write!(
                 out,
                 "\n  [{}] {} {} (breaking={}, safety={})",
@@ -120,32 +140,32 @@ pub(crate) fn cmd_diff_with_options(args: DiffArgs, extra: DiffExtraOptions) -> 
             let _ = write!(out, "\n  [{}] {} {}", c.change, c.kind, c.name);
         }
     }
-    if extra.dry_run {
+    if r.dry_run {
         let _ = write!(
             out,
             "\n  dry-run effect plan: {} step(s)",
-            effect_plan.len()
+            r.effect_plan.len()
         );
-        for step in &effect_plan {
+        for s in r.effect_plan {
             let _ = write!(
                 out,
                 "\n    #{}: {} -> {} (writes={}, idempotent={})",
-                step.seq, step.function, step.capability, step.writes_external, step.idempotent
+                s.seq, s.function, s.capability, s.writes_external, s.idempotent
             );
         }
     }
-    Ok(out)
+    out
 }
 
-fn resolve_diff_paths(old: &str, new: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+fn resolve_diff_specs(old: &str, new: Option<&Path>) -> Result<(String, String)> {
     if let Some(n) = new {
-        return Ok((PathBuf::from(old), n.to_path_buf()));
+        return Ok((old.to_owned(), n.display().to_string()));
     }
     if let Some((a, b)) = old.split_once("..")
         && !a.is_empty()
         && !b.is_empty()
     {
-        return Ok((PathBuf::from(a), PathBuf::from(b)));
+        return Ok((a.to_owned(), b.to_owned()));
     }
     bail!("expected `<old> <new>` or `<old>..<new>` for `zedc diff`")
 }
@@ -162,23 +182,27 @@ pub(crate) fn compute_semantic_diff(
     let old_zir = try_alpha_func_hashes(old_src, mode);
     let new_zir = try_alpha_func_hashes(new_src, mode);
     let mut changes = Vec::new();
+    let push = |out: &mut Vec<SemanticChange>, name: &str, kind, change, breaking, safety| {
+        out.push(SemanticChange {
+            name: name.to_owned(),
+            kind,
+            change,
+            breaking,
+            repair_safety: safety,
+        });
+    };
     for (name, (kind, old_sigs, old_bodies)) in &old_map {
         match new_map.get(name) {
-            None => changes.push(SemanticChange {
-                name: name.clone(),
-                kind,
-                change: "removed",
-                breaking: true,
-                repair_safety: "manual-review",
-            }),
-            Some((new_kind, new_sigs, _)) if new_kind != kind || old_sigs != new_sigs => {
-                changes.push(SemanticChange {
-                    name: name.clone(),
+            None => push(&mut changes, name, kind, "removed", true, "manual-review"),
+            Some((nk, ns, _)) if nk != kind || old_sigs != ns => {
+                push(
+                    &mut changes,
+                    name,
                     kind,
-                    change: "signature-changed",
-                    breaking: true,
-                    repair_safety: "needs-callsite-update",
-                });
+                    "signature-changed",
+                    true,
+                    "needs-callsite-update",
+                );
             }
             Some((_, _, new_bodies)) => {
                 let body_changed = match (old_zir.get(name), new_zir.get(name)) {
@@ -186,26 +210,14 @@ pub(crate) fn compute_semantic_diff(
                     _ => old_bodies != new_bodies,
                 };
                 if body_changed {
-                    changes.push(SemanticChange {
-                        name: name.clone(),
-                        kind,
-                        change: "body-changed",
-                        breaking: false,
-                        repair_safety: "auto-safe",
-                    });
+                    push(&mut changes, name, kind, "body-changed", false, "auto-safe");
                 }
             }
         }
     }
     for (name, (kind, _, _)) in &new_map {
         if !old_map.contains_key(name) {
-            changes.push(SemanticChange {
-                name: name.clone(),
-                kind,
-                change: "added",
-                breaking: false,
-                repair_safety: "auto-safe",
-            });
+            push(&mut changes, name, kind, "added", false, "auto-safe");
         }
     }
     Ok(changes)
@@ -268,12 +280,14 @@ fn index_canonical_decls(source: &str, mode: SyntaxMode) -> Result<IndexedDecls>
     Ok(map)
 }
 
+type DeclEntryTuple = (&'static str, String, String, String);
+
 fn extract_public_decl_entries(
     arena: &zed_syntax::ast::AstArena,
     id: zed_syntax::ast::DeclId,
     interner: &Interner,
     mode: SyntaxMode,
-) -> Vec<(&'static str, String, String, String)> {
+) -> Vec<DeclEntryTuple> {
     match arena.decl(id) {
         Some(Decl::Function {
             name,
@@ -283,9 +297,8 @@ fn extract_public_decl_entries(
             local: false,
             ..
         }) => {
-            let n = interner.resolve_or_empty(*name).to_owned();
-            let (sig, b) = format_callable_sig_body(arena, interner, params, *ret_ty, *body, mode);
-            vec![("fn", n, sig, b)]
+            let (s, b) = format_callable_sig_body(arena, interner, params, *ret_ty, *body, mode);
+            vec![("fn", interner.resolve_or_empty(*name).to_owned(), s, b)]
         }
         Some(Decl::Method {
             receiver,
@@ -299,18 +312,68 @@ fn extract_public_decl_entries(
             let n = format!(
                 "{}.{}",
                 interner.resolve_or_empty(*receiver),
-                interner.resolve_or_empty(*name),
+                interner.resolve_or_empty(*name)
             );
-            let (sig, b) = format_callable_sig_body(arena, interner, params, *ret_ty, *body, mode);
-            vec![("method", n, sig, b)]
+            let (s, b) = format_callable_sig_body(arena, interner, params, *ret_ty, *body, mode);
+            vec![("method", n, s, b)]
         }
+        Some(Decl::Bind {
+            targets,
+            ty,
+            value,
+            local: false,
+        }) => {
+            let sig = ty.map_or_else(|| "_".to_owned(), |t| format_type(arena, interner, t));
+            let b = format_expr_with_mode(arena, interner, *value, mode);
+            targets
+                .iter()
+                .filter_map(|t| match t {
+                    BindTarget::Name(s) => Some((
+                        "value",
+                        interner.resolve_or_empty(*s).to_owned(),
+                        sig.clone(),
+                        b.clone(),
+                    )),
+                    BindTarget::Wild => None,
+                })
+                .collect()
+        }
+        other => extract_nominal_entry(arena, interner, other)
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn extract_nominal_entry(
+    arena: &zed_syntax::ast::AstArena,
+    interner: &Interner,
+    decl: Option<&Decl>,
+) -> Option<DeclEntryTuple> {
+    match decl {
         Some(Decl::Struct {
             name,
             fields,
             local: false,
             ..
         }) => {
-            vec![extract_struct_decl_entry(arena, interner, *name, fields)]
+            let sig = fields
+                .iter()
+                .filter_map(|f| match f {
+                    StructField::Typed { name, ty, .. } => Some(format!(
+                        "{}:{}",
+                        interner.resolve_or_empty(*name),
+                        format_type(arena, interner, *ty)
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            Some((
+                "struct",
+                interner.resolve_or_empty(*name).to_owned(),
+                sig.clone(),
+                sig,
+            ))
         }
         Some(Decl::TypeAlias {
             name,
@@ -318,9 +381,13 @@ fn extract_public_decl_entries(
             local: false,
             ..
         }) => {
-            let n = interner.resolve_or_empty(*name).to_owned();
             let t = format_type(arena, interner, *ty);
-            vec![("type", n, t.clone(), t)]
+            Some((
+                "type",
+                interner.resolve_or_empty(*name).to_owned(),
+                t.clone(),
+                t,
+            ))
         }
         Some(Decl::Interface {
             name,
@@ -328,89 +395,30 @@ fn extract_public_decl_entries(
             local: false,
             ..
         }) => {
-            vec![extract_interface_decl_entry(
-                arena, interner, *name, members,
-            )]
-        }
-        Some(Decl::Bind {
-            targets,
-            ty,
-            value,
-            local: false,
-        }) => extract_bind_decl_entries(arena, interner, targets, *ty, *value, mode),
-        _ => Vec::new(),
-    }
-}
-
-fn extract_struct_decl_entry(
-    arena: &zed_syntax::ast::AstArena,
-    interner: &Interner,
-    name: zed_intern::SymId,
-    fields: &[StructField],
-) -> (&'static str, String, String, String) {
-    let n = interner.resolve_or_empty(name).to_owned();
-    let f_str: Vec<String> = fields
-        .iter()
-        .filter_map(|f| match f {
-            StructField::Typed { name, ty, .. } => Some(format!(
-                "{}:{}",
-                interner.resolve_or_empty(*name),
-                format_type(arena, interner, *ty)
-            )),
-            _ => None,
-        })
-        .collect();
-    let sig = f_str.join(",");
-    ("struct", n, sig.clone(), sig)
-}
-
-fn extract_interface_decl_entry(
-    arena: &zed_syntax::ast::AstArena,
-    interner: &Interner,
-    name: zed_intern::SymId,
-    members: &[InterfaceMember],
-) -> (&'static str, String, String, String) {
-    let n = interner.resolve_or_empty(name).to_owned();
-    let m_str: Vec<String> = members
-        .iter()
-        .filter_map(|m| match m {
-            InterfaceMember::Field { name, ty, .. } => Some(format!(
-                "{}:{}",
-                interner.resolve_or_empty(*name),
-                format_type(arena, interner, *ty)
-            )),
-            InterfaceMember::Law { name, .. } => {
-                Some(format!("law:{}", interner.resolve_or_empty(*name)))
-            }
-            InterfaceMember::Import { .. } => None,
-        })
-        .collect();
-    let sig = m_str.join(",");
-    ("interface", n, sig.clone(), sig)
-}
-
-fn extract_bind_decl_entries(
-    arena: &zed_syntax::ast::AstArena,
-    interner: &Interner,
-    targets: &[BindTarget],
-    ty: Option<zed_syntax::ast::TypeId>,
-    value: zed_syntax::ast::ExprId,
-    mode: SyntaxMode,
-) -> Vec<(&'static str, String, String, String)> {
-    let sig = ty.map_or_else(|| "_".to_owned(), |t| format_type(arena, interner, t));
-    let b_str = format_expr_with_mode(arena, interner, value, mode);
-    targets
-        .iter()
-        .filter_map(|t| match t {
-            BindTarget::Name(sym) => Some((
-                "value",
-                interner.resolve_or_empty(*sym).to_owned(),
+            let sig = members
+                .iter()
+                .filter_map(|m| match m {
+                    InterfaceMember::Field { name, ty, .. } => Some(format!(
+                        "{}:{}",
+                        interner.resolve_or_empty(*name),
+                        format_type(arena, interner, *ty)
+                    )),
+                    InterfaceMember::Law { name, .. } => {
+                        Some(format!("law:{}", interner.resolve_or_empty(*name)))
+                    }
+                    InterfaceMember::Import { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            Some((
+                "interface",
+                interner.resolve_or_empty(*name).to_owned(),
                 sig.clone(),
-                b_str.clone(),
-            )),
-            BindTarget::Wild => None,
-        })
-        .collect()
+                sig,
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn format_callable_sig_body(
@@ -432,37 +440,33 @@ fn format_callable_sig_body(
     (format!("({})->{r_str}", p_str.join(",")), b_str)
 }
 
-fn render_diff_json(
-    old_path: &Path,
-    new_path: &Path,
-    changes: &[SemanticChange],
-    impact: bool,
-    authority: &AuthorityDiffSummary,
-    dry_run: bool,
-    effect_plan: &[DryRunEffectStep],
-) -> String {
+fn render_diff_json(r: &DiffRenderCtx<'_>) -> String {
     let mut w = JsonWriter::with_capacity(640);
     w.begin_obj();
     w.field_str("schema", "zedc.diff.v1");
-    w.field_str("old", &old_path.display().to_string());
-    w.field_str("new", &new_path.display().to_string());
-    w.field_bool("impact", impact);
-    w.field_bool("dry_run", dry_run);
-    w.field_bool("capability_escalation", authority.capability_escalation);
+    w.field_str("old", r.old);
+    w.field_str("new", r.new);
+    w.field_bool("impact", r.impact);
+    w.field_bool("dry_run", r.dry_run);
+    w.field_bool("capability_escalation", r.authority.capability_escalation);
     for (field, items) in [
-        ("widened_capabilities", &authority.widened_capabilities),
-        ("narrowed_capabilities", &authority.narrowed_capabilities),
-        ("widened_effects", &authority.widened_effects),
-        ("added_foreign", &authority.added_foreign),
-        ("added_assume", &authority.added_assume),
-        ("added_bug", &authority.added_bug),
+        ("widened_capabilities", &r.authority.widened_capabilities),
+        ("narrowed_capabilities", &r.authority.narrowed_capabilities),
+        ("widened_effects", &r.authority.widened_effects),
+        ("added_foreign", &r.authority.added_foreign),
+        ("added_assume", &r.authority.added_assume),
+        ("added_bug", &r.authority.added_bug),
     ] {
-        write_str_arr(&mut w, field, items);
+        w.begin_field_arr(field);
+        for item in items {
+            w.str_val(item);
+        }
+        w.end_arr();
     }
-    let breaking = changes.iter().filter(|c| c.breaking).count() as u64;
+    let breaking = r.changes.iter().filter(|c| c.breaking).count() as u64;
     w.field_u64("breaking_count", breaking);
     w.begin_field_arr("changes");
-    for c in changes {
+    for c in r.changes {
         w.begin_obj();
         w.field_str("name", &c.name);
         w.field_str("kind", c.kind);
@@ -472,9 +476,9 @@ fn render_diff_json(
         w.end_obj();
     }
     w.end_arr();
-    if dry_run {
+    if r.dry_run {
         w.begin_field_arr("effect_plan");
-        for step in effect_plan {
+        for step in r.effect_plan {
             w.begin_obj();
             w.field_usize("seq", step.seq);
             w.field_str("function", &step.function);
@@ -487,12 +491,4 @@ fn render_diff_json(
     }
     w.end_obj();
     w.finish()
-}
-
-fn write_str_arr(w: &mut JsonWriter, field: &str, items: &[String]) {
-    w.begin_field_arr(field);
-    for item in items {
-        w.str_val(item);
-    }
-    w.end_arr();
 }

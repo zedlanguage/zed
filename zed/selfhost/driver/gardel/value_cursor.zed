@@ -1,0 +1,67 @@
+//! Deterministic structured value traversal cursor with private-field redaction.
+//!
+//! Mirrors: crates/zed-driver/src/gardel/value_cursor.rs 1-to-1 (`PortCaps = []`).
+
+/// Named key-value record field entry inspected by [ValueFieldCursor].
+///
+/// ## Fields
+/// - [name]: Field identifier.
+/// - [value_repr]: Canonical formatted field value.
+struct ValueFieldEntry { name: Utf8String, value_repr: Utf8String }
+
+/// Redacted structured value record view hiding private `local` fields.
+///
+/// ## Fields
+/// - [entries]: All record fields.
+/// - [redacted]: Private field names that cannot be read or listed.
+struct ValueFieldCursor { entries: [ValueFieldEntry], redacted: [Utf8String] }
+
+/// Returns `true` iff [name] appears in [redacted].
+///
+/// ## Params
+/// - [redacted]: Redacted private field list.
+/// - [name]: Candidate field name.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+///
+/// ## Returns
+/// `true` when [name] is redacted.
+local is_redacted(redacted: [Utf8String], name: Utf8String, idx: int, rem: int) -> bool = if rem <= 0
+  || idx >= redacted.len { false } else {
+  match redacted[idx] {
+    #outOfBounds -> false,
+    r -> if r == name { true } else { is_redacted(redacted, name, idx + 1, rem - 1) },
+  }
+};
+
+/// Reads public field [name] from [vc], returning `#redacted` when hidden or `#notFound` when absent.
+///
+/// ## Params
+/// - [vc]: Active [ValueFieldCursor].
+/// - [name]: Requested field name.
+///
+/// ## Returns
+/// Field representation string, `#redacted`, or `#notFound`.
+value_cursor_get_field(vc: ValueFieldCursor, name: Utf8String) -> Utf8String
+  | #redacted
+  | #notFound = if is_redacted(vc.redacted, name, 0, vc.redacted.len) { #redacted } else {
+  lookup_entry_step(vc.entries, name, 0, vc.entries.len)
+};
+
+/// Recursive entry lookup helper.
+///
+/// ## Params
+/// - [entries]: Field array.
+/// - [name]: Target field name.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+///
+/// ## Returns
+/// Matching field representation or `#notFound`.
+local lookup_entry_step(entries: [ValueFieldEntry], name: Utf8String, idx: int, rem: int) -> Utf8String
+  | #notFound = if rem <= 0 || idx >= entries.len { #notFound } else {
+  match entries[idx] {
+    #outOfBounds -> #notFound,
+    e -> if e.name == name { e.value_repr } else { lookup_entry_step(entries, name, idx + 1, rem - 1) },
+  }
+};

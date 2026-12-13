@@ -1,0 +1,94 @@
+//! Port-capability mapping and C ABI alignment solver for `zedc diff --compat`.
+//!
+//! Mirrors: crates/zed-driver/src/gardel/compat_diff_extract.rs 1-to-1 (`PortCaps = []`).
+
+/// Maps host port field names (`"stdout"`, `"fs"`, `"clock"`, `"net"`, ...) to canonical port names.
+///
+/// ## Params
+/// - [field]: Member field identifier.
+///
+/// ## Returns
+/// Canonical port name, or `#none`.
+port_name_from_field(field: Utf8String) -> Utf8String | #none = if field == "stdout"
+  || field == "stderr"
+  || field == "stdin" { "Stdio" } else if field == "fs"
+  || field == "readFile"
+  || field == "writeFile"
+  || field == "fileRead"
+  || field == "fileWrite" { "Fs" } else if field == "net"
+  || field == "tcp"
+  || field == "udp"
+  || field == "socket" { "Net" } else if field == "clock" || field == "now" || field == "monotonic" {
+  "Clock"
+} else if field == "random" || field == "seededRandom" { "Random" } else if field == "proc"
+  || field == "spawn" { "Proc" } else if field == "log" { "Log" } else if field == "store" {
+  "Store"
+} else if field == "pmu" { "Pmu" } else { #none };
+
+/// Rounds byte [offset] upward to power-of-two [align] (`align <= 0` returns [offset]).
+///
+/// ## Params
+/// - [offset]: Current struct byte offset.
+/// - [align]: Required positive alignment.
+///
+/// ## Returns
+/// Aligned byte offset.
+compat_align_up(offset: int, align: int) -> int = if align <= 1 { offset } else {
+  rem = offset mod align;
+  if rem == 0 { offset } else { offset + (align - rem) }
+};
+
+/// Computed C ABI `(size, align)` summary for a struct layout.
+///
+/// ## Fields
+/// - [size]: Total padded byte size.
+/// - [align]: Overall struct byte alignment.
+struct CompatStructLayout { size: int, align: int }
+
+/// Computes total C ABI `(size, align)` from parallel field sizes [sizes] and alignments [aligns].
+///
+/// ## Params
+/// - [sizes]: Per-field byte sizes.
+/// - [aligns]: Per-field alignments.
+/// - [pack]: Optional `@packed(n)` cap (`0` disables packing).
+/// - [min_align]: Optional `@align(n)` minimum (`1` default).
+///
+/// ## Returns
+/// Solved [CompatStructLayout].
+solve_compat_struct_layout(sizes: [int], aligns: [int], pack: int, min_align: int) -> CompatStructLayout {
+  base_al = if min_align > 1 { min_align } else { 1 };
+  st = solve_layout_step(sizes, aligns, pack, 0, sizes.len, 0, base_al);
+  CompatStructLayout(size: compat_align_up(st.size, st.align), align: st.align)
+}
+
+/// Iterative layout step folding fields into `(offset, max_align)`.
+///
+/// ## Params
+/// - [sizes]: Field sizes.
+/// - [aligns]: Field alignments.
+/// - [pack]: Pack cap (`0` = none).
+/// - [idx]: Current field index.
+/// - [rem]: Remaining fuel.
+/// - [offset]: Running byte offset.
+/// - [max_al]: Running max alignment.
+///
+/// ## Returns
+/// Unpadded `(offset, max_al)` pair in [CompatStructLayout].
+local solve_layout_step(
+  sizes: [int],
+  aligns: [int],
+  pack: int,
+  idx: int,
+  rem: int,
+  offset: int,
+  max_al: int,
+) -> CompatStructLayout = if rem <= 0 || idx >= sizes.len {
+  CompatStructLayout(size: offset, align: max_al)
+} else {
+  fsz = match sizes[idx] { #outOfBounds -> 0, v -> v };
+  fal = match aligns[idx] { #outOfBounds -> 1, v -> if v > 1 { v } else { 1 } };
+  eff = if pack > 0 && fal > pack { pack } else { fal };
+  next_off = compat_align_up(offset, eff) + fsz;
+  next_al = if eff > max_al { eff } else { max_al };
+  solve_layout_step(sizes, aligns, pack, idx + 1, rem - 1, next_off, next_al)
+};

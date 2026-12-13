@@ -97,6 +97,7 @@ fn gen_foreign_imports(n: usize) -> Vec<ZirForeignImport> {
             signal_atom: 11,
             exit_atom: 12,
             none_atom: u32::MAX,
+            ret_refinement: None,
         })
         .collect()
 }

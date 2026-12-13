@@ -115,6 +115,10 @@ impl RtPortHost for MockPortHost {
         if let Some(fault) = self.faults.next_fault(FaultTarget::Clock) {
             return Err(fault.to_port_error("clock.now", ""));
         }
+        if let Some(reading) = self.clock_queue.pop_front() {
+            self.clock = crate::port_policy::ManualClock::from_reading(reading);
+            return Ok(reading);
+        }
         if self.clock_ticked {
             self.advance_ns(self.clock_step_ns);
         } else {

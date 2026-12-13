@@ -262,11 +262,11 @@ fn doc_site_alpha_zir_verdict_cache_mutate_and_cover() -> Result<()> {
     let mcmd = "test mut.zed --dot-assign --mutate --json --cache-dir verdicts";
     let m1 = dir.json(mcmd)?;
     assert_eq!(m1["schema"], "zedc.mutate.v1");
-    assert_eq!(m1["total"], 1);
-    assert_eq!(m1["killed"], 1);
+    assert_eq!(m1["total"], 2);
+    assert_eq!(m1["killed"], 2);
     assert_eq!(m1["survived"], 0);
     let keys = sorted_files(&dir.0.join("verdicts"))?;
-    assert_eq!(keys.len(), 2);
+    assert_eq!(keys.len(), 3);
 
     let renamed = "// renamed\ninc(x: int) -> int = {\n  v2 = x + 1;\n  v2\n} test { 5 -> 6 }\n";
     dir.write("mut.zed", renamed)?;

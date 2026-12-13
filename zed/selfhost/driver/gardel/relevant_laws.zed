@@ -1,0 +1,99 @@
+//! Deterministic `relevant_laws` law model and JSON/plain renderer (`zedc query --relevant-laws`).
+//!
+//! Mirrors: crates/zed-driver/src/gardel/relevant_laws.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+/// Law category reported by `relevant_laws`.
+type LawCategory = #algebraic | #refinement | #security;
+
+/// Returns the lowercase string tag for [cat].
+///
+/// ## Params
+/// - [cat]: Law category.
+///
+/// ## Returns
+/// `"algebraic"`, `"refinement"`, or `"security"`.
+law_category_str(cat: LawCategory) -> Utf8String = match cat {
+  #algebraic -> "algebraic",
+  #refinement -> "refinement",
+  #security -> "security",
+};
+
+/// One active algebraic, refinement, or security law entry.
+///
+/// ## Fields
+/// - [category]: Law category.
+/// - [id]: Canonical stable law identifier.
+/// - [name]: Human-readable law title.
+/// - [formula]: Concise formal statement.
+/// - [source]: Provenance source tag.
+struct RelevantLaw {
+  category: LawCategory,
+  id: Utf8String,
+  name: Utf8String,
+  formula: Utf8String,
+  source: Utf8String,
+}
+
+/// Renders a list of [RelevantLaw] items as deterministic JSON (`zedc.relevant_laws.v1`).
+///
+/// ## Params
+/// - [file]: Source file label.
+/// - [target]: Queried declaration or expression label.
+/// - [target_kind]: Resolved kind (`"fn"`, `"method"`, `"foreign"`, `"struct"`, `"expr"`).
+/// - [laws]: Active laws list.
+///
+/// ## Returns
+/// RFC 8259 JSON string.
+render_relevant_laws_json(
+  file: Utf8String,
+  target: Utf8String,
+  target_kind: Utf8String,
+  laws: [RelevantLaw],
+) -> Utf8String {
+  items = render_laws_step(laws, 0, laws.len, "");
+  "{\"schema\":\"zedc.relevant_laws.v1\",\"file\":"
+    ++ json_quote_str(file)
+    ++ ",\"target\":"
+    ++ json_quote_str(target)
+    ++ ",\"target_kind\":"
+    ++ json_quote_str(target_kind)
+    ++ ",\"law_count\":"
+    ++ diag_int_dec(laws.len)
+    ++ ",\"laws\":["
+    ++ items
+    ++ "]}"
+}
+
+/// Iterative JSON array builder for [RelevantLaw] entries.
+///
+/// ## Params
+/// - [laws]: Law array.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated JSON string.
+///
+/// ## Returns
+/// Comma-separated JSON objects.
+local render_laws_step(laws: [RelevantLaw], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem <= 0
+  || idx >= laws.len { acc } else {
+  match laws[idx] {
+    #outOfBounds -> acc,
+    lw -> {
+      sep = if idx == 0 { "" } else { "," };
+      obj = "{\"category\":"
+        ++ json_quote_str(law_category_str(lw.category))
+        ++ ",\"id\":"
+        ++ json_quote_str(lw.id)
+        ++ ",\"name\":"
+        ++ json_quote_str(lw.name)
+        ++ ",\"formula\":"
+        ++ json_quote_str(lw.formula)
+        ++ ",\"source\":"
+        ++ json_quote_str(lw.source)
+        ++ "}";
+      render_laws_step(laws, idx + 1, rem - 1, acc ++ sep ++ obj)
+    },
+  }
+};

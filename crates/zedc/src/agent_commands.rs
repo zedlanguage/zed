@@ -9,8 +9,9 @@ use clap::{Args, Subcommand};
 use zed_driver::{
     DEFAULT_AROUND_RADIUS, EditOp, EditOptions, QueryMode, ViewMode, ViewOptions,
     dev_snapshot_file, edit_file, get_skill_topic, parse_param_spec, query_file,
-    query_typed_holes_file, render_dev_snapshot, render_edit, render_query, render_skill_slice,
-    render_skills_list, render_typed_holes, render_view, view_source,
+    query_relevant_laws, query_typed_holes_file, render_dev_snapshot, render_edit, render_query,
+    render_relevant_laws, render_skill_slice, render_skills_list, render_typed_holes, render_view,
+    view_source,
 };
 
 use crate::commands::read_source;
@@ -99,8 +100,11 @@ pub(crate) struct QueryArgs {
     #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "by_hash", "holes"])]
     pub(crate) duplicates: bool,
     /// Report all typed `?` expression and type-annotation holes with candidates and repairs.
-    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "by_hash", "duplicates"])]
+    #[arg(long, conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "by_hash", "duplicates", "relevant_laws"])]
     pub(crate) holes: bool,
+    /// Return algebraic, refinement, and security laws active on a named declaration or expression.
+    #[arg(long = "relevant-laws", alias = "relevant_laws", value_name = "TARGET", conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "by_hash", "duplicates", "holes"])]
+    pub(crate) relevant_laws: Option<String>,
     /// Parse input using default-local / dot-exposed (`R9-04`) syntax mode.
     #[arg(long)]
     pub(crate) dot_assign: bool,
@@ -192,6 +196,12 @@ pub(crate) fn cmd_view(args: ViewArgs) -> Result<String> {
 }
 
 pub(crate) fn cmd_query(args: QueryArgs) -> Result<String> {
+    if let Some(target) = args.relevant_laws {
+        let (name, source) = read_source(&args.file)?;
+        let syntax_mode = crate::syntax_mode_flag(args.dot_assign);
+        let rep = query_relevant_laws(&name, &source, &target, syntax_mode)?;
+        return Ok(render_relevant_laws(&rep, args.json));
+    }
     if args.holes {
         let syntax_mode = crate::syntax_mode_flag(args.dot_assign);
         let out = query_typed_holes_file(&args.file, syntax_mode)?;

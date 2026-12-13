@@ -1,0 +1,113 @@
+//! Per-module and per-function Trust-Boundary Summary Box extraction and HTML/Markdown rendering.
+//!
+//! Mirrors: crates/zed-driver/src/doc_site/trust_box.rs 1-to-1 in pure `DotAssign` (`PortCaps = []`).
+
+/// Concise trust-boundary summary attached to a documented module or declaration.
+///
+/// ## Fields
+/// - [required_ports]: Required capability port names (`Stdio`, `Fs`, `Net`, `Clock`, ...).
+/// - [foreign_boundaries]: `@foreign("lib", "sym")` boundaries referenced or declared.
+/// - [cryptosafe]: `true` when `@cryptosafe` constant-time checking is active.
+/// - [unhandled_failure_atoms]: Escaping failure atoms in return types.
+struct DocTrustBoundary {
+  required_ports: [Utf8String],
+  foreign_boundaries: [Utf8String],
+  cryptosafe: bool,
+  unhandled_failure_atoms: [Utf8String],
+}
+
+/// Returns `true` iff [tb] requires zero ports, zero FFI boundaries, and emits zero failure atoms.
+///
+/// ## Params
+/// - [tb]: Trust-boundary metadata.
+///
+/// ## Returns
+/// `true` for pure total closed scopes.
+trust_boundary_is_pure_closed(tb: DocTrustBoundary) -> bool = tb.required_ports.len == 0
+  && tb.foreign_boundaries.len == 0
+  && tb.unhandled_failure_atoms.len == 0;
+
+/// Joins [xs] with `", "`, or returns [empty_label] when empty.
+///
+/// ## Params
+/// - [xs]: Item list.
+/// - [empty_label]: Fallback text when empty.
+///
+/// ## Returns
+/// Joined display string.
+local join_or_none(xs: [Utf8String], empty_label: Utf8String) -> Utf8String = if xs.len == 0 {
+  empty_label
+} else { join_items_step(xs, 0, xs.len, "") };
+
+/// Recursive comma join helper.
+///
+/// ## Params
+/// - [xs]: String items.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated prefix.
+///
+/// ## Returns
+/// Joined string.
+local join_items_step(xs: [Utf8String], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem <= 0
+  || idx >= xs.len { acc } else {
+  match xs[idx] {
+    #outOfBounds -> acc,
+    s -> {
+      sep = if idx == 0 { "" } else { ", " };
+      join_items_step(xs, idx + 1, rem - 1, acc ++ sep ++ s)
+    },
+  }
+};
+
+/// Renders a concise HTML `<aside class="trust-boundary-box">` summary box.
+///
+/// ## Params
+/// - [scope]: Scope label (`"module"` or declaration name).
+/// - [tb]: Trust-boundary summary.
+///
+/// ## Returns
+/// HTML markup string.
+render_trust_boundary_html(scope: Utf8String, tb: DocTrustBoundary) -> Utf8String {
+  ports = join_or_none(tb.required_ports, "none (pure)");
+  foreign = join_or_none(tb.foreign_boundaries, "none");
+  crypto = if tb.cryptosafe { "yes (@cryptosafe)" } else { "no" };
+  atoms = join_or_none(tb.unhandled_failure_atoms, "none (total)");
+  "<aside class=\"trust-boundary-box\">\n<div class=\"trust-boundary-title\">Trust-Boundary Summary ("
+    ++ scope
+    ++ ")</div>\n<dl class=\"trust-boundary-grid\"><dt>Required Ports</dt><dd><code>"
+    ++ ports
+    ++ "</code></dd><dt>@foreign Boundaries</dt><dd><code>"
+    ++ foreign
+    ++ "</code></dd><dt>@cryptosafe</dt><dd><code>"
+    ++ crypto
+    ++ "</code></dd><dt>Unhandled Failure Atoms</dt><dd><code>"
+    ++ atoms
+    ++ "</code></dd></dl>\n</aside>\n"
+}
+
+/// Renders a concise CommonMark **Trust-Boundary Summary Box** blockquote.
+///
+/// ## Params
+/// - [scope]: Scope label (`"module"` or declaration name).
+/// - [tb]: Trust-boundary summary.
+///
+/// ## Returns
+/// Markdown blockquote string.
+render_trust_boundary_markdown(scope: Utf8String, tb: DocTrustBoundary) -> Utf8String {
+  ports = join_or_none(tb.required_ports, "none (pure)");
+  foreign = join_or_none(tb.foreign_boundaries, "none");
+  crypto = if tb.cryptosafe { "yes (`@cryptosafe`)" } else { "no" };
+  atoms = join_or_none(tb.unhandled_failure_atoms, "none (total)");
+  "> **Trust-Boundary Summary ("
+    ++ scope
+    ++ ")**\n> - **Required Ports:** `"
+    ++ ports
+    ++ "`\n> - **`@foreign` Boundaries:** `"
+    ++ foreign
+    ++ "`\n> - **`@cryptosafe`:** "
+    ++ crypto
+    ++ "\n> - **Unhandled Failure Atoms:** `"
+    ++ atoms
+    ++ "`\n"
+}

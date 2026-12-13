@@ -8,6 +8,8 @@ import driver.agent_query_ast_hash.{alpha_hash_ast_decl_iter};
 
 import driver.dbsp_eval.{eval_dbsp_value};
 
+import driver.gardel.{gardel_driver_smoke};
+
 import driver.intrinsics_driver.{compile_source_with_cpu_tiers_with_mode};
 
 import driver.kernel_port_bridge.{

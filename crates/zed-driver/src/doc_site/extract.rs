@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_span::FileId;
 use zed_syntax::ast::{AstArena, Decl, DeclId, ImportKind, Param, TypeId};
@@ -14,6 +15,10 @@ use super::extract_sig::{
     extract_type_param_names, format_fn_sig, format_nominal_sig, line_index_for_byte,
 };
 use super::parse_doc::{ParsedDoc, merge_inline_field_docs, parse_zed_doc};
+use super::trust_box::{
+    DocTrustBoundary, aggregate_module_trust_boundary, extract_item_trust_boundary,
+    index_module_foreigns,
+};
 use crate::DriverError;
 
 /// Kind of documented Zed declaration.
@@ -109,6 +114,8 @@ pub struct DocItem {
     pub laws: Vec<DocLaw>,
     /// Failure atoms occurring in the return type (`#outOfBounds`, ...).
     pub failure_atoms: Vec<String>,
+    /// Computed Trust-Boundary Summary Box metadata for this declaration.
+    pub trust_boundary: DocTrustBoundary,
     /// 1-based source line number.
     pub line: usize,
     /// Raw doc lines with `///` stripped.
@@ -134,6 +141,8 @@ pub struct DocModule {
     pub imports: Vec<DocImport>,
     /// Documented declarations in source order.
     pub items: Vec<DocItem>,
+    /// Aggregated module-level Trust-Boundary Summary Box metadata.
+    pub trust_boundary: DocTrustBoundary,
 }
 
 /// Parses and extracts structured documentation from a single `.zed` source string.
@@ -158,6 +167,7 @@ pub fn extract_doc_module_source(
     let lines: Vec<&str> = source.lines().collect();
     let line_starts = compute_line_starts(source);
     let module_doc = parse_zed_doc(&extract_module_doc_lines(&lines));
+    let foreign_index = index_module_foreigns(&parsed.arena, &parsed.top_decls, &interner);
     let mut imports = Vec::new();
     let mut items = Vec::new();
     for &raw_id in &parsed.top_decls {
@@ -173,14 +183,15 @@ pub fn extract_doc_module_source(
             &lines,
             &line_starts,
             &parsed.arena,
-            raw_id,
-            inner,
+            (raw_id, inner),
+            &foreign_index,
             &interner,
             config,
         ) {
             items.push(item);
         }
     }
+    let trust_boundary = aggregate_module_trust_boundary(&items, &foreign_index);
     Ok(DocModule {
         pkg: pkg.to_owned(),
         mod_path: mod_path.to_owned(),
@@ -189,6 +200,7 @@ pub fn extract_doc_module_source(
         module_doc,
         imports,
         items,
+        trust_boundary,
     })
 }
 
@@ -411,11 +423,12 @@ fn extract_decl_item(
     lines: &[&str],
     line_starts: &[usize],
     ast: &AstArena,
-    raw_id: DeclId,
-    inner_id: DeclId,
+    ids: (DeclId, DeclId),
+    foreign_index: &FastHashMap<SymId, String>,
     interner: &Interner,
     config: DocSiteConfig,
 ) -> Option<DocItem> {
+    let (raw_id, inner_id) = ids;
     let decl = ast.decl(inner_id)?;
     let p = classify_decl_parts(lines, line_starts, ast, decl, interner, config)?;
     if p.is_local && !config.document_private {
@@ -430,6 +443,14 @@ fn extract_decl_item(
     let raw_doc_lines = extract_preceding_doc_lines(line_starts, lines, byte_start);
     let mut doc = parse_zed_doc(&raw_doc_lines);
     merge_inline_field_docs(&mut doc, &p.fields);
+    let trust_boundary = extract_item_trust_boundary(
+        ast,
+        raw_id,
+        inner_id,
+        &p.failure_atoms,
+        foreign_index,
+        interner,
+    );
     Some(DocItem {
         kind: p.kind,
         name: p.name,
@@ -442,6 +463,7 @@ fn extract_decl_item(
         fields: p.fields,
         laws: p.laws,
         failure_atoms: p.failure_atoms,
+        trust_boundary,
         line,
         raw_doc_lines,
         doc,

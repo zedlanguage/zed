@@ -1,0 +1,52 @@
+//! Deterministic JSONL trace recording (`zedc trace <FILE>`) and `MockPortHost` replay check
+//! (`zedc replay --check <TRACE_FILE> <FILE>`).
+//!
+//! Mirrors: crates/zedc/src/trace_commands.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+/// CLI arguments for `zedc trace <FILE>`.
+///
+/// ## Fields
+/// - [file]: Entry `.zed` path.
+/// - [out]: Optional JSONL output path (empty string prints to stdout).
+/// - [json]: Emit JSON summary when [out] is set.
+/// - [dot_assign]: Parse using `SyntaxMode::DotAssign`.
+struct TraceArgs { file: Utf8String, out: Utf8String, json: bool, dot_assign: bool }
+
+/// Renders a canonical JSON summary envelope (`zedc.trace_summary.v1`) after writing a trace file.
+///
+/// ## Params
+/// - [file]: Source file path.
+/// - [trace_file]: Written JSONL trace path.
+/// - [event_count]: Number of recorded port events.
+/// - [return_canonical]: Canonical return value string.
+/// - [live_objects]: Live heap objects after run (must be `0`).
+/// - [merkle_root]: 64-hex `ZEDRLOG3` Merkle root.
+/// - [trace_digest]: 64-hex BLAKE3 footer commitment.
+///
+/// ## Returns
+/// RFC 8259 JSON summary string.
+render_trace_summary_json(
+  file: Utf8String,
+  trace_file: Utf8String,
+  event_count: int,
+  return_canonical: Utf8String,
+  live_objects: int,
+  merkle_root: Utf8String,
+  trace_digest: Utf8String,
+) -> Utf8String = "{\"schema\":\"zedc.trace_summary.v1\",\"file\":"
+  ++ json_quote_str(file)
+  ++ ",\"trace_file\":"
+  ++ json_quote_str(trace_file)
+  ++ ",\"event_count\":"
+  ++ diag_int_dec(event_count)
+  ++ ",\"return_canonical\":"
+  ++ json_quote_str(return_canonical)
+  ++ ",\"live_objects\":"
+  ++ diag_int_dec(live_objects)
+  ++ ",\"merkle_root\":"
+  ++ json_quote_str(merkle_root)
+  ++ ",\"trace_digest\":"
+  ++ json_quote_str(trace_digest)
+  ++ "}";

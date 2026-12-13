@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::Args;
 use zed_driver::{
-    EmitKind, InspectConfig, explain_rule, find_backend_spec, inspect_compiled_file,
-    inspect_file_with_cpu_tiers, mem_report_file, parse_cpu_tiers_flag, render_inspect_report,
-    render_mem_report, render_size_report, render_target_blocker, render_targets_report, size_path,
-    validate_target_request,
+    EmitKind, InspectConfig, SyntaxMode, explain_rule, find_backend_spec, inspect_compiled_file,
+    inspect_file_with_cpu_tiers, mem_report_file, parse_cpu_tiers_flag, query_relevant_laws,
+    render_inspect_report, render_mem_report, render_relevant_laws, render_size_report,
+    render_target_blocker, render_targets_report, size_path, validate_target_request,
 };
 
 use crate::CliOptLevel;
+use crate::commands::read_source;
 
 /// CLI arguments for `zedc mem`.
 #[derive(Debug, Args)]
@@ -82,6 +83,9 @@ pub(crate) struct InspectArgs {
     /// Optional comma-separated CPU tiers (`baseline,v3`, `baseline,v3+,v4+`, `multi`).
     #[arg(long)]
     pub(crate) cpu_tiers: Option<String>,
+    /// Return algebraic, refinement, and security laws active on a named declaration or expression.
+    #[arg(long = "relevant-laws", alias = "relevant_laws", value_name = "TARGET")]
+    pub(crate) relevant_laws: Option<String>,
 }
 
 pub(crate) fn cmd_mem(args: MemArgs) -> Result<String> {
@@ -127,6 +131,11 @@ pub(crate) fn cmd_explain(args: ExplainArgs) -> Result<String> {
 }
 
 pub(crate) fn cmd_inspect(args: InspectArgs) -> Result<String> {
+    if let Some(target) = args.relevant_laws {
+        let (name, source) = read_source(&args.file)?;
+        let rep = query_relevant_laws(&name, &source, &target, SyntaxMode::DotAssign)?;
+        return Ok(render_relevant_laws(&rep, args.json));
+    }
     let emit = EmitKind::parse(&args.emit)?;
     let cfg = InspectConfig {
         opt_level: args.opt.into(),

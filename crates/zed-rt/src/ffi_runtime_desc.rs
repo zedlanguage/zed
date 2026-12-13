@@ -3,6 +3,19 @@
 
 #![forbid(unsafe_code)]
 
+/// Post-condition return refinement decoded from a `ZFFI` wire descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedFfiRetRefinement {
+    /// Optional inclusive lower bound on returned integer values.
+    pub min: Option<i64>,
+    /// Optional inclusive upper bound on returned integer values.
+    pub max: Option<i64>,
+    /// `true` when returned pointers/handles/integers must be non-null / non-zero.
+    pub non_empty: bool,
+    /// Interned failure-atom `SymId` emitted on boundary refinement violation.
+    pub fail_atom: u32,
+}
+
 /// Decoded binary FFI call descriptor emitted into `.rodata` by `zed-codegen`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedFfiDesc {
@@ -30,6 +43,8 @@ pub struct DecodedFfiDesc {
     pub symbol: String,
     /// Optional C release/abort finalizer symbol name.
     pub release_symbol: Option<String>,
+    /// Optional post-condition return refinement checked at the FFI return wrapper.
+    pub ret_refinement: Option<DecodedFfiRetRefinement>,
 }
 
 /// Parses a binary `ZFFI` call descriptor emitted by `zed-codegen`.
@@ -56,6 +71,11 @@ pub fn decode_ffi_desc(bytes: &[u8]) -> Option<DecodedFfiDesc> {
     let library = read_u16_str(bytes, &mut pos)?;
     let symbol = read_u16_str(bytes, &mut pos)?;
     let rel = read_u16_str(bytes, &mut pos)?;
+    let ret_refinement = if (flags & 8) != 0 {
+        Some(decode_ret_refinement(bytes, &mut pos)?)
+    } else {
+        None
+    };
     Some(DecodedFfiDesc {
         isolated: (flags & 1) != 0,
         ret_must_consume: (flags & 2) != 0,
@@ -69,7 +89,63 @@ pub fn decode_ffi_desc(bytes: &[u8]) -> Option<DecodedFfiDesc> {
         library,
         symbol,
         release_symbol: (!rel.is_empty()).then_some(rel),
+        ret_refinement,
     })
+}
+
+fn decode_ret_refinement(bytes: &[u8], pos: &mut usize) -> Option<DecodedFfiRetRefinement> {
+    if bytes.len() < *pos + 21 {
+        return None;
+    }
+    let rflags = bytes[*pos];
+    let min_raw = i64::from_le_bytes(bytes[*pos + 1..*pos + 9].try_into().ok()?);
+    let max_raw = i64::from_le_bytes(bytes[*pos + 9..*pos + 17].try_into().ok()?);
+    let fail_atom = u32::from_le_bytes(bytes[*pos + 17..*pos + 21].try_into().ok()?);
+    *pos += 21;
+    Some(DecodedFfiRetRefinement {
+        min: ((rflags & 1) != 0).then_some(min_raw),
+        max: ((rflags & 2) != 0).then_some(max_raw),
+        non_empty: (rflags & 4) != 0,
+        fail_atom,
+    })
+}
+
+/// Checks raw foreign return bits against any post-condition refinement on `desc`.
+/// Returns `Some(fail_atom)` when untrusted foreign code violates the boundary
+/// contract, preventing out-of-domain values from entering proven Zed code.
+#[must_use]
+pub fn check_ffi_ret_refinement(desc: &DecodedFfiDesc, bits: u64) -> Option<u32> {
+    let rr = desc.ret_refinement?;
+    let fail = if rr.fail_atom != u32::MAX {
+        rr.fail_atom
+    } else if desc.lost_atom != u32::MAX {
+        desc.lost_atom
+    } else {
+        crate::word::builtin_atom::TYPE_MISMATCH
+    };
+    match desc.ret_prim {
+        2..=11 => {
+            let val: i128 = match desc.ret_prim {
+                2 => i128::from(bits as i8),
+                3 => i128::from(bits as u8),
+                4 => i128::from(bits as i16),
+                5 => i128::from(bits as u16),
+                6 => i128::from(bits as i32),
+                7 => i128::from(bits as u32),
+                8 | 10 => i128::from(bits as i64),
+                _ => i128::from(bits),
+            };
+            if rr.min.is_some_and(|lo| val < i128::from(lo))
+                || rr.max.is_some_and(|hi| val > i128::from(hi))
+                || (rr.non_empty && val == 0)
+            {
+                return Some(fail);
+            }
+            None
+        }
+        14..=17 if rr.non_empty && bits == 0 => Some(fail),
+        _ => None,
+    }
 }
 
 fn read_u16_str(bytes: &[u8], pos: &mut usize) -> Option<String> {

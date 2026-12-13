@@ -1,0 +1,167 @@
+//! Pure-Zed deterministic AST mutation testing driver (`zedc test --mutate [--max-mutants]`).
+//!
+//! Covers arithmetic (`+`/`-`/`*`), comparison (`<`/`<=`/`>`/`>=`/`==`/`!=`), boolean (`&&`/`||`/`!`),
+//! constant (`0`/`1`), and guard negation rules, tracking `killed`, `survived`, `compile_rejected`,
+//! `--max-mutants` capping, and deterministic basis-point mutation scores (`PortCaps = []`).
+
+/// Outcome classification for a single evaluated mutant.
+type MutantOutcome = #killed | #survived | #compileRejected | #skipped;
+
+/// One deterministic single-site mutation candidate.
+///
+/// ## Fields
+/// - [rule]: Mutation rule code (`"H1"`, `"H7"`, `"H10"`, `"M_NOT"`, `"M_CONST"`, `"M_GUARD"`).
+/// - [offset]: Byte offset of the mutation site.
+/// - [original]: Original token/expression text.
+/// - [replacement]: Mutated replacement text.
+struct MutantSite { rule: Utf8String, offset: int, original: Utf8String, replacement: Utf8String }
+
+/// Summary counters for a bounded deterministic mutation testing run.
+///
+/// ## Fields
+/// - [total]: Number of evaluated mutants (after `--max-mutants` cap).
+/// - [discovered]: Total mutation sites discovered before capping.
+/// - [truncated]: `true` when `--max-mutants` capped [discovered].
+/// - [killed]: Mutants caught dynamically by the test suite.
+/// - [survived]: Mutants that passed all tests.
+/// - [compile_rejected]: Mutants caught statically by Zed's checker.
+/// - [skipped]: Non-compile skipped mutants.
+struct MutationSummary {
+  total: int,
+  discovered: int,
+  truncated: bool,
+  killed: int,
+  survived: int,
+  compile_rejected: int,
+  skipped: int,
+}
+
+/// Maps an operator/constant token to its deterministic mutated replacement, or `#none`.
+///
+/// ## Params
+/// - [tok]: Source operator or literal token.
+///
+/// ## Returns
+/// Mutated token string, or `#none` when not a mutation site.
+mutate_token(tok: Utf8String) -> Utf8String | #none = if tok == "+" { "-" } else if tok == "-" {
+  "+"
+} else if tok == "*" { "+" } else if tok == "<" { "<=" } else if tok == "<=" { "<" } else if tok == ">" {
+  ">="
+} else if tok == ">=" { ">" } else if tok == "==" { "!=" } else if tok == "!=" { "==" } else if tok == "&&" {
+  "||"
+} else if tok == "||" { "&&" } else if tok == "0" { "1" } else if tok == "1" { "0" } else { #none };
+
+/// Returns the mutation rule tag for source token [tok].
+///
+/// ## Params
+/// - [tok]: Source token.
+///
+/// ## Returns
+/// Rule tag (`"H1"`, `"H7"`, `"H10"`, `"M_CONST"`, or `"M_GUARD"`).
+mutation_rule_for(tok: Utf8String) -> Utf8String = if tok == "+" || tok == "-" || tok == "*" {
+  "H10"
+} else if tok == "&&" || tok == "||" { "H7" } else if tok == "0" || tok == "1" { "M_CONST" } else if tok
+  == "!" { "M_NOT" } else if tok == "if" { "M_GUARD" } else { "H1" };
+
+/// Builds a guard-negation [MutantSite] wrapping [cond_src] as `!(cond_src)`.
+///
+/// ## Params
+/// - [offset]: Source byte offset of the guard expression.
+/// - [cond_src]: Original guard expression text.
+///
+/// ## Returns
+/// Guard negation [MutantSite].
+make_guard_negation_site(offset: int, cond_src: Utf8String) -> MutantSite = MutantSite(
+  rule: "M_GUARD",
+  offset:,
+  original: cond_src,
+  replacement: "!(" ++ cond_src ++ ")",
+);
+
+/// Applies a deterministic `--max-mutants` cap onto [sites] (`cap < 0` means uncapped).
+///
+/// ## Params
+/// - [sites]: Discovered mutation sites in canonical order.
+/// - [max_mutants]: Cap (`< 0` disables capping).
+///
+/// ## Returns
+/// Capped prefix slice of [sites].
+cap_mutants(sites: [MutantSite], max_mutants: int) -> [MutantSite] = if max_mutants < 0
+  || sites.len <= max_mutants { sites } else { sites.slice(0, max_mutants) };
+
+/// Summarizes an array of [MutantOutcome] verdicts with total discovery count [discovered].
+///
+/// ## Params
+/// - [outcomes]: Evaluated outcomes after capping.
+/// - [discovered]: Total sites discovered prior to capping.
+///
+/// ## Returns
+/// Aggregated [MutationSummary].
+summarize_mutants(outcomes: [MutantOutcome], discovered: int) -> MutationSummary = summarize_step(
+  outcomes,
+  0,
+  outcomes.len,
+  MutationSummary(
+    total: outcomes.len,
+    discovered:,
+    truncated: discovered > outcomes.len,
+    killed: 0,
+    survived: 0,
+    compile_rejected: 0,
+    skipped: 0,
+  ),
+);
+
+/// Recursive accumulator folding [outcomes] into [acc].
+///
+/// ## Params
+/// - [outcomes]: Outcome array.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated summary.
+///
+/// ## Returns
+/// Final [MutationSummary].
+local summarize_step(
+  outcomes: [MutantOutcome],
+  idx: int,
+  rem: int,
+  acc: MutationSummary,
+) -> MutationSummary = if rem <= 0 || idx >= outcomes.len { acc } else {
+  match outcomes[idx] {
+    #outOfBounds -> acc,
+    o -> {
+      next = match o {
+        #killed -> acc with { killed = acc.killed + 1 },
+        #survived -> acc with { survived = acc.survived + 1 },
+        #compileRejected -> acc with { compile_rejected = acc.compile_rejected + 1 },
+        #skipped -> acc with { skipped = acc.skipped + 1 },
+      };
+      summarize_step(outcomes, idx + 1, rem - 1, next)
+    },
+  }
+};
+
+/// Returns runnable mutation score in basis points (`0..=10000`, `10000` when 0 runnable).
+///
+/// ## Params
+/// - [s]: Mutation summary.
+///
+/// ## Returns
+/// Basis-point score `killed * 10000 div (killed + survived)`.
+mutation_score_bps(s: MutationSummary) -> int {
+  runnable = s.killed + s.survived;
+  if runnable <= 0 { 10000 } else { s.killed * 10000 div runnable else #divByZero -> 10000 }
+}
+
+/// Returns combined static + test catch rate in basis points (`0..=10000`).
+///
+/// ## Params
+/// - [s]: Mutation summary.
+///
+/// ## Returns
+/// Basis-point score `(killed + compile_rejected) * 10000 div (killed + survived + compile_rejected)`.
+effective_catch_bps(s: MutationSummary) -> int {
+  denom = s.killed + s.survived + s.compile_rejected;
+  if denom <= 0 { 10000 } else { (s.killed + s.compile_rejected) * 10000 div denom else #divByZero -> 10000 }
+}

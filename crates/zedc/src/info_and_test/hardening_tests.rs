@@ -257,7 +257,10 @@ main(m) {
             json: false,
             dot_assign: true,
         },
-        DiffExtraOptions { dry_run: true },
+        DiffExtraOptions {
+            dry_run: true,
+            compat: false,
+        },
     )?;
     assert!(diff_plain.contains("dry-run effect plan:"));
     let diff_json = cmd_diff_with_options(
@@ -268,7 +271,10 @@ main(m) {
             json: true,
             dot_assign: true,
         },
-        DiffExtraOptions { dry_run: true },
+        DiffExtraOptions {
+            dry_run: true,
+            compat: false,
+        },
     )?;
     assert!(diff_json.contains("\"capability_escalation\":true"));
 
@@ -379,6 +385,7 @@ main(m) {
         Default::default(),
         Default::default(),
         HardeningOptions::default(),
+        Default::default(),
     )?;
     assert!(base_res.contains("1 passed"));
 

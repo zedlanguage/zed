@@ -21,6 +21,8 @@ mod commands_tests;
 mod cover_and_ports;
 mod diff_commands;
 mod doc_commands;
+#[cfg(test)]
+mod gardel_cov_tests;
 mod gpu_commands;
 mod incremental_cmd;
 mod info_and_test;
@@ -41,13 +43,14 @@ mod repl_multiline;
 mod rewrite_commands;
 #[cfg(test)]
 mod rewrite_commands_tests;
+mod trace_commands;
 #[cfg(test)]
 mod wave1b_cov_tests;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use zed_driver::{DEFAULT_STACK_LIMIT, MiddleEndLevel, SyntaxMode};
+use zed_driver::{DEFAULT_STACK_LIMIT, SyntaxMode};
 
 use crate::abi_and_proof::{AbiArgs, ProofArgs, cmd_abi, cmd_proof};
 use crate::agent_commands::{
@@ -58,11 +61,11 @@ use crate::agent_review_cmd::{
     CheckExeArgs, ContextArgs, SkillArgs, SpecArgs, cmd_check_exe, cmd_context, cmd_skill, cmd_spec,
 };
 pub(crate) use crate::cli_args::{BuildCliArgs, TargetSpecArgs};
-use crate::commands::{BuildArgs, CliExitCode, RunArgs, cmd_fmt, cmd_replay};
 pub(crate) use crate::commands::{
     CliDiagFormat, CliOptLevel, CliOutputMode, command_wants_json, format_json_error_payload,
     normalize_top_level_format_args,
 };
+use crate::commands::{CliExitCode, RunArgs, cmd_fmt, cmd_replay};
 use crate::cover_and_ports::{CoverArgs, PortsArgs, cmd_cover, cmd_ports};
 use crate::diff_commands::{DiffArgs, cmd_diff};
 use crate::doc_commands::{DocArgs, cmd_doc};
@@ -74,7 +77,7 @@ use crate::inspect_commands::{
 use crate::live_debug_commands::{LiveDebugArgs, cmd_live_debug};
 use crate::lsp_commands::{LspArgs, cmd_lsp};
 use crate::merge_driver::{MergeDriverArgs, cmd_merge_driver};
-use crate::pkg_commands::{CheckOpts, cmd_build_pkg, cmd_check_pkg, cmd_pin, cmd_run_pkg};
+use crate::pkg_commands::{CheckOpts, cmd_check_pkg, cmd_pin, cmd_run_pkg};
 use crate::port_cli::RunPortArgs;
 use crate::protocol_commands::{KernelArgs, McpArgs, cmd_kernel, cmd_mcp};
 use crate::rewrite_commands::{RewriteArgs, cmd_rewrite};
@@ -179,12 +182,16 @@ pub(crate) enum Command {
     },
     /// Execute inline `test { ... }` tables (`--only`, `--skip`, `--replay-only`, `--mutate`).
     Test(TestArgs),
-    /// Deterministically replay a Zed file against a recorded `ZEDRLOG3`/`ZEDRLOG2` log.
+    /// Deterministically replay a Zed file against a recorded log or JSONL trace (`--check`).
     Replay {
+        #[arg(long = "check", value_name = "TRACE_FILE")]
+        check: Option<PathBuf>,
         file: PathBuf,
-        log: PathBuf,
+        log: Option<PathBuf>,
         #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
         stack_limit: u32,
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         dot_assign: bool,
     },
@@ -257,16 +264,27 @@ pub(crate) enum ToolingCommand {
 pub(crate) fn execute(command: Command) -> Result<String> {
     match command {
         Command::Run { .. } | Command::Check { .. } => execute_pkg_command(command, false),
-        Command::Build(args) => execute_build_command(args),
+        Command::Build(args) => commands::execute_build_command(args),
         Command::Pin { path, check, repin } => cmd_pin(&path, check, repin),
         Command::Fmt { file, check } => cmd_fmt(&file, check),
         Command::Test(args) => cmd_test_ext(args),
         Command::Replay {
+            check,
             file,
             log,
             stack_limit,
+            json,
             dot_assign,
-        } => cmd_replay(&file, &log, stack_limit, syntax_mode_flag(dot_assign)),
+        } => {
+            let mode = syntax_mode_flag(dot_assign);
+            if let Some(trace_file) = check {
+                trace_commands::cmd_replay_check(&trace_file, &file, stack_limit, json, mode)
+            } else if let Some(log_path) = log {
+                cmd_replay(&file, &log_path, stack_limit, mode)
+            } else {
+                anyhow::bail!("`zedc replay` requires `<LOG>` or `--check <TRACE_FILE>`")
+            }
+        }
         Command::Skills(args) => cmd_skills(args),
         Command::View(args) => cmd_view(args),
         Command::Query(args) => cmd_query(args),
@@ -375,52 +393,6 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
     }
 }
 
-fn execute_build_command(b: BuildCliArgs) -> Result<String> {
-    let target = gpu_commands::target_id(b.target.as_deref());
-    if target == Some("wasm") {
-        return commands::build_wasm(&b, false);
-    }
-    if target == Some("gpu") || gpu_commands::is_mlir(b.backend.as_deref()) {
-        return gpu_commands::build(b);
-    }
-    if pure_zed_cmd::is_pure_zed(b.backend.as_deref()) {
-        return pure_zed_cmd::cmd_build_pure_zed(&b, false);
-    }
-    let middle_end = match b.opt {
-        CliOptLevel::Off => MiddleEndLevel::Off,
-        _ if b.debug => MiddleEndLevel::Debug,
-        opt => opt.middle_end(),
-    };
-    let args = BuildArgs {
-        file: &b.file,
-        output: &b.output,
-        strip: b.strip,
-        emit_dwarf: !b.no_dwarf,
-        no_dwarf_explicit: b.no_dwarf,
-        opt: b.opt.into(),
-        middle_end,
-        enable_proof_opts: true,
-        stack_limit: b.stack_limit,
-        output_mode: b.output_mode.into(),
-        remarks: b.remarks.as_deref(),
-        deny_warnings: b.deny_warnings,
-        cpu_tiers: b.cpu_tiers.as_deref(),
-        syntax_mode: syntax_mode_flag(b.dot_assign),
-        c_library: b.c_library,
-        debug: b.debug,
-        debug_info: b.debug_info,
-        strict: b.strict,
-        target: b.target_spec.spec(),
-    };
-    cmd_build_pkg(
-        &args,
-        b.verify_pins,
-        b.target.as_deref(),
-        b.backend.as_deref(),
-        b.json,
-    )
-}
-
 pub(crate) const fn syntax_mode_flag(_dot_assign: bool) -> SyntaxMode {
     SyntaxMode::DotAssign
 }
@@ -450,6 +422,8 @@ pub fn run_cli() -> ExitCode {
     }
 }
 
+#[doc(hidden)]
+pub use abi_and_proof::bindings::bench_emit_abi_bindings;
 #[doc(hidden)]
 pub use agent_review_pack::bench_extract_spec_and_context;
 #[doc(hidden)]

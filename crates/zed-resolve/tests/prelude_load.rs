@@ -148,6 +148,8 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
             "CodecLayer",
             "ComplexF64",
             "ComplexInt",
+            "Cursor",
+            "CursorNode",
             "Diagonal",
             "Hermitian",
             "LowerTriangular",

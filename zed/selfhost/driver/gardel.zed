@@ -1,0 +1,149 @@
+//! Gardel Tier-A deterministic developer and agent tooling driver facade.
+//!
+//! Mirrors: crates/zed-driver/src/gardel.rs 1-to-1 (`PortCaps = []`).
+
+import driver.doc_site.trust_box.{
+  DocTrustBoundary,
+  render_trust_boundary_html,
+  render_trust_boundary_markdown,
+  trust_boundary_is_pure_closed,
+};
+
+import driver.gardel.black_box.{
+  BlackBoxReport,
+  BlackBoxViolation,
+  e_black_box_private_access,
+  render_black_box_report,
+};
+
+import driver.gardel.compat_diff.{
+  CompatDiffReport,
+  build_compat_diff_report,
+  render_compat_diff_json,
+  render_compat_diff_plain,
+};
+
+import driver.gardel.compat_diff_compare.{
+  classify_param_domain,
+  classify_return_domain,
+  count_breaking_changes,
+};
+
+import driver.gardel.compat_diff_decls.{classify_foreign_struct_delta, classify_struct_field_add};
+
+import driver.gardel.compat_diff_extract.{
+  CompatStructLayout,
+  compat_align_up,
+  port_name_from_field,
+  solve_compat_struct_layout,
+};
+
+import driver.gardel.compat_diff_types.{
+  CompatChange,
+  CompatClass,
+  CompatIntRange,
+  compat_class_str,
+  compat_range_is_subtype,
+  fixed_int_bounds,
+};
+
+import driver.gardel.cursor.{AstDeclSlot, ast_cursor_child_count, ast_cursor_from_slots, ast_cursor_to_json};
+
+import driver.gardel.relevant_laws.{LawCategory, RelevantLaw, law_category_str, render_relevant_laws_json};
+
+import driver.gardel.relevant_laws_scan.{laws_for_annotation, laws_for_binop};
+
+import driver.gardel.trace_replay.{
+  TraceCheckReport,
+  TraceDivergence,
+  TraceEventRecord,
+  compute_trace_commitment,
+  render_trace_check_json,
+};
+
+import driver.gardel.trace_replay_codec.{encode_trace_event_line, encode_trace_footer_line};
+
+import driver.gardel.value_cursor.{ValueFieldCursor, ValueFieldEntry, value_cursor_get_field};
+
+/// Smoke probe verifying all six Gardel Tier-A driver modules compose cleanly (`PortCaps = []`).
+///
+/// ## Returns
+/// `true` iff every Gardel Tier-A subsystem produces its expected canonical verdict.
+gardel_driver_smoke() -> bool {
+  r_small = CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: 10, c_bytes: 0);
+  r_big = CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: 100, c_bytes: 0);
+  c_ok = classify_param_domain("a.zed", "f", r_small, r_big, false);
+  c_brk = classify_return_domain("a.zed", "f", r_small, r_big, false);
+  rep = build_compat_diff_report("old.zed", "new.zed", [c_ok, c_brk]);
+  lay = solve_compat_struct_layout([1, 4], [1, 4], 0, 1);
+  cur = ast_cursor_from_slots(
+    "m",
+    [
+      AstDeclSlot(kind: "fn", name: "pub_api", summary: "-> int", is_local: false),
+      AstDeclSlot(kind: "fn", name: "secret_fn", summary: "-> int", is_local: true),
+    ],
+    false,
+  );
+  tb = DocTrustBoundary(
+    required_ports: [],
+    foreign_boundaries: [],
+    cryptosafe: true,
+    unhandled_failure_atoms: [],
+  );
+  bb = BlackBoxReport(
+    passed: false,
+    violations: [
+      BlackBoxViolation(
+        code: e_black_box_private_access(),
+        test_name: "t",
+        private_symbol: "secret_fn",
+        line: 5,
+        col: 3,
+      ),
+    ],
+  );
+  tc = TraceCheckReport(
+    matched: true,
+    events_verified: 0,
+    live_objects: 0,
+    expected_merkle_root: compute_trace_commitment("h", "int:1", "m", 0),
+    actual_merkle_root: compute_trace_commitment("h", "int:1", "m", 0),
+    divergences: [],
+  );
+  rl = render_relevant_laws_json(
+    "a.zed",
+    "f",
+    "fn",
+    [RelevantLaw(category: #security, id: "security.cryptosafe", name: "CT", formula: "ct", source: "annot")],
+  );
+  ev_line = encode_trace_event_line(
+    TraceEventRecord(seq: 0, port: "Stdio", op: "stdout.write", detail: "6f6b", step_hash: "aa"),
+  );
+  ftr_line = encode_trace_footer_line(1, "m", "d");
+  vc = ValueFieldCursor(
+    entries: [ValueFieldEntry(name: "pub", value_repr: "1"), ValueFieldEntry(name: "pin", value_repr: "9")],
+    redacted: ["pin"],
+  );
+  vc_ok = match value_cursor_get_field(vc, "pin") { #redacted -> true, _ -> false };
+  decl_ok = classify_foreign_struct_delta("a.zed", "P", 8, 4, 16, 8).reason == "abi-layout-drift"
+    && classify_struct_field_add("a.zed", "S", "x", true).reason == "struct-optional-field-added";
+  !rep.compatible
+    && rep.breaking_count == 1
+    && lay.size == 8
+    && ast_cursor_child_count(cur) == 1
+    && trust_boundary_is_pure_closed(tb)
+    && render_trust_boundary_html("m", tb).len > 0
+    && render_trust_boundary_markdown("m", tb).len > 0
+    && render_compat_diff_json(rep).len > 0
+    && render_compat_diff_plain(rep).len > 0
+    && render_black_box_report(bb, true).len > 0
+    && render_trace_check_json(tc).len > 0
+    && ast_cursor_to_json(cur).len > 0
+    && rl.len > 0
+    && laws_for_annotation("cryptosafe").len == 2
+    && laws_for_binop("+").len == 2
+    && ev_line.len > 0
+    && ftr_line.len > 0
+    && vc_ok
+    && decl_ok
+}

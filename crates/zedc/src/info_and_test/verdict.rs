@@ -106,7 +106,9 @@ pub(crate) enum MutantVerdict {
     Killed,
     /// All selected test rows and properties passed on the mutant.
     Survived,
-    /// The mutant failed front-end checking or type-checking and was skipped.
+    /// Caught statically by Zed's type, refinement, totality, or effect checker.
+    CompileRejected,
+    /// Skipped for non-compile reasons (e.g., harness build unavailable).
     Skipped,
 }
 
@@ -115,6 +117,7 @@ impl MutantVerdict {
         match self {
             Self::Killed => "killed",
             Self::Survived => "survived",
+            Self::CompileRejected => "compile_rejected",
             Self::Skipped => "skipped",
         }
     }
@@ -123,6 +126,7 @@ impl MutantVerdict {
         match raw {
             "killed" => Some(Self::Killed),
             "survived" => Some(Self::Survived),
+            "compile_rejected" => Some(Self::CompileRejected),
             "skipped" => Some(Self::Skipped),
             _ => None,
         }
@@ -133,12 +137,16 @@ impl MutantVerdict {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MutantSummary {
     pub total: usize,
+    pub discovered_total: usize,
+    pub truncated: bool,
     pub killed: usize,
     pub survived: usize,
+    pub compile_rejected: usize,
     pub skipped: usize,
     pub cached_hits: usize,
     pub jit_compiles: usize,
-    pub surviving_sites: Vec<(&'static str, usize, &'static str)>,
+    pub surviving_sites: Vec<(&'static str, usize, String)>,
+    pub compile_rejected_sites: Vec<(&'static str, usize, String)>,
 }
 
 impl MutantSummary {
@@ -146,7 +154,28 @@ impl MutantSummary {
         match verdict {
             MutantVerdict::Killed => self.killed += 1,
             MutantVerdict::Survived => self.survived += 1,
+            MutantVerdict::CompileRejected => self.compile_rejected += 1,
             MutantVerdict::Skipped => self.skipped += 1,
+        }
+    }
+
+    /// Standard runnable mutation score: `killed / (killed + survived)` (`1.0` when 0 runnable).
+    pub(crate) fn mutation_score(&self) -> f64 {
+        let runnable = self.killed + self.survived;
+        if runnable == 0 {
+            1.0
+        } else {
+            self.killed as f64 / runnable as f64
+        }
+    }
+
+    /// Combined static + dynamic defense score: `(killed + compile_rejected) / (killed + survived + compile_rejected)`.
+    pub(crate) fn effective_catch_rate(&self) -> f64 {
+        let denom = self.killed + self.survived + self.compile_rejected;
+        if denom == 0 {
+            1.0
+        } else {
+            (self.killed + self.compile_rejected) as f64 / denom as f64
         }
     }
 }

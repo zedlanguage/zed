@@ -1,0 +1,115 @@
+//! Visibility-safe structured AST traversal cursor (`AstCursor`).
+//!
+//! Mirrors: crates/zed-driver/src/gardel/cursor.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+/// Visibility-tagged declaration entry projected into a public-only [AstCursor].
+///
+/// ## Fields
+/// - [kind]: Node category (`"fn"`, `"method"`, `"struct"`, `"field"`, `"type"`, `"value"`).
+/// - [name]: Node identifier.
+/// - [summary]: Canonical public signature summary.
+/// - [is_local]: `true` when private (`local`), omitted by default in public cursors.
+struct AstDeclSlot { kind: Utf8String, name: Utf8String, summary: Utf8String, is_local: bool }
+
+/// One publicly visible node stored inside an [AstCursor] arena.
+///
+/// ## Fields
+/// - [kind]: Node category tag.
+/// - [name]: Public symbol or label name.
+/// - [summary]: Canonical public signature summary.
+/// - [parent]: Parent node index (`-1` at root).
+/// - [children]: Ordered child node indices.
+struct AstCursorNode { kind: Utf8String, name: Utf8String, summary: Utf8String, parent: int, children: [int] }
+
+/// Deterministic structured AST cursor over publicly visible [AstCursorNode] entries.
+///
+/// ## Fields
+/// - [nodes]: Flat node arena.
+/// - [pos]: Active node index.
+struct AstCursor { nodes: [AstCursorNode], pos: int }
+
+/// Builds a public-only [AstCursor] from [slots], omitting every `local` private item.
+///
+/// ## Params
+/// - [root_name]: Root module name.
+/// - [slots]: Candidate declaration slots.
+/// - [include_private]: `false` for public-only external inspection.
+///
+/// ## Returns
+/// [AstCursor] focused on the module root.
+ast_cursor_from_slots(root_name: Utf8String, slots: [AstDeclSlot], include_private: bool) -> AstCursor {
+  st = project_slots(slots, include_private, 0, slots.len, 1, [], []);
+  root = AstCursorNode(kind: "module", name: root_name, summary: "ast cursor", parent: -1, children: st.ids);
+  AstCursor(nodes: [root] ++ st.nodes, pos: 0)
+}
+
+/// Accumulator for [project_slots].
+///
+/// ## Fields
+/// - [nodes]: Projected [AstCursorNode] entries.
+/// - [ids]: Arena indices of visible children.
+local struct SlotAcc { nodes: [AstCursorNode], ids: [int] }
+
+/// Projects visible slots into [AstCursorNode] records without leaking private `local` items.
+///
+/// ## Params
+/// - [slots]: Input slots.
+/// - [include_private]: Whether private slots are visible.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [next_id]: Next node arena index.
+/// - [nodes]: Accumulated nodes.
+/// - [ids]: Accumulated child indices.
+///
+/// ## Returns
+/// Projected [SlotAcc].
+local project_slots(
+  slots: [AstDeclSlot],
+  include_private: bool,
+  idx: int,
+  rem: int,
+  next_id: int,
+  nodes: [AstCursorNode],
+  ids: [int],
+) -> SlotAcc = if rem <= 0 || idx >= slots.len { SlotAcc(nodes:, ids:) } else {
+  match slots[idx] {
+    #outOfBounds -> SlotAcc(nodes:, ids:),
+    s -> if !include_private && s.is_local {
+      project_slots(slots, include_private, idx + 1, rem - 1, next_id, nodes, ids)
+    } else {
+      n = AstCursorNode(kind: s.kind, name: s.name, summary: s.summary, parent: 0, children: []);
+      project_slots(slots, include_private, idx + 1, rem - 1, next_id + 1, nodes ++ [n], ids ++ [next_id])
+    },
+  }
+};
+
+/// Returns the number of visible children under the node focused by [c].
+///
+/// ## Params
+/// - [c]: Active [AstCursor].
+///
+/// ## Returns
+/// Count of visible child nodes.
+ast_cursor_child_count(c: AstCursor) -> int = match c.nodes[c.pos] { #outOfBounds -> 0, n -> n.children.len };
+
+/// Serializes the focused node of [c] as deterministic JSON (`zedc.cursor.v1`).
+///
+/// ## Params
+/// - [c]: Active [AstCursor].
+///
+/// ## Returns
+/// RFC 8259 JSON object string.
+ast_cursor_to_json(c: AstCursor) -> Utf8String = match c.nodes[c.pos] {
+  #outOfBounds -> "{\"schema\":\"zedc.cursor.v1\"}",
+  n -> "{\"schema\":\"zedc.cursor.v1\",\"kind\":"
+    ++ json_quote_str(n.kind)
+    ++ ",\"name\":"
+    ++ json_quote_str(n.name)
+    ++ ",\"summary\":"
+    ++ json_quote_str(n.summary)
+    ++ ",\"child_count\":"
+    ++ diag_int_dec(n.children.len)
+    ++ "}",
+};

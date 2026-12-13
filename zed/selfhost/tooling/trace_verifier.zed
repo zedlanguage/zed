@@ -1,0 +1,189 @@
+//! Pure-Zed canonical JSONL trace builder and deterministic replay verifier (`zedc trace` /
+//! `zedc replay --check`).
+//!
+//! Computes domain-separated BLAKE3 Merkle roots and trace commitments and fails closed with a structured
+//! diff on any return value, stdout/stderr, port call, or `live_objects != 0` divergence (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+import hash.hasher.{hasher_new};
+
+/// One deterministic recorded port interaction event.
+///
+/// ## Fields
+/// - [seq]: Zero-based sequence index.
+/// - [port]: Capability port name (`"Stdio"`, `"Clock"`, `"Random"`, `"Fs"`, `"Net"`, ...).
+/// - [op]: Operation slug (`"stdout.write"`, `"clock.now"`, `"fs.read"`, ...).
+/// - [detail]: Canonical event detail payload.
+/// - [step_hash]: 64-hex BLAKE3 chained step digest.
+struct TraceEvent { seq: int, port: Utf8String, op: Utf8String, detail: Utf8String, step_hash: Utf8String }
+
+/// Complete canonical execution trace snapshot (`zedc.trace.v1`).
+///
+/// ## Fields
+/// - [return_canonical]: Canonical return value string (`"int:42"`, ...).
+/// - [stdout_hex]: Hex-encoded `stdout` bytes.
+/// - [stderr_hex]: Hex-encoded `stderr` bytes.
+/// - [live_objects]: Live Perceus heap object count after execution (must be `0`).
+/// - [merkle_root]: 64-hex Merkle root over all recorded port events.
+/// - [events]: Ordered port event sequence.
+struct TraceSnapshot {
+  return_canonical: Utf8String,
+  stdout_hex: Utf8String,
+  stderr_hex: Utf8String,
+  live_objects: int,
+  merkle_root: Utf8String,
+  events: [TraceEvent],
+}
+
+/// One structured divergence detected during replay verification.
+///
+/// ## Fields
+/// - [kind]: Divergence kind (`"return_value"`, `"stdout"`, `"stderr"`, `"live_objects"`, `"port_call"`,
+///   `"event_count"`, `"merkle_root"`).
+/// - [seq]: Zero-based offending event index (`-1` when not event-specific).
+/// - [expected]: Recorded expected value.
+/// - [actual]: Replayed actual value.
+struct TraceDiff { kind: Utf8String, seq: int, expected: Utf8String, actual: Utf8String }
+
+/// Complete replay verification verdict.
+///
+/// ## Fields
+/// - [matched]: `true` iff zero divergences occurred and `live_objects == 0`.
+/// - [events_verified]: Count of matching event positions inspected.
+/// - [divergences]: Structured divergence list.
+struct TraceVerifyReport { matched: bool, events_verified: int, divergences: [TraceDiff] }
+
+/// Computes a deterministic chained BLAKE3 step digest for an event linked to [prev_hex].
+///
+/// ## Params
+/// - [prev_hex]: Preceding step digest (or genesis hex).
+/// - [seq]: Zero-based event sequence number.
+/// - [port]: Capability port name.
+/// - [op]: Operation slug.
+/// - [detail]: Canonical event detail string.
+///
+/// ## Returns
+/// 64-character lowercase hex BLAKE3 step digest.
+compute_trace_step_hash(
+  prev_hex: Utf8String,
+  seq: int,
+  port: Utf8String,
+  op: Utf8String,
+  detail: Utf8String,
+) -> Utf8String = hasher_new(#cert)
+  .write_str("zedc.trace.step.v1")
+  .write_str(prev_hex)
+  .write_u64(seq)
+  .write_str(port)
+  .write_str(op)
+  .write_str(detail).finish.to_hex;
+
+/// Renders one [TraceEvent] as a canonical JSONL event line.
+///
+/// ## Params
+/// - [ev]: Event record.
+///
+/// ## Returns
+/// Single-line canonical JSON object string.
+render_trace_event_jsonl(ev: TraceEvent) -> Utf8String = "{\"kind\":\"event\",\"seq\":"
+  ++ diag_int_dec(ev.seq)
+  ++ ",\"port\":"
+  ++ json_quote_str(ev.port)
+  ++ ",\"op\":"
+  ++ json_quote_str(ev.op)
+  ++ ",\"detail\":"
+  ++ json_quote_str(ev.detail)
+  ++ ",\"step_hash\":"
+  ++ json_quote_str(ev.step_hash)
+  ++ "}";
+
+/// Compares recorded trace [expected] against replayed trace [actual], failing closed on any drift.
+///
+/// ## Params
+/// - [expected]: Recorded baseline trace.
+/// - [actual]: Replayed execution trace from `MockPortHost`.
+///
+/// ## Returns
+/// [TraceVerifyReport] with exact structured divergences.
+verify_trace_pair(expected: TraceSnapshot, actual: TraceSnapshot) -> TraceVerifyReport {
+  d0: [TraceDiff] = [];
+  d1 = if actual.live_objects != 0 {
+    d0 ++ [TraceDiff(kind: "live_objects", seq: -1, expected: "0", actual: diag_int_dec(actual.live_objects))]
+  } else { d0 };
+  d2 = if actual.return_canonical != expected.return_canonical {
+    d1
+      ++ [
+        TraceDiff(
+          kind: "return_value",
+          seq: -1,
+          expected: expected.return_canonical,
+          actual: actual.return_canonical,
+        ),
+      ]
+  } else { d1 };
+  d3 = if actual.stdout_hex != expected.stdout_hex {
+    d2 ++ [TraceDiff(kind: "stdout", seq: -1, expected: expected.stdout_hex, actual: actual.stdout_hex)]
+  } else { d2 };
+  d4 = if actual.stderr_hex != expected.stderr_hex {
+    d3 ++ [TraceDiff(kind: "stderr", seq: -1, expected: expected.stderr_hex, actual: actual.stderr_hex)]
+  } else { d3 };
+  common = if expected.events.len < actual.events.len { expected.events.len } else { actual.events.len };
+  d5 = compare_events_step(expected.events, actual.events, 0, common, d4);
+  d6 = if expected.events.len != actual.events.len {
+    d5
+      ++ [
+        TraceDiff(
+          kind: "event_count",
+          seq: common,
+          expected: diag_int_dec(expected.events.len),
+          actual: diag_int_dec(actual.events.len),
+        ),
+      ]
+  } else { d5 };
+  d7 = if actual.merkle_root != expected.merkle_root {
+    d6
+      ++ [TraceDiff(kind: "merkle_root", seq: -1, expected: expected.merkle_root, actual: actual.merkle_root)]
+  } else { d6 };
+  TraceVerifyReport(matched: d7.len == 0, events_verified: common, divergences: d7)
+}
+
+/// Iterative helper comparing port call sequences up to [rem] entries.
+///
+/// ## Params
+/// - [exp_evs]: Expected event sequence.
+/// - [act_evs]: Actual event sequence.
+/// - [idx]: Current event index.
+/// - [rem]: Remaining comparisons.
+/// - [acc]: Accumulated divergences.
+///
+/// ## Returns
+/// Updated divergence list.
+local compare_events_step(
+  exp_evs: [TraceEvent],
+  act_evs: [TraceEvent],
+  idx: int,
+  rem: int,
+  acc: [TraceDiff],
+) -> [TraceDiff] = if rem <= 0 { acc } else {
+  match exp_evs[idx] {
+    #outOfBounds -> acc,
+    re -> match act_evs[idx] {
+      #outOfBounds -> acc,
+      ae -> {
+        next = if re.port != ae.port || re.op != ae.op || re.detail != ae.detail {
+          acc
+            ++ [
+              TraceDiff(
+                kind: "port_call",
+                seq: idx,
+                expected: re.port ++ ":" ++ re.op ++ "(" ++ re.detail ++ ")",
+                actual: ae.port ++ ":" ++ ae.op ++ "(" ++ ae.detail ++ ")",
+              ),
+            ]
+        } else { acc };
+        compare_events_step(exp_evs, act_evs, idx + 1, rem - 1, next)
+      },
+    },
+  }
+};

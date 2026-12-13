@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use clap::Args;
 use zed_driver::{
-    DocBuildReport, DocItem, DocSiteConfig, DocTestReport, DocWorkspace, JsonWriter, SyntaxMode,
-    build_doc_site_from_workspace, extract_doc_module_source, extract_doc_workspace,
-    format_doc_issue, verify_doc_workspace,
+    DocBuildReport, DocItem, DocSiteConfig, DocTestReport, DocTrustBoundary, DocWorkspace,
+    JsonWriter, SyntaxMode, build_doc_site_from_workspace, extract_doc_module_source,
+    extract_doc_workspace, format_doc_issue, render_module_markdown, verify_doc_workspace,
 };
 use zed_intern::Interner;
 use zed_syntax::ast::{AstArena, Decl, DeclId};
@@ -32,6 +32,9 @@ pub(crate) struct DocArgs {
     /// Emit deterministic JSON instead of concise plain text.
     #[arg(long)]
     pub(crate) json: bool,
+    /// Render Markdown documentation including Trust-Boundary Summary Boxes.
+    #[arg(long)]
+    pub(crate) markdown: bool,
     /// Include `local` declarations in extracted docs and generated HTML.
     #[arg(long)]
     pub(crate) document_private: bool,
@@ -77,6 +80,10 @@ pub(crate) fn doc_with_options(
         Some(out_dir) => Some(build_doc_site_from_workspace(&ws, out_dir, config)?),
         None => None,
     };
+    if args.markdown {
+        let rendered: Vec<String> = ws.modules.iter().map(render_module_markdown).collect();
+        return Ok(rendered.join("\n---\n\n"));
+    }
     if args.json {
         return Ok(render_doc_json(
             &args.file,
@@ -173,12 +180,34 @@ fn render_doc_json(
             w.field_str("kind", it.kind.as_str());
             w.field_str("signature", &it.signature);
             w.field_str("summary", &it.doc.summary_text);
+            write_trust_boundary_json(&mut w, &it.trust_boundary);
             w.end_obj();
         }
     }
     w.end_arr();
     w.end_obj();
     w.finish()
+}
+
+fn write_trust_boundary_json(w: &mut JsonWriter, tb: &DocTrustBoundary) {
+    w.begin_field_obj("trust_boundary");
+    w.begin_field_arr("required_ports");
+    for p in &tb.required_ports {
+        w.str_val(p);
+    }
+    w.end_arr();
+    w.begin_field_arr("foreign_boundaries");
+    for f in &tb.foreign_boundaries {
+        w.str_val(f);
+    }
+    w.end_arr();
+    w.field_bool("cryptosafe", tb.cryptosafe);
+    w.begin_field_arr("unhandled_failure_atoms");
+    for a in &tb.unhandled_failure_atoms {
+        w.str_val(a);
+    }
+    w.end_arr();
+    w.end_obj();
 }
 
 pub(crate) fn has_doc_hidden(ast: &AstArena, mut id: DeclId, interner: &Interner) -> bool {

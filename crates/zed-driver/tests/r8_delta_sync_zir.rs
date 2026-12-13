@@ -492,6 +492,7 @@ fn differential_ffi_linalg_ad_memoized_hash_validate_and_tree_shake() -> TestRes
         signal_atom: u32::MAX,
         exit_atom: u32::MAX,
         none_atom: u32::MAX,
+        ret_refinement: None,
     });
     mb.record_c_export(ZirCExport {
         func: f2,

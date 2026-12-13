@@ -1,0 +1,88 @@
+//! Resolved black-box test isolation verifier (`zedc test --black-box <FILE>`).
+//!
+//! Mirrors: crates/zed-driver/src/gardel/black_box.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+/// Permanent diagnostic code for black-box private-access violations.
+e_black_box_private_access() -> Utf8String = "E_BLACK_BOX_PRIVATE_ACCESS";
+
+/// One resolved private-access violation found in a test block.
+///
+/// ## Fields
+/// - [code]: Diagnostic rule code (`"E_BLACK_BOX_PRIVATE_ACCESS"`).
+/// - [test_name]: Enclosing test label.
+/// - [private_symbol]: Accessed `local` symbol name.
+/// - [line]: 1-based line number.
+/// - [col]: 1-based column number.
+struct BlackBoxViolation {
+  code: Utf8String,
+  test_name: Utf8String,
+  private_symbol: Utf8String,
+  line: int,
+  col: int,
+}
+
+/// Complete report returned by `--black-box` auditing.
+///
+/// ## Fields
+/// - [passed]: `true` iff [violations] is empty.
+/// - [violations]: Collected private-access violations.
+struct BlackBoxReport { passed: bool, violations: [BlackBoxViolation] }
+
+/// Renders a [BlackBoxReport] as deterministic JSON (`zedc.test.black_box.v1`) or plain text.
+///
+/// ## Params
+/// - [rep]: Report to render.
+/// - [as_json]: `true` for JSON, `false` for plain text.
+///
+/// ## Returns
+/// Formatted diagnostic string.
+render_black_box_report(rep: BlackBoxReport, as_json: bool) -> Utf8String = if as_json {
+  p_str = if rep.passed { "true" } else { "false" };
+  items = render_bb_json_step(rep.violations, 0, rep.violations.len, "");
+  "{\"schema\":\"zedc.test.black_box.v1\",\"passed\":"
+    ++ p_str
+    ++ ",\"violation_count\":"
+    ++ diag_int_dec(rep.violations.len)
+    ++ ",\"violations\":["
+    ++ items
+    ++ "]}"
+} else {
+  "black-box test isolation failed: "
+    ++ diag_int_dec(rep.violations.len)
+    ++ " private `local` access violation(s)"
+};
+
+/// Iterative JSON array helper for [BlackBoxViolation] entries.
+///
+/// ## Params
+/// - [xs]: Violation array.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated JSON objects.
+///
+/// ## Returns
+/// Comma-separated JSON object strings.
+local render_bb_json_step(xs: [BlackBoxViolation], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem
+  <= 0
+  || idx >= xs.len { acc } else {
+  match xs[idx] {
+    #outOfBounds -> acc,
+    v -> {
+      sep = if idx == 0 { "" } else { "," };
+      obj = "{\"code\":"
+        ++ json_quote_str(v.code)
+        ++ ",\"test\":"
+        ++ json_quote_str(v.test_name)
+        ++ ",\"private_symbol\":"
+        ++ json_quote_str(v.private_symbol)
+        ++ ",\"line\":"
+        ++ diag_int_dec(v.line)
+        ++ ",\"col\":"
+        ++ diag_int_dec(v.col)
+        ++ "}";
+      render_bb_json_step(xs, idx + 1, rem - 1, acc ++ sep ++ obj)
+    },
+  }
+};

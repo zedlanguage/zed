@@ -91,6 +91,7 @@ fn lower_ssa_plan_and_encode_cover_all_prims_and_error_edges() -> TestRes {
             signal_atom: 2,
             exit_atom: 3,
             none_atom: 4,
+            ret_refinement: None,
         };
         let bytes = encode_ffi_desc(&imp)?;
         assert_eq!(&bytes[..4], b"ZFFI");
@@ -115,6 +116,7 @@ fn lower_ssa_plan_and_encode_cover_all_prims_and_error_edges() -> TestRes {
         signal_atom: 2,
         exit_atom: 3,
         none_atom: u32::MAX,
+        ret_refinement: None,
     };
     assert!(plan_foreign_import(&imp_none_rel).is_err());
 

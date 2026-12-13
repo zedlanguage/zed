@@ -21,6 +21,7 @@ use super::links::{
 };
 use super::parse_doc::{DocEntry, DocSections};
 use super::render_html::{HtmlRenderCtx, render_blocks_html, render_inlines_html};
+use super::trust_box::render_trust_boundary_html;
 use super::verify::{format_doc_issue, validate_workspace_links_and_sections};
 use super::{DocBuildReport, DocSiteConfig, DocWorkspace};
 use crate::{DriverError, io_err};
@@ -162,6 +163,7 @@ pub(super) fn render_module_page(ws: &DocWorkspace, m: &DocModule, mode: SyntaxM
         out.push_str("</p>\n");
     }
     render_blocks_html(&mut out, &m.module_doc.body, &mod_ctx);
+    render_trust_boundary_html(&mut out, "module", &m.trust_boundary);
     render_doc_sections(&mut out, None, &m.module_doc.sections, &mod_ctx);
     render_module_items(&mut out, ws, m, mode);
 
@@ -301,6 +303,9 @@ fn render_item_card(
         out.push_str("<p class=\"doc-summary\">");
         render_inlines_html(out, &item.doc.summary, &ctx);
         out.push_str("</p>\n");
+    }
+    if matches!(item.kind, DocItemKind::Function | DocItemKind::Method) {
+        render_trust_boundary_html(out, &item.qualified_name, &item.trust_boundary);
     }
     render_blocks_html(out, &item.doc.body, &ctx);
     render_declared_fields_table(out, item, &item.fields, &ctx);

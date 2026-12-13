@@ -104,6 +104,7 @@ fn mutant_verdict_cache_hits_alpha_invariance_invalidation_and_impurity() {
 
     assert_eq!(MutantVerdict::Killed.as_tag(), "killed");
     assert_eq!(MutantVerdict::Survived.as_tag(), "survived");
+    assert_eq!(MutantVerdict::CompileRejected.as_tag(), "compile_rejected");
     assert_eq!(MutantVerdict::Skipped.as_tag(), "skipped");
     assert_eq!(
         MutantVerdict::from_tag("killed"),
@@ -112,6 +113,10 @@ fn mutant_verdict_cache_hits_alpha_invariance_invalidation_and_impurity() {
     assert_eq!(
         MutantVerdict::from_tag("survived"),
         Some(MutantVerdict::Survived)
+    );
+    assert_eq!(
+        MutantVerdict::from_tag("compile_rejected"),
+        Some(MutantVerdict::CompileRejected)
     );
     assert_eq!(
         MutantVerdict::from_tag("skipped"),
@@ -155,12 +160,12 @@ prop_pos(x: int[1..=8]) -> bool = check_ops(x, x) > 0;\n";
     };
     let prop = PropertyOptions { seed: 7, trials: 8 };
 
-    // 1. Cold run: zero cache hits, compiles each non-skipped mutant once.
+    // 1. Cold run: zero cache hits, compiles each non-compile-rejected mutant once.
     let s1: MutantSummary = run_cached_mutations(&mk_args(false, None), &opts, &prop).unwrap();
     assert!(s1.total >= 10, "{s1:?}");
     assert!(s1.killed >= 1, "{s1:?}");
     assert!(s1.survived >= 1, "{s1:?}");
-    assert!(s1.skipped >= 1, "{s1:?}");
+    assert!(s1.compile_rejected >= 1, "{s1:?}");
     assert_eq!(s1.cached_hits, 0);
     assert_eq!(s1.jit_compiles, s1.killed + s1.survived);
 
@@ -169,6 +174,7 @@ prop_pos(x: int[1..=8]) -> bool = check_ops(x, x) > 0;\n";
     assert_eq!(s2.total, s1.total);
     assert_eq!(s2.killed, s1.killed);
     assert_eq!(s2.survived, s1.survived);
+    assert_eq!(s2.compile_rejected, s1.compile_rejected);
     assert_eq!(s2.skipped, s1.skipped);
     assert_eq!(s2.cached_hits, s1.killed + s1.survived);
     assert_eq!(s2.jit_compiles, 0);
@@ -259,12 +265,12 @@ prop_pos(x: int[1..=8]) -> bool = check_ops(x, x) > 0;\n";
         dot_assign: true,
     };
     let d1 = run_cached_mutations(&dot_args, &opts, &prop).unwrap();
-    assert_eq!(d1.total, 1);
-    assert_eq!(d1.killed, 1);
+    assert_eq!(d1.total, 2);
+    assert_eq!(d1.killed, 2);
     assert_eq!(d1.cached_hits, 0);
-    assert_eq!(d1.jit_compiles, 1);
+    assert_eq!(d1.jit_compiles, 2);
     let d2 = run_cached_mutations(&dot_args, &opts, &prop).unwrap();
-    assert_eq!(d2.cached_hits, 1);
+    assert_eq!(d2.cached_hits, 2);
     assert_eq!(d2.jit_compiles, 0);
 
     // 9. Impure test suite MUST NEVER write to or read from the mutant cache.
@@ -312,7 +318,7 @@ prop_pos(x: int[1..=8]) -> bool = check_ops(x, x) > 0;\n";
     };
     let p1 = run_cached_mutations(&prop_args, &opts, &prop).unwrap();
     assert_eq!(p1.total, 2);
-    assert_eq!((p1.killed, p1.survived), (1, 1));
+    assert_eq!((p1.killed, p1.survived), (2, 0));
     assert_eq!(p1.jit_compiles, 2);
     let p2 = run_cached_mutations(&prop_args, &opts, &prop).unwrap();
     assert_eq!(p2.cached_hits, 2);

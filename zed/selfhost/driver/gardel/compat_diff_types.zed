@@ -1,0 +1,85 @@
+//! Structural API/ABI type, refinement-domain, and subtype model for `zedc diff --compat`.
+//!
+//! Mirrors: crates/zed-driver/src/gardel/compat_diff_types.rs 1-to-1 (`PortCaps = []`).
+
+/// Compatibility classification verdict (`#compatible` or `#breaking`).
+type CompatClass = #compatible | #breaking;
+
+/// Canonical string spelling for [CompatClass].
+///
+/// ## Params
+/// - [c]: Compatibility class.
+///
+/// ## Returns
+/// `"compatible"` or `"breaking"`.
+compat_class_str(c: CompatClass) -> Utf8String = match c {
+  #compatible -> "compatible",
+  #breaking -> "breaking",
+};
+
+/// One classified semantic API/ABI compatibility delta.
+///
+/// ## Fields
+/// - [unit]: Relative unit label.
+/// - [name]: Exported symbol name.
+/// - [kind]: Declaration category (`"fn"`, `"method"`, `"foreign"`, `"struct"`, ...).
+/// - [class]: `#compatible` or `#breaking`.
+/// - [reason]: Machine-readable reason slug.
+/// - [detail]: Human-readable explanation.
+struct CompatChange {
+  unit: Utf8String,
+  name: Utf8String,
+  kind: Utf8String,
+  class: CompatClass,
+  reason: Utf8String,
+  detail: Utf8String,
+}
+
+/// Integer refinement interval used for `O(1)` variance-aware compatibility checks.
+///
+/// ## Fields
+/// - [has_lo]: `true` when [lo] is a finite inclusive lower bound.
+/// - [lo]: Inclusive lower bound.
+/// - [has_hi]: `true` when [hi] is a finite inclusive upper bound.
+/// - [hi]: Inclusive upper bound.
+/// - [c_bytes]: Fixed C ABI width in bytes (`0` for unbounded `int`).
+struct CompatIntRange { has_lo: bool, lo: int, has_hi: bool, hi: int, c_bytes: int }
+
+/// Maps fixed-width integer names (`"i8"`, `"u8"`, `"i32"`, `"u32"`, `"i64"`, `"u64"`, `"int"`) to their
+/// exact [CompatIntRange], or `#none`.
+///
+/// ## Params
+/// - [name]: Integer type spelling.
+///
+/// ## Returns
+/// Canonical [CompatIntRange], or `#none`.
+fixed_int_bounds(name: Utf8String) -> CompatIntRange | #none = if name == "int" {
+  CompatIntRange(has_lo: false, lo: 0, has_hi: false, hi: 0, c_bytes: 0)
+} else if name == "i8" {
+  CompatIntRange(has_lo: true, lo: -128, has_hi: true, hi: 127, c_bytes: 1)
+} else if name == "u8" { CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: 255, c_bytes: 1) } else if name
+  == "i16" { CompatIntRange(has_lo: true, lo: -32768, has_hi: true, hi: 32767, c_bytes: 2) } else if name
+  == "u16" { CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: 65535, c_bytes: 2) } else if name == "i32"
+  || name == "Fd" {
+  CompatIntRange(has_lo: true, lo: -2147483648, has_hi: true, hi: 2147483647, c_bytes: 4)
+} else if name == "u32" {
+  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: 4294967295, c_bytes: 4)
+} else if name == "i64" || name == "isize" {
+  CompatIntRange(has_lo: false, lo: 0, has_hi: false, hi: 0, c_bytes: 8)
+} else if name == "u64" || name == "usize" {
+  CompatIntRange(has_lo: true, lo: 0, has_hi: false, hi: 0, c_bytes: 8)
+} else { #none };
+
+/// Returns `true` iff [sub] is a sub-interval of [sup] (`sub <: sup`).
+///
+/// ## Params
+/// - [sub]: Candidate subtype interval.
+/// - [sup]: Candidate supertype interval.
+///
+/// ## Returns
+/// `true` iff every integer in [sub] belongs to [sup].
+compat_range_is_subtype(sub: CompatIntRange, sup: CompatIntRange) -> bool {
+  lo_ok = if !sup.has_lo { true } else if !sub.has_lo { false } else { sub.lo >= sup.lo };
+  hi_ok = if !sup.has_hi { true } else if !sub.has_hi { false } else { sub.hi <= sup.hi };
+  lo_ok && hi_ok
+}

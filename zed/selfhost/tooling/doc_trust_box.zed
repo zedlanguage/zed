@@ -1,0 +1,238 @@
+//! Pure-Zed **Trust-Boundary Summary Box** renderer (HTML + Markdown) for `zedc doc` and `relevant_laws` law
+//! classifier for `zedc query` / `zedc inspect` (`PortCaps = []`).
+
+/// Concise trust-boundary summary attached to a documented module or function.
+///
+/// ## Fields
+/// - [required_ports]: Required capability ports (`Stdio`, `Fs`, `Net`, `Clock`, ...).
+/// - [foreign_boundaries]: `@foreign("lib", "sym")` boundaries referenced or declared.
+/// - [cryptosafe]: `true` when `@cryptosafe` constant-time checking is active.
+/// - [unhandled_failure_atoms]: Escaping failure atoms in return types (`#divByZero`, `#lost`, ...).
+struct TrustBoundaryBox {
+  required_ports: [Utf8String],
+  foreign_boundaries: [Utf8String],
+  cryptosafe: bool,
+  unhandled_failure_atoms: [Utf8String],
+}
+
+/// Active law category returned by `relevant_laws`.
+type LawKind = #algebraic | #refinement | #security;
+
+/// One active algebraic, refinement, or security law entry.
+///
+/// ## Fields
+/// - [kind]: `#algebraic`, `#refinement`, or `#security`.
+/// - [id]: Canonical stable law identifier.
+/// - [name]: Human-readable law title.
+/// - [formula]: Concise invariant description.
+struct ActiveLaw { kind: LawKind, id: Utf8String, name: Utf8String, formula: Utf8String }
+
+/// Joins [xs] with `", "`, returning [empty_label] when empty.
+///
+/// ## Params
+/// - [xs]: String items.
+/// - [empty_label]: Fallback string when [xs] is empty.
+///
+/// ## Returns
+/// Joined list or [empty_label].
+local join_or_empty(xs: [Utf8String], empty_label: Utf8String) -> Utf8String = if xs.len == 0 {
+  empty_label
+} else { join_csv_step(xs, 0, xs.len, "") };
+
+/// Recursive helper joining strings with `", "`.
+///
+/// ## Params
+/// - [xs]: String array.
+/// - [idx]: Current index.
+/// - [rem]: Remaining fuel.
+/// - [acc]: Accumulated text.
+///
+/// ## Returns
+/// Comma-separated string.
+local join_csv_step(xs: [Utf8String], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem <= 0
+  || idx >= xs.len { acc } else {
+  match xs[idx] {
+    #outOfBounds -> acc,
+    s -> {
+      sep = if idx == 0 { "" } else { ", " };
+      join_csv_step(xs, idx + 1, rem - 1, acc ++ sep ++ s)
+    },
+  }
+};
+
+/// Renders a concise HTML `<aside class="trust-boundary-box">` summary box.
+///
+/// ## Params
+/// - [scope]: Scope label (`"module"` or function name).
+/// - [tb]: Trust-boundary metadata.
+///
+/// ## Returns
+/// HTML markup for the Trust-Boundary Summary Box.
+render_trust_box_html(scope: Utf8String, tb: TrustBoundaryBox) -> Utf8String {
+  ports = join_or_empty(tb.required_ports, "none (pure)");
+  foreign = join_or_empty(tb.foreign_boundaries, "none");
+  crypto = if tb.cryptosafe { "yes (@cryptosafe)" } else { "no" };
+  atoms = join_or_empty(tb.unhandled_failure_atoms, "none (total)");
+  "<aside class=\"trust-boundary-box\">\n<div class=\"trust-boundary-title\">Trust-Boundary Summary ("
+    ++ scope
+    ++ ")</div>\n<dl class=\"trust-boundary-grid\"><dt>Required Ports</dt><dd><code>"
+    ++ ports
+    ++ "</code></dd><dt>@foreign Boundaries</dt><dd><code>"
+    ++ foreign
+    ++ "</code></dd><dt>@cryptosafe</dt><dd><code>"
+    ++ crypto
+    ++ "</code></dd><dt>Unhandled Failure Atoms</dt><dd><code>"
+    ++ atoms
+    ++ "</code></dd></dl>\n</aside>\n"
+}
+
+/// Renders a concise CommonMark **Trust-Boundary Summary Box** blockquote.
+///
+/// ## Params
+/// - [scope]: Scope label (`"module"` or function name).
+/// - [tb]: Trust-boundary metadata.
+///
+/// ## Returns
+/// CommonMark blockquote text.
+render_trust_box_markdown(scope: Utf8String, tb: TrustBoundaryBox) -> Utf8String {
+  ports = join_or_empty(tb.required_ports, "none (pure)");
+  foreign = join_or_empty(tb.foreign_boundaries, "none");
+  crypto = if tb.cryptosafe { "yes (`@cryptosafe`)" } else { "no" };
+  atoms = join_or_empty(tb.unhandled_failure_atoms, "none (total)");
+  "> **Trust-Boundary Summary ("
+    ++ scope
+    ++ ")**\n> - **Required Ports:** `"
+    ++ ports
+    ++ "`\n> - **`@foreign` Boundaries:** `"
+    ++ foreign
+    ++ "`\n> - **`@cryptosafe`:** "
+    ++ crypto
+    ++ "\n> - **Unhandled Failure Atoms:** `"
+    ++ atoms
+    ++ "`\n"
+}
+
+/// Derives active algebraic, refinement, and security laws from a declaration's trust boundary and operator
+/// flags.
+///
+/// ## Params
+/// - [tb]: Declaration trust boundary.
+/// - [has_range_refine]: `true` when parameter or return ranges are refined.
+/// - [uses_add]: `true` when `+` is used.
+/// - [uses_mul]: `true` when `*` is used.
+///
+/// ## Returns
+/// Ordered list of active [ActiveLaw] entries.
+derive_relevant_laws(
+  tb: TrustBoundaryBox,
+  has_range_refine: bool,
+  uses_add: bool,
+  uses_mul: bool,
+) -> [ActiveLaw] {
+  l0: [ActiveLaw] = [];
+  l1 = if uses_add {
+    l0
+      ++ [
+        ActiveLaw(
+          kind: #algebraic,
+          id: "algebraic.add_comm",
+          name: "AddCommutative",
+          formula: "a + b == b + a",
+        ),
+        ActiveLaw(
+          kind: #algebraic,
+          id: "algebraic.add_assoc",
+          name: "AddAssociative",
+          formula: "(a + b) + c == a + (b + c)",
+        ),
+      ]
+  } else { l0 };
+  l2 = if uses_mul {
+    l1
+      ++ [
+        ActiveLaw(
+          kind: #algebraic,
+          id: "algebraic.mul_comm",
+          name: "MulCommutative",
+          formula: "a * b == b * a",
+        ),
+      ]
+  } else { l1 };
+  l3 = if has_range_refine {
+    l2
+      ++ [
+        ActiveLaw(
+          kind: #refinement,
+          id: "refinement.domain_guard",
+          name: "DomainGuard",
+          formula: "values stay within declared interval bounds",
+        ),
+      ]
+  } else { l2 };
+  l4 = if tb.unhandled_failure_atoms.len > 0 {
+    l3
+      ++ [
+        ActiveLaw(
+          kind: #refinement,
+          id: "refinement.failure_as_data",
+          name: "FailureAsData",
+          formula: "callers must handle declared failure atoms via else/match",
+        ),
+      ]
+  } else { l3 };
+  l4 ++ derive_security_laws(tb)
+}
+
+/// Derives active security laws from [tb] (`@cryptosafe`, `@foreign`, and port confinement).
+///
+/// ## Params
+/// - [tb]: Declaration trust boundary.
+///
+/// ## Returns
+/// Active security [ActiveLaw] entries.
+local derive_security_laws(tb: TrustBoundaryBox) -> [ActiveLaw] {
+  s0: [ActiveLaw] = [];
+  s1 = if tb.cryptosafe {
+    s0
+      ++ [
+        ActiveLaw(
+          kind: #security,
+          id: "security.cryptosafe_const_time",
+          name: "ConstantTimeExecution",
+          formula: "zero #secret-dependent branches or table indices",
+        ),
+      ]
+  } else { s0 };
+  s2 = if tb.foreign_boundaries.len > 0 {
+    s1
+      ++ [
+        ActiveLaw(
+          kind: #security,
+          id: "security.foreign_boundary",
+          name: "UntrustedForeignBoundary",
+          formula: "return value validated at FFI wrapper before entering Zed code",
+        ),
+      ]
+  } else { s1 };
+  if tb.required_ports.len == 0 && tb.foreign_boundaries.len == 0 {
+    s2
+      ++ [
+        ActiveLaw(
+          kind: #security,
+          id: "security.zero_ambient_authority",
+          name: "ZeroAmbientAuthority",
+          formula: "PortCaps = []",
+        ),
+      ]
+  } else {
+    s2
+      ++ [
+        ActiveLaw(
+          kind: #security,
+          id: "security.port_confinement",
+          name: "PortCapabilityConfinement",
+          formula: "confined strictly to declared required ports",
+        ),
+      ]
+  }
+}

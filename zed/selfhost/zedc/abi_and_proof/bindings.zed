@@ -1,0 +1,70 @@
+//! Deterministic C11 (`--lang c`) and Python `ctypes` (`--lang python`) ABI bindings generator.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/bindings.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec};
+
+/// Target language supported by `zedc abi bindings`.
+type BindingsLang = #langC | #langPython;
+
+/// Parses a CLI `--lang` argument (`"c"`, `"c11"`, `"python"`, `"py"`).
+///
+/// ## Params
+/// - [raw]: CLI language flag value.
+///
+/// ## Returns
+/// Parsed [BindingsLang] or `#err(reason)`.
+parse_bindings_lang(raw: Utf8String) -> BindingsLang | #err(Utf8String) = if raw == "c" || raw == "c11" {
+  #langC
+} else if raw == "python" || raw == "py" { #langPython } else {
+  #err("unsupported `--lang` `" ++ raw ++ "`; expected `c` or `python`")
+};
+
+/// Maps a Zed C-ABI scalar name to its Python `ctypes` type spelling.
+///
+/// ## Params
+/// - [c_prim]: C primitive slug (`"bool"`, `"i32"`, `"i64"`, `"f64"`, ...).
+///
+/// ## Returns
+/// Corresponding `ctypes` attribute path.
+cprim_to_ctypes_str(c_prim: Utf8String) -> Utf8String = if c_prim == "void" { "None" } else if c_prim
+  == "bool" { "ctypes.c_bool" } else if c_prim == "i8" { "ctypes.c_int8" } else if c_prim == "u8" {
+  "ctypes.c_uint8"
+} else if c_prim == "i16" { "ctypes.c_int16" } else if c_prim == "u16" { "ctypes.c_uint16" } else if c_prim
+  == "i32" { "ctypes.c_int32" } else if c_prim == "u32" { "ctypes.c_uint32" } else if c_prim == "u64" {
+  "ctypes.c_uint64"
+} else if c_prim == "f32" { "ctypes.c_float" } else if c_prim == "f64" { "ctypes.c_double" } else {
+  "ctypes.c_int64"
+};
+
+/// Emits a C11 `static_assert` size check line for exported struct [name] of byte size [size].
+///
+/// ## Params
+/// - [name]: C struct tag name.
+/// - [size]: Expected solved byte size.
+///
+/// ## Returns
+/// C11 `static_assert` declaration line.
+emit_c11_struct_assert(name: Utf8String, size: int) -> Utf8String = "static_assert(sizeof(struct "
+  ++ name
+  ++ ") == "
+  ++ diag_int_dec(size)
+  ++ ", \"struct "
+  ++ name
+  ++ " size\");";
+
+/// Emits a Python `ctypes` import-time `sizeof` assertion for class [cls_name] of byte size [size].
+///
+/// ## Params
+/// - [cls_name]: Python `ctypes.Structure` class name.
+/// - [size]: Expected solved byte size.
+///
+/// ## Returns
+/// Python `assert ctypes.sizeof(...)` statement.
+emit_python_sizeof_assert(cls_name: Utf8String, size: int) -> Utf8String = "assert ctypes.sizeof("
+  ++ cls_name
+  ++ ") == "
+  ++ diag_int_dec(size)
+  ++ ", \"ABI size drift on "
+  ++ cls_name
+  ++ "\"";

@@ -85,6 +85,11 @@ blockquote { margin: 0.75rem 0; padding: 0.3rem 1rem; border-left: 3px solid var
 .math-block { margin: 0.9rem 0; overflow-x: auto; text-align: center; }
 math { font-size: 1.06em; }
 .badge { font-size: 0.75rem; text-transform: uppercase; padding: 0.1rem 0.4rem; border-radius: 4px; background: var(--code-bg); color: var(--muted); margin-right: 0.4rem; }
+.trust-boundary-box { border: 1px solid var(--accent); border-left-width: 4px; border-radius: 6px; padding: 0.7rem 0.95rem; margin: 0.8rem 0; background: var(--bg); }
+.trust-boundary-title { font-weight: 600; font-size: 0.88rem; margin-bottom: 0.4rem; color: var(--accent); }
+.trust-boundary-grid { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 0.9rem; margin: 0; font-size: 0.86rem; }
+.trust-boundary-grid dt { font-weight: 600; color: var(--muted); }
+.trust-boundary-grid dd { margin: 0; }
 @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); } .content { padding: 1.25rem; } }
 "#;
 

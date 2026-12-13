@@ -55,7 +55,10 @@ pub fn encode_ffi_desc(imp: &ZirForeignImport) -> Result<Vec<u8>, CodegenError> 
     if imp.commutes_all {
         flags |= 4;
     }
-    let mut out = Vec::with_capacity(64 + imp.library.len() + imp.symbol.len());
+    if imp.ret_refinement.is_some() {
+        flags |= 8;
+    }
+    let mut out = Vec::with_capacity(88 + imp.library.len() + imp.symbol.len());
     out.extend_from_slice(b"ZFFI");
     out.push(flags);
     out.push(imp.ret.tag());
@@ -75,6 +78,22 @@ pub fn encode_ffi_desc(imp: &ZirForeignImport) -> Result<Vec<u8>, CodegenError> 
     push_u16_str(&mut out, &imp.library)?;
     push_u16_str(&mut out, &imp.symbol)?;
     push_u16_str(&mut out, imp.release_symbol.as_deref().unwrap_or(""))?;
+    if let Some(rr) = imp.ret_refinement {
+        let mut rflags = 0u8;
+        if rr.min.is_some() {
+            rflags |= 1;
+        }
+        if rr.max.is_some() {
+            rflags |= 2;
+        }
+        if rr.non_empty {
+            rflags |= 4;
+        }
+        out.push(rflags);
+        out.extend_from_slice(&rr.min.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&rr.max.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&rr.fail_atom.to_le_bytes());
+    }
     Ok(out)
 }
 

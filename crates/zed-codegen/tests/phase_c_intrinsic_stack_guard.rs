@@ -478,6 +478,7 @@ fn tier0_and_boxed_word_intrinsic_wrappers_preserve_stack_guard() -> TestRes {
         signal_atom: u32::MAX,
         exit_atom: u32::MAX,
         none_atom: u32::MAX,
+        ret_refinement: None,
     });
     assert!(
         zed_codegen::inspect_module_codegen(&bad_ffi, &lam_rc, atoms, Some(&interner), cfg)

@@ -248,7 +248,7 @@ pub use facts::{
     AliasClass, Congruence, CostHint, DomainSummary, EdgeFact, FactAddress, IntInterval, Purity,
     ValueRepr, ZirType,
 };
-pub use ffi_meta::{ZirCExport, ZirFfiPrim, ZirForeignImport};
+pub use ffi_meta::{ZirCExport, ZirFfiPrim, ZirFfiRetRefinement, ZirForeignImport};
 pub use frames::{
     FRAME_CODEC_MAGIC, FRAME_CODEC_VERSION, FRAME_LOWER_HASH_TAG, FRAME_PLAN_HASH_TAG,
     FrameAccessKind, FrameAccessSite, FrameBoundsProof, FrameEvalInput, FrameEvalResult,

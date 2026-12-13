@@ -1,0 +1,115 @@
+//! Annotation and operator law derivation helpers for `relevant_laws`.
+//!
+//! Mirrors: crates/zed-driver/src/gardel/relevant_laws_scan.rs 1-to-1 (`PortCaps = []`).
+
+import driver.gardel.relevant_laws.{LawCategory, RelevantLaw};
+
+/// Derives active security and algebraic laws from an annotation identifier [annot_name].
+///
+/// ## Params
+/// - [annot_name]: Annotation name without leading `@` (`"cryptosafe"`, `"idempotent"`, `"pure"`,
+///   `"foreign"`).
+///
+/// ## Returns
+/// Active [RelevantLaw] entries induced by [annot_name].
+laws_for_annotation(annot_name: Utf8String) -> [RelevantLaw] = if annot_name == "cryptosafe" {
+  [
+    RelevantLaw(
+      category: #security,
+      id: "security.cryptosafe_const_time",
+      name: "ConstantTimeExecution",
+      formula: "no #secret-dependent branches, table indices, or variable-time division",
+      source: "annotation:@cryptosafe",
+    ),
+    RelevantLaw(
+      category: #security,
+      id: "security.cryptosafe_no_foreign_leak",
+      name: "NoSecretForeignLeak",
+      formula: "#secret values cannot cross @foreign without explicit @declassify",
+      source: "annotation:@cryptosafe",
+    ),
+  ]
+} else if annot_name == "idempotent" {
+  [
+    RelevantLaw(
+      category: #algebraic,
+      id: "algebraic.idempotence",
+      name: "Idempotence",
+      formula: "f(f(x)) == f(x)",
+      source: "annotation:@idempotent",
+    ),
+  ]
+} else if annot_name == "pure" {
+  [
+    RelevantLaw(
+      category: #algebraic,
+      id: "algebraic.referential_transparency",
+      name: "ReferentialTransparency",
+      formula: "f(x) depends solely on explicit arguments",
+      source: "annotation:@pure",
+    ),
+  ]
+} else if annot_name == "foreign" {
+  [
+    RelevantLaw(
+      category: #security,
+      id: "security.foreign_boundary",
+      name: "UntrustedForeignBoundary",
+      formula: "return value validated at FFI wrapper before entering proven Zed code",
+      source: "annotation:@foreign",
+    ),
+  ]
+} else { [] };
+
+/// Derives algebraic or refinement laws induced by binary operator token [op].
+///
+/// ## Params
+/// - [op]: Binary operator lexeme (`"+"`, `"*"`, `"/"`, `"&&"`, `"=="`).
+///
+/// ## Returns
+/// Active [RelevantLaw] list.
+laws_for_binop(op: Utf8String) -> [RelevantLaw] = if op == "+" {
+  [
+    RelevantLaw(
+      category: #algebraic,
+      id: "algebraic.add_comm",
+      name: "AddCommutative",
+      formula: "a + b == b + a",
+      source: "body",
+    ),
+    RelevantLaw(
+      category: #algebraic,
+      id: "algebraic.add_assoc",
+      name: "AddAssociative",
+      formula: "(a + b) + c == a + (b + c)",
+      source: "body",
+    ),
+  ]
+} else if op == "*" {
+  [
+    RelevantLaw(
+      category: #algebraic,
+      id: "algebraic.mul_comm",
+      name: "MulCommutative",
+      formula: "a * b == b * a",
+      source: "body",
+    ),
+    RelevantLaw(
+      category: #algebraic,
+      id: "algebraic.mul_assoc",
+      name: "MulAssociative",
+      formula: "(a * b) * c == a * (b * c)",
+      source: "body",
+    ),
+  ]
+} else if op == "/" || op == "mod" {
+  [
+    RelevantLaw(
+      category: #refinement,
+      id: "refinement.nonzero_divisor",
+      name: "NonZeroDivisor",
+      formula: "divisor must be proven != 0 or #divByZero handled",
+      source: "body",
+    ),
+  ]
+} else { [] };

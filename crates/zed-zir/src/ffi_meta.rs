@@ -89,6 +89,20 @@ impl ZirFfiPrim {
     }
 }
 
+/// Post-condition return refinement enforced at the `@foreign` FFI return wrapper
+/// so untrusted native code cannot smuggle out-of-domain values into proven Zed code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ZirFfiRetRefinement {
+    /// Optional inclusive lower bound on returned integer values.
+    pub min: Option<i64>,
+    /// Optional inclusive upper bound on returned integer values.
+    pub max: Option<i64>,
+    /// `true` when returned pointers/handles/integers must be non-null / non-zero.
+    pub non_empty: bool,
+    /// Interned `SymId` of the boundary failure atom emitted on post-condition violation.
+    pub fail_atom: u32,
+}
+
 /// Side-table record describing one `@foreign("lib", "sym", ...)` function stub.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ZirForeignImport {
@@ -120,6 +134,8 @@ pub struct ZirForeignImport {
     pub exit_atom: u32,
     /// Interned `SymId` for `#none` (`u32::MAX` when absent).
     pub none_atom: u32,
+    /// Optional post-condition return refinement verified at the FFI return wrapper.
+    pub ret_refinement: Option<ZirFfiRetRefinement>,
 }
 
 /// Side-table record describing one `@export("c", ...)` function in [`ZirModule`].
@@ -308,6 +324,18 @@ fn hash_foreign_import(
         } else {
             h.write_bool(true);
             h.write_str(interner.resolve_or_empty(SymId(raw)));
+        }
+    }
+    if let Some(rr) = imp.ret_refinement {
+        h.write_tag(0x5F);
+        h.write_option(rr.min.as_ref(), |h, &v| h.write_i64(v));
+        h.write_option(rr.max.as_ref(), |h, &v| h.write_i64(v));
+        h.write_bool(rr.non_empty);
+        if rr.fail_atom == u32::MAX {
+            h.write_bool(false);
+        } else {
+            h.write_bool(true);
+            h.write_str(interner.resolve_or_empty(SymId(rr.fail_atom)));
         }
     }
     h.finish()

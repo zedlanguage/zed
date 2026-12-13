@@ -80,6 +80,7 @@ fn z1_alpha_hash_invariance_across_func_order_tree_shake_arch_and_ffi_atoms() ->
         signal_atom: sig1.0,
         exit_atom: exit1.0,
         none_atom: none1.0,
+        ret_refinement: None,
     });
     ba.record_c_export(ZirCExport {
         func: a1,
@@ -131,6 +132,7 @@ fn z1_alpha_hash_invariance_across_func_order_tree_shake_arch_and_ffi_atoms() ->
         signal_atom: sig2.0,
         exit_atom: exit2.0,
         none_atom: none2.0,
+        ret_refinement: None,
     });
     bb.record_c_export(ZirCExport {
         func: b0,
@@ -348,6 +350,7 @@ fn z2_contify_does_not_duplicate_memoized_and_trmc_preserves_all_metadata() -> T
         signal_atom: u32::MAX,
         exit_atom: u32::MAX,
         none_atom: u32::MAX,
+        ret_refinement: None,
     });
     bt.record_c_export(ZirCExport {
         func: f_aux,

@@ -17,6 +17,7 @@ mod md_inline;
 mod parse_doc;
 mod render;
 mod render_html;
+mod trust_box;
 mod verify;
 
 use std::fs;
@@ -34,6 +35,10 @@ pub use markdown::{MdBlock, TableAlign, parse_commonmark};
 pub use md_inline::{MdInline, inlines_plain_text, parse_inlines};
 pub use parse_doc::{CodeFenceSpec, DocDirective, DocEntry, DocSections, ParsedDoc, parse_zed_doc};
 pub use render::build_doc_site_from_workspace;
+pub use trust_box::{
+    DocTrustBoundary, render_module_markdown, render_trust_boundary_html,
+    render_trust_boundary_markdown,
+};
 pub use verify::{
     collect_runnable_zed_fences, format_doc_issue, validate_workspace_links_and_sections,
     verify_doc_fence_four_way_parity, verify_doc_workspace,

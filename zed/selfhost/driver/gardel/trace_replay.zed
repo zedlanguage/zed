@@ -1,0 +1,97 @@
+//! Canonical JSONL trace commitment and deterministic replay divergence verifier.
+//!
+//! Mirrors: crates/zed-driver/src/gardel/trace_replay.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+import hash.hasher.{hasher_new};
+
+/// One recorded port event inside a canonical JSONL trace.
+///
+/// ## Fields
+/// - [seq]: Zero-based event sequence number.
+/// - [port]: Capability port name (`"Stdio"`, `"Clock"`, `"Fs"`, ...).
+/// - [op]: Operation slug.
+/// - [detail]: Canonical event detail string.
+/// - [step_hash]: 64-hex BLAKE3 step digest.
+struct TraceEventRecord {
+  seq: int,
+  port: Utf8String,
+  op: Utf8String,
+  detail: Utf8String,
+  step_hash: Utf8String,
+}
+
+/// One structured divergence detected during `zedc replay --check`.
+///
+/// ## Fields
+/// - [kind]: Divergence kind (`"return_value"`, `"stdout"`, `"live_objects"`, `"port_call"`, `"merkle_root"`,
+///   ...).
+/// - [seq]: Event index (`-1` when not event-specific).
+/// - [expected]: Expected recorded value.
+/// - [actual]: Replayed actual value.
+struct TraceDivergence { kind: Utf8String, seq: int, expected: Utf8String, actual: Utf8String }
+
+/// Structured replay verification report (`zedc.replay_check.v1`).
+///
+/// ## Fields
+/// - [matched]: `true` iff zero divergences occurred and `live_objects == 0`.
+/// - [events_verified]: Count of verified port events.
+/// - [live_objects]: Replayed Perceus heap live object count (must be `0`).
+/// - [expected_merkle_root]: Recorded Merkle root digest.
+/// - [actual_merkle_root]: Replayed Merkle root digest.
+/// - [divergences]: Structured divergence entries.
+struct TraceCheckReport {
+  matched: bool,
+  events_verified: int,
+  live_objects: int,
+  expected_merkle_root: Utf8String,
+  actual_merkle_root: Utf8String,
+  divergences: [TraceDivergence],
+}
+
+/// Computes the deterministic BLAKE3 digest committing a canonical trace summary.
+///
+/// ## Params
+/// - [source_hash]: Source unit BLAKE3 digest.
+/// - [return_canonical]: Canonical return value string.
+/// - [merkle_root]: 64-hex Merkle root over port events.
+/// - [event_count]: Total event count.
+///
+/// ## Returns
+/// 64-character hex BLAKE3 digest.
+compute_trace_commitment(
+  source_hash: Utf8String,
+  return_canonical: Utf8String,
+  merkle_root: Utf8String,
+  event_count: int,
+) -> Utf8String = hasher_new(#cert)
+  .write_str("zedc.trace.v1")
+  .write_str(source_hash)
+  .write_str(return_canonical)
+  .write_str(merkle_root)
+  .write_u64(event_count).finish.to_hex;
+
+/// Renders a [TraceCheckReport] in deterministic JSON (`zedc.replay_check.v1`).
+///
+/// ## Params
+/// - [rep]: Verification report.
+///
+/// ## Returns
+/// RFC 8259 JSON object string.
+render_trace_check_json(rep: TraceCheckReport) -> Utf8String {
+  m_str = if rep.matched { "true" } else { "false" };
+  "{\"schema\":\"zedc.replay_check.v1\",\"matched\":"
+    ++ m_str
+    ++ ",\"events_verified\":"
+    ++ diag_int_dec(rep.events_verified)
+    ++ ",\"live_objects\":"
+    ++ diag_int_dec(rep.live_objects)
+    ++ ",\"expected_merkle_root\":"
+    ++ json_quote_str(rep.expected_merkle_root)
+    ++ ",\"actual_merkle_root\":"
+    ++ json_quote_str(rep.actual_merkle_root)
+    ++ ",\"divergence_count\":"
+    ++ diag_int_dec(rep.divergences.len)
+    ++ "}"
+}

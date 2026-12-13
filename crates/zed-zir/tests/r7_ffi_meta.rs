@@ -44,6 +44,7 @@ fn build_pair_module(
         signal_atom: 2,
         exit_atom: 3,
         none_atom: 4,
+        ret_refinement: None,
     });
     b.record_c_export(ZirCExport {
         func: f1,

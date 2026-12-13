@@ -112,6 +112,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         by_hash: None,
         duplicates: false,
         holes: false,
+        relevant_laws: None,
         dot_assign: false,
         json: false,
     }))?;
@@ -128,6 +129,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         by_hash: None,
         duplicates: false,
         holes: false,
+        relevant_laws: None,
         dot_assign: false,
         json: true,
     }))?;
@@ -145,6 +147,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             by_hash: None,
             duplicates: false,
             holes: false,
+            relevant_laws: None,
             dot_assign: false,
             json: false,
         }))
@@ -167,6 +170,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         by_hash: None,
         duplicates: false,
         holes: false,
+        relevant_laws: None,
         dot_assign: false,
         json: true,
     }))?;
@@ -183,6 +187,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         by_hash: None,
         duplicates: false,
         holes: true,
+        relevant_laws: None,
         dot_assign: false,
         json: true,
     }))?;
@@ -199,6 +204,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         by_hash: None,
         duplicates: false,
         holes: true,
+        relevant_laws: None,
         dot_assign: true,
         json: false,
     }))?;
@@ -216,6 +222,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             by_hash: None,
             duplicates: false,
             holes: false,
+            relevant_laws: None,
             dot_assign: false,
             json: true,
         }))
@@ -234,6 +241,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             by_hash: Some("0000".to_owned()),
             duplicates: false,
             holes: false,
+            relevant_laws: None,
             dot_assign: false,
             json: true,
         }))
@@ -252,6 +260,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             by_hash: None,
             duplicates: true,
             holes: false,
+            relevant_laws: None,
             dot_assign: false,
             json: true,
         }))
@@ -270,6 +279,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             by_hash: None,
             duplicates: false,
             holes: false,
+            relevant_laws: None,
             dot_assign: false,
             json: false,
         }))
@@ -563,6 +573,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             by_hash: None,
             duplicates: false,
             holes: false,
+            relevant_laws: None,
             dot_assign: false,
             json: false,
         }))
@@ -581,6 +592,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
             by_hash: None,
             duplicates: false,
             holes: false,
+            relevant_laws: None,
             dot_assign: false,
             json: false,
         }))

@@ -160,9 +160,11 @@ fn all_commands_execute_happy_and_error_paths() {
         "42"
     );
     let rep = execute(Command::Replay {
+        check: None,
         file: src.clone(),
-        log,
+        log: Some(log),
         stack_limit: 64,
+        json: false,
         dot_assign: false,
     })
     .unwrap();
@@ -259,18 +261,22 @@ fn all_commands_execute_happy_and_error_paths() {
     );
     assert!(
         execute(Command::Replay {
+            check: None,
             file: missing.clone(),
-            log: dir.join("sub/r.zedrlog"),
+            log: Some(dir.join("sub/r.zedrlog")),
             stack_limit: 64,
+            json: false,
             dot_assign: false,
         })
         .is_err()
     );
     assert!(
         execute(Command::Replay {
+            check: None,
             file: src.clone(),
-            log: missing,
+            log: Some(missing),
             stack_limit: 64,
+            json: false,
             dot_assign: false,
         })
         .is_err()
@@ -310,9 +316,11 @@ fn all_commands_execute_happy_and_error_paths() {
     );
     assert!(
         execute(Command::Replay {
+            check: None,
             file: dir.join("bad.zed"),
-            log: dir.join("sub/r.zedrlog"),
+            log: Some(dir.join("sub/r.zedrlog")),
             stack_limit: 64,
+            json: false,
             dot_assign: false,
         })
         .is_err()
@@ -330,9 +338,11 @@ fn all_commands_execute_happy_and_error_paths() {
     fs::write(&bad_log, b"JUNK").unwrap();
     assert!(
         execute(Command::Replay {
+            check: None,
             file: src.clone(),
-            log: bad_log,
+            log: Some(bad_log),
             stack_limit: 64,
+            json: false,
             dot_assign: false,
         })
         .is_err()
@@ -802,6 +812,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         no_proof_opts: false,
         json: false,
         cpu_tiers: None,
+        relevant_laws: None,
     }))?;
     assert!(clif_out.contains("; fn sum_tail (emit=clif") && clif_out.contains("jump block"));
     let vcode_json = execute(Command::Inspect(InspectArgs {
@@ -812,6 +823,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         no_proof_opts: false,
         json: true,
         cpu_tiers: None,
+        relevant_laws: None,
     }))?;
     assert!(vcode_json.contains("\"schema\":\"zedc.inspect.v1\""));
     let tiers_inspect = execute(Command::Inspect(InspectArgs {
@@ -822,6 +834,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         no_proof_opts: false,
         json: false,
         cpu_tiers: Some("baseline,v3".to_owned()),
+        relevant_laws: None,
     }))?;
     assert!(tiers_inspect.contains("; fn sum_tail"));
     let tiers_build = execute(Command::Build(BuildCliArgs {
@@ -881,6 +894,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             no_proof_opts: true,
             json: false,
             cpu_tiers: None,
+            relevant_laws: None,
         }))
         .is_err()
     );
@@ -893,6 +907,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             no_proof_opts: false,
             json: false,
             cpu_tiers: None,
+            relevant_laws: None,
         }))
         .is_err()
     );

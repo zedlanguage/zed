@@ -42,6 +42,7 @@ pub mod diag_bridge;
 pub mod dirty_cone;
 pub mod doc_site;
 pub mod format_tree;
+pub mod gardel;
 pub mod incremental_session;
 mod incremental_session_graph;
 mod incremental_session_symbol;
@@ -162,17 +163,19 @@ pub use dirty_cone::{
 pub use doc_site::{
     CodeFenceSpec, DocBuildReport, DocDirective, DocEntry, DocField, DocImport, DocIssue,
     DocIssueKind, DocItem, DocItemKind, DocLaw, DocModule, DocSections, DocSiteConfig,
-    DocTestReport, DocWorkspace, LinkContext, LinkIndex, MdBlock, MdInline, ParsedDoc,
-    ResolvedLink, SymbolEntry, TableAlign, build_doc_site, build_doc_site_from_workspace,
-    collect_runnable_zed_fences, extract_doc_module_source, extract_doc_workspace,
-    format_doc_issue, format_zed_fence_code, highlight_zed_code, inlines_plain_text,
-    parse_commonmark, parse_inlines, parse_zed_doc, render_latex_to_mathml,
+    DocTestReport, DocTrustBoundary, DocWorkspace, LinkContext, LinkIndex, MdBlock, MdInline,
+    ParsedDoc, ResolvedLink, SymbolEntry, TableAlign, build_doc_site,
+    build_doc_site_from_workspace, collect_runnable_zed_fences, extract_doc_module_source,
+    extract_doc_workspace, format_doc_issue, format_zed_fence_code, highlight_zed_code,
+    inlines_plain_text, parse_commonmark, parse_inlines, parse_zed_doc, render_latex_to_mathml,
+    render_module_markdown, render_trust_boundary_html, render_trust_boundary_markdown,
     validate_workspace_links_and_sections, verify_doc_fence_four_way_parity, verify_doc_workspace,
 };
 pub use format_tree::{
     FormatFileOutcome, FormatFileStatus, FormatTreeReport, discover_zed_files, format_path,
     format_path_with, format_source_verified, format_source_verified_with_mode,
 };
+pub use gardel::*;
 pub use incremental_session::{
     CutoffGranularity, IncrementalSessionConfig, IncrementalUnitInput, IncrementalWaveSummary,
     IncrementalWorkspaceSession, UnitCheckSnapshot, verify_certified_zir_cone,

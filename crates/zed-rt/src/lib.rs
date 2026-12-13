@@ -311,7 +311,10 @@ pub use ffi_runtime::{
     FfiRuntimeState, ZED_ISOLATE_WORKER_ARG, dispatch_ffi_isolate_payload,
     run_ffi_isolate_child_worker,
 };
-pub use ffi_runtime_desc::{DecodedFfiDesc, candidate_library_paths, decode_ffi_desc};
+pub use ffi_runtime_desc::{
+    DecodedFfiDesc, DecodedFfiRetRefinement, candidate_library_paths, check_ffi_ret_refinement,
+    decode_ffi_desc,
+};
 pub use ffi_runtime_dl::ExportInvokeArg;
 pub use flat_vec::{FLAT_PAYLOAD_OFFSET, FlatKind, canon_f64_bits};
 pub use frame_ring::{FrameBank, FrameRetention, FrameRing, FrameRingError};

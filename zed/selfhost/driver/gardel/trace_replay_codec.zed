@@ -1,0 +1,47 @@
+//! Canonical JSONL trace event encoder and footer verification helpers.
+//!
+//! Mirrors: crates/zed-driver/src/gardel/trace_replay_codec.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+import driver.gardel.trace_replay.{TraceEventRecord};
+
+/// Encodes one [TraceEventRecord] as a single canonical JSONL event line.
+///
+/// ## Params
+/// - [ev]: Event record.
+///
+/// ## Returns
+/// Canonical single-line JSONL object.
+encode_trace_event_line(ev: TraceEventRecord) -> Utf8String = "{\"kind\":\"event\",\"seq\":"
+  ++ diag_int_dec(ev.seq)
+  ++ ",\"port\":"
+  ++ json_quote_str(ev.port)
+  ++ ",\"op\":"
+  ++ json_quote_str(ev.op)
+  ++ ",\"detail\":"
+  ++ json_quote_str(ev.detail)
+  ++ ",\"step_hash\":"
+  ++ json_quote_str(ev.step_hash)
+  ++ "}";
+
+/// Encodes the tamper-evident canonical JSONL footer line.
+///
+/// ## Params
+/// - [event_count]: Total recorded port events.
+/// - [merkle_root]: 64-hex `ZEDRLOG3` Merkle root.
+/// - [trace_digest]: 64-hex BLAKE3 footer commitment.
+///
+/// ## Returns
+/// Canonical JSONL footer string.
+encode_trace_footer_line(
+  event_count: int,
+  merkle_root: Utf8String,
+  trace_digest: Utf8String,
+) -> Utf8String = "{\"kind\":\"footer\",\"event_count\":"
+  ++ diag_int_dec(event_count)
+  ++ ",\"merkle_root\":"
+  ++ json_quote_str(merkle_root)
+  ++ ",\"trace_digest\":"
+  ++ json_quote_str(trace_digest)
+  ++ "}";

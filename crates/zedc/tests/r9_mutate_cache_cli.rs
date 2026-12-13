@@ -76,14 +76,14 @@ fn cli_mutate_populates_reuses_and_invalidates_verdict_cache() -> Result<()> {
     ];
     let r1 = run_zedc(&dir.0, &args)?;
     assert_eq!(r1["schema"], "zedc.mutate.v1");
-    assert_eq!(r1["total"], 1);
-    assert_eq!(r1["killed"], 1);
+    assert_eq!(r1["total"], 2);
+    assert_eq!(r1["killed"], 2);
     let after_r1 = cache_entries(&cache)?;
-    // 1 baseline test row verdict + 1 mutant verdict persisted in `verdict::Cache`.
+    // 1 baseline test row verdict + 2 mutant verdicts (`+ -> -`, `1 -> 0`) persisted in `verdict::Cache`.
     assert_eq!(
         after_r1.len(),
-        2,
-        "expected baseline + mutant verdict files, got {after_r1:?}"
+        3,
+        "expected baseline + 2 mutant verdict files, got {after_r1:?}"
     );
 
     // Re-running on an alpha-equivalent renamed + commented file hits the exact same keys!
@@ -91,7 +91,7 @@ fn cli_mutate_populates_reuses_and_invalidates_verdict_cache() -> Result<()> {
         "// alpha-equivalent comment\ninc(x: int) -> int = { z = x + 1; z } test { 5 -> 6 }\n";
     fs::write(&file, renamed)?;
     let r2 = run_zedc(&dir.0, &args)?;
-    assert_eq!(r2["killed"], 1);
+    assert_eq!(r2["killed"], 2);
     assert_eq!(
         cache_entries(&cache)?,
         after_r1,
@@ -103,7 +103,7 @@ fn cli_mutate_populates_reuses_and_invalidates_verdict_cache() -> Result<()> {
         fs::write(entry, b"tampered-payload")?;
     }
     let r3 = run_zedc(&dir.0, &args)?;
-    assert_eq!(r3["killed"], 1);
+    assert_eq!(r3["killed"], 2);
     for entry in &after_r1 {
         assert_ne!(
             fs::read(entry)?,
@@ -125,9 +125,9 @@ fn cli_mutate_populates_reuses_and_invalidates_verdict_cache() -> Result<()> {
             "verdicts",
         ],
     )?;
-    assert_eq!(r4["killed"], 1);
+    assert_eq!(r4["killed"], 2);
 
-    // Changing `--seed` changes the mutant verdict key fail-closed (adds a new mutant key).
+    // Changing `--seed` changes the mutant verdict keys fail-closed (adds 2 new mutant keys).
     let r5 = run_zedc(
         &dir.0,
         &[
@@ -141,12 +141,12 @@ fn cli_mutate_populates_reuses_and_invalidates_verdict_cache() -> Result<()> {
             "verdicts",
         ],
     )?;
-    assert_eq!(r5["killed"], 1);
+    assert_eq!(r5["killed"], 2);
     let after_seed = cache_entries(&cache)?;
     assert_eq!(
         after_seed.len(),
-        3,
-        "different --seed must produce a distinct mutant verdict key"
+        5,
+        "different --seed must produce distinct mutant verdict keys"
     );
 
     // Changing source logic invalidates fail-closed (creates new baseline + mutant keys).

@@ -18,7 +18,8 @@ use crate::ffi_isolate::{
     SandboxEnforcement, WorkerDispatchResult, run_child_worker_ipc_fds,
 };
 use crate::ffi_runtime_desc::{
-    DecodedFfiDesc, candidate_library_paths, decode_ffi_desc, logical_library_token,
+    DecodedFfiDesc, candidate_library_paths, check_ffi_ret_refinement, decode_ffi_desc,
+    logical_library_token,
 };
 use crate::ffi_runtime_dl::{DynLibHandle, invoke_c_release_ptr, invoke_c_symbol_isolated_fp};
 use crate::port_types::ResourceConsumeContract;
@@ -388,6 +389,9 @@ fn validate_and_consume_handle_params(
 }
 
 fn marshal_raw_to_word(ffi: &mut FfiRuntimeState, desc: &DecodedFfiDesc, bits: u64) -> Word {
+    if let Some(fail_atom) = check_ffi_ret_refinement(desc, bits) {
+        return Word::atom(fail_atom);
+    }
     match desc.ret_prim {
         0 => Word::unit(),
         1 => Word::bool((bits & 0xFF) != 0),
