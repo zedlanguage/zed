@@ -226,6 +226,20 @@ pub struct MxFp8Block {
     pub payload: [u8; 32],
 }
 
+/// Exact integer `floor(log2(v))` for any strictly positive finite `f32`
+/// (normal or subnormal), avoiding `f32::log2` upward rounding near powers of 2.
+#[inline]
+fn exact_floor_log2_pos_f32(v: f32) -> i16 {
+    let bits = v.to_bits() & 0x7fff_ffff;
+    let exp_bits = (bits >> 23) as i16;
+    if exp_bits != 0 {
+        exp_bits - 127
+    } else {
+        let frac = bits & 0x007f_ffff;
+        (31 - frac.leading_zeros() as i16) - 149
+    }
+}
+
 /// Quantizes 32 finite `f32` values into an OCP MX v1.0 [`MxFp8Block`].
 pub fn quantize_mxfp8_block32(vals: &[f32; 32]) -> Result<MxFp8Block, TiledGpuError> {
     let mut max_abs = 0.0f32;
@@ -238,13 +252,13 @@ pub fn quantize_mxfp8_block32(vals: &[f32; 32]) -> Result<MxFp8Block, TiledGpuEr
     let exp = if max_abs == 0.0 {
         0i16
     } else {
-        (max_abs.log2().floor() as i16 - 8).clamp(-127, 127)
+        (exact_floor_log2_pos_f32(max_abs) - 8).clamp(-127, 127)
     };
     let e8m0_scale = encode_e8m0(exp)?;
-    let inv_scale = 2.0f32.powi(-i32::from(exp));
+    let inv_scale = 2.0_f64.powi(-i32::from(exp));
     let mut payload = [0u8; 32];
     for (dst, &v) in payload.iter_mut().zip(vals) {
-        *dst = encode_fp8_e4m3fn(v * inv_scale);
+        *dst = zed_num::CanonF8E4M3Fn::from_f64_sat(f64::from(v) * inv_scale).to_bits();
     }
     Ok(MxFp8Block {
         e8m0_scale,

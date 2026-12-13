@@ -203,7 +203,21 @@ local mk_spec(
 
 /// Returns the complete static [FloatFormatSpec] for any of the 15 formats.
 float_format_spec(fmt: FloatFormat) -> FloatFormatSpec = match fmt {
-  #f128 -> mk_spec(#f128, 128, 128, 1, 15, 112, 16383, 16383, true, true, true, #ieeeExpAllOnes, 0),
+  #f128 -> mk_spec(
+    #f128,
+    128,
+    128,
+    1,
+    15,
+    112,
+    16383,
+    16383,
+    true,
+    true,
+    true,
+    #ieeeExpAllOnes,
+    shl(65535, 111),
+  ),
   #f64 -> mk_spec(
     #f64,
     64,
