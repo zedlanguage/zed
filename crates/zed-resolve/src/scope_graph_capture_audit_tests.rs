@@ -5,8 +5,8 @@ use zed_span::{BytePos, FileId, Span};
 use crate::scope_graph::{ScopeImportEdge, ScopeRefRecord};
 use crate::scope_graph_build::build_scope_graph;
 use crate::{
-    CaptureConflictKind, DefInfo, DefKind, Namespace, Resolution, Scope, ScopeEdgeKind, ScopeKind,
-    UnitId, Visibility,
+    CaptureConflictKind, DefInfo, DefKind, Namespace, OverloadSetId, Resolution, Scope,
+    ScopeEdgeKind, ScopeKind, UnitId, Visibility,
 };
 
 #[test]
@@ -97,7 +97,7 @@ fn would_capture_rename_covers_field_same_scope_upward_and_downward_shadow_paths
     let d_f2 = defs.push(def(3, DefKind::Field { owner: d_struct }, root, 5));
     let d_v1 = defs.push(def(10, DefKind::Value, outer, 12));
     let d_v2 = defs.push(def(11, DefKind::Value, outer, 15));
-    let d_fn = defs.push(def(12, DefKind::Function, outer, 18));
+    let d_fn = defs.push(def(12, DefKind::Func, outer, 18));
     let d_inner = defs.push(def(13, DefKind::Local, inner, 35));
     let d_inner_ov = defs.push(def(14, DefKind::Local, inner, 40));
 
@@ -132,7 +132,7 @@ fn would_capture_rename_covers_field_same_scope_upward_and_downward_shadow_paths
             name: SymId(12),
             namespace: Namespace::Value,
             byte_offset: 60,
-            resolution: Resolution::OverloadGroup(vec![d_fn]),
+            resolution: Resolution::Overload(OverloadSetId(0)),
         },
         // Ref to `d_v2` in `outer` (same scope, target_tin inside def_tin..=def_tout)
         ScopeRefRecord {
