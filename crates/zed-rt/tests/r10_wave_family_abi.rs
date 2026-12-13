@@ -223,10 +223,13 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() -> Result<
     release_raw(&mut ctx, out_row)?;
 
     // 4. Boxed ArrayAny + Bytes u8 (with and without default)
-    let boxed_row0 = ctx
-        .heap
-        .alloc_array(&[Word::int(0), Word::int(1), Word::int(2)])?;
-    let boxed_a = ctx.heap.alloc_array(&[Word::int(7)])?;
+    // SAFETY: inline `Word::int` elements hold no heap pointers or refcounts.
+    let boxed_row0 = unsafe {
+        ctx.heap
+            .alloc_array(&[Word::int(0), Word::int(1), Word::int(2)])?
+    };
+    // SAFETY: inline `Word::int(7)` holds no heap pointers or refcounts.
+    let boxed_a = unsafe { ctx.heap.alloc_array(&[Word::int(7)])? };
     let bytes_b = ctx.heap.alloc_bytes(b"xy")?;
     let scratch3 = ctx.heap.alloc_flat_i64(&[0; 3], 3)?;
     let mut ab = base_args(
