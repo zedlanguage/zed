@@ -27,7 +27,7 @@ pub fn unsupported_table(m: &ZirModule) -> Option<&'static str> {
 /// `0..m.funcs.len()` appears in `m.cryptosafe_funcs`.
 fn all_funcs_cryptosafe(m: &ZirModule) -> bool {
     let n = m.funcs.len();
-    if n == 0 || m.cryptosafe_funcs.len() < n {
+    if m.cryptosafe_funcs.len() < n {
         return false;
     }
     let mut covered = vec![false; n];

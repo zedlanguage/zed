@@ -863,6 +863,13 @@ fn guard_ad_opt_and_cryptosafe_edge_coverage() {
     assert!(super::guard::validate_cryptosafe_entries(&m).is_err());
     m.cryptosafe_funcs = vec![FuncId(0)];
     assert!(super::guard::validate_cryptosafe_entries(&m).is_ok());
+    // Cover AliasClass::Unique scrubbing in untrusted_unique during optimize_and_check.
+    let mut with_uniq = m.clone();
+    with_uniq.cryptosafe_funcs.clear();
+    if let Some(f) = with_uniq.edge_facts.iter_mut().next() {
+        f.alias = zed_zir::AliasClass::Unique;
+    }
+    let _ = optimize_residual(&with_uniq, &unit.interner, MiddleEndLevel::Release).unwrap();
     let mut bad = broken(m.clone());
     bad.ad_sites = vec![mk_site(true, false)];
     bad.cryptosafe_funcs.clear();
