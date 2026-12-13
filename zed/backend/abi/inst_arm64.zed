@@ -1,0 +1,348 @@
+//! Algorithmic 32-bit AArch64 prologue / epilogue / `__chkstk` instruction encoder and exact canonical
+//! inverse decoder (`zed/backend/abi/inst_arm64.zed`, `design/05-04 §7.4`).
+//!
+//! Pure module (`PortCaps = []`). Enforces strict `decode(encode(inst)) == inst` round-trip bijectivity.
+
+import util.{push_u32_le, read_u32_le};
+
+// --- 1. AArch64 Frame / `__chkstk` Instruction Tags (`0..=18`) ---
+
+ARM_ADD_IMM = 0;
+
+ARM_SUB_IMM = 1;
+
+ARM_SUBS_IMM = 2;
+
+ARM_SUB_EXT_SP = 3;
+
+ARM_STP_PRE = 4;
+
+ARM_LDP_POST = 5;
+
+ARM_STP_OFF = 6;
+
+ARM_LDP_OFF = 7;
+
+ARM_STP_D_OFF = 8;
+
+ARM_LDP_D_OFF = 9;
+
+ARM_STR_OFF = 10;
+
+ARM_LDR_OFF = 11;
+
+ARM_MOVZ = 12;
+
+ARM_MOVK = 13;
+
+ARM_BL = 14;
+
+ARM_B_COND = 15;
+
+ARM_EOR_RR = 16;
+
+ARM_MSR_DIT = 17;
+
+ARM_RET = 18;
+
+/// Canonical 32-bit AArch64 instruction for prologue/epilogue/`__chkstk` synthesis and round-trip decode.
+struct ArmInst { op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, shift: int }
+
+local bf(v: int, sh: int[0..=31], width: int[1..=31]) -> int = shl(bitAnd(v, shl(1, width) - 1), sh);
+
+local ub(w: int, sh: int[0..=31], width: int[1..=31]) -> int = bitAnd(shr(w, sh), shl(1, width) - 1);
+
+local sb(w: int, sh: int[0..=31], width: int[1..=31]) -> int {
+  u = ub(w, sh, width);
+  h = shl(1, width - 1);
+  if u >= h then u - shl(1, width) else u
+}
+
+local arm_ok_r(r: int) -> bool = r >= 0 && r <= 31;
+
+local arm64_enc_mem_ctrl(i: ArmInst) -> int {
+  op = i.op;
+  if op == ARM_STR_OFF || op == ARM_LDR_OFF {
+    if !arm_ok_r(i.rd) || !arm_ok_r(i.rn) || bitAnd(i.imm, 7) != 0 || i.imm < 0 || i.imm > 32760 { -1 } else {
+      ld = if op == ARM_LDR_OFF then 1 else 0;
+      bitOr(
+        bf(31, 27, 5),
+        bitOr(
+          bf(1, 24, 2),
+          bitOr(bf(ld, 22, 2), bitOr(bf(i.imm div 8, 10, 12), bitOr(bf(i.rn, 5, 5), bf(i.rd, 0, 5)))),
+        ),
+      )
+    }
+  } else if op == ARM_MOVZ || op == ARM_MOVK {
+    hw_ok = i.shift == 0 || i.shift == 16 || i.shift == 32 || i.shift == 48;
+    if !arm_ok_r(i.rd) || i.imm < 0 || i.imm > 65535 || !hw_ok { -1 } else {
+      opc = if op == ARM_MOVZ then 2 else 3;
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(opc, 29, 2),
+          bitOr(bf(37, 23, 6), bitOr(bf(i.shift div 16, 21, 2), bitOr(bf(i.imm, 5, 16), bf(i.rd, 0, 5)))),
+        ),
+      )
+    }
+  } else if op == ARM_BL {
+    if bitAnd(i.imm, 3) != 0 || i.imm < -134217728 || i.imm > 134217724 { -1 } else {
+      bitOr(bf(37, 26, 6), bf(i.imm div 4, 0, 26))
+    }
+  } else if op == ARM_B_COND {
+    if i.cond < 0 || i.cond > 14 || bitAnd(i.imm, 3) != 0 || i.imm < -1048576 || i.imm > 1048572 { -1 } else {
+      bitOr(bf(84, 24, 8), bitOr(bf(i.imm div 4, 5, 19), bf(i.cond, 0, 4)))
+    }
+  } else if op == ARM_EOR_RR {
+    if !arm_ok_r(i.rd) || !arm_ok_r(i.rn) || !arm_ok_r(i.rm) { -1 } else {
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(2, 29, 2),
+          bitOr(bf(10, 24, 5), bitOr(bf(i.rm, 16, 5), bitOr(bf(i.rn, 5, 5), bf(i.rd, 0, 5)))),
+        ),
+      )
+    }
+  } else if op == ARM_MSR_DIT {
+    if i.imm < 0 || i.imm > 1 { -1 } else { bitOr(3573760095, shl(i.imm, 8)) }
+  } else if op == ARM_RET { 3596551104 } else { -1 }
+}
+
+/// Algorithmically encodes one canonical [ArmInst] to a 32-bit word (`-1` on invalid operands).
+arm64_encode_word(i: ArmInst) -> int {
+  op = i.op;
+  if op >= ARM_ADD_IMM && op <= ARM_SUBS_IMM {
+    sh_ok = i.shift == 0 || i.shift == 12;
+    if !arm_ok_r(i.rd) || !arm_ok_r(i.rn) || i.imm < 0 || i.imm > 4095 || !sh_ok { -1 } else {
+      is_sub = if op == ARM_ADD_IMM then 0 else 1;
+      set_f = if op == ARM_SUBS_IMM then 1 else 0;
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(is_sub, 30, 1),
+          bitOr(
+            bf(set_f, 29, 1),
+            bitOr(
+              bf(34, 23, 6),
+              bitOr(
+                bf(i.shift div 12, 22, 1),
+                bitOr(bf(i.imm, 10, 12), bitOr(bf(i.rn, 5, 5), bf(i.rd, 0, 5))),
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+  } else if op == ARM_SUB_EXT_SP {
+    if !arm_ok_r(i.rd) || !arm_ok_r(i.rn) || !arm_ok_r(i.rm) || i.shift < 0 || i.shift > 4 { -1 } else {
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(1, 30, 1),
+          bitOr(
+            bf(11, 24, 5),
+            bitOr(
+              bf(1, 21, 1),
+              bitOr(
+                bf(i.rm, 16, 5),
+                bitOr(bf(3, 13, 3), bitOr(bf(i.shift, 10, 3), bitOr(bf(i.rn, 5, 5), bf(i.rd, 0, 5)))),
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+  } else if op >= ARM_STP_PRE && op <= ARM_LDP_D_OFF {
+    if !arm_ok_r(i.rd)
+      || !arm_ok_r(i.rn)
+      || !arm_ok_r(i.ra)
+      || bitAnd(i.imm, 7) != 0
+      || i.imm < -512
+      || i.imm > 504 { -1 } else {
+      is_fp = if op >= ARM_STP_D_OFF then 1 else 0;
+      opc = if is_fp == 1 then 1 else 2;
+      mode = if op == ARM_STP_PRE then 3 else if op == ARM_LDP_POST then 1 else 2;
+      ld = if op == ARM_LDP_POST || op == ARM_LDP_OFF || op == ARM_LDP_D_OFF then 1 else 0;
+      simm7 = bitAnd(i.imm div 8, 127);
+      bitOr(
+        bf(opc, 30, 2),
+        bitOr(
+          bf(5, 27, 3),
+          bitOr(
+            bf(is_fp, 26, 1),
+            bitOr(
+              bf(mode, 23, 3),
+              bitOr(
+                bf(ld, 22, 1),
+                bitOr(bf(simm7, 15, 7), bitOr(bf(i.ra, 10, 5), bitOr(bf(i.rn, 5, 5), bf(i.rd, 0, 5)))),
+              ),
+            ),
+          ),
+        ),
+      )
+    }
+  } else { arm64_enc_mem_ctrl(i) }
+}
+
+local arm64_dec_pair_mem(w: int) -> ArmInst | #decodeError {
+  if ub(w, 27, 3) == 5 {
+    opc = ub(w, 30, 2);
+    fp = ub(w, 26, 1);
+    mode = ub(w, 23, 3);
+    ld = ub(w, 22, 1);
+    op = if opc == 2 && fp == 0 && mode == 3 && ld == 0 then ARM_STP_PRE else if opc == 2
+      && fp == 0
+      && mode == 1
+      && ld == 1 then ARM_LDP_POST else if opc == 2
+      && fp == 0
+      && mode == 2
+      && ld == 0 then ARM_STP_OFF else if opc == 2
+      && fp == 0
+      && mode == 2
+      && ld == 1 then ARM_LDP_OFF else if opc == 1
+      && fp == 1
+      && mode == 2
+      && ld == 0 then ARM_STP_D_OFF else if opc == 1
+      && fp == 1
+      && mode == 2
+      && ld == 1 then ARM_LDP_D_OFF else -1;
+    if op < 0 then #decodeError else ArmInst(
+      op:,
+      rd: ub(w, 0, 5),
+      rn: ub(w, 5, 5),
+      rm: 0,
+      ra: ub(w, 10, 5),
+      imm: sb(w, 15, 7) * 8,
+      cond: 0,
+      shift: 0,
+    )
+  } else if ub(w, 24, 8) == 249 && (ub(w, 22, 2) == 0 || ub(w, 22, 2) == 1) {
+    ArmInst(
+      op: if ub(w, 22, 2) == 1 then ARM_LDR_OFF else ARM_STR_OFF,
+      rd: ub(w, 0, 5),
+      rn: ub(w, 5, 5),
+      rm: 0,
+      ra: 0,
+      imm: ub(w, 10, 12) * 8,
+      cond: 0,
+      shift: 0,
+    )
+  } else if ub(w, 31, 1) == 1 && ub(w, 23, 6) == 37 && (ub(w, 29, 2) == 2 || ub(w, 29, 2) == 3) {
+    ArmInst(
+      op: if ub(w, 29, 2) == 2 then ARM_MOVZ else ARM_MOVK,
+      rd: ub(w, 0, 5),
+      rn: 0,
+      rm: 0,
+      ra: 0,
+      imm: ub(w, 5, 16),
+      cond: 0,
+      shift: ub(w, 21, 2) * 16,
+    )
+  } else if ub(w, 21, 11) == 1616 && ub(w, 10, 6) == 0 {
+    ArmInst(
+      op: ARM_EOR_RR,
+      rd: ub(w, 0, 5),
+      rn: ub(w, 5, 5),
+      rm: ub(w, 16, 5),
+      ra: 0,
+      imm: 0,
+      cond: 0,
+      shift: 0,
+    )
+  } else { #decodeError }
+}
+
+/// Exact inverse decoder of a 32-bit AArch64 frame/`__chkstk` instruction word (`#decodeError` on mismatch).
+arm64_decode_word(w: int) -> ArmInst | #decodeError {
+  if w == 3596551104 {
+    ArmInst(op: ARM_RET, rd: 0, rn: 30, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0)
+  } else if w == 3573760095 || w == 3573760351 {
+    ArmInst(op: ARM_MSR_DIT, rd: 0, rn: 0, rm: 0, ra: 0, imm: ub(w, 8, 4), cond: 0, shift: 0)
+  } else if ub(w, 26, 6) == 37 {
+    ArmInst(op: ARM_BL, rd: 0, rn: 0, rm: 0, ra: 0, imm: sb(w, 0, 26) * 4, cond: 0, shift: 0)
+  } else if ub(w, 24, 8) == 84 && ub(w, 4, 1) == 0 && ub(w, 0, 4) <= 14 {
+    ArmInst(op: ARM_B_COND, rd: 0, rn: 0, rm: 0, ra: 0, imm: sb(w, 5, 19) * 4, cond: ub(w, 0, 4), shift: 0)
+  } else if ub(w, 31, 1) == 1 && ub(w, 23, 6) == 34 {
+    is_sub = ub(w, 30, 1);
+    set_f = ub(w, 29, 1);
+    if is_sub == 0 && set_f == 1 then #decodeError else ArmInst(
+      op: if is_sub == 0 then ARM_ADD_IMM else if set_f == 1 then ARM_SUBS_IMM else ARM_SUB_IMM,
+      rd: ub(w, 0, 5),
+      rn: ub(w, 5, 5),
+      rm: 0,
+      ra: 0,
+      imm: ub(w, 10, 12),
+      cond: 0,
+      shift: ub(w, 22, 1) * 12,
+    )
+  } else if ub(w, 21, 11) == 1625 && ub(w, 13, 3) == 3 && ub(w, 10, 3) <= 4 {
+    ArmInst(
+      op: ARM_SUB_EXT_SP,
+      rd: ub(w, 0, 5),
+      rn: ub(w, 5, 5),
+      rm: ub(w, 16, 5),
+      ra: 0,
+      imm: 0,
+      cond: 0,
+      shift: ub(w, 10, 3),
+    )
+  } else { arm64_dec_pair_mem(w) }
+}
+
+/// Checks exact structural equality of two [ArmInst] records.
+arm64_inst_eq(a: ArmInst, b: ArmInst) -> bool = a.op == b.op
+  && a.rd == b.rd
+  && a.rn == b.rn
+  && a.rm == b.rm
+  && a.ra == b.ra
+  && a.imm == b.imm
+  && a.cond == b.cond
+  && a.shift == b.shift;
+
+/// Encodes [insts] to little-endian bytes and verifies `decode(encode(inst)) == inst` for every word.
+arm64_encode_and_verify(insts: [ArmInst]) -> ([int], bool) {
+  enc = loop i {
+    initial .buf: [int] = [];
+    initial .ok = true;
+    while i < insts.len && ok;
+    ins = insts[i]
+      else #outOfBounds -> ArmInst(op: -1, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0);
+    w = arm64_encode_word(ins);
+    if w < 0 {
+      ok' = false;
+    } else {
+      buf' = push_u32_le(buf, w);
+    };
+  };
+  dec = loop i {
+    initial .ok = enc.ok && enc.buf.len == insts.len * 4;
+    while i < insts.len && ok;
+    exp = insts[i]
+      else #outOfBounds -> ArmInst(op: -1, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0);
+    match arm64_decode_word(read_u32_le(enc.buf, i * 4)) {
+      #decodeError -> {
+        ok' = false;
+      },
+      d -> {
+        ok' = arm64_inst_eq(d, exp);
+      },
+    };
+  };
+  (enc.buf, dec.ok)
+}
+
+/// Synthesizes the pure-Zed Windows ARM64 `__chkstk` prober (`x15 = bytes / 16`, preserving `x15` while
+/// probing downward in 4 KiB steps via `x16`/`x17`) and verifies `decode(encode(inst)) == inst`.
+emit_win_arm64_chkstk() -> ([int], int, bool) {
+  insts = [
+    ArmInst(op: ARM_ADD_IMM, rd: 16, rn: 31, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
+    ArmInst(op: ARM_ADD_IMM, rd: 17, rn: 15, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
+    ArmInst(op: ARM_SUB_IMM, rd: 16, rn: 16, rm: 0, ra: 0, imm: 1, cond: 0, shift: 12),
+    ArmInst(op: ARM_LDR_OFF, rd: 31, rn: 16, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
+    ArmInst(op: ARM_SUBS_IMM, rd: 17, rn: 17, rm: 0, ra: 0, imm: 256, cond: 0, shift: 0),
+    ArmInst(op: ARM_B_COND, rd: 0, rn: 0, rm: 0, ra: 0, imm: -12, cond: 8, shift: 0),
+    ArmInst(op: ARM_RET, rd: 0, rn: 30, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
+  ];
+  (bytes, ok) = arm64_encode_and_verify(insts);
+  (bytes, insts.len, ok)
+}

@@ -1,0 +1,419 @@
+//! Parameterized `O(N log N)` Register-Pressure-Aware List Instruction Scheduler
+//! (`zed/backend/abi/sched.zed`, `design/05-04 §7.4`).
+//!
+//! Pure module (`PortCaps = []`). Combines downward critical-path DAG ranking, dual-heap (`cp_heap` +
+//! value-killing `kill_heap`) live GPR/Vec pressure throttling against `allocatable - 2`, x86-64
+//! `cmp`/`test`+`jcc` and AArch64 `adds`/`cmp`+`b.cc` macro-fusion, AArch64 `ldp`/`stp` adjacent memory
+//! pairing, and strict `@cryptosafe` `DOIT`/`DIT` barrier & `select_spectre_guard` integrity in `O(N log N)`.
+
+import regalloc_heap.{iheap_build, iheap_pop, iheap_push};
+
+import sched_model.{
+  ArchSchedModel,
+  DagMeta,
+  SOP_BRANCH,
+  SOP_CMP_TEST,
+  SOP_LOAD,
+  SOP_SPECTRE_GUARD,
+  SOP_STORE,
+  SchedBlock,
+  build_csr_meta,
+};
+
+import util.{fill_i, gi, si};
+
+/// Result of scheduling one basic-block DAG under [ArchSchedModel].
+struct SchedResult {
+  order: [int],
+  cp_height: [int],
+  peak_gpr_live: int,
+  peak_vec_live: int,
+  throttle_events: int,
+  fused_cmp_branch: int,
+  paired_ldp_stp: int,
+  spectre_guards_intact: int,
+  critical_path_cycles: int,
+}
+
+// --- 1. Dual-Heap Priority Keys & `RC=1` Pop / Update Primitives ---
+
+local pack_mem_key(op: int, ep: int, base: int, off: int) -> int = ((op * 65536 + ep) * 64 + base) * 65536
+  + (off + 32768);
+
+local cp_key(meta: DagMeta, u: int) -> int {
+  ep = gi(meta.epoch, u, 0);
+  cp = gi(meta.cp_height, u, 0);
+  cp_c = if cp > 1000000 then 1000000 else cp;
+  ep * 1099511627776 + (1000000 - cp_c) * 1048576 + u
+}
+
+local kill_delta(blk: SchedBlock, rem_uses: [int], u: int) -> int {
+  defs = if gi(blk.is_vec, u, -1) >= 0 && gi(rem_uses, u, 0) > 0 then 1 else 0;
+  d0 = gi(blk.dep0, u, -1);
+  d1 = gi(blk.dep1, u, -1);
+  k0 = if d0 >= 0 && gi(rem_uses, d0, 0) == 1 then 1 else 0;
+  k1 = if d1 >= 0 && d1 != d0 && gi(rem_uses, d1, 0) == 1 then 1 else 0;
+  defs - k0 - k1
+}
+
+local kill_key(meta: DagMeta, delta: int, u: int) -> int {
+  ep = gi(meta.epoch, u, 0);
+  cp = gi(meta.cp_height, u, 0);
+  cp_c = if cp > 262143 then 262143 else cp;
+  ep * 1099511627776 + (delta + 2) * 274877906944 + (262143 - cp_c) * 1048576 + u
+}
+
+local pop_valid_iheap(d: [int], hl: int, scheduled: [int]) -> ([int], int, int) {
+  res = loop {
+    initial .hd = d;
+    initial .ln = hl;
+    initial .found = -1;
+    while ln > 0 && found < 0;
+    u = bitAnd(gi(hd, 0, 0), 1048575);
+    (nd, nln) = iheap_pop(hd, ln);
+    hd' = nd;
+    ln' = nln;
+    if gi(scheduled, u, 1) == 0 {
+      found' = u;
+    };
+  };
+  (res.hd, res.ln, res.found)
+}
+
+local release_one_use(
+  blk: SchedBlock,
+  meta: DagMeta,
+  ru: [int],
+  scheduled: [int],
+  in_deg: [int],
+  kl_d: [int],
+  kl_l: int,
+  lg: int,
+  lv: int,
+  p: int,
+) -> ([int], [int], int, int, int) {
+  if p < 0 { (ru, kl_d, kl_l, lg, lv) } else {
+    rem = gi(ru, p, 0) - 1;
+    ru1 = si(ru, p, rem);
+    cls = gi(blk.is_vec, p, -1);
+    nlg = if rem == 0 && cls == 0 then lg - 1 else lg;
+    nlv = if rem == 0 && cls == 1 then lv - 1 else lv;
+    if rem == 1 {
+      s_st = gi(meta.succ_start, p, 0);
+      s_ln = gi(meta.succ_len, p, 0);
+      up = loop j {
+        initial .kd = kl_d;
+        initial .kl = kl_l;
+        while j < s_ln;
+        w = gi(meta.succ_to, s_st + j, -1);
+        if w >= 0 && gi(scheduled, w, 1) == 0 && gi(in_deg, w, 1) == 0 {
+          kd_v = kill_delta(blk, ru1, w);
+          if kd_v <= 0 {
+            (nkd, nkl) = iheap_push(kd, kl, kill_key(meta, kd_v, w));
+            kd' = nkd;
+            kl' = nkl;
+          };
+        };
+      };
+      (ru1, up.kd, up.kl, nlg, nlv)
+    } else { (ru1, kl_d, kl_l, nlg, nlv) }
+  }
+}
+
+local release_succs(
+  model: ArchSchedModel,
+  blk: SchedBlock,
+  meta: DagMeta,
+  u: int,
+  in_deg: [int],
+  ru: [int],
+  cp_d: [int],
+  cp_l: int,
+  kl_d: [int],
+  kl_l: int,
+  mr: Map(int, int),
+  fused: int,
+  guards: int,
+) -> ([int], [int], int, [int], int, Map(int, int), int, int, int) {
+  u_op = gi(blk.ops, u, 0);
+  u_ep = gi(meta.epoch, u, 0);
+  s_start = gi(meta.succ_start, u, 0);
+  s_len = gi(meta.succ_len, u, 0);
+  res = loop j {
+    initial .idg = in_deg;
+    initial .cd = cp_d;
+    initial .cl = cp_l;
+    initial .kd = kl_d;
+    initial .kl = kl_l;
+    initial .m = mr;
+    initial .fn = -1;
+    initial .fu = fused;
+    initial .gu = guards;
+    while j < s_len;
+    v = gi(meta.succ_to, s_start + j, -1);
+    nd = gi(idg, v, 1) - 1;
+    idg' = si(idg, v, nd);
+    if nd == 0 {
+      (ncd, ncl) = iheap_push(cd, cl, cp_key(meta, v));
+      cd' = ncd;
+      cl' = ncl;
+      kd_v = kill_delta(blk, ru, v);
+      if kd_v <= 0 {
+        (nkd, nkl) = iheap_push(kd, kl, kill_key(meta, kd_v, v));
+        kd' = nkd;
+        kl' = nkl;
+      };
+      v_op = gi(blk.ops, v, 0);
+      v_base = gi(blk.base_reg, v, -1);
+      if model.pair_ldp_stp && (v_op == SOP_LOAD || v_op == SOP_STORE) && v_base >= 0 {
+        m' = m.set(pack_mem_key(v_op, gi(meta.epoch, v, 0), v_base, gi(blk.mem_off, v, 0)), v);
+      };
+      same_ep = gi(meta.epoch, v, -1) == u_ep;
+      if same_ep && fn < 0 && v_op == SOP_SPECTRE_GUARD {
+        fn' = v;
+        gu' = gu + 1;
+      } else if same_ep && fn < 0 && model.fuse_cmp_branch && u_op == SOP_CMP_TEST && v_op == SOP_BRANCH {
+        fn' = v;
+        fu' = fu + 1;
+      };
+    };
+  };
+  (res.idg, res.cd, res.cl, res.kd, res.kl, res.m, res.fn, res.fu, res.gu)
+}
+
+local build_init_ready(
+  model: ArchSchedModel,
+  blk: SchedBlock,
+  meta: DagMeta,
+  in_deg: [int],
+  rem_uses: [int],
+) -> ([int], [int], Map(int, int)) {
+  r0 = loop u {
+    initial .cp: [int] = [];
+    initial .kl: [int] = [];
+    initial .mr: Map(int, int) = Map();
+    while u < blk.num_nodes;
+    if gi(in_deg, u, 1) == 0 {
+      cp' = cp.push(cp_key(meta, u));
+      kd_v = kill_delta(blk, rem_uses, u);
+      if kd_v <= 0 {
+        kl' = kl.push(kill_key(meta, kd_v, u));
+      };
+      op = gi(blk.ops, u, 0);
+      base = gi(blk.base_reg, u, -1);
+      if model.pair_ldp_stp && (op == SOP_LOAD || op == SOP_STORE) && base >= 0 {
+        mr' = mr.set(pack_mem_key(op, gi(meta.epoch, u, 0), base, gi(blk.mem_off, u, 0)), u);
+      };
+    };
+  };
+  (iheap_build(r0.cp), iheap_build(r0.kl), r0.mr)
+}
+
+local find_ldp_stp_partner(
+  model: ArchSchedModel,
+  blk: SchedBlock,
+  meta: DagMeta,
+  mr: Map(int, int),
+  scheduled: [int],
+  u: int,
+) -> int {
+  u_op = gi(blk.ops, u, 0);
+  base = gi(blk.base_reg, u, -1);
+  if !model.pair_ldp_stp || u_op != SOP_LOAD && u_op != SOP_STORE || base < 0 { -1 } else {
+    u_ep = gi(meta.epoch, u, 0);
+    off = gi(blk.mem_off, u, 0);
+    p_hi = mr.get(pack_mem_key(u_op, u_ep, base, off + 8)) else #notFound -> -1;
+    p_lo = mr.get(pack_mem_key(u_op, u_ep, base, off - 8)) else #notFound -> -1;
+    if p_hi >= 0 && gi(scheduled, p_hi, 1) == 0 then p_hi else if p_lo >= 0
+      && gi(scheduled, p_lo, 1) == 0 then p_lo else -1
+  }
+}
+
+local pick_next_node(
+  cp_d: [int],
+  cp_l: int,
+  kl_d: [int],
+  kl_l: int,
+  sched: [int],
+  fnext: int,
+  throttled: bool,
+  thr: int,
+) -> ([int], int, [int], int, int, int) = if fnext >= 0 && gi(sched, fnext, 1) == 0 {
+  (cp_d, cp_l, kl_d, kl_l, fnext, thr)
+} else if throttled && kl_l > 0 {
+  (nkd, nkl, uk) = pop_valid_iheap(kl_d, kl_l, sched);
+  if uk >= 0 { (cp_d, cp_l, nkd, nkl, uk, thr + 1) } else {
+    (ncd, ncl, uc) = pop_valid_iheap(cp_d, cp_l, sched);
+    (ncd, ncl, nkd, nkl, uc, thr)
+  }
+} else {
+  (ncd, ncl, uc) = pop_valid_iheap(cp_d, cp_l, sched);
+  (ncd, ncl, kl_d, kl_l, uc, thr)
+};
+
+local struct SchedCtx { model: ArchSchedModel, blk: SchedBlock, meta: DagMeta }
+
+local release_both_uses(
+  ctx: SchedCtx,
+  ru: [int],
+  sched: [int],
+  idg: [int],
+  kl_d: [int],
+  kl_l: int,
+  lg: int,
+  lv: int,
+  u: int,
+) -> ([int], [int], int, int, int, int, int) {
+  cls = gi(ctx.blk.is_vec, u, -1);
+  uu = gi(ru, u, 0);
+  lg0 = lg + (if cls == 0 && uu > 0 then 1 else 0);
+  lv0 = lv + (if cls == 1 && uu > 0 then 1 else 0);
+  d0 = gi(ctx.blk.dep0, u, -1);
+  d1 = gi(ctx.blk.dep1, u, -1);
+  (ru1, kl2, kll2, lg1, lv1) = release_one_use(ctx.blk, ctx.meta, ru, sched, idg, kl_d, kl_l, lg0, lv0, d0);
+  (ru2, kl3, kll3, lg2, lv2) = release_one_use(
+    ctx.blk,
+    ctx.meta,
+    ru1,
+    sched,
+    idg,
+    kl2,
+    kll2,
+    lg1,
+    lv1,
+    if d1 == d0 then -1 else d1,
+  );
+  (ru2, kl3, kll3, lg2, lv2, lg0, lv0)
+}
+
+local commit_sched_step(
+  ctx: SchedCtx,
+  u: int,
+  sched: [int],
+  idg: [int],
+  ru: [int],
+  cp1: [int],
+  cpl1: int,
+  kl1: [int],
+  kll1: int,
+  mr: Map(int, int),
+  lg: int,
+  lv: int,
+  fu: int,
+  gu: int,
+) -> ([int], [int], [int], [int], int, [int], int, Map(int, int), int, int, int, int, int, int, int, int) {
+  sched1 = si(sched, u, 1);
+  (ru2, kl3, kll3, lg2, lv2, lg0, lv0) = release_both_uses(ctx, ru, sched1, idg, kl1, kll1, lg, lv, u);
+  (idg2, cp2, cpl2, kl4, kll4, mr2, fn1, fu2, gu2) = release_succs(
+    ctx.model,
+    ctx.blk,
+    ctx.meta,
+    u,
+    idg,
+    ru2,
+    cp1,
+    cpl1,
+    kl3,
+    kll3,
+    mr,
+    fu,
+    gu,
+  );
+  cand = if fn1 < 0 then find_ldp_stp_partner(ctx.model, ctx.blk, ctx.meta, mr2, sched1, u) else -1;
+  (
+    sched1,
+    idg2,
+    ru2,
+    cp2,
+    cpl2,
+    kl4,
+    kll4,
+    mr2,
+    lg2,
+    lv2,
+    lg0,
+    lv0,
+    fu2,
+    gu2,
+    if cand >= 0 then cand else fn1,
+    if cand >= 0 then 1 else 0,
+  )
+}
+
+/// Schedules basic-block DAG [blk] in strictly `O(N log N)` time under [model] using `RC=1` in-place arrays.
+schedule_block(model: ArchSchedModel, blk: SchedBlock) -> SchedResult {
+  n = blk.num_nodes;
+  (meta, ind0, ru0) = build_csr_meta(model, blk);
+  (cp0, kl0, mr0) = build_init_ready(model, blk, meta, ind0, ru0);
+  ctx = SchedCtx(model:, blk:, meta:);
+  fin = loop step {
+    initial .order: [int] = [];
+    initial sched = fill_i(n, 0);
+    initial idg = ind0;
+    initial ru = ru0;
+    initial cp_d = cp0;
+    initial cp_l = cp0.len;
+    initial kl_d = kl0;
+    initial kl_l = kl0.len;
+    initial mr = mr0;
+    initial lg = 0;
+    initial lv = 0;
+    initial .pg = 0;
+    initial .pv = 0;
+    initial .thr = 0;
+    initial .fu = 0;
+    initial .pls = 0;
+    initial .gu = 0;
+    initial fnext = -1;
+    while step < n;
+    throttled = lg >= model.gpr_pressure_limit || lv >= model.vec_pressure_limit;
+    (cp1, cpl1, kl1, kll1, u, thr1) = pick_next_node(cp_d, cp_l, kl_d, kl_l, sched, fnext, throttled, thr);
+    if u >= 0 {
+      order' = order.push(u);
+      (s1, i2, r2, c2, cl2, k4, kl4, m2, g2, v2, g0, v0, f2, u2, n2, pi) = commit_sched_step(
+        ctx,
+        u,
+        sched,
+        idg,
+        ru,
+        cp1,
+        cpl1,
+        kl1,
+        kll1,
+        mr,
+        lg,
+        lv,
+        fu,
+        gu,
+      );
+      pg' = if g0 > pg then g0 else pg;
+      pv' = if v0 > pv then v0 else pv;
+      sched' = s1;
+      idg' = i2;
+      ru' = r2;
+      cp_d' = c2;
+      cp_l' = cl2;
+      kl_d' = k4;
+      kl_l' = kl4;
+      mr' = m2;
+      lg' = g2;
+      lv' = v2;
+      thr' = thr1;
+      fu' = f2;
+      gu' = u2;
+      fnext' = n2;
+      pls' = pls + pi;
+    };
+  };
+  SchedResult(
+    order: fin.order,
+    cp_height: meta.cp_height,
+    peak_gpr_live: fin.pg,
+    peak_vec_live: fin.pv,
+    throttle_events: fin.thr,
+    fused_cmp_branch: fin.fu,
+    paired_ldp_stp: fin.pls,
+    spectre_guards_intact: fin.gu,
+    critical_path_cycles: meta.max_cp,
+  )
+}

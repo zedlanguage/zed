@@ -1,0 +1,330 @@
+//! Hardware-PMU `1x -> 8x` scaling workload builders/runners and machine-code/SEH byte extractors for
+//! `zed/backend/abi/`.
+//!
+//! Pure module (`PortCaps = []`). Workload fixtures (`bench_build_ra_workload`, `bench_build_sched_workload`)
+//! are constructed strictly outside measured closures in Rust PMU scaling suites so only
+//! `wimmer_franz_alloc`, `schedule_block`, and `abi_o1_profile_probe` are timed and byte-metered.
+
+import call_frame.{synthesize_call_frame};
+
+import inst_arm64.{emit_win_arm64_chkstk};
+
+import inst_x64.{emit_win64_chkstk};
+
+import reg_model.{
+  OP_CLASS_ALU,
+  OP_CLASS_CALL,
+  OP_CLASS_IDIV,
+  OP_CLASS_SHIFT_VAR,
+  OP_CLASS_VEC_ALU,
+  arch_reg_model_from_abi,
+};
+
+import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc};
+
+import regalloc_heap.{lower_par_copy, verify_par_copy_semantics};
+
+import sched.{schedule_block};
+
+import sched_model.{
+  SOP_ALU,
+  SOP_BRANCH,
+  SOP_CMP_TEST,
+  SOP_CRYPTO_BARRIER,
+  SOP_FP_FMA,
+  SOP_LOAD,
+  SOP_MUL,
+  SOP_SPECTRE_GUARD,
+  SOP_STORE,
+  SchedBlock,
+  arch_sched_model_from_reg,
+  verify_schedule,
+};
+
+import spec.{
+  TARGET_AARCH64_MACOS,
+  TARGET_AARCH64_WINDOWS,
+  TARGET_X86_64_LINUX,
+  TARGET_X86_64_WINDOWS,
+  abi_spec_for_target,
+};
+
+import util.{append_i, gi};
+
+/// Pre-builds a realistic `n`-interval SSA `RaProgram` with mixed GPR/Vec intervals, periodic calls,
+/// `idiv`/`shift_var` fixed constraints, and live-through two-address operands (`O(n)`).
+bench_build_ra_workload(n: int) -> RaProgram {
+  st = loop i {
+    initial .sp: [int] = [];
+    initial .ep: [int] = [];
+    initial .iv: [int] = [];
+    initial .fx: [int] = [];
+    initial .oc: [int] = [];
+    initial .s0: [int] = [];
+    initial .s1: [int] = [];
+    initial .calls: [int] = [];
+    initial .cpos: [int] = [];
+    initial .cmsk: [int] = [];
+    while i < n;
+    // Deliberately shuffle start_pos within windows of 8 so the start-position min-heap does real sorting.
+    base = i div 8 * 8;
+    shuf = bitAnd(i * 5 + 3, 7);
+    s = base + shuf;
+    span = 4 + bitAnd(i * 3, 15);
+    e = s + span;
+    is_v = if bitAnd(i, 3) == 3 then 1 else 0;
+    rem = bitAnd(i, 15);
+    opc = if is_v == 1 then OP_CLASS_VEC_ALU else if rem == 7 then OP_CLASS_CALL else if rem
+      == 11 then OP_CLASS_IDIV else if rem == 13 then OP_CLASS_SHIFT_VAR else OP_CLASS_ALU;
+    sp' = sp.push(s);
+    ep' = ep.push(e);
+    iv' = iv.push(is_v);
+    fx' = fx.push(-1);
+    oc' = oc.push(opc);
+    s0' = s0.push(if i > 0 then i - 1 else -1);
+    s1' = s1.push(if opc == OP_CLASS_SHIFT_VAR && i > 1 then i - 2 else -1);
+    if opc == OP_CLASS_CALL {
+      calls' = calls.push(i);
+    };
+    if opc == OP_CLASS_IDIV {
+      cpos' = cpos.push(i);
+      cmsk' = cmsk.push(5);
+    };
+  };
+  RaProgram(
+    num_vregs: n,
+    start_pos: st.sp,
+    end_pos: st.ep,
+    is_vec: st.iv,
+    fixed_reg: st.fx,
+    op_class: st.oc,
+    src0_vreg: st.s0,
+    src1_vreg: st.s1,
+    call_positions: st.calls,
+    clobber_pos: st.cpos,
+    clobber_mask: st.cmsk,
+    out_arg_bytes: 32,
+  )
+}
+
+/// Runs `wimmer_franz_alloc` + `verify_ra_result` on prebuilt [prog] for [target_id] (`> 0` on pass).
+bench_run_ra_workload(prog: RaProgram, target_id: int) -> int = match abi_spec_for_target(target_id) {
+  #invalidTarget -> -1,
+  s -> {
+    m = arch_reg_model_from_abi(s);
+    match wimmer_franz_alloc(m, prog) {
+      #reservedRegViolation -> -2,
+      res -> if verify_ra_result(m, prog, res) {
+        prog.num_vregs + res.spill_layout.frame_bytes + res.two_addr_copies + res.used_callee_gprs.len
+      } else { -3 },
+    }
+  },
+};
+
+local sched_node_spec(i: int, cryptosafe: bool) -> (int, int, int, int, int, int, int) {
+  slot = bitAnd(i, 7);
+  grp = i - slot;
+  if cryptosafe && slot == 7 { (SOP_CRYPTO_BARRIER, -1, 0, -1, -1, -1, 0) } else if slot == 0 || slot == 1 {
+    (SOP_LOAD, 0, if cryptosafe then 1 else 0, -1, -1, 29, i div 8 * 16 + slot * 8)
+  } else if slot == 2 { (SOP_MUL, 0, if cryptosafe then 1 else 0, grp, grp + 1, -1, 0) } else if slot == 3 {
+    (SOP_FP_FMA, 1, 0, grp + 2, -1, -1, 0)
+  } else if slot == 4 { (SOP_CMP_TEST, -1, if cryptosafe then 1 else 0, grp + 2, grp, -1, 0) } else if slot
+    == 5 {
+    (
+      if cryptosafe then SOP_SPECTRE_GUARD else SOP_BRANCH,
+      if cryptosafe then 0 else -1,
+      if cryptosafe then 1 else 0,
+      grp + 4,
+      if cryptosafe then grp + 2 else -1,
+      -1,
+      0,
+    )
+  } else if slot == 6 { (SOP_STORE, -1, 0, grp + 2, -1, 29, i div 8 * 16 + 1024) } else {
+    (SOP_ALU, 0, 0, grp + 2, grp + 1, -1, 0)
+  }
+}
+
+/// Pre-builds a realistic `n`-node DAG basic block exercising loads, muls, FMAs, `cmp`+`branch`, adjacent
+/// stack loads/stores (`ldp`/`stp`), high register pressure, and optional `@cryptosafe` barriers (`O(n)`).
+bench_build_sched_workload(n: int, cryptosafe: bool) -> SchedBlock {
+  st = loop i {
+    initial .ops: [int] = [];
+    initial .iv: [int] = [];
+    initial .sec: [int] = [];
+    initial .d0: [int] = [];
+    initial .d1: [int] = [];
+    initial .od: [int] = [];
+    initial .br: [int] = [];
+    initial .mo: [int] = [];
+    while i < n;
+    (op, cls, sc, p0, p1, base, off) = sched_node_spec(i, cryptosafe);
+    ops' = ops.push(op);
+    iv' = iv.push(cls);
+    sec' = sec.push(sc);
+    d0' = d0.push(p0);
+    d1' = d1.push(p1);
+    od' = od.push(-1);
+    br' = br.push(base);
+    mo' = mo.push(off);
+  };
+  SchedBlock(
+    num_nodes: n,
+    cryptosafe:,
+    ops: st.ops,
+    is_vec: st.iv,
+    is_secret: st.sec,
+    dep0: st.d0,
+    dep1: st.d1,
+    ord_dep: st.od,
+    base_reg: st.br,
+    mem_off: st.mo,
+  )
+}
+
+/// Runs `schedule_block` + `verify_schedule` on prebuilt [blk] for [target_id] (`> 0` on pass).
+bench_run_sched_workload(blk: SchedBlock, target_id: int) -> int = match abi_spec_for_target(target_id) {
+  #invalidTarget -> -1,
+  s -> {
+    sm = arch_sched_model_from_reg(arch_reg_model_from_abi(s));
+    res = schedule_block(sm, blk);
+    if verify_schedule(blk, res.order) {
+      res.order.len
+        + res.fused_cmp_branch
+        + res.paired_ldp_stp
+        + res.spectre_guards_intact
+        + res.peak_gpr_live
+    } else { -2 }
+  },
+};
+
+/// Emits concatenated x86-64 prologue + epilogue + `__chkstk` bytes for external `llvm-mc` disassembly.
+extract_x64_win64_large_frame_bytes() -> [int] = match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+  #invalidTarget -> [],
+  s -> {
+    f = synthesize_call_frame(s, [3, 6, 7, 12], [6, 7, 8], 4096, 32, false, false);
+    if f.roundtrip_ok then append_i(append_i(f.prologue_bytes, f.epilogue_bytes), f.chkstk_bytes) else []
+  },
+};
+
+/// Emits concatenated AArch64 Windows large-frame prologue + epilogue + `__chkstk` bytes for `llvm-mc`.
+extract_arm64_win_large_frame_bytes() -> [int] = match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+  #invalidTarget -> [],
+  s -> {
+    f = synthesize_call_frame(s, [19, 20, 21], [8, 9], 4096, 0, false, true);
+    if f.roundtrip_ok then append_i(append_i(f.prologue_bytes, f.epilogue_bytes), f.chkstk_bytes) else []
+  },
+};
+
+/// Emits Win64 x64 SEH `.pdata` + `.xdata` bytes (`[pdata_len, xdata_len, ...pdata, ...xdata]`) for audit.
+extract_win64_seh_bundle() -> [int] = match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+  #invalidTarget -> [],
+  s -> {
+    f = synthesize_call_frame(s, [3, 6, 7, 12], [6, 7, 8], 4096, 32, false, false);
+    append_i(
+      append_i([f.seh.pdata.len, f.seh.xdata.len, f.prologue_bytes.len + f.epilogue_bytes.len], f.seh.pdata),
+      f.seh.xdata,
+    )
+  },
+};
+
+/// Emits Windows ARM64 SEH packed & full `.pdata`/`.xdata` lengths and raw bytes for binary audit.
+extract_win_arm64_seh_bundle() -> [int] = match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+  #invalidTarget -> [],
+  s -> {
+    f_p = synthesize_call_frame(s, [19, 20], [8, 9], 64, 0, false, false);
+    f_f = synthesize_call_frame(s, [19, 20, 21, 22], [8, 9, 10, 11], 4096, 0, false, false);
+    hdr = [
+      f_p.seh.pdata.len,
+      f_p.prologue_bytes.len + f_p.epilogue_bytes.len,
+      f_f.seh.pdata.len,
+      f_f.seh.xdata.len,
+      f_f.prologue_bytes.len + f_f.epilogue_bytes.len,
+    ];
+    append_i(append_i(append_i(hdr, f_p.seh.pdata), f_f.seh.pdata), f_f.seh.xdata)
+  },
+};
+
+/// Exercises a wide high-pressure DAG under x86-64 (`limit = 12`) to prove pressure throttling activates.
+verify_pressure_throttling_workload() -> int = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+  #invalidTarget -> -1,
+  s -> {
+    sm = arch_sched_model_from_reg(arch_reg_model_from_abi(s));
+    // 18 independent loads (exceeds x86-64 limit = 12) followed by pairwise consuming ALUs.
+    st = loop i {
+      initial .ops: [int] = [];
+      initial .iv: [int] = [];
+      initial .sec: [int] = [];
+      initial .d0: [int] = [];
+      initial .d1: [int] = [];
+      initial .od: [int] = [];
+      initial .br: [int] = [];
+      initial .mo: [int] = [];
+      while i < 27;
+      if i < 18 {
+        ops' = ops.push(SOP_LOAD);
+        iv' = iv.push(0);
+        sec' = sec.push(0);
+        d0' = d0.push(-1);
+        d1' = d1.push(-1);
+        od' = od.push(-1);
+        br' = br.push(5);
+        mo' = mo.push(i * 8);
+      } else {
+        k = i - 18;
+        ops' = ops.push(SOP_ALU);
+        iv' = iv.push(0);
+        sec' = sec.push(0);
+        d0' = d0.push(k * 2);
+        d1' = d1.push(k * 2 + 1);
+        od' = od.push(-1);
+        br' = br.push(-1);
+        mo' = mo.push(0);
+      };
+    };
+    blk = SchedBlock(
+      num_nodes: 27,
+      cryptosafe: false,
+      ops: st.ops,
+      is_vec: st.iv,
+      is_secret: st.sec,
+      dep0: st.d0,
+      dep1: st.d1,
+      ord_dep: st.od,
+      base_reg: st.br,
+      mem_off: st.mo,
+    );
+    res = schedule_block(sm, blk);
+    if verify_schedule(blk, res.order) && res.throttle_events > 0 && res.peak_gpr_live < 18 {
+      res.throttle_events * 100 + res.peak_gpr_live
+    } else { -2 }
+  },
+};
+
+/// Verifies cyclic `par_copy` across x86-64 (`r11`) and Apple ARM64 (`x16`/`x17`) plus Win64 `xmm5` scratch.
+verify_cross_isa_par_copy() -> int {
+  ok_a64 = match abi_spec_for_target(TARGET_AARCH64_MACOS) {
+    #invalidTarget -> false,
+    s -> {
+      m = arch_reg_model_from_abi(s);
+      ds = [0, 1, 2, 3, 4];
+      ss = [1, 2, 0, 4, 3];
+      init = [100, 200, 300, 400, 500, 600, 700, 800, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 777];
+      p = lower_par_copy(m, ds, ss, false);
+      p.scratch_reg == 16 && p.cycle_breaks == 2 && verify_par_copy_semantics(ds, ss, p, init)
+    },
+  };
+  ok_w64_vec = match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+    #invalidTarget -> false,
+    s -> {
+      m = arch_reg_model_from_abi(s);
+      ds = [6, 7];
+      ss = [7, 6];
+      init = [1, 2, 3, 4, 5, 0, 66, 77, 88, 99, 10, 11, 12, 13, 14, 15];
+      p = lower_par_copy(m, ds, ss, true);
+      p.scratch_reg == 5 && p.cycle_breaks == 1 && verify_par_copy_semantics(ds, ss, p, init)
+    },
+  };
+  (c64, _, ok64) = emit_win64_chkstk();
+  (ca64, _, oka64) = emit_win_arm64_chkstk();
+  if ok_a64 && ok_w64_vec && ok64 && oka64 && gi(c64, c64.len - 1, 0) == 195 && ca64.len == 28 then 1 else 0
+}

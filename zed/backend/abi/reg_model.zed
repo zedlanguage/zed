@@ -1,0 +1,164 @@
+//! Parameterized `ArchRegModel` derived purely from `AbiSpec` (`isa_regs & ~abi.reserved_regs`) plus
+//! fixed-register constraints and register-pressure thresholds (`zed/backend/abi/reg_model.zed`,
+//! `design/05-04 §7.4`).
+//!
+//! Pure module (`PortCaps = []`). Guarantees by construction that `x18` is excluded on `aarch64-macos` and
+//! `aarch64-windows`, `rsp`/`rbp` are excluded on x86-64, and `xmm6..xmm15` are callee-saved on `win64_x64`.
+
+import spec.{ABI_WIN64_X64, AbiSpec, ISA_AARCH64, ISA_X86_64};
+
+import util.{gi, mask_diff, mask_has, mask_popcount, mask_set, mask_to_regs};
+
+// --- 1. Operation Classes for Fixed-Register Constraints & Two-Address Rules ---
+
+OP_CLASS_ALU = 0;
+
+OP_CLASS_IDIV = 1;
+
+OP_CLASS_SHIFT_VAR = 2;
+
+OP_CLASS_CALL = 3;
+
+OP_CLASS_VEC_ALU = 4;
+
+OP_CLASS_LOAD = 5;
+
+OP_CLASS_STORE = 6;
+
+OP_CLASS_CONST = 7;
+
+/// Complete register-allocation model computed purely from an [AbiSpec].
+struct ArchRegModel {
+  abi: AbiSpec,
+  abi_allocatable_gpr_mask: int,
+  abi_allocatable_vec_mask: int,
+  abi_allocatable_gpr_count: int,
+  abi_allocatable_vec_count: int,
+  scratch_gpr: int,
+  scratch_gpr2: int,
+  scratch_vec: int,
+  pool_gpr_regs: [int],
+  pool_gpr_is_callee: [int],
+  pool_gpr_caller_count: int,
+  pool_vec_regs: [int],
+  pool_vec_is_callee: [int],
+  pool_vec_caller_count: int,
+  call_clobber_gpr_mask: int,
+  call_clobber_vec_mask: int,
+  is_two_address: bool,
+  gpr_spill_bytes: int,
+  vec_spill_bytes: int,
+  pressure_gpr_limit: int,
+  pressure_vec_limit: int,
+}
+
+local build_reg_pool(alloc_mask: int, callee_mask: int, width: int) -> ([int], [int], int) {
+  caller_mask = mask_diff(alloc_mask, callee_mask);
+  cal_only = bitAnd(alloc_mask, callee_mask);
+  callers = mask_to_regs(caller_mask, width);
+  callees = mask_to_regs(cal_only, width);
+  st = loop i {
+    initial .regs: [int] = [];
+    initial .flags: [int] = [];
+    while i < callers.len;
+    regs' = regs.push(gi(callers, i, 0));
+    flags' = flags.push(0);
+  };
+  fin = loop i {
+    initial .regs = st.regs;
+    initial .flags = st.flags;
+    while i < callees.len;
+    regs' = regs.push(gi(callees, i, 0));
+    flags' = flags.push(1);
+  };
+  (fin.regs, fin.flags, callers.len)
+}
+
+/// Computes the declarative [ArchRegModel] strictly from [spec] via `isa_regs & ~abi.reserved_regs`.
+///
+/// ## Params
+/// - [spec]: Target `AbiSpec` from `spec.zed`.
+///
+/// ## Returns
+/// Populated [ArchRegModel] ready for `wimmer_franz_alloc`, `lower_par_copy`, and `ArchSchedModel`.
+arch_reg_model_from_abi(spec: AbiSpec) -> ArchRegModel {
+  abi_gpr_mask = mask_diff(spec.isa_gpr_mask, spec.reserved_gpr_mask);
+  abi_vec_mask = mask_diff(spec.isa_vec_mask, spec.reserved_vec_mask);
+  abi_gpr_cnt = mask_popcount(abi_gpr_mask, spec.gpr_count);
+  abi_vec_cnt = mask_popcount(abi_vec_mask, spec.vec_count);
+  sc_gpr = if spec.isa_id == ISA_X86_64 then 11 else if spec.isa_id == ISA_AARCH64 then 16 else -1;
+  sc_gpr2 = if spec.isa_id == ISA_X86_64 then 10 else if spec.isa_id == ISA_AARCH64 then 17 else -1;
+  sc_vec = if spec.isa_id == ISA_X86_64 {
+    if spec.profile_id == ABI_WIN64_X64 then 5 else 15
+  } else if spec.isa_id == ISA_AARCH64 { 31 } else { -1 };
+  sc_gpr_mask = mask_set(mask_set(0, sc_gpr), sc_gpr2);
+  sc_vec_mask = mask_set(0, sc_vec);
+  pool_gpr_mask = mask_diff(abi_gpr_mask, sc_gpr_mask);
+  pool_vec_mask = mask_diff(abi_vec_mask, sc_vec_mask);
+  (gpr_regs, gpr_flags, gpr_clr_cnt) = build_reg_pool(
+    pool_gpr_mask,
+    spec.callee_saved_gpr_mask,
+    spec.gpr_count,
+  );
+  (vec_regs, vec_flags, vec_clr_cnt) = build_reg_pool(
+    pool_vec_mask,
+    spec.callee_saved_vec_mask,
+    spec.vec_count,
+  );
+  clob_gpr = mask_diff(abi_gpr_mask, spec.callee_saved_gpr_mask);
+  clob_vec = mask_diff(abi_vec_mask, spec.callee_saved_vec_mask);
+  lim_g = if abi_gpr_cnt > 2 then abi_gpr_cnt - 2 else 1;
+  lim_v = if abi_vec_cnt > 2 then abi_vec_cnt - 2 else 1;
+  ArchRegModel(
+    abi: spec,
+    abi_allocatable_gpr_mask: abi_gpr_mask,
+    abi_allocatable_vec_mask: abi_vec_mask,
+    abi_allocatable_gpr_count: abi_gpr_cnt,
+    abi_allocatable_vec_count: abi_vec_cnt,
+    scratch_gpr: sc_gpr,
+    scratch_gpr2: sc_gpr2,
+    scratch_vec: sc_vec,
+    pool_gpr_regs: gpr_regs,
+    pool_gpr_is_callee: gpr_flags,
+    pool_gpr_caller_count: gpr_clr_cnt,
+    pool_vec_regs: vec_regs,
+    pool_vec_is_callee: vec_flags,
+    pool_vec_caller_count: vec_clr_cnt,
+    call_clobber_gpr_mask: clob_gpr,
+    call_clobber_vec_mask: clob_vec,
+    is_two_address: spec.is_two_address,
+    gpr_spill_bytes: 8,
+    vec_spill_bytes: 16,
+    pressure_gpr_limit: lim_g,
+    pressure_vec_limit: lim_v,
+  )
+}
+
+/// Returns `true` iff physical GPR [reg] is allowed to be allocated under [model] (excluding reserved and
+/// dedicated scratch registers).
+arch_gpr_is_allocatable(model: ArchRegModel, reg: int) -> bool = mask_has(model.abi_allocatable_gpr_mask, reg)
+  && reg != model.scratch_gpr
+  && reg != model.scratch_gpr2;
+
+/// Returns `true` iff physical vector register [reg] is allowed to be allocated under [model].
+arch_vec_is_allocatable(model: ArchRegModel, reg: int) -> bool = mask_has(model.abi_allocatable_vec_mask, reg)
+  && reg != model.scratch_vec;
+
+/// Returns fixed destination physical register for [op_class] under [model] (`rax` for x86-64 `idiv`/call,
+/// `x0` for AArch64 call, else `-1`).
+arch_fixed_dst_reg(model: ArchRegModel, op_class: int) -> int = if model.abi.isa_id == ISA_X86_64 {
+  if op_class == OP_CLASS_IDIV || op_class == OP_CLASS_CALL then 0 else -1
+} else if model.abi.isa_id == ISA_AARCH64 { if op_class == OP_CLASS_CALL then 0 else -1 } else { -1 };
+
+/// Returns fixed second-operand physical register (`rcx`/`cl` = `1` for x86-64 variable shift, else `-1`).
+arch_fixed_src1_reg(model: ArchRegModel, op_class: int) -> int = if model.abi.isa_id == ISA_X86_64
+  && op_class == OP_CLASS_SHIFT_VAR { 1 } else { -1 };
+
+/// Returns GPR clobber bitmask induced by [op_class] (`rax|rdx` for x86-64 `idiv`, caller-saved for call).
+arch_fixed_clobber_mask(model: ArchRegModel, op_class: int) -> int = if op_class == OP_CLASS_CALL {
+  model.call_clobber_gpr_mask
+} else if model.abi.isa_id == ISA_X86_64 && op_class == OP_CLASS_IDIV { 5 } else { 0 };
+
+/// Returns `true` iff [op_class] is a destructive two-address binary op on [model] (x86-64 ALU/shift/vec).
+arch_is_destructive_op(model: ArchRegModel, op_class: int) -> bool = model.is_two_address
+  && (op_class == OP_CLASS_ALU || op_class == OP_CLASS_SHIFT_VAR || op_class == OP_CLASS_VEC_ALU);

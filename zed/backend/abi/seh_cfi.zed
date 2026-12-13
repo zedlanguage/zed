@@ -1,0 +1,373 @@
+//! Windows SEH `.pdata` (`RUNTIME_FUNCTION`) + `.xdata` (`UNWIND_INFO` / `UNWIND_CODE`) synthesis for
+//! `win64_x64` and `windows_arm64`, plus DWARF CFI metadata for SysV AMD64, AAPCS64 Linux, and Apple ARM64.
+//!
+//! Pure module (`PortCaps = []`). Implements Microsoft x64 and ARM64 PE/COFF exception-table layouts
+//! (`design/05-04 §7.3`), supporting packed 1-word ARM64 `.pdata` where eligible and full `.xdata` unwind
+//! streams for large/`__chkstk` frames.
+
+import spec.{ABI_WIN64_X64, ABI_WINDOWS_ARM64, AbiSpec, ISA_AARCH64, ISA_X86_64};
+
+import util.{gi, push_u16_le, push_u32_le, read_u16_le, read_u32_le};
+
+// --- 1. Win64 x64 Unwind Operation Constants ---
+
+UWOP_PUSH_NONVOL = 0;
+
+UWOP_ALLOC_LARGE = 1;
+
+UWOP_ALLOC_SMALL = 2;
+
+UWOP_SET_FPREG = 3;
+
+UWOP_SAVE_XMM128 = 8;
+
+// --- 2. DWARF CFI Operation Constants ---
+
+DW_CFA_DEF_CFA = 12;
+
+DW_CFA_DEF_CFA_REGISTER = 13;
+
+DW_CFA_DEF_CFA_OFFSET = 14;
+
+DW_CFA_OFFSET_BASE = 128;
+
+/// Synthesized Windows SEH `.pdata` + `.xdata` unwind table pair for one function.
+///
+/// ## Fields
+/// - [enabled]: `true` on `win64_x64` and `windows_arm64`, `false` elsewhere.
+/// - [is_packed_arm64]: `true` when ARM64 packed 1-word `.pdata` form is used (no `.xdata` bytes needed).
+/// - [prolog_bytes]: Recorded `SizeOfProlog` (x64) or prologue instruction word count (ARM64).
+/// - [unwind_code_count]: Count of 16-bit Win64 `UNWIND_CODE` slots or ARM64 unwind code bytes.
+/// - [pdata]: Raw `.pdata` `RUNTIME_FUNCTION` bytes (`12 B` on x64, `8 B` on ARM64).
+/// - [xdata]: Raw `.xdata` `UNWIND_INFO` / ARM64 unwind bytes (4-byte aligned; empty when packed ARM64).
+struct SehUnwindData {
+  enabled: bool,
+  is_packed_arm64: bool,
+  prolog_bytes: int,
+  unwind_code_count: int,
+  pdata: [int],
+  xdata: [int],
+}
+
+/// Synthesized DWARF CFI frame description metadata for ELF64 / Mach-O 64 targets.
+///
+/// ## Fields
+/// - [enabled]: `true` on `sysv_amd64`, `aapcs64_linux`, and `apple_arm64`.
+/// - [cfa_reg]: DWARF register number holding CFA (`6 = rbp` or `7 = rsp` on x86-64; `29 = x29` / `31 = sp`).
+/// - [cfa_offset]: Initial/frame CFA byte offset.
+/// - [saved_dwarf_regs]: DWARF register numbers for saved callee registers.
+/// - [saved_cfa_offs]: Signed CFA-relative byte offsets for each saved register.
+/// - [cfa_bytes]: Encoded DWARF CFA bytecode sequence.
+struct CfiData {
+  enabled: bool,
+  cfa_reg: int,
+  cfa_offset: int,
+  saved_dwarf_regs: [int],
+  saved_cfa_offs: [int],
+  cfa_bytes: [int],
+}
+
+/// Maps x86-64 architectural GPR (`0..=15`) to its DWARF register number (`rbp=6, rsp=7, rbx=3, r12..=15`).
+x64_dwarf_reg(r: int) -> int = match r {
+  0 -> 0,
+  1 -> 2,
+  2 -> 1,
+  3 -> 3,
+  4 -> 7,
+  5 -> 6,
+  6 -> 4,
+  7 -> 5,
+  _ -> r,
+};
+
+/// Appends one Win64 `UNWIND_CODE` allocation entry (small `8..=128` or large `> 128`) in descending order.
+local push_x64_alloc_codes(codes: [int], prolog_off: int, alloc_bytes: int) -> [int] {
+  if alloc_bytes <= 0 { codes } else if alloc_bytes <= 128 {
+    info = (alloc_bytes - 8) div 8;
+    codes.push(bitAnd(prolog_off, 255)).push(bitOr(shl(info, 4), UWOP_ALLOC_SMALL))
+  } else if alloc_bytes <= 524280 {
+    c0 = codes.push(bitAnd(prolog_off, 255)).push(UWOP_ALLOC_LARGE);
+    push_u16_le(c0, alloc_bytes div 8)
+  } else {
+    c0 = codes.push(bitAnd(prolog_off, 255)).push(bitOr(16, UWOP_ALLOC_LARGE));
+    push_u32_le(c0, alloc_bytes)
+  }
+}
+
+/// Builds Win64 x64 SEH `.pdata` (`12 B`) and `.xdata` (`UNWIND_INFO` + descending `UNWIND_CODE`s).
+///
+/// ## Params
+/// - [begin_rva]: Function start RVA.
+/// - [code_bytes]: Total function machine-code byte length.
+/// - [xdata_rva]: Target RVA of `.xdata` record.
+/// - [prolog_bytes]: Exact byte length of canonical prologue.
+/// - [alloc_bytes]: Stack allocation bytes from `sub rsp, alloc_bytes` (or `__chkstk`).
+/// - [push_regs]: Callee-saved GPRs pushed in prologue order (including `rbp = 5` if frame-chained).
+/// - [push_offs]: Prologue end-offset after each `push` instruction.
+/// - [alloc_off]: Prologue end-offset after `sub rsp` / `__chkstk`.
+/// - [xmm_regs]: Saved `xmm6..xmm15` indices.
+/// - [xmm_stack_offs]: `[rsp + off]` save offsets (`16 B` aligned) for each saved XMM.
+/// - [xmm_prolog_offs]: Prologue end-offset after each `movaps [rsp + off], xmm`.
+///
+/// ## Returns
+/// Populated [SehUnwindData] with validated `.pdata` and 4-byte-padded `.xdata`.
+emit_win64_seh(
+  begin_rva: int,
+  code_bytes: int,
+  xdata_rva: int,
+  prolog_bytes: int,
+  alloc_bytes: int,
+  push_regs: [int],
+  push_offs: [int],
+  alloc_off: int,
+  xmm_regs: [int],
+  xmm_stack_offs: [int],
+  xmm_prolog_offs: [int],
+) -> SehUnwindData {
+  // Emit UNWIND_CODEs in strictly DESCENDING prolog offset order: XMM saves -> stack alloc -> pushes.
+  c_xmm = loop k {
+    initial .out: [int] = [];
+    while k < xmm_regs.len;
+    idx = xmm_regs.len - 1 - k;
+    xr = gi(xmm_regs, idx, 6);
+    po = gi(xmm_prolog_offs, idx, prolog_bytes);
+    so = gi(xmm_stack_offs, idx, 0);
+    c0 = out.push(bitAnd(po, 255)).push(bitOr(shl(xr, 4), UWOP_SAVE_XMM128));
+    out' = push_u16_le(c0, so div 16);
+  }.out;
+  c_alloc = push_x64_alloc_codes(c_xmm, alloc_off, alloc_bytes);
+  codes = loop k {
+    initial .out = c_alloc;
+    while k < push_regs.len;
+    idx = push_regs.len - 1 - k;
+    r = gi(push_regs, idx, 3);
+    po = gi(push_offs, idx, 1);
+    out' = out.push(bitAnd(po, 255)).push(bitOr(shl(r, 4), UWOP_PUSH_NONVOL));
+  }.out;
+  slot_cnt = codes.len div 2;
+  hdr = [1, bitAnd(prolog_bytes, 255), bitAnd(slot_cnt, 255), 0];
+  x0 = loop i {
+    initial .b = hdr;
+    while i < codes.len;
+    b' = b.push(gi(codes, i, 0));
+  }.b;
+  xdata = if bitAnd(slot_cnt, 1) != 0 then x0.push(0).push(0) else x0;
+  p0 = push_u32_le([], begin_rva);
+  p1 = push_u32_le(p0, begin_rva + code_bytes);
+  pdata = push_u32_le(p1, xdata_rva);
+  SehUnwindData(
+    enabled: true,
+    is_packed_arm64: false,
+    prolog_bytes:,
+    unwind_code_count: slot_cnt,
+    pdata:,
+    xdata:,
+  )
+}
+
+/// Appends ARM64 `.xdata` unwind allocation opcode (`alloc_s`, `alloc_m`, or `alloc_l`) for [frame_bytes].
+local push_arm64_alloc_unwind(codes: [int], frame_bytes: int) -> [int] {
+  units = frame_bytes div 16;
+  if units <= 0 { codes } else if units <= 31 { codes.push(units) } else if units <= 2047 {
+    codes.push(bitOr(192, bitAnd(shr(units, 8), 7))).push(bitAnd(units, 255))
+  } else {
+    codes
+      .push(224)
+      .push(bitAnd(shr(units, 16), 255))
+      .push(bitAnd(shr(units, 8), 255))
+      .push(bitAnd(units, 255))
+  }
+}
+
+/// Builds Windows ARM64 SEH `.pdata` (`8 B`) and optional `.xdata` (packed 1-word when eligible, else full).
+///
+/// ## Params
+/// - [begin_rva]: Function start RVA.
+/// - [code_bytes]: Total function machine-code byte length (multiple of 4).
+/// - [xdata_rva]: Target `.xdata` RVA when full unwind record is emitted.
+/// - [frame_bytes]: Total 16-byte aligned stack frame size.
+/// - [saved_gpr_cnt]: Count of saved `x19..x28` registers (`0..=10`).
+/// - [saved_fp_cnt]: Count of saved `d8..d15` registers (`0..=8`).
+/// - [has_chkstk]: `true` when frame `>= 4096 B` invokes `__chkstk` (forces full `.xdata`).
+///
+/// ## Returns
+/// Populated [SehUnwindData] with packed 1-word `.pdata` or full `.pdata` + `.xdata`.
+emit_win_arm64_seh(
+  begin_rva: int,
+  code_bytes: int,
+  xdata_rva: int,
+  frame_bytes: int,
+  saved_gpr_cnt: int,
+  saved_fp_cnt: int,
+  has_chkstk: bool,
+) -> SehUnwindData {
+  words = code_bytes div 4;
+  f_units = frame_bytes div 16;
+  can_pack = !has_chkstk && words <= 2047 && f_units <= 511 && saved_gpr_cnt <= 10 && saved_fp_cnt <= 7;
+  if can_pack {
+    packed = bitOr(
+      1,
+      bitOr(
+        shl(words, 2),
+        bitOr(shl(saved_gpr_cnt, 12), bitOr(shl(saved_fp_cnt, 16), bitOr(shl(3, 20), shl(f_units, 22)))),
+      ),
+    );
+    pdata = push_u32_le(push_u32_le([], begin_rva), packed);
+    SehUnwindData(
+      enabled: true,
+      is_packed_arm64: true,
+      prolog_bytes: 2 + (saved_gpr_cnt + 1) div 2 + (saved_fp_cnt + 1) div 2,
+      unwind_code_count: 1,
+      pdata:,
+      xdata: [],
+    )
+  } else {
+    // Full ARM64 `.xdata` unwind bytecodes: set_fp (0xE1), save_regp, save_fregp, alloc, save_fplr_x, end
+    // (0xE4).
+    c0 = [225];
+    c1 = loop k {
+      initial .b = c0;
+      while k * 2 < saved_gpr_cnt;
+      b' = b.push(bitOr(200, bitAnd(k, 3))).push(bitAnd(k * 2 + 2, 63));
+    }.b;
+    c2 = loop k {
+      initial .b = c1;
+      while k * 2 < saved_fp_cnt;
+      b' = b.push(bitOr(216, bitAnd(k, 3))).push(bitAnd(k * 2 + 2 + saved_gpr_cnt, 63));
+    }.b;
+    c3 = push_arm64_alloc_unwind(c2, frame_bytes).push(129).push(228);
+    pad_len = (c3.len + 3) div 4 * 4;
+    padded = loop {
+      initial .b = c3;
+      while b.len < pad_len;
+      b' = b.push(227);
+    }.b;
+    code_words = pad_len div 4;
+    hdr_word = bitOr(bitAnd(words, 262143), bitOr(shl(1, 21), shl(code_words, 27)));
+    xdata = loop i {
+      initial .b = push_u32_le([], hdr_word);
+      while i < padded.len;
+      b' = b.push(gi(padded, i, 227));
+    }.b;
+    pdata = push_u32_le(push_u32_le([], begin_rva), bitAnd(xdata_rva, 4294967292));
+    SehUnwindData(
+      enabled: true,
+      is_packed_arm64: false,
+      prolog_bytes: c3.len,
+      unwind_code_count: c3.len,
+      pdata:,
+      xdata:,
+    )
+  }
+}
+
+/// Validates structural invariants of synthesized Win64 x64 or Windows ARM64 SEH `.pdata`/`.xdata` bytes.
+verify_seh_unwind(spec: AbiSpec, seh: SehUnwindData, expected_code_bytes: int) -> bool {
+  if !spec.emit_seh_unwind { !seh.enabled && seh.pdata.len == 0 && seh.xdata.len == 0 } else if !seh.enabled {
+    false
+  } else if spec.profile_id == ABI_WIN64_X64 {
+    if seh.pdata.len != 12 || seh.xdata.len < 4 || bitAnd(seh.xdata.len, 3) != 0 { false } else {
+      beg = read_u32_le(seh.pdata, 0);
+      end_rva = read_u32_le(seh.pdata, 4);
+      ver_flags = gi(seh.xdata, 0, 0);
+      prolog = gi(seh.xdata, 1, 0);
+      cnt = gi(seh.xdata, 2, 0);
+      expected_len = 4 + (cnt + 1) div 2 * 4;
+      end_rva == beg + expected_code_bytes
+        && bitAnd(ver_flags, 7) == 1
+        && prolog == seh.prolog_bytes
+        && cnt == seh.unwind_code_count
+        && seh.xdata.len == expected_len
+        && read_u16_le(seh.xdata, 4) >= 0
+    }
+  } else if spec.profile_id == ABI_WINDOWS_ARM64 {
+    if seh.pdata.len != 8 { false } else {
+      w1 = read_u32_le(seh.pdata, 4);
+      flag = bitAnd(w1, 3);
+      if seh.is_packed_arm64 {
+        fn_words = bitAnd(shr(w1, 2), 2047);
+        flag == 1 && fn_words * 4 == expected_code_bytes && seh.xdata.len == 0
+      } else {
+        if flag != 0 || seh.xdata.len < 8 || bitAnd(seh.xdata.len, 3) != 0 { false } else {
+          xh = read_u32_le(seh.xdata, 0);
+          fn_words = bitAnd(xh, 262143);
+          cw = bitAnd(shr(xh, 27), 31);
+          fn_words * 4 == expected_code_bytes && seh.xdata.len == 4 + cw * 4
+        }
+      }
+    }
+  } else { false }
+}
+
+/// Synthesizes DWARF CFI metadata for ELF64 / Mach-O 64 targets (disabled on Windows and Wasm32).
+emit_dwarf_cfi_data(spec: AbiSpec, saved_gprs: [int], saved_vecs: [int], frame_bytes: int) -> CfiData {
+  if !spec.emit_dwarf_cfi {
+    CfiData(
+      enabled: false,
+      cfa_reg: -1,
+      cfa_offset: 0,
+      saved_dwarf_regs: [],
+      saved_cfa_offs: [],
+      cfa_bytes: [],
+    )
+  } else if spec.isa_id == ISA_X86_64 {
+    st = loop i {
+      initial .regs: [int] = [16, 6];
+      initial .offs: [int] = [-8, -16];
+      initial .cb: [int] = [DW_CFA_DEF_CFA, 7, 8, DW_CFA_DEF_CFA_OFFSET, 16, DW_CFA_DEF_CFA_REGISTER, 6];
+      while i < saved_gprs.len;
+      r = gi(saved_gprs, i, 3);
+      dr = x64_dwarf_reg(r);
+      off = -24 - i * 8;
+      regs' = regs.push(dr);
+      offs' = offs.push(off);
+      cb' = cb.push(DW_CFA_OFFSET_BASE + bitAnd(dr, 63)).push(i + 3);
+    };
+    CfiData(
+      enabled: true,
+      cfa_reg: 6,
+      cfa_offset: 16,
+      saved_dwarf_regs: st.regs,
+      saved_cfa_offs: st.offs,
+      cfa_bytes: st.cb,
+    )
+  } else if spec.isa_id == ISA_AARCH64 {
+    st = loop i {
+      initial .regs: [int] = [29, 30];
+      initial .offs: [int] = [-frame_bytes, -frame_bytes + 8];
+      initial .cb: [int] = [DW_CFA_DEF_CFA, 31, bitAnd(frame_bytes, 127), DW_CFA_DEF_CFA_REGISTER, 29];
+      while i < saved_gprs.len;
+      r = gi(saved_gprs, i, 19);
+      regs' = regs.push(r);
+      offs' = offs.push(-frame_bytes + 16 + i * 8);
+      cb' = cb.push(DW_CFA_OFFSET_BASE + bitAnd(r, 63)).push(2 + i);
+    };
+    st2 = loop i {
+      initial .regs = st.regs;
+      initial .offs = st.offs;
+      initial .cb = st.cb;
+      while i < saved_vecs.len;
+      vr = 64 + gi(saved_vecs, i, 8);
+      regs' = regs.push(vr);
+      offs' = offs.push(-frame_bytes + 16 + saved_gprs.len * 8 + i * 8);
+      cb' = cb.push(DW_CFA_OFFSET_BASE + bitAnd(vr, 63)).push(2 + saved_gprs.len + i);
+    };
+    CfiData(
+      enabled: true,
+      cfa_reg: 29,
+      cfa_offset: frame_bytes,
+      saved_dwarf_regs: st2.regs,
+      saved_cfa_offs: st2.offs,
+      cfa_bytes: st2.cb,
+    )
+  } else {
+    CfiData(
+      enabled: false,
+      cfa_reg: -1,
+      cfa_offset: 0,
+      saved_dwarf_regs: [],
+      saved_cfa_offs: [],
+      cfa_bytes: [],
+    )
+  }
+}

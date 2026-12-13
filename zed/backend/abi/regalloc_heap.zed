@@ -1,0 +1,384 @@
+//! `O(log N)` `RC=1` binary min-heap (with `O(N)` Floyd bottom-up heapify), `8 B`/`16 B` spill-slot layout
+//! with Win64 `32 B` shadow space, and cycle-safe `O(k log k)` parallel-copy (`par_copy`) lowering for
+//! `zed/backend/abi/regalloc.zed` and `sched.zed`.
+//!
+//! Pure module (`PortCaps = []`). Every heap swap binds child/parent scalars before calling `si` on the
+//! uniquely owned heap buffer (`RC=1`), guaranteeing zero copy-on-write cloning during sift-up/sift-down.
+
+import reg_model.{ArchRegModel};
+
+import util.{align_up, fill_i, gi, si};
+
+// --- 1. `O(log N)` Single-Array `RC=1` Binary Min-Heap ---
+
+/// Sifts element at [start] downward within `[0..nlen)` of uniquely owned [data] in `O(log N)` (`RC=1`).
+iheap_sift_down(data: [int], nlen: int, start: int) -> [int] = loop {
+  initial .d = data;
+  initial cur = start;
+  initial done = false;
+  while !done;
+  lc = cur * 2 + 1;
+  rc = lc + 1;
+  cv = gi(d, cur, 0);
+  lv = if lc < nlen then gi(d, lc, cv) else cv;
+  s1 = if lc < nlen && lv < cv then lc else cur;
+  s1v = if s1 == lc then lv else cv;
+  rv = if rc < nlen then gi(d, rc, s1v) else s1v;
+  sm = if rc < nlen && rv < s1v then rc else s1;
+  if sm == cur {
+    done' = true;
+  } else {
+    sv = if sm == rc then rv else lv;
+    d' = si(si(d, cur, sv), sm, cv);
+    cur' = sm;
+  };
+}.d;
+
+/// Builds a binary min-heap in-place over [arr] in strictly `O(N)` via Floyd bottom-up heapify (`RC=1`).
+iheap_build(arr: [int]) -> [int] {
+  n = arr.len;
+  if n <= 1 { arr } else {
+    loop {
+      initial .d = arr;
+      initial idx = shr(n, 1) - 1;
+      while idx >= 0;
+      d' = iheap_sift_down(d, n, idx);
+      idx' = idx - 1;
+    }.d
+  }
+}
+
+/// Pushes [elem] into uniquely owned heap `(data, hlen)` in `O(log N)` (`RC=1` in-place sifting).
+iheap_push(data: [int], hlen: int, elem: int) -> ([int], int) {
+  d0 = if hlen < data.len then si(data, hlen, elem) else data.push(elem);
+  d1 = loop {
+    initial .d = d0;
+    initial cur = hlen;
+    initial done = false;
+    while cur > 0 && !done;
+    par = shr(cur - 1, 1);
+    cv = gi(d, cur, 0);
+    pv = gi(d, par, 0);
+    if cv < pv {
+      d' = si(si(d, par, cv), cur, pv);
+      cur' = par;
+    } else {
+      done' = true;
+    };
+  }.d;
+  (d1, hlen + 1)
+}
+
+/// Removes the minimum element from non-empty uniquely owned heap `(data, hlen)` in `O(log N)` (`RC=1`).
+iheap_pop(data: [int], hlen: int) -> ([int], int) {
+  nlen = hlen - 1;
+  if nlen <= 0 { (data, 0) } else {
+    last = gi(data, nlen, 0);
+    d0 = si(data, 0, last);
+    (iheap_sift_down(d0, nlen, 0), nlen)
+  }
+}
+
+/// Returns `true` iff any sorted position in [positions] lies strictly within `(start_p, end_p]`
+/// (`O(log C)`).
+range_hits_sorted(positions: [int], start_p: int, end_p: int) -> bool {
+  if positions.len == 0 || end_p <= start_p { false } else {
+    lo = loop {
+      initial .l = 0;
+      initial r = positions.len;
+      while l < r;
+      mid = shr(l + r, 1);
+      if gi(positions, mid, -1) <= start_p {
+        l' = mid + 1;
+      } else {
+        r' = mid;
+      };
+    }.l;
+    lo < positions.len && gi(positions, lo, end_p + 1) <= end_p
+  }
+}
+
+/// Collects bitwise OR of all fixed-clobber masks strictly inside `(start_p, end_p]` (`O(log M)`).
+range_clobber_mask(pos_arr: [int], mask_arr: [int], start_p: int, end_p: int) -> int {
+  if pos_arr.len == 0 || end_p <= start_p { 0 } else {
+    lo = loop {
+      initial .l = 0;
+      initial r = pos_arr.len;
+      while l < r;
+      mid = shr(l + r, 1);
+      if gi(pos_arr, mid, -1) <= start_p {
+        l' = mid + 1;
+      } else {
+        r' = mid;
+      };
+    }.l;
+    loop idx {
+      initial .acc = 0;
+      initial cur = lo;
+      while cur < pos_arr.len && gi(pos_arr, cur, end_p + 1) <= end_p && idx < 32;
+      acc' = bitOr(acc, gi(mask_arr, cur, 0));
+      cur' = cur + 1;
+    }.acc
+  }
+}
+
+/// Builds a physical-register-to-pool-slot lookup array (`-1` for non-pool registers).
+build_phys_to_slot(pool_regs: [int], width: int) -> [int] = loop i {
+  initial .m = fill_i(if width > 0 then width else 1, -1);
+  while i < pool_regs.len;
+  m' = si(m, gi(pool_regs, i, -1), i);
+}.m;
+
+// --- 2. `8 B` GPR / `16 B` Vec Spill Layout + Win64 `32 B` Shadow Space ---
+
+/// Finalized stack-frame spill layout computed strictly from [ArchRegModel] and spill counts.
+struct SpillLayout {
+  shadow_space_bytes: int,
+  out_arg_bytes: int,
+  vec_spill_base: int,
+  vec_spill_count: int,
+  gpr_spill_base: int,
+  gpr_spill_count: int,
+  frame_bytes: int,
+}
+
+/// Computes exact `16 B`-aligned vector spill base, `8 B`-aligned GPR spill base, and Win64 `32 B` shadow
+/// space reservation.
+compute_spill_layout(
+  model: ArchRegModel,
+  gpr_spill_count: int,
+  vec_spill_count: int,
+  out_arg_bytes: int,
+) -> SpillLayout {
+  shadow = model.abi.shadow_space_bytes;
+  out_area = align_up(if out_arg_bytes > shadow then out_arg_bytes else shadow, 16);
+  vec_base = align_up(out_area, 16);
+  gpr_base = vec_base + vec_spill_count * model.vec_spill_bytes;
+  total = align_up(gpr_base + gpr_spill_count * model.gpr_spill_bytes, model.abi.stack_align_bytes);
+  SpillLayout(
+    shadow_space_bytes: shadow,
+    out_arg_bytes: out_area,
+    vec_spill_base: vec_base,
+    vec_spill_count:,
+    gpr_spill_base: gpr_base,
+    gpr_spill_count:,
+    frame_bytes: total,
+  )
+}
+
+/// Computes exact `[sp + off]` byte offset for spill slot [slot] (`is_vec` selects `16 B` vs `8 B` stride).
+spill_slot_offset(layout: SpillLayout, slot: int, is_vec: bool) -> int = if is_vec {
+  layout.vec_spill_base + slot * 16
+} else { layout.gpr_spill_base + slot * 8 };
+
+// --- 3. Cycle-Safe `O(k log k)` Parallel-Copy (`par_copy`) Lowering ---
+
+/// Lowered sequential move list resolving simultaneous SSA parallel copies without clobbering live values.
+struct ParCopyPlan {
+  moves_dst: [int],
+  moves_src: [int],
+  cycle_breaks: int,
+  scratch_reg: int,
+  scratch_mem_reg: int,
+}
+
+local struct PcWork { dsts: [int], srcs: [int], done: [int], in_use: [int], ready: [int], rem: int }
+
+local emit_move_pair(md: [int], ms: [int], dst_loc: int, src_loc: int, reg_lim: int, mem_tmp: int) -> (
+  [int],
+  [int],
+) {
+  if dst_loc == src_loc { (md, ms) } else if dst_loc >= reg_lim && src_loc >= reg_lim && mem_tmp >= 0 {
+    (md.push(mem_tmp).push(dst_loc), ms.push(src_loc).push(mem_tmp))
+  } else { (md.push(dst_loc), ms.push(src_loc)) }
+}
+
+local drain_par_ready(
+  wk: PcWork,
+  dsts: [int],
+  srcs: [int],
+  writer: Map(int, int),
+  reg_lim: int,
+  mem_tmp: int,
+) -> PcWork {
+  res = loop {
+    initial .md = wk.dsts;
+    initial .ms = wk.srcs;
+    initial .dn = wk.done;
+    initial .iu = wk.in_use;
+    initial .rdy = wk.ready;
+    initial head = 0;
+    initial .rm = wk.rem;
+    while head < rdy.len;
+    m = gi(rdy, head, -1);
+    head' = head + 1;
+    if m >= 0 && gi(dn, m, 1) == 0 {
+      s_loc = gi(srcs, m, 0);
+      (nmd, nms) = emit_move_pair(md, ms, gi(dsts, m, 0), s_loc, reg_lim, mem_tmp);
+      md' = nmd;
+      ms' = nms;
+      dn' = si(dn, m, 1);
+      rm' = rm - 1;
+      w = writer.get(s_loc) else #notFound -> -1;
+      if w >= 0 && gi(dn, w, 1) == 0 {
+        nv = gi(iu, w, 1) - 1;
+        iu' = si(iu, w, nv);
+        if nv == 0 {
+          rdy' = rdy.push(w);
+        };
+      };
+    };
+  };
+  PcWork(dsts: res.md, srcs: res.ms, done: res.dn, in_use: res.iu, ready: res.rdy, rem: res.rm)
+}
+
+local break_par_cycle(
+  wk: PcWork,
+  dsts: [int],
+  srcs: [int],
+  writer: Map(int, int),
+  m0: int,
+  scratch: int,
+  reg_lim: int,
+  mem_tmp: int,
+) -> PcWork {
+  saved = gi(dsts, m0, 0);
+  (md0, ms0) = emit_move_pair(wk.dsts, wk.srcs, scratch, saved, reg_lim, mem_tmp);
+  res = loop {
+    initial .md = md0;
+    initial .ms = ms0;
+    initial .dn = wk.done;
+    initial .rm = wk.rem;
+    initial cur = m0;
+    initial active = true;
+    while active;
+    d_loc = gi(dsts, cur, 0);
+    s_loc = gi(srcs, cur, 0);
+    dn' = si(dn, cur, 1);
+    rm' = rm - 1;
+    if s_loc == saved {
+      (nmd, nms) = emit_move_pair(md, ms, d_loc, scratch, reg_lim, mem_tmp);
+      md' = nmd;
+      ms' = nms;
+      active' = false;
+    } else {
+      (nmd, nms) = emit_move_pair(md, ms, d_loc, s_loc, reg_lim, mem_tmp);
+      md' = nmd;
+      ms' = nms;
+      nxt = writer.get(s_loc) else #notFound -> -1;
+      if nxt < 0 || gi(dn, nxt, 1) != 0 {
+        active' = false;
+      } else {
+        cur' = nxt;
+      };
+    };
+  };
+  wk with { dsts = res.md, srcs = res.ms, done = res.dn, rem = res.rm }
+}
+
+/// Lowers simultaneous SSA block-parameter parallel copies `dsts[i] <- srcs[i]` into a cycle-safe sequential
+/// move plan in `O(k log k)` using [model]'s dedicated scratch register (`r11` on x86-64, `x16`/`x17` on
+/// AArch64; `xmm5` on Win64 / `xmm15` on SysV / `v31` on AArch64).
+lower_par_copy(model: ArchRegModel, dsts: [int], srcs: [int], is_vec: bool) -> ParCopyPlan {
+  k = dsts.len;
+  reg_lim = if is_vec then model.abi.vec_count else model.abi.gpr_count;
+  scratch = if is_vec then model.scratch_vec else model.scratch_gpr;
+  mem_tmp = if is_vec then model.scratch_vec else model.scratch_gpr2;
+  if k == 0 {
+    ParCopyPlan(moves_dst: [], moves_src: [], cycle_breaks: 0, scratch_reg: scratch, scratch_mem_reg: mem_tmp)
+  } else {
+    w_res = loop j {
+      initial .wm: Map(int, int) = Map();
+      initial .dn = fill_i(k, 0);
+      initial .rm = k;
+      while j < k;
+      d = gi(dsts, j, 0);
+      s = gi(srcs, j, 0);
+      if d == s {
+        dn' = si(dn, j, 1);
+        rm' = rm - 1;
+      } else {
+        wm' = wm.set(d, j);
+      };
+    };
+    iu0 = loop j {
+      initial .iu = fill_i(k, 0);
+      while j < k;
+      if gi(w_res.dn, j, 0) == 0 {
+        w = w_res.wm.get(gi(srcs, j, 0)) else #notFound -> -1;
+        if w >= 0 {
+          old = gi(iu, w, 0);
+          iu' = si(iu, w, old + 1);
+        };
+      };
+    }.iu;
+    rdy0 = loop j {
+      initial .r: [int] = [];
+      while j < k;
+      if gi(w_res.dn, j, 0) == 0 && gi(iu0, j, 0) == 0 {
+        r' = r.push(j);
+      };
+    }.r;
+    wk0 = drain_par_ready(
+      PcWork(dsts: [], srcs: [], done: w_res.dn, in_use: iu0, ready: rdy0, rem: w_res.rm),
+      dsts,
+      srcs,
+      w_res.wm,
+      reg_lim,
+      mem_tmp,
+    );
+    fin = loop cursor {
+      initial .wk = wk0;
+      initial .breaks = 0;
+      while cursor < k && wk.rem > 0;
+      if gi(wk.done, cursor, 1) == 0 {
+        wk' = break_par_cycle(wk, dsts, srcs, w_res.wm, cursor, scratch, reg_lim, mem_tmp);
+        breaks' = breaks + 1;
+      };
+    };
+    ParCopyPlan(
+      moves_dst: fin.wk.dsts,
+      moves_src: fin.wk.srcs,
+      cycle_breaks: fin.breaks,
+      scratch_reg: scratch,
+      scratch_mem_reg: mem_tmp,
+    )
+  }
+}
+
+/// Executes [plan] sequentially over initial location values [init_vals] and verifies exact simultaneous
+/// parallel-copy semantics (`final[dsts[i]] == init_vals[srcs[i]]`) with zero clobbers on unrelated slots.
+verify_par_copy_semantics(dsts: [int], srcs: [int], plan: ParCopyPlan, init_vals: [int]) -> bool {
+  after = loop i {
+    initial .st = init_vals;
+    while i < plan.moves_dst.len;
+    d = gi(plan.moves_dst, i, -1);
+    s = gi(plan.moves_src, i, -1);
+    v = gi(st, s, -999999);
+    st' = si(st, d, v);
+  }.st;
+  is_dst = loop i {
+    initial .m = fill_i(init_vals.len, 0);
+    while i < dsts.len;
+    m' = si(m, gi(dsts, i, -1), 1);
+  }.m;
+  ok_dsts = loop i {
+    initial .ok = true;
+    while i < dsts.len && ok;
+    d = gi(dsts, i, -1);
+    s = gi(srcs, i, -1);
+    if gi(after, d, -1) != gi(init_vals, s, -2) {
+      ok' = false;
+    };
+  }.ok;
+  loop loc {
+    initial .ok = ok_dsts;
+    while loc < init_vals.len && ok;
+    if gi(is_dst, loc, 0) == 0
+      && loc != plan.scratch_reg
+      && loc != plan.scratch_mem_reg
+      && gi(after, loc, -1) != gi(init_vals, loc, -2) {
+      ok' = false;
+    };
+  }.ok
+}

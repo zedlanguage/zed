@@ -1,0 +1,324 @@
+//! Declarative `ArchSchedModel` and flat-arena basic-block DAG IR (`SchedBlock`) for the `O(N log N)`
+//! register-pressure-aware list scheduler (`zed/backend/abi/sched_model.zed`, `design/05-04 §7.4`).
+//!
+//! Pure module (`PortCaps = []`). Derives live GPR/Vec pressure limits (`allocatable - 2`), ISA-specific
+//! instruction latencies, x86-64 `cmp`/`test`+`jcc` and AArch64 `adds`/`cmp`+`b.cc` macro-fusion flags,
+//! AArch64 `ldp`/`stp` pairing eligibility, and `@cryptosafe` `DOIT`/`DIT` barrier rules strictly from
+//! `ArchRegModel` / `AbiSpec`.
+
+import reg_model.{ArchRegModel};
+
+import spec.{ISA_AARCH64, ISA_WASM32, ISA_X86_64};
+
+import util.{fill_i, gi, si, si_add};
+
+// --- 1. Scheduler Node Operation Kinds (`0..=10`) ---
+
+/// 1-cycle integer ALU operation (`add`/`sub`/`and`/`or`/`xor`/`shift`).
+SOP_ALU = 0;
+
+/// Integer multiply (`imul` 3 cycles on x86-64, `mul`/`madd` 4 cycles on AArch64).
+SOP_MUL = 1;
+
+/// Memory load (`mov r, [mem]` / `ldr` 4 cycles; eligible for AArch64 `ldp` pairing).
+SOP_LOAD = 2;
+
+/// Memory store (`mov [mem], r` / `str` 1 cycle; eligible for AArch64 `stp` pairing).
+SOP_STORE = 3;
+
+/// Floating-point / SIMD FMA operation (`vfmadd*` 4 cycles on x86-64, `fmadd` 5 cycles on AArch64).
+SOP_FP_FMA = 4;
+
+/// Flag-producing comparison/test (`cmp`/`test` on x86-64, `adds`/`subs`/`cmp` on AArch64).
+SOP_CMP_TEST = 5;
+
+/// Conditional branch consuming flags (`jcc` on x86-64, `b.cc` on AArch64).
+SOP_BRANCH = 6;
+
+/// Function call instruction (`call` / `bl`, 5 cycles).
+SOP_CALL = 7;
+
+/// `@cryptosafe` hardware timing barrier (`DOIT` / `msr dit` boundary — strictly non-reorderable).
+SOP_CRYPTO_BARRIER = 8;
+
+/// `@cryptosafe` branchless `select_spectre_guard` (`cmov`+barrier / `csel`+`csdb`).
+SOP_SPECTRE_GUARD = 9;
+
+/// Hardware integer division (`idiv` / `sdiv`, 14 cycles).
+SOP_DIV = 10;
+
+/// Declarative per-architecture scheduling parameters derived from [ArchRegModel].
+struct ArchSchedModel {
+  isa_id: int,
+  gpr_pressure_limit: int,
+  vec_pressure_limit: int,
+  lat_alu: int,
+  lat_mul: int,
+  lat_load: int,
+  lat_store: int,
+  lat_fp_fma: int,
+  lat_div: int,
+  fuse_cmp_branch: bool,
+  pair_ldp_stp: bool,
+  has_doit_dit_barrier: bool,
+}
+
+/// Flat-arena basic-block DAG input to the `O(N log N)` list scheduler (`E <= 3*V`).
+///
+/// ## Fields
+/// - [num_nodes]: Number of instructions in the basic block (`N`).
+/// - [cryptosafe]: When `true`, enforces strict `DOIT`/`DIT` barrier epochs and `select_spectre_guard`
+///   adjacency.
+/// - [ops]: Per-node `SOP_*` opcode tag (`len == N`).
+/// - [is_vec]: Register class produced (`0` = GPR, `1` = Vec/FP, `-1` = void/no register def).
+/// - [is_secret]: `1` if `#secret`-tainted, `0` if public.
+/// - [dep0]: Primary data dependency predecessor node index (`-1` if none).
+/// - [dep1]: Secondary data dependency predecessor node index (`-1` if none).
+/// - [ord_dep]: Optional ordering/memory dependency predecessor node index (`-1` if none).
+/// - [base_reg]: Base address register for `SOP_LOAD`/`SOP_STORE` (`-1` if non-memory).
+/// - [mem_off]: Byte offset from [base_reg] for AArch64 `ldp`/`stp` adjacent 8 B pairing (`0` if unused).
+struct SchedBlock {
+  num_nodes: int,
+  cryptosafe: bool,
+  ops: [int],
+  is_vec: [int],
+  is_secret: [int],
+  dep0: [int],
+  dep1: [int],
+  ord_dep: [int],
+  base_reg: [int],
+  mem_off: [int],
+}
+
+/// Constructs [ArchSchedModel] strictly from [reg_model] (setting pressure limits to `allocatable - 2`).
+arch_sched_model_from_reg(reg_model: ArchRegModel) -> ArchSchedModel {
+  isa = reg_model.abi.isa_id;
+  if isa == ISA_X86_64 {
+    ArchSchedModel(
+      isa_id: ISA_X86_64,
+      gpr_pressure_limit: reg_model.pressure_gpr_limit,
+      vec_pressure_limit: reg_model.pressure_vec_limit,
+      lat_alu: 1,
+      lat_mul: 3,
+      lat_load: 4,
+      lat_store: 1,
+      lat_fp_fma: 4,
+      lat_div: 14,
+      fuse_cmp_branch: true,
+      pair_ldp_stp: false,
+      has_doit_dit_barrier: true,
+    )
+  } else if isa == ISA_AARCH64 {
+    ArchSchedModel(
+      isa_id: ISA_AARCH64,
+      gpr_pressure_limit: reg_model.pressure_gpr_limit,
+      vec_pressure_limit: reg_model.pressure_vec_limit,
+      lat_alu: 1,
+      lat_mul: 4,
+      lat_load: 4,
+      lat_store: 1,
+      lat_fp_fma: 5,
+      lat_div: 14,
+      fuse_cmp_branch: true,
+      pair_ldp_stp: true,
+      has_doit_dit_barrier: true,
+    )
+  } else {
+    ArchSchedModel(
+      isa_id: ISA_WASM32,
+      gpr_pressure_limit: 64,
+      vec_pressure_limit: 64,
+      lat_alu: 1,
+      lat_mul: 2,
+      lat_load: 3,
+      lat_store: 1,
+      lat_fp_fma: 3,
+      lat_div: 10,
+      fuse_cmp_branch: false,
+      pair_ldp_stp: false,
+      has_doit_dit_barrier: false,
+    )
+  }
+}
+
+/// Returns architectural cycle latency for scheduler operation [op] under [model] (`O(1)` zero-alloc).
+sched_op_latency(model: ArchSchedModel, op: int) -> int = match op {
+  0 -> model.lat_alu,
+  1 -> model.lat_mul,
+  2 -> model.lat_load,
+  3 -> model.lat_store,
+  4 -> model.lat_fp_fma,
+  5 -> 1,
+  6 -> 1,
+  7 -> 5,
+  8 -> 1,
+  9 -> 2,
+  10 -> model.lat_div,
+  _ -> 1,
+};
+
+/// Precomputed `O(N)` CSR successor graph, downward critical-path heights, and `@cryptosafe` barrier epochs.
+struct DagMeta {
+  succ_start: [int],
+  succ_len: [int],
+  succ_to: [int],
+  cp_height: [int],
+  epoch: [int],
+  max_cp: int,
+}
+
+local count_unique_deps(blk: SchedBlock, u: int) -> (int, int, int, int) {
+  d0 = gi(blk.dep0, u, -1);
+  d1 = gi(blk.dep1, u, -1);
+  od = gi(blk.ord_dep, u, -1);
+  u1 = if d1 == d0 then -1 else d1;
+  u2 = if od == d0 || od == u1 then -1 else od;
+  cnt = (if d0 >= 0 then 1 else 0) + (if u1 >= 0 then 1 else 0) + (if u2 >= 0 then 1 else 0);
+  (d0, u1, u2, cnt)
+}
+
+local compute_cp_heights(model: ArchSchedModel, blk: SchedBlock, starts: [int], lens: [int], to: [int]) -> (
+  [int],
+  int,
+) {
+  n = blk.num_nodes;
+  cp_st = loop k {
+    initial .cph = fill_i(n, 0);
+    initial .mx = 0;
+    while k < n;
+    u = n - 1 - k;
+    st_i = gi(starts, u, 0);
+    ln_i = gi(lens, u, 0);
+    best_s = loop j {
+      initial .b = 0;
+      while j < ln_i;
+      sv = gi(cph, gi(to, st_i + j, 0), 0);
+      if sv > b {
+        b' = sv;
+      };
+    }.b;
+    h = sched_op_latency(model, gi(blk.ops, u, 0)) + best_s;
+    cph' = si(cph, u, h);
+    if h > mx {
+      mx' = h;
+    };
+  };
+  (cp_st.cph, cp_st.mx)
+}
+
+/// Builds the CSR successor graph, downward critical-path ranking, and barrier epochs in `O(N)`.
+build_csr_meta(model: ArchSchedModel, blk: SchedBlock) -> (DagMeta, [int], [int]) {
+  n = blk.num_nodes;
+  c_st = loop u {
+    initial .scnt = fill_i(n, 0);
+    initial .ind = fill_i(n, 0);
+    initial .ru = fill_i(n, 0);
+    initial .ep = fill_i(n, 0);
+    initial cur_ep = 0;
+    while u < n;
+    (d0, d1, od, cnt) = count_unique_deps(blk, u);
+    ind' = si(ind, u, cnt);
+    scnt' = si_add(si_add(si_add(scnt, d0, 1), d1, 1), od, 1);
+    ru' = si_add(si_add(ru, d0, 1), d1, 1);
+    if blk.cryptosafe && gi(blk.ops, u, 0) == SOP_CRYPTO_BARRIER {
+      ep' = si(ep, u, cur_ep + 1);
+      cur_ep' = cur_ep + 2;
+    } else {
+      ep' = si(ep, u, cur_ep);
+    };
+  };
+  pfx = loop u {
+    initial .starts = fill_i(n, 0);
+    initial .off = 0;
+    while u < n;
+    starts' = si(starts, u, off);
+    off' = off + gi(c_st.scnt, u, 0);
+  };
+  fill_st = loop u {
+    initial .cur = pfx.starts;
+    initial .to = fill_i(pfx.off, 0);
+    while u < n;
+    (d0, d1, od, _) = count_unique_deps(blk, u);
+    (c1, t1) = if d0 >= 0 {
+      p = gi(cur, d0, 0);
+      (si(cur, d0, p + 1), si(to, p, u))
+    } else { (cur, to) };
+    (c2, t2) = if d1 >= 0 {
+      p = gi(c1, d1, 0);
+      (si(c1, d1, p + 1), si(t1, p, u))
+    } else { (c1, t1) };
+    (c3, t3) = if od >= 0 {
+      p = gi(c2, od, 0);
+      (si(c2, od, p + 1), si(t2, p, u))
+    } else { (c2, t2) };
+    cur' = c3;
+    to' = t3;
+  };
+  (cph, max_cp) = compute_cp_heights(model, blk, pfx.starts, c_st.scnt, fill_st.to);
+  (
+    DagMeta(
+      succ_start: pfx.starts,
+      succ_len: c_st.scnt,
+      succ_to: fill_st.to,
+      cp_height: cph,
+      epoch: c_st.ep,
+      max_cp:,
+    ),
+    c_st.ind,
+    c_st.ru,
+  )
+}
+
+/// Independent `O(N)` schedule verifier confirming permutation validity, DAG dependency ordering, and strict
+/// `@cryptosafe` `DOIT`/`DIT` barrier non-reordering & `select_spectre_guard` adjacency.
+verify_schedule(blk: SchedBlock, order: [int]) -> bool {
+  n = blk.num_nodes;
+  if order.len != n { false } else {
+    pos_st = loop idx {
+      initial .pos = fill_i(n, -1);
+      initial .ok = true;
+      while idx < n && ok;
+      u = gi(order, idx, -1);
+      if u < 0 || u >= n || gi(pos, u, -1) >= 0 {
+        ok' = false;
+      } else {
+        pos' = si(pos, u, idx);
+      };
+    };
+    if !pos_st.ok { false } else {
+      ep_arr = loop u {
+        initial .ep = fill_i(n, 0);
+        initial cur = 0;
+        while u < n;
+        if blk.cryptosafe && gi(blk.ops, u, 0) == SOP_CRYPTO_BARRIER {
+          ep' = si(ep, u, cur + 1);
+          cur' = cur + 2;
+        } else {
+          ep' = si(ep, u, cur);
+        };
+      }.ep;
+      loop u {
+        initial .ok = true;
+        while u < n && ok;
+        pu = gi(pos_st.pos, u, -1);
+        d0 = gi(blk.dep0, u, -1);
+        d1 = gi(blk.dep1, u, -1);
+        od = gi(blk.ord_dep, u, -1);
+        if d0 >= 0 && gi(pos_st.pos, d0, n) >= pu
+          || d1 >= 0 && gi(pos_st.pos, d1, n) >= pu
+          || od >= 0 && gi(pos_st.pos, od, n) >= pu {
+          ok' = false;
+        } else if blk.cryptosafe {
+          if pu > 0 && gi(ep_arr, gi(order, pu - 1, 0), 0) > gi(ep_arr, u, 0) {
+            ok' = false;
+          } else if gi(blk.ops, u, 0) == SOP_SPECTRE_GUARD
+            && d0 >= 0
+            && gi(blk.ops, d0, -1) == SOP_CMP_TEST
+            && gi(pos_st.pos, d0, -1) + 1 != pu {
+            ok' = false;
+          };
+        };
+      }.ok
+    }
+  }
+}

@@ -1,0 +1,205 @@
+//! Shared `RC=1` in-place array, bitmask, alignment, and little-endian binary codec primitives for
+//! `zed/backend/abi/`.
+//!
+//! Pure module (`PortCaps = []`). Every `.set` is preceded by an explicit bounds check with
+//! `else #outOfBounds -> []` so Perceus preserves unique ownership (`RC=1`) for `O(1)` in-place mutation.
+
+/// Reads element [idx] of [xs], returning [def] when out of bounds.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [idx]: Element index.
+/// - [def]: Fallback value when out of bounds.
+///
+/// ## Returns
+/// `xs[idx]` when in bounds, otherwise [def].
+gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Updates element [idx] of uniquely owned [xs] to [val] in-place (`RC=1`), returning [xs] unchanged when
+/// OOB.
+///
+/// ## Params
+/// - [xs]: Owned integer array.
+/// - [idx]: Target index.
+/// - [val]: Replacement value.
+///
+/// ## Returns
+/// Updated array when `0 <= idx < xs.len`, else [xs].
+si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Adds [delta] to element [idx] of uniquely owned [xs] in-place (`RC=1`), returning [xs] unchanged when OOB.
+si_add(xs: [int], idx: int, delta: int) -> [int] = if idx >= 0 && idx < xs.len {
+  old = xs[idx] else #outOfBounds -> 0;
+  xs.set(idx, old + delta) else #outOfBounds -> []
+} else { xs };
+
+/// Allocates an array containing [n] copies of [val] in `O(n)`.
+///
+/// ## Params
+/// - [n]: Element count.
+/// - [val]: Initial value for every slot.
+///
+/// ## Returns
+/// Filled array of length `max(n, 0)`.
+fill_i(n: int, val: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(val);
+}.out;
+
+/// Appends every element of [src] onto [dst] in `O(src.len)`.
+///
+/// ## Params
+/// - [dst]: Owned destination array.
+/// - [src]: Source elements to append.
+///
+/// ## Returns
+/// Extended array.
+append_i(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(gi(src, i, 0));
+}.out;
+
+/// Rounds non-negative [val] up to the nearest multiple of power-of-2 [align].
+///
+/// ## Params
+/// - [val]: Non-negative byte size or offset.
+/// - [align]: Positive power-of-2 alignment (`8`, `16`, `4096`).
+///
+/// ## Returns
+/// Smallest multiple of [align] greater than or equal to [val].
+align_up(val: int, align: int) -> int {
+  if val <= 0 || align <= 1 { if val < 0 then 0 else val } else {
+    rem = bitAnd(val, align - 1);
+    if rem == 0 then val else val + (align - rem)
+  }
+}
+
+/// Computes exact set-difference bitmask `a & ~b` without negative sign-bit inversion.
+///
+/// ## Params
+/// - [a]: Base non-negative register bitmask.
+/// - [b]: Excluded register bitmask.
+///
+/// ## Returns
+/// Non-negative bitmask containing all bits set in [a] and clear in [b].
+mask_diff(a: int, b: int) -> int = bitXor(a, bitAnd(a, b));
+
+/// Tests whether bit [bit_idx] (`0..=31`) is set in [mask].
+///
+/// ## Params
+/// - [mask]: Non-negative register bitmask.
+/// - [bit_idx]: Register index (`0..=31`).
+///
+/// ## Returns
+/// `true` iff bit [bit_idx] is `1` in [mask].
+mask_has(mask: int, bit_idx: int) -> bool = bit_idx >= 0
+  && bit_idx <= 31
+  && bitAnd(shr(mask, bit_idx), 1) != 0;
+
+/// Returns [mask] with bit [bit_idx] (`0..=31`) set.
+///
+/// ## Params
+/// - [mask]: Input bitmask.
+/// - [bit_idx]: Bit position in `0..=31`.
+///
+/// ## Returns
+/// Updated bitmask.
+mask_set(mask: int, bit_idx: int) -> int = if bit_idx >= 0 && bit_idx <= 31 {
+  bitOr(mask, shl(1, bit_idx))
+} else { mask };
+
+/// Returns [mask] with bit [bit_idx] (`0..=31`) cleared.
+///
+/// ## Params
+/// - [mask]: Input bitmask.
+/// - [bit_idx]: Bit position in `0..=31`.
+///
+/// ## Returns
+/// Updated bitmask.
+mask_clear(mask: int, bit_idx: int) -> int = if bit_idx >= 0 && bit_idx <= 31 {
+  mask_diff(mask, shl(1, bit_idx))
+} else { mask };
+
+/// Counts set bits in `[0..width)` of [mask].
+///
+/// ## Params
+/// - [mask]: Non-negative bitmask.
+/// - [width]: Number of low bits to inspect (`0..=32`).
+///
+/// ## Returns
+/// Population count of low [width] bits.
+mask_popcount(mask: int, width: int) -> int = loop i {
+  initial .cnt = 0;
+  while i < width;
+  if bitAnd(shr(mask, i), 1) != 0 {
+    cnt' = cnt + 1;
+  };
+}.cnt;
+
+/// Materializes ascending register indices for all set bits in `[0..width)` of [mask].
+///
+/// ## Params
+/// - [mask]: Non-negative register bitmask.
+/// - [width]: Register file width (`16` or `32`).
+///
+/// ## Returns
+/// Sorted list of register indices set in [mask].
+mask_to_regs(mask: int, width: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < width;
+  if bitAnd(shr(mask, i), 1) != 0 {
+    out' = out.push(i);
+  };
+}.out;
+
+/// Packs an array of register indices (`0..=31`) into a single bitmask.
+///
+/// ## Params
+/// - [regs]: List of register indices.
+///
+/// ## Returns
+/// Bitmask with bit `r` set for each `r` in [regs].
+regs_to_mask(regs: [int]) -> int = loop i {
+  initial .m = 0;
+  while i < regs.len;
+  m' = mask_set(m, gi(regs, i, -1));
+}.m;
+
+/// Appends a 16-bit little-endian integer onto [buf].
+push_u16_le(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Appends a 32-bit little-endian integer onto [buf].
+push_u32_le(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Reads an unsigned 16-bit little-endian integer from [buf] at [off].
+read_u16_le(buf: [int], off: int) -> int = bitAnd(gi(buf, off, 0), 255)
+  + shl(bitAnd(gi(buf, off + 1, 0), 255), 8);
+
+/// Reads an unsigned 32-bit little-endian integer from [buf] at [off].
+read_u32_le(buf: [int], off: int) -> int {
+  b0 = bitAnd(gi(buf, off, 0), 255);
+  b1 = bitAnd(gi(buf, off + 1, 0), 255);
+  b2 = bitAnd(gi(buf, off + 2, 0), 255);
+  b3 = bitAnd(gi(buf, off + 3, 0), 255);
+  b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24)
+}
+
+/// Reads a signed 32-bit little-endian integer from [buf] at [off].
+read_i32_le(buf: [int], off: int) -> int {
+  u = read_u32_le(buf, off);
+  if u >= 2147483648 then u - 4294967296 else u
+}
+
+/// Returns `true` iff [v] fits in signed 8-bit integer range `[-128, 127]`.
+fits_i8(v: int) -> bool = v >= -128 && v <= 127;
+
+/// Returns `true` iff [v] fits in signed 32-bit integer range `[-2^31, 2^31 - 1]`.
+fits_i32(v: int) -> bool = v >= -2147483648 && v <= 2147483647;
