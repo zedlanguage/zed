@@ -5,11 +5,11 @@
   "bfsLevel": 0,
   "anchor": "#showcase-blocks-records",
   "title": "Block Results & Dot-Exposed Fields",
-  "summary": "Variables inside a block stay private by default. Prefix a variable with a leading dot (like `.total = ...`) to expose it as a named field in the record returned by the block.",
+  "summary": "Names inside a block stay private by default. Put a dot in front of a name (like `.total = ...`) and it becomes a field of the record the block hands back — no classes or boilerplate needed.",
   "highlights": [
-    "Local helpers stay private automatically — no extra `let` or `private` boilerplate needed.",
-    "Prefixing a name with `.` builds a cleanly typed record with just the fields you choose to expose.",
-    "A block can either return a single final expression OR a set of dot-exposed fields — never an accidental mix."
+    "Helper values stay private automatically — no extra `let`, `var`, or `private` keywords.",
+    "A leading `.` turns a value into a named field of the result, so returning several values is effortless.",
+    "A block returns either one final value OR a set of dotted fields — never an accidental mix of both."
   ],
   "prerequisites": [
     "showcase-overview"
@@ -21,21 +21,21 @@
   "sections": [
     {
       "heading": "Two Crystal-Clear Ways a Block Returns a Value",
-      "body": "Every block in Zed makes its return value obvious at a glance. If a block ends with a plain expression (like `a + b`), it returns that single value. If instead you mark one or more bindings with a leading dot (like `.total = sum; .spread = diff;`), the block returns a record containing only those dotted fields while keeping all helper variables neatly hidden.",
+      "body": "Every block in Zed makes its result obvious at a glance. If a block ends with a plain expression (like `a + b`), that is its value. If instead some names start with a dot (like `.total = sum;` and `.spread = diff;`), the block returns a small record holding just those fields, while all the helper values stay hidden inside.",
       "keyPoints": [
-        "Helper bindings like `sum = a + b;` stay private inside the block and cannot leak to callers.",
-        "Callers read exposed fields with normal dot syntax (`stats.total`, `stats.spread`).",
-        "Mixing dot-exposed fields and a trailing return expression in the same block is caught as a clear compile error."
+        "Helpers like `sum = a + b;` are private to the block; callers cannot see them.",
+        "Callers read the exposed fields with ordinary dot syntax: `stats.total`, `stats.spread`.",
+        "Accidentally mixing dotted fields with a final expression is a clear compile error, not a silent bug."
       ]
     }
   ],
   "examples": [
     {
+      "mode": "executable",
+      "parityCheck": true,
       "id": "blocks-form2-record-and-form3",
       "title": "Compute summary statistics from two measurements",
       "description": "Private helper values stay inside summarize(); only .total and .spread become fields of the returned record.",
-      "mode": "executable",
-      "parityCheck": true,
       "code": "//@control left slider min=0 max=20 step=1 label=\"First measurement\"\n//@control right slider min=0 max=20 step=1 label=\"Second measurement\"\n//@output result number label=\"Combined total + spread\"\nsummarize(a: int, b: int) {\n  sum = a + b;\n  diff = a - b;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\n\nmain() -> int = {\n  left = 10;\n  right = 4;\n  stats = summarize(a: left, b: right);\n  stats.total + stats.spread\n};",
       "expectedOutput": "int:20",
       "expectedTypes": [

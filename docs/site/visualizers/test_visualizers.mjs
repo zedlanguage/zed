@@ -225,7 +225,7 @@ function testMapTableVisualizer() {
   assert.ok(xssHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
   assert.ok(xssHtml.includes(escapeHtml("x & <y> 'z'")));
 
-  // P0-1 regression: prototype pollution resistance across flat, Zed-line, and pivot paths
+  // Regression: prototype pollution resistance across flat, Zed-line, and pivot paths
   const protoFlat = parseKeypathInput([
     { keypath: ['__proto__', 'zedPolluted'], value: 'PWNED' },
     { keypath: ['constructor', 'prototype', 'zedPolluted2'], value: 'PWNED2' },
@@ -241,7 +241,7 @@ function testMapTableVisualizer() {
   assert.equal(({}).zedPolluted, undefined);
   assert.ok(protoPivotHtml.includes('PWNED'));
 
-  // P0-2 regression: ragged colliding column paths must preserve ALL values in BOTH orderings
+  // Regression: ragged colliding column paths must preserve ALL values in BOTH orderings
   for (const [label, colliding] of [
     ['nested-then-scalar', { a: { k: { sub: 111 } }, b: { k: 222 } }],
     ['scalar-then-nested', { b: { k: 222 }, a: { k: { sub: 111 } } }],
@@ -388,9 +388,14 @@ const topic = toc.tiers.flatMap((tier) => tier.topics).find((t) => t.id === 'uni
 const runner = createPlaygroundRunner();
 const spec = parseDirectives(topic.example.code);
 for (const celsius of [20, 50]) {
+  // Real affine units: `celsius` °C warmed by the default 5 K, converted exactly to kelvin.
   const edited = writeBindingValue(spec.visibleCode, 'celsius', String(celsius));
   const live = await runner.evaluate(edited);
-  const expected = celsius * 100 + 27315 + 500;
-  assert.equal(live.ok, true);
-  assert.equal(live.canonical, `int:${expected}`);
+  assert.equal(live.ok, true, live.error);
+  assert.ok(live.canonical.startsWith('f64:'), `expected f64 kelvin, got ${live.canonical}`);
+  assert.ok(Math.abs(live.fields.result.number - (celsius + 5 + 273.15)) < 1e-9, `kelvin mismatch at ${celsius} °C`);
 }
+// Adding two affine °C readings must stay a compile-time unit error.
+const pointPlusPoint = await runner.evaluate('main() -> f64 = (20.0 with units("degC")) + (10.0 with units("degC"));\n');
+assert.equal(pointPlusPoint.ok, false);
+assert.ok(pointPlusPoint.diagnostics.some((d) => d.code === 'E_UNIT_MISMATCH'));

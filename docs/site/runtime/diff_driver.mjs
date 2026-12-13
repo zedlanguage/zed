@@ -1,4 +1,4 @@
-// Differential parity driver (`docs/site/runtime/diff_driver.mjs`, P19 W5).
+// Differential parity driver (`docs/site/runtime/diff_driver.mjs`).
 // Reads a JSON array of DAG workloads from stdin, runs each through `createReactiveRunner()`,
 // and writes per-DAG actions + per-wave `{ ok, output, error, evalCount, earlyCutoffHits }` to stdout.
 

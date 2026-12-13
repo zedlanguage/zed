@@ -1,5 +1,5 @@
 // Pure-JS Zed Playground Parser, Unit Checker, Evaluator, Topological Scheduler & Formatter
-// (`R9-01c/docs-live-runner`, zero external dependencies, 100% Map/Object.hasOwn prototype-safe).
+// (zero external dependencies, 100% Map/Object.hasOwn prototype-safe).
 
 import { MinHeap } from './min_heap.js';
 import { combineUnits } from './unit_algebra.js';

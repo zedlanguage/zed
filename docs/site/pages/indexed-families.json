@@ -4,12 +4,12 @@
   "tierId": "collections",
   "bfsLevel": 2,
   "anchor": "#indexed-families",
-  "title": "Dynamic Programming & Wavefront Grids",
-  "summary": "Express grid recurrences (like shortest paths or Pascal's triangle) directly as mathematical equations — and let Zed schedule independent diagonal cells in parallel.",
+  "title": "Tables from One Equation (Dynamic Programming)",
+  "summary": "Define a whole table with a single equation — like `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]` — and let Zed fill it in the right order, computing independent cells in parallel.",
   "highlights": [
-    "Grid recurrences like `paths(r, c) = paths(r - 1, c) + paths(r, c - 1)` read just like math.",
-    "Cells along each anti-diagonal (`r + c == step`) depend only on earlier diagonals, so they can run concurrently.",
-    "Explore the interactive wavefront grid below to step through each parallel anti-diagonal."
+    "Write the recurrence exactly as it appears in a textbook; Zed works out a safe order to compute the cells.",
+    "Starting values go in a `with` clause, right next to the equation they belong to.",
+    "Cells on the same diagonal do not depend on each other, so they can be computed at the same time."
   ],
   "prerequisites": [
     "morphisms-maps"
@@ -20,23 +20,36 @@
   ],
   "sections": [
     {
-      "heading": "Counting Lattice Paths Clearly",
-      "body": "Suppose a robot starts at the top-left corner `(0, 0)` of a grid and can move only right or down. The number of distinct routes to cell `(r, c)` is simply the sum of routes arriving from above `(r - 1, c)` and from the left `(r, c - 1)`.",
+      "heading": "Counting Routes Across a Grid",
+      "body": "A robot starts in the top-left corner of a grid and may only move right or down. How many different routes reach each cell? Exactly the routes arriving from above plus the routes arriving from the left. That sentence is the whole program: `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]`, with the first row and column set to 1. There are no loops, no manual table allocation, and no off-by-one indexing.",
       "keyPoints": [
-        "Adjust the grid rows and columns sliders below to count exact lattice paths instantly.",
-        "Use the wavefront visualizer below to see how every highlighted diagonal can compute in parallel once the previous diagonal completes."
+        "Drag the rows and columns sliders: an 8 × 8 grid already has 12,870 routes.",
+        "The second tab uses the same idea to compute edit distance — the number of single-letter changes between two words (kitten → sitting takes 3).",
+        "The wavefront visualizer below shows which cells can be computed together, one diagonal at a time."
       ]
     }
   ],
   "examples": [
     {
-      "id": "families-binomial-grid",
-      "title": "Grid path counter (Pascal's triangle)",
-      "description": "Counts the exact number of down-and-right paths across an adjustable rows × cols grid.",
       "mode": "executable",
-      "parityCheck": true,
-      "code": "//@control rows slider min=1 max=6 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=6 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\npaths(r: int, c: int) -> int =\n  if r <= 0 || c <= 0 then 1 else paths(r: r - 1, c:) + paths(r:, c: c - 1);\n\nmain() -> int = {\n  rows = 3;\n  cols = 3;\n  paths(r: rows, c: cols)\n};",
+      "parityCheck": false,
+      "id": "families-binomial-grid",
+      "title": "Grid route counter",
+      "description": "Counts every right-and-down route through an adjustable grid using a 2D indexed family.",
+      "code": "//@control rows slider min=1 max=8 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=8 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\n// A 2D \"indexed family\": one equation defines every cell of the table.\ncountPaths(rows: int[1..=8], cols: int[1..=8]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nmain() -> int = {\n  rows = 3;\n  cols = 3;\n  countPaths(rows:, cols:)\n};",
       "expectedOutput": "int:20",
+      "expectedTypes": [
+        "main: () -> int"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "families-edit-distance",
+      "title": "Edit distance between two words",
+      "description": "The classic dynamic-programming table, written as one equation plus its starting row and column.",
+      "code": "//@control left select options='\"kitten\":kitten|\"flaw\":flaw|\"zed\":zed' label=\"First word\"\n//@control right select options='\"sitting\":sitting|\"lawn\":lawn|\"zen\":zen' label=\"Second word\"\n//@output result number label=\"Edit distance (insertions, deletions, substitutions)\"\neditDistance(a: Utf8String, b: Utf8String) -> int {\n  ac = a::codepoints;\n  bc = b::codepoints;\n  m = ac::len;\n  n = bc::len;\n  // d[i][j] = cheapest way to turn the first i letters of a into the first j letters of b.\n  d[i in 1..=m][j in 1..=n] = min(\n    min(d[i - 1][j] + 1, d[i][j - 1] + 1),\n    d[i - 1][j - 1] + (if (ac[i - 1] else #outOfBounds -> 0) == (bc[j - 1] else #outOfBounds -> 0) then 0 else 1)\n  )\n    with d[0][j in 0..=n] = j,\n    d[i in 1..=m][0] = i;\n  d[m][n] else #notFound -> 0\n}\n\nmain() -> int = {\n  left = \"kitten\";\n  right = \"sitting\";\n  editDistance(left, right)\n};",
+      "expectedOutput": "int:3",
       "expectedTypes": [
         "main: () -> int"
       ]
@@ -46,16 +59,16 @@
     {
       "id": "indexed-families-change-input",
       "title": "Expand to a 4 × 3 grid",
-      "prompt": "Increase `rows` to 4 while keeping `cols` at 3 — Pascal's triangle gives `C(7, 3) = 35` routes.",
-      "hint": "Notice how symmetric the grid is: `(4, 3)` and `(3, 4)` always have the exact same number of paths!",
+      "prompt": "Increase `rows` to 4 while keeping `cols` at 3.",
+      "hint": "The answer is 35 — and a 3 × 4 grid gives exactly the same count. Can you see why?",
       "mode": "executable",
-      "tryCode": "//@control rows slider min=1 max=6 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=6 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\npaths(r: int, c: int) -> int =\n  if r <= 0 || c <= 0 then 1 else paths(r: r - 1, c:) + paths(r:, c: c - 1);\n\nmain() -> int = {\n  rows = 4;\n  cols = 3;\n  paths(r: rows, c: cols)\n};",
+      "tryCode": "//@control rows slider min=1 max=8 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=8 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\n// A 2D \"indexed family\": one equation defines every cell of the table.\ncountPaths(rows: int[1..=8], cols: int[1..=8]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nmain() -> int = {\n  rows = 4;\n  cols = 3;\n  countPaths(rows:, cols:)\n};",
       "expectedOutput": "int:35"
     }
   ],
   "visualizer": {
     "kind": "wavefront",
-    "title": "2D Anti-Diagonal Wavefront Schedule Visualizer",
+    "title": "Which Cells Can Be Computed Together",
     "defaultConfig": {
       "rows": 4,
       "cols": 4,
@@ -63,7 +76,7 @@
     },
     "presets": [
       {
-        "label": "Step 0 (Origin)",
+        "label": "Step 0 (corner)",
         "payload": {
           "rows": 4,
           "cols": 4,
@@ -71,7 +84,7 @@
         }
       },
       {
-        "label": "Step 3 (Peak Parallelism)",
+        "label": "Step 3 (most parallel)",
         "payload": {
           "rows": 4,
           "cols": 4,
@@ -79,7 +92,7 @@
         }
       },
       {
-        "label": "Step 6 (Sink)",
+        "label": "Step 6 (last cell)",
         "payload": {
           "rows": 4,
           "cols": 4,
@@ -87,6 +100,6 @@
         }
       }
     ],
-    "guidance": "Observe how step `3` activates 4 independent `(i, j)` cells simultaneously along anti-diagonal `i + j == 3`."
+    "guidance": "At step 3, the four cells on the diagonal `r + c == 3` only depend on earlier diagonals, so all four can be computed at once."
   }
 }

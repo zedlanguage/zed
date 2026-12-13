@@ -1,5 +1,5 @@
 // Automated Node 22 end-to-end doc-site, visualizer, directive, and reactive-playground
-// verification suite (`R9-01c/docs-verify`, zero external dependencies).
+// verification suite (zero external dependencies).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import { PROFILES, createReactiveRunner } from '../runtime/reactive_runner.js';
 import { loadPlaygroundCompiler } from '../runtime/playground_wasm.js';
 import { parseDirectives, readBindingValue, snapNumericLiteral, writeBindingValue } from '../runtime/directives.js';
 import { siteSources } from './site_sources.mjs';
+import { SHOWCASE_EXAMPLES } from '../landing.js';
 import * as zed0Entry from '../runtime/zed0_runner.js';
 import {
   MAP_PRESETS,
@@ -504,11 +505,69 @@ async function verifyReactivePlaygroundAndWasm() {
   };
 }
 
+async function verifyLandingAndControls(siteInfo) {
+  const compiler = await loadPlaygroundCompiler();
+
+  // Every landing-page showcase snippet must compile, run, and print exactly what the card claims,
+  // and its call-to-action must open a real lesson.
+  assert.ok(SHOWCASE_EXAMPLES.length >= 4, 'landing page needs its showcase cards');
+  for (const ex of SHOWCASE_EXAMPLES) {
+    const res = compiler.evaluate(ex.code);
+    assert.equal(res.ok, true, `landing/${ex.id} failed: ${res.error}`);
+    assert.equal(res.canonical, ex.expected, `landing/${ex.id} output mismatch`);
+    assert.ok(ex.output.startsWith(res.value), `landing/${ex.id}: displayed output ${ex.output} != ${res.value}`);
+    assert.ok(siteInfo.anchors.has(ex.topicAnchor), `landing/${ex.id}: dead lesson link ${ex.topicAnchor}`);
+  }
+
+  // Every interactive control must start inside its range on a valid step, offer real choices, and
+  // keep the program compiling at every extreme / option it can produce. Every //@output must be filled.
+  let controlsChecked = 0;
+  let variantsRun = 0;
+  const seen = new Set();
+  for (const { id, code, origin } of siteSources()) {
+    if (seen.has(code)) continue;
+    seen.add(code);
+    const spec = parseDirectives(code);
+    const base = compiler.evaluate(spec.visibleCode);
+    assert.equal(base.ok, true, `${origin}/${id}: ${base.error}`);
+    for (const out of spec.outputs) {
+      if (out.name === 'stdout') continue;
+      assert.ok(base.fields && base.fields[out.name], `${origin}/${id}: //@output ${out.name} has no matching result field`);
+    }
+    for (const ctrl of spec.controls) {
+      controlsChecked += 1;
+      let values;
+      if (ctrl.kind === 'slider' || ctrl.kind === 'number') {
+        const init = Number(ctrl.initialValue);
+        assert.ok(ctrl.min <= init && init <= ctrl.max, `${origin}/${id}: ${ctrl.name}=${init} outside [${ctrl.min}, ${ctrl.max}]`);
+        assert.equal(snapNumericLiteral(init, ctrl), ctrl.initialValue, `${origin}/${id}: ${ctrl.name} initial value is not on a step`);
+        values = [snapNumericLiteral(ctrl.min, ctrl), snapNumericLiteral(ctrl.max, ctrl)];
+      } else if (ctrl.kind === 'select' || ctrl.kind === 'radio') {
+        assert.ok(ctrl.options.length >= 2, `${origin}/${id}: ${ctrl.kind} ${ctrl.name} needs at least 2 options`);
+        assert.ok(ctrl.options.some((o) => o.value === ctrl.initialValue), `${origin}/${id}: ${ctrl.name}=${ctrl.initialValue} is not one of its options`);
+        values = ctrl.options.map((o) => o.value);
+      } else if (ctrl.kind === 'checkbox') {
+        assert.ok(ctrl.initialValue === 'true' || ctrl.initialValue === 'false', `${origin}/${id}: checkbox ${ctrl.name} must bind a bool`);
+        values = ['true', 'false'];
+      } else {
+        throw new Error(`${origin}/${id}: unknown control kind ${ctrl.kind}`);
+      }
+      for (const v of values) {
+        const res = compiler.evaluate(writeBindingValue(spec.visibleCode, ctrl.name, v));
+        assert.equal(res.ok, true, `${origin}/${id}: ${ctrl.name}=${v} breaks the program: ${res.error}`);
+        variantsRun += 1;
+      }
+    }
+  }
+  return { landingExamples: SHOWCASE_EXAMPLES.length, controlsChecked, variantsRun };
+}
+
 async function main() {
   const siteInfo = verifyTocPagesAndAnchors();
   const dirInfo = verifyDocDirectives(siteInfo);
   const vizInfo = verifyAllVisualizersAndMapTables(siteInfo.pageRecords);
   const pgInfo = await verifyReactivePlaygroundAndWasm();
+  const uiInfo = await verifyLandingAndControls(siteInfo);
   const summary = {
     ok: true,
     pageCount: siteInfo.pageCount,
@@ -519,6 +578,9 @@ async function main() {
     renderedVisualizers: vizInfo.renderedVisualizers,
     crossLinks: siteInfo.crossLinks,
     directivesChecked: dirInfo.directivesChecked,
+    landingExamples: uiInfo.landingExamples,
+    controlsChecked: uiInfo.controlsChecked,
+    controlVariantsRun: uiInfo.variantsRun,
     waves: pgInfo.waves,
     outputs: pgInfo.outputs,
     profileCutoffs: pgInfo.profileCutoffs,

@@ -1,14 +1,15 @@
-// Zero-dependency tokenizer and HTML syntax highlighter for post-R9-04 DotAssign Zed.
+// Zero-dependency tokenizer and HTML syntax highlighter for DotAssign Zed.
 
 const KEYWORDS = new Set([
   'if', 'then', 'else', 'loop', 'initial', 'while', 'until', 'for', 'in', 'where',
   'match', 'type', 'struct', 'pub', 'import', 'as', 'into', 'is', 'with', 'without',
-  'break', 'test', 'units', 'assumedUnits', 'true', 'false',
+  'break', 'test', 'units', 'assumedUnits', 'taint', 'local', 'return', 'div', 'mod', 'true', 'false',
 ]);
 
 const TYPES = new Set([
   'int', 'f64', 'f32', 'f16', 'bf16', 'rat', 'bool', 'Utf8String', 'Bytes',
-  'Set', 'Map', 'Range', 'Facet', 'never',
+  'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64',
+  'Set', 'Map', 'Range', 'Facet', 'IntervalSet', 'MainArgs', 'TargetSpec', 'never',
 ]);
 
 const BUILTINS = new Set([

@@ -4,39 +4,64 @@
   "tierId": "internals",
   "bfsLevel": 5,
   "anchor": "#interleaved-pe",
-  "title": "Compile-Time Partial Evaluation (`mix`)",
-  "summary": "Write clean, general, parameterized code and let Zed specialize known configuration constants at compile time — turning flexible helpers into zero-overhead fast paths.",
+  "title": "Universal Partial Evaluation",
+  "summary": "One ordinary pure function can run while compiling, once at startup, or every time at runtime — Zed picks the earliest moment its inputs are known. Checks vanish, tables get precomputed, and even the runtime is tailored to each target.",
   "highlights": [
-    "Repeated calls with constant settings fold away at compile time without duplicating source code.",
-    "Algebraic identities like `x + 0 == x` and `x * 1 == x` simplify automatically during specialization.",
-    "Both before and after partial evaluation, Zed guarantees bit-identical answers."
+    "No separate compile-time dialect: the same `brighten` function folds to a constant, fills a lookup table, or runs live.",
+    "A 256-entry table is computed by the compiler and stored in the binary's read-only data — zero heap, zero startup cost.",
+    "Target knowledge is just another known input: single-core, Wasm, and kernel builds drop threads and the scheduler entirely."
   ],
   "prerequisites": [
-    "type-lattice-domains",
-    "ddg-parallelism"
+    "type-lattice-domains"
   ],
   "seeAlso": [
-    "egraph-certs-zir",
-    "showcase-ad-proofs-ffi"
+    "showcase-ad-proofs-ffi",
+    "units-affine",
+    "egraph-certs-zir"
   ],
   "sections": [
     {
-      "heading": "Write Once, Specialize Automatically",
-      "body": "In many languages, you have to choose between clean configurable helpers and hand-specialized fast paths. Zed interleaves type checking with partial evaluation so known parameters (like a fixed scaling factor or filter mode) collapse directly into specialized arithmetic.",
+      "heading": "One Function, Three Moments",
+      "body": "\"Partial evaluation\" means running the parts of a program whose inputs are already known, and leaving behind a smaller, faster program for the rest. Because every Zed function is pure, the compiler can do this anywhere. In the first tab, `brighten(160)` has a known input, so the compiler just runs it and `KNOWN` becomes the constant 100. `TABLE` runs `brighten` on all 256 possible inputs while compiling and stores the results in the binary. And `brighten(reading)` stays as real code, because in a real program `reading` would arrive from a sensor or a file.",
       "keyPoints": [
-        "Pick a scaling mode and input value below to see how a general affine formula simplifies cleanly when `offset == 0` or `factor == 1`."
+        "Compile time: anything whose inputs are all known (literals, the build target, other constants) is computed while compiling.",
+        "Once at startup: values that depend on run-time input but never change afterwards (a config file, command-line flags) are computed once and reused, with no caching machinery.",
+        "Every time: only the values that really change on each input — like the slider here — are recomputed.",
+        "In this browser playground every value is a literal, so everything you see was folded; the result is identical either way — that is the guarantee."
       ]
+    },
+    {
+      "heading": "The Same Idea Replaces a Dozen Language Features",
+      "body": "Other languages invent a separate mechanism for each of these jobs: `constexpr` or `const fn` for compile-time code, build scripts for lookup tables, `#ifdef` for platforms, templates for specialization, and a fixed runtime library linked into every program. In Zed they are all one thing. Checks the compiler can prove disappear (calling `brighten(300)` is rejected outright because 300 is outside `int[0..=255]`). Units, ranges, and proofs are resolved and then erased. And Zed's own runtime is plain Zed code specialized for each target, as the snippet below shows.",
+      "keyPoints": [
+        "The second tab has two implementations of \"count the 1 bits\"; the build target decides which one is kept, and `@equivalent` asks Zed to check they always agree.",
+        "On a single-core, WebAssembly, or kernel target, the condition below is false at compile time, so the work-stealing scheduler and thread pool are deleted from the binary — and reference counts use plain, non-atomic instructions.",
+        "Semantics never change: whatever is computed early gives exactly the same answer it would have given at runtime."
+      ],
+      "surfaceCode": "// Zed's own runtime is ordinary Zed, specialized for each target while compiling.\nrunForkJoin(target: TargetSpec, left: () -> A, right: () -> B) -> (A, B) =\n  if target.threadsAllowed && target.cores > 1 {\n    workStealingFork(left, right)  // multicore builds keep the scheduler\n  } else {\n    (left(), right())              // Wasm, microcontrollers, kernels: no threads at all\n  };"
     }
   ],
   "examples": [
     {
-      "id": "pe-static-multiplier",
-      "title": "Specializing a parameterized linear filter",
-      "description": "Applies a general `scaleAndShift` helper where constant parameters specialize cleanly at compile time.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "//@control inputVal slider min=1 max=20 step=1 label=\"Input sample\"\n//@control factor radio options=\"1:Identity (1x)|3:Triple (3x)|5:5x Boost\" label=\"Compile-time factor\"\n//@output result number label=\"Specialized output\"\nscaleAndShift(x: int, factor: int, shift: int) -> int =\n  (x * factor + shift) + (x * 0);\n\nmain() -> int = {\n  inputVal = 7;\n  factor = 3;\n  a = scaleAndShift(x: inputVal, factor:, shift: 0);\n  b = scaleAndShift(x: inputVal + 1, factor:, shift: 0);\n  a + b\n};",
-      "expectedOutput": "int:45",
+      "id": "pe-one-function-three-ways",
+      "title": "One function: folded, tabled, or live",
+      "description": "The same pure `brighten` function as a compile-time constant, a compiler-built lookup table, and a live call.",
+      "code": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nmain() = {\n  reading = 200;\n  .folded = KNOWN;\n  .fromTable = TABLE[reading] else #outOfBounds -> 0;\n  .direct = brighten(reading);\n  .agree = fromTable == direct;\n};",
+      "expectedOutput": "record:{folded=int:100,fromTable=int:156,direct=int:156,agree=bool:true}",
+      "expectedTypes": [
+        "main: () -> {| agree: bool, direct: int, folded: 100, fromTable: int |}"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "pe-target-specialization",
+      "title": "Specialize for the target",
+      "description": "Two equivalent implementations; the build target picks one while compiling, and the other disappears.",
+      "code": "//@control byte slider min=0 max=255 step=1 label=\"Byte value\"\n//@output result number label=\"Number of 1 bits\"\n// Two implementations of the same function: a branch-free bit trick...\npopcountSwar(x: int[0..=255]) -> int {\n  a = x - bitAnd(shr(x, 1), 85);\n  b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);\n  bitAnd(b + shr(b, 4), 15)\n}\n\n// ...and a plain, portable loop.\npopcountLoop(x: int[0..=255]) -> int = loop i {\n  initial acc = 0;\n  while i < 8;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\n// The target is known while compiling, so only ONE branch survives in each binary.\n// `@equivalent` asks Zed to check that both branches always give the same answer.\nbitCount(x: int[0..=255]) -> int = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n  popcountSwar(x)\n} else { popcountLoop(x) };\n\nmain() -> int = {\n  byte = 181;\n  bitCount(byte)\n};",
+      "expectedOutput": "int:5",
       "expectedTypes": [
         "main: () -> int"
       ]
@@ -45,12 +70,21 @@
   "experiments": [
     {
       "id": "interleaved-pe-change-input",
-      "title": "Switch to the 5x Boost factor",
-      "prompt": "Select `factor = 5` with `inputVal = 7` to compute `(7 * 5) + (8 * 5) = 75`.",
-      "hint": "Even with `+ (x * 0)` in the formula, the optimizer proves it equals `0` and eliminates it cleanly.",
+      "title": "Read the brightest value",
+      "prompt": "Set `reading` to 255. Do the lookup table and the direct call still agree?",
+      "hint": "255 × 255 div 255 = 255, and the table entry is exactly the same number — computed long before the program ran.",
       "mode": "executable",
-      "tryCode": "//@control inputVal slider min=1 max=20 step=1 label=\"Input sample\"\n//@control factor radio options=\"1:Identity (1x)|3:Triple (3x)|5:5x Boost\" label=\"Compile-time factor\"\n//@output result number label=\"Specialized output\"\nscaleAndShift(x: int, factor: int, shift: int) -> int =\n  (x * factor + shift) + (x * 0);\n\nmain() -> int = {\n  inputVal = 7;\n  factor = 5;\n  a = scaleAndShift(x: inputVal, factor:, shift: 0);\n  b = scaleAndShift(x: inputVal + 1, factor:, shift: 0);\n  a + b\n};",
-      "expectedOutput": "int:75"
+      "tryCode": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nmain() = {\n  reading = 255;\n  .folded = KNOWN;\n  .fromTable = TABLE[reading] else #outOfBounds -> 0;\n  .direct = brighten(reading);\n  .agree = fromTable == direct;\n};",
+      "expectedOutput": "record:{folded=int:100,fromTable=int:255,direct=int:255,agree=bool:true}"
+    },
+    {
+      "id": "pe-try-out-of-domain",
+      "title": "Try brightening a value that cannot exist",
+      "prompt": "`brighten` accepts `int[0..=255]`. Calling it with 300 is evaluated early — and rejected before the program ever runs.",
+      "hint": "The same range check that would guard a runtime input is simply run at compile time when the input is known.",
+      "mode": "expected_error",
+      "tryCode": "brighten(x: int[0..=255]) -> int = (x * x) div 255;\n\nmain() -> int = brighten(300);",
+      "expectedErrorCode": "E_TYPE_MISMATCH"
     }
   ]
 }

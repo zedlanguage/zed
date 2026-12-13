@@ -54,7 +54,7 @@
       "tierId": "showcase",
       "bfsLevel": 0,
       "anchor": "#showcase-ad-proofs-ffi",
-      "title": "Automatic Calculus, Staging & C Interop",
+      "title": "Built-In Calculus That Understands Units",
       "path": "pages/showcase-ad-proofs-ffi.json",
       "visualizerKind": null
     },
@@ -81,7 +81,7 @@
       "tierId": "essentials",
       "bfsLevel": 1,
       "anchor": "#numbers-strings",
-      "title": "Exact Integers, Floats & UTF-8 Strings",
+      "title": "Exact Integers, Fractions, Floats & Text",
       "path": "pages/numbers-strings.json",
       "visualizerKind": null
     },
@@ -117,7 +117,7 @@
       "tierId": "collections",
       "bfsLevel": 2,
       "anchor": "#morphisms-maps",
-      "title": "Lists, Sets & Maps as Unified Collections",
+      "title": "Lists & Maps with Readable Pipelines",
       "path": "pages/morphisms-maps.json",
       "visualizerKind": null
     },
@@ -126,7 +126,7 @@
       "tierId": "collections",
       "bfsLevel": 2,
       "anchor": "#remapping-grouping",
-      "title": "Grouping, Bucketing & Aggregation",
+      "title": "Grouping, Bucketing & Totals",
       "path": "pages/remapping-grouping.json",
       "visualizerKind": null
     },
@@ -144,7 +144,7 @@
       "tierId": "collections",
       "bfsLevel": 2,
       "anchor": "#indexed-families",
-      "title": "Dynamic Programming & Wavefront Grids",
+      "title": "Tables from One Equation (Dynamic Programming)",
       "path": "pages/indexed-families.json",
       "visualizerKind": "wavefront"
     },
@@ -153,7 +153,7 @@
       "tierId": "domains",
       "bfsLevel": 3,
       "anchor": "#ddg-parallelism",
-      "title": "Auto-Parallel Expressions & Deterministic Sums",
+      "title": "Automatic Parallelism & Deterministic Totals",
       "path": "pages/ddg-parallelism.json",
       "visualizerKind": "dag"
     },
@@ -189,7 +189,7 @@
       "tierId": "systems",
       "bfsLevel": 4,
       "anchor": "#perceus-persistent",
-      "title": "Perceus Reuse & Persistent Snapshots",
+      "title": "Memory Reuse Without a Garbage Collector",
       "path": "pages/perceus-persistent.json",
       "visualizerKind": "persistent_tree"
     },
@@ -198,7 +198,7 @@
       "tierId": "systems",
       "bfsLevel": 4,
       "anchor": "#contracts-erased",
-      "title": "Zero-Cost Contracts & `@erased` Ghost Fields",
+      "title": "Contracts That Are Proved, Then Erased",
       "path": "pages/contracts-erased.json",
       "visualizerKind": null
     },
@@ -209,14 +209,14 @@
       "anchor": "#c-ffi-dlpack",
       "title": "Clean C Interop, Headers & Overflow Safety",
       "path": "pages/c-ffi-dlpack.json",
-      "visualizerKind": "dbsp"
+      "visualizerKind": "type_lattice"
     },
     {
       "id": "type-lattice-domains",
       "tierId": "internals",
       "bfsLevel": 5,
       "anchor": "#type-lattice-domains",
-      "title": "Flow-Sensitive Narrowing & Range Types",
+      "title": "Smart Narrowing & Range Types",
       "path": "pages/type-lattice-domains.json",
       "visualizerKind": "type_lattice"
     },
@@ -225,7 +225,7 @@
       "tierId": "internals",
       "bfsLevel": 5,
       "anchor": "#interleaved-pe",
-      "title": "Compile-Time Partial Evaluation (`mix`)",
+      "title": "Universal Partial Evaluation",
       "path": "pages/interleaved-pe.json",
       "visualizerKind": null
     },
@@ -234,7 +234,7 @@
       "tierId": "internals",
       "bfsLevel": 5,
       "anchor": "#egraph-certs-zir",
-      "title": "Certified Optimizations & Machine-Checked Safety",
+      "title": "Optimizations You Can Check",
       "path": "pages/egraph-certs-zir.json",
       "visualizerKind": null
     }

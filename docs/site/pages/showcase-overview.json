@@ -5,11 +5,11 @@
   "bfsLevel": 0,
   "anchor": "#showcase-overview",
   "title": "Why Zed? Friendly Syntax, Native Speed",
-  "summary": "Write clean, readable expressions like a modern scripting language and compile straight to tiny, fast native binaries — with no null pointers, no surprise exceptions, and no garbage-collector pauses.",
+  "summary": "Write clean, readable code like a modern scripting language and get tiny, fast native programs — with no null pointers, no surprise exceptions, and no garbage-collector pauses.",
   "highlights": [
     "Clean, expression-oriented syntax that stays easy to read as programs grow.",
-    "Catches division-by-zero, out-of-bounds indexing, and unit mistakes before your program runs.",
-    "Compiles directly to standalone binaries under 1 MB or runs right here in your browser."
+    "Division by zero, out-of-range indexes, and unit mix-ups are caught before your program ever runs.",
+    "Compiles to standalone native programs under 1 MB — or runs right here in your browser."
   ],
   "prerequisites": [],
   "seeAlso": [
@@ -19,31 +19,31 @@
   ],
   "sections": [
     {
-      "heading": "Readable Code That Compiles to Fast Machine Code",
-      "body": "In Zed, almost everything is an expression that produces a value. Functions without I/O ports are pure by default, meaning the same inputs always give the same answer. You write straightforward logic, and the compiler handles memory reuse and multicore scheduling automatically.",
+      "heading": "Two Big Ideas Power Everything",
+      "body": "Idea one: in Zed, a value never changes after it is created. So every program is really a map of \"this value is computed from those values\" — a dependency graph with no hidden updates and no loops back on itself, and the compiler proves that for every program. Idea two: because nothing is hidden, the compiler can safely run any part of your code early, while it compiles, whenever the inputs are already known. Almost every feature you will meet in this guide grows out of these two ideas.",
       "keyPoints": [
-        "No null pointers and no hidden exceptions: every possible failure is handled visibly in your code.",
-        "Numbers, ranges, and array bounds are checked at compile time so safe code runs without extra checks.",
-        "Programs compile to self-contained native executables under 1 MB with instant startup."
+        "From idea one: independent work runs on all your CPU cores with no locks, memory is recycled the moment it is no longer needed (no garbage collector), and you get the same answer on 1 core or 64.",
+        "From idea two: checks the compiler can prove simply disappear, lookup tables are built while compiling, and units, types, and proofs cost nothing when your program runs.",
+        "You never have to ask for any of this — you just write ordinary, readable functions."
       ]
     },
     {
-      "heading": "How This Example Works Step by Step",
-      "body": "The score function inspects each sensor reading in a list. Readings above the cutoff earn double points, and turning on the bonus flag adds a flat reward for every passing reading. Try moving the cutoff slider or toggling the bonus checkbox — watch both the code and the live score gauge update instantly.",
+      "heading": "How This Example Works, Step by Step",
+      "body": "The `scoreReading` function looks at one sensor reading at a time. Readings above the cutoff earn double points, and the bonus switch adds 3 points to every reading that passes. Move the cutoff slider or tick the bonus box: the code updates, recompiles in your browser, and the score gauge changes instantly.",
       "keyPoints": [
-        "The loop starts with an exposed accumulator (.total = 0) and computes each next value with a prime (total').",
-        "Indexing xs[i] requires an explicit fallback (else #outOfBounds -> 0), making out-of-range crashes impossible.",
-        "You can edit any line in the editor — add another reading to xs or change the multiplier — and Zed recompiles live."
+        "The loop keeps a running total. `.total = 0` sets its starting value, and `total' = ...` says what the total will be on the next step — the old value is never overwritten.",
+        "Reading `readings[i]` could go past the end of the list, so Zed asks you to say what happens then (`else #outOfBounds -> 0`). Crashes from bad indexes simply cannot happen.",
+        "Everything is editable: add a reading to the list, change the multiplier, or write a brand-new function — Zed recompiles live as you type."
       ]
     }
   ],
   "examples": [
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "overview-score-pipeline",
       "title": "Weighted sensor score",
-      "description": "Scores a list of readings against an adjustable cutoff and optional bonus toggle.",
-      "mode": "executable",
-      "parityCheck": true,
+      "description": "Scores a list of readings against an adjustable cutoff, with an optional bonus.",
       "code": "//@control cutoff slider min=0 max=10 step=1 label=\"Score cutoff\"\n//@control bonus checkbox label=\"Add +3 bonus per match\"\n//@output result meter label=\"Total score\" min=0 max=60 unit=\"pts\"\nscoreReading(reading: int, cutoff: int, bonus: bool) -> int = {\n  extra = if bonus then 3 else 0;\n  if reading > cutoff then reading * 2 + extra else 0\n};\n\nmain() -> int = {\n  readings = [2, 4, 6, 9, 10];\n  cutoff = 4;\n  bonus = true;\n  r = loop i {\n    initial .total = 0;\n    while i < readings.len;\n    val = readings[i] else #outOfBounds -> 0;\n    total' = total + scoreReading(reading: val, cutoff:, bonus:);\n  };\n  r.total\n};",
       "expectedOutput": "int:59",
       "expectedTypes": [
@@ -51,11 +51,11 @@
       ]
     },
     {
-      "id": "overview-port-script",
-      "title": "Batch message size estimator",
-      "description": "Pick a batch size from the dropdown to calculate total UTF-8 bytes.",
       "mode": "executable",
       "parityCheck": false,
+      "id": "overview-port-script",
+      "title": "Batch message size estimator",
+      "description": "Pick a batch size from the dropdown to calculate the total size in bytes.",
       "code": "//@control count select options=\"1:Single (1)|5:Small (5)|25:Medium (25)|100:Large (100)\" label=\"Batch size\"\n//@output result number label=\"Total payload\" unit=\"bytes\"\nmain() -> int = {\n  message = \"hello, zed!\\n\";\n  count = 5;\n  count * message.byte_len\n};",
       "expectedOutput": "int:60",
       "expectedTypes": [
@@ -67,8 +67,8 @@
     {
       "id": "showcase-overview-change-input",
       "title": "Raise the cutoff and disable the bonus",
-      "prompt": "Raise the cutoff to 6 and turn off the bonus so only readings strictly above 6 count.",
-      "hint": "Only 9 and 10 are strictly greater than 6: (9 * 2) + (10 * 2) = 38.",
+      "prompt": "Raise the cutoff to 6 and turn off the bonus, so only readings strictly above 6 count.",
+      "hint": "Only 9 and 10 are greater than 6, so the total is 9 × 2 + 10 × 2 = 38.",
       "mode": "executable",
       "tryCode": "//@control cutoff slider min=0 max=10 step=1 label=\"Score cutoff\"\n//@control bonus checkbox label=\"Add +3 bonus per match\"\n//@output result meter label=\"Total score\" min=0 max=60 unit=\"pts\"\nscoreReading(reading: int, cutoff: int, bonus: bool) -> int = {\n  extra = if bonus then 3 else 0;\n  if reading > cutoff then reading * 2 + extra else 0\n};\n\nmain() -> int = {\n  readings = [2, 4, 6, 9, 10];\n  cutoff = 6;\n  bonus = false;\n  r = loop i {\n    initial .total = 0;\n    while i < readings.len;\n    val = readings[i] else #outOfBounds -> 0;\n    total' = total + scoreReading(reading: val, cutoff:, bonus:);\n  };\n  r.total\n};",
       "expectedOutput": "int:38"

@@ -1,4 +1,4 @@
-// Deterministic work-counter scaling benchmark for the JS reactive playground scheduler (`P19` W5 / P1-6).
+// Deterministic work-counter scaling benchmark for the JS reactive playground scheduler.
 // Measures `MinHeap` Kahn & wave scheduler ops across N in {1024, 2048, 4096, 8192} plus an old
 // O(k^2) `sort + shift` negative control.
 

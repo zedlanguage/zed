@@ -4,12 +4,12 @@
   "tierId": "systems",
   "bfsLevel": 4,
   "anchor": "#perceus-persistent",
-  "title": "Perceus Reuse & Persistent Snapshots",
-  "summary": "Enjoy safe immutable snapshots without paying full-copy costs: shared collections copy only `O(log n)` path nodes, while unshared values reuse memory directly in place.",
+  "title": "Memory Reuse Without a Garbage Collector",
+  "summary": "Keep old versions of your data safely, without paying for full copies: Zed shares unchanged parts between versions, and reuses memory in place the moment the old version is no longer needed.",
   "highlights": [
-    "Keep an older snapshot alive while building a modified version — zero accidental aliasing bugs.",
-    "When nobody else holds a reference (`rc == 1`), Perceus reuses the old allocation in place automatically.",
-    "Explore the persistent tree visualizer below to see structural sharing in action."
+    "Keep an old snapshot while building a new version — no accidental sharing bugs, ever.",
+    "When nothing else refers to a value, Zed updates it in place automatically (this memory manager is called Perceus).",
+    "Memory is freed the instant its last use finishes: no garbage collector and no pauses."
   ],
   "prerequisites": [
     "morphisms-maps",
@@ -21,21 +21,22 @@
   ],
   "sections": [
     {
-      "heading": "Best of Both Worlds: Value Safety Plus In-Place Speed",
-      "body": "Taking a snapshot of a list in Zed is `O(1)` because values are immutable. When you append an item to create `next`, `base` stays completely intact — so you can compare before and after safely. And whenever `base` is no longer needed afterward, the compiler automatically reuses its buffer in place!",
+      "heading": "Best of Both Worlds: Safe Values, In-Place Speed",
+      "body": "Taking a snapshot in Zed is free, because values never change. When you append an item to make `next`, `base` stays exactly as it was, so you can compare before and after. Behind the scenes Zed counts how many places still use each value. If `base` is never used again, its memory is reused for `next` directly — the speed of mutation with the safety of immutability.",
       "keyPoints": [
-        "Slide `newItem` below to append a different number to `next` while `base` remains untouched.",
-        "Toggle `keepSnapshot` to compare summing both versions vs. summing just the updated list."
+        "Slide `newItem` to append a different number to `next` while `base` stays untouched.",
+        "Untick `keepSnapshot`: now `base` is not needed after `next` is built, so its storage can be reused in place.",
+        "The tree visualizer below shows how a new version copies only one path and shares everything else."
       ]
     }
   ],
   "examples": [
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "perceus-persistent-snapshot",
       "title": "Immutable snapshot vs. updated collection",
       "description": "Appends a new value to produce `next` while keeping the original `base` snapshot completely intact.",
-      "mode": "executable",
-      "parityCheck": false,
       "code": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 15;\n  keepSnapshot = true;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
       "expectedOutput": "int:135",
       "expectedTypes": [
@@ -48,7 +49,7 @@
       "id": "perceus-persistent-change-input",
       "title": "Compare snapshot-retained vs. updated-only totals",
       "prompt": "Set `newItem` to 40 and `keepSnapshot` to `false` so only `next` (`10 + 20 + 30 + 40 = 100`) is summed.",
-      "hint": "When `base` is dead after creating `next`, Perceus can reuse its storage without copying.",
+      "hint": "When `base` is no longer used after `next` is built, Zed reuses its storage in place instead of copying it.",
       "mode": "executable",
       "tryCode": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 40;\n  keepSnapshot = false;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
       "expectedOutput": "int:100"
@@ -56,24 +57,24 @@
   ],
   "visualizer": {
     "kind": "persistent_tree",
-    "title": "Persistent WB(3,2) PAM Structural-Sharing Visualizer",
+    "title": "Shared Structure Between Versions",
     "defaultConfig": {
       "insertKey": 14
     },
     "presets": [
       {
-        "label": "Insert 14 (Right Path)",
+        "label": "Insert 14 (right path)",
         "payload": {
           "insertKey": 14
         }
       },
       {
-        "label": "Insert 3 (Left Path)",
+        "label": "Insert 3 (left path)",
         "payload": {
           "insertKey": 3
         }
       }
     ],
-    "guidance": "Blue nodes mark the `O(log n)` copied spine; dashed teal links show `O(1)` shared subtrees."
+    "guidance": "Blue nodes are the few nodes copied for the new version; dashed links point to subtrees shared with the old one."
   }
 }

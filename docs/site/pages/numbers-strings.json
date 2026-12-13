@@ -4,12 +4,12 @@
   "tierId": "essentials",
   "bfsLevel": 1,
   "anchor": "#numbers-strings",
-  "title": "Exact Integers, Floats & UTF-8 Strings",
-  "summary": "Zed distinguishes exact integers (`int` with Euclidean `div` and `mod`), exact fractions (`rat`), IEEE floating-point numbers (`f64`), and UTF-8 strings — with no surprising automatic conversions.",
+  "title": "Exact Integers, Fractions, Floats & Text",
+  "summary": "Zed separates exact whole numbers (`int`), exact fractions (`rat`), IEEE floating-point numbers (`f64`), and UTF-8 text — with no surprising automatic conversions between them.",
   "highlights": [
-    "Exact `int` arithmetic never silently wraps around or loses precision.",
-    "Euclidean `mod` always produces a non-negative remainder (`0 <= r < |b|`), making clock and index wrap-around bug-free.",
-    "Strings are immutable UTF-8 values supporting concatenation (`++`) and exact byte length (`.byte_len`)."
+    "`int` arithmetic never silently wraps around or loses precision.",
+    "Euclidean `mod` always gives a non-negative remainder, so clock and ring-buffer math just works.",
+    "Exact `rat` fractions make `1/10 + 2/10 == 3/10` true — unlike floating point."
   ],
   "prerequisites": [
     "bindings-blocks"
@@ -21,25 +21,49 @@
   "sections": [
     {
       "heading": "Clean Math Without Negative-Remainder Surprises",
-      "body": "In many languages, `-7 % 4` gives `-3`, forcing you to write awkward `((x % n) + n) % n` workarounds for wrap-around math like clocks or circular buffers. Zed's `div` and `mod` follow Euclidean division: `a == b * (a div b) + (a mod b)` with `0 <= (a mod b) < |b|` always.",
+      "body": "In many languages `-7 % 4` gives `-3`, so you end up writing `((x % n) + n) % n` for anything that wraps around. Zed's `div` and `mod` use Euclidean division: the remainder is always between 0 and the divisor. Drag the hour shift into negative numbers (like -5 hours from 2:00) and watch the clock wrap cleanly to 21:00.",
       "keyPoints": [
-        "Drag the offset slider into negative numbers (like `-3` hours) and watch the 24-hour clock wrap cleanly to `21`!",
-        "Integer division (`div`) and modulo (`mod`) explicitly surface `#divByZero` unless the divisor is known non-zero.",
-        "Strings concatenate cleanly with `++` and never silently coerce numbers."
+        "`div` and `mod` report `#divByZero` unless the divisor is known to be non-zero.",
+        "The second tab shows the famous `0.1 + 0.2` floating-point surprise next to exact fractions that get it right.",
+        "The third tab shows text: `.byte_len` counts UTF-8 bytes while `.count` counts characters — they differ as soon as you write \"Zoë\"."
       ]
     }
   ],
   "examples": [
     {
-      "id": "numbers-euclidean-div-mod",
-      "title": "24-hour clock wrap-around with Euclidean `mod`",
-      "description": "Adds a positive or negative hour shift to a starting hour using Euclidean modulo so the result is always 0..23.",
       "mode": "executable",
       "parityCheck": false,
+      "id": "numbers-euclidean-div-mod",
+      "title": "24-hour clock with Euclidean mod",
+      "description": "Adds a positive or negative hour shift; Euclidean `mod` keeps the result in 0..23.",
       "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  ((hour + delta) mod 24) else #divByZero -> 0;\n\nmain() -> int = {\n  startHour = 2;\n  shiftHours = -5;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
       "expectedOutput": "int:21",
       "expectedTypes": [
         "main: () -> int"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "numbers-exact-vs-float",
+      "title": "Floats vs. exact fractions",
+      "description": "IEEE floats round 0.1 + 0.2 to 0.30000000000000004; exact `rat` fractions do not.",
+      "code": "//@output floatSum number label=\"0.1 + 0.2 with floats (f64)\"\n//@output floatsEqual badge label=\"Floats: 0.1 + 0.2 == 0.3?\"\n//@output exactEqual badge label=\"Exact fractions (rat): 1/10 + 2/10 == 3/10?\"\nmain() = {\n  // f64 follows the IEEE 754 standard, exactly like C, Rust, or JavaScript...\n  .floatSum = 0.1 + 0.2;\n  .floatsEqual = 0.1 + 0.2 == 0.3;\n  // ...while `rat` values (written with an `r` suffix) are exact fractions.\n  .exactEqual = 1r / 10r + 2r / 10r == 3r / 10r;\n};",
+      "expectedOutput": "record:{floatSum=f64:0x3fd3333333333334,floatsEqual=bool:false,exactEqual=bool:true}",
+      "expectedTypes": [
+        "main: () -> {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004], floatsEqual: bool |}"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "numbers-utf8-text",
+      "title": "UTF-8 text: bytes vs. characters",
+      "description": "Strings are immutable UTF-8; `++` joins them, `.byte_len` and `.count` measure them.",
+      "code": "//@control name select options='\"Zed\":Zed|\"Zoë\":Zoë|\"José\":José' label=\"Name\"\n//@output text text label=\"Greeting\"\n//@output bytes number label=\"UTF-8 bytes (.byte_len)\"\n//@output chars number label=\"Characters (.count)\"\n//@output shout text label=\"Upper case (.upper)\"\nmain() = {\n  name = \"Zoë\";\n  greeting = \"Hello, \" ++ name ++ \"!\";\n  .text = greeting;\n  .bytes = greeting.byte_len;\n  .chars = greeting.count;\n  .shout = greeting.upper;\n};",
+      "expectedOutput": "record:{text=str:\"Hello, Zoë!\",bytes=int:12,chars=int:11,shout=str:\"HELLO, ZOË!\"}",
+      "expectedTypes": [
+        "main: () -> {| bytes: int[0..], chars: int[0..], shout: Utf8String, text: Utf8String |}"
       ]
     }
   ],
@@ -47,8 +71,8 @@
     {
       "id": "numbers-strings-change-input",
       "title": "Roll forward past midnight",
-      "prompt": "Set `startHour` to 22 and `shiftHours` to 7 to cross midnight into `5:00`.",
-      "hint": "Euclidean `(22 + 7) mod 24 = 29 mod 24 = 5`.",
+      "prompt": "Set `startHour` to 22 and `shiftHours` to 7 to cross midnight.",
+      "hint": "(22 + 7) mod 24 = 29 mod 24 = 5, so the clock shows 5:00.",
       "mode": "executable",
       "tryCode": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  ((hour + delta) mod 24) else #divByZero -> 0;\n\nmain() -> int = {\n  startHour = 22;\n  shiftHours = 7;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
       "expectedOutput": "int:5"

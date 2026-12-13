@@ -4,12 +4,12 @@
   "tierId": "systems",
   "bfsLevel": 4,
   "anchor": "#contracts-erased",
-  "title": "Zero-Cost Contracts & `@erased` Ghost Fields",
-  "summary": "Attach proof witnesses and algebraic contracts directly to structs and functions. Fields marked `@erased` help the compiler verify invariants and occupy zero bytes at runtime.",
+  "title": "Contracts That Are Proved, Then Erased",
+  "summary": "State facts about your functions with `@ensure`, and the compiler must prove them for every possible call. Proved contracts — and `@erased` specification-only declarations — cost nothing at runtime.",
   "highlights": [
-    "`@erased` fields are checked at compile time and stripped away completely before code generation.",
-    "You cannot accidentally branch on or print an `@erased` value — Zed guarantees ghost data stays ghost.",
-    "Algebraic laws (`@law`) document and verify properties like commutativity or associativity."
+    "`@ensure(...)` is checked by the compiler for every possible input, not just the ones your tests try.",
+    "A contract that cannot be proved stops the build, with a clear explanation.",
+    "`@erased` declarations exist only for specifications and proofs, and take zero bytes in the binary."
   ],
   "prerequisites": [
     "showcase-units-security",
@@ -21,23 +21,24 @@
   ],
   "sections": [
     {
-      "heading": "Proof Metadata With Zero Runtime Footprint",
-      "body": "Sometimes you want to attach extra proof context to a packet or data structure — like an audit checksum witness or origin proof — without bloating the in-memory layout. Marking a field `@erased` lets the type checker track it statically while guaranteeing it takes 0 bytes in your compiled binary.",
+      "heading": "Promises the Compiler Holds You To",
+      "body": "Comments like \"lo is always at most hi\" go stale. In Zed you write `@ensure(lo <= hi)` instead, and the compiler proves it. Here the proof is easy — `lo` can be at most 50 and `hi` at least 50 — so the contract is discharged while compiling and no runtime check is emitted. Try the error example below: `lo < hi` is false when both are 50, so the compiler refuses.",
       "keyPoints": [
-        "Notice `Packet` below carries an `@erased audit: int` witness alongside its real `tag` and `payload` fields.",
-        "Adjust `tag` and `payload` below: only the runtime fields contribute to the final result."
+        "Move the sliders: `clampTo` always keeps the value between the two bounds.",
+        "Change the contract to `@ensure(lo < hi)` and watch the build stop with `E_OBLIGATION_UNPROVED`.",
+        "`AuditTrail` is marked `@erased`: it can be used in specifications, but reading it in running code is an error."
       ]
     }
   ],
   "examples": [
     {
-      "id": "contracts-erased-packet",
-      "title": "Packet with an `@erased` zero-byte audit witness",
-      "description": "Constructs a struct carrying a compile-time-only `@erased` field alongside live runtime fields.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "//@control tag select options=\"1:Header (1)|2:Data (2)|3:Heartbeat (3)\" label=\"Packet tag\"\n//@control payload slider min=10 max=100 step=10 label=\"Payload size\"\n//@output result number label=\"Runtime checksum\"\n@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, payload: int }\n\nmain() -> int = {\n  tag = 2;\n  payload = 40;\n  pkt = Packet(tag:, payload:);\n  // GhostAudit exists for compile-time verification only (0 runtime bytes).\n  pkt.tag * 100 + pkt.payload\n};",
-      "expectedOutput": "int:240",
+      "id": "contracts-proved-clamp",
+      "title": "A proved contract on a clamp function",
+      "description": "The compiler proves `lo <= hi` for every call, then removes the check entirely.",
+      "code": "//@control x slider min=-50 max=150 step=10 label=\"Input value\"\n//@control lo slider min=0 max=50 step=5 label=\"Lower bound\"\n//@control hi slider min=50 max=100 step=5 label=\"Upper bound\"\n//@output result number label=\"Clamped value\"\n// `@ensure` states a fact the compiler must PROVE for every possible call.\n// Here it follows from the parameter ranges (lo is at most 50, hi at least 50),\n// so the check is discharged while compiling and costs nothing at runtime.\n@ensure(lo <= hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\n// `@erased` declarations are for specifications only: 0 bytes in the binary.\n@erased\nstruct AuditTrail { checks: int = 0 }\n\nmain() -> int = {\n  x = 140;\n  lo = 10;\n  hi = 90;\n  clampTo(x:, lo:, hi:)\n};",
+      "expectedOutput": "int:90",
       "expectedTypes": [
         "main: () -> int"
       ]
@@ -46,12 +47,30 @@
   "experiments": [
     {
       "id": "contracts-erased-change-input",
-      "title": "Switch to a Heartbeat packet",
-      "prompt": "Select `tag = 3` (Heartbeat) and `payload = 80` to compute `3 * 100 + 80 = 380`.",
-      "hint": "Try reading `pkt.audit` in the editor — Zed rejects runtime reads of `@erased` fields!",
+      "title": "Clamp a negative value",
+      "prompt": "Set `x` to -30 and `lo` to 25. What does `clampTo` return?",
+      "hint": "-30 is below the lower bound, so the result is 25.",
       "mode": "executable",
-      "tryCode": "//@control tag select options=\"1:Header (1)|2:Data (2)|3:Heartbeat (3)\" label=\"Packet tag\"\n//@control payload slider min=10 max=100 step=10 label=\"Payload size\"\n//@output result number label=\"Runtime checksum\"\n@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, payload: int }\n\nmain() -> int = {\n  tag = 3;\n  payload = 80;\n  pkt = Packet(tag:, payload:);\n  pkt.tag * 100 + pkt.payload\n};",
-      "expectedOutput": "int:380"
+      "tryCode": "//@control x slider min=-50 max=150 step=10 label=\"Input value\"\n//@control lo slider min=0 max=50 step=5 label=\"Lower bound\"\n//@control hi slider min=50 max=100 step=5 label=\"Upper bound\"\n//@output result number label=\"Clamped value\"\n// `@ensure` states a fact the compiler must PROVE for every possible call.\n// Here it follows from the parameter ranges (lo is at most 50, hi at least 50),\n// so the check is discharged while compiling and costs nothing at runtime.\n@ensure(lo <= hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\n// `@erased` declarations are for specifications only: 0 bytes in the binary.\n@erased\nstruct AuditTrail { checks: int = 0 }\n\nmain() -> int = {\n  x = -30;\n  lo = 25;\n  hi = 90;\n  clampTo(x:, lo:, hi:)\n};",
+      "expectedOutput": "int:25"
+    },
+    {
+      "id": "contracts-try-unprovable",
+      "title": "Try a contract that is not always true",
+      "prompt": "`lo < hi` fails when both are 50, so the compiler cannot prove it and stops the build.",
+      "hint": "Either relax the contract to `lo <= hi`, or narrow the ranges so they cannot meet (for example `hi: int[51..=100]`).",
+      "mode": "expected_error",
+      "tryCode": "@ensure(lo < hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nmain() -> int = clampTo(140, 10, 90);",
+      "expectedErrorCode": "E_OBLIGATION_UNPROVED"
+    },
+    {
+      "id": "contracts-try-erased-read",
+      "title": "Try using a specification-only helper at runtime",
+      "prompt": "`@erased` declarations compile to zero bytes, so running code cannot call them.",
+      "hint": "Use erased helpers inside contracts and proofs; use ordinary functions in running code.",
+      "mode": "expected_error",
+      "tryCode": "@erased\nordered(lo: int, hi: int) -> bool = lo <= hi;\n\nmain() -> bool = ordered(1, 2);",
+      "expectedErrorCode": "E_ERASED_RUNTIME_READ"
     }
   ]
 }

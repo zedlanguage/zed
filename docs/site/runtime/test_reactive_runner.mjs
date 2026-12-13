@@ -1,5 +1,5 @@
 // Automated Node 22 verification suite for `docs/site/runtime/reactive_runner.js`
-// (`R9-01c/docs-live-runner`, zero external dependencies).
+// (zero external dependencies).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { PROFILES, createReactiveRunner } from './reactive_runner.js';
@@ -167,7 +167,7 @@ unguarded_div + guarded_div
   assert.equal(f1.formatted, f2.formatted, 'canonical formatter must be idempotent');
 
   // 8. Round-2 regressions (`#2259`):
-  // 8a. P0-1 Repro 1: object patch followed by string edit back to initial source must NOT hit stale canonicalHash!
+  // 8a. object patch followed by string edit back to initial source must NOT hit stale canonicalHash!
   const src42 = '@reactive slider = 42;\nout = slider + 10;\nout';
   const r1Init = runner.eval(src42, { sessionId: 'r2_repro1', profile: '#playground' });
   assert.equal(r1Init.output, 'int:52');
@@ -175,30 +175,30 @@ unguarded_div + guarded_div
   assert.equal(r1Obj.output, 'int:83');
   const r1Back = runner.waveEdit('r2_repro1', src42, '#playground');
   assert.equal(r1Back.ok, true);
-  assert.equal(r1Back.output, 'int:52', 'P0-1 Repro 1: must not return stale 83 after object patch');
+  assert.equal(r1Back.output, 'int:52', 'must not return stale 83 after object patch');
   runner.resetSession('r2_repro1');
 
-  // 8b. P0-1 Repro 2: object patch on `a` followed by string patch changing `b` while reverting `a`!
+  // 8b. object patch on `a` followed by string patch changing `b` while reverting `a`!
   const srcAB0 = '@reactive a = 10;\n@reactive b = 20;\ns = a + b;\ns';
   const srcAB1 = '@reactive a = 10;\n@reactive b = 21;\ns = a + b;\ns';
   assert.equal(runner.eval(srcAB0, { sessionId: 'r2_repro2' }).output, 'int:30');
   assert.equal(runner.waveEdit('r2_repro2', { a: 99 }, '#playground').output, 'int:119');
   const r2Res = runner.waveEdit('r2_repro2', srcAB1, '#playground');
   assert.equal(r2Res.ok, true);
-  assert.equal(r2Res.output, 'int:31', 'P0-1 Repro 2: must revert `a` to 10 -> 31, not stale 120');
+  assert.equal(r2Res.output, 'int:31', 'must revert `a` to 10 -> 31, not stale 120');
   runner.resetSession('r2_repro2');
 
-  // 8c. P0-1 Repro 3: removing/changing physical units across waveEdit must clear/update stagedUnits & break cutoff!
+  // 8c. removing/changing physical units across waveEdit must clear/update stagedUnits & break cutoff!
   const srcUnit0 = '@reactive d = 10 m;\n@reactive t = 2 s;\n@cost(180) v = d / t;\nv';
   const srcUnit1 = '@reactive d = 10;\n@reactive t = 2;\n@cost(180) v = d / t;\nv';
   assert.equal(runner.eval(srcUnit0, { sessionId: 'r2_repro3' }).output, '5 m/s');
   const r3Res = runner.waveEdit('r2_repro3', srcUnit1, '#playground');
   assert.equal(r3Res.ok, true);
-  assert.equal(r3Res.output, 'int:5', 'P0-1 Repro 3: must clear stale unit m/s -> int:5');
+  assert.equal(r3Res.output, 'int:5', 'must clear stale unit m/s -> int:5');
   assert.equal(r3Res.unit, null);
   runner.resetSession('r2_repro3');
 
-  // 8d. P0-2: Load ALL 26 topics & 26 experiments from `docs/site/toc.json` and verify 0 spurious Error: regressions!
+  // 8d. Load ALL 26 topics & 26 experiments from `docs/site/toc.json` and verify 0 spurious Error: regressions!
   const tocUrl = new URL('../toc.json', import.meta.url);
   const toc = JSON.parse(fs.readFileSync(tocUrl, 'utf8'));
   let topicCount = 0;
@@ -207,25 +207,25 @@ unguarded_div + guarded_div
     for (const topic of tier.topics) {
       topicCount += 1;
       const exUi = await runner.evaluateTopic(topic, topic.example.code);
-      assert.equal(exUi.ok, true, `P0-2 toc example failed for ${topic.id}: ${exUi.output}`);
+      assert.equal(exUi.ok, true, `toc example failed for ${topic.id}: ${exUi.output}`);
       assert.equal(exUi.mode, 'wasm', `expected wasm mode on ${topic.id}`);
-      assert.equal(exUi.output, topic.example.expectedOutput, `P0-2 output mismatch on ${topic.id}`);
+      assert.equal(exUi.output, topic.example.expectedOutput, `output mismatch on ${topic.id}`);
       if (topic.experiment) {
         expCount += 1;
         const expUi = await runner.evaluateTopic(topic, topic.experiment.tryCode);
-        assert.equal(expUi.ok, true, `P0-2 toc experiment failed for ${topic.id}: ${expUi.output}`);
-        assert.ok(!expUi.output.startsWith('Error:'), `P0-2 spurious Error on ${topic.id} experiment`);
+        assert.equal(expUi.ok, true, `toc experiment failed for ${topic.id}: ${expUi.output}`);
+        assert.ok(!expUi.output.startsWith('Error:'), `spurious Error on ${topic.id} experiment`);
       }
     }
   }
   assert.ok(topicCount >= 26 && expCount >= 26, `expected >= 26 toc topics & experiments, got ${topicCount}/${expCount}`);
 
-  // 8f. P1: Symmetric affine temperature algebra (`K + degC -> degC` and `degC - K -> degC`).
+  // 8f. Symmetric affine temperature algebra (`K + degC -> degC` and `degC - K -> degC`).
   const symAdd = runner.eval('dt = 5 K;\nt0 = 20 degC;\nt1 = dt + t0;\nt1');
-  assert.equal(symAdd.ok, true, `P1 K + degC failed: ${symAdd.error}`);
+  assert.equal(symAdd.ok, true, `K + degC failed: ${symAdd.error}`);
   assert.equal(symAdd.output, '25 degC');
   const symSub = runner.eval('t0 = 20 degC;\ndt = 5 K;\nt2 = t0 - dt;\nt2');
-  assert.equal(symSub.ok, true, `P1 degC - K failed: ${symSub.error}`);
+  assert.equal(symSub.ok, true, `degC - K failed: ${symSub.error}`);
   assert.equal(symSub.output, '15 degC');
 
   // 9. Optional cross-validation JSON bridge when invoked from Rust `r9_docs_live_runner.rs`.

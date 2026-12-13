@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "siteTitle": "Zed Language Documentation",
-  "subtitle": "Breadth-First Interactive Guide — From Rapid Productivity to Verified Native Code",
+  "subtitle": "An interactive guide — from your first line of Zed to verified, multicore native code",
   "bfsOrder": true,
   "runnerContract": {
     "globalHook": "window.ZedDocsRunner",
@@ -15,22 +15,22 @@
     {
       "id": "showcase",
       "anchor": "#showcase",
-      "title": "0. Showcase: Why Zed?",
+      "title": "1. Start Here: Why Zed?",
       "bfsLevel": 0,
-      "badge": "L0 Showcase",
+      "badge": "Tour",
       "expandedByDefault": true,
-      "summary": "A concise tour of the design ideas that set Zed apart: unified blocks as records, semantic set-theoretic types, physical units, failure-as-data, deterministic Perceus memory, automatic parallelism, automatic differentiation, proof-backed staging, and symmetric O(N) C FFI.",
+      "summary": "A guided tour of what makes Zed different: friendly syntax, values that can never be null or secretly change, failures you can see, physical units, constant-time security, automatic multicore parallelism, and calculus built right into the language.",
       "topics": [
         {
           "id": "showcase-overview",
           "anchor": "#showcase-overview",
           "title": "Why Zed? Friendly Syntax, Native Speed",
           "bfsLevel": 0,
-          "summary": "Write clean, readable expressions like a modern scripting language and compile straight to tiny, fast native binaries — with no null pointers, no surprise exceptions, and no garbage-collector pauses.",
+          "summary": "Write clean, readable code like a modern scripting language and get tiny, fast native programs — with no null pointers, no surprise exceptions, and no garbage-collector pauses.",
           "highlights": [
             "Clean, expression-oriented syntax that stays easy to read as programs grow.",
-            "Catches division-by-zero, out-of-bounds indexing, and unit mistakes before your program runs.",
-            "Compiles directly to standalone binaries under 1 MB or runs right here in your browser."
+            "Division by zero, out-of-range indexes, and unit mix-ups are caught before your program ever runs.",
+            "Compiles to standalone native programs under 1 MB — or runs right here in your browser."
           ],
           "example": {
             "code": "//@control cutoff slider min=0 max=10 step=1 label=\"Score cutoff\"\n//@control bonus checkbox label=\"Add +3 bonus per match\"\n//@output result meter label=\"Total score\" min=0 max=60 unit=\"pts\"\nscoreReading(reading: int, cutoff: int, bonus: bool) -> int = {\n  extra = if bonus then 3 else 0;\n  if reading > cutoff then reading * 2 + extra else 0\n};\n\nmain() -> int = {\n  readings = [2, 4, 6, 9, 10];\n  cutoff = 4;\n  bonus = true;\n  r = loop i {\n    initial .total = 0;\n    while i < readings.len;\n    val = readings[i] else #outOfBounds -> 0;\n    total' = total + scoreReading(reading: val, cutoff:, bonus:);\n  };\n  r.total\n};",
@@ -41,8 +41,8 @@
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Raise the cutoff to 6 and turn off the bonus so only readings strictly above 6 count.",
-            "hint": "Only 9 and 10 are strictly greater than 6: (9 * 2) + (10 * 2) = 38.",
+            "prompt": "Raise the cutoff to 6 and turn off the bonus, so only readings strictly above 6 count.",
+            "hint": "Only 9 and 10 are greater than 6, so the total is 9 × 2 + 10 × 2 = 38.",
             "tryCode": "//@control cutoff slider min=0 max=10 step=1 label=\"Score cutoff\"\n//@control bonus checkbox label=\"Add +3 bonus per match\"\n//@output result meter label=\"Total score\" min=0 max=60 unit=\"pts\"\nscoreReading(reading: int, cutoff: int, bonus: bool) -> int = {\n  extra = if bonus then 3 else 0;\n  if reading > cutoff then reading * 2 + extra else 0\n};\n\nmain() -> int = {\n  readings = [2, 4, 6, 9, 10];\n  cutoff = 6;\n  bonus = false;\n  r = loop i {\n    initial .total = 0;\n    while i < readings.len;\n    val = readings[i] else #outOfBounds -> 0;\n    total' = total + scoreReading(reading: val, cutoff:, bonus:);\n  };\n  r.total\n};",
             "mode": "executable",
             "expectedOutput": "int:38"
@@ -53,11 +53,11 @@
           "anchor": "#showcase-blocks-records",
           "title": "Block Results & Dot-Exposed Fields",
           "bfsLevel": 0,
-          "summary": "Variables inside a block stay private by default. Prefix a variable with a leading dot (like `.total = ...`) to expose it as a named field in the record returned by the block.",
+          "summary": "Names inside a block stay private by default. Put a dot in front of a name (like `.total = ...`) and it becomes a field of the record the block hands back — no classes or boilerplate needed.",
           "highlights": [
-            "Local helpers stay private automatically — no extra `let` or `private` boilerplate needed.",
-            "Prefixing a name with `.` builds a cleanly typed record with just the fields you choose to expose.",
-            "A block can either return a single final expression OR a set of dot-exposed fields — never an accidental mix."
+            "Helper values stay private automatically — no extra `let`, `var`, or `private` keywords.",
+            "A leading `.` turns a value into a named field of the result, so returning several values is effortless.",
+            "A block returns either one final value OR a set of dotted fields — never an accidental mix of both."
           ],
           "example": {
             "code": "//@control left slider min=0 max=20 step=1 label=\"First measurement\"\n//@control right slider min=0 max=20 step=1 label=\"Second measurement\"\n//@output result number label=\"Combined total + spread\"\nsummarize(a: int, b: int) {\n  sum = a + b;\n  diff = a - b;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\n\nmain() -> int = {\n  left = 10;\n  right = 4;\n  stats = summarize(a: left, b: right);\n  stats.total + stats.spread\n};",
@@ -80,11 +80,11 @@
           "anchor": "#showcase-types-failures",
           "title": "Exact Types & Failure-as-Data",
           "bfsLevel": 0,
-          "summary": "In Zed, types describe exact sets of values (like `int[1..=100]`), and operations that can fail return ordinary union values (like `int | #divByZero`) instead of throwing exceptions.",
+          "summary": "In Zed, a type is an exact set of values (like `int[0..=100]`), and operations that can fail return ordinary values (like `int | #divByZero`) instead of throwing exceptions.",
           "highlights": [
-            "Division never crashes at runtime: `a div b` returns `int | #divByZero` unless Zed already knows `b` cannot be zero.",
-            "Handle failures right where they happen with a concise `else #divByZero -> ...` clause.",
-            "Once you handle `#divByZero`, Zed narrows the result cleanly back to a plain `int`."
+            "Division never crashes: `a div b` returns `int | #divByZero` unless Zed can already see that `b` is never zero.",
+            "Handle a failure right where it happens with a short `else #divByZero -> ...` clause.",
+            "Ranges are real types: `int[0..=100]` means exactly the whole numbers 0 through 100, checked before your program runs."
           ],
           "example": {
             "code": "//@control numerator slider min=10 max=120 step=10 label=\"Numerator\"\n//@control divisor slider min=0 max=10 step=1 label=\"Divisor (try 0!)\"\n//@control fallback number min=0 max=999 step=1 label=\"Fallback on zero\"\n//@output result number label=\"Safe quotient\"\nsafeDivide(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = {\n  numerator = 80;\n  divisor = 4;\n  fallback = 0;\n  safeDivide(a: numerator, b: divisor, fallback:)\n};",
@@ -95,15 +95,33 @@
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Set divisor to 0 and fallback to 99 so the #divByZero branch runs and returns your safe default.",
-            "hint": "Because `#divByZero` is handled with `else`, the function still guarantees an `int` return value.",
+            "prompt": "Set the divisor to 0 and the fallback to 99, so the `#divByZero` case runs and returns your safe default.",
+            "hint": "Because `#divByZero` is handled with `else`, the function still always returns an `int`.",
             "tryCode": "//@control numerator slider min=10 max=120 step=10 label=\"Numerator\"\n//@control divisor slider min=0 max=10 step=1 label=\"Divisor (try 0!)\"\n//@control fallback number min=0 max=999 step=1 label=\"Fallback on zero\"\n//@output result number label=\"Safe quotient\"\nsafeDivide(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = {\n  numerator = 80;\n  divisor = 0;\n  fallback = 99;\n  safeDivide(a: numerator, b: divisor, fallback:)\n};",
             "mode": "executable",
             "expectedOutput": "int:99"
           },
           "visualizer": {
             "kind": "type_lattice",
-            "title": "Set-Theoretic Type & Domain Lattice"
+            "title": "Types as Sets of Values",
+            "defaultConfig": {
+              "focus": "narrow"
+            },
+            "presets": [
+              {
+                "label": "Handling a failure",
+                "payload": {
+                  "focus": "narrow"
+                }
+              },
+              {
+                "label": "u8 is a range of int",
+                "payload": {
+                  "focus": "domain"
+                }
+              }
+            ],
+            "guidance": "See how `else #divByZero -> ...` removes `#divByZero` from `int | #divByZero`, leaving a plain `int`."
           }
         },
         {
@@ -111,30 +129,60 @@
           "anchor": "#showcase-units-security",
           "title": "Physical Units & Constant-Time Security",
           "bfsLevel": 0,
-          "summary": "Tag values with physical units (like meters and seconds) or security rules (`@cryptosafe`) that Zed verifies at compile time and erases to zero runtime overhead.",
+          "summary": "Attach real physical units (meters, seconds, °C) or secrecy rules (`@cryptosafe`) to ordinary values. Zed checks them all before your program runs — and then erases them, so they cost nothing at runtime.",
           "highlights": [
-            "Physical dimensions prevent mixing meters with seconds or adding Celsius temperatures by mistake.",
-            "Security annotations like `@cryptosafe` check that secret-dependent logic avoids timing side channels.",
-            "All unit and security metadata disappears after type checking — your compiled code runs at full native speed."
+            "Divide meters by seconds and Zed knows the answer is a speed (`m s^-1`); add meters to seconds and it refuses.",
+            "Temperatures done right: a reading in °C plus a change in K is a new reading — but adding two readings is rejected.",
+            "`@cryptosafe` guarantees secret values never steer a branch or a memory lookup, closing timing side channels."
           ],
           "example": {
-            "code": "//@control usePrimary checkbox label=\"Select primary key share\"\n//@control primaryKey slider min=10 max=90 step=10 label=\"Primary share\"\n//@control backupKey slider min=10 max=90 step=10 label=\"Backup share\"\n//@output result badge label=\"Selected key share\"\n@cryptosafe\nselectShare(takePrimary: bool, primary: int, backup: int) -> int =\n  if takePrimary then primary else backup;\n\nmain() -> int = {\n  usePrimary = true;\n  primaryKey = 40;\n  backupKey = 90;\n  selectShare(takePrimary: usePrimary, primary: primaryKey, backup: backupKey)\n};",
-            "expectedOutput": "int:40",
+            "code": "//@control meters slider min=50 max=400 step=50 label=\"Sprint distance\" unit=\"m\"\n//@control seconds slider min=5 max=60 step=1 label=\"Finish time\" unit=\"s\"\n//@control celsius slider min=-10 max=40 step=1 label=\"Track temperature\" unit=\"°C\"\n//@output speed number label=\"Average speed\" unit=\"m/s\" digits=3\n//@output accel number label=\"Steady acceleration needed\" unit=\"m/s²\" digits=3\n//@output warmed number label=\"Track after the sun adds +6 K\" unit=\"°C\" digits=3\n//@output kelvin number label=\"Same temperature in kelvin\" unit=\"K\" digits=3\nmain() = {\n  meters = 100;\n  seconds = 10;\n  celsius = 18;\n  distance = f64(meters) with units(\"m\");\n  time = f64(seconds) with units(\"s\");\n  // m / s -> m s^-1, and 2 m / s^2 -> m s^-2: Zed derives every unit for you.\n  .speed = distance / time;\n  .accel = 2.0 * distance / (time * time);\n  // °C is a *reading* on a scale; +6 K is a *change*. Reading + change = reading.\n  track = f64(celsius) with units(\"degC\");\n  .warmed = track + (6.0 with units(\"K\"));\n  .kelvin = warmed.to(\"K\");\n};",
+            "expectedOutput": "record:{speed=f64:0x4024000000000000,accel=f64:0x4000000000000000,warmed=f64:0x4038000000000000,kelvin=f64:0x4072926666666666}",
             "expectedTypes": [
-              "main: () -> int"
+              "main: () -> {| accel: f64, kelvin: f64, speed: f64, warmed: f64 |}"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Uncheck `usePrimary` so `selectShare` picks the backup key share instead.",
-            "hint": "When `usePrimary` is false, `selectShare` returns `backupKey` (90).",
-            "tryCode": "//@control usePrimary checkbox label=\"Select primary key share\"\n//@control primaryKey slider min=10 max=90 step=10 label=\"Primary share\"\n//@control backupKey slider min=10 max=90 step=10 label=\"Backup share\"\n//@output result badge label=\"Selected key share\"\n@cryptosafe\nselectShare(takePrimary: bool, primary: int, backup: int) -> int =\n  if takePrimary then primary else backup;\n\nmain() -> int = {\n  usePrimary = false;\n  primaryKey = 40;\n  backupKey = 90;\n  selectShare(takePrimary: usePrimary, primary: primaryKey, backup: backupKey)\n};",
+            "prompt": "Set `meters` to 400, `seconds` to 50, and `celsius` to -5, then predict the speed and the warmed track temperature before you look.",
+            "hint": "400 m ÷ 50 s = 8 m/s, and -5 °C warmed by 6 K is 1 °C (274.15 K).",
+            "tryCode": "//@control meters slider min=50 max=400 step=50 label=\"Sprint distance\" unit=\"m\"\n//@control seconds slider min=5 max=60 step=1 label=\"Finish time\" unit=\"s\"\n//@control celsius slider min=-10 max=40 step=1 label=\"Track temperature\" unit=\"°C\"\n//@output speed number label=\"Average speed\" unit=\"m/s\" digits=3\n//@output accel number label=\"Steady acceleration needed\" unit=\"m/s²\" digits=3\n//@output warmed number label=\"Track after the sun adds +6 K\" unit=\"°C\" digits=3\n//@output kelvin number label=\"Same temperature in kelvin\" unit=\"K\" digits=3\nmain() = {\n  meters = 400;\n  seconds = 50;\n  celsius = -5;\n  distance = f64(meters) with units(\"m\");\n  time = f64(seconds) with units(\"s\");\n  // m / s -> m s^-1, and 2 m / s^2 -> m s^-2: Zed derives every unit for you.\n  .speed = distance / time;\n  .accel = 2.0 * distance / (time * time);\n  // °C is a *reading* on a scale; +6 K is a *change*. Reading + change = reading.\n  track = f64(celsius) with units(\"degC\");\n  .warmed = track + (6.0 with units(\"K\"));\n  .kelvin = warmed.to(\"K\");\n};",
             "mode": "executable",
-            "expectedOutput": "int:90"
+            "expectedOutput": "record:{speed=f64:0x4020000000000000,accel=f64:0x3fd47ae147ae147b,warmed=f64:0x3ff0000000000000,kelvin=f64:0x4071226666666666}"
           },
           "visualizer": {
             "kind": "units",
-            "title": "Physical Dimensions & Affine Temperature Algebra"
+            "title": "Physical Dimensions & Affine Temperature Algebra",
+            "defaultConfig": {
+              "scenario": "affine_ok"
+            },
+            "presets": [
+              {
+                "label": "Point + Delta (Valid)",
+                "payload": {
+                  "scenario": "affine_ok"
+                }
+              },
+              {
+                "label": "Point + Point (Rejected)",
+                "payload": {
+                  "scenario": "affine_err"
+                }
+              },
+              {
+                "label": "Velocity (m/s)",
+                "payload": {
+                  "scenario": "velocity"
+                }
+              },
+              {
+                "label": "Kinetic Energy (J)",
+                "payload": {
+                  "scenario": "kinetic_energy"
+                }
+              }
+            ],
+            "guidance": "Compare `Point(20 degC) + Delta(5 K)` against rejected `Point(20 degC) + Point(10 degC)` and check derived exponents for kinetic energy `9 J`."
           }
         },
         {
@@ -142,11 +190,11 @@
           "anchor": "#showcase-parallel-memory",
           "title": "Automatic Parallelism & Deterministic Memory",
           "bfsLevel": 0,
-          "summary": "Because Zed expressions are pure and immutable by default, the compiler finds independent work automatically and frees memory immediately without garbage-collection pauses.",
+          "summary": "Because Zed values never change after they are created, the compiler can see exactly which work is independent — and runs it on several CPU cores at once, with no locks and no data races. Memory is recycled the moment it is no longer needed.",
           "highlights": [
-            "Independent calculations run in parallel across CPU cores with zero locks and zero data races.",
-            "Parallel `&&&` checks both conditions at once and cancels the other branch as soon as either side is false.",
-            "Every run produces the exact same answer whether it executes on 1 core or 32 cores."
+            "Independent calculations run in parallel automatically — no threads, locks, or `async` to manage.",
+            "The parallel `&&&` checks both conditions at the same time and stops the other side as soon as one is false.",
+            "Every run gives exactly the same answer, whether it uses 1 core or 32."
           ],
           "example": {
             "code": "//@control orderValue slider min=0 max=120 step=10 label=\"Order amount (valid: 10..100)\"\n//@output result number label=\"Total charge\" unit=\"credits\"\ninValidRange(amount: int) -> bool = amount > 0 &&& amount <= 100;\n\nquoteOrder(amount: int) -> int = {\n  // These two bindings do not depend on each other,\n  // so Zed can evaluate them in parallel safely.\n  scaledItems = amount * 3;\n  handlingFee = amount + 12;\n  if inValidRange(amount:) then scaledItems + handlingFee else 0\n};\n\nmain() -> int = {\n  orderValue = 20;\n  quoteOrder(amount: orderValue)\n};",
@@ -165,34 +213,52 @@
           },
           "visualizer": {
             "kind": "dag",
-            "title": "Automatic Data-Dependency Graph (DDG) Lanes"
+            "title": "Which Work Can Run Side by Side",
+            "defaultConfig": {
+              "parallelBool": true
+            },
+            "presets": [
+              {
+                "label": "Parallel &&& lanes",
+                "payload": {
+                  "parallelBool": true
+                }
+              },
+              {
+                "label": "One-at-a-time baseline",
+                "payload": {
+                  "parallelBool": false
+                }
+              }
+            ],
+            "guidance": "Switch between parallel and one-at-a-time modes to compare how long the longest chain of work takes."
           }
         },
         {
           "id": "showcase-ad-proofs-ffi",
           "anchor": "#showcase-ad-proofs-ffi",
-          "title": "Automatic Calculus, Staging & C Interop",
+          "title": "Built-In Calculus That Understands Units",
           "bfsLevel": 0,
-          "summary": "Differentiate functions symbolically right in the language, specialize hot constants at compile time, and export clean C-compatible functions with verified layouts.",
+          "summary": "Differentiate ordinary Zed functions with `derivative` and `gradient` — exact answers, no approximation, and the physical units follow along: the derivative of meters over seconds is automatically meters per second.",
           "highlights": [
-            "Built-in `derivative`, `gradient`, `simplify`, and `integral` work directly on ordinary Zed functions.",
-            "Compile-time partial evaluation removes configuration overhead automatically.",
-            "Functions marked `@export(\"c\")` generate self-contained C headers with verified ABI types."
+            "`derivative(fall)` turns a position function into a velocity function — exactly, not by finite-difference guessing.",
+            "Units flow through calculus: `m` → `m s^-1` → `m s^-2`, all checked at compile time.",
+            "`gradient` returns every partial derivative at once — the slope of kinetic energy with respect to speed comes out in `kg m s^-1`: momentum!"
           ],
           "example": {
-            "code": "//@control scale slider min=1 max=10 step=1 label=\"Scale factor\"\n//@control offset number min=0 max=50 step=1 label=\"Bias offset\"\n//@output result number label=\"Scaled output\"\nscaleAdd(x: int, factor: int, bias: int) -> int = x * factor + bias;\n\nmain() -> int = {\n  scale = 4;\n  offset = 5;\n  scaleAdd(x: 6, factor: scale, bias: offset)\n};",
-            "expectedOutput": "int:29",
+            "code": "//@control seconds slider min=0 max=10 step=1 label=\"Time since the drop\" unit=\"s\"\n//@control gravity radio options=\"9.81:Earth|1.62:Moon|3.71:Mars|24.79:Jupiter\" label=\"Where are we?\"\n//@output fallen number label=\"Distance fallen\" unit=\"m\" digits=3\n//@output speed number label=\"Speed = derivative(fall)\" unit=\"m/s\" digits=3\n//@output accel number label=\"Acceleration = derivative(derivative(fall))\" unit=\"m/s²\" digits=3\ngravity = 9.81;\n\n// An ordinary function of time (seconds) that returns a distance (meters).\nfall(t: f64 with units(\"s\")) -> f64 with units(\"m\") =\n  0.5 * (gravity with units(\"m s^-2\")) * t * t;\n\nmain() = {\n  seconds = 3;\n  at = f64(seconds) with units(\"s\");\n  // `derivative` is built in: Zed differentiates `fall` symbolically, and the\n  // units come along for free: m -> m s^-1 -> m s^-2.\n  velocity = derivative(fall);\n  acceleration = derivative(velocity);\n  .fallen = fall(at);\n  .speed = velocity(at);\n  .accel = acceleration(at);\n};",
+            "expectedOutput": "record:{fallen=f64:0x4046128f5c28f5c2,speed=f64:0x403d6e147ae147ae,accel=f64:0x40239eb851eb851f}",
             "expectedTypes": [
-              "main: () -> int"
+              "main: () -> {| accel: f64, fallen: f64, speed: f64 |}"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Set `scale` to 8 and `offset` to 5, then verify `6 * 8 + 5 = 53`.",
-            "hint": "Try editing `x: 6` right in the editor to test any other input value too.",
-            "tryCode": "//@control scale slider min=1 max=10 step=1 label=\"Scale factor\"\n//@control offset number min=0 max=50 step=1 label=\"Bias offset\"\n//@output result number label=\"Scaled output\"\nscaleAdd(x: int, factor: int, bias: int) -> int = x * factor + bias;\n\nmain() -> int = {\n  scale = 8;\n  offset = 5;\n  scaleAdd(x: 6, factor: scale, bias: offset)\n};",
+            "prompt": "Choose the Moon (`gravity = 1.62`) and set `seconds` to 4. How far has it fallen, and how fast is it going?",
+            "hint": "Distance = ½ × 1.62 × 4² = 12.96 m, speed = 1.62 × 4 = 6.48 m/s, and acceleration stays 1.62 m/s².",
+            "tryCode": "//@control seconds slider min=0 max=10 step=1 label=\"Time since the drop\" unit=\"s\"\n//@control gravity radio options=\"9.81:Earth|1.62:Moon|3.71:Mars|24.79:Jupiter\" label=\"Where are we?\"\n//@output fallen number label=\"Distance fallen\" unit=\"m\" digits=3\n//@output speed number label=\"Speed = derivative(fall)\" unit=\"m/s\" digits=3\n//@output accel number label=\"Acceleration = derivative(derivative(fall))\" unit=\"m/s²\" digits=3\ngravity = 1.62;\n\n// An ordinary function of time (seconds) that returns a distance (meters).\nfall(t: f64 with units(\"s\")) -> f64 with units(\"m\") =\n  0.5 * (gravity with units(\"m s^-2\")) * t * t;\n\nmain() = {\n  seconds = 4;\n  at = f64(seconds) with units(\"s\");\n  // `derivative` is built in: Zed differentiates `fall` symbolically, and the\n  // units come along for free: m -> m s^-1 -> m s^-2.\n  velocity = derivative(fall);\n  acceleration = derivative(velocity);\n  .fallen = fall(at);\n  .speed = velocity(at);\n  .accel = acceleration(at);\n};",
             "mode": "executable",
-            "expectedOutput": "int:53"
+            "expectedOutput": "record:{fallen=f64:0x4029eb851eb851ec,speed=f64:0x4019eb851eb851ec,accel=f64:0x3ff9eb851eb851ec}"
           }
         }
       ]
@@ -200,20 +266,25 @@
     {
       "id": "essentials",
       "anchor": "#essentials",
-      "title": "1. Quickstart Essentials",
+      "title": "2. Everyday Essentials",
       "bfsLevel": 1,
-      "badge": "L1 Core",
+      "badge": "Basics",
       "expandedByDefault": true,
-      "summary": "Everything you need to write productive Zed programs immediately: capability ports, single-assignment blocks, exact vs. IEEE numbers, functions with uniform call syntax, structs, unions, and failure recovery.",
+      "summary": "Everything you need to write useful Zed programs right away: printing output, naming values, numbers and text, functions, structs, and handling failures without exceptions.",
       "topics": [
         {
           "id": "hello-ports",
           "anchor": "#hello-ports",
           "title": "Programs & Capability Ports",
           "bfsLevel": 1,
-          "summary": "In Zed, side effects never happen behind your back. Programs that write output or read files receive explicit capability ports through `main(m: MainArgs)`.",
+          "summary": "In Zed, side effects never happen behind your back. A program that prints or reads files receives explicit \"ports\" through `main(m: MainArgs)` — every other function is pure.",
+          "highlights": [
+            "A function with no port parameter is guaranteed pure: it cannot print, touch the disk, or use the network.",
+            "Write to standard output with `m.stdout <- \"Hello, Zed!\\n\";`.",
+            "Because ports are ordinary arguments, testing code that does I/O needs no mocking framework."
+          ],
           "example": {
-            "code": "//@control greeting select options=\"\\\"Hello, Zed!\\\\n\\\":Hello, Zed!|\\\"Ready to build!\\\\n\\\":Ready to build!|\\\"Ports keep I/O explicit.\\\\n\\\":Ports keep I/O explicit.\" label=\"Message to print\"\n//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Bytes written\" unit=\"bytes\"\nmain(m: MainArgs) -> int = {\n  greeting = \"Hello, Zed!\\n\";\n  m.stdout <- greeting;\n  greeting.byte_len\n};",
+            "code": "//@control greeting select options='\"Hello, Zed!\\n\":Hello, Zed!|\"Ready to build!\\n\":Ready to build!|\"Ports keep I/O explicit.\\n\":Ports keep I/O explicit.' label=\"Message to print\"\n//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Bytes written\" unit=\"bytes\"\nmain(m: MainArgs) -> int = {\n  greeting = \"Hello, Zed!\\n\";\n  m.stdout <- greeting;\n  greeting.byte_len\n};",
             "expectedOutput": "int:12",
             "expectedTypes": [
               "main: ({ args: [Utf8String], env: Map(Utf8String, Utf8String), stderr: [Utf8String], stdin: [Utf8String], stdout: [Utf8String] }) -> int"
@@ -226,19 +297,19 @@
             "tryCode": "//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Total bytes\" unit=\"bytes\"\nmain(m: MainArgs) -> int = {\n  first = \"Step 1: ok\\n\";\n  second = \"Step 2: done\\n\";\n  m.stdout <- first;\n  m.stdout <- second;\n  first.byte_len + second.byte_len\n};",
             "mode": "executable",
             "expectedOutput": "int:24"
-          },
-          "highlights": [
-            "A function without port parameters is guaranteed to be pure — it cannot print, touch disk, or call the network.",
-            "Push output to standard output cleanly using `m.stdout <- \"Hello, Zed!\\n\";`.",
-            "Because ports are ordinary arguments, testing I/O code needs no mocking frameworks."
-          ]
+          }
         },
         {
           "id": "bindings-blocks",
           "anchor": "#bindings-blocks",
           "title": "Single Assignment, Shadowing & Blocks",
           "bfsLevel": 1,
-          "summary": "Every name in a block is assigned once and never mutated in place. Inner blocks can safely shadow an outer name to refine a value without affecting the outer scope.",
+          "summary": "Every name in a block is given its value once and never changed afterwards. An inner block can reuse (\"shadow\") an outer name for a refined value, without touching the outer one.",
+          "highlights": [
+            "Every variable has one clear definition in its block — no hunting for hidden reassignments.",
+            "Inner blocks can shadow an outer variable cleanly while leaving the outer value untouched.",
+            "Blocks are ordinary expressions, so you can assign a block directly to a variable."
+          ],
           "example": {
             "code": "//@control price slider min=10 max=100 step=5 label=\"Base price\"\n//@control discount slider min=0 max=25 step=5 label=\"Inner discount\"\n//@output result number label=\"Base + wrapped discounted price\"\nmain() -> int = {\n  price = 40;\n  discount = 10;\n  discounted = {\n    // Shadows `price` only inside this inner block\n    price = price - discount;\n    price * 2\n  };\n  // Outer `price` is still 40 here!\n  summary = { .finalPrice = discounted + price; };\n  summary.finalPrice\n};",
             "expectedOutput": "int:100",
@@ -253,19 +324,19 @@
             "tryCode": "//@control price slider min=10 max=100 step=5 label=\"Base price\"\n//@control discount slider min=0 max=25 step=5 label=\"Inner discount\"\n//@output result number label=\"Base + wrapped discounted price\"\nmain() -> int = {\n  price = 60;\n  discount = 15;\n  discounted = {\n    price = price - discount;\n    price * 2\n  };\n  summary = { .finalPrice = discounted + price; };\n  summary.finalPrice\n};",
             "mode": "executable",
             "expectedOutput": "int:150"
-          },
-          "highlights": [
-            "Every variable has one clear definition in its block — no hunting for hidden reassignments.",
-            "Inner blocks can shadow an outer variable cleanly while leaving the outer value untouched.",
-            "Blocks are ordinary expressions, so you can assign a block directly to a variable."
-          ]
+          }
         },
         {
           "id": "numbers-strings",
           "anchor": "#numbers-strings",
-          "title": "Exact Integers, Floats & UTF-8 Strings",
+          "title": "Exact Integers, Fractions, Floats & Text",
           "bfsLevel": 1,
-          "summary": "Zed distinguishes exact integers (`int` with Euclidean `div` and `mod`), exact fractions (`rat`), IEEE floating-point numbers (`f64`), and UTF-8 strings — with no surprising automatic conversions.",
+          "summary": "Zed separates exact whole numbers (`int`), exact fractions (`rat`), IEEE floating-point numbers (`f64`), and UTF-8 text — with no surprising automatic conversions between them.",
+          "highlights": [
+            "`int` arithmetic never silently wraps around or loses precision.",
+            "Euclidean `mod` always gives a non-negative remainder, so clock and ring-buffer math just works.",
+            "Exact `rat` fractions make `1/10 + 2/10 == 3/10` true — unlike floating point."
+          ],
           "example": {
             "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  ((hour + delta) mod 24) else #divByZero -> 0;\n\nmain() -> int = {\n  startHour = 2;\n  shiftHours = -5;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
             "expectedOutput": "int:21",
@@ -275,24 +346,24 @@
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Set `startHour` to 22 and `shiftHours` to 7 to cross midnight into `5:00`.",
-            "hint": "Euclidean `(22 + 7) mod 24 = 29 mod 24 = 5`.",
+            "prompt": "Set `startHour` to 22 and `shiftHours` to 7 to cross midnight.",
+            "hint": "(22 + 7) mod 24 = 29 mod 24 = 5, so the clock shows 5:00.",
             "tryCode": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  ((hour + delta) mod 24) else #divByZero -> 0;\n\nmain() -> int = {\n  startHour = 22;\n  shiftHours = 7;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
             "mode": "executable",
             "expectedOutput": "int:5"
-          },
-          "highlights": [
-            "Exact `int` arithmetic never silently wraps around or loses precision.",
-            "Euclidean `mod` always produces a non-negative remainder (`0 <= r < |b|`), making clock and index wrap-around bug-free.",
-            "Strings are immutable UTF-8 values supporting concatenation (`++`) and exact byte length (`.byte_len`)."
-          ]
+          }
         },
         {
           "id": "functions-ufcs",
           "anchor": "#functions-ufcs",
           "title": "Functions, Named Arguments & Dot-Chaining",
           "bfsLevel": 1,
-          "summary": "Call any function with clear named arguments, chain transformations left-to-right with dot syntax (UFCS), or write binary helpers cleanly between operands with `~name~`.",
+          "summary": "Call functions with clear named arguments, and chain steps left-to-right with dot syntax: `level.scale(factor: 2).clampRange(lo: 0, hi: 100)` — any plain function works this way.",
+          "highlights": [
+            "Named arguments (`clampRange(x, lo: 0, hi: 100)`) make calls self-documenting and prevent swapped-argument bugs.",
+            "Dot-chaining works with every ordinary function: `x.f(y)` simply means `f(x, y)`. No classes or traits needed.",
+            "When a variable has the same name as the parameter, `lo:` is short for `lo: lo`."
+          ],
           "example": {
             "code": "//@control level slider min=-20 max=80 step=5 label=\"Raw sensor level\"\n//@control gain radio options=\"1:1x|2:2x|3:3x\" label=\"Gain multiplier\"\n//@control ceiling select options=\"50:Cap at 50|100:Cap at 100|150:Cap at 150\" label=\"Upper cap\"\n//@output result meter label=\"Clamped output\" min=0 max=150\nscale(x: int, factor: int) -> int = x * factor;\naddOffset(x: int, bias: int) -> int = x + bias;\nclampRange(x: int, lo: int, hi: int) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nmain() -> int = {\n  level = 25;\n  gain = 2;\n  ceiling = 100;\n  level\n    .scale(factor: gain)\n    .addOffset(bias: 10)\n    .clampRange(lo: 0, hi: ceiling)\n};",
             "expectedOutput": "int:60",
@@ -307,19 +378,19 @@
             "tryCode": "//@control level slider min=-20 max=80 step=5 label=\"Raw sensor level\"\n//@control gain radio options=\"1:1x|2:2x|3:3x\" label=\"Gain multiplier\"\n//@control ceiling select options=\"50:Cap at 50|100:Cap at 100|150:Cap at 150\" label=\"Upper cap\"\n//@output result meter label=\"Clamped output\" min=0 max=150\nscale(x: int, factor: int) -> int = x * factor;\naddOffset(x: int, bias: int) -> int = x + bias;\nclampRange(x: int, lo: int, hi: int) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nmain() -> int = {\n  level = 45;\n  gain = 3;\n  ceiling = 100;\n  level\n    .scale(factor: gain)\n    .addOffset(bias: 10)\n    .clampRange(lo: 0, hi: ceiling)\n};",
             "mode": "executable",
             "expectedOutput": "int:100"
-          },
-          "highlights": [
-            "Named arguments (`clamp(val:, lo: 0, hi: 100)`) make call sites self-documenting and prevent swapped-parameter bugs.",
-            "Uniform Function Call Syntax (UFCS) lets you write `x.double().clamp(lo: 0, hi: 100)` without wrapping helper functions in classes.",
-            "When a variable already has the same name as a parameter, shorthand `lo:` passes `lo: lo` cleanly."
-          ]
+          }
         },
         {
           "id": "structs-unions-match",
           "anchor": "#structs-unions-match",
           "title": "Structs, `with` Updates & Exhaustive `match`",
           "bfsLevel": 1,
-          "summary": "Model domain data with immutable structs, produce updated copies cleanly using `with { ... }`, and handle every variant safely using exhaustive `match` expressions.",
+          "summary": "Model your data with immutable structs, make updated copies with `with { ... }`, and handle every case of a union safely with `match` — the compiler checks nothing is forgotten.",
+          "highlights": [
+            "Structs never change: `p with { x = 10 }` returns an updated copy, and when nobody else uses the old one Zed reuses its memory in place.",
+            "Unions like `#east | #north | #diag` list every possible case right in the type.",
+            "`match` must cover every case — add a new one and the compiler points to every place that needs updating."
+          ],
           "example": {
             "code": "//@control stepSize slider min=1 max=10 step=1 label=\"Step size\"\n//@control moveDir radio options=\"#east:East (+x)|#north:North (+y)|#diag:Diagonal (+x,+y)\" label=\"Direction\"\n//@output result number label=\"Manhattan distance from origin\"\nstruct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\ntype Move = #east | #north | #diag;\n\nstep(p: Point, dir: Move, dist: int) -> Point = match dir {\n  #east -> p with { x = p.x + dist },\n  #north -> p with { y = p.y + dist },\n  #diag -> p with { x = p.x + dist, y = p.y + dist },\n};\n\nmain() -> int = {\n  origin = Point(x: 3, y: 4);\n  stepSize = 5;\n  moveDir = #east;\n  moved = step(p: origin, dir: moveDir, dist: stepSize);\n  moved.manhattan()\n};",
             "expectedOutput": "int:12",
@@ -334,59 +405,59 @@
             "tryCode": "//@control stepSize slider min=1 max=10 step=1 label=\"Step size\"\n//@control moveDir radio options=\"#east:East (+x)|#north:North (+y)|#diag:Diagonal (+x,+y)\" label=\"Direction\"\n//@output result number label=\"Manhattan distance from origin\"\nstruct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\ntype Move = #east | #north | #diag;\n\nstep(p: Point, dir: Move, dist: int) -> Point = match dir {\n  #east -> p with { x = p.x + dist },\n  #north -> p with { y = p.y + dist },\n  #diag -> p with { x = p.x + dist, y = p.y + dist },\n};\n\nmain() -> int = {\n  origin = Point(x: 3, y: 4);\n  stepSize = 6;\n  moveDir = #diag;\n  moved = step(p: origin, dir: moveDir, dist: stepSize);\n  moved.manhattan()\n};",
             "mode": "executable",
             "expectedOutput": "int:19"
-          },
-          "highlights": [
-            "Structs are immutable values — `point with { x: 10 }` returns an updated copy without mutating the original.",
-            "Structural unions combine tags and structs naturally using `|`.",
-            "`match` checks at compile time that every possible case is covered."
-          ]
+          }
         },
         {
           "id": "failure-as-data",
           "anchor": "#failure-as-data",
           "title": "Failure-as-Data & Exhaustive Recovery",
           "bfsLevel": 1,
-          "summary": "Chain fallible steps cleanly without nested `if` ladders or hidden exceptions. Handle each failure atom explicitly with `else` or `match`, and Zed verifies nothing slips through.",
+          "summary": "Chain steps that might fail without nested `if` ladders or hidden exceptions. Each failure is a named value: handle it, translate it, or pass it on — and the compiler checks that nothing slips through.",
+          "highlights": [
+            "A return type like `int | #outOfBounds | #divByZero` lists every way the function can fail.",
+            "Chained `else` clauses handle each failure separately — here they translate low-level failures into program-specific ones.",
+            "Add a new failure to a function and every caller that must decide what to do is highlighted."
+          ],
           "example": {
-            "code": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 valid; slot 1 is 0)\"\n//@output result badge label=\"Recovered result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\nmain() -> int = {\n  divisors = [6, 0, 12];\n  slot = 0;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> -1\n    else #divByZero -> 0\n};",
+            "code": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\nmain() -> int | #noSuchSlot | #emptySlot = {\n  divisors = [6, 0, 12];\n  slot = 0;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> #noSuchSlot\n    else #divByZero -> #emptySlot\n};",
             "expectedOutput": "int:20",
             "expectedTypes": [
-              "main: () -> int"
+              "main: () -> int | #emptySlot | #noSuchSlot"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Set `slot` to `4` (past the end of the 3-element list) and watch `#outOfBounds -> -1` handle it safely.",
-            "hint": "Try `slot = 1` too — it hits `#divByZero -> 0` instead!",
-            "tryCode": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 valid; slot 1 is 0)\"\n//@output result badge label=\"Recovered result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\nmain() -> int = {\n  divisors = [6, 0, 12];\n  slot = 4;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> -1\n    else #divByZero -> 0\n};",
+            "prompt": "Set `slot` to 4 (past the end of the 3-element list) and watch `#outOfBounds` turn into `#noSuchSlot`.",
+            "hint": "Try `slot = 1` too — that slot holds 0, so you get `#emptySlot` instead.",
+            "tryCode": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\nmain() -> int | #noSuchSlot | #emptySlot = {\n  divisors = [6, 0, 12];\n  slot = 4;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> #noSuchSlot\n    else #divByZero -> #emptySlot\n};",
             "mode": "executable",
-            "expectedOutput": "int:-1"
-          },
-          "highlights": [
-            "A function returning `int | #empty | #tooLarge` documents every possible failure right in its type.",
-            "Chained `else` clauses let you handle specific failures differently — or recover with sensible defaults.",
-            "Adding a new failure tag automatically highlights every caller that needs to decide what to do."
-          ]
+            "expectedOutput": "atom:#noSuchSlot"
+          }
         }
       ]
     },
     {
       "id": "collections",
       "anchor": "#collections",
-      "title": "2. Collections, Families & Multi-Level Maps",
+      "title": "3. Working with Data",
       "bfsLevel": 2,
-      "badge": "L2 Data",
+      "badge": "Data",
       "expandedByDefault": false,
-      "summary": "Sequences, sets, maps, and indexed families share one unified morphism algebra: lookup, grouping, multi-key sorting (`sort(desc ..., asc ...)`), multi-level hierarchical tables, and dynamic-programming wavefronts.",
+      "summary": "Lists, maps, and tables all work the same way in Zed: filter, transform, group, and look things up with short, readable pipelines — then build whole tables from a single equation.",
       "topics": [
         {
           "id": "morphisms-maps",
           "anchor": "#morphisms-maps",
-          "title": "Lists, Sets & Maps as Unified Collections",
+          "title": "Lists & Maps with Readable Pipelines",
           "bfsLevel": 2,
-          "summary": "In Zed, sequences `[T]` and maps `K -> V` share one clean conceptual model: both map keys to values, so indexing, filtering, transforming, and folding feel completely uniform.",
+          "summary": "Filter, transform, and add up collections with short left-to-right pipelines like `.where(...).map(...)`, and look values up in maps — with every possible miss handled explicitly.",
+          "highlights": [
+            "A list `[10, 20, 30]` is simply a mapping from positions `0, 1, 2` to values, so lists and maps share one set of tools.",
+            "Pipelines read top to bottom: keep some items, transform them, then add them up.",
+            "Looking up a missing key returns `#notFound` — never a crash or a silent `null`."
+          ],
           "example": {
-            "code": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 20;\n  includeTax = false;\n  res = loop i {\n    initial .total = 0;\n    while i < prices.len;\n    p = prices[i] else #outOfBounds -> 0;\n    adjusted = if includeTax then p + (p div 10 else #divByZero -> 0) else p;\n    total' = if p >= minPrice then total + adjusted else total;\n  };\n  res.total\n};",
+            "code": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 20;\n  includeTax = false;\n  prices\n    .where(p -> p >= minPrice)\n    .map(p -> if includeTax then p + p div 10 else p)\n    .orderedValues\n    .foldl(0, (total, p) -> total + p)\n};",
             "expectedOutput": "int:140",
             "expectedTypes": [
               "main: () -> int"
@@ -394,84 +465,136 @@
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Set `minPrice` to 30 and `includeTax` to `true`, summing `33 + 44 + 55 = 132`.",
-            "hint": "Items 10 and 20 are filtered out because they are below `minPrice`.",
-            "tryCode": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 30;\n  includeTax = true;\n  res = loop i {\n    initial .total = 0;\n    while i < prices.len;\n    p = prices[i] else #outOfBounds -> 0;\n    adjusted = if includeTax then p + (p div 10 else #divByZero -> 0) else p;\n    total' = if p >= minPrice then total + adjusted else total;\n  };\n  res.total\n};",
+            "prompt": "Set `minPrice` to 30 and `includeTax` to `true`.",
+            "hint": "Only 30, 40, and 50 qualify; with tax they become 33 + 44 + 55 = 132.",
+            "tryCode": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 30;\n  includeTax = true;\n  prices\n    .where(p -> p >= minPrice)\n    .map(p -> if includeTax then p + p div 10 else p)\n    .orderedValues\n    .foldl(0, (total, p) -> total + p)\n};",
             "mode": "executable",
             "expectedOutput": "int:132"
-          },
-          "highlights": [
-            "A list `[10, 20, 30]` is simply a mapping from integer indices `0, 1, 2` to values.",
-            "Comprehensions and structured loops transform and aggregate collections concisely without manual index boilerplate.",
-            "Bounds-checked indexing ensures you can never read past the end of a collection."
-          ]
+          }
         },
         {
           "id": "remapping-grouping",
           "anchor": "#remapping-grouping",
-          "title": "Grouping, Bucketing & Aggregation",
+          "title": "Grouping, Bucketing & Totals",
           "bfsLevel": 2,
-          "summary": "Classify records into buckets, tally counts, and compute group totals in clean single-pass loops — the building blocks of fast analytics in Zed.",
+          "summary": "Sort records into buckets with a plain classification function, then count and total each bucket with a one-line pipeline — the building blocks of fast analytics.",
+          "highlights": [
+            "Classify items into named buckets like `#fast | #normal | #slow` with an ordinary function.",
+            "Count with `.len` and total with `.foldl` — no manual loop counters needed.",
+            "Pure steps mean the work can be split across cores and still give identical totals."
+          ],
           "example": {
-            "code": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control targetTier radio options=\"0:Fast|1:Normal|2:Slow\" label=\"Tier to count\"\n//@output result meter label=\"Requests in selected tier\" min=0 max=7\nclassify(ms: int, fastLimit: int) -> int =\n  if ms <= fastLimit then 0 else if ms <= fastLimit * 2 then 1 else 2;\n\nmain() -> int = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 20;\n  targetTier = 1;\n  r = loop i {\n    initial .hits = 0;\n    while i < samples.len;\n    ms = samples[i] else #outOfBounds -> 0;\n    hits' = if classify(ms:, fastLimit:) == targetTier then hits + 1 else hits;\n  };\n  r.hits\n};",
-            "expectedOutput": "int:2",
+            "code": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control tier radio options=\"#fast:Fast|#normal:Normal|#slow:Slow\" label=\"Tier to inspect\"\n//@output count meter label=\"Requests in this tier\" min=0 max=7\n//@output totalMs number label=\"Total time spent in this tier\" unit=\"ms\"\nclassify(ms: int, fastLimit: int) -> #fast | #normal | #slow =\n  if ms <= fastLimit then #fast else if ms <= fastLimit * 2 then #normal else #slow;\n\nmain() = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 20;\n  tier = #normal;\n  inTier = samples.where(ms -> classify(ms:, fastLimit:) == tier);\n  .count = inTier.len;\n  .totalMs = inTier.orderedValues.foldl(0, (a, b) -> a + b);\n};",
+            "expectedOutput": "record:{count=int:2,totalMs=int:57}",
             "expectedTypes": [
-              "main: () -> int"
+              "main: () -> {| count: int[0..], totalMs: int |}"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Set `fastLimit` to 30 and `targetTier` to `0` (Fast) to see how many samples finish in 30 ms or less.",
-            "hint": "Samples 8, 15, and 22 are `<= 30`, giving 3 hits.",
-            "tryCode": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control targetTier radio options=\"0:Fast|1:Normal|2:Slow\" label=\"Tier to count\"\n//@output result meter label=\"Requests in selected tier\" min=0 max=7\nclassify(ms: int, fastLimit: int) -> int =\n  if ms <= fastLimit then 0 else if ms <= fastLimit * 2 then 1 else 2;\n\nmain() -> int = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 30;\n  targetTier = 0;\n  r = loop i {\n    initial .hits = 0;\n    while i < samples.len;\n    ms = samples[i] else #outOfBounds -> 0;\n    hits' = if classify(ms:, fastLimit:) == targetTier then hits + 1 else hits;\n  };\n  r.hits\n};",
+            "prompt": "Set `fastLimit` to 30 and `tier` to `#fast`. How many requests finished in 30 ms or less?",
+            "hint": "8, 15, and 22 are at most 30, so the count is 3 and the total is 45 ms.",
+            "tryCode": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control tier radio options=\"#fast:Fast|#normal:Normal|#slow:Slow\" label=\"Tier to inspect\"\n//@output count meter label=\"Requests in this tier\" min=0 max=7\n//@output totalMs number label=\"Total time spent in this tier\" unit=\"ms\"\nclassify(ms: int, fastLimit: int) -> #fast | #normal | #slow =\n  if ms <= fastLimit then #fast else if ms <= fastLimit * 2 then #normal else #slow;\n\nmain() = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 30;\n  tier = #fast;\n  inTier = samples.where(ms -> classify(ms:, fastLimit:) == tier);\n  .count = inTier.len;\n  .totalMs = inTier.orderedValues.foldl(0, (a, b) -> a + b);\n};",
             "mode": "executable",
-            "expectedOutput": "int:3"
-          },
-          "highlights": [
-            "Group items by any computed key (like tier, region, or numeric range) with straightforward pure functions.",
-            "Accumulate multiple summary stats cleanly in one pass without intermediate heap churn.",
-            "Immutable updates ensure aggregations stay deterministic regardless of parallel scheduling."
-          ]
+            "expectedOutput": "record:{count=int:3,totalMs=int:45}"
+          }
         },
         {
           "id": "hierarchical-maps",
           "anchor": "#hierarchical-maps",
           "title": "Nested Tables & Multi-Level Rollups",
           "bfsLevel": 2,
-          "summary": "Organize structured metrics across nested dimensions (like region -> quarter -> revenue) and roll them up cleanly into totals and pivot summaries.",
+          "summary": "Organize numbers across several levels (like region → quarter → revenue) with maps inside maps, then drill into a single cell or roll up a whole row.",
           "highlights": [
-            "Nested keypaths represent multi-dimensional tables cleanly without fragile string-concatenated keys.",
-            "Roll up sub-totals across regions or quarters with simple composable helpers.",
-            "Explore the interactive hierarchical table visualizer below to switch between nested column trees and row/column pivots."
+            "Maps can hold maps, so multi-level tables keep their natural shape — no fragile \"north_q2\" string keys.",
+            "Every level of lookup can miss, and Zed makes you decide what a missing region or quarter means.",
+            "Explore the table visualizer below to flip between nested column headers and a row/column pivot view."
           ],
           "example": {
-            "code": "//@control region select options=\"0:All regions|1:North only|2:South only\" label=\"Region filter\"\n//@control q4Boost slider min=0 max=50 step=10 label=\"Q4 seasonal boost\"\n//@output result number label=\"Rolled-up revenue\" unit=\"k$\"\nrollupRegion(q1: int, q2: int, q3: int, q4: int, boost: int) -> int =\n  q1 + q2 + q3 + (q4 + boost);\n\nmain() -> int = {\n  region = 0;\n  q4Boost = 20;\n  north = rollupRegion(q1: 30, q2: 40, q3: 45, q4: 55, boost: q4Boost);\n  south = rollupRegion(q1: 25, q2: 35, q3: 30, q4: 40, boost: q4Boost);\n  if region == 1 then north else if region == 2 then south else north + south\n};",
-            "expectedOutput": "int:340",
+            "code": "//@control region select options='\"north\":North|\"south\":South|\"west\":West (no data yet)' label=\"Region\"\n//@control quarter select options='\"q1\":Q1|\"q2\":Q2|\"q3\":Q3|\"q4\":Q4' label=\"Quarter\"\n//@output cell number label=\"sales[region][quarter]\" unit=\"k$\"\n//@output regionTotal number label=\"Whole-year total for the region\" unit=\"k$\"\nquarters(q1: int, q2: int, q3: int, q4: int) -> Utf8String ->? int {\n  empty: Utf8String ->? int = Map();\n  empty.set(\"q1\", q1).set(\"q2\", q2).set(\"q3\", q3).set(\"q4\", q4)\n}\n\nmain() = {\n  noData = quarters(0, 0, 0, 0);\n  empty: Utf8String ->? (Utf8String ->? int) = Map();\n  // A two-level table: region -> quarter -> revenue.\n  sales = empty\n    .set(\"north\", quarters(30, 40, 45, 55))\n    .set(\"south\", quarters(25, 35, 30, 40));\n  region = \"north\";\n  quarter = \"q2\";\n  row = sales.get(region) else #notFound -> noData;\n  .cell = row.get(quarter) else #notFound -> 0;\n  .regionTotal = [\"q1\", \"q2\", \"q3\", \"q4\"].map(q -> row.get(q) else #notFound -> 0) >< (+) else #empty -> 0;\n};",
+            "expectedOutput": "record:{cell=int:40,regionTotal=int:170}",
             "expectedTypes": [
-              "main: () -> int"
+              "main: () -> {| cell: int, regionTotal: int |}"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Select `region = 1` (North only) and `q4Boost = 40` to verify `30 + 40 + 45 + (55 + 40) = 210`.",
-            "hint": "Notice how both regions reuse the exact same `rollupRegion` helper.",
-            "tryCode": "//@control region select options=\"0:All regions|1:North only|2:South only\" label=\"Region filter\"\n//@control q4Boost slider min=0 max=50 step=10 label=\"Q4 seasonal boost\"\n//@output result number label=\"Rolled-up revenue\" unit=\"k$\"\nrollupRegion(q1: int, q2: int, q3: int, q4: int, boost: int) -> int =\n  q1 + q2 + q3 + (q4 + boost);\n\nmain() -> int = {\n  region = 1;\n  q4Boost = 40;\n  north = rollupRegion(q1: 30, q2: 40, q3: 45, q4: 55, boost: q4Boost);\n  south = rollupRegion(q1: 25, q2: 35, q3: 30, q4: 40, boost: q4Boost);\n  if region == 1 then north else if region == 2 then south else north + south\n};",
+            "prompt": "Set `region` to `\"south\"` and `quarter` to `\"q4\"`.",
+            "hint": "South had 40k in Q4 and 25 + 35 + 30 + 40 = 130k for the year.",
+            "tryCode": "//@control region select options='\"north\":North|\"south\":South|\"west\":West (no data yet)' label=\"Region\"\n//@control quarter select options='\"q1\":Q1|\"q2\":Q2|\"q3\":Q3|\"q4\":Q4' label=\"Quarter\"\n//@output cell number label=\"sales[region][quarter]\" unit=\"k$\"\n//@output regionTotal number label=\"Whole-year total for the region\" unit=\"k$\"\nquarters(q1: int, q2: int, q3: int, q4: int) -> Utf8String ->? int {\n  empty: Utf8String ->? int = Map();\n  empty.set(\"q1\", q1).set(\"q2\", q2).set(\"q3\", q3).set(\"q4\", q4)\n}\n\nmain() = {\n  noData = quarters(0, 0, 0, 0);\n  empty: Utf8String ->? (Utf8String ->? int) = Map();\n  // A two-level table: region -> quarter -> revenue.\n  sales = empty\n    .set(\"north\", quarters(30, 40, 45, 55))\n    .set(\"south\", quarters(25, 35, 30, 40));\n  region = \"south\";\n  quarter = \"q4\";\n  row = sales.get(region) else #notFound -> noData;\n  .cell = row.get(quarter) else #notFound -> 0;\n  .regionTotal = [\"q1\", \"q2\", \"q3\", \"q4\"].map(q -> row.get(q) else #notFound -> 0) >< (+) else #empty -> 0;\n};",
             "mode": "executable",
-            "expectedOutput": "int:210"
+            "expectedOutput": "record:{cell=int:40,regionTotal=int:130}"
           },
           "visualizer": {
             "kind": "map_table",
-            "title": "Interactive Multi-Level Map `colspan` Table Visualizer"
+            "title": "Nested Tables, Drawn Two Ways",
+            "defaultConfig": {
+              "preset": "regionalSales",
+              "mode": "nested"
+            },
+            "presets": [
+              {
+                "label": "3-Level Regional Sales",
+                "mode": "nested",
+                "payload": {
+                  "America": {
+                    "North": {
+                      "Q1": 142,
+                      "Q2": 168
+                    },
+                    "South": {
+                      "Q1": 95,
+                      "Q2": 112
+                    }
+                  },
+                  "Europe": {
+                    "West": {
+                      "Q1": 204,
+                      "Q2": 221
+                    },
+                    "East": {
+                      "Q1": 88,
+                      "Q2": 103
+                    }
+                  }
+                }
+              },
+              {
+                "label": "Ragged Mixed-Depth Telemetry",
+                "mode": "nested",
+                "payload": {
+                  "cpu": {
+                    "core0": {
+                      "tempC": 54,
+                      "freqGHz": 4.8
+                    },
+                    "tempAvg": 52
+                  },
+                  "memoryGB": 64,
+                  "io": {
+                    "nvme0": {
+                      "readMBs": 3400
+                    }
+                  }
+                }
+              }
+            ],
+            "guidance": "Switch between nested column headers and a row/column pivot, or edit the data directly and watch the table redraw."
           }
         },
         {
           "id": "indexed-families",
           "anchor": "#indexed-families",
-          "title": "Dynamic Programming & Wavefront Grids",
+          "title": "Tables from One Equation (Dynamic Programming)",
           "bfsLevel": 2,
-          "summary": "Express grid recurrences (like shortest paths or Pascal's triangle) directly as mathematical equations — and let Zed schedule independent diagonal cells in parallel.",
+          "summary": "Define a whole table with a single equation — like `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]` — and let Zed fill it in the right order, computing independent cells in parallel.",
+          "highlights": [
+            "Write the recurrence exactly as it appears in a textbook; Zed works out a safe order to compute the cells.",
+            "Starting values go in a `with` clause, right next to the equation they belong to.",
+            "Cells on the same diagonal do not depend on each other, so they can be computed at the same time."
+          ],
           "example": {
-            "code": "//@control rows slider min=1 max=6 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=6 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\npaths(r: int, c: int) -> int =\n  if r <= 0 || c <= 0 then 1 else paths(r: r - 1, c:) + paths(r:, c: c - 1);\n\nmain() -> int = {\n  rows = 3;\n  cols = 3;\n  paths(r: rows, c: cols)\n};",
+            "code": "//@control rows slider min=1 max=8 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=8 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\n// A 2D \"indexed family\": one equation defines every cell of the table.\ncountPaths(rows: int[1..=8], cols: int[1..=8]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nmain() -> int = {\n  rows = 3;\n  cols = 3;\n  countPaths(rows:, cols:)\n};",
             "expectedOutput": "int:20",
             "expectedTypes": [
               "main: () -> int"
@@ -479,70 +602,120 @@
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Increase `rows` to 4 while keeping `cols` at 3 — Pascal's triangle gives `C(7, 3) = 35` routes.",
-            "hint": "Notice how symmetric the grid is: `(4, 3)` and `(3, 4)` always have the exact same number of paths!",
-            "tryCode": "//@control rows slider min=1 max=6 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=6 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\npaths(r: int, c: int) -> int =\n  if r <= 0 || c <= 0 then 1 else paths(r: r - 1, c:) + paths(r:, c: c - 1);\n\nmain() -> int = {\n  rows = 4;\n  cols = 3;\n  paths(r: rows, c: cols)\n};",
+            "prompt": "Increase `rows` to 4 while keeping `cols` at 3.",
+            "hint": "The answer is 35 — and a 3 × 4 grid gives exactly the same count. Can you see why?",
+            "tryCode": "//@control rows slider min=1 max=8 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=8 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\n// A 2D \"indexed family\": one equation defines every cell of the table.\ncountPaths(rows: int[1..=8], cols: int[1..=8]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nmain() -> int = {\n  rows = 4;\n  cols = 3;\n  countPaths(rows:, cols:)\n};",
             "mode": "executable",
             "expectedOutput": "int:35"
           },
           "visualizer": {
             "kind": "wavefront",
-            "title": "2D Anti-Diagonal Wavefront Schedule Visualizer"
-          },
-          "highlights": [
-            "Grid recurrences like `paths(r, c) = paths(r - 1, c) + paths(r, c - 1)` read just like math.",
-            "Cells along each anti-diagonal (`r + c == step`) depend only on earlier diagonals, so they can run concurrently.",
-            "Explore the interactive wavefront grid below to step through each parallel anti-diagonal."
-          ]
+            "title": "Which Cells Can Be Computed Together",
+            "defaultConfig": {
+              "rows": 4,
+              "cols": 4,
+              "activeStep": 3
+            },
+            "presets": [
+              {
+                "label": "Step 0 (corner)",
+                "payload": {
+                  "rows": 4,
+                  "cols": 4,
+                  "activeStep": 0
+                }
+              },
+              {
+                "label": "Step 3 (most parallel)",
+                "payload": {
+                  "rows": 4,
+                  "cols": 4,
+                  "activeStep": 3
+                }
+              },
+              {
+                "label": "Step 6 (last cell)",
+                "payload": {
+                  "rows": 4,
+                  "cols": 4,
+                  "activeStep": 6
+                }
+              }
+            ],
+            "guidance": "At step 3, the four cells on the diagonal `r + c == 3` only depend on earlier diagonals, so all four can be computed at once."
+          }
         }
       ]
     },
     {
       "id": "domains",
       "anchor": "#domains",
-      "title": "3. Concurrency, Waves & Scientific Domains",
+      "title": "4. Parallelism, Streams & Science",
       "bfsLevel": 3,
-      "badge": "L3 Domains",
+      "badge": "Science",
       "expandedByDefault": false,
-      "summary": "Go deeper into Zed's distinctive runtime models: DDG work-stealing, bounded `frames[-k]` ring buffers, DBSP incremental Z-set waves, dimensional analysis, and tensor layouts with automatic differentiation.",
+      "summary": "Go further with the features that make Zed shine for real workloads: automatic parallel work, deterministic totals, constant-memory streams, physical units, and exact calculus.",
       "topics": [
         {
           "id": "ddg-parallelism",
           "anchor": "#ddg-parallelism",
-          "title": "Auto-Parallel Expressions & Deterministic Sums",
+          "title": "Automatic Parallelism & Deterministic Totals",
           "bfsLevel": 3,
-          "summary": "Write ordinary, clean expressions with zero threads or mutexes. Zed analyzes which bindings are independent, runs them concurrently when worthwhile, and keeps reductions bit-identical.",
+          "summary": "Write ordinary expressions with no threads or locks. Zed sees which values are independent, runs them side by side when it pays off, and combines totals in a fixed order so the answer never changes.",
+          "highlights": [
+            "No threads, locks, or data races: because values never change, independent work is safe to run at the same time.",
+            "`xs >< (+)` adds up a collection in a fixed balanced-tree order — identical results on 1 core or 64.",
+            "Tiny tasks stay on one core with zero overhead; only big enough work is spread out."
+          ],
           "example": {
-            "code": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output result number label=\"Combined parallel sum\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nmain() -> int = {\n  seed = 4;\n  weight = 2;\n  // Independent pure bindings — safe to run concurrently\n  branchA = workA(n: seed, w: weight);\n  branchB = workB(n: seed, w: weight);\n  branchA + branchB\n};",
-            "expectedOutput": "int:56",
+            "code": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output branchA number label=\"Branch A (n² + 3w)\"\n//@output branchB number label=\"Branch B (5n + 7w)\"\n//@output total number label=\"Combined result\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nmain() = {\n  seed = 4;\n  weight = 2;\n  // Neither branch reads the other, so Zed may run them on two cores at once.\n  .branchA = workA(n: seed, w: weight);\n  .branchB = workB(n: seed, w: weight);\n  .total = branchA + branchB;\n};",
+            "expectedOutput": "record:{branchA=int:22,branchB=int:34,total=int:56}",
             "expectedTypes": [
-              "main: () -> int"
+              "main: () -> {| branchA: int, branchB: int, total: int |}"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Set `seed` to 6 and `weight` to 4 (`workA = 48`, `workB = 58`, total = `106`).",
-            "hint": "Try adding a third independent branch `branchC = seed * 10;` in the editor and include it in the sum!",
-            "tryCode": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output result number label=\"Combined parallel sum\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nmain() -> int = {\n  seed = 6;\n  weight = 4;\n  branchA = workA(n: seed, w: weight);\n  branchB = workB(n: seed, w: weight);\n  branchA + branchB\n};",
+            "prompt": "Set `seed` to 6 and `weight` to 4, then predict both branches before you look.",
+            "hint": "Branch A = 36 + 12 = 48, branch B = 30 + 28 = 58, so the total is 106.",
+            "tryCode": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output branchA number label=\"Branch A (n² + 3w)\"\n//@output branchB number label=\"Branch B (5n + 7w)\"\n//@output total number label=\"Combined result\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nmain() = {\n  seed = 6;\n  weight = 4;\n  // Neither branch reads the other, so Zed may run them on two cores at once.\n  .branchA = workA(n: seed, w: weight);\n  .branchB = workB(n: seed, w: weight);\n  .total = branchA + branchB;\n};",
             "mode": "executable",
-            "expectedOutput": "int:106"
+            "expectedOutput": "record:{branchA=int:48,branchB=int:58,total=int:106}"
           },
           "visualizer": {
             "kind": "dag",
-            "title": "Interactive DDG & Parallel `&&&`/`|||` Scheduler"
-          },
-          "highlights": [
-            "No manual thread spawning, locks, or race conditions: purity tells the compiler what can run concurrently.",
-            "Parallel reductions combine values in a fixed canonical tree shape so results never vary by core count.",
-            "Small tasks stay inline with zero overhead while larger workloads fan out smoothly across cores."
-          ]
+            "title": "Parallel Schedule vs. One-at-a-Time",
+            "defaultConfig": {
+              "parallelBool": true
+            },
+            "presets": [
+              {
+                "label": "Parallel schedule",
+                "payload": {
+                  "parallelBool": true
+                }
+              },
+              {
+                "label": "One-at-a-time baseline",
+                "payload": {
+                  "parallelBool": false
+                }
+              }
+            ],
+            "guidance": "Compare the two-lane parallel schedule against running every step one after another."
+          }
         },
         {
           "id": "frames-dbsp",
           "anchor": "#frames-dbsp",
           "title": "Sliding Windows & Incremental Streams",
           "bfsLevel": 3,
-          "summary": "Many simulations and streaming computations only ever look back a few steps (like the last two Fibonacci values). Zed keeps only that tiny sliding window in constant `O(1)` memory.",
+          "summary": "Many simulations and streams only ever look back a few steps (like the last two Fibonacci numbers). Zed keeps just that small window, so memory use stays constant no matter how long it runs.",
+          "highlights": [
+            "Loops that only need the last few states run in constant memory — no ever-growing history arrays.",
+            "Primed updates (`prev' = curr; curr' = prev + curr;`) describe the next step without overwriting anything mid-step.",
+            "Step through the ring-buffer visualizer below to see a fixed set of slots being reused."
+          ],
           "example": {
             "code": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nmain() -> int = {\n  steps = 10;\n  fib(n: steps)\n};",
             "expectedOutput": "int:55",
@@ -560,93 +733,187 @@
           },
           "visualizer": {
             "kind": "frame_ring",
-            "title": "O(1) Frame Ring (`frames[-k]`) & DBSP Wave Visualizer"
-          },
-          "highlights": [
-            "Loops that only need the last `k` states run in constant memory — zero unbounded history arrays.",
-            "Primed updates (`prev' = curr; curr' = prev + curr;`) express step-by-step recurrences clearly with zero aliasing bugs.",
-            "Step the interactive ring-buffer visualizer below to see slots wrap around cleanly in `O(1)` space."
-          ]
+            "title": "A Fixed Ring of Slots for Recent Steps",
+            "defaultConfig": {
+              "capacity": 4,
+              "windowDepth": 3,
+              "currentTick": 5
+            },
+            "presets": [
+              {
+                "label": "Step 0 (start)",
+                "payload": {
+                  "capacity": 4,
+                  "windowDepth": 3,
+                  "currentTick": 0
+                }
+              },
+              {
+                "label": "Step 5 (ring in use)",
+                "payload": {
+                  "capacity": 4,
+                  "windowDepth": 3,
+                  "currentTick": 5
+                }
+              },
+              {
+                "label": "Step 10 (wrapped around)",
+                "payload": {
+                  "capacity": 4,
+                  "windowDepth": 3,
+                  "currentTick": 10
+                }
+              }
+            ],
+            "guidance": "Move the step slider: the current and previous two values rotate through the same 4 slots, so memory never grows."
+          }
         },
         {
           "id": "units-affine",
           "anchor": "#units-affine",
           "title": "Physical Units & Temperature Scales",
           "bfsLevel": 3,
-          "summary": "Attach real SI physical units (`m`, `s`, `kg`, `K`, `degC`) directly to numbers. Zed checks every unit calculation at compile time and erases units completely at runtime.",
+          "summary": "Attach real physical units (`m`, `s`, `km`, `min`, `K`, `degC`) to numbers. Zed checks every calculation, converts between compatible units exactly, and erases all of it before your program runs.",
+          "highlights": [
+            "Pass kilometers where meters are expected and Zed converts automatically — the × 1000 is folded in while compiling.",
+            "Temperatures are handled correctly: a °C reading plus a K change is a reading; reading − reading is a change.",
+            "Unit checking happens entirely at compile time — zero runtime bytes and zero slowdown."
+          ],
           "example": {
-            "code": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=50 step=5 label=\"Warming delta\" unit=\"K\"\n//@output result number label=\"Final temperature (×100)\" unit=\"cK\"\n// Tracks Kelvin in hundredths (273.15 K == 27315 cK) for exact integer precision\ncelsiusToCentikelvin(c: int) -> int = c * 100 + 27315;\napplyDelta(pointCk: int, deltaK: int) -> int = pointCk + deltaK * 100;\n\nmain() -> int = {\n  celsius = 20;\n  warming = 5;\n  startK = celsiusToCentikelvin(c: celsius);\n  applyDelta(pointCk: startK, deltaK: warming)\n};",
-            "expectedOutput": "int:29815",
+            "code": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 5;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 25 °C is 298.15 K.\n  warmed.to(\"K\")\n};",
+            "expectedOutput": "f64:0x4072a26666666666",
             "expectedTypes": [
-              "main: () -> int"
+              "main: () -> f64"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Set `celsius` to 20 and `warming` to 80 to reach `373.15 K` (`37315` cK).",
-            "hint": "Try `celsius = 0` and `warming = 0` to verify freezing point `273.15 K` (`27315`).",
-            "tryCode": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=80 step=5 label=\"Warming delta\" unit=\"K\"\n//@output result number label=\"Final temperature (×100)\" unit=\"cK\"\ncelsiusToCentikelvin(c: int) -> int = c * 100 + 27315;\napplyDelta(pointCk: int, deltaK: int) -> int = pointCk + deltaK * 100;\n\nmain() -> int = {\n  celsius = 20;\n  warming = 80;\n  startK = celsiusToCentikelvin(c: celsius);\n  applyDelta(pointCk: startK, deltaK: warming)\n};",
+            "prompt": "Set `celsius` to 20 and `warming` to 80 to reach the boiling point of water.",
+            "hint": "20 °C + 80 K = 100 °C, which is exactly 373.15 K.",
+            "tryCode": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 80;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 25 °C is 298.15 K.\n  warmed.to(\"K\")\n};",
             "mode": "executable",
-            "expectedOutput": "int:37315"
+            "expectedOutput": "f64:0x4077526666666666"
           },
           "visualizer": {
             "kind": "units",
-            "title": "SI Dimension Vector & Affine Scale Visualizer"
-          },
-          "highlights": [
-            "Dividing meters by seconds automatically produces velocity (`m s^-1`).",
-            "Affine temperatures know the difference between an absolute temperature (`20 degC`) and a temperature change (`+5 K`).",
-            "Unit checking happens strictly at compile time — zero runtime bytes and zero slowdown."
-          ]
+            "title": "SI Dimension Vector & Affine Scale Visualizer",
+            "defaultConfig": {
+              "scenario": "kinetic_energy"
+            },
+            "presets": [
+              {
+                "label": "Kinetic Energy (J)",
+                "payload": {
+                  "scenario": "kinetic_energy"
+                }
+              },
+              {
+                "label": "Velocity (m/s)",
+                "payload": {
+                  "scenario": "velocity"
+                }
+              },
+              {
+                "label": "Point + Delta (Valid)",
+                "payload": {
+                  "scenario": "affine_ok"
+                }
+              },
+              {
+                "label": "Point + Point (Rejected)",
+                "payload": {
+                  "scenario": "affine_err"
+                }
+              }
+            ],
+            "guidance": "Inspect exact SI exponent cancellation across velocity, kinetic energy, and affine temperatures."
+          }
         },
         {
           "id": "tensors-ad",
           "anchor": "#tensors-ad",
           "title": "Exact Calculus & Automatic Differentiation",
           "bfsLevel": 3,
-          "summary": "Differentiate ordinary Zed functions automatically using built-in `derivative` or dual-number records — with exact slopes and zero finite-difference approximation error.",
+          "summary": "Differentiate ordinary Zed functions with the built-in `derivative`, or carry slopes by hand with dual numbers — both give exact slopes with zero approximation error.",
+          "highlights": [
+            "`derivative(f)` produces the exact derivative function — no step size to tune, no rounding from finite differences.",
+            "Dual numbers carry a value and its slope together through every operation — the idea behind automatic differentiation.",
+            "Explore the memory-layout visualizer below to see how Zed arranges tensors to avoid GPU memory-bank conflicts."
+          ],
           "example": {
-            "code": "//@control x slider min=0 max=10 step=1 label=\"Evaluation point x\"\n//@control returnSlope checkbox label=\"Show derivative f'(x) instead of f(x)\"\n//@output result number label=\"Evaluated value\"\ndualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\n\nevalQuadratic(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = 3 * sq.val + 2 * x + 1;\n  .tan = 3 * sq.tan + 2;\n}\n\nmain() -> int = {\n  x = 3;\n  returnSlope = true;\n  d = evalQuadratic(x:);\n  if returnSlope then d.tan else d.val\n};",
-            "expectedOutput": "int:20",
+            "code": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nmain() = {\n  x = 3;\n  .value = f(f64(x));\n  // No step size, no approximation: `derivative` returns the exact derivative function.\n  .slope = derivative(f)(f64(x));\n  .byHand = 6 * x + 2;\n};",
+            "expectedOutput": "record:{value=f64:0x4041000000000000,slope=f64:0x4034000000000000,byHand=int:20}",
             "expectedTypes": [
-              "main: () -> int"
+              "main: () -> {| byHand: 20, slope: f64, value: f64 |}"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Move `x` to 5 with `returnSlope = true` to confirm `f'(5) = 6(5) + 2 = 32` (then uncheck to see `f(5) = 86`).",
-            "hint": "Notice how `dualMul` encodes the product rule in just two lines.",
-            "tryCode": "//@control x slider min=0 max=10 step=1 label=\"Evaluation point x\"\n//@control returnSlope checkbox label=\"Show derivative f'(x) instead of f(x)\"\n//@output result number label=\"Evaluated value\"\ndualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\n\nevalQuadratic(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = 3 * sq.val + 2 * x + 1;\n  .tan = 3 * sq.tan + 2;\n}\n\nmain() -> int = {\n  x = 5;\n  returnSlope = true;\n  d = evalQuadratic(x:);\n  if returnSlope then d.tan else d.val\n};",
+            "prompt": "Move `x` to 5 and confirm that `derivative(f)` and the hand-derived formula both give `6 × 5 + 2 = 32`.",
+            "hint": "The value is f(5) = 75 + 10 + 1 = 86.",
+            "tryCode": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nmain() = {\n  x = 5;\n  .value = f(f64(x));\n  // No step size, no approximation: `derivative` returns the exact derivative function.\n  .slope = derivative(f)(f64(x));\n  .byHand = 6 * x + 2;\n};",
             "mode": "executable",
-            "expectedOutput": "int:32"
+            "expectedOutput": "record:{value=f64:0x4055800000000000,slope=f64:0x4040000000000000,byHand=int:32}"
           },
           "visualizer": {
             "kind": "tensor_layout",
-            "title": "Tensor Shape, Stride & XOR-Swizzle Visualizer"
-          },
-          "highlights": [
-            "Forward-mode dual numbers compute both `f(x)` and its exact slope `f'(x)` in one clean pass.",
-            "Unlike finite differences `(f(x + h) - f(x)) / h`, automatic differentiation has zero truncation or cancellation error.",
-            "Explore the tensor memory-layout visualizer below to see how Zed eliminates GPU shared-memory bank conflicts."
-          ]
+            "title": "How Tensors Are Laid Out in Memory",
+            "defaultConfig": {
+              "rows": 4,
+              "cols": 4,
+              "mode": "row_major"
+            },
+            "presets": [
+              {
+                "label": "Row by row",
+                "payload": {
+                  "rows": 4,
+                  "cols": 4,
+                  "mode": "row_major"
+                }
+              },
+              {
+                "label": "Column by column",
+                "payload": {
+                  "rows": 4,
+                  "cols": 4,
+                  "mode": "col_major"
+                }
+              },
+              {
+                "label": "Swizzled (no bank conflicts)",
+                "payload": {
+                  "rows": 4,
+                  "cols": 4,
+                  "mode": "xor_swizzle"
+                }
+              }
+            ],
+            "guidance": "Compare which memory bank each element lands in: the swizzled layout spreads a column across all banks so GPU threads never wait on each other."
+          }
         }
       ]
     },
     {
       "id": "systems",
       "anchor": "#systems",
-      "title": "4. Systems, Proofs & C/DLPack Interop",
+      "title": "5. Systems & Safety",
       "bfsLevel": 4,
-      "badge": "L4 Systems",
+      "badge": "Systems",
       "expandedByDefault": false,
-      "summary": "Systems-level predictability without manual memory hazards: persistent structural sharing with Perceus reuse, zero-byte `@erased` proof ghosts, and symmetric `O(N)` DAG C FFI with OS sandboxing.",
+      "summary": "Systems-level control without memory hazards: in-place memory reuse without a garbage collector, contracts that are proved and then erased, and C interop with overflow-proof integer types.",
       "topics": [
         {
           "id": "perceus-persistent",
           "anchor": "#perceus-persistent",
-          "title": "Perceus Reuse & Persistent Snapshots",
+          "title": "Memory Reuse Without a Garbage Collector",
           "bfsLevel": 4,
-          "summary": "Enjoy safe immutable snapshots without paying full-copy costs: shared collections copy only `O(log n)` path nodes, while unshared values reuse memory directly in place.",
+          "summary": "Keep old versions of your data safely, without paying for full copies: Zed shares unchanged parts between versions, and reuses memory in place the moment the old version is no longer needed.",
+          "highlights": [
+            "Keep an old snapshot while building a new version — no accidental sharing bugs, ever.",
+            "When nothing else refers to a value, Zed updates it in place automatically (this memory manager is called Perceus).",
+            "Memory is freed the instant its last use finishes: no garbage collector and no pauses."
+          ],
           "example": {
             "code": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 15;\n  keepSnapshot = true;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
             "expectedOutput": "int:135",
@@ -657,56 +924,74 @@
           },
           "experiment": {
             "prompt": "Set `newItem` to 40 and `keepSnapshot` to `false` so only `next` (`10 + 20 + 30 + 40 = 100`) is summed.",
-            "hint": "When `base` is dead after creating `next`, Perceus can reuse its storage without copying.",
+            "hint": "When `base` is no longer used after `next` is built, Zed reuses its storage in place instead of copying it.",
             "tryCode": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 40;\n  keepSnapshot = false;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
             "mode": "executable",
             "expectedOutput": "int:100"
           },
           "visualizer": {
             "kind": "persistent_tree",
-            "title": "Persistent WB(3,2) PAM Structural-Sharing Visualizer"
-          },
-          "highlights": [
-            "Keep an older snapshot alive while building a modified version — zero accidental aliasing bugs.",
-            "When nobody else holds a reference (`rc == 1`), Perceus reuses the old allocation in place automatically.",
-            "Explore the persistent tree visualizer below to see structural sharing in action."
-          ]
+            "title": "Shared Structure Between Versions",
+            "defaultConfig": {
+              "insertKey": 14
+            },
+            "presets": [
+              {
+                "label": "Insert 14 (right path)",
+                "payload": {
+                  "insertKey": 14
+                }
+              },
+              {
+                "label": "Insert 3 (left path)",
+                "payload": {
+                  "insertKey": 3
+                }
+              }
+            ],
+            "guidance": "Blue nodes are the few nodes copied for the new version; dashed links point to subtrees shared with the old one."
+          }
         },
         {
           "id": "contracts-erased",
           "anchor": "#contracts-erased",
-          "title": "Zero-Cost Contracts & `@erased` Ghost Fields",
+          "title": "Contracts That Are Proved, Then Erased",
           "bfsLevel": 4,
-          "summary": "Attach proof witnesses and algebraic contracts directly to structs and functions. Fields marked `@erased` help the compiler verify invariants and occupy zero bytes at runtime.",
+          "summary": "State facts about your functions with `@ensure`, and the compiler must prove them for every possible call. Proved contracts — and `@erased` specification-only declarations — cost nothing at runtime.",
+          "highlights": [
+            "`@ensure(...)` is checked by the compiler for every possible input, not just the ones your tests try.",
+            "A contract that cannot be proved stops the build, with a clear explanation.",
+            "`@erased` declarations exist only for specifications and proofs, and take zero bytes in the binary."
+          ],
           "example": {
-            "code": "//@control tag select options=\"1:Header (1)|2:Data (2)|3:Heartbeat (3)\" label=\"Packet tag\"\n//@control payload slider min=10 max=100 step=10 label=\"Payload size\"\n//@output result number label=\"Runtime checksum\"\n@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, payload: int }\n\nmain() -> int = {\n  tag = 2;\n  payload = 40;\n  pkt = Packet(tag:, payload:);\n  // GhostAudit exists for compile-time verification only (0 runtime bytes).\n  pkt.tag * 100 + pkt.payload\n};",
-            "expectedOutput": "int:240",
+            "code": "//@control x slider min=-50 max=150 step=10 label=\"Input value\"\n//@control lo slider min=0 max=50 step=5 label=\"Lower bound\"\n//@control hi slider min=50 max=100 step=5 label=\"Upper bound\"\n//@output result number label=\"Clamped value\"\n// `@ensure` states a fact the compiler must PROVE for every possible call.\n// Here it follows from the parameter ranges (lo is at most 50, hi at least 50),\n// so the check is discharged while compiling and costs nothing at runtime.\n@ensure(lo <= hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\n// `@erased` declarations are for specifications only: 0 bytes in the binary.\n@erased\nstruct AuditTrail { checks: int = 0 }\n\nmain() -> int = {\n  x = 140;\n  lo = 10;\n  hi = 90;\n  clampTo(x:, lo:, hi:)\n};",
+            "expectedOutput": "int:90",
             "expectedTypes": [
               "main: () -> int"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Select `tag = 3` (Heartbeat) and `payload = 80` to compute `3 * 100 + 80 = 380`.",
-            "hint": "Try reading `pkt.audit` in the editor — Zed rejects runtime reads of `@erased` fields!",
-            "tryCode": "//@control tag select options=\"1:Header (1)|2:Data (2)|3:Heartbeat (3)\" label=\"Packet tag\"\n//@control payload slider min=10 max=100 step=10 label=\"Payload size\"\n//@output result number label=\"Runtime checksum\"\n@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, payload: int }\n\nmain() -> int = {\n  tag = 3;\n  payload = 80;\n  pkt = Packet(tag:, payload:);\n  pkt.tag * 100 + pkt.payload\n};",
+            "prompt": "Set `x` to -30 and `lo` to 25. What does `clampTo` return?",
+            "hint": "-30 is below the lower bound, so the result is 25.",
+            "tryCode": "//@control x slider min=-50 max=150 step=10 label=\"Input value\"\n//@control lo slider min=0 max=50 step=5 label=\"Lower bound\"\n//@control hi slider min=50 max=100 step=5 label=\"Upper bound\"\n//@output result number label=\"Clamped value\"\n// `@ensure` states a fact the compiler must PROVE for every possible call.\n// Here it follows from the parameter ranges (lo is at most 50, hi at least 50),\n// so the check is discharged while compiling and costs nothing at runtime.\n@ensure(lo <= hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\n// `@erased` declarations are for specifications only: 0 bytes in the binary.\n@erased\nstruct AuditTrail { checks: int = 0 }\n\nmain() -> int = {\n  x = -30;\n  lo = 25;\n  hi = 90;\n  clampTo(x:, lo:, hi:)\n};",
             "mode": "executable",
-            "expectedOutput": "int:380"
-          },
-          "highlights": [
-            "`@erased` fields are checked at compile time and stripped away completely before code generation.",
-            "You cannot accidentally branch on or print an `@erased` value — Zed guarantees ghost data stays ghost.",
-            "Algebraic laws (`@law`) document and verify properties like commutativity or associativity."
-          ]
+            "expectedOutput": "int:25"
+          }
         },
         {
           "id": "c-ffi-dlpack",
           "anchor": "#c-ffi-dlpack",
           "title": "Clean C Interop, Headers & Overflow Safety",
           "bfsLevel": 4,
-          "summary": "Export Zed functions directly to C and C++ with `@export(\"c\")`. Zed generates verified C11 headers and checks fixed-width boundaries so integer overflows cannot sneak across the FFI boundary.",
+          "summary": "Export Zed functions to C and C++ with `@export(\"c\")`. Fixed-width integer types like `i32` are exact ranges, so Zed can prove that values crossing the boundary never overflow.",
+          "highlights": [
+            "`i32` is literally the range `int[-2147483648..=2147483647]`, so it maps straight onto C's `int32_t`.",
+            "Returning an unchecked `a + b` as `i32` is rejected, because the sum of two `i32` values can overflow.",
+            "Widening the result (`-> i64`) lets Zed prove the sum always fits — for every possible input."
+          ],
           "example": {
-            "code": "//@control left slider min=-100 max=100 step=10 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=10 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = 30;\n  right = 12;\n  addSafe(a: left, b: right)\n};",
+            "code": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = 30;\n  right = 12;\n  addSafe(a: left, b: right)\n};",
             "expectedOutput": "int:42",
             "expectedTypes": [
               "main: () -> int"
@@ -716,37 +1001,55 @@
           "experiment": {
             "prompt": "Set `left = -40` and `right = 90` — widening to `i64` handles every `i32` pair cleanly, producing `50`.",
             "hint": "Because every `i32 + i32` fits strictly inside `i64`, Zed proves zero overflow at compile time.",
-            "tryCode": "//@control left slider min=-100 max=100 step=10 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=10 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = -40;\n  right = 90;\n  addSafe(a: left, b: right)\n};",
+            "tryCode": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = -40;\n  right = 90;\n  addSafe(a: left, b: right)\n};",
             "mode": "executable",
             "expectedOutput": "int:50"
           },
           "visualizer": {
-            "kind": "dbsp",
-            "title": "DBSP Wave & Boundary Dataflow Visualizer"
-          },
-          "highlights": [
-            "Fixed-width types like `i32` map directly onto standard C types (`int32_t`) with checked ranges.",
-            "Trying to return an unchecked `a + b` as `i32` when inputs could overflow is rejected at compile time.",
-            "Widening the return type (`(a: i32, b: i32) -> i64`) lets Zed prove zero overflow across every possible 32-bit input."
-          ]
+            "kind": "type_lattice",
+            "title": "Machine Integers Are Ranges of Integers",
+            "defaultConfig": {
+              "focus": "domain"
+            },
+            "presets": [
+              {
+                "label": "u8 = int[0..=255]",
+                "payload": {
+                  "focus": "domain"
+                }
+              },
+              {
+                "label": "Removing a failure case",
+                "payload": {
+                  "focus": "narrow"
+                }
+              }
+            ],
+            "guidance": "Fixed-width types like `u8` are just ranges inside `int`, which is why Zed can check overflow exactly."
+          }
         }
       ]
     },
     {
       "id": "internals",
       "anchor": "#internals",
-      "title": "5. Deep Compiler & Verification Internals",
+      "title": "6. Under the Hood",
       "bfsLevel": 5,
-      "badge": "L5 Internals",
+      "badge": "Deep dive",
       "expandedByDefault": false,
-      "summary": "For compiler engineers and formal-methods enthusiasts: the semantic subtyping lattice, interleaved partial evaluation & Futamura projections, congruence-closure e-graphs, and the tiny Lean-verified TCB.",
+      "summary": "How Zed gets its speed and its guarantees: types as sets of values, one pure function that can run at compile time or at runtime, and optimizations you can independently check.",
       "topics": [
         {
           "id": "type-lattice-domains",
           "anchor": "#type-lattice-domains",
-          "title": "Flow-Sensitive Narrowing & Range Types",
+          "title": "Smart Narrowing & Range Types",
           "bfsLevel": 5,
-          "summary": "Zed tracks exact integer intervals and automatically narrows variable types inside every `if` and `match` branch — eliminating redundant checks and proving branches safe.",
+          "summary": "Zed tracks the exact range of every integer and narrows it inside each `if` branch — so checks you have already made never need repeating, and impossible failures disappear.",
+          "highlights": [
+            "After `if x != 0`, Zed knows `x` is not zero inside that branch — so `100 div x` needs no `#divByZero` handling.",
+            "Types are sets: `int[1..]` is \"every integer from 1 up\", and branches intersect these sets automatically.",
+            "Explore the visualizer below to see how ranges and failure cases nest inside each other."
+          ],
           "example": {
             "code": "//@control value slider min=-10 max=10 step=1 label=\"Input x (try negative, 0, positive)\"\n//@output result badge label=\"Narrowed result\"\n// Inside `x != 0`, Zed proves `x` cannot be zero, so `100 div x` needs no fallback!\nsafeScale(x: int) -> int =\n  if x != 0 then 100 div x else 0;\n\nmain() -> int = {\n  value = 5;\n  safeScale(x: value)\n};",
             "expectedOutput": "int:20",
@@ -764,67 +1067,80 @@
           },
           "visualizer": {
             "kind": "type_lattice",
-            "title": "Interactive Set-Theoretic Subtyping & Narrowing Lattice"
-          },
-          "highlights": [
-            "Checking `if x > 0` narrows `x` to `int[1..]` inside the `then` branch automatically.",
-            "Checking `else if x < 0` leaves `x` narrowed to the exact singleton `0` in the final `else` branch!",
-            "Explore the type lattice visualizer below to inspect subset and difference relationships."
-          ]
+            "title": "How Types Nest and Narrow",
+            "defaultConfig": {
+              "focus": "domain"
+            },
+            "presets": [
+              {
+                "label": "u8 is a range of int",
+                "payload": {
+                  "focus": "domain"
+                }
+              },
+              {
+                "label": "Handling a failure",
+                "payload": {
+                  "focus": "narrow"
+                }
+              }
+            ],
+            "guidance": "Compare `u8 = int[0..=255]` sitting inside `int` with how handling `#divByZero` removes it from a result type."
+          }
         },
         {
           "id": "interleaved-pe",
           "anchor": "#interleaved-pe",
-          "title": "Compile-Time Partial Evaluation (`mix`)",
+          "title": "Universal Partial Evaluation",
           "bfsLevel": 5,
-          "summary": "Write clean, general, parameterized code and let Zed specialize known configuration constants at compile time — turning flexible helpers into zero-overhead fast paths.",
+          "summary": "One ordinary pure function can run while compiling, once at startup, or every time at runtime — Zed picks the earliest moment its inputs are known. Checks vanish, tables get precomputed, and even the runtime is tailored to each target.",
+          "highlights": [
+            "No separate compile-time dialect: the same `brighten` function folds to a constant, fills a lookup table, or runs live.",
+            "A 256-entry table is computed by the compiler and stored in the binary's read-only data — zero heap, zero startup cost.",
+            "Target knowledge is just another known input: single-core, Wasm, and kernel builds drop threads and the scheduler entirely."
+          ],
           "example": {
-            "code": "//@control inputVal slider min=1 max=20 step=1 label=\"Input sample\"\n//@control factor radio options=\"1:Identity (1x)|3:Triple (3x)|5:5x Boost\" label=\"Compile-time factor\"\n//@output result number label=\"Specialized output\"\nscaleAndShift(x: int, factor: int, shift: int) -> int =\n  (x * factor + shift) + (x * 0);\n\nmain() -> int = {\n  inputVal = 7;\n  factor = 3;\n  a = scaleAndShift(x: inputVal, factor:, shift: 0);\n  b = scaleAndShift(x: inputVal + 1, factor:, shift: 0);\n  a + b\n};",
-            "expectedOutput": "int:45",
+            "code": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nmain() = {\n  reading = 200;\n  .folded = KNOWN;\n  .fromTable = TABLE[reading] else #outOfBounds -> 0;\n  .direct = brighten(reading);\n  .agree = fromTable == direct;\n};",
+            "expectedOutput": "record:{folded=int:100,fromTable=int:156,direct=int:156,agree=bool:true}",
             "expectedTypes": [
-              "main: () -> int"
+              "main: () -> {| agree: bool, direct: int, folded: 100, fromTable: int |}"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Select `factor = 5` with `inputVal = 7` to compute `(7 * 5) + (8 * 5) = 75`.",
-            "hint": "Even with `+ (x * 0)` in the formula, the optimizer proves it equals `0` and eliminates it cleanly.",
-            "tryCode": "//@control inputVal slider min=1 max=20 step=1 label=\"Input sample\"\n//@control factor radio options=\"1:Identity (1x)|3:Triple (3x)|5:5x Boost\" label=\"Compile-time factor\"\n//@output result number label=\"Specialized output\"\nscaleAndShift(x: int, factor: int, shift: int) -> int =\n  (x * factor + shift) + (x * 0);\n\nmain() -> int = {\n  inputVal = 7;\n  factor = 5;\n  a = scaleAndShift(x: inputVal, factor:, shift: 0);\n  b = scaleAndShift(x: inputVal + 1, factor:, shift: 0);\n  a + b\n};",
+            "prompt": "Set `reading` to 255. Do the lookup table and the direct call still agree?",
+            "hint": "255 × 255 div 255 = 255, and the table entry is exactly the same number — computed long before the program ran.",
+            "tryCode": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nmain() = {\n  reading = 255;\n  .folded = KNOWN;\n  .fromTable = TABLE[reading] else #outOfBounds -> 0;\n  .direct = brighten(reading);\n  .agree = fromTable == direct;\n};",
             "mode": "executable",
-            "expectedOutput": "int:75"
-          },
-          "highlights": [
-            "Repeated calls with constant settings fold away at compile time without duplicating source code.",
-            "Algebraic identities like `x + 0 == x` and `x * 1 == x` simplify automatically during specialization.",
-            "Both before and after partial evaluation, Zed guarantees bit-identical answers."
-          ]
+            "expectedOutput": "record:{folded=int:100,fromTable=int:255,direct=int:255,agree=bool:true}"
+          }
         },
         {
           "id": "egraph-certs-zir",
           "anchor": "#egraph-certs-zir",
-          "title": "Certified Optimizations & Machine-Checked Safety",
+          "title": "Optimizations You Can Check",
           "bfsLevel": 5,
-          "summary": "Every algebraic simplification and bounds proof in Zed's optimizer produces a compact certificate checked by a tiny verifier whose soundness is formally proved in Lean 4.",
+          "summary": "Zed's optimizer rewrites your math into faster forms — and every rewrite comes with a small certificate that a tiny, independently verified checker confirms before any machine code is produced.",
+          "highlights": [
+            "Rewrites like `(x + x) + (x * 0)` → `2 * x` are only accepted with a certificate showing they are equal.",
+            "The checker is small enough that its correctness is proved with a proof assistant (Lean 4).",
+            "You get aggressive optimization without having to trust thousands of lines of optimizer code."
+          ],
           "example": {
-            "code": "//@control x slider min=-20 max=20 step=1 label=\"Test value x\"\n//@output result status label=\"Algebraic identity holds?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() -> bool = {\n  x = 9;\n  unsimplified(x:) == simplified(x:)\n};",
-            "expectedOutput": "bool:true",
+            "code": "//@control lo slider min=-1000 max=0 step=100 label=\"Test from\"\n//@control hi slider min=0 max=1000 step=100 label=\"Test up to\"\n//@output agree number label=\"Inputs where both forms agree\"\n//@output total number label=\"Inputs tested\"\n//@output identityHolds status label=\"(x + x) + (x * 0) == 2x everywhere tested?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() = {\n  lo = -100;\n  hi = 100;\n  checked = loop i {\n    initial .agree = 0;\n    initial .total = 0;\n    while lo + i <= hi;\n    x = lo + i;\n    agree' = if unsimplified(x) == simplified(x) then agree + 1 else agree;\n    total' = total + 1;\n  };\n  .agree = checked.agree;\n  .total = checked.total;\n  .identityHolds = checked.agree == checked.total;\n};",
+            "expectedOutput": "record:{agree=int:201,total=int:201,identityHolds=bool:true}",
             "expectedTypes": [
-              "main: () -> bool"
+              "main: () -> {| agree: int, identityHolds: bool, total: int |}"
             ],
             "parseCheck": true
           },
           "experiment": {
-            "prompt": "Slide `x` to `-14` and verify the algebraic identity holds for negative integers as well.",
-            "hint": "Try editing `simplified` to `x * 3` in the editor — the output badge immediately flips to `false`!",
-            "tryCode": "//@control x slider min=-20 max=20 step=1 label=\"Test value x\"\n//@output result status label=\"Algebraic identity holds?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() -> bool = {\n  x = -14;\n  unsimplified(x:) == simplified(x:)\n};",
+            "prompt": "Set `lo` to -500 and `hi` to 500 and confirm the identity still holds for all 1,001 inputs.",
+            "hint": "Then try breaking `simplified` on purpose and watch the agreement count drop.",
+            "tryCode": "//@control lo slider min=-1000 max=0 step=100 label=\"Test from\"\n//@control hi slider min=0 max=1000 step=100 label=\"Test up to\"\n//@output agree number label=\"Inputs where both forms agree\"\n//@output total number label=\"Inputs tested\"\n//@output identityHolds status label=\"(x + x) + (x * 0) == 2x everywhere tested?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() = {\n  lo = -500;\n  hi = 500;\n  checked = loop i {\n    initial .agree = 0;\n    initial .total = 0;\n    while lo + i <= hi;\n    x = lo + i;\n    agree' = if unsimplified(x) == simplified(x) then agree + 1 else agree;\n    total' = total + 1;\n  };\n  .agree = checked.agree;\n  .total = checked.total;\n  .identityHolds = checked.agree == checked.total;\n};",
             "mode": "executable",
-            "expectedOutput": "bool:true"
-          },
-          "highlights": [
-            "Algebraic rewrites (like `(x + x) + (x * 0) -> 2 * x`) are checked against formal rewrite certificates.",
-            "A tiny independent verifier validates optimizer output before native code generation.",
-            "You get aggressive optimization without blindly trusting thousands of lines of compiler rewrite rules."
-          ]
+            "expectedOutput": "record:{agree=int:1001,total=int:1001,identityHolds=bool:true}"
+          }
         }
       ]
     }

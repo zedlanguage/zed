@@ -5,11 +5,11 @@
   "bfsLevel": 1,
   "anchor": "#structs-unions-match",
   "title": "Structs, `with` Updates & Exhaustive `match`",
-  "summary": "Model domain data with immutable structs, produce updated copies cleanly using `with { ... }`, and handle every variant safely using exhaustive `match` expressions.",
+  "summary": "Model your data with immutable structs, make updated copies with `with { ... }`, and handle every case of a union safely with `match` — the compiler checks nothing is forgotten.",
   "highlights": [
-    "Structs are immutable values — `point with { x: 10 }` returns an updated copy without mutating the original.",
-    "Structural unions combine tags and structs naturally using `|`.",
-    "`match` checks at compile time that every possible case is covered."
+    "Structs never change: `p with { x = 10 }` returns an updated copy, and when nobody else uses the old one Zed reuses its memory in place.",
+    "Unions like `#east | #north | #diag` list every possible case right in the type.",
+    "`match` must cover every case — add a new one and the compiler points to every place that needs updating."
   ],
   "prerequisites": [
     "bindings-blocks",
@@ -31,11 +31,11 @@
   ],
   "examples": [
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "structs-with-and-match",
       "title": "Move a 2D point using `with` and `match`",
       "description": "Applies a chosen movement command to an immutable Point struct and computes its distance from (0, 0).",
-      "mode": "executable",
-      "parityCheck": false,
       "code": "//@control stepSize slider min=1 max=10 step=1 label=\"Step size\"\n//@control moveDir radio options=\"#east:East (+x)|#north:North (+y)|#diag:Diagonal (+x,+y)\" label=\"Direction\"\n//@output result number label=\"Manhattan distance from origin\"\nstruct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\ntype Move = #east | #north | #diag;\n\nstep(p: Point, dir: Move, dist: int) -> Point = match dir {\n  #east -> p with { x = p.x + dist },\n  #north -> p with { y = p.y + dist },\n  #diag -> p with { x = p.x + dist, y = p.y + dist },\n};\n\nmain() -> int = {\n  origin = Point(x: 3, y: 4);\n  stepSize = 5;\n  moveDir = #east;\n  moved = step(p: origin, dir: moveDir, dist: stepSize);\n  moved.manhattan()\n};",
       "expectedOutput": "int:12",
       "expectedTypes": [
