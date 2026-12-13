@@ -431,3 +431,7 @@ fn scan_region_tree(
     }
     (thetas, intra_applies)
 }
+
+#[cfg(test)]
+#[path = "contify_scc_check_tests.rs"]
+mod tests;
