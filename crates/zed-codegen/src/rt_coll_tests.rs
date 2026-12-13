@@ -751,3 +751,47 @@ fn rt_flat_vec_shims_and_oom_paths() {
         assert_eq!((*oc2).heap.live_objects(), 0);
     }
 }
+
+#[test]
+fn wave_o16_large_record_heap_pairs_and_rope_bytes_len() {
+    use crate::rt_atoms::zed_jit_record_make_owned;
+    let at = AtomTable::default();
+    let mut ctx = RtContext::new(64);
+    let (c, a) = (&raw mut ctx, &raw const at);
+    // SAFETY: `c` and `a` are valid live pointers for this test.
+    unsafe {
+        // 17-field record exercises SmallPairsBuf::Heap + fallback unpack_record_pairs.
+        let mut items = Vec::with_capacity(34);
+        for k in 0u32..17 {
+            items.push(Word::atom(100 + k));
+            items.push(Word::int(i64::from(k)));
+        }
+        let rec17 = zed_jit_record_make_owned(c, a, items.as_ptr(), items.len());
+        assert!(rec17.is_heap_ptr());
+        let _ = (*c).heap.dec_rc(rec17);
+        // Duplicate key triggers alloc_record_sorted_owned -> Ok(None) -> unpack_record_pairs.
+        let dup = [Word::atom(20), Word::int(1), Word::atom(20), Word::int(2)];
+        let rec_dup = zed_jit_record_make_owned(c, a, dup.as_ptr(), dup.len());
+        assert!(rec_dup.is_heap_ptr());
+        let _ = (*c).heap.dec_rc(rec_dup);
+        // Non-atom key triggers unpack_record_pairs -> None -> type_mismatch.
+        let bad_k = [Word::int(1), Word::int(2)];
+        assert_eq!(
+            zed_jit_record_make_owned(c, a, bad_k.as_ptr(), bad_k.len()),
+            Word::atom(at.type_mismatch)
+        );
+        // Cover flat_concat fast path + RopeLeaf + BytesSlice in rt_coll::word_len_u128.
+        let fl1 = (*c).heap.alloc_flat_i64(&[1, 2], 2).unwrap_or(Word::unit());
+        let fl2 = (*c).heap.alloc_flat_i64(&[3, 4], 2).unwrap_or(Word::unit());
+        let fl3 = c2(zed_jit_pvec_concat_owned, c, a, fl1, fl2);
+        assert_eq!(c1(zed_jit_len, c, a, fl3), Word::int(4));
+        let _ = (*c).heap.dec_rc(fl3);
+        let rope = (*c).heap.alloc_rope_leaf("hello").unwrap_or(Word::unit());
+        assert_eq!(c1(zed_jit_len, c, a, rope), Word::int(5));
+        let _ = (*c).heap.dec_rc(rope);
+        let bs = (*c).heap.alloc_bytes(b"abc").unwrap_or(Word::unit());
+        assert_eq!(c1(zed_jit_len, c, a, bs), Word::int(3));
+        let _ = (*c).heap.dec_rc(bs);
+        assert_eq!((*c).heap.live_objects(), 0);
+    }
+}
