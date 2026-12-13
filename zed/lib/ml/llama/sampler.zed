@@ -39,7 +39,7 @@ sample_greedy(logits: [f64]) -> int {
       initial .best_val = get_f64(logits, 0, 0.0);
       while i < n;
       v = get_f64(logits, i, 0.0);
-      if v > best_val {
+      if v == v && (best_val != best_val || v > best_val) {
         best_idx' = i;
         best_val' = v;
       };

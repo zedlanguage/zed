@@ -12,9 +12,6 @@ import transforms.{get_f64, get_row, set_f64};
 /// - [r]: Upper-triangular factor `R` of shape `[n, n]`.
 struct QrResult { q: [[f64]], r: [[f64]] }
 
-/// Reads matrix `[[f64]]` at [idx] from batch [bm] with default `[]`.
-local get_mat(bm: [[[f64]]], idx: int) -> [[f64]] = bm[idx] else #outOfBounds -> [];
-
 /// Reads scalar `m[r][c]` with default `0.0`.
 local mat_at(m: [[f64]], r: int, c: int) -> f64 = get_f64(get_row(m, r), c);
 
@@ -83,7 +80,7 @@ btranspose(batch: [[[f64]]]) -> [[[f64]]] | #dimensionMismatch {
     initial .ok = true;
     initial .out: [[[f64]]] = [];
     while i < batch.len && ok;
-    match mat_transpose(get_mat(batch, i)) {
+    match mat_transpose(batch[i] else #outOfBounds -> []) {
       #dimensionMismatch -> {
         ok' = false;
       },
@@ -113,7 +110,7 @@ btrace(batch: [[[f64]]]) -> [f64] | #dimensionMismatch {
     initial .ok = true;
     initial .out: [f64] = [];
     while i < batch.len && ok;
-    match mat_trace(get_mat(batch, i)) {
+    match mat_trace(batch[i] else #outOfBounds -> []) {
       #dimensionMismatch -> {
         ok' = false;
       },
@@ -148,7 +145,7 @@ bmatvec(as_: [[[f64]]], xs: [[f64]]) -> [[f64]] | #dimensionMismatch {
       initial .ok = true;
       initial .out: [[f64]] = [];
       while i < as_.len && ok;
-      match mat_vec(get_mat(as_, i), get_row(xs, i)) {
+      match mat_vec(as_[i] else #outOfBounds -> [], get_row(xs, i)) {
         #dimensionMismatch -> {
           ok' = false;
         },
@@ -193,7 +190,7 @@ bmatmul(as_: [[[f64]]], bs: [[[f64]]]) -> [[[f64]]] | #dimensionMismatch {
       initial .ok = true;
       initial .out: [[[f64]]] = [];
       while i < as_.len && ok;
-      match mat_mul(get_mat(as_, i), get_mat(bs, i)) {
+      match mat_mul(as_[i] else #outOfBounds -> [], bs[i] else #outOfBounds -> []) {
         #dimensionMismatch -> {
           ok' = false;
         },
@@ -219,7 +216,12 @@ cholesky_2d(a: [[f64]]) -> [[f64]] | #dimensionMismatch | #notPositiveDefinite {
         initial .row: [f64] = [];
         while j < n && rok;
         if j > i {
-          row' = row.push(0.0);
+          diff = fabs(mat_at(a, i, j) - mat_at(a, j, i));
+          if diff > 1.0e-12 || diff != diff {
+            rok' = false;
+          } else {
+            row' = row.push(0.0);
+          };
         } else if j == i {
           diag = mat_at(a, i, i)
             - loop k {
@@ -259,7 +261,7 @@ bcholesky(batch: [[[f64]]]) -> [[[f64]]] | #dimensionMismatch | #notPositiveDefi
     initial .err = 0;
     initial .out: [[[f64]]] = [];
     while i < batch.len && err == 0;
-    match cholesky_2d(get_mat(batch, i)) {
+    match cholesky_2d(batch[i] else #outOfBounds -> []) {
       #dimensionMismatch -> {
         err' = 1;
       },
@@ -283,7 +285,7 @@ solve_lower(l: [[f64]], b: [f64]) -> [f64] | #dimensionMismatch | #notPositiveDe
       initial .y: [f64] = [];
       while i < n && ok;
       d = mat_at(l, i, i);
-      if fabs(d) <= 1.0e-14 {
+      if fabs(d) <= 1.0e-14 || d != d {
         ok' = false;
       } else {
         dot = loop j {
@@ -313,7 +315,7 @@ solve_upper(u: [[f64]], y: [f64]) -> [f64] | #dimensionMismatch | #notPositiveDe
       while step < n && ok;
       i = n - 1 - step;
       d = mat_at(u, i, i);
-      if fabs(d) <= 1.0e-14 {
+      if fabs(d) <= 1.0e-14 || d != d {
         ok' = false;
       } else {
         dot = loop j {
@@ -350,7 +352,7 @@ bsolve_spd(as_: [[[f64]]], bs: [[f64]]) -> [[f64]] | #dimensionMismatch | #notPo
       initial .err = 0;
       initial .out: [[f64]] = [];
       while i < as_.len && err == 0;
-      match solve_spd(get_mat(as_, i), get_row(bs, i)) {
+      match solve_spd(as_[i] else #outOfBounds -> [], get_row(bs, i)) {
         #dimensionMismatch -> {
           err' = 1;
         },
@@ -407,7 +409,7 @@ qr_mgs(a: [[f64]]) -> QrResult | #dimensionMismatch | #singularMatrix {
           s' = s + vr * vr;
         }.s,
       );
-      if norm <= 1.0e-14 {
+      if norm <= 1.0e-14 || norm != norm {
         ok' = false;
       } else {
         qj = loop r {
@@ -438,7 +440,7 @@ bqr_mgs(batch: [[[f64]]]) -> [QrResult] | #dimensionMismatch | #singularMatrix {
     initial .err = 0;
     initial .out: [QrResult] = [];
     while i < batch.len && err == 0;
-    match qr_mgs(get_mat(batch, i)) {
+    match qr_mgs(batch[i] else #outOfBounds -> []) {
       #dimensionMismatch -> {
         err' = 1;
       },

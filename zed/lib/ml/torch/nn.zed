@@ -233,24 +233,32 @@ online_softmax_rows(x: Tensor) -> Tensor | #shapeMismatch {
       initial .out: [f64] = [];
       while r < rows;
       base = r * cols;
+      neg_inf = -1.0 / 0.0;
       stats = loop j {
-        initial .m = get_f64(xc.data, base);
+        initial .m = neg_inf;
         initial .l = 0.0;
+        initial .has_nan = false;
         while j < cols;
         v = get_f64(xc.data, base + j);
-        if j == 0 {
-          l' = 1.0;
-        } else if v > m {
-          l' = l * exp(m - v) + 1.0;
-          m' = v;
-        } else {
-          l' = l + exp(v - m);
+        if v != v {
+          has_nan' = true;
+        } else if v > neg_inf {
+          if v > m {
+            l' = (if l == 0.0 then 0.0 else l * exp(m - v)) + 1.0;
+            m' = v;
+          } else {
+            l' = l + exp(v - m);
+          };
         };
       };
       out' = loop j {
         initial .acc = out;
         while j < cols;
-        acc' = acc.push(exp(get_f64(xc.data, base + j) - stats.m) / stats.l);
+        v = get_f64(xc.data, base + j);
+        p = if stats.has_nan { 0.0 / 0.0 } else if stats.l == 0.0 || v == neg_inf { 0.0 } else {
+          exp(v - stats.m) / stats.l
+        };
+        acc' = acc.push(p);
       }.acc;
     }.out;
     Tensor(shape: [rows, cols], strides: [cols, 1], offset: 0, data: buf)
@@ -263,7 +271,7 @@ online_softmax_rows(x: Tensor) -> Tensor | #shapeMismatch {
 /// - [q]: Query matrix `[seq_q, d_k]`.
 /// - [k]: Key matrix `[seq_k, d_k]`.
 /// - [v]: Value matrix `[seq_k, d_v]`.
-/// - [causal]: When `true`, masks positions `j > i` with `-1.0e9`.
+/// - [causal]: When `true`, masks positions `j > i` with `-Inf`.
 scaled_dot_product_attention(q: Tensor, k: Tensor, v: Tensor, causal: bool) -> Tensor | #shapeMismatch {
   if q.shape.len != 2 || k.shape.len != 2 || v.shape.len != 2 { #shapeMismatch } else {
     sq = get_int(q.shape, 0);
@@ -279,7 +287,7 @@ scaled_dot_product_attention(q: Tensor, k: Tensor, v: Tensor, causal: bool) -> T
         while idx < sq * sk;
         i = idx div sk else #divByZero -> 0;
         j = idx mod sk else #divByZero -> 0;
-        val = if causal && j > i { -1.0e9 } else {
+        val = if causal && j > i { -1.0 / 0.0 } else {
           loop p {
             initial .s = 0.0;
             while p < dk;

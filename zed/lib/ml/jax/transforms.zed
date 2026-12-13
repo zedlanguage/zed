@@ -105,11 +105,13 @@ vmap_grad_vec(f: [f64] -> f64, batch: [[f64]], eps: f64) -> [[f64]] = vmap_vec(
 );
 
 /// Maximum absolute discrepancy between [analytic] and [numeric] gradient vectors.
-grad_max_error(analytic: [f64], numeric: [f64]) -> f64 = loop i {
-  initial .mx = 0.0;
-  while i < analytic.len;
-  d = fabs(get_f64(analytic, i) - get_f64(numeric, i));
-  if d > mx {
-    mx' = d;
-  };
-}.mx;
+grad_max_error(analytic: [f64], numeric: [f64]) -> f64 = if analytic.len != numeric.len { 1.0 / 0.0 } else {
+  loop i {
+    initial .mx = 0.0;
+    while i < analytic.len;
+    d = fabs(get_f64(analytic, i) - get_f64(numeric, i));
+    if d != d || d > mx {
+      mx' = d;
+    };
+  }.mx
+};

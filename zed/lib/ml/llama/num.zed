@@ -314,17 +314,15 @@ f64_to_f16_bits(x: f64) -> int[0..=65535] {
   raw = if !(x == x) { 0x7E00 } else if x == 0.0 { 0 } else {
     sign = if x < 0.0 then 0x8000 else 0;
     mag = fabs(x);
-    if mag >= 65504.0 { bitOr(sign, 0x7BFF) } else if mag < pow2_f64(-24) { sign } else {
+    if mag >= 65504.0 { bitOr(sign, 0x7BFF) } else if mag < pow2_f64(-14) {
+      sub = round_clamp_int(mag * pow2_f64(24), 0, 1024);
+      if sub == 1024 then bitOr(sign, 0x0400) else bitOr(sign, sub)
+    } else {
       (m, e) = norm_pos_f64(mag);
-      if e < -14 {
-        sub = round_clamp_int(mag * pow2_f64(24), 0, 1023);
-        bitOr(sign, sub)
-      } else {
-        frac = round_clamp_int((m - 1.0) * 1024.0, 0, 1024);
-        e2 = if frac == 1024 then e + 1 else e;
-        f2 = if frac == 1024 then 0 else frac;
-        if e2 > 15 { bitOr(sign, 0x7BFF) } else { bitOr(sign, bitOr(shl(e2 + 15, 10), f2)) }
-      }
+      frac = round_clamp_int((m - 1.0) * 1024.0, 0, 1024);
+      e2 = if frac == 1024 then e + 1 else e;
+      f2 = if frac == 1024 then 0 else frac;
+      if e2 > 15 { bitOr(sign, 0x7BFF) } else { bitOr(sign, bitOr(shl(e2 + 15, 10), f2)) }
     }
   };
   if raw < 0 then 0 else if raw > 65535 then 65535 else raw
@@ -346,17 +344,15 @@ f64_to_f32_bits(x: f64) -> int {
   if !(x == x) { 0x7FC00000 } else if x == 0.0 { 0 } else {
     sign = if x < 0.0 then 0x80000000 else 0;
     mag = fabs(x);
-    if mag >= 3.4028234663852886e38 { bitOr(sign, 0x7F7FFFFF) } else if mag < pow2_f64(-149) { sign } else {
+    if mag >= 3.4028234663852886e38 { bitOr(sign, 0x7F7FFFFF) } else if mag < pow2_f64(-126) {
+      sub = round_clamp_int(mag * pow2_f64(149), 0, 0x800000);
+      if sub == 0x800000 then bitOr(sign, 0x00800000) else bitOr(sign, sub)
+    } else {
       (m, e) = norm_pos_f64(mag);
-      if e < -126 {
-        sub = round_clamp_int(mag * pow2_f64(149), 0, 0x7FFFFF);
-        bitOr(sign, sub)
-      } else {
-        frac = round_clamp_int((m - 1.0) * 8388608.0, 0, 8388608);
-        e2 = if frac == 8388608 then e + 1 else e;
-        f2 = if frac == 8388608 then 0 else frac;
-        if e2 > 127 { bitOr(sign, 0x7F7FFFFF) } else { bitOr(sign, bitOr(shl(e2 + 127, 23), f2)) }
-      }
+      frac = round_clamp_int((m - 1.0) * 8388608.0, 0, 8388608);
+      e2 = if frac == 8388608 then e + 1 else e;
+      f2 = if frac == 8388608 then 0 else frac;
+      if e2 > 127 { bitOr(sign, 0x7F7FFFFF) } else { bitOr(sign, bitOr(shl(e2 + 127, 23), f2)) }
     }
   }
 }
@@ -364,16 +360,49 @@ f64_to_f32_bits(x: f64) -> int {
 /// Decodes OCP MX `E8M0` shared block exponent [e8m0] (`0..=255`; `255` = NaN) to `2^(e8m0 - 127)`.
 e8m0_to_f64(e8m0: Byte) -> f64 = if e8m0 == 255 then 0.0 / 0.0 else pow2_f64(e8m0 - 127);
 
-/// Encodes non-negative block max-magnitude [amax] into OCP MX `E8M0` scale byte (`0..=254`) for max
-/// representable element value [max_elem] (e.g. `6.0` for `FP4 E2M1`).
+/// Decodes IEEE-754 binary64 bit pattern [bits] (`0..=0xFFFFFFFFFFFFFFFF`) to `f64`.
+f64_bits_to_f64(bits: int) -> f64 {
+  u = bitAnd(bits, 0xFFFF_FFFF_FFFF_FFFF);
+  sign = if bitAnd(shr(u, 63), 1) == 1 then -1.0 else 1.0;
+  exp = bitAnd(shr(u, 52), 2047);
+  mant = bitAnd(u, 0x000F_FFFF_FFFF_FFFF);
+  if exp == 0 { if mant == 0 then 0.0 * sign else sign * f64(mant) * pow2_f64(-1074) } else if exp == 2047 {
+    if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0
+  } else { sign * (1.0 + f64(mant) / 4503599627370496.0) * pow2_f64(exp - 1023) }
+}
+
+/// Encodes `f64` [x] into IEEE-754 binary64 bit pattern (`0..=0xFFFFFFFFFFFFFFFF`).
+f64_to_f64_bits(x: f64) -> int {
+  if !(x == x) { 0x7FF8_0000_0000_0000 } else if x == 0.0 { 0 } else {
+    sign = if x < 0.0 then 0x8000_0000_0000_0000 else 0;
+    mag = fabs(x);
+    if !is_finite_f64(mag) { bitOr(sign, 0x7FF0_0000_0000_0000) } else if mag < pow2_f64(-1022) {
+      sub = round_clamp_int(mag * pow2_f64(1074), 0, 0x0010_0000_0000_0000);
+      bitOr(sign, sub)
+    } else {
+      (m, e) = norm_pos_f64(mag);
+      frac = round_clamp_int((m - 1.0) * 4503599627370496.0, 0, 0x0010_0000_0000_0000);
+      e2 = if frac == 0x0010_0000_0000_0000 then e + 1 else e;
+      f2 = if frac == 0x0010_0000_0000_0000 then 0 else frac;
+      if e2 > 1023 { bitOr(sign, 0x7FF0_0000_0000_0000) } else { bitOr(sign, bitOr(shl(e2 + 1023, 52), f2)) }
+    }
+  }
+}
+
+/// Encodes non-negative block max-magnitude [amax] into OCP MX `E8M0` scale byte (`0..=254`; `255` for
+/// non-finite inputs) for max representable element value [max_elem] (e.g. `6.0` for `FP4 E2M1`).
 f64_to_e8m0(amax: f64, max_elem: f64) -> Byte {
-  if !(amax > 0.0) || !(max_elem > 0.0) { 0 } else {
+  if !is_finite_f64(amax) || !is_finite_f64(max_elem) { 255 } else if !(amax > 0.0) || !(max_elem > 0.0) {
+    0
+  } else {
     ratio = amax / max_elem;
-    (_, e) = norm_pos_f64(ratio);
-    // Use ceiling power-of-two so scaled elements stay within `[-max_elem, +max_elem]`.
-    e_ceil = if pow2_f64(e) < ratio then e + 1 else e;
-    biased = e_ceil + 127;
-    if biased < 0 then 0 else if biased > 254 then 254 else biased
+    if !is_finite_f64(ratio) { 254 } else if !(ratio > 0.0) { 0 } else {
+      (_, e) = norm_pos_f64(ratio);
+      // Use ceiling power-of-two so scaled elements stay within `[-max_elem, +max_elem]`.
+      e_ceil = if pow2_f64(e) < ratio then e + 1 else e;
+      biased = e_ceil + 127;
+      if biased < 0 then 0 else if biased > 254 then 254 else biased
+    }
   }
 }
 

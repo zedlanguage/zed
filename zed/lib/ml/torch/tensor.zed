@@ -279,7 +279,9 @@ broadcast_shapes(a: [int], b: [int]) -> [int] | #notBroadcastable {
     while i < rmax && ok;
     da = if i < ra then get_int(a, ra - 1 - i) else 1;
     db = if i < rb then get_int(b, rb - 1 - i) else 1;
-    if da == db {
+    if da < 0 || db < 0 {
+      ok' = false;
+    } else if da == db {
       rev' = rev.push(da);
     } else if da == 1 {
       rev' = rev.push(db);
@@ -309,7 +311,9 @@ broadcast_to(t: Tensor, target_shape: [int]) -> Tensor | #notBroadcastable {
       initial .st: [int] = [];
       while i < rk && ok;
       td = get_int(target_shape, i);
-      if i < pad {
+      if td < 0 {
+        ok' = false;
+      } else if i < pad {
         st' = st.push(0);
       } else {
         sd = get_int(t.shape, i - pad);

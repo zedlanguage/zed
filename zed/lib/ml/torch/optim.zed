@@ -53,9 +53,11 @@ adamw_step(params: Tensor, grad: Tensor, st: AdamWState, cfg: AdamWConfig) -> (T
   if !shapes_equal(params.shape, grad.shape) || st.m.len != n || st.v.len != n { #shapeMismatch } else {
     pc = tensor_contiguous(params);
     gc = tensor_contiguous(grad);
-    t = st.step + 1;
-    bc1 = 1.0 - pow_f64_int(cfg.beta1, t);
-    bc2 = 1.0 - pow_f64_int(cfg.beta2, t);
+    t = if st.step < 0 then 1 else st.step + 1;
+    bc1_raw = 1.0 - pow_f64_int(cfg.beta1, t);
+    bc2_raw = 1.0 - pow_f64_int(cfg.beta2, t);
+    bc1 = if bc1_raw == 0.0 then 1.0 else bc1_raw;
+    bc2 = if bc2_raw == 0.0 then 1.0 else bc2_raw;
     one_m_b1 = 1.0 - cfg.beta1;
     one_m_b2 = 1.0 - cfg.beta2;
     decay = 1.0 - cfg.lr * cfg.weight_decay;

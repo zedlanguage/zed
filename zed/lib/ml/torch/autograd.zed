@@ -12,6 +12,7 @@ import tensor.{
   get_f64,
   get_int,
   set_f64,
+  shapes_equal,
   tensor_contiguous,
   tensor_flat_offset,
   tensor_numel,
@@ -116,14 +117,16 @@ vec_dot(a: [f64], b: [f64]) -> f64 = loop i {
 }.s;
 
 /// Maximum absolute elementwise difference between vectors [a] and [b].
-vec_max_abs_diff(a: [f64], b: [f64]) -> f64 = loop i {
-  initial .mx = 0.0;
-  while i < a.len;
-  d = fabs(get_f64(a, i) - get_f64(b, i));
-  if d > mx {
-    mx' = d;
-  };
-}.mx;
+vec_max_abs_diff(a: [f64], b: [f64]) -> f64 = if a.len != b.len { 1.0 / 0.0 } else {
+  loop i {
+    initial .mx = 0.0;
+    while i < a.len;
+    d = fabs(get_f64(a, i) - get_f64(b, i));
+    if d != d || d > mx {
+      mx' = d;
+    };
+  }.mx
+};
 
 /// Computes the VJP/JVP transpose identity residual `|<J v, u> - <v, J^T u>|`.
 vjp_transpose_error(jv: [f64], u: [f64], v: [f64], jtu: [f64]) -> f64 = fabs(
@@ -133,7 +136,7 @@ vjp_transpose_error(jv: [f64], u: [f64], v: [f64], jtu: [f64]) -> f64 = fabs(
 /// Reverse-mode VJP for `gelu_f64` applied elementwise to [x] with upstream cotangent [dy].
 gelu_vjp(x: Tensor, dy: Tensor) -> Tensor | #shapeMismatch {
   n = tensor_numel(x);
-  if n != tensor_numel(dy) { #shapeMismatch } else {
+  if !shapes_equal(x.shape, dy.shape) { #shapeMismatch } else {
     buf = loop i {
       initial .out: [f64] = [];
       while i < n;
@@ -148,7 +151,7 @@ gelu_vjp(x: Tensor, dy: Tensor) -> Tensor | #shapeMismatch {
 /// Reverse-mode VJP for `silu_f64` applied elementwise to [x] with upstream cotangent [dy].
 silu_vjp(x: Tensor, dy: Tensor) -> Tensor | #shapeMismatch {
   n = tensor_numel(x);
-  if n != tensor_numel(dy) { #shapeMismatch } else {
+  if !shapes_equal(x.shape, dy.shape) { #shapeMismatch } else {
     buf = loop i {
       initial .out: [f64] = [];
       while i < n;
@@ -162,13 +165,16 @@ silu_vjp(x: Tensor, dy: Tensor) -> Tensor | #shapeMismatch {
 
 /// Reverse-mode VJP for an affine layer `y = x @ p.weight^T + p.bias`.
 linear_vjp(x: Tensor, p: LinearParams, dy: Tensor) -> LinearGrad | #shapeMismatch {
-  if x.shape.len != 2 || p.weight.shape.len != 2 || dy.shape.len != 2 { #shapeMismatch } else {
+  if x.shape.len != 2 || p.weight.shape.len != 2 || p.bias.shape.len != 1 || dy.shape.len != 2 {
+    #shapeMismatch
+  } else {
     batch = get_int(x.shape, 0);
     in_f = get_int(x.shape, 1);
     out_f = get_int(p.weight.shape, 0);
-    if get_int(p.weight.shape, 1) != in_f || get_int(dy.shape, 0) != batch || get_int(dy.shape, 1) != out_f {
-      #shapeMismatch
-    } else {
+    if get_int(p.weight.shape, 1) != in_f
+      || get_int(p.bias.shape, 0) != out_f
+      || get_int(dy.shape, 0) != batch
+      || get_int(dy.shape, 1) != out_f { #shapeMismatch } else {
       xc = tensor_contiguous(x);
       wc = tensor_contiguous(p.weight);
       dyc = tensor_contiguous(dy);
@@ -217,13 +223,16 @@ linear_vjp(x: Tensor, p: LinearParams, dy: Tensor) -> LinearGrad | #shapeMismatc
 
 /// Reverse-mode VJP for row-wise LayerNorm over `x: [batch, d]`.
 layernorm_vjp(x: Tensor, p: LayerNormParams, dy: Tensor) -> LayerNormGrad | #shapeMismatch {
-  if x.shape.len != 2 || dy.shape.len != 2 { #shapeMismatch } else {
+  if x.shape.len != 2 || dy.shape.len != 2 || p.gamma.shape.len != 1 || p.beta.shape.len != 1 {
+    #shapeMismatch
+  } else {
     batch = get_int(x.shape, 0);
     d = get_int(x.shape, 1);
     if d <= 0
       || get_int(dy.shape, 0) != batch
       || get_int(dy.shape, 1) != d
-      || get_int(p.gamma.shape, 0) != d { #shapeMismatch } else {
+      || get_int(p.gamma.shape, 0) != d
+      || get_int(p.beta.shape, 0) != d { #shapeMismatch } else {
       xc = tensor_contiguous(x);
       dyc = tensor_contiguous(dy);
       gc = tensor_contiguous(p.gamma);
@@ -330,7 +339,7 @@ local sdpa_weights(qc: [f64], kc: [f64], sq: int, sk: int, dk: int, causal: bool
     while idx < sq * sk;
     i = idx div sk else #divByZero -> 0;
     j = idx mod sk else #divByZero -> 0;
-    val = if causal && j > i { -1.0e9 } else {
+    val = if causal && j > i { -1.0 / 0.0 } else {
       loop p {
         initial .s = 0.0;
         while p < dk;

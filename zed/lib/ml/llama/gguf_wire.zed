@@ -1,7 +1,7 @@
 //! Low-level GGUF v3 constants, declarative binary wire grammars, and KV/tensor entry codecs
 //! (`PortCaps = []`).
 
-import num.{f32_bits_to_f64, f64_to_f32_bits, get_int};
+import num.{f32_bits_to_f64, f64_bits_to_f64, f64_to_f32_bits, f64_to_f64_bits, get_int};
 
 // --- 1. GGUF v3 Constants & Failure Atom Union ---
 
@@ -98,9 +98,12 @@ struct GgufTensorInfo { name: Utf8String, dims: [int], ggml_type: int[0..=63], o
 // --- 4. Wire Primitives, Error Codes, & Entry Codecs ---
 
 /// Encodes integer [v] to exact [nbytes] (`1..=8`) little-endian wire bytes via [LeU64].
-gguf_le_bytes(v: int, nbytes: int[1..=8]) -> Bytes = LeU64(
-  v: bitAnd(v, 0xFFFF_FFFF_FFFF_FFFF),
-).serializeBytes.slice(0, nbytes);
+gguf_le_bytes(v: int, nbytes: int[1..=8]) -> Bytes {
+  u = bitAnd(v, 0xFFFF_FFFF_FFFF_FFFF);
+  lo = LeU64(v: bitAnd(u, 0xFFFF_FFFF)).serializeBytes.slice(0, 4);
+  hi = LeU64(v: bitAnd(shr(u, 32), 0xFFFF_FFFF)).serializeBytes.slice(0, 4);
+  (lo ++ hi).slice(0, nbytes)
+}
 
 /// Reads an unsigned little-endian integer of width [nbytes] (`1..=8`) at [pos] in [raw].
 gguf_read_le(raw: Bytes, pos: int, nbytes: int[1..=8]) -> (int, int) | #ggufTruncated = if pos < 0
@@ -170,7 +173,7 @@ local read_str(raw: Bytes, pos: int) -> (Utf8String, int)
 };
 
 /// Sign-extends an unsigned [bits]-bit integer [u] to a signed Zed `int`.
-local sign_ext(u: int, bits: int[1..=63]) -> int {
+local sign_ext(u: int, bits: int[1..=64]) -> int {
   sign_bit = shl(1, bits - 1);
   if bitAnd(u, sign_bit) != 0 then u - shl(1, bits) else u
 }
@@ -197,10 +200,12 @@ local read_scalar(raw: Bytes, pos: int, vt: int[0..=12]) -> (int, f64, Utf8Strin
         (if vt == GGUF_TYPE_INT32 then sign_ext(u, 32) else u, 0.0, "", p1)
       },
     }
-  } else if vt == GGUF_TYPE_UINT64 || vt == GGUF_TYPE_INT64 {
+  } else if vt == GGUF_TYPE_UINT64 || vt == GGUF_TYPE_INT64 || vt == GGUF_TYPE_FLOAT64 {
     match gguf_read_le(raw, pos, 8) {
       #ggufTruncated -> #ggufTruncated,
-      (u, p1) -> (if vt == GGUF_TYPE_INT64 then sign_ext(u, 63) else u, 0.0, "", p1),
+      (u, p1) -> if vt == GGUF_TYPE_FLOAT64 { (0, f64_bits_to_f64(u), "", p1) } else {
+        (if vt == GGUF_TYPE_INT64 then sign_ext(u, 64) else u, 0.0, "", p1)
+      },
     }
   } else if vt == GGUF_TYPE_STRING {
     match read_str(raw, pos) {
@@ -218,9 +223,9 @@ local encode_scalar(vt: int[0..=12], iv: int, fv: f64, sv: Utf8String) -> Bytes 
   gguf_le_bytes(iv, 2)
 } else if vt == GGUF_TYPE_UINT32 || vt == GGUF_TYPE_INT32 { gguf_le_bytes(iv, 4) } else if vt
   == GGUF_TYPE_FLOAT32 { gguf_le_bytes(f64_to_f32_bits(fv), 4) } else if vt == GGUF_TYPE_UINT64
-  || vt == GGUF_TYPE_INT64 { gguf_le_bytes(iv, 8) } else if vt == GGUF_TYPE_STRING { encode_str(sv) } else {
-  Bytes()
-};
+  || vt == GGUF_TYPE_INT64 { gguf_le_bytes(iv, 8) } else if vt == GGUF_TYPE_FLOAT64 {
+  gguf_le_bytes(f64_to_f64_bits(fv), 8)
+} else if vt == GGUF_TYPE_STRING { encode_str(sv) } else { Bytes() };
 
 /// Serializes one GGUF metadata KV entry [kv].
 gguf_encode_kv(kv: GgufKv) -> Bytes {

@@ -1,0 +1,102 @@
+//! Adversarial audit regression tests for `zed/lib/ml/torch/` (`PortCaps = []`).
+
+import autograd.{gelu_vjp, layernorm_vjp, linear_vjp, sdpa_vjp, silu_vjp, vec_max_abs_diff};
+
+import nn.{LayerNormParams, LinearParams, online_softmax_rows, scaled_dot_product_attention};
+
+import optim.{AdamWConfig, AdamWState, adamw_step};
+
+import tensor.{Tensor, broadcast_shapes, broadcast_to, get_f64, tensor_from_data, tensor_zeros};
+
+/// BUG-09: Causal SDPA must not leak future tokens on large negative scores, and `online_softmax_rows` must
+/// handle leading `-Inf` entries without producing `NaN`.
+test_bug09_causal_sdpa_and_online_softmax_neg_inf() -> bool {
+  neg_inf = -1.0 / 0.0;
+  // Leading -Inf values in online_softmax_rows must yield [0.0, 0.0, 1.0], not NaN.
+  sm_ok = match tensor_from_data([1, 3], [neg_inf, neg_inf, 0.0]) {
+    (t is Tensor) -> match online_softmax_rows(t) {
+      (p is Tensor) -> fabs(get_f64(p.data, 0)) <= 1.0e-12
+        && fabs(get_f64(p.data, 1)) <= 1.0e-12
+        && fabs(get_f64(p.data, 2) - 1.0) <= 1.0e-12,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  // Causal SDPA where unmasked score (0,0) is -2.0e9 (< -1.0e9) must still attend 100% to j=0 (v0=1.0), never
+  // leaking future token j=1 (v1=99.0).
+  q = tensor_from_data([2, 1], [1.0e5, 1.0e5])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  k = tensor_from_data([2, 1], [-2.0e4, 0.0])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  v = tensor_from_data([2, 1], [1.0, 99.0])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  fwd_ok = match scaled_dot_product_attention(q, k, v, true) {
+    (y is Tensor) -> fabs(get_f64(y.data, 0) - 1.0) <= 1.0e-9,
+    _ -> false,
+  };
+  dy = tensor_from_data([2, 1], [1.0, 0.0])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  bwd_ok = match sdpa_vjp(q, k, v, true, dy) {
+    #shapeMismatch -> false,
+    g -> fabs(get_f64(g.dv.data, 0) - 1.0) <= 1.0e-9 && fabs(get_f64(g.dv.data, 1)) <= 1.0e-9,
+  };
+  sm_ok && fwd_ok && bwd_ok
+}
+
+/// BUG-10: `broadcast_shapes` and `broadcast_to` must reject negative dimensions with `#notBroadcastable`.
+test_bug10_broadcast_rejects_negative_dims() -> bool {
+  sh_ok = match broadcast_shapes([-2, 3], [1, 3]) { #notBroadcastable -> true, _ -> false };
+  to_ok = match tensor_from_data([1, 3], [1.0, 2.0, 3.0]) {
+    (t is Tensor) -> match broadcast_to(t, [-2, 3]) { #notBroadcastable -> true, _ -> false },
+    _ -> false,
+  };
+  sh_ok && to_ok
+}
+
+/// BUG-11: Analytic VJPs must validate exact shapes (not just element count) and parameter shapes.
+test_bug11_vjp_shape_validation() -> bool {
+  t23 = tensor_zeros([2, 3]) else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  t32 = tensor_zeros([3, 2]) else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  gelu_ok = match gelu_vjp(t23, t32) { #shapeMismatch -> true, _ -> false };
+  silu_ok = match silu_vjp(t23, t32) { #shapeMismatch -> true, _ -> false };
+  w = tensor_zeros([4, 3]) else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  bad_bias = tensor_zeros([2]) else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  dy_lin = tensor_zeros([2, 4]) else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  lin_ok = match linear_vjp(t23, LinearParams(weight: w, bias: bad_bias), dy_lin) {
+    #shapeMismatch -> true,
+    _ -> false,
+  };
+  g = tensor_zeros([3]) else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  bad_beta = tensor_zeros([2]) else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  ln_ok = match layernorm_vjp(t23, LayerNormParams(gamma: g, beta: bad_beta, eps: 1.0e-5), t23) {
+    #shapeMismatch -> true,
+    _ -> false,
+  };
+  gelu_ok && silu_ok && lin_ok && ln_ok
+}
+
+/// BUG-12: `vec_max_abs_diff` must not return `0.0` on `NaN` entries or mismatched vector lengths.
+test_bug12_vec_max_abs_diff_nan_and_len() -> bool {
+  nan = 0.0 / 0.0;
+  d_nan = vec_max_abs_diff([nan, 1.0], [1.0, 1.0]);
+  d_len = vec_max_abs_diff([], [1.0, 2.0]);
+  !(d_nan == d_nan) && d_len > 1.0
+}
+
+/// BUG-13: `adamw_step` must not divide by zero / produce `NaN` when `st.step < 0`.
+test_bug13_adamw_negative_step_no_nan() -> bool {
+  p = tensor_from_data([2], [1.0, -2.0])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  g = tensor_from_data([2], [0.5, -0.5])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  st = AdamWState(step: -1, m: [0.0, 0.0], v: [0.0, 0.0]);
+  cfg = AdamWConfig(lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.01);
+  match adamw_step(p, g, st, cfg) {
+    #shapeMismatch -> false,
+    (p2, st2) -> {
+      v0 = get_f64(p2.data, 0);
+      v1 = get_f64(p2.data, 1);
+      v0 == v0 && v1 == v1 && st2.step >= 1
+    },
+  }
+}

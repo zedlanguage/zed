@@ -76,15 +76,17 @@ kv_cache_init(n_layers: int[1..], max_seq: int[1..], kv_dim: int[1..]) -> KvCach
 
 /// Writes key vector [k] and value vector [v] into [cache] at `(layer, pos)` using `RC=1` in-place updates.
 kv_cache_update(cache: KvCache, layer: int[0..], pos: int[0..], k: [f64], v: [f64]) -> KvCache {
-  base = (layer * cache.max_seq + pos) * cache.kv_dim;
-  lp = loop i {
-    initial .kd = cache.k_data;
-    initial .vd = cache.v_data;
-    while i < cache.kv_dim;
-    kd' = set_f64(kd, base + i, get_f64(k, i, 0.0));
-    vd' = set_f64(vd, base + i, get_f64(v, i, 0.0));
-  };
-  cache with { k_data = lp.kd, v_data = lp.vd }
+  if layer >= cache.n_layers || pos >= cache.max_seq { cache } else {
+    base = (layer * cache.max_seq + pos) * cache.kv_dim;
+    lp = loop i {
+      initial .kd = cache.k_data;
+      initial .vd = cache.v_data;
+      while i < cache.kv_dim;
+      kd' = set_f64(kd, base + i, get_f64(k, i, 0.0));
+      vd' = set_f64(vd, base + i, get_f64(v, i, 0.0));
+    };
+    cache with { k_data = lp.kd, v_data = lp.vd }
+  }
 }
 
 /// Computes causal Grouped-Query Attention output for query vector [q] (`[n_heads * head_dim]`) at position
@@ -101,33 +103,35 @@ gqa_attention(
   group = n_heads div n_kv_heads;
   g_safe = if group < 1 then 1 else group;
   scale = 1.0 / sqrt(f64(head_dim));
-  layer_base = layer * cache.max_seq * cache.kv_dim;
-  seq_len = pos + 1;
-  loop h {
-    initial .out: [f64] = [];
-    while h < n_heads;
-    kv_h = h div g_safe;
-    q_off = h * head_dim;
-    kv_h_off = kv_h * head_dim;
-    scores = loop t {
-      initial .sc: [f64] = [];
-      while t < seq_len;
-      k_off = layer_base + t * cache.kv_dim + kv_h_off;
-      sc' = sc.push(neumaier_dot(q, q_off, cache.k_data, k_off, head_dim) * scale);
-    }.sc;
-    probs = softmax_f64(scores);
-    out' = loop d {
-      initial .acc = out;
-      while d < head_dim;
-      val = loop t {
-        initial .s = 0.0;
+  if layer >= cache.n_layers { fill_f64(n_heads * head_dim, 0.0) } else {
+    layer_base = layer * cache.max_seq * cache.kv_dim;
+    seq_len = if pos + 1 > cache.max_seq then cache.max_seq else pos + 1;
+    loop h {
+      initial .out: [f64] = [];
+      while h < n_heads;
+      kv_h = h div g_safe;
+      q_off = h * head_dim;
+      kv_h_off = kv_h * head_dim;
+      scores = loop t {
+        initial .sc: [f64] = [];
         while t < seq_len;
-        v_off = layer_base + t * cache.kv_dim + kv_h_off + d;
-        s' = s + get_f64(probs, t, 0.0) * get_f64(cache.v_data, v_off, 0.0);
-      }.s;
-      acc' = acc.push(val);
-    }.acc;
-  }.out
+        k_off = layer_base + t * cache.kv_dim + kv_h_off;
+        sc' = sc.push(neumaier_dot(q, q_off, cache.k_data, k_off, head_dim) * scale);
+      }.sc;
+      probs = softmax_f64(scores);
+      out' = loop d {
+        initial .acc = out;
+        while d < head_dim;
+        val = loop t {
+          initial .s = 0.0;
+          while t < seq_len;
+          v_off = layer_base + t * cache.kv_dim + kv_h_off + d;
+          s' = s + get_f64(probs, t, 0.0) * get_f64(cache.v_data, v_off, 0.0);
+        }.s;
+        acc' = acc.push(val);
+      }.acc;
+    }.out
+  }
 }
 
 // --- 4. SwiGLU Feed-Forward MLP ---

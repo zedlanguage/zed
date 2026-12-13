@@ -1,0 +1,203 @@
+//! Adversarial audit regression tests for `zed/lib/ml/llama/` (`PortCaps = []`).
+
+import gguf.{GgufFile, gguf_get_kv, gguf_get_tensor, gguf_parse, gguf_serialize};
+
+import gguf_wire.{
+  GGML_TYPE_F32,
+  GGUF_TYPE_FLOAT64,
+  GGUF_TYPE_INT64,
+  GgufKv,
+  GgufTensorInfo,
+  gguf_encode_kv,
+  gguf_parse_kv,
+};
+
+import model.{LlamaConfig, LlamaLayerWeights, LlamaModel, llama_model_from_gguf, llama_model_to_gguf};
+
+import num.{f64_to_e8m0, f64_to_f16_bits, f64_to_f32_bits, get_f64, pow2_f64};
+
+import ops.{gqa_attention, kv_cache_init, kv_cache_update};
+
+import sampler.{sample_greedy};
+
+/// BUG-01: `GGUF_TYPE_INT64` must sign-extend at bit 63 (64-bit two's complement), not bit 62.
+test_bug01_gguf_int64_sign_extension() -> bool {
+  kv_neg = GgufKv(key: "neg", vtype: GGUF_TYPE_INT64, int_val: -1);
+  kv_big = GgufKv(key: "big", vtype: GGUF_TYPE_INT64, int_val: 4611686018427387904);
+  neg_ok = match gguf_parse_kv(gguf_encode_kv(kv_neg), 0) { (parsed, _) -> parsed.int_val == -1, _ -> false };
+  big_ok = match gguf_parse_kv(gguf_encode_kv(kv_big), 0) {
+    (parsed, _) -> parsed.int_val == 4611686018427387904,
+    _ -> false,
+  };
+  neg_ok && big_ok
+}
+
+/// BUG-02: `GGUF_TYPE_FLOAT64` must round-trip cleanly through `gguf_encode_kv` and `gguf_parse_kv`.
+test_bug02_gguf_float64_roundtrip() -> bool {
+  kv = GgufKv(key: "pi", vtype: GGUF_TYPE_FLOAT64, float_val: -3.141592653589793);
+  raw = gguf_encode_kv(kv);
+  match gguf_parse_kv(raw, 0) {
+    (parsed, pos) -> pos == raw.len
+      && parsed.vtype == GGUF_TYPE_FLOAT64
+      && fabs(parsed.float_val - -3.141592653589793) <= 1.0e-12,
+    _ -> false,
+  }
+}
+
+/// BUG-03: `f64_to_e8m0` must return the OCP MX NaN sentinel (`255`) on `NaN` rather than `0`.
+test_bug03_e8m0_nan_sentinel() -> bool {
+  nan = 0.0 / 0.0;
+  f64_to_e8m0(nan, 6.0) == 255
+}
+
+/// BUG-04: `f64_to_f16_bits` and `f64_to_f32_bits` must round subnormals accurately at both boundaries.
+test_bug04_subnormal_rounding_boundaries() -> bool {
+  // 0.75 * 2^-24 must round up to smallest f16 subnormal 0x0001 (not 0x0000).
+  f16_lo = f64_to_f16_bits(0.75 * pow2_f64(-24)) == 1;
+  // 1023.75 * 2^-24 must round up to smallest f16 normal 0x0400 (not 0x03FF).
+  f16_hi = f64_to_f16_bits(1023.75 * pow2_f64(-24)) == 0x0400;
+  // 0.75 * 2^-149 must round up to smallest f32 subnormal 0x00000001 (not 0x00000000).
+  f32_lo = f64_to_f32_bits(0.75 * pow2_f64(-149)) == 1;
+  // (2^23 - 0.25) * 2^-149 must round up to smallest f32 normal 0x00800000 (not 0x007FFFFF).
+  f32_hi = f64_to_f32_bits(8388607.75 * pow2_f64(-149)) == 0x00800000;
+  f16_lo && f16_hi && f32_lo && f32_hi
+}
+
+/// BUG-05: `llama_model_to_gguf` / `llama_model_from_gguf` must preserve layer indices `>= 10`.
+test_bug05_model_multidigit_layer_names() -> bool {
+  cfg = LlamaConfig(
+    vocab_size: 2,
+    dim: 2,
+    hidden_dim: 2,
+    n_layers: 11,
+    n_heads: 1,
+    n_kv_heads: 1,
+    max_seq: 2,
+    rope_theta: 10000.0,
+    rms_eps: 1.0e-5,
+  );
+  layers = loop l {
+    initial .out: [LlamaLayerWeights] = [];
+    while l < 11;
+    v = f64(l + 1);
+    lw = LlamaLayerWeights(
+      attn_norm: [v, v],
+      wq: [v, 0.0, 0.0, v],
+      wk: [v, 0.0, 0.0, v],
+      wv: [v, 0.0, 0.0, v],
+      wo: [v, 0.0, 0.0, v],
+      ffn_norm: [1.0, 1.0],
+      w_gate: [1.0, 0.0, 0.0, 1.0],
+      w_up: [1.0, 0.0, 0.0, 1.0],
+      w_down: [1.0, 0.0, 0.0, 1.0],
+    );
+    out' = out.push(lw);
+  }.out;
+  m = LlamaModel(
+    cfg:,
+    tok_emb: [1.0, 0.0, 0.0, 1.0],
+    layers:,
+    final_norm: [1.0, 1.0],
+    lm_head: [1.0, 0.0, 0.0, 1.0],
+  );
+  match llama_model_to_gguf(m) {
+    (raw is Bytes) -> match gguf_parse(raw) {
+      (f is GgufFile) -> match gguf_get_tensor(f, "blk.10.attn_q.weight") {
+        #notFound -> false,
+        _ -> match llama_model_from_gguf(raw) {
+          (m2 is LlamaModel) -> {
+            l10 = m2.layers[10]
+              else #outOfBounds -> LlamaLayerWeights(
+                attn_norm: [],
+                wq: [],
+                wk: [],
+                wv: [],
+                wo: [],
+                ffn_norm: [],
+                w_gate: [],
+                w_up: [],
+                w_down: [],
+              );
+            fabs(get_f64(l10.attn_norm, 0, 0.0) - 11.0) <= 1.0e-6
+          },
+          _ -> false,
+        },
+      },
+      _ -> false,
+    },
+    _ -> false,
+  }
+}
+
+/// BUG-06: `gguf_parse` and `llama_model_from_gguf` must reject empty/truncated tensor payloads.
+test_bug06_gguf_truncated_tensor_payload_rejected() -> bool {
+  // Empty tensor_data with a non-empty F32 tensor at offset 0 must fail closed.
+  empty_rejected = match gguf_serialize(
+    [],
+    [GgufTensorInfo(name: "w", dims: [4], ggml_type: GGML_TYPE_F32, offset: 0)],
+    Bytes(),
+    32,
+  ) {
+    #ggufBadOffset -> true,
+    _ -> false,
+  };
+  // Truncating a valid serialized LlamaModel buffer by 8 bytes must make llama_model_from_gguf fail closed.
+  cfg = LlamaConfig(
+    vocab_size: 2,
+    dim: 2,
+    hidden_dim: 2,
+    n_layers: 1,
+    n_heads: 1,
+    n_kv_heads: 1,
+    max_seq: 2,
+    rope_theta: 10000.0,
+    rms_eps: 1.0e-5,
+  );
+  lw = LlamaLayerWeights(
+    attn_norm: [1.0, 1.0],
+    wq: [1.0, 0.0, 0.0, 1.0],
+    wk: [1.0, 0.0, 0.0, 1.0],
+    wv: [1.0, 0.0, 0.0, 1.0],
+    wo: [1.0, 0.0, 0.0, 1.0],
+    ffn_norm: [1.0, 1.0],
+    w_gate: [1.0, 0.0, 0.0, 1.0],
+    w_up: [1.0, 0.0, 0.0, 1.0],
+    w_down: [1.0, 0.0, 0.0, 1.0],
+  );
+  m = LlamaModel(
+    cfg:,
+    tok_emb: [1.0, 0.0, 0.0, 1.0],
+    layers: [lw],
+    final_norm: [1.0, 1.0],
+    lm_head: [1.0, 0.0, 0.0, 1.0],
+  );
+  trunc_rejected = match llama_model_to_gguf(m) {
+    (raw is Bytes) -> {
+      cut = raw.slice(0, raw.len - 8);
+      match llama_model_from_gguf(cut) { #ggufTruncated -> true, _ -> false }
+    },
+    _ -> false,
+  };
+  empty_rejected && trunc_rejected
+}
+
+/// BUG-07: `kv_cache_update` and `gqa_attention` must not alias across layers when `pos >= max_seq`.
+test_bug07_kv_cache_oob_no_cross_layer_aliasing() -> bool {
+  c0 = kv_cache_init(2, 2, 2);
+  // Write layer 1, pos 0 with sentinel values [99.0, 99.0].
+  c1 = kv_cache_update(c0, 1, 0, [99.0, 99.0], [99.0, 99.0]);
+  // Out-of-bounds write to layer 0, pos 2 (== max_seq) must NOT overwrite layer 1, pos 0.
+  c2 = kv_cache_update(c1, 0, 2, [1.0, 1.0], [1.0, 1.0]);
+  l1_intact = fabs(get_f64(c2.v_data, 4, 0.0) - 99.0) <= 1.0e-12;
+  // Out-of-bounds GQA read at layer 0, pos 2 must NOT read layer 1's [99.0, 99.0] values.
+  c3 = kv_cache_update(kv_cache_update(c2, 0, 0, [1.0, 0.0], [2.0, 3.0]), 0, 1, [1.0, 0.0], [2.0, 3.0]);
+  out = gqa_attention([1.0, 0.0], c3, 0, 2, 1, 1, 2);
+  no_leak = fabs(get_f64(out, 0, 0.0) - 2.0) <= 1.0e-9 && fabs(get_f64(out, 1, 0.0) - 3.0) <= 1.0e-9;
+  l1_intact && no_leak
+}
+
+/// BUG-08: `sample_greedy` must ignore leading `NaN` logits and pick the highest finite logit.
+test_bug08_sample_greedy_leading_nan() -> bool {
+  nan = 0.0 / 0.0;
+  sample_greedy([nan, 1.0, 5.0, 2.0]) == 2
+}

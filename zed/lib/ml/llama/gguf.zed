@@ -64,7 +64,7 @@ local validate_tensors(tensors: [GgufTensorInfo], alignment: int[1..], data_len:
       while j < t.dims.len && dok;
       dok' = get_int(t.dims, j, 0) > 0;
     }.dok;
-  ok' = dims_ok && t.offset >= 0 && t.offset <= data_len && t.offset mod alignment == 0;
+  ok' = dims_ok && t.offset >= 0 && t.offset < data_len && t.offset mod alignment == 0;
 }.ok;
 
 /// Serializes metadata [kvs], tensor index [tensors], and raw [tensor_data] into canonical GGUF v3 bytes

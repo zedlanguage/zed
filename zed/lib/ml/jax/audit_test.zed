@@ -1,0 +1,33 @@
+//! Adversarial audit regression tests for `zed/lib/ml/jax/` (`PortCaps = []`).
+
+import linalg.{cholesky_2d, qr_mgs, solve_lower, solve_upper};
+
+import transforms.{grad_max_error};
+
+/// BUG-14: `solve_lower`, `solve_upper`, and `qr_mgs` must reject `NaN` pivots/norms fail-closed.
+test_bug14_linalg_nan_pivot_rejection() -> bool {
+  nan = 0.0 / 0.0;
+  lo_ok = match solve_lower([[nan, 0.0], [1.0, 2.0]], [1.0, 2.0]) {
+    #notPositiveDefinite -> true,
+    _ -> false,
+  };
+  up_ok = match solve_upper([[nan, 1.0], [0.0, 2.0]], [1.0, 2.0]) {
+    #notPositiveDefinite -> true,
+    _ -> false,
+  };
+  qr_ok = match qr_mgs([[nan, 0.0], [0.0, 1.0]]) { #singularMatrix -> true, _ -> false };
+  lo_ok && up_ok && qr_ok
+}
+
+/// BUG-15: `cholesky_2d` must reject non-symmetric matrices with `#notPositiveDefinite`.
+test_bug15_cholesky_rejects_asymmetric() -> bool {
+  match cholesky_2d([[4.0, 100.0], [2.0, 3.0]]) { #notPositiveDefinite -> true, _ -> false }
+}
+
+/// BUG-16: `grad_max_error` must not return `0.0` on `NaN` entries or mismatched lengths.
+test_bug16_grad_max_error_nan_and_len() -> bool {
+  nan = 0.0 / 0.0;
+  e_nan = grad_max_error([nan, 1.0], [1.0, 1.0]);
+  e_len = grad_max_error([], [1.0, 2.0]);
+  !(e_nan == e_nan) && e_len > 1.0
+}
