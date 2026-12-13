@@ -1,0 +1,6 @@
+// Package manifest for the pure-Zed flagship `llama-cpp` inference library (`zed/lib/ml/llama/`).
+// Pure computation only (`PortCaps = []`): zero ambient host I/O, deterministic across all targets.
+
+version = "0.1.0";
+compiler = "0.1.0";
+options = "deterministic";

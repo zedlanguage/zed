@@ -1,0 +1,216 @@
+//! High-level GGUF v3 container serialize, parse, alignment, checksum, and lookup API (`PortCaps = []`).
+
+import gguf_wire.{
+  GGUF_DEFAULT_ALIGNMENT,
+  GGUF_MAGIC,
+  GGUF_VERSION,
+  GgufError,
+  GgufHeader,
+  GgufKv,
+  GgufTensorInfo,
+  gguf_code_to_err,
+  gguf_encode_kv,
+  gguf_encode_tensor_info,
+  gguf_err_to_code,
+  gguf_parse_kv,
+  gguf_parse_tensor_info,
+  gguf_zero_pad,
+};
+
+import num.{get_int};
+
+/// Parsed and validated GGUF v3 container with aligned [tensor_data] slice and 64-bit FNV-1a [checksum].
+struct GgufFile {
+  version: int,
+  alignment: int,
+  kvs: [GgufKv],
+  tensors: [GgufTensorInfo],
+  data_offset: int,
+  tensor_data: Bytes,
+  checksum: int,
+}
+
+/// Returns `true` iff [n] is a positive power of two.
+gguf_is_pow2(n: int) -> bool = n > 0 && bitAnd(n, n - 1) == 0;
+
+/// Rounds non-negative [off] up to the next multiple of positive [align].
+gguf_align_up(off: int[0..], align: int[1..]) -> int[0..] {
+  rem = off mod align;
+  res = if rem == 0 then off else off + (align - rem);
+  if res < 0 then 0 else res
+}
+
+/// Computes deterministic 64-bit FNV-1a checksum over `raw[lo..hi]`.
+gguf_fnv1a_64(raw: Bytes, lo: int, hi: int) -> int {
+  end = if hi > raw.len then raw.len else hi;
+  start = if lo < 0 then 0 else lo;
+  loop i {
+    initial .h = 0xcbf2_9ce4_8422_2325;
+    while start + i < end;
+    b = raw[start + i] else #outOfBounds -> 0;
+    h' = bitAnd(bitXor(h, b) * 0x0000_0100_0000_01b3, 0xFFFF_FFFF_FFFF_FFFF);
+  }.h
+}
+
+/// Validates every tensor descriptor in [tensors] against [alignment] and [data_len].
+local validate_tensors(tensors: [GgufTensorInfo], alignment: int[1..], data_len: int) -> bool = loop i {
+  initial .ok = true;
+  while i < tensors.len && ok;
+  t = tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: 0, offset: 0);
+  dims_ok = t.dims.len >= 1
+    && t.dims.len <= 4
+    && loop j {
+      initial .dok = true;
+      while j < t.dims.len && dok;
+      dok' = get_int(t.dims, j, 0) > 0;
+    }.dok;
+  ok' = dims_ok && t.offset >= 0 && t.offset <= data_len && t.offset mod alignment == 0;
+}.ok;
+
+/// Serializes metadata [kvs], tensor index [tensors], and raw [tensor_data] into canonical GGUF v3 bytes
+/// aligned to [alignment] (must be a positive power of two).
+gguf_serialize(
+  kvs: [GgufKv],
+  tensors: [GgufTensorInfo],
+  tensor_data: Bytes,
+  alignment: int = GGUF_DEFAULT_ALIGNMENT,
+) -> Bytes | GgufError {
+  if alignment < 1 || !gguf_is_pow2(alignment) { #ggufBadAlignment } else if !validate_tensors(
+    tensors,
+    alignment,
+    tensor_data.len,
+  ) { #ggufBadOffset } else {
+    hdr = GgufHeader(
+      magic: GGUF_MAGIC,
+      version: GGUF_VERSION,
+      tensor_count: tensors.len,
+      kv_count: kvs.len,
+    ).serializeBytes;
+    with_kvs = loop i {
+      initial .out = hdr;
+      while i < kvs.len;
+      out' = out ++ gguf_encode_kv(kvs[i] else #outOfBounds -> GgufKv(key: "", vtype: 0));
+    }.out;
+    with_ts = loop i {
+      initial .out = with_kvs;
+      while i < tensors.len;
+      out' = out
+        ++ gguf_encode_tensor_info(
+          tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: 0, offset: 0),
+        );
+    }.out;
+    padded_len = gguf_align_up(with_ts.len, alignment);
+    with_ts ++ gguf_zero_pad(padded_len - with_ts.len) ++ tensor_data
+  }
+}
+
+/// Parses KV entries, tensor descriptors, alignment, and payload slice after [hdr] validation.
+local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {
+  kv_lp = loop i {
+    initial .cur = 24;
+    initial .kvs: [GgufKv] = [];
+    initial .err: int[0..=9] = 0;
+    initial .align: int = GGUF_DEFAULT_ALIGNMENT;
+    while i < hdr.kv_count && err == 0;
+    match gguf_parse_kv(raw, cur) {
+      (kv, nxt) -> {
+        cur' = nxt;
+        kvs' = kvs.push(kv);
+        if kv.key == "general.alignment" {
+          align' = kv.int_val;
+        };
+      },
+      e -> {
+        err' = gguf_err_to_code(e);
+      },
+    };
+  };
+  kv_ec = kv_lp.err;
+  al = kv_lp.align;
+  if kv_ec > 0 { gguf_code_to_err(kv_ec) } else if al < 1 || !gguf_is_pow2(al) { #ggufBadAlignment } else {
+    t_lp = loop i {
+      initial .cur = kv_lp.cur;
+      initial .ts: [GgufTensorInfo] = [];
+      initial .err: int[0..=9] = 0;
+      while i < hdr.tensor_count && err == 0;
+      match gguf_parse_tensor_info(raw, cur) {
+        (ti, nxt) -> {
+          cur' = nxt;
+          ts' = ts.push(ti);
+        },
+        e -> {
+          err' = gguf_err_to_code(e);
+        },
+      };
+    };
+    t_ec = t_lp.err;
+    if t_ec > 0 { gguf_code_to_err(t_ec) } else {
+      cur_raw = t_lp.cur;
+      if cur_raw < 0 { #ggufTruncated } else {
+        data_off = gguf_align_up(cur_raw, al);
+        if data_off > raw.len { #ggufTruncated } else {
+          td = raw.slice(data_off, raw.len);
+          if !validate_tensors(t_lp.ts, al, td.len) { #ggufBadOffset } else {
+            GgufFile(
+              version: hdr.version,
+              alignment: al,
+              kvs: kv_lp.kvs,
+              tensors: t_lp.ts,
+              data_offset: data_off,
+              tensor_data: td,
+              checksum: gguf_fnv1a_64(raw, 0, raw.len),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Parses and validates a complete GGUF v3 binary buffer [raw], returning [GgufFile] or a fail-closed
+/// `GgufError`.
+gguf_parse(raw: Bytes) -> GgufFile | GgufError = if raw.len < 24 { #ggufTruncated } else {
+  match GgufHeader.parseBytes(raw.slice(0, 24)) {
+    #syntaxError(pos:, expected:) -> {
+      _ = (pos, expected);
+      #ggufTruncated
+    },
+    hdr -> if hdr.magic != GGUF_MAGIC { #ggufBadMagic } else if hdr.version != GGUF_VERSION {
+      #ggufBadVersion
+    } else { parse_gguf_body(raw, hdr) },
+  }
+};
+
+/// Parses [raw] and verifies its full-buffer 64-bit FNV-1a checksum equals [expected_checksum].
+gguf_parse_verified(raw: Bytes, expected_checksum: int) -> GgufFile | GgufError = if gguf_fnv1a_64(
+  raw,
+  0,
+  raw.len,
+)
+  != expected_checksum { #ggufChecksumMismatch } else { gguf_parse(raw) };
+
+/// Looks up metadata entry [key] in [file], returning `#notFound` when absent.
+gguf_get_kv(file: GgufFile, key: Utf8String) -> GgufKv | #notFound {
+  hit = loop i {
+    initial .idx = -1;
+    while i < file.kvs.len && idx < 0;
+    kv = file.kvs[i] else #outOfBounds -> GgufKv(key: "", vtype: 0);
+    if kv.key == key {
+      idx' = i;
+    };
+  }.idx;
+  if hit < 0 { #notFound } else { file.kvs[hit] else #outOfBounds -> #notFound }
+}
+
+/// Looks up tensor descriptor [name] in [file], returning `#notFound` when absent.
+gguf_get_tensor(file: GgufFile, name: Utf8String) -> GgufTensorInfo | #notFound {
+  hit = loop i {
+    initial .idx = -1;
+    while i < file.tensors.len && idx < 0;
+    t = file.tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: 0, offset: 0);
+    if t.name == name {
+      idx' = i;
+    };
+  }.idx;
+  if hit < 0 { #notFound } else { file.tensors[hit] else #outOfBounds -> #notFound }
+}

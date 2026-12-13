@@ -1,0 +1,363 @@
+//! Comprehensive pure-Zed test suite for `zed/lib/ml/llama/` (`PortCaps = []`).
+//!
+//! Verifies IEEE/OCP-MX bit codecs, transcendentals, GGUF v3 round-trip & fail-closed error paths,
+//! `Q8_0`/`Q4_0`/`Q4_K`/`MXFP4` quantization + fused dot/GEMV, Transformer ops (RMSNorm, RoPE, GQA +
+//! KV-cache, SwiGLU), deterministic samplers, and end-to-end 2-layer toy Llama GGUF round-trip.
+
+import gguf.{
+  GgufFile,
+  gguf_align_up,
+  gguf_fnv1a_64,
+  gguf_get_kv,
+  gguf_get_tensor,
+  gguf_parse,
+  gguf_parse_verified,
+  gguf_serialize,
+};
+
+import gguf_wire.{
+  GGML_TYPE_Q8_0,
+  GGUF_MAGIC,
+  GGUF_TYPE_ARRAY,
+  GGUF_TYPE_BOOL,
+  GGUF_TYPE_FLOAT32,
+  GGUF_TYPE_INT32,
+  GGUF_TYPE_STRING,
+  GGUF_TYPE_UINT32,
+  GgufHeader,
+  GgufKv,
+  GgufTensorInfo,
+  gguf_le_bytes,
+};
+
+import model.{
+  LlamaModel,
+  llama_forward_token,
+  llama_generate,
+  llama_model_from_gguf,
+  llama_model_to_gguf,
+  make_toy_llama_model,
+};
+
+import num.{
+  cos_f64,
+  e8m0_to_f64,
+  exp_f64,
+  f16_bits_to_f64,
+  f32_bits_to_f64,
+  f4e2m1_to_f64,
+  f64_to_e8m0,
+  f64_to_f16_bits,
+  f64_to_f32_bits,
+  f64_to_f4e2m1,
+  get_f64,
+  get_int,
+  ln_f64,
+  neumaier_dot,
+  pow_f64,
+  silu_f64,
+  sin_f64,
+  softmax_f64,
+};
+
+import ops.{gqa_attention, kv_cache_init, kv_cache_update, rms_norm, rope_apply, swiglu_mlp};
+
+import quant.{
+  MXFP4_BYTES,
+  Q4_0_BYTES,
+  Q8_0_BYTES,
+  matvec_mxfp4,
+  matvec_q8_0,
+  mxfp4_decode_bytes,
+  mxfp4_dequantize_block,
+  mxfp4_dot_f64,
+  mxfp4_encode_bytes,
+  mxfp4_quantize_block,
+  q4_0_decode_bytes,
+  q4_0_dequantize_block,
+  q4_0_dot_f64,
+  q4_0_encode_bytes,
+  q4_0_quantize_block,
+  q4_k_dequantize_block,
+  q4_k_dot_f64,
+  q4_k_quantize_block,
+  q4_k_scale_min,
+  q8_0_decode_bytes,
+  q8_0_dequantize_block,
+  q8_0_dot_f64,
+  q8_0_dot_q8_0,
+  q8_0_encode_bytes,
+  q8_0_quantize_block,
+};
+
+import sampler.{SamplerRng, sample_greedy, sample_top_p};
+
+/// Checks approximate equality `|a - b| <= tol`.
+local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Checks exact bit-identical equality of two `[f64]` slices.
+local eq_f64_vec(a: [f64], b: [f64]) -> bool = a.len == b.len
+  && loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = get_f64(a, i, 0.0) == get_f64(b, i, 1.0);
+  }.ok;
+
+/// Checks exact equality of two `[int]` slices.
+local eq_int_vec(a: [int], b: [int]) -> bool = a.len == b.len
+  && loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = get_int(a, i, 0) == get_int(b, i, 1);
+  }.ok;
+
+/// Tests pure-Zed transcendentals, softmax, IEEE `f16`/`f32`, and OCP MX `E8M0`/`F4E2M1` codecs.
+test_num_transcendentals_and_bit_codecs() -> bool {
+  trans_ok = approx(exp_f64(1.0), 2.718281828459045, 1e-12)
+    && approx(ln_f64(2.718281828459045), 1.0, 1e-11)
+    && approx(pow_f64(10000.0, 0.25), 10.0, 1e-9)
+    && approx(sin_f64(0.0), 0.0, 1e-12)
+    && approx(cos_f64(0.0), 1.0, 1e-12)
+    && approx(silu_f64(0.0), 0.0, 1e-12)
+    && approx(silu_f64(2.0), 2.0 / (1.0 + exp_f64(-2.0)), 1e-12);
+  sm = softmax_f64([1.0, 2.0, 3.0]);
+  sm_sum = get_f64(sm, 0, 0.0) + get_f64(sm, 1, 0.0) + get_f64(sm, 2, 0.0);
+  f16_ok = approx(f16_bits_to_f64(f64_to_f16_bits(1.5)), 1.5, 1e-6)
+    && approx(f16_bits_to_f64(f64_to_f16_bits(-0.125)), -0.125, 1e-6)
+    && f16_bits_to_f64(f64_to_f16_bits(0.0)) == 0.0;
+  f32_ok = approx(f32_bits_to_f64(f64_to_f32_bits(3.25)), 3.25, 1e-7)
+    && approx(f32_bits_to_f64(f64_to_f32_bits(-42.5)), -42.5, 1e-7);
+  mx_e = f64_to_e8m0(12.0, 6.0);
+  mx_ok = approx(e8m0_to_f64(mx_e), 2.0, 1e-12)
+    && f4e2m1_to_f64(f64_to_f4e2m1(-3.0)) == -3.0
+    && f4e2m1_to_f64(f64_to_f4e2m1(6.0)) == 6.0;
+  trans_ok && approx(sm_sum, 1.0, 1e-12) && f16_ok && f32_ok && mx_ok
+}
+
+/// Tests GGUF v3 serialize -> parse round-trip across scalar/string/array KVs, aligned tensors, and FNV-1a
+/// checksum verification.
+test_gguf_v3_roundtrip_and_checksum() -> bool {
+  kvs = [
+    GgufKv(key: "general.architecture", vtype: GGUF_TYPE_STRING, str_val: "llama"),
+    GgufKv(key: "general.alignment", vtype: GGUF_TYPE_UINT32, int_val: 64),
+    GgufKv(key: "llama.block_count", vtype: GGUF_TYPE_INT32, int_val: 2),
+    GgufKv(key: "llama.rope.freq_base", vtype: GGUF_TYPE_FLOAT32, float_val: 10000.0),
+    GgufKv(key: "llama.flag", vtype: GGUF_TYPE_BOOL, int_val: 1),
+    GgufKv(
+      key: "tokenizer.ggml.tokens",
+      vtype: GGUF_TYPE_ARRAY,
+      arr_elem_type: GGUF_TYPE_STRING,
+      arr_strs: ["<bos>", "hello", "zed"],
+    ),
+  ];
+  payload = loop i {
+    initial .out = Bytes();
+    while i < 128;
+    out' = out ++ gguf_le_bytes(bitAnd(i * 7 + 3, 255), 1);
+  }.out;
+  tensors = [
+    GgufTensorInfo(name: "blk.0.attn_q.weight", dims: [32, 32], ggml_type: GGML_TYPE_Q8_0, offset: 0),
+    GgufTensorInfo(name: "blk.0.attn_k.weight", dims: [32, 32], ggml_type: GGML_TYPE_Q8_0, offset: 64),
+  ];
+  match gguf_serialize(kvs, tensors, payload, 64) {
+    (raw is Bytes) -> {
+      ck = gguf_fnv1a_64(raw, 0, raw.len);
+      match gguf_parse_verified(raw, ck) {
+        (f is GgufFile) -> {
+          arch_ok = match gguf_get_kv(f, "general.architecture") {
+            #notFound -> false,
+            kv -> kv.str_val == "llama",
+          };
+          tok_ok = match gguf_get_kv(f, "tokenizer.ggml.tokens") {
+            #notFound -> false,
+            kv -> kv.arr_strs.len == 3 && (kv.arr_strs[2] else #outOfBounds -> "") == "zed",
+          };
+          t_ok = match gguf_get_tensor(f, "blk.0.attn_k.weight") {
+            #notFound -> false,
+            ti -> ti.offset == 64 && ti.ggml_type == GGML_TYPE_Q8_0 && ti.dims.len == 2,
+          };
+          f.version == 3
+            && f.alignment == 64
+            && f.data_offset mod 64 == 0
+            && f.tensor_data.len == 128
+            && f.checksum == ck
+            && gguf_align_up(33, 32) == 64
+            && arch_ok
+            && tok_ok
+            && t_ok
+        },
+        _ -> false,
+      }
+    },
+    _ -> false,
+  }
+}
+
+/// Tests fail-closed GGUF v3 error rejection (truncated, bad magic, bad version, bad alignment, unaligned
+/// offset, and checksum mismatch).
+test_gguf_v3_fail_closed_errors() -> bool {
+  trunc_ok = match gguf_parse(Bytes()) { #ggufTruncated -> true, _ -> false };
+  bad_magic_raw = GgufHeader(magic: 0x12345678, version: 3, tensor_count: 0, kv_count: 0).serializeBytes;
+  magic_ok = match gguf_parse(bad_magic_raw) { #ggufBadMagic -> true, _ -> false };
+  bad_ver_raw = GgufHeader(magic: GGUF_MAGIC, version: 2, tensor_count: 0, kv_count: 0).serializeBytes;
+  ver_ok = match gguf_parse(bad_ver_raw) { #ggufBadVersion -> true, _ -> false };
+  bad_align_ok = match gguf_serialize([], [], Bytes(), 24) { #ggufBadAlignment -> true, _ -> false };
+  bad_off_ok = match gguf_serialize(
+    [],
+    [GgufTensorInfo(name: "t", dims: [4], ggml_type: 0, offset: 12)],
+    Bytes(),
+    32,
+  ) {
+    #ggufBadOffset -> true,
+    _ -> false,
+  };
+  good_raw = GgufHeader(magic: GGUF_MAGIC, version: 3, tensor_count: 0, kv_count: 0).serializeBytes;
+  ck_ok = match gguf_parse_verified(good_raw, 12345) { #ggufChecksumMismatch -> true, _ -> false };
+  trunc_ok && magic_ok && ver_ok && bad_align_ok && bad_off_ok && ck_ok
+}
+
+/// Tests GGUF `Q8_0`, `Q4_0`, `Q4_K` (256-elem super-block), and OCP `MXFP4` codecs, wire round-trips, fused
+/// dot products, and quantized GEMV.
+test_quant_q8_0_q4_0_q4_k_mxfp4() -> bool {
+  w32 = loop i {
+    initial .out: [f64] = [];
+    while i < 32;
+    out' = out.push(f64((i * 7 + 3) mod 17 - 8) * 0.25);
+  }.out;
+  x32 = loop i {
+    initial .out: [f64] = [];
+    while i < 32;
+    out' = out.push(f64((i * 5 + 1) mod 13 - 6) * 0.2);
+  }.out;
+  ref32 = neumaier_dot(w32, 0, x32, 0, 32);
+
+  // Q8_0: quantize, wire round-trip, dequantize, fused dot, Q8xQ8 dot, and GEMV.
+  q8 = q8_0_quantize_block(w32, 0);
+  q8_bytes = q8_0_encode_bytes(q8);
+  q8_rt = q8_0_decode_bytes(q8_bytes, 0) else #quantTruncated -> q8;
+  q8_deq = q8_0_dequantize_block(q8_rt);
+  q8_x = q8_0_quantize_block(x32, 0);
+  q8_ok = q8_bytes.len == Q8_0_BYTES
+    && q8_deq.len == 32
+    && approx(q8_0_dot_f64(q8_rt, x32, 0), ref32, 0.05)
+    && approx(q8_0_dot_q8_0(q8_rt, q8_x), ref32, 0.08);
+
+  // Q4_0: quantize, wire round-trip, dequantize, and fused dot.
+  q4 = q4_0_quantize_block(w32, 0);
+  q4_bytes = q4_0_encode_bytes(q4);
+  q4_rt = q4_0_decode_bytes(q4_bytes, 0) else #quantTruncated -> q4;
+  q4_ok = q4_bytes.len == Q4_0_BYTES
+    && q4_0_dequantize_block(q4_rt).len == 32
+    && approx(q4_0_dot_f64(q4_rt, x32, 0), ref32, 0.6);
+
+  // Q4_K: 256-element super-block quantize, scale/min unpack, dequantize, and fused dot.
+  w256 = loop i {
+    initial .out: [f64] = [];
+    while i < 256;
+    out' = out.push(f64((i * 11 + 5) mod 23 - 11) * 0.15);
+  }.out;
+  x256 = loop i {
+    initial .out: [f64] = [];
+    while i < 256;
+    out' = out.push(f64((i * 3 + 2) mod 19 - 9) * 0.1);
+  }.out;
+  ref256 = neumaier_dot(w256, 0, x256, 0, 256);
+  q4k = q4_k_quantize_block(w256, 0);
+  (sc5, mn5) = q4_k_scale_min(q4k.scales, 5);
+  q4k_ok = q4k.scales.len == 12
+    && q4k.qs.len == 128
+    && sc5 >= 0
+    && mn5 >= 0
+    && q4_k_dequantize_block(q4k).len == 256
+    && approx(q4_k_dot_f64(q4k, x256, 0), ref256, 1.5);
+
+  // OCP MXFP4: E8M0 + F4E2M1 quantize, 17-byte wire round-trip, fused dot, and GEMV.
+  mx = mxfp4_quantize_block(w32, 0);
+  mx_bytes = mxfp4_encode_bytes(mx);
+  mx_rt = mxfp4_decode_bytes(mx_bytes, 0) else #quantTruncated -> mx;
+  mv_q8 = matvec_q8_0([q8_rt, q8_rt], x32, 2, 32) else #quantDimMismatch -> [];
+  mv_mx = matvec_mxfp4([mx_rt, mx_rt], x32, 2, 32) else #quantDimMismatch -> [];
+  mx_ok = mx_bytes.len == MXFP4_BYTES
+    && mxfp4_dequantize_block(mx_rt).len == 32
+    && approx(mxfp4_dot_f64(mx_rt, x32, 0), ref32, 0.8)
+    && mv_q8.len == 2
+    && approx(get_f64(mv_q8, 0, 0.0), q8_0_dot_f64(q8_rt, x32, 0), 1e-12)
+    && mv_mx.len == 2
+    && approx(get_f64(mv_mx, 1, 0.0), mxfp4_dot_f64(mx_rt, x32, 0), 1e-12);
+  q8_ok && q4_ok && q4k_ok && mx_ok
+}
+
+/// Tests RMSNorm, RoPE (norm preservation & rotation), GQA with multi-step KV-cache, and SwiGLU MLP.
+test_transformer_ops_rmsnorm_rope_gqa_swiglu() -> bool {
+  x = [3.0, 4.0, 0.0, 0.0];
+  rn = rms_norm(x, [1.0, 1.0, 1.0, 1.0], 1e-12);
+  rn_rms = sqrt(neumaier_dot(rn, 0, rn, 0, 4) / 4.0);
+  rms_ok = approx(rn_rms, 1.0, 1e-9);
+
+  // RoPE preserves L2 norm per head and is identity at pos = 0.
+  v = [1.0, 2.0, -0.5, 1.5, 0.3, -0.7, 2.0, -1.0];
+  r0 = rope_apply(v, 4, 2, 0, 10000.0);
+  r3 = rope_apply(v, 4, 2, 3, 10000.0);
+  rope_ok = approx(neumaier_dot(r0, 0, r0, 0, 8), neumaier_dot(v, 0, v, 0, 8), 1e-12)
+    && approx(neumaier_dot(r3, 0, r3, 0, 8), neumaier_dot(v, 0, v, 0, 8), 1e-11)
+    && !eq_f64_vec(r0, r3);
+
+  // GQA: 4 query heads sharing 2 KV heads over 2 cached steps.
+  c0 = kv_cache_init(1, 4, 4);
+  c1 = kv_cache_update(c0, 0, 0, [1.0, 0.0, 0.0, 1.0], [10.0, 20.0, 30.0, 40.0]);
+  c2 = kv_cache_update(c1, 0, 1, [0.0, 1.0, 1.0, 0.0], [50.0, 60.0, 70.0, 80.0]);
+  ao = gqa_attention([1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0], c2, 0, 1, 4, 2, 2);
+  // Head 0 and Head 1 share KV head 0 with identical Q -> identical outputs.
+  gqa_ok = ao.len == 8
+    && approx(get_f64(ao, 0, 0.0), get_f64(ao, 2, 1.0), 1e-12)
+    && approx(get_f64(ao, 1, 0.0), get_f64(ao, 3, 1.0), 1e-12);
+
+  // SwiGLU MLP: dim=2, hidden=2 with identity weights.
+  sw = swiglu_mlp([1.0, -1.0], [1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 2.0], [1.0, 0.0, 0.0, 1.0], 2, 2);
+  swiglu_ok = sw.len == 2
+    && approx(get_f64(sw, 0, 0.0), silu_f64(1.0) * 2.0, 1e-12)
+    && approx(get_f64(sw, 1, 0.0), silu_f64(-1.0) * -2.0, 1e-12);
+  rms_ok && rope_ok && gqa_ok && swiglu_ok
+}
+
+/// Tests deterministic greedy tie-breaking and temperature/top-p sampling repeatability.
+test_sampler_greedy_and_top_p_determinism() -> bool {
+  logits = [0.5, 2.0, 2.0, -1.0, 1.8];
+  greedy_ok = sample_greedy(logits) == 1;
+  (t0, _) = sample_top_p(logits, 0.0, 0.9, SamplerRng(state: 42));
+  (ta, r1) = sample_top_p(logits, 0.8, 0.9, SamplerRng(state: 12345));
+  (tb, r2) = sample_top_p(logits, 0.8, 0.9, SamplerRng(state: 12345));
+  (tc, _) = sample_top_p([10.0, -10.0, -10.0, -10.0], 1.0, 0.5, SamplerRng(state: 99));
+  greedy_ok && t0 == 1 && ta == tb && r1.state == r2.state && tc == 0
+}
+
+/// End-to-end 2-layer toy Llama forward pass + GGUF v3 serialize/parse round-trip verifying bit-identical
+/// logits and generated tokens across repeated runs.
+test_e2e_toy_llama_gguf_roundtrip_bit_identical() -> bool {
+  orig = make_toy_llama_model();
+  match llama_model_to_gguf(orig) {
+    (raw is Bytes) -> match llama_model_from_gguf(raw) {
+      (reloaded is LlamaModel) -> {
+        prompt = [1, 4, 2];
+        (toks_orig_1, lg_orig_1) = llama_generate(orig, prompt, 3, 0.0, 1.0, 77);
+        (toks_orig_2, lg_orig_2) = llama_generate(orig, prompt, 3, 0.0, 1.0, 77);
+        (toks_gguf, lg_gguf) = llama_generate(reloaded, prompt, 3, 0.0, 1.0, 77);
+        (toks_tp_1, _) = llama_generate(reloaded, prompt, 3, 0.7, 0.9, 2026);
+        (toks_tp_2, _) = llama_generate(orig, prompt, 3, 0.7, 0.9, 2026);
+        c0 = kv_cache_init(2, 8, 4);
+        (step0_a, _) = llama_forward_token(orig, c0, 1, 0);
+        (step0_b, _) = llama_forward_token(reloaded, c0, 1, 0);
+        toks_orig_1.len == 3
+          && lg_orig_1.len == 16
+          && eq_int_vec(toks_orig_1, toks_orig_2)
+          && eq_f64_vec(lg_orig_1, lg_orig_2)
+          && eq_int_vec(toks_orig_1, toks_gguf)
+          && eq_f64_vec(lg_orig_1, lg_gguf)
+          && eq_int_vec(toks_tp_1, toks_tp_2)
+          && eq_f64_vec(step0_a, step0_b)
+      },
+      _ -> false,
+    },
+    _ -> false,
+  }
+}

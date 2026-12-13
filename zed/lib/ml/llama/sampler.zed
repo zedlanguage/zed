@@ -1,0 +1,143 @@
+//! Deterministic greedy and temperature/top-p (nucleus) token samplers with keyed SplitMix64 PRNG
+//! (`PortCaps = []`).
+//!
+//! Uses iterative `O(V log V)` bottom-up merge sort with deterministic smallest-index tie-breaking so token
+//! selection is bit-identical across runs and targets.
+
+import num.{get_f64, get_int, softmax_f64};
+
+// --- 1. Keyed SplitMix64 PRNG ---
+
+/// Explicit deterministic PRNG state (SplitMix64, zero global mutable state).
+struct SamplerRng { state: int }
+
+/// Advances SplitMix64 state [rng] and returns `(next_u64, next_rng)`.
+rng_next_u64(rng: SamplerRng) -> (int, SamplerRng) {
+  mask = 0xFFFF_FFFF_FFFF_FFFF;
+  s1 = bitAnd(rng.state + 0x9e37_79b9_7f4a_7c15, mask);
+  z1 = bitAnd(bitXor(s1, shr(s1, 30)) * 0xbf58_476d_1ce4_e5b9, mask);
+  z2 = bitAnd(bitXor(z1, shr(z1, 27)) * 0x94d0_49bb_1331_11eb, mask);
+  out = bitAnd(bitXor(z2, shr(z2, 31)), mask);
+  (out, SamplerRng(state: s1))
+}
+
+/// Draws a deterministic uniform float in `[0.0, 1.0)` from [rng] using the top 53 bits of SplitMix64.
+rng_next_f64(rng: SamplerRng) -> (f64, SamplerRng) {
+  (u, nxt) = rng_next_u64(rng);
+  top53 = shr(u, 11);
+  (f64(top53) / 9007199254740992.0, nxt)
+}
+
+// --- 2. Deterministic Argmax (Greedy) Sampler ---
+
+/// Returns the token ID with highest logit in [logits] (ties broken deterministically by smallest ID).
+sample_greedy(logits: [f64]) -> int {
+  n = logits.len;
+  if n == 0 { 0 } else {
+    loop i {
+      initial .best_idx = 0;
+      initial .best_val = get_f64(logits, 0, 0.0);
+      while i < n;
+      v = get_f64(logits, i, 0.0);
+      if v > best_val {
+        best_idx' = i;
+        best_val' = v;
+      };
+    }.best_idx
+  }
+}
+
+// --- 3. Iterative O(V log V) Descending Merge Sort & Top-P (Nucleus) Sampler ---
+
+/// Returns `true` iff candidate index [a] strictly precedes [b] in descending probability order (breaking
+/// equal-probability ties by smaller token ID).
+local cand_before(probs: [f64], a: int, b: int) -> bool {
+  pa = get_f64(probs, a, 0.0);
+  pb = get_f64(probs, b, 0.0);
+  pa > pb || pa == pb && a < b
+}
+
+/// Merges two sorted sub-ranges `idxs[lo..mid]` and `idxs[mid..hi]` in descending probability order.
+local merge_run(probs: [f64], idxs: [int], lo: int, mid: int, hi: int) -> [int] = loop step {
+  initial .i = lo;
+  initial .j = mid;
+  initial .out: [int] = [];
+  while step < hi - lo;
+  take_left = j >= hi || i < mid && cand_before(probs, get_int(idxs, i, 0), get_int(idxs, j, 0));
+  out' = out.push(get_int(idxs, if take_left then i else j, 0));
+  if take_left {
+    i' = i + 1;
+  } else {
+    j' = j + 1;
+  };
+}.out;
+
+/// Sorts token indices `0..<probs.len` in descending probability order via iterative bottom-up merge sort.
+local sort_indices_desc(probs: [f64]) -> [int] {
+  n = probs.len;
+  init = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  loop {
+    initial .arr = init;
+    initial width = 1;
+    while width < n;
+    arr' = loop blk {
+      initial .nxt: [int] = [];
+      initial lo = 0;
+      while lo < n;
+      mid = if lo + width < n then lo + width else n;
+      hi = if lo + width * 2 < n then lo + width * 2 else n;
+      merged = merge_run(probs, arr, lo, mid, hi);
+      nxt' = loop k {
+        initial .acc = nxt;
+        while k < merged.len;
+        acc' = acc.push(get_int(merged, k, 0));
+      }.acc;
+      lo' = hi;
+    }.nxt;
+    width' = width * 2;
+  }.arr
+}
+
+/// Samples one token ID from [logits] with temperature [temp] and nucleus threshold [top_p] (`0..=1`) using
+/// keyed [rng]. Falls back to [sample_greedy] when `temp <= 0.0`.
+sample_top_p(logits: [f64], temp: f64, top_p: f64, rng: SamplerRng) -> (int, SamplerRng) {
+  n = logits.len;
+  if n == 0 { (0, rng) } else if temp <= 0.0 { (sample_greedy(logits), rng) } else {
+    inv_t = 1.0 / temp;
+    scaled = loop i {
+      initial .out: [f64] = [];
+      while i < n;
+      out' = out.push(get_f64(logits, i, 0.0) * inv_t);
+    }.out;
+    probs = softmax_f64(scaled);
+    order = sort_indices_desc(probs);
+    p_lim = if top_p <= 0.0 then 0.0 else if top_p > 1.0 then 1.0 else top_p;
+    cut = loop i {
+      initial .cum = 0.0;
+      initial .cnt = 0;
+      while i < n && (cnt == 0 || cum < p_lim);
+      cum' = cum + get_f64(probs, get_int(order, i, 0), 0.0);
+      cnt' = cnt + 1;
+    };
+    (u, next_rng) = rng_next_f64(rng);
+    target = u * cut.cum;
+    chosen = loop i {
+      initial .cum = 0.0;
+      initial .tok = get_int(order, 0, 0);
+      initial .done = false;
+      while i < cut.cnt && !done;
+      idx = get_int(order, i, 0);
+      c2 = cum + get_f64(probs, idx, 0.0);
+      cum' = c2;
+      if c2 >= target || i + 1 == cut.cnt {
+        tok' = idx;
+        done' = true;
+      };
+    }.tok;
+    (chosen, next_rng)
+  }
+}

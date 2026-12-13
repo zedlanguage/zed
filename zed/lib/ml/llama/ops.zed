@@ -1,0 +1,152 @@
+//! Core Llama Transformer operators: dense GEMV, RMSNorm, RoPE, Grouped-Query Attention (GQA) with explicit
+//! `RC=1` KV-cache, and SwiGLU MLP (`PortCaps = []`).
+//!
+//! Written as clean mathematical `DotAssign` recurrences so `zedc`'s optimizer can fuse reductions,
+//! epilogues, and Perceus in-place KV-cache updates automatically.
+
+import num.{cos_f64, fill_f64, get_f64, neumaier_dot, pow_f64, set_f64, silu_f64, sin_f64, softmax_f64};
+
+// --- 1. Dense GEMV, Residual Add, & RMSNorm ---
+
+/// Computes dense row-major matrix-vector product `y = W @ x` for `W` of shape `[rows, cols]`.
+matvec_f64(w: [f64], x: [f64], rows: int[0..], cols: int[0..]) -> [f64] = loop r {
+  initial .out: [f64] = [];
+  while r < rows;
+  out' = out.push(neumaier_dot(w, r * cols, x, 0, cols));
+}.out;
+
+/// Elementwise vector addition `a + b` of equal length.
+vec_add_f64(a: [f64], b: [f64]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < a.len;
+  out' = out.push(get_f64(a, i, 0.0) + get_f64(b, i, 0.0));
+}.out;
+
+/// Root Mean Square Layer Normalization: `y[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps)`.
+rms_norm(x: [f64], weight: [f64], eps: f64) -> [f64] {
+  n = x.len;
+  if n == 0 { [] } else {
+    ss = neumaier_dot(x, 0, x, 0, n);
+    inv_rms = 1.0 / sqrt(ss / f64(n) + eps);
+    loop i {
+      initial .out: [f64] = [];
+      while i < n;
+      out' = out.push(get_f64(x, i, 0.0) * inv_rms * get_f64(weight, i, 1.0));
+    }.out
+  }
+}
+
+// --- 2. Rotary Position Embeddings (RoPE) ---
+
+/// Applies Rotary Position Embeddings (RoPE) at sequence position [pos] with frequency base [theta] to a
+/// multi-head vector [vec] of shape `[n_heads, head_dim]` (even `head_dim >= 2`).
+rope_apply(vec: [f64], n_heads: int[1..], head_dim: int[2..], pos: int[0..], theta: f64) -> [f64] {
+  half = head_dim div 2;
+  loop h {
+    initial .out = vec;
+    while h < n_heads;
+    base = h * head_dim;
+    out' = loop i {
+      initial .cur = out;
+      while i < half;
+      freq = 1.0 / pow_f64(theta, f64(2 * i) / f64(head_dim));
+      ang = f64(pos) * freq;
+      c = cos_f64(ang);
+      s = sin_f64(ang);
+      i0 = base + 2 * i;
+      i1 = i0 + 1;
+      x0 = get_f64(cur, i0, 0.0);
+      x1 = get_f64(cur, i1, 0.0);
+      cur' = set_f64(set_f64(cur, i0, x0 * c - x1 * s), i1, x0 * s + x1 * c);
+    }.cur;
+  }.out
+}
+
+// --- 3. Explicit KV-Cache & Grouped-Query Attention (GQA) ---
+
+/// Flat arena KV-cache storing per-layer keys and values of shape `[n_layers, max_seq, kv_dim]`.
+struct KvCache { n_layers: int[1..], max_seq: int[1..], kv_dim: int[1..], k_data: [f64], v_data: [f64] }
+
+/// Allocates a zero-initialized [KvCache] for [n_layers], [max_seq], and [kv_dim].
+kv_cache_init(n_layers: int[1..], max_seq: int[1..], kv_dim: int[1..]) -> KvCache {
+  total = n_layers * max_seq * kv_dim;
+  sz = if total < 0 then 0 else total;
+  KvCache(n_layers:, max_seq:, kv_dim:, k_data: fill_f64(sz, 0.0), v_data: fill_f64(sz, 0.0))
+}
+
+/// Writes key vector [k] and value vector [v] into [cache] at `(layer, pos)` using `RC=1` in-place updates.
+kv_cache_update(cache: KvCache, layer: int[0..], pos: int[0..], k: [f64], v: [f64]) -> KvCache {
+  base = (layer * cache.max_seq + pos) * cache.kv_dim;
+  lp = loop i {
+    initial .kd = cache.k_data;
+    initial .vd = cache.v_data;
+    while i < cache.kv_dim;
+    kd' = set_f64(kd, base + i, get_f64(k, i, 0.0));
+    vd' = set_f64(vd, base + i, get_f64(v, i, 0.0));
+  };
+  cache with { k_data = lp.kd, v_data = lp.vd }
+}
+
+/// Computes causal Grouped-Query Attention output for query vector [q] (`[n_heads * head_dim]`) at position
+/// [pos] against [cache] layer [layer].
+gqa_attention(
+  q: [f64],
+  cache: KvCache,
+  layer: int[0..],
+  pos: int[0..],
+  n_heads: int[1..],
+  n_kv_heads: int[1..],
+  head_dim: int[1..],
+) -> [f64] {
+  group = n_heads div n_kv_heads;
+  g_safe = if group < 1 then 1 else group;
+  scale = 1.0 / sqrt(f64(head_dim));
+  layer_base = layer * cache.max_seq * cache.kv_dim;
+  seq_len = pos + 1;
+  loop h {
+    initial .out: [f64] = [];
+    while h < n_heads;
+    kv_h = h div g_safe;
+    q_off = h * head_dim;
+    kv_h_off = kv_h * head_dim;
+    scores = loop t {
+      initial .sc: [f64] = [];
+      while t < seq_len;
+      k_off = layer_base + t * cache.kv_dim + kv_h_off;
+      sc' = sc.push(neumaier_dot(q, q_off, cache.k_data, k_off, head_dim) * scale);
+    }.sc;
+    probs = softmax_f64(scores);
+    out' = loop d {
+      initial .acc = out;
+      while d < head_dim;
+      val = loop t {
+        initial .s = 0.0;
+        while t < seq_len;
+        v_off = layer_base + t * cache.kv_dim + kv_h_off + d;
+        s' = s + get_f64(probs, t, 0.0) * get_f64(cache.v_data, v_off, 0.0);
+      }.s;
+      acc' = acc.push(val);
+    }.acc;
+  }.out
+}
+
+// --- 4. SwiGLU Feed-Forward MLP ---
+
+/// Computes Llama SwiGLU MLP: `W_down @ (SiLU(W_gate @ x) * (W_up @ x))`.
+swiglu_mlp(
+  x: [f64],
+  w_gate: [f64],
+  w_up: [f64],
+  w_down: [f64],
+  dim: int[1..],
+  hidden_dim: int[1..],
+) -> [f64] {
+  gate = matvec_f64(w_gate, x, hidden_dim, dim);
+  up = matvec_f64(w_up, x, hidden_dim, dim);
+  act = loop i {
+    initial .out: [f64] = [];
+    while i < hidden_dim;
+    out' = out.push(silu_f64(get_f64(gate, i, 0.0)) * get_f64(up, i, 0.0));
+  }.out;
+  matvec_f64(w_down, act, dim, hidden_dim)
+}

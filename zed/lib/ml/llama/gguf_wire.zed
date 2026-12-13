@@ -1,0 +1,367 @@
+//! Low-level GGUF v3 constants, declarative binary wire grammars, and KV/tensor entry codecs
+//! (`PortCaps = []`).
+
+import num.{f32_bits_to_f64, f64_to_f32_bits, get_int};
+
+// --- 1. GGUF v3 Constants & Failure Atom Union ---
+
+/// GGUF magic bytes `"GGUF"` (`0x47, 0x47, 0x55, 0x46`) as little-endian `u32`.
+GGUF_MAGIC = 0x46554747;
+
+/// GGUF format version supported by this codec.
+GGUF_VERSION = 3;
+
+/// Default tensor data section alignment in bytes (GGUF v3 spec).
+GGUF_DEFAULT_ALIGNMENT = 32;
+
+/// GGUF metadata value type tags (`0..=12`).
+GGUF_TYPE_UINT8 = 0;
+
+GGUF_TYPE_INT8 = 1;
+
+GGUF_TYPE_UINT16 = 2;
+
+GGUF_TYPE_INT16 = 3;
+
+GGUF_TYPE_UINT32 = 4;
+
+GGUF_TYPE_INT32 = 5;
+
+GGUF_TYPE_FLOAT32 = 6;
+
+GGUF_TYPE_BOOL = 7;
+
+GGUF_TYPE_STRING = 8;
+
+GGUF_TYPE_ARRAY = 9;
+
+GGUF_TYPE_UINT64 = 10;
+
+GGUF_TYPE_INT64 = 11;
+
+GGUF_TYPE_FLOAT64 = 12;
+
+/// GGML tensor quantization / numeric type identifiers.
+GGML_TYPE_F32 = 0;
+
+GGML_TYPE_F16 = 1;
+
+GGML_TYPE_Q4_0 = 2;
+
+GGML_TYPE_Q8_0 = 8;
+
+GGML_TYPE_Q4_K = 12;
+
+GGML_TYPE_MXFP4 = 39;
+
+/// Closed union of fail-closed GGUF v3 codec errors.
+type GgufError = #ggufBadMagic
+  | #ggufBadVersion
+  | #ggufTruncated
+  | #ggufBadUtf8
+  | #ggufBadValueType
+  | #ggufBadAlignment
+  | #ggufBadDims
+  | #ggufBadOffset
+  | #ggufChecksumMismatch;
+
+// --- 2. Declarative Bijective Binary Wire Grammars ---
+
+/// GGUF v3 binary file header (24 bytes, little-endian).
+struct GgufHeader grammar {
+  magic: u32 with endian(#little)
+  version: u32 with endian(#little)
+  tensor_count: u64 with endian(#little)
+  kv_count: u64 with endian(#little)
+}
+
+/// Little-endian 64-bit unsigned wire scalar (8 bytes; sliced for 1/2/4-byte little-endian fields).
+struct LeU64 grammar { v: u64 with endian(#little) }
+
+// --- 3. Public GGUF Record Structures ---
+
+/// Single GGUF v3 metadata key-value entry supporting all 13 value types (`0..=12`).
+struct GgufKv {
+  key: Utf8String,
+  vtype: int[0..=12],
+  int_val: int = 0,
+  float_val: f64 = 0.0,
+  str_val: Utf8String = "",
+  arr_elem_type: int[0..=12] = 0,
+  arr_ints: [int] = [],
+  arr_strs: [Utf8String] = [],
+}
+
+/// GGUF v3 tensor index descriptor (`1..=4` dimensions, aligned byte offset into tensor data).
+struct GgufTensorInfo { name: Utf8String, dims: [int], ggml_type: int[0..=63], offset: int[0..] }
+
+// --- 4. Wire Primitives, Error Codes, & Entry Codecs ---
+
+/// Encodes integer [v] to exact [nbytes] (`1..=8`) little-endian wire bytes via [LeU64].
+gguf_le_bytes(v: int, nbytes: int[1..=8]) -> Bytes = LeU64(
+  v: bitAnd(v, 0xFFFF_FFFF_FFFF_FFFF),
+).serializeBytes.slice(0, nbytes);
+
+/// Reads an unsigned little-endian integer of width [nbytes] (`1..=8`) at [pos] in [raw].
+gguf_read_le(raw: Bytes, pos: int, nbytes: int[1..=8]) -> (int, int) | #ggufTruncated = if pos < 0
+  || pos + nbytes > raw.len { #ggufTruncated } else {
+  val = loop i {
+    initial .acc = 0;
+    while i < nbytes;
+    b = raw[pos + i] else #outOfBounds -> 0;
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc;
+  (val, pos + nbytes)
+};
+
+/// Maps a [GgufError] atom to a compact status code (`1..=9`) for iterative parser loops.
+gguf_err_to_code(e: GgufError) -> int[1..=9] = match e {
+  #ggufTruncated -> 1,
+  #ggufBadUtf8 -> 2,
+  #ggufBadValueType -> 3,
+  #ggufBadAlignment -> 4,
+  #ggufBadDims -> 5,
+  #ggufBadOffset -> 6,
+  #ggufBadMagic -> 7,
+  #ggufBadVersion -> 8,
+  #ggufChecksumMismatch -> 9,
+};
+
+/// Maps a parser error code (`1..=9`) back to its [GgufError] atom.
+gguf_code_to_err(code: int[1..=9]) -> GgufError = match code {
+  1 -> #ggufTruncated,
+  2 -> #ggufBadUtf8,
+  3 -> #ggufBadValueType,
+  4 -> #ggufBadAlignment,
+  5 -> #ggufBadDims,
+  6 -> #ggufBadOffset,
+  7 -> #ggufBadMagic,
+  8 -> #ggufBadVersion,
+  9 -> #ggufChecksumMismatch,
+};
+
+/// Serializes [n] zero padding bytes.
+gguf_zero_pad(n: int) -> Bytes {
+  z8 = LeU64(v: 0).serializeBytes;
+  loop {
+    initial .out = Bytes();
+    initial rem = n;
+    while rem > 0;
+    take = if rem >= 8 then 8 else rem;
+    out' = out ++ z8.slice(0, take);
+    rem' = rem - take;
+  }.out
+}
+
+/// Serializes a GGUF length-prefixed UTF-8 string (`u64 len` + raw UTF-8 bytes).
+local encode_str(s: Utf8String) -> Bytes {
+  bs = s.bytes();
+  LeU64(v: bs.len).serializeBytes ++ bs
+}
+
+/// Reads a GGUF length-prefixed UTF-8 string at [pos] in [raw].
+local read_str(raw: Bytes, pos: int) -> (Utf8String, int)
+  | #ggufTruncated
+  | #ggufBadUtf8 = match gguf_read_le(raw, pos, 8) {
+  #ggufTruncated -> #ggufTruncated,
+  (slen, p1) -> if slen < 0 || p1 + slen > raw.len { #ggufTruncated } else {
+    match str_from_bytes(raw.slice(p1, p1 + slen)) { #badEncoding -> #ggufBadUtf8, s -> (s, p1 + slen) }
+  },
+};
+
+/// Sign-extends an unsigned [bits]-bit integer [u] to a signed Zed `int`.
+local sign_ext(u: int, bits: int[1..=63]) -> int {
+  sign_bit = shl(1, bits - 1);
+  if bitAnd(u, sign_bit) != 0 then u - shl(1, bits) else u
+}
+
+/// Reads a scalar GGUF value of type [vt] at [pos] in [raw].
+local read_scalar(raw: Bytes, pos: int, vt: int[0..=12]) -> (int, f64, Utf8String, int)
+  | #ggufTruncated
+  | #ggufBadUtf8
+  | #ggufBadValueType {
+  if vt == GGUF_TYPE_UINT8 || vt == GGUF_TYPE_INT8 || vt == GGUF_TYPE_BOOL {
+    match gguf_read_le(raw, pos, 1) {
+      #ggufTruncated -> #ggufTruncated,
+      (b, p1) -> (if vt == GGUF_TYPE_INT8 then sign_ext(b, 8) else b, 0.0, "", p1),
+    }
+  } else if vt == GGUF_TYPE_UINT16 || vt == GGUF_TYPE_INT16 {
+    match gguf_read_le(raw, pos, 2) {
+      #ggufTruncated -> #ggufTruncated,
+      (u, p1) -> (if vt == GGUF_TYPE_INT16 then sign_ext(u, 16) else u, 0.0, "", p1),
+    }
+  } else if vt == GGUF_TYPE_UINT32 || vt == GGUF_TYPE_INT32 || vt == GGUF_TYPE_FLOAT32 {
+    match gguf_read_le(raw, pos, 4) {
+      #ggufTruncated -> #ggufTruncated,
+      (u, p1) -> if vt == GGUF_TYPE_FLOAT32 { (0, f32_bits_to_f64(u), "", p1) } else {
+        (if vt == GGUF_TYPE_INT32 then sign_ext(u, 32) else u, 0.0, "", p1)
+      },
+    }
+  } else if vt == GGUF_TYPE_UINT64 || vt == GGUF_TYPE_INT64 {
+    match gguf_read_le(raw, pos, 8) {
+      #ggufTruncated -> #ggufTruncated,
+      (u, p1) -> (if vt == GGUF_TYPE_INT64 then sign_ext(u, 63) else u, 0.0, "", p1),
+    }
+  } else if vt == GGUF_TYPE_STRING {
+    match read_str(raw, pos) {
+      #ggufTruncated -> #ggufTruncated,
+      #ggufBadUtf8 -> #ggufBadUtf8,
+      (s, p1) -> (0, 0.0, s, p1),
+    }
+  } else { #ggufBadValueType }
+}
+
+/// Serializes one scalar value of GGUF type [vt].
+local encode_scalar(vt: int[0..=12], iv: int, fv: f64, sv: Utf8String) -> Bytes = if vt == GGUF_TYPE_UINT8
+  || vt == GGUF_TYPE_INT8
+  || vt == GGUF_TYPE_BOOL { gguf_le_bytes(iv, 1) } else if vt == GGUF_TYPE_UINT16 || vt == GGUF_TYPE_INT16 {
+  gguf_le_bytes(iv, 2)
+} else if vt == GGUF_TYPE_UINT32 || vt == GGUF_TYPE_INT32 { gguf_le_bytes(iv, 4) } else if vt
+  == GGUF_TYPE_FLOAT32 { gguf_le_bytes(f64_to_f32_bits(fv), 4) } else if vt == GGUF_TYPE_UINT64
+  || vt == GGUF_TYPE_INT64 { gguf_le_bytes(iv, 8) } else if vt == GGUF_TYPE_STRING { encode_str(sv) } else {
+  Bytes()
+};
+
+/// Serializes one GGUF metadata KV entry [kv].
+gguf_encode_kv(kv: GgufKv) -> Bytes {
+  hdr = encode_str(kv.key) ++ gguf_le_bytes(kv.vtype, 4);
+  if kv.vtype == GGUF_TYPE_ARRAY {
+    et = kv.arr_elem_type;
+    is_str = et == GGUF_TYPE_STRING;
+    cnt = if is_str then kv.arr_strs.len else kv.arr_ints.len;
+    ahdr = hdr ++ gguf_le_bytes(et, 4) ++ gguf_le_bytes(cnt, 8);
+    loop i {
+      initial .out = ahdr;
+      while i < cnt;
+      elem = if is_str { encode_str(kv.arr_strs[i] else #outOfBounds -> "") } else {
+        encode_scalar(et, get_int(kv.arr_ints, i, 0), 0.0, "")
+      };
+      out' = out ++ elem;
+    }.out
+  } else { hdr ++ encode_scalar(kv.vtype, kv.int_val, kv.float_val, kv.str_val) }
+}
+
+/// Parses an array-typed GGUF KV payload starting at [pos] (after key and `GGUF_TYPE_ARRAY` tag).
+local parse_kv_array(raw: Bytes, key: Utf8String, pos: int) -> (GgufKv, int) | GgufError {
+  match gguf_read_le(raw, pos, 4) {
+    #ggufTruncated -> #ggufTruncated,
+    (et_raw, p1) -> if et_raw < 0 || et_raw > 12 || et_raw == GGUF_TYPE_ARRAY { #ggufBadValueType } else {
+      match gguf_read_le(raw, p1, 8) {
+        #ggufTruncated -> #ggufTruncated,
+        (cnt, p2) -> if cnt < 0 || cnt > raw.len { #ggufTruncated } else {
+          lp = loop i {
+            initial .cur = p2;
+            initial .ints: [int] = [];
+            initial .strs: [Utf8String] = [];
+            initial .err: int[0..=9] = 0;
+            while i < cnt && err == 0;
+            match read_scalar(raw, cur, et_raw) {
+              #ggufTruncated -> {
+                err' = 1;
+              },
+              #ggufBadUtf8 -> {
+                err' = 2;
+              },
+              #ggufBadValueType -> {
+                err' = 3;
+              },
+              (iv, _, sv, nxt) -> {
+                cur' = nxt;
+                if et_raw == GGUF_TYPE_STRING {
+                  strs' = strs.push(sv);
+                } else {
+                  ints' = ints.push(iv);
+                };
+              },
+            };
+          };
+          ec = lp.err;
+          if ec > 0 { gguf_code_to_err(ec) } else {
+            (
+              GgufKv(
+                key:,
+                vtype: GGUF_TYPE_ARRAY,
+                arr_elem_type: et_raw,
+                arr_ints: lp.ints,
+                arr_strs: lp.strs,
+              ),
+              lp.cur,
+            )
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Parses one GGUF metadata KV entry starting at [pos] in [raw].
+gguf_parse_kv(raw: Bytes, pos: int) -> (GgufKv, int) | GgufError = match read_str(raw, pos) {
+  #ggufTruncated -> #ggufTruncated,
+  #ggufBadUtf8 -> #ggufBadUtf8,
+  (key, p1) -> match gguf_read_le(raw, p1, 4) {
+    #ggufTruncated -> #ggufTruncated,
+    (vt_raw, p2) -> if vt_raw < 0 || vt_raw > 12 { #ggufBadValueType } else if vt_raw == GGUF_TYPE_ARRAY {
+      parse_kv_array(raw, key, p2)
+    } else {
+      match read_scalar(raw, p2, vt_raw) {
+        #ggufTruncated -> #ggufTruncated,
+        #ggufBadUtf8 -> #ggufBadUtf8,
+        #ggufBadValueType -> #ggufBadValueType,
+        (iv, fv, sv, p3) -> (GgufKv(key:, vtype: vt_raw, int_val: iv, float_val: fv, str_val: sv), p3),
+      }
+    },
+  },
+};
+
+/// Serializes one GGUF tensor index entry [t].
+gguf_encode_tensor_info(t: GgufTensorInfo) -> Bytes {
+  nd = t.dims.len;
+  with_dims = loop i {
+    initial .out = encode_str(t.name) ++ gguf_le_bytes(nd, 4);
+    while i < nd;
+    out' = out ++ gguf_le_bytes(get_int(t.dims, i, 0), 8);
+  }.out;
+  with_dims ++ gguf_le_bytes(t.ggml_type, 4) ++ gguf_le_bytes(t.offset, 8)
+}
+
+/// Parses one GGUF tensor index entry starting at [pos] in [raw].
+gguf_parse_tensor_info(raw: Bytes, pos: int) -> (GgufTensorInfo, int) | GgufError = match read_str(raw, pos) {
+  #ggufTruncated -> #ggufTruncated,
+  #ggufBadUtf8 -> #ggufBadUtf8,
+  (name, p1) -> match gguf_read_le(raw, p1, 4) {
+    #ggufTruncated -> #ggufTruncated,
+    (nd, p2) -> if nd < 1 || nd > 4 { #ggufBadDims } else {
+      dl = loop i {
+        initial .cur = p2;
+        initial .dims: [int] = [];
+        initial .err: int[0..=9] = 0;
+        while i < nd && err == 0;
+        match gguf_read_le(raw, cur, 8) {
+          #ggufTruncated -> {
+            err' = 1;
+          },
+          (d, nxt) -> if d <= 0 {
+            err' = 5;
+          } else {
+            dims' = dims.push(d);
+            cur' = nxt;
+          },
+        };
+      };
+      ec = dl.err;
+      if ec > 0 { gguf_code_to_err(ec) } else {
+        match gguf_read_le(raw, dl.cur, 4) {
+          #ggufTruncated -> #ggufTruncated,
+          (gt, p3) -> if gt < 0 || gt > 63 { #ggufBadValueType } else {
+            match gguf_read_le(raw, p3, 8) {
+              #ggufTruncated -> #ggufTruncated,
+              (off, p4) -> if off < 0 { #ggufBadOffset } else {
+                (GgufTensorInfo(name:, dims: dl.dims, ggml_type: gt, offset: off), p4)
+              },
+            }
+          },
+        }
+      }
+    },
+  },
+};
