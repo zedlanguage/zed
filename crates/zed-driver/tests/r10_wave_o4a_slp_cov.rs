@@ -13,8 +13,6 @@ use zed_driver::{
 type TestRes = Result<(), Box<dyn Error>>;
 
 const F64_ALL_OPS_SRC: &str = r#"
-import math.{sqrt};
-
 f64_ops(a0: f64, a1: f64, k: f64) -> f64 {
   q0 = sqrt(a0);
   q1 = sqrt(a1);

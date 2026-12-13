@@ -2,13 +2,15 @@
 
 use std::error::Error;
 
-use zed_domains::{Congruence, IntInterval};
+use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_num::{CanonF64, Int};
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, DomainSummary, EdgeFact, ElseArm, IntrinsicId, IntrinsicTag,
-    ModuleBuilder, NodeRemapInfo, ParamSpec, PrimOp, RegionKind, RemapCert, ZirRemapOp, ZirType,
+    ApplyTarget, Congruence, ConstVal, DomainSummary, EdgeFact, ElseArm, EmptyLevelPolicy,
+    IntInterval, IntrinsicId, LineageTransform, ModuleBuilder, NodeRemapInfo, ParamSpec, PrimOp,
+    RegionKind, RemapMoveKind, ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry,
+    ZirEdgeInvertibility, ZirInjectivityCert, ZirRemapOp, ZirType, ZirWitnessDetail,
 };
 
 use super::{
@@ -25,7 +27,7 @@ fn sp() -> Span {
 
 fn bounded_int_fact(lo: i64, hi: i64) -> EdgeFact {
     let mut f = EdgeFact::typed(ZirType::Int);
-    f.domain = Some(DomainSummary::from_interval(IntInterval::bounded(
+    f.domain = Some(DomainSummary::from_interval(IntInterval::closed(
         Int::from(lo),
         Int::from(hi),
     )));
@@ -69,11 +71,11 @@ fn slp_op_metadata_cost_and_exact_i64_bounds_cover_all_variants() -> Res {
 
     // exact_i64_bounds: bottom, interval, singleton congruence, finite_set, unbounded
     assert_eq!(exact_i64_bounds(&DomainSummary::bottom()), None);
-    let iv = DomainSummary::from_interval(IntInterval::bounded(Int::from(-10), Int::from(10)));
+    let iv = DomainSummary::from_interval(IntInterval::closed(Int::from(-10), Int::from(10)));
     assert_eq!(exact_i64_bounds(&iv), Some((Int::from(-10), Int::from(10))));
     let cong = DomainSummary {
         interval: None,
-        congruence: Some(Congruence::singleton(Int::from(42))),
+        congruence: Congruence::new(Int::from(42), Int::from(0)),
         finite_set: None,
         is_bottom: false,
     };
@@ -112,11 +114,11 @@ fn slp_i64_overflow_proofs_and_bitwise_and_cryptosafe_child_regions() -> Res {
         f_sym,
         &[
             ParamSpec {
-                name: p_a,
+                name: Some(p_a),
                 fact: small.clone(),
             },
             ParamSpec {
-                name: p_b,
+                name: Some(p_b),
                 fact: min_f.clone(),
             },
         ],
@@ -124,7 +126,7 @@ fn slp_i64_overflow_proofs_and_bitwise_and_cryptosafe_child_regions() -> Res {
         sp(),
     )?;
     b.set_entry(fid);
-    b.mark_cryptosafe(fid);
+    b.record_cryptosafe(fid);
 
     // Emit Neg, Abs, Add, Sub, Mul, BitAnd, BitOr, BitXor with bounded & min_i64 inputs
     let (n_neg_ok, _) = b.emit_prim(rid, PrimOp::Neg, &[params[0]], small.clone(), sp())?;
@@ -188,57 +190,66 @@ fn slp_i64_overflow_proofs_and_bitwise_and_cryptosafe_child_regions() -> Res {
         sp(),
     )?;
     let _ = cond_n;
-    let br0 = b.begin_region(RegionKind::GammaBranch, &[], sp())?;
+    let (br0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, b0v) = b.emit_const(br0, ConstVal::Int(Int::from(1)), small.clone(), sp())?;
-    b.finish_region(br0, &[b0v])?;
-    let br1 = b.begin_region(RegionKind::GammaBranch, &[], sp())?;
+    b.set_region_results(br0, &[b0v])?;
+    let (br1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, b1v) = b.emit_const(br1, ConstVal::Int(Int::from(2)), small.clone(), sp())?;
-    b.finish_region(br1, &[b1v])?;
+    b.set_region_results(br1, &[b1v])?;
     let (_, g_outs) = b.emit_gamma(rid, cond_v, &[], &[br0, br1], &[small.clone()], sp())?;
 
-    let th_body = b.begin_region(RegionKind::ThetaBody, &[small.clone()], sp())?;
+    let (th_body, th_ps) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec {
+            name: None,
+            fact: small.clone(),
+        }],
+    )?;
     let (_, th_stop) = b.emit_const(
         th_body,
         ConstVal::Bool(false),
         EdgeFact::typed(ZirType::Bool),
         sp(),
     )?;
-    let th_p = b.region_params(th_body)?[0];
-    b.finish_region(th_body, &[th_stop, th_p])?;
+    b.set_region_results(th_body, &[th_stop, th_ps[0]])?;
     let (_, th_outs) = b.emit_theta(rid, th_body, &[g_outs[0]], &[small.clone()], sp())?;
 
-    let lam_body = b.begin_region(RegionKind::Lambda, &[small.clone()], sp())?;
-    let lam_p = b.region_params(lam_body)?[0];
-    b.finish_region(lam_body, &[lam_p])?;
+    let (lam_body, lam_ps) = b.create_region(
+        RegionKind::Lambda,
+        &[ParamSpec {
+            name: None,
+            fact: small.clone(),
+        }],
+    )?;
+    b.set_region_results(lam_body, &[lam_ps[0]])?;
     let _ = b.emit_lambda(
         rid,
         lam_body,
         1,
         1,
         &[],
-        EdgeFact::typed(ZirType::Fn {
+        EdgeFact::typed(ZirType::Function {
             params: vec![ZirType::Int],
-            ret: Box::new(ZirType::Int),
+            results: vec![ZirType::Int],
         }),
         sp(),
     )?;
 
-    let eh_body = b.begin_region(RegionKind::ElseBody, &[], sp())?;
+    let (eh_body, _) = b.create_region(RegionKind::ElseBody, &[])?;
     let (_, ebv) = b.emit_const(eh_body, ConstVal::Int(Int::from(3)), small.clone(), sp())?;
-    b.finish_region(eh_body, &[ebv])?;
-    let eh_arm = b.begin_region(RegionKind::ElseArm, &[], sp())?;
+    b.set_region_results(eh_body, &[ebv])?;
+    let (eh_arm, _) = b.create_region(RegionKind::ElseHandler, &[])?;
     let (_, eav) = b.emit_const(eh_arm, ConstVal::Int(Int::from(4)), small.clone(), sp())?;
-    b.finish_region(eh_arm, &[eav])?;
-    let eh_def = b.begin_region(RegionKind::ElseArm, &[], sp())?;
+    b.set_region_results(eh_arm, &[eav])?;
+    let (eh_def, _) = b.create_region(RegionKind::ElseHandler, &[])?;
     let (_, edv) = b.emit_const(eh_def, ConstVal::Int(Int::from(5)), small.clone(), sp())?;
-    b.finish_region(eh_def, &[edv])?;
+    b.set_region_results(eh_def, &[edv])?;
     let (_, eh_outs) = b.emit_else_handle(
         rid,
         eh_body,
         &[ElseArm {
             atom: boom,
             handler: eh_arm,
-            payload_arity: 0,
         }],
         Some(eh_def),
         &[],
@@ -253,7 +264,7 @@ fn slp_i64_overflow_proofs_and_bitwise_and_cryptosafe_child_regions() -> Res {
         sp(),
     )?;
     let _ = b.emit_prim(rid, PrimOp::BitAnd, &[ret_v, v_and], small.clone(), sp())?;
-    b.finish_region(rid, &[ret_v])?;
+    b.set_region_results(rid, &[ret_v])?;
 
     let m = b.finish();
     assert!(i64_proved_no_overflow(&m, n_neg_ok, SlpOp::Neg, &small));
@@ -307,19 +318,20 @@ fn slp_plans_f32_4lane_sqrt_div_secret_remap_and_no_f64_targets() -> Res {
     let (sqrt_fid, sqrt_rid, sqrt_ps) = b.begin_function(
         sqrt_sym,
         &[ParamSpec {
-            name: interner.intern("x"),
+            name: Some(interner.intern("x")),
             fact: f32_f.clone(),
         }],
         true,
         sp(),
     )?;
-    b.finish_region(sqrt_rid, &[sqrt_ps[0]])?;
+    b.set_region_results(sqrt_rid, &[sqrt_ps[0]])?;
+    b.record_intrinsic(sqrt_fid, IntrinsicId::MathSqrt);
 
     let main_sym = interner.intern("main");
     let ps: Vec<ParamSpec> = ["a", "b", "c", "d", "k"]
         .iter()
         .map(|n| ParamSpec {
-            name: interner.intern(n),
+            name: Some(interner.intern(n)),
             fact: f32_f.clone(),
         })
         .collect();
@@ -364,13 +376,9 @@ fn slp_plans_f32_4lane_sqrt_div_secret_remap_and_no_f64_targets() -> Res {
         sp(),
     )?;
     let (_, out) = b.emit_prim(rid, PrimOp::Add, &[s01, s23], f32_f, sp())?;
-    b.finish_region(rid, &[out])?;
+    b.set_region_results(rid, &[out])?;
 
     let mut m = b.finish();
-    m.intrinsics.push(IntrinsicTag {
-        func: sqrt_fid,
-        intrinsic: IntrinsicId::MathSqrt,
-    });
 
     // 1. AVX2 packs 4-lane F32 sqrt/div/add/neg/abs trees
     let plan = plan_strict_ieee_slp(&m, &SlpConfig::for_target(SimdTargetSpec::avx2()))?;
@@ -407,8 +415,22 @@ fn slp_plans_f32_4lane_sqrt_div_secret_remap_and_no_f64_targets() -> Res {
     if let Some(dn) = first_div_nid {
         m.remaps.push(NodeRemapInfo {
             node: dn,
-            op: ZirRemapOp::EvenPower { exponent: 2 },
-            cert: Some(RemapCert::Monotone),
+            op: ZirRemapOp::Reindex {
+                move_kind: RemapMoveKind::Repack,
+                has_val_fn: false,
+            },
+            cert: Some(ZirInjectivityCert {
+                catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+                entry: ZirCatalogEntry::StrictMonotone,
+                invertibility: ZirEdgeInvertibility::Injective,
+                requires_collision_atom: false,
+                digest: Digest::from_bytes([0u8; 32]),
+                detail: ZirWitnessDetail::MonotonePower { exp: 3 },
+                sub_witnesses: Vec::new(),
+            }),
+            lineage: LineageTransform::Preserve,
+            empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+            may_collide: false,
         });
         let plan_rm = plan_strict_ieee_slp(&m, &SlpConfig::for_target(SimdTargetSpec::avx2()))?;
         assert!(plan_rm.skipped_nodes > 0);

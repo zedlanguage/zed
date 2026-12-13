@@ -73,37 +73,43 @@ fn ssa_slp_enums_helpers_and_disabled_states_cover_all_branches() {
         .begin_function(
             interner.intern("crypto_f"),
             &[ParamSpec {
-                name: interner.intern("x"),
+                name: Some(interner.intern("x")),
                 fact: f_int.clone(),
             }],
             true,
             sp,
         )
         .expect("begin_function");
-    b.mark_cryptosafe(fid);
-    let lam = b
-        .begin_region(RegionKind::Lambda, &[f_int.clone()], sp)
+    b.record_cryptosafe(fid);
+    let (lam, _) = b
+        .create_region(
+            RegionKind::Lambda,
+            &[ParamSpec {
+                name: None,
+                fact: f_int.clone(),
+            }],
+        )
         .expect("lam");
     let (_, c) = b
         .emit_const(lam, ConstVal::Int(Int::from(1)), f_int.clone(), sp)
         .expect("const");
-    b.finish_region(lam, &[c]).expect("fin lam");
+    b.set_region_results(lam, &[c]).expect("fin lam");
     let _ = b.emit_lambda(
         rid,
         lam,
         1,
         1,
         &[],
-        EdgeFact::typed(ZirType::Fn {
+        EdgeFact::typed(ZirType::Function {
             params: vec![ZirType::Int],
-            ret: Box::new(ZirType::Int),
+            results: vec![ZirType::Int],
         }),
         sp,
     );
     let (_, rv) = b
         .emit_const(rid, ConstVal::Int(Int::from(0)), f_int, sp)
         .expect("ret");
-    b.finish_region(rid, &[rv]).expect("fin");
+    b.set_region_results(rid, &[rv]).expect("fin");
     let m = b.finish();
 
     let cregs = collect_cryptosafe_regions(&m);
