@@ -1,0 +1,327 @@
+//! Linear `O(n)` pure-Zed CLI subcommand parsers (`check`, `fmt`, `test`, `run`, `build`) with fail-closed
+//! validation for unknown flags, missing values, invalid enums, and target triples.
+//!
+//! Pure compiler module (`PortCaps = []`).
+
+import cli.args_types.{
+  BuildArgs,
+  CheckArgs,
+  CliCommand,
+  DiagFmt,
+  FmtArgs,
+  OptTier,
+  RunArgs,
+  TestCliArgs,
+  is_flag_token,
+  need_flag_val,
+  parse_diag_fmt,
+  parse_opt_tier,
+  parse_uint_decimal,
+};
+
+import cli.targets.{canonicalize_target_triple, default_target_flags};
+
+/// Applies one token to [c] during `zedc check` parsing.
+local step_check(c: CheckArgs, args: [Utf8String], i: int) -> #ok((CheckArgs, int)) | #err(Utf8String) {
+  tok = args[i] else #outOfBounds -> "";
+  if tok == "--deny-warnings" { #ok((c with { deny_warnings = true }, i + 1)) } else if tok
+    == "--dot-assign" { #ok((c with { dot_assign = true }, i + 1)) } else if tok == "--json" {
+    #ok((c with { json = true }, i + 1))
+  } else if tok == "--verify-pins" { #ok((c with { verify_pins = true }, i + 1)) } else if tok
+    == "--incremental" { #ok((c with { incremental = true }, i + 1)) } else if tok == "--format" {
+    match need_flag_val(args, i + 1, tok) {
+      #err(e) -> #err(e),
+      #ok(v) -> match parse_diag_fmt(v) { #err(e) -> #err(e), #ok(f) -> #ok((c with { format = f }, i + 2)) },
+    }
+  } else if tok == "--opt" {
+    match need_flag_val(args, i + 1, tok) {
+      #err(e) -> #err(e),
+      #ok(v) -> match parse_opt_tier(v) { #err(e) -> #err(e), #ok(o) -> #ok((c with { opt = o }, i + 2)) },
+    }
+  } else if is_flag_token(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc check`") } else {
+    #ok((c with { file = tok }, i + 1))
+  }
+}
+
+/// Parses `zedc check` arguments in `O(n)` time.
+parse_check_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  init = CheckArgs(
+    file: "",
+    deny_warnings: false,
+    dot_assign: false,
+    json: false,
+    format: #plain,
+    verify_pins: false,
+    incremental: false,
+    opt: #fast,
+  );
+  st = loop {
+    initial i = 0;
+    initial .cur = init;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    match step_check(cur, args, i) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(pair) -> {
+        (c2, i2) = pair;
+        cur' = c2;
+        i' = i2;
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.cur.file == "" { #err("`zedc check` requires `<FILE>`") } else { #ok(#cmdCheck(st.cur)) },
+    e -> #err(e),
+  }
+}
+
+/// Parses `zedc fmt` arguments in `O(n)` time.
+parse_fmt_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .file = "";
+    initial .chk = false;
+    initial .dot = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--check" {
+      chk' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else if is_flag_token(tok) {
+      err' = "unknown flag `" ++ tok ++ "` for `zedc fmt`";
+    } else {
+      file' = tok;
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> if st.file == "" { #err("`zedc fmt` requires `<FILE>`") } else {
+      #ok(#cmdFmt(FmtArgs(file: st.file, check: st.chk, dot_assign: st.dot)))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Applies one token to [t] during `zedc test` parsing.
+local step_test(t: TestCliArgs, args: [Utf8String], i: int) -> #ok((TestCliArgs, int)) | #err(Utf8String) {
+  tok = args[i] else #outOfBounds -> "";
+  if tok == "--no-cache" { #ok((t with { no_cache = true }, i + 1)) } else if tok == "--dot-assign" {
+    #ok((t with { dot_assign = true }, i + 1))
+  } else if tok == "--json" { #ok((t with { json = true }, i + 1)) } else if tok == "--replay-only" {
+    #ok((t with { replay_only = true }, i + 1))
+  } else if tok == "--mutate" { #ok((t with { mutate = true }, i + 1)) } else if tok == "--black-box" {
+    #ok((t with { black_box = true }, i + 1))
+  } else if tok == "--only" || tok == "--skip" || tok == "--max-mutants" || tok == "--stack-limit" {
+    match need_flag_val(args, i + 1, tok) {
+      #err(e) -> #err(e),
+      #ok(v) -> if tok == "--only" { #ok((t with { only = v }, i + 2)) } else if tok == "--skip" {
+        #ok((t with { skip = v }, i + 2))
+      } else {
+        n = parse_uint_decimal(v);
+        if n < 0 { #err("invalid integer for `" ++ tok ++ "`") } else if tok == "--max-mutants" {
+          #ok((t with { max_mutants = n }, i + 2))
+        } else { #ok((t with { stack_limit = n }, i + 2)) }
+      },
+    }
+  } else if is_flag_token(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc test`") } else {
+    #ok((t with { file = tok }, i + 1))
+  }
+}
+
+/// Parses `zedc test` arguments in `O(n)` time.
+parse_test_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  init = TestCliArgs(
+    file: "",
+    no_cache: false,
+    dot_assign: false,
+    json: false,
+    only: #none,
+    skip: #none,
+    replay_only: false,
+    mutate: false,
+    max_mutants: -1,
+    black_box: false,
+    stack_limit: 1024,
+  );
+  st = loop {
+    initial i = 0;
+    initial .cur = init;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    match step_test(cur, args, i) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(pair) -> {
+        (c2, i2) = pair;
+        cur' = c2;
+        i' = i2;
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.cur.file == "" { #err("`zedc test` requires `<FILE>`") } else { #ok(#cmdTest(st.cur)) },
+    e -> #err(e),
+  }
+}
+
+/// Applies one token to [r] during `zedc run` parsing.
+local step_run(r: RunArgs, tail: bool, args: [Utf8String], i: int) -> #ok((RunArgs, bool, int))
+  | #err(Utf8String) {
+  tok = args[i] else #outOfBounds -> "";
+  if tail { #ok((r with { prog_args = r.prog_args.push(tok) }, true, i + 1)) } else if tok == "--" {
+    #ok((r, true, i + 1))
+  } else if tok == "--deny-warnings" { #ok((r with { deny_warnings = true }, false, i + 1)) } else if tok
+    == "--dot-assign" { #ok((r with { dot_assign = true }, false, i + 1)) } else if tok == "--interp" {
+    #ok((r with { interp = true }, false, i + 1))
+  } else if tok == "--diff-interp" { #ok((r with { diff_interp = true }, false, i + 1)) } else if tok
+    == "--single-core" {
+    #ok((r with { spec_flags = r.spec_flags with { single_core = true } }, false, i + 1))
+  } else if tok == "--no-threads" {
+    #ok((r with { spec_flags = r.spec_flags with { no_threads = true } }, false, i + 1))
+  } else if tok == "--freestanding" {
+    #ok((r with { spec_flags = r.spec_flags with { freestanding = true } }, false, i + 1))
+  } else if tok == "--opt" || tok == "--target" || tok == "--stack-limit" {
+    match need_flag_val(args, i + 1, tok) {
+      #err(e) -> #err(e),
+      #ok(v) -> if tok == "--opt" {
+        match parse_opt_tier(v) { #err(e) -> #err(e), #ok(o) -> #ok((r with { opt = o }, false, i + 2)) }
+      } else if tok == "--target" {
+        match canonicalize_target_triple(v) {
+          #err(e) -> #err(e),
+          #ok(t) -> #ok((r with { target = t }, false, i + 2)),
+        }
+      } else {
+        n = parse_uint_decimal(v);
+        if n <= 0 { #err("invalid `--stack-limit`") } else { #ok((r with { stack_limit = n }, false, i + 2)) }
+      },
+    }
+  } else if is_flag_token(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc run`") } else {
+    #ok((r with { file = tok }, false, i + 1))
+  }
+}
+
+/// Parses `zedc run` arguments in `O(n)` time.
+parse_run_args(args: [Utf8String], g_target: Utf8String | #none) -> #ok(CliCommand) | #err(Utf8String) {
+  init = RunArgs(
+    file: "",
+    opt: #release,
+    deny_warnings: false,
+    dot_assign: false,
+    interp: false,
+    diff_interp: false,
+    target: g_target,
+    spec_flags: default_target_flags(),
+    stack_limit: 1024,
+    prog_args: [],
+  );
+  st = loop {
+    initial i = 0;
+    initial .cur = init;
+    initial .tail = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    match step_run(cur, tail, args, i) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(tri) -> {
+        (c2, t2, i2) = tri;
+        cur' = c2;
+        tail' = t2;
+        i' = i2;
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.cur.file == "" { #err("`zedc run` requires `<FILE>`") } else { #ok(#cmdRun(st.cur)) },
+    e -> #err(e),
+  }
+}
+
+/// Applies one value-bearing option to [b] during `zedc build` parsing.
+local step_build_val(b: BuildArgs, tok: Utf8String, v: Utf8String, next_i: int) -> #ok((BuildArgs, int))
+  | #err(Utf8String) = if tok == "-o" || tok == "--output" {
+  #ok((b with { output = v }, next_i))
+} else if tok == "--backend" { #ok((b with { backend = v }, next_i)) } else if tok == "--opt" {
+  match parse_opt_tier(v) { #err(e) -> #err(e), #ok(o) -> #ok((b with { opt = o }, next_i)) }
+} else {
+  match canonicalize_target_triple(v) { #err(e) -> #err(e), #ok(t) -> #ok((b with { target = t }, next_i)) }
+};
+
+/// Applies one token to [b] during `zedc build` parsing.
+local step_build(b: BuildArgs, args: [Utf8String], i: int) -> #ok((BuildArgs, int)) | #err(Utf8String) {
+  tok = args[i] else #outOfBounds -> "";
+  if tok == "--strip" { #ok((b with { strip = true }, i + 1)) } else if tok == "--no-dwarf" {
+    #ok((b with { no_dwarf = true }, i + 1))
+  } else if tok == "--dot-assign" { #ok((b with { dot_assign = true }, i + 1)) } else if tok == "--json" {
+    #ok((b with { json = true }, i + 1))
+  } else if tok == "--deny-warnings" { #ok((b with { deny_warnings = true }, i + 1)) } else if tok
+    == "--single-core" {
+    #ok((b with { spec_flags = b.spec_flags with { single_core = true } }, i + 1))
+  } else if tok == "--no-threads" {
+    #ok((b with { spec_flags = b.spec_flags with { no_threads = true } }, i + 1))
+  } else if tok == "--freestanding" {
+    #ok((b with { spec_flags = b.spec_flags with { freestanding = true } }, i + 1))
+  } else if tok == "--emit-target-json" {
+    #ok((b with { spec_flags = b.spec_flags with { emit_target_json = true } }, i + 1))
+  } else if tok == "--c-library" { #ok((b with { c_library = true }, i + 1)) } else if tok == "--debug" {
+    #ok((b with { debug = true }, i + 1))
+  } else if tok == "--strict" { #ok((b with { strict = true }, i + 1)) } else if tok == "-o"
+    || tok == "--output"
+    || tok == "--opt"
+    || tok == "--target"
+    || tok == "--backend" {
+    match need_flag_val(args, i + 1, tok) { #err(e) -> #err(e), #ok(v) -> step_build_val(b, tok, v, i + 2) }
+  } else if is_flag_token(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc build`") } else {
+    #ok((b with { file = tok }, i + 1))
+  }
+}
+
+/// Parses `zedc build` arguments in `O(n)` time, validating `--target` against all 7 release targets.
+parse_build_args(args: [Utf8String], g_target: Utf8String | #none) -> #ok(CliCommand) | #err(Utf8String) {
+  init = BuildArgs(
+    file: "",
+    output: #none,
+    opt: #release,
+    strip: false,
+    no_dwarf: false,
+    dot_assign: false,
+    json: false,
+    deny_warnings: false,
+    target: g_target,
+    backend: #none,
+    spec_flags: default_target_flags(),
+    c_library: false,
+    debug: false,
+    strict: false,
+  );
+  st = loop {
+    initial i = 0;
+    initial .cur = init;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    match step_build(cur, args, i) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(pair) -> {
+        (c2, i2) = pair;
+        cur' = c2;
+        i' = i2;
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.cur.file == "" && !st.cur.spec_flags.emit_target_json {
+      #err("`zedc build` requires `<FILE>`")
+    } else { #ok(#cmdBuild(st.cur)) },
+    e -> #err(e),
+  }
+}

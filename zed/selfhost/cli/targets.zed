@@ -1,0 +1,266 @@
+//! Canonical 7-target release matrix and PE target-specialization flags for pure-Zed `zedc`.
+//!
+//! Covers all 7 `v0.0.1` release targets (`{linux,macos,windows} x {x86_64,aarch64}` plus `wasm32-wasip1`),
+//! short target aliases, `--single-core`, `--no-threads`, `--freestanding`, and `--emit-target-json`
+//! deterministic JSON output. Pure compiler module (`PortCaps = []`).
+
+/// Operating system / execution environment for a release target.
+type TargetOs = #linux | #macos | #windows | #wasi;
+
+/// Instruction-set architecture for a release target.
+type TargetArch = #x86_64 | #aarch64 | #wasm32;
+
+/// Native object/executable container format emitted by the built-in linker.
+type ObjectFormat = #elf64 | #macho64 | #peCoff64 | #wasm32;
+
+/// Runtime scheduler model selected via partial evaluation (`TargetSpec`).
+type SchedulerModel = #workStealing | #serialCooperative;
+
+/// Target-specialization CLI flags shared by `zedc build` and `zedc run`.
+///
+/// ## Fields
+/// - [single_core]: Restrict execution to a single core (`--single-core`).
+/// - [no_threads]: Forbid OS threads (`--no-threads`).
+/// - [freestanding]: Target a freestanding environment (`--freestanding`, implies no threads).
+/// - [emit_target_json]: Emit resolved `zedc.target_spec.v1` JSON (`--emit-target-json`).
+struct TargetSpecFlags { single_core: bool, no_threads: bool, freestanding: bool, emit_target_json: bool }
+
+/// Resolved cross-compilation target profile used by the pure-Zed compiler driver.
+///
+/// ## Fields
+/// - [triple]: Canonical target triple string (e.g. `"x86_64-unknown-linux-gnu"`).
+/// - [os]: Target operating system / WASI environment.
+/// - [arch]: Target CPU or WebAssembly architecture.
+/// - [obj_format]: Binary container format (`elf64`, `macho64`, `pe-coff64`, `wasm32`).
+/// - [ptr_bits]: Pointer width in bits (`64` for native targets, `32` for `wasm32-wasip1`).
+/// - [exe_ext]: Default executable suffix (`""`, `".exe"`, or `".wasm"`).
+/// - [scheduler]: Resolved PE scheduler model (`#workStealing` or `#serialCooperative`).
+/// - [single_core]: Effective single-core flag.
+/// - [no_threads]: Effective no-threads flag.
+/// - [freestanding]: Effective freestanding flag.
+struct TargetProfile {
+  triple: Utf8String,
+  os: TargetOs,
+  arch: TargetArch,
+  obj_format: ObjectFormat,
+  ptr_bits: int,
+  exe_ext: Utf8String,
+  scheduler: SchedulerModel,
+  single_core: bool,
+  no_threads: bool,
+  freestanding: bool,
+}
+
+/// Returns default (all-false) [TargetSpecFlags].
+default_target_flags() -> TargetSpecFlags = TargetSpecFlags(
+  single_core: false,
+  no_threads: false,
+  freestanding: false,
+  emit_target_json: false,
+);
+
+/// Returns the canonical 7-target release triple list in deterministic order.
+all_release_targets() -> [Utf8String] = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+  "wasm32-wasip1",
+];
+
+/// Normalizes a canonical triple or short alias to one of the 7 release triples.
+///
+/// ## Params
+/// - [raw]: User-supplied `--target` string.
+///
+/// ## Returns
+/// Canonical triple string or `#err(message)` when unrecognized.
+canonicalize_target_triple(raw: Utf8String) -> #ok(Utf8String) | #err(Utf8String) = match raw {
+  ("x86_64-unknown-linux-gnu" | "linux-x86_64" | "linux-x64" | "cpu") -> #ok("x86_64-unknown-linux-gnu"),
+  ("aarch64-unknown-linux-gnu" | "linux-aarch64" | "linux-arm64") -> #ok("aarch64-unknown-linux-gnu"),
+  ("x86_64-apple-darwin" | "macos-x86_64" | "macos-x64") -> #ok("x86_64-apple-darwin"),
+  ("aarch64-apple-darwin" | "macos-aarch64" | "macos-arm64") -> #ok("aarch64-apple-darwin"),
+  ("x86_64-pc-windows-msvc" | "windows-x86_64" | "windows-x64") -> #ok("x86_64-pc-windows-msvc"),
+  ("aarch64-pc-windows-msvc" | "windows-aarch64" | "windows-arm64") -> #ok("aarch64-pc-windows-msvc"),
+  ("wasm32-wasip1" | "wasm32-wasi" | "wasi" | "wasm") -> #ok("wasm32-wasip1"),
+  _ -> #err("unknown target triple `" ++ raw ++ "` (expected one of the 7 release targets)"),
+} test {
+  "x86_64-unknown-linux-gnu" -> #ok("x86_64-unknown-linux-gnu"),
+  "aarch64-apple-darwin" -> #ok("aarch64-apple-darwin"),
+  "x86_64-pc-windows-msvc" -> #ok("x86_64-pc-windows-msvc"),
+  "wasm32-wasip1" -> #ok("wasm32-wasip1"),
+  "wasi" -> #ok("wasm32-wasip1"),
+}
+
+/// Returns the numeric target index `0..=6` for a canonical triple, or `-1` if invalid.
+target_index_o1(raw: Utf8String) -> int = match raw {
+  "x86_64-unknown-linux-gnu" -> 0,
+  "aarch64-unknown-linux-gnu" -> 1,
+  "x86_64-apple-darwin" -> 2,
+  "aarch64-apple-darwin" -> 3,
+  "x86_64-pc-windows-msvc" -> 4,
+  "aarch64-pc-windows-msvc" -> 5,
+  "wasm32-wasip1" -> 6,
+  _ -> -1,
+} test { "x86_64-unknown-linux-gnu" -> 0, "wasm32-wasip1" -> 6, "riscv64-unknown-none" -> -1 }
+
+/// Resolves [raw_target] (defaulting to host `x86_64-unknown-linux-gnu`) and [flags] into a [TargetProfile].
+///
+/// ## Params
+/// - [raw_target]: Optional `--target` string.
+/// - [flags]: PE target-specialization flags (`--single-core`, `--no-threads`, `--freestanding`).
+///
+/// ## Returns
+/// `#ok(TargetProfile)` or `#err(reason)`.
+resolve_target_profile(raw_target: Utf8String | #none, flags: TargetSpecFlags) -> #ok(TargetProfile)
+  | #err(Utf8String) {
+  raw = match raw_target { #none -> "x86_64-unknown-linux-gnu", t -> t };
+  match canonicalize_target_triple(raw) {
+    #err(e) -> #err(e),
+    #ok(triple) -> {
+      is_wasi = triple == "wasm32-wasip1";
+      eff_no_threads = flags.no_threads || flags.freestanding || is_wasi;
+      sched: SchedulerModel = if flags.single_core || eff_no_threads { #serialCooperative } else {
+        #workStealing
+      };
+      os: TargetOs = if triple == "x86_64-unknown-linux-gnu" || triple == "aarch64-unknown-linux-gnu" {
+        #linux
+      } else if triple == "x86_64-apple-darwin" || triple == "aarch64-apple-darwin" {
+        #macos
+      } else if is_wasi { #wasi } else { #windows };
+      arch: TargetArch = if triple == "x86_64-unknown-linux-gnu"
+        || triple == "x86_64-apple-darwin"
+        || triple == "x86_64-pc-windows-msvc" { #x86_64 } else if is_wasi { #wasm32 } else { #aarch64 };
+      fmt: ObjectFormat = match os {
+        #linux -> #elf64,
+        #macos -> #macho64,
+        #windows -> #peCoff64,
+        #wasi -> #wasm32,
+      };
+      ext = match os { #windows -> ".exe", #wasi -> ".wasm", _ -> "" };
+      bits = if is_wasi then 32 else 64;
+      #ok(
+        TargetProfile(
+          triple:,
+          os:,
+          arch:,
+          obj_format: fmt,
+          ptr_bits: bits,
+          exe_ext: ext,
+          scheduler: sched,
+          single_core: flags.single_core,
+          no_threads: eff_no_threads,
+          freestanding: flags.freestanding,
+        ),
+      )
+    },
+  }
+}
+
+/// Renders a [TargetOs] label for deterministic JSON output.
+target_os_str(os: TargetOs) -> Utf8String = match os {
+  #linux -> "linux",
+  #macos -> "macos",
+  #windows -> "windows",
+  #wasi -> "wasi",
+};
+
+/// Renders a [TargetArch] label for deterministic JSON output.
+target_arch_str(arch: TargetArch) -> Utf8String = match arch {
+  #x86_64 -> "x86_64",
+  #aarch64 -> "aarch64",
+  #wasm32 -> "wasm32",
+};
+
+/// Renders an [ObjectFormat] label for deterministic JSON output.
+object_format_str(fmt: ObjectFormat) -> Utf8String = match fmt {
+  #elf64 -> "elf64",
+  #macho64 -> "macho64",
+  #peCoff64 -> "pe-coff64",
+  #wasm32 -> "wasm32",
+};
+
+/// Renders a [SchedulerModel] label for deterministic JSON output.
+scheduler_model_str(s: SchedulerModel) -> Utf8String = match s {
+  #workStealing -> "work-stealing",
+  #serialCooperative -> "serial-cooperative",
+};
+
+/// Formats a boolean as JSON `"true"` or `"false"`.
+local bool_json(b: bool) -> Utf8String = if b then "true" else "false";
+
+/// Emits deterministic `zedc.target_spec.v1` JSON for `--emit-target-json`.
+///
+/// ## Params
+/// - [p]: Resolved [TargetProfile].
+///
+/// ## Returns
+/// Compact JSON object string.
+render_target_json(p: TargetProfile) -> Utf8String {
+  bits_s = if p.ptr_bits == 32 then "32" else "64";
+  threads_s = bool_json(!p.no_threads);
+  "{\"schema\":\"zedc.target_spec.v1\",\"triple\":\""
+    ++ p.triple
+    ++ "\",\"os\":\""
+    ++ target_os_str(p.os)
+    ++ "\",\"arch\":\""
+    ++ target_arch_str(p.arch)
+    ++ "\",\"obj_format\":\""
+    ++ object_format_str(p.obj_format)
+    ++ "\",\"ptr_bits\":"
+    ++ bits_s
+    ++ ",\"exe_ext\":\""
+    ++ p.exe_ext
+    ++ "\",\"scheduler\":\""
+    ++ scheduler_model_str(p.scheduler)
+    ++ "\",\"single_core\":"
+    ++ bool_json(p.single_core)
+    ++ ",\"no_threads\":"
+    ++ bool_json(p.no_threads)
+    ++ ",\"freestanding\":"
+    ++ bool_json(p.freestanding)
+    ++ ",\"threads_enabled\":"
+    ++ threads_s
+    ++ "}"
+}
+
+test_all_seven_targets_resolve() -> bool {
+  ts = all_release_targets();
+  d = default_target_flags();
+  st = loop {
+    initial i = 0;
+    initial .ok = ts.len == 7;
+    while i < ts.len && ok;
+    t = ts[i] else #outOfBounds -> "";
+    ok' = match resolve_target_profile(t, d) {
+      #err(_) -> false,
+      #ok(p) -> p.triple == t && target_index_o1(p.triple) == i,
+    };
+    i' = i + 1;
+  };
+  st.ok
+}
+
+test_target_specialization_and_negative_control() -> bool {
+  sc = TargetSpecFlags(single_core: true, no_threads: false, freestanding: false, emit_target_json: true);
+  fs = TargetSpecFlags(single_core: false, no_threads: false, freestanding: true, emit_target_json: true);
+  c1 = match resolve_target_profile("aarch64-apple-darwin", sc) {
+    #ok(p) -> p.scheduler == #serialCooperative && p.obj_format == #macho64,
+    #err(_) -> false,
+  };
+  c2 = match resolve_target_profile("x86_64-pc-windows-msvc", fs) {
+    #ok(p) -> p.scheduler == #serialCooperative && p.no_threads && p.exe_ext == ".exe",
+    #err(_) -> false,
+  };
+  c3 = match resolve_target_profile("wasm32-wasip1", default_target_flags()) {
+    #ok(p) -> p.scheduler == #serialCooperative && p.ptr_bits == 32 && p.exe_ext == ".wasm",
+    #err(_) -> false,
+  };
+  c4 = match resolve_target_profile("mips64-unknown-none", default_target_flags()) {
+    #err(_) -> true,
+    #ok(_) -> false,
+  };
+  c1 && c2 && c3 && c4
+}

@@ -1,0 +1,329 @@
+//! Linear `O(n)` pure-Zed CLI parsers for `bench`, `doc`, `inspect`, `version`, and top-level
+//! `parse_cli_argv` routing with global flag normalization (`--format`, `--version`, `-V`, `--target`).
+//!
+//! Pure compiler module (`PortCaps = []`).
+
+import cli.args_parse.{parse_build_args, parse_check_args, parse_fmt_args, parse_run_args, parse_test_args};
+
+import cli.args_types.{
+  BenchCliArgs,
+  CliCommand,
+  DocCliArgs,
+  InspectCliArgs,
+  InspectEmit,
+  OptTier,
+  is_flag_token,
+  need_flag_val,
+  parse_opt_tier,
+  parse_uint_decimal,
+};
+
+import cli.targets.{canonicalize_target_triple};
+
+/// Parses `zedc bench` arguments (`--size`, `--runs`, `--require-pmu`, `--only`, `--skip`, `--json`,
+/// `--dot-assign`) in `O(n)` time.
+parse_bench_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .file: Utf8String | #none = #none;
+    initial .size = 64;
+    initial .runs = 5;
+    initial .req_pmu = false;
+    initial .only: Utf8String | #none = #none;
+    initial .skip: Utf8String | #none = #none;
+    initial .json = false;
+    initial .dot = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--require-pmu" {
+      req_pmu' = true;
+      i' = i + 1;
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else if tok == "--size" || tok == "--runs" || tok == "--only" || tok == "--skip" {
+      match need_flag_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> if tok == "--only" {
+          only' = v;
+          i' = i + 2;
+        } else if tok == "--skip" {
+          skip' = v;
+          i' = i + 2;
+        } else {
+          n = parse_uint_decimal(v);
+          if n <= 0 {
+            err' = "`" ++ tok ++ "` must be a positive integer";
+          } else if tok == "--size" {
+            size' = n;
+            i' = i + 2;
+          } else {
+            runs' = n;
+            i' = i + 2;
+          };
+        },
+      };
+    } else if is_flag_token(tok) {
+      err' = "unknown flag `" ++ tok ++ "` for `zedc bench`";
+    } else {
+      file' = tok;
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> match st.file {
+      #none -> #err("`zedc bench` requires `<FILE>`"),
+      f -> #ok(
+        #cmdBench(
+          BenchCliArgs(
+            file: f,
+            size: st.size,
+            runs: st.runs,
+            require_pmu: st.req_pmu,
+            only: st.only,
+            skip: st.skip,
+            json: st.json,
+            dot_assign: st.dot,
+          ),
+        ),
+      ),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses `zedc doc` arguments (`--out`, `--test`, `--json`, `--markdown`, `--document-private`,
+/// `--strict-links`, `--dot-assign`, `--no-cache`) in `O(n)` time.
+parse_doc_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .file: Utf8String | #none = #none;
+    initial .out_d: Utf8String | #none = #none;
+    initial .rtest = false;
+    initial .json = false;
+    initial .md = false;
+    initial .priv = false;
+    initial .strict = false;
+    initial .dot = false;
+    initial .nc = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--test" {
+      rtest' = true;
+      i' = i + 1;
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if tok == "--markdown" {
+      md' = true;
+      i' = i + 1;
+    } else if tok == "--document-private" {
+      priv' = true;
+      i' = i + 1;
+    } else if tok == "--strict-links" {
+      strict' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else if tok == "--no-cache" {
+      nc' = true;
+      i' = i + 1;
+    } else if tok == "--out" {
+      match need_flag_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(v) -> {
+          out_d' = v;
+          i' = i + 2;
+        },
+      };
+    } else if is_flag_token(tok) {
+      err' = "unknown flag `" ++ tok ++ "` for `zedc doc`";
+    } else {
+      file' = tok;
+      i' = i + 1;
+    };
+  };
+  match st.err {
+    #none -> match st.file {
+      #none -> #err("`zedc doc` requires `<FILE>`"),
+      f -> #ok(
+        #cmdDoc(
+          DocCliArgs(
+            file: f,
+            out_dir: st.out_d,
+            run_tests: st.rtest,
+            json: st.json,
+            markdown: st.md,
+            document_private: st.priv,
+            strict_links: st.strict,
+            dot_assign: st.dot,
+            no_cache: st.nc,
+          ),
+        ),
+      ),
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses an `--emit` tier for `zedc inspect` (`clif` or `vcode`).
+local parse_inspect_emit(raw: Utf8String) -> #ok(InspectEmit) | #err(Utf8String) = match raw {
+  "clif" -> #ok(#clif),
+  "vcode" -> #ok(#vcode),
+  _ -> #err("unknown `--emit` value `" ++ raw ++ "` (expected `clif` or `vcode`)"),
+};
+
+/// Applies one token to [ins] during `zedc inspect` parsing.
+local step_inspect(ins: InspectCliArgs, args: [Utf8String], i: int) -> #ok((InspectCliArgs, int))
+  | #err(Utf8String) {
+  tok = args[i] else #outOfBounds -> "";
+  if tok == "--no-proof-opts" { #ok((ins with { no_proof_opts = true }, i + 1)) } else if tok == "--json" {
+    #ok((ins with { json = true }, i + 1))
+  } else if tok == "--dot-assign" { #ok((ins with { dot_assign = true }, i + 1)) } else if tok == "--emit"
+    || tok == "--fn"
+    || tok == "--opt"
+    || tok == "--cpu-tiers"
+    || tok == "--relevant-laws" {
+    match need_flag_val(args, i + 1, tok) {
+      #err(e) -> #err(e),
+      #ok(v) -> if tok == "--fn" { #ok((ins with { func = v }, i + 2)) } else if tok == "--cpu-tiers" {
+        #ok((ins with { cpu_tiers = v }, i + 2))
+      } else if tok == "--relevant-laws" { #ok((ins with { relevant_laws = v }, i + 2)) } else if tok
+        == "--emit" {
+        match parse_inspect_emit(v) {
+          #err(e) -> #err(e),
+          #ok(em) -> #ok((ins with { emit_kind = em }, i + 2)),
+        }
+      } else { match parse_opt_tier(v) { #err(e) -> #err(e), #ok(o) -> #ok((ins with { opt = o }, i + 2)) } },
+    }
+  } else if is_flag_token(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc inspect`") } else {
+    #ok((ins with { file = tok }, i + 1))
+  }
+}
+
+/// Parses `zedc inspect` arguments in `O(n)` time.
+parse_inspect_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  init = InspectCliArgs(
+    file: "",
+    emit_kind: #vcode,
+    func: #none,
+    opt: #speed,
+    no_proof_opts: false,
+    json: false,
+    cpu_tiers: #none,
+    relevant_laws: #none,
+    dot_assign: false,
+  );
+  st = loop {
+    initial i = 0;
+    initial .cur = init;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    match step_inspect(cur, args, i) {
+      #err(e) -> {
+        err' = e;
+      },
+      #ok(pair) -> {
+        (c2, i2) = pair;
+        cur' = c2;
+        i' = i2;
+      },
+    };
+  };
+  match st.err {
+    #none -> if st.cur.file == "" { #err("`zedc inspect` requires `<FILE>`") } else {
+      #ok(#cmdInspect(st.cur))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses `zedc version` / `--version` / `-V` optional `--json` flag.
+parse_version_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .json = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else {
+      err' = "unexpected argument `" ++ tok ++ "` for `zedc version`";
+    };
+  };
+  match st.err { #none -> #ok(#cmdVersion(st.json)), e -> #err(e) }
+}
+
+/// Parses a full `zedc` `argv` (starting at `argv[0] = "zedc"`) into a typed [CliCommand].
+parse_cli_argv(argv: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  if argv.len < 2 { #err("missing subcommand (try `zedc version` or `zedc check <FILE>`)") } else {
+    st = loop {
+      initial i = 1;
+      initial .g_tgt: Utf8String | #none = #none;
+      initial .sub: Utf8String | #none = #none;
+      initial .rest: [Utf8String] = [];
+      initial .err: Utf8String | #none = #none;
+      while i < argv.len && match err { #none -> true, _ -> false };
+      tok = argv[i] else #outOfBounds -> "";
+      match sub {
+        #none -> if tok == "--target" {
+          match need_flag_val(argv, i + 1, tok) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(v) -> match canonicalize_target_triple(v) {
+              #err(e) -> {
+                err' = e;
+              },
+              #ok(t) -> {
+                g_tgt' = t;
+                i' = i + 2;
+              },
+            },
+          };
+        } else if tok == "--format" {
+          sub' = "fmt";
+          i' = i + 1;
+        } else if tok == "--version" || tok == "-V" {
+          sub' = "version";
+          i' = i + 1;
+        } else {
+          sub' = tok;
+          i' = i + 1;
+        },
+        _ -> {
+          rest' = rest.push(tok);
+          i' = i + 1;
+        },
+      };
+    };
+    match st.err {
+      #none -> match st.sub {
+        #none -> #err("missing subcommand"),
+        "check" -> parse_check_args(st.rest),
+        "fmt" -> parse_fmt_args(st.rest),
+        "test" -> parse_test_args(st.rest),
+        "run" -> parse_run_args(st.rest, st.g_tgt),
+        "build" -> parse_build_args(st.rest, st.g_tgt),
+        "bench" -> parse_bench_args(st.rest),
+        "doc" -> parse_doc_args(st.rest),
+        "inspect" -> parse_inspect_args(st.rest),
+        "version" -> parse_version_args(st.rest),
+        other -> #err("unknown subcommand `" ++ other ++ "`"),
+      },
+      e -> #err(e),
+    }
+  }
+}

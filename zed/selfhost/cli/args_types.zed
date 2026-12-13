@@ -1,0 +1,175 @@
+//! Pure-Zed CLI argument AST types and shared `O(n)` lexical helpers (`parse_uint_decimal`, `is_flag_token`,
+//! `need_flag_val`, `parse_opt_tier`, `parse_diag_fmt`).
+//!
+//! Pure compiler module (`PortCaps = []`).
+
+import cli.targets.{TargetSpecFlags};
+
+/// Optimization level shared by `check`, `run`, `build`, and `inspect`.
+type OptTier = #fast | #speed | #release;
+
+/// Diagnostic output format for `zedc check --format`.
+type DiagFmt = #plain | #ansi | #json;
+
+/// Codegen inspection tier for `zedc inspect --emit`.
+type InspectEmit = #clif | #vcode;
+
+/// Parsed arguments for `zedc check`.
+struct CheckArgs {
+  file: Utf8String,
+  deny_warnings: bool,
+  dot_assign: bool,
+  json: bool,
+  format: DiagFmt,
+  verify_pins: bool,
+  incremental: bool,
+  opt: OptTier,
+}
+
+/// Parsed arguments for `zedc fmt` (and `--format` shorthand).
+struct FmtArgs { file: Utf8String, check: bool, dot_assign: bool }
+
+/// Parsed arguments for `zedc test`.
+struct TestCliArgs {
+  file: Utf8String,
+  no_cache: bool,
+  dot_assign: bool,
+  json: bool,
+  only: Utf8String | #none,
+  skip: Utf8String | #none,
+  replay_only: bool,
+  mutate: bool,
+  max_mutants: int,
+  black_box: bool,
+  stack_limit: int,
+}
+
+/// Parsed arguments for `zedc run`.
+struct RunArgs {
+  file: Utf8String,
+  opt: OptTier,
+  deny_warnings: bool,
+  dot_assign: bool,
+  interp: bool,
+  diff_interp: bool,
+  target: Utf8String | #none,
+  spec_flags: TargetSpecFlags,
+  stack_limit: int,
+  prog_args: [Utf8String],
+}
+
+/// Parsed arguments for `zedc build`.
+struct BuildArgs {
+  file: Utf8String,
+  output: Utf8String | #none,
+  opt: OptTier,
+  strip: bool,
+  no_dwarf: bool,
+  dot_assign: bool,
+  json: bool,
+  deny_warnings: bool,
+  target: Utf8String | #none,
+  backend: Utf8String | #none,
+  spec_flags: TargetSpecFlags,
+  c_library: bool,
+  debug: bool,
+  strict: bool,
+}
+
+/// Parsed arguments for `zedc bench`.
+struct BenchCliArgs {
+  file: Utf8String,
+  size: int,
+  runs: int,
+  require_pmu: bool,
+  only: Utf8String | #none,
+  skip: Utf8String | #none,
+  json: bool,
+  dot_assign: bool,
+}
+
+/// Parsed arguments for `zedc doc`.
+struct DocCliArgs {
+  file: Utf8String,
+  out_dir: Utf8String | #none,
+  run_tests: bool,
+  json: bool,
+  markdown: bool,
+  document_private: bool,
+  strict_links: bool,
+  dot_assign: bool,
+  no_cache: bool,
+}
+
+/// Parsed arguments for `zedc inspect`.
+struct InspectCliArgs {
+  file: Utf8String,
+  emit_kind: InspectEmit,
+  func: Utf8String | #none,
+  opt: OptTier,
+  no_proof_opts: bool,
+  json: bool,
+  cpu_tiers: Utf8String | #none,
+  relevant_laws: Utf8String | #none,
+  dot_assign: bool,
+}
+
+/// Unified parsed CLI command union.
+type CliCommand = #cmdCheck(CheckArgs)
+  | #cmdFmt(FmtArgs)
+  | #cmdTest(TestCliArgs)
+  | #cmdRun(RunArgs)
+  | #cmdBuild(BuildArgs)
+  | #cmdBench(BenchCliArgs)
+  | #cmdDoc(DocCliArgs)
+  | #cmdInspect(InspectCliArgs)
+  | #cmdVersion(bool);
+
+/// Parses a non-negative ASCII decimal integer in `O(len)` time, returning `-1` on invalid input.
+parse_uint_decimal(s: Utf8String) -> int {
+  bs = s.bytes();
+  if bs.len == 0 || bs.len > 15 { -1 } else {
+    st = loop {
+      initial i = 0;
+      initial .acc = 0;
+      initial .ok = true;
+      while i < bs.len && ok;
+      b = bs[i] else #outOfBounds -> 0;
+      if b >= 48 && b <= 57 {
+        acc' = acc * 10 + (b - 48);
+        i' = i + 1;
+      } else {
+        ok' = false;
+      };
+    };
+    if st.ok then st.acc else -1
+  }
+} test { "0" -> 0, "64" -> 64, "1024" -> 1024, "" -> -1, "12a" -> -1 }
+
+/// Returns `true` iff [tok] starts with `'-'` and has length `>= 2`.
+is_flag_token(tok: Utf8String) -> bool {
+  bs = tok.bytes();
+  if bs.len < 2 { false } else { (bs[0] else #outOfBounds -> 0) == 45 }
+} test { "--strip" -> true, "-o" -> true, "-" -> false, "main.zed" -> false }
+
+/// Fetches the argument value at [idx], returning `#err` if absent or missing.
+need_flag_val(args: [Utf8String], idx: int, flag: Utf8String) -> #ok(Utf8String) | #err(Utf8String) = if idx
+  >= args.len { #err("flag `" ++ flag ++ "` requires a value") } else {
+  match args[idx] { #outOfBounds -> #err("flag `" ++ flag ++ "` requires a value"), v -> #ok(v) }
+};
+
+/// Parses an `--opt` tier (`fast`, `speed`, `release`).
+parse_opt_tier(raw: Utf8String) -> #ok(OptTier) | #err(Utf8String) = match raw {
+  "fast" -> #ok(#fast),
+  "speed" -> #ok(#speed),
+  "release" -> #ok(#release),
+  _ -> #err("invalid `--opt` value `" ++ raw ++ "` (expected `fast`, `speed`, or `release`)"),
+} test { "fast" -> #ok(#fast), "speed" -> #ok(#speed), "release" -> #ok(#release) }
+
+/// Parses a `zedc check --format` value (`plain`, `ansi`, `json`).
+parse_diag_fmt(raw: Utf8String) -> #ok(DiagFmt) | #err(Utf8String) = match raw {
+  "plain" -> #ok(#plain),
+  "ansi" -> #ok(#ansi),
+  "json" -> #ok(#json),
+  _ -> #err("invalid `--format` value `" ++ raw ++ "`"),
+};
