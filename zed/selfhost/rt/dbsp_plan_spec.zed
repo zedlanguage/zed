@@ -1,0 +1,123 @@
+//! Mirrors: crates/zed-rt/src/dbsp_plan_spec.rs
+//!
+//! Flat `int` wire encoding of a plan shared by the plan C-ABI and the pure evaluator: fixed-width records
+//! `[op, a, b, c, d, e, f]`; node records are numbered in order of appearance, output records (`10`) do not
+//! consume a node index, and ports are named `in<k>` / `out<k>`.
+
+import rt.dbsp.{DbspError};
+
+import rt.dbsp_plan.{
+  AddOp,
+  CompiledDbspPlan,
+  DbspPlanBuilder,
+  JoinColumn,
+  JoinOp,
+  JoinProjection,
+  PlanOp,
+  ReachOp,
+  RingOp,
+  TagOp,
+  plan_builder_build,
+  plan_builder_input,
+  plan_builder_new,
+  plan_builder_output,
+  plan_builder_push,
+};
+
+import rt.rt_core_io_ports_rvc_owned.{int_to_dec};
+
+/// Width in `int` words of one plan spec record.
+PLAN_SPEC_RECORD_WIDTH = 7;
+
+/// Decodes a join column tag (`0` key, `1` left, `2` right, `3` constant).
+///
+/// ## Params
+/// - [tag]: Column tag.
+/// - [value]: Constant payload.
+///
+/// ## Returns
+/// [JoinColumn] or `#none` for an unknown tag.
+local column(tag: int, value: int) -> JoinColumn | #none = if tag == 0 { #colKey } else if tag == 1 {
+  #colLeft
+} else if tag == 2 { #colRight } else if tag == 3 { #colConst(value) } else { #none };
+
+/// Decodes one non-port record into a [PlanOp].
+///
+/// ## Params
+/// - [r]: Record words (length 7).
+///
+/// ## Returns
+/// [PlanOp] or `#invalidPlan`.
+local decode_op(r: [int]) -> PlanOp | DbspError {
+  op = r[0] else #outOfBounds -> -1;
+  a = r[1] else #outOfBounds -> -1;
+  b = r[2] else #outOfBounds -> -1;
+  c = r[3] else #outOfBounds -> -1;
+  d = r[4] else #outOfBounds -> 0;
+  e = r[5] else #outOfBounds -> -1;
+  f = r[6] else #outOfBounds -> 0;
+  if op == 1 { #map(TagOp(src: a, tag: b, param: c)) } else if op == 2 {
+    #filter(TagOp(src: a, tag: b, param: c))
+  } else if op == 3 { #add(AddOp(lhs: a, rhs: b)) } else if op == 4 { #negate(a) } else if op == 5 {
+    match column(c, d) {
+      #none -> #invalidPlan,
+      kc -> match column(e, f) {
+        #none -> #invalidPlan,
+        vc -> #join(JoinOp(left: a, right: b, proj: JoinProjection(key: kc, val: vc))),
+      },
+    }
+  } else if op == 6 { #distinct(a) } else if op == 7 { #delay(RingOp(src: a, n: b)) } else if op == 8 {
+    #window(RingOp(src: a, n: b))
+  } else if op == 9 { #nestedReach(ReachOp(edges: a, seeds: b, max_steps: c)) } else { #invalidPlan }
+}
+
+/// Applies one record to [b] (`0` input, `10` output, otherwise a node operator).
+///
+/// ## Params
+/// - [b]: Builder.
+/// - [r]: Record words.
+/// - [inputs]: Inputs declared so far.
+/// - [outputs]: Outputs declared so far.
+///
+/// ## Returns
+/// Next builder or `#invalidPlan`.
+local apply_record(b: DbspPlanBuilder, r: [int], inputs: int, outputs: int) -> DbspPlanBuilder | DbspError {
+  op = r[0] else #outOfBounds -> -1;
+  if op == 0 {
+    match plan_builder_input(b, "in" ++ int_to_dec(inputs)) { (nb, _node) -> nb, err -> err }
+  } else if op == 10 {
+    plan_builder_output(b, "out" ++ int_to_dec(outputs), r[1] else #outOfBounds -> -1)
+  } else {
+    match decode_op(r) {
+      (p is PlanOp) -> match plan_builder_push(b, p) { (nb, _node) -> nb, err -> err },
+      err -> err,
+    }
+  }
+}
+
+/// Decodes a flat record spec into a validated [CompiledDbspPlan] (fail-closed).
+///
+/// ## Params
+/// - [words]: Flat spec words.
+///
+/// ## Returns
+/// [CompiledDbspPlan] or `#invalidPlan`.
+decode_plan_spec(words: [int]) -> CompiledDbspPlan | DbspError = if words.len == 0
+  || words.len mod PLAN_SPEC_RECORD_WIDTH != 0 { #invalidPlan } else {
+  st = loop i {
+    initial .b: DbspPlanBuilder | DbspError = plan_builder_new();
+    initial inputs = 0;
+    initial outputs = 0;
+    while i * PLAN_SPEC_RECORD_WIDTH < words.len;
+    rec = loop j {
+      initial .acc: [int] = [];
+      while j < PLAN_SPEC_RECORD_WIDTH;
+      acc' = acc.push(words[i * PLAN_SPEC_RECORD_WIDTH + j] else #outOfBounds -> 0);
+    }.acc;
+    op = rec[0] else #outOfBounds -> -1;
+    b' = match b { (cur is DbspPlanBuilder) -> apply_record(cur, rec, inputs, outputs), err -> err };
+    inputs' = if op == 0 then inputs + 1 else inputs;
+    outputs' = if op == 10 then outputs + 1 else outputs;
+  };
+  match st.b { (fin is DbspPlanBuilder) -> plan_builder_build(fin), err -> err }
+};

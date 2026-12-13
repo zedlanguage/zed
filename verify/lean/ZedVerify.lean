@@ -2953,4 +2953,269 @@ info: 'ZedVerify.copysign_without_arg2_canon_unsound' does not depend on any axi
 #guard_msgs in
 #print axioms copysign_without_arg2_canon_unsound
 
+/-!
+## DBSP 2D bilinear differentiation for mutable-edge `nested_fix` (`ZedPL/zedc#8`)
+
+Model correspondence (Rust `crates/zed-rt/src/dbsp_fix_runner.rs` ↔ Lean):
+* `ZBatch` / `ZArrangement` ↔ `ZSet α := α → Int` (pointwise signed weights).
+* The transition `π(X ⋈ E)` ↔ any `Bilinear` operator `J` (additive in each argument).
+* `distinct` ↔ an arbitrary function `distinct : ZSet α → ZSet α` (no property needed).
+* Batch reference `P[0] = S`, `P[c+1] = S + J(distinct P[c], E)` ↔ `batchP`.
+* Runner scratch `A_c` (semi-naive accumulator against `E_{t-1}`), `B_c` (cross term
+  `J(X_t[c-1], ΔE)`), and `D_c = A_c + B_c` ↔ `accA`, `crossB`, `incD`.
+
+Proved (zero `sorry`, zero custom axioms):
+* `bilinear_delta_three`: `Δ(J(x, y)) = J(Δx, y₀) + J(x₀, Δy) + J(Δx, Δy)`.
+* `bilinear_delta_two`: `Δ(J(x, y)) = J(Δx, y₀) + J(x₁, Δy)` (the form the runner uses).
+* `incremental_step_exact`: for every inner iteration `c`, the staged trace equals
+  `P_{t-1}[c] + D_c`, i.e. the incremental wave reproduces batch recomputation for
+  simultaneous seed and edge deltas with arbitrary signed weights.
+* `stop_rule_sound` + `stable_forever`: stopping at `D_{c+1} = D_c` (given the previous
+  wave's `P_{t-1}[c+1] = P_{t-1}[c]`) yields the converged batch fixpoint.
+* `issue8_acceptance_*`: the four-step acceptance table of `ZedPL/zedc#8`, evaluated
+  by the kernel on a concrete bilinear reachability operator.
+-/
+namespace DbspBilinear
+
+/-- Z-set over keys `α` as a total signed weight function. -/
+abbrev ZSet (α : Type) := α → Int
+
+/-- Pointwise Z-set sum. -/
+def zadd {α : Type} (f g : ZSet α) : ZSet α := fun x => f x + g x
+
+/-- Pointwise Z-set difference. -/
+def zsub {α : Type} (f g : ZSet α) : ZSet α := fun x => f x - g x
+
+/-- The additive identity Z-set. -/
+def zzero {α : Type} : ZSet α := fun _ => 0
+
+/-- Operator additive in each argument separately (for example `π(X ⋈ E)`). -/
+structure Bilinear (α β γ : Type) where
+  app : ZSet α → ZSet β → ZSet γ
+  add_left : ∀ x x' y, app (zadd x x') y = zadd (app x y) (app x' y)
+  add_right : ∀ x y y', app x (zadd y y') = zadd (app x y) (app x y')
+
+theorem zadd_sub_cancel {α : Type} (x x' : ZSet α) : zadd (zsub x x') x' = x := by
+  funext k
+  simp only [zadd, zsub]
+  omega
+
+theorem Bilinear.sub_left {α β γ : Type} (J : Bilinear α β γ) (x x' : ZSet α) (y : ZSet β) :
+    J.app (zsub x x') y = zsub (J.app x y) (J.app x' y) := by
+  have h := J.add_left (zsub x x') x' y
+  rw [zadd_sub_cancel] at h
+  funext k
+  have hk := congrFun h k
+  simp only [zadd, zsub] at hk ⊢
+  omega
+
+theorem Bilinear.sub_right {α β γ : Type} (J : Bilinear α β γ) (x : ZSet α) (y y' : ZSet β) :
+    J.app x (zsub y y') = zsub (J.app x y) (J.app x y') := by
+  have h := J.add_right x (zsub y y') y'
+  rw [zadd_sub_cancel] at h
+  funext k
+  have hk := congrFun h k
+  simp only [zadd, zsub] at hk ⊢
+  omega
+
+theorem Bilinear.zero_left {α β γ : Type} (J : Bilinear α β γ) (y : ZSet β) :
+    J.app zzero y = zzero := by
+  have hz : zadd (zzero : ZSet α) zzero = zzero := by
+    funext k
+    simp only [zadd, zzero]
+    omega
+  have h := J.add_left zzero zzero y
+  rw [hz] at h
+  funext k
+  have hk := congrFun h k
+  simp only [zadd, zzero] at hk ⊢
+  omega
+
+/-- Three-term 2D bilinear delta law `Δ(x ⊗ y) = Δx ⊗ y₀ + x₀ ⊗ Δy + Δx ⊗ Δy`. -/
+theorem bilinear_delta_three {α β γ : Type} (J : Bilinear α β γ) (x0 x1 : ZSet α)
+    (y0 y1 : ZSet β) :
+    zsub (J.app x1 y1) (J.app x0 y0) =
+      zadd (zadd (J.app (zsub x1 x0) y0) (J.app x0 (zsub y1 y0)))
+        (J.app (zsub x1 x0) (zsub y1 y0)) := by
+  simp only [Bilinear.sub_left, Bilinear.sub_right]
+  funext k
+  simp only [zadd, zsub]
+  omega
+
+/-- Two-term (`AltNeu`) form `Δ(x ⊗ y) = Δx ⊗ y₀ + x₁ ⊗ Δy` used by the runner. -/
+theorem bilinear_delta_two {α β γ : Type} (J : Bilinear α β γ) (x0 x1 : ZSet α)
+    (y0 y1 : ZSet β) :
+    zsub (J.app x1 y1) (J.app x0 y0) =
+      zadd (J.app (zsub x1 x0) y0) (J.app x1 (zsub y1 y0)) := by
+  simp only [Bilinear.sub_left, Bilinear.sub_right]
+  funext k
+  simp only [zadd, zsub]
+  omega
+
+section NestedFix
+
+variable {α β : Type} (distinct : ZSet α → ZSet α) (J : Bilinear α β α)
+
+/-- Batch reference iteration `P[0] = S`, `P[c+1] = S + J(distinct P[c], E)`. -/
+def batchP (S : ZSet α) (E : ZSet β) : Nat → ZSet α
+  | 0 => S
+  | c + 1 => zadd S (J.app (distinct (batchP S E c)) E)
+
+variable (S0 S1 : ZSet α) (E0 E1 : ZSet β)
+
+/-- `Δ_t X[c] = distinct(P_t[c]) - distinct(P_{t-1}[c])`. -/
+def dX (c : Nat) : ZSet α :=
+  zsub (distinct (batchP distinct J S1 E1 c)) (distinct (batchP distinct J S0 E0 c))
+
+/-- `Δ_t X[c - 1]`, zero for `c = 0`. -/
+def prevDX : Nat → ZSet α
+  | 0 => zzero
+  | c + 1 => dX distinct J S0 S1 E0 E1 c
+
+/-- Semi-naive accumulator `A_0 = ΔS`, `A_{c+1} = A_c + J(Δ_t X[c] - Δ_t X[c-1], E_{t-1})`. -/
+def accA : Nat → ZSet α
+  | 0 => zsub S1 S0
+  | c + 1 =>
+      zadd (accA c)
+        (J.app (zsub (dX distinct J S0 S1 E0 E1 c) (prevDX distinct J S0 S1 E0 E1 c)) E0)
+
+/-- Cross term `B_0 = 0`, `B_{c+1} = J(X_t[c], ΔE)`. -/
+def crossB : Nat → ZSet α
+  | 0 => zzero
+  | c + 1 => J.app (distinct (batchP distinct J S1 E1 c)) (zsub E1 E0)
+
+/-- Incremental pre-distinct input delta `D_c = A_c + B_c`. -/
+def incD (c : Nat) : ZSet α :=
+  zadd (accA distinct J S0 S1 E0 E1 c) (crossB distinct J S1 E0 E1 c)
+
+theorem accA_closed :
+    ∀ c, accA distinct J S0 S1 E0 E1 c =
+      zadd (zsub S1 S0) (J.app (prevDX distinct J S0 S1 E0 E1 c) E0)
+  | 0 => by
+      rw [accA, prevDX, Bilinear.zero_left]
+      funext k
+      simp only [zadd, zsub, zzero]
+      omega
+  | c + 1 => by
+      rw [accA, accA_closed c, prevDX, Bilinear.sub_left]
+      funext k
+      simp only [zadd, zsub]
+      omega
+
+/-- Every staged inner trace equals the previous wave's trace plus `D_c`. -/
+theorem incremental_step_exact :
+    ∀ c, batchP distinct J S1 E1 c =
+      zadd (batchP distinct J S0 E0 c) (incD distinct J S0 S1 E0 E1 c)
+  | 0 => by
+      funext k
+      simp only [batchP, incD, accA, crossB, zadd, zsub, zzero]
+      omega
+  | c + 1 => by
+      rw [incD, accA_closed, crossB, prevDX, dX]
+      simp only [batchP, Bilinear.sub_left, Bilinear.sub_right]
+      funext k
+      simp only [zadd, zsub]
+      omega
+
+/-- Stopping rule: with the old wave converged at `c`, `D_{c+1} = D_c` proves convergence. -/
+theorem stop_rule_sound (c : Nat)
+    (hOld : batchP distinct J S0 E0 (c + 1) = batchP distinct J S0 E0 c)
+    (hD : incD distinct J S0 S1 E0 E1 (c + 1) = incD distinct J S0 S1 E0 E1 c) :
+    batchP distinct J S1 E1 (c + 1) = batchP distinct J S1 E1 c := by
+  rw [incremental_step_exact, incremental_step_exact distinct J S0 S1 E0 E1 c, hOld, hD]
+
+end NestedFix
+
+/-- Once `P[c+1] = P[c]`, every deeper level equals `P[c]` (exact least fixpoint). -/
+theorem stable_forever {α β : Type} (distinct : ZSet α → ZSet α) (J : Bilinear α β α)
+    (S : ZSet α) (E : ZSet β) (c : Nat)
+    (h : batchP distinct J S E (c + 1) = batchP distinct J S E c) :
+    ∀ k, batchP distinct J S E (c + k) = batchP distinct J S E c
+  | 0 => rfl
+  | k + 1 => by
+      have ih := stable_forever distinct J S E c h k
+      calc batchP distinct J S E (c + (k + 1))
+          = zadd S (J.app (distinct (batchP distinct J S E (c + k))) E) := rfl
+        _ = zadd S (J.app (distinct (batchP distinct J S E c)) E) := by rw [ih]
+        _ = batchP distinct J S E (c + 1) := rfl
+        _ = batchP distinct J S E c := h
+
+/-! ### Concrete reachability instance and the `ZedPL/zedc#8` acceptance table -/
+
+/-- Finite sum `Σ_{u ∈ us} f u`. -/
+def sumOver (us : List Nat) (f : Nat → Int) : Int :=
+  us.foldr (fun u acc => f u + acc) 0
+
+theorem sumOver_add (us : List Nat) (f g : Nat → Int) :
+    sumOver us (fun u => f u + g u) = sumOver us f + sumOver us g := by
+  induction us with
+  | nil => simp only [sumOver, List.foldr]; omega
+  | cons u us ih =>
+      simp only [sumOver, List.foldr] at ih ⊢
+      omega
+
+/-- Nodes `0..4` (`s = 1`, `a = 2`, `b = 3`, `t = 4`). -/
+def nodes : List Nat := List.range 5
+
+/-- Reachability step `J(X, E)(v) = Σ_u X(u) · E(u, v)` (bilinear). -/
+def reachJ : Bilinear Nat (Nat × Nat) Nat where
+  app X E v := sumOver nodes (fun u => X u * E (u, v))
+  add_left x x' y := by
+    funext v
+    simp only [zadd]
+    rw [← sumOver_add]
+    congr 1
+    funext u
+    exact Int.add_mul _ _ _
+  add_right x y y' := by
+    funext v
+    simp only [zadd]
+    rw [← sumOver_add]
+    congr 1
+    funext u
+    exact Int.mul_add _ _ _
+
+/-- Set projection `distinct(X)(k) = 1` iff `X(k) > 0`. -/
+def zdistinct (X : ZSet Nat) : ZSet Nat := fun k => if X k > 0 then 1 else 0
+
+/-- Seed set after each acceptance step (`0` = empty start). -/
+def seedsAt : Nat → ZSet Nat
+  | 0 => fun _ => 0
+  | 1 | 2 | 3 => fun k => if k = 1 then 1 else 0
+  | _ => fun k => if k = 4 then 1 else 0
+
+/-- Edge set after each acceptance step. -/
+def edgesAt : Nat → ZSet (Nat × Nat)
+  | 0 => fun _ => 0
+  | 1 | 3 => fun e => if e = (1, 2) ∨ e = (2, 3) ∨ e = (3, 2) then 1 else 0
+  | 2 => fun e => if e = (2, 3) ∨ e = (3, 2) then 1 else 0
+  | _ => fun e => if e = (2, 3) ∨ e = (3, 2) ∨ e = (4, 3) then 1 else 0
+
+/-- Reachable set after step `i` (depth 6 suffices on 5 nodes). -/
+def reachAt (i : Nat) : List Int :=
+  nodes.map (zdistinct (batchP zdistinct reachJ (seedsAt i) (edgesAt i) 6))
+
+/-- Output delta of step `i` restricted to the node universe. -/
+def deltaAt (i : Nat) : List Int :=
+  List.zipWith (· - ·) (reachAt i) (reachAt (i - 1))
+
+theorem issue8_acceptance_reachable :
+    reachAt 1 = [0, 1, 1, 1, 0] ∧ reachAt 2 = [0, 1, 0, 0, 0] ∧
+      reachAt 3 = [0, 1, 1, 1, 0] ∧ reachAt 4 = [0, 0, 1, 1, 1] := by
+  decide
+
+theorem issue8_acceptance_deltas :
+    deltaAt 1 = [0, 1, 1, 1, 0] ∧ deltaAt 2 = [0, 0, -1, -1, 0] ∧
+      deltaAt 3 = [0, 0, 1, 1, 0] ∧ deltaAt 4 = [0, -1, 0, 0, 1] := by
+  decide
+
+/-- Every acceptance step has converged by depth 5 (`P[6] = P[5]` on all nodes). -/
+theorem issue8_acceptance_converged :
+    ∀ i ∈ [1, 2, 3, 4],
+      nodes.map (batchP zdistinct reachJ (seedsAt i) (edgesAt i) 6) =
+        nodes.map (batchP zdistinct reachJ (seedsAt i) (edgesAt i) 5) := by
+  decide
+
+end DbspBilinear
+
 end ZedVerify

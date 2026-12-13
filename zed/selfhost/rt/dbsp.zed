@@ -1,0 +1,33 @@
+//! Mirrors: crates/zed-rt/src/dbsp.rs
+//!
+//! Shared fail-closed error taxonomy for the bounded DBSP `nested_fix` runner, mutable-edge reachability, and
+//! long-lived multi-output plan handles.
+
+import rt.zset_types.{ZSetError};
+
+/// Error returned by DBSP delay, incremental `fix`, and plan operators.
+///
+/// ## Variants
+/// - [#weightOverflow]: Checked signed 64-bit Z-set weight arithmetic overflowed.
+/// - [#invalidDelayDepth]: Delay depth or window width was `< 1`.
+/// - [#invalidWaveOrder]: Wave stamp ordering or witness/step contract violated.
+/// - [#fixFuelExhausted]: Nested `fix` exceeded its configured iteration limit.
+/// - [#invalidPlan]: Plan construction, wiring, or spec decoding was rejected.
+/// - [#planPhase]: Transaction phase misuse (for example commit without prepare).
+/// - [#stepAborted]: Cooperative abort after staging the given node index.
+type DbspError = #weightOverflow
+  | #invalidDelayDepth
+  | #invalidWaveOrder
+  | #fixFuelExhausted
+  | #invalidPlan
+  | #planPhase
+  | #stepAborted(int);
+
+/// Maps a checked Z-set failure into [DbspError] (`DbspError::ZSet`).
+///
+/// ## Params
+/// - `_e`: Underlying [ZSetError] (every value-semantic failure is a weight overflow).
+///
+/// ## Returns
+/// `#weightOverflow`.
+dbsp_from_zset(_e: ZSetError) -> DbspError = #weightOverflow;

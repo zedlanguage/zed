@@ -71,6 +71,15 @@ impl<K, V> ZDelay<K, V> {
     }
 }
 
+impl<K: Clone, V: Clone> ZDelay<K, V> {
+    /// Materializes the retained ring slots oldest-first (`s[t - k], ..., s[t - 1]`).
+    #[must_use]
+    pub fn slots_oldest_first(&self) -> Vec<ZBatch<K, V>> {
+        let (newer, older) = self.ring.split_at(self.cursor);
+        older.iter().chain(newer).cloned().collect()
+    }
+}
+
 /// DBSP stream differentiator `D(s)[t] = s[t] - z^{-1}(s)[t]` (`design/03-05 §5.3`).
 ///
 /// Retains only the single previous-wave snapshot (`z^{-1}`) and preserves strong

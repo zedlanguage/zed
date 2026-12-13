@@ -26,9 +26,11 @@ pub mod abi_collections;
 pub mod abi_dbsp;
 pub mod abi_dbsp_fix;
 pub mod abi_dbsp_ops;
+pub mod abi_dbsp_plan;
 pub mod abi_dbsp_state;
 pub mod abi_dbsp_wave;
 pub mod abi_dbsp_word;
+mod abi_dbsp_word_plan;
 pub mod abi_fuel;
 pub mod abi_gen;
 pub mod abi_gen_patch;
@@ -77,6 +79,12 @@ mod dag_exec_clone;
 pub mod dbsp;
 mod dbsp_delay;
 mod dbsp_fix;
+mod dbsp_fix_reach;
+mod dbsp_fix_runner;
+mod dbsp_plan;
+mod dbsp_plan_exec;
+mod dbsp_plan_ops;
+mod dbsp_plan_spec;
 mod dbsp_sched;
 mod dbsp_wave;
 mod dbsp_window;
@@ -449,19 +457,16 @@ pub use zset::{
     ZSetError, altneu_join_k_delta, altneu_join2_delta, altneu_join3_delta,
 };
 
-/// Execution scheduler interface allowing serial execution in `R1` and
-/// heartbeat work-stealing in `R3` without changing callers.
+/// Execution scheduler interface (serial baseline or heartbeat work-stealing).
 pub trait Scheduler {
     /// Runs two independent computations and returns both results.
-    fn join<A, B, FA, FB>(&self, fa: FA, fb: FB) -> (A, B)
-    where
-        FA: FnOnce() -> A + Send,
-        FB: FnOnce() -> B + Send,
-        A: Send,
-        B: Send;
+    fn join<A: Send, B: Send, FA: FnOnce() -> A + Send, FB: FnOnce() -> B + Send>(
+        &self,
+        fa: FA,
+        fb: FB,
+    ) -> (A, B);
 
-    /// Returns an `O(1)` atomic count of spare idle background workers
-    /// (`0` on single-threaded or saturated schedulers).
+    /// Returns an `O(1)` atomic count of spare idle background workers (`0` when serial/saturated).
     fn idle_workers(&self) -> usize {
         0
     }
@@ -472,13 +477,11 @@ pub trait Scheduler {
 pub struct SerialScheduler;
 
 impl Scheduler for SerialScheduler {
-    fn join<A, B, FA, FB>(&self, fa: FA, fb: FB) -> (A, B)
-    where
-        FA: FnOnce() -> A + Send,
-        FB: FnOnce() -> B + Send,
-        A: Send,
-        B: Send,
-    {
+    fn join<A: Send, B: Send, FA: FnOnce() -> A + Send, FB: FnOnce() -> B + Send>(
+        &self,
+        fa: FA,
+        fb: FB,
+    ) -> (A, B) {
         (fa(), fb())
     }
 }

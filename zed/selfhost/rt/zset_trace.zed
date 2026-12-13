@@ -1,0 +1,139 @@
+//! Mirrors: crates/zed-rt/src/zset_trace.rs
+//!
+//! Value-semantic persistent arrangement over a canonical sorted [ZBatch]: Perceus reference counting makes
+//! snapshots `O(1)` shares, binary search gives `O(log n)` point and key-range reads, and
+//! [zarr_diff_distinct] reports exact `+1` / `-1` set transitions.
+
+import rt.word.{Word};
+
+import rt.zset.{zbatch_weight_of};
+
+import rt.zset_ops.{zbatch_add};
+
+import rt.zset_order.{word_cmp_default};
+
+import rt.zset_types.{ZBatch, ZEntry, ZSetError, checked_add_i64, zentry_at, zset_err_weight_overflow};
+
+/// Returns the first index of [entries] whose key is `>= key` (or `> key` when [strict]).
+///
+/// ## Params
+/// - [entries]: Canonical entries sorted by `(key, val)`.
+/// - [key]: Probe key.
+/// - [strict]: `true` for the upper bound (`> key`), `false` for the lower bound.
+///
+/// ## Returns
+/// Partition index in `[0, entries.len]`.
+local key_bound(entries: [ZEntry], key: Word, strict: bool) -> int = loop {
+  initial .lo = 0;
+  initial hi = entries.len;
+  while lo < hi;
+  mid = lo + shr(hi - lo, 1);
+  c = word_cmp_default(zentry_at(entries, mid).key, key);
+  if c == #lt || strict && c == #eq {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.lo;
+
+/// Returns every entry of [arr] whose key equals [key] in ascending value order.
+///
+/// ## Params
+/// - [arr]: Canonical arrangement.
+/// - [key]: Probe key.
+///
+/// ## Returns
+/// Matching entries (`O(log n + matches)`).
+zarr_key_matches(arr: ZBatch, key: Word) -> [ZEntry] {
+  lo = key_bound(arr.entries, key, false);
+  hi = key_bound(arr.entries, key, true);
+  loop i {
+    initial .out: [ZEntry] = [];
+    while lo + i < hi;
+    out' = out.push(zentry_at(arr.entries, lo + i));
+  }.out
+}
+
+/// Integrates [delta] into [arr], returning `(next_arr, distinct_delta)`.
+///
+/// ## Params
+/// - [arr]: Canonical arrangement `I[t - 1]`.
+/// - [delta]: Canonical input delta.
+///
+/// ## Returns
+/// `(I[t], distinct(I[t]) - distinct(I[t - 1]))`, or [ZSetError] on weight overflow.
+zarr_diff_distinct(arr: ZBatch, delta: ZBatch) -> (ZBatch, ZBatch) | ZSetError {
+  st = loop i {
+    initial .out: [ZEntry] = [];
+    initial .failed = false;
+    while i < delta.entries.len && !failed;
+    d = zentry_at(delta.entries, i);
+    old_w = zbatch_weight_of(arr, d.key, d.val);
+    match checked_add_i64(old_w, d.weight) {
+      #zsetErr(_) -> {
+        failed' = true;
+      },
+      new_w -> {
+        dw = (if new_w > 0 then 1 else 0) - (if old_w > 0 then 1 else 0);
+        if dw != 0 {
+          out' = out.push(d with { weight = dw });
+        };
+      },
+    };
+  };
+  if st.failed { zset_err_weight_overflow() } else {
+    match zbatch_add(arr, delta) { #zsetErr(e) -> #zsetErr(e), next -> (next, ZBatch(entries: st.out)) }
+  }
+}
+
+/// Materializes `distinct(arr)` (`weight > 0 -> 1`).
+///
+/// ## Params
+/// - [arr]: Canonical arrangement.
+///
+/// ## Returns
+/// Canonical distinct [ZBatch].
+zarr_to_distinct(arr: ZBatch) -> ZBatch {
+  out = loop i {
+    initial .acc: [ZEntry] = [];
+    while i < arr.entries.len;
+    e = zentry_at(arr.entries, i);
+    if e.weight > 0 {
+      acc' = acc.push(e with { weight = 1 });
+    };
+  }.acc;
+  ZBatch(entries: out)
+}
+
+/// Appends every entry of [src] onto [dst] in `O(|src|)`.
+///
+/// ## Params
+/// - [dst]: Destination entries.
+/// - [src]: Entries to append.
+///
+/// ## Returns
+/// `dst ++ src`.
+zentries_append(dst: [ZEntry], src: [ZEntry]) -> [ZEntry] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(zentry_at(src, i));
+}.out;
+
+/// Returns `true` iff [a] and [b] hold identical canonical entries.
+///
+/// ## Params
+/// - [a]: Left batch.
+/// - [b]: Right batch.
+///
+/// ## Returns
+/// Exact structural equality.
+zbatch_same(a: ZBatch, b: ZBatch) -> bool = a.entries.len == b.entries.len
+  && loop i {
+    initial .same = true;
+    while i < a.entries.len && same;
+    x = zentry_at(a.entries, i);
+    y = zentry_at(b.entries, i);
+    same' = x.weight == y.weight
+      && word_cmp_default(x.key, y.key) == #eq
+      && word_cmp_default(x.val, y.val) == #eq;
+  }.same;

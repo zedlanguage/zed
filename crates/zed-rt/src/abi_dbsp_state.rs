@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use crate::dbsp::{
-    ClosedWindow, DbspError, FixConfig, FixTerminationWitness, NestedFixRunner, ScopedEdgeSummary,
+    ClosedWindow, DbspError, FixConfig, FixTerminationWitness, MutableReach, ScopedEdgeSummary,
     ScopedPathGraph, WaveStamp,
 };
 use crate::zset::{ZArrangement, ZBatch, ZEntry, ZSetError};
@@ -274,11 +274,11 @@ pub fn propagate_edges_indexed(
     Ok(ZBatch::from_unsorted(out)?)
 }
 
-/// Stateful incremental 2D DBSP reachability fixpoint runner pairing an indexed
-/// static edge arrangement with a statically witnessed [`NestedFixRunner`].
+/// Stateful incremental 2D DBSP reachability fixpoint runner over a **mutable**
+/// indexed edge arrangement (`ZedPL/zedc#8`): every outer wave may carry signed
+/// seed deltas and signed edge deltas simultaneously (either may be empty).
 pub struct NestedReachHandle {
-    edges: ZArrangement<i64, i64>,
-    runner: NestedFixRunner<i64, i64>,
+    reach: MutableReach<i64, i64>,
 }
 
 impl NestedReachHandle {
@@ -288,32 +288,45 @@ impl NestedReachHandle {
             max_steps,
             FixTerminationWitness::ExplicitFuel { fuel: max_steps },
         )?;
-        let arr = ZArrangement::from_batch(edges)?;
         Ok(Self {
-            edges: arr,
-            runner: NestedFixRunner::new_verified(cfg)?,
+            reach: MutableReach::new(edges, cfg)?,
         })
     }
 
-    /// Steps one outer wave at `epoch` with seed delta `seed_delta`, propagating
-    /// both insertions and retractions through cycles in `O(|Delta| log |E|)` per step.
+    /// Steps one outer wave at `epoch` with seed delta `seed_delta` and unchanged edges.
     pub fn step(
         &mut self,
         epoch: u64,
         seed_delta: &ZBatch<i64, i64>,
     ) -> Result<(ZBatch<i64, i64>, usize), DbspError> {
-        let edges = &self.edges;
+        self.step_with_edges(epoch, seed_delta, &ZBatch::empty())
+    }
+
+    /// Steps one outer wave at `epoch` applying `seed_delta` and `edge_delta` together via
+    /// exact 2D bilinear differentiation, emitting only the consolidated reachable-set delta.
+    ///
+    /// Edges and traces roll back atomically on fuel exhaustion, overflow, or stamp errors.
+    pub fn step_with_edges(
+        &mut self,
+        epoch: u64,
+        seed_delta: &ZBatch<i64, i64>,
+        edge_delta: &ZBatch<i64, i64>,
+    ) -> Result<(ZBatch<i64, i64>, usize), DbspError> {
         let outcome = self
-            .runner
-            .step_wave(WaveStamp::root(epoch), seed_delta, |_, _, d| {
-                propagate_edges_indexed(edges, d)
-            })?;
+            .reach
+            .step(WaveStamp::root(epoch), seed_delta, edge_delta)?;
         Ok((outcome.delta_out, outcome.iterations))
     }
 
     /// Returns the converged distinct set snapshot after the latest wave.
     #[must_use]
     pub fn distinct_snapshot(&self) -> ZBatch<i64, i64> {
-        self.runner.distinct_snapshot()
+        self.reach.distinct_snapshot()
+    }
+
+    /// Returns the committed edge relation `E_t` as a canonical batch.
+    #[must_use]
+    pub fn edges_snapshot(&self) -> ZBatch<i64, i64> {
+        self.reach.edges().to_batch()
     }
 }

@@ -1,0 +1,240 @@
+//! Mirrors: crates/zed-rt/src/dbsp_fix_reach.rs
+//!
+//! Mutable-edge, payload-preserving reachability for simultaneous seed + edge deltas in `nested_fix`:
+//! `(u, p) --(u, v)--> (v, p)` carries data-level witness identities through cycles, and every wave splits
+//! into a fallible prepare and a move-only commit.
+
+import rt.dbsp.{DbspError};
+
+import rt.dbsp_fix.{FixConfig, FixOutcome, FixRelation};
+
+import rt.dbsp_fix_runner.{
+  FixPrepared,
+  NestedFixRunner,
+  nested_fix_commit_prepared,
+  nested_fix_distinct_snapshot,
+  nested_fix_prepare_wave,
+  nested_fix_runner_new,
+};
+
+import rt.dbsp_wave.{WaveStamp};
+
+import rt.zset.{zbatch_from_unsorted};
+
+import rt.zset_ops.{zbatch_add};
+
+import rt.zset_trace.{zarr_key_matches, zentries_append};
+
+import rt.zset_types.{ZBatch, ZEntry, ZSetError, checked_mul_i64, zentry_at, zset_err_weight_overflow};
+
+/// Joins every entry of [delta] with the key matches of [arr], emitting `mk(d, m, w_d * w_m)`.
+///
+/// ## Params
+/// - [arr]: Indexed arrangement probed by key.
+/// - [delta]: Probe delta.
+/// - [mk]: Output row builder `(delta_entry, match_entry, weight) -> entry`.
+///
+/// ## Returns
+/// Unsorted joined rows or [ZSetError] on weight overflow.
+local probe_join(arr: ZBatch, delta: ZBatch, mk: (ZEntry, ZEntry, int) -> ZEntry) -> [ZEntry] | ZSetError {
+  st = loop i {
+    initial .out: [ZEntry] = [];
+    initial .failed = false;
+    while i < delta.entries.len && !failed;
+    d = zentry_at(delta.entries, i);
+    ms = zarr_key_matches(arr, d.key);
+    inner = loop j {
+      initial .acc = out;
+      initial .bad = false;
+      while j < ms.len && !bad;
+      m = zentry_at(ms, j);
+      match checked_mul_i64(d.weight, m.weight) {
+        #zsetErr(_) -> {
+          bad' = true;
+        },
+        w -> {
+          acc' = acc.push(mk(d, m, w));
+        },
+      };
+    };
+    out' = inner.acc;
+    failed' = inner.bad;
+  };
+  if st.failed { zset_err_weight_overflow() } else { st.out }
+}
+
+/// One-hop payload propagation `π(delta ⋈ E)`: `(u, p, w) × (u, v, w_e) -> (v, p, w * w_e)`.
+///
+/// ## Params
+/// - [edges]: Edge arrangement keyed by source.
+/// - [delta]: Reachability delta `(node, payload)`.
+///
+/// ## Returns
+/// Canonical propagated delta or [ZSetError].
+propagate_payloads(edges: ZBatch, delta: ZBatch) -> ZBatch | ZSetError = if delta.entries.len == 0
+  || edges.entries.len == 0 { ZBatch(entries: []) } else {
+  match probe_join(edges, delta, (d, m, w) -> ZEntry(key: m.val, val: d.val, weight: w)) {
+    #zsetErr(e) -> #zsetErr(e),
+    rows -> zbatch_from_unsorted(rows),
+  }
+};
+
+/// Cross term `π(distinct(trace) ⋈ ΔE)`: each `(u, v, w_e)` maps every live `(u, p)` to `(v, p, w_e)`.
+///
+/// ## Params
+/// - [trace]: Staged trace `P_t[c - 1]`.
+/// - [edge_delta]: Edge delta `ΔE`.
+///
+/// ## Returns
+/// Canonical cross-term delta or [ZSetError].
+cross_edge_delta(trace: ZBatch, edge_delta: ZBatch) -> ZBatch | ZSetError {
+  rows = loop i {
+    initial .out: [ZEntry] = [];
+    while i < edge_delta.entries.len;
+    e = zentry_at(edge_delta.entries, i);
+    ms = zarr_key_matches(trace, e.key);
+    out' = loop j {
+      initial .acc = out;
+      while j < ms.len;
+      m = zentry_at(ms, j);
+      if m.weight > 0 {
+        acc' = acc.push(ZEntry(key: e.val, val: m.val, weight: e.weight));
+      };
+    }.acc;
+  }.out;
+  zbatch_from_unsorted(rows)
+}
+
+/// Fact-map change decomposition `e1* A1 - e0* A0 = e1*(ΔA) + (Δe)* A0` for a key relabelling.
+///
+/// ## Params
+/// - [a0]: Retained arrangement `A0`.
+/// - [delta_a]: Fact delta `ΔA`.
+/// - [e1]: New fact map `e1` (`(k, k2)` entries).
+/// - [delta_e]: Fact-map delta `Δe`.
+///
+/// ## Returns
+/// Canonical rebase delta `(k2, v)` or [ZSetError].
+fact_map_change_delta(a0: ZBatch, delta_a: ZBatch, e1: ZBatch, delta_e: ZBatch) -> ZBatch | ZSetError {
+  moved = probe_join(e1, delta_a, (d, m, w) -> ZEntry(key: m.val, val: d.val, weight: w));
+  rebased = probe_join(a0, delta_e, (d, m, w) -> ZEntry(key: d.val, val: m.val, weight: w));
+  match moved {
+    #zsetErr(e) -> #zsetErr(e),
+    xs -> match rebased { #zsetErr(e) -> #zsetErr(e), ys -> zbatch_from_unsorted(zentries_append(xs, ys)) },
+  }
+}
+
+/// Builds the [FixRelation] for pre-wave edges [edges_old] and wave delta [edge_delta].
+///
+/// ## Params
+/// - [edges_old]: Pre-wave edge arrangement `E_{t-1}`.
+/// - [edge_delta]: Signed edge delta `ΔE`.
+///
+/// ## Returns
+/// Edge-delta [FixRelation].
+edge_delta_relation(edges_old: ZBatch, edge_delta: ZBatch) -> FixRelation = FixRelation(
+  changed: edge_delta.entries.len > 0,
+  step_old: d -> propagate_payloads(edges_old, d),
+  step_cross: t -> cross_edge_delta(t, edge_delta),
+);
+
+/// Transactional mutable-edge reachability runner.
+///
+/// ## Fields
+/// - [edges]: Committed edge arrangement `E_t`.
+/// - [runner]: Witnessed [NestedFixRunner].
+struct MutableReach { edges: ZBatch, runner: NestedFixRunner }
+
+/// Uncommitted [MutableReach] wave (dropping it is a rollback).
+///
+/// ## Fields
+/// - [edges]: Staged edges, or `#unchanged` when `ΔE == 0`.
+/// - [fix]: Staged runner wave.
+struct ReachPrepared { edges: ZBatch | #unchanged, fix: FixPrepared }
+
+/// Creates a runner over initial [edges] with validated [config].
+///
+/// ## Params
+/// - [edges]: Initial edges.
+/// - [config]: Validated [FixConfig].
+///
+/// ## Returns
+/// [MutableReach] or [DbspError].
+mutable_reach_new(edges: ZBatch, config: FixConfig) -> MutableReach | DbspError = match nested_fix_runner_new(
+  config,
+) {
+  (r is NestedFixRunner) -> MutableReach(edges:, runner: r),
+  e -> e,
+};
+
+/// Evaluates one simultaneous `ΔS + ΔE` wave without mutating [r].
+///
+/// ## Params
+/// - [r]: Runner.
+/// - [outer_stamp]: Strictly increasing outer stamp.
+/// - [seed_delta]: Seed delta `(node, payload)`.
+/// - [edge_delta]: Edge delta `(src, dst)`.
+///
+/// ## Returns
+/// [ReachPrepared] or [DbspError].
+mutable_reach_prepare(
+  r: MutableReach,
+  outer_stamp: WaveStamp,
+  seed_delta: ZBatch,
+  edge_delta: ZBatch,
+) -> ReachPrepared | DbspError = match nested_fix_prepare_wave(
+  r.runner,
+  outer_stamp,
+  seed_delta,
+  edge_delta_relation(r.edges, edge_delta),
+) {
+  (p is FixPrepared) -> if edge_delta.entries.len == 0 { ReachPrepared(edges: #unchanged, fix: p) } else {
+    match zbatch_add(r.edges, edge_delta) {
+      #zsetErr(_) -> #weightOverflow,
+      next -> ReachPrepared(edges: next, fix: p),
+    }
+  },
+  e -> e,
+};
+
+/// Installs a prepared wave (edges and traces together).
+///
+/// ## Params
+/// - [r]: Runner.
+/// - [p]: Prepared wave.
+///
+/// ## Returns
+/// `(next_runner, outcome)`.
+mutable_reach_commit(r: MutableReach, p: ReachPrepared) -> (MutableReach, FixOutcome) {
+  (runner, outcome) = nested_fix_commit_prepared(r.runner, p.fix);
+  edges = match p.edges { #unchanged -> r.edges, next -> next };
+  (MutableReach(edges:, runner:), outcome)
+}
+
+/// Prepares and commits one simultaneous `ΔS + ΔE` wave.
+///
+/// ## Params
+/// - [r]: Runner.
+/// - [outer_stamp]: Outer stamp.
+/// - [seed_delta]: Seed delta.
+/// - [edge_delta]: Edge delta.
+///
+/// ## Returns
+/// `(next_runner, outcome)` or [DbspError].
+mutable_reach_step(r: MutableReach, outer_stamp: WaveStamp, seed_delta: ZBatch, edge_delta: ZBatch) -> (
+  MutableReach,
+  FixOutcome,
+)
+  | DbspError = match mutable_reach_prepare(r, outer_stamp, seed_delta, edge_delta) {
+  (p is ReachPrepared) -> mutable_reach_commit(r, p),
+  e -> e,
+};
+
+/// Materializes the current reachable distinct set.
+///
+/// ## Params
+/// - [r]: Runner.
+///
+/// ## Returns
+/// Distinct `(node, payload)` set.
+mutable_reach_distinct_snapshot(r: MutableReach) -> ZBatch = nested_fix_distinct_snapshot(r.runner);

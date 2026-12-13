@@ -1,0 +1,442 @@
+//! Mirrors: crates/zed-rt/src/dbsp_plan_exec.rs
+//!
+//! Long-lived multi-output DBSP plan handle with epoch staging and atomic two-phase prepare / commit /
+//! rollback. Every transition returns the next handle by value; a failed or aborted prepare returns the
+//! rolled-back handle together with the error, so committed state is always bit-identical to the last commit.
+
+import rt.dbsp.{DbspError};
+
+import rt.dbsp_plan.{CompiledDbspPlan, JoinOp, PlanOp};
+
+import rt.dbsp_plan_ops.{
+  NodeState,
+  Staged,
+  eval_filter,
+  eval_map,
+  join_rows,
+  linear_combine,
+  node_commit,
+  node_init,
+  node_rollback,
+  stage_distinct,
+  stage_reach,
+  stage_ring,
+  staged_commit,
+  staged_current,
+  staged_integrate,
+  staged_new,
+};
+
+import rt.zset.{zbatch_from_unsorted};
+
+import rt.zset_trace.{zentries_append};
+
+import rt.zset_ops.{zbatch_add};
+
+import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
+
+/// Decision of a cooperative abort hook after each staged node.
+///
+/// ## Variants
+/// - [#continue]: Keep evaluating.
+/// - [#abort]: Roll back and fail with `#stepAborted(node)`.
+type StepControl = #continue | #abort;
+
+/// Instantiated plan with retained operator state.
+///
+/// ## Fields
+/// - [plan]: Immutable compiled plan.
+/// - [nodes]: Per-node runtime state.
+/// - [arrangements]: Shared join arrangement per node (`#none` if not arranged).
+/// - [integrals]: Per-output integrals `I(Δ)`.
+/// - [deltas]: Per-node deltas of the last prepared or committed step.
+/// - [pending]: Staged input batches of the open epoch.
+/// - [prepared]: Whether a prepared step awaits commit or rollback.
+/// - [epoch]: Committed epoch count.
+struct DbspPlanHandle {
+  plan: CompiledDbspPlan,
+  nodes: [NodeState],
+  arrangements: [Staged | #none],
+  integrals: [Staged],
+  deltas: [ZBatch],
+  pending: [ZBatch],
+  prepared: bool,
+  epoch: int,
+}
+
+/// Array of [n] empty batches.
+///
+/// ## Params
+/// - [n]: Length.
+///
+/// ## Returns
+/// `n` empty batches.
+local empties(n: int) -> [ZBatch] = loop i {
+  initial .acc: [ZBatch] = [];
+  while i < n;
+  acc' = acc.push(zbatch_empty());
+}.acc;
+
+/// Instantiates fresh empty operator state for [plan].
+///
+/// ## Params
+/// - [plan]: Compiled plan.
+///
+/// ## Returns
+/// [DbspPlanHandle] or [DbspError].
+plan_instantiate(plan: CompiledDbspPlan) -> DbspPlanHandle | DbspError {
+  st = loop i {
+    initial .nodes: [NodeState] = [];
+    initial .err: DbspError | #none = #none;
+    while i < plan.ops.len && match err { #none -> true, _e -> false };
+    match node_init(plan.ops[i] else #outOfBounds -> #negate(0)) {
+      (ns is NodeState) -> {
+        nodes' = nodes.push(ns);
+      },
+      e -> {
+        err' = e;
+      },
+    };
+  };
+  arrangements = loop i {
+    initial .acc: [Staged | #none] = [];
+    while i < plan.arranged.len;
+    acc' = acc.push(if plan.arranged[i] else #outOfBounds -> false { staged_new() } else { #none });
+  }.acc;
+  integrals = loop i {
+    initial .acc: [Staged] = [];
+    while i < plan.output_nodes.len;
+    acc' = acc.push(staged_new());
+  }.acc;
+  match st.err {
+    #none -> DbspPlanHandle(
+      plan:,
+      nodes: st.nodes,
+      arrangements:,
+      integrals:,
+      deltas: empties(plan.ops.len),
+      pending: empties(plan.input_nodes.len),
+      prepared: false,
+      epoch: 0,
+    ),
+    e -> e,
+  }
+}
+
+/// Accumulates one signed batch per input port into the open epoch (all-or-nothing).
+///
+/// ## Params
+/// - [h]: Handle.
+/// - [inputs]: One batch per input port.
+///
+/// ## Returns
+/// Next handle or [DbspError] (handle unchanged).
+plan_handle_stage(h: DbspPlanHandle, inputs: [ZBatch]) -> DbspPlanHandle | DbspError = if h.prepared {
+  #planPhase
+} else if inputs.len != h.pending.len { #invalidPlan } else {
+  st = loop i {
+    initial .acc: [ZBatch] = [];
+    initial .bad = false;
+    while i < inputs.len && !bad;
+    cur = h.pending[i] else #outOfBounds -> zbatch_empty();
+    match zbatch_add(cur, inputs[i] else #outOfBounds -> zbatch_empty()) {
+      #zsetErr(_) -> {
+        bad' = true;
+      },
+      sum -> {
+        acc' = acc.push(sum);
+      },
+    };
+  };
+  if st.bad { #weightOverflow } else { h with { pending = st.acc } }
+};
+
+/// Accumulates [delta] into a single input [port] of the open epoch.
+///
+/// ## Params
+/// - [h]: Handle.
+/// - [port]: Input port index.
+/// - [delta]: Signed batch.
+///
+/// ## Returns
+/// Next handle or [DbspError] (handle unchanged).
+plan_handle_stage_port(h: DbspPlanHandle, port: int, delta: ZBatch) -> DbspPlanHandle
+  | DbspError = if h.prepared { #planPhase } else if port < 0 || port >= h.pending.len { #invalidPlan } else {
+  match zbatch_add(h.pending[port] else #outOfBounds -> zbatch_empty(), delta) {
+    #zsetErr(_) -> #weightOverflow,
+    sum -> h with { pending = h.pending.set(port, sum) else #outOfBounds -> [] },
+  }
+};
+
+/// Delta of node [n] in [h] (empty when out of range).
+///
+/// ## Params
+/// - [h]: Handle.
+/// - [n]: Node index.
+///
+/// ## Returns
+/// Current node delta.
+local dl(h: DbspPlanHandle, n: int) -> ZBatch = h.deltas[n] else #outOfBounds -> zbatch_empty();
+
+/// Pairs an unchanged node state with a fallible output.
+///
+/// ## Params
+/// - [ns]: Node state.
+/// - [res]: Output or error.
+///
+/// ## Returns
+/// `(ns, output)` or [DbspError].
+local wrap(ns: NodeState, res: ZBatch | DbspError) -> (NodeState, ZBatch) | DbspError = match res {
+  (z is ZBatch) -> (ns, z),
+  e -> e,
+};
+
+/// Bilinear join delta `ΔL ⋈ R_old + L_new ⋈ ΔR` with projection.
+///
+/// ## Params
+/// - [h]: Handle (left/right arrangements staged for earlier nodes).
+/// - [j]: Join operator.
+///
+/// ## Returns
+/// Canonical join delta or [DbspError].
+local join_delta(h: DbspPlanHandle, j: JoinOp) -> ZBatch | DbspError {
+  dlt = dl(h, j.left);
+  drt = dl(h, j.right);
+  la = h.arrangements[j.left] else #outOfBounds -> #none;
+  ra = h.arrangements[j.right] else #outOfBounds -> #none;
+  if dlt.entries.len == 0 && drt.entries.len == 0 { zbatch_empty() } else {
+    match la {
+      #none -> #invalidPlan,
+      l -> match ra {
+        #none -> #invalidPlan,
+        r -> match join_rows(r.committed, dlt, true, j) {
+          (xs is [ZEntry]) -> match join_rows(staged_current(l), drt, false, j) {
+            (ys is [ZEntry]) -> match zbatch_from_unsorted(zentries_append(xs, ys)) {
+              #zsetErr(_) -> #weightOverflow,
+              z -> z,
+            },
+            e -> e,
+          },
+          e -> e,
+        },
+      },
+    }
+  }
+}
+
+/// Evaluates node [i]'s operator, returning its next state and output delta.
+///
+/// ## Params
+/// - [h]: Handle.
+/// - [i]: Node index.
+///
+/// ## Returns
+/// `(next_state, output)` or [DbspError].
+local eval_op(h: DbspPlanHandle, i: int) -> (NodeState, ZBatch) | DbspError {
+  node = h.nodes[i] else #outOfBounds -> #stateless;
+  match h.plan.ops[i] else #outOfBounds -> #negate(0) {
+    #input(port) -> (node, h.pending[port] else #outOfBounds -> zbatch_empty()),
+    #map(m) -> wrap(node, eval_map(dl(h, m.src), m.tag, m.param)),
+    #filter(f) -> (node, eval_filter(dl(h, f.src), f.tag, f.param)),
+    #add(a) -> wrap(node, linear_combine(dl(h, a.lhs), dl(h, a.rhs), false)),
+    #negate(s) -> wrap(node, linear_combine(dl(h, s), zbatch_empty(), true)),
+    #join(j) -> wrap(node, join_delta(h, j)),
+    #distinct(s) -> match node { #distinctNode(st) -> stage_distinct(st, dl(h, s)), _o -> #invalidPlan },
+    #delay(d) -> match node { #ringNode(r) -> stage_ring(r, dl(h, d.src)), _o -> #invalidPlan },
+    #window(w) -> match node { #ringNode(r) -> stage_ring(r, dl(h, w.src)), _o -> #invalidPlan },
+    #nestedReach(r) -> match node {
+      #reachNode(n) -> stage_reach(n, h.epoch, dl(h, r.edges), dl(h, r.seeds)),
+      _o -> #invalidPlan,
+    },
+  }
+}
+
+/// Evaluates and installs node [i] (state, shared arrangement, delta, consumed input).
+///
+/// ## Params
+/// - [h]: Handle.
+/// - [i]: Node index.
+///
+/// ## Returns
+/// Next handle or [DbspError].
+local eval_node(h: DbspPlanHandle, i: int) -> DbspPlanHandle | DbspError = match eval_op(h, i) {
+  (ns, out) -> {
+    cur_arr = h.arrangements[i] else #outOfBounds -> #none;
+    arr_res: Staged | #none | DbspError = match cur_arr { #none -> #none, s -> staged_integrate(s, out) };
+    match arr_res {
+      #weightOverflow -> #weightOverflow,
+      #invalidDelayDepth -> #invalidDelayDepth,
+      #invalidWaveOrder -> #invalidWaveOrder,
+      #fixFuelExhausted -> #fixFuelExhausted,
+      #invalidPlan -> #invalidPlan,
+      #planPhase -> #planPhase,
+      #stepAborted(n) -> #stepAborted(n),
+      arr -> {
+        port = match h.plan.ops[i] else #outOfBounds -> #negate(0) { #input(p) -> p, _o -> -1 };
+        pending = if port >= 0 && port < h.pending.len {
+          h.pending.set(port, zbatch_empty()) else #outOfBounds -> []
+        } else { h.pending };
+        h with {
+          nodes = h.nodes.set(i, ns) else #outOfBounds -> [],
+          arrangements = h.arrangements.set(i, arr) else #outOfBounds -> [],
+          deltas = h.deltas.set(i, out) else #outOfBounds -> [],
+          pending = pending,
+        }
+      },
+    }
+  },
+  e -> e,
+};
+
+/// Stages every output integral `I(Δ)` from the evaluated deltas.
+///
+/// ## Params
+/// - [h]: Handle.
+///
+/// ## Returns
+/// Next handle or `#weightOverflow`.
+local stage_integrals(h: DbspPlanHandle) -> DbspPlanHandle | DbspError {
+  st = loop j {
+    initial .acc: [Staged] = [];
+    initial .bad = false;
+    while j < h.integrals.len && !bad;
+    cur = h.integrals[j] else #outOfBounds -> staged_new();
+    match staged_integrate(cur, dl(h, h.plan.output_nodes[j] else #outOfBounds -> -1)) {
+      (s is Staged) -> {
+        acc' = acc.push(s);
+      },
+      _e -> {
+        bad' = true;
+      },
+    };
+  };
+  if st.bad { #weightOverflow } else { h with { integrals = st.acc } }
+}
+
+/// Phase 1: evaluates every node in topological order, consulting [control] after each node.
+///
+/// ## Params
+/// - [h]: Handle.
+/// - [control]: Cooperative abort hook.
+///
+/// ## Returns
+/// `(prepared_handle, #ok)` or `(rolled_back_handle, error)`.
+plan_handle_prepare_with(h: DbspPlanHandle, control: int -> StepControl) -> (
+  DbspPlanHandle,
+  #ok | DbspError,
+) = if h.prepared { (h, #planPhase) } else {
+  st = loop i {
+    initial .cur = h;
+    initial .err: #ok | DbspError = #ok;
+    while i < h.plan.ops.len && match err { #ok -> true, _e -> false };
+    match eval_node(cur, i) {
+      (nh is DbspPlanHandle) -> match control(i) {
+        #abort -> {
+          err' = #stepAborted(i);
+        },
+        #continue -> {
+          cur' = nh;
+        },
+      },
+      e -> {
+        err' = e;
+      },
+    };
+  };
+  match st.err {
+    #ok -> match stage_integrals(st.cur) {
+      (fin is DbspPlanHandle) -> (fin with { prepared = true }, #ok),
+      e -> (plan_handle_rollback(h), e),
+    },
+    e -> (plan_handle_rollback(h), e),
+  }
+};
+
+/// Phase 2: publishes the prepared step atomically (pure moves) and seals the epoch.
+///
+/// ## Params
+/// - [h]: Prepared handle.
+///
+/// ## Returns
+/// Committed handle or `#planPhase`.
+plan_handle_commit(h: DbspPlanHandle) -> DbspPlanHandle | DbspError = if !h.prepared { #planPhase } else {
+  nodes = loop i {
+    initial .acc: [NodeState] = [];
+    while i < h.nodes.len;
+    acc' = acc.push(node_commit(h.nodes[i] else #outOfBounds -> #stateless));
+  }.acc;
+  arrangements = loop i {
+    initial .acc: [Staged | #none] = [];
+    while i < h.arrangements.len;
+    a = h.arrangements[i] else #outOfBounds -> #none;
+    acc' = acc.push(match a { #none -> #none, s -> staged_commit(s) });
+  }.acc;
+  integrals = loop i {
+    initial .acc: [Staged] = [];
+    while i < h.integrals.len;
+    acc' = acc.push(staged_commit(h.integrals[i] else #outOfBounds -> staged_new()));
+  }.acc;
+  h with {
+    nodes = nodes,
+    arrangements = arrangements,
+    integrals = integrals,
+    prepared = false,
+    epoch = h.epoch + 1,
+  }
+};
+
+/// Discards every staged root, pending input, and scratch delta.
+///
+/// ## Params
+/// - [h]: Handle.
+///
+/// ## Returns
+/// Rolled-back handle.
+plan_handle_rollback(h: DbspPlanHandle) -> DbspPlanHandle {
+  nodes = loop i {
+    initial .acc: [NodeState] = [];
+    while i < h.nodes.len;
+    acc' = acc.push(node_rollback(h.nodes[i] else #outOfBounds -> #stateless));
+  }.acc;
+  arrangements = loop i {
+    initial .acc: [Staged | #none] = [];
+    while i < h.arrangements.len;
+    a = h.arrangements[i] else #outOfBounds -> #none;
+    acc' = acc.push(match a { #none -> #none, s -> s with { staged = #none } });
+  }.acc;
+  integrals = loop i {
+    initial .acc: [Staged] = [];
+    while i < h.integrals.len;
+    s = h.integrals[i] else #outOfBounds -> staged_new();
+    acc' = acc.push(s with { staged = #none });
+  }.acc;
+  h with {
+    nodes = nodes,
+    arrangements = arrangements,
+    integrals = integrals,
+    deltas = empties(h.deltas.len),
+    pending = empties(h.pending.len),
+    prepared = false,
+  }
+}
+
+/// Stages [inputs], prepares, and commits one epoch.
+///
+/// ## Params
+/// - [h]: Handle.
+/// - [inputs]: One batch per input port.
+///
+/// ## Returns
+/// `(next_handle, #ok)` or `(handle, error)` with committed state untouched.
+plan_handle_step(h: DbspPlanHandle, inputs: [ZBatch]) -> (
+  DbspPlanHandle,
+  #ok | DbspError,
+) = match plan_handle_stage(h, inputs) {
+  (s is DbspPlanHandle) -> match plan_handle_prepare_with(s, _n -> #continue) {
+    (p, status) -> match status {
+      #ok -> match plan_handle_commit(p) { (c is DbspPlanHandle) -> (c, #ok), e -> (p, e) },
+      e -> (p, e),
+    },
+  },
+  e -> (h, e),
+};

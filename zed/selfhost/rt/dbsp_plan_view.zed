@@ -1,0 +1,98 @@
+//! Mirrors: crates/zed-rt/src/dbsp_plan_exec.rs
+//!
+//! Read-only views of a long-lived DBSP plan handle: per-output step deltas, committed output integrals, and
+//! a comparable materialized snapshot of every committed operator state.
+
+import rt.dbsp_fix_runner.{nested_fix_state};
+
+import rt.dbsp_plan_exec.{DbspPlanHandle};
+
+import rt.dbsp_plan_ops.{RingState, staged_new};
+
+import rt.zset_types.{ZBatch, zbatch_empty};
+
+/// Comparable materialized committed state (diagnostics and bit-identity tests).
+///
+/// ## Fields
+/// - [epoch]: Committed epoch count.
+/// - [batches]: Traces, rings, edges, arrangements, and integrals in node order.
+/// - [depths]: Nested-reach trace depths in node order.
+struct PlanStateSnapshot { epoch: int, batches: [ZBatch], depths: [int] }
+
+/// Deltas of the last prepared or committed step, one per output port.
+///
+/// ## Params
+/// - [h]: Handle.
+///
+/// ## Returns
+/// Output deltas in port order.
+plan_handle_outputs(h: DbspPlanHandle) -> [ZBatch] = loop j {
+  initial .acc: [ZBatch] = [];
+  while j < h.plan.output_nodes.len;
+  acc' = acc.push(
+    h.deltas[h.plan.output_nodes[j] else #outOfBounds -> -1] else #outOfBounds -> zbatch_empty(),
+  );
+}.acc;
+
+/// Committed integral `I(Δ)` of output [port] (`#none` if out of range).
+///
+/// ## Params
+/// - [h]: Handle.
+/// - [port]: Output port index.
+///
+/// ## Returns
+/// Integrated output or `#none`.
+plan_handle_output_snapshot(h: DbspPlanHandle, port: int) -> ZBatch | #none = if port >= 0
+  && port < h.integrals.len { (h.integrals[port] else #outOfBounds -> staged_new()).committed } else {
+  #none
+};
+
+/// Appends the retained ring slots of [r] oldest-first to [acc].
+///
+/// ## Params
+/// - [acc]: Accumulated batches.
+/// - [r]: Ring state.
+///
+/// ## Returns
+/// Extended batches.
+local ring_slots(acc: [ZBatch], r: RingState) -> [ZBatch] = loop k {
+  initial .out = acc;
+  while k < r.ring.len;
+  idx = (r.cursor + k) mod r.ring.len else #divByZero -> 0;
+  out' = out.push(r.ring[idx] else #outOfBounds -> zbatch_empty());
+}.out;
+
+/// Materializes every committed operator state for bit-identity comparison.
+///
+/// ## Params
+/// - [h]: Handle.
+///
+/// ## Returns
+/// [PlanStateSnapshot].
+plan_handle_snapshot_state(h: DbspPlanHandle) -> PlanStateSnapshot {
+  st = loop i {
+    initial .batches: [ZBatch] = [];
+    initial .depths: [int] = [];
+    while i < h.nodes.len;
+    node = h.nodes[i] else #outOfBounds -> #stateless;
+    batches' = match node {
+      #stateless -> batches,
+      #distinctNode(s) -> batches.push(s.committed),
+      #ringNode(r) -> ring_slots(batches, r),
+      #reachNode(n) -> batches.push(n.reach.edges).push(nested_fix_state(n.reach.runner)),
+    };
+    depths' = match node { #reachNode(n) -> depths.push(n.reach.runner.traces.len), _o -> depths };
+  };
+  arrs = loop i {
+    initial .acc = st.batches;
+    while i < h.arrangements.len;
+    a = h.arrangements[i] else #outOfBounds -> #none;
+    acc' = match a { #none -> acc, s -> acc.push(s.committed) };
+  }.acc;
+  all = loop j {
+    initial .acc = arrs;
+    while j < h.integrals.len;
+    acc' = acc.push((h.integrals[j] else #outOfBounds -> staged_new()).committed);
+  }.acc;
+  PlanStateSnapshot(epoch: h.epoch, batches: all, depths: st.depths)
+}

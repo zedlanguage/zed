@@ -15,7 +15,18 @@ use crate::zset::ZSetError;
 pub use crate::dbsp_delay::{
     DbspDistinctPipeline, DbspKWayJoinCircuit, ZDelay, ZDifferentiator, ZIntegrator,
 };
-pub use crate::dbsp_fix::{FixConfig, FixOutcome, FixTerminationWitness, NestedFixRunner};
+pub use crate::dbsp_fix::{FixConfig, FixOutcome, FixRelation, FixTerminationWitness};
+pub use crate::dbsp_fix_reach::{
+    EdgeDeltaRelation, MutableReach, ReachPrepared, cross_edge_delta, fact_map_change_delta,
+    propagate_payloads,
+};
+pub use crate::dbsp_fix_runner::{FixPrepared, NestedFixRunner};
+pub use crate::dbsp_plan::{
+    CompiledDbspPlan, DbspPlanBuilder, InputPort, JoinColumn, JoinProjection, OutputPort, PlanNode,
+    PlanOp,
+};
+pub use crate::dbsp_plan_exec::{DbspPlanHandle, PlanStateSnapshot, StepControl, StepOutputs};
+pub use crate::dbsp_plan_spec::{PLAN_SPEC_RECORD_WIDTH, decode_plan_spec, plan_spec_op};
 pub use crate::dbsp_sched::{
     LatestSignal, MergeStream, MergeTag, OrderMode, TaggedEvent, WaveScheduler,
 };
@@ -72,5 +83,23 @@ pub enum DbspError {
     FixFuelExhausted {
         /// Configured maximum number of inner fixpoint iterations.
         max_steps: usize,
+    },
+    /// Multi-output DBSP plan construction or port wiring was rejected.
+    #[error("invalid DBSP plan: {reason}")]
+    InvalidPlan {
+        /// Human-readable reason for rejection.
+        reason: &'static str,
+    },
+    /// DBSP plan handle transaction phase was misused (for example commit without prepare).
+    #[error("DBSP plan transaction phase violation: {reason}")]
+    PlanPhase {
+        /// Human-readable reason for rejection.
+        reason: &'static str,
+    },
+    /// Caller's cooperative abort hook cancelled the step after `node` was staged.
+    #[error("DBSP plan step aborted after staging node {node}")]
+    StepAborted {
+        /// Index of the last staged plan node.
+        node: usize,
     },
 }

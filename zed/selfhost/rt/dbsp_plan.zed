@@ -1,0 +1,266 @@
+//! Mirrors: crates/zed-rt/src/dbsp_plan.rs
+//!
+//! Validated multi-output DBSP plan specification and builder. Nodes are kept in topological order (every
+//! source is a strictly earlier node); recursion enters only through `#nestedReach`, and every node consumed
+//! by a join keeps exactly one shared arrangement.
+
+import rt.dbsp.{DbspError};
+
+/// Column selected from a join row `(k, (l, r))`.
+///
+/// ## Variants
+/// - [#colKey]: Join key `k`.
+/// - [#colLeft]: Left payload `l`.
+/// - [#colRight]: Right payload `r`.
+/// - [#colConst]: Constant value.
+type JoinColumn = #colKey | #colLeft | #colRight | #colConst(int);
+
+/// Linear projection `(k, (l, r)) -> (key, val)`.
+///
+/// ## Fields
+/// - [key]: Output key column.
+/// - [val]: Output value column.
+struct JoinProjection { key: JoinColumn, val: JoinColumn }
+
+/// Linear map/filter operator payload.
+///
+/// ## Fields
+/// - [src]: Source node.
+/// - [tag]: Map or filter discriminant.
+/// - [param]: Operator parameter.
+struct TagOp { src: int, tag: int, param: int }
+
+/// Binary sum payload.
+///
+/// ## Fields
+/// - [lhs]: Left summand node.
+/// - [rhs]: Right summand node.
+struct AddOp { lhs: int, rhs: int }
+
+/// Join payload.
+///
+/// ## Fields
+/// - [left]: Left relation node.
+/// - [right]: Right relation node.
+/// - [proj]: Output projection.
+struct JoinOp { left: int, right: int, proj: JoinProjection }
+
+/// Delay / window payload.
+///
+/// ## Fields
+/// - [src]: Source node.
+/// - [n]: Delay depth or window width (`>= 1`).
+struct RingOp { src: int, n: int }
+
+/// Nested reachability payload.
+///
+/// ## Fields
+/// - [edges]: Edge delta node.
+/// - [seeds]: Seed delta node.
+/// - [max_steps]: Explicit fuel (`>= 1`).
+struct ReachOp { edges: int, seeds: int, max_steps: int }
+
+/// One plan operator.
+///
+/// ## Variants
+/// - [#input]: External delta through the given input port.
+/// - [#map]: Linear map.
+/// - [#filter]: Linear filter.
+/// - [#add]: Signed sum.
+/// - [#negate]: Negation of the given node.
+/// - [#join]: Bilinear equijoin with projection.
+/// - [#distinct]: Incremental distinct of the given node.
+/// - [#delay]: Epoch delay.
+/// - [#window]: Sliding epoch window.
+/// - [#nestedReach]: Mutable-edge nested reachability.
+type PlanOp = #input(int)
+  | #map(TagOp)
+  | #filter(TagOp)
+  | #add(AddOp)
+  | #negate(int)
+  | #join(JoinOp)
+  | #distinct(int)
+  | #delay(RingOp)
+  | #window(RingOp)
+  | #nestedReach(ReachOp);
+
+/// Immutable, validated plan.
+///
+/// ## Fields
+/// - [ops]: Topologically ordered operators.
+/// - [input_names]: Input port names.
+/// - [input_nodes]: Input port source nodes.
+/// - [output_names]: Output port names.
+/// - [output_nodes]: Output port tapped nodes.
+/// - [arranged]: Whether each node keeps a shared join arrangement.
+struct CompiledDbspPlan {
+  ops: [PlanOp],
+  input_names: [Utf8String],
+  input_nodes: [int],
+  output_names: [Utf8String],
+  output_nodes: [int],
+  arranged: [bool],
+}
+
+/// Incremental plan builder.
+///
+/// ## Fields
+/// - [ops]: Operators so far.
+/// - [input_names]: Input port names.
+/// - [input_nodes]: Input port source nodes.
+/// - [output_names]: Output port names.
+/// - [output_nodes]: Output port tapped nodes.
+struct DbspPlanBuilder {
+  ops: [PlanOp],
+  input_names: [Utf8String],
+  input_nodes: [int],
+  output_names: [Utf8String],
+  output_nodes: [int],
+}
+
+/// Creates an empty builder.
+///
+/// ## Returns
+/// Empty [DbspPlanBuilder].
+plan_builder_new() -> DbspPlanBuilder = DbspPlanBuilder(
+  ops: [],
+  input_names: [],
+  input_nodes: [],
+  output_names: [],
+  output_nodes: [],
+);
+
+/// Returns `true` iff [names] contains [name].
+///
+/// ## Params
+/// - [names]: Port names.
+/// - [name]: Probe name.
+///
+/// ## Returns
+/// Membership.
+local has_name(names: [Utf8String], name: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < names.len && !found;
+  found' = (names[i] else #outOfBounds -> "") == name;
+}.found;
+
+/// Returns `true` iff [src] references an existing node of [b].
+///
+/// ## Params
+/// - [b]: Builder.
+/// - [src]: Node index.
+///
+/// ## Returns
+/// Validity.
+local src_ok(b: DbspPlanBuilder, src: int) -> bool = src >= 0 && src < b.ops.len;
+
+/// Validates [op] against [b] (inputs must use [plan_builder_input]).
+///
+/// ## Params
+/// - [b]: Builder.
+/// - [op]: Candidate operator.
+///
+/// ## Returns
+/// `true` iff valid.
+local op_ok(b: DbspPlanBuilder, op: PlanOp) -> bool = match op {
+  #input(_) -> false,
+  #map(m) -> src_ok(b, m.src) && m.tag >= 0 && m.tag <= 5 && (m.tag != 5 || m.param > 0),
+  #filter(f) -> src_ok(b, f.src) && f.tag >= 0 && f.tag <= 5 && (f.tag != 5 || f.param > 0),
+  #add(a) -> src_ok(b, a.lhs) && src_ok(b, a.rhs),
+  #negate(s) -> src_ok(b, s),
+  #join(j) -> src_ok(b, j.left) && src_ok(b, j.right),
+  #distinct(s) -> src_ok(b, s),
+  #delay(d) -> src_ok(b, d.src) && d.n >= 1,
+  #window(w) -> src_ok(b, w.src) && w.n >= 1,
+  #nestedReach(r) -> src_ok(b, r.edges) && src_ok(b, r.seeds) && r.max_steps >= 1,
+};
+
+/// Appends a validated operator.
+///
+/// ## Params
+/// - [b]: Builder.
+/// - [op]: Operator.
+///
+/// ## Returns
+/// `(next_builder, node)` or `#invalidPlan`.
+plan_builder_push(b: DbspPlanBuilder, op: PlanOp) -> (DbspPlanBuilder, int) | DbspError = if op_ok(b, op) {
+  (b with { ops = b.ops.push(op) }, b.ops.len)
+} else { #invalidPlan };
+
+/// Declares a uniquely named input port.
+///
+/// ## Params
+/// - [b]: Builder.
+/// - [name]: Port name.
+///
+/// ## Returns
+/// `(next_builder, node)` or `#invalidPlan`.
+plan_builder_input(b: DbspPlanBuilder, name: Utf8String) -> (DbspPlanBuilder, int) | DbspError = if has_name(
+  b.input_names,
+  name,
+) { #invalidPlan } else {
+  node = b.ops.len;
+  next = b with {
+    ops = b.ops.push(#input(b.input_nodes.len)),
+    input_names = b.input_names.push(name),
+    input_nodes = b.input_nodes.push(node),
+  };
+  (next, node)
+};
+
+/// Declares a uniquely named output port tapping [src].
+///
+/// ## Params
+/// - [b]: Builder.
+/// - [name]: Port name.
+/// - [src]: Tapped node.
+///
+/// ## Returns
+/// Next builder or `#invalidPlan`.
+plan_builder_output(b: DbspPlanBuilder, name: Utf8String, src: int) -> DbspPlanBuilder
+  | DbspError = if !src_ok(b, src) || has_name(b.output_names, name) { #invalidPlan } else {
+  b with { output_names = b.output_names.push(name), output_nodes = b.output_nodes.push(src) }
+};
+
+/// Marks index [i] of [xs] as `true` (`RC = 1` in-place update).
+///
+/// ## Params
+/// - [xs]: Flags.
+/// - [i]: Index to mark.
+///
+/// ## Returns
+/// Updated flags.
+local mark(xs: [bool], i: int) -> [bool] = if i >= 0 && i < xs.len {
+  xs.set(i, true) else #outOfBounds -> []
+} else { xs };
+
+/// Freezes [b] (at least one output), marking every join input as arranged in `O(n)`.
+///
+/// ## Params
+/// - [b]: Builder.
+///
+/// ## Returns
+/// [CompiledDbspPlan] or `#invalidPlan`.
+plan_builder_build(b: DbspPlanBuilder) -> CompiledDbspPlan | DbspError = if b.output_nodes.len == 0 {
+  #invalidPlan
+} else {
+  falses = loop i {
+    initial .acc: [bool] = [];
+    while i < b.ops.len;
+    acc' = acc.push(false);
+  }.acc;
+  arranged = loop i {
+    initial .acc = falses;
+    while i < b.ops.len;
+    op = b.ops[i] else #outOfBounds -> #negate(0);
+    acc' = match op { #join(jn) -> mark(mark(acc, jn.left), jn.right), _other -> acc };
+  }.acc;
+  CompiledDbspPlan(
+    ops: b.ops,
+    input_names: b.input_names,
+    input_nodes: b.input_nodes,
+    output_names: b.output_names,
+    output_nodes: b.output_nodes,
+    arranged:,
+  )
+};

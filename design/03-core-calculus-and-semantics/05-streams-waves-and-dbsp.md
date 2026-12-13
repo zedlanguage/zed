@@ -260,6 +260,40 @@ closure, or Datalog-style rules) runs over changing input streams:
 - All Z-set weights use **64-bit signed integers (`i64`)** (with explicit
   overflow checks), preventing silent 32-bit counter wraparound on dense
   high-fan-in transitive derivations.
+- **Mutable transition relations (simultaneous `ΔS` and `ΔE`).** An outer wave
+  may change the seeds `S` and the edge relation `E` together. With
+  `P_t[c] = S_t + π(X_t[c - 1] ⋈ E_t)` and `X_t[c] = distinct(P_t[c])`, the
+  runner differentiates each inner level exactly by the bilinear product rule
+  `Δ(X ⋈ E) = ΔX ⋈ E_{t-1} + X_t ⋈ ΔE` (equivalently
+  `ΔX ⋈ E_{t-1} + X_{t-1} ⋈ ΔE + ΔX ⋈ ΔE`): a semi-naive accumulator against
+  `E_{t-1}` plus a cross term `π(X_t[c - 1] ⋈ ΔE)`. The empty-wave shortcut
+  applies only when both deltas are empty, and the wave stops at the first
+  `c >= depth_{t-1} - 1` whose next input delta equals the current one, which
+  proves `P_t[c + 1] = P_t[c]`. Edges and traces commit together or roll back
+  together. The equivalence with batch recomputation is machine-checked in
+  `verify/lean/ZedVerify.lean` (`DbspBilinear`).
+
+#### Long-Lived Multi-Output Plan Handles and Atomic Steps
+
+**Normative.** A compiled DBSP plan may be instantiated once and stepped many
+times. The handle retains every operator's state and arrangements between calls
+and accepts one signed batch per input port per call (empty batches allowed).
+
+- **Epoch staging:** several input batches may be staged into one open epoch
+  before it is sealed. Unsealed batches are never evaluated or exposed, and
+  staging `b1` then `b2` is equivalent to one step with `b1 + b2`.
+- **Two-phase commit:** `prepare` evaluates every operator once in topological
+  order against `O(1)` persistent snapshots (`AltNeu` old and new roots). `commit`
+  publishes one consolidated delta per output port (empty deltas included) by
+  moving staged roots, and cannot fail. Any operator failure, abort request, or
+  explicit `rollback` discards all staged state and pending inputs, so the
+  committed state stays bit-identical to the last commit and the call can be
+  retried.
+- **Shared arrangements and recursion:** a node consumed by several joins keeps
+  one shared arrangement. Mutable-edge `nested_fix` is a plan operator, so a
+  single atomic step can update seeds, edges, witnesses, and answers together.
+  Reachability carries a payload along each edge so derivation witnesses keep
+  data-level identity through cycles.
 
 ### Incremental Bit-Identical Canonical-Tree Float Reductions
 

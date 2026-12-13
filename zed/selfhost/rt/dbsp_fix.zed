@@ -1,0 +1,153 @@
+//! Mirrors: crates/zed-rt/src/dbsp_fix.rs
+//!
+//! Static termination witnesses, validated configuration, wave outcomes, and the bilinear transition-relation
+//! contract ([FixRelation]) driving the 2D DBSP nested `fix` runner.
+
+import rt.dbsp.{DbspError};
+
+import rt.dbsp_wave.{WaveStamp};
+
+import rt.zset_types.{ZBatch, ZSetError};
+
+/// Monotone finite-height lattice witness payload.
+///
+/// ## Fields
+/// - [max_height]: Proven convergence bound (`>= 1`).
+/// - [monotone_proved]: Whether every update was statically proved monotone and total.
+/// - [cert_digest]: Non-zero certificate digest bytes.
+struct FiniteLatticeWitness { max_height: int, monotone_proved: bool, cert_digest: [int] }
+
+/// Well-founded ranking witness payload.
+///
+/// ## Fields
+/// - [max_rank]: Proven initial rank bound (`>= 1`).
+/// - [min_decrease]: Proven strict decrease per step (`>= 1`).
+/// - [monotone_proved]: Whether monotonicity/totality was statically proved.
+/// - [cert_digest]: Non-zero certificate digest bytes.
+struct WellFoundedRankWitness { max_rank: int, min_decrease: int, monotone_proved: bool, cert_digest: [int] }
+
+/// Strict contraction witness payload.
+///
+/// ## Fields
+/// - [initial_diameter]: Proven positive initial diameter.
+/// - [min_step]: Proven positive contraction per iteration.
+/// - [cert_digest]: Non-zero certificate digest bytes.
+struct StrictContractionWitness { initial_diameter: int, min_step: int, cert_digest: [int] }
+
+/// Static compile-time termination witness bound to a nested `fix` runner.
+///
+/// ## Variants
+/// - [#unverified]: Missing witness (always rejected).
+/// - [#finiteLattice]: Finite-height monotone lattice witness.
+/// - [#wellFoundedRank]: Well-founded ranking witness.
+/// - [#strictContraction]: Strict contraction witness.
+/// - [#explicitFuel]: Explicit `@fuel(n)` bound (`n >= 1`).
+type FixTerminationWitness = #unverified
+  | #finiteLattice(FiniteLatticeWitness)
+  | #wellFoundedRank(WellFoundedRankWitness)
+  | #strictContraction(StrictContractionWitness)
+  | #explicitFuel(int);
+
+/// Returns `true` iff every byte of [digest] is zero.
+///
+/// ## Params
+/// - [digest]: Certificate digest bytes.
+///
+/// ## Returns
+/// Whether the digest is all zero.
+local is_zero_digest(digest: [int]) -> bool = loop i {
+  initial .zero = true;
+  while i < digest.len && zero;
+  zero' = (digest[i] else #outOfBounds -> 0) == 0;
+}.zero;
+
+/// Ceiling division for positive operands.
+///
+/// ## Params
+/// - [a]: Non-negative dividend.
+/// - [b]: Positive divisor.
+///
+/// ## Returns
+/// `ceil(a / b)`.
+local div_ceil_pos(a: int, b: int) -> int = (a + b - 1) div b else #divByZero -> 0;
+
+/// Returns the statically certified iteration bound of [w], or `#none` if invalid.
+///
+/// ## Params
+/// - [w]: Termination witness.
+///
+/// ## Returns
+/// Positive bound or `#none`.
+fix_witness_step_bound(w: FixTerminationWitness) -> int | #none = match w {
+  #unverified -> #none,
+  #finiteLattice(f) -> if f.max_height <= 0 || !f.monotone_proved || is_zero_digest(f.cert_digest) {
+    #none
+  } else { f.max_height },
+  #wellFoundedRank(r) -> if r.max_rank <= 0
+    || r.min_decrease <= 0
+    || !r.monotone_proved
+    || is_zero_digest(r.cert_digest) { #none } else { div_ceil_pos(r.max_rank, r.min_decrease) },
+  #strictContraction(s) -> if s.initial_diameter <= 0 || s.min_step <= 0 || is_zero_digest(s.cert_digest) {
+    #none
+  } else { div_ceil_pos(s.initial_diameter, s.min_step) },
+  #explicitFuel(n) -> if n <= 0 { #none } else { n },
+};
+
+/// Validates [w] against runtime cap [max_steps], returning `min(max_steps, bound)`.
+///
+/// ## Params
+/// - [w]: Termination witness.
+/// - [max_steps]: Runtime iteration cap (`>= 1`).
+///
+/// ## Returns
+/// Effective limit or `#invalidWaveOrder`.
+fix_witness_validate(w: FixTerminationWitness, max_steps: int) -> int | DbspError = if max_steps <= 0 {
+  #invalidWaveOrder
+} else {
+  match fix_witness_step_bound(w) {
+    #none -> #invalidWaveOrder,
+    bound -> if max_steps < bound then max_steps else bound,
+  }
+};
+
+/// Validated nested `fix` configuration.
+///
+/// ## Fields
+/// - [max_steps]: Runtime iteration cap.
+/// - [witness]: Static termination witness.
+struct FixConfig { max_steps: int, witness: FixTerminationWitness }
+
+/// Creates a [FixConfig], failing closed on an invalid witness.
+///
+/// ## Params
+/// - [max_steps]: Runtime iteration cap.
+/// - [witness]: Static termination witness.
+///
+/// ## Returns
+/// [FixConfig] or `#invalidWaveOrder`.
+fix_config_with_witness(max_steps: int, witness: FixTerminationWitness) -> FixConfig
+  | DbspError = match fix_witness_validate(witness, max_steps) {
+  (_n is int) -> FixConfig(max_steps:, witness:),
+  e -> e,
+};
+
+/// Converged result of one outer wave.
+///
+/// ## Fields
+/// - [outer_stamp]: Outer wave stamp.
+/// - [final_stamp]: Last inner stamp (`outer_stamp` on an empty wave).
+/// - [iterations]: Inner iterations executed.
+/// - [delta_out]: Net distinct output delta.
+struct FixOutcome { outer_stamp: WaveStamp, final_stamp: WaveStamp, iterations: int, delta_out: ZBatch }
+
+/// Bilinear transition relation `step_t(X) = π(X ⋈ E_t)` for one outer wave.
+///
+/// ## Fields
+/// - [changed]: Whether the relation changed in this wave (`ΔE != 0`).
+/// - [step_old]: Linear step against the pre-wave relation, `π(delta ⋈ E_{t-1})`.
+/// - [step_cross]: Cross term `π(distinct(trace_new) ⋈ ΔE)`.
+struct FixRelation {
+  changed: bool,
+  step_old: ZBatch -> ZBatch | ZSetError,
+  step_cross: ZBatch -> ZBatch | ZSetError,
+}

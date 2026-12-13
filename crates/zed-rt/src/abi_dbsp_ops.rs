@@ -5,7 +5,9 @@
 
 use crate::abi_dbsp_state::{NestedReachHandle, SlidingWindowState, WaveScopeState};
 use crate::abi_dbsp_word::DbspVal;
-use crate::dbsp::{DbspError, LatePolicy, TumblingWindow, ZDelay, ZDifferentiator, ZIntegrator};
+use crate::dbsp::{
+    DbspError, DbspPlanHandle, LatePolicy, TumblingWindow, ZDelay, ZDifferentiator, ZIntegrator,
+};
 use crate::heap::{ObjTag, RtError, RtHeap};
 use crate::word::Word;
 use crate::zset::{ZBatch, ZEntry, ZSetError};
@@ -140,6 +142,8 @@ pub enum DbspSlot {
     WaveScope(WaveScopeState),
     /// Statically witnessed 2D DBSP nested fixpoint reachability runner.
     NestedFix(NestedReachHandle),
+    /// Long-lived multi-output transactional DBSP plan handle.
+    Plan(Box<DbspPlanHandle>),
 }
 
 struct RegistryEntry {

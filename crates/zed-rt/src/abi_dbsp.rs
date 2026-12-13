@@ -17,6 +17,11 @@ pub use crate::abi_dbsp_fix::{
     zed_rt_dbsp_wave_depth, zed_rt_dbsp_wave_enter_scope, zed_rt_dbsp_wave_leave_scope,
     zed_rt_dbsp_wave_new, zed_rt_dbsp_wave_validate_graph,
 };
+pub use crate::abi_dbsp_plan::{
+    zed_rt_dbsp_fix_step_reach_edges, zed_rt_dbsp_plan_commit, zed_rt_dbsp_plan_epoch,
+    zed_rt_dbsp_plan_new, zed_rt_dbsp_plan_output, zed_rt_dbsp_plan_prepare,
+    zed_rt_dbsp_plan_rollback, zed_rt_dbsp_plan_stage,
+};
 pub use crate::abi_dbsp_wave::{
     zed_rt_dbsp_delay_new, zed_rt_dbsp_delay_step, zed_rt_dbsp_differentiator_new,
     zed_rt_dbsp_differentiator_step, zed_rt_dbsp_integrator_len, zed_rt_dbsp_integrator_new,

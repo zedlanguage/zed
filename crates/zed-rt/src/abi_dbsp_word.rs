@@ -5,7 +5,8 @@
 #![forbid(unsafe_code)]
 
 use crate::abi_dbsp_ops::{eval_zset_filter, eval_zset_map};
-use crate::abi_dbsp_state::{NestedReachHandle, SlidingWindowState, validate_scoped_graph_edges};
+use crate::abi_dbsp_state::{SlidingWindowState, validate_scoped_graph_edges};
+use crate::abi_dbsp_word_plan::{eval_dbsp_plan, eval_stream_nested_fix};
 use crate::dbsp::{
     ClosedWindow, DbspDistinctPipeline, DbspError, LatePolicy, TumblingWindow, WaveStamp, ZDelay,
     ZDifferentiator, ZIntegrator,
@@ -46,12 +47,15 @@ pub mod dbsp_op {
     pub const STREAM_JOIN: i64 = 15;
     /// Incremental single-arrangement `diff_distinct` over a delta wave stream.
     pub const STREAM_DISTINCT: i64 = 16;
-    /// Scoped 2D DBSP nested fixpoint reachability (`NestedFixRunner`, `Delta(C) > 0`).
+    /// Scoped 2D DBSP nested fixpoint reachability (`NestedFixRunner`, `Delta(C) > 0`);
+    /// edges are either one static `ZSet` or a list of per-wave signed edge deltas.
     pub const STREAM_NESTED_FIX: i64 = 17;
     /// Hierarchical `WaveStamp` `EnterScope` / `LeaveScope` / `Advance`.
     pub const WAVE_ADVANCE: i64 = 18;
     /// Scoped streaming graph `Delta(C) > 0` cycle validator (`ScopedPathGraph`).
     pub const WAVE_VALIDATE_GRAPH: i64 = 19;
+    /// Long-lived multi-output DBSP plan stepped once per call (`DbspPlanHandle`).
+    pub const DBSP_PLAN: i64 = 20;
 }
 
 /// Pure carrier tree exchanged between `Word`/`Value` codecs and [`eval_dbsp_value`].
@@ -102,7 +106,10 @@ impl From<DbspError> for DbspFail {
             DbspError::InvalidDelayDepth { .. }
             | DbspError::InvalidWindowConfig { .. }
             | DbspError::InvalidWaveOrder { .. }
-            | DbspError::LateRejected { .. } => Self::Invalid,
+            | DbspError::LateRejected { .. }
+            | DbspError::InvalidPlan { .. }
+            | DbspError::PlanPhase { .. }
+            | DbspError::StepAborted { .. } => Self::Invalid,
         }
     }
 }
@@ -151,6 +158,7 @@ pub fn eval_dbsp_value(
         dbsp_op::STREAM_NESTED_FIX => eval_stream_nested_fix(a, b, c),
         dbsp_op::WAVE_ADVANCE => eval_wave_advance(a, b, c),
         dbsp_op::WAVE_VALIDATE_GRAPH => eval_wave_validate_graph(a, b),
+        dbsp_op::DBSP_PLAN => eval_dbsp_plan(a, b),
         _ => Err(DbspFail::Invalid),
     }
 }
@@ -274,23 +282,6 @@ fn eval_stream_distinct(waves_v: &DbspVal) -> Result<DbspVal, DbspFail> {
     Ok(DbspVal::List(out))
 }
 
-fn eval_stream_nested_fix(
-    edges_v: &DbspVal,
-    seed_waves_v: &DbspVal,
-    max_steps_v: &DbspVal,
-) -> Result<DbspVal, DbspFail> {
-    let edges = val_to_batch(edges_v)?;
-    let max_steps = usize::try_from(as_int(max_steps_v)?).map_err(|_| DbspFail::Invalid)?;
-    let mut handle = NestedReachHandle::new(&edges, max_steps)?;
-    let waves = val_to_wave_batches(seed_waves_v)?;
-    let mut out = Vec::with_capacity(waves.len());
-    for (epoch, seed_delta) in waves.iter().enumerate() {
-        let (delta_out, _iters) = handle.step(epoch as u64, seed_delta)?;
-        out.push(batch_to_val(&delta_out));
-    }
-    Ok(DbspVal::List(out))
-}
-
 fn eval_wave_advance(
     stamp_v: &DbspVal,
     op_tag_v: &DbspVal,
@@ -348,14 +339,14 @@ fn eval_wave_validate_graph(depths_v: &DbspVal, edges_v: &DbspVal) -> Result<Dbs
     Ok(DbspVal::Bool(true))
 }
 
-fn as_int(v: &DbspVal) -> Result<i64, DbspFail> {
+pub(crate) fn as_int(v: &DbspVal) -> Result<i64, DbspFail> {
     match *v {
         DbspVal::Int(n) => Ok(n),
         _ => Err(DbspFail::Invalid),
     }
 }
 
-fn as_seq(v: &DbspVal) -> Result<&[DbspVal], DbspFail> {
+pub(crate) fn as_seq(v: &DbspVal) -> Result<&[DbspVal], DbspFail> {
     match v {
         DbspVal::List(xs) | DbspVal::Tuple(xs) => Ok(xs),
         _ => Err(DbspFail::Invalid),
@@ -384,7 +375,7 @@ fn as_event(v: &DbspVal) -> Result<(i64, i64, i64, i64), DbspFail> {
     }
 }
 
-fn val_to_batch(v: &DbspVal) -> Result<ZBatch<i64, i64>, DbspFail> {
+pub(crate) fn val_to_batch(v: &DbspVal) -> Result<ZBatch<i64, i64>, DbspFail> {
     let xs = as_seq(v)?;
     if xs.is_empty() {
         return Ok(ZBatch::empty());
@@ -397,7 +388,7 @@ fn val_to_batch(v: &DbspVal) -> Result<ZBatch<i64, i64>, DbspFail> {
     Ok(ZBatch::from_unsorted(raw)?)
 }
 
-fn val_to_wave_batches(v: &DbspVal) -> Result<Vec<ZBatch<i64, i64>>, DbspFail> {
+pub(crate) fn val_to_wave_batches(v: &DbspVal) -> Result<Vec<ZBatch<i64, i64>>, DbspFail> {
     let waves = as_seq(v)?;
     let mut out = Vec::with_capacity(waves.len());
     for w in waves {
@@ -406,7 +397,7 @@ fn val_to_wave_batches(v: &DbspVal) -> Result<Vec<ZBatch<i64, i64>>, DbspFail> {
     Ok(out)
 }
 
-fn batch_to_val(batch: &ZBatch<i64, i64>) -> DbspVal {
+pub(crate) fn batch_to_val(batch: &ZBatch<i64, i64>) -> DbspVal {
     DbspVal::List(
         batch
             .entries()

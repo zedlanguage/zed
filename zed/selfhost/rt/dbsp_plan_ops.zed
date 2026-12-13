@@ -1,0 +1,381 @@
+//! Mirrors: crates/zed-rt/src/dbsp_plan_ops.rs
+//!
+//! Per-node runtime state and node evaluators of the long-lived plan handle (staged `AltNeu` roots,
+//! incremental distinct, epoch rings, nested reachability), plus the linear map/filter kernels
+//! (`eval_zset_map` / `eval_zset_filter`).
+
+import rt.dbsp.{DbspError};
+
+import rt.dbsp_fix.{FixConfig};
+
+import rt.dbsp_fix_reach.{
+  MutableReach,
+  ReachPrepared,
+  mutable_reach_commit,
+  mutable_reach_new,
+  mutable_reach_prepare,
+};
+
+import rt.dbsp_plan.{JoinColumn, JoinOp, PlanOp};
+
+import rt.dbsp_wave.{wave_stamp_root};
+
+import rt.word.{word_as_int, word_int};
+
+import rt.zset.{zbatch_from_unsorted};
+
+import rt.zset_ops.{zbatch_add, zbatch_negate, zbatch_sub};
+
+import rt.zset_trace.{zarr_diff_distinct, zarr_key_matches};
+
+import rt.zset_types.{ZBatch, ZEntry, checked_add_i64, checked_mul_i64, zbatch_empty, zentry_at};
+
+/// Committed root plus optional staged successor (`AltNeu` old/new pair).
+///
+/// ## Fields
+/// - [committed]: Committed arrangement.
+/// - [staged]: Staged successor, if any.
+struct Staged { committed: ZBatch, staged: ZBatch | #none }
+
+/// Epoch ring backing delays and sliding windows (`ZDelay` mirror).
+///
+/// ## Fields
+/// - [ring]: Retained epoch batches.
+/// - [cursor]: Index of the oldest slot.
+/// - [pending]: Staged input of the open epoch.
+/// - [window]: `true` for a sliding window, `false` for a delay.
+struct RingState { ring: [ZBatch], cursor: int, pending: ZBatch, window: bool }
+
+/// Nested reachability node state.
+///
+/// ## Fields
+/// - [reach]: Committed reachability runner.
+/// - [staged]: Staged wave, if any.
+struct ReachNode { reach: MutableReach, staged: ReachPrepared | #none }
+
+/// Runtime state of one plan node.
+///
+/// ## Variants
+/// - [#stateless]: Linear or bilinear operator without private state.
+/// - [#distinctNode]: Incremental distinct trace.
+/// - [#ringNode]: Delay or window ring.
+/// - [#reachNode]: Nested reachability.
+type NodeState = #stateless | #distinctNode(Staged) | #ringNode(RingState) | #reachNode(ReachNode);
+
+/// Empty [Staged] root.
+///
+/// ## Returns
+/// Empty committed root without staged successor.
+staged_new() -> Staged = Staged(committed: zbatch_empty(), staged: #none);
+
+/// Current-wave view (staged if present, else committed).
+///
+/// ## Params
+/// - [s]: Staged pair.
+///
+/// ## Returns
+/// `R^{new}` view.
+staged_current(s: Staged) -> ZBatch = match s.staged { #none -> s.committed, cur -> cur };
+
+/// Stages `current + delta` (no-op for an empty delta).
+///
+/// ## Params
+/// - [s]: Staged pair.
+/// - [delta]: Delta to integrate.
+///
+/// ## Returns
+/// Updated pair or `#weightOverflow`.
+staged_integrate(s: Staged, delta: ZBatch) -> Staged | DbspError = if delta.entries.len == 0 { s } else {
+  match zbatch_add(staged_current(s), delta) {
+    #zsetErr(_) -> #weightOverflow,
+    next -> s with { staged = next },
+  }
+};
+
+/// Promotes the staged successor (pure move).
+///
+/// ## Params
+/// - [s]: Staged pair.
+///
+/// ## Returns
+/// Committed pair.
+staged_commit(s: Staged) -> Staged = match s.staged {
+  #none -> s,
+  next -> Staged(committed: next, staged: #none),
+};
+
+/// Initial state for operator [op].
+///
+/// ## Params
+/// - [op]: Plan operator.
+///
+/// ## Returns
+/// Fresh [NodeState] or [DbspError].
+node_init(op: PlanOp) -> NodeState | DbspError = match op {
+  #distinct(_) -> #distinctNode(staged_new()),
+  #delay(d) -> ring_init(d.n, false),
+  #window(w) -> ring_init(w.n, true),
+  #nestedReach(r) -> match mutable_reach_new(
+    zbatch_empty(),
+    FixConfig(max_steps: r.max_steps, witness: #explicitFuel(r.max_steps)),
+  ) {
+    (m is MutableReach) -> #reachNode(ReachNode(reach: m, staged: #none)),
+    e -> e,
+  },
+  _other -> #stateless,
+};
+
+/// Fresh ring of [n] empty slots.
+///
+/// ## Params
+/// - [n]: Depth (`>= 1`).
+/// - [window]: Window flag.
+///
+/// ## Returns
+/// `#ringNode` or `#invalidDelayDepth`.
+local ring_init(n: int, window: bool) -> NodeState | DbspError = if n < 1 { #invalidDelayDepth } else {
+  ring = loop i {
+    initial .acc: [ZBatch] = [];
+    while i < n;
+    acc' = acc.push(zbatch_empty());
+  }.acc;
+  #ringNode(RingState(ring:, cursor: 0, pending: zbatch_empty(), window:))
+};
+
+/// Installs staged node state (pure moves; rings advance one epoch).
+///
+/// ## Params
+/// - [st]: Node state.
+///
+/// ## Returns
+/// Committed node state.
+node_commit(st: NodeState) -> NodeState = match st {
+  #stateless -> #stateless,
+  #distinctNode(s) -> #distinctNode(staged_commit(s)),
+  #ringNode(r) -> {
+    next_cur = if r.cursor + 1 == r.ring.len then 0 else r.cursor + 1;
+    slots = if r.cursor < r.ring.len { r.ring.set(r.cursor, r.pending) else #outOfBounds -> [] } else {
+      r.ring
+    };
+    #ringNode(RingState(ring: slots, cursor: next_cur, pending: zbatch_empty(), window: r.window))
+  },
+  #reachNode(n) -> match n.staged {
+    #none -> st,
+    p -> {
+      (next, _outcome) = mutable_reach_commit(n.reach, p);
+      #reachNode(ReachNode(reach: next, staged: #none))
+    },
+  },
+};
+
+/// Discards staged node state.
+///
+/// ## Params
+/// - [st]: Node state.
+///
+/// ## Returns
+/// Node state without staged data.
+node_rollback(st: NodeState) -> NodeState = match st {
+  #stateless -> #stateless,
+  #distinctNode(s) -> #distinctNode(s with { staged = #none }),
+  #ringNode(r) -> #ringNode(r with { pending = zbatch_empty() }),
+  #reachNode(n) -> #reachNode(n with { staged = #none }),
+};
+
+/// Integer `(key, val)` view of an entry (`0` for non-int words).
+///
+/// ## Params
+/// - [e]: Entry.
+///
+/// ## Returns
+/// Integer `(key, val)`.
+local wi(e: ZEntry) -> (int, int) = (word_as_int(e.key) else #none -> 0, word_as_int(e.val) else #none -> 0);
+
+/// Linear map kernel (`MAP_*` tags, checked arithmetic).
+///
+/// ## Params
+/// - [b]: Input batch.
+/// - [tag]: Map tag (`0..=5`).
+/// - [param]: Map parameter.
+///
+/// ## Returns
+/// Canonical mapped batch or [DbspError].
+eval_map(b: ZBatch, tag: int, param: int) -> ZBatch | DbspError = if b.entries.len == 0 {
+  zbatch_empty()
+} else {
+  st = loop i {
+    initial .out: [ZEntry] = [];
+    initial .bad = false;
+    while i < b.entries.len && !bad;
+    e = zentry_at(b.entries, i);
+    (k, v) = wi(e);
+    kv: (int, int) | #ovf = if tag == 0 { (k, v) } else if tag == 1 {
+      match checked_add_i64(v, param) { #zsetErr(_) -> #ovf, x -> (k, x) }
+    } else if tag == 2 { match checked_mul_i64(v, param) { #zsetErr(_) -> #ovf, x -> (k, x) } } else if tag
+      == 3 { match checked_add_i64(k, param) { #zsetErr(_) -> #ovf, x -> (x, v) } } else if tag == 4 {
+      match checked_mul_i64(k, param) { #zsetErr(_) -> #ovf, x -> (x, v) }
+    } else { (k mod param else #divByZero -> 0, v) };
+    match kv {
+      #ovf -> {
+        bad' = true;
+      },
+      (nk, nv) -> {
+        out' = out.push(ZEntry(key: word_int(nk), val: word_int(nv), weight: e.weight));
+      },
+    };
+  };
+  if st.bad { #weightOverflow } else {
+    match zbatch_from_unsorted(st.out) { #zsetErr(_) -> #weightOverflow, z -> z }
+  }
+};
+
+/// Linear filter kernel (`FILTER_*` tags `0..=5`).
+///
+/// ## Params
+/// - [b]: Input batch.
+/// - [tag]: Filter tag.
+/// - [param]: Filter parameter.
+///
+/// ## Returns
+/// Filtered batch.
+eval_filter(b: ZBatch, tag: int, param: int) -> ZBatch {
+  out = loop i {
+    initial .acc: [ZEntry] = [];
+    while i < b.entries.len;
+    e = zentry_at(b.entries, i);
+    (k, v) = wi(e);
+    keep = if tag == 0 { true } else if tag == 1 { v > param } else if tag == 2 { v < param } else if tag
+      == 3 { k >= param } else if tag == 4 { k < param } else { (v mod param else #divByZero -> 1) == 0 };
+    if keep {
+      acc' = acc.push(e);
+    };
+  }.acc;
+  ZBatch(entries: out)
+}
+
+/// Picks join column [col] from row `(k, l, r)`.
+///
+/// ## Params
+/// - [col]: Column selector.
+/// - [k]: Join key.
+/// - [l]: Left payload.
+/// - [r]: Right payload.
+///
+/// ## Returns
+/// Selected value.
+local pick(col: JoinColumn, k: int, l: int, r: int) -> int = match col {
+  #colKey -> k,
+  #colLeft -> l,
+  #colRight -> r,
+  #colConst(c) -> c,
+};
+
+/// Projected rows of `delta ⋈ arr` (`delta_left` selects which side [delta] is on).
+///
+/// ## Params
+/// - [arr]: Probed arrangement.
+/// - [delta]: Probe delta.
+/// - [delta_left]: `true` if [delta] is the left relation.
+/// - [j]: Join operator (projection).
+///
+/// ## Returns
+/// Unsorted projected rows or `#weightOverflow`.
+join_rows(arr: ZBatch, delta: ZBatch, delta_left: bool, j: JoinOp) -> [ZEntry] | DbspError {
+  st = loop i {
+    initial .out: [ZEntry] = [];
+    initial .bad = false;
+    while i < delta.entries.len && !bad;
+    d = zentry_at(delta.entries, i);
+    ms = zarr_key_matches(arr, d.key);
+    inner = loop q {
+      initial .acc = out;
+      initial .ovf = false;
+      while q < ms.len && !ovf;
+      m = zentry_at(ms, q);
+      (k, dv) = wi(d);
+      (_mk, mv) = wi(m);
+      (l, r) = if delta_left then (dv, mv) else (mv, dv);
+      match checked_mul_i64(d.weight, m.weight) {
+        #zsetErr(_) -> {
+          ovf' = true;
+        },
+        w -> {
+          row = ZEntry(
+            key: word_int(pick(j.proj.key, k, l, r)),
+            val: word_int(pick(j.proj.val, k, l, r)),
+            weight: w,
+          );
+          acc' = acc.push(row);
+        },
+      };
+    };
+    out' = inner.acc;
+    bad' = inner.ovf;
+  };
+  if st.bad { #weightOverflow } else { st.out }
+}
+
+/// Stages one sliding-window or delay epoch: emits `s[t] - s[t - n]` or `s[t - n]`.
+///
+/// ## Params
+/// - [r]: Ring state.
+/// - [input]: Source delta of this epoch.
+///
+/// ## Returns
+/// `(next_state, output)` or `#weightOverflow`.
+stage_ring(r: RingState, input: ZBatch) -> (NodeState, ZBatch) | DbspError {
+  oldest = r.ring[r.cursor] else #outOfBounds -> zbatch_empty();
+  next = #ringNode(r with { pending = input });
+  if r.window {
+    match zbatch_sub(input, oldest) { #zsetErr(_) -> #weightOverflow, out -> (next, out) }
+  } else { (next, oldest) }
+}
+
+/// Stages incremental distinct over [delta].
+///
+/// ## Params
+/// - [s]: Distinct trace pair.
+/// - [delta]: Input delta.
+///
+/// ## Returns
+/// `(next_state, distinct_delta)` or `#weightOverflow`.
+stage_distinct(s: Staged, delta: ZBatch) -> (NodeState, ZBatch) | DbspError = if delta.entries.len == 0 {
+  (#distinctNode(s), zbatch_empty())
+} else {
+  match zarr_diff_distinct(s.committed, delta) {
+    #zsetErr(_) -> #weightOverflow,
+    (next, out) -> (#distinctNode(s with { staged = next }), out),
+  }
+};
+
+/// Stages one nested reachability wave at [epoch].
+///
+/// ## Params
+/// - [n]: Reach node state.
+/// - [epoch]: Outer epoch.
+/// - [edges]: Edge delta.
+/// - [seeds]: Seed delta.
+///
+/// ## Returns
+/// `(next_state, reach_delta)` or [DbspError].
+stage_reach(n: ReachNode, epoch: int, edges: ZBatch, seeds: ZBatch) -> (NodeState, ZBatch)
+  | DbspError = if edges.entries.len == 0 && seeds.entries.len == 0 { (#reachNode(n), zbatch_empty()) } else {
+  match mutable_reach_prepare(n.reach, wave_stamp_root(epoch), seeds, edges) {
+    (p is ReachPrepared) -> (#reachNode(n with { staged = p }), p.fix.outcome.delta_out),
+    e -> e,
+  }
+};
+
+/// Signed sum and negation helpers for linear nodes.
+///
+/// ## Params
+/// - [a]: Left batch.
+/// - [b]: Right batch (ignored when [negate]).
+/// - [negate]: `true` for `-a`, `false` for `a + b`.
+///
+/// ## Returns
+/// Result batch or `#weightOverflow`.
+linear_combine(a: ZBatch, b: ZBatch, negate: bool) -> ZBatch | DbspError {
+  res = if negate then zbatch_negate(a) else zbatch_add(a, b);
+  match res { #zsetErr(_) -> #weightOverflow, z -> z }
+}
