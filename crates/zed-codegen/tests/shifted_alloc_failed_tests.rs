@@ -149,7 +149,10 @@ fn shifted_interner_zero_budget_oom_routes_module_alloc_failed_atom() -> Result<
                 "bytes_const",
                 const_module(
                     &mut interner,
-                    ConstVal::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
+                    ConstVal::Bytes(vec![
+                        0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                        0x09, 0x0a, 0x0b, 0x0c,
+                    ]),
                     ZirType::Bytes,
                 )?,
             ),
