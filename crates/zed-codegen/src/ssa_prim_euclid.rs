@@ -64,13 +64,13 @@ pub(crate) fn emit_inline_euclid_div<M: Module>(
     let q = fl.builder.ins().sdiv(a, b);
     let qb = fl.builder.ins().imul(q, b);
     let r = fl.builder.ins().isub(a, qb);
-    let zero = fl.builder.ins().iconst(types::I64, 0);
-    let r_neg = fl.builder.ins().icmp(IntCC::SignedLessThan, r, zero);
-    let b_pos = fl.builder.ins().icmp(IntCC::SignedGreaterThan, b, zero);
-    let neg_one = fl.builder.ins().iconst(types::I64, -1);
-    let pos_one = fl.builder.ins().iconst(types::I64, 1);
-    let delta = fl.builder.ins().select(b_pos, neg_one, pos_one);
-    let adj = fl.builder.ins().select(r_neg, delta, zero);
+    // Branchless Euclidean adjustment without compares/cmovs:
+    // r_mask = -1 iff r < 0 else 0; b_sign = -1 iff b < 0 else 0.
+    // (r_mask ^ b_sign) - b_sign == -1 (r<0,b>0), +1 (r<0,b<0), 0 (r>=0).
+    let r_mask = fl.builder.ins().sshr_imm_s(r, 63);
+    let b_sign = fl.builder.ins().sshr_imm_s(b, 63);
+    let x = fl.builder.ins().bxor(r_mask, b_sign);
+    let adj = fl.builder.ins().isub(x, b_sign);
     fl.builder.ins().iadd(q, adj)
 }
 
@@ -162,10 +162,10 @@ pub(crate) fn emit_inline_euclid_mod_pos<M: Module>(
     b: Value,
 ) -> Value {
     let r = fl.builder.ins().srem(a, b);
-    let zero = fl.builder.ins().iconst(types::I64, 0);
-    let r_neg = fl.builder.ins().icmp(IntCC::SignedLessThan, r, zero);
-    let r_plus_b = fl.builder.ins().iadd(r, b);
-    fl.builder.ins().select(r_neg, r_plus_b, r)
+    // Branchless positive adjustment: r + ((r >> 63) & b).
+    let r_mask = fl.builder.ins().sshr_imm_s(r, 63);
+    let adj = fl.builder.ins().band(r_mask, b);
+    fl.builder.ins().iadd(r, adj)
 }
 
 /// Emits inline guarded Euclidean `i64` modulo (`a mod b`): returns `#divByZero`

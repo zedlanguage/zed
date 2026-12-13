@@ -189,7 +189,7 @@ emit_const(f: IrFunc, zir: ZirModule, ctx_reg: int, atoms_reg: int, cid: ConstId
   }
 }
 
-/// Emits branchless inline Euclidean `i64` division (`sdiv` + `srem` + Euclidean adjustment).
+/// Emits branchless inline Euclidean `i64` division (`sdiv` + shift-mask Euclidean adjustment).
 ///
 /// Mirrors `crates/zed-codegen/src/ssa_prim_euclid.rs::emit_inline_euclid_div` 1-to-1.
 ///
@@ -204,17 +204,14 @@ local emit_inline_euclid_div_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, i
   (f1, q) = ir_emit1(f, "sdiv", #i64, [a_reg, b_reg], 0, "");
   (f1b, qb) = ir_emit1(f1, "imul", #i64, [q, b_reg], 0, "");
   (f2, r) = ir_emit1(f1b, "isub", #i64, [a_reg, qb], 0, "");
-  (f3, zero) = ir_iconst(f2, #i64, 0);
-  (f4, r_neg) = ir_emit1(f3, "icmp", #i8, [r, zero], 0, "slt");
-  (f5, b_pos) = ir_emit1(f4, "icmp", #i8, [b_reg, zero], 0, "sgt");
-  (f6, neg1) = ir_iconst(f5, #i64, -1);
-  (f7, pos1) = ir_iconst(f6, #i64, 1);
-  (f8, delta) = ir_emit1(f7, "select", #i64, [b_pos, neg1, pos1], 0, "");
-  (f9, adj) = ir_emit1(f8, "select", #i64, [r_neg, delta, zero], 0, "");
-  ir_emit1(f9, "iadd", #i64, [q, adj], 0, "")
+  (f3, r_mask) = ir_emit1(f2, "sshr_imm", #i64, [r], 63, "");
+  (f4, b_sign) = ir_emit1(f3, "sshr_imm", #i64, [b_reg], 63, "");
+  (f5, x) = ir_emit1(f4, "bxor", #i64, [r_mask, b_sign], 0, "");
+  (f6, adj) = ir_emit1(f5, "isub", #i64, [x, b_sign], 0, "");
+  ir_emit1(f6, "iadd", #i64, [q, adj], 0, "")
 }
 
-/// Emits branchless inline positive Euclidean `i64` modulo (`srem` + positive adjustment).
+/// Emits branchless inline positive Euclidean `i64` modulo (`srem` + shift-mask positive adjustment).
 ///
 /// Mirrors `crates/zed-codegen/src/ssa_prim_euclid.rs::emit_inline_euclid_mod_pos` 1-to-1.
 ///
@@ -227,10 +224,9 @@ local emit_inline_euclid_div_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, i
 /// Pair `(updated_func, remainder_reg)`.
 local emit_inline_euclid_mod_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, int) {
   (f1, r) = ir_emit1(f, "srem", #i64, [a_reg, b_reg], 0, "");
-  (f2, zero) = ir_iconst(f1, #i64, 0);
-  (f3, r_neg) = ir_emit1(f2, "icmp", #i8, [r, zero], 0, "slt");
-  (f4, r_plus_b) = ir_emit1(f3, "iadd", #i64, [r, b_reg], 0, "");
-  ir_emit1(f4, "select", #i64, [r_neg, r_plus_b, r], 0, "")
+  (f2, r_mask) = ir_emit1(f1, "sshr_imm", #i64, [r], 63, "");
+  (f3, adj) = ir_emit1(f2, "band", #i64, [r_mask, b_reg], 0, "");
+  ir_emit1(f3, "iadd", #i64, [r, adj], 0, "")
 }
 
 /// Emits unboxed signed `i64` arithmetic/comparison when overflow/div-by-zero checks are proved safe.
