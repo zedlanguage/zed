@@ -212,10 +212,11 @@ pub fn parse_release_target_triple(raw: &str) -> Option<ReleaseTargetTriple> {
 /// `wasm`, `gpu`, `cluster`, `hdl`, `c-library`, `mcu`) to [`find_target_spec`].
 #[must_use]
 pub fn parse_explicit_release_triple(raw: &str) -> Option<ReleaseTargetTriple> {
-    if find_target_spec(raw).is_some() {
+    let trimmed = raw.trim();
+    if find_target_spec(trimmed).is_some_and(|t| t.id.eq_ignore_ascii_case(trimmed)) {
         return None;
     }
-    parse_release_target_triple(raw)
+    parse_release_target_triple(trimmed)
 }
 
 impl ReleaseTargetSpec {
