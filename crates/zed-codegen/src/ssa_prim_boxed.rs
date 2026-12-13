@@ -1,10 +1,11 @@
-//! Inline `BoxedWord` `tag::INT` arithmetic and comparison fast paths (`Wave O11`).
+//! Inline `BoxedWord` `tag::INT` arithmetic and comparison fast paths
+//! (`Wave O11` + `Wave O17`).
 //!
 //! When one or both operands of an integer `PrimOp` have `ValRepr::BoxedWord`
-//! (e.g. unbounded `int` elements loaded from `[int]` or widened loop variables),
-//! this module emits a branch-predicted inline `tag::INT` fast path with a cold
-//! `zed_jit_prim_binary` fallback on non-inline tags (`BigInt`, `F64`, `Rat`,
-//! `Atom`) or signed 64-bit overflow.
+//! (e.g. elements loaded from `[int]` or widened loop variables), this module
+//! emits branch-predicted inline `tag::INT` fast paths with a cold
+//! `zed_jit_prim_binary` fallback on non-`tag::INT` tags (`BigInt`, `Rat`,
+//! `Atom`), signed 64-bit overflow, or non-positive divisors.
 
 #![forbid(unsafe_code)]
 
@@ -82,10 +83,10 @@ impl BoxedIntArgs {
     }
 }
 
-/// Emits an inline `tag::INT` fast path for `Add`, `Sub`, `Mul`, `Eq`, `Ne`,
-/// `Lt`, `Le`, `Gt`, and `Ge` when at least one operand is a `BoxedWord`,
-/// falling back coldly to `zed_jit_prim_binary` on non-`tag::INT` tags or
-/// signed 64-bit arithmetic overflow.
+/// Emits an inline `tag::INT` fast path for `Add`, `Sub`, `Mul`, `Div`, `Mod`,
+/// `Eq`, `Ne`, `Lt`, `Le`, `Gt`, and `Ge` when at least one operand is a
+/// `BoxedWord`, falling back coldly to `zed_jit_prim_binary` on non-`tag::INT`
+/// tags, signed 64-bit overflow, negative dividends, or non-positive divisors.
 pub(crate) fn try_emit_boxed_int_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -96,6 +97,9 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
     let args = BoxedIntArgs::from_ssa(lhs, rhs)?;
     if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul) {
         return emit_boxed_int_arith(fl, op, args);
+    }
+    if matches!(op, PrimOp::Div | PrimOp::Mod) {
+        return emit_boxed_int_div_mod(fl, op, args);
     }
     let cc = int_cmp_cc(op)?;
     emit_boxed_int_cmp(fl, op, cc, args, out_repr)
@@ -113,14 +117,14 @@ fn int_cmp_cc(op: PrimOp) -> Option<IntCC> {
     })
 }
 
-fn call_prim_binary_slow<M: Module>(
+pub(crate) fn call_prim_binary_raw<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     opcode: u32,
-    args: BoxedIntArgs,
-    int_tag: Value,
+    at: Value,
+    ap: Value,
+    bt: Value,
+    bp: Value,
 ) -> (Value, Value) {
-    let (at, bt) = args.tags_with_default(int_tag);
-    let (pa, pb) = args.payloads();
     let op_v = fl.builder.ins().iconst(types::I32, i64::from(opcode));
     let atoms_ptr = fl.atoms_ptr_val();
     let callee = fl
@@ -130,7 +134,7 @@ fn call_prim_binary_slow<M: Module>(
     let call = fl
         .builder
         .ins()
-        .call(callee, &[fl.ctx_val, op_v, atoms_ptr, at, pa, bt, pb]);
+        .call(callee, &[fl.ctx_val, op_v, atoms_ptr, at, ap, bt, bp]);
     let r = fl.builder.inst_results(call);
     (r[0], r[1])
 }
@@ -175,7 +179,60 @@ fn emit_boxed_int_arith<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (rt, rp) = call_prim_binary_slow(fl, opcode, args, int_tag);
+    let (at, bt) = args.tags_with_default(int_tag);
+    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, pa, bt, pb);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
+
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let ps = fl.builder.block_params(merge_blk);
+    Some(SsaVal::Word(ps[0], ps[1]))
+}
+
+/// Fast path for `Div`/`Mod` when both operands are `tag::INT` with `pa >= 0`
+/// and `pb > 0`, where Euclidean `div`/`mod` equals unsigned `udiv`/`urem`
+/// with zero overflow or divide-by-zero risk.
+fn emit_boxed_int_div_mod<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    args: BoxedIntArgs,
+) -> Option<SsaVal> {
+    let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
+    let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
+    let tag_ok = args.emit_tag_ok(fl);
+    let (pa, pb) = args.payloads();
+    let a_nonneg = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, pa, 0);
+    let b_pos = fl.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, pb, 0);
+    let dom_ok = fl.builder.ins().band(a_nonneg, b_pos);
+    let ok = fl.builder.ins().band(tag_ok, dom_ok);
+    let fast_blk = fl.builder.create_block();
+    let slow_blk = fl.builder.create_block();
+    let merge_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_blk);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+
+    fl.builder.switch_to_block(fast_blk);
+    fl.builder.seal_block(fast_blk);
+    let res = if op == PrimOp::Div {
+        fl.builder.ins().udiv(pa, pb)
+    } else {
+        fl.builder.ins().urem(pa, pb)
+    };
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(int_tag), BlockArg::Value(res)]);
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let (at, bt) = args.tags_with_default(int_tag);
+    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, pa, bt, pb);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
@@ -225,7 +282,8 @@ fn emit_boxed_int_cmp<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (rt, rp) = call_prim_binary_slow(fl, opcode, args, int_tag);
+    let (at, bt) = args.tags_with_default(int_tag);
+    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, pa, bt, pb);
     if want_bool {
         let SsaVal::Bool(bval) = unbox_owned_word(fl, ValRepr::UnboxedBool, rt, rp) else {
             unreachable!("unbox_owned_word(UnboxedBool) always yields SsaVal::Bool");

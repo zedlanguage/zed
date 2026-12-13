@@ -140,6 +140,8 @@ mod ssa_lower_types;
 pub mod ssa_memo;
 #[cfg(test)]
 mod ssa_o10_tests;
+#[cfg(test)]
+mod ssa_o17_tests;
 mod ssa_par_fold;
 pub mod ssa_par_fork;
 mod ssa_persist_store;
@@ -148,6 +150,7 @@ pub mod ssa_prim;
 mod ssa_prim_boxed;
 mod ssa_prim_domain;
 mod ssa_prim_euclid;
+mod ssa_prim_f64;
 mod ssa_prim_small_int;
 pub mod ssa_range_opt;
 pub mod ssa_reactive;

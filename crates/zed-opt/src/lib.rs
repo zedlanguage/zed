@@ -46,6 +46,8 @@ pub mod fuse;
 pub mod gamma_refine;
 /// Soft-reactive trap-safe RVSDG hoisting pass lifting `InitOnce` and `LoopInvariant` subgraphs (`R9-01c/reactive-engine`).
 pub mod hoist;
+/// Deterministic `O(V + E)` small pure non-recursive leaf-function inlining (`Wave O17`).
+pub mod inline_leaf;
 /// Deterministic `O(V + E)` small pure non-recursive helper inlining and tuple/record projection folding (`Wave O12`).
 pub mod inline_small;
 mod inline_small_clone;
@@ -165,6 +167,7 @@ pub use fuse::{
     PipelineOptResult, fuse_module, optimize_module,
 };
 pub use gamma_refine::{GammaRefineReport, refine_gamma_predicates};
+pub use inline_leaf::{InlineLeafReport, inline_small_leaf_calls};
 pub use laws::{
     LawConfig, LawPassResult, LawStats, LawWitness, LawWitnessDetail, OptLevel, PortCommutativity,
     apply_law, optimize_laws,

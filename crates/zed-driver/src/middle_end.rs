@@ -401,11 +401,16 @@ fn run_unsupported_table_path(
         report.strategy_digest = fast.strategy_digest;
         report.codegen_strategy_digest = fast.codegen_strategy_digest;
         report.proof_unlocks = fast.catalog_unlocks;
-    } else if level == MiddleEndLevel::Release {
-        let mut opt = module.clone();
+    } else if level == MiddleEndLevel::Release && module.ddg_ranks.is_empty() {
+        let had_early = early_opt.is_some();
+        let mut opt = early_opt.take().unwrap_or_else(|| module.clone());
         let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
         report.fold_plans = fp.total_plans;
-        if fp.changed {
+        let il = zed_opt::inline_small_leaf_calls(&mut opt);
+        let (gr, tl) = zed_opt::run_wave_o8_passes(&mut opt);
+        let (g, t) = (gr.facts_refined, tl.nodes_hoisted);
+        (report.gamma_facts_refined, report.theta_licm_hoisted) = (g, t);
+        if had_early | fp.changed | ((il.calls_inlined | g | t) > 0) {
             early_opt = Some(opt);
         }
     }
@@ -473,9 +478,10 @@ fn run_egraph_and_fusion_passes(
         (*opt, *rc) = (rf_mod, rf_rc);
     });
     needs_rc |= run_reactive_and_stream_passes(opt, rc, interner, report)?;
+    let il = zed_opt::inline_small_leaf_calls(opt);
+    needs_rc |= il.calls_inlined > 0;
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
-    report.gamma_facts_refined = gr.facts_refined;
-    report.theta_licm_hoisted = tl.nodes_hoisted;
+    (report.gamma_facts_refined, report.theta_licm_hoisted) = (gr.facts_refined, tl.nodes_hoisted);
     needs_rc |= (gr.facts_refined > 0) | (tl.nodes_hoisted > 0);
     if needs_rc {
         if !opt.ddg_ranks.is_empty() {

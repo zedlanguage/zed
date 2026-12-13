@@ -13,7 +13,7 @@ use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, t
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_rt::{ObjTag, tag};
-use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ZirModule};
+use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::proof_opts::ModuleOptPlan;
@@ -49,7 +49,8 @@ impl FlatLicmCache {
         let entry = *self.entries.get(&vid)?;
         let ok = matches!(
             (entry.want_tag, out_repr),
-            (ObjTag::FlatI64, ValRepr::UnboxedI64) | (ObjTag::FlatF64, ValRepr::UnboxedF64)
+            (ObjTag::FlatI64, ValRepr::UnboxedI64 | ValRepr::BoxedWord)
+                | (ObjTag::FlatF64, ValRepr::UnboxedF64 | ValRepr::BoxedWord)
         );
         ok.then_some(entry)
     }
@@ -81,6 +82,46 @@ const fn repr_to_flat_tag(repr: ValRepr) -> Option<ObjTag> {
         ValRepr::UnboxedF64 => Some(ObjTag::FlatF64),
         _ => None,
     }
+}
+
+fn zir_type_to_flat_tag(ty: &ZirType) -> Option<ObjTag> {
+    match ty {
+        ZirType::Int => Some(ObjTag::FlatI64),
+        ZirType::F64 => Some(ObjTag::FlatF64),
+        ZirType::Array(elem) => zir_type_to_flat_tag(elem),
+        ZirType::Union(arms) => {
+            let mut found = None;
+            for arm in arms {
+                if matches!(arm, ZirType::Atom(_)) {
+                    continue;
+                }
+                let t = zir_type_to_flat_tag(arm)?;
+                if found.is_some_and(|prev| prev != t) {
+                    return None;
+                }
+                found = Some(t);
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
+fn expected_flat_tag(
+    zir: &ZirModule,
+    opt: &ModuleOptPlan,
+    out_vid: ValueId,
+    coll_vid: ValueId,
+) -> Option<ObjTag> {
+    repr_to_flat_tag(opt.repr(out_vid))
+        .or_else(|| {
+            zir.edge_fact(out_vid)
+                .and_then(|f| zir_type_to_flat_tag(&f.ty))
+        })
+        .or_else(|| {
+            zir.edge_fact(coll_vid)
+                .and_then(|f| zir_type_to_flat_tag(&f.ty))
+        })
 }
 
 /// Scans `body` and nested non-lambda regions to collect loop-invariant `ArrayGet`
@@ -119,17 +160,12 @@ pub(crate) fn collect_theta_invariant_flat_gets(
             let cand = match node.kind {
                 NodeKind::Prim(PrimOp::ArrayGet) => {
                     let coll = zir.node_inputs(nid).and_then(|ins| ins.first()).copied();
-                    let tag = zir
-                        .node_outputs(nid)
-                        .and_then(|outs| outs.first())
-                        .and_then(|&v| repr_to_flat_tag(opt.repr(v)));
-                    coll.zip(tag)
+                    let out_v = zir.node_outputs(nid).and_then(|outs| outs.first()).copied();
+                    coll.zip(out_v)
+                        .and_then(|(c, o)| expected_flat_tag(zir, opt, o, c).map(|t| (c, t)))
                 }
                 NodeKind::ElseHandle { body: eb, .. } => {
-                    let want = zir
-                        .node_outputs(nid)
-                        .filter(|o| o.len() == 1)
-                        .and_then(|o| repr_to_flat_tag(opt.repr(o[0])));
+                    let out_v = zir.node_outputs(nid).filter(|o| o.len() == 1).map(|o| o[0]);
                     let last = zir.regions.get(eb).and_then(|r| r.nodes.last().copied());
                     let coll = last.and_then(|ln| {
                         let is_get = zir
@@ -140,7 +176,8 @@ pub(crate) fn collect_theta_invariant_flat_gets(
                             .then(|| zir.node_inputs(ln).and_then(|ins| ins.first()).copied())
                             .flatten()
                     });
-                    coll.zip(want)
+                    coll.zip(out_v)
+                        .and_then(|(c, o)| expected_flat_tag(zir, opt, o, c).map(|t| (c, t)))
                 }
                 _ => None,
             };

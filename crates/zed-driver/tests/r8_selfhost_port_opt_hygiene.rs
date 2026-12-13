@@ -32,7 +32,13 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
         "inline_small",
         "lib",
     ],
-    &["contify_scc", "converge", "gamma_refine", "theta_licm"],
+    &[
+        "contify_scc",
+        "converge",
+        "gamma_refine",
+        "inline_leaf",
+        "theta_licm",
+    ],
     &["egraph"],
     &["fold_plan", "intrinsic_vec"],
     &["fuse"],
@@ -53,7 +59,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
 ];
 
 /// Non-hygiene runtime differential test suites whose embedded Zed glues root reachability.
-const RUNTIME_TEST_SUITES: [&str; 20] = [
+const RUNTIME_TEST_SUITES: [&str; 21] = [
     "r8_selfhost_port_opt_core.rs",
     "r8_selfhost_port_opt_symbolic.rs",
     "r8_selfhost_port_opt_egraph.rs",
@@ -74,6 +80,7 @@ const RUNTIME_TEST_SUITES: [&str; 20] = [
     "r10_compiler_pushdown_ml_selfhost_quant.rs",
     "r10_compiler_pushdown_ml_selfhost_reduce.rs",
     "r10_compiler_pushdown_ml_selfhost_vmap.rs",
+    "r10_wave_o17_ml_f64_fastpaths.rs",
 ];
 
 fn opt_src_dir() -> PathBuf {

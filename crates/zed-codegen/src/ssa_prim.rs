@@ -263,15 +263,10 @@ fn is_f32_boxed_op<M: Module>(
     op: PrimOp,
     inputs: &[ValueId],
 ) -> bool {
+    use PrimOp as P;
     if !matches!(
         op,
-        PrimOp::Add
-            | PrimOp::Sub
-            | PrimOp::Mul
-            | PrimOp::Div
-            | PrimOp::Mod
-            | PrimOp::Neg
-            | PrimOp::Abs
+        P::Add | P::Sub | P::Mul | P::Div | P::Mod | P::Neg | P::Abs
     ) {
         return false;
     }
@@ -301,14 +296,14 @@ fn emit_scalar_or_boxed_prim<M: Module>(
     opt: NodeOptInfo,
 ) -> Result<SsaVal, CodegenError> {
     let vals = fl.vals(inputs);
-    if let Some(fast) = try_emit_unboxed_fast_path(fl, op, inputs, &vals, out_repr, opt) {
-        return Ok(convert_repr(&mut fl.builder, fast, out_repr));
-    }
     let f32_flag = if is_f32_boxed_op(fl, nid, op, inputs) {
         F32_OP_FLAG
     } else {
         0
     };
+    if let Some(fast) = try_emit_unboxed_fast_path(fl, op, inputs, &vals, out_repr, opt, f32_flag) {
+        return Ok(convert_repr(&mut fl.builder, fast, out_repr));
+    }
     if let Some(fast) =
         crate::ssa_prim_small_int::try_emit_word_small_int_binop(fl, op, &vals, out_repr, f32_flag)
     {
@@ -362,6 +357,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
     vals: &[SsaVal],
     out_repr: ValRepr,
     opt: NodeOptInfo,
+    f32_flag: u32,
 ) -> Option<SsaVal> {
     match vals {
         [SsaVal::I64(a)] => match op {
@@ -385,10 +381,20 @@ fn try_emit_unboxed_fast_path<M: Module>(
             Some(SsaVal::Bool(fl.builder.ins().bxor(*a, one)))
         }
         [SsaVal::I64(a), SsaVal::I64(b)] => try_fast_i64_binop(fl, op, inputs, *a, *b, opt),
+        [SsaVal::Word(_, _)] if f32_flag == 0 => {
+            crate::ssa_prim_f64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr)
+        }
         [SsaVal::Word(ta, pa), SsaVal::Word(tb, pb)] => {
             try_emit_small_word_eq(fl, op, *ta, *pa, *tb, *pb).or_else(|| {
-                crate::ssa_prim_boxed::try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr)
+                crate::ssa_prim_f64::try_emit_boxed_word_pair(
+                    fl, op, inputs, vals[0], vals[1], out_repr, f32_flag,
+                )
             })
+        }
+        [SsaVal::F64(_), SsaVal::Word(_, _)] | [SsaVal::Word(_, _), SsaVal::F64(_)]
+            if f32_flag == 0 =>
+        {
+            crate::ssa_prim_f64::try_emit_boxed_f64_fast(fl, op, inputs, vals[0], vals[1], out_repr)
         }
         [SsaVal::I64(a), SsaVal::Word(_, _)] => {
             try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow).or_else(|| {

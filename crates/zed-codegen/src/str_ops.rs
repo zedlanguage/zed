@@ -300,6 +300,9 @@ fn emit_cast_to_f64<M: Module>(
                 let v = fl.builder.ins().fcvt_from_sint(types::F64, n);
                 return convert_repr(&mut fl.builder, SsaVal::F64(v), out_repr);
             }
+            SsaVal::Word(tv, pv) => {
+                return crate::ssa_prim_f64::emit_word_cast_to_f64(fl, sym, tv, pv, out_repr);
+            }
             _ => {}
         }
     }

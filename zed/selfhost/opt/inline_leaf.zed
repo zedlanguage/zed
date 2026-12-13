@@ -1,0 +1,121 @@
+//! Small leaf direct-call inliner (`Wave O17`, `O(V + E)`).
+//!
+//! Mirrors: crates/zed-opt/src/inline_leaf.rs
+
+import zir.ir_ops.{PrimOp};
+
+/// Maximum total ZIR nodes for a leaf callee to qualify for direct-call inlining.
+MAX_LEAF_INLINE_NODES: int = 24;
+
+/// Maximum total cloned nodes added to any single caller function per round.
+MAX_INLINED_NODES_PER_FUNC: int = 512;
+
+/// Maximum number of bottom-up inlining rounds.
+MAX_INLINE_ROUNDS: int = 2;
+
+/// Summary counters returned by the Wave O17 small leaf inliner.
+type InlineLeafReport = { calls_inlined: int, callers_updated: int };
+
+/// Returns an empty [InlineLeafReport] with zero counters.
+///
+/// ## Returns
+/// An [InlineLeafReport] with `calls_inlined == 0` and `callers_updated == 0`.
+inline_leaf_report_empty() -> InlineLeafReport = { calls_inlined: 0, callers_updated: 0 };
+
+/// Returns `true` iff [op] is permitted inside an inlineable leaf function body.
+///
+/// ## Params
+/// - [op]: Candidate primitive operation inside a leaf callee.
+///
+/// ## Returns
+/// `false` for runtime-compile, grammar, store, parallel-fold, and DBSP ops; `true` otherwise.
+is_inlineable_prim(op: PrimOp) -> bool = match op {
+  #rtCompile -> false,
+  #grammarParse -> false,
+  #grammarSerialize -> false,
+  #grammarParseRecover -> false,
+  #storeOp -> false,
+  #parFold -> false,
+  #dbspApply -> false,
+  _ -> true,
+};
+
+/// Returns `true` iff a leaf callee with [node_count] nodes, [has_results] non-empty result list,
+/// [is_special] special-function flag, and [is_entry] entry-point flag qualifies for direct-call inlining.
+///
+/// ## Params
+/// - [node_count]: Total ZIR nodes across the callee's body and nested regions.
+/// - [has_results]: `true` when the callee root region produces at least one result.
+/// - [is_special]: `true` for intrinsics, `@cryptosafe`, memoized, FFI, tier, linalg, or AD functions.
+/// - [is_entry]: `true` when the callee is the module entry function.
+///
+/// ## Returns
+/// `true` iff the callee is eligible for Wave O17 leaf inlining.
+leaf_callee_eligible(
+  node_count: int,
+  has_results: bool,
+  is_special: bool,
+  is_entry: bool,
+) -> bool = !is_special && !is_entry && has_results && node_count >= 1 && node_count <= MAX_LEAF_INLINE_NODES;
+
+/// Returns `true` iff inlining a callee of cost [callee_cost] into a caller that has already absorbed
+/// [added_nodes] fits within [MAX_INLINED_NODES_PER_FUNC], and caller/callee are distinct non-cryptosafe
+/// functions with matching arity.
+///
+/// ## Params
+/// - [caller_id]: Numeric caller function index.
+/// - [callee_id]: Numeric callee function index.
+/// - [caller_is_cryptosafe]: `true` when the caller is `@cryptosafe`.
+/// - [added_nodes]: Nodes already cloned into this caller in the current round.
+/// - [callee_cost]: Total ZIR node count of the callee.
+/// - [in_match]: `true` when call-site input count equals callee param count.
+/// - [out_match]: `true` when call-site output count equals callee result count.
+///
+/// ## Returns
+/// `true` iff the call site is admitted for inlining in the current round.
+inline_site_admitted(
+  caller_id: int,
+  callee_id: int,
+  caller_is_cryptosafe: bool,
+  added_nodes: int,
+  callee_cost: int,
+  in_match: bool,
+  out_match: bool,
+) -> bool = !caller_is_cryptosafe
+  && caller_id != callee_id
+  && in_match
+  && out_match
+  && callee_cost >= 1
+  && callee_cost <= MAX_LEAF_INLINE_NODES
+  && added_nodes + callee_cost <= MAX_INLINED_NODES_PER_FUNC;
+
+/// Self-test covering Wave O17 `inline_leaf` eligibility, op filter, and budget rules.
+///
+/// ## Returns
+/// `true` iff every Wave O17 `inline_leaf` invariant holds.
+test_inline_leaf() -> bool {
+  rep = inline_leaf_report_empty();
+  ok_prim = is_inlineable_prim(#arrayGet)
+    && is_inlineable_prim(#add)
+    && !is_inlineable_prim(#rtCompile)
+    && !is_inlineable_prim(#parFold)
+    && !is_inlineable_prim(#dbspApply);
+  ok_elig = leaf_callee_eligible(4, true, false, false)
+    && leaf_callee_eligible(MAX_LEAF_INLINE_NODES, true, false, false)
+    && !leaf_callee_eligible(MAX_LEAF_INLINE_NODES + 1, true, false, false)
+    && !leaf_callee_eligible(4, false, false, false)
+    && !leaf_callee_eligible(4, true, true, false)
+    && !leaf_callee_eligible(4, true, false, true);
+  ok_site = inline_site_admitted(1, 0, false, 0, 4, true, true)
+    && !inline_site_admitted(0, 0, false, 0, 4, true, true)
+    && !inline_site_admitted(1, 0, true, 0, 4, true, true)
+    && !inline_site_admitted(1, 0, false, 510, 4, true, true)
+    && !inline_site_admitted(1, 0, false, 0, 4, false, true)
+    && !inline_site_admitted(1, 0, false, 0, 4, true, false);
+  rep.calls_inlined == 0
+    && rep.callers_updated == 0
+    && MAX_INLINE_ROUNDS == 2
+    && ok_prim
+    && ok_elig
+    && ok_site
+}
