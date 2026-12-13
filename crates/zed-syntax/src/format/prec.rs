@@ -47,10 +47,27 @@ pub fn infix_operand_needs_parens(arena: &AstArena, id: ExprId, is_lhs: bool) ->
 }
 
 /// True if `id` begins with `{ ... }` at expression-start (iterative `O(depth)`).
-pub(super) fn starts_with_block_of(arena: &AstArena, mut id: ExprId) -> bool {
+pub(super) fn starts_with_block_of(arena: &AstArena, id: ExprId) -> bool {
+    starts_with_brace_of(arena, id, true)
+}
+
+/// True if `arm` in `if cond then <then> else <else>` needs explicit parens
+/// to avoid `E_MIXED_IF_BRANCH_FORM` or `else`-stealing on reparse.
+pub(super) fn then_else_arm_needs_parens_of(
+    arena: &AstArena,
+    arm: ExprId,
+    has_following_else: bool,
+) -> bool {
+    expr_prec_of(arena, arm) >= PREC_OR
+        && (starts_with_brace_of(arena, arm, false)
+            || (has_following_else && ends_with_open_if_of(arena, arm)))
+}
+
+fn starts_with_brace_of(arena: &AstArena, mut id: ExprId, include_literals: bool) -> bool {
     loop {
         match arena.expr(id) {
-            Some(Expr::Block { .. } | Expr::Record(_) | Expr::Display(_)) => return true,
+            Some(Expr::Block { .. }) => return true,
+            Some(Expr::Record(_) | Expr::Display(_)) => return include_literals,
             Some(
                 Expr::Binary { lhs, .. }
                 | Expr::InfixCall { lhs, .. }

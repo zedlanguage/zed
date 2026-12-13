@@ -45,7 +45,22 @@ import syntax.format.gen.{fmt_push_index_keys, fmt_push_indexed_def};
 
 import syntax.format.options.{decl_prints_local};
 
+import syntax.format.prec.{then_else_arm_needs_parens_of};
+
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
+
+/// Formats one `then`/`else` arm of a `thenElse` `if`, wrapping in `(...)` when reparse safety requires it.
+///
+/// Mirrors `Fmt::push_then_else_arm`.
+local fmt_push_then_else_arm(
+  f: Fmt,
+  arm: ExprId,
+  has_following_else: bool,
+  ind: int,
+) -> Fmt = if then_else_arm_needs_parens_of(f.arena, arm, has_following_else) {
+  f1 = fmt_push_expr(fmt_push_str(f, "("), arm, prec_lambda(), ind, false);
+  fmt_push_str(f1, ")")
+} else { fmt_push_expr(f, arm, prec_or(), ind, false) };
 
 /// Formats an `if` expression according to its recorded [syntax.ast.dot_assign.IfStyle].
 ///
@@ -58,12 +73,10 @@ fmt_expand_if_with_style(
   else_branch: ExprId | #none,
   ind: int,
 ) -> Fmt = if arena_if_style(f.arena, id) == #thenElse {
+  has_else = match else_branch { #none -> false, _ -> true };
   f1 = fmt_push_expr(fmt_push_str(f, "if "), cond, prec_else(), ind, true);
-  f2 = fmt_push_expr(fmt_push_str(f1, " then "), then_branch, prec_or(), ind, false);
-  match else_branch {
-    #none -> f2,
-    eb -> fmt_push_expr(fmt_push_str(f2, " else "), eb, prec_or(), ind, false),
-  }
+  f2 = fmt_push_then_else_arm(fmt_push_str(f1, " then "), then_branch, has_else, ind);
+  match else_branch { #none -> f2, eb -> fmt_push_then_else_arm(fmt_push_str(f2, " else "), eb, false, ind) }
 } else {
   f1 = fmt_push_expr(fmt_push_str(f, "if "), cond, prec_else(), ind, true);
   f2 = fmt_push_expr(fmt_push_str(f1, " "), then_branch, prec_lambda(), ind, false);

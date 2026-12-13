@@ -47,7 +47,21 @@ import syntax.format.canon_items.{canon_push_index_keys, canon_push_indexed_def}
 
 import syntax.format.options.{decl_prints_local};
 
+import syntax.format.prec.{then_else_arm_needs_parens_of};
+
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
+
+/// Formats one `then`/`else` arm of a `thenElse` `if`, wrapping in `(...)` when reparse safety requires it.
+///
+/// Mirrors `CanonFmt::push_then_else_arm`.
+local canon_push_then_else_arm(
+  c: CanonFmt,
+  arm: ExprId,
+  has_following_else: bool,
+) -> CanonFmt = if then_else_arm_needs_parens_of(c.arena, arm, has_following_else) {
+  c1 = canon_push_expr(canon_push_text(c, "("), arm, prec_lambda(), false);
+  canon_push_text(c1, ")")
+} else { canon_push_expr(c, arm, prec_or(), false) };
 
 /// Formats an `if` expression according to its recorded [syntax.ast.dot_assign.IfStyle], draining comments
 /// between `then_branch` and `else`.
@@ -60,13 +74,14 @@ canon_expand_if_with_style(
   then_branch: ExprId,
   else_branch: ExprId | #none,
 ) -> CanonFmt = if arena_if_style(c.arena, id) == #thenElse {
+  has_else = match else_branch { #none -> false, _ -> true };
   c1 = canon_push_expr(canon_push_text(c, "if "), cond, prec_else(), true);
-  c2 = canon_push_expr(canon_push_text(c1, " then "), then_branch, prec_or(), false);
+  c2 = canon_push_then_else_arm(canon_push_text(c1, " then "), then_branch, has_else);
   match else_branch {
     #none -> c2,
     eb -> {
       c3 = canon_push_drain_if_else(c2, canon_expr_end(c2, then_branch), canon_expr_start(c2, eb));
-      canon_push_expr(canon_push_text(c3, "else "), eb, prec_or(), false)
+      canon_push_then_else_arm(canon_push_text(c3, "else "), eb, false)
     },
   }
 } else {

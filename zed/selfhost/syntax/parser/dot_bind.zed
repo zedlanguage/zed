@@ -172,9 +172,10 @@ try_recover_missing_semi_dot_bind(p: Parser, h: ParseHooks, expr: ExprId) -> (Pa
 /// ## Returns
 /// The parser after the value and the optional `;`.
 recover_missing_semi_dot_bind(p: Parser, h: ParseHooks, recv_span: Span) -> Parser {
+  eq_pos = p.pos;
   (p1, eq_tok) = bump(p);
   eq_span = eq_tok.span;
-  off = missing_semi_dot_offset(p1, recv_span.end.raw);
+  off = missing_semi_dot_offset(p1, eq_pos, recv_span.end.raw);
   dot_pos = byte_pos_new(if off > u32_max() then u32_max() else off);
   dot_start = span_new(eq_span.file, dot_pos, dot_pos);
   p2 = push_error(
@@ -187,31 +188,42 @@ recover_missing_semi_dot_bind(p: Parser, h: ParseHooks, recv_span: Span) -> Pars
   match semi { #none -> if at(p4, #rBrace) || at_eof(p4) then p4 else sync_to_stmt(p4), _s -> p4 }
 }
 
-/// Returns the byte offset of the first `.` at or after [end] in the source.
+/// Returns the byte offset of the last `.` token before [eq_pos] at or after [end].
 ///
-/// Mirrors `self.source.get(end..).and_then(|s| s.find('.')).map_or(end, |off| end + off)`. `str::get` fails
-/// past the end of the source and inside a multi-byte character (at a continuation byte `0x80..=0xBF`); then,
-/// and when no `.` follows, the result is [end].
+/// Mirrors `self.tokens[..eq_pos].iter().rev().find(...)` so comments containing `.` are ignored.
 ///
 /// ## Params
-/// - [p]: Parser state (its source bytes are read).
-/// - [end]: Byte offset where the search starts.
+/// - [p]: Parser state (its token stream is scanned).
+/// - [eq_pos]: Token index of `=`.
+/// - [end]: Byte offset of the receiver end.
 ///
 /// ## Returns
-/// The offset of the `.`, or [end].
-missing_semi_dot_offset(p: Parser, end: int) -> int {
-  bs = p.bytes;
-  n = bs.len;
-  first = bs[end] else #outOfBounds -> -1;
-  if end > n || first >= 0x80 && first <= 0xBF { end } else {
-    // Byte 46 is `.`; scan to it or to the end of the source.
-    found = loop {
-      initial .k: int = end;
-      while k < n && (bs[k] else #outOfBounds -> 46) != 46;
-      k' = k + 1;
-    }.k;
-    if found < n then found else end
-  }
+/// The start offset of the `.` token, or [end].
+missing_semi_dot_offset(p: Parser, eq_pos: int, end: int) -> int {
+  toks = p.tokens;
+  st = loop {
+    initial k: int = eq_pos - 1;
+    initial .found: int = end;
+    initial done: bool = false;
+    while k >= 0 && !done;
+    match toks[k] else #outOfBounds -> #none {
+      #none -> {
+        done' = true;
+      },
+      tok -> match tok.kind {
+        #dot -> if tok.span.start.raw >= end {
+          found' = tok.span.start.raw;
+          done' = true;
+        } else {
+          k' = k - 1;
+        },
+        _ -> {
+          k' = k - 1;
+        },
+      },
+    };
+  };
+  st.found
 }
 
 /// Parses a dot-aware binding, destructuring, or `AckPush` block statement, if one starts here.

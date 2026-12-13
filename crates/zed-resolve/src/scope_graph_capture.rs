@@ -219,7 +219,9 @@ impl<'a> ScopeGraphView<'a> {
             if r.ref_tin > def_tout {
                 break;
             }
-            if r.target_tin >= def_tin || (sequential_local && r.ref_byte < min_byte) {
+            if (def_tin..=def_tout).contains(&r.target_tin)
+                || (sequential_local && r.ref_byte < min_byte)
+            {
                 continue;
             }
             return Some(RenameCaptureConflict {
@@ -441,3 +443,7 @@ mod tests {
         assert!(!CaptureConflictKind::CapturesOuterRef.as_str().is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "scope_graph_capture_audit_tests.rs"]
+mod audit_tests;

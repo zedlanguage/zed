@@ -69,6 +69,18 @@ struct CrateManifest {
     lib: Option<LibSection>,
     #[serde(default)]
     dependencies: BTreeMap<String, toml::Value>,
+    #[serde(rename = "build-dependencies", default)]
+    build_dependencies: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    target: BTreeMap<String, TargetDepsSection>,
+}
+
+#[derive(Deserialize, Default)]
+struct TargetDepsSection {
+    #[serde(default)]
+    dependencies: BTreeMap<String, toml::Value>,
+    #[serde(rename = "build-dependencies", default)]
+    build_dependencies: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -140,6 +152,28 @@ fn load_workspace_manifests(root: &Path) -> Result<WorkspaceManifests> {
     Ok((internal_crates, manifests, member_dirs))
 }
 
+fn collect_dep_table(table: &BTreeMap<String, toml::Value>, out: &mut BTreeSet<String>) {
+    for (key, val) in table {
+        let pkg_name = val
+            .as_table()
+            .and_then(|t| t.get("package"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(key.as_str());
+        out.insert(pkg_name.to_owned());
+    }
+}
+
+fn collect_manifest_dep_packages(manifest: &CrateManifest) -> BTreeSet<String> {
+    let mut deps = BTreeSet::new();
+    collect_dep_table(&manifest.dependencies, &mut deps);
+    collect_dep_table(&manifest.build_dependencies, &mut deps);
+    for target in manifest.target.values() {
+        collect_dep_table(&target.dependencies, &mut deps);
+        collect_dep_table(&target.build_dependencies, &mut deps);
+    }
+    deps
+}
+
 fn build_validated_crate_edges(
     internal_crates: &BTreeSet<String>,
     manifests: &BTreeMap<String, CrateManifest>,
@@ -149,11 +183,11 @@ fn build_validated_crate_edges(
         let pkg_layer = crate_layer(pkg)
             .with_context(|| format!("workspace crate `{pkg}` has no assigned DAG layer"))?;
         let mut deps = Vec::new();
-        for dep in manifest.dependencies.keys() {
-            if !internal_crates.contains(dep) {
+        for dep in collect_manifest_dep_packages(manifest) {
+            if !internal_crates.contains(&dep) {
                 continue;
             }
-            let dep_layer = crate_layer(dep)
+            let dep_layer = crate_layer(&dep)
                 .with_context(|| format!("dependency `{dep}` has no assigned DAG layer"))?;
             if dep_layer > pkg_layer {
                 bail!(
@@ -166,7 +200,7 @@ fn build_validated_crate_edges(
             if pkg == "zed-verify" && (dep == "zed-opt" || dep == "zed-check") {
                 bail!("verifier isolation violation: `zed-verify` must not depend on `{dep}`");
             }
-            deps.push(dep.clone());
+            deps.push(dep);
         }
         edges.insert(pkg.clone(), deps);
     }
@@ -351,4 +385,58 @@ fn main() -> Result<()> {
 fn run_cli_dispatches_parsed_subcommand() {
     let parsed = Cli::try_parse_from(["xtask", "check-dag"]).unwrap();
     assert!(run_cli(&workspace_root(), parsed).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn check_dag_catches_renamed_build_and_target_workspace_deps() {
+    let mut internal = BTreeSet::new();
+    internal.insert("zed-span".to_owned());
+    internal.insert("zed-opt".to_owned());
+
+    let renamed: CrateManifest = toml::from_str(
+        r#"
+[package]
+name = "zed-span"
+[dependencies]
+opt_alias = { package = "zed-opt", path = "../zed-opt" }
+"#,
+    )
+    .unwrap();
+    let mut manifests = BTreeMap::new();
+    manifests.insert("zed-span".to_owned(), renamed);
+    assert!(
+        build_validated_crate_edges(&internal, &manifests).is_err(),
+        "renamed workspace dependency must trigger layer violation"
+    );
+
+    let build_dep: CrateManifest = toml::from_str(
+        r#"
+[package]
+name = "zed-span"
+[build-dependencies]
+zed-opt = { path = "../zed-opt" }
+"#,
+    )
+    .unwrap();
+    manifests.insert("zed-span".to_owned(), build_dep);
+    assert!(
+        build_validated_crate_edges(&internal, &manifests).is_err(),
+        "build-dependency on higher layer must trigger layer violation"
+    );
+
+    let target_dep: CrateManifest = toml::from_str(
+        r#"
+[package]
+name = "zed-span"
+[target.'cfg(unix)'.dependencies]
+zed-opt = { path = "../zed-opt" }
+"#,
+    )
+    .unwrap();
+    manifests.insert("zed-span".to_owned(), target_dep);
+    assert!(
+        build_validated_crate_edges(&internal, &manifests).is_err(),
+        "target-specific dependency on higher layer must trigger layer violation"
+    );
 }

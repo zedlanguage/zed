@@ -20,6 +20,7 @@ use super::canon::{
 };
 use super::decl_prints_local;
 use super::dot_assign::FormatOptions;
+use super::prec::then_else_arm_needs_parens_of;
 use super::trivia::{SourceTrivia, comment_anchors, comment_anchors_excluding};
 use super::{PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_BOUNDS};
 
@@ -124,7 +125,7 @@ impl CanonFmt<'_> {
             self.push_static("if ");
             self.push_expr(cond, PREC_ELSE, true);
             self.push_static(" then ");
-            self.push_expr(then_branch, PREC_OR, false);
+            self.push_then_else_arm(then_branch, else_branch.is_some());
             if let Some(eb) = else_branch {
                 let then_end = self.expr_end(then_branch);
                 let else_start = self.expr_start(eb);
@@ -133,7 +134,7 @@ impl CanonFmt<'_> {
                     else_start,
                 });
                 self.push_static("else ");
-                self.push_expr(eb, PREC_OR, false);
+                self.push_then_else_arm(eb, false);
             }
             return;
         }
@@ -150,6 +151,16 @@ impl CanonFmt<'_> {
             });
             self.push_static("else ");
             self.push_expr(eb, PREC_LAMBDA, false);
+        }
+    }
+
+    fn push_then_else_arm(&mut self, arm: ExprId, has_following_else: bool) {
+        if then_else_arm_needs_parens_of(self.arena, arm, has_following_else) {
+            self.push_char('(');
+            self.push_expr(arm, PREC_LAMBDA, false);
+            self.push_char(')');
+        } else {
+            self.push_expr(arm, PREC_OR, false);
         }
     }
 

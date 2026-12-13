@@ -12,6 +12,7 @@ use crate::ast::{
 
 use super::decl_prints_local;
 use super::doc::CANON_LINE_WIDTH;
+use super::prec::then_else_arm_needs_parens_of;
 use super::{Fmt, PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_BOUNDS};
 
 /// Configuration options for canonical formatting.
@@ -133,10 +134,10 @@ impl Fmt<'_> {
             self.push_str("if ");
             self.push_expr(cond, PREC_ELSE, ind, true);
             self.push_str(" then ");
-            self.push_expr(then_branch, PREC_OR, ind, false);
+            self.push_then_else_arm(then_branch, else_branch.is_some(), ind);
             if let Some(eb) = else_branch {
                 self.push_str(" else ");
-                self.push_expr(eb, PREC_OR, ind, false);
+                self.push_then_else_arm(eb, false, ind);
             }
             return;
         }
@@ -147,6 +148,16 @@ impl Fmt<'_> {
         if let Some(eb) = else_branch {
             self.push_str(" else ");
             self.push_expr(eb, PREC_LAMBDA, ind, false);
+        }
+    }
+
+    fn push_then_else_arm(&mut self, arm: ExprId, has_following_else: bool, ind: usize) {
+        if then_else_arm_needs_parens_of(self.arena, arm, has_following_else) {
+            self.push_char('(');
+            self.push_expr(arm, PREC_LAMBDA, ind, false);
+            self.push_char(')');
+        } else {
+            self.push_expr(arm, PREC_OR, ind, false);
         }
     }
 

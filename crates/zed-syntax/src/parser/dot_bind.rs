@@ -99,15 +99,13 @@ impl Parser<'_> {
         let Some(recv_span) = self.arena.expr_span(*receiver) else {
             return false;
         };
+        let eq_pos = self.pos;
         let eq_span = self.bump().span;
-        let dot_offset = self
-            .source
-            .get(recv_span.end.as_usize()..)
-            .and_then(|s| s.find('.'))
-            .map_or(recv_span.end.as_usize(), |off| {
-                recv_span.end.as_usize() + off
-            });
-        let dot_pos = zed_span::BytePos(u32::try_from(dot_offset).unwrap_or(u32::MAX));
+        let dot_pos = self.tokens[..eq_pos]
+            .iter()
+            .rev()
+            .find(|t| t.kind == TokenKind::Dot && t.span.start >= recv_span.end)
+            .map_or(recv_span.end, |t| t.span.start);
         let dot_start = Span::new(eq_span.file, dot_pos, dot_pos);
         self.push_error(SyntaxError::MissingSemiBeforeDotBind {
             dot_start,

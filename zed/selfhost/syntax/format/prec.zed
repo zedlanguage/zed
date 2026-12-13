@@ -85,7 +85,30 @@ infix_operand_needs_parens(arena: AstArena, id: ExprId, is_lhs: bool) -> bool = 
 ///
 /// ## Returns
 /// `true` iff formatting [id] without outer parens starts with `{`.
-starts_with_block_of(arena: AstArena, id: ExprId) -> bool {
+starts_with_block_of(arena: AstArena, id: ExprId) -> bool = starts_with_brace_of(arena, id, true);
+
+/// Returns `true` if [arm] in `if cond then <then> else <else>` needs explicit parentheses to avoid
+/// `E_MIXED_IF_BRANCH_FORM` or `else`-stealing on reparse.
+///
+/// Mirrors `then_else_arm_needs_parens_of`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [arm]: Branch expression handle.
+/// - [has_following_else]: `true` for the `then` arm when an `else` arm follows.
+///
+/// ## Returns
+/// `true` iff [arm] must be wrapped in `(...)`.
+then_else_arm_needs_parens_of(arena: AstArena, arm: ExprId, has_following_else: bool) -> bool = expr_prec_of(
+  arena,
+  arm,
+)
+  >= prec_or()
+  && (starts_with_brace_of(arena, arm, false) || has_following_else && ends_with_open_if_of(arena, arm));
+
+/// Returns `true` if formatting [id] without outer parens starts with `{` (including literals iff
+/// [include_literals]).
+local starts_with_brace_of(arena: AstArena, id: ExprId, include_literals: bool) -> bool {
   loop {
     initial cur = id;
     initial .res = false;
@@ -97,11 +120,11 @@ starts_with_block_of(arena: AstArena, id: ExprId) -> bool {
         done' = true;
       },
       #record(_) -> {
-        res' = true;
+        res' = include_literals;
         done' = true;
       },
       #display(_) -> {
-        res' = true;
+        res' = include_literals;
         done' = true;
       },
       #binary(b) -> {

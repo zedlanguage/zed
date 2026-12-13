@@ -45,7 +45,13 @@ fn check_redundant_edges<'a>(
     ancestors: &BTreeMap<&'a str, BTreeSet<&'a str>>,
 ) -> Result<BTreeSet<&'a str>> {
     let mut set = BTreeSet::new();
+    let mut seen_direct = BTreeSet::new();
     for need in needs {
+        if !seen_direct.insert(need.as_str()) {
+            bail!(
+                "redundant edge in {context_label}: `{node_id}` lists duplicate prerequisite `{need}`"
+            );
+        }
         set.insert(need.as_str());
         if let Some(sub) = ancestors.get(need.as_str()) {
             set.extend(sub.iter().copied());
@@ -266,4 +272,16 @@ fn validate_single_sub_dag(parent: &PlanRow, group: &[&SubPlanRow]) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn check_redundant_edges_rejects_duplicate_direct_needs() {
+    let ancestors: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let needs = vec!["A".to_owned(), "A".to_owned()];
+    let res = check_redundant_edges("docs/plan_dag.md", "B", &needs, &ancestors);
+    assert!(
+        res.is_err(),
+        "duplicate direct prerequisite `A, A` must be rejected as redundant"
+    );
 }
