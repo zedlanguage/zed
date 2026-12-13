@@ -1,0 +1,243 @@
+//! Architecture platform intrinsics tier selection (`x86_64` / `aarch64` / `wasm32`) and GPU
+//! software-emulated numeric formats (`fp8` E4M3FN/E5M2, `fp4` E2M1, `bf16` RNE, sub-byte signed/unsigned
+//! ints `i1..i7`, `u1..u7`) with fail-closed `@cryptosafe` & NaN/Inf invariants (`PortCaps = []`).
+
+/// Architecture family: x86-64.
+ARCH_X64 = 0;
+
+/// Architecture family: AArch64.
+ARCH_ARM64 = 1;
+
+/// Architecture family: WebAssembly 32-bit.
+ARCH_WASM32 = 2;
+
+/// CPU feature bitmask: x86-64 SSSE3 (`PSHUFB`).
+FEAT_SSSE3 = 1;
+
+/// CPU feature bitmask: x86-64 SSE4.1.
+FEAT_SSE41 = 2;
+
+/// CPU feature bitmask: x86-64 AVX2 / ARM64 NEON / Wasm SIMD128.
+FEAT_VEC128 = 4;
+
+/// CPU feature bitmask: x86-64 AVX-512 / ARM64 SVE.
+FEAT_VEC256 = 8;
+
+/// Hardware capability descriptor for platform intrinsic dispatch.
+struct CpuCaps { arch: int, feats: int, is_cryptosafe: bool }
+
+/// Selected vector lowering tier returned by [select_simd_tier].
+struct SimdTier { lanes: int, allow_pshufb: bool, allow_approx: bool }
+
+/// Selects the legal SIMD lowering tier for [caps], enforcing `@cryptosafe` scalar downgrade and verifying
+/// that `PSHUFB` requires `FEAT_SSSE3` rather than `FEAT_SSE41` as a proxy.
+select_simd_tier(caps: CpuCaps) -> SimdTier {
+  has_ssse3 = caps.feats mod 2 == 1;
+  has_v128 = caps.feats div FEAT_VEC128 mod 2 == 1;
+  has_v256 = caps.feats div FEAT_VEC256 mod 2 == 1;
+  if caps.is_cryptosafe { SimdTier(lanes: 1, allow_pshufb: false, allow_approx: false) } else if caps.arch
+    == ARCH_X64 {
+    lanes = if has_v256 then 8 else if has_v128 then 4 else 1;
+    SimdTier(lanes:, allow_pshufb: has_ssse3, allow_approx: true)
+  } else if caps.arch == ARCH_ARM64 {
+    lanes = if has_v256 then 4 else if has_v128 then 2 else 1;
+    SimdTier(lanes:, allow_pshufb: false, allow_approx: true)
+  } else if caps.arch == ARCH_WASM32 {
+    lanes = if has_v128 then 2 else 1;
+    SimdTier(lanes:, allow_pshufb: false, allow_approx: false)
+  } else { SimdTier(lanes: 1, allow_pshufb: false, allow_approx: false) }
+} test {
+  CpuCaps(arch: ARCH_X64, feats: FEAT_SSE41, is_cryptosafe: false) -> SimdTier(
+    lanes: 1,
+    allow_pshufb: false,
+    allow_approx: true,
+  ),
+  CpuCaps(arch: ARCH_X64, feats: FEAT_SSSE3 + FEAT_VEC256, is_cryptosafe: false) -> SimdTier(
+    lanes: 8,
+    allow_pshufb: true,
+    allow_approx: true,
+  ),
+  CpuCaps(arch: ARCH_X64, feats: FEAT_SSSE3 + FEAT_VEC256, is_cryptosafe: true) -> SimdTier(
+    lanes: 1,
+    allow_pshufb: false,
+    allow_approx: false,
+  ),
+  CpuCaps(arch: ARCH_ARM64, feats: FEAT_VEC128, is_cryptosafe: false) -> SimdTier(
+    lanes: 2,
+    allow_pshufb: false,
+    allow_approx: true,
+  ),
+  CpuCaps(arch: ARCH_WASM32, feats: FEAT_VEC128, is_cryptosafe: false) -> SimdTier(
+    lanes: 2,
+    allow_pshufb: false,
+    allow_approx: false,
+  ),
+}
+
+/// Computes `2^n` for `0 <= n <= 30`.
+pow2(n: int) -> int {
+  loop i {
+    initial .acc = 1;
+    while i < n;
+    acc' = acc * 2;
+  }.acc
+}
+
+/// Wraps [x] into unsigned `bits`-bit range `[0, 2^bits - 1]` for `1 <= bits <= 7`.
+u_subbyte_wrap(x: int, bits: int) -> int | #badWidth {
+  if bits < 1 || bits > 7 { #badWidth } else {
+    m = pow2(bits);
+    r = x mod m else #divByZero -> 0;
+    if r < 0 then r + m else r
+  }
+}
+
+/// Saturates [x] into unsigned `bits`-bit range `[0, 2^bits - 1]` for `1 <= bits <= 7`.
+u_subbyte_sat(x: int, bits: int) -> int | #badWidth {
+  if bits < 1 || bits > 7 { #badWidth } else {
+    hi = pow2(bits) - 1;
+    if x < 0 then 0 else if x > hi then hi else x
+  }
+}
+
+/// Sign-extends raw `bits`-bit pattern [raw] into signed `[-2^(bits-1), 2^(bits-1)-1]`.
+i_subbyte_sext(raw: int, bits: int) -> int | #badWidth {
+  if bits < 1 || bits > 7 { #badWidth } else {
+    m = pow2(bits);
+    half = pow2(bits - 1);
+    u = u_subbyte_wrap(raw, bits) else #badWidth -> 0;
+    if u >= half then u - m else u
+  }
+}
+
+/// Saturates [x] into signed `bits`-bit range `[-2^(bits-1), 2^(bits-1)-1]`.
+i_subbyte_sat(x: int, bits: int) -> int | #badWidth {
+  if bits < 1 || bits > 7 { #badWidth } else {
+    half = pow2(bits - 1);
+    lo = 0 - half;
+    hi = half - 1;
+    if x < lo then lo else if x > hi then hi else x
+  }
+} test { (100, 4) -> 7, (-100, 4) -> -8, (0, 0) -> #badWidth, (0, 8) -> #badWidth }
+
+/// Decodes IEEE-like `fp4` E2M1 nibble (`0..=15`) scaled by `2` so all values are exact integers
+/// (`0, 1, 2, 3, 4, 6, 8, 12` representing `0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0` with sign).
+fp4_e2m1_decode_x2(nib: int) -> int | #badCode {
+  if nib < 0 || nib > 15 { #badCode } else {
+    sign = if nib >= 8 then -1 else 1;
+    mag = nib mod 8;
+    exp = mag div 2;
+    man = mag mod 2;
+    val2 = if exp == 0 then man else (2 + man) * pow2(exp - 1);
+    sign * val2
+  }
+} test { 0 -> 0, 1 -> 1, 7 -> 12, 15 -> -12, 16 -> #badCode }
+
+/// Classifies an 8-bit `fp8` E4M3FN byte (`0..=255`): `0=zero, 1=subnormal, 2=normal, 3=nan`. E4M3FN has no
+/// infinity; only `0x7F` and `0xFF` are NaN.
+fp8_e4m3fn_class(byte: int) -> int | #badCode {
+  if byte < 0 || byte > 255 { #badCode } else {
+    mag = byte mod 128;
+    exp = mag div 8;
+    man = mag mod 8;
+    if exp == 15 && man == 7 then 3 else if exp == 0 && man == 0 then 0 else if exp == 0 then 1 else 2
+  }
+}
+
+/// Classifies an 8-bit `fp8` E5M2 byte (`0..=255`): `0=zero, 1=subnormal, 2=normal, 3=nan, 4=inf`.
+fp8_e5m2_class(byte: int) -> int | #badCode {
+  if byte < 0 || byte > 255 { #badCode } else {
+    mag = byte mod 128;
+    exp = mag div 4;
+    man = mag mod 4;
+    if exp == 31 && man == 0 then 4 else if exp == 31 then 3 else if exp == 0 && man == 0 then 0 else if exp
+      == 0 then 1 else 2
+  }
+}
+
+/// Rounds a non-negative 32-bit IEEE-754 bit pattern [u32_bits] to 16-bit `bf16` using round-to-nearest-even
+/// (RNE) with canonical quiet NaN (`0x7FC0`) on NaN inputs.
+f32_bits_to_bf16_rne(u32_bits: int) -> int {
+  sign = u32_bits div 2147483648 mod 2;
+  exp = u32_bits div 8388608 mod 256;
+  frac = u32_bits mod 8388608;
+  if exp == 255 && frac != 0 { 32704 } else if exp == 255 { sign * 32768 + 32640 } else {
+    hi16 = u32_bits div 65536;
+    low16 = u32_bits mod 65536;
+    lsb = hi16 mod 2;
+    round_up = low16 > 32768 || low16 == 32768 && lsb == 1;
+    hi16 + (if round_up then 1 else 0)
+  }
+}
+
+/// Verifies CPU feature-tier dispatch, SSSE3 vs SSE4.1 `PSHUFB` gating, and `@cryptosafe` downgrade.
+test_arch_simd_tier_and_cryptosafe_gating() -> bool {
+  t_sse41 = select_simd_tier(CpuCaps(arch: ARCH_X64, feats: FEAT_SSE41 + FEAT_VEC128, is_cryptosafe: false));
+  t_ssse3 = select_simd_tier(CpuCaps(arch: ARCH_X64, feats: FEAT_SSSE3 + FEAT_VEC256, is_cryptosafe: false));
+  t_crypto = select_simd_tier(CpuCaps(arch: ARCH_X64, feats: FEAT_SSSE3 + FEAT_VEC256, is_cryptosafe: true));
+  t_arm = select_simd_tier(CpuCaps(arch: ARCH_ARM64, feats: FEAT_VEC256, is_cryptosafe: false));
+  t_wasm = select_simd_tier(CpuCaps(arch: ARCH_WASM32, feats: FEAT_VEC128, is_cryptosafe: false));
+  !t_sse41.allow_pshufb
+    && t_sse41.lanes == 4
+    && t_ssse3.allow_pshufb
+    && t_ssse3.lanes == 8
+    && t_crypto.lanes == 1
+    && !t_crypto.allow_pshufb
+    && !t_crypto.allow_approx
+    && t_arm.lanes == 4
+    && t_wasm.lanes == 2
+    && !t_wasm.allow_approx
+}
+
+/// Verifies sub-byte `i1..i7` and `u1..u7` wrap, sign-extension, saturation, and invalid-width reject.
+test_subbyte_int_wrap_sext_and_sat() -> bool {
+  loop w {
+    initial .ok = true;
+    while w < 7 && ok;
+    bits = w + 1;
+    half = pow2(bits - 1);
+    max_u = pow2(bits) - 1;
+    s_min = i_subbyte_sext(half, bits) else #badWidth -> 0;
+    s_max = i_subbyte_sext(half - 1, bits) else #badWidth -> 0;
+    u_wrap = u_subbyte_wrap(-1, bits) else #badWidth -> -1;
+    u_sat_lo = u_subbyte_sat(-5, bits) else #badWidth -> -1;
+    u_sat_hi = u_subbyte_sat(999, bits) else #badWidth -> -1;
+    ok' = s_min == 0 - half && s_max == half - 1 && u_wrap == max_u && u_sat_lo == 0 && u_sat_hi == max_u;
+  }.ok
+}
+
+/// Verifies `fp4` E2M1 full 16-entry symmetry and `fp8` E4M3FN vs E5M2 NaN/Inf class boundaries.
+test_gpu_fp4_fp8_classification_and_symmetry() -> bool {
+  sym_ok = loop n {
+    initial .ok = true;
+    while n < 8 && ok;
+    pos = fp4_e2m1_decode_x2(n) else #badCode -> -999;
+    neg = fp4_e2m1_decode_x2(n + 8) else #badCode -> -999;
+    ok' = pos + neg == 0;
+  }.ok;
+  e4_max = fp8_e4m3fn_class(126) else #badCode -> -1;
+  e4_nan = fp8_e4m3fn_class(127) else #badCode -> -1;
+  e4_sub = fp8_e4m3fn_class(1) else #badCode -> -1;
+  e5_inf = fp8_e5m2_class(124) else #badCode -> -1;
+  e5_nan = fp8_e5m2_class(125) else #badCode -> -1;
+  e5_ninf = fp8_e5m2_class(252) else #badCode -> -1;
+  sym_ok && e4_max == 2 && e4_nan == 3 && e4_sub == 1 && e5_inf == 4 && e5_nan == 3 && e5_ninf == 4
+}
+
+/// Verifies `f32 -> bf16` round-to-nearest-even (tie-to-even) and canonical NaN (`0x7FC0`).
+test_bf16_rne_tie_to_even_and_nan_canon() -> bool {
+  even_tie = f32_bits_to_bf16_rne(1065385984);
+  odd_tie = f32_bits_to_bf16_rne(1065451520);
+  above_tie = f32_bits_to_bf16_rne(1065385985);
+  snan = f32_bits_to_bf16_rne(2139095041);
+  pinf = f32_bits_to_bf16_rne(2139095040);
+  even_tie == 16256 && odd_tie == 16258 && above_tie == 16257 && snan == 32704 && pinf == 32640
+}
+
+/// Runs all Part 10 module 1 tests and returns the count of passing checks (`4`).
+main() -> int = [
+  test_arch_simd_tier_and_cryptosafe_gating(),
+  test_subbyte_int_wrap_sext_and_sat(),
+  test_gpu_fp4_fp8_classification_and_symmetry(),
+  test_bf16_rne_tie_to_even_and_nan_canon(),
+].where(b -> b).len;

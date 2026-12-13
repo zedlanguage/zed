@@ -1,0 +1,166 @@
+//! Forward-mode dual-number JVP vs reverse-mode VJP parity, non-smooth kink subgradients (`abs`, `relu`),
+//! FPTaylor first-order rounding error enclosure, and bidirectional SI dimensional unit analysis with
+//! mismatch rejection (`PortCaps = []`).
+
+/// Dual number `(val, dot)` for forward-mode automatic differentiation (JVP).
+struct Dual { v: f64, d: f64 }
+
+/// Adds two dual numbers.
+d_add(a: Dual, b: Dual) -> Dual = Dual(v: a.v + b.v, d: a.d + b.d);
+
+/// Multiplies two dual numbers via the product rule.
+d_mul(a: Dual, b: Dual) -> Dual = Dual(v: a.v * b.v, d: a.d * b.v + a.v * b.d);
+
+/// Computes `abs` on a dual number with canonical right-hand subgradient `+1.0` at `v == 0.0`.
+d_abs_right(a: Dual) -> Dual {
+  if a.v > 0.0 then Dual(v: a.v, d: a.d) else if a.v < 0.0 then Dual(v: 0.0 - a.v, d: 0.0 - a.d) else Dual(
+    v: 0.0,
+    d: a.d,
+  )
+}
+
+/// Computes `relu(x) = max(0, x)` with canonical subgradient `0.0` at `v <= 0.0` and `1.0` for `v > 0.0`.
+d_relu(a: Dual) -> Dual {
+  if a.v > 0.0 then Dual(v: a.v, d: a.d) else Dual(v: 0.0, d: 0.0)
+}
+
+/// Evaluates `f(x, y) = x^2 * y + 3*x*y + y^2` in forward-mode JVP along tangent `(dx, dy)`.
+f_jvp(x: f64, y: f64, dx: f64, dy: f64) -> Dual {
+  xd = Dual(v: x, d: dx);
+  yd = Dual(v: y, d: dy);
+  t1 = d_mul(d_mul(xd, xd), yd);
+  t2 = d_mul(Dual(v: 3.0, d: 0.0), d_mul(xd, yd));
+  t3 = d_mul(yd, yd);
+  d_add(d_add(t1, t2), t3)
+}
+
+/// Reverse-mode VJP gradient `(df/dx, df/dy)` of `f(x, y) = x^2 * y + 3*x*y + y^2`.
+struct Grad2 { gx: f64, gy: f64 }
+
+/// Evaluates reverse-mode VJP for `f(x, y) = x^2 * y + 3*x*y + y^2` with output cotangent `1.0`.
+f_vjp(x: f64, y: f64) -> Grad2 {
+  u1 = x * x;
+  du1 = y;
+  gx = 2.0 * x * du1 + 3.0 * y;
+  gy = u1 + 3.0 * x + 2.0 * y;
+  Grad2(gx:, gy:)
+}
+
+/// Returns absolute value of [x].
+abs_f(x: f64) -> f64 = if x < 0.0 then 0.0 - x else x;
+
+/// FPTaylor first-order rounding error enclosure for `a * b + c` under IEEE-754 binary64
+/// (`u_mach = 2^-53 ~= 1.1102230246251565e-16`), returning `upper_bound` on `|fl - exact|`.
+fptaylor_fma_bound(a_max: f64, b_max: f64, c_max: f64) -> f64 {
+  u = 1.1102230246251565e-16;
+  prod_max = a_max * b_max;
+  sum_max = prod_max + c_max;
+  u * (prod_max + sum_max) + 2.0 * u * u * sum_max
+}
+
+/// SI dimensional exponent vector `[m, kg, s, A, K]`.
+struct SiDim { m: int, kg: int, s: int, amp: int, k: int }
+
+/// Multiplies two SI dimensions (adds exponents).
+dim_mul(a: SiDim, b: SiDim) -> SiDim = SiDim(
+  m: a.m + b.m,
+  kg: a.kg + b.kg,
+  s: a.s + b.s,
+  amp: a.amp + b.amp,
+  k: a.k + b.k,
+);
+
+/// Divides two SI dimensions (subtracts exponents).
+dim_div(a: SiDim, b: SiDim) -> SiDim = SiDim(
+  m: a.m - b.m,
+  kg: a.kg - b.kg,
+  s: a.s - b.s,
+  amp: a.amp - b.amp,
+  k: a.k - b.k,
+);
+
+/// Checks dimensional equality for additive compatibility; rejects mismatched units fail-closed.
+dim_add(a: SiDim, b: SiDim) -> SiDim | #unitMismatch {
+  if a.m == b.m && a.kg == b.kg && a.s == b.s && a.amp == b.amp && a.k == b.k then a else #unitMismatch
+} test {
+  (SiDim(m: 1, kg: 0, s: -1, amp: 0, k: 0), SiDim(m: 1, kg: 0, s: -1, amp: 0, k: 0)) -> SiDim(
+    m: 1,
+    kg: 0,
+    s: -1,
+    amp: 0,
+    k: 0,
+  ),
+  (SiDim(m: 1, kg: 0, s: -1, amp: 0, k: 0), SiDim(m: 1, kg: 0, s: -2, amp: 0, k: 0)) -> #unitMismatch,
+}
+
+/// Verifies exact JVP == VJP directional derivative parity across a grid of `(x, y, dx, dy)`.
+test_ad_jvp_vs_vjp_parity() -> bool {
+  xs = [-2.25, -1.5, -0.75, 0.0, 0.75, 1.5, 2.25, 3.0];
+  ys = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0];
+  loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    x = xs[i] else #outOfBounds -> 0.0;
+    y = ys[i] else #outOfBounds -> 0.0;
+    dx = 1.25;
+    dy = -0.5;
+    j = f_jvp(x, y, dx, dy);
+    g = f_vjp(x, y);
+    dot_vjp = g.gx * dx + g.gy * dy;
+    ok' = abs_f(j.d - dot_vjp) < 1.0e-12;
+  }.ok
+}
+
+/// Verifies non-smooth kink subgradients (`abs`, `relu`) on negative, zero, and positive inputs.
+test_ad_kink_subgradients() -> bool {
+  a_pos = d_abs_right(Dual(v: 2.5, d: 1.0));
+  a_neg = d_abs_right(Dual(v: -2.5, d: 1.0));
+  a_kink = d_abs_right(Dual(v: 0.0, d: 1.0));
+  r_neg = d_relu(Dual(v: -1.0, d: 1.0));
+  r_kink = d_relu(Dual(v: 0.0, d: 1.0));
+  r_pos = d_relu(Dual(v: 3.0, d: 1.0));
+  a_pos.v == 2.5
+    && a_pos.d == 1.0
+    && a_neg.v == 2.5
+    && a_neg.d == -1.0
+    && a_kink.v == 0.0
+    && a_kink.d == 1.0
+    && r_neg.d == 0.0
+    && r_kink.d == 0.0
+    && r_pos.d == 1.0
+}
+
+/// Verifies FPTaylor rounding error enclosure bounds actual binary64 error cleanly.
+test_fptaylor_rounding_enclosure() -> bool {
+  a = 1.1;
+  b = 2.3;
+  c = 0.7;
+  fl_val = a * b + c;
+  actual_err = abs_f(fl_val - 3.23);
+  bound = fptaylor_fma_bound(2.0, 3.0, 1.0);
+  actual_err <= bound && bound > 0.0 && bound < 1.0e-14
+}
+
+/// Verifies SI physical unit derivation (`F = m*a`, `P = F*v`, `E = P*t`) and mismatch rejection.
+test_si_unit_derivation_and_mismatch_reject() -> bool {
+  meter = SiDim(m: 1, kg: 0, s: 0, amp: 0, k: 0);
+  sec = SiDim(m: 0, kg: 0, s: 1, amp: 0, k: 0);
+  mass = SiDim(m: 0, kg: 1, s: 0, amp: 0, k: 0);
+  vel = dim_div(meter, sec);
+  acc = dim_div(vel, sec);
+  force = dim_mul(mass, acc);
+  power = dim_mul(force, vel);
+  energy = dim_mul(power, sec);
+  ke = dim_mul(mass, dim_mul(vel, vel));
+  sum_e = dim_add(energy, ke) else #unitMismatch -> SiDim(m: -1, kg: 0, s: 0, amp: 0, k: 0);
+  bad = dim_add(force, energy) else #unitMismatch -> SiDim(m: -99, kg: 0, s: 0, amp: 0, k: 0);
+  sum_e.m == 2 && sum_e.kg == 1 && sum_e.s == -2 && bad.m == -99
+}
+
+/// Runs all Part 10 module 5 tests and returns the count of passing checks (`4`).
+main() -> int = [
+  test_ad_jvp_vs_vjp_parity(),
+  test_ad_kink_subgradients(),
+  test_fptaylor_rounding_enclosure(),
+  test_si_unit_derivation_and_mismatch_reject(),
+].where(b -> b).len;

@@ -1,0 +1,190 @@
+//! Binary LEB128/zigzag/length-prefixed framing with adversarial DoS guards (10th-byte varint overflow, max
+//! nesting depth, zip-bomb expansion ratio cap), POSIX TAR octal/checksum & ZIP path-confinement validation,
+//! and IEEE 802.3 CRC-32 (`"123456789"` == `0xCBF43926`) (`PortCaps = []`).
+
+/// Maximum permitted container nesting depth before DoS rejection.
+MAX_NEST_DEPTH = 64;
+
+/// Maximum permitted decompression expansion ratio (`raw / compressed`) before zip-bomb rejection.
+MAX_ZIP_RATIO = 100;
+
+/// Encodes a signed integer [n] into unsigned zigzag form (`0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3`).
+zigzag_encode(n: int) -> int = if n >= 0 then n * 2 else (0 - n) * 2 - 1;
+
+/// Decodes an unsigned zigzag integer [z] back to signed form.
+zigzag_decode(z: int) -> int = if z mod 2 == 0 then z div 2 else 0 - (z + 1) div 2;
+
+/// Encodes non-negative integer [n] as unsigned LEB128 bytes (`0..=255`).
+leb128_encode(n: int) -> [int] {
+  if n == 0 { [0] } else {
+    loop k {
+      initial .rem = n;
+      initial .out = [];
+      while rem > 0 && k < 10;
+      lo7 = rem mod 128;
+      nxt = rem div 128;
+      b = if nxt > 0 then lo7 + 128 else lo7;
+      out' = out.push(b);
+      rem' = nxt;
+    }.out
+  }
+}
+
+/// Decodes unsigned LEB128 bytes from [buf], rejecting truncation (`#truncated`) and 10th-byte 64-bit
+/// overflow (`#varintOverflow` when byte index 9 has value `> 1`).
+leb128_decode(buf: [int]) -> int | #truncated | #varintOverflow {
+  if buf.len == 0 { #truncated } else {
+    res = loop i {
+      initial .acc = 0;
+      initial .mult = 1;
+      initial .done = false;
+      initial .err = 0;
+      while i < buf.len && !done && err == 0;
+      b = buf[i] else #outOfBounds -> 0;
+      is_bad10 = i == 9 && b > 1;
+      is_too_long = i >= 10;
+      err' = if is_bad10 || is_too_long then 2 else 0;
+      lo7 = b mod 128;
+      acc' = if is_bad10 || is_too_long then acc else acc + lo7 * mult;
+      mult' = if b >= 128 && i < 8 then mult * 128 else mult;
+      done' = b < 128;
+    };
+    if res.err == 2 then #varintOverflow else if !res.done then #truncated else res.acc
+  }
+} test {
+  [0] -> 0,
+  [172, 2] -> 300,
+  [128, 128] -> #truncated,
+  [128, 128, 128, 128, 128, 128, 128, 128, 128, 2] -> #varintOverflow,
+}
+
+/// Validates a decompression envelope against zip-bomb ratio and nesting-depth DoS caps.
+check_archive_dos(comp_bytes: int, raw_bytes: int, nest_depth: int) -> bool {
+  if comp_bytes <= 0 || raw_bytes < 0 || nest_depth < 0 then false else if nest_depth
+    > MAX_NEST_DEPTH then false else raw_bytes <= comp_bytes * MAX_ZIP_RATIO
+}
+
+/// Validates a normalized relative archive entry path encoded as ASCII byte codes: rejects empty paths,
+/// leading `'/'` (`47`), NUL bytes (`0`), backslashes (`92`), and any `".."` (`46, 46`) path-traversal
+/// segment.
+archive_path_safe(bytes: [int]) -> bool {
+  if bytes.len == 0 { false } else if (bytes[0] else #outOfBounds -> 47) == 47 { false } else {
+    loop i {
+      initial .ok = true;
+      initial .seg_len = 0;
+      initial .dots = 0;
+      while i < bytes.len && ok;
+      c = bytes[i] else #outOfBounds -> 0;
+      bad_char = c == 0 || c == 92;
+      is_slash = c == 47;
+      at_end = i + 1 == bytes.len;
+      next_seg = if is_slash then 0 else seg_len + 1;
+      next_dots = if is_slash then 0 else if c == 46 then dots + 1 else 0;
+      parent_escape = is_slash && seg_len == 2 && dots == 2 || at_end && next_seg == 2 && next_dots == 2;
+      ok' = !bad_char && !parent_escape;
+      seg_len' = next_seg;
+      dots' = next_dots;
+    }.ok
+  }
+}
+
+/// Parses an ASCII octal integer field (e.g. POSIX TAR size/checksum) from byte slice [buf].
+parse_tar_octal(buf: [int]) -> int | #badOctal {
+  res = loop i {
+    initial .acc = 0;
+    initial .ok = true;
+    initial .saw = false;
+    while i < buf.len && ok;
+    c = buf[i] else #outOfBounds -> 0;
+    is_pad = c == 0 || c == 32;
+    is_digit = c >= 48 && c <= 55;
+    acc' = if is_digit then acc * 8 + (c - 48) else acc;
+    saw' = saw || is_digit;
+    ok' = is_pad || is_digit;
+  };
+  if !res.ok || !res.saw then #badOctal else res.acc
+}
+
+/// Bitwise XOR of two non-negative 32-bit integers [a] and [b].
+xor32(a: int, b: int) -> int {
+  loop bit {
+    initial .x = a;
+    initial .y = b;
+    initial .acc = 0;
+    initial .p = 1;
+    while bit < 32;
+    xb = x mod 2;
+    yb = y mod 2;
+    acc' = acc + (if xb != yb then p else 0);
+    x' = x div 2;
+    y' = y div 2;
+    p' = p * 2;
+  }.acc
+}
+
+/// Computes IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial) over ASCII byte array [bytes].
+crc32_ieee(bytes: [int]) -> int {
+  init_crc = 4294967295;
+  poly = 3988292384;
+  raw = loop i {
+    initial .crc = init_crc;
+    while i < bytes.len;
+    b = bytes[i] else #outOfBounds -> 0;
+    c0 = xor32(crc, b);
+    crc' = loop k {
+      initial .c = c0;
+      while k < 8;
+      lsb = c mod 2;
+      shifted = c div 2;
+      c' = if lsb == 1 then xor32(shifted, poly) else shifted;
+    }.c;
+  }.crc;
+  xor32(raw, init_crc)
+}
+
+/// Verifies zigzag + LEB128 round-trip and adversarial truncation/10th-byte overflow rejection.
+test_varint_zigzag_and_overflow_guards() -> bool {
+  rt_ok = loop i {
+    initial .ok = true;
+    while i < 12 && ok;
+    v = (i - 6) * 137;
+    z = zigzag_encode(v);
+    enc = leb128_encode(z);
+    dec = leb128_decode(enc) else #truncated -> -1 else #varintOverflow -> -2;
+    ok' = zigzag_decode(dec) == v;
+  }.ok;
+  trunc = leb128_decode([128, 129, 130]) else #truncated -> -10 else #varintOverflow -> -20;
+  ovf = leb128_decode([128, 128, 128, 128, 128, 128, 128, 128, 128, 2])
+    else #truncated -> -10
+    else #varintOverflow -> -20;
+  rt_ok && trunc == -10 && ovf == -20
+}
+
+/// Verifies zip-bomb ratio cap, max nesting depth guard, and archive path confinement negative controls.
+test_archive_dos_and_path_traversal_guards() -> bool {
+  dos_ok = check_archive_dos(100, 10000, 64)
+    && !check_archive_dos(100, 10001, 1)
+    && !check_archive_dos(100, 100, 65)
+    && !check_archive_dos(0, 10, 0);
+  safe_p = archive_path_safe([100, 105, 114, 47, 102, 105, 108, 101, 46, 116, 120, 116]);
+  trav_p = archive_path_safe([46, 46, 47, 101, 116, 99]);
+  abs_p = archive_path_safe([47, 97, 98, 115]);
+  nul_p = archive_path_safe([97, 0, 98]);
+  bsl_p = archive_path_safe([97, 92, 98]);
+  dos_ok && safe_p && !trav_p && !abs_p && !nul_p && !bsl_p
+}
+
+/// Verifies POSIX TAR octal parsing (valid + invalid digit `'8'` reject) and IEEE CRC-32 vector.
+test_tar_octal_and_crc32_ieee_vector() -> bool {
+  oct_ok = parse_tar_octal([48, 48, 48, 48, 54, 52, 52, 32]) else #badOctal -> -1;
+  oct_bad = parse_tar_octal([48, 48, 56]) else #badOctal -> -9;
+  crc = crc32_ieee([49, 50, 51, 52, 53, 54, 55, 56, 57]);
+  oct_ok == 420 && oct_bad == -9 && crc == 3421780262
+}
+
+/// Runs all Part 10 module 4 tests and returns the count of passing checks (`3`).
+main() -> int = [
+  test_varint_zigzag_and_overflow_guards(),
+  test_archive_dos_and_path_traversal_guards(),
+  test_tar_octal_and_crc32_ieee_vector(),
+].where(b -> b).len;

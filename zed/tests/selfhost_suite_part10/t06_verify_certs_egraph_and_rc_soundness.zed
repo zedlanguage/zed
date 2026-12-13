@@ -1,0 +1,173 @@
+//! E-graph union-find congruence & rewrite-certificate replay checker, lexicographic termination ranking
+//! validator, Perceus RC reuse/restitution/unwinding soundness model, and sealed `Word` tag-isolation
+//! invariants (`PortCaps = []`).
+
+/// Finds the canonical root of [x] in union-find parent array [parent] (bounded path walk).
+uf_find(parent: [int], x: int) -> int {
+  loop k {
+    initial .cur = x;
+    initial .done = false;
+    while k < parent.len && !done;
+    p = parent[cur] else #outOfBounds -> cur;
+    done' = p == cur;
+    cur' = p;
+  }.cur
+}
+
+/// Unions e-classes [a] and [b] in [parent], attaching the higher root under the lower root.
+uf_union(parent: [int], a: int, b: int) -> [int] {
+  ra = uf_find(parent, a);
+  rb = uf_find(parent, b);
+  if ra == rb { parent } else {
+    lo = if ra < rb then ra else rb;
+    hi = if ra < rb then rb else ra;
+    loop i {
+      initial .out = [];
+      while i < parent.len;
+      p = parent[i] else #outOfBounds -> i;
+      out' = out.push(if i == hi then lo else p);
+    }.out
+  }
+}
+
+/// Rewrite certificate step asserting `lhs == rhs` under rule [rule_id] (`1=comm, 2=assoc, 3=id`).
+struct RewriteStep { lhs: int, rhs: int, rule_id: int }
+
+/// Replays a rewrite certificate chain from [start] to [goal], rejecting unknown rule IDs or disconnected
+/// hops fail-closed.
+verify_rewrite_cert(n_classes: int, start: int, goal: int, steps: [RewriteStep]) -> bool {
+  init_p = loop i {
+    initial .out = [];
+    while i < n_classes;
+    out' = out.push(i);
+  }.out;
+  res = loop i {
+    initial .p = init_p;
+    initial .ok = true;
+    while i < steps.len && ok;
+    st = steps[i] else #outOfBounds -> RewriteStep(lhs: 0, rhs: 0, rule_id: 0);
+    valid_rule = st.rule_id >= 1 && st.rule_id <= 3;
+    valid_ids = st.lhs >= 0 && st.lhs < n_classes && st.rhs >= 0 && st.rhs < n_classes;
+    ok' = valid_rule && valid_ids;
+    p' = if valid_rule && valid_ids then uf_union(p, st.lhs, st.rhs) else p;
+  };
+  res.ok && uf_find(res.p, start) == uf_find(res.p, goal)
+}
+
+/// Checks whether a sequence of 2-tuple ranks `(a[i], b[i])` strictly decreases lexicographically and stays
+/// non-negative (well-founded termination certificate).
+verify_lex_termination(a: [int], b: [int]) -> bool {
+  if a.len != b.len || a.len == 0 { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ai = a[i] else #outOfBounds -> -1;
+      bi = b[i] else #outOfBounds -> -1;
+      non_neg = ai >= 0 && bi >= 0;
+      step_dec = if i == 0 { true } else {
+        ap = a[i - 1] else #outOfBounds -> -1;
+        bp = b[i - 1] else #outOfBounds -> -1;
+        ai < ap || ai == ap && bi < bp
+      };
+      ok' = non_neg && step_dec;
+    }.ok
+  }
+} test {
+  ([2, 2, 1, 1, 0], [3, 1, 9, 0, 5]) -> true,
+  ([2, 2, 2], [3, 1, 1]) -> false,
+  ([1, 0, -1], [0, 0, 0]) -> false,
+}
+
+/// Perceus heap object state (`rc == 0` means freed; `rc == 1` eligible for in-place reuse).
+struct RcHeapState { rc: [int], live: int, reused: int, cow_copied: int, err: int }
+
+/// Executes a Perceus RC operation trace: `op == 1` (`Inc(slot)`), `op == 2` (`Dec(slot)`), `op == 3`
+/// (`MutateOrReuse(slot)`). Rejects use-after-free / double-drop by setting `err = 1`.
+run_perceus_trace(init_rc: [int], ops: [int], slots: [int]) -> RcHeapState {
+  init_live = loop i {
+    initial .cnt = 0;
+    while i < init_rc.len;
+    cnt' = cnt + (if (init_rc[i] else #outOfBounds -> 0) > 0 then 1 else 0);
+  }.cnt;
+  r = loop i {
+    initial .rc = init_rc;
+    initial .live = init_live;
+    initial .reused = 0;
+    initial .cow_copied = 0;
+    initial .err = 0;
+    while i < ops.len && err == 0;
+    op = ops[i] else #outOfBounds -> 0;
+    sl = slots[i] else #outOfBounds -> -1;
+    cur = rc[sl] else #outOfBounds -> -1;
+    bad = cur <= 0;
+    err' = if bad then 1 else 0;
+    reused' = reused + (if !bad && op == 3 && cur == 1 then 1 else 0);
+    cow_copied' = cow_copied + (if !bad && op == 3 && cur > 1 then 1 else 0);
+    live' = if bad then live else if op == 2 && cur == 1 then live - 1 else live;
+    rc' = if bad || op == 3 { rc } else {
+      loop j {
+        initial .out = [];
+        while j < rc.len;
+        v = rc[j] else #outOfBounds -> 0;
+        nv = if j != sl then v else if op == 1 then v + 1 else v - 1;
+        out' = out.push(nv);
+      }.out
+    };
+  };
+  RcHeapState(rc: r.rc, live: r.live, reused: r.reused, cow_copied: r.cow_copied, err: r.err)
+}
+
+/// Validates a sealed `Word` tag (`0..=7`) and payload discipline (forbids forged tag bits `>= 8` or
+/// non-positive payload handles on heap tag `4`).
+word_seal_valid(tag: int, payload: int) -> bool {
+  if tag < 0 || tag > 7 then false else if tag == 4 && payload <= 0 then false else true
+} test { (2, -42) -> true, (4, 4096) -> true, (4, 0) -> false, (8, 1) -> false }
+
+/// Verifies e-graph rewrite certificate acceptance on valid chain and fail-closed rejection on forged step.
+test_egraph_cert_replay_and_adversarial_reject() -> bool {
+  valid_chain = [
+    RewriteStep(lhs: 0, rhs: 1, rule_id: 1),
+    RewriteStep(lhs: 1, rhs: 2, rule_id: 2),
+    RewriteStep(lhs: 2, rhs: 3, rule_id: 3),
+  ];
+  forged_rule = [RewriteStep(lhs: 0, rhs: 1, rule_id: 1), RewriteStep(lhs: 1, rhs: 3, rule_id: 99)];
+  disconnected = [RewriteStep(lhs: 0, rhs: 1, rule_id: 1)];
+  verify_rewrite_cert(4, 0, 3, valid_chain)
+    && !verify_rewrite_cert(4, 0, 3, forged_rule)
+    && !verify_rewrite_cert(4, 0, 3, disconnected)
+}
+
+/// Verifies lexicographic termination accepts strict descent and rejects plateaus & negative ranks.
+test_lex_termination_ranking_and_negative_controls() -> bool {
+  ok1 = verify_lex_termination([3, 3, 2, 1, 0, 0], [2, 0, 10, 5, 1, 0]);
+  bad_plateau = verify_lex_termination([2, 2], [4, 4]);
+  bad_inc = verify_lex_termination([1, 2], [5, 0]);
+  bad_neg = verify_lex_termination([1, 0, -1], [1, 0, 0]);
+  ok1 && !bad_plateau && !bad_inc && !bad_neg
+}
+
+/// Verifies Perceus unique reuse (`rc==1`), shared COW (`rc>1`), zero-leak drop, and double-drop catch.
+test_perceus_rc_reuse_cow_and_double_drop_reject() -> bool {
+  st_ok = run_perceus_trace([1], [3, 1, 3, 2, 2], [0, 0, 0, 0, 0]);
+  st_dbl = run_perceus_trace([1], [2, 2], [0, 0]);
+  st_ok.err == 0 && st_ok.reused == 1 && st_ok.cow_copied == 1 && st_ok.live == 0 && st_dbl.err == 1
+}
+
+/// Verifies sealed `Word` tag isolation across valid scalar/heap tags and forged-tag negative controls.
+test_word_seal_tag_isolation() -> bool {
+  word_seal_valid(0, 0)
+    && word_seal_valid(2, 123456)
+    && word_seal_valid(4, 65536)
+    && !word_seal_valid(4, 0)
+    && !word_seal_valid(4, -8)
+    && !word_seal_valid(-1, 0)
+    && !word_seal_valid(9, 0)
+}
+
+/// Runs all Part 10 module 6 tests and returns the count of passing checks (`4`).
+main() -> int = [
+  test_egraph_cert_replay_and_adversarial_reject(),
+  test_lex_termination_ranking_and_negative_controls(),
+  test_perceus_rc_reuse_cow_and_double_drop_reject(),
+  test_word_seal_tag_isolation(),
+].where(b -> b).len;

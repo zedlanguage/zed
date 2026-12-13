@@ -1,0 +1,6 @@
+// Pure-Zed selfhost verification suite Part 10 (PortCaps = [], zero Rust harness).
+// Final gap closure for Rust bootstrap retirement: arch intrinsics & GPU emulation,
+// ports/replay/signals/EINTR, FFI ABI/arena/ctor-ban, codecs/archives/DoS guards,
+// AD kinks/units/FPTaylor error bounds, and verify certs/e-graph/Perceus RC soundness.
+version = "0.1.0";
+compiler = "0.1.0";

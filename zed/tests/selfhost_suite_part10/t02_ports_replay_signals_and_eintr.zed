@@ -1,0 +1,179 @@
+//! Deterministic Merkle-chained port replay logs (`ZEDRLOG3` invariants), cooperative `CancelGroup` tree
+//! propagation, POSIX signal/`EINTR` bounded retry semantics, capability attenuation, and idempotency-key
+//! deduplication (`PortCaps = []`).
+
+/// Hash-chain modulus (`2^31 - 1`, Mersenne prime `2147483647`).
+HASH_MOD = 2147483647;
+
+/// Single recorded port invocation entry in a deterministic replay transcript.
+struct ReplayEntry { seq: int, port_id: int, req: int, resp: int, chain_hash: int }
+
+/// Computes one Merkle hash-chain step over `(prev, seq, port_id, req, resp)`.
+replay_step_hash(prev: int, seq: int, port_id: int, req: int, resp: int) -> int {
+  h1 = (prev * 131 + seq * 17 + port_id * 31) mod HASH_MOD;
+  h2 = (h1 * 257 + req * 73 + resp * 97 + 19) mod HASH_MOD;
+  if h2 < 0 then h2 + HASH_MOD else h2
+}
+
+/// Appends a new entry to [log] with a chained digest.
+replay_append(log: [ReplayEntry], port_id: int, req: int, resp: int) -> [ReplayEntry] {
+  seq = log.len;
+  empty_e = ReplayEntry(seq: 0, port_id: 0, req: 0, resp: 0, chain_hash: 1);
+  prev = if seq == 0 then 1 else (log[seq - 1] else #outOfBounds -> empty_e).chain_hash;
+  h = replay_step_hash(prev, seq, port_id, req, resp);
+  log.push(ReplayEntry(seq:, port_id:, req:, resp:, chain_hash: h))
+}
+
+/// Verifies every entry's sequence number and Merkle chain digest from genesis.
+replay_verify(log: [ReplayEntry]) -> bool {
+  bad_e = ReplayEntry(seq: -1, port_id: 0, req: 0, resp: 0, chain_hash: 0);
+  loop i {
+    initial .prev = 1;
+    initial .ok = true;
+    while i < log.len && ok;
+    e = log[i] else #outOfBounds -> bad_e;
+    expected = replay_step_hash(prev, i, e.port_id, e.req, e.resp);
+    ok' = e.seq == i && e.chain_hash == expected;
+    prev' = expected;
+  }.ok
+}
+
+/// Result of a simulated syscall with signal/`EINTR` interruption schedule. `status`: `0 = Ok`, `1 = #eintr`,
+/// `2 = #eperm`, `3 = #timeout`.
+struct SyscallOutcome { status: int, value: int, attempts: int }
+
+/// Executes a bounded `EINTR`-retrying syscall over an interruption schedule [sched] (`1 = EINTR`,
+/// `2 = EPERM`, `0 = success with payload`).
+eintr_retry_call(sched: [int], max_retries: int, payload: int) -> SyscallOutcome {
+  r = loop i {
+    initial .status = 3;
+    initial .value = 0;
+    initial .done = false;
+    initial .attempts = 0;
+    while i <= max_retries && !done;
+    code = sched[i] else #outOfBounds -> 0;
+    attempts' = attempts + 1;
+    status' = if code == 0 then 0 else if code == 2 then 2 else if i == max_retries then 3 else 1;
+    value' = if code == 0 then payload else 0;
+    done' = code == 0 || code == 2;
+  };
+  SyscallOutcome(status: r.status, value: r.value, attempts: r.attempts)
+} test {
+  ([1, 1, 0], 4, 42) -> SyscallOutcome(status: 0, value: 42, attempts: 3),
+  ([1, 2, 0], 4, 42) -> SyscallOutcome(status: 2, value: 0, attempts: 2),
+  ([1, 1, 1], 2, 42) -> SyscallOutcome(status: 3, value: 0, attempts: 3),
+}
+
+/// Checks whether [child_mask] is a valid non-escalating attenuation of [parent_mask] over 8 capability bits
+/// (`child` subset of `parent`).
+caps_is_attenuation(parent_mask: int, child_mask: int) -> bool {
+  if parent_mask < 0 || child_mask < 0 { false } else {
+    loop b {
+      initial .ok = true;
+      initial .p = parent_mask;
+      initial .c = child_mask;
+      while b < 8 && ok;
+      p_bit = p mod 2;
+      c_bit = c mod 2;
+      ok' = c_bit <= p_bit;
+      p' = p div 2;
+      c' = c div 2;
+    }.ok
+  }
+} test { (15, 5) -> true, (5, 5) -> true, (5, 7) -> false, (0, 1) -> false }
+
+/// Propagates cancellation through a parent-indexed `CancelGroup` tree where `parents[i] < i` (`-1` for root)
+/// and `cancelled[i] == 1` marks a cancelled node.
+propagate_cancel_tree(parents: [int], cancelled: [int]) -> [int] {
+  loop i {
+    initial .out = [];
+    while i < parents.len;
+    c0 = cancelled[i] else #outOfBounds -> 0;
+    p = parents[i] else #outOfBounds -> -1;
+    pc = if p >= 0 then (out[p] else #outOfBounds -> 0) else 0;
+    out' = out.push(if c0 == 1 || pc == 1 then 1 else 0);
+  }.out
+}
+
+/// Deduplicates requests by idempotency key, returning `(executed_count, cached_hits)`.
+struct IdempStats { executed: int, hits: int }
+
+/// Replays [keys] against a bounded idempotency ledger and counts fresh executions vs cache hits.
+run_idempotent_batch(keys: [int]) -> IdempStats {
+  r = loop i {
+    initial .seen = [];
+    initial .executed = 0;
+    initial .hits = 0;
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> -1;
+    already = loop j {
+      initial .found = false;
+      while j < seen.len && !found;
+      found' = (seen[j] else #outOfBounds -> -2) == k;
+    }.found;
+    seen' = if already then seen else seen.push(k);
+    executed' = executed + (if already then 0 else 1);
+    hits' = hits + (if already then 1 else 0);
+  };
+  IdempStats(executed: r.executed, hits: r.hits)
+}
+
+/// Verifies deterministic Merkle replay log passes on intact transcripts and rejects 1-bit tampering.
+test_merkle_replay_integrity_and_tamper_reject() -> bool {
+  log0 = replay_append([], 1, 100, 200);
+  log1 = replay_append(log0, 2, 300, 400);
+  log2 = replay_append(log1, 1, 500, 600);
+  intact_ok = replay_verify(log2);
+  fallback = ReplayEntry(seq: 1, port_id: 2, req: 300, resp: 400, chain_hash: 0);
+  e1 = log2[1] else #outOfBounds -> fallback;
+  tampered_payload = [
+    log2[0] else #outOfBounds -> e1,
+    ReplayEntry(seq: e1.seq, port_id: e1.port_id, req: e1.req + 1, resp: e1.resp, chain_hash: e1.chain_hash),
+    log2[2] else #outOfBounds -> e1,
+  ];
+  tampered_seq = [log2[0] else #outOfBounds -> e1, log2[2] else #outOfBounds -> e1];
+  intact_ok && !replay_verify(tampered_payload) && !replay_verify(tampered_seq)
+}
+
+/// Verifies `EINTR` bounded retry succeeds, fatal `#eperm` stops immediately, and exhaustion times out.
+test_signal_eintr_retry_and_fatal_abort() -> bool {
+  ok_res = eintr_retry_call([1, 1, 1, 0], 5, 777);
+  fatal_res = eintr_retry_call([1, 2, 0], 5, 777);
+  tout_res = eintr_retry_call([1, 1, 1, 1], 2, 777);
+  ok_res.status == 0
+    && ok_res.value == 777
+    && ok_res.attempts == 4
+    && fatal_res.status == 2
+    && fatal_res.attempts == 2
+    && tout_res.status == 3
+    && tout_res.attempts == 3
+}
+
+/// Verifies `CancelGroup` subtree propagation, idempotent double-cancel, and untouched sibling subtree.
+test_cancel_group_tree_propagation_and_isolation() -> bool {
+  parents = [-1, 0, 0, 1, 1, 2];
+  c1 = propagate_cancel_tree(parents, [0, 1, 0, 0, 0, 0]);
+  c2 = propagate_cancel_tree(parents, c1);
+  (c1[0] else #outOfBounds -> -1) == 0
+    && (c1[1] else #outOfBounds -> -1) == 1
+    && (c1[2] else #outOfBounds -> -1) == 0
+    && (c1[3] else #outOfBounds -> -1) == 1
+    && (c1[4] else #outOfBounds -> -1) == 1
+    && (c1[5] else #outOfBounds -> -1) == 0
+    && c1 == c2
+}
+
+/// Verifies capability attenuation confinement and idempotency-key deduplication counts.
+test_caps_attenuation_and_idempotency_dedup() -> bool {
+  att_ok = caps_is_attenuation(255, 13) && caps_is_attenuation(13, 9) && !caps_is_attenuation(9, 13);
+  st = run_idempotent_batch([10, 20, 10, 30, 20, 10, 40]);
+  att_ok && st.executed == 4 && st.hits == 3
+}
+
+/// Runs all Part 10 module 2 tests and returns the count of passing checks (`4`).
+main() -> int = [
+  test_merkle_replay_integrity_and_tamper_reject(),
+  test_signal_eintr_retry_and_fatal_abort(),
+  test_cancel_group_tree_propagation_and_isolation(),
+  test_caps_attenuation_and_idempotency_dedup(),
+].where(b -> b).len;
