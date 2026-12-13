@@ -4,17 +4,21 @@
 
 #![forbid(unsafe_code)]
 
+mod deadline;
 mod error;
 mod registry;
 
-use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::Duration;
 
 use crate::heap::RtHeap;
 use crate::iter_drop::{ResourceFinalizerRegistry, ResourceId};
 use crate::port_cap::PortCaps;
-use crate::port_types::{IoReason, retry_on_eintr};
+use crate::port_types::{IoReason, MonotonicDeadline, retry_on_eintr};
+use deadline::{
+    tcp_connect_with_deadline, tcp_read_chunk_deadline, tcp_read_exact_deadline,
+    tcp_write_all_deadline, udp_recv_from_deadline, udp_send_to_deadline,
+};
 
 pub use crate::port_cap::{HostPattern, NetGrant, PortRange};
 pub use error::NetError;
@@ -27,8 +31,8 @@ pub struct TcpSocketHandle {
     pub(super) inner: TcpStream,
     peer_label: String,
     nonblocking: bool,
-    has_read_timeout: bool,
-    has_write_timeout: bool,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
 }
 
 impl TcpSocketHandle {
@@ -37,8 +41,8 @@ impl TcpSocketHandle {
             inner: stream,
             peer_label,
             nonblocking: false,
-            has_read_timeout: false,
-            has_write_timeout: false,
+            read_timeout: None,
+            write_timeout: None,
         }
     }
 
@@ -82,7 +86,7 @@ impl TcpSocketHandle {
             &self.peer_label,
             false,
         )?;
-        self.has_read_timeout = dur.is_some();
+        self.read_timeout = dur;
         Ok(())
     }
 
@@ -94,7 +98,7 @@ impl TcpSocketHandle {
             &self.peer_label,
             false,
         )?;
-        self.has_write_timeout = dur.is_some();
+        self.write_timeout = dur;
         Ok(())
     }
 
@@ -108,15 +112,11 @@ impl TcpSocketHandle {
         )
     }
 
-    /// Writes all `bytes` retrying on `EINTR`.
+    /// Writes all `bytes` retrying on `EINTR` under an absolute `CLOCK_MONOTONIC` deadline.
     pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), NetError> {
-        let expect_to = !self.nonblocking && self.has_write_timeout;
-        map_net_res(
-            retry_on_eintr(|| self.inner.write_all(bytes)),
-            "net.tcp.write",
-            &self.peer_label,
-            expect_to,
-        )
+        let timeout = (!self.nonblocking).then_some(self.write_timeout).flatten();
+        let res = tcp_write_all_deadline(&mut self.inner, bytes, timeout);
+        map_net_res(res, "net.tcp.write", &self.peer_label, timeout.is_some())
     }
 
     /// Reads up to `max_bytes` into a newly allocated buffer, enforcing `heap.remaining_budget()`
@@ -128,13 +128,9 @@ impl TcpSocketHandle {
     ) -> Result<Vec<u8>, NetError> {
         check_alloc_budget(max_bytes, max_bytes, heap)?;
         let mut buf = vec![0u8; max_bytes];
-        let expect_to = !self.nonblocking && self.has_read_timeout;
-        let n = map_net_res(
-            retry_on_eintr(|| self.inner.read(&mut buf)),
-            "net.tcp.read",
-            &self.peer_label,
-            expect_to,
-        )?;
+        let timeout = (!self.nonblocking).then_some(self.read_timeout).flatten();
+        let res = tcp_read_chunk_deadline(&mut self.inner, &mut buf, timeout);
+        let n = map_net_res(res, "net.tcp.read", &self.peer_label, timeout.is_some())?;
         buf.truncate(n);
         Ok(buf)
     }
@@ -173,22 +169,25 @@ impl TcpSocketHandle {
         max_bytes: usize,
         heap: Option<&RtHeap>,
     ) -> Result<usize, NetError> {
-        let expect_to = !self.nonblocking && self.has_read_timeout;
+        let timeout = (!self.nonblocking).then_some(self.read_timeout).flatten();
+        let deadline = timeout.map(MonotonicDeadline::after);
         let mut hdr = [0u8; 4];
+        let hdr_res = tcp_read_exact_deadline(&mut self.inner, &mut hdr, deadline, timeout);
         map_net_res(
-            retry_on_eintr(|| self.inner.read_exact(&mut hdr)),
+            hdr_res,
             "net.tcp.read_frame_hdr",
             &self.peer_label,
-            expect_to,
+            timeout.is_some(),
         )?;
         let frame_len = u32::from_le_bytes(hdr) as usize;
         check_alloc_budget(frame_len, max_bytes, heap)?;
         buf.resize(frame_len, 0);
+        let body_res = tcp_read_exact_deadline(&mut self.inner, buf, deadline, timeout);
         map_net_res(
-            retry_on_eintr(|| self.inner.read_exact(buf)),
+            body_res,
             "net.tcp.read_frame_body",
             &self.peer_label,
-            expect_to,
+            timeout.is_some(),
         )?;
         Ok(frame_len)
     }
@@ -250,8 +249,8 @@ pub struct UdpSocketHandle {
     inner: UdpSocket,
     bind_label: String,
     nonblocking: bool,
-    has_read_timeout: bool,
-    has_write_timeout: bool,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
 }
 
 impl UdpSocketHandle {
@@ -285,7 +284,7 @@ impl UdpSocketHandle {
             &self.bind_label,
             false,
         )?;
-        self.has_read_timeout = dur.is_some();
+        self.read_timeout = dur;
         Ok(())
     }
 
@@ -297,7 +296,7 @@ impl UdpSocketHandle {
             &self.bind_label,
             false,
         )?;
-        self.has_write_timeout = dur.is_some();
+        self.write_timeout = dur;
         Ok(())
     }
 
@@ -314,14 +313,10 @@ impl UdpSocketHandle {
                 target: target.to_string(),
             });
         }
-        let expect_to = !self.nonblocking && self.has_write_timeout;
+        let timeout = (!self.nonblocking).then_some(self.write_timeout).flatten();
         let label = target.to_string();
-        map_net_res(
-            retry_on_eintr(|| self.inner.send_to(buf, target)),
-            "net.udp.send_to",
-            &label,
-            expect_to,
-        )
+        let res = udp_send_to_deadline(&self.inner, buf, target, timeout);
+        map_net_res(res, "net.udp.send_to", &label, timeout.is_some())
     }
 
     /// Receives one datagram up to `max_bytes`, enforcing `heap.remaining_budget()` before
@@ -333,12 +328,13 @@ impl UdpSocketHandle {
     ) -> Result<(Vec<u8>, SocketAddr), NetError> {
         check_alloc_budget(max_bytes, max_bytes, heap)?;
         let mut buf = vec![0u8; max_bytes];
-        let expect_to = !self.nonblocking && self.has_read_timeout;
+        let timeout = (!self.nonblocking).then_some(self.read_timeout).flatten();
+        let res = udp_recv_from_deadline(&self.inner, &mut buf, timeout);
         let (n, peer) = map_net_res(
-            retry_on_eintr(|| self.inner.recv_from(&mut buf)),
+            res,
             "net.udp.recv_from",
             &self.bind_label,
-            expect_to,
+            timeout.is_some(),
         )?;
         buf.truncate(n);
         Ok((buf, peer))
@@ -378,15 +374,12 @@ impl NetHost {
             });
         }
         let label = addr.to_string();
-        let stream = match timeout {
-            Some(dur) => map_net_res(
-                TcpStream::connect_timeout(&addr, dur),
-                "net.tcp.connect",
-                &label,
-                true,
-            )?,
-            None => map_net_res(TcpStream::connect(addr), "net.tcp.connect", &label, false)?,
-        };
+        let stream = map_net_res(
+            tcp_connect_with_deadline(addr, timeout),
+            "net.tcp.connect",
+            &label,
+            timeout.is_some(),
+        )?;
         Ok(TcpSocketHandle::from_stream(stream, label))
     }
 
@@ -438,8 +431,8 @@ impl NetHost {
             inner,
             bind_label: label,
             nonblocking: false,
-            has_read_timeout: false,
-            has_write_timeout: false,
+            read_timeout: None,
+            write_timeout: None,
         })
     }
 

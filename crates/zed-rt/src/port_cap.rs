@@ -159,6 +159,8 @@ pub struct PortCaps {
     pub log: bool,
     /// Grants hardware PMU counter & heap allocation telemetry (default-deny; never granted to `@pure`/`@cryptosafe`).
     pub pmu: bool,
+    /// Grants POSIX `signal` subscription and polling (default-deny).
+    pub signal: bool,
 }
 
 impl PortCaps {
@@ -237,6 +239,11 @@ impl PortCaps {
     /// Validates `clock` query permission.
     pub fn check_clock(&self) -> Result<(), PortError> {
         check_flag(self.clock, "clock")
+    }
+
+    /// Validates `signal` subscription and polling permission.
+    pub fn check_signal(&self) -> Result<(), PortError> {
+        check_flag(self.signal, "signal")
     }
 
     /// Normalizes `path` and validates read permission against [`Self::read_paths`].

@@ -8,6 +8,7 @@ use crate::port_host_ext::{map_fs_err, map_log_err, map_proc_err, proc_status_co
 use crate::port_mock::fault::FaultTarget;
 use crate::port_policy::PolicyClock;
 use crate::port_proc::SpawnSpec;
+use crate::port_signal::{SignalEvent, SignalKind};
 use crate::ports::RtPortHost;
 
 use super::MockPortHost;
@@ -196,5 +197,25 @@ impl RtPortHost for MockPortHost {
         spec.max_output_bytes = max_output_bytes;
         let out = self.run_proc(&spec).map_err(map_proc_err)?;
         Ok((proc_status_code(out.status), out.stdout, out.stderr))
+    }
+
+    fn signal_poll(&mut self) -> Result<Option<SignalEvent>, PortError> {
+        self.caps.check_signal()?;
+        if let Some(fault) = self.faults.next_fault(FaultTarget::Signal) {
+            return Err(fault.to_port_error("signal.poll", ""));
+        }
+        Ok(self.signal.poll_signal())
+    }
+
+    fn signal_subscribe(&mut self, kind: SignalKind) -> Result<(), PortError> {
+        self.caps.check_signal()?;
+        self.signal.subscribe(kind);
+        Ok(())
+    }
+
+    fn signal_unsubscribe(&mut self, kind: SignalKind) -> Result<(), PortError> {
+        self.caps.check_signal()?;
+        self.signal.unsubscribe(kind);
+        Ok(())
     }
 }

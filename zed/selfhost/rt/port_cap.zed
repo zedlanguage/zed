@@ -72,6 +72,7 @@ struct PortCaps {
   write_paths: [Utf8String],
   log: bool,
   pmu: bool,
+  signal: bool,
 }
 
 /// Creates an empty deny-all [PortCaps] set (`PortCaps::deny_all`).
@@ -87,6 +88,7 @@ port_caps_deny_all() -> PortCaps = PortCaps(
   write_paths: [],
   log: false,
   pmu: false,
+  signal: false,
 );
 
 /// Creates a [PortCaps] granting `stdin`, `stdout`, and `stderr` only (`PortCaps::stdio`).
@@ -361,4 +363,13 @@ port_caps_narrow(parent: PortCaps, requested: PortCaps) -> PortCaps = PortCaps(
   write_paths: narrow_path_list(parent.write_paths, requested.write_paths),
   log: parent.log && requested.log,
   pmu: parent.pmu && requested.pmu,
+  signal: parent.signal && requested.signal,
 );
+
+/// Grants or revokes the POSIX `signal` capability on [caps] (`PortCaps::with_signal`).
+port_caps_with_signal(caps: PortCaps, allow: bool) -> PortCaps = caps with { signal = allow };
+
+/// Validates `signal` capability permission (`PortCaps::check_signal`).
+port_caps_check_signal(caps: PortCaps) -> bool | PortError = if caps.signal { true } else {
+  #permissionDenied("signal", "signal")
+};

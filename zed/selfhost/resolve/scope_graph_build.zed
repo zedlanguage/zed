@@ -102,7 +102,7 @@ build_scope_graph(
       ),
     };
   };
-  ScopeGraph(root_scope:, parents:, depths:, spans:, decl_edges: imp_st.edges, refs:)
+  ScopeGraph(root_scope:, parents:, depths:, spans:, decl_edges: imp_st.edges, refs:, foreign_nodes: [])
 }
 
 /// Selects the higher-specificity [ScopeEdgeKind] according to `D < P < I < W`.

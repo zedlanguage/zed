@@ -126,6 +126,7 @@ fn build_member_span_entry(
         def_start_byte: def_span.start.0,
         def_end_byte: def_span.end.0,
         is_def: false,
+        foreign_abi: None,
     }
 }
 

@@ -26,6 +26,14 @@ impl<'a> ScopeGraphView<'a> {
         if target_info.name == new_name {
             return None;
         }
+        if self.is_read_only_foreign(target_def) {
+            return Some(RenameCaptureConflict {
+                kind: CaptureConflictKind::ReadOnlyForeignSymbol,
+                conflict_scope: target_info.scope,
+                conflict_def: Some(target_def),
+                conflict_span: target_info.span,
+            });
+        }
         if let DefKind::Field { owner } = target_info.kind {
             return self.check_struct_field_collision(owner, target_def, new_name);
         }

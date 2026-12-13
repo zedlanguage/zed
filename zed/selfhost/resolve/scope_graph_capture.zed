@@ -11,6 +11,7 @@ import resolve.scope_graph.{
   RenameCaptureConflict,
   ScopeGraph,
   scope_graph_depth,
+  scope_graph_is_read_only_foreign,
   scope_graph_parent,
 };
 
@@ -223,7 +224,16 @@ would_capture_rename(
   namespace: Namespace,
 ) -> #none | #some(RenameCaptureConflict) = match defs[target_def.raw] {
   #outOfBounds -> #none,
-  target_info -> if target_info.name.raw == new_name.raw { #none } else {
+  target_info -> if scope_graph_is_read_only_foreign(graph, target_def) {
+    #some(
+      RenameCaptureConflict(
+        kind: #readOnlyForeignSymbol,
+        conflict_scope: target_info.scope,
+        conflict_def: #some(target_def),
+        conflict_span: target_info.span,
+      ),
+    )
+  } else if target_info.name.raw == new_name.raw { #none } else {
     match check_same_scope_collision(defs, target_def, target_info, new_name, namespace) {
       #some(c) -> #some(c),
       #none -> match check_shadowed_by_inner(graph, defs, target_def, target_info, new_name, namespace) {
@@ -240,4 +250,5 @@ is_cross_scope_capture(kind: CaptureConflictKind) -> bool = match kind {
   #sameScopeCollision -> false,
   #shadowedByInner -> true,
   #capturesOuterRef -> true,
+  #readOnlyForeignSymbol -> false,
 };

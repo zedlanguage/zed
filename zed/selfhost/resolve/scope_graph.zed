@@ -60,7 +60,10 @@ struct VisibleDef {
 /// - `#sameScopeCollision`: New name is already declared in the same scope.
 /// - `#shadowedByInner`: Inner scope binds the new name, shadowing a reference.
 /// - `#capturesOuterRef`: Renaming captures an existing outer reference.
-type CaptureConflictKind = #sameScopeCollision | #shadowedByInner | #capturesOuterRef;
+type CaptureConflictKind = #sameScopeCollision
+  | #shadowedByInner
+  | #capturesOuterRef
+  | #readOnlyForeignSymbol;
 
 /// Human-readable short description for structured rename conflict diagnostics.
 ///
@@ -69,7 +72,38 @@ capture_conflict_as_str(kind: CaptureConflictKind) -> Utf8String = match kind {
   #sameScopeCollision -> "same-scope collision",
   #shadowedByInner -> "inner-scope shadowing capture",
   #capturesOuterRef -> "outer-reference capture",
+  #readOnlyForeignSymbol -> "read-only external @foreign symbol",
 };
+
+/// Target cross-language ABI class for a read-only external `@foreign` scope node.
+///
+/// Mirrors `scope_graph_foreign::ForeignAbiKind`.
+type ForeignAbiKind = #abiC | #abiWasm | #abiGpu;
+
+/// Canonical lowercase tag for [ForeignAbiKind].
+foreign_abi_kind_as_str(abi: ForeignAbiKind) -> Utf8String = match abi {
+  #abiC -> "c",
+  #abiWasm -> "wasm",
+  #abiGpu -> "gpu",
+};
+
+/// Pinned cross-language ABI signature attached to a read-only external `@foreign` scope node.
+///
+/// Mirrors `scope_graph_foreign::ForeignAbiSig`.
+struct ForeignAbiSig {
+  library: Utf8String,
+  symbol: Utf8String,
+  abi: ForeignAbiKind,
+  params: [Utf8String],
+  ret: Utf8String,
+  isolated: bool,
+  read_only: bool,
+}
+
+/// Read-only external scope node persisted in [ScopeGraph] for an imported `@foreign` declaration.
+///
+/// Mirrors `scope_graph_foreign::ForeignScopeNode`.
+struct ForeignScopeNode { def_id: DefId, scope: ScopeId, local_name: SymId, sig: ForeignAbiSig, span: Span }
 
 /// Zero-allocation conflict witness returned by capture-avoiding rename verification.
 ///
@@ -182,6 +216,7 @@ struct ScopeGraph {
   spans: [Span],
   decl_edges: [ScopeDeclEdge],
   refs: [ScopeRefRecord],
+  foreign_nodes: [ForeignScopeNode],
 }
 
 /// Returns the total number of lexical scopes stored in [graph].
@@ -218,3 +253,36 @@ scope_graph_scope_at_offset(graph: ScopeGraph, byte_offset: int) -> ScopeId {
   };
   st.best
 }
+
+/// Attaches read-only external `@foreign` scope nodes to [graph].
+///
+/// Mirrors `ScopeGraph::attach_foreign_nodes`.
+scope_graph_with_foreign_nodes(graph: ScopeGraph, nodes: [ForeignScopeNode]) -> ScopeGraph = graph with {
+  foreign_nodes = nodes,
+};
+
+/// Looks up the read-only external `@foreign` scope node for [def_id], if any.
+///
+/// Mirrors `ScopeGraphView::foreign_node`.
+scope_graph_foreign_node(graph: ScopeGraph, def_id: DefId) -> #none | #some(ForeignScopeNode) {
+  st = loop i {
+    initial .hit: #none | #some(ForeignScopeNode) = #none;
+    while i < graph.foreign_nodes.len && match hit { #none -> true, #some(_) -> false };
+    hit' = match graph.foreign_nodes[i] {
+      #outOfBounds -> hit,
+      n -> if n.def_id.raw == def_id.raw { #some(n) } else { hit },
+    };
+  };
+  st.hit
+}
+
+/// Returns `true` iff [def_id] is a read-only external `@foreign` scope node.
+///
+/// Mirrors `ScopeGraphView::is_read_only_foreign`.
+scope_graph_is_read_only_foreign(graph: ScopeGraph, def_id: DefId) -> bool = match scope_graph_foreign_node(
+  graph,
+  def_id,
+) {
+  #none -> false,
+  #some(n) -> n.sig.read_only,
+};

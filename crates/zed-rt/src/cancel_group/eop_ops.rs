@@ -138,13 +138,14 @@ impl InterruptState {
                 };
             }
             let elapsed = start.elapsed();
-            let Some(remaining) = duration.checked_sub(elapsed) else {
+            let remaining = duration.saturating_sub(elapsed);
+            if remaining.is_zero() {
                 let ms = elapsed.as_millis() as u64;
                 return DelayOutcome::Completed {
                     elapsed_ms: ms,
                     completed_at_ms: ms,
                 };
-            };
+            }
             let (next_guard, _) = self
                 .cvar
                 .wait_timeout(guard, remaining)

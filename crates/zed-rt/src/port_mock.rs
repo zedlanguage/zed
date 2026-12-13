@@ -40,6 +40,7 @@ use crate::port_policy::{
     RetryPolicy,
 };
 use crate::port_proc::{ProcError, RunOutput, SpawnSpec};
+use crate::port_signal::{MockSignalPort, SignalEvent, SignalKind};
 use crate::port_types::{CommitStrength, PortAck};
 
 /// Unified deterministic in-memory port host implementing both [`crate::RtPortHost`] and
@@ -62,6 +63,7 @@ pub struct MockPortHost {
     random_seed: [u8; 32],
     random_streams: BTreeMap<Vec<u64>, (SeededRandom, u64)>,
     faults: FaultScript,
+    signal: MockSignalPort,
 }
 
 impl MockPortHost {
@@ -96,6 +98,7 @@ impl MockPortHost {
             random_seed: [0u8; 32],
             random_streams: BTreeMap::new(),
             faults: FaultScript::new(),
+            signal: MockSignalPort::new(),
         }
     }
 
@@ -284,6 +287,31 @@ impl MockPortHost {
     /// Mutable fault injection script.
     pub fn faults_mut(&mut self) -> &mut FaultScript {
         &mut self.faults
+    }
+
+    /// Queues one deterministic signal at the current virtual monotonic timestamp (builder form).
+    #[must_use]
+    pub fn with_signal(mut self, kind: SignalKind) -> Self {
+        let now = self.clock.now_monotonic_ns();
+        let _ = self.signal.queue_signal(kind, now);
+        self
+    }
+
+    /// Queues one deterministic signal at the current virtual monotonic timestamp.
+    pub fn queue_signal(&mut self, kind: SignalKind) -> SignalEvent {
+        let now = self.clock.now_monotonic_ns();
+        self.signal.queue_signal(kind, now)
+    }
+
+    /// Borrowed deterministic `Signal` port double.
+    #[must_use]
+    pub const fn signal(&self) -> &MockSignalPort {
+        &self.signal
+    }
+
+    /// Mutable deterministic `Signal` port double.
+    pub fn signal_mut(&mut self) -> &mut MockSignalPort {
+        &mut self.signal
     }
 
     /// Lists a virtual directory while honoring `PortCaps` and scripted `FsDir` faults.

@@ -98,6 +98,7 @@ mod tests {
             def_start_byte: start,
             def_end_byte: end,
             is_def,
+            foreign_abi: None,
         }
     }
 

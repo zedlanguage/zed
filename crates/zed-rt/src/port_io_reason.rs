@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::io::{Error as IoError, ErrorKind};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -351,6 +352,95 @@ impl PortAck {
 pub fn retry_on_eintr<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     loop {
         match op() {
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Absolute `CLOCK_MONOTONIC` deadline backed by [`Instant`] that never resets on `EINTR`
+/// or spurious wakeups (`docs/TODO.md §10.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MonotonicDeadline {
+    deadline: Instant,
+}
+
+impl MonotonicDeadline {
+    /// Anchors an absolute monotonic deadline `timeout` from `Instant::now()`.
+    #[must_use]
+    pub fn after(timeout: Duration) -> Self {
+        let now = Instant::now();
+        let deadline = now.checked_add(timeout).unwrap_or(now);
+        Self { deadline }
+    }
+
+    /// Returns the strictly positive remaining duration before the deadline, or `None` once elapsed.
+    #[must_use]
+    pub fn remaining(self) -> Option<Duration> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() { None } else { Some(rem) }
+    }
+
+    /// Returns `true` iff the absolute monotonic deadline has elapsed.
+    #[must_use]
+    pub fn is_expired(self) -> bool {
+        self.remaining().is_none()
+    }
+}
+
+/// Retries a fallible OS operation on `ErrorKind::Interrupted` (`EINTR`) while recomputing
+/// the remaining [`Duration`] against one absolute `CLOCK_MONOTONIC` [`MonotonicDeadline`].
+///
+/// Guarantees that repeated `EINTR` signals can never reset or extend the total timeout budget.
+pub fn retry_on_eintr_with_deadline<T>(
+    timeout: Option<Duration>,
+    mut op: impl FnMut(Option<Duration>) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let deadline = timeout.map(MonotonicDeadline::after);
+    loop {
+        let rem = match deadline {
+            Some(dl) => match dl.remaining() {
+                Some(r) => Some(r),
+                None => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "monotonic deadline elapsed across EINTR retries",
+                    ));
+                }
+            },
+            None => None,
+        };
+        match op(rem) {
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Deterministic clock-injected variant of [`retry_on_eintr_with_deadline`] operating on
+/// nanosecond monotonic readings (`now_ns`), enabling exact unit tests of `EINTR` monotonicity.
+pub fn retry_on_eintr_with_clock<T>(
+    timeout_ns: Option<u64>,
+    mut now_ns: impl FnMut() -> u64,
+    mut op: impl FnMut(Option<u64>) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let start = now_ns();
+    let deadline_ns = timeout_ns.map(|d| start.saturating_add(d));
+    loop {
+        let rem_ns = match deadline_ns {
+            Some(dl) => {
+                let rem = dl.saturating_sub(now_ns());
+                if rem == 0 {
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        "monotonic deadline elapsed across EINTR retries",
+                    ));
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+        match op(rem_ns) {
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             other => return other,
         }

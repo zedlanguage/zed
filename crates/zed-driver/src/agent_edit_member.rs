@@ -105,10 +105,24 @@ pub(crate) fn check_scope_graph_capture_avoiding(
     old: &str,
     new: &str,
 ) -> Result<(), DriverError> {
+    let sg = resolved.scope_graph();
+    for &target_def in targets {
+        if sg.is_read_only_foreign(target_def) {
+            let Some(info) = resolved.def(target_def) else {
+                continue;
+            };
+            let conflict = zed_resolve::RenameCaptureConflict {
+                kind: zed_resolve::CaptureConflictKind::ReadOnlyForeignSymbol,
+                conflict_scope: info.scope,
+                conflict_def: Some(target_def),
+                conflict_span: info.span,
+            };
+            return Err(format_capture_error(old, new, conflict));
+        }
+    }
     let Some(new_sym) = interner.get(new) else {
         return Ok(());
     };
-    let sg = resolved.scope_graph();
     for &target_def in targets {
         let Some(info) = resolved.def(target_def) else {
             continue;

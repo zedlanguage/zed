@@ -37,6 +37,7 @@ fn build_nested_spans(n: usize) -> Vec<SpanFactEntry> {
         def_start_byte: 0,
         def_end_byte: outer_end,
         is_def: true,
+        foreign_abi: None,
     });
     for i in 0..n {
         let s = ((i as u32) + 1) * 16;
@@ -54,6 +55,7 @@ fn build_nested_spans(n: usize) -> Vec<SpanFactEntry> {
             def_start_byte: s,
             def_end_byte: s + 4,
             is_def: false,
+            foreign_abi: None,
         });
     }
     entries

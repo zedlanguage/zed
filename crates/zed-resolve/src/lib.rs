@@ -54,6 +54,7 @@ pub mod prelude_tables;
 pub mod scope_graph;
 mod scope_graph_build;
 mod scope_graph_capture;
+pub mod scope_graph_foreign;
 mod scope_stack;
 pub mod scopes;
 mod suggest;
@@ -131,6 +132,7 @@ pub use scope_graph::{
     VisibleDef,
 };
 pub use scope_graph_build::resolve_unit_in_env;
+pub use scope_graph_foreign::{ForeignAbiKind, ForeignAbiSig, ForeignScopeNode};
 pub use scopes::LexicalEnv;
 pub use units::{
     ImportItem, ImportSpec, ImportTarget, PublicLookup, UnitExports, UnitGraph, UnitInfo,

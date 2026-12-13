@@ -185,6 +185,7 @@ mod port_policy_retry;
 mod port_policy_ring;
 mod port_policy_route;
 pub mod port_proc;
+pub mod port_signal;
 mod port_std;
 pub mod port_types;
 pub mod ports;
@@ -209,6 +210,7 @@ mod rope_ops;
 mod rope_text;
 pub mod rt_compile_hook;
 pub mod rt_state_ext;
+mod scheduler;
 pub mod seq;
 mod seq_bounds;
 mod seq_chunk;
@@ -410,10 +412,12 @@ pub use port_policy::{
     PolicyError, QueuePushOutcome, RateLimiter, RetryOutcome, RetryPolicy, TimeoutPolicy,
     WriteIdempotencyPolicy,
 };
+pub use port_signal::{MockSignalPort, SignalEvent, SignalKind};
 pub use port_types::{
-    CommitStrength, CommutesClass, FailureAction, IoReason, IoReasonFault, OverflowPolicy, PortAck,
-    PortDescriptor, PortDescriptorError, PortDirection, PortKind, PurityRegionTag,
-    ResourceConsumeContract, ResourceContractError, StreamDescriptor, retry_on_eintr,
+    CommitStrength, CommutesClass, FailureAction, IoReason, IoReasonFault, MonotonicDeadline,
+    OverflowPolicy, PortAck, PortDescriptor, PortDescriptorError, PortDirection, PortKind,
+    PurityRegionTag, ResourceConsumeContract, ResourceContractError, StreamDescriptor,
+    retry_on_eintr, retry_on_eintr_with_clock, retry_on_eintr_with_deadline,
 };
 pub use ports::{
     ClockReading, DurableWrite, MemoryPortHost, PortCaps, PortError, RtPortHost, ScalarStdPortHost,
@@ -467,35 +471,8 @@ pub use zset::{
     ZSetError, altneu_join_k_delta, altneu_join2_delta, altneu_join3_delta,
 };
 
-/// Execution scheduler interface (serial baseline or heartbeat work-stealing).
-pub trait Scheduler {
-    /// Runs two independent computations and returns both results.
-    fn join<A: Send, B: Send, FA: FnOnce() -> A + Send, FB: FnOnce() -> B + Send>(
-        &self,
-        fa: FA,
-        fb: FB,
-    ) -> (A, B);
-
-    /// Returns an `O(1)` atomic count of spare idle background workers (`0` when serial/saturated).
-    fn idle_workers(&self) -> usize {
-        0
-    }
-}
-
-/// Deterministic single-threaded baseline scheduler.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SerialScheduler;
-
-impl Scheduler for SerialScheduler {
-    fn join<A: Send, B: Send, FA: FnOnce() -> A + Send, FB: FnOnce() -> B + Send>(
-        &self,
-        fa: FA,
-        fb: FB,
-    ) -> (A, B) {
-        (fa(), fb())
-    }
-}
 pub use crate::abi_gen_wave::{WavefrontCellCb, WavefrontTile2DCb};
+pub use scheduler::{Scheduler, SerialScheduler};
 
 #[cfg(test)]
 extern crate self as zed_rt;

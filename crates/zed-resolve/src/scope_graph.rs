@@ -17,6 +17,7 @@ use zed_span::Span;
 use crate::model::{
     DefId, DefInfo, DefKind, Namespace, Resolution, Scope, ScopeId, ScopeKind, UnitId,
 };
+use crate::scope_graph_foreign::ForeignScopeNode;
 
 /// Normative Scope Graph edge label (`design/02-02 §2.5`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,6 +73,8 @@ pub enum CaptureConflictKind {
     ShadowedByInner,
     /// Renaming `target_def` to `new_name` captures an existing reference resolving outside its scope.
     CapturesOuterRef,
+    /// Target is a read-only external `@foreign` ABI scope node and cannot be renamed.
+    ReadOnlyForeignSymbol,
 }
 
 impl CaptureConflictKind {
@@ -82,6 +85,7 @@ impl CaptureConflictKind {
             Self::SameScopeCollision => "same-scope collision",
             Self::ShadowedByInner => "inner-scope shadowing capture",
             Self::CapturesOuterRef => "outer-reference capture",
+            Self::ReadOnlyForeignSymbol => "read-only external @foreign symbol",
         }
     }
 }
@@ -207,6 +211,8 @@ pub struct ScopeGraph {
     pub(crate) bindings_by_sym: FastHashMap<(Namespace, SymId), Vec<SymBindingEntry>>,
     pub(crate) refs_by_def: FastHashMap<DefId, Vec<u32>>,
     pub(crate) refs_by_sym: FastHashMap<(Namespace, SymId), Vec<SymRefEntry>>,
+    pub(crate) foreign_nodes: Vec<ForeignScopeNode>,
+    pub(crate) foreign_by_def: FastHashMap<DefId, u32>,
 }
 
 /// Borrowed read-only query view over a [`crate::ResolvedUnit`]'s immutable [`ScopeGraph`].
@@ -232,6 +238,17 @@ impl ScopeGraph {
             scopes,
         }
     }
+
+    /// Attaches read-only external `@foreign` scope nodes indexed by [`DefId`].
+    pub(crate) fn attach_foreign_nodes(&mut self, nodes: Vec<ForeignScopeNode>) {
+        self.foreign_by_def.clear();
+        for (idx, node) in nodes.iter().enumerate() {
+            if let Ok(slot) = u32::try_from(idx) {
+                self.foreign_by_def.insert(node.def_id, slot);
+            }
+        }
+        self.foreign_nodes = nodes;
+    }
 }
 
 impl<'a> ScopeGraphView<'a> {
@@ -247,6 +264,38 @@ impl<'a> ScopeGraphView<'a> {
     #[must_use]
     pub fn scope_count(&self) -> usize {
         self.graph.parents.len()
+    }
+
+    /// Returns the read-only external `@foreign` scope node for `def_id`, if any.
+    #[must_use]
+    pub fn foreign_node(&self, def_id: DefId) -> Option<&'a ForeignScopeNode> {
+        let &slot = self.graph.foreign_by_def.get(&def_id)?;
+        self.graph.foreign_nodes.get(slot as usize)
+    }
+
+    /// Returns `true` iff `def_id` is a read-only external `@foreign` scope node.
+    #[must_use]
+    pub fn is_read_only_foreign(&self, def_id: DefId) -> bool {
+        self.foreign_node(def_id).is_some_and(|n| n.sig.read_only)
+    }
+
+    /// Returns all read-only external `@foreign` scope nodes in declaration order.
+    #[must_use]
+    pub fn foreign_nodes(&self) -> &'a [ForeignScopeNode] {
+        &self.graph.foreign_nodes
+    }
+
+    /// Looks up a read-only external `@foreign` scope node by `(library, symbol)`.
+    #[must_use]
+    pub fn foreign_node_by_symbol(
+        &self,
+        library: &str,
+        symbol: &str,
+    ) -> Option<&'a ForeignScopeNode> {
+        self.graph
+            .foreign_nodes
+            .iter()
+            .find(|n| n.sig.library == library && n.sig.symbol == symbol)
     }
 
     /// Returns the lexical parent (`P` edge) of `scope`, if any.

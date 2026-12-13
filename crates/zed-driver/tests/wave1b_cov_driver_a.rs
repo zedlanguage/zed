@@ -247,6 +247,7 @@ main() -> int = {
             def_start_byte: 0,
             def_end_byte: 4,
             is_def: true,
+            foreign_abi: None,
         },
         sess.live_engine(),
         &[],

@@ -50,6 +50,8 @@ pub enum FaultTarget {
     StoreCommit,
     /// Structured log emission.
     Log,
+    /// Deterministic POSIX signal polling.
+    Signal,
 }
 
 /// Deterministic fault injectable by [`FaultScript`] into in-memory port doubles

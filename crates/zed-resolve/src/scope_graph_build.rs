@@ -49,7 +49,7 @@ pub fn resolve_unit_in_env(
     let (mut unit_res, ref_records) =
         resolve_single_in_env(input, &imports, interner, units, prelude_src, &mut env);
     unit_res.errors.sort_by_key(ResolveError::sort_key);
-    let scope_graph = build_scope_graph(
+    let mut scope_graph = build_scope_graph(
         unit_res.root_scope,
         &env.defs,
         &env.scopes,
@@ -57,6 +57,14 @@ pub fn resolve_unit_in_env(
         &env.sg_log.unit_alias_edges,
         &ref_records,
     );
+    let foreign_nodes = crate::scope_graph_foreign::extract_foreign_scope_nodes(
+        input.arena,
+        input.top_decls,
+        |d| unit_res.decl_def(d),
+        &env.defs,
+        interner,
+    );
+    scope_graph.attach_foreign_nodes(foreign_nodes);
     UnitResolution::into_resolved(input.unit, env, scope_graph, unit_res)
 }
 

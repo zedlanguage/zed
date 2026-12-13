@@ -10,7 +10,10 @@ use std::collections::BTreeSet;
 
 use thiserror::Error;
 
-pub use crate::port_io_reason::{FailureAction, IoReason, IoReasonFault, PortAck, retry_on_eintr};
+pub use crate::port_io_reason::{
+    FailureAction, IoReason, IoReasonFault, MonotonicDeadline, PortAck, retry_on_eintr,
+    retry_on_eintr_with_clock, retry_on_eintr_with_deadline,
+};
 
 /// Output port commit strength governing durability and retry/hedge legality
 /// (`design/03-06 §6.1`).

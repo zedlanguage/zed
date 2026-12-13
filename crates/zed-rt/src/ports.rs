@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use crate::port_cap::strip_crlf;
 pub use crate::port_cap::{ClockReading, DurableWrite, PortCaps, PortError, normalize_port_path};
 use crate::port_host_ext::{MockNetTable, mem_file_exists, mem_file_list, mem_stdin_read_bytes};
+use crate::port_signal::{SignalEvent, SignalKind};
 pub use crate::port_std::{ScalarStdPortHost, StdPortHost};
 
 fn denied(capability: &'static str, target: &str) -> PortError {
@@ -152,6 +153,21 @@ pub trait RtPortHost {
         _max_output_bytes: Option<usize>,
     ) -> Result<(i32, Vec<u8>, Vec<u8>), PortError> {
         Err(denied("proc.spawn", exe))
+    }
+
+    /// Polls the next queued subscribed POSIX signal event, or `None` if no signal is pending.
+    fn signal_poll(&mut self) -> Result<Option<SignalEvent>, PortError> {
+        Err(denied("signal", "signal"))
+    }
+
+    /// Subscribes this port host to `kind` signal deliveries.
+    fn signal_subscribe(&mut self, _kind: SignalKind) -> Result<(), PortError> {
+        Err(denied("signal", "signal"))
+    }
+
+    /// Unsubscribes this port host from `kind` signal deliveries.
+    fn signal_unsubscribe(&mut self, _kind: SignalKind) -> Result<(), PortError> {
+        Err(denied("signal", "signal"))
     }
 }
 

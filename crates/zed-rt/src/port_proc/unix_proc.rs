@@ -243,11 +243,12 @@ fn wait_for_grace_exit(pid: c_int, grace_ns: u64) {
 }
 
 fn wait_pgroup_gone(pid: c_int) {
-    for _ in 0..50 {
-        if !pgroup_alive(pid) {
+    let start = read_linux_monotonic_ns().unwrap_or(0);
+    while pgroup_alive(pid) {
+        let Some(rem_ns) = remaining_deadline_ns(start, 50_000_000) else {
             break;
-        }
-        thread::sleep(Duration::from_millis(1));
+        };
+        thread::sleep(Duration::from_nanos(rem_ns.min(2_000_000)));
     }
 }
 

@@ -21,11 +21,20 @@ import rt.port_cap.{
   port_caps_allow_read,
   port_caps_allow_write,
   port_caps_check_read,
+  port_caps_check_signal,
   port_caps_check_write,
   port_caps_deny_all,
   port_caps_narrow,
   port_caps_stdio,
+  port_caps_with_signal,
   port_error_to_atom,
+};
+
+import rt.port_signal.{
+  mock_signal_port_new,
+  mock_signal_subscribe,
+  port_signal_self_test,
+  signal_from_atom_name,
 };
 
 import rt.rope.{heap_alloc_rope_str, heap_rope_byte_len};
@@ -72,6 +81,10 @@ probe_ports() -> [int] {
   _cr = port_caps_check_read(c2, "/tmp/data/bin.dat");
   _cw = port_caps_check_write(c2, "/tmp/data/bin.dat");
   _ea = port_error_to_atom(#notFound("/x"));
+  _csig = port_caps_check_signal(port_caps_with_signal(c2, true));
+  _sig_ok = port_signal_self_test();
+  _sig_parse = signal_from_atom_name("sigInt");
+  _sig_sub = mock_signal_subscribe(mock_signal_port_new(), #sigInt);
   h0 = heap_new();
   (h1, pw) = match heap_alloc_rope_str(h0, "/tmp/data/bin.dat") { #rtErr(_) -> (h0, word_unit()), p -> p };
   (h2, raw_w) = match rt_heap_alloc_bytes(h1, [0, 255, 128, 127]) { #rtErr(_) -> (h1, word_unit()), p -> p };

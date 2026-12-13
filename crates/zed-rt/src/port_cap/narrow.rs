@@ -116,6 +116,13 @@ impl PortCaps {
         self
     }
 
+    /// Sets POSIX `signal` port capability (default-deny).
+    #[must_use]
+    pub fn with_signal(mut self, allow: bool) -> Self {
+        self.signal = allow;
+        self
+    }
+
     /// Grants access to environment variable `name` (default-deny).
     pub fn allow_env(mut self, name: &str) -> Result<Self, PortError> {
         self.env_vars.insert(validate_env_name(name)?);
@@ -267,6 +274,7 @@ impl PortCaps {
                 .collect(),
             log: self.log && other.log,
             pmu: self.pmu && other.pmu,
+            signal: self.signal && other.signal,
         }
     }
 }

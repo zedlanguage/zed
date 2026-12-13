@@ -45,6 +45,8 @@ pub struct SpanFactEntry {
     pub def_end_byte: u32,
     /// `true` when this span is a declaration site rather than a reference.
     pub is_def: bool,
+    /// Pinned cross-language `@foreign` ABI signature from `ScopeGraph`, if applicable.
+    pub foreign_abi: Option<String>,
 }
 
 /// Structured hover card returned by `textDocument/hover`.
@@ -174,6 +176,9 @@ pub fn build_span_index(unit: &CompiledUnit, user_byte_len: usize) -> Vec<SpanFa
             def_start_byte: def_info.span.start.0,
             def_end_byte: def_info.span.end.0,
             is_def: false,
+            foreign_abi: target_def
+                .and_then(|d| resolved.scope_graph().foreign_node(d))
+                .map(|n| n.sig.format_signature()),
         });
     }
     super::member_spans::append_member_resolution_spans(
@@ -222,6 +227,10 @@ fn collect_def_spans(
             def_start_byte: info.span.start.0,
             def_end_byte: info.span.end.0,
             is_def: true,
+            foreign_abi: resolved
+                .scope_graph()
+                .foreign_node(def_id)
+                .map(|n| n.sig.format_signature()),
         });
     }
 }
@@ -298,6 +307,9 @@ pub fn build_hover_info(
     let mut md = String::new();
     let ty_str = entry.inferred_type.as_deref().unwrap_or("<inferred>");
     let _ = writeln!(md, "```zed\n({}) {}: {ty_str}\n```", entry.kind, entry.name);
+    if let Some(abi) = &entry.foreign_abi {
+        let _ = writeln!(md, "Foreign ABI: `{abi}`");
+    }
     if !entry.failure_atoms.is_empty() {
         let _ = writeln!(md, "Fails with: {}", entry.failure_atoms.join(", "));
     }

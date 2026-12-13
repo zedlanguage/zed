@@ -201,21 +201,27 @@ fn step_stdin_poll(
 
 fn poll_three_fds(
     fds: &mut [PollFd; 3],
-    timeout_arg: c_int,
+    start_ns: u64,
+    timeout_ns: Option<u64>,
     target: &str,
 ) -> Result<usize, ProcError> {
-    map_proc_res(
-        retry_on_eintr(|| {
-            #[expect(
-                unsafe_code,
-                reason = "polling child stdout, stderr, and stdin pipes via POSIX poll(2)"
-            )]
-            // SAFETY: `fds` contains exactly 3 valid initialized `PollFd` entries.
-            check_nonneg(unsafe { poll(fds.as_mut_ptr(), 3, timeout_arg) } as isize)
-        }),
-        "proc.poll",
-        target,
-    )
+    loop {
+        let timeout_arg = match compute_poll_timeout_ms(start_ns, timeout_ns) {
+            Some(0) => return Ok(0),
+            Some(ms) => ms,
+            None => -1,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "polling child stdout, stderr, and stdin pipes via POSIX poll(2)"
+        )]
+        // SAFETY: `fds` contains exactly 3 valid initialized `PollFd` entries.
+        let rc = check_nonneg(unsafe { poll(fds.as_mut_ptr(), 3, timeout_arg) } as isize);
+        match rc {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return map_proc_res(other, "proc.poll", target),
+        }
+    }
 }
 
 /// Captures `stdout` and `stderr` concurrently while streaming `stdin` in a single 3-fd
@@ -242,7 +248,7 @@ pub(super) fn capture_pipes_bounded(
             return Ok(CaptureOutcome::TimedOut { stdout, stderr });
         }
         let mut fds = build_poll_fds(fd_slots, spec.stdin.as_ref().map(AsRawFd::as_raw_fd));
-        if poll_three_fds(&mut fds, poll_timeout_ms.unwrap_or(-1), spec.target)? == 0 {
+        if poll_three_fds(&mut fds, spec.start_ns, spec.timeout_ns, spec.target)? == 0 {
             return Ok(CaptureOutcome::TimedOut { stdout, stderr });
         }
         step_stdin_poll(
