@@ -420,7 +420,7 @@ fn try_fast_i64_binop<M: Module>(
         PrimOp::Div | PrimOp::Mod => {
             let cb = inputs.get(1).and_then(|&v| resolve_const_i64(fl, v));
             let a_nonneg = inputs.first().is_some_and(|&v| resolve_nonneg_i64(fl, v));
-            emit_i64_div_or_mod(fl, op, inputs, a, b, cb, a_nonneg, opt)
+            emit_i64_div_or_mod(fl, op, inputs, (a, b), cb, a_nonneg, opt)
         }
         PrimOp::Shl | PrimOp::Shr => try_emit_domain_shift(fl, op, inputs, (a, b), opt),
         PrimOp::BitAnd => Some(SsaVal::I64(fl.builder.ins().band(a, b))),

@@ -211,4 +211,52 @@ mod tests {
         assert!(!shl_fits_i64(0, 1, 64));
         assert!(!shl_fits_i64(-2, 0, 63));
     }
+
+    #[test]
+    fn domain_abs_recomputes_negated_bounds_and_handles_iabs_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zed_intern::Interner;
+        use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+        use zed_span::Span;
+        use zed_zir::{
+            DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, ZirType, plan_module_rc,
+        };
+
+        use crate::{JitConfig, JitModule};
+
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let mut pos_fact = EdgeFact::typed(ZirType::Int);
+        pos_fact.domain = Some(DomainSummary {
+            interval: Some(IntInterval::bounded(Int::from(1i64), Int::from(10i64))),
+            ..Default::default()
+        });
+        let any_i = EdgeFact::typed(ZirType::Int);
+        let (fid, r, ps) = b.begin_function(
+            it.intern("neg_abs"),
+            &[ParamSpec::new(pos_fact), ParamSpec::new(any_i.clone())],
+            true,
+            sp,
+        )?;
+        b.set_entry(fid);
+        let (_, neg_x) = b.emit_prim(r, PrimOp::Neg, &[ps[0]], any_i.clone(), sp)?;
+        let (_, abs_neg) = b.emit_prim(r, PrimOp::Abs, &[neg_x], any_i.clone(), sp)?;
+        let (_, abs_any) = b.emit_prim(r, PrimOp::Abs, &[ps[1]], any_i.clone(), sp)?;
+        let (_, sum) = b.emit_prim(r, PrimOp::Add, &[abs_neg, abs_any], any_i, sp)?;
+        b.set_region_results(r, &[sum])?;
+        let m = b.finish();
+        let rc = plan_module_rc(&m)?;
+        let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let out = jit.call_by_name_owned(
+            it.intern("neg_abs"),
+            &mut ctx,
+            &[&OwnedWord::int(4), &OwnedWord::int(-7)],
+        )?;
+        assert_eq!(out.as_int(), Some(11));
+        ctx.heap.release(out);
+        assert_eq!(ctx.heap.live_objects(), 0);
+        Ok(())
+    }
 }
