@@ -219,7 +219,8 @@ mod tests {
         use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
         use zed_span::Span;
         use zed_zir::{
-            DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, ZirType, plan_module_rc,
+            ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, ZirType,
+            plan_module_rc,
         };
 
         use crate::{JitConfig, JitModule};
@@ -276,9 +277,9 @@ mod tests {
         let (_, shl_any) = b.emit_prim(r, PrimOp::Shl, &[ps[2], ps[3]], any_i.clone(), sp)?;
         let (_, shl_oob) = b.emit_prim(r, PrimOp::Shl, &[ps[0], ps[4]], any_i.clone(), sp)?;
         let (_, shr_ok) = b.emit_prim(r, PrimOp::Shr, &[ps[0], ps[3]], any_i.clone(), sp)?;
-        let (_, c20) = b.emit_const_int(r, 20, sp)?;
-        let (_, c3) = b.emit_const_int(r, 3, sp)?;
-        let (_, c4) = b.emit_const_int(r, 4, sp)?;
+        let (_, c20) = b.emit_const(r, ConstVal::Int(Int::from(20i64)), any_i.clone(), sp)?;
+        let (_, c3) = b.emit_const(r, ConstVal::Int(Int::from(3i64)), any_i.clone(), sp)?;
+        let (_, c4) = b.emit_const(r, ConstVal::Int(Int::from(4i64)), any_i.clone(), sp)?;
         let (_, d_bnd) = b.emit_prim(r, PrimOp::Div, &[ps[0], c20], any_i.clone(), sp)?;
         let (_, m_bnd) = b.emit_prim(r, PrimOp::Mod, &[ps[0], c20], any_i.clone(), sp)?;
         let (_, d_nn) = b.emit_prim(r, PrimOp::Div, &[ps[0], c3], any_i.clone(), sp)?;
