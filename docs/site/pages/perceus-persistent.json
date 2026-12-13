@@ -8,7 +8,7 @@
   "summary": "Keep old versions of your data safely, without paying for full copies: Zed shares unchanged parts between versions, and reuses memory in place the moment the old version is no longer needed.",
   "highlights": [
     "Keep an old snapshot while building a new version — no accidental sharing bugs, ever.",
-    "When nothing else refers to a value, Zed updates it in place automatically (this memory manager is called Perceus).",
+    "When nothing else refers to a value, Zed updates it in place automatically.",
     "Memory is freed the instant its last use finishes: no garbage collector and no pauses."
   ],
   "prerequisites": [

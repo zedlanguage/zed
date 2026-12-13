@@ -42,6 +42,16 @@
       "expectedTypes": [
         "main: () -> int"
       ]
+    },
+    {
+      "id": "reactive-incremental-dag",
+      "title": "Incremental Change Propagation",
+      "description": "Slide the raw sensor reading within the same bucket (40..49) and notice how the downstream band and total stay unchanged.",
+      "code": "//@control raw slider min=0 max=100 step=1 label=\"Raw sensor reading\"\n//@control baseline slider min=100 max=1000 step=50 label=\"Cached baseline\"\n//@output band number label=\"Bucketed band (raw div 10)\"\n//@output scaled number label=\"Scaled band\"\n//@output total number label=\"Final total\"\nbucket(v: int) -> int = v div 10;\n\nmain() = {\n  raw = 42;\n  baseline = 700;\n  .band = bucket(raw);\n  .scaled = band * 15;\n  .total = baseline + scaled;\n};",
+      "expectedOutput": "record:{band=int:4,scaled=int:60,total=int:760}",
+      "expectedTypes": [
+        "main: () -> { band: int, scaled: int, total: int }"
+      ]
     }
   ],
   "experiments": [

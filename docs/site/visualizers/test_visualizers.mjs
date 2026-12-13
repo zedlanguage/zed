@@ -144,6 +144,7 @@ function testCurriculumAndStaticAssets() {
   ];
   const allowedNavLinks = [
     /https:\/\/github\.com\/ZedPL\/[A-Za-z0-9._/-]+/g,
+    /https:\/\/zedlang\.org\/?/g,
     /https:\/\/marketplace\.visualstudio\.com\/items\?itemName=zedlang\.zed/g,
   ];
   for (const rel of siteFiles) {

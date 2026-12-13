@@ -300,5 +300,5 @@ export function renderWaveHistory(history) {
     const y = high === low ? 24 : 40 - 32 * (value - low) / (high - low);
     return `<circle cx="${x}" cy="${y}" r="3" fill="#7aa2f7"><title>Result ${value}</title></circle>`;
   });
-  return `<svg viewBox="0 0 300 48" role="img" aria-label="Recent Wasm results from ${low} to ${high}" data-viz="wave_history">${circles.join('')}</svg>`;
+  return `<svg viewBox="0 0 300 48" role="img" aria-label="Recent output values from ${low} to ${high}" data-viz="wave_history">${circles.join('')}</svg>`;
 }

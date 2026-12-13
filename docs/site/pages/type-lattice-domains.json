@@ -41,6 +41,16 @@
       "expectedTypes": [
         "main: () -> int"
       ]
+    },
+    {
+      "id": "bijective-refinement-packing",
+      "title": "Bijective Packing & Refinement",
+      "description": "Two bounded bytes `int[0..=255]` pack bijectively into a single `int[0..=65535]` and unpack with zero loss.",
+      "code": "//@control hi slider min=0 max=255 step=1 label=\"High byte (0..255)\"\n//@control lo slider min=0 max=255 step=1 label=\"Low byte (0..255)\"\n//@output packed number label=\"Packed 16-bit code\"\n//@output recoveredHi number label=\"Unpacked high byte\"\n//@output recoveredLo number label=\"Unpacked low byte\"\n//@output bijective status label=\"Exact round-trip?\"\npackPair(hi: int[0..=255], lo: int[0..=255]) -> int[0..=65535] = hi * 256 + lo;\nunpackHi(code: int[0..=65535]) -> int[0..=255] = code div 256;\nunpackLo(code: int[0..=65535]) -> int[0..=255] = code mod 256;\n\nmain() = {\n  hi = 192;\n  lo = 168;\n  .packed = packPair(hi:, lo:);\n  .recoveredHi = unpackHi(packed);\n  .recoveredLo = unpackLo(packed);\n  .bijective = unpackHi(packed) == hi && unpackLo(packed) == lo;\n};",
+      "expectedOutput": "record:{packed=int:49320,recoveredHi=int:192,recoveredLo=int:168,bijective=bool:true}",
+      "expectedTypes": [
+        "main: () -> { bijective: bool, packed: int[0..=65535], recoveredHi: int[0..=255], recoveredLo: int[0..=255] }"
+      ]
     }
   ],
   "experiments": [

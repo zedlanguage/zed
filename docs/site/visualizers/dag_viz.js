@@ -320,7 +320,7 @@ export function renderReactiveDagSvg(dagViz) {
   const width = padX * 2 + (dagViz.history ? Math.max(...rawNodes.map(n => n.column)) + 1 : 5) * (colW + colGap) - colGap;
   const height = padY + maxRows * (boxH + rowGap) + 28;
   const s = dagViz?.summary ?? {};
-  const banner = `Profile: ${s.profile ?? '#playground'} | Wave #${s.waveIndex ?? 0} | Evals: ${s.evalCount ?? 0} | Cutoffs: ${s.earlyCutoffHits ?? 0}`;
+  const banner = `Live dependency graph · Update #${s.waveIndex ?? 0}`;
 
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Live reactive stratum DAG" data-viz="reactive_dag" data-profile="${escapeXml(s.profile ?? '#playground')}" data-wave="${s.waveIndex ?? 0}">` +

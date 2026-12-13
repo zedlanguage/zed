@@ -183,6 +183,7 @@ function verifyTocPagesAndAnchors() {
   // Outbound navigation anchors to official Zed repositories/Marketplace are allowed only in index.html.
   const allowedNavLinks = [
     /https:\/\/github\.com\/ZedPL\/[A-Za-z0-9._/-]+/g,
+    /https:\/\/zedlang\.org\/?/g,
     /https:\/\/marketplace\.visualstudio\.com\/items\?itemName=zedlang\.zed/g,
   ];
   for (const rel of ['index.html', 'styles.css', 'app.js', 'landing.js', 'highlight.js', 'toc.json']) {
@@ -195,6 +196,38 @@ function verifyTocPagesAndAnchors() {
     assert.ok(!/https?:\/\/[^\s"'<>]+/i.test(cleaned), `External URL in ${rel}`);
     assert.ok(!/\/home\//i.test(raw), `Host path in ${rel}`);
   }
+
+
+  // User-facing polish & hygiene assertions:
+  // 1) Zero stale `zedlanguage/zed` links across the site.
+  // 2) Zero internal ring/milestone labels (R0-R10, Step 9A, Wave O1, plan_dag, MNM) in user-facing copy.
+  // 3) Zero internal telemetry clutter (Evals:, Cutoffs:, Budgets:, Recent Wasm) in UI/visualizers.
+  // 4) Single-example pages hide the example switcher (hasMultipleExamples guard in app.js).
+  const userFacingFiles = [
+    'index.html',
+    'benchmarks.html',
+    'landing.js',
+    'app.js',
+    'toc.json',
+    'visualizers/dag_viz.js',
+    'visualizers/data_viz.js',
+    ...pageRecords.map((p) => `pages/${p.id}.json`),
+  ];
+  for (const rel of userFacingFiles) {
+    const text = fs.readFileSync(path.join(siteDir, rel), 'utf8');
+    assert.ok(!/zedlanguage\/zed/i.test(text), `Stale zedlanguage/zed link in ${rel}`);
+    assert.ok(!/\bR(?:10|[0-9])(?:-[0-9a-z]+)?\b/.test(text), `Internal ring label in ${rel}`);
+    assert.ok(!/\b(?:Step\s+9[A-Z]|Wave\s+O[0-9]|plan_dag|MNM)\b/.test(text), `Internal milestone label in ${rel}`);
+    assert.ok(!/\b(?:Evals:|Cutoffs:|Budgets:|Recent Wasm)\b/.test(text), `Internal telemetry clutter in ${rel}`);
+  }
+  const appSrc = fs.readFileSync(path.join(siteDir, 'app.js'), 'utf8');
+  assert.ok(
+    appSrc.includes('const hasMultipleExamples = examples.length > 1;') &&
+      appSrc.includes('${hasMultipleExamples ? `<div class="example-tabs"'),
+    'app.js must hide the example switcher on single-example pages',
+  );
+  assert.ok(pageRecords.some((p) => p.examples.length === 1), 'Expected single-example pages');
+  assert.ok(pageRecords.some((p) => p.examples.length > 1), 'Expected multi-example pages');
 
   return {
     toc,

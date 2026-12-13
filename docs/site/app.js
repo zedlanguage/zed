@@ -48,7 +48,7 @@ function getPlayground() {
 function updateRunnerBadge() {
   const el = document.getElementById('runner-badge');
   if (!el) return;
-  el.textContent = 'Live Zed Compiler (Wasm)';
+  el.textContent = 'Live Zed Compiler';
 }
 
 function buildFlatTopics(toc) {
