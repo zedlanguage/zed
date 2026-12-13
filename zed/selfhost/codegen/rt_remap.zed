@@ -24,6 +24,13 @@ import rt.word.{Word, word_atom, word_int, word_unit};
 
 import rt.word_cmp.{heap_cmp_words};
 
+/// Converts sequence items [xs] into `(index, value)` key-value pairs.
+local index_seq_kv(xs: [Word]) -> [(Word, Word)] = loop i {
+  initial .out: [(Word, Word)] = [];
+  while i < xs.len;
+  out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
+}.out;
+
 /// Extracts `(key, val)` pairs from `PMap`, `Array`, `PVec`, or `PamSeq`.
 ///
 /// ## Params
@@ -32,14 +39,6 @@ import rt.word_cmp.{heap_cmp_words};
 ///
 /// ## Returns
 /// `#some(pairs)` or `#none`.
-/// Converts sequence items [xs] into `(index, value)` key-value pairs.
-local index_seq_kv(xs: [Word]) -> [(Word, Word)] = loop i {
-  initial .out: [(Word, Word)] = [];
-  while i < xs.len;
-  out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
-}.out;
-
-/// Extracts `(key, value)` pairs from a `PMap`, `PamSeq`, or sequence heap object.
 local extract_kv(heap: RtHeap, coll: Word) -> #none | #some([(Word, Word)]) = match heap_header(heap, coll) {
   #rtErr(_) -> #none,
   hdr -> if hdr.tag == obj_tag_pmap() {
