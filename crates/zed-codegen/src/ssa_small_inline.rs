@@ -240,7 +240,7 @@ mod tests {
             r,
             PrimOp::StrByteAt,
             &[ps[0], ps[1]],
-            EdgeFact::typed(ZirType::Any),
+            EdgeFact::unknown(),
             sp,
         )?;
         b.set_region_results(r, &[out])?;
@@ -248,11 +248,12 @@ mod tests {
         let rc = plan_module_rc(&m)?;
         let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
         let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-        let s = OwnedWord::str_on(&mut ctx.heap, "abc")?;
+        let s =
+            OwnedWord::from_scalar(crate::ssa_small_inline::Word::small_str("abc").ok_or("s")?)?;
         let res = jit.call_by_name_owned(
             it.intern("bad_idx"),
             &mut ctx,
-            &[&s, &OwnedWord::bool_val(true)],
+            &[&s, &OwnedWord::bool(true)],
         )?;
         assert!(res.is_atom(), "expected #typeMismatch atom, got {res:?}");
         ctx.heap.release(s);
