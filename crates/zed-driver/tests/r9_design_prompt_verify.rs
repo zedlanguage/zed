@@ -490,12 +490,7 @@ fn t01_authoring_prompt_positive_and_negative_snippets_verify() -> TestRes {
 
 fn collect_all_doc_md(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = collect_md(&root.join("design"))?;
-    for rel in [
-        "README.md",
-        "BOOTSTRAP.md",
-        "docs/FUTURE_TODO.md",
-        "docs/reference_software.md",
-    ] {
+    for rel in ["README.md", "BOOTSTRAP.md", "docs/TODO.md"] {
         let p = root.join(rel);
         if p.is_file() {
             files.push(p);
@@ -777,8 +772,9 @@ fn t03_design_public_hygiene_and_retired_syntax_checks() -> TestRes {
                     bad.push(format!("{}:{n}: forbidden `{p}`", file.display()));
                 }
             }
+            let todo_line = line.replace("docs/TODO.md", "");
             for m in [concat!("TO", "DO"), concat!("FIX", "ME")] {
-                if has_word(line, m, true) {
+                if has_word(&todo_line, m, true) {
                     bad.push(format!("{}:{n}: forbidden `{m}`", file.display()));
                 }
             }

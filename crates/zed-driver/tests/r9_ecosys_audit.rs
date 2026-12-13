@@ -653,8 +653,8 @@ fn collect_live_corpus_and_pushdown() -> Result<LiveCorpusPushdown, Box<dyn std:
         pflags.push(i64::from(ok));
     }
 
-    // 2. Live `docs/reference_software.md` + `libzed/src` push-down audit!
-    let ref_doc = read_rel("docs/reference_software.md")?;
+    // 2. Live `docs/TODO.md` (Reference Software §11) + `libzed/src` push-down audit!
+    let ref_doc = read_rel("docs/TODO.md")?;
     assert!(ref_doc.contains("FrankenTorch") && ref_doc.contains("libzed"));
     let libzed = discover_libzed_root()?;
     let lz_src = libzed.join("src");

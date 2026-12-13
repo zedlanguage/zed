@@ -68,11 +68,13 @@ fn validates_workspace_plan_layers_and_tools() {
     assert_eq!(crate_layer("unknown"), None);
 
     assert_eq!(check_workspace_dag(&root).unwrap(), 22);
-    let plan = check_plan_dag(&root).unwrap();
-    assert!(plan.total >= 50);
-    assert!(plan.done >= 2);
-    assert!(plan.sub_parents >= 25);
-    assert!(plan.sub_total >= 120);
+    if root.join("docs/plan_dag.md").exists() {
+        let plan = check_plan_dag(&root).unwrap();
+        assert!(plan.total >= 50);
+        assert!(plan.done >= 2);
+        assert!(plan.sub_parents >= 25);
+        assert!(plan.sub_total >= 120);
+    }
     assert!(run_task(&root, Task::CheckDag).is_ok());
     assert!(find_llvm_tools().is_ok());
     assert!(
@@ -419,15 +421,20 @@ fn check_workspace_dag_catches_dylib_layer_isolation_and_clippy_violations() {
         "[package]\nname = \"zed-intern\"\n[dependencies]\nzed-span = { path = \"../a\" }\n",
     );
     assert!(check_workspace_dag(&base).is_err());
-    // Missing clippy.toml and missing docs/plan_dag.md under CheckDag / Check.
+    // Missing clippy.toml fails; absent (retired) docs/plan_dag.md succeeds cleanly,
+    // while a malformed docs/plan_dag.md still fails closed under CheckDag / Check.
     write("b/Cargo.toml", "[package]\nname = \"zed-intern\"\n");
     let _ = std::fs::remove_file(base.join("clippy.toml"));
     assert!(check_workspace_dag(&base).is_err());
     write("clippy.toml", "allow-unwrap-in-tests = true\n");
     let rec = RecordingExec(RefCell::new(Vec::new()));
     let mut noop_cov = |_: &Path| Ok(());
+    assert!(run_task_with(&base, Task::CheckDag, &rec, &mut noop_cov).is_ok());
+    assert!(run_task_with(&base, Task::Check, &rec, &mut noop_cov).is_ok());
+    write("docs/plan_dag.md", "malformed without items table\n");
     assert!(run_task_with(&base, Task::CheckDag, &rec, &mut noop_cov).is_err());
     assert!(run_task_with(&base, Task::Check, &rec, &mut noop_cov).is_err());
+    let _ = std::fs::remove_file(base.join("docs/plan_dag.md"));
 
     write("Cargo.toml", "[workspace]\nmembers = [\"b\"]\n");
     write("b/Cargo.toml", "[package]\nname = \"unknown-pkg\"\n");

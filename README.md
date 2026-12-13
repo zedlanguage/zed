@@ -23,10 +23,11 @@ See the [motivations and design philosophy behind Zed](https://github.com/ZedPL/
 
 - **Authoring & Language Spec:** The complete 7-part, 34-chapter language specification lives in [`design/README.md`](design/README.md), paired with the dense, copy-paste-ready LLM authoring prompt in **[`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md)** (also embedded verbatim in `zedc skill --full`).
 - **Compiler & Verification Status:** The Rust bootstrap compiler spans 22 modular crates in a strictly acyclic DAG (Layers 0–4 compiler/runtime + Layer 5 tooling), with all 31/31 falsification corpus programs passing 4-way differential parity (`zed-kernel` == pre-PE JIT == post-PE JIT == standalone stripped AOT ELF `< 1 MB`, `0` leaked compiler symbols, `0` host RPATHs, `live_objects() == 0`), `O(n log n)` hardware-PMU scaling (`zed-benchkit`), and Lean 4 (`--trust=0`) certificate soundness proofs.
-- **Self-Hosting Status:** The pure-Zed self-hosting compiler port (`zed/selfhost/`, `zed/backend/`, and `zed/bootstrap_full/`) is complete and verified at a live hermetic, bit-identical `stage1 -> stage2 == stage3` fixpoint (`stage2 -> stage3` self-compilation in ~5s, validated with Wheeler Diverse Double-Compiling). The Rust host bootstrap compiler (`crates/`, `stage0`) remains active on `main` per [`BOOTSTRAP.md`](BOOTSTRAP.md) §7. Live progress is tracked in [`docs/plan_dag.md`](docs/plan_dag.md) (viewable interactively via [`make-no-mistakes`](https://github.com/ZedPL/make-no-mistakes)).
+- **Self-Hosting Status:** The pure-Zed self-hosting compiler port (`zed/selfhost/`, `zed/backend/`, and `zed/bootstrap_full/`) is complete and verified at a live hermetic, bit-identical `stage1 -> stage2 == stage3` fixpoint (`stage2 -> stage3` self-compilation in ~5s, validated with Wheeler Diverse Double-Compiling). The Rust host bootstrap compiler (`crates/`, `stage0`) remains active on `main` per [`BOOTSTRAP.md`](BOOTSTRAP.md) §7. The active roadmap and backlog live in [`docs/TODO.md`](docs/TODO.md).
+- **Interactive Docs & Benchmarks:** Explore live runnable lessons at **[zedlang.org](https://zedlang.org/)** and cross-language benchmarks at **[zedlang.org/benchmarks.html](https://zedlang.org/benchmarks.html)** (`ZedPL/zed-benchmarks`).
 - **Active vs. Planned Targets:** Active (`release`) targets are **`cpu`** (`cranelift` + `pthreads` multicore work-stealing, plus `--backend pure-zed` zero-Cranelift native x86-64/ARM64 ELF64/Mach-O 64), **`wasm`** (`wami`, `--wasi` / `--standalone`), **`gpu`** (`mlir-llvm` with `--gpu-backend cuda|spirv` for CUDA PTX & Vulkan SPIR-V), **`c-library`** (`--c-library`), and **`--backend mlir-llvm`**. Targets **`mcu`**, **`hdl`**, and **`cluster`** remain planned (failing closed via `TargetBlocker` on the bootstrap CLI).
 - **`zedc` CLI Surface:** Supports `check`, `run` (including binary `fs.readBytes`/`fs.writeBytes`), `build`, `test` (`--distrust`, `--hostile`, `--fault-all`, `--mutate`, `--bench`), `bench` (`--require-pmu`), `fmt` (`110`-col `CanonFmt(DotAssign)`), `doc` (`--out`, `--test`, `--strict-links`), `explain --json` (`385`-code offline catalog), `skill --full`, `skills`, `spec --json`, `context --budget`, `check-exe`, `diff --json --dry-run` (`capability_escalation`), `query` (`--holes --json`, `--type`, `--refs`, `--calls`, `--by-hash`, `--duplicates`), `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl` (lexically hardened `MultiLineBuffer`), `live-debug`, `merge-driver`, `replay`, `pin`, `kernel`, and `info`.
-- **Engineering Standards:** Workspace architecture, crate DAG layers, verification discipline, and coding rules are documented in [`RUST_STANDARDS.md`](RUST_STANDARDS.md) and the **[Engineering Zed](https://github.com/ZedPL/zedc/wiki/Engineering-Zed)** wiki page.
+- **Engineering Standards:** Workspace architecture, crate DAG layers, verification discipline, and coding rules are documented in [`RUST_STANDARDS.md`](RUST_STANDARDS.md) and [`design/06-tooling-and-architecture/03-compiler-architecture.md`](design/06-tooling-and-architecture/03-compiler-architecture.md).
 
 ---
 
@@ -73,10 +74,10 @@ main() -> int {
 
 - [`crates/`](crates/) — 22 modular Rust crates in a strictly acyclic DAG (Layers 0–4 compiler/runtime + Layer 5 tooling; see [`design/06-tooling-and-architecture/03-compiler-architecture.md`](design/06-tooling-and-architecture/03-compiler-architecture.md))
 - [`design/`](design/README.md) — complete 7-part language specification, compiler architecture, and the concise LLM authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
-- [`docs/`](docs/) — live milestone DAG ([`docs/plan_dag.md`](docs/plan_dag.md)), parity ledger, backlog, and project artwork
+- [`docs/`](docs/) — consolidated roadmap and backlog ([`docs/TODO.md`](docs/TODO.md)), interactive playground site ([`docs/site/`](docs/site/)), and project artwork
 - [`verify/lean/`](verify/lean/) — machine-checked Lean 4 (`--trust=0`) soundness proofs for certificate verification
 - [`zed/grammar/`](zed/grammar/) — PEG lexical, surface syntax, and notation grammars
-- [`zed/prelude/`](zed/prelude/) — standard Zed prelude library (`core.zed`, `math.zed`, `text.zed`, `interval_set.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time
+- [`zed/prelude/`](zed/prelude/) — standard Zed prelude library (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time
 - [`zed/corpus/`](zed/corpus/) — 31 end-to-end reference Zed programs, input/output fixtures, and standalone Rust reference oracle (`zed/corpus/ref/`)
 - [`zed/lib/`](zed/lib/) — pure-Zed protocol and library modules (including declarative RFC 791/793 binary-grammar TCP/IP + DAYTIME in [`zed/lib/net/tcp_ip_stack.zed`](zed/lib/net/tcp_ip_stack.zed))
 - [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler port and native/Wasm/GPU target emitters
@@ -89,7 +90,7 @@ main() -> int {
 # Run full verification checks (DAG check, fmt, clippy -D warnings, tests, rustdoc)
 cargo run -p xtask -- check
 
-# Verify crate DAG layers and docs/plan_dag.md integrity alone
+# Verify crate DAG layers and workspace hygiene alone
 cargo run -p xtask -- check-dag
 
 # Run scaling benchmarks under optimized bench-test profile
@@ -97,9 +98,6 @@ cargo test --workspace --profile bench-test -- --test-threads=1
 
 # Run the zedc CLI
 cargo run -p zedc -- info
-
-# Launch the live plan DAG viewer on http://127.0.0.1:4317 (from a make-no-mistakes checkout)
-node ../make-no-mistakes/src/server.ts --repo . --plan docs/plan_dag.md --port 4317
 ```
 
 ---

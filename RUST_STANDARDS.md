@@ -230,7 +230,7 @@ cargo run -p xtask -- check
 ```
 
 which runs:
-1. `cargo run -p xtask -- check-dag` (crate DAG layers, acyclicity, lint hygiene, `docs/plan_dag.md` verification)
+1. `cargo run -p xtask -- check-dag` (crate DAG layers, acyclicity, and lint/prose hygiene verification)
 2. `cargo fmt --all -- --check`
 3. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 4. `cargo test --workspace --all-targets --all-features -- --test-threads=1` and `cargo test --workspace --doc --all-features`

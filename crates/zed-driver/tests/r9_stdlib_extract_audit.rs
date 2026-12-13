@@ -312,29 +312,22 @@ fn r9_extract_plan_covers_all_compiler_runtime_and_reference_software() -> TestR
     assert!(plan.contains("`~3,125` LOC") && plan.contains("`~2,221` LOC"));
     assert_eq!(3_125 + 2_221, total_saved_loc);
 
-    // 2. Verify every category and reference software entry in `docs/reference_software.md`
-    //    is explicitly referenced in `extract_plan.md`.
-    let ref_doc = fs::read_to_string(root.join("docs/reference_software.md"))?;
-    let mut ref_categories = 0_usize;
+    // 2. Verify the core reference software entries consolidated in `docs/TODO.md` §11
+    //    are explicitly referenced in `extract_plan.md`.
+    let ref_doc = fs::read_to_string(root.join("docs/TODO.md"))?;
     let mut ref_projects = 0_usize;
-    for line in ref_doc.lines() {
-        let trimmed = line.trim();
-        if let Some(cat) = trimmed.strip_prefix("## ") {
-            ref_categories += 1;
-            assert!(
-                plan.contains(cat),
-                "extract_plan.md missing reference_software.md category `{cat}`"
-            );
-        } else if let Some(rest) = trimmed.strip_prefix("### ") {
-            let proj = rest.split_once(". ").map_or(rest, |(_, name)| name).trim();
-            ref_projects += 1;
-            assert!(
-                plan.contains(proj),
-                "extract_plan.md missing reference_software.md project `{proj}`"
-            );
-        }
+    for proj in ["FrankenTorch", "FrankenNetworkX", "NoCompiler"] {
+        assert!(
+            ref_doc.contains(proj),
+            "docs/TODO.md missing reference software entry `{proj}`"
+        );
+        assert!(
+            plan.contains(proj),
+            "extract_plan.md missing reference software project `{proj}`"
+        );
+        ref_projects += 1;
     }
-    assert!(ref_categories >= 1 && ref_projects >= 1);
+    assert!(ref_projects == 3);
     Ok(())
 }
 

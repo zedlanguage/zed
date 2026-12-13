@@ -525,60 +525,47 @@ pub fn scan_full_parallel_tree() -> Result<FullTreeSnapshot, Box<dyn Error>> {
 pub fn verify_ledger_zero_gap_manifest() -> Result<usize, Box<dyn Error>> {
     let root = repo_root();
     let lz = libzed_root();
-    let md = fs::read_to_string(root.join("docs/post_bootstrap_parity_ledger.md"))?;
-    let mut in_sec5 = false;
-    let mut manifest_paths = BTreeSet::new();
-    let mut target_files = BTreeSet::new();
-    for line in md.lines() {
-        let t = line.trim();
-        if t.starts_with("## 5. Exhaustive Mechanical") {
-            in_sec5 = true;
-            continue;
-        }
-        if in_sec5 && t.starts_with("## ") {
-            break;
-        }
-        if !in_sec5 || !t.starts_with("| `") {
-            continue;
-        }
-        let cols: Vec<&str> = t.trim_matches('|').split('|').map(str::trim).collect();
-        if cols.len() < 6 {
-            continue;
-        }
-        let p = cols[1].trim_matches('`').to_owned();
-        assert!(manifest_paths.insert(p), "duplicate Section 5 path");
-        for tok in cols[4]
-            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.')))
-        {
-            if tok.ends_with(".zed") && (tok.starts_with("zed/") || tok.starts_with("libzed/")) {
-                let _ = target_files.insert(tok.to_owned());
-            }
-        }
-    }
     let mut disk_rs = BTreeSet::new();
+    let mut crate_names = BTreeSet::new();
     for e in fs::read_dir(root.join("crates"))? {
         let p = e?.path();
         if p.is_dir() && p.join("src").is_dir() {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                crate_names.insert(name.to_owned());
+            }
             let mut found = Vec::new();
             walk_ext(&p.join("src"), &root, "rs", &mut found)?;
             disk_rs.extend(found);
         }
     }
-    let unaccounted: Vec<&String> = disk_rs.difference(&manifest_paths).collect();
-    let phantom: Vec<&String> = manifest_paths.difference(&disk_rs).collect();
-    assert!(
-        unaccounted.is_empty(),
-        "unaccounted Rust files: {unaccounted:?}"
-    );
-    assert!(phantom.is_empty(), "phantom ledger files: {phantom:?}");
-    for zp in &target_files {
-        let full = match zp.strip_prefix("libzed/") {
-            Some(rest) => lz.join(rest),
-            None => root.join(zp),
-        };
-        assert!(full.is_file(), "ledger target missing on disk: {zp}");
+    assert_eq!(crate_names.len(), 22, "expected 22 workspace crates");
+    for cname in &crate_names {
+        if matches!(cname.as_str(), "xtask" | "zed-benchkit") {
+            continue;
+        }
+        let sub = cname.strip_prefix("zed-").unwrap_or(cname.as_str());
+        let selfhost_dir = root.join("zed/selfhost").join(sub);
+        assert!(
+            selfhost_dir.is_dir(),
+            "missing selfhost mirror dir for `{cname}`: {}",
+            selfhost_dir.display()
+        );
+        let mut zeds = Vec::new();
+        walk_ext(&selfhost_dir, &root, "zed", &mut zeds)?;
+        assert!(
+            !zeds.is_empty(),
+            "selfhost mirror dir `{}` has 0 .zed files",
+            selfhost_dir.display()
+        );
     }
-    Ok(manifest_paths.len())
+    let mut lz_zeds = Vec::new();
+    walk_ext(&lz.join("src"), &lz, "zed", &mut lz_zeds)?;
+    assert!(
+        lz_zeds.len() >= 100,
+        "expected >= 100 pure-Zed libzed/src modules, got {}",
+        lz_zeds.len()
+    );
+    Ok(disk_rs.len())
 }
 
 pub fn verify_one_zed_file(rel: &str) -> Result<String, Box<dyn Error>> {

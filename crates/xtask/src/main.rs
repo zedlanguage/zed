@@ -3,7 +3,7 @@
 //! Replaces brittle bash scripts with a small, typed Rust utility enforcing:
 //! - Strict acyclicity and layer discipline across Cargo workspace crates.
 //! - Zero `dylib` crate-type hacks and zero `ignore-interior-mutability` exemptions.
-//! - Strict acyclicity, valid `needs`, and transitive reduction of `docs/plan_dag.md`.
+//! - Strict acyclicity, valid `needs`, and transitive reduction of `docs/plan_dag.md` when present.
 //! - Consolidated `--all-features` per-file `>= 95.0%` unrounded R/F/L coverage enforcement.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +42,7 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Task {
-    /// Verify workspace crate DAG, lint hygiene, and `docs/plan_dag.md` integrity.
+    /// Verify workspace crate DAG, lint hygiene, and optional `docs/plan_dag.md` integrity.
     CheckDag,
     /// Run check-dag, fmt, clippy, unit+doc tests, and rustdoc.
     Check,
@@ -295,23 +295,31 @@ pub(crate) fn run_task_with(
     match task {
         Task::CheckDag => {
             let crates = check_workspace_dag(root)?;
-            let plan = check_plan_dag(root)?;
-            println!(
-                "check-dag OK: {crates} workspace crates (6-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions); plan_dag.md has {} rows ({} done, {} verified, {} verifying, {} active, {} ready, 0 cycles, 0 redundant edges) and {} module sub-DAGs ({} sub-nodes, {} done, 0 cycles, 0 redundant edges)",
-                plan.total,
-                plan.done,
-                plan.verified,
-                plan.verifying,
-                plan.active,
-                plan.ready,
-                plan.sub_parents,
-                plan.sub_total,
-                plan.sub_done
-            );
+            if root.join("docs/plan_dag.md").exists() {
+                let plan = check_plan_dag(root)?;
+                println!(
+                    "check-dag OK: {crates} workspace crates (6-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions); plan_dag.md has {} rows ({} done, {} verified, {} verifying, {} active, {} ready, 0 cycles, 0 redundant edges) and {} module sub-DAGs ({} sub-nodes, {} done, 0 cycles, 0 redundant edges)",
+                    plan.total,
+                    plan.done,
+                    plan.verified,
+                    plan.verifying,
+                    plan.active,
+                    plan.ready,
+                    plan.sub_parents,
+                    plan.sub_total,
+                    plan.sub_done
+                );
+            } else {
+                println!(
+                    "check-dag OK: {crates} workspace crates (6-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions; plan_dag.md retired)"
+                );
+            }
         }
         Task::Check => {
             check_workspace_dag(root)?;
-            check_plan_dag(root)?;
+            if root.join("docs/plan_dag.md").exists() {
+                check_plan_dag(root)?;
+            }
             for &(args, envs) in CHECK_COMMANDS {
                 run_cmd_with(exec, root, "cargo", args, envs)?;
             }

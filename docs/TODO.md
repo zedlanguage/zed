@@ -8,7 +8,7 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 
 ### 1.1 Cross-Review Convergence & Legacy Tracking Cleanup
 - [ ] **Batch 2B & Round 3 `/cross-review` closure:** Land remaining confirmed fixes across Rust, `zed/selfhost/`, `verify/lean/`, and `docs/site/`, re-verify `>= 95.0%` unrounded per-file coverage, 4-way differential parity, and pinned Core-0 hardware-PMU scaling suites, and converge to unanimous `VERDICT: READY`.
-- [ ] **Atomic legacy tracking cleanup (post-Round-3):** Remove legacy implementation-order ledgers (`docs/plan_dag.md`, `docs/post_bootstrap_parity_ledger.md`, `docs/reference_software.md`, `docs/FUTURE_TODO.md`) and update `xtask` / workspace audit tests atomically once Round 3 closes.
+- [x] **Atomic legacy tracking cleanup:** Removed legacy implementation-order ledgers (`docs/plan_dag.md`, `docs/post_bootstrap_parity_ledger.md`, `docs/reference_software.md`, `docs/FUTURE_TODO.md`) and updated `xtask` / workspace audit tests to verify live workspace structure directly against `docs/TODO.md` and `zed/selfhost/`.
 
 ### 1.2 Canonical 4-Space Indentation Reformat
 - [ ] **Update `CanonFmt` to 4-space indentation:** Switch canonical indentation in `zed-syntax` and its pure-Zed mirror (`zed/selfhost/syntax/`) from 2 spaces to 4 spaces while preserving 110-column wrapping and idempotence (`canon(canon(x)) == canon(x)`).
