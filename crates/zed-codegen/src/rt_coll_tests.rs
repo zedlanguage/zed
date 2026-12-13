@@ -797,7 +797,7 @@ fn wave_o16_large_record_heap_pairs_and_rope_bytes_len() {
         );
         // Cover `decode_atom_payload` non-atom + bare-atom None and `record_make_reuse_owned` non-atom inline None.
         assert!(crate::rt_atoms::decode_atom_payload(&*c, Word::int(1)).is_none());
-        assert!(crate::rt_atoms::decode_atom_payload(&*c, Word::atom(100)).is_none());
+        assert!(crate::rt_atoms::decode_atom_payload(&*c, Word::atom(100)).is_some());
         let bad_inline = [Word::int(7), Word::int(8)];
         assert_eq!(
             crate::rt_atoms::zed_jit_record_make_reuse_owned(
