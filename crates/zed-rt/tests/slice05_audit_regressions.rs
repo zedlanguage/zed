@@ -35,7 +35,7 @@ fn s5_01_self_set_tuple_and_array_no_rc_cycle_and_oom_rollback() -> TestRes {
         let probe_bytes = {
             let mut p = RtHeap::new();
             let x = p.alloc_tuple(&[Word::int(1), Word::int(2)])?;
-            let y = p.alloc_rope_str("payload")?;
+            let y = p.alloc_rope_str("heap-allocated-oom-rollback-payload")?;
             let bytes = p.stats().live_bytes;
             p.dec_rc(y)?;
             p.dec_rc(x)?;
@@ -43,7 +43,7 @@ fn s5_01_self_set_tuple_and_array_no_rc_cycle_and_oom_rollback() -> TestRes {
         };
         let mut cap = RtHeap::with_memory_limit(probe_bytes);
         let x = cap.alloc_tuple(&[Word::int(1), Word::int(2)])?;
-        let y = cap.alloc_rope_str("payload")?;
+        let y = cap.alloc_rope_str("heap-allocated-oom-rollback-payload")?;
         cap.inc_rc(x)?;
         assert!(matches!(
             cap.tuple_set_or_reuse(x, 0, y),

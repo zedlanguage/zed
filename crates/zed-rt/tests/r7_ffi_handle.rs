@@ -746,8 +746,8 @@ fn validation_edges_atoms_and_blake3_digest_determinism() -> Result<(), Box<dyn 
     // Cross-heap error protection: pinning on heap A and releasing with heap B fails cleanly.
     let mut heap_a = RtHeap::new();
     let mut heap_b = RtHeap::new();
-    let word_a = heap_a.alloc_bytes_owned(b"alpha")?;
-    let _seed_b = heap_b.alloc_bytes_owned(b"beta")?;
+    let word_a = heap_a.alloc_bytes_owned(b"alpha-heap-owned-pinned-payload-a")?;
+    let _seed_b = heap_b.alloc_bytes_owned(b"beta-heap-owned-pinned-payload-b")?;
     // Registering with wrong heap fails cleanly.
     assert!(matches!(
         reg.register_with_pinned_word(

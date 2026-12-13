@@ -630,6 +630,11 @@ fn lld_link_uses_safe_icf_and_never_unsafe_icf_all() {
     );
     assert!(lld_args.iter().any(|a| a == OsStr::new("-Wl,--as-needed")));
     assert!(lld_args.iter().any(|a| a == OsStr::new("-Wl,--strip-all")));
+    assert!(
+        lld_args
+            .iter()
+            .any(|a| a == OsStr::new("-Wl,--build-id=none"))
+    );
 
     let sys_cfg = LinkConfig {
         output_path: std::path::PathBuf::from("-dash_out"),
@@ -649,6 +654,11 @@ fn lld_link_uses_safe_icf_and_never_unsafe_icf_all() {
             .any(|a| a.to_string_lossy().contains("--icf"))
     );
     assert!(!sys_args.iter().any(|a| a == OsStr::new("-Wl,--strip-all")));
+    assert!(
+        !sys_args
+            .iter()
+            .any(|a| a == OsStr::new("-Wl,--build-id=none"))
+    );
     assert!(sys_args.iter().any(|a| a == OsStr::new("./-tmp.o")));
     assert!(sys_args.iter().any(|a| a == OsStr::new("./-dash_out")));
 }

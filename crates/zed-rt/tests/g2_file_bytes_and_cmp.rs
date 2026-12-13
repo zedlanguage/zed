@@ -117,12 +117,12 @@ fn file_read_and_write_bytes_cabi_roundtrip_denial_budget_and_errors() -> TestRe
         assert_eq!(zed_rt_live_objects(tiny), 0);
         zed_rt_ctx_free(tiny);
 
-        // Exact alloc_bytes failure during file_read_bytes (remaining budget >= 8 B so host returns
-        // 8 bytes, but BytesBuf + BytesSlice headers exceed remaining budget -> #allocFailed).
+        // Exact alloc_bytes failure during file_read_bytes (remaining budget >= 25 B so host
+        // returns a heap-required > 14 B payload, but BytesBuf + BytesSlice headers exceed budget).
         let tight = zed_rt_ctx_new_with_limits(0, 100, 96, 16);
         let caps3 = PortCaps::deny_all().allow_read("d")?;
         (*tight).set_ports(Box::new(
-            MemoryPortHost::new(caps3).with_file("d/s.bin", b"12345678")?,
+            MemoryPortHost::new(caps3).with_file("d/s.bin", b"0123456789012345678901234")?,
         ));
         let p_s = zed_rt_str_new(tight, b"d/s.bin".as_ptr(), 7);
         assert_eq!(zed_rt_port_file_read_bytes(tight, p_s), alloc_failed);

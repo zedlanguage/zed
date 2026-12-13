@@ -54,6 +54,7 @@ pub mod quant_simd;
 mod root_i64;
 pub mod rt_archive;
 mod rt_archive_abi;
+mod rt_archive_prune;
 mod rt_archive_src;
 pub mod rt_arith;
 pub mod rt_atoms;

@@ -145,6 +145,7 @@ fn build_link_args_with_libs(
     args.push(OsString::from("-Wl,--as-needed"));
     if config.strip {
         args.push(OsString::from("-Wl,--strip-all"));
+        args.push(OsString::from("-Wl,--build-id=none"));
     }
     args.push(safe_cc_path(tmp_obj).into_os_string());
     args.push(safe_cc_path(archive_path).into_os_string());

@@ -205,6 +205,7 @@ fn ensure_runtime_archive_with_rustc(
         cache_root,
         &final_dir,
         &final_path,
+        rustc_ver,
         &cargo_toml,
         &lib_rs,
     )?;
@@ -235,7 +236,7 @@ pub(crate) fn compute_archive_key(
     lib_rs: &str,
 ) -> Result<String, CodegenError> {
     let mut hasher = Hasher::new(Domain::Module);
-    hasher.write_str("zed-aot-rt-v3");
+    hasher.write_str("zed-aot-rt-v4");
     hasher.write_bytes(rustc_ver);
     hasher.write_str(cargo_toml);
     hasher.write_str(lib_rs);
@@ -329,11 +330,20 @@ pub(crate) fn install_built_archive(
     Ok(())
 }
 
+pub(crate) fn archive_encoded_rustflags(rustc_ver: &[u8]) -> OsString {
+    let mut flags = String::from("-C\x1fforce-unwind-tables=no");
+    if String::from_utf8_lossy(rustc_ver).contains("nightly") {
+        flags.push_str("\x1f-Z\x1flocation-detail=none");
+    }
+    OsString::from(flags)
+}
+
 fn build_archive_into(
     ws_root: &Path,
     cache_root: &Path,
     final_dir: &Path,
     final_path: &Path,
+    rustc_ver: &[u8],
     cargo_toml: &str,
     lib_rs: &str,
 ) -> Result<(), CodegenError> {
@@ -346,14 +356,15 @@ fn build_archive_into(
     let target_dir = stage.join("target");
     let cargo_bin = resolve_toolchain_bin("CARGO", "cargo");
     let rustc_bin = resolve_toolchain_bin("RUSTC", "rustc");
+    let encoded_flags = archive_encoded_rustflags(rustc_ver);
     let out = Command::new(&cargo_bin)
         .args(["build", "--offline", "--release", "--lib"])
         .current_dir(&stage)
         .env("CARGO_TARGET_DIR", &target_dir)
         .env("RUSTC", &rustc_bin)
+        .env("CARGO_ENCODED_RUSTFLAGS", &encoded_flags)
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("LLVM_PROFILE_FILE")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .output()
@@ -366,6 +377,10 @@ fn build_archive_into(
     }
 
     let built = target_dir.join("release/libzed_aot_rt.a");
+    if let Err(err) = crate::rt_archive_prune::prune_archive_panic_backtrace_roots(&built) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(io_err(err));
+    }
     let tmp_dst = final_dir.join(format!("libzed_aot_rt.a.tmp.{pid}.{seq}"));
     let res = install_built_archive(&built, final_dir, &tmp_dst, final_path).map_err(io_err);
     let _ = fs::remove_dir_all(&stage);
@@ -377,7 +392,20 @@ fn build_archive_into(
 
 #[cfg(test)]
 mod tests {
-    use super::{OsString, query_rustc_version, query_rustc_version_from};
+    use super::{
+        OsString, archive_encoded_rustflags, query_rustc_version, query_rustc_version_from,
+    };
+
+    #[test]
+    fn archive_encoded_rustflags_gates_nightly_z_flags() {
+        let stable = archive_encoded_rustflags(b"rustc 1.90.0 (abc 2026-01-01)");
+        assert_eq!(stable, OsString::from("-C\x1fforce-unwind-tables=no"));
+        let nightly = archive_encoded_rustflags(b"rustc 1.102.0-nightly (59cbdee2e 2026-11-17)");
+        let s = nightly.to_string_lossy();
+        assert!(s.contains("force-unwind-tables=no"));
+        assert!(s.contains("location-detail=none"));
+        assert!(!s.contains("fmt-debug=none"));
+    }
 
     #[test]
     fn query_rustc_version_handles_ok_empty_and_non_exec_paths() {
