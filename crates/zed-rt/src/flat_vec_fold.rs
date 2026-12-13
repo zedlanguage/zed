@@ -57,11 +57,10 @@ fn reduce_flat_f64_serial(slice: &[f64], cfg: ParFoldCfg) -> FoldOut {
         )
         .finish(),
         par_fold_policy::EXACT_F64 => {
-            let mut acc = ExactF64Acc::default();
-            for &x in slice {
-                acc.add_f64(canon_f64(x));
-            }
-            acc.finish()
+            reduce_canonical_leaf(slice, &|&x| ExactF64Acc::from_f64(canon_f64(x)), &|a, b| {
+                a.combine(&b)
+            })
+            .to_f64()
         }
         _ => {
             let op = decode_f64_op(cfg.op).unwrap_or(F64ReduceOp::Add);
