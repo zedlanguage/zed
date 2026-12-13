@@ -421,3 +421,7 @@ pub(super) fn i64_proved_no_overflow(
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "slp_vec_tests.rs"]
+mod tests;

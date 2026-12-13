@@ -365,3 +365,7 @@ impl<M: Module> FuncLowerCtx<'_, '_, M> {
         intern_blob_in_func(self, bytes)
     }
 }
+
+#[cfg(test)]
+#[path = "ssa_slp_tests.rs"]
+mod tests;
