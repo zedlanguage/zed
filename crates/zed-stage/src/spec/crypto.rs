@@ -464,13 +464,15 @@ fn ast_type_is_secret(ast: &AstArena, root: AstTypeId, interner: &Interner) -> b
 
 fn facet_is_secret(ast: &AstArena, facet: SymId, args: &[CallArg], interner: &Interner) -> bool {
     match interner.resolve(facet) {
-        Some("secret") => true,
+        Some("secret" | "untrusted") => true,
         Some("taint") => args.iter().any(|a| {
             a.value.is_some_and(|v| match ast.expr(v) {
-                Some(Expr::Atom(s) | Expr::Name(s)) => interner.resolve(*s) == Some("secret"),
+                Some(Expr::Atom(s) | Expr::Name(s)) => {
+                    matches!(interner.resolve(*s), Some("secret" | "untrusted"))
+                }
                 Some(Expr::String(s)) => interner
                     .resolve(*s)
-                    .is_some_and(|raw| raw.trim_matches('"') == "secret"),
+                    .is_some_and(|raw| matches!(raw.trim_matches('"'), "secret" | "untrusted")),
                 _ => false,
             })
         }),

@@ -403,6 +403,11 @@ impl BodyWalker<'_, '_> {
                 SpecArg::Dynamic
             };
         }
+        for (slot, pdef) in info.param_defs.iter().enumerate() {
+            if pdef.is_some_and(|d| self.env.crypto.secret_defs.contains(&d)) {
+                raw[slot] = SpecArg::Dynamic;
+            }
+        }
         raw
     }
 }

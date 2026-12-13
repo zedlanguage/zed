@@ -290,7 +290,7 @@ fn rewrite_bool_and_or(
     if is_bool_val(arena, carrier, a, id_val) {
         return Some(b);
     }
-    if is_bool_val(arena, carrier, a, abs_val) && (carrier == SymCarrier::Bool || pure(b)) {
+    if is_bool_val(arena, carrier, a, abs_val) && pure(b) {
         return Some(bool_const(arena, carrier, abs_val));
     }
     if is_bool_val(arena, carrier, b, id_val) {

@@ -324,7 +324,8 @@ fn emit_pow_node(
 ) -> Result<ValueId, SymRefusal> {
     let va = lowered.get(&a).copied().unwrap_or(ValueId(0));
     if let Some(exp) = exact_int_exp(arena, b) {
-        if let Some(n) = exp.to_i64()
+        if !matches!(fact.ty, ZirType::F64 | ZirType::F32)
+            && let Some(n) = exp.to_i64()
             && (2..=16).contains(&n)
         {
             return emit_small_pow_mul(builder, rid, va, n as u32, fact, span);

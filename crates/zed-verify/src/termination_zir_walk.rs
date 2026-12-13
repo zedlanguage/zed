@@ -5,7 +5,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
 use zed_zir::{
     ApplyTarget, ConstVal, FuncId, IdSpan, NodeId, NodeKind, PrimOp, RegionId, ValueId,
-    ValueOrigin, ZirModule,
+    ValueOrigin, ZirModule, ZirType,
 };
 
 use crate::linear::LinearIneq;
@@ -121,7 +121,9 @@ pub(crate) fn extract_member_facts(
     if let Some(root) = module.regions.get(body) {
         for (idx, &vid) in root.params.iter().enumerate() {
             let p = idx as u32;
-            state.models.insert(vid, ValModel::Param(p));
+            if !is_non_int_numeric(module, vid) {
+                state.models.insert(vid, ValModel::Param(p));
+            }
             let (lo, hi) = extract_edge_fact_interval(module, vid);
             if let Some(l) = lo {
                 state.facts.param_cand_lo.insert(p, l);
@@ -338,6 +340,8 @@ impl ZirWalkState<'_> {
             self.facts.has_open_range = true;
         }
         if let Some(&out) = outputs.first()
+            && !is_non_int_numeric(self.module, out)
+            && !inputs.iter().any(|&v| is_non_int_numeric(self.module, v))
             && let Some(m) = eval_prim_model(op, inputs, &self.models, &mut self.arena)
         {
             self.models.insert(out, m);
@@ -457,7 +461,7 @@ impl ZirWalkState<'_> {
             return (None, None, None, None);
         };
         let ins = self.module.node_inputs(node).unwrap_or(&[]);
-        if ins.len() != 2 {
+        if ins.len() != 2 || ins.iter().any(|&v| is_non_int_numeric(self.module, v)) {
             return (None, None, None, None);
         }
         let (Some((lm, lc)), Some((rm, rc))) = (
@@ -484,4 +488,10 @@ impl ZirWalkState<'_> {
             _ => (None, None, None, None),
         }
     }
+}
+
+pub(crate) fn is_non_int_numeric(module: &ZirModule, vid: ValueId) -> bool {
+    module
+        .edge_fact(vid)
+        .is_some_and(|f| matches!(f.ty, ZirType::F64 | ZirType::F32 | ZirType::Rat))
 }

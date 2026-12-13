@@ -401,7 +401,7 @@ fn eval_shift_metered(
     }
     let two = Int::from(2);
     if pow_exceeds_bit_budget(&two, b, max_pow_bits) {
-        if !is_shl {
+        if !is_shl && b.to_u64().is_none_or(|sh| sh >= a.bit_len()) {
             return Ok(ConstVal::Int(if a.is_negative() {
                 Int::from(-1)
             } else {

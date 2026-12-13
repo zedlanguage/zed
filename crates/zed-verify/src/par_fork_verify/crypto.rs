@@ -275,6 +275,9 @@ fn propagate_secret_values_linear(module: &ZirModule, secrets: &mut FastHashSet<
         push_child_regions(module, node.kind, &mut child_buf);
         for &crid in &child_buf {
             if let Some(reg) = module.regions.get(crid) {
+                for &inner_nid in &reg.nodes {
+                    push_checked(&mut edges, nv, num_vals + inner_nid.index(), total);
+                }
                 for &pv in &reg.params {
                     push_checked(&mut edges, nv, pv.index(), total);
                 }

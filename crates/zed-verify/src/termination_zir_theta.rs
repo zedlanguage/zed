@@ -9,6 +9,7 @@ use crate::termination_zir_ineq::{
     AffineArena, FlatArg, ValModel, build_theta_order_ineqs, eval_prim_model,
 };
 use crate::termination_zir_theta_check::{apply_pred_assumption, finalize_theta_leaf};
+use crate::termination_zir_walk::is_non_int_numeric;
 
 const MAX_THETA_PATHS: usize = 256;
 
@@ -112,7 +113,7 @@ pub(crate) fn extract_theta_info(module: &ZirModule, body: RegionId) -> ZirTheta
     info.param_count = param_count;
     info.path_overflow = false;
     let mut arena = AffineArena::default();
-    let mut work = vec![build_init_frame(body, &root_reg.params, param_count)];
+    let mut work = vec![build_init_frame(module, body, &root_reg.params)];
     let mut visited = 0usize;
     while let Some(mut frame) = work.pop() {
         visited += 1;
@@ -144,16 +145,18 @@ pub(crate) fn extract_theta_info(module: &ZirModule, body: RegionId) -> ZirTheta
     info
 }
 
-fn build_init_frame(body: RegionId, params: &[ValueId], param_count: u32) -> ThetaFrame {
+fn build_init_frame(module: &ZirModule, body: RegionId, params: &[ValueId]) -> ThetaFrame {
     let mut init = ThetaFrame {
         region: body,
-        next_var: param_count,
+        next_var: params.len() as u32,
         ..ThetaFrame::default()
     };
     for (idx, &p_vid) in params.iter().enumerate() {
         let p = idx as u32;
         init.local_vals.insert(p_vid);
-        init.models.insert(p_vid, ValModel::Param(p));
+        if !is_non_int_numeric(module, p_vid) {
+            init.models.insert(p_vid, ValModel::Param(p));
+        }
         init.slot_origin.insert(p_vid, ThetaSlot::Param(p));
         init.slot_var.insert(ThetaSlot::Param(p), p);
         init.arr_base.insert(p_vid, p);
@@ -219,7 +222,7 @@ fn step_theta_node(
                 }
             }
         }
-        NodeKind::Prim(op) => step_theta_prim(op, inputs, outputs, frame, arena),
+        NodeKind::Prim(op) => step_theta_prim(module, op, inputs, outputs, frame, arena),
         NodeKind::Gamma { branches } => {
             if let Some(&pred) = inputs.first() {
                 let fwd = inputs.get(1..).unwrap_or(&[]).to_vec();
@@ -270,6 +273,7 @@ fn copy_val_state(frame: &mut ThetaFrame, src: ValueId, dst: ValueId) {
 }
 
 fn step_theta_prim(
+    module: &ZirModule,
     op: PrimOp,
     inputs: &[ValueId],
     outputs: &[ValueId],
@@ -279,7 +283,9 @@ fn step_theta_prim(
     let Some(&out) = outputs.first() else {
         return;
     };
-    if let Some(m) = eval_prim_model(op, inputs, &frame.models, arena) {
+    let non_int =
+        is_non_int_numeric(module, out) || inputs.iter().any(|&v| is_non_int_numeric(module, v));
+    if !non_int && let Some(m) = eval_prim_model(op, inputs, &frame.models, arena) {
         frame.models.insert(out, m);
     }
     match op {
@@ -310,7 +316,7 @@ fn step_theta_prim(
             frame.bool_preds.insert(out, BoolPred::And(vec![p0, p1]));
         }
         PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge | PrimOp::Eq | PrimOp::Ne
-            if inputs.len() == 2 =>
+            if inputs.len() == 2 && !non_int =>
         {
             let pred = build_theta_cmp_pred(op, inputs[0], inputs[1], frame, arena);
             frame.bool_preds.insert(out, pred);

@@ -153,12 +153,31 @@ fn decide_rules_1_to_3_or_stage_memo(
     let s_val = estimate_value_bytes(module, nid);
     let s_code = estimate_code_bytes(node.kind);
 
+    let is_untrusted = lat.node_untrusted[nid.index()];
     if stratum == ChangeStratum::Static {
+        if is_untrusted && profile.max_untrusted_entries == 0 {
+            return mk_remark(
+                nid,
+                stratum,
+                ReactiveAction::InlineRecompute,
+                0,
+                0,
+                ReactiveReason::MemoBudgetExhausted,
+            );
+        }
         return evaluate_static_node(nid, c_eval, s_val, s_code, profile, budgets);
     }
-    if let Some(lut_rem) =
-        try_finite_domain_lut(module, nid, stratum, c_eval, s_val, spec, profile, budgets)
-    {
+    if let Some(lut_rem) = try_finite_domain_lut(
+        module,
+        nid,
+        stratum,
+        c_eval,
+        s_val,
+        is_untrusted,
+        spec,
+        profile,
+        budgets,
+    ) {
         return lut_rem;
     }
 
@@ -278,12 +297,18 @@ fn try_finite_domain_lut(
     stratum: ChangeStratum,
     c_eval: u64,
     s_val: u64,
+    is_untrusted: bool,
     spec: &WaveRootSpec,
     profile: &ReactivityProfile,
     budgets: &mut BudgetState,
 ) -> Option<ReactiveRemark> {
     let card = estimate_domain_card(module, nid, spec)?;
     if card <= 1 || card > MAX_FINITE_LUT_CARD {
+        return None;
+    }
+    if is_untrusted
+        && (profile.max_untrusted_entries == 0 || card > profile.max_untrusted_entries as u64)
+    {
         return None;
     }
     let s_lut = card.saturating_mul(s_val);

@@ -41,6 +41,10 @@ fn push_gamma_branch_edges(
     edges: &mut Vec<(usize, usize)>,
 ) {
     if let Some(reg) = module.regions.get(br_id) {
+        let num_vals = total.saturating_sub(module.nodes.len());
+        for &inner_nid in &reg.nodes {
+            push_checked(edges, node_v, num_vals + inner_nid.index(), total);
+        }
         for &p in &reg.params {
             push_checked(edges, node_v, p.index(), total);
         }
@@ -63,6 +67,10 @@ fn push_theta_edges(
     edges: &mut Vec<(usize, usize)>,
 ) {
     if let Some(reg) = module.regions.get(body_id) {
+        let num_vals = total.saturating_sub(module.nodes.len());
+        for &inner_nid in &reg.nodes {
+            push_checked(edges, node_v, num_vals + inner_nid.index(), total);
+        }
         for (&inp, &p) in inputs.iter().zip(reg.params.iter()) {
             push_checked(edges, inp.index(), p.index(), total);
         }
@@ -92,6 +100,10 @@ fn push_else_handler_edges(
     edges: &mut Vec<(usize, usize)>,
 ) {
     if let Some(reg) = module.regions.get(reg_id) {
+        let num_vals = total.saturating_sub(module.nodes.len());
+        for &inner_nid in &reg.nodes {
+            push_checked(edges, node_v, num_vals + inner_nid.index(), total);
+        }
         for &p in &reg.params {
             push_checked(edges, node_v, p.index(), total);
         }

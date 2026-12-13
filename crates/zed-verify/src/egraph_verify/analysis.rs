@@ -17,7 +17,6 @@ pub(crate) use super::uf::{EClassUnionFind, unify_sorts};
 use super::uf::{SortUnionFind, sort_err};
 
 const TAG_IEEE_FADD: u32 = 0x1001;
-const TAG_IEEE_FDIV: u32 = 0x1004;
 const TAG_IEEE_FABS: u32 = 0x1006;
 
 /// Monotone bottom-up derived per-term carrier, totality, taint & structural metadata.
@@ -315,8 +314,9 @@ fn derive_term_facts(
         let mut c_nonfin = match node {
             CertNode::ConstF64(f) => !f.is_finite(),
             CertNode::ConstF32(f) => !f.is_finite(),
+            CertNode::Var(_) => sort[idx].is_float(),
             CertNode::Unary(CertUnaryOp::Exp | CertUnaryOp::Log, _) => true,
-            CertNode::Op { tag, .. } if *tag == TAG_IEEE_FDIV => true,
+            CertNode::Op { .. } => c_flt,
             _ => false,
         };
         let mut c_wipe = matches!(node, CertNode::Unary(CertUnaryOp::Wipe, _));
@@ -329,7 +329,14 @@ fn derive_term_facts(
             c_nonfin |= may_be_nan_or_inf[ci];
             c_wipe |= has_wipe[ci];
         });
-        if matches!(node, CertNode::Binary(CertBinOp::Div, _, _)) && c_flt {
+        if c_flt
+            && matches!(
+                node,
+                CertNode::Binary(CertBinOp::Div | CertBinOp::Sub, _, _)
+                    | CertNode::AcMulti(CertAcOp::Add | CertAcOp::Mul, _)
+                    | CertNode::Op { .. }
+            )
+        {
             c_nonfin = true;
         }
         secret[idx] = c_sec;

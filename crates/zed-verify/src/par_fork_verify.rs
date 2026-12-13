@@ -256,9 +256,7 @@ fn verify_par_fork_node(
     if matches!(join_mode, JoinMode::SpeculativeSelect) {
         report.speculative_select_count += 1;
         verify_speculative_arms(module, nid, spec_arm_mask, branches)?;
-    } else if fork_mode != ForkMode::Inline
-        && matches!(join_mode, JoinMode::CancelOnFalse | JoinMode::CancelOnTrue)
-    {
+    } else if fork_mode != ForkMode::Inline {
         verify_cancellable_arms(module, nid, br_ids)?;
     }
     Ok(())
@@ -315,6 +313,9 @@ fn verify_dag_schedule_node(
             node: nid,
             reason: "dynamic ForkGuard on DagSchedule forbidden inside @cryptosafe",
         });
+    }
+    if fork_mode != ForkMode::Inline {
+        verify_cancellable_arms(module, nid, ch_ids)?;
     }
     let n = plan.chunks.len();
     let _reach = validate_dag_acyclic_and_transitive_reduced(schedule_idx, n, &plan.edges)?;

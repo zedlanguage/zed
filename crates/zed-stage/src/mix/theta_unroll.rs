@@ -234,8 +234,7 @@ impl MixEngine<'_> {
         let cont_const = (!self.is_security_isolated(cont_vid))
             .then(|| self.get_const(cont_vid).cloned())
             .flatten();
-        let cont_ssa = cont_const
-            .is_none()
+        let cont_ssa = (!matches!(cont_const, Some(ConstVal::Bool(_))))
             .then(|| self.materialize_val(cont_vid, st.dst_region, st.span));
         let mut next_vals = Vec::with_capacity(next_vids.len());
         let mut next_consts = Vec::with_capacity(next_vids.len());

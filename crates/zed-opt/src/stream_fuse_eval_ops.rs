@@ -69,6 +69,9 @@ pub(super) fn apply_map_row(
             Ok(StreamRow::new(key, row.val, row.weight))
         }
         StreamMapOp::KeyMod { modulus } => {
+            if modulus == 0 || (row.key == i64::MIN && modulus == -1) {
+                return Err(tag);
+            }
             let key = row.key.rem_euclid(modulus);
             Ok(StreamRow::new(key, row.val, row.weight))
         }
