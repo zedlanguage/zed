@@ -55,6 +55,8 @@ import codegen.ssa_ctrl.{ssa_ctrl_helpers_wired};
 
 import codegen.ssa_fast_ops.{is_pos_pow2_i64};
 
+import codegen.ssa_flat_map.{flat_map_slot_size};
+
 import codegen.ssa_lower.{lower_module};
 
 import codegen.ssa_lower_fuel.{fuel_subsystem_summary, widen_zir_for_fuel};
@@ -66,6 +68,8 @@ import codegen.ssa_prim.{prim_opcode};
 import codegen.ssa_restitute.{restitute_ops_wired};
 
 import codegen.ssa_share.{analyze_and_verify_share_plan, derive_share_roots};
+
+import codegen.ssa_small_inline.{small_inline_cap};
 
 import codegen.str_ops.{declare_str_rt_symbols, str_prim_symbol};
 
@@ -221,6 +225,8 @@ shard3_umbrella_smoke() -> int {
     && simd_facade_smoke()
     && ssa_ctrl_helpers_wired()
     && is_pos_pow2_i64(8)
+    && flat_map_slot_size() == 40
+    && small_inline_cap() == 14
     && restitute_ops_wired()
     && f_sum[1] == 8
     && syms.total_declared >= 74;
