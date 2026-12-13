@@ -18,7 +18,7 @@ import opt.ml_view.{
 
 import zir.arr.{OptInt, contains_int, get_int, sort_dedup_ints};
 
-import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
@@ -110,7 +110,7 @@ local direct_acc_slots(v: MlView, reg: Region, ind: [ValueId]) -> [AccSlot] {
       #some((#tupleMake, _)) -> true,
       _ -> false,
     };
-    out' = if nxt == p || contains_int(ind, p) || is_packed { out } else {
+    out' = if nxt == p || contains_int(ind, p) || ml_view_is_const(v, nxt) || is_packed { out } else {
       out.push(AccSlot(acc: p, next: nxt))
     };
   }.out
@@ -206,7 +206,50 @@ local first_input(m: ZirModule, nid: NodeId) -> OptInt = match zir_node_inputs(m
   #some(ins) -> if ins.len == 0 then #none else #some(get_int(ins, 0, -1)),
 };
 
-/// The `Theta` whose result [vid] carries, looking through projections and guarding `Gamma`
+/// Resolves a branch result value through forwarded `Gamma` inputs when it is a `RegionParam` of [rid].
+local resolve_gamma_branch_val(v: MlView, gamma_nid: NodeId, rid: RegionId, res: ValueId) -> ValueId = if
+  res < 0 || res >= v.m.values.len { res } else {
+  vd = v.m.values[res] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  match vd.origin {
+    #regionParam(pr, pi) -> if pr == rid {
+      match zir_node_inputs(v.m, gamma_nid) {
+        #none -> res,
+        #some(ins) -> if pi + 1 < ins.len then get_int(ins, pi + 1, res) else res,
+      }
+    } else { res },
+    _ -> res,
+  }
+};
+
+/// Finds the first non-constant produced branch result at output slot [out_idx] of `Gamma` [gamma_nid].
+local first_gamma_branch_val(v: MlView, gamma_nid: NodeId, branches: IdSpan, out_idx: int) -> OptInt = match
+  zir_region_pool_slice(v.m, branches) {
+  #none -> #none,
+  #some(rs) -> loop i {
+    initial .found: OptInt = #none;
+    while i < rs.len && match found { #none -> true, #some(_) -> false };
+    rid = get_int(rs, i, -1);
+    cand = match ml_get_region(v.m, rid) {
+      #none -> #none,
+      #some(reg) -> if out_idx >= 0 && out_idx < reg.results.len {
+        rv = resolve_gamma_branch_val(v, gamma_nid, rid, get_int(reg.results, out_idx, -1));
+        if !ml_view_is_const(v, rv) && match ml_view_producer(v, rv) { #some(_) -> true, #none -> false } {
+          #some(rv)
+        } else { #none }
+      } else { #none },
+    };
+    found' = cand;
+  }.found,
+};
+
+/// Returns the `(node, output_index)` producing [vid], or `#none`.
+local value_node_output(v: MlView, vid: ValueId) -> #none | #some((NodeId, int)) = if vid < 0
+  || vid >= v.m.values.len { #none } else {
+  vd = v.m.values[vid] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+  match vd.origin { #nodeOutput(node, idx) -> #some((node, idx)), #regionParam(_, _) -> #none }
+};
+
+/// The `Theta` whose result [vid] carries, looking through projections and guarding `Gamma`s
 /// (`MlView::loop_of`).
 ///
 /// ## Params
@@ -219,16 +262,16 @@ ml_view_loop_of(v: MlView, vid: ValueId) -> OptInt = loop step {
   initial cur: OptInt = #some(vid);
   initial .res: OptInt = #none;
   initial done = false;
-  while step < 6 && !done;
+  while step < 8 && !done;
   match cur {
     #none -> {
       done' = true;
     },
-    #some(cv) -> match ml_view_producer(v, cv) {
+    #some(cv) -> match value_node_output(v, cv) {
       #none -> {
         done' = true;
       },
-      #some(nid) -> match ml_get_node(v.m, nid) {
+      #some((nid, out_idx)) -> match ml_get_node(v.m, nid) {
         #none -> {
           done' = true;
         },
@@ -237,9 +280,14 @@ ml_view_loop_of(v: MlView, vid: ValueId) -> OptInt = loop step {
             res' = #some(nid);
             done' = true;
           },
-          #gamma(branches) -> {
-            res' = first_gamma_theta(v, branches);
-            done' = true;
+          #gamma(branches) -> match first_gamma_theta(v, branches) {
+            #some(th) -> {
+              res' = #some(th);
+              done' = true;
+            },
+            #none -> {
+              cur' = first_gamma_branch_val(v, nid, branches, out_idx);
+            },
           },
           (#prim(#arrayGet) | #prim(#tupleGet(_)) | #prim(#recordGet(_))) -> {
             cur' = first_input(v.m, nid);

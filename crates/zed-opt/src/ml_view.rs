@@ -208,7 +208,7 @@ impl<'m> MlView<'m> {
         let ind = self.inductions(body);
         let mut out = Vec::new();
         for (&p, &next) in region.params.iter().zip(nexts) {
-            if next == p || ind.contains(&p) {
+            if next == p || ind.contains(&p) || self.is_const(next) {
                 continue;
             }
             if matches!(
@@ -255,23 +255,44 @@ impl<'m> MlView<'m> {
 
     /// The `Theta` whose result `v` carries, looking through state
     /// projections, the record packing a Form 2 loop result, and the
-    /// guarding `Gamma` that wraps every lowered loop.
+    /// guarding `Gamma`(s) that wrap every lowered loop.
     pub(crate) fn loop_of(&self, v: ValueId) -> Option<NodeId> {
         let mut cur = v;
-        for _ in 0..6 {
-            let nid = self.producer(cur)?;
+        for _ in 0..8 {
+            let ValueOrigin::NodeOutput { node: nid, index } = self.m.values.get(cur)?.origin
+            else {
+                return None;
+            };
             match self.m.nodes.get(nid)?.kind {
                 NodeKind::Theta { .. } => return Some(nid),
                 NodeKind::Gamma { branches } => {
                     let regions = self.m.gamma_branches(branches)?;
-                    return regions.iter().find_map(|&r| {
+                    if let Some(th) = regions.iter().find_map(|&r| {
                         self.m.regions.get(r)?.nodes.iter().copied().find(|&n| {
                             matches!(
                                 self.m.nodes.get(n).map(|x| x.kind),
                                 Some(NodeKind::Theta { .. })
                             )
                         })
-                    });
+                    }) {
+                        return Some(th);
+                    }
+                    let fwd = self
+                        .m
+                        .node_inputs(nid)
+                        .and_then(|i| i.get(1..))
+                        .unwrap_or(&[]);
+                    let out_idx = usize::from(index);
+                    cur = regions.iter().find_map(|&r| {
+                        let res = *self.m.regions.get(r)?.results.get(out_idx)?;
+                        let cand = match self.m.values.get(res).map(|d| d.origin) {
+                            Some(ValueOrigin::RegionParam { region, index: pi }) if region == r => {
+                                fwd.get(usize::from(pi)).copied().unwrap_or(res)
+                            }
+                            _ => res,
+                        };
+                        (!self.is_const(cand) && self.producer(cand).is_some()).then_some(cand)
+                    })?;
                 }
                 NodeKind::Prim(PrimOp::ArrayGet | PrimOp::TupleGet(_) | PrimOp::RecordGet(_)) => {
                     cur = *self.m.node_inputs(nid)?.first()?;
