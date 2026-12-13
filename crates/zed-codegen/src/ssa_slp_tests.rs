@@ -118,8 +118,10 @@ fn ssa_slp_enums_helpers_and_disabled_states_cover_all_branches() {
     let st_off = ModuleSlpState::new(&m, false, None);
     assert!(!st_off.enabled && st_off.crypto_regions.is_empty());
 
-    let mut bundle = BackendKernelBundle::default();
-    bundle.disable_slp = true;
+    let bundle = BackendKernelBundle {
+        disable_slp: true,
+        ..Default::default()
+    };
     let st_dis = ModuleSlpState::new(&m, true, Some(&bundle));
     assert!(!st_dis.enabled);
 

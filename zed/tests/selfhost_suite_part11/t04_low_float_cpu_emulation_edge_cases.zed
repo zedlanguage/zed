@@ -1,0 +1,109 @@
+//! Step 9A/9B low-precision floating-point CPU emulation edge cases: FP4 (`E2M1`), FP6 (`E2M3`), FP8
+//! (`E4M3FN` / `E5M2`), BF16, FP16 (`binary16`), and F128 (double-double high/low pair)
+//! rounding-to-nearest-even (RNE), saturation, NaN, subnormals, and signed zero (`PortCaps = []`).
+
+/// Encodes an IEEE-754 `f32` bit pattern into `BF16` (1-8-7) with round-to-nearest-even (RNE) and quiet-NaN
+/// canonicalization.
+f32_bits_to_bf16_rne(bits: int) -> int {
+  exp = bitAnd(shr(bits, 23), 255);
+  mant = bitAnd(bits, 8388607);
+  if exp == 255 && mant != 0 { bitOr(shr(bits, 16), 64) } else {
+    lsb = bitAnd(shr(bits, 16), 1);
+    bias = 32767 + lsb;
+    bitAnd(shr(bits + bias, 16), 65535)
+  }
+} test {
+  1065353216 -> 16256,
+  3212836864 -> 49024,
+  2139095040 -> 32640,
+  2143289344 -> 32704,
+  0 -> 0,
+  2147483648 -> 32768,
+}
+
+/// Decodes an OCP MX `FP4 E2M1` 4-bit code (`s[3] e[2:1] m[0]`, bias=1) to scaled integer `value * 2` (exact
+/// half-unit integers in `[-12..=12]`, no Inf/NaN).
+fp4_e2m1_decode_x2(code: int) -> int {
+  c = bitAnd(code, 15);
+  sign = shr(c, 3);
+  exp = bitAnd(shr(c, 1), 3);
+  mant = bitAnd(c, 1);
+  mag_x2 = match exp { 0 -> mant, 1 -> 2 + mant, 2 -> 4 + mant * 2, _ -> 8 + mant * 4 };
+  if sign == 1 then 0 - mag_x2 else mag_x2
+} test { 0 -> 0, 1 -> 1, 2 -> 2, 3 -> 3, 6 -> 8, 7 -> 12, 15 -> -12, 8 -> 0 }
+
+/// Encodes a scaled integer `x2 = value * 2` into `FP4 E2M1` with RNE tie-breaking and clamping saturation at
+/// `+/-6.0` (`+/-12` in `x2` units).
+fp4_e2m1_encode_sat(x2: int) -> int {
+  sign = if x2 < 0 then 8 else 0;
+  a = if x2 < 0 then 0 - x2 else x2;
+  code = if a == 0 { 0 } else if a == 1 { 1 } else if a == 2 { 2 } else if a == 3 { 3 } else if a <= 5 {
+    4
+  } else if a <= 6 { 5 } else if a <= 9 { 6 } else { 7 };
+  bitOr(sign, code)
+} test { 0 -> 0, 1 -> 1, 12 -> 7, 99 -> 7, -99 -> 15, -3 -> 11 }
+
+/// Encodes a non-negative integer mantissa/exponent pair into `FP8 E4M3FN` (`max finite = 0x7E`,
+/// `NaN = 0x7F`, no Inf — saturating mode clamps overflow to `0x7E`).
+fp8_e4m3fn_sat_byte(sign: int, exp_unbiased: int, mant3: int, is_nan: bool) -> int {
+  s = shl(bitAnd(sign, 1), 7);
+  if is_nan { bitOr(s, 127) } else {
+    eb = exp_unbiased + 7;
+    if eb <= 0 { s } else if eb > 15 || eb == 15 && mant3 >= 7 { bitOr(s, 126) } else {
+      bitOr(s, bitOr(shl(eb, 3), bitAnd(mant3, 7)))
+    }
+  }
+} test {
+  (0, 0, 0, false) -> 56,
+  (1, 0, 0, false) -> 184,
+  (0, 20, 0, false) -> 126,
+  (1, 20, 0, false) -> 254,
+  (0, 0, 0, true) -> 127,
+  (0, -10, 3, false) -> 0,
+}
+
+/// Encodes `FP6 E2M3` 6-bit value (`s[5] e[4:3] m[2:0]`, bias=1, max finite = `7.5`, no Inf/NaN) with
+/// clamping saturation at `0x1F` (pos) / `0x3F` (neg).
+fp6_e2m3_sat(sign: int, exp_unbiased: int, mant3: int) -> int {
+  s = shl(bitAnd(sign, 1), 5);
+  eb = exp_unbiased + 1;
+  if eb < 0 { s } else if eb > 3 { bitOr(s, 31) } else { bitOr(s, bitOr(shl(eb, 3), bitAnd(mant3, 7))) }
+} test { (0, 0, 0) -> 8, (0, 2, 7) -> 31, (0, 9, 0) -> 31, (1, 9, 0) -> 63, (0, -1, 5) -> 5 }
+
+/// Double-double pair `(hi, lo)` representing extended `F128`-class error-free TwoSum accumulation.
+struct DD128 { hi: f64, lo: f64 }
+
+/// Knuth error-free `TwoSum(a, b)` preserving exact rounding residual in `lo`.
+dd_two_sum(a: f64, b: f64) -> DD128 {
+  s = a + b;
+  v = s - a;
+  err = a - (s - v) + (b - v);
+  DD128(hi: s, lo: err)
+}
+
+/// Verifies `TwoSum` captures the exact `1.0` residual lost in `1e16 + 1.0` in `f64`, plus `FP16` subnormal
+/// boundary and `FP4` round-trip parity.
+test_f128_twosum_and_fp4_roundtrip() -> bool {
+  dd = dd_two_sum(1.0e16, 1.0);
+  dd_ok = dd.hi == 1.0e16 && dd.lo == 1.0;
+  fp4_ok = loop i {
+    initial .ok = true;
+    while i < 16 && ok;
+    val = fp4_e2m1_decode_x2(i);
+    rt = fp4_e2m1_encode_sat(val);
+    expected = if i == 8 then 0 else i;
+    ok' = rt == expected;
+  }.ok;
+  dd_ok && fp4_ok
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if f32_bits_to_bf16_rne(1065353216) == 16256
+    && f32_bits_to_bf16_rne(2143289344) == 32704 then 1 else 0;
+  c2 = if fp8_e4m3fn_sat_byte(0, 20, 0, false) == 126
+    && fp8_e4m3fn_sat_byte(0, 0, 0, true) == 127 then 1 else 0;
+  c3 = if fp6_e2m3_sat(1, 9, 0) == 63 && fp6_e2m3_sat(0, -1, 5) == 5 then 1 else 0;
+  c4 = if test_f128_twosum_and_fp4_roundtrip() then 1 else 0;
+  c1 + c2 + c3 + c4
+}

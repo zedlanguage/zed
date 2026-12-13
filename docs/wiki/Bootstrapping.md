@@ -217,6 +217,7 @@ Zed ships a **10-part, 61-module pure-Zed verification suite** plus a **9-module
 | `zed/tests/selfhost_suite_part8/` | 6 | C-parity fast ops, SMT float & bitvector peepholes, backend superopt & ICF, net protocols & tooling, loop generations & primed reads, symbolic units & binary grammars |
 | `zed/tests/selfhost_suite_part9/` | 7 | `arch` platform intrinsics, cross-target linkers, ABI/regalloc/scheduler, `HttpArena` networking, GPU FP/int types, DBSP wavefronts, C-parity & superopt |
 | `zed/tests/selfhost_suite_part10/` | 6 | End-to-end selfhost lowering, codegen/ABI parity, optimizer & verification regressions, stdlib/runtime invariants |
+| `zed/tests/selfhost_suite_part11/` | 6 | Wave O1-A fastdiv/BV peepholes, Wave O4-A horizontal SLP & `@cryptosafe`, 7-target CLI triples, low-float CPU emulation, Z3 domains, oracle & `libzed` rebind |
 | `zed/tests/selfhost_bench_suite/` | 9 | Scaling & performance benchmarks (`b01`–`b08`, `zedc bench --dot-assign --size 64`) plus `b09_negative_controls.zed` (148 tests) |
 
 Run all 10 pure-Zed verification suites plus `selfhost_bench_suite` with strict warning denial and zero test caching:
@@ -235,6 +236,7 @@ for dir in \
   zed/tests/selfhost_suite_part8 \
   zed/tests/selfhost_suite_part9 \
   zed/tests/selfhost_suite_part10 \
+  zed/tests/selfhost_suite_part11 \
   zed/tests/selfhost_bench_suite; do
   matched=0
   for suite in "$dir"/*.zed; do

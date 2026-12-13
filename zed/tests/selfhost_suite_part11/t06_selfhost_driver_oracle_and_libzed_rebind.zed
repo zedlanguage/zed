@@ -1,0 +1,126 @@
+//! Selfhost driver 4-way differential oracle canonicalization, `TargetSpec` digest determinism, and `libzed`
+//! 8-domain qualified import / least-privilege `PortCaps = []` rebind invariants (`PortCaps = []`).
+
+/// Four-way differential execution outputs matching `zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`.
+struct OracleQuad {
+  kernel: Utf8String,
+  jit_pre: Utf8String,
+  jit_post: Utf8String,
+  aot_elf: Utf8String,
+  max_checks: int,
+  aot_bytes: int,
+}
+
+/// Evaluates the 4-way differential oracle contract fail-closed.
+///
+/// Requires exact 4-way canonical equality, `max_checks <= 1`, and `aot_bytes < 1_048_576`.
+oracle_verify_quad(q: OracleQuad) -> #ok | #drift | #dupCheck | #oversize {
+  if q.kernel != q.jit_pre || q.jit_pre != q.jit_post || q.jit_post != q.aot_elf {
+    #drift
+  } else if q.max_checks > 1 { #dupCheck } else if q.aot_bytes >= 1048576 { #oversize } else { #ok }
+} test {
+  OracleQuad(
+    kernel: "int:4",
+    jit_pre: "int:4",
+    jit_post: "int:4",
+    aot_elf: "int:4",
+    max_checks: 1,
+    aot_bytes: 24576,
+  ) -> #ok,
+  OracleQuad(
+    kernel: "int:4",
+    jit_pre: "int:4",
+    jit_post: "int:5",
+    aot_elf: "int:4",
+    max_checks: 1,
+    aot_bytes: 24576,
+  ) -> #drift,
+  OracleQuad(
+    kernel: "int:4",
+    jit_pre: "int:4",
+    jit_post: "int:4",
+    aot_elf: "int:4",
+    max_checks: 2,
+    aot_bytes: 24576,
+  ) -> #dupCheck,
+  OracleQuad(
+    kernel: "int:4",
+    jit_pre: "int:4",
+    jit_post: "int:4",
+    aot_elf: "int:4",
+    max_checks: 1,
+    aot_bytes: 2097152,
+  ) -> #oversize,
+}
+
+/// Deterministic FNV-1a 48-bit hash of a `TargetSpec` tuple `(kind_tag, max_cores, threads, env)`.
+target_spec_fingerprint(kind_tag: int, max_cores: int, threads: int, env_tag: int) -> int {
+  h0 = 2166136261;
+  h1 = bitAnd(bitXor(h0, kind_tag) * 16777619, 281474976710655);
+  h2 = bitAnd(bitXor(h1, max_cores) * 16777619, 281474976710655);
+  h3 = bitAnd(bitXor(h2, threads) * 16777619, 281474976710655);
+  bitAnd(bitXor(h3, env_tag) * 16777619, 281474976710655)
+}
+
+/// Validates a `libzed` import path against the 8 qualified domains
+/// (`libzed.src.{core,math,algo, text,sys,proto,codec,vfs}.*`) and rejects flat imports (`libzed.<mod>`) and
+/// ungranted `sys.fs` capability imports under `PortCaps = []`.
+validate_libzed_import(path: Utf8String, allow_fs: bool) -> #ok | #flatImport | #capDenied {
+  if path == "libzed.src.core.hash"
+    || path == "libzed.src.math.num"
+    || path == "libzed.src.algo.graph"
+    || path == "libzed.src.text.diag"
+    || path == "libzed.src.sys.cli"
+    || path == "libzed.src.proto.json_rpc"
+    || path == "libzed.src.codec.archive"
+    || path == "libzed.src.vfs.slice" { #ok } else if path == "libzed.src.sys.fs" {
+    if allow_fs then #ok else #capDenied
+  } else { #flatImport }
+} test {
+  ("libzed.src.core.hash", false) -> #ok,
+  ("libzed.src.vfs.slice", false) -> #ok,
+  ("libzed.hash", false) -> #flatImport,
+  ("libzed.src.sys.fs", false) -> #capDenied,
+  ("libzed.src.sys.fs", true) -> #ok,
+}
+
+/// Verifies all 8 pure `libzed` domains are accepted under `PortCaps = []` and distinct `TargetSpec`
+/// configurations yield distinct deterministic fingerprints.
+test_rebind_8_domains_and_fingerprints() -> bool {
+  domains = [
+    "libzed.src.core.hash",
+    "libzed.src.math.num",
+    "libzed.src.algo.graph",
+    "libzed.src.text.diag",
+    "libzed.src.sys.cli",
+    "libzed.src.proto.json_rpc",
+    "libzed.src.codec.archive",
+    "libzed.src.vfs.slice",
+  ];
+  all_ok = loop i {
+    initial .ok = true;
+    while i < domains.len && ok;
+    d = domains[i] else #outOfBounds -> "";
+    ok' = match validate_libzed_import(d, false) { #ok -> true, _ -> false };
+  }.ok;
+  fp_host = target_spec_fingerprint(1, 0, 1, 0);
+  fp_wasi = target_spec_fingerprint(7, 1, 0, 1);
+  all_ok && fp_host == target_spec_fingerprint(1, 0, 1, 0) && fp_host != fp_wasi
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  q = OracleQuad(
+    kernel: "int:4",
+    jit_pre: "int:4",
+    jit_post: "int:4",
+    aot_elf: "int:4",
+    max_checks: 1,
+    aot_bytes: 16384,
+  );
+  c1 = match oracle_verify_quad(q) { #ok -> 1, _ -> 0 };
+  c2 = if test_rebind_8_domains_and_fingerprints() then 1 else 0;
+  c3 = match validate_libzed_import("libzed.src.sys.fs", false) { #capDenied -> 1, _ -> 0 };
+  c4 = match validate_libzed_import("libzed.flat", false) { #flatImport -> 1, _ -> 0 };
+  c1 + c2 + c3 + c4
+}

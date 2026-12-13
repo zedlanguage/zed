@@ -1,0 +1,94 @@
+//! Domain-proven Z3 peephole & abstract-interpretation invariants: refined interval bounds, congruence
+//! (`a == r (mod m)`), branchless `abs`/`min`/`max`, bit-vector algebraic identities, and fail-closed
+//! out-of-domain rejection (`PortCaps = []`).
+
+/// Refined 8-bit unsigned domain `[0..=255]`.
+type U8Dom = int[0..=255];
+
+/// Closed integer interval `[lo..=hi]`.
+struct Iv { lo: int, hi: int }
+
+/// Interval addition `[a.lo + b.lo ..= a.hi + b.hi]`.
+iv_add(a: Iv, b: Iv) -> Iv = Iv(lo: a.lo + b.lo, hi: a.hi + b.hi);
+
+/// Interval subtraction `[a.lo - b.hi ..= a.hi - b.lo]`.
+iv_sub(a: Iv, b: Iv) -> Iv = Iv(lo: a.lo - b.hi, hi: a.hi - b.lo);
+
+/// Checks if integer [x] is contained in interval [iv].
+iv_contains(iv: Iv, x: int) -> bool = x >= iv.lo && x <= iv.hi;
+
+/// Checks interval soundness: for any concrete `x in a, y in b`, `x + y in iv_add(a, b)` and
+/// `x - y in iv_sub(a, b)`.
+test_interval_soundness() -> bool {
+  a = Iv(lo: -12, hi: 19);
+  b = Iv(lo: 3, hi: 11);
+  sum_iv = iv_add(a, b);
+  sub_iv = iv_sub(a, b);
+  xs = [-12, -5, 0, 7, 19];
+  ys = [3, 6, 9, 11];
+  loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    x = xs[i] else #outOfBounds -> 0;
+    inner = loop j {
+      initial .ok2 = true;
+      while j < ys.len && ok2;
+      y = ys[j] else #outOfBounds -> 0;
+      ok2' = iv_contains(sum_iv, x + y) && iv_contains(sub_iv, x - y);
+    }.ok2;
+    ok' = inner;
+  }.ok
+} test { () -> true }
+
+/// Congruence element `val == rem (mod modulus)` (`modulus > 0`).
+struct Cong { rem: int, modulus: int[1..] }
+
+/// Checks whether concrete integer [x] satisfies congruence [c].
+cong_holds(c: Cong, x: int) -> bool = x mod c.modulus == c.rem mod c.modulus;
+
+/// Propagates affine stride `k * x + b` through congruence domain.
+cong_affine(c: Cong, k: int, b: int) -> Cong {
+  m = c.modulus;
+  Cong(rem: (k * c.rem + b) mod m, modulus: m)
+}
+
+/// Verifies congruence preservation under affine stride `4 * i + 3 == 3 (mod 4)` and bit-mask simplification
+/// `bitAnd(4 * i + 3, 3) == 3`.
+test_congruence_peephole(n: int) -> bool {
+  c0 = Cong(rem: 0, modulus: 4);
+  c1 = cong_affine(c0, 4, 3);
+  loop i {
+    initial .ok = true;
+    while i < n && ok;
+    x = 4 * i + 3;
+    ok' = cong_holds(c1, x) && bitAnd(x, 3) == 3;
+  }.ok
+} test { 16 -> true, 64 -> true }
+
+/// Verifies Z3-proven bit-vector & algebraic identities (De Morgan, XOR cancel, branchless abs, min/max
+/// duality, distributive law).
+bv_identities_ok(x: int, y: int) -> bool {
+  demorgan = bitXor(bitAnd(x, y), -1) == bitOr(bitXor(x, -1), bitXor(y, -1));
+  xor_cancel = bitXor(bitXor(x, y), y) == x;
+  abs_x = if x < 0 then 0 - x else x;
+  abs_id = abs_x >= 0 && (abs_x == x || abs_x == 0 - x);
+  mn = if x < y then x else y;
+  mx = if x > y then x else y;
+  minmax_sum = mn + mx == x + y;
+  distrib = x * (y + 7) == x * y + x * 7;
+  demorgan && xor_cancel && abs_id && minmax_sum && distrib
+} test { (0, 0) -> true, (42, -17) -> true, (-999, -1) -> true, (65535, 32768) -> true }
+
+/// Fail-closed domain narrowing guard into `U8Dom` (`int[0..=255]`).
+narrow_u8(x: int) -> U8Dom | #outOfDomain {
+  if x >= 0 && x <= 255 then x else #outOfDomain
+} test { 0 -> 0, 255 -> 255, -1 -> #outOfDomain, 256 -> #outOfDomain }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if test_interval_soundness() then 1 else 0;
+  c2 = if test_congruence_peephole(32) then 1 else 0;
+  c3 = if bv_identities_ok(-12345, 6789) then 1 else 0;
+  c4 = match narrow_u8(200) { #outOfDomain -> 0, v -> if v == 200 then 1 else 0 };
+  c1 + c2 + c3 + c4
+}

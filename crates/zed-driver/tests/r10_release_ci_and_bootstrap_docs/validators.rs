@@ -37,6 +37,7 @@ pub const EXPECTED_SELFHOST_SUITES: &[&str] = &[
     "zed/tests/selfhost_suite_part8",
     "zed/tests/selfhost_suite_part9",
     "zed/tests/selfhost_suite_part10",
+    "zed/tests/selfhost_suite_part11",
     "zed/tests/selfhost_bench_suite",
 ];
 

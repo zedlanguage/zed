@@ -1,0 +1,111 @@
+//! Wave O4-A strict-IEEE horizontal SLP vectorization parity (4-wide `f64` dot/MAC, pairwise N-body force
+//! kernel, strict non-associative rounding) and `@cryptosafe` branchless constant-time isolation
+//! (`PortCaps = []`).
+
+/// Four-lane `f64` vector for horizontal SLP vectorization parity checks.
+struct Vec4f { x0: f64, x1: f64, x2: f64, x3: f64 }
+
+/// Strict left-to-right IEEE-754 dot product `(((a0*b0 + a1*b1) + a2*b2) + a3*b3)`.
+dot4_strict_seq(a: Vec4f, b: Vec4f) -> f64 {
+  p0 = a.x0 * b.x0;
+  p1 = a.x1 * b.x1;
+  p2 = a.x2 * b.x2;
+  p3 = a.x3 * b.x3;
+  p0 + p1 + p2 + p3
+}
+
+/// Pairwise horizontal SLP reduction `(a0*b0 + a1*b1) + (a2*b2 + a3*b3)`.
+dot4_slp_tree(a: Vec4f, b: Vec4f) -> f64 {
+  lo = a.x0 * b.x0 + a.x1 * b.x1;
+  hi = a.x2 * b.x2 + a.x3 * b.x3;
+  lo + hi
+}
+
+/// Returns absolute value of [x].
+abs_f(x: f64) -> f64 = if x < 0.0 then 0.0 - x else x;
+
+/// Verifies exact IEEE-754 equality on dyadic rationals where SLP tree and sequential reduction are
+/// bit-identical, AND confirms non-associative catastrophic cancellation differs when reassociation is
+/// illegal (`(1e16 + (-1e16)) + 1.0 == 1.0` vs `1e16 + ((-1e16) + 1.0) == 0.0`).
+test_slp_strict_ieee_rounding() -> bool {
+  a = Vec4f(x0: 1.5, x1: -2.25, x2: 3.75, x3: 0.5);
+  b = Vec4f(x0: 2.0, x1: 4.0, x2: -1.0, x3: 8.0);
+  exact_dyadic = dot4_strict_seq(a, b) == dot4_slp_tree(a, b) && dot4_slp_tree(a, b) == -5.75;
+  big = 1.0e16;
+  seq_cancel = big + (0.0 - big) + 1.0 + 0.0;
+  reassoc_cancel = big + (0.0 - big + 1.0 + 0.0);
+  strict_diff = seq_cancel == 1.0 && reassoc_cancel == 0.0;
+  exact_dyadic && strict_diff
+} test { () -> true }
+
+/// Four-lane elementwise FMA-style step `acc + scale * delta` modeling N-body / spectral-norm horizontal SLP
+/// packable kernels.
+slp_fma4(acc: Vec4f, scale: Vec4f, delta: Vec4f) -> Vec4f = Vec4f(
+  x0: acc.x0 + scale.x0 * delta.x0,
+  x1: acc.x1 + scale.x1 * delta.x1,
+  x2: acc.x2 + scale.x2 * delta.x2,
+  x3: acc.x3 + scale.x3 * delta.x3,
+);
+
+/// Iterates 4-lane horizontal SLP accumulation [steps] times and checks exact lane symmetry.
+test_slp_fma4_steps(steps: int) -> bool {
+  sc = Vec4f(x0: 0.25, x1: 0.5, x2: 0.75, x3: 1.0);
+  dl = Vec4f(x0: 1.0, x1: 1.0, x2: 1.0, x3: 1.0);
+  st = loop i {
+    initial .v = Vec4f(x0: 0.0, x1: 0.0, x2: 0.0, x3: 0.0);
+    initial .s = 0.0;
+    while i < steps;
+    v' = slp_fma4(v, sc, dl);
+    s' = s + 0.25;
+  };
+  res = st.v;
+  s = st.s;
+  abs_f(res.x0 - s) < 1.0e-12
+    && abs_f(res.x1 - 2.0 * s) < 1.0e-12
+    && abs_f(res.x2 - 3.0 * s) < 1.0e-12
+    && abs_f(res.x3 - 4.0 * s) < 1.0e-12
+} test { 4 -> true, 32 -> true, 128 -> true }
+
+/// Branchless constant-time mask from boolean flag (`1 -> -1`, `0 -> 0`).
+@cryptosafe
+ct_mask(flag: int) -> int = 0 - bitAnd(flag, 1);
+
+/// Branchless constant-time select: returns [a] when `flag == 1`, [b] when `flag == 0`.
+@cryptosafe
+ct_select(flag: int, a: int, b: int) -> int {
+  m = ct_mask(flag);
+  bitOr(bitAnd(m, a), bitAnd(bitXor(m, -1), b))
+} test { (1, 12345, 67890) -> 12345, (0, 12345, 67890) -> 67890, (1, -7, 42) -> -7, (0, -7, 42) -> 42 }
+
+/// Branchless constant-time byte-slice equality over equal-length secret buffers.
+@cryptosafe
+ct_eq_bytes(a: [int], b: [int]) -> int {
+  if a.len != b.len { 0 } else {
+    diff = loop i {
+      initial .acc = 0;
+      while i < a.len;
+      x = a[i] else #outOfBounds -> 0;
+      y = b[i] else #outOfBounds -> 0;
+      acc' = bitOr(acc, bitXor(x, y));
+    }.acc;
+    if diff == 0 then 1 else 0
+  }
+} test { ([1, 2, 3, 4], [1, 2, 3, 4]) -> 1, ([1, 2, 3, 4], [1, 2, 3, 5]) -> 0, ([9, 8, 7], [9, 8]) -> 0 }
+
+/// Constant-time conditional swap verifying `@cryptosafe` isolation from vector reassociation.
+@cryptosafe
+ct_cswap_sum(flag: int, x: int, y: int) -> int {
+  nx = ct_select(flag, y, x);
+  ny = ct_select(flag, x, y);
+  nx * 100 + ny
+} test { (0, 12, 34) -> 1234, (1, 12, 34) -> 3412 }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if test_slp_strict_ieee_rounding() then 1 else 0;
+  c2 = if test_slp_fma4_steps(64) then 1 else 0;
+  c3 = if ct_eq_bytes([10, 20, 30, 40], [10, 20, 30, 40]) == 1
+    && ct_eq_bytes([10, 20, 30, 40], [10, 20, 31, 40]) == 0 then 1 else 0;
+  c4 = if ct_cswap_sum(1, 17, 29) == 2917 && ct_cswap_sum(0, 17, 29) == 1729 then 1 else 0;
+  c1 + c2 + c3 + c4
+}

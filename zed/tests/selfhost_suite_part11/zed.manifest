@@ -1,0 +1,6 @@
+// Pure-Zed selfhost verification suite Part 11 (PortCaps = [], zero Rust harness).
+// Covers Wave O1-A fastdiv/BV peepholes, Wave O4-A strict-IEEE horizontal SLP & @cryptosafe,
+// Step 10C 7-target CLI triple resolver, Step 9A/9B low-float CPU emulation edge cases,
+// Z3 peephole & domain invariants, and selfhost driver oracle / libzed rebind invariants.
+version = "0.1.0";
+compiler = "0.1.0";

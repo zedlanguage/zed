@@ -134,6 +134,8 @@ fn stage_selfhost_with_libzed(label: &str) -> Result<(TempDirGuard, PathBuf), Bo
     )?;
     for sub in [
         "libzed_rebind",
+        "check",
+        "codegen",
         "driver",
         "diag",
         "domains",
@@ -142,9 +144,11 @@ fn stage_selfhost_with_libzed(label: &str) -> Result<(TempDirGuard, PathBuf), Bo
         "intern",
         "kernel",
         "num",
+        "opt",
         "resolve",
         "rt",
         "span",
+        "stage",
         "syntax",
         "types",
         "verify",

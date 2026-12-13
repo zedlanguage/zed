@@ -355,7 +355,7 @@ impl<M: Module> FuncLowerCtx<'_, '_, M> {
     pub fn set_val(&mut self, vid: ValueId, val: SsaVal) {
         self.val_map.insert(vid, val);
     }
-    /// Emits the [`AtomTable`] pointer (`symbol_value` in AOT, `iconst` in JIT).
+    /// Emits the `AtomTable` pointer (`symbol_value` in AOT, `iconst` in JIT).
     pub fn atoms_ptr_val(&mut self) -> Value {
         if let Some(did) = self.mctx.atoms_data {
             let gv = self.mctx.clif.declare_data_in_func(did, self.builder.func);

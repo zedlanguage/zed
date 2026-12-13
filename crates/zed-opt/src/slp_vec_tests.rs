@@ -196,7 +196,14 @@ fn slp_i64_overflow_proofs_and_bitwise_and_cryptosafe_child_regions() -> Res {
     let (br1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, b1v) = b.emit_const(br1, ConstVal::Int(Int::from(2)), small.clone(), sp())?;
     b.set_region_results(br1, &[b1v])?;
-    let (_, g_outs) = b.emit_gamma(rid, cond_v, &[], &[br0, br1], &[small.clone()], sp())?;
+    let (_, g_outs) = b.emit_gamma(
+        rid,
+        cond_v,
+        &[],
+        &[br0, br1],
+        std::slice::from_ref(&small),
+        sp(),
+    )?;
 
     let (th_body, th_ps) = b.create_region(
         RegionKind::ThetaBody,
@@ -212,7 +219,13 @@ fn slp_i64_overflow_proofs_and_bitwise_and_cryptosafe_child_regions() -> Res {
         sp(),
     )?;
     b.set_region_results(th_body, &[th_stop, th_ps[0]])?;
-    let (_, th_outs) = b.emit_theta(rid, th_body, &[g_outs[0]], &[small.clone()], sp())?;
+    let (_, th_outs) = b.emit_theta(
+        rid,
+        th_body,
+        &[g_outs[0]],
+        std::slice::from_ref(&small),
+        sp(),
+    )?;
 
     let (lam_body, lam_ps) = b.create_region(
         RegionKind::Lambda,
@@ -257,7 +270,7 @@ fn slp_i64_overflow_proofs_and_bitwise_and_cryptosafe_child_regions() -> Res {
         }],
         Some(eh_def),
         &[],
-        &[small.clone()],
+        std::slice::from_ref(&small),
         sp(),
     )?;
     let (_, ret_v) = b.emit_prim(
@@ -349,7 +362,7 @@ fn slp_plans_f32_4lane_sqrt_div_secret_remap_and_no_f64_targets() -> Res {
             rid,
             ApplyTarget::Direct(sqrt_fid),
             &[params[i]],
-            &[f32_f.clone()],
+            std::slice::from_ref(&f32_f),
             sp(),
         )?;
         let (dn, dv) = b.emit_prim(rid, PrimOp::Div, &[sq[0], params[4]], f32_f.clone(), sp())?;
