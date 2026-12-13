@@ -67,7 +67,7 @@ main() -> int {
             JitConfig {
                 atoms: unit.atoms,
                 opt_level: OptLevel::Speed,
-                proof_opts,
+                enable_proof_opts: proof_opts,
                 ..JitConfig::default()
             },
         )?;
