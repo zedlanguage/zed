@@ -677,8 +677,9 @@ fn verify_postlink_elf_and_tcb(
         &fs::read(&link_aot_object(&obj, &uc)?.binary.path)?,
         &rt_targets,
     )?;
+    // Inline StackGuard lowers stack_enter/stack_leave inline, leaving >= 4 linked TCB routines.
     assert!(
-        rt_routines.len() >= 5,
+        rt_routines.len() >= 4,
         "found {} zed-rt TCB routines",
         rt_routines.len()
     );
