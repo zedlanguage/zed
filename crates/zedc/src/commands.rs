@@ -6,6 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
+use zed_codegen::strategy::TargetSpec;
 use zed_driver::{
     AotOutputMode, DiagFormat, FormatFileStatus, JsonWriter, MiddleEndLevel, OptLevel,
     PackageConfig, ReplayLog, RunConfig, SyntaxMode, compile_workspace_file,
@@ -175,6 +176,7 @@ pub(crate) struct RunArgs<'a> {
     pub(crate) interp: bool,
     pub(crate) diff_interp: bool,
     pub(crate) debug_nan_origin: bool,
+    pub(crate) target: TargetSpec,
     pub(crate) cli_args: &'a [String],
 }
 
@@ -197,6 +199,7 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) debug: bool,
     pub(crate) debug_info: bool,
     pub(crate) strict: bool,
+    pub(crate) target: TargetSpec,
 }
 
 pub(crate) fn read_source(file: &Path) -> Result<(String, String)> {

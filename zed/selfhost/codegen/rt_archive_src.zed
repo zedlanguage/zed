@@ -64,5 +64,5 @@ render_archive_lib_rs(ws_root: Utf8String) -> Utf8String {
     name = mods[i] else #outOfBounds -> "";
     out' = out ++ "#[path = \"" ++ cg_src ++ name ++ ".rs\"]\nmod " ++ name ++ ";\n";
   }.out;
-  decls ++ "\n// Exports zed_aot_rt_anchor, zed_jit_* shims, zed_aot_run, zed_aot_run_scalar.\n"
+  decls ++ "\n// Exports zed_jit_* shims, zed_aot_run, zed_aot_run_scalar (no retention anchor).\n"
 }

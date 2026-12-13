@@ -18,6 +18,7 @@ pub mod gpu;
 pub mod intrinsics;
 mod intrinsics_emit;
 pub mod jit;
+mod jit_config;
 pub mod join_ops;
 mod keypath_ops;
 #[cfg(test)]

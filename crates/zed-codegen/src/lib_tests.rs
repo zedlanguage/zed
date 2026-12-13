@@ -879,3 +879,134 @@ fn s6_20_bad_scalar_prim_arity_returns_backend_error() {
         "unexpected error: {err:?}"
     );
 }
+
+#[test]
+fn ssa_lower_propagates_lambda_and_par_bool_lowering_errors() {
+    use zed_intern::Interner;
+    use zed_zir::{
+        ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType, plan_module_rc,
+    };
+
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let sp = Span::synthetic();
+    let unk = EdgeFact::unknown();
+
+    let mut b_lam = ModuleBuilder::new();
+    let (_, r_lam, _) = b_lam
+        .begin_function(interner.intern("bad_lam"), &[], true, sp)
+        .unwrap();
+    let (lbody, lps) = b_lam
+        .create_region(RegionKind::Lambda, &[ParamSpec::new(unk.clone())])
+        .unwrap();
+    let (_, bad_lam_op) = b_lam
+        .emit_prim(
+            lbody,
+            PrimOp::BoxAllocZeroed,
+            &[lps[0], lps[0]],
+            unk.clone(),
+            sp,
+        )
+        .unwrap();
+    b_lam.set_region_results(lbody, &[bad_lam_op]).unwrap();
+    let (_, lam_v) = b_lam
+        .emit_lambda(r_lam, lbody, 1, 1, &[], unk.clone(), sp)
+        .unwrap();
+    b_lam.set_region_results(r_lam, &[lam_v]).unwrap();
+    let m_lam = b_lam.finish();
+    let rc_lam = plan_module_rc(&m_lam).unwrap();
+    let opt_lam = analyze_module_opts(&m_lam, &rc_lam, false);
+    let isa = host_isa(OptLevel::Fast).unwrap();
+    let ob = ObjectBuilder::new(isa, "bad_lam_test", default_libcall_names()).unwrap();
+    let mut obj = ObjectModule::new(ob);
+    let rt = crate::rt_symbols::declare_rt_symbols(&mut obj).unwrap();
+    let err_lam = crate::ssa_lower::lower_module(&m_lam, &rc_lam, &opt_lam, &mut obj, rt, atoms, 0)
+        .expect_err("invalid BoxAllocZeroed inside lambda must fail lowering");
+    assert!(
+        matches!(err_lam, CodegenError::Backend(ref msg) if msg.contains("BoxAllocZeroed")),
+        "unexpected lambda error: {err_lam:?}"
+    );
+
+    let mut b_pb = ModuleBuilder::new();
+    let (_, r_pb, _) = b_pb
+        .begin_function(interner.intern("bad_pb"), &[], true, sp)
+        .unwrap();
+    let (pb0, _) = b_pb.create_region(RegionKind::ParBoolBranch, &[]).unwrap();
+    let (_, c0) = b_pb
+        .emit_const(
+            pb0,
+            ConstVal::Bool(true),
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )
+        .unwrap();
+    let (_, bad_pb_op) = b_pb
+        .emit_prim(pb0, PrimOp::BoxAllocZeroed, &[c0, c0], unk.clone(), sp)
+        .unwrap();
+    b_pb.set_region_results(pb0, &[bad_pb_op]).unwrap();
+    let (pb1, _) = b_pb.create_region(RegionKind::ParBoolBranch, &[]).unwrap();
+    let (_, c1) = b_pb
+        .emit_const(
+            pb1,
+            ConstVal::Bool(false),
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )
+        .unwrap();
+    b_pb.set_region_results(pb1, &[c1]).unwrap();
+    let (_, pb_out) = b_pb
+        .emit_par_bool(
+            r_pb,
+            zed_zir::ParBoolOp::And,
+            false,
+            &[],
+            &[pb0, pb1],
+            unk,
+            sp,
+        )
+        .unwrap();
+    b_pb.set_region_results(r_pb, &[pb_out]).unwrap();
+    let m_pb = b_pb.finish();
+    let rc_pb = plan_module_rc(&m_pb).unwrap();
+    let opt_pb = analyze_module_opts(&m_pb, &rc_pb, false);
+    let isa2 = host_isa(OptLevel::Fast).unwrap();
+    let ob2 = ObjectBuilder::new(isa2, "bad_pb_test", default_libcall_names()).unwrap();
+    let mut obj2 = ObjectModule::new(ob2);
+    let rt2 = crate::rt_symbols::declare_rt_symbols(&mut obj2).unwrap();
+    let err_pb = crate::ssa_lower::lower_module(&m_pb, &rc_pb, &opt_pb, &mut obj2, rt2, atoms, 0)
+        .expect_err("invalid BoxAllocZeroed inside ParBool thunk must fail lowering");
+    assert!(
+        matches!(err_pb, CodegenError::Backend(ref msg) if msg.contains("BoxAllocZeroed")),
+        "unexpected par_bool error: {err_pb:?}"
+    );
+
+    // Exercise `finalize_vec_backends` error propagation at `ssa_lower.rs:309`:
+    // `strict_share = false` lets `ShareLowerIndex::build` succeed, while passing
+    // `backends: Some(&bundle)` forces `finalize_vec_backends` to reject invalid ZIR.
+    let mut m_bad_entry = ModuleBuilder::new().finish();
+    m_bad_entry.entry = Some(zed_zir::FuncId(999));
+    let rc_empty = zed_zir::ModuleRcPlan::default();
+    let opt_empty = analyze_module_opts(&m_bad_entry, &rc_empty, false);
+    let isa3 = host_isa(OptLevel::Fast).unwrap();
+    let ob3 = ObjectBuilder::new(isa3, "bad_vec_fin_test", default_libcall_names()).unwrap();
+    let mut obj3 = ObjectModule::new(ob3);
+    let rt3 = crate::rt_symbols::declare_rt_symbols(&mut obj3).unwrap();
+    let bundle = crate::ssa_vec_backends::BackendKernelBundle::default();
+    let opts3 = crate::ssa_lower_frame::LowerOpts {
+        strict_share: false,
+        backends: Some(&bundle),
+        ..crate::ssa_lower_frame::LowerOpts::default()
+    };
+    assert!(matches!(
+        crate::ssa_lower::lower_module_inner(
+            &m_bad_entry,
+            &rc_empty,
+            &opt_empty,
+            &mut obj3,
+            rt3,
+            atoms,
+            opts3,
+        ),
+        Err(CodegenError::Backend(_))
+    ));
+}

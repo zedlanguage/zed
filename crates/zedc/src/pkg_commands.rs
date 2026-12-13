@@ -384,6 +384,7 @@ fn make_build_config(args: &BuildArgs<'_>) -> BuildConfig {
     bcfg.stack_limit = args.stack_limit;
     bcfg.port_caps = default_cli_caps();
     bcfg.output_mode = args.output_mode;
+    bcfg.target = args.target;
     bcfg
 }
 

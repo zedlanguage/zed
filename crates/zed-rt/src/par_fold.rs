@@ -55,6 +55,21 @@ where
     sched.scope(|ctx| par_fold_map_ctx(ctx, slice, identity, &Clone::clone, combine))
 }
 
+/// Reduces `slice` on Zed's exact canonical binary-decomposition tree strictly
+/// inline on the caller thread (zero scheduler, zero task spawns, zero heap
+/// allocation), bit-identical to [`par_fold_canonical_tree`] at every worker
+/// count. Returns `identity` when `slice` is empty.
+pub fn fold_canonical_serial<T, C>(slice: &[T], identity: T, combine: &C) -> T
+where
+    T: Clone,
+    C: Fn(T, T) -> T,
+{
+    if slice.is_empty() {
+        return identity;
+    }
+    reduce_canonical_leaf(slice, &Clone::clone, combine)
+}
+
 /// Fused parallel map-reduce on Zed's canonical binary-decomposition tree with
 /// zero intermediate collection materialization.
 ///
@@ -155,28 +170,23 @@ where
     let mut blocks: [Option<R>; MAX_CANON_DEPTH] = [const { None }; MAX_CANON_DEPTH];
     let mut mask = 0u64;
     let last_idx = slice.len() - 1;
-    for item in &slice[..last_idx] {
-        let mut cur = map(item);
+    let push_carry = |mut cur: R, blocks: &mut [Option<R>; MAX_CANON_DEPTH], mask: &mut u64| {
         let mut h = 0usize;
-        while (mask >> h) & 1 != 0 {
-            mask &= !(1u64 << h);
+        while (*mask >> h) & 1 != 0 {
+            *mask &= !(1u64 << h);
             if let Some(prev) = blocks[h].take() {
                 cur = combine(prev, cur);
             }
             h += 1;
         }
+        (cur, h)
+    };
+    for item in &slice[..last_idx] {
+        let (cur, h) = push_carry(map(item), &mut blocks, &mut mask);
         blocks[h] = Some(cur);
         mask |= 1u64 << h;
     }
-    let mut cur = map(&slice[last_idx]);
-    let mut h = 0usize;
-    while (mask >> h) & 1 != 0 {
-        mask &= !(1u64 << h);
-        if let Some(prev) = blocks[h].take() {
-            cur = combine(prev, cur);
-        }
-        h += 1;
-    }
+    let (mut cur, _) = push_carry(map(&slice[last_idx]), &mut blocks, &mut mask);
     while mask != 0 {
         let k = mask.trailing_zeros() as usize;
         mask &= mask - 1;
@@ -201,28 +211,26 @@ where
     let mut blocks: [Option<R>; MAX_CANON_DEPTH] = [const { None }; MAX_CANON_DEPTH];
     let mut mask = 0u64;
     let last_idx = slice.len() - 1;
-    for item in &slice[..last_idx] {
-        let mut cur = map(item)?;
+    let push_carry = |mut cur: R,
+                      blocks: &mut [Option<R>; MAX_CANON_DEPTH],
+                      mask: &mut u64|
+     -> Result<(R, usize), E> {
         let mut h = 0usize;
-        while (mask >> h) & 1 != 0 {
-            mask &= !(1u64 << h);
+        while (*mask >> h) & 1 != 0 {
+            *mask &= !(1u64 << h);
             if let Some(prev) = blocks[h].take() {
                 cur = combine(prev, cur)?;
             }
             h += 1;
         }
+        Ok((cur, h))
+    };
+    for item in &slice[..last_idx] {
+        let (cur, h) = push_carry(map(item)?, &mut blocks, &mut mask)?;
         blocks[h] = Some(cur);
         mask |= 1u64 << h;
     }
-    let mut cur = map(&slice[last_idx])?;
-    let mut h = 0usize;
-    while (mask >> h) & 1 != 0 {
-        mask &= !(1u64 << h);
-        if let Some(prev) = blocks[h].take() {
-            cur = combine(prev, cur)?;
-        }
-        h += 1;
-    }
+    let (mut cur, _) = push_carry(map(&slice[last_idx])?, &mut blocks, &mut mask)?;
     while mask != 0 {
         let k = mask.trailing_zeros() as usize;
         mask &= mask - 1;
@@ -421,5 +429,25 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{combine_left_most_err, try_reduce_canonical_leaf};
+
+    #[test]
+    fn combine_leftmost_err_and_tail_combine_err_paths() {
+        let add = |a: i64, b: i64| Ok::<i64, i64>(a + b);
+        assert_eq!(combine_left_most_err(Ok(1), Ok(2), &add), Ok(3));
+        assert_eq!(combine_left_most_err(Err(1), Ok(2), &add), Err(1));
+        assert_eq!(
+            try_reduce_canonical_leaf(&[1, 2, 3], &|&x| Ok(x), &|a, b| if a + b > 4 {
+                Err(-9)
+            } else {
+                Ok(a + b)
+            },),
+            Err(-9)
+        );
     }
 }

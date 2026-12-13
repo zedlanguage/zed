@@ -44,6 +44,8 @@ import codegen.quant_simd.reference_pack.{
 
 import codegen.quant_simd.types.{fixed_q1_15};
 
+import codegen.strategy.target_spec.{par_lowering_default};
+
 import codegen.rt_archive.{
   ArchiveSourceFile,
   RuntimeArchive,
@@ -205,6 +207,9 @@ probe_par_fork_obj_and_rt() -> int {
   );
   _ = aot_cli_spec_to_le_bytes(spec);
   _ = rt_i64_div_euclid(-7, 3);
-  _ = define_par_fork_thunks(clif_module_new("pf"), declare_par_fork_thunks(builder_finish(builder_new())));
+  _ = define_par_fork_thunks(
+    clif_module_new("pf"),
+    declare_par_fork_thunks(builder_finish(builder_new()), par_lowering_default()),
+  );
   pf_score + hole_ok + str_ok + leak_ok + grant_ok + elf_ok + (if link_args.len > 0 then 1 else 0)
 }

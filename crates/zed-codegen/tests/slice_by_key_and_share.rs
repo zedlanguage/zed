@@ -710,6 +710,7 @@ fn share_plan_clif_specialization_jit_and_aot_linkage() -> TestRes {
         output_mode: AotOutputMode::PrintResult,
         comp_dir: ".".into(),
         module_name: "r3_share_aot".into(),
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     let aot_obj = emit_module_object_with_share_roots(
         &s_zir,

@@ -20,6 +20,8 @@ import codegen.s3_core.zir_nav.{s3_branches, s3_node_at, s3_node_ins, s3_node_ou
 
 import codegen.ssa_coll.{pack_words_to_slot_ir};
 
+import codegen.strategy.target_spec.{ParLowering, par_lowering_default, par_lowering_is_serial};
+
 import codegen.ssa_lower_par_bool_inline.{
   emit_par_bool_full_scan_combine,
   emit_par_bool_inline_short_circuit,
@@ -60,11 +62,13 @@ struct ParBoolMeta { node: NodeId, lanes: [ParBoolLaneMeta], env_values: [ValueI
 /// - [by_node]: Map from `NodeId` to index in [list].
 /// - [has_par_bool]: `true` when at least one parallel `ParBool` exists.
 /// - [active_cancel_flag]: Optional SSA register pointing to `AtomicBool` cancel flag (`-1` none).
+/// - [policy]: Active parallel-construct lowering policy (`#serialInline` declares zero thunks).
 struct ParBoolLowerState {
   list: [ParBoolMeta],
   by_node: Map(int, int),
   has_par_bool: bool,
   active_cancel_flag: int,
+  policy: ParLowering,
 }
 
 /// Creates an empty [ParBoolLowerState].
@@ -76,6 +80,7 @@ par_bool_lower_state_empty() -> ParBoolLowerState = ParBoolLowerState(
   by_node: Map(),
   has_par_bool: false,
   active_cancel_flag: -1,
+  policy: par_lowering_default(),
 );
 
 /// Declares thunk functions for one concurrent `ParBool` node [nid].
@@ -144,11 +149,16 @@ local declare_one_par_bool(zir: ZirModule, nid: NodeId, brs: [RegionId], sig: Ir
 /// - [zir]: ZIR module.
 /// - [opt]: Optimization plan.
 /// - [m]: Target [IrModule].
+/// - [policy]: Active lowering policy (`#serialInline` lowers every `ParBool` inline).
 ///
 /// ## Returns
 /// Pair `(updated_module, ParBoolLowerState)`.
-declare_par_bool_thunks(zir: ZirModule, opt: ModuleOptPlan, m: IrModule) -> (IrModule, ParBoolLowerState) {
+declare_par_bool_thunks(zir: ZirModule, opt: ModuleOptPlan, m: IrModule, policy: ParLowering) -> (
+  IrModule,
+  ParBoolLowerState,
+) {
   sig = IrSig(params: [#i64, #i64, #i64], returns: [#i64, #i64]);
+  serial = par_lowering_is_serial(policy);
   r = loop nid {
     initial .mod_cur = m;
     initial .list: [ParBoolMeta] = [];
@@ -160,7 +170,7 @@ declare_par_bool_thunks(zir: ZirModule, opt: ModuleOptPlan, m: IrModule) -> (IrM
         outs = s3_node_outs(zir, nid);
         o0 = outs[0] else #outOfBounds -> 0;
         out_unboxed = outs.len > 0 && module_opt_plan_repr(opt, o0) == #unboxedBool;
-        if !out_unboxed {
+        if !out_unboxed && !serial {
           (next_m, meta) = declare_one_par_bool(zir, nid, s3_branches(zir, branches), sig, mod_cur);
           (next_m, list.push(meta), by_node.set(nid, list.len), true)
         } else { (mod_cur, list, by_node, has_pb) }
@@ -172,7 +182,13 @@ declare_par_bool_thunks(zir: ZirModule, opt: ModuleOptPlan, m: IrModule) -> (IrM
     by_node' = bn2;
     has_pb' = hp2;
   };
-  st = ParBoolLowerState(list: r.list, by_node: r.by_node, has_par_bool: r.has_pb, active_cancel_flag: -1);
+  st = ParBoolLowerState(
+    list: r.list,
+    by_node: r.by_node,
+    has_par_bool: r.has_pb,
+    active_cancel_flag: -1,
+    policy:,
+  );
   (r.mod_cur, st)
 }
 

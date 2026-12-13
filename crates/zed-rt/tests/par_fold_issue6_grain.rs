@@ -392,3 +392,174 @@ fn zerocopy_pvec_and_single_pass_words_preserve_exact_edge_semantics() {
     sat_sched.shutdown();
     assert_eq!(ctx.heap.live_objects(), 0);
 }
+
+#[test]
+#[expect(unsafe_code, reason = "C-ABI serial and pooled range coverage test")]
+fn serial_cabi_and_pooled_range_overflow_coverage() {
+    use zed_rt::abi::zed_rt_fold_seq_serial;
+    use zed_rt::par_fold::fold_canonical_serial;
+
+    assert_eq!(fold_canonical_serial(&[], 7i64, &|a, b| a + b), 7);
+
+    let f1 = mk_flags(par_fold_policy::CANONICAL_TREE, par_fold_carrier::AUTO, 1);
+    let f4 = mk_flags(par_fold_policy::CANONICAL_TREE, par_fold_carrier::AUTO, 4);
+    let f_bool = mk_flags(par_fold_policy::CANONICAL_TREE, par_fold_carrier::BOOL, 1);
+    // SAFETY: null ctx is handled cleanly by returning `TYPE_ERR_ATOM`.
+    let null_res = unsafe {
+        zed_rt_fold_seq_serial(
+            std::ptr::null_mut(),
+            Word::unit(),
+            par_fold_op::ADD,
+            f1,
+            EMPTY_ATOM,
+            TYPE_ERR_ATOM,
+        )
+    };
+    assert_eq!(null_res, Word::atom(TYPE_ERR_ATOM));
+
+    let mut ctx = RtContext::default();
+    ctx.set_par_fold_workers(Some(4));
+    // SAFETY: `ctx` is exclusively owned and all allocated words belong to `ctx.heap`.
+    unsafe {
+        let bad =
+            zed_rt_fold_seq_serial(&mut ctx, Word::unit(), 255, f1, EMPTY_ATOM, TYPE_ERR_ATOM);
+        assert_eq!(bad, Word::atom(TYPE_ERR_ATOM));
+
+        let ints: Vec<Word> = (1..=64).map(Word::int).collect();
+        let int_arr = ctx.heap.alloc_array(&ints).unwrap();
+        assert_eq!(
+            zed_rt_fold_seq_serial(
+                &mut ctx,
+                int_arr,
+                par_fold_op::ADD,
+                f1,
+                EMPTY_ATOM,
+                TYPE_ERR_ATOM
+            ),
+            Word::int(2080)
+        );
+        ctx.heap.dec_rc(int_arr).unwrap();
+
+        let bools: Vec<Word> = [true, true, false, true]
+            .into_iter()
+            .map(Word::bool)
+            .collect();
+        let bool_arr = ctx.heap.alloc_array(&bools).unwrap();
+        assert_eq!(
+            zed_rt_fold_seq_serial(
+                &mut ctx,
+                bool_arr,
+                par_fold_op::AND,
+                f_bool,
+                EMPTY_ATOM,
+                TYPE_ERR_ATOM
+            ),
+            Word::bool(false)
+        );
+        ctx.heap.dec_rc(bool_arr).unwrap();
+
+        let rng = ctx.heap.alloc_range(1, 100, 1, true).unwrap();
+        assert_eq!(
+            zed_rt_fold_seq_serial(
+                &mut ctx,
+                rng,
+                par_fold_op::ADD,
+                f1,
+                EMPTY_ATOM,
+                TYPE_ERR_ATOM
+            ),
+            Word::int(5050)
+        );
+        ctx.heap.dec_rc(rng).unwrap();
+
+        let empty = ctx.heap.alloc_array(&[]).unwrap();
+        assert_eq!(
+            zed_rt_fold_seq_serial(
+                &mut ctx,
+                empty,
+                par_fold_op::ADD,
+                f1 | zed_rt::PAR_FOLD_FLAG_EMPTY_ATOM,
+                EMPTY_ATOM,
+                TYPE_ERR_ATOM,
+            ),
+            Word::atom(EMPTY_ATOM)
+        );
+        ctx.heap.dec_rc(empty).unwrap();
+
+        let big_rng = ctx.heap.alloc_range(1, 50_000, 1, true).unwrap();
+        let ov = call_seq(&mut ctx, big_rng, par_fold_op::MUL, f4);
+        assert_eq!(ov, Word::atom(builtin_atom::INT_OVERFLOW));
+        ctx.heap.dec_rc(big_rng).unwrap();
+
+        // Range with 0 in left half and overflow in right half hits `ro?` in par_fold_range_ctx.
+        let z_rng = ctx.heap.alloc_range(0, 50_000, 1, true).unwrap();
+        let ov_z = call_seq(&mut ctx, z_rng, par_fold_op::MUL, f4);
+        assert_eq!(ov_z, Word::atom(builtin_atom::INT_OVERFLOW));
+        ctx.heap.dec_rc(z_rng).unwrap();
+
+        // Array MUL where every leaf fits i64 (`4e9`), so overflow fires specifically during
+        // tree combine (`par_fold.rs:245` and `:345`).
+        let mut comb_words: Vec<Word> = vec![Word::int(1); 20_000];
+        comb_words[0] = Word::int(4_000_000_000);
+        comb_words[10_000] = Word::int(4_000_000_000);
+        let comb_arr = ctx.heap.alloc_array(&comb_words).unwrap();
+        let comb_ov_a = call_seq(&mut ctx, comb_arr, par_fold_op::MUL, f4);
+        assert_eq!(comb_ov_a, Word::atom(builtin_atom::INT_OVERFLOW));
+        ctx.heap.dec_rc(comb_arr).unwrap();
+
+        let default_ctx = zed_rt::abi::zed_rt_ctx_new(0);
+        assert!(!default_ctx.is_null());
+        zed_rt::abi::zed_rt_ctx_free(default_ctx);
+        assert_eq!(zed_rt::abi::zed_rt_ctx_try_free(std::ptr::null_mut()), 0);
+    }
+    let sched =
+        HeartbeatScheduler::new(HeartbeatConfig::with_workers(4).with_min_grain(8)).unwrap();
+    let xs: Vec<i64> = (0..256).collect();
+    assert_eq!(
+        try_par_fold_map(
+            &sched,
+            &xs,
+            0i64,
+            &|&x| if x == 5 || x == 200 { Err(x) } else { Ok(1) },
+            &|a, b| Ok(a + b),
+        ),
+        Err(5)
+    );
+    assert_eq!(
+        try_par_fold_map(&sched, &xs, 0i64, &|_| Ok(1i64), &|a, b| if a + b > 30 {
+            Err(-1)
+        } else {
+            Ok(a + b)
+        },),
+        Err(-1)
+    );
+    let det_sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(4, 1)).unwrap();
+    let xs_det: Vec<i64> = (0..64).collect();
+    assert_eq!(
+        try_par_fold_map(
+            &det_sched,
+            &xs_det,
+            0i64,
+            &|&x| if x == 3 || x == 50 { Err(x) } else { Ok(1) },
+            &|a, b| Ok(a + b),
+        ),
+        Err(3)
+    );
+    assert_eq!(
+        try_par_fold_map(
+            &det_sched,
+            &xs_det,
+            0i64,
+            &|_| Ok(1i64),
+            &|a, b| if a + b > 10 { Err(-2) } else { Ok(a + b) },
+        ),
+        Err(-2)
+    );
+    assert_eq!(
+        zed_rt::fold_canonical_serial(&[1i64, 2, 3, 4, 5], 0, &|a, b| a + b),
+        15
+    );
+    det_sched.shutdown();
+    sched.shutdown();
+    assert_eq!(ctx.heap.live_objects(), 0);
+}

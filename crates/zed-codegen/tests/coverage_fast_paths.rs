@@ -9,8 +9,8 @@ use zed_num::{CanonF32, Int};
 use zed_rt::{RtContext, Word, tag};
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ModuleRcPlan, ParamSpec, PrimOp,
-    RegionKind, ZirType, plan_module_rc,
+    ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ModuleRcPlan, NodeKind,
+    ParamSpec, PrimOp, RegionKind, ZirType, plan_module_rc,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -336,6 +336,47 @@ fn unboxed_scalar_fast_paths_cover_all_i64_f64_bool_and_atom_is_ops() -> TestRes
             JitModule::compile(&m2, &empty_rc, JitConfig::default()),
             Err(CodegenError::InvalidRcPlan(_))
         ));
+
+        let mut b3 = ModuleBuilder::new();
+        let (f_g, r_g, ps_g) = b3.begin_function(
+            interner.intern("zero_gamma"),
+            &[ParamSpec::new(EdgeFact::typed(ZirType::Int))],
+            true,
+            sp,
+        )?;
+        let (_, c_true) = b3.emit_const(
+            r_g,
+            ConstVal::Bool(true),
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )?;
+        let (br0, _) = b3.create_region(RegionKind::GammaBranch, &[])?;
+        b3.set_region_results(br0, &[])?;
+        let (br1, _) = b3.create_region(RegionKind::GammaBranch, &[])?;
+        b3.set_region_results(br1, &[])?;
+        let _ = b3.emit_gamma(r_g, c_true, &[], &[br0, br1], &[], sp)?;
+        let (_, lp) = b3.emit_node(
+            r_g,
+            NodeKind::LoadParam { index: 0 },
+            &[],
+            &[EdgeFact::typed(ZirType::Int)],
+            sp,
+        )?;
+        let _ = b3.emit_node(r_g, NodeKind::Return, &[lp[0]], &[], sp)?;
+        let _ = ps_g;
+        b3.set_region_results(r_g, &[lp[0]])?;
+        let m3 = b3.finish();
+        let rc3 = plan_module_rc(&m3)?;
+        let j3 = JitModule::compile(
+            &m3,
+            &rc3,
+            JitConfig {
+                enable_proof_opts: false,
+                ..JitConfig::default()
+            },
+        )?;
+        assert_eq!(j3.call_func(f_g, &mut rt, &[Word::int(42)])?, Word::int(42));
+        assert_eq!(rt.heap.live_objects(), 0);
         Ok(())
     }
 }

@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-driver/src/oracle.rs (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`).
 
+import codegen.strategy.target_spec.{TargetSpec, target_kind_host, target_spec_new};
+
 import driver.middle_end.{MiddleEndLevel};
 
 import driver.oracle.errs_norm.{normalize_any_canon, normalize_errs_set_canonical};
@@ -75,6 +77,7 @@ main_limits_effective(limits: MainLimits, fallback_stack: int) -> MainLimits {
 /// - [port_caps]: Port capabilities granted to JIT and AOT runs.
 /// - [main_limits]: Deterministic resource limits ([MainLimits]) enforced across kernel, JIT, and AOT.
 /// - [middle_end]: Middle-end optimization level.
+/// - [target]: Target specialization applied to both JIT tiers and the AOT executable.
 struct OracleConfig {
   stack_limit: int,
   opt_level: OptLevel,
@@ -83,6 +86,7 @@ struct OracleConfig {
   port_caps: PortCaps,
   main_limits: MainLimits,
   middle_end: MiddleEndLevel,
+  target: TargetSpec,
 }
 
 /// Returns default [OracleConfig].
@@ -97,6 +101,7 @@ oracle_config_default() -> OracleConfig = OracleConfig(
   port_caps: port_caps_deny_all(),
   main_limits: main_limits_unbounded(),
   middle_end: #meRelease,
+  target: target_spec_new(target_kind_host()),
 );
 
 /// Verified parity report returned by 4-way differential verification (`zed_driver::OracleReport`).

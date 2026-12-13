@@ -10,6 +10,7 @@ mod catalog_data;
 mod profiles;
 pub mod pure_zed;
 pub mod spec_policy;
+pub mod target_spec;
 pub mod targets;
 pub mod validate;
 
@@ -30,6 +31,7 @@ pub use spec_policy::{
     SPEC_MULTICORE_CPU, SpeculationPolicy, SpeculativeRejectReason, SpeculativeSelectCandidate,
     evaluate_speculative_select, supports_speculative_select, validate_speculation_policy,
 };
+pub use target_spec::{CoreBudget, HostEnv, ParLowering, TargetSpec, ThreadSupport};
 pub use targets::{
     ALL_TARGETS, BackendKind, CANONICAL_COMPLEXITY_FLOOR, CoarsenPolicy, ComplexityFloorPolicy,
     DitSupport, Fp8Support, LowerSupport, MAX_COLLECTION_LOG2, MIN_TAU_FORK_US, NumericCarrier,

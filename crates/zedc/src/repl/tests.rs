@@ -51,6 +51,7 @@ fn scripts_execute_with_nan_origin_across_native_kernel_and_oracle() {
         diff_interp: false,
         debug_nan_origin: true,
         cli_args: &[],
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     fs::write(&file, "#!/usr/bin/env -S zedc run\nmain() = 2;").unwrap();
     assert!(crate::cmd_run_pkg(&args, true).is_err());

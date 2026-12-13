@@ -7,8 +7,8 @@
 use crate::abi::{ctx_mut, ctx_ref, slice_from_raw};
 use crate::par_fold_rt::{
     ParFoldCfg, par_fold_carrier, par_fold_op, par_fold_policy, run_coll_par_fold,
-    run_pam_cached_sum, run_raw_f64_canonical, run_raw_f64_compensated, run_raw_f64_exact,
-    run_words_par_fold,
+    run_coll_serial_fold, run_pam_cached_sum, run_raw_f64_canonical, run_raw_f64_compensated,
+    run_raw_f64_exact, run_words_par_fold,
 };
 use crate::stack::RtContext;
 use crate::word::{CANON_NAN_BITS, Word, builtin_atom};
@@ -119,6 +119,38 @@ pub unsafe extern "C" fn zed_rt_par_fold_canonical_tree(
         return Word::atom(type_err_atom);
     };
     run_words_par_fold(c, items, cfg)
+}
+
+/// Strictly serial canonical-tree reduction over any Zed collection handle for
+/// `SchedulerModel::SerialCooperative` targets (`--single-core`, `--no-threads`,
+/// `--freestanding`). Accepts the exact `(op, flags)` encoding of
+/// [`zed_rt_par_fold_seq_canonical`] and returns bit-identical results while
+/// referencing zero heartbeat-scheduler, thread-pool, or work-stealing code.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `coll` must be a scalar or live heap [`Word`]
+/// belonging to `ctx.heap`.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI Zed collection strictly serial canonical fold"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_fold_seq_serial(
+    ctx: *mut RtContext,
+    coll: Word,
+    op: u8,
+    flags: u32,
+    empty_atom: u32,
+    type_err_atom: u32,
+) -> Word {
+    // SAFETY: Caller guarantees `ctx` is null or exclusively borrowed.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(type_err_atom);
+    };
+    let Some(cfg) = ParFoldCfg::decode(op, flags, empty_atom, type_err_atom) else {
+        return Word::atom(type_err_atom);
+    };
+    run_coll_serial_fold(c, coll, cfg)
 }
 
 /// Parallel canonical-tree reduction over any Zed collection handle (`Array`, `PamSeq`,

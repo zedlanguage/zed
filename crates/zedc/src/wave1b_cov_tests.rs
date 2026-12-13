@@ -55,6 +55,7 @@ fn mk_run_args<'a>(
         diff_interp: false,
         debug_nan_origin,
         cli_args,
+        target: zed_codegen::strategy::TargetSpec::default(),
     }
 }
 

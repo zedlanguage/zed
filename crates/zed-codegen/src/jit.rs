@@ -9,43 +9,25 @@ use cranelift_module::default_libcall_names;
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_rt::{OwnedWord, RtContext, Word, tag};
+use zed_rt::{OwnedWord, RtContext, Word};
 use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, SharePlan, ShareRoots, ShareStats, ZirModule};
 
-use crate::abi_map::{AtomTable, ConstBlobPool, ValRepr, declare_rt_symbols, register_rt_symbols};
+use crate::CodegenError;
+use crate::abi_map::{AtomTable, ConstBlobPool, declare_rt_symbols, register_rt_symbols};
+pub use crate::jit_config::JitConfig;
+use crate::jit_config::validate_arg_word;
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::rt_owned::{
     FUNC_MAY_INDIRECT, FUNC_MAY_LAMBDA, compute_func_closure_flags, contains_closure,
 };
 use crate::ssa_lower::{LowerOpts, lower_module_inner};
 use crate::ssa_lower_fuel::{FuelLimits, widen_zir_for_fuel};
+use crate::strategy::ParLowering;
 use crate::tail_call::prepare_module_for_codegen_opts;
 use crate::tail_call::tree_shake_cg::{
     ParamExpectation, build_param_expectations, invert_func_remap, remap_backend_bundle_opt,
     remap_jit_overrides, share_roots_has_raw_ids,
 };
-use crate::{CodegenError, OptLevel};
-
-/// Configuration for [`JitModule::compile`].
-#[derive(Clone, Copy, Debug)]
-pub struct JitConfig {
-    /// Cranelift backend optimization level (`Fast` or `Speed`).
-    pub opt_level: OptLevel,
-    /// Enables proof-driven lowering optimizations (`proof-opts`).
-    pub enable_proof_opts: bool,
-    /// Built-in failure atom IDs used when raising runtime errors.
-    pub atoms: AtomTable,
-}
-
-impl Default for JitConfig {
-    fn default() -> Self {
-        Self {
-            opt_level: OptLevel::Fast,
-            enable_proof_opts: true,
-            atoms: AtomTable::default(),
-        }
-    }
-}
 
 /// Compiled native Cranelift JIT module ready for repeated zero-overhead calls.
 ///
@@ -77,7 +59,15 @@ impl JitModule {
         rc_plan: &ModuleRcPlan,
         config: JitConfig,
     ) -> Result<Self, CodegenError> {
-        Self::compile_inner(module, rc_plan, config, None, None, None)
+        Self::compile_inner(
+            module,
+            rc_plan,
+            config,
+            None,
+            None,
+            None,
+            ParLowering::default(),
+        )
     }
 
     /// Compiles `module` with explicit [`ShareRoots`] overriding auto-derived parallel roots.
@@ -87,7 +77,15 @@ impl JitModule {
         config: JitConfig,
         share_roots: &ShareRoots,
     ) -> Result<Self, CodegenError> {
-        Self::compile_inner(module, rc_plan, config, Some(share_roots), None, None)
+        Self::compile_inner(
+            module,
+            rc_plan,
+            config,
+            Some(share_roots),
+            None,
+            None,
+            ParLowering::default(),
+        )
     }
 
     /// Compiles `module` with per-function runtime `@fuel(n)` budgets lowered into
@@ -98,7 +96,15 @@ impl JitModule {
         config: JitConfig,
         fuel_limits: &FuelLimits,
     ) -> Result<Self, CodegenError> {
-        Self::compile_inner(module, rc_plan, config, None, Some(fuel_limits), None)
+        Self::compile_inner(
+            module,
+            rc_plan,
+            config,
+            None,
+            Some(fuel_limits),
+            None,
+            ParLowering::default(),
+        )
     }
 
     pub(crate) fn compile_inner(
@@ -108,6 +114,7 @@ impl JitModule {
         share_roots: Option<&ShareRoots>,
         fuel_limits: Option<&FuelLimits>,
         backends: Option<&crate::ssa_vec_backends::BackendKernelBundle>,
+        par_lowering: ParLowering,
     ) -> Result<Self, CodegenError> {
         let mut prep =
             prepare_jit_inputs(module, rc_plan, config, share_roots, fuel_limits, backends)?;
@@ -120,6 +127,7 @@ impl JitModule {
             strict_share: true,
             fuel_limits: eff_fuel,
             backends: remapped_b.as_ref().or(backends),
+            par_lowering,
             ..LowerOpts::default()
         };
         let zir = prep
@@ -352,45 +360,6 @@ impl JitModule {
             }
         }
         Ok(result)
-    }
-}
-
-/// Validates that an incoming FFI/JIT `Word` argument satisfies `spec`.
-///
-/// # Safety
-/// For `tag::HEAP_PTR`, `arg` must be a live heap pointer in `ctx.heap`.
-#[expect(unsafe_code, reason = "validating raw Word tag and heap header")]
-unsafe fn validate_arg_word(
-    ctx: &RtContext,
-    arg: Word,
-    spec: ParamExpectation,
-) -> Result<(), CodegenError> {
-    let bad = |w| CodegenError::Runtime(format!("expected {w} argument, got tag {}", arg.tag()));
-    match spec.repr {
-        ValRepr::UnboxedUnit if !arg.is_unit() => Err(bad("unit")),
-        ValRepr::UnboxedBool if arg.tag() != tag::BOOL || arg.payload_bits() > 1 => {
-            Err(bad("bool"))
-        }
-        ValRepr::UnboxedI64 if arg.tag() != tag::INT => Err(bad("int")),
-        ValRepr::UnboxedI64 => {
-            if let Some((lo, hi)) = spec.bounds {
-                let v = i128::from(arg.payload_bits() as i64);
-                if v < lo || v > hi {
-                    let msg = format!("int argument {v} outside compiled domain [{lo}..={hi}]");
-                    return Err(CodegenError::Runtime(msg));
-                }
-            }
-            Ok(())
-        }
-        ValRepr::UnboxedF32 | ValRepr::UnboxedF64 if arg.tag() != tag::F64 => Err(bad("float")),
-        ValRepr::UnboxedAtom if arg.tag() != tag::ATOM => Err(bad("bare atom")),
-        ValRepr::BoxedWord if arg.tag() == tag::HEAP_PTR => {
-            // SAFETY: Caller guarantees `arg` belongs to `ctx.heap`.
-            unsafe { ctx.heap.header(arg) }
-                .map(|_| ())
-                .map_err(|e| CodegenError::Runtime(e.to_string()))
-        }
-        _ => Ok(()),
     }
 }
 

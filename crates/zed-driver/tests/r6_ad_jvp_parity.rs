@@ -319,6 +319,7 @@ piecewise(x: f64, y: f64) -> f64 = if x > 0.0 { helper(x, y) } else { helper(x, 
         output_mode: AotOutputMode::PrintResult,
         comp_dir: "/zed/src".to_owned(),
         module_name: "r6_ad_jvp".to_owned(),
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     let obj = emit_module_object(
         &residual.residual_module,

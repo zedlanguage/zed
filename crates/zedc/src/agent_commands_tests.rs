@@ -366,6 +366,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }));
     let Err(blocked_err) = blocked_res else {
         return Err(anyhow!("expected TargetBlocker error for --target mcu"));
@@ -391,6 +392,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))?;
     assert!(cpu_ok.contains("built "));
 

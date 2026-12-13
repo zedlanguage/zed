@@ -62,10 +62,11 @@ pub use crate::abi_objects::{
     zed_rt_tuple_new, zed_rt_tuple_set_reuse,
 };
 pub use crate::abi_par_fold::{
-    zed_rt_par_fold_canonical_tree, zed_rt_par_fold_f64_canonical, zed_rt_par_fold_f64_compensated,
-    zed_rt_par_fold_f64_exact, zed_rt_par_fold_pam_cached, zed_rt_par_fold_seq_canonical,
-    zed_rt_par_fold_seq_f64_canonical, zed_rt_par_fold_seq_f64_compensated,
-    zed_rt_par_fold_seq_f64_exact, zed_rt_par_fold_set_workers,
+    zed_rt_fold_seq_serial, zed_rt_par_fold_canonical_tree, zed_rt_par_fold_f64_canonical,
+    zed_rt_par_fold_f64_compensated, zed_rt_par_fold_f64_exact, zed_rt_par_fold_pam_cached,
+    zed_rt_par_fold_seq_canonical, zed_rt_par_fold_seq_f64_canonical,
+    zed_rt_par_fold_seq_f64_compensated, zed_rt_par_fold_seq_f64_exact,
+    zed_rt_par_fold_set_workers,
 };
 pub use crate::abi_persist_store::zed_rt_persist_store_op;
 pub use crate::abi_ports::{

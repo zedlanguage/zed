@@ -1,0 +1,65 @@
+//! Mirrors: crates/zed-rt/src/par_fold_exec.rs
+//!
+//! Canonical-tree fold executor selection (GitHub Issue #6 minimum work-unit quantum): the quantum-gated
+//! `#pooled` backend runs every reduction whose resolved worker count is `1` on the zero-scheduler
+//! `#serialFold` executor, and the `SchedulerModel::SerialCooperative` `#serial` backend never selects the
+//! heartbeat pool. Both executors evaluate the identical canonical binary-decomposition tree, so the selected
+//! executor never changes any result bit.
+
+import rt.par_fold.{F64ReduceOp, par_fold_f64_bits, par_fold_f64_canonical, resolve_par_fold_workers};
+
+/// Static executor-selection policy mirroring Rust `FoldBackend`.
+///
+/// ## Variants
+/// - [#pooled]: Quantum-gated `PooledBackend` (inline below the work quantum).
+/// - [#serial]: `SerialCooperative` `SerialBackend` (always inline, zero scheduler code).
+type FoldBackend = #pooled | #serial;
+
+/// Executor selected for one canonical-tree reduction.
+///
+/// ## Variants
+/// - [#serialFold]: Zero-scheduler inline executor (zero task spawns, zero allocation).
+/// - [#heartbeatPool]: Cached heartbeat work-stealing scheduler with the given worker count.
+type FoldExec = #serialFold | #heartbeatPool(int[2..=256]);
+
+/// Selects the executor for a reduction of [len] elements under [backend].
+///
+/// ## Params
+/// - [backend]: Static executor-selection policy.
+/// - [ctx_override]: Context worker override (`0` when unset).
+/// - [requested]: Explicit per-call worker request (`0` when unset).
+/// - [len]: Total collection length.
+/// - [avail]: Host hardware parallelism count (`>= 1`).
+///
+/// ## Returns
+/// `#serialFold` for the serial backend or a resolved worker count of `1`, else `#heartbeatPool`.
+select_fold_exec(backend: FoldBackend, ctx_override: int, requested: int, len: int, avail: int) -> FoldExec {
+  workers = resolve_par_fold_workers(ctx_override, requested, len, avail);
+  match backend {
+    #serial -> #serialFold,
+    #pooled -> if workers is int[2..=256] then #heartbeatPool(workers) else #serialFold,
+  }
+}
+
+/// Returns `1` when [exec] constructs no scheduler, deque, or worker thread, else `0`.
+///
+/// ## Params
+/// - [exec]: Selected fold executor.
+///
+/// ## Returns
+/// `1` for `#serialFold`, `0` for `#heartbeatPool`.
+fold_exec_serial_flag(exec: FoldExec) -> int = match exec { #serialFold -> 1, #heartbeatPool(_) -> 0 };
+
+/// Reduces [values] with [op] on the canonical tree under [exec], returning exact result bits.
+///
+/// ## Params
+/// - [exec]: Selected fold executor (never changes the result).
+/// - [values]: Input `f64` values.
+/// - [op]: Reduction operator.
+///
+/// ## Returns
+/// Canonical IEEE-754 bits of the reduction (`-1` for an empty `#min`/`#max` reduction).
+fold_exec_f64_bits(exec: FoldExec, values: [f64], op: F64ReduceOp) -> int {
+  _lanes = fold_exec_serial_flag(exec);
+  match par_fold_f64_canonical(values, op) { #none -> -1, v -> par_fold_f64_bits(v) }
+}

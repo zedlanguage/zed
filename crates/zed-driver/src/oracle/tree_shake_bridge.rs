@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use zed_check::elab::reach::decl_has_export_annot;
+use zed_codegen::strategy::TargetSpec;
 use zed_codegen::{
     AotConfig, AotObject, FuelLimits, JitConfig, JitModule, emit_module_object_with_exit_reclaim,
     emit_module_object_with_fuel_and_exit_reclaim,
@@ -135,29 +136,27 @@ fn unwrap_decl_annot(ast: &AstArena, mut decl_id: DeclId) -> DeclId {
     decl_id
 }
 
-/// Compiles `module` via Cranelift JIT, pruning unreachable functions down to
-/// `module.entry` and remapping `unit`'s `@fuel(n)` limits whenever present.
+/// Compiles `module` via Cranelift JIT specialized for `target`, pruning
+/// unreachable functions down to `module.entry` and remapping `unit`'s
+/// `@fuel(n)` limits whenever present.
 pub(crate) fn compile_jit_shaken(
     unit: Option<&CompiledUnit>,
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
     cfg: JitConfig,
-    use_residual: bool,
+    (use_residual, target): (bool, &TargetSpec),
 ) -> Result<JitModule, DriverError> {
     let shaken = shake_for_executable_lowering(unit, module, false)?;
     let (eff_mod, eff_rc, exec_remap) = match &shaken {
         Some((m, rc, stats)) => (m, rc, Some(stats.func_remap.as_slice())),
         None => (module, rc_plan, None),
     };
-    if let Some(u) = unit {
+    let fuel = unit.map(|u| {
         let raw_fuel = extract_codegen_fuel_limits(u);
-        let fuel = remap_unit_fuel_limits(u, raw_fuel, use_residual, exec_remap);
-        if !fuel.is_empty() {
-            return JitModule::compile_with_fuel(eff_mod, eff_rc, cfg, &fuel)
-                .map_err(DriverError::from);
-        }
-    }
-    JitModule::compile(eff_mod, eff_rc, cfg).map_err(DriverError::from)
+        remap_unit_fuel_limits(u, raw_fuel, use_residual, exec_remap)
+    });
+    JitModule::compile_for_target(eff_mod, eff_rc, cfg, fuel.as_ref(), target)
+        .map_err(DriverError::from)
 }
 
 /// Emits a relocatable AOT object for `unit`, pruning unreachable functions
@@ -204,6 +203,7 @@ pub(crate) fn emit_aot_shaken_with_module(
         output_mode: config.output_mode,
         comp_dir: config.comp_dir.clone(),
         module_name,
+        target: config.target,
     };
     let raw_fuel = extract_codegen_fuel_limits(unit);
     let fuel = remap_unit_fuel_limits(unit, raw_fuel, true, exec_remap);
@@ -234,6 +234,7 @@ pub(crate) fn emit_aot_shaken_with_module(
 
 #[cfg(test)]
 mod tests {
+    use zed_codegen::strategy::TargetSpec;
     use zed_codegen::{FuelLimits, JitConfig};
     use zed_intern::Interner;
     use zed_num::Int;
@@ -270,7 +271,7 @@ mod tests {
                 &with_entry,
                 &rc,
                 JitConfig::default(),
-                false
+                (false, &TargetSpec::default())
             )
             .is_ok()),
             Ok(true)

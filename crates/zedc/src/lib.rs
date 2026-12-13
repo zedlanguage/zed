@@ -14,6 +14,7 @@ mod agent_review_extract;
 mod agent_review_pack;
 mod bench_cmd;
 mod bench_eval;
+mod cli_args;
 mod commands;
 #[cfg(test)]
 mod commands_tests;
@@ -43,7 +44,7 @@ mod rewrite_commands_tests;
 #[cfg(test)]
 mod wave1b_cov_tests;
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use zed_driver::{DEFAULT_STACK_LIMIT, MiddleEndLevel, SyntaxMode};
@@ -56,6 +57,7 @@ use crate::agent_commands::{
 use crate::agent_review_cmd::{
     CheckExeArgs, ContextArgs, SkillArgs, SpecArgs, cmd_check_exe, cmd_context, cmd_skill, cmd_spec,
 };
+pub(crate) use crate::cli_args::{BuildCliArgs, TargetSpecArgs};
 use crate::commands::{BuildArgs, CliExitCode, RunArgs, cmd_fmt, cmd_replay};
 pub(crate) use crate::commands::{
     CliDiagFormat, CliOptLevel, CliOutputMode, command_wants_json, format_json_error_payload,
@@ -129,6 +131,8 @@ pub(crate) enum Command {
         diff_interp: bool,
         #[arg(from_global)]
         debug_nan_origin: bool,
+        #[command(flatten)]
+        target_spec: TargetSpecArgs,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -209,47 +213,6 @@ pub(crate) enum Command {
     /// Extended analysis, docs, diff, ABI, proof, merge, protocol, and info commands.
     #[command(flatten)]
     Tooling(ToolingCommand),
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct BuildCliArgs {
-    pub(crate) file: PathBuf,
-    #[arg(short = 'o', long = "output", default_value = "", value_parser = pure_zed_cmd::parse_opt_output)]
-    pub(crate) output: PathBuf,
-    #[arg(long)]
-    pub(crate) strip: bool,
-    #[arg(long)]
-    pub(crate) no_dwarf: bool,
-    #[arg(long, value_enum, default_value_t = CliOptLevel::Release)]
-    pub(crate) opt: CliOptLevel,
-    #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
-    pub(crate) stack_limit: u32,
-    #[arg(long, value_enum, default_value_t = CliOutputMode::Print)]
-    pub(crate) output_mode: CliOutputMode,
-    #[arg(id = "compilation_target", from_global)]
-    pub(crate) target: Option<String>,
-    #[arg(from_global)]
-    pub(crate) backend: Option<String>,
-    #[arg(long)]
-    pub(crate) json: bool,
-    #[arg(long)]
-    pub(crate) verify_pins: bool,
-    #[arg(long)]
-    pub(crate) remarks: Option<String>,
-    #[arg(long)]
-    pub(crate) deny_warnings: bool,
-    #[arg(long)]
-    pub(crate) cpu_tiers: Option<String>,
-    #[arg(long)]
-    pub(crate) dot_assign: bool,
-    #[arg(long)]
-    pub(crate) c_library: bool,
-    #[arg(long)]
-    pub(crate) debug: bool,
-    #[arg(long)]
-    pub(crate) debug_info: bool,
-    #[arg(long)]
-    pub(crate) strict: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -356,6 +319,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
             interp,
             diff_interp,
             debug_nan_origin,
+            target_spec,
             args: cli_args,
         } => {
             let mut args = RunArgs {
@@ -372,6 +336,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
                 interp,
                 diff_interp,
                 debug_nan_origin,
+                target: target_spec.spec(),
                 cli_args: &cli_args,
             };
             if wasm {
@@ -445,6 +410,7 @@ fn execute_build_command(b: BuildCliArgs) -> Result<String> {
         debug: b.debug,
         debug_info: b.debug_info,
         strict: b.strict,
+        target: b.target_spec.spec(),
     };
     cmd_build_pkg(
         &args,

@@ -61,6 +61,7 @@ fn link_single_source_exe(dir: &Path, comp_dir: &str) -> Result<PathBuf, Box<dyn
         output_mode: AotOutputMode::PrintResult,
         comp_dir: comp_dir.to_owned(),
         module_name: "prog".to_owned(),
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     let obj = emit_module_object(
         &elab.module,

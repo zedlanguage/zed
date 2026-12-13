@@ -1,0 +1,26 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.par_fold.{F64ReduceOp};
+
+import rt.par_fold_exec.{fold_exec_f64_bits, fold_exec_serial_flag, select_fold_exec};
+
+/// Probes Issue #6 executor selection and canonical `f64` bits for one reduction shape.
+///
+/// ## Params
+/// - [len]: Collection length.
+/// - [requested]: Explicit per-call worker request (`0` when unset).
+/// - [values]: Catastrophic-cancellation `f64` inputs.
+///
+/// ## Returns
+/// `[pooled_serial_flag, serial_backend_flag, pooled_bits, serial_bits]`.
+probe_fold_quantum(len: int, requested: int, values: [f64]) -> [int] {
+  pooled = select_fold_exec(#pooled, 0, requested, len, 4);
+  serial = select_fold_exec(#serial, 0, requested, len, 4);
+  op: F64ReduceOp = #add;
+  [
+    fold_exec_serial_flag(pooled),
+    fold_exec_serial_flag(serial),
+    fold_exec_f64_bits(pooled, values, op),
+    fold_exec_f64_bits(serial, values, op),
+  ]
+}

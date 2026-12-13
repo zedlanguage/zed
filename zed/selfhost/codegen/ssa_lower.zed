@@ -66,6 +66,8 @@ import codegen.ssa_restitute_ops.{emit_region_refills};
 
 import codegen.ssa_share.{ShareLowerIndex, emit_region_exit_promotions, share_lower_index_build};
 
+import codegen.strategy.target_spec.{par_lowering_default};
+
 import codegen.tail_call.{analyze_func_tail_calls, func_tail_plan_count, func_tail_plan_is_empty};
 
 import codegen.tail_call_scan.{region_has_non_tail_calls};
@@ -366,7 +368,7 @@ lower_module(
       #err(e) -> #err(e),
       #ok(rp) -> {
         (m1, rest_funcs) = rp;
-        p_pb = declare_par_bool_thunks(zir, opt, m1);
+        p_pb = declare_par_bool_thunks(zir, opt, m1, par_lowering_default());
         (m2, pb) = p_pb;
         p_ext = lower_ext_state_build(zir, opt, rest_funcs, fuel_limits, m2);
         (m3, ext0) = p_ext;

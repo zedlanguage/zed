@@ -169,3 +169,41 @@ fn rt_par_fold_bigint_covers_all_ops_empty_and_error_paths() {
     }
     assert_eq!(rt.heap.live_objects(), 0);
 }
+
+#[test]
+#[expect(unsafe_code, reason = "unit test exercises pooled BigInt ParFold shim")]
+fn rt_par_fold_bigint_pooled_and_serial_super_quantum_parity() {
+    let atoms = test_atoms();
+    let atoms_ptr: *const AtomTable = &atoms;
+    let mut rt = RtContext::new(64);
+    rt.set_par_fold_workers(Some(2));
+    let ctx_ptr: *mut RtContext = &mut rt;
+
+    let n = 8_200i64;
+    let words: Vec<Word> = (1..=n).map(Word::int).collect();
+    // SAFETY: `rt` is exclusively owned and `words` holds only scalar integer words.
+    unsafe {
+        let arr = (*ctx_ptr).heap.alloc_array(&words).expect("8200 arr");
+        let pooled = zed_jit_par_fold_bigint_fallback(
+            ctx_ptr,
+            atoms_ptr,
+            arr.tag(),
+            arr.payload_bits(),
+            par_fold_op::ADD,
+            0,
+        );
+        let serial = zed_jit_fold_bigint_fallback_serial(
+            ctx_ptr,
+            atoms_ptr,
+            arr.tag(),
+            arr.payload_bits(),
+            par_fold_op::ADD,
+            0,
+        );
+        let expected = Word::int(n * (n + 1) / 2);
+        assert_eq!(pooled, expected);
+        assert_eq!(serial, expected);
+        let _ = (*ctx_ptr).heap.dec_rc(arr);
+    }
+    assert_eq!(rt.heap.live_objects(), 0);
+}

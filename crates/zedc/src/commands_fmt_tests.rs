@@ -178,6 +178,7 @@ fn port_cli_policy_modes_and_bench_wrappers() -> anyhow::Result<()> {
         cli_args: &[],
         syntax_mode: SyntaxMode::DotAssign,
         port: flags.clone(),
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     let out1 = run_with_port_mode(&unit, &rec_args, &pol, |_| ran_nan = true)?;
     assert_eq!(out1, "42");

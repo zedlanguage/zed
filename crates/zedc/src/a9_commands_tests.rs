@@ -102,6 +102,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         diff_interp: false,
         debug_nan_origin: true,
         args: Vec::new(),
+        target_spec: crate::TargetSpecArgs::default(),
     })
     .unwrap();
     assert_eq!(interp_out, "42");
@@ -121,6 +122,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         diff_interp: true,
         debug_nan_origin: true,
         args: Vec::new(),
+        target_spec: crate::TargetSpecArgs::default(),
     })
     .unwrap();
     assert!(diff_out.contains("diff-interp OK") && diff_out.contains("int:42"));
@@ -146,6 +148,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         diff_interp: true,
         debug_nan_origin: false,
         args: vec!["hi".to_owned()],
+        target_spec: crate::TargetSpecArgs::default(),
     })
     .unwrap();
     assert!(diff_cli.contains("4-way parity verified"));
@@ -167,6 +170,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         diff_interp: false,
         debug_nan_origin: true,
         args: Vec::new(),
+        target_spec: crate::TargetSpecArgs::default(),
     })
     .unwrap();
     assert!(nan_out.contains("NaN"));
@@ -192,6 +196,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))
     .unwrap_err();
     assert!(clib_err.to_string().contains("c-library"));
@@ -217,6 +222,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
             debug: false,
             debug_info: false,
             strict: false,
+            target_spec: crate::TargetSpecArgs::default(),
         }))
         .is_err()
     );
@@ -241,6 +247,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
             debug: false,
             debug_info: true,
             strict: false,
+            target_spec: crate::TargetSpecArgs::default(),
         }))
         .is_err()
     );
@@ -265,6 +272,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
         debug: true,
         debug_info: true,
         strict: true,
+        target_spec: crate::TargetSpecArgs::default(),
     }))
     .unwrap();
     assert!(dbg_built.contains("stripped=false"));
@@ -292,6 +300,7 @@ fn info_c_library_run_and_build_flags_cover_all_paths() {
             debug: false,
             debug_info: false,
             strict: true,
+            target_spec: crate::TargetSpecArgs::default(),
         }))
         .is_err()
     );

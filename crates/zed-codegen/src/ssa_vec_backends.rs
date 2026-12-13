@@ -413,7 +413,15 @@ impl JitModule {
         config: JitConfig,
         backends: &BackendKernelBundle,
     ) -> Result<Self, CodegenError> {
-        Self::compile_inner(module, rc_plan, config, None, None, Some(backends))
+        Self::compile_inner(
+            module,
+            rc_plan,
+            config,
+            None,
+            None,
+            Some(backends),
+            crate::strategy::ParLowering::default(),
+        )
     }
 
     /// Returns the verified `R7-02b` backend lowering summary for this JIT module.

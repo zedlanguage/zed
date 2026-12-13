@@ -435,6 +435,7 @@ fn verify_four_way_module(
         output_mode: AotOutputMode::PrintResult,
         comp_dir: "/zed/src".to_owned(),
         module_name: format!("r6_ad_{tag}"),
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     let obj = emit_module_object(
         &residual.residual_module,

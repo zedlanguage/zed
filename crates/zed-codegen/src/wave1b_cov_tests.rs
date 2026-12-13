@@ -128,8 +128,12 @@ fn ssa_emit_helpers_reactive_resource_rpc_lower_cleanly_to_object() -> TestRes {
     let share = ShareLowerIndex::build(&zir, None, false)?;
     let rest_funcs = FastHashMap::default();
     let ext = LowerExtState::build(&zir, &rc, &opt, &rest_funcs, None, &mut clif)?;
-    let par_bool =
-        crate::ssa_ctrl::ssa_lower_par_bool::declare_par_bool_thunks(&zir, &opt, &mut clif)?;
+    let par_bool = crate::ssa_ctrl::ssa_lower_par_bool::declare_par_bool_thunks(
+        &zir,
+        &opt,
+        &mut clif,
+        crate::strategy::ParLowering::default(),
+    )?;
     let sig = make_sig(&clif, &[types::I64], &[types::I64]);
     let probe_fid = clif.declare_function("w1b_probe", Linkage::Export, &sig)?;
     let mut fctx = clif.make_context();

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod admit;
 mod dag;
 mod dag_inline;
 mod inline;
@@ -22,11 +23,14 @@ use zed_zir::{
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, make_sig};
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
+use crate::strategy::ParLowering;
 use crate::strategy::spec_policy::{
     SpeculativeRejectReason, SpeculativeSelectCandidate, evaluate_speculative_select,
 };
 use crate::strategy::target_profile;
 use crate::strategy::targets::{TargetKind, TargetProfile};
+
+pub use admit::count_admitted_par_forks;
 
 /// Target-checked speculative-select lowering verdict bridged from `R7-00`
 /// [`evaluate_speculative_select`].
@@ -191,11 +195,13 @@ pub(crate) struct ParForkLowerState {
     pub(crate) dag_by_node: FastHashMap<NodeId, usize>,
 }
 
-/// Declares local Cranelift thunks for every parallel (`Always | Guarded`)
-/// [`NodeKind::ParFork`] and [`NodeKind::DagSchedule`] in `zir`.
+/// Declares local Cranelift thunks for every [`NodeKind::ParFork`] and
+/// [`NodeKind::DagSchedule`] in `zir` that `policy` admits onto the parallel
+/// scheduler; every other fork lowers inline with zero thunks or runtime calls.
 pub(crate) fn declare_par_fork_thunks<M: Module>(
     zir: &ZirModule,
     clif: &mut M,
+    policy: ParLowering,
 ) -> Result<ParForkLowerState, CodegenError> {
     let fork_sig = make_sig(
         clif,
@@ -207,20 +213,23 @@ pub(crate) fn declare_par_fork_thunks<M: Module>(
         &[types::I64, types::I64, types::I64, types::I64],
         &[types::I64, types::I64],
     );
-    let mut plan_headroom: FastHashMap<NodeId, u8> = FastHashMap::default();
+    let mut plans: FastHashMap<NodeId, &ParForkPlan> = FastHashMap::default();
     for p in &zir.par_fork_plans {
-        plan_headroom.insert(p.node, p.spec_mem_headroom_pct);
+        plans.insert(p.node, p);
     }
 
     let mut state = ParForkLowerState::default();
     for (nid, node) in zir.nodes.iter_enumerated() {
+        if !admit::admit_par_node(zir, nid, node.kind, policy, &plans) {
+            continue;
+        }
         declare_one_par_node(
             zir,
             clif,
             nid,
             node.kind,
             (&fork_sig, &chunk_sig),
-            &plan_headroom,
+            &plans,
             &mut state,
         )?;
     }
@@ -236,7 +245,7 @@ fn declare_one_par_node<M: Module>(
         &cranelift_codegen::ir::Signature,
         &cranelift_codegen::ir::Signature,
     ),
-    plan_headroom: &FastHashMap<NodeId, u8>,
+    plans: &FastHashMap<NodeId, &ParForkPlan>,
     state: &mut ParForkLowerState,
 ) -> Result<(), CodegenError> {
     match kind {
@@ -261,7 +270,7 @@ fn declare_one_par_node<M: Module>(
                 lanes,
                 env_values,
                 fwd_len: fwd_ins.len(),
-                headroom_pct: plan_headroom.get(&nid).copied().unwrap_or(25),
+                headroom_pct: plans.get(&nid).map_or(25, |p| p.spec_mem_headroom_pct),
             });
         }
         NodeKind::DagSchedule {

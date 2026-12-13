@@ -19,7 +19,7 @@ use zed_syntax::ast::{Decl, ExprId};
 const PROBES: &str = "interval_errors rope_split casing memo_standard rope_text interval_owned deque pam_edit backoff blake3 breaker clock frames hedge retry cmp cmp_words set_read vec_read map_insert map_remove fact fold fuel intervals limits mask nested pam
     pmap pool pset pvec queue rope rope_ints scalar_codec stack tier tree_split varint varint_stream
     word_arith zset hex base64 pmu ports replay_merkle eop reactive resource_store dbsp_fold
-    keypath_shard keypath_fmt word_cmp_leaf codecs_vfs tls";
+    keypath_shard keypath_fmt word_cmp_leaf codecs_vfs tls fold_quantum";
 
 #[test]
 fn differential_call_graph_reaches_port() -> TestRes {

@@ -26,6 +26,8 @@ import codegen.s3_core.clif_ir.{
 
 import codegen.s3_core.zir_nav.{s3_node_at, s3_vdef_at};
 
+import codegen.strategy.target_spec.{ParLowering, par_lowering_is_serial};
+
 import rt.word_atoms.{tag_atom};
 
 import zir.ir.{ZirModule, zir_const_val};
@@ -53,9 +55,11 @@ struct ParFoldRtSymbols {
   seq_f64_compensated: int,
   seq_f64_exact: int,
   bigint_fallback: int,
+  seq_serial: int,
+  bigint_fallback_serial: int,
 }
 
-/// Returns the 5 canonical `(symbol_name, param_types, return_types)` specs matching `PAR_FOLD_DECL_SPECS`.
+/// Returns the 7 canonical `(symbol_name, param_types, return_types)` specs matching `PAR_FOLD_DECL_SPECS`.
 par_fold_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
   w: [IrType] = [#i64, #i64];
   [
@@ -64,10 +68,12 @@ par_fold_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
     ("zed_rt_par_fold_seq_f64_compensated", [#i64, #i64, #i64, #i32, #i32, #i32], w),
     ("zed_rt_par_fold_seq_f64_exact", [#i64, #i64, #i64, #i32, #i32, #i32], w),
     ("zed_jit_par_fold_bigint_fallback", [#i64, #i64, #i64, #i64, #i8, #i8], w),
+    ("zed_rt_fold_seq_serial", [#i64, #i64, #i64, #i8, #i32, #i32, #i32], w),
+    ("zed_jit_fold_bigint_fallback_serial", [#i64, #i64, #i64, #i64, #i8, #i8], w),
   ]
 }
 
-/// Declares all 5 `R3-04/par-fold` C-ABI symbols inside [m].
+/// Declares all 7 `R3-04/par-fold` C-ABI symbols inside [m].
 declare_par_fold_rt_symbols(m: IrModule) -> (IrModule, ParFoldRtSymbols) {
   specs = par_fold_rt_symbol_specs();
   st = loop i {
@@ -88,6 +94,8 @@ declare_par_fold_rt_symbols(m: IrModule) -> (IrModule, ParFoldRtSymbols) {
       seq_f64_compensated: g(2),
       seq_f64_exact: g(3),
       bigint_fallback: g(4),
+      seq_serial: g(5),
+      bigint_fallback_serial: g(6),
     ),
   )
 }
@@ -105,9 +113,10 @@ local const_par_fold_flags(zir: ZirModule, vid: ValueId) -> #none | #some(int) {
   }
 }
 
-/// Emits `zed_rt_par_fold_seq_canonical` with cold `INT_OVERFLOW -> zed_jit_par_fold_bigint_fallback` branch.
+/// Emits the `(main, fallback)` canonical fold call pair [syms] with a cold `INT_OVERFLOW` fallback branch.
 local emit_generic_seq_canonical_with_bigint_fallback(
   f: IrFunc,
+  syms: (Utf8String, Utf8String),
   ctx_reg: int,
   atoms_reg: int,
   ct: int,
@@ -117,6 +126,7 @@ local emit_generic_seq_canonical_with_bigint_fallback(
   empty_atom: int,
   type_err: int,
 ) -> (IrFunc, int, int) {
+  main_sym, fallback_sym = syms;
   f1, op_v = ir_iconst(f, #i8, flags.op);
   f2, r = ir_emit_inst(
     f1,
@@ -124,7 +134,7 @@ local emit_generic_seq_canonical_with_bigint_fallback(
     #i64,
     [ctx_reg, ct, cp, op_v, flags_v, empty_atom, type_err],
     0,
-    "zed_rt_par_fold_seq_canonical",
+    main_sym,
     2,
   );
   rt = r[0] else #outOfBounds -> 0;
@@ -139,15 +149,7 @@ local emit_generic_seq_canonical_with_bigint_fallback(
   f10 = ir_emit0(f9, "brif", #i8, [need_fb, fb_blk, merge_blk, rt, rp], 0, "");
   f11 = ir_seal_block(ir_switch_to_block(f10, fb_blk), fb_blk);
   f12, ea_v = ir_iconst(f11, #i8, if flags.empty_returns_atom then 1 else 0);
-  f13, fr = ir_emit_inst(
-    f12,
-    "call",
-    #i64,
-    [ctx_reg, atoms_reg, ct, cp, op_v, ea_v],
-    0,
-    "zed_jit_par_fold_bigint_fallback",
-    2,
-  );
+  f13, fr = ir_emit_inst(f12, "call", #i64, [ctx_reg, atoms_reg, ct, cp, op_v, ea_v], 0, fallback_sym, 2);
   f14 = ir_emit0(
     f13,
     "jump",
@@ -160,7 +162,77 @@ local emit_generic_seq_canonical_with_bigint_fallback(
   (f15, mt, mp)
 }
 
-/// Lowers `PrimOp::ParFold` into direct `zed_rt_par_fold_seq_*` calls with `BigInt` overflow fallback.
+/// Emits a single-call canonical fold [sym] taking `(ctx, coll, [op], flags, empty, type_err)`.
+local emit_fold_call(
+  f: IrFunc,
+  sym: Utf8String,
+  ctx_reg: int,
+  coll: (int, int),
+  op: #none | #some(int),
+  tail: [int],
+) -> (IrFunc, int, int) {
+  ct, cp = coll;
+  fa, args = match op {
+    #none -> (f, [ctx_reg, ct, cp] ++ tail),
+    #some(o) -> {
+      fo, opv = ir_iconst(f, #i8, o);
+      (fo, [ctx_reg, ct, cp, opv] ++ tail)
+    },
+  };
+  fb, r = ir_emit_inst(fa, "call", #i64, args, 0, sym, 2);
+  (fb, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0)
+}
+
+/// Lowers `PrimOp::ParFold` for `#serialCooperative` targets onto `zed_rt_fold_seq_serial` (plus the serial
+/// `BigInt` fallback for integer carriers) with zero heartbeat scheduler references.
+local emit_serial_fold(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  coll: (int, int),
+  flags: ParFoldFlags,
+  tail: [int],
+) -> (IrFunc, int, int) {
+  ct, cp = coll;
+  fv = tail[0] else #outOfBounds -> 0;
+  ea = tail[1] else #outOfBounds -> 0;
+  te = tail[2] else #outOfBounds -> 0;
+  if flags.carrier != par_fold_carrier_f64() {
+    syms = ("zed_rt_fold_seq_serial", "zed_jit_fold_bigint_fallback_serial");
+    emit_generic_seq_canonical_with_bigint_fallback(f, syms, ctx_reg, atoms_reg, ct, cp, flags, fv, ea, te)
+  } else {
+    op = if flags.policy == par_fold_policy_canonical_tree() then flags.op else par_fold_op_add();
+    emit_fold_call(f, "zed_rt_fold_seq_serial", ctx_reg, coll, #some(op), tail)
+  }
+}
+
+/// Lowers `PrimOp::ParFold` onto the quantum-gated pooled `zed_rt_par_fold_seq_*` entrypoints.
+local emit_pooled_fold(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  coll: (int, int),
+  flags: ParFoldFlags,
+  tail: [int],
+) -> (IrFunc, int, int) {
+  ct, cp = coll;
+  fv = tail[0] else #outOfBounds -> 0;
+  ea = tail[1] else #outOfBounds -> 0;
+  te = tail[2] else #outOfBounds -> 0;
+  is_f64 = flags.carrier == par_fold_carrier_f64();
+  if is_f64 && flags.policy == par_fold_policy_compensated_f64() {
+    emit_fold_call(f, "zed_rt_par_fold_seq_f64_compensated", ctx_reg, coll, #none, tail)
+  } else if is_f64 && flags.policy == par_fold_policy_exact_f64() {
+    emit_fold_call(f, "zed_rt_par_fold_seq_f64_exact", ctx_reg, coll, #none, tail)
+  } else if is_f64 && flags.policy == par_fold_policy_canonical_tree() {
+    emit_fold_call(f, "zed_rt_par_fold_seq_f64_canonical", ctx_reg, coll, #some(flags.op), tail)
+  } else {
+    syms = ("zed_rt_par_fold_seq_canonical", "zed_jit_par_fold_bigint_fallback");
+    emit_generic_seq_canonical_with_bigint_fallback(f, syms, ctx_reg, atoms_reg, ct, cp, flags, fv, ea, te)
+  }
+}
+
+/// Lowers `PrimOp::ParFold` into canonical fold calls (`#serialInline` targets use the serial ABI).
 try_emit_par_fold(
   f: IrFunc,
   zir: ZirModule,
@@ -171,6 +243,7 @@ try_emit_par_fold(
   op: PrimOp,
   inputs: [ValueId],
   out_repr: ValRepr,
+  policy: ParLowering,
 ) -> #none | #some((IrFunc, SsaVal)) {
   match op {
     #parFold -> if inputs.len < 2 { #none } else {
@@ -179,7 +252,6 @@ try_emit_par_fold(
         #none -> #unit,
       };
       f1, cw = box_to_word_ir(f, c_sv);
-      ct, cp = cw;
       raw = match const_par_fold_flags(zir, inputs[1] else #outOfBounds -> -1) { #some(k) -> k, #none -> 0 };
       def_fl = ParFoldFlags(
         op: par_fold_op_add(),
@@ -191,44 +263,10 @@ try_emit_par_fold(
       f2, ea = ir_iconst(f1, #i32, at.empty);
       f3, te = ir_iconst(f2, #i32, at.type_mismatch);
       f4, fv = ir_iconst(f3, #i32, par_fold_flags_encode(flags));
-      f5, rt, rp = if flags.carrier == par_fold_carrier_f64()
-        && flags.policy == par_fold_policy_compensated_f64() {
-        fa, r = ir_emit_inst(
-          f4,
-          "call",
-          #i64,
-          [ctx_reg, ct, cp, fv, ea, te],
-          0,
-          "zed_rt_par_fold_seq_f64_compensated",
-          2,
-        );
-        (fa, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0)
-      } else if flags.carrier == par_fold_carrier_f64() && flags.policy == par_fold_policy_exact_f64() {
-        fa, r = ir_emit_inst(
-          f4,
-          "call",
-          #i64,
-          [ctx_reg, ct, cp, fv, ea, te],
-          0,
-          "zed_rt_par_fold_seq_f64_exact",
-          2,
-        );
-        (fa, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0)
-      } else if flags.carrier == par_fold_carrier_f64() && flags.policy == par_fold_policy_canonical_tree() {
-        fa, opv = ir_iconst(f4, #i8, flags.op);
-        fb, r = ir_emit_inst(
-          fa,
-          "call",
-          #i64,
-          [ctx_reg, ct, cp, opv, fv, ea, te],
-          0,
-          "zed_rt_par_fold_seq_f64_canonical",
-          2,
-        );
-        (fb, r[0] else #outOfBounds -> 0, r[1] else #outOfBounds -> 0)
-      } else {
-        emit_generic_seq_canonical_with_bigint_fallback(f4, ctx_reg, atoms_reg, ct, cp, flags, fv, ea, te)
-      };
+      tail = [fv, ea, te];
+      f5, rt, rp = if par_lowering_is_serial(policy) {
+        emit_serial_fold(f4, ctx_reg, atoms_reg, cw, flags, tail)
+      } else { emit_pooled_fold(f4, ctx_reg, atoms_reg, cw, flags, tail) };
       #some(unbox_from_word_ir(f5, rt, rp, out_repr))
     },
     _ -> #none,

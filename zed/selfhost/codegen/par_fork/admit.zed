@@ -1,0 +1,136 @@
+//! Compile-time fork admission for `ParFork` / `DagSchedule` under the active `ParLowering` policy (GitHub
+//! Issue #6 minimum parallel work quantum).
+//!
+//! A fork reaches the parallel scheduler only when its summed per-lane work upper bounds minus the heaviest
+//! lane reach the calibrated `min_fork_us` quantum; proven-smaller forks and every fork on
+//! `#serialCooperative` targets lower inline with zero thunks or runtime calls. Inline and scheduled lowering
+//! evaluate the same pure branch regions, so admission never changes any result.
+//!
+//! Mirrors: crates/zed-codegen/src/par_fork/admit.rs
+
+import codegen.strategy.target_spec.{ParLowering, TargetSpec, target_spec_par_lowering};
+
+import zir.ir.{Node, ZirModule};
+
+import zir.ir_ids.{NodeId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.par_fork.{WorkQuantum};
+
+/// Returns `true` iff a fork whose lanes carry [quanta] lowers onto the scheduler under [policy].
+///
+/// ## Params
+/// - [policy]: Active parallel-construct lowering policy.
+/// - [quanta]: Per-lane calibrated work quanta (empty when no plan is attached).
+///
+/// ## Returns
+/// `false` for `#serialInline` or a proven sub-quantum fork; `true` without a proven bound.
+admits_parallel(policy: ParLowering, quanta: [WorkQuantum]) -> bool = match policy {
+  #serialInline -> false,
+  #scheduled(min_fork_us) -> {
+    st = loop i {
+      initial .total = 0;
+      initial .heaviest = 0;
+      initial .grows = false;
+      while i < quanta.len;
+      q = quanta[i]
+        else #outOfBounds -> WorkQuantum(
+          work_lb_us: 0,
+          work_ub_us: 0,
+          depth_ub_us: 0,
+          alloc_bytes_ub: 0,
+          super_constant: false,
+        );
+      total' = total + q.work_ub_us;
+      heaviest' = if q.work_ub_us > heaviest then q.work_ub_us else heaviest;
+      grows' = grows || q.super_constant;
+    };
+    quanta.len == 0 || st.grows || st.total - st.heaviest >= min_fork_us
+  },
+};
+
+/// Builds the `node -> par_fork_plans index` lookup table for [zir].
+///
+/// ## Params
+/// - [zir]: Source ZIR module.
+///
+/// ## Returns
+/// Partial map from `ParFork` node id to its plan index.
+par_fork_plan_index(zir: ZirModule) -> Map(int, int) = loop i {
+  initial .m: Map(int, int) = Map();
+  while i < zir.par_fork_plans.len;
+  m' = match zir.par_fork_plans[i] { #outOfBounds -> m, p -> m.set(p.node, i) };
+}.m;
+
+/// Returns `true` iff the `ParFork`/`DagSchedule` [kind] at [nid] lowers onto the scheduler.
+///
+/// ## Params
+/// - [zir]: Source ZIR module.
+/// - [nid]: Node id.
+/// - [kind]: Node kind of [nid].
+/// - [policy]: Active parallel-construct lowering policy.
+/// - [plan_idx]: Lookup table from [par_fork_plan_index].
+///
+/// ## Returns
+/// `true` for declared `Always`/`Guarded` forks whose calibrated plan is not sub-quantum.
+admit_par_node(
+  zir: ZirModule,
+  nid: NodeId,
+  kind: NodeKind,
+  policy: ParLowering,
+  plan_idx: Map(int, int),
+) -> bool {
+  match kind {
+    #parFork(_, fmode, _, _) -> if fmode == #inline { false } else {
+      quanta: [WorkQuantum] = match plan_idx.get(nid) {
+        #notFound -> [],
+        pi -> match zir.par_fork_plans[pi] { #outOfBounds -> [], plan -> plan.branch_quanta },
+      };
+      admits_parallel(policy, quanta)
+    },
+    #dagSchedule(fmode, _, sidx) -> if fmode == #inline { false } else {
+      chunk_quanta: [WorkQuantum] = match zir.dag_schedules[sidx] {
+        #outOfBounds -> [],
+        plan -> for c in plan.chunks { c.quantum },
+      };
+      admits_parallel(policy, chunk_quanta)
+    },
+    _ -> false,
+  }
+}
+
+/// Returns `(declared, admitted)` fork counts for [zir] under [spec].
+///
+/// ## Params
+/// - [zir]: Source ZIR module.
+/// - [spec]: Target specification.
+///
+/// ## Returns
+/// Count of `Always`/`Guarded` forks and the subset admitted onto the scheduler.
+count_admitted_par_forks(zir: ZirModule, spec: TargetSpec) -> (int, int) {
+  policy = target_spec_par_lowering(spec);
+  plan_idx = par_fork_plan_index(zir);
+  def_nd = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  st = loop nid {
+    initial .declared = 0;
+    initial .admitted = 0;
+    while nid < zir.nodes.len;
+    nd = zir.nodes[nid] else #outOfBounds -> def_nd;
+    parallel = match nd.kind {
+      #parFork(_, fmode, _, _) -> fmode != #inline,
+      #dagSchedule(fmode, _, _) -> fmode != #inline,
+      _ -> false,
+    };
+    if parallel {
+      declared' = declared + 1;
+      admitted' = admitted + (if admit_par_node(zir, nid, nd.kind, policy, plan_idx) then 1 else 0);
+    };
+  };
+  (st.declared, st.admitted)
+}

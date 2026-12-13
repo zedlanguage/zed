@@ -925,6 +925,7 @@ fn eval_native_option_y_port_logs() -> Result<(PushTriple, PushTriple, PushTripl
         output_mode: AotOutputMode::PrintResult,
         comp_dir: String::new(),
         module_name: "option_y_port".to_owned(),
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     let obj = emit_module_object_with_fuel(&zir, &rc, None, Some(&interner), &aot_cfg, &fuel)?;
     let linked = link_executable(&obj, &LinkConfig::new(&exe_path))?;

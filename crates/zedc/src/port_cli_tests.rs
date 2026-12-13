@@ -70,6 +70,7 @@ fn port_cli_preserves_manifest_stack_depth_and_replays_without_nan_origin() -> a
         diff_interp: false,
         debug_nan_origin: false,
         cli_args: &[],
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     let rec_out = run_with_port_mode(&unit, &rec_args, &policy, |_| {})?;
     assert_eq!(rec_out, "42");
@@ -92,6 +93,7 @@ fn port_cli_preserves_manifest_stack_depth_and_replays_without_nan_origin() -> a
         diff_interp: false,
         debug_nan_origin: false,
         cli_args: &[],
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     let mut nan_called = false;
     let rep_out = run_with_port_mode(&unit, &rep_args, &policy, |_| nan_called = true)?;

@@ -4,6 +4,7 @@
 //! canonical formatting, `DiagDoc` rendering, and deterministic `ZEDRLOG2` replay.
 
 use zed_check::{ElaboratedUnit, IntrinsicCheckConfig};
+use zed_codegen::strategy::TargetSpec;
 use zed_codegen::{AtomTable, JitConfig, OptLevel, OptStats};
 use zed_diag::DiagBag;
 use zed_intern::Interner;
@@ -203,6 +204,8 @@ pub struct RunConfig {
     pub enable_proof_opts: bool,
     /// Executes `ResidualZir` when `true` or unmodified `PreSpecZir` when `false`.
     pub use_residual: bool,
+    /// Target specialization (`--single-core` / `--no-threads` / `--freestanding`).
+    pub target: TargetSpec,
 }
 
 impl Default for RunConfig {
@@ -214,6 +217,7 @@ impl Default for RunConfig {
             opt_level: OptLevel::Fast,
             enable_proof_opts: true,
             use_residual: true,
+            target: TargetSpec::default(),
         }
     }
 }
@@ -289,7 +293,7 @@ fn run_zir_jit_inner(
             enable_proof_opts: config.enable_proof_opts,
             atoms,
         },
-        config.use_residual,
+        (config.use_residual, &config.target),
     )?;
     let depth = config
         .main_limits

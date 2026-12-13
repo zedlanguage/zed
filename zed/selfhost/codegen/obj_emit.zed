@@ -20,6 +20,8 @@ import codegen.s2_core.error.{CodegenError, OptLevel};
 
 import codegen.s2_core.port_caps.{PortCaps, port_caps_deny_all};
 
+import codegen.strategy.target_spec.{TargetSpec, target_kind_host, target_spec_new};
+
 import intern.interner.{StringInterner};
 
 import zir.ir.{ZirModule};
@@ -48,6 +50,7 @@ struct AotConfig {
   output_mode: AotOutputMode,
   comp_dir: Utf8String,
   module_name: Utf8String,
+  target: TargetSpec,
 }
 
 /// Returns default [AotConfig] (`Speed`, proof opts, DWARF, main shim, `stack_limit = 1024`).
@@ -63,6 +66,7 @@ aot_config_default() -> AotConfig {
     output_mode: #printResult,
     comp_dir: ".",
     module_name: "zed_unit",
+    target: target_spec_new(target_kind_host()),
   )
 }
 

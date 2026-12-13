@@ -689,3 +689,45 @@ main() -> int | f64 | #empty = mix(true) >< (+);
     )?;
     Ok(())
 }
+
+#[test]
+fn serial_target_spec_par_fold_int_bigint_f64_bool_and_range_parity() -> TestRes {
+    use zed_codegen::strategy::TargetSpec;
+
+    let src = r#"
+main() -> (int, int, int, int, f64, f64, f64, bool, bool, int) = {
+    big_add = [9000000000000000000, 9000000000000000000, 9000000000000000000] >< (+);
+    big_mul = [9000000000000000000, 9000000000000000000] >< (*);
+    big_min = [90000000000000000000, 80000000000000000000] >< min;
+    big_max = [90000000000000000000, 80000000000000000000] >< max;
+    f_canon = @canonicalTree [1.0, 2.0, 3.0, 4.0] >< (+);
+    f_comp = @compensated [1.0, 2.0, 3.0, 4.0] >< (+);
+    f_exact = @exact [1.0, 2.0, 3.0, 4.0] >< (+);
+    b_and = [true, true, false] >< (&&);
+    b_or = [false, true, false] >< (||);
+    r_sum = (1..=100) >< (+);
+    (big_add, big_mul, big_min, big_max, f_canon, f_comp, f_exact, b_and, b_or, r_sum)
+};
+"#;
+    let unit = compile_source_with_mode(
+        "pf_serial_pe.zed",
+        src,
+        CompileConfig::at(MiddleEndLevel::Release),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(
+        !unit.has_errors(),
+        "{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    let host_jit = run_jit(&unit, &RunConfig::default(), None)?;
+    let serial_cfg = RunConfig {
+        target: TargetSpec::default().single_core(),
+        ..RunConfig::default()
+    };
+    let serial_jit = run_jit(&unit, &serial_cfg, None)?;
+    assert_eq!(host_jit.live_objects, 0);
+    assert_eq!(serial_jit.live_objects, 0);
+    assert_eq!(host_jit.canonical, serial_jit.canonical);
+    Ok(())
+}

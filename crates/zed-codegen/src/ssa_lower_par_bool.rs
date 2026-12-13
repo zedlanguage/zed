@@ -38,6 +38,7 @@ use crate::closure_gen::pack_words_to_slot;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region};
 use crate::ssa_lower_frame::drop_frame_scope_slots;
+use crate::strategy::ParLowering;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParBoolLaneMeta {
@@ -62,6 +63,9 @@ pub(crate) struct ParBoolLowerState {
     pub(crate) has_par_bool: bool,
     pub(crate) active_cancel_flag: Option<Value>,
     pub(crate) par_fork: crate::par_fork::ParForkLowerState,
+    /// Active parallel-construct lowering policy (`SerialInline` lowers every
+    /// `ParBool`, `ParFork`, `DagSchedule`, and `ParFold` with zero scheduler calls).
+    pub(crate) policy: ParLowering,
 }
 
 /// Discovers every parallel (`full_scan == false`) `NodeKind::ParBool` in `zir`
@@ -73,14 +77,19 @@ pub(crate) fn declare_par_bool_thunks<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     clif: &mut M,
+    policy: ParLowering,
 ) -> Result<ParBoolLowerState, CodegenError> {
     let sig = make_sig(
         clif,
         &[types::I64, types::I64, types::I64],
         &[types::I64, types::I64],
     );
-    let mut state = ParBoolLowerState::default();
-    for (nid, node) in zir.nodes.iter_enumerated() {
+    let mut state = ParBoolLowerState {
+        policy,
+        ..ParBoolLowerState::default()
+    };
+    let serial = policy.is_serial();
+    for (nid, node) in zir.nodes.iter_enumerated().filter(|_| !serial) {
         let NodeKind::ParBool {
             full_scan: false,
             branches,
@@ -129,7 +138,7 @@ pub(crate) fn declare_par_bool_thunks<M: Module>(
             fwd_len: fwd_ins.len(),
         });
     }
-    state.par_fork = crate::par_fork::declare_par_fork_thunks(zir, clif)?;
+    state.par_fork = crate::par_fork::declare_par_fork_thunks(zir, clif, policy)?;
     if !state.par_fork.forks.is_empty() || !state.par_fork.dags.is_empty() {
         state.has_par_bool = true;
     }
@@ -334,10 +343,10 @@ pub(crate) fn emit_par_bool<M: Module>(
     if full_scan {
         return inline::emit_par_bool_full_scan(fl, op, branches, inputs, out_repr);
     }
-    if fl.mctx.ext.active_fuel.is_some() || out_repr == ValRepr::UnboxedBool {
+    let declared = fl.mctx.par_bool.by_node.get(&nid).copied();
+    let Some(meta_idx) = declared.filter(|_| fl.mctx.ext.active_fuel.is_none()) else {
         return inline::emit_par_bool_fueled_short_circuit(fl, op, branches, inputs, out_repr);
-    }
-    let meta_idx = *crate::need(fl.mctx.par_bool.by_node.get(&nid), "missing par_bool meta")?;
+    };
     let meta = fl.mctx.par_bool.list[meta_idx].clone();
     let env_vals = fl.vals(&meta.env_values);
     let (env_ptr, env_len) = pack_words_to_slot(&mut fl.builder, &env_vals);

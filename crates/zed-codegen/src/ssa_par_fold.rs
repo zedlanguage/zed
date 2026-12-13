@@ -52,6 +52,10 @@ pub struct ParFoldRtSymbols {
     pub seq_f64_exact: ClifFuncId,
     /// `zed_jit_par_fold_bigint_fallback(ctx, atoms, ct, cp, op, empty_atom) -> Word`
     pub bigint_fallback: ClifFuncId,
+    /// `zed_rt_fold_seq_serial(ctx, ct, cp, op, flags, empty, terr) -> Word` (`SerialCooperative`)
+    pub seq_serial: ClifFuncId,
+    /// `zed_jit_fold_bigint_fallback_serial(ctx, atoms, ct, cp, op, empty_atom) -> Word`
+    pub bigint_fallback_serial: ClifFuncId,
 }
 
 const I64: Type = types::I64;
@@ -82,6 +86,16 @@ const PAR_FOLD_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ),
     (
         "zed_jit_par_fold_bigint_fallback",
+        &[I64, I64, I64, I64, I8, I8],
+        WORD,
+    ),
+    (
+        "zed_rt_fold_seq_serial",
+        &[I64, I64, I64, I8, I32, I32, I32],
+        WORD,
+    ),
+    (
+        "zed_jit_fold_bigint_fallback_serial",
         &[I64, I64, I64, I64, I8, I8],
         WORD,
     ),
@@ -134,6 +148,14 @@ pub(crate) fn register_par_fold_rt_symbols(builder: &mut JITBuilder) {
             "zed_jit_par_fold_bigint_fallback",
             rt_par_fold::zed_jit_par_fold_bigint_fallback as *const u8,
         ),
+        (
+            "zed_rt_fold_seq_serial",
+            abi::zed_rt_fold_seq_serial as *const u8,
+        ),
+        (
+            "zed_jit_fold_bigint_fallback_serial",
+            rt_par_fold::zed_jit_fold_bigint_fallback_serial as *const u8,
+        ),
     ];
     for &(name, ptr) in entries {
         builder.symbol(name, ptr);
@@ -155,6 +177,8 @@ pub(crate) fn declare_par_fold_rt_symbols<M: Module>(
         seq_f64_compensated: ids[2],
         seq_f64_exact: ids[3],
         bigint_fallback: ids[4],
+        seq_serial: ids[5],
+        bigint_fallback_serial: ids[6],
     })
 }
 
@@ -188,7 +212,10 @@ pub(crate) fn try_emit_par_fold<M: Module>(
         .ins()
         .iconst(types::I32, i64::from(fl.mctx.atoms.type_mismatch));
     let flags_v = fl.builder.ins().iconst(types::I32, flags.encode());
-
+    if fl.mctx.par_bool.policy.is_serial() {
+        let (st, sp) = emit_serial_fold(fl, ct, cp, flags, flags_v, empty_atom, type_err);
+        return Some(unbox_from_word(&mut fl.builder, out_repr, st, sp));
+    }
     let (rt_tag, rt_pay) = match (flags.carrier, flags.policy) {
         (par_fold_flags::carrier::F64, par_fold_flags::policy::COMPENSATED_F64) => {
             let callee = fl
@@ -227,14 +254,24 @@ pub(crate) fn try_emit_par_fold<M: Module>(
             let r = fl.builder.inst_results(call);
             (r[0], r[1])
         }
-        _ => emit_generic_seq_canonical_with_bigint_fallback(
-            fl, ct, cp, flags, flags_v, empty_atom, type_err,
-        ),
+        _ => {
+            let syms = (
+                fl.mctx.rt.par_fold.seq_canonical,
+                fl.mctx.rt.par_fold.bigint_fallback,
+            );
+            emit_generic_seq_canonical_with_bigint_fallback(
+                fl, syms, ct, cp, flags, flags_v, empty_atom, type_err,
+            )
+        }
     };
     Some(unbox_from_word(&mut fl.builder, out_repr, rt_tag, rt_pay))
 }
 
-fn emit_generic_seq_canonical_with_bigint_fallback<M: Module>(
+/// Lowers `PrimOp::ParFold` for `SchedulerModel::SerialCooperative` targets into
+/// `zed_rt_fold_seq_serial` (plus the serial `BigInt` fallback for integer
+/// carriers): identical `(op, flags)` encoding and bit-identical results, with
+/// zero references to the heartbeat scheduler or thread pool.
+fn emit_serial_fold<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     ct: cranelift_codegen::ir::Value,
     cp: cranelift_codegen::ir::Value,
@@ -243,11 +280,46 @@ fn emit_generic_seq_canonical_with_bigint_fallback<M: Module>(
     empty_atom: cranelift_codegen::ir::Value,
     type_err: cranelift_codegen::ir::Value,
 ) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    let syms = (
+        fl.mctx.rt.par_fold.seq_serial,
+        fl.mctx.rt.par_fold.bigint_fallback_serial,
+    );
+    if flags.carrier != par_fold_flags::carrier::F64 {
+        return emit_generic_seq_canonical_with_bigint_fallback(
+            fl, syms, ct, cp, flags, flags_v, empty_atom, type_err,
+        );
+    }
+    let op = if flags.policy == par_fold_flags::policy::CANONICAL_TREE {
+        flags.op
+    } else {
+        par_fold_flags::op::ADD
+    };
+    let op_v = fl.builder.ins().iconst(types::I8, i64::from(op));
+    let callee = fl.mctx.clif.declare_func_in_func(syms.0, fl.builder.func);
+    let call = fl.builder.ins().call(
+        callee,
+        &[fl.ctx_val, ct, cp, op_v, flags_v, empty_atom, type_err],
+    );
+    let r = fl.builder.inst_results(call);
+    (r[0], r[1])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ParFold lowering threads the builder, symbol pair, collection word, flags, and atoms"
+)]
+fn emit_generic_seq_canonical_with_bigint_fallback<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    (main_sym, fallback_sym): (ClifFuncId, ClifFuncId),
+    ct: cranelift_codegen::ir::Value,
+    cp: cranelift_codegen::ir::Value,
+    flags: ParFoldFlags,
+    flags_v: cranelift_codegen::ir::Value,
+    empty_atom: cranelift_codegen::ir::Value,
+    type_err: cranelift_codegen::ir::Value,
+) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
     let op_v = fl.builder.ins().iconst(types::I8, i64::from(flags.op));
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.par_fold.seq_canonical, fl.builder.func);
+    let callee = fl.mctx.clif.declare_func_in_func(main_sym, fl.builder.func);
     let call = fl.builder.ins().call(
         callee,
         &[fl.ctx_val, ct, cp, op_v, flags_v, empty_atom, type_err],
@@ -288,7 +360,7 @@ fn emit_generic_seq_canonical_with_bigint_fallback<M: Module>(
     let big_callee = fl
         .mctx
         .clif
-        .declare_func_in_func(fl.mctx.rt.par_fold.bigint_fallback, fl.builder.func);
+        .declare_func_in_func(fallback_sym, fl.builder.func);
     let big_call = fl
         .builder
         .ins()

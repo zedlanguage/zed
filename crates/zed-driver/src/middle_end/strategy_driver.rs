@@ -112,11 +112,7 @@ pub struct ProofUnlockSummary {
 /// Returns the host native [`TargetKind`] validated by `zed_codegen::strategy`.
 #[must_use]
 pub const fn host_target_kind() -> TargetKind {
-    if cfg!(target_arch = "aarch64") {
-        TargetKind::Arm64Neon
-    } else {
-        TargetKind::X86_64Avx2
-    }
+    TargetKind::host()
 }
 
 /// Maps `(level, has_cryptosafe)` onto the authoritative [`OptStrategyMode`].

@@ -232,6 +232,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
         diff_interp: false,
         debug_nan_origin: true,
         args: Vec::new(),
+        target_spec: crate::TargetSpecArgs::default(),
     })
     .unwrap();
     assert_eq!(nan_interp, "4");
@@ -251,6 +252,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
             diff_interp: false,
             debug_nan_origin: false,
             args: Vec::new(),
+            target_spec: crate::TargetSpecArgs::default(),
         })
         .is_err()
     );
@@ -271,6 +273,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
             diff_interp: false,
             debug_nan_origin: false,
             args: Vec::new(),
+            target_spec: crate::TargetSpecArgs::default(),
         })
         .is_err()
     );
@@ -290,6 +293,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
             diff_interp: true,
             debug_nan_origin: false,
             args: Vec::new(),
+            target_spec: crate::TargetSpecArgs::default(),
         })
         .is_err()
     );
@@ -310,6 +314,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
             diff_interp: false,
             debug_nan_origin: false,
             args: Vec::new(),
+            target_spec: crate::TargetSpecArgs::default(),
         })
         .is_ok()
     );
@@ -329,6 +334,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
             diff_interp: true,
             debug_nan_origin: false,
             args: Vec::new(),
+            target_spec: crate::TargetSpecArgs::default(),
         })
         .is_err()
     );
@@ -369,6 +375,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
         diff_interp: true,
         debug_nan_origin: true,
         args: vec!["arg1".to_owned()],
+        target_spec: crate::TargetSpecArgs::default(),
     })
     .unwrap();
     assert!(cli_diff.contains("diff-interp OK"));
@@ -392,6 +399,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))
     .unwrap_err();
     assert!(clib_same.to_string().contains("c-library"));
@@ -415,6 +423,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
         debug: true,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))
     .unwrap();
     assert!(dbg_only.contains("stripped=false"));
@@ -435,6 +444,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
             diff_interp: false,
             debug_nan_origin: false,
             args: Vec::new(),
+            target_spec: crate::TargetSpecArgs::default(),
         })
         .is_err()
     );
@@ -460,6 +470,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
                 debug: false,
                 debug_info: false,
                 strict: false,
+                target_spec: crate::TargetSpecArgs::default(),
             }))
             .is_err()
         );
@@ -498,6 +509,7 @@ exported_fn(x: int) -> int = { f = (y: int) -> y + 1; f(fail_p(branch_a(x) + bra
                 diff_interp,
                 debug_nan_origin: false,
                 args: Vec::new(),
+                target_spec: crate::TargetSpecArgs::default(),
             })
             .is_err()
         );
@@ -825,6 +837,7 @@ fn round2_regressions_interp_diags_dot_assign_proof_merge_json_id_and_bench_hook
         diff_interp: false,
         debug_nan_origin: false,
         args: Vec::new(),
+        target_spec: crate::TargetSpecArgs::default(),
     })
     .unwrap_err();
     assert!(
@@ -854,6 +867,7 @@ fn round2_regressions_interp_diags_dot_assign_proof_merge_json_id_and_bench_hook
             debug: false,
             debug_info: false,
             strict: false,
+            target_spec: crate::TargetSpecArgs::default(),
         }))
         .is_err()
     );
@@ -1094,6 +1108,7 @@ fn pure_zed_cmd_and_target_backend_cli_paths() {
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))
     .unwrap();
     assert!(built_plain.contains("backend=pure-zed") && exe_out.is_file());
@@ -1118,6 +1133,7 @@ fn pure_zed_cmd_and_target_backend_cli_paths() {
         debug: true,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))
     .unwrap();
     assert!(
@@ -1146,6 +1162,7 @@ fn pure_zed_cmd_and_target_backend_cli_paths() {
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))
     .unwrap();
     assert!(clib_plain.contains("built c-library") && clib_a.is_file());
@@ -1169,6 +1186,7 @@ fn pure_zed_cmd_and_target_backend_cli_paths() {
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))
     .unwrap();
     assert!(clib_json.contains("\"kind\":\"c-library\""));

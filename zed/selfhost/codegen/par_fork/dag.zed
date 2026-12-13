@@ -128,8 +128,9 @@ emit_dag_schedule(
 ) -> ClifFunc {
   match zir.dag_schedules[schedule_idx] {
     #outOfBounds -> clif_emit(f, "  ; missing dag_schedule plan"),
-    plan -> if fork_mode == #inline || has_active_fuel { emit_dag_inline(f, plan) } else if fork_mode
-      == #always { emit_dag_parallel(zir, state, f, nid, plan, outputs) } else {
+    plan -> if fork_mode == #inline || has_active_fuel || !state.dag_by_node.contains(nid) {
+      emit_dag_inline(f, plan)
+    } else if fork_mode == #always { emit_dag_parallel(zir, state, f, nid, plan, outputs) } else {
       (f1, gb) = eval_guard_bool(f, "v_guard");
       (f2, par_b) = clif_fresh_blk(f1);
       (f3, inl_b) = clif_fresh_blk(f2);

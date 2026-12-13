@@ -258,7 +258,7 @@ pub(crate) fn lower_module_inner<M: Module>(
     let funcs = declare_top_funcs(zir, opt, &rest_funcs, &ext.tail_borrow, clif)?;
     let vec_prep = prepare_vec_backends(zir, clif, opts.backends, &mut ext)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
-    let par_bool = declare_par_bool_thunks(zir, opt, clif)?;
+    let par_bool = declare_par_bool_thunks(zir, opt, clif, opts.par_lowering)?;
     let has_lambdas = !lambda_list.is_empty();
     let ind = NodeKind::Apply {
         target: ApplyTarget::Indirect,

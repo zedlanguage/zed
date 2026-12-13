@@ -201,7 +201,7 @@ pub fn run_jit_with_cli_args(
             enable_proof_opts: config.enable_proof_opts,
             atoms: unit.atoms,
         },
-        config.use_residual,
+        (config.use_residual, &config.target),
     )?;
     let eff_limits = MainLimits {
         max_stack_depth: Some(
@@ -303,6 +303,7 @@ fn run_jit_captured(
         opt_level: config.opt_level,
         enable_proof_opts: config.enable_proof_opts,
         use_residual,
+        target: config.target,
     };
     let out = run_jit_with_cli_args(unit, &run_cfg, cli_args, Some(Box::new(host)))?;
     let (stdout, stderr) = rx.recv().unwrap_or_default();
@@ -355,6 +356,7 @@ pub fn verify_cli_differential_with_mode(
     bcfg.port_caps = caps;
     bcfg.main_limits = config.main_limits;
     bcfg.output_mode = AotOutputMode::PrintResult;
+    bcfg.target = config.target;
     let (res_mod, res_rc) = select_unit_zir(&unit, true)?;
     let obj = emit_aot_for_unit(&unit, res_mod, res_rc, &bcfg)?;
     let linked = link_aot_object(&obj, &bcfg)?;

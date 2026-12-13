@@ -74,7 +74,11 @@ reduce_bigints_canonical_tree(ints: [int], op: int) -> #none | #some(int) {
   }
 }
 
-/// Slow-path arbitrary-precision integer parallel canonical-tree reduction shim over `RtHeap`.
+/// Slow-path arbitrary-precision integer canonical-tree reduction shim over `RtHeap`.
+///
+/// Backs both `zed_jit_par_fold_bigint_fallback` and the `#serialCooperative`
+/// `zed_jit_fold_bigint_fallback_serial` symbol: the self-hosted runtime evaluates the identical canonical
+/// tree inline with zero scheduler, so both entrypoints are bit-identical by construction.
 zed_jit_par_fold_bigint_fallback(
   heap: RtHeap,
   at: AtomTable,

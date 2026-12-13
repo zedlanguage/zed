@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-codegen/src/par_fork.rs
 
+import codegen.par_fork.admit.{admit_par_node, par_fork_plan_index};
+
 import codegen.par_fork.dag.{define_one_dag_chunk_thunk, emit_dag_schedule};
 
 import codegen.par_fork.inline.{
@@ -16,6 +18,8 @@ import codegen.par_fork.inline.{
 import codegen.par_fork.lower.{define_one_par_fork_thunk, emit_par_fork};
 
 import codegen.s2_core.bits.{int_str};
+
+import codegen.strategy.target_spec.{ParLowering};
 
 import codegen.s2_core.clif.{ClifFunc, ClifModule, clif_emit};
 
@@ -161,8 +165,10 @@ validate_module_par_fork_policy(zir: ZirModule, target: TargetKind, no_speculate
   }.out
 }
 
-/// Declares local thunks and capture environments for every parallel `ParFork`/`DagSchedule`.
-declare_par_fork_thunks(zir: ZirModule) -> ParForkLowerState {
+/// Declares local thunks and capture environments for every `ParFork`/`DagSchedule` that [policy] admits onto
+/// the parallel scheduler; every other fork lowers inline with zero thunks.
+declare_par_fork_thunks(zir: ZirModule, policy: ParLowering) -> ParForkLowerState {
+  plan_idx = par_fork_plan_index(zir);
   hr_map = loop i {
     initial .m: int ->? int = Map();
     while i < zir.par_fork_plans.len;
@@ -178,7 +184,9 @@ declare_par_fork_thunks(zir: ZirModule) -> ParForkLowerState {
     initial .st = par_fork_lower_state_empty();
     while nid < zir.nodes.len;
     nd = zir.nodes[nid] else #outOfBounds -> def_nd;
-    st' = declare_one_par_node(zir, nid, nd.kind, hr_map, st);
+    if admit_par_node(zir, nid, nd.kind, policy, plan_idx) {
+      st' = declare_one_par_node(zir, nid, nd.kind, hr_map, st);
+    };
   }.st
 }
 

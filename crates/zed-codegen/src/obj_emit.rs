@@ -22,6 +22,7 @@ use crate::obj_emit_main::{
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_lower::{LowerOpts, lower_module_inner};
 use crate::ssa_lower_fuel::FuelLimits;
+use crate::strategy::TargetSpec;
 use crate::tail_call::prepare_module_with_overrides;
 use crate::{CodegenError, OptLevel, backend_err};
 
@@ -62,6 +63,9 @@ pub struct AotConfig {
     pub comp_dir: String,
     /// Object module logical name (`DW_AT_name` fallback).
     pub module_name: String,
+    /// Target specialization (`--single-core` / `--no-threads` / `--freestanding`
+    /// select `SerialCooperative` lowering with zero scheduler runtime calls).
+    pub target: TargetSpec,
 }
 
 impl Default for AotConfig {
@@ -78,6 +82,7 @@ impl Default for AotConfig {
             output_mode: AotOutputMode::PrintResult,
             comp_dir: ".".to_owned(),
             module_name: "zed_unit".to_owned(),
+            target: TargetSpec::default(),
         }
     }
 }
@@ -444,6 +449,7 @@ fn emit_module_object_inner(
         strict_share: true,
         fuel_limits: prep.fuel(ov.fuel_limits),
         backends: remapped_b.as_ref().or(ov.backends),
+        par_lowering: config.target.par_lowering(),
         ..LowerOpts::default()
     };
     let (mut lowered, _, _) = lower_module_inner(

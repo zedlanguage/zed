@@ -1,0 +1,205 @@
+//! Target-profile specialization (`TargetSpec`) for slim Universal-PE executables.
+//!
+//! `--single-core`, `--no-threads`, and `--freestanding` collapse the base [TargetProfile] onto
+//! `#serialCooperative`; the derived [ParLowering] lowers every parallel construct inline on serial targets
+//! and admits only forks reaching the calibrated minimum fork quantum otherwise.
+//!
+//! Mirrors: crates/zed-codegen/src/strategy/target_spec.rs
+
+import codegen.strategy.profiles.{target_profile};
+
+import codegen.strategy.spec_policy.{spec_disabled};
+
+import codegen.strategy.targets.{
+  CoarsenPolicy,
+  MIN_TAU_FORK_US,
+  SchedulerModel,
+  TargetKind,
+  TargetProfile,
+  scheduler_allows_parallel_fork,
+  scheduler_model_tag,
+  target_kind_tag,
+};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+/// Maximum number of cores an executable may occupy for parallel compute.
+///
+/// ## Variants
+/// - [#unbounded]: Use every core the runtime discovers.
+/// - [#max]: Use at most the given positive core count (`#max(1)` is `--single-core`).
+type CoreBudget = #unbounded | #max(int[1..=65535]);
+
+/// Whether the execution environment permits spawning OS threads.
+///
+/// ## Variants
+/// - [#allowed]: OS threads may be spawned.
+/// - [#forbidden]: OS threads are forbidden (`--no-threads`).
+type ThreadSupport = #allowed | #forbidden;
+
+/// Hosted OS process or freestanding environment without OS services.
+///
+/// ## Variants
+/// - [#hosted]: Hosted OS process.
+/// - [#freestanding]: Freestanding environment (`--freestanding`), implying no OS threads.
+type HostEnv = #hosted | #freestanding;
+
+/// Lowering policy for parallel constructs derived from a [TargetSpec].
+///
+/// ## Variants
+/// - [#scheduled]: Scheduler-backed lowering admitting forks reaching the given `min_fork_us`.
+/// - [#serialInline]: Every parallel construct lowers inline with zero scheduler runtime calls.
+type ParLowering = #scheduled(int) | #serialInline;
+
+/// Base target kind specialized by core budget, thread support, and host environment.
+///
+/// ## Fields
+/// - [kind]: Base hardware target.
+/// - [cores]: Parallel compute core budget.
+/// - [threads]: OS thread availability.
+/// - [env]: Hosted or freestanding environment.
+struct TargetSpec { kind: TargetKind, cores: CoreBudget, threads: ThreadSupport, env: HostEnv }
+
+/// Returns the host native target kind of the self-hosted compiler (mirrors `TargetKind::host`).
+///
+/// ## Returns
+/// `#x86_64Avx2`.
+target_kind_host() -> TargetKind = #x86_64Avx2;
+
+/// Returns the default scheduled lowering policy at the calibrated minimum fork quantum.
+///
+/// ## Returns
+/// `#scheduled(MIN_TAU_FORK_US)`.
+par_lowering_default() -> ParLowering = #scheduled(MIN_TAU_FORK_US);
+
+/// Returns `true` when [p] lowers every parallel construct inline.
+///
+/// ## Params
+/// - [p]: Lowering policy.
+///
+/// ## Returns
+/// `true` for `#serialInline`.
+par_lowering_is_serial(p: ParLowering) -> bool = match p { #scheduled(_) -> false, #serialInline -> true };
+
+/// Unrestricted hosted specification for [kind] (mirrors `TargetSpec::new`).
+///
+/// ## Params
+/// - [kind]: Base hardware target.
+///
+/// ## Returns
+/// Unbounded-core, threads-allowed, hosted [TargetSpec].
+target_spec_new(kind: TargetKind) -> TargetSpec = TargetSpec(
+  kind:,
+  cores: #unbounded,
+  threads: #allowed,
+  env: #hosted,
+);
+
+/// Restricts [spec] to one core (`--single-core`).
+///
+/// ## Params
+/// - [spec]: Base specification.
+///
+/// ## Returns
+/// Specification with `#max(1)` cores.
+target_spec_single_core(spec: TargetSpec) -> TargetSpec = spec with { cores = #max(1) };
+
+/// Forbids OS threads in [spec] (`--no-threads`).
+///
+/// ## Params
+/// - [spec]: Base specification.
+///
+/// ## Returns
+/// Specification with `#forbidden` threads.
+target_spec_no_threads(spec: TargetSpec) -> TargetSpec = spec with { threads = #forbidden };
+
+/// Targets a freestanding environment (`--freestanding`).
+///
+/// ## Params
+/// - [spec]: Base specification.
+///
+/// ## Returns
+/// Specification with `#freestanding` environment.
+target_spec_freestanding(spec: TargetSpec) -> TargetSpec = spec with { env = #freestanding };
+
+/// Returns `true` iff [spec] permits spawning OS threads.
+///
+/// ## Params
+/// - [spec]: Target specification.
+///
+/// ## Returns
+/// `true` for hosted specifications with `#allowed` threads.
+target_spec_threads_allowed(spec: TargetSpec) -> bool {
+  allowed = match spec.threads { #allowed -> true, #forbidden -> false };
+  hosted = match spec.env { #hosted -> true, #freestanding -> false };
+  allowed && hosted
+}
+
+/// Returns the core cap of [spec] (`0` when unbounded).
+///
+/// ## Params
+/// - [spec]: Target specification.
+///
+/// ## Returns
+/// Positive core cap, or `0` for `#unbounded`.
+target_spec_max_cores(spec: TargetSpec) -> int = match spec.cores { #unbounded -> 0, #max(n) -> n };
+
+/// Effective scheduler of [spec]: `#serialCooperative` without threads or with one core.
+///
+/// ## Params
+/// - [spec]: Target specification.
+///
+/// ## Returns
+/// Effective [SchedulerModel].
+target_spec_scheduler(spec: TargetSpec) -> SchedulerModel = if !target_spec_threads_allowed(spec)
+  || target_spec_max_cores(spec) == 1 { #serialCooperative } else { target_profile(spec.kind).scheduler };
+
+/// Specialized [TargetProfile] of [spec] with serial scheduling, coarsening, and speculation.
+///
+/// ## Params
+/// - [spec]: Target specification.
+///
+/// ## Returns
+/// Base profile, or its `#serialCooperative` / `#serialInlineOnly` / disabled-speculation variant.
+target_spec_profile(spec: TargetSpec) -> TargetProfile {
+  p = target_profile(spec.kind);
+  sched = target_spec_scheduler(spec);
+  coarsen: CoarsenPolicy = match p.coarsen {
+    #staticClockedSdf -> #staticClockedSdf,
+    #heartbeatDynamic(_, _) -> #serialInlineOnly,
+    #gpuOccupancySwitch(_, _) -> #serialInlineOnly,
+    #serialInlineOnly -> #serialInlineOnly,
+  };
+  if scheduler_allows_parallel_fork(sched) { p } else {
+    p with { scheduler = sched, coarsen = coarsen, speculation = spec_disabled() }
+  }
+}
+
+/// Parallel-construct lowering policy of [spec] for codegen.
+///
+/// ## Params
+/// - [spec]: Target specification.
+///
+/// ## Returns
+/// `#scheduled(tau_fork_us)` for parallel schedulers, else `#serialInline`.
+target_spec_par_lowering(spec: TargetSpec) -> ParLowering {
+  p = target_spec_profile(spec);
+  if scheduler_allows_parallel_fork(p.scheduler) { #scheduled(p.tau_fork_us) } else { #serialInline }
+}
+
+/// Deterministic BLAKE3 digest of [spec] matching Rust `TargetSpec::digest`.
+///
+/// ## Params
+/// - [spec]: Target specification.
+///
+/// ## Returns
+/// 32-byte BLAKE3 `Digest`.
+target_spec_digest(spec: TargetSpec) -> Digest {
+  env_tag = match spec.env { #hosted -> 1, #freestanding -> 2 };
+  threads = if target_spec_threads_allowed(spec) then 1 else 0;
+  h = hasher_with_domain("zed.codegen.target_spec.v1").write_u8(target_kind_tag(spec.kind));
+  h2 = h.write_u32(target_spec_max_cores(spec)).write_u8(threads).write_u8(env_tag);
+  h2.write_u8(scheduler_model_tag(target_spec_scheduler(spec))).finish
+}

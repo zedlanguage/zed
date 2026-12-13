@@ -120,6 +120,7 @@ fn run_with_port_mode_inner(
         opt_level: args.opt,
         enable_proof_opts: args.enable_proof_opts,
         use_residual: true,
+        target: args.target,
     };
     if let Some(log_path) = args.port.replay_log.as_deref() {
         return run_replay_mode(unit, log_path, &run_cfg, args.debug_nan_origin);

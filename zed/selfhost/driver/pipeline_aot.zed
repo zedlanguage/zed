@@ -6,6 +6,8 @@
 //!
 //! Mirrors: crates/zed-driver/src/pure_zed_be/link.rs
 
+import codegen.strategy.target_spec.{TargetSpec, target_kind_host, target_spec_new};
+
 import driver.agent_elf.{verify_standalone_aot_hygiene_bytes};
 
 import driver.manifest_caps.{MainLimits, main_limits_unbounded};
@@ -82,6 +84,7 @@ runtime_archive_config_default() -> RuntimeArchiveConfig = RuntimeArchiveConfig(
 /// - [comp_dir]: DWARF5 compilation directory (`DW_AT_comp_dir`).
 /// - [linker]: Native linker driver ([LinkerKind]).
 /// - [archive]: Standalone runtime static archive configuration ([RuntimeArchiveConfig]).
+/// - [target]: Target specialization (`--single-core` / `--no-threads` / `--freestanding`).
 struct BuildConfig {
   output_path: Utf8String,
   strip: bool,
@@ -96,6 +99,7 @@ struct BuildConfig {
   comp_dir: Utf8String,
   linker: LinkerKind,
   archive: RuntimeArchiveConfig,
+  target: TargetSpec,
 }
 
 /// Creates a default stripped LLD [BuildConfig] targeting [output_path] (`BuildConfig::new`).
@@ -119,6 +123,7 @@ aot_build_config_new(output_path: Utf8String) -> BuildConfig = BuildConfig(
   comp_dir: ".",
   linker: #lld,
   archive: runtime_archive_config_default(),
+  target: target_spec_new(target_kind_host()),
 );
 
 /// Relocatable ELF object metadata produced by [emit_aot_object_raw] (`zed_codegen::AotObject`).

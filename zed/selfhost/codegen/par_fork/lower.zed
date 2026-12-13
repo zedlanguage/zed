@@ -74,7 +74,7 @@ emit_par_fork(
   outputs: [ValueId],
   has_active_fuel: bool,
 ) -> ClifFunc {
-  if fork_mode == #inline || has_active_fuel {
+  if fork_mode == #inline || has_active_fuel || !state.fork_by_node.contains(nid) {
     emit_par_fork_inline(zir, f, join_mode, branches, outputs)
   } else if fork_mode == #always {
     emit_par_fork_parallel(zir, state, f, nid, join_mode, spec_arm_mask, outputs)

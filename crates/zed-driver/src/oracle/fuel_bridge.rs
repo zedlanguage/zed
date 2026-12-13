@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use zed_check::ElaboratedUnit;
+use zed_codegen::strategy::TargetSpec;
 use zed_codegen::{AotObject, FuelLimits, FuelSccPlan, JitConfig, JitModule};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
@@ -64,16 +65,17 @@ fn collect_fueled_rows(
     (limits, rows)
 }
 
-/// Compiles `module` via Cranelift JIT, pruning unreachable functions down to
-/// `module.entry` and remapping `unit`'s `@fuel(n)` limits whenever present.
+/// Compiles `module` via Cranelift JIT specialized for `target`, pruning
+/// unreachable functions down to `module.entry` and remapping `unit`'s
+/// `@fuel(n)` limits whenever present.
 pub(crate) fn compile_jit_for_unit(
     unit: Option<&CompiledUnit>,
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
     cfg: JitConfig,
-    use_residual: bool,
+    exec: (bool, &TargetSpec),
 ) -> Result<JitModule, DriverError> {
-    compile_jit_shaken(unit, module, rc_plan, cfg, use_residual)
+    compile_jit_shaken(unit, module, rc_plan, cfg, exec)
 }
 
 /// Emits a relocatable AOT object for `unit`, pruning unreachable functions

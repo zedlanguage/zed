@@ -86,6 +86,7 @@ fn stripped_lld_binary_under_1mb_and_unstripped_has_zero_compiler_symbols_and_va
         output_mode: AotOutputMode::PrintResult,
         comp_dir: "/zed/src".to_owned(),
         module_name: "prog".to_owned(),
+        target: zed_codegen::strategy::TargetSpec::default(),
     };
     let obj = emit_module_object(
         &elab.module,

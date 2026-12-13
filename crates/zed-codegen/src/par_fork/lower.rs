@@ -176,7 +176,8 @@ pub(super) fn emit_par_fork<M: Module>(
     } else {
         inputs
     };
-    if matches!(fork_mode, ForkMode::Inline) || fl.mctx.ext.active_fuel.is_some() {
+    let admitted = fl.mctx.par_bool.par_fork.fork_by_node.contains_key(&nid);
+    if matches!(fork_mode, ForkMode::Inline) || fl.mctx.ext.active_fuel.is_some() || !admitted {
         return emit_par_fork_inline(fl, join_mode, branches, fwd, outputs);
     }
     if matches!(fork_mode, ForkMode::Always) {

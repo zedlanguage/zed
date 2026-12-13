@@ -1,11 +1,17 @@
-//! Arbitrary-precision `BigInt` parallel canonical-tree fallback shim for
+//! Arbitrary-precision `BigInt` canonical-tree fallback shims for
 //! `PrimOp::ParFold` (`R3-04`), bundled into both JIT and standalone AOT
 //! `libzed_aot_rt.a` (zero compiler/kernel dependencies).
+//!
+//! `zed_jit_par_fold_bigint_fallback` reduces inline below the calibrated
+//! work quantum and on a heartbeat scheduler above it (GitHub Issue #6);
+//! `zed_jit_fold_bigint_fallback_serial` backs `SchedulerModel::SerialCooperative`
+//! targets and references zero scheduler or thread-pool code. Both evaluate the
+//! identical canonical tree, so their results are bit-identical.
 
 use zed_num::Int;
 use zed_rt::{
     HeartbeatConfig, HeartbeatScheduler, ObjTag, RtContext, Word, builtin_atom,
-    par_fold_canonical_tree, par_fold_op, resolve_par_fold_workers,
+    fold_canonical_serial, par_fold_canonical_tree, par_fold_op, resolve_par_fold_workers,
 };
 
 use crate::abi_map::AtomTable;
@@ -13,9 +19,16 @@ use crate::rt_arith::{int_to_word_with_atom, word_to_int};
 use crate::rt_join_seq::extract_seq_words_res;
 use crate::rt_shims::{atoms_ref, ctx_mut};
 
-/// Slow-path arbitrary-precision integer parallel canonical-tree reduction
-/// invoked only when `zed_rt_par_fold_seq_canonical` signals `INT_OVERFLOW`
-/// (either a collection element is already a `BigInt`, or `i64`/`i128` overflowed).
+/// Binary `BigInt` monoid combiner selected from a `par_fold_op` code.
+type IntCombine = fn(&Int, &Int) -> Int;
+
+/// Canonical-tree `BigInt` reducer: `(ctx_workers, ints, combine)` returning
+/// `None` only when a required scheduler cannot be created.
+type BigReduce = fn(Option<u32>, &[Int], IntCombine) -> Option<Int>;
+
+/// Slow-path arbitrary-precision integer canonical-tree reduction invoked only
+/// when `zed_rt_par_fold_seq_canonical` signals `INT_OVERFLOW` (either a
+/// collection element is already a `BigInt`, or `i64`/`i128` overflowed).
 ///
 /// # Safety
 /// `ctx` must be a valid mutable pointer to an initialized [`RtContext`],
@@ -33,12 +46,63 @@ pub(crate) unsafe extern "C" fn zed_jit_par_fold_bigint_fallback(
     op: u8,
     empty_returns_atom: u8,
 ) -> Word {
+    // SAFETY: Caller upholds the identical C-ABI pointer and live-word invariants.
+    unsafe {
+        bigint_fallback_with(
+            ctx,
+            atoms,
+            Word::from_raw_parts(coll_tag, coll_payload),
+            op,
+            empty_returns_atom,
+            reduce_bigints_pooled,
+        )
+    }
+}
+
+/// Strictly serial `BigInt` fallback for `SchedulerModel::SerialCooperative`
+/// targets, invoked only when `zed_rt_fold_seq_serial` signals `INT_OVERFLOW`.
+///
+/// # Safety
+/// Same contract as [`zed_jit_par_fold_bigint_fallback`].
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT/AOT serial BigInt fallback shim for PrimOp::ParFold"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_fold_bigint_fallback_serial(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    coll_tag: u64,
+    coll_payload: u64,
+    op: u8,
+    empty_returns_atom: u8,
+) -> Word {
+    // SAFETY: Caller upholds the identical C-ABI pointer and live-word invariants.
+    unsafe {
+        bigint_fallback_with(
+            ctx,
+            atoms,
+            Word::from_raw_parts(coll_tag, coll_payload),
+            op,
+            empty_returns_atom,
+            reduce_bigints_serial,
+        )
+    }
+}
+
+#[expect(unsafe_code, reason = "shared body of the BigInt fallback C-ABI shims")]
+unsafe fn bigint_fallback_with(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    coll: Word,
+    op: u8,
+    empty_returns_atom: u8,
+    reduce: BigReduce,
+) -> Word {
     // SAFETY: Caller upholds C-ABI pointer and live-word invariants.
     unsafe {
         let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
-        let coll = Word::from_raw_parts(coll_tag, coll_payload);
         if is_fast_empty_coll(c, coll) {
             return empty_bigint_word(at, op, empty_returns_atom != 0);
         }
@@ -55,12 +119,11 @@ pub(crate) unsafe extern "C" fn zed_jit_par_fold_bigint_fallback(
             };
             ints.push(n);
         }
-        let workers = resolve_par_fold_workers(c.par_fold_workers(), 0, ints.len());
-        let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::with_workers(workers)) else {
-            return Word::atom(at.alloc_failed);
-        };
-        let Some(res) = reduce_bigints(&sched, &ints, op) else {
+        let Some(comb) = int_combine(op) else {
             return Word::atom(at.type_mismatch);
+        };
+        let Some(res) = reduce(c.par_fold_workers(), &ints, comb) else {
+            return Word::atom(at.alloc_failed);
         };
         int_to_word_with_atom(c, &res, at.alloc_failed)
     }
@@ -95,8 +158,8 @@ fn empty_bigint_word(at: &AtomTable, op: u8, empty_returns_atom: bool) -> Word {
     }
 }
 
-fn reduce_bigints(sched: &HeartbeatScheduler, ints: &[Int], op: u8) -> Option<Int> {
-    let comb: fn(&Int, &Int) -> Int = match op {
+fn int_combine(op: u8) -> Option<IntCombine> {
+    let comb: IntCombine = match op {
         par_fold_op::ADD => |a, b| a.add(b),
         par_fold_op::MUL => |a, b| a.mul(b),
         par_fold_op::MIN => |a, b| if a <= b { a.clone() } else { b.clone() },
@@ -106,8 +169,23 @@ fn reduce_bigints(sched: &HeartbeatScheduler, ints: &[Int], op: u8) -> Option<In
         par_fold_op::BIT_XOR => |a, b| Int::from_bigint(a.as_bigint() ^ b.as_bigint()),
         _ => return None,
     };
+    Some(comb)
+}
+
+fn reduce_bigints_serial(_ctx_workers: Option<u32>, ints: &[Int], comb: IntCombine) -> Option<Int> {
+    Some(fold_canonical_serial(ints, Int::zero(), &|a, b| {
+        comb(&a, &b)
+    }))
+}
+
+fn reduce_bigints_pooled(ctx_workers: Option<u32>, ints: &[Int], comb: IntCombine) -> Option<Int> {
+    let workers = resolve_par_fold_workers(ctx_workers, 0, ints.len());
+    if workers <= 1 {
+        return reduce_bigints_serial(ctx_workers, ints, comb);
+    }
+    let sched = HeartbeatScheduler::new(HeartbeatConfig::with_workers(workers)).ok()?;
     Some(par_fold_canonical_tree(
-        sched,
+        &sched,
         ints,
         Int::zero(),
         &|a, b| comb(&a, &b),

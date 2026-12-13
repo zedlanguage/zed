@@ -490,6 +490,7 @@ pub(crate) struct LowerOpts<'a> {
     pub(crate) inspect: Option<crate::code_inspect::InspectCapture>,
     pub(crate) fuel_limits: Option<&'a FuelLimits>,
     pub(crate) backends: Option<&'a crate::ssa_vec_backends::BackendKernelBundle>,
+    pub(crate) par_lowering: crate::strategy::ParLowering,
 }
 
 pub(crate) type LowerInnerOut = (

@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use zed_codegen::strategy::TargetSpec;
 use zed_codegen::{
     AotObject, AotOutputMode, DwarfSummary, LinkConfig, LinkedBinary, LinkerKind, OptLevel,
     OptStats, RuntimeArchiveConfig, link_executable,
@@ -46,6 +47,8 @@ pub struct BuildConfig {
     pub linker: LinkerKind,
     /// Standalone runtime static archive build/cache configuration.
     pub archive: RuntimeArchiveConfig,
+    /// Target specialization (`--single-core` / `--no-threads` / `--freestanding`).
+    pub target: TargetSpec,
 }
 
 impl BuildConfig {
@@ -66,6 +69,7 @@ impl BuildConfig {
             comp_dir: ".".to_owned(),
             linker: LinkerKind::detect(),
             archive: RuntimeArchiveConfig::default(),
+            target: TargetSpec::default(),
         }
     }
 }

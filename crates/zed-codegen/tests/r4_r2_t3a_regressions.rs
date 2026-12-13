@@ -506,6 +506,7 @@ fn loop_gen_theta_pipeline_wiring_and_overflow_type_fallback_parity() -> TestRes
                 output_mode: AotOutputMode::PrintResult,
                 comp_dir: "/workspace".to_owned(),
                 module_name: tag.to_owned(),
+                target: zed_codegen::strategy::TargetSpec::default(),
             },
         )?;
         let linked = link_executable(&obj, &LinkConfig::new(&exe))?;

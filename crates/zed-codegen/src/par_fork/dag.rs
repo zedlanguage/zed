@@ -198,7 +198,8 @@ pub(super) fn emit_dag_schedule<M: Module>(
     } else {
         inputs
     };
-    if matches!(fork_mode, ForkMode::Inline) || fl.mctx.ext.active_fuel.is_some() {
+    let admitted = fl.mctx.par_bool.par_fork.dag_by_node.contains_key(&nid);
+    if matches!(fork_mode, ForkMode::Inline) || fl.mctx.ext.active_fuel.is_some() || !admitted {
         return emit_dag_inline(fl, &plan, outer, outputs);
     }
     if matches!(fork_mode, ForkMode::Always) {

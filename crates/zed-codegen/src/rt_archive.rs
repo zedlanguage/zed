@@ -164,9 +164,13 @@ fn resolve_toolchain_bin(env_var: &str, name: &str) -> OsString {
 }
 
 fn query_rustc_version() -> Result<Vec<u8>, CodegenError> {
+    query_rustc_version_from(&toolchain_candidates("RUSTC", "rustc"))
+}
+
+fn query_rustc_version_from(candidates: &[OsString]) -> Result<Vec<u8>, CodegenError> {
     let mut last_err = None;
-    for bin in toolchain_candidates("RUSTC", "rustc") {
-        match Command::new(&bin).arg("--version").output() {
+    for bin in candidates {
+        match Command::new(bin).arg("--version").output() {
             Ok(out) => return Ok(out.stdout),
             Err(err) if err.kind() == ErrorKind::NotFound => last_err = Some(err),
             Err(err) => return Err(io_err(err)),
@@ -231,7 +235,7 @@ pub(crate) fn compute_archive_key(
     lib_rs: &str,
 ) -> Result<String, CodegenError> {
     let mut hasher = Hasher::new(Domain::Module);
-    hasher.write_str("zed-aot-rt-v2");
+    hasher.write_str("zed-aot-rt-v3");
     hasher.write_bytes(rustc_ver);
     hasher.write_str(cargo_toml);
     hasher.write_str(lib_rs);
@@ -369,4 +373,19 @@ fn build_archive_into(
         let _ = fs::remove_file(&tmp_dst);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OsString, query_rustc_version, query_rustc_version_from};
+
+    #[test]
+    fn query_rustc_version_handles_ok_empty_and_non_exec_paths() {
+        assert!(
+            query_rustc_version().is_ok_and(|v| String::from_utf8_lossy(&v).contains("rustc")),
+            "rustc --version must succeed"
+        );
+        assert!(query_rustc_version_from(&[]).is_err());
+        assert!(query_rustc_version_from(&[OsString::from("/")]).is_err());
+    }
 }

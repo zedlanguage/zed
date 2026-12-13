@@ -51,6 +51,7 @@ fn build_cmd(
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     })
 }
 
@@ -76,6 +77,7 @@ fn run_cmd(
         diff_interp: false,
         debug_nan_origin: false,
         args: Vec::new(),
+        target_spec: crate::TargetSpecArgs::default(),
     }
 }
 
@@ -599,6 +601,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         diff_interp: false,
         debug_nan_origin: false,
         args: Vec::new(),
+        target_spec: crate::TargetSpecArgs::default(),
     })?;
     assert_eq!(run_ok, "55");
     assert_eq!(
@@ -617,6 +620,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             diff_interp: false,
             debug_nan_origin: false,
             args: Vec::new(),
+            target_spec: crate::TargetSpecArgs::default(),
         })?,
         "55"
     );
@@ -636,6 +640,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             diff_interp: false,
             debug_nan_origin: false,
             args: Vec::new(),
+            target_spec: crate::TargetSpecArgs::default(),
         })
         .is_err()
     );
@@ -655,6 +660,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             diff_interp: false,
             debug_nan_origin: false,
             args: Vec::new(),
+            target_spec: crate::TargetSpecArgs::default(),
         })
         .is_err()
     );
@@ -681,6 +687,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))?;
     assert!(built.contains("remark[R_OPT_TAILCALL]:") && built.contains("built "));
     let built_no_rem = execute(Command::Build(BuildCliArgs {
@@ -703,6 +710,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))?;
     assert!(!built_no_rem.contains("remark[") && built_no_rem.contains("built "));
     assert!(
@@ -726,6 +734,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             debug: false,
             debug_info: false,
             strict: false,
+            target_spec: crate::TargetSpecArgs::default(),
         }))
         .is_err()
     );
@@ -752,6 +761,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             debug: false,
             debug_info: false,
             strict: false,
+            target_spec: crate::TargetSpecArgs::default(),
         }))
         .is_err()
     );
@@ -777,6 +787,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
                 debug: false,
                 debug_info: false,
                 strict: false,
+                target_spec: crate::TargetSpecArgs::default(),
             }))
             .is_err()
         );
@@ -833,6 +844,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         debug: false,
         debug_info: false,
         strict: false,
+        target_spec: crate::TargetSpecArgs::default(),
     }))?;
     assert!(tiers_build.contains("built "));
     assert!(
@@ -856,6 +868,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             debug: false,
             debug_info: false,
             strict: false,
+            target_spec: crate::TargetSpecArgs::default(),
         }))
         .is_err()
     );

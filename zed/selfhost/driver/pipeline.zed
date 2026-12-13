@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-driver/src/pipeline.rs (`R1-09` `pipeline`) in pure `DotAssign` Zed (`PortCaps = []`).
 
+import codegen.strategy.target_spec.{TargetSpec, target_kind_host, target_spec_new};
+
 import diag.bag.{DiagBag, diag_bag_error_count, diag_bag_has_errors};
 
 import driver.ad_lower.{lower_staged_ad_modules};
@@ -72,6 +74,7 @@ struct FormatOutput { formatted: Utf8String, changed: bool }
 /// - [opt_level]: Backend optimization level (`OptLevel`).
 /// - [enable_proof_opts]: Enables proof-driven lowering optimizations.
 /// - [use_residual]: Executes `ResidualZir` when `true` or `PreSpecZir` when `false`.
+/// - [target]: Target specialization (`--single-core` / `--no-threads` / `--freestanding`).
 struct RunConfig {
   stack_limit: int,
   port_caps: PortCaps,
@@ -79,6 +82,7 @@ struct RunConfig {
   opt_level: OptLevel,
   enable_proof_opts: bool,
   use_residual: bool,
+  target: TargetSpec,
 }
 
 /// Returns default [RunConfig].
@@ -92,6 +96,7 @@ run_config_default() -> RunConfig = RunConfig(
   opt_level: #optFast,
   enable_proof_opts: true,
   use_residual: true,
+  target: target_spec_new(target_kind_host()),
 );
 
 /// Computes effective `MainLimits` for [config], falling back to `config.stack_limit` when

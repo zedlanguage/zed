@@ -113,6 +113,7 @@ pub fn run_r3_opt_differential_oracle(
         opt_level: config.oracle.opt_level,
         enable_proof_opts: config.oracle.enable_proof_opts,
         use_residual: true,
+        target: config.oracle.target,
     };
     format_kernel_canonical_typed(
         &kernel_val,
