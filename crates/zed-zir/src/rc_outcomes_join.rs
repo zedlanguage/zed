@@ -29,10 +29,9 @@ pub(crate) fn extract_prim_untouched(module: &ZirModule, nid: NodeId) -> Option<
     let out_fact = module.edge_fact(out)?;
     match node.kind {
         NodeKind::Prim(PrimOp::ArraySet) if inputs.len() == 3 => {
-            let arr_ok = matches!(
-                module.edge_fact(inputs[0]).map(|f| &f.ty),
-                Some(ZirType::Array(_))
-            );
+            let arr_ok = module
+                .edge_fact(inputs[0])
+                .is_some_and(|f| zir_type_is_array(&f.ty));
             let idx_ok = matches!(
                 module.edge_fact(inputs[1]).map(|f| &f.ty),
                 Some(ZirType::Int)
@@ -48,10 +47,9 @@ pub(crate) fn extract_prim_untouched(module: &ZirModule, nid: NodeId) -> Option<
             Some((tag, mask))
         }
         NodeKind::Prim(PrimOp::ArrayPop) if inputs.len() == 1 => {
-            let arr_ok = matches!(
-                module.edge_fact(inputs[0]).map(|f| &f.ty),
-                Some(ZirType::Array(_))
-            );
+            let arr_ok = module
+                .edge_fact(inputs[0])
+                .is_some_and(|f| zir_type_is_array(&f.ty));
             if !arr_ok {
                 return None;
             }
@@ -59,6 +57,21 @@ pub(crate) fn extract_prim_untouched(module: &ZirModule, nid: NodeId) -> Option<
         }
         _ => None,
     }
+}
+
+/// Returns `true` iff `ty` is statically an array or a non-empty union whose
+/// every leaf arm is an array (e.g. `[WordKey] | [Unknown]` from `else #outOfBounds -> []`).
+#[must_use]
+pub(crate) fn zir_type_is_array(ty: &ZirType) -> bool {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ZirType::Array(_) => {}
+            ZirType::Union(arms) if !arms.is_empty() => stack.extend(arms.iter()),
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Extracts the unique concrete `ZirType::Atom(Some(sym))` from a union type whose

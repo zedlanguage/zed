@@ -29,16 +29,12 @@ use crate::ssa_restitute::emit_unconditional_dec_rc;
 use crate::tail_call::tail_borrow::{TailBorrowPlan, disable_tail_arg_lambdas};
 
 const _: () = {
-    assert!(std::mem::size_of::<RcHeader>() == 24);
-    assert!(std::mem::offset_of!(RcHeader, refcount) == 0);
-    assert!(std::mem::offset_of!(RcHeader, tag) == 8);
-    assert!(std::mem::offset_of!(RcHeader, aux) == 9);
-    assert!(std::mem::offset_of!(RcHeader, flags) == 10);
-    assert!(std::mem::offset_of!(RcHeader, len) == 12);
-    assert!(std::mem::offset_of!(RcHeader, cap) == 16);
-    assert!(std::mem::offset_of!(RcHeader, reserved) == 20);
-    assert!(std::mem::size_of::<Word>() == 16);
-    assert!(RC_FRAME_IMMORTAL == u64::MAX);
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<RcHeader>() == 24 && size_of::<Word>() == 16);
+    assert!(offset_of!(RcHeader, refcount) == 0 && offset_of!(RcHeader, tag) == 8);
+    assert!(offset_of!(RcHeader, aux) == 9 && offset_of!(RcHeader, flags) == 10);
+    assert!(offset_of!(RcHeader, len) == 12 && offset_of!(RcHeader, cap) == 16);
+    assert!(offset_of!(RcHeader, reserved) == 20 && RC_FRAME_IMMORTAL == u64::MAX);
     assert!(REFCOUNT_FRAME as u64 == RC_FRAME_IMMORTAL);
 };
 
@@ -155,12 +151,13 @@ pub(crate) fn declare_fueled_rest_workers<M: Module>(
 pub(crate) struct FuncFrameSlots {
     slot_by_node: FastHashMap<NodeId, (StackSlot, usize)>,
     slots_by_scope: std::collections::BTreeMap<RegionId, Vec<(StackSlot, usize)>>,
+    pub(crate) flat_licm: crate::ssa_flat_licm::FlatLicmCache,
 }
-
 impl FuncFrameSlots {
     pub(crate) fn clear(&mut self) {
         self.slot_by_node.clear();
         self.slots_by_scope.clear();
+        self.flat_licm.clear();
     }
 
     pub(crate) fn prepare_for_root(

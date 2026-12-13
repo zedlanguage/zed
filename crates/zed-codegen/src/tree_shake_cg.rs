@@ -38,15 +38,74 @@ pub(crate) fn region_has_non_tail_calls(
     root: RegionId,
     tail_plan: &FuncTailPlan,
 ) -> bool {
-    region_has_non_tail_calls_inner(zir, Some(ctx), root, tail_plan)
+    region_has_non_tail_calls_inner(zir, Some(ctx), root, tail_plan, None)
 }
 
-pub(crate) fn region_has_non_tail_calls_unopt(
+pub(crate) fn region_has_non_tail_calls_with_leaves(
     zir: &ZirModule,
+    ctx: NativeIntrinsicCtx<'_>,
     root: RegionId,
     tail_plan: &FuncTailPlan,
+    leaf_funcs: &[bool],
 ) -> bool {
-    region_has_non_tail_calls_inner(zir, None, root, tail_plan)
+    region_has_non_tail_calls_inner(zir, Some(ctx), root, tail_plan, Some(leaf_funcs))
+}
+
+/// Computes `(needs_stack_guard, is_true_leaf)` per [`FuncId`].
+/// A true leaf has zero non-tail calls (only self/mutual tail loops) and is not
+/// restituted; a caller whose non-tail calls exclusively target true leaves uses
+/// strictly `O(1)` stack frames (`<= 2`) and requires no `#stackOverflow` guard.
+pub(crate) fn compute_func_stack_guards_and_leaves(
+    zir: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    tail_borrow: &crate::tail_call::tail_borrow::TailBorrowPlan,
+    region_calls: Option<&[bool]>,
+) -> (Vec<bool>, Vec<bool>) {
+    let rest_funcs = crate::ssa_restitute::collect_needed_restitute_funcs(zir, rc_plan);
+    let n = zir.funcs.len();
+    let mut is_leaf = vec![false; n];
+    let mut tail_plans: Vec<Option<FuncTailPlan>> = Vec::with_capacity(n);
+    for (fid, fdef) in zir.funcs.iter_enumerated() {
+        let has_any =
+            region_calls.is_none_or(|rc| rc.get(fdef.body.index()).copied().unwrap_or(true));
+        if !has_any || rest_funcs.contains(&fid) {
+            is_leaf[fid.index()] = !has_any && !rest_funcs.contains(&fid);
+            tail_plans.push(None);
+            continue;
+        }
+        let tp = crate::tail_call::analyze_func_tail_calls_unopt(
+            zir,
+            rc_plan,
+            tail_borrow,
+            fid,
+            fdef.body,
+        );
+        if !region_has_non_tail_calls_inner(zir, None, fdef.body, &tp, None) {
+            is_leaf[fid.index()] = true;
+            tail_plans.push(None);
+        } else {
+            tail_plans.push(Some(tp));
+        }
+    }
+    let mut guarded = vec![false; n];
+    for (fid, fdef) in zir.funcs.iter_enumerated() {
+        if rest_funcs.contains(&fid) {
+            guarded[fid.index()] = true;
+        } else if let Some(tp) = tail_plans[fid.index()].as_ref() {
+            guarded[fid.index()] =
+                region_has_non_tail_calls_inner(zir, None, fdef.body, tp, Some(&is_leaf));
+        }
+    }
+    (guarded, is_leaf)
+}
+
+#[cfg(test)]
+pub(crate) fn region_has_non_tail_calls_unopt(
+    z: &ZirModule,
+    r: RegionId,
+    tp: &FuncTailPlan,
+) -> bool {
+    region_has_non_tail_calls_inner(z, None, r, tp, None)
 }
 
 fn region_has_non_tail_calls_inner(
@@ -54,6 +113,7 @@ fn region_has_non_tail_calls_inner(
     ctx: Option<NativeIntrinsicCtx<'_>>,
     root: RegionId,
     tail_plan: &FuncTailPlan,
+    leaf_funcs: Option<&[bool]>,
 ) -> bool {
     let opt = ctx.map(|c| c.0);
     let mut stack = vec![root];
@@ -69,9 +129,11 @@ fn region_has_non_tail_calls_inner(
             match node.kind {
                 NodeKind::Apply {
                     target: ApplyTarget::Direct(callee),
-                } if ctx.is_some_and(|(o, isa, ti, cfid)| {
-                    is_pure_native_scalar_intrinsic_apply(zir, o, isa, ti, cfid, nid, callee)
-                }) => {}
+                } if leaf_funcs
+                    .is_some_and(|lf| lf.get(callee.index()).copied().unwrap_or(false))
+                    || ctx.is_some_and(|(o, isa, ti, cfid)| {
+                        is_pure_native_scalar_intrinsic_apply(zir, o, isa, ti, cfid, nid, callee)
+                    }) => {}
                 NodeKind::Apply { .. } => return true,
                 NodeKind::Gamma { branches } => {
                     let Some(brs) = zir.gamma_branches(branches) else {

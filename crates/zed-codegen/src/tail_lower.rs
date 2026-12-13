@@ -24,7 +24,7 @@ use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx};
 use crate::ssa_lower_ext::{build_top_func_ir, finish_top_func_define, top_func_signature};
 use crate::ssa_share::emit_node_promotions;
 use crate::tail_call::{
-    FuncTailPlan, analyze_func_tail_calls_with_plan, region_has_non_tail_calls,
+    FuncTailPlan, analyze_func_tail_calls_with_plan, region_has_non_tail_calls_with_leaves,
 };
 
 use self::tail_return_call::{
@@ -447,7 +447,7 @@ pub(crate) fn define_top_function<M: Module>(
     let tail_count = tail_plan.tail_call_count();
     mctx.tail_calls_lowered += tail_count;
     let (sig, fuel_worker) = top_func_signature(mctx, meta);
-    let needs_stack_guard = region_has_non_tail_calls(
+    let needs_stack_guard = region_has_non_tail_calls_with_leaves(
         mctx.zir,
         (
             mctx.opt,
@@ -457,6 +457,7 @@ pub(crate) fn define_top_function<M: Module>(
         ),
         meta.body,
         &tail_plan,
+        mctx.ext.tail_borrow.leaf_funcs(),
     );
     if (needs_stack_guard || fuel_worker.is_some())
         && (result_reprs.len() != 1 || result_reprs[0] != ValRepr::BoxedWord)

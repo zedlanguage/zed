@@ -119,6 +119,7 @@ pub mod ssa_dbsp;
 mod ssa_entry;
 mod ssa_fast_div;
 mod ssa_flat_else;
+mod ssa_flat_licm;
 mod ssa_flat_vec;
 pub mod ssa_gen;
 pub mod ssa_lower;

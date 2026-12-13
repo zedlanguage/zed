@@ -1,0 +1,139 @@
+//! Loop-invariant `FlatI64`/`FlatF64` header, tag, and length hoisting across structured `Theta` pre-headers.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_licm.rs
+
+import codegen.abi_map.{ValRepr};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_node_at, s3_push_all_children, s3_region_at};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Maximum loop-invariant flat arrays hoisted per `Theta` pre-header.
+max_hoisted_per_theta() -> int = 16;
+
+/// Hoisted flat-array descriptor for a loop-invariant `ArrayGet` base.
+struct FlatLicmCandidate { coll_vid: ValueId, want_tag: int }
+
+/// Maps a scalar [ValRepr] (`#unboxedI64` / `#unboxedF64`) to its `ObjTag`.
+local repr_to_flat_tag(repr: ValRepr) -> #none | #some(int) = match repr {
+  #unboxedI64 -> #some(20),
+  #unboxedF64 -> #some(21),
+  _ -> #none,
+};
+
+/// Unwraps an optional value-ID slice from `zir_node_inputs` / `zir_node_outputs`.
+local unwrap_vids(v: #none | #some([ValueId])) -> [ValueId] = match v { #some(xs) -> xs, #none -> [] };
+
+/// Inspects node [nid] for an eligible flat `ArrayGet` (direct or fused `ElseHandle`).
+local inspect_flat_get_candidate(zir: ZirModule, opt: ModuleOptPlan, nid: int) -> #none
+  | #some(FlatLicmCandidate) {
+  kind = s3_node_at(zir, nid).kind;
+  match kind {
+    #prim(#arrayGet) -> {
+      ins = unwrap_vids(zir_node_inputs(zir, nid));
+      outs = unwrap_vids(zir_node_outputs(zir, nid));
+      if ins.len > 0 && outs.len > 0 {
+        cv = ins[0] else #outOfBounds -> -1;
+        ov = outs[0] else #outOfBounds -> -1;
+        match repr_to_flat_tag(module_opt_plan_repr(opt, ov)) {
+          #some(t) -> #some(FlatLicmCandidate(coll_vid: cv, want_tag: t)),
+          #none -> #none,
+        }
+      } else { #none }
+    },
+    #elseHandle(eb, _, _) -> {
+      outs = unwrap_vids(zir_node_outputs(zir, nid));
+      eb_reg = s3_region_at(zir, eb);
+      if outs.len == 1 && eb_reg.nodes.len > 0 {
+        ov = outs[0] else #outOfBounds -> -1;
+        ln = eb_reg.nodes[eb_reg.nodes.len - 1] else #outOfBounds -> -1;
+        is_get = ln >= 0
+          && ln < zir.nodes.len
+          && match s3_node_at(zir, ln).kind { #prim(#arrayGet) -> true, _ -> false };
+        if is_get {
+          ins = unwrap_vids(zir_node_inputs(zir, ln));
+          if ins.len > 0 {
+            cv = ins[0] else #outOfBounds -> -1;
+            match repr_to_flat_tag(module_opt_plan_repr(opt, ov)) {
+              #some(t) -> #some(FlatLicmCandidate(coll_vid: cv, want_tag: t)),
+              #none -> #none,
+            }
+          } else { #none }
+        } else { #none }
+      } else { #none }
+    },
+    _ -> #none,
+  }
+}
+
+/// Collects loop-invariant `ArrayGet` base values in [body] eligible for pre-header hoisting.
+collect_theta_invariant_flat_gets(zir: ZirModule, opt: ModuleOptPlan, body: RegionId) -> [FlatLicmCandidate] {
+  empty_def: int ->? bool = Map();
+  scan = loop {
+    initial stk: [RegionId] = [body];
+    initial .defined = empty_def;
+    initial .regs: [RegionId] = [];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rest, rid) -> {
+        reg = s3_region_at(zir, rid);
+        d1 = loop p {
+          initial .acc = defined;
+          while p < reg.params.len;
+          pv = reg.params[p] else #outOfBounds -> -1;
+          acc' = acc.set(pv, true);
+        }.acc;
+        st = loop i {
+          initial .wk = rest;
+          initial .d = d1;
+          while i < reg.nodes.len;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          outs = unwrap_vids(zir_node_outputs(zir, nid));
+          d' = loop j {
+            initial .a = d;
+            while j < outs.len;
+            a' = a.set(outs[j] else #outOfBounds -> -1, true);
+          }.a;
+          if nid >= 0 && nid < zir.nodes.len {
+            wk' = s3_push_all_children(zir, s3_node_at(zir, nid).kind, wk);
+          };
+        };
+        stk' = st.wk;
+        defined' = st.d;
+        regs' = regs.push(rid);
+      },
+    };
+  };
+  empty_seen: int ->? bool = Map();
+  loop r {
+    initial .seen = empty_seen;
+    initial .out: [FlatLicmCandidate] = [];
+    while r < scan.regs.len && out.len < max_hoisted_per_theta();
+    reg = s3_region_at(zir, scan.regs[r] else #outOfBounds -> 0);
+    st = loop i {
+      initial .s = seen;
+      initial .acc = out;
+      while i < reg.nodes.len && acc.len < max_hoisted_per_theta();
+      nid = reg.nodes[i] else #outOfBounds -> -1;
+      if nid >= 0 && nid < zir.nodes.len {
+        (ns, nacc) = match inspect_flat_get_candidate(zir, opt, nid) {
+          #some(c) -> if !scan.defined.contains(c.coll_vid) && !s.contains(c.coll_vid) {
+            (s.set(c.coll_vid, true), acc.push(c))
+          } else { (s, acc) },
+          #none -> (s, acc),
+        };
+        s' = ns;
+        acc' = nacc;
+      };
+    };
+    seen' = st.s;
+    out' = st.acc;
+  }.out
+}

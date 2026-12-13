@@ -116,6 +116,15 @@ region_has_non_tail_calls(
   opt: #none | #some(ModuleOptPlan),
   root: RegionId,
   tail_plan: FuncTailPlan,
+) -> bool = region_has_non_tail_calls_with_leaves(zir, opt, root, tail_plan, []);
+
+/// Same as [region_has_non_tail_calls], exempting direct calls to proven `O(1)`-stack leaf callees.
+region_has_non_tail_calls_with_leaves(
+  zir: ZirModule,
+  opt: #none | #some(ModuleOptPlan),
+  root: RegionId,
+  tail_plan: FuncTailPlan,
+  leaf_funcs: [bool],
 ) -> bool {
   loop {
     initial stk: [RegionId] = [root];
@@ -135,6 +144,10 @@ region_has_non_tail_calls(
           dead = match opt { #some(o) -> module_opt_plan_node(o, nid).is_dead, #none -> false };
           if !dead && !func_tail_plan_is_self_tail(tail_plan, nid) && nid >= 0 && nid < zir.nodes.len {
             (wk2, hit2) = match s3_node_at(zir, nid).kind {
+              #apply(#direct(callee)) -> if leaf_funcs[callee] else #outOfBounds -> false then (
+                wk,
+                hit,
+              ) else (wk, true),
               #apply(_) -> (wk, true),
               #gamma(brs) -> match zir_region_pool_slice(zir, brs) {
                 #none -> (wk, true),

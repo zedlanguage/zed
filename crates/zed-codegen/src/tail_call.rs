@@ -36,7 +36,7 @@ use self::tail_borrow::{
 
 pub(crate) use self::tree_shake_cg::{
     PreparedModule, prepare_module_with_overrides, region_has_non_tail_calls,
-    region_has_non_tail_calls_unopt,
+    region_has_non_tail_calls_with_leaves,
 };
 
 /// Verifies `rc_plan` against `zir`, defensively prunes unreachable functions

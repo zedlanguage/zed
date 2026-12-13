@@ -27,6 +27,7 @@ use crate::tail_call::{
 pub(crate) struct TailBorrowPlan {
     needs_mask: Vec<bool>,
     borrowed_params: Vec<Vec<(usize, ValueId)>>,
+    leaf_funcs: Vec<bool>,
 }
 
 impl TailBorrowPlan {
@@ -65,10 +66,16 @@ impl TailBorrowPlan {
                 mark_tail_callees_in_root(zir, rc, None, body, &eligible, &mut needs_mask);
             }
         }
-        Self {
+        let mut plan = Self {
             needs_mask,
             borrowed_params,
-        }
+            leaf_funcs: Vec::new(),
+        };
+        plan.leaf_funcs = crate::tail_call::tree_shake_cg::compute_func_stack_guards_and_leaves(
+            zir, rc, &plan, None,
+        )
+        .1;
+        plan
     }
 
     /// Returns `true` when `fid`'s `CallConv::Tail` signature appends `tail_borrow_mask: I64`.
@@ -81,6 +88,10 @@ impl TailBorrowPlan {
     /// Returns `(param_index, param_vid)` pairs for RC-tracked `Borrowed` formal parameters of `fid`.
     #[inline]
     #[must_use]
+    pub(crate) fn leaf_funcs(&self) -> &[bool] {
+        &self.leaf_funcs
+    }
+
     pub(crate) fn borrowed_of(&self, fid: FuncId) -> &[(usize, ValueId)] {
         self.borrowed_params
             .get(fid.index())

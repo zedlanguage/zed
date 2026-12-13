@@ -160,6 +160,7 @@ pub fn emit_theta<M: Module>(
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
 
     let init_vals = fl.vals(inputs);
+    let licm = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
     let header_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, header_blk, &param_reprs);
     jump_with_results(&mut fl.builder, header_blk, &init_vals, &param_reprs);
@@ -174,11 +175,9 @@ pub fn emit_theta<M: Module>(
         .active_frame_slots
         .init_scope_slots(&mut fl.builder, body);
 
-    let body_res = if let Some(res) = crate::ssa_gen::try_lower_theta_gen(fl, body, &body_params) {
-        res
-    } else {
-        lower_region(fl, body)?
-    };
+    let body_res = crate::ssa_gen::try_lower_theta_gen(fl, body, &body_params)
+        .map_or_else(|| lower_region(fl, body), Ok)?;
+    fl.mctx.ext.active_frame_slots.flat_licm.restore(licm);
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;
     let cond_val = ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);

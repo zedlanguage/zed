@@ -56,7 +56,33 @@ extract_prim_untouched(m: ZirModule, nid: int) -> #none | #some((SymId, int)) {
   }
 }
 
-/// Returns `true` iff the edge fact of [v] has type `#array(_)`.
+/// Returns `true` iff [ty] is `#array(_)` or a non-empty `#union` whose every leaf is `#array(_)`.
+local zir_type_is_array(ty: ZirType) -> bool {
+  empty_t: [ZirType] = [];
+  loop {
+    initial stk: [ZirType] = [ty];
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    (rest, cur) = stk.pop() else #empty -> (empty_t, #unit);
+    match cur {
+      #array(_) -> {
+        stk' = rest;
+      },
+      #union(arms) -> if arms.len == 0 {
+        ok' = false;
+        stk' = rest;
+      } else {
+        stk' = push_types(rest, arms);
+      },
+      _ -> {
+        ok' = false;
+        stk' = rest;
+      },
+    };
+  }.ok
+}
+
+/// Returns `true` iff the edge fact of [v] is statically an array (including array-only unions).
 ///
 /// ## Params
 /// - [m]: Target [ZirModule].
@@ -65,7 +91,7 @@ extract_prim_untouched(m: ZirModule, nid: int) -> #none | #some((SymId, int)) {
 /// ## Returns
 /// `true` iff [v] is statically an array.
 local value_is_array(m: ZirModule, v: int) -> bool = match zir_edge_fact(m, v) {
-  #some(f) -> match f.ty { #array(_) -> true, _ -> false },
+  #some(f) -> zir_type_is_array(f.ty),
   #none -> false,
 };
 
