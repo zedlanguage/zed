@@ -345,7 +345,7 @@ fn unpack_f64_nonzero(bits: u64) -> (i32, u64) {
 }
 
 fn encode_f64_to_e8m0(value: f64, overflow: OverflowMode) -> u32 {
-    if value.is_nan() || value.is_sign_negative() {
+    if value.is_nan() {
         return u32::from(CANON_E8M0_NAN_BITS);
     }
     if value == 0.0 {
@@ -353,6 +353,9 @@ fn encode_f64_to_e8m0(value: f64, overflow: OverflowMode) -> u32 {
             OverflowMode::Saturate => 0,
             OverflowMode::NonSaturate => u32::from(CANON_E8M0_NAN_BITS),
         };
+    }
+    if value < 0.0 {
+        return u32::from(CANON_E8M0_NAN_BITS);
     }
     if value.is_infinite() {
         return match overflow {

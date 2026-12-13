@@ -3803,7 +3803,7 @@ theorem peep_ct_max_branchless (x y : BitVec 64) :
 private theorem nat_add_eq_two_mul_and_add_xor (a b : Nat) :
     a + b = 2 * (a &&& b) + (a ^^^ b) := by
   if h : a = 0 ∨ b = 0 then
-    rcases h with rfl | rfl <;> simp
+    rcases h with rfl | rfl <;> simp <;> omega
   else
     have ih := nat_add_eq_two_mul_and_add_xor (a / 2) (b / 2)
     have h1 : (a &&& b) = 2 * ((a / 2) &&& (b / 2)) + ((a % 2) &&& (b % 2)) := by
@@ -3866,6 +3866,185 @@ theorem cong_shl_sound (x r m : Int) (k : Nat) (h : x % m = r % m) :
   rw [Int.mul_comm x, Int.mul_comm m, Int.mul_comm r,
       Int.mul_emod_mul_of_pos _ _ hp, Int.mul_emod_mul_of_pos _ _ hp, h]
 
+private theorem nat_add_eq_two_mul_or_sub_xor (a b : Nat) :
+    a + b + (a ^^^ b) = 2 * (a ||| b) := by
+  if h : a = 0 ∨ b = 0 then
+    rcases h with rfl | rfl <;> simp <;> omega
+  else
+    have ih := nat_add_eq_two_mul_or_sub_xor (a / 2) (b / 2)
+    have h1 : (a ||| b) = 2 * ((a / 2) ||| (b / 2)) + ((a % 2) ||| (b % 2)) := by
+      have := Nat.div_add_mod (a ||| b) 2
+      rw [Nat.or_div_two_pow (n := 1), Nat.or_mod_two_pow (n := 1)] at this
+      simpa using this.symm
+    have h2 : (a ^^^ b) = 2 * ((a / 2) ^^^ (b / 2)) + ((a % 2) ^^^ (b % 2)) := by
+      have := Nat.div_add_mod (a ^^^ b) 2
+      rw [Nat.xor_div_two_pow (n := 1), Nat.xor_mod_two_pow (n := 1)] at this
+      simpa using this.symm
+    have hmod : a % 2 + b % 2 + ((a % 2) ^^^ (b % 2)) = 2 * ((a % 2) ||| (b % 2)) := by
+      rcases (show a % 2 = 0 ∨ a % 2 = 1 by omega) with ha | ha <;>
+        rcases (show b % 2 = 0 ∨ b % 2 = 1 by omega) with hb | hb <;>
+        simp [ha, hb]
+    omega
+termination_by a + b
+
+/-- D13 `CtAvgCeilBranchless`: overflow-free ceil average `(x | y) - ((x ^ y) >> 1)`. -/
+theorem peep_ct_avg_ceil_branchless (x y : BitVec 64) :
+    ((x ||| y) - (x ^^^ y).sshiftRight 1).toInt = (x.toInt + y.toInt + 1) / 2 := by
+  have hu : x.toNat + y.toNat + (x ^^^ y).toNat = 2 * (x ||| y).toNat := by
+    simpa [BitVec.toNat_or, BitVec.toNat_xor] using nat_add_eq_two_mul_or_sub_xor x.toNat y.toNat
+  have hsum : x.toInt + y.toInt + (x ^^^ y).toInt = 2 * (x ||| y).toInt := by
+    rw [BitVec.toInt_eq_msb_cond x, BitVec.toInt_eq_msb_cond y,
+        BitVec.toInt_eq_msb_cond (x ||| y), BitVec.toInt_eq_msb_cond (x ^^^ y),
+        BitVec.msb_or, BitVec.msb_xor]
+    cases x.msb <;> cases y.msb <;> simp only [Bool.or_false, Bool.or_true,
+      Bool.xor_false, Bool.xor_true, Bool.not_false, Bool.not_true, Bool.false_eq_true,
+      ↓reduceIte] <;> omega
+  have hsar : ((x ^^^ y).sshiftRight 1).toInt = (x ^^^ y).toInt / 2 := by
+    simpa using peep_div_euclid_pow2_sar (x ^^^ y) 1
+  have hlo : -(2 ^ 63 : Int) ≤ (x ||| y).toInt - ((x ^^^ y).sshiftRight 1).toInt := by
+    have := x.le_toInt; have := y.le_toInt; omega
+  have hhi : (x ||| y).toInt - ((x ^^^ y).sshiftRight 1).toInt < (2 ^ 63 : Int) := by
+    have := x.toInt_lt; have := y.toInt_lt; omega
+  rw [BitVec.toInt_sub, Int.bmod_eq_of_le (by omega) (by omega), hsar]
+  omega
+
+/-- D14 `UAvgFloorBranchless`: overflow-free unsigned floor average `(x & y) + ((x ^ y) >>> 1)`. -/
+theorem peep_uavg_floor_branchless (x y : BitVec 64) :
+    ((x &&& y) + (x ^^^ y) >>> 1).toNat = (x.toNat + y.toNat) / 2 := by
+  have hu : x.toNat + y.toNat = 2 * (x &&& y).toNat + (x ^^^ y).toNat := by
+    simpa [BitVec.toNat_and, BitVec.toNat_xor] using nat_add_eq_two_mul_and_add_xor x.toNat y.toNat
+  have hshr : ((x ^^^ y) >>> 1).toNat = (x ^^^ y).toNat / 2 := by
+    simp [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hx := x.isLt; have hy := y.isLt
+  rw [BitVec.toNat_add, hshr, Nat.mod_eq_of_lt (by omega)]
+  omega
+
+/-- D15 `UAvgCeilBranchless`: overflow-free unsigned ceil average `(x | y) - ((x ^ y) >>> 1)`. -/
+theorem peep_uavg_ceil_branchless (x y : BitVec 64) :
+    ((x ||| y) - (x ^^^ y) >>> 1).toNat = (x.toNat + y.toNat + 1) / 2 := by
+  have hu : x.toNat + y.toNat + (x ^^^ y).toNat = 2 * (x ||| y).toNat := by
+    simpa [BitVec.toNat_or, BitVec.toNat_xor] using nat_add_eq_two_mul_or_sub_xor x.toNat y.toNat
+  have hshr : ((x ^^^ y) >>> 1).toNat = (x ^^^ y).toNat / 2 := by
+    simp [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hx := x.isLt; have hy := y.isLt; have hor := (x ||| y).isLt
+  rw [BitVec.toNat_sub, hshr]
+  omega
+
+/-- D16 `UAddSatBranchless`: branchless unsigned saturating add `s | -(s <u x)`. -/
+theorem peep_uadd_sat_branchless (x y : BitVec 64) :
+    ((x + y) ||| (if (x + y).ult x then BitVec.allOnes 64 else 0#64)).toNat =
+      min (x.toNat + y.toNat) (2 ^ 64 - 1) := by
+  have hx := x.isLt; have hy := y.isLt
+  by_cases h : x.toNat + y.toNat < 2 ^ 64
+  · have hsum : (x + y).toNat = x.toNat + y.toNat := by
+      rw [BitVec.toNat_add, Nat.mod_eq_of_lt h]
+    have hult : (x + y).ult x = false := by
+      simp [BitVec.ult, hsum]
+    simp [hult, hsum]; omega
+  · have hsum : (x + y).toNat = x.toNat + y.toNat - 2 ^ 64 := by
+      rw [BitVec.toNat_add]; omega
+    have hult : (x + y).ult x = true := by
+      simp [BitVec.ult, hsum]; omega
+    have hall : (BitVec.allOnes 64).toNat = 2 ^ 64 - 1 := by decide
+    simp only [hult, ↓reduceIte, BitVec.or_allOnes, hall]; omega
+
+/-- D17 `USubSatBranchless`: branchless unsigned saturating sub `d & -(d <=u x)`. -/
+theorem peep_usub_sat_branchless (x y : BitVec 64) :
+    ((x - y) &&& (if (x - y).ule x then BitVec.allOnes 64 else 0#64)).toNat =
+      x.toNat - y.toNat := by
+  have hx := x.isLt; have hy := y.isLt
+  by_cases h : y.toNat ≤ x.toNat
+  · have hdiff : (x - y).toNat = x.toNat - y.toNat := by
+      rw [BitVec.toNat_sub]; omega
+    have hule : (x - y).ule x = true := by
+      simp [BitVec.ule, hdiff]
+    simp only [hule, ↓reduceIte, BitVec.and_allOnes, hdiff]
+  · have hdiff : (x - y).toNat = 2 ^ 64 + x.toNat - y.toNat := by
+      rw [BitVec.toNat_sub]; omega
+    have hule : (x - y).ule x = false := by
+      simp [BitVec.ule, hdiff]; omega
+    simp [hule]; omega
+
+/-- D18 `SignumBranchless`: branchless signed signum `(x >> 63) | ((-x) >>> 63)` in `{-1, 0, 1}`. -/
+theorem peep_signum_branchless (x : BitVec 64) :
+    (x.sshiftRight 63 ||| (-x) >>> 63) =
+      if x.slt 0#64 then BitVec.allOnes 64 else if x = 0#64 then 0#64 else 1#64 := by
+  rw [sshiftRight63_eq, BitVec.slt_eq_decide]
+  have hx := x.isLt
+  cases hxm : x.msb
+  · have hlt : 2 * x.toNat < 2 ^ 64 := BitVec.msb_eq_false_iff_two_mul_lt.mp hxm
+    have hnonneg : ¬(x.toInt < (0#64).toInt) := by
+      have := BitVec.toInt_nonneg_of_msb_false hxm; simp; omega
+    simp only [hnonneg, decide_false, Bool.false_eq_true, ↓reduceIte, BitVec.zero_or]
+    by_cases hz : x = 0#64
+    · subst hz; decide
+    · have hpos : 0 < x.toNat := Nat.pos_of_ne_zero fun h0 =>
+        hz (BitVec.eq_of_toNat_eq (by simpa using h0))
+      simp only [hz, ↓reduceIte]
+      apply BitVec.eq_of_toNat_eq
+      simp [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_neg]
+      omega
+  · have hneg : x.toInt < (0#64).toInt := by
+      have := BitVec.toInt_neg_of_msb_true hxm; simp; omega
+    simp only [hneg, decide_true, ↓reduceIte]
+    exact BitVec.allOnes_or
+
+/-- D19 `CtNeZeroMask`: branchless `@cryptosafe` non-zero mask `(x | -x) >> 63`. -/
+theorem peep_ct_ne_zero_mask (x : BitVec 64) :
+    (x ||| -x).sshiftRight 63 = if x = 0#64 then 0#64 else BitVec.allOnes 64 := by
+  rw [sshiftRight63_eq]
+  by_cases hz : x = 0#64
+  · subst hz; decide
+  · simp only [hz, ↓reduceIte, BitVec.msb_or]
+    have hx := x.isLt
+    have hpos : 0 < x.toNat := Nat.pos_of_ne_zero fun h0 =>
+      hz (BitVec.eq_of_toNat_eq (by simpa using h0))
+    cases hxm : x.msb
+    · have hlt : 2 * x.toNat < 2 ^ 64 := BitVec.msb_eq_false_iff_two_mul_lt.mp hxm
+      have hnm : (-x).msb = true := by
+        rw [BitVec.msb_eq_true_iff_two_mul_ge, BitVec.toNat_neg]
+        omega
+      simp [hnm]
+    · simp
+
+private theorem nat_xor_and_complement : ∀ (n a b : Nat),
+    a < 2 ^ n → b < 2 ^ n → a ^^^ (a &&& (2 ^ n - 1 - b)) = a &&& b
+  | 0, a, b, ha, hb => by
+      have : a = 0 := by omega
+      have : b = 0 := by omega
+      subst_vars; simp
+  | n + 1, a, b, ha, hb => by
+      have hp : 2 ^ (n + 1) = 2 * 2 ^ n := by rw [Nat.pow_succ]; omega
+      have ih := nat_xor_and_complement n (a / 2) (b / 2) (by omega) (by omega)
+      let c := 2 ^ (n + 1) - 1 - b
+      have hc_div : c / 2 = 2 ^ n - 1 - b / 2 := by omega
+      have hc_mod : c % 2 = 1 - b % 2 := by omega
+      have h1 : a ^^^ (a &&& c) =
+          2 * ((a / 2) ^^^ ((a / 2) &&& (c / 2))) + ((a % 2) ^^^ ((a % 2) &&& (c % 2))) := by
+        have := Nat.div_add_mod (a ^^^ (a &&& c)) 2
+        rw [Nat.xor_div_two_pow (n := 1), Nat.xor_mod_two_pow (n := 1),
+            Nat.and_div_two_pow (n := 1), Nat.and_mod_two_pow (n := 1)] at this
+        simpa using this.symm
+      have h2 : a &&& b = 2 * ((a / 2) &&& (b / 2)) + ((a % 2) &&& (b % 2)) := by
+        have := Nat.div_add_mod (a &&& b) 2
+        rw [Nat.and_div_two_pow (n := 1), Nat.and_mod_two_pow (n := 1)] at this
+        simpa using this.symm
+      have hbit : (a % 2) ^^^ ((a % 2) &&& (1 - b % 2)) = (a % 2) &&& (b % 2) := by
+        rcases (show a % 2 = 0 ∨ a % 2 = 1 by omega) with ha' | ha' <;>
+          rcases (show b % 2 = 0 ∨ b % 2 = 1 by omega) with hb' | hb' <;>
+          simp [ha', hb']
+      rw [h1, h2, hc_div, hc_mod, ih, hbit]
+
+/-- D20 `ClearLowestSetBit` (BMI1 `blsr`): `x ^ (x & -x) = x & (x - 1)` for all 64-bit words. -/
+theorem peep_clear_lowest_set_bit (x : BitVec 64) :
+    x ^^^ (x &&& -x) = x &&& (x - 1#64) := by
+  have hneg : (-x).toNat = 2 ^ 64 - 1 - (x - 1#64).toNat := by
+    have hx := x.isLt
+    simp [BitVec.toNat_neg, BitVec.toNat_sub]; omega
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_xor, BitVec.toNat_and, BitVec.toNat_and, hneg]
+  exact nat_xor_and_complement 64 x.toNat (x - 1#64).toNat x.isLt (x - 1#64).isLt
+
 #print axioms peep_mul_pow2_minus_one
 #print axioms peep_srem_pow2_nonneg
 #print axioms peep_sdiv_pow2_exact_sar
@@ -3878,6 +4057,14 @@ theorem cong_shl_sound (x r m : Int) (k : Nat) (h : x % m = r % m) :
 #print axioms peep_range_check_unsigned_fold
 #print axioms cong_bit_not_sound
 #print axioms cong_shl_sound
+#print axioms peep_ct_avg_ceil_branchless
+#print axioms peep_uavg_floor_branchless
+#print axioms peep_uavg_ceil_branchless
+#print axioms peep_uadd_sat_branchless
+#print axioms peep_usub_sat_branchless
+#print axioms peep_signum_branchless
+#print axioms peep_ct_ne_zero_mask
+#print axioms peep_clear_lowest_set_bit
 
 end Step9CDomains
 

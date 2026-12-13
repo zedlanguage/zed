@@ -765,3 +765,25 @@ fn fixed_width_and_sub_byte_integer_spectrum_and_packing() -> Result<(), NumErro
     assert_eq!(pack_fp6_slice(&[64]), Err(NumError::OutOfRange));
     Ok(())
 }
+
+#[test]
+fn z3_regression_ulp_exp_at_subnormal_f64_and_e8m0_neg_zero() {
+    // Z3 counterexample 1: FloatFormat::F128.ulp_exp_at(2^-1074) must use exact subnormal
+    // exponent (-1074), not raw biased field 0 - 1023 = -1023.
+    let min_sub = f64::from_bits(1); // 2^-1074
+    assert_eq!(FloatFormat::F128.ulp_exp_at(min_sub), Some(-1074 - 112));
+    let mid_sub = f64::from_bits(1u64 << 20); // 2^-1054
+    assert_eq!(FloatFormat::F128.ulp_exp_at(mid_sub), Some(-1054 - 112));
+
+    // Z3 counterexample 2: E8M0 encode of -0.0 in Saturate mode must match +0.0 and
+    // encode_ratio_to_e8m0 (0 = 2^-127), not 0xFF (NaN).
+    assert_eq!(CanonE8M0::from_f64_sat(-0.0).to_bits(), 0);
+    assert_eq!(
+        FloatFormat::E8M0.encode_f64_bits(-0.0, OverflowMode::Saturate),
+        FloatFormat::E8M0.encode_f64_bits(0.0, OverflowMode::Saturate)
+    );
+    assert_eq!(
+        FloatFormat::E8M0.encode_f64_bits(-0.0, OverflowMode::NonSaturate),
+        u128::from(CANON_E8M0_NAN_BITS)
+    );
+}

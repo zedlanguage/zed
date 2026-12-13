@@ -130,6 +130,22 @@ pub enum BvPeepholeRule {
     CtMaxBranchless,
     /// Overflow-free `@cryptosafe` branchless floor average `(x & y) + ((x ^ y) >> 1)`.
     CtAvgFloorBranchless,
+    /// Overflow-free `@cryptosafe` branchless ceil average `(x | y) - ((x ^ y) >> 1)`.
+    CtAvgCeilBranchless,
+    /// Overflow-free unsigned floor average `(x & y) + ((x ^ y) >>> 1)`.
+    UAvgFloorBranchless,
+    /// Overflow-free unsigned ceil average `(x | y) - ((x ^ y) >>> 1)`.
+    UAvgCeilBranchless,
+    /// Branchless unsigned saturating add `s | -(s <u x)` (`s = x + y`).
+    UAddSatBranchless,
+    /// Branchless unsigned saturating sub `d & -(d <=u x)` (`d = x - y`).
+    USubSatBranchless,
+    /// Branchless signed signum `(x >> 63) | ((-x) >>> 63)` in `{-1, 0, +1}`.
+    SignumBranchless,
+    /// Branchless `@cryptosafe` non-zero mask `(x | -x) >> 63` (`-1` iff `x != 0`).
+    CtNeZeroMask,
+    /// BMI1 `blsr` identity `x ^ (x & -x) -> x & (x - 1)` (clear lowest set bit).
+    ClearLowestSetBit,
 }
 
 /// Every Lean theorem backing the catalog (including edge-case and refutation lemmas).
@@ -157,6 +173,14 @@ pub const BV_PEEPHOLE_LEAN_THEOREMS: &[&str] = &[
     "peep_ct_min_branchless",
     "peep_ct_max_branchless",
     "peep_ct_avg_floor_branchless",
+    "peep_ct_avg_ceil_branchless",
+    "peep_uavg_floor_branchless",
+    "peep_uavg_ceil_branchless",
+    "peep_uadd_sat_branchless",
+    "peep_usub_sat_branchless",
+    "peep_signum_branchless",
+    "peep_ct_ne_zero_mask",
+    "peep_clear_lowest_set_bit",
     "peep_range_check_unsigned_fold",
     "peep_abs_int_min_negative",
     "peep_sdiv_ne_sar_refuted",
@@ -183,9 +207,13 @@ const fn ct_signed_lt_mask(x: i64, y: i64) -> i64 {
     (diff ^ ((x ^ y) & (diff ^ x))) >> 63
 }
 
-/// Exact floor average `floor((x + y) / 2)` computed in `i128` for specification reference.
-const fn exact_avg_floor(x: i64, y: i64) -> i64 {
-    ((x as i128 + y as i128) >> 1) as i64
+/// Exact signed/unsigned average (`bias = 0` floor, `1` ceil) in 128-bit arithmetic.
+const fn exact_savg(x: i64, y: i64, bias: i128) -> i64 {
+    ((x as i128 + y as i128 + bias) >> 1) as i64
+}
+
+const fn exact_uavg(x: u64, y: u64, bias: u128) -> i64 {
+    (((x as u128 + y as u128 + bias) >> 1) as u64).cast_signed()
 }
 
 impl BvPeepholeRule {
@@ -214,6 +242,14 @@ impl BvPeepholeRule {
             Self::CtMinBranchless => "peep_ct_min_branchless",
             Self::CtMaxBranchless => "peep_ct_max_branchless",
             Self::CtAvgFloorBranchless => "peep_ct_avg_floor_branchless",
+            Self::CtAvgCeilBranchless => "peep_ct_avg_ceil_branchless",
+            Self::UAvgFloorBranchless => "peep_uavg_floor_branchless",
+            Self::UAvgCeilBranchless => "peep_uavg_ceil_branchless",
+            Self::UAddSatBranchless => "peep_uadd_sat_branchless",
+            Self::USubSatBranchless => "peep_usub_sat_branchless",
+            Self::SignumBranchless => "peep_signum_branchless",
+            Self::CtNeZeroMask => "peep_ct_ne_zero_mask",
+            Self::ClearLowestSetBit => "peep_clear_lowest_set_bit",
         }
     }
 
@@ -230,14 +266,7 @@ impl BvPeepholeRule {
             | Self::SRemPow2NonNeg { k }
             | Self::SDivPow2ExactSar { k } => k <= 62,
             Self::RemBoundedId { d } => d > 0,
-            Self::SDivNegOne
-            | Self::CtSelectMask
-            | Self::AbsBranchless
-            | Self::AbsNonNegId
-            | Self::AbsNonPosNeg
-            | Self::CtMinBranchless
-            | Self::CtMaxBranchless
-            | Self::CtAvgFloorBranchless => true,
+            _ => true,
         }
     }
 
@@ -262,7 +291,7 @@ impl BvPeepholeRule {
         if !self.is_well_formed() {
             return None;
         }
-        let (x, y) = (ops.x, ops.y);
+        let (x, y, ux, uy) = (ops.x, ops.y, ops.x.cast_unsigned(), ops.y.cast_unsigned());
         match self {
             Self::MulLea { shift } => Some(x.wrapping_mul(1 + (1i64 << shift))),
             Self::MulPow2MinusOne { shift } => Some(x.wrapping_mul(low_mask(shift))),
@@ -279,7 +308,15 @@ impl BvPeepholeRule {
             Self::AbsBranchless | Self::AbsNonNegId | Self::AbsNonPosNeg => Some(x.wrapping_abs()),
             Self::CtMinBranchless => Some(if x < y { x } else { y }),
             Self::CtMaxBranchless => Some(if x < y { y } else { x }),
-            Self::CtAvgFloorBranchless => Some(exact_avg_floor(x, y)),
+            Self::CtAvgFloorBranchless => Some(exact_savg(x, y, 0)),
+            Self::CtAvgCeilBranchless => Some(exact_savg(x, y, 1)),
+            Self::UAvgFloorBranchless => Some(exact_uavg(ux, uy, 0)),
+            Self::UAvgCeilBranchless => Some(exact_uavg(ux, uy, 1)),
+            Self::UAddSatBranchless => Some(ux.saturating_add(uy).cast_signed()),
+            Self::USubSatBranchless => Some(ux.saturating_sub(uy).cast_signed()),
+            Self::SignumBranchless => Some(if x < 0 { -1 } else { (x > 0) as i64 }),
+            Self::CtNeZeroMask => Some(if x != 0 { -1 } else { 0 }),
+            Self::ClearLowestSetBit => Some(x ^ x.isolate_lowest_one()),
         }
     }
 
@@ -289,7 +326,7 @@ impl BvPeepholeRule {
         if !self.is_well_formed() {
             return None;
         }
-        let (x, y) = (ops.x, ops.y);
+        let (x, y, ux, uy) = (ops.x, ops.y, ops.x.cast_unsigned(), ops.y.cast_unsigned());
         Some(match self {
             Self::MulLea { shift } => x.wrapping_add(x << shift),
             Self::MulPow2MinusOne { shift } => (x << shift).wrapping_sub(x),
@@ -314,6 +351,22 @@ impl BvPeepholeRule {
             Self::CtMinBranchless => y ^ ((x ^ y) & ct_signed_lt_mask(x, y)),
             Self::CtMaxBranchless => x ^ ((x ^ y) & ct_signed_lt_mask(x, y)),
             Self::CtAvgFloorBranchless => (x & y).wrapping_add((x ^ y) >> 1),
+            Self::CtAvgCeilBranchless => (x | y).wrapping_sub((x ^ y) >> 1),
+            Self::UAvgFloorBranchless => ((ux & uy).wrapping_add((ux ^ uy) >> 1)).cast_signed(),
+            Self::UAvgCeilBranchless => ((ux | uy).wrapping_sub((ux ^ uy) >> 1)).cast_signed(),
+            Self::UAddSatBranchless => {
+                let s = ux.wrapping_add(uy);
+                (s | 0u64.wrapping_sub((s < ux) as u64)).cast_signed()
+            }
+            Self::USubSatBranchless => {
+                let d = ux.wrapping_sub(uy);
+                (d & 0u64.wrapping_sub((d <= ux) as u64)).cast_signed()
+            }
+            Self::SignumBranchless => {
+                (x >> 63) | (x.wrapping_neg().cast_unsigned() >> 63).cast_signed()
+            }
+            Self::CtNeZeroMask => (x | x.wrapping_neg()) >> 63,
+            Self::ClearLowestSetBit => x & x.wrapping_sub(1),
         })
     }
 }

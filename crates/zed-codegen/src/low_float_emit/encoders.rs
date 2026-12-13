@@ -104,8 +104,8 @@ fn push_float_encoders(out: &mut String, lang: ShaderLang) {
 }}\n\
 {q}{u} zed_encode_e8m0(float x, bool sat) {{\n\
   {u} raw = {f2u}(x); {u} a = raw & 0x7FFFFFFFu;\n\
-  if (a > 0x7F800000u || (raw >> 31u) != 0u) return 0xFFu;\n\
   if (a == 0u) return sat ? 0u : 0xFFu;\n\
+  if (a > 0x7F800000u || (raw >> 31u) != 0u) return 0xFFu;\n\
   if (a == 0x7F800000u) return sat ? 0xFEu : 0xFFu;\n\
   {u} e = a >> 23u; {u} f = a & 0x007FFFFFu;\n\
   if (e == 0u) return (f > 0x00600000u) ? 1u : 0u;\n\
@@ -298,11 +298,11 @@ const fn encode_tf32(raw: u32, sat: bool) -> u32 {
 
 const fn encode_e8m0(raw: u32, sat: bool) -> u32 {
     let a = raw & 0x7fff_ffff;
-    if a > 0x7f80_0000 || (raw >> 31) != 0 {
-        return 0xff;
-    }
     if a == 0 {
         return if sat { 0 } else { 0xff };
+    }
+    if a > 0x7f80_0000 || (raw >> 31) != 0 {
+        return 0xff;
     }
     if a == 0x7f80_0000 {
         return if sat { 0xfe } else { 0xff };

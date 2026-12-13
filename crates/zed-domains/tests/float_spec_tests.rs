@@ -151,7 +151,7 @@ fn format_float_interval_and_error_models_cover_all_15_formats() {
     );
     assert_eq!(inv.key_bounds, None);
     assert!(inv.may_nan);
-    // Non-saturating overflow to NaN in FN format produces NaN-only interval.
+    // Non-saturating overflow in FN format retains finite image [1.0, 448.0] alongside NaN.
     let ovf = FormatFloatInterval::from_f64_closed(
         FloatFormat::F8E4M3Fn,
         1.0,
@@ -159,7 +159,12 @@ fn format_float_interval_and_error_models_cover_all_15_formats() {
         OverflowMode::NonSaturate,
         false,
     );
-    assert_eq!(ovf.key_bounds, None);
+    assert!(
+        ovf.contains_bits(FloatFormat::F8E4M3Fn.encode_f64_bits(1.0, OverflowMode::NonSaturate))
+    );
+    assert!(
+        ovf.contains_bits(FloatFormat::F8E4M3Fn.encode_f64_bits(448.0, OverflowMode::NonSaturate))
+    );
     assert!(ovf.may_nan);
     // Outward rounding widens non-exact values outward (exercises both lo_k -= 1 and hi_k += 1).
     let outward = FormatFloatInterval::from_f64_closed(
@@ -370,4 +375,58 @@ fn float_interval_128_soundness_beyond_f64_precision_and_range() {
             .bounds(),
         Some((CanonF64::new(0.0), CanonF64::new(0.0)))
     );
+}
+
+#[test]
+fn z3_regression_from_f64_closed_straddling_overflow_retains_finite_members() {
+    // Z3 counterexample: F8E4M3Fn, [0.0, 500.0], NonSaturate.
+    // 0.0 and 448.0 encode to finite bits, while 500.0 overflows to NaN.
+    let iv = FormatFloatInterval::from_f64_closed(
+        FloatFormat::F8E4M3Fn,
+        0.0,
+        500.0,
+        OverflowMode::NonSaturate,
+        false,
+    );
+    assert!(iv.may_nan);
+    assert!(
+        iv.contains_bits(FloatFormat::F8E4M3Fn.encode_f64_bits(0.0, OverflowMode::NonSaturate))
+    );
+    assert!(
+        iv.contains_bits(FloatFormat::F8E4M3Fn.encode_f64_bits(448.0, OverflowMode::NonSaturate))
+    );
+    // Straddling both overflow sides [-1000.0, 1000.0] retains the full finite domain + NaN.
+    let both = FormatFloatInterval::from_f64_closed(
+        FloatFormat::F8E4M3Fn,
+        -1000.0,
+        1000.0,
+        OverflowMode::NonSaturate,
+        false,
+    );
+    assert!(both.may_nan);
+    assert_eq!(
+        both.key_bounds,
+        Some(FloatFormat::F8E4M3Fn.non_nan_key_bounds())
+    );
+    // Entirely outside representable finite domain [500.0, 1000.0] is genuinely NaN-only.
+    let only_nan = FormatFloatInterval::from_f64_closed(
+        FloatFormat::F8E4M3Fn,
+        500.0,
+        1000.0,
+        OverflowMode::NonSaturate,
+        false,
+    );
+    assert_eq!(only_nan.key_bounds, None);
+    assert!(only_nan.may_nan);
+    // E8M0 straddling negative and valid positive retains [2^-127, 4.0] + NaN.
+    let e8 = FormatFloatInterval::from_f64_closed(
+        FloatFormat::E8M0,
+        -1.0,
+        4.0,
+        OverflowMode::NonSaturate,
+        false,
+    );
+    assert!(e8.may_nan);
+    assert!(e8.contains_bits(FloatFormat::E8M0.encode_f64_bits(1.0, OverflowMode::NonSaturate)));
+    assert!(e8.contains_bits(FloatFormat::E8M0.encode_f64_bits(4.0, OverflowMode::NonSaturate)));
 }

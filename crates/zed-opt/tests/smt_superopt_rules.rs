@@ -211,3 +211,68 @@ fn ct_min_max_avg_and_range_check_fold_are_overflow_free_on_all_extremes() {
     }
     assert_eq!(range_check_unsigned_fold(0, 5, 4), None);
 }
+
+#[test]
+fn z3_pass3_eight_new_bv_peephole_rules_match_exact_semantics() {
+    let rules = [
+        BvPeepholeRule::CtAvgCeilBranchless,
+        BvPeepholeRule::UAvgFloorBranchless,
+        BvPeepholeRule::UAvgCeilBranchless,
+        BvPeepholeRule::UAddSatBranchless,
+        BvPeepholeRule::USubSatBranchless,
+        BvPeepholeRule::SignumBranchless,
+        BvPeepholeRule::CtNeZeroMask,
+        BvPeepholeRule::ClearLowestSetBit,
+    ];
+    let samples: &[i64] = &[
+        i64::MIN,
+        i64::MIN + 1,
+        -1_000_000_007,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        1_000_000_007,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    for rule in rules {
+        assert!(rule.is_well_formed());
+        assert!(zed_opt::bv_peephole::BV_PEEPHOLE_LEAN_THEOREMS.contains(&rule.lean_theorem()));
+        for &x in samples {
+            for &y in samples {
+                let ops = BvOperands::binary(x, y);
+                assert!(rule.admits(ops));
+                assert_eq!(
+                    rule.lhs_eval(ops),
+                    rule.rhs_eval(ops),
+                    "{rule:?} at ({x}, {y})"
+                );
+            }
+        }
+    }
+    // Spot-check critical boundary values (including i64::MIN, u64::MAX).
+    assert_eq!(
+        BvPeepholeRule::SignumBranchless.rhs_eval(BvOperands::unary(i64::MIN)),
+        Some(-1)
+    );
+    assert_eq!(
+        BvPeepholeRule::CtNeZeroMask.rhs_eval(BvOperands::unary(i64::MIN)),
+        Some(-1)
+    );
+    assert_eq!(
+        BvPeepholeRule::UAddSatBranchless.rhs_eval(BvOperands::binary(-1, 1)),
+        Some(-1)
+    );
+    assert_eq!(
+        BvPeepholeRule::USubSatBranchless.rhs_eval(BvOperands::binary(0, 1)),
+        Some(0)
+    );
+    assert_eq!(
+        BvPeepholeRule::ClearLowestSetBit.rhs_eval(BvOperands::unary(i64::MIN)),
+        Some(0)
+    );
+}

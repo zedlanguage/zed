@@ -304,21 +304,22 @@ impl FloatFormat {
         }
         let s = self.spec();
         let ax = value.abs();
-        if self == Self::E8M0 {
-            let e = if ax == 0.0 {
-                s.emin
-            } else {
-                let raw_e = (((ax.to_bits() >> 52) & 0x7ff) as i32) - 1023;
-                raw_e.clamp(s.emin, s.emax)
-            };
-            return Some(e);
-        }
-        let exp = if ax == 0.0 {
+        let exact_exp = if ax == 0.0 {
             s.emin
         } else {
-            let raw_e = (((ax.to_bits() >> 52) & 0x7ff) as i32) - 1023;
-            raw_e.max(s.emin)
+            let bits = ax.to_bits();
+            let exp_raw = ((bits >> 52) & 0x7ff) as i32;
+            if exp_raw != 0 {
+                exp_raw - 1023
+            } else {
+                let frac = bits & ((1u64 << 52) - 1);
+                -1022 - ((frac.leading_zeros() as i32) - 11)
+            }
         };
+        if self == Self::E8M0 {
+            return Some(exact_exp.clamp(s.emin, s.emax));
+        }
+        let exp = exact_exp.max(s.emin);
         Some(exp - i32::from(s.mant_bits))
     }
 

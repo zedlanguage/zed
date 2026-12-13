@@ -30,6 +30,14 @@
 /// - [#ctMinBranchless]: overflow-free `@cryptosafe` branchless `min(x, y)`.
 /// - [#ctMaxBranchless]: overflow-free `@cryptosafe` branchless `max(x, y)`.
 /// - [#ctAvgFloorBranchless]: overflow-free branchless floor average `(x & y) + ((x ^ y) >> 1)`.
+/// - [#ctAvgCeilBranchless]: overflow-free branchless ceil average `(x | y) - ((x ^ y) >> 1)`.
+/// - [#uAvgFloorBranchless]: overflow-free unsigned floor average `(x & y) + ((x ^ y) >>> 1)`.
+/// - [#uAvgCeilBranchless]: overflow-free unsigned ceil average `(x | y) - ((x ^ y) >>> 1)`.
+/// - [#uAddSatBranchless]: branchless unsigned saturating add `s | -(s <u x)`.
+/// - [#uSubSatBranchless]: branchless unsigned saturating sub `d & -(d <=u x)`.
+/// - [#signumBranchless]: branchless signed signum `(x >> 63) | ((-x) >>> 63)`.
+/// - [#ctNeZeroMask]: branchless non-zero mask `(x | -x) >> 63`.
+/// - [#clearLowestSetBit]: BMI1 `blsr` identity `x ^ (x & -x) -> x & (x - 1)`.
 type BvRule = #mulLea(shift: int)
   | #mulPow2MinusOne(shift: int)
   | #mulPow2Shl(k: int)
@@ -48,7 +56,15 @@ type BvRule = #mulLea(shift: int)
   | #absNonPosNeg
   | #ctMinBranchless
   | #ctMaxBranchless
-  | #ctAvgFloorBranchless;
+  | #ctAvgFloorBranchless
+  | #ctAvgCeilBranchless
+  | #uAvgFloorBranchless
+  | #uAvgCeilBranchless
+  | #uAddSatBranchless
+  | #uSubSatBranchless
+  | #signumBranchless
+  | #ctNeZeroMask
+  | #clearLowestSetBit;
 
 /// Division / remainder flavour: [#unsigned], [#signedTrunc] (`idiv`), or Zed's [#euclid].
 type BvDivKind = #unsigned | #signedTrunc | #euclid;
@@ -118,15 +134,8 @@ bvp_is_well_formed(r: BvRule) -> bool = match r {
   #sDivPow2NonNeg(k) -> k >= 0 && k <= 62,
   #sRemPow2NonNeg(k) -> k >= 0 && k <= 62,
   #sDivPow2ExactSar(k) -> k >= 0 && k <= 62,
-  #sDivNegOne -> true,
   #remBoundedId(d) -> d > 0,
-  #ctSelectMask -> true,
-  #absBranchless -> true,
-  #absNonNegId -> true,
-  #absNonPosNeg -> true,
-  #ctMinBranchless -> true,
-  #ctMaxBranchless -> true,
-  #ctAvgFloorBranchless -> true,
+  _ -> true,
 };
 
 /// Domain precondition checked against concrete operand [x].
@@ -179,6 +188,14 @@ bvp_lhs_eval(r: BvRule, x: int, y: int, c: bool) -> int | #trap = if !bvp_is_wel
   #ctMinBranchless -> if x < y then x else y,
   #ctMaxBranchless -> if x < y then y else x,
   #ctAvgFloorBranchless -> (x + y) div 2,
+  #ctAvgCeilBranchless -> (x + y + 1) div 2,
+  #uAvgFloorBranchless -> to_s((to_u(x) + to_u(y)) div 2),
+  #uAvgCeilBranchless -> to_s((to_u(x) + to_u(y) + 1) div 2),
+  #uAddSatBranchless -> to_s(if to_u(x) + to_u(y) >= word_mod() then word_mod() - 1 else to_u(x) + to_u(y)),
+  #uSubSatBranchless -> to_s(if to_u(x) < to_u(y) then 0 else to_u(x) - to_u(y)),
+  #signumBranchless -> if x < 0 then -1 else if x == 0 then 0 else 1,
+  #ctNeZeroMask -> if x != 0 then -1 else 0,
+  #clearLowestSetBit -> to_s(bitXor(to_u(x), bitAnd(to_u(x), to_u(-x)))),
 };
 
 /// Rewritten branch-free, division-free semantics of [r] computed with bit operations on word images.
@@ -228,6 +245,20 @@ bvp_rhs_eval(r: BvRule, x: int, y: int, c: bool) -> int | #illFormed {
         to_s(bitXor(u, bitAnd(bitXor(u, uy), s)))
       },
       #ctAvgFloorBranchless -> to_s(to_u(bitAnd(u, uy) + sar_u(bitXor(u, uy), 1))),
+      #ctAvgCeilBranchless -> to_s(to_u(bitOr(u, uy) - sar_u(bitXor(u, uy), 1))),
+      #uAvgFloorBranchless -> to_s(to_u(bitAnd(u, uy) + shr(bitXor(u, uy), 1))),
+      #uAvgCeilBranchless -> to_s(to_u(bitOr(u, uy) - shr(bitXor(u, uy), 1))),
+      #uAddSatBranchless -> {
+        s = to_u(u + uy);
+        to_s(bitOr(s, if s < u then ones else 0))
+      },
+      #uSubSatBranchless -> {
+        d = to_u(u - uy);
+        to_s(bitAnd(d, if d <= u then ones else 0))
+      },
+      #signumBranchless -> to_s(bitOr(sar_u(u, 63), shr(to_u(-x), 63))),
+      #ctNeZeroMask -> to_s(sar_u(bitOr(u, to_u(-x)), 63)),
+      #clearLowestSetBit -> to_s(bitAnd(u, to_u(u - 1))),
     }
   }
 }
@@ -260,6 +291,14 @@ bvp_lean_theorem(r: BvRule) -> Utf8String = match r {
   #ctMinBranchless -> "peep_ct_min_branchless",
   #ctMaxBranchless -> "peep_ct_max_branchless",
   #ctAvgFloorBranchless -> "peep_ct_avg_floor_branchless",
+  #ctAvgCeilBranchless -> "peep_ct_avg_ceil_branchless",
+  #uAvgFloorBranchless -> "peep_uavg_floor_branchless",
+  #uAvgCeilBranchless -> "peep_uavg_ceil_branchless",
+  #uAddSatBranchless -> "peep_uadd_sat_branchless",
+  #uSubSatBranchless -> "peep_usub_sat_branchless",
+  #signumBranchless -> "peep_signum_branchless",
+  #ctNeZeroMask -> "peep_ct_ne_zero_mask",
+  #clearLowestSetBit -> "peep_clear_lowest_set_bit",
 };
 
 /// Branchless single-compare fold of `lo <= x && x <= hi` into `(x - lo) <=u (hi - lo)`.

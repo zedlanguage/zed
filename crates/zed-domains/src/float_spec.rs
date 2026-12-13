@@ -346,28 +346,38 @@ impl FormatFloatInterval {
         }
         let lo_bits = format.encode_f64_bits(lo, overflow);
         let hi_bits = format.encode_f64_bits(hi, overflow);
-        let mut lo_k = format.total_order_key(lo_bits);
-        let mut hi_k = format.total_order_key(hi_bits);
+        let lo_nan = format.classify_bits(lo_bits) == zed_num::FloatClass::Nan;
+        let hi_nan = format.classify_bits(hi_bits) == zed_num::FloatClass::Nan;
         let (min_k, max_k) = format.non_nan_key_bounds();
-        if format.classify_bits(lo_bits) == zed_num::FloatClass::Nan
-            || format.classify_bits(hi_bits) == zed_num::FloatClass::Nan
-        {
-            return Self {
-                format,
-                key_bounds: None,
-                may_nan: format.spec().has_nan,
+        let out_may_nan = allow_nan || ((lo_nan || hi_nan) && format.spec().has_nan);
+        let key_bounds = if lo_nan && hi_nan {
+            let same = lo > 0.0 || (hi < 0.0 || (format == FloatFormat::E8M0 && hi == 0.0));
+            (!same).then_some((min_k, max_k))
+        } else {
+            let mut lo_k = if lo_nan {
+                min_k
+            } else {
+                format.total_order_key(lo_bits)
             };
-        }
-        if lo.is_finite() && format.decode_bits_to_f64(lo_bits) > lo && lo_k > min_k {
-            lo_k -= 1;
-        }
-        if hi.is_finite() && format.decode_bits_to_f64(hi_bits) < hi && hi_k < max_k {
-            hi_k += 1;
-        }
+            let mut hi_k = if hi_nan {
+                max_k
+            } else {
+                format.total_order_key(hi_bits)
+            };
+            if !lo_nan && lo.is_finite() && format.decode_bits_to_f64(lo_bits) > lo && lo_k > min_k
+            {
+                lo_k -= 1;
+            }
+            if !hi_nan && hi.is_finite() && format.decode_bits_to_f64(hi_bits) < hi && hi_k < max_k
+            {
+                hi_k += 1;
+            }
+            (lo_k <= hi_k).then_some((lo_k, hi_k))
+        };
         Self {
             format,
-            key_bounds: (lo_k <= hi_k).then_some((lo_k, hi_k)),
-            may_nan: allow_nan,
+            key_bounds,
+            may_nan: out_may_nan,
         }
     }
 

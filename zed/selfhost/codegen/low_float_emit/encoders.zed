@@ -197,8 +197,8 @@ local emit_narrow_encoders_and_pack(lang: GpuShaderLang) -> Utf8String {
     ++ f2u
     ++ "(x); "
     ++ u
-    ++ " a = raw & 0x7FFFFFFFu; if (a > 0x7F800000u || (raw >> 31u) != 0u) return 0xFFu; "
-    ++ "if (a == 0u) return sat ? 0u : 0xFFu; if (a == 0x7F800000u) return sat ? 0xFEu : 0xFFu; "
+    ++ " a = raw & 0x7FFFFFFFu; if (a == 0u) return sat ? 0u : 0xFFu; "
+    ++ "if (a > 0x7F800000u || (raw >> 31u) != 0u) return 0xFFu; if (a == 0x7F800000u) return sat ? 0xFEu : 0xFFu; "
     ++ u
     ++ " e = a >> 23u; "
     ++ u
