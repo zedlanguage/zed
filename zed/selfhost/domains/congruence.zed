@@ -333,12 +333,108 @@ cong_shr(c: Congruence, k: int) -> Congruence {
 ///
 /// ## Returns
 /// Sound masked [Congruence].
-cong_bit_and_pow2_mask(c: Congruence, k: int) -> Congruence {
-  if k <= 0 { cong_singleton(0) } else {
-    d = shl(1, k);
-    if cong_is_singleton(c) {
-      cong_singleton(rem_positive(c.residue, d) else #nonPositiveModulus -> 0)
-    } else { cong_new(int_gcd(c.modulus, d), c.residue) }
+cong_bit_and_pow2_mask(c: Congruence, k: int) -> Congruence = if k <= 0 then cong_singleton(
+  0,
+) else cong_rem_positive(c, shl(1, k));
+
+/// Sound forward positive Euclidean remainder $c \bmod d$ ($d > 0$).
+///
+/// ## Params
+/// - [c]: Dividend congruence.
+/// - [d]: Divisor integer ($d \le 0$ yields $\mathbb{Z}$).
+///
+/// ## Returns
+/// Sound remainder [Congruence].
+cong_rem_positive(c: Congruence, d: int) -> Congruence {
+  if d <= 0 { cong_top() } else if cong_is_singleton(c) {
+    cong_singleton(rem_positive(c.residue, d) else #nonPositiveModulus -> 0)
+  } else { cong_new(int_gcd(c.modulus, d), c.residue) }
+}
+
+/// Sound forward Euclidean floor division `floor(c / d)` ($d > 0$).
+///
+/// Exact when [c] is a singleton or $d \mid c. ext{modulus}$; conservatively $\mathbb{Z}$ otherwise.
+///
+/// ## Params
+/// - [c]: Dividend congruence.
+/// - [d]: Divisor integer ($d \le 0$ yields $\mathbb{Z}$).
+///
+/// ## Returns
+/// Sound quotient [Congruence].
+cong_div_floor(c: Congruence, d: int) -> Congruence {
+  if d <= 0 { cong_top() } else {
+    q = c.residue div d;
+    if cong_is_singleton(c) { cong_singleton(q) } else {
+      rem = rem_positive(c.modulus, d) else #nonPositiveModulus -> 1;
+      if rem == 0 then cong_new(c.modulus div d, q) else cong_top()
+    }
+  }
+}
+
+/// Sound forward absolute value $|c|$ preserving $r \pmod{\gcd(m, 2r)}$.
+///
+/// ## Params
+/// - [c]: Operand congruence.
+///
+/// ## Returns
+/// Sound absolute-value [Congruence].
+cong_abs(c: Congruence) -> Congruence = if cong_is_singleton(c) then cong_singleton(
+  abs(c.residue),
+) else cong_new(int_gcd(c.modulus, abs(c.residue * 2)), c.residue);
+
+/// Largest power-of-two factor dividing [m] (`0` for singleton `m == 0`).
+local cong_pow2_factor(m: int) -> int = if m == 0 { 0 } else {
+  loop {
+    initial v = abs(m);
+    initial .p = 1;
+    while v mod 2 == 0;
+    v' = shr(v, 1);
+    p' = shl(p, 1);
+  }.p
+};
+
+/// Sound forward bitwise AND $a \mathbin{\&} b$ modulo $\gcd(2^{v_2(m_1)}, 2^{v_2(m_2)})$.
+///
+/// ## Params
+/// - [a]: Left operand congruence.
+/// - [b]: Right operand congruence.
+///
+/// ## Returns
+/// Sound bitwise-AND [Congruence].
+cong_bitAnd(a: Congruence, b: Congruence) -> Congruence {
+  res = bitAnd(a.residue, b.residue);
+  if cong_is_singleton(a) && cong_is_singleton(b) { cong_singleton(res) } else {
+    cong_new(int_gcd(cong_pow2_factor(a.modulus), cong_pow2_factor(b.modulus)), res)
+  }
+}
+
+/// Sound forward bitwise OR $a \mathbin{|} b$ modulo $\gcd(2^{v_2(m_1)}, 2^{v_2(m_2)})$.
+///
+/// ## Params
+/// - [a]: Left operand congruence.
+/// - [b]: Right operand congruence.
+///
+/// ## Returns
+/// Sound bitwise-OR [Congruence].
+cong_bitOr(a: Congruence, b: Congruence) -> Congruence {
+  res = bitOr(a.residue, b.residue);
+  if cong_is_singleton(a) && cong_is_singleton(b) { cong_singleton(res) } else {
+    cong_new(int_gcd(cong_pow2_factor(a.modulus), cong_pow2_factor(b.modulus)), res)
+  }
+}
+
+/// Sound forward bitwise XOR $a \oplus b$ modulo $\gcd(2^{v_2(m_1)}, 2^{v_2(m_2)})$.
+///
+/// ## Params
+/// - [a]: Left operand congruence.
+/// - [b]: Right operand congruence.
+///
+/// ## Returns
+/// Sound bitwise-XOR [Congruence].
+cong_bitXor(a: Congruence, b: Congruence) -> Congruence {
+  res = bitXor(a.residue, b.residue);
+  if cong_is_singleton(a) && cong_is_singleton(b) { cong_singleton(res) } else {
+    cong_new(int_gcd(cong_pow2_factor(a.modulus), cong_pow2_factor(b.modulus)), res)
   }
 }
 

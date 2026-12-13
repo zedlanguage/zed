@@ -280,13 +280,112 @@ impl Congruence {
         if k == 0 {
             return Self::singleton(Int::zero());
         }
-        let d = Int::pow2(k);
-        if self.is_singleton() {
-            return Self::singleton(self.residue.rem_positive(&d).unwrap_or_default());
-        }
-        let g = gcd(&self.modulus, &d);
-        Self::new(g, self.residue.clone())
+        self.rem_positive(&Int::pow2(k))
     }
+
+    /// Sound forward positive Euclidean remainder `self mod d` (`d > 0`).
+    ///
+    /// Preserves `r (mod gcd(m, d))` (and exact `{r mod d}` for singletons).
+    /// Returns `ℤ` conservatively when `d <= 0`.
+    #[must_use]
+    pub fn rem_positive(&self, d: &Int) -> Self {
+        if !d.is_positive() {
+            return Self::top();
+        }
+        if self.is_singleton() {
+            return Self::singleton(self.residue.rem_positive(d).unwrap_or_default());
+        }
+        Self::new(gcd(&self.modulus, d), self.residue.clone())
+    }
+
+    /// Sound forward Euclidean floor division `floor(self / d)` (`d > 0`).
+    ///
+    /// Exact when `self` is a singleton or `d | self.modulus`
+    /// (`x ≡ r (mod q*d) => floor(x/d) ≡ floor(r/d) (mod q)`),
+    /// and conservatively `ℤ` otherwise (including `d <= 0`).
+    #[must_use]
+    pub fn div_floor(&self, d: &Int) -> Self {
+        if !d.is_positive() {
+            return Self::top();
+        }
+        let q = self.residue.div_floor(d).unwrap_or_default();
+        if self.is_singleton() {
+            return Self::singleton(q);
+        }
+        if self.modulus.rem_positive(d).is_ok_and(|r| r.is_zero()) {
+            Self::new(self.modulus.div_floor(d).unwrap_or_default(), q)
+        } else {
+            Self::top()
+        }
+    }
+
+    /// Sound forward absolute value `|self|`.
+    ///
+    /// Exact for singletons; otherwise preserves `r (mod gcd(m, 2 * r))`, which
+    /// keeps full precision when `r == 0` (`|k*m| ≡ 0 (mod m)`) and half-period
+    /// precision when `2*r == m` (e.g. odd numbers `1 (mod 2)` stay `1 (mod 2)`).
+    #[must_use]
+    pub fn abs(&self) -> Self {
+        if self.is_singleton() {
+            return Self::singleton(self.residue.abs());
+        }
+        let two_r = self.residue.mul(&Int::from(2i64)).abs();
+        Self::new(gcd(&self.modulus, &two_r), self.residue.clone())
+    }
+
+    /// Sound forward two's-complement bitwise AND `self & other`.
+    ///
+    /// Preserves the low-bit residue modulo `gcd(pow2_factor(m1), pow2_factor(m2))`
+    /// (and exact singleton result when both operands are singletons).
+    #[must_use]
+    pub fn bit_and(&self, other: &Self) -> Self {
+        self.bit_binop(other, |a, b| {
+            Int::from_bigint(a.to_bigint() & b.to_bigint())
+        })
+    }
+
+    /// Sound forward two's-complement bitwise OR `self | other`.
+    ///
+    /// Preserves the low-bit residue modulo `gcd(pow2_factor(m1), pow2_factor(m2))`
+    /// (and exact singleton result when both operands are singletons).
+    #[must_use]
+    pub fn bit_or(&self, other: &Self) -> Self {
+        self.bit_binop(other, |a, b| {
+            Int::from_bigint(a.to_bigint() | b.to_bigint())
+        })
+    }
+
+    /// Sound forward two's-complement bitwise XOR `self ^ other`.
+    ///
+    /// Preserves the low-bit residue modulo `gcd(pow2_factor(m1), pow2_factor(m2))`
+    /// (and exact singleton result when both operands are singletons).
+    #[must_use]
+    pub fn bit_xor(&self, other: &Self) -> Self {
+        self.bit_binop(other, |a, b| {
+            Int::from_bigint(a.to_bigint() ^ b.to_bigint())
+        })
+    }
+
+    fn bit_binop(&self, other: &Self, op: impl FnOnce(&Int, &Int) -> Int) -> Self {
+        let res = op(&self.residue, &other.residue);
+        if self.is_singleton() && other.is_singleton() {
+            return Self::singleton(res);
+        }
+        let g = gcd(&pow2_factor(&self.modulus), &pow2_factor(&other.modulus));
+        Self::new(g, res)
+    }
+}
+
+/// Largest power-of-two factor dividing `m` (`0` for singleton modulus `0`,
+/// `2^{v_2(|m|)}` for `m != 0`, saturated to `1` if `v_2 > u16::MAX`).
+fn pow2_factor(m: &Int) -> Int {
+    if m.is_zero() {
+        return Int::zero();
+    }
+    m.to_bigint()
+        .trailing_zeros()
+        .and_then(|tz| u16::try_from(tz).ok())
+        .map_or_else(Int::one, Int::pow2)
 }
 
 impl fmt::Display for Congruence {

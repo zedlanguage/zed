@@ -133,6 +133,7 @@ mod ssa_persist_store;
 mod ssa_ports;
 pub mod ssa_prim;
 mod ssa_prim_boxed;
+mod ssa_prim_domain;
 mod ssa_prim_euclid;
 mod ssa_prim_small_int;
 pub mod ssa_reactive;

@@ -1,0 +1,215 @@
+//! `DomainSummary`-guided unboxed `i64` SSA lowering (`Z3OptPass2`).
+//!
+//! Mirrors: `crates/zed-codegen/src/ssa_prim_domain.rs` in pure `SyntaxMode::DotAssign` Zed. Every strength
+//! reduction is backed by a machine-checked Lean 4 theorem in `verify/lean/ZedVerify.lean`
+//! (`ZedVerify.Z3OptPass2`).
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{IrFunc, convert_repr_ir, ir_emit1, ir_iconst};
+
+import domains.congruence.{Congruence, cong_is_singleton};
+
+import zir.ir_ops.{PrimOp};
+
+/// Inclusive signed `i64` interval bounds (present when statically proved finite).
+type OptI64Bound = #none | #some(int);
+
+/// Returns `true` when [cg] proves $x \equiv 0 \pmod d$ for positive $d > 0$.
+///
+/// ## Params
+/// - [cg]: Operand congruence class.
+/// - [d]: Divisor integer.
+///
+/// ## Returns
+/// `true` iff `d > 0`, `d | cg.residue`, and either `cg` is a singleton or `d | cg.modulus`.
+congruence_divisible_by(cg: Congruence, d: int) -> bool {
+  if d <= 0 { false } else {
+    rem_r = cg.residue mod d == 0;
+    if !rem_r { false } else { cong_is_singleton(cg) || cg.modulus mod d == 0 }
+  }
+}
+
+/// Returns `true` when $a \cdot 2^k$ fits in signed `i64` for all $a \in [a_{\text{lo}}, a_{\text{hi}}]$ and
+/// $0 \le k \le k_{\text{hi}} \le 63$.
+///
+/// ## Params
+/// - [a_lo]: Inclusive lower bound of `a`.
+/// - [a_hi]: Inclusive upper bound of `a`.
+/// - [k_hi]: Inclusive upper bound of shift amount `k`.
+///
+/// ## Returns
+/// `true` iff both shifted endpoints fit in `[-2^63, 2^63 - 1]`.
+shl_fits_i64(a_lo: int, a_hi: int, k_hi: int) -> bool {
+  if k_hi < 0 || k_hi > 63 { false } else {
+    scale = shl(1, k_hi);
+    lo = a_lo * scale;
+    hi = a_hi * scale;
+    i64_min = -9223372036854775808;
+    i64_max = 9223372036854775807;
+    lo >= i64_min && lo <= i64_max && hi >= i64_min && hi <= i64_max
+  }
+}
+
+/// Lowers `PrimOp::Abs` on unboxed `i64` using proved sign bounds (`peep_abs_nonneg`/`peep_abs_nonpos`).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [a_reg]: Input `i64` register.
+/// - [lo]: Optional proved lower bound of `a`.
+/// - [hi]: Optional proved upper bound of `a`.
+/// - [elide_overflow]: Whether `a != i64::MIN` is proved.
+/// - [out_repr]: Target representation.
+///
+/// ## Returns
+/// `#some((updated_func, ssa_val))` on fast path, else `#none`.
+try_emit_domain_abs_ir(
+  f: IrFunc,
+  a_reg: int,
+  lo: OptI64Bound,
+  hi: OptI64Bound,
+  elide_overflow: bool,
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) {
+  nonneg = match lo { #some(l) -> l >= 0, #none -> false };
+  nonpos = match hi { #some(h) -> h <= 0, #none -> false };
+  above_min = match lo { #some(l) -> l > -9223372036854775808, #none -> false };
+  if nonneg { #some(convert_repr_ir(f, #i64Reg(a_reg), out_repr)) } else if nonpos
+    && (elide_overflow || above_min) {
+    (f1, r) = ir_emit1(f, "ineg", #i64, [a_reg], 0, "");
+    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+  } else if elide_overflow {
+    (f1, r) = ir_emit1(f, "iabs", #i64, [a_reg], 0, "");
+    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+  } else { #none }
+}
+
+/// Lowers `PrimOp::Shl` / `PrimOp::Shr` on unboxed `i64` when $b \in [0, 63]$ is proved
+/// (`peep_shr_bounded_exact` / `peep_shl_bounded_exact`).
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [op]: Shift primitive (`#shl` or `#shr`).
+/// - [a_reg]: Left `i64` register.
+/// - [b_reg]: Right `i64` shift-count register.
+/// - [a_lo]: Optional proved lower bound of `a`.
+/// - [a_hi]: Optional proved upper bound of `a`.
+/// - [b_lo]: Optional proved lower bound of `b`.
+/// - [b_hi]: Optional proved upper bound of `b`.
+/// - [elide_overflow]: Whether `shl` non-overflow is proved.
+/// - [out_repr]: Target representation.
+///
+/// ## Returns
+/// `#some((updated_func, ssa_val))` on fast path, else `#none`.
+try_emit_domain_shift_ir(
+  f: IrFunc,
+  op: PrimOp,
+  a_reg: int,
+  b_reg: int,
+  a_lo: OptI64Bound,
+  a_hi: OptI64Bound,
+  b_lo: OptI64Bound,
+  b_hi: OptI64Bound,
+  elide_overflow: bool,
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) {
+  match b_lo {
+    #none -> #none,
+    #some(bl) -> match b_hi {
+      #none -> #none,
+      #some(bh) -> if bl < 0 || bl > 63 || bh < 0 || bh > 63 { #none } else {
+        match op {
+          #shr -> {
+            (f1, r) = ir_emit1(f, "sshr", #i64, [a_reg, b_reg], 0, "");
+            #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+          },
+          #shl -> {
+            fits = match a_lo {
+              #some(al) -> match a_hi { #some(ah) -> shl_fits_i64(al, ah, bh), #none -> false },
+              #none -> false,
+            };
+            if elide_overflow || fits {
+              (f1, r) = ir_emit1(f, "ishl", #i64, [a_reg, b_reg], 0, "");
+              #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+            } else { #none }
+          },
+          _ -> #none,
+        }
+      },
+    },
+  }
+}
+
+/// Lowers `PrimOp::Div` / `PrimOp::Mod` on unboxed `i64` using `DomainSummary` bounds and congruence.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [op]: `#div` or `#mod`.
+/// - [a_reg]: Dividend `i64` register.
+/// - [b_reg]: Divisor `i64` register.
+/// - [a_lo]: Optional proved lower bound of `a`.
+/// - [a_hi]: Optional proved upper bound of `a`.
+/// - [b_lo]: Optional proved lower bound of `b`.
+/// - [const_d]: Optional positive constant divisor.
+/// - [a_cg]: Optional dividend congruence.
+/// - [out_repr]: Target representation.
+///
+/// ## Returns
+/// `#some((updated_func, ssa_val))` on domain fast path, else `#none`.
+try_emit_domain_div_mod_ir(
+  f: IrFunc,
+  op: PrimOp,
+  a_reg: int,
+  b_reg: int,
+  a_lo: OptI64Bound,
+  a_hi: OptI64Bound,
+  b_lo: OptI64Bound,
+  const_d: OptI64Bound,
+  a_cg: #none | #some(Congruence),
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) {
+  a_nonneg = match a_lo { #some(al) -> al >= 0, #none -> false };
+  b_pos = match b_lo { #some(bl) -> bl > 0, #none -> false };
+  bounded = a_nonneg
+    && match a_hi { #some(ah) -> match b_lo { #some(bl) -> ah < bl, #none -> false }, #none -> false };
+  if bounded {
+    match op {
+      #div -> {
+        (f1, z) = ir_iconst(f, #i64, 0);
+        #some(convert_repr_ir(f1, #i64Reg(z), out_repr))
+      },
+      #mod -> #some(convert_repr_ir(f, #i64Reg(a_reg), out_repr)),
+      _ -> #none,
+    }
+  } else if a_nonneg && b_pos {
+    match op {
+      #div -> {
+        (f1, q) = ir_emit1(f, "sdiv", #i64, [a_reg, b_reg], 0, "");
+        #some(convert_repr_ir(f1, #i64Reg(q), out_repr))
+      },
+      #mod -> {
+        (f1, r) = ir_emit1(f, "srem", #i64, [a_reg, b_reg], 0, "");
+        #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+      },
+      _ -> #none,
+    }
+  } else {
+    exact_div = match const_d {
+      #some(d) -> match a_cg { #some(cg) -> congruence_divisible_by(cg, d), #none -> false },
+      #none -> false,
+    };
+    if exact_div {
+      match op {
+        #div -> {
+          (f1, q) = ir_emit1(f, "sdiv", #i64, [a_reg, b_reg], 0, "");
+          #some(convert_repr_ir(f1, #i64Reg(q), out_repr))
+        },
+        #mod -> {
+          (f1, z) = ir_iconst(f, #i64, 0);
+          #some(convert_repr_ir(f1, #i64Reg(z), out_repr))
+        },
+        _ -> #none,
+      }
+    } else { #none }
+  }
+}

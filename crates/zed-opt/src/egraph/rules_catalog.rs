@@ -15,12 +15,13 @@ use super::rules::{EGraphRewriteRule, ProofLawFlag, RuleGuard};
 /// bitwise, `ctselect`, factoring, and opt-in `ApproxOrReals` float rules.
 #[must_use]
 pub fn standard_algebraic_rules() -> Vec<EGraphRewriteRule> {
-    let mut rules = Vec::with_capacity(19);
+    let mut rules = Vec::with_capacity(30);
     push_int_ring_rules(&mut rules);
     push_int_factor_rules(&mut rules);
     push_bitwise_rules(&mut rules);
     push_select_rules(&mut rules);
     push_float_approx_rules(&mut rules);
+    push_pass2_rules(&mut rules);
     rules
 }
 
@@ -380,4 +381,98 @@ fn make_double_unary_rule(
     let rroot = if keep_one { rb.unary(op, rx) } else { rx };
     let rhs = rb.finish_valid(rroot);
     EGraphRewriteRule::from_valid(id, name, lhs, rhs, RewriteSafety::SecretSafe, guard, flag)
+}
+
+fn push_pass2_rules(out: &mut Vec<EGraphRewriteRule>) {
+    let (fi, fb, nf) = (
+        Some(ProofLawFlag::ExactInteger),
+        Some(ProofLawFlag::ExactBooleanBitwise),
+        RuleGuard::NonFloatClass,
+    );
+    out.push(make_double_unary_rule(
+        21,
+        "bitnot_bitnot",
+        EUnaryOp::BitNot,
+        false,
+        nf,
+        fb,
+    ));
+    for (id, name, op, flag) in [
+        (20, "sub_zero", EBinOp::Sub, fi),
+        (27, "shl_zero", EBinOp::Shl, fb),
+        (28, "shr_zero", EBinOp::Shr, fb),
+    ] {
+        out.push(make_bin_const_to_var(id, name, op, Int::zero(), nf, flag));
+    }
+    for (id, name, op, val) in [
+        (22, "bitand_zero", EAcOp::BitAnd, 0i64),
+        (25, "bitor_neg_one", EAcOp::BitOr, -1i64),
+    ] {
+        out.push(make_ac_const_to_const(
+            id,
+            name,
+            op,
+            Int::from(val),
+            RewriteSafety::PublicOnly,
+            nf,
+            fb,
+        ));
+    }
+    for (id, name, op, val) in [
+        (23, "bitand_neg_one", EAcOp::BitAnd, -1i64),
+        (24, "bitor_zero", EAcOp::BitOr, 0i64),
+        (26, "bitxor_zero", EAcOp::BitXor, 0i64),
+    ] {
+        out.push(make_ac_const_to_var(
+            id,
+            name,
+            op,
+            Int::from(val),
+            RewriteSafety::SecretSafe,
+            nf,
+            fb,
+        ));
+    }
+    for (id, name, op) in [(29, "min_self", EAcOp::Min), (30, "max_self", EAcOp::Max)] {
+        let mut lb = EPatBuilder::new();
+        let x = lb.var(0);
+        let root = lb.ac_multi(op, vec![x, x]);
+        let mut rb = EPatBuilder::new();
+        let rx = rb.var(0);
+        out.push(EGraphRewriteRule::from_valid(
+            id,
+            name,
+            lb.finish_valid(root),
+            rb.finish_valid(rx),
+            RewriteSafety::SecretSafe,
+            nf,
+            fi,
+        ));
+    }
+    out.sort_by_key(|r| r.id);
+}
+
+fn make_bin_const_to_var(
+    id: u32,
+    name: &str,
+    op: EBinOp,
+    val: Int,
+    guard: RuleGuard,
+    flag: Option<ProofLawFlag>,
+) -> EGraphRewriteRule {
+    let mut lb = EPatBuilder::new();
+    let x = lb.var(0);
+    let k = lb.const_int(val);
+    let root = lb.binary(op, x, k);
+    let mut rb = EPatBuilder::new();
+    let rx = rb.var(0);
+    EGraphRewriteRule::from_valid(
+        id,
+        name,
+        lb.finish_valid(root),
+        rb.finish_valid(rx),
+        RewriteSafety::SecretSafe,
+        guard,
+        flag,
+    )
 }

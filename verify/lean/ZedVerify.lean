@@ -5802,4 +5802,403 @@ theorem wasm_ct_masked_select_all_ones (a b : BitVec 64) :
 
 end IsaSuperopt
 
+/-!
+## Offline Z3 Superoptimization & Rewrite-Rule Mining Pass 2
+
+Machine-checked soundness proofs for congruence transfers, DomainSummary-guided
+SSA lowering strength reductions, and e-graph algebraic/bitwise rules.
+Zero `sorry`, `axiom`, or `admit`.
+-/
+namespace Z3OptPass2
+
+/-- Congruence remainder soundness: `x ≡ r (mod m)`, `g ∣ m`, `g ∣ d`, `d > 0`
+    implies `(x % d) ≡ r (mod g)`. -/
+theorem cong_rem_positive_sound (x r m d g : Int)
+    (_hd : 0 < d) (_hg : 0 < g)
+    (hgm : g ∣ m) (hgd : g ∣ d) (hxr : m ∣ (x - r)) :
+    g ∣ (x % d - r) := by
+  rcases hgm with ⟨k1, rfl⟩
+  rcases hgd with ⟨k2, rfl⟩
+  rcases hxr with ⟨k3, hk3⟩
+  have hdiv : (g * k2) * (x / (g * k2)) + x % (g * k2) = x :=
+    Int.mul_ediv_add_emod x (g * k2)
+  refine ⟨k1 * k3 - k2 * (x / (g * k2)), ?_⟩
+  have h1 : x - r = g * (k1 * k3) := by
+    rw [hk3]; exact Int.mul_assoc g k1 k3
+  have h2 : x % (g * k2) - r = (x - r) - g * (k2 * (x / (g * k2))) := by
+    have hmul : (g * k2) * (x / (g * k2)) = g * (k2 * (x / (g * k2))) :=
+      Int.mul_assoc g k2 (x / (g * k2))
+    omega
+  rw [h2, h1, ← Int.mul_sub]
+
+/-- Congruence floor division soundness: `x ≡ r (mod qm * d)` with `d > 0`
+    implies `floor(x / d) ≡ floor(r / d) (mod qm)`. -/
+theorem cong_div_floor_sound (x r d qm : Int)
+    (hd : 0 < d) (hxr : (qm * d) ∣ (x - r)) :
+    qm ∣ (x / d - r / d) := by
+  rcases hxr with ⟨k, hk⟩
+  have hx : x = r + (qm * k) * d := by
+    have h1 : (qm * d) * k = (qm * k) * d := by
+      rw [Int.mul_assoc, Int.mul_comm d k, ← Int.mul_assoc]
+    omega
+  have hdiv : (r + (qm * k) * d) / d = r / d + qm * k :=
+    Int.add_mul_ediv_right r (qm * k) (Int.ne_of_gt hd)
+  rw [hx, hdiv]
+  refine ⟨k, ?_⟩
+  omega
+
+/-- Congruence absolute value soundness: `x ≡ r (mod m)`, `g ∣ m`, `g ∣ (2 * r)`
+    implies `|x| ≡ r (mod g)`. -/
+theorem cong_abs_sound (x r m g : Int)
+    (hgm : g ∣ m) (hg2r : g ∣ (2 * r)) (hxr : m ∣ (x - r)) :
+    g ∣ ((if 0 ≤ x then x else -x) - r) := by
+  rcases hgm with ⟨k1, rfl⟩
+  rcases hg2r with ⟨k2, hk2⟩
+  rcases hxr with ⟨k3, hk3⟩
+  have h1 : x - r = g * (k1 * k3) := by
+    rw [hk3]; exact Int.mul_assoc g k1 k3
+  split
+  · exact ⟨k1 * k3, h1⟩
+  · refine ⟨-(k1 * k3) - k2, ?_⟩
+    have hneg : -x - r = -(x - r) - 2 * r := by omega
+    rw [hneg, h1, hk2]
+    have hdist : -(g * (k1 * k3)) - g * k2 = g * (-(k1 * k3) - k2) := by
+      rw [Int.mul_sub, Int.mul_neg]
+    exact hdist
+
+/-- Congruence bitwise AND soundness modulo `2^p` (`0 ≤ p ≤ 63`). -/
+theorem cong_bit_and_pow2_sound (x y r1 r2 : BitVec 64) (p : Nat)
+    (hx : x &&& ((1#64 <<< p) - 1#64) = r1 &&& ((1#64 <<< p) - 1#64))
+    (hy : y &&& ((1#64 <<< p) - 1#64) = r2 &&& ((1#64 <<< p) - 1#64)) :
+    (x &&& y) &&& ((1#64 <<< p) - 1#64) = (r1 &&& r2) &&& ((1#64 <<< p) - 1#64) := by
+  ext i
+  have hxi := congrArg (fun v => v[i]) hx
+  have hyi := congrArg (fun v => v[i]) hy
+  simp only [BitVec.getElem_and] at hxi hyi ⊢
+  cases hm : ((1#64 <<< p) - 1#64)[i]
+  · simp
+  · simp [hm] at hxi hyi ⊢
+    rw [hxi, hyi]
+
+/-- Congruence bitwise OR soundness modulo `2^p` (`0 ≤ p ≤ 63`). -/
+theorem cong_bit_or_pow2_sound (x y r1 r2 : BitVec 64) (p : Nat)
+    (hx : x &&& ((1#64 <<< p) - 1#64) = r1 &&& ((1#64 <<< p) - 1#64))
+    (hy : y &&& ((1#64 <<< p) - 1#64) = r2 &&& ((1#64 <<< p) - 1#64)) :
+    (x ||| y) &&& ((1#64 <<< p) - 1#64) = (r1 ||| r2) &&& ((1#64 <<< p) - 1#64) := by
+  ext i
+  have hxi := congrArg (fun v => v[i]) hx
+  have hyi := congrArg (fun v => v[i]) hy
+  simp only [BitVec.getElem_and, BitVec.getElem_or] at hxi hyi ⊢
+  cases hm : ((1#64 <<< p) - 1#64)[i]
+  · simp
+  · simp [hm] at hxi hyi ⊢
+    rw [hxi, hyi]
+
+/-- Congruence bitwise XOR soundness modulo `2^p` (`0 ≤ p ≤ 63`). -/
+theorem cong_bit_xor_pow2_sound (x y r1 r2 : BitVec 64) (p : Nat)
+    (hx : x &&& ((1#64 <<< p) - 1#64) = r1 &&& ((1#64 <<< p) - 1#64))
+    (hy : y &&& ((1#64 <<< p) - 1#64) = r2 &&& ((1#64 <<< p) - 1#64)) :
+    (x ^^^ y) &&& ((1#64 <<< p) - 1#64) = (r1 ^^^ r2) &&& ((1#64 <<< p) - 1#64) := by
+  ext i
+  have hxi := congrArg (fun v => v[i]) hx
+  have hyi := congrArg (fun v => v[i]) hy
+  simp only [BitVec.getElem_and, BitVec.getElem_xor] at hxi hyi ⊢
+  cases hm : ((1#64 <<< p) - 1#64)[i]
+  · simp
+  · simp [hm] at hxi hyi ⊢
+    rw [hxi, hyi]
+
+/-- Bounded Euclidean division identity: `0 ≤ x < d` implies `x / d = 0`. -/
+theorem peep_div_bounded_zero (x d : Int) (hx0 : 0 ≤ x) (hxd : x < d) :
+    x / d = 0 :=
+  Int.ediv_eq_zero_of_lt hx0 hxd
+
+/-- Bounded Euclidean remainder identity: `0 ≤ x < d` implies `x % d = x`. -/
+theorem peep_mod_bounded_id (x d : Int) (hx0 : 0 ≤ x) (hxd : x < d) :
+    x % d = x :=
+  Int.emod_eq_of_lt hx0 hxd
+
+/-- Non-negative Euclidean division equals truncating `sdiv`: `0 ≤ x` and `0 < d`. -/
+theorem peep_sdiv_nonneg_euclid (x d : BitVec 64)
+    (hx0 : 0 ≤ x.toInt) (hd0 : 0 < d.toInt) :
+    x.toInt / d.toInt = (x.sdiv d).toInt := by
+  have hd_ne : d ≠ -1#64 := by
+    intro hd
+    subst hd
+    simp at hd0
+  rw [BitVec.toInt_sdiv_of_ne_or_ne x d (Or.inr hd_ne)]
+  exact (Int.tdiv_eq_ediv_of_nonneg hx0).symm
+
+/-- Non-negative Euclidean remainder equals truncating `srem`: `0 ≤ x` and `0 < d`. -/
+theorem peep_srem_nonneg_euclid (x d : BitVec 64)
+    (hx0 : 0 ≤ x.toInt) (_hd0 : 0 < d.toInt) :
+    x.toInt % d.toInt = (x.srem d).toInt := by
+  rw [BitVec.toInt_srem]
+  have he := Int.mul_ediv_add_emod x.toInt d.toInt
+  have ht := Int.mul_tdiv_add_tmod x.toInt d.toInt
+  have hq : x.toInt / d.toInt = x.toInt.tdiv d.toInt :=
+    (Int.tdiv_eq_ediv_of_nonneg hx0).symm
+  rw [hq] at he
+  omega
+
+/-- Congruence-proved exact division: `d > 0` and `x % d = 0` implies
+    Euclidean `x / d = sdiv(x, d)` even when `x < 0`. -/
+theorem peep_sdiv_exact_congruence (x d : BitVec 64)
+    (hd0 : 0 < d.toInt) (hmod : x.toInt % d.toInt = 0) :
+    x.toInt / d.toInt = (x.sdiv d).toInt := by
+  have hd_ne : d ≠ -1#64 := by
+    intro hd
+    subst hd
+    simp at hd0
+  rw [BitVec.toInt_sdiv_of_ne_or_ne x d (Or.inr hd_ne)]
+  have hdvd : d.toInt ∣ x.toInt := Int.dvd_of_emod_eq_zero hmod
+  rcases hdvd with ⟨q, hq⟩
+  rw [hq, Int.mul_ediv_cancel_left q (Int.ne_of_gt hd0),
+      Int.mul_tdiv_cancel_left q (Int.ne_of_gt hd0)]
+
+/-- Bounded arithmetic right shift equals exact Euclidean `x / 2^k` for all `x : BitVec 64`
+    and `k ≤ 63`. -/
+theorem peep_shr_bounded_exact (x : BitVec 64) (k : Nat) (_hk : k ≤ 63) :
+    (x.sshiftRight k).toInt = x.toInt / ((2 ^ k : Nat) : Int) := by
+  rw [BitVec.toInt_sshiftRight]
+  exact Int.shiftRight_eq_div_pow x.toInt k
+
+/-- Bounded left shift with proved non-overflow equals exact `x * 2^k`. -/
+theorem peep_shl_bounded_exact (x : BitVec 64) (k : Nat)
+    (hlo : -9223372036854775808 ≤ x.toInt * ((2 ^ k : Nat) : Int))
+    (hhi : x.toInt * ((2 ^ k : Nat) : Int) < 9223372036854775808) :
+    (x <<< k).toInt = x.toInt * ((2 ^ k : Nat) : Int) := by
+  rw [BitVec.toInt_shiftLeft]
+  have hsh : ((x.toNat <<< k : Nat) : Int) = (x.toNat : Int) * ((2 ^ k : Nat) : Int) := by
+    rw [Nat.shiftLeft_eq]
+    push_cast
+    rfl
+  rw [hsh]
+  have hnat : (x.toNat : Int) = x.toInt ∨ (x.toNat : Int) = x.toInt + (2 ^ 64 : Nat) := by
+    rw [BitVec.toInt_eq_toNat_cond]
+    split <;> omega
+  rcases hnat with h | h
+  · rw [h]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+  · rw [h, Int.add_mul]
+    have hmul : ((2 ^ 64 : Nat) : Int) * ((2 ^ k : Nat) : Int) =
+        ((2 ^ k : Nat) : Int) * ((2 ^ 64 : Nat) : Int) := Int.mul_comm _ _
+    rw [hmul, Int.bmod_def, Int.add_mul_emod_self_right, ← Int.bmod_def]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+
+/-- Non-negative `abs` identity: `0 ≤ x` implies `|x| = x`. -/
+theorem peep_abs_nonneg (x : Int) (hx : 0 ≤ x) :
+    (if 0 ≤ x then x else -x) = x := by
+  simp [hx]
+
+/-- Non-positive `abs` identity: `x ≤ 0` implies `|x| = -x`. -/
+theorem peep_abs_nonpos (x : Int) (hx : x ≤ 0) :
+    (if 0 ≤ x then x else -x) = -x := by
+  split <;> omega
+
+/-- E-graph double bitwise complement identity: `~~~(~~~x) = x`. -/
+theorem egraph_bitnot_bitnot (x : BitVec 64) : ~~~(~~~x) = x := by
+  simp
+
+/-- E-graph bitwise AND with `0` identity: `x &&& 0 = 0`. -/
+theorem egraph_bitand_zero (x : BitVec 64) : x &&& 0#64 = 0#64 := by
+  simp
+
+/-- E-graph bitwise AND with `-1` identity: `x &&& (-1) = x`. -/
+theorem egraph_bitand_neg_one (x : BitVec 64) : x &&& (-1#64) = x := by
+  have h : (-1#64 : BitVec 64) = BitVec.allOnes 64 := by decide
+  rw [h, BitVec.and_allOnes]
+
+/-- E-graph bitwise OR with `0` identity: `x ||| 0 = x`. -/
+theorem egraph_bitor_zero (x : BitVec 64) : x ||| 0#64 = x := by
+  simp
+
+/-- E-graph bitwise OR with `-1` identity: `x ||| (-1) = -1`. -/
+theorem egraph_bitor_neg_one (x : BitVec 64) : x ||| (-1#64) = -1#64 := by
+  have h : (-1#64 : BitVec 64) = BitVec.allOnes 64 := by decide
+  rw [h, BitVec.or_allOnes]
+
+/-- E-graph bitwise XOR with `0` identity: `x ^^^ 0 = x`. -/
+theorem egraph_bitxor_zero (x : BitVec 64) : x ^^^ 0#64 = x := by
+  simp
+
+/-- E-graph left shift by `0` identity: `x <<< 0 = x`. -/
+theorem egraph_shl_zero (x : BitVec 64) : x <<< 0 = x := by
+  simp
+
+/-- E-graph arithmetic right shift by `0` identity: `x.sshiftRight 0 = x`. -/
+theorem egraph_shr_zero (x : BitVec 64) : x.sshiftRight 0 = x := by
+  simp
+
+/-- E-graph integer subtraction by `0` identity: `x - 0 = x`. -/
+theorem egraph_sub_zero (x : Int) : x - 0 = x := by
+  omega
+
+/-- E-graph `min(x, x) = x`. -/
+theorem egraph_min_self (x : Int) : min x x = x := by
+  simp
+
+/-- E-graph `max(x, x) = x`. -/
+theorem egraph_max_self (x : Int) : max x x = x := by
+  simp
+
+
+/--
+info: 'ZedVerify.Z3OptPass2.cong_rem_positive_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_rem_positive_sound
+
+/--
+info: 'ZedVerify.Z3OptPass2.cong_div_floor_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_div_floor_sound
+
+/--
+info: 'ZedVerify.Z3OptPass2.cong_abs_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_abs_sound
+
+/--
+info: 'ZedVerify.Z3OptPass2.cong_bit_and_pow2_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_bit_and_pow2_sound
+
+/--
+info: 'ZedVerify.Z3OptPass2.cong_bit_or_pow2_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_bit_or_pow2_sound
+
+/--
+info: 'ZedVerify.Z3OptPass2.cong_bit_xor_pow2_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_bit_xor_pow2_sound
+
+/--
+info: 'ZedVerify.Z3OptPass2.peep_div_bounded_zero' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms peep_div_bounded_zero
+
+/--
+info: 'ZedVerify.Z3OptPass2.peep_mod_bounded_id' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms peep_mod_bounded_id
+
+/--
+info: 'ZedVerify.Z3OptPass2.peep_sdiv_nonneg_euclid' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_sdiv_nonneg_euclid
+
+/--
+info: 'ZedVerify.Z3OptPass2.peep_srem_nonneg_euclid' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_srem_nonneg_euclid
+
+/--
+info: 'ZedVerify.Z3OptPass2.peep_sdiv_exact_congruence' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_sdiv_exact_congruence
+
+/--
+info: 'ZedVerify.Z3OptPass2.peep_shr_bounded_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_shr_bounded_exact
+
+/--
+info: 'ZedVerify.Z3OptPass2.peep_shl_bounded_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_shl_bounded_exact
+
+/--
+info: 'ZedVerify.Z3OptPass2.peep_abs_nonneg' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms peep_abs_nonneg
+
+/--
+info: 'ZedVerify.Z3OptPass2.peep_abs_nonpos' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_abs_nonpos
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_bitnot_bitnot' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitnot_bitnot
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_bitand_zero' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitand_zero
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_bitand_neg_one' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitand_neg_one
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_bitor_zero' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitor_zero
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_bitor_neg_one' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitor_neg_one
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_bitxor_zero' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitxor_zero
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_shl_zero' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms egraph_shl_zero
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_shr_zero' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_shr_zero
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_sub_zero' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_sub_zero
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_min_self' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms egraph_min_self
+
+/--
+info: 'ZedVerify.Z3OptPass2.egraph_max_self' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms egraph_max_self
+
+end Z3OptPass2
+
 end ZedVerify

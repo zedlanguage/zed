@@ -228,12 +228,22 @@ pub(crate) fn emit_guarded_euclid_mod<M: Module>(
 pub(crate) fn emit_i64_div_or_mod<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
+    inputs: &[ValueId],
     a: Value,
     b: Value,
     const_b: Option<i64>,
     a_nonneg: bool,
     opt: NodeOptInfo,
 ) -> Option<SsaVal> {
+    if let Some(res) = crate::ssa_prim_domain::try_emit_domain_div_mod(fl, op, inputs, a, b, true) {
+        return Some(res);
+    }
+    if const_b.is_none_or(|d| d <= 0 || (d & (d - 1)) != 0)
+        && let Some(res) =
+            crate::ssa_prim_domain::try_emit_domain_div_mod(fl, op, inputs, a, b, false)
+    {
+        return Some(res);
+    }
     match op {
         PrimOp::Div => {
             if let Some(d) = const_b {

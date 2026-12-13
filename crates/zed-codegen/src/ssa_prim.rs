@@ -26,6 +26,7 @@ use crate::ssa_fast_div::{
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
 use crate::ssa_par_fold::try_emit_par_fold;
+use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_restitute::has_dismantle_take;
 use crate::ssa_rt_compile::try_emit_r7_prim;
@@ -364,18 +365,10 @@ fn try_emit_unboxed_fast_path<M: Module>(
     match vals {
         [SsaVal::I64(a)] => match op {
             PrimOp::Neg if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().ineg(*a))),
-            PrimOp::Abs if opt.elide_overflow => {
-                if inputs.first().is_some_and(|&v| resolve_nonneg_i64(fl, v)) {
-                    Some(SsaVal::I64(*a))
-                } else {
-                    Some(SsaVal::I64(fl.builder.ins().iabs(*a)))
-                }
-            }
+            PrimOp::Abs => try_emit_domain_abs(fl, inputs, *a, opt.elide_overflow),
             PrimOp::BitNot => Some(SsaVal::I64(fl.builder.ins().bnot(*a))),
             _ => None,
         },
-        // Boundary-only NaN canonicalization (verify/lean/ZedVerify.lean):
-        // interior unboxed float ops stay raw; box_to_word / copysign(arg2) / ABI boundaries canonicalize.
         [SsaVal::F32(a)] => match op {
             PrimOp::Neg => Some(SsaVal::F32(fl.builder.ins().fneg(*a))),
             PrimOp::Abs => Some(SsaVal::F32(fl.builder.ins().fabs(*a))),
@@ -427,8 +420,9 @@ fn try_fast_i64_binop<M: Module>(
         PrimOp::Div | PrimOp::Mod => {
             let cb = inputs.get(1).and_then(|&v| resolve_const_i64(fl, v));
             let a_nonneg = inputs.first().is_some_and(|&v| resolve_nonneg_i64(fl, v));
-            emit_i64_div_or_mod(fl, op, a, b, cb, a_nonneg, opt)
+            emit_i64_div_or_mod(fl, op, inputs, a, b, cb, a_nonneg, opt)
         }
+        PrimOp::Shl | PrimOp::Shr => try_emit_domain_shift(fl, op, inputs, (a, b), opt),
         PrimOp::BitAnd => Some(SsaVal::I64(fl.builder.ins().band(a, b))),
         PrimOp::BitOr => Some(SsaVal::I64(fl.builder.ins().bor(a, b))),
         PrimOp::BitXor => Some(SsaVal::I64(fl.builder.ins().bxor(a, b))),
