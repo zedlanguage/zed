@@ -34,6 +34,8 @@ import driver.agent_targets_data.{
   seven_targets_table,
 };
 
+import driver.agent_targets_triples.{append_release_targets_plain, write_release_targets_json};
+
 import driver.s1_core.text.{
   bytes_slice_str,
   str_eq_ignore_ascii,
@@ -166,7 +168,9 @@ validate_target_with_toolchain(
             spec.required_mode,
           ),
         )
-      } else if bspec.id != spec.default_backend && !(spec.id == "cpu" && bspec.id == "mlir-llvm") {
+      } else if bspec.id != spec.default_backend
+        && !(spec.id == "cpu" && (bspec.id == "mlir-llvm" || bspec.id == "pure-zed"))
+        && !(spec.id == "c-library" && bspec.id == "pure-zed") {
         #err(
           target_blocker_new(
             spec.atom,
@@ -209,7 +213,7 @@ render_targets_report(tc: ToolchainReadiness, json: bool) -> Utf8String {
     );
     w1 = write_toolchain_json(w0, tc);
     w2 = write_backends_json(w1, backend_specs());
-    w3 = write_targets_json(w2, seven_targets());
+    w3 = write_release_targets_json(write_targets_json(w2, seven_targets()));
     json_finish(json_end_obj(w3))
   }
 }
@@ -359,5 +363,5 @@ local render_targets_plain(tc: ToolchainReadiness) -> Utf8String {
       ++ "\n";
     out' = out ++ line;
   }.out;
-  str_trim_end_nl(body)
+  str_trim_end_nl(append_release_targets_plain(body))
 }

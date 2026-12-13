@@ -48,6 +48,13 @@ import zedc.live_debug_commands.{cmd_live_debug_pure};
 
 import zedc.merge_driver.{merge_three_way_sources, render_merge_json, render_merge_plain};
 
+import zedc.pure_zed_cmd.{
+  parse_explicit_release_triple,
+  release_target_spec_for,
+  validate_cross_run_host,
+  validate_release_triple_request,
+};
+
 import zedc.zedc_lib_parse.{parse_cli_args};
 
 import zedc.zedc_lib_types.{Cli, Command, ToolingCommand, syntax_mode_flag};
@@ -124,23 +131,38 @@ command_wants_json(command: Command) -> bool = match command {
 validate_cli_target_routing(cli: Cli) -> #ok | #err(Utf8String) {
   t_raw = match cli.target { #none -> "cpu", t -> t };
   is_wasm = match find_target_spec(t_raw) { #none -> false, sp -> sp.id == "wasm" };
+  rel_triple = match cli.target { #none -> #none, t -> parse_explicit_release_triple(t) };
+  wasi_ok = is_wasm || rel_triple == #wasm32Wasi;
   is_run = match cli.command { #run(_) -> true, _ -> false };
   is_build = match cli.command { #build(_) -> true, _ -> false };
-  match validate_wasm_host_flags(cli.wasi, cli.standalone, is_wasm, is_run) {
+  wasm_check = if cli.standalone && !is_wasm {
+    #err("Wasm host options require --target wasm")
+  } else if cli.wasi && !wasi_ok { #err("Wasm host options require --target wasm") } else {
+    validate_wasm_host_flags(false, cli.standalone, is_wasm, is_run)
+  };
+  match wasm_check {
     #err(e) -> #err(e),
     #ok -> match classify_gpu_dispatch(cli.target, cli.device, is_build, is_run || is_build) {
       #reject(e) -> #err(e),
       _ -> if !is_run && !is_build {
         match cli.target { #none -> #ok, _ -> #err("--target requires build or run") }
-      } else if is_run && !is_wasm {
-        match cli.target {
-          #none -> #ok,
-          _ -> match validate_target_request(t_raw, cli.device.backend) {
-            #ok(_) -> #ok,
+      } else {
+        match rel_triple {
+          #none -> if is_run && !is_wasm {
+            match cli.target {
+              #none -> #ok,
+              _ -> match validate_target_request(t_raw, cli.device.backend) {
+                #ok(_) -> #ok,
+                #err(tb) -> #err(render_target_blocker_str(tb, false)),
+              },
+            }
+          } else { #ok },
+          triple -> match validate_release_triple_request(triple, cli.device.backend) {
             #err(tb) -> #err(render_target_blocker_str(tb, false)),
+            #ok(_) -> if is_run then validate_cross_run_host(triple, "x86_64", "linux", "app.zed") else #ok,
           },
         }
-      } else { #ok },
+      },
     },
   }
 }
@@ -264,8 +286,13 @@ execute_cli_pure(cli: Cli, files: Map(Utf8String, Utf8String)) -> #ok(Utf8String
       },
       #tooling(t) -> execute_tooling_pure(t, files),
       #build(b) -> {
-        t_id = target_id(b.target);
-        lbl = match t_id { #none -> "cpu", v -> v };
+        lbl = match b.target {
+          #none -> "cpu",
+          raw -> match parse_explicit_release_triple(raw) {
+            #none -> match target_id(b.target) { #none -> "cpu", v -> v },
+            triple -> release_target_spec_for(triple).slug,
+          },
+        };
         #ok("planned build " ++ b.output ++ " (target=" ++ lbl ++ ")")
       },
       _ -> #ok("ok"),

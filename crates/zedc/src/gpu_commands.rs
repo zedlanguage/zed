@@ -30,7 +30,7 @@ enum Device {
 pub(crate) struct DeviceArgs {
     /// Select the compiler backend for build or run.
     #[arg(long, global = true)]
-    backend: Option<String>,
+    pub(crate) backend: Option<String>,
     /// Select the CUDA executable or validated Vulkan shader format.
     #[arg(long, value_enum, global = true)]
     gpu_backend: Option<Device>,
@@ -85,6 +85,14 @@ pub(crate) fn dispatch(cli: &Cli) -> Option<Result<String>> {
         } else {
             crate::pure_zed_cmd::run_pure_zed(cli)
         });
+    }
+    if cli
+        .target
+        .as_deref()
+        .and_then(zed_driver::parse_explicit_release_triple)
+        .is_some()
+    {
+        return None;
     }
     // Build options shared with the programmatic CLI entry point use its dispatch.
     if matches!(cli.command, Sub::Build(_))

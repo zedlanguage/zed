@@ -30,6 +30,12 @@ import zedc.core.json_writer.{
 
 import zedc.core.text.{eq_ascii_ci, str_join, str_to_ascii_lower};
 
+import zedc.pure_zed_cmd.{
+  parse_explicit_release_triple,
+  render_release_target_check,
+  validate_release_triple_request,
+};
+
 /// CLI arguments for `zedc mem`.
 ///
 /// Mirrors `MemArgs`.
@@ -243,26 +249,32 @@ render_target_blocker_str(tb: TargetBlocker, json: bool) -> Utf8String {
 /// `#ok(output)` or `#err(blocker_output)`.
 cmd_targets_pure(args: TargetsArgs) -> #ok(Utf8String) | #err(Utf8String) = match args.check {
   #none -> #ok(render_targets_matrix(args.json)),
-  t -> match validate_target_request(t, args.backend) {
-    #err(tb) -> #err(render_target_blocker_str(tb, args.json)),
-    #ok(spec) -> if args.json {
-      w0a = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.target_check.v1");
-      w0 = jw_field_bool(w0a, "ready", true);
-      w1 = jw_field_str(jw_field_str(w0, "target", spec.id), "atom", spec.atom);
-      w2 = jw_field_str(jw_field_str(w1, "backend", spec.default_backend), "lifecycle", spec.lifecycle);
-      #ok(jw_finish(jw_end_obj(w2)))
-    } else {
-      #ok(
-        "target "
-          ++ spec.id
-          ++ " ("
-          ++ spec.atom
-          ++ ") ready on backend "
-          ++ spec.default_backend
-          ++ " (lifecycle="
-          ++ spec.lifecycle
-          ++ ")",
-      )
+  t -> match parse_explicit_release_triple(t) {
+    #none -> match validate_target_request(t, args.backend) {
+      #err(tb) -> #err(render_target_blocker_str(tb, args.json)),
+      #ok(spec) -> if args.json {
+        w0a = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.target_check.v1");
+        w0 = jw_field_bool(w0a, "ready", true);
+        w1 = jw_field_str(jw_field_str(w0, "target", spec.id), "atom", spec.atom);
+        w2 = jw_field_str(jw_field_str(w1, "backend", spec.default_backend), "lifecycle", spec.lifecycle);
+        #ok(jw_finish(jw_end_obj(w2)))
+      } else {
+        #ok(
+          "target "
+            ++ spec.id
+            ++ " ("
+            ++ spec.atom
+            ++ ") ready on backend "
+            ++ spec.default_backend
+            ++ " (lifecycle="
+            ++ spec.lifecycle
+            ++ ")",
+        )
+      },
+    },
+    triple -> match validate_release_triple_request(triple, args.backend) {
+      #err(tb) -> #err(render_target_blocker_str(tb, args.json)),
+      #ok(spec) -> #ok(render_release_target_check(spec, args.json)),
     },
   },
 };

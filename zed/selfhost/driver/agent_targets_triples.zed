@@ -1,0 +1,374 @@
+//! Canonical 7-target release triple registry, `O(1)` alias parser, stratum-`S0` `ReleaseTargetSpec`, and
+//! hermetic `BuildEnv` (`design/05-04 §§7.1–7.5`).
+//!
+//! Mirrors: crates/zed-driver/src/agent_targets_triples.rs
+
+import diag.target_blocker.{TargetBlocker, target_blocker_new};
+
+import driver.agent_json.{
+  JsonWriter,
+  json_begin_field_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_bool,
+  json_field_int,
+  json_field_str,
+};
+
+import driver.agent_targets_data.{BackendSpec, backend_specs_table};
+
+import driver.s1_core.text.{dec_str, str_eq_ignore_ascii, str_pad_right, str_trim};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_with_domain};
+
+/// Canonical zero-external-SDK release cross-compilation target triple.
+///
+/// Mirrors `agent_targets_triples::ReleaseTargetTriple`.
+type ReleaseTargetTriple = #x86_64Linux
+  | #aarch64Linux
+  | #x86_64Macos
+  | #aarch64Macos
+  | #x86_64Windows
+  | #aarch64Windows
+  | #wasm32Wasi;
+
+/// Stratum-`S0` target specification derived from a [ReleaseTargetTriple].
+///
+/// Mirrors `agent_targets_triples::ReleaseTargetSpec`.
+struct ReleaseTargetSpec {
+  triple: ReleaseTargetTriple,
+  slug: Utf8String,
+  arch: Utf8String,
+  os: Utf8String,
+  bin_format: Utf8String,
+  abi_profile: Utf8String,
+  has_threads: bool,
+  ptr_bits: int,
+  page_size_bytes: int,
+  single_core: bool,
+  freestanding: bool,
+}
+
+/// Hermetic compile-time build environment wrapping a [ReleaseTargetSpec].
+///
+/// Mirrors `agent_targets_triples::BuildEnv`.
+struct BuildEnv {
+  target: ReleaseTargetSpec,
+  opt_level: int,
+  strip_debug: bool,
+  deterministic: bool,
+  source_date_epoch: int,
+}
+
+/// All 7 canonical release targets in stable release-table order (`0..=6`).
+///
+/// Mirrors `ALL_RELEASE_TARGET_TRIPLES`.
+all_release_target_triples() -> [ReleaseTargetTriple] = [
+  #x86_64Linux,
+  #aarch64Linux,
+  #x86_64Macos,
+  #aarch64Macos,
+  #x86_64Windows,
+  #aarch64Windows,
+  #wasm32Wasi,
+];
+
+/// Release index `0..=6` of [triple].
+release_triple_index(triple: ReleaseTargetTriple) -> int[0..=6] = match triple {
+  #x86_64Linux -> 0,
+  #aarch64Linux -> 1,
+  #x86_64Macos -> 2,
+  #aarch64Macos -> 3,
+  #x86_64Windows -> 4,
+  #aarch64Windows -> 5,
+  #wasm32Wasi -> 6,
+};
+
+/// Inverse of [release_triple_index].
+release_triple_from_index(idx: int) -> ReleaseTargetTriple | #none = match idx {
+  0 -> #x86_64Linux,
+  1 -> #aarch64Linux,
+  2 -> #x86_64Macos,
+  3 -> #aarch64Macos,
+  4 -> #x86_64Windows,
+  5 -> #aarch64Windows,
+  6 -> #wasm32Wasi,
+  _ -> #none,
+};
+
+/// Builds one [ReleaseTargetSpec] row.
+local mk_release_spec(
+  triple: ReleaseTargetTriple,
+  slug: Utf8String,
+  arch: Utf8String,
+  os: Utf8String,
+  bin_format: Utf8String,
+  abi_profile: Utf8String,
+  page_size_bytes: int,
+) -> ReleaseTargetSpec {
+  is_wasm = triple == #wasm32Wasi;
+  ReleaseTargetSpec(
+    triple:,
+    slug:,
+    arch:,
+    os:,
+    bin_format:,
+    abi_profile:,
+    has_threads: !is_wasm,
+    ptr_bits: if is_wasm then 32 else 64,
+    page_size_bytes:,
+    single_core: is_wasm,
+    freestanding: false,
+  )
+}
+
+/// Constructs the canonical stratum-`S0` [ReleaseTargetSpec] for [triple].
+///
+/// Mirrors `ReleaseTargetTriple::target_spec`.
+release_target_spec_for(triple: ReleaseTargetTriple) -> ReleaseTargetSpec = match triple {
+  #x86_64Linux -> mk_release_spec(triple, "x86_64-linux", "x86_64", "linux", "elf64", "sysv-amd64", 4096),
+  #aarch64Linux -> mk_release_spec(
+    triple,
+    "aarch64-linux",
+    "aarch64",
+    "linux",
+    "elf64",
+    "aapcs64-linux",
+    65536,
+  ),
+  #x86_64Macos -> mk_release_spec(triple, "x86_64-macos", "x86_64", "macos", "macho64", "sysv-amd64", 16384),
+  #aarch64Macos -> mk_release_spec(
+    triple,
+    "aarch64-macos",
+    "aarch64",
+    "macos",
+    "macho64",
+    "apple-arm64",
+    16384,
+  ),
+  #x86_64Windows -> mk_release_spec(triple, "x86_64-windows", "x86_64", "windows", "pe32plus", "win64", 4096),
+  #aarch64Windows -> mk_release_spec(
+    triple,
+    "aarch64-windows",
+    "aarch64",
+    "windows",
+    "pe32plus",
+    "win-arm64",
+    4096,
+  ),
+  #wasm32Wasi -> mk_release_spec(triple, "wasm32-wasi", "wasm32", "wasi", "wasm", "wasm32-wasi", 65536),
+};
+
+/// Canonical `--target` slug for [triple].
+release_triple_as_str(triple: ReleaseTargetTriple) -> Utf8String = release_target_spec_for(triple).slug;
+
+/// Default output file extension when `-o` is omitted for [triple].
+release_triple_default_ext(triple: ReleaseTargetTriple) -> Utf8String | #none = match triple {
+  (#x86_64Windows | #aarch64Windows) -> "exe",
+  #wasm32Wasi -> "wasm",
+  _ -> #none,
+};
+
+/// Returns `true` iff a binary for [triple] can execute on `(host_arch, host_os)`.
+release_triple_can_execute_on_host(
+  triple: ReleaseTargetTriple,
+  host_arch: Utf8String,
+  host_os: Utf8String,
+) -> bool {
+  s = release_target_spec_for(triple);
+  triple == #wasm32Wasi || s.arch == host_arch && s.os == host_os
+}
+
+/// Checks if [s] matches any alias in [aliases] (ASCII case-insensitive).
+local matches_any_alias(s: Utf8String, aliases: [Utf8String]) -> bool = loop i {
+  initial .hit = false;
+  while i < aliases.len && !hit;
+  a = aliases[i] else #outOfBounds -> "";
+  if str_eq_ignore_ascii(s, a) {
+    hit' = true;
+  };
+}.hit;
+
+/// Parses a release target triple or standard Rust/LLVM alias.
+///
+/// Mirrors `agent_targets_triples::parse_release_target_triple`.
+parse_release_target_triple(raw: Utf8String) -> ReleaseTargetTriple | #none {
+  s = str_trim(raw);
+  if matches_any_alias(
+    s,
+    ["x86_64-linux", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "linux-x86_64"],
+  ) { #x86_64Linux } else if matches_any_alias(
+    s,
+    ["aarch64-linux", "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl", "linux-aarch64"],
+  ) { #aarch64Linux } else if matches_any_alias(s, ["x86_64-macos", "x86_64-apple-darwin", "macos-x86_64"]) {
+    #x86_64Macos
+  } else if matches_any_alias(s, ["aarch64-macos", "aarch64-apple-darwin", "macos-aarch64"]) {
+    #aarch64Macos
+  } else if matches_any_alias(
+    s,
+    ["x86_64-windows", "x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "windows-x86_64"],
+  ) { #x86_64Windows } else if matches_any_alias(
+    s,
+    ["aarch64-windows", "aarch64-pc-windows-msvc", "windows-aarch64"],
+  ) { #aarch64Windows } else if matches_any_alias(s, ["wasm32-wasi", "wasm32-wasip1", "wasm", "wasi"]) {
+    #wasm32Wasi
+  } else { #none }
+}
+
+/// Parses an explicit release triple while deferring bare target class `"wasm"`.
+///
+/// Mirrors `agent_targets_triples::parse_explicit_release_triple`.
+parse_explicit_release_triple(raw: Utf8String) -> ReleaseTargetTriple | #none {
+  s = str_trim(raw);
+  if str_eq_ignore_ascii(s, "wasm") || str_eq_ignore_ascii(s, "#wasm") { #none } else {
+    parse_release_target_triple(s)
+  }
+}
+
+/// Constructs the canonical hermetic [BuildEnv] for [triple].
+///
+/// Mirrors `BuildEnv::for_triple`.
+build_env_for_triple(triple: ReleaseTargetTriple) -> BuildEnv = BuildEnv(
+  target: release_target_spec_for(triple),
+  opt_level: 2,
+  strip_debug: true,
+  deterministic: true,
+  source_date_epoch: 0,
+);
+
+/// Returns `true` iff [env] is reproducible and internally consistent.
+///
+/// Mirrors `BuildEnv::is_hermetic`.
+build_env_is_hermetic(env: BuildEnv) -> bool {
+  ptr_ok = if env.target.triple == #wasm32Wasi { env.target.ptr_bits == 32 && !env.target.has_threads } else {
+    env.target.ptr_bits == 64
+  };
+  env.deterministic && env.source_date_epoch == 0 && env.opt_level <= 3 && ptr_ok
+}
+
+/// Computes a deterministic host-independent BLAKE3 digest matching Rust `BuildEnv::digest`.
+build_env_digest(env: BuildEnv) -> Digest {
+  t = env.target;
+  h0 = hasher_with_domain("zed.build_env.v1")
+    .write_str(t.slug)
+    .write_str(t.arch)
+    .write_str(t.os)
+    .write_str(t.bin_format)
+    .write_str(t.abi_profile);
+  h1 = h0
+    .write_u8(if t.has_threads then 1 else 0)
+    .write_u8(t.ptr_bits)
+    .write_u32(t.page_size_bytes)
+    .write_u8(if t.single_core then 1 else 0)
+    .write_u8(if t.freestanding then 1 else 0);
+  h1
+    .write_u8(env.opt_level)
+    .write_u8(if env.strip_debug then 1 else 0)
+    .write_u8(if env.deterministic then 1 else 0)
+    .write_u64(env.source_date_epoch).finish
+}
+
+/// Looks up a backend specification by case-insensitive slug.
+local find_backend_row(chosen: Utf8String) -> BackendSpec | #none {
+  bs = backend_specs_table();
+  def_b = BackendSpec(id: "", lifecycle: "", role: "");
+  idx = loop i {
+    initial .hit = -1;
+    while i < bs.len && hit < 0;
+    b = bs[i] else #outOfBounds -> def_b;
+    if str_eq_ignore_ascii(b.id, chosen) {
+      hit' = i;
+    };
+  }.hit;
+  if idx < 0 then #none else (bs[idx] else #outOfBounds -> #none)
+}
+
+/// Validates a `(triple, optional_backend)` zero-external-SDK cross-compilation request.
+///
+/// Mirrors `agent_targets_triples::validate_release_triple_request`.
+validate_release_triple_request(triple: ReleaseTargetTriple, backend: #none | #some(Utf8String)) -> #ok(
+  ReleaseTargetSpec,
+)
+  | #err(TargetBlocker) {
+  slug = release_triple_as_str(triple);
+  chosen = match backend { #none -> "pure-zed", #some(b) -> b };
+  match find_backend_row(chosen) {
+    #none -> #err(
+      target_blocker_new(
+        slug,
+        chosen,
+        #backendSelection,
+        "unknown backend `" ++ chosen ++ "` (expected cranelift, pure-zed, mlir-llvm, wami)",
+      ),
+    ),
+    bspec -> if bspec.id != "pure-zed" {
+      #err(
+        target_blocker_new(
+          slug,
+          bspec.id,
+          #backendSelection,
+          "release cross-target `"
+            ++ slug
+            ++ "` requires zero-SDK backend `pure-zed` (got `"
+            ++ bspec.id
+            ++ "`)",
+        ),
+      )
+    } else { #ok(release_target_spec_for(triple)) },
+  }
+}
+
+/// Writes the `"release_targets":[...]` JSON array onto [w].
+write_release_targets_json(w: JsonWriter) -> JsonWriter {
+  ts = all_release_target_triples();
+  w1 = loop i {
+    initial .cur = json_begin_field_arr(w, "release_targets");
+    while i < ts.len;
+    t = ts[i] else #outOfBounds -> #x86_64Linux;
+    s = release_target_spec_for(t);
+    c0 = json_field_str(json_field_str(json_begin_obj(cur), "triple", s.slug), "arch", s.arch);
+    c1 = json_field_str(
+      json_field_str(json_field_str(c0, "os", s.os), "format", s.bin_format),
+      "abi_profile",
+      s.abi_profile,
+    );
+    c2 = json_field_bool(
+      json_field_int(json_field_bool(c1, "has_threads", s.has_threads), "ptr_bits", s.ptr_bits),
+      "zero_external_sdk",
+      true,
+    );
+    cur' = json_end_obj(c2);
+  }.cur;
+  json_end_arr(w1)
+}
+
+/// Appends the 7 zero-external-SDK release targets to a plain-text report.
+append_release_targets_plain(base: Utf8String) -> Utf8String {
+  ts = all_release_target_triples();
+  loop i {
+    initial .out = base ++ "release targets (zero_external_sdk=true):\n";
+    while i < ts.len;
+    t = ts[i] else #outOfBounds -> #x86_64Linux;
+    s = release_target_spec_for(t);
+    thr = if s.has_threads then "true" else "false";
+    line = "  "
+      ++ str_pad_right(s.slug, 16)
+      ++ " arch="
+      ++ str_pad_right(s.arch, 8)
+      ++ " os="
+      ++ str_pad_right(s.os, 8)
+      ++ " format="
+      ++ str_pad_right(s.bin_format, 9)
+      ++ " abi="
+      ++ str_pad_right(s.abi_profile, 14)
+      ++ " ptr_bits="
+      ++ dec_str(s.ptr_bits)
+      ++ " threads="
+      ++ thr
+      ++ "\n";
+    out' = out ++ line;
+  }.out
+}

@@ -32,6 +32,7 @@ mod agent_query_ws;
 pub mod agent_size;
 mod agent_size_chains;
 pub mod agent_targets;
+mod agent_targets_triples;
 pub mod agent_view;
 mod codec_eval;
 mod dbsp_eval;
@@ -140,11 +141,7 @@ pub use agent_query_sem::{
 pub use agent_size::{
     SizeItem, SizeReport, render_size_report, size_elf_bytes, size_path, size_source,
 };
-pub use agent_targets::{
-    BACKEND_SPECS, BackendSpec, SEVEN_TARGETS, TargetPortMatrix, TargetSpec, ToolchainReadiness,
-    detect_toolchain_readiness, find_backend_spec, find_target_spec, render_target_blocker,
-    render_targets_report, validate_target_request, validate_target_with_toolchain,
-};
+pub use agent_targets::*;
 pub use agent_view::{
     DEFAULT_AROUND_RADIUS, ViewLine, ViewMode, ViewOptions, ViewOutput, render_view, view_source,
 };
@@ -299,10 +296,12 @@ pub use proof_discharge::{
     extract_contradiction_problem, verify_linear_certificate, verify_omega_certificate,
 };
 pub use pure_zed_be::{
-    PureZedArch, PureZedBeError, PureZedBuildOutput, PureZedCLibOutput, PureZedCompilerInfo,
+    CrossBuildConfig, CrossBuildOutput, CrossLinkerSession, CrossRunOutput, PureZedArch,
+    PureZedBeError, PureZedBuildOutput, PureZedCLibOutput, PureZedCompilerInfo,
     PureZedCompilerOrigin, PureZedConfig, PureZedObjectFormat, PureZedObjectOutput,
-    PureZedRunOutput, build_pure_zed_c_library, build_pure_zed_native_aot,
-    discover_or_build_pure_zed_compiler, emit_pure_zed_arm64_object, emit_pure_zed_object,
+    PureZedRunOutput, audit_cross_binary, build_cross_target, build_cross_target_with_session,
+    build_pure_zed_c_library, build_pure_zed_native_aot, discover_or_build_pure_zed_compiler,
+    emit_pure_zed_arm64_object, emit_pure_zed_object, run_cross_target_binary,
     run_pure_zed_native_binary,
 };
 pub use remarks::{

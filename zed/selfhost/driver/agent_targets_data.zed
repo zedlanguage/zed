@@ -195,7 +195,7 @@ backend_specs_table() -> [BackendSpec] = [
   ),
   BackendSpec(
     id: "pure-zed",
-    lifecycle: "planned",
+    lifecycle: "release",
     role: "Self-hosted linear-scan backend with direct ELF/Mach-O/PE emission",
   ),
   BackendSpec(

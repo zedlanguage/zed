@@ -10,6 +10,11 @@ use zed_diag::{TargetBlocker, TargetBlockerStage, render_json, render_plain};
 use zed_span::{SourceMap, Span};
 
 use crate::agent_json::JsonWriter;
+pub use crate::agent_targets_triples::{
+    ALL_RELEASE_TARGET_TRIPLES, BuildEnv, ReleaseTargetSpec, ReleaseTargetTriple,
+    parse_explicit_release_triple, parse_release_target_triple, validate_release_triple_request,
+};
+
 /// Port-kind support matrix row for one compilation target (`design/05-04 §5`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetPortMatrix {
@@ -433,6 +438,7 @@ pub fn render_targets_report(json: bool) -> String {
         write_target_json(&mut w, t);
     }
     w.end_arr();
+    crate::agent_targets_triples::write_release_targets_json(&mut w);
     w.end_obj();
     w.finish()
 }
@@ -470,6 +476,7 @@ fn render_targets_plain(tc: &ToolchainReadiness) -> String {
             p.fifo_pin_mmio
         );
     }
+    crate::agent_targets_triples::append_release_targets_plain(&mut out);
     out.trim_end_matches('\n').to_owned()
 }
 

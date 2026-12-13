@@ -9,6 +9,7 @@
 
 mod arm64;
 mod cache;
+mod cross;
 mod link;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,10 @@ use crate::{CompiledUnit, DiagFormat, DriverError, PackageConfig, compile_worksp
 pub use arm64::emit_pure_zed_arm64_object;
 pub(crate) use cache::is_executable_file;
 pub use cache::{compute_pure_zed_compiler_fingerprint, discover_pure_zed_root};
+pub use cross::{
+    CrossBuildConfig, CrossBuildOutput, CrossLinkerSession, CrossRunOutput, audit_cross_binary,
+    build_cross_target, build_cross_target_with_session, run_cross_target_binary,
+};
 
 /// Environment variable pointing directly to a standalone `stage1`/`stage2`/`stage3`
 /// pure-Zed compiler binary (zero Rust/Cranelift dependency when set).
@@ -351,7 +356,9 @@ pub fn check_pure_zed_entry_frontend(
     })
 }
 
-fn detect_entry_abi(unit: &CompiledUnit) -> Result<Option<PureZedEntryAbi>, PureZedBeError> {
+pub(crate) fn detect_entry_abi(
+    unit: &CompiledUnit,
+) -> Result<Option<PureZedEntryAbi>, PureZedBeError> {
     let Some(main_sym) = unit.interner.get("main") else {
         return Ok(None);
     };

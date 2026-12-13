@@ -8,9 +8,10 @@ use anyhow::{Result, bail};
 use clap::Args;
 use zed_driver::{
     EmitKind, InspectConfig, SyntaxMode, explain_rule, find_backend_spec, inspect_compiled_file,
-    inspect_file_with_cpu_tiers, mem_report_file, parse_cpu_tiers_flag, query_relevant_laws,
-    render_inspect_report, render_mem_report, render_relevant_laws, render_size_report,
-    render_target_blocker, render_targets_report, size_path, validate_target_request,
+    inspect_file_with_cpu_tiers, mem_report_file, parse_cpu_tiers_flag,
+    parse_explicit_release_triple, query_relevant_laws, render_inspect_report, render_mem_report,
+    render_relevant_laws, render_size_report, render_target_blocker, render_targets_report,
+    size_path, validate_release_triple_request, validate_target_request,
 };
 
 use crate::CliOptLevel;
@@ -100,6 +101,9 @@ pub(crate) fn cmd_size(args: SizeArgs) -> Result<String> {
 
 pub(crate) fn cmd_targets(args: TargetsArgs) -> Result<String> {
     if let Some(target) = args.check {
+        if let Some(triple) = parse_explicit_release_triple(&target) {
+            return check_release_triple(triple, args.backend.as_deref(), args.json);
+        }
         match validate_target_request(&target, args.backend.as_deref()) {
             Ok(spec) => {
                 let active_backend = args
@@ -124,6 +128,25 @@ pub(crate) fn cmd_targets(args: TargetsArgs) -> Result<String> {
         }
     }
     Ok(render_targets_report(args.json))
+}
+
+fn check_release_triple(
+    triple: zed_driver::ReleaseTargetTriple,
+    backend: Option<&str>,
+    json: bool,
+) -> Result<String> {
+    let spec = validate_release_triple_request(triple, backend)
+        .map_err(|blocker| anyhow::anyhow!("{}", render_target_blocker(&blocker, json)))?;
+    if json {
+        return Ok(format!(
+            "{{\"schema\":\"zedc.target_check.v1\",\"ready\":true,\"target\":\"{}\",\"target_triple\":\"{}\",\"arch\":\"{}\",\"os\":\"{}\",\"format\":\"{}\",\"abi_profile\":\"{}\",\"backend\":\"pure-zed\",\"lifecycle\":\"release\",\"zero_external_sdk\":true}}",
+            spec.slug, spec.slug, spec.arch, spec.os, spec.bin_format, spec.abi_profile
+        ));
+    }
+    Ok(format!(
+        "target {} ready on backend pure-zed (format={}, lifecycle=release, zero_external_sdk=true)",
+        spec.slug, spec.bin_format
+    ))
 }
 
 pub(crate) fn cmd_explain(args: ExplainArgs) -> Result<String> {

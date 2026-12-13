@@ -267,14 +267,14 @@ fn delta_sync_224_of_224_mirrors_hygiene_reachability_and_strict_docs() -> TestR
     audit_package_tree(
         "driver",
         &repo_root().join("crates/zed-driver/src"),
-        200,
+        202,
         &drv_dir,
         drv_roots,
     )?;
     audit_package_tree(
         "zedc",
         &repo_root().join("crates/zedc/src"),
-        54,
+        55,
         &zedc_helpers::zedc_dir(),
         vec![
             String::from("zedc.zedc_entry"),
@@ -337,12 +337,14 @@ fn delta_sync_grouped_zero_diagnostic_typechecks_new_driver_modules() -> TestRes
             "delta_tc_bridges",
             &[
                 "ad_lower.zed",
+                "agent_targets_triples.zed",
                 "dbsp_eval.zed",
                 "ddg_emit_tier3.zed",
                 "intrinsics_driver.zed",
                 "kernel_port_bridge.zed",
                 "manifest_caps.zed",
                 "pipeline_aot.zed",
+                "pure_zed_cross.zed",
                 "r7_wire_eval.zed",
                 "rpc_split_wire.zed",
                 "rt_compile_jit/host_bridge.zed",

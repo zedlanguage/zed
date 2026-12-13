@@ -321,6 +321,13 @@ pub(crate) fn command_wants_json(command: &crate::Command) -> bool {
 }
 
 pub(crate) fn execute_build_command(b: crate::BuildCliArgs) -> Result<String> {
+    if let Some(triple) = b
+        .target
+        .as_deref()
+        .and_then(zed_driver::parse_explicit_release_triple)
+    {
+        return crate::pure_zed_cmd::cmd_build_cross_target(&b, triple, false, false);
+    }
     let target = crate::gpu_commands::target_id(b.target.as_deref());
     if target == Some("wasm") {
         return build_wasm(&b, false);
@@ -370,8 +377,17 @@ pub(super) fn execute_target(cli: crate::Cli) -> Result<String> {
     use crate::Command;
     let target = cli.target.as_deref().unwrap_or("cpu");
     let wasm = zed_driver::find_target_spec(target).is_some_and(|t| t.id == "wasm");
+    let release_triple = cli
+        .target
+        .as_deref()
+        .and_then(zed_driver::parse_explicit_release_triple);
+    let wasi_ok = wasm || release_triple == Some(zed_driver::ReleaseTargetTriple::Wasm32Wasi);
     anyhow::ensure!(
-        !(cli.wasi || cli.standalone) || wasm,
+        !cli.standalone || wasm,
+        "Wasm host options require --target wasm"
+    );
+    anyhow::ensure!(
+        !cli.wasi || wasi_ok,
         "Wasm host options require --target wasm"
     );
     if let Some(result) = crate::gpu_commands::dispatch(&cli) {
@@ -383,6 +399,17 @@ pub(super) fn execute_target(cli: crate::Cli) -> Result<String> {
             crate::execute_pkg_command(cli.command, true)
         }
         Command::Build(b) if wasm => build_wasm(b, cli.standalone),
+        Command::Run { .. } if let Some(triple) = release_triple => {
+            crate::pure_zed_cmd::run_cross_target(&cli, triple)
+        }
+        Command::Build(b) if let Some(triple) = release_triple => {
+            crate::pure_zed_cmd::cmd_build_cross_target(
+                b,
+                triple,
+                cli.device.emit_obj,
+                cli.device.debug_nan_origin,
+            )
+        }
         Command::Run { .. } => {
             if cli.target.is_some() {
                 zed_driver::validate_target_request(target, None).map_err(|b| {

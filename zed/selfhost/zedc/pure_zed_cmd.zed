@@ -1,0 +1,303 @@
+//! `zedc build --target <release-triple>` and `zedc build/run --backend pure-zed` CLI validation,
+//! target-triple parsing, and `zedc.build.v1` output rendering (`design/05-04 §7`).
+//!
+//! Mirrors: crates/zedc/src/pure_zed_cmd.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import diag.target_blocker.{TargetBlocker, target_blocker_new};
+
+import diag.text_util.{diag_int_dec, str_trim};
+
+import zedc.commands.{BuildArgs};
+
+import zedc.core.json_writer.{
+  jw_begin_obj,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+};
+
+import zedc.core.text.{eq_ascii_ci, str_slice_bytes_safe};
+
+/// Canonical zero-external-SDK release cross-compilation target triple.
+type ReleaseTargetTriple = #x86_64Linux
+  | #aarch64Linux
+  | #x86_64Macos
+  | #aarch64Macos
+  | #x86_64Windows
+  | #aarch64Windows
+  | #wasm32Wasi;
+
+/// Stratum-`S0` release target metadata for CLI validation and JSON emission.
+struct ReleaseTargetSpec {
+  triple: ReleaseTargetTriple,
+  slug: Utf8String,
+  arch: Utf8String,
+  os: Utf8String,
+  bin_format: Utf8String,
+  abi_profile: Utf8String,
+  has_threads: bool,
+  ptr_bits: int,
+}
+
+/// Returns `true` when [backend] selects `"pure-zed"` (ASCII case-insensitive).
+///
+/// Mirrors `pure_zed_cmd::is_pure_zed`.
+is_pure_zed(backend: Utf8String | #none) -> bool = match backend {
+  #none -> false,
+  b -> eq_ascii_ci(b, "pure-zed"),
+};
+
+/// Builds one [ReleaseTargetSpec] row.
+local mk_spec_row(
+  triple: ReleaseTargetTriple,
+  slug: Utf8String,
+  arch: Utf8String,
+  os: Utf8String,
+  bin_format: Utf8String,
+  abi_profile: Utf8String,
+) -> ReleaseTargetSpec {
+  is_wasm = triple == #wasm32Wasi;
+  ReleaseTargetSpec(
+    triple:,
+    slug:,
+    arch:,
+    os:,
+    bin_format:,
+    abi_profile:,
+    has_threads: !is_wasm,
+    ptr_bits: if is_wasm then 32 else 64,
+  )
+}
+
+/// Returns the canonical [ReleaseTargetSpec] for [triple].
+release_target_spec_for(triple: ReleaseTargetTriple) -> ReleaseTargetSpec = match triple {
+  #x86_64Linux -> mk_spec_row(triple, "x86_64-linux", "x86_64", "linux", "elf64", "sysv-amd64"),
+  #aarch64Linux -> mk_spec_row(triple, "aarch64-linux", "aarch64", "linux", "elf64", "aapcs64-linux"),
+  #x86_64Macos -> mk_spec_row(triple, "x86_64-macos", "x86_64", "macos", "macho64", "sysv-amd64"),
+  #aarch64Macos -> mk_spec_row(triple, "aarch64-macos", "aarch64", "macos", "macho64", "apple-arm64"),
+  #x86_64Windows -> mk_spec_row(triple, "x86_64-windows", "x86_64", "windows", "pe32plus", "win64"),
+  #aarch64Windows -> mk_spec_row(triple, "aarch64-windows", "aarch64", "windows", "pe32plus", "win-arm64"),
+  #wasm32Wasi -> mk_spec_row(triple, "wasm32-wasi", "wasm32", "wasi", "wasm", "wasm32-wasi"),
+};
+
+/// Checks if [s] matches any alias in [aliases] (ASCII case-insensitive).
+local matches_alias(s: Utf8String, aliases: [Utf8String]) -> bool = loop i {
+  initial .hit = false;
+  while i < aliases.len && !hit;
+  a = aliases[i] else #outOfBounds -> "";
+  if eq_ascii_ci(s, a) {
+    hit' = true;
+  };
+}.hit;
+
+/// Parses any of the 7 canonical release target triples or standard Rust/LLVM aliases.
+parse_release_target_triple(raw: Utf8String) -> ReleaseTargetTriple | #none {
+  s = str_trim(raw);
+  if matches_alias(
+    s,
+    ["x86_64-linux", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "linux-x86_64"],
+  ) { #x86_64Linux } else if matches_alias(
+    s,
+    ["aarch64-linux", "aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl", "linux-aarch64"],
+  ) { #aarch64Linux } else if matches_alias(s, ["x86_64-macos", "x86_64-apple-darwin", "macos-x86_64"]) {
+    #x86_64Macos
+  } else if matches_alias(s, ["aarch64-macos", "aarch64-apple-darwin", "macos-aarch64"]) {
+    #aarch64Macos
+  } else if matches_alias(
+    s,
+    ["x86_64-windows", "x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "windows-x86_64"],
+  ) { #x86_64Windows } else if matches_alias(
+    s,
+    ["aarch64-windows", "aarch64-pc-windows-msvc", "windows-aarch64"],
+  ) { #aarch64Windows } else if matches_alias(s, ["wasm32-wasi", "wasm32-wasip1", "wasm", "wasi"]) {
+    #wasm32Wasi
+  } else { #none }
+}
+
+/// Parses an explicit release triple while keeping bare target class `"wasm"` separate.
+parse_explicit_release_triple(raw: Utf8String) -> ReleaseTargetTriple | #none {
+  s = str_trim(raw);
+  if eq_ascii_ci(s, "wasm") || eq_ascii_ci(s, "#wasm") { #none } else { parse_release_target_triple(s) }
+}
+
+/// Returns `true` iff [triple] can execute on `(host_arch, host_os)`.
+release_triple_can_execute_on_host(
+  triple: ReleaseTargetTriple,
+  host_arch: Utf8String,
+  host_os: Utf8String,
+) -> bool {
+  s = release_target_spec_for(triple);
+  triple == #wasm32Wasi || s.arch == host_arch && s.os == host_os
+}
+
+/// Validates a `(triple, optional_backend)` cross-compilation request.
+validate_release_triple_request(triple: ReleaseTargetTriple, backend: Utf8String | #none) -> #ok(
+  ReleaseTargetSpec,
+)
+  | #err(TargetBlocker) {
+  spec = release_target_spec_for(triple);
+  chosen = match backend { #none -> "pure-zed", b -> b };
+  known = eq_ascii_ci(chosen, "cranelift")
+    || eq_ascii_ci(chosen, "pure-zed")
+    || eq_ascii_ci(chosen, "mlir-llvm")
+    || eq_ascii_ci(chosen, "wami");
+  if !known {
+    #err(
+      target_blocker_new(
+        spec.slug,
+        chosen,
+        #backendSelection,
+        "unknown backend `" ++ chosen ++ "` (expected cranelift, pure-zed, mlir-llvm, wami)",
+      ),
+    )
+  } else if !eq_ascii_ci(chosen, "pure-zed") {
+    #err(
+      target_blocker_new(
+        spec.slug,
+        chosen,
+        #backendSelection,
+        "release cross-target `"
+          ++ spec.slug
+          ++ "` requires zero-SDK backend `pure-zed` (got `"
+          ++ chosen
+          ++ "`)",
+      ),
+    )
+  } else { #ok(spec) }
+}
+
+/// Validates incompatible flag combinations for `zedc build --target <release-triple>`.
+///
+/// Mirrors `pure_zed_cmd::cmd_build_cross_target` guards.
+validate_cross_build_flags(
+  b: BuildArgs,
+  triple: ReleaseTargetTriple,
+  raw_target: Utf8String,
+  debug_nan_origin: bool,
+) -> #ok | #err(Utf8String) {
+  no_tiers = match b.cpu_tiers { #none -> true, _ -> false };
+  no_rem = match b.remarks { #none -> true, _ -> false };
+  if b.c_library {
+    #err("conflicting flags: `--c-library` cannot be combined with `--target " ++ raw_target ++ "`")
+  } else if debug_nan_origin {
+    #err("--debug-nan-origin is not supported for cross-target release builds")
+  } else if !no_tiers {
+    #err("--cpu-tiers is not supported for cross-target release builds")
+  } else if !no_rem { #err("--remarks is not supported for cross-target release builds") } else {
+    _ = release_target_spec_for(triple);
+    #ok
+  }
+}
+
+/// Validates host execution eligibility for `zedc run --target <release-triple>`.
+validate_cross_run_host(
+  triple: ReleaseTargetTriple,
+  host_arch: Utf8String,
+  host_os: Utf8String,
+  file_label: Utf8String,
+) -> #ok | #err(Utf8String) {
+  if release_triple_can_execute_on_host(triple, host_arch, host_os) { #ok } else {
+    t = release_target_spec_for(triple).slug;
+    #err(
+      "cannot execute target `"
+        ++ t
+        ++ "` on host `"
+        ++ host_arch
+        ++ "-"
+        ++ host_os
+        ++ "`; cross-compile with `zedc build --target "
+        ++ t
+        ++ " "
+        ++ file_label
+        ++ " -o <out>`",
+    )
+  }
+}
+
+/// Renders `zedc.build.v1` JSON or concise plain text for a cross-target build.
+///
+/// Mirrors `pure_zed_cmd::render_cross_build_output` byte-for-byte.
+render_cross_build_output_pure(
+  out_path: Utf8String,
+  triple: ReleaseTargetTriple,
+  size_bytes: int,
+  blake3: Utf8String,
+  has_threads: bool,
+  json: bool,
+) -> Utf8String {
+  s = release_target_spec_for(triple);
+  if json {
+    w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.build.v1"), "built", out_path);
+    w1 = jw_field_str(jw_field_str(jw_field_str(w0, "target_triple", s.slug), "arch", s.arch), "os", s.os);
+    w2 = jw_field_str(
+      jw_field_str(
+        jw_field_str(jw_field_str(w1, "format", s.bin_format), "abi_profile", s.abi_profile),
+        "backend",
+        "pure-zed",
+      ),
+      "kind",
+      "executable",
+    );
+    w3 = jw_field_int(
+      jw_field_bool(
+        jw_field_bool(
+          jw_field_str(jw_field_int(w2, "size_bytes", size_bytes), "blake3", blake3),
+          "zero_external_sdk",
+          true,
+        ),
+        "has_threads",
+        has_threads,
+      ),
+      "ptr_bits",
+      s.ptr_bits,
+    );
+    jw_finish(jw_end_obj(w3))
+  } else {
+    short = if blake3.byte_len > 16 then str_slice_bytes_safe(blake3, 0, 16) else blake3;
+    "built "
+      ++ out_path
+      ++ " ("
+      ++ diag_int_dec(size_bytes)
+      ++ " bytes, target="
+      ++ s.slug
+      ++ ", format="
+      ++ s.bin_format
+      ++ ", backend=pure-zed, blake3="
+      ++ short
+      ++ ", zero_external_sdk=true)"
+  }
+}
+
+/// Renders `zedc.target_check.v1` JSON or plain text for a validated release target triple.
+///
+/// Mirrors `inspect_commands::check_release_triple`.
+render_release_target_check(spec: ReleaseTargetSpec, json: bool) -> Utf8String {
+  if json {
+    w0 = jw_field_bool(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.target_check.v1"), "ready", true);
+    w1 = jw_field_str(jw_field_str(w0, "target", spec.slug), "target_triple", spec.slug);
+    w2 = jw_field_str(
+      jw_field_str(jw_field_str(w1, "arch", spec.arch), "os", spec.os),
+      "format",
+      spec.bin_format,
+    );
+    w3 = jw_field_bool(
+      jw_field_str(
+        jw_field_str(jw_field_str(w2, "abi_profile", spec.abi_profile), "backend", "pure-zed"),
+        "lifecycle",
+        "release",
+      ),
+      "zero_external_sdk",
+      true,
+    );
+    jw_finish(jw_end_obj(w3))
+  } else {
+    "target "
+      ++ spec.slug
+      ++ " ready on backend pure-zed (format="
+      ++ spec.bin_format
+      ++ ", lifecycle=release, zero_external_sdk=true)"
+  }
+}
