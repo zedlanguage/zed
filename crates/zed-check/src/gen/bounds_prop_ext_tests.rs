@@ -78,7 +78,8 @@ fn bounds_prop_ext_covers_len_ops_step_offsets_and_prim_tightening() {
     assert_eq!(step_var_const_offset(&ast, &it, e_bad, sv), None);
     assert_eq!(step_var_const_offset(&ast, &it, e_other, sv), None);
 
-    let mut typed = TypedUnit::default();
+    let checked = crate::check_module_source("t.zed", "main() -> int = 0;");
+    let mut typed = checked.typed;
     typed.coll_ops.insert(e_sv, CollectionOp::ArrayLen);
     assert_eq!(
         tighten_runtime_len_bounds(&typed, e_sv, None),
