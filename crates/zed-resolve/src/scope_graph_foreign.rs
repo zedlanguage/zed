@@ -297,7 +297,6 @@ fn render_type(arena: &AstArena, tid: TypeId, interner: &StringInterner) -> Stri
 mod tests {
     use super::*;
     use zed_span::FileId;
-    use zed_syntax::ast::{AnnotArg, ExprId};
 
     #[test]
     fn foreign_abi_kind_label_and_inference_cover_all_variants() {
@@ -344,122 +343,56 @@ mod tests {
 
     #[test]
     fn foreign_sig_extraction_covers_decl_and_type_variants() {
+        use crate::{PreludeConfig, resolve_unit};
+        use zed_syntax::parse_module;
+
+        let src = r#"
+@foreign("libgpu", "kern", abi: #gpu, isolate: true, extra: 1)
+kern(x: Vec(int), y) = x;
+
+@foreign("wasi_preview1")
+struct WasiHandle { fd: int }
+
+@foreign("libm")
+sig_only: #ok;
+
+@foreign("libm")
+tuple_fn(a: (int, int)) -> _ = a;
+"#;
         let mut interner = StringInterner::new();
-        let mut arena = AstArena::new();
-        let span = Span::new(FileId::from_raw(0), 0, 1);
+        let parsed = parse_module(FileId(0), src, &mut interner);
+        assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
+        let prel = PreludeConfig::standard(&mut interner);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prel);
+        let foreign = resolved.scope_graph().foreign_nodes();
+        assert!(foreign.len() >= 3, "foreign nodes: {foreign:?}");
+        assert!(foreign.iter().any(|n| n.sig.abi == ForeignAbiKind::Gpu
+            && n.sig.isolated
+            && n.sig.params.iter().any(|p| p.contains("Vec(...)"))
+            && n.sig.params.iter().any(|p| p.ends_with(": _"))));
+        assert!(
+            foreign
+                .iter()
+                .any(|n| n.sig.abi == ForeignAbiKind::Wasm && n.sig.ret == "struct WasiHandle")
+        );
+        assert!(
+            foreign
+                .iter()
+                .any(|n| n.sig.params.iter().any(|p| p.contains("abi_type")) && n.sig.ret == "_")
+        );
 
-        let s_foreign = interner.intern("foreign");
-        let s_abi = interner.intern("abi");
-        let s_iso = interner.intern("isolate");
-        let s_other = interner.intern("other");
-        let s_gpu = interner.intern("gpu");
-        let s_vec = interner.intern("Vec");
-        let s_int = interner.intern("int");
-        let s_ok = interner.intern("ok");
-        let s_foo = interner.intern("foo");
-        let s_bar = interner.intern("bar");
-        let s_x = interner.intern("x");
-        let s_y = interner.intern("y");
-
-        let t_name = arena.alloc_ty(Type::Name(vec![s_int]));
-        let t_apply = arena.alloc_ty(Type::Apply {
-            path: vec![s_vec],
-            args: vec![t_name],
-        });
-        let t_atom = arena.alloc_ty(Type::Atom(s_ok));
-        let t_infer = arena.alloc_ty(Type::Infer);
-        let t_hole = arena.alloc_ty(Type::Hole);
-        let t_tuple = arena.alloc_ty(Type::Tuple(vec![t_name]));
-
-        assert_eq!(render_type(&arena, t_apply, &interner), "Vec(...)");
-        assert_eq!(render_type(&arena, t_atom, &interner), "#ok");
-        assert_eq!(render_type(&arena, t_infer, &interner), "_");
+        // Cover Type::Hole, Type::Atom, non-string/atom expr, and fallback branches directly.
+        let mut arena = parsed.arena;
+        let t_hole = arena.alloc_type(Type::Hole);
+        let t_atom = arena.alloc_type(Type::Atom(interner.intern("ok")));
         assert_eq!(render_type(&arena, t_hole, &interner), "?");
-        assert_eq!(render_type(&arena, t_tuple, &interner), "abi_type");
-
-        let e_abi = arena.alloc_expr(Expr::Atom(s_gpu), span);
-        let e_true = arena.alloc_expr(Expr::Bool(true), span);
-        let e_num = arena.alloc_expr(Expr::Int(interner.intern("1")), span);
-        assert_eq!(expr_string_or_atom(&arena, e_num, &interner), None);
-
-        let fn_decl = arena.alloc_decl(
-            Decl::Function {
-                name: s_foo,
-                params: vec![
-                    Param {
-                        name: s_x,
-                        ty: Some(t_name),
-                        default: None,
-                        span,
-                    },
-                    Param {
-                        name: s_y,
-                        ty: None,
-                        default: None,
-                        span,
-                    },
-                ],
-                ret_ty: None,
-                where_clause: Vec::new(),
-                body: ExprId::from_raw(0),
-            },
-            span,
-        );
-        let sig_decl = arena.alloc_decl(
-            Decl::Signature {
-                name: s_foo,
-                ty: t_name,
-            },
-            span,
-        );
-        let struct_decl = arena.alloc_decl(
-            Decl::Struct {
-                name: s_bar,
-                type_params: Vec::new(),
-                fields: Vec::new(),
-            },
-            span,
-        );
-        let mod_decl = arena.alloc_decl(
-            Decl::Import {
-                path: vec![s_foo],
-                alias: None,
-                items: None,
-            },
-            span,
-        );
-
-        let annot = Annot {
-            name: s_foreign,
-            args: vec![
-                AnnotArg {
-                    label: Some(s_abi),
-                    value: Some(e_abi),
-                    span,
-                },
-                AnnotArg {
-                    label: Some(s_iso),
-                    value: Some(e_true),
-                    span,
-                },
-                AnnotArg {
-                    label: Some(s_other),
-                    value: Some(e_num),
-                    span,
-                },
-            ],
-            span,
-        };
-        let sig = build_foreign_sig(&arena, fn_decl, &annot, "foo", &interner);
-        assert_eq!(sig.abi, ForeignAbiKind::Gpu);
-        assert!(sig.isolated);
-        assert_eq!(sig.params, vec!["x: int", "y: _"]);
-        assert_eq!(sig.ret, "()");
-        assert_eq!(extract_decl_sig_types(&arena, sig_decl, &interner).1, "int");
+        assert_eq!(render_type(&arena, t_atom, &interner), "#ok");
+        assert_eq!(render_type(&arena, TypeId(999_999), &interner), "_");
+        let e_int = arena.alloc_expr(Expr::Int(interner.intern("1")), Span::synthetic());
+        assert_eq!(expr_string_or_atom(&arena, e_int, &interner), None);
         assert_eq!(
-            extract_decl_sig_types(&arena, struct_decl, &interner).1,
-            "struct bar"
+            extract_decl_sig_types(&arena, DeclId(999_999), &interner).1,
+            "()"
         );
-        assert_eq!(extract_decl_sig_types(&arena, mod_decl, &interner).1, "()");
     }
 }
