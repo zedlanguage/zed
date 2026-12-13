@@ -860,5 +860,10 @@ fn guard_ad_opt_and_cryptosafe_edge_coverage() {
     // Duplicate + OOB cryptosafe entries do not falsely cover all functions.
     m.cryptosafe_funcs = vec![FuncId(0), FuncId(0), FuncId(999)];
     assert_eq!(unsupported_table(&m), None);
+    assert!(super::guard::validate_cryptosafe_entries(&m).is_err());
+    m.cryptosafe_funcs = vec![FuncId(0)];
+    assert!(super::guard::validate_cryptosafe_entries(&m).is_ok());
     assert!(!rep.to_string().is_empty());
+    rep.skipped = Some("test");
+    assert!(rep.to_string().contains("skipped=test"));
 }

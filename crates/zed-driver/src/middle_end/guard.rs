@@ -89,8 +89,10 @@ pub(super) fn run_ad_opt_pass(
     } else {
         zed_opt::ad_opt::AdOptConfig::strict_ieee()
     };
-    let mut ad_out = zed_opt::ad_opt::optimize_ad_module(module, &ad_cfg)
-        .map_err(|e| crate::rt_err(format!("AD middle-end pass failed: {e}")))?;
+    let mut ad_out = match zed_opt::ad_opt::optimize_ad_module(module, &ad_cfg) {
+        Ok(v) => v,
+        Err(e) => return Err(crate::rt_err(format!("AD middle-end pass failed: {e}"))),
+    };
     report.ad_nodes_eliminated = ad_out.stats.identities_folded
         + ad_out.stats.tuple_projections_folded
         + ad_out.stats.dead_nodes_eliminated;
@@ -134,11 +136,19 @@ pub(super) fn run_contify_scc_pass(
         return Ok(());
     }
     let cs_cfg = zed_opt::ContifySccConfig::release();
-    let cs = zed_opt::contify_scc_module(opt, interner, &cs_cfg)
-        .map_err(|e| DriverError::Runtime(format!("contify_scc failed: {e}")))?;
+    let cs = match zed_opt::contify_scc_module(opt, interner, &cs_cfg) {
+        Ok(v) => v,
+        Err(e) => return Err(DriverError::Runtime(format!("contify_scc failed: {e}"))),
+    };
     if cs.stats.sccs_contified > 0 {
-        let audit = zed_verify::verify_contify_scc_cert(opt, &cs.module, &cs.cert, interner)
-            .map_err(|e| DriverError::Runtime(format!("contify_scc verify failed: {e}")))?;
+        let audit = match zed_verify::verify_contify_scc_cert(opt, &cs.module, &cs.cert, interner) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(DriverError::Runtime(format!(
+                    "contify_scc verify failed: {e}"
+                )));
+            }
+        };
         crate::oracle_opt::ensure_proved_grade(audit.grade)?;
         report.contify_sccs_fused = audit.groups_verified;
         report.contify_scc_funcs_fused = audit.funcs_fused;
