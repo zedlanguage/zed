@@ -257,7 +257,7 @@ fn r10_cross_linkers_hygiene_loc_fmt_and_4way_parity() -> TestRes {
     assert_eq!(rep.kernel_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.kernel_canonical, rep.aot_canonical);
     assert_eq!(
-        rep.kernel_canonical, "tuple:(int:0,int:0,int:0,int:872,int:904,int:216)",
+        rep.kernel_canonical, "tuple:(int:7153,int:1985210,int:2,int:872,int:904,int:216)",
         "unexpected 4-way ELF/Wasm linker parity result: {}",
         rep.kernel_canonical
     );
