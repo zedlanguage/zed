@@ -15,14 +15,14 @@ Every rule in this part is strictly synchronized with the executable grammar fil
 ## Chapters
 
 1. **[Lexical Structure](01-lexical-structure.md)** — Source encoding (UTF-8 NFC, BOM ban), `Bidi_Control` rejection, ASCII identifiers, 36 reserved keywords, numeric and string literals, interpolation, atoms, annotations, infix tokens, comments, and lexical errors.
-2. **[Surface Grammar & Desugaring](02-grammar-and-surface.md)** — PEG notation, the `HEAD` flag, 15-tier expression precedence ladder, type and pattern ladders, remap and join-pattern calculus, embedded `grammar` blocks, `DocFence` notation, static-rejection recovery rules, kernel desugaring, and layer enablement (`R0`–`R9`).
+2. **[Surface Grammar & Desugaring](02-grammar-and-surface.md)** — PEG notation, the `HEAD` flag, 15-tier expression precedence ladder, type and pattern ladders, remap and join-pattern calculus, embedded `grammar` blocks, `DocFence` notation, static-rejection recovery rules, kernel desugaring, and built-in annotations, facets, and forms organized by conceptual stratum.
 3. **[Canonical Minimal-Parentheses Formatting](03-canonical-formatting.md)** — Round-trip AST preservation, fixed-point idempotency, exact expression and type precedence tables, block-start and head-safety guards, canonical spacing rules, and comment/trivia preservation.
 
-## Layer Monotonicity Guarantee (Normative)
+## Syntactic Monotonicity Guarantee (Normative)
 
-Per Pillar `P13(3)` ([I.1](../01-philosophy-and-overview/01-design-philosophy.md)), Zed's grammar **SHALL** satisfy strict syntactic monotonicity across all ten architectural layers (`R0`–`R9`):
+Per Pillar `P13(3)` ([I.1](../01-philosophy-and-overview/01-design-philosophy.md)), Zed's grammar **SHALL** satisfy strict syntactic monotonicity across core and optional language strata:
 
-1. **No later layer alters an earlier parse:** Any source text accepted at layer `R(k)` **MUST** be accepted at every higher layer `R(m)` (`m > k`) with the exact same parse tree.
-2. **No production requires an unintroduced rule:** Every rule introduced at layer `R(k)` **MAY** reference a higher-layer rule only inside an optional (`?`) or zero-or-more (`*`) sub-expression that never matches at `R(k)`.
+1. **No optional feature alters a core parse:** Any source text accepted by the core grammar **MUST** parse to the exact same AST when optional verification, staging, grammar, or target extensions are present.
+2. **No core production requires an optional rule:** Every core grammar rule **MAY** reference an optional-stratum rule only inside an optional (`?`) or zero-or-more (`*`) sub-expression that never fires on core source text.
 
 This monotonicity invariant is mechanically verified across the 31-program reference corpus ([`../../zed/corpus/`](../../zed/corpus/)) and grammar test suite by `zed-syntax`.

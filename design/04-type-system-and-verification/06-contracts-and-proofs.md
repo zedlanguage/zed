@@ -158,7 +158,7 @@ Tactics are ordinary compile-time Zed functions returning `Proof` (subject to th
 
 **Normative:** Proof **search** and proof **checking** are strictly separated across package boundaries:
 
-1. **Canonical `zed.proof` file and `zed.pins` entry:** Non-trivial certificates discovered by tactics, e-graph rewrite search, Farkas/Chvátal linear refutation, or `FPTaylor` error-bound verification are serialized into a deterministic, canonically sorted, BLAKE3-addressed `zed.proof` artifact committed beside `zed.manifest` and pinned independently as `proof <blake3> <pkg>` in `zed.pins`. Subject digests and content-addressed judgment witness blocks are decoupled so untouched obligations survive unrelated edits cleanly. Routine `R1`–`R5` domain checks that discharge instantaneously without search are **never** written to `zed.proof`.
+1. **Canonical `zed.proof` file and `zed.pins` entry:** Non-trivial certificates discovered by tactics, e-graph rewrite search, Farkas/Chvátal linear refutation, or `FPTaylor` error-bound verification are serialized into a deterministic, canonically sorted, BLAKE3-addressed `zed.proof` artifact committed beside `zed.manifest` and pinned independently as `proof <blake3> <pkg>` in `zed.pins`. Subject digests and content-addressed judgment witness blocks are decoupled so untouched obligations survive unrelated edits cleanly. Routine core domain checks that discharge instantaneously without search are **never** written to `zed.proof`.
 2. **Mandatory `--replay-only` dependency verification:** Editable workspace units may run proof search explicitly via `zedc proof update` (with `zedc proof check` and `zedc proof inspect` for verification and auditing). Every **imported dependency** — and any workspace build invoked with `--replay-only` (`zedc check --replay-only`, `zedc build --replay-only`, `zedc test --replay-only`) — **MUST** verify strictly via cold-cache `zed-verify` replay with tactic search and e-graph search disabled. A missing, stale, or invalid witness under `--replay-only` is a hard compile error.
 3. **Cache keys and interface-pinned provider reuse:** Every cached verification verdict is keyed by:
    - the obligation's canonical normal form hash,
@@ -180,14 +180,14 @@ To guarantee that no bug in type inference, domain propagation, or optimization 
 
 1. **Strict Cargo isolation (normative):** `zed-verify` depends **solely** on Layer 0/1 primitives `zed-hash`, `zed-kernel`, and `zed-zir` — **never** on `zed-domains`, `zed-check`, `zed-opt`, `zed-stage`, or `zed-codegen`.
 2. **Core certificate verification:** `zed-verify` exposes `Grade` (`Assumed < Checked < Proved < Axiom`), `VerifyError` (`InvalidZir`, `InitialHashMismatch`, `FinalHashMismatch`, `BrokenChain`), and `verify_hash_chain(before, after, steps)`, validating structural integrity of both ZIR graphs and verifying every step in a contiguous BLAKE3 content-address certificate chain.
-3. **Full verification responsibilities across `R3`–`R9`:**
+3. **Full verification responsibilities:**
    - **3-opcode Farkas / Gomory–Chvátal linear replay:** Independently replays `LinearCert` contradiction witnesses (`Premise`, `NegatedGoal`, `Combine` with positive exact weights + GCD-divide-and-floor tightening) in `O(|cert|)` with zero dependency on `zed-domains`.
    - **ZIR-to-ZIR optimizer rewrites:** Independently re-checks every e-graph rewrite chain and fusion step emitted by `zed-opt` ([Optimization and Certificates](../05-compilation-and-runtime/03-optimization-and-certs.md)).
    - **Memory and `@cryptosafe` plans:** Verifies ownership/borrowing/restitution/residual-shell/reuse safety invariants and constant-time preservation/wiping obligations.
    - **User `Proof` terms:** Executes the 10-constructor checking rules of §4.1 and Pratt primality certificates, including `--replay-only` checking of canonical `zed.proof` artifacts.
    - **Numerical error-bound certificates:** Verifies `FPTaylor`/symbolic Taylor first-order error bounds (`jvp`/`vjp` sensitivities + interval enclosures) for `@approx(...)` and `Fixed(m, n)` auto-integerization ([Numerics and Approximation §4.3](./05-numerics-and-approx.md#43-static-symbolic-taylor-error-verification-zed-verify)), issuing concrete worst-case witness points on refusal.
    - **Exact finite bilinear-contraction certificates (`BilinearCert`):** Independently replays sparse exact-integer factorizations $D \cdot T_{ijk} = \sum_{r=1}^{R} U_{ir} V_{jr} W_{kr}$ ($D \in \mathbb{Z}_{>0}$, `D == 1` valid over every commutative ring) over `zed_num::Int` in $O(|\text{cert}|)$ time with zero dependency on `zed-opt` or `zed-domains`. Non-constructive asymptotic-spectrum arguments, border-rank / $\varepsilon \to 0$ degenerations, and compile-time tensor-rank search are explicitly excluded from `zed-verify`; library-specific structured transforms (e.g., FFT butterflies) belong in user `#reflect` / `@decides` proofs per §4.3 item 4.
-4. **Early Lean 4 Formal Audit (normative):** Beginning in `R3` alongside `zed-verify`'s initial certificate replayer and expanding through `R6`–`R9`, the core replay kernel of `zed-verify` (`verify_hash_chain`, Farkas / Gomory–Chvátal linear replay, the 10-constructor `Proof` rules, `BilinearCert` exact replay, and `FPTaylor` interval-bound checks) is formally verified in Lean 4 under `lean --trust=0 -DwarningAsError=true` with `#guard_msgs in #print axioms` guards prohibiting `sorry` or unreviewed axioms. The Lean formalization exports canonical conformance vectors and negative mutation controls checked directly by `zed-verify`'s test suite.
+4. **Continuous Lean 4 Formal Audit (normative):** The core replay kernel of `zed-verify` (`verify_hash_chain`, Farkas / Gomory–Chvátal linear replay, the 10-constructor `Proof` rules, `BilinearCert` exact replay, and `FPTaylor` interval-bound checks) is formally verified in Lean 4 under `lean --trust=0 -DwarningAsError=true` with `#guard_msgs in #print axioms` guards prohibiting `sorry` or unreviewed axioms. The Lean formalization exports canonical conformance vectors and negative mutation controls checked directly by `zed-verify`'s test suite.
 
 ---
 
@@ -319,11 +319,11 @@ To preserve predictable, budget-free compilation:
 
 ---
 
-## 10. Architectural Layer and Crate Mapping
+## 10. Conceptual Stratum and Crate Mapping
 
-| Feature Area | Architectural Layer | Primary Workspace Crates |
+| Feature Area | Conceptual Stratum | Primary Workspace Crates |
 |---|---|---|
-| Core `Grade`, `VerifyError`, `verify_hash_chain` (Cargo-isolated proof kernel) | `R0`–`R3` | `zed-verify`, `zed-hash`, `zed-kernel`, `zed-zir` |
-| `::shape`, `::fields`, `::members`, `::values`, `::zir`, `::constraints`, finite-instantiation generics | `R6` (introspection), `R7` (`mix` specialization) | `zed-types`, `zed-check`, `zed-stage`, `zed-zir` |
-| `law`, `@ensure`, `@invariant`, 9-rung ladder, `Proof` checking, LCF tactics, proof pins, `?` holes, `BilinearCert` & `FPTaylor` verification | `R6` | `zed-check`, `zed-domains`, `zed-verify` |
-| `@cost` derivation/checking, `@cost(#required);`, `@equivalent` switches & measured pins | `R6`–`R7` | `zed-check`, `zed-opt`, `zed-driver` |
+| Core `Grade`, `VerifyError`, `verify_hash_chain` (isolated proof kernel) | Core Kernel & Verification | `zed-verify`, `zed-hash`, `zed-kernel`, `zed-zir` |
+| `::shape`, `::fields`, `::members`, `::values`, `::zir`, `::constraints`, finite-instantiation generics | Opt-In Introspection & Universal PE (`mix`) | `zed-types`, `zed-check`, `zed-stage`, `zed-zir` |
+| `law`, `@ensure`, `@invariant`, 9-rung ladder, `Proof` checking, LCF tactics, proof pins, `?` holes, `BilinearCert` & `FPTaylor` verification | Opt-In Contracts & Proofs | `zed-check`, `zed-domains`, `zed-verify` |
+| `@cost` derivation/checking, `@cost(#required);`, `@equivalent` switches & measured pins | Opt-In Cost Bounds & Staging | `zed-check`, `zed-opt`, `zed-driver` |

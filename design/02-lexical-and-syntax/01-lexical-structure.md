@@ -62,7 +62,7 @@ NameChar      = [A-Za-z0-9_]
 ```
 
 - **Bare `_`** is the `Underscore` wildcard token and never an identifier. Names starting with `_` **MUST** contain at least one following `NameChar` (e.g. `_tmp`, `_1`).
-- **Trailing prime `'`:** An identifier **MAY** end with at most one trailing ASCII apostrophe `'` (e.g. `x'`, `pos'`), denoting a next-generation state binding (`R4`). A keyword with a trailing prime (such as `in'`) is lexed as an `Ident`, though generation priming rules govern where primed names are valid.
+- **Trailing prime `'`:** An identifier **MAY** end with at most one trailing ASCII apostrophe `'` (e.g. `x'`, `pos'`), denoting a next-generation state binding inside `loop` and generational definitions. A keyword with a trailing prime (such as `in'`) is lexed as an `Ident`, though generation priming rules govern where primed names are valid.
 - **Type variables:** Inside type expressions, a single-segment name matching `[A-Z][0-9]*` (with no trailing `'`) — such as `T`, `K`, `V`, `T1` — is a type variable and names nothing else. Any other capitalized name in a type (such as `Point`, `Utf8String`, `Result`) **MUST** resolve to a declared type.
 - **No Unicode confusables:** Non-ASCII letters or symbols in identifier position are rejected immediately as `UnexpectedChar` (or `ForbiddenBidiChar`) without requiring Unicode confusable or transliteration tables in the compiler. Non-ASCII text belongs in comments, string literals, and unit text.
 

@@ -324,10 +324,9 @@ principal named forms are:
 
 **Normative.** Text in Zed separates wire/storage representation from character
 level explicitly through four string carriers and named `::` views. `Utf8String`
-(the sole string-literal type), `Bytes`, and `char32` are core built-ins from
-`R1`–`R3`; `U8String`, `Utf16String`, `Utf32String`, `char8`, and `char16`
-extend the same carrier and `::` view model in `R5` codecs and standard
-libraries.
+(the sole string-literal type), `Bytes`, and `char32` are core built-in text
+primitives; `U8String`, `Utf16String`, `Utf32String`, `char8`, and `char16`
+extend the same carrier and `::` view model in codecs and standard libraries.
 
 ### Four String Carriers and Character Types
 
