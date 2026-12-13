@@ -210,3 +210,54 @@ pub(crate) fn emit_small_byte_at_fast<M: Module>(
     let (mt, mp) = (ps[0], ps[1]);
     unbox_from_word(&mut fl.builder, out_repr, mt, mp)
 }
+
+#[cfg(test)]
+mod tests {
+    use zed_intern::Interner;
+    use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ZirType, plan_module_rc};
+
+    use crate::{JitConfig, JitModule};
+
+    #[test]
+    fn small_byte_at_non_int_index_falls_back_to_slow_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let (fid, r, ps) = b.begin_function(
+            it.intern("bad_idx"),
+            &[
+                ParamSpec::new(EdgeFact::typed(ZirType::Str)),
+                ParamSpec::new(EdgeFact::typed(ZirType::Bool)),
+            ],
+            true,
+            sp,
+        )?;
+        b.set_entry(fid);
+        let (_, out) = b.emit_prim(
+            r,
+            PrimOp::StrByteAt,
+            &[ps[0], ps[1]],
+            EdgeFact::typed(ZirType::Any),
+            sp,
+        )?;
+        b.set_region_results(r, &[out])?;
+        let m = b.finish();
+        let rc = plan_module_rc(&m)?;
+        let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let s = OwnedWord::str_on(&mut ctx.heap, "abc")?;
+        let res = jit.call_by_name_owned(
+            it.intern("bad_idx"),
+            &mut ctx,
+            &[&s, &OwnedWord::bool_val(true)],
+        )?;
+        assert!(res.is_atom(), "expected #typeMismatch atom, got {res:?}");
+        ctx.heap.release(s);
+        ctx.heap.release(res);
+        assert_eq!(ctx.heap.live_objects(), 0);
+        Ok(())
+    }
+}

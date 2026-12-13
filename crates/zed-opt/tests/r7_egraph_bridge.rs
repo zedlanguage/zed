@@ -917,3 +917,101 @@ fn bridge_r2_rat_ac_arity_limit_and_splice_edges() -> TestRes {
     ));
     Ok(())
 }
+
+#[test]
+fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestRes {
+    use zed_opt::egraph::zir_bridge::{
+        PureSubdag, SubdagConfig, collect_nested_regions, extract_pure_subdags_in_region,
+        lower_pure_subdag_to_egraph, splice_extracted_subdags_into_module,
+    };
+
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let fi = EdgeFact::typed(ZirType::Int);
+    let fb = EdgeFact::typed(ZirType::Bool);
+    let ff = EdgeFact::typed(ZirType::F64);
+    let fr = EdgeFact::typed(ZirType::Rat);
+    let (fid, r, ps) = b.begin_function(
+        it.intern("sd_cov"),
+        &[
+            ParamSpec::new(fi.clone()),
+            ParamSpec::new(fb.clone()),
+            ParamSpec::new(ff.clone()),
+            ParamSpec::new(fr.clone()),
+        ],
+        true,
+        sp,
+    )?;
+    b.set_entry(fid);
+    let (_, c2) = b.emit_const(r, ConstVal::Int(Int::from(2i64)), fi.clone(), sp)?;
+    let (_, c1) = b.emit_const(r, ConstVal::Int(Int::from(1i64)), fi.clone(), sp)?;
+    let (_, d1) = b.emit_prim(r, PrimOp::Div, &[ps[0], c2], fi.clone(), sp)?;
+    let (_, m1) = b.emit_prim(r, PrimOp::Mod, &[d1, c2], fi.clone(), sp)?;
+    let (_, s1) = b.emit_prim(r, PrimOp::Shr, &[m1, c1], fi.clone(), sp)?;
+    let (_, l1) = b.emit_prim(r, PrimOp::Shl, &[s1, c1], fi.clone(), sp)?;
+    let (_, p1) = b.emit_prim(r, PrimOp::Pow, &[l1, c2], fi.clone(), sp)?;
+    let (_, eq) = b.emit_prim(r, PrimOp::Eq, &[p1, ps[0]], fb.clone(), sp)?;
+    let (_, nb) = b.emit_prim(r, PrimOp::Not, &[eq], fb.clone(), sp)?;
+    let (_, _be) = b.emit_prim(r, PrimOp::Eq, &[nb, ps[1]], fb.clone(), sp)?;
+    let (_, fa) = b.emit_prim(r, PrimOp::Add, &[ps[2], ps[2]], ff.clone(), sp)?;
+    let (_, _fn1) = b.emit_prim(r, PrimOp::Neg, &[fa], ff.clone(), sp)?;
+    let (_, _ra) = b.emit_prim(r, PrimOp::Add, &[ps[3], ps[3]], fr.clone(), sp)?;
+    let (bad_nid, _) = b.emit_load_param(r, 0, fi.clone(), sp)?;
+    b.set_region_results(r, &[p1])?;
+    let m = b.finish();
+
+    let cfg = SubdagConfig::default();
+    assert_eq!(
+        collect_nested_regions(&m, r, cfg.max_regions_per_func),
+        vec![r]
+    );
+    let sds = extract_pure_subdags_in_region(&m, r, cfg);
+    assert!(!sds.is_empty());
+
+    let mut eg = EGraph::with_capacity(64, EGraphLimits::default())?;
+    let _root = lower_pure_subdag_to_egraph(&m, &sds[0], &mut eg, true)?;
+    let same = splice_extracted_subdags_into_module(&m, &[], &it)?;
+    assert_eq!(same.nodes.len(), m.nodes.len());
+
+    let mut missing_node = sds[0].clone();
+    missing_node.node_ids.push(NodeId(99_999));
+    let mut eg2 = EGraph::with_capacity(32, EGraphLimits::default())?;
+    assert!(matches!(
+        lower_pure_subdag_to_egraph(&m, &missing_node, &mut eg2, false),
+        Err(ZirBridgeError::UnsupportedNode { .. })
+    ));
+
+    let non_pure = PureSubdag {
+        region: r,
+        root_node: bad_nid,
+        root_value: p1,
+        root_type: ZirType::Int,
+        node_ids: vec![bad_nid],
+        prim_op_count: 1,
+        var_values: vec![],
+        var_types: vec![],
+    };
+    let mut eg3 = EGraph::with_capacity(32, EGraphLimits::default())?;
+    assert!(matches!(
+        lower_pure_subdag_to_egraph(&m, &non_pure, &mut eg3, false),
+        Err(ZirBridgeError::UnsupportedNode { .. })
+    ));
+
+    let missing_root = PureSubdag {
+        region: r,
+        root_node: sds[0].root_node,
+        root_value: ValueId(99_999),
+        root_type: ZirType::Int,
+        node_ids: vec![],
+        prim_op_count: 0,
+        var_values: vec![],
+        var_types: vec![],
+    };
+    let mut eg4 = EGraph::with_capacity(32, EGraphLimits::default())?;
+    assert!(matches!(
+        lower_pure_subdag_to_egraph(&m, &missing_root, &mut eg4, false),
+        Err(ZirBridgeError::UnsupportedNode { .. })
+    ));
+    Ok(())
+}

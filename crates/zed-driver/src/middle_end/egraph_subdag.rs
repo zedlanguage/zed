@@ -192,3 +192,43 @@ pub(super) fn region_has_ac_op(module: &ZirModule, region: &Region) -> bool {
         })
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use zed_num::Int;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec};
+
+    use super::*;
+
+    #[test]
+    fn subdag_pass_handles_empty_missing_and_cryptosafe_candidates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let fi = EdgeFact::typed(ZirType::Int);
+        let (fid, r, ps) =
+            b.begin_function(it.intern("cs_sub"), &[ParamSpec::new(fi.clone())], true, sp)?;
+        b.set_entry(fid);
+        let (_, z) = b.emit_const(r, ConstVal::Int(Int::zero()), fi.clone(), sp)?;
+        let (_, s1) = b.emit_prim(r, PrimOp::Add, &[ps[0], z], fi.clone(), sp)?;
+        let (_, s2) = b.emit_prim(r, PrimOp::Add, &[s1, z], fi, sp)?;
+        b.set_region_results(r, &[s2])?;
+        let m = b.finish();
+        let cfg = EGraphPassConfig::default();
+        let (mut funcs, mut merges, mut replaced, mut sccs, mut certs) = (0, 0, 0, 0, Vec::new());
+        let mut acc = SubdagAccum {
+            funcs: &mut funcs,
+            merges: &mut merges,
+            replaced_funcs: &mut replaced,
+            newton_sccs: &mut sccs,
+            certs: &mut certs,
+        };
+        assert!(run_subdag_pass(&m, &[], &cfg, &it, &mut acc)?.is_none());
+        let out = run_subdag_pass(&m, &[(FuncId(99), false), (fid, true)], &cfg, &it, &mut acc)?;
+        assert!(out.is_some());
+        assert_eq!(funcs, 1);
+        assert!(certs.iter().all(|c| c.is_cryptosafe));
+        Ok(())
+    }
+}

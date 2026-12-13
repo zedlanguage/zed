@@ -382,3 +382,15 @@ pub(crate) fn emit_flat_map_get_fast<M: Module>(
     let (rt, rp) = (ps[0], ps[1]);
     unbox_from_word(&mut fl.builder, out_repr, rt, rp)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn const_mix64_runtime_matches_compile_time_eval() {
+        assert_eq!(const_mix64(0), 0);
+        assert_eq!(const_mix64(1), const { const_mix64(1) });
+        assert_ne!(const_mix64(0x517c_c1b7_2722_0a95), 0);
+    }
+}
