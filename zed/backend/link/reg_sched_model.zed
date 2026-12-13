@@ -6,7 +6,7 @@
 
 import abi_spec.{AbiSpec, IsaKind, abi_spec_for, target_from_index};
 
-import link_bytes.{contains, gb};
+import link_bytes.{argsort, contains, gb};
 
 /// Operand shape of the ISA's arithmetic instructions.
 type OperandForm = #twoAddress | #threeAddress | #stackMachine;
@@ -244,10 +244,11 @@ sched_critical_path(m: ArchSchedModel, classes: [int], dep_src: [int], dep_dst: 
     p' = p.push(gb(m.latency, gb(classes, i)));
   }.p;
   // Edges are relaxed in descending producer order so each consumer is final before its producers read it.
+  perm = argsort(dep_src);
   loop k {
     initial .pr = base;
     while k < dep_src.len;
-    e = dep_src.len - 1 - k;
+    e = gb(perm, dep_src.len - 1 - k);
     s = gb(dep_src, e);
     cand = gb(m.latency, gb(classes, s)) + gb(pr, gb(dep_dst, e));
     pr' = if s >= 0 && s < pr.len && cand > gb(pr, s) { pr.set(s, cand) else #outOfBounds -> [] } else { pr };
@@ -277,7 +278,15 @@ sched_ct_move_ok(m: ArchSchedModel, secret: bool, from: int, to: int, barrier_po
 /// ## Returns
 /// Flat triples `(op, a, b)`: `op = 0` is `mov a <- b`, `op = 1` is `xchg a, b`.
 par_copy_sequentialize(rm: ArchRegModel, dsts: [int], srcs: [int]) -> [int] {
-  scratch = gb(rm.par_copy_scratch, 0);
+  max_loc = loop i {
+    initial .m = -1;
+    while i < dsts.len;
+    di = gb(dsts, i);
+    si = gb(srcs, i);
+    hi = if di > si then di else si;
+    m' = if hi > m then hi else m;
+  }.m;
+  scratch = if rm.par_copy_mode == #locals then max_loc + 1 else gb(rm.par_copy_scratch, 0);
   use_swap = rm.par_copy_mode == #swap;
   n = dsts.len;
   loop step {

@@ -4,7 +4,20 @@
 //!
 //! Pure module (`PortCaps = []`).
 
-import link_bytes.{append, argsort, gb, pad_to, push_cstr, push_u16, push_u32, push_u64, read_u16};
+import link_bytes.{
+  align_up,
+  append,
+  argsort,
+  fill,
+  gb,
+  pad_len,
+  pad_to,
+  push_cstr,
+  push_u16,
+  push_u32,
+  push_u64,
+  read_u16,
+};
 
 import unit_image.{ImportOrder, UnitImage, lib_name};
 
@@ -52,7 +65,8 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
     while k < n;
     s' = s.push(k + gb(groups, k));
   }.s;
-  ilt_rva = idt_rva + 20 * (ng + 1);
+  idt_pad = align_up(idt_rva + 20 * (ng + 1), 8) - idt_rva;
+  ilt_rva = idt_rva + idt_pad;
   hn_rva = ilt_rva + 8 * entries;
   hn = loop k {
     initial .bytes: [int] = [];
@@ -98,7 +112,7 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
       iat_rva + 8 * slot,
     );
   }.d;
-  ImportTables(slot_index:, entries:, idt:, ilt: thunks, iat: thunks, names: dll.bytes)
+  ImportTables(slot_index:, entries:, idt: pad_len(idt, idt_pad), ilt: thunks, iat: thunks, names: dll.bytes)
 }
 
 /// x64 `UNWIND_INFO` for a `push rbp` / `sub rsp, N` prologue (`UWOP_PUSH_NONVOL`, `UWOP_ALLOC_SMALL/LARGE`).
@@ -108,10 +122,8 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
 /// - [frame]: Stack allocation after the optional `push rbp`.
 /// - [fp]: `1` when the prologue begins with `push rbp`.
 pe_unwind_x64(prolog: int, frame: int, fp: int) -> [int] {
-  alloc = if frame <= 0 then [] else if frame <= 128 then [
-    prolog,
-    2 + 16 * ((frame - 8) div 8),
-  ] else push_u16([prolog, 1], frame div 8);
+  alloc = if frame <= 0 then [] else if frame <= 128 then [prolog, 2 + 16 * ((frame - 8) div 8)] else if frame
+    <= 524280 then push_u16([prolog, 1], frame div 8) else push_u32([prolog, 17], frame);
   codes = append(alloc, if fp == 1 then [1, 80] else []);
   ncodes = codes.len div 2;
   pad_to(append([1, prolog, ncodes, 0], codes), 4)
@@ -125,10 +137,16 @@ pe_unwind_x64(prolog: int, frame: int, fp: int) -> [int] {
 /// - [fp]: `1` when the prologue is `stp x29, x30, [sp, #-16]!; mov x29, sp`.
 pe_unwind_arm64(fn_len: int, frame: int, fp: int) -> [int] {
   extra = frame - (if fp == 1 then 16 else 0);
-  // `alloc_s` (`000xxxxx`), `set_fp` (`0xE1`), `save_fplr_x` (`0x81`: 16 bytes), `end` (`0xE4`), `nop` pad.
-  c0 = if extra > 0 then [bitAnd(extra div 16, 31)] else [];
-  codes = pad_to(append(c0, if fp == 1 then [225, 129, 228] else [228]).push(227), 4);
-  hdr = fn_len div 4 + shl(1, 21) + shl(if fp == 1 then 1 else 0, 22) + shl(codes.len div 4, 27);
+  q = extra div 16;
+  c0 = if extra <= 0 then [] else if q < 32 then [q] else if q < 2048 then [
+    192 + shr(q, 8),
+    bitAnd(q, 255),
+  ] else [224, bitAnd(shr(q, 16), 255), bitAnd(shr(q, 8), 255), bitAnd(q, 255)];
+  raw = append(c0, if fp == 1 then [225, 129, 228] else [228]);
+  rem = raw.len mod 4;
+  codes = if rem == 0 then raw else append(raw, fill(4 - rem, 227));
+  ep_idx = if fp == 1 then c0.len else 0;
+  hdr = fn_len div 4 + shl(1, 21) + shl(ep_idx, 22) + shl(codes.len div 4, 27);
   append(push_u32([], hdr), codes)
 }
 

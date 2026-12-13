@@ -180,29 +180,31 @@ local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
     while i < na;
     g' = if gb(gp.has_slot, i) == 1 then patch_u64(g, 8 * gb(gp.slot_of, i), gb(bl.addr, i)) else g;
   }.g;
-  text0 = write_veneers(img, syms, tl.lay.bytes, text_va);
   data0 = append(pad_len(dl.bytes, got_rel), got);
-  match apply_section_relocs(img, gc, SEC_TEXT, text_va, text0, syms) {
+  match write_veneers(img, syms, tl.lay.bytes, text_va) {
     #relocOverflow -> #linkError,
-    text -> match apply_section_relocs(img, gc, SEC_RODATA, ro_va, ro.bytes, syms) {
+    text0 -> match apply_section_relocs(img, gc, SEC_TEXT, text_va, text0, syms) {
       #relocOverflow -> #linkError,
-      rodata -> match apply_section_relocs(img, gc, SEC_DATA, d_va, data0, syms) {
+      text -> match apply_section_relocs(img, gc, SEC_RODATA, ro_va, ro.bytes, syms) {
         #relocOverflow -> #linkError,
-        data -> ElfLayout(
-          machine: if a64 then 183 else 62,
-          page:,
-          entry: gb(bl.addr, img.entry),
-          text:,
-          rodata:,
-          data:,
-          text_va:,
-          ro_off:,
-          ro_va:,
-          d_off:,
-          d_va:,
-          bss_va:,
-          bss_size: bl.size,
-        ),
+        rodata -> match apply_section_relocs(img, gc, SEC_DATA, d_va, data0, syms) {
+          #relocOverflow -> #linkError,
+          data -> ElfLayout(
+            machine: if a64 then 183 else 62,
+            page:,
+            entry: gb(bl.addr, img.entry),
+            text:,
+            rodata:,
+            data:,
+            text_va:,
+            ro_off:,
+            ro_va:,
+            d_off:,
+            d_va:,
+            bss_va:,
+            bss_size: bl.size,
+          ),
+        },
       },
     },
   }

@@ -26,7 +26,7 @@ local PAGE_START_NONE = 65535;
 /// - [addr]: Virtual address of each pointer slot.
 /// - [bind]: `1` for `DYLD_CHAINED_PTR_64_BIND`, `0` for `DYLD_CHAINED_PTR_64_REBASE`.
 /// - [value]: Import ordinal (bind) or runtime target offset from the Mach-O header (rebase).
-struct ChainedFixups { addr: [int], bind: [int], value: [int] }
+struct ChainedFixups { addr: [int], bind: [int], value: [int], addend: [int] }
 
 /// Writes one 64-bit chained pointer (`bind` bit 63, `next` bits 51..62) as two little-endian words.
 ///
@@ -36,8 +36,11 @@ struct ChainedFixups { addr: [int], bind: [int], value: [int] }
 /// - [bind]: `1` for bind, `0` for rebase.
 /// - [value]: Ordinal (24 bits) or rebase target (36 bits).
 /// - [next]: Stride to the next fixup in 4-byte units (`0` ends the chain).
-local chain_word(buf: [int], pos: int, bind: int, value: int, next: int) -> [int] {
-  lo = if bind == 1 then bitAnd(value, 16777215) else bitAnd(value, 4294967295);
+local chain_word(buf: [int], pos: int, bind: int, value: int, addend: int, next: int) -> [int] {
+  lo = if bind == 1 then bitAnd(value, 16777215) + shl(bitAnd(addend, 255), 24) else bitAnd(
+    value,
+    4294967295,
+  );
   hi = if bind == 1 then 2147483648 + shl(next, 19) else bitAnd(shr(value, 32), 15) + shl(next, 19);
   patch_u32(patch_u32(buf, pos, lo), pos + 4, hi)
 }
@@ -58,7 +61,14 @@ encode_segment_chains(fx: ChainedFixups, content: [int], seg_va: int) -> [int] =
     && nxt < seg_va + content.len
     && (nxt - seg_va) div MACHO_PAGE == (a - seg_va) div MACHO_PAGE;
   stride = if same_page then (nxt - a) div 4 else 0;
-  out' = if inside then chain_word(out, a - seg_va, gb(fx.bind, j), gb(fx.value, j), stride) else out;
+  out' = if inside then chain_word(
+    out,
+    a - seg_va,
+    gb(fx.bind, j),
+    gb(fx.value, j),
+    gb(fx.addend, j),
+    stride,
+  ) else out;
 }.out;
 
 /// Builds one `dyld_chained_starts_in_segment` record (unpadded).

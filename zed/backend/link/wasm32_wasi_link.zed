@@ -129,7 +129,11 @@ local patch_code_relocs(
         };
       } else if kind == R_WASM_MEM_ADDR {
         addr = gb(atom_addr, tgt) + add;
-        if ext != TGT_ATOM || off + 5 > buf.len {
+        if ext != TGT_ATOM
+          || gb(img.atom_sect, tgt) == SEC_TEXT
+          || off + 5 > buf.len
+          || addr < -2147483648
+          || addr > 4294967295 {
           ok' = false;
         } else {
           buf' = patch_sleb5(buf, off, addr);
@@ -162,7 +166,11 @@ local patch_data_relocs(
       ext = gb(img.rel_ext, r);
       add = gb(img.rel_add, r);
       pos = gb(atom_addr, aid) - sect_base + gb(img.rel_off, r);
-      if kind != R_WASM_ADDR_I32 || ext != TGT_ATOM || pos < 0 || pos + 4 > out.len {
+      if kind != R_WASM_ADDR_I32
+        || ext != TGT_ATOM
+        || gb(img.atom_sect, tgt) == SEC_TEXT
+        || pos < 0
+        || pos + 4 > out.len {
         ok' = false;
       } else {
         out' = patch_u32(out, pos, gb(atom_addr, tgt) + add);
@@ -172,6 +180,27 @@ local patch_data_relocs(
   if res.ok then res.out else #linkError
 }
 
+/// Patches every live code atom body in [fn_ids].
+local patch_all_bodies(img: UnitImage, fn_ids: [int], fn_fmap: [int], imp_fmap: [int], addr: [int]) -> [[int]]
+  | #linkError {
+  r = loop k {
+    initial .out: [[int]] = [];
+    initial .ok = true;
+    while k < fn_ids.len && ok;
+    aid = gb(fn_ids, k);
+    raw = append_range([], img.bytes, gb(img.atom_start, aid), gb(img.atom_size, aid));
+    match patch_code_relocs(img, aid, raw, fn_fmap, imp_fmap, addr) {
+      #linkError -> {
+        ok' = false;
+      },
+      patched -> {
+        out' = out.push(patched);
+      },
+    };
+  };
+  if r.ok then r.out else #linkError
+}
+
 /// Plans Wasm32 WASI indices, linear memory layout, deduplicated types, and patched code/data bytes.
 local wasm_plan(img: UnitImage, gc: GcResult) -> WasmPlan | #linkError {
   imps = loop i {
@@ -179,13 +208,19 @@ local wasm_plan(img: UnitImage, gc: GcResult) -> WasmPlan | #linkError {
     initial .tkeys: [int] = [];
     initial .tidxs: [int] = [];
     initial .fmap = fill(img.imp_lib.len, -1);
-    while i < img.imp_lib.len;
+    initial .ok = true;
+    while i < img.imp_lib.len && ok;
     if gb(gc.imp_live, i) != 0 {
-      (tk2, ti) = intern_type_key(tkeys, gb(img.imp_wasm_type, i));
-      fmap' = sb(fmap, i, ids.len);
-      ids' = ids.push(i);
-      tkeys' = tk2;
-      tidxs' = tidxs.push(ti);
+      ty = gb(img.imp_wasm_type, i);
+      if ty < 0 {
+        ok' = false;
+      } else {
+        (tk2, ti) = intern_type_key(tkeys, ty);
+        fmap' = sb(fmap, i, ids.len);
+        ids' = ids.push(i);
+        tkeys' = tk2;
+        tidxs' = tidxs.push(ti);
+      };
     };
   };
   fns = loop a {
@@ -193,60 +228,54 @@ local wasm_plan(img: UnitImage, gc: GcResult) -> WasmPlan | #linkError {
     initial .tkeys = imps.tkeys;
     initial .tidxs: [int] = [];
     initial .fmap = fill(img.atom_sect.len, -1);
-    while a < img.atom_sect.len;
+    initial .ok = imps.ok;
+    while a < img.atom_sect.len && ok;
     if gb(gc.atom_live, a) != 0 && gb(img.atom_sect, a) == SEC_TEXT {
-      (tk2, ti) = intern_type_key(tkeys, gb(img.atom_wasm_type, a));
-      fmap' = sb(fmap, a, imps.ids.len + ids.len);
-      ids' = ids.push(a);
-      tkeys' = tk2;
-      tidxs' = tidxs.push(ti);
+      ty = gb(img.atom_wasm_type, a);
+      if ty < 0 {
+        ok' = false;
+      } else {
+        (tk2, ti) = intern_type_key(tkeys, ty);
+        fmap' = sb(fmap, a, imps.ids.len + ids.len);
+        ids' = ids.push(a);
+        tkeys' = tk2;
+        tidxs' = tidxs.push(ti);
+      };
     };
   };
   entry_fidx = gb(fns.fmap, img.entry);
-  if entry_fidx < 0 { #linkError } else {
-    a0 = fill(img.atom_sect.len, 0);
-    ro = ui_layout_section(img, gc, SEC_RODATA, WASM_DATA_BASE, a0);
-    d_base = align_up(WASM_DATA_BASE + ro.size, 16);
-    da = ui_layout_section(img, gc, SEC_DATA, d_base, ro.addr);
-    b_base = align_up(d_base + da.size, 16);
-    bs = ui_layout_section(img, gc, SEC_BSS, b_base, da.addr);
-    mem_end = align_up(b_base + bs.size, WASM_PAGE_SIZE);
-    mem_pages = if mem_end < WASM_PAGE_SIZE * 2 then 2 else mem_end div WASM_PAGE_SIZE;
+  a0 = fill(img.atom_sect.len, 0);
+  ro = ui_layout_section(img, gc, SEC_RODATA, WASM_DATA_BASE, a0);
+  d_base = align_up(WASM_DATA_BASE + ro.size, 16);
+  da = ui_layout_section(img, gc, SEC_DATA, d_base, ro.addr);
+  b_base = align_up(d_base + da.size, 16);
+  bs = ui_layout_section(img, gc, SEC_BSS, b_base, da.addr);
+  mem_end = align_up(b_base + bs.size, WASM_PAGE_SIZE);
+  mem_pages = if mem_end < WASM_PAGE_SIZE * 2 then 2 else mem_end div WASM_PAGE_SIZE;
+  if !fns.ok || entry_fidx < 0 || gb(img.atom_wasm_type, img.entry) != 0 || mem_pages > 65536 {
+    #linkError
+  } else {
     match patch_data_relocs(img, SEC_RODATA, WASM_DATA_BASE, ro.bytes, gc.atom_live, bs.addr) {
       #linkError -> #linkError,
       ro_patched -> match patch_data_relocs(img, SEC_DATA, d_base, da.bytes, gc.atom_live, bs.addr) {
         #linkError -> #linkError,
         da_patched -> {
-          bodies = loop k {
-            initial .out: [[int]] = [];
-            initial .ok = true;
-            while k < fns.ids.len && ok;
-            aid = gb(fns.ids, k);
-            raw = append_range([], img.bytes, gb(img.atom_start, aid), gb(img.atom_size, aid));
-            match patch_code_relocs(img, aid, raw, fns.fmap, imps.fmap, bs.addr) {
-              #linkError -> {
-                ok' = false;
-              },
-              patched -> {
-                out' = out.push(patched);
-              },
-            };
-          };
-          if !bodies.ok { #linkError } else {
-            WasmPlan(
+          match patch_all_bodies(img, fns.ids, fns.fmap, imps.fmap, bs.addr) {
+            #linkError -> #linkError,
+            fn_bodies -> WasmPlan(
               type_keys: fns.tkeys,
               imp_ids: imps.ids,
               imp_tidx: imps.tidxs,
               fn_ids: fns.ids,
               fn_tidx: fns.tidxs,
-              fn_bodies: bodies.out,
+              fn_bodies:,
               entry_fidx:,
               ro_addr: WASM_DATA_BASE,
               ro_bytes: ro_patched,
               data_addr: d_base,
               data_bytes: da_patched,
               mem_pages:,
-            )
+            ),
           }
         },
       },
@@ -310,11 +339,13 @@ local wasm_emit(img: UnitImage, p: WasmPlan) -> [int] {
   n_segs = (if p.ro_bytes.len > 0 then 1 else 0) + (if p.data_bytes.len > 0 then 1 else 0);
   if n_segs == 0 { h10 } else {
     d0 = push_uleb([], n_segs);
+    ro_s = if p.ro_addr >= 2147483648 then p.ro_addr - 4294967296 else p.ro_addr;
+    da_s = if p.data_addr >= 2147483648 then p.data_addr - 4294967296 else p.data_addr;
     d1 = if p.ro_bytes.len > 0 {
-      append(push_uleb(push_sleb(d0.push(0).push(65), p.ro_addr).push(11), p.ro_bytes.len), p.ro_bytes)
+      append(push_uleb(push_sleb(d0.push(0).push(65), ro_s).push(11), p.ro_bytes.len), p.ro_bytes)
     } else { d0 };
     d2 = if p.data_bytes.len > 0 {
-      append(push_uleb(push_sleb(d1.push(0).push(65), p.data_addr).push(11), p.data_bytes.len), p.data_bytes)
+      append(push_uleb(push_sleb(d1.push(0).push(65), da_s).push(11), p.data_bytes.len), p.data_bytes)
     } else { d1 };
     push_wasm_sec(h10, 11, d2)
   }

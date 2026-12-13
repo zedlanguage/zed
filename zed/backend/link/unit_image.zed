@@ -90,10 +90,7 @@ LIB_LIBSYSTEM = 4;
 /// Import module: `wasi_snapshot_preview1`.
 LIB_WASI = 5;
 
-/// Canonical name of an import library id.
-///
-/// ## Params
-/// - [lib]: Library id (`LIB_*`).
+/// Canonical name of an import library id (`LIB_*`).
 lib_name(lib: int) -> Utf8String = match lib {
   0 -> "kernel32.dll",
   1 -> "ws2_32.dll",
@@ -173,9 +170,6 @@ struct GcResult { atom_live: [int], imp_live: [int], live_count: int }
 struct SectLayout { order: [int], addr: [int], bytes: [int], size: int }
 
 /// Empty image for one ISA.
-///
-/// ## Params
-/// - [isa]: Instruction-set family.
 unit_image_new(isa: IsaKind) -> UnitImage = UnitImage(
   isa:,
   atom_name: [],
@@ -303,14 +297,32 @@ ui_set_entry(img: UnitImage, atom: int) -> UnitImage = img with {
 /// - [atom]: Exported atom.
 ui_add_root(img: UnitImage, atom: int) -> UnitImage = img with { roots = img.roots.push(atom) };
 
+/// Whether every element of [xs] equals [v].
+local all_eq(xs: [int], v: int) -> bool = loop i {
+  initial .ok = true;
+  while i < xs.len && ok;
+  ok' = gb(xs, i) == v;
+}.ok;
+
 /// Checks every atom range, relocation site, and target id (`#invalidImage` fails closed).
-///
-/// ## Params
-/// - [img]: Image to validate.
 ui_validate(img: UnitImage) -> #ok | #invalidImage {
   na = img.atom_sect.len;
+  nr = img.rel_kind.len;
+  ni = img.imp_lib.len;
+  nu = img.unw_atom.len;
+  lens_ok = all_eq(
+    [img.atom_start.len, img.atom_size.len, img.atom_align.len, img.atom_name.len, img.atom_wasm_type.len],
+    na,
+  )
+    && all_eq([img.rel_atom.len, img.rel_off.len, img.rel_tgt.len, img.rel_ext.len, img.rel_add.len], nr)
+    && all_eq([img.imp_name.len, img.imp_wasm_type.len], ni)
+    && all_eq([img.unw_prolog.len, img.unw_frame.len, img.unw_fp.len], nu);
   atoms_ok = loop i {
-    initial .ok = na > 0 && img.entry >= 0 && img.entry < na;
+    initial .ok = lens_ok
+      && na > 0
+      && img.entry >= 0
+      && img.entry < na
+      && gb(img.atom_sect, img.entry) == SEC_TEXT;
     while i < na && ok;
     s = gb(img.atom_sect, i);
     st = gb(img.atom_start, i);
@@ -319,22 +331,25 @@ ui_validate(img: UnitImage) -> #ok | #invalidImage {
       && s <= 3
       && sz >= 0
       && gb(img.atom_align, i) >= 1
-      && (s == SEC_BSS || st + sz <= img.bytes.len);
+      && (s == SEC_BSS || st >= 0 && st + sz <= img.bytes.len);
   }.ok;
   rels_ok = loop r {
     initial .ok = atoms_ok;
-    while r < img.rel_kind.len && ok;
+    while r < nr && ok;
     a = gb(img.rel_atom, r);
     o = gb(img.rel_off, r);
     t = gb(img.rel_tgt, r);
-    lim = if gb(img.rel_ext, r) == TGT_IMPORT then img.imp_lib.len else na;
+    ext = gb(img.rel_ext, r);
+    lim = if ext == TGT_IMPORT then ni else na;
     k = gb(img.rel_kind, r);
-    width = if k == R_X64_ABS64 || k == R_A64_ABS64 then 8 else if k == R_WASM_FUNC_IDX
+    w = if k == R_X64_ABS64 || k == R_A64_ABS64 then 8 else if k == R_WASM_FUNC_IDX
       || k == R_WASM_MEM_ADDR then 5 else 4;
     ok' = a >= 0
       && a < na
+      && gb(img.atom_sect, a) != SEC_BSS
+      && (ext == TGT_ATOM || ext == TGT_IMPORT)
       && o >= 0
-      && o + width <= gb(img.atom_size, a)
+      && o + w <= gb(img.atom_size, a)
       && t >= 0
       && t < lim
       && k >= 1
@@ -342,20 +357,15 @@ ui_validate(img: UnitImage) -> #ok | #invalidImage {
   }.ok;
   unw_ok = loop u {
     initial .ok = rels_ok;
-    while u < img.unw_atom.len && ok;
+    while u < nu && ok;
     a = gb(img.unw_atom, u);
-    ok' = a >= 0
-      && a < na
-      && gb(img.atom_sect, a) == SEC_TEXT
-      && gb(img.unw_prolog, u) <= gb(img.atom_size, a);
+    p = gb(img.unw_prolog, u);
+    ok' = a >= 0 && a < na && gb(img.atom_sect, a) == SEC_TEXT && p >= 0 && p <= gb(img.atom_size, a);
   }.ok;
   if unw_ok then #ok else #invalidImage
 }
 
 /// Deterministic `--gc-sections` mark-sweep from the entry and every export over atom-to-atom relocations.
-///
-/// ## Params
-/// - [img]: Validated image.
 ui_gc_sections(img: UnitImage) -> GcResult {
   na = img.atom_sect.len;
   nr = img.rel_kind.len;
@@ -435,7 +445,7 @@ ui_layout_section(img: UnitImage, gc: GcResult, sect: int, base: int, addr_in: [
     initial .size = 0;
     while i < img.atom_sect.len;
     take = gb(gc.atom_live, i) == 1 && gb(img.atom_sect, i) == sect;
-    at = align_up(size, gb(img.atom_align, i));
+    at = align_up(base + size, gb(img.atom_align, i)) - base;
     padded = if take && sect != SEC_BSS then append(bytes, fill(at - size, 0)) else bytes;
     st = gb(img.atom_start, i);
     sz = gb(img.atom_size, i);
@@ -451,11 +461,6 @@ ui_layout_section(img: UnitImage, gc: GcResult, sect: int, base: int, addr_in: [
 }
 
 /// Number of live atoms in one section class.
-///
-/// ## Params
-/// - [img]: Image.
-/// - [gc]: Reachability result.
-/// - [sect]: Section class.
 ui_live_in_section(img: UnitImage, gc: GcResult, sect: int) -> int = loop i {
   initial .n = 0;
   while i < img.atom_sect.len;
@@ -470,10 +475,6 @@ ui_live_in_section(img: UnitImage, gc: GcResult, sect: int) -> int = loop i {
 struct ImportOrder { order: [int], rank: [int] }
 
 /// Orders the live imports by library then id (deterministic IAT / GOT / chained-import ordinals).
-///
-/// ## Params
-/// - [img]: Image.
-/// - [gc]: Reachability result.
 ui_import_order(img: UnitImage, gc: GcResult) -> ImportOrder {
   ids = loop i {
     initial .out: [int] = [];

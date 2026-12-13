@@ -267,35 +267,56 @@ fn r10_cross_linkers_hygiene_loc_fmt_and_4way_parity() -> TestRes {
         rep.aot_size_bytes
     );
 
-    // 4-way `< 1 MB` stripped AOT ELF parity for Mach-O64 (+ SHA-256 codesign) and PE32+.
-    let linked_macho_pe = link_program_source(
+    // 4-way `< 1 MB` stripped AOT ELF parity for Mach-O64 (+ SHA-256 ad-hoc codesign).
+    let linked_macho = link_program_source(
         "import macho64_link.{macho64_link};\n\
-         import pe_coff_link.{pe_coff_link};\n\
          import link_demos.{demo_x64_macos};\n\
-         import link_demos_win.{demo_x64_windows};\n\
-         main() -> (int, int) {\n\
+         main() -> int {\n\
            b2 = macho64_link(demo_x64_macos(), \"org.zedlang.demo\") else #linkError -> [];\n\
-           b4 = pe_coff_link(demo_x64_windows()) else #linkError -> [];\n\
-           (b2.len, b4.len)\n\
+           b2.len\n\
          }\n",
     )?;
-    let rep_mp = verify_differential_with_mode(
-        "r10_macho_pe_linkers_4way",
-        &linked_macho_pe,
+    let rep_m = verify_differential_with_mode(
+        "r10_macho64_linker_4way",
+        &linked_macho,
         &OracleConfig::default(),
         DotAssign,
     )?;
-    assert_eq!(rep_mp.kernel_canonical, rep_mp.jit_pre_pe_canonical);
-    assert_eq!(rep_mp.kernel_canonical, rep_mp.jit_post_pe_canonical);
-    assert_eq!(rep_mp.kernel_canonical, rep_mp.aot_canonical);
+    assert_eq!(rep_m.kernel_canonical, rep_m.jit_pre_pe_canonical);
+    assert_eq!(rep_m.kernel_canonical, rep_m.jit_post_pe_canonical);
+    assert_eq!(rep_m.kernel_canonical, rep_m.aot_canonical);
     assert!(
-        rep_mp.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
-        "stripped Mach-O/PE AOT ELF {} B >= 1 MB",
-        rep_mp.aot_size_bytes
+        rep_m.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "stripped Mach-O AOT ELF {} B >= 1 MB",
+        rep_m.aot_size_bytes
+    );
+
+    // 4-way `< 1 MB` stripped AOT ELF parity for PE32+ (Windows x64).
+    let linked_pe = link_program_source(
+        "import pe_coff_link.{pe_coff_link};\n\
+         import link_demos_win.{demo_x64_windows};\n\
+         main() -> int {\n\
+           b4 = pe_coff_link(demo_x64_windows()) else #linkError -> [];\n\
+           b4.len\n\
+         }\n",
+    )?;
+    let rep_p = verify_differential_with_mode(
+        "r10_pe32_linker_4way",
+        &linked_pe,
+        &OracleConfig::default(),
+        DotAssign,
+    )?;
+    assert_eq!(rep_p.kernel_canonical, rep_p.jit_pre_pe_canonical);
+    assert_eq!(rep_p.kernel_canonical, rep_p.jit_post_pe_canonical);
+    assert_eq!(rep_p.kernel_canonical, rep_p.aot_canonical);
+    assert!(
+        rep_p.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "stripped PE32+ AOT ELF {} B >= 1 MB",
+        rep_p.aot_size_bytes
     );
     eprintln!(
-        "[r10_cross_target_linkers] 17 modules 0-drift, 4-way parity OK, stripped AOT elf/wasm={} B macho/pe={} B",
-        rep.aot_size_bytes, rep_mp.aot_size_bytes
+        "[r10_cross_target_linkers] 17 modules 0-drift, 4-way parity OK, stripped AOT elf/wasm={} B macho={} B pe={} B",
+        rep.aot_size_bytes, rep_m.aot_size_bytes, rep_p.aot_size_bytes
     );
     Ok(())
 }

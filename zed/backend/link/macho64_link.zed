@@ -85,27 +85,32 @@ local collect_fixups(
     initial .a: [int] = [];
     initial .b: [int] = [];
     initial .v: [int] = [];
+    initial .d: [int] = [];
     while k < nimp;
     a' = a.push(got_va + 8 * k);
     b' = b.push(1);
     v' = v.push(k);
+    d' = d.push(0);
   };
   locals = loop i {
     initial .a = binds.a;
     initial .b = binds.b;
     initial .v = binds.v;
+    initial .d = binds.d;
     while i < local_got.len;
     g = gb(local_got, i);
     if g != 0 {
       a' = a.push(g);
       b' = b.push(0);
       v' = v.push(gb(syms.atom_addr, i) - MACHO_BASE);
+      d' = d.push(0);
     };
   };
   all = loop r {
     initial .a = locals.a;
     initial .b = locals.b;
     initial .v = locals.v;
+    initial .d = locals.d;
     while r < img.rel_kind.len;
     at = gb(img.rel_atom, r);
     if gb(gc.atom_live, at) == 1 && is_abs64(gb(img.rel_kind, r)) {
@@ -117,6 +122,7 @@ local collect_fixups(
           + gb(img.rel_add, r)
           - MACHO_BASE,
       );
+      d' = d.push(if ext then gb(img.rel_add, r) else 0);
     };
   };
   perm = argsort(all.a);
@@ -124,13 +130,49 @@ local collect_fixups(
     initial .a: [int] = [];
     initial .b: [int] = [];
     initial .v: [int] = [];
+    initial .d: [int] = [];
     while j < perm.len;
     p = gb(perm, j);
     a' = a.push(gb(all.a, p));
     b' = b.push(gb(all.b, p));
     v' = v.push(gb(all.v, p));
+    d' = d.push(gb(all.d, p));
   };
-  ChainedFixups(addr: sorted.a, bind: sorted.b, value: sorted.v)
+  ChainedFixups(addr: sorted.a, bind: sorted.b, value: sorted.v, addend: sorted.d)
+}
+
+/// Validates chained-fixup alignment, non-overlap, page boundaries, and 8-bit bind addends.
+local fixups_valid(fx: ChainedFixups, d_va: int, d_end: int) -> bool = loop j {
+  initial .ok = true;
+  while j < fx.addr.len && ok;
+  a = gb(fx.addr, j);
+  ad = gb(fx.addend, j);
+  ad_ok = gb(fx.bind, j) == 0 || ad >= 0 && ad <= 255;
+  in_d = a >= d_va && a < d_end;
+  d_ok = !in_d
+    || bitAnd(a - d_va, 3) == 0
+      && a + 8 <= d_end
+      && (a - d_va) mod MACHO_PAGE <= MACHO_PAGE - 8
+      && (j + 1 >= fx.addr.len || gb(fx.addr, j + 1) - a >= 8);
+  ok' = ad_ok && d_ok;
+}.ok;
+
+/// Encodes all [nimp] Mach-O import stubs at [stubs_off] targeting [got_va].
+local build_stubs(a64: bool, nimp: int, stubs_off: int, stub_sz: int, got_va: int) -> [int] | #linkError {
+  r = loop k {
+    initial .out: [int] = [];
+    initial .ok = true;
+    while k < nimp && ok;
+    match import_stub(a64, MACHO_BASE + stubs_off + stub_sz * k, got_va + 8 * k) {
+      #relocOverflow -> {
+        ok' = false;
+      },
+      sb -> {
+        out' = append(out, sb);
+      },
+    };
+  };
+  if r.ok then r.out else #linkError
 }
 
 /// Plans segments, stubs, GOT, relocations, and chained fixups.
@@ -157,8 +199,9 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
   dl = ui_layout_section(img, gc, SEC_DATA, d_va, ro.addr);
   bss_va = align_up(d_va + dl.size, 16);
   bl = ui_layout_section(img, gc, SEC_BSS, bss_va, dl.addr);
-  d_file = align_up(dl.size + 1, MACHO_PAGE);
-  d_vm = align_up(bss_va + bl.size - d_va, MACHO_PAGE);
+  d_file = if dl.size == 0 then MACHO_PAGE else align_up(dl.size, MACHO_PAGE);
+  d_vm_raw = align_up(bss_va + bl.size - d_va, MACHO_PAGE);
+  d_vm = if d_vm_raw < d_file then d_file else d_vm_raw;
   imp_call = loop i {
     initial .out: [int] = [];
     while i < img.imp_lib.len;
@@ -177,11 +220,7 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
     imp_slot:,
     veneer: fill(img.rel_kind.len, 0),
   );
-  stubs = loop k {
-    initial .out: [int] = [];
-    while k < nimp;
-    out' = append(out, import_stub(a64, MACHO_BASE + stubs_off + stub_sz * k, got_va + 8 * k));
-  }.out;
+  stubs_res = build_stubs(a64, nimp, stubs_off, stub_sz, got_va);
   fx = collect_fixups(img, gc, syms, nimp, got_va, local_got);
   names = loop k {
     initial .out: [Utf8String] = [];
@@ -195,41 +234,44 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
     [MACHO_BASE, text_seg, dc_size, d_vm, 0],
     names,
   );
-  if has_text_abs(img, gc) { #linkError } else {
-    match apply_section_relocs(img, gc, SEC_TEXT, MACHO_BASE + MACHO_HDR_END, tl.bytes, syms) {
-      #relocOverflow -> #linkError,
-      text -> match apply_section_relocs(img, gc, SEC_RODATA, MACHO_BASE + const_off, ro.bytes, syms) {
+  if has_text_abs(img, gc) || !fixups_valid(fx, d_va, d_va + dl.size) { #linkError } else {
+    match stubs_res {
+      #linkError -> #linkError,
+      stubs -> match apply_section_relocs(img, gc, SEC_TEXT, MACHO_BASE + MACHO_HDR_END, tl.bytes, syms) {
         #relocOverflow -> #linkError,
-        rodata -> match apply_section_relocs(img, gc, SEC_DATA, d_va, dl.bytes, syms) {
+        text -> match apply_section_relocs(img, gc, SEC_RODATA, MACHO_BASE + const_off, ro.bytes, syms) {
           #relocOverflow -> #linkError,
-          data0 -> {
-            data = encode_segment_chains(fx, data0, d_va);
-            blob_text = append(
-              pad_len(append(pad_len(text, stubs_off - MACHO_HDR_END), stubs), const_off - MACHO_HDR_END),
-              rodata,
-            );
-            MachoLayout(
-              a64:,
-              entry_off: gb(bl.addr, img.entry) - MACHO_BASE,
-              text_size: tl.size,
-              stubs_off:,
-              stub_sz:,
-              nstubs: nimp,
-              const_off:,
-              const_size: ro.size,
-              text_seg:,
-              text_blob: blob_text,
-              dc_size:,
-              got:,
-              d_file:,
-              d_vm:,
-              data:,
-              bss_va:,
-              bss_size: bl.size,
-              fixups: blob,
-              uuid: sha256_bytes(append(append(blob_text, got), data)),
-              ident:,
-            )
+          rodata -> match apply_section_relocs(img, gc, SEC_DATA, d_va, dl.bytes, syms) {
+            #relocOverflow -> #linkError,
+            data0 -> {
+              data = encode_segment_chains(fx, data0, d_va);
+              blob_text = append(
+                pad_len(append(pad_len(text, stubs_off - MACHO_HDR_END), stubs), const_off - MACHO_HDR_END),
+                rodata,
+              );
+              MachoLayout(
+                a64:,
+                entry_off: gb(bl.addr, img.entry) - MACHO_BASE,
+                text_size: tl.size,
+                stubs_off:,
+                stub_sz:,
+                nstubs: nimp,
+                const_off:,
+                const_size: ro.size,
+                text_seg:,
+                text_blob: blob_text,
+                dc_size:,
+                got:,
+                d_file:,
+                d_vm:,
+                data:,
+                bss_va:,
+                bss_size: bl.size,
+                fixups: blob,
+                uuid: sha256_bytes(append(append(blob_text, got), data)),
+                ident:,
+              )
+            },
           },
         },
       },

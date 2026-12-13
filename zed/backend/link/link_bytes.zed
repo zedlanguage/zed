@@ -243,12 +243,15 @@ patch_uleb5(buf: [int], pos: int, v: int) -> [int] = loop i {
 /// - [buf]: Owned buffer.
 /// - [pos]: Byte offset of the 5-byte slot.
 /// - [v]: Signed 32-bit value.
-patch_sleb5(buf: [int], pos: int, v: int) -> [int] = loop i {
-  initial .out = buf;
-  while i < 5;
-  low = bitAnd(shr(v, i * 7), 127);
-  out' = sb(out, pos + i, if i < 4 then low + 128 else low);
-}.out;
+patch_sleb5(buf: [int], pos: int, v: int) -> [int] {
+  s = if v >= 2147483648 then v - 4294967296 else v;
+  loop i {
+    initial .out = buf;
+    while i < 5;
+    low = bitAnd(shr(s, i * 7), 127);
+    out' = sb(out, pos + i, if i < 4 then low + 128 else low);
+  }.out
+}
 
 /// Reads a 32-bit little-endian value at [pos].
 ///

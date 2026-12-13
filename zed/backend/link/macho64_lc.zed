@@ -166,7 +166,17 @@ local macho_segments(buf: [int], l: MachoLayout, le_off: int, le_size: int) -> [
   s3 = seg64(g1, "__DATA", MACHO_BASE + d_off, l.d_vm, d_off, l.d_file, 3, 2, 0);
   d1 = sect64(s3, "__data", "__DATA", MACHO_BASE + d_off, l.data.len, d_off, 3, 0, 0);
   d2 = sect64(d1, "__bss", "__DATA", l.bss_va, l.bss_size, 0, 4, 1, 0);
-  seg64(d2, "__LINKEDIT", MACHO_BASE + le_off, align_up(le_size, MACHO_PAGE), le_off, le_size, 1, 0, 0)
+  seg64(
+    d2,
+    "__LINKEDIT",
+    MACHO_BASE + d_off + l.d_vm,
+    align_up(le_size, MACHO_PAGE),
+    le_off,
+    le_size,
+    1,
+    0,
+    0,
+  )
 }
 
 /// Serializes `mach_header_64` plus all 15 load commands (`sizeofcmds = 1152`).

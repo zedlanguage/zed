@@ -181,7 +181,7 @@ local pe_addrs(img: UnitImage, gc: GcResult) -> PeAddrs {
   thunk_sz = if img.isa == #aarch64 then 12 else 8;
   tl = ui_layout_section(img, gc, SEC_TEXT, PE_BASE + PE_SECT_ALIGN, fill(na, 0));
   thunks_off = align_up(tl.size, 16);
-  rdata_rva = align_up(PE_SECT_ALIGN + thunks_off + io.order.len * thunk_sz, PE_SECT_ALIGN);
+  rdata_rva = align_up(PE_SECT_ALIGN + vsize(thunks_off + io.order.len * thunk_sz), PE_SECT_ALIGN);
   iat_size = 8 * pe_import_tables(img, io, 0, 0).entries;
   ro_in = align_up(iat_size, 16);
   ro = ui_layout_section(img, gc, SEC_RODATA, PE_BASE + rdata_rva + ro_in, tl.addr);
@@ -258,15 +258,22 @@ local pe_aux(img: UnitImage, gc: GcResult, a: PeAddrs) {
   a64 = img.isa == #aarch64;
   thunk_sz = if a64 then 12 else 8;
   got_base = PE_BASE + gb(a.offs, 6) + gb(a.offs, 7);
-  .thunks = loop k {
+  tr = loop k {
     initial .out: [int] = [];
-    while k < a.io.order.len;
+    initial .ok = true;
+    while k < a.io.order.len && ok;
     at = PE_BASE + PE_SECT_ALIGN + gb(a.offs, 0) + thunk_sz * k;
-    out' = pad_to(
-      append(out, import_stub(a64, at, PE_BASE + gb(a.offs, 1) + 8 * gb(a.it.slot_index, k))),
-      thunk_sz,
-    );
-  }.out;
+    match import_stub(a64, at, PE_BASE + gb(a.offs, 1) + 8 * gb(a.it.slot_index, k)) {
+      #relocOverflow -> {
+        ok' = false;
+      },
+      sb -> {
+        out' = pad_to(append(out, sb), thunk_sz);
+      },
+    };
+  };
+  .thunks = tr.out;
+  .thunks_ok = tr.ok;
   .got = loop i {
     initial .g = fill(8 * a.got_count, 0);
     while i < a.local_got.len;
@@ -294,6 +301,16 @@ local pe_aux(img: UnitImage, gc: GcResult, a: PeAddrs) {
 /// ## Params
 /// - [img]: Validated native image.
 /// - [gc]: Reachability result.
+local pe_unwind_ok(img: UnitImage, gc: GcResult) -> bool = loop u {
+  initial .ok = true;
+  while u < img.unw_atom.len && ok;
+  at = gb(img.unw_atom, u);
+  if img.isa == #aarch64 && gb(gc.atom_live, at) == 1 {
+    sz = gb(img.atom_size, at);
+    ok' = sz <= 1048572 && bitAnd(sz, 3) == 0;
+  };
+}.ok;
+
 local pe_plan(img: UnitImage, gc: GcResult) -> PeLayout | #linkError {
   a = pe_addrs(img, gc);
   syms = pe_syms(img, a);
@@ -301,45 +318,47 @@ local pe_plan(img: UnitImage, gc: GcResult) -> PeLayout | #linkError {
   o = a.offs;
   rdata_rva = gb(o, 1);
   data_rva = gb(o, 6);
-  match apply_section_relocs(img, gc, SEC_TEXT, PE_BASE + PE_SECT_ALIGN, a.text.bytes, syms) {
-    #relocOverflow -> #linkError,
-    text -> match apply_section_relocs(
-      img,
-      gc,
-      SEC_RODATA,
-      PE_BASE + rdata_rva + gb(o, 2),
-      a.ro.bytes,
-      syms,
-    ) {
+  if !aux.thunks_ok || !pe_unwind_ok(img, gc) { #linkError } else {
+    match apply_section_relocs(img, gc, SEC_TEXT, PE_BASE + PE_SECT_ALIGN, a.text.bytes, syms) {
       #relocOverflow -> #linkError,
-      rodata -> match apply_section_relocs(img, gc, SEC_DATA, PE_BASE + data_rva, a.dl.bytes, syms) {
+      text -> match apply_section_relocs(
+        img,
+        gc,
+        SEC_RODATA,
+        PE_BASE + rdata_rva + gb(o, 2),
+        a.ro.bytes,
+        syms,
+      ) {
         #relocOverflow -> #linkError,
-        data -> {
-          rd1 = append(pad_len(append(pad_len(a.it.iat, gb(o, 2)), rodata), gb(o, 3)), a.uw.xdata);
-          rd2 = append(append(append(pad_len(rd1, gb(o, 4)), a.it.idt), a.it.ilt), a.it.names);
-          PeLayout(
-            a64: img.isa == #aarch64,
-            entry_rva: gb(a.addr, img.entry) - PE_BASE,
-            text: append(pad_len(text, gb(o, 0)), aux.thunks),
-            rdata: rd2,
-            pdata: pe_pdata(img.isa == #aarch64, a.uw.begin, a.uw.end, a.uw.info),
-            data: append(pad_len(data, gb(o, 7)), aux.got),
-            reloc: aux.reloc,
-            rvas: [
-              PE_SECT_ALIGN,
-              rdata_rva,
-              gb(o, 5),
-              data_rva,
-              align_up(data_rva + vsize(gb(o, 8)), PE_SECT_ALIGN),
-            ],
-            data_vsize: gb(o, 8),
-            idt_rva: rdata_rva + gb(o, 4),
-            idt_size: a.it.idt.len,
-            iat_size: a.iat_size,
-          )
+        rodata -> match apply_section_relocs(img, gc, SEC_DATA, PE_BASE + data_rva, a.dl.bytes, syms) {
+          #relocOverflow -> #linkError,
+          data -> {
+            rd1 = append(pad_len(append(pad_len(a.it.iat, gb(o, 2)), rodata), gb(o, 3)), a.uw.xdata);
+            rd2 = append(append(append(pad_len(rd1, gb(o, 4)), a.it.idt), a.it.ilt), a.it.names);
+            PeLayout(
+              a64: img.isa == #aarch64,
+              entry_rva: gb(a.addr, img.entry) - PE_BASE,
+              text: append(pad_len(text, gb(o, 0)), aux.thunks),
+              rdata: rd2,
+              pdata: pe_pdata(img.isa == #aarch64, a.uw.begin, a.uw.end, a.uw.info),
+              data: append(pad_len(data, gb(o, 7)), aux.got),
+              reloc: aux.reloc,
+              rvas: [
+                PE_SECT_ALIGN,
+                rdata_rva,
+                gb(o, 5),
+                data_rva,
+                align_up(data_rva + vsize(gb(o, 8)), PE_SECT_ALIGN),
+              ],
+              data_vsize: gb(o, 8),
+              idt_rva: if a.io.order.len == 0 then 0 else rdata_rva + gb(o, 4),
+              idt_size: if a.io.order.len == 0 then 0 else a.it.idt.len,
+              iat_size: a.iat_size,
+            )
+          },
         },
       },
-    },
+    }
   }
 }
 
@@ -378,7 +397,7 @@ local pe_emit(l: PeLayout) -> [int] {
     initial pos = PE_HEADERS;
     while i < 5;
     sz = align_up((secs[i] else #outOfBounds -> []).len, PE_FILE_ALIGN);
-    offs' = offs.push(pos);
+    offs' = offs.push(if sz == 0 then 0 else pos);
     sizes' = sizes.push(sz);
     pos' = pos + sz;
   };
@@ -425,13 +444,13 @@ local pe_emit(l: PeLayout) -> [int] {
   dirs = loop d {
     initial .o = opt4;
     while d < 16;
-    rva = if d == 1 then l.idt_rva else if d == 3 then gb(l.rvas, 2) else if d == 5 then gb(
+    rva0 = if d == 1 then l.idt_rva else if d == 3 then gb(l.rvas, 2) else if d == 5 then gb(
       l.rvas,
       4,
     ) else if d == 12 then gb(l.rvas, 1) else 0;
     size = if d == 1 then l.idt_size else if d == 3 then l.pdata.len else if d == 5 then l.reloc.len else if d
       == 12 then l.iat_size else 0;
-    o' = push_u32(push_u32(o, rva), size);
+    o' = push_u32(push_u32(o, if size == 0 then 0 else rva0), size);
   }.o;
   names = [".text", ".rdata", ".pdata", ".data", ".reloc"];
   flags = [1610612768, 1073741888, 1073741888, 3221225536, 1107296320];
@@ -451,7 +470,10 @@ local pe_emit(l: PeLayout) -> [int] {
   file = loop i {
     initial .o = pad_len(hdrs, PE_HEADERS);
     while i < 5;
-    o' = pad_len(append(o, secs[i] else #outOfBounds -> []), gb(raw.offs, i) + gb(raw.sizes, i));
+    o' = if gb(raw.sizes, i) == 0 then o else pad_len(
+      append(o, secs[i] else #outOfBounds -> []),
+      gb(raw.offs, i) + gb(raw.sizes, i),
+    );
   }.o;
   patch_u32(file, PE_CHECKSUM_OFF, pe_checksum(file))
 }
