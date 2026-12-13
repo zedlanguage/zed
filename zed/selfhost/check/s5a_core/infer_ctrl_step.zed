@@ -25,6 +25,8 @@ import check.infer_ctrl.{
 
 import check.infer_else.{enter_else_arm_step, finish_else_chain, split_top_level_atoms};
 
+import check.infer_lambda_inter.{LambdaInterFrame, finish_lambda_inter_branch_env};
+
 import check.infer_local_decl.{finish_local_fn_inferred, prepare_local_decl};
 
 import check.s5a_core.infer_step.{
@@ -179,6 +181,29 @@ local dispatch_else_match_call(
   other -> dispatch_call_and_fn(env, inputs, other, work, vals, frames),
 };
 
+/// Completes one intersection-arrow lambda branch step, either scheduling the next branch or pushing the
+/// combined intersection type.
+local finish_lambda_inter_step(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  lframe: LambdaInterFrame,
+  work: [InferStep],
+  vals: [TypeId],
+  frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) {
+  (vr, bty) = infer_pop_one(vals, env.arena.never);
+  def_f = callable_frame_new(FnContext(ret_ty: #none, ret_span: #none, this_ty: #none), #none);
+  (fs1, fr) = frames.pop() else #empty -> ([], def_f);
+  this_ty = match fs1[fs1.len - 1] { #outOfBounds -> #none, f -> f.ctx.this_ty };
+  match finish_lambda_inter_branch_env(env, inputs, lframe, bty, fr, this_ty) {
+    #nextBranch(bo) -> {
+      w1 = work.push(#finishLambdaInterBranch(bo.frame)).push(#enterExpr(bo.frame.body, bo.body_mode));
+      (bo.env, w1, vr, fs1.push(bo.call_frame))
+    },
+    #done(e1, inter_ty) -> (e1, work, vr.push(inter_ty), fs1),
+  }
+}
+
 /// Dispatches lambda, call, method, and local-function completion steps.
 local dispatch_call_and_fn(
   env: TypeEnv,
@@ -195,6 +220,7 @@ local dispatch_call_and_fn(
     (e1, fn_ty) = finish_lambda_env(env, inputs, id, ptys, bty, fr, mark);
     (e1, work, vr.push(fn_ty), fs1)
   },
+  #finishLambdaInterBranch(lframe) -> finish_lambda_inter_step(env, inputs, lframe, work, vals, frames),
   #afterCallCallee(id, callee, args, sp) -> {
     cty = vals[vals.len - 1] else #outOfBounds -> env.arena.never;
     (e1, exp_opt) = prepare_call_arg_expectations(env, inputs, id, callee, cty, args);

@@ -56,6 +56,7 @@ mod infer_ctrl;
 pub mod infer_decl;
 mod infer_else;
 mod infer_facet;
+mod infer_lambda_inter;
 pub mod infer_lit;
 mod infer_local_decl;
 mod infer_step;

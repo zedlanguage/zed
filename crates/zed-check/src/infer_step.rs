@@ -272,6 +272,7 @@ pub(crate) enum Step {
         param_tys: Vec<TypeId>,
         mark: TxMark,
     },
+    FinishLambdaInterBranch(Box<crate::infer_lambda_inter::LambdaInterFrame>),
     EnterCall {
         id: ExprId,
         callee: ExprId,

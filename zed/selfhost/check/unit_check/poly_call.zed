@@ -106,6 +106,7 @@ instantiate_poly_call(
   init_st = CallInstState(
     solver: solver_ensure_vars(solver_new(), max_var),
     point_bindings: Map(),
+    linear_bindings: Map(),
     kind_bindings: Map(),
     arg_rescales: [],
   );

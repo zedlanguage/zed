@@ -65,11 +65,13 @@ import span.types.{Span};
 /// ## Fields
 /// - [solver]: Linear constraint solver collecting parameter equalities.
 /// - [point_bindings]: Pass-through point-unit bindings keyed by raw `UnitVarId`.
+/// - [linear_bindings]: Pass-through linear-unit bindings keyed by raw `UnitVarId`.
 /// - [kind_bindings]: Pass-through optional kind bindings keyed by raw `UnitVarId`.
 /// - [arg_rescales]: Per-argument optional rescaling plans.
 struct CallInstState {
   solver: UnitInferSolver,
   point_bindings: Map(int, Unit),
+  linear_bindings: Map(int, Unit),
   kind_bindings: Map(int, SymId | #none),
   arg_rescales: [CheckedRescale | #none],
 }
@@ -180,28 +182,43 @@ local constrain_point_arg(
       #err(err) -> #err(affine_error_to_diag(e_unit_polymorphic_error(), err, span)),
       #ok(_) -> #ok(st),
     },
-    v -> match st.point_bindings.get(v.raw) {
-      #notFound -> #ok(
-        st with {
-          point_bindings = st.point_bindings.set(v.raw, arg_u),
-          solver = solver_add_eq(st.solver, term, uterm_known(arg_u.vec)),
-        },
+    v -> match st.linear_bindings.get(v.raw) {
+      #notFound -> match st.point_bindings.get(v.raw) {
+        #notFound -> #ok(
+          st with {
+            point_bindings = st.point_bindings.set(v.raw, arg_u),
+            solver = solver_add_eq(st.solver, term, uterm_known(arg_u.vec)),
+          },
+        ),
+        prev -> if !unit_eq(prev, arg_u) {
+          #err(
+            diag_error(
+              e_unit_polymorphic_error(),
+              span,
+              "conflicting point-unit instantiation for unit variable `u"
+                ++ s1_int_to_str(v.raw)
+                ++ "`: `"
+                ++ unit_env_format_diag(env, prev, interner)
+                ++ "` vs `"
+                ++ unit_env_format_diag(env, arg_u, interner)
+                ++ "`",
+            ),
+          )
+        } else { #ok(st with { solver = solver_add_eq(st.solver, term, uterm_known(arg_u.vec)) }) },
+      },
+      prev_lin -> #err(
+        diag_error(
+          e_unit_polymorphic_error(),
+          span,
+          "unit variable `u"
+            ++ s1_int_to_str(v.raw)
+            ++ "` bound to linear unit `"
+            ++ unit_env_format_diag(env, prev_lin, interner)
+            ++ "`, cannot also match point `"
+            ++ unit_env_format_diag(env, arg_u, interner)
+            ++ "`",
+        ),
       ),
-      prev -> if !unit_eq(prev, arg_u) {
-        #err(
-          diag_error(
-            e_unit_polymorphic_error(),
-            span,
-            "conflicting point-unit instantiation for unit variable `u"
-              ++ s1_int_to_str(v.raw)
-              ++ "`: `"
-              ++ unit_env_format_diag(env, prev, interner)
-              ++ "` vs `"
-              ++ unit_env_format_diag(env, arg_u, interner)
-              ++ "`",
-          ),
-        )
-      } else { #ok(st with { solver = solver_add_eq(st.solver, term, uterm_known(arg_u.vec)) }) },
     },
   }
 }
@@ -250,13 +267,23 @@ local bind_linear_poly_term(
   match pt_conflict {
     #none -> match check_poly_kind(env, kind, sv, arg_u, st.kind_bindings, interner, span) {
       #err(d) -> #err(d),
-      #ok(kb1) -> #ok(
-        st with {
-          kind_bindings = kb1,
-          solver = solver_add_eq(st.solver, term, uterm_known(arg_u.vec)),
-          arg_rescales = st.arg_rescales.push(#none),
-        },
-      ),
+      #ok(kb1) -> {
+        lb1 = match sv {
+          #none -> st.linear_bindings,
+          v -> match st.linear_bindings.get(v.raw) {
+            #notFound -> st.linear_bindings.set(v.raw, arg_u),
+            _ -> st.linear_bindings,
+          },
+        };
+        #ok(
+          st with {
+            linear_bindings = lb1,
+            kind_bindings = kb1,
+            solver = solver_add_eq(st.solver, term, uterm_known(arg_u.vec)),
+            arg_rescales = st.arg_rescales.push(#none),
+          },
+        )
+      },
     },
     d -> #err(d),
   }

@@ -185,6 +185,11 @@ fn route_step(
             site,
             mode,
         } => eval_pun_arg(env, inputs, aliases, name, span, site, mode, vals),
+        Step::FinishLambdaInterBranch(frame) => {
+            crate::infer_lambda_inter::finish_lambda_inter_branch(
+                env, inputs, callables, *frame, work, vals,
+            );
+        }
         Step::EnterLambda { .. }
         | Step::FinishLambda { .. }
         | Step::EnterCall { .. }

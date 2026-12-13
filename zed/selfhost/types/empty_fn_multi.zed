@@ -191,7 +191,11 @@ local pair_conflict_result(
   #ok((c2, v)) -> {
     next = #checkPairConflict((i, j + 1, false));
     if v {
-      st = state with { has_overlap = true, phase = next };
+      st = state with {
+        has_overlap = true,
+        overlapping_pairs = state.overlapping_pairs.push((i, j)),
+        phase = next,
+      };
       fw = goal_alloc(c2.pool, #fnWork(st));
       ei: [int] = [];
       rd = goal_alloc(fw.pool, #conjDiff(([ret_at(state.pos_arrows, i), ret_at(state.pos_arrows, j)], ei)));
@@ -267,7 +271,12 @@ local step_neg_arrow(
     #awaitDomainEmpty -> match work_pop_val_res(ctx) {
       #refusal(r) -> #refusal(r),
       #ok((c2, v)) -> if v {
-        g = empty_domain_ret_goal(c2.pool, state.pos_arrows, state.has_overlap, ret_at(state.neg_arrows, k));
+        g = empty_domain_ret_goal(
+          c2.pool,
+          state.pos_arrows,
+          state.overlapping_pairs,
+          ret_at(state.neg_arrows, k),
+        );
         #ok(push_neg_step(state, k, #awaitInterRet, g, c2))
       } else {
         g = params_covered_by_union(c2.pool, q, state.pos_arrows);

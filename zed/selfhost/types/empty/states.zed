@@ -258,12 +258,14 @@ type FnPhase = #checkPairConflict((int, int, bool))
 /// - [pos_arrows]: Intersected equal-arity positive arrows.
 /// - [neg_arrows]: Equal-arity negative arrows.
 /// - [has_overlap]: `true` if any pair of positive arrow domains overlapped.
+/// - [overlapping_pairs]: Pairs `(i, j)` of positive arrows whose domains overlapped.
 /// - [unresolved_multi_overlap]: `true` if `p >= 4` multi-way overlap remained undecided.
 /// - [phase]: Current [FnPhase].
 struct FnWorkState {
   pos_arrows: [ArrowSig],
   neg_arrows: [ArrowSig],
   has_overlap: bool,
+  overlapping_pairs: [(int, int)],
   unresolved_multi_overlap: bool,
   phase: FnPhase,
 }
@@ -280,6 +282,7 @@ fn_work_new(pos_arrows: [ArrowSig], neg_arrows: [ArrowSig]) -> FnWorkState = FnW
   pos_arrows:,
   neg_arrows:,
   has_overlap: false,
+  overlapping_pairs: [],
   unresolved_multi_overlap: false,
   phase: #checkPairConflict((0, 1, false)),
 );

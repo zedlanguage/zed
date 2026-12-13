@@ -114,31 +114,50 @@ arrow_sub_goal(pool: GoalPool, p1: [int], r1: int, p2: [int], r2: int) -> PoolGo
   }
 }
 
-/// `Any` over `ret_i <: neg_ret` for every positive arrow, plus the joint return check `r0 & r1 <: neg_ret`
-/// for two overlapping arrows.
+/// `Any` over `ret_i <: neg_ret` for every positive arrow, plus joint return checks over overlapping pairs
+/// and the all-arrow joint return when three or more positive arrows share a point.
 ///
 /// ## Params
 /// - [pool]: Current [GoalPool].
 /// - [pos_arrows]: Positive arrows.
-/// - [has_overlap]: `true` when some positive domains overlap.
+/// - [overlapping_pairs]: Pairs `(i, j)` whose domains overlap.
 /// - [neg_ret]: Return type of the negative arrow.
 ///
 /// ## Returns
 /// [PoolGoal] covering the empty-domain case of a negative arrow.
-empty_domain_ret_goal(pool: GoalPool, pos_arrows: [ArrowSig], has_overlap: bool, neg_ret: int) -> PoolGoal {
+empty_domain_ret_goal(
+  pool: GoalPool,
+  pos_arrows: [ArrowSig],
+  overlapping_pairs: [(int, int)],
+  neg_ret: int,
+) -> PoolGoal {
   base = loop i {
     while i < pos_arrows.len;
     initial .out: [GoalNode] = [];
     r = (pos_arrows[i] else #outOfBounds -> arrow_sig_empty()).ret;
     out' = out.push(#subtype((r, neg_ret)));
   }.out;
-  nodes = if has_overlap && pos_arrows.len == 2 {
-    r0 = (pos_arrows[0] else #outOfBounds -> arrow_sig_empty()).ret;
-    r1 = (pos_arrows[1] else #outOfBounds -> arrow_sig_empty()).ret;
-    base.push(#conjDiff(([r0, r1], [neg_ret])))
-  } else { base };
-  a = alloc_nodes(pool, nodes);
-  goal_any_rev(a.pool, a.ids)
+  with_pairs = loop k {
+    while k < overlapping_pairs.len;
+    initial .out = base;
+    (i, j) = overlapping_pairs[k] else #outOfBounds -> (0, 0);
+    ri = (pos_arrows[i] else #outOfBounds -> arrow_sig_empty()).ret;
+    rj = (pos_arrows[j] else #outOfBounds -> arrow_sig_empty()).ret;
+    out' = out.push(#conjDiff(([ri, rj], [neg_ret])));
+  }.out;
+  a = alloc_nodes(pool, with_pairs);
+  if overlapping_pairs.len > 0 && pos_arrows.len >= 3 {
+    all_rets = loop i {
+      while i < pos_arrows.len;
+      initial .rs: [int] = [];
+      rs' = rs.push((pos_arrows[i] else #outOfBounds -> arrow_sig_empty()).ret);
+    }.rs;
+    disj = params_all_disjoint_goal(a.pool, pos_arrows);
+    all_ov = goal_alloc(disj.pool, #negate(disj.id));
+    cd = goal_alloc(all_ov.pool, #conjDiff((all_rets, [neg_ret])));
+    both = goal_all_ids(cd.pool, [cd.id, all_ov.id]);
+    goal_any_rev(both.pool, a.ids.push(both.id))
+  } else { goal_any_rev(a.pool, a.ids) }
 }
 
 /// Cheap carrier test: some zipped coordinate pair has disjoint carrier masks.

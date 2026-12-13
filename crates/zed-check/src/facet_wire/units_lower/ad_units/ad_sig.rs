@@ -12,7 +12,7 @@ use super::super::sigs::TupleElemUnit;
 use super::super::{combine_delta, delta_quantity};
 use super::DerivedFnUnits;
 use crate::ad::E_AD_UNIT_MISMATCH;
-use crate::ad::wire::{AdCallPlan, AdSurfaceKind};
+use crate::ad::wire::{AdCallPlan, AdInvokeMode, AdSurfaceKind};
 use crate::unit_check::{QuantityType, UnitCheckEnv};
 
 fn with_tangent_params(
@@ -60,7 +60,7 @@ pub(super) fn derive_ad_sig(
             }
         }
         AdSurfaceKind::Jvp => jvp_sig(env, primal, sp, interner)?,
-        AdSurfaceKind::Vjp => derive_vjp_sig(env, primal, sp, interner)?,
+        AdSurfaceKind::Vjp => derive_vjp_sig(env, primal, plan.mode, sp, interner)?,
         AdSurfaceKind::Hvp => {
             let (ret_scalar, ret_tuple) =
                 split_scalar_or_tuple(derive_grad_vec(env, primal, sp, interner)?);
@@ -133,9 +133,22 @@ fn jvp_sig(
 fn derive_vjp_sig(
     env: &UnitCheckEnv,
     primal: &DerivedFnUnits,
+    mode: AdInvokeMode,
     sp: Span,
     interner: &zed_intern::Interner,
 ) -> Result<DerivedFnUnits, Box<DiagDoc>> {
+    if mode == AdInvokeMode::VjpPullback {
+        return Ok(DerivedFnUnits {
+            params: primal.params.clone(),
+            ret_scalar: None,
+            ret_tuple: Some(vec![
+                primal.ret_scalar.clone().map(TupleElemUnit::Scalar),
+                None,
+            ]),
+            is_vjp: false,
+            fallback_num: primal.fallback_num,
+        });
+    }
     let grads = derive_grad_vec(env, primal, sp, interner)?;
     let dx_slot = if grads.len() == 1 {
         grads[0]

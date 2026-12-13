@@ -19,6 +19,7 @@ pub(crate) struct FnWorkState {
     pos_arrows: Vec<(Vec<TypeId>, TypeId)>,
     neg_arrows: Vec<(Vec<TypeId>, TypeId)>,
     has_overlap: bool,
+    overlapping_pairs: Vec<(usize, usize)>,
     unresolved_multi_overlap: bool,
     phase: FnPhase,
 }
@@ -33,6 +34,7 @@ impl FnWorkState {
             pos_arrows,
             neg_arrows,
             has_overlap: false,
+            overlapping_pairs: Vec::new(),
             unresolved_multi_overlap: false,
             phase: FnPhase::CheckPairConflict {
                 i: 0,
@@ -156,6 +158,7 @@ fn step_pair_conflict(
         return Ok(());
     }
     state.has_overlap = true;
+    state.overlapping_pairs.push((i, j));
     let ret_disjoint = EmptyGoal::ConjDiff {
         pos: vec![state.pos_arrows[i].1, state.pos_arrows[j].1],
         neg: Vec::new(),
@@ -266,7 +269,7 @@ fn step_neg_arrow(
             if pop_answer(vals)? {
                 let g = empty_domain_ret_goal(
                     &state.pos_arrows,
-                    state.has_overlap,
+                    &state.overlapping_pairs,
                     state.neg_arrows[neg_idx].1,
                 );
                 return push_neg_step(state, neg_idx, NegArrowStep::AwaitInterRet, g, stack);

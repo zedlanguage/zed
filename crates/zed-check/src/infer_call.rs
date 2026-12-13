@@ -64,7 +64,9 @@ pub(crate) fn step_lambda_and_calls(
             id,
             param_tys,
             mark,
-        } => finish_lambda(env, inputs, callables, id, param_tys, mark, vals),
+        } => crate::infer_lambda_inter::finish_lambda(
+            env, inputs, callables, id, param_tys, mark, vals,
+        ),
         Step::EnterCall {
             id,
             callee,
@@ -124,29 +126,6 @@ pub(crate) fn step_lambda_and_calls(
     }
 }
 
-fn finish_lambda(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    callables: &mut Vec<CallableFrame>,
-    id: ExprId,
-    param_tys: Vec<TypeId>,
-    mark: crate::TxMark,
-    vals: &mut Vec<TypeId>,
-) {
-    let body_ty = vals.pop().unwrap_or(env.arena.never);
-    let actual_ret = match callables.pop() {
-        Some(mut frame) if !frame.return_tys.is_empty() => {
-            frame.return_tys.push(body_ty);
-            env.arena.union(frame.return_tys)
-        }
-        _ => body_ty,
-    };
-    crate::arrow_names::expr_shapes::finish_lambda_shape(env, inputs, id);
-    env.rollback_branch_narrowings(mark);
-    let fn_ty = env.arena.func(param_tys, actual_ret);
-    record(env, id, fn_ty, vals);
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "lambda entry binds parameters, pushes a callable frame, and schedules the body step"
@@ -161,6 +140,11 @@ fn enter_lambda(
     mode: CheckMode,
     work: &mut Vec<Step>,
 ) {
+    if crate::infer_lambda_inter::try_enter_lambda_inter(
+        env, inputs, callables, id, params, body, mode, work,
+    ) {
+        return;
+    }
     let mark = env.begin_tx();
     let (exp_params, exp_ret) = match mode {
         CheckMode::Check(exp) => match env.arena.get(peel_mu_head(&env.arena, exp)).cloned() {

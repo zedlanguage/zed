@@ -45,14 +45,19 @@ impl Walker<'_, '_> {
             }
             Some(Expr::Call { callee, args }) => {
                 if let Some(plan) = self.sh.typed.linalg_ad.ad_calls.get(&e)
-                    && plan.mode == AdInvokeMode::Applied
+                    && matches!(plan.mode, AdInvokeMode::Applied | AdInvokeMode::VjpPullback)
                     && let Some(c) = self.sh.ad_expr_callees.get(&e).cloned()
                 {
-                    return self.enter_positional_callee(e, &c, &plan.arg_exprs);
+                    return self.enter_positional_callee(
+                        e,
+                        &c,
+                        &plan.arg_exprs,
+                        &[plan.target_expr],
+                    );
                 }
                 if let Some(c) = self.sh.ad_expr_callees.get(callee).cloned() {
                     let arg_exprs: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
-                    return self.enter_positional_callee(e, &c, &arg_exprs);
+                    return self.enter_positional_callee(e, &c, &arg_exprs, &[*callee]);
                 }
                 let def = self.callee_def(e, *callee);
                 self.enter_unit_call(e, def, None, args)
@@ -82,7 +87,7 @@ impl Walker<'_, '_> {
         };
         if c.params.is_empty() && !c.is_method && !c.slot_sig.is_empty() {
             let arg_exprs: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
-            return self.enter_positional_callee(e, &c, &arg_exprs);
+            return self.enter_positional_callee(e, &c, &arg_exprs, &[]);
         }
         let slots = match_call_args(&c.params, c.is_method, receiver, args);
         if slots.len() != c.slot_sig.len() {
@@ -110,11 +115,17 @@ impl Walker<'_, '_> {
         true
     }
 
-    fn enter_positional_callee(&mut self, e: ExprId, c: &UnitCallee, arg_exprs: &[ExprId]) -> bool {
+    fn enter_positional_callee(
+        &mut self,
+        e: ExprId,
+        c: &UnitCallee,
+        arg_exprs: &[ExprId],
+        extra_kids: &[ExprId],
+    ) -> bool {
         if arg_exprs.len() != c.slot_sig.len() {
             return false;
         }
-        let mut kids = Vec::with_capacity(arg_exprs.len());
+        let mut kids = Vec::with_capacity(arg_exprs.len() + extra_kids.len());
         let mut plan_args = vec![None; c.param_q.len()];
         for (&x, sig) in arg_exprs.iter().zip(&c.slot_sig) {
             if let Some(k) = *sig {
@@ -122,6 +133,7 @@ impl Walker<'_, '_> {
             }
             kids.push(x);
         }
+        kids.extend_from_slice(extra_kids);
         let plan = CallPlan {
             sym: c.sym,
             kids: kids.len(),
@@ -157,7 +169,7 @@ impl Walker<'_, '_> {
 
     fn base_expr_tuple_units(&self, e: ExprId) -> Option<Vec<Option<TupleElemUnit>>> {
         if let Some(plan) = self.sh.typed.linalg_ad.ad_calls.get(&e)
-            && plan.mode == AdInvokeMode::Applied
+            && matches!(plan.mode, AdInvokeMode::Applied | AdInvokeMode::VjpPullback)
             && let Some(c) = self.sh.ad_expr_callees.get(&e)
         {
             let seed = c.is_vjp.then(|| call_last_arg(self.sh.ast, e)).flatten();

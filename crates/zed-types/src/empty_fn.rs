@@ -313,17 +313,31 @@ fn arrow_sub_goal(p1: &[TypeId], r1: TypeId, p2: &[TypeId], r2: TypeId) -> Empty
 /// (`design/04-01 §2.4`: open permission `U = _` always enforces `R1 <: R2`).
 pub(crate) fn empty_domain_ret_goal(
     pos_arrows: &[(Vec<TypeId>, TypeId)],
-    has_overlap: bool,
+    overlapping_pairs: &[(usize, usize)],
     neg_ret: TypeId,
 ) -> EmptyGoal {
     let mut or_goals: Vec<EmptyGoal> = pos_arrows
         .iter()
         .map(|&(_, r)| EmptyGoal::Subtype(r, neg_ret))
         .collect();
-    if has_overlap && pos_arrows.len() == 2 {
+    for &(i, j) in overlapping_pairs {
         or_goals.push(EmptyGoal::ConjDiff {
-            pos: vec![pos_arrows[0].1, pos_arrows[1].1],
+            pos: vec![pos_arrows[i].1, pos_arrows[j].1],
             neg: vec![neg_ret],
+        });
+    }
+    if !overlapping_pairs.is_empty() && pos_arrows.len() >= 3 {
+        let all_rets: Vec<TypeId> = pos_arrows.iter().map(|&(_, r)| r).collect();
+        let all_overlap = EmptyGoal::Negate(Box::new(params_all_disjoint_goal(pos_arrows)));
+        or_goals.push(EmptyGoal::All {
+            pending: vec![
+                EmptyGoal::ConjDiff {
+                    pos: all_rets,
+                    neg: vec![neg_ret],
+                },
+                all_overlap,
+            ],
+            memo: None,
         });
     }
     or_goals.reverse();

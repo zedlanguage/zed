@@ -16,6 +16,8 @@ import check.infer_call.{enter_lambda_env, resolve_builtin_coll_ctor};
 
 import check.infer_facet.{check_without_removable, finish_empty_display};
 
+import check.infer_lambda_inter.{try_enter_lambda_inter_env};
+
 import check.infer_lit.{check_float_lit, check_int_lit, try_enter_neg_lit};
 
 import check.infer_local_decl.prepass.{prepass_block_local_fns_at_entry};
@@ -227,9 +229,17 @@ local enter_ctrl_and_call_expr(
   ),
   #lambda(lam) -> {
     this_ty = match frames[frames.len - 1] { #outOfBounds -> #none, f -> f.ctx.this_ty };
-    lo = enter_lambda_env(env, inputs, id, lam.params, lam.body, mode, this_ty);
-    w1 = work.push(#finishLambda(id, lo.param_tys, lo.mark)).push(#enterExpr(lam.body, lo.body_mode));
-    (lo.env, w1, vals, frames.push(lo.frame))
+    match try_enter_lambda_inter_env(env, inputs, id, lam.params, lam.body, mode, this_ty) {
+      #none -> {
+        lo = enter_lambda_env(env, inputs, id, lam.params, lam.body, mode, this_ty);
+        w1 = work.push(#finishLambda(id, lo.param_tys, lo.mark)).push(#enterExpr(lam.body, lo.body_mode));
+        (lo.env, w1, vals, frames.push(lo.frame))
+      },
+      bo -> {
+        w1 = work.push(#finishLambdaInterBranch(bo.frame)).push(#enterExpr(lam.body, bo.body_mode));
+        (bo.env, w1, vals, frames.push(bo.call_frame))
+      },
+    }
   },
   #call(c) -> enter_call_step(env, inputs, id, c.callee, c.args, sp, work, vals, frames),
   #methodCall(mc) -> {

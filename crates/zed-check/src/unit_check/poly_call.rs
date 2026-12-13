@@ -23,6 +23,7 @@ use super::{E_UNIT_POLYMORPHIC_ERROR, UnitCheckEnv};
 struct CallInstState {
     solver: UnitInferSolver,
     point_bindings: FastHashMap<UnitVarId, Unit>,
+    linear_bindings: FastHashMap<UnitVarId, Unit>,
     kind_bindings: FastHashMap<UnitVarId, Option<SymId>>,
     arg_rescales: Vec<Option<CheckedRescale>>,
 }
@@ -50,6 +51,7 @@ pub fn instantiate_poly_call(
     let mut state = CallInstState {
         solver: UnitInferSolver::new(),
         point_bindings: FastHashMap::default(),
+        linear_bindings: FastHashMap::default(),
         kind_bindings: FastHashMap::default(),
         arg_rescales: Vec::with_capacity(args.len()),
     };
@@ -219,6 +221,12 @@ fn constrain_poly_arg(
         interner,
         span,
     )?;
+    if let Some(v) = single_var {
+        state
+            .linear_bindings
+            .entry(v)
+            .or_insert_with(|| arg_u.clone());
+    }
     state
         .solver
         .add_eq(term.clone(), UnitTerm::known(arg_u.vec));
@@ -260,6 +268,18 @@ fn constrain_point_arg(
         })?;
         return Ok(());
     };
+    if let Some(prev_lin) = state.linear_bindings.get(&v) {
+        return Err(Box::new(DiagDoc::error(
+            E_UNIT_POLYMORPHIC_ERROR,
+            span,
+            format!(
+                "unit variable `u{}` bound to linear unit `{}`, cannot also match point `{}`",
+                v.0,
+                env.format_unit_diag(prev_lin, interner),
+                env.format_unit_diag(&arg_u, interner),
+            ),
+        )));
+    }
     if let Some(prev) = state.point_bindings.get(&v)
         && prev != &arg_u
     {
