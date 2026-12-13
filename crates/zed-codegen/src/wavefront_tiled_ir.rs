@@ -55,6 +55,18 @@ fn emit_guarded_store_idx(b: &mut FunctionBuilder<'_>, base: Value, idx: Value, 
     b.seal_block(cont);
 }
 
+fn emit_guarded_copy_i64_loop(b: &mut FunctionBuilder<'_>, src: Value, dst: Value, len: Value) {
+    let nz = b.ins().icmp_imm_s(IntCC::NotEqual, dst, 0);
+    let (do_b, done_b) = (b.create_block(), b.create_block());
+    b.ins().brif(nz, do_b, &[], done_b, &[]);
+    b.switch_to_block(do_b);
+    b.seal_block(do_b);
+    emit_copy_i64_loop(b, src, dst, len);
+    b.ins().jump(done_b, &[]);
+    b.switch_to_block(done_b);
+    b.seal_block(done_b);
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "degenerate n==0 serial boundary helper threads builder, dims, boundary pointers, exit block, and ok sentinel"
