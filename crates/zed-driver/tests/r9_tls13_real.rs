@@ -135,7 +135,8 @@ fn certificate_authenticated_wire_exchange() -> Res<()> {
 import net.tls13.signature.{pss_hash,pss_mask,pss_low_bits,rsa_integer,rsa_bytes};
 import libzed.math.num.{pow_mod};
 import net.tls13.handshake.{TlsTraffic, TlsServerFlight, tls_server_signing_input, tls_hello_record, tls_negotiate, tls_server_flight, tls_client_finish, tls_server_finish};
-import net.tls13.{TlsNetCap, tls_session_init, tls_seal, tls_open, tls_sha256};
+import net.tls13.{TlsSession, TlsNetCap, tls_seal, tls_open};
+import crypto.{sha256_bytes};
 "#,
     );
     for (name, hex) in PUBLIC_FIXTURE {
@@ -186,10 +187,10 @@ main() -> int {
     peers = for role in 0..<2 {
         key = peer_scalar(role);
         tls_negotiate(hellos[0] else #outOfBounds -> empty(),hellos[1] else #outOfBounds -> empty(),key,role == 1)
-            else #tlsIllegalParameter -> tls_session_init()
+            else #tlsIllegalParameter -> TlsSession()
     };
-    c = peers[0] else #outOfBounds -> tls_session_init();
-    s = peers[1] else #outOfBounds -> tls_session_init();
+    c = peers[0] else #outOfBounds -> TlsSession();
+    s = peers[1] else #outOfBounds -> TlsSession();
     cap = cap();
     signing = tls_server_signing_input(s,der()) else #tlsHandshakeFailure -> empty();
     sig = sign_fixture(signing);
@@ -199,7 +200,7 @@ main() -> int {
     bad_finished = match tls_client_finish(cap,c,invalid,pin(),20300101000000) { #tlsHandshakeFailure -> true, _ -> false };
     good = match tls_client_finish(cap,c,sf.record,pin(),20300101000000) { #tlsHandshakeFailure -> false,
         cf -> match tls_server_finish(cap,sf.pending,cf.record) { #tlsHandshakeFailure -> false, st -> exchange(cf.traffic,st) } };
-    if sig == signature() && c.phase == 3 && s.phase == 3 && wrong_pin && bad_finished && good && tls_sha256(sf.record) == server_flight_hash() { 1 } else { 0 }
+    if sig == signature() && c.phase == 3 && s.phase == 3 && wrong_pin && bad_finished && good && sha256_bytes(sf.record) == server_flight_hash() { 1 } else { 0 }
 }
 "#);
     parity("tls13_peer_exchange", &src)
@@ -208,7 +209,7 @@ main() -> int {
 #[test]
 fn der_certificate_and_signature() -> Res<()> {
     let mut src = String::from(
-        "import net.tls13.x509.{tls_parse_certificate};\nimport net.tls13.signature.{tls_verify_server_signature};\nimport net.tls13.{tls_append_bytes};\n",
+        "import net.tls13.x509.{tls_parse_certificate};\nimport net.tls13.signature.{tls_verify_server_signature};\n",
     );
     for (name, hex) in PUBLIC_FIXTURE
         .iter()
@@ -220,7 +221,7 @@ fn der_certificate_and_signature() -> Res<()> {
         "0100006c0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000002130301000041002b0003020304003300260024001d00208f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f000a00040002001d000d000400020804020000560303202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f00130300002e002b0002030400330024001d0020358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd1662540800000200000b0002e6000002e20002dd",
     )?;
     src.push_str(&format!(
-        "transcript() -> [int] = tls_append_bytes(tls_append_bytes({prefix},der()),{});\n",
+        "transcript() -> [int] = {prefix}.concat(der()).concat({});\n",
         octets("0000")?
     ));
     src.push_str(r#"
@@ -303,12 +304,12 @@ const TEST_EXPONENT: &str = "105071698006411164979503772223424248964146021150842
 #[test]
 fn published_primitive_vectors() -> Res<()> {
     let template = r#"
-import crypto.aead.{aead_chacha20_poly1305_seal,aead_chacha20_poly1305_open,aead_empty_sealed};
+import crypto.aead.{AeadSealed,aead_chacha20_poly1305_seal,aead_chacha20_poly1305_open};
 import crypto.x25519.{x25519,x25519_public_key};
 empty() -> [int] = [];
 main() -> int {
     k = for i in 0..<32 { 128 + i }; nonce = NONCE; aad = ADATA; pt = TEXT;
-    sealed = aead_chacha20_poly1305_seal(k,nonce,aad,pt) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
+    sealed = aead_chacha20_poly1305_seal(k,nonce,aad,pt) else (#invalidKey | #counterOverflow) -> AeadSealed();
     opened = aead_chacha20_poly1305_open(k,nonce,aad,sealed.ciphertext,sealed.tag) else (#authFailed | #counterOverflow) -> empty();
     ap = x25519_public_key(APRIV) else #invalidKey -> empty();
     bp = x25519_public_key(BPRIV) else #invalidKey -> empty();
@@ -358,8 +359,9 @@ main() -> int {
 
 #[test]
 fn published_rfc8448_schedule() -> Res<()> {
-    let mut src =
-        String::from("import net.tls13.{tls_expand_label,tls_hkdf_extract};\nmain() -> int {\n");
+    let mut src = String::from(
+        "import net.tls13.{tls_expand_label};\nimport crypto.{hkdf_extract};\nmain() -> int {\n",
+    );
     let zeros = "00".repeat(32);
     let extracts = [
         (
@@ -380,7 +382,7 @@ fn published_rfc8448_schedule() -> Res<()> {
     ];
     for (i, (salt, ikm, secret)) in extracts.iter().enumerate() {
         src.push_str(&format!(
-            "extract{i} = tls_hkdf_extract({},{}) == {};\n",
+            "extract{i} = hkdf_extract({},{}) == {};\n",
             octets(salt)?,
             octets(ikm)?,
             octets(secret)?
@@ -436,11 +438,11 @@ fn published_rfc8448_finished_transcripts() -> Res<()> {
     let cf = octets("a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")?;
     let src = format!(
         r#"
-import net.tls13.{{tls_verify_finished,tls_append_bytes}};
+import net.tls13.{{tls_verify_finished}};
 check(k: [int], t: [int], mac: [int]) -> bool = tls_verify_finished(k,t,mac) else #tlsBadRecordMac -> false;
 main() -> int {{
     tr = {transcript}; server_mac = {sf}; client_mac = {cf};
-    next = tls_append_bytes(tls_append_bytes(tr,[20,0,0,32]),server_mac);
+    next = tr.concat([20,0,0,32]).concat(server_mac);
     wrong = server_mac.set(0,bitXor(server_mac[0] else #outOfBounds -> 0,1)) else #outOfBounds -> server_mac;
     if check({server},tr,server_mac) && check({client},next,client_mac)
         && !check({server},tr,wrong) && !check({client},tr,client_mac) {{ 1 }} else {{ 0 }}
@@ -553,10 +555,9 @@ const SCHEDULE: &[(&str, &str, &str, &str)] = &[
 #[test]
 fn record_boundaries_padding_and_negotiation() -> Res<()> {
     let src = r#"
-import net.tls13.{TlsSession,TlsNetCap,TlsSealed,tls_session_init,tls_record_nonce,tls_seal_padded,tls_open,tls_empty_bytes};
+import net.tls13.{TlsSession,TlsNetCap,TlsSealed,tls_record_nonce,tls_seal_padded,tls_open};
 import net.tls13.hello.{tls_write_hello,tls_read_hello};
-import crypto.aead.{aead_chacha20_poly1305_seal,aead_empty_sealed};
-import net.tls13.{tls_append_bytes};
+import crypto.aead.{AeadSealed,aead_chacha20_poly1305_seal};
 open_content(st: TlsSession,cap: TlsNetCap,k: [int],iv: [int],wire: [int]) -> int {
     match tls_open(st,cap,k,iv,[23],wire) {
         #tlsBadRecordMac -> -1, #tlsEmptyRecord -> -2, #tlsSeqOverflow -> -3, #tlsTruncated -> -4,
@@ -565,10 +566,10 @@ open_content(st: TlsSession,cap: TlsNetCap,k: [int],iv: [int],wire: [int]) -> in
     }
 }
 main() -> int {
-    s = tls_session_init(); cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
+    s = TlsSession(); cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
     k = for _i in 0..<32 { 0 }; iv = for _i in 0..<12 { 0 };
     penultimate = 18446744073709551614;
-    n = tls_record_nonce(iv,penultimate) else #tlsSeqOverflow -> tls_empty_bytes();
+    n = tls_record_nonce(iv,penultimate) else #tlsSeqOverflow -> [];
     last = s with { send_seq = penultimate, recv_seq = penultimate };
     enc: TlsSealed = tls_seal_padded(last,cap,k,iv,23,[0,7,0],8)
         else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s, record: [] });
@@ -576,12 +577,12 @@ main() -> int {
     padded = open_content(last,cap,k,iv,enc.record);
     exhausted = open_content(last with { recv_seq = penultimate + 1 },cap,k,iv,enc.record);
     hdr = [23,3,3,0,21];
-    z = aead_chacha20_poly1305_seal(k,iv,hdr,[0,0,0,0,0]) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
-    no_type = tls_append_bytes(tls_append_bytes(hdr,z.ciphertext),z.tag);
-    bad_aad = aead_chacha20_poly1305_seal(k,iv,[23,3,2,0,21],[0,7,23,0,0]) else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
-    wrong = tls_append_bytes(tls_append_bytes(hdr,bad_aad.ciphertext),bad_aad.tag);
-    hello = tls_write_hello(true,k,[],k) else #tlsIllegalParameter -> tls_empty_bytes();
-    broken = hello.set(hello.len() - 33,31) else #outOfBounds -> tls_empty_bytes();
+    z = aead_chacha20_poly1305_seal(k,iv,hdr,[0,0,0,0,0]) else (#invalidKey | #counterOverflow) -> AeadSealed();
+    no_type = hdr.concat(z.ciphertext).concat(z.tag);
+    bad_aad = aead_chacha20_poly1305_seal(k,iv,[23,3,2,0,21],[0,7,23,0,0]) else (#invalidKey | #counterOverflow) -> AeadSealed();
+    wrong = hdr.concat(bad_aad.ciphertext).concat(bad_aad.tag);
+    hello: [int] = tls_write_hello(true,k,[],k) else #tlsIllegalParameter -> [];
+    broken: [int] = hello.set(hello.len() - 33,31) else #outOfBounds -> [];
     rejected = match tls_read_hello(broken,true) { #tlsIllegalParameter -> true, _ -> false };
     if n == [0,0,0,0,255,255,255,255,255,255,255,254] && overflow && exhausted == -3 && padded == 3 && rejected
         && open_content(s,cap,k,iv,no_type) == -1 && open_content(s,cap,k,iv,wrong) == -1 { 1 } else { 0 }

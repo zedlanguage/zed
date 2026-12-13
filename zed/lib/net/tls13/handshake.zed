@@ -2,17 +2,13 @@
 import net.tls13.{
   TlsSession,
   TlsNetCap,
-  tls_session_init,
-  tls_append_bytes,
   tls_handshake_keys,
-  tls_ct_eq_bytes,
   tls_application_secret,
   tls_write_iv,
   tls_write_key,
   tls_seal,
   tls_open,
   tls_finished_verify_data,
-  tls_sha256,
 };
 
 import net.tls13.hello.{tls_read_hello, tls_write_hello, hello_message};
@@ -21,7 +17,7 @@ import net.tls13.x509.{tls_parse_certificate};
 
 import net.tls13.signature.{tls_verify_server_signature, tls_server_signature_input};
 
-import crypto.{valid_octets};
+import crypto.{valid_octets, sha256_bytes, ct_eq_bytes};
 
 import crypto.x25519.{x25519, x25519_public_key};
 
@@ -54,9 +50,9 @@ local hs_end(b: [int], p: int, kind: int) -> int {
 tls_hello_record(server: bool, random: [int], sid: [int], private_key: [int]) -> [int]
   | #tlsIllegalParameter {
   share = x25519_public_key(private_key) else #invalidKey -> [];
-  msg = tls_write_hello(server, random, sid, share) else #tlsIllegalParameter -> [];
+  msg: [int] = tls_write_hello(server, random, sid, share) else #tlsIllegalParameter -> [];
   if msg.len() == 0 || !valid_octets(private_key) { #tlsIllegalParameter } else {
-    tls_append_bytes([22, 3, 3, shr(msg.len(), 8), bitAnd(msg.len(), 255)], msg)
+    [22, 3, 3, shr(msg.len(), 8), bitAnd(msg.len(), 255)].concat(msg)
   }
 }
 
@@ -87,7 +83,7 @@ tls_negotiate(ch_record: [int], sh_record: [int], private_key: [int], server: bo
     || cp.session_id != sp.session_id
     || own != if server { sp.share } else { cp.share } { #tlsIllegalParameter } else {
     shared = x25519(private_key, if server { cp.share } else { sp.share }) else #invalidKey -> [];
-    match tls_handshake_keys(tls_append_bytes(ch, sh), shared) {
+    match tls_handshake_keys(ch.concat(sh), shared) {
       #tlsUnexpectedMessage -> #tlsIllegalParameter,
       hs -> hs,
     }
@@ -96,15 +92,15 @@ tls_negotiate(ch_record: [int], sh_record: [int], private_key: [int], server: bo
 
 /// Encodes EncryptedExtensions and one DER Certificate with an empty request context.
 tls_server_certificate_messages(der: [int]) -> [int] {
-  entry = tls_append_bytes(hs_u24(der.len()), der).push(0).push(0);
-  cert = hello_message(11, tls_append_bytes(tls_append_bytes([0], hs_u24(entry.len())), entry));
-  tls_append_bytes([8, 0, 0, 2, 0, 0], cert)
+  entry = hs_u24(der.len()).concat(der).push(0).push(0);
+  cert = hello_message(11, [0].concat(hs_u24(entry.len())).concat(entry));
+  [8, 0, 0, 2, 0, 0].concat(cert)
 }
 
 /// Returns the CertificateVerify input to sign for this negotiated server transcript.
 tls_server_signing_input(hs: TlsSession, der: [int]) -> [int] | #tlsHandshakeFailure {
   if hs.phase != 3 || der.len() == 0 || der.len() > 15000 { #tlsHandshakeFailure } else {
-    tls_server_signature_input(tls_append_bytes(hs.transcript, tls_server_certificate_messages(der)))
+    tls_server_signature_input(hs.transcript.concat(tls_server_certificate_messages(der)))
   }
 }
 
@@ -121,12 +117,9 @@ tls_server_flight(cap: TlsNetCap, hs: TlsSession, der: [int], signature: [int]) 
     || !valid_octets(der)
     || !valid_octets(signature) { #tlsHandshakeFailure } else {
     prefix = tls_server_certificate_messages(der);
-    cv = hello_message(
-      15,
-      tls_append_bytes([8, 4, shr(signature.len(), 8), bitAnd(signature.len(), 255)], signature),
-    );
-    messages = tls_append_bytes(prefix, cv);
-    tr = tls_append_bytes(hs.transcript, messages);
+    cv = hello_message(15, [8, 4, shr(signature.len(), 8), bitAnd(signature.len(), 255)].concat(signature));
+    messages = prefix.concat(cv);
+    tr = hs.transcript.concat(messages);
     fin = hello_message(20, tls_finished_verify_data(hs.s_hs_secret, tr));
     sealed = tls_seal(
       hs,
@@ -134,14 +127,11 @@ tls_server_flight(cap: TlsNetCap, hs: TlsSession, der: [int], signature: [int]) 
       tls_write_key(hs.s_hs_secret),
       tls_write_iv(hs.s_hs_secret),
       [22],
-      tls_append_bytes(messages, fin),
+      messages.concat(fin),
     )
       else (#capabilityDenied | #tlsRecordOverflow | #tlsSeqOverflow) -> ({ session: hs, record: [] });
     if sealed.record.len() == 0 { #tlsHandshakeFailure } else {
-      {
-        pending: sealed.session with { phase = 4, transcript = tls_append_bytes(tr, fin) },
-        record: sealed.record,
-      }
+      { pending: sealed.session with { phase = 4, transcript = tr.concat(fin) }, record: sealed.record }
     }
   }
 }
@@ -151,7 +141,7 @@ local hs_traffic(hs: TlsSession, server: bool) -> TlsTraffic {
   w = tls_application_secret(hs.hs_secret, hs.transcript, server);
   r = tls_application_secret(hs.hs_secret, hs.transcript, !server);
   {
-    state: tls_session_init() with { phase = 5 },
+    state: TlsSession() with { phase = 5 },
     write_key: tls_write_key(w),
     write_iv: tls_write_iv(w),
     read_key: tls_write_key(r),
@@ -203,15 +193,14 @@ local hs_verify(hs: TlsSession, b: [int], pin: [int], now: int) -> bool {
     match tls_parse_certificate(der) {
       #tlsBadCertificate -> false,
       leaf -> {
-        tr = tls_append_bytes(hs.transcript, b.slice(0, 0 + cert));
-        full = tls_append_bytes(tr, b.slice(cert, cert + cv - cert));
+        tr = hs.transcript.concat(b.slice(0, 0 + cert));
+        full = tr.concat(b.slice(cert, cert + cv - cert));
         ct_pin(pin, der)
           && leaf.before <= now
           && now <= leaf.after
           && leaf.algorithm == [42, 134, 72, 134, 247, 13, 1, 1, 1]
           && tls_verify_server_signature(leaf.public_key, tr, b.slice(cert + 8, cert + 8 + cv - cert - 8))
-          && tls_ct_eq_bytes(tls_finished_verify_data(hs.s_hs_secret, full), b.slice(cv + 4, cv + 4 + 32))
-            == 1
+          && ct_eq_bytes(tls_finished_verify_data(hs.s_hs_secret, full), b.slice(cv + 4, cv + 4 + 32)) == 1
       },
     }
   }
@@ -220,7 +209,7 @@ local hs_verify(hs: TlsSession, b: [int], pin: [int], now: int) -> bool {
 /// Checks the out-of-band service-specific leaf fingerprint.
 local ct_pin(pin: [int], der: [int]) -> bool = pin.len() == 32
   && valid_octets(pin)
-  && tls_ct_eq_bytes(pin, tls_sha256(der)) == 1;
+  && ct_eq_bytes(pin, sha256_bytes(der)) == 1;
 
 /// Verifies the encrypted server flight and emits the client Finished under its handshake epoch.
 tls_client_finish(cap: TlsNetCap, hs: TlsSession, record: [int], pin: [int], now: int) -> TlsClientFlight
@@ -228,7 +217,7 @@ tls_client_finish(cap: TlsNetCap, hs: TlsSession, record: [int], pin: [int], now
   if hs.phase != 3 || !cap.can_send || !cap.can_recv || !cap.peer_bound { #tlsHandshakeFailure } else {
     b = hs_open(cap, hs, hs.s_hs_secret, record);
     if !hs_verify(hs, b, pin, now) { #tlsHandshakeFailure } else {
-      full = hs with { transcript = tls_append_bytes(hs.transcript, b) };
+      full = hs with { transcript = hs.transcript.concat(b) };
       fin = hello_message(20, tls_finished_verify_data(hs.c_hs_secret, full.transcript));
       enc = tls_seal(hs, cap, tls_write_key(hs.c_hs_secret), tls_write_iv(hs.c_hs_secret), [22], fin)
         else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: hs, record: [] });
@@ -244,6 +233,6 @@ tls_server_finish(cap: TlsNetCap, pending: TlsSession, record: [int]) -> TlsTraf
   if pending.phase != 4 || !cap.can_recv || !cap.peer_bound { #tlsHandshakeFailure } else {
     msg = hs_open(cap, pending, pending.c_hs_secret, record);
     expected = hello_message(20, tls_finished_verify_data(pending.c_hs_secret, pending.transcript));
-    if tls_ct_eq_bytes(msg, expected) != 1 { #tlsHandshakeFailure } else { hs_traffic(pending, true) }
+    if ct_eq_bytes(msg, expected) != 1 { #tlsHandshakeFailure } else { hs_traffic(pending, true) }
   }
 }

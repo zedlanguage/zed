@@ -415,9 +415,6 @@ aead_chacha20_poly1305_open(key32: [int], nonce12: [int], aad: [int], ciphertext
 
 // --- 5. Benchmark Entrypoint & RFC 8439 Self-Check ---
 
-/// Returns an empty sealing result for test recovery.
-aead_empty_sealed() -> AeadSealed = { ciphertext: [], tag: [] };
-
 /// Strictly O(N) ChaCha20-Poly1305 AEAD seal over `n`-byte plaintext.
 aead_bench_seal_bytes(n: int) -> int {
   count = if n < 0 { 0 } else { n };
@@ -426,14 +423,11 @@ aead_bench_seal_bytes(n: int) -> int {
   aad = [0x50, 0x51, 0x52, 0x53];
   pt = for i in 0..<count { (i * 5 + 11) mod 256 };
   sealed = aead_chacha20_poly1305_seal(key, nonce, aad, pt)
-    else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
+    else (#invalidKey | #counterOverflow) -> AeadSealed();
   t0 = sealed.tag[0] else #outOfBounds -> 0;
   t15 = sealed.tag[15] else #outOfBounds -> 0;
   sealed.ciphertext.len() + t0 * 256 + t15
 }
-
-/// Returns the self-check failure marker.
-aead_sentinel_bytes() -> [int] = [255];
 
 /// Exercises the published ChaCha20, Poly1305 and AEAD examples.
 aead_self_check() -> int {
@@ -479,12 +473,12 @@ aead_self_check() -> int {
   aad = [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3];
   pt = [76, 97, 100, 105, 101, 115, 32, 97, 110, 100, 32, 71, 101, 110, 116, 115];
   sealed = aead_chacha20_poly1305_seal(k232, n232, aad, pt)
-    else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
+    else (#invalidKey | #counterOverflow) -> AeadSealed();
   opened = aead_chacha20_poly1305_open(k232, n232, aad, sealed.ciphertext, sealed.tag)
     else (#authFailed | #counterOverflow) -> [];
   bad_tag = aead_set_word(sealed.tag, 0, bitXor(sealed.tag[0] else #outOfBounds -> 0, 1));
-  tamper_res = aead_chacha20_poly1305_open(k232, n232, aad, sealed.ciphertext, bad_tag)
-    else (#authFailed | #counterOverflow) -> aead_sentinel_bytes();
+  tamper_res: [int] = aead_chacha20_poly1305_open(k232, n232, aad, sealed.ciphertext, bad_tag)
+    else (#authFailed | #counterOverflow) -> [255];
   aead_ok = if aead_ct_eq_bytes(opened, pt) == 1
     && tamper_res.len() == 1
     && (tamper_res[0] else #outOfBounds -> 0) == 255 { 1 } else { 0 };

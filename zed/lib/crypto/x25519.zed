@@ -368,9 +368,6 @@ x25519(scalar: [int], u: [int]) -> [int] | #invalidKey {
 @cryptosafe
 x25519_public_key(priv: [int]) -> [int] | #invalidKey = x25519_scalarmult(priv, x25519_basepoint());
 
-/// Returns an empty byte vector.
-x25519_empty_bytes() -> [int] = [];
-
 // --- 4. RFC 7748 §5.2 & §6.1 Self-Check ---
 
 /// Exercises the RFC 7748 public key and shared secret vectors.
@@ -384,7 +381,7 @@ x25519_self_check() -> int {
     .concat([0x35, 0x94, 0xc1, 0xa4, 0x24, 0xb1, 0x5f, 0x7c])
     .concat([0x72, 0x66, 0x24, 0xec, 0x26, 0xb3, 0x35, 0x3b])
     .concat([0x10, 0xa9, 0x03, 0xa6, 0xd0, 0xab, 0x1c, 0x4c]);
-  out1 = x25519_scalarmult(k1, u1) else #invalidKey -> x25519_empty_bytes();
+  out1: [int] = x25519_scalarmult(k1, u1) else #invalidKey -> [];
   v1_ok = if out1.len() == 32
     && (out1[0] else #outOfBounds -> 0) == 0xc3
     && (out1[1] else #outOfBounds -> 0) == 0xda
@@ -401,10 +398,10 @@ x25519_self_check() -> int {
     .concat([0x6f, 0x3b, 0xb1, 0x29, 0x26, 0x18, 0xb6, 0xfd])
     .concat([0x1c, 0x2f, 0x8b, 0x27, 0xff, 0x88, 0xe0, 0xeb]);
   bp = x25519_basepoint();
-  alice_pub = x25519_scalarmult(alice_priv, bp) else #invalidKey -> x25519_empty_bytes();
-  bob_pub = x25519_scalarmult(bob_priv, bp) else #invalidKey -> x25519_empty_bytes();
-  sh_a = x25519_scalarmult(alice_priv, bob_pub) else #invalidKey -> x25519_empty_bytes();
-  sh_b = x25519_scalarmult(bob_priv, alice_pub) else #invalidKey -> x25519_empty_bytes();
+  alice_pub: [int] = x25519_scalarmult(alice_priv, bp) else #invalidKey -> [];
+  bob_pub: [int] = x25519_scalarmult(bob_priv, bp) else #invalidKey -> [];
+  sh_a: [int] = x25519_scalarmult(alice_priv, bob_pub) else #invalidKey -> [];
+  sh_b: [int] = x25519_scalarmult(bob_priv, alice_pub) else #invalidKey -> [];
   dh_ok = if (alice_pub[0] else #outOfBounds -> 0) == 0x85
     && (bob_pub[0] else #outOfBounds -> 0) == 0xde
     && (sh_a[0] else #outOfBounds -> 0) == 0x4a

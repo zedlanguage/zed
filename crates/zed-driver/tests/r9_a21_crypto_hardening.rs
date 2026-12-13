@@ -156,7 +156,7 @@ vec1_out() -> [int] {
         0x72, 0x66, 0x24, 0xec, 0x26, 0xb3, 0x35, 0x3b,
         0x10, 0xa9, 0x03, 0xa6, 0xd0, 0xab, 0x1c, 0x4c,
     ];
-    x25519(k1, u1) else #invalidKey -> x25519_empty_bytes()
+    x25519(k1, u1) else #invalidKey -> []
 }
 
 vec2_out() -> [int] {
@@ -172,12 +172,12 @@ vec2_out() -> [int] {
         0x31, 0xdb, 0xe7, 0x10, 0x6f, 0xc0, 0x3c, 0x3e,
         0xfc, 0x4c, 0xd5, 0x49, 0xc7, 0x15, 0xa4, 0x93,
     ];
-    x25519(k2, u2) else #invalidKey -> x25519_empty_bytes()
+    x25519(k2, u2) else #invalidKey -> []
 }
 
 iter_1_out() -> [int] {
     k0 = x25519_basepoint();
-    x25519(k0, k0) else #invalidKey -> x25519_empty_bytes()
+    x25519(k0, k0) else #invalidKey -> []
 }
 
 iter_1000_out() -> [int] {
@@ -186,7 +186,7 @@ iter_1000_out() -> [int] {
         initial .k = k0;
         initial .u = k0;
         while step < 1000;
-        nxt = x25519(k, u) else #invalidKey -> x25519_empty_bytes();
+        nxt: [int] = x25519(k, u) else #invalidKey -> [];
         k' = nxt;
         u' = k;
     };
@@ -582,15 +582,15 @@ adv_tls_checks() -> [int] {
         1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
         0x44,0x4F,0x57,0x4E,0x47,0x52,0x44,0x00,
     ];
-    sh_good = tls_write_hello(true, for i in 0..<32 { i + 1 }, [], for i in 0..<32 { i + 2 })
-        else #tlsIllegalParameter -> tls_empty_bytes();
+    sh_good: [int] = tls_write_hello(true, for i in 0..<32 { i + 1 }, [], for i in 0..<32 { i + 2 })
+        else #tlsIllegalParameter -> [];
     sh_dg1 = for i in 0..<sh_good.len() {
         if i >= 30 && i < 38 { dg1[i - 6] } else { sh_good[i] else #outOfBounds -> 0 }
     };
     r_dg1 = match tls_read_hello(sh_dg1, true) { #tlsIllegalParameter -> 1, _ -> 0 };
     w_dg0 = match tls_write_hello(true, dg0, [], for i in 0..<32 { i + 2 }) { #tlsIllegalParameter -> 1, _ -> 0 };
     cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
-    s3 = tls_session_init() with { phase = 3 };
+    s3 = TlsSession() with { phase = 3 };
     sig256 = for _i in 0..<256 { 1 };
     empty_der = match tls_server_flight(cap, s3, [], sig256) { #tlsHandshakeFailure -> 1, _ -> 0 };
     bad_rec = match tls_decode_record(cap, [279, 3, 3, 0, 1, 65]) {

@@ -253,10 +253,11 @@ cf_run_all_pillars() -> int {
   msg9 = [49, 50, 51, 52, 53, 54, 55, 56, 57];
   ovf10 = [128, 128, 128, 128, 128, 128, 128, 128, 128, 2];
   v_ok = proto_decode_varint([150, 1], 0)
-    else (#protoTruncated | #protoVarintOverflow) -> proto_varint_err(-1);
+    else (#protoTruncated | #protoVarintOverflow) -> ProtoVarint(value: -1, next_off: -1);
   v_tr = proto_decode_varint([128, 128], 0)
-    else (#protoTruncated | #protoVarintOverflow) -> proto_varint_err(-1);
-  v_ov = proto_decode_varint(ovf10, 0) else (#protoTruncated | #protoVarintOverflow) -> proto_varint_err(-2);
+    else (#protoTruncated | #protoVarintOverflow) -> ProtoVarint(value: -1, next_off: -1);
+  v_ov = proto_decode_varint(ovf10, 0)
+    else (#protoTruncated | #protoVarintOverflow) -> ProtoVarint(value: -2, next_off: -2);
   p1_ok = ct_eq_bytes(msg9, msg9) == 1
     && ct_eq_bytes(msg9, [49, 50, 51, 52, 53, 54, 55, 56, 58]) == 0
     && (cf_http_header_safe([65, 13, 10]) else #httpCrlfInjection -> -1) == -1

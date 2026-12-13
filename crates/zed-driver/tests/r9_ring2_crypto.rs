@@ -887,7 +887,6 @@ fn http11_tls13_json_protobuf_and_math_adversarial_checks() -> TestRes {
     )?;
     ctx.heap.release(iv)?;
 
-    let s0 = tls.call(&mut ctx, "tls_session_init", &[])?;
     let (p0, p1, p2, p3, p4, pneg) = (iw(0)?, iw(1)?, iw(2)?, iw(3)?, iw(4)?, iw(-1)?);
     let (e_b, m1, m2, ecdhe, bad_fin) = (
         alloc_bytes(&mut ctx, &[])?,
@@ -896,6 +895,11 @@ fn http11_tls13_json_protobuf_and_math_adversarial_checks() -> TestRes {
         alloc_bytes(&mut ctx, &[7u8; 32])?,
         alloc_bytes(&mut ctx, &[0u8; 32])?,
     );
+    let s0 = tls.call(
+        &mut ctx,
+        "tls_make_session",
+        &[&p0, &p0, &p0, &e_b, &e_b, &e_b, &e_b, &e_b],
+    )?;
     let s_neg = tls.call(
         &mut ctx,
         "tls_make_session",

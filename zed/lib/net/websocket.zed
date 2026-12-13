@@ -197,7 +197,8 @@ ws_handshake_response(raw: [int], req: HttpRequestView) -> [int] | #badRequest {
     acc = ws_accept_key(raw.slice(key.off, key.off + key.len));
     p0 = http_append_str(
       [],
-      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+        ++ "Connection: Upgrade\r\nSec-WebSocket-Accept: ",
     );
     http_append_str(http_append_bytes(p0, acc), "\r\n\r\n")
   }

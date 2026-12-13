@@ -26,7 +26,7 @@ struct Input { cap: TlsNetCap, s: TlsSession, key: [int], iv: [int], inner_type:
 prepare(n: int) -> Input {
     pt = for i in 0..<n { bitAnd(i,255) };
     key = for i in 0..<32 { i }; iv = for i in 0..<12 { i };
-    s = tls_session_init();
+    s = TlsSession();
     cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
     enc: TlsSealed = tls_seal(s,cap,key,iv,[23],pt) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s, record: [] });
 

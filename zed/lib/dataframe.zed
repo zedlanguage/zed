@@ -11,14 +11,7 @@ import dataframe.json_num.{
   df_push_int_ascii,
 };
 
-import dataframe.json_rows.{
-  DfRowOut,
-  DfSchema,
-  df_find_unquoted,
-  df_parse_obj_row,
-  df_schema_new,
-  df_skip_ws,
-};
+import dataframe.json_rows.{DfRowOut, DfSchema, df_find_unquoted, df_parse_obj_row, df_skip_ws};
 
 DF_DTYPE_INT64() -> int = 0;
 
@@ -214,7 +207,7 @@ df_read_json(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
         initial p = s + 1;
         initial .st = 0;
         initial .nr = 0;
-        initial sc = df_schema_new();
+        initial sc = DfSchema(kbuf: [], koffs: [], klens: [], next: [], heads: Map());
         initial .fv: Vec(f64) = [];
         initial .val: Vec(int) = [];
         while step <= ae && p < ae && st == 0;
@@ -305,7 +298,7 @@ df_read_ndjson(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
         initial pos = 0;
         initial .st = 0;
         initial .nr = 0;
-        initial sc = df_schema_new();
+        initial sc = DfSchema(kbuf: [], koffs: [], klens: [], next: [], heads: Map());
         initial .fv: Vec(f64) = [];
         initial .val: Vec(int) = [];
         while step <= n && pos < n && st == 0;

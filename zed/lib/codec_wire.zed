@@ -170,25 +170,6 @@ struct JsonStep {
   err: int = 0,
 }
 
-jstep(pos: int, mode: int, stack: [int], sp: int, vals: int, peak: int, done: bool, err: int) -> JsonStep = {
-  pos:,
-  mode:,
-  stack:,
-  sp:,
-  vals:,
-  peak:,
-  done:,
-  err:,
-};
-
-json_empty_stats() -> JsonStats = { values: 0, max_observed_depth: 0, bytes_consumed: 0 };
-
-json_make_stats(values: int, peak: int, consumed: int) -> JsonStats = {
-  values:,
-  max_observed_depth: peak,
-  bytes_consumed: consumed,
-};
-
 json_stack_push(stack: [int], sp: int, kind: int) -> [int] = if sp >= 0 && sp < stack.len() {
   stack.set(sp, kind) else #outOfBounds -> []
 } else { stack.push(kind) };
@@ -201,7 +182,16 @@ local json_step_val(raw: [int], p: int, b: int, max_depth: int, s: JsonStep) -> 
     kind = if b == 91 then 1 else 2;
     nm = if b == 91 then 4 else 2;
     np = if nd > s.peak then nd else s.peak;
-    jstep(p + 1, nm, json_stack_push(s.stack, s.sp, kind), nd, s.vals + 1, np, false, 0)
+    JsonStep(
+      pos: p + 1,
+      mode: nm,
+      stack: json_stack_push(s.stack, s.sp, kind),
+      sp: nd,
+      vals: s.vals + 1,
+      peak: np,
+      done: false,
+      err: 0,
+    )
   }
 } else if b == 34 {
   ss = json_scan_string(raw, p);
@@ -235,7 +225,7 @@ json_validate_bytes(raw: [int], max_depth: int) -> JsonStats
   max_steps = n * 2 + 4;
   // mode: 0 = ExpectVal, 1 = AfterVal, 2 = ExpectKeyOrObjEnd, 3 = ExpectColon, 4 = ExpectValOrArrEnd
   lp = loop step {
-    initial .s = jstep(0, 0, [], 0, 0, 0, false, 0);
+    initial .s = JsonStep();
     while !s.done && s.err == 0 && step < max_steps;
     p = json_skip_ws(raw, s.pos);
     b = if p < n then (raw[p] else #outOfBounds -> -1) else -1;
@@ -274,10 +264,10 @@ json_validate_bytes(raw: [int], max_depth: int) -> JsonStats
     };
   }.s;
   if lp.err == 2 then #jsonDepthExceeded else if lp.err == 3 then #jsonInvalidEscape else if lp.err
-    == 4 then #jsonTrailingBytes else if lp.err != 0 || !lp.done then #jsonSyntaxError else json_make_stats(
-    lp.vals,
-    lp.peak,
-    lp.pos,
+    == 4 then #jsonTrailingBytes else if lp.err != 0 || !lp.done then #jsonSyntaxError else JsonStats(
+    values: lp.vals,
+    max_observed_depth: lp.peak,
+    bytes_consumed: lp.pos,
   )
 }
 
@@ -346,10 +336,7 @@ json_bench_linear(n: int) -> int {
   };
   jbuf = jbuf_lp.buf.push(93);
   st = json_validate_bytes(jbuf, 32)
-    else (#jsonSyntaxError
-    | #jsonDepthExceeded
-    | #jsonInvalidEscape
-    | #jsonTrailingBytes) -> json_empty_stats();
+    else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> JsonStats();
   st.values
 }
 
@@ -359,26 +346,14 @@ json_self_check() -> int {
     [34, 120, 92, 117, 68, 56, 51, 68, 92, 117, 68, 69, 48, 48, 34, 93, 125],
   );
   st_ok = json_validate_bytes(j_ok, 16)
-    else (#jsonSyntaxError
-    | #jsonDepthExceeded
-    | #jsonInvalidEscape
-    | #jsonTrailingBytes) -> json_empty_stats();
+    else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> JsonStats();
   st_lead0 = json_validate_bytes([48, 49], 16)
-    else (#jsonSyntaxError
-    | #jsonDepthExceeded
-    | #jsonInvalidEscape
-    | #jsonTrailingBytes) -> json_empty_stats();
+    else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> JsonStats();
   st_depth = json_validate_bytes([91, 91, 91, 93, 93, 93], 2)
-    else (#jsonSyntaxError
-    | #jsonDepthExceeded
-    | #jsonInvalidEscape
-    | #jsonTrailingBytes) -> json_empty_stats();
+    else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> JsonStats();
   enc_s = json_encode_string([0, 8, 12, 97, 10, 98]) else #jsonSyntaxError -> [];
   st_enc = json_validate_bytes(enc_s, 4)
-    else (#jsonSyntaxError
-    | #jsonDepthExceeded
-    | #jsonInvalidEscape
-    | #jsonTrailingBytes) -> json_empty_stats();
+    else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> JsonStats();
   ok1 = if st_ok.values == 6 && st_ok.max_observed_depth == 2 && st_enc.values == 1 then 1 else 0;
   ok2 = if st_lead0.values == 0 && st_depth.values == 0 then 1 else 0;
   ok1 * 10 + ok2

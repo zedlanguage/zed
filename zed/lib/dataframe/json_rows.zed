@@ -129,8 +129,6 @@ local df_parse_key(bs: Vec(int), lo: int, hi: int) -> DfKeyOut {
   }
 }
 
-df_schema_new() -> DfSchema = DfSchema(kbuf: [], koffs: [], klens: [], next: [], heads: Map());
-
 local df_key_hash62(key: Vec(int)) -> int {
   lp = loop i {
     initial .h1 = 2166136261;

@@ -193,14 +193,14 @@ fn p1_2_rfc8448_key_schedule_finished_and_stateful_seal_open() -> TestRes {
         strip_main(&load_zed_lib("net/tls13.zed")?),
         r#"
 test_rfc8448_c_hs(ch: [int], sh: [int], ecdhe: [int]) -> [int] {
-    s0 = tls_session_init();
+    s0 = TlsSession();
     s1 = tls_handshake_step(s0, 1, ch, []) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
     s2 = tls_handshake_step(s1, 2, sh, []) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
     s3 = tls_handshake_step(s2, 3, [], ecdhe) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
     s3.c_hs_secret
 }
 test_rfc8448_s_hs(ch: [int], sh: [int], ecdhe: [int]) -> [int] {
-    s0 = tls_session_init();
+    s0 = TlsSession();
     s1 = tls_handshake_step(s0, 1, ch, []) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
     s2 = tls_handshake_step(s1, 2, sh, []) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
     s3 = tls_handshake_step(s2, 3, [], ecdhe) else (#tlsUnexpectedMessage | #tlsBadRecordMac) -> s0;
@@ -208,13 +208,13 @@ test_rfc8448_s_hs(ch: [int], sh: [int], ecdhe: [int]) -> [int] {
 }
 test_two_seals(key: [int], iv: [int], pt: [int]) -> [int] {
     cap: TlsNetCap = { can_send: true, can_recv: true, peer_bound: true };
-    s0 = tls_session_init();
+    s0 = TlsSession();
     r1: TlsSealed = tls_seal(s0, cap, key, iv, [23], pt) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s0, record: [] });
     r2: TlsSealed = tls_seal(r1.session, cap, key, iv, [23], pt) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s0, record: [] });
     o1: TlsOpened = tls_open(s0, cap, key, iv, [23], r1.record) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow | #tlsBadRecordMac) -> ({ session: s0, plaintext: [] });
     o2: TlsOpened = tls_open(o1.session, cap, key, iv, [23], r2.record) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow | #tlsBadRecordMac) -> ({ session: s0, plaintext: [] });
     replay: TlsOpened = tls_open(o1.session, cap, key, iv, [23], r1.record) else #tlsBadRecordMac -> ({ session: s0, plaintext: [99] }) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow) -> ({ session: s0, plaintext: [] });
-    [r1.session.send_seq, r2.session.send_seq, o2.session.recv_seq, if tls_ct_eq_bytes(r1.record, r2.record) == 0 { 1 } else { 0 }, if tls_ct_eq_bytes(o1.plaintext, pt) == 1 { 1 } else { 0 }, if tls_ct_eq_bytes(o2.plaintext, pt) == 1 { 1 } else { 0 }, if replay.plaintext.len() == 1 && (replay.plaintext[0] else #outOfBounds -> 0) == 99 { 1 } else { 0 }]
+    [r1.session.send_seq, r2.session.send_seq, o2.session.recv_seq, if r1.record != r2.record { 1 } else { 0 }, if o1.plaintext == pt { 1 } else { 0 }, if o2.plaintext == pt { 1 } else { 0 }, if replay.plaintext.len() == 1 && (replay.plaintext[0] else #outOfBounds -> 0) == 99 { 1 } else { 0 }]
 }
 main() -> int = 0;
 "#
