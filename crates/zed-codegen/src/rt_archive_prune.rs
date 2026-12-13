@@ -313,6 +313,97 @@ mod tests {
         let path = dir.join("libtest.a");
         fs::write(&path, &ar).unwrap();
         assert_eq!(prune_archive_panic_backtrace_roots(&path).unwrap(), 6);
+        // Zero-patched file returns Ok(0) without rewriting.
+        let clean = dir.join("clean.a");
+        fs::write(&clean, b"!<arch>\n").unwrap();
+        assert_eq!(prune_archive_panic_backtrace_roots(&clean).unwrap(), 0);
+        assert!(prune_archive_panic_backtrace_roots(&dir.join("missing.a")).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_malformed_ar_elf_and_short_trap_buffers() {
+        let mut bad_empty = AR_MAGIC.to_vec();
+        bad_empty.extend_from_slice(&[b' '; AR_HDR_LEN]);
+        assert_eq!(prune_archive_bytes(&mut bad_empty), 0);
+        let mut bad_trunc = AR_MAGIC.to_vec();
+        bad_trunc.extend_from_slice(format!("{:<16}{:<32}{:<10}`\n", "a.o", "", 9999).as_bytes());
+        assert_eq!(prune_archive_bytes(&mut bad_trunc), 0);
+        let mut bad_ovf = AR_MAGIC.to_vec();
+        bad_ovf
+            .extend_from_slice(format!("{:<16}{:<32}{:<10}`\n", "a.o", "", usize::MAX).as_bytes());
+        assert_eq!(prune_archive_bytes(&mut bad_ovf), 0);
+
+        let base = build_synthetic_elf64_rel(EM_X86_64, false);
+        let mut e_class = base.clone();
+        e_class[4] = 1;
+        assert_eq!(prune_elf64_rel_panic_roots(&mut e_class), 0);
+        let mut e_type = base.clone();
+        e_type[16..18].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(prune_elf64_rel_panic_roots(&mut e_type), 0);
+        let mut e_mach = base.clone();
+        e_mach[18..20].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(prune_elf64_rel_panic_roots(&mut e_mach), 0);
+        let mut e_shent = base.clone();
+        e_shent[58..60].copy_from_slice(&32u16.to_le_bytes());
+        assert_eq!(prune_elf64_rel_panic_roots(&mut e_shent), 0);
+        let mut e_shnum = base.clone();
+        e_shnum[60..62].copy_from_slice(&999u16.to_le_bytes());
+        assert_eq!(prune_elf64_rel_panic_roots(&mut e_shnum), 0);
+        let mut e_shstr = base.clone();
+        let shoff = usize::try_from(read_u64_le(&e_shstr, 40).unwrap()).unwrap();
+        e_shstr[shoff + SHDR64_MIN_SIZE + 32..shoff + SHDR64_MIN_SIZE + 40]
+            .copy_from_slice(&999_999u64.to_le_bytes());
+        assert_eq!(prune_elf64_rel_panic_roots(&mut e_shstr), 0);
+
+        assert!(!write_trap_body(&mut [0u8; 1], EM_X86_64));
+        assert!(!write_trap_body(&mut [0u8; 3], EM_AARCH64));
+        assert!(!write_trap_body(&mut [0u8; 8], 999));
+    }
+
+    #[test]
+    fn prunes_eh_frame_and_skips_oob_alloc_error_hook_section() {
+        let names = [
+            "",
+            ".shstrtab",
+            ".eh_frame",
+            ".rela.eh_frame",
+            ".text.default_alloc_error_hook",
+        ];
+        let mut shstr = Vec::new();
+        let mut noffs = Vec::new();
+        for n in names {
+            noffs.push(shstr.len() as u32);
+            shstr.extend_from_slice(n.as_bytes());
+            shstr.push(0);
+        }
+        let mut obj = vec![0u8; 64];
+        obj[..4].copy_from_slice(ELF_MAGIC);
+        obj[4] = ELFCLASS64;
+        obj[5] = ELFDATA2LSB;
+        obj[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+        obj[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        let shstr_off = obj.len();
+        obj.extend_from_slice(&shstr);
+        let eh_off = obj.len();
+        obj.extend_from_slice(&[0x11; 16]);
+        let shoff2 = obj.len();
+        obj[40..48].copy_from_slice(&(shoff2 as u64).to_le_bytes());
+        obj[58..60].copy_from_slice(&(SHDR64_MIN_SIZE as u16).to_le_bytes());
+        obj[60..62].copy_from_slice(&(names.len() as u16).to_le_bytes());
+        obj[62..64].copy_from_slice(&1u16.to_le_bytes());
+        let mut add_h = |noff: u32, off: usize, sz: usize| {
+            let mut h = [0u8; SHDR64_MIN_SIZE];
+            h[0..4].copy_from_slice(&noff.to_le_bytes());
+            h[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+            h[32..40].copy_from_slice(&(sz as u64).to_le_bytes());
+            obj.extend_from_slice(&h);
+        };
+        add_h(0, 0, 0);
+        add_h(noffs[1], shstr_off, shstr.len());
+        add_h(noffs[2], eh_off, 16);
+        add_h(noffs[3], eh_off, 16);
+        add_h(noffs[4], 999_999, 8);
+        assert_eq!(prune_elf64_rel_panic_roots(&mut obj), 2);
     }
 }
