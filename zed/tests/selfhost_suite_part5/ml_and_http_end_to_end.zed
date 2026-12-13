@@ -1,0 +1,293 @@
+//! Pure-Zed end-to-end verification of ML & web-protocol building blocks: numerically stable softmax and
+//! scaled dot-product attention, GGUF v3 binary header framing, HTTP/1.1 chunked transfer-encoding decoder,
+//! HPACK prefix integer codec (RFC 7541), and RFC 6455 WebSocket 4-byte XOR masking involution.
+//!
+//! Covers:
+//! - Max-shifted `softmax` (unit sum, translation invariance) & 1D scaled dot-product `attention_1d`
+//! - Declarative GGUF v3 binary header grammar (`"GGUF"`, version, tensor/KV counts, fail-closed rejection)
+//! - HTTP/1.1 chunked transfer-encoding decoder (`4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n`)
+//! - RFC 7541 HPACK N-bit prefix integer encode/decode round-trip (5-bit & 7-bit prefixes)
+//! - RFC 6455 WebSocket masking key XOR involution (`ws_mask(ws_mask(p, k), k) == p`)
+
+/// Tolerance predicate `|a - b| <= tol`.
+///
+/// ## Params
+/// - [a]: First value.
+/// - [b]: Second value.
+/// - [tol]: Allowed absolute tolerance.
+///
+/// ## Returns
+/// `true` iff `|a - b| <= tol`.
+local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// GGUF v3 binary file header (`"GGUF"` magic, little-endian version, tensor count, metadata KV count).
+struct GgufHeader grammar {
+  bytes(0x47, 0x47, 0x55, 0x46)
+  version: u32 with endian(#little)
+  tensor_count: u64 with endian(#little)
+  kv_count: u64 with endian(#little)
+}
+
+/// Computes numerically stable max-shifted softmax over non-empty logit vector [xs].
+///
+/// ## Params
+/// - [xs]: Logit vector.
+///
+/// ## Returns
+/// Probability vector summing to `1.0`.
+softmax(xs: [f64]) -> [f64] = if xs.len == 0 { [] } else {
+  m = loop i {
+    initial hi = xs[0] else #outOfBounds -> 0.0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> hi;
+    hi' = if v > hi then v else hi;
+    hi'
+  };
+  exps = for i in 0..<xs.len { exp((xs[i] else #outOfBounds -> 0.0) - m) };
+  denom = loop i {
+    initial s = 0.0;
+    while i < exps.len;
+    s' = s + (exps[i] else #outOfBounds -> 0.0);
+    s'
+  };
+  for i in 0..<exps.len { (exps[i] else #outOfBounds -> 0.0) / denom }
+};
+
+/// Computes single-query scaled dot-product attention output over scalar keys [ks] and values [vs].
+///
+/// ## Params
+/// - [q]: Scalar query.
+/// - [ks]: Key vector.
+/// - [vs]: Value vector (same length as [ks]).
+/// - [d_k]: Head dimension (`>= 1`) for `1 / sqrt(d_k)` scaling.
+///
+/// ## Returns
+/// Attention-weighted scalar value.
+attention_1d(q: f64, ks: [f64], vs: [f64], d_k: f64) -> f64 {
+  inv_s = 1.0 / sqrt(d_k);
+  scores = for i in 0..<ks.len { q * (ks[i] else #outOfBounds -> 0.0) * inv_s };
+  weights = softmax(scores);
+  loop i {
+    initial acc = 0.0;
+    while i < weights.len;
+    acc' = acc + (weights[i] else #outOfBounds -> 0.0) * (vs[i] else #outOfBounds -> 0.0);
+    acc'
+  }
+}
+
+/// Decodes a hex ASCII nibble byte [c] (`0-9`, `a-f`, `A-F`) or returns `#badHex`.
+///
+/// ## Params
+/// - [c]: ASCII byte.
+///
+/// ## Returns
+/// Nibble `0..=15` or `#badHex`.
+local hex_nibble(c: int) -> int | #badHex = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 {
+  c - 87
+} else if c >= 65 && c <= 70 { c - 55 } else { #badHex };
+
+/// Decodes an HTTP/1.1 chunked transfer-encoded body [bs] into concatenated payload bytes.
+///
+/// ## Params
+/// - [bs]: Raw chunked body bytes (`<hex-len>\r\n<data>\r\n...0\r\n\r\n`).
+///
+/// ## Returns
+/// Decoded body bytes or `#badChunk`.
+http_decode_chunked(bs: [int]) -> [int] | #badChunk {
+  st = loop {
+    initial .pos = 0;
+    initial .out: [int] = [];
+    initial .done = false;
+    initial .failed = false;
+    while !done && !failed;
+    // Parse hex chunk size up to CRLF (13, 10)
+    sz = loop {
+      initial .p = pos;
+      initial .acc = 0;
+      initial .digits = 0;
+      initial .stop = false;
+      initial .err = false;
+      while !stop && !err;
+      if p >= bs.len {
+        err' = true;
+      } else {
+        c = bs[p] else #outOfBounds -> 0;
+        if c == 13 {
+          stop' = true;
+        } else {
+          match hex_nibble(c) {
+            #badHex -> {
+              err' = true;
+            },
+            d -> {
+              acc' = acc * 16 + d;
+              digits' = digits + 1;
+              p' = p + 1;
+            },
+          }
+        }
+      }
+    };
+    if sz.err || sz.digits == 0 || sz.p + 1 >= bs.len || (bs[sz.p + 1] else #outOfBounds -> 0) != 10 {
+      failed' = true;
+    } else {
+      data_start = sz.p + 2;
+      if sz.acc == 0 {
+        // Expect terminating CRLF after 0-chunk
+        if data_start + 1 < bs.len
+          && (bs[data_start] else #outOfBounds -> 0) == 13
+          && (bs[data_start + 1] else #outOfBounds -> 0) == 10 {
+          done' = true;
+        } else {
+          failed' = true;
+        }
+      } else if data_start + sz.acc + 1 >= bs.len
+        || (bs[data_start + sz.acc] else #outOfBounds -> 0) != 13
+        || (bs[data_start + sz.acc + 1] else #outOfBounds -> 0) != 10 {
+        failed' = true;
+      } else {
+        out' = loop k {
+          initial a: [int] = out;
+          while k < sz.acc;
+          a' = a.push(bs[data_start + k] else #outOfBounds -> 0);
+          a'
+        };
+        pos' = data_start + sz.acc + 2;
+      }
+    }
+  };
+  if st.failed then #badChunk else st.out
+}
+
+/// Encodes a non-negative integer [val] using RFC 7541 HPACK [prefix_bits]-bit prefix integer encoding.
+///
+/// ## Params
+/// - [val]: Non-negative integer.
+/// - [prefix_bits]: Prefix bit width (`1..=8`, e.g., `5` or `7`).
+///
+/// ## Returns
+/// Encoded byte array.
+hpack_encode_int(val: int[0..], prefix_bits: int[1..=8]) -> [int] {
+  max_pre = shl(1, prefix_bits) - 1;
+  if val < max_pre { [val] } else {
+    loop {
+      initial .rem = val - max_pre;
+      initial .out: [int] = [max_pre];
+      initial .done = false;
+      while !done;
+      if rem >= 128 {
+        out' = out.push(bitOr(bitAnd(rem, 127), 128));
+        rem' = shr(rem, 7);
+      } else {
+        out' = out.push(rem);
+        done' = true;
+      }
+    }.out
+  }
+} test { (10, 5) -> [10], (1337, 5) -> [31, 154, 10], (42, 8) -> [42] }
+
+/// Decodes an RFC 7541 HPACK [prefix_bits]-bit prefix integer from [bs].
+///
+/// ## Params
+/// - [bs]: Encoded byte array.
+/// - [prefix_bits]: Prefix bit width (`1..=8`).
+///
+/// ## Returns
+/// Decoded non-negative integer.
+hpack_decode_int(bs: [int], prefix_bits: int[1..=8]) -> int {
+  max_pre = shl(1, prefix_bits) - 1;
+  first = bitAnd(bs[0] else #outOfBounds -> 0, max_pre);
+  if first < max_pre { first } else {
+    loop {
+      initial .idx = 1;
+      initial .acc = first;
+      initial .shift: int[0..] = 0;
+      initial .done = false;
+      while !done && idx < bs.len;
+      b = bs[idx] else #outOfBounds -> 0;
+      acc' = acc + shl(bitAnd(b, 127), shift);
+      shift' = shift + 7;
+      idx' = idx + 1;
+      done' = bitAnd(b, 128) == 0;
+    }.acc
+  }
+} test { ([10], 5) -> 10, ([31, 154, 10], 5) -> 1337, ([42], 8) -> 42 }
+
+/// Applies RFC 6455 WebSocket 4-byte XOR masking key [mask] to [payload] (self-inverse involution).
+///
+/// ## Params
+/// - [payload]: Frame payload bytes.
+/// - [mask]: 4-byte masking key.
+///
+/// ## Returns
+/// Masked (or unmasked) payload bytes.
+ws_mask(payload: [int], mask: [int]) -> [int] = for i in 0..<payload.len {
+  bitXor(payload[i] else #outOfBounds -> 0, mask[i mod 4] else #outOfBounds -> 0)
+};
+
+/// Verifies softmax shift invariance, attention convex bounds, and GGUF v3 header framing.
+test_ml_and_gguf_invariants() -> bool {
+  sm1 = softmax([1.0, 2.0, 3.0]);
+  sm2 = softmax([101.0, 102.0, 103.0]);
+  s1 = (sm1[0] else #outOfBounds -> 0.0)
+    + (sm1[1] else #outOfBounds -> 0.0)
+    + (sm1[2] else #outOfBounds -> 0.0);
+  shift_ok = approx(s1, 1.0, 1.0e-12)
+    && approx(sm1[2] else #outOfBounds -> 0.0, sm2[2] else #outOfBounds -> 0.0, 1.0e-12);
+  att = attention_1d(2.0, [0.0, 1.0, 3.0], [10.0, 20.0, 50.0], 4.0);
+  att_ok = att >= 10.0 && att <= 50.0 && att > 35.0;
+  // GGUF v3 header: magic "GGUF", ver=3, tensors=12, kvs=5
+  gguf_wire = Bytes(71, 71, 85, 70, 3, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0);
+  gguf_ok = match GgufHeader.parseBytes(gguf_wire) {
+    #syntaxError(_) -> false,
+    h -> h.version == 3 && h.tensor_count == 12 && h.kv_count == 5 && h.serializeBytes == gguf_wire,
+  };
+  gguf_bad = match GgufHeader.parseBytes(Bytes(0, 71, 85, 70, 3, 0, 0, 0)) {
+    #syntaxError(_) -> true,
+    _ -> false,
+  };
+  shift_ok && att_ok && gguf_ok && gguf_bad
+}
+
+/// Verifies HTTP/1.1 chunked decoding, HPACK prefix integer round-trip, and WebSocket masking involution.
+test_http_hpack_and_websocket() -> bool {
+  // "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n" -> "Wikipedia"
+  chunked = [
+    52,
+    13,
+    10,
+    87,
+    105,
+    107,
+    105,
+    13,
+    10,
+    53,
+    13,
+    10,
+    112,
+    101,
+    100,
+    105,
+    97,
+    13,
+    10,
+    48,
+    13,
+    10,
+    13,
+    10,
+  ];
+  want = [87, 105, 107, 105, 112, 101, 100, 105, 97];
+  http_ok = match http_decode_chunked(chunked) { #badChunk -> false, out -> out == want };
+  http_bad = match http_decode_chunked([52, 13, 10, 87, 105]) { #badChunk -> true, _ -> false };
+  hp_ok = hpack_decode_int(hpack_encode_int(65535, 7), 7) == 65535
+    && hpack_decode_int(hpack_encode_int(0, 5), 5) == 0;
+  key = [55, 250, 33, 61];
+  masked = ws_mask(want, key);
+  ws_ok = masked != want && ws_mask(masked, key) == want;
+  http_ok && http_bad && hp_ok && ws_ok
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [test_ml_and_gguf_invariants(), test_http_hpack_and_websocket()].where(b -> b).len;

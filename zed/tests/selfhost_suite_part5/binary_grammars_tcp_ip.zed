@@ -1,0 +1,247 @@
+//! Declarative binary grammars (`struct ... grammar`) for nested Ethernet/IPv4/TCP header framing,
+//! big-endian/little-endian bitfield packing, RFC 1071 internet checksums, `parseBytes`/`serializeBytes`
+//! round-trips, and fail-closed rejection of truncated or corrupt frames.
+//!
+//! Covers:
+//! - Nested declarative binary grammars: `EthHdr`, `Ipv4Hdr`, `TcpHdr`, and `TcpIpFrame`
+//! - Bitfield packing/unpacking (`ipv4_ver_ihl`, `tcp_off_flags`) and BE/LE 16-bit/32-bit helpers
+//! - RFC 1071 16-bit one's-complement checksum computation and zero-residual verification
+//! - Fail-closed `#syntaxError` rejection on bad EtherType, truncation, and trailing bytes
+
+/// 14-byte Ethernet II header fixed to IPv4 EtherType (`0x0800`).
+struct EthHdr grammar {
+  dst_hi: u32 with endian(#big)
+  dst_lo: u16 with endian(#big)
+  src_hi: u32 with endian(#big)
+  src_lo: u16 with endian(#big) bytes(0x08, 0x00)
+}
+
+/// 20-byte IPv4 header without options (big-endian network byte order).
+struct Ipv4Hdr grammar {
+  ver_ihl: u8
+  dscp_ecn: u8
+  total_len: u16 with endian(#big)
+  ident: u16 with endian(#big)
+  flags_frag: u16 with endian(#big)
+  ttl: u8
+  proto: u8
+  hdr_csum: u16 with endian(#big)
+  src_ip: u32 with endian(#big)
+  dst_ip: u32 with endian(#big)
+}
+
+/// 20-byte TCP header without options (big-endian network byte order).
+struct TcpHdr grammar {
+  src_port: u16 with endian(#big)
+  dst_port: u16 with endian(#big)
+  seq_num: u32 with endian(#big)
+  ack_num: u32 with endian(#big)
+  off_flags: u16 with endian(#big)
+  window: u16 with endian(#big)
+  csum: u16 with endian(#big)
+  urgent: u16 with endian(#big)
+}
+
+/// Complete Ethernet + IPv4 + TCP frame with a length-prefixed application payload.
+struct TcpIpFrame grammar {
+  eth: EthHdr
+  ip: Ipv4Hdr
+  tcp: TcpHdr
+  pay_len: u16 with endian(#big)
+  payload: u8* with length(pay_len)
+}
+
+/// Packs a 4-bit IPv4 version [ver] and 4-bit IHL [ihl] into one `ver_ihl` byte.
+///
+/// ## Params
+/// - [ver]: IPv4 version nibble (`0..=15`).
+/// - [ihl]: Header length in 32-bit words (`0..=15`).
+///
+/// ## Returns
+/// Packed `ver_ihl` byte.
+pack_ver_ihl(ver: int[0..=15], ihl: int[0..=15]) -> int[0..=255] = bitOr(shl(ver, 4), ihl) test {
+  (4, 5) -> 69,
+  (4, 15) -> 79,
+}
+
+/// Unpacks a `ver_ihl` byte [b] into `(version, ihl)` nibbles.
+///
+/// ## Params
+/// - [b]: Packed `ver_ihl` byte.
+///
+/// ## Returns
+/// Tuple `(version, ihl)`.
+unpack_ver_ihl(b: int) -> (int, int) = (bitAnd(shr(b, 4), 15), bitAnd(b, 15)) test {
+  69 -> (4, 5),
+  79 -> (4, 15),
+}
+
+/// Packs a 4-bit TCP data offset [off] and 9-bit control flags [flags] into `off_flags`.
+///
+/// ## Params
+/// - [off]: Data offset in 32-bit words (`5..=15`).
+/// - [flags]: 9-bit TCP flags (NS..FIN).
+///
+/// ## Returns
+/// Packed 16-bit big-endian TCP offset+flags word.
+pack_tcp_off_flags(off: int[5..=15], flags: int[0..=511]) -> int = bitOr(shl(off, 12), flags) test {
+  (5, 2) -> 20482,
+  (5, 18) -> 20498,
+}
+
+/// Computes the RFC 1071 16-bit one's-complement internet checksum over byte slice [bs].
+///
+/// ## Params
+/// - [bs]: Input header bytes (big-endian 16-bit words; odd trailing byte zero-padded).
+///
+/// ## Returns
+/// 16-bit unsigned checksum (`0..=65535`).
+rfc1071_checksum(bs: [int]) -> int {
+  raw = loop i {
+    initial acc = 0;
+    while i * 2 < bs.len;
+    hi = bitAnd(bs[i * 2] else #outOfBounds -> 0, 255);
+    lo = if i * 2 + 1 < bs.len then bitAnd(bs[i * 2 + 1] else #outOfBounds -> 0, 255) else 0;
+    acc' = acc + hi * 256 + lo;
+    acc'
+  };
+  folded = loop {
+    initial s = raw;
+    while s > 65535;
+    s' = bitAnd(s, 65535) + shr(s, 16);
+    s'
+  };
+  bitXor(folded, 65535)
+} test {
+  [69, 0, 0, 115, 0, 0, 64, 0, 64, 17, 0, 0, 192, 168, 0, 1, 192, 168, 0, 199] -> 47201,
+  [69, 0, 0, 115, 0, 0, 64, 0, 64, 17, 184, 97, 192, 168, 0, 1, 192, 168, 0, 199] -> 0,
+}
+
+/// Builds a canonical 60-byte Ethernet + IPv4 + TCP + 4-byte payload (`"ZED!"`) wire frame.
+///
+/// ## Returns
+/// Valid `Bytes` buffer representing a `TcpIpFrame`.
+local sample_tcp_ip_wire() -> Bytes = Bytes(
+  // Ethernet (14B): dst=00:11:22:33:44:55, src=66:77:88:99:AA:BB, ethertype=0x0800
+  0,
+  17,
+  34,
+  51,
+  68,
+  85,
+  102,
+  119,
+  136,
+  153,
+  170,
+  187,
+  8,
+  0,
+  // IPv4 (20B): ver=4,ihl=5, total_len=44, id=1, flags=0x4000, ttl=64, proto=6(TCP), csum=0xB861
+  69,
+  0,
+  0,
+  44,
+  0,
+  1,
+  64,
+  0,
+  64,
+  6,
+  184,
+  97,
+  192,
+  168,
+  1,
+  10,
+  192,
+  168,
+  1,
+  20,
+  // TCP (20B): sport=443, dport=8080, seq=100, ack=200, off=5/SYN+ACK(0x5012), win=65535
+  1,
+  187,
+  31,
+  144,
+  0,
+  0,
+  0,
+  100,
+  0,
+  0,
+  0,
+  200,
+  80,
+  18,
+  255,
+  255,
+  18,
+  52,
+  0,
+  0,
+  // Length-prefixed payload (2B len=4 + "ZED!")
+  0,
+  4,
+  90,
+  69,
+  68,
+  33,
+);
+
+/// Verifies nested `TcpIpFrame.parseBytes` field decoding and lossless `serializeBytes` round-trip.
+test_tcp_ip_frame_roundtrip() -> bool {
+  wire = sample_tcp_ip_wire();
+  match TcpIpFrame.parseBytes(wire) {
+    #syntaxError(_) -> false,
+    f -> {
+      (ver, ihl) = unpack_ver_ihl(f.ip.ver_ihl);
+      ver == 4
+        && ihl == 5
+        && f.ip.proto == 6
+        && f.ip.ttl == 64
+        && f.tcp.src_port == 443
+        && f.tcp.dst_port == 8080
+        && f.tcp.seq_num == 100
+        && f.tcp.ack_num == 200
+        && f.tcp.off_flags == pack_tcp_off_flags(5, 18)
+        && f.pay_len == 4
+        && f.serializeBytes == wire
+    },
+  }
+}
+
+/// Verifies fail-closed rejection on bad EtherType, truncated header/payload, and trailing garbage.
+test_tcp_ip_fail_closed_rejection() -> bool {
+  // Wrong EtherType (0x86DD IPv6 instead of 0x0800 IPv4)
+  bad_eth = Bytes(0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 134, 221);
+  r_eth = match EthHdr.parseBytes(bad_eth) { #syntaxError(pos:) -> pos == 12, _ -> false };
+  // Truncated IPv4 header (only 10 bytes instead of 20)
+  trunc_ip = Bytes(69, 0, 0, 44, 0, 1, 64, 0, 64, 6);
+  r_ip = match Ipv4Hdr.parseBytes(trunc_ip) { #syntaxError(_) -> true, _ -> false };
+  // Valid IPv4 header followed by 1 unexpected trailing byte
+  trail_ip = Bytes(69, 0, 0, 44, 0, 1, 64, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 255);
+  r_trail = match Ipv4Hdr.parseBytes(trail_ip) { #syntaxError(_) -> true, _ -> false };
+  // Corrupted single bit in RFC 1071 header produces non-zero residual checksum
+  corrupt_hdr = [69, 0, 0, 115, 0, 0, 64, 0, 64, 17, 184, 97, 192, 168, 0, 1, 192, 168, 0, 198];
+  r_csum = rfc1071_checksum(corrupt_hdr) != 0;
+  r_eth && r_ip && r_trail && r_csum
+}
+
+/// Verifies BE/LE binary codec combinators for 16-bit and 32-bit network/host integers.
+test_be_le_codec_invariants() -> bool {
+  be16 = bin_u16(#big).encode(0x0800) else _ -> Bytes();
+  le16 = bin_u16(#little).encode(0x0800) else _ -> Bytes();
+  be32 = bin_u32(#big).encode(0xC0A8010A) else _ -> Bytes();
+  le32 = bin_u32(#little).encode(0xC0A8010A) else _ -> Bytes();
+  be16 == Bytes(8, 0)
+    && le16 == Bytes(0, 8)
+    && be32 == Bytes(192, 168, 1, 10)
+    && le32 == Bytes(10, 1, 168, 192)
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_tcp_ip_frame_roundtrip(),
+  test_tcp_ip_fail_closed_rejection(),
+  test_be_le_codec_invariants(),
+].where(b -> b).len;

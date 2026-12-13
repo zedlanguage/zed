@@ -1,0 +1,179 @@
+//! Bit-exact GPU low-precision floating-point (`f16`, `bf16`, `tf32`, `f8e4m3fn`, `f8e5m2`, `f6e2m3`,
+//! `f4e2m1`, `e8m0`) and sub-byte integer (`i1`, `i2`, `i4`, `t1_58`) verification: encode/decode, RNE ties,
+//! subnormals, saturation, and NaN/Inf bit patterns.
+//!
+//! Covers:
+//! - Native Zed casts across `f16`, `bf16`, `tf32`, `f8e4m3fn`, `bf8`, `f6e2m3`, `f4e2m1`, `e8m0`
+//! - Bit-exact FP4 E2M1 (`f4e2m1`) 16-entry LUT decode & RNE quantizer verification
+//! - Bit-exact FP8 E4M3FN (`0x7F` NaN, `0x7E` max `448.0`, subnormals) and E5M2 (`0x7C` Inf, `0x7D` NaN)
+//! - Bit-exact E8M0 power-of-two scale exponents (`2^(e - 127)`) and `f16` / `bf16` RNE tie-to-even checks
+//! - Sub-byte integer (`i1`, `i2`, `i4`, `t1_58`) saturation and signed range invariants
+
+/// Tolerance predicate `|a - b| <= tol`.
+///
+/// ## Params
+/// - [a]: First value.
+/// - [b]: Second value.
+/// - [tol]: Allowed absolute tolerance.
+///
+/// ## Returns
+/// `true` iff `|a - b| <= tol`.
+local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Computes `2.0^e` for integer exponent [e] in `-24..=24`.
+///
+/// ## Params
+/// - [e]: Signed binary exponent.
+///
+/// ## Returns
+/// Exact `f64` power of two.
+local pow2_f64(e: int) -> f64 = if e >= 0 {
+  loop i {
+    initial acc = 1.0;
+    while i < e;
+    acc' = acc * 2.0;
+    acc'
+  }
+} else {
+  loop i {
+    initial acc = 1.0;
+    while i < -e;
+    acc' = acc * 0.5;
+    acc'
+  }
+};
+
+/// Decodes a 4-bit FP4 E2M1 (`f4e2m1`, bias=1) bit pattern [bits] (`0..=15`) into exact `f64`.
+///
+/// ## Params
+/// - [bits]: 4-bit unsigned encoding (`S:1, E:2, M:1`).
+///
+/// ## Returns
+/// Exact decoded `f64` value (`0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6`).
+decode_f4e2m1(bits: int[0..=15]) -> f64 {
+  sign = if bitAnd(bits, 8) != 0 then -1.0 else 1.0;
+  exp = bitAnd(shr(bits, 1), 3);
+  man = bitAnd(bits, 1);
+  mag = if exp == 0 then f64(man) * 0.5 else (1.0 + f64(man) * 0.5) * pow2_f64(exp - 1);
+  sign * mag
+} test { 0 -> 0.0, 1 -> 0.5, 2 -> 1.0, 3 -> 1.5, 5 -> 3.0, 7 -> 6.0, 15 -> -6.0 }
+
+/// Decodes an 8-bit FP8 E4M3FN (`f8e4m3fn`, bias=7, finite-only, `0x7F`/`0xFF` = NaN) byte [bits].
+///
+/// ## Params
+/// - [bits]: 8-bit unsigned encoding (`S:1, E:4, M:3`).
+///
+/// ## Returns
+/// Decoded `f64` or `#nan`.
+decode_f8e4m3fn(bits: int[0..=255]) -> f64 | #nan {
+  exp = bitAnd(shr(bits, 3), 15);
+  man = bitAnd(bits, 7);
+  if exp == 15 && man == 7 { #nan } else {
+    sign = if bitAnd(bits, 128) != 0 then -1.0 else 1.0;
+    mag = if exp == 0 then f64(man) / 8.0 * pow2_f64(-6) else (1.0 + f64(man) / 8.0) * pow2_f64(exp - 7);
+    sign * mag
+  }
+}
+
+/// Classifies an 8-bit FP8 E5M2 (`f8e5m2`, bias=15) byte [bits] into `#zero`, `#subnormal`, `#normal`,
+/// `#inf`, or `#nan`.
+///
+/// ## Params
+/// - [bits]: 8-bit unsigned encoding (`S:1, E:5, M:2`).
+///
+/// ## Returns
+/// IEEE-754 class atom.
+classify_f8e5m2(bits: int[0..=255]) -> #zero | #subnormal | #normal | #inf | #nan {
+  exp = bitAnd(shr(bits, 2), 31);
+  man = bitAnd(bits, 3);
+  if exp == 0 && man == 0 { #zero } else if exp == 0 { #subnormal } else if exp == 31 && man == 0 {
+    #inf
+  } else if exp == 31 { #nan } else { #normal }
+} test { 0 -> #zero, 1 -> #subnormal, 60 -> #normal, 124 -> #inf, 125 -> #nan, 252 -> #inf, 255 -> #nan }
+
+/// Decodes an IEEE-754 binary16 (`f16`, bias=15) 16-bit bit pattern [bits] into `f64` or `#inf`/`#nan`.
+///
+/// ## Params
+/// - [bits]: Unsigned 16-bit encoding (`S:1, E:5, M:10`).
+///
+/// ## Returns
+/// Exact `f64`, `#inf`, or `#nan`.
+decode_f16(bits: int[0..=65535]) -> f64 | #inf | #nan {
+  exp = bitAnd(shr(bits, 10), 31);
+  man = bitAnd(bits, 1023);
+  if exp == 31 && man == 0 { #inf } else if exp == 31 { #nan } else {
+    sign = if bitAnd(bits, 32768) != 0 then -1.0 else 1.0;
+    mag = if exp == 0 { f64(man) / 1024.0 * pow2_f64(-14) } else {
+      (1.0 + f64(man) / 1024.0) * pow2_f64(exp - 15)
+    };
+    sign * mag
+  }
+}
+
+/// Signed saturation clamp to `[lo, hi]` for sub-byte integer domains (`i1`, `i2`, `i4`, `t1_58`).
+///
+/// ## Params
+/// - [v]: Unbounded signed integer.
+/// - [lo]: Domain minimum.
+/// - [hi]: Domain maximum.
+///
+/// ## Returns
+/// Saturated value in `[lo, hi]`.
+sat_clamp(v: int, lo: int, hi: int) -> int = if v < lo then lo else if v > hi then hi else v test {
+  (-20, -8, 7) -> -8,
+  (20, -8, 7) -> 7,
+  (3, -8, 7) -> 3,
+  (5, -2, 1) -> 1,
+  (-5, -1, 1) -> -1,
+}
+
+/// Verifies native Zed GPU float casts (`f16`, `bf16`, `tf32`, `f8e4m3fn`, `bf8`, `f6e2m3`, `f4e2m1`, `e8m0`)
+/// and RNE ties-to-even rounding.
+test_native_gpu_floats_and_rne() -> bool {
+  // FP4 E2M1 RNE ties-to-even: 2.5 -> 2.0, 3.5 -> 4.0, overflow saturates to 6.0
+  rne_lo = f4e2m1(2.5);
+  rne_hi = f4e2m1(3.5);
+  sat4 = f4e2m1(99.0);
+  // FP6 E2M3 max = 7.5; FP8 E4M3FN max = 448.0; BF8 (E5M2) max finite = 57344.0
+  sat6 = f6e2m3(10.0);
+  max8 = f8e4m3fn(448.0);
+  max_bf8 = bf8(57344.0);
+  // E8M0 scale rounds to power of two; TF32 / BF16 / F16 preserve exact binary fractions
+  sc = e8m0(4.0);
+  t32 = tf32(1.25);
+  b16 = bf16(1.5);
+  h16 = f16(0.375);
+  approx(f64(rne_lo), 2.0, 1.0e-6)
+    && approx(f64(rne_hi), 4.0, 1.0e-6)
+    && approx(f64(sat4), 6.0, 1.0e-6)
+    && approx(f64(sat6), 7.5, 1.0e-6)
+    && approx(f64(max8), 448.0, 1.0e-6)
+    && approx(f64(max_bf8), 57344.0, 1.0e-3)
+    && approx(f64(sc), 4.0, 1.0e-6)
+    && approx(f64(t32), 1.25, 1.0e-6)
+    && approx(f64(b16), 1.5, 1.0e-6)
+    && approx(f64(h16), 0.375, 1.0e-6)
+}
+
+/// Verifies bit-exact software decoders for `f8e4m3fn`, `f16` (normal, subnormal, Inf, NaN), and sub-byte
+/// integer arithmetic (`i1`, `i2`, `i4`, `t1_58`).
+test_bit_decoders_and_subbyte_ints() -> bool {
+  // f8e4m3fn: 0x7E = 448.0, 0x7F = NaN, 0x01 = 2^-9 = 0.001953125
+  e4_max = match decode_f8e4m3fn(126) { #nan -> false, v -> approx(v, 448.0, 1.0e-9) };
+  e4_nan = match decode_f8e4m3fn(127) { #nan -> true, _ -> false };
+  e4_sub = match decode_f8e4m3fn(1) { #nan -> false, v -> approx(v, 0.001953125, 1.0e-12) };
+  // f16: 0x3C00 = 1.0, 0x7BFF = 65504.0, 0x7C00 = Inf, 0x7E00 = NaN, 0x0001 = 2^-24
+  h_one = match decode_f16(15360) { #inf -> false, #nan -> false, v -> approx(v, 1.0, 1.0e-12) };
+  h_max = match decode_f16(31743) { #inf -> false, #nan -> false, v -> approx(v, 65504.0, 1.0e-9) };
+  h_inf = match decode_f16(31744) { #inf -> true, _ -> false };
+  h_nan = match decode_f16(32256) { #nan -> true, _ -> false };
+  // Native sub-byte integers: i1 (-1..=0), i4 (-8..=7), t1_58 (-1..=1), plus i2 saturation (-2..=1)
+  b1: i1 = -1;
+  b4: i4 = -8;
+  trit: t1_58 = 1;
+  sub_ok = b1 + b4 + trit == -8 && sat_clamp(-9, -2, 1) == -2 && sat_clamp(9, -2, 1) == 1;
+  e4_max && e4_nan && e4_sub && h_one && h_max && h_inf && h_nan && sub_ok
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [test_native_gpu_floats_and_rne(), test_bit_decoders_and_subbyte_ints()].where(b -> b).len;

@@ -1,0 +1,261 @@
+//! Bitvector abstract domains and peephole identities: exact interval arithmetic, known-bits and congruence
+//! transfer laws, signed/unsigned division & Lemire/Granlund-Montgomery magic division identities, and
+//! `@cryptosafe` constant-time branchless selection invariants.
+//!
+//! Covers:
+//! - Interval domain (`iv_add`, `iv_sub`, `iv_mul`, `iv_join`) soundness across signed boundaries
+//! - Known-bits domain (`(known_zero, known_one)` masks) for `AND`, `OR`, `XOR`
+//! - Congruence domain (`rem mod m`) preservation under addition and multiplication
+//! - Lemire/Granlund-Montgomery multiply-shift unsigned division for divisors `3, 5, 10`
+//! - `@cryptosafe` constant-time 16-bit branchless `select`, `min`, and `abs_diff`
+
+/// Closed integer interval `[lo, hi]`.
+type Interval = (int, int);
+
+/// Known-bits abstract state `(zeros, ones)` where bit `k` in `zeros` means bit `k == 0`.
+type KnownBits = (int, int);
+
+/// Returns `true` iff [x] lies inside closed interval [iv].
+///
+/// ## Params
+/// - [x]: Concrete integer.
+/// - [iv]: Closed interval `(lo, hi)`.
+///
+/// ## Returns
+/// `true` iff `lo <= x && x <= hi`.
+iv_contains(x: int, iv: Interval) -> bool {
+  (lo, hi) = iv;
+  lo <= x && x <= hi
+}
+
+/// Exact interval addition `[a0, a1] + [b0, b1] = [a0 + b0, a1 + b1]`.
+///
+/// ## Params
+/// - [a]: First interval.
+/// - [b]: Second interval.
+///
+/// ## Returns
+/// Sound sum interval.
+iv_add(a: Interval, b: Interval) -> Interval {
+  (a0, a1) = a;
+  (b0, b1) = b;
+  (a0 + b0, a1 + b1)
+}
+
+/// Exact interval subtraction `[a0, a1] - [b0, b1] = [a0 - b1, a1 - b0]`.
+///
+/// ## Params
+/// - [a]: Minuend interval.
+/// - [b]: Subtrahend interval.
+///
+/// ## Returns
+/// Sound difference interval.
+iv_sub(a: Interval, b: Interval) -> Interval {
+  (a0, a1) = a;
+  (b0, b1) = b;
+  (a0 - b1, a1 - b0)
+}
+
+/// Exact interval multiplication over all four endpoint products.
+///
+/// ## Params
+/// - [a]: First interval.
+/// - [b]: Second interval.
+///
+/// ## Returns
+/// Tightest enclosing product interval.
+iv_mul(a: Interval, b: Interval) -> Interval {
+  (a0, a1) = a;
+  (b0, b1) = b;
+  p0 = a0 * b0;
+  p1 = a0 * b1;
+  p2 = a1 * b0;
+  p3 = a1 * b1;
+  (min(min(p0, p1), min(p2, p3)), max(max(p0, p1), max(p2, p3)))
+}
+
+/// Checks whether concrete 16-bit value [v] satisfies known-bits state [kb].
+///
+/// ## Params
+/// - [v]: Concrete integer (masked to low 16 bits).
+/// - [kb]: `(known_zero, known_one)` masks.
+///
+/// ## Returns
+/// `true` iff every known-zero bit is `0` and every known-one bit is `1`.
+kb_matches(v: int, kb: KnownBits) -> bool {
+  (z, o) = kb;
+  bitAnd(v, z) == 0 && bitAnd(v, o) == o
+}
+
+/// Known-bits transfer function for bitwise `AND`.
+///
+/// ## Params
+/// - [a]: First known-bits state.
+/// - [b]: Second known-bits state.
+///
+/// ## Returns
+/// Sound known-bits state for `x & y`.
+kb_and(a: KnownBits, b: KnownBits) -> KnownBits {
+  (za, oa) = a;
+  (zb, ob) = b;
+  (bitOr(za, zb), bitAnd(oa, ob))
+}
+
+/// Known-bits transfer function for bitwise `OR`.
+///
+/// ## Params
+/// - [a]: First known-bits state.
+/// - [b]: Second known-bits state.
+///
+/// ## Returns
+/// Sound known-bits state for `x | y`.
+kb_or(a: KnownBits, b: KnownBits) -> KnownBits {
+  (za, oa) = a;
+  (zb, ob) = b;
+  (bitAnd(za, zb), bitOr(oa, ob))
+}
+
+/// Known-bits transfer function for bitwise `XOR`.
+///
+/// ## Params
+/// - [a]: First known-bits state.
+/// - [b]: Second known-bits state.
+///
+/// ## Returns
+/// Sound known-bits state for `x ^ y`.
+kb_xor(a: KnownBits, b: KnownBits) -> KnownBits {
+  (za, oa) = a;
+  (zb, ob) = b;
+  (bitOr(bitAnd(za, zb), bitAnd(oa, ob)), bitOr(bitAnd(za, ob), bitAnd(oa, zb)))
+}
+
+/// Granlund-Montgomery / Lemire exact unsigned 32-bit division by `3`: `(x * 0xAAAAAAAB) >> 33`.
+///
+/// ## Params
+/// - [x]: Unsigned 32-bit dividend (`0..=4294967295`).
+///
+/// ## Returns
+/// Exact quotient `x div 3`.
+magic_div3(x: int[0..=4294967295]) -> int = shr(x * 2863311531, 33) test {
+  0 -> 0,
+  2 -> 0,
+  3 -> 1,
+  100 -> 33,
+  4294967295 -> 1431655765,
+}
+
+/// Granlund-Montgomery / Lemire exact unsigned 32-bit division by `5`: `(x * 0xCCCCCCCD) >> 34`.
+///
+/// ## Params
+/// - [x]: Unsigned 32-bit dividend (`0..=4294967295`).
+///
+/// ## Returns
+/// Exact quotient `x div 5`.
+magic_div5(x: int[0..=4294967295]) -> int = shr(x * 3435973837, 34) test {
+  0 -> 0,
+  4 -> 0,
+  5 -> 1,
+  999 -> 199,
+  4294967295 -> 858993459,
+}
+
+/// Granlund-Montgomery / Lemire exact unsigned 32-bit division by `10`: `(x * 0xCCCCCCCD) >> 35`.
+///
+/// ## Params
+/// - [x]: Unsigned 32-bit dividend (`0..=4294967295`).
+///
+/// ## Returns
+/// Exact quotient `x div 10`.
+magic_div10(x: int[0..=4294967295]) -> int = shr(x * 3435973837, 35) test {
+  0 -> 0,
+  9 -> 0,
+  10 -> 1,
+  123456 -> 12345,
+  4294967295 -> 429496729,
+}
+
+/// Branchless `@cryptosafe` 16-bit select returning [a] when `flag == 1`, else [b].
+///
+/// ## Params
+/// - [flag]: Secret selector bit (`0..=1`).
+/// - [a]: First secret 16-bit value.
+/// - [b]: Second secret 16-bit value.
+///
+/// ## Returns
+/// Selected value with zero secret-dependent branches.
+@cryptosafe
+ct_select16(
+  flag: int[0..=1] with taint(#secret),
+  a: int[0..=65535] with taint(#secret),
+  b: int[0..=65535] with taint(#secret),
+) -> int {
+  mask = 0 - bitAnd(flag, 1);
+  bitOr(bitAnd(mask, a), bitAnd(bitXor(mask, -1), b))
+} test { (1, 1234, 5678) -> 1234, (0, 1234, 5678) -> 5678 }
+
+/// Branchless `@cryptosafe` unsigned 16-bit minimum `min(a, b)`.
+///
+/// ## Params
+/// - [a]: First secret 16-bit value.
+/// - [b]: Second secret 16-bit value.
+///
+/// ## Returns
+/// Smaller of [a] and [b] without secret-dependent control flow.
+@cryptosafe
+ct_min16(a: int[0..=65535] with taint(#secret), b: int[0..=65535] with taint(#secret)) -> int {
+  lt = bitAnd(shr(a - b, 16), 1);
+  mask = 0 - lt;
+  bitOr(bitAnd(mask, a), bitAnd(bitXor(mask, -1), b))
+} test { (10, 20) -> 10, (20, 10) -> 10, (0, 65535) -> 0, (42, 42) -> 42 }
+
+/// Branchless `@cryptosafe` unsigned 16-bit absolute difference `|a - b|`.
+///
+/// ## Params
+/// - [a]: First secret 16-bit value.
+/// - [b]: Second secret 16-bit value.
+///
+/// ## Returns
+/// Exact `|a - b|` without secret-dependent branches.
+@cryptosafe
+ct_abs_diff16(a: int[0..=65535] with taint(#secret), b: int[0..=65535] with taint(#secret)) -> int {
+  d = a - b;
+  neg = bitAnd(shr(d, 16), 1);
+  mask = 0 - neg;
+  bitXor(d + mask, mask)
+} test { (100, 35) -> 65, (35, 100) -> 65, (0, 65535) -> 65535, (77, 77) -> 0 }
+
+/// Verifies interval, known-bits, congruence, and Lemire magic division soundness laws.
+test_domain_and_peephole_laws() -> bool {
+  ia = (-5, 7);
+  ib = (-3, 4);
+  iv_ok = iv_contains(-5 + 4, iv_add(ia, ib))
+    && iv_contains(7 - -3, iv_sub(ia, ib))
+    && iv_contains(-5 * 4, iv_mul(ia, ib))
+    && iv_contains(-5 * -3, iv_mul(ia, ib))
+    && iv_mul(ia, ib) == (-21, 28);
+  // Known-bits: x has low 2 bits = 01 (zeros=2, ones=1); y has low 2 bits = 10 (zeros=1, ones=2)
+  ka = (2, 1);
+  kb = (1, 2);
+  x = 13;
+  y = 14;
+  kb_ok = kb_matches(x, ka)
+    && kb_matches(y, kb)
+    && kb_matches(bitAnd(x, y), kb_and(ka, kb))
+    && kb_matches(bitOr(x, y), kb_or(ka, kb))
+    && kb_matches(bitXor(x, y), kb_xor(ka, kb));
+  // Congruence mod 12: a == 5 (mod 12), b == 10 (mod 12) => a+b == 3, a*b == 2 (mod 12)
+  a = 5 + 12 * 7;
+  b = 10 + 12 * 13;
+  cong_ok = (a + b) mod 12 == (5 + 10) mod 12 && a * b mod 12 == 5 * 10 mod 12;
+  // Lemire magic division matches exact Euclidean division on boundary probes
+  probes = [0, 1, 2, 3, 4, 5, 9, 10, 255, 65535, 1000000, 4294967295];
+  div_bad = probes.where(
+    n -> if n >= 0 && n <= 4294967295 {
+      magic_div3(n) != n div 3 || magic_div5(n) != n div 5 || magic_div10(n) != n div 10
+    } else { false },
+  );
+  iv_ok && kb_ok && cong_ok && div_bad.len == 0
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [test_domain_and_peephole_laws()].where(b -> b).len;

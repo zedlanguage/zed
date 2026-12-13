@@ -1,0 +1,214 @@
+//! Structural API compatibility diff classification, deterministic execution trace codec round-trips, and
+//! mutation-site sensitivity verification in pure Zed.
+//!
+//! Covers:
+//! - Contravariant parameter interval widening (`#compatible`) vs narrowing (`#breaking`)
+//! - Covariant return interval narrowing (`#compatible`) vs widening (`#breaking`)
+//! - Structural record field evolution (output field addition vs required input addition / removal)
+//! - Deterministic execution trace frame encode/decode round-trip and rolling checksum
+//! - Mutation-site sensitivity verifying single-operator/boundary mutants are reliably killed
+
+/// API compatibility classification outcome.
+type CompatKind = #compatible | #breaking;
+
+/// Classifies a function parameter interval change from `[old_lo, old_hi]` to `[new_lo, new_hi]`.
+///
+/// ## Params
+/// - [old_lo]: Previous lower bound.
+/// - [old_hi]: Previous upper bound.
+/// - [new_lo]: New lower bound.
+/// - [new_hi]: New upper bound.
+///
+/// ## Returns
+/// `#compatible` iff the new parameter accepts a superset of the old domain (contravariance).
+classify_param_interval(old_lo: int, old_hi: int, new_lo: int, new_hi: int) -> CompatKind = if new_lo
+  <= old_lo
+  && new_hi >= old_hi then #compatible else #breaking test {
+  (0, 10, 0, 100) -> #compatible,
+  (0, 10, -5, 10) -> #compatible,
+  (0, 100, 0, 50) -> #breaking,
+  (0, 10, 1, 10) -> #breaking,
+}
+
+/// Classifies a function return interval change from `[old_lo, old_hi]` to `[new_lo, new_hi]`.
+///
+/// ## Params
+/// - [old_lo]: Previous lower bound.
+/// - [old_hi]: Previous upper bound.
+/// - [new_lo]: New lower bound.
+/// - [new_hi]: New upper bound.
+///
+/// ## Returns
+/// `#compatible` iff the new return range is a subset of the old range (covariance).
+classify_return_interval(old_lo: int, old_hi: int, new_lo: int, new_hi: int) -> CompatKind = if new_lo
+  >= old_lo
+  && new_hi <= old_hi then #compatible else #breaking test {
+  (0, 100, 0, 50) -> #compatible,
+  (-10, 10, 0, 5) -> #compatible,
+  (0, 50, 0, 100) -> #breaking,
+  (0, 50, -1, 50) -> #breaking,
+}
+
+/// Checks whether every field ID in [sub] is present in [sup].
+///
+/// ## Params
+/// - [sub]: Field ID list to verify.
+/// - [sup]: Target field ID set.
+///
+/// ## Returns
+/// `true` iff every element of [sub] belongs to [sup].
+local all_fields_in(sub: [int], sup: Set(int)) -> bool = sub.where(f -> !(f in sup)).len == 0;
+
+/// Classifies structural record evolution for an output (covariant) record with field lists [old_fields] and
+/// field set [new_fields].
+///
+/// ## Params
+/// - [old_fields]: Field IDs in old API record.
+/// - [new_fields]: Field IDs in new API record.
+///
+/// ## Returns
+/// `#compatible` iff every field in [old_fields] is preserved in [new_fields].
+classify_output_record(old_fields: [int], new_fields: Set(int)) -> CompatKind = if all_fields_in(
+  old_fields,
+  new_fields,
+) then #compatible else #breaking;
+
+/// Classifies structural record evolution for an input (contravariant) record with field set [old_fields] and
+/// required field list [new_fields].
+///
+/// ## Params
+/// - [old_fields]: Required field IDs in old API record.
+/// - [new_fields]: Required field IDs in new API record.
+///
+/// ## Returns
+/// `#compatible` iff [new_fields] requires no new fields beyond [old_fields].
+classify_input_record(old_fields: Set(int), new_fields: [int]) -> CompatKind = if all_fields_in(
+  new_fields,
+  old_fields,
+) then #compatible else #breaking;
+
+/// Appends a 16-bit big-endian integer [v] to byte array [out].
+///
+/// ## Params
+/// - [out]: Destination byte array.
+/// - [v]: Non-negative 16-bit integer (`0..=65535`).
+///
+/// ## Returns
+/// Extended byte array.
+local push_u16_be(out: [int], v: int) -> [int] = out.push(bitAnd(shr(v, 8), 255)).push(bitAnd(v, 255));
+
+/// Reads a 16-bit big-endian integer from byte array [bs] at offset [off].
+///
+/// ## Params
+/// - [bs]: Source byte array.
+/// - [off]: Byte offset.
+///
+/// ## Returns
+/// Unsigned 16-bit integer.
+local read_u16_be(bs: [int], off: int) -> int = (bs[off] else #outOfBounds -> 0) * 256
+  + (bs[off + 1] else #outOfBounds -> 0);
+
+/// Encodes a deterministic execution trace of `(step_id, opcode, arg, result)` tuples into bytes.
+///
+/// ## Params
+/// - [events]: Sequence of trace events.
+///
+/// ## Returns
+/// Framed byte slice `[0x54, 0x52, count_hi, count_lo, events...]`.
+encode_trace(events: [(int, int, int, int)]) -> [int] {
+  hdr = push_u16_be([84, 82], events.len);
+  loop i {
+    initial out: [int] = hdr;
+    while i < events.len;
+    (sid, op, arg, res) = events[i] else #outOfBounds -> (0, 0, 0, 0);
+    o1 = push_u16_be(out, sid);
+    o2 = o1.push(bitAnd(op, 255));
+    o3 = push_u16_be(o2, arg);
+    out' = push_u16_be(o3, res);
+    out'
+  }
+}
+
+/// Decodes a framed execution trace [bs] back into `(step_id, opcode, arg, result)` events.
+///
+/// ## Params
+/// - [bs]: Encoded trace byte array.
+///
+/// ## Returns
+/// Decoded event array or `#badTrace`.
+decode_trace(bs: [int]) -> [(int, int, int, int)] | #badTrace {
+  if bs.len < 4 { #badTrace } else if (bs[0] else #outOfBounds -> 0) != 84
+    || (bs[1] else #outOfBounds -> 0) != 82 { #badTrace } else {
+    cnt = read_u16_be(bs, 2);
+    if bs.len != 4 + cnt * 7 { #badTrace } else {
+      for i in 0..<cnt {
+        base = 4 + i * 7;
+        (
+          read_u16_be(bs, base),
+          bs[base + 2] else #outOfBounds -> 0,
+          read_u16_be(bs, base + 3),
+          read_u16_be(bs, base + 5),
+        )
+      }
+    }
+  }
+}
+
+/// Computes a deterministic rolling checksum over a decoded execution trace [events].
+///
+/// ## Params
+/// - [events]: Trace event list.
+///
+/// ## Returns
+/// 32-bit rolling digest.
+trace_digest(events: [(int, int, int, int)]) -> int = loop i {
+  initial h = 2166136261;
+  while i < events.len;
+  (sid, op, arg, res) = events[i] else #outOfBounds -> (0, 0, 0, 0);
+  mix = sid * 131 + op * 17 + arg * 7 + res;
+  h' = bitAnd(bitXor(h, mix) * 16777619, 4294967295);
+  h'
+};
+
+/// Reference clamped-fee kernel under test for mutation-site sensitivity checks.
+///
+/// ## Params
+/// - [amount]: Input amount.
+/// - [limit]: Upper clamp threshold.
+/// - [mutant]: `0` = original, `1` = `<` vs `<=` boundary mutant, `2` = `+` vs `-` op mutant.
+///
+/// ## Returns
+/// Computed fee value.
+local fee_kernel(amount: int, limit: int, mutant: int) -> int {
+  capped = if mutant == 1 { if amount < limit then amount else limit - 1 } else {
+    if amount <= limit then amount else limit
+  };
+  if mutant == 2 then capped - 5 else capped + 5
+}
+
+/// Verifies structural record compat diff rules, trace codec round-trip, and mutant killing.
+test_compat_trace_and_mutants() -> bool {
+  s_old = Set(1, 2);
+  s_sup = Set(1, 2, 3);
+  s_sub = Set(1);
+  rec_ok = classify_output_record([1, 2], s_sup) == #compatible
+    && classify_output_record([1, 2], s_sub) == #breaking
+    && classify_input_record(s_old, [1]) == #compatible
+    && classify_input_record(s_old, [1, 2, 3]) == #breaking;
+  evs = [(0, 1, 10, 15), (1, 2, 20, 40), (2, 3, 5, 25)];
+  wire = encode_trace(evs);
+  rt_ok = match decode_trace(wire) {
+    #badTrace -> false,
+    dec -> dec == evs && trace_digest(dec) == trace_digest(evs),
+  };
+  trunc = for i in 0..<wire.len - 1 { wire[i] else #outOfBounds -> 0 };
+  bad_ok = match decode_trace(trunc) { #badTrace -> true, _ -> false };
+  // Mutation sensitivity: boundary probe `amount == limit` kills mutant 1; any probe kills mutant 2
+  orig = fee_kernel(100, 100, 0);
+  m1_killed = fee_kernel(100, 100, 1) != orig;
+  m2_killed = fee_kernel(100, 100, 2) != orig;
+  rec_ok && rt_ok && bad_ok && m1_killed && m2_killed
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [test_compat_trace_and_mutants()].where(b -> b).len;
