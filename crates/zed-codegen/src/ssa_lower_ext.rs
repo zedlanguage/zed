@@ -8,13 +8,6 @@ use zed_hash::FastHashMap;
 use zed_span::Span;
 use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirModule};
 
-use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr};
-use crate::closure_gen::emit_lambda_alloc;
-use crate::intrinsics::define_func_with_tier_isa;
-use crate::intrinsics_emit::TierVariantIndex;
-use crate::proof_opts::ModuleOptPlan;
-use crate::ssa_ctrl_branch::emit_theta_cond_branch;
 use crate::ssa_entry::{
     FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue, finish_top_func_body,
 };
@@ -33,6 +26,15 @@ use crate::tail_call::FuncTailPlan;
 use crate::tail_call::tail_borrow::TailBorrowPlan;
 use crate::tail_lower::tail_return_call::func_tail_sig;
 use crate::tail_lower::{BorrowedLoopSlot, append_merge_params, enter_tail_loop_header};
+use crate::{
+    CodegenError,
+    abi_map::{SsaVal, ValRepr},
+    closure_gen::emit_lambda_alloc,
+    intrinsics::define_func_with_tier_isa,
+    intrinsics_emit::TierVariantIndex,
+    proof_opts::ModuleOptPlan,
+    ssa_ctrl_branch::emit_theta_cond_branch,
+};
 
 /// Combined per-module `FrameCallable`, `@fuel(n)`, and tail-borrow lowering state.
 #[derive(Default)]
@@ -49,6 +51,7 @@ pub(crate) struct LowerExtState {
     pub(crate) active_memo: Option<crate::ssa_memo::FuncMemoState>,
     pub(crate) par_fork_policy: crate::ssa_par_fork::ParForkPolicyState,
     pub(crate) tier_index: TierVariantIndex,
+    pub(crate) theta_depth: u32,
 }
 
 impl LowerExtState {
@@ -69,17 +72,13 @@ impl LowerExtState {
         let tier_index = TierVariantIndex::build(zir, clif.isa())?;
         Ok(Self {
             frame_index: FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow),
-            active_frame_slots: FuncFrameSlots::default(),
             fueled_workers,
             fueled_rest_workers,
             fuel_limits,
             fuel_scc,
-            active_fuel: None,
-            active_func_id: None,
             tail_borrow,
-            active_memo: None,
-            par_fork_policy: Default::default(),
             tier_index,
+            ..Self::default()
         })
     }
 
@@ -488,13 +487,14 @@ pub(crate) fn extract_compiled_debug(
 }
 
 pub(crate) const fn is_compound_node(kind: zed_zir::NodeKind) -> bool {
+    use zed_zir::NodeKind as K;
     matches!(
         kind,
-        zed_zir::NodeKind::Gamma { .. }
-            | zed_zir::NodeKind::Theta { .. }
-            | zed_zir::NodeKind::ElseHandle { .. }
-            | zed_zir::NodeKind::ParBool { .. }
-            | zed_zir::NodeKind::ParFork { .. }
-            | zed_zir::NodeKind::DagSchedule { .. }
+        K::Gamma { .. }
+            | K::Theta { .. }
+            | K::ElseHandle { .. }
+            | K::ParBool { .. }
+            | K::ParFork { .. }
+            | K::DagSchedule { .. }
     )
 }

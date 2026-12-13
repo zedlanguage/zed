@@ -130,6 +130,18 @@ import codegen.rt_type_test.{zed_jit_type_test};
 
 import codegen.rt_type_test_ops.{index_node_offsets, matches_carrier};
 
+import codegen.ssa_byte_fast.{
+  OBJ_TAG_RECORD,
+  OBJ_TAG_ROPE_LEAF,
+  RECORD_SLOT_BYTES,
+  SMALL_INT_NONLOOP_MAX_FUNCS,
+  SMALL_STR_INLINE_CAP,
+  is_small_int_fast_opcode,
+  record_get_fast_eligible,
+  small_int_fast_eligible,
+  small_str_byte_at_inline,
+};
+
 import codegen.ssa_dbsp.{dbsp_registered_symbol_names, declare_dbsp_rt_symbols, try_emit_dbsp_prim};
 
 import codegen.ssa_gen.{
@@ -249,5 +261,17 @@ delta_sync_smoke_checksum() -> int {
     && wf_low.emitted_parallel_path
     && wavefront_tile_cb_sig().params.len == 9
     && wavefront_auto_dispatch_sig().params.len == 11 { 1 } else { 0 };
-  c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + (if c12 > 100 then 1 else 0) + wf_ok
+  bf_ok = if SMALL_INT_NONLOOP_MAX_FUNCS == 32
+    && SMALL_STR_INLINE_CAP == 14
+    && OBJ_TAG_ROPE_LEAF == 2
+    && OBJ_TAG_RECORD == 8
+    && RECORD_SLOT_BYTES == 24
+    && is_small_int_fast_opcode(0)
+    && !is_small_int_fast_opcode(3)
+    && small_int_fast_eligible(0, 0, true, 999)
+    && !small_int_fast_eligible(0, 0, false, 999)
+    && record_get_fast_eligible(true, 999, false)
+    && !record_get_fast_eligible(true, 1, true)
+    && small_str_byte_at_inline(6 + 2 * 256 + 65 * 65536 + 66 * 16777216, 0, 1) == 66 { 1 } else { 0 };
+  c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + (if c12 > 100 then 1 else 0) + wf_ok + bf_ok
 }

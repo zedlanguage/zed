@@ -29,12 +29,10 @@ pub(crate) fn bind_region_params<M: Module>(
     rid: RegionId,
     args: &[SsaVal],
 ) {
-    let params = fl
-        .mctx
-        .zir
-        .regions
-        .get(rid)
-        .map_or_else(Vec::new, |r| r.params.clone());
+    let Some(reg) = fl.mctx.zir.regions.get(rid) else {
+        return;
+    };
+    let params = reg.params.clone();
     for (idx, &pvid) in params.iter().enumerate() {
         let target = fl.mctx.opt.repr(pvid);
         let val = args.get(idx).copied().unwrap_or(SsaVal::Unit);
@@ -175,9 +173,12 @@ pub fn emit_theta<M: Module>(
         .active_frame_slots
         .init_scope_slots(&mut fl.builder, body);
 
+    fl.mctx.ext.theta_depth += 1;
     let body_res = crate::ssa_gen::try_lower_theta_gen(fl, body, &body_params)
-        .map_or_else(|| lower_region(fl, body), Ok)?;
+        .map_or_else(|| lower_region(fl, body), Ok);
+    fl.mctx.ext.theta_depth -= 1;
     fl.mctx.ext.active_frame_slots.flat_licm.restore(licm);
+    let body_res = body_res?;
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;
     let cond_val = ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);
@@ -490,9 +491,9 @@ pub(crate) fn emit_direct_apply_call<M: Module>(
     let (mut pos, mut out) = (0, Vec::with_capacity(outputs.len()));
     for (idx, &out_vid) in outputs.iter().enumerate() {
         let rr = r_reprs.get(idx).copied().unwrap_or(ValRepr::BoxedWord);
-        let raw_val = SsaVal::from_slice(rr, &raw_res, &mut pos)?;
+        let raw = SsaVal::from_slice(rr, &raw_res, &mut pos)?;
         let want = fl.mctx.opt.repr(out_vid);
-        out.push(convert_repr(&mut fl.builder, raw_val, want));
+        out.push(convert_repr(&mut fl.builder, raw, want));
     }
     emit_extra_callee_tag_drops(fl, nid, inputs, &out);
     Ok(out)

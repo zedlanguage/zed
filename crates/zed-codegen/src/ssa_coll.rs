@@ -400,6 +400,16 @@ pub(crate) fn emit_record_get<M: Module>(
 ) -> SsaVal {
     let rec_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (rt, rp) = box_to_word(&mut fl.builder, rec_val);
+    if let Some(fast) = crate::ssa_str_fast::try_emit_record_get_fast(
+        fl,
+        rt,
+        rp,
+        field_id,
+        out_repr,
+        dismantle_take,
+    ) {
+        return fast;
+    }
     let fid = fl.builder.ins().iconst(types::I32, i64::from(field_id));
     let atoms_ptr = fl.atoms_ptr_val();
     let sym = if dismantle_take {

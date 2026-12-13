@@ -302,12 +302,17 @@ fn emit_scalar_or_boxed_prim<M: Module>(
     if let Some(fast) = try_emit_unboxed_fast_path(fl, op, inputs, &vals, opt) {
         return Ok(convert_repr(&mut fl.builder, fast, out_repr));
     }
-    let raw_op = prim_opcode(op)?
-        | if is_f32_boxed_op(fl, nid, op, inputs) {
-            F32_OP_FLAG
-        } else {
-            0
-        };
+    let f32_flag = if is_f32_boxed_op(fl, nid, op, inputs) {
+        F32_OP_FLAG
+    } else {
+        0
+    };
+    if let Some(fast) =
+        crate::ssa_prim_small_int::try_emit_word_small_int_binop(fl, op, &vals, out_repr, f32_flag)
+    {
+        return Ok(fast);
+    }
+    let raw_op = prim_opcode(op)? | f32_flag;
     let atoms_ptr = fl.atoms_ptr_val();
     let opcode = fl.builder.ins().iconst(types::I32, i64::from(raw_op));
     let (rt, rp) = match vals.as_slice() {

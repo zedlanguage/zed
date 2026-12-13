@@ -1,0 +1,86 @@
+//! Pure-Zed selfhost mirror of Wave O6 inline checked small-int binary fast paths, `SmallString`/`RopeLeaf`
+//! `StrByteLen`/`StrByteAt` byte inspection, and 2-slot `RecordGet` layout invariants
+//! (`zed/selfhost/codegen/ssa_byte_fast.zed`).
+//!
+//! Mirrors: crates/zed-codegen/src/{ssa_prim_small_int,ssa_str_fast}.rs
+
+/// Maximum function count for non-loop boxed small-int / 2-slot record inline fast paths.
+SMALL_INT_NONLOOP_MAX_FUNCS: int = 32;
+
+/// Maximum inline byte capacity of `SmallString` (`tag::SMALL_STR = 6`) in a 16-byte `Word`.
+SMALL_STR_INLINE_CAP: int = 14;
+
+/// `ObjTag::RopeLeaf` discriminant in `RcHeader::tag` (`+8`).
+OBJ_TAG_ROPE_LEAF: int = 2;
+
+/// `ObjTag::Record` discriminant in `RcHeader::tag` (`+8`).
+OBJ_TAG_RECORD: int = 8;
+
+/// Byte stride of one `RecordField` entry (`key: u32, pad: u32, value: Word`).
+RECORD_SLOT_BYTES: int = 24;
+
+/// Byte offset of `RecordField::value.tag` within a `RecordField` entry.
+RECORD_VAL_TAG_OFF: int = 8;
+
+/// Byte offset of `RecordField::value.payload` within a `RecordField` entry.
+RECORD_VAL_PAY_OFF: int = 16;
+
+/// Canonical primitive opcodes eligible for inline boxed `Word` `tag::INT` fast-path lowering.
+///
+/// Matches `is_small_int_fast_op` in `crates/zed-codegen/src/ssa_prim_small_int.rs`:
+/// `Add=0, Sub=1, Mul=2, Eq=7, Ne=8, Lt=9, Le=10, Gt=11, Ge=12, BitAnd=19, BitOr=20, BitXor=21, Shr=23`.
+///
+/// ## Params
+/// - [opcode]: Canonical binary primitive opcode.
+///
+/// ## Returns
+/// `true` iff [opcode] has an inline checked `i64` fast path.
+is_small_int_fast_opcode(opcode: int) -> bool = match opcode {
+  (0 | 1 | 2 | 7 | 8 | 9 | 10 | 11 | 12 | 19 | 20 | 21 | 23) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff `(opcode, f32_flag, in_loop, func_count)` qualifies for inline boxed `Word` small-int
+/// lowering without exceeding the `< 1 MB` stripped AOT ELF budget on large modules.
+///
+/// ## Params
+/// - [opcode]: Canonical binary primitive opcode.
+/// - [f32_flag]: Non-zero when the primitive operates on `f32`.
+/// - [in_loop]: `true` when lowering inside a `NodeKind::Theta` loop (`theta_depth > 0`).
+/// - [func_count]: Number of top-level functions in the compiled module.
+///
+/// ## Returns
+/// `true` iff the inline checked `i64` fast path should be emitted.
+small_int_fast_eligible(opcode: int, f32_flag: int, in_loop: bool, func_count: int) -> bool = f32_flag == 0
+  && is_small_int_fast_opcode(opcode)
+  && (in_loop || func_count <= SMALL_INT_NONLOOP_MAX_FUNCS);
+
+/// Returns `true` iff `(in_loop, func_count, dismantle_take)` qualifies for inline 2-slot `ObjTag::Record`
+/// field-load lowering.
+///
+/// ## Params
+/// - [in_loop]: `true` when lowering inside a `NodeKind::Theta` loop.
+/// - [func_count]: Number of top-level functions in the module.
+/// - [dismantle_take]: `true` for destructive `RecordTake` (uses C-ABI shim).
+///
+/// ## Returns
+/// `true` iff the inline 2-slot record fast path should be emitted.
+record_get_fast_eligible(in_loop: bool, func_count: int, dismantle_take: bool) -> bool = !dismantle_take
+  && (in_loop || func_count <= SMALL_INT_NONLOOP_MAX_FUNCS);
+
+/// Pure reference model of branchless `SmallString` inline byte extraction (`0..=14` bytes).
+///
+/// ## Params
+/// - [word_tag]: Low 64-bit `Word::tag` register holding tag byte, length byte, and bytes `0..6`.
+/// - [word_payload]: High 64-bit `Word::payload` register holding bytes `6..14`.
+/// - [idx]: Byte index (`0 <= idx < len`).
+///
+/// ## Returns
+/// Extracted unsigned byte (`0..=255`), or `-1` when not a valid `SmallString` or out of bounds.
+small_str_byte_at_inline(word_tag: int, word_payload: int, idx: int) -> int {
+  low = bitAnd(word_tag, 255);
+  slen = bitAnd(shr(word_tag, 8), 255);
+  if low != 6 || slen > SMALL_STR_INLINE_CAP || idx < 0 || idx >= slen { -1 } else if idx < 6 {
+    bitAnd(shr(word_tag, (idx + 2) * 8), 255)
+  } else { bitAnd(shr(word_payload, (idx - 6) * 8), 255) }
+}
