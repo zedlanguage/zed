@@ -5,7 +5,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_rt::{ObjTag, Word, tag};
-use zed_zir::{ConstVal, NodeKind, PrimOp, ValueId, ValueOrigin};
+use zed_zir::{ConstVal, PrimOp};
 
 use crate::abi_map::SsaVal;
 use crate::proof_opts::NodeOptInfo;
@@ -219,33 +219,6 @@ pub(crate) fn emit_guarded_euclid_mod<M: Module>(
     fl.builder.seal_block(merge_blk);
     let params = fl.builder.block_params(merge_blk);
     SsaVal::Word(params[0], params[1])
-}
-
-/// Resolves a compile-time constant `i64` value for `vid` from `NodeOptInfo`,
-/// `NodeKind::Const`, or singleton `EdgeFact` domain proofs.
-pub(crate) fn const_i64_value<M: Module>(
-    fl: &FuncLowerCtx<'_, '_, M>,
-    vid: ValueId,
-) -> Option<i64> {
-    if let Some(ValueOrigin::NodeOutput { node, .. }) =
-        fl.mctx.zir.values.get(vid).map(|v| v.origin)
-    {
-        if let Some(crate::proof_opts::ConstScalar::Int(k)) = fl.mctx.opt.node(node).const_fold {
-            return Some(k);
-        }
-        if let Some(node_ref) = fl.mctx.zir.nodes.get(node)
-            && let NodeKind::Const(cid) = node_ref.kind
-            && let Some(ConstVal::Int(n)) = fl.mctx.zir.const_val(cid)
-            && let Some(k) = n.to_i64()
-        {
-            return Some(k);
-        }
-    }
-    fl.mctx
-        .zir
-        .edge_fact(vid)
-        .and_then(|f| f.domain.as_ref())
-        .and_then(crate::proof_fold::domain_singleton_i64)
 }
 
 /// Lowers `PrimOp::Div` or `PrimOp::Mod` on unboxed `i64` registers using single-op
@@ -469,21 +442,4 @@ pub(crate) fn emit_atom_is_inline_word<M: Module>(
     fl.builder.switch_to_block(merge_blk);
     fl.builder.seal_block(merge_blk);
     fl.builder.block_params(merge_blk)[0]
-}
-
-/// Strength-reduces `[SsaVal::I64(a), SsaVal::Word(_, _)]` Euclidean `div`/`mod`
-/// when the second operand is a compile-time positive power-of-two `i64` constant.
-pub(crate) fn try_emit_i64_word_pow2_div_mod<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    op: PrimOp,
-    inputs: &[ValueId],
-    a: Value,
-) -> Option<SsaVal> {
-    if !matches!(op, PrimOp::Div | PrimOp::Mod) {
-        return None;
-    }
-    let d = inputs.get(1).and_then(|&v| const_i64_value(fl, v))?;
-    (d > 0 && (d & (d - 1)) == 0)
-        .then(|| emit_i64_div_or_mod(fl, op, a, a, Some(d), true, true))
-        .flatten()
 }
