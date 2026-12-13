@@ -805,19 +805,21 @@ fn release_optimize_residual_reemits_trace_order_cert_on_prepopulated_ddg() {
     let public_bundle =
         analyze_module_vector_par(&m, &cu.interner, &VectorParConfig::default()).unwrap();
     let (_, rel_rep) = optimize_residual(&m, &cu.interner, MiddleEndLevel::Release).unwrap();
-    assert_eq!(rel_rep.skipped, Some("ddg_ranks"));
+    assert_eq!(rel_rep.skipped, None);
+    assert!(rel_rep.applied);
     assert!(public_bundle.stats.vectorized_loops > 0);
     assert_eq!(
         rel_rep.vectorized_loops,
         public_bundle.stats.vectorized_loops
     );
 
-    // Non-witness-only pre-populated ddg_ranks keeps the fast no-cert path.
+    // Non-witness-only pre-populated ddg_ranks also runs the full Release middle end.
     let mut tier1_only = m;
     for r in &mut tier1_only.ddg_ranks {
         r.edge_rank = zed_zir::DdgEdgeRank::Tier1Static;
     }
     let (_, t1_rep) =
         optimize_residual(&tier1_only, &cu.interner, MiddleEndLevel::Release).unwrap();
-    assert_eq!(t1_rep.skipped, Some("ddg_ranks"));
+    assert_eq!(t1_rep.skipped, None);
+    assert!(t1_rep.applied);
 }
