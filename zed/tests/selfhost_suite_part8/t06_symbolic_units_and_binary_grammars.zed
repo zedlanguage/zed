@@ -1,0 +1,299 @@
+//! Symbolic calculus with SI physical units and declarative lossless Ethernet/IPv4/TCP/UDP binary packet
+//! codecs (`PortCaps = []`):
+//!
+//! - Native compiler symbolic `derivative`, `gradient`, `simplify`, `expand`, and `integral` preserving SI
+//!   physical units (`m` wrt `s` -> `m/s`, acceleration -> `m/s^2`, force `F = m * a` -> `kg m s^-2` / `N`)
+//! - Lossless Ethernet II, IPv4, TCP, and UDP binary wire codecs with bit-field packing/unpacking, round-trip
+//!   byte parity, RFC 1071 internet checksum verification, and `#truncated` rejection
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Absolute closeness with tolerance [tol].
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Position under constant acceleration: `5 m/s^2 * t^2 + 2 m/s * t`.
+local pos_t(t: f64 with units("s")) -> f64 with units("m") = (5.0 with units("m s^-2")) * t * t
+  + (2.0 with units("m s^-1")) * t;
+
+/// Energy function `10 N * x + 4 W * t` over displacement [x] and time [t].
+local energy_xt(x: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") = (10.0 with units(
+  "N",
+))
+  * x
+  + (4.0 with units("W")) * t;
+
+/// Exact rational polynomial `(x + 2y)(x - y)` for symbolic `expand`/`simplify`.
+local poly_xy(x: rat, y: rat) -> rat = (x + 2r * y) * (x - y);
+
+/// Symbolic `derivative` divides by `s` (`m` -> `m/s` -> `m/s^2`) and Newton's law yields `kg m s^-2`.
+test_symbolic_derivative_and_force_units() -> bool {
+  vel = derivative(pos_t);
+  acc = derivative(vel);
+  v3 = vel(3.0 with units("s"));
+  a3 = acc(3.0 with units("s"));
+  mass = 4.0 with units("kg");
+  force = mass * a3;
+  v3::units == "m/s"
+    && a3::units == "m/s^2"
+    && close(v3 without units("m s^-1"), 32.0, 1.0e-9)
+    && close(a3 without units("m s^-2"), 10.0, 1.0e-9)
+    && close(force without units("kg m s^-2"), 40.0, 1.0e-9)
+}
+
+/// Symbolic `gradient`, `simplify`, `expand`, and `integral` preserve exact algebra & SI units.
+test_symbolic_gradient_simplify_expand_integral() -> bool {
+  g = gradient(energy_xt);
+  (gx, gt) = g(2.0 with units("m"), 5.0 with units("s"));
+  ok_grad = close(gx without units("N"), 10.0, 1.0e-9) && close(gt without units("W"), 4.0, 1.0e-9);
+  exp_p = expand(poly_xy);
+  simp_p = simplify(poly_xy);
+  ok_alg = exp_p(3r, 2r) == 7r && simp_p(3r, 2r) == 7r && exp_p(-1r, 4r) == simp_p(-1r, 4r);
+  i1 = integral((t: int) -> 3 * t^2 + 2 * t, 3, 5);
+  vel = derivative(pos_t);
+  back = integral(vel);
+  disp = back(3.0 with units("s"), 1.0 with units("m"));
+  ok_int = i1 == 41 && disp::units == "m" && close(disp without units("m"), 52.0, 1.0e-9);
+  ok_grad && ok_alg && ok_int
+}
+
+/// 14-byte Ethernet II header descriptor (EtherType `0x0800` for IPv4).
+struct EthHdr { dst_hi: int, dst_lo: int, src_hi: int, src_lo: int, ethertype: int }
+
+/// 20-byte IPv4 header descriptor (big-endian network byte order).
+struct Ipv4Hdr {
+  ver_ihl: int,
+  dscp_ecn: int,
+  total_len: int,
+  ident: int,
+  flags_frag: int,
+  ttl: int,
+  proto: int,
+  hdr_csum: int,
+  src_ip: int,
+  dst_ip: int,
+}
+
+/// 20-byte TCP header descriptor (big-endian network byte order).
+struct TcpHdr {
+  src_port: int,
+  dst_port: int,
+  seq_num: int,
+  ack_num: int,
+  off_flags: int,
+  window: int,
+  csum: int,
+  urgent: int,
+}
+
+/// 8-byte UDP header descriptor (big-endian network byte order).
+struct UdpHdr { src_port: int, dst_port: int, udp_len: int, csum: int }
+
+/// Reads a big-endian 16-bit unsigned integer at offset [off].
+local rd_u16(bs: [int], off: int) -> int {
+  b0 = bs[off] else #outOfBounds -> 0;
+  b1 = bs[off + 1] else #outOfBounds -> 0;
+  b0 * 256 + b1
+}
+
+/// Reads a big-endian 32-bit unsigned integer at offset [off].
+local rd_u32(bs: [int], off: int) -> int = rd_u16(bs, off) * 65536 + rd_u16(bs, off + 2);
+
+/// Appends a big-endian 16-bit unsigned integer to [out].
+local push_u16(out: [int], v: int) -> [int] = out.push(v div 256 mod 256).push(v mod 256);
+
+/// Appends a big-endian 32-bit unsigned integer to [out].
+local push_u32(out: [int], v: int) -> [int] = push_u16(push_u16(out, v div 65536), v mod 65536);
+
+/// Serializes an `EthHdr` into 14 big-endian wire bytes.
+local enc_eth(e: EthHdr) -> [int] = push_u16(
+  push_u16(push_u32(push_u16(push_u32([], e.dst_hi), e.dst_lo), e.src_hi), e.src_lo),
+  e.ethertype,
+);
+
+/// Parses a 14-byte Ethernet II header, returning `#truncated` if fewer than 14 bytes remain.
+local dec_eth(bs: [int], off: int) -> EthHdr | #truncated = if bs.len < off + 14 { #truncated } else {
+  EthHdr(
+    dst_hi: rd_u32(bs, off),
+    dst_lo: rd_u16(bs, off + 4),
+    src_hi: rd_u32(bs, off + 6),
+    src_lo: rd_u16(bs, off + 10),
+    ethertype: rd_u16(bs, off + 12),
+  )
+};
+
+/// Serializes an `Ipv4Hdr` into 20 big-endian wire bytes.
+local enc_ipv4(h: Ipv4Hdr) -> [int] {
+  b0 = [h.ver_ihl mod 256, h.dscp_ecn mod 256];
+  b1 = push_u16(push_u16(push_u16(b0, h.total_len), h.ident), h.flags_frag);
+  b2 = push_u16(b1.push(h.ttl mod 256).push(h.proto mod 256), h.hdr_csum);
+  push_u32(push_u32(b2, h.src_ip), h.dst_ip)
+}
+
+/// Parses a 20-byte IPv4 header, returning `#truncated` if fewer than 20 bytes remain.
+local dec_ipv4(bs: [int], off: int) -> Ipv4Hdr | #truncated = if bs.len < off + 20 { #truncated } else {
+  Ipv4Hdr(
+    ver_ihl: bs[off] else #outOfBounds -> 0,
+    dscp_ecn: bs[off + 1] else #outOfBounds -> 0,
+    total_len: rd_u16(bs, off + 2),
+    ident: rd_u16(bs, off + 4),
+    flags_frag: rd_u16(bs, off + 6),
+    ttl: bs[off + 8] else #outOfBounds -> 0,
+    proto: bs[off + 9] else #outOfBounds -> 0,
+    hdr_csum: rd_u16(bs, off + 10),
+    src_ip: rd_u32(bs, off + 12),
+    dst_ip: rd_u32(bs, off + 16),
+  )
+};
+
+/// Serializes a `TcpHdr` into 20 big-endian wire bytes.
+local enc_tcp(t: TcpHdr) -> [int] {
+  b0 = push_u32(push_u32(push_u16(push_u16([], t.src_port), t.dst_port), t.seq_num), t.ack_num);
+  push_u16(push_u16(push_u16(push_u16(b0, t.off_flags), t.window), t.csum), t.urgent)
+}
+
+/// Parses a 20-byte TCP header, returning `#truncated` if fewer than 20 bytes remain.
+local dec_tcp(bs: [int], off: int) -> TcpHdr | #truncated = if bs.len < off + 20 { #truncated } else {
+  TcpHdr(
+    src_port: rd_u16(bs, off),
+    dst_port: rd_u16(bs, off + 2),
+    seq_num: rd_u32(bs, off + 4),
+    ack_num: rd_u32(bs, off + 8),
+    off_flags: rd_u16(bs, off + 12),
+    window: rd_u16(bs, off + 14),
+    csum: rd_u16(bs, off + 16),
+    urgent: rd_u16(bs, off + 18),
+  )
+};
+
+/// Serializes a `UdpHdr` into 8 big-endian wire bytes.
+local enc_udp(u: UdpHdr) -> [int] = push_u16(
+  push_u16(push_u16(push_u16([], u.src_port), u.dst_port), u.udp_len),
+  u.csum,
+);
+
+/// Parses an 8-byte UDP header, returning `#truncated` if fewer than 8 bytes remain.
+local dec_udp(bs: [int], off: int) -> UdpHdr | #truncated = if bs.len < off + 8 { #truncated } else {
+  UdpHdr(
+    src_port: rd_u16(bs, off),
+    dst_port: rd_u16(bs, off + 2),
+    udp_len: rd_u16(bs, off + 4),
+    csum: rd_u16(bs, off + 6),
+  )
+};
+
+/// Computes RFC 1071 16-bit one's-complement internet checksum over wire bytes [bs].
+local rfc1071_checksum(bs: [int]) -> int {
+  raw = loop i {
+    initial sum = 0;
+    while i < bs.len;
+    hi = bs[i] else #outOfBounds -> 0;
+    lo = if i + 1 < bs.len { bs[i + 1] else #outOfBounds -> 0 } else { 0 };
+    if i mod 2 == 0 {
+      sum' = sum + hi * 256 + lo;
+    };
+    sum'
+  };
+  folded = loop k {
+    initial s = raw;
+    while k < 4 && s >= 65536;
+    s' = s mod 65536 + s div 65536;
+    s'
+  };
+  65535 - folded
+}
+
+/// Concatenates two byte lists.
+local append_bytes(a: [int], b: [int]) -> [int] = loop i {
+  initial out = a;
+  while i < b.len;
+  v = b[i] else #outOfBounds -> 0;
+  out' = out.push(v);
+  out'
+};
+
+/// Verifies Ethernet/IPv4/TCP/UDP bit-field round-trips, RFC 1071 checksum, and `#truncated` rejection.
+test_eth_ipv4_tcp_udp_grammars_and_checksum() -> bool {
+  ip_ver_ihl = 4 * 16 + 5;
+  tcp_off_flags = 5 * 4096 + 18;
+  ip0 = Ipv4Hdr(
+    ver_ihl: ip_ver_ihl,
+    dscp_ecn: 0,
+    total_len: 28,
+    ident: 4660,
+    flags_frag: 16384,
+    ttl: 64,
+    proto: 17,
+    hdr_csum: 0,
+    src_ip: 167772161,
+    dst_ip: 167772162,
+  );
+  csum = rfc1071_checksum(enc_ipv4(ip0));
+  ip_ok = Ipv4Hdr(
+    ver_ihl: ip_ver_ihl,
+    dscp_ecn: 0,
+    total_len: 28,
+    ident: 4660,
+    flags_frag: 16384,
+    ttl: 64,
+    proto: 17,
+    hdr_csum: csum,
+    src_ip: 167772161,
+    dst_ip: 167772162,
+  );
+  ip_wire = enc_ipv4(ip_ok);
+  bad_ip_wire = ip_wire.set(19, 99) else #outOfBounds -> ip_wire;
+  ok_csum = rfc1071_checksum(ip_wire) == 0 && rfc1071_checksum(bad_ip_wire) != 0;
+  eth = EthHdr(dst_hi: 11223344, dst_lo: 5566, src_hi: 77889900, src_lo: 1122, ethertype: 2048);
+  udp = UdpHdr(src_port: 5353, dst_port: 53, udp_len: 8, csum: 0);
+  pkt_wire = append_bytes(append_bytes(enc_eth(eth), ip_wire), enc_udp(udp));
+  ok_eth = match dec_eth(pkt_wire, 0) {
+    #truncated -> false,
+    e -> enc_eth(e) == enc_eth(eth) && e.ethertype == 2048,
+  };
+  ok_ip = match dec_ipv4(pkt_wire, 14) {
+    #truncated -> false,
+    p -> enc_ipv4(p) == ip_wire && p.ver_ihl div 16 == 4 && p.ver_ihl mod 16 == 5,
+  };
+  ok_udp = match dec_udp(pkt_wire, 34) {
+    #truncated -> false,
+    u -> enc_udp(u) == enc_udp(udp) && u.src_port == 5353 && u.dst_port == 53,
+  };
+  tcp = TcpHdr(
+    src_port: 443,
+    dst_port: 51234,
+    seq_num: 1000,
+    ack_num: 2000,
+    off_flags: tcp_off_flags,
+    window: 65535,
+    csum: 0,
+    urgent: 0,
+  );
+  tcp_wire = enc_tcp(tcp);
+  ok_tcp = match dec_tcp(tcp_wire, 0) {
+    #truncated -> false,
+    t -> enc_tcp(t) == tcp_wire && t.off_flags div 4096 == 5 && t.off_flags mod 256 == 18,
+  };
+  ok_trunc = match dec_eth([0, 1, 2, 3], 0) { #truncated -> true, _ -> false }
+    && match dec_ipv4(pkt_wire, 30) { #truncated -> true, _ -> false }
+    && match dec_tcp([1, 2, 3, 4], 0) { #truncated -> true, _ -> false }
+    && match dec_udp([1, 2, 3, 4], 0) { #truncated -> true, _ -> false };
+  ok_csum && ok_eth && ok_ip && ok_udp && ok_tcp && ok_trunc
+}
+
+/// Entrypoint returning total passing symbolic-unit & binary-grammar checks (`3`).
+main() -> int = count_true(
+  [
+    test_symbolic_derivative_and_force_units(),
+    test_symbolic_gradient_simplify_expand_integral(),
+    test_eth_ipv4_tcp_udp_grammars_and_checksum(),
+  ],
+);

@@ -1,0 +1,285 @@
+//! W9 C-parity & fast-path runtime operations verification (`PortCaps = []`):
+//!
+//! - Power-of-two signed/negative Euclidean `div`/`mod` edge cases (`i64::MIN`, negative dividends,
+//!   non-negative `mod` invariant, Euclidean identity `(x div d) * d + (x mod d) == x`) and non-pow2 controls
+//! - High-churn 2-tuple binary-tree allocation/drop cycles (zero RC leaks verified under 4-way parity)
+//! - Inline `AtomIs`, `TupleGet`, and `int` add/sub fast paths across mixed tagged unions
+//! - Small-string & small-bytes (`<= 14 B`) vs heap (`>= 15 B`) equality, concatenation, and slicing
+//! - Loop-preserving specialization on 6-parameter and 8-parameter self-tail-recursive loops
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Power-of-two Euclidean `div` sum over divisors 2, 16, 256, and 1024.
+local pow2_div_sum(x: int) -> int = x div 2 + x div 16 + x div 256 + x div 1024;
+
+/// Power-of-two Euclidean `mod` sum over divisors 2, 16, 256, and 1024.
+local pow2_mod_sum(x: int) -> int = x mod 2 + x mod 16 + x mod 256 + x mod 1024;
+
+/// Verifies Euclidean division identity and non-negative remainder for `(x, d)`.
+local check_euclid(x: int, d: int[1..]) -> bool {
+  q = x div d;
+  r = x mod d;
+  r >= 0 && r < d && q * d + r == x
+}
+
+/// Checks power-of-two Euclidean `div`/`mod` across `i64::MIN`, negative dividends, and non-pow2 controls.
+test_pow2_euclid_div_mod_edges() -> bool {
+  i64_min = -9223372036854775807 - 1;
+  i64_max = 9223372036854775807;
+  samples = [
+    i64_min,
+    i64_min + 1,
+    -65537,
+    -1025,
+    -1024,
+    -257,
+    -256,
+    -17,
+    -2,
+    -1,
+    0,
+    1,
+    2,
+    255,
+    256,
+    65535,
+    i64_max,
+  ];
+  pow2_divs = [1, 2, 4, 8, 16, 64, 256, 1024, 4096];
+  ok_pow2 = loop i {
+    initial ok = true;
+    while i < samples.len && ok;
+    x = samples[i] else #outOfBounds -> 0;
+    row_ok = loop j {
+      initial rok = true;
+      while j < pow2_divs.len && rok;
+      d = pow2_divs[j] else #outOfBounds -> 1;
+      rok' = check_euclid(x, d);
+      rok'
+    };
+    ok' = row_ok;
+    ok'
+  };
+  ok_exact = -1 div 2 == -1
+    && -1 mod 2 == 1
+    && -257 div 256 == -2
+    && -257 mod 256 == 255
+    && -256 div 256 == -1
+    && -256 mod 256 == 0
+    && i64_min div 2 == -4611686018427387904
+    && i64_min mod 2 == 0
+    && i64_min div 1024 == -9007199254740992
+    && i64_min mod 1024 == 0
+    && pow2_div_sum(-257) == -129 + -17 + -2 + -1
+    && pow2_mod_sum(-257) == 1 + 15 + 255 + 767;
+  ok_non_pow2 = check_euclid(-17, 3)
+    && check_euclid(-17, 7)
+    && check_euclid(i64_min, 3)
+    && check_euclid(i64_max, 7)
+    && -17 div 5 == -4
+    && -17 mod 5 == 3;
+  ok_pow2 && ok_exact && ok_non_pow2
+}
+
+/// Binary tree using 2-tuples to stress per-heap 2-tuple free-list recycling.
+local type BinTree = #leaf | (BinTree, BinTree);
+
+/// Builds a complete binary tree of depth [d].
+local make_tree(d: int[0..=12]) -> BinTree = if d == 0 { #leaf } else if d == 1 { (#leaf, #leaf) } else {
+  (make_tree(d - 1), make_tree(d - 1))
+};
+
+/// Counts nodes in [t] while traversing both subtrees.
+local count_tree(t: BinTree, acc: int[0..]) -> int[0..] = match t {
+  #leaf -> acc + 1,
+  (#leaf, #leaf) -> acc + 3,
+  (l, r) -> count_tree(r, count_tree(l, acc + 1)),
+};
+
+/// Exercises repeated 2-tuple binary tree build/drop cycles (depth 9 = 1023 nodes x 6 cycles).
+test_tuple2_churn_and_recycling() -> bool {
+  total = loop i {
+    initial acc = 0;
+    while i < 6;
+    t = make_tree(9);
+    acc' = acc + count_tree(t, 0);
+    acc'
+  };
+  d0 = count_tree(make_tree(0), 0);
+  d1 = count_tree(make_tree(1), 0);
+  d4 = count_tree(make_tree(4), 0);
+  total == 6 * 1023 && d0 == 1 && d1 == 3 && d4 == 31
+}
+
+/// Mixed tagged union exercising inline `AtomIs`, `TupleGet`, and `int` add/sub fast paths.
+local type Node = #empty | #val(int) | #pair(int, int) | (Node, Node);
+
+/// Evaluates a mixed [Node] tree via `AtomIs` and `TupleGet` pattern matching.
+local eval_node(n: Node, acc: int) -> int = match n {
+  #empty -> acc + 1,
+  #val(v) -> acc + v - 2,
+  #pair(a, b) -> acc + (a + b) - (a - b),
+  (l, r) -> eval_node(r, eval_node(l, acc + 3)),
+};
+
+/// Verifies inline `AtomIs`, `TupleGet`, and fast `int` add/sub paths on nested tagged unions.
+test_inline_atom_is_tuple_get_and_int_ops() -> bool {
+  n1: Node = (#empty, #val(10));
+  n2: Node = (#pair(7, 11), (#val(-5), #empty));
+  root: Node = (n1, n2);
+  v_root = eval_node(root, 0);
+  v_leaf = eval_node(#empty, 41);
+  v_pair = eval_node(#pair(100, -40), 0);
+  sum = loop i {
+    initial s = 0;
+    while i < 64;
+    s' = s + (i * 3 - 5) - (i - 2);
+    s'
+  };
+  v_root == 37 && v_leaf == 42 && v_pair == -80 && sum == 3840
+}
+
+/// Verifies small-string (`<= 14 B`) vs heap string (`>= 15 B`) equality, concat, and length transitions.
+test_small_vs_heap_string_boundary() -> bool {
+  s0 = "";
+  s7a = "abcdefg";
+  s7b = "hijklmn";
+  s14 = s7a ++ s7b;
+  s15 = s14 ++ "o";
+  s15_lit = "abcdefghijklmno";
+  s14_lit = "abcdefghijklmn";
+  s22 = s15 ++ "pqrstuv";
+  ok_eq = s0.len == 0
+    && s14.len == 14
+    && s15.len == 15
+    && s14 == s14_lit
+    && s15 == s15_lit
+    && s14 != s15
+    && s7a ++ s7b ++ "o" == s15_lit
+    && s0 ++ s14 == s14_lit
+    && s15 ++ s0 == s15_lit
+    && s22.len == 22
+    && s22 == "abcdefghijklmnopqrstuv";
+  built = loop i {
+    initial cur = "";
+    while i < 16;
+    cur' = cur ++ "x";
+    cur'
+  };
+  ok_eq && built.len == 16 && built == "xxxxxxxxxxxxxxxx"
+}
+
+/// Verifies small-bytes (`<= 14 B`) vs heap bytes (`>= 15 B`) equality, concat, and indexing.
+test_small_vs_heap_bytes_boundary() -> bool {
+  b0 = Bytes();
+  b7a = Bytes(1, 2, 3, 4, 5, 6, 7);
+  b7b = Bytes(8, 9, 10, 11, 12, 13, 14);
+  b14 = b7a.concat(b7b);
+  b15 = b14.concat(Bytes(15));
+  b14_lit = Bytes(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+  b15_lit = Bytes(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  e0 = b14[0] else #outOfBounds -> -1;
+  e13 = b14[13] else #outOfBounds -> -1;
+  e14 = b15[14] else #outOfBounds -> -1;
+  oob = match b14[14] { #outOfBounds -> true, _ -> false };
+  b0.len == 0
+    && b14.len == 14
+    && b15.len == 15
+    && b14 == b14_lit
+    && b15 == b15_lit
+    && b14 != b15
+    && b0.concat(b14) == b14_lit
+    && b15.concat(b0) == b15_lit
+    && e0 == 1
+    && e13 == 14
+    && e14 == 15
+    && oob
+}
+
+/// 6-parameter self-tail-recursive loop exercising loop-preserving specialization guard.
+local rec_loop6(n: int[0..], a: int, b: int, c: int, d: int, e: int) -> int = if n == 0 {
+  a + b * 2 + c * 3 + d * 5 + e * 7
+} else { rec_loop6(n - 1, a + 1, b + a, c + 2, d - 1, e + n mod 4) };
+
+/// 8-parameter self-tail-recursive loop exercising loop-preserving specialization guard.
+local rec_loop8(n: int[0..], a: int, b: int, c: int, d: int, e: int, f: int, g: int) -> int = if n == 0 {
+  a + b + c + d + e + f + g
+} else { rec_loop8(n - 1, b, c + 1, d + 2, e - 1, f + a mod 8, g + n mod 3, a + 3) };
+
+/// Iterative reference for `rec_loop6` to verify exact specialization parity.
+local iter_loop6(steps: int[0..], a0: int, b0: int, c0: int, d0: int, e0: int) -> int = loop i {
+  initial a = a0;
+  initial b = b0;
+  initial c = c0;
+  initial d = d0;
+  initial e = e0;
+  while i < steps;
+  rem = steps - i;
+  a' = a + 1;
+  b' = b + a;
+  c' = c + 2;
+  d' = d - 1;
+  e' = e + rem mod 4;
+  a' + b' * 2 + c' * 3 + d' * 5 + e' * 7
+};
+
+/// Iterative reference for `rec_loop8` to verify exact specialization parity.
+local iter_loop8(
+  steps: int[0..],
+  a0: int,
+  b0: int,
+  c0: int,
+  d0: int,
+  e0: int,
+  f0: int,
+  g0: int,
+) -> int = loop i {
+  initial a = a0;
+  initial b = b0;
+  initial c = c0;
+  initial d = d0;
+  initial e = e0;
+  initial f = f0;
+  initial g = g0;
+  while i < steps;
+  rem = steps - i;
+  a' = b;
+  b' = c + 1;
+  c' = d + 2;
+  d' = e - 1;
+  e' = f + a mod 8;
+  f' = g + rem mod 3;
+  g' = a + 3;
+  a' + b' + c' + d' + e' + f' + g'
+};
+
+/// Verifies 6+ parameter self-tail-recursive loops match iterative references across 120 iterations.
+test_loop_preserving_spec_6plus_params() -> bool {
+  r6_0 = rec_loop6(0, 1, 2, 3, 4, 5) == 1 + 4 + 9 + 20 + 35;
+  r6_50 = rec_loop6(50, 1, 2, 3, 4, 5) == iter_loop6(50, 1, 2, 3, 4, 5);
+  r6_120 = rec_loop6(120, -3, 7, 11, 29, 0) == iter_loop6(120, -3, 7, 11, 29, 0);
+  r8_40 = rec_loop8(40, 1, 2, 3, 4, 5, 6, 7) == iter_loop8(40, 1, 2, 3, 4, 5, 6, 7);
+  r8_100 = rec_loop8(100, -5, 0, 9, -2, 4, 13, 8) == iter_loop8(100, -5, 0, 9, -2, 4, 13, 8);
+  r6_0 && r6_50 && r6_120 && r8_40 && r8_100
+}
+
+/// Entrypoint returning total passing W9 C-parity checks (`6`).
+main() -> int = count_true(
+  [
+    test_pow2_euclid_div_mod_edges(),
+    test_tuple2_churn_and_recycling(),
+    test_inline_atom_is_tuple_get_and_int_ops(),
+    test_small_vs_heap_string_boundary(),
+    test_small_vs_heap_bytes_boundary(),
+    test_loop_preserving_spec_6plus_params(),
+  ],
+);

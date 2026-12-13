@@ -1,0 +1,6 @@
+// Pure-Zed selfhost verification suite Part 8 (PortCaps = [], zero Rust harness).
+// Covers W9 C-parity fast ops, Z3-proved float & BV peepholes, backend superopt/coalesce/relax/ICF,
+// HTTP/1-3/WS/gRPC/MCP/LSP protocol fixes, loop generation primed-read semantics, and symbolic
+// SI unit calculus + declarative Ethernet/IPv4/TCP/UDP binary grammars.
+version = "0.1.0";
+compiler = "0.1.0";

@@ -1,0 +1,159 @@
+//! Exhaustive verification of Zed's loop generation semantics and primed reads (`PortCaps = []`):
+//!
+//! - Bare `acc` holds the pre-step value throughout the entire loop body (even after `acc' = ...`)
+//! - `acc'` holds the post-step value and can be read anywhere in the block (including textually before
+//!   `acc' = ...` via intra-step DAG scheduling)
+//! - Trailing `acc` returns the penultimate value; trailing `acc'` and `.acc'` return the final value
+//! - 0-iteration loop behavior yields the initial value for both `acc` and `acc'`
+//! - Simultaneous multi-variable updates, carry-forward, conditional updates, and nested primed loops
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Returns penultimate (`acc`) vs final (`acc'`) sum of `1..=n` via trailing `(acc, acc')`.
+sum_penult_and_final(n: int[0..=100]) -> (int, int) = loop i {
+  initial acc = 0;
+  while i < n;
+  acc' = acc + i + 1;
+  (acc, acc')
+} test { 0 -> (0, 0), 1 -> (0, 1), 2 -> (1, 3), 5 -> (10, 15) }
+
+/// Trailing bare `acc` returns the penultimate value; 0 iterations return `initial`.
+trailing_bare_acc(n: int[0..=50]) -> int = loop i {
+  initial acc = 100;
+  while i < n;
+  acc' = acc + (i + 1) * 10;
+  acc
+} test { 0 -> 100, 1 -> 100, 2 -> 110, 3 -> 130, 4 -> 160 }
+
+/// Trailing `acc'` returns the final computed value; 0 iterations return `initial`.
+trailing_primed_acc(n: int[0..=50]) -> int = loop i {
+  initial acc = 100;
+  while i < n;
+  acc' = acc + (i + 1) * 10;
+  acc'
+} test { 0 -> 100, 1 -> 110, 2 -> 130, 3 -> 160, 4 -> 200 }
+
+/// Dot-exported `.acc'` returns the final computed value; 0 iterations return `initial`.
+dot_primed_export(n: int[0..=50]) -> int = loop i {
+  initial acc = 7;
+  while i < n;
+  .acc' = acc * 2 + 1;
+}.acc' test { 0 -> 7, 1 -> 15, 2 -> 31, 3 -> 63 }
+
+/// Reading `acc'` textually BEFORE `acc' = ...` is scheduled after `acc' = ...` by the intra-step DAG.
+dag_forward_primed_read(n: int[0..=40]) -> int = loop i {
+  initial acc = 0;
+  initial doubled_sum = 0;
+  while i < n;
+  step_double = acc' * 2;
+  doubled_sum' = doubled_sum + step_double;
+  acc' = acc + i + 1;
+  doubled_sum'
+} test { 0 -> 0, 1 -> 2, 2 -> 8, 3 -> 20, 4 -> 40 }
+
+/// Bare `acc` remains pre-step even textually AFTER `acc' = ...` in the same iteration.
+pre_step_read_after_write(n: int[0..=40]) -> (int, int) = loop i {
+  initial acc = 1;
+  initial prev_sum = 0;
+  while i < n;
+  acc' = acc + i + 1;
+  prev_sum' = prev_sum + acc;
+  (prev_sum', acc')
+} test { 0 -> (0, 1), 1 -> (1, 2), 2 -> (3, 4), 3 -> (7, 7), 4 -> (14, 11) }
+
+/// Simultaneous multi-variable updates (`a' = b`, `b' = a + b`) and 3-way rotation `(a, b, c) -> (b, c, a)`.
+test_simultaneous_multi_var_and_carry_forward() -> bool {
+  fib10 = loop i {
+    initial a = 0;
+    initial b = 1;
+    while i < 10;
+    a' = b;
+    b' = a + b;
+    a'
+  };
+  rot = loop i {
+    initial a = 1;
+    initial b = 2;
+    initial c = 3;
+    while i < 5;
+    a' = b;
+    b' = c;
+    c' = a;
+    (a', b', c')
+  };
+  even_sum = loop i {
+    initial s = 0;
+    initial evens = 0;
+    while i < 10;
+    if i mod 2 == 0 {
+      s' = s + i;
+      evens' = evens + 1;
+    };
+    (s', evens')
+  };
+  fib10 == 55 && rot == (3, 1, 2) && even_sum == (20, 5)
+}
+
+/// Verifies 0-iteration loop behavior across bare `acc`, primed `acc'`, `.acc'`, and tuple tails.
+test_zero_iteration_semantics() -> bool {
+  z_bare = trailing_bare_acc(0);
+  z_primed = trailing_primed_acc(0);
+  z_dot = dot_primed_export(0);
+  z_pair = sum_penult_and_final(0);
+  z_dag = dag_forward_primed_read(0);
+  z_bare == 100 && z_primed == 100 && z_dot == 7 && z_pair == (0, 0) && z_dag == 0
+}
+
+/// Inner helper computing `(penultimate, final)` sum with forward-DAG primed read `next_v = acc'`.
+local inner_primed_pair(limit: int[0..=20]) -> (int, int) = loop c {
+  initial acc = 0;
+  while c < limit;
+  next_v = acc';
+  acc' = acc + c + 1;
+  (acc, next_v)
+}
+  else #outOfBounds -> (0, 0);
+
+/// Verifies nested loops with independent primed state and outer loop consuming inner primed results.
+test_nested_primed_loops() -> bool {
+  (tot_p, tot_f) = loop r {
+    initial sp = 0;
+    initial sf = 0;
+    while r < 4;
+    (p, f) = inner_primed_pair(r + 1);
+    sf_check = sf';
+    sp' = sp + p;
+    sf' = sf + f;
+    (sp', sf_check)
+  };
+  tot_p == 10 && tot_f == 20
+}
+
+/// Verifies `acc` vs `acc'` distinction across direct, forward-DAG, and post-write reads.
+test_pre_vs_post_step_primed_reads() -> bool {
+  sum_penult_and_final(5) == (10, 15)
+    && trailing_bare_acc(4) == 160
+    && trailing_primed_acc(4) == 200
+    && dot_primed_export(3) == 63
+    && dag_forward_primed_read(4) == 40
+    && pre_step_read_after_write(4) == (14, 11)
+}
+
+/// Entrypoint returning total passing loop-generation checks (`4`).
+main() -> int = count_true(
+  [
+    test_simultaneous_multi_var_and_carry_forward(),
+    test_zero_iteration_semantics(),
+    test_nested_primed_loops(),
+    test_pre_vs_post_step_primed_reads(),
+  ],
+);
