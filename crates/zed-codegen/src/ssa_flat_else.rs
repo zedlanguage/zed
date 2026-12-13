@@ -479,26 +479,16 @@ pub(crate) fn is_guaranteed_heap_array(
     zir: &ZirModule,
     vid: ValueId,
 ) -> bool {
-    if !opt.enabled || opt.atom_tainted.get(vid.index()).copied().unwrap_or(true) {
-        return false;
-    }
-    if !zir
-        .edge_fact(vid)
-        .is_some_and(|f| matches!(f.ty, ZirType::Array(_)))
-    {
-        return false;
-    }
-    !matches!(
+    let ok_ty = opt.enabled
+        && !opt.atom_tainted.get(vid.index()).copied().unwrap_or(true)
+        && zir
+            .edge_fact(vid)
+            .is_some_and(|f| matches!(f.ty, ZirType::Array(_)));
+    let fresh = matches!(
         zir.values.get(vid).map(|d| d.origin),
         Some(ValueOrigin::NodeOutput { node, .. })
-            if matches!(
-                zir.nodes.get(node).map(|n| n.kind),
-                Some(NodeKind::Prim(
-                    PrimOp::ArrayMake
-                        | PrimOp::ArrayPush
-                        | PrimOp::ArraySlice
-                        | PrimOp::ArrayConcat
-                ))
-            )
-    )
+            if matches!(zir.nodes.get(node).map(|n| n.kind),
+                Some(NodeKind::Prim(PrimOp::ArrayMake | PrimOp::ArrayPush | PrimOp::ArraySlice | PrimOp::ArrayConcat)))
+    );
+    ok_ty && !fresh
 }
