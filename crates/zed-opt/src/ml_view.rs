@@ -95,10 +95,16 @@ impl<'m> MlView<'m> {
     /// `true` iff `region` is `ancestor` or nested (transitively) inside it.
     pub(crate) fn inside(&self, region: RegionId, ancestor: RegionId) -> bool {
         let mut cur = Some(region);
+        let limit = self.m.regions.len();
+        let mut steps = 0;
         while let Some(r) = cur {
             if r == ancestor {
                 return true;
             }
+            if steps >= limit {
+                return false;
+            }
+            steps += 1;
             cur = self
                 .owner(r)
                 .and_then(|n| self.m.nodes.get(n))
@@ -116,7 +122,13 @@ impl<'m> MlView<'m> {
     pub(crate) fn theta_depth(&self, node: NodeId) -> u32 {
         let mut depth = 0u32;
         let mut cur = self.m.nodes.get(node).map(|n| n.region);
+        let limit = self.m.regions.len();
+        let mut steps = 0;
         while let Some(r) = cur {
+            if steps >= limit {
+                break;
+            }
+            steps += 1;
             let own = self.owner(r);
             if let Some(o) = own.and_then(|o| self.m.nodes.get(o)) {
                 if matches!(o.kind, NodeKind::Theta { .. }) {

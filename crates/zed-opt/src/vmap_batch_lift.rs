@@ -125,7 +125,8 @@ pub fn plan_batch_lifts(
 /// Nearest enclosing `(theta, body)` of `node`.
 fn enclosing_theta(view: &MlView<'_>, node: NodeId) -> Option<(NodeId, RegionId)> {
     let mut region = view.m.nodes.get(node)?.region;
-    loop {
+    let limit = view.m.regions.len();
+    for _ in 0..limit {
         let own = view.owner(region)?;
         let n = view.m.nodes.get(own)?;
         if let NodeKind::Theta { body } = n.kind {
@@ -133,6 +134,7 @@ fn enclosing_theta(view: &MlView<'_>, node: NodeId) -> Option<(NodeId, RegionId)
         }
         region = n.region;
     }
+    None
 }
 
 /// Affine strides `(batch, inner)` of index `v`; `0` encodes a loop-invariant
