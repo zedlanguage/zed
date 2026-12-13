@@ -233,4 +233,17 @@ pub enum FfiCallError {
         /// Detailed mismatch description.
         detail: String,
     },
+    /// Native library contains forbidden non-empty static constructor/destructor hooks.
+    #[error(
+        "FFI static constructor/destructor ban violation in `{library}`: {findings} (declare `isolate: true` or waive in `zed.manifest`)"
+    )]
+    StaticCtorViolation {
+        /// Offending library name or path.
+        library: String,
+        /// Formatted summary of detected static constructor/destructor hooks.
+        findings: String,
+    },
+    /// Binary-level FFI static constructor audit failed closed on unreadable or malformed input.
+    #[error("FFI static constructor audit failed closed: {0}")]
+    StaticCtorAuditError(String),
 }

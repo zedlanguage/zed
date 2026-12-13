@@ -1,0 +1,12 @@
+# Formal Verification Anti-Cheating Baseline Lockfile
+# Regenerate after audited Lean proof changes via:
+#   cargo run -p xtask -- update-lean-baseline
+schema_version = 1
+file = "verify/lean/ZedVerify.lean"
+theorem_count = 207
+axiom_guard_count = 57
+definition_count = 310
+theorems_sha256 = "d5fec4fb9e1b75a7681890162419d9ad99895f4a1d9cc03e437e35b672cf2f26"
+definitions_sha256 = "303b2ae6bb59bc83fe1146c75001250fe863092cca9dd35beadc3fac15c10a85"
+axiom_guards_sha256 = "2a82bafe5cda263f7881662246a0313c8690ea09a9fd7ff2a8dee0942414e4a8"
+combined_sha256 = "7bfab354d4a624e784e3f19a055bed96b2a223cc6d9f87b0d72666c3ecc0379f"

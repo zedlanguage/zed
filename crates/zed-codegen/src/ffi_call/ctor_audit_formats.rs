@@ -1,0 +1,175 @@
+//! Mach-O 64 and PE/COFF binary static constructor/destructor scanners for [`super::ctor_audit`].
+
+#![forbid(unsafe_code)]
+
+use crate::ffi_call::FfiCallError;
+
+use super::{CtorFinding, CtorHookKind, r_u16, r_u32, r_u64, read_cstr};
+
+pub(super) fn scan_macho64(
+    bytes: &[u8],
+    member: Option<&str>,
+    out: &mut Vec<CtorFinding>,
+) -> Result<(), FfiCallError> {
+    if bytes.len() < 32 {
+        return Err(FfiCallError::StaticCtorAuditError(
+            "truncated Mach-O 64 header".to_owned(),
+        ));
+    }
+    let le = bytes[0..4] == [0xCF, 0xFA, 0xED, 0xFE];
+    let ncmds = r_u32(bytes, 16, le)? as usize;
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        let cmd = r_u32(bytes, off, le)?;
+        let cmdsize = r_u32(bytes, off + 4, le)? as usize;
+        if cmdsize < 8 || off.checked_add(cmdsize).is_none_or(|e| e > bytes.len()) {
+            return Err(FfiCallError::StaticCtorAuditError(
+                "invalid Mach-O 64 load command size".to_owned(),
+            ));
+        }
+        if cmd == 0x19 && cmdsize >= 72 {
+            let nsects = r_u32(bytes, off + 64, le)? as usize;
+            let mut s_off = off + 72;
+            for _ in 0..nsects {
+                if s_off + 80 > off + cmdsize {
+                    return Err(FfiCallError::StaticCtorAuditError(
+                        "truncated Mach-O 64 section_64".to_owned(),
+                    ));
+                }
+                let sect = read_cstr(&bytes[s_off..s_off + 16], 0);
+                let seg = read_cstr(&bytes[s_off + 16..s_off + 32], 0);
+                let size = r_u64(bytes, s_off + 40, le)?;
+                let stype = r_u32(bytes, s_off + 64, le)? & 0xFF;
+                let is_init = matches!(stype, 0x09 | 0x0A | 0x16 | 0x17)
+                    || matches!(
+                        (seg, sect),
+                        (
+                            "__DATA" | "__DATA_CONST",
+                            "__mod_init_func" | "__mod_term_func"
+                        )
+                    );
+                if size > 0 && is_init {
+                    out.push(CtorFinding {
+                        member: member.map(str::to_owned),
+                        kind: CtorHookKind::MachOSection,
+                        detail: format!("{seg},{sect}"),
+                        size_or_value: size,
+                    });
+                }
+                s_off += 80;
+            }
+        } else if cmd == 0x1B && cmdsize >= 16 {
+            let init_addr = r_u64(bytes, off + 8, le)?;
+            if init_addr != 0 {
+                out.push(CtorFinding {
+                    member: member.map(str::to_owned),
+                    kind: CtorHookKind::MachORoutines,
+                    detail: "LC_ROUTINES_64".to_owned(),
+                    size_or_value: init_addr,
+                });
+            }
+        }
+        off += cmdsize;
+    }
+    Ok(())
+}
+
+pub(super) fn is_pe_or_coff(bytes: &[u8]) -> bool {
+    if bytes.len() >= 64 && &bytes[0..2] == b"MZ" {
+        let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+        if bytes.get(pe_off..pe_off + 4) == Some(b"PE\0\0") {
+            return true;
+        }
+    }
+    if bytes.len() >= 20 {
+        let mach = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let opt_sz = u16::from_le_bytes([bytes[16], bytes[17]]);
+        if matches!(mach, 0x8664 | 0xAA64 | 0x014C) && opt_sz == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn scan_pe_coff(
+    bytes: &[u8],
+    member: Option<&str>,
+    out: &mut Vec<CtorFinding>,
+) -> Result<(), FfiCallError> {
+    let coff_off = if bytes.len() >= 64 && &bytes[0..2] == b"MZ" {
+        r_u32(bytes, 60, true)? as usize + 4
+    } else {
+        0
+    };
+    let nsects = r_u16(bytes, coff_off + 2, true)? as usize;
+    let sym_off = r_u32(bytes, coff_off + 8, true)? as usize;
+    let nsyms = r_u32(bytes, coff_off + 12, true)? as usize;
+    let opt_sz = r_u16(bytes, coff_off + 16, true)? as usize;
+    let opt_off = coff_off + 20;
+    if opt_sz >= 2 {
+        let magic = r_u16(bytes, opt_off, true)?;
+        let dd_rel = match magic {
+            0x010B => Some((92usize, 96usize)),
+            0x020B => Some((108usize, 112usize)),
+            _ => None,
+        };
+        if let Some((cnt_rel, dd_start)) = dd_rel
+            && opt_sz >= dd_start + 80
+        {
+            let count = r_u32(bytes, opt_off + cnt_rel, true)?;
+            if count > 9 {
+                let tls_off = opt_off + dd_start + 9 * 8;
+                let rva = r_u32(bytes, tls_off, true)?;
+                let sz = r_u32(bytes, tls_off + 4, true)?;
+                if rva != 0 && sz > 0 {
+                    out.push(CtorFinding {
+                        member: member.map(str::to_owned),
+                        kind: CtorHookKind::PeTlsDirectory,
+                        detail: "IMAGE_DIRECTORY_ENTRY_TLS".to_owned(),
+                        size_or_value: u64::from(sz),
+                    });
+                }
+            }
+        }
+    }
+    let strtab_off = if sym_off != 0 {
+        sym_off.checked_add(nsyms.saturating_mul(18))
+    } else {
+        None
+    };
+    let sec_base = opt_off + opt_sz;
+    for i in 0..nsects {
+        let s_off = sec_base + i * 40;
+        let raw = bytes.get(s_off..s_off + 8).ok_or_else(|| {
+            FfiCallError::StaticCtorAuditError("truncated PE/COFF section header".to_owned())
+        })?;
+        let name = pe_section_name(bytes, raw, strtab_off);
+        let vsz = r_u32(bytes, s_off + 8, true)?;
+        let rsz = r_u32(bytes, s_off + 16, true)?;
+        let eff_sz = u64::from(vsz.max(rsz));
+        let is_ctor = name.starts_with(".CRT$XC")
+            || name.starts_with(".CRT$XI")
+            || matches!(name, ".ctors" | ".dtors" | ".tls");
+        if eff_sz > 0 && is_ctor {
+            out.push(CtorFinding {
+                member: member.map(str::to_owned),
+                kind: CtorHookKind::PeCoffSection,
+                detail: name.to_owned(),
+                size_or_value: eff_sz,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn pe_section_name<'a>(bytes: &'a [u8], raw: &'a [u8], strtab_off: Option<usize>) -> &'a str {
+    let short = read_cstr(raw, 0);
+    if let Some(rest) = short.strip_prefix('/')
+        && let Ok(rel) = rest.parse::<usize>()
+        && let Some(base) = strtab_off
+        && let Some(tbl) = bytes.get(base..)
+    {
+        return read_cstr(tbl, rel);
+    }
+    short
+}

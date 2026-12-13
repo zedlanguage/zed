@@ -163,7 +163,7 @@ pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
 pub use jit::{JitArg, JitConfig, JitModule};
 pub use lld_link::{
     LinkConfig, LinkedBinary, link_executable, link_executable_with_cache,
-    link_executable_with_native_libs,
+    link_executable_with_native_libs, link_executable_with_native_libs_policy,
 };
 pub use loop_gen::{
     BodyBinOp, BodyInst, BodyUnOp, CompiledLoopKernel, LOOP_BODY_HASH_TAG, LOOP_GEN_HASH_TAG,

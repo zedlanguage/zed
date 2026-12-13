@@ -18,6 +18,8 @@ mod cov_json;
 mod hygiene;
 mod hygiene_docs;
 mod hygiene_prose;
+mod lean_gate;
+mod lean_gate_sha256;
 mod plan_dag;
 mod plan_dag_validate;
 
@@ -25,6 +27,8 @@ mod plan_dag_validate;
 mod cov_tests;
 #[cfg(test)]
 mod hygiene_prose_tests;
+#[cfg(test)]
+mod lean_gate_tests;
 #[cfg(test)]
 mod main_tests;
 #[cfg(test)]
@@ -50,6 +54,10 @@ pub(crate) enum Task {
     Bench,
     /// Run consolidated `--all-features` coverage and enforce `>= 95.0%` R/F/L.
     Cov,
+    /// Verify `verify/lean/ZedVerify.lean` against `verify/lean/baseline.lock` with zero bypasses.
+    CheckLeanGate,
+    /// Regenerate `verify/lean/baseline.lock` from `verify/lean/ZedVerify.lean` after audited proof updates.
+    UpdateLeanBaseline,
 }
 
 #[derive(Deserialize)]
@@ -363,6 +371,26 @@ pub(crate) fn run_task_with(
             run_cmd_with(exec, root, "cargo", BENCH_ARGS, BENCH_ENVS)?;
         }
         Task::Cov => cov_fn(root)?,
+        Task::CheckLeanGate => {
+            let b =
+                lean_gate::check_lean_baseline_files(root).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "xtask check-lean-gate OK (theorems={}, axiom_guards={}, defs={}, sha256={})",
+                b.theorem_count, b.axiom_guard_count, b.definition_count, b.combined_sha256
+            );
+        }
+        Task::UpdateLeanBaseline => {
+            let b =
+                lean_gate::update_lean_baseline_files(root).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "updated {} (theorems={}, axiom_guards={}, defs={}, sha256={})",
+                lean_gate::LEAN_LOCK_REL,
+                b.theorem_count,
+                b.axiom_guard_count,
+                b.definition_count,
+                b.combined_sha256
+            );
+        }
     }
     Ok(())
 }

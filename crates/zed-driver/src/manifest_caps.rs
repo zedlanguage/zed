@@ -306,3 +306,57 @@ fn apply_mock_spec_line(mut host: MockPortHost, line: &str) -> Result<MockPortHo
 #[cfg(test)]
 #[path = "manifest_caps_tests.rs"]
 mod tests;
+
+/// Extracts explicit FFI static-constructor waiver library names from `zed.manifest` options
+/// (`waive_ffi_ctors=<lib>` or `allow_ffi_ctor=<lib>`).
+#[must_use]
+pub fn parse_manifest_ffi_ctor_waivers(options: &[String]) -> BTreeSet<String> {
+    let mut waived = BTreeSet::new();
+    for raw in options {
+        let entry = raw.trim();
+        let lib = entry
+            .strip_prefix("waive_ffi_ctors=")
+            .or_else(|| entry.strip_prefix("allow_ffi_ctor="));
+        if let Some(name) = lib.map(str::trim).filter(|n| !n.is_empty()) {
+            waived.insert(name.to_owned());
+        }
+    }
+    waived
+}
+
+/// Audits raw native library bytes for forbidden static constructors/destructors under
+/// `isolated` (`isolate: true`) and optional `zed.manifest` waivers.
+pub fn audit_foreign_native_bytes(
+    lib_name: &str,
+    bytes: &[u8],
+    isolated: bool,
+    manifest: Option<&PackageManifest>,
+) -> Result<zed_codegen::ffi_call::CtorAuditReport, DriverError> {
+    let waived_libs = manifest
+        .map(|m| parse_manifest_ffi_ctor_waivers(&m.options))
+        .unwrap_or_default();
+    let policy = zed_codegen::ffi_call::CtorAuditPolicy {
+        isolated,
+        waived_libs,
+    };
+    zed_codegen::ffi_call::audit_ffi_library_bytes(lib_name, bytes, &policy)
+        .map_err(|e| DriverError::Codegen(zed_codegen::CodegenError::Link(e.to_string())))
+}
+
+/// Audits a native library on disk for forbidden static constructors/destructors under
+/// `isolated` (`isolate: true`) and optional `zed.manifest` waivers.
+pub fn audit_foreign_native_library(
+    path: &Path,
+    isolated: bool,
+    manifest: Option<&PackageManifest>,
+) -> Result<zed_codegen::ffi_call::CtorAuditReport, DriverError> {
+    let waived_libs = manifest
+        .map(|m| parse_manifest_ffi_ctor_waivers(&m.options))
+        .unwrap_or_default();
+    let policy = zed_codegen::ffi_call::CtorAuditPolicy {
+        isolated,
+        waived_libs,
+    };
+    zed_codegen::ffi_call::audit_ffi_library_path(path, &policy)
+        .map_err(|e| DriverError::Codegen(zed_codegen::CodegenError::Link(e.to_string())))
+}

@@ -99,11 +99,30 @@ pub fn link_executable_with_native_libs(
     config: &LinkConfig,
     native_libs: &[PathBuf],
 ) -> Result<LinkedBinary, CodegenError> {
+    link_executable_with_native_libs_policy(
+        obj,
+        config,
+        native_libs,
+        &crate::ffi_call::CtorAuditPolicy::strict(),
+    )
+}
+
+/// Links `obj` together with explicit native `.a`/`.so` libraries under the
+/// Sealed Object Boundary policy and binary-level static constructor/destructor
+/// ban configured by `ctor_policy`.
+pub fn link_executable_with_native_libs_policy(
+    obj: &AotObject,
+    config: &LinkConfig,
+    native_libs: &[PathBuf],
+    ctor_policy: &crate::ffi_call::CtorAuditPolicy,
+) -> Result<LinkedBinary, CodegenError> {
     for lib in native_libs {
         let raw = lib.to_string_lossy();
         if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(link_err(format!("invalid native library path `{raw}`")));
         }
+        crate::ffi_call::audit_ffi_library_path(lib, ctor_policy)
+            .map_err(|e| link_err(e.to_string()))?;
     }
     let archive = ensure_runtime_archive(&config.archive)?;
     let linked = link_with_archive(obj, config, &archive, native_libs)?;

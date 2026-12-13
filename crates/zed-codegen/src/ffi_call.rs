@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+/// Fail-closed ELF64/Mach-O 64/PE-COFF/ar static constructor/destructor auditor.
+pub mod ctor_audit;
 /// ELF `.note.zed.native` section codec and `DT_NEEDED` / `DT_RPATH` extractor.
 pub mod elf_note;
 /// Fail-closed error types for `@foreign` lowering, sealing, locking, and variants.
@@ -29,6 +31,10 @@ pub mod variants;
 
 pub use object::{Architecture as ElfArchitecture, Endianness as ElfEndianness};
 
+pub use ctor_audit::{
+    BinaryFormat, CtorAuditPolicy, CtorAuditReport, CtorFinding, CtorHookKind,
+    audit_ffi_library_bytes, audit_ffi_library_path,
+};
 pub use elf_note::{
     NATIVE_NOTE_FLAG_STRICT, NATIVE_NOTE_MAGIC, NATIVE_NOTE_OWNER, NATIVE_NOTE_SECTION,
     NATIVE_NOTE_TYPE, NATIVE_NOTE_VERSION, NativeNotePayload, build_native_note_elf_object,
