@@ -13,8 +13,8 @@ use crate::proof_fold::{
     record_const_val, region_preorder, static_gamma_choice, try_fold_prim,
 };
 use crate::proof_taint::{analyze_taint_and_calls, compute_region_has_calls};
+use crate::ssa_loop_prealloc::propagate_theta_loop_bounds;
 use crate::strategy::analyze_host_strategy_and_niches;
-
 /// Scalar constant known statically during lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConstScalar {
@@ -169,6 +169,7 @@ pub fn analyze_module_opts(
         for &rid in &order {
             analyze_region(&mut state, rid);
         }
+        propagate_theta_loop_bounds(module, &state.known_bounds, state.node_opts, state.stats);
         cascade_pure_dce(
             module,
             rc_plan,
@@ -448,7 +449,7 @@ fn analyze_prim_node(
     ) {
         return;
     }
-    if op == PrimOp::ArrayMake {
+    if matches!(op, PrimOp::ArrayMake | PrimOp::BytesMake) {
         st.known_array_len.insert(out, Some(inputs.len()));
         return;
     }
@@ -456,7 +457,7 @@ fn analyze_prim_node(
     if is_tainted(out) || inputs.iter().any(|&v| is_tainted(v)) {
         return;
     }
-    if matches!(op, PrimOp::ArrayGet | PrimOp::ArraySet)
+    if matches!(op, PrimOp::ArrayGet | PrimOp::ArraySet | PrimOp::BytesGet)
         && let [arr, idx, ..] = inputs
         && st.val_reprs.get(*idx).copied() == Some(ValRepr::UnboxedI64)
         && let (Some(len), Some((lo, hi))) = (

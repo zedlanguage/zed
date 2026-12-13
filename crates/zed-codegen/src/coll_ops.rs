@@ -290,9 +290,8 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
         PrimOp::MapGet => emit_w2(fl, c.pmap_get, inputs, out_repr),
         PrimOp::MapSet => emit_w3(fl, c.pmap_set, inputs, out_repr),
         PrimOp::MapRemove => emit_w2(fl, c.pmap_remove, inputs, out_repr),
-        PrimOp::MapLen | PrimOp::SetLen | PrimOp::BytesLen => {
-            emit_w1(fl, fl.mctx.rt.len, inputs, out_repr)
-        }
+        PrimOp::MapLen | PrimOp::SetLen => emit_w1(fl, fl.mctx.rt.len, inputs, out_repr),
+        PrimOp::BytesLen => crate::ssa_bytes_fast::emit_bytes_len_fast(fl, inputs, out_repr),
         PrimOp::RangeLen => emit_w1_flag(fl, c.pmap_extract, inputs, 2, out_repr),
         PrimOp::MapContains | PrimOp::SetContains => emit_w2(fl, c.pmap_contains, inputs, out_repr),
         PrimOp::MapKeys => emit_w1_flag(fl, c.pmap_extract, inputs, 0, out_repr),
@@ -309,7 +308,9 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
         PrimOp::SetInter => emit_w2_op(fl, c.pset_binary, 1, inputs, out_repr),
         PrimOp::SetDiff => emit_w2_op(fl, c.pset_binary, 2, inputs, out_repr),
         PrimOp::BytesMake => emit_pack(fl, c.bytes_make, inputs),
-        PrimOp::BytesGet => emit_w2(fl, c.bytes_get, inputs, out_repr),
+        PrimOp::BytesGet => {
+            crate::ssa_bytes_fast::emit_bytes_get_fast(fl, inputs, out_repr, elide_bounds)
+        }
         PrimOp::BytesSlice => emit_w3(fl, c.bytes_slice, inputs, out_repr),
         PrimOp::BytesConcat => emit_w2(fl, c.bytes_concat, inputs, out_repr),
         PrimOp::RangeMake { inclusive } => {

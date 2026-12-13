@@ -12,6 +12,7 @@ use zed_zir::{
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::ModuleOptPlan;
+use crate::ssa_bytes_fast::emit_fused_bytes_get;
 use crate::ssa_coll::emit_array_get_slow;
 use crate::ssa_flat_vec::{
     FLAT_LEN_OFF, FLAT_TAG_OFF, FlatElemSsa, call_array_set_slow_word, emit_flat_elem_store,
@@ -27,6 +28,7 @@ use crate::ssa_share::ShareLowerIndex;
 enum FusedKind {
     Get,
     Set,
+    BytesGet,
 }
 
 #[derive(Clone, Copy)]
@@ -171,6 +173,7 @@ fn find_flat_body_tail_node(
     let kind = match ctx.zir.nodes.get(last_nid)?.kind {
         NodeKind::Prim(PrimOp::ArrayGet) => FusedKind::Get,
         NodeKind::Prim(PrimOp::ArraySet) => FusedKind::Set,
+        NodeKind::Prim(PrimOp::BytesGet) => FusedKind::BytesGet,
         _ => return None,
     };
     let nins = ctx.zir.node_inputs(last_nid).unwrap_or(&[]);
@@ -244,7 +247,7 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
     ) else {
         return Ok(None);
     };
-    if matches!(kind, FusedKind::Get)
+    if matches!(kind, FusedKind::Get | FusedKind::BytesGet)
         && !matches!(
             out_repr,
             ValRepr::UnboxedI64 | ValRepr::UnboxedF64 | ValRepr::BoxedWord
@@ -258,6 +261,7 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
     Ok(Some(match kind {
         FusedKind::Get => emit_fused_get(fl, &inputs, out_repr, out_reprs, elide_bounds),
         FusedKind::Set => emit_fused_set(fl, nid, &inputs, out_repr, out_reprs, elide_bounds),
+        FusedKind::BytesGet => emit_fused_bytes_get(fl, &inputs, out_repr, out_reprs, elide_bounds),
     }))
 }
 

@@ -382,11 +382,27 @@ impl RtHeap {
                 self.pvec_push_inner(old, val)
             }
             ObjTag::Array => {
-                if self.array_items_inner(old)?.is_empty()
+                let ptr = Self::ptr_of(old)?;
+                let (len, cap) = {
+                    let h = self.header_ref(ptr);
+                    (h.len as usize, h.cap as usize)
+                };
+                if len == 0
+                    && cap == 0
                     && let Some(flat) = self.flat_singleton_inner(val)?
                 {
                     self.release_live(old);
                     return Ok(flat);
+                }
+                if self.is_unique_ptr(ptr) && len < cap {
+                    if !val.is_scalar() {
+                        self.header_inner(val)?;
+                    }
+                    self.retain_live(val);
+                    Self::write_word_at(ptr, len, val);
+                    self.set_header_len(ptr, (len + 1) as u32);
+                    self.bump_reuse_count();
+                    return Ok(old);
                 }
                 let copy = self.array_items_inner(old)?.to_vec();
                 let pv = self.alloc_pvec_inner(&copy)?;

@@ -88,6 +88,8 @@ pub struct RtSymbols {
     pub tuple_get: ClifFuncId,
     /// `zed_jit_array_new_owned(ctx, atoms, ptr, len) -> Word`
     pub array_new: ClifFuncId,
+    /// `zed_jit_array_with_capacity_owned(ctx, atoms, kind, cap) -> Word`
+    pub array_with_capacity: ClifFuncId,
     /// `zed_jit_array_reuse_owned(ctx, atoms, old, ptr, len) -> Word`
     pub array_reuse: ClifFuncId,
     /// `zed_jit_array_get_owned(ctx, atoms, w, idx) -> Word`
@@ -313,6 +315,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_tls_match_hostname", &[I64; 5], WORD),
     ("zed_rt_tls_verify_chain", &[I64; 8], WORD),
     ("zed_rt_tls_seal_record", &[I64; 8], WORD),
+    ("zed_jit_array_with_capacity_owned", I64_4, WORD),
 ];
 
 /// Registers every `zed_rt_*` and `zed_jit_*` symbol into `builder` for Cranelift JIT.
@@ -375,6 +378,10 @@ fn register_jit_helper_symbols(builder: &mut JITBuilder) {
         zed_jit_pvec_set_restitute, zed_jit_pvec_pop_restitute,
     ]);
     reg_syms!(builder, rt_atoms_hole => [zed_jit_write_hole_slot_owned]);
+    builder.symbol(
+        "zed_jit_array_with_capacity_owned",
+        crate::rt_coll_seq::zed_jit_array_with_capacity_owned as *const u8,
+    );
     reg_syms!(builder, rt_arith => [
         zed_jit_const_bigint, zed_jit_const_rat, zed_jit_prim_unary,
         zed_jit_prim_binary, zed_jit_i64_div_euclid, zed_jit_i64_rem_pos,
@@ -416,6 +423,7 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         tuple_reuse: ids[14],
         tuple_get: ids[15],
         array_new: ids[16],
+        array_with_capacity: ids[ids.len() - 1],
         array_reuse: ids[17],
         array_get: ids[18],
         array_get_unchecked: ids[19],

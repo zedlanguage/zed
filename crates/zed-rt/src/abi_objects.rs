@@ -460,3 +460,26 @@ pub unsafe extern "C" fn zed_rt_record_with(
         Err(ref err) => error_atom(err),
     }
 }
+
+/// Allocates an empty (`len = 0`) array with budget-clamped capacity `max(0, cap)` for
+/// `kind` (`0` = `FlatI64`, `1` = `FlatF64`, `2` = boxed `Array`).
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed.
+#[expect(unsafe_code, reason = "C-ABI preallocated array constructor")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_array_with_capacity(
+    ctx: *mut RtContext,
+    kind: u8,
+    cap: i64,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let req = usize::try_from(cap).unwrap_or(0);
+    match c.heap.alloc_array_with_capacity_inner(kind, req) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}

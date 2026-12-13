@@ -1,0 +1,93 @@
+//! Budget-clamped loop-builder array preallocation (`FlatI64`, `FlatF64`, or boxed `Array`).
+//!
+//! Mirrors: crates/zed-rt/src/flat_vec.rs (Wave O10 preallocation helpers)
+
+import rt.heap.{heap_alloc_raw};
+
+import rt.heap_raw.{RtHeap, heap_word_from_ptr, rc_header_new};
+
+import rt.heap_tags.{
+  RtError,
+  header_size,
+  obj_tag_array,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  rt_err_out_of_memory,
+};
+
+import rt.word.{Word};
+
+/// Preallocation kind code for inline unboxed `i64` arrays (`ObjTag::FlatI64`).
+///
+/// ## Returns
+/// Kind code `0`.
+array_prealloc_flat_i64() -> int = 0;
+
+/// Preallocation kind code for inline unboxed `f64` arrays (`ObjTag::FlatF64`).
+///
+/// ## Returns
+/// Kind code `1`.
+array_prealloc_flat_f64() -> int = 1;
+
+/// Preallocation kind code for boxed `Word` arrays (`ObjTag::Array`).
+///
+/// ## Returns
+/// Kind code `2`.
+array_prealloc_boxed() -> int = 2;
+
+/// Hard upper bound on speculative loop-builder preallocation (`4,194,304` elements).
+///
+/// ## Returns
+/// Maximum speculative capacity (`4194304`).
+max_prealloc_cap() -> int = 4194304;
+
+/// Clamps a speculative preallocation capacity [requested] to [max_prealloc_cap] and at most half the
+/// remaining heap memory budget (when [heap.has_max_live_bytes] is set) so adversarial huge loop trip counts
+/// never fail on loop entry.
+///
+/// ## Params
+/// - [heap]: Live runtime heap state.
+/// - [requested]: Requested element capacity.
+/// - [elem_bytes]: Byte stride per element (`8` for flat scalars, `16` for boxed `Word`).
+///
+/// ## Returns
+/// Safe clamped element capacity (`>= 0`).
+clamped_prealloc_cap(heap: RtHeap, requested: int, elem_bytes: int) -> int {
+  if requested <= 0 || elem_bytes <= 0 { 0 } else {
+    cap0 = if requested > max_prealloc_cap() { max_prealloc_cap() } else { requested };
+    if !heap.has_max_live_bytes { cap0 } else {
+      rem = heap.max_live_bytes - heap.stats.live_bytes;
+      if rem < header_size() { 0 } else {
+        avail = rem - header_size();
+        budget_cap = avail div (2 * elem_bytes);
+        if cap0 > budget_cap { budget_cap } else { cap0 }
+      }
+    }
+  }
+}
+
+/// Allocates an empty (`len == 0`) array of [kind] with budget-clamped backing capacity [requested_cap].
+///
+/// ## Params
+/// - [heap]: Live runtime heap state.
+/// - [kind]: Preallocation kind (`0` = `FlatI64`, `1` = `FlatF64`, `2` = boxed `Array`).
+/// - [requested_cap]: Speculative element capacity from a loop trip count.
+///
+/// ## Returns
+/// Updated heap and heap-pointer [Word] for the preallocated empty array, or [RtError].
+heap_alloc_array_with_capacity(heap: RtHeap, kind: int, requested_cap: int) -> (RtHeap, Word) | RtError {
+  elem_bytes = if kind == array_prealloc_boxed() { 16 } else { 8 };
+  cap = clamped_prealloc_cap(heap, requested_cap, elem_bytes);
+  obj_tag = if kind == array_prealloc_flat_i64() { obj_tag_flat_i64() } else if kind
+    == array_prealloc_flat_f64() { obj_tag_flat_f64() } else { obj_tag_array() };
+  need_bytes = header_size() + cap * elem_bytes;
+  if cap > 0 && heap.has_max_live_bytes && heap.stats.live_bytes + need_bytes > heap.max_live_bytes {
+    rt_err_out_of_memory(need_bytes)
+  } else {
+    hdr = rc_header_new(obj_tag, 0, 0, 0, cap, 0);
+    match heap_alloc_raw(heap, hdr, [], [], []) {
+      #rtErr(e) -> #rtErr(e),
+      (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+    }
+  }
+}

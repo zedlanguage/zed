@@ -114,6 +114,7 @@ export_shim!(zed_jit_tuple_new_owned => rt_shims::zed_jit_tuple_new_owned : (c: 
 export_shim!(zed_jit_tuple_reuse_owned => rt_shims::zed_jit_tuple_reuse_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_tuple_get_owned => rt_shims::zed_jit_tuple_get_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, i: usize) -> Word);
 export_shim!(zed_jit_array_new_owned => rt_shims::zed_jit_array_new_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_array_with_capacity_owned => rt_coll_seq::zed_jit_array_with_capacity_owned : (c: *mut RtContext, a: *const AtomTable, k: i64, cap: i64) -> Word);
 export_shim!(zed_jit_array_reuse_owned => rt_shims::zed_jit_array_reuse_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_array_get_owned => rt_shims::zed_jit_array_get_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, it: u64, ip: u64) -> Word);
 export_shim!(zed_jit_array_get_unchecked_owned => rt_shims::zed_jit_array_get_unchecked_owned : (c: *mut RtContext, at: u64, ap: u64, i: i64) -> Word);

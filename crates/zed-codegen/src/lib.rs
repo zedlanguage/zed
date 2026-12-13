@@ -112,6 +112,7 @@ mod rt_type_test_ops;
 mod rt_unit_tests;
 /// Native Cranelift SIMD, EVL/masked-tail, 3-region stencil, `FastDiv`, and bounds lowering (`R7-02b/simd-vec`).
 pub mod simd;
+mod ssa_bytes_fast;
 mod ssa_coll;
 pub mod ssa_ctrl;
 mod ssa_ctrl_branch;
@@ -122,11 +123,14 @@ mod ssa_flat_else;
 mod ssa_flat_licm;
 mod ssa_flat_vec;
 pub mod ssa_gen;
+mod ssa_loop_prealloc;
 pub mod ssa_lower;
 mod ssa_lower_ext;
 mod ssa_lower_frame;
 mod ssa_lower_fuel;
 pub mod ssa_memo;
+#[cfg(test)]
+mod ssa_o10_tests;
 mod ssa_par_fold;
 pub mod ssa_par_fork;
 mod ssa_persist_store;

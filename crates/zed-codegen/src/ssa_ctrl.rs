@@ -13,6 +13,7 @@ use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::NodeOptInfo;
 use crate::ssa_ctrl_branch::{find_gamma_node, lower_gamma_selector};
+use crate::ssa_loop_prealloc::prealloc_theta_builders;
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
 use crate::ssa_lower_ext::{emit_direct_call_or_fueled, emit_theta_branch_with_fuel};
 pub use crate::ssa_ports::emit_port_call;
@@ -41,8 +42,7 @@ pub(crate) fn bind_region_params<M: Module>(
     }
 }
 
-/// Lowers `NodeKind::Gamma` into an SSA CFG with block-parameter merges, or
-/// directly lowers the single live branch when `proof_opts` folded the selector.
+/// Lowers `NodeKind::Gamma` into an SSA CFG (or direct live branch when folded).
 pub fn emit_gamma<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     branches: IdSpan,
@@ -140,8 +140,7 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
     finish_lazy_merge(&mut fl.builder, merge_blk, &out_reprs)
 }
 
-/// Lowers structured tail-controlled loop `NodeKind::Theta` using SSA loop-header
-/// and exit block parameters (zero stack spilling).
+/// Lowers `NodeKind::Theta` using SSA loop-header and exit block parameters.
 pub fn emit_theta<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -157,7 +156,8 @@ pub fn emit_theta<M: Module>(
     let param_reprs: Vec<ValRepr> = body_params.iter().map(|&p| fl.mctx.opt.repr(p)).collect();
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
 
-    let init_vals = fl.vals(inputs);
+    let mut init_vals = fl.vals(inputs);
+    prealloc_theta_builders(fl, body, inputs, &body_params, &mut init_vals);
     let licm = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
     let header_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, header_blk, &param_reprs);

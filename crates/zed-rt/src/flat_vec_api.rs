@@ -154,4 +154,14 @@ impl RtHeap {
     pub unsafe fn flat_promote(&mut self, old: Word) -> Result<Word, RtError> {
         self.flat_promote_inner(old)
     }
+
+    /// Allocates an empty (`len = 0`) array of `kind` (`0` = `FlatI64`, `1` = `FlatF64`,
+    /// `2` = boxed `Array`) with budget-clamped capacity `requested_cap`.
+    pub fn alloc_array_with_capacity(
+        &mut self,
+        kind: u8,
+        requested_cap: usize,
+    ) -> Result<Word, RtError> {
+        self.alloc_array_with_capacity_inner(kind, requested_cap)
+    }
 }

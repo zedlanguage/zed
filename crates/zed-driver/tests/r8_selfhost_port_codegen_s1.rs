@@ -193,6 +193,8 @@ fn all_67_shard1_rust_files_are_mirrored_and_transitively_reached() -> TestRes {
         "codegen.match_plan.skip",
         "codegen.ssa_prim_domain",
         "codegen.ssa_slp",
+        "codegen.ssa_bytes_fast",
+        "codegen.ssa_loop_prealloc",
         "codegen.tests_s1.probe_abi",
         "codegen.tests_s1.probe_approx_gpu_intr",
         "codegen.tests_s1.probe_c_abi_dwarf",

@@ -22,6 +22,18 @@ use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_raw::{HEADER_SIZE, len_to_u32};
 use crate::word::{CANON_NAN_BITS, Word, tag};
 
+/// Preallocation kind tag for unboxed [`ObjTag::FlatI64`] arrays (`8 B/elem`).
+pub const ARRAY_PREALLOC_FLAT_I64: u8 = 0;
+
+/// Preallocation kind tag for unboxed [`ObjTag::FlatF64`] arrays (`8 B/elem`).
+pub const ARRAY_PREALLOC_FLAT_F64: u8 = 1;
+
+/// Preallocation kind tag for boxed [`ObjTag::Array`] buffers (`16 B/elem`).
+pub const ARRAY_PREALLOC_BOXED: u8 = 2;
+
+/// Hard element-count ceiling for speculative loop-entry capacity preallocation (`4 Mi` elems).
+pub const MAX_PREALLOC_CAP: usize = 1 << 22;
+
 /// Byte offset of element `0` of a flat array (immediately after the 24-byte [`RcHeader`]).
 pub const FLAT_PAYLOAD_OFFSET: usize = HEADER_SIZE;
 
@@ -417,5 +429,50 @@ impl RtHeap {
                 base.add(i).write(bits);
             }
         }
+    }
+
+    /// Clamps a speculative preallocation capacity `requested` to `MAX_PREALLOC_CAP` and at most
+    /// half of the remaining heap memory budget so adversarial huge trip counts never trigger
+    /// false OOM on loop entry.
+    #[must_use]
+    pub(crate) fn clamped_prealloc_cap(&self, elem_bytes: usize, requested: usize) -> usize {
+        if requested == 0 {
+            return 0;
+        }
+        let mut cap = requested.min(MAX_PREALLOC_CAP);
+        if let Some(rem) = self.remaining_budget() {
+            let Some(usable) = rem.checked_sub(HEADER_SIZE) else {
+                return 0;
+            };
+            let denom = elem_bytes.saturating_mul(2).max(1);
+            cap = cap.min(usable / denom);
+        }
+        cap
+    }
+
+    /// Allocates an empty (`len = 0`) array of `kind` (`0` = `FlatI64`, `1` = `FlatF64`,
+    /// `2` = boxed `Array`) with budget-clamped capacity `cap` for loop-builder preallocation.
+    pub(crate) fn alloc_array_with_capacity_inner(
+        &mut self,
+        kind: u8,
+        requested_cap: usize,
+    ) -> Result<Word, RtError> {
+        let (tag, elem_bytes) = match kind {
+            ARRAY_PREALLOC_FLAT_I64 => (ObjTag::FlatI64, std::mem::size_of::<u64>()),
+            ARRAY_PREALLOC_FLAT_F64 => (ObjTag::FlatF64, std::mem::size_of::<u64>()),
+            _ => (ObjTag::Array, std::mem::size_of::<Word>()),
+        };
+        let cap = self.clamped_prealloc_cap(elem_bytes, requested_cap);
+        let cap_u32 = len_to_u32(cap)?;
+        let ptr = self.alloc_raw(RcHeader {
+            refcount: AtomicU64::new(1),
+            tag,
+            aux: 0,
+            flags: 0,
+            len: 0,
+            cap: cap_u32,
+            reserved: 0,
+        })?;
+        Ok(Self::word_from_ptr(ptr))
     }
 }

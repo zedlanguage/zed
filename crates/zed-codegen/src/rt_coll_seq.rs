@@ -352,3 +352,72 @@ pub(crate) unsafe extern "C" fn zed_jit_range_slice_owned(
         or_rt_err(tbl, c.heap.alloc_range(ns, ne, body.step, false))
     }
 }
+
+/// Allocates an empty (`len = 0`) array of `kind` (`0` = `FlatI64`, `1` = `FlatF64`,
+/// `2` = boxed `Array`) with budget-clamped capacity `max(0, cap)`.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI JIT/AOT shim for preallocated array constructor"
+)]
+pub(crate) unsafe extern "C" fn zed_jit_array_with_capacity_owned(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    kind: i64,
+    cap: i64,
+) -> Word {
+    // SAFETY: Caller passes valid `ctx` and `atoms`.
+    unsafe {
+        let (Some(c), tbl) = (ctx_mut(ctx), atoms_ref(atoms)) else {
+            return Word::atom(builtin_atom::TYPE_MISMATCH);
+        };
+        let req = usize::try_from(cap).unwrap_or(0);
+        let k = u8::try_from(kind).unwrap_or(zed_rt::ARRAY_PREALLOC_BOXED);
+        or_rt_err(tbl, c.heap.alloc_array_with_capacity(k, req))
+    }
+}
+
+#[cfg(test)]
+mod o10_prealloc_tests {
+    use super::*;
+    use zed_rt::{ARRAY_PREALLOC_BOXED, ARRAY_PREALLOC_FLAT_F64, ARRAY_PREALLOC_FLAT_I64, ObjTag};
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "exercises C-ABI zed_jit_array_with_capacity_owned shim"
+    )]
+    fn jit_array_with_capacity_owned_handles_null_neg_and_all_kinds() {
+        let atoms = AtomTable::default();
+        let atoms_ptr = &raw const atoms;
+        // SAFETY: Null ctx is guarded inside `zed_jit_array_with_capacity_owned`.
+        let null_w =
+            unsafe { zed_jit_array_with_capacity_owned(std::ptr::null_mut(), atoms_ptr, 1, 8) };
+        assert_eq!(null_w, Word::atom(builtin_atom::TYPE_MISMATCH));
+
+        let mut ctx = RtContext::new(256);
+        let ctx_ptr = &raw mut ctx;
+        // SAFETY: `ctx_ptr` and `atoms_ptr` are valid.
+        unsafe {
+            let neg = zed_jit_array_with_capacity_owned(ctx_ptr, atoms_ptr, 0, -3);
+            assert_eq!(
+                ctx.heap.header(neg).map(|h| (h.tag, h.cap)),
+                Ok((ObjTag::FlatI64, 0))
+            );
+            let _ = ctx.heap.dec_rc(neg);
+
+            for (k, tag) in [
+                (i64::from(ARRAY_PREALLOC_FLAT_I64), ObjTag::FlatI64),
+                (i64::from(ARRAY_PREALLOC_FLAT_F64), ObjTag::FlatF64),
+                (i64::from(ARRAY_PREALLOC_BOXED), ObjTag::Array),
+            ] {
+                let w = zed_jit_array_with_capacity_owned(ctx_ptr, atoms_ptr, k, 6);
+                assert_eq!(
+                    ctx.heap.header(w).map(|h| (h.tag, h.len, h.cap)),
+                    Ok((tag, 0, 6))
+                );
+                let _ = ctx.heap.dec_rc(w);
+            }
+        }
+        assert_eq!(ctx.heap.stats().live_objects, 0);
+    }
+}
