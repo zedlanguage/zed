@@ -51,12 +51,9 @@ main() -> f32 = f32_ops(1.0, 2.0, 3.0, 4.0, 0.5);
 "#;
 
 const I64_BOUNDED_OPS_SRC: &str = r#"
-i64_ops(a0: int, a1: int, b0: int, b1: int) -> int
-  requires a0 >= -100 && a0 <= 100
-  requires a1 >= -100 && a1 <= 100
-  requires b0 >= -100 && b0 <= 100
-  requires b1 >= -100 && b1 <= 100
-{
+type S100 = int[-100..=100];
+
+i64_ops(a0: S100, a1: S100, b0: S100, b1: S100) -> int {
   s0 = a0 + b0;
   s1 = a1 + b1;
   d0 = s0 - a0;

@@ -238,10 +238,14 @@ fn slp_i64_overflow_proofs_and_bitwise_and_cryptosafe_child_regions() -> Res {
     let (eh_body, _) = b.create_region(RegionKind::ElseBody, &[])?;
     let (_, ebv) = b.emit_const(eh_body, ConstVal::Int(Int::from(3)), small.clone(), sp())?;
     b.set_region_results(eh_body, &[ebv])?;
-    let (eh_arm, _) = b.create_region(RegionKind::ElseHandler, &[])?;
+    let atom_p = [ParamSpec {
+        name: None,
+        fact: EdgeFact::typed(ZirType::Atom(None)),
+    }];
+    let (eh_arm, _) = b.create_region(RegionKind::ElseHandler, &atom_p)?;
     let (_, eav) = b.emit_const(eh_arm, ConstVal::Int(Int::from(4)), small.clone(), sp())?;
     b.set_region_results(eh_arm, &[eav])?;
-    let (eh_def, _) = b.create_region(RegionKind::ElseHandler, &[])?;
+    let (eh_def, _) = b.create_region(RegionKind::ElseHandler, &atom_p)?;
     let (_, edv) = b.emit_const(eh_def, ConstVal::Int(Int::from(5)), small.clone(), sp())?;
     b.set_region_results(eh_def, &[edv])?;
     let (_, eh_outs) = b.emit_else_handle(
@@ -376,6 +380,13 @@ fn slp_plans_f32_4lane_sqrt_div_secret_remap_and_no_f64_targets() -> Res {
         sp(),
     )?;
     let (_, out) = b.emit_prim(rid, PrimOp::Add, &[s01, s23], f32_f, sp())?;
+    let (rm_nid, _) = b.emit_prim(
+        rid,
+        PrimOp::Reindex,
+        &[params[0], params[1]],
+        EdgeFact::typed(ZirType::Unknown),
+        sp(),
+    )?;
     b.set_region_results(rid, &[out])?;
 
     let mut m = b.finish();
@@ -412,28 +423,27 @@ fn slp_plans_f32_4lane_sqrt_div_secret_remap_and_no_f64_targets() -> Res {
     assert!(plan_sec.rejected_cryptosafe > 0);
 
     // 4. Non-affine remap skips the remapped node cleanly
-    if let Some(dn) = first_div_nid {
-        m.remaps.push(NodeRemapInfo {
-            node: dn,
-            op: ZirRemapOp::Reindex {
-                move_kind: RemapMoveKind::Repack,
-                has_val_fn: false,
-            },
-            cert: Some(ZirInjectivityCert {
-                catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
-                entry: ZirCatalogEntry::StrictMonotone,
-                invertibility: ZirEdgeInvertibility::Injective,
-                requires_collision_atom: false,
-                digest: Digest::from_bytes([0u8; 32]),
-                detail: ZirWitnessDetail::MonotonePower { exp: 3 },
-                sub_witnesses: Vec::new(),
-            }),
-            lineage: LineageTransform::Preserve,
-            empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
-            may_collide: false,
-        });
-        let plan_rm = plan_strict_ieee_slp(&m, &SlpConfig::for_target(SimdTargetSpec::avx2()))?;
-        assert!(plan_rm.skipped_nodes > 0);
-    }
+    let _ = first_div_nid;
+    m.remaps.push(NodeRemapInfo {
+        node: rm_nid,
+        op: ZirRemapOp::Reindex {
+            move_kind: RemapMoveKind::Repack,
+            has_val_fn: false,
+        },
+        cert: Some(ZirInjectivityCert {
+            catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+            entry: ZirCatalogEntry::StrictMonotone,
+            invertibility: ZirEdgeInvertibility::Injective,
+            requires_collision_atom: false,
+            digest: Digest::from_bytes([0u8; 32]),
+            detail: ZirWitnessDetail::MonotonePower { exp: 3 },
+            sub_witnesses: Vec::new(),
+        }),
+        lineage: LineageTransform::Preserve,
+        empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+        may_collide: false,
+    });
+    let plan_rm = plan_strict_ieee_slp(&m, &SlpConfig::for_target(SimdTargetSpec::avx2()))?;
+    assert!(plan_rm.skipped_nodes > 0);
     Ok(())
 }
