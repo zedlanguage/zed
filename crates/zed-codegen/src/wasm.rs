@@ -65,6 +65,10 @@ pub fn compile_wasm(
     host: WasmHost,
 ) -> Result<Vec<u8>, WasmLowerError> {
     let wat = lower_wat(zir, names, atoms, host)?;
+    assemble_wat(&wat)
+}
+
+fn assemble_wat(wat: &str) -> Result<Vec<u8>, WasmLowerError> {
     let out = pipe_input(
         Command::new("wat2wasm")
             .args(["-", "--output=-"])
@@ -157,4 +161,15 @@ fn pipe_input(cmd: &mut Command, input: &[u8]) -> io::Result<Output> {
         written?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assemble_wat_rejects_malformed_wat_with_assembly_error() {
+        let err = assemble_wat("(module (func (i32.const nope)))").expect_err("invalid wat");
+        assert!(matches!(err, WasmLowerError::Assembly(ref msg) if !msg.is_empty()));
+    }
 }
