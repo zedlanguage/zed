@@ -87,7 +87,7 @@ use ReleaseTargetTriple as T;
 const TRIPLE_SPECS: [ReleaseTargetSpec; 7] = spec_table! {
     X86_64Linux => "x86_64-linux", "x86_64", "linux", "elf64", "sysv-amd64", 4_096, false;
     Aarch64Linux => "aarch64-linux", "aarch64", "linux", "elf64", "aapcs64-linux", 65_536, false;
-    X86_64Macos => "x86_64-macos", "x86_64", "macos", "macho64", "sysv-amd64", 16_384, false;
+    X86_64Macos => "x86_64-macos", "x86_64", "macos", "macho64", "sysv-amd64", 4_096, false;
     Aarch64Macos => "aarch64-macos", "aarch64", "macos", "macho64", "apple-arm64", 16_384, false;
     X86_64Windows => "x86_64-windows", "x86_64", "windows", "pe32plus", "win64", 4_096, false;
     Aarch64Windows => "aarch64-windows", "aarch64", "windows", "pe32plus", "win-arm64", 4_096, false;
@@ -338,6 +338,8 @@ impl BuildEnv {
             ("ZED_TARGET_HAS_THREADS", t.has_threads.to_string()),
             ("ZED_TARGET_PTR_BITS", t.ptr_bits.to_string()),
             ("ZED_TARGET_PAGE_BYTES", t.page_size_bytes.to_string()),
+            ("ZED_TARGET_SINGLE_CORE", t.single_core.to_string()),
+            ("ZED_TARGET_FREESTANDING", t.freestanding.to_string()),
         ];
         let mut suffix = String::new();
         for (name, rhs) in defs {

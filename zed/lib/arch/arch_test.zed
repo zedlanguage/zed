@@ -177,14 +177,25 @@ test_arch_utf8_utf16le_codec_and_negative_controls() -> bool {
 test_arch_pe_runtime_pruning_and_fail_closed_pmu() -> bool {
   caps = ["fs", "clock", "random"];
   full_lin = pe_specialize_runtime(#linuxX86_64, arch_default_profile(#linuxX86_64), caps);
+  full_mac_x64 = pe_specialize_runtime(#macosX86_64, arch_default_profile(#macosX86_64), caps);
   full_mac = pe_specialize_runtime(#macosAarch64, arch_default_profile(#macosAarch64), caps);
+  full_win_x64 = pe_specialize_runtime(#windowsX86_64, arch_default_profile(#windowsX86_64), caps);
   sc_lin = pe_specialize_runtime(#linuxX86_64, arch_single_core_profile(), caps);
+  sc_mac = pe_specialize_runtime(#macosAarch64, arch_single_core_profile(), caps);
+  sc_win = pe_specialize_runtime(#windowsAarch64, arch_single_core_profile(), caps);
   kern_a64 = pe_specialize_runtime(#linuxAarch64, arch_kernel_profile(), caps);
   wasi_p = pe_specialize_runtime(#wasm32Wasip1, arch_default_profile(#wasm32Wasip1), caps);
   pe_ok = full_lin.thread_symbol_count == 2
     && full_lin.scheduler_symbol_count == 1
+    && full_mac_x64.jit_symbol_count == 1
     && full_mac.jit_symbol_count == 2
+    && full_win_x64.thread_symbol_count == 2
+    && full_win_x64.scheduler_symbol_count == 1
     && sc_lin.thread_symbol_count == 0
+    && sc_mac.thread_symbol_count == 0
+    && sc_mac.scheduler_symbol_count == 0
+    && sc_win.thread_symbol_count == 0
+    && sc_win.scheduler_symbol_count == 0
     && sc_lin.scheduler_symbol_count == 0
     && sc_lin.pmu_symbol_count == 0
     && kern_a64.thread_symbol_count == 0

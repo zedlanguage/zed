@@ -123,19 +123,23 @@ macos_intrinsics(isa: IsaKind, profile: RuntimeProfile) -> [ForeignIntrinsicDesc
   abi = if isa == #aarch64 then #aapcs64Darwin else #sysvX64;
   base = [
     mac_desc("vm_alloc", abi, "mmap", "mem", false),
+    mac_desc("vm_protect", abi, "mprotect", "mem", false),
+    mac_desc("vm_free", abi, "munmap", "mem", false),
     mac_desc("fs_open_confined", abi, "openat", "fs", false),
     mac_desc("fs_getpath", abi, "fcntl", "fs", false),
     mac_desc("proc_spawn", abi, "posix_spawn", "proc", false),
     mac_desc("proc_wait", abi, "waitpid", "proc", false),
+    mac_desc("net_poll_create", abi, "kqueue", "net", true),
     mac_desc("net_poll", abi, "kevent", "net", true),
     mac_desc("clock_monotonic", abi, "clock_gettime", "clock", false),
     mac_desc("entropy_random", abi, "arc4random_buf", "random", false),
   ];
-  with_jit: [ForeignIntrinsicDesc] = if profile.jit_wx_mode != #jitDisabled && !profile.kernel_mode {
-    base
-      .push(mac_desc("jit_wx_toggle", abi, "pthread_jit_write_protect_np", "jit", false))
-      .push(mac_desc("jit_icache_flush", abi, "sys_icache_invalidate", "jit", false))
+  with_wx: [ForeignIntrinsicDesc] = if profile.jit_wx_mode == #jitMapJit && !profile.kernel_mode {
+    base.push(mac_desc("jit_wx_toggle", abi, "pthread_jit_write_protect_np", "jit", false))
   } else { base };
+  with_jit: [ForeignIntrinsicDesc] = if profile.jit_wx_mode != #jitDisabled && !profile.kernel_mode {
+    with_wx.push(mac_desc("jit_icache_flush", abi, "sys_icache_invalidate", "jit", false))
+  } else { with_wx };
   with_threads: [ForeignIntrinsicDesc] = if profile.threads_allowed
     && !profile.single_core
     && !profile.kernel_mode {

@@ -146,6 +146,7 @@ linux_intrinsics(isa: IsaKind, profile: RuntimeProfile) -> [ForeignIntrinsicDesc
     lin_desc("fs_open_confined", abi, "openat2", linux_syscall_nr(isa, "openat2"), "fs", false),
     lin_desc("proc_spawn", abi, "posix_spawn", -1, "proc", false),
     lin_desc("proc_wait", abi, "waitpid", -1, "proc", false),
+    lin_desc("net_poll_create", abi, "epoll_create1", linux_syscall_nr(isa, "epoll_create1"), "net", true),
     lin_desc("net_poll", abi, "epoll_wait", linux_syscall_nr(isa, "epoll_wait"), "net", true),
     lin_desc("clock_monotonic", abi, "clock_gettime", linux_syscall_nr(isa, "clock_gettime"), "clock", false),
     lin_desc("entropy_random", abi, "getrandom", linux_syscall_nr(isa, "getrandom"), "random", false),
