@@ -26,12 +26,13 @@ pub use strategy_driver::{
 };
 
 pub use guard::unsupported_table;
-use guard::{optimize_and_check, run_ad_opt_pass};
+use guard::{
+    optimize_and_check, run_ad_opt_pass, run_contify_scc_pass, run_reactive_and_stream_passes,
+};
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
 use zed_opt::{
-    ContifySccConfig, Determinism, OptError, PipelineOptConfig, PipelineOptResult,
-    apply_fold_plans, contify_scc_module, optimize_module,
+    Determinism, OptError, PipelineOptConfig, PipelineOptResult, apply_fold_plans, optimize_module,
 };
 use zed_stage::{StageLimits, StagedUnit};
 use zed_zir::{ModuleRcPlan, ZirModule, validate_module};
@@ -451,21 +452,7 @@ fn run_egraph_and_fusion_passes(
     report: &mut MiddleEndReport,
 ) -> Result<Vec<EGraphCertEntry>, DriverError> {
     let mut needs_rc = false;
-    if allow_rec_transform && opt.cryptosafe_funcs.is_empty() {
-        let cs_cfg = ContifySccConfig::release();
-        let cs = contify_scc_module(opt, interner, &cs_cfg)
-            .map_err(|e| DriverError::Runtime(format!("contify_scc failed: {e}")))?;
-        if cs.stats.sccs_contified > 0 {
-            let audit = zed_verify::verify_contify_scc_cert(opt, &cs.module, &cs.cert, interner)
-                .map_err(|e| DriverError::Runtime(format!("contify_scc verify failed: {e}")))?;
-            crate::oracle_opt::ensure_proved_grade(audit.grade)?;
-            report.contify_sccs_fused = audit.groups_verified;
-            report.contify_scc_funcs_fused = audit.funcs_fused;
-            *opt = cs.module;
-            *rc = validate_and_plan_rc(opt)?;
-            needs_rc = false;
-        }
-    }
+    run_contify_scc_pass(opt, rc, interner, allow_rec_transform, report)?;
     let fp = apply_fold_plans(opt, Determinism::BitIdentical)?;
     report.fold_plans = fp.total_plans;
     needs_rc |= fp.changed;
@@ -487,23 +474,7 @@ fn run_egraph_and_fusion_passes(
     rf.replaced.into_iter().for_each(|(rf_mod, rf_rc)| {
         (*opt, *rc) = (rf_mod, rf_rc);
     });
-    let reactive_out = reactive_pass::run_reactive_middle_end_pass(
-        opt,
-        interner,
-        None,
-        zed_stage::reactive::ReactivityProfile::balanced(),
-        zed_rt::retained_port::PortRetentionProfile::balanced(),
-        &[],
-    )?;
-    report.reactive = reactive_out.stats;
-    if let Some((hoisted_mod, hoisted_rc)) = reactive_out.rewritten {
-        (*opt, *rc) = (hoisted_mod, hoisted_rc);
-    }
-    let sf = stream_fuse_pass::run_stream_fuse_pass(opt)?;
-    report.stream_plans_fused = sf.plans_optimized;
-    report.stream_fuse_certs_verified = sf.certs_verified;
-    report.stream_stages_eliminated = sf.stages_eliminated;
-    needs_rc |= vector_par_pass::run_vector_par_passes(opt, interner, report)?;
+    needs_rc |= run_reactive_and_stream_passes(opt, rc, interner, report)?;
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
     report.gamma_facts_refined = gr.facts_refined;
     report.theta_licm_hoisted = tl.nodes_hoisted;

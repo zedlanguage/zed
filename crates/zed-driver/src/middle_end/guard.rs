@@ -91,6 +91,56 @@ pub(super) fn run_ad_opt_pass(
     Ok(Some(ad_out.module))
 }
 
+pub(super) fn run_reactive_and_stream_passes(
+    opt: &mut ZirModule,
+    rc: &mut zed_zir::ModuleRcPlan,
+    interner: &Interner,
+    report: &mut MiddleEndReport,
+) -> Result<bool, DriverError> {
+    let reactive_out = super::reactive_pass::run_reactive_middle_end_pass(
+        opt,
+        interner,
+        None,
+        zed_stage::reactive::ReactivityProfile::balanced(),
+        zed_rt::retained_port::PortRetentionProfile::balanced(),
+        &[],
+    )?;
+    report.reactive = reactive_out.stats;
+    if let Some((hoisted_mod, hoisted_rc)) = reactive_out.rewritten {
+        (*opt, *rc) = (hoisted_mod, hoisted_rc);
+    }
+    let sf = super::stream_fuse_pass::run_stream_fuse_pass(opt)?;
+    report.stream_plans_fused = sf.plans_optimized;
+    report.stream_fuse_certs_verified = sf.certs_verified;
+    report.stream_stages_eliminated = sf.stages_eliminated;
+    super::vector_par_pass::run_vector_par_passes(opt, interner, report)
+}
+
+pub(super) fn run_contify_scc_pass(
+    opt: &mut ZirModule,
+    rc: &mut zed_zir::ModuleRcPlan,
+    interner: &Interner,
+    allow_rec_transform: bool,
+    report: &mut MiddleEndReport,
+) -> Result<(), DriverError> {
+    if !allow_rec_transform || !opt.cryptosafe_funcs.is_empty() {
+        return Ok(());
+    }
+    let cs_cfg = zed_opt::ContifySccConfig::release();
+    let cs = zed_opt::contify_scc_module(opt, interner, &cs_cfg)
+        .map_err(|e| DriverError::Runtime(format!("contify_scc failed: {e}")))?;
+    if cs.stats.sccs_contified > 0 {
+        let audit = zed_verify::verify_contify_scc_cert(opt, &cs.module, &cs.cert, interner)
+            .map_err(|e| DriverError::Runtime(format!("contify_scc verify failed: {e}")))?;
+        crate::oracle_opt::ensure_proved_grade(audit.grade)?;
+        report.contify_sccs_fused = audit.groups_verified;
+        report.contify_scc_funcs_fused = audit.funcs_fused;
+        *opt = cs.module;
+        *rc = super::validate_and_plan_rc(opt)?;
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for MiddleEndReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
