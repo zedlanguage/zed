@@ -427,6 +427,9 @@ fn run_unsupported_table_path(
         vector_par_pass::run_tier_vector_plan_only(plan_mod, interner, &mut report)?;
     }
     let optimized = if let Some(mut early) = early_opt {
+        if !early.ddg_ranks.is_empty() {
+            crate::ddg_emit::emit_module_ddg_ranks(&mut early, interner)?;
+        }
         let rc = validate_and_plan_rc(&mut early)?;
         report.nodes_after = early.nodes.len();
         report.applied = true;
@@ -457,6 +460,9 @@ fn run_egraph_and_fusion_passes(
     let fp = apply_fold_plans(opt, Determinism::BitIdentical)?;
     report.fold_plans = fp.total_plans;
     needs_rc |= fp.changed;
+    if needs_rc && !opt.ddg_ranks.is_empty() {
+        crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
+    }
     let eg_cfg = EGraphPassConfig {
         run_newton_cost_check: schedule.run_newton_fix,
         ..EGraphPassConfig::default()
@@ -481,6 +487,9 @@ fn run_egraph_and_fusion_passes(
     report.theta_licm_hoisted = tl.nodes_hoisted;
     needs_rc |= (gr.facts_refined > 0) | (tl.nodes_hoisted > 0);
     if needs_rc {
+        if !opt.ddg_ranks.is_empty() {
+            crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
+        }
         *rc = validate_and_plan_rc(opt)?;
     }
     Ok(eg.certs)
