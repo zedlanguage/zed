@@ -265,6 +265,29 @@ fn decode_rar5(data: &[u8], limits: &ArchiveLimits) -> Result<Vec<ArchiveEntry>,
     Ok(entries)
 }
 
+fn rar4_file_sizes(
+    hdr: &[u8],
+    pos: usize,
+    hflags: u16,
+) -> Result<(usize, u64, usize), ArchiveError> {
+    let large = (hflags & 0x0100) != 0;
+    let name_off = if large { 40 } else { 32 };
+    if hdr.len() < name_off {
+        return Err(rar_corrupt(pos, "RAR4 file header too small"));
+    }
+    let mut pack = u64::from(u32_le(hdr, 7));
+    let mut unp = u64::from(u32_le(hdr, 11));
+    if large {
+        pack |= u64::from(u32_le(hdr, 32)) << 32;
+        unp |= u64::from(u32_le(hdr, 36)) << 32;
+    }
+    let pack_usize = usize::try_from(pack).map_err(|_| ArchiveError::Truncated {
+        layer: LAYER,
+        at: (pos + hdr.len()) as u64,
+    })?;
+    Ok((pack_usize, unp, name_off))
+}
+
 fn parse_rar4_file(
     data: &[u8],
     pos: usize,
@@ -276,24 +299,16 @@ fn parse_rar4_file(
     if (hflags & 0x0004) != 0 {
         return Err(ArchiveError::EncryptedArchive { layer: LAYER });
     }
-    if hsize < 32 {
-        return Err(rar_corrupt(pos, "RAR4 file header < 32 bytes"));
-    }
     let hdr = &data[pos..pos + hsize];
-    let pack_size = u32_le(hdr, 7) as usize;
-    let unp_size = u64::from(u32_le(hdr, 11));
+    let (pack_size, unp_size, name_off) = rar4_file_sizes(hdr, pos, hflags)?;
     let file_crc = u32_le(hdr, 16);
     let method = hdr[25];
     let name_len = usize::from(u16_le(hdr, 26));
     let name_slice = hdr
-        .get(32..32 + name_len)
-        .ok_or(ArchiveError::CorruptData {
-            layer: LAYER,
-            at: (pos + 32) as u64,
-            why: "RAR4 filename exceeds header size",
-        })?;
+        .get(name_off..name_off.saturating_add(name_len))
+        .ok_or_else(|| rar_corrupt(pos + name_off, "RAR4 filename exceeds header size"))?;
     let raw_name = std::str::from_utf8(name_slice)
-        .map_err(|_| rar_corrupt(pos + 32, "non-UTF-8 RAR4 path"))?;
+        .map_err(|_| rar_corrupt(pos + name_off, "non-UTF-8 RAR4 path"))?;
     let norm = normalize_archive_path(raw_name)?;
     let data_start = pos + hsize;
     let payload = data
@@ -315,7 +330,11 @@ fn parse_rar4_file(
         if pack_size as u64 != unp_size {
             return Err(rar_corrupt(data_start, "RAR4 stored size mismatch"));
         }
-        limits.check_output(LAYER, data.len() as u64, *total_uncomp + unp_size)?;
+        limits.check_output(
+            LAYER,
+            data.len() as u64,
+            total_uncomp.saturating_add(unp_size),
+        )?;
         let actual = crc32_ieee(payload);
         if actual != file_crc {
             return Err(ArchiveError::CorruptChecksum {

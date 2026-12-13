@@ -327,15 +327,16 @@ pub(crate) fn rar5_decompress_lzss(
             });
         }
         let pad_bits = 7 - usize::from(flags & 7);
-        let block_bit_end = br
-            .bit_pos
-            .saturating_add(bsize.saturating_mul(8))
-            .checked_sub(pad_bits)
-            .ok_or(ArchiveError::CorruptData {
-                layer: LAYER,
-                at: (br.bit_pos >> 3) as u64,
-                why: "RAR5 empty block underflow",
-            })?;
+        let block_bits =
+            bsize
+                .saturating_mul(8)
+                .checked_sub(pad_bits)
+                .ok_or(ArchiveError::CorruptData {
+                    layer: LAYER,
+                    at: (br.bit_pos >> 3) as u64,
+                    why: "RAR5 empty block underflow",
+                })?;
+        let block_bit_end = br.bit_pos.saturating_add(block_bits);
         last_block = (flags & 0x40) != 0;
         if (flags & 0x80) != 0 {
             tables = Some(read_rar5_tables(&mut br)?);

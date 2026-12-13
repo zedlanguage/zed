@@ -200,7 +200,7 @@ impl RtPortHost for StdPortHost {
     }
 
     fn file_list(&mut self, path: &str) -> Result<Vec<String>, PortError> {
-        std_file_list(&self.caps, path)
+        std_file_list(&self.caps, &self.canon_read_grants, path)
     }
 
     fn clock_now(&mut self) -> Result<ClockReading, PortError> {

@@ -254,14 +254,21 @@ pub(crate) fn is_cryptosafe_switch_scope(zir: &ZirModule, root_rid: RegionId) ->
         .get(root_rid)
         .is_some_and(|r| r.kind == RegionKind::Function)
     {
+        if zir
+            .funcs
+            .iter_enumerated()
+            .any(|(fid, fdef)| fdef.body == root_rid && zir.is_cryptosafe_func(fid))
+        {
+            return true;
+        }
         return scan_region_tree_for_root_and_crypto(zir, root_rid, root_rid, &crypto_nodes).1;
     }
     zir.funcs
-        .values()
-        .find_map(|fdef| {
+        .iter_enumerated()
+        .find_map(|(fid, fdef)| {
             let (found, has_crypto) =
                 scan_region_tree_for_root_and_crypto(zir, fdef.body, root_rid, &crypto_nodes);
-            found.then_some(has_crypto)
+            found.then_some(has_crypto || zir.is_cryptosafe_func(fid))
         })
         .unwrap_or(false)
 }

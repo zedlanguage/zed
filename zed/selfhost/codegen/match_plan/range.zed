@@ -23,6 +23,7 @@ import zir.ir.{
   ZirModule,
   zir_const_val,
   zir_edge_fact,
+  zir_is_cryptosafe_func,
   zir_node_inputs,
   zir_node_outputs,
   zir_region_pool_slice,
@@ -408,8 +409,18 @@ is_cryptosafe_switch_scope(zir: ZirModule, root_rid: RegionId) -> bool {
     def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
     is_fn = (zir.regions[root_rid] else #outOfBounds -> def_reg).kind == #function;
     if is_fn {
-      (_, hc) = scan_region_for_crypto(zir, root_rid, root_rid, c_nodes);
-      hc
+      fn_cs = loop fi {
+        initial .hit = false;
+        while fi < zir.funcs.len && !hit;
+        body = match zir.funcs[fi] { #outOfBounds -> -1, f -> f.body };
+        if body == root_rid && zir_is_cryptosafe_func(zir, fi) {
+          hit' = true;
+        };
+      }.hit;
+      if fn_cs { true } else {
+        (_, hc) = scan_region_for_crypto(zir, root_rid, root_rid, c_nodes);
+        hc
+      }
     } else {
       loop fi {
         initial .done = false;
@@ -419,7 +430,7 @@ is_cryptosafe_switch_scope(zir: ZirModule, root_rid: RegionId) -> bool {
         (fnd, hc) = scan_region_for_crypto(zir, body, root_rid, c_nodes);
         if fnd {
           done' = true;
-          res' = hc;
+          res' = hc || zir_is_cryptosafe_func(zir, fi);
         };
       }.res
     }

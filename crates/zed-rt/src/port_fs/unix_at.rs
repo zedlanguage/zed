@@ -238,7 +238,7 @@ pub(super) fn open_file_at_cstr(
     let flags = if write {
         O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
     } else {
-        O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+        O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
     };
     let res = retry_on_eintr(|| {
         #[expect(
@@ -253,16 +253,19 @@ pub(super) fn open_file_at_cstr(
             #[expect(unsafe_code, reason = "taking ownership of freshly opened file fd")]
             // SAFETY: `fd >= 0` was returned by `openat` with exclusive ownership.
             let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-            if write {
-                let kind = statx_kind(owned.as_raw_fd(), c"", AT_EMPTY_PATH, op, display)?;
-                if kind != FileKind::File {
-                    return Err(FsError::Io {
-                        op,
-                        path: display.to_owned(),
-                        reason: IoReason::NotAFile,
-                        text: "write target is not a regular file".to_owned(),
-                    });
-                }
+            let kind = statx_kind(owned.as_raw_fd(), c"", AT_EMPTY_PATH, op, display)?;
+            if kind != FileKind::File {
+                let text = if write {
+                    "write target is not a regular file"
+                } else {
+                    "read target is not a regular file"
+                };
+                return Err(FsError::Io {
+                    op,
+                    path: display.to_owned(),
+                    reason: IoReason::NotAFile,
+                    text: text.to_owned(),
+                });
             }
             Ok(owned)
         }

@@ -121,13 +121,16 @@ impl Function<'_> {
                 }
                 self.ins("call $bool");
             }
-            P::CastToF64 | P::CastToF32 | P::CastFloatFormat => {
+            P::CastToF64 | P::CastToF32 => {
                 self.get(a[0]);
                 self.ins(if p == P::CastToF64 {
                     "call $as64 call $f64"
                 } else {
                     "call $as32 call $f32"
                 });
+            }
+            P::CastFloatFormat => {
+                return Err(Error::Unsupported(id, NodeKind::Prim(p)));
             }
             P::CastToInt => {
                 self.get(a[0]);

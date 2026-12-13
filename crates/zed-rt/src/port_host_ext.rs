@@ -187,7 +187,25 @@ pub(crate) fn std_file_exists(
     }
 }
 
-pub(crate) fn std_file_list(caps: &PortCaps, path: &str) -> Result<Vec<String>, PortError> {
+pub(crate) fn std_file_list(
+    caps: &PortCaps,
+    canon_read_grants: &[std::path::PathBuf],
+    path: &str,
+) -> Result<Vec<String>, PortError> {
+    let norm = caps.check_read_path(path)?;
+    let canon = std::fs::canonicalize(&norm).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PortError::NotFound { path: norm.clone() }
+        } else {
+            io_err("fs.list", &err.to_string())
+        }
+    })?;
+    if !crate::port_cap::grants_contain_canonical(canon_read_grants, &canon) {
+        return Err(PortError::PermissionDenied {
+            capability: "fs.read",
+            target: norm,
+        });
+    }
     let entries = SandboxedFs::new(caps.clone())
         .list_dir(path)
         .map_err(map_fs_err)?;

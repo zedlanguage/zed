@@ -223,6 +223,9 @@ fn apply_zip64_extra(
     comp: &mut u64,
     lfh_off: &mut u64,
 ) -> Result<(), VfsError> {
+    let mut need_u = *uncomp == 0xFFFF_FFFF;
+    let mut need_c = *comp == 0xFFFF_FFFF;
+    let mut need_o = *lfh_off == 0xFFFF_FFFF;
     let mut pos = 0usize;
     while pos + 4 <= extra.len() {
         let tag = read_u16(extra, pos);
@@ -234,22 +237,25 @@ fn apply_zip64_extra(
         if tag == 0x0001 {
             let mut cur = data_start;
             let end = data_start + len;
-            if *uncomp == 0xFFFF_FFFF && cur + 8 <= end {
+            if need_u && cur + 8 <= end {
                 *uncomp = read_u64(extra, cur);
                 cur += 8;
+                need_u = false;
             }
-            if *comp == 0xFFFF_FFFF && cur + 8 <= end {
+            if need_c && cur + 8 <= end {
                 *comp = read_u64(extra, cur);
                 cur += 8;
+                need_c = false;
             }
-            if *lfh_off == 0xFFFF_FFFF && cur + 8 <= end {
+            if need_o && cur + 8 <= end {
                 *lfh_off = read_u64(extra, cur);
+                need_o = false;
             }
             break;
         }
         pos = data_start + len;
     }
-    if *uncomp == 0xFFFF_FFFF || *comp == 0xFFFF_FFFF || *lfh_off == 0xFFFF_FFFF {
+    if need_u || need_c || need_o {
         return Err(zip_err(
             "unresolved ZIP64 0xFFFFFFFF sentinel in extra field",
         ));
@@ -295,4 +301,32 @@ pub(crate) fn reject_overlapping_spans(
         return Err(zip_err("local entry data overlaps central directory"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_zip64_extra;
+
+    #[test]
+    fn zip64_extra_allows_exact_u32_max_resolved_value() {
+        // ZIP64 extra field (tag 0x0001, len 24) resolving all three fields to 0xFFFF_FFFF.
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&24u16.to_le_bytes());
+        extra.extend_from_slice(&0xFFFF_FFFFu64.to_le_bytes());
+        extra.extend_from_slice(&0xFFFF_FFFFu64.to_le_bytes());
+        extra.extend_from_slice(&0xFFFF_FFFFu64.to_le_bytes());
+
+        let mut uncomp = 0xFFFF_FFFFu64;
+        let mut comp = 0xFFFF_FFFFu64;
+        let mut lfh_off = 0xFFFF_FFFFu64;
+        let res = apply_zip64_extra(&extra, &mut uncomp, &mut comp, &mut lfh_off);
+        assert!(
+            res.is_ok(),
+            "valid ZIP64 extra with 0xFFFF_FFFF failed: {res:?}"
+        );
+        assert_eq!(uncomp, 0xFFFF_FFFF);
+        assert_eq!(comp, 0xFFFF_FFFF);
+        assert_eq!(lfh_off, 0xFFFF_FFFF);
+    }
 }
