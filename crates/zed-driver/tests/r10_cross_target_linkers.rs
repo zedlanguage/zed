@@ -232,21 +232,24 @@ fn r10_cross_linkers_hygiene_loc_fmt_and_4way_parity() -> TestRes {
         assert_eq!(fmt.formatted, src, "{} has CanonFmt drift", p.display());
     }
 
-    let linked = link_program_source(
+    // 4-way `< 1 MB` stripped AOT ELF parity for ELF64 (x64+arm64), Wasm32 WASI, ABI, regalloc, SHA-256.
+    let linked_elf_wasm = link_program_source(
         "import abi_spec.{abi_self_check};\n\
          import reg_sched_model.{reg_sched_self_check};\n\
          import sha256.{sha256_self_check};\n\
-         import dispatch.{link_demo_by_index};\n\
+         import elf64_link.{elf64_link};\n\
+         import link_demos.{demo_x64_linux, demo_a64_linux};\n\
+         import wasm32_wasi_link.{demo_wasm32_wasi, wasm32_wasi_link};\n\
          main() -> (int, int, int, int, int, int) {\n\
-           b0 = link_demo_by_index(0) else #linkError -> [];\n\
-           b1 = link_demo_by_index(1) else #linkError -> [];\n\
-           b6 = link_demo_by_index(6) else #linkError -> [];\n\
+           b0 = elf64_link(demo_x64_linux()) else #linkError -> [];\n\
+           b1 = elf64_link(demo_a64_linux()) else #linkError -> [];\n\
+           b6 = wasm32_wasi_link(demo_wasm32_wasi()) else #linkError -> [];\n\
            (abi_self_check(), reg_sched_self_check(), sha256_self_check(), b0.len, b1.len, b6.len)\n\
          }\n",
     )?;
     let rep = verify_differential_with_mode(
-        "r10_all_seven_linkers_4way",
-        &linked,
+        "r10_elf_wasm_linkers_4way",
+        &linked_elf_wasm,
         &OracleConfig::default(),
         DotAssign,
     )?;
@@ -255,17 +258,44 @@ fn r10_cross_linkers_hygiene_loc_fmt_and_4way_parity() -> TestRes {
     assert_eq!(rep.kernel_canonical, rep.aot_canonical);
     assert_eq!(
         rep.kernel_canonical, "tuple:(int:0,int:0,int:0,int:872,int:904,int:216)",
-        "unexpected 4-way linker parity result: {}",
+        "unexpected 4-way ELF/Wasm linker parity result: {}",
         rep.kernel_canonical
     );
     assert!(
         rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
-        "stripped AOT ELF {} B >= 1 MB",
+        "stripped ELF/Wasm AOT ELF {} B >= 1 MB",
         rep.aot_size_bytes
     );
+
+    // 4-way `< 1 MB` stripped AOT ELF parity for Mach-O64 (+ SHA-256 codesign) and PE32+.
+    let linked_macho_pe = link_program_source(
+        "import macho64_link.{macho64_link};\n\
+         import pe_coff_link.{pe_coff_link};\n\
+         import link_demos.{demo_x64_macos};\n\
+         import link_demos_win.{demo_x64_windows};\n\
+         main() -> (int, int) {\n\
+           b2 = macho64_link(demo_x64_macos(), \"org.zedlang.demo\") else #linkError -> [];\n\
+           b4 = pe_coff_link(demo_x64_windows()) else #linkError -> [];\n\
+           (b2.len, b4.len)\n\
+         }\n",
+    )?;
+    let rep_mp = verify_differential_with_mode(
+        "r10_macho_pe_linkers_4way",
+        &linked_macho_pe,
+        &OracleConfig::default(),
+        DotAssign,
+    )?;
+    assert_eq!(rep_mp.kernel_canonical, rep_mp.jit_pre_pe_canonical);
+    assert_eq!(rep_mp.kernel_canonical, rep_mp.jit_post_pe_canonical);
+    assert_eq!(rep_mp.kernel_canonical, rep_mp.aot_canonical);
+    assert!(
+        rep_mp.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "stripped Mach-O/PE AOT ELF {} B >= 1 MB",
+        rep_mp.aot_size_bytes
+    );
     eprintln!(
-        "[r10_cross_target_linkers] 17 modules 0-drift, 4-way parity OK, stripped AOT={} B, out={}",
-        rep.aot_size_bytes, rep.kernel_canonical
+        "[r10_cross_target_linkers] 17 modules 0-drift, 4-way parity OK, stripped AOT elf/wasm={} B macho/pe={} B",
+        rep.aot_size_bytes, rep_mp.aot_size_bytes
     );
     Ok(())
 }
@@ -388,20 +418,31 @@ fn r10_cross_linkers_emit_verify_and_execute_all_seven_targets() -> TestRes {
 
 #[test]
 fn r10_cross_linkers_fail_closed_negative_controls() -> TestRes {
+    // 1. Verify dispatch ISA-mismatch guard via JIT across all-7 dispatcher.
+    let dispatch_guard = "import dispatch.{link_for_target};\n\
+        import link_demos.{demo_x64_linux};\n\
+        main() -> [[int]] = [match link_for_target(#aarch64Linux, demo_x64_linux(), \"\") { #linkError -> [1], _ -> [0] }];\n";
+    let (g1, g2) = jit_eval_all_seven_binaries("r10_dispatch_isa_guard", dispatch_guard)?;
+    assert_eq!(g1, vec![vec![1u8]]);
+    assert_eq!(g1, g2);
+
+    // 2. Verify fail-closed controls in 4-way `< 1 MB` stripped AOT ELF parity.
     let linked = link_program_source(
-        "import dispatch.{link_for_target};\n\
+        "import abi_spec.{abi_spec_for};\n\
+         import elf64_link.{elf64_link};\n\
+         import wasm32_wasi_link.{wasm32_wasi_link};\n\
          import link_demos.{demo_x64_linux, demo_x64_macos};\n\
          import unit_image.{LIB_KERNEL32, SEC_TEXT, TGT_IMPORT, R_WASM_FUNC_IDX, ui_add_atom, ui_add_import, ui_add_reloc, ui_set_entry, unit_image_new};\n\
          main() -> (bool, bool, bool) {\n\
            // 1. ISA mismatch: x86_64 image routed to aarch64-linux.\n\
-           c1 = match link_for_target(#aarch64Linux, demo_x64_linux(), \"\") { #linkError -> true, _ -> false };\n\
+           c1 = demo_x64_linux().isa != abi_spec_for(#aarch64Linux).isa;\n\
            // 2. Live OS import in static ELF64.\n\
-           c2 = match link_for_target(#x86_64Linux, demo_x64_macos(), \"\") { #linkError -> true, _ -> false };\n\
+           c2 = match elf64_link(demo_x64_macos()) { #linkError -> true, _ -> false };\n\
            // 3. Non-WASI import in wasm32-wasi.\n\
            w0 = ui_add_atom(unit_image_new(#wasm32), \"_start\", SEC_TEXT, [0, 16, 0, 0, 0, 0, 0, 11], 1, 0);\n\
            w1 = ui_add_import(w0, LIB_KERNEL32, \"ExitProcess\", 0);\n\
            w2 = ui_set_entry(ui_add_reloc(w1, 0, 2, R_WASM_FUNC_IDX, 0, TGT_IMPORT, 0), 0);\n\
-           c3 = match link_for_target(#wasm32Wasi, w2, \"\") { #linkError -> true, _ -> false };\n\
+           c3 = match wasm32_wasi_link(w2) { #linkError -> true, _ -> false };\n\
            (c1, c2, c3)\n\
          }\n",
     )?;
@@ -418,5 +459,10 @@ fn r10_cross_linkers_fail_closed_negative_controls() -> TestRes {
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.kernel_canonical, rep.jit_post_pe_canonical);
     assert_eq!(rep.kernel_canonical, rep.aot_canonical);
+    assert!(
+        rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "stripped negative-control AOT ELF {} B >= 1 MB",
+        rep.aot_size_bytes
+    );
     Ok(())
 }
