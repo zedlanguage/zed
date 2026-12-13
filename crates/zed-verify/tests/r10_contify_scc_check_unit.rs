@@ -1,5 +1,7 @@
 //! Comprehensive fail-closed unit tests for `contify_scc_check.rs` (`>= 95%` R/F/L).
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 
 use zed_hash::Digest;
@@ -11,7 +13,7 @@ use zed_zir::{
     ZirModule, ZirType, alpha_hash_module,
 };
 
-use super::{
+use zed_verify::contify_scc_check::{
     ContifySccCert, ContifySccCheckError, ContifySccGroupCert, ContifySccKind,
     compute_contify_scc_cert_digest, verify_contify_scc_cert,
 };

@@ -160,6 +160,7 @@ fn every_zed_opt_rust_file_is_mirrored_by_a_zed_module() -> TestRes {
                     "fold_plan_lower_cov_tests.rs"
                         | "laws/compact_plans_tests.rs"
                         | "slp_vec_tests.rs"
+                        | "contify_scc_tests.rs"
                 )
         })
         .collect();
