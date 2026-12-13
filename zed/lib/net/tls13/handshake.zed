@@ -34,12 +34,6 @@ struct TlsServerFlight { pending: TlsSession, record: [int] }
 /// Verified server flight, client Finished record and client traffic keys.
 struct TlsClientFlight { traffic: TlsTraffic, record: [int] }
 
-/// Byte vector used when an operation fails before authentication.
-local hs_empty() -> [int] = [];
-
-/// Extracts a checked byte range.
-local hs_slice(b: [int], p: int, n: int) -> [int] = b.slice(p, p + n);
-
 /// Reads an unsigned network-order uint24.
 local hs_len(b: [int], p: int) -> int = (b[p] else #outOfBounds -> -1) * 65536
   + (b[p + 1] else #outOfBounds -> -1) * 256
@@ -59,8 +53,8 @@ local hs_end(b: [int], p: int, kind: int) -> int {
 /// Constructs a plaintext handshake record containing one hello.
 tls_hello_record(server: bool, random: [int], sid: [int], private_key: [int]) -> [int]
   | #tlsIllegalParameter {
-  share = x25519_public_key(private_key) else #invalidKey -> hs_empty();
-  msg = tls_write_hello(server, random, sid, share) else #tlsIllegalParameter -> hs_empty();
+  share = x25519_public_key(private_key) else #invalidKey -> [];
+  msg = tls_write_hello(server, random, sid, share) else #tlsIllegalParameter -> [];
   if msg.len() == 0 || !valid_octets(private_key) { #tlsIllegalParameter } else {
     tls_append_bytes([22, 3, 3, shr(msg.len(), 8), bitAnd(msg.len(), 255)], msg)
   }
@@ -75,7 +69,7 @@ local hs_plain(b: [int]) -> [int] {
     || (b[2] else #outOfBounds -> -1) != 3
       && ((b[5] else #outOfBounds -> -1) != 1 || (b[2] else #outOfBounds -> -1) != 1)
     || (b[3] else #outOfBounds -> -1) * 256 + (b[4] else #outOfBounds -> -1) != b.len() - 5 { [] } else {
-    hs_slice(b, 5, b.len() - 5)
+    b.slice(5, 5 + b.len() - 5)
   }
 }
 
@@ -86,13 +80,13 @@ tls_negotiate(ch_record: [int], sh_record: [int], private_key: [int], server: bo
   sh = hs_plain(sh_record);
   cp = tls_read_hello(ch, false) else #tlsIllegalParameter -> ({ random: [], session_id: [], share: [] });
   sp = tls_read_hello(sh, true) else #tlsIllegalParameter -> ({ random: [], session_id: [], share: [] });
-  own = x25519_public_key(private_key) else #invalidKey -> hs_empty();
+  own = x25519_public_key(private_key) else #invalidKey -> [];
   if !valid_octets(private_key)
     || cp.share.len() != 32
     || sp.share.len() != 32
     || cp.session_id != sp.session_id
     || own != if server { sp.share } else { cp.share } { #tlsIllegalParameter } else {
-    shared = x25519(private_key, if server { cp.share } else { sp.share }) else #invalidKey -> hs_empty();
+    shared = x25519(private_key, if server { cp.share } else { sp.share }) else #invalidKey -> [];
     match tls_handshake_keys(tls_append_bytes(ch, sh), shared) {
       #tlsUnexpectedMessage -> #tlsIllegalParameter,
       hs -> hs,
@@ -189,7 +183,7 @@ local hs_certificate(b: [int], start: int, end: int) -> [int] {
     || n < 1
     || n != end - start - 13
     || (b[end - 2] else #outOfBounds -> -1) != 0
-    || (b[end - 1] else #outOfBounds -> -1) != 0 { [] } else { hs_slice(b, start + 11, n) }
+    || (b[end - 1] else #outOfBounds -> -1) != 0 { [] } else { b.slice(start + 11, start + 11 + n) }
 }
 
 /// Validates the pinned leaf, validity, RSA key algorithm, CertificateVerify and Finished.
@@ -209,14 +203,15 @@ local hs_verify(hs: TlsSession, b: [int], pin: [int], now: int) -> bool {
     match tls_parse_certificate(der) {
       #tlsBadCertificate -> false,
       leaf -> {
-        tr = tls_append_bytes(hs.transcript, hs_slice(b, 0, cert));
-        full = tls_append_bytes(tr, hs_slice(b, cert, cv - cert));
+        tr = tls_append_bytes(hs.transcript, b.slice(0, 0 + cert));
+        full = tls_append_bytes(tr, b.slice(cert, cert + cv - cert));
         ct_pin(pin, der)
           && leaf.before <= now
           && now <= leaf.after
           && leaf.algorithm == [42, 134, 72, 134, 247, 13, 1, 1, 1]
-          && tls_verify_server_signature(leaf.public_key, tr, hs_slice(b, cert + 8, cv - cert - 8))
-          && tls_ct_eq_bytes(tls_finished_verify_data(hs.s_hs_secret, full), hs_slice(b, cv + 4, 32)) == 1
+          && tls_verify_server_signature(leaf.public_key, tr, b.slice(cert + 8, cert + 8 + cv - cert - 8))
+          && tls_ct_eq_bytes(tls_finished_verify_data(hs.s_hs_secret, full), b.slice(cv + 4, cv + 4 + 32))
+            == 1
       },
     }
   }

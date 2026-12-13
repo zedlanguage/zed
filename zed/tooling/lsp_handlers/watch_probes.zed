@@ -172,8 +172,6 @@ wp_ident_key(bs: Bytes, s: int, e: int) -> int {
   }
 }
 
-wp_ident_hash(bs: Bytes, s: int, e: int) -> int = wp_ident_key(bs, s, e);
-
 local wp_expr_digest(bs: Bytes, s: int, e: int) -> int = loop k {
   while k < e - s;
   initial .h = 5381;

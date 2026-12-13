@@ -109,16 +109,14 @@ proto_append(a: [int], b: [int]) -> [int] {
   lp.out
 }
 
-proto_empty_bytes() -> [int] = [];
-
 proto_encode_len_field(field_num: int, payload: [int]) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
   | #protoVarintOverflow {
   tag = proto_make_tag(field_num, 2) else #protoInvalidTag -> -1 else #protoInvalidWireType -> -2;
   if tag == -1 { #protoInvalidTag } else if tag == -2 { #protoInvalidWireType } else {
-    tb = proto_encode_varint(tag) else #protoVarintOverflow -> proto_empty_bytes();
-    lb = proto_encode_varint(payload.len()) else #protoVarintOverflow -> proto_empty_bytes();
+    tb = proto_encode_varint(tag) else #protoVarintOverflow -> [];
+    lb = proto_encode_varint(payload.len()) else #protoVarintOverflow -> [];
     if tb.len() == 0 || lb.len() == 0 { #protoVarintOverflow } else {
       proto_append(proto_append(tb, lb), payload)
     }
@@ -288,14 +286,14 @@ proto_bench_scan_linear(n: int) -> int {
 }
 
 proto_self_check() -> int {
-  v300 = proto_encode_varint(300) else #protoVarintOverflow -> proto_empty_bytes();
+  v300: [int] = proto_encode_varint(300) else #protoVarintOverflow -> [];
   dv300 = proto_decode_varint(v300, 0) else (#protoTruncated | #protoVarintOverflow) -> proto_varint_err(-1);
   f32 = proto_encode_fixed32(0x12345678);
   df32 = proto_decode_fixed32(f32, 0) else #protoTruncated -> 0;
   f64 = proto_encode_fixed64(0x0102030405060708);
   df64 = proto_decode_fixed64(f64, 0) else #protoTruncated -> 0;
   lf = proto_encode_len_field(2, [104, 105])
-    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> proto_empty_bytes();
+    else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> [];
   msg = proto_append(proto_append([8], v300), lf);
   scanned = proto_scan_fields(msg)
     else (#protoTruncated

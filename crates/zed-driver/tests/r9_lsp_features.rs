@@ -325,7 +325,7 @@ fn r9_lsp_watch_probes_purity_semantic_noop_and_promote_4way_parity() -> TestRes
 main() -> (bool, bool, bool, bool, int, int, int, int) = {{
     x_bs = Bytes(120);
     y_bs = Bytes(121);
-    vh = [wp_ident_hash(x_bs, 0, 1), wp_ident_hash(y_bs, 0, 1)];
+    vh = [wp_ident_key(x_bs, 0, 1), wp_ident_key(y_bs, 0, 1)];
     vv = [41, 13];
 
     // 1. Semantic-noop proof: adding 1 or 4 watch probes NEVER alters `prod_hash`.

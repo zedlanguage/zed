@@ -331,9 +331,6 @@ valid_octets(bytes: [int]) -> bool {
   lp.i == bytes.len()
 }
 
-/// Returns an empty byte vector.
-crypto_empty_bytes() -> [int] = [];
-
 /// Exercises hash, MAC and HKDF vectors.
 crypto_core_self_check() -> int {
   // 1. Constant-time select (including full signed 64-bit extremes), equality, and wipe checks.
@@ -380,7 +377,7 @@ crypto_core_self_check() -> int {
   salt = for i in 0..<13 { i };
   info = for i in 0..<10 { 0xf0 + i };
   prk = hkdf_extract(salt, ikm);
-  okm = hkdf_expand(prk, info, 42) else #invalidLength -> crypto_empty_bytes();
+  okm: [int] = hkdf_expand(prk, info, 42) else #invalidLength -> [];
   hkdf_ok = if (prk[0] else #outOfBounds -> 0) == 0x07
     && (prk[1] else #outOfBounds -> 0) == 0x77
     && okm.len() == 42

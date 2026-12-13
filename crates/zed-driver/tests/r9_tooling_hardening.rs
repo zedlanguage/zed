@@ -386,7 +386,7 @@ main() -> (bool, bool, bool, bool, bool, bool) = {
 
     // 4. lsp_core: i64::MIN formatting & negative manifest major/minor rejected.
     lsp_min_ok = lsp_int_str(imin) == "-9223372036854775808"
-        && lsp_int_bytes(imin).len == 20
+        && lsp_int_str(imin).bytes().len == 20
         && !lsp_check_manifest_version(-1, 0, -1, 0, 0);
 
     // 5. hover_inlay: negative doc_rev rejected in lsp_publish_diagnostics_sync.

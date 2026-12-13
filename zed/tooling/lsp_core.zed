@@ -374,10 +374,6 @@ lsp_nat_str(n: int, acc: Utf8String) -> Utf8String = if n == 0 { if acc == "" th
 lsp_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n
   < 0 { "-" ++ lsp_nat_str(-n, "") } else { lsp_nat_str(n, "") };
 
-local lsp_str_bytes(s: Utf8String) -> Bytes = s.bytes();
-
-lsp_int_bytes(n: int) -> Bytes = lsp_int_str(n).bytes();
-
 lsp_format_jsonrpc_ok(
   req_id: int,
   published: int,
@@ -390,9 +386,11 @@ lsp_format_jsonrpc_ok(
   ++ lsp_int_str(patched)
   ++ "}}";
 
-lsp_format_jsonrpc_ok_bytes(req_id: int, published: int, patched: int) -> Bytes = lsp_str_bytes(
-  lsp_format_jsonrpc_ok(req_id, published, patched),
-);
+lsp_format_jsonrpc_ok_bytes(req_id: int, published: int, patched: int) -> Bytes = lsp_format_jsonrpc_ok(
+  req_id,
+  published,
+  patched,
+).bytes();
 
 lsp_format_jsonrpc_err(req_id: int, code: int) -> Utf8String = "{\"jsonrpc\":\"2.0\",\"id\":"
   ++ lsp_int_str(req_id)
@@ -401,8 +399,8 @@ lsp_format_jsonrpc_err(req_id: int, code: int) -> Utf8String = "{\"jsonrpc\":\"2
   ++ "}}";
 
 /// Frames raw UTF-8 wire bytes [body] with an exact byte-length LSP `Content-Length` header.
-lsp_frame_envelope(body: Bytes) -> Bytes = lsp_str_bytes("Content-Length: ")
-  ++ lsp_int_bytes(body.len)
+lsp_frame_envelope(body: Bytes) -> Bytes = "Content-Length: ".bytes()
+  ++ lsp_int_str(body.len).bytes()
   ++ Bytes(13, 10, 13, 10)
   ++ body;
 

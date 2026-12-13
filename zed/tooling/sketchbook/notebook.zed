@@ -35,8 +35,6 @@ nb_stratum_name(s: int) -> Utf8String = match s {
   _ -> "Unknown",
 };
 
-nb_join_stratum(a: int, b: int) -> int = max(a, b);
-
 struct NbGraph {
   n: int,
   ops: [int],

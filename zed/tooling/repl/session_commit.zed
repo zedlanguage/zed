@@ -94,7 +94,7 @@ local rs_recompute_topo(s1: RsessState, order: Vec(int)) -> RsessState
     th = rs_get(cur.cells.ty_hint, cid, 0);
     ev = if err == 0 {
       rs_eval_pure(cur, rs_get(cur.cells.op, cid, 0), rs_get(cur.cells.rhs, cid, 0), d0, d1, th)
-    } else { rs_ev_err(err) };
+    } else { RsessEvalOut(val: 0, ty: 0, err:) };
     nk = rs_mix(rs_mix(rs_get(cur.cells.alpha, cid, 0), th), rs_dep_digest(cur, d0, d1));
     err' = if err != 0 then err else ev.err;
     cur' = if err == 0 && ev.err == 0 {

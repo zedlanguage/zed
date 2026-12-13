@@ -32,17 +32,6 @@ struct CsvtStep {
   cur_r_off: int = 0,
 }
 
-local ct_empty() -> [int] = [];
-
-/// Returns an empty [CsvtTable].
-local ct_empty_table() -> CsvtTable = CsvtTable();
-
-/// Returns an error-sentinel [CsvtTable] tagged with [code].
-local ct_err_table(code: int) -> CsvtTable = CsvtTable(row_count: code);
-
-/// Returns an empty [CsvtHeaderBound].
-local ct_empty_bound() -> CsvtHeaderBound = CsvtHeaderBound();
-
 /// Finishes a parsed [CsvtStep] into a [CsvtTable], flushing an open row when [flush] is `true`.
 local ct_finish_table(s: CsvtStep, flush: bool, fo: int) -> CsvtTable = if flush {
   nf = s.f_offs.push(fo);
@@ -346,9 +335,9 @@ csvt_bind_header(buf: [int], mode: int, sep: int, expected_cols: int) -> CsvtHea
   | #headerMismatch {
   if expected_cols <= 0 { #invalidConfig } else {
     tbl = csvt_decode_table(buf, mode, sep)
-      else #tsvInvalidEscape -> ct_err_table(-1)
-      else #malformedCsv -> ct_err_table(-2)
-      else #invalidConfig -> ct_err_table(-3);
+      else #tsvInvalidEscape -> CsvtTable(row_count: -1)
+      else #malformedCsv -> CsvtTable(row_count: -2)
+      else #invalidConfig -> CsvtTable(row_count: -3);
     if tbl.row_count == -1 { #tsvInvalidEscape } else if tbl.row_count == -2 {
       #malformedCsv
     } else if tbl.row_count == -3 { #invalidConfig } else if tbl.row_count == 0
@@ -389,13 +378,11 @@ csvt_self_check() -> int {
     row_field_lens: [2],
     data: [97, 9, 98, 99, 10, 100, 92, 101],
   };
-  strict_probe = csvt_encode_table(tbl, 0, 9, false)
-    else #tsvForbiddenChar -> [99]
-    else #invalidConfig -> ct_empty();
+  strict_probe = csvt_encode_table(tbl, 0, 9, false) else #tsvForbiddenChar -> [99] else #invalidConfig -> [];
   strict_forbid = if strict_probe.len() == 1 && ct_get(strict_probe, 0, 0) == 99 { 1 } else { 0 };
-  esc_bytes = csvt_encode_table(tbl, 1, 9, false) else (#tsvForbiddenChar | #invalidConfig) -> ct_empty();
+  esc_bytes = csvt_encode_table(tbl, 1, 9, false) else (#tsvForbiddenChar | #invalidConfig) -> [];
   dt = csvt_decode_table(esc_bytes, 1, 9)
-    else (#tsvInvalidEscape | #malformedCsv | #invalidConfig) -> ct_empty_table();
+    else (#tsvInvalidEscape | #malformedCsv | #invalidConfig) -> CsvtTable();
   esc_ok = if dt.row_count == 1
     && dt.data.len() == 8
     && ct_get(dt.data, 1, 0) == 9
@@ -403,7 +390,7 @@ csvt_self_check() -> int {
   csv_in = [97, 44, 34, 98, 44, 34, 34, 99, 34, 10, 49, 44, 50, 10];  // a,"b,""c"\n1,2\n
   delim = csvt_detect_delimiter(csv_in);
   bound = csvt_bind_header(csv_in, 2, delim, 2)
-    else (#tsvInvalidEscape | #malformedCsv | #invalidConfig | #headerMismatch) -> ct_empty_bound();
+    else (#tsvInvalidEscape | #malformedCsv | #invalidConfig | #headerMismatch) -> CsvtHeaderBound();
   bound_ok = if bound.col_count == 2 && bound.data_rows == 1 { 1 } else { 0 };
   if strict_forbid == 1 && esc_ok == 1 && delim == 44 && bound_ok == 1 { 42 } else { 0 }
 }

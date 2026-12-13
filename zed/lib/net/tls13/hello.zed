@@ -10,30 +10,25 @@ local octets_at(b: [int], i: int) -> int = b[i] else #outOfBounds -> -1;
 /// Reads an unsigned network-order length.
 local hello_u16(b: [int], i: int) -> int = octets_at(b, i) * 256 + octets_at(b, i + 1);
 
-/// Copies a previously checked region.
-local hello_slice(b: [int], off: int, n: int) -> [int] = b.slice(off, off + n);
-
-/// Joins two protocol vectors.
-local hello_cat(a: [int], b: [int]) -> [int] = a.concat(b);
-
 /// Writes a uint16 length.
 local hello_length(n: int) -> [int] = [shr(n, 8), bitAnd(n, 255)];
 
 /// Writes the handshake type and uint24 body length.
-hello_message(kind: int, body: [int]) -> [int] = hello_cat(
-  [kind, shr(body.len(), 16), bitAnd(shr(body.len(), 8), 255), bitAnd(body.len(), 255)],
-  body,
-);
+hello_message(kind: int, body: [int]) -> [int] = [
+  kind,
+  shr(body.len(), 16),
+  bitAnd(shr(body.len(), 8), 255),
+  bitAnd(body.len(), 255),
+].concat(body);
 
 /// Constructs a TLS extension.
-local hello_extension(kind: int, data: [int]) -> [int] = hello_cat(
-  hello_cat(hello_length(kind), hello_length(data.len())),
-  data,
-);
+local hello_extension(kind: int, data: [int]) -> [int] = hello_length(kind)
+  .concat(hello_length(data.len()))
+  .concat(data);
 
 /// Checks RFC 8446 §4.1.3 forbidden ServerHello randoms (HRR magic and DOWNGRD sentinels).
 local hello_forbidden_server_random(r: [int]) -> bool {
-  tail = hello_slice(r, 24, 8);
+  tail = r.slice(24, 24 + 8);
   r
     == [
       207,
@@ -82,16 +77,14 @@ tls_write_hello(server: bool, random: [int], sid: [int], share: [int]) -> [int] 
     || !valid_octets(sid)
     || !valid_octets(share)
     || server && hello_forbidden_server_random(random) { #tlsIllegalParameter } else {
-    prefix = hello_cat(hello_cat([3, 3], random).push(sid.len()), sid);
-    sel = if server { [0x13, 3, 0] } else { [0, 2, 0x13, 3, 1, 0] };
+    prefix = [3, 3].concat(random).push(sid.len()).concat(sid);
+    sel: [int] = if server { [0x13, 3, 0] } else { [0, 2, 0x13, 3, 1, 0] };
     version = hello_extension(43, if server { [3, 4] } else { [2, 3, 4] });
-    key = hello_cat(if server { [0, 29, 0, 32] } else { [0, 36, 0, 29, 0, 32] }, share);
-    ext = hello_cat(version, hello_extension(51, key));
-    all = if server { ext } else { hello_cat(ext, [0, 10, 0, 4, 0, 2, 0, 29, 0, 13, 0, 4, 0, 2, 8, 4]) };
-    hello_message(
-      if server { 2 } else { 1 },
-      hello_cat(hello_cat(hello_cat(prefix, sel), hello_length(all.len())), all),
-    )
+    key_hdr: [int] = if server { [0, 29, 0, 32] } else { [0, 36, 0, 29, 0, 32] };
+    key = key_hdr.concat(share);
+    ext = version.concat(hello_extension(51, key));
+    all = if server { ext } else { ext.concat([0, 10, 0, 4, 0, 2, 0, 29, 0, 13, 0, 4, 0, 2, 8, 4]) };
+    hello_message(if server { 2 } else { 1 }, prefix.concat(sel).concat(hello_length(all.len())).concat(all))
   }
 }
 
@@ -181,7 +174,7 @@ local hello_parse_body(b: [int]) -> TlsHello | #tlsIllegalParameter {
     || sid > 32
     || size < 2
     || ext + 2 > b.len() { #tlsIllegalParameter } else if server
-    && hello_forbidden_server_random(hello_slice(b, 6, 32)) { #tlsIllegalParameter } else if !hello_has_pair(
+    && hello_forbidden_server_random(b.slice(6, 6 + 32)) { #tlsIllegalParameter } else if !hello_has_pair(
     b,
     suites,
     size,
@@ -192,7 +185,7 @@ local hello_parse_body(b: [int]) -> TlsHello | #tlsIllegalParameter {
     || hello_u16(b, ext) != b.len() - ext - 2 { #tlsIllegalParameter } else {
     share = hello_extensions(b, ext + 2, server);
     if share < 0 { #tlsIllegalParameter } else {
-      { random: hello_slice(b, 6, 32), session_id: hello_slice(b, 39, sid), share: hello_slice(b, share, 32) }
+      { random: b.slice(6, 6 + 32), session_id: b.slice(39, 39 + sid), share: b.slice(share, share + 32) }
     }
   }
 }

@@ -58,7 +58,7 @@ local lspt_check_watch() -> (bool, int) {
   sc_plain = wp_scan_and_hash_prod(src_plain);
   sc_pure = wp_scan_and_hash_prod(src_pure);
   sc_imp = wp_scan_and_hash_prod(src_impure);
-  vh = [wp_ident_hash(Bytes(120), 0, 1)];
+  vh = [wp_ident_key(Bytes(120), 0, 1)];
   vv = [40];
   pr_ok = promote_watch_to_test_row(src_pure, 0, sc_pure.prod_hash, vh, vv);
   pr_stale = promote_watch_to_test_row(src_pure, 0, sc_pure.prod_hash + 1, vh, vv);

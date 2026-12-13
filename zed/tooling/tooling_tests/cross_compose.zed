@@ -100,8 +100,8 @@ local ts_cc_check_cache() -> (bool, int, int, int) {
     && !st_imp[1]
     && hit_ok
     && byp_ok
-    && verdict_cache_len(gc1) == 1;
-  (ok, ah1, ah2, verdict_cache_len(gc1))
+    && gc1.entries.len == 1;
+  (ok, ah1, ah2, gc1.entries.len)
 }
 
 /// Exercises REPL script/command/caps + alpha-ZIR verdict cache + Sketchbook facade + Live-Debug facade +

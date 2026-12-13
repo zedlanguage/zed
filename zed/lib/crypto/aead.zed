@@ -380,8 +380,7 @@ aead_chacha20_poly1305_seal(key32: [int], nonce12: [int], aad: [int], plaintext:
     #counterOverflow
   } else {
     otk = aead_otk(key32, nonce12);
-    ct = chacha20_xor(key32, 1, nonce12, plaintext)
-      else (#invalidKey | #counterOverflow) -> aead_empty_bytes();
+    ct: [int] = chacha20_xor(key32, 1, nonce12, plaintext) else (#invalidKey | #counterOverflow) -> [];
     mac_in = aead_build_mac_data(aad, ct);
     tag = poly1305_mac(otk, mac_in);
     { ciphertext: ct, tag: }
@@ -409,7 +408,7 @@ aead_chacha20_poly1305_open(key32: [int], nonce12: [int], aad: [int], ciphertext
     expect_tag = poly1305_mac(otk, mac_in);
     ok = aead_ct_eq_bytes(expect_tag, tag);
     if ok == 1 {
-      chacha20_xor(key32, 1, nonce12, ciphertext) else (#invalidKey | #counterOverflow) -> aead_empty_bytes()
+      chacha20_xor(key32, 1, nonce12, ciphertext) else (#invalidKey | #counterOverflow) -> []
     } else { #authFailed }
   }
 }
@@ -432,9 +431,6 @@ aead_bench_seal_bytes(n: int) -> int {
   t15 = sealed.tag[15] else #outOfBounds -> 0;
   sealed.ciphertext.len() + t0 * 256 + t15
 }
-
-/// Returns an empty byte vector.
-aead_empty_bytes() -> [int] = [];
 
 /// Returns the self-check failure marker.
 aead_sentinel_bytes() -> [int] = [255];
@@ -485,7 +481,7 @@ aead_self_check() -> int {
   sealed = aead_chacha20_poly1305_seal(k232, n232, aad, pt)
     else (#invalidKey | #counterOverflow) -> aead_empty_sealed();
   opened = aead_chacha20_poly1305_open(k232, n232, aad, sealed.ciphertext, sealed.tag)
-    else (#authFailed | #counterOverflow) -> aead_empty_bytes();
+    else (#authFailed | #counterOverflow) -> [];
   bad_tag = aead_set_word(sealed.tag, 0, bitXor(sealed.tag[0] else #outOfBounds -> 0, 1));
   tamper_res = aead_chacha20_poly1305_open(k232, n232, aad, sealed.ciphertext, bad_tag)
     else (#authFailed | #counterOverflow) -> aead_sentinel_bytes();

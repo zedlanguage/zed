@@ -291,7 +291,7 @@ main() -> int = {
     // Impure test refuses caching fail-closed
     s_imp = verdict_cache_store(c0, k_test, p_imp, true, 1, false);
     l_imp = verdict_cache_lookup(s_imp[0], k_test, p_imp, false);
-    imp_bypass_ok = !s_imp[1] && verdict_cache_len(s_imp[0]) == 0 && match l_imp[1] { #bypassImpure -> true, _ -> false };
+    imp_bypass_ok = !s_imp[1] && s_imp[0].entries.len == 0 && match l_imp[1] { #bypassImpure -> true, _ -> false };
 
     // Pure + deterministic-double verdicts store and hit across all 4 VerdictKinds
     s1 = verdict_cache_store(l_imp[0], k_test, p_pure, true, 11, false);
@@ -320,7 +320,7 @@ main() -> int = {
     hit_ok = match l_hit[1] { #hit(passed, detail_code) -> passed && detail_code == 11, _ -> false };
     miss_ok = match l_miss[1] { #miss -> true, _ -> false };
     nc_ok = !s_nocache[1] && match l_nocache[1] { #bypassNoCache -> true, _ -> false };
-    gc_ok = verdict_cache_len(gc) == 2
+    gc_ok = gc.entries.len == 2
         && match l_kept[1] { #hit(passed, detail_code) -> passed && detail_code == 22, _ -> false }
         && match l_evicted[1] { #miss -> true, _ -> false };
 

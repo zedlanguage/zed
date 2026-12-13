@@ -52,8 +52,6 @@ struct BsonStep {
   err: int = 0,
 }
 
-local bs_empty() -> [int] = [];
-
 local bs_empty_stats() -> BsonStats = { elem_count: 0, doc_count: 0, max_depth_seen: 0, checksum: 0 };
 
 local bs_sentinel_stats(c: int) -> BsonStats = {
@@ -173,7 +171,7 @@ local bs_push_key_raw(out: [int], tag: int, key: [int]) -> [int] = bs_append(out
 /// Wraps an encoded element body with its 4-byte LE total size (`body + 5`) and trailing `0x00` EOO.
 bson_finish_doc(body: [int]) -> [int] {
   total = body.len() + 5;
-  bs_append(bs_push_le32(bs_empty(), total), body).push(0)
+  bs_append(bs_push_le32([], total), body).push(0)
 }
 
 bson_append_double(body: [int], key: [int], bits64: int) -> [int] | #bsonBadKey = if !bs_key_valid(key) {
@@ -382,16 +380,15 @@ bson_bench_roundtrip_linear(n: int) -> int {
 
 bson_self_check() -> int {
   spec_doc = bson_finish_doc(
-    bson_append_string(bs_empty(), [104, 101, 108, 108, 111], [119, 111, 114, 108, 100])
-      else #bsonBadKey -> bs_empty(),
+    bson_append_string([], [104, 101, 108, 108, 111], [119, 111, 114, 108, 100]) else #bsonBadKey -> [],
   );
   spec_ok = if spec_doc.len() == 22
     && bs_b(spec_doc, 0) == 22
     && bs_b(spec_doc, 4) == 2
     && bs_b(spec_doc, 21) == 0 { 1 } else { 0 };
-  sub = bson_finish_doc(bson_append_int32(bs_empty(), [97], 7) else #bsonBadKey -> bs_empty());
-  arr = bson_finish_doc(bson_append_null(bs_empty(), [48]) else #bsonBadKey -> bs_empty());
-  b0 = bson_append_double(bs_empty(), [100], 4607182418800017408) else #bsonBadKey -> bs_empty();
+  sub = bson_finish_doc(bson_append_int32([], [97], 7) else #bsonBadKey -> []);
+  arr = bson_finish_doc(bson_append_null([], [48]) else #bsonBadKey -> []);
+  b0 = bson_append_double([], [100], 4607182418800017408) else #bsonBadKey -> [];
   b1 = bson_append_string(b0, [115], [111, 107]) else #bsonBadKey -> b0;
   b2 = bson_append_doc(b1, [111], sub) else #bsonBadKey -> b1;
   b3 = bson_append_array(b2, [97], arr) else #bsonBadKey -> b2;

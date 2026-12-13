@@ -16,9 +16,6 @@ local fe_m51() -> int = 0x7_FFFF_FFFF_FFFF;
 /// Returns the carry-extended limb mask.
 local fe_m52() -> int = 0xF_FFFF_FFFF_FFFF;
 
-/// Constructs a field element from its five limbs.
-local fe_make(l0: int, l1: int, l2: int, l3: int, l4: int) -> Fe = Fe(l0:, l1:, l2:, l3:, l4:);
-
 /// Division-free branchless carry chain reducing 5 bounded `< 2^115` accumulators to `< 2^52`.
 @cryptosafe
 fe_carry(
@@ -47,7 +44,7 @@ fe_carry(
   r4 = bitAnd(s4, m51);
   u0 = r0 + c4 * 19;
   c0b = shr(u0, 51);
-  fe_make(bitAnd(u0, m51), r1 + c0b, r2, r3, r4)
+  Fe(l0: bitAnd(u0, m51), l1: r1 + c0b, l2: r2, l3: r3, l4: r4)
 }
 
 /// Adds two Curve25519 field elements.
@@ -138,8 +135,20 @@ fe_cswap(swap: int with taint(#secret), a: Fe, b: Fe) -> FePair {
   b4 = bitAnd(b.l4, m52);
   d4 = bitAnd(bitXor(a4, b4), mask);
   FePair(
-    lo: fe_make(bitXor(a0, d0), bitXor(a1, d1), bitXor(a2, d2), bitXor(a3, d3), bitXor(a4, d4)),
-    hi: fe_make(bitXor(b0, d0), bitXor(b1, d1), bitXor(b2, d2), bitXor(b3, d3), bitXor(b4, d4)),
+    lo: Fe(
+      l0: bitXor(a0, d0),
+      l1: bitXor(a1, d1),
+      l2: bitXor(a2, d2),
+      l3: bitXor(a3, d3),
+      l4: bitXor(a4, d4),
+    ),
+    hi: Fe(
+      l0: bitXor(b0, d0),
+      l1: bitXor(b1, d1),
+      l2: bitXor(b2, d2),
+      l3: bitXor(b3, d3),
+      l4: bitXor(b4, d4),
+    ),
   )
 }
 
@@ -147,7 +156,7 @@ fe_cswap(swap: int with taint(#secret), a: Fe, b: Fe) -> FePair {
 @cryptosafe
 fe_inv(z: Fe) -> Fe {
   lp = loop step {
-    initial .acc = fe_make(1, 0, 0, 0, 0);
+    initial .acc = Fe(l0: 1, l1: 0, l2: 0, l3: 0, l4: 0);
     while step < 255;
     t = 254 - step;
     sq = fe_mul(acc, acc);
@@ -183,12 +192,12 @@ local fe_load_le64(u: [int], off: int) -> int {
 @cryptosafe
 fe_from_bytes(u: [int]) -> Fe {
   m51 = fe_m51();
-  fe_make(
-    bitAnd(fe_load_le64(u, 0), m51),
-    bitAnd(shr(fe_load_le64(u, 6), 3), m51),
-    bitAnd(shr(fe_load_le64(u, 12), 6), m51),
-    bitAnd(shr(fe_load_le64(u, 19), 1), m51),
-    bitAnd(shr(fe_load_le64(u, 25), 4), m51),
+  Fe(
+    l0: bitAnd(fe_load_le64(u, 0), m51),
+    l1: bitAnd(shr(fe_load_le64(u, 6), 3), m51),
+    l2: bitAnd(shr(fe_load_le64(u, 12), 6), m51),
+    l3: bitAnd(shr(fe_load_le64(u, 19), 1), m51),
+    l4: bitAnd(shr(fe_load_le64(u, 25), 4), m51),
   )
 }
 
@@ -238,12 +247,12 @@ local fe_canonical(a: Fe) -> Fe {
   ge = bitAnd(shr(q4, 51), 1);
   t4 = bitAnd(q4, m51);
   mask = ge * m51;
-  fe_make(
-    bitXor(k0, bitAnd(bitXor(k0, t0), mask)),
-    bitXor(k1, bitAnd(bitXor(k1, t1), mask)),
-    bitXor(l2, bitAnd(bitXor(l2, t2), mask)),
-    bitXor(l3, bitAnd(bitXor(l3, t3), mask)),
-    bitXor(l4, bitAnd(bitXor(l4, t4), mask)),
+  Fe(
+    l0: bitXor(k0, bitAnd(bitXor(k0, t0), mask)),
+    l1: bitXor(k1, bitAnd(bitXor(k1, t1), mask)),
+    l2: bitXor(l2, bitAnd(bitXor(l2, t2), mask)),
+    l3: bitXor(l3, bitAnd(bitXor(l3, t3), mask)),
+    l4: bitXor(l4, bitAnd(bitXor(l4, t4), mask)),
   )
 }
 
@@ -302,10 +311,10 @@ x25519_scalarmult(scalar_bytes: [int], u_bytes: [int]) -> [int] | #invalidKey {
     k = x25519_clamp_scalar(scalar_bytes);
     x_1 = fe_from_bytes(u_bytes);
     lp = loop step {
-      initial .x_2 = fe_make(1, 0, 0, 0, 0);
-      initial .z_2 = fe_make(0, 0, 0, 0, 0);
+      initial .x_2 = Fe(l0: 1, l1: 0, l2: 0, l3: 0, l4: 0);
+      initial .z_2 = Fe(l0: 0, l1: 0, l2: 0, l3: 0, l4: 0);
       initial .x_3 = x_1;
-      initial .z_3 = fe_make(1, 0, 0, 0, 0);
+      initial .z_3 = Fe(l0: 1, l1: 0, l2: 0, l3: 0, l4: 0);
       initial .prev_swap = 0;
       while step < 255;
 

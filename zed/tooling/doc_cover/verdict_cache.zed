@@ -153,8 +153,6 @@ verdict_cache_new() -> VerdictCache = VerdictCache(
   refused_impure: 0,
 );
 
-verdict_cache_len(c: VerdictCache) -> int = c.entries.len;
-
 local bucket_find_exact(entries: [VerdictEntry], ids: [int], key: VerdictKey) -> int = loop {
   initial .i = 0;
   initial .found = -1;

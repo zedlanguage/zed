@@ -44,9 +44,6 @@ local col_is_finite(x: f64) -> bool = !col_is_nan(x) && !col_is_nan(x - x);
 
 col_is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
 
-/// Exact `int -> f64` conversion (exact for all `|n| <= 2^53`).
-col_int_to_f64(n: int) -> f64 = f64(n);
-
 // Exact integral `f64 -> int` truncation toward zero (precondition: finite `x` with `|x| <= 2^53`).
 local col_f64_floor_int(x: f64) -> int {
   neg = x < 0.0;
@@ -246,7 +243,7 @@ col_astype(c: ColVec, target: int) -> ColVec {
       v = col_gi(c.iv, i, 0);
       exact = v >= -9007199254740992 && v <= 9007199254740992;
       ok' = if ok == 0 || valid && !exact { 0 } else { 1 };
-      out' = out.push(if valid && exact { col_int_to_f64(v) } else { 0.0 });
+      out' = out.push(if valid && exact { f64(v) } else { 0.0 });
     };
     zi: Vec(int) = [];
     if lp.ok == 0 { col_err(-2) } else {
@@ -261,7 +258,7 @@ col_astype(c: ColVec, target: int) -> ColVec {
       x = col_gf(c.fv, i, 0.0);
       in_rng = col_is_finite(x) && col_abs_f(x) <= 9007199254740992.0;
       iv = if valid && in_rng { col_f64_floor_int(x) } else { 0 };
-      is_exact = in_rng && col_int_to_f64(iv) == x;
+      is_exact = in_rng && f64(iv) == x;
       ok' = if ok == 0 || valid && !is_exact { 0 } else { 1 };
       out' = out.push(iv);
     };
@@ -364,10 +361,10 @@ col_neumaier_sum_f(xs: Vec(f64)) -> f64 {
 col_quantile_sorted(sorted: Vec(f64), q: f64) -> f64 | #domainError {
   n = sorted.len;
   if n == 0 || !(q >= 0.0 && q <= 1.0) { #domainError } else if n == 1 { col_gf(sorted, 0, 0.0) } else {
-    pos = q * col_int_to_f64(n - 1);
+    pos = q * f64(n - 1);
     lo = col_f64_floor_int(pos);
     hi = if lo + 1 < n { lo + 1 } else { lo };
-    frac = pos - col_int_to_f64(lo);
+    frac = pos - f64(lo);
     vlo = col_gf(sorted, lo, 0.0);
     vhi = col_gf(sorted, hi, vlo);
     vlo + frac * (vhi - vlo)
@@ -392,7 +389,7 @@ col_reduce_stats_f(c: ColVec, ddof: int) -> ColStats {
     )
   } else {
     s = col_neumaier_sum_f(clean.fv);
-    mn = s / col_int_to_f64(n);
+    mn = s / f64(n);
     sq_diffs = loop i {
       initial .out: Vec(f64) = [];
       while i < n;
@@ -400,7 +397,7 @@ col_reduce_stats_f(c: ColVec, ddof: int) -> ColStats {
       out' = out.push(d * d);
     }.out;
     ss = col_neumaier_sum_f(sq_diffs);
-    v = if n > ddof { ss / col_int_to_f64(n - ddof) } else { 0.0 };
+    v = if n > ddof { ss / f64(n - ddof) } else { 0.0 };
     sd = col_sqrt_f64(v) else #domainError -> 0.0;
     srt = col_sort_f64(clean.fv);
     med = col_quantile_sorted(srt, 0.5) else #domainError -> 0.0;

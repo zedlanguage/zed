@@ -87,8 +87,6 @@ struct FmtTranscodePlan {
   digest: int = 0,
 }
 
-local fm_empty() -> [int] = [];
-
 local fm_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() { -1 } else {
   bitAnd(buf[i] else #outOfBounds -> 0, 0xFF)
 };
@@ -121,14 +119,14 @@ local fm_append_ids(dst: [int], src: [int]) -> [int] {
 // --- 1. Unified Flat-Arena DataValue Builders ---
 
 fmt_arena_new() -> FmtArena = {
-  kinds: fm_empty(),
-  ivals: fm_empty(),
-  offs: fm_empty(),
-  lens: fm_empty(),
-  child_offs: fm_empty(),
-  child_lens: fm_empty(),
-  children: fm_empty(),
-  payload: fm_empty(),
+  kinds: [],
+  ivals: [],
+  offs: [],
+  lens: [],
+  child_offs: [],
+  child_lens: [],
+  children: [],
+  payload: [],
 };
 
 local fm_push_scalar(a: FmtArena, kind: int, ival: int) -> FmtPushOut {
@@ -243,9 +241,6 @@ fmt_supports_binary(fmt_id: int) -> bool = fmt_id is int[5..=8, 12..=15];
 /// Returns `true` iff [fmt_id] supports nested container values.
 fmt_supports_nested(fmt_id: int) -> bool = fmt_id is int[3..=10, 12];
 
-/// Returns an empty [FmtTranscodePlan].
-local fm_empty_plan() -> FmtTranscodePlan = FmtTranscodePlan();
-
 /// Plans cross-format transcoding (`1..=15`) from [src_fmt] to [dst_fmt]; fails with [#unknownFormat].
 fmt_plan_transcode(a: FmtArena, src_fmt: int, dst_fmt: int) -> FmtTranscodePlan | #unknownFormat {
   if !(src_fmt is int[1..=15]) || !(dst_fmt is int[1..=15]) { #unknownFormat } else {
@@ -335,8 +330,8 @@ fmt_self_check() -> int {
   r2 = fmt_push_string(r1.arena, [104, 105]);
   r3 = fmt_push_bytes(r2.arena, [1, 2, 3]);
   r4 = fmt_push_array(r3.arena, [r1.id, r2.id, r3.id]);
-  p_bin = fmt_plan_transcode(r4.arena, 5, 7) else #unknownFormat -> fm_empty_plan();
-  p_txt = fmt_plan_transcode(r4.arena, 5, 3) else #unknownFormat -> fm_empty_plan();
+  p_bin = fmt_plan_transcode(r4.arena, 5, 7) else #unknownFormat -> FmtTranscodePlan();
+  p_txt = fmt_plan_transcode(r4.arena, 5, 3) else #unknownFormat -> FmtTranscodePlan();
   ok_bin = if p_bin.lossless && p_bin.node_count == 4 && p_bin.digest > 0 { 1 } else { 0 };
   ok_txt = if !p_txt.lossless && p_txt.node_count == 4 && p_txt.digest == p_bin.digest { 1 } else { 0 };
   m_npy = fmt_sniff_magic_o1([0x93, 78, 85, 77, 80, 89, 1, 0]);

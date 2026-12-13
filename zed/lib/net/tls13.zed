@@ -47,11 +47,6 @@ tls_sentinel_bytes() -> [int] = [255];
 /// Returns an empty framing result.
 tls_empty_rec() -> TlsRecord = { content_type: 0, legacy_version: 0, payload_len: 0, payload: [] };
 
-/// Builds a decoded plaintext record.
-tls_make_rec(ct: int, v: int, n: int, b: [int]) -> TlsRecord {
-  { content_type: ct, legacy_version: v, payload_len: n, payload: b }
-}
-
 /// Initializes explicit transcript and counter state.
 tls_make_session(
   p: int,
@@ -273,16 +268,18 @@ tls_decode_record(cap: TlsNetCap, frame: [int]) -> TlsRecord
       || !valid_octets(frame) { #tlsRecordOverflow } else if ct is int[21..=22] && plen == 0 {
       #tlsEmptyRecord
     } else if frame.len() != 5 + plen { #tlsTruncated } else {
-      tls_make_rec(ct, ver, plen, for i in 0..<plen { bitAnd(frame[5 + i] else #outOfBounds -> 0, 0xFF) })
+      {
+        content_type: ct,
+        legacy_version: ver,
+        payload_len: plen,
+        payload: for i in 0..<plen { bitAnd(frame[5 + i] else #outOfBounds -> 0, 0xFF) },
+      }
     }
   }
 }
 
 /// Computes the transcript hash.
 tls_sha256(msg: [int]) -> [int] = sha256_bytes(msg);
-
-/// Computes HMAC-SHA256.
-tls_hmac_sha256(key: [int], msg: [int]) -> [int] = hmac_sha256(key, msg);
 
 /// Extracts an HKDF-SHA256 pseudorandom key.
 tls_hkdf_extract(salt: [int], ikm: [int]) -> [int] = hkdf_extract(salt, ikm);
@@ -313,7 +310,7 @@ tls_expand_label(secret: [int], label: [int], context: [int], out_len: int) -> [
   if !(label.len() is int[1..=249]) || context.len() > 255 || !(out_len is int[1..=8160]) { [] } else {
     pre = [bitAnd(shr(out_len, 8), 0xFF), bitAnd(out_len, 0xFF), 6 + label.len(), 116, 108, 115, 49, 51, 32];
     hkdf_label = pre.concat(label).push(context.len()).concat(context);
-    if out_len <= 32 { tls_hmac_sha256(secret, hkdf_label.push(1)).slice(0, out_len) } else {
+    if out_len <= 32 { hmac_sha256(secret, hkdf_label.push(1)).slice(0, out_len) } else {
       tls_hkdf_expand(secret, hkdf_label, out_len)
     }
   }
@@ -323,7 +320,7 @@ tls_expand_label(secret: [int], label: [int], context: [int], out_len: int) -> [
 tls_derive_secret(s: [int], lbl: [int], msg: [int]) -> [int] = tls_expand_label(s, lbl, tls_sha256(msg), 32);
 
 /// Computes Finished verify_data over the framed transcript.
-tls_finished_verify_data(base_secret: [int], transcript: [int]) -> [int] = tls_hmac_sha256(
+tls_finished_verify_data(base_secret: [int], transcript: [int]) -> [int] = hmac_sha256(
   tls_expand_label(base_secret, [102, 105, 110, 105, 115, 104, 101, 100], [], 32),
   tls_sha256(transcript),
 );

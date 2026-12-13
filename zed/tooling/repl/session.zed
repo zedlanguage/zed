@@ -214,8 +214,6 @@ local rs_cache_find_slot(c: RsCache, key: int) -> int = if c.cap <= 0 then -1 el
   c.cap,
 );
 
-rsess_cache_find_slot(s: RsessState, key: int) -> int = rs_cache_find_slot(s.cache, key);
-
 rsess_probe_cached_val(s: RsessState, key: int) -> int {
   slot = rs_cache_find_slot(s.cache, key);
   if slot >= 0 then rs_get(s.cache.val, slot, -1) else -1
@@ -314,33 +312,40 @@ rs_cache_dec_evict(c: RsCache, key: int) -> RsCache {
   }
 }
 
-// --- 3. Pure Cell Evaluation & Typecheck (err: 1=#unbound, 2=#typeError, 3=#divByZero) ---
-rs_ev_err(e: int) -> RsessEvalOut = RsessEvalOut(val: 0, ty: 0, err: e);
-
-local rs_ev_ok(v: int, t: int) -> RsessEvalOut = RsessEvalOut(val: v, ty: t, err: 0);
-
 rs_eval_pure(s: RsessState, op: int, rhs: int, d0: int, d1: int, ty_hint: int) -> RsessEvalOut = if op == 0 {
-  rs_ev_ok(rhs, if ty_hint > 0 then ty_hint else 1)
+  RsessEvalOut(val: rhs, ty: if ty_hint > 0 then ty_hint else 1, err: 0)
 } else {
   c0 = if d0 >= 0 && d0 < s.sym_cap then rs_get(s.graph.sym_cell, d0, -1) else -1;
-  if c0 < 0 || rs_get(s.cells.alive, c0, 0) != 1 { rs_ev_err(1) } else {
+  if c0 < 0 || rs_get(s.cells.alive, c0, 0) != 1 { RsessEvalOut(val: 0, ty: 0, err: 1) } else {
     v0 = rs_get(s.cells.val, c0, 0);
     t0 = rs_get(s.cells.ty, c0, 0);
     if op == 1 {
-      if ty_hint > 0 && ty_hint != t0 then rs_ev_err(2) else rs_ev_ok(v0, t0)
+      if ty_hint > 0 && ty_hint != t0 then RsessEvalOut(val: 0, ty: 0, err: 2) else RsessEvalOut(
+        val: v0,
+        ty: t0,
+        err: 0,
+      )
     } else if op is int[2..=3, 5..=6] {
-      if t0 != 1 { rs_ev_err(2) } else if op == 5 && rhs == 0 { rs_ev_err(3) } else if op == 6 {
-        if ty_hint > 0 && ty_hint != 2 then rs_ev_err(2) else rs_ev_ok(if v0 == rhs then 1 else 0, 2)
-      } else if ty_hint > 0 && ty_hint != 1 { rs_ev_err(2) } else {
+      if t0 != 1 { RsessEvalOut(val: 0, ty: 0, err: 2) } else if op == 5 && rhs == 0 {
+        RsessEvalOut(val: 0, ty: 0, err: 3)
+      } else if op == 6 {
+        if ty_hint > 0 && ty_hint != 2 then RsessEvalOut(val: 0, ty: 0, err: 2) else RsessEvalOut(
+          val: if v0 == rhs then 1 else 0,
+          ty: 2,
+          err: 0,
+        )
+      } else if ty_hint > 0 && ty_hint != 1 { RsessEvalOut(val: 0, ty: 0, err: 2) } else {
         ov = match op { 2 -> v0 + rhs, 3 -> v0 * rhs, _ -> v0 div rhs else #divByZero -> 0 };
-        rs_ev_ok(ov, 1)
+        RsessEvalOut(val: ov, ty: 1, err: 0)
       }
     } else if op == 4 {
       c1 = if d1 >= 0 && d1 < s.sym_cap then rs_get(s.graph.sym_cell, d1, -1) else -1;
-      if c1 < 0 || rs_get(s.cells.alive, c1, 0) != 1 { rs_ev_err(1) } else if t0 != 1
+      if c1 < 0 || rs_get(s.cells.alive, c1, 0) != 1 { RsessEvalOut(val: 0, ty: 0, err: 1) } else if t0 != 1
         || rs_get(s.cells.ty, c1, 0) != 1
-        || ty_hint > 0 && ty_hint != 1 { rs_ev_err(2) } else { rs_ev_ok(v0 + rs_get(s.cells.val, c1, 0), 1) }
-    } else { rs_ev_err(2) }
+        || ty_hint > 0 && ty_hint != 1 { RsessEvalOut(val: 0, ty: 0, err: 2) } else {
+        RsessEvalOut(val: v0 + rs_get(s.cells.val, c1, 0), ty: 1, err: 0)
+      }
+    } else { RsessEvalOut(val: 0, ty: 0, err: 2) }
   }
 };
 

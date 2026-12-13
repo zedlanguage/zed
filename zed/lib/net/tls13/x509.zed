@@ -4,9 +4,6 @@ import crypto.{valid_octets};
 /// DER tag and half-open content range. A negative tag marks an invalid cursor.
 struct DerItem { tag: int, start: int, end: int }
 
-/// Constructs an element cursor.
-local der_item(tag: int, start: int, end: int) -> DerItem = DerItem(tag:, start:, end:);
-
 /// Parsed certificate metadata. Times are UTC integers in YYYYMMDDhhmmss form.
 struct TlsCertificate {
   cn: [int],
@@ -20,12 +17,6 @@ struct TlsCertificate {
 /// Reads a byte within an already bounded input.
 local der_at(b: [int], p: int) -> int = b[p] else #outOfBounds -> -1;
 
-/// Copies the contents of an element.
-local der_bytes(b: [int], p: int, end: int) -> [int] = b.slice(p, end);
-
-/// Constructs a failed cursor with the parent limit as its next position.
-local der_bad(limit: int) -> DerItem = der_item(-1, limit, limit);
-
 /// Reads one of the three possible definite lengths in a certificate of at most 16384 bytes.
 local der_read(b: [int], p: int, limit: int) -> DerItem {
   tag = der_at(b, p);
@@ -36,19 +27,9 @@ local der_read(b: [int], p: int, limit: int) -> DerItem {
   start = p + 2 + count;
   length_ok = lead is int[0..=127] || lead == 129 && n >= 128 || lead == 130 && n >= 256;
   if p >= 0 && tag > 0 && bitAnd(tag, 31) != 31 && length_ok && start + n <= limit && limit <= b.len() {
-    der_item(tag, start, start + n)
-  } else { der_bad(limit) }
+    DerItem(tag:, start:, end: start + n)
+  } else { DerItem(tag: -1, start: limit, end: limit) }
 }
-
-/// Reads the first nested element within its parent.
-local der_child(b: [int], parent: DerItem) -> DerItem = der_read(b, parent.start, parent.end);
-
-/// Reads the sibling immediately following an element.
-local der_next(b: [int], previous: DerItem, parent: DerItem) -> DerItem = der_read(
-  b,
-  previous.end,
-  parent.end,
-);
 
 /// Gets the content length of a checked element.
 local der_size(v: DerItem) -> int = v.end - v.start;
@@ -117,21 +98,21 @@ local der_tree(b: [int]) -> bool {
 
 /// Checks an AlgorithmIdentifier and returns its OID.
 local der_algorithm(b: [int], v: DerItem) -> DerItem {
-  oid = der_child(b, v);
-  param = der_next(b, oid, v);
+  oid = der_read(b, v.start, v.end);
+  param = der_read(b, oid.end, v.end);
   if v.tag == 48 && oid.tag == 6 && (oid.end == v.end || param.tag > 0 && param.end == v.end) { oid } else {
-    der_bad(v.end)
+    DerItem(tag: -1, start: v.end, end: v.end)
   }
 }
 
 /// Extracts one AttributeTypeAndValue, retaining the last supported CN.
 local der_attribute(b: [int], attr: DerItem, previous: DerItem) -> DerItem {
-  oid = der_child(b, attr);
-  val = der_next(b, oid, attr);
+  oid = der_read(b, attr.start, attr.end);
+  val = der_read(b, oid.end, attr.end);
   if attr.tag != 48 || oid.tag != 6 || val.tag < 1 || val.end != attr.end {
-    der_bad(attr.end)
+    DerItem(tag: -1, start: attr.end, end: attr.end)
   } else if !der_oid3(b, oid, 3, 4) { previous } else if (val.tag == 12 || val.tag == 19)
-    && der_size(val) > 0 { val } else { der_bad(attr.end) }
+    && der_size(val) > 0 { val } else { DerItem(tag: -1, start: attr.end, end: attr.end) }
 }
 
 /// Walks the SETs and their AttributeTypeAndValue sequences in order.
@@ -140,7 +121,7 @@ local der_name(b: [int], name: DerItem) -> DerItem {
   lp = loop {
     initial pos = name.start;
     initial set_end = name.start;
-    initial .cn = der_item(0, 0, 0);
+    initial .cn = DerItem(tag: 0, start: 0, end: 0);
     while pos < end && cn.tag >= 0;
     new_set = pos == set_end;
     item = der_read(b, pos, if new_set { end } else { set_end });
@@ -148,9 +129,9 @@ local der_name(b: [int], name: DerItem) -> DerItem {
     pos' = if new_set { item.start } else { item.end };
     cn' = if !new_set { der_attribute(b, item, cn) } else if item.tag == 49 && der_size(item) > 0 {
       cn
-    } else { der_bad(end) };
+    } else { DerItem(tag: -1, start: end, end:) };
   };
-  if name.tag == 48 { lp.cn } else { der_bad(end) }
+  if name.tag == 48 { lp.cn } else { DerItem(tag: -1, start: end, end:) }
 }
 
 /// Reads two ASCII decimal digits or returns an invalid marker.
@@ -206,7 +187,7 @@ local der_general_name(b: [int], v: DerItem) -> bool {
 
 /// Reads DNS GeneralNames from the octet string encapsulating SubjectAltName.
 local der_dns(b: [int], oct: DerItem) -> [[int]] | #tlsBadCertificate {
-  seq = der_child(b, oct);
+  seq = der_read(b, oct.start, oct.end);
   lp = loop {
     initial p = seq.start;
     initial .names: [[int]] = [];
@@ -214,7 +195,7 @@ local der_dns(b: [int], oct: DerItem) -> [[int]] | #tlsBadCertificate {
     while p < seq.end && ok;
     v = der_read(b, p, seq.end);
     ok' = der_general_name(b, v);
-    names' = if v.tag == 130 { names.push(der_bytes(b, v.start, v.end)) } else { names };
+    names' = if v.tag == 130 { names.push(b.slice(v.start, v.end)) } else { names };
     p' = v.end;
   };
   if seq.tag == 48 && seq.end == oct.end && seq.start < seq.end && lp.ok { lp.names } else {
@@ -224,29 +205,31 @@ local der_dns(b: [int], oct: DerItem) -> [[int]] | #tlsBadCertificate {
 
 /// Returns the wrapped extension OCTET STRING. A present critical flag must be DER TRUE.
 local der_extension_value(b: [int], e: DerItem, oid: DerItem) -> DerItem {
-  field = der_next(b, oid, e);
+  field = der_read(b, oid.end, e.end);
   critical = field.tag == 1;
-  val = if critical { der_next(b, field, e) } else { field };
+  val = if critical { der_read(b, field.end, e.end) } else { field };
   if e.tag == 48
     && oid.tag == 6
     && val.tag == 4
     && val.end == e.end
-    && (!critical || der_size(field) == 1 && der_at(b, field.start) == 255) { val } else { der_bad(e.end) }
+    && (!critical || der_size(field) == 1 && der_at(b, field.start) == 255) { val } else {
+    DerItem(tag: -1, start: e.end, end: e.end)
+  }
 }
 
 /// Validates the v3 extension list and decodes SAN once after checking all OIDs for duplicates.
 local der_extensions(b: [int], wrapper: DerItem) -> [[int]] | #tlsBadCertificate {
-  seq = der_child(b, wrapper);
+  seq = der_read(b, wrapper.start, wrapper.end);
   end = seq.end;
   lp = loop {
     initial .p = seq.start;
-    initial .san = der_item(0, 0, 0);
+    initial .san = DerItem(tag: 0, start: 0, end: 0);
     initial seen: Map([int], bool) = Map();
     while p >= 0 && p < end;
     e = der_read(b, p, end);
-    oid = der_child(b, e);
+    oid = der_read(b, e.start, e.end);
     val = der_extension_value(b, e, oid);
-    id = der_bytes(b, oid.start, oid.end);
+    id = b.slice(oid.start, oid.end);
     p' = if val.tag < 0 || seen.contains(id) { -1 } else { e.end };
     san' = if id == [85, 29, 17] { val } else { san };
     seen' = seen.set(id, true);
@@ -277,30 +260,34 @@ tls_parse_certificate(b: [int]) -> TlsCertificate | #tlsBadCertificate {
 local der_certificate_dns(b: [int], spki: DerItem, tbs: DerItem, version: int) -> [[int]]
   | #tlsBadCertificate {
   if spki.end == tbs.end { [] } else {
-    ext = der_next(b, spki, tbs);
+    ext = der_read(b, spki.end, tbs.end);
     if version != 2 || ext.end != tbs.end { #tlsBadCertificate } else { der_extensions(b, ext) }
   }
 }
 
 /// Decodes a bounded TLS certificate after octet validation.
 local der_certificate_body(b: [int]) -> TlsCertificate | #tlsBadCertificate {
-  cert = der_child(b, der_item(48, 0, b.len()));
-  tbs = der_child(b, cert);
-  algo = der_next(b, tbs, cert);
-  signature = der_next(b, algo, cert);
-  first = der_child(b, tbs);
-  version = der_child(b, first);
-  serial = if first.tag == 160 { der_next(b, first, tbs) } else { first };
-  sig = der_next(b, serial, tbs);
-  issuer = der_next(b, sig, tbs);
-  validity = der_next(b, issuer, tbs);
-  subject = der_next(b, validity, tbs);
-  spki = der_next(b, subject, tbs);
-  pk_alg = der_child(b, spki);
-  key = der_next(b, pk_alg, spki);
+  cert = der_read(
+    b,
+    DerItem(tag: 48, start: 0, end: b.len()).start,
+    DerItem(tag: 48, start: 0, end: b.len()).end,
+  );
+  tbs = der_read(b, cert.start, cert.end);
+  algo = der_read(b, tbs.end, cert.end);
+  signature = der_read(b, algo.end, cert.end);
+  first = der_read(b, tbs.start, tbs.end);
+  version = der_read(b, first.start, first.end);
+  serial = if first.tag == 160 { der_read(b, first.end, tbs.end) } else { first };
+  sig = der_read(b, serial.end, tbs.end);
+  issuer = der_read(b, sig.end, tbs.end);
+  validity = der_read(b, issuer.end, tbs.end);
+  subject = der_read(b, validity.end, tbs.end);
+  spki = der_read(b, subject.end, tbs.end);
+  pk_alg = der_read(b, spki.start, spki.end);
+  key = der_read(b, pk_alg.end, spki.end);
   oid = der_algorithm(b, pk_alg);
-  a = der_child(b, validity);
-  z = der_next(b, a, validity);
+  a = der_read(b, validity.start, validity.end);
+  z = der_read(b, a.end, validity.end);
   before = der_time(b, a);
   after = der_time(b, z);
   cn = der_name(b, subject);
@@ -312,7 +299,7 @@ local der_certificate_body(b: [int]) -> TlsCertificate | #tlsBadCertificate {
     || !der_bits(b, signature)
     || signature.end != cert.end
     || sig.tag != 48
-    || der_bytes(b, sig.start, sig.end) != der_bytes(b, algo.start, algo.end)
+    || b.slice(sig.start, sig.end) != b.slice(algo.start, algo.end)
     || first.tag == 160
       && (version.tag != 2 || version.end != first.end || der_size(version) != 1 || ver < 1 || ver > 2)
     || !der_serial(b, serial)
@@ -329,12 +316,12 @@ local der_certificate_body(b: [int]) -> TlsCertificate | #tlsBadCertificate {
     match der_certificate_dns(b, spki, tbs, ver) {
       #tlsBadCertificate -> #tlsBadCertificate,
       names -> TlsCertificate(
-        cn: der_bytes(b, cn.start, cn.end),
+        cn: b.slice(cn.start, cn.end),
         dns: names,
         before:,
         after:,
-        algorithm: der_bytes(b, oid.start, oid.end),
-        public_key: der_bytes(b, key.start + 1, key.end),
+        algorithm: b.slice(oid.start, oid.end),
+        public_key: b.slice(key.start + 1, key.end),
       ),
     }
   }
