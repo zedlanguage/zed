@@ -470,4 +470,34 @@ fn compact_ddg_ranks_transitively_prunes_invalidated_entries() {
     let (out, _) = compact_module_with_node_map(&mut m, &mut batch);
     validate_module(&out).expect("valid");
     assert_eq!(out.ddg_ranks.len(), 6);
+
+    // Also cover LoadParam rank precedence and transitive queue cascade drop.
+    let mut b2 = ModuleBuilder::new();
+    let (_, r2, q2) = b2
+        .begin_function(
+            it.intern("lp_cascade"),
+            &[ParamSpec::new(f_int.clone())],
+            true,
+            sp,
+        )
+        .expect("fn2");
+    let (_, lp) = b2.emit_load_param(r2, 0, f_int.clone(), sp).expect("lp");
+    let (_, a1) = b2
+        .emit_prim(r2, PrimOp::Neg, &[lp], f_int.clone(), sp)
+        .expect("a1");
+    let (_, a2) = b2.emit_prim(r2, PrimOp::Neg, &[a1], f_int, sp).expect("a2");
+    b2.set_region_results(r2, &[a2]).expect("res2");
+    let mut m2 = b2.finish();
+    // q2 has rank 5 (invalid > lp rank 1), so lp drops -> cascades to a1 -> cascades to a2!
+    for (v, r) in [(q2[0], 5), (lp, 1), (a1, 2), (a2, 3)] {
+        m2.ddg_ranks.push(ValueDdgRank::new(
+            v,
+            None,
+            DdgEdgeRank::Tier1Static,
+            VersionRank::new(0, r),
+        ));
+    }
+    let mut batch2 = EditBatch::new(&m2);
+    let (out2, _) = compact_module_with_node_map(&mut m2, &mut batch2);
+    assert_eq!(out2.ddg_ranks.len(), 1);
 }
