@@ -323,6 +323,13 @@ zed_jit_array_slice_owned(heap: RtHeap, atoms: AtomTable, arr: Word, start_w: Wo
   }
 }
 
+/// Counts Unicode scalar values in valid UTF-8 [bs].
+local utf8_char_count(bs: [int]) -> int = loop i {
+  initial .n = 0;
+  while i < bs.len;
+  n' = if is_utf8_cont_byte(bs[i] else #outOfBounds -> 0) then n else n + 1;
+}.n;
+
 /// Returns the length of any tuple, array, `PVec`, `PMap`, `PSet`, `Bytes`, `Record`, `PamSeq`, or `Rope`.
 ///
 /// ## Params
@@ -331,13 +338,7 @@ zed_jit_array_slice_owned(heap: RtHeap, atoms: AtomTable, arr: Word, start_w: Wo
 /// - [w]: Target collection or string word.
 ///
 /// ## Returns
-/// Length integer `Word` or failure atom `Word`. Counts Unicode scalar values in valid UTF-8 [bs].
-local utf8_char_count(bs: [int]) -> int = loop i {
-  initial .n = 0;
-  while i < bs.len;
-  n' = if is_utf8_cont_byte(bs[i] else #outOfBounds -> 0) then n else n + 1;
-}.n;
-
+/// Length integer `Word` or failure atom `Word`.
 zed_jit_len(heap: RtHeap, atoms: AtomTable, w: Word) -> Word {
   match user_atom_id_of(heap, w) {
     #some(_) -> w,
