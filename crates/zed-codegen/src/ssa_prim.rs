@@ -27,12 +27,9 @@ use crate::ssa_fast_div::{
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
 use crate::ssa_niche_pair::{emit_tuple_get_or_niched, emit_tuple_make_or_niched};
-use crate::ssa_par_fold::try_emit_par_fold;
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_restitute::has_dismantle_take;
-use crate::ssa_rt_compile::try_emit_r7_prim;
-use crate::str_ops::try_emit_str_prim;
 
 /// Encodes a scalar/boxed [`PrimOp`] into its C-ABI `u32` opcode (`Backend` error otherwise).
 pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
@@ -227,8 +224,8 @@ pub fn emit_prim<M: Module>(
             opt.elide_bounds,
         )?
         .or_else(|| try_emit_r3_join_prim(fl, nid, op, inputs, out_repr))
-        .or_else(|| try_emit_str_prim(fl, op, inputs, out_repr))
-        .or_else(|| try_emit_par_fold(fl, op, inputs, out_repr))
+        .or_else(|| crate::str_ops::try_emit_str_prim(fl, op, inputs, out_repr))
+        .or_else(|| crate::ssa_par_fold::try_emit_par_fold(fl, op, inputs, out_repr))
         .or_else(|| crate::ssa_dbsp::try_emit_dbsp_prim(fl, op, inputs, out_repr))
         .or_else(|| crate::ssa_gen::try_emit_gen_prim(fl, nid, op, inputs, out_repr))
         .or_else(|| try_emit_keypath_prim(fl, op, inputs, out_repr))
