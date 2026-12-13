@@ -188,19 +188,21 @@ local add_apply_tag_edges(
   #indirect -> e,
 };
 
-/// Adds the edges of one node, mirroring `collect_node_tag_edges`.
+/// Adds branch-forwarding edges for `#gamma` or `#parBool` node [nid] across [branches] in [m].
 ///
 /// ## Params
 /// - [m]: Target `ZirModule`.
 /// - [hubs]: Active [HubLayout](consume_hubs.zed).
 /// - [e]: Edge list.
-/// - [rid]: Enclosing region.
-/// - [reg]: Enclosing region record.
-/// - [nid]: Node handle.
+/// - [nid]: Branch node handle.
+/// - [kind]: Branch node kind.
+/// - [branches]: Branch region span.
+/// - [ins]: Branch node inputs.
+/// - [outs]: Branch node outputs.
+/// - [plain]: Non-cyclic tag forwarding configuration.
 ///
 /// ## Returns
-/// The extended edge list. Adds branch-forwarding edges for `#gamma` or `#parBool` node [nid] across
-/// [branches] in [m].
+/// The extended edge list.
 local add_branch_tag_edges(
   m: ZirModule,
   hubs: HubLayout,

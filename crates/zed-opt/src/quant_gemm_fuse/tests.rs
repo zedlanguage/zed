@@ -1,11 +1,12 @@
 //! Unit tests for the fused quantized micro-kernel executors and error bounds.
 
+use zed_intern::SymId;
 use zed_num::{Int, Rat};
 use zed_span::Span;
 use zed_zir::ml_kernel::{KernelShape, QuantFormat, QuantKernelPlan, ReductionOrder};
 use zed_zir::{
     ConstId, ConstVal, EdgeFact, IdSpan, ModuleBuilder, Node, NodeId, NodeKind, ParamSpec, PrimOp,
-    Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule,
+    Region, RegionId, RegionKind, ValueDef, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 use super::{
@@ -483,25 +484,11 @@ fn ml_view_edge_queries_are_total() {
     assert!(ev.free_uses(RegionId(99_999)).is_empty());
     // Cover split_mul pred(l) branch and both-false None branch.
     let mut bmul = ModuleBuilder::new();
-    let (_, rmul, pmul) = bmul
-        .begin_function(
-            SymId(77),
-            &[
-                ParamSpec::new(EdgeFact::typed(ZirType::Int)),
-                ParamSpec::new(EdgeFact::typed(ZirType::Int)),
-            ],
-            true,
-            sp,
-        )
-        .expect("rmul");
+    let ifact = EdgeFact::typed(ZirType::Int);
+    let ps = [ParamSpec::new(ifact.clone()), ParamSpec::new(ifact.clone())];
+    let (_, rmul, pmul) = bmul.begin_function(SymId(77), &ps, true, sp).expect("rmul");
     let (_, mv) = bmul
-        .emit_prim(
-            rmul,
-            PrimOp::Mul,
-            &[pmul[0], pmul[1]],
-            EdgeFact::typed(ZirType::Int),
-            sp,
-        )
+        .emit_prim(rmul, PrimOp::Mul, &[pmul[0], pmul[1]], ifact, sp)
         .expect("mv");
     bmul.set_region_results(rmul, &[mv]).expect("rmr");
     let mmul = bmul.finish();

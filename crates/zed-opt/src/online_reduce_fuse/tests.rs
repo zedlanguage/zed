@@ -290,7 +290,7 @@ fn builder_of_and_ml_view_cover_direct_apply_const_acc_and_forwarded_gamma() {
         .expect("th");
     // Wrap th_outs[0] in a Gamma forwarding it as a RegionParam (covers loop_of Gamma forwarding!)
     let (_, ct) = b
-        .emit_const(r_mk, ConstVal::Bool(true), bool_f, sp)
+        .emit_const(r_mk, ConstVal::Bool(true), bool_f.clone(), sp)
         .expect("ct");
     let (g0, g0p) = b
         .create_region(RegionKind::GammaBranch, &[ParamSpec::new(arr_f.clone())])
