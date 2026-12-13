@@ -11,7 +11,7 @@ use zed_diag::{TargetBlocker, TargetBlockerStage};
 use zed_hash::{Digest, Hasher};
 
 use crate::agent_json::JsonWriter;
-use crate::agent_targets::{find_backend_spec, find_target_spec};
+use crate::agent_targets::{TargetSpec, find_backend_spec, find_target_spec};
 
 /// Canonical zero-external-SDK release cross-compilation target triple.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -428,6 +428,27 @@ pub(crate) fn write_release_targets_json(w: &mut JsonWriter) {
         w.end_obj();
     }
     w.end_arr();
+}
+
+/// Writes one [`TargetSpec`] capability matrix entry onto `w`.
+pub(crate) fn write_target_json(w: &mut JsonWriter, t: &TargetSpec) {
+    w.begin_obj();
+    w.field_str("id", t.id);
+    w.field_str("atom", t.atom);
+    w.field_str("default_backend", t.default_backend);
+    w.field_str("lifecycle", t.lifecycle);
+    w.field_opt_str("required_mode", t.required_mode);
+    w.begin_field_obj("ports");
+    w.field_str("stdio", t.ports.stdio);
+    w.field_str("fs", t.ports.fs);
+    w.field_str("clock", t.ports.clock);
+    w.field_str("net", t.ports.net);
+    w.field_str("process_signals", t.ports.process_signals);
+    w.field_str("foreign_c_abi", t.ports.foreign_c_abi);
+    w.field_str("gpu_buffer", t.ports.gpu_buffer);
+    w.field_str("fifo_pin_mmio", t.ports.fifo_pin_mmio);
+    w.end_obj();
+    w.end_obj();
 }
 
 /// Appends the 7 zero-external-SDK release targets to a plain-text `zedc targets` report.

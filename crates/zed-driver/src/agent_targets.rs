@@ -435,7 +435,7 @@ pub fn render_targets_report(json: bool) -> String {
     w.end_arr();
     w.begin_field_arr("targets");
     for t in SEVEN_TARGETS {
-        write_target_json(&mut w, t);
+        crate::agent_targets_triples::write_target_json(&mut w, t);
     }
     w.end_arr();
     crate::agent_targets_triples::write_release_targets_json(&mut w);
@@ -478,26 +478,6 @@ fn render_targets_plain(tc: &ToolchainReadiness) -> String {
     }
     crate::agent_targets_triples::append_release_targets_plain(&mut out);
     out.trim_end_matches('\n').to_owned()
-}
-
-fn write_target_json(w: &mut JsonWriter, t: &TargetSpec) {
-    w.begin_obj();
-    w.field_str("id", t.id);
-    w.field_str("atom", t.atom);
-    w.field_str("default_backend", t.default_backend);
-    w.field_str("lifecycle", t.lifecycle);
-    w.field_opt_str("required_mode", t.required_mode);
-    w.begin_field_obj("ports");
-    w.field_str("stdio", t.ports.stdio);
-    w.field_str("fs", t.ports.fs);
-    w.field_str("clock", t.ports.clock);
-    w.field_str("net", t.ports.net);
-    w.field_str("process_signals", t.ports.process_signals);
-    w.field_str("foreign_c_abi", t.ports.foreign_c_abi);
-    w.field_str("gpu_buffer", t.ports.gpu_buffer);
-    w.field_str("fifo_pin_mmio", t.ports.fifo_pin_mmio);
-    w.end_obj();
-    w.end_obj();
 }
 
 fn tool_on_path(bin: &str) -> bool {
