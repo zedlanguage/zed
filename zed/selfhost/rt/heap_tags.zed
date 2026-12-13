@@ -131,6 +131,7 @@ obj_tag_flat_f64() -> int = 21;
 /// ## Returns
 /// Object tag `22`.
 obj_tag_flat_map() -> int = 22;
+
 /// Fixed byte size of the C-ABI `RcHeader` (`24` bytes).
 ///
 /// ## Returns
