@@ -43,6 +43,8 @@
       ]
     },
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "bijective-refinement-packing",
       "title": "Bijective Packing & Refinement",
       "description": "Two bounded bytes `int[0..=255]` pack bijectively into a single `int[0..=65535]` and unpack with zero loss.",

@@ -44,6 +44,8 @@
       ]
     },
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "reactive-incremental-dag",
       "title": "Incremental Change Propagation",
       "description": "Slide the raw sensor reading within the same bucket (40..49) and notice how the downstream band and total stay unchanged.",

@@ -5,79 +5,110 @@ import { highlightZed } from './highlight.js';
 
 export const SHOWCASE_EXAMPLES = [
   {
-    id: 'failures',
-    tab: 'No Crashes',
-    kicker: 'Exact types + failures as values',
-    title: 'Division by zero and bad ranges caught before your program runs',
+    id: 'loops-records',
+    tab: '1. Loops & Records',
+    kicker: 'Lesson 1 · Pure expressions, records & loop generations',
+    title: 'Clear state transitions with acc\' and dot-exposed .total\'',
     blurb:
-      'Types are sets of values (int[1..] means "1 or more"), and anything that can fail says so in its type. You handle failures with a short else clause, right where they happen: no exceptions, no nulls, no surprises.',
-    topicAnchor: '#showcase-types-failures',
-    topicLabel: 'Try exact types live',
-    expected: 'int:70',
-    output: '70',
-    code: `// Failure is part of the type: no exceptions, no nulls.
-safeRatio(num: int, den: int) -> int | #divByZero = num div den;
+      'Values never secretly mutate. In a loop, write a trailing acc\' to return one scalar value, or dot-expose .total\' and .count\' to return a named record — both compile to tight register loops with zero heap allocations.',
+    topicAnchor: '#showcase-overview',
+    topicLabel: 'Try loop generations live',
+    expected: 'int:185',
+    output: '185',
+    code: `// Loop generations: trailing \`acc'\` returns one value; dot-exposed \`.total'\` returns a record.
+sumTriples(n: int[1..]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  acc' = acc + (i + 1) * 3;
+  acc'
+};
 
-// Types are sets of values: \`scale\` can only be 1 or more.
-scaledRatio(a: int, b: int, scale: int[1..]) -> int {
-  q = safeRatio(a, b) else #divByZero -> 0;
-  q * scale
-}
+tally(n: int[1..]) = loop i {
+  initial .total = 0;
+  initial .count = 0;
+  while i < n;
+  .total' = total + (i + 1) * 10;
+  .count' = count + 1;
+};
 
-main() -> int = scaledRatio(42, 6, 10) + scaledRatio(42, 0, 10);`,
+main() -> int {
+  stats = tally(5);
+  sumTriples(4) + stats.total + stats.count
+}`,
   },
   {
     id: 'calculus',
-    tab: 'Units & Calculus',
-    kicker: 'Physical units + built-in symbolic calculus',
+    tab: '2. Units & Calculus',
+    kicker: 'Lesson 2 · Exact numbers, SI units & native symbolic calculus',
     title: 'derivative() knows that meters per second is a speed',
     blurb:
-      'Attach real units to ordinary numbers and differentiate ordinary functions. Zed computes the exact derivative symbolically, derives its unit (m to m s^-1), checks everything at compile time, and then erases the units: the running code is a single multiply.',
+      'Attach real SI units to ordinary numbers and differentiate, simplify, or integrate ordinary functions. Zed computes exact symbolic calculus, propagates units (m to m s^-1 to m s^-2) at compile time, and erases the units so the binary runs a single multiply.',
     topicAnchor: '#showcase-ad-proofs-ffi',
     topicLabel: 'Try calculus with units live',
     expected: 'f64:0x403d6e147ae147ae',
     output: '29.43 (m/s)',
-    code: `// Position in meters as a function of time in seconds.
+    code: `// Distance in meters as a function of time in seconds.
 fall(t: f64 with units("s")) -> f64 with units("m") =
   0.5 * (9.81 with units("m s^-2")) * t * t;
 
 main() -> f64 {
-  // Exact symbolic derivative; its unit is inferred as m s^-1.
+  // Exact symbolic derivative; Zed infers its unit as m s^-1.
   velocity = derivative(fall);
   velocity(3.0 with units("s"))
 }`,
   },
   {
-    id: 'parallel',
-    tab: 'Zero-Lock Multicore',
-    kicker: 'Proved acyclic dependency graphs',
-    title: 'Independent work runs on every core, with no locks and no races',
+    id: 'binary-codecs',
+    tab: '3. Binary Codecs',
+    kicker: 'Lesson 3 · Lossless bidirectional binary grammars',
+    title: 'Pack and decode TCP/IP headers with checked bit ranges',
     blurb:
-      'Values never change after they are created, so the compiler proves which work is independent and spreads it across cores automatically. Totals combine in a fixed tree order, so 1 core and 64 cores give bit-identical answers.',
-    topicAnchor: '#ddg-parallelism',
-    topicLabel: 'Explore automatic parallelism',
-    expected: 'int:1463',
-    output: '1463',
-    code: `summarize(xs: [int]) {
-  .count = xs.len;
-  // Fixed-order tree reduction: same bits on 1 core or 64.
-  .sum = xs >< (+) else #empty -> 0;
+      'Define wire layouts once with exact integer ranges (int[0..=65535]) or declarative binary grammars. Zed checks every field width and round-trip so packet encoders and decoders stay lossless and never overflow.',
+    topicAnchor: '#c-ffi-dlpack',
+    topicLabel: 'Try the TCP/IP codec live',
+    expected: 'int:8523',
+    output: '8523',
+    code: `// Lossless bidirectional TCP port + flags codec: pack to wire bits, decode back identically.
+packTcp(src: int[0..=65535], dst: int[0..=65535], syn: bool, ack: bool) -> int {
+  flags = (if syn then 2 else 0) + (if ack then 16 else 0);
+  shl(src, 24) + shl(dst, 8) + flags
 }
 
 main() -> int {
-  // Neither call reads the other: Zed may run them in parallel.
-  left = summarize([1, 2, 3, 4]);
-  right = summarize([10, 20, 30]);
-  (left.count + left.sum) * 100 + (right.count + right.sum)
+  wire = packTcp(443, 8080, true, true);
+  src = bitAnd(shr(wire, 24), 65535);
+  dst = bitAnd(shr(wire, 8), 65535);
+  src + dst
 }`,
   },
   {
+    id: 'parallel-wavefronts',
+    tab: '4. Parallel Wavefronts',
+    kicker: 'Lesson 4 · Automatic parallelism & declarative recurrences',
+    title: 'Write the table equation; Zed parallelizes each diagonal',
+    blurb:
+      'Write dynamic programming tables like grid routes or edit distance as a single recurrence equation. Because cells on the same diagonal never depend on each other, Zed runs them across cores automatically with zero locks and bit-identical answers.',
+    topicAnchor: '#indexed-families',
+    topicLabel: 'Explore wavefront tables live',
+    expected: 'int:70',
+    output: '70',
+    code: `// Declarative 2D wavefront recurrence: cells on the same diagonal run in parallel automatically.
+countPaths(rows: int[1..=8], cols: int[1..=8]) -> int {
+  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]
+    with paths[0][c in 0..=cols] = 1,
+    paths[r in 1..=rows][0] = 1;
+  paths[rows][cols] else #notFound -> 0
+}
+
+main() -> int = countPaths(rows: 4, cols: 4);`,
+  },
+  {
     id: 'partial-evaluation',
-    tab: 'Runs at Compile Time',
-    kicker: 'Universal partial evaluation',
+    tab: '5. Partial Evaluation',
+    kicker: 'Lesson 5 · Partial evaluation unifying everything',
     title: 'One pure function: folded, baked into a table, or run live',
     blurb:
-      'There is no separate compile-time dialect. Whenever a function\'s inputs are already known, the compiler simply runs it: constants fold, a 256-entry lookup table is baked into the binary, proved checks vanish, and the runtime itself is specialized for each target.',
+      'There is no separate compile-time dialect. Whenever inputs are known, Zed runs the function early: constants fold, a 256-entry lookup table is baked into the binary, proved checks vanish, and flags like --single-core, --no-threads, or --freestanding prune unused runtime code.',
     topicAnchor: '#interleaved-pe',
     topicLabel: 'See partial evaluation live',
     expected: 'int:256',
@@ -96,21 +127,49 @@ main() -> int {
 }`,
   },
   {
-    id: 'security',
-    tab: 'Constant-Time Secrets',
-    kicker: '@cryptosafe + secret taint',
-    title: 'Secrets can never steer a branch or a memory lookup',
+    id: 'ports-security',
+    tab: '6. Ports & @cryptosafe',
+    kicker: 'Lesson 6 · Capability ports, deterministic replay & @cryptosafe',
+    title: 'Explicit I/O ports and branch-free constant-time secrets',
     blurb:
-      'Mark a function @cryptosafe and a value as secret, and Zed guarantees the secret never controls a jump, a loop, or a table index. An if on a secret compiles to a branch-free select, closing timing side channels.',
+      'Only functions given a capability port (like m.stdout) can talk to the outside world, making deterministic record-and-replay effortless. Add @cryptosafe and taint(#secret) so secrets compile to branch-free selects and can never leak through timing.',
     topicAnchor: '#showcase-units-security',
     topicLabel: 'Try @cryptosafe live',
     expected: 'int:49',
     output: '49',
-    code: `@cryptosafe
-selectShare(bit: bool with taint(#secret), a: int[0..=255], b: int[0..=255]) -> int =
-  if bit then a else b;  // compiled branch-free: timing never reveals \`bit\`
+    code: `// Only functions that receive a port can perform I/O; @cryptosafe forbids secret branches.
+@cryptosafe
+selectShare(secretBit: bool with taint(#secret), a: int[0..=255], b: int[0..=255]) -> int =
+  if secretBit then a else b;
 
-main() -> int = selectShare(true, 42, 7) + selectShare(false, 42, 7);`,
+main(m: MainArgs) -> int {
+  share = selectShare(true, 42, 7) + selectShare(false, 42, 7);
+  m.stdout <- "deterministic replay ok\\n";
+  share
+}`,
+  },
+  {
+    id: 'numerics-targets',
+    tab: '7. GPU Numerics & Targets',
+    kicker: 'Lesson 7 · 15-float GPU/CPU family, sub-byte ints & 7 native targets',
+    title: 'Exact fractions, sub-byte ranges & zero-SDK cross-compilation',
+    blurb:
+      'From exact rat fractions and 4-bit / ternary domains up to 15 GPU/CPU float formats (f4e2m1 through f128), Zed checks every bit width and cross-compiles natively to Linux, macOS, Windows (x86_64 & aarch64), and WASI with no external SDK.',
+    topicAnchor: '#numbers-strings',
+    topicLabel: 'Explore exact & sub-byte numerics',
+    expected: 'int:25',
+    output: '25',
+    code: `// Sub-byte range domains + exact fractions + target-specialized code generation.
+type Nibble = int[0..=15];
+type Trit = int[-1..=1];
+
+scaleWeight(x: Nibble, w: Trit) -> int = x * w;
+
+main() -> int {
+  exact = (1r / 10r + 2r / 10r) == (3r / 10r);
+  bonus = @equivalent if target::has_intrinsic("bit.popcount") { 10 } else { 10 };
+  scaleWeight(15, 1) + (if exact then bonus else 0)
+}`,
   },
 ];
 

@@ -28,9 +28,9 @@
           "bfsLevel": 0,
           "summary": "Write clean, readable code like a modern scripting language and get tiny, fast native programs — with no null pointers, no surprise exceptions, and no garbage-collector pauses.",
           "highlights": [
-            "Clean, expression-oriented syntax that stays easy to read as programs grow.",
+            "Clean, expression-oriented syntax with explicit loop generations (`acc'` for a single value, `.total'` for a named record).",
             "Division by zero, out-of-range indexes, and unit mix-ups are caught before your program ever runs.",
-            "Compiles to standalone native programs under 1 MB — or runs right here in your browser."
+            "Compiles to standalone native programs under 1 MB across 7 targets — or runs right here in your browser."
           ],
           "example": {
             "code": "//@control cutoff slider min=0 max=10 step=1 label=\"Score cutoff\"\n//@control bonus checkbox label=\"Add +3 bonus per match\"\n//@output result meter label=\"Total score\" min=0 max=60 unit=\"pts\"\nscoreReading(reading: int, cutoff: int, bonus: bool) -> int = {\n  extra = if bonus then 3 else 0;\n  if reading > cutoff then reading * 2 + extra else 0\n};\n\nmain() -> int = {\n  readings = [2, 4, 6, 9, 10];\n  cutoff = 4;\n  bonus = true;\n  r = loop i {\n    initial .total = 0;\n    while i < readings.len;\n    val = readings[i] else #outOfBounds -> 0;\n    total' = total + scoreReading(reading: val, cutoff:, bonus:);\n  };\n  r.total\n};",
@@ -127,13 +127,13 @@
         {
           "id": "showcase-units-security",
           "anchor": "#showcase-units-security",
-          "title": "Physical Units & Constant-Time Security",
+          "title": "Physical Units, Capability Ports & Constant-Time Security",
           "bfsLevel": 0,
-          "summary": "Attach real physical units (meters, seconds, °C) or secrecy rules (`@cryptosafe`) to ordinary values. Zed checks them all before your program runs — and then erases them, so they cost nothing at runtime.",
+          "summary": "Attach real physical units (meters, seconds, °C) or secrecy rules (`@cryptosafe`) to ordinary values, and isolate all I/O behind replayable capability ports. Zed checks everything before your program runs — and erases the annotations at runtime.",
           "highlights": [
             "Divide meters by seconds and Zed knows the answer is a speed (`m s^-1`); add meters to seconds and it refuses.",
             "Temperatures done right: a reading in °C plus a change in K is a new reading — but adding two readings is rejected.",
-            "`@cryptosafe` guarantees secret values never steer a branch or a memory lookup, closing timing side channels."
+            "`@cryptosafe` guarantees secret values never steer a branch or a memory lookup, while capability ports keep I/O explicit and replayable."
           ],
           "example": {
             "code": "//@control meters slider min=50 max=400 step=50 label=\"Sprint distance\" unit=\"m\"\n//@control seconds slider min=5 max=60 step=1 label=\"Finish time\" unit=\"s\"\n//@control celsius slider min=-10 max=40 step=1 label=\"Track temperature\" unit=\"°C\"\n//@output speed number label=\"Average speed\" unit=\"m/s\" digits=3\n//@output accel number label=\"Steady acceleration needed\" unit=\"m/s²\" digits=3\n//@output warmed number label=\"Track after the sun adds +6 K\" unit=\"°C\" digits=3\n//@output kelvin number label=\"Same temperature in kelvin\" unit=\"K\" digits=3\nmain() = {\n  meters = 100;\n  seconds = 10;\n  celsius = 18;\n  distance = f64(meters) with units(\"m\");\n  time = f64(seconds) with units(\"s\");\n  // m / s -> m s^-1, and 2 m / s^2 -> m s^-2: Zed derives every unit for you.\n  .speed = distance / time;\n  .accel = 2.0 * distance / (time * time);\n  // °C is a *reading* on a scale; +6 K is a *change*. Reading + change = reading.\n  track = f64(celsius) with units(\"degC\");\n  .warmed = track + (6.0 with units(\"K\"));\n  .kelvin = warmed.to(\"K\");\n};",
@@ -239,11 +239,11 @@
           "anchor": "#showcase-ad-proofs-ffi",
           "title": "Built-In Calculus That Understands Units",
           "bfsLevel": 0,
-          "summary": "Differentiate ordinary Zed functions with `derivative` and `gradient` — exact answers, no approximation, and the physical units follow along: the derivative of meters over seconds is automatically meters per second.",
+          "summary": "Differentiate, simplify, and integrate ordinary Zed functions with `derivative`, `gradient`, `simplify`, and `integral` — exact answers, no approximation, and physical units follow along automatically.",
           "highlights": [
-            "`derivative(fall)` turns a position function into a velocity function — exactly, not by finite-difference guessing.",
-            "Units flow through calculus: `m` → `m s^-1` → `m s^-2`, all checked at compile time.",
-            "`gradient` returns every partial derivative at once — the slope of kinetic energy with respect to speed comes out in `kg m s^-1`: momentum!"
+            "`derivative(fall)` turns a distance function into a velocity function — exactly, not by finite-difference guessing.",
+            "Units flow through calculus: `m` → `m s^-1` → `m s^-2`, all checked at compile time and erased before runtime.",
+            "`gradient`, `simplify(..., laws: #reals)`, and `integral` are built into the same compiler — zero external math libraries."
           ],
           "example": {
             "code": "//@control seconds slider min=0 max=10 step=1 label=\"Time since the drop\" unit=\"s\"\n//@control gravity radio options=\"9.81:Earth|1.62:Moon|3.71:Mars|24.79:Jupiter\" label=\"Where are we?\"\n//@output fallen number label=\"Distance fallen\" unit=\"m\" digits=3\n//@output speed number label=\"Speed = derivative(fall)\" unit=\"m/s\" digits=3\n//@output accel number label=\"Acceleration = derivative(derivative(fall))\" unit=\"m/s²\" digits=3\ngravity = 9.81;\n\n// An ordinary function of time (seconds) that returns a distance (meters).\nfall(t: f64 with units(\"s\")) -> f64 with units(\"m\") =\n  0.5 * (gravity with units(\"m s^-2\")) * t * t;\n\nmain() = {\n  seconds = 3;\n  at = f64(seconds) with units(\"s\");\n  // `derivative` is built in: Zed differentiates `fall` symbolically, and the\n  // units come along for free: m -> m s^-1 -> m s^-2.\n  velocity = derivative(fall);\n  acceleration = derivative(velocity);\n  .fallen = fall(at);\n  .speed = velocity(at);\n  .accel = acceleration(at);\n};",
@@ -275,13 +275,13 @@
         {
           "id": "hello-ports",
           "anchor": "#hello-ports",
-          "title": "Programs & Capability Ports",
+          "title": "Programs, Capability Ports & Deterministic Replay",
           "bfsLevel": 1,
-          "summary": "In Zed, side effects never happen behind your back. A program that prints or reads files receives explicit \"ports\" through `main(m: MainArgs)` — every other function is pure.",
+          "summary": "In Zed, side effects never happen behind your back. A program that prints or reads files receives explicit \"ports\" through `main(m: MainArgs)` — every other function is pure, and recording port inputs lets you replay any run bit-for-bit.",
           "highlights": [
             "A function with no port parameter is guaranteed pure: it cannot print, touch the disk, or use the network.",
-            "Write to standard output with `m.stdout <- \"Hello, Zed!\\n\";`.",
-            "Because ports are ordinary arguments, testing code that does I/O needs no mocking framework."
+            "Write to standard output with `m.stdout <- \"Hello, Zed!\\n\";` — every port event is explicit and ordered.",
+            "Because all I/O flows through capability ports, deterministic record-and-replay testing needs no mocking framework."
           ],
           "example": {
             "code": "//@control greeting select options='\"Hello, Zed!\\n\":Hello, Zed!|\"Ready to build!\\n\":Ready to build!|\"Ports keep I/O explicit.\\n\":Ports keep I/O explicit.' label=\"Message to print\"\n//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Bytes written\" unit=\"bytes\"\nmain(m: MainArgs) -> int = {\n  greeting = \"Hello, Zed!\\n\";\n  m.stdout <- greeting;\n  greeting.byte_len\n};",
@@ -329,13 +329,13 @@
         {
           "id": "numbers-strings",
           "anchor": "#numbers-strings",
-          "title": "Exact Integers, Fractions, Floats & Text",
+          "title": "Exact Integers, GPU/CPU Floats, Fractions & Text",
           "bfsLevel": 1,
-          "summary": "Zed separates exact whole numbers (`int`), exact fractions (`rat`), IEEE floating-point numbers (`f64`), and UTF-8 text — with no surprising automatic conversions between them.",
+          "summary": "Zed spans exact whole numbers (`int`), exact fractions (`rat`), sub-byte integer domains (`u1`, `i4`, `u4`), all 15 GPU/CPU floating-point formats (`f4e2m1` through `f128`), and UTF-8 text — compiling cleanly across 7 native & WASI targets with no external SDK.",
           "highlights": [
-            "`int` arithmetic never silently wraps around or loses precision.",
+            "`int` arithmetic never silently wraps around or loses precision, and exact `rat` fractions make `1/10 + 2/10 == 3/10` true.",
             "Euclidean `mod` always gives a non-negative remainder, so clock and ring-buffer math just works.",
-            "Exact `rat` fractions make `1/10 + 2/10 == 3/10` true — unlike floating point."
+            "Native support for 15 GPU/CPU float formats (`f4e2m1`..`f128`), sub-byte ints, and zero-SDK cross-compilation to 7 targets."
           ],
           "example": {
             "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  ((hour + delta) mod 24) else #divByZero -> 0;\n\nmain() -> int = {\n  startHour = 2;\n  shiftHours = -5;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
@@ -1031,13 +1031,13 @@
         {
           "id": "c-ffi-dlpack",
           "anchor": "#c-ffi-dlpack",
-          "title": "Clean C Interop, Headers & Overflow Safety",
+          "title": "Lossless Binary Grammars, C Interop & Overflow Safety",
           "bfsLevel": 4,
-          "summary": "Export Zed functions to C and C++ with `@export(\"c\")`. Fixed-width integer types like `i32` are exact ranges, so Zed can prove that values crossing the boundary never overflow.",
+          "summary": "Write declarative, lossless bidirectional binary codecs (like TCP/IP headers) and export Zed functions to C and C++ with `@export(\"c\")`. Fixed-width integer types like `i32` and `u16` are exact ranges, so values crossing the boundary never overflow.",
           "highlights": [
             "`i32` is literally the range `int[-2147483648..=2147483647]`, so it maps straight onto C's `int32_t`.",
-            "Returning an unchecked `a + b` as `i32` is rejected, because the sum of two `i32` values can overflow.",
-            "Widening the result (`-> i64`) lets Zed prove the sum always fits — for every possible input."
+            "Declarative binary grammars define a wire layout once and derive both `.parseBytes` and `.serializeBytes` with lossless round-trip guarantees.",
+            "Widening `a + b` to `i64` lets Zed prove the sum always fits — for every possible `i32` input."
           ],
           "example": {
             "code": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = 30;\n  right = 12;\n  addSafe(a: left, b: right)\n};",
@@ -1093,11 +1093,11 @@
           "anchor": "#interleaved-pe",
           "title": "Universal Partial Evaluation",
           "bfsLevel": 5,
-          "summary": "One ordinary pure function can run while compiling, once at startup, or every time at runtime — Zed picks the earliest moment its inputs are known. Checks vanish, tables get precomputed, and even the runtime is tailored to each target.",
+          "summary": "One ordinary pure function can run while compiling, once at startup, or every time at runtime — Zed picks the earliest moment its inputs are known. Checks vanish, tables get precomputed, and flags like `--single-core`, `--no-threads`, and `--freestanding` prune away unused runtime code.",
           "highlights": [
             "No separate compile-time dialect: the same `brighten` function folds to a constant, fills a lookup table, or runs live.",
             "A 256-entry table is computed by the compiler and stored in the binary's read-only data — zero heap, zero startup cost.",
-            "Target knowledge is just another known input: single-core, Wasm, and kernel builds drop threads and the scheduler entirely."
+            "Dead-runtime pruning via partial evaluation: `--single-core`, `--no-threads`, and `--freestanding` strip threads, schedulers, and OS hooks completely."
           ],
           "example": {
             "code": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nmain() = {\n  reading = 200;\n  .folded = KNOWN;\n  .fromTable = TABLE[reading] else #outOfBounds -> 0;\n  .direct = brighten(reading);\n  .agree = fromTable == direct;\n};",

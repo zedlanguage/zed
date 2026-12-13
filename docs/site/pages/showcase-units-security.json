@@ -4,18 +4,19 @@
   "tierId": "showcase",
   "bfsLevel": 0,
   "anchor": "#showcase-units-security",
-  "title": "Physical Units & Constant-Time Security",
-  "summary": "Attach real physical units (meters, seconds, °C) or secrecy rules (`@cryptosafe`) to ordinary values. Zed checks them all before your program runs — and then erases them, so they cost nothing at runtime.",
+  "title": "Physical Units, Capability Ports & Constant-Time Security",
+  "summary": "Attach real physical units (meters, seconds, °C) or secrecy rules (`@cryptosafe`) to ordinary values, and isolate all I/O behind replayable capability ports. Zed checks everything before your program runs — and erases the annotations at runtime.",
   "highlights": [
     "Divide meters by seconds and Zed knows the answer is a speed (`m s^-1`); add meters to seconds and it refuses.",
     "Temperatures done right: a reading in °C plus a change in K is a new reading — but adding two readings is rejected.",
-    "`@cryptosafe` guarantees secret values never steer a branch or a memory lookup, closing timing side channels."
+    "`@cryptosafe` guarantees secret values never steer a branch or a memory lookup, while capability ports keep I/O explicit and replayable."
   ],
   "prerequisites": [
     "showcase-types-failures"
   ],
   "seeAlso": [
     "units-affine",
+    "hello-ports",
     "contracts-erased"
   ],
   "sections": [
@@ -30,7 +31,7 @@
     },
     {
       "heading": "Security: Secrets That Cannot Leak Through Timing",
-      "body": "Attackers can learn secrets just by timing how long code takes — if a secret bit decides which branch runs or which memory address is read. Mark a function `@cryptosafe` and a value `with taint(#secret)`, and Zed guarantees the secret can never steer control flow or memory access. An ordinary `if` on a secret is compiled into a branch-free \"select\": both sides are computed and the answer is picked without a jump.",
+      "body": "Attackers can learn secrets just by timing how long code takes — if a secret bit decides which branch runs or which memory address is read. Mark a function `@cryptosafe` and a value `with taint(#secret)`, and Zed guarantees the secret can never steer control flow or memory access. Combined with explicit capability ports (`MainArgs`) for deterministic replay, sensitive code stays both auditable and constant-time.",
       "keyPoints": [
         "Toggle the secret bit in the second tab — the result changes, but the machine code takes the same path every time.",
         "Using a secret as a table index is rejected at compile time (see the error example below), because cache timing would reveal it.",

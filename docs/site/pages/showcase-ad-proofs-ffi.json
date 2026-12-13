@@ -5,11 +5,11 @@
   "bfsLevel": 0,
   "anchor": "#showcase-ad-proofs-ffi",
   "title": "Built-In Calculus That Understands Units",
-  "summary": "Differentiate ordinary Zed functions with `derivative` and `gradient` — exact answers, no approximation, and the physical units follow along: the derivative of meters over seconds is automatically meters per second.",
+  "summary": "Differentiate, simplify, and integrate ordinary Zed functions with `derivative`, `gradient`, `simplify`, and `integral` — exact answers, no approximation, and physical units follow along automatically.",
   "highlights": [
-    "`derivative(fall)` turns a position function into a velocity function — exactly, not by finite-difference guessing.",
-    "Units flow through calculus: `m` → `m s^-1` → `m s^-2`, all checked at compile time.",
-    "`gradient` returns every partial derivative at once — the slope of kinetic energy with respect to speed comes out in `kg m s^-1`: momentum!"
+    "`derivative(fall)` turns a distance function into a velocity function — exactly, not by finite-difference guessing.",
+    "Units flow through calculus: `m` → `m s^-1` → `m s^-2`, all checked at compile time and erased before runtime.",
+    "`gradient`, `simplify(..., laws: #reals)`, and `integral` are built into the same compiler — zero external math libraries."
   ],
   "prerequisites": [
     "showcase-units-security"
@@ -30,12 +30,12 @@
       ]
     },
     {
-      "heading": "Gradients with a Different Unit per Input",
-      "body": "The second tab differentiates kinetic energy `E = ½ m v²` with respect to both mass and speed. The two answers have different units: joules per kilogram, and `kg m s^-1` — which is exactly momentum. Zed works this out by itself and would refuse to compile if you mixed them up.",
+      "heading": "Gradients, Symbolic Simplification & Exact Integrals",
+      "body": "The second tab differentiates kinetic energy `E = ½ m v²` with respect to both mass and speed — yielding joules per kilogram and `kg m s^-1` (momentum). The third tab shows `simplify(..., laws: #reals)` and `integral` working on ordinary functions: Zed asks for an explicit `laws: #reals` opt-in before applying real-number algebra to floating-point math, and computes exact antiderivatives directly.",
       "keyPoints": [
-        "The derivative with respect to speed is `m × v`: the momentum of the moving object.",
-        "Declare the wrong unit on a result (like meters for a speed) and the compiler stops you — see the error example below.",
-        "All unit bookkeeping is erased after checking, so the compiled code is pure floating-point math."
+        "The derivative of kinetic energy with respect to speed is `m × v`: the momentum of the moving object.",
+        "`integral((t: f64) -> 2.0 * t + 3.0, x, C)` evaluates the exact antiderivative `x² + 3x + C` symbolically.",
+        "Declare the wrong unit on a result (like meters for a speed) and the compiler stops you — see the error example below."
       ]
     }
   ],
@@ -45,7 +45,7 @@
       "parityCheck": false,
       "id": "calculus-falling-object",
       "title": "Falling object: distance → speed → acceleration",
-      "description": "Differentiate a position function twice; units go from m to m s^-1 to m s^-2 automatically.",
+      "description": "Differentiate a distance function twice; units go from m to m s^-1 to m s^-2 automatically.",
       "code": "//@control seconds slider min=0 max=10 step=1 label=\"Time since the drop\" unit=\"s\"\n//@control gravity radio options=\"9.81:Earth|1.62:Moon|3.71:Mars|24.79:Jupiter\" label=\"Where are we?\"\n//@output fallen number label=\"Distance fallen\" unit=\"m\" digits=3\n//@output speed number label=\"Speed = derivative(fall)\" unit=\"m/s\" digits=3\n//@output accel number label=\"Acceleration = derivative(derivative(fall))\" unit=\"m/s²\" digits=3\ngravity = 9.81;\n\n// An ordinary function of time (seconds) that returns a distance (meters).\nfall(t: f64 with units(\"s\")) -> f64 with units(\"m\") =\n  0.5 * (gravity with units(\"m s^-2\")) * t * t;\n\nmain() = {\n  seconds = 3;\n  at = f64(seconds) with units(\"s\");\n  // `derivative` is built in: Zed differentiates `fall` symbolically, and the\n  // units come along for free: m -> m s^-1 -> m s^-2.\n  velocity = derivative(fall);\n  acceleration = derivative(velocity);\n  .fallen = fall(at);\n  .speed = velocity(at);\n  .accel = acceleration(at);\n};",
       "expectedOutput": "record:{fallen=f64:0x4046128f5c28f5c2,speed=f64:0x403d6e147ae147ae,accel=f64:0x40239eb851eb851f}",
       "expectedTypes": [
@@ -62,6 +62,18 @@
       "expectedOutput": "record:{energy=f64:0x4022000000000000,perKg=f64:0x4012000000000000,momentum=f64:0x4018000000000000}",
       "expectedTypes": [
         "main: () -> {| energy: f64, momentum: f64, perKg: f64 |}"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "calculus-simplify-integral",
+      "title": "Symbolic simplify & integral",
+      "description": "Compute exact derivatives, simplify expressions with `laws: #reals`, and evaluate exact antiderivatives with `integral`.",
+      "code": "//@control x slider min=0 max=8 step=1 label=\"Evaluation point x\"\n//@control constant slider min=0 max=20 step=2 label=\"Integration constant C\"\n//@output slope number label=\"Exact derivative 2x + 3\" digits=2\n//@output simplified number label=\"Simplified (x + 1)^2 - 1\" digits=2\n//@output antideriv number label=\"Exact integral of (2t + 3) + C\" digits=2\ncurve(t: f64) -> f64 = t * t + 3.0 * t;\n\nmain() = {\n  x = 4;\n  constant = 2;\n  xf = f64(x);\n  cf = f64(constant);\n  rate = derivative(curve);\n  cleanFn = simplify((t: f64) -> (t + 1.0) * (t + 1.0) - 1.0, laws: #reals);\n  .slope = rate(xf);\n  .simplified = cleanFn(xf);\n  .antideriv = integral((t: f64) -> 2.0 * t + 3.0, xf, cf);\n};",
+      "expectedOutput": "record:{slope=f64:0x4026000000000000,simplified=f64:0x4038000000000000,antideriv=f64:0x403e000000000000}",
+      "expectedTypes": [
+        "main: () -> {| antideriv: f64, simplified: f64, slope: f64 |}"
       ]
     }
   ],

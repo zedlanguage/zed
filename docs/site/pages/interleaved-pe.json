@@ -5,11 +5,11 @@
   "bfsLevel": 5,
   "anchor": "#interleaved-pe",
   "title": "Universal Partial Evaluation",
-  "summary": "One ordinary pure function can run while compiling, once at startup, or every time at runtime — Zed picks the earliest moment its inputs are known. Checks vanish, tables get precomputed, and even the runtime is tailored to each target.",
+  "summary": "One ordinary pure function can run while compiling, once at startup, or every time at runtime — Zed picks the earliest moment its inputs are known. Checks vanish, tables get precomputed, and flags like `--single-core`, `--no-threads`, and `--freestanding` prune away unused runtime code.",
   "highlights": [
     "No separate compile-time dialect: the same `brighten` function folds to a constant, fills a lookup table, or runs live.",
     "A 256-entry table is computed by the compiler and stored in the binary's read-only data — zero heap, zero startup cost.",
-    "Target knowledge is just another known input: single-core, Wasm, and kernel builds drop threads and the scheduler entirely."
+    "Dead-runtime pruning via partial evaluation: `--single-core`, `--no-threads`, and `--freestanding` strip threads, schedulers, and OS hooks completely."
   ],
   "prerequisites": [
     "type-lattice-domains"
@@ -32,13 +32,13 @@
     },
     {
       "heading": "The Same Idea Replaces a Dozen Language Features",
-      "body": "Other languages invent a separate mechanism for each of these jobs: `constexpr` or `const fn` for compile-time code, build scripts for lookup tables, `#ifdef` for platforms, templates for specialization, and a fixed runtime library linked into every program. In Zed they are all one thing. Checks the compiler can prove disappear (calling `brighten(300)` is rejected outright because 300 is outside `int[0..=255]`). Units, ranges, and proofs are resolved and then erased. And Zed's own runtime is plain Zed code specialized for each target, as the snippet below shows.",
+      "body": "Other languages invent a separate mechanism for each of these jobs: `constexpr` or `const fn` for compile-time code, build scripts for lookup tables, `#ifdef` for platforms, templates for specialization, and a fixed runtime library linked into every program. In Zed they are all one thing. Checks the compiler can prove disappear (calling `brighten(300)` is rejected outright because 300 is outside `int[0..=255]`). Units, ranges, and proofs are resolved and then erased. And Zed's own runtime is plain Zed code specialized for each target — so `--single-core`, `--no-threads`, and `--freestanding` drop unused concurrency and OS code automatically.",
       "keyPoints": [
         "The second tab has two implementations of \"count the 1 bits\"; the build target decides which one is kept, and `@equivalent` asks Zed to check they always agree.",
-        "On a single-core, WebAssembly, or kernel target, the condition below is false at compile time, so the work-stealing scheduler and thread pool are deleted from the binary — and reference counts use plain, non-atomic instructions.",
+        "With `--single-core`, `--no-threads`, or `--freestanding` (and on Wasm or microcontroller targets), the branch below evaluates to `false` at compile time, so the work-stealing scheduler and thread pool are deleted from the binary — and reference counts use plain, non-atomic instructions.",
         "Semantics never change: whatever is computed early gives exactly the same answer it would have given at runtime."
       ],
-      "surfaceCode": "// Zed's own runtime is ordinary Zed, specialized for each target while compiling.\nrunForkJoin(target: TargetSpec, left: () -> A, right: () -> B) -> (A, B) =\n  if target.threadsAllowed && target.cores > 1 {\n    workStealingFork(left, right)  // multicore builds keep the scheduler\n  } else {\n    (left(), right())              // Wasm, microcontrollers, kernels: no threads at all\n  };"
+      "surfaceCode": "// Zed's own runtime is ordinary Zed, specialized for each target while compiling.\n// Build flags (--single-core, --no-threads, --freestanding) prune dead runtime branches:\nrunForkJoin(target: TargetSpec, left: () -> A, right: () -> B) -> (A, B) =\n  if target.threadsAllowed && target.cores > 1 {\n    workStealingFork(left, right)  // multicore builds keep the scheduler\n  } else {\n    (left(), right())              // --single-core / --no-threads / --freestanding: zero thread code\n  };"
     }
   ],
   "examples": [

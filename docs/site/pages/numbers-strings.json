@@ -4,19 +4,20 @@
   "tierId": "essentials",
   "bfsLevel": 1,
   "anchor": "#numbers-strings",
-  "title": "Exact Integers, Fractions, Floats & Text",
-  "summary": "Zed separates exact whole numbers (`int`), exact fractions (`rat`), IEEE floating-point numbers (`f64`), and UTF-8 text — with no surprising automatic conversions between them.",
+  "title": "Exact Integers, GPU/CPU Floats, Fractions & Text",
+  "summary": "Zed spans exact whole numbers (`int`), exact fractions (`rat`), sub-byte integer domains (`u1`, `i4`, `u4`), all 15 GPU/CPU floating-point formats (`f4e2m1` through `f128`), and UTF-8 text — compiling cleanly across 7 native & WASI targets with no external SDK.",
   "highlights": [
-    "`int` arithmetic never silently wraps around or loses precision.",
+    "`int` arithmetic never silently wraps around or loses precision, and exact `rat` fractions make `1/10 + 2/10 == 3/10` true.",
     "Euclidean `mod` always gives a non-negative remainder, so clock and ring-buffer math just works.",
-    "Exact `rat` fractions make `1/10 + 2/10 == 3/10` true — unlike floating point."
+    "Native support for 15 GPU/CPU float formats (`f4e2m1`..`f128`), sub-byte ints, and zero-SDK cross-compilation to 7 targets."
   ],
   "prerequisites": [
     "bindings-blocks"
   ],
   "seeAlso": [
     "showcase-types-failures",
-    "units-affine"
+    "units-affine",
+    "interleaved-pe"
   ],
   "sections": [
     {
@@ -27,6 +28,16 @@
         "The second tab shows the famous `0.1 + 0.2` floating-point surprise next to exact fractions that get it right.",
         "The third tab shows text: `.byte_len` counts UTF-8 bytes while `.count` counts characters — they differ as soon as you write \"Zoë\"."
       ]
+    },
+    {
+      "heading": "15-Float GPU/CPU Family, Sub-Byte Ints & 7 Native Targets",
+      "body": "Modern AI, signal processing, and embedded workloads need far more than `f32` and `f64`. Zed's numeric type family includes all 15 standard GPU/CPU float formats — from 4-bit MXFP4 (`f4e2m1`), 6-bit (`f6e2m3`, `f6e3m2`), and 8-bit (`f8e4m3`, `f8e5m2`, `f8e4m3fnuz`, `f8e5m2fnuz`, `f8e8m0`) up through `f16`, `bf16`, `tf32`, `f32`, `f64`, `f80`, and quad-precision `f128` — plus sub-byte integers (`u1`, `i1`, `t1_58`, `i4`, `u4`, `i7`, `u7`, `i12`, `u24`). Try the fourth tab to experiment with 4-bit nibbles, ternary weights, and target-specialized dispatch.",
+      "keyPoints": [
+        "Every sub-byte integer is a range of `int` (for example `u4 = int[0..=15]`, ternary `t1_58 = int[-1..=1]`), so overflow is caught statically.",
+        "`zedc` ships built-in native backends and linkers for all 7 targets: Linux, macOS, and Windows on both `x86_64` and `aarch64`, plus `wasm32-wasi` — no external toolchain or SDK required.",
+        "Use `@equivalent if target::has_intrinsic(...)` so fast hardware paths and portable fallbacks stay provably identical."
+      ],
+      "surfaceCode": "// Full 15-float GPU/CPU family + sub-byte integers in zedc:\n//   Floats: f4e2m1, f6e2m3, f6e3m2, f8e4m3, f8e5m2, f8e4m3fnuz, f8e5m2fnuz,\n//           f8e8m0, f16, bf16, tf32, f32, f64, f80, f128\n//   Sub-byte ints: u1, i1, t1_58, i4, u4, i7, u7, i12, u24\nquantizedDot(w: f8e4m3, x: bf16, bias: f32) -> f32 = f32(w) * f32(x) + bias;\n\n// Cross-compile from any host to all 7 targets with zero external SDK:\n//   zedc build --release --target linux-x86_64   app.zed -o app-linux-x64\n//   zedc build --release --target macos-aarch64  app.zed -o app-macos-arm64\n//   zedc build --release --target windows-x86_64 app.zed -o app-win-x64.exe\n//   zedc build --release --target wasm32-wasi    app.zed -o app.wasm"
     }
   ],
   "examples": [
@@ -65,6 +76,18 @@
       "expectedOutput": "record:{text=str:\"Hello, Zoë!\",bytes=int:12,chars=int:11,shout=str:\"HELLO, ZOË!\"}",
       "expectedTypes": [
         "main: () -> {| bytes: int[0..], chars: int[0..], shout: Utf8String, text: Utf8String |}"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "numbers-subbyte-targets",
+      "title": "Sub-byte ranges & target dispatch",
+      "description": "Model 4-bit nibbles and 1.58-bit ternary weights as exact integer ranges alongside target-specialized `@equivalent` intrinsics.",
+      "code": "//@control nibble slider min=0 max=15 step=1 label=\"4-bit unsigned value (0..15)\"\n//@control trit radio options=\"-1:-1 (negative)|0:0 (zero)|1:+1 (positive)\" label=\"1.58-bit ternary weight\"\n//@output weighted number label=\"Quantized nibble × weight\"\n//@output exactRat status label=\"1/10 + 2/10 == 3/10 (exact rat)\"\n//@output popBits number label=\"Target-specialized popcount\"\ntype Nibble = int[0..=15];\ntype Trit = int[-1..=1];\n\npopFast(x: Nibble) -> int =\n  bitAnd(x, 1) + bitAnd(shr(x, 1), 1) + bitAnd(shr(x, 2), 1) + bitAnd(shr(x, 3), 1);\n\npopLoop(x: Nibble) -> int = loop i {\n  initial acc = 0;\n  while i < 4;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\nmain() = {\n  nibble = 11;\n  trit = 1;\n  .weighted = nibble * trit;\n  .exactRat = (1r / 10r + 2r / 10r) == (3r / 10r);\n  .popBits = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n    popFast(nibble)\n  } else {\n    popLoop(nibble)\n  };\n};",
+      "expectedOutput": "record:{weighted=int:11,exactRat=bool:true,popBits=int:3}",
+      "expectedTypes": [
+        "main: () -> {| exactRat: bool, popBits: int, weighted: int |}"
       ]
     }
   ],

@@ -7,9 +7,9 @@
   "title": "Why Zed? Friendly Syntax, Native Speed",
   "summary": "Write clean, readable code like a modern scripting language and get tiny, fast native programs — with no null pointers, no surprise exceptions, and no garbage-collector pauses.",
   "highlights": [
-    "Clean, expression-oriented syntax that stays easy to read as programs grow.",
+    "Clean, expression-oriented syntax with explicit loop generations (`acc'` for a single value, `.total'` for a named record).",
     "Division by zero, out-of-range indexes, and unit mix-ups are caught before your program ever runs.",
-    "Compiles to standalone native programs under 1 MB — or runs right here in your browser."
+    "Compiles to standalone native programs under 1 MB across 7 targets — or runs right here in your browser."
   ],
   "prerequisites": [],
   "seeAlso": [
@@ -28,12 +28,12 @@
       ]
     },
     {
-      "heading": "How This Example Works, Step by Step",
-      "body": "The `scoreReading` function looks at one sensor reading at a time. Readings above the cutoff earn double points, and the bonus switch adds 3 points to every reading that passes. Move the cutoff slider or tick the bonus box: the code updates, recompiles in your browser, and the score gauge changes instantly.",
+      "heading": "How Loop Generations Work (`acc'` vs `.total'`)",
+      "body": "Because values are immutable, loops never overwrite an existing variable. Instead, `acc` is the current generation and `acc'` is the next generation. Use a trailing `acc'` when a loop returns one scalar value, or dot-expose `.total'` and `.count'` when a loop returns a record of several fields — see the second tab to compare both side by side.",
       "keyPoints": [
-        "The loop keeps a running total. `.total = 0` sets its starting value, and `total' = ...` says what the total will be on the next step — the old value is never overwritten.",
-        "Reading `readings[i]` could go past the end of the list, so Zed asks you to say what happens then (`else #outOfBounds -> 0`). Crashes from bad indexes simply cannot happen.",
-        "Everything is editable: add a reading to the list, change the multiplier, or write a brand-new function — Zed recompiles live as you type."
+        "In the first tab, `.total = 0` sets the starting value and `total' = ...` computes the next step — move the cutoff slider or toggle the bonus to see it recompile live.",
+        "In the second tab, both forms compute the same sum: trailing `acc'` yields a single `int`, while `.total'` and `.count'` yield a `{ total, count }` record.",
+        "Reading `readings[i]` could go past the end of the list, so Zed asks you to say what happens then (`else #outOfBounds -> 0`). Crashes from bad indexes simply cannot happen."
       ]
     }
   ],
@@ -48,6 +48,18 @@
       "expectedOutput": "int:59",
       "expectedTypes": [
         "main: () -> int"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "overview-loop-generations",
+      "title": "Loop generations: acc' vs .total'",
+      "description": "Compare a scalar loop ending with trailing `acc'` against a record-returning loop using dot-exposed `.total'` and `.count'`.",
+      "code": "//@control steps slider min=1 max=10 step=1 label=\"Loop steps\"\n//@control scale slider min=1 max=5 step=1 label=\"Step multiplier\"\n//@output scalarSum number label=\"Trailing acc' result\"\n//@output exposedTotal number label=\"Dot-exposed .total' field\"\n//@output stepsRun number label=\"Dot-exposed .count' field\"\nmain() = {\n  steps = 5;\n  scale = 2;\n  // Form A: trailing acc' returns a single scalar value directly.\n  .scalarSum = loop i {\n    initial acc = 0;\n    while i < steps;\n    acc' = acc + (i + 1) * scale;\n    acc'\n  };\n  // Form B: dot-exposed .total' and .count' return a named record.\n  stats = loop i {\n    initial .total = 0;\n    initial .count = 0;\n    while i < steps;\n    .total' = total + (i + 1) * scale;\n    .count' = count + 1;\n  };\n  .exposedTotal = stats.total;\n  .stepsRun = stats.count;\n};",
+      "expectedOutput": "record:{scalarSum=int:30,exposedTotal=int:30,stepsRun=int:5}",
+      "expectedTypes": [
+        "main: () -> {| exposedTotal: int, scalarSum: int, stepsRun: int |}"
       ]
     },
     {

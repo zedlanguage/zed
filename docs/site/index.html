@@ -54,8 +54,8 @@
           <strong>every program is a statically proved acyclic dependency graph</strong>, and
           <strong>any pure code can run at compile time</strong> whenever its inputs are known.
           Together they take you from one clean language to zero-lock multicore native binaries
-          (<code>&lt; 1 MB</code>) and WebAssembly &mdash; with exact types, physical units, built-in calculus,
-          garbage-collector-free memory, and a runtime tailored to every target.
+          (<code>&lt; 1 MB</code>) across 7 native &amp; WASI targets &mdash; with exact types, physical units,
+          built-in calculus, lossless binary grammars, garbage-collector-free memory, and a runtime tailored to every target.
         </p>
         <div class="hero-cta">
           <a class="btn-primary" href="#showcase-overview">Start the Interactive Tour &rarr;</a>
@@ -72,8 +72,8 @@
             <span>vs. GCC <code>-O3</code> on <code>fannkuch_redux</code>; 7.31&times; faster than Python</span>
           </div>
           <div class="metric-item">
-            <strong>Self-hosted</strong>
-            <span>The compiler rebuilds itself bit-for-bit identically (~5 s)</span>
+            <strong>7 targets, zero SDK</strong>
+            <span>Linux, macOS, Windows (x86_64 &amp; aarch64) + WASI from any host</span>
           </div>
           <div class="metric-item">
             <strong>26 live lessons</strong>
@@ -116,8 +116,8 @@
               <li><a href="#type-lattice-domains">Proved checks vanish</a>: ranges, bounds, and division checks cost nothing once proved.</li>
               <li><a href="#interleaved-pe">Tables built while compiling</a>: no <code>constexpr</code> dialect, no build scripts, zero heap.</li>
               <li><a href="#units-affine">Units, types &amp; proofs are free</a>: checked exactly, then erased from the binary.</li>
-              <li><a href="#showcase-ad-proofs-ffi">Calculus is built in</a>: <code>derivative</code> and <code>gradient</code>, with units, computed symbolically.</li>
-              <li><a href="#interleaved-pe">No separate runtime</a>: the runtime is Zed code specialized per target &mdash; Wasm and microcontroller builds carry no threads at all.</li>
+              <li><a href="#showcase-ad-proofs-ffi">Calculus is built in</a>: <code>derivative</code>, <code>gradient</code>, <code>simplify</code>, and <code>integral</code> with units.</li>
+              <li><a href="#interleaved-pe">No separate runtime</a>: <code>--single-core</code>, <code>--no-threads</code>, and <code>--freestanding</code> prune unused runtime code away.</li>
             </ul>
           </article>
         </div>
@@ -125,7 +125,7 @@
           <li><strong>You write</strong><span>one clean, pure expression language</span></li>
           <li><strong>Zed proves</strong><span>types, ranges, units, contracts &amp; the dependency graph</span></li>
           <li><strong>Zed specializes</strong><span>runs everything it can early, for your exact target</span></li>
-          <li><strong>You ship</strong><span>a small, zero-lock multicore native binary or Wasm module</span></li>
+          <li><strong>You ship</strong><span>a small, zero-lock multicore native binary or WASI module</span></li>
         </ol>
       </section>
 
@@ -133,7 +133,7 @@
         <div class="section-head">
           <div>
             <span class="topic-kicker">See Zed in Action</span>
-            <h2 id="showcase-heading">Five ideas that click immediately</h2>
+            <h2 id="showcase-heading">Seven ideas, from simplest to most advanced</h2>
           </div>
           <a class="section-link" href="#showcase-overview">Open all 26 interactive lessons &rarr;</a>
         </div>
@@ -170,40 +170,40 @@
         </div>
         <div class="feature-grid">
           <a class="feature-card" href="#showcase-overview">
-            <span class="feature-step">Start here</span>
-            <h3>Friendly Syntax, Native Speed</h3>
-            <p>Readable expressions, values that never secretly change, and loops whose next state is spelled out with <code>total'</code>.</p>
+            <span class="feature-step">1. Start here</span>
+            <h3>Pure Expressions, Records &amp; Loops</h3>
+            <p>Readable expressions, dot-exposed records, and loop generations spelled out cleanly with <code>acc'</code> and <code>.total'</code>.</p>
             <span class="feature-cta">Open the first lesson &rarr;</span>
           </a>
-          <a class="feature-card" href="#failure-as-data">
-            <span class="feature-step">Basics</span>
-            <h3>Failures You Can See</h3>
-            <p>No exceptions and no nulls: <code>int | #divByZero</code> says exactly what can go wrong, and <code>else</code> handles it.</p>
-            <span class="feature-cta">Explore failures as data &rarr;</span>
-          </a>
-          <a class="feature-card" href="#indexed-families">
-            <span class="feature-step">Data</span>
-            <h3>Tables from One Equation</h3>
-            <p>Pipelines like <code>.where(...).map(...)</code>, maps of maps, and dynamic programming written exactly like the math.</p>
-            <span class="feature-cta">Explore data &amp; tables &rarr;</span>
-          </a>
-          <a class="feature-card" href="#units-affine">
-            <span class="feature-step">Science</span>
+          <a class="feature-card" href="#showcase-ad-proofs-ffi">
+            <span class="feature-step">2. Science</span>
             <h3>Units &amp; Exact Calculus</h3>
-            <p>Meters, seconds, and <code>°C</code> checked at compile time; <code>derivative</code> and <code>gradient</code> carry the units along.</p>
+            <p>Meters, seconds, and <code>°C</code> checked at compile time; <code>derivative</code>, <code>gradient</code>, <code>simplify</code>, and <code>integral</code> carry units along.</p>
             <span class="feature-cta">Explore units &amp; calculus &rarr;</span>
           </a>
-          <a class="feature-card" href="#perceus-persistent">
-            <span class="feature-step">Systems</span>
-            <h3>Memory Without a Garbage Collector</h3>
-            <p>Safe snapshots that share structure, in-place updates when nothing else is looking, and overflow-proof C interop.</p>
-            <span class="feature-cta">Explore systems &amp; safety &rarr;</span>
+          <a class="feature-card" href="#c-ffi-dlpack">
+            <span class="feature-step">3. Wire formats</span>
+            <h3>Lossless Binary Grammars &amp; C Interop</h3>
+            <p>Declarative TCP/IP codecs with checked bit ranges and overflow-proof C exports with zero undefined behavior.</p>
+            <span class="feature-cta">Explore binary codecs &amp; FFI &rarr;</span>
+          </a>
+          <a class="feature-card" href="#indexed-families">
+            <span class="feature-step">4. Parallelism</span>
+            <h3>Automatic Wavefront Tables</h3>
+            <p>Write dynamic programming like Levenshtein edit distance as one equation and run independent diagonals in parallel.</p>
+            <span class="feature-cta">Explore wavefront tables &rarr;</span>
           </a>
           <a class="feature-card" href="#interleaved-pe">
-            <span class="feature-step">Deep dive</span>
+            <span class="feature-step">5. Specialization</span>
             <h3>Universal Partial Evaluation</h3>
-            <p>One pure function folded at compile time, baked into a table, or run live &mdash; and a runtime specialized per target.</p>
+            <p>Fold constants, bake lookup tables at compile time, and prune unused runtime code for <code>--single-core</code> or <code>--freestanding</code>.</p>
             <span class="feature-cta">Explore partial evaluation &rarr;</span>
+          </a>
+          <a class="feature-card" href="#showcase-units-security">
+            <span class="feature-step">6. Safety &amp; replay</span>
+            <h3>Capability Ports &amp; @cryptosafe</h3>
+            <p>Explicit I/O ports enable deterministic replay, while <code>@cryptosafe</code> compiles secret checks branch-free.</p>
+            <span class="feature-cta">Explore ports &amp; security &rarr;</span>
           </a>
         </div>
       </section>
@@ -217,11 +217,12 @@
         </div>
         <div class="ecosystem-grid">
           <div class="eco-card">
-            <h3>One Command-Line Tool</h3>
-            <p>A single <code>zedc</code> binary formats, checks, runs, and builds your code, and powers the editor integration and benchmarks.</p>
+            <h3>One Command-Line Tool, 7 Targets</h3>
+            <p>A single <code>zedc</code> binary formats, checks, runs, and cross-compiles to Linux, macOS, Windows (<code>x86_64</code> &amp; <code>aarch64</code>), and <code>wasm32-wasi</code> with no external SDK.</p>
             <pre class="cli-snippet"><code>zedc run hello.zed
-zedc build --release app.zed -o app
-zedc build --target wasm --standalone app.zed -o app.wasm</code></pre>
+zedc build --release --target macos-aarch64 app.zed -o app-mac
+zedc build --release --target windows-x86_64 --single-core app.zed -o app.exe
+zedc build --release --target wasm32-wasi --no-threads app.zed -o app.wasm</code></pre>
           </div>
           <div class="eco-card">
             <h3>Repositories &amp; Editor Support</h3>

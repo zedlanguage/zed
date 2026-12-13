@@ -4,24 +4,25 @@
   "tierId": "essentials",
   "bfsLevel": 1,
   "anchor": "#hello-ports",
-  "title": "Programs & Capability Ports",
-  "summary": "In Zed, side effects never happen behind your back. A program that prints or reads files receives explicit \"ports\" through `main(m: MainArgs)` — every other function is pure.",
+  "title": "Programs, Capability Ports & Deterministic Replay",
+  "summary": "In Zed, side effects never happen behind your back. A program that prints or reads files receives explicit \"ports\" through `main(m: MainArgs)` — every other function is pure, and recording port inputs lets you replay any run bit-for-bit.",
   "highlights": [
     "A function with no port parameter is guaranteed pure: it cannot print, touch the disk, or use the network.",
-    "Write to standard output with `m.stdout <- \"Hello, Zed!\\n\";`.",
-    "Because ports are ordinary arguments, testing code that does I/O needs no mocking framework."
+    "Write to standard output with `m.stdout <- \"Hello, Zed!\\n\";` — every port event is explicit and ordered.",
+    "Because all I/O flows through capability ports, deterministic record-and-replay testing needs no mocking framework."
   ],
   "prerequisites": [
     "showcase-overview"
   ],
   "seeAlso": [
     "bindings-blocks",
-    "failure-as-data"
+    "failure-as-data",
+    "showcase-units-security"
   ],
   "sections": [
     {
-      "heading": "Explicit Capabilities Keep Programs Honest",
-      "body": "If a function signature has no port parameter, you know immediately that calling it cannot change files, read environment variables, or talk to the network. Only the entry point `main(m: MainArgs)` receives the system ports, and you pass on just the ones each helper really needs. Purity is also what lets the compiler run code early and in parallel — so this one rule unlocks a lot.",
+      "heading": "Explicit Capabilities & Deterministic Replay",
+      "body": "If a function signature has no port parameter, you know immediately that calling it cannot change files, read environment variables, or talk to the network. Only the entry point `main(m: MainArgs)` receives the system ports, and you pass on just the ones each helper really needs. Because every external input arrives through a port, capturing that port log lets you replay any production run deterministically bit-for-bit.",
       "keyPoints": [
         "Use `m.stdout <- text;` to write UTF-8 text to standard output. Writes happen in exactly the order you wrote them.",
         "Pure helpers (like `estimateBytes` in the second tab) do not take `MainArgs` at all.",
