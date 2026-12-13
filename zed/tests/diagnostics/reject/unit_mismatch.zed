@@ -1,0 +1,10 @@
+//! expect-reject: E_UNIT_MISMATCH
+//!
+//! Adding a length in metres to a duration in seconds is dimensionally invalid. Repaired twin:
+//! `repaired_units_taint.zed` adds two lengths.
+//!
+//! - Ports: crates/zed-check/tests/r6_facet_wire.rs
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+
+/// Sums a length and a duration; `m + s` has no common unit, so the sum is rejected.
+bad_sum(a: f64 with units("m"), b: f64 with units("s")) -> f64 = a + b;

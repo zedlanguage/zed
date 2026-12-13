@@ -1,0 +1,17 @@
+//! expect-reject: E_GEN_SELF_CYCLE
+//!
+//! Reading the current step `w::frames[t]` inside the loop that is computing it is a self-cycle; lookback
+//! must use a proved lag `t - k` with `k >= 1`.
+//!
+//! - Ports: crates/zed-check/tests/gen_check.rs
+
+/// Reads its own in-progress frame instead of an earlier one.
+frames_self() {
+  w = loop t {
+    initial .p = 0;
+    while t < 3;
+    b = w::frames[t].p;
+    p' = p + b;
+  };
+  w
+}

@@ -1,0 +1,15 @@
+//! expect-reject: E_AD_IMPURE_CALLEE
+//!
+//! Automatic differentiation requires a pure callee; an `I/O`-performing function is rejected.
+//!
+//! - Ports: crates/zed-driver/tests/r6_ad.rs
+//! - Ports: crates/zed-check/tests/ad_jvp_check.rs
+
+/// Squares its input but also prints, so it is not pure.
+noisy(x: f64) -> f64 {
+  print("x");
+  x * x
+}
+
+/// Asks for the gradient of the impure function.
+slope() -> f64 = grad(noisy, 1.0);

@@ -1,0 +1,10 @@
+//! expect-reject: E_OBLIGATION_REFUTED
+//!
+//! An `@ensure` contract that the checker can refute is rejected rather than ignored.
+//!
+//! - Ports: crates/zedc/tests/wire_contracts.rs
+//! - Ports: crates/zed-check/tests/r6_obligations.rs
+
+/// Carries a postcondition that is false for every input.
+@ensure(false)
+ident(n: int[0..=5]) -> int = n;

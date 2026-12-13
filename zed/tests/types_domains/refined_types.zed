@@ -1,0 +1,180 @@
+//! Refinement types, length bounds, predicate `where` refinements, and `@ensure` postconditions.
+//!
+//! - Ports: crates/zed-driver/tests/r9_04c_a3_refinements_e2e.rs
+//! - Ports: crates/zed-check/tests/r9_04c_a3_refinements.rs
+//! - Ports: crates/zed-driver/tests/r6_proof_e2e_parity.rs
+//! - Ports: crates/zed-driver/tests/r6_discharge_parity.rs
+//!
+//! Exercises all four refinement surface forms: float domain facets (`f64[finite]`, `f64[> 0.0]`), length
+//! refinements (`Utf8String[len 1..=80]`, `[int][len 1..=16]`), `where` predicate types
+//! (`(x: int where x mod 2 == 0)`, `(s: Utf8String where !s.contains("\n"))`), and named-bound integer
+//! domains (`int[x <= 5]`), together with statically proved `@ensure` contracts and domain narrowing.
+
+/// Two-dimensional point constrained to finite IEEE 754 coordinates.
+struct Point { x: f64[finite], y: f64[finite] }
+
+/// Circle with a finite center and strictly positive radius.
+struct Circle { center: Point, r: f64[> 0.0] }
+
+/// Non-empty short label (1 to 80 bytes).
+type ShortLabel = Utf8String[len 1..=80];
+
+/// Non-empty bounded integer vector (1 to 16 entries).
+type SmallNums = [int][len 1..=16];
+
+/// Even integers expressed via a `where` refinement predicate.
+type Even = (x: int where x mod 2 == 0);
+
+/// Single-line UTF-8 string guaranteed to contain no newline.
+type RawLine = (s: Utf8String where !s.contains("\n"));
+
+/// Combines values across all four refinement forms into a deterministic score.
+///
+/// ## Params
+/// - [c]: Circle with finite center and positive radius.
+/// - [tag]: Non-empty short label.
+/// - [xs]: Non-empty small integer list.
+/// - [step]: Even integer stride.
+/// - [line]: Single-line UTF-8 string.
+/// - [limit]: Integer bounded above by `5`.
+///
+/// ## Returns
+/// Weighted summary combining all six refined parameters.
+score_refined(
+  c: Circle,
+  tag: ShortLabel,
+  xs: SmallNums,
+  step: Even,
+  line: RawLine,
+  limit: int[x <= 5],
+) -> int {
+  base = if c.r > 1.0 { step + limit } else { 0 };
+  base + len(tag) + len(xs) + len(line)
+}
+
+/// Doubles an integer while preserving the `Even` refinement.
+///
+/// ## Params
+/// - [n]: Any bounded integer.
+///
+/// ## Returns
+/// An even integer equal to `2 * n`.
+make_even(n: int[-1000..=1000]) -> Even = n * 2 test { -3 -> -6, 0 -> 0, 7 -> 14 }
+
+/// Half of an even integer is exact with zero remainder.
+///
+/// ## Params
+/// - [e]: Even integer.
+///
+/// ## Returns
+/// Exact quotient `e div 2`.
+half_even(e: Even) -> int = e div 2 test { -8 -> -4, 0 -> 0, 14 -> 7 }
+
+/// Linear integer postcondition discharged via bounded-domain arithmetic tactics.
+///
+/// ## Params
+/// - [x]: Bounded integer in `1..=5`.
+/// - [y]: Bounded integer in `1..=5`.
+///
+/// ## Returns
+/// Weighted linear combination `2 * x + 3 * y`.
+@ensure(2 * x + 3 * y >= 5 && x + y <= 10)
+weighted_sum(x: int[1..=5], y: int[1..=5]) -> int = 2 * x + 3 * y test {
+  (1, 1) -> 5,
+  (2, 3) -> 13,
+  (5, 5) -> 25,
+}
+
+/// Implication contract discharged by cutting-plane integer arithmetic.
+///
+/// ## Params
+/// - [x]: Non-negative integer.
+/// - [y]: Non-negative integer.
+///
+/// ## Returns
+/// Sum `x + y`.
+@ensure((2 * (x + y) <= 5).implies(x + y <= 2))
+cutting_plane_sum(x: int[0..=10], y: int[0..=10]) -> int = x + y test {
+  (0, 0) -> 0,
+  (1, 1) -> 2,
+  (2, 3) -> 5,
+}
+
+/// Non-negative distance from origin via squared finite coordinates.
+///
+/// ## Params
+/// - [p]: Finite 2D point.
+///
+/// ## Returns
+/// Squared Euclidean norm `p.x^2 + p.y^2`.
+norm_sq(p: Point) -> f64 = p.x * p.x + p.y * p.y;
+
+/// Diameter of a strictly positive circle.
+///
+/// ## Params
+/// - [c]: Positive-radius circle.
+///
+/// ## Returns
+/// `2.0 * c.r`.
+diameter(c: Circle) -> f64 = 2.0 * c.r;
+
+/// Safely promotes a dynamic integer into `[0..=15]` via branch narrowing.
+///
+/// ## Params
+/// - [n]: Unbounded integer.
+///
+/// ## Returns
+/// Nibble index or `-1` when out of bounds.
+narrow_nibble(n: int) -> int = if n >= 0 && n <= 15 { n } else { -1 } test {
+  -1 -> -1,
+  0 -> 0,
+  15 -> 15,
+  16 -> -1,
+}
+
+/// Evaluates `score_refined` on valid values across all four refinement forms.
+test_all_four_refinement_forms() -> bool {
+  p = Point(x: 3.0, y: 4.0);
+  c = Circle(center: p, r: 2.5);
+  s1 = score_refined(c:, tag: "zed", xs: [10, 20, 30], step: 4, line: "clean", limit: 5);
+  c_small = Circle(center: p, r: 0.5);
+  s2 = score_refined(c: c_small, tag: "a", xs: [9], step: 2, line: "ok", limit: -3);
+  s1 == 20 && s2 == 4 && norm_sq(p) == 25.0 && diameter(c) == 5.0
+}
+
+/// Composing `make_even` and `half_even` recovers the original bounded integer.
+test_even_roundtrip() -> bool {
+  e1 = make_even(19);
+  e2 = make_even(-11);
+  e1 == 38 && e2 == -22 && half_even(e1) == 19 && half_even(e2) == -11
+}
+
+/// Length-refined strings and vectors satisfy their declared length windows.
+test_length_refinements() -> bool {
+  lbl: ShortLabel = "compiler";
+  nums: SmallNums = [1, 2, 3, 4, 5];
+  line: RawLine = "single-line-payload";
+  lbl.len == 8 && nums.len == 5 && line.len == 19 && line == "single-line-payload"
+}
+
+/// `@ensure` linear-integer contracts hold across boundary inputs.
+test_ensure_contracts() -> bool = weighted_sum(1, 1) == 5
+  && weighted_sum(5, 5) == 25
+  && cutting_plane_sum(1, 1) == 2
+  && cutting_plane_sum(4, 6) == 10;
+
+/// Branch narrowing preserves exact in-range values and rejects outside bounds.
+test_narrowing_bounds() -> bool = narrow_nibble(-5) == -1
+  && narrow_nibble(0) == 0
+  && narrow_nibble(7) == 7
+  && narrow_nibble(15) == 15
+  && narrow_nibble(16) == -1;
+
+/// Counts passing predicates.
+main() -> int = [
+  test_all_four_refinement_forms(),
+  test_even_roundtrip(),
+  test_length_refinements(),
+  test_ensure_contracts(),
+  test_narrowing_bounds(),
+].where(b -> b).len;

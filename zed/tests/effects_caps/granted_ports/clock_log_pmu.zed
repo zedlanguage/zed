@@ -1,0 +1,75 @@
+//! Manifest-granted `Clock`, `Log`, and `Pmu` capability package tests.
+//!
+//! - Ports: crates/zed-driver/tests/r5_ports_phase2.rs
+//! - Ports: crates/zed-driver/tests/r8_pmu_port_surface.rs
+//!
+//! `zed.manifest` grants `clock`, `log`, and `pmu` solely to this unit. Under `zedc test`, pure helpers
+//! validate monotonicity and delta arithmetic; under `zedc run` (and driver parity with manifest-derived
+//! `PortCaps`), `main` executes real `clockNow`, `now`, `wallTime`, `logWrite`, `heap_alloc_bytes`, and
+//! `heap_live_objects` calls and confirms every granted operation succeeds cleanly with zero leaks.
+
+/// Checks whether two monotonic clock readings `(t0, t1)` are non-decreasing and non-negative.
+///
+/// ## Params
+/// - [t0]: Earlier reading.
+/// - [t1]: Later reading.
+///
+/// ## Returns
+/// `true` iff `0 <= t0 && t0 <= t1`.
+@pure
+monotonic_ok(t0: int, t1: int) -> bool = t0 >= 0 && t1 >= t0 test {
+  (0, 0) -> true,
+  (10, 25) -> true,
+  (25, 10) -> false,
+  (-1, 5) -> false,
+}
+
+/// Checks that a heap-allocation delta saw positive growth while live object count is sane.
+///
+/// ## Params
+/// - [before]: Cumulative bytes before allocation.
+/// - [after]: Cumulative bytes after allocation.
+/// - [live]: Live object count while the allocation is held.
+///
+/// ## Returns
+/// `true` iff `after > before && live > 0`.
+@pure
+heap_growth_ok(before: int, after: int, live: int) -> bool = after > before && live > 0 test {
+  (0, 64, 1) -> true,
+  (64, 64, 1) -> false,
+  (0, 64, 0) -> false,
+}
+
+/// Allocates a small array to observe heap byte growth under `heap_alloc_bytes`.
+///
+/// ## Params
+/// - [n]: Element count.
+///
+/// ## Returns
+/// Array `[0, 2, ..., 2 * (n - 1)]`.
+local make_even_vec(n: int[0..=256]) -> [int] = for i in 0..<n { i * 2 };
+
+/// Monotonicity helper checks.
+test_monotonic_checks() -> bool = monotonic_ok(100, 100) && monotonic_ok(100, 200) && !monotonic_ok(200, 100);
+
+/// Heap growth helper checks.
+test_heap_growth_checks() -> bool = heap_growth_ok(128, 512, 3) && !heap_growth_ok(512, 512, 3);
+
+/// Exercises live granted `Clock`, `Log`, and `Pmu` heap queries inside `main`.
+main() -> int {
+  (cw, cm) = clockNow() else _ -> (-1, -1);
+  m0 = now() else _ -> -1;
+  w0 = wallTime() else _ -> -1;
+  lg = logWrite("granted-ports-ok") else (#permissionDenied | #ioError | #timeout) -> #denied;
+  m1 = @after(lg) now() else _ -> -1;
+  b0 = heap_alloc_bytes() else #pmuUnavailable -> -1;
+  arr = make_even_vec(64);
+  b1 = @after(arr) heap_alloc_bytes() else #pmuUnavailable -> -1;
+  live = @after(arr) heap_live_objects() else #pmuUnavailable -> -1;
+  head = @after(live) arr[0] else #outOfBounds -> -1;
+  tail = @after(live) arr[63] else #outOfBounds -> -1;
+  clock_ok = cw >= 0 && cm >= 0 && w0 >= 0 && monotonic_ok(m0, m1);
+  log_ok = lg == #ok;
+  pmu_ok = b0 >= 0 && heap_growth_ok(b0, b1, live) && head == 0 && tail == 126;
+  if clock_ok && log_ok && pmu_ok { 2 } else { 0 }
+}

@@ -1,0 +1,118 @@
+//! Indexed families: 1D recurrences and 2D dynamic programming tables with boundary clauses.
+//!
+//! - Ports: crates/zed-driver/tests/ddg_stratification.rs
+//! - Ports: crates/zed-driver/tests/r4_generations.rs
+//! - Ports: crates/zed-check/tests/gen_check_round2.rs
+//!
+//! `dp[i in D] = e with dp[b] = v` defines a family whose self-reads must land strictly earlier (on a
+//! hyperplane schedule) or on a declared boundary. 2D tables cover edit distance, LCS, lattice paths, and
+//! Pascal's triangle; Form 2 blocks expose families with `.dp[i in D] = ...`.
+
+/// Prefix sums `ps[i] = xs[0] + ... + xs[i]` read back key by key.
+prefix_sums(xs: [int]) -> [int] {
+  n = xs.len;
+  ps[i in 0..<n] = ps[i - 1] + (xs[i] else #outOfBounds -> 0) with ps[-1] = 0;
+  for i in 0..<n { ps[i] else #notFound -> 0 }
+} test { [] -> [], [5] -> [5], [1, 2, 3] -> [1, 3, 6], [4, -4, 4, -4] -> [4, 0, 4, 0] }
+
+/// Range sum `xs[lo..<hi]` answered in O(1) from the prefix-sum family (two boundary reads).
+range_sum(xs: [int], lo: int, hi: int) -> int {
+  n = xs.len;
+  ps[i in 0..<n] = ps[i - 1] + (xs[i] else #outOfBounds -> 0) with ps[-1] = 0;
+  (ps[hi - 1] else #notFound -> 0) - (ps[lo - 1] else #notFound -> 0)
+} test { ([1, 2, 3, 4], 0, 4) -> 10, ([1, 2, 3, 4], 1, 3) -> 5, ([1, 2, 3, 4], 2, 2) -> 0 }
+
+/// Two-step recurrence with two boundary entries (`f[0]`, `f[1]`).
+fib_family(n: int[0..=90]) -> int {
+  f[i in 2..=n] = f[i - 1] + f[i - 2] with f[0] = 0, f[1] = 1;
+  f[n] else #notFound -> -1
+} test { 0 -> 0, 1 -> 1, 2 -> 1, 10 -> 55, 90 -> 2880067194370816120 }
+
+/// Levenshtein distance as a 2D family scheduled along anti-diagonals.
+edit_distance(a: Utf8String, b: Utf8String) -> int {
+  ac = a::codepoints;
+  bc = b::codepoints;
+  m = ac::len;
+  n = bc::len;
+  sub(i: int, j: int) -> int = if (ac[i - 1] else #outOfBounds -> 0)
+    == (bc[j - 1] else #outOfBounds -> 0) then 0 else 1;
+  d[i in 1..=m][j in 1..=n] = min(min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + sub(i, j))
+    with d[0][j in 0..=n] = j,
+    d[i in 1..=m][0] = i;
+  d[m][n] else #notFound -> -1
+} test {
+  ("kitten", "sitting") -> 3,
+  ("flaw", "lawn") -> 2,
+  ("intention", "execution") -> 5,
+  ("abc", "abc") -> 0,
+  ("", "abc") -> 3,
+  ("saturday", "sunday") -> 3,
+  ("", "") -> 0,
+}
+
+/// Longest common subsequence length over integer sequences.
+lcs(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  same(i: int, j: int) -> bool = (a[i - 1] else #outOfBounds -> 0) == (b[j - 1] else #outOfBounds -> 1);
+  d[i in 1..=m][j in 1..=n] = if same(i, j) then d[i - 1][j - 1] + 1 else max(d[i - 1][j], d[i][j - 1])
+    with d[0][j in 0..=n] = 0,
+    d[i in 1..=m][0] = 0;
+  d[m][n] else #notFound -> -1
+} test {
+  ([1, 2, 3, 4], [2, 4, 3]) -> 2,
+  ([1, 2, 3], [1, 2, 3]) -> 3,
+  ([1, 2, 3], [4, 5]) -> 0,
+  ([], [1]) -> 0,
+  ([1, 3, 4, 1, 2, 1, 3], [3, 4, 1, 2, 1, 3]) -> 6,
+}
+
+/// Monotone lattice paths in an `r x c` grid: `g[i][j] = g[i - 1][j] + g[i][j - 1]`.
+lattice_paths(r: int[0..=30], c: int[0..=30]) -> int {
+  g[i in 1..=r][j in 1..=c] = g[i - 1][j] + g[i][j - 1] with g[0][j in 0..=c] = 1, g[i in 1..=r][0] = 1;
+  g[r][c] else #notFound -> -1
+} test { (0, 0) -> 1, (2, 2) -> 6, (3, 3) -> 20, (1, 7) -> 8, (16, 16) -> 601080390 }
+
+/// Binomial coefficient via Pascal's rule on a triangular domain.
+binomial(n: int[0..=60], k: int[0..=60]) -> int {
+  p[i in 1..=n][j in 1..=n] = p[i - 1][j - 1] + p[i - 1][j]
+    with p[0][j in 0..=n] = if j == 0 then 1 else 0,
+    p[i in 1..=n][0] = 1;
+  p[n][k] else #notFound -> 0
+} test { (0, 0) -> 1, (5, 2) -> 10, (10, 5) -> 252, (6, 7) -> 0, (60, 30) -> 118264581564861424 }
+
+/// Form 2 block exposing a family `.sq` and a scalar `.n` side by side.
+squares_block(n: int[0..=50]) {
+  .sq[i in 0..<n] = i * i;
+  .n = n;
+}
+
+/// Exposed families are maps keyed by the family domain.
+test_exposed_family() -> bool {
+  b = squares_block(4);
+  s3 = b.sq[3] else #notFound -> -1;
+  s4 = b.sq[4] else #notFound -> -1;
+  b.n == 4 && s3 == 9 && s4 == -1
+}
+
+/// Edit distance is symmetric and bounded by the longer length.
+test_edit_distance_laws() -> bool {
+  words = ["", "a", "ab", "kitten", "sitting", "mitten", "bitten"];
+  checks = for x in words {
+    for y in words {
+      dx = edit_distance(x, y);
+      dx == edit_distance(y, x) && dx <= max(x.count, y.count)
+    }
+  };
+  checks.map(row -> row.where(ok -> !ok).len).foldl(0, (a, c) -> a + c) == 0
+}
+
+/// Pascal row sums are powers of two and the lattice-path count equals the central binomial.
+test_pascal_row_sums() -> bool {
+  sums = for n in 0..<12 { for k in 0..=n { binomial(n, k) }.foldl(0, (a, c) -> a + c) };
+  powers = for n in 0..<12 { 2^n };
+  sums == powers && lattice_paths(8, 8) == binomial(16, 8)
+}
+
+/// Main returns the number of passing predicate tests.
+main() -> int = [test_exposed_family(), test_edit_distance_laws(), test_pascal_row_sums()].where(b -> b).len;

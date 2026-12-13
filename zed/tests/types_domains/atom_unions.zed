@@ -1,0 +1,198 @@
+//! Algebraic atom unions: bare and payload atoms, exhaustive matching, handlers, and failure bubbling.
+//!
+//! - Ports: crates/zed-types/tests/union_narrow.rs
+//! - Ports: crates/zed-types/tests/union_narrow_edges.rs
+//! - Ports: crates/zed-check/tests/narrow_and_failure.rs
+//! - Ports: crates/zed-check/tests/match_exhaust.rs
+//! - Ports: crates/zed-check/tests/wildcard_failure_atoms.rs
+//! - Ports: crates/zed-check/tests/w7d_tc_elab_call_bubble.rs
+//!
+//! Results use `#ok(V) | #err(E)` and options use `#some(V) | #none`; matches over them are exhaustive with
+//! payload binders. Built-in failure atoms (`#divByZero`, `#outOfBounds`, `#notFound`) bubble through
+//! arithmetic into return unions, are handled with `else #atom -> v`, `else (#a | #b) -> v`, and payload
+//! handlers `else #err(msg) -> ...`, and narrow with `is`. Tagged record unions and struct unions
+//! discriminate by field values and constructor patterns.
+
+/// Integer result carrying an error message on failure.
+type IntRes = #ok(int) | #err(Utf8String);
+
+/// Optional integer.
+type OptInt = #some(int) | #none;
+
+/// Circle shape, discriminated by its defaulted `kind` tag.
+struct Circle { kind: #circle = #circle, r: int[0..] }
+
+/// Axis-aligned rectangle shape, discriminated by its defaulted `kind` tag.
+struct Rect { kind: #rect = #rect, w: int[0..], h: int[0..] }
+
+/// Closed union of shapes.
+type Shape = Circle | Rect;
+
+/// Division producing an explicit algebraic result instead of a built-in failure atom.
+///
+/// ## Params
+/// - [a]: dividend.
+/// - [b]: divisor.
+safe_div(a: int, b: int) -> IntRes = if b == 0 then #err("division by zero") else #ok(a div b) test {
+  (84, 4) -> #ok(21),
+  (7, 0) -> #err("division by zero"),
+  (-7, 2) -> #ok(-4),
+}
+
+/// Collapses a result into an int with an exhaustive payload match.
+///
+/// ## Params
+/// - [r]: result to inspect.
+res_code(r: IntRes) -> int = match r { #ok(v) -> v + 100, #err(msg) -> -msg.len };
+
+/// Finds the first index whose element equals [needle], or `#none`.
+///
+/// ## Params
+/// - [xs]: haystack.
+/// - [needle]: value to search for.
+find_index(xs: [int], needle: int) -> OptInt = loop i {
+  initial found: OptInt = #none;
+  while i < xs.len;
+  until found != #none;
+  if (xs[i] else #outOfBounds -> needle + 1) == needle {
+    found' = #some(i);
+  };
+  found'
+};
+
+/// Unwraps an option with a default through an exhaustive match.
+///
+/// ## Params
+/// - [o]: option.
+/// - [dflt]: fallback value.
+unwrap_or(o: OptInt, dflt: int) -> int = match o { #some(v) -> v, #none -> dflt } test {
+  (#some(5), 0) -> 5,
+  (#none, 9) -> 9,
+}
+
+/// `#outOfBounds` bubbles through `+` into the declared return union.
+///
+/// ## Params
+/// - [xs]: array.
+/// - [i]: index.
+next_of(xs: [int], i: int) -> int | #outOfBounds = xs[i] + 1 test {
+  ([10, 20], 1) -> 21,
+  ([10, 20], 2) -> #outOfBounds,
+  ([10, 20], -1) -> #outOfBounds,
+}
+
+/// Two different failure atoms bubble from one expression.
+///
+/// ## Params
+/// - [xs]: array.
+/// - [i]: index.
+/// - [d]: divisor.
+ratio_at(xs: [int], i: int, d: int) -> int | #outOfBounds | #divByZero = xs[i] div d test {
+  ([9, 12], 1, 4) -> 3,
+  ([9, 12], 5, 4) -> #outOfBounds,
+  ([9, 12], 0, 0) -> #divByZero,
+}
+
+/// May fail with a payload atom or a bare atom.
+///
+/// ## Params
+/// - [n]: selector.
+may_fail(n: int[0..=2]) -> int | #err(Utf8String) | #empty = match n {
+  0 -> 7,
+  1 -> #err("boom"),
+  2 -> #empty,
+};
+
+/// Area of a shape via struct constructor patterns (pi approximated as 3).
+///
+/// ## Params
+/// - [s]: shape.
+area(s: Shape) -> int = match s {
+  Circle(kind: #circle, r:) -> 3 * r * r,
+  Rect(kind: #rect, w:, h:) -> w * h,
+};
+
+/// Builds a tagged record whose `val` field type depends on `tag`.
+///
+/// ## Params
+/// - [c]: selects the numeric variant when true.
+tagged(c: bool) = if c {
+  .tag = 1;
+  .val = 33;
+} else {
+  .tag = 2;
+  .val = "txt";
+};
+
+/// Exhaustive payload matches distinguish `#ok` and `#err` results.
+test_result_match() -> bool = res_code(safe_div(84, 4)) == 121 && res_code(safe_div(1, 0)) == -16;
+
+/// Results flow through collections; counting and summing the `#ok` payloads.
+test_results_in_collections() -> bool {
+  rs = for d in [1, 0, 2, 0, 4] { safe_div(8, d) };
+  oks = rs.where(r -> r != #err("division by zero"));
+  total = rs.map(r -> match r { #ok(v) -> v, #err(_) -> 0 }).foldl(0, (a, b) -> a + b);
+  oks.len == 3 && total == 14
+}
+
+/// Option search returns `#some(index)` on a hit and `#none` on a miss.
+test_option_search() -> bool = find_index([4, 8, 15, 16], 15) == #some(2)
+  && find_index([4, 8], 99) == #none
+  && unwrap_or(find_index([1, 2, 3], 3), -1) == 2;
+
+/// `else` handlers bind payloads and handle grouped atoms.
+test_else_handlers() -> bool {
+  a = may_fail(0) else #err(msg) -> msg.len else #empty -> 0;
+  b = may_fail(1) else #err(msg) -> msg.len else #empty -> 0;
+  c = may_fail(2) else (#err | #empty) -> -1;
+  a == 7 && b == 4 && c == -1
+}
+
+/// Bubbled atoms are handled at the caller with explicit per-atom arms.
+test_bubble_then_handle() -> bool {
+  hit = next_of([1, 2, 3], 2) else #outOfBounds -> 0;
+  miss = next_of([1, 2, 3], 3) else #outOfBounds -> 0;
+  r = match ratio_at([10], 0, 0) { #outOfBounds -> 1, #divByZero -> 2, v -> v + 10 };
+  hit == 4 && miss == 0 && r == 2
+}
+
+/// `is` narrows a value-or-atom union in both branches.
+test_is_narrowing_on_unions() -> bool {
+  ok = next_of([5], 0);
+  bad = next_of([5], 1);
+  a = if ok is int then ok * 2 else -1;
+  b = if bad is #outOfBounds then 100 else 0;
+  a == 12 && b == 100
+}
+
+/// Struct unions discriminate on constructor patterns.
+test_struct_union_match() -> bool = area(Circle(r: 2)) == 12 && area(Rect(w: 3, h: 5)) == 15;
+
+/// Tagged record unions narrow `val` by matching on the literal `tag` field.
+test_tagged_record_union() -> bool {
+  num = match tagged(true) { { tag: 1, val: x } -> x, { tag: 2, val: _ } -> 0 };
+  txt = match tagged(false) { { tag: 1, val: _ } -> "", { tag: 2, val: s } -> s };
+  num == 33 && txt == "txt"
+}
+
+/// Map lookups surface `#notFound`, handled per atom without a catch-all.
+test_not_found_atom() -> bool {
+  m: Utf8String ->? int = Map();
+  m1 = m.set("a", 1);
+  got = m1.get("a") else #notFound -> 0;
+  miss = m1.get("z") else #notFound -> -1;
+  got == 1 && miss == -1
+}
+
+/// Program entry: number of passing `test_*` predicates.
+main() -> int = [
+  test_result_match(),
+  test_results_in_collections(),
+  test_option_search(),
+  test_else_handlers(),
+  test_bubble_then_handle(),
+  test_is_narrowing_on_unions(),
+  test_struct_union_match(),
+  test_tagged_record_union(),
+  test_not_found_atom(),
+].where(b -> b).len;

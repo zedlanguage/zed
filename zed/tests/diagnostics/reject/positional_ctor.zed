@@ -1,0 +1,12 @@
+//! expect-reject: E_POSITIONAL_CTOR
+//!
+//! Struct constructors are strictly named-only.
+//!
+//! - Ports: crates/zed-check/tests/diag_safety_and_constraints.rs
+//! - Ports: crates/zed-check/tests/r9_04c_a7_calls_and_arrows.rs
+
+/// Plain two-field point.
+struct Point { x: int, y: int }
+
+/// Constructs the point positionally.
+origin_x() -> int = Point(1, 2).x;

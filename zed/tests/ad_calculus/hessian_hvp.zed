@@ -1,0 +1,121 @@
+//! Second-order AD: Hessian-vector products (`hvp`), forward-over-reverse nesting and Hessian symmetry.
+//!
+//! - Ports: crates/zed-driver/tests/r6_ad.rs
+//! - Ports: crates/zed-driver/tests/r6_ad_scaling.rs
+//! - Ports: crates/zed-opt/tests/ad_opt_tests.rs
+//!
+//! `hvp` must agree with analytic second derivatives, with `jvp(grad(f))`, with a central difference of the
+//! gradient, and (on exact `rat` polynomials) with nested symbolic `diff` entry by entry. Mixed partials must
+//! be symmetric.
+
+/// Absolute closeness with an explicit tolerance.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts the `true` entries; AD units are staged through the kernel oracle, which has no `.where`.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Cubic polynomial `x^3 + 2x`; second derivative `6x`.
+cubic(x: f64) -> f64 = x * x * x + 2.0 * x;
+
+/// Smooth two-variable map used for symmetry and finite-difference checks.
+smooth(x: f64, y: f64) -> f64 = sin(x) * exp(y) + cos(x * y) + x * y / (1.0 + x * x + y * y);
+
+/// Exact cubic in three variables: `x^2 y + 2 y z - 3 x z^2`.
+g3(x: rat, y: rat, z: rat) -> rat = x * x * y + 2r * y * z - 3r * x * z * z;
+
+/// Second derivative of the cubic along a unit direction: `6x`.
+cubic_hvp(x: f64) -> f64 = hvp(cubic, x, 1.0) test { 0.0 -> 0.0, 1.0 -> 6.0, 2.0 -> 12.0, -1.5 -> -9.0 }
+
+/// Exact Hessian-vector product of `g3` at `(1, 2, 3)` against each basis vector.
+g3_hvp(vx: rat, vy: rat, vz: rat) -> (rat, rat, rat) = hvp(g3, 1r, 2r, 3r, vx, vy, vz) test {
+  (1r, 0r, 0r) -> (4r, 2r, -18r),
+  (0r, 1r, 0r) -> (2r, 0r, 2r),
+  (0r, 0r, 1r) -> (-18r, 2r, -6r),
+}
+
+/// `hvp` along a direction scales linearly with the direction.
+test_hvp_linear_in_direction() -> bool = close(hvp(cubic, 2.0, 3.0), 3.0 * hvp(cubic, 2.0, 1.0), 1.0e-12);
+
+/// Forward-over-reverse: `jvp(grad(f))` equals `hvp(f)`.
+test_jvp_of_grad_equals_hvp() -> bool {
+  _, d = jvp(grad(cubic), 2.0, 1.0);
+  close(d, hvp(cubic, 2.0, 1.0), 1.0e-12) && close(d, 12.0, 1.0e-12)
+}
+
+/// Mixed partials of a smooth map are symmetric: `(H e1)_y == (H e2)_x`.
+test_hessian_symmetry() -> bool {
+  x = 0.7;
+  y = -0.4;
+  _, hxy = hvp(smooth, x, y, 1.0, 0.0);
+  hyx, _ = hvp(smooth, x, y, 0.0, 1.0);
+  close(hxy, hyx, 1.0e-12)
+}
+
+/// Each Hessian column equals the central difference of the gradient along that axis.
+test_hvp_vs_gradient_finite_difference() -> bool {
+  x = 0.7;
+  y = -0.4;
+  h = 1.0e-5;
+  hxx, hxy = hvp(smooth, x, y, 1.0, 0.0);
+  gpx, gpy = grad(smooth, x + h, y);
+  gmx, gmy = grad(smooth, x - h, y);
+  close(hxx, (gpx - gmx) / (2.0 * h), 1.0e-6) && close(hxy, (gpy - gmy) / (2.0 * h), 1.0e-6)
+}
+
+/// Second difference of the primal approximates the diagonal Hessian entry.
+test_hvp_vs_second_difference() -> bool {
+  x = 0.7;
+  y = -0.4;
+  h = 1.0e-4;
+  hxx, _ = hvp(smooth, x, y, 1.0, 0.0);
+  sd = (smooth(x + h, y) - 2.0 * smooth(x, y) + smooth(x - h, y)) / (h * h);
+  close(hxx, sd, 1.0e-5)
+}
+
+/// Exact `rat` Hessian from `hvp` equals nested symbolic `diff` for every entry.
+test_rat_hvp_matches_nested_symbolic_diff() -> bool {
+  x = 0.5r;
+  y = -1.25r;
+  z = 0.75r;
+  c0x, c0y, c0z = hvp(g3, x, y, z, 1r, 0r, 0r);
+  _, c1y, c1z = hvp(g3, x, y, z, 0r, 1r, 0r);
+  _, _, c2z = hvp(g3, x, y, z, 0r, 0r, 1r);
+  c0x == diff(diff(g3, axis: 0), axis: 0, x, y, z)
+    && c0y == diff(diff(g3, axis: 0), axis: 1, x, y, z)
+    && c0z == diff(diff(g3, axis: 0), axis: 2, x, y, z)
+    && c1y == diff(diff(g3, axis: 1), axis: 1, x, y, z)
+    && c1z == diff(diff(g3, axis: 1), axis: 2, x, y, z)
+    && c2z == diff(diff(g3, axis: 2), axis: 2, x, y, z)
+}
+
+/// Exact `rat` Hessian entries equal the hand-derived second partials.
+test_rat_hvp_matches_analytic() -> bool {
+  x = 0.5r;
+  y = -1.25r;
+  z = 0.75r;
+  hxx, hxy, hxz = hvp(g3, x, y, z, 1r, 0r, 0r);
+  _, hyy, hyz = hvp(g3, x, y, z, 0r, 1r, 0r);
+  _, _, hzz = hvp(g3, x, y, z, 0r, 0r, 1r);
+  hxx == 2r * y && hxy == 2r * x && hxz == -6r * z && hyy == 0r && hyz == 2r && hzz == -6r * x
+}
+
+/// Runs every predicate and returns the number that hold.
+main() -> int = count_true(
+  [
+    test_hvp_linear_in_direction(),
+    test_jvp_of_grad_equals_hvp(),
+    test_hessian_symmetry(),
+    test_hvp_vs_gradient_finite_difference(),
+    test_hvp_vs_second_difference(),
+    test_rat_hvp_matches_nested_symbolic_diff(),
+    test_rat_hvp_matches_analytic(),
+  ],
+);

@@ -1,0 +1,183 @@
+//! Primed-variable intra-step DAG scheduling, simultaneous updates, and carry-forward.
+//!
+//! - Ports: crates/zed-driver/tests/r9_zloop_form3_parity.rs
+//! - Ports: crates/zed-check/tests/r9_dot_single_write.rs
+//! - Ports: crates/zed-driver/tests/r9_stage1_loop_break_parity.rs
+//!
+//! Inside step `t`, bare `x` is the pre-update value and `x'` is the value being built. Readers of `x'`
+//! (step-locals, other primed updates, tails, guards) are scheduled after `x' = ...` regardless of textual
+//! order, all primed updates commit simultaneously, and unwritten state carries forward.
+
+/// Pair helper used by multi-target destructuring updates.
+mk_pair(i: int) -> (int, int) = (i + 1, i * 2);
+
+/// Step-local `doubled` reads `acc'` after the update; the loop exposes `.acc'` only.
+doubled_running(n: int[0..=100]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  step = acc + i;
+  .acc' = step * 2;
+}.acc' test { 0 -> 0, 1 -> 0, 2 -> 2, 3 -> 8, 4 -> 22 }
+
+/// A second generation variable consumes both `acc'` (post-update) and `acc` (pre-update).
+history_mix(n: int[0..=100]) -> int = loop i {
+  initial acc = 0;
+  initial hist = 0;
+  while i < n;
+  acc' = acc + i;
+  hist' = hist + acc' * 10 + acc;
+  hist'
+} test { 0 -> 0, 1 -> 0, 2 -> 10, 3 -> 41, 4 -> 104 }
+
+/// Returning `(acc, acc')` yields `(penultimate, final)`; zero steps yield the sentinel twice.
+sum_pair(xs: [int]) -> (int, int) = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v;
+  (acc, acc')
+} test { [] -> (0, 0), [5] -> (0, 5), [1, 2, 3] -> (3, 6), [4, -4, 9] -> (0, 9) }
+
+/// Simultaneous Fibonacci swap: `a' = b` and `b' = a + b` both read the pre-update frame.
+fib(n: int[0..=80]) -> int = loop i {
+  initial a = 0;
+  initial b = 1;
+  while i < n;
+  a' = b;
+  b' = a + b;
+  a'
+} test { 0 -> 0, 1 -> 1, 2 -> 1, 10 -> 55, 20 -> 6765, 50 -> 12586269025 }
+
+/// Three-way rotation `(a, b, c) -> (b, c, a)`: period 3, so `n` and `n + 3` agree.
+rotate3(n: int[0..=100]) -> (int, int, int) = loop i {
+  initial a = 1;
+  initial b = 2;
+  initial c = 3;
+  while i < n;
+  a' = b;
+  b' = c;
+  c' = a;
+  (a', b', c')
+} test { 0 -> (1, 2, 3), 1 -> (2, 3, 1), 2 -> (3, 1, 2), 3 -> (1, 2, 3), 7 -> (2, 3, 1) }
+
+/// Forward reads: `.doubled` and `b'` read `a'` textually before `a' = a + 1` is written.
+forward_primed(n: int[0..=100]) {
+  r = loop i {
+    initial .a = 0;
+    initial .b = 0;
+    while i < n;
+    .doubled = a' * 2;
+    b' = a' * 2 + 1;
+    a' = a + 1;
+  };
+  .a = r.a;
+  .b = r.b;
+  .d = r.doubled else #outOfBounds -> -1;
+}
+
+/// Conditional updates: odd steps carry `acc` forward with no explicit `acc' = acc;`.
+sum_evens(n: int[0..=1000]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  if i mod 2 == 0 {
+    acc' = acc + i;
+  };
+  acc'
+} test { 0 -> 0, 1 -> 0, 5 -> 6, 10 -> 20 }
+
+/// Per-branch writes to disjoint state: each branch updates its own variables, the rest carry.
+batch_cond(n: int[0..=100]) -> int {
+  lp = loop i {
+    initial .a, .b, .c, .d = (0, 0, 0, 0);
+    while i < n;
+    (p0, p1) = mk_pair(i);
+    if i mod 2 == 0 {
+      (a', b') = (a + p0, b + p1);
+      c' = c + 1;
+    } else {
+      d' = d + p0 + p1;
+    };
+  };
+  lp.a * 1000 + lp.b * 100 + lp.c * 10 + lp.d
+} test { 0 -> 0, 1 -> 1010, 2 -> 1014, 4 -> 4434 }
+
+/// Conditional `y' = x' + 1` reads the primed `x'` written below it in the same branch.
+ordered_cond_primed(n: int[0..=100]) -> int = loop i {
+  initial x, y = (1, 0);
+  while i < n;
+  if i mod 2 == 0 {
+    y' = x' + 1;
+    x' = x + 2;
+  };
+  x' * 100 + y'
+} test { 0 -> 100, 1 -> 304, 2 -> 304, 3 -> 506, 5 -> 708 }
+
+/// Transactional commit: only attempts within budget are committed, others leave `total` intact.
+budgeted_total(xs: [int], budget: int) -> int = loop i {
+  initial total = 0;
+  while i < xs.len;
+  attempt = total + (xs[i] else #outOfBounds -> 0);
+  if attempt <= budget {
+    total' = attempt;
+  };
+  total'
+} test { ([], 10) -> 0, ([3, 4, 5], 10) -> 7, ([6, 6, 2, 1], 10) -> 9, ([20, 1], 5) -> 1 }
+
+/// Destructuring update `x, b' = ...` where a step-local `x` gates a `break;`.
+destruct_break() -> int {
+  r = loop i {
+    initial .b = 0;
+    while i < 5;
+    x, b' = (i, b + i + 1);
+    if x == 3 {
+      break;
+    };
+  };
+  r.b
+}
+
+/// Forward primed reads produce `a = n`, `b = 2n + 1`, and the last exposed `doubled = 2n`.
+test_forward_primed_reads() -> bool {
+  r = forward_primed(4);
+  z = forward_primed(0);
+  r == { a: 4, b: 9, d: 8 } && z == { a: 0, b: 0, d: -1 }
+}
+
+/// The break on step 3 rolls back `b'` so `b` keeps the value committed after step 2.
+test_break_rolls_back_destructured() -> bool = destruct_break() == 1 + 2 + 3;
+
+/// A nested loop may be the right-hand side of a primed update and may read the outer `acc`.
+test_nested_loop_as_update() -> bool {
+  nested = loop i {
+    initial acc = 0;
+    while i < 2;
+    acc' = loop j {
+      initial s = acc;
+      while j < 3;
+      s' = s + 1;
+      s'
+    };
+    acc'
+  };
+  nested == 6
+}
+
+/// A primed value can be read from a nested block and from a string interpolation in the step.
+test_primed_in_interpolation() -> bool {
+  r = loop i {
+    initial acc = 0;
+    while i < 3;
+    acc' = acc + 10;
+    tag = "v=${acc'}";
+    tag
+  };
+  r == "v=30"
+}
+
+/// Main returns the number of passing predicate tests.
+main() -> int = [
+  test_forward_primed_reads(),
+  test_break_rolls_back_destructured(),
+  test_nested_loop_as_update(),
+  test_primed_in_interpolation(),
+].where(b -> b).len;

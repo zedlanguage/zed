@@ -1,0 +1,10 @@
+//! expect-reject: E_UNIT_MISMATCH
+//!
+//! Returning a metres value where the signature promises seconds is a unit mismatch. Repaired twin:
+//! `repaired_units_taint.zed` returns the declared unit.
+//!
+//! - Ports: crates/zed-check/tests/r6_facet_wire.rs
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+
+/// Claims to return seconds but returns its metres argument unchanged.
+as_seconds(a: f64 with units("m")) -> f64 with units("s") = a;

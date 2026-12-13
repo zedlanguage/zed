@@ -1,0 +1,6 @@
+//! Helper unit for the `cap_ungranted_manifest` reject fixture. Declares that `tick_add` needs the `clock`
+//! capability, which the package manifest does not grant.
+
+/// Adds two ticks; requires the `clock` capability.
+@capability("clock")
+tick_add(a: int, b: int) -> int = a + b;

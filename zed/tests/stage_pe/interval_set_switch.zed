@@ -1,0 +1,223 @@
+//! `IntervalSet` multi-range algebra, PE-folded membership sets, and dense/sparse `match` LUT switches.
+//!
+//! - Ports: crates/zed-driver/tests/r9_interval_sets.rs
+//! - Ports: crates/zed-driver/tests/r9_match_switch_lut.rs
+//! - Ports: crates/zed-driver/tests/r9_interval_sets_scaling.rs
+//! - Ports: crates/zed-driver/tests/r9_match_switch_lut_scaling.rs
+//!
+//! Exercises multi-interval integer type checks (`cp is int[...]`), PE-folded constant `IntervalSet` tables,
+//! runtime `IntervalSet` set algebra (`union`, `intersect`, `diff`, `contains`, `len`, `interval_count`),
+//! dense ASCII `.rodata` LUT `match` switches, range-pattern `match` arms, and sparse binary-search switch
+//! dispatch — all cross-checked against explicit sequential `if` reference implementations.
+
+/// Compile-time constant `IntervalSet` capturing characters requiring escaping (PE-folded to static bitset).
+ESCAPE_SET = IntervalSet([0..<32, 92, 127, 128..=159, 8234..=8238, 8294..=8297, 64976..=65007]);
+
+/// Static multi-interval type membership check.
+///
+/// ## Params
+/// - [cp]: Unicode code point.
+///
+/// ## Returns
+/// `true` iff [cp] requires escaping.
+escape_via_type(
+  cp: int,
+) -> bool = cp is int[0..<32, 92, 127, 128..=159, 8234..=8238, 8294..=8297, 64976..=65007];
+
+/// PE-folded constant `IntervalSet` membership check.
+///
+/// ## Params
+/// - [cp]: Unicode code point.
+///
+/// ## Returns
+/// `true` iff [cp] belongs to `ESCAPE_SET`.
+escape_via_pe_set(cp: int) -> bool = cp in ESCAPE_SET;
+
+/// Explicit sequential `if` reference predicate used as differential oracle.
+///
+/// ## Params
+/// - [cp]: Unicode code point.
+///
+/// ## Returns
+/// `true` iff [cp] falls in any escape range.
+escape_via_legacy(cp: int) -> bool = cp >= 0 && cp < 32
+  || cp == 92
+  || cp == 127
+  || cp >= 128 && cp <= 159
+  || cp >= 8234 && cp <= 8238
+  || cp >= 8294 && cp <= 8297
+  || cp >= 64976 && cp <= 65007;
+
+/// Dense ASCII character-class switch lowered to a constant `.rodata` LUT / range switch.
+///
+/// ## Params
+/// - [b]: Byte or arbitrary integer.
+///
+/// ## Returns
+/// Class tag: `#ws`, `#digit`, `#upper`, `#lower`, `#punct`, or `#other`.
+ascii_class(b: int) -> #ws | #digit | #upper | #lower | #punct | #other = match b {
+  (9 | 10 | 13 | 32) -> #ws,
+  (48..=57) -> #digit,
+  (65..=90) -> #upper,
+  (97..=122) -> #lower,
+  ((33..=47) | (58..=64) | (91..=96) | (123..=126)) -> #punct,
+  _ -> #other,
+} test {
+  9 -> #ws,
+  32 -> #ws,
+  48 -> #digit,
+  57 -> #digit,
+  65 -> #upper,
+  97 -> #lower,
+  33 -> #punct,
+  127 -> #other,
+  -5 -> #other,
+}
+
+/// Dense integer-to-symbol table lowered to a `.rodata` LUT (zero branch chains).
+///
+/// ## Params
+/// - [k]: Integer opcode.
+///
+/// ## Returns
+/// Mapped weight or `-1` for unknown opcodes.
+dense_opcode_weight(k: int) -> int = match k {
+  0 -> 10,
+  1 -> 20,
+  2 -> 35,
+  3 -> 50,
+  4 -> 75,
+  5 -> 100,
+  6 -> 125,
+  7 -> 160,
+  8 -> 200,
+  9 -> 255,
+  _ -> -1,
+} test { -1 -> -1, 0 -> 10, 4 -> 75, 9 -> 255, 10 -> -1 }
+
+/// Sparse wide-stride dispatch lowered to `O(log K)` balanced binary search.
+///
+/// ## Params
+/// - [code]: Sparse status code.
+///
+/// ## Returns
+/// Bucket index `1..=8` or `0` when unmatched.
+sparse_dispatch(code: int) -> int = match code {
+  100000 -> 1,
+  200000 -> 2,
+  300000 -> 3,
+  400000 -> 4,
+  500000 -> 5,
+  600000 -> 6,
+  700000 -> 7,
+  800000 -> 8,
+  _ -> 0,
+} test { 0 -> 0, 100000 -> 1, 400000 -> 4, 450000 -> 0, 800000 -> 8 }
+
+/// Multi-interval `is int[...]` and PE-folded `IntervalSet` agree with sequential `if` across boundaries.
+test_escape_set_three_way_parity() -> bool {
+  probes = [
+    -10,
+    -1,
+    0,
+    15,
+    31,
+    32,
+    91,
+    92,
+    93,
+    126,
+    127,
+    128,
+    159,
+    160,
+    8233,
+    8234,
+    8238,
+    8239,
+    8294,
+    8297,
+    8298,
+    64975,
+    64976,
+    65007,
+    65008,
+    70000,
+  ];
+  mismatches = probes.where(
+    cp -> {
+      a = escape_via_type(cp);
+      b = escape_via_pe_set(cp);
+      c = escape_via_legacy(cp);
+      !(a == b && b == c)
+    },
+  );
+  mismatches.len == 0
+}
+
+/// Runtime `IntervalSet` algebra (`union`, `intersect`, `diff`, `len`, `interval_count`, `is_empty`).
+test_runtime_interval_set_algebra() -> bool {
+  a = IntervalSet([0..=9, 20..=29]);
+  b = IntervalSet([5..=24]);
+  u = a.union(b);
+  inter = a.intersect(b);
+  diff = a.diff(b);
+  empty = a.diff(u);
+  u.len == 30
+    && u.interval_count == 1
+    && 15 in u
+    && !(30 in u)
+    && inter.len == 10
+    && inter.interval_count == 2
+    && inter.contains(7)
+    && inter.contains(22)
+    && !inter.contains(15)
+    && diff.len == 10
+    && diff.contains(0)
+    && diff.contains(29)
+    && !diff.contains(10)
+    && empty.is_empty
+    && empty.len == 0
+}
+
+/// Dense ASCII `match` switch matches a direct sequential classifier over all 256 byte values plus extremes.
+test_ascii_switch_full_byte_sweep() -> bool {
+  mismatches = loop i {
+    initial acc = 0;
+    while i < 256;
+    got = ascii_class(i);
+    want = if i == 9 || i == 10 || i == 13 || i == 32 { #ws } else if i >= 48 && i <= 57 { #digit } else if i
+      >= 65
+      && i <= 90 { #upper } else if i >= 97 && i <= 122 { #lower } else if i >= 33 && i <= 47
+      || i >= 58 && i <= 64
+      || i >= 91 && i <= 96
+      || i >= 123 && i <= 126 { #punct } else { #other };
+    acc' = if got == want then acc else acc + 1;
+    acc'
+  };
+  mismatches == 0 && ascii_class(-999) == #other && ascii_class(100000) == #other
+}
+
+/// Dense LUT and sparse binary-search switches return exact outputs at all keys and boundary misses.
+test_dense_and_sparse_switches() -> bool {
+  d_sum = loop i {
+    initial acc = 0;
+    while i < 10;
+    acc' = acc + dense_opcode_weight(i);
+    acc'
+  };
+  s_sum = sparse_dispatch(100000) + sparse_dispatch(500000) + sparse_dispatch(800000);
+  d_sum == 1030
+    && dense_opcode_weight(-1) == -1
+    && dense_opcode_weight(10) == -1
+    && s_sum == 14
+    && sparse_dispatch(99999) == 0
+}
+
+/// Counts passing predicates.
+main() -> int = [
+  test_escape_set_three_way_parity(),
+  test_runtime_interval_set_algebra(),
+  test_ascii_switch_full_byte_sweep(),
+  test_dense_and_sparse_switches(),
+].where(b -> b).len;

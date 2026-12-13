@@ -1,0 +1,149 @@
+//! Bijective text `struct ... grammar` codecs: JSON subset, RPC protocol, recovery, and round-trips.
+//!
+//! - Ports: crates/zed-driver/tests/r7_user_grammar_parity.rs
+//! - Ports: crates/zed-driver/tests/r7_stage_grammar_store_wire.rs
+//! - Ports: crates/zed-syntax/tests/user_grammar.rs
+//!
+//! Embedded PEG `struct ... grammar` and `matching grammar` declarations compile into paired parsers
+//! (`parseText`, `parseTextRecovering`) and canonical printers (`.serializeText`). Valid inputs survive
+//! lossless double round-trips (`parse(serialize(parse(s))) == parse(s)`), while malformed inputs yield
+//! structured `#syntaxError(pos:)` atoms without crashing.
+
+/// JSON key-value entry grammar.
+struct KeyVal grammar { key: JsonStr ":" value: Json }
+
+/// JSON object grammar with comma-separated entries.
+struct JsonObj grammar { "{" entries: KeyVal* sep "," "}" }
+
+/// JSON array grammar with comma-separated elements.
+struct JsonArr grammar { "[" items: Json* sep "," "]" }
+
+/// JSON string token limited to ASCII letters, digits, and spaces.
+type JsonStr = Utf8String matching grammar { "\"" (alpha | digit | " ")* "\"" };
+
+/// JSON number token (optional sign, integer digits, optional fractional part).
+type JsonNum = Utf8String matching grammar { "-"? digit+ ("." digit+)? };
+
+/// JSON literal keyword token.
+type JsonLit = Utf8String matching grammar { "true" | "false" | "null" };
+
+/// Top-level JSON value union.
+type Json = JsonObj | JsonArr | JsonStr | JsonNum | JsonLit;
+
+/// Alphabetic identifier token for the RPC wire grammar.
+type Word = Utf8String matching grammar { alpha+ };
+
+/// Unsigned decimal quantity token for the RPC wire grammar.
+type Count = Utf8String matching grammar { digit+ };
+
+/// RPC `get <item>` request.
+struct Get grammar { "get" item: Word }
+
+/// RPC `buy <item> <qty>` request.
+struct Buy grammar { "buy" item: Word qty: Count }
+
+/// RPC request union.
+type Request = Get | Buy;
+
+/// RPC price response `item=amount`.
+struct Price grammar { item: Word "=" amount: Count }
+
+/// RPC missing-item response `missing:item`.
+struct Missing grammar { "missing:" missing_item: Word }
+
+/// RPC response union.
+type Response = Price | Missing;
+
+/// Parses a single JSON line and returns canonical serialized text or `"error at <pos>"`.
+///
+/// ## Params
+/// - [line]: Raw JSON text.
+///
+/// ## Returns
+/// Canonical JSON string or structured error message.
+format_json_line(line: Utf8String) -> Utf8String = match Json.parseText(line) {
+  #syntaxError(pos:) -> "error at ${pos}",
+  doc -> doc.serializeText,
+};
+
+/// Counts valid vs invalid JSON records in a newline-delimited batch via `parseTextRecovering`.
+///
+/// ## Params
+/// - [batch]: Newline-separated JSON lines.
+///
+/// ## Returns
+/// `(ok_count, error_count)`.
+count_json_batch(batch: Utf8String) -> (int, int) {
+  recs = Json.parseTextRecovering(batch, "\n");
+  st = loop i {
+    initial .ok_c = 0;
+    initial .err_c = 0;
+    while i < recs.len;
+    item = recs[i] else #outOfBounds -> "null";
+    bad = match item { #syntaxError(_) -> true, _ -> false };
+    ok_c' = if bad then ok_c else ok_c + 1;
+    err_c' = if bad then err_c + 1 else err_c;
+  };
+  (st.ok_c, st.err_c)
+}
+
+/// Dispatches an RPC request line to a canonical `Price` response or `"bad:<pos>"`.
+///
+/// ## Params
+/// - [line]: Incoming RPC request string.
+///
+/// ## Returns
+/// Serialized response or error string.
+handle_rpc(line: Utf8String) -> Utf8String = match Buy.parseText(line) {
+  Buy(item:, qty:) -> Price(item:, amount: qty).serializeText,
+  #syntaxError(_) -> match Get.parseText(line) {
+    Get(item:) -> Price(item:, amount: "182").serializeText,
+    #syntaxError(pos:) -> "bad:${pos}",
+  },
+};
+
+/// Canonicalizes valid JSON objects, arrays, strings, and numbers and rejects syntax errors with positions.
+test_json_grammar_roundtrip_and_errors() -> bool {
+  l0 = format_json_line("{\"a\": 1, \"b\": [true, false, null], \"c\": {\"d\": \"x y\"}}");
+  l1 = format_json_line("[ 1 , -2.5 , \"three\" , [ ] , { } ]");
+  l2 = format_json_line("{\"a\": 1,}");
+  l3 = format_json_line("\"just a string\"");
+  l4 = format_json_line("[1, 2");
+  l5 = format_json_line("42");
+  re0 = format_json_line(l0);
+  re1 = format_json_line(l1);
+  l0 == "{\"a\":1,\"b\":[true,false,null],\"c\":{\"d\":\"x y\"}}"
+    && l1 == "[1,-2.5,\"three\",[],{}]"
+    && l2 == "error at 8"
+    && l3 == "\"just a string\""
+    && l4 == "error at 5"
+    && l5 == "42"
+    && re0 == l0
+    && re1 == l1
+}
+
+/// Batch recovery via `Json.parseTextRecovering` isolates malformed lines without dropping valid siblings.
+test_json_batch_recovery() -> bool {
+  batch = "{\"a\":1}\n[1, 2\n42\n{\"k\" 1}";
+  count_json_batch(batch) == (2, 2)
+}
+
+/// RPC struct-grammar parsing, union dispatch, construction, and canonical serialization round-trip cleanly.
+test_rpc_grammar_roundtrip() -> bool {
+  a = handle_rpc("get apple");
+  b = handle_rpc("buy pear 42");
+  c = Missing(missing_item: "FOO").serializeText;
+  d = handle_rpc("123");
+  e = match Request.parseText("buy pear 42") {
+    #syntaxError(pos:) -> "bad:${pos}",
+    req -> Request.serializeText(req),
+  };
+  a == "apple=182" && b == "pear=42" && c == "missing:FOO" && d == "bad:0" && e == "buy pear 42"
+}
+
+/// Counts passing predicates.
+main() -> int = [
+  test_json_grammar_roundtrip_and_errors(),
+  test_json_batch_recovery(),
+  test_rpc_grammar_roundtrip(),
+].where(b -> b).len;

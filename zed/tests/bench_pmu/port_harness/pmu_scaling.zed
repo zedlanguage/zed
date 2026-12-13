@@ -1,0 +1,239 @@
+//! Pure-Zed `port(Pmu)` scaling harness: the `1x -> 8x` verdict logic of `zed-benchkit` / `zedc bench` ported
+//! to Zed, driven by live hardware retired-instruction and heap-byte counters.
+//!
+//! - Ports: crates/zed-benchkit/src/tests.rs
+//! - Ports: crates/zedc/src/bench_cmd_tests.rs
+//! - Ports: crates/zed-driver/tests/r8_pmu_port_surface.rs
+//!
+//! `verdict` is an exact integer (cross-multiplied, rounding-free) port of `evaluate_bench_scaling`: linear
+//! workloads fail at `>= 10.5x` (`#workLimitExceeded`) and pass preferred at `<= 9.0x`, `O(1)` / `O(log n)`
+//! workloads fail above `1.5x` / `2.0x` (`#sublinearLimitExceeded`), and byte policies reject allocation
+//! under `#expectZero`, zero bytes under `#mustAllocate`, and byte ratios `>= 10.5x`. The `test` tables
+//! include negative controls proving every verdict branch can fire. `main` (granted `port(Pmu)` by the
+//! package manifest) measures real workloads at `n = 256` and `8 * n` and returns the number of `test_*`
+//! predicates only when every live verdict passes (`-1` when the PMU is unavailable, `-2` on regression).
+
+/// Asymptotic regime of a measured workload.
+type Regime = #linear | #o1 | #ologn;
+
+/// Heap-allocation expectation of a measured workload.
+type BytesPolicy = #expectZero | #mustAllocate | #any;
+
+/// Outcome of one `1x -> 8x` scaling evaluation.
+type Verdict = #passPreferred
+  | #passHardCap
+  | #zeroWork
+  | #workLimitExceeded
+  | #sublinearLimitExceeded
+  | #unexpectedAllocation
+  | #unexpectedZeroBytes
+  | #bytesLimitExceeded;
+
+/// Checks the byte policy and `10.5x` byte-ratio cap (`bs * 10.5 <= bl` fails, computed exactly).
+///
+/// ## Params
+/// - [bs]: Bytes at `n`.
+/// - [bl]: Bytes at `8 * n`.
+/// - [policy]: Byte expectation.
+///
+/// ## Returns
+/// A failing verdict, or `#passPreferred` when the bytes are acceptable.
+bytes_verdict(bs: int[0..], bl: int[0..], policy: BytesPolicy) -> Verdict = match policy {
+  #expectZero -> if bs > 0 || bl > 0 then #unexpectedAllocation else #passPreferred,
+  #mustAllocate -> if bs == 0 || bl == 0 { #unexpectedZeroBytes } else if bl * 20 >= bs * 210 {
+    #bytesLimitExceeded
+  } else { #passPreferred },
+  #any -> if bs == 0 && bl > 0 || bs > 0 && bl * 20 >= bs * 210 then #bytesLimitExceeded else #passPreferred,
+} test {
+  (0, 0, #expectZero) -> #passPreferred,
+  (0, 8, #expectZero) -> #unexpectedAllocation,
+  (10, 80, #mustAllocate) -> #passPreferred,
+  (0, 80, #mustAllocate) -> #unexpectedZeroBytes,
+  (10, 105, #mustAllocate) -> #bytesLimitExceeded,
+  (10, 104, #mustAllocate) -> #passPreferred,
+  (0, 0, #any) -> #passPreferred,
+  (0, 1, #any) -> #bytesLimitExceeded,
+}
+
+/// Evaluates `(work, bytes)` at `n` and `8 * n` against the normative ceilings (exact integer arithmetic).
+///
+/// ## Params
+/// - [ws]: Work at `n`.
+/// - [wl]: Work at `8 * n`.
+/// - [bs]: Bytes at `n`.
+/// - [bl]: Bytes at `8 * n`.
+/// - [regime]: Expected asymptotic regime.
+/// - [policy]: Byte expectation.
+///
+/// ## Returns
+/// The scaling verdict.
+verdict(
+  ws: int[0..],
+  wl: int[0..],
+  bs: int[0..],
+  bl: int[0..],
+  regime: Regime,
+  policy: BytesPolicy,
+) -> Verdict {
+  bv = bytes_verdict(bs, bl, policy);
+  if ws == 0 || wl == 0 { #zeroWork } else if bv != #passPreferred { bv } else {
+    match regime {
+      #o1 -> if wl * 2 > ws * 3 then #sublinearLimitExceeded else #passPreferred,
+      #ologn -> if wl > ws * 2 then #sublinearLimitExceeded else #passPreferred,
+      #linear -> if wl * 2 >= ws * 21 { #workLimitExceeded } else if wl > ws * 9 || bl > bs * 9 && bs > 0 {
+        #passHardCap
+      } else { #passPreferred },
+    }
+  }
+} test {
+  (100, 800, 0, 0, #linear, #expectZero) -> #passPreferred,
+  (100, 950, 0, 0, #linear, #expectZero) -> #passHardCap,
+  (100, 1050, 0, 0, #linear, #expectZero) -> #workLimitExceeded,
+  (100, 6400, 0, 0, #linear, #any) -> #workLimitExceeded,
+  (100, 150, 0, 0, #o1, #expectZero) -> #passPreferred,
+  (100, 151, 0, 0, #o1, #expectZero) -> #sublinearLimitExceeded,
+  (100, 200, 0, 0, #ologn, #expectZero) -> #passPreferred,
+  (100, 800, 0, 0, #ologn, #expectZero) -> #sublinearLimitExceeded,
+  (100, 800, 64, 512, #linear, #expectZero) -> #unexpectedAllocation,
+  (100, 800, 0, 0, #linear, #mustAllocate) -> #unexpectedZeroBytes,
+  (100, 800, 64, 4096, #linear, #mustAllocate) -> #bytesLimitExceeded,
+  (100, 800, 64, 600, #linear, #mustAllocate) -> #passHardCap,
+  (0, 800, 0, 0, #linear, #any) -> #zeroWork,
+}
+
+/// Returns whether a verdict is passing (preferred or hard-cap).
+///
+/// ## Params
+/// - [v]: Verdict to test.
+///
+/// ## Returns
+/// `true` for `#passPreferred` and `#passHardCap`.
+is_pass(v: Verdict) -> bool = v == #passPreferred || v == #passHardCap;
+
+/// Tail-recursive linear zero-allocation workload.
+///
+/// ## Params
+/// - [i]: Current index.
+/// - [lim]: Exclusive bound.
+/// - [acc]: Running sum.
+///
+/// ## Returns
+/// Sum of `i mod 11` over `[i, lim)`.
+local mod_sum(i: int, lim: int, acc: int) -> int = if i >= lim then acc else mod_sum(
+  i + 1,
+  lim,
+  acc + i mod 11,
+);
+
+/// Linear allocating workload: a `push`-built table read back in full.
+///
+/// ## Params
+/// - [n]: Element count.
+///
+/// ## Returns
+/// Sum of the table `[0, n)`.
+local push_sum(n: int[0..=1048576]) -> int {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+  }.out;
+  xs.foldl(0, (a, b) -> a + b)
+}
+
+/// Non-negative byte delta between consecutive heap-allocation counter samples.
+///
+/// ## Params
+/// - [samples]: Monotone `heap_alloc_bytes()` samples.
+/// - [i]: Index of the earlier sample.
+///
+/// ## Returns
+/// `samples[i + 1] - samples[i]`, clamped at `0`.
+local byte_delta(samples: [int], i: int) -> int[0..] {
+  d = (samples[i + 1] else #outOfBounds -> 0) - (samples[i] else #outOfBounds -> 0);
+  if d < 0 then 0 else d
+}
+
+/// Evaluates both live measurements and maps them to the harness exit value.
+///
+/// ## Params
+/// - [zero_work]: Instructions of the zero-allocation workload at `n` and `8 * n`.
+/// - [alloc_work]: Instructions of the allocating workload at `n` and `8 * n`.
+/// - [samples]: Five `heap_alloc_bytes()` samples bracketing the four measured runs.
+/// - [checks]: Functional sanity results of the measured workloads.
+///
+/// ## Returns
+/// The number of `test_*` predicates when every verdict passes, otherwise `-2`.
+live_exit(
+  zero_work: (int[0..], int[0..]),
+  alloc_work: (int[0..], int[0..]),
+  samples: [int],
+  checks: bool,
+) -> int {
+  (wz1, wz8) = zero_work;
+  (wa1, wa8) = alloc_work;
+  zero_v = verdict(wz1, wz8, byte_delta(samples, 0), byte_delta(samples, 1), #linear, #expectZero);
+  alloc_v = verdict(wa1, wa8, byte_delta(samples, 2), byte_delta(samples, 3), #linear, #mustAllocate);
+  if is_pass(zero_v) && is_pass(alloc_v) && checks then [
+    test_verdict_branches_reachable(),
+    test_exact_threshold_boundaries(),
+    test_workloads_functional(),
+  ].where(b -> b).len else -2
+}
+
+/// Every verdict constructor is produced by some measurement (each check can fail).
+test_verdict_branches_reachable() -> bool = [
+  verdict(1, 8, 0, 0, #linear, #expectZero),
+  verdict(10, 95, 0, 0, #linear, #expectZero),
+  verdict(0, 8, 0, 0, #linear, #expectZero),
+  verdict(1, 64, 0, 0, #linear, #expectZero),
+  verdict(1, 8, 0, 0, #o1, #expectZero),
+  verdict(1, 8, 1, 8, #linear, #expectZero),
+  verdict(1, 8, 0, 0, #linear, #mustAllocate),
+  verdict(1, 8, 1, 64, #linear, #any),
+]
+  == [
+    #passPreferred,
+    #passHardCap,
+    #zeroWork,
+    #workLimitExceeded,
+    #sublinearLimitExceeded,
+    #unexpectedAllocation,
+    #unexpectedZeroBytes,
+    #bytesLimitExceeded,
+  ];
+
+/// Thresholds are exact: `10.5x` fails, one unit below passes; `1.5x` passes, one unit above fails.
+test_exact_threshold_boundaries() -> bool = verdict(2, 21, 0, 0, #linear, #any) == #workLimitExceeded
+  && is_pass(verdict(200, 2099, 0, 0, #linear, #any))
+  && is_pass(verdict(2, 3, 0, 0, #o1, #any))
+  && !is_pass(verdict(200, 301, 0, 0, #o1, #any));
+
+/// The measured workloads compute their closed-form results.
+test_workloads_functional() -> bool = mod_sum(0, 22, 0) == 110 && push_sum(10) == 45 && push_sum(0) == 0;
+
+/// Live `port(Pmu)` measurement of `n = 256` vs `8 * n` for both workloads (all port calls stay in `main`).
+main() -> int {
+  h = pmu_open() else #pmuUnavailable -> -1;
+  if h < 0 { -1 } else {
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    b0 = heap_alloc_bytes() else #pmuUnavailable -> 0;
+    z1 = mod_sum(0, 256 * 64, 0);
+    b1 = heap_alloc_bytes() else #pmuUnavailable -> 0;
+    wz1 = pmu_stop_read(h) else #pmuUnavailable -> 0 else #pmuMultiplexed -> 0;
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    z8 = mod_sum(0, 2048 * 64, 0);
+    b2 = heap_alloc_bytes() else #pmuUnavailable -> 0;
+    wz8 = pmu_stop_read(h) else #pmuUnavailable -> 0 else #pmuMultiplexed -> 0;
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    a1 = push_sum(256 * 16);
+    b3 = heap_alloc_bytes() else #pmuUnavailable -> 0;
+    wa1 = pmu_stop_read(h) else #pmuUnavailable -> 0 else #pmuMultiplexed -> 0;
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    a8 = push_sum(2048 * 16);
+    b4 = heap_alloc_bytes() else #pmuUnavailable -> 0;
+    wa8 = pmu_stop_read(h) else #pmuUnavailable -> 0 else #pmuMultiplexed -> 0;
+    _ = pmu_close(h) else #pmuUnavailable -> ();
+    live_exit((wz1, wz8), (wa1, wa8), [b0, b1, b2, b3, b4], z8 > z1 && a8 > a1)
+  }
+}

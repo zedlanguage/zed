@@ -1,0 +1,13 @@
+//! expect-reject: E_CAP_UNGRANTED
+//!
+//! Ambient stdio (`print`) is not a capability port; it is rejected outright. Repaired twin:
+//! `repaired_effects_cycles.zed` keeps the helper pure.
+//!
+//! - Ports: crates/zedc/tests/cli.rs
+//! - Ports: crates/zed-driver/tests/r1_core_wire.rs
+
+/// Logs its argument through ambient stdio before doubling it.
+log_double(x: int) -> int {
+  print(x);
+  x * 2
+}

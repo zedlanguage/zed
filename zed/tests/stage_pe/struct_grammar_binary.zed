@@ -1,0 +1,85 @@
+//! Binary wire `struct ... grammar` codecs and composable binary/text codec combinators.
+//!
+//! - Ports: crates/zed-driver/tests/r7_r1_w1_bin_grammar_regressions.rs
+//! - Ports: crates/zed-driver/tests/r7_stage_grammar_store_wire.rs
+//! - Ports: crates/zed-driver/tests/r5_codec_bin.rs
+//! - Ports: crates/zed-driver/tests/r5_codec_text.rs
+//!
+//! Binary struct grammars verify exact byte-level wire formats (`bytes(...)` magic headers, big-endian
+//! multi-byte fields, `length(count)` dependent repeats, `tagged(tag, ...)` discriminated payloads) with
+//! lossless `parseBytes`/`serializeBytes` round-trips and `#syntaxError(pos:)` rejection on bad magic or
+//! truncation. Built-in codec pipelines (`bin_u16`, `bin_sleb128`, `bin_length_prefixed`, `bin_base64`,
+//! `bin_hex`, `csv`, `tsv`, `escaped`) verify compositional `encode`/`decode` round-trips.
+
+/// Big-endian 16-bit wire element.
+struct Elem grammar { v: u16 with endian(#big) }
+
+/// Binary protocol frame with magic bytes, dependent-length item list, and tagged payload.
+struct Frame grammar {
+  bytes(0x5A, 0x44)
+  count: u16 with endian(#big)
+  items: Elem* with length(count)
+  tag: u8
+  payload: (u8 | u16 with endian(#big)) with tagged(tag, 1, 2)
+}
+
+/// Valid big-endian binary frame with `tag = 2` (`u16`) round-trips byte-for-byte.
+test_binary_frame_tag2_roundtrip() -> bool {
+  wire = Bytes(90, 68, 0, 2, 0, 10, 0, 32, 2, 1, 2);
+  match Frame.parseBytes(wire) {
+    #syntaxError(_) -> false,
+    frame -> frame.count == 2 && frame.payload == 258 && frame.serializeBytes == wire,
+  }
+}
+
+/// Valid binary frame with `count = 0` and `tag = 1` (`u8`) round-trips byte-for-byte.
+test_binary_frame_tag1_empty_items() -> bool {
+  wire = Bytes(90, 68, 0, 0, 1, 77);
+  match Frame.parseBytes(wire) {
+    #syntaxError(_) -> false,
+    frame -> frame.count == 0 && frame.payload == 77 && frame.serializeBytes == wire,
+  }
+}
+
+/// Bad magic bytes, truncated item list, and unknown tag fail closed with `#syntaxError`.
+test_binary_frame_invalid_rejected() -> bool {
+  bad_magic = match Frame.parseBytes(Bytes(0, 68, 0, 0, 1, 7)) { #syntaxError(pos:) -> pos == 0, _ -> false };
+  trunc = match Frame.parseBytes(Bytes(90, 68, 0, 2, 0, 10)) { #syntaxError(_) -> true, _ -> false };
+  bad_tag = match Frame.parseBytes(Bytes(90, 68, 0, 0, 9, 1)) { #syntaxError(_) -> true, _ -> false };
+  bad_magic && trunc && bad_tag
+}
+
+/// Composed binary codecs (`bin_u16`, `bin_length_prefixed`, `bin_sleb128`, `bin_base64`, `bin_hex`).
+test_binary_codec_combinators() -> bool {
+  u16_enc = bin_u16(#little).encode(4660) else _ -> Bytes();
+  framed = bin_length_prefixed(#w2, #big).then(bin_sleb128());
+  f_enc = framed.encode(-65) else _ -> Bytes();
+  f_dec = framed.decode(Bytes(0, 2, 129, 1)) else _ -> 0;
+  armor = bin_base64().then(bin_hex());
+  src = Bytes(0, 255, 17, 42);
+  a_enc = armor.encode(src) else _ -> Bytes();
+  a_dec = armor.decode(a_enc) else _ -> Bytes();
+  u16_enc == Bytes(52, 18) && f_enc == Bytes(0, 2, 129, 1) && f_dec == -65 && a_dec == src
+}
+
+/// Text codecs (`csv`, `tsv`, `escaped`) round-trip quoted commas, embedded quotes, tabs, and backslashes.
+test_text_codec_combinators() -> bool {
+  rows = [["a,b", "quote\""], ["zed", "line"]];
+  csv_enc = csv(#rfc4180).encode(rows) else _ -> "";
+  csv_dec = csv(#rfc4180).decode(csv_enc) else _ -> [];
+  t_rows = [["a\tb", "back\\slash"]];
+  tsv_enc = tsv(#ianaEscaped).encode(t_rows) else _ -> "";
+  tsv_dec = tsv(#ianaEscaped).decode(tsv_enc) else _ -> [];
+  esc_enc = escaped().encode("x\ty") else _ -> "";
+  esc_dec = escaped().decode(esc_enc) else _ -> "";
+  csv_dec == rows && tsv_dec == t_rows && esc_dec == "x\ty"
+}
+
+/// Counts passing predicates.
+main() -> int = [
+  test_binary_frame_tag2_roundtrip(),
+  test_binary_frame_tag1_empty_items(),
+  test_binary_frame_invalid_rejected(),
+  test_binary_codec_combinators(),
+  test_text_codec_combinators(),
+].where(b -> b).len;

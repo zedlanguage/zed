@@ -1,0 +1,8 @@
+//! expect-reject: E_MIXED_PAR_SEQ_BOOL
+//!
+//! Sequential `&&` and parallel `&&&` may not be mixed without parentheses.
+//!
+//! - Ports: crates/zed-syntax/tests/r6_par_bool_syntax.rs
+
+/// Mixes sequential and parallel conjunction in one chain.
+all3(a: bool, b: bool, c: bool) -> bool = a && b &&& c;

@@ -1,0 +1,12 @@
+//! expect-reject: E_POSITIONAL_AFTER_NAMED
+//!
+//! Positional arguments must precede named ones; `add(a: 1, 2)` is rejected.
+//!
+//! - Ports: crates/zed-check/tests/diag_safety_and_constraints.rs
+//! - Ports: crates/zed-check/tests/r9_04c_a7_calls_and_arrows.rs
+
+/// Two-argument adder.
+add(a: int, b: int) -> int = a + b;
+
+/// Passes a positional argument after a named one.
+mixed() -> int = add(a: 1, 2);

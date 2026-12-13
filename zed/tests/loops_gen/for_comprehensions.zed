@@ -1,0 +1,124 @@
+//! `for` comprehensions with `where` filters and `while` / `until` / `break;` stops.
+//!
+//! - Ports: crates/zed-check/tests/gen_check_edges.rs
+//! - Ports: crates/zed-check/tests/gen_check_round2.rs
+//! - Ports: crates/zed-syntax/tests/gen_ast.rs
+//!
+//! A `for k in D { e }` body produces one value per visited key in domain order. `where` filters keys before
+//! stops run (dropped keys are never visited), `while` stops before the key that fails the guard, `until`
+//! stops after the key that satisfies it, and `break;` drops the current key.
+
+/// Plain comprehension over a half-open range.
+squares(n: int[0..=1000]) -> [int] = for i in 0..<n { i * i } test {
+  0 -> [],
+  1 -> [0],
+  5 -> [0, 1, 4, 9, 16],
+}
+
+/// Comprehension over an inclusive range starting at 1.
+one_to(n: int[0..=1000]) -> [int] = for i in 1..=n { i } test { 0 -> [], 3 -> [1, 2, 3] }
+
+/// `where` filter: only even elements are visited.
+evens(xs: [int]) -> [int] = for x in xs where x mod 2 == 0 { x } test {
+  [] -> [],
+  [1, 2, 4, 1] -> [2, 4],
+  [1, 3] -> [],
+  [-2, 0, 7] -> [-2, 0],
+}
+
+/// `while` guard stops before the first zero element.
+until_zero(xs: [int]) -> [int] = for x in xs {
+  while x != 0;
+  x * x
+} test { [] -> [], [1, 2, 0, 1] -> [1, 4], [0, 5] -> [], [3, 4] -> [9, 16] }
+
+/// `until` guard keeps the element that satisfies it and stops afterwards.
+through_first_big(xs: [int]) -> [int] = for x in xs {
+  until x > 3;
+  x
+} test { [] -> [], [1, 2, 4, 1] -> [1, 2, 4], [9, 1] -> [9], [1, 2] -> [1, 2] }
+
+/// `break;` drops the current key: everything before the first negative element survives.
+before_negative(xs: [int]) -> [int] = for x in xs {
+  if x < 0 {
+    break;
+  };
+  x
+} test { [1, 2, -1, 3] -> [1, 2], [-1] -> [], [4, 5] -> [4, 5] }
+
+/// `where` runs before stops: a filtered-out key never triggers the `while` guard.
+filtered_then_stopped(xs: [int]) -> [int] = for k in xs where k > 0 {
+  while k < 10;
+  if k == 5 {
+    break;
+  };
+  k * 2
+} test { [1, -2, 3, 5, 7] -> [2, 6], [-20, 2, 30, 1] -> [4], [-1, -2] -> [] }
+
+/// `where` plus `until` over a range: multiples of three up to and including the first `>= 6`.
+multiples_of_three(n: int[0..=1000]) -> [int] = for i in 0..<n where i mod 3 == 0 {
+  until i >= 6;
+  i
+} test { 0 -> [], 4 -> [0, 3], 20 -> [0, 3, 6] }
+
+/// Nested comprehension: a triangular table whose row `i` has `i` entries.
+triangle(n: int[0..=100]) -> [[int]] = for i in 0..<n { for j in 0..<i { i * j } } test {
+  0 -> [],
+  3 -> [[], [0], [0, 2]],
+}
+
+/// Comprehension producing Form 2 records per element.
+annotate(xs: [int]) = for x in xs {
+  .v = x;
+  .sq = x * x;
+} test { [] -> [], [2, 3] -> [{ v: 2, sq: 4 }, { v: 3, sq: 9 }] }
+
+/// Comprehension over strings concatenating a suffix.
+shout(xs: [Utf8String]) -> [Utf8String] = for s in xs { s ++ "!" } test {
+  ["a", "bc"] -> ["a!", "bc!"],
+  [] -> [],
+}
+
+/// The length of a broken comprehension counts only the kept prefix.
+test_break_prefix_length() -> bool {
+  kept = for x in [5, 6, 7, -1, 8, 9] {
+    if x < 0 {
+      break;
+    };
+    x
+  };
+  kept.len == 3 && kept == [5, 6, 7]
+}
+
+/// Comprehensions compose with folds: sum of squares below `n` equals the closed form.
+test_comprehension_fold() -> bool {
+  sums = for n in 0..<30 { for i in 0..<n { i * i }.foldl(0, (a, b) -> a + b) };
+  closed = for n in 0..<30 { (n - 1) * n * (2 * n - 1) div 6 };
+  sums == closed
+}
+
+/// An outer product table built from two nested comprehensions over the same array.
+test_outer_product() -> bool {
+  xs = [1, 2, 3];
+  t = for x in xs { for y in xs { x * y } };
+  t == [[1, 2, 3], [2, 4, 6], [3, 6, 9]]
+}
+
+/// A comprehension and an explicit loop building the same array agree.
+test_comprehension_matches_loop() -> bool {
+  via_for = for i in 0..<50 { 3 * i + 1 };
+  via_loop = loop i {
+    initial .out: [int] = [];
+    while i < 50;
+    out' = out.push(3 * i + 1);
+  }.out;
+  via_for == via_loop
+}
+
+/// Main returns the number of passing predicate tests.
+main() -> int = [
+  test_break_prefix_length(),
+  test_comprehension_fold(),
+  test_outer_product(),
+  test_comprehension_matches_loop(),
+].where(b -> b).len;

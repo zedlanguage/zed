@@ -1,0 +1,12 @@
+//! expect-reject: E_CAP_UNGRANTED
+//!
+//! Calling an imported declaration that requires the `clock` capability is rejected when `zed.manifest`
+//! grants no capabilities to this unit.
+//!
+//! - Ports: crates/zedc/tests/cli.rs
+//! - Ports: crates/zed-driver/tests/r2_soundness_regressions.rs
+
+import clock_math as cm;
+
+/// Entry point calling the clock-gated helper without a grant.
+main() -> int = cm.tick_add(19, 21);

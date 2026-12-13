@@ -1,0 +1,14 @@
+//! expect-reject: E_GEN_BREAK_CHECKPOINT_CYCLE
+//!
+//! `x' = x' + 1` defines the next state in terms of itself, a cyclic step dependency.
+//!
+//! - Ports: crates/zed-check/tests/gen_check.rs
+//! - Ports: crates/zed-check/tests/gen_check_edges.rs
+
+/// Defines the next state from itself rather than from the current state.
+count() -> int = loop i {
+  initial x = 0;
+  while i < 3;
+  x' = x' + 1;
+  x'
+};

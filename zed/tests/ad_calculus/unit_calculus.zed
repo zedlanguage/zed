@@ -1,0 +1,134 @@
+//! Dimensional-unit propagation through calculus: `derivative` divides by the variable's unit, `integral`
+//! multiplies by it, `gradient` yields heterogeneous per-axis units, and `jvp`/`vjp` carry units.
+//!
+//! - Ports: crates/zed-driver/tests/r9_symbolic_unit_calculus.rs
+//! - Ports: crates/zed-driver/tests/r9_symbolic_unit_calculus_scaling.rs
+//! - Ports: crates/zed-check/tests/ad_jvp_check.rs
+//!
+//! Each derived quantity is checked both by magnitude (after stripping the expected unit with `without`) and
+//! by its runtime `::units` string, so a dropped or doubled unit factor fails.
+
+/// Absolute closeness with an explicit tolerance.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts the `true` entries; AD units are staged through the kernel oracle, which has no `.where`.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Position under constant acceleration: `5 m/s^2 * t^2`.
+pos(t: f64 with units("s")) -> f64 with units("m") = (5.0 with units("m s^-2")) * t * t;
+
+/// Affine Celsius temperature ramp over time.
+temp_c(t: f64 with units("s")) -> f64 with units("degC") = 20.0 + 3.0 * (t without units("s")) with units(
+  "degC",
+);
+
+/// Energy as a function of displacement and time: `10 N * x + 4 W * t`.
+energy(x: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") = (10.0 with units("N")) * x
+  + (4.0 with units("W")) * t;
+
+/// Velocity magnitude at time `t` seconds (derivative of `pos`, unit `m/s`).
+vel_at(t: f64) -> f64 {
+  vel = derivative(pos);
+  vel(t with units("s")) without units("m s^-1")
+} test { 0.0 -> 0.0, 1.0 -> 10.0, 3.0 -> 30.0 }
+
+/// Velocity carries `m/s` and acceleration `m/s^2` (each `derivative` divides by `s`).
+test_derivative_divides_by_variable_unit() -> bool {
+  vel = derivative(pos);
+  acc = derivative(vel);
+  v = vel(3.0 with units("s"));
+  a = acc(3.0 with units("s"));
+  v::units == "m/s"
+    && a::units == "m/s^2"
+    && close(v without units("m s^-1"), 30.0, 1.0e-9)
+    && close(a without units("m s^-2"), 10.0, 1.0e-9)
+}
+
+/// Applied and immediately-invoked `derivative` forms report the same unit.
+test_derivative_forms_agree_on_units() -> bool {
+  u_app = derivative(pos, 3.0 with units("s"))::units;
+  u_imm = derivative(pos)(3.0 with units("s"))::units;
+  u_app == "m/s" && u_imm == "m/s"
+}
+
+/// Arguments in milliseconds are rescaled losslessly before differentiation.
+test_derivative_rescales_argument_units() -> bool {
+  vel = derivative(pos);
+  v_ms = vel(3000.0 with units("ms"));
+  close(v_ms without units("m s^-1"), 30.0, 1.0e-9)
+}
+
+/// `integral` of a velocity multiplies by `s` and recovers metres, with the constant in metres.
+test_integral_multiplies_by_variable_unit() -> bool {
+  vel = derivative(pos);
+  back = integral(vel);
+  p = back(3.0 with units("s"), 1.0 with units("m"));
+  p::units == "m" && close(p without units("m"), 46.0, 1.0e-9)
+}
+
+/// An affine `degC` output differentiates to an absolute rate in `K/s`.
+test_affine_celsius_rate_is_kelvin_per_second() -> bool {
+  rate = derivative(temp_c);
+  r = rate(2.0 with units("s"));
+  r::units == "K/s" && close(r without units("K s^-1"), 3.0, 1.0e-9)
+}
+
+/// `gradient` of an energy yields a force in newtons and a power in watts.
+test_gradient_heterogeneous_axis_units() -> bool {
+  (fx, power) = gradient(energy, 2.0 with units("m"), 3.0 with units("s"));
+  close(fx.to("N") without units("N"), 10.0, 1.0e-9) && close(power.to("W") without units("W"), 4.0, 1.0e-9)
+}
+
+/// `jvp` tangents carry `m` for a seconds seed, and `vjp` cotangents carry `m/s` for a unitless seed.
+test_jvp_vjp_unit_propagation() -> bool {
+  (jy, jdy) = jvp(pos, 3.0 with units("s"), 1.0 with units("s"));
+  (vy, vdx) = vjp(pos, 3.0 with units("s"), 1.0);
+  close(jy without units("m"), 45.0, 1.0e-9)
+    && close(jdy without units("m"), 30.0, 1.0e-9)
+    && close(vy without units("m"), 45.0, 1.0e-9)
+    && close(vdx without units("m s^-1"), 30.0, 1.0e-9)
+}
+
+/// `simplify` and `expand` preserve the output unit of the original function.
+test_simplify_expand_preserve_units() -> bool {
+  s_pos = simplify(pos, laws: #reals);
+  e_pos = expand(pos, laws: #reals);
+  s_pos(3.0 with units("s"))::units == "m" && e_pos(3.0 with units("s"))::units == "m"
+}
+
+/// Unit-converted products: velocity times time in kilometres.
+test_derived_quantity_conversion() -> bool {
+  vel = derivative(pos);
+  d_km = (vel(3.0 with units("s")) * (2.0 with units("s"))).to("km");
+  close(d_km without units("km"), 0.06, 1.0e-12)
+}
+
+/// A unitless nested derivative stays unitless and numerically exact.
+test_unitless_nested_derivative() -> bool {
+  d2 = derivative(derivative((x: f64) -> x * x));
+  close(d2(3.0), 2.0, 1.0e-12) && close(d2(-7.5), 2.0, 1.0e-12)
+}
+
+/// Runs every predicate and returns the number that hold.
+main() -> int = count_true(
+  [
+    test_derivative_divides_by_variable_unit(),
+    test_derivative_forms_agree_on_units(),
+    test_derivative_rescales_argument_units(),
+    test_integral_multiplies_by_variable_unit(),
+    test_affine_celsius_rate_is_kelvin_per_second(),
+    test_gradient_heterogeneous_axis_units(),
+    test_jvp_vjp_unit_propagation(),
+    test_simplify_expand_preserve_units(),
+    test_derived_quantity_conversion(),
+    test_unitless_nested_derivative(),
+  ],
+);

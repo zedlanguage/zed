@@ -1,0 +1,12 @@
+//! expect-reject: E_STAGE_CYCLE
+//!
+//! A top-level value that depends on itself through a helper function is a static value cycle. The driver
+//! reports it as a compile-time dependency cycle.
+//!
+//! - Ports: crates/zed-check/tests/rec_scc.rs
+
+/// Helper that reads the very value it is used to define.
+rec_fn(n: int) -> int = if n <= 0 { REC } else { rec_fn(n - 1) + 1 };
+
+/// Static value defined through a call that reads `REC` again.
+REC: int = rec_fn(0);

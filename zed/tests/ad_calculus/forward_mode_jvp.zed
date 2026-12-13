@@ -1,0 +1,153 @@
+//! Forward-mode AD (`jvp`) over polynomials, transcendental functions, compositions and multivariate maps.
+//!
+//! - Ports: crates/zed-driver/tests/r6_ad_jvp.rs
+//! - Ports: crates/zed-driver/tests/r6_ad_jvp_parity.rs
+//! - Ports: crates/zed-driver/tests/r6_ad.rs
+//! - Ports: crates/zed-check/tests/ad_jvp_check.rs
+//!
+//! Every `jvp` result is checked twice: against the hand-derived analytic derivative and against a central
+//! finite difference with an explicit tolerance, so a wrong tangent rule (sign, chain-rule factor, missing
+//! product term) fails at least one comparison. The primal output of `jvp` must equal a direct call.
+
+/// Absolute closeness with an explicit tolerance.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts the `true` entries; AD units are staged through the kernel oracle, which has no `.where`.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Cubic polynomial `x^3 + 2x`; analytic derivative `3x^2 + 2`.
+cubic(x: f64) -> f64 = x * x * x + 2.0 * x;
+
+/// Product of transcendental factors `sin(x) * exp(x)`.
+trig_exp(x: f64) -> f64 = sin(x) * exp(x);
+
+/// Composition `log(1 + x^2)`; analytic derivative `2x / (1 + x^2)`.
+log_comp(x: f64) -> f64 = log(1.0 + x * x);
+
+/// Smooth two-variable map mixing products, quotients and transcendental terms.
+smooth(x: f64, y: f64) -> f64 = sin(x) * exp(y) + cos(x * y) + x * y / (1.0 + x * x + y * y);
+
+/// Tangent of `cubic` at `x` along unit direction (exact in binary floating point for small integers).
+cubic_tangent(x: f64) -> f64 {
+  _, dy = jvp(cubic, x, 1.0);
+  dy
+} test { 0.0 -> 2.0, 1.0 -> 5.0, 2.0 -> 14.0, -3.0 -> 29.0 }
+
+/// Tangent of `cubic` scaled by direction `dx` (linearity in the seed).
+cubic_tangent_dir(x: f64, dx: f64) -> f64 {
+  _, dy = jvp(cubic, x, dx);
+  dy
+} test { (2.0, 3.0) -> 42.0, (2.0, 0.0) -> 0.0, (1.0, -2.0) -> -10.0 }
+
+/// Central finite difference of `cubic`.
+local fd_cubic(x: f64, h: f64) -> f64 = (cubic(x + h) - cubic(x - h)) / (2.0 * h);
+
+/// Central finite difference of `trig_exp`.
+local fd_trig_exp(x: f64, h: f64) -> f64 = (trig_exp(x + h) - trig_exp(x - h)) / (2.0 * h);
+
+/// Central finite difference of `log_comp`.
+local fd_log_comp(x: f64, h: f64) -> f64 = (log_comp(x + h) - log_comp(x - h)) / (2.0 * h);
+
+/// The primal output of `jvp` equals a direct call of the function.
+test_jvp_primal_matches_call() -> bool {
+  y, _ = jvp(cubic, 2.0, 1.0);
+  y2, _ = jvp(smooth, 0.7, -0.4, 1.0, 0.0);
+  close(y, cubic(2.0), 1.0e-12) && close(y2, smooth(0.7, -0.4), 1.0e-12)
+}
+
+/// Polynomial tangent matches analytic `3x^2 + 2` and the central finite difference.
+test_jvp_cubic_vs_analytic_and_fd() -> bool {
+  _, d = jvp(cubic, 1.5, 1.0);
+  close(d, 3.0 * 1.5 * 1.5 + 2.0, 1.0e-12) && close(d, fd_cubic(1.5, 1.0e-5), 1.0e-6)
+}
+
+/// Product rule on `sin(x) * exp(x)` matches `(cos x + sin x) e^x` and the finite difference.
+test_jvp_trig_exp_product_rule() -> bool {
+  x = 0.5;
+  _, d = jvp(trig_exp, x, 1.0);
+  close(d, (cos(x) + sin(x)) * exp(x), 1.0e-12) && close(d, fd_trig_exp(x, 1.0e-5), 1.0e-6)
+}
+
+/// Chain rule through `log(1 + x^2)` matches `2x / (1 + x^2)` and the finite difference.
+test_jvp_log_composition_chain_rule() -> bool {
+  x = -0.8;
+  _, d = jvp(log_comp, x, 1.0);
+  close(d, 2.0 * x / (1.0 + x * x), 1.0e-12) && close(d, fd_log_comp(x, 1.0e-5), 1.0e-6)
+}
+
+/// Multivariate `jvp` along each basis vector yields the two partial derivatives.
+test_jvp_multivariate_partials() -> bool {
+  x = 0.7;
+  y = -0.4;
+  _, dx = jvp(smooth, x, y, 1.0, 0.0);
+  _, dy = jvp(smooth, x, y, 0.0, 1.0);
+  h = 1.0e-5;
+  fdx = (smooth(x + h, y) - smooth(x - h, y)) / (2.0 * h);
+  fdy = (smooth(x, y + h) - smooth(x, y - h)) / (2.0 * h);
+  close(dx, fdx, 1.0e-6) && close(dy, fdy, 1.0e-6)
+}
+
+/// A directional derivative is the linear combination of the basis-direction tangents.
+test_jvp_directional_linearity() -> bool {
+  x = 0.7;
+  y = -0.4;
+  _, dx = jvp(smooth, x, y, 1.0, 0.0);
+  _, dy = jvp(smooth, x, y, 0.0, 1.0);
+  _, dv = jvp(smooth, x, y, 0.8, -0.6);
+  close(dv, 0.8 * dx - 0.6 * dy, 1.0e-12)
+}
+
+/// Curried `jvp(f)` returns a function that agrees with the applied form.
+test_jvp_curried_matches_applied() -> bool {
+  jf = jvp(cubic);
+  _, d_cur = jf(2.0, 1.0);
+  _, d_app = jvp(cubic, 2.0, 1.0);
+  close(d_cur, d_app, 0.0) && close(d_cur, 14.0, 1.0e-12)
+}
+
+/// An inline lambda is differentiated exactly like the named function it duplicates.
+test_jvp_inline_lambda() -> bool {
+  _, d = jvp((t: f64) -> t * t * t + 2.0 * t, 2.0, 1.0);
+  close(d, 14.0, 1.0e-12)
+}
+
+/// The tangent of `exp` is `exp` itself; of `sin` is `cos`; of `cos` is `-sin`.
+test_jvp_elementary_rules() -> bool {
+  x = 1.25;
+  _, de = jvp((t: f64) -> exp(t), x, 1.0);
+  _, ds = jvp((t: f64) -> sin(t), x, 1.0);
+  _, dc = jvp((t: f64) -> cos(t), x, 1.0);
+  close(de, exp(x), 1.0e-12) && close(ds, cos(x), 1.0e-12) && close(dc, -sin(x), 1.0e-12)
+}
+
+/// Quotient rule: `d/dx (x / (1 + x^2)) = (1 - x^2) / (1 + x^2)^2`.
+test_jvp_quotient_rule() -> bool {
+  x = 0.6;
+  _, d = jvp((t: f64) -> t / (1.0 + t * t), x, 1.0);
+  q = 1.0 + x * x;
+  close(d, (1.0 - x * x) / (q * q), 1.0e-12)
+}
+
+/// Runs every predicate and returns the number that hold.
+main() -> int = count_true(
+  [
+    test_jvp_primal_matches_call(),
+    test_jvp_cubic_vs_analytic_and_fd(),
+    test_jvp_trig_exp_product_rule(),
+    test_jvp_log_composition_chain_rule(),
+    test_jvp_multivariate_partials(),
+    test_jvp_directional_linearity(),
+    test_jvp_curried_matches_applied(),
+    test_jvp_inline_lambda(),
+    test_jvp_elementary_rules(),
+    test_jvp_quotient_rule(),
+  ],
+);

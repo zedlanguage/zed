@@ -1,0 +1,12 @@
+//! expect-reject: E_RETIRED_LOCAL_BINDING
+//!
+//! `local` is retired inside blocks: bare `x = e;` is already block-local.
+//!
+//! - Ports: crates/zed-syntax/tests/r9_dot_assign_syntax.rs
+//! - Ports: crates/zed-driver/tests/r9_dot_assign.rs
+
+/// Uses the retired `local` keyword inside a function body block.
+one() -> int {
+  local x = 1;
+  x
+}

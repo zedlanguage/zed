@@ -1,0 +1,116 @@
+//! Fail-closed capability enforcement across all runtime ports plus deterministic keyed randomness.
+//!
+//! - Ports: crates/zed-driver/tests/r5_ports.rs
+//! - Ports: crates/zed-driver/tests/r5_ports_phase2.rs
+//! - Ports: crates/zed-driver/tests/r8_pmu_port_surface.rs
+//!
+//! Under default zero-capability execution (`PortCaps::deny_all()`), every capability-gated port call (`Fs`,
+//! `Clock`, `Log`, `Stdio`, `Net`, `Proc`, `Pmu`) fails closed with a typed failure atom (`#permissionDenied`
+//! or `#pmuUnavailable`) rather than trapping or escaping the sandbox. `@after(...)` serializes effectful
+//! probes deterministically, and pure keyed LCG helpers provide reproducible pseudo-random streams without
+//! ambient entropy.
+
+/// Pure deterministic 31-bit LCG step for reproducible seeded pseudo-random streams.
+///
+/// ## Params
+/// - [state]: Integer seed state.
+///
+/// ## Returns
+/// Next state in `0..=2147483646`.
+@pure
+lcg_next(state: int) -> int = abs(state) * 48271 mod 2147483647;
+
+/// Generates [n] deterministic pseudo-random samples starting from [seed].
+///
+/// ## Params
+/// - [seed]: Positive initial seed.
+/// - [n]: Number of samples to draw.
+///
+/// ## Returns
+/// Sequence of [n] reproducible samples.
+@pure
+seeded_stream(seed: int[1..=2147483646], n: int[0..=64]) -> [int] = loop i {
+  initial st = seed;
+  initial .out: [int] = [];
+  while i < n;
+  next_st = lcg_next(st);
+  st' = next_st;
+  out' = out.push(next_st);
+}.out;
+
+/// Verifies `Fs` port operations (`readFile`, `writeFile`, `fileExists`, `readDir`) fail closed.
+test_fs_port_denied() -> bool {
+  r_read = readFile("/nonexistent/sandbox.txt") else #permissionDenied -> "denied" else _ -> "other";
+  r_write = writeFile("/nonexistent/out.txt", "no") else #permissionDenied -> () else _ -> ();
+  r_exists = fileExists("/nonexistent/sandbox.txt") else #permissionDenied -> false else _ -> true;
+  r_dir = readDir("/nonexistent") else #permissionDenied -> ["denied"] else _ -> [];
+  r_read == "denied" && r_write == () && !r_exists && r_dir == ["denied"]
+}
+
+/// Verifies `Clock` port operations (`now`, `wallTime`, `clockNow`) fail closed and compose with `@after`.
+test_clock_port_denied() -> bool {
+  mono = now() else #permissionDenied -> -99 else _ -> 0;
+  wall = @after(mono) wallTime() else #permissionDenied -> -98 else _ -> 0;
+  (cw, cm) = @after(wall) clockNow() else #permissionDenied -> (-1, -2) else _ -> (0, 0);
+  mono == -99 && wall == -98 && cw == -1 && cm == -2
+}
+
+/// Verifies `Log` port (`logWrite`) fails closed with `#permissionDenied` when ungranted.
+test_log_port_denied() -> bool {
+  lg = logWrite("denied-log") else #permissionDenied -> #denied else (#ioError | #timeout) -> #other;
+  lg == #denied
+}
+
+/// Verifies `Stdio` (`readLine`, `readStdinBytes`) fails closed when stdin is ungranted.
+test_stdio_port_denied() -> bool {
+  line = readLine() else #permissionDenied -> "denied" else _ -> "other";
+  raw = readStdinBytes(4) else #permissionDenied -> Bytes(1) else _ -> Bytes();
+  line_ok = match line { () -> false, s -> s == "denied" };
+  line_ok && raw.len == 1
+}
+
+/// Verifies `Net` (TCP/UDP) port operations fail closed when ungranted.
+test_net_port_denied() -> bool {
+  lis = netTcpListen("127.0.0.1:0") else #permissionDenied -> -9 else _ -> 0;
+  conn = netTcpConnect("127.0.0.1:80") else #permissionDenied -> -9 else _ -> 0;
+  udp = netUdpBind("127.0.0.1:0") else #permissionDenied -> -9 else _ -> 0;
+  lis == -9 && conn == -9 && udp == -9
+}
+
+/// Verifies `Proc` (`runProc`) fails closed when process spawning is ungranted.
+test_proc_port_denied() -> bool {
+  (pcode, _, _) = runProc("/bin/echo", ["no"]) else #permissionDenied -> (-9, "", "") else _ -> (0, "", "");
+  pcode == -9
+}
+
+/// Verifies all 6 `Pmu` builtins fail closed with `#pmuUnavailable` when ungranted.
+test_pmu_port_denied() -> bool {
+  r0 = pmu_open() else #pmuUnavailable -> 1;
+  r1 = pmu_start(1) else #pmuUnavailable -> 1;
+  r2 = pmu_stop_read(1) else #pmuUnavailable -> 1 else #pmuMultiplexed -> 99;
+  r3 = pmu_close(1) else #pmuUnavailable -> 1;
+  r4 = heap_alloc_bytes() else #pmuUnavailable -> 1;
+  r5 = heap_live_objects() else #pmuUnavailable -> 1;
+  s1 = match r1 { 1 -> 1, _ -> 0 };
+  s3 = match r3 { 1 -> 1, _ -> 0 };
+  r0 + s1 + r2 + s3 + r4 + r5 == 6
+}
+
+/// Verifies pure reproducible seeded pseudo-random streams are deterministic and seed-sensitive.
+test_seeded_rng_deterministic() -> bool {
+  s1 = seeded_stream(12345, 5);
+  s2 = seeded_stream(12345, 5);
+  s3 = seeded_stream(54321, 5);
+  s1 == s2 && s1 != s3 && s1.len == 5
+}
+
+/// Multi-port fail-closed entry verifying always-denied ports (`Fs`, `Log`, `Net`, `Proc`) plus RNG.
+main() -> int {
+  r_fs = readFile("/nonexistent/sandbox.txt") else #permissionDenied -> "denied" else _ -> "other";
+  r_log = logWrite("denied-log") else #permissionDenied -> #denied else (#ioError | #timeout) -> #other;
+  r_net = netTcpListen("127.0.0.1:0") else #permissionDenied -> -9 else _ -> 0;
+  (r_proc, _, _) = runProc("/bin/echo", ["no"]) else #permissionDenied -> (-9, "", "") else _ -> (0, "", "");
+  [r_fs == "denied", r_log == #denied, r_net == -9, r_proc == -9, test_seeded_rng_deterministic()].where(
+    b -> b,
+  ).len
+}

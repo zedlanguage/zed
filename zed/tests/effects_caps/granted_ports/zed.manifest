@@ -1,0 +1,5 @@
+// Manifest granting Clock, Log, and Pmu capabilities to the `clock_log_pmu` integration suite.
+
+version = "0.1.0";
+compiler = "0.1.0";
+grants = "clock_log_pmu: clock, log, pmu;";

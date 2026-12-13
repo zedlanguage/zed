@@ -1,0 +1,12 @@
+//! expect-reject: E_MISSING_FIELD
+//!
+//! A struct constructor must supply every field; omitting `y` is rejected.
+//!
+//! - Ports: crates/zed-check/tests/diag_safety_and_constraints.rs
+//! - Ports: crates/zed-check/tests/match_exhaust.rs
+
+/// Plain two-field point.
+struct Point { x: int, y: int }
+
+/// Constructs the point without its `y` field.
+only_x() -> int = Point(x: 1).x;

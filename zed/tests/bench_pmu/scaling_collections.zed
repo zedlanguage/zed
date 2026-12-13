@@ -1,0 +1,220 @@
+//! Pure-Zed `1x -> 8x` hardware-PMU scaling benchmarks for heap-allocating collection workloads.
+//!
+//! - Ports: crates/zed-codegen/tests/scaling_coll.rs
+//! - Ports: crates/zed-codegen/tests/rc_restitute_scaling.rs
+//! - Ports: crates/zed-check/tests/scaling_scan.rs
+//!
+//! `bench_alloc_*` functions must allocate at both `n` and `8 * n` (`BytesExpectation::MustAllocate`) with
+//! work and bytes ratios below the `10.5x` hard cap (`<= 9.0x` preferred). Perceus `rc == 1` in-place reuse
+//! keeps `push` / `.set` loops linear; a full-array copy per update would blow both caps. The bounds-proven
+//! `.set` whose fallback arm aliases the array is guarded too: it must stay linear.
+
+/// Builds `[0, 1, ..., n - 1]` by `push` in a generation loop (`RC=1` in-place growth).
+///
+/// ## Params
+/// - [n]: Element count.
+///
+/// ## Returns
+/// The dense array.
+local iota(n: int[0..=1048576]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(i);
+}.out;
+
+/// Overwrites `xs[idx]` with [val] using the bounds-checked `RC=1` `.set` idiom.
+///
+/// ## Params
+/// - [xs]: Uniquely owned array.
+/// - [idx]: Target index.
+/// - [val]: New value.
+///
+/// ## Returns
+/// The updated array (unchanged when [idx] is out of range).
+local set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Sums an integer array with an index loop.
+///
+/// ## Params
+/// - [xs]: Values.
+///
+/// ## Returns
+/// Sum of all elements.
+local sum_ints(xs: [int]) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v;
+  acc'
+};
+
+/// Doubles every element in place through `n` sequential `.set` calls.
+///
+/// ## Params
+/// - [xs]: Uniquely owned array.
+///
+/// ## Returns
+/// The array with every element doubled.
+local double_all(xs: [int]) -> [int] = loop i {
+  initial .ys: [int] = xs;
+  while i < ys.len;
+  v = ys[i] else #outOfBounds -> 0;
+  ys' = set_int(ys, i, v * 2);
+}.ys;
+
+/// Increments every element with a bounds-proven `.set` whose fallback arm aliases the array.
+///
+/// ## Params
+/// - [xs]: Array to rewrite.
+///
+/// ## Returns
+/// The array with every element incremented.
+local alias_increment_all(xs: [int]) -> [int] = loop i {
+  initial .ys: [int] = xs;
+  while i < ys.len;
+  v = ys[i] else #outOfBounds -> 0;
+  ys' = ys.set(i, v + 1) else #outOfBounds -> ys;
+}.ys;
+
+/// Inserts keys `0..<n` into a map with value `k * k`, then reads every key back.
+///
+/// ## Params
+/// - [n]: Key count.
+///
+/// ## Returns
+/// Sum of all looked-up values.
+local map_roundtrip(n: int[0..=1048576]) -> int {
+  m = loop i {
+    initial .acc: Map(int, int) = Map();
+    while i < n;
+    acc' = acc.set(i, i * i);
+  }.acc;
+  loop j {
+    initial total = 0;
+    while j < n;
+    v = m.get(j) else #notFound -> 0;
+    total' = total + v;
+    total'
+  }
+}
+
+/// Linear `push`-loop array construction plus a full read pass.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of `[0, 4 * n)`.
+bench_alloc_push_sum(n: int[0..=262144]) -> int = sum_ints(iota(n * 4));
+
+/// Linear in-place `.set` rewrite (`RC=1` reuse; an `RC=2` copy would be quadratic).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of the doubled array.
+bench_alloc_set_inplace(n: int[0..=262144]) -> int = sum_ints(double_all(iota(n * 2)));
+
+/// Linear rewrite through the aliasing-fallback `.set` form (must not degrade to a copy per update).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of the incremented array `[1, 2 * n]`.
+bench_alloc_alias_set(n: int[0..=262144]) -> int = sum_ints(alias_increment_all(iota(n * 2)));
+
+/// Linear map insertion and lookup.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of `k * k` for `k in [0, n)`.
+bench_alloc_map_roundtrip(n: int[0..=262144]) -> int = map_roundtrip(n);
+
+/// Linear comprehension pipeline: `for` table, `.where`, `.map`, `.len`.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Number of multiples of three among the first `4 * n` squares.
+bench_alloc_pipeline(n: int[0..=262144]) -> int {
+  sq = for i in 0..<n * 4 { i * i };
+  sq.where(v -> v mod 3 == 0).map(v -> v + 1).len
+}
+
+/// Linear prefix scan followed by a final-element read.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Last prefix sum of `[0, 2 * n)`.
+bench_alloc_prefix_scan(n: int[0..=262144]) -> int {
+  ps = iota(n * 2).scan(0, (a, b) -> a + b);
+  ps[ps.len - 1] else #outOfBounds -> -1
+}
+
+/// `O(n log n)` sort of a pseudo-random permutation, checked by an ordered read.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// The median element of the sorted array.
+bench_alloc_sort_median(n: int[1..=262144]) -> int {
+  xs = for i in 0..<n * 2 { i * 7919 mod (n * 2) };
+  sorted = xs.sort();
+  sorted[n] else #outOfBounds -> -1
+}
+
+/// The `push` loop builds the dense identity array.
+test_iota_shape() -> bool = iota(5) == [0, 1, 2, 3, 4] && iota(0).len == 0;
+
+/// The `.set` idiom updates in range and ignores out-of-range indices.
+test_set_int_bounds() -> bool = set_int([1, 2, 3], 1, 9) == [1, 9, 3]
+  && set_int([1, 2, 3], 3, 9) == [1, 2, 3];
+
+/// The in-place doubling rewrite matches a fresh comprehension.
+test_double_all_matches() -> bool = double_all(iota(6)) == for i in 0..<6 { i * 2 };
+
+/// Push-sum workload equals the arithmetic series.
+test_push_sum_value() -> bool = bench_alloc_push_sum(64) == 256 * 255 div 2;
+
+/// In-place set workload equals twice the arithmetic series.
+test_set_inplace_value() -> bool = bench_alloc_set_inplace(64) == 128 * 127;
+
+/// The aliasing-fallback rewrite is semantically an element-wise increment.
+test_alias_set_value() -> bool = alias_increment_all([1, 2, 3]) == [2, 3, 4]
+  && bench_alloc_alias_set(64) == 128 * 129 div 2;
+
+/// Map roundtrip equals the closed-form sum of squares.
+test_map_roundtrip_value() -> bool = bench_alloc_map_roundtrip(10) == 285 && map_roundtrip(0) == 0;
+
+/// Every third square of `i` is a multiple of three exactly when `i` is.
+test_pipeline_value() -> bool = bench_alloc_pipeline(3) == 4;
+
+/// Prefix scan yields the triangular number.
+test_prefix_scan_value() -> bool = bench_alloc_prefix_scan(64) == 128 * 127 div 2;
+
+/// `7919` is coprime with `2 * n` for these sizes, so the permutation median is `n`.
+test_sort_median_value() -> bool = bench_alloc_sort_median(64) == 64 && bench_alloc_sort_median(5) == 5;
+
+/// Counts passing predicates.
+main() -> int = [
+  test_iota_shape(),
+  test_set_int_bounds(),
+  test_double_all_matches(),
+  test_push_sum_value(),
+  test_set_inplace_value(),
+  test_alias_set_value(),
+  test_map_roundtrip_value(),
+  test_pipeline_value(),
+  test_prefix_scan_value(),
+  test_sort_median_value(),
+].where(b -> b).len;

@@ -1,0 +1,183 @@
+//! Canonical-layout-dense module: wrapped lists, long calls, punning, nested blocks, long `if` chains.
+//!
+//! - Ports: crates/zed-syntax/tests/canon_fmt.rs
+//! - Ports: crates/zed-syntax/tests/r9_canon_fmt_regressions.rs
+//! - Ports: crates/zed-syntax/tests/canon_comment_anchor.rs
+//! - Ports: crates/zed-syntax/tests/display_and_braces.rs
+//!
+//! The harness re-runs `zedc fmt --check` on this file, so every construct here must already be in canonical
+//! layout and survive a format round trip with zero drift; the predicates pin semantics.
+
+/// Configuration record with several named fields.
+struct Settings { width: int[1..=200], height: int[1..=200], depth: int[0..=16], label: Utf8String }
+
+/// Function with many parameters so calls wrap past the column limit.
+volume_with_padding(
+  width: int[1..=200],
+  height: int[1..=200],
+  depth: int[0..=16],
+  padding_each_side: int[0..=8],
+) -> int = (width + 2 * padding_each_side) * (height + 2 * padding_each_side) * (depth + 1);
+
+/// Long `if..then..else` chain mapping a score to a grade letter.
+grade(score: int[0..=100]) -> Utf8String = if score >= 90 then "A" else if score >= 80 then "B" else if score
+  >= 70 then "C" else if score >= 60 then "D" else "F" test {
+  95 -> "A",
+  85 -> "B",
+  75 -> "C",
+  65 -> "D",
+  10 -> "F",
+}
+
+/// Nested block-form `if` with locals in every arm.
+bucket(n: int[0..=1000]) -> int = if n < 10 {
+  small = n * 2;
+  small + 1
+} else if n < 100 {
+  mid = n div 10;
+  mid * 100
+} else {
+  big = n div 100;
+  if big > 5 { big * 1000 } else { big }
+} test { 3 -> 7, 42 -> 400, 250 -> 2, 900 -> 9000 }
+
+/// Long array literal that wraps one element per line with a trailing comma.
+primes_table() -> [int] = [
+  2,
+  3,
+  5,
+  7,
+  11,
+  13,
+  17,
+  19,
+  23,
+  29,
+  31,
+  37,
+  41,
+  43,
+  47,
+  53,
+  59,
+  61,
+  67,
+  71,
+  73,
+  79,
+  83,
+  89,
+  97,
+  101,
+  103,
+  107,
+  109,
+  113,
+];
+
+/// Builds a settings value with punned constructor fields.
+make_settings(width: int[1..=200], height: int[1..=200]) -> Settings {
+  depth = 4;
+  label = "box";
+  Settings(width:, height:, depth:, label:)
+}
+
+/// Wrapped call with named, punned and positional arguments.
+test_wrapped_call() -> bool {
+  padding_each_side = 1;
+  base_width_value = 10;
+  base_height_value = 20;
+  v = volume_with_padding(
+    base_width_value,
+    base_height_value,
+    depth: base_width_value - 7,
+    padding_each_side:,
+  );
+  v == 12 * 22 * 4
+}
+
+/// Long array literal survives formatting and keeps order.
+test_long_list() -> bool {
+  ps = primes_table();
+  ps.len == 30 && (ps[0] else #outOfBounds -> 0) == 2 && (ps[29] else #outOfBounds -> 0) == 113
+}
+
+/// Punned struct construction and record-pattern destructuring.
+test_punning_roundtrip() -> bool {
+  s = make_settings(3, 5);
+  { width, height, depth, label } = s;
+  area = match s { Settings(width: w, height:, depth: _, label: _) -> w * height };
+  width * height * depth == 60 && label == "box" && area == 15
+}
+
+/// Punned record literal and functional update.
+test_record_punning() -> bool {
+  x = 1;
+  y = 2;
+  r = { x:, y:, z: x + y };
+  s = make_settings(7, 8) with { label = "wide" };
+  r.z == 3 && s.label == "wide" && s.width == 7
+}
+
+/// Nested blocks inside a long pipeline that wraps across lines.
+test_nested_pipeline() -> bool {
+  total = primes_table()
+    .where(p -> p > 10)
+    .map(
+      p -> {
+        sq = p * p;
+        sq mod 10
+      },
+    ).orderedValues
+    .foldl(0, (a, b) -> a + b);
+  total == primes_table().where(p -> p > 10).map(p -> p * p mod 10).orderedValues.foldl(0, (a, b) -> a + b)
+}
+
+/// Multi-line `match` with block arms and trailing commas.
+test_match_layout() -> bool {
+  codes = for k in 0..<3 {
+    match k {
+      0 -> {
+        a = 10;
+        a + 1
+      },
+      1 -> 20,
+      2 -> {
+        b = 30;
+        b - 1
+      },
+    }
+  };
+  codes == [11, 20, 29]
+}
+
+/// Long boolean chain wrapping on operator boundaries.
+test_long_boolean_chain() -> bool {
+  s = make_settings(100, 150);
+  s.width > 50
+    && s.height > 100
+    && s.depth == 4
+    && s.label == "box"
+    && s.width + s.height == 250
+    && s.width * 2 < s.height * 2 + 1
+}
+
+/// Comments anchored to statements stay attached after formatting.
+test_comment_anchor() -> bool {
+  // Leading comment on the first statement.
+  a = 3;  // Trailing comment.
+  /* Block comment before the tail. */
+  a * a == 9
+}
+
+/// Program entry: count of passing `test_*` predicates.
+main() -> int = [
+  test_wrapped_call(),
+  test_long_list(),
+  test_punning_roundtrip(),
+  test_record_punning(),
+  test_nested_pipeline(),
+  test_match_layout(),
+  test_long_boolean_chain(),
+  test_comment_anchor(),
+].where(b -> b).len;

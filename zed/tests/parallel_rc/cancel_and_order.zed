@@ -1,0 +1,121 @@
+//! Cancellable parallel short-circuiting, `@after` ordering, `@total`, and `#fuelExhausted` bounds.
+//!
+//! - Ports: crates/zed-driver/tests/r6_par_bool_parity.rs
+//! - Ports: crates/zed-driver/tests/r4_surface_fuel_parity.rs
+//! - Ports: crates/zed-driver/tests/r4_r7_w1_punning_and_callbacks.rs
+//!
+//! Parallel booleans (`&&&` / `|||`) may cancel sibling operands as soon as a short-circuiting witness
+//! finishes, while statically dead siblings (`false &&& heavy`, `true ||| heavy`) fold away cleanly.
+//! `@after(...)` expresses explicit evaluation ordering when needed, `@total` statically certifies structural
+//! descent, and bounded-fuel recursion returns `#fuelExhausted` once its step budget runs out.
+
+/// Pure recursive descent statically proved terminating via `@total`.
+///
+/// ## Params
+/// - [n]: Non-negative counter.
+///
+/// ## Returns
+/// Triangular sum `0 + 1 + ... + n`.
+@total
+tri_total(n: int[0..=500]) -> int = if n == 0 then 0 else n + tri_total(n - 1) test {
+  0 -> 0,
+  1 -> 1,
+  10 -> 55,
+  50 -> 1275,
+}
+
+/// Bounded-fuel recursion returning `#fuelExhausted` whenever [n] exceeds its [fuel] budget.
+///
+/// ## Params
+/// - [n]: Remaining steps.
+/// - [fuel]: Remaining step budget.
+///
+/// ## Returns
+/// Step count or `#fuelExhausted`.
+bounded_steps(n: int[0..=100], fuel: int[0..=100]) -> int | #fuelExhausted = if n == 0 { 0 } else if fuel
+  == 0 { #fuelExhausted } else {
+  prev = bounded_steps(n - 1, fuel - 1);
+  prev + 1
+};
+
+/// Mutually recursive pair carrying an explicit fuel budget and `@after(...)` ordering.
+///
+/// ## Params
+/// - [n]: Remaining hops.
+/// - [fuel]: Remaining step budget.
+///
+/// ## Returns
+/// Hop count or `#fuelExhausted`.
+ping(n: int[0..=50], fuel: int[0..=50]) -> int | #fuelExhausted = if n == 0 { 0 } else if fuel == 0 {
+  #fuelExhausted
+} else {
+  v = @after(n) pong(n - 1, fuel - 1);
+  v + 1
+};
+
+/// Mutual partner of `ping`.
+///
+/// ## Params
+/// - [n]: Remaining hops.
+/// - [fuel]: Remaining step budget.
+///
+/// ## Returns
+/// Hop count or `#fuelExhausted`.
+pong(n: int[0..=50], fuel: int[0..=50]) -> int | #fuelExhausted = if n == 0 { 0 } else if fuel == 0 {
+  #fuelExhausted
+} else {
+  v = @after(n) ping(n - 1, fuel - 1);
+  v + 1
+};
+
+/// Pure work predicate used as a sibling operand in cancellable `&&&` / `|||` expressions.
+///
+/// ## Params
+/// - [n]: Work size.
+/// - [target]: Expected parity.
+///
+/// ## Returns
+/// Whether `tri_total(n)` matches [target] mod 2.
+local work_pred(n: int[0..=200], target: int[0..=1]) -> bool = tri_total(n) mod 2 == target;
+
+/// Parallel short-circuit `&&&` and `|||` cancel/elide siblings while matching sequential truth values.
+test_cancellable_par_bool_short_circuit() -> bool {
+  c1 = false &&& work_pred(200, 0);
+  c2 = work_pred(200, 1) &&& false;
+  c3 = true ||| work_pred(200, 1);
+  c4 = work_pred(200, 1) ||| true;
+  both_ok = work_pred(10, 1) &&& work_pred(20, 0);
+  either_ok = work_pred(10, 0) ||| work_pred(20, 0);
+  !c1 && !c2 && c3 && c4 && both_ok && either_ok
+}
+
+/// Bounded-fuel descent succeeds within budget and fails closed with `#fuelExhausted` on overrun.
+test_fuel_budget_and_exhaustion() -> bool {
+  ok_0 = bounded_steps(0, 8) else #fuelExhausted -> -1;
+  ok_5 = bounded_steps(5, 8) else #fuelExhausted -> -1;
+  exhaust = bounded_steps(20, 8) else #fuelExhausted -> -99;
+  ok_0 == 0 && ok_5 == 5 && exhaust == -99
+}
+
+/// Mutual recursion with `@after(...)` succeeds within budget and propagates `#fuelExhausted` cleanly.
+test_mutual_fuel_and_after() -> bool {
+  ok = ping(4, 6) else #fuelExhausted -> -1;
+  over = ping(20, 6) else #fuelExhausted -> -77;
+  ok == 4 && over == -77
+}
+
+/// Explicit `@after(...)` ordering preserves pure values across chained bindings.
+test_after_ordering_preserves_values() -> bool {
+  a = tri_total(10);
+  b = @after(a) tri_total(20);
+  c = @after(b) a + b;
+  a == 55 && b == 210 && c == 265
+}
+
+/// Counts passing predicates.
+main() -> int = [
+  test_cancellable_par_bool_short_circuit(),
+  test_fuel_budget_and_exhaustion(),
+  test_mutual_fuel_and_after(),
+  test_after_ordering_preserves_values(),
+].where(b -> b).len;

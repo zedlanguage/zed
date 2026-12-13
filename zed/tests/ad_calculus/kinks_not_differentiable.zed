@@ -1,0 +1,156 @@
+//! `#notDifferentiable` kinks (`abs` at zero, `min`/`max` ties), `kinks: #zero` policy, dead-kink elision,
+//! and bit-exact checkpointed reverse mode through loops.
+//!
+//! - Ports: crates/zed-driver/tests/r6_ad_jvp_kinks.rs
+//! - Ports: crates/zed-driver/tests/r6_ad.rs
+//! - Ports: crates/zed-opt/tests/ad_opt_tests.rs
+//!
+//! A kink must surface as the `#notDifferentiable` atom in the tangent/cotangent slot (never a silent
+//! number), the primal must stay intact, smooth points next to a kink must still differentiate normally, and
+//! `kinks: #zero` must pick the zero subgradient. Linear, Revolve and Online checkpointing schedules must
+//! return identical bits.
+
+/// Absolute closeness with an explicit tolerance.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts the `true` entries; AD units are staged through the kernel oracle, which has no `.where`.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// True exactly when a tangent slot carries the kink atom.
+local is_kink(d: f64 | #notDifferentiable) -> bool = match d { #notDifferentiable -> true, _v -> false };
+
+/// True exactly when a tangent slot is a number within `tol` of `want` (a kink never matches).
+local slope_is(d: f64 | #notDifferentiable, want: f64, tol: f64) -> bool = match d {
+  #notDifferentiable -> false,
+  v -> close(v, want, tol),
+};
+
+/// `|x|` with its kink at zero.
+kink_abs(x: f64) -> f64 = abs(x);
+
+/// `min + max` with a kink on the diagonal `x == y`.
+kink_mm(x: f64, y: f64) -> f64 = min(x, y) + max(x, y);
+
+/// A kink fed through a closure stored in a local binding.
+kink_closure(x: f64) -> f64 {
+  f = (t: f64) -> abs(t) * 3.0;
+  f(x - 1.0)
+}
+
+/// A kink stored in an array element and read back.
+kink_array(x: f64) -> f64 {
+  xs = [x * x, abs(x), 2.0];
+  xs[1] + xs[2]
+}
+
+/// A kink whose value is discarded, so it is dead and must not poison the derivative.
+dead_kink(x: f64) -> f64 {
+  _d = abs(x);
+  x * x
+}
+
+/// `n` steps of a smooth contraction; the trip count `n` is a runtime argument.
+theta_dyn(x: f64, n: int) -> f64 = loop k {
+  initial s = x;
+  while k < n;
+  s' = s * 0.75 + 0.1 * s * s + 0.25;
+  s'
+};
+
+/// Gradient of `|x|`: the sign away from zero and the kink atom at zero.
+abs_grad(x: f64) -> f64 | #notDifferentiable = grad(kink_abs, x) test {
+  3.5 -> 1.0,
+  -2.5 -> -1.0,
+  0.0 -> #notDifferentiable,
+  1.0e-300 -> 1.0,
+}
+
+/// `jvp` and `vjp` of `abs` at `+0.0` and `-0.0` both report the kink in the derivative slot.
+test_abs_kink_at_signed_zeros() -> bool {
+  _, jp = jvp(kink_abs, 0.0, 1.0);
+  _, jn = jvp(kink_abs, -0.0, 1.0);
+  _, vp = vjp(kink_abs, 0.0, 1.0);
+  _, vn = vjp(kink_abs, -0.0, 1.0);
+  is_kink(jp) && is_kink(jn) && is_kink(vp) && is_kink(vn)
+}
+
+/// The primal output survives a kink unchanged (a tuple `match` keeps the primal slot atom-free).
+test_kink_primal_intact() -> bool {
+  p1 = match jvp(kink_abs, -0.0, 1.0) { (y, _d) -> y };
+  p2 = match jvp(kink_mm, 2.0, 2.0, 1.0, 0.0) { (y, _d) -> y };
+  close(p1, 0.0, 0.0) && close(p2, 4.0, 0.0)
+}
+
+/// `grad` of `abs` at zero is the kink atom; `kinks: #zero` selects the zero subgradient instead.
+test_kinks_zero_policy() -> bool = is_kink(grad(kink_abs, 0.0))
+  && close(grad(kink_abs, 0.0, kinks: #zero), 0.0, 0.0)
+  && close(grad(kink_abs, -0.0, kinks: #zero), 0.0, 0.0)
+  && close(grad(kink_abs, 4.0, kinks: #zero), 1.0, 0.0);
+
+/// A `min`/`max` tie is a kink, while off-diagonal points differentiate to the sum of seeds.
+test_min_max_tie_and_off_tie() -> bool {
+  _, tie = jvp(kink_mm, 2.0, 2.0, 1.0, 0.0);
+  _, off = jvp(kink_mm, 2.0, 5.0, 1.0, 3.0);
+  is_kink(tie) && slope_is(off, 4.0, 1.0e-12)
+}
+
+/// Kinks propagate through a closure call; the smooth side still yields slope `3`.
+test_kink_through_closure() -> bool {
+  _, at_kink = jvp(kink_closure, 1.0, 1.0);
+  _, right = jvp(kink_closure, 2.0, 1.0);
+  _, left = jvp(kink_closure, 0.0, 1.0);
+  is_kink(at_kink) && slope_is(right, 3.0, 1.0e-12) && slope_is(left, -3.0, 1.0e-12)
+}
+
+/// Kinks propagate through array construction and indexing.
+test_kink_through_array() -> bool {
+  _, at_kink = jvp(kink_array, 0.0, 1.0);
+  _, smooth = jvp(kink_array, -2.0, 1.0);
+  is_kink(at_kink) && slope_is(smooth, -1.0, 1.0e-12)
+}
+
+/// A dead kink is elided: the derivative of `x^2` at zero is a plain `0`.
+test_dead_kink_elided() -> bool = slope_is(grad(dead_kink, 0.0), 0.0, 0.0)
+  && slope_is(grad(dead_kink, 1.5), 3.0, 1.0e-12);
+
+/// Linear, Revolve and Online checkpointing yield bit-identical gradients through the loop.
+test_checkpoint_schedules_bit_identical() -> bool {
+  x = 0.35;
+  gl, _ = grad(theta_dyn, x, 8);
+  gr, _ = grad(theta_dyn, x, 8, checkpoints: 2, steps: 8);
+  go, _ = grad(theta_dyn, x, 8, checkpoints: 2);
+  fd = (theta_dyn(x + 1.0e-5, 8) - theta_dyn(x - 1.0e-5, 8)) / 2.0e-5;
+  close(gl, gr, 0.0) && close(gl, go, 0.0) && close(gl, fd, 1.0e-6)
+}
+
+/// Checkpointed second-order products agree bit for bit with the linear schedule.
+test_checkpoint_hvp_bit_identical() -> bool {
+  x = -0.45;
+  hl, _ = hvp(theta_dyn, x, 8, 1.0, ());
+  hr, _ = hvp(theta_dyn, x, 8, 1.0, (), checkpoints: 2, steps: 8);
+  ho, _ = hvp(theta_dyn, x, 8, 1.0, (), checkpoints: 2);
+  close(hl, hr, 0.0) && close(hl, ho, 0.0)
+}
+
+/// Runs every predicate and returns the number that hold.
+main() -> int = count_true(
+  [
+    test_abs_kink_at_signed_zeros(),
+    test_kink_primal_intact(),
+    test_kinks_zero_policy(),
+    test_min_max_tie_and_off_tie(),
+    test_kink_through_closure(),
+    test_kink_through_array(),
+    test_dead_kink_elided(),
+    test_checkpoint_schedules_bit_identical(),
+    test_checkpoint_hvp_bit_identical(),
+  ],
+);

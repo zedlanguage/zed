@@ -1,0 +1,174 @@
+//! Loop exits: `while` / `until` timing, `break;` checkpoints, and state-dependent stops.
+//!
+//! - Ports: crates/zed-driver/tests/r9_stage1_loop_break_parity.rs
+//! - Ports: crates/zed-driver/tests/r9_zloop_form3_parity.rs
+//! - Ports: crates/zed-check/tests/gen_check_edges.rs
+//!
+//! `while` runs before a step (a false guard at step 0 runs zero steps and exports sentinels), `until` runs
+//! after a step (at least one step always runs), and `break;` ends the step before any primed update of that
+//! step commits. Exits may depend on generation state, not only the counter.
+
+/// Zero-trip aware `while`: when the guard fails at step 0 the sentinel `acc = 7` is exported.
+while_sentinel(n: int[0..=100]) -> int = loop i {
+  initial acc = 7;
+  while i < n;
+  acc' = acc + 1;
+  acc'
+} test { 0 -> 7, 1 -> 8, 5 -> 12 }
+
+/// `until` runs after the step, so even a satisfied-at-start condition performs one step.
+until_runs_once(start: int[0..=100], limit: int[0..=100]) -> int {
+  r = loop i {
+    initial .x = start;
+    x' = x + 1;
+    until x' >= limit;
+  };
+  r.x
+} test { (0, 0) -> 1, (5, 0) -> 6, (0, 3) -> 3, (2, 9) -> 9 }
+
+/// State-dependent `while`: doubling stops once the value reaches the bound, not after a count.
+first_power_at_least(bound: int[1..=1000000]) -> int = loop {
+  initial p = 1;
+  while p < bound;
+  p' = p * 2;
+  p'
+} test { 1 -> 1, 2 -> 2, 3 -> 4, 1000 -> 1024, 1000000 -> 1048576 }
+
+/// Euclid's GCD with a state-dependent `while b != 0` guard.
+gcd(a0: int[0..=1000000], b0: int[0..=1000000]) -> int {
+  r = loop {
+    initial .a = a0;
+    initial b = b0;
+    while b != 0;
+    a' = b;
+    b' = a mod b else #divByZero -> 0;
+  };
+  r.a
+} test { (12, 18) -> 6, (17, 5) -> 1, (0, 9) -> 9, (9, 0) -> 9, (1071, 462) -> 21 }
+
+/// Linear search with a data-dependent `break;`: the `seen` state stops at the hit position.
+index_of(xs: [int], target: int) -> int | #notFound {
+  r = loop i {
+    initial .seen = 0;
+    while i < xs.len;
+    if (xs[i] else #outOfBounds -> target + 1) == target {
+      break;
+    };
+    seen' = seen + 1;
+  };
+  if r.seen < xs.len then r.seen else #notFound
+} test { ([4, 8, 15], 8) -> 1, ([4, 8, 15], 4) -> 0, ([4, 8, 15], 99) -> #notFound, ([], 1) -> #notFound }
+
+/// A `break;` guard reading the primed `acc'`: the overflowing candidate is rolled back.
+sum_until_limit(xs: [int], limit: int) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v;
+  if acc' > limit {
+    break;
+  };
+  acc'
+} test { ([1, 2, 3, 4], 100) -> 10, ([5, 5, 5], 12) -> 10, ([50], 10) -> 0 }
+
+/// Two independent breaks share one checkpoint; whichever fires, state keeps its pre-step value.
+two_breaks(xs: [int], ys: [int]) -> int {
+  r = loop i {
+    initial .s = 0;
+    while i < 10;
+    a = xs[i] else #outOfBounds -> -1;
+    b = ys[i] else #outOfBounds -> -1;
+    if a < 0 {
+      break;
+    };
+    if b < 0 {
+      break;
+    };
+    s' = s + a + b;
+  };
+  r.s
+} test { ([1, 2, 3], [10, 20, 30]) -> 66, ([1, -1, 3], [1, 1, 1]) -> 2, ([1, 2], [5, -2]) -> 6 }
+
+/// `until` reading primed state stops at the first fixpoint of a saturating step.
+until_fixpoint() -> int = loop {
+  initial x = 1;
+  x' = if x < 5 then x + 1 else x;
+  until x' == x;
+  x'
+};
+
+/// Break at a chosen step: `r` is the committed `acc'` and `::frames` record each step's state.
+break_frames(limit: int[0..=10], stop_at: int[0..=10]) -> int {
+  r = loop i {
+    initial acc = 10;
+    while i < limit;
+    if i == stop_at {
+      break;
+    };
+    acc' = acc + i + 1;
+    acc'
+  };
+  f0 = r::frames[0] else #notFound -> 0;
+  f2 = r::frames[2] else #notFound -> 0;
+  r * 1000 + f0 * 10 + f2 mod 10
+}
+
+/// Zero-trip loops through every guard style export their sentinels unchanged.
+test_zero_trip_loops() -> bool {
+  w = loop i {
+    initial .v = 42;
+    while i < 0;
+    v' = v + 1;
+  };
+  e = loop i {
+    initial .xs: [int] = [9];
+    while i < 0;
+    xs' = xs.push(i);
+  };
+  w.v == 42 && e.xs == [9] && while_sentinel(0) == 7
+}
+
+/// The fixpoint loop stops at 5 after the step that observes no change.
+test_until_fixpoint() -> bool = until_fixpoint() == 5;
+
+/// Break on the first step leaves every committed frame empty and the sentinel intact.
+test_break_first_step() -> bool {
+  r = loop i {
+    initial .acc = 5;
+    while i < 4;
+    break;
+    acc' = acc + 1;
+  };
+  r.acc == 5
+}
+
+/// Break bookkeeping: frames hold running sums and the break frame carries the pre-step state.
+test_break_frames() -> bool {
+  full = break_frames(5, 9);
+  stopped = break_frames(5, 2);
+  empty = break_frames(0, 5);
+  full == 25 * 1000 + 11 * 10 + 6 && stopped == 13 * 1000 + 11 * 10 + 3 && empty == 10 * 1000
+}
+
+/// A `while` guard yielding a failure atom stops the loop and becomes the loop value.
+test_atom_guard_bubbles() -> bool {
+  guard(i: int, fail_at: int) -> bool | #stop = if i == fail_at then #stop else i < 5;
+  run(fail_at: int) -> int | #stop = loop i {
+    initial acc = 0;
+    while guard(i, fail_at);
+    acc' = acc + 3;
+    acc'
+  };
+  ok = run(99) else #stop -> -1;
+  bad = run(2) else #stop -> -1;
+  ok == 15 && bad == -1
+}
+
+/// Main returns the number of passing predicate tests.
+main() -> int = [
+  test_zero_trip_loops(),
+  test_until_fixpoint(),
+  test_break_first_step(),
+  test_break_frames(),
+  test_atom_guard_bubbles(),
+].where(b -> b).len;

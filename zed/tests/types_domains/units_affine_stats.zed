@@ -1,0 +1,174 @@
+//! Affine temperature units and higher-order unit products in statistics and kinematics.
+//!
+//! - Ports: crates/zed-domains/tests/units_affine_log.rs
+//! - Ports: crates/zed-domains/tests/units_affine_regressions.rs
+//! - Ports: crates/zed-driver/tests/r6_units_poly_facets.rs
+//! - Ports: crates/zed-driver/tests/r6_units_bidir_edges.rs
+//!
+//! `degC` is an affine point unit: converting to `K` applies the `273.15` offset, the difference of two
+//! readings is a `K` interval, a reading shifted by a `K` interval stays in `degC`, and cross-unit
+//! comparisons go through an explicit `.to`. Squared units arise from variance (`m^2`, `K^2`) and kinetic
+//! energy (`kg m^2/s^2`), `sqrt` returns the base unit, and annotated helpers preserve units end to end.
+
+/// Converts a raw Celsius reading into raw kelvin through the affine `degC -> K` conversion.
+///
+/// ## Params
+/// - [c]: temperature magnitude in degrees Celsius.
+c_to_k(c: f64) -> f64 = (c with units("degC")).to("K") without units("K") test {
+  0.0 -> 273.15,
+  100.0 -> 373.15,
+  -273.15 -> 0.0,
+  25.0 -> 298.15,
+}
+
+/// Converts a raw kelvin reading into raw Celsius through the inverse affine conversion.
+///
+/// ## Params
+/// - [k]: absolute temperature magnitude in kelvin.
+k_to_c(k: f64) -> f64 = (k with units("K")).to("degC") without units("degC") test {
+  273.15 -> 0.0,
+  373.15 -> 100.0,
+  0.0 -> -273.15,
+}
+
+/// Difference of two Celsius readings is a kelvin interval.
+///
+/// ## Params
+/// - [a]: later reading.
+/// - [b]: earlier reading.
+delta_t(a: f64 with units("degC"), b: f64 with units("degC")) -> f64 with units("K") = a - b;
+
+/// Shifts a Celsius reading by a kelvin interval, yielding a Celsius reading.
+///
+/// ## Params
+/// - [a]: reading.
+/// - [d]: interval to add.
+shift(a: f64 with units("degC"), d: f64 with units("K")) -> f64 with units("degC") = a + d;
+
+/// Compares a Celsius reading with a kelvin threshold through an explicit conversion.
+///
+/// ## Params
+/// - [t]: reading.
+/// - [limit]: absolute threshold.
+hotter_than(t: f64 with units("degC"), limit: f64 with units("K")) -> bool = t.to("K") > limit;
+
+/// Population variance of lengths; the squared deviation carries `m^2`.
+///
+/// ## Params
+/// - [xs]: sample lengths (non-empty for a meaningful result).
+variance_m(xs: [f64 with units("m")]) -> f64 with units("m^2") {
+  n = f64(xs.len);
+  z = 0.0 with units("m");
+  s = loop i {
+    initial acc = z;
+    while i < xs.len;
+    acc' = acc + (xs[i] else #outOfBounds -> z);
+    acc'
+  };
+  mean = s / n;
+  ss = loop i {
+    initial acc = 0.0 with units("m^2");
+    while i < xs.len;
+    d = (xs[i] else #outOfBounds -> z) - mean;
+    acc' = acc + d * d;
+    acc'
+  };
+  ss / n
+}
+
+/// Mean of Celsius readings computed affinely as a base reading plus the mean `K` offset.
+///
+/// ## Params
+/// - [ts]: readings (non-empty).
+/// - [base]: reference reading used for offsets.
+mean_temp(ts: [f64 with units("degC")], base: f64 with units("degC")) -> f64 with units("degC") {
+  z = 0.0 with units("K");
+  total = loop i {
+    initial acc = z;
+    while i < ts.len;
+    acc' = acc + ((ts[i] else #outOfBounds -> base) - base);
+    acc'
+  };
+  base + total / f64(ts.len)
+}
+
+/// Kinetic energy `m * v * v / 2` carries `kg m^2/s^2`, accepted as `J`.
+///
+/// ## Params
+/// - [m]: mass.
+/// - [v]: speed.
+kinetic(m: f64 with units("kg"), v: f64 with units("m/s")) -> f64 with units("J") = 0.5 * m * v * v;
+
+/// Displacement under constant acceleration from rest (`m/s^2 * s * s` gives `m`).
+///
+/// ## Params
+/// - [a]: acceleration.
+/// - [t]: elapsed time.
+displacement(a: f64 with units("m/s^2"), t: f64 with units("s")) -> f64 with units("m") = 0.5 * a * t * t;
+
+/// Affine point minus point gives a `K` interval with the expected magnitude.
+test_point_difference_is_kelvin() -> bool {
+  d = delta_t(30.0 with units("degC"), 20.0 with units("degC"));
+  d without units("K") == 10.0
+    && d::units == "K"
+    && ((5.0 with units("degC")) - (8.0 with units("degC")))::units == "K"
+}
+
+/// Shifting a point by an interval keeps the point unit (canonically printed `°C`) and adds magnitudes.
+test_point_shift_keeps_celsius() -> bool {
+  s = shift(20.0 with units("degC"), 5.0 with units("K"));
+  s without units("degC") == 25.0 && s::units == "°C"
+}
+
+/// Conversions of affine points apply the offset, round-tripping exactly at representable values.
+test_affine_round_trip() -> bool {
+  k = (25.0 with units("degC")).to("K");
+  back = k.to("degC");
+  k::units == "K" && k without units("K") == 298.15 && back without units("degC") == 25.0
+}
+
+/// Cross-unit temperature comparison through `.to` respects the offset (`30 degC > 300 K > 20 degC`).
+test_cross_unit_comparison() -> bool = hotter_than(30.0 with units("degC"), 300.0 with units("K"))
+  && !hotter_than(20.0 with units("degC"), 300.0 with units("K"))
+  && (0.0 with units("degC")).to("K") > 273.0 with units("K");
+
+/// Variance of lengths has unit `m^2` and the correct magnitude; `sqrt` yields metres.
+test_variance_squared_units() -> bool {
+  xs = [2.0 with units("m"), 4.0 with units("m"), 4.0 with units("m"), 4.0 with units("m")];
+  v = variance_m(xs ++ [5.0 with units("m"), 5.0 with units("m"), 7.0 with units("m"), 9.0 with units("m")]);
+  v without units("m^2") == 4.0 && v::units == "m^2" && sqrt(v) without units("m") == 2.0
+}
+
+/// Squared deviations of temperature readings carry `K^2`, not an affine square.
+test_temperature_deviation_squared() -> bool {
+  d = (23.0 with units("degC")) - (20.0 with units("degC"));
+  sq = d * d;
+  sq::units == "K^2" && sq without units("K^2") == 9.0
+}
+
+/// Affine mean of readings is computed through `K` offsets and stays a Celsius reading.
+test_affine_mean() -> bool {
+  ts = [18.0 with units("degC"), 20.0 with units("degC"), 25.0 with units("degC")];
+  m = mean_temp(ts, 0.0 with units("degC"));
+  m without units("degC") == 21.0 && m::units == "°C"
+}
+
+/// Higher-order products in kinematics carry squared units through annotated helpers.
+test_kinematic_unit_products() -> bool {
+  e = kinetic(2.0 with units("kg"), 3.0 with units("m/s"));
+  x = displacement(10.0 with units("m/s^2"), 3.0 with units("s"));
+  raw = (2.0 with units("kg")) * (3.0 with units("m/s")) * (3.0 with units("m/s"));
+  e without units("J") == 9.0 && x without units("m") == 45.0 && raw::units == "kg m^2/s^2 (J)"
+}
+
+/// Program entry: number of passing `test_*` predicates.
+main() -> int = [
+  test_point_difference_is_kelvin(),
+  test_point_shift_keeps_celsius(),
+  test_affine_round_trip(),
+  test_cross_unit_comparison(),
+  test_variance_squared_units(),
+  test_temperature_deviation_squared(),
+  test_affine_mean(),
+  test_kinematic_unit_products(),
+].where(b -> b).len;

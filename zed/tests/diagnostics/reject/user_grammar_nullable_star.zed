@@ -1,0 +1,11 @@
+//! expect-reject: E_USER_GRAMMAR_INVALID
+//!
+//! Repeating a nullable expression `("x"?)*` in a `struct ... grammar` fails static PEG termination checks.
+//! Repaired twin: `../../stage_pe/struct_grammar_text.zed` uses non-nullable `alpha+` and `digit+`.
+//!
+//! - Ports: crates/zed-driver/tests/r7_stage_grammar_store_wire.rs
+
+/// Invalid grammar with a nullable repetition body.
+struct Bad grammar { a: ("x"?)* }
+
+main() -> int = 0;

@@ -1,0 +1,12 @@
+//! expect-reject: E_BLOCK_BARE_WITH_EXPOSED
+//!
+//! A block may either expose `.x` fields (Form 2) or end in a bare tail expression, not both.
+//!
+//! - Ports: crates/zed-check/tests/r6_block_check.rs
+//! - Ports: crates/zed-driver/tests/r9_dot_assign.rs
+
+/// Exposes `.x` and also returns a bare tail expression.
+mixed() -> int {
+  .x = 1;
+  x
+}

@@ -1,0 +1,168 @@
+//! Composite value types: structs, methods, record updates, tuples, arrays, sets, and maps.
+//!
+//! - Ports: crates/zed-driver/tests/r3_collections.rs
+//! - Ports: crates/zed-driver/tests/r6_block_records.rs
+//! - Ports: crates/zed-check/tests/types_and_ops.rs
+//! - Ports: crates/zed-kernel/tests/audit_mv_fold_ord_lineage.rs
+//!
+//! Exercises named struct construction, field punning, functional record update (`with { ... }`), receiver
+//! methods, tuple packing and destructuring, array slicing / transformation / persistence, `Set` membership
+//! and algebra, and `Map` lookup / update / deletion with `#notFound` failure atoms.
+
+/// Immutable 2D integer vector struct.
+struct Vec2 { x: int, y: int }
+
+/// Translates [this] by `(dx, dy)`.
+///
+/// ## Params
+/// - [dx]: X offset.
+/// - [dy]: Y offset.
+///
+/// ## Returns
+/// Shifted `Vec2`.
+Vec2.translate(dx: int, dy: int) -> Vec2 = Vec2(x: this.x + dx, y: this.y + dy);
+
+/// Manhattan length `|x| + |y|` of [this].
+///
+/// ## Returns
+/// Non-negative L1 norm.
+Vec2.manhattan -> int = abs(this.x) + abs(this.y) test { Vec2(x: 3, y: -4) -> 7, Vec2(x: 0, y: 0) -> 0 }
+
+/// Configuration record updated functionally via `with { ... }`.
+struct Config { retries: int[0..=16], timeout_ms: int[1..=60000], label: Utf8String }
+
+/// Builds a `Vec2` using field punning.
+///
+/// ## Params
+/// - [x]: X coordinate.
+/// - [y]: Y coordinate.
+///
+/// ## Returns
+/// Constructed `Vec2`.
+make_vec(x: int, y: int) -> Vec2 = Vec2(x:, y:) test { (2, 9) -> Vec2(x: 2, y: 9) }
+
+/// Swaps a 2-tuple and appends their sum as a third slot.
+///
+/// ## Params
+/// - [p]: Input pair.
+///
+/// ## Returns
+/// Triple `(b, a, a + b)`.
+swap_and_sum(p: (int, int)) -> (int, int, int) {
+  (a, b) = p;
+  (b, a, a + b)
+} test { (3, 8) -> (8, 3, 11), (-4, 4) -> (4, -4, 0) }
+
+/// Sums values of a map at the requested keys, counting missing keys separately.
+///
+/// ## Params
+/// - [m]: Key-value lookup table.
+/// - [keys]: Keys to probe in order.
+///
+/// ## Returns
+/// `(found_sum, missing_count)`.
+probe_map(m: Map(Utf8String, int), keys: [Utf8String]) -> (int, int) {
+  st = loop i {
+    initial .total = 0;
+    initial .missed = 0;
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> "";
+    hit = m[k] else #notFound -> -1;
+    total' = if k in m then total + hit else total;
+    missed' = if k in m then missed else missed + 1;
+  };
+  (st.total, st.missed)
+}
+
+/// Struct construction, punning, field access, and `with { ... }` functional update preserve originals.
+test_structs_and_record_update() -> bool {
+  c0 = Config(retries: 2, timeout_ms: 500, label: "base");
+  c1 = c0 with { retries = 5, label = "tuned" };
+  v = make_vec(3, -4);
+  shifted = v.translate(1, 6);
+  c0.retries == 2
+    && c0.label == "base"
+    && c1.retries == 5
+    && c1.timeout_ms == 500
+    && c1.label == "tuned"
+    && v.manhattan() == 7
+    && shifted.x == 4
+    && shifted.y == 2
+    && shifted.manhattan() == 6
+}
+
+/// Nested anonymous records and Form 2 block records support field projection.
+test_anonymous_records() -> bool {
+  rec = { a: 10, b: { c: 20, d: "ok" } };
+  blk = {
+    tmp = rec.a + rec.b.c;
+    .sum = tmp;
+    .tag = rec.b.d;
+  };
+  blk.sum == 30 && blk.tag == "ok"
+}
+
+/// Tuples support arbitrary nesting, indexing, and pattern destructuring.
+test_tuples_and_destructuring() -> bool {
+  nested = ((1, 2), ("zed", true));
+  (left, right) = nested;
+  (a, b) = left;
+  (s, flag) = right;
+  tri = swap_and_sum((a + 2, b + 5));
+  a == 1 && b == 2 && s == "zed" && flag && tri == (7, 3, 10)
+}
+
+/// Arrays support `push`, `.set`, `.pop`, `map`, `where` (key-preserving), comprehensions, and `foldl`.
+test_arrays_and_persistence() -> bool {
+  xs = [10, 20, 30, 40];
+  ys = xs.set(1, 99);
+  zs = ys.push(50);
+  oob = xs[99] else #outOfBounds -> -7;
+  popped = match zs.pop() { #empty -> -1, (rest, last) -> rest.len * 100 + last };
+  sparse = [1, 2, 3, 4, 5, 6].where(x -> x mod 2 == 0).map(x -> x * 10);
+  dense = for x in [1, 2, 3, 4, 5, 6] where x mod 2 == 0 { x * 10 };
+  total = dense.foldl(0, (a, b) -> a + b);
+  xs == [10, 20, 30, 40]
+    && ys == [10, 99, 30, 40]
+    && zs.len == 5
+    && oob == -7
+    && popped == 450
+    && sparse.len == 3
+    && (sparse[1] else #notFound -> 0) == 20
+    && dense == [20, 40, 60]
+    && total == 120
+}
+
+/// Sets deduplicate elements and support membership and size checks.
+test_sets_dedup_and_membership() -> bool {
+  s0 = Set(3, 1, 2, 1, 3);
+  s1 = s0.insert(4);
+  s2 = s1.remove(2);
+  s0.len == 3 && 1 in s0 && !(4 in s0) && s1.len == 4 && 4 in s1 && s2.len == 3 && !(2 in s2) && 3 in s2
+}
+
+/// Maps support persistent `.set`, `.remove`, `in`, and `#notFound` lookup handling.
+test_maps_crud_and_persistence() -> bool {
+  m0 = Map(("alpha", 10), ("beta", 20));
+  m1 = m0.set("gamma", 30);
+  m2 = m1.set("alpha", 15).remove("beta");
+  (sum0, miss0) = probe_map(m0, ["alpha", "beta", "gamma"]);
+  (sum2, miss2) = probe_map(m2, ["alpha", "beta", "gamma", "delta"]);
+  (m0["alpha"] else #notFound -> 0) == 10
+    && (m2["alpha"] else #notFound -> 0) == 15
+    && (m2["beta"] else #notFound -> -9) == -9
+    && sum0 == 30
+    && miss0 == 1
+    && sum2 == 45
+    && miss2 == 2
+}
+
+/// Counts passing predicates.
+main() -> int = [
+  test_structs_and_record_update(),
+  test_anonymous_records(),
+  test_tuples_and_destructuring(),
+  test_arrays_and_persistence(),
+  test_sets_dedup_and_membership(),
+  test_maps_crud_and_persistence(),
+].where(b -> b).len;

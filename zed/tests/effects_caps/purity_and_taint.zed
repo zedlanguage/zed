@@ -1,0 +1,107 @@
+//! Purity enforcement (`@pure`), taint propagation, `@sanitizer` boundaries, and `order` facets.
+//!
+//! - Ports: crates/zed-check/tests/r6_taint_order.rs
+//! - Ports: crates/zed-check/tests/r6_facet_wire.rs
+//! - Ports: crates/zed-driver/tests/r6_safety_facets.rs
+//! - Ports: crates/zed-driver/tests/r6_b22_order_cap_regressions.rs
+//!
+//! `@pure` declarations may only call pure computations (no ambient I/O, clock, or PMU reads). Tainted values
+//! (`with taint(#untrusted)`) may not reach sensitive sinks (`sqlQuery`) or clean return signatures without
+//! passing through an explicit `@sanitizer` boundary. Ordered slices (`with order(#asc)`) compose cleanly
+//! across zips and monotonic transforms.
+
+/// Stand-in database query sink requiring sanitized (`#clean`) input.
+///
+/// ## Params
+/// - [q]: Clean SQL text.
+///
+/// ## Returns
+/// Tagged query payload.
+sqlQuery(q: Utf8String) -> Utf8String = "ok:${q}";
+
+/// `@sanitizer` boundary stripping `#untrusted` taint after validating and normalizing the text.
+///
+/// ## Params
+/// - [raw]: Untrusted user text.
+///
+/// ## Returns
+/// Clean text safe to pass into sensitive sinks.
+@sanitizer
+sanitize_ident(raw: Utf8String) -> Utf8String with taint(#clean) = if raw.len == 0 { "empty" } else {
+  "clean_${raw}"
+};
+
+/// Accepts an untrusted string, routes it through the `@sanitizer`, and invokes `sqlQuery`.
+///
+/// ## Params
+/// - [user_input]: Untrusted external input.
+///
+/// ## Returns
+/// Query execution result.
+run_safe_query(user_input: Utf8String with taint(#untrusted)) -> Utf8String {
+  clean = sanitize_ident(user_input);
+  sqlQuery(clean)
+}
+
+/// Pure helper computing a polynomial checksum with zero ambient effects.
+///
+/// ## Params
+/// - [xs]: Integer slice.
+///
+/// ## Returns
+/// Weighted rolling checksum.
+@pure
+pure_checksum(xs: [int]) -> int = xs.foldl(0, (acc, x) -> acc * 31 + x) test {
+  [] -> 0,
+  [1] -> 1,
+  [1, 2, 3] -> 1026,
+}
+
+/// Pure composition calling another `@pure` helper and returning a deterministic pair.
+///
+/// ## Params
+/// - [a]: First slice.
+/// - [b]: Second slice.
+///
+/// ## Returns
+/// Pair of checksums.
+@pure
+pure_pair_checksum(a: [int], b: [int]) -> (int, int) = (pure_checksum(a), pure_checksum(b));
+
+/// Zips two ascending-ordered arrays and returns the count of paired items.
+///
+/// ## Params
+/// - [a]: Ascending slice.
+/// - [b]: Ascending slice.
+///
+/// ## Returns
+/// Length of the zipped sequence.
+ordered_zip_len(a: [int] with order(#asc), b: [int] with order(#asc)) -> int = a.zip(b).len
+  else #assertEmpty -> 0;
+
+/// Pure helpers stay referentially transparent across repeated evaluations.
+test_pure_referential_transparency() -> bool {
+  a = pure_checksum([4, 5, 6]);
+  b = pure_checksum([4, 5, 6]);
+  p = pure_pair_checksum([1, 2], [3, 4]);
+  a == b && a == 4005 && p == (33, 97)
+}
+
+/// Untrusted input routed through `@sanitizer` reaches the sink with transformed output.
+test_sanitizer_boundary() -> bool {
+  r1 = run_safe_query("alice");
+  r2 = run_safe_query("");
+  r1 == "ok:clean_alice" && r2 == "ok:empty"
+}
+
+/// Ordered slices compose across `.zip`; equal-length zips pair up and unequal lengths yield `#assertEmpty`.
+test_order_facet_zip() -> bool = ordered_zip_len([1, 2, 3], [10, 20, 30]) == 3
+  && ordered_zip_len([1, 2], [10, 20]) == 2
+  && ordered_zip_len([1, 2], [10, 20, 30]) == 0;
+
+/// Counts passing predicates.
+main() -> int = [
+  test_pure_referential_transparency(),
+  test_sanitizer_boundary(),
+  test_order_facet_zip(),
+].where(b -> b).len;

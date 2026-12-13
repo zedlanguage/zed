@@ -1,0 +1,123 @@
+//! Near-miss accepted twins of the match, failure, bounds, and call-shape reject fixtures.
+//!
+//! - Ports: crates/zed-check/tests/match_exhaust.rs
+//! - Ports: crates/zed-check/tests/diag_safety_and_constraints.rs
+//! - Ports: crates/zed-check/tests/wildcard_failure_atoms.rs
+//! - Ports: crates/zed-driver/tests/r9_04c_a3_refinements_e2e.rs
+//! - Ports: crates/zed-check/tests/r9_04c_a7_calls_and_arrows.rs
+//!
+//! Each declaration below is the minimal repair of one fixture in `reject/`: the exhaustive version of
+//! `non_exhaustive_match.zed`, the non-overlapping arms of `unreachable_match_arm.zed`, the handled atom of
+//! `unhandled_failure.zed` / `syn_bare_else.zed`, the in-range argument of `type_mismatch.zed`, the satisfied
+//! refinement of `where_refinement_unproved.zed`, the provable contract of `obligation_refuted.zed`, the
+//! well-formed domain of `invalid_range.zed`, and the correct call shapes of the arity / named-argument /
+//! constructor fixtures. Predicates check the runtime results.
+
+/// Plain two-field point used by the constructor twins.
+struct Point { x: int, y: int }
+
+/// Exhaustive trit score; repairs `non_exhaustive_match.zed` by adding the `2` arm.
+///
+/// ## Params
+/// - [t]: trit value.
+score(t: int[0..=2]) -> int = match t { 0 -> 1, 1 -> 2, 2 -> 4 } test { 0 -> 1, 1 -> 2, 2 -> 4 }
+
+/// Non-overlapping arms; repairs `unreachable_match_arm.zed` by dropping the subsumed arm.
+///
+/// ## Params
+/// - [t]: trit value.
+classify(t: int[0..=2]) -> int = match t { 0 -> 1, (1..=2) -> 2 } test { 0 -> 1, 1 -> 2, 2 -> 2 }
+
+/// Division with the failure atom handled; repairs `unhandled_failure.zed` and `syn_bare_else.zed`.
+///
+/// ## Params
+/// - [a]: dividend.
+/// - [b]: divisor (zero maps to `0`).
+ratio(a: int, b: int) -> int = a div b else #divByZero -> 0 test { (7, 2) -> 3, (-7, 2) -> -4, (5, 0) -> 0 }
+
+/// Division whose failure atom bubbles into the declared return union instead of being dropped.
+///
+/// ## Params
+/// - [a]: dividend.
+/// - [b]: divisor.
+ratio_or_fail(a: int, b: int) -> int | #divByZero = a div b;
+
+/// Identity on a nibble-bounded integer.
+///
+/// ## Params
+/// - [n]: nibble value.
+nibble(n: int[0..=15]) -> int = n;
+
+/// Calls the nibble helper with an in-range literal; repairs `type_mismatch.zed`.
+in_range() -> int = nibble(15);
+
+/// Non-empty short label; repairs `where_refinement_unproved.zed`.
+label() -> Utf8String[len 1..=10] = "ok";
+
+/// Postcondition provable from the bounded domain; repairs `obligation_refuted.zed`.
+///
+/// ## Params
+/// - [n]: value in `0..=5`.
+@ensure(n >= 0)
+ident(n: int[0..=5]) -> int = n;
+
+/// Well-formed domain; repairs `invalid_range.zed` by ordering the bounds.
+///
+/// ## Params
+/// - [n]: value in `5..=10`.
+pick(n: int[5..=10]) -> int = n - 5 test { 5 -> 0, 10 -> 5 }
+
+/// Two-argument adder used by the call-shape twins.
+///
+/// ## Params
+/// - [a]: left operand.
+/// - [b]: right operand.
+add(a: int, b: int) -> int = a + b;
+
+/// Twin of `arity_mismatch.zed`: both arguments supplied.
+test_arity_full() -> bool = add(1, 2) == 3 && add(10, -4) == 6;
+
+/// Twin of `positional_after_named.zed`: positional prefix, named suffix, and fully named calls.
+test_named_suffix() -> bool = add(1, b: 2) == 3 && add(a: 4, b: 5) == 9 && add(b: 5, a: 4) == 9;
+
+/// Twin of `positional_ctor.zed`, `missing_field.zed`, and `unknown_field.zed`: named constructor.
+test_named_ctor() -> bool {
+  p = Point(x: 1, y: 2);
+  q = Point(y: 7, x: 3);
+  p.x == 1 && p.y == 2 && q.x == 3 && q.y == 7
+}
+
+/// The exhaustive match distinguishes every member of the domain.
+test_score_distinct() -> bool = score(0) != score(1) && score(1) != score(2) && score(0) + score(2) == 5;
+
+/// Handled division yields the fallback only for a zero divisor.
+test_ratio_fallback() -> bool = ratio(9, 3) == 3 && ratio(9, 0) == 0 && ratio(0, 9) == 0;
+
+/// The bubbled atom is observable and can be narrowed by an exhaustive `match`.
+test_ratio_bubbles() -> bool {
+  ok = match ratio_or_fail(12, 4) { #divByZero -> -1, v -> v };
+  bad = match ratio_or_fail(12, 0) { #divByZero -> -1, v -> v };
+  ok == 3 && bad == -1
+}
+
+/// The in-range call returns its argument at the upper bound.
+test_in_range() -> bool = in_range() == 15 && nibble(0) == 0;
+
+/// The refined label has a length within the declared refinement.
+test_label_len() -> bool = label().len == 2 && label() == "ok";
+
+/// The contracted identity returns its argument at both domain ends.
+test_ident() -> bool = ident(0) == 0 && ident(5) == 5;
+
+/// Entry point: counts passing `test_*` predicates.
+main() -> int = [
+  test_arity_full(),
+  test_named_suffix(),
+  test_named_ctor(),
+  test_score_distinct(),
+  test_ratio_fallback(),
+  test_ratio_bubbles(),
+  test_in_range(),
+  test_label_len(),
+  test_ident(),
+].where(b -> b).len;

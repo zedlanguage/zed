@@ -1,0 +1,149 @@
+//! Reverse-mode AD (`vjp`, `grad`) and its parity with forward mode over scalars, records, arrays and loops.
+//!
+//! - Ports: crates/zed-driver/tests/r6_ad_vjp.rs
+//! - Ports: crates/zed-driver/tests/r6_ad_vjp_parity.rs
+//! - Ports: crates/zed-driver/tests/r6_ad_vjp_r2_regressions.rs
+//! - Ports: crates/zed-driver/src/ad_lower_tests.rs
+//!
+//! The pullback returned by `vjp` must satisfy the transpose identity `<J v, u> == <v, J^T u>` against `jvp`,
+//! `grad` must equal the pullback of a unit cotangent, and exact `rat` gradients must agree with hand-derived
+//! partials bit for bit.
+
+/// Absolute closeness with an explicit tolerance.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts the `true` entries; AD units are staged through the kernel oracle, which has no `.where`.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Affine parameters threaded through a record argument.
+type Params = { b: f64, w: f64 };
+
+/// Cubic polynomial `x^3 + 2x`.
+cubic(x: f64) -> f64 = x * x * x + 2.0 * x;
+
+/// Smooth two-variable map mixing products, quotients and transcendental terms.
+smooth(x: f64, y: f64) -> f64 = sin(x) * exp(y) + cos(x * y) + x * y / (1.0 + x * x + y * y);
+
+/// Exact rational polynomial `(x + 2y)(x - y) = x^2 + xy - 2y^2`.
+poly_rat(x: rat, y: rat) -> rat = (x + 2r * y) * (x - y);
+
+/// Record-parameterised affine map followed by a square.
+affine_sq(p: Params, s: f64) -> f64 {
+  t = p.w * s + p.b;
+  t * t
+}
+
+/// Iterated contraction `s <- 0.75 s + 0.1 s^2 + 0.25` for three steps (a `loop` region).
+theta3(x: f64) -> f64 = loop k {
+  initial s = x;
+  while k < 3;
+  s' = s * 0.75 + 0.1 * s * s + 0.25;
+  s'
+};
+
+/// Piecewise smooth map with a data-dependent branch (an `if` region).
+branchy(x: f64) -> f64 = if x > 0.0 then x * x * x else 2.0 * x;
+
+/// Gradient of the cubic: `3x^2 + 2`, exact at small integers.
+cubic_grad(x: f64) -> f64 = grad(cubic, x) test { 0.0 -> 2.0, 1.0 -> 5.0, 2.0 -> 14.0, -1.0 -> 5.0 }
+
+/// Exact `rat` gradient of `poly_rat`: `(2x + y, x - 4y)`.
+poly_rat_grad(x: rat, y: rat) -> (rat, rat) = grad(poly_rat, x, y) test {
+  (1r, 1r) -> (3r, -3r),
+  (1r / 2r, -2r / 3r) -> (1r / 3r, 19r / 6r),
+  (0r, 0r) -> (0r, 0r),
+}
+
+/// The pullback form and the applied form of `vjp` agree and scale with the cotangent.
+test_vjp_pullback_and_applied_forms() -> bool {
+  y, pb = vjp(cubic, 2.0);
+  _, dx = vjp(cubic, 2.0, 3.0);
+  close(y, 12.0, 1.0e-12) && close(pb(3.0), 42.0, 1.0e-12) && close(dx, 42.0, 1.0e-12)
+}
+
+/// `grad` equals the pullback of a unit cotangent for a two-variable function.
+test_grad_equals_unit_pullback() -> bool {
+  gx, gy = grad(smooth, 0.7, -0.4);
+  _, cot = vjp(smooth, 0.7, -0.4, 1.0);
+  vx, vy = cot;
+  close(gx, vx, 1.0e-12) && close(gy, vy, 1.0e-12)
+}
+
+/// Transpose identity: `jvp` along `v` dotted with `u` equals `v` dotted with the pullback of `u`.
+test_transpose_identity_scalar_pair() -> bool {
+  x = 0.7;
+  y = -0.4;
+  _, jv = jvp(smooth, x, y, 0.8, -0.6);
+  _, cot = vjp(smooth, x, y, 1.5);
+  cx, cy = cot;
+  close(jv * 1.5, 0.8 * cx - 0.6 * cy, 1.0e-12)
+}
+
+/// Gradient components agree with central finite differences.
+test_grad_vs_finite_difference() -> bool {
+  x = 0.3;
+  y = 1.1;
+  h = 1.0e-5;
+  gx, gy = grad(smooth, x, y);
+  fdx = (smooth(x + h, y) - smooth(x - h, y)) / (2.0 * h);
+  fdy = (smooth(x, y + h) - smooth(x, y - h)) / (2.0 * h);
+  close(gx, fdx, 1.0e-6) && close(gy, fdy, 1.0e-6)
+}
+
+/// Record cotangents: `d/dw (w s + b)^2 = 2 t s` and `d/db = 2 t`.
+test_vjp_record_cotangent() -> bool {
+  p = { b: 0.5, w: 2.0 };
+  s = 1.5;
+  y, cot = vjp(affine_sq, p, s, 1.0);
+  dp, ds = cot;
+  t = 2.0 * s + 0.5;
+  close(y, t * t, 1.0e-12)
+    && close(dp.w, 2.0 * t * s, 1.0e-12)
+    && close(dp.b, 2.0 * t, 1.0e-12)
+    && close(ds, 2.0 * t * 2.0, 1.0e-12)
+}
+
+/// Reverse mode through a `loop` matches forward mode and a finite difference.
+test_grad_through_loop_region() -> bool {
+  x = 0.35;
+  g = grad(theta3, x);
+  _, j = jvp(theta3, x, 1.0);
+  fd = (theta3(x + 1.0e-5) - theta3(x - 1.0e-5)) / 2.0e-5;
+  close(g, j, 1.0e-12) && close(g, fd, 1.0e-6)
+}
+
+/// Reverse mode follows the taken branch of an `if` on both sides of the switch point.
+test_grad_through_branch_region() -> bool = close(grad(branchy, 2.0), 12.0, 1.0e-12)
+  && close(grad(branchy, -3.0), 2.0, 1.0e-12);
+
+/// Exact `rat` pullback equals the exact `rat` gradient (no rounding anywhere).
+test_vjp_rat_exact_parity() -> bool {
+  x = 0.75r;
+  y = -1.25r;
+  gx, gy = grad(poly_rat, x, y);
+  _, cot = vjp(poly_rat, x, y, 1r);
+  vx, vy = cot;
+  gx == vx && gy == vy && gx == 2r * x + y && gy == x - 4r * y
+}
+
+/// Runs every predicate and returns the number that hold.
+main() -> int = count_true(
+  [
+    test_vjp_pullback_and_applied_forms(),
+    test_grad_equals_unit_pullback(),
+    test_transpose_identity_scalar_pair(),
+    test_grad_vs_finite_difference(),
+    test_vjp_record_cotangent(),
+    test_grad_through_loop_region(),
+    test_grad_through_branch_region(),
+    test_vjp_rat_exact_parity(),
+  ],
+);

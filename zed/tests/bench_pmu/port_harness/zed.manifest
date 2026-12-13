@@ -1,0 +1,6 @@
+// Package manifest for the pure-Zed hardware-PMU scaling harness (`zed/tests/bench_pmu/port_harness/`).
+// Only the harness unit holds the capability-gated `port(Pmu)` grant; every other unit stays pure.
+
+version = "0.1.0";
+compiler = "0.1.0";
+grants = "pmu_scaling: pmu;";

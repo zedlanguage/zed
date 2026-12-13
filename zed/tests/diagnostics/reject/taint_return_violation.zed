@@ -1,0 +1,10 @@
+//! expect-reject: E_TAINT_RETURN_VIOLATION
+//!
+//! An untrusted string must not be returned through a `#clean` result without a sanitizer. Repaired twin:
+//! `repaired_units_taint.zed` routes the value through an `@sanitizer`.
+//!
+//! - Ports: crates/zed-check/tests/r6_facet_wire.rs
+//! - Ports: crates/zed-check/tests/r6_taint_order.rs
+
+/// Returns untrusted input directly as clean output.
+render(q: Utf8String with taint(#untrusted)) -> Utf8String with taint(#clean) = q;

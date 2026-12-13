@@ -1,0 +1,13 @@
+//! expect-reject: E_TAINT_PARAM_VIOLATION
+//!
+//! Passing untrusted data to a parameter declared `with taint(#clean)` is rejected. Repaired twin:
+//! `repaired_units_taint.zed` sanitizes before the call.
+//!
+//! - Ports: crates/zed-check/tests/r6_taint_order.rs
+//! - Ports: crates/zed-check/tests/r6_r7_w1_taint.rs
+
+/// Consumer that only accepts clean text.
+clean_len(s: Utf8String with taint(#clean)) -> int = s.len;
+
+/// Forwards untrusted text straight into the clean-only parameter.
+leak(q: Utf8String with taint(#untrusted)) -> int = clean_len(q);

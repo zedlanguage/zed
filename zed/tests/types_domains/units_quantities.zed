@@ -1,0 +1,179 @@
+//! Physical units on numeric carriers: derived units, same-unit addition, conversions, and rescaling.
+//!
+//! - Ports: crates/zed-driver/tests/r6_units.rs
+//! - Ports: crates/zed-driver/tests/r6_facet_wiring.rs
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+//! - Ports: crates/zed-domains/tests/units_algebra_and_parse.rs
+//! - Ports: crates/zed-domains/tests/units_registry_prelude_infer.rs
+//!
+//! Multiplication and division derive product/quotient units (checked through the runtime `::units` facet and
+//! its canonical printing with named aliases), addition requires identical units, `.to(u)` performs exact
+//! conversions (length, time, speed, data sizes, force), arguments in a commensurable unit are rescaled
+//! losslessly at call sites, `with units`/`without units` attach and strip units, and units work on `int`,
+//! `rat`, `f32`, and `f64` carriers.
+
+/// Converts a raw `km/h` magnitude into a raw `m/s` magnitude through attached units.
+///
+/// ## Params
+/// - [v]: speed magnitude in kilometres per hour.
+kmh_to_ms(v: f64) -> f64 = (v with units("km/h")).to("m/s") without units("m/s") test {
+  90.0 -> 25.0,
+  36.0 -> 10.0,
+  0.0 -> 0.0,
+  -18.0 -> -5.0,
+}
+
+/// Converts a raw byte count into a raw bit count through attached integer units.
+///
+/// ## Params
+/// - [n]: non-negative byte count.
+raw_bits(n: int[0..]) -> int = (n with units("B")).to("bit") without units("bit") test {
+  0 -> 0,
+  1 -> 8,
+  2^61 -> 2^64,
+}
+
+/// Average speed from a distance and a duration (`m / s` derives `m/s`).
+///
+/// ## Params
+/// - [d]: distance travelled.
+/// - [t]: elapsed time.
+speed(d: f64 with units("m"), t: f64 with units("s")) -> f64 with units("m/s") = d / t;
+
+/// Rectangle area (`m * m` derives `m^2`).
+///
+/// ## Params
+/// - [w]: width.
+/// - [h]: height.
+area(w: f64 with units("m"), h: f64 with units("m")) -> f64 with units("m^2") = w * h;
+
+/// Newton's second law (`kg * m/s^2` is accepted as `N`).
+///
+/// ## Params
+/// - [m]: mass.
+/// - [a]: acceleration.
+force(m: f64 with units("kg"), a: f64 with units("m/s^2")) -> f64 with units("N") = m * a;
+
+/// Mechanical work as force times distance (`N * m` is accepted as `J`).
+///
+/// ## Params
+/// - [f]: applied force.
+/// - [d]: displacement.
+work(f: f64 with units("N"), d: f64 with units("m")) -> f64 with units("J") = f * d;
+
+/// Sums two lengths of the same unit.
+///
+/// ## Params
+/// - [a]: first length.
+/// - [b]: second length.
+add_len(a: f64 with units("m"), b: f64 with units("m")) -> f64 with units("m") = a + b;
+
+/// Converts kilometres to metres with an explicit `.to`.
+///
+/// ## Params
+/// - [x]: length in kilometres.
+km_to_m(x: f64 with units("km")) -> f64 with units("m") = x.to("m");
+
+/// Scales a quantity by a unitless factor; units flow through the unannotated parameter.
+///
+/// ## Params
+/// - [x]: any quantity.
+twice(x: f64) -> f64 = x + x;
+
+/// Byte count to bit count on the exact integer carrier.
+///
+/// ## Params
+/// - [n]: size in bytes.
+bytes_to_bits(n: int with units("B")) -> int with units("bit") = n.to("bit");
+
+/// Division derives `m/s` and computes the expected magnitude.
+test_speed_value_and_unit() -> bool {
+  v = speed(10.0 with units("m"), 2.0 with units("s"));
+  v without units("m/s") == 5.0 && v::units == "m/s"
+}
+
+/// Multiplication of equal units derives a squared unit.
+test_area_squared_unit() -> bool {
+  a = area(3.0 with units("m"), 4.0 with units("m"));
+  a without units("m^2") == 12.0
+    && a::units == "m^2"
+    && ((3.0 with units("m")) * (4.0 with units("m")))::units == "m^2"
+}
+
+/// Raw derived products print their base-unit form plus the recognised named alias.
+test_derived_units_canonical_print() -> bool {
+  f = (2.0 with units("kg")) * (3.0 with units("m/s^2"));
+  p = (1.0 with units("J")) / (2.0 with units("s"));
+  f::units == "kg m/s^2 (N)" && p::units == "kg m^2/s^3 (W)"
+}
+
+/// Derived units are accepted by named-unit annotations and convert with `.to`.
+test_named_unit_acceptance() -> bool {
+  f = force(2.0 with units("kg"), 3.0 with units("m/s^2"));
+  w = work(f, 4.0 with units("m"));
+  f without units("N") == 6.0
+    && w without units("J") == 24.0
+    && ((2.0 with units("kg")) * (3.0 with units("m/s^2"))).to("N") without units("N") == 6.0
+}
+
+/// Addition of identical units keeps the unit; commensurable units are aligned with `.to` first.
+test_same_unit_addition() -> bool {
+  s = add_len(1.5 with units("m"), 2.0 with units("m"));
+  mixed = (1.0 with units("km")).to("m") + (500.0 with units("m"));
+  s without units("m") == 3.5 && mixed without units("m") == 1500.0 && mixed::units == "m"
+}
+
+/// Explicit `.to` conversions across length, time, speed, and binary data sizes are exact.
+test_explicit_conversions() -> bool = km_to_m(1.5 with units("km")) without units("m") == 1500.0
+  && (1500.0 with units("m")).to("km") without units("km") == 1.5
+  && (1.0 with units("h")).to("s") without units("s") == 3600.0
+  && (1500.0 with units("ms")).to("s") without units("s") == 1.5
+  && (90.0 with units("km/h")).to("m/s") without units("m/s") == 25.0
+  && (1.0 with units("GiB")).to("B") == 1073741824.0 with units("B");
+
+/// Arguments in a commensurable unit are rescaled losslessly at the call site (`km` into an `m` slot).
+test_lossless_argument_rescale() -> bool {
+  v = speed(1.0 with units("km"), 2.0 with units("s"));
+  l = add_len(1.0 with units("km"), 1.0 with units("cm"));
+  v without units("m/s") == 500.0 && l without units("m") == 1000.01
+}
+
+/// Units survive an unannotated helper and unitless scaling.
+test_units_through_functions() -> bool = twice(1.5 with units("m")) without units("m") == 3.0
+  && (3.0 with units("m")) * 2.0 without units("m") == 6.0
+  && twice(speed(4.0 with units("m"), 1.0 with units("s"))) without units("m/s") == 8.0;
+
+/// `with units` attaches and `without units` strips exactly the carried unit (including derived ones).
+test_with_without_round_trip() -> bool {
+  raw = 6.0;
+  q = raw with units("m");
+  r = (6.0 with units("m")) / (2.0 with units("s"));
+  q without units("m") == raw && r without units("m/s") == 3.0 && q::units == "m"
+}
+
+/// Integer `bit`/`B` units compare exactly across the conversion factor of 8.
+test_int_data_units() -> bool = 7 with units("bit") < 1 with units("B")
+  && 8 with units("bit") == 1 with units("B")
+  && 9 with units("bit") > 1 with units("B")
+  && bytes_to_bits(2 with units("B")) == 16 with units("bit")
+  && (2 with units("B")).to("bit") == 16 with units("bit");
+
+/// Exact `rat` and single-precision `f32` carriers convert units too.
+test_rat_and_f32_carriers() -> bool = (0.5r with units("km")).to("m") == 500r with units("m")
+  && (1.0f32 with units("km")).to("m") > 999.0f32 with units("m")
+  && (1.0f32 with units("km")).to("m") < 1001.0f32 with units("m");
+
+/// Program entry: number of passing `test_*` predicates.
+main() -> int = [
+  test_speed_value_and_unit(),
+  test_area_squared_unit(),
+  test_derived_units_canonical_print(),
+  test_named_unit_acceptance(),
+  test_same_unit_addition(),
+  test_explicit_conversions(),
+  test_lossless_argument_rescale(),
+  test_units_through_functions(),
+  test_with_without_round_trip(),
+  test_int_data_units(),
+  test_rat_and_f32_carriers(),
+].where(b -> b).len;

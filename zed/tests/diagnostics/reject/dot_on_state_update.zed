@@ -1,0 +1,16 @@
+//! expect-reject: E_DOT_ON_STATE_UPDATE
+//!
+//! A nested (non-top-level) `.x' = e;` state update may not carry an exposure dot.
+//!
+//! - Ports: crates/zed-syntax/tests/r9_dot_assign_syntax.rs
+//! - Ports: crates/zed-check/tests/r9_dot_single_write.rs
+
+/// Writes a dotted state update inside a nested `if` block.
+bump(c: bool) -> int = loop i {
+  initial x = 0;
+  while i < 3;
+  if c {
+    .x' = x + 1;
+  };
+  x'
+};

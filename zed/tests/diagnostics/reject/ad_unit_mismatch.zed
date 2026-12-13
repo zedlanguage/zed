@@ -1,0 +1,17 @@
+//! expect-reject: E_AD_UNIT_MISMATCH
+//!
+//! Differentiating a function with a logarithmic result unit fails closed.
+//!
+//! - Ports: crates/zed-driver/tests/r9_symbolic_unit_calculus.rs
+//! - Ports: crates/zed-driver/tests/r6_ad.rs
+
+/// Gain in `log10(W)` as a function of time.
+gain(x: f64 with units("s")) -> f64 with units("log10(W)") = 3.0 + (x without units("s")) with units(
+  "log10(W)",
+);
+
+/// Requests the derivative of the logarithmic-unit function.
+rate() -> f64 {
+  d = derivative(gain);
+  d(1.0 with units("s"))
+}

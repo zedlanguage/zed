@@ -1,0 +1,13 @@
+//! expect-reject: E_TYPE_MISMATCH
+//!
+//! Passing the literal `20` to a parameter bounded to `int[0..=15]` is out of range. Repaired twin:
+//! `repaired_match_failure.zed` passes an in-range nibble.
+//!
+//! - Ports: crates/zed-check/tests/diag_safety_and_constraints.rs
+//! - Ports: crates/zed-driver/tests/r9_04c_a3_refinements_e2e.rs
+
+/// Identity on a nibble-bounded integer.
+nibble(n: int[0..=15]) -> int = n;
+
+/// Calls the nibble helper with an out-of-range literal.
+too_big() -> int = nibble(20);

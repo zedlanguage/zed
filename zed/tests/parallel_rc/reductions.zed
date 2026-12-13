@@ -1,0 +1,126 @@
+//! Deterministic parallel reductions `xs >< op` under canonical-tree, compensated, exact, and unordered
+//! policies.
+//!
+//! - Ports: crates/zed-driver/tests/r3_wire_par_fold.rs
+//! - Ports: crates/zed-driver/tests/r3_wire_par_fold_scaling.rs
+//! - Ports: crates/zed-kernel/tests/audit_mv_fold_ord_lineage.rs
+//!
+//! `xs >< op` folds a collection with an associative operator on a canonical balanced tree, so the result is
+//! identical for every worker count (1-core == N-core). Empty inputs yield `#empty`. Policy annotations
+//! select `@canonicalTree` (default tree), `@compensated` (Neumaier sum), `@exact` (correctly rounded), or
+//! `@unordered` (opt-in reassociation). Every result is cross-checked against a sequential `foldl` / explicit
+//! loop.
+
+/// Integer sum with the canonical tree policy.
+sum_tree(xs: [int]) -> int = @canonicalTree xs >< (+) else #empty -> 0 test {
+  [] -> 0,
+  [7] -> 7,
+  [12, 6, 3, 10] -> 31,
+  [-5, 5, -5, 5, 1] -> 1,
+}
+
+/// Integer product.
+product(xs: [int]) -> int = xs >< (*) else #empty -> 1 test { [] -> 1, [2, 3, 4] -> 24, [5, 0, 9] -> 0 }
+
+/// Minimum and maximum folds.
+min_max(xs: [int]) -> (int, int) = (xs >< min else #empty -> 0, xs >< max else #empty -> 0) test {
+  [12, 6, 3, 10] -> (3, 12),
+  [-1] -> (-1, -1),
+  [] -> (0, 0),
+}
+
+/// Bitwise folds: and / or / xor.
+bit_folds(xs: [int]) -> (int, int, int) = (
+  xs >< bitAnd else #empty -> -1,
+  xs >< bitOr else #empty -> 0,
+  xs >< bitXor else #empty -> 0,
+) test { [12, 6, 3, 10] -> (0, 15, 3), [7, 7] -> (7, 7, 0), [] -> (-1, 0, 0) }
+
+/// Boolean folds with `&&` and `||`.
+all_any(bs: [bool]) -> (bool, bool) = (bs >< (&&) else #empty -> true, bs >< (||) else #empty -> false) test {
+  [true, true, true] -> (true, true),
+  [true, false, true] -> (false, true),
+  [false, false] -> (false, false),
+  [] -> (true, false),
+}
+
+/// Lambda operator (commuted addition) folds like `(+)`.
+lambda_sum(xs: [int]) -> int = xs >< ((a, b) -> b + a) else #empty -> 0 test { [12, 6, 3, 10] -> 31, [] -> 0 }
+
+/// Folding a range directly.
+range_sum(n: int[1..=10000]) -> int = 1..=n >< (+) test { 1 -> 1, 10 -> 55, 64 -> 2080, 10000 -> 50005000 }
+
+/// Reduction over set elements and map values.
+set_and_map_sums() -> (int, int) = (
+  Set(2, 3, 5) >< (+) else #empty -> 0,
+  Map((1, 4), (2, 6)) >< (+) else #empty -> 0,
+);
+
+/// Sequential reference fold used for 1-core == N-core determinism checks.
+seq_sum(xs: [int]) -> int = xs.foldl(0, (a, b) -> a + b);
+
+/// A deterministic pseudo-random array of length `n` with mixed signs.
+local noise(n: int[0..=100000]) -> [int] = for i in 0..<n { (i * 7919 + 13) mod 2003 - 1001 };
+
+/// Canonical-tree integer sums match the sequential fold at many sizes (odd, even, power-of-two).
+test_tree_matches_sequential() -> bool {
+  sizes = [1, 2, 3, 7, 8, 9, 63, 64, 65, 1000, 4097];
+  bad = sizes.where(
+    n -> {
+      xs = noise(n);
+      (@canonicalTree xs >< (+) else #empty -> 0) != seq_sum(xs)
+    },
+  );
+  bad.len == 0
+}
+
+/// Canonical-tree float sums are bit-identical across repeated evaluations of the same tree.
+test_float_tree_deterministic() -> bool {
+  fs = for i in 0..<1000 { 1.0 / f64(i + 1) };
+  a = @canonicalTree fs >< (+) else #empty -> 0.0;
+  b = @canonicalTree fs >< (+) else #empty -> 0.0;
+  c = @canonicalTree fs >< (+) else #empty -> 0.0;
+  a == b && b == c && a > 7.48 && a < 7.49
+}
+
+/// Compensated summation recovers the low-order terms lost by catastrophic cancellation.
+test_compensated_cancellation() -> bool {
+  cancel = [10000000000000000.0, 1.0, -10000000000000000.0, 1.0];
+  comp = @compensated cancel >< (+);
+  naive = cancel.foldl(0.0, (a, b) -> a + b);
+  comp == 2.0 && naive != 2.0
+}
+
+/// Exact summation is correctly rounded even across extreme magnitudes.
+test_exact_extremes() -> bool {
+  extreme = [1.0e308, 1.0e-308, -1.0e308, 1.0e-308];
+  ex = @exact extreme >< (+);
+  ex == 2.0e-308
+}
+
+/// Unordered integer reduction is exact for associative-commutative `(+)` on integers.
+test_unordered_integer() -> bool {
+  xs = noise(5000);
+  un = @unordered xs >< (+) else #empty -> 0;
+  un == seq_sum(xs) && (@unordered [1.5, 2.5] >< (+) == 4.0)
+}
+
+/// Helper that keeps array emptiness dynamic so `#empty` and non-empty branches are both reachable.
+local reduce_tagged(xs: [int]) -> int = match xs >< (+) { #empty -> 1, v -> v + 100 };
+
+/// Empty inputs produce `#empty`, observable through an exhaustive match.
+test_empty_atom() -> bool = reduce_tagged([]) == 1 && reduce_tagged([41]) == 141;
+
+/// Set and map reductions fold their elements / values.
+test_set_and_map() -> bool = set_and_map_sums() == (10, 10);
+
+/// Main returns the number of passing predicate tests.
+main() -> int = [
+  test_tree_matches_sequential(),
+  test_float_tree_deterministic(),
+  test_compensated_cancellation(),
+  test_exact_extremes(),
+  test_unordered_integer(),
+  test_empty_atom(),
+  test_set_and_map(),
+].where(b -> b).len;

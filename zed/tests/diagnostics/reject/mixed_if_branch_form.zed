@@ -1,0 +1,12 @@
+//! expect-reject: E_MIXED_IF_BRANCH_FORM
+//!
+//! `if c then e` must pair with `else e`, not with a braced `else { ... }` block.
+//!
+//! - Ports: crates/zed-syntax/tests/r9_dot_assign_syntax.rs
+//! - Ports: crates/zed-syntax/tests/block_syntax.rs
+
+/// Pairs an expression-form `then` arm with a block-form `else` arm.
+pick(c: bool) -> int = if c then 1 else {
+  x = 1;
+  x
+};

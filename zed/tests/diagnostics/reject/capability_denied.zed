@@ -1,0 +1,10 @@
+//! expect-reject: E_CAPABILITY_DENIED
+//!
+//! `@pure` declarations may not touch the PMU / heap telemetry port. Repaired twin:
+//! `repaired_effects_cycles.zed` defines a genuinely pure helper.
+//!
+//! - Ports: crates/zed-driver/tests/r8_pmu_port_surface.rs
+
+/// Claims purity but opens a hardware performance counter.
+@pure
+probe() -> int = pmu_open() else #pmuUnavailable -> 0;

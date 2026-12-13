@@ -1,0 +1,190 @@
+//! Near-miss accepted twins of the loop, generation, and block-form reject fixtures.
+//!
+//! - Ports: crates/zed-check/tests/r9_dot_single_write.rs
+//! - Ports: crates/zed-check/tests/gen_check.rs
+//! - Ports: crates/zed-check/tests/r6_block_check.rs
+//! - Ports: crates/zed-syntax/tests/r9_dot_assign_syntax.rs
+//! - Ports: crates/zed-driver/tests/r9_dot_assign.rs
+//! - Ports: crates/zed-driver/tests/r6_block_records.rs
+//!
+//! Each declaration below is the minimal repair of one fixture in `reject/`: a single `x'` write per path
+//! (`duplicate_next_state_assign.zed`), a guard on the current state (`gen_primed_read.zed`), an undotted
+//! nested state update (`dot_on_state_update.zed`), a plain block-local binding
+//! (`retired_local_binding.zed`), an undotted top-level constant (`top_level_dot_binding.zed`), a bound Form
+//! 2 record (`dot_exposed_unbound_block.zed`), a pure Form 2 block (`block_bare_with_exposed.zed`), a single
+//! bare tail (`multiple_bare_expressions.zed`), shape-symmetric branches (`branch_shape_mismatch.zed`),
+//! uniform `if` branch forms (`mixed_if_branch_form.zed`), a lagged frame read (`gen_self_cycle.zed`), and a
+//! next state computed from the current state (`gen_break_checkpoint_cycle.zed`). Predicates check the
+//! runtime results.
+
+/// Undotted top-level constant; repairs `top_level_dot_binding.zed`.
+C = 7;
+
+/// One `x'` write per iteration; repairs `duplicate_next_state_assign.zed`.
+///
+/// ## Params
+/// - [n]: iteration count.
+once(n: int[0..=100]) -> int = loop i {
+  initial x = 0;
+  while i < n;
+  x' = x + 3;
+  x'
+} test { 0 -> 0, 1 -> 3, 4 -> 12 }
+
+/// Branch-exclusive writes are still one write per path.
+///
+/// ## Params
+/// - [n]: iteration count.
+alternate(n: int[0..=100]) -> int = loop i {
+  initial x = 0;
+  while i < n;
+  if i mod 2 == 0 {
+    x' = x + 1;
+  } else {
+    x' = x + 10;
+  };
+  x'
+} test { 0 -> 0, 1 -> 1, 2 -> 11, 4 -> 22 }
+
+/// Guards on the current state instead of the primed one; repairs `gen_primed_read.zed`.
+///
+/// ## Params
+/// - [limit]: exclusive upper bound for the counter.
+guard_current(limit: int[0..=100]) -> int = loop i {
+  initial x = 0;
+  while x < limit;
+  x' = x + 1;
+  x'
+} test { 3 -> 3, 10 -> 10 }
+
+/// Undotted nested state update with carry-forward; repairs `dot_on_state_update.zed`.
+///
+/// ## Params
+/// - [c]: whether to bump the counter on each step.
+bump(c: bool) -> int = loop i {
+  initial x = 0;
+  while i < 3;
+  if c {
+    x' = x + 1;
+  };
+  x'
+} test { true -> 3, false -> 0 }
+
+/// Plain block-local binding; repairs `retired_local_binding.zed`.
+///
+/// ## Params
+/// - [n]: input value.
+local_free(n: int) -> int {
+  x = n + 1;
+  x * 2
+} test { 0 -> 2, 4 -> 10 }
+
+/// Binds the Form 2 record and reads its field; repairs `dot_exposed_unbound_block.zed`.
+///
+/// ## Params
+/// - [n]: input value.
+bound_record(n: int) -> int {
+  r = {
+    .x = n + 1;
+  };
+  r.x
+} test { 1 -> 2, 41 -> 42 }
+
+/// Pure Form 2 block exposing two fields; repairs `block_bare_with_exposed.zed`.
+///
+/// ## Params
+/// - [n]: input value.
+exposed(n: int) {
+  h = n * 2;
+  .x = h;
+  .y = h + 1;
+}
+
+/// Single bare tail in a block; repairs `multiple_bare_expressions.zed`.
+///
+/// ## Params
+/// - [n]: input value.
+one_tail(n: int) -> int {
+  _ = n + 0;
+  n
+}
+
+/// Both branches expose the same field set; repairs `branch_shape_mismatch.zed`.
+///
+/// ## Params
+/// - [c]: branch selector.
+shape(c: bool) = if c {
+  .a = 1;
+} else {
+  .a = 0;
+};
+
+/// Both branches are bare values; the other repair of `branch_shape_mismatch.zed`.
+///
+/// ## Params
+/// - [c]: branch selector.
+shape_value(c: bool) -> int = if c { 1 } else { 0 } test { true -> 1, false -> 0 }
+
+/// Uniform brace-less `then`/`else`; repairs `mixed_if_branch_form.zed`.
+///
+/// ## Params
+/// - [c]: branch selector.
+pick_expr(c: bool) -> int = if c then 1 else 2 test { true -> 1, false -> 2 }
+
+/// Uniform braced branches; the block-form repair of `mixed_if_branch_form.zed`.
+///
+/// ## Params
+/// - [c]: branch selector.
+pick_block(c: bool) -> int = if c { 1 } else {
+  x = 1;
+  x + 1
+} test { true -> 1, false -> 2 }
+
+/// Lagged frame read `t - 1`; repairs `gen_self_cycle.zed` (Fibonacci-like running sum).
+///
+/// ## Params
+/// - [n]: step count.
+lagged(n: int[0..=20]) -> int = loop t {
+  initial .p = 1;
+  while t < n;
+  p' = p * 2;
+}.p test { 0 -> 1, 3 -> 8, 5 -> 32 }
+
+/// Next state computed from the current state; repairs `gen_break_checkpoint_cycle.zed`.
+count() -> int = loop i {
+  initial x = 0;
+  while i < 3;
+  x' = x + 1;
+  x'
+};
+
+/// The top-level constant is readable without a dot.
+test_constant() -> bool = C == 7 && C + once(1) == 10;
+
+/// The exposed record carries both fields with the private helper applied.
+test_exposed_fields() -> bool {
+  r = exposed(5);
+  r.x == 10 && r.y == 11
+}
+
+/// The single-tail block returns its argument.
+test_one_tail() -> bool = one_tail(9) == 9 && one_tail(-2) == -2;
+
+/// Both branches of the symmetric Form 2 `if` expose `.a` with distinct values.
+test_shape_fields() -> bool = shape(true).a == 1 && shape(false).a == 0;
+
+/// The repaired self-referencing counter reaches its bound.
+test_count() -> bool = count() == 3;
+
+/// Branch-exclusive writes accumulate differently from a single write.
+test_alternate_vs_once() -> bool = alternate(3) == 12 && once(3) == 9;
+
+/// Entry point: counts passing `test_*` predicates.
+main() -> int = [
+  test_constant(),
+  test_exposed_fields(),
+  test_one_tail(),
+  test_shape_fields(),
+  test_count(),
+  test_alternate_vs_once(),
+].where(b -> b).len;

@@ -1,0 +1,10 @@
+//! expect-reject: E_UNHANDLED_FAILURE
+//!
+//! `a div b` may yield `#divByZero`; returning it as plain `int` leaves the atom unhandled. Repaired twin:
+//! `repaired_match_failure.zed` handles the atom explicitly.
+//!
+//! - Ports: crates/zed-check/tests/diag_safety_and_constraints.rs
+//! - Ports: crates/zed-check/tests/wildcard_failure_atoms.rs
+
+/// Divides without handling the division-by-zero failure atom.
+ratio(a: int, b: int) -> int = a div b;

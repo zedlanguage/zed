@@ -1,0 +1,125 @@
+//! Near-miss accepted twins of the unit-analysis and taint-flow reject fixtures.
+//!
+//! - Ports: crates/zed-check/tests/r6_facet_wire.rs
+//! - Ports: crates/zed-check/tests/r6_taint_order.rs
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+//! - Ports: crates/zed-driver/tests/r6_safety_facets.rs
+//!
+//! Each declaration below is the minimal repair of one fixture in `reject/`: adding two lengths in metres
+//! (`unit_mismatch.zed`), returning the declared `m` unit (`unit_mismatch_return.zed`), comparing two lengths
+//! (`unit_comparison_rejected.zed`), converting `km` into `m` (`unit_conversion_rejected.zed`), and routing
+//! untrusted data through an `@sanitizer` before calling clean parameters, returning `taint(#clean)`, or
+//! reaching `sqlQuery` (`taint_param_violation.zed`, `taint_return_violation.zed`,
+//! `taint_sink_violation.zed`).
+
+/// Sums two lengths in metres; repairs `unit_mismatch.zed`.
+///
+/// ## Params
+/// - [a]: First length in metres.
+/// - [b]: Second length in metres.
+///
+/// ## Returns
+/// Combined length in metres.
+good_sum(a: f64 with units("m"), b: f64 with units("m")) -> f64 with units("m") = a + b;
+
+/// Returns a scaled length preserving the declared `m` unit; repairs `unit_mismatch_return.zed`.
+///
+/// ## Params
+/// - [d]: Distance in metres.
+///
+/// ## Returns
+/// Doubled distance in metres.
+double_len(d: f64 with units("m")) -> f64 with units("m") = d + d;
+
+/// Compares two lengths in the same unit; repairs `unit_comparison_rejected.zed`.
+///
+/// ## Params
+/// - [a]: First length in metres.
+/// - [b]: Second length in metres.
+///
+/// ## Returns
+/// `true` iff `a < b`.
+shorter(a: f64 with units("m"), b: f64 with units("m")) -> bool = a < b;
+
+/// Converts kilometres to metres via `.to`; repairs `unit_conversion_rejected.zed`.
+///
+/// ## Params
+/// - [d]: Distance in kilometres.
+///
+/// ## Returns
+/// Magnitude in metres.
+km_to_m_raw(d: f64 with units("km")) -> f64 = d.to("m") without units("m");
+
+/// Stand-in database query sink recognised by taint analysis.
+///
+/// ## Params
+/// - [s]: Sanitized SQL text.
+///
+/// ## Returns
+/// Prefixed query string.
+sqlQuery(s: Utf8String) -> Utf8String = "ok:${s}";
+
+/// `@sanitizer` converting untrusted text into clean text.
+///
+/// ## Params
+/// - [raw]: Untrusted string.
+///
+/// ## Returns
+/// Clean string safe for sinks and clean parameters.
+@sanitizer
+escape(raw: Utf8String) -> Utf8String with taint(#clean) = "safe_${raw}";
+
+/// Clean-only consumer; twin of `taint_param_violation.zed`.
+///
+/// ## Params
+/// - [s]: Clean text.
+///
+/// ## Returns
+/// Length of [s].
+clean_len(s: Utf8String with taint(#clean)) -> int = s.len;
+
+/// Sanitizes untrusted text before calling `clean_len`; repairs `taint_param_violation.zed`.
+///
+/// ## Params
+/// - [q]: Untrusted input.
+///
+/// ## Returns
+/// Length of sanitized string.
+safe_param(q: Utf8String with taint(#untrusted)) -> int = clean_len(escape(q));
+
+/// Routes untrusted text through `@sanitizer` before returning `taint(#clean)`; repairs
+/// `taint_return_violation.zed`.
+///
+/// ## Params
+/// - [q]: Untrusted input.
+///
+/// ## Returns
+/// Clean output.
+safe_return(q: Utf8String with taint(#untrusted)) -> Utf8String with taint(#clean) = escape(q);
+
+/// Sanitizes untrusted text before reaching `sqlQuery`; repairs `taint_sink_violation.zed`.
+///
+/// ## Params
+/// - [q]: Untrusted input.
+///
+/// ## Returns
+/// Query result.
+safe_sink(q: Utf8String with taint(#untrusted)) -> Utf8String = sqlQuery(escape(q));
+
+/// Length addition, return preservation, comparison, and `km -> m` conversion all compute exact values.
+test_repaired_units() -> bool {
+  a = 12.5 with units("m");
+  b = 7.5 with units("m");
+  sum = good_sum(a, b) without units("m");
+  dbl = double_len(a) without units("m");
+  km_m = km_to_m_raw(2.5 with units("km"));
+  sum == 20.0 && dbl == 25.0 && shorter(b, a) && !shorter(a, b) && km_m == 2500.0
+}
+
+/// Sanitized untrusted inputs pass clean-parameter, clean-return, and `sqlQuery` sink boundaries.
+test_repaired_taint() -> bool = safe_param("abc") == 8
+  && safe_return("xyz") == "safe_xyz"
+  && safe_sink("row") == "ok:safe_row";
+
+/// Counts passing predicates.
+main() -> int = [test_repaired_units(), test_repaired_taint()].where(b -> b).len;

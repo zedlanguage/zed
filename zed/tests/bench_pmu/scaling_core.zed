@@ -1,0 +1,245 @@
+//! Pure-Zed `1x -> 8x` hardware-PMU scaling benchmarks for core scalar workloads.
+//!
+//! - Ports: crates/zedc/tests/r9_pmu_bench_cli.rs
+//! - Ports: crates/zed-benchkit/src/tests.rs
+//! - Ports: crates/zed-codegen/tests/scaling_tail.rs
+//!
+//! Every `bench_*(n)` function is discovered by `zedc bench --require-pmu` and measured at `n` and `8 * n`
+//! with retired user-space instructions and heap bytes. Name prefixes select the enforced regime:
+//! `bench_zero_*` (linear, `ExpectZero` bytes), `bench_o1_*` (`<= 1.5x`, `ExpectZero`), `bench_ologn_zero_*`
+//! (`<= 2.0x`, `ExpectZero`), and plain `bench_*` (linear, any bytes `< 10.5x`). The `test_*` predicates pin
+//! the exact functional results of every measured workload.
+
+/// Tail-recursive accumulation of `3 * i + 1` over `i in [i, lim)`.
+///
+/// ## Params
+/// - [i]: Current index.
+/// - [lim]: Exclusive upper bound.
+/// - [acc]: Running sum.
+///
+/// ## Returns
+/// Final accumulated sum.
+local affine_sum(i: int, lim: int, acc: int) -> int = if i >= lim then acc else affine_sum(
+  i + 1,
+  lim,
+  acc + 3 * i + 1,
+);
+
+/// Collatz stopping time of [x] using at most [fuel] steps.
+///
+/// ## Params
+/// - [x]: Positive start value.
+/// - [steps]: Steps taken so far.
+/// - [fuel]: Remaining step budget.
+///
+/// ## Returns
+/// Number of steps until reaching `1` (or the step count when fuel runs out).
+local collatz(x: int, steps: int, fuel: int) -> int = if x <= 1 || fuel <= 0 then steps else collatz(
+  if x mod 2 == 0 then x div 2 else 3 * x + 1,
+  steps + 1,
+  fuel - 1,
+);
+
+/// Sums Collatz stopping times of the periodic start values `k mod 64 + 1` for `k in [k, lim)`.
+///
+/// ## Params
+/// - [k]: Current start value.
+/// - [lim]: Exclusive upper bound.
+/// - [acc]: Running total.
+///
+/// ## Returns
+/// Total stopping time.
+local collatz_total(k: int, lim: int, acc: int) -> int = if k >= lim then acc else collatz_total(
+  k + 1,
+  lim,
+  acc + collatz(k mod 64 + 1, 0, 64),
+);
+
+/// Number of halvings needed to reduce [cur] to `1`.
+///
+/// ## Params
+/// - [cur]: Current value.
+/// - [c]: Halvings so far.
+///
+/// ## Returns
+/// `floor(log2(cur))` for `cur >= 1`.
+local halvings(cur: int, c: int) -> int = if cur <= 1 then c else halvings(cur div 2, c + 1);
+
+/// Integer square root of [target] by bisection on `[lo, hi)`.
+///
+/// ## Params
+/// - [target]: Non-negative value.
+/// - [lo]: Inclusive lower bound with `lo * lo <= target`.
+/// - [hi]: Exclusive upper bound with `hi * hi > target`.
+///
+/// ## Returns
+/// `floor(sqrt(target))`.
+local isqrt(target: int, lo: int, hi: int) -> int = if hi - lo <= 1 { lo } else {
+  mid = lo + (hi - lo) div 2;
+  if mid * mid <= target then isqrt(target, mid, hi) else isqrt(target, lo, mid)
+};
+
+/// Modular exponentiation by squaring: `base ^ e mod m` folded into [acc].
+///
+/// ## Params
+/// - [base]: Current squared base (reduced mod [m]).
+/// - [e]: Remaining exponent.
+/// - [m]: Positive modulus.
+/// - [acc]: Partial product.
+///
+/// ## Returns
+/// `acc * base ^ e mod m`.
+local pow_mod(base: int, e: int, m: int[1..], acc: int) -> int = if e <= 0 then acc mod m else pow_mod(
+  base * base mod m,
+  e div 2,
+  m,
+  if e mod 2 == 1 then acc * base mod m else acc,
+);
+
+/// Euclidean gcd of [a] and [b].
+///
+/// ## Params
+/// - [a]: First non-negative operand.
+/// - [b]: Second non-negative operand.
+///
+/// ## Returns
+/// Greatest common divisor.
+local gcd(a: int[0..], b: int[0..]) -> int = if b == 0 then a else gcd(b, a mod b);
+
+/// Sums `gcd(k, 360)` over `k in [k, lim)`.
+///
+/// ## Params
+/// - [k]: Current value.
+/// - [lim]: Exclusive bound.
+/// - [acc]: Running total.
+///
+/// ## Returns
+/// Total of gcds.
+local gcd_total(k: int[0..], lim: int, acc: int) -> int = if k >= lim then acc else gcd_total(
+  k + 1,
+  lim,
+  acc + gcd(k, 360),
+);
+
+/// Linear zero-allocation arithmetic series over `16 * n` terms.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of `3 * i + 1` for `i in [0, 16 * n)`.
+bench_zero_affine_series(n: int[0..=1048576]) -> int = affine_sum(0, n * 16, 0);
+
+/// Linear zero-allocation Collatz workload with per-element bounded fuel.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Total Collatz stopping time of periodic start values `k mod 64 + 1` for `k in [1, 2 * n)`.
+bench_zero_collatz(n: int[0..=1048576]) -> int = collatz_total(1, n * 2, 0);
+
+/// Linear zero-allocation gcd sweep (`O(n log 360)`).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of `gcd(k, 360)` over `k in [0, 4 * n)`.
+bench_zero_gcd_sweep(n: int[0..=1048576]) -> int = gcd_total(0, n * 4, 0);
+
+/// Generation loop prefix workload (constant loop-frame allocation, linear work).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of squares of `i mod 97` for `i in [0, 8 * n)`.
+bench_loop_squares(n: int[0..=1048576]) -> int = loop i {
+  initial acc = 0;
+  while i < n * 8;
+  r = i mod 97;
+  acc' = acc + r * r;
+  acc'
+};
+
+/// Constant-time affine hash of [n].
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// `(31 * n + 7) mod 1009`.
+bench_o1_affine_hash(n: int[0..=1048576]) -> int = (n * 31 + 7) mod 1009;
+
+/// Logarithmic halving count over `1024 * n`.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// `floor(log2(1024 * n))`.
+bench_ologn_zero_halvings(n: int[0..=1048576]) -> int = halvings(n * 1024, 0);
+
+/// Logarithmic bisection integer square root of `n^3`.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// `floor(sqrt(n^3))`.
+bench_ologn_zero_isqrt(n: int[0..=1048576]) -> int = isqrt(n * n * n, 0, n * n + 1);
+
+/// Logarithmic modular exponentiation with exponent `n * 4096`.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// `7 ^ (4096 * n) mod 1000003`.
+bench_ologn_zero_pow_mod(n: int[0..=1048576]) -> int = pow_mod(7, n * 4096, 1000003, 1);
+
+/// Arithmetic series closed form matches the measured recursion.
+test_affine_series_closed_form() -> bool = bench_zero_affine_series(64) == 3 * (1024 * 1023 div 2) + 1024;
+
+/// Collatz stopping times: `collatz(27) == 111` exceeds the fuel and saturates at 64.
+test_collatz_known_values() -> bool = collatz(6, 0, 64) == 8
+  && collatz(7, 0, 64) == 16
+  && collatz(27, 0, 64) == 64;
+
+/// The periodic Collatz sweep is exact (`[1, 4)` -> starts `2, 3, 4` -> `1 + 7 + 2`) and 64-periodic.
+test_collatz_total_small() -> bool = bench_zero_collatz(2) == 10
+  && collatz_total(0, 64, 0) == collatz_total(64, 128, 0);
+
+/// gcd sweep over one full period of 360.
+test_gcd_sweep_values() -> bool = gcd(0, 360) == 360 && gcd(48, 360) == 24 && gcd(7, 360) == 1;
+
+/// Generation loop result matches an independent recursion-free formula on a small size.
+test_loop_squares_small() -> bool = bench_loop_squares(1) == 140;
+
+/// O(1) hash is independent of loop structure.
+test_affine_hash_values() -> bool = bench_o1_affine_hash(64) == 982 && bench_o1_affine_hash(512) == 744;
+
+/// `log2` halvings at both measured sizes.
+test_halvings_sizes() -> bool = bench_ologn_zero_halvings(64) == 16 && bench_ologn_zero_halvings(512) == 19;
+
+/// Bisection square root at perfect cubes of squares.
+test_isqrt_values() -> bool = bench_ologn_zero_isqrt(64) == 512
+  && bench_ologn_zero_isqrt(4) == 8
+  && isqrt(99, 0, 100) == 9;
+
+/// Modular exponentiation agrees with Fermat's little theorem (`1000003` is prime).
+test_pow_mod_fermat() -> bool = pow_mod(7, 1000002, 1000003, 1) == 1 && pow_mod(2, 10, 1000003, 1) == 1024;
+
+/// Counts passing predicates.
+main() -> int = [
+  test_affine_series_closed_form(),
+  test_collatz_known_values(),
+  test_collatz_total_small(),
+  test_gcd_sweep_values(),
+  test_loop_squares_small(),
+  test_affine_hash_values(),
+  test_halvings_sizes(),
+  test_isqrt_values(),
+  test_pow_mod_fermat(),
+].where(b -> b).len;

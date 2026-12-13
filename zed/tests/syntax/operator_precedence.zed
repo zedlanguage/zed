@@ -1,0 +1,115 @@
+//! Parser operator precedence, associativity and integer-division semantics.
+//!
+//! - Ports: crates/zed-syntax/tests/syntax_unit.rs
+//! - Ports: crates/zed-syntax/tests/r6_par_bool_syntax.rs
+//! - Ports: crates/zed-driver/tests/soundness_batch1_differential.rs
+//! - Ports: crates/zed-driver/tests/oracle_suite.rs
+//!
+//! Precedence regressions change evaluated values, so each predicate pins a parse tree by the number it
+//! computes: `^` is right-associative and binds tighter than unary minus, `div`/`mod` are Euclidean
+//! (non-negative remainder), and `&&`/`||` short-circuit left to right.
+
+/// Euclidean division guarded against a zero divisor.
+ediv(a: int, b: int) -> int | #divByZero = a div b test {
+  (7, 2) -> 3,
+  (-7, 2) -> -4,
+  (7, -2) -> -3,
+  (-7, -2) -> 4,
+  (5, 0) -> #divByZero,
+}
+
+/// Positive-modulus `mod`: remainder in `0..<b`; a non-positive modulus yields `#divByZero`.
+emod(a: int, b: int) -> int | #divByZero = a mod b test {
+  (7, 2) -> 1,
+  (-7, 2) -> 1,
+  (7, -2) -> #divByZero,
+  (-7, -2) -> #divByZero,
+  (-1, 5) -> 4,
+  (3, 0) -> #divByZero,
+}
+
+/// `&&` narrows its right operand: `b > 0 && a mod b == 0` needs no `#divByZero` handler.
+divides(a: int, b: int) -> bool = b > 0 && a mod b == 0 test {
+  (12, 4) -> true,
+  (12, 5) -> false,
+  (12, 0) -> false,
+  (12, -4) -> false,
+}
+
+/// `||` narrows its right operand on the false path of the left.
+safe_ratio_small(a: int, b: int) -> bool = b <= 0 || a div b < 3 test {
+  (5, 2) -> true,
+  (9, 2) -> false,
+  (9, 0) -> true,
+}
+
+/// `^` is right-associative: `2^3^2 == 2^9`.
+test_pow_right_assoc() -> bool = 2^3^2 == 512 && (2^3)^2 == 64;
+
+/// `^` binds tighter than unary minus: `-2^2 == -(2^2)`.
+test_pow_tighter_than_neg() -> bool = -2^2 == -4 && (-2)^2 == 4;
+
+/// `*` binds tighter than `+`, and `^` tighter than `*`.
+test_mul_over_add() -> bool = 1 + 2 * 3 == 7 && 2 * 3^2 == 18 && (1 + 2) * 3 == 9;
+
+/// Subtraction is left-associative.
+test_sub_left_assoc() -> bool = 10 - 3 - 2 == 5 && 10 - (3 - 2) == 9;
+
+/// `div` and `mod` share multiplicative precedence and associate left.
+test_div_mod_precedence() -> bool {
+  a = 100 div 10 div 2;
+  b = 2 + 17 mod 5;
+  c = -7 div 2 * 10 + -7 mod 2;
+  a == 5 && b == 4 && c == -39
+}
+
+/// Euclidean identity `a == b * (a div b) + a mod b` with a non-negative remainder.
+test_euclid_identity() -> bool {
+  pairs = [(-9, 4), (9, 4), (-1, 7), (0, 3), (-12, 4)];
+  pairs.where(
+    p -> {
+      (a, b) = p;
+      r = a mod b;
+      a == b * (a div b) + r && r >= 0 && r < b
+    },
+  ).len
+    == 5
+}
+
+/// Comparison binds looser than arithmetic and tighter than `&&`.
+test_comparison_vs_arith() -> bool = 1 + 1 == 2 && 3 * 2 > 5 && 2 + 2 != 5 && 4 <= 2 * 2;
+
+/// `&&` binds tighter than `||`.
+test_and_over_or() -> bool = (true || false && false) && !(false && true || false);
+
+/// Short-circuit through runtime values: a guarded index never reaches the out-of-bounds read.
+test_short_circuit_guarded_index() -> bool {
+  xs = [4, 0, 7];
+  hits = for i in 0..<5 { i < xs.len && (xs[i] else #outOfBounds -> 0) > 3 };
+  hits == [true, false, true, false, false]
+}
+
+/// Unary `!` and unary `-` apply to their immediate operand.
+test_unary_ops() -> bool = !false && --3 == 3 && -(1 + 2) == -3 && !(1 > 2);
+
+/// Concatenation `++` is lower than arithmetic on its operands.
+test_concat_precedence() -> bool = "a" ++ "b" ++ "c" == "abc" && [1] ++ [2, 3] == [1, 2, 3];
+
+/// Integer abs on a parenthesized negative literal parses as a method call on the value.
+test_neg_method_parens() -> bool = (-5).abs == 5 && -5.abs == -5;
+
+/// Program entry: count of passing `test_*` predicates.
+main() -> int = [
+  test_pow_right_assoc(),
+  test_pow_tighter_than_neg(),
+  test_mul_over_add(),
+  test_sub_left_assoc(),
+  test_div_mod_precedence(),
+  test_euclid_identity(),
+  test_comparison_vs_arith(),
+  test_and_over_or(),
+  test_short_circuit_guarded_index(),
+  test_unary_ops(),
+  test_concat_precedence(),
+  test_neg_method_parens(),
+].where(b -> b).len;

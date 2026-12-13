@@ -1,0 +1,12 @@
+//! expect-reject: E_TAINT_SINK_VIOLATION
+//!
+//! Untrusted data reaching the built-in `sqlQuery` sink is an injection risk and is rejected.
+//!
+//! - Ports: crates/zed-check/tests/r6_facet_wire.rs
+//! - Ports: crates/zed-check/tests/r6_taint_order.rs
+
+/// Stand-in for a database query sink recognised by the taint analysis.
+sqlQuery(s: Utf8String) -> Utf8String = s;
+
+/// Feeds untrusted text into the query sink.
+run(q: Utf8String with taint(#untrusted)) -> Utf8String = sqlQuery(q);

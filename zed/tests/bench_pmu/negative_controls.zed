@@ -1,0 +1,146 @@
+//! Negative controls proving every `zedc bench --require-pmu` scaling check can fail.
+//!
+//! - expect-bench-fail: bench_zero_quadratic_pairs WorkLimitExceeded
+//! - expect-bench-fail: bench_o1_hidden_linear SublinearLimitExceeded
+//! - expect-bench-fail: bench_ologn_zero_hidden_linear SublinearLimitExceeded
+//! - expect-bench-fail: bench_zero_hidden_alloc UnexpectedAllocation
+//! - expect-bench-fail: bench_alloc_no_alloc UnexpectedZeroBytes
+//! - expect-bench-fail: bench_alloc_quadratic_table BytesLimitExceeded
+//!
+//! - Ports: crates/zed-benchkit/src/tests.rs
+//! - Ports: crates/zedc/src/bench_cmd_tests.rs
+//!
+//! Each `bench_*` workload deliberately violates the regime selected by its name prefix: a quadratic pair
+//! count under the linear `10.5x` hard cap (`WorkLimitExceeded`), linear work under the `O(1)` / `O(log n)`
+//! ceilings (`SublinearLimitExceeded`), hidden allocation under `ExpectZero` (`UnexpectedAllocation`), zero
+//! allocation under `MustAllocate` (`UnexpectedZeroBytes`), and quadratic byte growth from a 2D table
+//! (`BytesLimitExceeded`). The `expect-bench-fail` list items are machine-checked expectations; the `test_*`
+//! predicates pin functional results so `zedc test` still passes on this file.
+
+/// Counts `j in [j, n)` with `(i + j) mod 7 == 0`.
+///
+/// ## Params
+/// - [i]: Fixed left index.
+/// - [j]: Current right index.
+/// - [n]: Exclusive bound.
+/// - [acc]: Running count.
+///
+/// ## Returns
+/// Matching right indices.
+local inner_pairs(i: int, j: int, n: int, acc: int) -> int = if j >= n then acc else inner_pairs(
+  i,
+  j + 1,
+  n,
+  acc + (if (i + j) mod 7 == 0 then 1 else 0),
+);
+
+/// Counts ordered pairs `i < j < n` with `(i + j) mod 7 == 0` (`O(n^2)` work, zero allocation).
+///
+/// ## Params
+/// - [i]: Current left index.
+/// - [n]: Exclusive bound.
+/// - [acc]: Running count.
+///
+/// ## Returns
+/// Matching pair count.
+local outer_pairs(i: int, n: int, acc: int) -> int = if i >= n then acc else outer_pairs(
+  i + 1,
+  n,
+  acc + inner_pairs(i, i + 1, n, 0),
+);
+
+/// Linear tail-recursive sum of `i mod 13`.
+///
+/// ## Params
+/// - [i]: Current index.
+/// - [lim]: Exclusive bound.
+/// - [acc]: Running sum.
+///
+/// ## Returns
+/// Sum over `[i, lim)`.
+local mod_sum(i: int, lim: int, acc: int) -> int = if i >= lim then acc else mod_sum(
+  i + 1,
+  lim,
+  acc + i mod 13,
+);
+
+/// Quadratic pair count mislabeled as linear (`WorkLimitExceeded`).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Number of pairs `i < j < n` with `(i + j) mod 7 == 0`.
+bench_zero_quadratic_pairs(n: int[0..=65536]) -> int = outer_pairs(0, n, 0);
+
+/// Linear work mislabeled as `O(1)` (`SublinearLimitExceeded`, `1.5x` ceiling).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of `i mod 13` over `[0, 4 * n)`.
+bench_o1_hidden_linear(n: int[0..=65536]) -> int = mod_sum(0, n * 4, 0);
+
+/// Linear work mislabeled as `O(log n)` (`SublinearLimitExceeded`, `2.0x` ceiling).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of `i mod 13` over `[0, 4 * n)`.
+bench_ologn_zero_hidden_linear(n: int[0..=65536]) -> int = mod_sum(0, n * 4, 0);
+
+/// Hidden heap allocation under `ExpectZero` (`UnexpectedAllocation`).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Length of a freshly allocated table of `n` entries.
+bench_zero_hidden_alloc(n: int[0..=65536]) -> int = for i in 0..<n { i * 3 }.len;
+
+/// Allocation-free work under `MustAllocate` (`UnexpectedZeroBytes`).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Sum of `i mod 13` over `[0, 4 * n)`.
+bench_alloc_no_alloc(n: int[0..=65536]) -> int = mod_sum(0, n * 4, 0);
+
+/// Quadratic `n x n` table allocation under the linear byte cap (`BytesLimitExceeded`).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Total number of cells in the table.
+bench_alloc_quadratic_table(n: int[0..=65536]) -> int {
+  rows = for i in 0..<n { for j in 0..<n { i + j } };
+  rows.map(r -> r.len).foldl(0, (a, b) -> a + b)
+}
+
+/// The quadratic pair count matches brute-force values for small sizes.
+test_quadratic_pairs_values() -> bool = bench_zero_quadratic_pairs(7) == 3
+  && bench_zero_quadratic_pairs(8) == 4
+  && outer_pairs(0, 0, 0) == 0;
+
+/// Linear `mod 13` sums are identical regardless of the mislabeled regime.
+test_hidden_linear_values() -> bool = bench_o1_hidden_linear(13) == bench_ologn_zero_hidden_linear(13)
+  && mod_sum(0, 13, 0) == 78;
+
+/// Hidden allocation and allocation-free workloads compute their documented results.
+test_alloc_mislabel_values() -> bool = bench_zero_hidden_alloc(64) == 64 && bench_alloc_no_alloc(13) == 312;
+
+/// The quadratic table has exactly `n * n` cells.
+test_quadratic_table_value() -> bool = bench_alloc_quadratic_table(9) == 81
+  && bench_alloc_quadratic_table(0) == 0;
+
+/// Counts passing predicates.
+main() -> int = [
+  test_quadratic_pairs_values(),
+  test_hidden_linear_values(),
+  test_alloc_mislabel_values(),
+  test_quadratic_table_value(),
+].where(b -> b).len;

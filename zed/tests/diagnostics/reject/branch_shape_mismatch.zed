@@ -1,0 +1,12 @@
+//! expect-reject: E_BRANCH_SHAPE_MISMATCH
+//!
+//! One `if` branch exposes a record (Form 2) while the other yields a bare value (Form 1). Repaired twin:
+//! `repaired_loops_blocks.zed` exposes the same field in both branches.
+//!
+//! - Ports: crates/zed-check/tests/r6_block_check.rs
+//! - Ports: crates/zed-driver/tests/r6_block_records.rs
+
+/// Mixes a record-exposing branch with a bare-value branch.
+shape(c: bool) = if c {
+  .a = 1;
+} else { 0 };

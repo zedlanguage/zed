@@ -1,0 +1,12 @@
+//! expect-reject: E_ARITY_MISMATCH
+//!
+//! Calling a two-parameter function with a single argument is an arity mismatch.
+//!
+//! - Ports: crates/zed-check/tests/diag_safety_and_constraints.rs
+//! - Ports: crates/zed-check/tests/r9_04c_a7_calls_and_arrows.rs
+
+/// Two-argument adder.
+add(a: int, b: int) -> int = a + b;
+
+/// Calls the adder with only one argument.
+short() -> int = add(1);

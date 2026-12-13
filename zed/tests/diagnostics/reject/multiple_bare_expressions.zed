@@ -1,0 +1,12 @@
+//! expect-reject: E_MULTIPLE_BARE_EXPRESSIONS
+//!
+//! A block may contain at most one bare (non-assignment) expression.
+//!
+//! - Ports: crates/zed-check/tests/r6_block_check.rs
+//! - Ports: crates/zed-check/tests/r9_dot_unused_value.rs
+
+/// Body block with two bare unit expressions.
+two_tails() -> () {
+  ();
+  ()
+}

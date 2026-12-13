@@ -1,0 +1,15 @@
+//! expect-reject: E_GEN_PRIMED_READ
+//!
+//! A pre-step `while` guard may not read the next state `x'`, which is not yet computed. Repaired twin:
+//! `repaired_loops_blocks.zed` guards on the current state.
+//!
+//! - Ports: crates/zed-check/tests/gen_check.rs
+//! - Ports: crates/zed-check/tests/gen_check_round2.rs
+
+/// Guards the loop on the primed (next) value of its own state.
+guard_primed() -> int = loop i {
+  initial x = 0;
+  while x' < 3;
+  x' = x + 1;
+  x'
+};

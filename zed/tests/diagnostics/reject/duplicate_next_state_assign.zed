@@ -1,0 +1,16 @@
+//! expect-reject: E_DUPLICATE_NEXT_STATE_ASSIGN
+//!
+//! Writing `x'` twice on the same path is ambiguous and rejected. Repaired twin: `repaired_loops_blocks.zed`
+//! writes `x'` once per iteration.
+//!
+//! - Ports: crates/zed-check/tests/r9_dot_single_write.rs
+//! - Ports: crates/zed-check/tests/gen_check.rs
+
+/// Assigns the next state of `x` twice in one step.
+twice() -> int = loop i {
+  initial x = 0;
+  while i < 3;
+  x' = x + 1;
+  x' = x + 2;
+  x'
+};

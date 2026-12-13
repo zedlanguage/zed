@@ -1,0 +1,86 @@
+//! Lexer literal and token coverage: integer literal forms, floats, string escapes, atoms, comments.
+//!
+//! - Ports: crates/zed-syntax/tests/syntax_unit.rs
+//! - Ports: crates/zed-syntax/tests/unicode_escape_regressions.rs
+//! - Ports: crates/zed-syntax/tests/string_dedent_interp.rs
+//!
+//! Every literal spelling accepted by the lexer is checked by its evaluated value, so a lexer regression
+//! (wrong radix, dropped underscore, mis-decoded escape) changes a computed result.
+
+/// Decimal, hex, octal and binary spellings of the same value agree.
+test_int_radix_forms() -> bool = 255 == 0xFF && 0xff == 0o377 && 0o377 == 0b1111_1111 && 0 == 0x0;
+
+/// Underscore digit separators are ignored in every radix.
+test_int_underscores() -> bool = 1_000 == 1000 && 0xFF_00 == 65280 && 0b1010_0101 == 165 && 1_000_000 == 10^6;
+
+/// Octal literal `0o755` decodes to 493.
+test_octal_literal() -> bool = 0o755 == 493 && 0o7 + 1 == 0o10;
+
+/// Float literals with fraction and exponent forms evaluate to the expected magnitudes.
+test_float_literals() -> bool = 1.5 + 1.5 == 3.0 && 1e4 == 10000.0 && 2e+3 == 2000.0 && 1e-5 < 0.0001;
+
+/// ASCII string length vs UTF-8 byte length vs scalar count.
+test_string_lengths_ascii() -> bool = "hello".len == 5 && "hello".byte_len == 5 && "".len == 0;
+
+/// Unicode `\u{...}` escapes decode to scalars; byte length counts UTF-8 bytes.
+test_unicode_escape_lengths() -> bool {
+  a = "\u{41}";
+  smile = "\u{1F600}";
+  e_acute = "caf\u{E9}";
+  a == "A" && smile.count == 1 && smile.byte_len == 4 && e_acute.count == 4 && e_acute.byte_len == 5
+}
+
+/// Leading zeros inside `\u{...}` are accepted as long as the value is a valid scalar.
+test_unicode_escape_leading_zeros() -> bool = "\u{0041}" == "A" && "\u{00E9}" == "\u{E9}";
+
+/// Simple escapes each decode to exactly one byte.
+test_simple_escapes() -> bool {
+  s = "\n\t\r\\\"";
+  s.byte_len == 5 && "\0".byte_len == 1 && "a\\b".byte_len == 3
+}
+
+/// Escaped dollar is a literal `$`, not an interpolation start.
+test_escaped_dollar() -> bool = "\$x".byte_len == 2 && "\$x".byte_at(0) == 36;
+
+/// String interpolation splices evaluated expressions into the literal.
+test_interpolation() -> bool {
+  n = 41;
+  s = "v=${n + 1}!";
+  s == "v=42!"
+}
+
+/// Literal atoms compare structurally; distinct atom names are distinct values.
+test_atom_literals() -> bool {
+  r: #ok | #err = #ok;
+  match r { #ok -> true, #err -> false }
+}
+
+/// Comments (line, block, nested block) are skipped by the lexer, leaving the expression intact.
+test_comments_skipped() -> bool {
+  /* outer /* nested */ comment */
+  x = 1  /* inline */ + 2;  // trailing line comment with utf8 café
+  x == 3
+}
+
+/// Byte values of a UTF-8 string are decoded per byte.
+test_utf8_bytes() -> bool = "\u{E9}".byte_at(0) == 0xC3 && "\u{E9}".byte_at(1) == 0xA9;
+
+/// Hex digits are case-insensitive.
+hex_case(n: int) -> bool = n == 0xAbCd test { 43981 -> true, 0xabcd -> true, 0 -> false }
+
+/// Program entry: count of passing `test_*` predicates.
+main() -> int = [
+  test_int_radix_forms(),
+  test_int_underscores(),
+  test_octal_literal(),
+  test_float_literals(),
+  test_string_lengths_ascii(),
+  test_unicode_escape_lengths(),
+  test_unicode_escape_leading_zeros(),
+  test_simple_escapes(),
+  test_escaped_dollar(),
+  test_interpolation(),
+  test_atom_literals(),
+  test_comments_skipped(),
+  test_utf8_bytes(),
+].where(b -> b).len;

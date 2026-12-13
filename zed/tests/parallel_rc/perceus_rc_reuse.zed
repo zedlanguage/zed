@@ -1,0 +1,174 @@
+//! Perceus reference-counting reuse (`rc == 1`), alias-safe CoW (`rc >= 2`), and restitution (`live == 0`).
+//!
+//! - Ports: crates/zed-driver/tests/rc_restitute_parity.rs
+//! - Ports: crates/zed-driver/tests/r4_reuse_fuse_wire.rs
+//! - Ports: crates/zed-codegen/tests/rc_restitute_scaling.rs
+//!
+//! Unique (`rc == 1`) updates on `Vec`, `Map`, and `Set` reuse storage in place while dynamically shared
+//! (`rc >= 2`) values preserve every alias untouched via copy-on-write. Fallible updates (`Vec.set` with
+//! `#outOfBounds`, `Vec.pop` with `#empty`, user fallible `Map` updates with `#notFound` / `#badKey`)
+//! restitute arguments on both success and error paths, and `zedc test` asserts `live_objects() == 0` after
+//! every test case.
+
+/// Boxed nested aggregate used to exercise dying-aggregate field dismantling.
+struct Packet { tag: Utf8String, vals: [int], meta: (int, Utf8String) }
+
+/// Repeatedly updates [xs] across both in-bounds (`0..3`) and out-of-bounds (`4..7`) indices.
+///
+/// ## Params
+/// - [n]: Remaining update steps.
+/// - [xs]: Persistent integer vector.
+///
+/// ## Returns
+/// Updated vector after [n] steps.
+loop_vec(n: int, xs: [int]) -> [int] = if n <= 0 { xs } else {
+  idx = n mod 8;
+  xs2 = xs.set(idx, n * 10) else #outOfBounds -> xs;
+  loop_vec(n - 1, xs2)
+};
+
+/// Pops the tail element if present, otherwise returns the empty vector intact.
+///
+/// ## Params
+/// - [s]: Input vector.
+///
+/// ## Returns
+/// Remaining prefix or `s` when empty.
+pop_or_keep(s: [int]) -> [int] = match s.pop() { #empty -> s, (rest, _) -> rest };
+
+/// Fallible checked map update returning `#badKey` or `#notFound` without leaking [m].
+///
+/// ## Params
+/// - [m]: Persistent map.
+/// - [k]: Key to overwrite.
+/// - [v]: Replacement value.
+///
+/// ## Returns
+/// Updated map or typed failure atom.
+update_checked(m: Map(int, int), k: int, v: int) -> Map(int, int) | #notFound | #badKey = if k < 0 {
+  #badKey
+} else if k in m { m.set(k, v) } else { #notFound };
+
+/// Transitive wrapper forwarding fallible map updates for outcome-conditioned restitution.
+///
+/// ## Params
+/// - [m]: Persistent map.
+/// - [k]: Key to overwrite.
+/// - [v]: Replacement value.
+///
+/// ## Returns
+/// Updated map or typed failure atom.
+wrap_update(m: Map(int, int), k: int, v: int) -> Map(int, int) | #notFound | #badKey = update_checked(
+  m,
+  k,
+  v,
+);
+
+/// Loops mixed valid, missing, and negative-key updates over [m].
+///
+/// ## Params
+/// - [n]: Step count.
+/// - [m]: Persistent map.
+///
+/// ## Returns
+/// Final map after [n] attempted updates.
+loop_map(n: int, m: Map(int, int)) -> Map(int, int) = if n <= 0 { m } else {
+  k = n mod 5 - 1;
+  m2 = wrap_update(m, k, n * 100) else (#notFound | #badKey) -> m;
+  loop_map(n - 1, m2)
+};
+
+/// Consumes a dying `Packet` aggregate by dismantling its fields into a summary value.
+///
+/// ## Params
+/// - [p]: Packet value (unique or shared).
+///
+/// ## Returns
+/// Combined length and tag score.
+dismantle_packet(p: Packet) -> int {
+  (code, label) = p.meta;
+  sum = p.vals.foldl(0, (a, b) -> a + b);
+  sum + code + p.tag.len + label.len
+}
+
+/// Unique `rc == 1` `Vec.set` and `Vec.pop` loops update accurately while shared `rc >= 2` aliases stay
+/// intact.
+test_vec_unique_and_shared_restitute() -> bool {
+  u = loop_vec(12, [1, 2, 3, 4]);
+  u0 = u[0] else #outOfBounds -> -1;
+  u1 = u[1] else #outOfBounds -> -1;
+  u3 = u[3] else #outOfBounds -> -1;
+  orig = [100, 200, 300, 400];
+  sh = loop_vec(10, orig);
+  o0 = orig[0];
+  s1 = sh[1] else #outOfBounds -> -1;
+  e0 = pop_or_keep([]);
+  p1 = pop_or_keep([7, 8, 9]);
+  sh_p = [5, 6];
+  p2 = pop_or_keep(sh_p);
+  u0 == 80
+    && u1 == 10
+    && u3 == 30
+    && o0 == 100
+    && s1 == 10
+    && e0.len == 0
+    && p1.len == 2
+    && p2.len == 1
+    && sh_p.len == 2
+}
+
+/// Fallible `Map` updates restitute arguments on both `#notFound` and `#badKey` without corrupting aliases.
+test_map_unique_and_shared_restitute() -> bool {
+  seed = Map((0, 1), (1, 2), (2, 3));
+  u = loop_map(15, seed);
+  sh_base = Map((0, 7), (1, 8));
+  sh_next = loop_map(9, sh_base);
+  u0 = u[0] else #notFound -> -1;
+  u1 = u[1] else #notFound -> -1;
+  b0 = sh_base[0] else #notFound -> -1;
+  n1 = sh_next[1] else #notFound -> -1;
+  u0 == 100 && u1 == 200 && b0 == 7 && n1 == 200
+}
+
+/// Unique `push` + `.set` chain builds and mutates a 128-element vector in place with zero leaks.
+test_unique_push_and_inplace_set_chain() -> bool {
+  xs = loop i {
+    initial .v: [int] = [];
+    while i < 128;
+    v' = v.push(i);
+  }.v;
+  ys = loop i {
+    initial .v = xs;
+    while i < 128;
+    cur = v[i] else #outOfBounds -> 0;
+    v' = v.set(i, cur * 2 + 1) else #outOfBounds -> v;
+  }.v;
+  total = ys.foldl(0, (a, b) -> a + b);
+  ys.len == 128 && total == 128 * 128
+}
+
+/// Dying-aggregate dismantling works identically for both unique (`rc == 1`) and shared (`rc >= 2`) packets.
+test_dismantle_unique_and_shared() -> bool {
+  u_score = dismantle_packet(Packet(tag: "uniq", vals: [10, 20, 30], meta: (5, "ok")));
+  shared = Packet(tag: "shared", vals: [1, 2, 3, 4], meta: (7, "keep"));
+  s1 = dismantle_packet(shared);
+  s2 = dismantle_packet(shared);
+  u_score == 71 && s1 == 27 && s2 == 27 && shared.vals.len == 4
+}
+
+/// Persistent `Set` growth and deletion preserve older snapshots cleanly.
+test_set_unique_and_shared_cow() -> bool {
+  s0 = Set(1, 2, 3);
+  s1 = s0.insert(4).insert(5);
+  s2 = s1.remove(2);
+  s0.len == 3 && !(4 in s0) && s1.len == 5 && 2 in s1 && s2.len == 4 && !(2 in s2)
+}
+
+/// Counts passing predicates.
+main() -> int = [
+  test_vec_unique_and_shared_restitute(),
+  test_map_unique_and_shared_restitute(),
+  test_unique_push_and_inplace_set_chain(),
+  test_dismantle_unique_and_shared(),
+  test_set_unique_and_shared_cow(),
+].where(b -> b).len;

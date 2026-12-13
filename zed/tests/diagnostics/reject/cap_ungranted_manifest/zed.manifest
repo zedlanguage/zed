@@ -1,0 +1,3 @@
+// Diagnostics fixture package: deliberately grants no capabilities (`PortCaps = []`).
+
+version = "0.1.0";

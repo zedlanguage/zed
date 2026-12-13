@@ -1,0 +1,148 @@
+//! Loop block forms and loop result values.
+//!
+//! - Ports: crates/zed-driver/tests/r4_gen_ddg_wire.rs
+//! - Ports: crates/zed-check/tests/gen_check.rs
+//! - Ports: crates/zed-codegen/tests/loop_gen_parity.rs
+//!
+//! Covers Form 3 loops (private state plus one bare tail, final `acc'` versus penultimate `acc`), Form 1
+//! bare-tail loops, Form 2 loops exposing `.x` record fields via `initial .x` and `.x'`, counter-free
+//! `loop { ... }` bodies, nested loops, and loop values consumed as expressions.
+
+/// Form 3 loop summing `0 + 1 + ... + (n - 1)`; the bare tail `acc'` is the final committed state.
+sum_below(n: int[0..=1000]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  acc' = acc + i;
+  acc'
+} test { 0 -> 0, 1 -> 0, 4 -> 6, 10 -> 45, 100 -> 4950 }
+
+/// Form 3 loop whose tail reads the pre-update `acc`, so it returns the penultimate value.
+sum_below_penultimate(n: int[0..=1000]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  acc' = acc + i;
+  acc
+} test { 0 -> 0, 1 -> 0, 2 -> 0, 4 -> 3, 10 -> 36 }
+
+/// Form 1 loop: no state and one bare tail over the step index; zero steps yield `#outOfBounds`.
+last_triple(n: int[0..=1000]) -> int | #outOfBounds = loop i {
+  while i < n;
+  i * 3
+} test { 0 -> #outOfBounds, 1 -> 0, 5 -> 12, 100 -> 297 }
+
+/// Form 3 masked tail: a step-local `sq` feeds the update and the tail scales the final state.
+scaled_square_sum(n: int[0..=1000]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  sq = i * i;
+  acc' = acc + sq;
+  acc' * 10
+} test { 0 -> 0, 1 -> 0, 3 -> 50, 4 -> 140 }
+
+/// Form 2 loop exposing `.total` while `cur` stays private; returns the exposed record.
+doubling_total(n: int[0..=40]) = loop i {
+  initial .total = 0;
+  initial cur = 1;
+  while i < n;
+  total' = total + cur;
+  cur' = cur * 2;
+};
+
+/// Form 2 loop exposing two generation variables `.lo` and `.hi` at once.
+fib_pair(n: int[0..=60]) = loop i {
+  initial .lo = 0;
+  initial .hi = 1;
+  while i < n;
+  lo' = hi;
+  hi' = lo + hi;
+};
+
+/// Inline `.out` projection of a Form 2 loop building `[0, 1, ..., n - 1]`.
+iota(n: int[0..=1000]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(i);
+}.out test { 0 -> [], 1 -> [0], 4 -> [0, 1, 2, 3] }
+
+/// Inline `.acc'` projection: the private `acc` is exposed only through its top-level `.acc'` write.
+triangular(n: int[0..=1000]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  .acc' = acc + i + 1;
+}.acc' test { 0 -> 0, 1 -> 1, 3 -> 6, 10 -> 55 }
+
+/// Counter-free `loop { ... }` binary search for the least `r` with `r * r >= x`.
+ceil_sqrt(x: int[0..=1000000]) -> int = loop {
+  initial lo = 0;
+  initial .hi = x + 1;
+  while hi - lo > 1;
+  mid = (lo + hi) div 2;
+  if mid * mid >= x {
+    hi' = mid;
+  } else {
+    lo' = mid;
+  };
+}.hi test { 0 -> 1, 1 -> 1, 2 -> 2, 16 -> 4, 17 -> 5, 1000000 -> 1000 }
+
+/// Nested Form 2 loops: the inner loop value feeds the outer generation update.
+grid_sum(rows: int[0..=100], cols: int[0..=100]) -> int {
+  outer = loop r {
+    initial .total = 0;
+    while r < rows;
+    inner = loop c {
+      initial .row_sum = 0;
+      while c < cols;
+      row_sum' = row_sum + r + c;
+    };
+    total' = total + inner.row_sum;
+  };
+  outer.total
+} test { (0, 0) -> 0, (3, 4) -> 30, (1, 5) -> 10, (5, 1) -> 10 }
+
+/// Exposed `.total` from `doubling_total` is `2^n - 1` and the private `cur` is not a field.
+test_form2_exposed_field() -> bool {
+  r = doubling_total(10);
+  r.total == 1023 && doubling_total(0).total == 0 && r == { total: 1023 }
+}
+
+/// Two exposed generation variables advance simultaneously (Fibonacci pair).
+test_form2_two_fields() -> bool {
+  p = fib_pair(10);
+  z = fib_pair(0);
+  p.lo == 55 && p.hi == 89 && z.lo == 0 && z.hi == 1
+}
+
+/// A loop value is an ordinary expression usable in arithmetic and record fields.
+test_loop_as_expression() -> bool {
+  rec = { a: sum_below(5), b: triangular(4) };
+  k = rec.b;
+  nested = if k >= 0 && k <= 1000 then sum_below(k) else 0;
+  rec.a + rec.b == 20 && nested == 45
+}
+
+/// The final value (`acc'`) and the penultimate value (`acc`) differ by the last increment.
+test_final_vs_penultimate() -> bool {
+  diffs = for n in 1..<20 { sum_below(n) - sum_below_penultimate(n) };
+  diffs == for n in 1..<20 { n - 1 }
+}
+
+/// Counter-free Form 2 loop with an `until` exit reading the primed state (Collatz steps of 27).
+test_counter_free_until() -> bool {
+  steps = loop {
+    initial x = 27;
+    initial .count = 0;
+    x' = if x mod 2 == 0 then x div 2 else 3 * x + 1;
+    count' = count + 1;
+    until x' == 1;
+  }.count;
+  steps == 111
+}
+
+/// Main returns the number of passing predicate tests.
+main() -> int = [
+  test_form2_exposed_field(),
+  test_form2_two_fields(),
+  test_loop_as_expression(),
+  test_final_vs_penultimate(),
+  test_counter_free_until(),
+].where(b -> b).len;

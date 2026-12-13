@@ -1,0 +1,211 @@
+//! Congruence and modular-arithmetic behaviour of exact integers.
+//!
+//! - Ports: crates/zed-num/tests/int_rat.rs
+//! - Ports: crates/zed-num/tests/arith_tests.rs
+//! - Ports: crates/zed-domains/tests/int_domain_pow.rs
+//! - Ports: crates/zed-check/tests/b06_pow_congruence.rs
+//!
+//! Covers Euclidean `div`/`mod` on all sign combinations (including arbitrary-precision operands), the
+//! `a == q * b + r` identity with `0 <= r < |b|`, `#divByZero` failure atoms, stride and parity facts
+//! preserved by multiplication and powers, `gcd`/`lcm`/extended Euclid, the Chinese remainder theorem, and
+//! square-and-multiply modular exponentiation.
+
+/// Euclidean quotient of [a] by [b], mapping a zero divisor to the `#divByZero` atom.
+///
+/// ## Params
+/// - [a]: dividend.
+/// - [b]: divisor.
+/// ## Fails
+/// - `#divByZero` when `b == 0`.
+euclid_div(a: int, b: int) -> int | #divByZero = a div b test {
+  (7, 3) -> 2,
+  (-7, 3) -> -3,
+  (7, -3) -> -2,
+  (-7, -3) -> 3,
+  (6, -3) -> -2,
+  (1, 0) -> #divByZero,
+}
+
+/// Euclidean remainder of [a] by [b] (always in `0..<b`), or `#divByZero` for a non-positive modulus.
+///
+/// ## Params
+/// - [a]: dividend.
+/// - [b]: divisor.
+/// ## Fails
+/// - `#divByZero` when `b <= 0` (`mod` requires a strictly positive modulus).
+euclid_mod(a: int, b: int) -> int | #divByZero = a mod b test {
+  (7, 3) -> 1,
+  (-7, 3) -> 2,
+  (7, -3) -> #divByZero,
+  (-7, -3) -> #divByZero,
+  (-6, 3) -> 0,
+  (5, 0) -> #divByZero,
+}
+
+/// Checks the Euclidean identity `a == q * b + r` with `0 <= r < |b|` for a non-zero divisor.
+///
+/// ## Params
+/// - [a]: dividend.
+/// - [b]: divisor (non-zero for a meaningful check).
+euclid_identity_holds(a: int, b: int) -> bool {
+  q = a div b else #divByZero -> 0;
+  m = if b < 0 then -b else b;
+  r = a mod m else #divByZero -> -1;
+  b != 0 && q * b + r == a && r >= 0 && r < m
+}
+
+/// Modular exponentiation `base^exp mod m` by iterative square-and-multiply over the exponent bits.
+///
+/// ## Params
+/// - [base]: base value (any sign).
+/// - [exp]: non-negative exponent.
+/// - [m]: positive modulus.
+pow_mod(base: int, exp: int[0..], m: int[1..]) -> int = loop i {
+  initial acc = 1 mod m;
+  initial b = base mod m;
+  initial e = exp;
+  while e > 0;
+  acc' = if e mod 2 == 1 then acc * b mod m else acc;
+  b' = b * b mod m;
+  e' = e div 2;
+  acc'
+} test { (2, 10, 1000) -> 24, (3, 0, 7) -> 1, (-2, 3, 5) -> 2, (7, 128, 13) -> 3, (5, 3, 1) -> 0 }
+
+/// Extended Euclid on non-negative inputs returning `(g, x, y)` with `a * x + b * y == g == gcd(a, b)`.
+///
+/// ## Params
+/// - [a]: first non-negative operand.
+/// - [b]: second non-negative operand.
+egcd(a: int[0..], b: int[0..]) -> (int, int, int) {
+  st = loop i {
+    initial .r0 = a;
+    initial .r1 = b;
+    initial .s0 = 1;
+    initial .s1 = 0;
+    initial .t0 = 0;
+    initial .t1 = 1;
+    while r1 != 0;
+    q = r0 div r1 else #divByZero -> 0;
+    r0' = r1;
+    r1' = r0 - q * r1;
+    s0' = s1;
+    s1' = s0 - q * s1;
+    t0' = t1;
+    t1' = t0 - q * t1;
+  };
+  (st.r0, st.s0, st.t0)
+}
+
+/// Solves `x == r1 (mod m1)` and `x == r2 (mod m2)` for coprime moduli, or `#notCoprime`.
+///
+/// ## Params
+/// - [r1]: first residue.
+/// - [m1]: first positive modulus.
+/// - [r2]: second residue.
+/// - [m2]: second positive modulus.
+/// ## Fails
+/// - `#notCoprime` when `gcd(m1, m2) != 1`.
+crt2(r1: int, m1: int[1..], r2: int, m2: int[1..]) -> int | #notCoprime {
+  g, x, _ = egcd(m1, m2);
+  if g != 1 { #notCoprime } else {
+    m = m1 * m2;
+    t = (r2 - r1) * x mod m2;
+    r1 + m1 * t mod m
+  }
+} test { (2, 3, 3, 5) -> 8, (1, 4, 0, 9) -> 9, (0, 7, 6, 11) -> 28, (1, 4, 3, 6) -> #notCoprime }
+
+/// Division identity holds across all four sign combinations of small operands.
+test_euclid_identity_small_signs() -> bool = euclid_identity_holds(7, 3)
+  && euclid_identity_holds(-7, 3)
+  && euclid_identity_holds(7, -3)
+  && euclid_identity_holds(-7, -3)
+  && euclid_identity_holds(0, 5)
+  && !euclid_identity_holds(4, 0);
+
+/// Division identity holds for arbitrary-precision operands well beyond 64 bits.
+test_euclid_identity_bigints() -> bool {
+  a = 2^80 + 7;
+  b = 2^70 + 3;
+  euclid_identity_holds(a, b)
+    && euclid_identity_holds(-a, b)
+    && euclid_identity_holds(a, -b)
+    && euclid_identity_holds(-a, -b)
+    && a div b == 1023
+}
+
+/// The most negative 64-bit value divided by `-1` promotes instead of overflowing.
+test_min_i64_div_neg_one_promotes() -> bool {
+  lo = -9223372036854775807 - 1;
+  q = lo div -1;
+  r = lo mod 1;
+  bad = lo mod -1 else #divByZero -> 7;
+  q == 9223372036854775808 && r == 0 && bad == 7 && euclid_identity_holds(lo, -1)
+}
+
+/// Zero divisors surface `#divByZero` from both `div` and `mod` and are handled by explicit arms.
+test_div_by_zero_atoms() -> bool {
+  d = match euclid_div(9, 0) { #divByZero -> 1, v -> v + 100 };
+  m = match euclid_mod(9, 0) { #divByZero -> 1, v -> v + 100 };
+  ok = euclid_div(9, 2) else #divByZero -> 0;
+  d + m == 2 && ok == 4
+}
+
+/// `(4k + 1)^e` stays congruent to `1 mod 4` and odd squares are `1 mod 8` (stride preservation).
+test_pow_preserves_congruence() -> bool {
+  hits = for k in 0..<20, e in 0..<6 where (4 * k + 1)^e mod 4 == 1 { 1 };
+  odd_sq = for n in 0..<50 where (2 * n + 1)^2 mod 8 == 1 { 1 };
+  hits.len == 120 && odd_sq.len == 50
+}
+
+/// Parity is a ring homomorphism: products of evens are even and sums of two odds are even.
+test_parity_facts() -> bool {
+  evens = for a in 0..<10, b in 0..<10 where is_even(2 * a * (2 * b + 1)) { 1 };
+  odd_sums = for a in 0..<10, b in 0..<10 where is_even(2 * a + 1 + (2 * b + 1)) { 1 };
+  evens.len == 100 && odd_sums.len == 100 && is_odd(-3) && !is_odd(-4)
+}
+
+/// Multiples of a stride share residues: `6k + 4` is always `0 mod 2` and `1 mod 3`.
+test_stride_residues() -> bool {
+  vals = for k in -10..<10 { 6 * k + 4 };
+  ok = vals.where(v -> v mod 2 == 0 && v mod 3 == 1);
+  ok.len == 20
+}
+
+/// `gcd`/`lcm` handle signs, zero, and the `gcd * lcm == |a * b|` law.
+test_gcd_lcm_laws() -> bool = gcd(48, 18) == 6
+  && gcd(-48, 18) == 6
+  && gcd(0, 7) == 7
+  && gcd(0, 0) == 0
+  && lcm(4, 6) == 12
+  && lcm(-4, 6) == 12
+  && lcm(0, 9) == 0
+  && gcd(84, 36) * lcm(84, 36) == 84 * 36;
+
+/// Extended Euclid returns Bezout coefficients satisfying `a * x + b * y == gcd(a, b)`.
+test_egcd_bezout() -> bool {
+  g1, x1, y1 = egcd(240, 46);
+  g2, x2, y2 = egcd(2^64 + 1, 2^32);
+  g3, _, _ = egcd(0, 9);
+  g1 == 2 && 240 * x1 + 46 * y1 == 2 && g2 == 1 && (2^64 + 1) * x2 + 2^32 * y2 == 1 && g3 == 9
+}
+
+/// Fermat's little theorem `a^(p-1) == 1 (mod p)` for a prime modulus and many bases.
+test_fermat_little() -> bool {
+  p = 1000003;
+  fails = for a in 1..<40 where pow_mod(a, p - 1, p) != 1 { a };
+  fails.len == 0 && pow_mod(2, 2^40, 1000003) == pow_mod(2, 2^40 mod (p - 1), p)
+}
+
+/// Program entry: number of passing `test_*` predicates.
+main() -> int = [
+  test_euclid_identity_small_signs(),
+  test_euclid_identity_bigints(),
+  test_min_i64_div_neg_one_promotes(),
+  test_div_by_zero_atoms(),
+  test_pow_preserves_congruence(),
+  test_parity_facts(),
+  test_stride_residues(),
+  test_gcd_lcm_laws(),
+  test_egcd_bezout(),
+  test_fermat_little(),
+].where(b -> b).len;

@@ -1,0 +1,152 @@
+//! Symbolic calculus: `derivative`, `diff`, `simplify`, `expand` and `integral` evaluated against exact and
+//! analytic values, plus symbolic-versus-AD parity.
+//!
+//! - Ports: crates/zed-driver/tests/r9_symbolic_unit_calculus.rs
+//! - Ports: crates/zed-driver/tests/r8_selfhost_port_opt_symbolic.rs
+//! - Ports: crates/zed-opt/tests/symbolic_algebra.rs
+//! - Ports: crates/zed-opt/tests/symbolic_integral_cov.rs
+//!
+//! Exact `rat`/`int` carriers make every symbolic result comparable with `==`; float elementary
+//! antiderivatives are checked through definite integrals with explicit tolerances. A symbolic derivative
+//! must agree with the forward-mode, reverse-mode and second-order AD results at the same point.
+
+/// Absolute closeness with an explicit tolerance.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts the `true` entries; AD units are staged through the kernel oracle, which has no `.where`.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Product form `(x + 2y)(x - y)` whose expansion is `x^2 + xy - 2y^2`.
+poly(x: rat, y: rat) -> rat = (x + 2r * y) * (x - y);
+
+/// Float polynomial `(x + 1)(x - 1) + 0` used with the `#reals` law set.
+poly_f(x: f64) -> f64 = (x + 1.0) * (x - 1.0) + 0.0;
+
+/// Transcendental product `sin(x) e^x`.
+trig_exp(x: f64) -> f64 = sin(x) * exp(x);
+
+/// Exact rational cubic in two variables.
+cubic2(x: rat, y: rat) -> rat = x * x * x - 2r * x * y + y * y;
+
+/// Symbolic first derivative of `(x + 1)^2` is `2x + 2`.
+d_square(x: rat) -> rat = derivative((t: rat) -> (t + 1r) * (t + 1r), x) test {
+  0r -> 2r,
+  3r -> 8r,
+  -1r -> 0r,
+  0.5r -> 3r,
+}
+
+/// Applied antiderivative of `3x^2 + 2x` at `x` with constant `c` (`x^3 + x^2 + c`) stays exact over `int`.
+int_poly(x: int, c: int) -> int = integral((t: int) -> 3 * t^2 + 2 * t, x, c) test {
+  (2, 1) -> 13,
+  (1, 0) -> 2,
+  (3, 0) -> 36,
+  (0, 0) -> 0,
+  (-1, 5) -> 5,
+}
+
+/// `expand` and `simplify` evaluate to the same exact value as the original product form.
+test_expand_and_simplify_preserve_value() -> bool {
+  x = 0.75r;
+  y = -1.25r;
+  expand(poly, x, y) == poly(x, y)
+    && simplify(poly, x, y) == poly(x, y)
+    && poly(x, y) == x * x + x * y - 2r * y * y
+}
+
+/// Float `simplify`/`expand` under explicit `#reals` laws keep the value `x^2 - 1`.
+test_float_simplify_expand_with_reals_laws() -> bool = close(
+  simplify(poly_f, 3.0, laws: #reals),
+  8.0,
+  1.0e-12,
+)
+  && close(expand(poly_f, 3.0, laws: #reals), 8.0, 1.0e-12);
+
+/// Chained bindings: `expand`, first and second `derivative`, and indefinite `integral` with constant.
+test_rat_derivative_integral_chain() -> bool {
+  p = (x: rat) -> (x + 1r) * (x + 1r);
+  e = expand(p);
+  d = derivative(p);
+  d2 = derivative(d);
+  i = integral(p);
+  e(3r) == 16r && d(3r) == 8r && d2(3r) == 2r && i(3r, 5r) == 26r && integral(p, 3r, 1r) == 22r
+}
+
+/// The integral of the derivative recovers the original function up to the supplied constant.
+test_integral_of_derivative_round_trip() -> bool {
+  p = (x: rat) -> x * x * x - 4r * x;
+  back = integral(derivative(p));
+  back(2r, 0r) == p(2r) && back(-1.5r, 0r) == p(-1.5r) && back(0.5r, 7r) == p(0.5r) + 7r
+}
+
+/// Integer antiderivative `x^3 + x^2 + c` evaluates exactly.
+test_int_antiderivative() -> bool {
+  anti = integral((x: int) -> 3 * x^2 + 2 * x);
+  anti(4, 7) == 87 && anti(0, 0) == 0 && anti(-2, 1) == -3
+}
+
+/// Float elementary antiderivatives `F(x, c)` give the known definite integrals `F(b, 0) - F(a, 0)`.
+test_float_elementary_integrals() -> bool {
+  f_exp = integral((x: f64) -> exp(2.0 * x));
+  f_trig = integral((x: f64) -> cos(x) - sin(2.0 * x));
+  f_inv = integral((x: f64) -> 1.0 / (x + 1.0));
+  f_log = integral((x: f64) -> log(x + 1.0));
+  e_val = f_exp(2.0, 0.0) - f_exp(0.0, 0.0);
+  t_val = f_trig(1.0, 0.0) - f_trig(0.0, 0.0);
+  inv_val = f_inv(1.0, 0.0) - f_inv(0.0, 0.0);
+  log_val = f_log(1.0, 0.0) - f_log(0.0, 0.0);
+  close(e_val, (exp(4.0) - 1.0) / 2.0, 1.0e-9)
+    && close(t_val, sin(1.0) + (cos(2.0) - 1.0) / 2.0, 1.0e-9)
+    && close(inv_val, log(2.0), 1.0e-9)
+    && close(log_val, 2.0 * log(2.0) - 1.0, 1.0e-9)
+}
+
+/// Symbolic `diff` of a transcendental product equals the analytic derivative and the AD gradient.
+test_symbolic_diff_matches_ad_float() -> bool {
+  d_sym = diff(trig_exp, axis: 0, 0.5);
+  close(d_sym, (cos(0.5) + sin(0.5)) * exp(0.5), 1.0e-12) && close(d_sym, grad(trig_exp, 0.5), 1.0e-12)
+}
+
+/// Exact four-oracle parity: symbolic partials equal `jvp`, `vjp` and `grad` on `rat` bit for bit.
+test_symbolic_ad_exact_parity() -> bool {
+  x = 0.5r;
+  y = -1.25r;
+  sx = diff(cubic2, axis: 0, x, y);
+  sy = derivative(cubic2, axis: 1, x, y);
+  gx, gy = grad(cubic2, x, y);
+  _, jx = jvp(cubic2, x, y, 1r, 0r);
+  _, cot = vjp(cubic2, x, y, 1r);
+  _, vy = cot;
+  sx == gx && sy == gy && sx == jx && sy == vy && sx == 3r * x * x - 2r * y && sy == 2r * y - 2r * x
+}
+
+/// Repeated symbolic differentiation reaches the constant third derivative and then zero.
+test_repeated_derivative_reaches_zero() -> bool {
+  c = (x: rat) -> x * x * x + 5r * x;
+  d3 = derivative(derivative(derivative(c)));
+  d4 = derivative(d3);
+  d3(2r) == 6r && d3(-7r) == 6r && d4(2r) == 0r
+}
+
+/// Runs every predicate and returns the number that hold.
+main() -> int = count_true(
+  [
+    test_expand_and_simplify_preserve_value(),
+    test_float_simplify_expand_with_reals_laws(),
+    test_rat_derivative_integral_chain(),
+    test_integral_of_derivative_round_trip(),
+    test_int_antiderivative(),
+    test_float_elementary_integrals(),
+    test_symbolic_diff_matches_ad_float(),
+    test_symbolic_ad_exact_parity(),
+    test_repeated_derivative_reaches_zero(),
+  ],
+);

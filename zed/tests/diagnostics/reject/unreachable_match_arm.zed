@@ -1,0 +1,9 @@
+//! expect-reject: E_UNREACHABLE_MATCH_ARM
+//!
+//! An arm fully covered by earlier arms can never run and is rejected.
+//!
+//! - Ports: crates/zed-check/tests/match_exhaust.rs
+//! - Ports: crates/zed-check/tests/match_exhaust_edges.rs
+
+/// The final `1` arm is subsumed by the `(0..=2)` range arm before it.
+classify(t: int[0..=2]) -> int = match t { 0 -> 1, (0..=2) -> 2, 1 -> 3 };

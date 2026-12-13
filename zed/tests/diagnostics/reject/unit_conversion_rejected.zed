@@ -1,0 +1,10 @@
+//! expect-reject: E_UNIT_CONVERSION_REJECTED
+//!
+//! `.to(u)` only converts between commensurable units; metres cannot become seconds. Repaired twin:
+//! `repaired_units_taint.zed` converts `km` to `m`.
+//!
+//! - Ports: crates/zed-check/tests/r6_facet_wire.rs
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+
+/// Attempts an impossible `.to("s")` conversion of a length.
+to_seconds(a: f64 with units("m")) -> f64 with units("s") = a.to("s");

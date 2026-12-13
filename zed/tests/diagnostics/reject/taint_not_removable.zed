@@ -1,0 +1,9 @@
+//! expect-reject: E_FACET_INVALID_WITHOUT
+//!
+//! Taint facets cannot be stripped directly with `without taint`; values must pass through an `@sanitizer`.
+//!
+//! - Ports: crates/zed-check/tests/r6_taint_order.rs
+//! - Ports: crates/zed-driver/tests/r6_safety_facets.rs
+
+/// Attempts to bypass taint tracking by stripping the facet directly.
+bypass(s: Utf8String with taint(#untrusted)) -> Utf8String = s without taint;

@@ -1,0 +1,167 @@
+//! DotAssign block forms: Form 1 bare tail, Form 2 exposed records, Form 3 masked tails.
+//!
+//! - Ports: crates/zed-syntax/tests/r9_dot_assign_syntax.rs
+//! - Ports: crates/zed-syntax/tests/r9_dot_assign_peg.rs
+//! - Ports: crates/zed-syntax/tests/block_syntax.rs
+//!
+//! Exposure is observable through the record a Form 2 block produces: every `.x` target becomes a field and
+//! every bare binding stays private, so mis-parsed dot metadata changes the field values.
+
+/// Pair source used by destructuring tests.
+pair(n: int) -> (int, int) = (n + 1, n + 2);
+
+/// Form 2 record block: `h` stays private while `.a` and `.b` are exposed.
+mk_pair(n: int) {
+  h = n * 2;
+  .a = h;
+  .b: int = h + 1;
+}
+
+/// Mixed local and exposed comma, tuple and record destructuring inside one Form 2 block.
+combine(n: int) {
+  .p, q = pair(n);
+  (.r, s) = pair(q);
+  .(u, v) = pair(s);
+  { a: .rx, b: ry } = mk_pair(n);
+  .{ a, b } = mk_pair(u);
+  .total = p + r + u + v + rx + ry + a + b;
+}
+
+/// Record destructuring that exposes one field under its own name and keeps another private.
+split_record(n: int) {
+  { .a, b: hidden } = mk_pair(n);
+  .doubled_b = hidden * 2;
+}
+
+/// Nested Form 2 `if`: all reachable arms lift identical field sets `{ a, b }`.
+pick_fields(c1: bool, c2: bool) = if c1 {
+  base = 2;
+  if c2 {
+    .a = base + 1;
+    .b = base * 3;
+  } else {
+    .a = base * 4;
+    .b = 5;
+  }
+} else {
+  .a = 7;
+  .b = 8;
+};
+
+/// Form 2 `match` arms each expose the same `{ lo, hi }` fields.
+bounds(k: int[0..=2]) = match k {
+  0 -> {
+    .lo = 0;
+    .hi = 9;
+  },
+  1 -> {
+    w = 10;
+    .lo = w;
+    .hi = w * 2;
+  },
+  2 -> {
+    .lo = -1;
+    .hi = 1;
+  },
+};
+
+/// Form 3 masked tail: locals and a bare tail expression yield the tail value.
+masked(n: int) -> int {
+  x = n * 3;
+  y: int = x + 1;
+  x + y
+} test { 0 -> 1, 2 -> 13, -1 -> -5 }
+
+/// Form 1 bare tail block body.
+bare_tail(n: int) -> int {
+  n * n - 1
+} test { 3 -> 8, 0 -> -1 }
+
+/// Form 2 private binding and exposed fields read through the produced record.
+test_form2_record() -> bool {
+  r = mk_pair(5);
+  r.a == 10 && r.b == 11
+}
+
+/// Destructuring forms expose exactly the dotted targets with the expected values.
+test_destructuring_mix() -> bool {
+  w = combine(3);
+  w.p == 4 && w.r == 6 && w.u == 8 && w.v == 9 && w.rx == 6 && w.a == 16 && w.b == 17 && w.total == 73
+}
+
+/// Record destructuring `{ .a, b: hidden }` exposes `a` only.
+test_record_destructure_exposure() -> bool {
+  s = split_record(4);
+  s.a == 8 && s.doubled_b == 18
+}
+
+/// Single-binding Form 2 shorthand produces a one-field record.
+test_single_binding_shorthand() -> bool {
+  s = {
+    .v = 41 + 1;
+  };
+  { v } = s;
+  v == 42 && s.v == 42
+}
+
+/// Inline Form 2 block as a call argument and field access on it.
+test_inline_form2_value() -> bool {
+  lo = 3;
+  pt = {
+    t = lo * 2;
+    .x = t;
+    .y = t + 1;
+  };
+  pt.x + pt.y == 13
+}
+
+/// Nested Form 2 `if` arms lift identical fields on every path.
+test_if_arms_lift_fields() -> bool {
+  r1 = pick_fields(true, true);
+  r2 = pick_fields(true, false);
+  r3 = pick_fields(false, true);
+  r1.a == 3 && r1.b == 6 && r2.a == 8 && r2.b == 5 && r3.a == 7 && r3.b == 8
+}
+
+/// Form 2 `match` arms lift identical fields per arm.
+test_match_arms_lift_fields() -> bool {
+  b0 = bounds(0);
+  b1 = bounds(1);
+  b2 = bounds(2);
+  b0.hi - b0.lo == 9 && b1.lo == 10 && b1.hi == 20 && b2.lo + b2.hi == 0
+}
+
+/// Form 2 loop exposes `.total` while `cur` stays private.
+test_form2_loop_exposure() -> bool {
+  r = loop i {
+    initial .total = 0;
+    initial cur = 1;
+    while i < 4;
+    total' = total + cur;
+    cur' = cur * 2;
+  };
+  r.total == 15
+}
+
+/// Exposed loop output extracted inline with `.out`.
+test_loop_exposed_extract() -> bool {
+  arr = loop i {
+    initial .out: [int] = [];
+    while i < 4;
+    out' = out.push(i * i);
+  }.out;
+  arr == [0, 1, 4, 9]
+}
+
+/// Program entry: count of passing `test_*` predicates.
+main() -> int = [
+  test_form2_record(),
+  test_destructuring_mix(),
+  test_record_destructure_exposure(),
+  test_single_binding_shorthand(),
+  test_inline_form2_value(),
+  test_if_arms_lift_fields(),
+  test_match_arms_lift_fields(),
+  test_form2_loop_exposure(),
+  test_loop_exposed_extract(),
+].where(b -> b).len;

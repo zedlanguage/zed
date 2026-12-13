@@ -1,0 +1,15 @@
+//! expect-reject: E_DOT_EXPOSED_UNBOUND_BLOCK
+//!
+//! A Form 2 record block (`{ .x = 1; }`) must be bound or consumed; a discarded one is rejected. Repaired
+//! twin: `repaired_loops_blocks.zed` binds the record and reads its field.
+//!
+//! - Ports: crates/zed-check/tests/r6_block_check.rs
+//! - Ports: crates/zed-driver/tests/r9_dot_assign.rs
+
+/// Builds an exposed-field record block and throws it away.
+unbound() -> int {
+  ({
+    .x = 1;
+  });
+  0
+}

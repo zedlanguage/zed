@@ -1,0 +1,9 @@
+//! expect-reject: E_ORDER_JOIN_CONFLICT
+//!
+//! Zipping an ascending-ordered slice with a descending-ordered slice has conflicting order facets.
+//!
+//! - Ports: crates/zed-driver/tests/r6_safety_facets.rs
+//! - Ports: crates/zed-driver/tests/facets/order_join_conflict.zed
+
+/// Zips incompatible `#asc` and `#desc` ordered slices.
+bad_zip(a: [int] with order(#asc), b: [int] with order(#desc)) -> int = a.zip(b).len else #assertEmpty -> 0;

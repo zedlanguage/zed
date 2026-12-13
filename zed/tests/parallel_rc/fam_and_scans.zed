@@ -1,0 +1,139 @@
+//! Parallel prefix scans (`#parallel` vs `#sequential`) and indexed-family parallel maps (`fam`).
+//!
+//! - Ports: crates/zed-driver/tests/r3_scan_par_parity.rs
+//! - Ports: crates/zed-driver/tests/r7_par_fork_parity.rs
+//! - Ports: crates/zed-driver/tests/r3_wire_par_fold.rs
+//! - Ports: crates/zed-check/tests/scaling_scan.rs
+//!
+//! Parallel Blelloch summary scans (`AddMul`, `MaxAdd`, `MinAdd`, `OrAnd`, and finite-state machine
+//! transition tables) must produce bit-identical prefixes to `#sequential` scans and explicit loops at every
+//! size (`1-core == N-core`). Indexed families (`for` / `dp[i in D]`) map independent keys cleanly and
+//! compose with deterministic canonical-tree reductions.
+
+/// Deterministic signed input array of length [n] for cross-checking `#parallel` against `#sequential`.
+///
+/// ## Params
+/// - [n]: Element count.
+///
+/// ## Returns
+/// Pseudorandom integer sequence in `-12..=12`.
+local sample_ints(n: int[0..=2048]) -> [int] = for i in 0..<n { (i * 37 + 11) mod 25 - 12 };
+
+/// Deterministic boolean array of length [n].
+///
+/// ## Params
+/// - [n]: Element count.
+///
+/// ## Returns
+/// Mixed boolean sequence.
+local sample_bools(n: int[0..=2048]) -> [bool] = for i in 0..<n { (i * 19 + 3) mod 5 < 2 };
+
+/// Linear-affine (`AddMul`: `2 * a + x`) parallel scan equals `#sequential` scan at small and large sizes.
+test_scan_add_mul_parity() -> bool {
+  xs = [1, 2, 3, 4, 5, 6];
+  p1 = xs.scan(0, (a, x) -> 2 * a + x, #parallel);
+  s1 = xs.scan(0, (a, x) -> 2 * a + x, #sequential);
+  big = sample_ints(257);
+  p2 = big.scan(1, (a, x) -> a + x, #parallel);
+  s2 = big.scan(1, (a, x) -> a + x, #sequential);
+  p1 == [1, 4, 11, 26, 57, 120] && p1 == s1 && p2 == s2
+}
+
+/// Tropical `MaxAdd` (Kadane running maximum) and `MinAdd` scans match `#sequential` bit-for-bit.
+test_scan_tropical_parity() -> bool {
+  xs = sample_ints(193);
+  p_max = xs.scan(0, (a, x) -> max(a + x, 0), #parallel);
+  s_max = xs.scan(0, (a, x) -> max(a + x, 0), #sequential);
+  p_min = xs.scan(10, (a, x) -> min(a + x, 5), #parallel);
+  s_min = xs.scan(10, (a, x) -> min(a + x, 5), #sequential);
+  p_max == s_max && p_min == s_min && p_max.len == 193 && p_min.len == 193
+}
+
+/// Boolean `OrAnd` affine scan matches `#sequential` across mixed boolean runs.
+test_scan_boolean_or_and_parity() -> bool {
+  bs = sample_bools(129);
+  p = bs.scan(false, (a, x) -> a && x || x, #parallel);
+  s = bs.scan(false, (a, x) -> a && x || x, #sequential);
+  p == s && p.len == 129
+}
+
+/// Finite-state machine (2-state parity toggle) parallel Blelloch composition matches `#sequential`.
+test_scan_fsm_2state_parity() -> bool {
+  xs = for i in 0..<130 { (i * 13 + 7) mod 3 };
+  init: #s0 | #s1 = #s0;
+  p = xs.scan(
+    init,
+    (st, x) -> match st { #s0 -> if x == 1 then #s1 else #s0, #s1 -> if x == 1 then #s0 else #s1 },
+    #parallel,
+  );
+  s = xs.scan(
+    init,
+    (st, x) -> match st { #s0 -> if x == 1 then #s1 else #s0, #s1 -> if x == 1 then #s0 else #s1 },
+    #sequential,
+  );
+  p == s && p.len == 130
+}
+
+/// Three-state cyclic automaton scan verifies general finite-state table composition (`T2[T1[s]]`).
+test_scan_fsm_3state_parity() -> bool {
+  xs = for i in 0..<96 { i mod 3 };
+  init: #a | #b | #c = #a;
+  p = xs.scan(
+    init,
+    (st, x) -> if x == 0 { st } else {
+      match st {
+        #a -> if x == 1 then #b else #c,
+        #b -> if x == 1 then #c else #a,
+        #c -> if x == 1 then #a else #b,
+      }
+    },
+    #parallel,
+  );
+  s = xs.scan(
+    init,
+    (st, x) -> if x == 0 { st } else {
+      match st {
+        #a -> if x == 1 then #b else #c,
+        #b -> if x == 1 then #c else #a,
+        #c -> if x == 1 then #a else #b,
+      }
+    },
+    #sequential,
+  );
+  p == s && (p[95] else #outOfBounds -> #b) == #a
+}
+
+/// Exact rational (`rat`) affine scan matches `#sequential` with zero rounding drift.
+test_scan_rat_parity() -> bool {
+  rs: [rat] = [1r, 2r, 3r, 4r];
+  p = rs.scan(0r, (a, x) -> 2r * a + x, #parallel);
+  s = rs.scan(0r, (a, x) -> 2r * a + x, #sequential);
+  p == s && p == [1r, 4r, 11r, 26r]
+}
+
+/// Independent indexed-family maps (`fam`) and canonical-tree reductions agree with sequential loops.
+test_fam_map_and_reduce_determinism() -> bool {
+  n = 256;
+  fam_vals = for i in 0..<n { (i * i + 3 * i + 1) mod 997 };
+  par_sum = @canonicalTree fam_vals >< (+) else #empty -> 0;
+  seq_sum = loop i {
+    initial acc = 0;
+    while i < n;
+    acc' = acc + (i * i + 3 * i + 1) mod 997;
+    acc'
+  };
+  par_max = fam_vals >< max else #empty -> -1;
+  seq_max = fam_vals.foldl(-1, (a, b) -> max(a, b));
+  par_sum == seq_sum && par_max == seq_max && fam_vals.len == n
+}
+
+/// Counts passing predicates.
+main() -> int = [
+  test_scan_add_mul_parity(),
+  test_scan_tropical_parity(),
+  test_scan_boolean_or_and_parity(),
+  test_scan_fsm_2state_parity(),
+  test_scan_fsm_3state_parity(),
+  test_scan_rat_parity(),
+  test_fam_map_and_reduce_determinism(),
+].where(b -> b).len;

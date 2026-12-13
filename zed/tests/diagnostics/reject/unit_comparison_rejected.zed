@@ -1,0 +1,10 @@
+//! expect-reject: E_UNIT_COMPARISON_REJECTED
+//!
+//! Ordering comparisons between incompatible units (`m < s`) are rejected. Repaired twin:
+//! `repaired_units_taint.zed` compares two lengths.
+//!
+//! - Ports: crates/zed-check/tests/r6_facet_wire.rs
+//! - Ports: crates/zed-driver/tests/r6_units_edges.rs
+
+/// Compares a length against a duration, which has no physical meaning.
+shorter(a: f64 with units("m"), b: f64 with units("s")) -> bool = a < b;

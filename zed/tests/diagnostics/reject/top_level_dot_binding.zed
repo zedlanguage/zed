@@ -1,0 +1,9 @@
+//! expect-reject: E_TOP_LEVEL_DOT_BINDING
+//!
+//! Top-level declarations are public by default, so a leading `.` on them is rejected.
+//!
+//! - Ports: crates/zed-syntax/tests/r9_dot_assign_syntax.rs
+//! - Ports: crates/zed-driver/tests/r9_dot_assign.rs
+
+/// Top-level constant written with a redundant exposure dot.
+.C = 1;

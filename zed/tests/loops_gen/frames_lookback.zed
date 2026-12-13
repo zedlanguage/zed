@@ -1,0 +1,151 @@
+//! Generation history: `::frames` lookback, negative boundary frames, `::len`, and `with bound(k)`.
+//!
+//! - Ports: crates/zed-driver/tests/r4_gen_ddg_wire.rs
+//! - Ports: crates/zed-driver/tests/r4_generations_convergence.rs
+//! - Ports: crates/zed-driver/tests/r9_zloop_form3_parity.rs
+//!
+//! Inside a named loop `w = loop t { ... }`, `w::frames[t - k].x` reads `k >= 1` steps back, seeded by
+//! `initial w::frames[-k].x = v;`. Outside, `w::frames[t]` reads committed frame `t`, `w::len` counts
+//! executed steps, and `w::frames with bound(k)` retains only the last `k` frames.
+
+/// Fibonacci via a lag-2 frame read seeded by the boundary frame `-2`.
+fib_ring(n: int[0..=80]) -> int {
+  w = loop t {
+    initial .x = 1;
+    initial w::frames[-2].x = 0;
+    while t < n;
+    x' = x + w::frames[t - 2].x;
+  };
+  w.x
+} test { 0 -> 1, 1 -> 1, 2 -> 2, 5 -> 8, 7 -> 21, 30 -> 1346269 }
+
+/// Tribonacci via lag-2 and lag-3 frame reads seeded by boundary frames `-2` and `-3`.
+tribonacci(n: int[0..=60]) -> int {
+  w = loop t {
+    initial .x = 1;
+    initial w::frames[-2].x = 0;
+    initial w::frames[-3].x = 0;
+    while t < n;
+    x' = x + w::frames[t - 2].x + w::frames[t - 3].x;
+  };
+  w.x
+} test { 0 -> 1, 1 -> 1, 2 -> 2, 3 -> 4, 4 -> 7, 5 -> 13, 10 -> 274 }
+
+/// Three-point moving sum of a sequence via lag-1 and lag-2 frames of the input sample.
+moving_sum3(xs: [int]) -> [int] {
+  w = loop t {
+    initial .v = 0;
+    initial w::frames[-2].v = 0;
+    initial .out: [int] = [];
+    while t < xs.len;
+    v' = xs[t] else #outOfBounds -> 0;
+    out' = out.push(v' + v + w::frames[t - 2].v);
+  };
+  w.out
+} test { [] -> [], [1] -> [1], [1, 2, 3, 4] -> [1, 3, 6, 9], [5, 0, 0, 5] -> [5, 5, 5, 5] }
+
+/// Bounded history: keep the last three frames and read the final one.
+bounded_last(n: int[1..=100]) -> int {
+  sim = loop t {
+    initial .s = 0;
+    while t < n;
+    s' = s + t + 1;
+  };
+  recent = sim::frames with bound(3);
+  last = recent[n - 1] else #notFound -> ({ s: -1 });
+  last.s
+} test { 1 -> 1, 3 -> 6, 5 -> 15, 100 -> 5050 }
+
+/// Frames older than the retention bound are gone; retained ones keep their absolute keys.
+bounded_window_probe(n: int[4..=100]) -> (int, int, int) {
+  sim = loop t {
+    initial .s = 0;
+    while t < n;
+    s' = s + 10;
+  };
+  recent = sim::frames with bound(2);
+  newest = recent[n - 1] else #notFound -> ({ s: -1 });
+  second = recent[n - 2] else #notFound -> ({ s: -1 });
+  evicted = recent[n - 3] else #notFound -> ({ s: -1 });
+  (newest.s, second.s, evicted.s)
+} test { 4 -> (40, 30, -1), 10 -> (100, 90, -1) }
+
+/// `::len` for `while`, `until`, and `break;` exits; the break case also packs the carried `acc`.
+step_counts(n: int[0..=50]) -> (int, int, int) {
+  w = loop i {
+    while i < n;
+    i
+  };
+  u = loop i {
+    initial .x = 0;
+    x' = x + 2;
+    until x' >= n;
+  };
+  b = loop i {
+    initial .acc = 0;
+    while i < 100;
+    if i == n {
+      break;
+    };
+    acc' = acc + 1;
+  };
+  (w::len, u::len, b::len * 1000 + b.acc)
+}
+
+/// Frames of a Form 3 loop hold the per-step tail values at absolute step keys.
+test_frames_after_loop() -> bool {
+  k = 7;
+  w1 = loop i {
+    while i < 2;
+    k * 10 + i
+  };
+  f1 = w1::frames[1];
+  f_oob = w1::frames[3] else #notFound -> 9;
+  w1::len == 2 && f1 == 71 && f_oob == 9
+}
+
+/// Step counts: `while` runs `n` steps, `until` at least one step, `break` stops at step `n`.
+test_step_counts() -> bool {
+  step_counts(0) == (0, 1, 1000) && step_counts(5) == (5, 3, 6005) && step_counts(8) == (8, 4, 9008)
+}
+
+/// Lookback recurrences agree with their closed-form iterative counterparts.
+test_lookback_matches_iterative() -> bool {
+  ring = for n in 0..<40 { fib_ring(n) };
+  iter = for n in 0..<40 {
+    loop i {
+      initial a = 1;
+      initial b = 1;
+      while i < n;
+      a' = b;
+      b' = a + b;
+      a'
+    }
+  };
+  ring == iter
+}
+
+/// A break-terminated loop keeps frames for committed steps and the carried break frame.
+test_break_frames_bounded() -> bool {
+  r = loop i {
+    initial acc = 1;
+    while i < 6;
+    if i == 4 {
+      break;
+    };
+    acc' = acc + 2;
+    acc'
+  };
+  recent = r::frames with bound(2);
+  f3 = recent[3];
+  f4 = recent[4];
+  r * 100 + f3 * 10 + f4 == 999
+}
+
+/// Main returns the number of passing predicate tests.
+main() -> int = [
+  test_frames_after_loop(),
+  test_step_counts(),
+  test_lookback_matches_iterative(),
+  test_break_frames_bounded(),
+].where(b -> b).len;

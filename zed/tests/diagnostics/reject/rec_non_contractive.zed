@@ -1,0 +1,11 @@
+//! expect-reject: E_REC_NON_CONTRACTIVE
+//!
+//! Two type aliases that expand to each other without a guarding constructor are rejected.
+//!
+//! - Ports: crates/zed-check/tests/rec_scc.rs
+
+/// Alias defined directly as the other alias.
+type Ping = Pong;
+
+/// Alias defined directly as the first alias, closing an unguarded cycle.
+type Pong = Ping;

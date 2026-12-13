@@ -1,0 +1,187 @@
+//! Pure-Zed `1x -> 8x` hardware-PMU scaling benchmarks spanning multiple language subsystems.
+//!
+//! - Ports: crates/zed-check/tests/scaling_gen_check.rs
+//! - Ports: crates/zed-codegen/tests/loop_gen_scaling.rs
+//! - Ports: crates/zed-domains/tests/scaling_bit_swizzle.rs
+//! - Ports: crates/zed-domains/tests/units_scaling.rs
+//!
+//! Each workload exercises a different subsystem on a size-`n` input: banded dynamic programming with an
+//! `O(1)` ring of rows, deterministic tree reductions (`><`), `IntervalSet` / multi-range membership,
+//! unit-carrying floating-point accumulation, and parallel-eligible boolean short-circuits.
+
+/// Fixed 8-symbol pattern used by the banded LCS workload.
+///
+/// ## Returns
+/// Pattern codes in `0..=3`.
+local pattern() -> [int] = [0, 1, 2, 3, 3, 2, 1, 0];
+
+/// Advances one LCS DP row for text symbol [c] against the fixed [pat] (`O(|pat|)`).
+///
+/// ## Params
+/// - [prev]: Previous DP row of length `|pat| + 1`.
+/// - [pat]: Pattern symbols.
+/// - [c]: Current text symbol.
+///
+/// ## Returns
+/// The next DP row.
+local lcs_row(prev: [int], pat: [int], c: int) -> [int] = loop j {
+  initial .row: [int] = [0];
+  while j < pat.len;
+  p = pat[j] else #outOfBounds -> -1;
+  diag = prev[j] else #outOfBounds -> 0;
+  up = prev[j + 1] else #outOfBounds -> 0;
+  left = row[j] else #outOfBounds -> 0;
+  best = if p == c then diag + 1 else max(up, left);
+  row' = row.push(best);
+}.row;
+
+/// LCS length of the synthetic text `i * 5 mod 4` (length [n]) against [pattern].
+///
+/// ## Params
+/// - [n]: Text length.
+///
+/// ## Returns
+/// Longest common subsequence length.
+local banded_lcs(n: int[0..=1048576]) -> int {
+  pat = pattern();
+  last = loop i {
+    initial .row: [int] = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    while i < n;
+    row' = lcs_row(row, pat, i * 5 mod 4);
+  }.row;
+  last[pat.len] else #outOfBounds -> -1
+}
+
+/// Counts values in `[k, lim)` that fall inside the control-character escape set.
+///
+/// ## Params
+/// - [k]: Current code point.
+/// - [lim]: Exclusive bound.
+/// - [acc]: Running count.
+///
+/// ## Returns
+/// Number of escape code points.
+local escape_count(k: int, lim: int, acc: int) -> int = if k >= lim then acc else escape_count(
+  k + 1,
+  lim,
+  acc + (if k mod 256 is int[0..<32, 92, 127, 128..=159] then 1 else 0),
+);
+
+/// Accumulates `steps` displacement increments of `v * dt` metres.
+///
+/// ## Params
+/// - [k]: Remaining steps.
+/// - [v]: Velocity in metres per second.
+/// - [dt]: Time step in seconds.
+/// - [acc]: Accumulated displacement in metres.
+///
+/// ## Returns
+/// Total displacement in metres.
+local integrate_m(
+  k: int,
+  v: f64 with units("m/s"),
+  dt: f64 with units("s"),
+  acc: f64 with units("m"),
+) -> f64 with units("m") = if k <= 0 then acc else integrate_m(k - 1, v, dt, acc + v * dt);
+
+/// Counts `i in [k, lim)` satisfying a parallel-eligible conjunction and disjunction.
+///
+/// ## Params
+/// - [k]: Current index.
+/// - [lim]: Exclusive bound.
+/// - [acc]: Running count.
+///
+/// ## Returns
+/// Number of indices with `(i mod 3 == 0 &&& i mod 5 == 0) ||| i mod 7 == 0`.
+local par_bool_count(k: int, lim: int, acc: int) -> int = if k >= lim then acc else par_bool_count(
+  k + 1,
+  lim,
+  acc + (if k mod 3 == 0 &&& k mod 5 == 0 ||| k mod 7 == 0 then 1 else 0),
+);
+
+/// Linear banded LCS with an `O(1)` live DP row (ring retention).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// LCS length for a text of length `n`.
+bench_alloc_banded_lcs(n: int[0..=131072]) -> int = banded_lcs(n);
+
+/// Linear canonical tree reduction over a freshly built table.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// `sum(i mod 10)` over `i in [0, 8 * n)` via `>< (+)`.
+bench_alloc_tree_reduce(n: int[0..=131072]) -> int {
+  xs = for i in 0..<n * 8 { i mod 10 };
+  xs >< (+) else #empty -> 0
+}
+
+/// Linear zero-allocation multi-range membership sweep.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Escape code points among `[0, 16 * n)` (taken mod 256).
+bench_zero_interval_membership(n: int[0..=131072]) -> int = escape_count(0, n * 16, 0);
+
+/// Linear unit-carrying integration (`m/s * s -> m`).
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Displacement in metres after `16 * n` steps.
+bench_zero_units_integrate(n: int[0..=131072]) -> f64 with units("m") = integrate_m(
+  n * 16,
+  2.0 with units("m/s"),
+  0.5 with units("s"),
+  0.0 with units("m"),
+);
+
+/// Linear zero-allocation parallel-boolean sweep.
+///
+/// ## Params
+/// - [n]: Benchmark size.
+///
+/// ## Returns
+/// Matching indices among `[0, 16 * n)`.
+bench_zero_par_bool(n: int[0..=131072]) -> int = par_bool_count(0, n * 16, 0);
+
+/// One DP row step against a matching symbol extends the diagonal.
+test_lcs_row_step() -> bool = lcs_row([0, 0, 0, 0, 0, 0, 0, 0, 0], pattern(), 0)
+  == [0, 1, 1, 1, 1, 1, 1, 1, 1];
+
+/// The periodic text `0, 1, 2, 3, ...` matches 4 symbols after one period and saturates at the pattern
+/// length 8.
+test_banded_lcs_values() -> bool = banded_lcs(0) == 0
+  && banded_lcs(4) == 4
+  && bench_alloc_banded_lcs(64) == 8;
+
+/// Tree reduction matches the closed form for full decades.
+test_tree_reduce_value() -> bool = bench_alloc_tree_reduce(10) == 360 && [1, 2, 3, 4] >< (+) == 10;
+
+/// Exactly 66 of every 256 code points are escapes (`32 + 1 + 1 + 32`).
+test_interval_membership_value() -> bool = bench_zero_interval_membership(16) == 66
+  && escape_count(92, 93, 0) == 1
+  && escape_count(160, 161, 0) == 0;
+
+/// `16 * 64` steps of `2 m/s * 0.5 s` integrate to exactly `1024 m`.
+test_units_integrate_value() -> bool = bench_zero_units_integrate(64) == 1024.0 with units("m");
+
+/// Parallel booleans agree with sequential `&&` / `||` on a full period of 105.
+test_par_bool_value() -> bool = par_bool_count(0, 105, 0) == 21 && bench_zero_par_bool(0) == 0;
+
+/// Counts passing predicates.
+main() -> int = [
+  test_lcs_row_step(),
+  test_banded_lcs_values(),
+  test_tree_reduce_value(),
+  test_interval_membership_value(),
+  test_units_integrate_value(),
+  test_par_bool_value(),
+].where(b -> b).len;

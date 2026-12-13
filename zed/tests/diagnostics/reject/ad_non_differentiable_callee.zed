@@ -1,0 +1,9 @@
+//! expect-reject: E_AD_NON_DIFFERENTIABLE_CALLEE
+//!
+//! The first argument of `grad` must be a function; a plain number is not differentiable.
+//!
+//! - Ports: crates/zed-check/tests/ad_jvp_check.rs
+//! - Ports: crates/zed-driver/tests/r6_ad.rs
+
+/// Passes a constant where `grad` expects a function.
+slope() -> f64 = grad(3.0, 1.0);

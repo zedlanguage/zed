@@ -1,0 +1,137 @@
+//! Parser expression forms: tuples, lambdas, closures, UFCS, named args, infix calls, `if`, `match`.
+//!
+//! - Ports: crates/zed-syntax/tests/syntax_unit.rs
+//! - Ports: crates/zed-syntax/tests/block_syntax.rs
+//! - Ports: crates/zed-syntax/tests/annot_args_regressions.rs
+//! - Ports: crates/zed-syntax/tests/r9_04c_a5_else_wildcard.rs
+//! - Ports: crates/zed-driver/tests/agent_edit_and_query_regressions.rs
+//!
+//! Each surface form is evaluated, so a parse that builds the wrong tree yields a wrong value.
+
+/// Default parameter `step`; callers may omit it, pass it positionally, or by name.
+step_add(base: int, step: int = 1) -> int = base + step;
+
+/// Curried adder returning a closure that captures `k`.
+make_adder(k: int) -> int -> int = x -> k + x;
+
+/// Applies `f` twice.
+apply_twice(x: int, f: int -> int) -> int = f(f(x));
+
+/// Binary helper used through `~op~` infix notation.
+add_in(a: int, b: int) -> int = a + b;
+
+/// Weighted combination exercising named-argument reordering.
+weigh(a: int, b: int, scale: int = 10) -> int = a * scale + b;
+
+/// Point struct with strictly named constructor arguments.
+struct Point { x: int, y: int }
+
+/// Classifies a small integer through parenthesized range and alternative patterns.
+classify(n: int[0..=20]) -> Utf8String = match n {
+  0 -> "zero",
+  (1 | 2 | 3) -> "small",
+  (4..=9) -> "digit",
+  (10..=20) -> "big",
+} test { 0 -> "zero", 2 -> "small", 3 -> "small", 4 -> "digit", 9 -> "digit", 10 -> "big", 20 -> "big" }
+
+/// Expression-form `if..then..else` chain.
+sign_bucket(x: int) -> int = if x < 0 then -1 else if x == 0 then 0 else if x > 10 then 2 else 1 test {
+  -5 -> -1,
+  0 -> 0,
+  7 -> 1,
+  11 -> 2,
+}
+
+/// Block-form `if` returning a union, with a local inside one arm (Form 3 arm).
+describe(x: int) -> int | #neg = if x < 0 { #neg } else if x == 0 { 0 } else {
+  d = x * 2;
+  d + 1
+} test { -1 -> #neg, 0 -> 0, 4 -> 9 }
+
+/// One-tuple parameter `(int,)` destructured by a `(v,)` match pattern.
+unwrap_one(t: (int,)) -> int = match t { (v,) -> v + 1 } test { (7,) -> 8, (-1,) -> 0 }
+
+/// Indexing helper so bounds are only known at run time.
+pick(xs: [int], i: int) -> int | #outOfBounds = xs[i];
+
+/// Tuples: construction, destructuring, and the one-tuple `(a,)` form compared structurally.
+test_tuples() -> bool {
+  t = (1, "two", 3);
+  (a, b, c) = t;
+  one = (7,);
+  a + c == 4 && b == "two" && one == (7,) && one != (8,) && unwrap_one(one) == 8
+}
+
+/// Lambdas with single bare and multiple parenthesized parameters.
+test_lambdas() -> bool {
+  inc: int -> int = x -> x + 1;
+  add = (a: int, b: int) -> a + b;
+  inc(4) == 5 && add(2, 3) == 5 && [1, 2, 3].map(x -> x * x).orderedValues == [1, 4, 9]
+}
+
+/// Closures capture their environment and curry.
+test_closures_currying() -> bool {
+  add10 = make_adder(10);
+  base = 3;
+  times_base: int -> int = x -> x * base;
+  plus_base: int -> int = x -> x + base;
+  add10(5) == 15
+    && add10(add10(1)) == 21
+    && apply_twice(2, times_base) == 18
+    && apply_twice(0, plus_base) == 6
+    && make_adder(1)(2) == 3
+}
+
+/// UFCS: `x.f(y)` is `f(x, y)` and chains left to right.
+test_ufcs() -> bool = 5.step_add(step: 3) == 8 && 5.step_add() == 6 && 1.add_in(2).add_in(3) == 6;
+
+/// Named arguments, defaults, and canonical punning.
+test_named_args_punning() -> bool {
+  step = 4;
+  scale = 2;
+  step_add(10, step:) == 14 && step_add(10) == 11 && weigh(1, 2) == 12 && weigh(b: 2, a: 1, scale:) == 4
+}
+
+/// Struct construction with punned fields and record-pattern destructuring.
+test_struct_punning() -> bool {
+  x = 3;
+  y = 4;
+  p = Point(x:, y:);
+  { x: px, y: py } = p;
+  r = { x:, y: };
+  px * py == 12 && r.x + r.y == 7 && (p with { x = 10 }).x == 10
+}
+
+/// `~op~` infix calls a binary function; it binds looser than arithmetic once parenthesized.
+test_infix_call() -> bool = 1 ~add_in~ 2 == 3 && (2 * 3) ~add_in~ 4 == 10 && 1 ~step_add~ 5 == 6;
+
+/// `match` with atom arms before value binders and a `(n is T)` type pattern.
+test_match_patterns() -> bool {
+  xs = [4, 8, 12];
+  v = match pick(xs, 1) { #outOfBounds -> 0, n -> n };
+  w = match pick(xs, 9) { #outOfBounds -> -1, n -> n };
+  u: int | Utf8String = "s";
+  k = match u { (s is Utf8String) -> s.len, (i is int) -> i };
+  v == 8 && w == -1 && k == 1
+}
+
+/// `else #atom -> v` attaches to the failure-producing expression; parentheses scope it inside `if`.
+test_else_handler_scope() -> bool {
+  xs = [1, 2];
+  a = if xs.len > 1 then (pick(xs, 5) else #outOfBounds -> 40) else 0;
+  b = (pick(xs, 0) else #outOfBounds -> 0) + (pick(xs, 1) else #outOfBounds -> 0);
+  a == 40 && b == 3
+}
+
+/// Program entry: count of passing `test_*` predicates.
+main() -> int = [
+  test_tuples(),
+  test_lambdas(),
+  test_closures_currying(),
+  test_ufcs(),
+  test_named_args_punning(),
+  test_struct_punning(),
+  test_infix_call(),
+  test_match_patterns(),
+  test_else_handler_scope(),
+].where(b -> b).len;
