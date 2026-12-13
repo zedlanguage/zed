@@ -86,7 +86,7 @@ fn call_f64_bits(jit: &JitModule, fid: FuncId, rt: &mut RtContext, arg: &OwnedWo
 #[test]
 fn s01_unboxed_f64_hot_loop_pmu_scaling_and_zero_alloc() -> TestRes {
     let src = r#"
-nbody_kernel(n: int) -> f64 = loop i {
+nbody_kernel(n: int[0..=1000000]) -> f64 = loop i {
     initial x = 1.25;
     initial y = -0.75;
     initial vx = 0.01;
@@ -142,7 +142,7 @@ main() -> f64 = nbody_kernel(4);
 #[test]
 fn s02_copysign_boundary_loop_pmu_scaling_and_zero_alloc() -> TestRes {
     let src = r#"
-copysign_loop(n: int) -> f64 = loop i {
+copysign_loop(n: int[0..=1000000]) -> f64 = loop i {
     initial acc = 1.0;
     while i < n;
     sign = if i mod 2 == 0 then 1.0 else -1.0;
