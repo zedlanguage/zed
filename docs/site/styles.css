@@ -1425,3 +1425,137 @@ html[data-theme="light"] .tok-op { color: #475569; }
   line-height: 1.55;
   overflow-x: auto;
 }
+
+/* Benchmarks page */
+.bench-shell {
+  max-width: 1280px;
+}
+
+.bench-hero {
+  margin-bottom: 2.5rem;
+}
+
+.bench-section {
+  margin-bottom: 3rem;
+}
+
+.bench-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 1.25rem;
+}
+
+.bench-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.4rem;
+}
+
+.bench-card {
+  margin: 0;
+  padding: 1.15rem 1.25rem;
+  border-radius: 0.85rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.bench-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.bench-card-head h3 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.bench-tag, .bench-src-link {
+  font-size: 0.8rem;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.bench-src-link:hover {
+  color: var(--accent);
+}
+
+.bench-img-frame {
+  background: #ffffff;
+  border-radius: 0.6rem;
+  padding: 0.55rem;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.bench-img-frame img {
+  display: block;
+  width: 100%;
+  height: auto;
+  cursor: zoom-in;
+}
+
+.bench-card figcaption {
+  font-size: 0.86rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.bench-filters {
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.bench-filter {
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 0.32rem 0.78rem;
+  font: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.bench-filter.is-active, .bench-filter:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.chart-lightbox {
+  max-width: min(96vw, 1440px);
+  max-height: 92vh;
+  padding: 1rem;
+  border-radius: 0.85rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.chart-lightbox::backdrop {
+  background: rgba(8, 12, 22, 0.78);
+}
+
+.lightbox-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.chart-lightbox img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(92vh - 5rem);
+  background: #ffffff;
+  border-radius: 0.5rem;
+  padding: 0.4rem;
+}

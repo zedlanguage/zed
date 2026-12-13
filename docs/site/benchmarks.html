@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zed Benchmarks — Cross-Language Performance &amp; Hardware PMU Charts</title>
+  <meta name="description" content="Auto-updated Seaborn performance charts comparing Zed against C, C++, Rust, Go, Java, JavaScript, and Python on wall time, retired CPU instructions (hardware PMU), peak RSS, and binary size.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <div class="topbar-brand">
+      <a class="brand-link" href="index.html#home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 128 128" width="22" height="22" focusable="false">
+            <g transform="translate(64,64) scale(3.35) translate(-179.35,-139.38)">
+              <path fill="currentColor" d="m 169.31096,126.98632 v 1.80449 h 18.10293 l -11.19463,18.80189 h 2.06776 l 11.10175,-18.80189 v -1.80449 z m 11.30412,4.30248 -11.24503,18.68025 v 1.8047 h 20.0513 v -1.8047 H 171.4132 l 11.1835,-18.68025 z"/>
+            </g>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <strong>Zed</strong>
+          <small>Language &amp; Live Playground</small>
+        </span>
+      </a>
+      <nav class="topbar-nav" aria-label="Primary navigation">
+        <a class="nav-pill" href="index.html#home">Overview</a>
+        <a class="nav-pill" href="index.html#showcase-overview">Interactive Tour</a>
+        <a class="nav-pill is-active" href="benchmarks.html">Benchmarks</a>
+        <a class="nav-link" href="https://github.com/ZedPL/zedc/wiki" target="_blank" rel="noopener noreferrer">Wiki</a>
+        <a class="nav-link" href="https://github.com/ZedPL/zedc/tree/main/design" target="_blank" rel="noopener noreferrer">Design Spec</a>
+        <a class="nav-link" href="https://marketplace.visualstudio.com/items?itemName=zedlang.zed" target="_blank" rel="noopener noreferrer">VS Code</a>
+        <a class="nav-link" href="https://github.com/ZedPL/zedc" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+    <div class="topbar-actions">
+      <button id="theme-toggle" class="action-btn" type="button" aria-label="Switch color theme">Light Mode</button>
+    </div>
+  </header>
+
+  <main class="landing-view" role="main">
+    <div class="landing-shell bench-shell">
+      <section class="bench-hero">
+        <div class="hero-eyebrow">Hardware PMU Verified &bull; Auto-Updated Seaborn Charts</div>
+        <h1 class="hero-title">
+          Cross-Language Benchmarks.<br>
+          <span class="hero-gradient">Every optimization, measured transparently.</span>
+        </h1>
+        <p class="hero-subtitle">
+          Every chart below is generated automatically with Seaborn from pinned Linux
+          <code>perf_event_open</code> runs in
+          <a href="https://github.com/ZedPL/zed-benchmarks" target="_blank" rel="noopener noreferrer">ZedPL/zed-benchmarks</a>,
+          comparing Zed against C (GCC <code>-O3</code>), C++, Rust, Go, Java, JavaScript (Node),
+          and Python across wall time, retired CPU instructions, peak RSS, and standalone binary size.
+          Charts refresh automatically after each compiler optimization pass.
+        </p>
+        <div class="hero-cta">
+          <a class="btn-primary" href="https://github.com/ZedPL/zed-benchmarks/blob/main/BENCHMARK_REPORT.md" target="_blank" rel="noopener noreferrer">Full Markdown Report &rarr;</a>
+          <a class="btn-secondary" href="https://github.com/ZedPL/zed-benchmarks" target="_blank" rel="noopener noreferrer">Benchmark Suite Repo</a>
+          <a class="btn-secondary" href="index.html#showcase-overview">Try Zed in Browser</a>
+        </div>
+      </section>
+
+      <section class="bench-section" aria-labelledby="overview-heading">
+        <div class="section-head">
+          <div>
+            <span class="topic-kicker">Suite Summary</span>
+            <h2 id="overview-heading">Zed vs. GCC -O3 C &amp; Binary Footprint</h2>
+          </div>
+          <a class="section-link" href="https://github.com/ZedPL/zed-benchmarks/blob/main/scripts/plot_charts.py" target="_blank" rel="noopener noreferrer">Chart generator (plot_charts.py) &rarr;</a>
+        </div>
+        <div class="bench-overview-grid">
+          <figure class="bench-card">
+            <div class="bench-card-head">
+              <h3>Overview Relative to C (GCC -O3 = 1.0&times;)</h3>
+              <span class="bench-tag">Wall Time &bull; Retired Instructions &bull; Peak RSS</span>
+            </div>
+            <div class="bench-img-frame">
+              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/overview_vs_c.png" alt="Seaborn overview chart comparing Zed against C, C++, Rust, Go, Java, JS, and Python relative to C" loading="eager">
+            </div>
+            <figcaption>Lower is faster/smaller. Values above 1.0&times; show remaining optimization headroom relative to GCC <code>-O3</code> C.</figcaption>
+          </figure>
+          <figure class="bench-card">
+            <div class="bench-card-head">
+              <h3>Standalone Executable Size</h3>
+              <span class="bench-tag">Stripped Native Binaries</span>
+            </div>
+            <div class="bench-img-frame">
+              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/binary_size.png" alt="Seaborn chart of standalone binary sizes across compiled languages" loading="eager">
+            </div>
+            <figcaption>Zed emits standalone stripped ELFs under 1 MB with zero external runtime or garbage collector.</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <section id="scaling-section" class="bench-section" aria-labelledby="scaling-heading" hidden>
+        <div class="section-head">
+          <div>
+            <span class="topic-kicker">Multicore Curve</span>
+            <h2 id="scaling-heading">1 to 16 Core Hardware-PMU Scaling</h2>
+          </div>
+          <a class="section-link" href="https://github.com/ZedPL/zed-benchmarks/blob/main/scripts/run_scaling_1to16.py" target="_blank" rel="noopener noreferrer">Scaling harness &rarr;</a>
+        </div>
+        <figure class="bench-card">
+          <div class="bench-card-head">
+            <h3>Throughput &amp; Efficiency Scaling Across 1&ndash;16 Pinned Cores</h3>
+            <span class="bench-tag">Hardware PMU &bull; Deterministic 1-Core == N-Core</span>
+          </div>
+          <div class="bench-img-frame">
+            <img id="scaling-chart-img" src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/scaling_1to16.png" alt="Seaborn 1 to 16 core hardware-PMU scaling curves" loading="lazy">
+          </div>
+          <figcaption>Auto-updated by <code>scripts/run_scaling_1to16.py</code> after every multicore or wavefront optimization wave.</figcaption>
+        </figure>
+      </section>
+
+      <section class="bench-section" aria-labelledby="per-bench-heading">
+        <div class="section-head">
+          <div>
+            <span class="topic-kicker">Per-Benchmark Breakdown</span>
+            <h2 id="per-bench-heading">Language Comparison on Each Benchmark</h2>
+          </div>
+          <div class="bench-filters" role="group" aria-label="Filter benchmarks by category">
+            <button class="bench-filter is-active" type="button" data-cat="all">All</button>
+            <button class="bench-filter" type="button" data-cat="numeric">Numeric &amp; SIMD</button>
+            <button class="bench-filter" type="button" data-cat="memory">Memory &amp; Graphs</button>
+            <button class="bench-filter" type="button" data-cat="strings">Strings &amp; DP</button>
+          </div>
+        </div>
+        <div id="bench-grid" class="bench-grid"></div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="chart-lightbox" class="chart-lightbox">
+    <div class="lightbox-bar">
+      <strong id="lightbox-title"></strong>
+      <button id="lightbox-close" class="action-btn" type="button">Close</button>
+    </div>
+    <img id="lightbox-img" src="" alt="">
+  </dialog>
+
+  <script>
+    (() => {
+      const RAW = 'https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/';
+      const REPO = 'https://github.com/ZedPL/zed-benchmarks/tree/main/benchmarks/';
+
+      const BENCHMARKS = [
+        { id: 'fannkuch_redux', title: 'Fannkuch-Redux', cat: 'numeric', desc: 'Integer permutation flipping & tight indexed loop swaps.' },
+        { id: 'nbody', title: 'N-Body Simulation', cat: 'numeric', desc: 'Double-precision pairwise gravitational integration.' },
+        { id: 'spectral_norm', title: 'Spectral Norm', cat: 'numeric', desc: 'Dense floating-point matrix-vector eigenvalue power iteration.' },
+        { id: 'mandelbrot', title: 'Mandelbrot Set', cat: 'numeric', desc: 'Data-parallel complex-plane escape-time bitmap generation.' },
+        { id: 'binary_trees', title: 'Binary Trees', cat: 'memory', desc: 'High-churn recursive tree allocation, traversal, and Perceus reclamation.' },
+        { id: 'graph_dijkstra', title: 'Graph Dijkstra', cat: 'memory', desc: 'Priority-queue shortest paths over weighted sparse graphs.' },
+        { id: 'word_freq_hash', title: 'Word Frequency Hash', cat: 'strings', desc: 'Streaming tokenization and hash-map frequency aggregation.' },
+        { id: 'json_escape_scan', title: 'JSON Escape Scan', cat: 'strings', desc: 'Byte-level string scanning and escaped-output construction.' },
+        { id: 'levenshtein_dp', title: 'Levenshtein Wavefront DP', cat: 'strings', desc: '2D recurrence relation compiled to tiled parallel anti-diagonal wavefronts.', optional: true },
+      ];
+
+      const root = document.documentElement;
+      const themeBtn = document.getElementById('theme-toggle');
+      themeBtn?.addEventListener('click', () => {
+        const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        root.setAttribute('data-theme', next);
+        themeBtn.textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
+      });
+
+      const scalingSection = document.getElementById('scaling-section');
+      const scalingImg = document.getElementById('scaling-chart-img');
+      if (scalingImg && scalingSection) {
+        scalingImg.addEventListener('load', () => { scalingSection.hidden = false; });
+        scalingImg.addEventListener('error', () => { scalingSection.hidden = true; });
+      }
+
+      const lightbox = document.getElementById('chart-lightbox');
+      const lightboxImg = document.getElementById('lightbox-img');
+      const lightboxTitle = document.getElementById('lightbox-title');
+      document.getElementById('lightbox-close')?.addEventListener('click', () => lightbox?.close());
+      lightbox?.addEventListener('click', (ev) => {
+        if (ev.target === lightbox) lightbox.close();
+      });
+
+      function openLightbox(src, title) {
+        if (!lightbox || !lightboxImg || !lightboxTitle) return;
+        lightboxImg.src = src;
+        lightboxImg.alt = title;
+        lightboxTitle.textContent = title;
+        lightbox.showModal();
+      }
+
+      document.querySelectorAll('.bench-overview-grid .bench-img-frame img, #scaling-chart-img').forEach((img) => {
+        img.addEventListener('click', () => openLightbox(img.src, img.alt));
+      });
+
+      const grid = document.getElementById('bench-grid');
+      const cards = [];
+      for (const b of BENCHMARKS) {
+        const fig = document.createElement('figure');
+        fig.className = 'bench-card';
+        fig.dataset.cat = b.cat;
+        const src = `${RAW}${b.id}.png`;
+        fig.innerHTML = `
+          <div class="bench-card-head">
+            <h3>${b.title}</h3>
+            <a class="bench-src-link" href="${REPO}${b.id}" target="_blank" rel="noopener noreferrer">Source &rarr;</a>
+          </div>
+          <div class="bench-img-frame">
+            <img src="${src}" alt="${b.title} Seaborn benchmark comparison across languages" loading="lazy">
+          </div>
+          <figcaption>${b.desc}</figcaption>
+        `;
+        const img = fig.querySelector('img');
+        img.addEventListener('click', () => openLightbox(src, `${b.title} — Language Comparison`));
+        if (b.optional) {
+          fig.hidden = true;
+          img.addEventListener('load', () => { fig.hidden = false; fig.dataset.available = 'true'; });
+          img.addEventListener('error', () => { fig.hidden = true; fig.dataset.available = 'false'; });
+        } else {
+          fig.dataset.available = 'true';
+        }
+        grid.appendChild(fig);
+        cards.push(fig);
+      }
+
+      document.querySelectorAll('.bench-filter').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.bench-filter').forEach((b) => b.classList.remove('is-active'));
+          btn.classList.add('is-active');
+          const cat = btn.dataset.cat;
+          for (const card of cards) {
+            if (card.dataset.available === 'false') {
+              card.hidden = true;
+              continue;
+            }
+            card.hidden = cat !== 'all' && card.dataset.cat !== cat;
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
