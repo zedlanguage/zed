@@ -8,11 +8,11 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
-use cranelift_module::{FuncId as ClifFuncId, Module};
+use cranelift_module::Module;
 use zed_rt::{ObjTag, tag};
 use zed_zir::ValueId;
 
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
+use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::ssa_coll::{emit_record_get_slow, emit_record_with_slow, unbox_owned_word};
 use crate::ssa_flat_vec::{
     FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, create_slow_merge, finish_word_merge, guard_step,
@@ -25,7 +25,6 @@ const REC_PAYLOAD_OFF: i32 = 24;
 const REC_FIELD_STRIDE: i64 = 24;
 const REC_VAL_TAG_OFF: i32 = 32;
 const REC_VAL_PAY_OFF: i32 = 40;
-const BYTE_SEQ_PAYLOAD_OFF: i32 = 24;
 const NON_ATOMIC_RC_LIMIT: i64 = i64::MAX - 1;
 
 fn guard_heap_tag_nonempty<M: Module>(
