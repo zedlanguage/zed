@@ -27,7 +27,9 @@ import pe_coff_tables.{
   pe_base_relocs,
   pe_checksum,
   pe_import_tables,
+  pe_imports_ok,
   pe_pdata,
+  pe_unwind_valid,
   pe_unwind_arm64,
   pe_unwind_x64,
 };
@@ -301,16 +303,6 @@ local pe_aux(img: UnitImage, gc: GcResult, a: PeAddrs) {
 /// ## Params
 /// - [img]: Validated native image.
 /// - [gc]: Reachability result.
-local pe_unwind_ok(img: UnitImage, gc: GcResult) -> bool = loop u {
-  initial .ok = true;
-  while u < img.unw_atom.len && ok;
-  at = gb(img.unw_atom, u);
-  if img.isa == #aarch64 && gb(gc.atom_live, at) == 1 {
-    sz = gb(img.atom_size, at);
-    ok' = sz <= 1048572 && bitAnd(sz, 3) == 0;
-  };
-}.ok;
-
 local pe_plan(img: UnitImage, gc: GcResult) -> PeLayout | #linkError {
   a = pe_addrs(img, gc);
   syms = pe_syms(img, a);
@@ -318,7 +310,7 @@ local pe_plan(img: UnitImage, gc: GcResult) -> PeLayout | #linkError {
   o = a.offs;
   rdata_rva = gb(o, 1);
   data_rva = gb(o, 6);
-  if !aux.thunks_ok || !pe_unwind_ok(img, gc) { #linkError } else {
+  if !aux.thunks_ok || !pe_imports_ok(img, gc) || !pe_unwind_valid(img, gc) { #linkError } else {
     match apply_section_relocs(img, gc, SEC_TEXT, PE_BASE + PE_SECT_ALIGN, a.text.bytes, syms) {
       #relocOverflow -> #linkError,
       text -> match apply_section_relocs(

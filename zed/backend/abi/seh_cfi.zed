@@ -268,6 +268,25 @@ emit_win_arm64_seh(
   }
 }
 
+/// Returns the 16-bit `UNWIND_CODE` slot count consumed by x64 SEH opcode [op] with [info].
+local x64_unwind_slots(op: int, info: int) -> int = if op == UWOP_ALLOC_LARGE {
+  if info == 0 then 2 else 3
+} else if op == 4 || op == UWOP_SAVE_XMM128 { 2 } else if op == 5 || op == 9 { 3 } else { 1 };
+
+/// Verifies every Win64 x64 `UNWIND_CODE` has `CodeOffset <= prolog`, descending order, and valid slot span.
+local verify_x64_unwind_codes(xdata: [int], prolog: int, cnt: int) -> bool = loop k {
+  initial slot = 0;
+  initial prev = prolog;
+  initial .ok = true;
+  while slot < cnt && ok && k <= cnt;
+  off = gi(xdata, 4 + slot * 2, 256);
+  op_info = gi(xdata, 5 + slot * 2, 0);
+  step = x64_unwind_slots(bitAnd(op_info, 15), shr(op_info, 4));
+  ok' = off <= prolog && off <= prev && slot + step <= cnt;
+  prev' = off;
+  slot' = slot + step;
+}.ok;
+
 /// Validates structural invariants of synthesized Win64 x64 or Windows ARM64 SEH `.pdata`/`.xdata` bytes.
 verify_seh_unwind(spec: AbiSpec, seh: SehUnwindData, expected_code_bytes: int) -> bool {
   if !spec.emit_seh_unwind { !seh.enabled && seh.pdata.len == 0 && seh.xdata.len == 0 } else if !seh.enabled {
@@ -281,11 +300,12 @@ verify_seh_unwind(spec: AbiSpec, seh: SehUnwindData, expected_code_bytes: int) -
       cnt = gi(seh.xdata, 2, 0);
       expected_len = 4 + (cnt + 1) div 2 * 4;
       end_rva == beg + expected_code_bytes
+        && expected_code_bytes >= prolog
         && bitAnd(ver_flags, 7) == 1
         && prolog == seh.prolog_bytes
         && cnt == seh.unwind_code_count
         && seh.xdata.len == expected_len
-        && read_u16_le(seh.xdata, 4) >= 0
+        && verify_x64_unwind_codes(seh.xdata, prolog, cnt)
     }
   } else if spec.profile_id == ABI_WINDOWS_ARM64 {
     if seh.pdata.len != 8 { false } else {

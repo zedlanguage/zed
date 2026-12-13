@@ -88,7 +88,21 @@ local lower_wasm_call(arg_kinds: [int], ret_kind: int, call_conv: int) -> CallPl
 
 local step_shared_slot_arg(spec: AbiSpec, call_conv: int, cur: ArgCursor, k: int, sz: int) -> ArgCursor {
   slot = cur.g_idx;
-  if slot >= spec.gpr_arg_regs.len {
+  if k == ARG_WORD16 && call_conv == CALL_CONV_FASTCC {
+    if slot + 1 < spec.gpr_arg_regs.len {
+      loc = ArgLoc(
+        kind: LOC_GPR_PAIR,
+        reg0: gi(spec.gpr_arg_regs, slot, 1),
+        reg1: gi(spec.gpr_arg_regs, slot + 1, 2),
+        stack_off: 0,
+        size_bytes: 16,
+      );
+      ArgCursor(locs: cur.locs.push(loc), g_idx: slot + 2, v_idx: cur.v_idx, stk: cur.stk)
+    } else {
+      loc = ArgLoc(kind: LOC_STACK, reg0: -1, reg1: -1, stack_off: cur.stk, size_bytes: 16);
+      ArgCursor(locs: cur.locs.push(loc), g_idx: spec.gpr_arg_regs.len, v_idx: cur.v_idx, stk: cur.stk + 16)
+    }
+  } else if slot >= spec.gpr_arg_regs.len {
     ArgCursor(
       locs: cur.locs.push(ArgLoc(kind: LOC_STACK, reg0: -1, reg1: -1, stack_off: cur.stk, size_bytes: sz)),
       g_idx: slot + 1,

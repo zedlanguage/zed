@@ -19,7 +19,7 @@ import link_bytes.{
   read_u16,
 };
 
-import unit_image.{ImportOrder, UnitImage, lib_name};
+import unit_image.{GcResult, ImportOrder, LIB_KERNEL32, LIB_NTDLL, UnitImage, lib_name};
 
 /// Import tables laid out inside `.rdata` at a known RVA.
 ///
@@ -207,3 +207,41 @@ pe_checksum(file: [int]) -> int {
   }.s;
   bitAnd(folded, 65535) + file.len
 }
+
+/// Verifies every live import targets a standard Windows OS DLL (`kernel32`..`ntdll`) with a non-empty name.
+///
+/// ## Params
+/// - [img]: Validated native image.
+/// - [gc]: Reachability result.
+pe_imports_ok(img: UnitImage, gc: GcResult) -> bool = loop i {
+  initial .ok = true;
+  while i < img.imp_lib.len && ok;
+  if gb(gc.imp_live, i) == 1 {
+    lib = gb(img.imp_lib, i);
+    nm = img.imp_name[i] else #outOfBounds -> "";
+    ok' = lib >= LIB_KERNEL32 && lib <= LIB_NTDLL && nm.byte_len > 0;
+  };
+}.ok;
+
+/// Validates per-function SEH unwind metadata bounds for both `x86_64-windows` and `aarch64-windows`.
+///
+/// ## Params
+/// - [img]: Validated native image.
+/// - [gc]: Reachability result.
+pe_unwind_valid(img: UnitImage, gc: GcResult) -> bool = loop u {
+  initial .ok = true;
+  while u < img.unw_atom.len && ok;
+  at = gb(img.unw_atom, u);
+  if gb(gc.atom_live, at) == 1 {
+    frame = gb(img.unw_frame, u);
+    fp = gb(img.unw_fp, u);
+    prolog = gb(img.unw_prolog, u);
+    if img.isa == #aarch64 {
+      sz = gb(img.atom_size, at);
+      min_f = if fp == 1 then 16 else 0;
+      ok' = sz <= 1048572 && bitAnd(sz, 3) == 0 && frame >= min_f && bitAnd(frame, 15) == 0;
+    } else {
+      ok' = prolog >= 0 && prolog <= 255 && frame >= 0 && (frame == 0 || frame >= 8 && bitAnd(frame, 7) == 0);
+    };
+  };
+}.ok;

@@ -40,6 +40,7 @@ import sha256.{sha256_bytes};
 
 import unit_image.{
   GcResult,
+  LIB_LIBSYSTEM,
   SEC_BSS,
   SEC_DATA,
   SEC_RODATA,
@@ -307,11 +308,24 @@ local macho_emit(l: MachoLayout) -> [int] {
 /// - [ident]: Code-signature identifier.
 ///
 /// ## Fails
-/// `#linkError` on invalid / Wasm images, text relocations, or relocation overflow.
+/// `#linkError` on invalid / Wasm images, text relocations, or relocation overflow. Verifies every live
+/// import targets `libSystem.B.dylib` with a non-empty symbol name.
+local macho_imports_ok(img: UnitImage, gc: GcResult) -> bool = loop i {
+  initial .ok = true;
+  while i < img.imp_lib.len && ok;
+  if gb(gc.imp_live, i) == 1 {
+    nm = img.imp_name[i] else #outOfBounds -> "";
+    ok' = gb(img.imp_lib, i) == LIB_LIBSYSTEM && nm.byte_len > 0;
+  };
+}.ok;
+
 macho64_link(img: UnitImage, ident: Utf8String) -> [int] | #linkError = match ui_validate(img) {
   #invalidImage -> #linkError,
-  #ok -> if img.isa == #wasm32 then #linkError else match macho_plan(img, ui_gc_sections(img), ident) {
-    #linkError -> #linkError,
-    l -> macho_emit(l),
+  #ok -> if img.isa == #wasm32 || ident.byte_len == 0 { #linkError } else {
+    gc = ui_gc_sections(img);
+    if !macho_imports_ok(img, gc) then #linkError else match macho_plan(img, gc, ident) {
+      #linkError -> #linkError,
+      l -> macho_emit(l),
+    }
   },
 };
