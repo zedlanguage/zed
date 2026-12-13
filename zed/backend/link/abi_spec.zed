@@ -1,0 +1,376 @@
+//! Declarative `S0` target selection and per-OS / per-ISA `AbiSpec` tables for the seven zero-external-SDK
+//! release targets (`design/05-compilation-and-runtime/04-codegen-and-targets.md` §7.1 and §7.3).
+//!
+//! Pure module (`PortCaps = []`). Register numbering: x86-64 GPRs
+//! `rax=0, rcx=1, rdx=2, rbx=3, rsp=4, rbp=5, rsi=6, rdi=7, r8..r15=8..15` and vectors `xmm0..xmm15=0..15`;
+//! AArch64 `x0..x30=0..30`, `sp=31`, and `v0..v31=0..31`; Wasm32 has zero physical registers (typed value
+//! stack + locals).
+
+import link_bytes.{contains, drop_first};
+
+/// One of the seven release target triples.
+type TargetTriple = #x86_64Linux
+  | #aarch64Linux
+  | #x86_64Macos
+  | #aarch64Macos
+  | #x86_64Windows
+  | #aarch64Windows
+  | #wasm32Wasi;
+
+/// Instruction-set family of a target.
+type IsaKind = #x86_64 | #aarch64 | #wasm32;
+
+/// Operating-system substrate of a target.
+type OsKind = #linux | #macos | #windows | #wasi;
+
+/// Output binary container emitted by the built-in linker.
+type BinFormat = #elf64 | #macho64 | #peCoff | #wasm;
+
+/// The six native ABI profiles plus the Wasm32 WASI value-stack ABI.
+type AbiProfile = #sysvAmd64 | #win64 | #aapcs64Linux | #appleArm64 | #winArm64 | #wasm32Wasi;
+
+/// How a 16-byte `Word { tag, payload }` crosses a call boundary.
+type WordPassing = #regPair | #hiddenPtr | #multiValue;
+
+/// Declarative call/frame/symbol ABI table consumed by the parameterized lowerer and the linkers.
+///
+/// ## Fields
+/// - [profile]: ABI profile tag.
+/// - [isa]: Instruction-set family.
+/// - [os]: Operating-system substrate.
+/// - [format]: Output binary container.
+/// - [arg_gpr]: Integer argument registers in order.
+/// - [arg_vec]: FP/SIMD argument registers in order.
+/// - [ret_gpr]: Integer return registers.
+/// - [ret_vec]: FP/SIMD return registers.
+/// - [callee_saved_gpr]: Callee-saved integer registers.
+/// - [callee_saved_vec]: Callee-saved vector registers (Win64 `xmm6..xmm15`; AArch64 `d8..d15`).
+/// - [reserved_regs]: Registers never handed to the allocator (`rsp`/`rbp`, `x16..x18`, `x29`, `x30`).
+/// - [shared_arg_slots]: Win64 positional slots shared between GPR and XMM arguments.
+/// - [variadic_on_stack]: Apple ARM64 passes every variadic argument on the stack.
+/// - [shadow_space_bytes]: Mandatory caller-allocated home area (`32` on Win64).
+/// - [stack_align]: Stack alignment at call sites in bytes.
+/// - [red_zone_bytes]: Leaf red zone below the stack pointer.
+/// - [stack_probe_threshold]: Frames at least this large call `__chkstk` / probe each guard page.
+/// - [symbol_prefix]: External symbol prefix (`_` on macOS).
+/// - [word_external]: 16-byte `Word` convention at `@foreign` / `@export("c")` boundaries.
+/// - [word_internal]: 16-byte `Word` convention for Zed-internal `fastcc` calls.
+/// - [emit_seh_unwind]: Requires `.pdata`/`.xdata` SEH tables on every non-leaf function.
+/// - [syscall_regs]: Raw syscall number + argument registers (empty when the OS forbids raw syscalls).
+/// - [page_size]: Linker segment page alignment in bytes.
+struct AbiSpec {
+  profile: AbiProfile,
+  isa: IsaKind,
+  os: OsKind,
+  format: BinFormat,
+  arg_gpr: [int],
+  arg_vec: [int],
+  ret_gpr: [int],
+  ret_vec: [int],
+  callee_saved_gpr: [int],
+  callee_saved_vec: [int],
+  reserved_regs: [int],
+  shared_arg_slots: bool,
+  variadic_on_stack: bool,
+  shadow_space_bytes: int,
+  stack_align: int,
+  red_zone_bytes: int,
+  stack_probe_threshold: int,
+  symbol_prefix: Utf8String,
+  word_external: WordPassing,
+  word_internal: WordPassing,
+  emit_seh_unwind: bool,
+  syscall_regs: [int],
+  page_size: int,
+}
+
+/// All seven release targets in canonical release order.
+///
+/// ## Returns
+/// The seven [TargetTriple] tags.
+target_all() -> [TargetTriple] = [
+  #x86_64Linux,
+  #aarch64Linux,
+  #x86_64Macos,
+  #aarch64Macos,
+  #x86_64Windows,
+  #aarch64Windows,
+  #wasm32Wasi,
+];
+
+/// Canonical release index `0..=6` of a target.
+///
+/// ## Params
+/// - [t]: Target triple.
+target_index(t: TargetTriple) -> int[0..=6] = match t {
+  #x86_64Linux -> 0,
+  #aarch64Linux -> 1,
+  #x86_64Macos -> 2,
+  #aarch64Macos -> 3,
+  #x86_64Windows -> 4,
+  #aarch64Windows -> 5,
+  #wasm32Wasi -> 6,
+};
+
+/// Inverse of [target_index].
+///
+/// ## Params
+/// - [i]: Release index.
+target_from_index(i: int[0..=6]) -> TargetTriple = match i {
+  0 -> #x86_64Linux,
+  1 -> #aarch64Linux,
+  2 -> #x86_64Macos,
+  3 -> #aarch64Macos,
+  4 -> #x86_64Windows,
+  5 -> #aarch64Windows,
+  6 -> #wasm32Wasi,
+};
+
+/// Canonical `--target` spelling of a triple.
+///
+/// ## Params
+/// - [t]: Target triple.
+target_name(t: TargetTriple) -> Utf8String = match t {
+  #x86_64Linux -> "x86_64-linux",
+  #aarch64Linux -> "aarch64-linux",
+  #x86_64Macos -> "x86_64-macos",
+  #aarch64Macos -> "aarch64-macos",
+  #x86_64Windows -> "x86_64-windows",
+  #aarch64Windows -> "aarch64-windows",
+  #wasm32Wasi -> "wasm32-wasi",
+};
+
+/// Instruction-set family of a target.
+///
+/// ## Params
+/// - [t]: Target triple.
+target_isa(t: TargetTriple) -> IsaKind = match t {
+  (#x86_64Linux | #x86_64Macos | #x86_64Windows) -> #x86_64,
+  (#aarch64Linux | #aarch64Macos | #aarch64Windows) -> #aarch64,
+  #wasm32Wasi -> #wasm32,
+};
+
+/// Operating-system substrate of a target.
+///
+/// ## Params
+/// - [t]: Target triple.
+target_os(t: TargetTriple) -> OsKind = match t {
+  (#x86_64Linux | #aarch64Linux) -> #linux,
+  (#x86_64Macos | #aarch64Macos) -> #macos,
+  (#x86_64Windows | #aarch64Windows) -> #windows,
+  #wasm32Wasi -> #wasi,
+};
+
+/// Binary container emitted for a target.
+///
+/// ## Params
+/// - [t]: Target triple.
+target_format(t: TargetTriple) -> BinFormat = match target_os(t) {
+  #linux -> #elf64,
+  #macos -> #macho64,
+  #windows -> #peCoff,
+  #wasi -> #wasm,
+};
+
+/// Builds the SysV AMD64 profile shared by `x86_64-linux` and `x86_64-macos`.
+///
+/// ## Params
+/// - [macos]: Selects the Mach-O flavour (`_` prefix, 16 KiB pages, no raw syscalls).
+local abi_sysv(macos: bool) -> AbiSpec = AbiSpec(
+  profile: #sysvAmd64,
+  isa: #x86_64,
+  os: if macos then #macos else #linux,
+  format: if macos then #macho64 else #elf64,
+  arg_gpr: [7, 6, 2, 1, 8, 9],
+  arg_vec: [0, 1, 2, 3, 4, 5, 6, 7],
+  ret_gpr: [0, 2],
+  ret_vec: [0, 1],
+  callee_saved_gpr: [3, 5, 12, 13, 14, 15],
+  callee_saved_vec: [],
+  reserved_regs: [4, 5],
+  shared_arg_slots: false,
+  variadic_on_stack: false,
+  shadow_space_bytes: 0,
+  stack_align: 16,
+  red_zone_bytes: 128,
+  stack_probe_threshold: 4096,
+  symbol_prefix: if macos then "_" else "",
+  word_external: #regPair,
+  word_internal: #regPair,
+  emit_seh_unwind: false,
+  syscall_regs: if macos then [] else [0, 7, 6, 2, 10, 8, 9],
+  page_size: if macos then 16384 else 4096,
+);
+
+/// Builds the Microsoft x64 profile for `x86_64-windows`.
+local abi_win64() -> AbiSpec = AbiSpec(
+  profile: #win64,
+  isa: #x86_64,
+  os: #windows,
+  format: #peCoff,
+  arg_gpr: [1, 2, 8, 9],
+  arg_vec: [0, 1, 2, 3],
+  ret_gpr: [0],
+  ret_vec: [0],
+  callee_saved_gpr: [3, 5, 7, 6, 12, 13, 14, 15],
+  callee_saved_vec: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  reserved_regs: [4, 5],
+  shared_arg_slots: true,
+  variadic_on_stack: false,
+  shadow_space_bytes: 32,
+  stack_align: 16,
+  red_zone_bytes: 0,
+  stack_probe_threshold: 4096,
+  symbol_prefix: "",
+  word_external: #hiddenPtr,
+  word_internal: #regPair,
+  emit_seh_unwind: true,
+  syscall_regs: [],
+  page_size: 4096,
+);
+
+/// Builds one AArch64 profile (`AAPCS64` Linux, Apple ARM64, or Windows ARM64).
+///
+/// ## Params
+/// - [os]: Operating system selecting the platform-specific rules.
+local abi_arm64(os: OsKind) -> AbiSpec {
+  apple = os == #macos;
+  win = os == #windows;
+  AbiSpec(
+    profile: if apple then #appleArm64 else if win then #winArm64 else #aapcs64Linux,
+    isa: #aarch64,
+    os:,
+    format: if apple then #macho64 else if win then #peCoff else #elf64,
+    arg_gpr: [0, 1, 2, 3, 4, 5, 6, 7],
+    arg_vec: [0, 1, 2, 3, 4, 5, 6, 7],
+    ret_gpr: [0, 1],
+    ret_vec: [0, 1, 2, 3],
+    callee_saved_gpr: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
+    callee_saved_vec: [8, 9, 10, 11, 12, 13, 14, 15],
+    reserved_regs: if apple || win then [16, 17, 18, 29, 30, 31] else [16, 17, 29, 30, 31],
+    shared_arg_slots: false,
+    variadic_on_stack: apple,
+    shadow_space_bytes: 0,
+    stack_align: 16,
+    red_zone_bytes: 0,
+    stack_probe_threshold: 4096,
+    symbol_prefix: if apple then "_" else "",
+    word_external: #regPair,
+    word_internal: #regPair,
+    emit_seh_unwind: win,
+    syscall_regs: if apple || win then [] else [8, 0, 1, 2, 3, 4, 5],
+    page_size: if apple then 16384 else if win then 4096 else 65536,
+  )
+}
+
+/// Builds the Wasm32 WASI value-stack profile.
+local abi_wasm() -> AbiSpec = AbiSpec(
+  profile: #wasm32Wasi,
+  isa: #wasm32,
+  os: #wasi,
+  format: #wasm,
+  arg_gpr: [],
+  arg_vec: [],
+  ret_gpr: [],
+  ret_vec: [],
+  callee_saved_gpr: [],
+  callee_saved_vec: [],
+  reserved_regs: [],
+  shared_arg_slots: false,
+  variadic_on_stack: false,
+  shadow_space_bytes: 0,
+  stack_align: 16,
+  red_zone_bytes: 0,
+  stack_probe_threshold: 4096,
+  symbol_prefix: "",
+  word_external: #multiValue,
+  word_internal: #multiValue,
+  emit_seh_unwind: false,
+  syscall_regs: [],
+  page_size: 65536,
+);
+
+/// Selects the declarative [AbiSpec] of a target at stratum `S0`.
+///
+/// ## Params
+/// - [t]: Target triple.
+abi_spec_for(t: TargetTriple) -> AbiSpec = match t {
+  #x86_64Linux -> abi_sysv(false),
+  #x86_64Macos -> abi_sysv(true),
+  #x86_64Windows -> abi_win64(),
+  #aarch64Linux -> abi_arm64(#linux),
+  #aarch64Macos -> abi_arm64(#macos),
+  #aarch64Windows -> abi_arm64(#windows),
+  #wasm32Wasi -> abi_wasm(),
+};
+
+/// Convention for a 16-byte `Word` return: Win64 external C ABI uses a hidden pointer, `fastcc` keeps pairs.
+///
+/// ## Params
+/// - [spec]: Target ABI table.
+/// - [external]: `true` at `@foreign` / `@export("c")` boundaries.
+abi_word_passing(
+  spec: AbiSpec,
+  external: bool,
+) -> WordPassing = if external then spec.word_external else spec.word_internal;
+
+/// Effective integer argument registers after an optional hidden result pointer consumes the first slot.
+///
+/// ## Params
+/// - [spec]: Target ABI table.
+/// - [external]: `true` at `@foreign` / `@export("c")` boundaries.
+abi_effective_arg_gpr(spec: AbiSpec, external: bool) -> [int] = match abi_word_passing(spec, external) {
+  #hiddenPtr -> drop_first(spec.arg_gpr, 1),
+  (#regPair | #multiValue) -> spec.arg_gpr,
+};
+
+/// Whether a frame of [frame_bytes] must call the stack-probe routine before touching its locals.
+///
+/// ## Params
+/// - [spec]: Target ABI table.
+/// - [frame_bytes]: Fixed frame size.
+abi_needs_stack_probe(spec: AbiSpec, frame_bytes: int) -> bool = frame_bytes >= spec.stack_probe_threshold;
+
+/// Rounds a raw frame up to the ABI alignment, including mandatory shadow space for outgoing calls.
+///
+/// ## Params
+/// - [spec]: Target ABI table.
+/// - [locals]: Raw local bytes.
+/// - [has_calls]: Whether the function performs calls.
+abi_frame_bytes(spec: AbiSpec, locals: int, has_calls: bool) -> int {
+  raw = locals + (if has_calls then spec.shadow_space_bytes else 0);
+  (raw + spec.stack_align - 1) div spec.stack_align * spec.stack_align else #divByZero -> raw
+}
+
+/// Applies the platform external symbol prefix.
+///
+/// ## Params
+/// - [spec]: Target ABI table.
+/// - [name]: Unprefixed symbol name.
+abi_mangle(spec: AbiSpec, name: Utf8String) -> Utf8String = spec.symbol_prefix ++ name;
+
+/// Folds every [AbiSpec] table into a deterministic signature, checking the §7.3 mandatory rules.
+///
+/// ## Returns
+/// Number of targets meeting their rules (`7`) times `1000` plus the summed register-table lengths.
+abi_self_check() -> int {
+  r = loop i {
+    initial .acc = 0;
+    initial .ok = 0;
+    while i < 7;
+    s = abi_spec_for(target_from_index(if i is int[0..=6] then i else 0));
+    win64_ok = s.profile != #win64
+      || s.shadow_space_bytes == 32
+        && s.callee_saved_vec.len == 10
+        && abi_word_passing(s, true) == #hiddenPtr
+        && abi_word_passing(s, false) == #regPair
+        && abi_effective_arg_gpr(s, true).len == 3;
+    x18_ok = !(s.profile == #appleArm64 || s.profile == #winArm64) || contains(s.reserved_regs, 18);
+    pre_ok = (s.os == #macos) == (abi_mangle(s, "main") == "_main");
+    seh_ok = s.emit_seh_unwind == (s.os == #windows) && abi_needs_stack_probe(s, 4096);
+    frame_ok = abi_frame_bytes(s, 8, true) mod 16 == 0;
+    ok' = ok + (if win64_ok && x18_ok && pre_ok && seh_ok && frame_ok then 1 else 0);
+    acc' = acc + s.arg_gpr.len + s.callee_saved_gpr.len + s.callee_saved_vec.len + s.reserved_regs.len;
+  };
+  r.ok * 1000 + r.acc
+}

@@ -1,0 +1,331 @@
+//! Structured x86-64 / AArch64 relocation resolution and in-place instruction patching shared by the ELF64,
+//! Mach-O 64, and PE32+/COFF linkers, plus AArch64 `±128 MiB` branch-range veneer planning.
+//!
+//! Pure module (`PortCaps = []`). Every patch is range-checked (`#relocOverflow`) and writes through `RC=1`
+//! in-place byte updates.
+
+import link_bytes.{align_up, append, fill, gb, patch_u32, patch_u64, read_u32, sb};
+
+import unit_image.{
+  GcResult,
+  SEC_TEXT,
+  SectLayout,
+  R_A64_ABS64,
+  R_A64_CALL26,
+  R_A64_GOTPAGE21,
+  R_A64_GOTPAGEOFF12,
+  R_A64_JUMP26,
+  R_A64_LDST64_LO12,
+  R_A64_PAGE21,
+  R_A64_PAGEOFF12,
+  R_X64_ABS64,
+  R_X64_GOTPCREL,
+  R_X64_PC32,
+  R_X64_PLT32,
+  TGT_IMPORT,
+  UnitImage,
+};
+
+/// Resolved addresses every relocation may reference.
+///
+/// ## Fields
+/// - [atom_addr]: Virtual address per atom.
+/// - [atom_got]: GOT slot address per atom (`0` when the atom has no slot).
+/// - [imp_call]: Branch target per import (stub / thunk address).
+/// - [imp_slot]: GOT / IAT slot address per import.
+/// - [veneer]: Veneer address per relocation (`0` when the branch reaches directly).
+struct LinkSyms { atom_addr: [int], atom_got: [int], imp_call: [int], imp_slot: [int], veneer: [int] }
+
+/// Whether a relocation kind is a 26-bit AArch64 branch.
+///
+/// ## Params
+/// - [k]: Relocation kind.
+is_branch26(k: int) -> bool = k == R_A64_CALL26 || k == R_A64_JUMP26;
+
+/// Whether a relocation kind addresses a GOT / IAT slot rather than the symbol itself.
+///
+/// ## Params
+/// - [k]: Relocation kind.
+is_got_kind(k: int) -> bool = k == R_X64_GOTPCREL || k == R_A64_GOTPAGE21 || k == R_A64_GOTPAGEOFF12;
+
+/// Whether a relocation kind writes an absolute 64-bit pointer.
+///
+/// ## Params
+/// - [k]: Relocation kind.
+is_abs64(k: int) -> bool = k == R_X64_ABS64 || k == R_A64_ABS64;
+
+/// Symbol value `S` of relocation [r] under the slot / stub / veneer rules of §7.5.
+///
+/// ## Params
+/// - [img]: Image.
+/// - [syms]: Resolved address tables.
+/// - [r]: Relocation id.
+reloc_symbol(img: UnitImage, syms: LinkSyms, r: int) -> int {
+  k = gb(img.rel_kind, r);
+  t = gb(img.rel_tgt, r);
+  ven = gb(syms.veneer, r);
+  if ven != 0 { ven } else if gb(img.rel_ext, r) == TGT_IMPORT {
+    if k == R_X64_PLT32 || is_branch26(k) then gb(syms.imp_call, t) else gb(syms.imp_slot, t)
+  } else if is_got_kind(k) { gb(syms.atom_got, t) } else { gb(syms.atom_addr, t) }
+}
+
+/// Page base (`x & ~0xFFF`) used by `ADRP`.
+///
+/// ## Params
+/// - [x]: Address.
+local page_of(x: int) -> int = x - bitAnd(x, 4095);
+
+/// Rewrites the immediate of an AArch64 instruction word under a mask.
+///
+/// ## Params
+/// - [buf]: Section bytes.
+/// - [pos]: Instruction offset.
+/// - [keep]: Mask of preserved instruction bits.
+/// - [field]: Pre-shifted immediate bits.
+local a64_rewrite(buf: [int], pos: int, keep: int, field: int) -> [int] = patch_u32(
+  buf,
+  pos,
+  bitAnd(read_u32(buf, pos), keep) + field,
+);
+
+/// Patches one relocation site `buf[pos..]` with place address [p], symbol [s], and addend [a].
+///
+/// ## Params
+/// - [buf]: Section bytes.
+/// - [pos]: Byte offset of the fixup inside [buf].
+/// - [p]: Virtual address of the fixup.
+/// - [kind]: Relocation kind.
+/// - [s]: Symbol value.
+/// - [a]: Addend.
+reloc_patch(buf: [int], pos: int, p: int, kind: int, s: int, a: int) -> [int] | #relocOverflow {
+  v = s + a - p;
+  sa = s + a;
+  if kind == R_X64_PC32 || kind == R_X64_PLT32 || kind == R_X64_GOTPCREL {
+    if v < -2147483648 || v > 2147483647 then #relocOverflow else patch_u32(buf, pos, bitAnd(v, 4294967295))
+  } else if is_abs64(kind) { patch_u64(buf, pos, sa) } else if is_branch26(kind) {
+    if bitAnd(v, 3) != 0 || v < -134217728 || v >= 134217728 { #relocOverflow } else {
+      a64_rewrite(buf, pos, 4227858432, bitAnd(shr(v, 2), 67108863))
+    }
+  } else if kind == R_A64_PAGE21 || kind == R_A64_GOTPAGE21 {
+    pd = page_of(sa) - page_of(p);
+    imm = shr(pd, 12);
+    if imm < -1048576 || imm >= 1048576 { #relocOverflow } else {
+      a64_rewrite(buf, pos, 2667577375, shl(bitAnd(imm, 3), 29) + shl(bitAnd(shr(imm, 2), 524287), 5))
+    }
+  } else if kind == R_A64_PAGEOFF12 {
+    a64_rewrite(buf, pos, 4290774015, shl(bitAnd(sa, 4095), 10))
+  } else if kind == R_A64_LDST64_LO12 || kind == R_A64_GOTPAGEOFF12 {
+    if bitAnd(sa, 7) != 0 then #relocOverflow else a64_rewrite(
+      buf,
+      pos,
+      4290774015,
+      shl(shr(bitAnd(sa, 4095), 3), 10),
+    )
+  } else { #relocOverflow }
+}
+
+/// Applies every relocation whose containing atom was placed in section bytes [buf] at [base].
+///
+/// ## Params
+/// - [img]: Image.
+/// - [gc]: Reachability result.
+/// - [sect]: Section class whose atoms live in [buf].
+/// - [base]: Virtual address of `buf[0]`.
+/// - [buf]: Section bytes.
+/// - [syms]: Resolved address tables.
+apply_section_relocs(img: UnitImage, gc: GcResult, sect: int, base: int, buf: [int], syms: LinkSyms) -> [int]
+  | #relocOverflow = loop r {
+  initial .out: [int] | #relocOverflow = buf;
+  while r < img.rel_kind.len;
+  at = gb(img.rel_atom, r);
+  take = gb(gc.atom_live, at) == 1 && gb(img.atom_sect, at) == sect;
+  if take {
+    p = gb(syms.atom_addr, at) + gb(img.rel_off, r);
+    out' = match out {
+      #relocOverflow -> #relocOverflow,
+      cur -> reloc_patch(
+        cur,
+        p - base,
+        p,
+        gb(img.rel_kind, r),
+        reloc_symbol(img, syms, r),
+        if gb(syms.veneer, r) != 0 then 0 else gb(img.rel_add, r),
+      ),
+    };
+  };
+}.out;
+
+/// Marks every live 26-bit branch whose worst-case distance (`|S - P|` plus [slack]) exceeds [limit].
+///
+/// ## Params
+/// - [img]: Image.
+/// - [gc]: Reachability result.
+/// - [syms]: Provisional address tables (veneers unset).
+/// - [limit]: Branch reach in bytes (`2^27` on AArch64; smaller values exercise veneer synthesis).
+/// - [slack]: Conservative growth allowance for later veneer insertion.
+///
+/// ## Returns
+/// `1` per relocation that requires a veneer.
+plan_veneers(img: UnitImage, gc: GcResult, syms: LinkSyms, limit: int, slack: int) -> [int] = loop r {
+  initial .need: [int] = [];
+  while r < img.rel_kind.len;
+  at = gb(img.rel_atom, r);
+  k = gb(img.rel_kind, r);
+  p = gb(syms.atom_addr, at) + gb(img.rel_off, r);
+  d = reloc_symbol(img, syms, r) + gb(img.rel_add, r) - p;
+  far = gb(gc.atom_live, at) == 1 && is_branch26(k) && (d + slack >= limit || d - slack < 0 - limit);
+  need' = need.push(if far then 1 else 0);
+}.need;
+
+/// Encodes one 16-byte AArch64 veneer `adrp x16, T; add x16, x16, :lo12:T; br x16; nop` at [at].
+///
+/// ## Params
+/// - [at]: Veneer virtual address.
+/// - [target]: Final branch destination.
+veneer_bytes(at: int, target: int) -> [int] {
+  raw = [16, 0, 0, 144, 16, 2, 0, 145, 0, 2, 31, 214, 31, 32, 3, 213];
+  p1 = reloc_patch(raw, 0, at, R_A64_PAGE21, target, 0) else #relocOverflow -> raw;
+  reloc_patch(p1, 4, at + 4, R_A64_PAGEOFF12, target, 0) else #relocOverflow -> p1
+}
+
+/// Text layout with per-atom veneer islands.
+///
+/// ## Fields
+/// - [lay]: Laid-out `.text` section (islands zero-filled until [write_veneers]).
+/// - [ven]: Veneer address per relocation (`0` when the branch reaches directly).
+struct TextLayout { lay: SectLayout, ven: [int] }
+
+/// Lays out live code atoms at [base] and reserves a 16-byte veneer island directly after every atom per
+/// relocation flagged in [need], so each veneer stays within reach of its branch.
+///
+/// ## Params
+/// - [img]: Image.
+/// - [gc]: Reachability result.
+/// - [need]: `1` per relocation requiring a veneer (from [plan_veneers]).
+/// - [base]: `.text` start address.
+/// - [addr_in]: Per-atom address table.
+layout_text_islands(img: UnitImage, gc: GcResult, need: [int], base: int, addr_in: [int]) -> TextLayout {
+  na = img.atom_sect.len;
+  // Rank of each flagged relocation inside its atom's island (`O(relocs)` running counters).
+  ranks = loop r {
+    initial .cnt = fill(na, 0);
+    initial .rank: [int] = [];
+    while r < img.rel_kind.len;
+    a = gb(img.rel_atom, r);
+    hit = gb(need, r) == 1;
+    rank' = rank.push(if hit then gb(cnt, a) else 0);
+    cnt' = if hit then sb(cnt, a, gb(cnt, a) + 1) else cnt;
+  };
+  placed = loop i {
+    initial .order: [int] = [];
+    initial .addr = addr_in;
+    initial .island = fill(na, 0);
+    initial .bytes: [int] = [];
+    while i < na;
+    take = gb(gc.atom_live, i) == 1 && gb(img.atom_sect, i) == SEC_TEXT;
+    if take {
+      at = align_up(bytes.len, gb(img.atom_align, i));
+      st = gb(img.atom_start, i);
+      body = loop k {
+        initial .b = append(bytes, fill(at - bytes.len, 0));
+        while k < gb(img.atom_size, i);
+        b' = b.push(gb(img.bytes, st + k));
+      }.b;
+      isl = align_up(body.len, 4);
+      order' = order.push(i);
+      addr' = sb(addr, i, base + at);
+      island' = sb(island, i, base + isl);
+      bytes' = append(body, fill(isl - body.len + 16 * gb(ranks.cnt, i), 0));
+    };
+  };
+  ven = loop r {
+    initial .v: [int] = [];
+    while r < img.rel_kind.len;
+    a = gb(img.rel_atom, r);
+    v' = v.push(if gb(need, r) == 1 then gb(placed.island, a) + 16 * gb(ranks.rank, r) else 0);
+  }.v;
+  TextLayout(
+    lay: SectLayout(order: placed.order, addr: placed.addr, bytes: placed.bytes, size: placed.bytes.len),
+    ven:,
+  )
+}
+
+/// Writes every veneer body into `.text` once final symbol addresses are known.
+///
+/// ## Params
+/// - [img]: Image.
+/// - [syms]: Final address tables (with veneers).
+/// - [text]: `.text` bytes.
+/// - [base]: `.text` start address.
+write_veneers(img: UnitImage, syms: LinkSyms, text: [int], base: int) -> [int] {
+  direct = syms with { veneer = fill(img.rel_kind.len, 0) };
+  loop r {
+    initial .out = text;
+    while r < img.rel_kind.len;
+    at = gb(syms.veneer, r);
+    if at != 0 {
+      vb = veneer_bytes(at, reloc_symbol(img, direct, r) + gb(img.rel_add, r));
+      out' = loop k {
+        initial .o = out;
+        while k < 16;
+        o' = sb(o, at - base + k, gb(vb, k));
+      }.o;
+    };
+  }.out
+}
+
+/// GOT slot assignment for local atoms reached through GOT-indirect relocations.
+///
+/// ## Fields
+/// - [slot_of]: Slot ordinal per atom (meaningful only where [has_slot] is `1`).
+/// - [has_slot]: `1` per atom owning a GOT slot.
+/// - [count]: Number of slots.
+struct GotPlan { slot_of: [int], has_slot: [int], count: int }
+
+/// Assigns one 8-byte GOT slot per distinct live local atom targeted by a GOT-indirect relocation.
+///
+/// ## Params
+/// - [img]: Image.
+/// - [gc]: Reachability result.
+plan_local_got(img: UnitImage, gc: GcResult) -> GotPlan {
+  r = loop i {
+    initial .slot_of = fill(img.atom_sect.len, 0);
+    initial .has_slot = fill(img.atom_sect.len, 0);
+    initial .count = 0;
+    while i < img.rel_kind.len;
+    t = gb(img.rel_tgt, i);
+    fresh = gb(gc.atom_live, gb(img.rel_atom, i)) == 1
+      && is_got_kind(gb(img.rel_kind, i))
+      && gb(img.rel_ext, i) != TGT_IMPORT
+      && gb(has_slot, t) == 0;
+    if fresh {
+      slot_of' = sb(slot_of, t, count);
+      has_slot' = sb(has_slot, t, 1);
+      count' = count + 1;
+    };
+  };
+  GotPlan(slot_of: r.slot_of, has_slot: r.has_slot, count: r.count)
+}
+
+/// GOT slot address per atom for a GOT placed at [got_base] (`0` for atoms without a slot).
+///
+/// ## Params
+/// - [plan]: GOT plan.
+/// - [got_base]: Address of slot `0`.
+got_addrs(plan: GotPlan, got_base: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < plan.has_slot.len;
+  out' = out.push(if gb(plan.has_slot, i) == 1 then got_base + 8 * gb(plan.slot_of, i) else 0);
+}.out;
+
+/// Encodes one import stub / thunk (`jmp [rip + slot]` or `adrp x16; ldr x16, [x16, lo12]; br x16`) at [at].
+///
+/// ## Params
+/// - [a64]: AArch64 encoding when `true`.
+/// - [at]: Stub virtual address.
+/// - [slot]: GOT / IAT slot address.
+import_stub(a64: bool, at: int, slot: int) -> [int] = if a64 {
+  raw = [16, 0, 0, 144, 16, 2, 64, 249, 0, 2, 31, 214];
+  p1 = reloc_patch(raw, 0, at, R_A64_PAGE21, slot, 0) else #relocOverflow -> [];
+  reloc_patch(p1, 4, at + 4, R_A64_LDST64_LO12, slot, 0) else #relocOverflow -> []
+} else { reloc_patch([255, 37, 0, 0, 0, 0], 2, at + 2, R_X64_PC32, slot, -4) else #relocOverflow -> [] };

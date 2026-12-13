@@ -1,0 +1,395 @@
+//! Windows `x86_64-windows` and `aarch64-windows` demonstration `UnitImage`s exercising PE32+ IAT calls,
+//! thunks, ASLR base relocations, `--gc-sections`, and SEH `.pdata`/`.xdata` unwind descriptors.
+//!
+//! Pure module (`PortCaps = []`).
+
+import link_bytes.{push_u64};
+
+import link_demos.{add_common_data, words_le};
+
+import unit_image.{
+  LIB_BCRYPT,
+  LIB_KERNEL32,
+  LIB_NTDLL,
+  LIB_WS2_32,
+  R_A64_ABS64,
+  R_A64_CALL26,
+  R_A64_GOTPAGE21,
+  R_A64_GOTPAGEOFF12,
+  R_A64_LDST64_LO12,
+  R_A64_PAGE21,
+  R_A64_PAGEOFF12,
+  R_X64_ABS64,
+  R_X64_GOTPCREL,
+  R_X64_PC32,
+  R_X64_PLT32,
+  SEC_DATA,
+  SEC_TEXT,
+  TGT_ATOM,
+  TGT_IMPORT,
+  UnitImage,
+  ui_add_atom,
+  ui_add_import,
+  ui_add_reloc,
+  ui_add_root,
+  ui_add_unwind,
+  ui_set_entry,
+  unit_image_new,
+};
+
+/// Standard OS DLL imports shared by both Windows demos (`#0..#2` kernel32, `#3` ws2_32, `#4` bcrypt, `#5`
+/// ntdll, `#6` dead kernel32 `Sleep`).
+///
+/// ## Params
+/// - [img]: Image under construction.
+local add_windows_imports(img: UnitImage) -> UnitImage {
+  k = ui_add_import(
+    ui_add_import(ui_add_import(img, LIB_KERNEL32, "GetStdHandle", 0), LIB_KERNEL32, "WriteFile", 0),
+    LIB_KERNEL32,
+    "ExitProcess",
+    0,
+  );
+  o = ui_add_import(
+    ui_add_import(ui_add_import(k, LIB_WS2_32, "WSAStartup", 0), LIB_BCRYPT, "BCryptGenRandom", 0),
+    LIB_NTDLL,
+    "RtlGetVersion",
+    0,
+  );
+  ui_add_import(o, LIB_KERNEL32, "Sleep", 0)
+}
+
+/// `x86_64-windows` program: `GetStdHandle` + `WriteFile` via `call [rip + IAT]`, `ExitProcess` via a thunk.
+demo_x64_windows() -> UnitImage {
+  // main: push rbp; mov rbp, rsp; sub rsp, 48; mov ecx, -11; call [GetStdHandle]; mov rcx, rax; lea rdx,
+  // [msg]; mov r9, [msg_len@GOT]; mov r8d, [r9]; lea r9, [rsp+40]; mov qword [rsp+32], 0; call [WriteFile];
+  // mov rax, [ptr_table]; lea rcx, [msg]; cmp rax, rcx; mov ecx, 42; mov edx, 1; cmovne ecx, edx; call
+  // ExitProcess; int3
+  main = [
+    85,
+    72,
+    137,
+    229,
+    72,
+    131,
+    236,
+    48,
+    185,
+    245,
+    255,
+    255,
+    255,
+    255,
+    21,
+    0,
+    0,
+    0,
+    0,
+    72,
+    137,
+    193,
+    72,
+    141,
+    21,
+    0,
+    0,
+    0,
+    0,
+    76,
+    139,
+    13,
+    0,
+    0,
+    0,
+    0,
+    69,
+    139,
+    1,
+    76,
+    141,
+    76,
+    36,
+    40,
+    72,
+    199,
+    68,
+    36,
+    32,
+    0,
+    0,
+    0,
+    0,
+    255,
+    21,
+    0,
+    0,
+    0,
+    0,
+    72,
+    139,
+    5,
+    0,
+    0,
+    0,
+    0,
+    72,
+    141,
+    13,
+    0,
+    0,
+    0,
+    0,
+    72,
+    57,
+    200,
+    185,
+    42,
+    0,
+    0,
+    0,
+    186,
+    1,
+    0,
+    0,
+    0,
+    15,
+    69,
+    202,
+    232,
+    0,
+    0,
+    0,
+    0,
+    204,
+  ];
+  i0 = ui_add_atom(unit_image_new(#x86_64), "main", SEC_TEXT, main, 16, 0);
+  i1 = add_windows_imports(add_common_data(i0, "x86_64-windows", R_X64_ABS64));
+  // helper (live through `fn_table`): sub rsp, 40; call [WSAStartup]; call [BCryptGenRandom]; call
+  // [RtlGetVersion]; add rsp, 40; ret
+  helper = [
+    72,
+    131,
+    236,
+    40,
+    255,
+    21,
+    0,
+    0,
+    0,
+    0,
+    255,
+    21,
+    0,
+    0,
+    0,
+    0,
+    255,
+    21,
+    0,
+    0,
+    0,
+    0,
+    72,
+    131,
+    196,
+    40,
+    195,
+  ];
+  i2 = ui_add_atom(
+    ui_add_atom(i1, "helper", SEC_TEXT, helper, 16, 0),
+    "fn_table",
+    SEC_DATA,
+    push_u64([], 0),
+    8,
+    0,
+  );
+  i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, [255, 21, 0, 0, 0, 0, 195], 16, 0);
+  r0 = ui_add_reloc(
+    ui_add_reloc(i3, 0, 15, R_X64_PC32, 0, TGT_IMPORT, -4),
+    0,
+    25,
+    R_X64_PC32,
+    1,
+    TGT_ATOM,
+    -4,
+  );
+  r1 = ui_add_reloc(
+    ui_add_reloc(r0, 0, 32, R_X64_GOTPCREL, 2, TGT_ATOM, -4),
+    0,
+    55,
+    R_X64_PC32,
+    1,
+    TGT_IMPORT,
+    -4,
+  );
+  r2 = ui_add_reloc(ui_add_reloc(r1, 0, 62, R_X64_PC32, 3, TGT_ATOM, -4), 0, 69, R_X64_PC32, 1, TGT_ATOM, -4);
+  r3 = ui_add_reloc(
+    ui_add_reloc(r2, 0, 90, R_X64_PLT32, 2, TGT_IMPORT, -4),
+    5,
+    6,
+    R_X64_PC32,
+    3,
+    TGT_IMPORT,
+    -4,
+  );
+  r4 = ui_add_reloc(
+    ui_add_reloc(r3, 5, 12, R_X64_PC32, 4, TGT_IMPORT, -4),
+    5,
+    18,
+    R_X64_PC32,
+    5,
+    TGT_IMPORT,
+    -4,
+  );
+  r5 = ui_add_reloc(ui_add_reloc(r4, 6, 0, R_X64_ABS64, 5, TGT_ATOM, 0), 7, 2, R_X64_PC32, 6, TGT_IMPORT, -4);
+  ui_set_entry(ui_add_root(ui_add_unwind(ui_add_unwind(r5, 0, 8, 48, 1), 5, 4, 40, 0), 6), 0)
+}
+
+/// `aarch64-windows` program: `adrp/ldr/blr x16` IAT calls, `bl` through IAT thunks, and SEH `.xdata`.
+demo_a64_windows() -> UnitImage {
+  // main: stp; mov x29, sp; sub sp, sp, #32; mov w0, #-11; adrp/ldr/blr GetStdHandle; adrp/add x1 = msg;
+  // adrp/ldr x9 = msg_len@GOT; ldr w2, [x9]; add x3, sp, #16; mov x4, #0; bl WriteFile; adrp/ldr x10 =
+  // ptr_table[0]; adrp/add x11 = msg; cmp; mov x0, #42; mov x12, #1; csel; bl ExitProcess; mov sp, x29; ldp;
+  // ret
+  main = words_le(
+    [
+      2847898621,
+      2432697341,
+      3506471935,
+      310378816,
+      2415919120,
+      4181721616,
+      3594453504,
+      2415919105,
+      2432696353,
+      2415919113,
+      4181721385,
+      3107979554,
+      2432713699,
+      3531603972,
+      2483027968,
+      2415919113,
+      4181721386,
+      2415919115,
+      2432696683,
+      3943367007,
+      3531605312,
+      3531604012,
+      2592866304,
+      2483027968,
+      2432697279,
+      2831252477,
+      3596551104,
+    ],
+  );
+  i0 = ui_add_atom(unit_image_new(#aarch64), "main", SEC_TEXT, main, 16, 0);
+  i1 = add_windows_imports(add_common_data(i0, "aarch64-windows", R_A64_ABS64));
+  // helper: stp; mov x29, sp; adrp/ldr/blr WSAStartup; adrp/ldr/blr BCryptGenRandom; bl RtlGetVersion; ldp;
+  // ret
+  helper = words_le(
+    [
+      2847898621,
+      2432697341,
+      2415919120,
+      4181721616,
+      3594453504,
+      2415919120,
+      4181721616,
+      3594453504,
+      2483027968,
+      2831252477,
+      3596551104,
+    ],
+  );
+  i2 = ui_add_atom(
+    ui_add_atom(i1, "helper", SEC_TEXT, helper, 16, 0),
+    "fn_table",
+    SEC_DATA,
+    push_u64([], 0),
+    8,
+    0,
+  );
+  i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, words_le([2483027968, 3596551104]), 16, 0);
+  r0 = ui_add_reloc(
+    ui_add_reloc(i3, 0, 16, R_A64_PAGE21, 0, TGT_IMPORT, 0),
+    0,
+    20,
+    R_A64_LDST64_LO12,
+    0,
+    TGT_IMPORT,
+    0,
+  );
+  r1 = ui_add_reloc(
+    ui_add_reloc(r0, 0, 28, R_A64_PAGE21, 1, TGT_ATOM, 0),
+    0,
+    32,
+    R_A64_PAGEOFF12,
+    1,
+    TGT_ATOM,
+    0,
+  );
+  r2 = ui_add_reloc(
+    ui_add_reloc(r1, 0, 36, R_A64_GOTPAGE21, 2, TGT_ATOM, 0),
+    0,
+    40,
+    R_A64_GOTPAGEOFF12,
+    2,
+    TGT_ATOM,
+    0,
+  );
+  r3 = ui_add_reloc(
+    ui_add_reloc(r2, 0, 56, R_A64_CALL26, 1, TGT_IMPORT, 0),
+    0,
+    60,
+    R_A64_PAGE21,
+    3,
+    TGT_ATOM,
+    0,
+  );
+  r4 = ui_add_reloc(
+    ui_add_reloc(r3, 0, 64, R_A64_LDST64_LO12, 3, TGT_ATOM, 0),
+    0,
+    68,
+    R_A64_PAGE21,
+    1,
+    TGT_ATOM,
+    0,
+  );
+  r5 = ui_add_reloc(
+    ui_add_reloc(r4, 0, 72, R_A64_PAGEOFF12, 1, TGT_ATOM, 0),
+    0,
+    92,
+    R_A64_CALL26,
+    2,
+    TGT_IMPORT,
+    0,
+  );
+  r6 = ui_add_reloc(
+    ui_add_reloc(r5, 5, 8, R_A64_PAGE21, 3, TGT_IMPORT, 0),
+    5,
+    12,
+    R_A64_LDST64_LO12,
+    3,
+    TGT_IMPORT,
+    0,
+  );
+  r7 = ui_add_reloc(
+    ui_add_reloc(r6, 5, 20, R_A64_PAGE21, 4, TGT_IMPORT, 0),
+    5,
+    24,
+    R_A64_LDST64_LO12,
+    4,
+    TGT_IMPORT,
+    0,
+  );
+  r8 = ui_add_reloc(
+    ui_add_reloc(r7, 5, 32, R_A64_CALL26, 5, TGT_IMPORT, 0),
+    6,
+    0,
+    R_A64_ABS64,
+    5,
+    TGT_ATOM,
+    0,
+  );
+  r9 = ui_add_reloc(r8, 7, 0, R_A64_CALL26, 6, TGT_IMPORT, 0);
+  ui_set_entry(ui_add_root(ui_add_unwind(ui_add_unwind(r9, 0, 12, 48, 1), 5, 8, 16, 1), 6), 0)
+}

@@ -1,0 +1,205 @@
+//! Mach-O 64 header and load-command serializer for the built-in Mach-O linker (`mach_header_64`,
+//! `LC_SEGMENT_64` + `section_64`, `LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`, `LC_SYMTAB`,
+//! `LC_DYSYMTAB`, `LC_LOAD_DYLINKER`, `LC_UUID`, `LC_BUILD_VERSION`, `LC_MAIN`, `LC_LOAD_DYLIB`,
+//! `LC_CODE_SIGNATURE`).
+//!
+//! Pure module (`PortCaps = []`).
+
+import link_bytes.{align_up, gb, pad_len, push_cstr, push_fixed_str, push_u32, push_u64};
+
+import macho64_fixups.{MACHO_BASE, MACHO_PAGE};
+
+/// End of the header + 15 load commands (`32 + 1152`), where `__text` starts.
+MACHO_HDR_END = 1184;
+
+/// Fully planned Mach-O image contents.
+///
+/// ## Fields
+/// - [a64]: `CPU_TYPE_ARM64` when `true`, else `CPU_TYPE_X86_64`.
+/// - [entry_off]: `LC_MAIN` entry offset from the Mach-O header.
+/// - [text_size]: `__text` size.
+/// - [stubs_off]: `__stubs` file offset.
+/// - [stub_sz]: Bytes per stub.
+/// - [nstubs]: Stub count.
+/// - [const_off]: `__const` file offset.
+/// - [const_size]: `__const` size.
+/// - [text_seg]: `__TEXT` file / VM size.
+/// - [text_blob]: Bytes from `__text` start through `__const` end.
+/// - [dc_size]: `__DATA_CONST` file / VM size.
+/// - [got]: `__got` bytes holding chained binds / rebases.
+/// - [d_file]: `__DATA` file size.
+/// - [d_vm]: `__DATA` VM size.
+/// - [data]: `__data` bytes holding chained rebases.
+/// - [bss_va]: `__bss` address.
+/// - [bss_size]: `__bss` size.
+/// - [fixups]: `LC_DYLD_CHAINED_FIXUPS` payload.
+/// - [uuid]: Content digest whose first 16 bytes seed `LC_UUID`.
+/// - [ident]: Code-signature identifier.
+struct MachoLayout {
+  a64: bool,
+  entry_off: int,
+  text_size: int,
+  stubs_off: int,
+  stub_sz: int,
+  nstubs: int,
+  const_off: int,
+  const_size: int,
+  text_seg: int,
+  text_blob: [int],
+  dc_size: int,
+  got: [int],
+  d_file: int,
+  d_vm: int,
+  data: [int],
+  bss_va: int,
+  bss_size: int,
+  fixups: [int],
+  uuid: [int],
+  ident: Utf8String,
+}
+
+/// Appends an `LC_SEGMENT_64` header (`cmdsize = 72 + 80 * nsects`).
+///
+/// ## Params
+/// - [buf]: Output buffer.
+/// - [name]: Segment name.
+/// - [va]: `vmaddr`.
+/// - [vmsize]: `vmsize`.
+/// - [off]: `fileoff`.
+/// - [filesize]: `filesize`.
+/// - [prot]: `maxprot` and `initprot`.
+/// - [nsects]: Section count.
+/// - [flags]: Segment flags (`SG_READ_ONLY = 0x10`).
+local seg64(
+  buf: [int],
+  name: Utf8String,
+  va: int,
+  vmsize: int,
+  off: int,
+  filesize: int,
+  prot: int,
+  nsects: int,
+  flags: int,
+) -> [int] {
+  b0 = push_fixed_str(push_u32(push_u32(buf, 25), 72 + 80 * nsects), name, 16);
+  b1 = push_u64(push_u64(push_u64(push_u64(b0, va), vmsize), off), filesize);
+  push_u32(push_u32(push_u32(push_u32(b1, prot), prot), nsects), flags)
+}
+
+/// Appends a `section_64`.
+///
+/// ## Params
+/// - [buf]: Output buffer.
+/// - [sect]: Section name.
+/// - [seg]: Segment name.
+/// - [addr]: Address.
+/// - [size]: Size.
+/// - [off]: File offset (`0` for zero-fill).
+/// - [align]: Log2 alignment.
+/// - [flags]: Type and attribute flags.
+/// - [r2]: `reserved2` (stub size for `S_SYMBOL_STUBS`).
+local sect64(
+  buf: [int],
+  sect: Utf8String,
+  seg: Utf8String,
+  addr: int,
+  size: int,
+  off: int,
+  align: int,
+  flags: int,
+  r2: int,
+) -> [int] {
+  b0 = push_fixed_str(push_fixed_str(buf, sect, 16), seg, 16);
+  b1 = push_u32(push_u32(push_u64(push_u64(b0, addr), size), off), align);
+  push_u32(push_u32(push_u32(push_u32(push_u32(push_u32(b1, 0), 0), flags), 0), r2), 0)
+}
+
+/// Appends a 16-byte `linkedit_data_command`.
+///
+/// ## Params
+/// - [buf]: Output buffer.
+/// - [cmd]: Load-command id.
+/// - [off]: `dataoff`.
+/// - [size]: `datasize`.
+local ledata(buf: [int], cmd: int, off: int, size: int) -> [int] = push_u32(
+  push_u32(push_u32(push_u32(buf, cmd), 16), off),
+  size,
+);
+
+/// Appends the five segment commands with their sections.
+///
+/// ## Params
+/// - [buf]: Output buffer after `mach_header_64`.
+/// - [l]: Planned layout.
+/// - [le_off]: `__LINKEDIT` file offset.
+/// - [le_size]: `__LINKEDIT` file size.
+local macho_segments(buf: [int], l: MachoLayout, le_off: int, le_size: int) -> [int] {
+  dc_off = l.text_seg;
+  d_off = dc_off + l.dc_size;
+  s0 = seg64(buf, "__PAGEZERO", 0, MACHO_BASE, 0, 0, 0, 0, 0);
+  s1 = seg64(s0, "__TEXT", MACHO_BASE, l.text_seg, 0, l.text_seg, 5, 3, 0);
+  t1 = sect64(
+    s1,
+    "__text",
+    "__TEXT",
+    MACHO_BASE + MACHO_HDR_END,
+    l.text_size,
+    MACHO_HDR_END,
+    4,
+    2147484672,
+    0,
+  );
+  t2 = sect64(
+    t1,
+    "__stubs",
+    "__TEXT",
+    MACHO_BASE + l.stubs_off,
+    l.nstubs * l.stub_sz,
+    l.stubs_off,
+    if l.a64 then 2 else 1,
+    2147484680,
+    l.stub_sz,
+  );
+  t3 = sect64(t2, "__const", "__TEXT", MACHO_BASE + l.const_off, l.const_size, l.const_off, 4, 0, 0);
+  s2 = seg64(t3, "__DATA_CONST", MACHO_BASE + dc_off, l.dc_size, dc_off, l.dc_size, 3, 1, 16);
+  g1 = sect64(s2, "__got", "__DATA_CONST", MACHO_BASE + dc_off, l.got.len, dc_off, 3, 6, 0);
+  s3 = seg64(g1, "__DATA", MACHO_BASE + d_off, l.d_vm, d_off, l.d_file, 3, 2, 0);
+  d1 = sect64(s3, "__data", "__DATA", MACHO_BASE + d_off, l.data.len, d_off, 3, 0, 0);
+  d2 = sect64(d1, "__bss", "__DATA", l.bss_va, l.bss_size, 0, 4, 1, 0);
+  seg64(d2, "__LINKEDIT", MACHO_BASE + le_off, align_up(le_size, MACHO_PAGE), le_off, le_size, 1, 0, 0)
+}
+
+/// Serializes `mach_header_64` plus all 15 load commands (`sizeofcmds = 1152`).
+///
+/// ## Params
+/// - [l]: Planned layout.
+/// - [le_off]: `__LINKEDIT` file offset.
+/// - [sig_off]: Code-signature file offset.
+/// - [sig_size]: Code-signature size.
+macho_load_commands(l: MachoLayout, le_off: int, sig_off: int, sig_size: int) -> [int] {
+  cpu = if l.a64 then 16777228 else 16777223;
+  // MH_MAGIC_64, cputype, cpusubtype, MH_EXECUTE, ncmds, sizeofcmds, NOUNDEFS|DYLDLINK|TWOLEVEL|PIE.
+  h = push_u32(push_u32(push_u32(push_u32(push_u32([], 4277009103), cpu), if l.a64 then 0 else 3), 2), 15);
+  h2 = push_u32(push_u32(push_u32(h, 1152), 2097285), 0);
+  segs = macho_segments(h2, l, le_off, sig_off + sig_size - le_off);
+  trie_off = le_off + l.fixups.len;
+  c1 = ledata(ledata(segs, 2147483700, le_off, l.fixups.len), 2147483699, trie_off, 8);
+  c2 = push_u32(
+    push_u32(push_u32(push_u32(push_u32(push_u32(c1, 2), 24), trie_off + 8), 0), trie_off + 8),
+    8,
+  );
+  c3 = pad_len(push_u32(push_u32(c2, 11), 80), c2.len + 80);
+  c4 = pad_len(push_cstr(push_u32(push_u32(push_u32(c3, 14), 32), 12), "/usr/lib/dyld"), c3.len + 32);
+  uuid = loop i {
+    initial .o = push_u32(push_u32(c4, 27), 24);
+    while i < 16;
+    b = gb(l.uuid, i);
+    o' = o.push(if i == 6 then 128 + bitAnd(b, 15) else if i == 8 then 128 + bitAnd(b, 63) else b);
+  }.o;
+  // LC_BUILD_VERSION: PLATFORM_MACOS, minos = sdk = 12.0.0, ntools = 0.
+  c5 = push_u32(push_u32(push_u32(push_u32(push_u32(push_u32(uuid, 50), 24), 1), 786432), 786432), 0);
+  c6 = push_u64(push_u64(push_u32(push_u32(c5, 2147483688), 24), l.entry_off), 0);
+  dl0 = push_u32(push_u32(push_u32(push_u32(push_u32(push_u32(c6, 12), 56), 24), 2), 84698117), 65536);
+  c7 = pad_len(push_cstr(dl0, "/usr/lib/libSystem.B.dylib"), c6.len + 56);
+  ledata(c7, 29, sig_off, sig_size)
+}

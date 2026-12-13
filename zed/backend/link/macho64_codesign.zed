@@ -1,0 +1,114 @@
+//! Built-in ad-hoc SHA-256 `LC_CODE_SIGNATURE` generator: `CS_MAGIC_EMBEDDED_SIGNATURE` SuperBlob holding one
+//! `CS_MAGIC_CODEDIRECTORY` (`version = 0x20400`, `CS_ADHOC | CS_LINKER_SIGNED`, `CS_HASHTYPE_SHA256`, 4 KiB
+//! pages, `CS_EXECSEG_MAIN_BINARY`) hashing every page from file offset `0` to the signature offset.
+//!
+//! Pure module (`PortCaps = []`). All blob fields are big-endian; all-zero padding pages reuse one cached
+//! digest so 16 KiB-aligned images sign in `O(file bytes)`.
+
+import link_bytes.{fill, gb, pad_to, push_str, push_u32_be, push_u64_be};
+
+import sha256.{sha256_range};
+
+/// `CS_MAGIC_EMBEDDED_SIGNATURE`.
+CS_MAGIC_EMBEDDED_SIGNATURE = 4208856256;
+
+/// `CS_MAGIC_CODEDIRECTORY`.
+CS_MAGIC_CODEDIRECTORY = 4208856066;
+
+/// `CS_ADHOC | CS_LINKER_SIGNED`.
+CS_FLAGS_ADHOC_LINKER = 131074;
+
+/// Code-directory version with execute-segment fields (`0x20400`).
+CS_CD_VERSION = 132096;
+
+/// Code page size (`2^12 = 4096` bytes).
+CS_PAGE = 4096;
+
+/// Fixed `CodeDirectory` header length for version `0x20400`.
+local CD_HEADER = 88;
+
+/// Number of 4 KiB code slots covering `[0, code_limit)`.
+///
+/// ## Params
+/// - [code_limit]: Signature file offset.
+codesign_slots(code_limit: int) -> int = (code_limit + CS_PAGE - 1) div CS_PAGE;
+
+/// Total signature length (SuperBlob + `CodeDirectory` + identifier + hashes), rounded up to 16 bytes.
+///
+/// ## Params
+/// - [code_limit]: Signature file offset.
+/// - [ident]: Code identifier.
+codesign_size(code_limit: int, ident: Utf8String) -> int {
+  raw = 20 + CD_HEADER + ident.byte_len + 1 + 32 * codesign_slots(code_limit);
+  (raw + 15) div 16 * 16
+}
+
+/// Whether `file[off..<off + len]` is entirely zero bytes.
+///
+/// ## Params
+/// - [file]: Image bytes.
+/// - [off]: Page start.
+/// - [len]: Page length.
+local page_is_zero(file: [int], off: int, len: int) -> bool = loop i {
+  initial .z = true;
+  while i < len && z;
+  z' = gb(file, off + i) == 0;
+}.z;
+
+/// Computes the SHA-256 page-hash table, reusing one cached digest for full all-zero pages.
+///
+/// ## Params
+/// - [file]: Image bytes (at least [code_limit] long).
+/// - [code_limit]: Signature file offset.
+codesign_page_hashes(file: [int], code_limit: int) -> [int] {
+  zero = sha256_range(fill(CS_PAGE, 0), 0, CS_PAGE);
+  loop p {
+    initial .out: [int] = [];
+    while p < codesign_slots(code_limit);
+    off = p * CS_PAGE;
+    len = if code_limit - off < CS_PAGE then code_limit - off else CS_PAGE;
+    h = if len == CS_PAGE && page_is_zero(file, off, len) then zero else sha256_range(file, off, len);
+    out' = loop k {
+      initial .o = out;
+      while k < 32;
+      o' = o.push(gb(h, k));
+    }.o;
+  }.out
+}
+
+/// Builds the embedded ad-hoc signature for `file[0..<code_limit]`.
+///
+/// ## Params
+/// - [file]: Final image bytes up to the signature offset.
+/// - [code_limit]: Signature file offset.
+/// - [ident]: Code identifier.
+/// - [exec_base]: `__TEXT` file offset.
+/// - [exec_limit]: `__TEXT` file size.
+codesign_blob(file: [int], code_limit: int, ident: Utf8String, exec_base: int, exec_limit: int) -> [int] {
+  slots = codesign_slots(code_limit);
+  ident_len = ident.byte_len + 1;
+  cd_len = CD_HEADER + ident_len + 32 * slots;
+  sb0 = push_u32_be(push_u32_be(push_u32_be([], CS_MAGIC_EMBEDDED_SIGNATURE), 20 + cd_len), 1);
+  sb1 = push_u32_be(push_u32_be(sb0, 0), 20);
+  cd0 = push_u32_be(
+    push_u32_be(push_u32_be(push_u32_be(sb1, CS_MAGIC_CODEDIRECTORY), cd_len), CS_CD_VERSION),
+    CS_FLAGS_ADHOC_LINKER,
+  );
+  cd1 = push_u32_be(
+    push_u32_be(push_u32_be(push_u32_be(push_u32_be(cd0, CD_HEADER + ident_len), CD_HEADER), 0), slots),
+    code_limit,
+  );
+  // hashSize = 32, hashType = CS_HASHTYPE_SHA256, platform = 0, pageSize = log2(4096), spare2 = 0.
+  cd2 = push_u32_be(cd1.push(32).push(2).push(0).push(12), 0);
+  // scatterOffset, teamOffset, spare3, codeLimit64, execSegBase, execSegLimit, execSegFlags = MAIN_BINARY.
+  cd3 = push_u64_be(push_u32_be(push_u32_be(push_u32_be(cd2, 0), 0), 0), 0);
+  cd4 = push_u64_be(push_u64_be(push_u64_be(cd3, exec_base), exec_limit), 1);
+  body = push_str(cd4, ident).push(0);
+  hashes = codesign_page_hashes(file, code_limit);
+  out = loop i {
+    initial .o = body;
+    while i < hashes.len;
+    o' = o.push(gb(hashes, i));
+  }.o;
+  pad_to(out, 16)
+}

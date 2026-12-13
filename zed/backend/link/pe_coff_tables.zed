@@ -1,0 +1,191 @@
+//! PE32+/COFF auxiliary table synthesis for the built-in Windows linker: Import Directory Table / ILT / IAT /
+//! Hint-Name entries for the standard OS DLLs, x64 `UNWIND_INFO` and ARM64 `.xdata` records, address-sorted
+//! `RUNTIME_FUNCTION` `.pdata`, `IMAGE_REL_BASED_DIR64` `.reloc` blocks, and the PE image checksum.
+//!
+//! Pure module (`PortCaps = []`).
+
+import link_bytes.{append, argsort, gb, pad_to, push_cstr, push_u16, push_u32, push_u64, read_u16};
+
+import unit_image.{ImportOrder, UnitImage, lib_name};
+
+/// Import tables laid out inside `.rdata` at a known RVA.
+///
+/// ## Fields
+/// - [slot_index]: IAT slot ordinal per live-import rank (`rank + dll_group`, accounting for null entries).
+/// - [entries]: IAT / ILT entry count including one null terminator per DLL.
+/// - [idt]: Import Directory Table bytes (including the null descriptor).
+/// - [ilt]: Import Lookup Table bytes.
+/// - [iat]: Import Address Table bytes (pre-bound to the Hint-Name RVAs like the ILT).
+/// - [names]: Hint-Name entries followed by DLL name strings.
+struct ImportTables { slot_index: [int], entries: int, idt: [int], ilt: [int], iat: [int], names: [int] }
+
+/// DLL group ordinal per live-import rank (imports are pre-sorted by library).
+///
+/// ## Params
+/// - [img]: Image.
+/// - [io]: Live import order.
+local dll_groups(img: UnitImage, io: ImportOrder) -> [int] = loop k {
+  initial .g: [int] = [];
+  initial cur = 0;
+  while k < io.order.len;
+  lib = gb(img.imp_lib, gb(io.order, k));
+  prev = gb(img.imp_lib, gb(io.order, k - 1));
+  nxt = if k > 0 && lib != prev then cur + 1 else cur;
+  g' = g.push(nxt);
+  cur' = nxt;
+}.g;
+
+/// Synthesizes the import directory for imports laid out with the IAT at [iat_rva] and the IDT at [idt_rva].
+///
+/// ## Params
+/// - [img]: Image.
+/// - [io]: Live import order (sorted by library).
+/// - [iat_rva]: RVA of the IAT.
+/// - [idt_rva]: RVA of the IDT; the ILT, Hint-Name entries, and DLL names follow it contiguously.
+pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) -> ImportTables {
+  n = io.order.len;
+  groups = dll_groups(img, io);
+  ng = if n == 0 then 0 else gb(groups, n - 1) + 1;
+  entries = n + ng;
+  slot_index = loop k {
+    initial .s: [int] = [];
+    while k < n;
+    s' = s.push(k + gb(groups, k));
+  }.s;
+  ilt_rva = idt_rva + 20 * (ng + 1);
+  hn_rva = ilt_rva + 8 * entries;
+  hn = loop k {
+    initial .bytes: [int] = [];
+    initial .offs: [int] = [];
+    while k < n;
+    offs' = offs.push(bytes.len);
+    bytes' = pad_to(push_cstr(push_u16(bytes, 0), img.imp_name[gb(io.order, k)] else #outOfBounds -> ""), 2);
+  };
+  dll = loop k {
+    initial .bytes = hn.bytes;
+    initial .offs: [int] = [];
+    while k < n;
+    first = k == 0 || gb(groups, k) != gb(groups, k - 1);
+    if first {
+      offs' = offs.push(bytes.len);
+      bytes' = pad_to(push_cstr(bytes, lib_name(gb(img.imp_lib, gb(io.order, k)))), 2);
+    };
+  };
+  thunks = loop e {
+    initial .t: [int] = [];
+    initial k = 0;
+    while e < entries;
+    // Entry `e` is import rank `k` when `slot_index[k] == e`, otherwise a DLL null terminator.
+    is_imp = k < n && gb(slot_index, k) == e;
+    t' = push_u64(t, if is_imp then hn_rva + gb(hn.offs, k) else 0);
+    k' = if is_imp then k + 1 else k;
+  }.t;
+  idt = loop g {
+    initial .d: [int] = [];
+    while g < ng + 1;
+    // First import rank of group `g` locates its ILT / IAT run.
+    first = loop q {
+      initial .f = 0;
+      while q < n && gb(groups, f) < g;
+      f' = q + 1;
+    }.f;
+    slot = gb(slot_index, first);
+    d' = if g == ng then append(
+      d,
+      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ) else push_u32(
+      push_u32(push_u32(push_u32(push_u32(d, ilt_rva + 8 * slot), 0), 0), hn_rva + gb(dll.offs, g)),
+      iat_rva + 8 * slot,
+    );
+  }.d;
+  ImportTables(slot_index:, entries:, idt:, ilt: thunks, iat: thunks, names: dll.bytes)
+}
+
+/// x64 `UNWIND_INFO` for a `push rbp` / `sub rsp, N` prologue (`UWOP_PUSH_NONVOL`, `UWOP_ALLOC_SMALL/LARGE`).
+///
+/// ## Params
+/// - [prolog]: Prologue length.
+/// - [frame]: Stack allocation after the optional `push rbp`.
+/// - [fp]: `1` when the prologue begins with `push rbp`.
+pe_unwind_x64(prolog: int, frame: int, fp: int) -> [int] {
+  alloc = if frame <= 0 then [] else if frame <= 128 then [
+    prolog,
+    2 + 16 * ((frame - 8) div 8),
+  ] else push_u16([prolog, 1], frame div 8);
+  codes = append(alloc, if fp == 1 then [1, 80] else []);
+  ncodes = codes.len div 2;
+  pad_to(append([1, prolog, ncodes, 0], codes), 4)
+}
+
+/// ARM64 `.xdata` record (`E = 1` single epilogue reusing the prologue codes from index `1`).
+///
+/// ## Params
+/// - [fn_len]: Function length in bytes.
+/// - [frame]: Total frame size including the `x29`/`x30` pair.
+/// - [fp]: `1` when the prologue is `stp x29, x30, [sp, #-16]!; mov x29, sp`.
+pe_unwind_arm64(fn_len: int, frame: int, fp: int) -> [int] {
+  extra = frame - (if fp == 1 then 16 else 0);
+  // `alloc_s` (`000xxxxx`), `set_fp` (`0xE1`), `save_fplr_x` (`0x81`: 16 bytes), `end` (`0xE4`), `nop` pad.
+  c0 = if extra > 0 then [bitAnd(extra div 16, 31)] else [];
+  codes = pad_to(append(c0, if fp == 1 then [225, 129, 228] else [228]).push(227), 4);
+  hdr = fn_len div 4 + shl(1, 21) + shl(if fp == 1 then 1 else 0, 22) + shl(codes.len div 4, 27);
+  append(push_u32([], hdr), codes)
+}
+
+/// Address-sorted `.pdata` (`RUNTIME_FUNCTION`: 12 bytes on x64, 8 bytes on ARM64).
+///
+/// ## Params
+/// - [a64]: ARM64 layout when `true`.
+/// - [begin]: Function start RVAs.
+/// - [end]: Function end RVAs.
+/// - [info]: `UNWIND_INFO` / `.xdata` RVAs.
+pe_pdata(a64: bool, begin: [int], end: [int], info: [int]) -> [int] {
+  perm = argsort(begin);
+  loop i {
+    initial .out: [int] = [];
+    while i < perm.len;
+    p = gb(perm, i);
+    b = push_u32(out, gb(begin, p));
+    out' = if a64 then push_u32(b, gb(info, p)) else push_u32(push_u32(b, gb(end, p)), gb(info, p));
+  }.out
+}
+
+/// `.reloc` base-relocation blocks (`IMAGE_REL_BASED_DIR64 = 10`, one block per 4 KiB page, 4-byte padded).
+///
+/// ## Params
+/// - [rvas]: RVAs of absolute 64-bit pointers.
+pe_base_relocs(rvas: [int]) -> [int] {
+  perm = argsort(rvas);
+  loop step {
+    initial .out: [int] = [];
+    initial pos = 0;
+    while pos < perm.len && step < perm.len;
+    page = gb(rvas, gb(perm, pos)) div 4096 * 4096;
+    cnt = loop j {
+      initial .c = 0;
+      while pos + j < perm.len && gb(rvas, gb(perm, pos + j)) div 4096 * 4096 == page;
+      c' = c + 1;
+    }.c;
+    padded = cnt + cnt mod 2;
+    out' = loop j {
+      initial .b = push_u32(push_u32(out, page), 8 + 2 * padded);
+      while j < padded;
+      b' = push_u16(b, if j < cnt then 40960 + gb(rvas, gb(perm, pos + j)) - page else 0);
+    }.b;
+    pos' = pos + cnt;
+  }.out
+}
+
+/// PE image checksum (16-bit one's-complement-style fold plus file length; checksum field must be zero).
+///
+/// ## Params
+/// - [file]: Complete image bytes.
+pe_checksum(file: [int]) -> int {
+  folded = loop i {
+    initial .s = 0;
+    while i * 2 < file.len;
+    t = s + read_u16(file, i * 2);
+    s' = bitAnd(t, 65535) + shr(t, 16);
+  }.s;
+  bitAnd(folded, 65535) + file.len
+}

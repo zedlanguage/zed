@@ -1,0 +1,5 @@
+// Package manifest for the built-in 7-target pure-Zed linkers (`zed/backend/link/`).
+// Pure linker modules declare zero ambient host capabilities (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

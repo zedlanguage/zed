@@ -1,0 +1,164 @@
+//! Pure-Zed FIPS 180-4 SHA-256 over byte ranges of one linked image buffer (`zed/backend/link/`).
+//!
+//! Pure module (`PortCaps = []`). Hashes `buf[start..<start + len]` in place without slicing so the Mach-O
+//! ad-hoc code signer can digest every 4 KiB page of a multi-page executable in `O(n)`.
+
+/// Round constants `K[0..<64]` (fractional cube roots of the first 64 primes), flattened from 8 rows.
+local sha_k() -> [int] {
+  rows: [[int]] = [
+    [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221],
+    [3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580],
+    [3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986],
+    [2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895],
+    [666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037],
+    [2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344],
+    [430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779],
+    [1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298],
+  ];
+  loop i {
+    initial .out: [int] = [];
+    while i < 64;
+    row: [int] = rows[i div 8] else #outOfBounds -> [];
+    out' = out.push(row[i mod 8] else #outOfBounds -> 0);
+  }.out
+}
+
+/// Safe indexed read with zero fallback on `#outOfBounds`.
+local sg(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+/// 32-bit right rotation of `x` by `n` in `1..=31` without exceeding `2^32` intermediates.
+local rotr32(x: int, n: int[1..=31]) -> int = shr(x, n) + shl(bitAnd(x, shl(1, n) - 1), 32 - n);
+
+/// Reads byte `i` of the virtual padded message: data bytes, `0x80`, zero fill, then 64-bit length.
+///
+/// ## Params
+/// - [buf]: Backing image buffer.
+/// - [start]: First message byte inside [buf].
+/// - [len]: Message length in bytes.
+/// - [total]: Padded message length (multiple of 64).
+/// - [i]: Virtual message byte index.
+local padded_byte(buf: [int], start: int, len: int, total: int, i: int) -> int {
+  k = total - 1 - i;
+  if i < len { sg(buf, start + i) } else if i == len { 128 } else if k >= 0 && k <= 7 {
+    bitAnd(shr(len * 8, k * 8), 255)
+  } else { 0 }
+}
+
+/// Reads one big-endian 32-bit word at virtual message offset `off`.
+local word_be(buf: [int], start: int, len: int, total: int, off: int) -> int = shl(
+  padded_byte(buf, start, len, total, off),
+  24,
+)
+  + shl(padded_byte(buf, start, len, total, off + 1), 16)
+  + shl(padded_byte(buf, start, len, total, off + 2), 8)
+  + padded_byte(buf, start, len, total, off + 3);
+
+/// Expands one 64-byte block into the 64-word message schedule `W[0..<64]`.
+local schedule(buf: [int], start: int, len: int, total: int, blk: int) -> [int] {
+  fast = blk + 64 <= len;
+  w0 = loop i {
+    initial .w: [int] = [];
+    while i < 16;
+    off = blk + i * 4;
+    v = if fast {
+      p = start + off;
+      shl(sg(buf, p), 24) + shl(sg(buf, p + 1), 16) + shl(sg(buf, p + 2), 8) + sg(buf, p + 3)
+    } else { word_be(buf, start, len, total, off) };
+    w' = w.push(v);
+  }.w;
+  loop i {
+    initial .cur = w0;
+    while i < 48;
+    ix = i + 16;
+    a15 = sg(cur, ix - 15);
+    a2 = sg(cur, ix - 2);
+    s0 = bitXor(bitXor(rotr32(a15, 7), rotr32(a15, 18)), shr(a15, 3));
+    s1 = bitXor(bitXor(rotr32(a2, 17), rotr32(a2, 19)), shr(a2, 10));
+    cur' = cur.push(bitAnd(sg(cur, ix - 16) + s0 + sg(cur, ix - 7) + s1, 4294967295));
+  }.cur
+}
+
+/// Applies the 64-round SHA-256 compression function to state `st` with schedule `w`.
+local compress(st: [int], w: [int], ks: [int]) -> [int] {
+  r = loop i {
+    initial .a, .b, .c, .d = (sg(st, 0), sg(st, 1), sg(st, 2), sg(st, 3));
+    initial .e, .f, .g, .h = (sg(st, 4), sg(st, 5), sg(st, 6), sg(st, 7));
+    while i < 64;
+    s1 = bitXor(bitXor(rotr32(e, 6), rotr32(e, 11)), rotr32(e, 25));
+    ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, 4294967295), g));
+    t1 = bitAnd(h + s1 + ch + sg(ks, i) + sg(w, i), 4294967295);
+    s0 = bitXor(bitXor(rotr32(a, 2), rotr32(a, 13)), rotr32(a, 22));
+    maj = bitXor(bitXor(bitAnd(a, b), bitAnd(a, c)), bitAnd(b, c));
+    h' = g;
+    g' = f;
+    f' = e;
+    e' = bitAnd(d + t1, 4294967295);
+    d' = c;
+    c' = b;
+    b' = a;
+    a' = bitAnd(t1 + bitAnd(s0 + maj, 4294967295), 4294967295);
+  };
+  [
+    bitAnd(sg(st, 0) + r.a, 4294967295),
+    bitAnd(sg(st, 1) + r.b, 4294967295),
+    bitAnd(sg(st, 2) + r.c, 4294967295),
+    bitAnd(sg(st, 3) + r.d, 4294967295),
+    bitAnd(sg(st, 4) + r.e, 4294967295),
+    bitAnd(sg(st, 5) + r.f, 4294967295),
+    bitAnd(sg(st, 6) + r.g, 4294967295),
+    bitAnd(sg(st, 7) + r.h, 4294967295),
+  ]
+}
+
+/// Computes the 32-byte SHA-256 digest of `buf[start..<start + len]` (empty range hashes `""`).
+///
+/// ## Params
+/// - [buf]: Backing byte buffer (`int[0..=255]` elements).
+/// - [start]: First byte offset of the hashed range.
+/// - [len]: Number of bytes hashed.
+///
+/// ## Returns
+/// Big-endian 32-byte digest.
+sha256_range(buf: [int], start: int, len: int) -> [int] {
+  ks = sha_k();
+  total = (len + 9 + 63) div 64 * 64;
+  st0 = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
+  stf = loop b {
+    initial .s = st0;
+    while b * 64 < total;
+    s' = compress(s, schedule(buf, start, len, total, b * 64), ks);
+  }.s;
+  loop i {
+    initial .o: [int] = [];
+    while i < 8;
+    w = sg(stf, i);
+    o' = o.push(shr(w, 24)).push(bitAnd(shr(w, 16), 255)).push(bitAnd(shr(w, 8), 255)).push(bitAnd(w, 255));
+  }.o
+}
+
+/// Computes the SHA-256 digest of a whole byte array.
+///
+/// ## Params
+/// - [msg]: Message bytes.
+///
+/// ## Returns
+/// Big-endian 32-byte digest.
+sha256_bytes(msg: [int]) -> [int] = sha256_range(msg, 0, msg.len);
+
+/// Known-answer self-check over `"abc"` and the 56-byte two-block FIPS 180-4 vector.
+///
+/// ## Returns
+/// `2` when both vectors match their published digests, else the number of passing vectors.
+sha256_self_check() -> int {
+  abc = sha256_bytes([97, 98, 99]);
+  // FIPS 180-4 vector `"abcdbcdecdefdefg...nopq"`: 14 overlapping 4-byte windows `a+k .. a+k+3`.
+  two_msg = loop i {
+    initial .m: [int] = [];
+    while i < 56;
+    m' = m.push(97 + i div 4 + i mod 4);
+  }.m;
+  two = sha256_bytes(two_msg);
+  ok1 = if sg(abc, 0) == 186 && sg(abc, 1) == 120 && sg(abc, 31) == 173 then 1 else 0;
+  ok2 = if sg(two, 0) == 36 && sg(two, 1) == 141 && sg(two, 31) == 193 then 1 else 0;
+  ok1 + ok2
+}

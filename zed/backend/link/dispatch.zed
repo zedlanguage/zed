@@ -1,0 +1,91 @@
+//! Unified 7-target zero-external-SDK linker dispatcher (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`,
+//! `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`) specializing binary container
+//! emission strictly via `S0` `TargetTriple` (`design/05-compilation-and-runtime/04-codegen-and-targets.md`
+//! §7.5).
+//!
+//! Pure module (`PortCaps = []`). Every target uses the same format-neutral `UnitImage` input and produces
+//! bit-for-bit identical output regardless of host OS or CPU architecture.
+
+import abi_spec.{TargetTriple, abi_spec_for, target_all, target_from_index};
+
+import elf64_link.{elf64_link};
+
+import link_bytes.{digest31};
+
+import link_demos.{demo_a64_linux, demo_a64_macos, demo_x64_linux, demo_x64_macos};
+
+import link_demos_win.{demo_a64_windows, demo_x64_windows};
+
+import macho64_link.{macho64_link};
+
+import pe_coff_link.{pe_coff_link};
+
+import unit_image.{UnitImage};
+
+import wasm32_wasi_link.{demo_wasm32_wasi, wasm32_wasi_link};
+
+/// Links [img] into a complete, runnable binary image for [target] with zero external linker or SDK.
+///
+/// ## Params
+/// - [target]: Destination [TargetTriple] (`#x86_64Linux`..`#wasm32Wasi`).
+/// - [img]: Relocatable `UnitImage` whose `isa` must match `abi_spec_for(target).isa`.
+/// - [ident]: Code-signature identifier used by Mach-O targets (ignored on ELF/PE/Wasm).
+///
+/// ## Fails
+/// `#linkError` when `img.isa` mismatches [target] or the target linker rejects the image.
+link_for_target(target: TargetTriple, img: UnitImage, ident: Utf8String) -> [int] | #linkError {
+  spec = abi_spec_for(target);
+  if img.isa != spec.isa { #linkError } else {
+    match spec.format {
+      #elf64 -> elf64_link(img),
+      #macho64 -> macho64_link(img, ident),
+      #peCoff -> pe_coff_link(img),
+      #wasm -> wasm32_wasi_link(img),
+    }
+  }
+}
+
+/// Returns the canonical demonstration `UnitImage` for [target].
+///
+/// ## Params
+/// - [target]: Destination [TargetTriple].
+demo_for_target(target: TargetTriple) -> UnitImage = match target {
+  #x86_64Linux -> demo_x64_linux(),
+  #aarch64Linux -> demo_a64_linux(),
+  #x86_64Macos -> demo_x64_macos(),
+  #aarch64Macos -> demo_a64_macos(),
+  #x86_64Windows -> demo_x64_windows(),
+  #aarch64Windows -> demo_a64_windows(),
+  #wasm32Wasi -> demo_wasm32_wasi(),
+};
+
+/// Links canonical demo `idx` (`0..=6`) and returns its emitted bytes (or `#linkError`).
+///
+/// ## Params
+/// - [idx]: Target release index `0..=6`.
+link_demo_by_index(idx: int[0..=6]) -> [int] | #linkError {
+  t = target_from_index(idx);
+  link_for_target(t, demo_for_target(t), "org.zedlang.demo")
+}
+
+/// Links all seven release demonstrations and returns `(sizes, digests)` (or `#linkError` if any fails).
+link_all_seven_demos() -> ([int], [int]) | #linkError {
+  ts = target_all();
+  res = loop i {
+    initial .sizes: [int] = [];
+    initial .digests: [int] = [];
+    initial .ok = true;
+    while i < ts.len && ok;
+    t = ts[i] else #outOfBounds -> #x86_64Linux;
+    match link_for_target(t, demo_for_target(t), "org.zedlang.demo") {
+      #linkError -> {
+        ok' = false;
+      },
+      bytes -> {
+        sizes' = sizes.push(bytes.len);
+        digests' = digests.push(digest31(bytes));
+      },
+    };
+  };
+  if res.ok then (res.sizes, res.digests) else #linkError
+}

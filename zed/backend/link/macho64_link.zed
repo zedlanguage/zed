@@ -1,0 +1,275 @@
+//! Built-in Mach-O 64 executable linker for `x86_64-macos` (`CPU_TYPE_X86_64`) and `aarch64-macos`
+//! (`CPU_TYPE_ARM64`): 16 KiB-aligned `__PAGEZERO` / `__TEXT` (`__text`, `__stubs`, `__const`) /
+//! `__DATA_CONST` (`__got`) / `__DATA` (`__data`, `__bss`) / `__LINKEDIT`, `LC_DYLD_CHAINED_FIXUPS`,
+//! `LC_DYLD_EXPORTS_TRIE`, `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_LOAD_DYLINKER`, `LC_UUID`, `LC_BUILD_VERSION`,
+//! `LC_MAIN`, `LC_LOAD_DYLIB` (`libSystem.B.dylib`), and a built-in ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
+//!
+//! Pure module (`PortCaps = []`); zero `ld64` / `codesign` dependency
+//! (`design/05-.../04-codegen-and-targets.md` §7.5.2).
+
+import link_bytes.{
+  align_up,
+  append,
+  argsort,
+  fill,
+  gb,
+  pad_len,
+  patch_u32,
+  push_fixed_str,
+  push_u32,
+  push_u64,
+};
+
+import macho64_codesign.{codesign_blob, codesign_size};
+
+import macho64_fixups.{MACHO_BASE, MACHO_PAGE, ChainedFixups, chained_fixups_blob, encode_segment_chains};
+
+import macho64_lc.{MachoLayout, macho_load_commands, MACHO_HDR_END};
+
+import reloc_apply.{
+  LinkSyms,
+  apply_section_relocs,
+  got_addrs,
+  import_stub,
+  is_abs64,
+  plan_local_got,
+  reloc_symbol,
+};
+
+import sha256.{sha256_bytes};
+
+import unit_image.{
+  GcResult,
+  SEC_BSS,
+  SEC_DATA,
+  SEC_RODATA,
+  SEC_TEXT,
+  TGT_IMPORT,
+  UnitImage,
+  ui_gc_sections,
+  ui_import_order,
+  ui_layout_section,
+  ui_validate,
+};
+
+/// Whether any live relocation would need a text relocation (ABS64 outside `__data`).
+///
+/// ## Params
+/// - [img]: Image.
+/// - [gc]: Reachability result.
+local has_text_abs(img: UnitImage, gc: GcResult) -> bool = loop r {
+  initial .bad = false;
+  while r < img.rel_kind.len && !bad;
+  a = gb(img.rel_atom, r);
+  bad' = gb(gc.atom_live, a) == 1 && is_abs64(gb(img.rel_kind, r)) && gb(img.atom_sect, a) != SEC_DATA;
+}.bad;
+
+/// Collects GOT binds / rebases and `__data` ABS64 rebases / binds, sorted by address.
+///
+/// ## Params
+/// - [img]: Image.
+/// - [gc]: Reachability result.
+/// - [syms]: Final address tables.
+/// - [nimp]: Live import count (slots `0..<nimp` bind ordinals `0..<nimp`).
+/// - [got_va]: `__got` address.
+/// - [local_got]: Per-atom local GOT slot addresses.
+local collect_fixups(
+  img: UnitImage,
+  gc: GcResult,
+  syms: LinkSyms,
+  nimp: int,
+  got_va: int,
+  local_got: [int],
+) -> ChainedFixups {
+  binds = loop k {
+    initial .a: [int] = [];
+    initial .b: [int] = [];
+    initial .v: [int] = [];
+    while k < nimp;
+    a' = a.push(got_va + 8 * k);
+    b' = b.push(1);
+    v' = v.push(k);
+  };
+  locals = loop i {
+    initial .a = binds.a;
+    initial .b = binds.b;
+    initial .v = binds.v;
+    while i < local_got.len;
+    g = gb(local_got, i);
+    if g != 0 {
+      a' = a.push(g);
+      b' = b.push(0);
+      v' = v.push(gb(syms.atom_addr, i) - MACHO_BASE);
+    };
+  };
+  all = loop r {
+    initial .a = locals.a;
+    initial .b = locals.b;
+    initial .v = locals.v;
+    while r < img.rel_kind.len;
+    at = gb(img.rel_atom, r);
+    if gb(gc.atom_live, at) == 1 && is_abs64(gb(img.rel_kind, r)) {
+      ext = gb(img.rel_ext, r) == TGT_IMPORT;
+      a' = a.push(gb(syms.atom_addr, at) + gb(img.rel_off, r));
+      b' = b.push(if ext then 1 else 0);
+      v' = v.push(
+        if ext then (gb(syms.imp_slot, gb(img.rel_tgt, r)) - got_va) div 8 else reloc_symbol(img, syms, r)
+          + gb(img.rel_add, r)
+          - MACHO_BASE,
+      );
+    };
+  };
+  perm = argsort(all.a);
+  sorted = loop j {
+    initial .a: [int] = [];
+    initial .b: [int] = [];
+    initial .v: [int] = [];
+    while j < perm.len;
+    p = gb(perm, j);
+    a' = a.push(gb(all.a, p));
+    b' = b.push(gb(all.b, p));
+    v' = v.push(gb(all.v, p));
+  };
+  ChainedFixups(addr: sorted.a, bind: sorted.b, value: sorted.v)
+}
+
+/// Plans segments, stubs, GOT, relocations, and chained fixups.
+///
+/// ## Params
+/// - [img]: Validated image.
+/// - [gc]: Reachability result.
+/// - [ident]: Code-signature identifier.
+local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout | #linkError {
+  a64 = img.isa == #aarch64;
+  na = img.atom_sect.len;
+  io = ui_import_order(img, gc);
+  nimp = io.order.len;
+  stub_sz = if a64 then 12 else 6;
+  tl = ui_layout_section(img, gc, SEC_TEXT, MACHO_BASE + MACHO_HDR_END, fill(na, 0));
+  stubs_off = align_up(MACHO_HDR_END + tl.size, 4);
+  const_off = align_up(stubs_off + nimp * stub_sz, 16);
+  ro = ui_layout_section(img, gc, SEC_RODATA, MACHO_BASE + const_off, tl.addr);
+  text_seg = align_up(const_off + ro.size, MACHO_PAGE);
+  got_va = MACHO_BASE + text_seg;
+  gp = plan_local_got(img, gc);
+  dc_size = align_up(8 * (nimp + gp.count) + 1, MACHO_PAGE);
+  d_va = got_va + dc_size;
+  dl = ui_layout_section(img, gc, SEC_DATA, d_va, ro.addr);
+  bss_va = align_up(d_va + dl.size, 16);
+  bl = ui_layout_section(img, gc, SEC_BSS, bss_va, dl.addr);
+  d_file = align_up(dl.size + 1, MACHO_PAGE);
+  d_vm = align_up(bss_va + bl.size - d_va, MACHO_PAGE);
+  imp_call = loop i {
+    initial .out: [int] = [];
+    while i < img.imp_lib.len;
+    out' = out.push(MACHO_BASE + stubs_off + stub_sz * gb(io.rank, i));
+  }.out;
+  imp_slot = loop i {
+    initial .out: [int] = [];
+    while i < img.imp_lib.len;
+    out' = out.push(got_va + 8 * gb(io.rank, i));
+  }.out;
+  local_got = got_addrs(gp, got_va + 8 * nimp);
+  syms = LinkSyms(
+    atom_addr: bl.addr,
+    atom_got: local_got,
+    imp_call:,
+    imp_slot:,
+    veneer: fill(img.rel_kind.len, 0),
+  );
+  stubs = loop k {
+    initial .out: [int] = [];
+    while k < nimp;
+    out' = append(out, import_stub(a64, MACHO_BASE + stubs_off + stub_sz * k, got_va + 8 * k));
+  }.out;
+  fx = collect_fixups(img, gc, syms, nimp, got_va, local_got);
+  names = loop k {
+    initial .out: [Utf8String] = [];
+    while k < nimp;
+    out' = out.push("_" ++ (img.imp_name[gb(io.order, k)] else #outOfBounds -> ""));
+  }.out;
+  got = encode_segment_chains(fx, fill(8 * (nimp + gp.count), 0), got_va);
+  blob = chained_fixups_blob(
+    fx,
+    [0, MACHO_BASE, got_va, d_va, d_va + d_vm],
+    [MACHO_BASE, text_seg, dc_size, d_vm, 0],
+    names,
+  );
+  if has_text_abs(img, gc) { #linkError } else {
+    match apply_section_relocs(img, gc, SEC_TEXT, MACHO_BASE + MACHO_HDR_END, tl.bytes, syms) {
+      #relocOverflow -> #linkError,
+      text -> match apply_section_relocs(img, gc, SEC_RODATA, MACHO_BASE + const_off, ro.bytes, syms) {
+        #relocOverflow -> #linkError,
+        rodata -> match apply_section_relocs(img, gc, SEC_DATA, d_va, dl.bytes, syms) {
+          #relocOverflow -> #linkError,
+          data0 -> {
+            data = encode_segment_chains(fx, data0, d_va);
+            blob_text = append(
+              pad_len(append(pad_len(text, stubs_off - MACHO_HDR_END), stubs), const_off - MACHO_HDR_END),
+              rodata,
+            );
+            MachoLayout(
+              a64:,
+              entry_off: gb(bl.addr, img.entry) - MACHO_BASE,
+              text_size: tl.size,
+              stubs_off:,
+              stub_sz:,
+              nstubs: nimp,
+              const_off:,
+              const_size: ro.size,
+              text_seg:,
+              text_blob: blob_text,
+              dc_size:,
+              got:,
+              d_file:,
+              d_vm:,
+              data:,
+              bss_va:,
+              bss_size: bl.size,
+              fixups: blob,
+              uuid: sha256_bytes(append(append(blob_text, got), data)),
+              ident:,
+            )
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Serializes and ad-hoc signs a planned Mach-O layout.
+///
+/// ## Params
+/// - [l]: Planned layout.
+local macho_emit(l: MachoLayout) -> [int] {
+  dc_off = l.text_seg;
+  d_off = dc_off + l.dc_size;
+  le_off = d_off + l.d_file;
+  trie_off = le_off + l.fixups.len;
+  str_off = trie_off + 8;
+  sig_off = align_up(str_off + 8, 16);
+  sig_size = codesign_size(sig_off, l.ident);
+  hdr = macho_load_commands(l, le_off, sig_off, sig_size);
+  f1 = append(pad_len(hdr, MACHO_HDR_END), l.text_blob);
+  f2 = append(pad_len(append(pad_len(f1, dc_off), l.got), d_off), l.data);
+  // `__LINKEDIT`: chained fixups, empty exports trie (`terminal = 0, children = 0`), " \0" string table.
+  f3 = append(pad_len(f2, le_off), l.fixups);
+  f4 = pad_len(append(append(f3, [0, 0, 0, 0, 0, 0, 0, 0]), [32, 0, 0, 0, 0, 0, 0, 0]), sig_off);
+  pad_len(append(f4, codesign_blob(f4, sig_off, l.ident, 0, l.text_seg)), sig_off + sig_size)
+}
+
+/// Links a `UnitImage` into a signed Mach-O 64 executable importing only `libSystem.B.dylib`.
+///
+/// ## Params
+/// - [img]: Native image whose imports all name `libSystem.B.dylib` symbols.
+/// - [ident]: Code-signature identifier.
+///
+/// ## Fails
+/// `#linkError` on invalid / Wasm images, text relocations, or relocation overflow.
+macho64_link(img: UnitImage, ident: Utf8String) -> [int] | #linkError = match ui_validate(img) {
+  #invalidImage -> #linkError,
+  #ok -> if img.isa == #wasm32 then #linkError else match macho_plan(img, ui_gc_sections(img), ident) {
+    #linkError -> #linkError,
+    l -> macho_emit(l),
+  },
+};

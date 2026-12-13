@@ -1,0 +1,359 @@
+//! Parameterized register-allocation (`ArchRegModel`) and list-scheduling (`ArchSchedModel`) tables derived
+//! from the declarative `AbiSpec` (`design/05-compilation-and-runtime/04-codegen-and-targets.md` §7.4).
+//!
+//! Pure module (`PortCaps = []`). One SSA linear-scan allocator and one list scheduler read these tables, so
+//! Linux, macOS, and Windows share identical x86-64 / AArch64 selection rules.
+
+import abi_spec.{AbiSpec, IsaKind, abi_spec_for, target_from_index};
+
+import link_bytes.{contains, gb};
+
+/// Operand shape of the ISA's arithmetic instructions.
+type OperandForm = #twoAddress | #threeAddress | #stackMachine;
+
+/// Cycle-breaking strategy for SSA block-parameter parallel copies.
+type ParCopyMode = #swap | #scratch | #locals;
+
+/// Hardware constant-time barrier honoured by the `@cryptosafe` scheduler fence.
+type CtBarrier = #doit | #dit | #branchless;
+
+/// Register-allocation model (`allocatable = isa_regs & ~abi.reserved_regs`).
+///
+/// ## Fields
+/// - [isa]: Instruction-set family.
+/// - [gpr_count]: Architectural integer register count.
+/// - [vec_count]: Architectural vector register count.
+/// - [allocatable_gpr]: Integer registers handed to the linear-scan allocator.
+/// - [allocatable_vec]: Vector registers handed to the allocator.
+/// - [operand_form]: Two-address destructive vs three-address operand form.
+/// - [fixed_div]: Fixed dividend/remainder registers (`rax:rdx` on x86-64).
+/// - [fixed_shift]: Fixed variable-shift count register (`cl` on x86-64), empty when unconstrained.
+/// - [clobber_gpr]: Caller-saved integer registers clobbered across calls.
+/// - [clobber_vec]: Caller-saved vector registers clobbered across calls (Win64 keeps `xmm6..xmm15`).
+/// - [par_copy_scratch]: Dedicated scratch registers for parallel-copy cycles.
+/// - [par_copy_mode]: Cycle-breaking strategy.
+/// - [spill_gpr_bytes]: Integer spill-slot size and alignment.
+/// - [spill_vec_bytes]: Vector spill-slot size and alignment.
+/// - [outgoing_reserve]: Bytes reserved below locals for outgoing shadow space.
+struct ArchRegModel {
+  isa: IsaKind,
+  gpr_count: int,
+  vec_count: int,
+  allocatable_gpr: [int],
+  allocatable_vec: [int],
+  operand_form: OperandForm,
+  fixed_div: [int],
+  fixed_shift: [int],
+  clobber_gpr: [int],
+  clobber_vec: [int],
+  par_copy_scratch: [int],
+  par_copy_mode: ParCopyMode,
+  spill_gpr_bytes: int,
+  spill_vec_bytes: int,
+  outgoing_reserve: int,
+}
+
+/// List-scheduling model.
+///
+/// ## Fields
+/// - [isa]: Instruction-set family.
+/// - [latency]: Latency per op class (`alu, mul, div, load, store, fp, fma, branch, cmp`).
+/// - [pressure_threshold]: Live-value count (`allocatable - 2`) at which killing ops are preferred.
+/// - [fusion_first]: First op class of each macro-fusion pair.
+/// - [fusion_second]: Second op class of each macro-fusion pair.
+/// - [pair_ldst]: Pairs adjacent frame loads/stores into `ldp`/`stp`.
+/// - [ct_barrier]: Constant-time barrier kind fencing `@cryptosafe` regions.
+struct ArchSchedModel {
+  isa: IsaKind,
+  latency: [int],
+  pressure_threshold: int,
+  fusion_first: [int],
+  fusion_second: [int],
+  pair_ldst: bool,
+  ct_barrier: CtBarrier,
+}
+
+/// Op class: integer ALU.
+OPC_ALU = 0;
+
+/// Op class: integer multiply.
+OPC_MUL = 1;
+
+/// Op class: integer divide.
+OPC_DIV = 2;
+
+/// Op class: memory load.
+OPC_LOAD = 3;
+
+/// Op class: memory store.
+OPC_STORE = 4;
+
+/// Op class: FP arithmetic.
+OPC_FP = 5;
+
+/// Op class: fused multiply-add.
+OPC_FMA = 6;
+
+/// Op class: conditional branch (`jcc` / `b.cc`).
+OPC_BRANCH = 7;
+
+/// Op class: flag-setting compare (`cmp`/`test`, `adds`/`subs`).
+OPC_CMP = 8;
+
+/// Registers `0..<n` minus every register listed in [excluded].
+///
+/// ## Params
+/// - [n]: Architectural register count.
+/// - [excluded]: Reserved registers.
+local regs_minus(n: int, excluded: [int]) -> [int] = loop r {
+  initial .out: [int] = [];
+  while r < n;
+  out' = if contains(excluded, r) then out else out.push(r);
+}.out;
+
+/// Derives the [ArchRegModel] of an ABI table.
+///
+/// ## Params
+/// - [spec]: Target ABI table.
+arch_reg_model(spec: AbiSpec) -> ArchRegModel = match spec.isa {
+  #x86_64 -> ArchRegModel(
+    isa: #x86_64,
+    gpr_count: 16,
+    vec_count: 16,
+    allocatable_gpr: regs_minus(16, spec.reserved_regs),
+    allocatable_vec: regs_minus(16, []),
+    operand_form: #twoAddress,
+    fixed_div: [0, 2],
+    fixed_shift: [1],
+    clobber_gpr: regs_minus(16, spec.callee_saved_gpr ++ spec.reserved_regs),
+    clobber_vec: regs_minus(16, spec.callee_saved_vec),
+    par_copy_scratch: [],
+    par_copy_mode: #swap,
+    spill_gpr_bytes: 8,
+    spill_vec_bytes: 16,
+    outgoing_reserve: spec.shadow_space_bytes,
+  ),
+  #aarch64 -> ArchRegModel(
+    isa: #aarch64,
+    gpr_count: 31,
+    vec_count: 32,
+    allocatable_gpr: regs_minus(31, spec.reserved_regs),
+    allocatable_vec: regs_minus(32, []),
+    operand_form: #threeAddress,
+    fixed_div: [],
+    fixed_shift: [],
+    clobber_gpr: regs_minus(31, spec.callee_saved_gpr ++ spec.reserved_regs),
+    clobber_vec: regs_minus(32, spec.callee_saved_vec),
+    par_copy_scratch: [16, 17],
+    par_copy_mode: #scratch,
+    spill_gpr_bytes: 8,
+    spill_vec_bytes: 16,
+    outgoing_reserve: 0,
+  ),
+  #wasm32 -> ArchRegModel(
+    isa: #wasm32,
+    gpr_count: 0,
+    vec_count: 0,
+    allocatable_gpr: [],
+    allocatable_vec: [],
+    operand_form: #stackMachine,
+    fixed_div: [],
+    fixed_shift: [],
+    clobber_gpr: [],
+    clobber_vec: [],
+    par_copy_scratch: [],
+    par_copy_mode: #locals,
+    spill_gpr_bytes: 8,
+    spill_vec_bytes: 16,
+    outgoing_reserve: 0,
+  ),
+};
+
+/// Derives the [ArchSchedModel] of an ABI table.
+///
+/// ## Params
+/// - [spec]: Target ABI table.
+arch_sched_model(spec: AbiSpec) -> ArchSchedModel {
+  rm = arch_reg_model(spec);
+  match spec.isa {
+    #x86_64 -> ArchSchedModel(
+      isa: #x86_64,
+      latency: [1, 3, 26, 5, 1, 4, 4, 1, 1],
+      pressure_threshold: rm.allocatable_gpr.len - 2,
+      fusion_first: [OPC_CMP, OPC_ALU],
+      fusion_second: [OPC_BRANCH, OPC_BRANCH],
+      pair_ldst: false,
+      ct_barrier: #doit,
+    ),
+    #aarch64 -> ArchSchedModel(
+      isa: #aarch64,
+      latency: [1, 3, 12, 4, 1, 4, 4, 1, 1],
+      pressure_threshold: rm.allocatable_gpr.len - 2,
+      fusion_first: [OPC_CMP, OPC_ALU],
+      fusion_second: [OPC_BRANCH, OPC_BRANCH],
+      pair_ldst: true,
+      ct_barrier: #dit,
+    ),
+    #wasm32 -> ArchSchedModel(
+      isa: #wasm32,
+      latency: [1, 1, 1, 1, 1, 1, 1, 1, 1],
+      pressure_threshold: 0,
+      fusion_first: [],
+      fusion_second: [],
+      pair_ldst: false,
+      ct_barrier: #branchless,
+    ),
+  }
+}
+
+/// Whether op classes `a` then `b` form a macro-fusion pair that must stay adjacent.
+///
+/// ## Params
+/// - [m]: Scheduling model.
+/// - [a]: First op class.
+/// - [b]: Second op class.
+sched_fusable(m: ArchSchedModel, a: int, b: int) -> bool = loop i {
+  initial .hit = false;
+  while i < m.fusion_first.len && !hit;
+  hit' = gb(m.fusion_first, i) == a && gb(m.fusion_second, i) == b;
+}.hit;
+
+/// Whether the scheduler must switch to value-killing instructions at [live] live values.
+///
+/// ## Params
+/// - [m]: Scheduling model.
+/// - [live]: Current live-value count.
+sched_throttle(m: ArchSchedModel, live: int) -> bool = m.pressure_threshold > 0
+  && live >= m.pressure_threshold;
+
+/// Longest downward latency path per node of a basic block DAG in `O(n + e)`.
+///
+/// ## Params
+/// - [m]: Scheduling model.
+/// - [classes]: Op class per instruction (program order is a topological order).
+/// - [dep_src]: Producer instruction of each edge.
+/// - [dep_dst]: Consumer instruction of each edge (`dep_src < dep_dst`).
+///
+/// ## Returns
+/// Critical-path priority per instruction (own latency plus the heaviest successor chain).
+sched_critical_path(m: ArchSchedModel, classes: [int], dep_src: [int], dep_dst: [int]) -> [int] {
+  n = classes.len;
+  base = loop i {
+    initial .p: [int] = [];
+    while i < n;
+    p' = p.push(gb(m.latency, gb(classes, i)));
+  }.p;
+  // Edges are relaxed in descending producer order so each consumer is final before its producers read it.
+  loop k {
+    initial .pr = base;
+    while k < dep_src.len;
+    e = dep_src.len - 1 - k;
+    s = gb(dep_src, e);
+    cand = gb(m.latency, gb(classes, s)) + gb(pr, gb(dep_dst, e));
+    pr' = if s >= 0 && s < pr.len && cand > gb(pr, s) { pr.set(s, cand) else #outOfBounds -> [] } else { pr };
+  }.pr
+}
+
+/// Whether a candidate may be hoisted across position [barrier_pos] of a `@cryptosafe` region.
+///
+/// ## Params
+/// - [m]: Scheduling model.
+/// - [secret]: Whether the candidate consumes secret-tainted operands.
+/// - [from]: Original position.
+/// - [to]: Proposed position.
+/// - [barrier_pos]: Position of the `DOIT`/`DIT` enable or `select_spectre_guard` fence.
+sched_ct_move_ok(m: ArchSchedModel, secret: bool, from: int, to: int, barrier_pos: int) -> bool {
+  crosses = from < barrier_pos && to >= barrier_pos || from >= barrier_pos && to < barrier_pos;
+  !(secret && crosses && m.ct_barrier != #branchless || secret && crosses && m.isa == #wasm32)
+}
+
+/// Sequentializes the parallel copy `dsts[i] <- srcs[i]` into cycle-safe moves.
+///
+/// ## Params
+/// - [rm]: Register model supplying the scratch register or swap strategy.
+/// - [dsts]: Destination registers (pairwise distinct).
+/// - [srcs]: Source registers.
+///
+/// ## Returns
+/// Flat triples `(op, a, b)`: `op = 0` is `mov a <- b`, `op = 1` is `xchg a, b`.
+par_copy_sequentialize(rm: ArchRegModel, dsts: [int], srcs: [int]) -> [int] {
+  scratch = gb(rm.par_copy_scratch, 0);
+  use_swap = rm.par_copy_mode == #swap;
+  n = dsts.len;
+  loop step {
+    initial .out: [int] = [];
+    initial d = dsts;
+    initial s = srcs;
+    initial pending = n;
+    while pending > 0 && step < 4 * n + 4;
+    // 1. Emit any move whose destination is no longer read by another pending move.
+    pick = loop i {
+      initial .k = n;
+      while i < n && k == n;
+      di = gb(d, i);
+      live = di >= 0 && gb(s, i) != di;
+      blocked = loop j {
+        initial .b = false;
+        while j < n && !b;
+        b' = j != i && gb(d, j) >= 0 && gb(s, j) == di;
+      }.b;
+      k' = if live && !blocked then i else n;
+    }.k;
+    // 2. Retire trivial self-moves; otherwise break one cycle with xchg or the scratch register.
+    self_k = loop i {
+      initial .k = n;
+      while i < n && k == n;
+      k' = if gb(d, i) >= 0 && gb(s, i) == gb(d, i) then i else n;
+    }.k;
+    if pick < n {
+      out' = out.push(0).push(gb(d, pick)).push(gb(s, pick));
+      d' = d.set(pick, -1) else #outOfBounds -> [];
+      pending' = pending - 1;
+    } else if self_k < n {
+      d' = d.set(self_k, -1) else #outOfBounds -> [];
+      pending' = pending - 1;
+    } else {
+      c = loop i {
+        initial .k = 0;
+        while i < n && gb(d, k) < 0;
+        k' = i + 1;
+      }.k;
+      dc = gb(d, c);
+      sc = gb(s, c);
+      rewired = loop j {
+        initial .ss = s;
+        while j < n;
+        sj = gb(ss, j);
+        nv = if sj == dc then if use_swap then sc else scratch else if use_swap && sj == sc then dc else sj;
+        ss' = if gb(d, j) >= 0 && j != c && nv != sj { ss.set(j, nv) else #outOfBounds -> [] } else { ss };
+      }.ss;
+      out' = if use_swap then out.push(1).push(dc).push(sc) else out
+        .push(0)
+        .push(scratch)
+        .push(dc)
+        .push(0)
+        .push(dc)
+        .push(sc);
+      d' = d.set(c, -1) else #outOfBounds -> [];
+      s' = rewired;
+      pending' = pending - 1;
+    };
+  }.out
+}
+
+/// Folds both models across all seven targets into a deterministic signature.
+///
+/// ## Returns
+/// `allocatable_gpr` counts, sched thresholds, and a 3-cycle parallel-copy check folded into one integer.
+reg_sched_self_check() -> int = loop i {
+  initial .acc = 0;
+  while i < 7;
+  spec = abi_spec_for(target_from_index(if i is int[0..=6] then i else 0));
+  rm = arch_reg_model(spec);
+  sm = arch_sched_model(spec);
+  cp = sched_critical_path(sm, [OPC_LOAD, OPC_MUL, OPC_CMP, OPC_BRANCH], [0, 1, 2], [1, 2, 3]);
+  pc = par_copy_sequentialize(rm, [0, 1, 2], [1, 2, 0]);
+  fuse = if sched_fusable(sm, OPC_CMP, OPC_BRANCH) then 1 else 0;
+  ct = if sched_ct_move_ok(sm, true, 1, 5, 3) then 0 else 1;
+  acc' = acc * 3 + rm.allocatable_gpr.len * 100 + gb(cp, 0) * 7 + pc.len + fuse + ct + rm.clobber_vec.len;
+}.acc;

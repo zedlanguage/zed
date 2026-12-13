@@ -1,0 +1,276 @@
+//! Built-in ELF64 static executable linker for `x86_64-linux` (`EM_X86_64 = 62`) and `aarch64-linux`
+//! (`EM_AARCH64 = 183`): `--gc-sections`, RX `.text` / RO `.rodata` / RW `.data`+`.got`+`.bss` `PT_LOAD`
+//! segments, non-executable `PT_GNU_STACK`, zero `PT_INTERP` / `DT_NEEDED`, full relocation patching, and
+//! AArch64 `±128 MiB` branch veneer islands (`design/05-compilation-and-runtime/04-codegen-and-targets.md`
+//! §7.5.1).
+//!
+//! Pure module (`PortCaps = []`). Output bytes depend only on the `UnitImage` (deterministic layout).
+
+import link_bytes.{align_up, append, fill, gb, pad_len, patch_u64, push_cstr, push_u16, push_u32, push_u64};
+
+import reloc_apply.{
+  LinkSyms,
+  apply_section_relocs,
+  got_addrs,
+  is_branch26,
+  layout_text_islands,
+  plan_local_got,
+  plan_veneers,
+  write_veneers,
+};
+
+import unit_image.{
+  SEC_BSS,
+  SEC_DATA,
+  SEC_RODATA,
+  SEC_TEXT,
+  UnitImage,
+  ui_gc_sections,
+  ui_layout_section,
+  ui_validate,
+};
+
+/// Default static image base (`0x400000`).
+ELF_BASE = 4194304;
+
+/// Default AArch64 `BL`/`B` reach (`2^27` bytes = `±128 MiB`).
+A64_BRANCH_REACH = 134217728;
+
+/// Fully resolved ELF64 layout ready for byte emission.
+///
+/// ## Fields
+/// - [machine]: `e_machine` (`62` or `183`).
+/// - [page]: `PT_LOAD` alignment (`4 KiB` x86-64, `64 KiB` AArch64).
+/// - [entry]: Entry virtual address.
+/// - [text]: Patched `.text` bytes.
+/// - [rodata]: Patched `.rodata` bytes.
+/// - [data]: Patched `.data` bytes followed by the `.got`.
+/// - [text_va]: `.text` virtual address.
+/// - [ro_off]: `.rodata` file offset.
+/// - [ro_va]: `.rodata` virtual address.
+/// - [d_off]: `.data` file offset.
+/// - [d_va]: `.data` virtual address.
+/// - [bss_va]: `.bss` virtual address.
+/// - [bss_size]: `.bss` size.
+struct ElfLayout {
+  machine: int,
+  page: int,
+  entry: int,
+  text: [int],
+  rodata: [int],
+  data: [int],
+  text_va: int,
+  ro_off: int,
+  ro_va: int,
+  d_off: int,
+  d_va: int,
+  bss_va: int,
+  bss_size: int,
+}
+
+/// File offset of `.text` (64-byte header + four 56-byte program headers).
+local ELF_TEXT_OFF = 288;
+
+/// Appends one `Elf64_Phdr`.
+///
+/// ## Params
+/// - [buf]: Output buffer.
+/// - [kind]: `p_type`.
+/// - [flags]: `p_flags` (`R=4`, `W=2`, `X=1`).
+/// - [off]: `p_offset`.
+/// - [va]: `p_vaddr` / `p_paddr`.
+/// - [filesz]: `p_filesz`.
+/// - [memsz]: `p_memsz`.
+/// - [align]: `p_align`.
+local elf_phdr(
+  buf: [int],
+  kind: int,
+  flags: int,
+  off: int,
+  va: int,
+  filesz: int,
+  memsz: int,
+  align: int,
+) -> [int] {
+  b0 = push_u64(push_u64(push_u64(push_u32(push_u32(buf, kind), flags), off), va), va);
+  push_u64(push_u64(push_u64(b0, filesz), memsz), align)
+}
+
+/// Appends one `Elf64_Shdr`.
+///
+/// ## Params
+/// - [buf]: Output buffer.
+/// - [name]: `sh_name` offset in `.shstrtab`.
+/// - [kind]: `sh_type`.
+/// - [flags]: `sh_flags`.
+/// - [addr]: `sh_addr`.
+/// - [off]: `sh_offset`.
+/// - [size]: `sh_size`.
+/// - [align]: `sh_addralign`.
+local elf_shdr(
+  buf: [int],
+  name: int,
+  kind: int,
+  flags: int,
+  addr: int,
+  off: int,
+  size: int,
+  align: int,
+) -> [int] {
+  b0 = push_u64(push_u64(push_u64(push_u32(push_u32(buf, name), kind), flags), addr), off);
+  push_u64(push_u64(push_u32(push_u32(push_u64(b0, size), 0), 0), align), 0)
+}
+
+/// Counts live imports (a static ELF executable must have none).
+///
+/// ## Params
+/// - [live]: Per-import liveness.
+local count_live(live: [int]) -> int = loop i {
+  initial .n = 0;
+  while i < live.len;
+  n' = n + gb(live, i);
+}.n;
+
+/// Plans sections, GOT, veneers, and patches every relocation.
+///
+/// ## Params
+/// - [img]: Validated image.
+/// - [limit]: AArch64 branch reach used for veneer planning.
+local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
+  gc = ui_gc_sections(img);
+  a64 = img.isa == #aarch64;
+  na = img.atom_sect.len;
+  nr = img.rel_kind.len;
+  page = if a64 then 65536 else 4096;
+  text_va = ELF_BASE + ELF_TEXT_OFF;
+  prov = ui_layout_section(img, gc, SEC_TEXT, text_va, fill(na, 0));
+  nbr = loop r {
+    initial .n = 0;
+    while r < nr;
+    n' = n + (if is_branch26(gb(img.rel_kind, r)) then 1 else 0);
+  }.n;
+  zero_syms = LinkSyms(
+    atom_addr: prov.addr,
+    atom_got: fill(na, 0),
+    imp_call: [],
+    imp_slot: [],
+    veneer: fill(nr, 0),
+  );
+  need = if a64 then plan_veneers(img, gc, zero_syms, limit, 16 * nbr) else fill(nr, 0);
+  tl = layout_text_islands(img, gc, need, text_va, fill(na, 0));
+  ro_off = align_up(ELF_TEXT_OFF + tl.lay.size, 16);
+  ro_va = align_up(text_va + tl.lay.size, page) + ro_off mod page;
+  ro = ui_layout_section(img, gc, SEC_RODATA, ro_va, tl.lay.addr);
+  d_off = align_up(ro_off + ro.size, 16);
+  d_va = align_up(ro_va + ro.size, page) + d_off mod page;
+  dl = ui_layout_section(img, gc, SEC_DATA, d_va, ro.addr);
+  gp = plan_local_got(img, gc);
+  got_rel = align_up(dl.size, 8);
+  bss_va = align_up(d_va + got_rel + 8 * gp.count, 16);
+  bl = ui_layout_section(img, gc, SEC_BSS, bss_va, dl.addr);
+  syms = LinkSyms(
+    atom_addr: bl.addr,
+    atom_got: got_addrs(gp, d_va + got_rel),
+    imp_call: [],
+    imp_slot: [],
+    veneer: tl.ven,
+  );
+  got = loop i {
+    initial .g = fill(8 * gp.count, 0);
+    while i < na;
+    g' = if gb(gp.has_slot, i) == 1 then patch_u64(g, 8 * gb(gp.slot_of, i), gb(bl.addr, i)) else g;
+  }.g;
+  text0 = write_veneers(img, syms, tl.lay.bytes, text_va);
+  data0 = append(pad_len(dl.bytes, got_rel), got);
+  match apply_section_relocs(img, gc, SEC_TEXT, text_va, text0, syms) {
+    #relocOverflow -> #linkError,
+    text -> match apply_section_relocs(img, gc, SEC_RODATA, ro_va, ro.bytes, syms) {
+      #relocOverflow -> #linkError,
+      rodata -> match apply_section_relocs(img, gc, SEC_DATA, d_va, data0, syms) {
+        #relocOverflow -> #linkError,
+        data -> ElfLayout(
+          machine: if a64 then 183 else 62,
+          page:,
+          entry: gb(bl.addr, img.entry),
+          text:,
+          rodata:,
+          data:,
+          text_va:,
+          ro_off:,
+          ro_va:,
+          d_off:,
+          d_va:,
+          bss_va:,
+          bss_size: bl.size,
+        ),
+      },
+    },
+  }
+}
+
+/// Serializes a planned layout into ELF64 bytes (headers, segments, `.shstrtab`, section headers).
+///
+/// ## Params
+/// - [l]: Planned layout.
+local elf_emit(l: ElfLayout) -> [int] {
+  text_end = ELF_TEXT_OFF + l.text.len;
+  shstr_off = l.d_off + l.data.len;
+  shstr = push_cstr(
+    push_cstr(push_cstr(push_cstr(push_cstr([0], ".text"), ".rodata"), ".data"), ".bss"),
+    ".shstrtab",
+  );
+  sh_off = align_up(shstr_off + shstr.len, 8);
+  // `e_ident`: `\x7fELF`, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ELFOSABI_SYSV, 7 pad bytes.
+  id = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  eh0 = push_u64(push_u64(push_u32(push_u16(push_u16(id, 2), l.machine), 1), l.entry), 64);
+  eh = push_u16(
+    push_u16(push_u16(push_u16(push_u16(push_u16(push_u32(push_u64(eh0, sh_off), 0), 64), 56), 4), 64), 6),
+    5,
+  );
+  ph1 = elf_phdr(eh, 1, 5, 0, ELF_BASE, text_end, text_end, l.page);
+  ph2 = elf_phdr(ph1, 1, 4, l.ro_off, l.ro_va, l.rodata.len, l.rodata.len, l.page);
+  bss_end = l.bss_va + l.bss_size - l.d_va;
+  ph3 = elf_phdr(
+    ph2,
+    1,
+    6,
+    l.d_off,
+    l.d_va,
+    l.data.len,
+    if bss_end > l.data.len then bss_end else l.data.len,
+    l.page,
+  );
+  ph4 = elf_phdr(ph3, 1685382481, 6, 0, 0, 0, 0, 16);
+  f1 = append(pad_len(ph4, ELF_TEXT_OFF), l.text);
+  f2 = append(pad_len(f1, l.ro_off), l.rodata);
+  f3 = append(append(pad_len(f2, l.d_off), l.data), shstr);
+  s0 = elf_shdr(pad_len(f3, sh_off), 0, 0, 0, 0, 0, 0, 0);
+  s1 = elf_shdr(s0, 1, 1, 6, l.text_va, ELF_TEXT_OFF, l.text.len, 16);
+  s2 = elf_shdr(s1, 7, 1, 2, l.ro_va, l.ro_off, l.rodata.len, 16);
+  s3 = elf_shdr(s2, 15, 1, 3, l.d_va, l.d_off, l.data.len, 16);
+  s4 = elf_shdr(s3, 21, 8, 3, l.bss_va, shstr_off, l.bss_size, 16);
+  elf_shdr(s4, 26, 3, 0, 0, shstr_off, shstr.len, 1)
+}
+
+/// Links a `UnitImage` into a static ELF64 executable with a configurable AArch64 veneer reach.
+///
+/// ## Params
+/// - [img]: Native image (`#x86_64` or `#aarch64`) with zero live imports.
+/// - [branch_limit]: AArch64 branch reach for veneer planning ([A64_BRANCH_REACH] by default).
+///
+/// ## Fails
+/// `#linkError` on invalid images, Wasm images, live OS imports, or relocation overflow.
+elf64_link_with(img: UnitImage, branch_limit: int) -> [int] | #linkError = match ui_validate(img) {
+  #invalidImage -> #linkError,
+  #ok -> if img.isa == #wasm32
+    || count_live(ui_gc_sections(img).imp_live) > 0 then #linkError else match elf_plan(img, branch_limit) {
+    #linkError -> #linkError,
+    l -> elf_emit(l),
+  },
+};
+
+/// Links a `UnitImage` into a static ELF64 executable with the architectural `±128 MiB` branch reach.
+///
+/// ## Params
+/// - [img]: Native image with zero live imports.
+elf64_link(img: UnitImage) -> [int] | #linkError = elf64_link_with(img, A64_BRANCH_REACH);

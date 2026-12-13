@@ -1,0 +1,336 @@
+//! Little/big-endian byte-buffer primitives, LEB128 encoders, and `RC=1` in-place patch helpers shared by
+//! every built-in pure-Zed linker under `zed/backend/link/`.
+//!
+//! Pure module (`PortCaps = []`). Every `.set` is bounds-checked first and returns `[]` in the unreachable
+//! error arm so buffers stay uniquely owned (`RC=1`, `O(1)` Perceus in-place reuse).
+
+/// Safe indexed read with zero fallback on `#outOfBounds`.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [i]: Element index.
+///
+/// ## Returns
+/// `xs[i]` when in bounds, else `0`.
+gb(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+/// `RC=1` in-place element update (bounds-checked before `.set`).
+///
+/// ## Params
+/// - [xs]: Owned array.
+/// - [i]: Target index.
+/// - [v]: Replacement value.
+///
+/// ## Returns
+/// Updated array, or [xs] unchanged when [i] is out of bounds.
+sb(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+/// Rounds [x] up to the next multiple of power-of-two-or-positive [a].
+///
+/// ## Params
+/// - [x]: Value to align.
+/// - [a]: Positive alignment.
+align_up(x: int, a: int) -> int = if a <= 1 then x else (x + a - 1) div a * a;
+
+/// Allocates [n] copies of [v] in `O(n)`.
+///
+/// ## Params
+/// - [n]: Element count.
+/// - [v]: Fill value.
+fill(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(v);
+}.out;
+
+/// Appends [count] zero bytes onto [buf].
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [count]: Number of zero bytes.
+push_zeros(buf: [int], count: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < count;
+  out' = out.push(0);
+}.out;
+
+/// Zero-pads [buf] until its length is a multiple of [a].
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [a]: Positive alignment.
+pad_to(buf: [int], a: int) -> [int] = push_zeros(buf, align_up(buf.len, a) - buf.len);
+
+/// Zero-pads [buf] to exactly [n] bytes (no-op when already longer).
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [n]: Desired minimum length.
+pad_len(buf: [int], n: int) -> [int] = push_zeros(buf, n - buf.len);
+
+/// Appends every element of [src] onto [dst].
+///
+/// ## Params
+/// - [dst]: Destination buffer.
+/// - [src]: Source buffer.
+append(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(gb(src, i));
+}.out;
+
+/// Appends `src[start..<start + len]` onto [dst].
+///
+/// ## Params
+/// - [dst]: Destination buffer.
+/// - [src]: Source buffer.
+/// - [start]: First copied index.
+/// - [len]: Number of copied elements.
+append_range(dst: [int], src: [int], start: int, len: int) -> [int] = loop i {
+  initial .out = dst;
+  while i < len;
+  out' = out.push(gb(src, start + i));
+}.out;
+
+/// Pushes a 16-bit little-endian value.
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [v]: Value (low 16 bits used).
+push_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Pushes a 32-bit little-endian value.
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [v]: Value (low 32 bits used).
+push_u32(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
+
+/// Pushes a 64-bit little-endian two's-complement value.
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [v]: Value.
+push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, 32));
+
+/// Pushes a 32-bit big-endian value (Mach-O code-signature blobs).
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [v]: Value (low 32 bits used).
+push_u32_be(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(shr(v, 24), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(v, 255));
+
+/// Pushes a 64-bit big-endian value.
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [v]: Value.
+push_u64_be(buf: [int], v: int) -> [int] = push_u32_be(push_u32_be(buf, shr(v, 32)), v);
+
+/// Pushes the UTF-8 bytes of [s] (no terminator).
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [s]: ASCII/UTF-8 string.
+push_str(buf: [int], s: Utf8String) -> [int] = loop i {
+  initial .out = buf;
+  while i < s.byte_len;
+  out' = out.push(s.byte_at(i) else #outOfBounds -> 0);
+}.out;
+
+/// Pushes the UTF-8 bytes of [s] plus a trailing NUL.
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [s]: ASCII/UTF-8 string.
+push_cstr(buf: [int], s: Utf8String) -> [int] = push_str(buf, s).push(0);
+
+/// Pushes [s] NUL-padded (or truncated) to exactly [width] bytes (segment/section names).
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [s]: ASCII name.
+/// - [width]: Fixed field width.
+push_fixed_str(buf: [int], s: Utf8String, width: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < width;
+  out' = out.push(if i < s.byte_len then (s.byte_at(i) else #outOfBounds -> 0) else 0);
+}.out;
+
+/// Pushes an unsigned LEB128 encoding of non-negative [v].
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [v]: Non-negative value.
+push_uleb(buf: [int], v: int) -> [int] = loop i {
+  initial .out = buf;
+  initial rest = v;
+  initial done = false;
+  while !done && i < 10;
+  low = bitAnd(rest, 127);
+  nxt = shr(rest, 7);
+  fin = nxt == 0;
+  out' = out.push(if fin then low else low + 128);
+  rest' = nxt;
+  done' = fin;
+}.out;
+
+/// Pushes a signed LEB128 encoding of [v].
+///
+/// ## Params
+/// - [buf]: Target buffer.
+/// - [v]: Signed value.
+push_sleb(buf: [int], v: int) -> [int] = loop i {
+  initial .out = buf;
+  initial rest = v;
+  initial done = false;
+  while !done && i < 10;
+  low = bitAnd(rest, 127);
+  nxt = shr(rest, 7);
+  fin = nxt == 0 && bitAnd(low, 64) == 0 || nxt == -1 && bitAnd(low, 64) != 0;
+  out' = out.push(if fin then low else low + 128);
+  rest' = nxt;
+  done' = fin;
+}.out;
+
+/// Overwrites `[pos, pos + 4)` with a 32-bit little-endian value in place.
+///
+/// ## Params
+/// - [buf]: Owned buffer.
+/// - [pos]: Byte offset.
+/// - [v]: Value (low 32 bits used).
+patch_u32(buf: [int], pos: int, v: int) -> [int] {
+  b0 = sb(buf, pos, bitAnd(v, 255));
+  b1 = sb(b0, pos + 1, bitAnd(shr(v, 8), 255));
+  b2 = sb(b1, pos + 2, bitAnd(shr(v, 16), 255));
+  sb(b2, pos + 3, bitAnd(shr(v, 24), 255))
+}
+
+/// Overwrites `[pos, pos + 8)` with a 64-bit little-endian value in place.
+///
+/// ## Params
+/// - [buf]: Owned buffer.
+/// - [pos]: Byte offset.
+/// - [v]: Value.
+patch_u64(buf: [int], pos: int, v: int) -> [int] = patch_u32(patch_u32(buf, pos, v), pos + 4, shr(v, 32));
+
+/// Overwrites a 5-byte zero-padded unsigned LEB128 slot (Wasm relocation patching).
+///
+/// ## Params
+/// - [buf]: Owned buffer.
+/// - [pos]: Byte offset of the 5-byte slot.
+/// - [v]: Non-negative value `< 2^32`.
+patch_uleb5(buf: [int], pos: int, v: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < 5;
+  low = bitAnd(shr(v, i * 7), 127);
+  out' = sb(out, pos + i, if i < 4 then low + 128 else low);
+}.out;
+
+/// Overwrites a 5-byte padded signed LEB128 slot (Wasm `i32.const` addresses).
+///
+/// ## Params
+/// - [buf]: Owned buffer.
+/// - [pos]: Byte offset of the 5-byte slot.
+/// - [v]: Signed 32-bit value.
+patch_sleb5(buf: [int], pos: int, v: int) -> [int] = loop i {
+  initial .out = buf;
+  while i < 5;
+  low = bitAnd(shr(v, i * 7), 127);
+  out' = sb(out, pos + i, if i < 4 then low + 128 else low);
+}.out;
+
+/// Reads a 32-bit little-endian value at [pos].
+///
+/// ## Params
+/// - [buf]: Source buffer.
+/// - [pos]: Byte offset.
+read_u32(buf: [int], pos: int) -> int = gb(buf, pos)
+  + shl(gb(buf, pos + 1), 8)
+  + shl(gb(buf, pos + 2), 16)
+  + shl(gb(buf, pos + 3), 24);
+
+/// Reads a 16-bit little-endian value at [pos].
+///
+/// ## Params
+/// - [buf]: Source buffer.
+/// - [pos]: Byte offset.
+read_u16(buf: [int], pos: int) -> int = gb(buf, pos) + shl(gb(buf, pos + 1), 8);
+
+/// Order-sensitive 31-bit polynomial digest folding [buf] for deterministic self-check signatures.
+///
+/// ## Params
+/// - [buf]: Byte buffer.
+digest31(buf: [int]) -> int = loop i {
+  initial .h = 7;
+  while i < buf.len;
+  h' = bitAnd(h * 131 + gb(buf, i) + 1, 2147483647);
+}.h;
+
+/// Whether [v] occurs in [xs] (linear scan over small register / index tables).
+///
+/// ## Params
+/// - [xs]: Table to scan.
+/// - [v]: Value searched for.
+contains(xs: [int], v: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  found' = gb(xs, i) == v;
+}.found;
+
+/// Copies `xs[from..]` into a fresh array.
+///
+/// ## Params
+/// - [xs]: Source table.
+/// - [from]: First retained index.
+drop_first(xs: [int], from: int) -> [int] = append_range([], xs, from, xs.len - from);
+
+/// Stable `O(n log n)` bottom-up merge argsort of [keys].
+///
+/// ## Params
+/// - [keys]: Sort keys.
+///
+/// ## Returns
+/// Permutation `p` with `keys[p[0]] <= keys[p[1]] <= ...` (ties keep original order).
+argsort(keys: [int]) -> [int] {
+  n = keys.len;
+  init = loop i {
+    initial .p: [int] = [];
+    while i < n;
+    p' = p.push(i);
+  }.p;
+  loop pass {
+    initial .perm = init;
+    initial width = 1;
+    while width < n && pass < 64;
+    merged = loop blk {
+      initial .out: [int] = [];
+      while blk * 2 * width < n;
+      lo = blk * 2 * width;
+      mid = if lo + width < n then lo + width else n;
+      hi = if lo + 2 * width < n then lo + 2 * width else n;
+      out' = loop k {
+        initial .o = out;
+        initial a = lo;
+        initial b = mid;
+        while (a < mid || b < hi) && k < hi - lo;
+        take_a = a < mid && (b >= hi || gb(keys, gb(perm, a)) <= gb(keys, gb(perm, b)));
+        o' = o.push(if take_a then gb(perm, a) else gb(perm, b));
+        a' = if take_a then a + 1 else a;
+        b' = if take_a then b else b + 1;
+      }.o;
+    }.out;
+    perm' = merged;
+    width' = width * 2;
+  }.perm
+}
