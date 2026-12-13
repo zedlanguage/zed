@@ -493,3 +493,7 @@ pub(crate) fn build_param_aliases(m: &ZirModule) -> Vec<Option<ValueId>> {
     }
     aliases
 }
+
+#[cfg(test)]
+#[path = "proof_opts_bce_tests.rs"]
+mod tests;

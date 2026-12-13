@@ -232,3 +232,126 @@ fn hoisted_table_restore_and_candidate_scan_cover_aliases_mutations_and_nested_r
     assert_eq!(cands[0].carried_indices, vec![0, 3]);
     assert!(collect_theta_hoist_candidates(&m, zed_zir::RegionId(99), &tps, &th_ins).is_empty());
 }
+
+#[test]
+fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
+-> Result<(), Box<dyn std::error::Error>> {
+    use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+    use zed_zir::plan_module_rc;
+
+    use crate::{JitConfig, JitModule};
+
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let (fid, rid, fps) = b.begin_function(
+        it.intern("nested_cap_licm"),
+        &[
+            ParamSpec {
+                name: Some(it.intern("cap")),
+                fact: arr_f.clone(),
+            },
+            ParamSpec {
+                name: Some(it.intern("mut_outer")),
+                fact: arr_f.clone(),
+            },
+        ],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let (_, z0) = b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f.clone(), sp())?;
+    let (outer_tb, outer_tps) = b.create_region(
+        RegionKind::ThetaBody,
+        &[
+            ParamSpec {
+                name: None,
+                fact: arr_f.clone(),
+            },
+            ParamSpec {
+                name: None,
+                fact: int_f.clone(),
+            },
+        ],
+    )?;
+    // Direct capture read of outer `fps[0]` (carried_indices empty -> unwrap_or_else fl.val!)
+    let (_, len_cap) = b.emit_prim(outer_tb, PrimOp::ArrayLen, &[fps[0]], int_f.clone(), sp())?;
+    // Locally built array read inside Theta (local_defs contains root -> skipped!)
+    let (_, loc_arr) = b.emit_prim(outer_tb, PrimOp::ArrayNew, &[z0], arr_f.clone(), sp())?;
+    let (_, len_loc) = b.emit_prim(outer_tb, PrimOp::ArrayLen, &[loc_arr], int_f.clone(), sp())?;
+    // Invariant carried param outer_tps[0] whose outer init_v fps[1] is directly mutated -> skipped!
+    let (_, len_mut) = b.emit_prim(
+        outer_tb,
+        PrimOp::ArrayLen,
+        &[outer_tps[0]],
+        int_f.clone(),
+        sp(),
+    )?;
+    let (_, _) = b.emit_prim(
+        outer_tb,
+        PrimOp::ArrayPush,
+        &[fps[1], z0],
+        arr_f.clone(),
+        sp(),
+    )?;
+    // Inner Theta reading the SAME captured `fps[0]` -> hits `hoisted_flat_vecs.get(cp)` cache!
+    let (inner_tb, inner_tps) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec {
+            name: None,
+            fact: int_f.clone(),
+        }],
+    )?;
+    let (_, inner_len) = b.emit_prim(inner_tb, PrimOp::ArrayLen, &[fps[0]], int_f.clone(), sp())?;
+    let (_, inner_sum) = b.emit_prim(
+        inner_tb,
+        PrimOp::Add,
+        &[inner_tps[0], inner_len],
+        int_f.clone(),
+        sp(),
+    )?;
+    let (_, stop_i) = b.emit_const(inner_tb, ConstVal::Bool(false), bool_f.clone(), sp())?;
+    b.set_region_results(inner_tb, &[stop_i, inner_sum])?;
+    let (_, inner_outs) = b.emit_theta(outer_tb, inner_tb, &[z0], &[int_f.clone()], sp())?;
+    let (_, s1) = b.emit_prim(
+        outer_tb,
+        PrimOp::Add,
+        &[len_cap, len_loc],
+        int_f.clone(),
+        sp(),
+    )?;
+    let (_, s2) = b.emit_prim(outer_tb, PrimOp::Add, &[s1, len_mut], int_f.clone(), sp())?;
+    let (_, s3) = b.emit_prim(
+        outer_tb,
+        PrimOp::Add,
+        &[s2, inner_outs[0]],
+        int_f.clone(),
+        sp(),
+    )?;
+    let (_, stop_o) = b.emit_const(outer_tb, ConstVal::Bool(false), bool_f, sp())?;
+    b.set_region_results(outer_tb, &[stop_o, outer_tps[0], s3])?;
+    let (_, th_outs) = b.emit_theta(rid, outer_tb, &[fps[1], z0], &[arr_f, int_f.clone()], sp())?;
+    b.set_region_results(rid, &[th_outs[1]])?;
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+
+    // Run both proof_opts enabled AND disabled (covers `!fl.mctx.opt.enabled` early return!)
+    for enable_proof_opts in [true, false] {
+        let mut cfg = JitConfig::default();
+        cfg.enable_proof_opts = enable_proof_opts;
+        let jit = JitModule::compile(&m, &rc, cfg)?;
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let a1 = OwnedWord::from_raw_word(ctx.heap.alloc_flat_i64(&[10, 20, 30])?);
+        let a2 = OwnedWord::from_raw_word(ctx.heap.alloc_flat_i64(&[40, 50])?);
+        let out = jit.call_by_name_owned(it.intern("nested_cap_licm"), &mut ctx, &[&a1, &a2])?;
+        // len_cap(3) + len_loc(1) + len_mut(2) + inner_len(3) = 9
+        assert_eq!(out.as_int(), Some(9));
+        let _ = ctx.heap.release(out);
+        let _ = ctx.heap.release(a1);
+        let _ = ctx.heap.release(a2);
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
+    Ok(())
+}

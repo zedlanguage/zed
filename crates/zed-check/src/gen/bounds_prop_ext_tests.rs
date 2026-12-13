@@ -85,6 +85,10 @@ fn bounds_prop_ext_covers_len_ops_step_offsets_and_prim_tightening() {
         tighten_runtime_len_bounds(&typed, e_sv, None),
         Some((Some(Int::zero()), Some(Int::from(MAX_RUNTIME_COLL_LEN))))
     );
+    assert_eq!(
+        tighten_runtime_len_bounds(&typed, e_sv, Some((None, None))),
+        Some((Some(Int::zero()), Some(Int::from(MAX_RUNTIME_COLL_LEN))))
+    );
     assert_eq!(tighten_runtime_len_bounds(&typed, e_other, None), None);
 
     // tighten_prim_int_fact: ArrayLen, Add (interval + finite_set), Sub, existing bounds, non-int, already closed
@@ -150,6 +154,22 @@ fn bounds_prop_ext_covers_len_ops_step_offsets_and_prim_tightening() {
     assert_eq!(
         sub_f.domain.and_then(|d| d.interval),
         Some(IntInterval::closed(Int::from(0), Int::from(9)))
+    );
+    let hi_base = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::at_most(Int::from(5)),
+    ));
+    let hi_f = tighten_prim_int_fact(&m, PrimOp::Add, &[ps[0], ps[1]], hi_base);
+    assert_eq!(
+        hi_f.domain.and_then(|d| d.interval),
+        Some(IntInterval::closed(Int::from(1), Int::from(5)))
+    );
+    // Impossible intersection (lo > hi) leaves fact untouched
+    let bad_base = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::at_least(Int::from(100)),
+    ));
+    assert_eq!(
+        tighten_prim_int_fact(&m, PrimOp::Sub, &[ps[0], ps[1]], bad_base.clone()),
+        bad_base
     );
     assert_eq!(
         tighten_prim_int_fact(&m, PrimOp::Add, &[ps[0], ps[2]], f_unb.clone()),
