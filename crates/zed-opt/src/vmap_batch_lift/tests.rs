@@ -197,4 +197,91 @@ fn stride_and_trip_count_edges_are_total() {
     assert_eq!(static_trip_count(&view, n_th_oob), None);
     assert_eq!(static_trip_count(&view, n_th_empty), None);
     assert_eq!(static_trip_count(&view, n_th_non_lt), None);
+    assert_eq!(strides(&view, v_shl, r0, r_non_lt, 9), None);
+}
+
+#[test]
+fn strides_covers_shl_mul_commuted_and_non_unit_rejection() {
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType};
+
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (_, rid, fps) = b
+        .begin_function(
+            it.intern("str_cov"),
+            &[
+                ParamSpec::new(arr_f),
+                ParamSpec::new(int_f.clone()),
+                ParamSpec::new(int_f.clone()),
+            ],
+            true,
+            sp,
+        )
+        .expect("fn");
+    let (_, c1) = b
+        .emit_const(rid, ConstVal::Int(Int::from(1)), int_f.clone(), sp)
+        .expect("c1");
+    let (_, c2) = b
+        .emit_const(rid, ConstVal::Int(Int::from(2)), int_f.clone(), sp)
+        .expect("c2");
+    let (_, cf) = b
+        .emit_const(rid, ConstVal::Bool(false), bool_f, sp)
+        .expect("cf");
+    let (ob, ops) = b
+        .create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])
+        .expect("ob");
+    let (ib, ips) = b
+        .create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])
+        .expect("ib");
+    let (_, i_next) = b
+        .emit_prim(ib, PrimOp::Add, &[ips[0], c1], int_f.clone(), sp)
+        .expect("in");
+    let (_, shl_v) = b
+        .emit_prim(ib, PrimOp::Shl, &[ops[0], c2], int_f.clone(), sp)
+        .expect("shl");
+    let (_, mul_l) = b
+        .emit_prim(ib, PrimOp::Mul, &[c2, ips[0]], int_f.clone(), sp)
+        .expect("mull");
+    let (_, mul_inv_l) = b
+        .emit_prim(ib, PrimOp::Mul, &[fps[1], ips[0]], int_f.clone(), sp)
+        .expect("mil");
+    let (_, mul_non_inv) = b
+        .emit_prim(ib, PrimOp::Mul, &[ops[0], ips[0]], int_f.clone(), sp)
+        .expect("mni");
+    let (_, both_non_unit) = b
+        .emit_prim(ib, PrimOp::Add, &[shl_v, mul_l], int_f.clone(), sp)
+        .expect("bnu");
+    let (_, _) = b
+        .emit_prim(
+            ib,
+            PrimOp::ArrayGet,
+            &[fps[0], both_non_unit],
+            int_f.clone(),
+            sp,
+        )
+        .expect("ag");
+    b.set_region_results(ib, &[cf, i_next]).expect("ibr");
+    let (in_nid, _) = b
+        .emit_theta(ob, ib, &[c1], &[int_f.clone()], sp)
+        .expect("it");
+    let (_, o_next) = b
+        .emit_prim(ob, PrimOp::Add, &[ops[0], c1], int_f.clone(), sp)
+        .expect("on");
+    b.set_region_results(ob, &[cf, o_next]).expect("obr");
+    let (out_nid, _) = b.emit_theta(rid, ob, &[c1], &[int_f], sp).expect("ot");
+    b.set_region_results(rid, &[c1]).expect("rr");
+    let m = b.finish();
+    let view = MlView::new(&m);
+    assert_eq!(strides(&view, shl_v, ob, ib, 0), Some((4, 0)));
+    assert_eq!(strides(&view, mul_l, ob, ib, 0), Some((0, 2)));
+    assert_eq!(strides(&view, mul_inv_l, ob, ib, 0), Some((0, 0)));
+    assert_eq!(strides(&view, mul_non_inv, ob, ib, 0), None);
+    assert!(lift_nest(&view, out_nid, ob, in_nid, ib, &BatchLiftConfig::default()).is_none());
 }

@@ -224,4 +224,109 @@ fn helper_edge_cases_are_total() {
     assert_eq!(builder_of(&view, v_app_oob), None);
     assert_eq!(builder_of(&view, v_app_empty), None);
     assert_eq!(builder_of(&view, v_th_oob), None);
+    assert!(!uses_exp(&view, None, &[n_ret], &[1]));
+}
+
+#[test]
+fn builder_of_and_ml_view_cover_direct_apply_const_acc_and_forwarded_gamma() {
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType};
+
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (f_mk, r_mk, ps_mk) = b
+        .begin_function(
+            it.intern("mk_arr"),
+            &[ParamSpec::new(arr_f.clone())],
+            true,
+            sp,
+        )
+        .expect("fn");
+    let (tb, tps) = b
+        .create_region(
+            RegionKind::ThetaBody,
+            &[
+                ParamSpec::new(arr_f.clone()),
+                ParamSpec::new(int_f.clone()),
+                ParamSpec::new(int_f.clone()),
+            ],
+        )
+        .expect("tb");
+    let (_, c0) = b
+        .emit_const(tb, ConstVal::Int(Int::from(0)), int_f.clone(), sp)
+        .expect("c0");
+    let (_, c1) = b
+        .emit_const(tb, ConstVal::Int(Int::from(1)), int_f.clone(), sp)
+        .expect("c1");
+    let (_, cf) = b
+        .emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp)
+        .expect("cf");
+    let (_, pushed) = b
+        .emit_prim(tb, PrimOp::ArrayPush, &[tps[0], tps[1]], arr_f.clone(), sp)
+        .expect("push");
+    let (_, inc) = b
+        .emit_prim(tb, PrimOp::Add, &[tps[1], c1], int_f.clone(), sp)
+        .expect("inc");
+    // tps[2] resets to const `c0` -> hits `self.is_const(next)` skip in `accumulators`!
+    b.set_region_results(tb, &[cf, pushed, inc, c0])
+        .expect("tbr");
+    let (_, z0) = b
+        .emit_const(r_mk, ConstVal::Int(Int::from(0)), int_f.clone(), sp)
+        .expect("z0");
+    let (th_nid, th_outs) = b
+        .emit_theta(
+            r_mk,
+            tb,
+            &[ps_mk[0], z0, z0],
+            &[arr_f.clone(), int_f.clone(), int_f.clone()],
+            sp,
+        )
+        .expect("th");
+    // Wrap th_outs[0] in a Gamma forwarding it as a RegionParam (covers loop_of Gamma forwarding!)
+    let (_, ct) = b
+        .emit_const(r_mk, ConstVal::Bool(true), bool_f, sp)
+        .expect("ct");
+    let (g0, g0p) = b
+        .create_region(RegionKind::GammaBranch, &[ParamSpec::new(arr_f.clone())])
+        .expect("g0");
+    b.set_region_results(g0, &[g0p[0]]).expect("g0r");
+    let (g1, g1p) = b
+        .create_region(RegionKind::GammaBranch, &[ParamSpec::new(arr_f.clone())])
+        .expect("g1");
+    b.set_region_results(g1, &[g1p[0]]).expect("g1r");
+    let (_, g_outs) = b
+        .emit_gamma(r_mk, ct, &[th_outs[0]], &[g0, g1], &[arr_f.clone()], sp)
+        .expect("gam");
+    b.set_region_results(r_mk, &[g_outs[0]]).expect("mkr");
+
+    let (_, r_call, ps_call) = b
+        .begin_function(
+            it.intern("caller"),
+            &[ParamSpec::new(arr_f.clone())],
+            true,
+            sp,
+        )
+        .expect("caller");
+    let (_, call_outs) = b
+        .emit_apply(
+            r_call,
+            zed_zir::ApplyTarget::Direct(f_mk),
+            &[ps_call[0]],
+            &[arr_f],
+            sp,
+        )
+        .expect("apply");
+    b.set_region_results(r_call, &[call_outs[0]]).expect("cr");
+    let m = b.finish();
+    let view = MlView::new(&m);
+    assert_eq!(view.loop_of(g_outs[0]), Some(th_nid));
+    assert_eq!(builder_of(&view, call_outs[0]), Some(th_nid));
+    assert_eq!(view.accumulators(tb).len(), 1);
+    assert!(view.loops_feeding(g_outs[0], 0).is_empty());
 }

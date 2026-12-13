@@ -207,8 +207,9 @@ local first_input(m: ZirModule, nid: NodeId) -> OptInt = match zir_node_inputs(m
 };
 
 /// Resolves a branch result value through forwarded `Gamma` inputs when it is a `RegionParam` of [rid].
-local resolve_gamma_branch_val(v: MlView, gamma_nid: NodeId, rid: RegionId, res: ValueId) -> ValueId = if
-  res < 0 || res >= v.m.values.len { res } else {
+local resolve_gamma_branch_val(v: MlView, gamma_nid: NodeId, rid: RegionId, res: ValueId) -> ValueId = if res
+  < 0
+  || res >= v.m.values.len { res } else {
   vd = v.m.values[res] else #outOfBounds -> ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
   match vd.origin {
     #regionParam(pr, pi) -> if pr == rid {
@@ -222,8 +223,12 @@ local resolve_gamma_branch_val(v: MlView, gamma_nid: NodeId, rid: RegionId, res:
 };
 
 /// Finds the first non-constant produced branch result at output slot [out_idx] of `Gamma` [gamma_nid].
-local first_gamma_branch_val(v: MlView, gamma_nid: NodeId, branches: IdSpan, out_idx: int) -> OptInt = match
-  zir_region_pool_slice(v.m, branches) {
+local first_gamma_branch_val(
+  v: MlView,
+  gamma_nid: NodeId,
+  branches: IdSpan,
+  out_idx: int,
+) -> OptInt = match zir_region_pool_slice(v.m, branches) {
   #none -> #none,
   #some(rs) -> loop i {
     initial .found: OptInt = #none;
