@@ -734,7 +734,7 @@ fn verify_real_trusting_trust_trojan(
     clean_stage2: &LiveStageArtifact,
 ) -> Result<(String, String), Box<dyn Error>> {
     let ws_tr = stage_combined_workspace("ddc_trojan_src")?;
-    let main_p = ws_tr.path().join("stage1_driver/main.zed");
+    let main_p = ws_tr.path().join("stage1_driver/cli_post_retire.zed");
     let orig = fs::read_to_string(&main_p)?;
     let injected = orig.replacen("zed-stage1 0.1.0", "zed-stage1 0.1.0-trojan", 1);
     assert_ne!(orig, injected);
