@@ -286,3 +286,17 @@ variants = "x86_64-linux = linux, aarch64-linux = linux, aarch64-macos = macos, 
 
 1. Each variant directory exposes the identical typed module interface required by the root package; missing or mismatched exports are rejected statically by `zedc check`.
 2. `zed.pins` locks the combined digest `BLAKE3(root_manifest || variant_manifest)`, ensuring cross-target builds remain deterministic and reproducible without source-level conditional syntax.
+
+### 10.3 Binary-Level Static Constructor and Destructor Auditing
+
+**Normative:** To prevent foreign libraries from executing ungranted capability code before `main` or after normal exit, `zedc` runs a deterministic, fail-closed binary auditor across linked FFI objects, archives, shared libraries, and standalone executables:
+
+- **ELF64:** Rejects non-empty `.init_array`, `.preinit_array`, `.ctors`, `.fini_array`, `.dtors`, and dynamic tags `DT_INIT`, `DT_INIT_ARRAY`, `DT_PREINIT_ARRAY`.
+- **Mach-O 64:** Rejects non-empty `__DATA,__mod_init_func`, `__DATA_CONST,__mod_init_func`, `__DATA,__mod_term_func`, and `LC_ROUTINES_64`.
+- **PE/COFF:** Rejects `.CRT$XC*`, `.CRT$XI*`, and TLS callback tables.
+
+Any violation fails linking closed unless the foreign library runs inside a sandboxed `isolate: true` process boundary (§6) or carries an explicit audited waiver in `zed.manifest`.
+
+### 10.4 Cross-Language `@foreign` FFI Scope Graphs
+
+**Normative:** Imported `@foreign` C, Wasm, and GPU ABI headers are modeled as read-only external scope nodes with pinned ABI signatures (following the EVCS 2023 Scope Graphs architecture). Resolution, hover, go-to-definition, capture-safe rename, and `zedc abi` share this single cross-language scope interface, keeping foreign symbol identity and ABI layouts synchronized with Zed's type checker and IDE tooling.

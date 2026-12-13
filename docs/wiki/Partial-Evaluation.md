@@ -82,14 +82,21 @@ When compiling for `aarch64-macos`, PE folds `pick_page_size(target)` to the lit
 
 In **TypeScript** and **Python**, static type annotations are erased or ignored at runtime, forcing developers to duplicate every invariant as manual runtime `if` checks. In **Java**, bounds and null checks are always emitted dynamically and only later speculated away by a heavyweight JIT.
 
-**Before (TypeScript — duplicated static types and manual runtime validation):**
+**Before (TypeScript & Java — duplicated runtime guards or speculative JIT elimination):**
 
 ```ts
-// Static type cannot express non-zero or bounded range; must duplicate runtime checks
+// TypeScript: static types cannot express non-zero or bounded range; must duplicate runtime checks
 function normalizedBucket(xs: number[], idx: number, scale: number): number {
   if (scale === 0) throw new Error("div by zero");
   if (idx < 0 || idx >= xs.length) throw new Error("out of bounds");
   return xs[idx] / scale;
+}
+```
+
+```java
+// Java: bytecode always emits runtime bounds/zero checks and relies on a warm-up JIT to speculate them away
+static int normalizedBucket(int[] xs, int idx, int scale) {
+  return xs[idx] / scale; // ArrayIndexOutOfBoundsException / ArithmeticException at runtime
 }
 ```
 
@@ -116,20 +123,29 @@ One semantics covers both ends of the scripting-to-systems spectrum: refine the 
 
 ---
 
-### 3.3 `constexpr` / Templates vs. Stage-Polymorphic `mix` & Dual-Strategy Lowering
+### 3.3 `constexpr`, Templates & `const generics` vs. Stage-Polymorphic `mix`
 
-In **C++** and **Rust**, compile-time evaluation is confined to a restricted sub-language (`constexpr`, `const fn`), while compile-time polymorphism (templates / monomorphization) and runtime polymorphism (`virtual` / `dyn Trait`) require completely different syntax and signatures.
+In **C++** and **Rust**, compile-time evaluation is confined to a restricted sub-language (`constexpr`, `const fn`), while compile-time specialization (templates, `const generics`) and runtime polymorphism (`virtual`, slices, `dyn Trait`) require separate syntax and duplicate function signatures.
 
-**Before (C++ — split `constexpr` / template world vs. runtime world):**
+**Before (C++ templates/`constexpr` & Rust `const generics` — split static vs. runtime signatures):**
 
 ```cpp
-// Must write a separate template + constexpr version for compile-time size N,
-// and a separate runtime version when N is only known at runtime.
+// C++: separate template + constexpr overload for compile-time N vs. runtime span
 template <size_t N>
 constexpr double dot_static(const double (&a)[N], const double (&b)[N]) {
   double acc = 0.0;
   for (size_t i = 0; i < N; ++i) acc += a[i] * b[i];
   return acc;
+}
+```
+
+```rust
+// Rust: const-generic fixed-array API cannot unify with runtime &[f64] slices without duplicating code
+const fn dot_static<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
+    let mut acc = 0.0;
+    let mut i = 0;
+    while i < N { acc += a[i] * b[i]; i += 1; }
+    acc
 }
 ```
 

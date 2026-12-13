@@ -7,9 +7,9 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 ## 1. Active Stabilization & Immediate Milestones
 
 ### 1.1 Cross-Review Convergence & Legacy Tracking Cleanup
-- [ ] **Batch 2B & Round 3 `/cross-review` closure:** Land remaining confirmed fixes across Rust, `zed/selfhost/`, `verify/lean/`, and `docs/site/`, re-verify `>= 95.0%` unrounded per-file coverage, 4-way differential parity, and pinned Core-0 hardware-PMU scaling suites, and converge to unanimous `VERDICT: READY`.
+- [ ] **Cross-review closure:** Land remaining confirmed fixes across Rust, `zed/selfhost/`, `verify/lean/`, and `docs/site/`, re-verify `>= 95.0%` unrounded per-file coverage, 4-way differential parity, and pinned Core-0 hardware-PMU scaling suites, and converge to unanimous `VERDICT: READY`.
 - [x] **Consolidated roadmap & workspace tracking:** Unified all active roadmap items into `docs/TODO.md` and updated `xtask` / workspace audit tests to verify live workspace structure directly against `docs/TODO.md` and `zed/selfhost/`.
-- [x] **Interactive `docs/site/` showcase & repo-wide MathJax validator:** Polished all interactive lessons, reactive playgrounds, and newcomer UX in `docs/site/`, and validated all 58 repository markdown files (`739` math expressions, `0` errors) with `node docs/site/check_mathjax.mjs`.
+- [x] **Interactive `docs/site/` showcase & repo-wide MathJax validator:** Polished all interactive lessons, reactive playgrounds, and newcomer UX in `docs/site/`, and validated all repository markdown files (`0` errors) with `node docs/site/check_mathjax.mjs`.
 
 ### 1.2 Canonical 4-Space Indentation Reformat
 - [ ] **Update `CanonFmt` to 4-space indentation:** Switch canonical indentation in `zed-syntax` and its pure-Zed mirror (`zed/selfhost/syntax/`) from 2 spaces to 4 spaces while preserving 110-column wrapping and idempotence (`canon(canon(x)) == canon(x)`).
@@ -71,25 +71,25 @@ References:
 - **Daniel Lemire:** *"The x86-64 levels do not match the hardware"* (December 9, 2026), <https://lemire.me/blog/2026/12/09/the-x86-64-levels-do-not-match-the-hardware/> and <https://x.com/lemire/status/2130648109193552007>
 
 ### 6.1 Novel Optimizer, Lowerer & Microarchitecture Tier Tuning
-Full vetted 72-pass comparative audit across **MLIR, LLVM, GCC, Rustc/Cargo, and Cranelift vs. Zed** + 5-wave C-parity & backend roadmap: [`docs/OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md`](OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md).
+Full vetted 72-pass comparative audit across **MLIR, LLVM, GCC, Rustc/Cargo, and Cranelift vs. Zed** + 5-stage C-parity & backend roadmap: [`docs/OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md`](OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md).
 
-- [ ] **Wave O1 (P0) — Scalar `bv_peephole` + `FastDiv`, Safe Middle-End Unblocking, LICM Seed Fix & Slim ELF:**
+- [ ] **P0 — Scalar `bv_peephole` + `FastDiv`, Safe Middle-End Unblocking, LICM Seed Fix & Slim ELF:**
   - Wire `bv_peephole` (26 Lean-proved rules) + power-of-two shift/mask + Lemire/Montgomery constant-divisor `FastDiv` into `crates/zed-codegen/src/ssa_prim{,_euclid}.rs` (+ selfhost/pure-Zed backends), strictly gated on `ValRepr::UnboxedI64` + `elide_overflow`/`elide_div_zero`.
   - Add per-function `@cryptosafe` skip guards in `zed-opt/src/{laws,fuse}/` + 6-table compaction in `zed-verify/src/{law_replay,fuse_check}/compact.rs`, then remove the whole-module `unsupported_table()` bypass (`guard.rs`, `reuse_fuse_pass.rs`).
   - Fix `crates/zed-stage/src/reactive/seed.rs:156-166` (seed non-reactive called-function params at `LoopInvariant(0)` instead of `WaveReactive(0)`) so already-wired `hoist_invariant_subgraphs` hoists general `Theta` invariants + add `HoistCert` in `zed-verify`.
   - Complete remaining `set_cold_block` cold-path sites (`ssa_prim.rs`, `ssa_prim_euclid.rs`, `ssa_coll.rs`, `coll_ops.rs`) and slim AOT ELFs (`std_backtrace_gimli` + `.eh_frame` removal, `-150..250 KB`).
-- [ ] **Wave O2 (P0) — Mutual Tail-Call SCC Contification, Bounded ZIR Inliner, Unpacked `loop` `Theta`s & Header LICM:**
+- [ ] **P0 — Mutual Tail-Call SCC Contification, Bounded ZIR Inliner, Unpacked `loop` `Theta`s & Header LICM:**
   - Implement **Mutual Tail-Call SCC Contification** (`contify_scc`) eliminating 10–31-param `CallConv::Tail` stack spills across mutually tail-recursive loops (`nbody`, `word_freq_hash`, `graph_dijkstra`, `json_escape_scan`, `mandelbrot`) + **Bounded Single-Pass ZIR Inliner** (`InlineCert`, `@fuel`/`@cryptosafe` guards, `<= 1.35×` module growth cap).
   - Unpack `loop` generation variables into separate `Theta` slots (`lower_gen_plan.rs:467`) + tighten loop-index domains (`gen/widen.rs:246`), hoist `FlatI64`/`FlatF64` `(ptr, len, tag, rc == 1)` checks out of `Theta`, generalize `proof_opts.rs` to symbolic `0 <= i < xs.len` BCE (`LinearCert`), and add `LSR`, `tree-predcom`, failure-preserving SROA (`SroaCert`), `DemandedBits`, `Gamma` hoist/sink, and `LoopPeel`.
-- [ ] **Wave O3 (P0/P1) — Compact 16 B Pointer-Niche Slab Nodes & Declarative 2D Wavefront Dispatch:**
+- [ ] **P0/P1 — Compact 16 B Pointer-Niche Slab Nodes & Declarative 2D Wavefront Dispatch:**
   - Lower `#leaf | (Tree, Tree)` tagged unions to 8 B nullable pointer-niches + 16 B fixed-size slab nodes (`abi_dual` -> `ssa_lower`, eliminating `binary_trees`'s 56 B tuples & 12.6× cache misses), tighten bounded accumulator inference, and optionally add verified `NoEscape` scoped bump arenas (`RcHeader::ARENA_ALLOCATED`).
-  - Replace uncalled `zed_wf_auto_t*` stubs (`ssa_vec_backends.rs:208-219`) with dense flat ring-2 lowering (`indexed.rs`) + real dispatch to W7's `256×256` `zed_rt_wavefront_tiled_2d_run`, and wire `tile_middle_unswitch_boundaries` into production stencil/loop lowering.
-- [ ] **Wave O4 (P1) — Strict-IEEE Horizontal SLP, General `Theta` SIMD & ML Compiler Pushdown:**
+  - Replace uncalled `zed_wf_auto_t*` stubs (`ssa_vec_backends.rs:208-219`) with dense flat ring-2 lowering (`indexed.rs`) + real dispatch to the `256×256` `zed_rt_wavefront_tiled_2d_run` runtime kernel, and wire `tile_middle_unswitch_boundaries` into production stencil/loop lowering.
+- [ ] **P1 — Strict-IEEE Horizontal SLP, General `Theta` SIMD & ML Compiler Pushdown:**
   - Implement strict-IEEE horizontal SLP vectorization first (`spectral_norm` `eval_mat_16`, `mandelbrot` quads, `nbody` pairs — no FMA without `@approx`, zero `#secret` gathers), then vertical `Theta` SIMD (`AVX2`/`AVX512VL`/`NEON`).
-  - Merge & wire `wt-step9b-compiler-pushdown` (`ml_kernel`, `ml_view`, `online_reduce_fuse`, `quant_gemm_fuse`, `vmap_batch_lift`), extend `egraph_pass` to pure sub-DAGs inside `Theta`/`Gamma`, wire inline `FlatMap`/`SmallString` (`0..=14` B) fast paths, closure defunctionalization, multi-variant niches, `Polymorphization`, real `bilinear_lower` (incl. NTT+CRT), and Revolve checkpoint codegen.
-- [ ] **Wave O5 (P1) — Pure-Zed Backend Code-Quality Parity & Offline Z3/SMT Pass 3:**
+  - Merge & wire compiler-pushdown passes (`ml_kernel`, `ml_view`, `online_reduce_fuse`, `quant_gemm_fuse`, `vmap_batch_lift`), extend `egraph_pass` to pure sub-DAGs inside `Theta`/`Gamma`, wire inline `FlatMap`/`SmallString` (`0..=14` B) fast paths, closure defunctionalization, multi-variant niches, `Polymorphization`, real `bilinear_lower` (incl. NTT+CRT), and Revolve checkpoint codegen.
+- [ ] **P1 — Pure-Zed Backend Code-Quality Parity & Offline Z3/SMT Verification:**
   - Merge & wire all 91 Z3-proved `superopt.zed` rules into `zed/backend/{x64_full,arm64_full,wasm_full}/lower.zed` (Lean 4 `IsaSuperopt` + `MOp` + `llvm-mc`).
-  - Upgrade `zed/backend/abi/regalloc.zed` with loop-depth spill weighting, call-boundary splitting, SSA move coalescing, and constant/address rematerialization (`O(N log N)`), add `MachBuffer` short-branch relaxation (`rel8`/`rel32`), built-in pure-Zed linker ICF (`MergeFunctions`), zero-copy `struct ... grammar` fusion, and Offline Z3/SMT Pass 3 (`float_interval*`, `interval_bits`, `low_float`).
+  - Upgrade `zed/backend/abi/regalloc.zed` with loop-depth spill weighting, call-boundary splitting, SSA move coalescing, and constant/address rematerialization (`O(N log N)`), add `MachBuffer` short-branch relaxation (`rel8`/`rel32`), built-in pure-Zed linker ICF (`MergeFunctions`), zero-copy `struct ... grammar` fusion, and Offline Z3/SMT verification (`float_interval*`, `interval_bits`, `low_float`).
 - [ ] **Compiler-pushdown principle (`llama.cpp`, `PyTorch`/Inductor, `JAX`/XLA lowering inside `zedc`):** Push all general-purpose high-performance lowering tricks discovered while studying `llama.cpp`, `PyTorch`/TorchInductor, and `JAX`/XLA **down into `zedc`** (`zed-stage`, `zed-opt`, `zed-zir`, `zed-codegen`, and `zed/backend/`) so **every** Zed program — not just ML libraries — automatically inherits:
   - Fused dequantize-in-register + SIMD/Tensor-Core GEMV/GEMM micro-kernels from `Quant(...)` facets (`i2`/`i4`/`i8`/`q4_k`/`q8_0`/`fp8`/MXFP/NVFP4);
   - General producer-consumer & epilogue fusion (elementwise + online-softmax/FlashAttention-style multi-pass reduction fusion + matmul epilogues) via Weld + e-graph;
@@ -131,7 +131,7 @@ Full vetted 72-pass comparative audit across **MLIR, LLVM, GCC, Rustc/Cargo, and
 
 Full normative engineering specification: [`design/05-compilation-and-runtime/04-codegen-and-targets.md` §7](../design/05-compilation-and-runtime/04-codegen-and-targets.md#7-zero-external-sdk-7-target-cross-compilation-architecture).
 
-- [x] **Implement `libzed.sys.arch` (`S0`-selected via `TargetSpec` / `BuildEnv`):** *(Landed in `libzed/src/sys/arch/{os/{linux,macos,windows,wasi},isa/{x86_64,aarch64,wasm32}}/`; ongoing Wave 2 audit in progress)*
+- [x] **Implement `libzed.sys.arch` (`S0`-selected via `TargetSpec` / `BuildEnv`):** *(Landed in `libzed/src/sys/arch/{os/{linux,macos,windows,wasi},isa/{x86_64,aarch64,wasm32}}/`; ongoing platform audit in progress)*
   - `arch/os/{linux,macos,windows,wasi}/`: `vm.zed`, `fs.zed` (capability-confined, zero symlink traversal across `openat2`/`O_NOFOLLOW`/`FILE_FLAG_OPEN_REPARSE_POINT`/WASI preopens), `proc.zed` (incl. Windows `PATH`-only & `cmd.exe` CVE-2024-43402 hardening, Linux `seccomp`/Landlock, macOS Seatbelt, Windows AppContainer), `net.zed` (`epoll`/`io_uring`, `kqueue`, Winsock2/IOCP, WASI), `time_sync.zed`, `console_args.zed` (UTF-8/UTF-16 transcoding), and `pmu.zed`.
   - `arch/isa/{x86_64,aarch64,wasm32}/`: `cryptosafe.zed` (DOIT/DIT/software branchless), `simd.zed`, `atomics.zed`, and `stack_probe.zed`.
 - [x] **Implement all 6 ABI & FFI lowering profiles (`AbiSpec` in `zed/backend/abi/` & `zed/backend/link/abi_spec.zed`):** `SysV AMD64` (`x86_64-linux`, `x86_64-macos`), `Win64 x64` (32 B shadow space, `xmm6..15` callee-saved, `__chkstk`, SEH `.pdata`/`.xdata`), `AAPCS64 Linux`, `Apple ARM64` (reserved `x18`, leading `_`, `PAGE21`/`PAGEOFF12`, `MAP_JIT`/`sys_icache_invalidate`), `Windows ARM64` (reserved `x18`, `__chkstk`, ARM64 SEH `.pdata`/`.xdata`), and `Wasm32 WASI`.

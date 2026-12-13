@@ -1,6 +1,6 @@
 # Bootstrapping Zed (`zedc`) from Source
 
-This guide provides complete, reproducible, step-by-step instructions to bootstrap the self-hosted Zed compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage1 -> stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, cross-compile and validate all **7 distribution targets** (`{linux, macos, windows} x {x86_64, aarch64}` plus `wasm32-wasi`), and execute the **446+ test pure-Zed selfhost verification suite** (`PortCaps = []`).
+This guide provides complete, reproducible, step-by-step instructions to bootstrap the self-hosted Zed compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage1 -> stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, cross-compile and validate all **7 distribution targets** (`{linux, macos, windows} x {x86_64, aarch64}` plus portable `wasm32-wasi` / `zedc.wasm`), and execute the **7-part, 42-module pure-Zed selfhost verification suite** (`PortCaps = []`).
 
 - **Compiler Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
@@ -161,7 +161,7 @@ Zed builds **7 distribution targets** — 6 native OS/architecture platforms plu
 | 4 | `aarch64-macos` | `zedc-aarch64-macos` | Mach-O 64 + chained fixups + ad-hoc SHA-256 `LC_CODE_SIGNATURE` (`x18` reserved) |
 | 5 | `x86_64-windows` | `zedc-x86_64-windows.exe` | PE32+ / COFF + IAT + SEH `.pdata`/`.xdata` + `.reloc`, Win64 x64 |
 | 6 | `aarch64-windows` | `zedc-aarch64-windows.exe` | PE32+ / COFF ARM64 + IAT + SEH `.pdata`/`.xdata` + `.reloc` (`x18` TEB) |
-| 7 | `wasm32-wasi` | `zedc-wasm32-wasi.wasm` | Wasm32 WASI Preview 1 (`wasi_snapshot_preview1`) |
+| 7 | `wasm32-wasi` | `zedc-wasm32-wasi.wasm` (`zedc.wasm`) | Wasm32 WASI Preview 1 (`wasi_snapshot_preview1`) |
 
 ### Cross-Compile a User Program for All 6 Native Targets + `wasm32-wasi`
 
@@ -201,9 +201,9 @@ Because `--target <target_id>` constructs a pure `S0` `TargetSpec` containing ze
 
 ---
 
-## 6. Run the 446+ Test Pure-Zed Selfhost Verification Suite
+## 6. Run the Pure-Zed Selfhost Verification Suite
 
-Zed ships a **5-part, 30-module, 446+ test pure-Zed verification suite** (`PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
+Zed ships a **7-part, 42-module pure-Zed verification suite** (`PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
 
 | Suite Directory | Modules | Focus Areas |
 | --- | ---: | --- |
@@ -212,8 +212,10 @@ Zed ships a **5-part, 30-module, 446+ test pure-Zed verification suite** (`PortC
 | `zed/tests/selfhost_suite_part3/` | 6 | Closures/HOFs/recursion, collection laws & immutability, control flow & primed loops, error handling & contracts, exact math & intervals, UTF-8 strings & ropes |
 | `zed/tests/selfhost_suite_part4/` | 6 | Compression & crypto test vectors, graph & tree algorithms, linear algebra & numerical methods, parsing & serialization stress, symbolic algebra & units, wavefront DP & parallel folds |
 | `zed/tests/selfhost_suite_part5/` | 5 | Binary TCP/IP grammars, bitvector domains & peepholes, compat diff & trace replay, GPU numeric emulation, ML (softmax/attention/GGUF) & HTTP/HPACK/WebSocket end-to-end |
+| `zed/tests/selfhost_suite_part6/` | 6 | Fast unboxed carriers (`FlatI64`/`FlatF64`/`SmallString`), wavefront DP recurrences, 15-format GPU floats & sub-byte ints, 7-target ABIs/linkers, `MOp` verification & microarch tiers, codecs |
+| `zed/tests/selfhost_suite_part7/` | 6 | Universal PE unification, symbolic/unit calculus, DBSP frames & reactivity, live evolution & scope graphs, dataframes/VFS/codecs, crypto/TLS & HDL/MCU |
 
-Run all 5 pure-Zed suites with strict warning denial and zero test caching:
+Run all 7 pure-Zed suites with strict warning denial and zero test caching:
 
 ```bash
 ZEDC=build/cargo/release/zedc
@@ -223,7 +225,9 @@ for dir in \
   zed/tests/selfhost_suite_part2 \
   zed/tests/selfhost_suite_part3 \
   zed/tests/selfhost_suite_part4 \
-  zed/tests/selfhost_suite_part5; do
+  zed/tests/selfhost_suite_part5 \
+  zed/tests/selfhost_suite_part6 \
+  zed/tests/selfhost_suite_part7; do
   matched=0
   for suite in "$dir"/*.zed; do
     [ -f "$suite" ] || continue

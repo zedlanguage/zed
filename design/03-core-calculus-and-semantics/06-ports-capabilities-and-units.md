@@ -287,6 +287,17 @@ exist.
   unread, the runtime executes the default stop (including releases) so a stuck
   program always responds to a second Ctrl-C. Signals ignored by the parent
   shell remain ignored.
+- **Scoped/mockable `Signal` port doubles (`test with`):** The runtime port host
+  (`MockPortHost` / `RtPortHost`) provides deterministic mockable `Signal` port
+  doubles so `test with` suites can queue and inject POSIX-style signals
+  (`#sigInt`, `#sigTerm`, `#sigHup`, `#sigUsr1`, `#sigPipe`) without sending live
+  OS signals — deterministically verifying graceful shutdown, `CancelGroup`
+  cancellation propagation, and zero leaked objects or handles
+  (`live_objects() == 0 && open_resources() == 0`).
+- **`EINTR`-safe absolute `CLOCK_MONOTONIC` deadlines:** Every runtime wait,
+  poll, sleep, channel, process, and network timeout loop anchors to an absolute
+  `CLOCK_MONOTONIC` deadline and recomputes remaining duration across `EINTR` or
+  spurious wakeups rather than resetting the timeout.
 
 ---
 

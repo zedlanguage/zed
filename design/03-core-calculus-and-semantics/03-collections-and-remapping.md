@@ -406,6 +406,26 @@ into four invertibility tiers:
   keypaths (at worst via widening); only `fold` merges multiple keypaths into a
   single value.
 
+### 3.7.1 First-Class Bijective Maps (`K <-> V`, `K <->? V`, and `.inv`)
+
+**Normative.** Two-way maps carry first-class bijective types — `K <-> V` (total
+bijection) and `K <->? V` (partial bijection) — supporting forward lookup `m[k]`
+and cached co-indexed inverse lookup `m.inv[v]` in `O(1)` without rebuilding a
+reverse table on demand:
+
+- **Injectivity and collision safety:** Construction and insertion verify value
+  uniqueness statically when keys and values are `S0`-known, or surface an
+  explicit `#collision` failure atom dynamically when a duplicate value would
+  violate bijectivity.
+- **Universal PE (`S0`) vs. dynamic lowering:** When a bijective map is known at
+  `S0`, Universal PE compiles both forward `m[k]` and inverse `m.inv[v]` into
+  zero-heap `.rodata` perfect hashes or dense lookup tables (`0 B` heap). Dynamic
+  bijective maps use a co-indexed Perceus-managed structure with `rc == 1`
+  in-place reuse.
+- **Unused-inverse lint:** If a bijective map's `.inv` projection is never read
+  by any reachable consumer, the compiler emits a warning suggesting a downgrade
+  to a one-way map (`K ->? V`) so no reverse index is maintained unnecessarily.
+
 ---
 
 ## 3.8 Layered Codecs (`via` and `then`)

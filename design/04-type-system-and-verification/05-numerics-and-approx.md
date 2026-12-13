@@ -221,6 +221,8 @@ To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point car
 
 **Non-core exotic formats:** Posits (Unum III) and Logarithmic Number Systems (LNS) lack mainstream CPU/GPU silicon and remain cleanly outside the core compiler carrier set as library / `#hdl` types.
 
+**Software emulation fallback and cross-target bit-identity (normative):** When a target lacks native hardware instructions for any of the 15 `FloatFormat` carriers (`f128`, `f16`, `bf16`, `tf32`, `fp8`, `fp6`, `fp4`, `e8m0`) or sub-byte integer widths (`i1..i7`, `u1..u7`, `t1_58`), Universal PE (`TargetSpec`) automatically lowers via `NarrowestHardwareWithRound` or `SoftwareExactEmulation` (`crates/zed-codegen/src/low_float_emit.rs`) with exact IEEE / OCP-MX rounding and mixed-precision accumulator promotion (`f32`/`bf16`), guaranteeing bit-identical results across CPU, Wasm, and GPU targets.
+
 **Deterministic stochastic rounding (normative):** Every stochastic rounding operation (`rounding: #stochastic(seed:)`) **must** accept an explicit deterministic seed (combined deterministically with element keypath coordinates) so bit-exact replay and multicore/GPU determinism remain invariant across runs. Hardware `cvt.rs` instructions (Blackwell/CDNA4) are emitted only when their seeded PRNG contract matches Zed's deterministic stream definition.
 
 ---
