@@ -399,3 +399,7 @@ pub(crate) fn flat_len_val<M: Module>(
         |h| h.len,
     )
 }
+
+#[cfg(test)]
+#[path = "ssa_flat_header_licm_tests.rs"]
+mod tests;
