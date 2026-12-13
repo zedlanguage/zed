@@ -326,7 +326,7 @@ fn r9_live_patch_reconcile_values_schemas_closures_handles_zero_leaks() -> TestR
         compute_word_digest(&rt.heap, &OwnedWord::int(42))?,
         compute_word_digest(&rt.heap, &OwnedWord::int(43))?
     );
-    let w_rope = rt.heap.alloc_rope_str_owned("clean_val")?;
+    let w_rope = rt.heap.alloc_rope_str_owned("clean_val_heap_rope_payload")?;
     assert!(matches!(
         compute_word_digest(&RtContext::default().heap, &w_rope),
         Err(LivePatchError::HeapError(_))
@@ -577,8 +577,8 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     let mut f1 = make_frame(s_loop, compute_body_alpha_hash(b"l1"), ep_l, 10);
     f1.must_consume_handles.insert(HandleId(9));
     let slice_x = compute_body_alpha_hash(b"slice_x");
-    let w_x = rt.heap.alloc_rope_str_owned("iter_42")?;
-    let w_obs = rt.heap.alloc_rope_str_owned("drop_on_osr")?;
+    let w_x = rt.heap.alloc_rope_str_owned("iter_42_heap_rope_payload")?;
+    let w_obs = rt.heap.alloc_rope_str_owned("drop_on_osr_heap_rope_payload")?;
     f1.live_locals
         .insert("x".into(), lbind(FieldTypeTag::Str, slice_x, w_x));
     f1.live_locals.insert(
@@ -643,7 +643,7 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     stack.frames[1].has_uncommitted_txn = true;
     stack.frames[1]
         .entry_args
-        .push(rt.heap.alloc_rope_str_owned("entry_arg_kept")?);
+        .push(rt.heap.alloc_rope_str_owned("entry_arg_kept_heap_rope")?);
     stack.frames[1].port_log_cursor = 1;
     let mut f2 = make_frame(s_inner, compute_body_alpha_hash(b"i1"), ep_i, 7);
     f2.has_uncommitted_txn = true;
@@ -652,7 +652,7 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
         lbind(
             FieldTypeTag::Str,
             slice_x,
-            rt.heap.alloc_rope_str_owned("unwound_tmp")?,
+            rt.heap.alloc_rope_str_owned("unwound_tmp_heap_rope")?,
         ),
     );
     f2.must_consume_handles.insert(HandleId(12));
@@ -909,7 +909,7 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     eng.shutdown_and_verify_zero_leaks(&mut rt.heap, &mut stack)?;
     assert_eq!(rt.heap.live_objects(), 0);
     // Leak detection check: an unreleased external word triggers IntegrityViolation on shutdown!
-    let leaked = rt.heap.alloc_rope_str_owned("untracked_leak")?;
+    let leaked = rt.heap.alloc_rope_str_owned("untracked_leak_heap_rope")?;
     assert!(matches!(
         eng.shutdown_and_verify_zero_leaks(&mut rt.heap, &mut stack),
         Err(LivePatchError::IntegrityViolation { .. })
