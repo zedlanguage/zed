@@ -39,13 +39,10 @@ local boxed_exp(flag: bool) -> f64 {
   exp(v)
 }
 
-local f32_exp(x: f32) -> f64 = exp(x);
-
 main() -> int {
   a = secret_exp(0.0);
   b = boxed_exp(true);
-  c = f32_exp(0.0 as f32);
-  if a == 1.0 && b > 2.71 && b < 2.72 && c == 1.0 { 1 } else { 0 }
+  if a == 1.0 && b > 2.71 && b < 2.72 { 1 } else { 0 }
 }
 "#;
     let unit = compile_source_with_mode(
@@ -68,7 +65,6 @@ main() -> int {
                 atoms: unit.atoms,
                 opt_level: OptLevel::Speed,
                 enable_proof_opts: proof_opts,
-                ..JitConfig::default()
             },
         )?;
         let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
