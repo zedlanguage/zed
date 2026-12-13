@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use validators::{
-    CheckRes, EXPECTED_SEVEN_TARGETS, MAX_DOC_LINES, validate_doc_hygiene,
-    validate_release_workflow, validate_workflow_yaml_structure,
+    CheckRes, EXPECTED_SELFHOST_SUITES, EXPECTED_SEVEN_TARGETS, MAX_DOC_LINES,
+    validate_doc_hygiene, validate_release_workflow, validate_workflow_yaml_structure,
 };
 
 fn repo_root() -> CheckRes<PathBuf> {
@@ -109,6 +109,12 @@ fn t02_bootstrapping_and_release_notes_docs_content_and_hygiene() -> CheckRes {
             "docs/BOOTSTRAPPING.md missing target `{tid}` / artifact `{art}`"
         );
     }
+    for &suite in EXPECTED_SELFHOST_SUITES {
+        assert!(
+            boot.contains(suite),
+            "docs/BOOTSTRAPPING.md missing selfhost suite `{suite}`"
+        );
+    }
 
     let notes = read_repo_file("docs/RELEASE_NOTES_v0.0.1.md")?;
     validate_doc_hygiene("docs/RELEASE_NOTES_v0.0.1.md", &notes)?;
@@ -137,6 +143,48 @@ fn t02_bootstrapping_and_release_notes_docs_content_and_hygiene() -> CheckRes {
 }
 
 #[test]
+fn t04_wiki_bootstrapping_and_partial_evaluation_docs_hygiene() -> CheckRes {
+    let wiki_boot = read_repo_file("docs/wiki/Bootstrapping.md")?;
+    validate_doc_hygiene("docs/wiki/Bootstrapping.md", &wiki_boot)?;
+    for req in [
+        "rust-bootstrap-v0.1",
+        "96d04e55267b5d28ba0c5eeb716d9fdf40fb6660",
+        "stage2 == stage3",
+        "--target wasm32-wasip1 --wasi",
+        "SHA256SUMS.txt",
+        "wasm-validate",
+        "wasmtime",
+    ] {
+        assert!(
+            wiki_boot.contains(req),
+            "docs/wiki/Bootstrapping.md missing `{req}`"
+        );
+    }
+    for &(tid, art, _) in EXPECTED_SEVEN_TARGETS {
+        assert!(
+            wiki_boot.contains(tid) && wiki_boot.contains(art),
+            "docs/wiki/Bootstrapping.md missing target `{tid}` / artifact `{art}`"
+        );
+    }
+    for &suite in EXPECTED_SELFHOST_SUITES {
+        assert!(
+            wiki_boot.contains(suite),
+            "docs/wiki/Bootstrapping.md missing selfhost suite `{suite}`"
+        );
+    }
+
+    let wiki_pe = read_repo_file("docs/wiki/Partial-Evaluation.md")?;
+    validate_doc_hygiene("docs/wiki/Partial-Evaluation.md", &wiki_pe)?;
+    for req in ["TargetSpec", "S0", "GuardSelect", "wasm32-wasip1"] {
+        assert!(
+            wiki_pe.contains(req),
+            "docs/wiki/Partial-Evaluation.md missing `{req}`"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn t03_workflow_and_doc_validators_reject_defects_fail_closed() -> CheckRes {
     let channel = pinned_rust_channel()?;
     let good_yaml = read_repo_file(".github/workflows/release-v0.0.1.yml")?;
@@ -159,6 +207,15 @@ fn t03_workflow_and_doc_validators_reject_defects_fail_closed() -> CheckRes {
     assert!(validate_release_workflow(&leaked_path, &channel).is_err());
     let retired_runner = good_yaml.replace("macos-15-intel", "macos-13");
     assert!(validate_release_workflow(&retired_runner, &channel).is_err());
+    let missing_part10 =
+        good_yaml.replacen("zed/tests/selfhost_suite_part10", "zed/tests/removed", 1);
+    assert!(validate_release_workflow(&missing_part10, &channel).is_err());
+    let missing_wasi_part9 =
+        good_yaml.replace("zed/tests/selfhost_suite_part9", "zed/tests/removed");
+    assert!(validate_release_workflow(&missing_wasi_part9, &channel).is_err());
+    let missing_bench =
+        good_yaml.replace("zed/tests/selfhost_bench_suite/b0[1-8]_*.zed", "removed");
+    assert!(validate_release_workflow(&missing_bench, &channel).is_err());
 
     // Doc hygiene negative controls: every hygiene violation MUST fail closed.
     let too_long = "clean line\n".repeat(MAX_DOC_LINES + 1);

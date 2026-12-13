@@ -26,6 +26,20 @@ pub const EXPECTED_SEVEN_TARGETS: &[(&str, &str, &str)] = &[
     ("wasm32-wasi", "zedc-wasm32-wasi.wasm", "ubuntu-latest"),
 ];
 
+pub const EXPECTED_SELFHOST_SUITES: &[&str] = &[
+    "zed/tests/selfhost_suite",
+    "zed/tests/selfhost_suite_part2",
+    "zed/tests/selfhost_suite_part3",
+    "zed/tests/selfhost_suite_part4",
+    "zed/tests/selfhost_suite_part5",
+    "zed/tests/selfhost_suite_part6",
+    "zed/tests/selfhost_suite_part7",
+    "zed/tests/selfhost_suite_part8",
+    "zed/tests/selfhost_suite_part9",
+    "zed/tests/selfhost_suite_part10",
+    "zed/tests/selfhost_bench_suite",
+];
+
 pub const MAX_DOC_LINES: usize = 500;
 
 fn banned_vendor_tokens() -> [&'static str; 10] {
@@ -394,6 +408,46 @@ pub fn validate_release_workflow(yaml: &str, expected_toolchain: &str) -> CheckR
         .ok_or("missing upload artifact step")?;
     if test_pos >= upload_pos || wasi_pos >= upload_pos {
         return Err("self-test and wasm-validate MUST run before uploading artifacts".into());
+    }
+    validate_selfhost_suites_in_jobs(yaml)?;
+    Ok(())
+}
+
+fn validate_selfhost_suites_in_jobs(yaml: &str) -> CheckRes {
+    if yaml.contains("if [ -d zed/tests/selfhost_suite_part8 ]") {
+        return Err("workflow contains duplicate conditional `selfhost_suite_part8` block".into());
+    }
+    let split_marker = "name: Build, validate (wasm-validate), and execute (wasmtime)";
+    let Some((native_part, wasi_part)) = yaml.split_once(split_marker) else {
+        return Err("workflow missing WASI validation step marker".into());
+    };
+    for &suite in EXPECTED_SELFHOST_SUITES {
+        let needle = format!("{suite} ");
+        let needle_nl = format!(
+            "{suite}
+"
+        );
+        let needle_semi = format!("{suite};");
+        let has_native = native_part.contains(&needle)
+            || native_part.contains(&needle_nl)
+            || native_part.contains(&needle_semi);
+        let has_wasi = wasi_part.contains(&needle)
+            || wasi_part.contains(&needle_nl)
+            || wasi_part.contains(&needle_semi);
+        if !has_native {
+            return Err(format!(
+                "native release job missing required suite `{suite}`"
+            ));
+        }
+        if !has_wasi {
+            return Err(format!("WASI release job missing required suite `{suite}`"));
+        }
+    }
+    let bench_glob = "zed/tests/selfhost_bench_suite/b0[1-8]_*.zed";
+    if !native_part.contains(bench_glob) || !wasi_part.contains(bench_glob) {
+        return Err(
+            "both native and WASI jobs must run `selfhost_bench_suite` bench modules".into(),
+        );
     }
     Ok(())
 }

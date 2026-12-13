@@ -1,6 +1,6 @@
 # Bootstrapping Zed (`zedc`) from Source
 
-This guide provides complete, reproducible, step-by-step instructions to bootstrap the self-hosted Zed compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage1 -> stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, cross-compile and validate all **7 distribution targets** (`{linux, macos, windows} x {x86_64, aarch64}` plus portable `wasm32-wasi` / `zedc.wasm`), and execute the **9-part, 55-module pure-Zed selfhost verification suite** (`PortCaps = []`).
+This guide provides complete, reproducible, step-by-step instructions to bootstrap the self-hosted Zed compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage1 -> stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, cross-compile and validate all **7 distribution targets** (`{linux, macos, windows} x {x86_64, aarch64}` plus portable `wasm32-wasi` / `zedc.wasm`), and execute the **10-part, 61-module pure-Zed selfhost verification suite** plus the **9-module selfhost benchmark suite** (70 modules total, `PortCaps = []`).
 
 - **Compiler Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
@@ -178,7 +178,7 @@ for target in \
     -o "build/cross/app-$target"
 done
 
-"$ZEDC" build --dot-assign --target wasm --wasi "$SRC" \
+"$ZEDC" build --dot-assign --target wasm32-wasip1 --wasi "$SRC" \
   -o build/cross/app-wasm32-wasi.wasm
 
 wasm-validate build/cross/app-wasm32-wasi.wasm
@@ -203,7 +203,7 @@ Because `--target <target_id>` constructs a pure `S0` `TargetSpec` containing ze
 
 ## 6. Run the Pure-Zed Selfhost Verification Suite
 
-Zed ships a **9-part, 55-module pure-Zed verification suite** (`PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
+Zed ships a **10-part, 61-module pure-Zed verification suite** plus a **9-module selfhost benchmark suite** (70 modules total, `PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
 
 | Suite Directory | Modules | Focus Areas |
 | --- | ---: | --- |
@@ -216,8 +216,10 @@ Zed ships a **9-part, 55-module pure-Zed verification suite** (`PortCaps = []`, 
 | `zed/tests/selfhost_suite_part7/` | 6 | Universal PE unification, symbolic/unit calculus, DBSP frames & reactivity, live evolution & scope graphs, dataframes/VFS/codecs, crypto/TLS & HDL/MCU |
 | `zed/tests/selfhost_suite_part8/` | 6 | C-parity fast ops, SMT float & bitvector peepholes, backend superopt & ICF, net protocols & tooling, loop generations & primed reads, symbolic units & binary grammars |
 | `zed/tests/selfhost_suite_part9/` | 7 | `arch` platform intrinsics, cross-target linkers, ABI/regalloc/scheduler, `HttpArena` networking, GPU FP/int types, DBSP wavefronts, C-parity & superopt |
+| `zed/tests/selfhost_suite_part10/` | 6 | End-to-end selfhost lowering, codegen/ABI parity, optimizer & verification regressions, stdlib/runtime invariants |
+| `zed/tests/selfhost_bench_suite/` | 9 | Scaling & performance benchmarks (`b01`–`b08`, `zedc bench --dot-assign --size 64`) plus `b09_negative_controls.zed` (148 tests) |
 
-Run all 9 pure-Zed suites with strict warning denial and zero test caching:
+Run all 10 pure-Zed verification suites plus `selfhost_bench_suite` with strict warning denial and zero test caching:
 
 ```bash
 ZEDC=build/cargo/release/zedc
@@ -231,7 +233,9 @@ for dir in \
   zed/tests/selfhost_suite_part6 \
   zed/tests/selfhost_suite_part7 \
   zed/tests/selfhost_suite_part8 \
-  zed/tests/selfhost_suite_part9; do
+  zed/tests/selfhost_suite_part9 \
+  zed/tests/selfhost_suite_part10 \
+  zed/tests/selfhost_bench_suite; do
   matched=0
   for suite in "$dir"/*.zed; do
     [ -f "$suite" ] || continue
@@ -242,7 +246,10 @@ for dir in \
   done
   test "$matched" -gt 0 || { echo "ERROR: no .zed files found in $dir"; exit 1; }
 done
-echo "Passed all $ran pure-Zed selfhost verification modules."
+for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed; do
+  "$ZEDC" bench --dot-assign --size 64 "$suite"
+done
+echo "Passed all $ran pure-Zed selfhost verification and benchmark modules."
 ```
 
 ---
