@@ -77,21 +77,13 @@ fn fused_matches_reference_for_every_format() {
             cols,
         };
         let r = quant_gemv_reference(&p, &op, &x);
-        assert_eq!(
-            bits(&r),
-            bits(&quant_gemv_fused(&p, &op, &x, 1)),
-            "{format:?}"
-        );
-        assert_eq!(
-            bits(&r),
-            bits(&quant_gemv_fused(&p, &op, &x, 3)),
-            "{format:?}"
-        );
-        assert_eq!(
-            bits(&r),
-            bits(&quant_gemv_fused(&p, &op, &x, 99)),
-            "{format:?}"
-        );
+        for chunks in [1, 3, 99] {
+            assert_eq!(
+                bits(&r),
+                bits(&quant_gemv_fused(&p, &op, &x, chunks)),
+                "{format:?}"
+            );
+        }
         let t = plan(format, ReductionOrder::CanonicalBlockTree);
         let tree1 = quant_gemv_fused(&t, &op, &x, 1);
         assert_eq!(
