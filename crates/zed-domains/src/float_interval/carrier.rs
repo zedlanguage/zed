@@ -33,6 +33,24 @@ pub trait CanonFloat: Copy + Ord + Eq + Hash + fmt::Debug + fmt::Display {
     fn neg(self) -> Self;
     /// Exact absolute value (`|-0.0| = +0.0`).
     fn abs(self) -> Self;
+    /// Outward-rounded lower bound for `self + rhs` (defaults to exact `f64` bridge).
+    fn add_down(self, rhs: Self) -> Self {
+        Self::from_f64_down(super::ops::add_f64_down(self.to_f64(), rhs.to_f64()))
+    }
+    /// Outward-rounded upper bound for `self + rhs` (defaults to exact `f64` bridge).
+    fn add_up(self, rhs: Self) -> Self {
+        Self::from_f64_up(super::ops::add_f64_up(self.to_f64(), rhs.to_f64()))
+    }
+    /// Outward-rounded `(lo, hi)` bounds for `self * rhs`, or `None` if `NaN`.
+    fn mul_bounds(self, rhs: Self) -> Option<(Self, Self)> {
+        super::ops::mul_f64_bounds(self.to_f64(), rhs.to_f64())
+            .map(|(d, u)| (Self::from_f64_down(d), Self::from_f64_up(u)))
+    }
+    /// Outward-rounded `(lo, hi)` bounds for `self / rhs`, or `None` if `NaN`.
+    fn div_bounds(self, rhs: Self) -> Option<(Self, Self)> {
+        super::ops::div_f64_bounds(self.to_f64(), rhs.to_f64())
+            .map(|(d, u)| (Self::from_f64_down(d), Self::from_f64_up(u)))
+    }
 }
 
 impl CanonFloat for CanonF64 {

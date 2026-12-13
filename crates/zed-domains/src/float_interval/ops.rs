@@ -65,7 +65,7 @@ fn fast_two_sum_err(af: f64, bf: f64, s: f64) -> f64 {
     small - (s - big)
 }
 
-fn add_f64_down(af: f64, bf: f64) -> f64 {
+pub(super) fn add_f64_down(af: f64, bf: f64) -> f64 {
     if af == f64::NEG_INFINITY || bf == f64::NEG_INFINITY {
         return f64::NEG_INFINITY;
     }
@@ -83,7 +83,7 @@ fn add_f64_down(af: f64, bf: f64) -> f64 {
     }
 }
 
-fn add_f64_up(af: f64, bf: f64) -> f64 {
+pub(super) fn add_f64_up(af: f64, bf: f64) -> f64 {
     if af == f64::INFINITY || bf == f64::INFINITY {
         return f64::INFINITY;
     }
@@ -101,7 +101,7 @@ fn add_f64_up(af: f64, bf: f64) -> f64 {
     }
 }
 
-fn mul_f64_bounds(af: f64, bf: f64) -> Option<(f64, f64)> {
+pub(super) fn mul_f64_bounds(af: f64, bf: f64) -> Option<(f64, f64)> {
     let p = af * bf;
     if p.is_nan() {
         return None;
@@ -121,7 +121,7 @@ fn mul_f64_bounds(af: f64, bf: f64) -> Option<(f64, f64)> {
     Some(outward_from_mag_cmp(p, cmp_abs_product(af, bf, p)))
 }
 
-fn div_f64_bounds(af: f64, bf: f64) -> Option<(f64, f64)> {
+pub(super) fn div_f64_bounds(af: f64, bf: f64) -> Option<(f64, f64)> {
     let q = af / bf;
     if q.is_nan() {
         return None;
@@ -157,19 +157,19 @@ fn outward_from_mag_cmp(approx: f64, exact_vs_approx_mag: Ordering) -> (f64, f64
 }
 
 pub(super) fn add_endpoint_down<F: CanonFloat>(a: F, b: F) -> F {
-    F::from_f64_down(add_f64_down(a.to_f64(), b.to_f64()))
+    a.add_down(b)
 }
 
 pub(super) fn add_endpoint_up<F: CanonFloat>(a: F, b: F) -> F {
-    F::from_f64_up(add_f64_up(a.to_f64(), b.to_f64()))
+    a.add_up(b)
 }
 
 pub(super) fn mul_endpoint_bounds<F: CanonFloat>(a: F, b: F) -> Option<(F, F)> {
-    mul_f64_bounds(a.to_f64(), b.to_f64()).map(|(d, u)| (F::from_f64_down(d), F::from_f64_up(u)))
+    a.mul_bounds(b)
 }
 
 pub(super) fn div_endpoint_bounds<F: CanonFloat>(a: F, b: F) -> Option<(F, F)> {
-    div_f64_bounds(a.to_f64(), b.to_f64()).map(|(d, u)| (F::from_f64_down(d), F::from_f64_up(u)))
+    a.div_bounds(b)
 }
 
 pub(super) fn include_zero_products<F: CanonFloat>(

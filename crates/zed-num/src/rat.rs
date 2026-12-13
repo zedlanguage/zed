@@ -10,7 +10,7 @@ use std::fmt;
 use crate::NumError;
 use crate::int::Int;
 
-mod float_conv;
+pub(crate) mod float_conv;
 mod sort;
 
 pub use float_conv::RoundMode;

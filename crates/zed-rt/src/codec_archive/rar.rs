@@ -37,6 +37,9 @@ pub(super) fn read_vint(data: &[u8], pos: &mut usize) -> Result<u64, ArchiveErro
             at: *pos as u64,
         })?;
         *pos += 1;
+        if shift == 63 && (b & 0x7e) != 0 {
+            return Err(rar_corrupt(*pos - 1, "RAR5 vint overflowed u64"));
+        }
         val |= u64::from(b & 0x7f) << shift;
         if (b & 0x80) == 0 {
             return Ok(val);
@@ -56,16 +59,18 @@ pub(super) fn write_vint(mut val: u64, out: &mut Vec<u8>) {
 pub(super) fn rar5_extra_has_encryption(extra: &[u8]) -> Result<bool, ArchiveError> {
     let mut pos = 0_usize;
     while pos < extra.len() {
-        let sz = read_vint(extra, &mut pos)? as usize;
-        let end = pos.saturating_add(sz);
-        if end > extra.len() {
+        let sz_raw = read_vint(extra, &mut pos)?;
+        let remaining = (extra.len() - pos) as u64;
+        if sz_raw > remaining {
             return Err(ArchiveError::Truncated {
                 layer: LAYER,
                 at: pos as u64,
             });
         }
-        let mut rpos = pos;
-        if read_vint(extra, &mut rpos)? == 1 {
+        let end = pos + (sz_raw as usize);
+        let record = &extra[pos..end];
+        let mut rpos = 0_usize;
+        if read_vint(record, &mut rpos)? == 1 {
             return Ok(true);
         }
         pos = end;

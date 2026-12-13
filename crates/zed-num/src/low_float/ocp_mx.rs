@@ -35,7 +35,7 @@ pub(crate) const fn format_sign_bit(fmt: FloatFormat) -> u32 {
 
 /// Returns `(max_biased_exp, max_mant_at_max_exp)` for finite values of signed low-bit formats.
 #[inline]
-const fn max_finite_fields(fmt: FloatFormat) -> (i32, u32) {
+pub(super) const fn max_finite_fields(fmt: FloatFormat) -> (i32, u32) {
     match fmt {
         FloatFormat::Tf32 => (254, 0x3ff),
         FloatFormat::F8E4M3 => (14, 7),

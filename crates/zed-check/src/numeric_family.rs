@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 use zed_domains::{FloatErrorModel, float_error_model};
-use zed_num::{FloatFormat, IntWidth, encode_format_tag};
+use zed_num::{FloatFormat, Int, IntWidth, Rat, encode_format_tag};
 use zed_types::{
     FloatKind, NumericFamilyError, TypeArena, TypeId, ad_tangent_format, check_direct_float_arith,
     default_overflow_mode, intern_float_format_type, intern_int_width, physical_unit_compatible,
@@ -75,14 +75,120 @@ pub fn split_extended_float_suffix(clean: &str) -> Option<(&str, FloatFormat)> {
     None
 }
 
+fn pow10_int(mut exp: u32) -> Int {
+    let mut base = Int::from(10u64);
+    let mut acc = Int::one();
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = acc.mul(&base);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = base.mul(&base);
+        }
+    }
+    acc
+}
+
+enum DecimalLexeme {
+    Zero,
+    TinyNonZero,
+    Huge,
+    Exact(Rat),
+}
+
+fn parse_decimal_lexeme(stem: &str, neg: bool) -> Option<DecimalLexeme> {
+    let (mantissa, exp_part) = match stem.find(['e', 'E']) {
+        Some(idx) => (&stem[..idx], Some(&stem[idx + 1..])),
+        None => (stem, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let exp_val: i64 = match exp_part {
+        Some(e) if !e.is_empty() => e.parse::<i64>().ok()?,
+        Some(_) => return None,
+        None => 0,
+    };
+
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(DecimalLexeme::Zero);
+    }
+    let nz = trimmed.trim_end_matches('0');
+    let trail = i64::try_from(trimmed.len() - nz.len()).ok()?;
+    let frac_len = i64::try_from(frac_part.len()).ok()?;
+    let adj_exp = exp_val.saturating_sub(frac_len).saturating_add(trail);
+    let sig_digits = i64::try_from(nz.len()).ok()?;
+    let mag_exp = adj_exp.saturating_add(sig_digits - 1);
+    if mag_exp > 5_000 {
+        return Some(DecimalLexeme::Huge);
+    }
+    if mag_exp < -5_000 {
+        return Some(DecimalLexeme::TinyNonZero);
+    }
+
+    let mut mag = Int::zero();
+    let ten = Int::from(10u64);
+    for b in nz.bytes() {
+        mag = mag.mul(&ten).add(&Int::from(u64::from(b - b'0')));
+    }
+    let signed_mag = if neg { mag.neg() } else { mag };
+    let rat = if adj_exp >= 0 {
+        let scale = pow10_int(adj_exp as u32);
+        Rat::from_int(signed_mag.mul(&scale))
+    } else {
+        let scale = pow10_int((-adj_exp) as u32);
+        Rat::new(signed_mag, scale).ok()?
+    };
+    Some(DecimalLexeme::Exact(rat))
+}
+
 /// Parses and rounds a float literal with an extended suffix (`1.5f4e2m1`, `4.0e8m0`,
-/// `3.5f8e4m3fn`, `1.25tf32`, `2.0f128`, ...) returning `(rounded_f64, core_float_kind)`.
+/// `3.5f8e4m3fn`, `1.25tf32`, `2.0f128`, ...) in a single exact RNE step (avoiding
+/// double rounding through `f64`), returning `(rounded_f64, core_float_kind)`.
 #[must_use]
 pub fn parse_extended_float_lexeme(clean: &str, neg: bool) -> Option<(f64, FloatKind)> {
     let (stem, fmt) = split_extended_float_suffix(clean)?;
-    let parsed: f64 = stem.parse().ok()?;
-    let signed = if neg { -parsed } else { parsed };
-    let rounded = fmt.round_f64(signed, default_overflow_mode(fmt));
+    let overflow = default_overflow_mode(fmt);
+    let rounded = match parse_decimal_lexeme(stem, neg) {
+        Some(DecimalLexeme::Exact(rat)) => fmt.round_rat(&rat, overflow),
+        Some(DecimalLexeme::Zero) => fmt.round_f64(if neg { -0.0 } else { 0.0 }, overflow),
+        Some(DecimalLexeme::Huge) => {
+            let inf = if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            fmt.round_f64(inf, overflow)
+        }
+        Some(DecimalLexeme::TinyNonZero) => {
+            if fmt == FloatFormat::E8M0 {
+                if neg {
+                    fmt.round_f64(-1.0, overflow)
+                } else {
+                    fmt.decode_bits_to_f64(0)
+                }
+            } else {
+                fmt.round_f64(if neg { -0.0 } else { 0.0 }, overflow)
+            }
+        }
+        None => {
+            let parsed: f64 = stem.parse().ok()?;
+            let signed = if neg { -parsed } else { parsed };
+            fmt.round_f64(signed, overflow)
+        }
+    };
     let kind = match fmt {
         FloatFormat::F128 => FloatKind::F64,
         _ => FloatKind::F32,
@@ -273,5 +379,71 @@ mod tests {
             check_ad_tangent_format(FloatFormat::F8E4M3Fn),
             Some(FloatFormat::F32)
         );
+    }
+
+    #[test]
+    fn parse_extended_float_lexeme_avoids_f64_double_rounding_and_edges() {
+        // 2049 + 1e-20 is strictly above the tf32 midpoint 2049.0 between 2048 and 2050.
+        // Parsing through f64 collapses it to 2049.0 -> ties-to-even down to 2048.0.
+        assert_eq!(
+            parse_extended_float_lexeme("2049.00000000000000000001tf32", false),
+            Some((2050.0, FloatKind::F32))
+        );
+        // E8M0: 3.0 is the midpoint between 2.0 (byte 128, even) and 4.0 (byte 129, odd).
+        // 3 + 1e-20 collapses to 3.0 in f64 -> double-rounds down to 2.0; single-step must give 4.0!
+        assert_eq!(
+            parse_extended_float_lexeme("3.00000000000000000001e8m0", false),
+            Some((4.0, FloatKind::F32))
+        );
+        // Trailing-zero stripping: `1000...000e-5000f4e2m1` evaluates to exact 1.0 without huge bigints.
+        let mut big_zeros = String::from("1");
+        big_zeros.push_str(&"0".repeat(5_000));
+        big_zeros.push_str("e-5000f4e2m1");
+        assert_eq!(
+            parse_extended_float_lexeme(&big_zeros, false),
+            Some((1.0, FloatKind::F32))
+        );
+        // Positive exponent exact path, zero, huge, tiny non-zero (signed + e8m0), and fallback/invalid.
+        assert_eq!(
+            parse_extended_float_lexeme("1e2f8e4m3fn", false),
+            Some((96.0, FloatKind::F32))
+        );
+        assert_eq!(
+            parse_extended_float_lexeme("0.0tf32", false),
+            Some((0.0, FloatKind::F32))
+        );
+        assert_eq!(
+            parse_extended_float_lexeme("0.0tf32", true).map(|(v, _)| v.to_bits()),
+            Some((-0.0_f64).to_bits())
+        );
+        assert_eq!(
+            parse_extended_float_lexeme("1e6000tf32", false),
+            Some((f64::INFINITY, FloatKind::F32))
+        );
+        assert_eq!(
+            parse_extended_float_lexeme("1e6000tf32", true),
+            Some((f64::NEG_INFINITY, FloatKind::F32))
+        );
+        assert_eq!(
+            parse_extended_float_lexeme("1e-6000tf32", false),
+            Some((0.0, FloatKind::F32))
+        );
+        assert_eq!(
+            parse_extended_float_lexeme("1e-6000tf32", true).map(|(v, _)| v.to_bits()),
+            Some((-0.0_f64).to_bits())
+        );
+        assert_eq!(
+            parse_extended_float_lexeme("1e-6000e8m0", false),
+            Some((2.0_f64.powi(-127), FloatKind::F32))
+        );
+        assert!(parse_extended_float_lexeme("1e-6000e8m0", true).is_some_and(|(v, _)| v.is_nan()));
+        // Fallback when exponent overflows i64 + invalid lexemes.
+        assert_eq!(
+            parse_extended_float_lexeme("1e999999999999999999999tf32", true),
+            Some((f64::NEG_INFINITY, FloatKind::F32))
+        );
+        assert_eq!(parse_extended_float_lexeme("tf32", false), None);
+        assert_eq!(parse_extended_float_lexeme("1etf32", false), None);
+        assert_eq!(parse_extended_float_lexeme("1.2.3tf32", false), None);
     }
 }

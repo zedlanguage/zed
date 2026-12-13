@@ -5,11 +5,13 @@
 #![forbid(unsafe_code)]
 
 use zed_domains::{
-    CanonFloat, FloatInterval128, FloatIntervalF8E4M3, FloatIntervalF8E5M2, FloatIntervalTf32,
-    FormatFloatInterval, IntDomain, float_error_model, infer_int_width, int_width_domain,
+    CanonFloat, FloatInterval64, FloatInterval128, FloatIntervalF8E4M3, FloatIntervalF8E5M2,
+    FloatIntervalTf32, FormatFloatInterval, IntDomain, float_error_model, infer_int_width,
+    int_width_domain,
 };
 use zed_num::{
-    CanonF8E4M3, CanonF8E5M2, CanonF128, CanonTf32, FloatFormat, Int, IntWidth, OverflowMode,
+    CanonF8E4M3, CanonF8E5M2, CanonF64, CanonF128, CanonTf32, FloatFormat, Int, IntWidth,
+    OverflowMode,
 };
 
 #[test]
@@ -192,4 +194,180 @@ fn int_width_domain_bridge_matches_int_lattice_zero_impedance() {
         assert_eq!(infer_int_width(&dom), Some(w));
     }
     assert_eq!(infer_int_width(&IntDomain::top()), None);
+}
+
+#[test]
+fn float_interval_128_soundness_beyond_f64_precision_and_range() {
+    let one = CanonF128::from_f64(1.0);
+    let two = CanonF128::from_f64(2.0);
+    let neg_two = CanonF128::from_f64(-2.0);
+    let half = CanonF128::from_f64(0.5);
+    let tiny = CanonF128::from_f64(2.0_f64.powi(-60));
+    let sub_min = CanonF128::from_bits(1);
+    let zero = CanonF128::POS_ZERO;
+
+    // 1 + 2^-60 is exact in f128, but to_f64() rounds it down to 1.0.
+    let a = one.add_rne(tiny);
+    let sum = FloatInterval128::singleton(a).add(&FloatInterval128::singleton(zero));
+    assert!(
+        sum.contains(a),
+        "interval {sum:?} must contain exact f128 value {a:?}"
+    );
+
+    // Nonzero Dekker FastTwoSum residuals (both positive -> next_up and negative -> next_down,
+    // plus swapped operand magnitudes small + big).
+    let eps_pos = CanonF128::from_f64(2.0_f64.powi(-120));
+    let eps_neg = eps_pos.neg();
+    let add_pos_err = FloatInterval128::singleton(eps_pos).add(&FloatInterval128::singleton(one));
+    assert_eq!(add_pos_err.bounds(), Some((one, one.next_up())));
+    let add_neg_err = FloatInterval128::singleton(one).add(&FloatInterval128::singleton(eps_neg));
+    assert_eq!(add_neg_err.bounds(), Some((one.next_down(), one)));
+
+    // 1e318 is finite in f128, but to_f64() overflows to +Inf.
+    let big = CanonF128::from_f64(1e308).mul_rne(CanonF128::from_f64(1e10));
+    assert!(!big.is_infinite() && !big.is_nan());
+
+    let prod_zero = FloatInterval128::singleton(big).mul(&FloatInterval128::singleton(zero));
+    assert!(!prod_zero.may_nan() && prod_zero.contains(zero));
+
+    let diff_self = FloatInterval128::singleton(big).sub(&FloatInterval128::singleton(big));
+    assert!(!diff_self.may_nan() && diff_self.contains(zero));
+
+    let quot_self = FloatInterval128::singleton(big).div(&FloatInterval128::singleton(big));
+    assert!(!quot_self.may_nan() && quot_self.contains(one));
+
+    // Addition infinities & finite overflow (positive & negative).
+    assert_eq!(
+        FloatInterval128::singleton(CanonF128::MAX)
+            .add(&FloatInterval128::singleton(CanonF128::MAX))
+            .bounds(),
+        Some((CanonF128::MAX, CanonF128::POS_INF))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(CanonF128::MIN)
+            .add(&FloatInterval128::singleton(CanonF128::MIN))
+            .bounds(),
+        Some((CanonF128::NEG_INF, CanonF128::MIN))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(CanonF128::POS_INF)
+            .add(&FloatInterval128::singleton(one))
+            .bounds(),
+        Some((CanonF128::POS_INF, CanonF128::POS_INF))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(CanonF128::NEG_INF)
+            .add(&FloatInterval128::singleton(one))
+            .bounds(),
+        Some((CanonF128::NEG_INF, CanonF128::NEG_INF))
+    );
+
+    // Multiplication overflow, underflow, Inf, and 0*Inf=NaN.
+    assert_eq!(
+        FloatInterval128::singleton(CanonF128::MAX)
+            .mul(&FloatInterval128::singleton(two))
+            .bounds(),
+        Some((CanonF128::MAX, CanonF128::POS_INF))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(CanonF128::MAX)
+            .mul(&FloatInterval128::singleton(neg_two))
+            .bounds(),
+        Some((CanonF128::NEG_INF, CanonF128::MIN))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(sub_min)
+            .mul(&FloatInterval128::singleton(half))
+            .bounds(),
+        Some((CanonF128::POS_ZERO, sub_min))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(sub_min)
+            .mul(&FloatInterval128::singleton(half.neg()))
+            .bounds(),
+        Some((CanonF128::NEG_ZERO.next_down(), CanonF128::NEG_ZERO))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(CanonF128::POS_INF)
+            .mul(&FloatInterval128::singleton(two))
+            .bounds(),
+        Some((CanonF128::POS_INF, CanonF128::POS_INF))
+    );
+    assert!(
+        FloatInterval128::singleton(CanonF128::POS_INF)
+            .mul(&FloatInterval128::singleton(zero))
+            .may_nan()
+    );
+
+    // Division overflow, underflow, /0, /Inf, and 0/0=NaN.
+    assert_eq!(
+        FloatInterval128::singleton(CanonF128::MAX)
+            .div(&FloatInterval128::singleton(half))
+            .bounds(),
+        Some((CanonF128::MAX, CanonF128::POS_INF))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(CanonF128::MAX)
+            .div(&FloatInterval128::singleton(half.neg()))
+            .bounds(),
+        Some((CanonF128::NEG_INF, CanonF128::MIN))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(sub_min)
+            .div(&FloatInterval128::singleton(two))
+            .bounds(),
+        Some((CanonF128::POS_ZERO, sub_min))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(sub_min)
+            .div(&FloatInterval128::singleton(neg_two))
+            .bounds(),
+        Some((CanonF128::NEG_ZERO.next_down(), CanonF128::NEG_ZERO))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(one)
+            .div(&FloatInterval128::singleton(zero))
+            .bounds(),
+        Some((CanonF128::POS_INF, CanonF128::POS_INF))
+    );
+    assert_eq!(
+        FloatInterval128::singleton(one)
+            .div(&FloatInterval128::singleton(CanonF128::POS_INF))
+            .bounds(),
+        Some((CanonF128::POS_ZERO, CanonF128::POS_ZERO))
+    );
+    assert!(
+        FloatInterval128::singleton(zero)
+            .div(&FloatInterval128::singleton(zero))
+            .may_nan()
+    );
+
+    // f64 outward-rounded subnormal division where `et < ex + ey` (`shift == -1`), plus Inf/zero paths.
+    let sub_q = FloatInterval64::singleton(CanonF64::new(1.5 * f64::MIN_POSITIVE))
+        .div(&FloatInterval64::singleton(CanonF64::new(2.0_f64.powi(53))));
+    assert_eq!(
+        sub_q.bounds(),
+        Some((CanonF64::new(0.0), CanonF64::new(f64::from_bits(1))))
+    );
+    assert_eq!(
+        FloatInterval64::singleton(CanonF64::new(f64::INFINITY))
+            .add(&FloatInterval64::singleton(CanonF64::new(1.0)))
+            .bounds(),
+        Some((CanonF64::new(f64::INFINITY), CanonF64::new(f64::INFINITY)))
+    );
+    assert_eq!(
+        FloatInterval64::singleton(CanonF64::new(f64::NEG_INFINITY))
+            .add(&FloatInterval64::singleton(CanonF64::new(1.0)))
+            .bounds(),
+        Some((
+            CanonF64::new(f64::NEG_INFINITY),
+            CanonF64::new(f64::NEG_INFINITY)
+        ))
+    );
+    assert_eq!(
+        FloatInterval64::singleton(CanonF64::new(0.0))
+            .div(&FloatInterval64::singleton(CanonF64::new(2.0)))
+            .bounds(),
+        Some((CanonF64::new(0.0), CanonF64::new(0.0)))
+    );
 }

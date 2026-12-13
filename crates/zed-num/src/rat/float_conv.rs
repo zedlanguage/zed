@@ -234,7 +234,7 @@ pub(crate) fn pack_ieee_from_ratio(
     (biased << (prec - 1)) | (sig & mant_mask)
 }
 
-fn cmp_shifted(num: &Int, den: &Int, e: i32) -> Ordering {
+pub(crate) fn cmp_shifted(num: &Int, den: &Int, e: i32) -> Ordering {
     if e >= 0 {
         num.cmp(&mul_pow2(den, e as u32))
     } else {
@@ -245,7 +245,7 @@ fn cmp_shifted(num: &Int, den: &Int, e: i32) -> Ordering {
 /// Computes `(q, rem, denom)` for `0 <= q < 2^54` in strictly `O(bit_len)` time
 /// using a top-128-bit quotient estimate + at most one exact correction step,
 /// avoiding `num-bigint`'s superlinear Burnikel-Ziegler division on large equal-width limbs.
-fn div_rem_shifted(num: &Int, den: &Int, shift: i32) -> (u64, Int, Int) {
+pub(crate) fn div_rem_shifted(num: &Int, den: &Int, shift: i32) -> (u64, Int, Int) {
     let (n, d) = if shift >= 0 {
         (num.clone(), mul_pow2(den, shift as u32))
     } else {

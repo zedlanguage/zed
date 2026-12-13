@@ -29,6 +29,7 @@ pub mod finite_set;
 pub mod float_interval;
 /// Full 15-format GPU/CPU float interval domain, `FPTaylor` error models, and `IntWidth` bridges.
 pub mod float_spec;
+mod float_spec_f128;
 /// Fixed spec-versioned 10-entry algebraic injectivity witness catalog (`R3-02a`).
 pub mod injective;
 /// Exact unbounded integer interval lattice and transfer operations.

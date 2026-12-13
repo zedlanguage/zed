@@ -61,6 +61,18 @@ impl CanonFloat for CanonF128 {
     fn abs(self) -> Self {
         Self::abs(self)
     }
+    fn add_down(self, rhs: Self) -> Self {
+        crate::float_spec_f128::f128_add_down(self, rhs)
+    }
+    fn add_up(self, rhs: Self) -> Self {
+        crate::float_spec_f128::f128_add_up(self, rhs)
+    }
+    fn mul_bounds(self, rhs: Self) -> Option<(Self, Self)> {
+        crate::float_spec_f128::f128_mul_bounds(self, rhs)
+    }
+    fn div_bounds(self, rhs: Self) -> Option<(Self, Self)> {
+        crate::float_spec_f128::f128_div_bounds(self, rhs)
+    }
 }
 
 impl CanonFloat for CanonTf32 {

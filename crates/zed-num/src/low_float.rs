@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use crate::convert_cast::{int_to_f32_round, int_to_f64_round, rat_to_f32_round, rat_to_f64_round};
+use crate::convert_cast::{int_to_f64_round, rat_to_f64_round};
 use crate::f128::CanonF128;
 use crate::float::{CANON_F64_NAN_BITS, CanonF32, CanonF64, FloatClass};
 use crate::float16::{CanonBf16, CanonF16};
@@ -16,6 +16,7 @@ use crate::rat::Rat;
 
 pub mod ocp_mx;
 pub mod order;
+mod ratio_encode;
 pub mod spec;
 mod spec_table;
 pub mod tf32_mx;
@@ -34,6 +35,7 @@ use ocp_mx::{
 use order::{
     low_key_to_bits, low_next_down, low_next_up, low_non_nan_key_bounds, low_total_order_key,
 };
+use ratio_encode::{encode_ratio_to_format, max_finite_bits_u128};
 
 macro_rules! define_u8_float {
     ($(#[$meta:meta])* $name:ident, $fmt:expr) => {
@@ -276,14 +278,60 @@ impl FloatFormat {
     /// Encodes `value` to canonical bits of `self` in a single RNE step.
     #[must_use]
     pub fn encode_f64_bits(self, value: f64, overflow: OverflowMode) -> u128 {
-        match self {
-            Self::F128 => CanonF128::from_f64(value).to_bits(),
-            Self::F64 => CanonF64::new(value).to_bits() as u128,
-            Self::F32 => CanonF32::new(value as f32).to_bits() as u128,
-            Self::F16 => CanonF16::from_f64(value).to_bits() as u128,
-            Self::Bf16 => CanonBf16::from_f64(value).to_bits() as u128,
-            _ => u128::from(try_encode_f64_to_low(self, value, overflow).unwrap_or(0)),
+        let neg = value.is_sign_negative();
+        let (bits, is_inf) = match self {
+            Self::F128 => {
+                let c = CanonF128::from_f64(value);
+                (c.to_bits(), c.is_infinite())
+            }
+            Self::F64 => {
+                let c = CanonF64::new(value);
+                (u128::from(c.to_bits()), c.is_infinite())
+            }
+            Self::F32 => {
+                let c = CanonF32::new(value as f32);
+                (u128::from(c.to_bits()), c.is_infinite())
+            }
+            Self::F16 => {
+                let c = CanonF16::from_f64(value);
+                (u128::from(c.to_bits()), c.is_infinite())
+            }
+            Self::Bf16 => {
+                let c = CanonBf16::from_f64(value);
+                (u128::from(c.to_bits()), c.is_infinite())
+            }
+            _ => return u128::from(try_encode_f64_to_low(self, value, overflow).unwrap_or(0)),
+        };
+        if overflow == OverflowMode::Saturate && is_inf {
+            max_finite_bits_u128(self, neg)
+        } else {
+            bits
         }
+    }
+
+    /// Rounds an exact rational `r` directly into `self` in a single RNE step
+    /// (avoiding double rounding through `f64`) and widens back to canonical `f64`.
+    #[must_use]
+    pub fn round_rat(self, r: &Rat, overflow: OverflowMode) -> f64 {
+        if self == Self::F128 {
+            return self.round_f64(rat_to_f64_round(r), overflow);
+        }
+        let mag = r.num_ref().abs();
+        let bits = encode_ratio_to_format(self, &mag, r.den_ref(), r.is_negative(), overflow);
+        self.decode_bits_to_f64(bits)
+    }
+
+    /// Rounds an exact integer `n` directly into `self` in a single RNE step
+    /// (avoiding double rounding through `f64`) and widens back to canonical `f64`.
+    #[must_use]
+    pub fn round_int(self, n: &Int, overflow: OverflowMode) -> f64 {
+        if self == Self::F128 {
+            return self.round_f64(int_to_f64_round(n), overflow);
+        }
+        let mag = n.abs();
+        let one = Int::one();
+        let bits = encode_ratio_to_format(self, &mag, &one, n.is_negative(), overflow);
+        self.decode_bits_to_f64(bits)
     }
 
     /// Rounds `value` into `self` and widens back to canonical `f64` (exact software
@@ -395,22 +443,16 @@ pub fn round_f64_by_format_tag(value: f64, tag: u8) -> Option<f64> {
     Some(fmt.round_f64(value, overflow))
 }
 
-/// Rounds an exact [`Int`] according to a packed format tag.
+/// Rounds an exact [`Int`] according to a packed format tag in a single RNE step.
 #[must_use]
 pub fn round_int_by_format_tag(n: &Int, tag: u8) -> Option<f64> {
     let (fmt, overflow) = decode_format_tag(tag)?;
-    if fmt == FloatFormat::F32 {
-        return Some(f64::from(CanonF32::new(int_to_f32_round(n)).get()));
-    }
-    Some(fmt.round_f64(int_to_f64_round(n), overflow))
+    Some(fmt.round_int(n, overflow))
 }
 
-/// Rounds an exact [`Rat`] according to a packed format tag.
+/// Rounds an exact [`Rat`] according to a packed format tag in a single RNE step.
 #[must_use]
 pub fn round_rat_by_format_tag(r: &Rat, tag: u8) -> Option<f64> {
     let (fmt, overflow) = decode_format_tag(tag)?;
-    if fmt == FloatFormat::F32 {
-        return Some(f64::from(CanonF32::new(rat_to_f32_round(r)).get()));
-    }
-    Some(fmt.round_f64(rat_to_f64_round(r), overflow))
+    Some(fmt.round_rat(r, overflow))
 }

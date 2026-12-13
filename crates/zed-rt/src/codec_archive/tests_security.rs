@@ -6,7 +6,9 @@
 use super::ArchiveEntry;
 use super::crc::crc32_ieee;
 use super::limits::{ArchiveError, ArchiveLimits};
-use super::rar::{RAR4_MAGIC, RAR5_MAGIC, rar_decode, write_vint};
+use super::rar::{
+    RAR4_MAGIC, RAR5_MAGIC, rar_decode, rar5_extra_has_encryption, read_vint, write_vint,
+};
 use super::rar5_lzss::{rar5_compress_lzss, rar5_decompress_lzss};
 use super::tar::{
     encode_tar_entry_header, parse_tar_number, tar_decode_auto, tar_decode_raw, tar_encode,
@@ -409,4 +411,56 @@ fn rar4_header_boundary_long_block_and_unp_size_regressions() {
         ..lim
     };
     assert!(rar_decode(&r4, &low_ent).is_err());
+}
+
+#[test]
+fn rar5_vint_10th_byte_overflow_and_extra_record_boundary_regressions() {
+    let mut buf = Vec::new();
+    write_vint(u64::MAX, &mut buf);
+    assert_eq!(buf.len(), 10);
+    let mut pos = 0;
+    assert_eq!(read_vint(&buf, &mut pos), Ok(u64::MAX));
+    assert_eq!(pos, 10);
+
+    // 10th byte with bit 1 set (0x02) overflows u64 and must be rejected.
+    let overflow = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02];
+    let mut pos2 = 0;
+    assert!(matches!(
+        read_vint(&overflow, &mut pos2),
+        Err(ArchiveError::CorruptData {
+            why: "RAR5 vint overflowed u64",
+            ..
+        })
+    ));
+
+    // 10th byte with continuation bit only (0x80) exceeds 10 bytes and must be rejected.
+    let too_long = [0x80; 11];
+    let mut pos3 = 0;
+    assert!(matches!(
+        read_vint(&too_long, &mut pos3),
+        Err(ArchiveError::CorruptData {
+            why: "RAR5 vint exceeded 10 bytes",
+            ..
+        })
+    ));
+
+    // Record 1 has size 0, followed by bytes `[0x01, 0x01]` that look like an
+    // encryption record if read past the empty record boundary.
+    let empty_rec = [0x00, 0x01, 0x01];
+    assert!(matches!(
+        rar5_extra_has_encryption(&empty_rec),
+        Err(ArchiveError::Truncated { .. })
+    ));
+
+    // Record 1 has size 1 with continuation byte 0x81 truncated at the record boundary,
+    // followed by a second record.
+    let truncated_vint = [0x01, 0x81, 0x01, 0x01];
+    assert!(matches!(
+        rar5_extra_has_encryption(&truncated_vint),
+        Err(ArchiveError::Truncated { .. })
+    ));
+
+    // Valid non-encrypted extra record followed by valid encrypted record (type = 1).
+    let valid = [0x01, 0x02, 0x01, 0x01];
+    assert_eq!(rar5_extra_has_encryption(&valid), Ok(true));
 }
