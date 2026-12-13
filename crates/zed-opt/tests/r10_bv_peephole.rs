@@ -196,7 +196,28 @@ fn every_rule_names_a_kernel_checked_lean_theorem() -> Result<(), Box<dyn std::e
             "{name} lacks axiom audit"
         );
     }
-    let code_only: String = src
+    let mut stripped = String::with_capacity(src.len());
+    let mut depth = 0usize;
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            depth += 1;
+            i += 2;
+        } else if depth > 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else if depth == 0 {
+            stripped.push(bytes[i] as char);
+            i += 1;
+        } else {
+            if bytes[i] == b'\n' {
+                stripped.push('\n');
+            }
+            i += 1;
+        }
+    }
+    let code_only: String = stripped
         .lines()
         .map(|line| line.split("--").next().unwrap_or(line))
         .collect::<Vec<_>>()
