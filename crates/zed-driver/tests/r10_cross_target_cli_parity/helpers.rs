@@ -66,7 +66,10 @@ pub fn locate_or_build_zedc() -> Result<PathBuf, Box<dyn Error>> {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let cand = root.join("build/cargo/debug/zedc");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("build/cargo"));
+    let cand = target_dir.join("debug/zedc");
     assert!(cand.is_file(), "missing zedc at {}", cand.display());
     Ok(cand)
 }
