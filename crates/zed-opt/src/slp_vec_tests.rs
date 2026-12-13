@@ -390,39 +390,6 @@ fn slp_plans_f32_4lane_sqrt_div_secret_remap_and_no_f64_targets() -> Res {
     b.set_region_results(rid, &[out])?;
 
     let mut m = b.finish();
-
-    // 1. AVX2 packs 4-lane F32 sqrt/div/add/neg/abs trees
-    let plan = plan_strict_ieee_slp(&m, &SlpConfig::for_target(SimdTargetSpec::avx2()))?;
-    assert!(
-        plan.packs
-            .iter()
-            .any(|p| p.op == SlpOp::Sqrt && p.lanes == 4)
-    );
-    assert!(
-        plan.packs
-            .iter()
-            .any(|p| p.op == SlpOp::Div && p.lanes == 4)
-    );
-    assert!(plan.packs.iter().any(|p| p.elem == SimdElemKind::F32));
-
-    // 2. Target with supports_f64 = false skips F64 candidates cleanly
-    let mut no_f64 = SimdTargetSpec::neon();
-    no_f64.supports_f64 = false;
-    let plan_no_f64 = plan_strict_ieee_slp(&m, &SlpConfig::for_target(no_f64))?;
-    assert!(
-        plan_no_f64
-            .packs
-            .iter()
-            .all(|p| p.elem != SimdElemKind::F64)
-    );
-
-    // 3. Secret seed propagates and rejects secret-tainted float/var-latency lanes
-    let mut cfg_sec = SlpConfig::for_target(SimdTargetSpec::avx2());
-    cfg_sec.secret_values.insert(params[0]);
-    let plan_sec = plan_strict_ieee_slp(&m, &cfg_sec)?;
-    assert!(plan_sec.rejected_cryptosafe > 0);
-
-    // 4. Non-affine remap skips the remapped node cleanly
     let _ = first_div_nid;
     m.remaps.push(NodeRemapInfo {
         node: rm_nid,
@@ -443,7 +410,37 @@ fn slp_plans_f32_4lane_sqrt_div_secret_remap_and_no_f64_targets() -> Res {
         empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
         may_collide: false,
     });
-    let plan_rm = plan_strict_ieee_slp(&m, &SlpConfig::for_target(SimdTargetSpec::avx2()))?;
-    assert!(plan_rm.skipped_nodes > 0);
+
+    // 1. AVX2 packs 4-lane F32 sqrt/div/add/neg/abs trees
+    let plan = plan_strict_ieee_slp(&m, &SlpConfig::for_target(SimdTargetSpec::avx2()))?;
+    assert!(
+        plan.packs
+            .iter()
+            .any(|p| p.op == SlpOp::Sqrt && p.lanes == 4)
+    );
+    assert!(
+        plan.packs
+            .iter()
+            .any(|p| p.op == SlpOp::Div && p.lanes == 4)
+    );
+    assert!(plan.packs.iter().any(|p| p.elem == SimdElemKind::F32));
+    assert!(plan.skipped_nodes > 0);
+
+    // 2. Target with supports_f64 = false skips F64 candidates cleanly
+    let mut no_f64 = SimdTargetSpec::neon();
+    no_f64.supports_f64 = false;
+    let plan_no_f64 = plan_strict_ieee_slp(&m, &SlpConfig::for_target(no_f64))?;
+    assert!(
+        plan_no_f64
+            .packs
+            .iter()
+            .all(|p| p.elem != SimdElemKind::F64)
+    );
+
+    // 3. Secret seed propagates and rejects secret-tainted float/var-latency lanes
+    let mut cfg_sec = SlpConfig::for_target(SimdTargetSpec::avx2());
+    cfg_sec.secret_values.insert(params[0]);
+    let plan_sec = plan_strict_ieee_slp(&m, &cfg_sec)?;
+    assert!(plan_sec.rejected_cryptosafe > 0);
     Ok(())
 }

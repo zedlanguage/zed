@@ -13,7 +13,7 @@ use zed_driver::{
 type TestRes = Result<(), Box<dyn Error>>;
 
 const F64_ALL_OPS_SRC: &str = r#"
-f64_ops(a0: f64, a1: f64, k: f64) -> f64 {
+pub f64_ops(a0: f64, a1: f64, k: f64) -> f64 {
   q0 = sqrt(a0);
   q1 = sqrt(a1);
   d0 = q0 / k;
@@ -31,7 +31,7 @@ main() -> f64 = f64_ops(9.0, 16.0, 2.0);
 "#;
 
 const F32_4LANE_SRC: &str = r#"
-f32_ops(a0: f32, a1: f32, a2: f32, a3: f32, k: f32) -> f32 {
+pub f32_ops(a0: f32, a1: f32, a2: f32, a3: f32, k: f32) -> f32 {
   x0 = a0 + k;
   x1 = a1 + k;
   x2 = a2 + k;
@@ -53,7 +53,7 @@ main() -> f32 = f32_ops(1.0, 2.0, 3.0, 4.0, 0.5);
 const I64_BOUNDED_OPS_SRC: &str = r#"
 type S100 = int[-100..=100];
 
-i64_ops(a0: S100, a1: S100, b0: S100, b1: S100) -> int {
+pub i64_ops(a0: S100, a1: S100, b0: S100, b1: S100) -> int {
   s0 = a0 + b0;
   s1 = a1 + b1;
   d0 = s0 - a0;
