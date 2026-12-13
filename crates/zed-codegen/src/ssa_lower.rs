@@ -349,7 +349,19 @@ pub(crate) fn lower_region_outcome<M: Module>(
     fl.rc_ledger.enter_region(fl.mctx.zir, fl.mctx.rc, rid);
     emit_rc_ops(fl, rid, &entry_ops, None);
     emit_region_refills(fl, rid);
-    let tail_jumped = lower_region_nodes(fl, rid, &node_order, tail_nid, |fl, nid| {
+    let skip_sw = crate::match_plan::collect_region_switch_skip_nodes(fl.mctx, rid, &node_order);
+    let filtered_order: Vec<NodeId>;
+    let eff_order: &[NodeId] = if skip_sw.is_empty() {
+        &node_order
+    } else {
+        filtered_order = node_order
+            .iter()
+            .copied()
+            .filter(|n| !skip_sw.contains(n))
+            .collect();
+        &filtered_order
+    };
+    let tail_jumped = lower_region_nodes(fl, rid, eff_order, tail_nid, |fl, nid| {
         if tail_nid == Some(nid) {
             lower_tail_node(fl, rid, nid, &exit_ops).map(|o| matches!(o, RegionOutcome::TailJumped))
         } else {

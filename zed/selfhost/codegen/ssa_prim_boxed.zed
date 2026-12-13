@@ -1,0 +1,161 @@
+//! Inline `BoxedWord` `tag::INT` arithmetic and comparison fast paths (`Wave O11`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_prim_boxed.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  convert_repr_ir,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  unbox_from_word_ir,
+};
+
+import zir.ir_ops.{PrimOp};
+
+/// Returns `true` iff [op] is supported by the boxed-int inline fast path.
+///
+/// ## Params
+/// - [op]: Candidate primitive operation.
+///
+/// ## Returns
+/// `true` for `Add`, `Sub`, `Mul`, `Eq`, `Ne`, `Lt`, `Le`, `Gt`, and `Ge`.
+is_boxed_int_fast_op(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  _ -> false,
+};
+
+/// Maps a comparison [PrimOp] to its Cranelift signed integer condition name.
+local cmp_cc_name(op: PrimOp) -> Utf8String = match op {
+  #eq -> "eq",
+  #ne -> "ne",
+  #lt -> "slt",
+  #le -> "sle",
+  #gt -> "sgt",
+  #ge -> "sge",
+  _ -> "",
+};
+
+/// Maps an arithmetic [PrimOp] to its fast-path IR op name.
+local arith_op_name(op: PrimOp) -> Utf8String = match op {
+  #add -> "sadd_overflow",
+  #sub -> "ssub_overflow",
+  #mul -> "smul_overflow",
+  _ -> "",
+};
+
+/// Emits a guarded inline `tag::INT` fast path for boxed/mixed integer ops.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ctx_reg]: Runtime context register.
+/// - [atoms_reg]: Atom table pointer register.
+/// - [op]: Primitive operation.
+/// - [code]: Compact scalar C-ABI opcode.
+/// - [lhs]: Left operand [SsaVal].
+/// - [rhs]: Right operand [SsaVal].
+/// - [out_repr]: Desired output [ValRepr].
+///
+/// ## Returns
+/// `#some((updated_func, ssa_val))` when lowered, or `#none` when ineligible.
+try_emit_boxed_int_fast(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  op: PrimOp,
+  code: int,
+  lhs: SsaVal,
+  rhs: SsaVal,
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) {
+  if !is_boxed_int_fast_op(op) { #none } else {
+    parts = match (lhs, rhs) {
+      (#wordReg(ta, pa), #i64Reg(pb)) -> #some((ta, pa, -1, pb)),
+      (#i64Reg(pa), #wordReg(tb, pb)) -> #some((-1, pa, tb, pb)),
+      (#wordReg(ta, pa), #wordReg(tb, pb)) -> #some((ta, pa, tb, pb)),
+      _ -> #none,
+    };
+    match parts {
+      #none -> #none,
+      #some(q) -> {
+        (ta, pa, tb, pb) = q;
+        cc = cmp_cc_name(op);
+        if cc != "" {
+          #some(emit_boxed_cmp(f, ctx_reg, atoms_reg, code, cc, ta, pa, tb, pb, out_repr))
+        } else {
+          #some(emit_boxed_arith(f, ctx_reg, atoms_reg, code, arith_op_name(op), ta, pa, tb, pb, out_repr))
+        }
+      },
+    }
+  }
+}
+
+/// Emits inline `tag::INT` arithmetic with cold `zed_jit_prim_binary` fallback.
+local emit_boxed_arith(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  code: int,
+  fast_op: Utf8String,
+  ta: int,
+  pa: int,
+  tb: int,
+  pb: int,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  (f1, itag) = ir_iconst(f, #i64, 2);
+  at = if ta >= 0 then ta else itag;
+  bt = if tb >= 0 then tb else itag;
+  (f2, op_r) = ir_iconst(f1, #i32, code);
+  (f3, _) = ir_emit1(f2, fast_op, #i64, [pa, pb], 0, "");
+  (f4, rs) = ir_emit_inst(
+    f3,
+    "call",
+    #i64,
+    [ctx_reg, op_r, atoms_reg, at, pa, bt, pb],
+    0,
+    "zed_jit_prim_binary",
+    2,
+  );
+  unbox_from_word_ir(f4, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+}
+
+/// Emits inline `tag::INT` comparison with cold `zed_jit_prim_binary` fallback.
+local emit_boxed_cmp(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  code: int,
+  cc: Utf8String,
+  ta: int,
+  pa: int,
+  tb: int,
+  pb: int,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  (f1, itag) = ir_iconst(f, #i64, 2);
+  at = if ta >= 0 then ta else itag;
+  bt = if tb >= 0 then tb else itag;
+  (f2, cmp_r) = ir_emit1(f1, "icmp", #i8, [pa, pb], 0, cc);
+  (f3, op_r) = ir_iconst(f2, #i32, code);
+  (f4, _) = ir_emit_inst(
+    f3,
+    "call",
+    #i64,
+    [ctx_reg, op_r, atoms_reg, at, pa, bt, pb],
+    0,
+    "zed_jit_prim_binary",
+    2,
+  );
+  convert_repr_ir(f4, #boolReg(cmp_r), out_repr)
+}

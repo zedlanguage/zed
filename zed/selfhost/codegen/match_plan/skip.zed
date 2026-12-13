@@ -1,0 +1,90 @@
+//! Dead root-predicate elision for collapsed RVSDG `Gamma` switch chains (`Wave O11`).
+//!
+//! Mirrors: crates/zed-codegen/src/match_plan/skip.rs
+
+import codegen.match_plan.{collect_switch_chain};
+
+import codegen.match_plan.range.{SwitchAnalysisCtx, def_node_of};
+
+import codegen.proof_opts.{ModuleOptPlan, module_opt_node};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{ValueDef, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, ValueId};
+
+import zir.rc_liveness.tree_build.{def_empty_node};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_node};
+
+/// Returns `true` iff [nid] is a pure leaf `Prim` or `Const` with zero RC ops.
+///
+/// ## Params
+/// - [zir]: Target [ZirModule].
+/// - [rc]: Verified Perceus RC plan.
+/// - [nid]: Candidate root-predicate node ID.
+///
+/// ## Returns
+/// `true` iff [nid] can be safely skipped when its `Gamma` collapses.
+is_skippable_pred_node(zir: ZirModule, rc: ModuleRcPlan, nid: NodeId) -> bool {
+  n = zir.nodes[nid] else #outOfBounds -> def_empty_node();
+  pure_leaf = match n.kind { #prim(_) -> true, #constVal(_) -> true, _ -> false };
+  if !pure_leaf { false } else {
+    match rc_plan_node(rc, nid) { #none -> true, #some(ops) -> ops.pre.len == 0 && ops.post.len == 0 }
+  }
+}
+
+/// Returns the skippable root-predicate node ID for one `Gamma` node, or `-1`.
+local gamma_root_skip_node(ctx: SwitchAnalysisCtx, opt: ModuleOptPlan, nid: NodeId) -> int {
+  gopt = module_opt_node(opt, nid);
+  if gopt.is_dead || gopt.static_gamma_branch != -1 { -1 } else {
+    n = ctx.zir.nodes[nid] else #outOfBounds -> def_empty_node();
+    match n.kind {
+      #gamma(branches) -> {
+        brs = zir_region_pool_slice(ctx.zir, branches);
+        ins: [ValueId] = match zir_node_inputs(ctx.zir, nid) { #none -> [], #some(xs) -> xs };
+        outs: [ValueId] = match zir_node_outputs(ctx.zir, nid) { #none -> [], #some(xs) -> xs };
+        if brs.len == 2 && ins.len == 1 {
+          sel0 = get_int(ins, 0, -1);
+          match collect_switch_chain(ctx, sel0, get_int(brs, 0, -1), get_int(brs, 1, -1), outs.len) {
+            #none -> -1,
+            #some(_) -> {
+              def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);
+              vd = ctx.zir.values[sel0] else #outOfBounds -> def_v;
+              match def_node_of(vd) {
+                #some(pnid) -> if is_skippable_pred_node(ctx.zir, ctx.rc, pnid) { pnid } else { -1 },
+                #none -> -1,
+              }
+            },
+          }
+        } else { -1 }
+      },
+      _ -> -1,
+    }
+  }
+}
+
+/// Collects root-predicate `NodeId`s in [node_order] that can be skipped because their sole consumer `Gamma`
+/// collapses into a switch / `.rodata` LUT.
+///
+/// ## Params
+/// - [ctx]: Switch analysis context for the region.
+/// - [opt]: Module proof-optimization plan.
+/// - [node_order]: Ordered node IDs in the target region.
+///
+/// ## Returns
+/// List of skippable root-predicate node IDs.
+collect_region_switch_skip_nodes(
+  ctx: SwitchAnalysisCtx,
+  opt: ModuleOptPlan,
+  node_order: [NodeId],
+) -> [NodeId] = loop i {
+  initial .skip: [NodeId] = [];
+  while i < node_order.len;
+  nid = node_order[i] else #outOfBounds -> -1;
+  pnid = gamma_root_skip_node(ctx, opt, nid);
+  if pnid >= 0 && !contains_int(skip, pnid) {
+    skip' = skip.push(pnid);
+  };
+}.skip;

@@ -40,6 +40,8 @@ import codegen.ssa_fast_div.{
   find_ir_const_i64,
 };
 
+import codegen.ssa_prim_boxed.{try_emit_boxed_int_fast};
+
 import codegen.ssa_restitute_ops.{has_dismantle_take};
 
 import intern.interner.{sym_id};
@@ -361,7 +363,11 @@ local emit_scalar_opcode(
       },
       _ -> #none,
     };
-    match fast {
+    fast2 = match fast {
+      #some(res) -> #some(res),
+      #none -> try_emit_boxed_int_fast(f, ctx_reg, atoms_reg, op, code, sv0, sv1, out_repr),
+    };
+    match fast2 {
       #some(res) -> #ok(res),
       #none -> {
         p1 = box_to_word_ir(f, sv0);

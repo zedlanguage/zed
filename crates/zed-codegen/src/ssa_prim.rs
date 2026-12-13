@@ -299,7 +299,7 @@ fn emit_scalar_or_boxed_prim<M: Module>(
     opt: NodeOptInfo,
 ) -> Result<SsaVal, CodegenError> {
     let vals = fl.vals(inputs);
-    if let Some(fast) = try_emit_unboxed_fast_path(fl, op, inputs, &vals, opt) {
+    if let Some(fast) = try_emit_unboxed_fast_path(fl, op, inputs, &vals, out_repr, opt) {
         return Ok(convert_repr(&mut fl.builder, fast, out_repr));
     }
     let f32_flag = if is_f32_boxed_op(fl, nid, op, inputs) {
@@ -358,6 +358,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
     op: PrimOp,
     inputs: &[ValueId],
     vals: &[SsaVal],
+    out_repr: ValRepr,
     opt: NodeOptInfo,
 ) -> Option<SsaVal> {
     match vals {
@@ -392,17 +393,17 @@ fn try_emit_unboxed_fast_path<M: Module>(
         [SsaVal::I64(a), SsaVal::I64(b)] => try_fast_i64_binop(fl, op, inputs, *a, *b, opt),
         [SsaVal::Word(ta, pa), SsaVal::Word(tb, pb)] => {
             try_emit_small_word_eq(fl, op, *ta, *pa, *tb, *pb).or_else(|| {
-                crate::ssa_stack_fast::try_emit_boxed_int_add_sub(fl, op, vals[0], vals[1])
+                crate::ssa_prim_boxed::try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr)
             })
         }
         [SsaVal::I64(a), SsaVal::Word(_, _)] => {
             try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow).or_else(|| {
-                crate::ssa_stack_fast::try_emit_boxed_int_add_sub(fl, op, vals[0], vals[1])
+                crate::ssa_prim_boxed::try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr)
             })
         }
         [SsaVal::I64(a), _] => try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow),
         [SsaVal::Word(_, _), SsaVal::I64(_)] => {
-            crate::ssa_stack_fast::try_emit_boxed_int_add_sub(fl, op, vals[0], vals[1])
+            crate::ssa_prim_boxed::try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr)
         }
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F32),
         [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F64),

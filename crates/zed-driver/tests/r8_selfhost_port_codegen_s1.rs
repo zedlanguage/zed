@@ -189,6 +189,8 @@ fn all_67_shard1_rust_files_are_mirrored_and_transitively_reached() -> TestRes {
         "codegen.low_float_emit",
         "codegen.low_float_emit.encoders",
         "codegen.ssa_flat_licm",
+        "codegen.ssa_prim_boxed",
+        "codegen.match_plan.skip",
         "codegen.ssa_slp",
         "codegen.tests_s1.probe_abi",
         "codegen.tests_s1.probe_approx_gpu_intr",

@@ -324,7 +324,17 @@ pub(crate) fn try_emit_small_word_eq<M: Module>(
         .ins()
         .icmp_imm_s(IntCC::Equal, kb, tag::SMALL_BYTES as i64);
     let both_bytes = fl.builder.ins().band(a_bytes, b_bytes);
-    let fast = fl.builder.ins().bor(both_str, both_bytes);
+    let a_int = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, ta, tag::INT as i64);
+    let b_int = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, tb, tag::INT as i64);
+    let both_int = fl.builder.ins().band(a_int, b_int);
+    let fast_sb = fl.builder.ins().bor(both_str, both_bytes);
+    let fast = fl.builder.ins().bor(fast_sb, both_int);
 
     let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();

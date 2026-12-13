@@ -11,7 +11,8 @@ use crate::abi_map::{
 };
 use crate::closure_gen::pack_words_to_slot;
 use crate::ssa_flat_vec::{
-    FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, emit_array_get_fast, emit_array_len_fast, guard_step,
+    FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, emit_array_get_fast,
+    emit_array_len_fast, guard_step,
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_prim_euclid::emit_atom_is_inline_word;
@@ -121,7 +122,7 @@ pub(crate) fn emit_tuple_get<M: Module>(
         .ok()
         .and_then(|i| i.checked_mul(16))
         .and_then(|o| o.checked_add(FLAT_DATA_OFF));
-    let Some(off) = byte_off.filter(|_| !dismantle_take) else {
+    let Some(off) = byte_off else {
         let (rt, rp) = emit_tuple_get_slow(fl, tt, tp, idx, dismantle_take);
         return unbox_owned_word(fl, out_repr, rt, rp);
     };
@@ -152,13 +153,27 @@ pub(crate) fn emit_tuple_get<M: Module>(
         .icmp_imm_u(IntCC::UnsignedGreaterThan, len, i64::from(idx));
     guard_step(&mut fl.builder, in_b, slow_blk);
 
-    let et = fl.builder.ins().load(types::I64, mf, tp, off);
-    let ep = fl.builder.ins().load(types::I64, mf, tp, off + 8);
-    crate::ssa_stack_fast::emit_tuple_elem_inc_rc(fl, mf, et, ep, merge_blk);
+    if dismantle_take {
+        let rc = fl.builder.ins().load(types::I64, mf, tp, FLAT_RC_OFF);
+        let is_uniq = fl.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        guard_step(&mut fl.builder, is_uniq, slow_blk);
+        let et = fl.builder.ins().load(types::I64, mf, tp, off);
+        let ep = fl.builder.ins().load(types::I64, mf, tp, off + 8);
+        let zero = fl.builder.ins().iconst(types::I64, tag::UNIT as i64);
+        fl.builder.ins().store(mf, zero, tp, off);
+        fl.builder.ins().store(mf, zero, tp, off + 8);
+        fl.builder
+            .ins()
+            .jump(merge_blk, &[BlockArg::Value(et), BlockArg::Value(ep)]);
+    } else {
+        let et = fl.builder.ins().load(types::I64, mf, tp, off);
+        let ep = fl.builder.ins().load(types::I64, mf, tp, off + 8);
+        crate::ssa_stack_fast::emit_tuple_elem_inc_rc(fl, mf, et, ep, merge_blk);
+    }
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (st, sp) = emit_tuple_get_slow(fl, tt, tp, idx, false);
+    let (st, sp) = emit_tuple_get_slow(fl, tt, tp, idx, dismantle_take);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);

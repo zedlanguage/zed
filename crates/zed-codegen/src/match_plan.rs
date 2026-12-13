@@ -2,7 +2,9 @@
 //! planning over [`ZirModule`] and [`ModuleRcPlan`] (`R2-02` `switch-gen`).
 
 mod range;
+mod skip;
 pub(crate) use self::range::is_cryptosafe_switch_scope;
+pub(crate) use self::skip::collect_region_switch_skip_nodes;
 
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
@@ -61,6 +63,7 @@ pub(crate) struct SwitchPlan {
     pub default_rid: RegionId,
     pub default_prefix_rc: Vec<RcOp>,
     pub default_suffix_rc: Vec<RcOp>,
+    pub root_pred_nodes: FastHashSet<NodeId>,
 }
 
 struct PredMatch {
@@ -97,12 +100,25 @@ pub(crate) fn collect_switch_chain(
     then0: RegionId,
     out_len: usize,
 ) -> Option<SwitchPlan> {
+    collect_switch_chain_with(ctx, sel0, else0, then0, out_len, |s, k| {
+        scrut_compatible_for_switch(ctx, s, k)
+    })
+}
+
+pub(super) fn collect_switch_chain_with(
+    ctx: &SwitchAnalysisCtx<'_>,
+    sel0: ValueId,
+    else0: RegionId,
+    then0: RegionId,
+    out_len: usize,
+    scrut_ok: impl FnOnce(ScrutineeSource, SwitchKind) -> bool,
+) -> Option<SwitchPlan> {
     let root_rid = ctx.zir.values.get(sel0).map_or(else0, |v| v.region);
     if region_has_restitute(ctx.rc, else0) || region_has_restitute(ctx.rc, then0) {
         return None;
     }
     let first = analyze_switch_pred(ctx, root_rid, sel0, true)?;
-    if !scrut_compatible_for_switch(ctx, first.scrut, first.kind) {
+    if !scrut_ok(first.scrut, first.kind) {
         return None;
     }
     let mut total_keys = first.keys.len();
@@ -147,6 +163,7 @@ pub(crate) fn collect_switch_chain(
         default_rid: cur_else,
         default_prefix_rc: accum_pre,
         default_suffix_rc: accum_suf,
+        root_pred_nodes: first.pred_nodes,
     })
 }
 
@@ -202,7 +219,7 @@ fn try_peel_else_region(
     })
 }
 
-fn pred_vals_confined_to_region(
+pub(super) fn pred_vals_confined_to_region(
     ctx: &SwitchAnalysisCtx<'_>,
     rid: RegionId,
     pred_slice: &[NodeId],
