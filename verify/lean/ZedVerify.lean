@@ -6201,4 +6201,144 @@ info: 'ZedVerify.Z3OptPass2.egraph_max_self' depends on axioms: [propext]
 
 end Z3OptPass2
 
+
+/-! ## Wave O13: Z3-Mined Range-Check Fusion, Branchless Select & Bit-Manipulation Proofs -/
+
+namespace Z3OptPass3
+
+/-- Single-unsigned-compare range-check fusion (signed inclusive `[lo, hi]`):
+    for all 64-bit `lo <=s hi`, `lo <=s x && x <=s hi` iff `(x - lo) <=u (hi - lo)`. -/
+theorem range_check_signed_inclusive (x lo hi : BitVec 64) (h : lo.sle hi = true) :
+    (lo.sle x && x.sle hi) = (x - lo).ule (hi - lo) := by
+  have h1 : lo.toInt ≤ hi.toInt := by simpa [BitVec.sle] using h
+  rw [BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond] at h1
+  have hloN := lo.isLt; have hhiN := hi.isLt; have hxN := x.isLt
+  apply Bool.eq_iff_iff.mpr
+  simp only [Bool.and_eq_true, BitVec.sle, BitVec.ule, BitVec.toNat_sub, decide_eq_true_eq,
+    BitVec.toInt_eq_toNat_cond]
+  split at h1 <;> split at h1 <;> split <;> omega
+
+/-- info: 'ZedVerify.Z3OptPass3.range_check_signed_inclusive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms range_check_signed_inclusive
+
+/-- Single-unsigned-compare range-check fusion (signed half-open `[lo, hi)`):
+    for all 64-bit `lo <=s hi`, `lo <=s x && x <s hi` iff `(x - lo) <u (hi - lo)`. -/
+theorem range_check_signed_half_open (x lo hi : BitVec 64) (h : lo.sle hi = true) :
+    (lo.sle x && x.slt hi) = (x - lo).ult (hi - lo) := by
+  have h1 : lo.toInt ≤ hi.toInt := by simpa [BitVec.sle] using h
+  rw [BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond] at h1
+  have hloN := lo.isLt; have hhiN := hi.isLt; have hxN := x.isLt
+  apply Bool.eq_iff_iff.mpr
+  simp only [Bool.and_eq_true, BitVec.sle, BitVec.slt, BitVec.ult, BitVec.toNat_sub,
+    decide_eq_true_eq, BitVec.toInt_eq_toNat_cond]
+  split at h1 <;> split at h1 <;> split <;> omega
+
+/-- info: 'ZedVerify.Z3OptPass3.range_check_signed_half_open' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms range_check_signed_half_open
+
+/-- Single-unsigned-compare range-check fusion (outside `(x <s lo || x >s hi)`):
+    for all 64-bit `lo <=s hi`, `x <s lo || hi <s x` iff `(hi - lo) <u (x - lo)`. -/
+theorem range_check_signed_outside_or (x lo hi : BitVec 64) (h : lo.sle hi = true) :
+    (x.slt lo || hi.slt x) = (hi - lo).ult (x - lo) := by
+  have h1 : lo.toInt ≤ hi.toInt := by simpa [BitVec.sle] using h
+  rw [BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond] at h1
+  have hloN := lo.isLt; have hhiN := hi.isLt; have hxN := x.isLt
+  apply Bool.eq_iff_iff.mpr
+  simp only [Bool.or_eq_true, BitVec.slt, BitVec.ult, BitVec.toNat_sub, decide_eq_true_eq,
+    BitVec.toInt_eq_toNat_cond]
+  split at h1 <;> split at h1 <;> split <;> omega
+
+/-- info: 'ZedVerify.Z3OptPass3.range_check_signed_outside_or' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms range_check_signed_outside_or
+
+/-- Branchless nested `clamp(x, lo, hi)` equivalence for all 64-bit `lo <=s hi`. -/
+theorem branchless_clamp_i64_equiv (x lo hi : BitVec 64) (h : lo.sle hi = true) :
+    (if x.slt lo then lo else if hi.slt x then hi else x) =
+    (let t := if x.slt lo then lo else x; if hi.slt t then hi else t) := by
+  have hle : lo.toInt ≤ hi.toInt := by simpa [BitVec.sle] using h
+  dsimp only
+  by_cases h1 : x.slt lo = true
+  · simp only [h1, ↓reduceIte]
+    have hnot : hi.slt lo = false := by
+      simp only [BitVec.slt, decide_eq_false_iff_not]
+      omega
+    simp [hnot]
+  · simp [h1]
+
+/-- info: 'ZedVerify.Z3OptPass3.branchless_clamp_i64_equiv' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms branchless_clamp_i64_equiv
+
+/-- LEA shift-add `x * 2 + y = (x <<< 1) + y`. -/
+theorem lea_mul_add_2 (x y : BitVec 64) : x * 2 + y = (x <<< 1) + y := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+
+/-- LEA shift-add `x * 3 + y = ((x <<< 1) + x) + y`. -/
+theorem lea_mul_add_3 (x y : BitVec 64) : x * 3 + y = ((x <<< 1) + x) + y := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- LEA shift-add `x * 4 + y = (x <<< 2) + y`. -/
+theorem lea_mul_add_4 (x y : BitVec 64) : x * 4 + y = (x <<< 2) + y := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+
+/-- LEA shift-add `x * 5 + y = ((x <<< 2) + x) + y`. -/
+theorem lea_mul_add_5 (x y : BitVec 64) : x * 5 + y = ((x <<< 2) + x) + y := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- LEA shift-add `x * 8 + y = (x <<< 3) + y`. -/
+theorem lea_mul_add_8 (x y : BitVec 64) : x * 8 + y = (x <<< 3) + y := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+
+/-- LEA shift-add `x * 9 + y = ((x <<< 3) + x) + y`. -/
+theorem lea_mul_add_9 (x y : BitVec 64) : x * 9 + y = ((x <<< 3) + x) + y := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- info: 'ZedVerify.Z3OptPass3.lea_mul_add_9' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms lea_mul_add_9
+
+/-- Redundant bitmask elimination: when `x.toNat < 2 ^ w` (`w <= 62`), `x &&& (2^w - 1) = x`. -/
+theorem redundant_bitmask_pow2m1 (x : BitVec 64) (w : Nat) (hw : w ≤ 62) (hx : x.toNat < 2 ^ w) :
+    x &&& BitVec.ofNat 64 (2 ^ w - 1) = x := by
+  apply BitVec.eq_of_toNat_eq
+  have hlt : 2 ^ w - 1 < 2 ^ 64 := by
+    have : 2 ^ w ≤ 2 ^ 62 := Nat.pow_le_pow_right (by omega) hw
+    omega
+  simp only [BitVec.toNat_and, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+  rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt hx]
+
+/-- info: 'ZedVerify.Z3OptPass3.redundant_bitmask_pow2m1' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms redundant_bitmask_pow2m1
+
+/-- 32-bit rotate-left equivalence: `(x <<< k) ||| (x >>> (32 - k)) = x.rotateLeft k` for `0 < k < 32`. -/
+theorem rotl32_shift_or_equiv (x : BitVec 32) (k : Nat) (_hk0 : 0 < k) (hk32 : k < 32) :
+    (x <<< k) ||| (x >>> (32 - k)) = x.rotateLeft k := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi32
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight,
+    BitVec.getLsbD_rotateLeft, hi32, decide_true, Bool.true_and, Nat.mod_eq_of_lt hk32]
+  by_cases hi : i < k
+  · simp [hi]
+  · have hge : x.getLsbD (32 - k + i) = false := BitVec.getLsbD_of_ge x (32 - k + i) (by omega)
+    simp [hi, hge]
+
+/-- info: 'ZedVerify.Z3OptPass3.rotl32_shift_or_equiv' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms rotl32_shift_or_equiv
+
+end Z3OptPass3
+
 end ZedVerify

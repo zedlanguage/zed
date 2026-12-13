@@ -1,0 +1,102 @@
+//! Wave O13 Z3-verified range-check fusion, branchless nested `select`/`cmov`, and bit-manipulation / LEA
+//! address-arithmetic SSA superoptimizations.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_range_opt.rs
+
+/// Fused single-unsigned-compare range check plan (`(x - base) <cc_u> width`).
+struct RangeCheckPlan {
+  /// Offset subtracted from `x`.
+  base: int,
+  /// Unsigned upper bound (`hi - lo`).
+  width: int,
+  /// `true` for inclusive (`<=u`/`>u`), `false` for strict (`<u`/`>=u`).
+  inclusive: bool,
+  /// `true` tests *outside* the range (`>u`/`>=u`); `false` tests *inside* (`<=u`/`<u`).
+  outside: bool,
+}
+
+/// Computes a Z3-verified single-unsigned-compare [RangeCheckPlan] for signed comparisons on the same `i64`
+/// combined with `And` (`is_and = true`) or `Or` (`is_and = false`).
+///
+/// ## Params
+/// - [is_and]: `true` for conjunction (`&&`), `false` for disjunction (`||`).
+/// - [lo_op]: Lower-bound comparison tag (`#ge`, `#gt`, or `#lt`).
+/// - [lo_c]: Signed 64-bit lower bound constant.
+/// - [hi_op]: Upper-bound comparison tag (`#le`, `#lt`, `#gt`, or `#ge`).
+/// - [hi_c]: Signed 64-bit upper bound constant.
+///
+/// ## Returns
+/// `#some(RangeCheckPlan)` when fusible, else `#none`.
+fuse_range_bounds(
+  is_and: bool,
+  lo_op: #lt | #le | #gt | #ge,
+  lo_c: int,
+  hi_op: #lt | #le | #gt | #ge,
+  hi_c: int,
+) -> #none | #some(RangeCheckPlan) {
+  i64_max = 9223372036854775807;
+  if is_and {
+    base_opt: #none | #some(int) = if lo_op == #ge { #some(lo_c) } else if lo_op == #gt && lo_c < i64_max {
+      #some(lo_c + 1)
+    } else { #none };
+    match base_opt {
+      #none -> #none,
+      #some(base) -> if base > hi_c { #none } else if hi_op == #le {
+        #some(RangeCheckPlan(base:, width: hi_c - base, inclusive: true, outside: false))
+      } else if hi_op == #lt {
+        #some(RangeCheckPlan(base:, width: hi_c - base, inclusive: false, outside: false))
+      } else { #none },
+    }
+  } else if lo_op == #lt && lo_c <= hi_c {
+    if hi_op == #gt {
+      #some(RangeCheckPlan(base: lo_c, width: hi_c - lo_c, inclusive: true, outside: true))
+    } else if hi_op == #ge {
+      #some(RangeCheckPlan(base: lo_c, width: hi_c - lo_c, inclusive: false, outside: true))
+    } else { #none }
+  } else { #none }
+}
+
+/// Returns `true` when [mask] >= 0 is `2^k - 1` and `[lo, hi] ⊆ [0, mask]`, proving `(x & mask) == x`.
+is_redundant_bitmask(mask: int, lo: int, hi: int) -> bool = mask >= 0
+  && bitAnd(mask, mask + 1) == 0
+  && lo >= 0
+  && hi <= mask;
+
+/// Returns `#some((shift, add_self))` for LEA-friendly multiplier `k ∈ {2, 3, 4, 5, 8, 9}`.
+lea_scale_factor(k: int) -> #none | #some((int, bool)) {
+  if k == 2 { #some((1, false)) } else if k == 3 { #some((1, true)) } else if k == 4 {
+    #some((2, false))
+  } else if k == 5 { #some((2, true)) } else if k == 8 { #some((3, false)) } else if k == 9 {
+    #some((3, true))
+  } else { #none }
+}
+
+/// Evaluates a [RangeCheckPlan] on [x] using exact 64-bit unsigned wrap semantics.
+eval_range_plan(p: RangeCheckPlan, x: int) -> bool {
+  u64_mod = 18446744073709551616;
+  diff = (x - p.base) mod u64_mod;
+  w = p.width mod u64_mod;
+  if !p.outside && p.inclusive { diff <= w } else if !p.outside && !p.inclusive { diff < w } else if p.outside
+    && p.inclusive { diff > w } else { diff >= w }
+}
+
+/// Self-test verifying Wave O13 range-check fusion, redundant bitmask elimination, and LEA scale factors.
+test_ssa_range_opt_selfhost() -> bool {
+  p_inc = match fuse_range_bounds(true, #ge, 10, #le, 20) {
+    #none -> false,
+    #some(p) -> eval_range_plan(p, 10)
+      && eval_range_plan(p, 20)
+      && !eval_range_plan(p, 9)
+      && !eval_range_plan(p, 21),
+  };
+  p_out = match fuse_range_bounds(false, #lt, -5, #gt, 5) {
+    #none -> false,
+    #some(p) -> eval_range_plan(p, -6) && eval_range_plan(p, 6) && !eval_range_plan(p, 0),
+  };
+  mask_ok = is_redundant_bitmask(255, 0, 200)
+    && !is_redundant_bitmask(5, 0, 5)
+    && !is_redundant_bitmask(255, -1, 10);
+  lea_ok = match lea_scale_factor(9) { #some((3, true)) -> true, _ -> false }
+    && match lea_scale_factor(7) { #none -> true, _ -> false };
+  p_inc && p_out && mask_ok && lea_ok
+}

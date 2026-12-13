@@ -401,7 +401,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
         }
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F32),
         [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F64),
-        [SsaVal::Bool(a), SsaVal::Bool(b)] => try_fast_bool_binop(fl, op, *a, *b),
+        [SsaVal::Bool(a), SsaVal::Bool(b)] => try_fast_bool_binop(fl, op, inputs, *a, *b),
         _ => None,
     }
 }
@@ -414,6 +414,9 @@ fn try_fast_i64_binop<M: Module>(
     b: Value,
     opt: NodeOptInfo,
 ) -> Option<SsaVal> {
+    if let Some(v) = crate::ssa_range_opt::try_emit_i64_superopt(fl, op, inputs, a, b, opt) {
+        return Some(v);
+    }
     match op {
         PrimOp::Add | PrimOp::Sub | PrimOp::Mul if opt.elide_overflow => {
             emit_fast_i64_arith(fl, op, inputs, a, b).map(SsaVal::I64)
@@ -474,9 +477,13 @@ fn try_fast_float_binop<M: Module>(
 fn try_fast_bool_binop<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
+    inputs: &[ValueId],
     a: Value,
     b: Value,
 ) -> Option<SsaVal> {
+    if let Some(v) = crate::ssa_range_opt::try_emit_range_check_fusion(fl, op, inputs) {
+        return Some(v);
+    }
     let bdr = &mut fl.builder;
     let cc = match op {
         PrimOp::And => return Some(SsaVal::Bool(bdr.ins().band(a, b))),

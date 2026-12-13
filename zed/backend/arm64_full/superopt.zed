@@ -10,7 +10,7 @@ import encode.{encode_inst, mk_inst};
 
 import encode_ext.{bf, ok_r30};
 
-import isa_tiers.{cond_eq, cond_ge, cond_gt, cond_lt};
+import isa_tiers.{cond_eq, cond_ge, cond_gt, cond_ls, cond_lt};
 
 /// Logical inverted-operand kind: `BIC` (`a & ~b`).
 A64_LOGIC_BIC = 0;
@@ -272,6 +272,25 @@ local all_valid_words(ws: [int]) -> bool = loop i {
   ok' = w >= 0 && w <= 4294967295;
 }.ok;
 
+/// Lowers Z3-proved single-unsigned-compare range-gated select `if x >= lo && x <= hi then vt else vf` into 3
+/// ARMv8.4-DIT instructions (`SUB rd, rx, rlo; CMP rd, rwidth; CSEL rd, rt, rf, LS`).
+///
+/// ## Params
+/// - [rd]: Scratch/destination GPR (`0..=30`, distinct from `rwidth`, `rt`, `rf`).
+/// - [rx]: Input `x` GPR (`0..=30`).
+/// - [rlo]: Lower bound `lo` GPR (`0..=30`).
+/// - [rwidth]: Unsigned width `hi - lo` GPR (`0..=30`).
+/// - [rt]: True-arm value GPR (`0..=30`).
+/// - [rf]: False-arm value GPR (`0..=30`).
+///
+/// ## Returns
+/// 3 encoded 32-bit AArch64 words.
+arm64_lower_dit_range_select(rd: int, rx: int, rlo: int, rwidth: int, rt: int, rf: int) -> [int] = [
+  encode_inst(mk_inst(6, rd, rx, rlo, 0, 0, 0, 0)),
+  encode_inst(mk_inst(9, 31, rd, rwidth, 0, 0, 0, 0)),
+  encode_inst(mk_inst(21, rd, rt, rf, 0, 0, cond_ls(), 0)),
+];
+
 /// Tests ARM64 shifted-register `ADD`/`SUB`/`BIC`/`ORN`/`EON` and 1-to-2 instruction `ADD LSL` multiply.
 test_arm64_shifted_alu_and_mul_superopt() -> bool {
   // ADD x0, x1, x2, LSL #3 == 0x8B020C20 == 2332167200
@@ -300,6 +319,7 @@ test_arm64_dit_and_bitfield_superopt() -> bool {
   max_ws = arm64_lower_dit_max(0, 1, 2);
   clamp_ws = arm64_lower_dit_clamp(0, 1, 2, 3);
   inc_ws = arm64_lower_dit_cond_inc(0, 1, 2);
+  rng_ws = arm64_lower_dit_range_select(0, 1, 2, 3, 4, 5);
   dit_ok = abs_ws.len == 2
     && all_valid_words(abs_ws)
     && min_ws.len == 2
@@ -309,7 +329,9 @@ test_arm64_dit_and_bitfield_superopt() -> bool {
     && clamp_ws.len == 4
     && all_valid_words(clamp_ws)
     && inc_ws.len == 2
-    && all_valid_words(inc_ws);
+    && all_valid_words(inc_ws)
+    && rng_ws.len == 3
+    && all_valid_words(rng_ws);
   // Negative control: cond=15 is invalid for CSNEG/CSINC
   bad_cond = arm64_encode_csneg(0, 1, 1, 15) == -1 && arm64_encode_csinc(0, 1, 1, 14) == -1;
   // Bitfields: UBFX x0, x1, #8, #8; SBFX x0, x1, #8, #8; EXTR x0, x1, x1, #16

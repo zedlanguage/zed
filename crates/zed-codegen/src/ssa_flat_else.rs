@@ -1,5 +1,4 @@
-//! Fused `ElseHandle(ArrayGet)` / `ElseHandle(ArraySet)` direct fast-path
-//! lowering and branchless `select` lowering for trivial pure scalar `Gamma`s.
+//! Fused `ElseHandle(ArrayGet/Set)` fast-path and branchless `select` lowering.
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
@@ -429,15 +428,20 @@ fn eval_trivial_branch<M: Module>(
     Ok(vals[0])
 }
 
-/// Lowers a trivial 2-branch pure scalar `Gamma` (such as `min`/`max`/`if c then 0 else 1`)
-/// into a single branchless Cranelift `select` (`cmov`) instruction.
+/// Lowers a pure scalar `Gamma` into a branchless Cranelift `select` (`cmov`).
 pub(crate) fn try_emit_select_gamma<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sel_vid: ValueId,
     br_ids: &[RegionId],
+    fwd_vids: &[ValueId],
     fwd_vals: &[SsaVal],
     out_reprs: &[ValRepr],
 ) -> Result<Option<SsaVal>, CodegenError> {
+    if let Some(v) =
+        crate::ssa_range_opt::try_emit_gamma_range_check(fl, sel_vid, br_ids, fwd_vids, out_reprs)
+    {
+        return Ok(Some(v));
+    }
     let ([br_false, br_true], &[out_repr]) = (br_ids, out_reprs) else {
         return Ok(None);
     };
@@ -457,7 +461,9 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
         trivial_select_branch_result(actx, *br_false),
         trivial_select_branch_result(actx, *br_true),
     ) else {
-        return Ok(None);
+        return crate::ssa_range_opt::try_emit_nested_select_gamma(
+            fl, cond, *br_false, *br_true, fwd_vals, out_repr,
+        );
     };
     let rf = eval_trivial_branch(fl, *br_false, res_f, fwd_vals, out_repr)?;
     let rt = eval_trivial_branch(fl, *br_true, res_t, fwd_vals, out_repr)?;
@@ -471,8 +477,7 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
     }))
 }
 
-/// Returns `true` when `vid` is strictly typed `ZirType::Array(_)` with no
-/// atom taint and not directly produced by a potentially-OOMing fresh allocation.
+/// Returns `true` when `vid` is a non-tainted, non-fresh-alloc `ZirType::Array(_)`.
 #[must_use]
 pub(crate) fn is_guaranteed_heap_array(
     opt: &crate::proof_opts::ModuleOptPlan,

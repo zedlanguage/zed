@@ -94,9 +94,9 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
         return Ok(res);
     }
 
-    if let Some(sel_res) =
-        crate::ssa_flat_else::try_emit_select_gamma(fl, sel_vid, &br_ids, &fwd_vals, &out_reprs)?
-    {
+    if let Some(sel_res) = crate::ssa_flat_else::try_emit_select_gamma(
+        fl, sel_vid, &br_ids, fwd_vids, &fwd_vals, &out_reprs,
+    )? {
         return Ok(RegionOutcome::Value(vec![sel_res]));
     }
 

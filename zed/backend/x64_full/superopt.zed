@@ -13,16 +13,20 @@ import encode.{encode_inst};
 import encode_simd.{calc_modrm_rr, push_opt_rex, reg_ok};
 
 import inst.{
+  CC_BE,
   CC_G,
   CC_L,
   CC_S,
   OP_CMOVCC,
+  OP_CMP_RI,
   OP_CMP_RR,
   OP_MOV_EAX_IMM32,
   OP_MOV_RR,
   OP_NEG_R,
   OP_SAR_RI,
   OP_SHL_RI,
+  OP_SETCC,
+  OP_SUB_RI,
   OP_SUB_RR,
   OP_XOR_RR,
   X64Inst,
@@ -302,7 +306,28 @@ local all_doit_and_encodable(seq: [X64Inst]) -> bool = loop i {
 }.ok;
 
 /// Part C regression test: `OP_MOV_EAX_IMM32` rejects negative immediates (hardware zero-extends) and
-/// round-trips unsigned 32-bit values `[0, 2^32 - 1]` losslessly.
+/// round-trips unsigned 32-bit values `[0, 2^32 - 1]` losslessly. Lowers Z3-proved single-unsigned-compare
+/// range check `(x >= lo && x <= hi)` into Intel DOIT-safe branchless
+/// `[MOV dst, x; SUB dst, lo; CMP dst, hi - lo; SETBE dst]` (`hi >= lo`, fits signed 32-bit).
+///
+/// ## Params
+/// - [dst]: Destination GPR (`0..=15`).
+/// - [x]: Input GPR (`0..=15`).
+/// - [lo]: Signed lower bound (`fits_i32`).
+/// - [hi]: Signed upper bound (`hi >= lo`, `hi - lo` fits signed 32-bit).
+///
+/// ## Returns
+/// Encodable DOIT-safe `[X64Inst]` sequence, or `#noMatch` if bounds are invalid or out of imm32 range.
+x64_lower_range_check_u64(dst: int, x: int, lo: int, hi: int) -> #noMatch | [X64Inst] {
+  width = hi - lo;
+  if !reg_ok(dst) || !reg_ok(x) || hi < lo || !fits_i32(lo) || !fits_i32(width) { #noMatch } else {
+    s_set = mk_inst(OP_SETCC, dst, 0, 0, 0, CC_BE, 0, 0);
+    if dst == x { [inst_ri(OP_SUB_RI, dst, lo), inst_ri(OP_CMP_RI, dst, width), s_set] } else {
+      [inst_rr(OP_MOV_RR, dst, x), inst_ri(OP_SUB_RI, dst, lo), inst_ri(OP_CMP_RI, dst, width), s_set]
+    }
+  }
+}
+
 test_x64_part_c_mov_eax_imm32_unsigned_fix() -> bool {
   neg_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -1)) { #invalidInst -> true, _ -> false };
   min_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -2147483648)) { #invalidInst -> true, _ -> false };
@@ -390,6 +415,11 @@ test_x64_bmi_and_doit_superopt() -> bool {
     && all_doit_and_encodable(x64_lower_doit_max(0, 1, 2))
     && all_doit_and_encodable(x64_lower_doit_abs(0, 1))
     && all_doit_and_encodable(x64_lower_doit_abs_mask(0, 1))
-    && all_doit_and_encodable(x64_lower_doit_clamp(0, 1, 2));
+    && all_doit_and_encodable(x64_lower_doit_clamp(0, 1, 2))
+    && match x64_lower_range_check_u64(0, 1, 10, 50) {
+      #noMatch -> false,
+      xs -> xs.len == 4 && all_doit_and_encodable(xs),
+    }
+    && match x64_lower_range_check_u64(0, 1, 50, 10) { #noMatch -> true, _ -> false };
   no_bmi1 && no_bmi2 && has_andn && has_blsr && has_rorx && bad_rorx && doit_ok
 }

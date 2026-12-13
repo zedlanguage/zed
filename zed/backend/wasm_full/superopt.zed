@@ -16,6 +16,7 @@ import lower_ir.{
   ZIR_I64_EQZ,
   ZIR_I64_GT_S,
   ZIR_I64_LT_S,
+  ZIR_I64_ROTL,
   ZIR_I64_SHL,
   ZIR_I64_SHR_S,
   ZIR_I64_SUB,
@@ -157,6 +158,22 @@ wasm_emit_is_pow2(b: ZirBuilder, local_x: int) -> ZirBuilder {
   zb_op(b2, ZIR_I32_AND)
 }
 
+/// Emits Z3-proved `@cryptosafe` 1-instruction 64-bit rotate-left (`i64.rotl(local_x, k)` for
+/// `1 <= k <= 63`).
+///
+/// ## Params
+/// - [b]: Target Low-ZIR builder.
+/// - [local_x]: Local index of input `i64`.
+/// - [k]: Rotate count (`1..=63`).
+///
+/// ## Returns
+/// Extended [ZirBuilder], or `#noMatch` when `k` is outside `1..=63`.
+wasm_emit_ct_rotl_i64(b: ZirBuilder, local_x: int, k: int) -> #noMatch | ZirBuilder {
+  if k < 1 || k > 63 { #noMatch } else {
+    zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_x), ZIR_I64_CONST, k), ZIR_I64_ROTL)
+  }
+}
+
 /// Checks that [bytes] starts with the exact Wasm binary magic header `\0asm\x01\0\0\0`.
 local has_wasm_magic(bytes: [int]) -> bool = bytes.len >= 8
   && (bytes[0] else #outOfBounds -> -1) == 0
@@ -176,8 +193,10 @@ test_wasm_cryptosafe_superopt_lowering() -> bool {
   f_pow2 = zb_finish("is_pow2", [126], 127, [], wasm_emit_is_pow2(zb_new(), 0));
   b_m15 = match wasm_emit_mul_const(zb_new(), 0, 15) { #noMatch -> zb_new(), b -> b };
   f_m15 = zb_finish("mul15", [126], 126, [], b_m15);
+  b_rot = match wasm_emit_ct_rotl_i64(zb_new(), 0, 13) { #noMatch -> zb_new(), b -> b };
+  f_rot = zb_finish("rotl13", [126], 126, [], b_rot);
   m = ZirModule(
-    funcs: [f_abs, f_min, f_max, f_clamp, f_sel, f_pow2, f_m15],
+    funcs: [f_abs, f_min, f_max, f_clamp, f_sel, f_pow2, f_m15, f_rot],
     use_gc: false,
     mem_pages: 0,
     data_bytes: [],
@@ -191,6 +210,7 @@ test_wasm_cryptosafe_superopt_lowering() -> bool {
     #wasmInvalidZirOp -> false,
     bs -> has_wasm_magic(bs) && b_m15.ops.len == 5,
   };
-  no_match_ok = match wasm_emit_mul_const(zb_new(), 0, 11) { #noMatch -> true, _ -> false };
+  no_match_ok = match wasm_emit_mul_const(zb_new(), 0, 11) { #noMatch -> true, _ -> false }
+    && match wasm_emit_ct_rotl_i64(zb_new(), 0, 64) { #noMatch -> true, _ -> false };
   lower_ok && no_match_ok
 }
