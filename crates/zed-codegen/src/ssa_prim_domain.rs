@@ -229,7 +229,7 @@ mod tests {
         let sp = Span::synthetic();
         let mut pos_fact = EdgeFact::typed(ZirType::Int);
         pos_fact.domain = Some(DomainSummary {
-            interval: Some(IntInterval::bounded(Int::from(1i64), Int::from(10i64))),
+            interval: Some(IntInterval::closed(Int::from(1i64), Int::from(10i64))),
             ..Default::default()
         });
         let any_i = EdgeFact::typed(ZirType::Int);

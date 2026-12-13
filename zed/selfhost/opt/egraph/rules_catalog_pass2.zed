@@ -1,8 +1,9 @@
 //! Pass 2 weakly term-acyclic integer, bitwise, shift, and `min`/`max` rewrite rules (`ids 20..=30`).
 //!
-//! Mirrors: `push_pass2_rules` in `crates/zed-opt/src/egraph/rules_catalog.rs` in pure
-//! `SyntaxMode::DotAssign` Zed, preserving exact rule IDs, names, `@cryptosafe` safety levels,
-//! `NonFloatClass` guards, and `ProofLawFlag` requirements.
+//! Mirrors: crates/zed-opt/src/egraph/rules_catalog.rs
+//!
+//! Mirrors `push_pass2_rules` in pure `SyntaxMode::DotAssign` Zed, preserving exact rule IDs, names,
+//! `@cryptosafe` safety levels, `NonFloatClass` guards, and `ProofLawFlag` requirements.
 
 import opt.egraph.analysis.{rs_public_only, rs_secret_safe};
 
