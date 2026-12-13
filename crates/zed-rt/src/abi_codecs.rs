@@ -109,20 +109,24 @@ fn read(heap: &RtHeap, word: Word, depth: u8) -> Option<CodecValue<'_>> {
             heap.tuple_items_inner(word).ok()?,
             depth,
         )?)),
-        ObjTag::FlatI64 => Some(CodecValue::List(
-            heap.flat_i64_slice_inner(word)
-                .ok()?
-                .iter()
-                .map(|&n| CodecValue::Int(i128::from(n)))
-                .collect(),
-        )),
-        ObjTag::FlatF64 => Some(CodecValue::List(
-            heap.flat_f64_slice_inner(word)
-                .ok()?
-                .iter()
-                .map(|&f| CodecValue::Float(f))
-                .collect(),
-        )),
+        ObjTag::FlatI64 => {
+            let xs = heap.flat_i64_slice_inner(word).ok()?;
+            if !xs.is_empty() && depth >= 3 {
+                return None;
+            }
+            Some(CodecValue::List(
+                xs.iter().map(|&n| CodecValue::Int(i128::from(n))).collect(),
+            ))
+        }
+        ObjTag::FlatF64 => {
+            let xs = heap.flat_f64_slice_inner(word).ok()?;
+            if !xs.is_empty() && depth >= 3 {
+                return None;
+            }
+            Some(CodecValue::List(
+                xs.iter().map(|&f| CodecValue::Float(f)).collect(),
+            ))
+        }
         ObjTag::Array => Some(CodecValue::List(read_seq(
             heap,
             heap.array_items_inner(word).ok()?,
@@ -195,4 +199,29 @@ fn write_error(heap: &mut RtHeap, tag: u32, error: CodecFailure) -> Result<Word,
     let out = heap.alloc_atom_payload_inner(tag, marker);
     let _ = heap.dec_rc_inner(marker);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read;
+    use crate::heap::RtHeap;
+
+    #[test]
+    fn read_enforces_depth_limit_on_flat_numeric_vectors() {
+        let mut heap = RtHeap::new();
+        let flat_i = heap.alloc_flat_i64(&[1], 1).expect("flat_i64");
+        let flat_f = heap.alloc_flat_f64(&[1.5], 1).expect("flat_f64");
+        let empty_i = heap.alloc_flat_i64(&[], 0).expect("empty_i64");
+        let empty_f = heap.alloc_flat_f64(&[], 0).expect("empty_f64");
+        assert!(read(&heap, flat_i, 2).is_some());
+        assert!(read(&heap, flat_f, 2).is_some());
+        assert!(read(&heap, flat_i, 3).is_none());
+        assert!(read(&heap, flat_f, 3).is_none());
+        assert!(read(&heap, empty_i, 3).is_some());
+        assert!(read(&heap, empty_f, 3).is_some());
+        for w in [flat_i, flat_f, empty_i, empty_f] {
+            heap.dec_rc_inner(w).expect("dec_rc");
+        }
+        assert_eq!(heap.live_objects(), 0);
+    }
 }

@@ -143,12 +143,27 @@ pub(super) fn check_gamma(
     if let Some(&first_br) = brs.first() {
         let first_slots = &summaries[first_br.index()].ret_slot_specs;
         let first_vals = &ctx.m.regions.as_slice()[first_br.index()].results;
-        if bubble_guard.is_none() {
-            for &br in &brs[1..] {
-                let slots = &summaries[br.index()].ret_slot_specs;
-                let vals = &ctx.m.regions.as_slice()[br.index()].results;
-                check_slot_agreement(ctx, site, first_slots, slots, first_vals, vals, violations);
-            }
+        let skip = usize::from(bubble_guard.is_some());
+        let cmp_first_slots = first_slots.get(skip..).unwrap_or(&[]);
+        let cmp_first_vals = first_vals.get(skip..).unwrap_or(&[]);
+        for &br in &brs[1..] {
+            let slots = summaries[br.index()]
+                .ret_slot_specs
+                .get(skip..)
+                .unwrap_or(&[]);
+            let vals = ctx.m.regions.as_slice()[br.index()]
+                .results
+                .get(skip..)
+                .unwrap_or(&[]);
+            check_slot_agreement(
+                ctx,
+                site,
+                cmp_first_slots,
+                slots,
+                cmp_first_vals,
+                vals,
+                violations,
+            );
         }
         let outs = ctx.m.node_outputs(site.nid).unwrap_or(&[]);
         let fb = fwd.first().copied().unwrap_or(ValueId(0));

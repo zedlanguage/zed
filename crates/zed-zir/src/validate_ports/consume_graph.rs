@@ -145,13 +145,21 @@ fn collect_node_tag_edges(
         kind @ (NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. }) => {
             let fwd = crate::par_fork_io::par_node_fwd_inputs(kind, ins);
             let brs = m.gamma_branches(branches).unwrap_or(&[]);
-            let active = if crate::port_ops::atom_bubble_guarded_val(m, nid, brs).is_some() {
-                &brs[..1]
+            if crate::port_ops::atom_bubble_guarded_val(m, nid, brs).is_some() {
+                add_tag_edges(m, brs[0], fwd, outs, (0, 0, false, None), hubs, adj);
+                add_tag_edges(
+                    m,
+                    brs[1],
+                    fwd,
+                    outs.get(1..).unwrap_or(&[]),
+                    (0, 1, false, None),
+                    hubs,
+                    adj,
+                );
             } else {
-                brs
-            };
-            for &br in active {
-                add_tag_edges(m, br, fwd, outs, (0, 0, false, None), hubs, adj);
+                for &br in brs {
+                    add_tag_edges(m, br, fwd, outs, (0, 0, false, None), hubs, adj);
+                }
             }
         }
         kind @ (NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. }) => {

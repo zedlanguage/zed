@@ -130,8 +130,10 @@ pub const fn is_store_txn_borrower(op: u32) -> bool {
 
 /// If `nid` is an internal failure-atom-bubbling `Gamma` node whose selector checks
 /// atom tags solely on `err_val` and whose error branch `brs[1]` has zero nodes and
-/// returns `[err_val]`, returns `Some(err_val)` (proving `err_val` is a failure atom,
-/// not a live linear resource, whenever `brs[1]` executes).
+/// returns `err_val` in slot `0` (optionally followed by threaded port-state tokens),
+/// returns `Some(err_val)` (proving `err_val` is a failure atom, not a live linear
+/// resource, whenever `brs[1]` executes). Callers MUST still check slots `1..` of
+/// `brs[1]` for `mustConsume` linearity and slot agreement.
 #[must_use]
 pub fn atom_bubble_guarded_val(
     module: &ZirModule,
@@ -142,7 +144,7 @@ pub fn atom_bubble_guarded_val(
         return None;
     }
     let err_reg = module.regions.get(brs[1])?;
-    if !err_reg.nodes.is_empty() || err_reg.results.len() != 1 {
+    if !err_reg.nodes.is_empty() || err_reg.results.is_empty() {
         return None;
     }
     let err_val = err_reg.results[0];

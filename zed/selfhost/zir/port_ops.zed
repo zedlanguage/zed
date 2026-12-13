@@ -171,82 +171,51 @@ is_store_txn_borrower(op: int) -> bool = op == op_store_get()
   || op == op_store_put()
   || op == op_store_delete();
 
-/// Inspects one producer node of an atom-predicate tree.
-local step_atom_pred_node(m: ZirModule, nid: NodeId, target: ValueId, rest: [ValueId]) -> (
-  bool,
-  bool,
-  [ValueId],
-) = if nid < 0 || nid >= m.nodes.len { (false, false, []) } else {
-  match m.nodes[nid] {
-    #outOfBounds -> (false, false, []),
-    nd -> {
-      empty_v: [ValueId] = [];
-      ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
-      match nd.kind {
-        #prim(#atomIs(_)) -> if ins.len == 1 && (ins[0] else #outOfBounds -> -1) == target {
-          (true, true, rest)
-        } else { (false, false, []) },
-        #prim(#isAnyAtom) -> if ins.len == 1 && (ins[0] else #outOfBounds -> -1) == target {
-          (true, true, rest)
-        } else { (false, false, []) },
-        #prim(#or) -> if ins.len == 2 {
-          (true, false, rest.push(ins[0] else #outOfBounds -> -1).push(ins[1] else #outOfBounds -> -1))
-        } else { (false, false, []) },
-        #prim(#and) -> if ins.len == 2 {
-          (true, false, rest.push(ins[0] else #outOfBounds -> -1).push(ins[1] else #outOfBounds -> -1))
-        } else { (false, false, []) },
-        #prim(#not) -> if ins.len == 1 { (true, false, rest.push(ins[0] else #outOfBounds -> -1)) } else {
-          (false, false, [])
-        },
-        _ -> (false, false, []),
-      }
+/// Recursively proves (with bounded fuel) that `cond` being true implies `target` is an atom.
+local prove_atom_pred(m: ZirModule, cond: ValueId, target: ValueId, budget: int) -> (bool, int) = if budget
+  <= 0
+  || cond < 0
+  || cond >= m.values.len { (false, 0) } else {
+  rem0 = budget - 1;
+  match m.values[cond] {
+    #outOfBounds -> (false, rem0),
+    vdef -> match vdef.origin {
+      #regionParam(_, _) -> (false, rem0),
+      #nodeOutput(nid, _) -> if nid < 0 || nid >= m.nodes.len { (false, rem0) } else {
+        match m.nodes[nid] {
+          #outOfBounds -> (false, rem0),
+          nd -> {
+            empty_v: [ValueId] = [];
+            ins: [ValueId] = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+            match nd.kind {
+              #prim(#atomIs(_)) -> (ins.len == 1 && (ins[0] else #outOfBounds -> -1) == target, rem0),
+              #prim(#isAnyAtom) -> (ins.len == 1 && (ins[0] else #outOfBounds -> -1) == target, rem0),
+              #prim(#and) -> if ins.len != 2 { (false, rem0) } else {
+                (ok0, rem1) = prove_atom_pred(m, ins[0] else #outOfBounds -> -1, target, rem0);
+                if ok0 then (true, rem1) else prove_atom_pred(m, ins[1] else #outOfBounds -> -1, target, rem1)
+              },
+              #prim(#or) -> if ins.len != 2 { (false, rem0) } else {
+                (ok0, rem1) = prove_atom_pred(m, ins[0] else #outOfBounds -> -1, target, rem0);
+                if !ok0 then (false, rem1) else prove_atom_pred(
+                  m,
+                  ins[1] else #outOfBounds -> -1,
+                  target,
+                  rem1,
+                )
+              },
+              _ -> (false, rem0),
+            }
+          },
+        }
+      },
     },
   }
 };
 
-/// Checks iteratively (up to 64 steps) whether `cond` is a pure atom test on `target`.
+/// Checks (with budget 64) whether `cond` being true guarantees `target` is an atom.
 local is_atom_predicate_on(m: ZirModule, cond: ValueId, target: ValueId) -> bool {
-  empty_v: [ValueId] = [];
-  st = loop {
-    initial stack: [ValueId] = [cond];
-    initial steps = 0;
-    initial .saw = false;
-    initial .ok = true;
-    while stack.len > 0 && ok;
-    (rest, v) = stack.pop() else #empty -> (empty_v, -1);
-    next_steps = steps + 1;
-    steps' = next_steps;
-    if next_steps > 64 || v < 0 || v >= m.values.len {
-      ok' = false;
-      stack' = [];
-    } else {
-      match m.values[v] {
-        #outOfBounds -> {
-          ok' = false;
-          stack' = [];
-        },
-        vdef -> match vdef.origin {
-          #regionParam(_, _) -> {
-            ok' = false;
-            stack' = [];
-          },
-          #nodeOutput(nid, _) -> {
-            (step_ok, hit, next_stk) = step_atom_pred_node(m, nid, target, rest);
-            if !step_ok {
-              ok' = false;
-              stack' = [];
-            } else {
-              if hit {
-                saw' = true;
-              };
-              stack' = next_stk;
-            };
-          },
-        },
-      };
-    };
-  };
-  st.ok && st.saw
+  (ok, _rem) = prove_atom_pred(m, cond, target, 64);
+  ok
 }
 
 /// Returns `#some(err_val)` when `#gamma` node `nid` guards failure-atom bubbling on `err_val`.

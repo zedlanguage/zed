@@ -5,13 +5,15 @@
 
 import zir.arr.{OptInt, get_int};
 
+import zir.hash.util.{default_region};
+
 import zir.ir.{zir_node_outputs};
 
 import zir.ir_ids.{RegionId, ValueId};
 
 import zir.port_ops.{is_store_txn_borrower, is_store_txn_consumer, port_sync_op_code};
 
-import zir.validate_ports.consume_checks.{check_exposed_outputs};
+import zir.validate_ports.consume_checks.{check_exposed_outputs, check_slot_agreement};
 
 import zir.validate_ports.consume_types.{
   ConsumeState,
@@ -101,7 +103,16 @@ adjust_bubble_guard_sets(bg: OptInt, bcs: [ValSet], brs_r: [ValSet]) -> ([ValSet
   },
 };
 
-/// Checks exposed outputs of a bubble-guarded `#gamma` via its success branch.
+/// Drops the first element from an integer array (returning `[]` when `xs.len <= 1`).
+local tail_ints(xs: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i + 1 < xs.len;
+  out' = out.push(get_int(xs, i + 1, -1));
+  out'
+};
+
+/// Checks exposed outputs of a bubble-guarded `#gamma` via its success branch, while still enforcing slot
+/// agreement on threaded tail slots (`1..`).
 ///
 /// ## Params
 /// - [c]: Read-only module and spec lookup context.
@@ -121,6 +132,26 @@ check_bubble_guarded_outputs(
 ) -> [ConsumeViolation] = if rids.len == 0 { st.viols } else {
   first = get_int(rids, 0, -1);
   first_slots = consume_sum_of(st, first).ret_slot_specs;
+  first_vals = (c.m.regions[first] else #outOfBounds -> default_region()).results;
+  cmp_first_slots = tail_ints(first_slots);
+  cmp_first_vals = tail_ints(first_vals);
+  agreed = loop i {
+    initial vs = st.viols;
+    while i + 1 < rids.len;
+    br = get_int(rids, i + 1, -1);
+    br_slots = consume_sum_of(st, br).ret_slot_specs;
+    br_vals = (c.m.regions[br] else #outOfBounds -> default_region()).results;
+    vs' = check_slot_agreement(
+      c,
+      site,
+      cmp_first_slots,
+      tail_ints(br_slots),
+      cmp_first_vals,
+      tail_ints(br_vals),
+      vs,
+    );
+    vs'
+  };
   outs: [ValueId] = match zir_node_outputs(c.m, site.nid) { #some(xs) -> xs, #none -> [] };
-  check_exposed_outputs(c, site, first_slots, outs, get_int(fwd, 0, 0), st.viols)
+  check_exposed_outputs(c, site, first_slots, outs, get_int(fwd, 0, 0), agreed)
 };

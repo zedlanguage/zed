@@ -53,6 +53,8 @@ import codegen.simd.{simd_facade_smoke, simd_fast_div};
 
 import codegen.ssa_ctrl.{ssa_ctrl_helpers_wired};
 
+import codegen.ssa_fast_ops.{is_pos_pow2_i64};
+
 import codegen.ssa_lower.{lower_module};
 
 import codegen.ssa_lower_fuel.{fuel_subsystem_summary, widen_zir_for_fuel};
@@ -218,6 +220,7 @@ shard3_umbrella_smoke() -> int {
   ok = smoke_rt_part(at)
     && simd_facade_smoke()
     && ssa_ctrl_helpers_wired()
+    && is_pos_pow2_i64(8)
     && restitute_ops_wired()
     && f_sum[1] == 8
     && syms.total_declared >= 74;
