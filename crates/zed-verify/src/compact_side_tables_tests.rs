@@ -3,9 +3,9 @@ use zed_span::Span;
 use zed_zir::{
     CpuTierSpec, DagChunkMeta, DagInputSource, DagScheduleEmitSpec, DdgEdgeRank, EdgeFact, ElseArm,
     ForkMode, IntrinsicId, IntrinsicTag, JoinMode, ModuleBuilder, OrderTag, ParForkEmitSpec,
-    ParamSpec, RegionKind, StreamEffect, StreamPlan, StreamStage, StreamStageId, StreamStageKind,
-    TargetArch, TierVariantEntry, ValueDdgRank, VersionRank, WaveScopeDepth, WorkQuantum,
-    ZirModule, ZirType, validate_module,
+    ParamSpec, PrimOp, RegionKind, StreamEffect, StreamPlan, StreamStage, StreamStageId,
+    StreamStageKind, TargetArch, TierVariantEntry, ValueDdgRank, VersionRank, WaveScopeDepth,
+    WorkQuantum, ZirModule, ZirType, validate_module,
 };
 
 use crate::fuse_check::compact::compact_module_with_node_map;
@@ -444,20 +444,21 @@ fn compact_ddg_ranks_transitively_prunes_invalidated_entries() {
     assert_eq!(out.ddg_ranks.len(), 6);
 
     // Also cover LoadParam rank precedence and transitive queue cascade drop.
+    let f_int = EdgeFact::typed(ZirType::Int);
     let mut b2 = ModuleBuilder::new();
     let (_, r2, q2) = b2
         .begin_function(
             it.intern("lp_cascade"),
-            &[ParamSpec::new(p_int.clone())],
+            &[ParamSpec::new(f_int.clone())],
             true,
             sp,
         )
         .expect("fn2");
-    let (_, lp) = b2.emit_load_param(r2, 0, p_int.clone(), sp).expect("lp");
+    let (_, lp) = b2.emit_load_param(r2, 0, f_int.clone(), sp).expect("lp");
     let (_, a1) = b2
-        .emit_prim(r2, PrimOp::Neg, &[lp], p_int.clone(), sp)
+        .emit_prim(r2, PrimOp::Neg, &[lp], f_int.clone(), sp)
         .expect("a1");
-    let (_, a2) = b2.emit_prim(r2, PrimOp::Neg, &[a1], p_int, sp).expect("a2");
+    let (_, a2) = b2.emit_prim(r2, PrimOp::Neg, &[a1], f_int, sp).expect("a2");
     b2.set_region_results(r2, &[a2]).expect("res2");
     let mut m2 = b2.finish();
     // q2 has rank 5 (invalid > lp rank 1), so lp drops -> cascades to a1 -> cascades to a2!
