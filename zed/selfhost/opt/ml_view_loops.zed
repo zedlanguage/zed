@@ -97,6 +97,25 @@ local match_acc_slot(v: MlView, reg: Region, val: ValueId, state: ValueId, k: Op
   }
 }
 
+/// Collects direct unpacked `Theta` loop-carried accumulators in [reg].
+local direct_acc_slots(v: MlView, reg: Region, ind: [ValueId]) -> [AccSlot] {
+  n = min(reg.params.len, max(0, reg.results.len - 1));
+  loop i {
+    initial .out: [AccSlot] = [];
+    while i < n;
+    p = get_int(reg.params, i, -1);
+    nxt = get_int(reg.results, i + 1, -1);
+    is_packed = match ml_view_prim(v, nxt) {
+      #some((#arrayMake, _)) -> true,
+      #some((#tupleMake, _)) -> true,
+      _ -> false,
+    };
+    out' = if nxt == p || contains_int(ind, p) || is_packed { out } else {
+      out.push(AccSlot(acc: p, next: nxt))
+    };
+  }.out
+}
+
 /// Loop-carried accumulators in [body] (`MlView::accumulators`).
 ///
 /// ## Params
@@ -107,27 +126,30 @@ local match_acc_slot(v: MlView, reg: Region, val: ValueId, state: ValueId, k: Op
 /// Recognized `AccSlot` entries.
 ml_view_accumulators(v: MlView, body: RegionId) -> [AccSlot] = match ml_get_region(v.m, body) {
   #none -> [],
-  #some(reg) -> loop i {
-    initial .out: [AccSlot] = [];
-    while i < reg.nodes.len;
-    nid = get_int(reg.nodes, i, -1);
-    slot: #none | #some(AccSlot) = match zir_node_outputs(v.m, nid) {
-      #none -> #none,
-      #some(outs) -> if outs.len == 0 { #none } else {
-        val = get_int(outs, 0, -1);
-        match ml_view_prim(v, val) {
-          #some((#arrayGet, ins)) -> if ins.len == 2 {
-            match_acc_slot(v, reg, val, get_int(ins, 0, -1), ml_view_const_int(v, get_int(ins, 1, -1)))
-          } else { #none },
-          #some((#tupleGet(k), ins)) -> if ins.len == 1 {
-            match_acc_slot(v, reg, val, get_int(ins, 0, -1), #some(k))
-          } else { #none },
-          _ -> #none,
-        }
-      },
-    };
-    out' = match slot { #none -> out, #some(s) -> out.push(s) };
-  }.out,
+  #some(reg) -> {
+    direct = direct_acc_slots(v, reg, ml_view_inductions(v, body));
+    loop i {
+      initial .out: [AccSlot] = direct;
+      while i < reg.nodes.len;
+      nid = get_int(reg.nodes, i, -1);
+      slot: #none | #some(AccSlot) = match zir_node_outputs(v.m, nid) {
+        #none -> #none,
+        #some(outs) -> if outs.len == 0 { #none } else {
+          val = get_int(outs, 0, -1);
+          match ml_view_prim(v, val) {
+            #some((#arrayGet, ins)) -> if ins.len == 2 {
+              match_acc_slot(v, reg, val, get_int(ins, 0, -1), ml_view_const_int(v, get_int(ins, 1, -1)))
+            } else { #none },
+            #some((#tupleGet(k), ins)) -> if ins.len == 1 {
+              match_acc_slot(v, reg, val, get_int(ins, 0, -1), #some(k))
+            } else { #none },
+            _ -> #none,
+          }
+        },
+      };
+      out' = match slot { #none -> out, #some(s) -> out.push(s) };
+    }.out
+  },
 };
 
 /// `true` when [acc] is an append-only builder slot (`acc' = acc.push(e)`) (`MlView::is_push_builder`).

@@ -198,14 +198,27 @@ impl<'m> MlView<'m> {
                 .is_some_and(|(_, k)| ind.contains(&k))
     }
 
-    /// Loop-carried accumulators: direct params and packed state-array /
-    /// state-tuple elements (`state[k]` with `next = ArrayMake(.., e_k, ..)`).
+    /// Loop-carried accumulators: direct unpacked `Theta` params and packed
+    /// state-array / state-tuple elements (`state[k]` with `next = ArrayMake(.., e_k, ..)`).
     pub(crate) fn accumulators(&self, body: RegionId) -> Vec<AccSlot> {
         let Some(region) = self.m.regions.get(body) else {
             return Vec::new();
         };
         let nexts = region.results.get(1..).unwrap_or(&[]);
+        let ind = self.inductions(body);
         let mut out = Vec::new();
+        for (&p, &next) in region.params.iter().zip(nexts) {
+            if next == p || ind.contains(&p) {
+                continue;
+            }
+            if matches!(
+                self.prim(next),
+                Some((PrimOp::ArrayMake | PrimOp::TupleMake, _))
+            ) {
+                continue;
+            }
+            out.push(AccSlot { acc: p, next });
+        }
         for &nid in &region.nodes {
             let Some(&v) = self.m.node_outputs(nid).and_then(<[ValueId]>::first) else {
                 continue;
