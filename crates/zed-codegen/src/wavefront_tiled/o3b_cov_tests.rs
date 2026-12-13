@@ -3,7 +3,7 @@
 
 use zed_hash::Digest;
 use zed_intern::Interner;
-use zed_num::Int;
+
 use zed_rt::{SkewSchedule2D, plan_wavefront_hyperplane};
 use zed_span::Span;
 use zed_zir::{
@@ -145,7 +145,7 @@ fn dispatch_policy_emit_object_clif_and_validation_edges() {
             &sched,
             1000,
             1000,
-            WavefrontDispatchPolicy::for_target(TargetKind::Wasm32Simd128, false)
+            WavefrontDispatchPolicy::for_target(TargetKind::WasmSimd128, false)
         ),
         WavefrontDispatchDecision::InlineSerialRing2 {
             reason: SerialFallbackReason::TargetNoThreads
@@ -224,7 +224,7 @@ fn dispatch_policy_emit_object_clif_and_validation_edges() {
     assert_eq!(d, 3);
 
     // Invalid body kind / param count fails closed
-    let bad_body = mk_prog(LoopBodyKind::Linear1D, 3, vec![BodyInst::ConstInt(0)], 0);
+    let bad_body = mk_prog(LoopBodyKind::DirectRing, 3, vec![BodyInst::ConstInt(0)], 0);
     let bad_plan = WavefrontTiled2DPlan {
         symbol: "zed_wf_bad".to_owned(),
         schedule: sched.clone(),

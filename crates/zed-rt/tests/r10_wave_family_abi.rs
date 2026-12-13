@@ -3,9 +3,9 @@
 use std::ptr;
 
 use zed_rt::abi::{
-    WF_FAM_A_IS_U8, WF_FAM_B_IS_U8, WF_FAM_HAS_A, WF_FAM_HAS_A_DEFAULT, WF_FAM_HAS_B,
-    WF_FAM_HAS_B_DEFAULT, WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontFamily2DCallArgs,
-    WavefrontFamilyEnv, zed_rt_wavefront_tiled_2d_family_run,
+    WF_FAM_B_IS_U8, WF_FAM_HAS_A, WF_FAM_HAS_A_DEFAULT, WF_FAM_HAS_B, WF_FAM_HAS_B_DEFAULT,
+    WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontFamily2DCallArgs, WavefrontFamilyEnv,
+    zed_rt_wavefront_tiled_2d_family_run,
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, RtContext, Word};
 
@@ -82,8 +82,8 @@ fn base_args(
         row0,
         scratch_row: scratch,
         init_col,
-        a_seq: Word::UNIT,
-        b_seq: Word::UNIT,
+        a_seq: Word::unit(),
+        b_seq: Word::unit(),
         a_default: 9,
         b_default: 11,
         flags: 0,
@@ -100,14 +100,14 @@ fn base_args(
 #[test]
 fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let mut out_row = Word::UNIT;
-    let mut out_col = Word::UNIT;
+    let mut out_row = Word::unit();
+    let mut out_col = Word::unit();
 
     // 1. Null/invalid guards
     let dummy = base_args(
-        Word::UNIT,
-        Word::UNIT,
-        Word::UNIT,
+        Word::unit(),
+        Word::unit(),
+        Word::unit(),
         &raw mut out_row,
         &raw mut out_col,
     );
@@ -162,8 +162,18 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     a1.flags = WF_FAM_NEEDS_LAST_COL | WF_FAM_HAS_A | WF_FAM_HAS_B | WF_FAM_HAS_B_DEFAULT;
     let rc = unsafe { zed_rt_wavefront_tiled_2d_family_run(&raw mut ctx, &raw const a1) };
     assert_eq!(rc, 0);
-    assert_eq!(ctx.heap.flat_i64_slice_inner(out_row).unwrap()[4], 9);
-    assert_eq!(ctx.heap.flat_i64_slice_inner(out_col).unwrap()[3], 10);
+    assert_eq!(
+        ctx.heap
+            .inspect_flat_i64_slice(out_row.as_ref(&ctx.heap).unwrap())
+            .unwrap()[4],
+        9
+    );
+    assert_eq!(
+        ctx.heap
+            .inspect_flat_i64_slice(out_col.as_ref(&ctx.heap).unwrap())
+            .unwrap()[3],
+        10
+    );
     ctx.heap.release(out_row).unwrap();
     ctx.heap.release(out_col).unwrap();
 
@@ -172,7 +182,7 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     let mut no_def = base_args(
         row0,
         scratch2,
-        Word::UNIT,
+        Word::unit(),
         &raw mut out_row,
         ptr::null_mut(),
     );
@@ -186,7 +196,7 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     let mut fail_d = base_args(
         row0,
         scratch2,
-        Word::UNIT,
+        Word::unit(),
         &raw mut out_row,
         ptr::null_mut(),
     );
@@ -199,7 +209,7 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     let mut huge_c = base_args(
         row0,
         scratch2,
-        Word::UNIT,
+        Word::unit(),
         &raw mut out_row,
         ptr::null_mut(),
     );
@@ -220,15 +230,15 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() {
     // 4. Boxed ArrayAny + Bytes u8 (with and without default)
     let boxed_row0 = ctx
         .heap
-        .alloc_array_any(&[Word::int(0), Word::int(1), Word::int(2)])
+        .alloc_array(&[Word::int(0), Word::int(1), Word::int(2)])
         .unwrap();
-    let boxed_a = ctx.heap.alloc_array_any(&[Word::int(7)]).unwrap();
+    let boxed_a = ctx.heap.alloc_array(&[Word::int(7)]).unwrap();
     let bytes_b = ctx.heap.alloc_bytes(b"xy").unwrap();
     let scratch3 = ctx.heap.alloc_flat_i64(&[0; 3], 3).unwrap();
     let mut ab = base_args(
         boxed_row0,
         scratch3,
-        Word::UNIT,
+        Word::unit(),
         &raw mut out_row,
         ptr::null_mut(),
     );
