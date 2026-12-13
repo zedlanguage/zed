@@ -183,5 +183,51 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
     b.set_entry(mf);
     let rep = inline_small_leaf_calls(&mut b.finish());
     assert!(rep.calls_inlined > 0 && rep.calls_inlined <= 30);
+
+    // Cover self-recursion skip, Lambda/ParFork traversal, invalid nested Gamma branch, and invalid caller body.
+    let mut intr2 = Interner::new();
+    let mut b2 = ModuleBuilder::new();
+    let (lf_s, lr_s, lp_s) = b2.begin_function(intr2.intern("self_rec"), &[ps()], false, sp())?;
+    let (_, one_s) = b2.emit_const(lr_s, ConstVal::Int(Int::from(1)), fi(), sp())?;
+    let (_, self_o) = b2.emit_apply(lr_s, ApplyTarget::Direct(lf_s), &[lp_s[0]], &[fi()], sp())?;
+    let (_, add_s) = b2.emit_prim(lr_s, PrimOp::Add, &[self_o[0], one_s], fi(), sp())?;
+    b2.set_region_results(lr_s, &[add_s])?;
+    let (lam_r, lam_p) = b2.create_region(RegionKind::Lambda, &[ps()])?;
+    let (_, lam_o) = b2.emit_apply(lam_r, ApplyTarget::Direct(lf_s), &[lam_p[0]], &[fi()], sp())?;
+    b2.set_region_results(lam_r, &lam_o)?;
+    let (pf_r, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, pf_c) = b2.emit_const(pf_r, ConstVal::Int(Int::from(0)), fi(), sp())?;
+    b2.set_region_results(pf_r, &[pf_c])?;
+    let (mf2, mr2, mp2) = b2.begin_function(intr2.intern("caller2"), &[ps()], true, sp())?;
+    let _ = b2.emit_lambda(mr2, lam_r, &[], fi(), sp())?;
+    let (_, pf_o) =
+        b2.emit_par_fork(mr2, &[], &[pf_r], &[fi()], zed_zir::ForkMode::Inline, sp())?;
+    let (_, gc) = b2.emit_const(
+        mr2,
+        ConstVal::Bool(true),
+        EdgeFact::typed(ZirType::Bool),
+        sp(),
+    )?;
+    let (_, go) = b2.emit_gamma(mr2, gc, &[], &[pf_r, pf_r], &[fi()], sp())?;
+    let (_, sum2) = b2.emit_prim(mr2, PrimOp::Add, &[pf_o[0], go[0]], fi(), sp())?;
+    let (_, sum3) = b2.emit_prim(mr2, PrimOp::Add, &[sum2, mp2[0]], fi(), sp())?;
+    b2.set_region_results(mr2, &[sum3])?;
+    b2.set_entry(mf2);
+    let mut m2 = b2.finish();
+    assert!(collect_func_regions(&m2, mr2).len() >= 3);
+    assert_eq!(inline_small_leaf_calls(&mut m2).calls_inlined, 0);
+    // Invalid nested Gamma branch inside leaf -> leaf_inline_cost hits `module.regions.get(rid)?` None.
+    let mut m3 = build_leaf(true, false)?.0;
+    let lbody = m3.funcs.get(FuncId(0)).unwrap().body;
+    for &nid in &m3.regions.get(lbody).unwrap().nodes.clone() {
+        if let Some(n) = m3.nodes.get_mut(nid) {
+            if let NodeKind::ElseHandle { ref mut body, .. } = n.kind {
+                *body = RegionId(999);
+            }
+        }
+    }
+    assert!(leaf_inline_cost(&m3, FuncId(0)).is_none());
+    m3.funcs.get_mut(FuncId(1)).unwrap().body = RegionId(999);
+    assert_eq!(inline_small_leaf_calls(&mut m3).calls_inlined, 0);
     Ok(())
 }
