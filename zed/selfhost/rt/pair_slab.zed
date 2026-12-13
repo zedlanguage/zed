@@ -1,0 +1,192 @@
+//! Compact 24-byte `NichedPairNode` slab allocator and 56-byte `Tuple2Slab` constants/model (`Wave O3-A` /
+//! `P0-5`).
+//!
+//! Mirrors: crates/zed-rt/src/pair_slab.rs, pair_slab_ops.rs, pair_slab_codec.rs
+
+/// Exact byte size of a `#[repr(C)] NichedPairNode { refcount, left, right }`.
+NICHED_PAIR_NODE_BYTES: int = 24;
+
+/// Required byte alignment of a `NichedPairNode` (low 3 bits guaranteed zero).
+NICHED_PAIR_NODE_ALIGN: int = 8;
+
+/// Exact byte size of a slab-backed 2-tuple slot (`24 B RcHeader + 2 * 16 B Word`).
+TUPLE2_SLAB_SLOT_BYTES: int = 56;
+
+/// `RcHeader::flags` bit marking a `Tuple2Slab`-allocated 2-tuple (`0x8000`).
+TUPLE2_SLAB_FLAG: int = 32768;
+
+/// Nodes allocated per 24-byte `NichedPairNode` slab chunk (`4096 * 24 = 98304 B`).
+NICHED_CHUNK_NODES: int = 4096;
+
+/// Slots allocated per 56-byte `Tuple2Slab` chunk (`2048 * 56 = 114688 B`).
+TUPLE2_CHUNK_SLOTS: int = 2048;
+
+/// Returns `true` iff [raw] is a `#leaf` (`0`) or low-bit tagged sentinel (not a heap node).
+///
+/// ## Params
+/// - [raw]: 64-bit niched pair-tree representation.
+///
+/// ## Returns
+/// `true` when RC inc/dec must skip [raw].
+niched_raw_is_sentinel(raw: int) -> bool = raw == 0 || raw mod 8 != 0;
+
+/// Encodes a bare atom ID [atom_id] into its 64-bit niched representation relative to [sentinel].
+///
+/// ## Params
+/// - [atom_id]: Bare atom symbol ID.
+/// - [sentinel]: Sentinel atom symbol ID mapped to `0`.
+///
+/// ## Returns
+/// `0` if `atom_id == sentinel`, otherwise `(atom_id * 8) + 1`.
+encode_niched_atom(atom_id: int, sentinel: int) -> int = if atom_id == sentinel { 0 } else {
+  atom_id * 8 + 1
+};
+
+/// Decodes a sentinel or low-bit-tagged bare atom [raw] back into its atom symbol ID.
+///
+/// ## Params
+/// - [raw]: 64-bit niched sentinel value.
+/// - [sentinel]: Sentinel atom symbol ID for `0`.
+///
+/// ## Returns
+/// Decoded bare atom symbol ID.
+decode_niched_sentinel(raw: int, sentinel: int) -> int = if raw == 0 { sentinel } else if raw mod 8 == 1 {
+  raw div 8
+} else { sentinel };
+
+/// One 24-byte `NichedPairNode` slot in the pure-Zed selfhost slab model.
+struct NichedNodeSlot { rc: int, left: int, right: int }
+
+/// Pure-Zed model of `PairSlab` tracking live 24-byte nodes and O(1) freelist reuse.
+struct PairSlabModel {
+  slots: [NichedNodeSlot],
+  free_list: [int],
+  live_nodes: int,
+  total_allocs: int,
+  total_reuses: int,
+}
+
+/// Creates an empty [PairSlabModel] with zero live nodes.
+///
+/// ## Returns
+/// Fresh [PairSlabModel].
+pair_slab_new() -> PairSlabModel = PairSlabModel(
+  slots: [],
+  free_list: [],
+  live_nodes: 0,
+  total_allocs: 0,
+  total_reuses: 0,
+);
+
+/// Converts a 0-based slot index [idx] into a non-zero 8-byte-aligned niched handle.
+local slot_to_handle(idx: int) -> int = (idx + 1) * 8;
+
+/// Converts a non-zero 8-byte-aligned niched handle [raw] back to its 0-based slot index.
+local handle_to_slot(raw: int) -> int = raw div 8 - 1;
+
+/// Allocates a 24-byte `NichedPairNode` with children [left] and [right] (`rc = 1`).
+///
+/// ## Params
+/// - [slab]: Owned [PairSlabModel].
+/// - [left]: Niched left child handle (`0` = `#leaf`).
+/// - [right]: Niched right child handle (`0` = `#leaf`).
+///
+/// ## Returns
+/// Pair `(updated_slab, raw_handle)`.
+pair_slab_alloc(slab: PairSlabModel, left: int, right: int) -> (PairSlabModel, int) {
+  node = NichedNodeSlot(rc: 1, left:, right:);
+  if slab.free_list.len > 0 {
+    top = slab.free_list.len - 1;
+    idx = slab.free_list[top] else #outOfBounds -> 0;
+    fl = slab.free_list.slice(0, top);
+    slots = slab.slots.set(idx, node) else #outOfBounds -> slab.slots;
+    next = slab with {
+      slots = slots,
+      free_list = fl,
+      live_nodes = slab.live_nodes + 1,
+      total_allocs = slab.total_allocs + 1,
+    };
+    (next, slot_to_handle(idx))
+  } else {
+    idx = slab.slots.len;
+    next = slab with {
+      slots = slab.slots.push(node),
+      live_nodes = slab.live_nodes + 1,
+      total_allocs = slab.total_allocs + 1,
+    };
+    (next, slot_to_handle(idx))
+  }
+}
+
+/// Increments the reference count of [raw], skipping `0` and low-bit sentinels.
+///
+/// ## Params
+/// - [slab]: Owned [PairSlabModel].
+/// - [raw]: Niched pair handle or sentinel.
+///
+/// ## Returns
+/// Updated [PairSlabModel].
+pair_slab_inc_rc(slab: PairSlabModel, raw: int) -> PairSlabModel = if niched_raw_is_sentinel(raw) {
+  slab
+} else {
+  idx = handle_to_slot(raw);
+  cur = slab.slots[idx] else #outOfBounds -> NichedNodeSlot(rc: 0, left: 0, right: 0);
+  if cur.rc <= 0 { slab } else {
+    slots = slab.slots.set(idx, cur with { rc = cur.rc + 1 }) else #outOfBounds -> slab.slots;
+    slab with { slots = slots }
+  }
+};
+
+/// Iteratively decrements and drops [raw] and its dead subtree, pushing freed slots to `free_list`.
+///
+/// ## Params
+/// - [slab]: Owned [PairSlabModel].
+/// - [raw]: Niched pair handle or sentinel.
+///
+/// ## Returns
+/// Updated [PairSlabModel] with deterministic Perceus reclamation.
+pair_slab_dec_rc(slab: PairSlabModel, raw: int) -> PairSlabModel = if niched_raw_is_sentinel(raw) {
+  slab
+} else {
+  loop {
+    initial .cur_slab = slab;
+    initial .work = [raw];
+    while work.len > 0;
+    top = work.len - 1;
+    item = work[top] else #outOfBounds -> 0;
+    rest = work.slice(0, top);
+    (cur_slab', work') = if niched_raw_is_sentinel(item) { (cur_slab, rest) } else {
+      idx = handle_to_slot(item);
+      slot = cur_slab.slots[idx] else #outOfBounds -> NichedNodeSlot(rc: 0, left: 0, right: 0);
+      if slot.rc <= 0 { (cur_slab, rest) } else if slot.rc > 1 {
+        slots = cur_slab.slots.set(idx, slot with { rc = slot.rc - 1 }) else #outOfBounds -> cur_slab.slots;
+        (cur_slab with { slots = slots }, rest)
+      } else {
+        dead = NichedNodeSlot(rc: 0, left: 0, right: 0);
+        slots = cur_slab.slots.set(idx, dead) else #outOfBounds -> cur_slab.slots;
+        next_slab = cur_slab with {
+          slots = slots,
+          free_list = cur_slab.free_list.push(idx),
+          live_nodes = cur_slab.live_nodes - 1,
+        };
+        w1 = if niched_raw_is_sentinel(slot.right) { rest } else { rest.push(slot.right) };
+        w2 = if niched_raw_is_sentinel(slot.left) { w1 } else { w1.push(slot.left) };
+        (next_slab, w2)
+      }
+    };
+  }.cur_slab
+};
+
+/// Reads child `0` (left) or `1` (right) from [raw] (`0` on sentinel).
+///
+/// ## Params
+/// - [slab]: Active [PairSlabModel].
+/// - [raw]: Niched pair handle.
+/// - [idx]: Field index (`0` = left, `1` = right).
+///
+/// ## Returns
+/// Child niched handle.
+pair_slab_get(slab: PairSlabModel, raw: int, idx: int) -> int = if niched_raw_is_sentinel(raw) { 0 } else {
+  slot = slab.slots[handle_to_slot(raw)] else #outOfBounds -> NichedNodeSlot(rc: 0, left: 0, right: 0);
+  if idx == 0 then slot.left else slot.right
+};

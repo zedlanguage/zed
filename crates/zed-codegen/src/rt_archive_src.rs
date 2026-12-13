@@ -9,6 +9,7 @@ use std::path::Path;
 /// `libzed_aot_rt.a` and hashed into its content-addressed cache key.
 pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_shims",
+    "rt_pair",
     "rt_atoms",
     "rt_atoms_hole",
     "rt_cli",
@@ -111,6 +112,12 @@ macro_rules! export_shim {
 }
 
 export_shim!(zed_jit_tuple_new_owned => rt_shims::zed_jit_tuple_new_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_tuple_pair_new_owned => rt_pair::zed_jit_tuple_pair_new_owned : (c: *mut RtContext, a: *const AtomTable, t0: u64, p0: u64, t1: u64, p1: u64) -> Word);
+export_shim!(zed_jit_niched_pair_alloc => rt_pair::zed_jit_niched_pair_alloc : (c: *mut RtContext, l: u64, r: u64) -> u64);
+export_shim!(zed_jit_niched_pair_reuse => rt_pair::zed_jit_niched_pair_reuse : (c: *mut RtContext, o: u64, l: u64, r: u64) -> u64);
+export_shim!(zed_jit_niched_pair_drop => rt_pair::zed_jit_niched_pair_drop : (c: *mut RtContext, r: u64) -> ());
+export_shim!(zed_jit_niched_pair_to_word => rt_pair::zed_jit_niched_pair_to_word : (c: *mut RtContext, a: *const AtomTable, r: u64, s: u32) -> Word);
+export_shim!(zed_jit_word_to_niched_pair => rt_pair::zed_jit_word_to_niched_pair : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, s: u32) -> u64);
 export_shim!(zed_jit_tuple_reuse_owned => rt_shims::zed_jit_tuple_reuse_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_tuple_get_owned => rt_shims::zed_jit_tuple_get_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, i: usize) -> Word);
 export_shim!(zed_jit_array_new_owned => rt_shims::zed_jit_array_new_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);

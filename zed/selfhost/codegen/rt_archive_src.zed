@@ -12,6 +12,7 @@ import codegen.rt_archive_abi.{archive_abi_prefix};
 archive_rt_modules() -> [Utf8String] {
   [
     "rt_shims",
+    "rt_pair",
     "rt_atoms",
     "rt_atoms_hole",
     "rt_cli",

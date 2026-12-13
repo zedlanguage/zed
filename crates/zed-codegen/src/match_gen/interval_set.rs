@@ -96,7 +96,12 @@ pub(crate) fn emit_test_interval_set_ssa<M: Module>(
                 .icmp_imm_s(IntCC::Equal, tag_v, tag::INT as i64);
             (pay_v, Some(is_int))
         }
-        SsaVal::Unit | SsaVal::Bool(_) | SsaVal::F32(_) | SsaVal::F64(_) | SsaVal::Atom(_) => {
+        SsaVal::Unit
+        | SsaVal::Bool(_)
+        | SsaVal::F32(_)
+        | SsaVal::F64(_)
+        | SsaVal::Atom(_)
+        | SsaVal::NichedPtr(_, _) => {
             let b = fl.builder.ins().iconst(types::I8, i64::from(spec.negated));
             return Ok(convert_repr(&mut fl.builder, SsaVal::Bool(b), out_repr));
         }

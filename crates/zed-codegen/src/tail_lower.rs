@@ -459,7 +459,10 @@ pub(crate) fn define_top_function<M: Module>(
         &tail_plan,
         mctx.ext.tail_borrow.leaf_funcs(),
     );
-    if (needs_stack_guard || fuel_worker.is_some()) && !is_single_boxed_word_return(&result_reprs) {
+    if (needs_stack_guard || fuel_worker.is_some())
+        && (result_reprs.len() != 1
+            || !matches!(result_reprs[0], ValRepr::BoxedWord | ValRepr::NichedPtr(_)))
+    {
         return Err(CodegenError::Backend(
             "stack-guarded or fueled function must return a single boxed word".to_owned(),
         ));

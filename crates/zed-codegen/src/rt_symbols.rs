@@ -23,6 +23,7 @@ use crate::math_fast::{
     MathFastRtSymbols, declare_math_fast_rt_symbols, register_math_fast_rt_symbols,
 };
 use crate::pmu_ops::{PmuRtSymbols, declare_pmu_rt_symbols, register_pmu_rt_symbols};
+use crate::rt_pair_shims::{PairRtSymbols, declare_pair_rt_symbols, register_pair_rt_symbols};
 use crate::ssa_dbsp::{DbspRtSymbols, declare_dbsp_rt_symbols, register_dbsp_rt_symbols};
 use crate::ssa_gen::{GenRtSymbols, declare_gen_rt_symbols, register_gen_rt_symbols};
 use crate::ssa_memo::{MemoRtSymbols, declare_memo_rt_symbols, register_memo_rt_symbols};
@@ -207,6 +208,8 @@ pub struct RtSymbols {
     pub(crate) r7: R7RtSymbols,
     /// `R6-02a` native Cranelift linear-algebra marshaler symbols.
     pub linalg: LinalgRtSymbols,
+    /// Compact pair-node & 2-tuple slab shims.
+    pub pair: PairRtSymbols,
 }
 
 const I64: Type = types::I64;
@@ -343,6 +346,7 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_r7_rt_symbols(builder);
     register_linalg_rt_symbols(builder);
     register_math_fast_rt_symbols(builder);
+    register_pair_rt_symbols(builder);
 }
 macro_rules! reg_syms {
     ($builder:expr, $mod_path:ident => [$($sym:ident),* $(,)?]) => {
@@ -487,5 +491,6 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         r7: declare_r7_rt_symbols(module)?,
         linalg: declare_linalg_rt_symbols(module)?,
         math_fast: declare_math_fast_rt_symbols(module)?,
+        pair: declare_pair_rt_symbols(module)?,
     })
 }

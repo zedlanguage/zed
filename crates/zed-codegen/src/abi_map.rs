@@ -51,6 +51,8 @@ pub enum ValRepr {
     UnboxedF64,
     /// Single `I64` bare atom ID register.
     UnboxedAtom,
+    /// Single `I64` pointer-niched pair-tree register (`0` = sentinel atom, aligned ptr = 24B `NichedPairNode`, low-bit `1` = tagged atom).
+    NichedPtr(u32),
     /// Two `I64` SSA registers `(tag, payload)` matching 16-byte `#[repr(C)] Word`.
     BoxedWord,
 }
@@ -61,7 +63,9 @@ impl ValRepr {
         match self {
             Self::UnboxedUnit => {}
             Self::UnboxedBool => out.push(AbiParam::new(types::I8)),
-            Self::UnboxedI64 | Self::UnboxedAtom => out.push(AbiParam::new(types::I64)),
+            Self::UnboxedI64 | Self::UnboxedAtom | Self::NichedPtr(_) => {
+                out.push(AbiParam::new(types::I64))
+            }
             Self::UnboxedF32 => out.push(AbiParam::new(types::F32)),
             Self::UnboxedF64 => out.push(AbiParam::new(types::F64)),
             Self::BoxedWord => {
@@ -76,7 +80,7 @@ impl ValRepr {
         match self {
             Self::UnboxedUnit => {}
             Self::UnboxedBool => out.push(types::I8),
-            Self::UnboxedI64 | Self::UnboxedAtom => out.push(types::I64),
+            Self::UnboxedI64 | Self::UnboxedAtom | Self::NichedPtr(_) => out.push(types::I64),
             Self::UnboxedF32 => out.push(types::F32),
             Self::UnboxedF64 => out.push(types::F64),
             Self::BoxedWord => {
@@ -102,6 +106,8 @@ pub enum SsaVal {
     F64(Value),
     /// Bare `I64` atom ID register.
     Atom(Value),
+    /// Pointer-niched pair-tree `I64` register with sentinel atom ID.
+    NichedPtr(Value, u32),
     /// 16-byte `Word` carried in two native `I64` SSA registers `(tag, payload)`.
     Word(Value, Value),
 }
@@ -117,6 +123,7 @@ impl SsaVal {
             Self::F32(_) => ValRepr::UnboxedF32,
             Self::F64(_) => ValRepr::UnboxedF64,
             Self::Atom(_) => ValRepr::UnboxedAtom,
+            Self::NichedPtr(_, s) => ValRepr::NichedPtr(s),
             Self::Word(_, _) => ValRepr::BoxedWord,
         }
     }
@@ -125,7 +132,12 @@ impl SsaVal {
     pub fn push_values(self, out: &mut Vec<Value>) {
         match self {
             Self::Unit => {}
-            Self::Bool(v) | Self::I64(v) | Self::F32(v) | Self::F64(v) | Self::Atom(v) => {
+            Self::Bool(v)
+            | Self::I64(v)
+            | Self::F32(v)
+            | Self::F64(v)
+            | Self::Atom(v)
+            | Self::NichedPtr(v, _) => {
                 out.push(v);
             }
             Self::Word(t, p) => {
@@ -156,6 +168,7 @@ impl SsaVal {
             ValRepr::UnboxedF32 => Ok(Self::F32(take(pos)?)),
             ValRepr::UnboxedF64 => Ok(Self::F64(take(pos)?)),
             ValRepr::UnboxedAtom => Ok(Self::Atom(take(pos)?)),
+            ValRepr::NichedPtr(s) => Ok(Self::NichedPtr(take(pos)?, s)),
             ValRepr::BoxedWord => Ok(Self::Word(take(pos)?, take(pos)?)),
         }
     }
@@ -192,6 +205,7 @@ pub fn box_to_word(builder: &mut FunctionBuilder<'_>, val: SsaVal) -> (Value, Va
             (builder.ins().iconst(types::I64, tag::F64 as i64), bits)
         }
         SsaVal::Atom(a) => (builder.ins().iconst(types::I64, tag::ATOM as i64), a),
+        SsaVal::NichedPtr(raw, _) => (builder.ins().iconst(types::I64, tag::HEAP_PTR as i64), raw),
     }
 }
 
@@ -242,6 +256,7 @@ pub fn unbox_from_word(
             SsaVal::F64(f)
         }
         ValRepr::UnboxedAtom => SsaVal::Atom(payload),
+        ValRepr::NichedPtr(s) => SsaVal::NichedPtr(payload, s),
         ValRepr::BoxedWord => SsaVal::Word(tag_val, payload),
     }
 }
@@ -251,6 +266,14 @@ pub fn unbox_from_word(
 pub fn convert_repr(builder: &mut FunctionBuilder<'_>, val: SsaVal, target: ValRepr) -> SsaVal {
     if val.repr() == target {
         return val;
+    }
+    if let (SsaVal::Atom(a), ValRepr::NichedPtr(s)) = (val, target) {
+        let is_sent = builder.ins().icmp_imm_s(IntCC::Equal, a, i64::from(s));
+        let shifted = builder.ins().ishl_imm_u(a, 3);
+        let tagged = builder.ins().bor_imm_u(shifted, 1);
+        let zero = builder.ins().iconst(types::I64, 0);
+        let raw = builder.ins().select(is_sent, zero, tagged);
+        return SsaVal::NichedPtr(raw, s);
     }
     match (val, target) {
         (SsaVal::F32(f), ValRepr::UnboxedF64) => SsaVal::F64(builder.ins().fpromote(types::F64, f)),

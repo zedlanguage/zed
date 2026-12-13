@@ -112,6 +112,13 @@ impl RtHeap {
         self.alloc_tuple_moving_inner(items)
     }
 
+    /// Allocates a slab-backed 2-element `Tuple` taking ownership of `w0` and `w1` directly.
+    ///
+    /// # Safety
+    /// Both `w0` and `w1` must be scalars or owned live heap pointers belonging to `self`.
+    pub unsafe fn alloc_tuple_pair_owned(&mut self, w0: Word, w1: Word) -> Result<Word, RtError> {
+        self.alloc_tuple_pair_owned_inner(w0, w1)
+    }
     /// Allocates an immutable flat array retaining every element in `items`.
     ///
     /// # Safety

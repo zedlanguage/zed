@@ -1,0 +1,421 @@
+//! Compact 24-byte pointer-niche pair nodes (`#atom | (Self, Self)`) and fixed-size
+//! 56-byte 2-tuple slab freelist pools for [`RtHeap`] (`Wave O3-A` / `P0-5`).
+//!
+//! # Layout & Invariants
+//! - [`NichedPairNode`] is exact `#[repr(C)]` 24 bytes (`refcount: AtomicU64`, `left: u64`,
+//!   `right: u64`), 8-byte aligned. Child value `0` (or any low-bit tagged sentinel
+//!   `(raw & 7) != 0`) denotes a bare atom sentinel (e.g. `#leaf`) and skips all RC traffic.
+//! - 2-element [`ObjTag::Tuple`] objects allocated via [`RtHeap::alloc_tuple_pair_owned`]
+//!   carry [`TUPLE2_SLAB_FLAG`] in `RcHeader::flags` and recycle in `O(1)` onto the slab
+//!   freelist (including lock-free atomic worker returns via `atomic_tuple2_free`).
+//! - Dropping [`PairSlab`] deterministically frees every chunk (`live_objects() == 0` on
+//!   full teardown, zero OS memory leaks).
+
+use std::alloc::{Layout, alloc, dealloc};
+use std::ptr::{NonNull, null_mut};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+
+use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
+use crate::heap_raw::{HEADER_ALIGN, HEADER_SIZE};
+use crate::iter_drop_raw::dealloc_dead_node;
+use crate::word::Word;
+
+/// Exact byte size of a [`NichedPairNode`] (`8 B` RC header + `2 * 8 B` niched children).
+pub const NICHED_PAIR_NODE_BYTES: usize = std::mem::size_of::<NichedPairNode>();
+
+/// Exact byte size of a slab-backed 2-element [`ObjTag::Tuple`] (`24 B` header + `32 B` payload).
+pub const TUPLE2_SLOT_BYTES: usize = HEADER_SIZE + 2 * std::mem::size_of::<Word>();
+
+/// Flag stored in [`RcHeader::flags`] marking a 2-element [`ObjTag::Tuple`] owned by [`PairSlab`].
+pub const TUPLE2_SLAB_FLAG: u16 = 0x8000;
+
+const NICHED_CHUNK_CAP: usize = 4096;
+const TUPLE2_CHUNK_CAP: usize = 2048;
+
+/// Compact 24-byte Perceus-managed node for `NichedPtr` binary pairs (`#atom | (Self, Self)`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct NichedPairNode {
+    /// Reference count (`>= 1` while live; repurposed as intrusive `next` pointer when free/dead).
+    pub refcount: AtomicU64,
+    /// Left child niched pointer (`0` / low-bit sentinel = bare atom, aligned non-null = node).
+    pub left: u64,
+    /// Right child niched pointer (`0` / low-bit sentinel = bare atom, aligned non-null = node).
+    pub right: u64,
+}
+
+const _: () = {
+    assert!(NICHED_PAIR_NODE_BYTES == 24);
+    assert!(std::mem::align_of::<NichedPairNode>() == 8);
+    assert!(std::mem::offset_of!(NichedPairNode, refcount) == 0);
+    assert!(std::mem::offset_of!(NichedPairNode, left) == 8);
+    assert!(std::mem::offset_of!(NichedPairNode, right) == 16);
+    assert!(TUPLE2_SLOT_BYTES == 56);
+};
+
+/// Returns `true` iff `raw` is a `NichedPtr` sentinel (`0` or non-8-byte-aligned) that skips RC.
+#[inline]
+#[must_use]
+pub const fn niched_raw_is_sentinel(raw: u64) -> bool {
+    raw == 0 || (raw & 0b111) != 0
+}
+
+#[inline]
+pub(crate) fn niched_ptr_of(raw: u64) -> Option<NonNull<NichedPairNode>> {
+    if niched_raw_is_sentinel(raw) {
+        return None;
+    }
+    let addr = usize::try_from(raw).ok()?;
+    NonNull::new(std::ptr::with_exposed_provenance_mut::<NichedPairNode>(
+        addr,
+    ))
+}
+
+#[inline]
+pub(crate) fn niched_raw_from_ptr(ptr: NonNull<NichedPairNode>) -> u64 {
+    ptr.as_ptr().expose_provenance() as u64
+}
+
+/// Slab-backed `O(1)` freelist pool for 24-byte [`NichedPairNode`]s and 56-byte 2-tuples.
+#[derive(Debug)]
+pub(crate) struct PairSlab {
+    niched_chunks: Vec<NonNull<u8>>,
+    niched_free_head: Option<NonNull<NichedPairNode>>,
+    tuple2_chunks: Vec<NonNull<u8>>,
+    tuple2_free_head: Option<NonNull<RcHeader>>,
+    atomic_tuple2_free: AtomicPtr<RcHeader>,
+}
+
+impl PairSlab {
+    pub(crate) fn new() -> Self {
+        Self {
+            niched_chunks: Vec::new(),
+            niched_free_head: None,
+            tuple2_chunks: Vec::new(),
+            tuple2_free_head: None,
+            atomic_tuple2_free: AtomicPtr::new(null_mut()),
+        }
+    }
+
+    fn niched_chunk_layout() -> Result<Layout, RtError> {
+        let bytes = NICHED_CHUNK_CAP * NICHED_PAIR_NODE_BYTES;
+        Layout::from_size_align(bytes, HEADER_ALIGN).map_err(|_| RtError::OutOfMemory { bytes })
+    }
+
+    fn tuple2_chunk_layout() -> Result<Layout, RtError> {
+        let bytes = TUPLE2_CHUNK_CAP * TUPLE2_SLOT_BYTES;
+        Layout::from_size_align(bytes, HEADER_ALIGN).map_err(|_| RtError::OutOfMemory { bytes })
+    }
+
+    fn grow_niched_chunk(&mut self) -> Result<(), RtError> {
+        let layout = Self::niched_chunk_layout()?;
+        #[expect(
+            unsafe_code,
+            reason = "allocating fixed-size 24-byte NichedPairNode slab chunk"
+        )]
+        // SAFETY: `layout` has non-zero size `4096 * 24` and power-of-two alignment `8`.
+        let raw = unsafe { alloc(layout) };
+        let Some(base) = NonNull::new(raw) else {
+            return Err(RtError::OutOfMemory {
+                bytes: layout.size(),
+            });
+        };
+        self.niched_chunks.push(base);
+        let mut head = self.niched_free_head;
+        for idx in (0..NICHED_CHUNK_CAP).rev() {
+            #[expect(
+                unsafe_code,
+                reason = "linking freshly allocated NichedPairNode slab slots"
+            )]
+            // SAFETY: `idx < NICHED_CHUNK_CAP`, offset `idx * 24` is 8-byte aligned inside chunk.
+            let slot = unsafe {
+                NonNull::new_unchecked(
+                    base.as_ptr()
+                        .add(idx * NICHED_PAIR_NODE_BYTES)
+                        .cast::<NichedPairNode>(),
+                )
+            };
+            push_niched_free(&mut head, slot);
+        }
+        self.niched_free_head = head;
+        Ok(())
+    }
+
+    pub(crate) fn pop_niched(&mut self) -> Result<NonNull<NichedPairNode>, RtError> {
+        if self.niched_free_head.is_none() {
+            self.grow_niched_chunk()?;
+        }
+        pop_niched_free(&mut self.niched_free_head).ok_or(RtError::OutOfMemory {
+            bytes: NICHED_PAIR_NODE_BYTES,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn push_niched(&mut self, slot: NonNull<NichedPairNode>) {
+        push_niched_free(&mut self.niched_free_head, slot);
+    }
+
+    fn grow_tuple2_chunk(&mut self) -> Result<(), RtError> {
+        let layout = Self::tuple2_chunk_layout()?;
+        #[expect(
+            unsafe_code,
+            reason = "allocating fixed-size 56-byte Tuple2 slab chunk"
+        )]
+        // SAFETY: `layout` has non-zero size `2048 * 56` and power-of-two alignment `8`.
+        let raw = unsafe { alloc(layout) };
+        let Some(base) = NonNull::new(raw) else {
+            return Err(RtError::OutOfMemory {
+                bytes: layout.size(),
+            });
+        };
+        self.tuple2_chunks.push(base);
+        let mut head = self.tuple2_free_head;
+        for idx in (0..TUPLE2_CHUNK_CAP).rev() {
+            #[expect(
+                unsafe_code,
+                reason = "linking freshly allocated 56-byte Tuple2 slab slots"
+            )]
+            // SAFETY: `idx < TUPLE2_CHUNK_CAP`, offset `idx * 56` is 8-byte aligned inside chunk.
+            let slot = unsafe {
+                NonNull::new_unchecked(
+                    base.as_ptr()
+                        .add(idx * TUPLE2_SLOT_BYTES)
+                        .cast::<RcHeader>(),
+                )
+            };
+            push_hdr_free(&mut head, slot);
+        }
+        self.tuple2_free_head = head;
+        Ok(())
+    }
+
+    fn drain_atomic_tuple2(&mut self) {
+        let mut cur = self.atomic_tuple2_free.swap(null_mut(), Ordering::Acquire);
+        while let Some(slot) = NonNull::new(cur) {
+            #[expect(
+                unsafe_code,
+                reason = "reading intrusive next ptr from atomically freed Tuple2 slot"
+            )]
+            // SAFETY: `slot` was pushed by `recycle_tuple2_atomic` with `Release` ordering.
+            let next = unsafe { slot.as_ptr().cast::<*mut RcHeader>().read() };
+            push_hdr_free(&mut self.tuple2_free_head, slot);
+            cur = next;
+        }
+    }
+
+    fn pop_tuple2(&mut self) -> Result<NonNull<RcHeader>, RtError> {
+        if self.tuple2_free_head.is_none() {
+            self.drain_atomic_tuple2();
+        }
+        if self.tuple2_free_head.is_none() {
+            self.grow_tuple2_chunk()?;
+        }
+        pop_hdr_free(&mut self.tuple2_free_head).ok_or(RtError::OutOfMemory {
+            bytes: TUPLE2_SLOT_BYTES,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn recycle_tuple2_mut(&mut self, slot: NonNull<RcHeader>) {
+        push_hdr_free(&mut self.tuple2_free_head, slot);
+    }
+
+    #[inline]
+    pub(crate) fn recycle_tuple2_atomic(&self, slot: NonNull<RcHeader>) {
+        let mut head = self.atomic_tuple2_free.load(Ordering::Relaxed);
+        loop {
+            #[expect(
+                unsafe_code,
+                reason = "storing intrusive next ptr in dead Tuple2 slab slot"
+            )]
+            // SAFETY: `slot` has exclusive ownership after atomic RC 1 -> 0 + Acquire fence.
+            unsafe {
+                slot.as_ptr().cast::<*mut RcHeader>().write(head);
+            }
+            match self.atomic_tuple2_free.compare_exchange_weak(
+                head,
+                slot.as_ptr(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => head = actual,
+            }
+        }
+    }
+}
+
+impl Drop for PairSlab {
+    fn drop(&mut self) {
+        if let Ok(layout) = Self::niched_chunk_layout() {
+            for chunk in self.niched_chunks.drain(..) {
+                #[expect(
+                    unsafe_code,
+                    reason = "freeing owned NichedPairNode slab chunk on RtHeap drop"
+                )]
+                // SAFETY: `chunk` was allocated with `Self::niched_chunk_layout()`.
+                unsafe {
+                    dealloc(chunk.as_ptr(), layout);
+                }
+            }
+        }
+        if let Ok(layout) = Self::tuple2_chunk_layout() {
+            for chunk in self.tuple2_chunks.drain(..) {
+                #[expect(unsafe_code, reason = "freeing owned Tuple2 slab chunk on RtHeap drop")]
+                // SAFETY: `chunk` was allocated with `Self::tuple2_chunk_layout()`.
+                unsafe {
+                    dealloc(chunk.as_ptr(), layout);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn push_niched_free(
+    head: &mut Option<NonNull<NichedPairNode>>,
+    slot: NonNull<NichedPairNode>,
+) {
+    #[expect(
+        unsafe_code,
+        reason = "writing intrusive freelist next pointer in dead NichedPairNode"
+    )]
+    // SAFETY: `slot` is 8-byte aligned and exclusively owned while free/dead.
+    unsafe {
+        slot.as_ptr()
+            .cast::<Option<NonNull<NichedPairNode>>>()
+            .write(*head);
+    }
+    *head = Some(slot);
+}
+
+#[inline]
+pub(crate) fn pop_niched_free(
+    head: &mut Option<NonNull<NichedPairNode>>,
+) -> Option<NonNull<NichedPairNode>> {
+    let slot = (*head)?;
+    #[expect(
+        unsafe_code,
+        reason = "reading intrusive freelist next pointer from NichedPairNode"
+    )]
+    // SAFETY: `slot` was initialized by `push_niched_free` and is exclusively owned.
+    let next = unsafe {
+        slot.as_ptr()
+            .cast::<Option<NonNull<NichedPairNode>>>()
+            .read()
+    };
+    *head = next;
+    Some(slot)
+}
+
+#[inline]
+fn push_hdr_free(head: &mut Option<NonNull<RcHeader>>, slot: NonNull<RcHeader>) {
+    #[expect(
+        unsafe_code,
+        reason = "writing intrusive freelist next pointer in dead Tuple2 slot"
+    )]
+    // SAFETY: `slot` is 8-byte aligned and exclusively owned while free/dead.
+    unsafe {
+        slot.as_ptr()
+            .cast::<Option<NonNull<RcHeader>>>()
+            .write(*head);
+    }
+    *head = Some(slot);
+}
+
+#[inline]
+fn pop_hdr_free(head: &mut Option<NonNull<RcHeader>>) -> Option<NonNull<RcHeader>> {
+    let slot = (*head)?;
+    #[expect(
+        unsafe_code,
+        reason = "reading intrusive freelist next pointer from Tuple2 slot"
+    )]
+    // SAFETY: `slot` was initialized by `push_hdr_free` and is exclusively owned.
+    let next = unsafe { slot.as_ptr().cast::<Option<NonNull<RcHeader>>>().read() };
+    *head = next;
+    Some(slot)
+}
+
+impl RtHeap {
+    pub(crate) fn ensure_pair_slab(&mut self) -> &mut PairSlab {
+        self.pair_slab
+            .get_or_insert_with(|| Box::new(PairSlab::new()))
+    }
+
+    #[inline]
+    pub(crate) fn try_recycle_tuple2_slab_mut(&mut self, ptr: NonNull<RcHeader>) -> bool {
+        if Self::header_flags_raw(ptr) == TUPLE2_SLAB_FLAG
+            && let Some(slab) = self.pair_slab.as_deref_mut()
+        {
+            slab.recycle_tuple2_mut(ptr);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn free_dead_node_mut(&mut self, ptr: NonNull<RcHeader>, layout: Layout) {
+        if self.try_recycle_tuple2_slab_mut(ptr) {
+            return;
+        }
+        dealloc_dead_node(ptr, layout);
+    }
+
+    #[inline]
+    pub(crate) fn free_dead_node_atomic(&self, ptr: NonNull<RcHeader>, layout: Layout) {
+        if Self::header_flags_raw(ptr) == TUPLE2_SLAB_FLAG
+            && let Some(slab) = self.pair_slab.as_deref()
+        {
+            slab.recycle_tuple2_atomic(ptr);
+            return;
+        }
+        dealloc_dead_node(ptr, layout);
+    }
+
+    /// Allocates a slab-backed 2-element [`ObjTag::Tuple`] taking ownership of `w0` and `w1`
+    /// directly (zero redundant retain/release roundtrip, zero `malloc`).
+    pub(crate) fn alloc_tuple_pair_owned_inner(
+        &mut self,
+        w0: Word,
+        w1: Word,
+    ) -> Result<Word, RtError> {
+        self.ensure_heap_id();
+        let size_u64 = TUPLE2_SLOT_BYTES as u64;
+        let cur_live = self.budget_check_with_retire_relief(TUPLE2_SLOT_BYTES)?;
+        let ptr = self.ensure_pair_slab().pop_tuple2()?;
+        let hdr = RcHeader {
+            refcount: AtomicU64::new(1),
+            tag: ObjTag::Tuple,
+            aux: 0,
+            flags: TUPLE2_SLAB_FLAG,
+            len: 2,
+            cap: 2,
+            reserved: 0,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "initializing freshly popped 56-byte Tuple2 slab slot"
+        )]
+        // SAFETY: `ptr` is 8-byte aligned with 56 bytes capacity and exclusively owned.
+        unsafe {
+            ptr.as_ptr().write(hdr);
+            let words = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<Word>();
+            words.write(w0);
+            words.add(1).write(w1);
+        }
+        self.record_slab_alloc(size_u64, cur_live);
+        Ok(Self::word_from_ptr(ptr))
+    }
+
+    #[inline]
+    pub(crate) fn record_slab_alloc(&mut self, size_u64: u64, cur_live: u64) {
+        self.stats.live_objects = self.stats.live_objects.saturating_add(1);
+        self.stats.live_bytes = self.stats.live_bytes.saturating_add(size_u64);
+        self.stats.total_allocs = self.stats.total_allocs.saturating_add(1);
+        self.stats.total_alloc_bytes = self.stats.total_alloc_bytes.saturating_add(size_u64);
+        let new_live = cur_live.saturating_add(size_u64);
+        if new_live > self.stats.peak_live_bytes {
+            self.stats.peak_live_bytes = new_live;
+        }
+    }
+}

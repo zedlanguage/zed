@@ -15,8 +15,8 @@ use crate::heap::{RcHeader, RtError, RtHeap};
 use crate::heap_raw::object_layout;
 use crate::iter_drop::layout_on_cycle;
 use crate::iter_drop_raw::{
-    ChildSource, IndexedKind, IntrusiveDropQueue, dealloc_dead_node, dec_header_mut_raw,
-    extract_child_source, read_indexed_child_word,
+    ChildSource, IndexedKind, IntrusiveDropQueue, dec_header_mut_raw, extract_child_source,
+    read_indexed_child_word,
 };
 use crate::limits::LimitTracker;
 use crate::owned::{OwnedWord, ReleaseError};
@@ -349,7 +349,7 @@ impl RetireQueue {
         };
         let bytes = layout.size() as u64;
         if !layout_on_cycle(tag) {
-            dealloc_dead_node(ptr, layout);
+            heap.free_dead_node_mut(ptr, layout);
             heap.record_direct_free(bytes);
             self.total_drained_objects += 1;
             self.total_drained_bytes += bytes;
@@ -396,7 +396,7 @@ impl RetireQueue {
                 if tag == crate::heap::ObjTag::AtomPayload {
                     heap.finalize_dead_resource_ptr(ptr);
                 }
-                dealloc_dead_node(ptr, layout);
+                heap.free_dead_node_mut(ptr, layout);
                 heap.record_direct_free(bytes);
                 stats.freed_objects += 1;
                 stats.freed_bytes += bytes;
@@ -439,7 +439,7 @@ impl RetireQueue {
             self.active_indexed = Some(active);
         } else {
             let bytes = active.layout.size() as u64;
-            dealloc_dead_node(active.ptr, active.layout);
+            heap.free_dead_node_mut(active.ptr, active.layout);
             heap.record_direct_free(bytes);
             stats.freed_objects += 1;
             stats.freed_bytes += bytes;
@@ -463,7 +463,7 @@ impl RetireQueue {
         };
         if !layout_on_cycle(child_tag) {
             let bytes = child_layout.size() as u64;
-            dealloc_dead_node(child, child_layout);
+            heap.free_dead_node_mut(child, child_layout);
             heap.record_direct_free(bytes);
             stats.freed_objects += 1;
             stats.freed_bytes += bytes;

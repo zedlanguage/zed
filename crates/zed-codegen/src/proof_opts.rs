@@ -14,6 +14,7 @@ use crate::proof_fold::{
     inc_use, record_const_val, region_preorder, static_gamma_choice, try_fold_prim,
     value_i128_bounds_shallow,
 };
+use crate::proof_niche_pair::promote_niched_pair_components;
 use crate::proof_opts_bce::{BceContext, BceView, build_param_aliases};
 use crate::proof_taint::{analyze_taint_and_calls, compute_region_has_calls};
 use crate::ssa_loop_prealloc::propagate_theta_loop_bounds;
@@ -150,7 +151,7 @@ pub fn analyze_module_opts(
     } else {
         Vec::new()
     };
-    let val_reprs = init_val_reprs(module, enabled, &forced_boxed, &aliases, &mut stats);
+    let mut val_reprs = init_val_reprs(module, enabled, &forced_boxed, &aliases, &mut stats);
     for (nid, _) in module.nodes.iter_enumerated() {
         node_opts.insert(nid, NodeOptInfo::default());
     }
@@ -190,7 +191,8 @@ pub fn analyze_module_opts(
         );
     }
     let (strategy_plan_digest, niche_unboxed) = analyze_host_strategy_and_niches(module, enabled);
-    stats.niche_unboxed = niche_unboxed;
+    stats.niche_unboxed =
+        niche_unboxed + promote_niched_pair_components(module, rc_plan, enabled, &mut val_reprs);
     ModuleOptPlan {
         enabled,
         val_reprs,

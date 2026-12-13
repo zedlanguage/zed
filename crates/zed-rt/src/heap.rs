@@ -137,6 +137,7 @@ pub struct RtHeap {
     pub(crate) tuple2_free: IntrusiveDropQueue,
     pub(crate) retire_quantum: usize,
     pub(crate) resources: Option<Box<crate::abi_resource::RtResourceTable>>,
+    pub(crate) pair_slab: Option<Box<crate::pair_slab::PairSlab>>,
     _not_send_sync: PhantomData<*mut RcHeader>,
 }
 
@@ -163,6 +164,7 @@ impl RtHeap {
             tuple2_free: IntrusiveDropQueue::new(),
             retire_quantum: 0,
             resources: None,
+            pair_slab: None,
             _not_send_sync: PhantomData,
         }
     }
@@ -450,17 +452,19 @@ impl RtHeap {
                 reason = "inspecting old object header for Perceus unique layout-compatible reuse"
             )]
             // SAFETY: `old_ptr` is a live allocation owned by `&mut self`.
-            let (can_reuse, old_tag) = unsafe {
+            let (can_reuse, old_tag, old_flags) = unsafe {
                 let r = old_ptr.as_ref();
+                let ok_flags = r.flags == 0 || r.flags == crate::pair_slab::TUPLE2_SLAB_FLAG;
                 let same = r.refcount.load(Ordering::Relaxed) == 1
-                    && r.flags == 0
+                    && ok_flags
                     && object_layout(r.tag, r.cap).ok() == Some(target_layout);
-                (same, r.tag)
+                (same, r.tag, r.flags)
             };
             if can_reuse {
                 let mut queue = IntrusiveDropQueue::new();
                 self.release_children_for_reuse(old_ptr, old_tag, &mut queue)?;
-                let hdr = new_hdr;
+                let mut hdr = new_hdr;
+                hdr.flags = old_flags;
                 hdr.refcount.store(1, Ordering::Relaxed);
                 #[expect(
                     unsafe_code,

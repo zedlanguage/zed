@@ -81,6 +81,7 @@ validate_arg_word(arg: Word, spec: ParamExpectation) -> #ok | #err(CodegenError)
   #unboxedAtom -> if arg.tag != tag_atom() {
     #err(#runtime("expected bare atom argument, got tag " ++ fmt_int(arg.tag)))
   } else { #ok },
+  #nichedPtr(_) -> #ok,
   #boxedWord -> #ok,
 };
 

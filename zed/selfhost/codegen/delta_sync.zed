@@ -118,6 +118,8 @@ import codegen.rt_linalg.{OP_LINALG_DYN_GEMM, eval_cross3_f64, eval_dyn_gemm_f64
 
 import codegen.rt_linalg_buf.{read_mat_f64, write_mat_f64};
 
+import codegen.rt_pair_shims.{pair_rt_symbol_specs};
+
 import codegen.rt_par_fold.{
   empty_bigint_word,
   reduce_bigints_canonical_tree,
@@ -245,7 +247,7 @@ delta_sync_smoke_checksum() -> int {
   c9 = lookup_quant_carrier_o1(11);
   c10 = if DLPACK_MAJOR_VERSION == 1 && OP_PMU_OPEN == 90 && OP_HEAP_ALLOC_BYTES == 94 { 1 } else { 0 };
   c11 = if OP_LINALG_DYN_GEMM == 1 && pure_zed_default_x64_mask() > 0 { 1 } else { 0 };
-  c12 = archive_abi_prefix().byte_len;
+  c12 = archive_abi_prefix().byte_len + pair_rt_symbol_specs().len;
   wf_pol = wavefront_dispatch_policy_for_target(#x86_64Avx2, false);
   wf_plan = WavefrontTiled2DPlan(
     symbol: "wf_smoke",

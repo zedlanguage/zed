@@ -78,6 +78,7 @@ plan_pack_words_to_slot(vals: [SsaVal]) -> PackedWordsSlot {
         #f32(_) -> #unboxedF32,
         #f64(_) -> #unboxedF64,
         #atom(_) -> #unboxedAtom,
+        #nichedPtr(_, s) -> #nichedPtr(s),
         #word(_, _) -> #boxedWord,
       };
       acc' = acc.push(plan_box_to_word(repr).const_tag);

@@ -41,6 +41,7 @@ type ValRepr = #unboxedUnit
   | #unboxedF32
   | #unboxedF64
   | #unboxedAtom
+  | #nichedPtr(int)
   | #boxedWord;
 
 /// Returns the Cranelift IR register types carrying a value of representation [r].
@@ -49,6 +50,7 @@ val_repr_clif_types(r: ValRepr) -> [ClifType] = match r {
   #unboxedBool -> [#i8],
   #unboxedI64 -> [#i64],
   #unboxedAtom -> [#i64],
+  #nichedPtr(_) -> [#i64],
   #unboxedF32 -> [#f32],
   #unboxedF64 -> [#f64],
   #boxedWord -> [#i64, #i64],
@@ -58,7 +60,7 @@ val_repr_clif_types(r: ValRepr) -> [ClifType] = match r {
 val_repr_reg_count(r: ValRepr) -> int = match r {
   #unboxedUnit -> 0,
   #boxedWord -> 2,
-  (#unboxedBool | #unboxedI64 | #unboxedF32 | #unboxedF64 | #unboxedAtom) -> 1,
+  (#unboxedBool | #unboxedI64 | #unboxedF32 | #unboxedF64 | #unboxedAtom | #nichedPtr(_)) -> 1,
 };
 
 /// Appends the CLIF types of [r] onto [out].
@@ -72,7 +74,14 @@ val_repr_push_types(out: [ClifType], r: ValRepr) -> [ClifType] {
 }
 
 /// SSA virtual register value(s) corresponding to one ZIR `ValueId`.
-type SsaVal = #unit | #bool(int) | #i64(int) | #f32(int) | #f64(int) | #atom(int) | #word(int, int);
+type SsaVal = #unit
+  | #bool(int)
+  | #i64(int)
+  | #f32(int)
+  | #f64(int)
+  | #atom(int)
+  | #nichedPtr(int, int)
+  | #word(int, int);
 
 /// Returns the [ValRepr] corresponding to [v].
 ssa_val_repr(v: SsaVal) -> ValRepr = match v {
@@ -82,6 +91,7 @@ ssa_val_repr(v: SsaVal) -> ValRepr = match v {
   #f32(_) -> #unboxedF32,
   #f64(_) -> #unboxedF64,
   #atom(_) -> #unboxedAtom,
+  #nichedPtr(_, s) -> #nichedPtr(s),
   #word(_, _) -> #boxedWord,
 };
 
@@ -93,6 +103,7 @@ ssa_val_push_regs(out: [int], v: SsaVal) -> [int] = match v {
   #f32(r) -> out.push(r),
   #f64(r) -> out.push(r),
   #atom(r) -> out.push(r),
+  #nichedPtr(r, _) -> out.push(r),
   #word(t, p) -> out.push(t).push(p),
 };
 
@@ -112,6 +123,7 @@ ssa_val_from_slice(repr: ValRepr, regs: [int], pos: int) -> #ok(SsaUnpack) | #er
       #unboxedF32 -> #f32(r0),
       #unboxedF64 -> #f64(r0),
       #unboxedAtom -> #atom(r0),
+      #nichedPtr(s) -> #nichedPtr(r0, s),
       #boxedWord -> #word(r0, r1),
     };
     #ok(SsaUnpack(val:, next_pos: pos + need))
@@ -129,6 +141,7 @@ plan_box_to_word(repr: ValRepr) -> BoxWordPlan = match repr {
   #unboxedF32 -> BoxWordPlan(repr:, const_tag: tag_f64(), needs_fpromote: true, needs_bitcast: true),
   #unboxedF64 -> BoxWordPlan(repr:, const_tag: tag_f64(), needs_fpromote: false, needs_bitcast: true),
   #unboxedAtom -> BoxWordPlan(repr:, const_tag: tag_atom(), needs_fpromote: false, needs_bitcast: false),
+  #nichedPtr(_) -> BoxWordPlan(repr:, const_tag: -1, needs_fpromote: false, needs_bitcast: false),
   #boxedWord -> BoxWordPlan(repr:, const_tag: -1, needs_fpromote: false, needs_bitcast: false),
 };
 

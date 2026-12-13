@@ -10,6 +10,7 @@ use crate::abi_map::{
     INTERNAL_RESOURCE_TAG, SsaVal, ValRepr, box_to_word, convert_repr, unbox_from_word,
 };
 use crate::closure_gen::pack_words_to_slot;
+use crate::ssa_coll_pair::{emit_atom_is_fast, emit_tuple_get_fast, emit_tuple_pair_alloc};
 use crate::ssa_flat_vec::{
     FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, emit_array_get_fast, emit_array_len_fast, guard_step,
 };
@@ -56,6 +57,9 @@ pub(crate) fn emit_word_seq_alloc<M: Module>(
     is_tuple: bool,
 ) -> SsaVal {
     let vals = fl.vals(inputs);
+    if is_tuple && reuse_from.is_none() && vals.len() == 2 {
+        return emit_tuple_pair_alloc(fl, vals[0], vals[1]);
+    }
     let (ptr, len) = pack_words_to_slot(&mut fl.builder, &vals);
     let atoms_ptr = fl.atoms_ptr_val();
     let call = if let Some(old_vid) = reuse_from {
@@ -115,6 +119,9 @@ pub(crate) fn emit_tuple_get<M: Module>(
     out_repr: ValRepr,
     dismantle_take: bool,
 ) -> SsaVal {
+    if !dismantle_take && fl.mctx.zir.funcs.len() <= 32 {
+        return emit_tuple_get_fast(fl, inputs, idx, out_repr);
+    }
     let tup_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (tt, tp) = box_to_word(&mut fl.builder, tup_val);
     let byte_off = i32::try_from(idx)
@@ -311,6 +318,14 @@ pub(crate) fn emit_atom_is<M: Module>(
     out_repr: ValRepr,
 ) -> SsaVal {
     let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    if let SsaVal::NichedPtr(raw, sentinel) = val {
+        return crate::ssa_niche_pair::emit_niched_pair_atom_is(
+            fl, raw, sentinel, atom_id, out_repr,
+        );
+    }
+    if fl.mctx.zir.funcs.len() <= 32 {
+        return emit_atom_is_fast(fl, atom_id, val, out_repr);
+    }
     let raw_bool = match val {
         SsaVal::Unit | SsaVal::Bool(_) | SsaVal::I64(_) | SsaVal::F32(_) | SsaVal::F64(_) => {
             fl.builder.ins().iconst(types::I8, 0)
@@ -319,6 +334,11 @@ pub(crate) fn emit_atom_is<M: Module>(
             .builder
             .ins()
             .icmp_imm_s(IntCC::Equal, p, i64::from(atom_id)),
+        SsaVal::NichedPtr(raw, sentinel) => {
+            return crate::ssa_niche_pair::emit_niched_pair_atom_is(
+                fl, raw, sentinel, atom_id, out_repr,
+            );
+        }
         SsaVal::Word(wt, wp) if atom_id < INTERNAL_RESOURCE_TAG => {
             emit_atom_is_inline_word(fl, wt, wp, atom_id)
         }
@@ -346,6 +366,9 @@ pub(crate) fn emit_is_any_atom<M: Module>(
             fl.builder.ins().iconst(types::I8, 0)
         }
         SsaVal::Atom(_) => fl.builder.ins().iconst(types::I8, 1),
+        SsaVal::NichedPtr(raw, _) => {
+            return crate::ssa_niche_pair::emit_niched_pair_is_any_atom(fl, raw, out_repr);
+        }
         SsaVal::Word(wt, wp) => {
             let callee = fl
                 .mctx

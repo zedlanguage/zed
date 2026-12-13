@@ -1,0 +1,70 @@
+//! Pure-Zed selfhost mirror of compact pair-node C-ABI symbols, `NichedPtr` SSA helpers, and boxed small-int
+//! `Add`/`Sub` fast-path eligibility (`Wave O3-A` / `P0-5`).
+//!
+//! Mirrors: crates/zed-codegen/src/{rt_pair,rt_pair_shims,ssa_niche_pair,ssa_prim_small_int}.rs
+
+import codegen.abi_map.{ValRepr};
+
+import codegen.s1_core.clif_ir.{ClifSignature, clif_sig_sysv};
+
+import rt.pair_slab.{encode_niched_atom, niched_raw_is_sentinel};
+
+/// Named C-ABI runtime symbol descriptor for `libzed_aot_rt.a` and JIT registration.
+struct PairRtSymbolSpec { name: Utf8String, sig: ClifSignature }
+
+/// Returns the 6 compact pair-node and 2-tuple slab C-ABI runtime symbol specifications.
+///
+/// ## Returns
+/// Ordered list matching `crates/zed-codegen/src/rt_pair_shims.rs`.
+pair_rt_symbol_specs() -> [PairRtSymbolSpec] {
+  word = [#i64, #i64];
+  [
+    PairRtSymbolSpec(
+      name: "zed_jit_tuple_pair_new_owned",
+      sig: clif_sig_sysv([#i64, #i64, #i64, #i64, #i64, #i64], word),
+    ),
+    PairRtSymbolSpec(name: "zed_jit_niched_pair_alloc", sig: clif_sig_sysv([#i64, #i64, #i64], [#i64])),
+    PairRtSymbolSpec(name: "zed_jit_niched_pair_reuse", sig: clif_sig_sysv([#i64, #i64, #i64, #i64], [#i64])),
+    PairRtSymbolSpec(name: "zed_jit_niched_pair_drop", sig: clif_sig_sysv([#i64, #i64], [])),
+    PairRtSymbolSpec(name: "zed_jit_niched_pair_to_word", sig: clif_sig_sysv([#i64, #i64, #i64, #i32], word)),
+    PairRtSymbolSpec(
+      name: "zed_jit_word_to_niched_pair",
+      sig: clif_sig_sysv([#i64, #i64, #i64, #i64, #i32], [#i64]),
+    ),
+  ]
+}
+
+/// Encodes a compile-time bare atom ID into a 64-bit `NichedPtr` constant.
+///
+/// ## Params
+/// - [atom_id]: Bare atom symbol ID.
+/// - [sentinel]: Sentinel atom ID mapped to `0`.
+///
+/// ## Returns
+/// `0` for [sentinel], otherwise `(atom_id << 3) | 1`.
+niched_atom_const(atom_id: int, sentinel: int) -> int = encode_niched_atom(atom_id, sentinel);
+
+/// Returns `true` iff [raw] is a live 8-byte-aligned heap `NichedPairNode` pointer.
+///
+/// ## Params
+/// - [raw]: 64-bit niched value.
+///
+/// ## Returns
+/// `true` iff `raw != 0 && (raw & 7) == 0`.
+niched_is_heap_ptr(raw: int) -> bool = !niched_raw_is_sentinel(raw);
+
+/// Returns `true` when `(lhs, rhs)` qualifies for the inline `sadd_overflow`/`ssub_overflow` small-int fast
+/// path (`(BoxedWord, UnboxedI64)` or `(UnboxedI64, BoxedWord)`).
+///
+/// ## Params
+/// - [lhs]: Left operand representation.
+/// - [rhs]: Right operand representation.
+/// - [is_f32]: `true` when the primitive has `F32_OP_FLAG` set.
+///
+/// ## Returns
+/// `true` iff the inline checked-overflow fast path applies.
+can_use_small_int_word_fast_path(lhs: ValRepr, rhs: ValRepr, is_f32: bool) -> bool = if is_f32 {
+  false
+} else {
+  match (lhs, rhs) { (#boxedWord, #unboxedI64) -> true, (#unboxedI64, #boxedWord) -> true, _ -> false }
+};

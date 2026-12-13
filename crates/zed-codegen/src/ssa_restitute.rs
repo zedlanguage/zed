@@ -492,5 +492,5 @@ pub(crate) fn emit_maybe_masked_dec_rc<M: Module>(
 
 /// Emits an RC decrement on `vid` guarded by `wt == tag::HEAP_PTR` (atomic or non-atomic per `SharePlan`).
 pub(crate) fn emit_unconditional_dec_rc<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId) {
-    crate::ssa_flat_mut::emit_inline_rc_dec(fl, vid);
+    crate::ssa_niche_pair::emit_heap_or_niched_dec_rc(fl, vid);
 }

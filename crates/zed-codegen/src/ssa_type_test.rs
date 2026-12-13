@@ -68,6 +68,7 @@ fn try_emit_inline_fast_path<M: Module>(
             fl,
             matches!(carrier, TypeTestCarrier::Float | TypeTestCarrier::Any),
         ),
+        SsaVal::NichedPtr(_, _) => return None,
         SsaVal::Atom(_) => const_bool(
             fl,
             matches!(carrier, TypeTestCarrier::AnyAtom | TypeTestCarrier::Any),

@@ -239,7 +239,21 @@ pub(crate) fn extract_child_source(ptr: NonNull<RcHeader>, tag: ObjTag) -> Child
                 len: 4,
             }
         }
-        ObjTag::Tuple | ObjTag::Array | ObjTag::PVecNode => ChildSource::Indexed {
+        ObjTag::Tuple => {
+            let len = RtHeap::header_len_raw(ptr) as usize;
+            if len == 2 {
+                ChildSource::Inline {
+                    words: [read_inline_word(ptr, 0), read_inline_word(ptr, 1), u, u],
+                    len: 2,
+                }
+            } else {
+                ChildSource::Indexed {
+                    kind: IndexedKind::Words,
+                    len,
+                }
+            }
+        }
+        ObjTag::Array | ObjTag::PVecNode => ChildSource::Indexed {
             kind: IndexedKind::Words,
             len: RtHeap::header_len_raw(ptr) as usize,
         },

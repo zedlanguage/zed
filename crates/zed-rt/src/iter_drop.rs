@@ -24,8 +24,8 @@ use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_atomic::rc_is_atomic;
 use crate::heap_raw::object_layout;
 use crate::iter_drop_raw::{
-    ChildSource, dealloc_dead_node, dec_header_atomic_raw, dec_header_mut_raw,
-    extract_child_source, read_indexed_child_word,
+    ChildSource, dec_header_atomic_raw, dec_header_mut_raw, extract_child_source,
+    read_indexed_child_word,
 };
 use crate::word::Word;
 
@@ -119,9 +119,11 @@ impl DropBackend for MutDropBackend<'_> {
     fn on_resource_dead(&self, ptr: NonNull<RcHeader>) {
         self.0.finalize_dead_resource_ptr(ptr);
     }
-
     #[inline]
     fn free_dead_node(&mut self, ptr: NonNull<RcHeader>, tag: ObjTag, layout: Layout) {
+        if self.0.try_recycle_tuple2_slab_mut(ptr) {
+            return;
+        }
         let recycle = tag == ObjTag::Tuple
             && layout.size() == TUPLE2_BYTES
             && self.0.tuple2_free.len() < TUPLE2_FREE_CAP;
@@ -150,10 +152,9 @@ impl DropBackend for AtomicDropBackend<'_> {
     fn on_resource_dead(&self, ptr: NonNull<RcHeader>) {
         self.0.finalize_dead_resource_ptr(ptr);
     }
-
     #[inline]
     fn free_dead_node(&mut self, ptr: NonNull<RcHeader>, _tag: ObjTag, layout: Layout) {
-        dealloc_dead_node(ptr, layout);
+        self.0.free_dead_node_atomic(ptr, layout);
     }
 }
 
@@ -190,7 +191,7 @@ fn free_acyclic_leaf<B: DropBackend>(
     telemetry: &mut DropTelemetry,
 ) {
     let bytes = layout.size() as u64;
-    dealloc_dead_node(ptr, layout);
+    backend.free_node(ptr, layout);
     backend.record_free(bytes);
     telemetry.freed_objects += 1;
     telemetry.freed_bytes += bytes;
@@ -345,7 +346,7 @@ fn drain_local_dead_links<B: DropBackend>(
             if kind == ObjTag::AtomPayload {
                 backend.on_resource_dead(dead_ptr);
             }
-            dealloc_dead_node(dead_ptr, layout);
+            backend.free_node(dead_ptr, layout);
             backend.record_free(bytes);
             telemetry.freed_objects += 1;
             telemetry.freed_bytes += bytes;

@@ -430,7 +430,12 @@ pub(crate) fn emit_fuel_exhausted_return<M: Module>(
     let atom_val = fuel_exhausted_word(fl);
     let mut ret_raw = Vec::new();
     for &repr in result_reprs {
-        convert_repr(&mut fl.builder, atom_val, repr).push_values(&mut ret_raw);
+        if let ValRepr::NichedPtr(s) = repr {
+            let v = crate::ssa_niche_pair::niched_atom_const(fl.mctx.atoms.fuel_exhausted, s);
+            ret_raw.push(fl.builder.ins().iconst(types::I64, v));
+        } else {
+            convert_repr(&mut fl.builder, atom_val, repr).push_values(&mut ret_raw);
+        }
     }
     fl.builder.ins().return_(&ret_raw);
 }
@@ -440,6 +445,10 @@ pub(crate) fn emit_dec_ssa_val<M: Module>(
     vid: ValueId,
     val: SsaVal,
 ) {
+    if let SsaVal::NichedPtr(raw, _) = val {
+        crate::ssa_niche_pair::emit_niched_pair_dec_rc(fl, raw);
+        return;
+    }
     let (wt, wp) = box_to_word(&mut fl.builder, val);
     let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, vid);
     let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);

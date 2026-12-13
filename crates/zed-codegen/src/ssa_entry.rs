@@ -16,9 +16,7 @@ use zed_span::Span;
 use zed_zir::{OwnershipMode, RcOp, RegionId, ValueId, ZirModule};
 
 use crate::CodegenError;
-use crate::abi_map::{
-    SsaVal, ValRepr, box_to_word, convert_repr, entry_wrapper_sig, unbox_from_word,
-};
+use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, entry_wrapper_sig};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_outcome};
 #[cfg(test)]
@@ -204,7 +202,7 @@ pub(crate) fn emit_rc_ops<M: Module>(
     for &op in ops {
         match op {
             _ if crate::scalar_ret_lower::is_scalar_pair_rc_op(fl, op) => {}
-            RcOp::Dup(vid) => crate::ssa_flat_mut::emit_inline_rc_inc(fl, vid),
+            RcOp::Dup(vid) => crate::ssa_niche_pair::emit_heap_or_niched_inc_rc(fl, vid),
             RcOp::Drop(vid) => emit_guarded_drop(fl, rid, vid),
             RcOp::DropResidual { agg, .. } => emit_unconditional_dec_rc(fl, agg),
             RcOp::TryReuse { from, .. } if active_reuse != Some(from) => {
@@ -244,6 +242,10 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
                 let skip_on_rest = rest_guard
                     .filter(|&(_, ovf_mask)| idx < 64 && (ovf_mask & (1u64 << idx)) != 0)
                     .map(|(mask_val, _)| mask_val);
+                if let SsaVal::NichedPtr(raw, _) = v {
+                    crate::ssa_niche_pair::emit_niched_pair_dec_rc_raw(mctx, builder, ctx_val, raw);
+                    continue;
+                }
                 let dec_sym = mctx.share.rc_dec_sym(mctx.zir, &mctx.rt, pvid);
                 let (wt, wp) = box_to_word(builder, v);
                 let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
@@ -277,7 +279,7 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
         .ins()
         .iconst(types::I64, i64::from(mctx.atoms.stack_overflow));
     let ret_p = builder.ins().select(is_cancel, sp, ovf_id);
-    builder.ins().return_(&[st, ret_p]);
+    crate::ssa_niche_pair::emit_stack_guard_return(mctx, builder, body, st, ret_p);
 
     builder.switch_to_block(body_blk);
     builder.seal_block(body_blk);
@@ -290,7 +292,7 @@ pub(crate) const fn expected_word_tag(repr: ValRepr) -> Option<u64> {
         ValRepr::UnboxedI64 => Some(tag::INT),
         ValRepr::UnboxedF32 | ValRepr::UnboxedF64 => Some(tag::F64),
         ValRepr::UnboxedAtom => Some(tag::ATOM),
-        ValRepr::BoxedWord => None,
+        ValRepr::BoxedWord | ValRepr::NichedPtr(_) => None,
     }
 }
 
@@ -423,9 +425,14 @@ pub(crate) fn define_entry_wrapper<M: Module>(
             &param_modes,
         );
         let mut call_args = vec![ctx_val];
-        for (repr, wt, wp) in loaded {
-            unbox_from_word(&mut builder, repr, wt, wp).push_values(&mut call_args);
-        }
+        let borrowed_niched_temps = crate::ssa_niche_pair::emit_entry_unbox_args(
+            mctx,
+            &mut builder,
+            ctx_val,
+            loaded,
+            &param_modes,
+            &mut call_args,
+        );
         if mctx.ext.tail_borrow.has_mask(meta.zir_id) {
             call_args.push(builder.ins().iconst(types::I64, 0));
         }
@@ -434,6 +441,9 @@ pub(crate) fn define_entry_wrapper<M: Module>(
         let call = builder.ins().call(target_ref, &call_args);
         let raw_res = builder.inst_results(call).to_vec();
         crate::ssa_memo::emit_memo_scope_exit(mctx, &mut builder, ctx_val);
+        for temp in borrowed_niched_temps {
+            crate::ssa_niche_pair::emit_niched_pair_dec_rc_raw(mctx, &mut builder, ctx_val, temp);
+        }
         let (rt, rp) = if let Some(spec) = mctx.ext.scalar.plan.get(meta.zir_id) {
             crate::scalar_ret::box_scalar_pair_in_wrapper(
                 mctx,
@@ -442,14 +452,14 @@ pub(crate) fn define_entry_wrapper<M: Module>(
                 spec,
                 &raw_res,
             )?
-        } else if let Some(&first_r) = ret_reprs.first() {
-            let mut pos = 0;
-            box_to_word(
-                &mut builder,
-                SsaVal::from_slice(first_r, &raw_res, &mut pos)?,
-            )
         } else {
-            box_to_word(&mut builder, SsaVal::Unit)
+            crate::ssa_niche_pair::emit_entry_box_ret(
+                mctx,
+                &mut builder,
+                ctx_val,
+                &ret_reprs,
+                &raw_res,
+            )?
         };
         builder.ins().return_(&[rt, rp]);
         builder.finalize(target_cfg);

@@ -10,7 +10,7 @@ use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_zir::{FuncId, NodeId, OwnershipMode, RcOp, RegionId, ValueId, ZirModule};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
+use crate::abi_map::{SsaVal, ValRepr, convert_repr};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_entry::{emit_rc_ops, func_specialized_sig};
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
@@ -93,10 +93,7 @@ pub(crate) fn emit_tail_borrow_mask_prologue_drops<M: Module>(
         builder.ins().brif(is_set, drop_blk, &[], next_blk, &[]);
         builder.switch_to_block(drop_blk);
         builder.seal_block(drop_blk);
-        let (wt, wp) = box_to_word(builder, val);
-        let dec_sym = mctx.share.rc_dec_sym(mctx.zir, &mctx.rt, pvid);
-        let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
-        builder.ins().call(dec, &[ctx_val, wt, wp]);
+        crate::ssa_niche_pair::emit_dec_val(mctx, builder, ctx_val, pvid, val);
         builder.ins().jump(next_blk, &[]);
         builder.switch_to_block(next_blk);
         builder.seal_block(next_blk);
@@ -121,10 +118,7 @@ pub(crate) fn emit_conditional_drop<M: Module>(
     fl.builder.switch_to_block(drop_blk);
     fl.builder.seal_block(drop_blk);
     let val = fl.val(pvid);
-    let (wt, wp) = box_to_word(&mut fl.builder, val);
-    let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, pvid);
-    let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-    fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
+    crate::ssa_niche_pair::emit_dec_val(fl.mctx, &mut fl.builder, fl.ctx_val, pvid, val);
     fl.builder.ins().jump(cont_blk, &[]);
     fl.builder.switch_to_block(cont_blk);
     fl.builder.seal_block(cont_blk);
@@ -165,10 +159,7 @@ pub(crate) fn compute_transfer_owned_flag<M: Module>(
         cleanups.remove(drop_pos);
         return fl.builder.ins().iconst(types::I8, 1);
     }
-    let (wt, wp) = box_to_word(&mut fl.builder, arg_val);
-    let inc_sym = fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, arg_vid);
-    let inc = fl.mctx.clif.declare_func_in_func(inc_sym, fl.builder.func);
-    fl.builder.ins().call(inc, &[fl.ctx_val, wt, wp]);
+    crate::ssa_niche_pair::emit_inc_val(fl, arg_vid, arg_val);
     fl.builder.ins().iconst(types::I8, 1)
 }
 

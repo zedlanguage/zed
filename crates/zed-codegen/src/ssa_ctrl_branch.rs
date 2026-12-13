@@ -161,6 +161,7 @@ pub(crate) fn lower_gamma_selector<M: Module>(
     match fl.val(sel_vid) {
         SsaVal::Bool(b) => Some(fl.builder.ins().uextend(types::I64, b)),
         SsaVal::I64(v) => Some(v),
+        SsaVal::NichedPtr(raw, _) => Some(crate::ssa_niche_pair::emit_niched_is_node(fl, raw)),
         SsaVal::Atom(aid) => {
             let wt = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
             jump_gamma_short_circuit(fl, &g, merge_blk, (wt, aid), false);

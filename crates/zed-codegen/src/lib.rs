@@ -48,6 +48,7 @@ pub mod opt_summary;
 pub mod par_fork;
 pub mod pmu_ops;
 mod proof_fold;
+mod proof_niche_pair;
 pub mod proof_opts;
 mod proof_opts_bce;
 mod proof_taint;
@@ -95,6 +96,8 @@ pub mod rt_low_float;
 #[cfg(test)]
 mod rt_oom_tests;
 pub mod rt_owned;
+pub mod rt_pair;
+mod rt_pair_shims;
 pub mod rt_par_fold;
 #[cfg(test)]
 mod rt_record_tests;
@@ -119,6 +122,7 @@ pub(crate) mod scalar_ret_lower;
 pub mod simd;
 mod ssa_bytes_fast;
 mod ssa_coll;
+mod ssa_coll_pair;
 pub mod ssa_ctrl;
 mod ssa_ctrl_branch;
 pub mod ssa_dbsp;
@@ -138,6 +142,7 @@ mod ssa_lower_frame;
 mod ssa_lower_fuel;
 mod ssa_lower_types;
 pub mod ssa_memo;
+mod ssa_niche_pair;
 #[cfg(test)]
 mod ssa_o10_tests;
 #[cfg(test)]
