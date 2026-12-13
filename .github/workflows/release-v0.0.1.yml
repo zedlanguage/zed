@@ -1,0 +1,337 @@
+name: Release v0.0.1 (7-Target Bootstrapped zedc)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, natively self-test, and checksum all 7 artifacts without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: "Tag label used for release-note generation during workflow_dispatch"
+        required: false
+        type: string
+        default: "v0.0.1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Self-Test (${{ matrix.target_id }})
+    runs-on: ${{ matrix.runs_on }}
+    env:
+      CARGO_TERM_COLOR: always
+      ZED_LIBZED_DIR: ${{ github.workspace }}/libzed
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_id: x86_64-linux
+            artifact_name: zedc-x86_64-linux
+            runs_on: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            is_windows: false
+            is_wasi: false
+            run_fixpoint: true
+          - target_id: aarch64-linux
+            artifact_name: zedc-aarch64-linux
+            runs_on: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            is_windows: false
+            is_wasi: false
+            run_fixpoint: false
+          - target_id: x86_64-macos
+            artifact_name: zedc-x86_64-macos
+            runs_on: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            is_windows: false
+            is_wasi: false
+            run_fixpoint: false
+          - target_id: aarch64-macos
+            artifact_name: zedc-aarch64-macos
+            runs_on: macos-15
+            rust_target: aarch64-apple-darwin
+            is_windows: false
+            is_wasi: false
+            run_fixpoint: false
+          - target_id: x86_64-windows
+            artifact_name: zedc-x86_64-windows.exe
+            runs_on: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            is_windows: true
+            is_wasi: false
+            run_fixpoint: false
+          - target_id: aarch64-windows
+            artifact_name: zedc-aarch64-windows.exe
+            runs_on: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            is_windows: true
+            is_wasi: false
+            run_fixpoint: false
+          - target_id: wasm32-wasi
+            artifact_name: zedc-wasm32-wasi.wasm
+            runs_on: ubuntu-latest
+            rust_target: wasm32-wasip1
+            is_windows: false
+            is_wasi: true
+            run_fixpoint: false
+
+    steps:
+      - name: Checkout ZedPL/zedc
+        uses: actions/checkout@v5
+        with:
+          path: zed
+
+      - name: Checkout ZedPL/libzed
+        uses: actions/checkout@v5
+        with:
+          repository: ZedPL/libzed
+          path: libzed
+
+      - name: Install Linux linker tools
+        if: ${{ runner.os == 'Linux' }}
+        run: sudo apt-get update && sudo apt-get install -y lld
+
+      - name: Install WASI validation and runtime tools (wabt + wasmtime)
+        if: ${{ matrix.is_wasi }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y wabt
+          curl -sSf https://wasmtime.dev/install.sh | bash
+          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+
+      # Matches rust-toolchain.toml so CI and local builds run the exact same compiler.
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-18
+          components: rustfmt, clippy, llvm-tools
+
+      - name: Cache Cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            zed/build/cargo/
+          key: release-cargo-${{ runner.os }}-${{ matrix.target_id }}-${{ hashFiles('zed/Cargo.lock') }}
+          restore-keys: |
+            release-cargo-${{ runner.os }}-${{ matrix.target_id }}-
+
+      - name: Build native zedc release binary
+        if: ${{ !matrix.is_wasi }}
+        shell: bash
+        working-directory: zed
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p zedc
+          mkdir -p dist
+          if [ "${{ matrix.is_windows }}" = "true" ]; then
+            cp build/cargo/release/zedc.exe "dist/${{ matrix.artifact_name }}"
+          else
+            cp build/cargo/release/zedc "dist/${{ matrix.artifact_name }}"
+            chmod +x "dist/${{ matrix.artifact_name }}"
+          fi
+          ls -lh "dist/${{ matrix.artifact_name }}"
+
+      - name: Run mandatory native self-test on target OS/arch
+        if: ${{ !matrix.is_wasi }}
+        shell: bash
+        working-directory: zed
+        run: |
+          set -euo pipefail
+          BIN="dist/${{ matrix.artifact_name }}"
+          "$BIN" --version
+          "$BIN" info --json
+          "$BIN" targets
+          "$BIN" check --deny-warnings --dot-assign zed/backend/abi/spec.zed
+          "$BIN" check --deny-warnings --dot-assign zed/selfhost/span/types.zed
+          SELF_TEST="dist/native_self_test.zed"
+          cat > "$SELF_TEST" <<'EOF'
+          type Nibble = int[0..=15];
+
+          mix_hash(acc: int, b: int) -> int = bitAnd(bitXor(acc, b) * 16777619, 281474976710655);
+
+          sum_nibble(n: Nibble) -> int {
+            loop i {
+              initial .acc = 0;
+              while i <= n;
+              acc' = acc + i;
+            }.acc
+          } test {
+            0 -> 0,
+            4 -> 10,
+            15 -> 120,
+          }
+
+          main() -> int = sum_nibble(10) + bitAnd(mix_hash(2166136261, 42), 255);
+          EOF
+          "$BIN" check --deny-warnings --dot-assign "$SELF_TEST"
+          "$BIN" test --no-cache --dot-assign "$SELF_TEST"
+          if [ -d zed/tests ]; then
+            for suite in zed/tests/*.zed; do
+              [ -f "$suite" ] || continue
+              "$BIN" check --deny-warnings --dot-assign "$suite"
+              "$BIN" test --no-cache --dot-assign "$suite"
+            done
+          fi
+          rm -f "$SELF_TEST"
+
+      - name: Verify hermetic stage2 == stage3 fixpoint (x86_64-linux)
+        if: ${{ matrix.run_fixpoint }}
+        shell: bash
+        working-directory: zed
+        run: |
+          set -euo pipefail
+          cargo test --profile bench-test --all-features -p zed-driver \
+            --test r8_stage2_3_fixpoint -- --test-threads=1
+
+      - name: Build, validate (wasm-validate), and execute (wasmtime) zedc-wasm32-wasi.wasm
+        if: ${{ matrix.is_wasi }}
+        shell: bash
+        working-directory: zed
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p zedc
+          HOST_ZEDC="build/cargo/release/zedc"
+          mkdir -p dist
+          WASI_SRC="dist/wasi_kernel_self_test.zed"
+          cat > "$WASI_SRC" <<'EOF'
+          scan_tokens(src: Utf8String) -> int {
+            n = src.byte_len;
+            st = loop i {
+              initial .toks = 0;
+              initial .in_word = 0;
+              while i < n;
+              b = src.byte_at(i) else #outOfBounds -> 0;
+              is_ws = if b == 32 || b == 10 || b == 13 || b == 9 then 1 else 0;
+              toks' = if is_ws == 0 && in_word == 0 then toks + 1 else toks;
+              in_word' = if is_ws == 0 then 1 else 0;
+            };
+            st.toks
+          } test {
+            "" -> 0,
+            "main() -> int = 42;" -> 5,
+            "type Nibble = int[0..=15]; main() -> int = 42;" -> 9,
+          }
+
+          main() -> int = scan_tokens("type Nibble = int[0..=15]; main() -> int = 42;");
+          EOF
+          "$HOST_ZEDC" check --deny-warnings --dot-assign "$WASI_SRC"
+          "$HOST_ZEDC" test --no-cache --dot-assign "$WASI_SRC"
+          "$HOST_ZEDC" build --target wasm --wasi --dot-assign "$WASI_SRC" -o "dist/${{ matrix.artifact_name }}"
+          wasm-validate "dist/${{ matrix.artifact_name }}"
+          WASI_OUT="$(wasmtime run "dist/${{ matrix.artifact_name }}" | tr -d '\r\n')"
+          NATIVE_OUT="$("$HOST_ZEDC" run --dot-assign "$WASI_SRC" | tr -d '\r\n')"
+          echo "wasi_out=$WASI_OUT native_out=$NATIVE_OUT"
+          test "$WASI_OUT" = "$NATIVE_OUT"
+          rm -f "$WASI_SRC"
+          cargo test --profile bench-test --all-features -p zed-driver \
+            --test r10_wasi_vs_native_compile_bench -- --test-threads=1 --nocapture
+
+      - name: Upload verified release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: zed/dist/${{ matrix.artifact_name }}
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Compute SHA256SUMS & Publish Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout ZedPL/zedc
+        uses: actions/checkout@v5
+
+      - name: Download all 7 platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release-assets
+
+      - name: Verify all 7 artifacts and compute SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ARTIFACTS=(
+            "zedc-x86_64-linux"
+            "zedc-aarch64-linux"
+            "zedc-x86_64-macos"
+            "zedc-aarch64-macos"
+            "zedc-x86_64-windows.exe"
+            "zedc-aarch64-windows.exe"
+            "zedc-wasm32-wasi.wasm"
+          )
+          for artifact in "${ARTIFACTS[@]}"; do
+            test -s "$artifact" || { echo "missing or empty artifact: $artifact"; exit 1; }
+          done
+          sha256sum "${ARTIFACTS[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate structured release notes
+        shell: bash
+        env:
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          {
+            cat docs/RELEASE_NOTES_v0.0.1.md
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Build Attestation & Artifact Checksums (\`${TAG_NAME}\`)"
+            echo ""
+            echo "- Repository: https://github.com/ZedPL/zedc"
+            echo "- Documentation: https://zedlang.org/"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo ""
+            echo '```text'
+            cat release-assets/SHA256SUMS.txt
+            echo '```'
+          } > RELEASE_NOTES.md
+
+      - name: Upload checksums and release notes bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zedc-release-metadata
+          path: |
+            release-assets/SHA256SUMS.txt
+            RELEASE_NOTES.md
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release on tag push
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG_NAME" \
+            --repo ZedPL/zedc \
+            --title "Zed $TAG_NAME" \
+            --notes-file RELEASE_NOTES.md \
+            --verify-tag \
+            release-assets/zedc-x86_64-linux \
+            release-assets/zedc-aarch64-linux \
+            release-assets/zedc-x86_64-macos \
+            release-assets/zedc-aarch64-macos \
+            release-assets/zedc-x86_64-windows.exe \
+            release-assets/zedc-aarch64-windows.exe \
+            release-assets/zedc-wasm32-wasi.wasm \
+            release-assets/SHA256SUMS.txt
