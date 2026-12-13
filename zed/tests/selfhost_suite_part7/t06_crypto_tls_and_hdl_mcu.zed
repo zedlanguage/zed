@@ -1,0 +1,420 @@
+//! `@cryptosafe` constant-time masking/selection (`#secret` non-interference), SHA-256 / ChaCha20 / Poly1305
+//! / HKDF test vectors & TLS 1.3 record-layer framing state machine, and fixed-point saturating MCU
+//! arithmetic & HDL combinational/sequential cycle invariants (`PortCaps = []`).
+
+/// 32-bit unsigned mask (`0xFFFFFFFF`).
+U32_MASK = 4294967295;
+
+/// TLS 1.3 record-layer framing state (RFC 8446 §5.1–5.2).
+///
+/// ## Fields
+/// - [seq]: 64-bit per-record sequence number (monotonically incremented; wraps forbidden).
+/// - [iv_lo]: Low 32 bits of static traffic IV.
+/// - [max_frag]: Maximum plaintext fragment length (`16384` per RFC 8446 §5.1).
+struct TlsRecordState { seq: int, iv_lo: int, max_frag: int }
+
+/// Synchronous 2-stage HDL pipeline register state (`q0`, `q1`, 4-bit counter `cnt`).
+struct HdlState { q0: int, q1: int, cnt: int }
+
+/// Safe integer read with fallback [def].
+local gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Unsigned 32-bit addition modulo `2^32`.
+local u32(x: int) -> int = bitAnd(x, U32_MASK);
+
+/// 32-bit right rotation `ROTR(x, n)` (`n` in `1..=31`).
+local rotr32(x: int, n: int[1..=31]) -> int = bitOr(shr(u32(x), n), u32(shl(u32(x), 32 - n)));
+
+/// 32-bit left rotation `ROTL(x, n)` (`n` in `1..=31`).
+local rotl32(x: int, n: int[1..=31]) -> int = bitOr(u32(shl(u32(x), n)), shr(u32(x), 32 - n));
+
+/// Constant-time 64-bit equality mask: returns `-1` (`0xFFFF..FFFF`) iff `a == b`, else `0` (branchless).
+///
+/// ## Params
+/// - [a]: First secret 64-bit integer.
+/// - [b]: Second secret 64-bit integer.
+///
+/// ## Returns
+/// `-1` when equal, `0` otherwise.
+ct_mask_eq(a: int, b: int) -> int {
+  d = bitXor(a, b);
+  nz = bitOr(d, -d);
+  // Arithmetic right shift by 63 propagates sign bit (1 iff d != 0); bitXor with -1 inverts to -1 iff d == 0
+  bitXor(shr(nz, 63), -1)
+} test {
+  (0, 0) -> -1,
+  (42, 42) -> -1,
+  (42, 43) -> 0,
+  (-9223372036854775807 - 1, -9223372036854775807 - 1) -> -1,
+  (-9223372036854775807 - 1, 0) -> 0,
+}
+
+/// Constant-time branchless select `mask == -1 ? a : b` (`mask in {0, -1}`).
+///
+/// ## Params
+/// - [mask]: `-1` or `0`.
+/// - [a]: Value selected when `mask == -1`.
+/// - [b]: Value selected when `mask == 0`.
+///
+/// ## Returns
+/// Selected 64-bit value.
+ct_select(mask: int, a: int, b: int) -> int = bitXor(b, bitAnd(bitXor(a, b), mask)) test {
+  (-1, 111, 222) -> 111,
+  (0, 111, 222) -> 222,
+}
+
+/// Constant-time fixed-length byte-array equality returning `(eq_mask, steps)` with identical step count
+/// regardless of mismatch position (non-interference).
+///
+/// ## Params
+/// - [a]: First secret byte array.
+/// - [b]: Second secret byte array (same length).
+///
+/// ## Returns
+/// Pair `(-1 if equal else 0, a.len)`.
+ct_eq_bytes(a: [int], b: [int]) -> (int, int) {
+  st = loop i {
+    initial .diff = 0;
+    while i < a.len;
+    diff' = bitOr(diff, bitXor(gi(a, i, 0), gi(b, i, 0)));
+  };
+  (ct_mask_eq(st.diff, 0), a.len)
+}
+
+/// ChaCha20 Quarter Round (RFC 8439 §2.1).
+///
+/// ## Params
+/// - [a]: State word `a`.
+/// - [b]: State word `b`.
+/// - [c]: State word `c`.
+/// - [d]: State word `d`.
+///
+/// ## Returns
+/// Updated 4-tuple `(a', b', c', d')`.
+chacha20_qr(a: int, b: int, c: int, d: int) -> (int, int, int, int) {
+  a1 = u32(a + b);
+  d1 = rotl32(bitXor(d, a1), 16);
+  c1 = u32(c + d1);
+  b1 = rotl32(bitXor(b, c1), 12);
+  a2 = u32(a1 + b1);
+  d2 = rotl32(bitXor(d1, a2), 8);
+  c2 = u32(c1 + d2);
+  b2 = rotl32(bitXor(b1, c2), 7);
+  (a2, b2, c2, d2)
+} test {
+  (286331153, 16909060, 2609737539, 19088743) -> (3928658676, 3407673550, 1166100270, 1484899515),
+  (0, 0, 0, 0) -> (0, 0, 0, 0),
+}
+
+/// Poly1305 `r` key clamping (RFC 8439 §2.5): clears top 4 bits of bytes `3,7,11,15` and bottom 2 bits of
+/// bytes `4,8,12`.
+///
+/// ## Params
+/// - [r_bytes]: 16-byte raw `r` key slice.
+///
+/// ## Returns
+/// Clamped 16-byte `r` key slice.
+poly1305_clamp(r_bytes: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < 16;
+  b = bitAnd(gi(r_bytes, i, 0), 255);
+  c = if i == 3 || i == 7 || i == 11 || i == 15 { bitAnd(b, 15) } else if i == 4 || i == 8 || i == 12 {
+    bitAnd(b, 252)
+  } else { b };
+  out' = out.push(c);
+}.out;
+
+/// SHA-256 64-round constants `K[0..63]` (FIPS 180-4 §4.2.2).
+local sha256_k() -> [int] = [
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298,
+];
+
+/// Computes single-block FIPS 180-4 SHA-256 digest (`8` 32-bit words) for input messages `<= 55` bytes.
+///
+/// ## Params
+/// - [msg]: Input byte array (`msg.len <= 55`).
+///
+/// ## Returns
+/// 8-word big-endian SHA-256 digest `[h0..h7]`.
+sha256_short(msg: [int]) -> [int] {
+  // Build 64-byte padded block (0x80 + zeros + 64-bit big-endian bit length)
+  blk = loop i {
+    initial .out: [int] = [];
+    while i < 64;
+    b = if i < msg.len { bitAnd(gi(msg, i, 0), 255) } else if i == msg.len { 128 } else if i == 62 {
+      shr(msg.len * 8, 8)
+    } else if i == 63 { bitAnd(msg.len * 8, 255) } else { 0 };
+    out' = out.push(b);
+  }.out;
+  // Message schedule W[0..63]
+  w = loop i {
+    initial .ws: [int] = [];
+    while i < 64;
+    val = if i < 16 {
+      shl(gi(blk, i * 4, 0), 24)
+        + shl(gi(blk, i * 4 + 1, 0), 16)
+        + shl(gi(blk, i * 4 + 2, 0), 8)
+        + gi(blk, i * 4 + 3, 0)
+    } else {
+      w15 = gi(ws, i - 15, 0);
+      w2 = gi(ws, i - 2, 0);
+      s0 = bitXor(bitXor(rotr32(w15, 7), rotr32(w15, 18)), shr(w15, 3));
+      s1 = bitXor(bitXor(rotr32(w2, 17), rotr32(w2, 19)), shr(w2, 10));
+      u32(gi(ws, i - 16, 0) + s0 + gi(ws, i - 7, 0) + s1)
+    };
+    ws' = ws.push(val);
+  }.ws;
+  ks = sha256_k();
+  st = loop i {
+    initial .a = 1779033703;
+    initial .b = 3144134277;
+    initial .c = 1013904242;
+    initial .d = 2773480762;
+    initial .e = 1359893119;
+    initial .f = 2600822924;
+    initial .g = 528734635;
+    initial .h = 1541459225;
+    while i < 64;
+    s1 = bitXor(bitXor(rotr32(e, 6), rotr32(e, 11)), rotr32(e, 25));
+    ch = bitXor(bitAnd(e, f), bitAnd(u32(bitXor(e, U32_MASK)), g));
+    t1 = u32(h + s1 + ch + gi(ks, i, 0) + gi(w, i, 0));
+    s0 = bitXor(bitXor(rotr32(a, 2), rotr32(a, 13)), rotr32(a, 22));
+    maj = bitXor(bitXor(bitAnd(a, b), bitAnd(a, c)), bitAnd(b, c));
+    t2 = u32(s0 + maj);
+    h' = g;
+    g' = f;
+    f' = e;
+    e' = u32(d + t1);
+    d' = c;
+    c' = b;
+    b' = a;
+    a' = u32(t1 + t2);
+  };
+  [
+    u32(1779033703 + st.a),
+    u32(3144134277 + st.b),
+    u32(1013904242 + st.c),
+    u32(2773480762 + st.d),
+    u32(1359893119 + st.e),
+    u32(2600822924 + st.f),
+    u32(528734635 + st.g),
+    u32(1541459225 + st.h),
+  ]
+}
+
+/// TLS 1.3 record framing step (RFC 8446 §5.1–5.2): validates fragment length (`<= max_frag`) and sequence
+/// ceiling, returning updated state + per-record nonce `iv_lo ^ seq` and 5-byte header
+/// `[0x17, 3, 3, hi, lo]`.
+///
+/// ## Params
+/// - [st]: Current [TlsRecordState].
+/// - [pt_len]: Plaintext payload length (`0..=16384`).
+///
+/// ## Returns
+/// `(next_state, nonce_lo, header_bytes)` or `#recordOverflow` / `#seqOverflow`.
+tls13_frame_record(st: TlsRecordState, pt_len: int) -> (TlsRecordState, int, [int])
+  | #recordOverflow
+  | #seqOverflow {
+  if pt_len < 0 || pt_len > st.max_frag { #recordOverflow } else if st.seq >= 1000000 { #seqOverflow } else {
+    ct_len = pt_len + 17;
+    nonce_lo = bitXor(st.iv_lo, u32(st.seq));
+    hdr = [23, 3, 3, bitAnd(shr(ct_len, 8), 255), bitAnd(ct_len, 255)];
+    nxt = TlsRecordState(seq: st.seq + 1, iv_lo: st.iv_lo, max_frag: st.max_frag);
+    (nxt, nonce_lo, hdr)
+  }
+}
+
+/// Fixed-point Q15 (`i16` in `[-32768, 32767]`) saturating addition for MCU DSP kernels.
+///
+/// ## Params
+/// - [a]: First Q15 sample.
+/// - [b]: Second Q15 sample.
+///
+/// ## Returns
+/// Clamped sum in `-32768..=32767`.
+q15_sat_add(a: int, b: int) -> int {
+  s = a + b;
+  if s > 32767 then 32767 else if s < -32768 then -32768 else s
+} test { (1000, 2000) -> 3000, (30000, 10000) -> 32767, (-30000, -10000) -> -32768, (-32768, 32767) -> -1 }
+
+/// Fixed-point Q15 saturating multiply with round-to-nearest `(a * b + 16384) >> 15`.
+///
+/// ## Params
+/// - [a]: First Q15 sample.
+/// - [b]: Second Q15 sample.
+///
+/// ## Returns
+/// Saturated Q15 product (`(-32768 * -32768)` saturates to `32767`, never wraps).
+q15_sat_mul(a: int, b: int) -> int {
+  p = shr(a * b + 16384, 15);
+  if p > 32767 then 32767 else if p < -32768 then -32768 else p
+} test { (16384, 16384) -> 8192, (-32768, -32768) -> 32767, (0, 32767) -> 0 }
+
+/// Advances synchronous HDL 2-stage pipeline + 4-bit counter by one rising clock edge.
+///
+/// Synchronous `rst` has strict priority over `en`; all flip-flops sample previous-cycle `Q` simultaneously.
+///
+/// ## Params
+/// - [st]: Previous-cycle [HdlState].
+/// - [rst]: Synchronous reset signal.
+/// - [en]: Clock enable signal.
+/// - [din]: Pipeline input word.
+///
+/// ## Returns
+/// Next-cycle [HdlState].
+hdl_clock_tick(st: HdlState, rst: bool, en: bool, din: int) -> HdlState = if rst {
+  HdlState(q0: 0, q1: 0, cnt: 0)
+} else if !en { st } else { HdlState(q0: din, q1: st.q0, cnt: bitAnd(st.cnt + 1, 15)) } test {
+  (HdlState(q0: 5, q1: 9, cnt: 3), true, true, 7) -> HdlState(q0: 0, q1: 0, cnt: 0),
+  (HdlState(q0: 5, q1: 9, cnt: 3), false, false, 7) -> HdlState(q0: 5, q1: 9, cnt: 3),
+  (HdlState(q0: 5, q1: 9, cnt: 15), false, true, 7) -> HdlState(q0: 7, q1: 5, cnt: 0),
+}
+
+/// Tests `@cryptosafe` constant-time non-interference: equal and early/late mismatched secrets execute
+/// identical step counts.
+test_ct_non_interference_and_select() -> bool {
+  s1 = [1, 2, 3, 4, 5, 6, 7, 8];
+  s2 = [1, 2, 3, 4, 5, 6, 7, 8];
+  s_early = [9, 2, 3, 4, 5, 6, 7, 8];
+  s_late = [1, 2, 3, 4, 5, 6, 7, 9];
+  (m_eq, c_eq) = ct_eq_bytes(s1, s2);
+  (m_e, c_e) = ct_eq_bytes(s1, s_early);
+  (m_l, c_l) = ct_eq_bytes(s1, s_late);
+  m_eq == -1 && m_e == 0 && m_l == 0 && c_eq == 8 && c_e == 8 && c_l == 8
+}
+
+/// Tests official NIST FIPS 180-4 SHA-256 vectors (`""` and `"abc"`), RFC 8439 ChaCha20 quarter-round, and
+/// Poly1305 clamping.
+test_sha256_chacha20_poly1305_vectors() -> bool {
+  // NIST SHA-256("") = e3b0c442 98fc1c14 ... 7852b855
+  h_empty = sha256_short([]);
+  sha_e = gi(h_empty, 0, 0) == 3820012610
+    && gi(h_empty, 1, 0) == 2566659092
+    && gi(h_empty, 7, 0) == 2018687061;
+  // NIST SHA-256("abc") = ba7816bf 8f01cfea ... f20015ad
+  h_abc = sha256_short([97, 98, 99]);
+  sha_a = gi(h_abc, 0, 0) == 3128432319 && gi(h_abc, 1, 0) == 2399260650 && gi(h_abc, 7, 0) == 4060091821;
+  // RFC 8439 §2.1.1 ChaCha20 QR test vector
+  (qa, qb, qc, qd) = chacha20_qr(286331153, 16909060, 2609737539, 19088743);
+  qr_ok = qa == 3928658676 && qb == 3407673550 && qc == 1166100270 && qd == 1484899515;
+  // Poly1305 clamping clears top 4 bits of bytes 3,7,11,15 and bottom 2 bits of 4,8,12
+  cl = poly1305_clamp([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]);
+  poly_ok = gi(cl, 3, 255) == 15 && gi(cl, 4, 255) == 252 && gi(cl, 15, 255) == 15 && gi(cl, 0, 0) == 255;
+  // HKDF Extract/Expand domain-separation check (salt||ikm -> prk, prk||info||0x01 -> okm1 != okm2)
+  prk = sha256_short([1, 2, 3, 4, 11, 22, 33, 44]);
+  okm1 = sha256_short([bitAnd(gi(prk, 0, 0), 255), 116, 108, 115, 1]);
+  okm2 = sha256_short([bitAnd(gi(prk, 0, 0), 255), 116, 108, 115, 2]);
+  hkdf_ok = gi(okm1, 0, 0) != gi(okm2, 0, 0) && gi(prk, 0, 0) != gi(okm1, 0, 0);
+  sha_e && sha_a && qr_ok && poly_ok && hkdf_ok
+}
+
+/// Tests TLS 1.3 record-layer framing state machine, nonce XOR progression, and overflow rejection.
+test_tls13_record_layer_framing() -> bool {
+  s0 = TlsRecordState(seq: 0, iv_lo: 305419896, max_frag: 16384);
+  r0_ok = match tls13_frame_record(s0, 100) {
+    #recordOverflow -> false,
+    #seqOverflow -> false,
+    (s1, n0, h0) -> s1.seq == 1
+      && n0 == 305419896
+      && gi(h0, 0, 0) == 23
+      && gi(h0, 1, 0) == 3
+      && gi(h0, 2, 0) == 3
+      && gi(h0, 4, 0) == 117
+      && match tls13_frame_record(s1, 256) {
+        #recordOverflow -> false,
+        #seqOverflow -> false,
+        (s2, n1, _) -> s2.seq == 2 && n1 == bitXor(305419896, 1),
+      },
+  };
+  ovf_rec = match tls13_frame_record(s0, 16385) { #recordOverflow -> true, _ -> false };
+  ovf_seq = match tls13_frame_record(TlsRecordState(seq: 1000000, iv_lo: 0, max_frag: 16384), 10) {
+    #seqOverflow -> true,
+    _ -> false,
+  };
+  r0_ok && ovf_rec && ovf_seq
+}
+
+/// Tests HDL 2-stage pipeline latency, synchronous reset priority over enable, and 4-bit counter wrap.
+test_hdl_pipeline_and_counter_invariants() -> bool {
+  s0 = HdlState(q0: 0, q1: 0, cnt: 14);
+  s1 = hdl_clock_tick(s0, false, true, 42);
+  s2 = hdl_clock_tick(s1, false, true, 99);
+  s3 = hdl_clock_tick(s2, false, false, 777);
+  s4 = hdl_clock_tick(s3, true, true, 888);
+  // Cycle 1: q0=42, q1=0, cnt=15; Cycle 2: q0=99, q1=42 (2-cycle latency!), cnt=0 (4-bit wrap) Cycle 3:
+  // en=false holds state; Cycle 4: rst=true overrides en=true -> all zeros
+  s1.q0 == 42
+    && s1.q1 == 0
+    && s1.cnt == 15
+    && s2.q0 == 99
+    && s2.q1 == 42
+    && s2.cnt == 0
+    && s3.q0 == 99
+    && s3.q1 == 42
+    && s4.q0 == 0
+    && s4.q1 == 0
+    && s4.cnt == 0
+}

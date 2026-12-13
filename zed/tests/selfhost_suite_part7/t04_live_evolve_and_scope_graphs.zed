@@ -1,0 +1,378 @@
+//! Scope-graph lexical + module resolution (`D < P < I < W` specificity, namespace isolation, import-cycle
+//! termination, ambiguity detection), Euler-tour capture-avoiding rename invariants, and live-patch AST
+//! cursor & dirty-cone minimal invalidation (`PortCaps = []`).
+
+/// Edge label: lexical parent (`P`, specificity rank 1).
+EDGE_P = 1;
+
+/// Edge label: explicit import (`I`, specificity rank 2).
+EDGE_I = 2;
+
+/// Edge label: wildcard import (`W`, specificity rank 3).
+EDGE_W = 3;
+
+/// Namespace tag: value namespace (`0`).
+NS_VAL = 0;
+
+/// Namespace tag: type namespace (`1`).
+NS_TYPE = 1;
+
+/// Declaration binding inside a scope node.
+///
+/// ## Fields
+/// - [scope]: Owning scope ID.
+/// - [ns]: Namespace tag (`NS_VAL` or `NS_TYPE`).
+/// - [name]: Interned name ID.
+/// - [target]: Resolved definition ID.
+struct Decl { scope: int, ns: int, name: int, target: int }
+
+/// Directed labeled edge in a scope graph (`src -> dst`).
+///
+/// ## Fields
+/// - [src]: Source scope ID.
+/// - [dst]: Destination scope ID.
+/// - [label]: Edge label (`EDGE_P`, `EDGE_I`, or `EDGE_W`).
+struct Edge { src: int, dst: int, label: int }
+
+/// Euler-tour interval `[tin, tout]` for a scope or AST tree node.
+struct EulerSpan { tin: int, tout: int }
+
+/// Live-patch AST node with parent pointer, payload, and cached Merkle-style hash.
+struct AstNode { parent: int, val: int, hash: int, dirty: bool }
+
+/// Safe integer read with fallback [def].
+local gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Safe [EulerSpan] read. Returns bitmask `1 << id` for valid scope IDs `0..62`, else `0`.
+local bit_of(id: int) -> int = if id >= 0 && id < 62 then shl(1, id) else 0;
+
+local gspan(xs: [EulerSpan], idx: int) -> EulerSpan = xs[idx]
+  else #outOfBounds -> EulerSpan(tin: -1, tout: -1);
+
+/// Computes deterministic non-cryptographic mixing hash of `(val, child_sum)`.
+///
+/// ## Params
+/// - [val]: Node payload.
+/// - [child_sum]: Combined hash of children.
+///
+/// ## Returns
+/// Deterministic 64-bit hash integer.
+mix_hash(val: int, child_sum: int) -> int = bitXor(
+  val * 1315423911 + child_sum * 2654435761,
+  shr(val, 3),
+) test { (0, 0) -> 0, (1, 0) -> 1315423911, (0, 1) -> 2654435761 }
+
+/// Returns `true` iff scope/node [anc] is an ancestor of (or equal to) [desc] via Euler-tour intervals.
+///
+/// ## Params
+/// - [spans]: Per-node `[tin, tout]` Euler-tour table.
+/// - [anc]: Candidate ancestor node index.
+/// - [child]: Candidate descendant node index.
+///
+/// ## Returns
+/// `true` iff `tin[anc] <= tin[child] && tout[child] <= tout[anc]`.
+euler_is_ancestor(spans: [EulerSpan], anc: int, child: int) -> bool {
+  a = gspan(spans, anc);
+  d = gspan(spans, child);
+  a.tin >= 0 && d.tin >= 0 && a.tin <= d.tin && d.tout <= a.tout
+} test {
+  ([EulerSpan(tin: 0, tout: 5), EulerSpan(tin: 1, tout: 4), EulerSpan(tin: 2, tout: 3)], 0, 2) -> true,
+  ([EulerSpan(tin: 0, tout: 5), EulerSpan(tin: 1, tout: 4), EulerSpan(tin: 2, tout: 3)], 2, 0) -> false,
+  ([EulerSpan(tin: 0, tout: 5), EulerSpan(tin: 1, tout: 2), EulerSpan(tin: 3, tout: 4)], 1, 2) -> false,
+  ([EulerSpan(tin: 0, tout: 5), EulerSpan(tin: 1, tout: 2)], 1, 1) -> true,
+}
+
+/// Checks whether renaming binder at [binder_scope] to [new_name] would be captured by an existing
+/// declaration at [existing_scope] along the path to reference [ref_scope] (upper-bound capture guard).
+///
+/// Capture occurs iff [existing_scope] is a strict descendant of [binder_scope] AND an ancestor of
+/// [ref_scope] (shadowing the renamed binder at [ref_scope]), OR [existing_scope] == [binder_scope].
+///
+/// ## Params
+/// - [spans]: Euler-tour interval table.
+/// - [binder_scope]: Scope owning the binder being renamed.
+/// - [ref_scope]: Scope containing a reference to the binder.
+/// - [existing_scope]: Scope already declaring [new_name].
+///
+/// ## Returns
+/// `true` iff renaming would cause variable capture or duplicate binding.
+rename_would_capture(spans: [EulerSpan], binder_scope: int, ref_scope: int, existing_scope: int) -> bool {
+  if !euler_is_ancestor(spans, binder_scope, ref_scope) { false } else if existing_scope == binder_scope {
+    true
+  } else {
+    euler_is_ancestor(spans, binder_scope, existing_scope)
+      && euler_is_ancestor(spans, existing_scope, ref_scope)
+  }
+} test {
+  (
+    [
+      EulerSpan(tin: 0, tout: 7),
+      EulerSpan(tin: 1, tout: 4),
+      EulerSpan(tin: 2, tout: 3),
+      EulerSpan(tin: 5, tout: 6),
+    ],
+    0,
+    2,
+    1,
+  ) -> true,
+  (
+    [
+      EulerSpan(tin: 0, tout: 7),
+      EulerSpan(tin: 1, tout: 4),
+      EulerSpan(tin: 2, tout: 3),
+      EulerSpan(tin: 5, tout: 6),
+    ],
+    0,
+    2,
+    3,
+  ) -> false,
+  (
+    [
+      EulerSpan(tin: 0, tout: 7),
+      EulerSpan(tin: 1, tout: 4),
+      EulerSpan(tin: 2, tout: 3),
+      EulerSpan(tin: 5, tout: 6),
+    ],
+    1,
+    2,
+    0,
+  ) -> false,
+  ([EulerSpan(tin: 0, tout: 7), EulerSpan(tin: 1, tout: 4)], 1, 1, 1) -> true,
+}
+
+/// Looks up a direct declaration `(scope, ns, name)` in [decls]; returns `-1` if absent or `-2` if duplicate.
+local find_local_decl(decls: [Decl], scope: int, ns: int, name: int) -> int {
+  st = loop i {
+    initial .hit = -1;
+    initial .cnt = 0;
+    while i < decls.len;
+    d = decls[i] else #outOfBounds -> Decl(scope: -1, ns: -1, name: -1, target: -1);
+    m = d.scope == scope && d.ns == ns && d.name == name;
+    hit' = if m then d.target else hit;
+    cnt' = if m then cnt + 1 else cnt;
+  };
+  if st.cnt == 0 then -1 else if st.cnt == 1 then st.hit else -2
+}
+
+/// Resolves `(ns, name)` starting from [start_scope] using cycle-safe bounded specificity search
+/// (`D < P < I < W` via rank `0 < 1 < 2 < 3`).
+///
+/// ## Params
+/// - [decls]: All declarations in the scope graph.
+/// - [edges]: Directed labeled edges.
+/// - [start_scope]: Origin scope ID.
+/// - [ns]: Namespace (`NS_VAL` or `NS_TYPE`).
+/// - [name]: Name ID to resolve.
+///
+/// ## Returns
+/// Target definition ID, `#unresolved`, or `#ambiguous`.
+scope_resolve(decls: [Decl], edges: [Edge], start_scope: int, ns: int, name: int) -> int
+  | #unresolved
+  | #ambiguous {
+  d0 = find_local_decl(decls, start_scope, ns, name);
+  if d0 >= 0 { d0 } else if d0 == -2 { #ambiguous } else {
+    // Cycle-safe BFS tracking visited scopes (bitmask up to 32 scopes) and best specificity rank
+    st = loop step {
+      initial queue = [start_scope];
+      initial ranks = [0];
+      initial q_head = 0;
+      initial visited = bit_of(start_scope);
+      initial .best_rank = 999;
+      initial .best_target = -1;
+      initial .best_count = 0;
+      while q_head < queue.len && step < 64;
+      u = gi(queue, q_head, -1);
+      r = gi(ranks, q_head, 0);
+      q_head' = q_head + 1;
+      upd = loop e {
+        initial .nq = queue;
+        initial .nr = ranks;
+        initial .nv = visited;
+        initial .br = best_rank;
+        initial .bt = best_target;
+        initial .bc = best_count;
+        while e < edges.len;
+        ed = edges[e] else #outOfBounds -> Edge(src: -1, dst: -1, label: 0);
+        if ed.src == u {
+          cand_rank = r * 10 + ed.label;
+          hit = find_local_decl(decls, ed.dst, ns, name);
+          if hit >= 0 {
+            if cand_rank < br {
+              br' = cand_rank;
+              bt' = hit;
+              bc' = 1;
+            } else if cand_rank == br && hit != bt {
+              bc' = bc + 1;
+            };
+          };
+          bit = bit_of(ed.dst);
+          if bitAnd(nv, bit) == 0 {
+            nv' = bitOr(nv, bit);
+            nq' = nq.push(ed.dst);
+            nr' = nr.push(cand_rank);
+          };
+        };
+      };
+      queue' = upd.nq;
+      ranks' = upd.nr;
+      visited' = upd.nv;
+      best_rank' = upd.br;
+      best_target' = upd.bt;
+      best_count' = upd.bc;
+    };
+    if st.best_count == 0 then #unresolved else if st.best_count == 1 then st.best_target else #ambiguous
+  }
+}
+
+/// Applies a live-patch edit at leaf [leaf_idx] (setting `val = new_val`) and marks ONLY the ancestor spine
+/// (dirty cone) up to the root, preserving untouched sibling hashes.
+///
+/// ## Params
+/// - [nodes]: Flat AST node array (`parent == -1` for root).
+/// - [leaf_idx]: Edited leaf index.
+/// - [new_val]: Replacement leaf payload.
+///
+/// ## Returns
+/// Updated `[AstNode]` array with minimal dirty cone marked and ancestor hashes recomputed.
+live_patch_leaf(nodes: [AstNode], leaf_idx: int, new_val: int) -> [AstNode] {
+  // Build dirty mask along ancestor spine from leaf_idx to root
+  dmask = loop step {
+    initial cur = leaf_idx;
+    initial .mask = 0;
+    while cur >= 0 && cur < nodes.len && step < 32;
+    mask' = bitOr(mask, bit_of(cur));
+    nd = nodes[cur] else #outOfBounds -> AstNode(parent: -1, val: 0, hash: 0, dirty: false);
+    cur' = nd.parent;
+  }.mask;
+  loop i {
+    initial .out: [AstNode] = [];
+    while i < nodes.len;
+    nd = nodes[i] else #outOfBounds -> AstNode(parent: -1, val: 0, hash: 0, dirty: false);
+    is_d = bitAnd(dmask, shl(1, i)) != 0;
+    nv = if i == leaf_idx then new_val else nd.val;
+    nh = if is_d then mix_hash(nv, nd.hash + 1) else nd.hash;
+    out' = out.push(AstNode(parent: nd.parent, val: nv, hash: nh, dirty: is_d));
+  }.out
+}
+
+/// Counts how many nodes in [nodes] have `dirty == true`.
+///
+/// ## Params
+/// - [nodes]: AST node array.
+///
+/// ## Returns
+/// Count of dirty nodes.
+count_dirty(nodes: [AstNode]) -> int = loop i {
+  initial .c = 0;
+  while i < nodes.len;
+  nd = nodes[i] else #outOfBounds -> AstNode(parent: -1, val: 0, hash: 0, dirty: false);
+  c' = c + (if nd.dirty then 1 else 0);
+}.c test {
+  [AstNode(parent: -1, val: 0, hash: 0, dirty: false), AstNode(parent: 0, val: 1, hash: 1, dirty: true)] -> 1,
+  [AstNode(parent: -1, val: 0, hash: 0, dirty: true), AstNode(parent: 0, val: 1, hash: 1, dirty: true)] -> 2,
+  [] -> 0,
+}
+
+/// Tests scope-graph `D < P < I < W` specificity, shadowing, and namespace (`NS_VAL` vs `NS_TYPE`) isolation.
+test_scope_graph_specificity_and_namespace_isolation() -> bool {
+  // Scopes: 0=block ->P 1=fn ->I 2=modA, 1 ->W 3=modB
+  edges = [
+    Edge(src: 0, dst: 1, label: EDGE_P),
+    Edge(src: 1, dst: 2, label: EDGE_I),
+    Edge(src: 1, dst: 3, label: EDGE_W),
+  ];
+  decls = [
+    Decl(scope: 0, ns: NS_VAL, name: 1, target: 100),
+    Decl(scope: 1, ns: NS_VAL, name: 1, target: 101),
+    Decl(scope: 1, ns: NS_TYPE, name: 1, target: 201),
+    Decl(scope: 2, ns: NS_VAL, name: 2, target: 102),
+    Decl(scope: 3, ns: NS_VAL, name: 2, target: 103),
+    Decl(scope: 3, ns: NS_VAL, name: 3, target: 104),
+  ];
+  // Local D beats parent P
+  r_d = match scope_resolve(decls, edges, 0, NS_VAL, 1) { 100 -> true, _ -> false };
+  // Type namespace is isolated from Value namespace (resolves to 201 in parent scope 1)
+  r_ty = match scope_resolve(decls, edges, 0, NS_TYPE, 1) { 201 -> true, _ -> false };
+  // Explicit import I beats wildcard W
+  r_iw = match scope_resolve(decls, edges, 0, NS_VAL, 2) { 102 -> true, _ -> false };
+  // Wildcard W resolves when no closer binding exists
+  r_w = match scope_resolve(decls, edges, 0, NS_VAL, 3) { 104 -> true, _ -> false };
+  // Unknown name fails closed with #unresolved
+  r_un = match scope_resolve(decls, edges, 0, NS_VAL, 99) { #unresolved -> true, _ -> false };
+  r_d && r_ty && r_iw && r_w && r_un
+}
+
+/// Tests import-cycle termination and equal-rank `#ambiguous` wildcard conflict detection.
+test_scope_graph_cycles_and_ambiguity() -> bool {
+  // Cycle 0 ->I 1 ->I 0, plus two equal-rank wildcard imports 0 ->W 2 and 0 ->W 3
+  edges = [
+    Edge(src: 0, dst: 1, label: EDGE_I),
+    Edge(src: 1, dst: 0, label: EDGE_I),
+    Edge(src: 0, dst: 2, label: EDGE_W),
+    Edge(src: 0, dst: 3, label: EDGE_W),
+  ];
+  decls = [
+    Decl(scope: 2, ns: NS_VAL, name: 7, target: 500),
+    Decl(scope: 3, ns: NS_VAL, name: 7, target: 501),
+  ];
+  // Cycle must terminate cleanly with #unresolved for missing name 42
+  cyc_ok = match scope_resolve(decls, edges, 0, NS_VAL, 42) { #unresolved -> true, _ -> false };
+  // Equal-rank distinct targets in 2 and 3 must report #ambiguous
+  amb_ok = match scope_resolve(decls, edges, 0, NS_VAL, 7) { #ambiguous -> true, _ -> false };
+  cyc_ok && amb_ok
+}
+
+/// Tests Euler-tour capture-avoiding rename invariants including upper-bound shadowing capture.
+test_euler_tour_capture_avoiding_rename() -> bool {
+  // Tree: 0(root [0,9]) -> 1(outer [1,8]) -> 2(inner [2,5]) -> 3(ref [3,4]), plus sibling 4([6,7])
+  spans = [
+    EulerSpan(tin: 0, tout: 9),
+    EulerSpan(tin: 1, tout: 8),
+    EulerSpan(tin: 2, tout: 5),
+    EulerSpan(tin: 3, tout: 4),
+    EulerSpan(tin: 6, tout: 7),
+  ];
+  // Intervening scope 2 declaring new_name captures binder 1 referenced in 3 -> true
+  cap_mid = rename_would_capture(spans, 1, 3, 2);
+  // Existing decl at exact ref scope 3 also captures -> true
+  cap_ref = rename_would_capture(spans, 1, 3, 3);
+  // Existing decl at binder scope 1 is duplicate binding -> true
+  cap_dup = rename_would_capture(spans, 1, 3, 1);
+  // Sibling scope 4 is disjoint from path 1->2->3 -> safe (false)!
+  safe_sib = !rename_would_capture(spans, 1, 3, 4);
+  // Enclosing scope 0 outside binder 1 does NOT capture binder 1's own references -> safe (false)!
+  safe_outer = !rename_would_capture(spans, 1, 3, 0);
+  cap_mid && cap_ref && cap_dup && safe_sib && safe_outer
+}
+
+/// Tests live-patch AST cursor dirty-cone minimal invalidation (untouched siblings keep cached hashes).
+test_live_patch_dirty_cone_minimal_invalidation() -> bool {
+  // Binary tree: 0(root), 1(left, p=0), 2(right, p=0), 3(ll, p=1), 4(lr, p=1), 5(rl, p=2), 6(rr, p=2)
+  nodes = [
+    AstNode(parent: -1, val: 0, hash: 10, dirty: false),
+    AstNode(parent: 0, val: 1, hash: 11, dirty: false),
+    AstNode(parent: 0, val: 2, hash: 12, dirty: false),
+    AstNode(parent: 1, val: 3, hash: 13, dirty: false),
+    AstNode(parent: 1, val: 4, hash: 14, dirty: false),
+    AstNode(parent: 2, val: 5, hash: 15, dirty: false),
+    AstNode(parent: 2, val: 6, hash: 16, dirty: false),
+  ];
+  // Edit leaf 3 -> ONLY {3, 1, 0} (3 of 7 nodes) become dirty; {2, 4, 5, 6} keep exact hashes!
+  patched = live_patch_leaf(nodes, 3, 99);
+  n2 = patched[2] else #outOfBounds -> AstNode(parent: -1, val: 0, hash: 0, dirty: true);
+  n4 = patched[4] else #outOfBounds -> AstNode(parent: -1, val: 0, hash: 0, dirty: true);
+  n5 = patched[5] else #outOfBounds -> AstNode(parent: -1, val: 0, hash: 0, dirty: true);
+  n6 = patched[6] else #outOfBounds -> AstNode(parent: -1, val: 0, hash: 0, dirty: true);
+  n3 = patched[3] else #outOfBounds -> AstNode(parent: -1, val: 0, hash: 0, dirty: false);
+  count_dirty(patched) == 3
+    && n3.val == 99
+    && n3.dirty
+    && !n2.dirty
+    && n2.hash == 12
+    && !n4.dirty
+    && n4.hash == 14
+    && !n5.dirty
+    && n5.hash == 15
+    && !n6.dirty
+    && n6.hash == 16
+}

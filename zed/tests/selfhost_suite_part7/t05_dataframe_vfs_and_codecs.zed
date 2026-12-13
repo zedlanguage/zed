@@ -1,0 +1,398 @@
+//! Tabular DataFrame filter/groupby/join/agg parity, CSV/TSV/NDJSON round-trip, capability-confined VFS path
+//! normalization & traversal (`..`/symlink escape) rejection, and RLE/LZ-style lossless compression
+//! round-trip (`PortCaps = []`).
+
+/// Columnar 3-column integer DataFrame (`id`, `grp`, `val`).
+struct DataFrame { id: [int], grp: [int], val: [int] }
+
+/// Right-hand join table (`id`, `bonus`).
+struct JoinTable { id: [int], bonus: [int] }
+
+/// Safe integer read with fallback [def].
+local gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Safe byte-array equality helper.
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+  && loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = gi(a, i, -1) == gi(b, i, -2);
+  }.ok;
+
+/// Filters [df] keeping rows where `val >= [min_val]`.
+///
+/// ## Params
+/// - [df]: Input DataFrame.
+/// - [min_val]: Minimum inclusive value threshold.
+///
+/// ## Returns
+/// Filtered [DataFrame].
+df_filter_ge(df: DataFrame, min_val: int) -> DataFrame {
+  st = loop i {
+    initial .id: [int] = [];
+    initial .grp: [int] = [];
+    initial .val: [int] = [];
+    while i < df.id.len;
+    v = gi(df.val, i, 0);
+    if v >= min_val {
+      id' = id.push(gi(df.id, i, 0));
+      grp' = grp.push(gi(df.grp, i, 0));
+      val' = val.push(v);
+    };
+  };
+  DataFrame(id: st.id, grp: st.grp, val: st.val)
+}
+
+/// Computes group-by sum over groups `0..num_groups`.
+///
+/// ## Params
+/// - [df]: Input DataFrame.
+/// - [num_groups]: Number of dense group buckets `0..num_groups`.
+///
+/// ## Returns
+/// Array of per-group sums.
+df_groupby_sum(df: DataFrame, num_groups: int) -> [int] = loop g {
+  initial .out: [int] = [];
+  while g < num_groups;
+  s = loop i {
+    initial .acc = 0;
+    while i < df.id.len;
+    acc' = acc + (if gi(df.grp, i, -1) == g then gi(df.val, i, 0) else 0);
+  }.acc;
+  out' = out.push(s);
+}.out;
+
+/// Computes inner join `df.id == jt.id` summing `df.val + jt.bonus` across all matched pairs.
+///
+/// ## Params
+/// - [df]: Left DataFrame.
+/// - [jt]: Right [JoinTable].
+///
+/// ## Returns
+/// Pair `(matched_rows, total_sum)`.
+df_inner_join_agg(df: DataFrame, jt: JoinTable) -> (int, int) {
+  st = loop i {
+    initial .cnt = 0;
+    initial .tot = 0;
+    while i < df.id.len;
+    lid = gi(df.id, i, -1);
+    lv = gi(df.val, i, 0);
+    sub = loop j {
+      initial .c = cnt;
+      initial .t = tot;
+      while j < jt.id.len;
+      if gi(jt.id, j, -2) == lid {
+        c' = c + 1;
+        t' = t + lv + gi(jt.bonus, j, 0);
+      };
+    };
+    cnt' = sub.c;
+    tot' = sub.t;
+  };
+  (st.cnt, st.tot)
+}
+
+/// Formats non-negative integer [n] into decimal ASCII string.
+local int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
+  digits = loop {
+    initial cur = n;
+    initial .ds: [int] = [];
+    while cur > 0;
+    ds' = ds.push(48 + cur mod 10);
+    cur' = cur div 10;
+  }.ds;
+  loop i {
+    initial .s = "";
+    while i < digits.len;
+    d = gi(digits, digits.len - 1 - i, 48);
+    ch = if d >= 48 && d <= 57 then from_codepoint(d) else "0";
+    s' = s ++ ch;
+  }.s
+};
+
+/// Parses a non-negative ASCII integer from [bs] starting at [pos], returning `(val, next_pos)` or
+/// `#parseError`. Safe byte index into `Bytes` with fallback.
+local gb(bs: Bytes, idx: int, def: int) -> int = bs[idx] else #outOfBounds -> def;
+
+local parse_dec_at(bs: Bytes, pos: int) -> (int, int) | #parseError {
+  if pos >= bs.len { #parseError } else {
+    st = loop {
+      initial .p = pos;
+      initial .v = 0;
+      initial .any = false;
+      while p < bs.len;
+      c = gb(bs, p, 0);
+      if c < 48 || c > 57 {
+        break;
+      };
+      v' = v * 10 + (c - 48);
+      p' = p + 1;
+      any' = true;
+    };
+    if !st.any then #parseError else (st.v, st.p)
+  }
+}
+
+/// Encodes one `(id, grp, val)` row in CSV (`sep = ","`), TSV (`sep = "\t"`), or NDJSON (`mode = 2`).
+///
+/// ## Params
+/// - [id]: Row ID (`>= 0`).
+/// - [grp]: Group ID (`>= 0`).
+/// - [val]: Row value (`>= 0`).
+/// - [mode]: `0` = CSV, `1` = TSV, `2` = NDJSON.
+///
+/// ## Returns
+/// Encoded single-line record string.
+encode_record(id: int, grp: int, val: int, mode: int) -> Utf8String = if mode == 0 {
+  int_to_dec(id) ++ "," ++ int_to_dec(grp) ++ "," ++ int_to_dec(val)
+} else if mode == 1 { int_to_dec(id) ++ "\t" ++ int_to_dec(grp) ++ "\t" ++ int_to_dec(val) } else {
+  "{\"id\":" ++ int_to_dec(id) ++ ",\"g\":" ++ int_to_dec(grp) ++ ",\"v\":" ++ int_to_dec(val) ++ "}"
+} test {
+  (1, 2, 30, 0) -> "1,2,30",
+  (1, 2, 30, 1) -> "1\t2\t30",
+  (1, 2, 30, 2) -> "{\"id\":1,\"g\":2,\"v\":30}",
+}
+
+/// Decodes a CSV (`sep = 44`) or TSV (`sep = 9`) 3-column non-negative integer row.
+///
+/// ## Params
+/// - [line]: Input line string.
+/// - [sep]: ASCII delimiter byte (`44` for comma, `9` for tab).
+///
+/// ## Returns
+/// Triple `(id, grp, val)` or `#parseError`.
+decode_delim_row(line: Utf8String, sep: int) -> (int, int, int) | #parseError {
+  bs = line.bytes();
+  match parse_dec_at(bs, 0) {
+    #parseError -> #parseError,
+    (a, p1) -> if gb(bs, p1, -1) != sep { #parseError } else {
+      match parse_dec_at(bs, p1 + 1) {
+        #parseError -> #parseError,
+        (b, p2) -> if gb(bs, p2, -1) != sep { #parseError } else {
+          match parse_dec_at(bs, p2 + 1) {
+            #parseError -> #parseError,
+            (c, p3) -> if p3 != bs.len then #parseError else (a, b, c),
+          }
+        },
+      }
+    },
+  }
+} test {
+  ("7,2,42", 44) -> (7, 2, 42),
+  ("10\t3\t99", 9) -> (10, 3, 99),
+  ("7,2", 44) -> #parseError,
+  ("7,x,42", 44) -> #parseError,
+}
+
+/// Capability-confined VFS path normalizer over path segment tokens (`-1 = ".."`, `0 = "."`, `>0 = dir_id`,
+/// `-2 = NUL/invalid`, `-3 = symlink_outside_root`).
+///
+/// ## Params
+/// - [segs]: Tokenized path segments relative to sandbox root.
+///
+/// ## Returns
+/// Canonicalized segment stack, or `#pathEscape` / `#invalidPath` / `#symlinkEscape`.
+vfs_normalize_confined(segs: [int]) -> [int] | #pathEscape | #invalidPath | #symlinkEscape {
+  st = loop i {
+    initial .stack: [int] = [];
+    initial .err = 0;
+    while i < segs.len && err == 0;
+    t = gi(segs, i, 0);
+    if t == -2 {
+      err' = 2;
+    } else if t == -3 {
+      err' = 3;
+    } else if t == -1 {
+      if stack.len == 0 {
+        err' = 1;
+      } else {
+        stack' = loop k {
+          initial .ns: [int] = [];
+          while k < stack.len - 1;
+          ns' = ns.push(gi(stack, k, 0));
+        }.ns;
+      };
+    } else if t != 0 {
+      stack' = stack.push(t);
+    };
+  };
+  if st.err == 1 { #pathEscape } else if st.err == 2 { #invalidPath } else if st.err == 3 {
+    #symlinkEscape
+  } else { st.stack }
+} test {
+  [1, 0, 2, -1, 3] -> [1, 3],
+  [1, -1, -1] -> #pathEscape,
+  [1, -2, 2] -> #invalidPath,
+  [1, -3, 2] -> #symlinkEscape,
+  [0, 0] -> [],
+}
+
+/// Run-Length Encodes byte array [inp] into alternating `[count, byte, ...]` pairs (`count in 1..=255`).
+///
+/// ## Params
+/// - [inp]: Input byte array.
+///
+/// ## Returns
+/// RLE-encoded byte array.
+rle_encode(inp: [int]) -> [int] {
+  n = inp.len;
+  loop {
+    initial pos = 0;
+    initial .out: [int] = [];
+    while pos < n;
+    b = gi(inp, pos, 0);
+    run = loop {
+      initial .c = 1;
+      while pos + c < n && c < 255 && gi(inp, pos + c, -1) == b;
+      c' = c + 1;
+    }.c;
+    out' = out.push(run).push(b);
+    pos' = pos + run;
+  }.out
+}
+
+/// Decodes RLE byte array `[count, byte, ...]`, rejecting odd length or zero-count runs (`#corruptStream`).
+///
+/// ## Params
+/// - [enc]: Encoded RLE stream.
+///
+/// ## Returns
+/// Decoded raw byte array, or `#corruptStream`.
+rle_decode(enc: [int]) -> [int] | #corruptStream {
+  if enc.len mod 2 != 0 { #corruptStream } else {
+    st = loop {
+      initial i = 0;
+      initial .out: [int] = [];
+      initial .bad = false;
+      while i < enc.len && !bad;
+      cnt = gi(enc, i, 0);
+      b = gi(enc, i + 1, 0);
+      if cnt <= 0 || cnt > 255 {
+        bad' = true;
+      } else {
+        out' = loop k {
+          initial .o = out;
+          while k < cnt;
+          o' = o.push(b);
+        }.o;
+      };
+      i' = i + 2;
+    };
+    if st.bad then #corruptStream else st.out
+  }
+} test {
+  [3, 65, 2, 66] -> [65, 65, 65, 66, 66],
+  [1, 9] -> [9],
+  [3, 65, 2] -> #corruptStream,
+  [0, 65] -> #corruptStream,
+}
+
+/// Minimal LZ77 token stream decoder (`tag=0: literal byte`, `tag=1: back-ref (dist, len)`).
+///
+/// ## Params
+/// - [tokens]: Flat token stream.
+///
+/// ## Returns
+/// Reconstructed byte array, or `#corruptStream` on out-of-window back-reference.
+lz_decode(tokens: [int]) -> [int] | #corruptStream {
+  st = loop {
+    initial pos = 0;
+    initial .out: [int] = [];
+    initial .bad = false;
+    while pos < tokens.len && !bad;
+    tag = gi(tokens, pos, -1);
+    if tag == 0 {
+      if pos + 1 >= tokens.len {
+        bad' = true;
+      } else {
+        out' = out.push(gi(tokens, pos + 1, 0));
+        pos' = pos + 2;
+      };
+    } else if tag == 1 {
+      if pos + 2 >= tokens.len {
+        bad' = true;
+      } else {
+        dist = gi(tokens, pos + 1, 0);
+        mlen = gi(tokens, pos + 2, 0);
+        if dist <= 0 || dist > out.len || mlen <= 0 {
+          bad' = true;
+        } else {
+          out' = loop k {
+            initial .o = out;
+            while k < mlen;
+            o' = o.push(gi(o, o.len - dist, 0));
+          }.o;
+          pos' = pos + 3;
+        };
+      };
+    } else {
+      bad' = true;
+    };
+  };
+  if st.bad then #corruptStream else st.out
+}
+
+/// Tests DataFrame filter, group-by sum, and inner-join aggregation parity.
+test_dataframe_filter_groupby_and_join() -> bool {
+  df = DataFrame(id: [1, 2, 3, 4, 5], grp: [0, 1, 0, 2, 1], val: [10, 5, 25, 30, 15]);
+  filt = df_filter_ge(df, 10);
+  gs = df_groupby_sum(filt, 3);
+  jt = JoinTable(id: [1, 3, 5, 99], bonus: [100, 200, 300, 999]);
+  (jcnt, jtot) = df_inner_join_agg(filt, jt);
+  // Filtered rows: (1,0,10), (3,0,25), (4,2,30), (5,1,15) Group sums: g0=35, g1=15, g2=30; Joined: id 1
+  // (110), 3 (225), 5 (315) -> cnt=3, tot=650
+  filt.id.len == 4
+    && gi(gs, 0, -1) == 35
+    && gi(gs, 1, -1) == 15
+    && gi(gs, 2, -1) == 30
+    && jcnt == 3
+    && jtot == 650
+}
+
+/// Tests CSV, TSV, and NDJSON record round-trip and malformed-row rejection.
+test_csv_tsv_ndjson_roundtrip_and_errors() -> bool {
+  csv = encode_record(42, 7, 1024, 0);
+  tsv = encode_record(42, 7, 1024, 1);
+  ndj = encode_record(42, 7, 1024, 2);
+  csv_ok = match decode_delim_row(csv, 44) { (42, 7, 1024) -> true, _ -> false };
+  tsv_ok = match decode_delim_row(tsv, 9) { (42, 7, 1024) -> true, _ -> false };
+  bad_ok = match decode_delim_row("42,bad,1024", 44) { #parseError -> true, _ -> false };
+  ndj_ok = ndj == "{\"id\":42,\"g\":7,\"v\":1024}";
+  csv_ok && tsv_ok && bad_ok && ndj_ok
+}
+
+/// Tests capability-confined VFS normalization and rejection of `..` escapes, NUL bytes, and symlink escapes.
+test_vfs_confined_normalization_and_escape_rejection() -> bool {
+  // /10/./20/../30 -> [10, 30]
+  norm_ok = match vfs_normalize_confined([10, 0, 20, -1, 30]) {
+    #pathEscape -> false,
+    #invalidPath -> false,
+    #symlinkEscape -> false,
+    st -> bytes_eq(st, [10, 30]),
+  };
+  // /10/../../etc -> #pathEscape
+  esc_ok = match vfs_normalize_confined([10, -1, -1, 99]) { #pathEscape -> true, _ -> false };
+  // NUL byte -> #invalidPath
+  nul_ok = match vfs_normalize_confined([10, -2, 20]) { #invalidPath -> true, _ -> false };
+  // Symlink outside root -> #symlinkEscape
+  sym_ok = match vfs_normalize_confined([10, -3]) { #symlinkEscape -> true, _ -> false };
+  norm_ok && esc_ok && nul_ok && sym_ok
+}
+
+/// Tests RLE and LZ77 lossless compression round-trips (including overlapping back-refs) and corrupt-stream
+/// rejection.
+test_rle_and_lz_lossless_roundtrip_and_errors() -> bool {
+  raw = [65, 65, 65, 65, 66, 67, 67, 65, 65, 65];
+  enc = rle_encode(raw);
+  rle_ok = match rle_decode(enc) { #corruptStream -> false, dec -> bytes_eq(dec, raw) && enc.len < raw.len };
+  empty_ok = match rle_decode(rle_encode([])) { #corruptStream -> false, dec -> dec.len == 0 };
+  rle_bad = match rle_decode([0, 65]) { #corruptStream -> true, _ -> false };
+  // LZ77 overlapping run: lit 'A', lit 'B', backref(dist=2, len=6) -> "ABABABAB"
+  lz_ok = match lz_decode([0, 65, 0, 66, 1, 2, 6]) {
+    #corruptStream -> false,
+    dec -> bytes_eq(dec, [65, 66, 65, 66, 65, 66, 65, 66]),
+  };
+  // Out-of-window back-ref fails closed
+  lz_bad = match lz_decode([0, 65, 1, 5, 2]) { #corruptStream -> true, _ -> false };
+  rle_ok && empty_ok && rle_bad && lz_ok && lz_bad
+}

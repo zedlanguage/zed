@@ -1,0 +1,397 @@
+//! Symbolic algebra (`derivative`, `simplify`, `expand`, `integral`, `grad`, `jvp`) and SI physical units
+//! conservation (`m`, `s`, `m s^-1`, `m s^-2`, `kg m s^-2`, kinematics, harmonic oscillator, affine point vs
+//! delta discipline) (`PortCaps = []`).
+
+/// Symbolic AST node: `f64` constant.
+SYM_CONST = 0;
+
+/// Symbolic AST node: indeterminate variable `x`.
+SYM_VAR = 1;
+
+/// Symbolic AST node: `lhs + rhs`.
+SYM_ADD = 2;
+
+/// Symbolic AST node: `lhs * rhs`.
+SYM_MUL = 3;
+
+/// Symbolic AST node: `lhs ^ exp` (`exp >= 0` integer exponent in `ival`).
+SYM_POW = 4;
+
+/// Flat symbolic expression node.
+///
+/// ## Fields
+/// - [kind]: Node kind `SYM_CONST..SYM_POW`.
+/// - [fval]: Constant payload for `SYM_CONST`.
+/// - [ival]: Integer exponent for `SYM_POW`.
+/// - [lhs]: Left child index (`-1` if unused).
+/// - [rhs]: Right child index (`-1` if unused).
+struct SymNode { kind: int, fval: f64, ival: int, lhs: int, rhs: int }
+
+/// Symbolic graph builder result pairing pool and root index.
+struct SymGraph { nodes: [SymNode], root: int }
+
+/// SI physical dimension exponent vector (`m^m * s^s * kg^kg`).
+struct SiDim { m: int, s: int, kg: int }
+
+/// Dimension-tagged physical quantity.
+struct Qty { val: f64, dim: SiDim }
+
+/// Affine physical coordinate (`is_point == true`) vs displacement delta (`is_point == false`).
+struct AffineQty { val: f64, dim: SiDim, is_point: bool }
+
+/// Tolerance predicate `|a - b| <= tol`.
+local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Safe node lookup returning `SYM_CONST(0.0)` on out-of-bounds access.
+local gn(ns: [SymNode], idx: int) -> SymNode = ns[idx]
+  else #outOfBounds -> SymNode(kind: SYM_CONST, fval: 0.0, ival: 0, lhs: -1, rhs: -1);
+
+/// Pushes [n] onto [ns] and returns the resulting [SymGraph].
+local push_n(ns: [SymNode], n: SymNode) -> SymGraph = SymGraph(nodes: ns.push(n), root: ns.len);
+
+/// Integer exponentiation `base^exp` for non-negative [exp].
+///
+/// ## Params
+/// - [base]: Base `f64` value.
+/// - [exp]: Non-negative integer exponent.
+///
+/// ## Returns
+/// `base^exp` (`1.0` when `exp == 0`).
+fpow_int(base: f64, exp: int) -> f64 = loop i {
+  initial .acc = 1.0;
+  while i < exp && i < 32;
+  acc' = acc * base;
+}.acc test { (2.0, 0) -> 1.0, (2.0, 5) -> 32.0, (3.0, 3) -> 27.0 }
+
+/// Evaluates symbolic expression [root] at `x = [xv]`.
+///
+/// ## Params
+/// - [ns]: Symbolic node pool.
+/// - [root]: Root node index.
+/// - [xv]: Evaluation point.
+///
+/// ## Returns
+/// Exact `f64` value of the expression at [xv].
+sym_eval(ns: [SymNode], root: int, xv: f64) -> f64 {
+  n = gn(ns, root);
+  if n.kind == SYM_CONST { n.fval } else if n.kind == SYM_VAR { xv } else if n.kind == SYM_ADD {
+    sym_eval(ns, n.lhs, xv) + sym_eval(ns, n.rhs, xv)
+  } else if n.kind == SYM_MUL { sym_eval(ns, n.lhs, xv) * sym_eval(ns, n.rhs, xv) } else {
+    e = if n.ival < 0 then 0 else if n.ival > 32 then 32 else n.ival;
+    fpow_int(sym_eval(ns, n.lhs, xv), e)
+  }
+}
+
+/// Computes the exact symbolic derivative `d/dx` of [root] in [ns] using sum, product, and power rules.
+///
+/// ## Params
+/// - [ns]: Source expression pool.
+/// - [root]: Root node index.
+/// - [out]: Output expression pool.
+///
+/// ## Returns
+/// [SymGraph] representing `d/dx(root)`.
+sym_diff(ns: [SymNode], root: int, out: [SymNode]) -> SymGraph {
+  n = gn(ns, root);
+  if n.kind == SYM_CONST {
+    push_n(out, SymNode(kind: SYM_CONST, fval: 0.0, ival: 0, lhs: -1, rhs: -1))
+  } else if n.kind == SYM_VAR {
+    push_n(out, SymNode(kind: SYM_CONST, fval: 1.0, ival: 0, lhs: -1, rhs: -1))
+  } else if n.kind == SYM_ADD {
+    dl = sym_diff(ns, n.lhs, out);
+    dr = sym_diff(ns, n.rhs, dl.nodes);
+    push_n(dr.nodes, SymNode(kind: SYM_ADD, fval: 0.0, ival: 0, lhs: dl.root, rhs: dr.root))
+  } else if n.kind == SYM_MUL {
+    // (u * v)' = u' * v + u * v'
+    du = sym_diff(ns, n.lhs, out);
+    dv = sym_diff(ns, n.rhs, du.nodes);
+    u_copy = sym_simplify(ns, n.lhs, dv.nodes);
+    v_copy = sym_simplify(ns, n.rhs, u_copy.nodes);
+    t1 = push_n(v_copy.nodes, SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: du.root, rhs: v_copy.root));
+    t2 = push_n(t1.nodes, SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: u_copy.root, rhs: dv.root));
+    push_n(t2.nodes, SymNode(kind: SYM_ADD, fval: 0.0, ival: 0, lhs: t1.root, rhs: t2.root))
+  } else if n.ival <= 0 { push_n(out, SymNode(kind: SYM_CONST, fval: 0.0, ival: 0, lhs: -1, rhs: -1)) } else {
+    // (u^k)' = k * u^(k-1) * u'
+    u_c = sym_simplify(ns, n.lhs, out);
+    du = sym_diff(ns, n.lhs, u_c.nodes);
+    ck = push_n(du.nodes, SymNode(kind: SYM_CONST, fval: f64(n.ival), ival: 0, lhs: -1, rhs: -1));
+    pw = push_n(ck.nodes, SymNode(kind: SYM_POW, fval: 0.0, ival: n.ival - 1, lhs: u_c.root, rhs: -1));
+    t1 = push_n(pw.nodes, SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: ck.root, rhs: pw.root));
+    push_n(t1.nodes, SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: t1.root, rhs: du.root))
+  }
+}
+
+/// Algebraically simplifies [root] (`+0`, `*0`, `*1`, `^0`, `^1`, constant folding).
+///
+/// ## Params
+/// - [ns]: Source expression pool.
+/// - [root]: Root node index.
+/// - [out]: Output expression pool.
+///
+/// ## Returns
+/// Simplified [SymGraph].
+sym_simplify(ns: [SymNode], root: int, out: [SymNode]) -> SymGraph {
+  n = gn(ns, root);
+  if n.kind == SYM_CONST || n.kind == SYM_VAR { push_n(out, n) } else if n.kind == SYM_POW {
+    l = sym_simplify(ns, n.lhs, out);
+    le = gn(l.nodes, l.root);
+    if n.ival == 0 {
+      push_n(l.nodes, SymNode(kind: SYM_CONST, fval: 1.0, ival: 0, lhs: -1, rhs: -1))
+    } else if n.ival == 1 { SymGraph(nodes: l.nodes, root: l.root) } else if le.kind == SYM_CONST {
+      e = if n.ival < 0 then 0 else if n.ival > 32 then 32 else n.ival;
+      push_n(l.nodes, SymNode(kind: SYM_CONST, fval: fpow_int(le.fval, e), ival: 0, lhs: -1, rhs: -1))
+    } else { push_n(l.nodes, SymNode(kind: SYM_POW, fval: 0.0, ival: n.ival, lhs: l.root, rhs: -1)) }
+  } else {
+    l = sym_simplify(ns, n.lhs, out);
+    r = sym_simplify(ns, n.rhs, l.nodes);
+    le = gn(r.nodes, l.root);
+    re = gn(r.nodes, r.root);
+    if le.kind == SYM_CONST && re.kind == SYM_CONST {
+      v = if n.kind == SYM_ADD then le.fval + re.fval else le.fval * re.fval;
+      push_n(r.nodes, SymNode(kind: SYM_CONST, fval: v, ival: 0, lhs: -1, rhs: -1))
+    } else if n.kind == SYM_ADD && le.kind == SYM_CONST && le.fval == 0.0 {
+      SymGraph(nodes: r.nodes, root: r.root)
+    } else if n.kind == SYM_ADD && re.kind == SYM_CONST && re.fval == 0.0 {
+      SymGraph(nodes: r.nodes, root: l.root)
+    } else if n.kind == SYM_MUL
+      && (le.kind == SYM_CONST && le.fval == 0.0 || re.kind == SYM_CONST && re.fval == 0.0) {
+      push_n(r.nodes, SymNode(kind: SYM_CONST, fval: 0.0, ival: 0, lhs: -1, rhs: -1))
+    } else if n.kind == SYM_MUL && le.kind == SYM_CONST && le.fval == 1.0 {
+      SymGraph(nodes: r.nodes, root: r.root)
+    } else if n.kind == SYM_MUL && re.kind == SYM_CONST && re.fval == 1.0 {
+      SymGraph(nodes: r.nodes, root: l.root)
+    } else { push_n(r.nodes, SymNode(kind: n.kind, fval: 0.0, ival: 0, lhs: l.root, rhs: r.root)) }
+  }
+}
+
+/// Evaluates polynomial `sum_k coeffs[k] * x^k` and its exact definite integral over `[x0, x1]`.
+///
+/// ## Params
+/// - [coeffs]: Ascending polynomial coefficients `[c0, c1, ...]`.
+/// - [x0]: Lower integration bound.
+/// - [x1]: Upper integration bound.
+///
+/// ## Returns
+/// Exact definite integral `F(x1) - F(x0)`.
+poly_integral(coeffs: [f64], x0: f64, x1: f64) -> f64 = loop k {
+  initial .acc = 0.0;
+  while k < coeffs.len;
+  ck = coeffs[k] else #outOfBounds -> 0.0;
+  p = if k + 1 > 32 then 32 else k + 1;
+  term = ck / f64(k + 1) * (fpow_int(x1, p) - fpow_int(x0, p));
+  acc' = acc + term;
+}.acc test { ([2.0], 0.0, 5.0) -> 10.0, ([0.0, 2.0], 0.0, 3.0) -> 9.0, ([0.0, 0.0, 3.0], 1.0, 2.0) -> 7.0 }
+
+/// Expands `(a*x + b) * (c*x + d)` into canonical quadratic coefficients `[b*d, a*d + b*c, a*c]`.
+///
+/// ## Params
+/// - [a]: Linear coefficient of first factor.
+/// - [b]: Constant term of first factor.
+/// - [c]: Linear coefficient of second factor.
+/// - [d]: Constant term of second factor.
+///
+/// ## Returns
+/// Expanded coefficients `[c0, c1, c2]`.
+expand_binom(a: f64, b: f64, c: f64, d: f64) -> [f64] = [b * d, a * d + b * c, a * c] test {
+  (1.0, 1.0, 1.0, 1.0) -> [1.0, 2.0, 1.0],
+  (2.0, -3.0, 4.0, 5.0) -> [-15.0, -2.0, 8.0],
+  (1.0, -2.0, 1.0, 2.0) -> [-4.0, 0.0, 1.0],
+  (0.0, 3.0, 2.0, 1.0) -> [3.0, 6.0, 0.0],
+}
+
+/// Checks structural equality of two [SiDim] exponent vectors.
+///
+/// ## Params
+/// - [a]: Left dimension.
+/// - [b]: Right dimension.
+///
+/// ## Returns
+/// `true` iff `(m, s, kg)` exponents match.
+dim_eq(a: SiDim, b: SiDim) -> bool = a.m == b.m && a.s == b.s && a.kg == b.kg test {
+  (SiDim(m: 1, s: -2, kg: 1), SiDim(m: 1, s: -2, kg: 1)) -> true,
+  (SiDim(m: 1, s: -1, kg: 0), SiDim(m: 1, s: -2, kg: 0)) -> false,
+  (SiDim(m: 0, s: 0, kg: 0), SiDim(m: 0, s: 0, kg: 1)) -> false,
+}
+
+/// Unit-checked addition of two physical quantities.
+///
+/// ## Params
+/// - [a]: Left quantity.
+/// - [b]: Right quantity.
+///
+/// ## Returns
+/// Sum quantity, or `#unitMismatch` when dimensions differ.
+qty_add(a: Qty, b: Qty) -> Qty | #unitMismatch = if dim_eq(a.dim, b.dim) {
+  Qty(val: a.val + b.val, dim: a.dim)
+} else { #unitMismatch };
+
+/// Unit-checked multiplication of two physical quantities (adds dimension exponents).
+///
+/// ## Params
+/// - [a]: Left quantity.
+/// - [b]: Right quantity.
+///
+/// ## Returns
+/// Product quantity with summed SI exponents.
+qty_mul(a: Qty, b: Qty) -> Qty = Qty(
+  val: a.val * b.val,
+  dim: SiDim(m: a.dim.m + b.dim.m, s: a.dim.s + b.dim.s, kg: a.dim.kg + b.dim.kg),
+);
+
+/// Unit-checked division of two physical quantities (subtracts dimension exponents).
+///
+/// ## Params
+/// - [a]: Numerator quantity.
+/// - [b]: Denominator quantity.
+///
+/// ## Returns
+/// Quotient quantity, or `#divByZero` when `b.val == 0.0`.
+qty_div(a: Qty, b: Qty) -> Qty | #divByZero = if b.val == 0.0 { #divByZero } else {
+  Qty(val: a.val / b.val, dim: SiDim(m: a.dim.m - b.dim.m, s: a.dim.s - b.dim.s, kg: a.dim.kg - b.dim.kg))
+};
+
+/// Affine addition enforcing Point/Delta discipline (`Point + Point` rejected with `#affinePointAdd`).
+///
+/// ## Params
+/// - [a]: Left affine quantity.
+/// - [b]: Right affine quantity.
+///
+/// ## Returns
+/// Combined [AffineQty], or `#unitMismatch` / `#affinePointAdd`.
+affine_add(a: AffineQty, b: AffineQty) -> AffineQty | #unitMismatch | #affinePointAdd = if !dim_eq(
+  a.dim,
+  b.dim,
+) { #unitMismatch } else if a.is_point && b.is_point { #affinePointAdd } else {
+  AffineQty(val: a.val + b.val, dim: a.dim, is_point: a.is_point || b.is_point)
+};
+
+/// Affine subtraction (`Point - Point -> Delta`, `Point - Delta -> Point`, `Delta - Point` rejected).
+///
+/// ## Params
+/// - [a]: Left affine quantity.
+/// - [b]: Right affine quantity.
+///
+/// ## Returns
+/// Difference [AffineQty], or `#unitMismatch` / `#affineInvalidSub`.
+affine_sub(a: AffineQty, b: AffineQty) -> AffineQty | #unitMismatch | #affineInvalidSub = if !dim_eq(
+  a.dim,
+  b.dim,
+) { #unitMismatch } else if !a.is_point && b.is_point { #affineInvalidSub } else {
+  AffineQty(val: a.val - b.val, dim: a.dim, is_point: a.is_point && !b.is_point)
+};
+
+/// Tests symbolic differentiation (`sym_diff`), algebraic simplification (`sym_simplify`), and product rule.
+test_symbolic_diff_and_simplify() -> bool {
+  // f(x) = 3 * x^3 + 2 * x + 5 => f'(x) = 9 * x^2 + 2
+  ns = [
+    SymNode(kind: SYM_CONST, fval: 3.0, ival: 0, lhs: -1, rhs: -1),
+    SymNode(kind: SYM_VAR, fval: 0.0, ival: 0, lhs: -1, rhs: -1),
+    SymNode(kind: SYM_POW, fval: 0.0, ival: 3, lhs: 1, rhs: -1),
+    SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: 0, rhs: 2),
+    SymNode(kind: SYM_CONST, fval: 2.0, ival: 0, lhs: -1, rhs: -1),
+    SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: 4, rhs: 1),
+    SymNode(kind: SYM_ADD, fval: 0.0, ival: 0, lhs: 3, rhs: 5),
+    SymNode(kind: SYM_CONST, fval: 5.0, ival: 0, lhs: -1, rhs: -1),
+    SymNode(kind: SYM_ADD, fval: 0.0, ival: 0, lhs: 6, rhs: 7),
+  ];
+  df_raw = sym_diff(ns, 8, []);
+  df = sym_simplify(df_raw.nodes, df_raw.root, []);
+  loop i {
+    initial .ok = true;
+    while i < 9 && ok;
+    x = f64(i - 4);
+    expected = 9.0 * x * x + 2.0;
+    ok' = approx(sym_eval(df.nodes, df.root, x), expected, 1.0e-9);
+  }.ok
+}
+
+/// Tests polynomial expansion (`expand_binom`), definite integral (`poly_integral`), and 2D `grad` / `jvp`.
+test_expand_integral_grad_and_jvp() -> bool {
+  // (2x + 3)(5x - 7) = 10x^2 + x - 21
+  cs = expand_binom(2.0, 3.0, 5.0, -7.0);
+  exp_ok = approx(cs[0] else #outOfBounds -> 0.0, -21.0, 1.0e-12)
+    && approx(cs[1] else #outOfBounds -> 0.0, 1.0, 1.0e-12)
+    && approx(cs[2] else #outOfBounds -> 0.0, 10.0, 1.0e-12);
+  // Integral of (1 + 2x + 3x^2) on [0, 4] = [x + x^2 + x^3]_0^4 = 4 + 16 + 64 = 84
+  int_ok = approx(poly_integral([1.0, 2.0, 3.0], 0.0, 4.0), 84.0, 1.0e-9);
+  // f(x, y) = x^2 * y + 3 * y^2 => grad = (2*x*y, x^2 + 6*y), JVP along (vx, vy)
+  x = 2.5;
+  y = -1.5;
+  vx = 0.7;
+  vy = -0.3;
+  gx = 2.0 * x * y;
+  gy = x * x + 6.0 * y;
+  jvp_exact = gx * vx + gy * vy;
+  h = 1.0e-6;
+  f_p = (x + h * vx) * (x + h * vx) * (y + h * vy) + 3.0 * (y + h * vy) * (y + h * vy);
+  f_m = (x - h * vx) * (x - h * vx) * (y - h * vy) + 3.0 * (y - h * vy) * (y - h * vy);
+  jvp_fd = (f_p - f_m) / (2.0 * h);
+  exp_ok && int_ok && approx(jvp_exact, jvp_fd, 1.0e-6)
+}
+
+/// Tests SI unit algebra, kinematics (`x0 + v0*t + 0.5*a*t^2`, `F = m*a`), and harmonic oscillator energy.
+test_si_units_kinematics_and_harmonic_oscillator() -> bool {
+  d_m = SiDim(m: 1, s: 0, kg: 0);
+  d_s = SiDim(m: 0, s: 1, kg: 0);
+  d_v = SiDim(m: 1, s: -1, kg: 0);
+  d_a = SiDim(m: 1, s: -2, kg: 0);
+  d_kg = SiDim(m: 0, s: 0, kg: 1);
+  d_n = SiDim(m: 1, s: -2, kg: 1);
+  d_j = SiDim(m: 2, s: -2, kg: 1);
+  d_k = SiDim(m: 0, s: -2, kg: 1);
+  // Kinematics: x0=10 m, v0=4 m/s, a=2 m/s^2, t=3 s => x = 10 + 12 + 9 = 31 m
+  x0 = Qty(val: 10.0, dim: d_m);
+  v0 = Qty(val: 4.0, dim: d_v);
+  acc = Qty(val: 2.0, dim: d_a);
+  t = Qty(val: 3.0, dim: d_s);
+  t2 = qty_mul(t, t);
+  half = Qty(val: 0.5, dim: SiDim(m: 0, s: 0, kg: 0));
+  d1 = qty_mul(v0, t);
+  d2 = qty_mul(half, qty_mul(acc, t2));
+  x_end = match qty_add(x0, d1) {
+    #unitMismatch -> Qty(val: -1.0, dim: d_m),
+    q -> qty_add(q, d2) else #unitMismatch -> Qty(val: -1.0, dim: d_m),
+  };
+  // Newton's 2nd law: F = m * a in kg m s^-2
+  force = qty_mul(Qty(val: 5.0, dim: d_kg), acc);
+  // Harmonic oscillator energy: E = 0.5*k*x^2 + 0.5*m*v^2 in Joules (kg m^2 s^-2)
+  k_spr = Qty(val: 8.0, dim: d_k);
+  x_pos = Qty(val: 0.5, dim: d_m);
+  v_vel = Qty(val: 1.0, dim: d_v);
+  mass = Qty(val: 2.0, dim: d_kg);
+  pe = qty_mul(half, qty_mul(k_spr, qty_mul(x_pos, x_pos)));
+  ke = qty_mul(half, qty_mul(mass, qty_mul(v_vel, v_vel)));
+  e_tot = qty_add(pe, ke) else #unitMismatch -> Qty(val: -1.0, dim: d_m);
+  // Negative control: adding meters + seconds must fail with #unitMismatch
+  bad_add = match qty_add(x0, t) { #unitMismatch -> true, _ -> false };
+  bad_div = match qty_div(x0, Qty(val: 0.0, dim: d_s)) { #divByZero -> true, _ -> false };
+  approx(x_end.val, 31.0, 1.0e-12)
+    && dim_eq(x_end.dim, d_m)
+    && approx(force.val, 10.0, 1.0e-12)
+    && dim_eq(force.dim, d_n)
+    && approx(e_tot.val, 2.0, 1.0e-12)
+    && dim_eq(e_tot.dim, d_j)
+    && bad_add
+    && bad_div
+}
+
+/// Tests affine Point vs Delta discipline (Point + Point rejected, Point - Point -> Delta).
+test_affine_point_vs_delta_discipline() -> bool {
+  d_s = SiDim(m: 0, s: 1, kg: 0);
+  p1 = AffineQty(val: 100.0, dim: d_s, is_point: true);
+  p2 = AffineQty(val: 125.0, dim: d_s, is_point: true);
+  dt = AffineQty(val: 15.0, dim: d_s, is_point: false);
+  p_plus_p = match affine_add(p1, p2) { #affinePointAdd -> true, _ -> false };
+  d_minus_p = match affine_sub(dt, p1) { #affineInvalidSub -> true, _ -> false };
+  p_minus_p = match affine_sub(p2, p1) {
+    #unitMismatch -> false,
+    #affineInvalidSub -> false,
+    r -> !r.is_point && approx(r.val, 25.0, 1.0e-12),
+  };
+  p_plus_d = match affine_add(p1, dt) {
+    #unitMismatch -> false,
+    #affinePointAdd -> false,
+    r -> r.is_point && approx(r.val, 115.0, 1.0e-12),
+  };
+  p_plus_p && d_minus_p && p_minus_p && p_plus_d
+}

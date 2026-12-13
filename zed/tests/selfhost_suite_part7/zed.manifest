@@ -1,0 +1,5 @@
+// Pure-Zed selfhost verification suite Part 7 (PortCaps = [], zero Rust harness).
+// Covers PE universal unification, symbolic & SI unit calculus, DBSP incremental frames,
+// live-evolve & scope graphs, DataFrame/VFS/codecs, and crypto/TLS 1.3/HDL/MCU invariants.
+version = "0.1.0";
+compiler = "0.1.0";

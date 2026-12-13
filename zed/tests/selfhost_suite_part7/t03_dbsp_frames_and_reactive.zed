@@ -1,0 +1,320 @@
+//! DBSP incremental `ZSet`/frame maintenance (add/delete/join/aggregate deltas vs full recomputation parity,
+//! Abelian group & `D(I(s)) == s` algebraic laws, and reactive early-cutoff propagation) (`PortCaps = []`).
+
+/// Z-set over integer keys `0..n_keys` represented as a dense integer multiplicity vector.
+///
+/// Positive entries represent insertions/presence; negative entries represent retractions/deletions.
+struct ZSet { w: [int] }
+
+/// Reactive DAG state tracking cached intermediate values and downstream recomputation count.
+///
+/// ## Fields
+/// - [mid_val]: Last computed clamped intermediate value.
+/// - [out_val]: Last computed downstream output value.
+/// - [downstream_runs]: Number of times the downstream node actually recomputed.
+struct ReactiveState { mid_val: int, out_val: int, downstream_runs: int }
+
+/// Safe integer read returning [def] on out-of-bounds access.
+local gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Creates an all-zero [ZSet] of domain size [n].
+///
+/// ## Params
+/// - [n]: Number of distinct integer keys (`0..n`).
+///
+/// ## Returns
+/// Zero [ZSet].
+zset_zero(n: int) -> ZSet = ZSet(
+  w: loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+  }.out,
+);
+
+/// Adds two [ZSet]s pointwise (`a + b`).
+///
+/// ## Params
+/// - [a]: Left Z-set.
+/// - [b]: Right Z-set.
+///
+/// ## Returns
+/// Pointwise sum `a + b`.
+zset_add(a: ZSet, b: ZSet) -> ZSet = ZSet(
+  w: loop i {
+    initial .out: [int] = [];
+    while i < a.w.len;
+    out' = out.push(gi(a.w, i, 0) + gi(b.w, i, 0));
+  }.out,
+);
+
+/// Negates a [ZSet] pointwise (`-a`).
+///
+/// ## Params
+/// - [a]: Source Z-set.
+///
+/// ## Returns
+/// Pointwise negation `-a`.
+zset_neg(a: ZSet) -> ZSet = ZSet(
+  w: loop i {
+    initial .out: [int] = [];
+    while i < a.w.len;
+    out' = out.push(-gi(a.w, i, 0));
+  }.out,
+);
+
+/// Subtracts two [ZSet]s pointwise (`a - b`).
+///
+/// ## Params
+/// - [a]: Left Z-set.
+/// - [b]: Right Z-set.
+///
+/// ## Returns
+/// Pointwise difference `a - b`.
+zset_sub(a: ZSet, b: ZSet) -> ZSet = zset_add(a, zset_neg(b)) test {
+  (ZSet(w: [3, 1, 4]), ZSet(w: [1, 2, 4])) -> ZSet(w: [2, -1, 0]),
+  (ZSet(w: [5, -2]), ZSet(w: [5, -2])) -> ZSet(w: [0, 0]),
+  (ZSet(w: [0, 0]), ZSet(w: [1, -3])) -> ZSet(w: [-1, 3]),
+}
+
+/// Structural equality of two [ZSet]s.
+///
+/// ## Params
+/// - [a]: Left Z-set.
+/// - [b]: Right Z-set.
+///
+/// ## Returns
+/// `true` iff lengths and all key weights match.
+zset_eq(a: ZSet, b: ZSet) -> bool = a.w.len == b.w.len
+  && loop i {
+    initial .ok = true;
+    while i < a.w.len && ok;
+    ok' = gi(a.w, i, 0) == gi(b.w, i, 0);
+  }.ok;
+
+/// Linear filter keeping only even keys (`k mod 2 == 0`).
+///
+/// ## Params
+/// - [a]: Input Z-set.
+///
+/// ## Returns
+/// Filtered Z-set.
+zset_filter_even(a: ZSet) -> ZSet = ZSet(
+  w: loop i {
+    initial .out: [int] = [];
+    while i < a.w.len;
+    out' = out.push(if i mod 2 == 0 then gi(a.w, i, 0) else 0);
+  }.out,
+);
+
+/// Bilinear equi-join on identical keys (`(a ⋈ b)[k] = a[k] * b[k]`).
+///
+/// ## Params
+/// - [a]: Left relation Z-set.
+/// - [b]: Right relation Z-set.
+///
+/// ## Returns
+/// Joined Z-set.
+zset_join(a: ZSet, b: ZSet) -> ZSet = ZSet(
+  w: loop i {
+    initial .out: [int] = [];
+    while i < a.w.len;
+    out' = out.push(gi(a.w, i, 0) * gi(b.w, i, 0));
+  }.out,
+);
+
+/// Incremental bilinear join delta: `Δ(A ⋈ B) = (ΔA ⋈ B_prev) + (A_prev ⋈ ΔB) + (ΔA ⋈ ΔB)`.
+///
+/// ## Params
+/// - [a_prev]: Previous integrated state of `A`.
+/// - [b_prev]: Previous integrated state of `B`.
+/// - [da]: Current delta `ΔA`.
+/// - [db]: Current delta `ΔB`.
+///
+/// ## Returns
+/// Exact output delta `Δ(A ⋈ B)`.
+dbsp_join_delta(a_prev: ZSet, b_prev: ZSet, da: ZSet, db: ZSet) -> ZSet {
+  t1 = zset_join(da, b_prev);
+  t2 = zset_join(a_prev, db);
+  t3 = zset_join(da, db);
+  zset_add(zset_add(t1, t2), t3)
+}
+
+/// Weighted sum aggregate `sum_k k * a[k]` (linear operator on [ZSet]).
+///
+/// ## Params
+/// - [a]: Input Z-set.
+///
+/// ## Returns
+/// Weighted key sum.
+zset_weighted_sum(a: ZSet) -> int = loop i {
+  initial .acc = 0;
+  while i < a.w.len;
+  acc' = acc + i * gi(a.w, i, 0);
+}.acc test {
+  ZSet(w: [5, 0, 0]) -> 0,
+  ZSet(w: [1, 2, 3]) -> 8,
+  ZSet(w: [0, -2, 4, -1]) -> 3,
+  ZSet(w: []) -> 0,
+}
+
+/// Total multiplicity count `sum_k a[k]` (linear operator on [ZSet]).
+///
+/// ## Params
+/// - [a]: Input Z-set.
+///
+/// ## Returns
+/// Sum of all weights.
+zset_total_count(a: ZSet) -> int = loop i {
+  initial .acc = 0;
+  while i < a.w.len;
+  acc' = acc + gi(a.w, i, 0);
+}.acc test {
+  ZSet(w: [1, 2, 3]) -> 6,
+  ZSet(w: [2, -2, 5, -5]) -> 0,
+  ZSet(w: [-3, -4]) -> -7,
+  ZSet(w: []) -> 0,
+}
+
+/// DBSP stream integration operator `I(s)[t] = sum_{j<=t} s[j]`.
+///
+/// ## Params
+/// - [stream]: Sequence of delta Z-sets.
+///
+/// ## Returns
+/// Sequence of integrated state Z-sets.
+dbsp_integrate(stream: [ZSet]) -> [ZSet] {
+  n_keys = if stream.len == 0 then 0 else (stream[0] else #outOfBounds -> zset_zero(0)).w.len;
+  loop t {
+    initial acc = zset_zero(n_keys);
+    initial .out: [ZSet] = [];
+    while t < stream.len;
+    cur = stream[t] else #outOfBounds -> zset_zero(n_keys);
+    nxt = zset_add(acc, cur);
+    acc' = nxt;
+    out' = out.push(nxt);
+  }.out
+}
+
+/// DBSP stream differentiation operator `D(s)[t] = s[t] - s[t-1]` (with `s[-1] = 0`).
+///
+/// ## Params
+/// - [stream]: Sequence of state Z-sets.
+///
+/// ## Returns
+/// Sequence of delta Z-sets.
+dbsp_differentiate(stream: [ZSet]) -> [ZSet] {
+  n_keys = if stream.len == 0 then 0 else (stream[0] else #outOfBounds -> zset_zero(0)).w.len;
+  loop t {
+    initial prev = zset_zero(n_keys);
+    initial .out: [ZSet] = [];
+    while t < stream.len;
+    cur = stream[t] else #outOfBounds -> zset_zero(n_keys);
+    out' = out.push(zset_sub(cur, prev));
+    prev' = cur;
+  }.out
+}
+
+/// Clamps [x] into `[0, 10]` (reactive intermediate node exhibiting early-cutoff).
+///
+/// ## Params
+/// - [x]: Raw input integer.
+///
+/// ## Returns
+/// Clamped value in `0..=10`.
+reactive_clamp(x: int) -> int = if x < 0 then 0 else if x > 10 then 10 else x test {
+  -5 -> 0,
+  0 -> 0,
+  7 -> 7,
+  10 -> 10,
+  99 -> 10,
+}
+
+/// Steps the 3-node reactive DAG `input -> clamp(0..10) -> (mid * mid + 1)` with early cutoff.
+///
+/// ## Params
+/// - [st]: Previous [ReactiveState].
+/// - [inp]: New raw input value.
+///
+/// ## Returns
+/// Updated [ReactiveState] (downstream recomputes iff `clamp(inp) != st.mid_val`).
+reactive_step(st: ReactiveState, inp: int) -> ReactiveState {
+  nm = reactive_clamp(inp);
+  if nm == st.mid_val { st } else {
+    ReactiveState(mid_val: nm, out_val: nm * nm + 1, downstream_runs: st.downstream_runs + 1)
+  }
+}
+
+/// Tests Abelian group laws on [ZSet]: commutativity, associativity, identity, and additive inverse.
+test_zset_abelian_group_laws() -> bool {
+  z = zset_zero(4);
+  a = ZSet(w: [2, -1, 3, 0]);
+  b = ZSet(w: [-2, 4, 1, 5]);
+  c = ZSet(w: [1, 1, -4, -2]);
+  comm = zset_eq(zset_add(a, b), zset_add(b, a));
+  assoc = zset_eq(zset_add(zset_add(a, b), c), zset_add(a, zset_add(b, c)));
+  ident = zset_eq(zset_add(a, z), a) && zset_eq(zset_add(z, a), a);
+  inv = zset_eq(zset_add(a, zset_neg(a)), z);
+  comm && assoc && ident && inv
+}
+
+/// Tests DBSP fundamental theorem `D(I(s)) == s` and `I(D(s)) == s` across multi-step delta streams.
+test_dbsp_integrate_differentiate_inverses() -> bool {
+  s = [ZSet(w: [1, 2, 0, 3]), ZSet(w: [-1, 1, 4, -2]), ZSet(w: [2, -3, -1, 0]), ZSet(w: [0, 0, -3, 5])];
+  di = dbsp_differentiate(dbsp_integrate(s));
+  id = dbsp_integrate(dbsp_differentiate(s));
+  loop t {
+    initial .ok = di.len == s.len && id.len == s.len;
+    while t < s.len && ok;
+    st = s[t] else #outOfBounds -> zset_zero(4);
+    dit = di[t] else #outOfBounds -> zset_zero(4);
+    idt = id[t] else #outOfBounds -> zset_zero(4);
+    ok' = zset_eq(dit, st) && zset_eq(idt, st);
+  }.ok
+}
+
+/// Tests incremental filter, bilinear join, and aggregate deltas match full recomputation at every step.
+test_dbsp_incremental_filter_join_agg_parity() -> bool {
+  da_s = [ZSet(w: [2, 1, 3, 0]), ZSet(w: [-1, 2, 0, 4]), ZSet(w: [0, -3, 2, -1])];
+  db_s = [ZSet(w: [1, 3, 2, 1]), ZSet(w: [2, -1, 1, 0]), ZSet(w: [-1, 0, -2, 3])];
+  st = loop t {
+    initial a = zset_zero(4);
+    initial b = zset_zero(4);
+    initial f_inc = zset_zero(4);
+    initial j_inc = zset_zero(4);
+    initial sum_inc = 0;
+    initial cnt_inc = 0;
+    initial .ok = true;
+    while t < da_s.len && ok;
+    da = da_s[t] else #outOfBounds -> zset_zero(4);
+    db = db_s[t] else #outOfBounds -> zset_zero(4);
+    df = zset_filter_even(da);
+    dj = dbsp_join_delta(a, b, da, db);
+    a' = zset_add(a, da);
+    b' = zset_add(b, db);
+    f_inc' = zset_add(f_inc, df);
+    j_inc' = zset_add(j_inc, dj);
+    sum_inc' = sum_inc + zset_weighted_sum(dj);
+    cnt_inc' = cnt_inc + zset_total_count(dj);
+    j_full = zset_join(a', b');
+    ok' = zset_eq(f_inc', zset_filter_even(a'))
+      && zset_eq(j_inc', j_full)
+      && sum_inc' == zset_weighted_sum(j_full)
+      && cnt_inc' == zset_total_count(j_full);
+  };
+  st.ok
+}
+
+/// Tests reactive early-cutoff propagation: saturated inputs skip downstream recomputation.
+test_reactive_early_cutoff_propagation() -> bool {
+  s0 = ReactiveState(mid_val: 0, out_val: 1, downstream_runs: 0);
+  // Inputs: -5 (clamps 0, cutoff!), -1 (0, cutoff!), 4 (changes -> run 1), 15 (clamps 10 -> run 2), 20
+  // (clamps 10, cutoff!), 100 (clamps 10, cutoff!), 3 (changes -> run 3)
+  inputs = [-5, -1, 4, 15, 20, 100, 3];
+  fin = loop i {
+    initial .cur = s0;
+    while i < inputs.len;
+    cur' = reactive_step(cur, gi(inputs, i, 0));
+  }.cur;
+  fin.mid_val == 3 && fin.out_val == 10 && fin.downstream_runs == 3
+}
