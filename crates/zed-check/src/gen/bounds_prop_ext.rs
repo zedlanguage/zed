@@ -3,6 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+#[path = "bounds_prop_ext_tests.rs"]
+mod tests;
+
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId};
