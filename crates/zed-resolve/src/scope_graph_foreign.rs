@@ -390,9 +390,65 @@ tuple_fn(a: (int, int)) -> _ = a;
         assert_eq!(render_type(&arena, TypeId(999_999), &interner), "_");
         let e_int = arena.alloc_expr(Expr::Int(interner.intern("1")), Span::synthetic());
         assert_eq!(expr_string_or_atom(&arena, e_int, &interner), None);
+        let sig_decl = arena.alloc_decl(
+            Decl::Signature {
+                name: interner.intern("sig_sym"),
+                ty: t_atom,
+                span: Span::synthetic(),
+            },
+            Span::synthetic(),
+        );
+        assert_eq!(
+            extract_decl_sig_types(&arena, sig_decl, &interner),
+            (Vec::new(), "#ok".to_owned())
+        );
         assert_eq!(
             extract_decl_sig_types(&arena, DeclId(999_999), &interner).1,
             "()"
         );
+        let empty_annot = Annot {
+            name: interner.intern("foreign"),
+            args: Vec::new(),
+            span: Span::synthetic(),
+        };
+        let def_sig = build_foreign_sig(&arena, sig_decl, &empty_annot, "fallback_fn", &interner);
+        assert_eq!(def_sig.library, "c");
+        assert_eq!(def_sig.symbol, "fallback_fn");
+        assert!(def_sig.format_signature().contains("[c, read-only]"));
+
+        // Exercise fallback decl_def(raw_id) and missing defs.get(def_id) paths.
+        let ann_decl = arena.alloc_decl(
+            Decl::Annotated {
+                annots: vec![empty_annot],
+                decl: sig_decl,
+            },
+            Span::synthetic(),
+        );
+        let mut defs: Arena<DefId, DefInfo> = Arena::new();
+        let kept_def = defs.alloc(DefInfo {
+            name: interner.intern("fallback_fn"),
+            kind: crate::model::DefKind::Func,
+            visibility: crate::model::Visibility::Public,
+            unit: crate::model::UnitId(0),
+            scope: ScopeId(0),
+            span: Span::synthetic(),
+            is_top: true,
+        });
+        let found = extract_foreign_scope_nodes(
+            &arena,
+            &[ann_decl],
+            |d| (d == ann_decl).then_some(kept_def),
+            &defs,
+            &interner,
+        );
+        assert_eq!(found.len(), 1);
+        let skipped = extract_foreign_scope_nodes(
+            &arena,
+            &[ann_decl],
+            |_| Some(DefId(999)),
+            &defs,
+            &interner,
+        );
+        assert!(skipped.is_empty());
     }
 }

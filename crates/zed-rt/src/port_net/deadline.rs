@@ -49,43 +49,16 @@ pub(super) fn tcp_write_all_deadline(
     let Some(dur) = configured else {
         return crate::port_io_reason::retry_on_eintr(|| stream.write_all(bytes));
     };
-    let deadline = MonotonicDeadline::after(dur);
-    let mut offset = 0usize;
-    let mut updated = false;
-    let res = loop {
-        if offset >= bytes.len() {
-            break Ok(());
-        }
-        let Some(rem) = deadline.remaining() else {
-            break Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "monotonic deadline elapsed during tcp write_all",
-            ));
-        };
-        if updated && let Err(err) = stream.set_write_timeout(Some(rem)) {
-            break Err(err);
-        }
-        match stream.write(&bytes[offset..]) {
-            Ok(0) => {
-                break Err(io::Error::new(
-                    ErrorKind::WriteZero,
-                    "failed to write whole buffer",
-                ));
-            }
-            Ok(n) => {
-                offset += n;
-                updated = true;
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => {
-                updated = true;
-            }
-            Err(err) => break Err(err),
-        }
-    };
-    if updated {
-        let _ = stream.set_write_timeout(configured);
-    }
-    res
+    run_slice_io_deadline(
+        bytes.len(),
+        MonotonicDeadline::after(dur),
+        ErrorKind::WriteZero,
+        "monotonic deadline elapsed during tcp write_all",
+        "failed to write whole buffer",
+        |d| stream.set_write_timeout(d),
+        |off| stream.write(&bytes[off..]),
+        configured,
+    )
 }
 
 /// Reads exact `buf.len()` bytes from `stream` under a shared absolute `MonotonicDeadline`.
@@ -98,28 +71,46 @@ pub(super) fn tcp_read_exact_deadline(
     let Some(dl) = deadline else {
         return crate::port_io_reason::retry_on_eintr(|| stream.read_exact(buf));
     };
+    run_slice_io_deadline(
+        buf.len(),
+        dl,
+        ErrorKind::UnexpectedEof,
+        "monotonic deadline elapsed during tcp read_exact",
+        "failed to fill whole buffer",
+        |d| stream.set_read_timeout(d),
+        |off| stream.read(&mut buf[off..]),
+        configured,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared bounded-slice EINTR/deadline I/O loop for TCP read_exact and write_all"
+)]
+fn run_slice_io_deadline(
+    total: usize,
+    deadline: MonotonicDeadline,
+    zero_kind: ErrorKind,
+    timeout_msg: &'static str,
+    zero_msg: &'static str,
+    mut set_timeout: impl FnMut(Option<Duration>) -> io::Result<()>,
+    mut step: impl FnMut(usize) -> io::Result<usize>,
+    configured: Option<Duration>,
+) -> io::Result<()> {
     let mut offset = 0usize;
     let mut updated = false;
     let res = loop {
-        if offset >= buf.len() {
+        if offset >= total {
             break Ok(());
         }
-        let Some(rem) = dl.remaining() else {
-            break Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "monotonic deadline elapsed during tcp read_exact",
-            ));
+        let Some(rem) = deadline.remaining() else {
+            break Err(io::Error::new(ErrorKind::TimedOut, timeout_msg));
         };
-        if updated && let Err(err) = stream.set_read_timeout(Some(rem)) {
+        if updated && let Err(err) = set_timeout(Some(rem)) {
             break Err(err);
         }
-        match stream.read(&mut buf[offset..]) {
-            Ok(0) => {
-                break Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "failed to fill whole buffer",
-                ));
-            }
+        match step(offset) {
+            Ok(0) => break Err(io::Error::new(zero_kind, zero_msg)),
             Ok(n) => {
                 offset += n;
                 updated = true;
@@ -131,7 +122,7 @@ pub(super) fn tcp_read_exact_deadline(
         }
     };
     if updated {
-        let _ = stream.set_read_timeout(configured);
+        let _ = set_timeout(configured);
     }
     res
 }
@@ -158,11 +149,9 @@ pub(super) fn udp_send_to_deadline(
     target: SocketAddr,
     configured: Option<Duration>,
 ) -> io::Result<usize> {
-    run_socket_with_deadline(
-        configured,
-        |d| sock.set_write_timeout(d),
-        || sock.send_to(buf, target),
-    )
+    run_udp_deadline(sock, configured, UdpSocket::set_write_timeout, || {
+        sock.send_to(buf, target)
+    })
 }
 
 /// Receives one UDP datagram under an absolute `CLOCK_MONOTONIC` deadline.
@@ -171,11 +160,18 @@ pub(super) fn udp_recv_from_deadline(
     buf: &mut [u8],
     configured: Option<Duration>,
 ) -> io::Result<(usize, SocketAddr)> {
-    run_socket_with_deadline(
-        configured,
-        |d| sock.set_read_timeout(d),
-        || sock.recv_from(buf),
-    )
+    run_udp_deadline(sock, configured, UdpSocket::set_read_timeout, || {
+        sock.recv_from(buf)
+    })
+}
+
+fn run_udp_deadline<T>(
+    sock: &UdpSocket,
+    configured: Option<Duration>,
+    set_timeout: fn(&UdpSocket, Option<Duration>) -> io::Result<()>,
+    op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    run_socket_with_deadline(configured, |d| set_timeout(sock, d), op)
 }
 
 /// Reads one chunk from `stream` under an absolute `CLOCK_MONOTONIC` deadline.
@@ -281,8 +277,36 @@ mod tests {
             Some(Duration::from_millis(200))
         );
         assert_eq!(
-            run_socket_with_deadline(None, |_| Ok(()), || Ok(9usize)).ok(),
+            run_socket_with_deadline(
+                None,
+                |d| {
+                    timeouts.push(d);
+                    Ok(())
+                },
+                || Ok(9usize)
+            )
+            .ok(),
             Some(9)
+        );
+        // Exercise `run_udp_deadline` retry closure with a synthetic EINTR on a real UDP socket.
+        let u_eintr = UdpSocket::bind("127.0.0.1:0").expect("udp eintr");
+        let mut u_tries = 0usize;
+        assert_eq!(
+            run_udp_deadline(
+                &u_eintr,
+                Some(Duration::from_millis(100)),
+                UdpSocket::set_read_timeout,
+                || {
+                    u_tries += 1;
+                    if u_tries < 2 {
+                        Err(io::Error::new(ErrorKind::Interrupted, "udp eintr"))
+                    } else {
+                        Ok(42usize)
+                    }
+                }
+            )
+            .ok(),
+            Some(42)
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
@@ -367,5 +391,79 @@ mod tests {
         let (rn, _) =
             udp_recv_from_deadline(&u2, &mut ubuf, Some(Duration::from_secs(1))).expect("udp recv");
         assert_eq!(&ubuf[..rn], b"abc");
+
+        // Cover run_slice_io_deadline EINTR retry, partial progress, set_timeout error,
+        // WriteZero, and non-EINTR error paths directly.
+        let mut t_log = Vec::new();
+        let mut step_n = 0usize;
+        run_slice_io_deadline(
+            4,
+            MonotonicDeadline::after(Duration::from_secs(1)),
+            ErrorKind::WriteZero,
+            "timeout",
+            "zero",
+            |d| {
+                t_log.push(d);
+                Ok(())
+            },
+            |off| {
+                step_n += 1;
+                match step_n {
+                    1 => Err(io::Error::new(ErrorKind::Interrupted, "eintr")),
+                    2 => Ok(2),
+                    _ => Ok(4 - off),
+                }
+            },
+            Some(Duration::from_secs(1)),
+        )
+        .expect("partial + EINTR retry succeeds");
+        assert!(t_log.len() >= 3);
+
+        let err_zero = run_slice_io_deadline(
+            4,
+            MonotonicDeadline::after(Duration::from_secs(1)),
+            ErrorKind::WriteZero,
+            "timeout",
+            "zero",
+            |_| Ok(()),
+            |_| Ok(0),
+            Some(Duration::from_secs(1)),
+        );
+        assert_eq!(err_zero.err().map(|e| e.kind()), Some(ErrorKind::WriteZero));
+
+        let err_other = run_slice_io_deadline(
+            4,
+            MonotonicDeadline::after(Duration::from_secs(1)),
+            ErrorKind::WriteZero,
+            "timeout",
+            "zero",
+            |_| Ok(()),
+            |_| Err(io::Error::new(ErrorKind::BrokenPipe, "pipe")),
+            Some(Duration::from_secs(1)),
+        );
+        assert_eq!(
+            err_other.err().map(|e| e.kind()),
+            Some(ErrorKind::BrokenPipe)
+        );
+
+        let mut set_calls = 0usize;
+        let err_set = run_slice_io_deadline(
+            4,
+            MonotonicDeadline::after(Duration::from_secs(1)),
+            ErrorKind::WriteZero,
+            "timeout",
+            "zero",
+            |_| {
+                set_calls += 1;
+                Err(io::Error::new(ErrorKind::InvalidInput, "bad timeout"))
+            },
+            |_| Err(io::Error::new(ErrorKind::Interrupted, "eintr")),
+            Some(Duration::from_secs(1)),
+        );
+        assert_eq!(
+            err_set.err().map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
+        assert!(set_calls >= 1);
     }
 }
