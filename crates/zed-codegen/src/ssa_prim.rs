@@ -7,10 +7,7 @@ use num_bigint::Sign;
 use zed_zir::{ConstId, ConstVal, NodeId, PrimOp, ValueId, ZirType};
 
 use crate::CodegenError;
-use crate::abi_map::{
-    F32_OP_FLAG, SsaVal, ValRepr, box_to_word, canonicalize_f32_ssa, canonicalize_f64_ssa,
-    convert_repr,
-};
+use crate::abi_map::{F32_OP_FLAG, SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::coll_ops::try_emit_r3_coll_prim;
 use crate::intrinsics_emit::emit_target_has_intrinsic;
 use crate::join_ops::try_emit_r3_join_prim;
@@ -346,26 +343,16 @@ fn try_emit_unboxed_fast_path<M: Module>(
             PrimOp::BitNot => Some(SsaVal::I64(fl.builder.ins().bnot(*a))),
             _ => None,
         },
+        // Boundary-only NaN canonicalization (verify/lean/ZedVerify.lean):
+        // interior unboxed float ops stay raw; box_to_word / copysign(arg2) / ABI boundaries canonicalize.
         [SsaVal::F32(a)] => match op {
-            PrimOp::Neg => {
-                let v = fl.builder.ins().fneg(*a);
-                Some(SsaVal::F32(canonicalize_f32_ssa(&mut fl.builder, v)))
-            }
-            PrimOp::Abs => {
-                let v = fl.builder.ins().fabs(*a);
-                Some(SsaVal::F32(canonicalize_f32_ssa(&mut fl.builder, v)))
-            }
+            PrimOp::Neg => Some(SsaVal::F32(fl.builder.ins().fneg(*a))),
+            PrimOp::Abs => Some(SsaVal::F32(fl.builder.ins().fabs(*a))),
             _ => None,
         },
         [SsaVal::F64(a)] => match op {
-            PrimOp::Neg => {
-                let v = fl.builder.ins().fneg(*a);
-                Some(SsaVal::F64(canonicalize_f64_ssa(&mut fl.builder, v)))
-            }
-            PrimOp::Abs => {
-                let v = fl.builder.ins().fabs(*a);
-                Some(SsaVal::F64(canonicalize_f64_ssa(&mut fl.builder, v)))
-            }
+            PrimOp::Neg => Some(SsaVal::F64(fl.builder.ins().fneg(*a))),
+            PrimOp::Abs => Some(SsaVal::F64(fl.builder.ins().fabs(*a))),
             _ => None,
         },
         [SsaVal::Bool(a)] if op == PrimOp::Not => {
@@ -450,7 +437,7 @@ fn try_fast_f32_binop<M: Module>(
         PrimOp::Div => fl.builder.ins().fdiv(a, b),
         _ => return Some(SsaVal::Bool(fl.builder.ins().fcmp(float_cmp_cc(op)?, a, b))),
     };
-    Some(SsaVal::F32(canonicalize_f32_ssa(&mut fl.builder, raw)))
+    Some(SsaVal::F32(raw))
 }
 
 fn try_fast_f64_binop<M: Module>(
@@ -466,7 +453,7 @@ fn try_fast_f64_binop<M: Module>(
         PrimOp::Div => fl.builder.ins().fdiv(a, b),
         _ => return Some(SsaVal::Bool(fl.builder.ins().fcmp(float_cmp_cc(op)?, a, b))),
     };
-    Some(SsaVal::F64(canonicalize_f64_ssa(&mut fl.builder, raw)))
+    Some(SsaVal::F64(raw))
 }
 
 fn try_fast_bool_binop<M: Module>(

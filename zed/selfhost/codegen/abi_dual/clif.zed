@@ -26,6 +26,8 @@ import codegen.s1_core.clif_ir.{
 
 import codegen.s1_core.str_util.{fmt_int};
 
+import num.float.{CANON_F64_NAN_BITS};
+
 import rt.word_atoms.{tag_atom, tag_f64, tag_heap_ptr, tag_int};
 
 /// Verified CLIF artifact produced for a niche boundary adapter or Dual-Strategy lowering entry.
@@ -135,9 +137,20 @@ local build_unpack_insts(plan: DualNichePlan) -> ([ClifInst], int, int) {
       ([], 0, 1)
     } else if plan.scalar_is_f32 {
       i0 = ClifInst(results: [1], opcode: "fpromote.f64", operands: ["v0"]);
-      i1 = ClifInst(results: [2], opcode: "bitcast.i64", operands: ["v1"]);
-      i2 = ClifInst(results: [3], opcode: "iconst.i64", operands: [fmt_int(tag_f64())]);
-      ([i0, i1, i2], 3, 2)
+      i1 = ClifInst(results: [2], opcode: "fcmp uno", operands: ["v1", "v1"]);
+      i2 = ClifInst(results: [3], opcode: "f64const", operands: [fmt_int(CANON_F64_NAN_BITS)]);
+      i3 = ClifInst(results: [4], opcode: "select", operands: ["v2", "v3", "v1"]);
+      i4 = ClifInst(results: [5], opcode: "bitcast.i64", operands: ["v4"]);
+      i5 = ClifInst(results: [6], opcode: "iconst.i64", operands: [fmt_int(tag_f64())]);
+      ([i0, i1, i2, i3, i4, i5], 6, 5)
+    } else if plan.scalar_word_tag == tag_f64() {
+      i0 = ClifInst(results: [1], opcode: "bitcast.f64", operands: ["v0"]);
+      i1 = ClifInst(results: [2], opcode: "fcmp uno", operands: ["v1", "v1"]);
+      i2 = ClifInst(results: [3], opcode: "f64const", operands: [fmt_int(CANON_F64_NAN_BITS)]);
+      i3 = ClifInst(results: [4], opcode: "select", operands: ["v2", "v3", "v1"]);
+      i4 = ClifInst(results: [5], opcode: "bitcast.i64", operands: ["v4"]);
+      i5 = ClifInst(results: [6], opcode: "iconst.i64", operands: [fmt_int(tag_f64())]);
+      ([i0, i1, i2, i3, i4, i5], 6, 5)
     } else if plan.kind == #unboxedSingleton
       && plan.scalar_word_tag == tag_atom()
       && plan.singleton_wrapper_tag != 0 {

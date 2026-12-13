@@ -214,6 +214,43 @@ local try_unboxed_i64_bin(
   _ -> #none,
 };
 
+/// Emits unboxed IEEE `f32`/`f64` binary arithmetic/comparison (boundary-only NaN canonicalization).
+local try_unboxed_float_bin(
+  f: IrFunc,
+  op: PrimOp,
+  a_reg: int,
+  b_reg: int,
+  is_f32: bool,
+  out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+  (#add | #sub | #mul | #div) -> {
+    mnem = match op { #add -> "fadd", #sub -> "fsub", #mul -> "fmul", #div -> "fdiv" };
+    ty = if is_f32 then #f32 else #f64;
+    (f1, r) = ir_emit1(f, mnem, ty, [a_reg, b_reg], 0, "");
+    sv = if is_f32 then #f32Reg(r) else #f64Reg(r);
+    #some(convert_repr_ir(f1, sv, out_repr))
+  },
+  (#eq | #ne | #lt | #le | #gt | #ge) -> {
+    cc = match op { #eq -> "eq", #ne -> "ne", #lt -> "lt", #le -> "le", #gt -> "gt", #ge -> "ge" };
+    (f1, b) = ir_emit1(f, "fcmp", #i8, [a_reg, b_reg], 0, cc);
+    #some(convert_repr_ir(f1, #boolReg(b), out_repr))
+  },
+  _ -> #none,
+};
+
+/// Emits unboxed IEEE `f32`/`f64` unary `fneg`/`fabs` (boundary-only NaN canonicalization).
+local try_unboxed_float_un(f: IrFunc, op: PrimOp, a_reg: int, is_f32: bool, out_repr: ValRepr) -> #none
+  | #some((IrFunc, SsaVal)) = match op {
+  (#neg | #abs) -> {
+    mnem = match op { #neg -> "fneg", #abs -> "fabs" };
+    ty = if is_f32 then #f32 else #f64;
+    (f1, r) = ir_emit1(f, mnem, ty, [a_reg], 0, "");
+    sv = if is_f32 then #f32Reg(r) else #f64Reg(r);
+    #some(convert_repr_ir(f1, sv, out_repr))
+  },
+  _ -> #none,
+};
+
 /// Lowers a boxed or unboxed scalar `PrimOp` with C-ABI opcode [code].
 ///
 /// ## Params
@@ -245,6 +282,14 @@ local emit_scalar_opcode(
     sv1 = match func_val_map_get(vmap, inputs[1] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
     fast = match sv0 {
       #i64Reg(a) -> match sv1 { #i64Reg(b) -> try_unboxed_i64_bin(f, op, a, b, nopt, out_repr), _ -> #none },
+      #f32Reg(a) -> match sv1 {
+        #f32Reg(b) -> try_unboxed_float_bin(f, op, a, b, true, out_repr),
+        _ -> #none,
+      },
+      #f64Reg(a) -> match sv1 {
+        #f64Reg(b) -> try_unboxed_float_bin(f, op, a, b, false, out_repr),
+        _ -> #none,
+      },
       _ -> #none,
     };
     match fast {
@@ -275,14 +320,24 @@ local emit_scalar_opcode(
     sv0 = if inputs.len > 0 {
       match func_val_map_get(vmap, inputs[0] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit }
     } else { #unit };
-    p1 = box_to_word_ir(f, sv0);
-    (f1, w0) = p1;
-    (t0, p0) = w0;
-    pop = ir_iconst(f1, #i32, code);
-    (f2, op_r) = pop;
-    pc = ir_emit_inst(f2, "call", #i64, [ctx_reg, op_r, atoms_reg, t0, p0], 0, "zed_jit_prim_unary", 2);
-    (f3, rs) = pc;
-    #ok(unbox_from_word_ir(f3, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr))
+    fast_u = match sv0 {
+      #f32Reg(a) -> try_unboxed_float_un(f, op, a, true, out_repr),
+      #f64Reg(a) -> try_unboxed_float_un(f, op, a, false, out_repr),
+      _ -> #none,
+    };
+    match fast_u {
+      #some(res) -> #ok(res),
+      #none -> {
+        p1 = box_to_word_ir(f, sv0);
+        (f1, w0) = p1;
+        (t0, p0) = w0;
+        pop = ir_iconst(f1, #i32, code);
+        (f2, op_r) = pop;
+        pc = ir_emit_inst(f2, "call", #i64, [ctx_reg, op_r, atoms_reg, t0, p0], 0, "zed_jit_prim_unary", 2);
+        (f3, rs) = pc;
+        #ok(unbox_from_word_ir(f3, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr))
+      },
+    }
   }
 }
 

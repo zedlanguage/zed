@@ -2765,4 +2765,192 @@ info: 'ZedVerify.closed_fingerprint_sound' does not depend on any axioms
 #guard_msgs in
 #print axioms closed_fingerprint_sound
 
+/-!
+## Boundary-Only IEEE-754 NaN Canonicalization Soundness (Track 2 Phase 1)
+
+Proves that eliding per-op NaN canonicalization on interior unboxed `f32`/`f64`
+SSA operations (`fneg`, `fabs`, `fadd`, `fsub`, `fmul`, `fdiv`, `sqrt`, `floor`,
+`ceil`, `trunc`, `roundEven`, `fmin`, `fmax`, `fma`, `fpromote`, `fdemote`) while
+canonicalizing ONLY at observable boundaries (`box_to_word`, `abi_dual`, SIMD
+scalar returns) and on the sign-source operand (`arg1`) of `fcopysign` produces
+bit-for-bit identical observable results and comparison outcomes to per-op
+canonicalization — and proves by constructive counterexample that omitting
+`copysign`'s 2nd-operand canonicalization is unsound.
+-/
+
+/-- Abstract IEEE-754 float carrier distinguishing finite sign/magnitude from arbitrary NaN sign/payload. -/
+inductive IeeeVal where
+  | finite (sign : Bool) (mag : Nat)
+  | nan (sign : Bool) (payload : Nat)
+  deriving Repr, DecidableEq
+
+/-- Canonical quiet positive NaN normalization (`CANON_NAN_BITS = 0x7ff8_0000_0000_0000`). -/
+def canonNan : IeeeVal → IeeeVal
+  | .finite s m => .finite s m
+  | .nan _ _ => .nan false 0
+
+/-- Two IEEE-754 values are NaN-equivalent iff they have identical canonicalizations. -/
+def NanEquiv (a b : IeeeVal) : Prop := canonNan a = canonNan b
+
+theorem canonNan_idem (v : IeeeVal) : canonNan (canonNan v) = canonNan v := by
+  cases v <;> rfl
+
+/-- Raw IEEE-754 `fcopysign(x, y)`: copies `y`'s sign bit (even when `y` is NaN) onto `x`. -/
+def copysignRaw (x y : IeeeVal) : IeeeVal :=
+  let sy := match y with
+    | .finite s _ => s
+    | .nan s _ => s
+  match x with
+  | .finite _ m => .finite sy m
+  | .nan _ p => .nan sy p
+
+theorem copysignRaw_nan_compat (x₁ x₂ y : IeeeVal) (hx : NanEquiv x₁ x₂) :
+    NanEquiv (copysignRaw x₁ (canonNan y)) (copysignRaw x₂ (canonNan y)) := by
+  unfold NanEquiv at hx ⊢
+  cases x₁ with
+  | finite s₁ m₁ =>
+      cases x₂ with
+      | finite s₂ m₂ =>
+          cases hx
+          cases y <;> rfl
+      | nan _ _ => cases hx
+  | nan _ _ =>
+      cases x₂ with
+      | finite _ _ => cases hx
+      | nan _ _ => cases y <;> rfl
+
+/-- Interior unboxed unary float operations (`ssa_prim.rs`, `intrinsics_emit.rs`, `abi_map.rs`). -/
+inductive FloatUnOp where
+  | fneg | fabs | sqrt | floor | ceil | trunc | roundEven | fpromote | fdemote
+  deriving Repr, DecidableEq
+
+/-- Interior unboxed binary float operations (`ssa_prim.rs`, `intrinsics_emit.rs`). -/
+inductive FloatBinOp where
+  | fadd | fsub | fmul | fdiv | fmin | fmax
+  deriving Repr, DecidableEq
+
+/-- IEEE-754 scalar comparison predicates (`ssa_prim.rs::float_cmp_cc`). -/
+inductive FloatCmpOp where
+  | feq | fne | flt | fle | fgt | fge
+  deriving Repr, DecidableEq
+
+/-- Hardware IEEE-754 operation semantics closed under NaN equivalence. -/
+structure FloatOps where
+  unOp : FloatUnOp → IeeeVal → IeeeVal
+  binOp : FloatBinOp → IeeeVal → IeeeVal → IeeeVal
+  fmaOp : IeeeVal → IeeeVal → IeeeVal → IeeeVal
+  cmpOp : FloatCmpOp → IeeeVal → IeeeVal → Bool
+  unOp_compat : ∀ op a b, NanEquiv a b → NanEquiv (unOp op a) (unOp op b)
+  binOp_compat : ∀ op a₁ a₂ b₁ b₂,
+    NanEquiv a₁ a₂ → NanEquiv b₁ b₂ → NanEquiv (binOp op a₁ b₁) (binOp op a₂ b₂)
+  fmaOp_compat : ∀ a₁ a₂ b₁ b₂ c₁ c₂,
+    NanEquiv a₁ a₂ → NanEquiv b₁ b₂ → NanEquiv c₁ c₂ →
+    NanEquiv (fmaOp a₁ b₁ c₁) (fmaOp a₂ b₂ c₂)
+  cmpOp_compat : ∀ op a₁ a₂ b₁ b₂,
+    NanEquiv a₁ a₂ → NanEquiv b₁ b₂ → cmpOp op a₁ b₁ = cmpOp op a₂ b₂
+
+/-- Unboxed floating-point SSA expression DAG/tree. -/
+inductive FloatExpr where
+  | lit (v : IeeeVal)
+  | un (op : FloatUnOp) (e : FloatExpr)
+  | bin (op : FloatBinOp) (a b : FloatExpr)
+  | fma (a b c : FloatExpr)
+  | copysign (x y : FloatExpr)
+
+/-- Reference per-op canonicalizing evaluator (`zed-kernel` / eager NaN canonicalization). -/
+def evalPerOp (ops : FloatOps) : FloatExpr → IeeeVal
+  | .lit v => canonNan v
+  | .un op e => canonNan (ops.unOp op (evalPerOp ops e))
+  | .bin op a b => canonNan (ops.binOp op (evalPerOp ops a) (evalPerOp ops b))
+  | .fma a b c => canonNan (ops.fmaOp (evalPerOp ops a) (evalPerOp ops b) (evalPerOp ops c))
+  | .copysign x y => canonNan (copysignRaw (evalPerOp ops x) (evalPerOp ops y))
+
+/-- Boundary-only evaluator: interior ops stay raw; ONLY `copysign`'s 2nd operand canonicalizes. -/
+def evalBoundary (ops : FloatOps) : FloatExpr → IeeeVal
+  | .lit v => v
+  | .un op e => ops.unOp op (evalBoundary ops e)
+  | .bin op a b => ops.binOp op (evalBoundary ops a) (evalBoundary ops b)
+  | .fma a b c => ops.fmaOp (evalBoundary ops a) (evalBoundary ops b) (evalBoundary ops c)
+  | .copysign x y => copysignRaw (evalBoundary ops x) (canonNan (evalBoundary ops y))
+
+theorem evalPerOp_canonical (ops : FloatOps) (e : FloatExpr) :
+    canonNan (evalPerOp ops e) = evalPerOp ops e := by
+  cases e <;> exact canonNan_idem _
+
+theorem evalBoundary_nanEquiv_evalPerOp (ops : FloatOps) (e : FloatExpr) :
+    NanEquiv (evalBoundary ops e) (evalPerOp ops e) := by
+  induction e with
+  | lit v =>
+      unfold NanEquiv evalBoundary evalPerOp
+      exact (canonNan_idem v).symm
+  | un op a ih =>
+      unfold NanEquiv evalBoundary evalPerOp
+      rw [canonNan_idem]
+      exact ops.unOp_compat op _ _ ih
+  | bin op a b iha ihb =>
+      unfold NanEquiv evalBoundary evalPerOp
+      rw [canonNan_idem]
+      exact ops.binOp_compat op _ _ _ _ iha ihb
+  | fma a b c iha ihb ihc =>
+      unfold NanEquiv evalBoundary evalPerOp
+      rw [canonNan_idem]
+      exact ops.fmaOp_compat _ _ _ _ _ _ iha ihb ihc
+  | copysign x y ihx ihy =>
+      unfold evalBoundary evalPerOp
+      have hy : canonNan (evalBoundary ops y) = evalPerOp ops y := by
+        unfold NanEquiv at ihy
+        rw [evalPerOp_canonical] at ihy
+        exact ihy
+      have h1 : NanEquiv (copysignRaw (evalBoundary ops x) (canonNan (evalBoundary ops y)))
+          (copysignRaw (evalPerOp ops x) (canonNan (evalBoundary ops y))) :=
+        copysignRaw_nan_compat _ _ _ ihx
+      unfold NanEquiv at h1 ⊢
+      rw [canonNan_idem, ← hy]
+      exact h1
+
+/-- Master Track 2 Phase 1 soundness theorem: canonicalizing once at an observable boundary
+    (`box_to_word`, `abi_dual`, SIMD scalar return) yields bit-for-bit identical output to
+    canonicalizing after every floating-point instruction. -/
+theorem boundary_only_nan_canon_sound (ops : FloatOps) (e : FloatExpr) :
+    canonNan (evalBoundary ops e) = evalPerOp ops e := by
+  have h := evalBoundary_nanEquiv_evalPerOp ops e
+  unfold NanEquiv at h
+  rw [evalPerOp_canonical] at h
+  exact h
+
+/-- Comparison soundness: every IEEE-754 `fcmp` on raw interior values produces the exact same
+    `Bool` as on per-op canonicalized values, with zero interior NaN canonicalization. -/
+theorem boundary_only_fcmp_sound (ops : FloatOps) (op : FloatCmpOp) (a b : FloatExpr) :
+    ops.cmpOp op (evalBoundary ops a) (evalBoundary ops b) =
+      ops.cmpOp op (evalPerOp ops a) (evalPerOp ops b) :=
+  ops.cmpOp_compat op _ _ _ _
+    (evalBoundary_nanEquiv_evalPerOp ops a)
+    (evalBoundary_nanEquiv_evalPerOp ops b)
+
+/-- Necessity counterexample: omitting 2nd-operand canonicalization on `copysign(1.0, fneg(NaN))`
+    leaks `-1.0` instead of `+1.0`, proving `MathOp::Copysign`'s `args[1]` canonicalization is
+    strictly required for soundness. -/
+theorem copysign_without_arg2_canon_unsound :
+    canonNan (copysignRaw (.finite false 1) (.nan true 0)) ≠
+      canonNan (copysignRaw (.finite false 1) (canonNan (.nan true 0))) := by
+  decide
+
+/--
+info: 'ZedVerify.boundary_only_nan_canon_sound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms boundary_only_nan_canon_sound
+
+/--
+info: 'ZedVerify.boundary_only_fcmp_sound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms boundary_only_fcmp_sound
+
+/--
+info: 'ZedVerify.copysign_without_arg2_canon_unsound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms copysign_without_arg2_canon_unsound
+
 end ZedVerify

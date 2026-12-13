@@ -9,10 +9,7 @@ use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_zir::{PrimOp, ValueId};
 
 use crate::CodegenError;
-use crate::abi_map::{
-    SsaVal, ValRepr, box_to_word, canonicalize_f32_ssa, canonicalize_f64_ssa, convert_repr,
-    make_sig, unbox_from_word,
-};
+use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, make_sig, unbox_from_word};
 use crate::rt_cast_str;
 use crate::rt_low_float;
 use crate::rt_str;
@@ -297,8 +294,7 @@ fn emit_cast_to_f64<M: Module>(
             SsaVal::F64(f) => return convert_repr(&mut fl.builder, SsaVal::F64(f), out_repr),
             SsaVal::F32(f) => {
                 let v = fl.builder.ins().fpromote(types::F64, f);
-                let c = canonicalize_f64_ssa(&mut fl.builder, v);
-                return convert_repr(&mut fl.builder, SsaVal::F64(c), out_repr);
+                return convert_repr(&mut fl.builder, SsaVal::F64(v), out_repr);
             }
             SsaVal::I64(n) => {
                 let v = fl.builder.ins().fcvt_from_sint(types::F64, n);
@@ -321,8 +317,7 @@ fn emit_cast_to_f32<M: Module>(
             SsaVal::F32(f) => return convert_repr(&mut fl.builder, SsaVal::F32(f), out_repr),
             SsaVal::F64(f) => {
                 let v = fl.builder.ins().fdemote(types::F32, f);
-                let c = canonicalize_f32_ssa(&mut fl.builder, v);
-                return convert_repr(&mut fl.builder, SsaVal::F32(c), out_repr);
+                return convert_repr(&mut fl.builder, SsaVal::F32(v), out_repr);
             }
             SsaVal::I64(n) => {
                 let v = fl.builder.ins().fcvt_from_sint(types::F32, n);

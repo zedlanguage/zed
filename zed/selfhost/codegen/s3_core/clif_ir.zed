@@ -6,6 +6,8 @@ import ds.id.{set_int};
 
 import num.error.{int_dec_str};
 
+import num.float.{CANON_F32_NAN_BITS, CANON_F64_NAN_BITS};
+
 /// Scalar or vector SSA IR type mirroring Cranelift `ir::Type`.
 type IrType = #i8 | #i32 | #i64 | #f32 | #f64 | #f64x2 | #f32x4 | #i64x2 | #i32x4;
 
@@ -221,7 +223,21 @@ ir_func_dump(f: IrFunc) -> Utf8String {
   body ++ "}\n"
 }
 
-/// Converts [sv] into a boxed `Word` `(tag_reg, payload_reg)` inside [f].
+/// Canonicalizes an `f64` SSA register so any NaN bit pattern becomes `CANON_F64_NAN_BITS`.
+canonicalize_f64_ir(f: IrFunc, reg: int) -> (IrFunc, int) {
+  (f1, is_nan) = ir_emit1(f, "fcmp", #i8, [reg, reg], 0, "uno");
+  (f2, qnan) = ir_emit1(f1, "f64const", #f64, [], CANON_F64_NAN_BITS, "");
+  ir_emit1(f2, "select", #f64, [is_nan, qnan, reg], 0, "")
+}
+
+/// Canonicalizes an `f32` SSA register so any NaN bit pattern becomes `CANON_F32_NAN_BITS`.
+canonicalize_f32_ir(f: IrFunc, reg: int) -> (IrFunc, int) {
+  (f1, is_nan) = ir_emit1(f, "fcmp", #i8, [reg, reg], 0, "uno");
+  (f2, qnan) = ir_emit1(f1, "f32const", #f32, [], CANON_F32_NAN_BITS, "");
+  ir_emit1(f2, "select", #f32, [is_nan, qnan, reg], 0, "")
+}
+
+/// Converts [sv] into a boxed `Word` `(tag_reg, payload_reg)` inside [f] (boundary NaN canonicalization).
 box_to_word_ir(f: IrFunc, sv: SsaVal) -> (IrFunc, (int, int)) {
   match sv {
     #wordReg(t, p) -> (f, (t, p)),
@@ -245,20 +261,17 @@ box_to_word_ir(f: IrFunc, sv: SsaVal) -> (IrFunc, (int, int)) {
       (f1, (t, v))
     },
     #f64Reg(v) -> {
-      p1 = ir_iconst(f, #i64, 3);
-      (f1, t) = p1;
-      p2 = ir_emit1(f1, "bitcast", #i64, [v], 0, "f64");
-      (f2, p) = p2;
-      (f2, (t, p))
+      (f1, canon) = canonicalize_f64_ir(f, v);
+      (f2, t) = ir_iconst(f1, #i64, 3);
+      (f3, p) = ir_emit1(f2, "bitcast", #i64, [canon], 0, "f64");
+      (f3, (t, p))
     },
     #f32Reg(v) -> {
-      p1 = ir_emit1(f, "fpromote", #f64, [v], 0, "");
-      (f1, f64v) = p1;
-      p2 = ir_iconst(f1, #i64, 3);
-      (f2, t) = p2;
-      p3 = ir_emit1(f2, "bitcast", #i64, [f64v], 0, "f64");
-      (f3, p) = p3;
-      (f3, (t, p))
+      (f1, f64v) = ir_emit1(f, "fpromote", #f64, [v], 0, "");
+      (f2, canon) = canonicalize_f64_ir(f1, f64v);
+      (f3, t) = ir_iconst(f2, #i64, 3);
+      (f4, p) = ir_emit1(f3, "bitcast", #i64, [canon], 0, "f64");
+      (f4, (t, p))
     },
     #atomReg(a) -> {
       p1 = ir_iconst(f, #i64, 5);

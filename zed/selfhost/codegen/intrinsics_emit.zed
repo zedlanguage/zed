@@ -147,6 +147,10 @@ scalar_op_clif_opcode(op: ScalarIntrinsicOp) -> Utf8String = match op {
   #mathFma -> "fma",
 };
 
+/// Returns `true` iff [op] observes a NaN sign bit in operand 1 (`fcopysign`), requiring boundary NaN
+/// canonicalization on `args[1]` while interior outputs stay raw.
+scalar_op_needs_arg1_nan_canon(op: ScalarIntrinsicOp) -> bool = op == #mathCopysign;
+
 /// Checks whether [flags] supports every x86-64 capability bit present in [req_mask].
 isa_supports_req_mask(flags: X86IsaFlags, req_mask: int) -> bool {
   ok1 = (bitAnd(req_mask, cpu_feat_sse41()) == 0 || flags.has_sse41)

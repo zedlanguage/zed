@@ -114,7 +114,17 @@ fn emit_niche_unpack_body(
         DualNicheKind::UnboxedSingleton if plan.register_bytes == 16 => (params[0], params[1]),
         DualNicheKind::UnboxedSingleton | DualNicheKind::UnboxedScalar if plan.scalar_is_f32 => {
             let promoted = fb.ins().fpromote(types::F64, params[0]);
-            let bits = fb.ins().bitcast(types::I64, MachMemFlags::new(), promoted);
+            let canon = crate::abi_map::canonicalize_f64_ssa(fb, promoted);
+            let bits = fb.ins().bitcast(types::I64, MachMemFlags::new(), canon);
+            let t_val = fb.ins().iconst(types::I64, tag::F64 as i64);
+            (t_val, bits)
+        }
+        DualNicheKind::UnboxedSingleton | DualNicheKind::UnboxedScalar
+            if plan.scalar_word_tag == tag::F64 =>
+        {
+            let f = fb.ins().bitcast(types::F64, MachMemFlags::new(), params[0]);
+            let canon = crate::abi_map::canonicalize_f64_ssa(fb, f);
+            let bits = fb.ins().bitcast(types::I64, MachMemFlags::new(), canon);
             let t_val = fb.ins().iconst(types::I64, tag::F64 as i64);
             (t_val, bits)
         }

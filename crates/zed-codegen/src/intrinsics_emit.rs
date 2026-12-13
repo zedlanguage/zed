@@ -473,7 +473,9 @@ fn emit_scalar_native<M: Module>(
                 MathOp::Trunc => fl.builder.ins().trunc(x),
                 MathOp::RoundEven => fl.builder.ins().nearest(x),
                 MathOp::Copysign => {
-                    let y = math_val(fl, args[1]);
+                    // Canonicalize sign-source operand so NaN always has positive sign bit 0.
+                    let y_raw = math_val(fl, args[1]);
+                    let y = canonicalize_f64_ssa(&mut fl.builder, y_raw);
                     fl.builder.ins().fcopysign(x, y)
                 }
                 MathOp::MinIeee => {
@@ -489,8 +491,7 @@ fn emit_scalar_native<M: Module>(
                     fl.builder.ins().fma(x, y, z)
                 }
             };
-            let canon = canonicalize_f64_ssa(&mut fl.builder, raw);
-            convert_repr(&mut fl.builder, SsaVal::F64(canon), out_repr)
+            convert_repr(&mut fl.builder, SsaVal::F64(raw), out_repr)
         }
     }
 }

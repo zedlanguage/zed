@@ -233,8 +233,7 @@ pub fn unbox_from_word(
             let f64_v = builder
                 .ins()
                 .bitcast(types::F64, MachMemFlags::new(), payload);
-            let f32_v = builder.ins().fdemote(types::F32, f64_v);
-            SsaVal::F32(canonicalize_f32_ssa(builder, f32_v))
+            SsaVal::F32(builder.ins().fdemote(types::F32, f64_v))
         }
         ValRepr::UnboxedF64 => {
             let f = builder
@@ -254,14 +253,8 @@ pub fn convert_repr(builder: &mut FunctionBuilder<'_>, val: SsaVal, target: ValR
         return val;
     }
     match (val, target) {
-        (SsaVal::F32(f), ValRepr::UnboxedF64) => {
-            let wide = builder.ins().fpromote(types::F64, f);
-            SsaVal::F64(canonicalize_f64_ssa(builder, wide))
-        }
-        (SsaVal::F64(f), ValRepr::UnboxedF32) => {
-            let narrow = builder.ins().fdemote(types::F32, f);
-            SsaVal::F32(canonicalize_f32_ssa(builder, narrow))
-        }
+        (SsaVal::F32(f), ValRepr::UnboxedF64) => SsaVal::F64(builder.ins().fpromote(types::F64, f)),
+        (SsaVal::F64(f), ValRepr::UnboxedF32) => SsaVal::F32(builder.ins().fdemote(types::F32, f)),
         _ => {
             let (t, p) = box_to_word(builder, val);
             unbox_from_word(builder, target, t, p)

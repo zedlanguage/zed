@@ -23,9 +23,13 @@ fn zero_scalar(b: &mut FunctionBuilder<'_>, elem: SimdElem) -> Value {
 
 fn encode_scalar_ret(b: &mut FunctionBuilder<'_>, elem: SimdElem, val: Value) -> Value {
     match elem {
-        SimdElem::F64 => b.ins().bitcast(types::I64, MachMemFlags::new(), val),
+        SimdElem::F64 => {
+            let canon = crate::abi_map::canonicalize_f64_ssa(b, val);
+            b.ins().bitcast(types::I64, MachMemFlags::new(), canon)
+        }
         SimdElem::F32 => {
-            let bits32 = b.ins().bitcast(types::I32, MachMemFlags::new(), val);
+            let canon = crate::abi_map::canonicalize_f32_ssa(b, val);
+            let bits32 = b.ins().bitcast(types::I32, MachMemFlags::new(), canon);
             b.ins().uextend(types::I64, bits32)
         }
         SimdElem::I64 => val,
