@@ -185,11 +185,11 @@ fn math_fast_covers_f32_promote_nonfloat_fallback_and_malformed_ir()
     if let Some(reg) = zir.regions.get_mut(h_reg) {
         reg.nodes.push(NodeId(999_999));
     }
-    assert!(scan_func_shape(zir, h_fid).is_some());
+    assert!(!scan_func_shape(zir, h_reg).consts.is_empty());
     if let Some(fd) = zir.funcs.get_mut(h_fid) {
         fd.body = RegionId(999_999);
     }
-    assert!(scan_func_shape(zir, h_fid).is_some());
+    assert!(scan_func_shape(zir, RegionId(999_999)).consts.is_empty());
     assert_eq!(classify_prelude_math_func(zir, h_fid), None);
     Ok(())
 }
