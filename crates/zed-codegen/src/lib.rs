@@ -136,6 +136,7 @@ pub mod ssa_lower;
 mod ssa_lower_ext;
 mod ssa_lower_frame;
 mod ssa_lower_fuel;
+mod ssa_lower_types;
 pub mod ssa_memo;
 #[cfg(test)]
 mod ssa_o10_tests;

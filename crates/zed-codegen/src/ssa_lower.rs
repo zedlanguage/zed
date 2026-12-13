@@ -8,8 +8,8 @@ use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, SharePlan, ShareRoots,
-    ShareStats, ValueId, ZirModule,
+    ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, ShareRoots, ValueId,
+    ZirModule,
 };
 
 use crate::CodegenError;
@@ -43,38 +43,7 @@ use crate::ssa_vec_backends::{finalize_vec_backends, prepare_vec_backends};
 use crate::tail_lower::{RegionOutcome, TailLoopState, define_top_function, lower_tail_node};
 use crate::wavefront_tiled::LoweredWavefront2DFamily;
 
-/// Output handles returned by [`lower_module`] and [`lower_module_aot`].
-#[derive(Debug)]
-pub struct LoweredModule {
-    /// Per-ZIR-function Cranelift specialized and wrapper IDs.
-    pub funcs: DenseMap<FuncId, FuncMeta>,
-    /// Pinned constant byte buffers referenced by JIT machine code.
-    pub blobs: ConstBlobPool,
-    /// Per-function DWARF5 source-location records (populated in AOT mode).
-    pub debug_funcs: Vec<FuncDebugInfo>,
-    /// Count of self-recursive tail calls lowered to zero-frame loop jumps.
-    pub tail_calls_lowered: usize,
-    /// Count of non-escaping lambdas lowered as zero-alloc stack `FrameCallable`s.
-    pub frame_callables_lowered: usize,
-    /// Count of scalar `Theta` loop bodies lowered via `loop_gen` fast path.
-    pub loop_gen_thetas_lowered: usize,
-    /// Count of native Cranelift linalg kernels lowered via `zed-codegen/src/linalg/`.
-    pub linalg_kernels_lowered: usize,
-    /// Count of functions with unboxed multi-value scalar returns (`Wave O12`).
-    pub scalar_returns_lowered: usize,
-    /// `true` when the module compiled at least one `NodeKind::Lambda` trampoline.
-    pub has_lambdas: bool,
-    /// `true` when the module contains at least one `ApplyTarget::Indirect` site.
-    pub has_indirect_apply: bool,
-    /// Verified static share-analysis plan lowered into atomic/non-atomic RC ops.
-    pub share_plan: SharePlan,
-    /// Summary counters for `share_plan`.
-    pub share_stats: ShareStats,
-    /// Summary counters for wired `R7-02b` SIMD/quant/approx/abi_dual/ParFork backends.
-    pub vec_backends: crate::ssa_vec_backends::VecBackendSummary,
-    /// Count of strict-IEEE 128-bit SIMD SLP packs lowered (`Wave O4-A`).
-    pub slp_packs_lowered: usize,
-}
+pub use crate::ssa_lower_types::LoweredModule;
 
 /// Module-wide lowering state shared across top-level functions and lambdas.
 pub struct LowerModuleCtx<'a, M: Module> {
@@ -252,10 +221,14 @@ pub(crate) fn lower_module_inner<M: Module>(
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
     let par_bool = declare_par_bool_thunks(zir, opt, clif, opts.par_lowering)?;
     let has_lambdas = !lambda_list.is_empty();
-    let ind = NodeKind::Apply {
-        target: ApplyTarget::Indirect,
-    };
-    let has_indirect_apply = zir.nodes.iter_enumerated().any(|(_, n)| n.kind == ind);
+    let has_indirect_apply = zir.nodes.iter_enumerated().any(|(_, n)| {
+        matches!(
+            n.kind,
+            NodeKind::Apply {
+                target: ApplyTarget::Indirect
+            }
+        )
+    });
     let mut mctx = Box::new(LowerModuleCtx {
         zir,
         rc,
