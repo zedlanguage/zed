@@ -1,0 +1,318 @@
+//! Full 15-format modern GPU/CPU floating-point spectrum (`f128`..`f4e2m1` + `e8m0`), OCP MX v1.0 / AMD CDNA3
+//! FNUZ / IEEE 754 bit-exact codecs, `totalOrder` keys, and per-format `FPTaylor` rounding-error
+//! specifications.
+//!
+//! Mirrors `crates/zed-num/src/low_float/` and `crates/zed-domains/src/float_spec.rs`.
+
+/// Overflow rounding disposition when encoding values exceeding `max_finite`.
+type OverflowMode = #nonSaturate | #saturate;
+
+/// NaN encoding rule for a floating-point format.
+type NanPolicy = #ieeeExpAllOnes | #allOnesPayload | #negativeZero0x80 | #scaleAllOnes0xFF | #none;
+
+/// Complete 15-format modern CPU/GPU floating-point spectrum (`docs/TODO.md §6.1`).
+type FloatFormat = #f128
+  | #f64
+  | #f32
+  | #tf32
+  | #f16
+  | #bf16
+  | #f8e4m3
+  | #f8e4m3fn
+  | #f8e4m3fnuz
+  | #f8e5m2
+  | #f8e5m2fnuz
+  | #f6e2m3
+  | #f6e3m2
+  | #f4e2m1
+  | #e8m0;
+
+/// Static bit-layout, exponent-range, rounding-error, and policy metadata for one [FloatFormat].
+struct FloatFormatSpec {
+  format: FloatFormat,
+  canonical_name: Utf8String,
+  total_bits: int,
+  storage_bits: int,
+  sign_bits: int[0..=1],
+  exp_bits: int[0..=15],
+  mant_bits: int[0..=112],
+  bias: int,
+  emin: int,
+  emax: int,
+  precision: int,
+  has_inf: bool,
+  has_nan: bool,
+  has_signed_zero: bool,
+  is_fnuz: bool,
+  storage_only: bool,
+  nan_policy: NanPolicy,
+  canon_nan_bits: int,
+  unit_roundoff_neg_exp2: int,
+  subnormal_eta_neg_exp2: int,
+  min_pos_subnormal_exp: int,
+}
+
+/// Returns all 15 canonical [FloatFormat] variants in tag order (`0..=14`).
+float_format_all() -> [FloatFormat] = [
+  #f128,
+  #f64,
+  #f32,
+  #tf32,
+  #f16,
+  #bf16,
+  #f8e4m3,
+  #f8e4m3fn,
+  #f8e4m3fnuz,
+  #f8e5m2,
+  #f8e5m2fnuz,
+  #f6e2m3,
+  #f6e3m2,
+  #f4e2m1,
+  #e8m0,
+];
+
+/// Returns the stable tag (`0..=14`) of [fmt].
+float_format_tag(fmt: FloatFormat) -> int[0..=14] = match fmt {
+  #f128 -> 0,
+  #f64 -> 1,
+  #f32 -> 2,
+  #tf32 -> 3,
+  #f16 -> 4,
+  #bf16 -> 5,
+  #f8e4m3 -> 6,
+  #f8e4m3fn -> 7,
+  #f8e4m3fnuz -> 8,
+  #f8e5m2 -> 9,
+  #f8e5m2fnuz -> 10,
+  #f6e2m3 -> 11,
+  #f6e3m2 -> 12,
+  #f4e2m1 -> 13,
+  #e8m0 -> 14,
+};
+
+/// Reconstructs a [FloatFormat] from its stable tag (`0..=14`).
+float_format_from_tag(tag: int) -> FloatFormat | #none = match tag {
+  0 -> #f128,
+  1 -> #f64,
+  2 -> #f32,
+  3 -> #tf32,
+  4 -> #f16,
+  5 -> #bf16,
+  6 -> #f8e4m3,
+  7 -> #f8e4m3fn,
+  8 -> #f8e4m3fnuz,
+  9 -> #f8e5m2,
+  10 -> #f8e5m2fnuz,
+  11 -> #f6e2m3,
+  12 -> #f6e3m2,
+  13 -> #f4e2m1,
+  14 -> #e8m0,
+  _ -> #none,
+};
+
+/// Parses a Zed surface floating-point type name (including alias `"bf8"` -> `#f8e5m2`).
+float_format_parse(raw: Utf8String) -> FloatFormat | #none = if raw == "f128" then #f128 else if raw
+  == "f64" then #f64 else if raw == "f32" then #f32 else if raw == "tf32" then #tf32 else if raw
+  == "f16" then #f16 else if raw == "bf16" then #bf16 else if raw == "f8e4m3" then #f8e4m3 else if raw
+  == "f8e4m3fn" then #f8e4m3fn else if raw == "f8e4m3fnuz" then #f8e4m3fnuz else if raw == "f8e5m2"
+  || raw == "bf8" then #f8e5m2 else if raw == "f8e5m2fnuz" then #f8e5m2fnuz else if raw
+  == "f6e2m3" then #f6e2m3 else if raw == "f6e3m2" then #f6e3m2 else if raw
+  == "f4e2m1" then #f4e2m1 else if raw == "e8m0" then #e8m0 else #none;
+
+/// Returns the canonical surface spelling of [fmt].
+float_format_name(fmt: FloatFormat) -> Utf8String = match fmt {
+  #f128 -> "f128",
+  #f64 -> "f64",
+  #f32 -> "f32",
+  #tf32 -> "tf32",
+  #f16 -> "f16",
+  #bf16 -> "bf16",
+  #f8e4m3 -> "f8e4m3",
+  #f8e4m3fn -> "f8e4m3fn",
+  #f8e4m3fnuz -> "f8e4m3fnuz",
+  #f8e5m2 -> "f8e5m2",
+  #f8e5m2fnuz -> "f8e5m2fnuz",
+  #f6e2m3 -> "f6e2m3",
+  #f6e3m2 -> "f6e3m2",
+  #f4e2m1 -> "f4e2m1",
+  #e8m0 -> "e8m0",
+};
+
+/// Returns `true` iff [fmt] is an AMD CDNA3 FNUZ unsigned-zero carrier.
+float_format_is_fnuz(fmt: FloatFormat) -> bool = match fmt {
+  (#f8e4m3fnuz | #f8e5m2fnuz) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff direct scalar arithmetic on [fmt] is statically forbidden (`storageOnly`).
+float_format_is_storage_only(fmt: FloatFormat) -> bool = match fmt {
+  (#f6e2m3 | #f6e3m2 | #f4e2m1 | #e8m0) -> true,
+  _ -> false,
+};
+
+/// Returns the recommended compute accumulator carrier for [fmt].
+float_format_preferred_acc(fmt: FloatFormat) -> FloatFormat = match fmt {
+  #f128 -> #f128,
+  #f64 -> #f64,
+  _ -> #f32,
+};
+
+local mk_spec(
+  fmt: FloatFormat,
+  total_bits: int,
+  storage_bits: int,
+  sign_bits: int[0..=1],
+  exp_bits: int[0..=15],
+  mant_bits: int[0..=112],
+  bias: int,
+  emax: int,
+  has_inf: bool,
+  has_nan: bool,
+  has_signed_zero: bool,
+  nan_policy: NanPolicy,
+  canon_nan_bits: int,
+) -> FloatFormatSpec {
+  emin = if sign_bits == 0 then -127 else 1 - bias;
+  precision = mant_bits + 1;
+  min_sub = emin - mant_bits;
+  eta = 1 - min_sub;
+  FloatFormatSpec(
+    format: fmt,
+    canonical_name: float_format_name(fmt),
+    total_bits:,
+    storage_bits:,
+    sign_bits:,
+    exp_bits:,
+    mant_bits:,
+    bias:,
+    emin:,
+    emax:,
+    precision:,
+    has_inf:,
+    has_nan:,
+    has_signed_zero:,
+    is_fnuz: float_format_is_fnuz(fmt),
+    storage_only: float_format_is_storage_only(fmt),
+    nan_policy:,
+    canon_nan_bits:,
+    unit_roundoff_neg_exp2: precision,
+    subnormal_eta_neg_exp2: eta,
+    min_pos_subnormal_exp: min_sub,
+  )
+}
+
+/// Returns the complete static [FloatFormatSpec] for any of the 15 formats.
+float_format_spec(fmt: FloatFormat) -> FloatFormatSpec = match fmt {
+  #f128 -> mk_spec(#f128, 128, 128, 1, 15, 112, 16383, 16383, true, true, true, #ieeeExpAllOnes, 0),
+  #f64 -> mk_spec(
+    #f64,
+    64,
+    64,
+    1,
+    11,
+    52,
+    1023,
+    1023,
+    true,
+    true,
+    true,
+    #ieeeExpAllOnes,
+    9221120237041090560,
+  ),
+  #f32 -> mk_spec(#f32, 32, 32, 1, 8, 23, 127, 127, true, true, true, #ieeeExpAllOnes, 2143289344),
+  #tf32 -> mk_spec(#tf32, 19, 32, 1, 8, 10, 127, 127, true, true, true, #ieeeExpAllOnes, 261632),
+  #f16 -> mk_spec(#f16, 16, 16, 1, 5, 10, 15, 15, true, true, true, #ieeeExpAllOnes, 32256),
+  #bf16 -> mk_spec(#bf16, 16, 16, 1, 8, 7, 127, 127, true, true, true, #ieeeExpAllOnes, 32704),
+  #f8e4m3 -> mk_spec(#f8e4m3, 8, 8, 1, 4, 3, 7, 7, true, true, true, #ieeeExpAllOnes, 124),
+  #f8e4m3fn -> mk_spec(#f8e4m3fn, 8, 8, 1, 4, 3, 7, 8, false, true, true, #allOnesPayload, 127),
+  #f8e4m3fnuz -> mk_spec(#f8e4m3fnuz, 8, 8, 1, 4, 3, 8, 7, false, true, false, #negativeZero0x80, 128),
+  #f8e5m2 -> mk_spec(#f8e5m2, 8, 8, 1, 5, 2, 15, 15, true, true, true, #ieeeExpAllOnes, 126),
+  #f8e5m2fnuz -> mk_spec(#f8e5m2fnuz, 8, 8, 1, 5, 2, 16, 15, false, true, false, #negativeZero0x80, 128),
+  #f6e2m3 -> mk_spec(#f6e2m3, 6, 6, 1, 2, 3, 1, 2, false, false, true, #none, 0),
+  #f6e3m2 -> mk_spec(#f6e3m2, 6, 6, 1, 3, 2, 3, 4, false, false, true, #none, 0),
+  #f4e2m1 -> mk_spec(#f4e2m1, 4, 4, 1, 2, 1, 1, 2, false, false, true, #none, 0),
+  #e8m0 -> mk_spec(#e8m0, 8, 8, 0, 8, 0, 127, 127, false, true, false, #scaleAllOnes0xFF, 255),
+};
+
+local pow2_f64(exp: int) -> f64 {
+  if exp >= 0 {
+    loop {
+      initial i = 0;
+      initial .acc = 1.0;
+      while i < exp;
+      acc' = acc * 2.0;
+      i' = i + 1;
+    }.acc
+  } else {
+    loop {
+      initial i = 0;
+      initial .acc = 1.0;
+      while i < -exp;
+      acc' = acc * 0.5;
+      i' = i + 1;
+    }.acc
+  }
+}
+
+/// Canonicalizes raw packed bits for low-precision formats (`f8*`, `f6*`, `f4e2m1`, `e8m0`, `tf32`).
+low_float_canon_bits(fmt: FloatFormat, raw: int) -> int {
+  mask = match fmt { #tf32 -> 524287, (#f6e2m3 | #f6e3m2) -> 63, #f4e2m1 -> 15, _ -> 255 };
+  b = bitAnd(raw, mask);
+  match fmt {
+    #tf32 -> if bitAnd(b, 262143) > 261120 then 261632 else b,
+    #f8e4m3 -> if bitAnd(b, 127) > 120 then 124 else b,
+    #f8e4m3fn -> if bitAnd(b, 127) == 127 then 127 else b,
+    (#f8e4m3fnuz | #f8e5m2fnuz) -> if b == 128 then 128 else b,
+    #f8e5m2 -> if bitAnd(b, 127) > 124 then 126 else b,
+    _ -> b,
+  }
+}
+
+/// Returns `true` iff canonical bits represent NaN in [fmt].
+low_float_is_nan(fmt: FloatFormat, raw: int) -> bool {
+  b = low_float_canon_bits(fmt, raw);
+  match fmt {
+    #tf32 -> bitAnd(b, 262143) > 261120,
+    #f8e4m3 -> bitAnd(b, 127) > 120,
+    #f8e4m3fn -> bitAnd(b, 127) == 127,
+    (#f8e4m3fnuz | #f8e5m2fnuz) -> b == 128,
+    #f8e5m2 -> bitAnd(b, 127) > 124,
+    #e8m0 -> b == 255,
+    _ -> false,
+  }
+}
+
+/// Monotonic `totalOrder` key for low-precision formats (`f8*`, `f6*`, `f4e2m1`, `e8m0`, `tf32`).
+low_float_total_order_key(fmt: FloatFormat, raw: int) -> int {
+  b = low_float_canon_bits(fmt, raw);
+  if float_format_tag(fmt) == 14 { b } else if float_format_is_fnuz(fmt) {
+    if b == 128 then 255 else if b == 0 then 127 else if b >= 129 then 255 - b else 127 + b
+  } else {
+    sign_bit = match fmt { #tf32 -> 262144, (#f6e2m3 | #f6e3m2) -> 32, #f4e2m1 -> 8, _ -> 128 };
+    mask = sign_bit * 2 - 1;
+    if bitAnd(b, sign_bit) != 0 then mask - b else bitOr(b, sign_bit)
+  }
+}
+
+/// Bit-exact software decode of any low-precision / OCP-MX / CDNA3 / `e8m0` bit pattern to `f64`.
+low_float_decode_f64(fmt: FloatFormat, raw: int) -> f64 {
+  b = low_float_canon_bits(fmt, raw);
+  if low_float_is_nan(fmt, b) { 0.0 / 0.0 } else if float_format_tag(fmt) == 14 { pow2_f64(b - 127) } else {
+    sp = float_format_spec(fmt);
+    sign_bit = match fmt { #tf32 -> 262144, (#f6e2m3 | #f6e3m2) -> 32, #f4e2m1 -> 8, _ -> 128 };
+    neg = bitAnd(b, sign_bit) != 0;
+    mag = b - (if neg then sign_bit else 0);
+    is_inf = match fmt { #tf32 -> mag == 261120, #f8e4m3 -> mag == 120, #f8e5m2 -> mag == 124, _ -> false };
+    if is_inf { if neg then -1.0 / 0.0 else 1.0 / 0.0 } else if mag == 0 {
+      if neg && sp.has_signed_zero then -0.0 else 0.0
+    } else {
+      m_pow = shl(1, sp.mant_bits);
+      e_field = shr(mag, sp.mant_bits);
+      m_field = bitAnd(mag, m_pow - 1);
+      val = if e_field == 0 { f64(m_field) * pow2_f64(sp.emin - sp.mant_bits) } else {
+        f64(m_pow + m_field) * pow2_f64(e_field - sp.bias - sp.mant_bits)
+      };
+      if neg then -val else val
+    }
+  }
+}

@@ -108,7 +108,12 @@ scan_radix_int(s: Scanner, start: int, prefix: int) -> Scanner {
 /// `(scanner, has_exp)`.
 scan_decimal_exponent(s: Scanner) -> (Scanner, bool) {
   e0 = scanner_peek(s, 0);
-  if e0 == 101 || e0 == 69 {
+  starts_e8m0 = e0 == 101
+    && scanner_peek(s, 1) == 56
+    && scanner_peek(s, 2) == 109
+    && scanner_peek(s, 3) == 48
+    && !is_name_char(scanner_peek(s, 4));
+  if !starts_e8m0 && (e0 == 101 || e0 == 69) {
     sign = scanner_peek(s, 1);
     look = if sign == 43 || sign == 45 then 2 else 1;
     if is_ascii_digit(scanner_peek(s, look)) {
@@ -155,19 +160,31 @@ scan_decimal_number(s: Scanner, start: int) -> Scanner {
   } else { finish_decimal_token(s4, start, body, suffix, has_dot || has_exp, span) }
 }
 
-/// Returns `true` for the four float width suffixes.
+/// Returns `true` for all supported Zed float width suffixes (`f128`..`f4e2m1`, `e8m0`, `bf8`).
 ///
-/// Mirrors the `"f16" | "bf16" | "f32" | "f64"` match arms.
+/// Mirrors `FloatSuffix::is_valid_suffix`.
 ///
 /// ## Params
 /// - [suffix]: Suffix text.
 ///
 /// ## Returns
-/// `true` iff [suffix] is `f16`, `bf16`, `f32`, or `f64`.
+/// `true` iff [suffix] is a valid float literal suffix.
 is_float_suffix(suffix: Utf8String) -> bool = suffix == "f16"
   || suffix == "bf16"
   || suffix == "f32"
-  || suffix == "f64";
+  || suffix == "f64"
+  || suffix == "f128"
+  || suffix == "tf32"
+  || suffix == "f8e4m3"
+  || suffix == "f8e4m3fn"
+  || suffix == "f8e4m3fnuz"
+  || suffix == "f8e5m2"
+  || suffix == "bf8"
+  || suffix == "f8e5m2fnuz"
+  || suffix == "f6e2m3"
+  || suffix == "f6e3m2"
+  || suffix == "f4e2m1"
+  || suffix == "e8m0";
 
 /// Emits the token or error for a decimal literal with a valid body.
 ///

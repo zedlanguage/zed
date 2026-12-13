@@ -2,7 +2,7 @@
 
 use super::string_rules::validate_triple_string_dedent;
 use super::{Scanner, is_name_char};
-use crate::token::{SyntaxError, TokenKind};
+use crate::token::{FloatSuffix, SyntaxError, TokenKind};
 
 impl Scanner<'_> {
     pub(super) fn scan_number(&mut self) {
@@ -68,7 +68,9 @@ impl Scanner<'_> {
             self.pos += 1;
             self.skip_digits_and_underscores();
         }
-        if matches!(self.peek(0), Some(b'e' | b'E')) {
+        let starts_e8m0 =
+            self.src[self.pos..].starts_with("e8m0") && !self.peek(4).is_some_and(is_name_char);
+        if !starts_e8m0 && matches!(self.peek(0), Some(b'e' | b'E')) {
             let mut look = 1usize;
             if matches!(self.peek(look), Some(b'+' | b'-')) {
                 look += 1;
@@ -130,10 +132,10 @@ impl Scanner<'_> {
                 },
             ),
             "r" => self.push_tok(start, self.pos, TokenKind::RatLit),
-            "f16" | "bf16" | "f32" | "f64" if is_real => {
+            s if FloatSuffix::is_valid_suffix(s) && is_real => {
                 self.push_tok(start, self.pos, TokenKind::FloatLit);
             }
-            "f16" | "bf16" | "f32" | "f64" => {
+            s if FloatSuffix::is_valid_suffix(s) => {
                 self.errors.push(SyntaxError::InvalidNumber {
                     reason: "float suffix requires a decimal point or exponent",
                     repair: Some(format!("{body}.0{suffix}")),
@@ -458,8 +460,8 @@ fn build_number_repair(clean_body: &str, is_real: bool, suffix: &str) -> Option<
     match suffix {
         "" => Some(clean_body.to_owned()),
         "r" => Some(format!("{clean_body}r")),
-        "f16" | "bf16" | "f32" | "f64" if is_real => Some(format!("{clean_body}{suffix}")),
-        "f16" | "bf16" | "f32" | "f64" => Some(format!("{clean_body}.0{suffix}")),
+        s if FloatSuffix::is_valid_suffix(s) && is_real => Some(format!("{clean_body}{suffix}")),
+        s if FloatSuffix::is_valid_suffix(s) => Some(format!("{clean_body}.0{suffix}")),
         _ => None,
     }
 }

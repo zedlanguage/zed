@@ -337,6 +337,10 @@ fn write_format(w: &mut Writer, fmt: FpFormat) {
             w.u32v(u32::from(f.frac_bits));
             w.tag(u8::from(f.signed));
         }
+        FpFormat::ExtFloat(ext) => {
+            w.tag(6);
+            w.tag(ext.tag());
+        }
     }
 }
 
@@ -348,6 +352,12 @@ fn read_format(r: &mut Reader<'_>) -> Result<FpFormat, CertError> {
         2 => Ok(FpFormat::Bf16),
         3 => Ok(FpFormat::F32),
         4 => Ok(FpFormat::F64),
+        6 => {
+            let tag = r.byte()?;
+            zed_num::FloatFormat::from_tag(tag)
+                .map(FpFormat::ExtFloat)
+                .ok_or(CertError::InvalidTag { tag, offset })
+        }
         5 => {
             let Ok(m) = u16::try_from(r.u32v()?) else {
                 return Err(CertError::VarintOutOfRange { offset });

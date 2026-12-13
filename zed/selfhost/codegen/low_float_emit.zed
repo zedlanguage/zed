@@ -1,0 +1,244 @@
+//! Universal PE (`TargetSpec`) hardware lowering & bit-exact software fallback planner for the full GPU/CPU
+//! floating-point and fixed-width/sub-byte integer family.
+//!
+//! Mirrors `crates/zed-codegen/src/low_float_emit.rs` and `low_float_emit/decoders.rs`.
+
+import domains.low_float.{FloatFormat, float_format_preferred_acc};
+
+import types.numeric_family.{IntWidth, int_width_layout};
+
+/// Compilation target architecture matching `zed_codegen::strategy::TargetKind`.
+type NumericTargetKind = #x86_64Avx2
+  | #x86_64Avx512
+  | #arm64Neon
+  | #arm64Sve
+  | #wasmSimd128
+  | #wasmScalar
+  | #mcuCortexM
+  | #mcuRv32im
+  | #hdlVerilog
+  | #gpuCuda
+  | #gpuRocm
+  | #gpuMetal;
+
+/// Lowering strategy selected by Universal PE for one `(target, format)` pair.
+type FloatLoweringMode = #nativeHardware(Utf8String)
+  | #narrowestHardwareWithRound(FloatFormat, Utf8String)
+  | #softwareExactEmulation(Utf8String);
+
+/// Lowering strategy selected by Universal PE for one `(target, width)` pair.
+type IntLoweringMode = #nativeHardware(Utf8String)
+  | #packedSimdLut(Utf8String, int)
+  | #softwareBitPacked(int);
+
+/// Complete Universal PE lowering plan for one `(target, format)` pair.
+struct FloatTargetPlan {
+  target: NumericTargetKind,
+  format: FloatFormat,
+  mode: FloatLoweringMode,
+  accumulator: FloatFormat,
+  ptx_desc: Utf8String,
+  spirv_desc: Utf8String,
+  avx512_desc: Utf8String,
+  neon_desc: Utf8String,
+}
+
+/// Complete Universal PE lowering plan for one `(target, width)` pair.
+struct IntTargetPlan {
+  target: NumericTargetKind,
+  width: IntWidth,
+  mode: IntLoweringMode,
+  ptx_desc: Utf8String,
+  spirv_desc: Utf8String,
+  avx512_desc: Utf8String,
+  neon_desc: Utf8String,
+}
+
+/// Returns the native PTX type/instruction descriptor for [fmt].
+ptx_float_descriptor(fmt: FloatFormat) -> Utf8String = match fmt {
+  #f128 -> "sw_f128_u128_pair",
+  #f64 -> ".f64",
+  #f32 -> ".f32",
+  #tf32 -> ".tf32 (cvt.rn.tf32.f32 / mma.sync.tf32)",
+  #f16 -> ".f16 (mma.sync.f16)",
+  #bf16 -> ".bf16 (cvt.rn.bf16.f32 / mma.sync.bf16)",
+  #f8e4m3 -> "sw_f8e4m3_ieee_inf",
+  #f8e4m3fn -> ".e4m3 (cvt.rn.satfinite.e4m3x2.f32 / wgmma / tcgen05)",
+  #f8e4m3fnuz -> "sw_f8e4m3fnuz_cdna3",
+  #f8e5m2 -> ".e5m2 (cvt.rn.satfinite.e5m2x2.f32 / wgmma / tcgen05)",
+  #f8e5m2fnuz -> "sw_f8e5m2fnuz_cdna3",
+  #f6e2m3 -> ".e2m3 (tcgen05.mma.kind::mxf8f6f4)",
+  #f6e3m2 -> ".e3m2 (tcgen05.mma.kind::mxf8f6f4)",
+  #f4e2m1 -> ".e2m1 (cvt.rn.satfinite.e2m1x2.f32 / tcgen05.mma.kind::mxf4)",
+  #e8m0 -> ".ue8m0 (cvt.rp.satfinite.ue8m0x2.f32)",
+};
+
+/// Returns the Vulkan / SPIR-V extension/type descriptor for [fmt].
+spirv_float_descriptor(fmt: FloatFormat) -> Utf8String = match fmt {
+  #f128 -> "sw_glsl_f128_uvec4",
+  #f64 -> "OpTypeFloat 64 (Float64)",
+  #f32 -> "OpTypeFloat 32",
+  #tf32 -> "sw_glsl_tf32_round_f32",
+  #f16 -> "OpTypeFloat 16 (SPV_KHR_16bit_storage)",
+  #bf16 -> "OpTypeFloat 16 BFloat16KHR (SPV_KHR_bfloat16)",
+  #f8e4m3 -> "sw_glsl_f8e4m3_ieee_inf",
+  #f8e4m3fn -> "OpTypeFloat 8 Float8E4M3EXT (SPV_EXT_float8)",
+  #f8e4m3fnuz -> "sw_glsl_f8e4m3fnuz_cdna3",
+  #f8e5m2 -> "OpTypeFloat 8 Float8E5M2EXT (SPV_EXT_float8)",
+  #f8e5m2fnuz -> "sw_glsl_f8e5m2fnuz_cdna3",
+  #f6e2m3 -> "sw_glsl_f6e2m3_packed6",
+  #f6e3m2 -> "sw_glsl_f6e3m2_packed6",
+  #f4e2m1 -> "sw_glsl_f4e2m1_packed4",
+  #e8m0 -> "sw_glsl_ue8m0_scale",
+};
+
+/// Returns `(avx512_desc, neon_desc)` for [fmt].
+simd_float_descriptors(fmt: FloatFormat) -> (Utf8String, Utf8String) = match fmt {
+  #f128 -> ("sw_f128_u128_rne", "sw_f128_u128_rne"),
+  #f64 -> ("AVX512F vfmadd213pd", "NEON/SVE fmla.2d"),
+  #f32 -> ("AVX512F vfmadd213ps", "NEON/SVE fmla.4s"),
+  #tf32 -> ("sw_tf32_rne_over_f32", "sw_tf32_rne_over_f32"),
+  #f16 -> ("AVX512FP16 vfmadd213ph", "ARMv8.2-FP16 fmla.8h"),
+  #bf16 -> ("AVX512BF16 vdpbf16ps / AMX tdpbf16ps", "ARMv8.6-BF16 bfdot/bfmmla"),
+  (#f8e4m3 | #f8e4m3fn | #f8e4m3fnuz | #f8e5m2 | #f8e5m2fnuz) -> (
+    "sw_fp8_lut_over_f32",
+    "sw_fp8_tbl_over_f32",
+  ),
+  (#f6e2m3 | #f6e3m2) -> ("sw_fp6_bitunpack_f32", "sw_fp6_bitunpack_f32"),
+  #f4e2m1 -> ("AVX512VBMI vpermb_fp4_lut", "NEON tbl_fp4_lut"),
+  #e8m0 -> ("AVX512 vpslld_e8m0_scale", "NEON shl_e8m0_scale"),
+};
+
+/// Returns `(ptx, spirv, avx512, neon)` descriptors for [width].
+int_width_descriptors(width: IntWidth) -> (Utf8String, Utf8String, Utf8String, Utf8String) {
+  lay = int_width_layout(width);
+  if lay.is_ternary {
+    ("sw_t1_58_addsub_lut", "sw_glsl_t1_58_packed2", "AVX512VBMI vpermb_t1_58_lut", "NEON tbl_t1_58_lut")
+  } else if lay.bit_width == 1 {
+    (
+      "bmma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc",
+      "OpBitwiseXor + OpBitCount",
+      "AVX512VPOPCNTDQ vpxord + vpopcntd",
+      "NEON eor + cnt",
+    )
+  } else if lay.bit_width == 4 {
+    (
+      "mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32",
+      "sw_glsl_int4_nibble_unpack",
+      "AVX512VBMI vpermb_i4_lut",
+      "NEON tbl_i4_lut",
+    )
+  } else if lay.bit_width == 8 {
+    (
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 / dp4a",
+      "OpSDotKHR (SPV_KHR_integer_dot_product)",
+      "AVX512VNNI vpdpbusd / AMX tdpbssd",
+      "ARMv8.2-DotProd sdot / i8mm smmla",
+    )
+  } else if lay.bit_width < 8 {
+    ("sw_ptx_sub_byte_bitpack", "sw_glsl_sub_byte_bitpack", "AVX512VBMI vpermb_sub_byte", "NEON tbl_sub_byte")
+  } else if lay.bit_width <= 64 {
+    (".s32/.s64 native", "OpTypeInt 32/64", "AVX512F vpaddd/vpaddq", "NEON add.4s/add.2d")
+  } else {
+    ("ptx_u128_addc_pair", "OpIAddCarry uvec4", "x86_64 add/adc 128b pair", "aarch64 adds/adc 128b pair")
+  }
+}
+
+local select_float_mode(target: NumericTargetKind, fmt: FloatFormat) -> FloatLoweringMode {
+  (avx, neon) = simd_float_descriptors(fmt);
+  match fmt {
+    #f128 -> #softwareExactEmulation("zed_num::CanonF128"),
+    _ -> match target {
+      #gpuCuda -> match fmt {
+        (#f64
+        | #f32
+        | #f16
+        | #bf16
+        | #tf32
+        | #f8e4m3fn
+        | #f8e5m2
+        | #f6e2m3
+        | #f6e3m2
+        | #f4e2m1
+        | #e8m0) -> #nativeHardware(ptx_float_descriptor(fmt)),
+        _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
+      },
+      #gpuRocm -> match fmt {
+        (#f64
+        | #f32
+        | #f16
+        | #bf16
+        | #f8e4m3fnuz
+        | #f8e5m2fnuz
+        | #f8e4m3fn
+        | #f8e5m2
+        | #f6e2m3
+        | #f6e3m2
+        | #f4e2m1
+        | #e8m0) -> #nativeHardware("amdgpu_cdna_mfma_fp"),
+        _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
+      },
+      #gpuMetal -> match fmt {
+        (#f32 | #f16 | #bf16) -> #nativeHardware("msl_simdgroup_fp"),
+        #f64 -> #softwareExactEmulation("zed_ozaki2_crt_f64"),
+        _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
+      },
+      #x86_64Avx512 -> match fmt {
+        (#f64 | #f32 | #f16 | #bf16) -> #nativeHardware(avx),
+        _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
+      },
+      (#arm64Neon | #arm64Sve) -> match fmt {
+        (#f64 | #f32 | #f16 | #bf16) -> #nativeHardware(neon),
+        _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
+      },
+      (#x86_64Avx2 | #wasmSimd128 | #wasmScalar) -> match fmt {
+        (#f64 | #f32) -> #nativeHardware("ieee_scalar_f32_f64"),
+        _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
+      },
+      (#mcuCortexM | #mcuRv32im | #hdlVerilog) -> #softwareExactEmulation("zed_jit_cast_float_format"),
+    },
+  }
+}
+
+/// Resolves the deterministic Universal PE lowering plan for `(target, fmt)`.
+plan_float_lowering(target: NumericTargetKind, fmt: FloatFormat) -> FloatTargetPlan {
+  (avx512_desc, neon_desc) = simd_float_descriptors(fmt);
+  FloatTargetPlan(
+    target:,
+    format: fmt,
+    mode: select_float_mode(target, fmt),
+    accumulator: float_format_preferred_acc(fmt),
+    ptx_desc: ptx_float_descriptor(fmt),
+    spirv_desc: spirv_float_descriptor(fmt),
+    avx512_desc:,
+    neon_desc:,
+  )
+}
+
+/// Resolves the deterministic Universal PE lowering plan for `(target, width)`.
+plan_int_lowering(target: NumericTargetKind, width: IntWidth) -> IntTargetPlan {
+  (ptx_desc, spirv_desc, avx512_desc, neon_desc) = int_width_descriptors(width);
+  lay = int_width_layout(width);
+  mode = if !lay.is_sub_byte && lay.bit_width <= 64 {
+    isa = match target {
+      (#gpuCuda | #gpuRocm) -> "gpu_int_native",
+      (#x86_64Avx512 | #x86_64Avx2) -> "x86_int_native",
+      (#arm64Neon | #arm64Sve) -> "arm64_int_native",
+      _ -> "scalar_int_native",
+    };
+    #nativeHardware(isa)
+  } else if lay.bit_width > 64 { #softwareBitPacked(128) } else {
+    match target {
+      #gpuCuda -> if !lay.is_ternary && lay.bit_width == 1 then #nativeHardware(
+        "bmma.sync.b1.xor.popc",
+      ) else if !lay.is_ternary && lay.bit_width == 4 then #nativeHardware(
+        "mma.sync.s4",
+      ) else #softwareBitPacked(lay.register_bits),
+      #x86_64Avx512 -> #packedSimdLut(avx512_desc, lay.bit_width),
+      (#arm64Neon | #arm64Sve) -> #packedSimdLut(neon_desc, lay.bit_width),
+      (#x86_64Avx2 | #wasmSimd128) -> #packedSimdLut("swizzle_lut_16x8", lay.bit_width),
+      _ -> #softwareBitPacked(lay.register_bits),
+    }
+  };
+  IntTargetPlan(target:, width:, mode:, ptx_desc:, spirv_desc:, avx512_desc:, neon_desc:)
+}

@@ -4,11 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-use zed_kernel::{Prim, Term, TermId};
+use zed_kernel::{Prim, Term, TermId, Value};
+use zed_num::Int;
 use zed_resolve::{Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_types::{Carrier, TypeArena, TypeId};
-use zed_zir::{EdgeFact, PrimOp, ValueId};
+use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
 
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::lower_expr_step::ZirLowerer;
@@ -36,6 +37,8 @@ pub(crate) enum PreludeCastKind {
     CastToF64,
     /// Runtime conversion to `f32` (`PrimOp::CastToF32`).
     CastToF32,
+    /// Full GPU/CPU float-format cast (`PrimOp::CastFloatFormat` with packed format tag).
+    CastFloatFormat(u8),
     /// Runtime conversion to `Utf8String` (`PrimOp::CastToStr`).
     CastToStr,
     /// Runtime conversion from `f32` to `Utf8String` (`PrimOp::CastF32ToStr`).
@@ -112,7 +115,8 @@ pub(crate) fn classify_prelude_cast(
                 PreludeCastKind::CastToStr
             },
         ),
-        _ => None,
+        _ => crate::numeric_family::classify_extended_float_cast(name)
+            .map(PreludeCastKind::CastFloatFormat),
     }
 }
 
@@ -126,6 +130,21 @@ pub(crate) fn emit_zir_prelude_cast(
 ) -> ValueId {
     let op = match kind {
         PreludeCastKind::Identity => return arg,
+        PreludeCastKind::CastFloatFormat(tag) => {
+            let tv = ctx.emit_const(
+                ctx.cur_region,
+                ConstVal::Int(Int::from(tag)),
+                EdgeFact::typed(ZirType::Int),
+                span,
+            );
+            return ctx.emit_prim(
+                ctx.cur_region,
+                PrimOp::CastFloatFormat,
+                &[arg, tv],
+                ret_fact,
+                span,
+            );
+        }
         PreludeCastKind::CastToInt => PrimOp::CastToInt,
         PreludeCastKind::CastToF64 => PrimOp::CastToF64,
         PreludeCastKind::CastToF32 => PrimOp::CastToF32,
@@ -142,21 +161,21 @@ pub(crate) fn emit_kernel_prelude_cast(
     arg: TermId,
     span: Span,
 ) -> TermId {
-    let prim = match kind {
+    let (prim, args) = match kind {
         PreludeCastKind::Identity => return arg,
-        PreludeCastKind::CastToInt => Prim::CastToInt,
-        PreludeCastKind::CastToF64 => Prim::CastToF64,
-        PreludeCastKind::CastToF32 => Prim::CastToF32,
-        PreludeCastKind::CastToStr => Prim::CastToStr,
-        PreludeCastKind::CastF32ToStr => Prim::CastF32ToStr,
+        PreludeCastKind::CastFloatFormat(tag) => {
+            let tv = ctx
+                .arena
+                .alloc_spanned(Term::Lit(Value::Int(Int::from(tag))), span);
+            (Prim::CastFloatFormat, vec![arg, tv])
+        }
+        PreludeCastKind::CastToInt => (Prim::CastToInt, vec![arg]),
+        PreludeCastKind::CastToF64 => (Prim::CastToF64, vec![arg]),
+        PreludeCastKind::CastToF32 => (Prim::CastToF32, vec![arg]),
+        PreludeCastKind::CastToStr => (Prim::CastToStr, vec![arg]),
+        PreludeCastKind::CastF32ToStr => (Prim::CastF32ToStr, vec![arg]),
     };
-    ctx.arena.alloc_spanned(
-        Term::Prim {
-            prim,
-            args: vec![arg],
-        },
-        span,
-    )
+    ctx.arena.alloc_spanned(Term::Prim { prim, args }, span)
 }
 
 /// Rejects ambient stdio calls (`print`, `println`, `eprint`, `eprintln`) with a

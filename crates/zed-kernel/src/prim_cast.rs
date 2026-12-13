@@ -6,7 +6,8 @@
 use zed_num::{
     CanonF32, CanonF64, f64_to_int_trunc, format_f32_canonical, format_f64_canonical,
     int_to_f32_round, int_to_f64_round, parse_f64_str, parse_int_str, rat_to_f32_round,
-    rat_to_f64_round, rat_to_int_trunc,
+    rat_to_f64_round, rat_to_int_trunc, round_f64_by_format_tag, round_int_by_format_tag,
+    round_rat_by_format_tag,
 };
 
 use crate::coll_prims::take_n;
@@ -29,6 +30,9 @@ pub(crate) fn eval_cast_prim(
     args: Vec<Value>,
     atoms: BuiltinAtoms,
 ) -> Result<Value, KernelError> {
+    if prim == Prim::CastFloatFormat {
+        return eval_cast_float_format(args, atoms);
+    }
     let [val] = take_n::<1>(args, prim)?;
     if val.is_atom() {
         return Ok(val);
@@ -41,6 +45,38 @@ pub(crate) fn eval_cast_prim(
         Prim::CastF32ToStr => eval_cast_to_str(&val, true),
         _ => Err(KernelError::TypeMismatch { prim }),
     }
+}
+
+fn eval_cast_float_format(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Value, KernelError> {
+    let [val, fmt_val] = take_n::<2>(args, Prim::CastFloatFormat)?;
+    if val.is_atom() {
+        return Ok(val);
+    }
+    if fmt_val.is_atom() {
+        return Ok(fmt_val);
+    }
+    let Value::Int(tag_int) = &fmt_val else {
+        return Err(KernelError::TypeMismatch {
+            prim: Prim::CastFloatFormat,
+        });
+    };
+    let Some(tag) = tag_int.to_i64().and_then(|v| u8::try_from(v).ok()) else {
+        return Ok(Value::atom(atoms.invalid));
+    };
+    let rounded = match &val {
+        Value::F64(f) => round_f64_by_format_tag(f.get(), tag),
+        Value::Int(n) => round_int_by_format_tag(n, tag),
+        Value::Rat(r) => round_rat_by_format_tag(r, tag),
+        _ => {
+            return Err(KernelError::TypeMismatch {
+                prim: Prim::CastFloatFormat,
+            });
+        }
+    };
+    Ok(match rounded {
+        Some(v) => Value::F64(CanonF64::new(v)),
+        None => Value::atom(atoms.invalid),
+    })
 }
 
 fn eval_cast_to_int(val: &Value, atoms: BuiltinAtoms) -> Result<Value, KernelError> {

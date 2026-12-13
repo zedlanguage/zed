@@ -294,6 +294,7 @@ const fn prim_default_cost(op: PrimOp) -> u64 {
         | PrimOp::StrByteLen
         | PrimOp::CastToF64
         | PrimOp::CastToF32
+        | PrimOp::CastFloatFormat
         | PrimOp::RangeLen
         | PrimOp::AtomTag
         | PrimOp::AtomPayload

@@ -155,11 +155,24 @@ keyword_as_str(kw: Keyword) -> Utf8String = match kw {
 ///
 /// ## Variants
 /// - `#default`: Unsuffixed decimal float (`f64` default carrier).
-/// - `#f16`: IEEE 754 binary16 (`f16`).
-/// - `#bf16`: Brain float 16 (`bf16`).
-/// - `#f32`: IEEE 754 binary32 (`f32`).
-/// - `#f64`: IEEE 754 binary64 (`f64`).
-type FloatSuffix = #default | #f16 | #bf16 | #f32 | #f64;
+/// - `#f16`, `#bf16`, `#f32`, `#f64`, `#f128`, `#tf32`, `#f8e4m3`, `#f8e4m3fn`, `#f8e4m3fnuz`, `#f8e5m2`,
+///   `#f8e5m2fnuz`, `#f6e2m3`, `#f6e3m2`, `#f4e2m1`, `#e8m0`: Explicit floating-point width suffixes.
+type FloatSuffix = #default
+  | #f16
+  | #bf16
+  | #f32
+  | #f64
+  | #f128
+  | #tf32
+  | #f8e4m3
+  | #f8e4m3fn
+  | #f8e4m3fnuz
+  | #f8e5m2
+  | #f8e5m2fnuz
+  | #f6e2m3
+  | #f6e3m2
+  | #f4e2m1
+  | #e8m0;
 
 /// Returns `true` when the last bytes of [s] equal the ASCII text [suffix].
 ///
@@ -203,7 +216,7 @@ token_drop_tail(s: Utf8String, k: int) -> Utf8String {
 
 /// Splits a float literal lexeme into its digits-and-exponent stem and its width suffix.
 ///
-/// Mirrors `FloatSuffix::split`. Suffixes are tried in the Rust order `bf16`, `f16`, `f32`, `f64`.
+/// Mirrors `FloatSuffix::split`.
 ///
 /// ## Params
 /// - [lexeme]: Source text of a float literal.
@@ -212,14 +225,44 @@ token_drop_tail(s: Utf8String, k: int) -> Utf8String {
 /// `(stem, suffix)`; `(lexeme, #default)` when no suffix matches.
 float_suffix_split(lexeme: Utf8String) -> (Utf8String, FloatSuffix) = if token_ends_with(
   lexeme,
-  "bf16",
-) then (token_drop_tail(lexeme, 4), #bf16) else if token_ends_with(lexeme, "f16") then (
-  token_drop_tail(lexeme, 3),
-  #f16,
-) else if token_ends_with(lexeme, "f32") then (token_drop_tail(lexeme, 3), #f32) else if token_ends_with(
+  "f8e4m3fnuz",
+) then (token_drop_tail(lexeme, 10), #f8e4m3fnuz) else if token_ends_with(lexeme, "f8e5m2fnuz") then (
+  token_drop_tail(lexeme, 10),
+  #f8e5m2fnuz,
+) else if token_ends_with(lexeme, "f8e4m3fn") then (
+  token_drop_tail(lexeme, 8),
+  #f8e4m3fn,
+) else if token_ends_with(lexeme, "f8e4m3") then (
+  token_drop_tail(lexeme, 6),
+  #f8e4m3,
+) else if token_ends_with(lexeme, "f8e5m2") then (
+  token_drop_tail(lexeme, 6),
+  #f8e5m2,
+) else if token_ends_with(lexeme, "f6e2m3") then (
+  token_drop_tail(lexeme, 6),
+  #f6e2m3,
+) else if token_ends_with(lexeme, "f6e3m2") then (
+  token_drop_tail(lexeme, 6),
+  #f6e3m2,
+) else if token_ends_with(lexeme, "f4e2m1") then (
+  token_drop_tail(lexeme, 6),
+  #f4e2m1,
+) else if token_ends_with(lexeme, "e8m0") then (token_drop_tail(lexeme, 4), #e8m0) else if token_ends_with(
   lexeme,
-  "f64",
-) then (token_drop_tail(lexeme, 3), #f64) else (lexeme, #default);
+  "f128",
+) then (token_drop_tail(lexeme, 4), #f128) else if token_ends_with(lexeme, "tf32") then (
+  token_drop_tail(lexeme, 4),
+  #tf32,
+) else if token_ends_with(lexeme, "bf16") then (token_drop_tail(lexeme, 4), #bf16) else if token_ends_with(
+  lexeme,
+  "f16",
+) then (token_drop_tail(lexeme, 3), #f16) else if token_ends_with(lexeme, "f32") then (
+  token_drop_tail(lexeme, 3),
+  #f32,
+) else if token_ends_with(lexeme, "f64") then (token_drop_tail(lexeme, 3), #f64) else if token_ends_with(
+  lexeme,
+  "bf8",
+) then (token_drop_tail(lexeme, 3), #f8e5m2) else (lexeme, #default);
 
 /// Compact token discriminant emitted by `syntax.lexer.lex`.
 ///

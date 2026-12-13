@@ -27,6 +27,8 @@ mod diff_scc_bfct;
 pub mod finite_set;
 /// Exact IEEE 754 `totalOrder` floating-point interval domain (`f64`/`f32`/`f16`/`bf16`).
 pub mod float_interval;
+/// Full 15-format GPU/CPU float interval domain, `FPTaylor` error models, and `IntWidth` bridges.
+pub mod float_spec;
 /// Fixed spec-versioned 10-entry algebraic injectivity witness catalog (`R3-02a`).
 pub mod injective;
 /// Exact unbounded integer interval lattice and transfer operations.
@@ -65,6 +67,10 @@ pub use diff_graph::{DiffGraph, DiffSolution, DiffUnsatWitness};
 pub use finite_set::FiniteSet;
 pub use float_interval::{
     CanonFloat, FloatInterval, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
+};
+pub use float_spec::{
+    FloatErrorModel, FloatInterval128, FloatIntervalF8E4M3, FloatIntervalF8E5M2, FloatIntervalTf32,
+    FormatFloatInterval, float_error_model, infer_int_width, int_width_domain,
 };
 pub use injective::{
     CatalogEntry, CollisionCounterexample, EdgeInvertibility, FacetProofGrade, Gf2SolveResult,

@@ -135,11 +135,29 @@ pub(crate) fn analyze_fptaylor_dag(dag: &FpTaylorDag) -> Result<FpTaylorReport, 
 }
 
 fn float_max_finite(format: FpFormat) -> Option<Dyadic> {
+    use zed_num::FloatFormat;
     match format {
-        FpFormat::F16 => Some(Dyadic::norm_lo(2047, 5)),
-        FpFormat::Bf16 => Some(Dyadic::norm_lo(255, 120)),
-        FpFormat::F32 => Some(Dyadic::norm_lo((1_i128 << 24) - 1, 104)),
-        FpFormat::F64 => Some(Dyadic::norm_lo((1_i128 << 53) - 1, 971)),
+        FpFormat::F16 | FpFormat::ExtFloat(FloatFormat::F16) => Some(Dyadic::norm_lo(2047, 5)),
+        FpFormat::Bf16 | FpFormat::ExtFloat(FloatFormat::Bf16) => Some(Dyadic::norm_lo(255, 120)),
+        FpFormat::F32 | FpFormat::ExtFloat(FloatFormat::F32) => {
+            Some(Dyadic::norm_lo((1_i128 << 24) - 1, 104))
+        }
+        FpFormat::F64 | FpFormat::ExtFloat(FloatFormat::F64) => {
+            Some(Dyadic::norm_lo((1_i128 << 53) - 1, 971))
+        }
+        FpFormat::ExtFloat(FloatFormat::F128) => Some(Dyadic::norm_lo((1_i128 << 113) - 1, 16_271)),
+        FpFormat::ExtFloat(FloatFormat::Tf32) => Some(Dyadic::norm_lo(2047, 117)),
+        FpFormat::ExtFloat(FloatFormat::F8E4M3 | FloatFormat::F8E4M3Fnuz) => {
+            Some(Dyadic::norm_lo(15, 4))
+        }
+        FpFormat::ExtFloat(FloatFormat::F8E4M3Fn) => Some(Dyadic::norm_lo(14, 5)),
+        FpFormat::ExtFloat(FloatFormat::F8E5M2 | FloatFormat::F8E5M2Fnuz) => {
+            Some(Dyadic::norm_lo(7, 13))
+        }
+        FpFormat::ExtFloat(FloatFormat::F6E2M3) => Some(Dyadic::norm_lo(15, -1)),
+        FpFormat::ExtFloat(FloatFormat::F6E3M2) => Some(Dyadic::norm_lo(7, 2)),
+        FpFormat::ExtFloat(FloatFormat::F4E2M1) => Some(Dyadic::norm_lo(3, 1)),
+        FpFormat::ExtFloat(FloatFormat::E8M0) => Some(Dyadic::norm_lo(1, 127)),
         FpFormat::Exact | FpFormat::Fixed(_) => None,
     }
 }

@@ -6,7 +6,8 @@
 use zed_num::{
     CanonF32, CanonF64, f64_to_int_trunc, format_f32_canonical, format_f64_canonical,
     int_to_f32_round, int_to_f64_round, parse_f64_str, parse_int_str, rat_to_f32_round,
-    rat_to_f64_round, rat_to_int_trunc,
+    rat_to_f64_round, rat_to_int_trunc, round_f64_by_format_tag, round_int_by_format_tag,
+    round_rat_by_format_tag,
 };
 use zed_zir::{ConstVal, PrimOp};
 
@@ -20,6 +21,7 @@ pub(crate) const fn is_pure_non_trapping_cast_or_str_op(op: PrimOp) -> bool {
         op,
         PrimOp::CastToF64
             | PrimOp::CastToF32
+            | PrimOp::CastFloatFormat
             | PrimOp::CastToStr
             | PrimOp::CastF32ToStr
             | PrimOp::StrCodepoints
@@ -56,6 +58,9 @@ pub(crate) fn try_eval_cast_or_str_ext(
     args: &[ConstVal],
     remaining_mem: usize,
 ) -> Option<KernelPrimOutcome> {
+    if op == PrimOp::CastFloatFormat {
+        return eval_cast_float_format_const(args, remaining_mem);
+    }
     let [arg] = args else {
         return None;
     };
@@ -106,6 +111,35 @@ pub(crate) fn try_eval_cast_or_str_ext(
     };
     Some(match folded {
         Some(c) => finish_const_outcome(c, remaining_mem),
+        None => KernelPrimOutcome::Residualize,
+    })
+}
+
+fn eval_cast_float_format_const(
+    args: &[ConstVal],
+    remaining_mem: usize,
+) -> Option<KernelPrimOutcome> {
+    let [arg, fmt_arg] = args else {
+        return None;
+    };
+    if matches!(arg, ConstVal::Atom(_)) || matches!(fmt_arg, ConstVal::Atom(_)) {
+        return Some(KernelPrimOutcome::Residualize);
+    }
+    let ConstVal::Int(tag_int) = fmt_arg else {
+        return Some(KernelPrimOutcome::Residualize);
+    };
+    let Some(tag) = tag_int.to_i64().and_then(|v| u8::try_from(v).ok()) else {
+        return Some(KernelPrimOutcome::Residualize);
+    };
+    let rounded = match arg {
+        ConstVal::F64(f) => round_f64_by_format_tag(f.get(), tag),
+        ConstVal::F32(f) => round_f64_by_format_tag(f64::from(f.get()), tag),
+        ConstVal::Int(n) => round_int_by_format_tag(n, tag),
+        ConstVal::Rat(r) => round_rat_by_format_tag(r, tag),
+        _ => None,
+    };
+    Some(match rounded {
+        Some(v) => finish_const_outcome(ConstVal::F64(CanonF64::new(v)), remaining_mem),
         None => KernelPrimOutcome::Residualize,
     })
 }

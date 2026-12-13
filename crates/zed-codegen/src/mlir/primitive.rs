@@ -32,6 +32,7 @@ fn scalar_device(p: P) -> Option<&'static str> {
         P::IsAnyAtom => "isatom",
         P::CastToF64 => "as64",
         P::CastToF32 => "as32",
+        P::CastFloatFormat => "cast_float_fmt",
         _ => return None,
     })
 }

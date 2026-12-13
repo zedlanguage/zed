@@ -41,6 +41,14 @@ pub(super) fn eval_trace_prim(op: PrimOp, args: &[TraceVal]) -> TraceVal {
         (PrimOp::CastToF64, [TraceVal::F64(x)]) => TraceVal::F64(*x),
         (PrimOp::CastToF32, [TraceVal::F64(x)]) => TraceVal::F64(f64::from(*x as f32)),
         (PrimOp::CastToF32, [TraceVal::Int(n)]) => TraceVal::F64(f64::from(*n as f32)),
+        (PrimOp::CastFloatFormat, [TraceVal::F64(x), TraceVal::Int(tag)]) => u8::try_from(*tag)
+            .ok()
+            .and_then(|t| zed_num::round_f64_by_format_tag(*x, t))
+            .map_or(TraceVal::Other, TraceVal::F64),
+        (PrimOp::CastFloatFormat, [TraceVal::Int(n), TraceVal::Int(tag)]) => u8::try_from(*tag)
+            .ok()
+            .and_then(|t| zed_num::round_int_by_format_tag(&zed_num::Int::from(*n), t))
+            .map_or(TraceVal::Other, TraceVal::F64),
         (PrimOp::Add, [TraceVal::Int(a), TraceVal::Int(b)]) => TraceVal::Int(a.wrapping_add(*b)),
         (PrimOp::Sub, [TraceVal::Int(a), TraceVal::Int(b)]) => TraceVal::Int(a.wrapping_sub(*b)),
         (PrimOp::Mul, [TraceVal::Int(a), TraceVal::Int(b)]) => TraceVal::Int(a.wrapping_mul(*b)),
@@ -75,6 +83,7 @@ pub(super) const fn prim_op_label(op: PrimOp) -> &'static str {
         PrimOp::Abs => "abs",
         PrimOp::CastToF64 => "cast_f64",
         PrimOp::CastToF32 => "cast_f32",
+        PrimOp::CastFloatFormat => "cast_float_format",
         _ => "prim",
     }
 }

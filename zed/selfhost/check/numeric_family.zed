@@ -1,0 +1,83 @@
+//! Frontend type-checking rules for the full GPU/CPU floating-point and fixed-width/sub-byte integer numeric
+//! type family.
+//!
+//! Mirrors `crates/zed-check/src/numeric_family.rs`.
+
+import domains.low_float.{FloatFormat, OverflowMode, float_format_parse, float_format_spec, float_format_tag};
+
+import types.numeric_family.{
+  IntWidth,
+  NumericFamilyError,
+  ad_tangent_format,
+  check_direct_float_arith,
+  default_overflow_mode,
+  int_width_contains,
+  int_width_parse,
+  physical_unit_compatible,
+  promote_mixed_accumulator,
+};
+
+/// Returns `true` iff [name] is a built-in extended numeric type (`i1..i128`, `u1..u128`, `t1_58`, or float).
+is_builtin_numeric_type_name(name: Utf8String) -> bool {
+  is_int = match int_width_parse(name) { #none -> false, _ -> true };
+  is_flt = match float_format_parse(name) { #none -> false, _ -> true };
+  is_int || is_flt
+}
+
+/// Encodes `(fmt, overflow)` into its compact 8-bit ZIR/runtime cast tag.
+encode_float_cast_tag(fmt: FloatFormat, overflow: OverflowMode) -> int {
+  base = float_format_tag(fmt);
+  match overflow { #nonSaturate -> base, #saturate -> bitOr(base, 128) }
+}
+
+/// Returns the packed 8-bit `CastFloatFormat` runtime tag for explicit conversion [name], or `#none`.
+classify_extended_float_cast(name: Utf8String) -> int | #none {
+  if name == "f32" || name == "f64" { #none } else {
+    match float_format_parse(name) {
+      #none -> #none,
+      fmt -> encode_float_cast_tag(fmt, default_overflow_mode(fmt)),
+    }
+  }
+}
+
+/// Validates mixed-precision accumulator promotion for fused dot/GEMM operations.
+check_mixed_precision_promotion(lhs: FloatFormat, rhs: FloatFormat, explicit_acc: FloatFormat | #none) -> #ok(
+  FloatFormat,
+)
+  | #err(NumericFamilyError) {
+  match promote_mixed_accumulator(lhs, rhs) {
+    #err(e) -> #err(e),
+    #ok(min_acc) -> match explicit_acc {
+      #none -> #ok(min_acc),
+      acc -> match acc {
+        (#bf16 | #f32 | #f64 | #f128) -> #ok(acc),
+        _ -> #err(#mixedFormatRequiresConversion(lhs, rhs, min_acc)),
+      },
+    },
+  }
+}
+
+/// Validates direct scalar arithmetic between [lhs] and [rhs].
+validate_scalar_float_op(lhs: FloatFormat, rhs: FloatFormat) -> #ok(FloatFormat)
+  | #err(NumericFamilyError) = check_direct_float_arith(lhs, rhs);
+
+/// Validates physical-unit compatibility (`with units(...)`) for a [FloatFormat].
+validate_physical_unit_format(fmt: FloatFormat, has_units: bool) -> #ok(())
+  | #err(NumericFamilyError) = if has_units && !physical_unit_compatible(fmt) then #err(
+  #storageOnlyScalarArith(fmt),
+) else #ok(());
+
+/// Returns the continuous AD tangent carrier format (`#none` for scale-only `e8m0`).
+check_ad_tangent_format(fmt: FloatFormat) -> FloatFormat | #none = ad_tangent_format(fmt);
+
+/// Checks statically whether integer literal [val] fits within fixed-width/sub-byte type [name].
+check_int_domain_literal(name: Utf8String, val: int) -> bool = match int_width_parse(name) {
+  #none -> false,
+  w -> int_width_contains(w, val),
+};
+
+/// Returns `(unit_roundoff_neg_exp2, subnormal_eta_neg_exp2, precision)` for `FPTaylor` checking.
+fptaylor_format_exponents(fmt: FloatFormat) -> (int, int, int) {
+  sp = float_format_spec(fmt);
+  (sp.unit_roundoff_neg_exp2, sp.subnormal_eta_neg_exp2, sp.precision)
+}

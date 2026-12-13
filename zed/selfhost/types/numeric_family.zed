@@ -1,0 +1,223 @@
+//! Unified full GPU/CPU floating-point and fixed-width/sub-byte integer type descriptors (`i1`..`i128`,
+//! `u1`..`u128`, `t1_58`), explicit conversion rules, mixed-precision accumulator promotion, AD tangent
+//! carriers, and physical-unit rules.
+//!
+//! Mirrors `crates/zed-num/src/packed_int.rs` and `crates/zed-types/src/numeric_family.rs`.
+
+import domains.low_float.{
+  FloatFormat,
+  OverflowMode,
+  float_format_is_storage_only,
+  float_format_preferred_acc,
+  float_format_spec,
+  float_format_tag,
+};
+
+/// SIMD / vector lowering family for a fixed-width or sub-byte integer carrier.
+type IntSimdKind = #xnorPopcnt | #ternaryLut | #nibbleLut | #int8Dot | #nativeScalar | #widePair128;
+
+/// GPU Tensor-Core MMA unit matching a packed integer width.
+type TensorCoreMma = #none | #bmma1Bit | #immaInt4 | #immaInt8;
+
+/// Fixed-width (`i1`..`i128`, `u1`..`u128`) or balanced-ternary (`t1_58`) integer descriptor.
+type IntWidth = #signed(int) | #unsigned(int) | #ternaryT158;
+
+/// Explicit packed memory, SIMD, and Tensor-Core ABI layout metadata for [IntWidth].
+struct IntLayoutMeta {
+  width: IntWidth,
+  bit_width: int,
+  signed: bool,
+  is_ternary: bool,
+  register_bits: int,
+  alignment_bytes: int,
+  is_sub_byte: bool,
+  storage_only: bool,
+  simd_kind: IntSimdKind,
+  tensor_core_mma: TensorCoreMma,
+}
+
+/// Static classification of a conversion between two [FloatFormat] carriers.
+type FloatConversionKind = #identity
+  | #losslessWidening
+  | #roundingNarrowing
+  | #saturatingQuantize
+  | #fnuzNonAliasing;
+
+/// Static error raised by the unified numeric family rules.
+type NumericFamilyError = #fnuzAliasingForbidden(FloatFormat, FloatFormat)
+  | #storageOnlyScalarArith(FloatFormat)
+  | #mixedFormatRequiresConversion(FloatFormat, FloatFormat, FloatFormat);
+
+local pow2_int(n: int) -> int = loop {
+  initial i = 0;
+  initial .acc = 1;
+  while i < n;
+  acc' = acc * 2;
+  i' = i + 1;
+}.acc;
+
+local parse_width_digits(s: Utf8String) -> int {
+  n = s.byte_len;
+  if n < 2 || n > 4 { 0 } else {
+    first_d = s.byte_at(1) else #outOfBounds -> 0;
+    if first_d < 49 || first_d > 57 { 0 } else {
+      r = loop {
+        initial i = 1;
+        initial .acc = 0;
+        initial .ok = true;
+        while ok && i < n;
+        b = s.byte_at(i) else #outOfBounds -> 0;
+        if b < 48 || b > 57 {
+          ok' = false;
+          acc' = 0;
+        } else {
+          acc' = acc * 10 + (b - 48);
+        };
+        i' = i + 1;
+      };
+      if r.ok && r.acc >= 1 && r.acc <= 128 then r.acc else 0
+    }
+  }
+}
+
+/// Parses `i<N>`, `u<N>` (`1 <= N <= 128`, no leading zeros) or `t1_58`.
+int_width_parse(raw: Utf8String) -> IntWidth | #none {
+  if raw == "t1_58" { #ternaryT158 } else if raw.byte_len < 2 { #none } else {
+    lead = raw.byte_at(0) else #outOfBounds -> 0;
+    n = parse_width_digits(raw);
+    if n == 0 { #none } else if lead == 105 { #signed(n) } else if lead == 117 { #unsigned(n) } else { #none }
+  }
+}
+
+/// Returns the exact inclusive `(lo, hi)` bounds of [w] in Zed's `int[lo..=hi]` lattice.
+int_width_bounds(w: IntWidth) -> (int, int) = match w {
+  #ternaryT158 -> (-1, 1),
+  #signed(n) -> {
+    half = pow2_int(n - 1);
+    (-half, half - 1)
+  },
+  #unsigned(n) -> (0, pow2_int(n) - 1),
+};
+
+/// Returns `true` iff [val] lies inside the exact domain bounds of [w].
+int_width_contains(w: IntWidth, val: int) -> bool {
+  (lo, hi) = int_width_bounds(w);
+  val >= lo && val <= hi
+}
+
+/// Returns explicit packed memory, SIMD, and Tensor-Core ABI layout metadata for [w].
+int_width_layout(w: IntWidth) -> IntLayoutMeta {
+  (bit_width, signed, is_ternary) = match w {
+    #signed(n) -> (n, true, false),
+    #unsigned(n) -> (n, false, false),
+    #ternaryT158 -> (2, true, true),
+  };
+  register_bits = if bit_width <= 8 then 8 else if bit_width <= 16 then 16 else if bit_width
+    <= 32 then 32 else if bit_width <= 64 then 64 else 128;
+  is_sub_byte = bit_width < 8 || is_ternary;
+  simd_kind = if is_ternary then #ternaryLut else if bit_width == 1 then #xnorPopcnt else if bit_width
+    < 8 then #nibbleLut else if bit_width == 8 then #int8Dot else if bit_width
+    <= 64 then #nativeScalar else #widePair128;
+  tensor_core_mma = if is_ternary then #none else if bit_width == 1 then #bmma1Bit else if bit_width
+    == 4 then #immaInt4 else if bit_width == 8 then #immaInt8 else #none;
+  IntLayoutMeta(
+    width: w,
+    bit_width:,
+    signed:,
+    is_ternary:,
+    register_bits:,
+    alignment_bytes: register_bits div 8,
+    is_sub_byte:,
+    storage_only: is_sub_byte,
+    simd_kind:,
+    tensor_core_mma:,
+  )
+}
+
+/// Minimum packed byte count storing [count] contiguous elements of [w].
+int_width_packed_bytes(w: IntWidth, count: int) -> int {
+  bits = match w { #signed(n) -> n, #unsigned(n) -> n, #ternaryT158 -> 2 };
+  (count * bits + 7) div 8
+}
+
+local is_fnuz_vs_standard_fp8_pair(a: FloatFormat, b: FloatFormat) -> bool {
+  ta = float_format_tag(a);
+  tb = float_format_tag(b);
+  ta == 8 && (tb == 6 || tb == 7)
+    || (ta == 6 || ta == 7) && tb == 8
+    || ta == 10 && tb == 9
+    || ta == 9 && tb == 10
+}
+
+local is_lossless_widening(from_f: FloatFormat, to_f: FloatFormat) -> bool {
+  sf = float_format_spec(from_f);
+  st = float_format_spec(to_f);
+  sf.sign_bits <= st.sign_bits
+    && (!sf.has_inf || st.has_inf)
+    && (!sf.has_nan || st.has_nan)
+    && (!sf.has_signed_zero || st.has_signed_zero)
+    && st.mant_bits >= sf.mant_bits
+    && st.emax >= sf.emax
+    && st.min_pos_subnormal_exp <= sf.min_pos_subnormal_exp
+}
+
+/// Classifies a conversion `from_f -> to_f` across all 15 [FloatFormat]s.
+classify_float_conversion(
+  from_f: FloatFormat,
+  to_f: FloatFormat,
+) -> FloatConversionKind = if float_format_tag(from_f)
+  == float_format_tag(to_f) then #identity else if is_fnuz_vs_standard_fp8_pair(
+  from_f,
+  to_f,
+) then #fnuzNonAliasing else if float_format_is_storage_only(
+  to_f,
+) then #saturatingQuantize else if is_lossless_widening(
+  from_f,
+  to_f,
+) then #losslessWidening else #roundingNarrowing;
+
+/// Validates and selects the mixed-precision accumulator carrier for fused dot/GEMM.
+promote_mixed_accumulator(lhs: FloatFormat, rhs: FloatFormat) -> #ok(FloatFormat) | #err(NumericFamilyError) {
+  if is_fnuz_vs_standard_fp8_pair(lhs, rhs) {
+    #err(#fnuzAliasingForbidden(lhs, rhs))
+  } else if float_format_tag(lhs) == 14 || float_format_tag(rhs) == 14 {
+    #err(#storageOnlyScalarArith(#e8m0))
+  } else {
+    al = float_format_preferred_acc(lhs);
+    ar = float_format_preferred_acc(rhs);
+    if float_format_tag(al) == 0 || float_format_tag(ar) == 0 { #ok(#f128) } else if float_format_tag(al) == 1
+      || float_format_tag(ar) == 1 { #ok(#f64) } else { #ok(#f32) }
+  }
+}
+
+/// Validates direct scalar arithmetic `lhs op rhs` (rejecting `storageOnly`, FNUZ aliasing, and implicit
+/// mix).
+check_direct_float_arith(lhs: FloatFormat, rhs: FloatFormat) -> #ok(FloatFormat) | #err(NumericFamilyError) {
+  if float_format_is_storage_only(lhs) {
+    #err(#storageOnlyScalarArith(lhs))
+  } else if float_format_is_storage_only(rhs) {
+    #err(#storageOnlyScalarArith(rhs))
+  } else if is_fnuz_vs_standard_fp8_pair(lhs, rhs) {
+    #err(#fnuzAliasingForbidden(lhs, rhs))
+  } else if float_format_tag(lhs) != float_format_tag(rhs) {
+    sug = match promote_mixed_accumulator(lhs, rhs) { #ok(a) -> a, #err(_) -> #f32 };
+    #err(#mixedFormatRequiresConversion(lhs, rhs, sug))
+  } else { #ok(lhs) }
+}
+
+/// Returns the continuous AD tangent carrier format (`#none` for scale-only `e8m0`).
+ad_tangent_format(fmt: FloatFormat) -> FloatFormat | #none = match fmt {
+  #e8m0 -> #none,
+  #f128 -> #f128,
+  #f64 -> #f64,
+  _ -> #f32,
+};
+
+/// Returns `true` iff [fmt] admits physical units (`with units(...)`).
+physical_unit_compatible(fmt: FloatFormat) -> bool = float_format_tag(fmt) != 14;
+
+/// Returns the default [OverflowMode] for explicit casts into [fmt].
+default_overflow_mode(fmt: FloatFormat) -> OverflowMode = match fmt {
+  (#f6e2m3 | #f6e3m2 | #f4e2m1) -> #saturate,
+  _ -> #nonSaturate,
+};

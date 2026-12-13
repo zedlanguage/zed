@@ -18,7 +18,7 @@ pub mod taylor;
 mod taylor_ops;
 
 use thiserror::Error;
-use zed_num::{Int, Rat};
+use zed_num::{FloatFormat, Int, Rat};
 
 pub use self::cert::{
     FPTAYLOR_CERT_HASH_TAG, FpTaylorCert, KIND_FPTAYLOR_CERT, certify_fptaylor, dag_digest,
@@ -44,6 +44,8 @@ pub enum FpFormat {
     F32,
     /// IEEE 754 binary64 (`u = 2^-53`, subnormal `eta = 2^-1075`).
     F64,
+    /// Extended GPU/CPU floating-point format (`f128`, `tf32`, `f8*`, `f6*`, `f4e2m1`, `e8m0`).
+    ExtFloat(FloatFormat),
     /// Fixed-point `Fixed(m, n)` or `UFixed(m, n)` with half-ULP error `2^{-(n+1)}`.
     Fixed(FixedFormat),
 }
@@ -104,6 +106,7 @@ impl FpFormat {
             Self::Bf16 => Some(8),
             Self::F32 => Some(24),
             Self::F64 => Some(53),
+            Self::ExtFloat(fmt) => Some(fmt.spec().unit_roundoff_neg_exp2),
             Self::Exact | Self::Fixed(_) => None,
         }
     }
@@ -118,6 +121,7 @@ impl FpFormat {
             Self::Bf16 => Some(134),
             Self::F32 => Some(150),
             Self::F64 => Some(1075),
+            Self::ExtFloat(fmt) => Some(fmt.spec().subnormal_eta_neg_exp2),
             Self::Fixed(f) => Some(f.frac_bits.saturating_add(1)),
         }
     }
@@ -264,6 +268,16 @@ pub fn is_exact_const_in_format(c: &Rat, fmt: FpFormat) -> bool {
         FpFormat::Bf16 => is_exact_binary_float(c.num_ref(), i64::from(k), 8, -126, 127),
         FpFormat::F32 => is_exact_binary_float(c.num_ref(), i64::from(k), 24, -126, 127),
         FpFormat::F64 => is_exact_binary_float(c.num_ref(), i64::from(k), 53, -1022, 1023),
+        FpFormat::ExtFloat(ext) => {
+            let s = ext.spec();
+            is_exact_binary_float(
+                c.num_ref(),
+                i64::from(k),
+                u64::from(s.precision),
+                i64::from(s.emin),
+                i64::from(s.emax),
+            )
+        }
         FpFormat::Exact => true,
     }
 }

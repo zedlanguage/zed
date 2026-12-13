@@ -69,6 +69,7 @@ pub(crate) const fn prim_supported_in_m3(op: PrimOp) -> bool {
             | PrimOp::CastToInt
             | PrimOp::CastToF64
             | PrimOp::CastToF32
+            | PrimOp::CastFloatFormat
             | PrimOp::CastToStr
             | PrimOp::CastF32ToStr
             | PrimOp::AtomWrap(_)

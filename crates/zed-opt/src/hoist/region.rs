@@ -304,6 +304,7 @@ pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
                 | P::StrTrim
                 | P::CastToF64
                 | P::CastToF32
+                | P::CastFloatFormat
                 | P::CastToStr
                 | P::CastF32ToStr
                 | P::KeypathShow

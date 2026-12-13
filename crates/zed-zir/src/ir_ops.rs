@@ -221,6 +221,8 @@ pub enum PrimOp {
     CastToF64,
     /// Numeric cast `f32(x) -> f32` (single-rounded IEEE 754 `f32`).
     CastToF32,
+    /// Full GPU/CPU float-format cast `(x, fmt_tag) -> f64` (`f128`..`f4e2m1`, `e8m0`).
+    CastFloatFormat,
     /// Canonical string cast `Utf8String(x)` for `int | f64 | bool | Utf8String | rat`.
     CastToStr,
     /// Canonical string cast `Utf8String(x: f32)` preserving `f32` decimal precision.

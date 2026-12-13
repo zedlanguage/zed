@@ -4,8 +4,7 @@
 use std::cmp::Ordering;
 
 use zed_domains::{
-    Bound, CanonFloat, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
-    Interval,
+    CanonFloat, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16,
 };
 use zed_intern::Interner;
 use zed_num::{CanonBf16, CanonF16, CanonF32, CanonF64, Int, Rat};
@@ -151,6 +150,9 @@ pub(crate) fn split_float_suffix(clean: &str) -> (&str, Option<FloatKind>) {
 #[must_use]
 pub fn parse_float_lexeme(raw: &str, neg: bool) -> Option<(f64, FloatKind)> {
     let clean = raw.replace('_', "");
+    if let Some(ext) = crate::numeric_family::parse_extended_float_lexeme(&clean, neg) {
+        return Some(ext);
+    }
     let (num_str, explicit) = split_float_suffix(&clean);
     let kind = explicit.unwrap_or(FloatKind::F64);
     let v = round_decimal_float(num_str, neg, kind)?;
@@ -271,24 +273,7 @@ pub fn lower_builtin_type_name(arena: &mut TypeArena, name: &str) -> Option<Type
             arena.f32_ty,
             arena.f64_ty,
         ])),
-        "u8" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u8::MAX)))),
-        "u16" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u16::MAX)))),
-        "u32" => Some(arena.int_interval(Interval::from_i64(0, i64::from(u32::MAX)))),
-        "u64" => Some(arena.int_interval(Interval::closed(
-            Bound::Finite(Int::zero()),
-            Bound::Finite(Int::from(u64::MAX)),
-        ))),
-        "i8" => {
-            Some(arena.int_interval(Interval::from_i64(i64::from(i8::MIN), i64::from(i8::MAX))))
-        }
-        "i16" => {
-            Some(arena.int_interval(Interval::from_i64(i64::from(i16::MIN), i64::from(i16::MAX))))
-        }
-        "i32" => {
-            Some(arena.int_interval(Interval::from_i64(i64::from(i32::MIN), i64::from(i32::MAX))))
-        }
-        "i64" => Some(arena.int_interval(Interval::from_i64(i64::MIN, i64::MAX))),
-        _ => None,
+        _ => crate::numeric_family::lower_extended_numeric_type_name(arena, name),
     }
 }
 

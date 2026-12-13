@@ -145,6 +145,9 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
     for &name in crate::prelude_seed_ports::PORT_PRELUDE_FUNCS {
         prelude.funcs.push(interner.intern(name));
     }
+    for &name in crate::numeric_family::EXTENDED_FLOAT_CAST_FUNCS {
+        prelude.funcs.push(interner.intern(name));
+    }
     prelude
 }
 
@@ -230,18 +233,27 @@ pub(crate) fn seed_prelude_func(
         "show" => (vec![any_ty], str_ty),
         "print" => (vec![any_ty], unit_ty),
         "int" => {
-            let num = a.union([int_ty, a.rat_ty, f64_ty, f32_ty, str_ty]);
+            let num = a.union([
+                int_ty, a.rat_ty, a.f16_ty, a.bf16_ty, f64_ty, f32_ty, str_ty,
+            ]);
             let ret = a.union([int_ty, env.not_finite_ty, env.remaps.invalid_ty]);
             (vec![num], ret)
         }
         "f64" => {
-            let num = a.union([int_ty, a.rat_ty, f64_ty, f32_ty, str_ty]);
+            let num = a.union([
+                int_ty, a.rat_ty, a.f16_ty, a.bf16_ty, f64_ty, f32_ty, str_ty,
+            ]);
             let ret = a.union([f64_ty, env.remaps.invalid_ty]);
             (vec![num], ret)
         }
-        "f32" => (vec![a.union([int_ty, a.rat_ty, f64_ty, f32_ty])], f32_ty),
+        "f32" => (
+            vec![a.union([int_ty, a.rat_ty, a.f16_ty, a.bf16_ty, f64_ty, f32_ty])],
+            f32_ty,
+        ),
         "Utf8String" => (
-            vec![a.union([int_ty, a.rat_ty, f64_ty, f32_ty, a.bool_ty, str_ty])],
+            vec![a.union([
+                int_ty, a.rat_ty, a.f16_ty, a.bf16_ty, f64_ty, f32_ty, a.bool_ty, str_ty,
+            ])],
             str_ty,
         ),
         "from_codepoint" => {
@@ -283,12 +295,15 @@ pub(crate) fn seed_prelude_func(
             (vec![coll], a.array(str_ty))
         }
         _ => {
-            if !referenced {
+            if let Some(sig) = crate::numeric_family::seed_extended_float_cast_sig(env, name) {
+                sig
+            } else if !referenced {
                 return;
-            }
-            match crate::prelude_seed_ports::seed_port_prelude_sig(env, interner, name) {
-                Some(sig) => sig,
-                None => return,
+            } else {
+                match crate::prelude_seed_ports::seed_port_prelude_sig(env, interner, name) {
+                    Some(sig) => sig,
+                    None => return,
+                }
             }
         }
     };

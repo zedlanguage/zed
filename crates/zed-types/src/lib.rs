@@ -59,6 +59,8 @@ mod mu_analysis;
 mod mu_check;
 mod mu_group;
 mod mu_subst;
+/// Unified full GPU/CPU floating-point and fixed-width/sub-byte integer type family.
+pub mod numeric_family;
 /// Structured [`TyDoc`] canonical type printer and subtype diff renderer.
 pub mod print;
 mod print_doc;
@@ -114,6 +116,12 @@ pub use mu::{
     RecursiveApp, RecursiveParamDef, has_negative_recursive_occurrence, is_fold_eligible,
     shift_mu_vars, substitute_mu_var, unfold_head, unfold_mu, validate_mu, validate_mu_group,
     validate_regular_def, validate_regular_group,
+};
+pub use numeric_family::{
+    FloatConversionKind, NumericFamilyError, NumericFloatSpec, NumericIntLayout, ad_tangent_format,
+    check_direct_float_arith, classify_float_conversion, default_overflow_mode,
+    infer_int_width_from_type, int_width_abi_summary, intern_float_format_type, intern_int_width,
+    physical_unit_compatible, promote_mixed_accumulator,
 };
 pub use print::{TyDoc, TypeDiffDoc, build_ty_doc, format_type, format_type_diff};
 pub use record::{

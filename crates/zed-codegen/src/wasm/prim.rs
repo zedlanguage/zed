@@ -121,7 +121,7 @@ impl Function<'_> {
                 }
                 self.ins("call $bool");
             }
-            P::CastToF64 | P::CastToF32 => {
+            P::CastToF64 | P::CastToF32 | P::CastFloatFormat => {
                 self.get(a[0]);
                 self.ins(if p == P::CastToF64 {
                     "call $as64 call $f64"

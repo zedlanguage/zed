@@ -82,6 +82,7 @@ pub mod narrow;
 mod narrow_arith;
 mod narrow_float;
 mod narrow_union;
+pub mod numeric_family;
 pub mod obligations;
 pub mod ops;
 mod ops_num;

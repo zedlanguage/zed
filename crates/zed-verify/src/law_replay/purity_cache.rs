@@ -264,6 +264,7 @@ fn prim_pure_total_with_table(
         | P::StrTrim
         | P::CastToF64
         | P::CastToF32
+        | P::CastFloatFormat
         | P::CastToStr
         | P::CastF32ToStr
         | P::TargetHasIntrinsic(_) => true,

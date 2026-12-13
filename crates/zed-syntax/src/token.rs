@@ -184,23 +184,82 @@ pub enum FloatSuffix {
     F32,
     /// IEEE 754 binary64 (`f64`).
     F64,
+    /// IEEE 754 binary128 (`f128`).
+    F128,
+    /// NVIDIA TensorFloat-32 (`tf32`).
+    Tf32,
+    /// IEEE binary8 E4M3 (`f8e4m3`).
+    F8E4M3,
+    /// OCP MX / NVIDIA E4M3FN (`f8e4m3fn`).
+    F8E4M3Fn,
+    /// AMD CDNA3 E4M3FNUZ (`f8e4m3fnuz`).
+    F8E4M3Fnuz,
+    /// IEEE / OCP MX E5M2 (`f8e5m2` or alias `bf8`).
+    F8E5M2,
+    /// AMD CDNA3 E5M2FNUZ (`f8e5m2fnuz`).
+    F8E5M2Fnuz,
+    /// OCP MX FP6 E2M3 (`f6e2m3`).
+    F6E2M3,
+    /// OCP MX FP6 E3M2 (`f6e3m2`).
+    F6E3M2,
+    /// OCP MX / NVFP4 FP4 E2M1 (`f4e2m1`).
+    F4E2M1,
+    /// OCP MX pure-exponent shared scale (`e8m0`).
+    E8M0,
 }
 
 impl FloatSuffix {
+    /// Returns `true` iff `suffix` is a valid Zed floating-point literal width suffix.
+    #[must_use]
+    pub fn is_valid_suffix(suffix: &str) -> bool {
+        matches!(
+            suffix,
+            "f16"
+                | "bf16"
+                | "f32"
+                | "f64"
+                | "f128"
+                | "tf32"
+                | "f8e4m3"
+                | "f8e4m3fn"
+                | "f8e4m3fnuz"
+                | "f8e5m2"
+                | "bf8"
+                | "f8e5m2fnuz"
+                | "f6e2m3"
+                | "f6e3m2"
+                | "f4e2m1"
+                | "e8m0"
+        )
+    }
+
     /// Splits a float literal lexeme into `(digits_and_exp, suffix)`.
     #[must_use]
     pub fn split(lexeme: &str) -> (&str, Self) {
-        if let Some(stem) = lexeme.strip_suffix("bf16") {
-            (stem, Self::Bf16)
-        } else if let Some(stem) = lexeme.strip_suffix("f16") {
-            (stem, Self::F16)
-        } else if let Some(stem) = lexeme.strip_suffix("f32") {
-            (stem, Self::F32)
-        } else if let Some(stem) = lexeme.strip_suffix("f64") {
-            (stem, Self::F64)
-        } else {
-            (lexeme, Self::Default)
+        const TABLE: [(&str, FloatSuffix); 16] = [
+            ("f8e4m3fnuz", FloatSuffix::F8E4M3Fnuz),
+            ("f8e5m2fnuz", FloatSuffix::F8E5M2Fnuz),
+            ("f8e4m3fn", FloatSuffix::F8E4M3Fn),
+            ("f8e4m3", FloatSuffix::F8E4M3),
+            ("f8e5m2", FloatSuffix::F8E5M2),
+            ("f6e2m3", FloatSuffix::F6E2M3),
+            ("f6e3m2", FloatSuffix::F6E3M2),
+            ("f4e2m1", FloatSuffix::F4E2M1),
+            ("e8m0", FloatSuffix::E8M0),
+            ("f128", FloatSuffix::F128),
+            ("tf32", FloatSuffix::Tf32),
+            ("bf16", FloatSuffix::Bf16),
+            ("f16", FloatSuffix::F16),
+            ("f32", FloatSuffix::F32),
+            ("f64", FloatSuffix::F64),
+            ("bf8", FloatSuffix::F8E5M2),
+        ];
+        for (sfx, kind) in TABLE {
+            if let Some(stem) = lexeme.strip_suffix(sfx) {
+                return (stem, kind);
+            }
         }
+        (lexeme, Self::Default)
     }
 }
 

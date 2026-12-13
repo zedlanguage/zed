@@ -41,6 +41,7 @@ pub mod lookup;
 pub mod manifest;
 pub mod manifest_parse;
 pub mod model;
+pub mod numeric_types;
 mod overload;
 pub mod pins;
 pub mod prelude;

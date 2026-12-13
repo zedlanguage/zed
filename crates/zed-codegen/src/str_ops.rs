@@ -14,6 +14,7 @@ use crate::abi_map::{
     make_sig, unbox_from_word,
 };
 use crate::rt_cast_str;
+use crate::rt_low_float;
 use crate::rt_str;
 use crate::rt_type_test;
 use crate::ssa_lower::FuncLowerCtx;
@@ -43,6 +44,8 @@ pub struct StrRtSymbols {
     pub cast_to_f64: ClifFuncId,
     /// `zed_jit_cast_to_f32(ctx, atoms, v) -> Word`
     pub cast_to_f32: ClifFuncId,
+    /// `zed_jit_cast_float_format(ctx, atoms, v, fmt_tag) -> Word`
+    pub cast_float_format: ClifFuncId,
     /// `zed_jit_cast_to_str_owned(ctx, atoms, v, is_f32) -> Word`
     pub cast_to_str: ClifFuncId,
     /// `zed_jit_str_codepoints_owned(ctx, atoms, s) -> Word`
@@ -79,6 +82,7 @@ const STR_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_cast_to_int_owned", W1, WORD),
     ("zed_jit_cast_to_f64", W1, WORD),
     ("zed_jit_cast_to_f32", W1, WORD),
+    ("zed_jit_cast_float_format", W2, WORD),
     ("zed_jit_cast_to_str_owned", W1_B, WORD),
     ("zed_jit_str_codepoints_owned", W1, WORD),
     ("zed_jit_str_split_owned", W2, WORD),
@@ -131,6 +135,10 @@ pub(crate) fn register_str_rt_symbols(builder: &mut JITBuilder) {
         (
             "zed_jit_cast_to_f32",
             rt_cast_str::zed_jit_cast_to_f32 as *const u8,
+        ),
+        (
+            "zed_jit_cast_float_format",
+            rt_low_float::zed_jit_cast_float_format as *const u8,
         ),
         (
             "zed_jit_cast_to_str_owned",
@@ -187,13 +195,14 @@ pub(crate) fn declare_str_rt_symbols<M: Module>(
         cast_to_int: ids[8],
         cast_to_f64: ids[9],
         cast_to_f32: ids[10],
-        cast_to_str: ids[11],
-        codepoints: ids[12],
-        split: ids[13],
-        lower: ids[14],
-        upper: ids[15],
-        trim: ids[16],
-        type_test: ids[17],
+        cast_float_format: ids[11],
+        cast_to_str: ids[12],
+        codepoints: ids[13],
+        split: ids[14],
+        lower: ids[15],
+        upper: ids[16],
+        trim: ids[17],
+        type_test: ids[18],
     })
 }
 
@@ -219,6 +228,9 @@ pub(crate) fn try_emit_str_prim<M: Module>(
         PrimOp::CastToInt => emit_cast_to_int(fl, s.cast_to_int, inputs, out_repr),
         PrimOp::CastToF64 => emit_cast_to_f64(fl, s.cast_to_f64, inputs, out_repr),
         PrimOp::CastToF32 => emit_cast_to_f32(fl, s.cast_to_f32, inputs, out_repr),
+        PrimOp::CastFloatFormat => {
+            crate::low_float_emit::emit_cast_float_format(fl, s.cast_float_format, inputs, out_repr)
+        }
         PrimOp::CastToStr => emit_cast_to_str(fl, s.cast_to_str, inputs, false, out_repr),
         PrimOp::CastF32ToStr => emit_cast_to_str(fl, s.cast_to_str, inputs, true, out_repr),
         PrimOp::StrCodepoints => emit_w1(fl, s.codepoints, inputs, out_repr),

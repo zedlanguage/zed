@@ -107,6 +107,16 @@ pub fn is_exact_const_in_carrier(c: &Rat, carrier: NumericCarrier) -> bool {
         NumericCarrier::Bf16 => is_exact_bin_float(c.num_ref(), i64::from(k), 8, -126, 127),
         NumericCarrier::F32 => is_exact_bin_float(c.num_ref(), i64::from(k), 24, -126, 127),
         NumericCarrier::F64 => is_exact_bin_float(c.num_ref(), i64::from(k), 53, -1022, 1023),
+        NumericCarrier::ExtFloat(fmt) => {
+            let s = fmt.spec();
+            is_exact_bin_float(
+                c.num_ref(),
+                i64::from(k),
+                u64::from(s.precision),
+                i64::from(s.emin),
+                i64::from(s.emax),
+            )
+        }
         NumericCarrier::Exact => true,
     }
 }

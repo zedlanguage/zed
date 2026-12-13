@@ -11,6 +11,7 @@ fn to_fp_format(c: NumericCarrier) -> FpFormat {
         NumericCarrier::Bf16 => FpFormat::Bf16,
         NumericCarrier::F32 => FpFormat::F32,
         NumericCarrier::F64 => FpFormat::F64,
+        NumericCarrier::ExtFloat(ext) => FpFormat::ExtFloat(ext),
         NumericCarrier::Fixed {
             int_bits,
             frac_bits,

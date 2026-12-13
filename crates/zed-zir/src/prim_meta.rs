@@ -289,6 +289,7 @@ pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
         | PrimOp::CastToInt
         | PrimOp::CastToF64
         | PrimOp::CastToF32
+        | PrimOp::CastFloatFormat
         | PrimOp::StrCodepoints
         | PrimOp::StrSplit
         | PrimOp::StrLower

@@ -361,7 +361,9 @@ impl WalkCtx<'_> {
 
     pub(crate) fn resolve_type_path(&mut self, path: &[SymId], span: Span) -> Resolution {
         if let [single] = path {
-            match self.env.lookup_type_checked(*single) {
+            let found =
+                crate::numeric_types::lookup_or_builtin_type(self.env, self.interner, *single);
+            match found {
                 Ok(Some(def)) => {
                     self.mark_def_read(def);
                     let res = Resolution::Single(def);

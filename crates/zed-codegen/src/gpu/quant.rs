@@ -193,67 +193,28 @@ pub const fn unpack_i4(byte: u8, hi: bool) -> i8 {
 /// Decodes one IEEE P3109 / OCP `fp8` E4M3FN byte (bias 7, `0x7F`/`0xFF` = NaN) into exact `f32`.
 #[must_use]
 pub fn decode_fp8_e4m3fn(byte: u8) -> f32 {
-    if (byte & 0x7F) == 0x7F {
-        return f32::NAN;
-    }
-    let e = i32::from((byte >> 3) & 0x0F);
-    let m = i32::from(byte & 0x07);
-    if e == 0 && m == 0 {
-        return if (byte & 0x80) != 0 { -0.0 } else { 0.0 };
-    }
-    let mag = if e == 0 {
-        (m as f32) * 2.0f32.powi(-9)
-    } else {
-        ((8 + m) as f32) * 2.0f32.powi(e - 10)
-    };
-    if (byte & 0x80) != 0 { -mag } else { mag }
+    zed_num::CanonF8E4M3Fn::from_bits(byte).to_f32()
 }
 
 /// Encodes finite `f32` `val` into `fp8` E4M3FN byte (ties-to-even, saturating at `±448.0`).
 #[must_use]
 pub fn encode_fp8_e4m3fn(val: f32) -> u8 {
-    if val.is_nan() {
-        return 0x7F;
-    }
-    let sign = if val.is_sign_negative() { 0x80u8 } else { 0 };
-    let ax = val.abs();
-    if ax == 0.0 {
-        return sign;
-    }
-    if ax >= 448.0 {
-        return sign | 0x7E;
-    }
-    let mut best_code = 0u8;
-    let mut best_err = f32::INFINITY;
-    for code in 0u8..=0x7E {
-        let cand = decode_fp8_e4m3fn(code);
-        let err = (ax - cand).abs();
-        if err < best_err || (err == best_err && (code & 1) == 0 && (best_code & 1) == 1) {
-            best_err = err;
-            best_code = code;
-        }
-    }
-    sign | best_code
+    zed_num::CanonF8E4M3Fn::from_f64_sat(f64::from(val)).to_bits()
 }
 
 /// Encodes shared exponent `exp` (`-127..=127`) into an OCP `E8M0` scale byte (`0..=254`).
 pub fn encode_e8m0(exp: i16) -> Result<u8, TiledGpuError> {
-    if !(-127..=127).contains(&exp) {
-        return Err(TiledGpuError::QuantPolicyRejected(
+    zed_num::CanonE8M0::from_exponent(exp)
+        .map(zed_num::CanonE8M0::to_bits)
+        .ok_or(TiledGpuError::QuantPolicyRejected(
             "E8M0 exponent outside [-127, 127]",
-        ));
-    }
-    Ok((exp + 127) as u8)
+        ))
 }
 
 /// Decodes an OCP `E8M0` scale byte (`255` = NaN) into an exact `f32` power of two.
 #[must_use]
 pub fn decode_e8m0(byte: u8) -> f32 {
-    if byte == 255 {
-        f32::NAN
-    } else {
-        2.0f32.powi(i32::from(byte) - 127)
-    }
+    zed_num::CanonE8M0::from_bits(byte).to_f32()
 }
 
 /// Packed OCP MX v1.0 block-32 `MXFP8` payload (`32` E4M3FN elements + `1` shared `E8M0` scale byte).

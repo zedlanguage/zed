@@ -32,6 +32,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_remap_nested",
     "rt_str",
     "rt_cast_str",
+    "rt_low_float",
     "rt_par_fold",
     "rt_type_test_ops",
     "rt_type_test",
@@ -424,6 +425,7 @@ export_shim!(zed_jit_str_from_bytes_owned => rt_str::zed_jit_str_from_bytes_owne
 export_shim!(zed_jit_cast_to_int_owned => rt_cast_str::zed_jit_cast_to_int_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);
 export_shim!(zed_jit_cast_to_f64 => rt_cast_str::zed_jit_cast_to_f64 : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);
 export_shim!(zed_jit_cast_to_f32 => rt_cast_str::zed_jit_cast_to_f32 : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64) -> Word);
+export_shim!(zed_jit_cast_float_format => rt_low_float::zed_jit_cast_float_format : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, ft: u64, fp: u64) -> Word);
 export_shim!(zed_jit_cast_to_str_owned => rt_cast_str::zed_jit_cast_to_str_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, f: u8) -> Word);
 export_shim!(zed_jit_str_codepoints_owned => rt_cast_str::zed_jit_str_codepoints_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_split_owned => rt_cast_str::zed_jit_str_split_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, dt: u64, dp: u64) -> Word);
@@ -484,16 +486,6 @@ pub unsafe extern "C" fn zed_aot_run_scalar(
         ..zed_rt::MainLimits::unbounded()
     };
     // SAFETY: Generated main supplies the matching entry wrapper and valid C argv.
-    unsafe {
-        rt_cli::run_aot_with_host(
-            entry,
-            Box::new(zed_rt::ScalarStdPortHost::new(caps)),
-            limits,
-            output_mode,
-            spec,
-            argc,
-            argv,
-        )
-    }
+    unsafe { rt_cli::run_aot_with_host(entry, Box::new(zed_rt::ScalarStdPortHost::new(caps)), limits, output_mode, spec, argc, argv) }
 }
 "#;

@@ -91,6 +91,7 @@ impl EvalSession<'_, '_> {
             Prim::CastToInt
             | Prim::CastToF64
             | Prim::CastToF32
+            | Prim::CastFloatFormat
             | Prim::CastToStr
             | Prim::CastF32ToStr => crate::prim_cast::eval_cast_prim(prim, args, self.atoms),
             Prim::StrCodepoints

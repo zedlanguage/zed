@@ -315,25 +315,31 @@ fn check_ieee_node_bounds(
 ) -> Result<(), ErrorBoundRefusal> {
     let mut limits: [Option<Rat>; 4] = [None, None, None, None];
     for (idx, node) in dag.nodes.iter().enumerate() {
-        let slot = match node.carrier {
-            NumericCarrier::F16 => 0usize,
-            NumericCarrier::Bf16 => 1,
-            NumericCarrier::F32 => 2,
-            NumericCarrier::F64 => 3,
-            NumericCarrier::Exact | NumericCarrier::Fixed { .. } => continue,
-        };
-        let limit = match &limits[slot] {
-            Some(v) => v,
-            None => {
-                let Some(max_val) = node.carrier.max_finite() else {
-                    continue;
+        let ext_limit;
+        let limit = match node.carrier {
+            NumericCarrier::F16
+            | NumericCarrier::Bf16
+            | NumericCarrier::F32
+            | NumericCarrier::F64 => {
+                let slot = match node.carrier {
+                    NumericCarrier::F16 => 0usize,
+                    NumericCarrier::Bf16 => 1,
+                    NumericCarrier::F32 => 2,
+                    _ => 3,
                 };
-                limits[slot] = Some(max_val);
+                if limits[slot].is_none() {
+                    limits[slot] = node.carrier.max_finite();
+                }
                 match &limits[slot] {
                     Some(v) => v,
                     None => continue,
                 }
             }
+            NumericCarrier::ExtFloat(fmt) => {
+                ext_limit = fmt.max_finite_rat();
+                &ext_limit
+            }
+            NumericCarrier::Exact | NumericCarrier::Fixed { .. } => continue,
         };
         let pert = iv_inflate(&vals[idx], &errs[idx]);
         if iv_max_abs(&pert) > *limit {

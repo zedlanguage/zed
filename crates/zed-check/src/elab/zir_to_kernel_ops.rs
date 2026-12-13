@@ -486,6 +486,7 @@ fn lower_simple_prim(
         PrimOp::CastToInt => Prim::CastToInt,
         PrimOp::CastToF64 => Prim::CastToF64,
         PrimOp::CastToF32 => Prim::CastToF32,
+        PrimOp::CastFloatFormat => Prim::CastFloatFormat,
         PrimOp::CastToStr => Prim::CastToStr,
         PrimOp::CastF32ToStr => Prim::CastF32ToStr,
         _ => {

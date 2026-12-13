@@ -80,6 +80,7 @@ pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str
         PrimOp::GrammarSerialize => Some((120, "grammar-serialize")),
         PrimOp::GrammarParseRecover => Some((121, "grammar-parse-recover")),
         PrimOp::StoreOp => Some((122, "store-op")),
+        PrimOp::CastFloatFormat => Some((123, "cast-float-format")),
         _ => None,
     }
 }
@@ -158,6 +159,7 @@ pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
         120 => Some(PrimOp::GrammarSerialize),
         121 => Some(PrimOp::GrammarParseRecover),
         122 => Some(PrimOp::StoreOp),
+        123 => Some(PrimOp::CastFloatFormat),
         _ => None,
     }
 }
@@ -236,6 +238,7 @@ pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
         "grammar-serialize" => Some(PrimOp::GrammarSerialize),
         "grammar-parse-recover" => Some(PrimOp::GrammarParseRecover),
         "store-op" => Some(PrimOp::StoreOp),
+        "cast-float-format" => Some(PrimOp::CastFloatFormat),
         _ => None,
     }
 }
@@ -246,7 +249,7 @@ mod tests {
 
     #[test]
     fn ext_simple_prims_round_trip_tags_and_names() {
-        for tag in (50u8..=89).chain(91u8..=122) {
+        for tag in (50u8..=89).chain(91u8..=123) {
             let op = prim_from_ext_tag(tag);
             assert!(op.is_some());
             if let Some(op) = op {
@@ -260,7 +263,7 @@ mod tests {
         }
         assert_eq!(prim_from_ext_tag(49), None);
         assert_eq!(prim_from_ext_tag(90), None);
-        assert_eq!(prim_from_ext_tag(123), None);
+        assert_eq!(prim_from_ext_tag(124), None);
         assert_eq!(prim_from_ext_tag(u8::MAX), None);
         assert_eq!(prim_from_ext_text("no-such-prim"), None);
         assert_eq!(prim_ext_simple_meta(PrimOp::Add), None);

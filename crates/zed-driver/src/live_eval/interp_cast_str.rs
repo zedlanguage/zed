@@ -30,6 +30,7 @@ const fn map_cast_prim(op: PrimOp) -> Option<Prim> {
         PrimOp::CastToInt => Some(Prim::CastToInt),
         PrimOp::CastToF64 => Some(Prim::CastToF64),
         PrimOp::CastToF32 => Some(Prim::CastToF32),
+        PrimOp::CastFloatFormat => Some(Prim::CastFloatFormat),
         PrimOp::CastToStr => Some(Prim::CastToStr),
         PrimOp::CastF32ToStr => Some(Prim::CastF32ToStr),
         _ => None,

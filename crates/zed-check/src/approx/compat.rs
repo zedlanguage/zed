@@ -302,7 +302,11 @@ pub(super) fn strategy_mismatch(
     let float = matches!(
         carrier,
         Some(
-            NumericCarrier::F16 | NumericCarrier::Bf16 | NumericCarrier::F32 | NumericCarrier::F64
+            NumericCarrier::F16
+                | NumericCarrier::Bf16
+                | NumericCarrier::F32
+                | NumericCarrier::F64
+                | NumericCarrier::ExtFloat(_)
         )
     );
     let elementary = ops.transcendental || ops.div_sqrt;

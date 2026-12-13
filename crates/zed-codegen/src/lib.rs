@@ -35,6 +35,8 @@ mod loop_gen_exec;
 mod loop_gen_exec_par;
 mod loop_gen_ir;
 mod loop_gen_ref;
+/// Universal PE (`TargetSpec`) hardware lowering & bit-exact software fallback for full GPU/CPU FP and sub-byte int types.
+pub mod low_float_emit;
 pub mod match_gen;
 mod match_plan;
 pub mod mlir;
@@ -85,6 +87,7 @@ pub mod rt_join_summary;
 mod rt_join_tests;
 pub mod rt_linalg;
 mod rt_linalg_buf;
+pub mod rt_low_float;
 #[cfg(test)]
 mod rt_oom_tests;
 pub mod rt_owned;

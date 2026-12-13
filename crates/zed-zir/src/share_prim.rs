@@ -121,6 +121,7 @@ const fn prim_is_non_aliasing_scalar(op: PrimOp) -> bool {
             | PrimOp::StrFromBytes
             | PrimOp::CastToF64
             | PrimOp::CastToF32
+            | PrimOp::CastFloatFormat
             | PrimOp::CastF32ToStr
             | PrimOp::StrCodepoints
             | PrimOp::StrSplit

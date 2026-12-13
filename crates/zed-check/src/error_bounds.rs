@@ -19,7 +19,7 @@ pub mod plan;
 
 use zed_diag::DiagDoc;
 use zed_intern::Interner;
-use zed_num::{Int, Rat};
+use zed_num::{FloatFormat, Int, Rat};
 use zed_resolve::ResolvedUnit;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, DeclId};
@@ -57,6 +57,8 @@ pub enum NumericCarrier {
     F32,
     /// IEEE 754 binary64 (`u = 2^-53`).
     F64,
+    /// Extended GPU/CPU floating-point format (`f128`, `tf32`, `f8*`, `f6*`, `f4e2m1`, `e8m0`).
+    ExtFloat(FloatFormat),
     /// Fixed-point `Fixed(m, n)` (signed) or `UFixed(m, n)` (unsigned).
     Fixed {
         /// Integer bits `m`.
@@ -77,6 +79,7 @@ impl NumericCarrier {
             Self::Bf16 => rat_inv_pow2(8),
             Self::F32 => rat_inv_pow2(24),
             Self::F64 => rat_inv_pow2(53),
+            Self::ExtFloat(fmt) => fmt.unit_roundoff_rat(),
             Self::Exact | Self::Fixed { .. } => Rat::zero(),
         }
     }
@@ -90,6 +93,7 @@ impl NumericCarrier {
             Self::Bf16 => rat_inv_pow2(134),
             Self::F32 => rat_inv_pow2(150),
             Self::F64 => rat_inv_pow2(1075),
+            Self::ExtFloat(fmt) => fmt.abs_floor_rat(),
             Self::Fixed { frac_bits, .. } => rat_inv_pow2(frac_bits.saturating_add(1)),
         }
     }
@@ -97,12 +101,15 @@ impl NumericCarrier {
     /// Largest finite magnitude `(2^p - 1) * 2^(emax - p + 1)`; `None` for `Exact`/`Fixed`.
     #[must_use]
     pub fn max_finite(self) -> Option<Rat> {
+        if let Self::ExtFloat(fmt) = self {
+            return Some(fmt.max_finite_rat());
+        }
         let (p, e) = match self {
             Self::F16 => (11u16, 5u16),
             Self::Bf16 => (8, 120),
             Self::F32 => (24, 104),
             Self::F64 => (53, 971),
-            Self::Exact | Self::Fixed { .. } => return None,
+            Self::Exact | Self::Fixed { .. } | Self::ExtFloat(_) => return None,
         };
         Some(Rat::from_int(
             Int::pow2(p).sub(&Int::one()).mul(&Int::pow2(e)),
@@ -118,6 +125,7 @@ impl NumericCarrier {
             Self::Bf16 => "bf16",
             Self::F32 => "f32",
             Self::F64 => "f64",
+            Self::ExtFloat(fmt) => fmt.canonical_name(),
             Self::Fixed { signed: true, .. } => "Fixed",
             Self::Fixed { signed: false, .. } => "UFixed",
         }
