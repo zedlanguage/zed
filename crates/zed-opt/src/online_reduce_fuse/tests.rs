@@ -11,7 +11,7 @@ use zed_zir::{
 use super::{
     AttnOperands, EpilogueOperands, ReduceFuseConfig, attention_fused, attention_reference,
     body_of, builder_of, classify, epilogue_norm_fused, epilogue_norm_reference, indexed_buffers,
-    is_max_select, levels, plan_reduce_fusion,
+    is_max_select, levels, plan_reduce_fusion, uses_exp,
 };
 use crate::ml_view::MlView;
 

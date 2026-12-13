@@ -1,13 +1,5 @@
-//! Iterative $O(V + E)$ `mustConsume` resource-tag propagation, mirroring `propagate_must_consume_tags`,
-//! `collect_node_tag_edges`, and `add_tag_edges` from `crates/zed-zir/src/validate_ports/consume_graph.rs`,
-//! plus `add_par_or_dag_tag_edges` and `add_dag_hub_tag_edges` from
-//! `crates/zed-zir/src/validate_ports/par_fork_consume.rs`.
-//!
-//! Rust pushes edges into per-node `Vec`s. This port collects the same edges in the same order into one list
-//! and builds a compressed adjacency array with a stable counting sort, so each node visits its edges in the
-//! Rust push order and the propagated spec indices match exactly.
-//!
-//! Mirrors: crates/zed-zir/src/validate_ports/consume_graph.rs,
+//! Iterative $O(V + E)$ `mustConsume` resource-tag propagation, mirroring `consume_graph.rs` and
+//! `par_fork_consume.rs`. Mirrors: crates/zed-zir/src/validate_ports/consume_graph.rs,
 //! crates/zed-zir/src/validate_ports/par_fork_consume.rs.
 
 import zir.validate_ports.consume_hubs.{
@@ -51,28 +43,11 @@ import zir.par_fork_io.{par_node_fwd_inputs};
 
 import zir.ir_ops.{ApplyTarget, ElseArm, IdSpan, OptRegionId};
 
-/// Forwarding layout of one child region, mirroring the Rust `(p_off, r_off, back, blocker)` tuple.
-///
-/// ## Fields
-/// - [p_off]: First child parameter fed by forwarded value 0.
-/// - [r_off]: First child result slot mapped to node output 0.
-/// - [back]: `true` when result slot `j` also feeds child parameter `j` (loop back edge).
-/// - [blocker]: Raw callee symbol of a direct call (`-1` = none).
+/// Forwarding layout of one child region: [p_off] (first param), [r_off] (first result), [back] (loop back
+/// edge), [blocker] (direct callee sym, `-1` = none).
 local struct TagCfg { p_off: int, r_off: int, back: bool, blocker: int }
 
-/// Adds forwarding edges into [child] and hub edges out of it, mirroring `add_tag_edges`.
-///
-/// ## Params
-/// - [m]: Target `ZirModule`.
-/// - [hubs]: Active [HubLayout](consume_hubs.zed).
-/// - [e0]: Edge list.
-/// - [child]: Child region.
-/// - [fwd]: Forwarded node inputs.
-/// - [outs]: Node outputs.
-/// - [cfg]: Forwarding layout.
-///
-/// ## Returns
-/// The extended edge list.
+/// Adds forwarding edges from [fwd] into [child] and hub edges to [outs] using [m], [hubs], [e0], [cfg].
 local add_tag_edges(
   m: ZirModule,
   hubs: HubLayout,
