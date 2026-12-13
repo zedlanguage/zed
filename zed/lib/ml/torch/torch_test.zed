@@ -1,0 +1,426 @@
+//! Deterministic pure-Zed test suite for `zed/lib/ml/torch/` (`PortCaps = []`).
+//!
+//! Verifies N-D strided tensors & broadcasting, compiler-native Zed AD (`jvp`/`vjp`/`grad`) &
+//! finite-difference Jacobian/VJP transpose checks, core neural layers (Linear/GEMM, LayerNorm,
+//! Softmax/Online-Softmax, Scaled Dot-Product Attention, Conv1D/2D, GELU/SiLU, CrossEntropy), AdamW updates,
+//! and end-to-end tiny Attention + MLP training convergence.
+
+import autograd.{
+  LinearGrad,
+  SdpaGrad,
+  fd_grad_vec,
+  fd_jacobian,
+  fd_jvp,
+  gelu_vjp,
+  layernorm_vjp,
+  linear_vjp,
+  sdpa_vjp,
+  silu_vjp,
+  cross_entropy_vjp,
+  vec_max_abs_diff,
+  vjp_transpose_error,
+};
+
+import nn.{
+  LayerNormParams,
+  LinearParams,
+  conv1d_forward,
+  conv2d_forward,
+  cross_entropy_loss,
+  gelu_deriv_f64,
+  gelu_f64,
+  layernorm_forward,
+  linear_forward,
+  matmul_2d,
+  online_softmax_rows,
+  scaled_dot_product_attention,
+  silu_deriv_f64,
+  silu_f64,
+  softmax_rows,
+  tensor_gelu,
+};
+
+import optim.{AdamWConfig, AdamWState, adamw_init, adamw_step};
+
+import tensor.{
+  Tensor,
+  broadcast_shapes,
+  get_f64,
+  shapes_equal,
+  tensor_add,
+  tensor_arange,
+  tensor_at,
+  tensor_contiguous,
+  tensor_from_data,
+  tensor_is_contiguous,
+  tensor_max,
+  tensor_mean,
+  tensor_mul,
+  tensor_ones,
+  tensor_permute,
+  tensor_reshape,
+  tensor_slice_axis,
+  tensor_sum,
+  tensor_transpose2d,
+  tensor_zeros,
+};
+
+/// Returns `true` iff `|a - b| <= tol`.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Unwraps a `Tensor` result or returns an empty fallback tensor.
+local unwrap_t(
+  r: Tensor | #shapeMismatch | #notBroadcastable | #invalidAxis | #outOfBounds | #invalidKernel,
+) -> Tensor = match r {
+  #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []),
+  #notBroadcastable -> Tensor(shape: [], strides: [], offset: 0, data: []),
+  #invalidAxis -> Tensor(shape: [], strides: [], offset: 0, data: []),
+  #outOfBounds -> Tensor(shape: [], strides: [], offset: 0, data: []),
+  #invalidKernel -> Tensor(shape: [], strides: [], offset: 0, data: []),
+  t -> t,
+};
+
+/// Smooth scalar test function for compiler-native Zed `jvp`/`vjp`/`grad` verification.
+local smooth_scalar(x: f64, y: f64) -> f64 = sin(x) * exp(y) + x * x * y;
+
+/// Verifies N-D shape checks, strides, zero-copy views, transpose, permute, slice, and reductions.
+test_tensor_views_and_strides() -> bool {
+  a = unwrap_t(tensor_from_data([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+  at = unwrap_t(tensor_transpose2d(a));
+  sl = unwrap_t(tensor_slice_axis(a, 1, 1, 3));
+  sl_c = tensor_contiguous(sl);
+  p = unwrap_t(tensor_permute(unwrap_t(tensor_reshape(a, [2, 1, 3])), [2, 0, 1]));
+  bad_shape = match tensor_from_data([2, 2], [1.0, 2.0]) { #shapeMismatch -> true, _t -> false };
+  bad_axis = match tensor_slice_axis(a, 5, 0, 1) { #invalidAxis -> true, #outOfBounds -> false, _t -> false };
+  v20 = tensor_at(at, [2, 0]) else #outOfBounds -> 0.0 else #shapeMismatch -> 0.0;
+  v_sl = tensor_at(sl_c, [1, 1]) else #outOfBounds -> 0.0 else #shapeMismatch -> 0.0;
+  v_p = tensor_at(p, [2, 1, 0]) else #outOfBounds -> 0.0 else #shapeMismatch -> 0.0;
+  mn = tensor_mean(a) else #emptyTensor -> 0.0;
+  mx = tensor_max(a) else #emptyTensor -> 0.0;
+  tensor_is_contiguous(a)
+    && !tensor_is_contiguous(at)
+    && shapes_equal(at.shape, [3, 2])
+    && close(v20, 3.0, 1.0e-12)
+    && close(v_sl, 6.0, 1.0e-12)
+    && close(v_p, 6.0, 1.0e-12)
+    && close(tensor_sum(a), 21.0, 1.0e-12)
+    && close(mn, 3.5, 1.0e-12)
+    && close(mx, 6.0, 1.0e-12)
+    && bad_shape
+    && bad_axis
+}
+
+/// Verifies NumPy/PyTorch broadcasting rules and `#notBroadcastable` error rejection.
+test_tensor_broadcasting() -> bool {
+  a = unwrap_t(tensor_from_data([2, 1], [10.0, 20.0]));
+  b = tensor_arange(3, 1.0, 1.0);
+  c = unwrap_t(tensor_add(a, b));
+  d = unwrap_t(tensor_mul(a, b));
+  bad = match broadcast_shapes([2, 3], [2, 4]) { #notBroadcastable -> true, _s -> false };
+  v12 = tensor_at(c, [1, 2]) else #outOfBounds -> 0.0 else #shapeMismatch -> 0.0;
+  m12 = tensor_at(d, [1, 2]) else #outOfBounds -> 0.0 else #shapeMismatch -> 0.0;
+  shapes_equal(c.shape, [2, 3]) && close(v12, 23.0, 1.0e-12) && close(m12, 60.0, 1.0e-12) && bad
+}
+
+/// Verifies compiler-native Zed `jvp`, `vjp`, `grad` parity and activation derivatives.
+test_native_ad_and_activations() -> bool {
+  x = 0.6;
+  y = -0.3;
+  gx, gy = grad(smooth_scalar, x, y);
+  _, jv = jvp(smooth_scalar, x, y, 0.8, -0.5);
+  _, cot = vjp(smooth_scalar, x, y, 1.5);
+  cx, cy = cot;
+  h = 1.0e-5;
+  gelu_fd = (gelu_f64(x + h) - gelu_f64(x - h)) / (2.0 * h);
+  silu_fd = (silu_f64(x + h) - silu_f64(x - h)) / (2.0 * h);
+  t = unwrap_t(tensor_from_data([2], [0.5, -0.4]));
+  dy = unwrap_t(tensor_from_data([2], [1.2, -0.7]));
+  gv = unwrap_t(gelu_vjp(t, dy));
+  sv = unwrap_t(silu_vjp(t, dy));
+  close(jv * 1.5, 0.8 * cx - 0.5 * cy, 1.0e-12)
+    && close(gx, cos(x) * exp(y) + 2.0 * x * y, 1.0e-12)
+    && close(gy, sin(x) * exp(y) + x * x, 1.0e-12)
+    && close(gelu_deriv_f64(x), gelu_fd, 1.0e-6)
+    && close(silu_deriv_f64(x), silu_fd, 1.0e-6)
+    && close(get_f64(gv.data, 0), 1.2 * gelu_deriv_f64(0.5), 1.0e-12)
+    && close(get_f64(sv.data, 1), -0.7 * silu_deriv_f64(-0.4), 1.0e-12)
+}
+
+/// Verifies Linear/GEMM, LayerNorm, and Softmax vs Online-Softmax parity.
+test_linear_layernorm_and_online_softmax() -> bool {
+  x = unwrap_t(tensor_from_data([2, 3], [1.0, 2.0, 3.0, -1.0, 0.5, 2.5]));
+  w = unwrap_t(tensor_from_data([2, 3], [0.5, -0.5, 1.0, 1.0, 1.0, -0.5]));
+  b = unwrap_t(tensor_from_data([2], [0.1, -0.2]));
+  lin = unwrap_t(linear_forward(x, LinearParams(weight: w, bias: b)));
+  wt = unwrap_t(tensor_transpose2d(w));
+  mm = unwrap_t(matmul_2d(x, wt));
+  ln = unwrap_t(
+    layernorm_forward(
+      x,
+      LayerNormParams(gamma: unwrap_t(tensor_ones([3])), beta: unwrap_t(tensor_zeros([3])), eps: 1.0e-5),
+    ),
+  );
+  row0_mean = (get_f64(ln.data, 0) + get_f64(ln.data, 1) + get_f64(ln.data, 2)) / 3.0;
+  sm = unwrap_t(softmax_rows(x));
+  osm = unwrap_t(online_softmax_rows(x));
+  row0_sum = get_f64(osm.data, 0) + get_f64(osm.data, 1) + get_f64(osm.data, 2);
+  close(get_f64(lin.data, 0), get_f64(mm.data, 0) + 0.1, 1.0e-12)
+    && close(get_f64(lin.data, 3), get_f64(mm.data, 3) - 0.2, 1.0e-12)
+    && close(row0_mean, 0.0, 1.0e-12)
+    && close(row0_sum, 1.0, 1.0e-12)
+    && vec_max_abs_diff(sm.data, osm.data) < 1.0e-14
+}
+
+/// Verifies Scaled Dot-Product Attention (unmasked and causal) and Conv1D/Conv2D kernels.
+test_sdpa_and_conv1d_conv2d() -> bool {
+  q = unwrap_t(tensor_from_data([2, 2], [1.0, 0.0, 0.0, 1.0]));
+  k = unwrap_t(tensor_from_data([2, 2], [1.0, 0.0, 0.0, 1.0]));
+  v = unwrap_t(tensor_from_data([2, 2], [2.0, 4.0, 6.0, 8.0]));
+  out_c = unwrap_t(scaled_dot_product_attention(q, k, v, true));
+  x1 = unwrap_t(tensor_from_data([1, 4], [1.0, 2.0, 3.0, 4.0]));
+  k1 = unwrap_t(tensor_from_data([1, 1, 2], [1.0, -1.0]));
+  b1 = unwrap_t(tensor_from_data([1], [0.5]));
+  y1 = unwrap_t(conv1d_forward(x1, k1, b1, 1, 0));
+  x2 = unwrap_t(tensor_from_data([1, 3, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]));
+  k2 = unwrap_t(tensor_from_data([1, 1, 2, 2], [1.0, 0.0, 0.0, 1.0]));
+  b2 = unwrap_t(tensor_from_data([1], [0.0]));
+  y2 = unwrap_t(conv2d_forward(x2, k2, b2, 1, 0));
+  close(get_f64(out_c.data, 0), 2.0, 1.0e-9)
+    && close(get_f64(out_c.data, 1), 4.0, 1.0e-9)
+    && shapes_equal(y1.shape, [1, 3])
+    && close(get_f64(y1.data, 0), -0.5, 1.0e-12)
+    && close(get_f64(y1.data, 2), -0.5, 1.0e-12)
+    && shapes_equal(y2.shape, [1, 2, 2])
+    && close(get_f64(y2.data, 0), 6.0, 1.0e-12)
+    && close(get_f64(y2.data, 3), 14.0, 1.0e-12)
+}
+
+/// Verifies analytic VJPs for Linear, LayerNorm, CrossEntropy, and SDPA against finite-difference checks.
+test_analytic_vjps_vs_fd() -> bool {
+  x_vec = [0.4, -0.7, 1.1, 0.2, 0.9, -0.5];
+  u_vec = [0.3, -0.8, 0.5, 1.2];
+  v_vec = [0.6, -0.2, 0.1, -0.4, 0.7, 0.3];
+  w = unwrap_t(tensor_from_data([2, 3], [0.5, -0.3, 0.8, -0.2, 0.6, 0.4]));
+  b = unwrap_t(tensor_from_data([2], [0.1, -0.2]));
+  lp = LinearParams(weight: w, bias: b);
+  lin_fn = (xv: [f64]) -> unwrap_t(linear_forward(unwrap_t(tensor_from_data([2, 3], xv)), lp)).data;
+  jv = fd_jvp(lin_fn, x_vec, v_vec, 1.0e-6);
+  jac = fd_jacobian(lin_fn, x_vec, 1.0e-6);
+  lg = linear_vjp(unwrap_t(tensor_from_data([2, 3], x_vec)), lp, unwrap_t(tensor_from_data([2, 2], u_vec)));
+  dx_lin = match lg { #shapeMismatch -> [], g -> g.dx.data };
+  ln_p = LayerNormParams(
+    gamma: unwrap_t(tensor_from_data([3], [1.2, 0.8, 1.5])),
+    beta: unwrap_t(tensor_from_data([3], [0.1, -0.1, 0.2])),
+    eps: 1.0e-5,
+  );
+  ln_loss = (xv: [f64]) -> {
+    y = unwrap_t(layernorm_forward(unwrap_t(tensor_from_data([2, 3], xv)), ln_p));
+    tensor_sum(unwrap_t(tensor_mul(y, unwrap_t(tensor_from_data([2, 3], v_vec)))))
+  };
+  ln_fd = fd_grad_vec(ln_loss, x_vec, 1.0e-6);
+  ln_g = layernorm_vjp(
+    unwrap_t(tensor_from_data([2, 3], x_vec)),
+    ln_p,
+    unwrap_t(tensor_from_data([2, 3], v_vec)),
+  );
+  dx_ln = match ln_g { #shapeMismatch -> [], g -> g.dx.data };
+  ce_logits = [1.2, -0.4, 0.7, -0.3, 0.8, 0.1];
+  ce_t = [0, 2];
+  ce_fd = fd_grad_vec(
+    (lv: [f64]) -> cross_entropy_loss(unwrap_t(tensor_from_data([2, 3], lv)), ce_t)
+      else #shapeMismatch -> 0.0
+      else #outOfBounds -> 0.0,
+    ce_logits,
+    1.0e-6,
+  );
+  ce_an = unwrap_t(cross_entropy_vjp(unwrap_t(tensor_from_data([2, 3], ce_logits)), ce_t)).data;
+  q_v = [0.5, -0.3, 0.2, 0.8];
+  k_t = unwrap_t(tensor_from_data([2, 2], [0.4, 0.7, -0.6, 0.2]));
+  v_t = unwrap_t(tensor_from_data([2, 2], [1.0, -0.5, 0.3, 0.9]));
+  dy_t = unwrap_t(tensor_from_data([2, 2], [0.7, -0.4, 0.2, 0.6]));
+  sdpa_fd = fd_grad_vec(
+    (qv: [f64]) -> {
+      o = unwrap_t(scaled_dot_product_attention(unwrap_t(tensor_from_data([2, 2], qv)), k_t, v_t, false));
+      tensor_sum(unwrap_t(tensor_mul(o, dy_t)))
+    },
+    q_v,
+    1.0e-6,
+  );
+  sdpa_dq = match sdpa_vjp(unwrap_t(tensor_from_data([2, 2], q_v)), k_t, v_t, false, dy_t) {
+    #shapeMismatch -> [],
+    g -> g.dq.data,
+  };
+  j00 = get_f64(jac[0] else #outOfBounds -> [], 0);
+  vjp_transpose_error(jv, u_vec, v_vec, dx_lin) < 1.0e-8
+    && close(j00, 0.5, 1.0e-6)
+    && vec_max_abs_diff(ln_fd, dx_ln) < 1.0e-6
+    && vec_max_abs_diff(ce_fd, ce_an) < 1.0e-6
+    && vec_max_abs_diff(sdpa_fd, sdpa_dq) < 1.0e-6
+}
+
+/// Verifies deterministic AdamW step bias correction and decoupled weight decay.
+test_adamw_step() -> bool {
+  p = unwrap_t(tensor_from_data([2], [1.0, -2.0]));
+  g = unwrap_t(tensor_from_data([2], [0.5, -0.5]));
+  cfg = AdamWConfig(lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.01);
+  st0 = adamw_init(2);
+  match adamw_step(p, g, st0, cfg) {
+    #shapeMismatch -> false,
+    res -> {
+      p1, st1 = res;
+      want0 = 1.0 * (1.0 - 0.001) - 0.1 * 0.5 / (0.5 + 1.0e-8);
+      want1 = -2.0 * (1.0 - 0.001) - 0.1 * -0.5 / (0.5 + 1.0e-8);
+      st1.step == 1
+        && close(get_f64(p1.data, 0), want0, 1.0e-10)
+        && close(get_f64(p1.data, 1), want1, 1.0e-10)
+    },
+  }
+}
+
+/// Tiny Attention + MLP model parameters for deterministic convergence testing.
+struct TinyAttnMlp {
+  wq: LinearParams,
+  wk: LinearParams,
+  wv: LinearParams,
+  w1: LinearParams,
+  w2: LinearParams,
+}
+
+/// Optimizer states paired with [TinyAttnMlp].
+struct TinyOptState {
+  wq_w: AdamWState,
+  wq_b: AdamWState,
+  wk_w: AdamWState,
+  wk_b: AdamWState,
+  wv_w: AdamWState,
+  wv_b: AdamWState,
+  w1_w: AdamWState,
+  w1_b: AdamWState,
+  w2_w: AdamWState,
+  w2_b: AdamWState,
+}
+
+/// Unwraps a `LinearGrad` result or returns zero-like fallback tensors.
+local unwrap_lg(r: LinearGrad | #shapeMismatch, x: Tensor, p: LinearParams) -> LinearGrad = match r {
+  #shapeMismatch -> LinearGrad(dx: x, dw: p.weight, db: p.bias),
+  g -> g,
+};
+
+/// Unwraps an `SdpaGrad` result or returns zero-like fallback tensors.
+local unwrap_sg(r: SdpaGrad | #shapeMismatch, q: Tensor, k: Tensor, v: Tensor) -> SdpaGrad = match r {
+  #shapeMismatch -> SdpaGrad(dq: q, dk: k, dv: v),
+  g -> g,
+};
+
+/// Applies one AdamW update to both weight and bias of a `LinearParams` layer.
+local step_linear(
+  p: LinearParams,
+  dw: Tensor,
+  db: Tensor,
+  ws: AdamWState,
+  bs: AdamWState,
+  cfg: AdamWConfig,
+) -> (LinearParams, AdamWState, AdamWState) {
+  nw, nws = adamw_step(p.weight, dw, ws, cfg) else #shapeMismatch -> (p.weight, ws);
+  nb, nbs = adamw_step(p.bias, db, bs, cfg) else #shapeMismatch -> (p.bias, bs);
+  (LinearParams(weight: nw, bias: nb), nws, nbs)
+}
+
+/// Runs one forward + backward + AdamW step for [TinyAttnMlp], returning `(loss, next_model, next_opt)`.
+local train_step(x: Tensor, targets: [int], m: TinyAttnMlp, os: TinyOptState, cfg: AdamWConfig) -> (
+  f64,
+  TinyAttnMlp,
+  TinyOptState,
+) {
+  q = unwrap_t(linear_forward(x, m.wq));
+  k = unwrap_t(linear_forward(x, m.wk));
+  v = unwrap_t(linear_forward(x, m.wv));
+  attn = unwrap_t(scaled_dot_product_attention(q, k, v, false));
+  h_pre = unwrap_t(linear_forward(attn, m.w1));
+  h = tensor_gelu(h_pre);
+  logits = unwrap_t(linear_forward(h, m.w2));
+  loss = cross_entropy_loss(logits, targets) else #shapeMismatch -> 99.0 else #outOfBounds -> 99.0;
+  dlogits = unwrap_t(cross_entropy_vjp(logits, targets));
+  g2 = unwrap_lg(linear_vjp(h, m.w2, dlogits), h, m.w2);
+  dh_pre = unwrap_t(gelu_vjp(h_pre, g2.dx));
+  g1 = unwrap_lg(linear_vjp(attn, m.w1, dh_pre), attn, m.w1);
+  gs = unwrap_sg(sdpa_vjp(q, k, v, false, g1.dx), q, k, v);
+  gq = unwrap_lg(linear_vjp(x, m.wq, gs.dq), x, m.wq);
+  gk = unwrap_lg(linear_vjp(x, m.wk, gs.dk), x, m.wk);
+  gv = unwrap_lg(linear_vjp(x, m.wv, gs.dv), x, m.wv);
+  nwq, nqws, nqbs = step_linear(m.wq, gq.dw, gq.db, os.wq_w, os.wq_b, cfg);
+  nwk, nkws, nkbs = step_linear(m.wk, gk.dw, gk.db, os.wk_w, os.wk_b, cfg);
+  nwv, nvws, nvbs = step_linear(m.wv, gv.dw, gv.db, os.wv_w, os.wv_b, cfg);
+  nw1, n1ws, n1bs = step_linear(m.w1, g1.dw, g1.db, os.w1_w, os.w1_b, cfg);
+  nw2, n2ws, n2bs = step_linear(m.w2, g2.dw, g2.db, os.w2_w, os.w2_b, cfg);
+  nm = TinyAttnMlp(wq: nwq, wk: nwk, wv: nwv, w1: nw1, w2: nw2);
+  nos = TinyOptState(
+    wq_w: nqws,
+    wq_b: nqbs,
+    wk_w: nkws,
+    wk_b: nkbs,
+    wv_w: nvws,
+    wv_b: nvbs,
+    w1_w: n1ws,
+    w1_b: n1bs,
+    w2_w: n2ws,
+    w2_b: n2bs,
+  );
+  (loss, nm, nos)
+}
+
+/// Verifies deterministic convergence of a tiny Attention + GELU-MLP model over 25 AdamW steps.
+test_tiny_mlp_attention_convergence() -> bool {
+  x = unwrap_t(tensor_from_data([3, 2], [1.0, 0.2, -1.0, 0.3, 0.2, -1.2]));
+  targets = [0, 1, 1];
+  m0 = TinyAttnMlp(
+    wq: LinearParams(
+      weight: unwrap_t(tensor_from_data([2, 2], [0.4, -0.2, 0.3, 0.5])),
+      bias: unwrap_t(tensor_zeros([2])),
+    ),
+    wk: LinearParams(
+      weight: unwrap_t(tensor_from_data([2, 2], [0.3, 0.4, -0.5, 0.2])),
+      bias: unwrap_t(tensor_zeros([2])),
+    ),
+    wv: LinearParams(
+      weight: unwrap_t(tensor_from_data([2, 2], [0.6, -0.1, 0.2, 0.7])),
+      bias: unwrap_t(tensor_zeros([2])),
+    ),
+    w1: LinearParams(
+      weight: unwrap_t(tensor_from_data([4, 2], [0.5, -0.4, -0.3, 0.6, 0.2, 0.5, -0.6, -0.2])),
+      bias: unwrap_t(tensor_zeros([4])),
+    ),
+    w2: LinearParams(
+      weight: unwrap_t(tensor_from_data([2, 4], [0.3, -0.5, 0.4, -0.2, -0.4, 0.3, -0.2, 0.5])),
+      bias: unwrap_t(tensor_zeros([2])),
+    ),
+  );
+  os0 = TinyOptState(
+    wq_w: adamw_init(4),
+    wq_b: adamw_init(2),
+    wk_w: adamw_init(4),
+    wk_b: adamw_init(2),
+    wv_w: adamw_init(4),
+    wv_b: adamw_init(2),
+    w1_w: adamw_init(8),
+    w1_b: adamw_init(4),
+    w2_w: adamw_init(8),
+    w2_b: adamw_init(2),
+  );
+  cfg = AdamWConfig(lr: 0.12, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.001);
+  run = loop step {
+    initial .m = m0;
+    initial .os = os0;
+    initial .first_loss = 0.0;
+    initial .last_loss = 0.0;
+    while step < 25;
+    loss, nm, nos = train_step(x, targets, m, os, cfg);
+    if step == 0 {
+      first_loss' = loss;
+    };
+    last_loss' = loss;
+    m' = nm;
+    os' = nos;
+  };
+  run.first_loss > 0.4 && run.last_loss < run.first_loss * 0.2 && run.last_loss < 0.1
+}

@@ -1,0 +1,115 @@
+//! Composable functional array transforms (`zed/lib/ml/jax/transforms.zed`, `PortCaps = []`).
+//!
+//! Maps JAX-style `vmap` batching, `scan` recurrences, `grad`, and `value_and_grad` directly onto Zed's pure
+//! higher-order functions and `DotAssign` generation loops with Perceus `RC=1` array updates.
+
+/// Reads `f64` at [idx] from [xs] with default `0.0`.
+get_f64(xs: [f64], idx: int) -> f64 = xs[idx] else #outOfBounds -> 0.0;
+
+/// Reads `[f64]` row at [idx] from [rows] with default `[]`.
+get_row(rows: [[f64]], idx: int) -> [f64] = rows[idx] else #outOfBounds -> [];
+
+/// Updates [xs] at [idx] to [val] while preserving `RC=1` in-place Perceus reuse.
+set_f64(xs: [f64], idx: int, val: f64) -> [f64] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Vectorizing map (`vmap`) lifting scalar function [f] over a 1-D batch [xs].
+vmap_f64(f: f64 -> f64, xs: [f64]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < xs.len;
+  out' = out.push(f(get_f64(xs, i)));
+}.out;
+
+/// Binary vectorizing map (`vmap`) lifting [f] over aligned batches [xs] and [ys].
+vmap2_f64(f: (f64, f64) -> f64, xs: [f64], ys: [f64]) -> [f64] | #shapeMismatch {
+  if xs.len != ys.len { #shapeMismatch } else {
+    loop i {
+      initial .out: [f64] = [];
+      while i < xs.len;
+      out' = out.push(f(get_f64(xs, i), get_f64(ys, i)));
+    }.out
+  }
+}
+
+/// Vectorizing map (`vmap`) lifting vector-to-vector function [f] across leading batch axis of [batch].
+vmap_vec(f: [f64] -> [f64], batch: [[f64]]) -> [[f64]] = loop i {
+  initial .out: [[f64]] = [];
+  while i < batch.len;
+  out' = out.push(f(get_row(batch, i)));
+}.out;
+
+/// Vectorizing map (`vmap`) lifting vector-to-scalar function [f] across leading batch axis of [batch].
+vmap_vec_scalar(f: [f64] -> f64, batch: [[f64]]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < batch.len;
+  out' = out.push(f(get_row(batch, i)));
+}.out;
+
+/// Sequential `lax.scan` recurrence combinator over scalar carry and inputs [xs].
+///
+/// Threads `carry` through `step(carry, x_i) -> (next_carry, y_i)` and returns `(final_carry, ys)`.
+scan_f64(step: (f64, f64) -> (f64, f64), init: f64, xs: [f64]) -> (f64, [f64]) {
+  res = loop i {
+    initial .carry = init;
+    initial .ys: [f64] = [];
+    while i < xs.len;
+    next_c, y = step(carry, get_f64(xs, i));
+    carry' = next_c;
+    ys' = ys.push(y);
+  };
+  (res.carry, res.ys)
+}
+
+/// Sequential `lax.scan` recurrence combinator over vector carry and input sequence [xs].
+///
+/// Threads vector `carry` through `step(carry, x_i) -> (next_carry, y_i)` and returns `(final_carry, ys)`.
+scan_vec(step: ([f64], [f64]) -> ([f64], [f64]), init: [f64], xs: [[f64]]) -> ([f64], [[f64]]) {
+  res = loop i {
+    initial .carry = init;
+    initial .ys: [[f64]] = [];
+    while i < xs.len;
+    next_c, y = step(carry, get_row(xs, i));
+    carry' = next_c;
+    ys' = ys.push(y);
+  };
+  (res.carry, res.ys)
+}
+
+/// Central finite-difference derivative `df/dx` of scalar function [f] at [x] with step [eps].
+grad_fd_f64(f: f64 -> f64, x: f64, eps: f64) -> f64 = (f(x + eps) - f(x - eps)) / (2.0 * eps);
+
+/// Evaluates `(f(x), df/dx)` for scalar function [f] at [x] using central finite differences.
+value_and_grad_f64(f: f64 -> f64, x: f64, eps: f64) -> (f64, f64) = (f(x), grad_fd_f64(f, x, eps));
+
+/// Central finite-difference gradient of scalar function [f] at vector [x] with step [eps].
+grad_fd_vec(f: [f64] -> f64, x: [f64], eps: f64) -> [f64] {
+  inv_2e = 1.0 / (2.0 * eps);
+  loop i {
+    initial .g: [f64] = [];
+    while i < x.len;
+    xi = get_f64(x, i);
+    xp = set_f64(x, i, xi + eps);
+    xm = set_f64(x, i, xi - eps);
+    g' = g.push((f(xp) - f(xm)) * inv_2e);
+  }.g
+}
+
+/// Evaluates `(f(x), grad(f)(x))` for vector-input scalar function [f] at [x].
+value_and_grad_vec(f: [f64] -> f64, x: [f64], eps: f64) -> (f64, [f64]) = (f(x), grad_fd_vec(f, x, eps));
+
+/// Composable `vmap(grad(f))` computing per-example gradients across [batch].
+vmap_grad_vec(f: [f64] -> f64, batch: [[f64]], eps: f64) -> [[f64]] = vmap_vec(
+  (x: [f64]) -> grad_fd_vec(f, x, eps),
+  batch,
+);
+
+/// Maximum absolute discrepancy between [analytic] and [numeric] gradient vectors.
+grad_max_error(analytic: [f64], numeric: [f64]) -> f64 = loop i {
+  initial .mx = 0.0;
+  while i < analytic.len;
+  d = fabs(get_f64(analytic, i) - get_f64(numeric, i));
+  if d > mx {
+    mx' = d;
+  };
+}.mx;

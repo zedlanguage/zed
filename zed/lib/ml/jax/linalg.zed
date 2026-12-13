@@ -1,0 +1,454 @@
+//! Batched linear algebra (`zed/lib/ml/jax/linalg.zed`, `PortCaps = []`).
+//!
+//! Provides deterministic 2-D and batched 3-D matrix multiplication, matvec, transpose, trace, Cholesky
+//! factorization, SPD linear solve, and Modified Gram-Schmidt QR decomposition with explicit `#atom` errors.
+
+import transforms.{get_f64, get_row, set_f64};
+
+/// Dense QR factorization `A = Q @ R` with orthonormal columns in [q] and upper-triangular [r].
+///
+/// ## Fields
+/// - [q]: Orthonormal factor `Q` of shape `[m, n]`.
+/// - [r]: Upper-triangular factor `R` of shape `[n, n]`.
+struct QrResult { q: [[f64]], r: [[f64]] }
+
+/// Reads matrix `[[f64]]` at [idx] from batch [bm] with default `[]`.
+local get_mat(bm: [[[f64]]], idx: int) -> [[f64]] = bm[idx] else #outOfBounds -> [];
+
+/// Reads scalar `m[r][c]` with default `0.0`.
+local mat_at(m: [[f64]], r: int, c: int) -> f64 = get_f64(get_row(m, r), c);
+
+/// Returns `true` iff every row of [m] has length [cols].
+local is_rect(m: [[f64]], cols: int) -> bool = loop i {
+  initial .ok = true;
+  while i < m.len && ok;
+  if get_row(m, i).len != cols {
+    ok' = false;
+  };
+}.ok;
+
+/// Inner product of vectors [a] and [b].
+vec_dot(a: [f64], b: [f64]) -> f64 | #dimensionMismatch {
+  if a.len != b.len { #dimensionMismatch } else {
+    loop i {
+      initial .s = 0.0;
+      while i < a.len;
+      s' = s + get_f64(a, i) * get_f64(b, i);
+    }.s
+  }
+}
+
+/// Batched inner product over aligned vector batches [xs] and [ys].
+bdot(xs: [[f64]], ys: [[f64]]) -> [f64] | #dimensionMismatch {
+  if xs.len != ys.len { #dimensionMismatch } else {
+    res = loop i {
+      initial .ok = true;
+      initial .out: [f64] = [];
+      while i < xs.len && ok;
+      match vec_dot(get_row(xs, i), get_row(ys, i)) {
+        #dimensionMismatch -> {
+          ok' = false;
+        },
+        v -> {
+          out' = out.push(v);
+        },
+      };
+    };
+    if res.ok then res.out else #dimensionMismatch
+  }
+}
+
+/// Transposes rectangular matrix [m].
+mat_transpose(m: [[f64]]) -> [[f64]] | #dimensionMismatch {
+  if m.len == 0 { [] } else {
+    cols = get_row(m, 0).len;
+    if !is_rect(m, cols) { #dimensionMismatch } else {
+      loop c {
+        initial .out: [[f64]] = [];
+        while c < cols;
+        col = loop r {
+          initial .v: [f64] = [];
+          while r < m.len;
+          v' = v.push(mat_at(m, r, c));
+        }.v;
+        out' = out.push(col);
+      }.out
+    }
+  }
+}
+
+/// Batched matrix transpose over [batch].
+btranspose(batch: [[[f64]]]) -> [[[f64]]] | #dimensionMismatch {
+  res = loop i {
+    initial .ok = true;
+    initial .out: [[[f64]]] = [];
+    while i < batch.len && ok;
+    match mat_transpose(get_mat(batch, i)) {
+      #dimensionMismatch -> {
+        ok' = false;
+      },
+      mt -> {
+        out' = out.push(mt);
+      },
+    };
+  };
+  if res.ok then res.out else #dimensionMismatch
+}
+
+/// Computes the trace of square matrix [m].
+mat_trace(m: [[f64]]) -> f64 | #dimensionMismatch {
+  n = m.len;
+  if n == 0 || !is_rect(m, n) { #dimensionMismatch } else {
+    loop i {
+      initial .s = 0.0;
+      while i < n;
+      s' = s + mat_at(m, i, i);
+    }.s
+  }
+}
+
+/// Batched matrix trace over square matrices [batch].
+btrace(batch: [[[f64]]]) -> [f64] | #dimensionMismatch {
+  res = loop i {
+    initial .ok = true;
+    initial .out: [f64] = [];
+    while i < batch.len && ok;
+    match mat_trace(get_mat(batch, i)) {
+      #dimensionMismatch -> {
+        ok' = false;
+      },
+      tr -> {
+        out' = out.push(tr);
+      },
+    };
+  };
+  if res.ok then res.out else #dimensionMismatch
+}
+
+/// Matrix-vector product `a @ x`.
+mat_vec(a: [[f64]], x: [f64]) -> [f64] | #dimensionMismatch {
+  if a.len == 0 || !is_rect(a, x.len) { #dimensionMismatch } else {
+    loop r {
+      initial .out: [f64] = [];
+      while r < a.len;
+      s = loop c {
+        initial .acc = 0.0;
+        while c < x.len;
+        acc' = acc + mat_at(a, r, c) * get_f64(x, c);
+      }.acc;
+      out' = out.push(s);
+    }.out
+  }
+}
+
+/// Batched matrix-vector product over aligned batches [as_] and [xs].
+bmatvec(as_: [[[f64]]], xs: [[f64]]) -> [[f64]] | #dimensionMismatch {
+  if as_.len != xs.len { #dimensionMismatch } else {
+    res = loop i {
+      initial .ok = true;
+      initial .out: [[f64]] = [];
+      while i < as_.len && ok;
+      match mat_vec(get_mat(as_, i), get_row(xs, i)) {
+        #dimensionMismatch -> {
+          ok' = false;
+        },
+        v -> {
+          out' = out.push(v);
+        },
+      };
+    };
+    if res.ok then res.out else #dimensionMismatch
+  }
+}
+
+/// Dense 2-D matrix multiplication `a @ b`.
+mat_mul(a: [[f64]], b: [[f64]]) -> [[f64]] | #dimensionMismatch {
+  if a.len == 0 || b.len == 0 { #dimensionMismatch } else {
+    k = get_row(a, 0).len;
+    n = get_row(b, 0).len;
+    if k != b.len || !is_rect(a, k) || !is_rect(b, n) { #dimensionMismatch } else {
+      loop r {
+        initial .out: [[f64]] = [];
+        while r < a.len;
+        row = loop c {
+          initial .rv: [f64] = [];
+          while c < n;
+          dot = loop p {
+            initial .s = 0.0;
+            while p < k;
+            s' = s + mat_at(a, r, p) * mat_at(b, p, c);
+          }.s;
+          rv' = rv.push(dot);
+        }.rv;
+        out' = out.push(row);
+      }.out
+    }
+  }
+}
+
+/// Batched matrix multiplication over aligned batches [as_] and [bs].
+bmatmul(as_: [[[f64]]], bs: [[[f64]]]) -> [[[f64]]] | #dimensionMismatch {
+  if as_.len != bs.len { #dimensionMismatch } else {
+    res = loop i {
+      initial .ok = true;
+      initial .out: [[[f64]]] = [];
+      while i < as_.len && ok;
+      match mat_mul(get_mat(as_, i), get_mat(bs, i)) {
+        #dimensionMismatch -> {
+          ok' = false;
+        },
+        c -> {
+          out' = out.push(c);
+        },
+      };
+    };
+    if res.ok then res.out else #dimensionMismatch
+  }
+}
+
+/// Lower-triangular Cholesky factor `L` such that `L @ L^T = a` for SPD matrix [a].
+cholesky_2d(a: [[f64]]) -> [[f64]] | #dimensionMismatch | #notPositiveDefinite {
+  n = a.len;
+  if n == 0 || !is_rect(a, n) { #dimensionMismatch } else {
+    res = loop i {
+      initial .ok = true;
+      initial .l_rows: [[f64]] = [];
+      while i < n && ok;
+      row_res = loop j {
+        initial .rok = true;
+        initial .row: [f64] = [];
+        while j < n && rok;
+        if j > i {
+          row' = row.push(0.0);
+        } else if j == i {
+          diag = mat_at(a, i, i)
+            - loop k {
+              initial .s = 0.0;
+              while k < i;
+              v = get_f64(row, k);
+              s' = s + v * v;
+            }.s;
+          if diag <= 1.0e-14 || diag != diag {
+            rok' = false;
+          } else {
+            row' = row.push(sqrt(diag));
+          };
+        } else {
+          lj = get_row(l_rows, j);
+          dot = loop k {
+            initial .s = 0.0;
+            while k < j;
+            s' = s + get_f64(row, k) * get_f64(lj, k);
+          }.s;
+          row' = row.push((mat_at(a, i, j) - dot) / get_f64(lj, j));
+        };
+      };
+      if !row_res.rok {
+        ok' = false;
+      } else {
+        l_rows' = l_rows.push(row_res.row);
+      };
+    };
+    if res.ok then res.l_rows else #notPositiveDefinite
+  }
+}
+
+/// Batched Cholesky factorization over [batch].
+bcholesky(batch: [[[f64]]]) -> [[[f64]]] | #dimensionMismatch | #notPositiveDefinite {
+  res = loop i {
+    initial .err = 0;
+    initial .out: [[[f64]]] = [];
+    while i < batch.len && err == 0;
+    match cholesky_2d(get_mat(batch, i)) {
+      #dimensionMismatch -> {
+        err' = 1;
+      },
+      #notPositiveDefinite -> {
+        err' = 2;
+      },
+      l -> {
+        out' = out.push(l);
+      },
+    };
+  };
+  if res.err == 1 { #dimensionMismatch } else if res.err == 2 { #notPositiveDefinite } else { res.out }
+}
+
+/// Forward substitution solving `L @ y = b` for lower-triangular [l].
+solve_lower(l: [[f64]], b: [f64]) -> [f64] | #dimensionMismatch | #notPositiveDefinite {
+  n = l.len;
+  if n == 0 || b.len != n || !is_rect(l, n) { #dimensionMismatch } else {
+    res = loop i {
+      initial .ok = true;
+      initial .y: [f64] = [];
+      while i < n && ok;
+      d = mat_at(l, i, i);
+      if fabs(d) <= 1.0e-14 {
+        ok' = false;
+      } else {
+        dot = loop j {
+          initial .s = 0.0;
+          while j < i;
+          s' = s + mat_at(l, i, j) * get_f64(y, j);
+        }.s;
+        y' = y.push((get_f64(b, i) - dot) / d);
+      };
+    };
+    if res.ok then res.y else #notPositiveDefinite
+  }
+}
+
+/// Back substitution solving `U @ x = y` for upper-triangular [u].
+solve_upper(u: [[f64]], y: [f64]) -> [f64] | #dimensionMismatch | #notPositiveDefinite {
+  n = u.len;
+  if n == 0 || y.len != n || !is_rect(u, n) { #dimensionMismatch } else {
+    z0 = loop i {
+      initial .out: [f64] = [];
+      while i < n;
+      out' = out.push(0.0);
+    }.out;
+    res = loop step {
+      initial .ok = true;
+      initial .x = z0;
+      while step < n && ok;
+      i = n - 1 - step;
+      d = mat_at(u, i, i);
+      if fabs(d) <= 1.0e-14 {
+        ok' = false;
+      } else {
+        dot = loop j {
+          initial .s = 0.0;
+          while j < n;
+          if j > i {
+            s' = s + mat_at(u, i, j) * get_f64(x, j);
+          };
+        }.s;
+        x' = set_f64(x, i, (get_f64(y, i) - dot) / d);
+      };
+    };
+    if res.ok then res.x else #notPositiveDefinite
+  }
+}
+
+/// Solves SPD linear system `a @ x = b` via Cholesky factorization.
+solve_spd(a: [[f64]], b: [f64]) -> [f64] | #dimensionMismatch | #notPositiveDefinite {
+  match cholesky_2d(a) {
+    #dimensionMismatch -> #dimensionMismatch,
+    #notPositiveDefinite -> #notPositiveDefinite,
+    l -> match solve_lower(l, b) {
+      #dimensionMismatch -> #dimensionMismatch,
+      #notPositiveDefinite -> #notPositiveDefinite,
+      y -> match mat_transpose(l) { #dimensionMismatch -> #dimensionMismatch, lt -> solve_upper(lt, y) },
+    },
+  }
+}
+
+/// Batched SPD linear solve over aligned batches [as_] and [bs].
+bsolve_spd(as_: [[[f64]]], bs: [[f64]]) -> [[f64]] | #dimensionMismatch | #notPositiveDefinite {
+  if as_.len != bs.len { #dimensionMismatch } else {
+    res = loop i {
+      initial .err = 0;
+      initial .out: [[f64]] = [];
+      while i < as_.len && err == 0;
+      match solve_spd(get_mat(as_, i), get_row(bs, i)) {
+        #dimensionMismatch -> {
+          err' = 1;
+        },
+        #notPositiveDefinite -> {
+          err' = 2;
+        },
+        x -> {
+          out' = out.push(x);
+        },
+      };
+    };
+    if res.err == 1 { #dimensionMismatch } else if res.err == 2 { #notPositiveDefinite } else { res.out }
+  }
+}
+
+/// Modified Gram-Schmidt QR decomposition of `a: [m, n]` (`m >= n > 0`).
+qr_mgs(a: [[f64]]) -> QrResult | #dimensionMismatch | #singularMatrix {
+  m = a.len;
+  n = if m > 0 then get_row(a, 0).len else 0;
+  if m == 0 || n == 0 || m < n || !is_rect(a, n) { #dimensionMismatch } else {
+    res = loop j {
+      initial .ok = true;
+      initial .q_cols: [[f64]] = [];
+      initial .r_cols: [[f64]] = [];
+      while j < n && ok;
+      v0 = loop r {
+        initial .col: [f64] = [];
+        while r < m;
+        col' = col.push(mat_at(a, r, j));
+      }.col;
+      orth = loop k {
+        initial .v = v0;
+        initial .r_col: [f64] = [];
+        while k < j;
+        qk = get_row(q_cols, k);
+        rij = loop r {
+          initial .s = 0.0;
+          while r < m;
+          s' = s + get_f64(qk, r) * get_f64(v, r);
+        }.s;
+        v_next = loop r {
+          initial .out: [f64] = [];
+          while r < m;
+          out' = out.push(get_f64(v, r) - rij * get_f64(qk, r));
+        }.out;
+        v' = v_next;
+        r_col' = r_col.push(rij);
+      };
+      norm = sqrt(
+        loop r {
+          initial .s = 0.0;
+          while r < m;
+          vr = get_f64(orth.v, r);
+          s' = s + vr * vr;
+        }.s,
+      );
+      if norm <= 1.0e-14 {
+        ok' = false;
+      } else {
+        qj = loop r {
+          initial .out: [f64] = [];
+          while r < m;
+          out' = out.push(get_f64(orth.v, r) / norm);
+        }.out;
+        rc_full = loop k {
+          initial .rc = orth.r_col.push(norm);
+          while k < n - 1 - j;
+          rc' = rc.push(0.0);
+        }.rc;
+        q_cols' = q_cols.push(qj);
+        r_cols' = r_cols.push(rc_full);
+      };
+    };
+    if !res.ok { #singularMatrix } else {
+      q = mat_transpose(res.q_cols) else #dimensionMismatch -> [];
+      r = mat_transpose(res.r_cols) else #dimensionMismatch -> [];
+      QrResult(q:, r:)
+    }
+  }
+}
+
+/// Batched Modified Gram-Schmidt QR decomposition over [batch].
+bqr_mgs(batch: [[[f64]]]) -> [QrResult] | #dimensionMismatch | #singularMatrix {
+  res = loop i {
+    initial .err = 0;
+    initial .out: [QrResult] = [];
+    while i < batch.len && err == 0;
+    match qr_mgs(get_mat(batch, i)) {
+      #dimensionMismatch -> {
+        err' = 1;
+      },
+      #singularMatrix -> {
+        err' = 2;
+      },
+      qr -> {
+        out' = out.push(qr);
+      },
+    };
+  };
+  if res.err == 1 { #dimensionMismatch } else if res.err == 2 { #singularMatrix } else { res.out }
+}

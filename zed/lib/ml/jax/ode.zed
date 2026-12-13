@@ -1,0 +1,61 @@
+//! Deterministic 4th-order Runge-Kutta (RK4) ODE integrator (`zed/lib/ml/jax/ode.zed`, `PortCaps = []`).
+//!
+//! Composes directly with `vmap_vec` for batched ensemble ODE integration over pure vector fields
+//! `rhs(t, y) -> dy/dt`.
+
+import transforms.{get_f64, vmap_vec};
+
+/// Trajectory result returned by [odeint_rk4].
+///
+/// ## Fields
+/// - [t_final]: Final integration time `t0 + steps * dt`.
+/// - [y_final]: State vector at [t_final].
+/// - [trajectory]: Full state history of length `steps + 1` including initial state `y0`.
+struct OdeResult { t_final: f64, y_final: [f64], trajectory: [[f64]] }
+
+/// Vector linear combination `a + scale * b`.
+local vec_axpy(a: [f64], b: [f64], scale: f64) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < a.len;
+  out' = out.push(get_f64(a, i) + scale * get_f64(b, i));
+}.out;
+
+/// Performs one classical 4th-order Runge-Kutta step from `(t, y)` over step size [dt].
+rk4_step(rhs: (f64, [f64]) -> [f64], t: f64, y: [f64], dt: f64) -> [f64] {
+  half = 0.5 * dt;
+  k1 = rhs(t, y);
+  k2 = rhs(t + half, vec_axpy(y, k1, half));
+  k3 = rhs(t + half, vec_axpy(y, k2, half));
+  k4 = rhs(t + dt, vec_axpy(y, k3, dt));
+  w = dt / 6.0;
+  loop i {
+    initial .out: [f64] = [];
+    while i < y.len;
+    inc = get_f64(k1, i) + 2.0 * get_f64(k2, i) + 2.0 * get_f64(k3, i) + get_f64(k4, i);
+    out' = out.push(get_f64(y, i) + w * inc);
+  }.out
+}
+
+/// Integrates `dy/dt = rhs(t, y)` from [y0] at [t0] for [steps] fixed steps of size [dt].
+odeint_rk4(rhs: (f64, [f64]) -> [f64], y0: [f64], t0: f64, dt: f64, steps: int[0..]) -> OdeResult {
+  res = loop i {
+    initial .t = t0;
+    initial .y = y0;
+    initial .traj: [[f64]] = [y0];
+    while i < steps;
+    y_next = rk4_step(rhs, t, y, dt);
+    t' = t0 + f64(i + 1) * dt;
+    y' = y_next;
+    traj' = traj.push(y_next);
+  };
+  OdeResult(t_final: res.t, y_final: res.y, trajectory: res.traj)
+}
+
+/// Batched `vmap`-style RK4 integration returning final states for each initial condition in [batch_y0].
+vmap_odeint_rk4(
+  rhs: (f64, [f64]) -> [f64],
+  batch_y0: [[f64]],
+  t0: f64,
+  dt: f64,
+  steps: int[0..],
+) -> [[f64]] = vmap_vec((y0: [f64]) -> odeint_rk4(rhs, y0, t0, dt, steps).y_final, batch_y0);

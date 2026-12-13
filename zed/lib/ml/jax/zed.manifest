@@ -1,0 +1,9 @@
+// Pure-Zed JAX flagship reference library manifest (`PortCaps = []`).
+// Declares zero ambient host capabilities; all functional transforms (`vmap`, `scan`,
+// `grad`, `value_and_grad`), RK4 ODE integrators, and batched linear algebra kernels
+// map directly onto Zed's pure functions and `DotAssign` loops.
+
+version = "0.1.0";
+compiler = "0.1.0";
+cprefix = "zedjax";
+options = "deterministic";

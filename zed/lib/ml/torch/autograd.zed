@@ -1,0 +1,449 @@
+//! Autograd & gradient verification primitives (`zed/lib/ml/torch/autograd.zed`, `PortCaps = []`).
+//!
+//! Provides central finite-difference gradient/Jacobian/JVP evaluators, VJP transpose-identity checkers
+//! (`|<J v, u> - <v, J^T u>|`), and analytic reverse-mode VJPs for Linear, LayerNorm, GELU, SiLU,
+//! CrossEntropy, and Scaled Dot-Product Attention.
+
+import nn.{LayerNormParams, LinearParams, gelu_deriv_f64, online_softmax_rows, silu_deriv_f64};
+
+import tensor.{
+  Tensor,
+  contiguous_strides,
+  get_f64,
+  get_int,
+  set_f64,
+  tensor_contiguous,
+  tensor_flat_offset,
+  tensor_numel,
+};
+
+/// Analytic gradients for a `LinearParams` layer.
+///
+/// ## Fields
+/// - [dx]: Gradient with respect to input `x`.
+/// - [dw]: Gradient with respect to `weight`.
+/// - [db]: Gradient with respect to `bias`.
+struct LinearGrad { dx: Tensor, dw: Tensor, db: Tensor }
+
+/// Analytic gradients for a `LayerNormParams` layer.
+///
+/// ## Fields
+/// - [dx]: Gradient with respect to input `x`.
+/// - [dgamma]: Gradient with respect to `gamma`.
+/// - [dbeta]: Gradient with respect to `beta`.
+struct LayerNormGrad { dx: Tensor, dgamma: Tensor, dbeta: Tensor }
+
+/// Analytic gradients for Scaled Dot-Product Attention inputs.
+///
+/// ## Fields
+/// - [dq]: Gradient with respect to query `q`.
+/// - [dk]: Gradient with respect to key `k`.
+/// - [dv]: Gradient with respect to value `v`.
+struct SdpaGrad { dq: Tensor, dk: Tensor, dv: Tensor }
+
+/// Central finite-difference gradient of scalar function [f] at vector [x] with step [eps].
+fd_grad_vec(f: [f64] -> f64, x: [f64], eps: f64) -> [f64] {
+  inv_2e = 1.0 / (2.0 * eps);
+  loop i {
+    initial .g: [f64] = [];
+    while i < x.len;
+    xi = get_f64(x, i);
+    xp = set_f64(x, i, xi + eps);
+    xm = set_f64(x, i, xi - eps);
+    g' = g.push((f(xp) - f(xm)) * inv_2e);
+  }.g
+}
+
+/// Central finite-difference forward directional derivative (JVP) of [f] at [x] along [v].
+fd_jvp(f: [f64] -> [f64], x: [f64], v: [f64], eps: f64) -> [f64] {
+  inv_2e = 1.0 / (2.0 * eps);
+  xp = loop i {
+    initial .out: [f64] = [];
+    while i < x.len;
+    out' = out.push(get_f64(x, i) + eps * get_f64(v, i));
+  }.out;
+  xm = loop i {
+    initial .out: [f64] = [];
+    while i < x.len;
+    out' = out.push(get_f64(x, i) - eps * get_f64(v, i));
+  }.out;
+  fp = f(xp);
+  fm = f(xm);
+  loop i {
+    initial .out: [f64] = [];
+    while i < fp.len;
+    out' = out.push((get_f64(fp, i) - get_f64(fm, i)) * inv_2e);
+  }.out
+}
+
+/// Central finite-difference dense Jacobian matrix `J[i][j] = df_i / dx_j` of [f] at [x].
+fd_jacobian(f: [f64] -> [f64], x: [f64], eps: f64) -> [[f64]] {
+  inv_2e = 1.0 / (2.0 * eps);
+  y0 = f(x);
+  m = y0.len;
+  n = x.len;
+  cols = loop j {
+    initial .cs: [[f64]] = [];
+    while j < n;
+    xj = get_f64(x, j);
+    fp = f(set_f64(x, j, xj + eps));
+    fm = f(set_f64(x, j, xj - eps));
+    col = loop i {
+      initial .out: [f64] = [];
+      while i < m;
+      out' = out.push((get_f64(fp, i) - get_f64(fm, i)) * inv_2e);
+    }.out;
+    cs' = cs.push(col);
+  }.cs;
+  loop i {
+    initial .rows: [[f64]] = [];
+    while i < m;
+    row = loop j {
+      initial .out: [f64] = [];
+      while j < n;
+      c = cols[j] else #outOfBounds -> [];
+      out' = out.push(get_f64(c, i));
+    }.out;
+    rows' = rows.push(row);
+  }.rows
+}
+
+/// Inner product of equal-length vectors [a] and [b].
+vec_dot(a: [f64], b: [f64]) -> f64 = loop i {
+  initial .s = 0.0;
+  while i < a.len;
+  s' = s + get_f64(a, i) * get_f64(b, i);
+}.s;
+
+/// Maximum absolute elementwise difference between vectors [a] and [b].
+vec_max_abs_diff(a: [f64], b: [f64]) -> f64 = loop i {
+  initial .mx = 0.0;
+  while i < a.len;
+  d = fabs(get_f64(a, i) - get_f64(b, i));
+  if d > mx {
+    mx' = d;
+  };
+}.mx;
+
+/// Computes the VJP/JVP transpose identity residual `|<J v, u> - <v, J^T u>|`.
+vjp_transpose_error(jv: [f64], u: [f64], v: [f64], jtu: [f64]) -> f64 = fabs(
+  vec_dot(jv, u) - vec_dot(v, jtu),
+);
+
+/// Reverse-mode VJP for `gelu_f64` applied elementwise to [x] with upstream cotangent [dy].
+gelu_vjp(x: Tensor, dy: Tensor) -> Tensor | #shapeMismatch {
+  n = tensor_numel(x);
+  if n != tensor_numel(dy) { #shapeMismatch } else {
+    buf = loop i {
+      initial .out: [f64] = [];
+      while i < n;
+      xv = get_f64(x.data, tensor_flat_offset(x, i));
+      gv = get_f64(dy.data, tensor_flat_offset(dy, i));
+      out' = out.push(gv * gelu_deriv_f64(xv));
+    }.out;
+    Tensor(shape: x.shape, strides: contiguous_strides(x.shape), offset: 0, data: buf)
+  }
+}
+
+/// Reverse-mode VJP for `silu_f64` applied elementwise to [x] with upstream cotangent [dy].
+silu_vjp(x: Tensor, dy: Tensor) -> Tensor | #shapeMismatch {
+  n = tensor_numel(x);
+  if n != tensor_numel(dy) { #shapeMismatch } else {
+    buf = loop i {
+      initial .out: [f64] = [];
+      while i < n;
+      xv = get_f64(x.data, tensor_flat_offset(x, i));
+      gv = get_f64(dy.data, tensor_flat_offset(dy, i));
+      out' = out.push(gv * silu_deriv_f64(xv));
+    }.out;
+    Tensor(shape: x.shape, strides: contiguous_strides(x.shape), offset: 0, data: buf)
+  }
+}
+
+/// Reverse-mode VJP for an affine layer `y = x @ p.weight^T + p.bias`.
+linear_vjp(x: Tensor, p: LinearParams, dy: Tensor) -> LinearGrad | #shapeMismatch {
+  if x.shape.len != 2 || p.weight.shape.len != 2 || dy.shape.len != 2 { #shapeMismatch } else {
+    batch = get_int(x.shape, 0);
+    in_f = get_int(x.shape, 1);
+    out_f = get_int(p.weight.shape, 0);
+    if get_int(p.weight.shape, 1) != in_f || get_int(dy.shape, 0) != batch || get_int(dy.shape, 1) != out_f {
+      #shapeMismatch
+    } else {
+      xc = tensor_contiguous(x);
+      wc = tensor_contiguous(p.weight);
+      dyc = tensor_contiguous(dy);
+      dx_buf = loop idx {
+        initial .out: [f64] = [];
+        while idx < batch * in_f;
+        r = idx div in_f else #divByZero -> 0;
+        k = idx mod in_f else #divByZero -> 0;
+        acc = loop c {
+          initial .s = 0.0;
+          while c < out_f;
+          s' = s + get_f64(dyc.data, r * out_f + c) * get_f64(wc.data, c * in_f + k);
+        }.s;
+        out' = out.push(acc);
+      }.out;
+      dw_buf = loop idx {
+        initial .out: [f64] = [];
+        while idx < out_f * in_f;
+        c = idx div in_f else #divByZero -> 0;
+        k = idx mod in_f else #divByZero -> 0;
+        acc = loop r {
+          initial .s = 0.0;
+          while r < batch;
+          s' = s + get_f64(dyc.data, r * out_f + c) * get_f64(xc.data, r * in_f + k);
+        }.s;
+        out' = out.push(acc);
+      }.out;
+      db_buf = loop c {
+        initial .out: [f64] = [];
+        while c < out_f;
+        acc = loop r {
+          initial .s = 0.0;
+          while r < batch;
+          s' = s + get_f64(dyc.data, r * out_f + c);
+        }.s;
+        out' = out.push(acc);
+      }.out;
+      LinearGrad(
+        dx: Tensor(shape: [batch, in_f], strides: [in_f, 1], offset: 0, data: dx_buf),
+        dw: Tensor(shape: [out_f, in_f], strides: [in_f, 1], offset: 0, data: dw_buf),
+        db: Tensor(shape: [out_f], strides: [1], offset: 0, data: db_buf),
+      )
+    }
+  }
+}
+
+/// Reverse-mode VJP for row-wise LayerNorm over `x: [batch, d]`.
+layernorm_vjp(x: Tensor, p: LayerNormParams, dy: Tensor) -> LayerNormGrad | #shapeMismatch {
+  if x.shape.len != 2 || dy.shape.len != 2 { #shapeMismatch } else {
+    batch = get_int(x.shape, 0);
+    d = get_int(x.shape, 1);
+    if d <= 0
+      || get_int(dy.shape, 0) != batch
+      || get_int(dy.shape, 1) != d
+      || get_int(p.gamma.shape, 0) != d { #shapeMismatch } else {
+      xc = tensor_contiguous(x);
+      dyc = tensor_contiguous(dy);
+      gc = tensor_contiguous(p.gamma);
+      df = f64(d);
+      z0 = loop j {
+        initial .out: [f64] = [];
+        while j < d;
+        out' = out.push(0.0);
+      }.out;
+      res = loop r {
+        initial .dx: [f64] = [];
+        initial .dg = z0;
+        initial .db = z0;
+        while r < batch;
+        base = r * d;
+        mean = loop j {
+          initial .s = 0.0;
+          while j < d;
+          s' = s + get_f64(xc.data, base + j);
+        }.s
+          / df;
+        var = loop j {
+          initial .s = 0.0;
+          while j < d;
+          diff = get_f64(xc.data, base + j) - mean;
+          s' = s + diff * diff;
+        }.s
+          / df;
+        inv_std = 1.0 / sqrt(var + p.eps);
+        sums = loop j {
+          initial .s1 = 0.0;
+          initial .s2 = 0.0;
+          while j < d;
+          xh = (get_f64(xc.data, base + j) - mean) * inv_std;
+          dyg = get_f64(dyc.data, base + j) * get_f64(gc.data, j);
+          s1' = s1 + dyg;
+          s2' = s2 + dyg * xh;
+        };
+        row_up = loop j {
+          initial .dx_acc = dx;
+          initial .dg_acc = dg;
+          initial .db_acc = db;
+          while j < d;
+          xh = (get_f64(xc.data, base + j) - mean) * inv_std;
+          dyv = get_f64(dyc.data, base + j);
+          dyg = dyv * get_f64(gc.data, j);
+          dxv = inv_std / df * (df * dyg - sums.s1 - xh * sums.s2);
+          dx_acc' = dx_acc.push(dxv);
+          dg_acc' = set_f64(dg_acc, j, get_f64(dg_acc, j) + dyv * xh);
+          db_acc' = set_f64(db_acc, j, get_f64(db_acc, j) + dyv);
+        };
+        dx' = row_up.dx_acc;
+        dg' = row_up.dg_acc;
+        db' = row_up.db_acc;
+      };
+      LayerNormGrad(
+        dx: Tensor(shape: [batch, d], strides: [d, 1], offset: 0, data: res.dx),
+        dgamma: Tensor(shape: [d], strides: [1], offset: 0, data: res.dg),
+        dbeta: Tensor(shape: [d], strides: [1], offset: 0, data: res.db),
+      )
+    }
+  }
+}
+
+/// Analytic gradient of mean cross-entropy loss with respect to `logits: [n, c]`.
+cross_entropy_vjp(logits: Tensor, targets: [int]) -> Tensor | #shapeMismatch | #outOfBounds {
+  if logits.shape.len != 2 { #shapeMismatch } else {
+    n = get_int(logits.shape, 0);
+    c = get_int(logits.shape, 1);
+    if n <= 0 || c <= 0 || targets.len != n { #shapeMismatch } else {
+      match online_softmax_rows(logits) {
+        #shapeMismatch -> #shapeMismatch,
+        probs -> {
+          inv_n = 1.0 / f64(n);
+          res = loop r {
+            initial .ok = true;
+            initial .out: [f64] = [];
+            while r < n && ok;
+            tgt = get_int(targets, r);
+            if tgt < 0 || tgt >= c {
+              ok' = false;
+            } else {
+              out' = loop j {
+                initial .acc = out;
+                while j < c;
+                p = get_f64(probs.data, r * c + j);
+                g = (if j == tgt then p - 1.0 else p) * inv_n;
+                acc' = acc.push(g);
+              }.acc;
+            };
+          };
+          if res.ok { Tensor(shape: [n, c], strides: [c, 1], offset: 0, data: res.out) } else { #outOfBounds }
+        },
+      }
+    }
+  }
+}
+
+/// Computes attention weights `attn: [sq, sk]` for scaled dot-product attention.
+local sdpa_weights(qc: [f64], kc: [f64], sq: int, sk: int, dk: int, causal: bool) -> Tensor | #shapeMismatch {
+  scale = 1.0 / sqrt(f64(dk));
+  buf = loop idx {
+    initial .out: [f64] = [];
+    while idx < sq * sk;
+    i = idx div sk else #divByZero -> 0;
+    j = idx mod sk else #divByZero -> 0;
+    val = if causal && j > i { -1.0e9 } else {
+      loop p {
+        initial .s = 0.0;
+        while p < dk;
+        s' = s + get_f64(qc, i * dk + p) * get_f64(kc, j * dk + p);
+      }.s
+        * scale
+    };
+    out' = out.push(val);
+  }.out;
+  online_softmax_rows(Tensor(shape: [sq, sk], strides: [sk, 1], offset: 0, data: buf))
+}
+
+/// Computes scaled pre-softmax score gradients `dS: [sq, sk]` for SDPA backward.
+local sdpa_dscores(attn_data: [f64], vc_data: [f64], dyc_data: [f64], dims: [int], causal: bool) -> [f64] {
+  sq = get_int(dims, 0);
+  sk = get_int(dims, 1);
+  dk = get_int(dims, 2);
+  dv = get_int(dims, 3);
+  scale = 1.0 / sqrt(f64(dk));
+  loop i {
+    initial .out: [f64] = [];
+    while i < sq;
+    da_row = loop j {
+      initial .rs: [f64] = [];
+      while j < sk;
+      dval = loop d {
+        initial .s = 0.0;
+        while d < dv;
+        s' = s + get_f64(dyc_data, i * dv + d) * get_f64(vc_data, j * dv + d);
+      }.s;
+      rs' = rs.push(dval);
+    }.rs;
+    dot_ad = loop j {
+      initial .s = 0.0;
+      while j < sk;
+      s' = s + get_f64(attn_data, i * sk + j) * get_f64(da_row, j);
+    }.s;
+    out' = loop j {
+      initial .acc = out;
+      while j < sk;
+      a_ij = get_f64(attn_data, i * sk + j);
+      ds = if causal && j > i then 0.0 else a_ij * (get_f64(da_row, j) - dot_ad) * scale;
+      acc' = acc.push(ds);
+    }.acc;
+  }.out
+}
+
+/// Computes `dV = attn^T @ dY` for SDPA backward.
+local sdpa_dv(attn_data: [f64], dyc_data: [f64], sq: int, sk: int, dv: int) -> [f64] = loop idx {
+  initial .out: [f64] = [];
+  while idx < sk * dv;
+  j = idx div dv else #divByZero -> 0;
+  d = idx mod dv else #divByZero -> 0;
+  acc = loop i {
+    initial .s = 0.0;
+    while i < sq;
+    s' = s + get_f64(attn_data, i * sk + j) * get_f64(dyc_data, i * dv + d);
+  }.s;
+  out' = out.push(acc);
+}.out;
+
+/// Reverse-mode VJP for Scaled Dot-Product Attention with upstream cotangent `dy: [sq, dv]`.
+sdpa_vjp(q: Tensor, k: Tensor, v: Tensor, causal: bool, dy: Tensor) -> SdpaGrad | #shapeMismatch {
+  if q.shape.len != 2 || k.shape.len != 2 || v.shape.len != 2 || dy.shape.len != 2 { #shapeMismatch } else {
+    sq = get_int(q.shape, 0);
+    dk = get_int(q.shape, 1);
+    sk = get_int(k.shape, 0);
+    dv = get_int(v.shape, 1);
+    if dk <= 0
+      || get_int(k.shape, 1) != dk
+      || get_int(v.shape, 0) != sk
+      || get_int(dy.shape, 0) != sq
+      || get_int(dy.shape, 1) != dv { #shapeMismatch } else {
+      qc = tensor_contiguous(q);
+      kc = tensor_contiguous(k);
+      vc = tensor_contiguous(v);
+      dyc = tensor_contiguous(dy);
+      match sdpa_weights(qc.data, kc.data, sq, sk, dk, causal) {
+        #shapeMismatch -> #shapeMismatch,
+        attn -> {
+          dv_buf = sdpa_dv(attn.data, dyc.data, sq, sk, dv);
+          ds_buf = sdpa_dscores(attn.data, vc.data, dyc.data, [sq, sk, dk, dv], causal);
+          dq_buf = loop idx {
+            initial .out: [f64] = [];
+            while idx < sq * dk;
+            i = idx div dk;
+            p = idx mod dk;
+            acc = loop j {
+              initial .s = 0.0;
+              while j < sk;
+              s' = s + get_f64(ds_buf, i * sk + j) * get_f64(kc.data, j * dk + p);
+            }.s;
+            out' = out.push(acc);
+          }.out;
+          dk_buf = loop idx {
+            initial .out: [f64] = [];
+            while idx < sk * dk;
+            j = idx div dk;
+            p = idx mod dk;
+            acc = loop i {
+              initial .s = 0.0;
+              while i < sq;
+              s' = s + get_f64(ds_buf, i * sk + j) * get_f64(qc.data, i * dk + p);
+            }.s;
+            out' = out.push(acc);
+          }.out;
+          SdpaGrad(
+            dq: Tensor(shape: [sq, dk], strides: [dk, 1], offset: 0, data: dq_buf),
+            dk: Tensor(shape: [sk, dk], strides: [dk, 1], offset: 0, data: dk_buf),
+            dv: Tensor(shape: [sk, dv], strides: [dv, 1], offset: 0, data: dv_buf),
+          )
+        },
+      }
+    }
+  }
+}

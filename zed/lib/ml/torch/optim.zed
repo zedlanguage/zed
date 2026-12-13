@@ -1,0 +1,86 @@
+//! Deterministic AdamW optimizer (`zed/lib/ml/torch/optim.zed`, `PortCaps = []`).
+//!
+//! Implements decoupled weight decay with bias-corrected exponential moving averages of first (`m`) and
+//! second (`v`) gradient moments over flat IEEE-754 parameter buffers.
+
+import tensor.{Tensor, contiguous_strides, get_f64, shapes_equal, tensor_contiguous, tensor_numel};
+
+/// Hyperparameters for the decoupled-weight-decay AdamW optimizer.
+///
+/// ## Fields
+/// - [lr]: Learning rate (`> 0.0`).
+/// - [beta1]: First-moment exponential decay rate (typically `0.9`).
+/// - [beta2]: Second-moment exponential decay rate (typically `0.999`).
+/// - [eps]: Numerical stability denominator constant (typically `1.0e-8`).
+/// - [weight_decay]: Decoupled L2 weight decay coefficient.
+struct AdamWConfig { lr: f64, beta1: f64, beta2: f64, eps: f64, weight_decay: f64 }
+
+/// Per-tensor optimizer state holding step counter and moment vectors.
+///
+/// ## Fields
+/// - [step]: Completed optimization step count (`>= 0`).
+/// - [m]: First-moment running average buffer.
+/// - [v]: Second-moment running average buffer.
+struct AdamWState { step: int, m: [f64], v: [f64] }
+
+/// Computes integer power `base^exp` for non-negative [exp] via binary exponentiation.
+local pow_f64_int(base: f64, exp: int) -> f64 = loop {
+  initial .acc = 1.0;
+  initial b = base;
+  initial e = exp;
+  while e > 0;
+  if bitAnd(e, 1) == 1 {
+    acc' = acc * b;
+  };
+  b' = b * b;
+  e' = shr(e, 1);
+}.acc;
+
+/// Initializes zeroed [AdamWState] for a parameter tensor with [numel] elements.
+adamw_init(numel: int[0..]) -> AdamWState {
+  zeros = loop i {
+    initial .out: [f64] = [];
+    while i < numel;
+    out' = out.push(0.0);
+  }.out;
+  AdamWState(step: 0, m: zeros, v: zeros)
+}
+
+/// Applies one deterministic AdamW update step to [params] using [grad], [st], and [cfg].
+adamw_step(params: Tensor, grad: Tensor, st: AdamWState, cfg: AdamWConfig) -> (Tensor, AdamWState)
+  | #shapeMismatch {
+  n = tensor_numel(params);
+  if !shapes_equal(params.shape, grad.shape) || st.m.len != n || st.v.len != n { #shapeMismatch } else {
+    pc = tensor_contiguous(params);
+    gc = tensor_contiguous(grad);
+    t = st.step + 1;
+    bc1 = 1.0 - pow_f64_int(cfg.beta1, t);
+    bc2 = 1.0 - pow_f64_int(cfg.beta2, t);
+    one_m_b1 = 1.0 - cfg.beta1;
+    one_m_b2 = 1.0 - cfg.beta2;
+    decay = 1.0 - cfg.lr * cfg.weight_decay;
+    upd = loop i {
+      initial .p_out: [f64] = [];
+      initial .m_out: [f64] = [];
+      initial .v_out: [f64] = [];
+      while i < n;
+      p = get_f64(pc.data, i);
+      g = get_f64(gc.data, i);
+      m_next = cfg.beta1 * get_f64(st.m, i) + one_m_b1 * g;
+      v_next = cfg.beta2 * get_f64(st.v, i) + one_m_b2 * g * g;
+      m_hat = m_next / bc1;
+      v_hat = v_next / bc2;
+      p_next = p * decay - cfg.lr * m_hat / (sqrt(v_hat) + cfg.eps);
+      p_out' = p_out.push(p_next);
+      m_out' = m_out.push(m_next);
+      v_out' = v_out.push(v_next);
+    };
+    next_params = Tensor(
+      shape: params.shape,
+      strides: contiguous_strides(params.shape),
+      offset: 0,
+      data: upd.p_out,
+    );
+    (next_params, AdamWState(step: t, m: upd.m_out, v: upd.v_out))
+  }
+}

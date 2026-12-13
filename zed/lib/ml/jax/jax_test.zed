@@ -1,0 +1,204 @@
+//! Deterministic pure-Zed test suite for `zed/lib/ml/jax/` (`PortCaps = []`).
+//!
+//! Verifies `vmap`-style batching (including composable `vmap(grad(f))` per-example gradients), `scan`
+//! recurrence combinators (prefix sums & linear state-space models), native Zed `grad`/`jvp`/`vjp` vs
+//! finite-difference `grad_fd` and `value_and_grad`, RK4 ODE accuracy & `O(h^4)` convergence, and batched
+//! linear algebra (`bmatmul`, `bmatvec`, `btranspose`, `btrace`, `bcholesky`, `bsolve_spd`, `bqr_mgs`).
+
+import linalg.{
+  QrResult,
+  bcholesky,
+  bdot,
+  bmatmul,
+  bmatvec,
+  bqr_mgs,
+  bsolve_spd,
+  btrace,
+  btranspose,
+  mat_mul,
+  mat_transpose,
+};
+
+import ode.{odeint_rk4, vmap_odeint_rk4};
+
+import transforms.{
+  get_f64,
+  get_row,
+  grad_fd_f64,
+  grad_fd_vec,
+  grad_max_error,
+  scan_f64,
+  scan_vec,
+  value_and_grad_f64,
+  value_and_grad_vec,
+  vmap2_f64,
+  vmap_f64,
+  vmap_grad_vec,
+  vmap_vec,
+  vmap_vec_scalar,
+};
+
+/// Returns `true` iff `|a - b| <= tol`.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Maximum elementwise absolute difference between two equal-shaped matrices.
+local mat_max_diff(a: [[f64]], b: [[f64]]) -> f64 = loop r {
+  initial .mx = 0.0;
+  while r < a.len;
+  ra = get_row(a, r);
+  rb = get_row(b, r);
+  mx' = loop c {
+    initial .m = mx;
+    while c < ra.len;
+    d = fabs(get_f64(ra, c) - get_f64(rb, c));
+    if d > m {
+      m' = d;
+    };
+  }.m;
+}.mx;
+
+/// Smooth scalar function `sin(x) * exp(0.5 * x) + x^2` for native AD vs FD check.
+local scalar_obj(x: f64) -> f64 = sin(x) * exp(0.5 * x) + x * x;
+
+/// Quadratic form `0.5 * (2 x0^2 + 3 x1^2) + x0 * x1` for vector gradient & `vmap(grad)` tests.
+local quad_obj(x: [f64]) -> f64 {
+  x0 = get_f64(x, 0);
+  x1 = get_f64(x, 1);
+  x0 * x0 + 1.5 * x1 * x1 + x0 * x1
+}
+
+/// Verifies `vmap` over scalar, binary, vector, and `vmap(grad(f))` per-example gradients.
+test_vmap_and_vmap_grad() -> bool {
+  sq = vmap_f64((x: f64) -> x * x + 1.0, [1.0, 2.0, 3.0]);
+  added = vmap2_f64((a: f64, b: f64) -> a + 2.0 * b, [1.0, 2.0], [3.0, 4.0]) else #shapeMismatch -> [];
+  bad = match vmap2_f64((a: f64, b: f64) -> a + b, [1.0], [1.0, 2.0]) { #shapeMismatch -> true, _v -> false };
+  batch = [[1.0, 2.0], [-1.5, 0.5], [0.25, -2.0]];
+  scaled = vmap_vec((v: [f64]) -> [get_f64(v, 0) * 2.0, get_f64(v, 1) + 1.0], batch);
+  vals = vmap_vec_scalar(quad_obj, batch);
+  per_ex_g = vmap_grad_vec(quad_obj, batch, 1.0e-6);
+  g0 = get_row(per_ex_g, 0);
+  g1 = get_row(per_ex_g, 1);
+  close(get_f64(sq, 2), 10.0, 1.0e-12)
+    && close(get_f64(added, 1), 10.0, 1.0e-12)
+    && bad
+    && close(get_f64(get_row(scaled, 1), 0), -3.0, 1.0e-12)
+    && close(get_f64(vals, 0), 9.0, 1.0e-12)
+    && close(get_f64(g0, 0), 4.0, 1.0e-6)
+    && close(get_f64(g0, 1), 7.0, 1.0e-6)
+    && close(get_f64(g1, 0), -2.5, 1.0e-6)
+    && close(get_f64(g1, 1), 0.0, 1.0e-6)
+}
+
+/// Verifies `scan_f64` (prefix sum & EMA state-space recurrence) and `scan_vec`.
+test_scan_recurrences() -> bool {
+  c_sum, ys_sum = scan_f64((acc: f64, x: f64) -> (acc + x, acc + x), 0.0, [1.0, 2.0, 3.0, 4.0]);
+  c_ema, ys_ema = scan_f64(
+    (s: f64, u: f64) -> {
+      ns = 0.5 * s + 0.5 * u;
+      (ns, ns)
+    },
+    0.0,
+    [2.0, 2.0, 2.0],
+  );
+  c_vec, ys_vec = scan_vec(
+    (st: [f64], inp: [f64]) -> {
+      a = get_f64(st, 0) + get_f64(inp, 0);
+      b = get_f64(st, 1) + a;
+      ([a, b], [a, b])
+    },
+    [0.0, 0.0],
+    [[1.0], [2.0], [3.0]],
+  );
+  close(c_sum, 10.0, 1.0e-12)
+    && close(get_f64(ys_sum, 2), 6.0, 1.0e-12)
+    && close(c_ema, 1.75, 1.0e-12)
+    && close(get_f64(ys_ema, 1), 1.5, 1.0e-12)
+    && close(get_f64(c_vec, 0), 6.0, 1.0e-12)
+    && close(get_f64(c_vec, 1), 10.0, 1.0e-12)
+    && ys_vec.len == 3
+}
+
+/// Verifies compiler-native Zed `grad`/`jvp`/`vjp` vs `grad_fd` and `value_and_grad`.
+test_grad_and_value_and_grad() -> bool {
+  x = 0.7;
+  g_ad = grad(scalar_obj, x);
+  _, j_ad = jvp(scalar_obj, x, 1.0);
+  y_vjp, g_vjp = vjp(scalar_obj, x, 1.0);
+  y_fd, g_fd = value_and_grad_f64(scalar_obj, x, 1.0e-6);
+  g_fd2 = grad_fd_f64(scalar_obj, x, 1.0e-6);
+  xv = [1.2, -0.8];
+  val_v, gv = value_and_grad_vec(quad_obj, xv, 1.0e-6);
+  an_v = [2.0 * 1.2 - 0.8, 3.0 * -0.8 + 1.2];
+  gv2 = grad_fd_vec(quad_obj, xv, 1.0e-6);
+  close(g_ad, j_ad, 1.0e-12)
+    && close(g_ad, g_vjp, 1.0e-12)
+    && close(y_vjp, y_fd, 1.0e-12)
+    && close(g_ad, g_fd, 1.0e-6)
+    && close(g_fd, g_fd2, 1.0e-12)
+    && close(val_v, quad_obj(xv), 1.0e-12)
+    && grad_max_error(an_v, gv) < 1.0e-6
+    && grad_max_error(gv, gv2) < 1.0e-12
+}
+
+/// Verifies RK4 ODE integrator accuracy, `O(h^4)` convergence order, and batched `vmap_odeint_rk4`.
+test_rk4_ode_and_order() -> bool {
+  decay = (_t: f64, y: [f64]) -> [-2.0 * get_f64(y, 0)];
+  r_coarse = odeint_rk4(decay, [1.0], 0.0, 0.05, 20);
+  r_fine = odeint_rk4(decay, [1.0], 0.0, 0.025, 40);
+  exact_decay = exp(-2.0);
+  err_c = fabs(get_f64(r_coarse.y_final, 0) - exact_decay);
+  err_f = fabs(get_f64(r_fine.y_final, 0) - exact_decay);
+  ratio = err_c / err_f;
+  osc = (_t: f64, y: [f64]) -> [get_f64(y, 1), -get_f64(y, 0)];
+  r_osc = odeint_rk4(osc, [1.0, 0.0], 0.0, 0.05, 40);
+  t_osc = r_osc.t_final;
+  ens = vmap_odeint_rk4(decay, [[1.0], [2.0], [3.0]], 0.0, 0.05, 20);
+  r_coarse.trajectory.len == 21
+    && err_f < 1.0e-7
+    && ratio > 14.0
+    && ratio < 18.0
+    && close(get_f64(r_osc.y_final, 0), cos(t_osc), 1.0e-6)
+    && close(get_f64(r_osc.y_final, 1), -sin(t_osc), 1.0e-6)
+    && close(get_f64(get_row(ens, 2), 0), 3.0 * exact_decay, 1.0e-6)
+}
+
+/// Verifies batched `bmatmul`, `bmatvec`, `btranspose`, `btrace`, `bdot`, `bcholesky`, `bsolve_spd`,
+/// `bqr_mgs`.
+test_batched_linalg() -> bool {
+  a0 = [[4.0, 2.0], [2.0, 3.0]];
+  a1 = [[9.0, 3.0], [3.0, 5.0]];
+  batch_a = [a0, a1];
+  rhs = [[6.0, 5.0], [12.0, 8.0]];
+  trs = btrace(batch_a) else #dimensionMismatch -> [];
+  bt = btranspose(batch_a) else #dimensionMismatch -> [];
+  dots = bdot([[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]) else #dimensionMismatch -> [];
+  chols: [[[f64]]] = bcholesky(batch_a) else #dimensionMismatch -> [] else #notPositiveDefinite -> [];
+  l0 = chols[0] else #outOfBounds -> [];
+  l0t = mat_transpose(l0) else #dimensionMismatch -> [];
+  recon0 = mat_mul(l0, l0t) else #dimensionMismatch -> [];
+  sols = bsolve_spd(batch_a, rhs) else #dimensionMismatch -> [] else #notPositiveDefinite -> [];
+  check_rhs = bmatvec(batch_a, sols) else #dimensionMismatch -> [];
+  prods = bmatmul(batch_a, bt) else #dimensionMismatch -> [];
+  qrs: [QrResult] = bqr_mgs([[[1.0, 1.0], [1.0, -1.0], [0.0, 1.0]], [[2.0, 1.0], [0.0, 3.0]]])
+    else #dimensionMismatch -> []
+    else #singularMatrix -> [];
+  qr0 = qrs[0] else #outOfBounds -> QrResult(q: [], r: []);
+  qt0 = mat_transpose(qr0.q) else #dimensionMismatch -> [];
+  qtq0 = mat_mul(qt0, qr0.q) else #dimensionMismatch -> [];
+  qr_prod0 = mat_mul(qr0.q, qr0.r) else #dimensionMismatch -> [];
+  bad_npd = match bcholesky([[[1.0, 2.0], [2.0, 1.0]]]) {
+    #notPositiveDefinite -> true,
+    #dimensionMismatch -> false,
+    _x -> false,
+  };
+  close(get_f64(trs, 0), 7.0, 1.0e-12)
+    && close(get_f64(trs, 1), 14.0, 1.0e-12)
+    && close(get_f64(dots, 0), 17.0, 1.0e-12)
+    && close(get_f64(dots, 1), 53.0, 1.0e-12)
+    && mat_max_diff(recon0, a0) < 1.0e-12
+    && mat_max_diff(check_rhs, rhs) < 1.0e-12
+    && prods.len == 2
+    && mat_max_diff(qtq0, [[1.0, 0.0], [0.0, 1.0]]) < 1.0e-12
+    && mat_max_diff(qr_prod0, [[1.0, 1.0], [1.0, -1.0], [0.0, 1.0]]) < 1.0e-12
+    && bad_npd
+}

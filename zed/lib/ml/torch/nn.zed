@@ -1,0 +1,461 @@
+//! Core neural network layers (`zed/lib/ml/torch/nn.zed`, `PortCaps = []`).
+//!
+//! Provides deterministic pure-Zed GEMM/Linear, LayerNorm, standard and single-pass Online-Softmax, Scaled
+//! Dot-Product Attention (with optional causal mask), Conv1D/Conv2D, GELU/SiLU activations, and numerically
+//! stable CrossEntropy loss.
+
+import tensor.{
+  Tensor,
+  contiguous_strides,
+  get_f64,
+  get_int,
+  tensor_contiguous,
+  tensor_flat_offset,
+  tensor_numel,
+};
+
+/// Parameters for an affine layer `y = x @ weight^T + bias`.
+///
+/// ## Fields
+/// - [weight]: Weight matrix of shape `[out_features, in_features]`.
+/// - [bias]: Bias vector of shape `[out_features]`.
+struct LinearParams { weight: Tensor, bias: Tensor }
+
+/// Parameters for row-wise layer normalization.
+///
+/// ## Fields
+/// - [gamma]: Scale vector of shape `[d]`.
+/// - [beta]: Shift vector of shape `[d]`.
+/// - [eps]: Variance stabilization constant (`> 0.0`).
+struct LayerNormParams { gamma: Tensor, beta: Tensor, eps: f64 }
+
+/// Overflow-safe hyperbolic tangent `tanh(x)` over IEEE-754 `f64`.
+tanh_f64(x: f64) -> f64 = if x >= 0.0 {
+  e = exp(-2.0 * x);
+  (1.0 - e) / (1.0 + e)
+} else {
+  e = exp(2.0 * x);
+  (e - 1.0) / (e + 1.0)
+};
+
+/// Overflow-safe logistic sigmoid `1 / (1 + exp(-x))`.
+sigmoid_f64(x: f64) -> f64 = if x >= 0.0 { 1.0 / (1.0 + exp(-x)) } else {
+  e = exp(x);
+  e / (1.0 + e)
+};
+
+/// Tanh-approximation Gaussian Error Linear Unit `GELU(x)`.
+gelu_f64(x: f64) -> f64 {
+  c = 0.7978845608028654;
+  u = c * (x + 0.044715 * x * x * x);
+  0.5 * x * (1.0 + tanh_f64(u))
+}
+
+/// Analytic derivative `d/dx GELU(x)` of the tanh-approximation GELU.
+gelu_deriv_f64(x: f64) -> f64 {
+  c = 0.7978845608028654;
+  u = c * (x + 0.044715 * x * x * x);
+  th = tanh_f64(u);
+  sech2 = 1.0 - th * th;
+  du = c * (1.0 + 0.134145 * x * x);
+  0.5 * (1.0 + th) + 0.5 * x * sech2 * du
+}
+
+/// Sigmoid Linear Unit `SiLU(x) = x * sigmoid(x)`.
+silu_f64(x: f64) -> f64 = x * sigmoid_f64(x);
+
+/// Analytic derivative `d/dx SiLU(x)`.
+silu_deriv_f64(x: f64) -> f64 {
+  s = sigmoid_f64(x);
+  s * (1.0 + x * (1.0 - s))
+}
+
+/// Applies [gelu_f64] elementwise to [t].
+tensor_gelu(t: Tensor) -> Tensor {
+  n = tensor_numel(t);
+  buf = loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(gelu_f64(get_f64(t.data, tensor_flat_offset(t, i))));
+  }.out;
+  Tensor(shape: t.shape, strides: contiguous_strides(t.shape), offset: 0, data: buf)
+}
+
+/// Applies [silu_f64] elementwise to [t].
+tensor_silu(t: Tensor) -> Tensor {
+  n = tensor_numel(t);
+  buf = loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(silu_f64(get_f64(t.data, tensor_flat_offset(t, i))));
+  }.out;
+  Tensor(shape: t.shape, strides: contiguous_strides(t.shape), offset: 0, data: buf)
+}
+
+/// Dense 2-D matrix multiplication (GEMM) `a @ b` for shapes `[m, k]` and `[k, n]`.
+matmul_2d(a: Tensor, b: Tensor) -> Tensor | #shapeMismatch {
+  if a.shape.len != 2 || b.shape.len != 2 { #shapeMismatch } else {
+    m = get_int(a.shape, 0);
+    k = get_int(a.shape, 1);
+    kb = get_int(b.shape, 0);
+    n = get_int(b.shape, 1);
+    if k != kb { #shapeMismatch } else {
+      ac = tensor_contiguous(a);
+      bc = tensor_contiguous(b);
+      buf = loop idx {
+        initial .out: [f64] = [];
+        while idx < m * n;
+        row = idx div n else #divByZero -> 0;
+        col = idx mod n else #divByZero -> 0;
+        acc = loop p {
+          initial .s = 0.0;
+          while p < k;
+          s' = s + get_f64(ac.data, row * k + p) * get_f64(bc.data, p * n + col);
+        }.s;
+        out' = out.push(acc);
+      }.out;
+      Tensor(shape: [m, n], strides: [n, 1], offset: 0, data: buf)
+    }
+  }
+}
+
+/// Affine layer `y = x @ p.weight^T + p.bias` for `x: [batch, in_f]`.
+linear_forward(x: Tensor, p: LinearParams) -> Tensor | #shapeMismatch {
+  if x.shape.len != 2 || p.weight.shape.len != 2 || p.bias.shape.len != 1 { #shapeMismatch } else {
+    batch = get_int(x.shape, 0);
+    in_f = get_int(x.shape, 1);
+    out_f = get_int(p.weight.shape, 0);
+    w_in = get_int(p.weight.shape, 1);
+    if in_f != w_in || get_int(p.bias.shape, 0) != out_f { #shapeMismatch } else {
+      xc = tensor_contiguous(x);
+      wc = tensor_contiguous(p.weight);
+      bc = tensor_contiguous(p.bias);
+      buf = loop idx {
+        initial .out: [f64] = [];
+        while idx < batch * out_f;
+        r = idx div out_f else #divByZero -> 0;
+        c = idx mod out_f else #divByZero -> 0;
+        dot = loop k {
+          initial .s = 0.0;
+          while k < in_f;
+          s' = s + get_f64(xc.data, r * in_f + k) * get_f64(wc.data, c * in_f + k);
+        }.s;
+        out' = out.push(dot + get_f64(bc.data, c));
+      }.out;
+      Tensor(shape: [batch, out_f], strides: [out_f, 1], offset: 0, data: buf)
+    }
+  }
+}
+
+/// Row-wise LayerNorm over `x: [batch, d]` using [LayerNormParams].
+layernorm_forward(x: Tensor, p: LayerNormParams) -> Tensor | #shapeMismatch {
+  if x.shape.len != 2 || p.gamma.shape.len != 1 || p.beta.shape.len != 1 { #shapeMismatch } else {
+    batch = get_int(x.shape, 0);
+    d = get_int(x.shape, 1);
+    if d <= 0 || get_int(p.gamma.shape, 0) != d || get_int(p.beta.shape, 0) != d { #shapeMismatch } else {
+      xc = tensor_contiguous(x);
+      gc = tensor_contiguous(p.gamma);
+      bc = tensor_contiguous(p.beta);
+      df = f64(d);
+      buf = loop r {
+        initial .out: [f64] = [];
+        while r < batch;
+        base = r * d;
+        mean = loop j {
+          initial .s = 0.0;
+          while j < d;
+          s' = s + get_f64(xc.data, base + j);
+        }.s
+          / df;
+        var = loop j {
+          initial .s = 0.0;
+          while j < d;
+          diff = get_f64(xc.data, base + j) - mean;
+          s' = s + diff * diff;
+        }.s
+          / df;
+        inv_std = 1.0 / sqrt(var + p.eps);
+        out' = loop j {
+          initial .acc = out;
+          while j < d;
+          norm = (get_f64(xc.data, base + j) - mean) * inv_std;
+          acc' = acc.push(norm * get_f64(gc.data, j) + get_f64(bc.data, j));
+        }.acc;
+      }.out;
+      Tensor(shape: [batch, d], strides: [d, 1], offset: 0, data: buf)
+    }
+  }
+}
+
+/// Standard two-pass numerically stable row-wise softmax over `x: [rows, cols]`.
+softmax_rows(x: Tensor) -> Tensor | #shapeMismatch {
+  if x.shape.len != 2 || get_int(x.shape, 1) <= 0 { #shapeMismatch } else {
+    rows = get_int(x.shape, 0);
+    cols = get_int(x.shape, 1);
+    xc = tensor_contiguous(x);
+    buf = loop r {
+      initial .out: [f64] = [];
+      while r < rows;
+      base = r * cols;
+      m = loop j {
+        initial .mx = get_f64(xc.data, base);
+        while j < cols;
+        v = get_f64(xc.data, base + j);
+        if v > mx {
+          mx' = v;
+        };
+      }.mx;
+      exps = loop j {
+        initial .es: [f64] = [];
+        initial .denom = 0.0;
+        while j < cols;
+        e = exp(get_f64(xc.data, base + j) - m);
+        es' = es.push(e);
+        denom' = denom + e;
+      };
+      out' = loop j {
+        initial .acc = out;
+        while j < cols;
+        acc' = acc.push(get_f64(exps.es, j) / exps.denom);
+      }.acc;
+    }.out;
+    Tensor(shape: [rows, cols], strides: [cols, 1], offset: 0, data: buf)
+  }
+}
+
+/// Single-pass FlashAttention-style online softmax computing running `(m, l)` stats over `x: [rows, cols]`.
+online_softmax_rows(x: Tensor) -> Tensor | #shapeMismatch {
+  if x.shape.len != 2 || get_int(x.shape, 1) <= 0 { #shapeMismatch } else {
+    rows = get_int(x.shape, 0);
+    cols = get_int(x.shape, 1);
+    xc = tensor_contiguous(x);
+    buf = loop r {
+      initial .out: [f64] = [];
+      while r < rows;
+      base = r * cols;
+      stats = loop j {
+        initial .m = get_f64(xc.data, base);
+        initial .l = 0.0;
+        while j < cols;
+        v = get_f64(xc.data, base + j);
+        if j == 0 {
+          l' = 1.0;
+        } else if v > m {
+          l' = l * exp(m - v) + 1.0;
+          m' = v;
+        } else {
+          l' = l + exp(v - m);
+        };
+      };
+      out' = loop j {
+        initial .acc = out;
+        while j < cols;
+        acc' = acc.push(exp(get_f64(xc.data, base + j) - stats.m) / stats.l);
+      }.acc;
+    }.out;
+    Tensor(shape: [rows, cols], strides: [cols, 1], offset: 0, data: buf)
+  }
+}
+
+/// Scaled Dot-Product Attention `softmax(Q K^T / sqrt(d_k) + mask) V` using online softmax.
+///
+/// ## Params
+/// - [q]: Query matrix `[seq_q, d_k]`.
+/// - [k]: Key matrix `[seq_k, d_k]`.
+/// - [v]: Value matrix `[seq_k, d_v]`.
+/// - [causal]: When `true`, masks positions `j > i` with `-1.0e9`.
+scaled_dot_product_attention(q: Tensor, k: Tensor, v: Tensor, causal: bool) -> Tensor | #shapeMismatch {
+  if q.shape.len != 2 || k.shape.len != 2 || v.shape.len != 2 { #shapeMismatch } else {
+    sq = get_int(q.shape, 0);
+    dk = get_int(q.shape, 1);
+    sk = get_int(k.shape, 0);
+    dv = get_int(v.shape, 1);
+    if dk <= 0 || get_int(k.shape, 1) != dk || get_int(v.shape, 0) != sk { #shapeMismatch } else {
+      qc = tensor_contiguous(q);
+      kc = tensor_contiguous(k);
+      scale = 1.0 / sqrt(f64(dk));
+      scores_buf = loop idx {
+        initial .out: [f64] = [];
+        while idx < sq * sk;
+        i = idx div sk else #divByZero -> 0;
+        j = idx mod sk else #divByZero -> 0;
+        val = if causal && j > i { -1.0e9 } else {
+          loop p {
+            initial .s = 0.0;
+            while p < dk;
+            s' = s + get_f64(qc.data, i * dk + p) * get_f64(kc.data, j * dk + p);
+          }.s
+            * scale
+        };
+        out' = out.push(val);
+      }.out;
+      scores = Tensor(shape: [sq, sk], strides: [sk, 1], offset: 0, data: scores_buf);
+      match online_softmax_rows(scores) {
+        #shapeMismatch -> #shapeMismatch,
+        attn -> match matmul_2d(attn, v) {
+          #shapeMismatch -> #shapeMismatch,
+          res -> if get_int(res.shape, 1) == dv then res else #shapeMismatch,
+        },
+      }
+    }
+  }
+}
+
+/// 1-D convolution over `x: [c_in, l_in]`, kernel `w: [c_out, c_in, k]`, and `bias: [c_out]`.
+conv1d_forward(x: Tensor, w: Tensor, bias: Tensor, stride: int, pad: int) -> Tensor
+  | #shapeMismatch
+  | #invalidKernel {
+  if stride <= 0 || pad < 0 { #invalidKernel } else if x.shape.len != 2
+    || w.shape.len != 3
+    || bias.shape.len != 1 { #shapeMismatch } else {
+    c_in = get_int(x.shape, 0);
+    l_in = get_int(x.shape, 1);
+    c_out = get_int(w.shape, 0);
+    k = get_int(w.shape, 2);
+    if get_int(w.shape, 1) != c_in || get_int(bias.shape, 0) != c_out || k <= 0 { #shapeMismatch } else {
+      l_out = (l_in + 2 * pad - k) div stride + 1;
+      if l_out <= 0 { #invalidKernel } else {
+        xc = tensor_contiguous(x);
+        wc = tensor_contiguous(w);
+        bc = tensor_contiguous(bias);
+        buf = loop idx {
+          initial .out: [f64] = [];
+          while idx < c_out * l_out;
+          oc = idx div l_out;
+          ox = idx mod l_out;
+          acc = loop ic {
+            initial .s = get_f64(bc.data, oc);
+            while ic < c_in;
+            s' = loop ki {
+              initial .t = s;
+              while ki < k;
+              ix = ox * stride + ki - pad;
+              if ix >= 0 && ix < l_in {
+                xv = get_f64(xc.data, ic * l_in + ix);
+                wv = get_f64(wc.data, (oc * c_in + ic) * k + ki);
+                t' = t + xv * wv;
+              };
+            }.t;
+          }.s;
+          out' = out.push(acc);
+        }.out;
+        Tensor(shape: [c_out, l_out], strides: [l_out, 1], offset: 0, data: buf)
+      }
+    }
+  }
+}
+
+/// Evaluates one output pixel `(oc, oh, ow)` of a 2-D convolution.
+local conv2d_pixel(xc: [f64], wc: [f64], bias_val: f64, dims: [int], pos: [int]) -> f64 {
+  c_in = get_int(dims, 0);
+  h_in = get_int(dims, 1);
+  w_in = get_int(dims, 2);
+  kh = get_int(dims, 3);
+  kw = get_int(dims, 4);
+  stride = get_int(dims, 5);
+  pad = get_int(dims, 6);
+  oc = get_int(pos, 0);
+  oh = get_int(pos, 1);
+  ow = get_int(pos, 2);
+  loop ic {
+    initial .s = bias_val;
+    while ic < c_in;
+    s' = loop kr {
+      initial .t = s;
+      while kr < kh;
+      ih = oh * stride + kr - pad;
+      if ih >= 0 && ih < h_in {
+        t' = loop kc {
+          initial .u = t;
+          while kc < kw;
+          iw = ow * stride + kc - pad;
+          if iw >= 0 && iw < w_in {
+            xv = get_f64(xc, (ic * h_in + ih) * w_in + iw);
+            wv = get_f64(wc, ((oc * c_in + ic) * kh + kr) * kw + kc);
+            u' = u + xv * wv;
+          };
+        }.u;
+      };
+    }.t;
+  }.s
+}
+
+/// 2-D convolution over `x: [c_in, h, w]`, kernel `w: [c_out, c_in, kh, kw]`, and `bias: [c_out]`.
+conv2d_forward(x: Tensor, w: Tensor, bias: Tensor, stride: int, pad: int) -> Tensor
+  | #shapeMismatch
+  | #invalidKernel {
+  if stride <= 0 || pad < 0 { #invalidKernel } else if x.shape.len != 3
+    || w.shape.len != 4
+    || bias.shape.len != 1 { #shapeMismatch } else {
+    c_in = get_int(x.shape, 0);
+    h_in = get_int(x.shape, 1);
+    w_in = get_int(x.shape, 2);
+    c_out = get_int(w.shape, 0);
+    kh = get_int(w.shape, 2);
+    kw = get_int(w.shape, 3);
+    if get_int(w.shape, 1) != c_in || get_int(bias.shape, 0) != c_out || kh <= 0 || kw <= 0 {
+      #shapeMismatch
+    } else {
+      h_out = (h_in + 2 * pad - kh) div stride + 1;
+      w_out = (w_in + 2 * pad - kw) div stride + 1;
+      if h_out <= 0 || w_out <= 0 { #invalidKernel } else {
+        xc = tensor_contiguous(x);
+        wc = tensor_contiguous(w);
+        bc = tensor_contiguous(bias);
+        dims = [c_in, h_in, w_in, kh, kw, stride, pad];
+        hw = h_out * w_out;
+        buf = loop idx {
+          initial .out: [f64] = [];
+          while idx < c_out * hw;
+          oc = idx div hw;
+          rem = idx mod hw;
+          oh = rem div w_out;
+          ow = rem mod w_out;
+          v = conv2d_pixel(xc.data, wc.data, get_f64(bc.data, oc), dims, [oc, oh, ow]);
+          out' = out.push(v);
+        }.out;
+        Tensor(shape: [c_out, h_out, w_out], strides: [hw, w_out, 1], offset: 0, data: buf)
+      }
+    }
+  }
+}
+
+/// Mean numerically stable cross-entropy loss over `logits: [n, c]` and class indices [targets].
+cross_entropy_loss(logits: Tensor, targets: [int]) -> f64 | #shapeMismatch | #outOfBounds {
+  if logits.shape.len != 2 { #shapeMismatch } else {
+    n = get_int(logits.shape, 0);
+    c = get_int(logits.shape, 1);
+    if n <= 0 || c <= 0 || targets.len != n { #shapeMismatch } else {
+      lc = tensor_contiguous(logits);
+      res = loop r {
+        initial .loss = 0.0;
+        initial .ok = true;
+        while r < n && ok;
+        tgt = get_int(targets, r);
+        if tgt < 0 || tgt >= c {
+          ok' = false;
+        } else {
+          base = r * c;
+          m = loop j {
+            initial .mx = get_f64(lc.data, base);
+            while j < c;
+            v = get_f64(lc.data, base + j);
+            if v > mx {
+              mx' = v;
+            };
+          }.mx;
+          lse = log(
+            loop j {
+              initial .s = 0.0;
+              while j < c;
+              s' = s + exp(get_f64(lc.data, base + j) - m);
+            }.s,
+          )
+            + m;
+          loss' = loss + (lse - get_f64(lc.data, base + tgt));
+        };
+      };
+      if res.ok then res.loss / f64(n) else #outOfBounds
+    }
+  }
+}

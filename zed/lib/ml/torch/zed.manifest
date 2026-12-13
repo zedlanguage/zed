@@ -1,0 +1,8 @@
+// Pure-Zed PyTorch flagship reference library manifest (`PortCaps = []`).
+// Declares zero ambient host capabilities; all tensor, autograd, neural-layer,
+// and optimizer primitives are pure, deterministic IEEE-754 value transforms.
+
+version = "0.1.0";
+compiler = "0.1.0";
+cprefix = "zedtorch";
+options = "deterministic";

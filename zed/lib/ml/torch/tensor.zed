@@ -1,0 +1,407 @@
+//! Shape-checked N-D tensor container (`zed/lib/ml/torch/tensor.zed`, `PortCaps = []`).
+//!
+//! Provides strided N-D views (`shape`, `strides`, `offset`, flat `data`), zero-copy transpose/permute/slice
+//! views, NumPy/PyTorch broadcasting, Perceus `RC=1` in-place element updates, and deterministic reductions.
+
+/// Closed union of tensor shape, indexing, and kernel validation errors.
+type TorchError = #shapeMismatch
+  | #invalidAxis
+  | #outOfBounds
+  | #notBroadcastable
+  | #emptyTensor
+  | #invalidKernel;
+
+/// Shape-checked strided N-D tensor backed by a flat immutable `f64` buffer.
+///
+/// ## Fields
+/// - [shape]: Non-negative extent of each dimension.
+/// - [strides]: Element stride per dimension in [data].
+/// - [offset]: Base element offset into [data].
+/// - [data]: Backing flat IEEE-754 `f64` storage.
+struct Tensor { shape: [int], strides: [int], offset: int, data: [f64] }
+
+/// Reads `int` at [idx] from [xs] with default `0` (for bounds-checked internal loops).
+get_int(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> 0;
+
+/// Reads `f64` at [idx] from [xs] with default `0.0` (for bounds-checked internal loops).
+get_f64(xs: [f64], idx: int) -> f64 = xs[idx] else #outOfBounds -> 0.0;
+
+/// Updates [xs] at [idx] to [val] while keeping `RC=1` in-place Perceus reuse.
+set_f64(xs: [f64], idx: int, val: f64) -> [f64] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates [xs] at [idx] to [val] while keeping `RC=1` in-place Perceus reuse.
+set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Returns the number of elements for [shape], or `#shapeMismatch` if any dimension is negative.
+shape_numel(shape: [int]) -> int | #shapeMismatch {
+  res = loop i {
+    initial .prod = 1;
+    initial .ok = true;
+    while i < shape.len;
+    d = get_int(shape, i);
+    if d < 0 {
+      ok' = false;
+    } else {
+      prod' = prod * d;
+    };
+  };
+  if res.ok then res.prod else #shapeMismatch
+}
+
+/// Computes row-major C-contiguous strides for [shape].
+contiguous_strides(shape: [int]) -> [int] {
+  n = shape.len;
+  rev = loop i {
+    initial .acc: [int] = [];
+    initial .stride = 1;
+    while i < n;
+    d = get_int(shape, n - 1 - i);
+    acc' = acc.push(stride);
+    stride' = stride * (if d > 0 then d else 1);
+  };
+  loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(get_int(rev.acc, n - 1 - i));
+  }.out
+}
+
+/// Returns total element count of tensor [t].
+tensor_numel(t: Tensor) -> int = shape_numel(t.shape) else #shapeMismatch -> 0;
+
+/// Returns `true` iff [a] and [b] have identical dimensions.
+shapes_equal(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      if get_int(a, i) != get_int(b, i) {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Returns `true` iff [t] has zero offset and row-major contiguous strides.
+tensor_is_contiguous(t: Tensor) -> bool {
+  if t.offset != 0 { false } else {
+    want = contiguous_strides(t.shape);
+    loop i {
+      initial .ok = true;
+      while i < t.shape.len && ok;
+      d = get_int(t.shape, i);
+      if d > 1 && get_int(t.strides, i) != get_int(want, i) {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Constructs a contiguous [Tensor] from [shape] and flat [data], checking exact element count.
+tensor_from_data(shape: [int], data: [f64]) -> Tensor | #shapeMismatch {
+  match shape_numel(shape) {
+    #shapeMismatch -> #shapeMismatch,
+    n -> if n != data.len { #shapeMismatch } else {
+      Tensor(shape:, strides: contiguous_strides(shape), offset: 0, data:)
+    },
+  }
+}
+
+/// Constructs a contiguous [Tensor] filled with constant [val].
+tensor_full(shape: [int], val: f64) -> Tensor | #shapeMismatch {
+  match shape_numel(shape) {
+    #shapeMismatch -> #shapeMismatch,
+    n -> {
+      buf = loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        out' = out.push(val);
+      }.out;
+      Tensor(shape:, strides: contiguous_strides(shape), offset: 0, data: buf)
+    },
+  }
+}
+
+/// Constructs a contiguous zero-filled [Tensor] of [shape].
+tensor_zeros(shape: [int]) -> Tensor | #shapeMismatch = tensor_full(shape, 0.0);
+
+/// Constructs a contiguous one-filled [Tensor] of [shape].
+tensor_ones(shape: [int]) -> Tensor | #shapeMismatch = tensor_full(shape, 1.0);
+
+/// Constructs a 1-D [Tensor] of length [n] with values `start + i * step`.
+tensor_arange(n: int[0..], start: f64, step: f64) -> Tensor {
+  buf = loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(start + f64(i) * step);
+  }.out;
+  Tensor(shape: [n], strides: [1], offset: 0, data: buf)
+}
+
+/// Converts a flat logical index [flat] into the physical storage offset in [t].
+tensor_flat_offset(t: Tensor, flat: int) -> int {
+  n = t.shape.len;
+  loop i {
+    initial .off = t.offset;
+    initial rem = flat;
+    while i < n;
+    axis = n - 1 - i;
+    dim = get_int(t.shape, axis);
+    coord = if dim > 0 then rem mod dim else 0;
+    rem' = if dim > 0 then rem div dim else 0;
+    off' = off + coord * get_int(t.strides, axis);
+  }.off
+}
+
+/// Computes the physical storage offset for N-D [indices] in [t], checking bounds.
+tensor_index_offset(t: Tensor, indices: [int]) -> int | #outOfBounds | #shapeMismatch {
+  if indices.len != t.shape.len { #shapeMismatch } else {
+    res = loop i {
+      initial .off = t.offset;
+      initial .ok = true;
+      while i < indices.len && ok;
+      idx = get_int(indices, i);
+      dim = get_int(t.shape, i);
+      if idx < 0 || idx >= dim {
+        ok' = false;
+      } else {
+        off' = off + idx * get_int(t.strides, i);
+      };
+    };
+    if res.ok then res.off else #outOfBounds
+  }
+}
+
+/// Reads the scalar at N-D [indices] in [t].
+tensor_at(t: Tensor, indices: [int]) -> f64 | #outOfBounds | #shapeMismatch {
+  match tensor_index_offset(t, indices) {
+    #outOfBounds -> #outOfBounds,
+    #shapeMismatch -> #shapeMismatch,
+    off -> t.data[off],
+  }
+}
+
+/// Reads the scalar at logical flat index [flat] in [t] (respecting strides and offset).
+tensor_get_flat(t: Tensor, flat: int) -> f64 | #outOfBounds {
+  n = tensor_numel(t);
+  if flat < 0 || flat >= n { #outOfBounds } else { t.data[tensor_flat_offset(t, flat)] }
+}
+
+/// Materializes a row-major contiguous copy of [t] (returns [t] unchanged if already contiguous).
+tensor_contiguous(t: Tensor) -> Tensor {
+  if tensor_is_contiguous(t) && t.data.len == tensor_numel(t) { t } else {
+    n = tensor_numel(t);
+    buf = loop i {
+      initial .out: [f64] = [];
+      while i < n;
+      v = get_f64(t.data, tensor_flat_offset(t, i));
+      out' = out.push(v);
+    }.out;
+    Tensor(shape: t.shape, strides: contiguous_strides(t.shape), offset: 0, data: buf)
+  }
+}
+
+/// Reshapes [t] to [new_shape], materializing first if non-contiguous.
+tensor_reshape(t: Tensor, new_shape: [int]) -> Tensor | #shapeMismatch {
+  match shape_numel(new_shape) {
+    #shapeMismatch -> #shapeMismatch,
+    n -> if n != tensor_numel(t) { #shapeMismatch } else {
+      c = tensor_contiguous(t);
+      Tensor(shape: new_shape, strides: contiguous_strides(new_shape), offset: 0, data: c.data)
+    },
+  }
+}
+
+/// Zero-copy 2-D transpose view swapping axes `0` and `1`.
+tensor_transpose2d(t: Tensor) -> Tensor | #shapeMismatch {
+  if t.shape.len != 2 { #shapeMismatch } else {
+    Tensor(
+      shape: [get_int(t.shape, 1), get_int(t.shape, 0)],
+      strides: [get_int(t.strides, 1), get_int(t.strides, 0)],
+      offset: t.offset,
+      data: t.data,
+    )
+  }
+}
+
+/// Zero-copy axis permutation view according to [perm].
+tensor_permute(t: Tensor, perm: [int]) -> Tensor | #invalidAxis {
+  rank = t.shape.len;
+  if perm.len != rank { #invalidAxis } else {
+    seen0 = loop i {
+      initial .out: [int] = [];
+      while i < rank;
+      out' = out.push(0);
+    }.out;
+    chk = loop i {
+      initial .ok = true;
+      initial .seen = seen0;
+      initial .sh: [int] = [];
+      initial .st: [int] = [];
+      while i < rank && ok;
+      ax = get_int(perm, i);
+      if ax < 0 || ax >= rank || get_int(seen, ax) != 0 {
+        ok' = false;
+      } else {
+        seen' = set_int(seen, ax, 1);
+        sh' = sh.push(get_int(t.shape, ax));
+        st' = st.push(get_int(t.strides, ax));
+      };
+    };
+    if chk.ok then Tensor(shape: chk.sh, strides: chk.st, offset: t.offset, data: t.data) else #invalidAxis
+  }
+}
+
+/// Zero-copy slice view along [axis] over `[start, stop)`.
+tensor_slice_axis(t: Tensor, axis: int, start: int, stop: int) -> Tensor | #invalidAxis | #outOfBounds {
+  if axis < 0 || axis >= t.shape.len { #invalidAxis } else {
+    dim = get_int(t.shape, axis);
+    if start < 0 || stop < start || stop > dim { #outOfBounds } else {
+      new_shape = set_int(t.shape, axis, stop - start);
+      new_off = t.offset + start * get_int(t.strides, axis);
+      Tensor(shape: new_shape, strides: t.strides, offset: new_off, data: t.data)
+    }
+  }
+}
+
+/// Computes the NumPy/PyTorch broadcast shape of [a] and [b], or `#notBroadcastable`.
+broadcast_shapes(a: [int], b: [int]) -> [int] | #notBroadcastable {
+  ra = a.len;
+  rb = b.len;
+  rmax = if ra > rb then ra else rb;
+  res = loop i {
+    initial .ok = true;
+    initial .rev: [int] = [];
+    while i < rmax && ok;
+    da = if i < ra then get_int(a, ra - 1 - i) else 1;
+    db = if i < rb then get_int(b, rb - 1 - i) else 1;
+    if da == db {
+      rev' = rev.push(da);
+    } else if da == 1 {
+      rev' = rev.push(db);
+    } else if db == 1 {
+      rev' = rev.push(da);
+    } else {
+      ok' = false;
+    };
+  };
+  if !res.ok { #notBroadcastable } else {
+    loop i {
+      initial .out: [int] = [];
+      while i < rmax;
+      out' = out.push(get_int(res.rev, rmax - 1 - i));
+    }.out
+  }
+}
+
+/// Returns a zero-copy broadcast view of [t] expanded to [target_shape] (stride `0` on broadcast axes).
+broadcast_to(t: Tensor, target_shape: [int]) -> Tensor | #notBroadcastable {
+  rt = t.shape.len;
+  rk = target_shape.len;
+  if rt > rk { #notBroadcastable } else {
+    pad = rk - rt;
+    res = loop i {
+      initial .ok = true;
+      initial .st: [int] = [];
+      while i < rk && ok;
+      td = get_int(target_shape, i);
+      if i < pad {
+        st' = st.push(0);
+      } else {
+        sd = get_int(t.shape, i - pad);
+        ss = get_int(t.strides, i - pad);
+        if sd == td {
+          st' = st.push(ss);
+        } else if sd == 1 {
+          st' = st.push(0);
+        } else {
+          ok' = false;
+        };
+      };
+    };
+    if res.ok { Tensor(shape: target_shape, strides: res.st, offset: t.offset, data: t.data) } else {
+      #notBroadcastable
+    }
+  }
+}
+
+/// Internal broadcasted binary elementwise kernel (`op`: `0` add, `1` sub, `2` mul).
+local tensor_binop(a: Tensor, b: Tensor, op: int[0..=2]) -> Tensor | #notBroadcastable {
+  match broadcast_shapes(a.shape, b.shape) {
+    #notBroadcastable -> #notBroadcastable,
+    out_shape -> match broadcast_to(a, out_shape) {
+      #notBroadcastable -> #notBroadcastable,
+      va -> match broadcast_to(b, out_shape) {
+        #notBroadcastable -> #notBroadcastable,
+        vb -> {
+          n = shape_numel(out_shape) else #shapeMismatch -> 0;
+          buf = loop i {
+            initial .out: [f64] = [];
+            while i < n;
+            x = get_f64(va.data, tensor_flat_offset(va, i));
+            y = get_f64(vb.data, tensor_flat_offset(vb, i));
+            v = match op { 0 -> x + y, 1 -> x - y, 2 -> x * y };
+            out' = out.push(v);
+          }.out;
+          Tensor(shape: out_shape, strides: contiguous_strides(out_shape), offset: 0, data: buf)
+        },
+      },
+    },
+  }
+}
+
+/// Broadcasted elementwise addition `a + b`.
+tensor_add(a: Tensor, b: Tensor) -> Tensor | #notBroadcastable = tensor_binop(a, b, 0);
+
+/// Broadcasted elementwise subtraction `a - b`.
+tensor_sub(a: Tensor, b: Tensor) -> Tensor | #notBroadcastable = tensor_binop(a, b, 1);
+
+/// Broadcasted elementwise multiplication `a * b`.
+tensor_mul(a: Tensor, b: Tensor) -> Tensor | #notBroadcastable = tensor_binop(a, b, 2);
+
+/// Scales every element of [t] by scalar [s].
+tensor_scale(t: Tensor, s: f64) -> Tensor {
+  n = tensor_numel(t);
+  buf = loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(get_f64(t.data, tensor_flat_offset(t, i)) * s);
+  }.out;
+  Tensor(shape: t.shape, strides: contiguous_strides(t.shape), offset: 0, data: buf)
+}
+
+/// Deterministic sum of all elements in [t].
+tensor_sum(t: Tensor) -> f64 {
+  n = tensor_numel(t);
+  loop i {
+    initial .acc = 0.0;
+    while i < n;
+    acc' = acc + get_f64(t.data, tensor_flat_offset(t, i));
+  }.acc
+}
+
+/// Arithmetic mean of all elements in [t], or `#emptyTensor` when empty.
+tensor_mean(t: Tensor) -> f64 | #emptyTensor {
+  n = tensor_numel(t);
+  if n == 0 then #emptyTensor else tensor_sum(t) / f64(n)
+}
+
+/// Maximum element in [t], or `#emptyTensor` when empty.
+tensor_max(t: Tensor) -> f64 | #emptyTensor {
+  n = tensor_numel(t);
+  if n == 0 { #emptyTensor } else {
+    first = get_f64(t.data, tensor_flat_offset(t, 0));
+    loop i {
+      initial .best = first;
+      while i < n;
+      v = get_f64(t.data, tensor_flat_offset(t, i));
+      if v > best {
+        best' = v;
+      };
+    }.best
+  }
+}
