@@ -24,9 +24,6 @@ is_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
 } else { xs };
 
-/// Allocates an integer vector of length [n] filled with [v].
-is_fill(n: int, v: int) -> [int] = lds.fill_ints(n, v);
-
 /// Mixes signed 64-bit value [x] into 31-bit deterministic digest [h].
 is_mix(h: int, x: int) -> int {
   x0 = bitAnd(x, 2147483647);
@@ -37,26 +34,14 @@ is_mix(h: int, x: int) -> int {
 
 // --- Overflow-Free Closed Interval Primitives Over `[i64::MIN, i64::MAX]` ---
 
-/// Returns the canonical empty interval set `[]`.
-is_empty() -> [int] = [];
-
 /// Returns the universal `i64` interval set `[i64::MIN, i64::MAX]`.
 is_universal() -> [int] = [is_i64_min(), is_i64_max()];
-
-/// Returns singleton interval set `[v..=v]`.
-is_singleton(v: int) -> [int] = [v, v];
 
 /// Constructs canonical closed interval `[lo..=hi]`, or empty when `lo > hi`.
 is_from_closed(lo: int, hi: int) -> [int] = if lo <= hi { [lo, hi] } else { [] };
 
 /// Constructs canonical half-open interval `[lo..<hi)` safely avoiding `i64::MIN - 1` underflow.
 is_from_half_open(lo: int, hi: int) -> [int] = if hi == is_i64_min() || lo >= hi { [] } else { [lo, hi - 1] };
-
-/// Returns the number of disjoint closed intervals in [ivs].
-is_interval_count(ivs: [int]) -> int = ivs.len div 2;
-
-/// Returns `true` iff interval set [ivs] is empty.
-is_is_empty(ivs: [int]) -> bool = ivs.len < 2;
 
 /// Returns `true` iff [ivs] covers every signed 64-bit integer `[i64::MIN..=i64::MAX]`.
 is_is_universal(ivs: [int]) -> bool = ivs.len == 2
@@ -166,7 +151,7 @@ local is_sort_pairs(clean: [int]) -> [int] {
     st = loop {
       initial .width = 1;
       initial .cur = clean;
-      initial .tmp = is_fill(k * 2, 0);
+      initial .tmp = lds.fill_ints(k * 2, 0);
       while width < k;
       merged = loop {
         initial .left = 0;

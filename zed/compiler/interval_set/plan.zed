@@ -2,6 +2,8 @@
 //! codec, and zero-allocation `O(1)` / `O(log K)` evaluators (`zed/compiler/interval_set/plan.zed`,
 //! `design/05-04 §5c.2`).
 
+import libzed.core.ds as lds;
+
 import interval_set.algebra as isa;
 
 // --- Strategy Tag & Threshold Constants (Exact Match to `crates/zed-zir/src/interval_set.rs`) ---
@@ -142,7 +144,7 @@ local isp_build_rodata_bitset(ivs: [int], base: int, span: int) -> [int] {
   k = ivs.len div 2;
   loop i {
     while i < k;
-    initial .bs = isa.is_fill(nbytes, 0);
+    initial .bs = lds.fill_ints(nbytes, 0);
     s = isa.is_gi(ivs, i * 2, base) - base;
     e = isa.is_gi(ivs, i * 2 + 1, base) - base;
     bs' = loop {

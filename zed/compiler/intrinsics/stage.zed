@@ -3,6 +3,8 @@
 //! (`zed/compiler/intrinsics/stage.zed`, `design/05-04 §5b.3–§5b.5`, mirrors
 //! `crates/zed-stage/src/intrinsics_stage.rs`).
 
+import libzed.core.ds as lds;
+
 import intrinsics.catalog as tic;
 
 // --- Stage IR Node Operation Tags ---
@@ -55,9 +57,6 @@ struct TiStageReport {
   fallback_kept_flags: [int],
 }
 
-/// Sentinel empty [`TiStageNode`] returned on `#outOfBounds`.
-local st_empty_node() -> TiStageNode = TiStageNode(op: 0, a: -1, b: -1, c: -1);
-
 /// Sentinel empty [`TiStageFunc`] returned on `#outOfBounds`.
 local st_empty_func() -> TiStageFunc = TiStageFunc(
   func_id: -1,
@@ -70,9 +69,10 @@ local st_empty_func() -> TiStageFunc = TiStageFunc(
   node_len: 0,
 );
 
-/// Sentinel baseline tier returned on `#outOfBounds`. Fetches stage node [i] from [ns], or [`st_empty_node`]
-/// on `#outOfBounds`.
-local st_gn(ns: [TiStageNode], i: int) -> TiStageNode = ns[i] else #outOfBounds -> st_empty_node();
+/// Sentinel baseline tier returned on `#outOfBounds`. Fetches stage node [i] from [ns], or a sentinel
+/// `TiStageNode` on `#outOfBounds`.
+local st_gn(ns: [TiStageNode], i: int) -> TiStageNode = ns[i]
+  else #outOfBounds -> TiStageNode(op: 0, a: -1, b: -1, c: -1);
 
 /// Fetches stage function [i] from [fs], or [`st_empty_func`] on `#outOfBounds`.
 local st_gf(fs: [TiStageFunc], i: int) -> TiStageFunc = fs[i] else #outOfBounds -> st_empty_func();
@@ -84,7 +84,7 @@ local st_gt(ts: [tic.TiCpuTier], i: int) -> tic.TiCpuTier = ts[i]
 /// Builds an `O(1)` lookup table mapping `func_idx -> intrinsic_id` (`-1` if non-intrinsic).
 local st_build_intrinsic_map(funcs: [TiStageFunc]) -> [int] = loop i {
   while i < funcs.len;
-  initial .mp = tic.ti_fill(funcs.len, -1);
+  initial .mp = lds.fill_ints(funcs.len, -1);
   f = st_gf(funcs, i);
   if f.is_intrinsic && f.intrinsic_id is int[0..=25] {
     mp' = tic.ti_si(mp, i, f.intrinsic_id);
@@ -138,7 +138,7 @@ local st_count_folded_for_tier(f: TiStageFunc, nodes: [TiStageNode]) -> (int, in
     nd = st_gn(nodes, f.node_start + i);
     is_q = nd.op == ti_st_query();
     cond_nd = if nd.op == ti_st_gamma() && nd.a >= 0 { st_gn(nodes, f.node_start + nd.a) } else {
-      st_empty_node()
+      TiStageNode(op: 0, a: -1, b: -1, c: -1)
     };
     is_g = nd.op == ti_st_gamma() && (cond_nd.op == ti_st_query() || cond_nd.op == ti_st_const_bool());
     if is_q {
@@ -154,12 +154,12 @@ local st_count_folded_for_tier(f: TiStageFunc, nodes: [TiStageNode]) -> (int, in
 /// Computes dead-arm flags for [f] under active tier [tk] (`1` = pruned inactive `Gamma` arm).
 local st_dead_arm_mask(f: TiStageFunc, nodes: [TiStageNode], tk: tic.TiCpuTier) -> [int] = loop i {
   while i < f.node_len;
-  initial .dead = tic.ti_fill(f.node_len, 0);
+  initial .dead = lds.fill_ints(f.node_len, 0);
   nd = st_gn(nodes, f.node_start + i);
   self_dead = tic.ti_gi(dead, i, 0) != 0;
   cond_nd = if nd.op == ti_st_gamma() && nd.a >= 0 && nd.a < f.node_len {
     st_gn(nodes, f.node_start + nd.a)
-  } else { st_empty_node() };
+  } else { TiStageNode(op: 0, a: -1, b: -1, c: -1) };
   dead_idx = if nd.op != ti_st_gamma() || self_dead { -1 } else if cond_nd.op == ti_st_query() {
     if tic.ti_tier_supports(tk.arch, tk.req_mask, cond_nd.a) { nd.c } else { nd.b }
   } else if cond_nd.op == ti_st_const_bool() { if cond_nd.a != 0 { nd.c } else { nd.b } } else { -1 };
@@ -221,7 +221,7 @@ local st_shake_fallbacks(
   n_tiers = tiers.len;
   fb_needed = loop i {
     while i < funcs.len;
-    initial .fb = tic.ti_fill(tic.ti_id_count(), 0);
+    initial .fb = lds.fill_ints(tic.ti_id_count(), 0);
     f = st_gf(funcs, i);
     is_sens = tic.ti_gi(sens_flags, i, 0) != 0;
     if !f.is_intrinsic {
@@ -238,7 +238,7 @@ local st_shake_fallbacks(
     while i < funcs.len;
     initial .pruned = 0;
     initial .retained = 0;
-    initial .kept_flags = tic.ti_fill(funcs.len, 1);
+    initial .kept_flags = lds.fill_ints(funcs.len, 1);
     f = st_gf(funcs, i);
     if f.is_intrinsic {
       keep_fb = f.is_entry || tic.ti_gi(fb_needed, f.intrinsic_id, 0) != 0;
@@ -272,7 +272,7 @@ ti_stage_module(m: TiStageModule) -> TiStageReport = if m.tiers.len == 0 {
   multi = n_tiers > 1;
   spec = loop i {
     while i < m.funcs.len;
-    initial .sens_flags = tic.ti_fill(m.funcs.len, 0);
+    initial .sens_flags = lds.fill_ints(m.funcs.len, 0);
     initial .pq = 0;
     initial .pg = 0;
     initial .spec_cnt = 0;

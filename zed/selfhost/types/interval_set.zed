@@ -161,9 +161,6 @@ local sort_closed_intervals(xs: [ClosedInterval]) -> [ClosedInterval] {
   }
 }
 
-/// Returns the empty interval set $\emptyset$.
-cis_empty() -> CanonicalIntervalSet = CanonicalIntervalSet(intervals: []);
-
 /// Returns the universal `i64` interval set $[\text{i64::MIN}, \text{i64::MAX}]$.
 cis_universal() -> CanonicalIntervalSet = CanonicalIntervalSet(
   intervals: [ClosedInterval(lo: i64_min(), hi: i64_max())],
@@ -176,13 +173,13 @@ cis_from_singleton(val: int) -> CanonicalIntervalSet = CanonicalIntervalSet(
 
 /// Constructs a single closed interval set $[lo, hi]$ (empty if $lo > hi$).
 cis_from_closed(lo: int, hi: int) -> CanonicalIntervalSet = match closed_interval_new(lo, hi) {
-  #none -> cis_empty(),
+  #none -> CanonicalIntervalSet(intervals: []),
   iv -> CanonicalIntervalSet(intervals: [iv]),
 };
 
 /// Constructs a single half-open interval set $[lo, hi)$ (empty if $lo \ge hi$).
 cis_from_half_open(lo: int, hi: int) -> CanonicalIntervalSet = match closed_interval_from_half_open(lo, hi) {
-  #none -> cis_empty(),
+  #none -> CanonicalIntervalSet(intervals: []),
   iv -> CanonicalIntervalSet(intervals: [iv]),
 };
 
@@ -231,14 +228,8 @@ cis_from_raw_pairs(pairs: [IntPair]) -> CanonicalIntervalSet {
   cis_from_intervals(raw)
 }
 
-/// Returns the canonical ascending disjoint intervals stored in [s].
-cis_intervals(s: CanonicalIntervalSet) -> [ClosedInterval] = s.intervals;
-
 /// Returns the number of disjoint coalesced intervals $K$ in [s].
 cis_interval_count(s: CanonicalIntervalSet) -> int = s.intervals.len;
-
-/// Returns `true` when [s] contains no integers ($K = 0$).
-cis_is_empty(s: CanonicalIntervalSet) -> bool = s.intervals.len == 0;
 
 /// Returns `true` when [s] covers every `i64` ($[\text{i64::MIN}, \text{i64::MAX}]$).
 cis_is_universal(s: CanonicalIntervalSet) -> bool = s.intervals.len == 1

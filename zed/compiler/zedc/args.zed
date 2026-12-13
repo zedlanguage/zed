@@ -226,12 +226,6 @@ local cli_set_mode(p: CliParsed, mode: int, arg: Bytes) -> CliParsed {
   p with { strs = cli_put_bytes(p.strs, 4, arg), nums = n2 }
 }
 
-/// Constructs an error-free flag-step transition tuple `(st, nxt, "")`.
-local cli_ok_r(st: CliParsed, nxt: int) -> (CliParsed, int, Utf8String) = (st, nxt, "");
-
-/// Constructs a failing flag-step transition tuple carrying usage error [msg].
-local cli_err_r(st: CliParsed, nxt: int, msg: Utf8String) -> (CliParsed, int, Utf8String) = (st, nxt, msg);
-
 /// Looks up the allowed boolean flag bit for subcommand [c] and [flag], or `0` if disallowed.
 local cli_bool_flag_bit(c: int, flag: Utf8String) -> int {
   p = match flag {
@@ -312,48 +306,48 @@ local cli_step_flag(st: CliParsed, args: [Bytes], idx: int, flag_b: Bytes, inlin
   c = st.cmd_id;
   flag = cli_bytes_to_str(flag_b);
   bbit = if !has_eq { cli_bool_flag_bit(c, flag) } else { 0 };
-  if bbit != 0 { cli_ok_r(cli_set_flag(st, bbit), idx + 1) } else if flag == "--outline"
-    && !has_eq
-    && c == 10 { cli_ok_r(cli_set_mode(st, 1, cli_str(st, 4)), idx + 1) } else {
+  if bbit != 0 { (cli_set_flag(st, bbit), idx + 1, "") } else if flag == "--outline" && !has_eq && c == 10 {
+    (cli_set_mode(st, 1, cli_str(st, 4)), idx + 1, "")
+  } else {
     code = cli_val_flag_code(c, flag);
-    if code < 0 { cli_err_r(st, idx + 1, "unknown or invalid flag: " ++ flag) } else if !has_eq
-      && idx + 1 >= args.len { cli_err_r(st, idx + 1, "missing flag value") } else {
+    if code < 0 { (st, idx + 1, "unknown or invalid flag: " ++ flag) } else if !has_eq
+      && idx + 1 >= args.len { (st, idx + 1, "missing flag value") } else {
       next_b = if has_eq { inline_b } else { cli_arg(args, idx + 1) };
       step_v = if has_eq { idx + 1 } else { idx + 2 };
       kind = shr(code, 5);
       sub = bitAnd(code, 31);
       match kind {
-        0 -> cli_ok_r(cli_set_str(st, sub, next_b), step_v),
+        0 -> (cli_set_str(st, sub, next_b), step_v, ""),
         1 -> {
           ek = bitAnd(sub, 7);
           ev = if ek <= 6 { cli_parse_enum(ek, cli_bytes_to_str(next_b)) } else { -1 };
-          if ev < 0 { cli_err_r(st, step_v, "invalid flag enum value") } else {
-            cli_ok_r(cli_set_flag(cli_set_num(st, ek, ev), if sub >= 8 { 64 } else { 0 }), step_v)
+          if ev < 0 { (st, step_v, "invalid flag enum value") } else {
+            (cli_set_flag(cli_set_num(st, ek, ev), if sub >= 8 { 64 } else { 0 }), step_v, "")
           }
         },
         2 -> {
           pv = cli_parse_pos_int(next_b);
-          if pv < 0 { cli_err_r(st, step_v, "invalid positive integer flag value") } else {
-            cli_ok_r(cli_set_num(st, sub, pv), step_v)
+          if pv < 0 { (st, step_v, "invalid positive integer flag value") } else {
+            (cli_set_num(st, sub, pv), step_v, "")
           }
         },
         3 -> if !cli_is_valid_hex64(next_b) {
-          cli_err_r(st, step_v, "invalid --expect-hash: expected 64 lowercase hex chars")
-        } else { cli_ok_r(cli_set_str(st, 3, next_b), step_v) },
-        4 -> cli_ok_r(cli_set_mode(st, sub, next_b), step_v),
+          (st, step_v, "invalid --expect-hash: expected 64 lowercase hex chars")
+        } else { (cli_set_str(st, 3, next_b), step_v, "") },
+        4 -> (cli_set_mode(st, sub, next_b), step_v, ""),
         5 -> if !has_eq && idx + 2 < args.len {
-          cli_ok_r(cli_set_mode(st, sub, next_b ++ Bytes(58) ++ cli_arg(args, idx + 2)), idx + 3)
-        } else { cli_err_r(st, idx + 1, "unknown or invalid flag") },
+          (cli_set_mode(st, sub, next_b ++ Bytes(58) ++ cli_arg(args, idx + 2)), idx + 3, "")
+        } else { (st, idx + 1, "unknown or invalid flag") },
         6 -> {
           bi = bitAnd(sub, 3);
           bit = match bi { 0 -> 2048, 1 -> 4096, _ -> 8192 };
           mask = if sub >= 16 { 6144 } else { bit };
           slot = 4 + bitAnd(shr(sub, 2), 3);
-          if bitAnd(st.flags, mask) != 0 { cli_err_r(st, step_v, "duplicate or conflicting flag") } else {
-            cli_ok_r(cli_set_flag(cli_set_str(st, slot, next_b), bit), step_v)
+          if bitAnd(st.flags, mask) != 0 { (st, step_v, "duplicate or conflicting flag") } else {
+            (cli_set_flag(cli_set_str(st, slot, next_b), bit), step_v, "")
           }
         },
-        _ -> cli_err_r(st, idx + 1, "unknown or invalid flag"),
+        _ -> (st, idx + 1, "unknown or invalid flag"),
       }
     }
   }

@@ -45,16 +45,6 @@ nkind_name(kind: NumericKind) -> Utf8String = match kind {
   #f32 -> "f32",
 };
 
-/// Returns `true` iff [a] and [b] represent the same [NumericKind].
-///
-/// ## Params
-/// - [a]: Left numeric kind.
-/// - [b]: Right numeric kind.
-///
-/// ## Returns
-/// `true` when [a] equals [b].
-nkind_eq(a: NumericKind, b: NumericKind) -> bool = a == b;
-
 /// Compile-time or runtime scalar value paired with a unit (`§4.7`, `§4.9`, `§4.11`).
 ///
 /// ## Variants

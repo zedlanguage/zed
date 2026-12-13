@@ -158,9 +158,6 @@ ms_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
 } else { xs };
 
-/// Sentinel invalid [`MsPattern`] returned on `#outOfBounds`.
-ms_empty_pat() -> MsPattern = MsPattern(kind: -1, arm_idx: -1, lo: 0, hi: 0);
-
 /// Sentinel non-constant [`MsArmSpec`] returned on `#outOfBounds`.
 ms_empty_arm() -> MsArmSpec = MsArmSpec(
   arm_idx: -1,

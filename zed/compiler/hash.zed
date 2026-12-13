@@ -86,6 +86,3 @@ det_hash_u8(domain_tag: int, data: [int]) -> int = loop i {
   b = bitAnd(data[i] else #outOfBounds -> 0, 255);
   h' = det_hash_mix_int(h, b);
 }.h;
-
-/// Combines two 60-bit deterministic hash digests [a] and [b].
-det_hash_combine(a: int, b: int) -> int = det_hash_mix_int(a, b);

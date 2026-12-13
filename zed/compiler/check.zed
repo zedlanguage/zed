@@ -61,7 +61,6 @@ import check.blocks.{
   ast_new,
   ast_add,
   ast_get,
-  zz_nat,
   pair_key,
 };
 
@@ -151,9 +150,6 @@ struct ZirBuilder { nodes: [ZirNode], types: [int] }
 
 /// Single-step result returned by bidirectional elaboration helpers.
 struct ElabStep { ok: bool, builder: ZirBuilder, id: int, ty: int, err_code: int, err_info: int }
-
-/// Creates an empty [`ZirBuilder`].
-zir_builder_new() -> ZirBuilder = ZirBuilder(nodes: [], types: []);
 
 /// Constructs a failed [`ElabStep`] carrying error [code] and diagnostic [info].
 step_err(b: ZirBuilder, code: int, info: int) -> ElabStep = ElabStep(

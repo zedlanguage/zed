@@ -4,6 +4,8 @@
 //! (`zed/compiler/interval_set/pe_fold.zed`, mirrors `crates/zed-stage/src/interval_set_pe.rs`,
 //! `design/05-04 §5c.1`).
 
+import libzed.core.ds as lds;
+
 import interval_set.algebra as isa;
 
 import interval_set.plan as isp;
@@ -168,7 +170,7 @@ local pe_compute_live(g: IsPeGraph, eliminable: [int], rw_kind: [int], rw_scrut:
   n = g.nodes.len;
   init_live = loop i {
     while i < g.roots.len;
-    initial .lv = isa.is_fill(n, 0);
+    initial .lv = lds.fill_ints(n, 0);
     lv' = isa.is_si(lv, isa.is_gi(g.roots, i, -1), 1);
   }.lv;
   live = loop k {
@@ -214,10 +216,10 @@ local pe_eval_alg(
   sv_len: [int],
   pool: [int],
 ) -> [int] {
-  sa = if ka == pe_sv_int() { isa.is_singleton(isa.is_gi(sv_int, na, 0)) } else {
+  sa = if ka == pe_sv_int() { [isa.is_gi(sv_int, na, 0), isa.is_gi(sv_int, na, 0)] } else {
     pe_slice(pool, isa.is_gi(sv_off, na, 0), isa.is_gi(sv_len, na, 0))
   };
-  sb = if kb == pe_sv_int() { isa.is_singleton(isa.is_gi(sv_int, nb, 0)) } else {
+  sb = if kb == pe_sv_int() { [isa.is_gi(sv_int, nb, 0), isa.is_gi(sv_int, nb, 0)] } else {
     pe_slice(pool, isa.is_gi(sv_off, nb, 0), isa.is_gi(sv_len, nb, 0))
   };
   if op == is_pe_set_union() { isa.is_union(sa, sb) } else if op == is_pe_set_intersect() {
@@ -235,7 +237,7 @@ local pe_eval_rng(op: int, na: int, nb: int, sv_int: [int]) -> [int] {
 /// Evaluates static `set_len` or `interval_count` query on static set node [na].
 local pe_eval_size(op: int, na: int, sv_off: [int], sv_len: [int], pool: [int]) -> int {
   sa = pe_slice(pool, isa.is_gi(sv_off, na, 0), isa.is_gi(sv_len, na, 0));
-  if op == is_pe_set_len() { isa.is_total_len_checked(sa) } else { isa.is_interval_count(sa) }
+  if op == is_pe_set_len() { isa.is_total_len_checked(sa) } else { sa.len div 2 }
 }
 
 /// Computes the propagated static value tag for a folded PE node, or `-1` when dynamic.
@@ -347,19 +349,19 @@ local pe_fold_step(g: IsPeGraph, i: int, s: PeFwdAcc) -> PeFwdAcc {
 is_pe_fold_graph(g: IsPeGraph) -> IsPeResult {
   n = g.nodes.len;
   s0 = PeFwdAcc(
-    sv_kind: isa.is_fill(n, pe_sv_dyn()),
-    sv_int: isa.is_fill(n, 0),
-    sv_off: isa.is_fill(n, 0),
-    sv_len: isa.is_fill(n, 0),
-    elim: isa.is_fill(n, 0),
-    rw_kind: isa.is_fill(n, is_pe_rw_none()),
-    rw_imm: isa.is_fill(n, 0),
-    rw_scrut: isa.is_fill(n, -1),
-    rw_neg: isa.is_fill(n, 0),
-    rw_ct: isa.is_fill(n, 0),
-    rw_strat: isa.is_fill(n, -1),
-    spec_offs: isa.is_fill(n, 0),
-    spec_lens: isa.is_fill(n, 0),
+    sv_kind: lds.fill_ints(n, pe_sv_dyn()),
+    sv_int: lds.fill_ints(n, 0),
+    sv_off: lds.fill_ints(n, 0),
+    sv_len: lds.fill_ints(n, 0),
+    elim: lds.fill_ints(n, 0),
+    rw_kind: lds.fill_ints(n, is_pe_rw_none()),
+    rw_imm: lds.fill_ints(n, 0),
+    rw_scrut: lds.fill_ints(n, -1),
+    rw_neg: lds.fill_ints(n, 0),
+    rw_ct: lds.fill_ints(n, 0),
+    rw_strat: lds.fill_ints(n, -1),
+    spec_offs: lds.fill_ints(n, 0),
+    spec_lens: lds.fill_ints(n, 0),
     pool: [],
     folded: 0,
   );

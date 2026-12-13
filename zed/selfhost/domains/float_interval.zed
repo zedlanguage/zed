@@ -9,10 +9,11 @@ import domains.core_float_bits.{FloatKind};
 
 import domains.core_num.{int_to_str};
 
+import domains.float_interval.ops.{div_interval};
+
 import domains.float_interval.arith.{
   fiv_abs_impl,
   fiv_add_impl,
-  fiv_div_impl,
   fiv_max_impl,
   fiv_min_impl,
   fiv_mul_impl,
@@ -410,7 +411,7 @@ fiv_mul(a: FloatInterval, b: FloatInterval) -> FloatInterval = fiv_mul_impl(a, b
 ///
 /// ## Returns
 /// Sound enclosing quotient `FloatInterval`.
-fiv_div(a: FloatInterval, b: FloatInterval) -> FloatInterval = fiv_div_impl(a, b);
+fiv_div(a: FloatInterval, b: FloatInterval) -> FloatInterval = div_interval(a, b);
 
 /// Exact forward IEEE 754-2019 NaN-propagating `minimum` (ordering `-0.0 < +0.0`).
 ///

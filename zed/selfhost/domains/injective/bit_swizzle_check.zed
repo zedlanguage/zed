@@ -52,40 +52,6 @@ import domains.shapes.ext_dom_int.{IntDomain, idom_contains};
 
 import domains.units.ext_num.{floor_div, rem_euclid};
 
-/// Forwarding wrapper for `eval_bit_swizzle_int` matching Rust module visibility.
-///
-/// ## Params
-/// - [val]: Input integer key.
-/// - [width_bits]: Swizzle width $W \in [1, 64]$.
-/// - [basis_masks]: Forward GF(2) column basis masks.
-/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
-///
-/// ## Returns
-/// Present `OptInt` with swizzled output, or absent if basis is invalid.
-eval_swizzle_int(
-  val: int,
-  width_bits: int,
-  basis_masks: [int],
-  outer_affine: OptOuterAffine,
-) -> OptInt = eval_bit_swizzle_int(val, width_bits, basis_masks, outer_affine);
-
-/// Forwarding wrapper for `invert_bit_swizzle_int` matching Rust module visibility.
-///
-/// ## Params
-/// - [out]: Swizzled output integer.
-/// - [width_bits]: Swizzle width $W \in [1, 64]$.
-/// - [inverse_masks]: Exact inverse GF(2) column basis masks.
-/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
-///
-/// ## Returns
-/// Present `OptInt` with preimage integer, or absent if out of image or invalid.
-invert_swizzle_int(
-  out: int,
-  width_bits: int,
-  inverse_masks: [int],
-  outer_affine: OptOuterAffine,
-) -> OptInt = invert_bit_swizzle_int(out, width_bits, inverse_masks, outer_affine);
-
 /// Constructs a proven Entry 10 `InjectivityOutcome`.
 ///
 /// ## Params

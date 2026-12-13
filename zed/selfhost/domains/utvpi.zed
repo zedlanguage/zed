@@ -93,15 +93,6 @@ local neg_var(v: VarId) -> VarId = VarId(id: v.id * 2 + 1);
 /// Empty [UtvpiSolver].
 utvpi_new(var_count: int) -> UtvpiSolver = UtvpiSolver(var_count:, constraints: []);
 
-/// Returns the number of declared variables in `solver`.
-///
-/// ## Params
-/// - `solver`: UTVPI solver.
-///
-/// ## Returns
-/// Variable count.
-utvpi_var_count(solver: UtvpiSolver) -> int = solver.var_count;
-
 /// Validates that variable index [raw] lies in `0..solver.var_count` and fits doubled `u32`.
 ///
 /// ## Params

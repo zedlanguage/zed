@@ -38,15 +38,6 @@ fs_singleton(v: int) -> FiniteSet = FiniteSet(elems: [v]);
 /// Cardinality $|s|$.
 fs_len(s: FiniteSet) -> int = s.elems.len;
 
-/// Returns `true` when [s] contains zero elements.
-///
-/// ## Params
-/// - [s]: Finite set.
-///
-/// ## Returns
-/// `true` iff $|s| = 0$.
-fs_is_empty(s: FiniteSet) -> bool = s.elems.len == 0;
-
 /// Returns the smallest element in [s], or [#none] when empty.
 ///
 /// ## Params

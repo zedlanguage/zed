@@ -38,24 +38,6 @@ import domains.units_affine.float_core.{
   rat_to_f64_exact,
 };
 
-/// Re-exports exact IEEE 754 RNTE conversion of [r] to `CanonF64` (`§4.9`).
-///
-/// ## Params
-/// - [r]: Arbitrary exact rational.
-///
-/// ## Returns
-/// Bit-exact `CanonF64`.
-exact_rat_to_f64(r: Rat) -> CanonF64 = rat_to_f64_exact(r);
-
-/// Re-exports exact IEEE 754 RNTE conversion of [r] to `CanonF32` (`§4.9`).
-///
-/// ## Params
-/// - [r]: Arbitrary exact rational.
-///
-/// ## Returns
-/// Bit-exact `CanonF32`.
-exact_rat_to_f32(r: Rat) -> CanonF32 = rat_to_f32_exact(r);
-
 /// Evaluates the symbolic composite factor $r \cdot \pi^k \cdot \prod_i b_i^{q_i}$ of [ratio_exp] at 160-bit
 /// precision and rounds ONCE to `CanonF64` (`§4.9`).
 ///

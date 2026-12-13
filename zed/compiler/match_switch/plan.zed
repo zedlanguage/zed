@@ -7,11 +7,11 @@ import libzed.core.ds as lds;
 import match_switch.lut.{ms_arm_word_tag, ms_try_pack_lut};
 
 import match_switch.model.{
+  MsPattern,
   MsSwitchInput,
   MsSwitchPlan,
   ms_checked_span_le,
   ms_dense_span,
-  ms_empty_pat,
   ms_err_bad_arm_idx,
   ms_err_bad_pattern_kind,
   ms_err_bad_scrut_kind,
@@ -59,7 +59,7 @@ local mp_expand_patterns(inp: MsSwitchInput) -> (int, int, [int], [int], bool, i
     initial .min_k = 0;
     initial .max_v = 0;
     while i < n_pats && err == 0;
-    p = inp.patterns[i] else #outOfBounds -> ms_empty_pat();
+    p = inp.patterns[i] else #outOfBounds -> MsPattern(kind: -1, arm_idx: -1, lo: 0, hi: 0);
     step = if p.arm_idx < 0 || p.arm_idx >= n_arms {
       (ms_err_bad_arm_idx(), p.arm_idx, ks, as_, mono, min_k, max_v)
     } else if p.kind == ms_pat_exact() {

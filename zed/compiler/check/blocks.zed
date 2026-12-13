@@ -234,9 +234,6 @@ ast_add(ast: AstArena, node: AstNode) -> AstAddRes = AstAddRes(
 /// Fetches node [id] from [ast], returning a sentinel tag-0 node on `#outOfBounds`.
 ast_get(ast: AstArena, id: int) -> AstNode = ast.nodes[id] else #outOfBounds -> ast_node(0, 0, 0, 0);
 
-/// Zigzag-encodes signed integer [x] to a non-negative integer.
-zz_nat(x: int) -> int = bin_zigzag_encode(x);
-
 /// Cantor-pairs signed integers [a] and [b] into a collision-free non-negative key.
 pair_key(a: int, b: int) -> int {
   x = bin_zigzag_encode(a);

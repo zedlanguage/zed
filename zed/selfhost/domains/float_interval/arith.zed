@@ -25,7 +25,6 @@ import domains.float_interval.carrier.{
 import domains.float_interval.ops.{
   add_endpoint_down,
   add_endpoint_up,
-  div_interval,
   include_zero_products,
   mul_endpoint_bounds,
 };
@@ -53,21 +52,6 @@ local get_bounds(iv: FloatInterval) -> (CanonFloat, CanonFloat) | #none = if iv.
   CanonFloat(kind: iv.kind, bits: iv.lo_bits),
   CanonFloat(kind: iv.kind, bits: iv.hi_bits),
 ) else #none;
-
-/// Empty (bottom) float interval for [iv]'s carrier kind.
-///
-/// ## Params
-/// - [iv]: Reference interval supplying carrier precision.
-///
-/// ## Returns
-/// Empty `FloatInterval`.
-local empty_like(iv: FloatInterval) -> FloatInterval = FloatInterval(
-  kind: iv.kind,
-  has_bounds: false,
-  lo_bits: 0,
-  hi_bits: 0,
-  may_nan: false,
-);
 
 /// Widening $a \nabla \text{next}$ expanding growing bounds directly to $\pm\infty$.
 ///
@@ -112,7 +96,9 @@ fiv_widen_impl(a: FloatInterval, next: FloatInterval) -> FloatInterval {
 fiv_narrow_impl(a: FloatInterval, next: FloatInterval) -> FloatInterval {
   // Only replace infinite widened endpoints with finite bounds from the next iterate.
   k = a.kind;
-  if !a.has_bounds && !a.may_nan || !next.has_bounds && !next.may_nan { empty_like(a) } else {
+  if !a.has_bounds && !a.may_nan || !next.has_bounds && !next.may_nan {
+    FloatInterval(kind: a.kind, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: false)
+  } else {
     may_nan = a.may_nan && next.may_nan;
     match get_bounds(a) {
       #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
@@ -182,7 +168,9 @@ fiv_abs_impl(a: FloatInterval) -> FloatInterval = match get_bounds(a) {
 fiv_add_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
   // Propagate NaN from (+inf) + (-inf) while computing outward-rounded endpoint sums.
   k = a.kind;
-  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan { empty_like(a) } else {
+  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan {
+    FloatInterval(kind: a.kind, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: false)
+  } else {
     may_nan0 = a.may_nan || b.may_nan;
     match get_bounds(a) {
       #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: may_nan0),
@@ -231,7 +219,9 @@ local fold_mul_corner(x: CanonFloat, y: CanonFloat, lo: CanonFloat, hi: CanonFlo
 fiv_mul_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
   // Detect 0 * inf indeterminate forms and take outward hull of all four corner products.
   k = a.kind;
-  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan { empty_like(a) } else {
+  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan {
+    FloatInterval(kind: a.kind, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: false)
+  } else {
     may_nan0 = a.may_nan || b.may_nan;
     match get_bounds(a) {
       #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: may_nan0),
@@ -262,16 +252,6 @@ fiv_mul_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
   }
 }
 
-/// Sound outward-rounded forward division $a / b$.
-///
-/// ## Params
-/// - [a]: Dividend interval.
-/// - [b]: Divisor interval.
-///
-/// ## Returns
-/// Sound enclosing quotient `FloatInterval`.
-fiv_div_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval = div_interval(a, b);
-
 /// Exact forward IEEE 754-2019 NaN-propagating `minimum` (ordering `-0.0 < +0.0`).
 ///
 /// ## Params
@@ -282,7 +262,9 @@ fiv_div_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval = div_interval
 /// Forward minimum `FloatInterval`.
 fiv_min_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
   k = a.kind;
-  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan { empty_like(a) } else {
+  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan {
+    FloatInterval(kind: a.kind, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: false)
+  } else {
     may_nan = a.may_nan || b.may_nan;
     match get_bounds(a) {
       #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
@@ -310,7 +292,9 @@ fiv_min_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
 /// Forward maximum `FloatInterval`.
 fiv_max_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
   k = a.kind;
-  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan { empty_like(a) } else {
+  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan {
+    FloatInterval(kind: a.kind, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: false)
+  } else {
     may_nan = a.may_nan || b.may_nan;
     match get_bounds(a) {
       #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),

@@ -86,19 +86,9 @@ struct TiCheckReport {
   first_bad_node: int,
 }
 
-/// Sentinel empty [`TiExprNode`] returned on `#outOfBounds`.
-local q_empty_node() -> TiExprNode = TiExprNode(
-  kind: 0,
-  a: -1,
-  b: -1,
-  c: -1,
-  extra_start: 0,
-  extra_len: 0,
-  imm: -1,
-);
-
-/// Fetches node [i] from [nodes], or [`q_empty_node`] on `#outOfBounds`.
-local q_gn(nodes: [TiExprNode], i: int) -> TiExprNode = nodes[i] else #outOfBounds -> q_empty_node();
+/// Fetches node [i] from [nodes], or a sentinel `TiExprNode` on `#outOfBounds`.
+local q_gn(nodes: [TiExprNode], i: int) -> TiExprNode = nodes[i]
+  else #outOfBounds -> TiExprNode(kind: 0, a: -1, b: -1, c: -1, extra_start: 0, extra_len: 0, imm: -1);
 
 /// Pops the trailing element from stack [xs], returning `([], d)` on `#empty`.
 local q_pop(xs: [int], d: int) -> ([int], int) {
@@ -161,7 +151,9 @@ local q_unwrap_equiv_target(nodes: [TiExprNode], start_id: int) -> int = if star
     initial .done = false;
     while !done && steps < cap;
     ok = cur >= 0 && cur < nodes.len;
-    nd = if ok { q_gn(nodes, cur) } else { q_empty_node() };
+    nd = if ok { q_gn(nodes, cur) } else {
+      TiExprNode(kind: 0, a: -1, b: -1, c: -1, extra_start: 0, extra_len: 0, imm: -1)
+    };
     peel = ok
       && (nd.kind == ti_expr_annot_equiv() || nd.kind == ti_expr_annot_other() || q_is_single_tail_block(nd));
     if peel {
@@ -224,7 +216,9 @@ ti_walk_target_queries(nodes: [TiExprNode], extras: [int], root_expr: int) -> (i
     eid = pe[1];
     in_eq = pg[1] != 0;
     valid_id = eid >= 0 && eid < nodes.len;
-    nd = if valid_id { q_gn(nodes, eid) } else { q_empty_node() };
+    nd = if valid_id { q_gn(nodes, eid) } else {
+      TiExprNode(kind: 0, a: -1, b: -1, c: -1, extra_start: 0, extra_len: 0, imm: -1)
+    };
     k = nd.kind;
 
     is_has = valid_id && k == ti_expr_target_has_intrinsic();
@@ -236,7 +230,9 @@ ti_walk_target_queries(nodes: [TiExprNode], extras: [int], root_expr: int) -> (i
     // `Match.scrutinee`, and `MatchArm.guard` (never branch bodies).
     tgt_id = if valid_id && k == ti_expr_annot_equiv() { q_unwrap_equiv_target(nodes, nd.a) } else { -1 };
     unwrap_cyc = valid_id && k == ti_expr_annot_equiv() && tgt_id == -2;
-    inner_nd = if tgt_id >= 0 && tgt_id < nodes.len { q_gn(nodes, tgt_id) } else { q_empty_node() };
+    inner_nd = if tgt_id >= 0 && tgt_id < nodes.len { q_gn(nodes, tgt_id) } else {
+      TiExprNode(kind: 0, a: -1, b: -1, c: -1, extra_start: 0, extra_len: 0, imm: -1)
+    };
     eq_if = valid_id && k == ti_expr_annot_equiv() && tgt_id >= 0 && inner_nd.kind == ti_expr_if();
     eq_match = valid_id && k == ti_expr_annot_equiv() && tgt_id >= 0 && inner_nd.kind == ti_expr_match();
 

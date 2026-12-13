@@ -89,12 +89,6 @@ struct Congruence { is_bot: bool, modulus: int, rem: int }
 /// Extended GCD result alias bound to `libzed.math.num.EgcdResult`.
 type ExtGcd = ln.EgcdResult;
 
-/// Returns `|x|`.
-dom_abs(x: int) -> int = abs(x);
-
-/// Returns canonical non-negative `gcd(a, b)`.
-dom_gcd(a: int, b: int) -> int = gcd(a, b);
-
 /// Computes extended GCD of [a] and [b].
 ext_gcd(a: int, b: int) -> ln.EgcdResult = ln.egcd(a, b);
 

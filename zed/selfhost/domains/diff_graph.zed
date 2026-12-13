@@ -63,15 +63,6 @@ type DiffSolveOut = #dgSol(sol: DiffSolution) | #dgErr(err: DomainRefusal);
 /// Empty [DiffGraph].
 diff_graph_new(var_count: int) -> DiffGraph = DiffGraph(var_count:, constraints: []);
 
-/// Returns the number of declared variables in [g].
-///
-/// ## Params
-/// - [g]: Difference-constraint system.
-///
-/// ## Returns
-/// Variable count.
-diff_graph_var_count(g: DiffGraph) -> int = g.var_count;
-
 /// Validates that variable index [raw] lies in $0 \dots g.\text{var\_count} - 1$.
 ///
 /// ## Params

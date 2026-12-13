@@ -15,9 +15,6 @@ ti_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
 } else { xs };
 
-/// Allocates an integer vector of length [n] filled with [v].
-ti_fill(n: int, v: int) -> [int] = lds.fill_ints(n, v);
-
 // --- 25-Bit Target-Independent ISA Feature Capability Masks (`zed-zir::cpu_feat`) ---
 
 ti_feat_sse2() -> int = 1;

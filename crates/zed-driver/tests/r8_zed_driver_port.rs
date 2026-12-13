@@ -464,7 +464,7 @@ main() -> [int] = {{
     i64_min = -9223372036854775807 - 1;
     min_ok = cost_int_to_dec(i64_min) == "-9223372036854775808"
         && cost_bytes_to_str(cost_int_to_bytes(i64_min)) == "-9223372036854775808"
-        && drv_int_to_dec(i64_min) == "-9223372036854775808";
+        && lt.int_to_dec(i64_min) == "-9223372036854775808";
     render_ok = if j_txt == want_j && len(p_txt) > 40 && driver_o1_policy_probe(3) == 4 && min_ok {{ 1 }} else {{ 0 }};
     [def_ok, rules_ok, ids_ok, rf_bad, rem_ok, p13_bag_ok, p13_drv_ok, render_ok]
 }};

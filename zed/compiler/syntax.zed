@@ -302,13 +302,10 @@ parse_bytes(src: Bytes) -> AstArena {
 }
 
 // --- Canonical round-trip formatter & O(N) structural checksum ---
-/// Renders ASCII byte [b] as a 1-character string.
-ascii_byte_str(b: int) -> Utf8String = lt.ascii_byte_str(b);
-
 /// Decodes ASCII slice `[pos, end_pos)` of [src] into a string.
 slice_to_str(src: Bytes, pos: int, end_pos: int, acc: Utf8String) -> Utf8String = if pos >= end_pos {
   acc
-} else { slice_to_str(src, pos + 1, end_pos, acc ++ ascii_byte_str(byte_at(src, pos))) };
+} else { slice_to_str(src, pos + 1, end_pos, acc ++ lt.ascii_byte_str(byte_at(src, pos))) };
 
 /// Maps operator token tag [kind] to its canonical surface spelling.
 op_str(kind: int) -> Utf8String = match kind {

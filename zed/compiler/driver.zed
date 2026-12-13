@@ -150,50 +150,47 @@ driver_build_result(
 
 // --- Deterministic Summary Formatting ---
 
-/// Formats signed integer [n] in decimal via `libzed.text.text.int_to_dec`.
-local drv_int_to_dec(n: int) -> Utf8String = lt.int_to_dec(n);
-
 /// Renders [`DriverPipelineResult`] [res] as a deterministic single-line plain-text summary.
 driver_summary_plain(res: DriverPipelineResult) -> Utf8String = "driver exit="
-  ++ drv_int_to_dec(res.exit_code)
+  ++ lt.int_to_dec(res.exit_code)
   ++ " units="
-  ++ drv_int_to_dec(res.units_compiled)
+  ++ lt.int_to_dec(res.units_compiled)
   ++ " checked="
-  ++ drv_int_to_dec(res.units_checked)
+  ++ lt.int_to_dec(res.units_checked)
   ++ " cutoff="
-  ++ drv_int_to_dec(res.units_cutoff)
+  ++ lt.int_to_dec(res.units_cutoff)
   ++ " max_check_executions="
-  ++ drv_int_to_dec(res.max_check_exec)
+  ++ lt.int_to_dec(res.max_check_exec)
   ++ " errors="
-  ++ drv_int_to_dec(res.error_count)
+  ++ lt.int_to_dec(res.error_count)
   ++ " warnings="
-  ++ drv_int_to_dec(res.warning_count)
+  ++ lt.int_to_dec(res.warning_count)
   ++ " remarks="
-  ++ drv_int_to_dec(res.remark_count);
+  ++ lt.int_to_dec(res.remark_count);
 
 /// Renders [`DriverPipelineResult`] [res] as a deterministic `zed.driver.v1` JSON object.
 driver_summary_json(res: DriverPipelineResult) -> Utf8String = "{\"schema\":\"zed.driver.v1\",\"exit_code\":"
-  ++ drv_int_to_dec(res.exit_code)
+  ++ lt.int_to_dec(res.exit_code)
   ++ ",\"units_compiled\":"
-  ++ drv_int_to_dec(res.units_compiled)
+  ++ lt.int_to_dec(res.units_compiled)
   ++ ",\"units_checked\":"
-  ++ drv_int_to_dec(res.units_checked)
+  ++ lt.int_to_dec(res.units_checked)
   ++ ",\"units_cutoff\":"
-  ++ drv_int_to_dec(res.units_cutoff)
+  ++ lt.int_to_dec(res.units_cutoff)
   ++ ",\"max_check_executions\":"
-  ++ drv_int_to_dec(res.max_check_exec)
+  ++ lt.int_to_dec(res.max_check_exec)
   ++ ",\"errors\":"
-  ++ drv_int_to_dec(res.error_count)
+  ++ lt.int_to_dec(res.error_count)
   ++ ",\"warnings\":"
-  ++ drv_int_to_dec(res.warning_count)
+  ++ lt.int_to_dec(res.warning_count)
   ++ ",\"remarks\":"
-  ++ drv_int_to_dec(res.remark_count)
+  ++ lt.int_to_dec(res.remark_count)
   ++ ",\"cost_violations\":"
-  ++ drv_int_to_dec(res.cost_violations)
+  ++ lt.int_to_dec(res.cost_violations)
   ++ ",\"pin_mismatches\":"
-  ++ drv_int_to_dec(res.pin_mismatches)
+  ++ lt.int_to_dec(res.pin_mismatches)
   ++ ",\"grant_violations\":"
-  ++ drv_int_to_dec(res.grant_violations)
+  ++ lt.int_to_dec(res.grant_violations)
   ++ ",\"has_cycle\":"
   ++ if res.has_cycle { "true" } else { "false" }
   ++ "}";
