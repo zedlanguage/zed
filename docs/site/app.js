@@ -143,7 +143,7 @@ function mountVisualizer(container, vizSpec) {
       <select class="mini-btn" data-preset aria-label="Choose nested map dataset">
         <option value="regionalSales">3-Level Regional Sales</option>
         <option value="benchMatrix">4-Level Benchmark Matrix</option>
-        <option value="raggedTelemetry">Ragged Mixed-Depth Telemetry</option>
+        <option value="raggedTelemetry">Mixed-Depth Sensor Metrics</option>
       </select>
       <button class="mini-btn" type="button" data-mode>Switch to pivot view</button>
     `;
@@ -259,8 +259,8 @@ function mountVisualizer(container, vizSpec) {
   }
 
   if (vizSpec.kind === 'type_lattice') {
-    let focus = 'narrow';
-    controls.innerHTML = `<select class="mini-btn" data-focus><option value="narrow">Handling a failure: int | #divByZero → int</option><option value="domain">u8 is the range int[0..=255]</option></select>`;
+    let focus = vizSpec.defaultConfig?.focus === 'domain' ? 'domain' : 'narrow';
+    controls.innerHTML = `<select class="mini-btn" data-focus><option value="narrow"${focus === 'narrow' ? ' selected' : ''}>Handling a failure: int | #divByZero → int</option><option value="domain"${focus === 'domain' ? ' selected' : ''}>u8 is the range int[0..=255]</option></select>`;
     const redraw = () => {
       stage.innerHTML = renderTypeLatticeSvg({ focus });
       readout.textContent = focus === 'narrow'
@@ -291,13 +291,14 @@ function mountVisualizer(container, vizSpec) {
   }
 
   if (vizSpec.kind === 'units') {
-    let scenario = 'affine_ok';
+    const validScenarios = new Set(['affine_ok', 'affine_err', 'velocity', 'kinetic_energy']);
+    let scenario = validScenarios.has(vizSpec.defaultConfig?.scenario) ? vizSpec.defaultConfig.scenario : 'affine_ok';
     controls.innerHTML = `
       <select class="mini-btn" data-scenario>
-        <option value="affine_ok">20 °C (reading) + 5 K (change) -> Valid</option>
-        <option value="affine_err">20 °C (reading) + 10 °C (reading) -> Rejected</option>
-        <option value="velocity">100 m / 9.58 s -> Velocity (m/s)</option>
-        <option value="kinetic_energy">0.5 * 2 kg * (3 m/s)^2 -> 9 J (kg*m^2/s^2)</option>
+        <option value="affine_ok"${scenario === 'affine_ok' ? ' selected' : ''}>20 °C (reading) + 5 K (change) -> Valid</option>
+        <option value="affine_err"${scenario === 'affine_err' ? ' selected' : ''}>20 °C (reading) + 10 °C (reading) -> Rejected</option>
+        <option value="velocity"${scenario === 'velocity' ? ' selected' : ''}>100 m / 9.58 s -> Velocity (m/s)</option>
+        <option value="kinetic_energy"${scenario === 'kinetic_energy' ? ' selected' : ''}>0.5 * 2 kg * (3 m/s)^2 -> 9 J (kg*m^2/s^2)</option>
       </select>
     `;
     const redraw = () => {
@@ -487,7 +488,7 @@ function renderTopic(index) {
   const progress = document.getElementById('bfs-progress');
   if (prevBtn) prevBtn.disabled = index === 0;
   if (nextBtn) nextBtn.disabled = index === state.flatTopics.length - 1;
-  if (progress) progress.textContent = `Topic ${index + 1} of ${state.flatTopics.length}`;
+  if (progress) progress.textContent = `Lesson ${index + 1} of ${state.flatTopics.length}`;
 
   if (window.location.hash !== topic.anchor) {
     window.history.replaceState(null, '', topic.anchor);

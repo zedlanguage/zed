@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "id": "units-affine",
-  "tierId": "domains",
-  "bfsLevel": 3,
+  "tierId": "collections",
+  "bfsLevel": 2,
   "anchor": "#units-affine",
   "title": "Physical Units & Temperature Scales",
   "summary": "Attach real physical units (`m`, `s`, `km`, `min`, `K`, `degC`) to numbers. Zed checks every calculation, converts between compatible units exactly, and erases all of it before your program runs.",
@@ -86,7 +86,7 @@
   ],
   "visualizer": {
     "kind": "units",
-    "title": "SI Dimension Vector & Affine Scale Visualizer",
+    "title": "Physical Units & Temperature Scales",
     "defaultConfig": {
       "scenario": "kinetic_energy"
     },
@@ -116,6 +116,6 @@
         }
       }
     ],
-    "guidance": "Inspect exact SI exponent cancellation across velocity, kinetic energy, and affine temperatures."
+    "guidance": "See how compatible units combine and cancel at compile time — and why adding two temperature readings is rejected."
   }
 }

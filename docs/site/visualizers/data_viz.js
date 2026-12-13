@@ -32,27 +32,27 @@ export function renderPersistentTreeSvg({ insertKey = 14 } = {}) {
     : ['v2-8', 'v2-12', 'v2-15', `new-${key}`];
 
   const v1Nodes = [
-    { id: 'v1-8', x: 150, y: 48, label: '8', rc: 'rc=1', role: 'v1' },
-    { id: 'v1-4', x: 86, y: 112, label: '4', rc: goLeft ? 'rc=1' : 'rc=2', role: goLeft ? 'v1' : 'shared' },
-    { id: 'v1-12', x: 214, y: 112, label: '12', rc: goLeft ? 'rc=2' : 'rc=1', role: goLeft ? 'shared' : 'v1' },
-    { id: 'v1-2', x: 52, y: 176, label: '2', rc: 'rc=1', role: goLeft ? 'v1' : 'shared' },
-    { id: 'v1-6', x: 118, y: 176, label: '6', rc: goLeft ? 'rc=2' : 'rc=1', role: 'shared' },
-    { id: 'v1-10', x: 182, y: 176, label: '10', rc: goLeft ? 'rc=1' : 'rc=2', role: 'shared' },
-    { id: 'v1-15', x: 248, y: 176, label: '15', rc: 'rc=1', role: goLeft ? 'shared' : 'v1' },
+    { id: 'v1-8', x: 150, y: 48, label: '8', rc: '1 ref', role: 'v1' },
+    { id: 'v1-4', x: 86, y: 112, label: '4', rc: goLeft ? '1 ref' : '2 refs', role: goLeft ? 'v1' : 'shared' },
+    { id: 'v1-12', x: 214, y: 112, label: '12', rc: goLeft ? '2 refs' : '1 ref', role: goLeft ? 'shared' : 'v1' },
+    { id: 'v1-2', x: 52, y: 176, label: '2', rc: '1 ref', role: goLeft ? 'v1' : 'shared' },
+    { id: 'v1-6', x: 118, y: 176, label: '6', rc: goLeft ? '2 refs' : '1 ref', role: 'shared' },
+    { id: 'v1-10', x: 182, y: 176, label: '10', rc: goLeft ? '1 ref' : '2 refs', role: 'shared' },
+    { id: 'v1-15', x: 248, y: 176, label: '15', rc: '1 ref', role: goLeft ? 'shared' : 'v1' },
   ];
 
   const v2Nodes = goLeft
     ? [
-        { id: 'v2-8', x: 460, y: 48, label: "8'", rc: 'rc=1', role: 'copied' },
-        { id: 'v2-4', x: 396, y: 112, label: "4'", rc: 'rc=1', role: 'copied' },
-        { id: 'v2-2', x: 332, y: 176, label: "2'", rc: 'rc=1', role: 'copied' },
-        { id: `new-${key}`, x: 364, y: 240, label: String(key), rc: 'rc=1', role: 'copied' },
+        { id: 'v2-8', x: 460, y: 48, label: "8'", rc: '1 ref', role: 'copied' },
+        { id: 'v2-4', x: 396, y: 112, label: "4'", rc: '1 ref', role: 'copied' },
+        { id: 'v2-2', x: 332, y: 176, label: "2'", rc: '1 ref', role: 'copied' },
+        { id: `new-${key}`, x: 364, y: 240, label: String(key), rc: '1 ref', role: 'copied' },
       ]
     : [
-        { id: 'v2-8', x: 460, y: 48, label: "8'", rc: 'rc=1', role: 'copied' },
-        { id: 'v2-12', x: 524, y: 112, label: "12'", rc: 'rc=1', role: 'copied' },
-        { id: 'v2-15', x: 588, y: 176, label: "15'", rc: 'rc=1', role: 'copied' },
-        { id: `new-${key}`, x: 556, y: 240, label: String(key), rc: 'rc=1', role: 'copied' },
+        { id: 'v2-8', x: 460, y: 48, label: "8'", rc: '1 ref', role: 'copied' },
+        { id: 'v2-12', x: 524, y: 112, label: "12'", rc: '1 ref', role: 'copied' },
+        { id: 'v2-15', x: 588, y: 176, label: "15'", rc: '1 ref', role: 'copied' },
+        { id: `new-${key}`, x: 556, y: 240, label: String(key), rc: '1 ref', role: 'copied' },
       ];
 
   const edges = [
@@ -104,7 +104,7 @@ export function renderPersistentTreeSvg({ insertKey = 14 } = {}) {
     edges.join('') +
     v1Nodes.map(renderNode).join('') +
     v2Nodes.map(renderNode).join('') +
-    `<text x="20" y="288" fill="#9fb0c8" font-size="10.5" font-family="sans-serif">Solid blue: O(log n) copied spine (${copiedIds.length} nodes). Dashed teal: O(1) shared subtrees (Perceus RC drops when rc == 0).</text>` +
+    `<text x="20" y="288" fill="#9fb0c8" font-size="10.5" font-family="sans-serif">Solid blue: only the ${copiedIds.length} nodes on the updated path are copied. Dashed teal: untouched subtrees are shared (freed when refs hit 0).</text>` +
     `</svg>`
   );
 }
@@ -134,8 +134,8 @@ export function renderTypeLatticeSvg({ focus = 'narrow' } = {}) {
 
   const caption =
     mode === 'narrow'
-      ? 'Set difference: (int | #divByZero) \\ #divByZero narrows statically to int.'
-      : 'Domain subsetting: u8 (int[0..=255]) and i64 are exact sub-intervals of mathematical int.';
+      ? 'Handling #divByZero with else removes it from the union, leaving a plain int.'
+      : 'Machine integer types like u8 (0..=255) and i64 are exact ranges inside int.';
 
   const boxes = nodes
     .map((n) => {
@@ -215,7 +215,7 @@ export function renderTensorLayoutSvg({ rows = 4, cols = 4, mode = 'row_major' }
 
   const width = memStartX + memCols * (memCellW + 4) + 20;
   const height = Math.max(padY + rCount * (cellSize + 6), padY + Math.ceil(total / memCols) * 48) + 38;
-  const summary = `Mode: ${safeMode} | Bijection over 0..${total - 1} | Column bank conflicts: ${colConflicts}`;
+  const summary = `Layout: ${safeMode} | 1-to-1 slots 0..${total - 1} | Column bank conflicts: ${colConflicts}`;
 
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Tensor memory layout visualization" data-viz="tensor_layout" data-mode="${safeMode}" data-col-conflicts="${colConflicts}">` +
@@ -233,18 +233,18 @@ export function renderUnitsSvg({ scenario = 'affine_ok' } = {}) {
   const presets = {
     affine_ok: {
       status: 'valid',
-      left: { title: 'Point(20 degC)', dim: 'dim=[0,0,0,1]', kind: 'Affine Point' },
+      left: { title: '20 °C (reading)', dim: 'Temperature point', kind: 'Position on scale' },
       op: '+',
-      right: { title: 'Delta(5 K)', dim: 'dim=[0,0,0,1]', kind: 'Vector Delta' },
-      result: { title: 'Point(25 degC)', dim: 'dim=[0,0,0,1]', kind: 'Valid (0 runtime bytes)' },
+      right: { title: '5 K (change)', dim: 'Temperature delta', kind: 'Amount of warming' },
+      result: { title: '25 °C (reading)', dim: 'Temperature point', kind: 'Valid (0 runtime bytes)' },
       accent: '#9ece6a',
     },
     affine_err: {
       status: 'error',
-      left: { title: 'Point(20 degC)', dim: 'dim=[0,0,0,1]', kind: 'Affine Point' },
+      left: { title: '20 °C (reading)', dim: 'Temperature point', kind: 'Position on scale' },
       op: '+',
-      right: { title: 'Point(10 degC)', dim: 'dim=[0,0,0,1]', kind: 'Affine Point' },
-      result: { title: 'Compile Error', dim: 'Point + Point forbidden', kind: 'Use (p1 - p2) -> Delta' },
+      right: { title: '10 °C (reading)', dim: 'Temperature point', kind: 'Position on scale' },
+      result: { title: 'Compile Error', dim: 'Reading + Reading invalid', kind: 'Subtract for a K change' },
       accent: '#f7768e',
     },
     velocity: {
@@ -252,7 +252,7 @@ export function renderUnitsSvg({ scenario = 'affine_ok' } = {}) {
       left: { title: '100 m', dim: 'L^1 T^0', kind: 'Distance' },
       op: '/',
       right: { title: '9.58 s', dim: 'L^0 T^1', kind: 'Duration' },
-      result: { title: '10.44 m/s', dim: 'L^1 T^-1', kind: 'Speed (erased at codegen)' },
+      result: { title: '10.44 m/s', dim: 'L^1 T^-1', kind: 'Speed (erased when compiled)' },
       accent: '#4fd1c5',
     },
     kinetic_energy: {

@@ -433,18 +433,128 @@
             "mode": "executable",
             "expectedOutput": "atom:#noSuchSlot"
           }
+        },
+        {
+          "id": "type-lattice-domains",
+          "anchor": "#type-lattice-domains",
+          "title": "Smart Narrowing & Range Types",
+          "bfsLevel": 1,
+          "summary": "Zed tracks the exact range of every integer and narrows it inside each `if` branch — so checks you have already made never need repeating, and impossible failures disappear.",
+          "highlights": [
+            "After `if x != 0`, Zed knows `x` is not zero inside that branch — so `100 div x` needs no `#divByZero` handling.",
+            "Types are sets: `int[1..]` is \"every integer from 1 up\", and branches intersect these sets automatically.",
+            "Explore the visualizer below to see how ranges and failure cases nest inside each other."
+          ],
+          "example": {
+            "code": "//@control value slider min=-10 max=10 step=1 label=\"Input x (try negative, 0, positive)\"\n//@output result badge label=\"Narrowed result\"\n// Inside `x != 0`, Zed proves `x` cannot be zero, so `100 div x` needs no fallback!\nsafeScale(x: int) -> int =\n  if x != 0 then 100 div x else 0;\n\nmain() -> int = {\n  value = 5;\n  safeScale(x: value)\n};",
+            "expectedOutput": "int:20",
+            "expectedTypes": [
+              "main: () -> int"
+            ],
+            "parseCheck": true
+          },
+          "experiment": {
+            "prompt": "Slide `value` to `-4` to pass `x != 0` and compute `100 div -4 = -25` with zero runtime `#divByZero` check.",
+            "hint": "Notice there is not a single `else #divByZero` anywhere in `safeScale` — the type checker proved division safe!",
+            "tryCode": "//@control value slider min=-10 max=10 step=1 label=\"Input x (try negative, 0, positive)\"\n//@output result badge label=\"Narrowed result\"\nsafeScale(x: int) -> int =\n  if x != 0 then 100 div x else 0;\n\nmain() -> int = {\n  value = -4;\n  safeScale(x: value)\n};",
+            "mode": "executable",
+            "expectedOutput": "int:-25"
+          },
+          "visualizer": {
+            "kind": "type_lattice",
+            "title": "How Types Nest and Narrow",
+            "defaultConfig": {
+              "focus": "domain"
+            },
+            "presets": [
+              {
+                "label": "u8 is a range of int",
+                "payload": {
+                  "focus": "domain"
+                }
+              },
+              {
+                "label": "Handling a failure",
+                "payload": {
+                  "focus": "narrow"
+                }
+              }
+            ],
+            "guidance": "Compare `u8 = int[0..=255]` sitting inside `int` with how handling `#divByZero` removes it from a result type."
+          }
         }
       ]
     },
     {
       "id": "collections",
       "anchor": "#collections",
-      "title": "3. Working with Data",
+      "title": "3. Units, Collections & Tables",
       "bfsLevel": 2,
       "badge": "Data",
       "expandedByDefault": false,
       "summary": "Lists, maps, and tables all work the same way in Zed: filter, transform, group, and look things up with short, readable pipelines — then build whole tables from a single equation.",
       "topics": [
+        {
+          "id": "units-affine",
+          "anchor": "#units-affine",
+          "title": "Physical Units & Temperature Scales",
+          "bfsLevel": 2,
+          "summary": "Attach real physical units (`m`, `s`, `km`, `min`, `K`, `degC`) to numbers. Zed checks every calculation, converts between compatible units exactly, and erases all of it before your program runs.",
+          "highlights": [
+            "Pass kilometers where meters are expected and Zed converts automatically — the × 1000 is folded in while compiling.",
+            "Temperatures are handled correctly: a °C reading plus a K change is a reading; reading − reading is a change.",
+            "Unit checking happens entirely at compile time — zero runtime bytes and zero slowdown."
+          ],
+          "example": {
+            "code": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 5;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 25 °C is 298.15 K.\n  warmed.to(\"K\")\n};",
+            "expectedOutput": "f64:0x4072a26666666666",
+            "expectedTypes": [
+              "main: () -> f64"
+            ],
+            "parseCheck": true
+          },
+          "experiment": {
+            "prompt": "Set `celsius` to 20 and `warming` to 80 to reach the boiling point of water.",
+            "hint": "20 °C + 80 K = 100 °C, which is exactly 373.15 K.",
+            "tryCode": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 80;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 25 °C is 298.15 K.\n  warmed.to(\"K\")\n};",
+            "mode": "executable",
+            "expectedOutput": "f64:0x4077526666666666"
+          },
+          "visualizer": {
+            "kind": "units",
+            "title": "Physical Units & Temperature Scales",
+            "defaultConfig": {
+              "scenario": "kinetic_energy"
+            },
+            "presets": [
+              {
+                "label": "Kinetic Energy (J)",
+                "payload": {
+                  "scenario": "kinetic_energy"
+                }
+              },
+              {
+                "label": "Velocity (m/s)",
+                "payload": {
+                  "scenario": "velocity"
+                }
+              },
+              {
+                "label": "Reading + Change (Valid)",
+                "payload": {
+                  "scenario": "affine_ok"
+                }
+              },
+              {
+                "label": "Reading + Reading (Rejected)",
+                "payload": {
+                  "scenario": "affine_err"
+                }
+              }
+            ],
+            "guidance": "See how compatible units combine and cancel at compile time — and why adding two temperature readings is rejected."
+          }
+        },
         {
           "id": "morphisms-maps",
           "anchor": "#morphisms-maps",
@@ -560,7 +670,7 @@
                 }
               },
               {
-                "label": "Ragged Mixed-Depth Telemetry",
+                "label": "Mixed-Depth Sensor Metrics",
                 "mode": "nested",
                 "payload": {
                   "cpu": {
@@ -650,7 +760,7 @@
     {
       "id": "domains",
       "anchor": "#domains",
-      "title": "4. Parallelism, Streams & Science",
+      "title": "4. Parallelism, Streams & Calculus",
       "bfsLevel": 3,
       "badge": "Science",
       "expandedByDefault": false,
@@ -766,67 +876,6 @@
               }
             ],
             "guidance": "Move the step slider: the current and previous two values rotate through the same 4 slots, so memory never grows."
-          }
-        },
-        {
-          "id": "units-affine",
-          "anchor": "#units-affine",
-          "title": "Physical Units & Temperature Scales",
-          "bfsLevel": 3,
-          "summary": "Attach real physical units (`m`, `s`, `km`, `min`, `K`, `degC`) to numbers. Zed checks every calculation, converts between compatible units exactly, and erases all of it before your program runs.",
-          "highlights": [
-            "Pass kilometers where meters are expected and Zed converts automatically — the × 1000 is folded in while compiling.",
-            "Temperatures are handled correctly: a °C reading plus a K change is a reading; reading − reading is a change.",
-            "Unit checking happens entirely at compile time — zero runtime bytes and zero slowdown."
-          ],
-          "example": {
-            "code": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 5;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 25 °C is 298.15 K.\n  warmed.to(\"K\")\n};",
-            "expectedOutput": "f64:0x4072a26666666666",
-            "expectedTypes": [
-              "main: () -> f64"
-            ],
-            "parseCheck": true
-          },
-          "experiment": {
-            "prompt": "Set `celsius` to 20 and `warming` to 80 to reach the boiling point of water.",
-            "hint": "20 °C + 80 K = 100 °C, which is exactly 373.15 K.",
-            "tryCode": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 80;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 25 °C is 298.15 K.\n  warmed.to(\"K\")\n};",
-            "mode": "executable",
-            "expectedOutput": "f64:0x4077526666666666"
-          },
-          "visualizer": {
-            "kind": "units",
-            "title": "SI Dimension Vector & Affine Scale Visualizer",
-            "defaultConfig": {
-              "scenario": "kinetic_energy"
-            },
-            "presets": [
-              {
-                "label": "Kinetic Energy (J)",
-                "payload": {
-                  "scenario": "kinetic_energy"
-                }
-              },
-              {
-                "label": "Velocity (m/s)",
-                "payload": {
-                  "scenario": "velocity"
-                }
-              },
-              {
-                "label": "Reading + Change (Valid)",
-                "payload": {
-                  "scenario": "affine_ok"
-                }
-              },
-              {
-                "label": "Reading + Reading (Rejected)",
-                "payload": {
-                  "scenario": "affine_err"
-                }
-              }
-            ],
-            "guidance": "Inspect exact SI exponent cancellation across velocity, kinetic energy, and affine temperatures."
           }
         },
         {
@@ -1039,55 +1088,6 @@
       "expandedByDefault": false,
       "summary": "How Zed gets its speed and its guarantees: types as sets of values, one pure function that can run at compile time or at runtime, and optimizations you can independently check.",
       "topics": [
-        {
-          "id": "type-lattice-domains",
-          "anchor": "#type-lattice-domains",
-          "title": "Smart Narrowing & Range Types",
-          "bfsLevel": 5,
-          "summary": "Zed tracks the exact range of every integer and narrows it inside each `if` branch — so checks you have already made never need repeating, and impossible failures disappear.",
-          "highlights": [
-            "After `if x != 0`, Zed knows `x` is not zero inside that branch — so `100 div x` needs no `#divByZero` handling.",
-            "Types are sets: `int[1..]` is \"every integer from 1 up\", and branches intersect these sets automatically.",
-            "Explore the visualizer below to see how ranges and failure cases nest inside each other."
-          ],
-          "example": {
-            "code": "//@control value slider min=-10 max=10 step=1 label=\"Input x (try negative, 0, positive)\"\n//@output result badge label=\"Narrowed result\"\n// Inside `x != 0`, Zed proves `x` cannot be zero, so `100 div x` needs no fallback!\nsafeScale(x: int) -> int =\n  if x != 0 then 100 div x else 0;\n\nmain() -> int = {\n  value = 5;\n  safeScale(x: value)\n};",
-            "expectedOutput": "int:20",
-            "expectedTypes": [
-              "main: () -> int"
-            ],
-            "parseCheck": true
-          },
-          "experiment": {
-            "prompt": "Slide `value` to `-4` to pass `x != 0` and compute `100 div -4 = -25` with zero runtime `#divByZero` check.",
-            "hint": "Notice there is not a single `else #divByZero` anywhere in `safeScale` — the type checker proved division safe!",
-            "tryCode": "//@control value slider min=-10 max=10 step=1 label=\"Input x (try negative, 0, positive)\"\n//@output result badge label=\"Narrowed result\"\nsafeScale(x: int) -> int =\n  if x != 0 then 100 div x else 0;\n\nmain() -> int = {\n  value = -4;\n  safeScale(x: value)\n};",
-            "mode": "executable",
-            "expectedOutput": "int:-25"
-          },
-          "visualizer": {
-            "kind": "type_lattice",
-            "title": "How Types Nest and Narrow",
-            "defaultConfig": {
-              "focus": "domain"
-            },
-            "presets": [
-              {
-                "label": "u8 is a range of int",
-                "payload": {
-                  "focus": "domain"
-                }
-              },
-              {
-                "label": "Handling a failure",
-                "payload": {
-                  "focus": "narrow"
-                }
-              }
-            ],
-            "guidance": "Compare `u8 = int[0..=255]` sitting inside `int` with how handling `#divByZero` removes it from a result type."
-          }
-        },
         {
           "id": "interleaved-pe",
           "anchor": "#interleaved-pe",

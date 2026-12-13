@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "id": "type-lattice-domains",
-  "tierId": "internals",
-  "bfsLevel": 5,
+  "tierId": "essentials",
+  "bfsLevel": 1,
   "anchor": "#type-lattice-domains",
   "title": "Smart Narrowing & Range Types",
   "summary": "Zed tracks the exact range of every integer and narrows it inside each `if` branch — so checks you have already made never need repeating, and impossible failures disappear.",

@@ -6,237 +6,211 @@
   "pages": [
     {
       "id": "showcase-overview",
+      "title": "Why Zed? Friendly Syntax, Native Speed",
+      "anchor": "#showcase-overview",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "anchor": "#showcase-overview",
-      "title": "Why Zed? Friendly Syntax, Native Speed",
-      "path": "pages/showcase-overview.json",
-      "visualizerKind": null
+      "file": "showcase-overview.json"
     },
     {
       "id": "showcase-blocks-records",
+      "title": "Block Results & Dot-Exposed Fields",
+      "anchor": "#showcase-blocks-records",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "anchor": "#showcase-blocks-records",
-      "title": "Block Results & Dot-Exposed Fields",
-      "path": "pages/showcase-blocks-records.json",
-      "visualizerKind": null
+      "file": "showcase-blocks-records.json"
     },
     {
       "id": "showcase-types-failures",
+      "title": "Exact Types & Failure-as-Data",
+      "anchor": "#showcase-types-failures",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "anchor": "#showcase-types-failures",
-      "title": "Exact Types & Failure-as-Data",
-      "path": "pages/showcase-types-failures.json",
-      "visualizerKind": "type_lattice"
+      "file": "showcase-types-failures.json"
     },
     {
       "id": "showcase-units-security",
+      "title": "Physical Units & Constant-Time Security",
+      "anchor": "#showcase-units-security",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "anchor": "#showcase-units-security",
-      "title": "Physical Units & Constant-Time Security",
-      "path": "pages/showcase-units-security.json",
-      "visualizerKind": "units"
+      "file": "showcase-units-security.json"
     },
     {
       "id": "showcase-parallel-memory",
+      "title": "Automatic Parallelism & Deterministic Memory",
+      "anchor": "#showcase-parallel-memory",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "anchor": "#showcase-parallel-memory",
-      "title": "Automatic Parallelism & Deterministic Memory",
-      "path": "pages/showcase-parallel-memory.json",
-      "visualizerKind": "dag"
+      "file": "showcase-parallel-memory.json"
     },
     {
       "id": "showcase-ad-proofs-ffi",
+      "title": "Built-In Calculus That Understands Units",
+      "anchor": "#showcase-ad-proofs-ffi",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "anchor": "#showcase-ad-proofs-ffi",
-      "title": "Built-In Calculus That Understands Units",
-      "path": "pages/showcase-ad-proofs-ffi.json",
-      "visualizerKind": null
+      "file": "showcase-ad-proofs-ffi.json"
     },
     {
       "id": "hello-ports",
+      "title": "Programs & Capability Ports",
+      "anchor": "#hello-ports",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "anchor": "#hello-ports",
-      "title": "Programs & Capability Ports",
-      "path": "pages/hello-ports.json",
-      "visualizerKind": null
+      "file": "hello-ports.json"
     },
     {
       "id": "bindings-blocks",
+      "title": "Single Assignment, Shadowing & Blocks",
+      "anchor": "#bindings-blocks",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "anchor": "#bindings-blocks",
-      "title": "Single Assignment, Shadowing & Blocks",
-      "path": "pages/bindings-blocks.json",
-      "visualizerKind": null
+      "file": "bindings-blocks.json"
     },
     {
       "id": "numbers-strings",
+      "title": "Exact Integers, Fractions, Floats & Text",
+      "anchor": "#numbers-strings",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "anchor": "#numbers-strings",
-      "title": "Exact Integers, Fractions, Floats & Text",
-      "path": "pages/numbers-strings.json",
-      "visualizerKind": null
+      "file": "numbers-strings.json"
     },
     {
       "id": "functions-ufcs",
+      "title": "Functions, Named Arguments & Dot-Chaining",
+      "anchor": "#functions-ufcs",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "anchor": "#functions-ufcs",
-      "title": "Functions, Named Arguments & Dot-Chaining",
-      "path": "pages/functions-ufcs.json",
-      "visualizerKind": null
+      "file": "functions-ufcs.json"
     },
     {
       "id": "structs-unions-match",
+      "title": "Structs, `with` Updates & Exhaustive `match`",
+      "anchor": "#structs-unions-match",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "anchor": "#structs-unions-match",
-      "title": "Structs, `with` Updates & Exhaustive `match`",
-      "path": "pages/structs-unions-match.json",
-      "visualizerKind": null
+      "file": "structs-unions-match.json"
     },
     {
       "id": "failure-as-data",
+      "title": "Failure-as-Data & Exhaustive Recovery",
+      "anchor": "#failure-as-data",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "anchor": "#failure-as-data",
-      "title": "Failure-as-Data & Exhaustive Recovery",
-      "path": "pages/failure-as-data.json",
-      "visualizerKind": null
-    },
-    {
-      "id": "morphisms-maps",
-      "tierId": "collections",
-      "bfsLevel": 2,
-      "anchor": "#morphisms-maps",
-      "title": "Lists & Maps with Readable Pipelines",
-      "path": "pages/morphisms-maps.json",
-      "visualizerKind": null
-    },
-    {
-      "id": "remapping-grouping",
-      "tierId": "collections",
-      "bfsLevel": 2,
-      "anchor": "#remapping-grouping",
-      "title": "Grouping, Bucketing & Totals",
-      "path": "pages/remapping-grouping.json",
-      "visualizerKind": null
-    },
-    {
-      "id": "hierarchical-maps",
-      "tierId": "collections",
-      "bfsLevel": 2,
-      "anchor": "#hierarchical-maps",
-      "title": "Nested Tables & Multi-Level Rollups",
-      "path": "pages/hierarchical-maps.json",
-      "visualizerKind": "map_table"
-    },
-    {
-      "id": "indexed-families",
-      "tierId": "collections",
-      "bfsLevel": 2,
-      "anchor": "#indexed-families",
-      "title": "Tables from One Equation (Dynamic Programming)",
-      "path": "pages/indexed-families.json",
-      "visualizerKind": "wavefront"
-    },
-    {
-      "id": "ddg-parallelism",
-      "tierId": "domains",
-      "bfsLevel": 3,
-      "anchor": "#ddg-parallelism",
-      "title": "Automatic Parallelism & Deterministic Totals",
-      "path": "pages/ddg-parallelism.json",
-      "visualizerKind": "dag"
-    },
-    {
-      "id": "frames-dbsp",
-      "tierId": "domains",
-      "bfsLevel": 3,
-      "anchor": "#frames-dbsp",
-      "title": "Sliding Windows & Incremental Streams",
-      "path": "pages/frames-dbsp.json",
-      "visualizerKind": "frame_ring"
-    },
-    {
-      "id": "units-affine",
-      "tierId": "domains",
-      "bfsLevel": 3,
-      "anchor": "#units-affine",
-      "title": "Physical Units & Temperature Scales",
-      "path": "pages/units-affine.json",
-      "visualizerKind": "units"
-    },
-    {
-      "id": "tensors-ad",
-      "tierId": "domains",
-      "bfsLevel": 3,
-      "anchor": "#tensors-ad",
-      "title": "Exact Calculus & Automatic Differentiation",
-      "path": "pages/tensors-ad.json",
-      "visualizerKind": "tensor_layout"
-    },
-    {
-      "id": "perceus-persistent",
-      "tierId": "systems",
-      "bfsLevel": 4,
-      "anchor": "#perceus-persistent",
-      "title": "Memory Reuse Without a Garbage Collector",
-      "path": "pages/perceus-persistent.json",
-      "visualizerKind": "persistent_tree"
-    },
-    {
-      "id": "contracts-erased",
-      "tierId": "systems",
-      "bfsLevel": 4,
-      "anchor": "#contracts-erased",
-      "title": "Contracts That Are Proved, Then Erased",
-      "path": "pages/contracts-erased.json",
-      "visualizerKind": null
-    },
-    {
-      "id": "c-ffi-dlpack",
-      "tierId": "systems",
-      "bfsLevel": 4,
-      "anchor": "#c-ffi-dlpack",
-      "title": "Clean C Interop, Headers & Overflow Safety",
-      "path": "pages/c-ffi-dlpack.json",
-      "visualizerKind": "type_lattice"
+      "file": "failure-as-data.json"
     },
     {
       "id": "type-lattice-domains",
-      "tierId": "internals",
-      "bfsLevel": 5,
-      "anchor": "#type-lattice-domains",
       "title": "Smart Narrowing & Range Types",
-      "path": "pages/type-lattice-domains.json",
-      "visualizerKind": "type_lattice"
+      "anchor": "#type-lattice-domains",
+      "tierId": "essentials",
+      "bfsLevel": 1,
+      "file": "type-lattice-domains.json"
+    },
+    {
+      "id": "units-affine",
+      "title": "Physical Units & Temperature Scales",
+      "anchor": "#units-affine",
+      "tierId": "collections",
+      "bfsLevel": 2,
+      "file": "units-affine.json"
+    },
+    {
+      "id": "morphisms-maps",
+      "title": "Lists & Maps with Readable Pipelines",
+      "anchor": "#morphisms-maps",
+      "tierId": "collections",
+      "bfsLevel": 2,
+      "file": "morphisms-maps.json"
+    },
+    {
+      "id": "remapping-grouping",
+      "title": "Grouping, Bucketing & Totals",
+      "anchor": "#remapping-grouping",
+      "tierId": "collections",
+      "bfsLevel": 2,
+      "file": "remapping-grouping.json"
+    },
+    {
+      "id": "hierarchical-maps",
+      "title": "Nested Tables & Multi-Level Rollups",
+      "anchor": "#hierarchical-maps",
+      "tierId": "collections",
+      "bfsLevel": 2,
+      "file": "hierarchical-maps.json"
+    },
+    {
+      "id": "indexed-families",
+      "title": "Tables from One Equation (Dynamic Programming)",
+      "anchor": "#indexed-families",
+      "tierId": "collections",
+      "bfsLevel": 2,
+      "file": "indexed-families.json"
+    },
+    {
+      "id": "ddg-parallelism",
+      "title": "Automatic Parallelism & Deterministic Totals",
+      "anchor": "#ddg-parallelism",
+      "tierId": "domains",
+      "bfsLevel": 3,
+      "file": "ddg-parallelism.json"
+    },
+    {
+      "id": "frames-dbsp",
+      "title": "Sliding Windows & Incremental Streams",
+      "anchor": "#frames-dbsp",
+      "tierId": "domains",
+      "bfsLevel": 3,
+      "file": "frames-dbsp.json"
+    },
+    {
+      "id": "tensors-ad",
+      "title": "Exact Calculus & Automatic Differentiation",
+      "anchor": "#tensors-ad",
+      "tierId": "domains",
+      "bfsLevel": 3,
+      "file": "tensors-ad.json"
+    },
+    {
+      "id": "perceus-persistent",
+      "title": "Memory Reuse Without a Garbage Collector",
+      "anchor": "#perceus-persistent",
+      "tierId": "systems",
+      "bfsLevel": 4,
+      "file": "perceus-persistent.json"
+    },
+    {
+      "id": "contracts-erased",
+      "title": "Contracts That Are Proved, Then Erased",
+      "anchor": "#contracts-erased",
+      "tierId": "systems",
+      "bfsLevel": 4,
+      "file": "contracts-erased.json"
+    },
+    {
+      "id": "c-ffi-dlpack",
+      "title": "Clean C Interop, Headers & Overflow Safety",
+      "anchor": "#c-ffi-dlpack",
+      "tierId": "systems",
+      "bfsLevel": 4,
+      "file": "c-ffi-dlpack.json"
     },
     {
       "id": "interleaved-pe",
+      "title": "Universal Partial Evaluation",
+      "anchor": "#interleaved-pe",
       "tierId": "internals",
       "bfsLevel": 5,
-      "anchor": "#interleaved-pe",
-      "title": "Universal Partial Evaluation",
-      "path": "pages/interleaved-pe.json",
-      "visualizerKind": null
+      "file": "interleaved-pe.json"
     },
     {
       "id": "egraph-certs-zir",
+      "title": "Optimizations You Can Check",
+      "anchor": "#egraph-certs-zir",
       "tierId": "internals",
       "bfsLevel": 5,
-      "anchor": "#egraph-certs-zir",
-      "title": "Optimizations You Can Check",
-      "path": "pages/egraph-certs-zir.json",
-      "visualizerKind": null
+      "file": "egraph-certs-zir.json"
     }
   ]
 }

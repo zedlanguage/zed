@@ -68,8 +68,8 @@ export function renderDdgSvg({ parallelBool = true } = {}) {
       ];
 
   const banner = parallelBool
-    ? 'Critical path depth: 3 (2 concurrent DDG lanes + cooperative &&& cancellation)'
-    : 'Critical path depth: 4 (strictly sequential evaluation)';
+    ? 'Critical path: 3 steps (2 parallel lanes + early &&& cancellation)'
+    : 'Critical path: 4 steps (one at a time)';
 
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 232" role="img" aria-label="Data-dependency graph visualization" data-viz="ddg" data-mode="${mode}">` +
@@ -232,7 +232,7 @@ export function renderFrameRingSvg({ capacity = 4, windowDepth = 3, currentTick 
     `<rect x="0" y="0" width="${width}" height="${height}" rx="10" fill="#101520"/>` +
     `<text x="${padX}" y="26" fill="#e6edf6" font-size="11.5" font-weight="600" font-family="sans-serif">${escapeXml(title)}</text>` +
     blocks.join('') +
-    `<text x="${padX}" y="${height - 10}" fill="#9fb0c8" font-size="10.5" font-family="sans-serif">O(1) resident memory: older frames wrap and overwrite in place.</text>` +
+    `<text x="${padX}" y="${height - 10}" fill="#9fb0c8" font-size="10.5" font-family="sans-serif">Constant memory: older slots wrap around and reuse space in place.</text>` +
     `</svg>`
   );
 }
@@ -244,10 +244,10 @@ export function renderDbspWaveSvg({ waveIndex = 1 } = {}) {
   const netCount = wave + 1;
 
   const stages = [
-    box(20, 48, 134, 54, `Wave #${wave} dZ`, `${deltaInsert}, ${deltaDelete}`, '#7aa2f7', '#1a2538', ' data-stage="input"'),
-    box(182, 48, 128, 54, 'Filter (dZ)', 'Linear: O(|dZ|)', '#4fd1c5', '#172b32', ' data-stage="filter"'),
-    box(338, 48, 144, 54, 'Bilinear Join', 'Z*dZ + dZ*Z + dZ*dZ', '#e0af68', '#2a2419', ' data-stage="join"'),
-    box(510, 48, 114, 54, 'Integrate', `|Z|=${netCount} rows`, '#9ece6a', '#1d2d22', ' data-stage="integrate"'),
+    box(20, 48, 134, 54, `Update #${wave}`, `${deltaInsert}, ${deltaDelete}`, '#7aa2f7', '#1a2538', ' data-stage="input"'),
+    box(182, 48, 128, 54, 'Filter changes', 'Only changed rows', '#4fd1c5', '#172b32', ' data-stage="filter"'),
+    box(338, 48, 144, 54, 'Incremental Join', 'Join new rows w/ state', '#e0af68', '#2a2419', ' data-stage="join"'),
+    box(510, 48, 114, 54, 'Accumulate', `Total: ${netCount} rows`, '#9ece6a', '#1d2d22', ' data-stage="integrate"'),
   ];
 
   const links = [
@@ -255,17 +255,17 @@ export function renderDbspWaveSvg({ waveIndex = 1 } = {}) {
     '<line x1="310" y1="75" x2="336" y2="75" stroke="#7aa2f7" stroke-width="1.8" marker-end="url(#dbsp-arrow)"/>',
     '<line x1="482" y1="75" x2="508" y2="75" stroke="#7aa2f7" stroke-width="1.8" marker-end="url(#dbsp-arrow)"/>',
     '<path d="M 567 102 C 567 132, 410 132, 410 104" fill="none" stroke="#4fd1c5" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#dbsp-arrow)"/>',
-    '<text x="488" y="138" text-anchor="middle" fill="#4fd1c5" font-size="10" font-family="sans-serif">z^-1 delay feedback</text>',
+    '<text x="488" y="138" text-anchor="middle" fill="#4fd1c5" font-size="10" font-family="sans-serif">previous state</text>',
   ];
 
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 644 166" role="img" aria-label="DBSP incremental wave propagation" data-viz="dbsp" data-wave="${wave}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 644 166" role="img" aria-label="Incremental stream update propagation" data-viz="dbsp" data-wave="${wave}">` +
     svgDefs('dbsp') +
     `<rect x="0" y="0" width="644" height="166" rx="10" fill="#101520"/>` +
-    `<text x="20" y="28" fill="#e6edf6" font-size="11.5" font-weight="600" font-family="sans-serif">${escapeXml(`DBSP Incremental Wave #${wave}: work proportional to |dZ|, not total |Z|`)}</text>` +
+    `<text x="20" y="28" fill="#e6edf6" font-size="11.5" font-weight="600" font-family="sans-serif">${escapeXml(`Incremental Stream Update #${wave}: work scales with changed rows, not total size`)}</text>` +
     links.join('') +
     stages.join('') +
-    `<text x="20" y="152" fill="#9fb0c8" font-size="10.5" font-family="sans-serif">Weighted Z-set updates (+1 insert / -1 retract) cancel algebraically before output.</text>` +
+    `<text x="20" y="152" fill="#9fb0c8" font-size="10.5" font-family="sans-serif">Added (+1) and removed (-1) rows cancel out before updating the output.</text>` +
     `</svg>`
   );
 }

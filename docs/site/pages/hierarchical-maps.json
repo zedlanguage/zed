@@ -90,7 +90,7 @@
         }
       },
       {
-        "label": "Ragged Mixed-Depth Telemetry",
+        "label": "Mixed-Depth Sensor Metrics",
         "mode": "nested",
         "payload": {
           "cpu": {

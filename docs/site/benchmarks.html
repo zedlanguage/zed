@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zed Benchmarks — Cross-Language Performance &amp; Hardware PMU Charts</title>
-  <meta name="description" content="Auto-updated Seaborn performance charts comparing Zed against C, C++, Rust, Go, Java, JavaScript, and Python on wall time, retired CPU instructions (hardware PMU), peak RSS, and binary size.">
+  <meta name="description" content="Auto-updated Seaborn performance charts comparing Zed against C, C++, Rust, Go, Java, JavaScript, and Python on wall time, retired CPU instructions (hardware counters), peak memory (RSS), and binary size.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -42,7 +42,7 @@
   <main class="landing-view" role="main">
     <div class="landing-shell bench-shell">
       <section class="bench-hero">
-        <div class="hero-eyebrow">Hardware PMU Verified &bull; Auto-Updated Seaborn Charts</div>
+        <div class="hero-eyebrow">Hardware Counter Verified &bull; Auto-Updated Seaborn Charts</div>
         <h1 class="hero-title">
           Cross-Language Benchmarks.<br>
           <span class="hero-gradient">Every optimization, measured transparently.</span>
@@ -52,7 +52,7 @@
           <code>perf_event_open</code> runs in
           <a href="https://github.com/ZedPL/zed-benchmarks" target="_blank" rel="noopener noreferrer">ZedPL/zed-benchmarks</a>,
           comparing Zed against C (GCC <code>-O3</code>), C++, Rust, Go, Java, JavaScript (Node),
-          and Python across wall time, retired CPU instructions, peak RSS, and standalone binary size.
+          and Python across wall time, retired CPU instructions, peak memory (RSS), and standalone binary size.
           Charts refresh automatically after each compiler optimization pass.
         </p>
         <div class="hero-cta">
@@ -89,7 +89,7 @@
             <div class="bench-img-frame">
               <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/binary_size.png" alt="Seaborn chart of standalone binary sizes across compiled languages" loading="eager">
             </div>
-            <figcaption>Zed emits standalone stripped ELFs under 1 MB with zero external runtime or garbage collector.</figcaption>
+            <figcaption>Zed compiles to standalone native binaries under 1 MB with no external runtime or garbage collector.</figcaption>
           </figure>
         </div>
       </section>
@@ -110,7 +110,7 @@
           <div class="bench-img-frame">
             <img id="scaling-chart-img" src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/scaling_1to16.png" alt="Seaborn 1 to 16 core hardware-PMU scaling curves" loading="lazy">
           </div>
-          <figcaption>Auto-updated by <code>scripts/run_scaling_1to16.py</code> after every multicore or wavefront optimization wave.</figcaption>
+          <figcaption>Auto-updated by <code>scripts/run_scaling_1to16.py</code> after every multicore optimization update.</figcaption>
         </figure>
       </section>
 
@@ -150,11 +150,11 @@
         { id: 'nbody', title: 'N-Body Simulation', cat: 'numeric', desc: 'Double-precision pairwise gravitational integration.' },
         { id: 'spectral_norm', title: 'Spectral Norm', cat: 'numeric', desc: 'Dense floating-point matrix-vector eigenvalue power iteration.' },
         { id: 'mandelbrot', title: 'Mandelbrot Set', cat: 'numeric', desc: 'Data-parallel complex-plane escape-time bitmap generation.' },
-        { id: 'binary_trees', title: 'Binary Trees', cat: 'memory', desc: 'High-churn recursive tree allocation, traversal, and Perceus reclamation.' },
+        { id: 'binary_trees', title: 'Binary Trees', cat: 'memory', desc: 'High-churn recursive tree allocation, traversal, and deterministic in-place memory reuse.' },
         { id: 'graph_dijkstra', title: 'Graph Dijkstra', cat: 'memory', desc: 'Priority-queue shortest paths over weighted sparse graphs.' },
         { id: 'word_freq_hash', title: 'Word Frequency Hash', cat: 'strings', desc: 'Streaming tokenization and hash-map frequency aggregation.' },
         { id: 'json_escape_scan', title: 'JSON Escape Scan', cat: 'strings', desc: 'Byte-level string scanning and escaped-output construction.' },
-        { id: 'levenshtein_dp', title: 'Levenshtein Wavefront DP', cat: 'strings', desc: '2D recurrence relation compiled to tiled parallel anti-diagonal wavefronts.', optional: true },
+        { id: 'levenshtein_dp', title: 'Levenshtein Wavefront DP', cat: 'strings', desc: '2D dynamic-programming table compiled to tiled parallel diagonals.', optional: true },
       ];
 
       const root = document.documentElement;

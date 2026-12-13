@@ -72,6 +72,10 @@ export function mountCodeEditor(host, initialCode, { ariaLabel = 'Editable Zed c
     },
     setValue(next, { silent = false } = {}) {
       textarea.value = next;
+      textarea.scrollTop = 0;
+      textarea.scrollLeft = 0;
+      pre.scrollTop = 0;
+      pre.scrollLeft = 0;
       syncVisuals();
       if (!silent) onChange?.(next);
     },
