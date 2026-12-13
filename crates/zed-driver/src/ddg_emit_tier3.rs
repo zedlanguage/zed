@@ -460,16 +460,15 @@ fn extract_wave_delay_witnesses(
                 continue;
             };
             let found = reg.nodes.iter().find_map(|&nid| {
-                let kind = module.nodes.get(nid)?.kind;
+                let k = module.nodes.get(nid)?.kind;
                 if matches!(
-                    kind,
+                    k,
                     NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return
                 ) {
                     return None;
                 }
-                module
-                    .node_outputs(nid)?
-                    .iter()
+                let outs = module.node_outputs(nid)?;
+                outs.iter()
                     .copied()
                     .find(|v| !claimed.contains(v) && rank_idx.contains_key(v))
             });
