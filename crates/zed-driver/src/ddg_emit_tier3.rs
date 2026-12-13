@@ -475,25 +475,24 @@ fn extract_wave_delay_witnesses(
             });
             if let Some(tv) = found {
                 claimed.insert(tv);
-                let item = (
+                bindings.push((
                     tv,
                     stage.scope.0,
                     min_delay,
                     plan_index as u32,
                     stage_id as u32,
-                );
-                bindings.push(item);
+                ));
             }
         }
     }
-    for (target_value, delta_scope, min_delay, plan_index, stage_id) in bindings {
-        if let Some(&r_pos) = rank_idx.get(&target_value) {
+    for (tv, delta_scope, min_delay, plan_index, stage_id) in bindings {
+        if let Some(&r_pos) = rank_idx.get(&tv) {
             module.ddg_ranks[r_pos].edge_rank = DdgEdgeRank::Tier3WaveDelay {
                 delta_scope,
                 min_delay,
             };
             out.push(WaveDelayWitness {
-                target_value,
+                target_value: tv,
                 plan_index,
                 stage_id,
             });
