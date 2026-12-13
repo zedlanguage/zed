@@ -1,0 +1,57 @@
+//! Live Cranelift 128-bit SIMD (`F64X2`, `F32X4`, `I64X2`) Horizontal SLP Lowering Mirror.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_slp.rs, crates/zed-codegen/src/ssa_slp/plan.rs
+
+/// 128-bit Cranelift SIMD carrier lowered by horizontal SLP (`SlpCarrier`).
+type SlpCarrier = #f64x2 | #f32x4 | #i64x2;
+
+/// Side-effect-free operation lowered directly to 128-bit SIMD IR (`SlpCgOp`).
+type SlpCgOp = #add | #sub | #mul | #div | #sqrt | #neg | #abs | #bitAnd | #bitOr | #bitXor;
+
+/// One scheduled 128-bit SIMD pack with verified barrier-free emission slot (`ScheduledPack`).
+struct ScheduledPack { op: SlpCgOp, carrier: SlpCarrier, topo_depth: int, emit_pos: int, extract_mask: int }
+
+/// Returns horizontal lane count for [carrier] (`2` for `f64x2`/`i64x2`, `4` for `f32x4`).
+slp_carrier_lanes(carrier: SlpCarrier) -> int = match carrier { #f64x2 -> 2, #i64x2 -> 2, #f32x4 -> 4 };
+
+/// Returns `true` for IEEE floating-point 128-bit SIMD carriers (`#f64x2`, `#f32x4`).
+slp_carrier_is_float(carrier: SlpCarrier) -> bool = match carrier {
+  #f64x2 -> true,
+  #f32x4 -> true,
+  #i64x2 -> false,
+};
+
+/// Returns `true` iff [op] on [carrier] is legal under `@cryptosafe` and `elide_overflow` gates.
+slp_cg_op_legal(op: SlpCgOp, carrier: SlpCarrier, is_cryptosafe: bool, elide_overflow: bool) -> bool {
+  is_var = match op { #div -> true, #sqrt -> true, _ -> false };
+  needs_ovf = match op { #add -> true, #sub -> true, #mul -> true, #neg -> true, #abs -> true, _ -> false };
+  if is_cryptosafe && (slp_carrier_is_float(carrier) || is_var) { false } else if !slp_carrier_is_float(
+    carrier,
+  )
+    && (is_var || op == #abs) { false } else if carrier == #i64x2 && needs_ovf && !elide_overflow {
+    false
+  } else { true }
+}
+
+/// Validates that a pack's emission slot `max(earliest, min_member)` precedes all consumers.
+slp_schedule_window_valid(earliest: int, min_member: int, latest: int, order_len: int) -> bool {
+  emit_pos = if earliest >= min_member { earliest } else { min_member };
+  emit_pos <= latest && emit_pos <= order_len
+}
+
+/// Computes full lane-extraction bitmask (`(1 << lanes) - 1`) for [carrier].
+slp_extract_mask_full(carrier: SlpCarrier) -> int = match carrier { #f64x2 -> 3, #i64x2 -> 3, #f32x4 -> 15 };
+
+/// Self-test verifying 128-bit SIMD carrier legality, schedule windows, and extract masks.
+ssa_slp_self_test() -> bool {
+  ok_lanes = slp_carrier_lanes(#f64x2) == 2
+    && slp_carrier_lanes(#f32x4) == 4
+    && slp_carrier_lanes(#i64x2) == 2;
+  ok_legal = slp_cg_op_legal(#mul, #f64x2, false, false)
+    && !slp_cg_op_legal(#mul, #f64x2, true, false)
+    && !slp_cg_op_legal(#add, #i64x2, false, false)
+    && slp_cg_op_legal(#add, #i64x2, false, true);
+  ok_sched = slp_schedule_window_valid(2, 1, 4, 8) && !slp_schedule_window_valid(5, 1, 3, 8);
+  ok_mask = slp_extract_mask_full(#f64x2) == 3 && slp_extract_mask_full(#f32x4) == 15;
+  ok_lanes && ok_legal && ok_sched && ok_mask
+} test { ssa_slp_self_test() -> true }

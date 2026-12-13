@@ -63,6 +63,8 @@ pub struct BackendKernelBundle {
     pub no_speculate: bool,
     /// Disables multi-threaded tiled wavefront dispatch globally (`--no-threads`).
     pub no_threads: bool,
+    /// Disables horizontal 128-bit SIMD SLP lowering (`Wave O4-A`).
+    pub disable_slp: bool,
     /// Explicit 2D `(1, 1)` tiled wavefront plans lowered alongside certified ZIR `Theta`s.
     pub wavefront_tiled_plans: Vec<WavefrontTiled2DPlan>,
     /// Optional set of polymorphic [`FuncId`]s for `abi_dual` witness-table planning.

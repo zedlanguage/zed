@@ -36,12 +36,12 @@ const SUBSYSTEM_GROUPS: [&[&str]; 14] = [
     &["proof_catalog", "rpc_cut"],
     &["r3_cov_opt"],
     &["rec_fuse", "reuse"],
-    &["stream_fuse", "vectorize"],
+    &["slp_vec", "stream_fuse", "vectorize"],
     &["symbolic"],
 ];
 
 /// Non-hygiene runtime differential test suites whose embedded Zed glues root reachability.
-const RUNTIME_TEST_SUITES: [&str; 11] = [
+const RUNTIME_TEST_SUITES: [&str; 12] = [
     "r8_selfhost_port_opt_core.rs",
     "r8_selfhost_port_opt_symbolic.rs",
     "r8_selfhost_port_opt_egraph.rs",
@@ -53,6 +53,7 @@ const RUNTIME_TEST_SUITES: [&str; 11] = [
     "r8_selfhost_port_opt_scaling.rs",
     "r8_delta_sync_res_ver_opt.rs",
     "r10_mop_verify_and_lemire_parity/selfhost_rules.rs",
+    "r10_wave_o4a_slp_vec.rs",
 ];
 
 fn opt_src_dir() -> PathBuf {

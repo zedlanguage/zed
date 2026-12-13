@@ -1,0 +1,127 @@
+//! Strict-IEEE Horizontal Superword-Level Parallelism (SLP) Tree Matcher & Cost Model.
+//!
+//! Mirrors: crates/zed-opt/src/slp_vec.rs, crates/zed-opt/src/slp_vec/analyze.rs
+
+/// Maximum connected horizontal SLP tree depth (`MAX_SLP_TREE_DEPTH`).
+MAX_SLP_TREE_DEPTH() -> int = 16;
+
+/// Maximum horizontal SIMD lane width per SLP pack (`MAX_SLP_LANES`).
+MAX_SLP_LANES() -> int = 4;
+
+/// Side-effect-free arithmetic/bitwise operation eligible for horizontal SLP packing (`SlpOp`).
+type SlpOp = #add | #sub | #mul | #div | #sqrt | #neg | #abs | #bitAnd | #bitOr | #bitXor;
+
+/// Horizontal SIMD element carrier kind (`SimdElemKind`).
+type SlpElem = #f64 | #f32 | #i64 | #i32;
+
+/// Hardware cost breakdown for one SLP pack or connected tree (`SlpCostBreakdown`).
+struct SlpCostBreakdown {
+  scalar_cost: int,
+  vector_cost: int,
+  insert_cost: int,
+  extract_cost: int,
+  net_savings: int,
+}
+
+/// One profitable, strict-IEEE horizontal SIMD pack (`SlpTreePack`).
+struct SlpTreePack {
+  pack_id: int,
+  topo_depth: int,
+  op: SlpOp,
+  elem: SlpElem,
+  lanes: int,
+  tree_group: int,
+  cost: SlpCostBreakdown,
+}
+
+/// Returns operand arity (`1` for unary `sqrt`/`neg`/`abs`, `2` for binary ops).
+slp_op_arity(op: SlpOp) -> int = match op { #sqrt -> 1, #neg -> 1, #abs -> 1, _ -> 2 };
+
+/// Returns `true` for variable-latency ops (`div`/`sqrt`) banned under `@cryptosafe`.
+slp_op_is_var_latency(op: SlpOp) -> bool = match op { #div -> true, #sqrt -> true, _ -> false };
+
+/// Returns `true` for signed `i64` ops requiring static `elide_overflow` proof.
+slp_op_needs_overflow_proof(op: SlpOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #neg -> true,
+  #abs -> true,
+  _ -> false,
+};
+
+/// Returns estimated scalar hardware cost per lane in abstract uop/latency units.
+slp_op_scalar_cost(op: SlpOp) -> int = match op {
+  #add -> 4,
+  #sub -> 4,
+  #mul -> 4,
+  #div -> 14,
+  #sqrt -> 16,
+  _ -> 2,
+};
+
+/// Returns `true` for IEEE floating-point carriers (`#f64`, `#f32`).
+slp_elem_is_float(elem: SlpElem) -> bool = match elem { #f64 -> true, #f32 -> true, _ -> false };
+
+/// Returns element width in bits (`64` or `32`).
+slp_elem_bits(elem: SlpElem) -> int = match elem { #f64 -> 64, #i64 -> 64, _ -> 32 };
+
+/// Computes bounded horizontal lane count (`0` when scalar-only, capped at `MAX_SLP_LANES`).
+slp_target_lanes(vector_bits: int, elem: SlpElem, supports_f64: bool) -> int {
+  if elem == #f64 && !supports_f64 { 0 } else {
+    raw = vector_bits div slp_elem_bits(elem) else #divByZero -> 0;
+    if raw < 2 { 0 } else if raw > MAX_SLP_LANES() { MAX_SLP_LANES() } else { raw }
+  }
+}
+
+/// Computes a [SlpCostBreakdown] and signed `net_savings = scalar - (vec + insert + extract)`.
+slp_cost_new(
+  scalar_cost: int,
+  vector_cost: int,
+  insert_cost: int,
+  extract_cost: int,
+) -> SlpCostBreakdown = SlpCostBreakdown(
+  scalar_cost:,
+  vector_cost:,
+  insert_cost:,
+  extract_cost:,
+  net_savings: scalar_cost - (vector_cost + insert_cost + extract_cost),
+);
+
+/// Enforces all strict-IEEE, `@cryptosafe`, `#secret`, and `i64` overflow safety guards.
+slp_op_is_legal(
+  op: SlpOp,
+  elem: SlpElem,
+  is_cryptosafe: bool,
+  is_secret: bool,
+  elide_overflow: bool,
+  allow_approx_fma: bool,
+) -> bool {
+  if allow_approx_fma { false } else if is_secret { false } else if is_cryptosafe
+    && (slp_elem_is_float(elem) || slp_op_is_var_latency(op)) { false } else if !slp_elem_is_float(elem)
+    && slp_op_is_var_latency(op) { false } else if elem == #i64
+    && slp_op_needs_overflow_proof(op)
+    && !elide_overflow { false } else { true }
+}
+
+/// Returns `true` iff a connected SLP tree meets the strict profitability floor.
+slp_tree_is_profitable(cost: SlpCostBreakdown, min_profit_margin: int) -> bool = cost.net_savings
+  >= min_profit_margin;
+
+/// Self-test verifying strict-IEEE SLP legality guards and tree profitability cost model.
+slp_vec_self_test() -> bool {
+  iso = slp_cost_new(8, 4, 4, 2);
+  chain = slp_cost_new(16, 8, 4, 2);
+  ok_cost = !slp_tree_is_profitable(iso, 1) && slp_tree_is_profitable(chain, 1);
+  ok_crypto = !slp_op_is_legal(#add, #f64, true, false, false, false)
+    && !slp_op_is_legal(#div, #f64, true, false, false, false)
+    && slp_op_is_legal(#bitXor, #i64, true, false, false, false);
+  ok_secret = !slp_op_is_legal(#add, #i64, false, true, true, false);
+  ok_ovf = !slp_op_is_legal(#add, #i64, false, false, false, false)
+    && slp_op_is_legal(#add, #i64, false, false, true, false);
+  ok_lanes = slp_target_lanes(128, #f64, true) == 2
+    && slp_target_lanes(256, #f64, true) == 4
+    && slp_target_lanes(128, #f32, true) == 4
+    && slp_target_lanes(0, #f64, true) == 0;
+  ok_cost && ok_crypto && ok_secret && ok_ovf && ok_lanes
+} test { slp_vec_self_test() -> true }

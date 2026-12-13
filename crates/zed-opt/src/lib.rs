@@ -69,6 +69,8 @@ pub mod rec_fuse;
 pub mod reuse;
 /// Strictly iterative authority-constrained min-cut auto-RPC keypath cut solver (`R7-02b/place-solver`).
 pub mod rpc_cut;
+/// Strict-IEEE Horizontal Superword-Level Parallelism (SLP) tree matcher and planner (`Wave O4-A`).
+pub mod slp_vec;
 /// Executable LLVM & GCC middle-end/codegen pass survey catalog and fail-closed phase-ordering validator (`R7-00/survey-llvm-gcc`).
 pub mod strategy;
 /// `O(V + E)` DBSP push-pull stream fusion, shared indexed `Arrangement` CSE, and parity evaluator (`R5-02a/stream-fuse`).
@@ -166,6 +168,10 @@ pub use reuse::{
     REUSE_OPT_CERT_HASH_TAG, ReuseOptCert, ReuseOptConfig, ReuseOptError, ReuseOptResult,
     ReuseOptStats, ReuseParityReport, compute_reuse_opt_cert_digest, optimize_reuse,
     verify_reuse_module_invariants, verify_reuse_opt_cert, verify_value_hole_parity,
+};
+pub use slp_vec::{
+    MAX_SLP_LANES, MAX_SLP_TREE_DEPTH, SLP_VEC_PLAN_DOMAIN, SlpConfig, SlpCostBreakdown,
+    SlpModulePlan, SlpOp, SlpTreePack, plan_strict_ieee_slp,
 };
 pub use strategy::{
     ALL_CLASSICAL_PASSES, ALL_OPT_STAGES, AlgebraicRewriteKind, CANONICAL_OPT_COMPLEXITY_FLOOR,

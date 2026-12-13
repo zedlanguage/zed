@@ -138,6 +138,7 @@ mod ssa_restitute_ops;
 pub mod ssa_rpc_split;
 mod ssa_rt_compile;
 pub mod ssa_share;
+mod ssa_slp;
 mod ssa_stack_fast;
 mod ssa_user_grammar;
 pub mod ssa_vec_backends;

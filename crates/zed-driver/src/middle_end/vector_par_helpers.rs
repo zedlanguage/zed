@@ -14,6 +14,7 @@ use zed_opt::par_fork_plan::{
     CoarsenedDagSchedule, DagTaskGraph, DagTaskNode, ForkPlanConfig, ForkPlanReport,
     MIN_TAU_FORK_US, coarsen_and_schedule_dag, plan_module_par_forks,
 };
+use zed_opt::slp_vec::{SlpConfig, plan_strict_ieee_slp};
 use zed_opt::vectorize::SimdElemKind;
 use zed_rt::active_cpu_feature_mask;
 use zed_verify::verify_par_fork_module;
@@ -199,7 +200,14 @@ pub(super) fn plan_tier_vectors(
         vec![plan_tier_vectorization(module, &tier, cert, elem, is_cryptosafe).map_err(rt_err)?]
     };
 
-    let (vectorized_loops, intrinsic_vec_rewrites) = summarize_tier_plans(module, &plans);
+    let (mut vectorized_loops, intrinsic_vec_rewrites) = summarize_tier_plans(module, &plans);
+    if let Some(primary) = plans.first() {
+        let mut slp_cfg = SlpConfig::for_target(primary.target_spec);
+        slp_cfg.is_cryptosafe = is_cryptosafe;
+        if let Ok(strict_slp) = plan_strict_ieee_slp(module, &slp_cfg) {
+            vectorized_loops = vectorized_loops.max(strict_slp.packs.len());
+        }
+    }
     Ok(TierVectorSummary {
         plans,
         vectorized_loops,

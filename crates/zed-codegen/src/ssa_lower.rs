@@ -1,6 +1,6 @@
 //! RVSDG [`ZirModule`] region-to-Cranelift SSA CFG translator (`R1-08a` `ssa-lower`).
 
-use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_codegen::ir::Value;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataId, FuncId as ClifFuncId, Module};
 use zed_ds::{DenseMap, Id};
@@ -27,7 +27,7 @@ use crate::ssa_ctrl::{
 };
 pub use crate::ssa_ctrl_branch::FuncValMap;
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
-use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper, emit_rc_ops, intern_blob_in_func};
+use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper, emit_rc_ops};
 use crate::ssa_lower_ext::{
     LowerExtState, enter_lambda_frame_scope, is_compound_node, lower_lambda_node,
 };
@@ -37,6 +37,7 @@ use crate::ssa_lower_fuel::ledger::FuelRcLedger;
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
 use crate::ssa_restitute::{declare_restitute_funcs, define_restitute_funcs, emit_region_refills};
 use crate::ssa_share::{ShareLowerIndex, emit_node_promotions, emit_region_exit_promotions};
+use crate::ssa_slp::{ModuleSlpState, lower_region_nodes};
 use crate::ssa_vec_backends::{finalize_vec_backends, prepare_vec_backends};
 use crate::tail_lower::{RegionOutcome, TailLoopState, define_top_function, lower_tail_node};
 
@@ -67,6 +68,8 @@ pub struct LoweredModule {
     pub share_stats: ShareStats,
     /// Summary counters for wired `R7-02b` SIMD/quant/approx/abi_dual/ParFork backends.
     pub vec_backends: crate::ssa_vec_backends::VecBackendSummary,
+    /// Count of strict-IEEE 128-bit SIMD SLP packs lowered (`Wave O4-A`).
+    pub slp_packs_lowered: usize,
 }
 
 /// Module-wide lowering state shared across top-level functions and lambdas.
@@ -123,6 +126,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub(crate) ext: LowerExtState,
     /// Per-module flat N-ary `ParBool` thunk registry and active cancellation state.
     pub(crate) par_bool: ParBoolLowerState,
+    /// Per-module strict-IEEE 128-bit SIMD SLP lowering state.
+    pub(crate) slp: ModuleSlpState,
 }
 
 impl<M: Module> LowerModuleCtx<'_, M> {
@@ -153,35 +158,6 @@ pub struct FuncLowerCtx<'a, 'b, M: Module> {
     pub(crate) rc_ledger: FuelRcLedger,
 }
 
-impl<M: Module> FuncLowerCtx<'_, '_, M> {
-    /// Looks up the SSA register(s) bound to `vid` (pre-verified in topological order).
-    #[must_use]
-    pub fn val(&self, vid: ValueId) -> SsaVal {
-        self.val_map.get(vid).copied().unwrap_or(SsaVal::Unit)
-    }
-    /// Resolves a slice of [`ValueId`]s into their native SSA register values.
-    #[must_use]
-    pub fn vals(&self, vids: &[ValueId]) -> Vec<SsaVal> {
-        vids.iter().map(|&v| self.val(v)).collect()
-    }
-    /// Binds `vid` to native SSA register(s) `val`.
-    pub fn set_val(&mut self, vid: ValueId, val: SsaVal) {
-        self.val_map.insert(vid, val);
-    }
-    /// Emits the [`AtomTable`] pointer (`symbol_value` in AOT, `iconst` in JIT).
-    pub fn atoms_ptr_val(&mut self) -> Value {
-        if let Some(did) = self.mctx.atoms_data {
-            let gv = self.mctx.clif.declare_data_in_func(did, self.builder.func);
-            self.builder.ins().symbol_value(types::I64, gv)
-        } else {
-            self.builder.ins().iconst(types::I64, self.mctx.atoms_ptr)
-        }
-    }
-    /// Interns static read-only `bytes`, returning `(ptr: I64, len: I64)`.
-    pub fn intern_blob_val(&mut self, bytes: &[u8]) -> Result<(Value, Value), CodegenError> {
-        intern_blob_in_func(self, bytes)
-    }
-}
 /// Lowers every top-level function, closure trampoline, and C-ABI wrapper into `clif`.
 pub fn lower_module<M: Module>(
     zir: &ZirModule,
@@ -192,11 +168,19 @@ pub fn lower_module<M: Module>(
     atoms: AtomTable,
     atoms_ptr: i64,
 ) -> Result<LoweredModule, CodegenError> {
-    let opts = LowerOpts {
-        atoms_ptr,
-        ..LowerOpts::default()
-    };
-    lower_module_inner(zir, rc, opt, clif, rt, atoms, opts).map(|r| r.0)
+    lower_module_inner(
+        zir,
+        rc,
+        opt,
+        clif,
+        rt,
+        atoms,
+        LowerOpts {
+            atoms_ptr,
+            ..LowerOpts::default()
+        },
+    )
+    .map(|r| r.0)
 }
 
 pub(crate) fn lower_module_with_clif_dump<M: Module>(
@@ -292,6 +276,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         val_map_scratch: FuncValMap::with_len(zir.values.len()),
         ext,
         par_bool,
+        slp: ModuleSlpState::new(zir, opt.enabled, opts.backends),
     });
     let mut fb_ctx = Box::new(FunctionBuilderContext::new());
     let func_metas: Vec<FuncMeta> = mctx.funcs.iter().map(|(_, &m)| m).collect();
@@ -323,6 +308,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         share_plan,
         share_stats,
         vec_backends,
+        slp_packs_lowered: mctx.slp.packs_lowered,
     };
     Ok((lowered, dump, inspect))
 }
@@ -363,22 +349,22 @@ pub(crate) fn lower_region_outcome<M: Module>(
     fl.rc_ledger.enter_region(fl.mctx.zir, fl.mctx.rc, rid);
     emit_rc_ops(fl, rid, &entry_ops, None);
     emit_region_refills(fl, rid);
-    for &nid in &node_order {
-        let step = if tail_nid == Some(nid) {
+    let tail_jumped = lower_region_nodes(fl, rid, &node_order, tail_nid, |fl, nid| {
+        if tail_nid == Some(nid) {
             lower_tail_node(fl, rid, nid, &exit_ops).map(|o| matches!(o, RegionOutcome::TailJumped))
         } else {
             lower_node(fl, rid, nid).map(|()| false)
-        };
-        match step {
-            Ok(true) => {
-                fl.rc_ledger.pop_scope();
-                return Ok(RegionOutcome::TailJumped);
-            }
-            Ok(false) => {}
-            Err(err) => {
-                fl.rc_ledger.pop_scope();
-                return Err(err);
-            }
+        }
+    });
+    match tail_jumped {
+        Ok(true) => {
+            fl.rc_ledger.pop_scope();
+            return Ok(RegionOutcome::TailJumped);
+        }
+        Ok(false) => {}
+        Err(err) => {
+            fl.rc_ledger.pop_scope();
+            return Err(err);
         }
     }
     emit_region_exit_promotions(fl, rid);

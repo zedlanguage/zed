@@ -166,6 +166,7 @@ fn ssa_emit_helpers_reactive_resource_rpc_lower_cleanly_to_object() -> TestRes {
         val_map_scratch: FuncValMap::with_len(zir.values.len()),
         ext,
         par_bool,
+        slp: Default::default(),
     };
 
     let mut fb_ctx = FunctionBuilderContext::new();
