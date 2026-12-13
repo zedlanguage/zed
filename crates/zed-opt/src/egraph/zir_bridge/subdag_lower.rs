@@ -21,6 +21,7 @@ use super::lower::{
 use super::subdag::{PureSubdag, SubdagReplacement};
 
 type SubdagAcAnalysis = (
+    Vec<(NodeId, NodeKind)>,
     FastHashMap<ValueId, u32>,
     FastHashMap<ValueId, (EAcOp, [ValueId; 2])>,
     FastHashMap<ValueId, u32>,
@@ -31,11 +32,17 @@ fn analyze_subdag_ac_trees(
     subdag: &PureSubdag,
     val_tys: &mut FastHashMap<ValueId, ScalarTy>,
 ) -> Result<SubdagAcAnalysis, ZirBridgeError> {
+    let mut resolved = Vec::with_capacity(subdag.node_ids.len());
     let mut uses: FastHashMap<ValueId, u32> = FastHashMap::default();
     let mut ac_defs: FastHashMap<ValueId, (EAcOp, [ValueId; 2])> = FastHashMap::default();
     let mut same_op_uses: FastHashMap<ValueId, u32> = FastHashMap::default();
     for &nid in &subdag.node_ids {
-        let node = &module.nodes[nid];
+        let Some(node) = module.nodes.get(nid) else {
+            return Err(ZirBridgeError::UnsupportedNode {
+                detail: "missing node",
+            });
+        };
+        resolved.push((nid, node.kind));
         let out_vid = module.node_outputs(nid).unwrap_or(&[])[0];
         let out_ty = checked_scalar_ty(module, out_vid)?;
         val_tys.insert(out_vid, out_ty);
@@ -59,7 +66,7 @@ fn analyze_subdag_ac_trees(
         }
     }
     *uses.entry(subdag.root_value).or_insert(0) += 1;
-    Ok((uses, ac_defs, same_op_uses))
+    Ok((resolved, uses, ac_defs, same_op_uses))
 }
 
 /// Lowers `subdag` strictly iteratively into `eg`, returning the root [`EClassId`].
@@ -82,15 +89,15 @@ pub fn lower_pure_subdag_to_egraph(
         env.vals.insert(vv, (cls, ty));
         val_tys.insert(vv, ty);
     }
-    let (uses, ac_defs, same_op_uses) = analyze_subdag_ac_trees(module, subdag, &mut val_tys)?;
+    let (resolved, uses, ac_defs, same_op_uses) =
+        analyze_subdag_ac_trees(module, subdag, &mut val_tys)?;
     let is_internal_ac = |vid: ValueId, op: EAcOp| -> bool {
         ac_defs.get(&vid).is_some_and(|&(def_op, _)| def_op == op)
             && uses.get(&vid).copied() == Some(1)
             && same_op_uses.get(&vid).copied() == Some(1)
     };
 
-    for &nid in &subdag.node_ids {
-        let node = &module.nodes[nid];
+    for (nid, kind) in resolved {
         let out_vid = module.node_outputs(nid).unwrap_or(&[])[0];
         let out_ty = val_tys[&out_vid];
         if let Some(&(op, _)) = ac_defs.get(&out_vid) {
@@ -109,7 +116,7 @@ pub fn lower_pure_subdag_to_egraph(
             env.vals.insert(out_vid, (cls, out_ty));
             continue;
         }
-        let enode = match node.kind {
+        let enode = match kind {
             NodeKind::Const(cid) => lower_const_node(module, cid, out_vid, out_ty, &mut env)?,
             NodeKind::Prim(op) => {
                 let ins = module.node_inputs(nid).unwrap_or(&[]);
