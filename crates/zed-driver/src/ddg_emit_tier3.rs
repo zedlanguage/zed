@@ -475,13 +475,14 @@ fn extract_wave_delay_witnesses(
             });
             if let Some(tv) = found {
                 claimed.insert(tv);
-                bindings.push((
+                let item = (
                     tv,
                     stage.scope.0,
                     min_delay,
                     plan_index as u32,
                     stage_id as u32,
-                ));
+                );
+                bindings.push(item);
             }
         }
     }

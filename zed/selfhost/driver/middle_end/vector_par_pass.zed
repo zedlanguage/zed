@@ -427,6 +427,16 @@ analyze_module_vector_par(m: ZirModule, interner: StringInterner, cfg: VectorPar
   }
 } else { analyze_with_populated_ddg(m, #none, interner, cfg) };
 
+local maybe_emit_ddg_cert(m: ZirModule, interner: StringInterner) -> #ok(
+  (ZirModule, #none | #some(TraceOrderCert)),
+)
+  | #err(DriverError) = if needs_trace_order_cert(m) {
+  match emit_module_ddg_ranks(m, interner) {
+    #err(e) -> #err(#errRuntime(driver_error_display(e))),
+    #ok(out) -> #ok((out.module, #some(out.cert))),
+  }
+} else { #ok((m, #none)) };
+
 /// Release middle-end hook promoting admitted `#parBool` nodes to `#parFork`, running vector/parallel passes,
 /// clearing transiently emitted DDG ranks, and recording all 6 counters onto [report].
 ///
@@ -440,14 +450,7 @@ run_vector_par_passes(m: ZirModule, interner: StringInterner, report: MiddleEndR
     #err(e) -> #err(e),
     #ok((m1, promoted)) -> {
       had_ddg = m1.ddg_ranks.len > 0;
-      ddg_res: #ok((ZirModule, #none | #some(TraceOrderCert)))
-        | #err(DriverError) = if needs_trace_order_cert(m1) {
-        match emit_module_ddg_ranks(m1, interner) {
-          #err(e) -> #err(#errRuntime(driver_error_display(e))),
-          #ok(out) -> #ok((out.module, #some(out.cert))),
-        }
-      } else { #ok((m1, #none)) };
-      match ddg_res {
+      match maybe_emit_ddg_cert(m1, interner) {
         #err(e) -> #err(e),
         #ok((m_ddg, cert)) -> match analyze_with_populated_ddg(m_ddg, cert, interner, cfg) {
           #err(e) -> #err(e),
@@ -476,30 +479,20 @@ run_vector_par_passes(m: ZirModule, interner: StringInterner, report: MiddleEndR
 run_tier_vector_plan_only(m: ZirModule, interner: StringInterner, report: MiddleEndReport) -> #ok(
   MiddleEndReport,
 )
-  | #err(DriverError) {
-  ddg_res: #ok((ZirModule, #none | #some(TraceOrderCert))) | #err(DriverError) = if needs_trace_order_cert(
-    m,
-  ) {
-    match emit_module_ddg_ranks(m, interner) {
-      #err(e) -> #err(#errRuntime(driver_error_display(e))),
-      #ok(out) -> #ok((out.module, #some(out.cert))),
+  | #err(DriverError) = match maybe_emit_ddg_cert(m, interner) {
+  #err(e) -> #err(e),
+  #ok((plan_m, cert)) -> {
+    is_cs = plan_m.cryptosafe_funcs.len > 0;
+    elem = helpers.detect_simd_elem_kind(plan_m, is_cs);
+    match helpers.plan_tier_vectors(plan_m, cert, interner, elem, is_cs) {
+      #err(e) -> #err(e),
+      #ok(tv) -> #ok(
+        report with {
+          tier_vector_plans = tv.plans.len,
+          vectorized_loops = tv.vectorized_loops,
+          intrinsic_vec_rewrites = tv.intrinsic_vec_rewrites,
+        },
+      ),
     }
-  } else { #ok((m, #none)) };
-  match ddg_res {
-    #err(e) -> #err(e),
-    #ok((plan_m, cert)) -> {
-      is_cs = plan_m.cryptosafe_funcs.len > 0;
-      elem = helpers.detect_simd_elem_kind(plan_m, is_cs);
-      match helpers.plan_tier_vectors(plan_m, cert, interner, elem, is_cs) {
-        #err(e) -> #err(e),
-        #ok(tv) -> #ok(
-          report with {
-            tier_vector_plans = tv.plans.len,
-            vectorized_loops = tv.vectorized_loops,
-            intrinsic_vec_rewrites = tv.intrinsic_vec_rewrites,
-          },
-        ),
-      }
-    },
-  }
-}
+  },
+};
