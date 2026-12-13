@@ -17,6 +17,8 @@ import num.rat.{Rat, rat_new};
 
 import span.types.{Span};
 
+import syntax.lexer.string_decode.{decode_string_literal};
+
 import types.float_domain.{FloatKind};
 
 import zir.codec_text_float_parse.{parse_f32_token, parse_f64_token, pow_int};
@@ -366,35 +368,4 @@ parse_f32_lexeme(raw: Utf8String, neg: bool) -> CanonF32 | #none {
 ///
 /// ## Returns
 /// Decoded UTF-8 string, or `#none` on malformed escape sequence.
-unescape_string_lit(raw: Utf8String) -> Utf8String | #none {
-  n = raw.byte_len;
-  (start, end) = if n >= 6 && raw.slice(0, 3) == "\"\"\"" && raw.slice(n - 3, n) == "\"\"\"" {
-    (3, n - 3)
-  } else if n >= 2
-    && (raw.byte_at(0) else #outOfBounds -> 0) == 34
-    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { (1, n - 1) } else { (0, n) };
-  st = loop {
-    initial i = start;
-    initial .out = "";
-    while i < end;
-    b = raw.byte_at(i) else #outOfBounds -> 0;
-    if b == 92 && i + 1 < end {
-      esc = raw.byte_at(i + 1) else #outOfBounds -> 0;
-      ch = match esc {
-        110 -> "\n",
-        114 -> "\r",
-        116 -> "\t",
-        48 -> from_codepoint(0),
-        92 -> "\\",
-        34 -> "\"",
-        other -> from_codepoint(bitAnd(other, 127)),
-      };
-      out' = out ++ ch;
-      i' = i + 2;
-    } else {
-      out' = out ++ raw.slice(i, i + 1);
-      i' = i + 1;
-    };
-  };
-  st.out
-}
+unescape_string_lit(raw: Utf8String) -> Utf8String | #none = decode_string_literal(raw);

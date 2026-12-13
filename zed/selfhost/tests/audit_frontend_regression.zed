@@ -1,0 +1,171 @@
+//! Regression tests for audited selfhost frontend bugs across `syntax`, `check`, and `resolve`.
+
+import check.lit.{parse_float_lexeme_bits};
+
+import check.s4_core.util.{unescape_string_lit};
+
+import check.where_refine.normalize_float.{try_apply_float_cmp};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, DefInfo, DefKind, ScopeId, UnitId};
+
+import resolve.scope_graph.{ScopeGraph, ScopeRefRecord};
+
+import resolve.scope_graph_capture.{would_capture_rename};
+
+import span.types.{BytePos, FileId, Span};
+
+import syntax.user_grammar.float_ieee.{parse_dec_f32_bits, parse_dec_f64_bits};
+
+import types.arena.{ty_arena_new, ty_float};
+
+import types.float_domain.{KeyRange, f64_to_key, float_domain_from_key_range};
+
+import types.subtype.{arena_is_subtype};
+
+/// Builds a string consisting of [n] ASCII `'0'` characters.
+local zeros(n: int) -> Utf8String = loop i {
+  initial .out = "";
+  while i < n;
+  out' = out ++ "0";
+}.out;
+
+/// Bug 1: `parse_dec_f32_bits` and `parse_dec_f64_bits` must not underflow long fractional literals.
+check_float_ieee_long_frac() -> bool {
+  s32 = "1." ++ zeros(61);
+  b32 = s32.bytes();
+  r32 = parse_dec_f32_bits(b32, 0, b32.len);
+  s64 = "1." ++ zeros(381);
+  b64 = s64.bytes();
+  r64 = parse_dec_f64_bits(b64, 0, b64.len);
+  ok32 = match r32 { #none -> false, v -> v == 0x3F80_0000 };
+  ok64 = match r64 { #none -> false, v -> v == 0x3FF0_0000_0000_0000 };
+  ok32 && ok64
+} test { check_float_ieee_long_frac() -> true }
+
+/// Bug 2: `parse_float_lexeme_bits` must single-round without multi-ULP drift or spurious underflow.
+check_lit_float_exact_single_round() -> bool {
+  r_max = parse_float_lexeme_bits("1.7976931348623157e308", false);
+  ok_max = match r_max { #none -> false, (bits, _) -> bits == 0x7FEF_FFFF_FFFF_FFFF };
+  r_dr = parse_float_lexeme_bits("1.0000000596046447753906250000000001f32", false);
+  ok_dr = match r_dr { #none -> false, (bits, _) -> bits == 0x3FF0_0000_2000_0000 };
+  r_long = parse_float_lexeme_bits("1." ++ zeros(326), false);
+  ok_long = match r_long { #none -> false, (bits, _) -> bits == 0x3FF0_0000_0000_0000 };
+  ok_max && ok_dr && ok_long
+} test { check_lit_float_exact_single_round() -> true }
+
+/// Bug 3: `s4_core.util.unescape_string_lit` must decode `\u{...}`, dedent `"""..."""`, and reject trailing
+/// `\`.
+check_s4_unescape_string_lit() -> bool {
+  ok_u = match unescape_string_lit("\"\\u{41}\"") { #none -> false, s -> s == "A" };
+  ok_trail = match unescape_string_lit("\"abc\\") { #none -> true, _ -> false };
+  ok_triple = match unescape_string_lit("\"\"\"\n  hi\n  \"\"\"") { #none -> false, s -> s == "hi" };
+  ok_u && ok_trail && ok_triple
+} test { check_s4_unescape_string_lit() -> true }
+
+/// Bug 4: `try_apply_float_cmp` must obey IEEE-754 `-0.0 == +0.0` and return `#none` on non-cmp ops.
+check_normalize_float_signed_zero() -> bool {
+  a0 = ty_arena_new();
+  k_nz = f64_to_key(0x8000_0000_0000_0000);
+  nz_dom = float_domain_from_key_range(#f64, KeyRange(lo: k_nz, hi: k_nz), false);
+  nz_r = ty_float(a0, nz_dom);
+  a1 = nz_r.arena;
+  nz_ty = nz_r.id;
+  (a2, eq_opt) = try_apply_float_cmp(a1, a1.f64_ty, #eq, 0, true);
+  ok_eq = match eq_opt { #none -> false, tid -> arena_is_subtype(a2, nz_ty.raw, tid.raw) };
+  (a3, lt_opt) = try_apply_float_cmp(a2, a2.f64_ty, #lt, 0, true);
+  ok_lt = match lt_opt { #none -> false, tid -> !arena_is_subtype(a3, nz_ty.raw, tid.raw) };
+  (a4, ne_opt) = try_apply_float_cmp(a3, a3.f64_ty, #ne, 0, true);
+  ok_ne = match ne_opt { #none -> false, tid -> !arena_is_subtype(a4, nz_ty.raw, tid.raw) };
+  (_, add_opt) = try_apply_float_cmp(a4, a4.f64_ty, #add, 0, true);
+  ok_add = match add_opt { #none -> true, _ -> false };
+  ok_eq && ok_lt && ok_ne && ok_add
+} test { check_normalize_float_signed_zero() -> true }
+
+/// Constructs a synthetic [Span] for resolve capture tests.
+local mk_span(start: int, end: int) -> Span = Span(
+  file: FileId(raw: 0),
+  start: BytePos(raw: start),
+  end: BytePos(raw: end),
+);
+
+/// Constructs a synthetic [DefInfo] for resolve capture tests.
+local mk_def(name_id: int, kind: DefKind, scope_id: int, start: int) -> DefInfo = DefInfo(
+  name: SymId(raw: name_id),
+  kind:,
+  visibility: #visPublic,
+  unit: UnitId(raw: 0),
+  scope: ScopeId(raw: scope_id),
+  span: mk_span(start, start + 1),
+  is_top: scope_id == 0,
+);
+
+/// Bug 5: `would_capture_rename` must detect `#shadowedByInner` and avoid false positives.
+check_resolve_capture_rename() -> bool {
+  sp0 = mk_span(0, 100);
+  sp1 = mk_span(20, 80);
+  d_x = mk_def(1, #dkValue, 0, 1);
+  d_y_inner = mk_def(2, #dkLocal, 1, 25);
+  g_shadow = ScopeGraph(
+    root_scope: ScopeId(raw: 0),
+    parents: [#none, #some(ScopeId(raw: 0))],
+    depths: [0, 1],
+    spans: [sp0, sp1],
+    decl_edges: [],
+    refs: [
+      ScopeRefRecord(
+        scope: ScopeId(raw: 1),
+        name: SymId(raw: 1),
+        namespace: #nsValue,
+        byte_offset: 40,
+        resolution: #resSingle(DefId(raw: 0)),
+      ),
+    ],
+  );
+  ok_shadow = match would_capture_rename(g_shadow, [d_x, d_y_inner], DefId(raw: 0), SymId(raw: 2), #nsValue) {
+    #none -> false,
+    #some(c) -> c.kind is #shadowedByInner,
+  };
+  g_safe_inner = ScopeGraph(
+    root_scope: ScopeId(raw: 0),
+    parents: [#none, #some(ScopeId(raw: 0))],
+    depths: [0, 1],
+    spans: [sp0, sp1],
+    decl_edges: [],
+    refs: [
+      ScopeRefRecord(
+        scope: ScopeId(raw: 1),
+        name: SymId(raw: 2),
+        namespace: #nsValue,
+        byte_offset: 40,
+        resolution: #resSingle(DefId(raw: 1)),
+      ),
+    ],
+  );
+  ok_safe = match would_capture_rename(
+    g_safe_inner,
+    [d_x, d_y_inner],
+    DefId(raw: 0),
+    SymId(raw: 2),
+    #nsValue,
+  ) {
+    #none -> true,
+    #some(_) -> false,
+  };
+  d_m1 = mk_def(1, #dkMethod(SymId(raw: 10)), 0, 1);
+  d_m2 = mk_def(2, #dkMethod(SymId(raw: 20)), 0, 5);
+  g_meth = ScopeGraph(
+    root_scope: ScopeId(raw: 0),
+    parents: [#none],
+    depths: [0],
+    spans: [sp0],
+    decl_edges: [],
+    refs: [],
+  );
+  ok_meth = match would_capture_rename(g_meth, [d_m1, d_m2], DefId(raw: 0), SymId(raw: 2), #nsValue) {
+    #none -> true,
+    #some(_) -> false,
+  };
+  ok_shadow && ok_safe && ok_meth
+} test { check_resolve_capture_rename() -> true }

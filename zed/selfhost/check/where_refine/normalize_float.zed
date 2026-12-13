@@ -18,7 +18,6 @@ import types.float_domain.{
   float_domain_empty,
   float_domain_from_key_range,
   float_domain_is_empty,
-  float_domain_top,
   float_kind_neg_inf_key,
   float_kind_pos_inf_key,
 };
@@ -72,6 +71,35 @@ apply_float_class_finite(arena: TypeArena, base_ty: TypeId) -> (TypeArena, TypeI
   }
 }
 
+/// Computes the exact positive `f64` domain for `x op rhs_bits`, respecting IEEE-754 `-0.0 == +0.0`.
+local exact_f64_cmp_domain(op: WhereBinOp, rhs_bits: int) -> FloatDomain | #none {
+  is_cmp = op is #eq || op is #lt || op is #le || op is #gt || op is #ge;
+  if !is_cmp { #none } else {
+    k_neg_inf = float_kind_neg_inf_key(#f64);
+    k_pos_inf = float_kind_pos_inf_key(#f64);
+    k = f64_to_key(rhs_bits);
+    if k < k_neg_inf || k > k_pos_inf { float_domain_empty(#f64) } else {
+      k_nz = f64_to_key(0x8000_0000_0000_0000);
+      k_pz = f64_to_key(0);
+      is_zero = k == k_nz || k == k_pz;
+      k_lo = if is_zero then k_nz else k;
+      k_hi = if is_zero then k_pz else k;
+      match op {
+        #eq -> float_domain_from_key_range(#f64, KeyRange(lo: k_lo, hi: k_hi), false),
+        #lt -> if k_lo <= k_neg_inf { float_domain_empty(#f64) } else {
+          float_domain_from_key_range(#f64, KeyRange(lo: k_neg_inf, hi: k_lo - 1), false)
+        },
+        #le -> float_domain_from_key_range(#f64, KeyRange(lo: k_neg_inf, hi: k_hi), false),
+        #gt -> if k_hi >= k_pos_inf { float_domain_empty(#f64) } else {
+          float_domain_from_key_range(#f64, KeyRange(lo: k_hi + 1, hi: k_pos_inf), false)
+        },
+        #ge -> float_domain_from_key_range(#f64, KeyRange(lo: k_lo, hi: k_pos_inf), false),
+        _ -> #none,
+      }
+    }
+  }
+}
+
 /// Evaluates `x op rhs_bits` over an `f64` carrier using totalOrder keys.
 try_apply_float_cmp(arena: TypeArena, base_ty: TypeId, op: WhereBinOp, rhs_bits: int, pol: bool) -> (
   TypeArena,
@@ -80,30 +108,17 @@ try_apply_float_cmp(arena: TypeArena, base_ty: TypeId, op: WhereBinOp, rhs_bits:
   #f64 -> {
     eff_op = if op is #ne then #eq else op;
     eff_pol = if op is #ne then !pol else pol;
-    k_neg_inf = float_kind_neg_inf_key(#f64);
-    k_pos_inf = float_kind_pos_inf_key(#f64);
-    k = f64_to_key(rhs_bits);
-    is_nan = k < k_neg_inf || k > k_pos_inf;
-    dom: FloatDomain = if is_nan { float_domain_empty(#f64) } else {
-      match eff_op {
-        #eq -> float_domain_from_key_range(#f64, KeyRange(lo: k, hi: k), false),
-        #lt -> if k <= k_neg_inf { float_domain_empty(#f64) } else {
-          float_domain_from_key_range(#f64, KeyRange(lo: k_neg_inf, hi: k - 1), false)
-        },
-        #le -> float_domain_from_key_range(#f64, KeyRange(lo: k_neg_inf, hi: k), false),
-        #gt -> if k >= k_pos_inf { float_domain_empty(#f64) } else {
-          float_domain_from_key_range(#f64, KeyRange(lo: k + 1, hi: k_pos_inf), false)
-        },
-        #ge -> float_domain_from_key_range(#f64, KeyRange(lo: k, hi: k_pos_inf), false),
-        _ -> float_domain_top(#f64),
-      }
-    };
-    p_ty = if float_domain_is_empty(dom) { (arena, arena.never) } else {
-      r = ty_float(arena, dom);
-      (r.arena, r.id)
-    };
-    res = apply_polarity(p_ty[0], base_ty, p_ty[1], eff_pol);
-    (res[0], res[1])
+    match exact_f64_cmp_domain(eff_op, rhs_bits) {
+      #none -> (arena, #none),
+      dom -> {
+        p_ty = if float_domain_is_empty(dom) { (arena, arena.never) } else {
+          r = ty_float(arena, dom);
+          (r.arena, r.id)
+        };
+        res = apply_polarity(p_ty[0], base_ty, p_ty[1], eff_pol);
+        (res[0], res[1])
+      },
+    }
   },
   _ -> (arena, #none),
 };

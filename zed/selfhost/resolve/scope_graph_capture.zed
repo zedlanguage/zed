@@ -4,7 +4,7 @@
 
 import resolve.deps.intern.{SymId};
 
-import resolve.model.{DefId, DefInfo, DefKind, Namespace, Resolution, ScopeId};
+import resolve.model.{DefId, DefInfo, DefKind, Namespace, ScopeId};
 
 import resolve.scope_graph.{
   CaptureConflictKind,
@@ -55,6 +55,152 @@ scope_is_ancestor_of(graph: ScopeGraph, ancestor: ScopeId, descendant: ScopeId) 
   st.matched
 }
 
+/// Returns `true` when [kind] participates in overload resolution.
+local def_kind_is_overloadable(kind: DefKind) -> bool = match kind {
+  #dkFunc -> true,
+  #dkMethod(_) -> true,
+  #dkPrelude(is_fn) -> is_fn,
+  _ -> false,
+};
+
+/// Returns `true` when two definitions are methods bound to distinct receiver types.
+local distinct_method_receivers(a: DefKind, b: DefKind) -> bool = match a {
+  #dkMethod(r1) -> match b { #dkMethod(r2) -> r1.raw != r2.raw, _ -> false },
+  _ -> false,
+};
+
+/// Checks for same-scope name collisions against [target_def] renamed to [new_name].
+local check_same_scope_collision(
+  defs: [DefInfo],
+  target_def: DefId,
+  target_info: DefInfo,
+  new_name: SymId,
+  namespace: Namespace,
+) -> #none | #some(RenameCaptureConflict) = loop i {
+  initial .hit: #none | #some(RenameCaptureConflict) = #none;
+  while i < defs.len && match hit { #none -> true, #some(_) -> false };
+  hit' = match defs[i] {
+    #outOfBounds -> hit,
+    d -> if i != target_def.raw
+      && d.scope.raw == target_info.scope.raw
+      && d.name.raw == new_name.raw
+      && def_kind_namespace(d.kind) == namespace
+      && !distinct_method_receivers(target_info.kind, d.kind) {
+      #some(
+        RenameCaptureConflict(
+          kind: #sameScopeCollision,
+          conflict_scope: target_info.scope,
+          conflict_def: #some(DefId(raw: i)),
+          conflict_span: d.span,
+        ),
+      )
+    } else { hit },
+  };
+}.hit;
+
+/// Returns `true` when any reference inside [inner_scope]'s subtree resolves to [target_def].
+local has_ref_in_subtree(
+  graph: ScopeGraph,
+  inner_scope: ScopeId,
+  target_def: DefId,
+  target_info: DefInfo,
+  namespace: Namespace,
+) -> bool {
+  ov = def_kind_is_overloadable(target_info.kind);
+  loop j {
+    initial .found = false;
+    while j < graph.refs.len && !found;
+    found' = match graph.refs[j] {
+      #outOfBounds -> false,
+      r -> if scope_is_ancestor_of(graph, inner_scope, r.scope) {
+        direct = match r.resolution { #resSingle(rid) -> rid.raw == target_def.raw, _ -> false };
+        direct || ov && r.name.raw == target_info.name.raw && r.namespace == namespace
+      } else { false },
+    };
+  }.found
+}
+
+/// Checks whether any inner scope strictly inside [target_info.scope] binds [new_name] and shadows a
+/// reference to [target_def].
+local check_shadowed_by_inner(
+  graph: ScopeGraph,
+  defs: [DefInfo],
+  target_def: DefId,
+  target_info: DefInfo,
+  new_name: SymId,
+  namespace: Namespace,
+) -> #none | #some(RenameCaptureConflict) = loop i {
+  initial .hit: #none | #some(RenameCaptureConflict) = #none;
+  while i < defs.len && match hit { #none -> true, #some(_) -> false };
+  hit' = match defs[i] {
+    #outOfBounds -> hit,
+    d -> if i != target_def.raw
+      && d.name.raw == new_name.raw
+      && def_kind_namespace(d.kind) == namespace
+      && d.scope.raw != target_info.scope.raw
+      && scope_is_ancestor_of(graph, target_info.scope, d.scope)
+      && has_ref_in_subtree(graph, d.scope, target_def, target_info, namespace) {
+      #some(
+        RenameCaptureConflict(
+          kind: #shadowedByInner,
+          conflict_scope: d.scope,
+          conflict_def: #some(DefId(raw: i)),
+          conflict_span: d.span,
+        ),
+      )
+    } else { hit },
+  };
+}.hit;
+
+/// Checks whether renaming [target_def] to [new_name] captures an existing outer reference.
+local check_captures_outer_ref(
+  graph: ScopeGraph,
+  defs: [DefInfo],
+  target_def: DefId,
+  target_info: DefInfo,
+  new_name: SymId,
+  namespace: Namespace,
+) -> #none | #some(RenameCaptureConflict) {
+  def_scope = target_info.scope;
+  is_local = target_info.kind is #dkLocal;
+  min_byte = target_info.span.start.raw;
+  loop j {
+    initial .hit: #none | #some(RenameCaptureConflict) = #none;
+    while j < graph.refs.len && match hit { #none -> true, #some(_) -> false };
+    hit' = match graph.refs[j] {
+      #outOfBounds -> hit,
+      r -> if r.name.raw == new_name.raw
+        && r.namespace == namespace
+        && scope_is_ancestor_of(graph, def_scope, r.scope)
+        && !(is_local && r.byte_offset < min_byte) {
+        match r.resolution {
+          #resSingle(rid) -> if rid.raw == target_def.raw { hit } else {
+            is_outer = match defs[rid.raw] {
+              #outOfBounds -> false,
+              rd -> !scope_is_ancestor_of(graph, def_scope, rd.scope),
+            };
+            if is_outer {
+              #some(
+                RenameCaptureConflict(
+                  kind: #capturesOuterRef,
+                  conflict_scope: r.scope,
+                  conflict_def: #some(rid),
+                  conflict_span: Span(
+                    file: target_info.span.file,
+                    start: BytePos(raw: r.byte_offset),
+                    end: BytePos(raw: r.byte_offset),
+                  ),
+                ),
+              )
+            } else { hit }
+          },
+          _ -> hit,
+        }
+      } else { hit },
+    };
+  }.hit
+}
+
 /// Verifies whether renaming [target_def] to [new_name] in [namespace] introduces any same-scope collision,
 /// inner-scope shadowing, or outer-reference capture hazard.
 ///
@@ -77,61 +223,12 @@ would_capture_rename(
   namespace: Namespace,
 ) -> #none | #some(RenameCaptureConflict) = match defs[target_def.raw] {
   #outOfBounds -> #none,
-  target_info -> {
-    def_scope = target_info.scope;
-    same_st = loop i {
-      initial .hit: #none | #some(RenameCaptureConflict) = #none;
-      while i < defs.len && match hit { #none -> true, #some(_) -> false };
-      hit' = match defs[i] {
-        #outOfBounds -> hit,
-        d -> if i != target_def.raw
-          && d.scope.raw == def_scope.raw
-          && d.name.raw == new_name.raw
-          && def_kind_namespace(d.kind) == namespace {
-          #some(
-            RenameCaptureConflict(
-              kind: #sameScopeCollision,
-              conflict_scope: def_scope,
-              conflict_def: #some(DefId(raw: i)),
-              conflict_span: d.span,
-            ),
-          )
-        } else { hit },
-      };
-    };
-    match same_st.hit {
+  target_info -> if target_info.name.raw == new_name.raw { #none } else {
+    match check_same_scope_collision(defs, target_def, target_info, new_name, namespace) {
       #some(c) -> #some(c),
-      #none -> {
-        ref_st = loop j {
-          initial .hit: #none | #some(RenameCaptureConflict) = #none;
-          while j < graph.refs.len && match hit { #none -> true, #some(_) -> false };
-          hit' = match graph.refs[j] {
-            #outOfBounds -> hit,
-            r -> if r.name.raw == new_name.raw
-              && r.namespace == namespace
-              && scope_is_ancestor_of(graph, def_scope, r.scope) {
-              captures_outer = match r.resolution {
-                #resSingle(rid) -> rid.raw != target_def.raw,
-                _ -> false,
-              };
-              if captures_outer {
-                #some(
-                  RenameCaptureConflict(
-                    kind: #capturesOuterRef,
-                    conflict_scope: r.scope,
-                    conflict_def: #none,
-                    conflict_span: Span(
-                      file: target_info.span.file,
-                      start: BytePos(raw: r.byte_offset),
-                      end: BytePos(raw: r.byte_offset),
-                    ),
-                  ),
-                )
-              } else { hit }
-            } else { hit },
-          };
-        };
-        ref_st.hit
+      #none -> match check_shadowed_by_inner(graph, defs, target_def, target_info, new_name, namespace) {
+        #some(c) -> #some(c),
+        #none -> check_captures_outer_ref(graph, defs, target_def, target_info, new_name, namespace),
       },
     }
   },

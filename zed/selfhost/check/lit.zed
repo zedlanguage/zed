@@ -49,6 +49,8 @@ import syntax.ast.ids.{ExprId};
 
 import syntax.lexer.string_decode.{decode_string_literal};
 
+import syntax.user_grammar.float_ieee.{dec_digit_count, int_bit_len, pow10};
+
 import types.arena_ctors.{arena_bounded_morphism, arena_float, arena_int_interval};
 
 import types.arena_node.{ArenaId, TypeArena, TypeId};
@@ -196,8 +198,63 @@ round_f64_bits(bits: int, kind: FloatKind) -> int = match kind {
   #bf16 -> bf16_to_f64_bits(f64_to_bf16_rn(bits)),
 };
 
-/// Parses a cleaned suffix-free decimal float byte slice into exact `f64` IEEE-754 bits.
-parse_decimal_f64_bits(bs: [int], neg: bool) -> int | #none {
+/// Converts exact positive rational `abs_num / abs_den` to IEEE-754 bits (single-rounded ties-to-even).
+local rat_to_ieee_bits(neg: bool, abs_num: int, abs_den: int, ebits: int[1..], fbits: int[0..]) -> int {
+  bias = shl(1, ebits - 1) - 1;
+  exp_min = 1 - bias;
+  exp_inf = shl(1, ebits) - 1;
+  sign = if neg then shl(1, ebits + fbits) else 0;
+  e0 = int_bit_len(abs_num) - int_bit_len(abs_den);
+  neg_e0 = 0 - e0;
+  less = if e0 >= 0 { abs_num < shl(abs_den, e0) } else if neg_e0 >= 0 {
+    shl(abs_num, neg_e0) < abs_den
+  } else { false };
+  exp = if less then e0 - 1 else e0;
+  if exp > bias { bitOr(sign, shl(exp_inf, fbits)) } else if exp < exp_min - fbits - 1 { sign } else {
+    is_sub = exp < exp_min;
+    shift = if is_sub then fbits - exp_min else fbits - exp;
+    neg_sh = 0 - shift;
+    (snum, sden) = if shift >= 0 { (shl(abs_num, shift), abs_den) } else if neg_sh >= 0 {
+      (abs_num, shl(abs_den, neg_sh))
+    } else { (abs_num, abs_den) };
+    q = snum div sden else #divByZero -> 0;
+    r = snum mod sden else #divByZero -> 0;
+    r2 = shl(r, 1);
+    m = if r2 > sden || r2 == sden && bitAnd(q, 1) == 1 then q + 1 else q;
+    imp = shl(1, fbits);
+    if is_sub { if m == imp then bitOr(sign, imp) else bitOr(sign, m) } else if m == shl(imp, 1) {
+      if exp + 1 > bias then bitOr(sign, shl(exp_inf, fbits)) else bitOr(sign, shl(exp + 1 + bias, fbits))
+    } else { bitOr(bitOr(sign, shl(exp + bias, fbits)), bitAnd(m, imp - 1)) }
+  }
+}
+
+/// Rounds exact decimal `(sign, mant, e10)` directly into [kind] and widens to canonical `f64` bits.
+local decimal_to_kind_f64_bits(sign: bool, mant: int, e10: int, kind: FloatKind) -> int {
+  if mant == 0 { if sign then f64_sign_bit() else 0 } else {
+    sci = e10 + dec_digit_count(mant) - 1;
+    (ebits, fbits, hi_exp, lo_exp) = match kind {
+      #f64 -> (11, 52, 309, -325),
+      #f32 -> (8, 23, 39, -46),
+      #f16 -> (5, 10, 6, -9),
+      #bf16 -> (8, 7, 39, -46),
+    };
+    if sci > hi_exp {
+      if sign then bitOr(f64_sign_bit(), f64_pos_inf_bits()) else f64_pos_inf_bits()
+    } else if sci < lo_exp { if sign then f64_sign_bit() else 0 } else {
+      (num, den) = if e10 >= 0 then (mant * pow10(e10), 1) else (mant, pow10(0 - e10));
+      raw = rat_to_ieee_bits(sign, num, den, ebits, fbits);
+      match kind {
+        #f64 -> raw,
+        #f32 -> f32_to_f64_bits(raw),
+        #f16 -> f16_to_f64_bits(raw),
+        #bf16 -> bf16_to_f64_bits(raw),
+      }
+    }
+  }
+}
+
+/// Parses a cleaned suffix-free decimal float byte slice into `(sign, mantissa, exp10)`.
+local parse_decimal_parts(bs: [int], neg: bool) -> (bool, int, int) | #none {
   if bs.len == 0 { #none } else {
     st = loop i {
       initial .sign = neg;
@@ -244,32 +301,28 @@ parse_decimal_f64_bits(bs: [int], neg: bool) -> int | #none {
         };
       };
     };
-    if !st.ok || !st.has_digit || st.in_exp && !st.exp_digits { #none } else if st.mant == 0 {
-      if st.sign then f64_sign_bit() else 0
-    } else {
+    if !st.ok || !st.has_digit || st.in_exp && !st.exp_digits { #none } else {
       e10 = (if st.exp_neg then -st.exp_val else st.exp_val) - st.frac_len;
-      if e10 > 310 {
-        if st.sign then bitOr(f64_sign_bit(), f64_pos_inf_bits()) else f64_pos_inf_bits()
-      } else if e10 < -325 { if st.sign then f64_sign_bit() else 0 } else {
-        ten_bits = int_to_f64_bits(10);
-        base_bits = f64_round_pack_rn(st.sign, st.mant, 0);
-        steps = if e10 >= 0 then e10 else -e10;
-        loop k {
-          initial .cur = base_bits;
-          while k < steps;
-          cur' = if e10 >= 0 then f64_mul_rn(cur, ten_bits) else f64_div_rn(cur, ten_bits);
-        }.cur
-      }
+      (st.sign, st.mant, e10)
     }
   }
 }
+
+/// Parses a cleaned suffix-free decimal float byte slice into exact `f64` IEEE-754 bits.
+parse_decimal_f64_bits(bs: [int], neg: bool) -> int | #none = match parse_decimal_parts(bs, neg) {
+  #none -> #none,
+  (sign, mant, e10) -> decimal_to_kind_f64_bits(sign, mant, e10, #f64),
+};
 
 /// Parses a Zed floating-point literal lexeme (`1.5`, `1.5f32`, `1.5f16`, `1.5bf16`, `1.5f64`).
 parse_float_lexeme_bits(raw: Utf8String, neg: bool) -> (int, FloatKind) | #none {
   bs = strip_underscores(raw);
   (num_bs, explicit) = split_float_suffix_bytes(bs);
   kind: FloatKind = match explicit { #none -> #f64, k -> k };
-  match parse_decimal_f64_bits(num_bs, neg) { #none -> #none, bits -> (round_f64_bits(bits, kind), kind) }
+  match parse_decimal_parts(num_bs, neg) {
+    #none -> #none,
+    (sign, mant, e10) -> (decimal_to_kind_f64_bits(sign, mant, e10, kind), kind),
+  }
 }
 
 /// Converts canonical `f64` bits into target format raw bits for [kind].

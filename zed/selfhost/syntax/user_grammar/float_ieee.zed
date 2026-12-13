@@ -225,6 +225,24 @@ local rat_to_f64_bits(neg: bool, abs_num: int, abs_den: int) -> int {
   }
 }
 
+/// Returns the number of base-10 digits in positive integer [x] (`>= 1`).
+dec_digit_count(x: int) -> int {
+  hi = loop {
+    initial .v = x;
+    initial .n = 0;
+    while v >= 1_000_000_000_000_000_000;
+    v' = v div 1_000_000_000_000_000_000;
+    n' = n + 18;
+  };
+  loop {
+    initial v = hi.v;
+    initial .n = hi.n;
+    while v > 0;
+    v' = v div 10;
+    n' = n + 1;
+  }.n
+}
+
 /// Parses decimal float parts into exact IEEE-754 `f64` bits.
 ///
 /// ## Params
@@ -234,12 +252,15 @@ local rat_to_f64_bits(neg: bool, abs_num: int, abs_den: int) -> int {
 ///
 /// ## Returns
 /// Exact 64-bit IEEE-754 `f64` bit pattern.
-decimal_parts_to_f64_bits(neg: bool, digits: int, exp10: int) -> int = if digits == 0 {
-  pack_f64(neg, 0, 0)
-} else if exp10 > 350 { pack_f64(neg, 0x7FF, 0) } else if exp10 < -380 { pack_f64(neg, 0, 0) } else if exp10
-  >= 0 { rat_to_f64_bits(neg, digits * pow10(exp10), 1) } else {
-  rat_to_f64_bits(neg, digits, pow10(0 - exp10))
-};
+decimal_parts_to_f64_bits(neg: bool, digits: int, exp10: int) -> int {
+  if digits == 0 { pack_f64(neg, 0, 0) } else {
+    sci_exp = exp10 + dec_digit_count(digits) - 1;
+    if sci_exp > 309 { pack_f64(neg, 0x7FF, 0) } else if sci_exp < -325 { pack_f64(neg, 0, 0) } else if exp10
+      >= 0 { rat_to_f64_bits(neg, digits * pow10(exp10), 1) } else {
+      rat_to_f64_bits(neg, digits, pow10(0 - exp10))
+    }
+  }
+}
 
 /// Parses a scanned decimal float lexeme (`[-]digits[.digits][e|E[+|-]digits]`) into `f64` bits.
 ///
@@ -328,12 +349,15 @@ local rat_to_f32_bits(neg: bool, abs_num: int, abs_den: int) -> int {
 }
 
 /// Parses decimal float parts into exact single-rounded IEEE-754 `f32` bits.
-local decimal_parts_to_f32_bits(neg: bool, digits: int, exp10: int) -> int = if digits == 0 {
-  pack_f32(neg, 0, 0)
-} else if exp10 > 50 { pack_f32(neg, 0xFF, 0) } else if exp10 < -60 { pack_f32(neg, 0, 0) } else if exp10
-  >= 0 { rat_to_f32_bits(neg, digits * pow10(exp10), 1) } else {
-  rat_to_f32_bits(neg, digits, pow10(0 - exp10))
-};
+local decimal_parts_to_f32_bits(neg: bool, digits: int, exp10: int) -> int {
+  if digits == 0 { pack_f32(neg, 0, 0) } else {
+    sci_exp = exp10 + dec_digit_count(digits) - 1;
+    if sci_exp > 39 { pack_f32(neg, 0xFF, 0) } else if sci_exp < -46 { pack_f32(neg, 0, 0) } else if exp10
+      >= 0 { rat_to_f32_bits(neg, digits * pow10(exp10), 1) } else {
+      rat_to_f32_bits(neg, digits, pow10(0 - exp10))
+    }
+  }
+}
 
 /// Parses a scanned decimal float lexeme (`[-]digits[.digits][e|E[+|-]digits]`) directly into `f32` bits
 /// without double rounding through `f64`.
