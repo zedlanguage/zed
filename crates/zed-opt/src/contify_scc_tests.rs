@@ -192,6 +192,7 @@ fn contify_state_machine_asymmetric_heap_slot_and_unify_result_facts() -> Res {
     let m2 = b2.finish();
     let uni_ib = unify_result_facts(&m2, &[fa, fb], 1).expect("int+bool widens");
     assert_eq!(uni_ib[0].ty, ZirType::Unknown);
-    assert!(unify_result_facts(&m2, &[fa, fc], 1).is_none());
+    assert!(unify_result_facts(&m2, &[fb, fc], 1).is_none());
+    assert!(unify_result_facts(&m2, &[fc, fb], 1).is_none());
     Ok(())
 }
