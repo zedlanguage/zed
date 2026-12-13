@@ -438,23 +438,21 @@ fn release_untracked_handler_atom<M: Module>(
     bt: Value,
     bp: Value,
 ) -> bool {
-    let untracked = fl
-        .mctx
-        .zir
+    let zir = fl.mctx.zir;
+    let p0 = zir
         .regions
         .get(handler)
-        .and_then(|r| r.params.first())
-        .and_then(|&p0| fl.mctx.zir.edge_fact(p0))
+        .and_then(|r| r.params.first().copied());
+    let untracked = p0
+        .and_then(|v| zir.edge_fact(v))
         .is_some_and(|f| !f.needs_rc());
     if untracked {
-        let body_vid = fl
-            .mctx
-            .zir
+        let bv = zir
             .regions
             .get(body)
             .and_then(|r| r.results.first().copied());
         let atomic = fl.mctx.share.is_region_parallel(handler)
-            || body_vid.is_some_and(|v| fl.mctx.share.is_atomic(fl.mctx.zir, v));
+            || bv.is_some_and(|v| fl.mctx.share.is_atomic(zir, v));
         let sym = fl.mctx.share.rc_dec_for_flag(&fl.mctx.rt, atomic);
         let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
         fl.builder.ins().call(dec, &[fl.ctx_val, bt, bp]);
