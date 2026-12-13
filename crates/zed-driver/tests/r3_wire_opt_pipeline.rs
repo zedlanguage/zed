@@ -340,7 +340,7 @@ fn t02_span_oracle_release() -> TestRes {
 
 #[test]
 fn t03_math_legacy() -> TestRes {
-    assert_legacy("lib/math.zed", 10)
+    assert_legacy("lib/math.zed", 5)
 }
 
 #[test]

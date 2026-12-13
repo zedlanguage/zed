@@ -32,7 +32,7 @@ mod incremental_edits;
 mod incremental_extract;
 mod incremental_hash;
 mod incremental_validate;
-mod index;
+pub(crate) mod index;
 mod monoid;
 mod purity_cache;
 #[cfg(test)]
