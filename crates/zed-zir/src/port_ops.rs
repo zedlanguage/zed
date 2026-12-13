@@ -97,6 +97,10 @@ pub const OP_POLICY_BOUND_NEW: u32 = 77;
 pub const OP_POLICY_BOUND_PUSH: u32 = 78;
 /// Pop the oldest integer item from a `BoundedPortQueue` handle.
 pub const OP_POLICY_BOUND_POP: u32 = 79;
+/// Send raw binary `Bytes` over a TCP stream handle.
+pub const OP_NET_TCP_SEND_BYTES: u32 = 80;
+/// Receive bounded raw binary `Bytes` from a TCP stream handle.
+pub const OP_NET_TCP_RECV_BYTES: u32 = 81;
 
 /// Extracts the constant `PortOp::Sync` sub-operation code from `inputs[1]`, if present.
 #[must_use]

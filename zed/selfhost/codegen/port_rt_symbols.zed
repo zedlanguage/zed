@@ -76,6 +76,8 @@ port_rt_symbol_specs() -> [(Utf8String, int)] = [
   ("zed_rt_port_net_tcp_accept", 1),
   ("zed_rt_port_net_tcp_send", 2),
   ("zed_rt_port_net_tcp_recv", 2),
+  ("zed_rt_port_net_tcp_send_bytes", 2),
+  ("zed_rt_port_net_tcp_recv_bytes", 2),
   ("zed_rt_port_net_local_addr", 1),
   ("zed_rt_port_net_udp_bind", 1),
   ("zed_rt_port_net_udp_send_to", 3),

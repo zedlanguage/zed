@@ -184,39 +184,39 @@ fn emit_boxed_gamma_selector<M: Module>(
     wt: Value,
     wp: Value,
 ) -> Value {
+    const _: () = assert!(tag::BOOL == 1 && tag::INT == 2);
+    let b = &mut fl.builder;
+    let shifted = b.ins().iadd_imm_s(wt, -(tag::BOOL as i64));
+    let valid_tag = b
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, shifted, 1);
+
+    let ok_blk = fl.builder.create_block();
+    let slow_blk = fl.builder.create_block();
+    fl.builder.ins().brif(valid_tag, ok_blk, &[], slow_blk, &[]);
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
     let check_fn = fl
         .mctx
         .clif
         .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
     let id_call = fl.builder.ins().call(check_fn, &[fl.ctx_val, wt, wp]);
     let atom_id = fl.builder.inst_results(id_call)[0];
-    let neg1 = fl.builder.ins().iconst(types::I64, -1);
-    let is_user_atom = fl.builder.ins().icmp(IntCC::NotEqual, atom_id, neg1);
-    let atom_tag = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
-    let is_bare_atom = fl.builder.ins().icmp(IntCC::Equal, wt, atom_tag);
+    let is_user_atom = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, atom_id, -1);
+    let is_bare_atom = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, wt, tag::ATOM as i64);
     let is_atom = fl.builder.ins().bor(is_user_atom, is_bare_atom);
 
     let atom_blk = fl.builder.create_block();
-    let check_blk = fl.builder.create_block();
-    fl.builder
-        .ins()
-        .brif(is_atom, atom_blk, &[], check_blk, &[]);
+    let bad_blk = fl.builder.create_block();
+    fl.builder.ins().brif(is_atom, atom_blk, &[], bad_blk, &[]);
 
     fl.builder.switch_to_block(atom_blk);
     fl.builder.seal_block(atom_blk);
     jump_gamma_short_circuit(fl, g, merge_blk, (wt, wp), true);
-
-    fl.builder.switch_to_block(check_blk);
-    fl.builder.seal_block(check_blk);
-    let bool_t = fl.builder.ins().iconst(types::I64, tag::BOOL as i64);
-    let int_t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-    let is_bool = fl.builder.ins().icmp(IntCC::Equal, wt, bool_t);
-    let is_int = fl.builder.ins().icmp(IntCC::Equal, wt, int_t);
-    let valid_tag = fl.builder.ins().bor(is_bool, is_int);
-
-    let ok_blk = fl.builder.create_block();
-    let bad_blk = fl.builder.create_block();
-    fl.builder.ins().brif(valid_tag, ok_blk, &[], bad_blk, &[]);
 
     fl.builder.switch_to_block(bad_blk);
     fl.builder.seal_block(bad_blk);

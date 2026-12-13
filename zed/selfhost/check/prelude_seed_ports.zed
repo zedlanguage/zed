@@ -27,6 +27,8 @@ PORT_PRELUDE_FUNCS: [Utf8String] = [
   "netTcpAccept",
   "netTcpSend",
   "netTcpRecv",
+  "netTcpSendBytes",
+  "netTcpRecvBytes",
   "netLocalAddr",
   "netUdpBind",
   "netUdpSendTo",
@@ -211,6 +213,10 @@ local seed_io_net_sig(a: TypeArena, p: PortAtoms, name: Utf8String) -> (
   == "netTcpSend" { mk_sig(a, [p.int_ty, p.str_ty], [p.int_ty, p.nf, p.perm, p.io_e, p.to]) } else if name
   == "netTcpRecv" {
   mk_sig(a, [p.int_ty, p.int_ty], [p.str_ty, p.nf, p.perm, p.lim, p.utf8, p.io_e, p.to])
+} else if name == "netTcpSendBytes" {
+  mk_sig(a, [p.int_ty, p.bytes_ty], [p.int_ty, p.nf, p.perm, p.io_e, p.to])
+} else if name == "netTcpRecvBytes" {
+  mk_sig(a, [p.int_ty, p.int_ty], [p.bytes_ty, p.nf, p.perm, p.lim, p.io_e, p.to])
 } else if name == "netLocalAddr" {
   mk_sig(a, [p.int_ty], [p.str_ty, p.nf, p.perm, p.io_e, p.to])
 } else if name == "netUdpSendTo" {

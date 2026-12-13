@@ -208,6 +208,24 @@ pub(crate) unsafe extern "C" fn zed_jit_range_get(
         let (Some(c), tbl) = (ctx_mut(ctx), atoms_ref(atoms)) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
+        if let Some(idx_i64) = idx_w.as_int()
+            && let Ok(body) = c.heap.range_body(rng)
+        {
+            if idx_i64 < 0 {
+                return Word::atom(tbl.out_of_bounds);
+            }
+            if body.step == 1 && (body.flags & zed_rt::RANGE_FLAG_OPEN) == 0 {
+                let inc = (body.flags & zed_rt::RANGE_FLAG_INCLUSIVE) != 0;
+                let span = i128::from(body.end) - i128::from(body.start) + i128::from(inc);
+                if span <= 0 || i128::from(idx_i64) >= span {
+                    return Word::atom(tbl.out_of_bounds);
+                }
+                let out_val = i128::from(body.start) + i128::from(idx_i64);
+                if let Ok(v64) = i64::try_from(out_val) {
+                    return Word::int(v64);
+                }
+            }
+        }
         if let Some(merged) = propagate_borrowed_atoms(c, tbl, &[rng, idx_w]) {
             return merged;
         }

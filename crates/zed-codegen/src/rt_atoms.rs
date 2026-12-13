@@ -310,16 +310,43 @@ pub(crate) unsafe extern "C" fn zed_jit_const_bytes(
     }
 }
 
-fn unpack_record_pairs(items: &[Word]) -> Option<Vec<(u32, Word)>> {
+const INLINE_PAIR_CAP: usize = 16;
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-allocated small buffer avoids heap Vec for <= 16 fields"
+)]
+enum SmallPairsBuf {
+    Inline([(u32, Word); INLINE_PAIR_CAP], usize),
+    Heap(Vec<(u32, Word)>),
+}
+
+impl SmallPairsBuf {
+    fn as_slice(&self) -> &[(u32, Word)] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+fn unpack_record_pairs(items: &[Word]) -> Option<SmallPairsBuf> {
     let (chunks, rem) = items.as_chunks::<2>();
     if !rem.is_empty() {
         return None;
+    }
+    if chunks.len() <= INLINE_PAIR_CAP {
+        let mut buf = [(0u32, Word::unit()); INLINE_PAIR_CAP];
+        for (dst, &[tag_w, val_w]) in buf.iter_mut().zip(chunks.iter()) {
+            *dst = (tag_w.as_atom()?, val_w);
+        }
+        return Some(SmallPairsBuf::Inline(buf, chunks.len()));
     }
     let mut pairs = Vec::with_capacity(chunks.len());
     for &[tag_w, val_w] in chunks {
         pairs.push((tag_w.as_atom()?, val_w));
     }
-    Some(pairs)
+    Some(SmallPairsBuf::Heap(pairs))
 }
 
 /// Allocates a sorted-field immutable record consuming owned `items[0..len]`.
@@ -339,8 +366,20 @@ pub(crate) unsafe extern "C" fn zed_jit_record_make_owned(
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
             return Word::atom(at.type_mismatch);
         };
+        match c.heap.alloc_record_sorted_owned(items) {
+            Ok(Some(w)) => return w,
+            Ok(None) => {}
+            Err(zed_rt::RtError::OutOfMemory { .. }) => {
+                release_items(c, items);
+                return Word::atom(at.alloc_failed);
+            }
+            Err(_) => {
+                release_items(c, items);
+                return Word::atom(at.type_mismatch);
+            }
+        }
         let out = match unpack_record_pairs(items) {
-            Some(pairs) => or_atom(c.heap.alloc_record(&pairs), at.alloc_failed),
+            Some(pairs) => or_atom(c.heap.alloc_record(pairs.as_slice()), at.alloc_failed),
             None => Word::atom(at.type_mismatch),
         };
         release_items(c, items);
@@ -366,7 +405,7 @@ pub(crate) unsafe extern "C" fn zed_jit_record_make_reuse_owned(
             return Word::atom(at.type_mismatch);
         };
         let out = match unpack_record_pairs(items) {
-            Some(pairs) => match c.heap.record_alloc_or_reuse(old, &pairs) {
+            Some(pairs) => match c.heap.record_alloc_or_reuse(old, pairs.as_slice()) {
                 Ok(w) => w,
                 Err(_) => {
                     let _ = c.heap.dec_rc(old);
@@ -402,16 +441,18 @@ pub(crate) unsafe extern "C" fn zed_jit_record_get_owned(
         let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
-        if user_atom_id_of(c, word).is_some() {
-            let _ = c.heap.inc_rc(word);
-            return word;
-        }
         match c.heap.record_get(word, field_id) {
             Ok(val) => {
                 let _ = c.heap.inc_rc(val);
                 val
             }
-            Err(_) => Word::atom(at.type_mismatch),
+            Err(_) => {
+                if user_atom_id_of(c, word).is_some() {
+                    let _ = c.heap.inc_rc(word);
+                    return word;
+                }
+                Word::atom(at.type_mismatch)
+            }
         }
     }
 }

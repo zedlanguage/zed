@@ -96,6 +96,8 @@ builtin_call_capability(name: Utf8String) -> Capability | #none = if name == "pr
   || name == "netTcpAccept"
   || name == "netTcpSend"
   || name == "netTcpRecv"
+  || name == "netTcpSendBytes"
+  || name == "netTcpRecvBytes"
   || name == "netLocalAddr"
   || name == "netUdpBind"
   || name == "netUdpSendTo"

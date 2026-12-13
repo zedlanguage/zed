@@ -83,8 +83,8 @@ pub use crate::abi_ports_ext::{
 pub use crate::abi_ports_net::{
     zed_rt_port_net_close, zed_rt_port_net_local_addr, zed_rt_port_net_tcp_accept,
     zed_rt_port_net_tcp_connect, zed_rt_port_net_tcp_listen, zed_rt_port_net_tcp_recv,
-    zed_rt_port_net_tcp_send, zed_rt_port_net_udp_bind, zed_rt_port_net_udp_recv_from,
-    zed_rt_port_net_udp_send_to,
+    zed_rt_port_net_tcp_recv_bytes, zed_rt_port_net_tcp_send, zed_rt_port_net_tcp_send_bytes,
+    zed_rt_port_net_udp_bind, zed_rt_port_net_udp_recv_from, zed_rt_port_net_udp_send_to,
 };
 pub use crate::abi_ports_resilience::{
     zed_rt_port_policy_bound_new, zed_rt_port_policy_bound_pop, zed_rt_port_policy_bound_push,

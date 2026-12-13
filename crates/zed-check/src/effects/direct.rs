@@ -65,6 +65,7 @@ pub(crate) fn is_builtin_write_sink_name(name: &str) -> bool {
                 | "storePut"
                 | "logWrite"
                 | "netTcpSend"
+                | "netTcpSendBytes"
                 | "netUdpSendTo"
                 | "netClose"
         )
@@ -192,11 +193,11 @@ pub(super) fn builtin_call_effect_detail(name: &str) -> DirectEffectDetail {
         | "readStdinBytes" | "storeRead" | "storeGet" | "storeGen" | "heap_alloc_bytes"
         | "heap_live_objects" => DirectEffectDetail::READS_ORDER_DEP,
         "spawn" | "run" | "runProc" | "connect" | "listen" | "netTcpListen" | "netTcpConnect"
-        | "netTcpAccept" | "netTcpRecv" | "netLocalAddr" | "netUdpBind" | "netUdpRecvFrom"
-        | "storeNew" | "storeNewGen" | "storeBegin" | "policyTimeout" | "policyRetry"
-        | "policyHedge" | "policyBreakerNew" | "policyBreakerCall" | "policyRateNew"
-        | "policyRateAllow" | "policyBoundNew" | "policyBoundPush" | "policyBoundPop"
-        | "pmu_open" | "pmu_start" | "pmu_stop_read" | "pmu_close" => {
+        | "netTcpAccept" | "netTcpRecv" | "netTcpRecvBytes" | "netLocalAddr" | "netUdpBind"
+        | "netUdpRecvFrom" | "storeNew" | "storeNewGen" | "storeBegin" | "policyTimeout"
+        | "policyRetry" | "policyHedge" | "policyBreakerNew" | "policyBreakerCall"
+        | "policyRateNew" | "policyRateAllow" | "policyBoundNew" | "policyBoundPush"
+        | "policyBoundPop" | "pmu_open" | "pmu_start" | "pmu_stop_read" | "pmu_close" => {
             DirectEffectDetail::READ_WRITE
         }
         _ => DirectEffectDetail::PURE,

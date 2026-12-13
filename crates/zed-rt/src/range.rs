@@ -60,7 +60,19 @@ pub(crate) fn exact_finite_len(body: RangeBody) -> Option<u128> {
     let start = i128::from(body.start);
     let end = i128::from(body.end);
     let step = i128::from(body.step);
-    let count: u128 = if step > 0 {
+    let count: u128 = if step == 1 {
+        if inclusive {
+            if start > end {
+                0
+            } else {
+                (end - start) as u128 + 1
+            }
+        } else if start >= end {
+            0
+        } else {
+            (end - start) as u128
+        }
+    } else if step > 0 {
         if inclusive {
             if start > end {
                 0

@@ -10,11 +10,12 @@ use zed_kernel::{BuiltinAtoms, PortHost, Value};
 use zed_rt::{MainLimits, MockPortHost, PortCaps};
 use zed_zir::port_ops::{
     OP_NET_CLOSE, OP_NET_LOCAL_ADDR, OP_NET_TCP_ACCEPT, OP_NET_TCP_CONNECT, OP_NET_TCP_LISTEN,
-    OP_NET_TCP_RECV, OP_NET_TCP_SEND, OP_NET_UDP_BIND, OP_NET_UDP_RECV_FROM, OP_NET_UDP_SEND_TO,
-    OP_POLICY_BOUND_NEW, OP_POLICY_BOUND_POP, OP_POLICY_BOUND_PUSH, OP_POLICY_BREAKER_CALL,
-    OP_POLICY_BREAKER_NEW, OP_POLICY_HEDGE, OP_POLICY_RATE_ALLOW, OP_POLICY_RATE_NEW,
-    OP_POLICY_RETRY, OP_POLICY_TIMEOUT, OP_STORE_BEGIN, OP_STORE_COMMIT, OP_STORE_DELETE,
-    OP_STORE_GEN, OP_STORE_GET, OP_STORE_NEW, OP_STORE_PUT, OP_STORE_ROLLBACK,
+    OP_NET_TCP_RECV, OP_NET_TCP_RECV_BYTES, OP_NET_TCP_SEND, OP_NET_TCP_SEND_BYTES,
+    OP_NET_UDP_BIND, OP_NET_UDP_RECV_FROM, OP_NET_UDP_SEND_TO, OP_POLICY_BOUND_NEW,
+    OP_POLICY_BOUND_POP, OP_POLICY_BOUND_PUSH, OP_POLICY_BREAKER_CALL, OP_POLICY_BREAKER_NEW,
+    OP_POLICY_HEDGE, OP_POLICY_RATE_ALLOW, OP_POLICY_RATE_NEW, OP_POLICY_RETRY, OP_POLICY_TIMEOUT,
+    OP_STORE_BEGIN, OP_STORE_COMMIT, OP_STORE_DELETE, OP_STORE_GEN, OP_STORE_GET, OP_STORE_NEW,
+    OP_STORE_PUT, OP_STORE_ROLLBACK,
 };
 
 use super::super::KernelRtPortBridge;
@@ -59,6 +60,25 @@ fn net_tcp_udp_close_happy_error_denied_and_bad_args() {
         sync_ok(&mut br, OP_NET_TCP_RECV, &[srv.clone(), int_v(16)], ba),
         str_v("ping")
     );
+    let raw_gzip = vec![0x1F_u8, 0x8B, 0x08, 0x00, 0xFF];
+    assert_eq!(
+        sync_ok(
+            &mut br,
+            OP_NET_TCP_SEND_BYTES,
+            &[cli.clone(), Value::Bytes(raw_gzip.clone())],
+            ba
+        ),
+        int_v(5)
+    );
+    assert_eq!(
+        sync_ok(
+            &mut br,
+            OP_NET_TCP_RECV_BYTES,
+            &[srv.clone(), int_v(16)],
+            ba
+        ),
+        Value::Bytes(raw_gzip)
+    );
     for h in [cli, srv, lis] {
         assert_eq!(sync_ok(&mut br, OP_NET_CLOSE, &[h], ba), br.atom(at.ok));
     }
@@ -94,12 +114,17 @@ fn net_tcp_udp_close_happy_error_denied_and_bad_args() {
         at,
         &mut interner,
     );
-    let net_cases: [(u32, Vec<Value>); 10] = [
+    let net_cases: [(u32, Vec<Value>); 12] = [
         (OP_NET_TCP_LISTEN, vec![str_v("127.0.0.1:0")]),
         (OP_NET_TCP_CONNECT, vec![str_v("127.0.0.1:1")]),
         (OP_NET_TCP_ACCEPT, vec![int_v(1)]),
         (OP_NET_TCP_SEND, vec![int_v(1), str_v("x")]),
         (OP_NET_TCP_RECV, vec![int_v(1), int_v(8)]),
+        (
+            OP_NET_TCP_SEND_BYTES,
+            vec![int_v(1), Value::Bytes(vec![0x1F, 0x8B])],
+        ),
+        (OP_NET_TCP_RECV_BYTES, vec![int_v(1), int_v(8)]),
         (OP_NET_LOCAL_ADDR, vec![int_v(1)]),
         (OP_NET_UDP_BIND, vec![str_v("127.0.0.1:0")]),
         (

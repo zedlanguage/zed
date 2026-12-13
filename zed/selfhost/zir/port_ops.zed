@@ -58,6 +58,12 @@ op_net_tcp_send() -> int = 33;
 /// Receive bounded UTF-8 bytes from a TCP stream (`34`).
 op_net_tcp_recv() -> int = 34;
 
+/// Send raw binary `Bytes` over a TCP stream handle.
+op_net_tcp_send_bytes() -> int = 80;
+
+/// Receive bounded raw binary `Bytes` from a TCP stream handle.
+op_net_tcp_recv_bytes() -> int = 81;
+
 /// Query the local bound `ip:port` string (`35`).
 op_net_local_addr() -> int = 35;
 

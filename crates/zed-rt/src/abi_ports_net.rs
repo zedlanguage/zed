@@ -140,6 +140,82 @@ pub unsafe extern "C" fn zed_rt_port_net_tcp_recv(
     }
 }
 
+/// Sends raw binary `Bytes` `data` over TCP stream `handle`, returning bytes written.
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`]; `data` must be live.
+#[expect(unsafe_code, reason = "C-ABI binary TCP send port entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_port_net_tcp_send_bytes(
+    ctx: *mut RtContext,
+    handle: Word,
+    data: Word,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if let Err(atom) = admit_port(c, &[], |caps| {
+        !caps.net_connect.is_empty() || !caps.net_listen.is_empty()
+    }) {
+        return atom;
+    }
+    let id = match decode_nonneg_u64(handle) {
+        Ok(v) => v,
+        Err(atom) => return atom,
+    };
+    let bytes = match c.heap.bytes_as_slice_inner(data) {
+        Ok(raw) => {
+            if let Err(ref err) = c.heap.check_budget(raw.len()) {
+                return error_atom(err);
+            }
+            raw.to_vec()
+        }
+        Err(ref err) => return error_atom(err),
+    };
+    match call_host(c, |h| h.net_tcp_send(id, &bytes)) {
+        Ok(n) => i64::try_from(n).map_or(Word::atom(builtin_atom::INT_OVERFLOW), Word::int),
+        Err(atom) => atom,
+    }
+}
+
+/// Receives up to `max_bytes` raw binary `Bytes` from TCP stream `handle`.
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`].
+#[expect(unsafe_code, reason = "C-ABI binary TCP recv port entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_port_net_tcp_recv_bytes(
+    ctx: *mut RtContext,
+    handle: Word,
+    max_bytes: Word,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    if let Err(atom) = admit_port(c, &[], |caps| {
+        !caps.net_connect.is_empty() || !caps.net_listen.is_empty()
+    }) {
+        return atom;
+    }
+    let id = match decode_nonneg_u64(handle) {
+        Ok(v) => v,
+        Err(atom) => return atom,
+    };
+    let limit = match decode_max_bytes(c, max_bytes) {
+        Ok(n) => n,
+        Err(atom) => return atom,
+    };
+    match call_host(c, |h| h.net_tcp_recv(id, limit)) {
+        Ok(bytes) => match c.heap.alloc_bytes(&bytes) {
+            Ok(w) => w,
+            Err(ref err) => error_atom(err),
+        },
+        Err(atom) => atom,
+    }
+}
+
 /// Returns the local bound `ip:port` string of socket `handle`.
 ///
 /// # Safety

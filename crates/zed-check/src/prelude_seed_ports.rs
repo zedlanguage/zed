@@ -30,6 +30,8 @@ pub(crate) const PORT_PRELUDE_FUNCS: &[&str] = &[
     "netTcpAccept",
     "netTcpSend",
     "netTcpRecv",
+    "netTcpSendBytes",
+    "netTcpRecvBytes",
     "netLocalAddr",
     "netUdpBind",
     "netUdpSendTo",
@@ -204,6 +206,14 @@ fn seed_io_net_sig(a: &mut TypeArena, p: &PortAtoms, name: &str) -> Option<(Vec<
         "netTcpRecv" => (
             vec![p.int_ty, p.int_ty],
             a.union([p.str_ty, p.nf, p.perm, p.lim, p.utf8, p.io_e, p.to]),
+        ),
+        "netTcpSendBytes" => (
+            vec![p.int_ty, p.bytes_ty],
+            a.union([p.int_ty, p.nf, p.perm, p.io_e, p.to]),
+        ),
+        "netTcpRecvBytes" => (
+            vec![p.int_ty, p.int_ty],
+            a.union([p.bytes_ty, p.nf, p.perm, p.lim, p.io_e, p.to]),
         ),
         "netLocalAddr" => (
             vec![p.int_ty],

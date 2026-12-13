@@ -38,16 +38,24 @@ pub(crate) unsafe fn propagate_borrowed_atoms(
 ) -> Option<Word> {
     // SAFETY: Caller guarantees every heap word in `candidates` belongs to `ctx.heap`.
     unsafe {
-        let mut found = Vec::new();
+        let mut first: Option<Word> = None;
+        let mut found: Vec<Word> = Vec::new();
         for &w in candidates {
-            if user_atom_id_of(ctx, w).is_some() {
-                found.push(w);
+            if (w.is_atom() || w.is_heap_ptr()) && user_atom_id_of(ctx, w).is_some() {
+                if let Some(prev) = first {
+                    if found.is_empty() {
+                        found.push(prev);
+                    }
+                    found.push(w);
+                } else {
+                    first = Some(w);
+                }
             }
         }
-        if found.is_empty() {
-            None
-        } else {
+        if !found.is_empty() {
             Some(merge_failure_words(ctx, at, &found))
+        } else {
+            first.map(|only| merge_failure_words(ctx, at, &[only]))
         }
     }
 }

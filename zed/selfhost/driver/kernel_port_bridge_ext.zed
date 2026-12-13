@@ -22,6 +22,7 @@ import driver.kernel_port_bridge_state.{
   KernelRtPortBridge,
   SyncStepRes,
   bridge_admit,
+  bridge_arg_bytes,
   bridge_arg_i64,
   bridge_arg_max_bytes,
   bridge_arg_str,
@@ -47,7 +48,7 @@ import driver.kernel_port_bridge_tables.{
 
 import driver.s2_core.text.{str_to_byte_list};
 
-import kernel.value_types.{ValArena, ValId, val_atom, val_is_atom, val_str, val_tuple};
+import kernel.value_types.{ValArena, ValId, val_atom, val_bytes, val_is_atom, val_str, val_tuple};
 
 import rt.word_atoms.{u64_max};
 
@@ -58,7 +59,9 @@ import zir.port_ops.{
   op_net_tcp_connect,
   op_net_tcp_listen,
   op_net_tcp_recv,
+  op_net_tcp_recv_bytes,
   op_net_tcp_send,
+  op_net_tcp_send_bytes,
   op_net_udp_bind,
   op_net_udp_recv_from,
   op_net_udp_send_to,
@@ -169,8 +172,47 @@ local dispatch_tcp_io(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValI
         },
       },
     }
-  } else { #syncUnhandled }
+  } else { dispatch_tcp_bytes_io(br, va, op, args, has_net) }
 }
+
+/// Dispatches binary TCP send/recv (`80..=81`).
+local dispatch_tcp_bytes_io(
+  br: KernelRtPortBridge,
+  va: ValArena,
+  op: int,
+  args: [ValId],
+  has_net: bool,
+) -> SyncStepRes = if op != op_net_tcp_send_bytes() && op != op_net_tcp_recv_bytes() { #syncUnhandled } else {
+  match bridge_admit(br, va, has_net) {
+    #err(t) -> sync_admit_fail(t),
+    #ok((b1, va1)) -> match bridge_arg_u64(b1, va1, args, 0) {
+      #err(p) -> sync_arg_fail(b1, p),
+      #ok(id) -> if op == op_net_tcp_send_bytes() {
+        match bridge_arg_bytes(b1, va1, args, 1) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(data) -> match host_net_tcp_send(b1.host, id, data) {
+            #err(e) -> sync_atom_fail(b1, va1, e),
+            #ok((h1, n)) -> {
+              (va2, rv) = bridge_u64_val(b1, va1, n);
+              #syncHandled(b1 with { host = h1 }, va2, rv)
+            },
+          },
+        }
+      } else {
+        match bridge_arg_max_bytes(b1, va1, args, 1) {
+          #err(p) -> sync_arg_fail(b1, p),
+          #ok(lim) -> match host_net_tcp_recv(b1.host, id, lim) {
+            #err(e) -> sync_atom_fail(b1, va1, e),
+            #ok((h1, bs)) -> {
+              (va2, rv) = val_bytes(va1, bs);
+              #syncHandled(b1 with { host = h1 }, va2, rv)
+            },
+          },
+        }
+      },
+    },
+  }
+};
 
 /// Dispatches UDP bind/send_to (`36..=37`).
 local dispatch_udp_send(br: KernelRtPortBridge, va: ValArena, op: int, args: [ValId]) -> SyncStepRes = if op

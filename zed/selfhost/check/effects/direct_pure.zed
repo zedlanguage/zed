@@ -69,6 +69,7 @@ is_builtin_write_sink_name(name: Utf8String) -> bool = is_builtin_void_sink_name
   || name == "storePut"
   || name == "logWrite"
   || name == "netTcpSend"
+  || name == "netTcpSendBytes"
   || name == "netUdpSendTo"
   || name == "netClose";
 
@@ -114,6 +115,7 @@ local is_builtin_read_write_name(name: Utf8String) -> bool = name == "spawn"
   || name == "netTcpConnect"
   || name == "netTcpAccept"
   || name == "netTcpRecv"
+  || name == "netTcpRecvBytes"
   || name == "netLocalAddr"
   || name == "netUdpBind"
   || name == "netUdpRecvFrom"

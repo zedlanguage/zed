@@ -55,6 +55,10 @@ pub struct PortRtSymbols {
     pub net_tcp_send: ClifFuncId,
     /// `zed_rt_port_net_tcp_recv(ctx, handle, max_bytes) -> Word`
     pub net_tcp_recv: ClifFuncId,
+    /// `zed_rt_port_net_tcp_send_bytes(ctx, handle, data) -> Word`
+    pub net_tcp_send_bytes: ClifFuncId,
+    /// `zed_rt_port_net_tcp_recv_bytes(ctx, handle, max_bytes) -> Word`
+    pub net_tcp_recv_bytes: ClifFuncId,
     /// `zed_rt_port_net_local_addr(ctx, handle) -> Word`
     pub net_local_addr: ClifFuncId,
     /// `zed_rt_port_net_udp_bind(ctx, addr) -> Word`
@@ -155,6 +159,8 @@ const PORT_DECL_SPECS: &[(&str, &[Type])] = &[
     ("zed_rt_port_policy_bound_new", W2),
     ("zed_rt_port_policy_bound_push", W2),
     ("zed_rt_port_policy_bound_pop", W1),
+    ("zed_rt_port_net_tcp_send_bytes", W2),
+    ("zed_rt_port_net_tcp_recv_bytes", W2),
 ];
 
 /// Registers every `zed_rt_port_*` C-ABI symbol in `builder` for Cranelift JIT execution.
@@ -185,6 +191,8 @@ pub(crate) fn register_port_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_port_net_tcp_accept,
         zed_rt_port_net_tcp_send,
         zed_rt_port_net_tcp_recv,
+        zed_rt_port_net_tcp_send_bytes,
+        zed_rt_port_net_tcp_recv_bytes,
         zed_rt_port_net_local_addr,
         zed_rt_port_net_udp_bind,
         zed_rt_port_net_udp_send_to,
@@ -264,5 +272,7 @@ pub(crate) fn declare_port_rt_symbols<M: Module>(
         policy_bound_new: ids[40],
         policy_bound_push: ids[41],
         policy_bound_pop: ids[42],
+        net_tcp_send_bytes: ids[43],
+        net_tcp_recv_bytes: ids[44],
     })
 }

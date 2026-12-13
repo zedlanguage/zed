@@ -157,6 +157,8 @@ fn archive_exports_the_complete_port_abi() -> TestRes {
         "zed_rt_port_net_tcp_accept",
         "zed_rt_port_net_tcp_send",
         "zed_rt_port_net_tcp_recv",
+        "zed_rt_port_net_tcp_send_bytes",
+        "zed_rt_port_net_tcp_recv_bytes",
         "zed_rt_port_net_local_addr",
         "zed_rt_port_net_udp_bind",
         "zed_rt_port_net_udp_send_to",

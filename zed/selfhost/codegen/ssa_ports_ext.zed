@@ -41,7 +41,9 @@ import zir.port_ops.{
   op_net_tcp_connect,
   op_net_tcp_listen,
   op_net_tcp_recv,
+  op_net_tcp_recv_bytes,
   op_net_tcp_send,
+  op_net_tcp_send_bytes,
   op_net_udp_bind,
   op_net_udp_recv_from,
   op_net_udp_send_to,
@@ -84,15 +86,16 @@ resolve_port_sync_spec(op: int) -> #none | #some((Utf8String, int)) {
   } else if op == op_net_tcp_accept() { #some(("zed_rt_port_net_tcp_accept", 1)) } else if op
     == op_net_tcp_send() { #some(("zed_rt_port_net_tcp_send", 2)) } else if op == op_net_tcp_recv() {
     #some(("zed_rt_port_net_tcp_recv", 2))
-  } else if op == op_net_local_addr() { #some(("zed_rt_port_net_local_addr", 1)) } else if op
-    == op_net_udp_bind() { #some(("zed_rt_port_net_udp_bind", 1)) } else if op == op_net_udp_send_to() {
-    #some(("zed_rt_port_net_udp_send_to", 3))
-  } else if op == op_net_udp_recv_from() { #some(("zed_rt_port_net_udp_recv_from", 2)) } else if op
-    == op_net_close() { #some(("zed_rt_port_net_close", 1)) } else if op == op_proc_run() {
-    #some(("zed_rt_port_proc_run", 2))
-  } else if op == op_log_write() { #some(("zed_rt_port_log_write", 1)) } else {
-    resolve_port_sync_store_policy(op)
-  }
+  } else if op == op_net_tcp_send_bytes() { #some(("zed_rt_port_net_tcp_send_bytes", 2)) } else if op
+    == op_net_tcp_recv_bytes() { #some(("zed_rt_port_net_tcp_recv_bytes", 2)) } else if op
+    == op_net_local_addr() { #some(("zed_rt_port_net_local_addr", 1)) } else if op == op_net_udp_bind() {
+    #some(("zed_rt_port_net_udp_bind", 1))
+  } else if op == op_net_udp_send_to() { #some(("zed_rt_port_net_udp_send_to", 3)) } else if op
+    == op_net_udp_recv_from() { #some(("zed_rt_port_net_udp_recv_from", 2)) } else if op == op_net_close() {
+    #some(("zed_rt_port_net_close", 1))
+  } else if op == op_proc_run() { #some(("zed_rt_port_proc_run", 2)) } else if op == op_log_write() {
+    #some(("zed_rt_port_log_write", 1))
+  } else { resolve_port_sync_store_policy(op) }
 }
 
 /// Resolves store and resilience policy `PortOp::Sync` sub-op codes (`60..=79`).

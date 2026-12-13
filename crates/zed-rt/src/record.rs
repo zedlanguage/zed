@@ -29,13 +29,42 @@ impl RecordField {
     }
 }
 
-fn canonicalize_record_fields(fields: &[(u32, Word)]) -> Vec<RecordField> {
+const INLINE_RECORD_CAP: usize = 16;
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-allocated small buffer avoids heap Vec for <= 16 fields"
+)]
+enum SmallRecordBuf {
+    Inline([RecordField; INLINE_RECORD_CAP], usize),
+    Heap(Vec<RecordField>),
+}
+
+impl SmallRecordBuf {
+    fn as_slice(&self) -> &[RecordField] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+fn canonicalize_record_fields(fields: &[(u32, Word)]) -> SmallRecordBuf {
     let strictly_sorted = fields.windows(2).all(|w| w[0].0 < w[1].0);
+    if strictly_sorted && fields.len() <= INLINE_RECORD_CAP {
+        let mut buf = [RecordField::new(0, Word::unit()); INLINE_RECORD_CAP];
+        for (dst, &(k, v)) in buf.iter_mut().zip(fields.iter()) {
+            *dst = RecordField::new(k, v);
+        }
+        return SmallRecordBuf::Inline(buf, fields.len());
+    }
     if strictly_sorted {
-        return fields
-            .iter()
-            .map(|&(k, v)| RecordField::new(k, v))
-            .collect();
+        return SmallRecordBuf::Heap(
+            fields
+                .iter()
+                .map(|&(k, v)| RecordField::new(k, v))
+                .collect(),
+        );
     }
     let mut indexed: Vec<(u32, usize, Word)> = fields
         .iter()
@@ -53,7 +82,7 @@ fn canonicalize_record_fields(fields: &[(u32, Word)]) -> Vec<RecordField> {
             out.push(RecordField::new(k, v));
         }
     }
-    out
+    SmallRecordBuf::Heap(out)
 }
 
 impl RtHeap {
@@ -72,12 +101,95 @@ impl RtHeap {
         }
     }
 
+    /// Allocates an immutable sorted-field [`ObjTag::Record`] from owned `[k0, v0, ...]`
+    /// words without redundant `inc_rc`/`dec_rc` pairs when keys are unique (either
+    /// strictly ascending or up to `INLINE_RECORD_CAP` unsorted fields sorted on stack).
+    ///
+    /// Returns `Ok(Some(word))` on direct move-owned allocation, `Ok(None)` when duplicate
+    /// keys or >16 unsorted fields require the general canonicalizing path, or `Err`.
+    /// # Safety
+    /// Every non-scalar value word in `items` must be a live owned word in `self`.
+    #[expect(unsafe_code, reason = "unsafe heap API taking raw owned Words")]
+    pub unsafe fn alloc_record_sorted_owned(
+        &mut self,
+        items: &[Word],
+    ) -> Result<Option<Word>, RtError> {
+        let (chunks, rem) = items.as_chunks::<2>();
+        if !rem.is_empty() {
+            return Err(RtError::TagMismatch {
+                expected: ObjTag::Record,
+                actual: ObjTag::Record,
+            });
+        }
+        let n = chunks.len();
+        let mut sorted = true;
+        let mut prev: Option<u32> = None;
+        for &[tag_w, val_w] in chunks {
+            let Some(k) = tag_w.as_atom() else {
+                return Err(RtError::TagMismatch {
+                    expected: ObjTag::Record,
+                    actual: ObjTag::Record,
+                });
+            };
+            if let Some(pk) = prev
+                && k <= pk
+            {
+                sorted = false;
+            }
+            if !val_w.is_scalar() {
+                self.header_inner(val_w)?;
+            }
+            prev = Some(k);
+        }
+        if sorted {
+            let ptr = self.alloc_record_header(n)?;
+            let dst = self.record_slice_mut_raw(ptr, n);
+            for (slot, &[tag_w, val_w]) in dst.iter_mut().zip(chunks.iter()) {
+                *slot = RecordField::new(tag_w.as_atom().unwrap_or(0), val_w);
+            }
+            return Ok(Some(Self::word_from_ptr(ptr)));
+        }
+        if n > INLINE_RECORD_CAP {
+            return Ok(None);
+        }
+        let mut buf = [RecordField::new(0, Word::unit()); INLINE_RECORD_CAP];
+        for (i, &[tag_w, val_w]) in chunks.iter().enumerate() {
+            let key = tag_w.as_atom().unwrap_or(0);
+            let mut pos = i;
+            while pos > 0 && buf[pos - 1].key > key {
+                buf[pos] = buf[pos - 1];
+                pos -= 1;
+            }
+            if pos > 0 && buf[pos - 1].key == key {
+                return Ok(None);
+            }
+            buf[pos] = RecordField::new(key, val_w);
+        }
+        let ptr = self.alloc_record_header(n)?;
+        self.record_slice_mut_raw(ptr, n).copy_from_slice(&buf[..n]);
+        Ok(Some(Self::word_from_ptr(ptr)))
+    }
+
+    fn alloc_record_header(&mut self, n: usize) -> Result<std::ptr::NonNull<RcHeader>, RtError> {
+        let len_u32 = len_to_u32(n)?;
+        self.alloc_raw(RcHeader {
+            refcount: std::sync::atomic::AtomicU64::new(1),
+            tag: ObjTag::Record,
+            aux: 0,
+            flags: 0,
+            len: len_u32,
+            cap: len_u32,
+            reserved: 0,
+        })
+    }
+
     /// Allocates an immutable sorted-field [`ObjTag::Record`] retaining all field
     /// values (when duplicate keys appear in `fields`, the last entry wins).
     pub(crate) fn alloc_record_inner(&mut self, fields: &[(u32, Word)]) -> Result<Word, RtError> {
         let canon = canonicalize_record_fields(fields);
-        self.validate_record_fields(&canon)?;
-        let len_u32 = len_to_u32(canon.len())?;
+        let cs = canon.as_slice();
+        self.validate_record_fields(cs)?;
+        let len_u32 = len_to_u32(cs.len())?;
         let ptr = self.alloc_raw(RcHeader {
             refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::Record,
@@ -87,8 +199,8 @@ impl RtHeap {
             cap: len_u32,
             reserved: 0,
         })?;
-        self.retain_record_fields(&canon);
-        Self::write_record_fields_at(ptr, &canon);
+        self.retain_record_fields(cs);
+        Self::write_record_fields_at(ptr, cs);
         Ok(Self::word_from_ptr(ptr))
     }
 
@@ -102,9 +214,10 @@ impl RtHeap {
         fields: &[(u32, Word)],
     ) -> Result<Word, RtError> {
         let canon = canonicalize_record_fields(fields);
-        self.validate_record_fields(&canon)?;
-        let len_u32 = len_to_u32(canon.len())?;
-        self.retain_record_fields(&canon);
+        let cs = canon.as_slice();
+        self.validate_record_fields(cs)?;
+        let len_u32 = len_to_u32(cs.len())?;
+        self.retain_record_fields(cs);
         let res = self.try_reuse_or_alloc(
             old,
             RcHeader {
@@ -116,10 +229,10 @@ impl RtHeap {
                 cap: len_u32,
                 reserved: 0,
             },
-            |ptr| Self::write_record_fields_at(ptr, &canon),
+            |ptr| Self::write_record_fields_at(ptr, cs),
         );
         if res.is_err() {
-            for f in &canon {
+            for f in cs {
                 self.release_live(f.value);
             }
         }
@@ -142,6 +255,17 @@ impl RtHeap {
     /// Looks up `field_id` in a live [`ObjTag::Record`] in `O(log F)` via binary search.
     pub(crate) fn record_get_inner(&self, word: Word, field_id: u32) -> Result<Word, RtError> {
         let fields = self.record_fields_inner(word)?;
+        if fields.len() <= 8 {
+            for f in fields {
+                if f.key == field_id {
+                    return Ok(f.value);
+                }
+            }
+            return Err(RtError::OutOfBounds {
+                index: field_id as usize,
+                len: fields.len(),
+            });
+        }
         let idx = fields
             .binary_search_by_key(&field_id, |f| f.key)
             .map_err(|_| RtError::OutOfBounds {

@@ -119,6 +119,9 @@ pub unsafe fn user_atom_id_of(ctx: &RtContext, word: Word) -> Option<u32> {
     if let Some(id) = word.as_atom() {
         return (id != zed_rt::abi::PAR_BOOL_CANCELLED_ATOM).then_some(id);
     }
+    if !word.is_heap_ptr() {
+        return None;
+    }
     // SAFETY: Caller guarantees `word` is a live heap word in `ctx.heap`.
     if let Ok((id, _)) = unsafe { ctx.heap.atom_payload_parts(word) }
         && id != INTERNAL_RAT_TAG

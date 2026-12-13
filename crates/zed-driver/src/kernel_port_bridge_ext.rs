@@ -8,11 +8,12 @@ use zed_rt::port_policy::QueuePushOutcome;
 use zed_rt::rt_state_ext::RtPolicyTable;
 use zed_zir::port_ops::{
     OP_NET_CLOSE, OP_NET_LOCAL_ADDR, OP_NET_TCP_ACCEPT, OP_NET_TCP_CONNECT, OP_NET_TCP_LISTEN,
-    OP_NET_TCP_RECV, OP_NET_TCP_SEND, OP_NET_UDP_BIND, OP_NET_UDP_RECV_FROM, OP_NET_UDP_SEND_TO,
-    OP_POLICY_BOUND_NEW, OP_POLICY_BOUND_POP, OP_POLICY_BOUND_PUSH, OP_POLICY_BREAKER_CALL,
-    OP_POLICY_BREAKER_NEW, OP_POLICY_HEDGE, OP_POLICY_RATE_ALLOW, OP_POLICY_RATE_NEW,
-    OP_POLICY_RETRY, OP_POLICY_TIMEOUT, OP_STORE_BEGIN, OP_STORE_COMMIT, OP_STORE_DELETE,
-    OP_STORE_GEN, OP_STORE_GET, OP_STORE_NEW, OP_STORE_PUT, OP_STORE_ROLLBACK,
+    OP_NET_TCP_RECV, OP_NET_TCP_RECV_BYTES, OP_NET_TCP_SEND, OP_NET_TCP_SEND_BYTES,
+    OP_NET_UDP_BIND, OP_NET_UDP_RECV_FROM, OP_NET_UDP_SEND_TO, OP_POLICY_BOUND_NEW,
+    OP_POLICY_BOUND_POP, OP_POLICY_BOUND_PUSH, OP_POLICY_BREAKER_CALL, OP_POLICY_BREAKER_NEW,
+    OP_POLICY_HEDGE, OP_POLICY_RATE_ALLOW, OP_POLICY_RATE_NEW, OP_POLICY_RETRY, OP_POLICY_TIMEOUT,
+    OP_STORE_BEGIN, OP_STORE_COMMIT, OP_STORE_DELETE, OP_STORE_GEN, OP_STORE_GET, OP_STORE_NEW,
+    OP_STORE_PUT, OP_STORE_ROLLBACK,
 };
 
 use super::KernelRtPortBridge;
@@ -60,6 +61,24 @@ impl KernelRtPortBridge {
                     .net_tcp_recv(id, lim)
                     .map_err(|e| s.map_port_err(&e))?;
                 Ok(s.bytes_to_str_val(b))
+            }),
+            OP_NET_TCP_SEND_BYTES => self.eval_res(|s| {
+                s.admit(|c| !c.net_connect.is_empty() || !c.net_listen.is_empty())?;
+                let (id, data) = (s.arg_u64(args, 0)?, s.arg_bytes(args, 1)?);
+                let n = s
+                    .host
+                    .net_tcp_send(id, data)
+                    .map_err(|e| s.map_port_err(&e))?;
+                Ok(s.u64_val(n as u64))
+            }),
+            OP_NET_TCP_RECV_BYTES => self.eval_res(|s| {
+                s.admit(|c| !c.net_connect.is_empty() || !c.net_listen.is_empty())?;
+                let (id, lim) = (s.arg_u64(args, 0)?, s.arg_max_bytes(args, 1)?);
+                let b = s
+                    .host
+                    .net_tcp_recv(id, lim)
+                    .map_err(|e| s.map_port_err(&e))?;
+                Ok(Value::Bytes(b))
             }),
             OP_NET_LOCAL_ADDR => self.eval_res(|s| {
                 s.admit(|c| !c.net_connect.is_empty() || !c.net_listen.is_empty())?;

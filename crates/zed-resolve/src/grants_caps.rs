@@ -160,8 +160,10 @@ pub fn builtin_call_capability(name: &str) -> Option<Capability> {
         }
         "randomBytes" => Some(Capability::Port("Random".to_owned())),
         "connect" | "listen" | "netTcpListen" | "netTcpConnect" | "netTcpAccept" | "netTcpSend"
-        | "netTcpRecv" | "netLocalAddr" | "netUdpBind" | "netUdpSendTo" | "netUdpRecvFrom"
-        | "netClose" => Some(Capability::Port("Socket".to_owned())),
+        | "netTcpRecv" | "netTcpSendBytes" | "netTcpRecvBytes" | "netLocalAddr" | "netUdpBind"
+        | "netUdpSendTo" | "netUdpRecvFrom" | "netClose" => {
+            Some(Capability::Port("Socket".to_owned()))
+        }
         "spawn" | "run" | "osSpawn" | "runProc" => Some(Capability::Port("Process".to_owned())),
         "logWrite" => Some(Capability::Named("log".to_owned())),
         "getEnv" | "envVar" => Some(Capability::Named("env".to_owned())),
