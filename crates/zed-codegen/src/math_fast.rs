@@ -299,3 +299,143 @@ fn emit_guarded_word_fast_math<M: Module>(
     let params = fl.builder.block_params(merge_blk).to_vec();
     SsaVal::from_slice(out_repr, &params, &mut 0)
 }
+
+#[cfg(test)]
+mod tests {
+    use zed_intern::Interner;
+    use zed_num::{CanonF32, CanonF64};
+    use zed_span::Span;
+    use zed_zir::{
+        ApplyTarget, ConstVal, EdgeFact, FuncId, ModuleBuilder, NodeId, ParamSpec, RegionId,
+        ZirType, plan_module_rc,
+    };
+
+    use super::*;
+    use crate::{AtomTable, EmitKind, InspectConfig, OptLevel, inspect_module_codegen};
+
+    fn build_syn_exp_module()
+    -> Result<(ZirModule, FuncId, FuncId, RegionId), Box<dyn std::error::Error>> {
+        let mut intern = Interner::new();
+        let sp = Span::synthetic();
+        let (f64_f, f32_f, u_f) = (
+            EdgeFact::typed(ZirType::F64),
+            EdgeFact::typed(ZirType::F32),
+            EdgeFact::typed(ZirType::Unit),
+        );
+        let mut b = ModuleBuilder::new();
+        let (h_fid, h_reg, h_p) = b.begin_function(
+            intern.intern("exp_helper"),
+            &[ParamSpec::new(f64_f.clone())],
+            true,
+            sp,
+        )?;
+        let _ = b.emit_const(
+            h_reg,
+            ConstVal::F64(CanonF64::new(11.090_354_888_959_125)),
+            f64_f.clone(),
+            sp,
+        )?;
+        let _ = b.emit_const(
+            h_reg,
+            ConstVal::F64(CanonF64::new(0.346_573_590_279_972_64)),
+            f64_f.clone(),
+            sp,
+        )?;
+        b.set_region_results(h_reg, &[h_p[0]])?;
+
+        let (e_fid, e_reg, _e_p) = b.begin_function(
+            intern.intern("syn_exp"),
+            &[ParamSpec::new(f32_f.clone())],
+            true,
+            sp,
+        )?;
+        let (_, c0) = b.emit_const(
+            e_reg,
+            ConstVal::F64(CanonF64::new(709.782_712_893_384)),
+            f64_f.clone(),
+            sp,
+        )?;
+        let _ = b.emit_const(
+            e_reg,
+            ConstVal::F64(CanonF64::new(-745.133_219_101_941_2)),
+            f64_f.clone(),
+            sp,
+        )?;
+        let (_, call_h) = b.emit_apply(
+            e_reg,
+            ApplyTarget::Direct(h_fid),
+            &[c0],
+            std::slice::from_ref(&f64_f),
+            sp,
+        )?;
+        b.set_region_results(e_reg, &[call_h[0]])?;
+
+        let (_, c_reg, c_p) = b.begin_function(
+            intern.intern("caller"),
+            &[ParamSpec::new(f32_f.clone()), ParamSpec::new(u_f)],
+            true,
+            sp,
+        )?;
+        let (_, f32_c) = b.emit_const(c_reg, ConstVal::F32(CanonF32::new(1.5)), f32_f, sp)?;
+        let (_, r_f32) = b.emit_apply(
+            c_reg,
+            ApplyTarget::Direct(e_fid),
+            &[f32_c],
+            std::slice::from_ref(&f64_f),
+            sp,
+        )?;
+        let _ = b.emit_apply(
+            c_reg,
+            ApplyTarget::Direct(e_fid),
+            &[c_p[1]],
+            std::slice::from_ref(&f64_f),
+            sp,
+        )?;
+        let _ = b.emit_apply(
+            c_reg,
+            ApplyTarget::Direct(e_fid),
+            &[c_p[0], c_p[1]],
+            std::slice::from_ref(&f64_f),
+            sp,
+        )?;
+        b.set_region_results(c_reg, &[r_f32[0]])?;
+        Ok((b.finish(), h_fid, e_fid, h_reg))
+    }
+
+    #[test]
+    fn math_fast_covers_f32_promote_nonfloat_fallback_and_malformed_ir()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut zir, h_fid, e_fid, h_reg) = build_syn_exp_module()?;
+        assert_eq!(
+            classify_prelude_math_func(&zir, e_fid),
+            Some(FastMathOp::Exp)
+        );
+        assert_eq!(classify_prelude_math_func(&zir, FuncId(999)), None);
+        assert!(scan_func_shape(&zir, FuncId(999)).is_none());
+
+        let rc = plan_module_rc(&zir)?;
+        let clifs = inspect_module_codegen(
+            &zir,
+            &rc,
+            AtomTable::default(),
+            None,
+            InspectConfig {
+                opt_level: OptLevel::Speed,
+                emit: EmitKind::Clif,
+                enable_proof_opts: true,
+            },
+        )?;
+        assert!(clifs.iter().any(|c| c.clif.contains("fpromote")));
+
+        if let Some(reg) = zir.regions.get_mut(h_reg) {
+            reg.nodes.push(NodeId(999_999));
+        }
+        assert!(scan_func_shape(&zir, h_fid).is_some());
+        if let Some(fd) = zir.funcs.get_mut(h_fid) {
+            fd.body = RegionId(999_999);
+        }
+        assert!(scan_func_shape(&zir, h_fid).is_some());
+        assert_eq!(classify_prelude_math_func(&zir, h_fid), None);
+        Ok(())
+    }
+}
