@@ -130,6 +130,9 @@ pub use crate::dag_exec_abi_dag::{DagChunkFn, RtDagScheduleDesc, zed_rt_dag_sche
 pub use crate::ffi_runtime_dl::{
     ExportInvokeArg, zed_rt_export_invoke, zed_rt_ffi_call_direct, zed_rt_ffi_call_isolated,
 };
+pub use crate::math_fast::{
+    zed_rt_math_cos_f64, zed_rt_math_exp_f64, zed_rt_math_ln_f64, zed_rt_math_sin_f64,
+};
 pub use crate::pmu_abi::{
     zed_rt_heap_alloc_bytes, zed_rt_heap_live_objects, zed_rt_pmu_close, zed_rt_pmu_open,
     zed_rt_pmu_start, zed_rt_pmu_stop_read,

@@ -7,7 +7,7 @@
 mod dispatch;
 
 pub(crate) use self::dispatch::{
-    TierVariantIndex, compute_live_top_funcs, try_define_tier_dispatcher,
+    TierVariantIndex, compute_live_top_funcs, emit_target_has_intrinsic, try_define_tier_dispatcher,
 };
 
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -15,13 +15,10 @@ use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_ds::Id;
 use zed_rt::tag;
-use zed_zir::{
-    ApplyTarget, FuncId, IntrinsicId, NodeId, NodeKind, TargetArch, ValueId, ZirModule,
-    required_feature_mask,
-};
+use zed_zir::{ApplyTarget, FuncId, IntrinsicId, NodeId, NodeKind, ValueId, ZirModule};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, canonicalize_f64_ssa, convert_repr};
+use crate::abi_map::{SsaVal, ValRepr, canonicalize_f32_ssa, canonicalize_f64_ssa, convert_repr};
 use crate::intrinsics::{TargetIntrinsicLowering, effective_intrinsic_lowering};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::FuncLowerCtx;
@@ -112,6 +109,7 @@ impl ScalarOp {
 #[derive(Clone, Copy)]
 enum ScalarArg {
     Unboxed(Value),
+    UnboxedF32(Value),
     BoxedWord(Value, Value),
 }
 
@@ -179,6 +177,13 @@ pub(crate) fn scalar_intrinsic_unboxed_sig(id: IntrinsicId) -> Option<(usize, Va
     ScalarOp::from_id(id).map(|op| (op.arity(), op.unboxed_repr()))
 }
 
+fn ins_match_unboxed(ins: &[ValueId], opt: &ModuleOptPlan, arity: usize, want: ValRepr) -> bool {
+    ins.len() == arity
+        && (ins.iter().all(|&v| opt.repr(v) == want)
+            || (want == ValRepr::UnboxedF64
+                && ins.iter().all(|&v| opt.repr(v) == ValRepr::UnboxedF32)))
+}
+
 /// Returns `true` iff direct call node `nid` to `callee_fid` lowers strictly
 /// inline into a single native hardware instruction with zero fallback call,
 /// preserving `@cryptosafe`, tier-0, and boxed-`Word` fallback soundness.
@@ -205,8 +210,7 @@ pub(crate) fn is_pure_native_scalar_intrinsic_apply(
     if !caller_can_lower_natively_idx(zir, base_isa, tier_idx, in_cs, id) {
         return false;
     }
-    let ins = zir.node_inputs(nid).unwrap_or(&[]);
-    ins.len() == arity && ins.iter().all(|&v| opt.repr(v) == want_repr)
+    ins_match_unboxed(zir.node_inputs(nid).unwrap_or(&[]), opt, arity, want_repr)
 }
 
 #[expect(
@@ -227,10 +231,7 @@ pub(super) fn mark_func_intrinsic_fallbacks(
     let mut stack = vec![(root, false)];
     let mut tmp = Vec::new();
     while let Some((rid, in_lambda)) = stack.pop() {
-        let Some(reg) = zir.regions.get(rid) else {
-            continue;
-        };
-        for &nid in &reg.nodes {
+        for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
             let Some(node) = zir.nodes.get(nid) else {
                 continue;
             };
@@ -244,11 +245,8 @@ pub(super) fn mark_func_intrinsic_fallbacks(
             {
                 let ins = zir.node_inputs(nid).unwrap_or(&[]);
                 let native_ok = !in_lambda
-                    && scalar_intrinsic_unboxed_sig(id).is_some_and(|(arity, want)| {
-                        ins.len() == arity
-                            && !ins.is_empty()
-                            && ins.iter().all(|&v| opt.repr(v) == want)
-                    })
+                    && scalar_intrinsic_unboxed_sig(id)
+                        .is_some_and(|(a, w)| !ins.is_empty() && ins_match_unboxed(ins, opt, a, w))
                     && caller_can_lower_natively_idx(
                         zir,
                         base_isa,
@@ -272,31 +270,6 @@ pub(super) fn mark_func_intrinsic_fallbacks(
     }
 }
 
-/// Lowers `PrimOp::TargetHasIntrinsic(id)` dynamically via `zed_rt_cpu_features_mask()`
-/// when a query survives un-staged (e.g. Pre-PE JIT or runtime fallback).
-pub(crate) fn emit_target_has_intrinsic<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    id: IntrinsicId,
-    out_repr: ValRepr,
-) -> SsaVal {
-    let req = required_feature_mask(TargetArch::host(), id);
-    let raw = if req == 0 || req == u64::MAX {
-        SsaVal::Bool(fl.builder.ins().iconst(types::I8, i64::from(req == 0)))
-    } else {
-        let callee = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.cpu_features_mask, fl.builder.func);
-        let call = fl.builder.ins().call(callee, &[]);
-        let host_mask = fl.builder.inst_results(call)[0];
-        let req_val = fl.builder.ins().iconst(types::I64, req as i64);
-        let masked = fl.builder.ins().band(host_mask, req_val);
-        let ok = fl.builder.ins().icmp(IntCC::Equal, masked, req_val);
-        SsaVal::Bool(ok)
-    };
-    convert_repr(&mut fl.builder, raw, out_repr)
-}
-
 fn parse_scalar_args(op: ScalarOp, vals: &[SsaVal]) -> Option<([ScalarArg; 3], bool)> {
     if vals.len() != op.arity() {
         return None;
@@ -307,6 +280,7 @@ fn parse_scalar_args(op: ScalarOp, vals: &[SsaVal]) -> Option<([ScalarArg; 3], b
     for (slot, &v) in args.iter_mut().zip(vals.iter()) {
         *slot = match (is_math, v) {
             (false, SsaVal::I64(x)) | (true, SsaVal::F64(x)) => ScalarArg::Unboxed(x),
+            (true, SsaVal::F32(x)) => ScalarArg::UnboxedF32(x),
             (_, SsaVal::Word(wt, wp)) => {
                 has_word = true;
                 ScalarArg::BoxedWord(wt, wp)
@@ -331,7 +305,7 @@ pub(crate) fn try_emit_intrinsic_apply<M: Module>(
     outputs: &[ValueId],
 ) -> Result<Option<Vec<SsaVal>>, CodegenError> {
     let Some(id) = fl.mctx.ext.tier_index.intrinsic_of(callee_fid) else {
-        return Ok(None);
+        return crate::math_fast::try_emit_fast_math_apply(fl, nid, callee_fid, inputs, outputs);
     };
     let Some(op) = ScalarOp::from_id(id) else {
         return Ok(None);
@@ -403,11 +377,10 @@ fn emit_guarded_word_intrinsic<M: Module>(
     fl.builder.switch_to_block(fast_blk);
     fl.builder.seal_block(fast_blk);
     let fast_res = emit_scalar_native(fl, op, args, out_repr);
-    let mut fast_raw = Vec::new();
-    fast_res.push_values(&mut fast_raw);
-    let fast_args: Vec<BlockArg> = fast_raw.into_iter().map(BlockArg::Value).collect();
+    let mut raw = Vec::new();
+    fast_res.push_values(&mut raw);
+    let fast_args: Vec<BlockArg> = raw.drain(..).map(BlockArg::Value).collect();
     fl.builder.ins().jump(merge_blk, &fast_args);
-
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let slow_vals = crate::ssa_ctrl::emit_direct_apply_call(fl, nid, callee_fid, inputs, outputs)?;
@@ -416,9 +389,8 @@ fn emit_guarded_word_intrinsic<M: Module>(
         slow_vals.first().copied().unwrap_or(SsaVal::Unit),
         out_repr,
     );
-    let mut slow_raw = Vec::new();
-    slow_res.push_values(&mut slow_raw);
-    let slow_args: Vec<BlockArg> = slow_raw.into_iter().map(BlockArg::Value).collect();
+    slow_res.push_values(&mut raw);
+    let slow_args: Vec<BlockArg> = raw.into_iter().map(BlockArg::Value).collect();
     fl.builder.ins().jump(merge_blk, &slow_args);
 
     fl.builder.switch_to_block(merge_blk);
@@ -429,13 +401,15 @@ fn emit_guarded_word_intrinsic<M: Module>(
 
 const fn bit_val(arg: ScalarArg) -> Value {
     match arg {
-        ScalarArg::Unboxed(v) | ScalarArg::BoxedWord(_, v) => v,
+        ScalarArg::Unboxed(v) | ScalarArg::UnboxedF32(v) | ScalarArg::BoxedWord(_, v) => v,
     }
 }
 
-fn math_val<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, arg: ScalarArg) -> Value {
+fn math_val<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, arg: ScalarArg, f32_mode: bool) -> Value {
     match arg {
         ScalarArg::Unboxed(v) => v,
+        ScalarArg::UnboxedF32(v) if f32_mode => v,
+        ScalarArg::UnboxedF32(v) => fl.builder.ins().fpromote(types::F64, v),
         ScalarArg::BoxedWord(_, wp) => {
             fl.builder
                 .ins()
@@ -465,7 +439,8 @@ fn emit_scalar_native<M: Module>(
             convert_repr(&mut fl.builder, SsaVal::I64(raw), out_repr)
         }
         ScalarOp::Math(mop) => {
-            let x = math_val(fl, args[0]);
+            let f32_mode = args.iter().all(|a| matches!(a, ScalarArg::UnboxedF32(_)));
+            let x = math_val(fl, args[0], f32_mode);
             let raw = match mop {
                 MathOp::Sqrt => fl.builder.ins().sqrt(x),
                 MathOp::Abs => fl.builder.ins().fabs(x),
@@ -474,25 +449,34 @@ fn emit_scalar_native<M: Module>(
                 MathOp::Trunc => fl.builder.ins().trunc(x),
                 MathOp::RoundEven => fl.builder.ins().nearest(x),
                 MathOp::Copysign => {
-                    // Canonicalize sign-source operand so NaN always has positive sign bit 0.
-                    let y_raw = math_val(fl, args[1]);
-                    let y = canonicalize_f64_ssa(&mut fl.builder, y_raw);
+                    let y_raw = math_val(fl, args[1], f32_mode);
+                    let y = if f32_mode {
+                        canonicalize_f32_ssa(&mut fl.builder, y_raw)
+                    } else {
+                        canonicalize_f64_ssa(&mut fl.builder, y_raw)
+                    };
                     fl.builder.ins().fcopysign(x, y)
                 }
                 MathOp::MinIeee => {
-                    let y = math_val(fl, args[1]);
+                    let y = math_val(fl, args[1], f32_mode);
                     fl.builder.ins().fmin(x, y)
                 }
                 MathOp::MaxIeee => {
-                    let y = math_val(fl, args[1]);
+                    let y = math_val(fl, args[1], f32_mode);
                     fl.builder.ins().fmax(x, y)
                 }
                 MathOp::Fma => {
-                    let (y, z) = (math_val(fl, args[1]), math_val(fl, args[2]));
+                    let y = math_val(fl, args[1], f32_mode);
+                    let z = math_val(fl, args[2], f32_mode);
                     fl.builder.ins().fma(x, y, z)
                 }
             };
-            convert_repr(&mut fl.builder, SsaVal::F64(raw), out_repr)
+            let sval = if f32_mode {
+                SsaVal::F32(raw)
+            } else {
+                SsaVal::F64(raw)
+            };
+            convert_repr(&mut fl.builder, sval, out_repr)
         }
     }
 }

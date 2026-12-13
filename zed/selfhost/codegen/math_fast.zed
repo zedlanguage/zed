@@ -1,0 +1,178 @@
+//! Direct unboxed Cranelift SSA lowering classifier for scalar `f64` transcendentals (`exp`, `sin`, `cos`,
+//! `ln`) via bit-identical C-ABI fast calls (`zed_rt_math_{exp,sin,cos,ln}_f64`).
+//!
+//! Mirrors: crates/zed-codegen/src/math_fast.rs
+
+import num.float.{canon_f64_new};
+
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{NodeKind};
+
+import codegen.intrinsics_emit.{zir_intrinsic_of};
+
+/// Scalar `f64 -> f64` transcendental fast-call kind mirroring `math_fast::FastMathOp`.
+type FastMathOp = #fastExp | #fastSin | #fastCos | #fastLn;
+
+/// Returns the C-ABI runtime symbol name for [op].
+fast_math_rt_symbol_name(op: FastMathOp) -> Utf8String = match op {
+  #fastExp -> "zed_rt_math_exp_f64",
+  #fastSin -> "zed_rt_math_sin_f64",
+  #fastCos -> "zed_rt_math_cos_f64",
+  #fastLn -> "zed_rt_math_ln_f64",
+};
+
+/// Collected `f64` constant bit patterns and direct callees of one ZIR function.
+local struct FuncScan { consts: [int], callees: [FuncId] }
+
+/// Pushes child `RegionId`s of [kind] onto [out0].
+local mf_push_children(zir: ZirModule, kind: NodeKind, out0: [RegionId]) -> [RegionId] = match kind {
+  #lambda(body, _, _) -> out0.push(body),
+  #theta(body) -> out0.push(body),
+  #gamma(brs) -> match zir_region_pool_slice(zir, brs) {
+    #none -> out0,
+    #some(xs) -> loop i {
+      initial .acc = out0;
+      while i < xs.len;
+      acc' = match xs[i] { #outOfBounds -> acc, r -> acc.push(r) };
+    }.acc,
+  },
+  #elseHandle(body, arms, dflt) -> {
+    o1 = out0.push(body);
+    o2 = match zir_else_arms(zir, arms) {
+      #none -> o1,
+      #some(xs) -> loop i {
+        initial .acc = o1;
+        while i < xs.len;
+        acc' = match xs[i] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+      }.acc,
+    };
+    match dflt { #none -> o2, #some(dr) -> o2.push(dr) }
+  },
+  _ -> out0,
+};
+
+/// Scans [fid] iteratively for all `ConstVal::F64` bit patterns and direct callees.
+local scan_func_shape(zir: ZirModule, fid: FuncId) -> FuncScan | #none = match zir.funcs[fid] {
+  #outOfBounds -> #none,
+  fdef -> {
+    er: [RegionId] = [];
+    st = loop {
+      initial stack: [RegionId] = [fdef.body];
+      initial .cs: [int] = [];
+      initial .cal: [FuncId] = [];
+      while stack.len > 0;
+      (rest, rid) = stack.pop() else #empty -> (er, -1);
+      (s1, c1, k1) = match zir.regions[rid] {
+        #outOfBounds -> (rest, cs, cal),
+        reg -> {
+          sub = loop i {
+            initial .sk = rest;
+            initial .ccs = cs;
+            initial .kk = cal;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i] else #outOfBounds -> -1;
+            (sn, cn, kn) = match zir.nodes[nid] {
+              #outOfBounds -> (sk, ccs, kk),
+              nd -> {
+                c_next = match nd.kind {
+                  #constVal(cid) -> match zir_const_val(zir, cid) {
+                    #some(#f64(cf)) -> ccs.push(cf.bits),
+                    _ -> ccs,
+                  },
+                  _ -> ccs,
+                };
+                k_next = match nd.kind { #apply(#direct(callee)) -> kk.push(callee), _ -> kk };
+                (mf_push_children(zir, nd.kind, sk), c_next, k_next)
+              },
+            };
+            sk' = sn;
+            ccs' = cn;
+            kk' = kn;
+          };
+          (sub.sk, sub.ccs, sub.kk)
+        },
+      };
+      stack' = s1;
+      cs' = c1;
+      cal' = k1;
+    };
+    FuncScan(consts: st.cs, callees: st.cal)
+  },
+};
+
+/// Returns `true` iff [xs] contains integer [needle].
+local has_int(xs: [int], needle: int) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < xs.len;
+  hit' = (xs[i] else #outOfBounds -> -1) == needle;
+}.hit;
+
+/// Returns `true` iff any callee `c != self_fid` in [callees] contains every bit pattern in [bits].
+local any_callee_has_all(zir: ZirModule, callees: [FuncId], self_fid: FuncId, bits: [int]) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < callees.len;
+  c = callees[i] else #outOfBounds -> -1;
+  hit' = if c == self_fid { false } else {
+    match scan_func_shape(zir, c) {
+      #none -> false,
+      s -> loop j {
+        initial .ok = true;
+        while ok && j < bits.len;
+        ok' = has_int(s.consts, bits[j] else #outOfBounds -> 0);
+      }.ok,
+    }
+  };
+}.hit;
+
+/// Structurally recognizes prelude `exp`, `sin`, `cos`, and `log` (`ln`) in [zir].
+///
+/// Mirrors `crates/zed-codegen/src/math_fast.rs::classify_prelude_math_func`.
+classify_prelude_math_func(zir: ZirModule, fid: FuncId) -> FastMathOp | #none = match zir.funcs[fid] {
+  #outOfBounds -> #none,
+  fdef -> match zir.regions[fdef.body] {
+    #outOfBounds -> #none,
+    reg -> if reg.params.len != 1 || reg.results.len != 1 { #none } else {
+      p0_ok = match zir_edge_fact(zir, reg.params[0] else #outOfBounds -> -1) {
+        #some(f) -> match f.ty { #f64 -> true, #f32 -> true, _ -> false },
+        #none -> false,
+      };
+      r0_ok = match zir_edge_fact(zir, reg.results[0] else #outOfBounds -> -1) {
+        #some(f) -> match f.ty { #f64 -> true, #f32 -> true, _ -> false },
+        #none -> false,
+      };
+      if !p0_ok || !r0_ok { #none } else {
+        match scan_func_shape(zir, fid) {
+          #none -> #none,
+          scan -> {
+            b = (x: f64) -> canon_f64_new(x).bits;
+            if has_int(scan.consts, b(709.782712893384))
+              && has_int(scan.consts, b(-745.1332191019412))
+              && any_callee_has_all(zir, scan.callees, fid, [b(11.090354888959125), b(0.34657359027997264)]) {
+              #fastExp
+            } else if has_int(scan.consts, b(1.5707963267948966))
+              && has_int(scan.consts, b(3.141592653589793))
+              && has_int(scan.consts, b(0.7853981633974483))
+              && has_int(scan.callees, fid)
+              && any_callee_has_all(zir, scan.callees, fid, [b(6.283185307179586)]) {
+              calls_fabs = loop k {
+                initial .hit = false;
+                while !hit && k < scan.callees.len;
+                c = scan.callees[k] else #outOfBounds -> -1;
+                hit' = match zir_intrinsic_of(zir, c) { #mathAbs -> true, _ -> false };
+              }.hit;
+              if calls_fabs then #fastCos else #fastSin
+            } else if any_callee_has_all(
+              zir,
+              scan.callees,
+              fid,
+              [b(16777216.0), b(1.4142135623730951), b(0.7071067811865476), b(0.6931471805599453)],
+            ) { #fastLn } else { #none }
+          },
+        }
+      }
+    },
+  },
+};

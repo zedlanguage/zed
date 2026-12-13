@@ -28,6 +28,12 @@ import codegen.loop_gen_ref.{
   eval_stencil_2d_ref,
 };
 
+import codegen.low_float_emit.{gpu_cap_bit, gpu_cap_contains};
+
+import codegen.low_float_emit.encoders.{emit_cuda_low_float_encoders};
+
+import codegen.math_fast.{classify_prelude_math_func, fast_math_rt_symbol_name};
+
 import codegen.match_gen.{analyze_module_switch_plans, dump_switch_plan_clif, should_use_br_table};
 
 import codegen.match_plan.{collect_switch_chain};

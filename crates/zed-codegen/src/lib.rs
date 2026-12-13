@@ -40,6 +40,7 @@ mod loop_gen_ref;
 pub mod low_float_emit;
 pub mod match_gen;
 mod match_plan;
+mod math_fast;
 pub mod mlir;
 pub mod obj_emit;
 mod obj_emit_main;

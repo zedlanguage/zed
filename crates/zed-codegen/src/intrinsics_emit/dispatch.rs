@@ -10,15 +10,20 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_ds::Id;
 use zed_hash::FastHashMap;
-use zed_zir::{ApplyTarget, CpuTierSpec, FuncId, NodeKind, OwnershipMode, ValueId, ZirModule};
+use zed_zir::{
+    ApplyTarget, CpuTierSpec, FuncId, NodeKind, OwnershipMode, TargetArch, ValueId, ZirModule,
+    required_feature_mask,
+};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::intrinsics::tier_isa_override_for_idx;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_entry::{FuncMeta, func_specialized_sig};
+use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower::LowerModuleCtx;
 use crate::ssa_lower_fuel::{define_fuel_trampoline_sig, fueled_worker_sig};
+use zed_zir::IntrinsicId;
 
 /// Pre-indexed `O(F + K + T)` multi-tier dispatch, intrinsic-tag, `@cryptosafe`,
 /// and per-tier ISA lookup tables eliminating repeated linear scans during lowering.
@@ -456,4 +461,29 @@ fn emit_tier_variant_call<M: Module>(
     }
     builder.ins().return_(&ret_raw);
     Ok(())
+}
+
+/// Lowers `PrimOp::TargetHasIntrinsic(id)` dynamically via `zed_rt_cpu_features_mask()`
+/// when a query survives un-staged (e.g. Pre-PE JIT or runtime fallback).
+pub(crate) fn emit_target_has_intrinsic<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    id: IntrinsicId,
+    out_repr: ValRepr,
+) -> SsaVal {
+    let req = required_feature_mask(TargetArch::host(), id);
+    let raw = if req == 0 || req == u64::MAX {
+        SsaVal::Bool(fl.builder.ins().iconst(types::I8, i64::from(req == 0)))
+    } else {
+        let callee = fl
+            .mctx
+            .clif
+            .declare_func_in_func(fl.mctx.rt.cpu_features_mask, fl.builder.func);
+        let call = fl.builder.ins().call(callee, &[]);
+        let host_mask = fl.builder.inst_results(call)[0];
+        let req_val = fl.builder.ins().iconst(types::I64, req as i64);
+        let masked = fl.builder.ins().band(host_mask, req_val);
+        let ok = fl.builder.ins().icmp(IntCC::Equal, masked, req_val);
+        SsaVal::Bool(ok)
+    };
+    convert_repr(&mut fl.builder, raw, out_repr)
 }

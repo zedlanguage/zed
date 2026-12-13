@@ -244,12 +244,18 @@ is_pure_native_scalar_intrinsic_apply(
           in_cs = match caller_fid { #some(f) -> tier_index_is_cryptosafe(tier_index, f), #none -> false };
           if !caller_can_lower_natively_idx(zir, base_flags, tidx, in_cs, host_mask, id) { false } else {
             want = scalar_op_unboxed_repr(op);
-            arg_reprs.len == scalar_op_arity(op)
+            all_want = loop i {
+              initial .ok = true;
+              while i < arg_reprs.len && ok;
+              ok' = (arg_reprs[i] else #outOfBounds -> #boxedWord) == want;
+            }.ok;
+            all_f32 = want == #unboxedF64
               && loop i {
                 initial .ok = true;
                 while i < arg_reprs.len && ok;
-                ok' = (arg_reprs[i] else #outOfBounds -> #boxedWord) == want;
-              }.ok
+                ok' = (arg_reprs[i] else #outOfBounds -> #boxedWord) == #unboxedF32;
+              }.ok;
+            arg_reprs.len == scalar_op_arity(op) && (all_want || all_f32)
           }
         },
       },

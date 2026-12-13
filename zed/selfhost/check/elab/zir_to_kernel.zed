@@ -333,10 +333,67 @@ local build_func_call_graph(module: ZirModule) -> DiGraph {
 /// Translates a validated `ZirModule` into a `KernelOracle` in strictly iterative `O(V + E)` time (zero
 /// native recursion).
 ///
-/// Mirrors `crates/zed-check/src/elab/zir_to_kernel.rs::zir_module_to_kernel_oracle`.
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel.rs::zir_module_to_kernel_oracle`. Computes transitive
+/// direct-call reachability from `module.entry` and `module.ad_sites`. Falls back to all functions when both
+/// are empty.
+///
+/// Mirrors `crates/zed-check/src/elab/zir_to_kernel.rs::reachable_funcs`.
+local reachable_funcs(module: ZirModule, graph: DiGraph) -> [bool] {
+  fc = module.funcs.len;
+  roots0: [int] = match module.entry { #none -> [], #some(e) -> [e] };
+  roots = loop i {
+    initial .sk = roots0;
+    while i < module.ad_sites.len;
+    sk' = match module.ad_sites[i] { #outOfBounds -> sk, s -> sk.push(s.func).push(s.primal_func) };
+  }.sk;
+  if roots.len == 0 {
+    loop i {
+      initial .acc: [bool] = [];
+      while i < fc;
+      acc' = acc.push(true);
+    }.acc
+  } else {
+    init_seen = loop i {
+      initial .acc: [bool] = [];
+      while i < fc;
+      acc' = acc.push(false);
+    }.acc;
+    ei: [int] = [];
+    loop {
+      initial stack = roots;
+      initial .seen = init_seen;
+      while stack.len > 0;
+      (rest, uid) = stack.pop() else #empty -> (ei, -1);
+      already = if uid >= 0 && uid < fc then (seen[uid] else #outOfBounds -> true) else true;
+      if already {
+        stack' = rest;
+      } else {
+        succs = digraph_successors(graph, NodeId(raw: uid));
+        s_next = loop k {
+          initial .sk = rest;
+          while k < succs.len;
+          vid = (succs[k] else #outOfBounds -> NodeId(raw: -1)).raw;
+          sk' = if vid >= 0 && vid < fc && !(seen[vid] else #outOfBounds -> true) then sk.push(vid) else sk;
+        }.sk;
+        stack' = s_next;
+        seen' = seen.set(uid, true) else #outOfBounds -> seen;
+      };
+    }.seen
+  }
+}
+
+/// Returns `true` iff any function in SCC [comp] is marked in [reach].
+local scc_is_reachable(comp: [NodeId], reach: [bool]) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < comp.len;
+  uid = (comp[i] else #outOfBounds -> NodeId(raw: -1)).raw;
+  hit' = if uid >= 0 && uid < reach.len then (reach[uid] else #outOfBounds -> false) else false;
+}.hit;
+
 zir_module_to_kernel_oracle(module: ZirModule, _interner: StringInterner) -> #ok(KernelOracle)
   | #err(ElabError) {
   graph = build_func_call_graph(module);
+  reach = reachable_funcs(module, graph);
   sccs = tarjan_scc(graph);
   st = loop ci {
     initial .ctx = zir_kernel_ctx_new(module);
@@ -346,45 +403,50 @@ zir_module_to_kernel_oracle(module: ZirModule, _interner: StringInterner) -> #ok
     while ci < sccs.components.len;
     en: [NodeId] = [];
     comp: [NodeId] = sccs.components[ci] else #outOfBounds -> en;
-    sub = loop j {
-      initial .c = ctx;
-      initial .p = pre;
-      initial .f = fns;
-      initial .d = dt;
-      while j < comp.len;
-      u = comp[j] else #outOfBounds -> NodeId(raw: -1);
-      fid = u.raw;
-      (c1, p1, f1, d1) = match module.funcs[fid] {
-        #outOfBounds -> (c, p, f, d),
-        fdef -> {
-          (ca, ps, body) = lower_func_body(c, fid);
-          (cb, lam0) = zk_alloc(ca, #lambda(ps, body), fdef.span);
-          succs = digraph_successors(graph, u);
-          self_rec = loop k {
-            initial .hit = false;
-            while !hit && k < succs.len;
-            hit' = (succs[k] else #outOfBounds -> NodeId(raw: -1)).raw == fid;
-          }.hit;
-          fsym = func_sym(fid);
-          (cc, fn_t) = if self_rec then wrap_z_combinator(cb, fsym, lam0, ps.len, fdef.span) else (cb, lam0);
-          did = DefId(raw: fid);
-          (
-            cc,
-            p.push(KernelPreambleEntry(sym: fsym, value: fn_t)),
-            f.push(KernelFuncEntry(surface_name: fdef.name, def_id: did, synth_sym: fsym)),
-            d.set(fid, fn_t),
-          )
-        },
+    if scc_is_reachable(comp, reach) {
+      sub = loop j {
+        initial .c = ctx;
+        initial .p = pre;
+        initial .f = fns;
+        initial .d = dt;
+        while j < comp.len;
+        u = comp[j] else #outOfBounds -> NodeId(raw: -1);
+        fid = u.raw;
+        (c1, p1, f1, d1) = match module.funcs[fid] {
+          #outOfBounds -> (c, p, f, d),
+          fdef -> {
+            (ca, ps, body) = lower_func_body(c, fid);
+            (cb, lam0) = zk_alloc(ca, #lambda(ps, body), fdef.span);
+            succs = digraph_successors(graph, u);
+            self_rec = loop k {
+              initial .hit = false;
+              while !hit && k < succs.len;
+              hit' = (succs[k] else #outOfBounds -> NodeId(raw: -1)).raw == fid;
+            }.hit;
+            fsym = func_sym(fid);
+            (cc, fn_t) = if self_rec then wrap_z_combinator(cb, fsym, lam0, ps.len, fdef.span) else (
+              cb,
+              lam0,
+            );
+            did = DefId(raw: fid);
+            (
+              cc,
+              p.push(KernelPreambleEntry(sym: fsym, value: fn_t)),
+              f.push(KernelFuncEntry(surface_name: fdef.name, def_id: did, synth_sym: fsym)),
+              d.set(fid, fn_t),
+            )
+          },
+        };
+        c' = c1;
+        p' = p1;
+        f' = f1;
+        d' = d1;
       };
-      c' = c1;
-      p' = p1;
-      f' = f1;
-      d' = d1;
+      ctx' = sub.c;
+      pre' = sub.p;
+      fns' = sub.f;
+      dt' = sub.d;
     };
-    ctx' = sub.c;
-    pre' = sub.p;
-    fns' = sub.f;
-    dt' = sub.d;
   };
   (ctx_e, entry_opt) = match module.entry {
     #none -> (st.ctx, #none),

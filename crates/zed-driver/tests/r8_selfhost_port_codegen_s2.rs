@@ -59,8 +59,8 @@ type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Packages staged alongside `codegen` for self-hosted workspace loading.
-const PKGS: [&str; 8] = [
-    "codegen", "zir", "span", "hash", "ds", "intern", "num", "rt",
+const PKGS: [&str; 10] = [
+    "codegen", "zir", "span", "hash", "ds", "intern", "num", "rt", "domains", "types",
 ];
 
 /// Exact 66 Rust production files in `crates/zed-codegen/src/` assigned to Shard 2.

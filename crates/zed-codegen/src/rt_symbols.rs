@@ -19,6 +19,9 @@ use crate::keypath_ops::{
 use crate::linalg::rt_syms::{
     LinalgRtSymbols, declare_linalg_rt_symbols, register_linalg_rt_symbols,
 };
+use crate::math_fast::{
+    MathFastRtSymbols, declare_math_fast_rt_symbols, register_math_fast_rt_symbols,
+};
 use crate::pmu_ops::{PmuRtSymbols, declare_pmu_rt_symbols, register_pmu_rt_symbols};
 use crate::ssa_dbsp::{DbspRtSymbols, declare_dbsp_rt_symbols, register_dbsp_rt_symbols};
 use crate::ssa_gen::{GenRtSymbols, declare_gen_rt_symbols, register_gen_rt_symbols};
@@ -180,6 +183,8 @@ pub struct RtSymbols {
     pub keypath: KeypathRtSymbols,
     /// `R9-04` `Utf8String` scalar/codepoint/byte/slice runtime symbols.
     pub str_ops: StrRtSymbols,
+    /// Direct unboxed `f64 -> f64` fast-math C-ABI symbols (`exp`/`sin`/`cos`/`ln`).
+    pub math_fast: MathFastRtSymbols,
     /// `R3-04` bit-identical parallel reduction runtime symbols.
     pub par_fold: ParFoldRtSymbols,
     /// `R5-01a` full capability port, store, and resilience runtime symbols.
@@ -337,6 +342,7 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_gen_rt_symbols(builder);
     register_r7_rt_symbols(builder);
     register_linalg_rt_symbols(builder);
+    register_math_fast_rt_symbols(builder);
 }
 macro_rules! reg_syms {
     ($builder:expr, $mod_path:ident => [$($sym:ident),* $(,)?]) => {
@@ -480,5 +486,6 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         gen_ops: declare_gen_rt_symbols(module)?,
         r7: declare_r7_rt_symbols(module)?,
         linalg: declare_linalg_rt_symbols(module)?,
+        math_fast: declare_math_fast_rt_symbols(module)?,
     })
 }

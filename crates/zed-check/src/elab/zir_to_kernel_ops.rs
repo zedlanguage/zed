@@ -5,7 +5,7 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_kernel::{MatchArm, Pattern, Prim, Term, TermId, Value};
+use zed_kernel::{MatchArm, Pattern, PortOp as KernelPortOp, Prim, Term, TermId, Value};
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
@@ -46,9 +46,8 @@ pub(crate) fn lower_lambda(
     span: Span,
 ) -> TermId {
     let bparams = ctx.module.regions.get(body).map_or(&[][..], |r| &r.params);
-    let params: Vec<SymId> = bparams
+    let params: Vec<SymId> = bparams[..param_count.min(bparams.len())]
         .iter()
-        .take(param_count)
         .map(|&v| val_sym(v))
         .collect();
     let lam = ctx.alloc(
@@ -294,20 +293,8 @@ pub(crate) fn lower_prim(
     match op {
         PrimOp::TupleMake => Ok(ctx.alloc(Term::Tuple(args), span)),
         PrimOp::TupleGet(idx) => Ok(ctx.tuple_get(args[0], idx as usize, span)),
-        PrimOp::ArrayMake => Ok(ctx.alloc(
-            Term::Prim {
-                prim: Prim::SeqMake,
-                args,
-            },
-            span,
-        )),
-        PrimOp::ArrayGet => Ok(ctx.alloc(
-            Term::Prim {
-                prim: Prim::TupleGet,
-                args,
-            },
-            span,
-        )),
+        PrimOp::ArrayMake => Ok(ctx.prim(Prim::SeqMake, args, span)),
+        PrimOp::ArrayGet => Ok(ctx.prim(Prim::TupleGet, args, span)),
         PrimOp::RecordMake => lower_record_make(ctx, ins, span),
         PrimOp::RecordGet(field) => Ok(ctx.alloc(
             Term::Field {
@@ -334,10 +321,7 @@ pub(crate) fn lower_prim(
             Ok(lower_atom_or_div_prim(ctx, op, ins, args, span))
         }
         // String interpolation concatenates with a `Str`-typed `Add`.
-        PrimOp::Add if ctx.is_str(ins.first()) => {
-            let prim = Prim::Concat;
-            Ok(ctx.alloc(Term::Prim { prim, args }, span))
-        }
+        PrimOp::Add if ctx.is_str(ins.first()) => Ok(ctx.prim(Prim::Concat, args, span)),
         other => lower_simple_prim(ctx, other, args, span),
     }
 }
@@ -358,13 +342,7 @@ fn lower_atom_or_div_prim(
                 }),
                 span,
             );
-            ctx.alloc(
-                Term::Prim {
-                    prim: Prim::IsAtom,
-                    args: vec![args[0], tag],
-                },
-                span,
-            )
+            ctx.prim(Prim::IsAtom, vec![args[0], tag], span)
         }
         PrimOp::IsAnyAtom => {
             let t_true = ctx.alloc(Term::Lit(Value::Bool(true)), span);
@@ -390,31 +368,19 @@ fn lower_atom_or_div_prim(
             let is_int = ins
                 .first()
                 .and_then(|&v| ctx.module.edge_fact(v))
-                .is_some_and(|f| matches!(f.ty, ZirType::Int));
+                .is_some_and(|f| f.ty == ZirType::Int);
             let prim = if is_int { Prim::Div } else { Prim::FDiv };
             ctx.alloc(Term::Prim { prim, args }, span)
         }
         _ => {
             let two = ctx.alloc(Term::Lit(Value::Int(Int::from(2))), span);
-            let scale = ctx.alloc(
-                Term::Prim {
-                    prim: Prim::Pow,
-                    args: vec![two, args[1]],
-                },
-                span,
-            );
+            let scale = ctx.prim(Prim::Pow, vec![two, args[1]], span);
             let prim = if op == PrimOp::Shl {
                 Prim::Mul
             } else {
                 Prim::Div
             };
-            ctx.alloc(
-                Term::Prim {
-                    prim,
-                    args: vec![args[0], scale],
-                },
-                span,
-            )
+            ctx.prim(prim, vec![args[0], scale], span)
         }
     }
 }
@@ -426,12 +392,10 @@ fn lower_record_make(
 ) -> Result<TermId, ElabError> {
     let mut fields = Vec::with_capacity(ins.len() / 2);
     for &[k, v] in ins.as_chunks::<2>().0 {
-        let Some(field) = extract_atom_const(ctx.module, k) else {
-            return Err(ElabError::UnsupportedExpr {
-                kind: "non-constant record field key in ZIR",
-                span,
-            });
-        };
+        let field = extract_atom_const(ctx.module, k).ok_or(ElabError::UnsupportedExpr {
+            kind: "non-constant record field key in ZIR",
+            span,
+        })?;
         fields.push((field, ctx.val_var(v, span)));
     }
     Ok(ctx.alloc(Term::Record(fields), span))
@@ -483,6 +447,24 @@ fn lower_simple_prim(
         PrimOp::ArraySet => Prim::ArraySet,
         PrimOp::ArraySlice => Prim::ArraySlice,
         PrimOp::ArrayConcat => Prim::ArrayConcat,
+        PrimOp::BytesMake => Prim::BytesMake,
+        PrimOp::BytesLen => Prim::BytesLen,
+        PrimOp::BytesGet => Prim::BytesGet,
+        PrimOp::BytesSlice => Prim::BytesSlice,
+        PrimOp::BytesConcat => Prim::BytesConcat,
+        PrimOp::StrFromCodepoint => Prim::StrFromCodepoint,
+        PrimOp::StrCharAt => Prim::StrCharAt,
+        PrimOp::StrSlice => Prim::StrSlice,
+        PrimOp::StrByteAt => Prim::StrByteAt,
+        PrimOp::StrLen => Prim::StrLen,
+        PrimOp::StrByteLen => Prim::StrByteLen,
+        PrimOp::StrBytes => Prim::StrBytes,
+        PrimOp::StrFromBytes => Prim::StrFromBytes,
+        PrimOp::StrCodepoints => Prim::StrCodepoints,
+        PrimOp::StrSplit => Prim::StrSplit,
+        PrimOp::StrLower => Prim::StrLower,
+        PrimOp::StrUpper => Prim::StrUpper,
+        PrimOp::StrTrim => Prim::StrTrim,
         PrimOp::CastToInt => Prim::CastToInt,
         PrimOp::CastToF64 => Prim::CastToF64,
         PrimOp::CastToF32 => Prim::CastToF32,
@@ -497,4 +479,22 @@ fn lower_simple_prim(
         }
     };
     Ok(ctx.alloc(Term::Prim { prim, args }, span))
+}
+
+pub(crate) fn lower_port_push(
+    ctx: &mut ZirKernelCtx<'_>,
+    port: SymId,
+    ins: &[ValueId],
+    span: Span,
+) -> TermId {
+    let value = match ins.get(1) {
+        Some(&v) => ctx.val_var(v, span),
+        None => ctx.alloc(Term::Lit(Value::Unit), span),
+    };
+    let op = KernelPortOp::Push {
+        port,
+        key: None,
+        value,
+    };
+    ctx.alloc(Term::Port(op), span)
 }

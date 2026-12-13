@@ -1,17 +1,15 @@
 //! Strictly iterative RVSDG [`ZirModule`] to `zed-kernel` [`KernelOracle`]
 //! translator (`R6-02b`).
 //!
-//! Used for units containing surface AD / symbolic transforms
-//! (`!module.ad_sites.is_empty()`) so `zed-kernel` executes the exact
-//! differentiated / symbolically transformed RVSDG functions for 4-way
-//! differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`).
+//! Used for units with AD / symbolic transforms (`!module.ad_sites.is_empty()`)
+//! so `zed-kernel` matches Pre-PE JIT, Post-PE JIT, and AOT ELF.
 
 #![forbid(unsafe_code)]
 
 use zed_ds::{DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_kernel::{PortOp as KernelPortOp, Prim, Term, TermArena, TermId, Value};
+use zed_kernel::{Prim, Term, TermArena, TermId, Value};
 use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::Span;
@@ -20,7 +18,8 @@ use zed_zir::{
 };
 
 use crate::elab::zir_to_kernel_ops::{
-    lower_const, lower_else_handle, lower_gamma, lower_lambda, lower_prim, lower_theta,
+    lower_const, lower_else_handle, lower_gamma, lower_lambda, lower_port_push, lower_prim,
+    lower_theta,
 };
 use crate::elab::{ElabError, KernelOracle};
 
@@ -79,15 +78,13 @@ impl<'a> ZirKernelCtx<'a> {
         self.alloc(Term::Lambda { params, body }, span)
     }
 
+    pub(crate) fn prim(&mut self, prim: Prim, args: Vec<TermId>, span: Span) -> TermId {
+        self.alloc(Term::Prim { prim, args }, span)
+    }
+
     pub(crate) fn tuple_get(&mut self, tup: TermId, slot: usize, span: Span) -> TermId {
         let idx = self.alloc(Term::Lit(Value::Int(Int::from(slot as i64))), span);
-        self.alloc(
-            Term::Prim {
-                prim: Prim::TupleGet,
-                args: vec![tup, idx],
-            },
-            span,
-        )
+        self.prim(Prim::TupleGet, vec![tup, idx], span)
     }
 
     pub(crate) fn wrap_lets(
@@ -118,13 +115,18 @@ pub fn zir_module_to_kernel_oracle(
         }
     }
     let graph = gb.build();
+    let reachable = reachable_funcs(module, &graph);
     let sccs = tarjan_scc(&graph);
 
     let mut preamble: Vec<(SymId, TermId)> = Vec::new();
     let mut functions: Vec<(SymId, DefId, SymId)> = Vec::with_capacity(func_count);
     let mut def_terms: DenseMap<DefId, TermId> = DenseMap::with_capacity(func_count);
 
-    for comp in &sccs.components {
+    for comp in sccs
+        .components
+        .iter()
+        .filter(|c| c.iter().any(|u| reachable[u.0 as usize]))
+    {
         match comp.as_slice() {
             [] => {}
             &[u] => {
@@ -193,7 +195,7 @@ fn emit_mutual_func_scc(
         };
         let (params, mut body) = lower_func_body(ctx, fid)?;
         let tup_sym = ctx.fresh_sym();
-        let bindings: Vec<(SymId, TermId)> = fids
+        let bindings: Vec<_> = fids
             .iter()
             .enumerate()
             .map(|(slot, &peer)| {
@@ -224,24 +226,39 @@ fn emit_mutual_func_scc(
     Ok(())
 }
 
+fn reachable_funcs(module: &ZirModule, graph: &zed_ds::DiGraph) -> Vec<bool> {
+    let n = module.funcs.len();
+    let mut stack: Vec<DsNodeId> = module.entry.into_iter().map(|e| DsNodeId(e.0)).collect();
+    for s in &module.ad_sites {
+        stack.extend([DsNodeId(s.func.0), DsNodeId(s.primal_func.0)]);
+    }
+    if stack.is_empty() {
+        return vec![true; n];
+    }
+    let mut seen = vec![false; n];
+    while let Some(u) = stack.pop() {
+        if let Some(slot @ false) = seen.get_mut(u.0 as usize) {
+            *slot = true;
+            stack.extend(graph.successors(u).iter().copied());
+        }
+    }
+    seen
+}
+
 fn collect_func_direct_callees(module: &ZirModule, root_body: RegionId) -> Vec<FuncId> {
     let mut stack = vec![root_body];
     let mut callees = Vec::new();
     while let Some(rid) = stack.pop() {
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        for &nid in &reg.nodes {
-            let Some(node) = module.nodes.get(nid) else {
-                continue;
-            };
-            if let NodeKind::Apply {
-                target: ApplyTarget::Direct(fid),
-            } = node.kind
-            {
-                callees.push(fid);
+        for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            if let Some(node) = module.nodes.get(nid) {
+                if let NodeKind::Apply {
+                    target: ApplyTarget::Direct(fid),
+                } = node.kind
+                {
+                    callees.push(fid);
+                }
+                push_child_regions(module, node.kind, &mut stack);
             }
-            push_child_regions(module, node.kind, &mut stack);
         }
     }
     callees
@@ -264,12 +281,14 @@ fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId
             default_arm,
         } => {
             out.push(body);
-            for arm in module.else_arms(arms).unwrap_or(&[]) {
-                out.push(arm.handler);
-            }
-            if let Some(d) = default_arm {
-                out.push(d);
-            }
+            out.extend(
+                module
+                    .else_arms(arms)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|a| a.handler),
+            );
+            out.extend(default_arm);
         }
         _ => {}
     }
@@ -280,14 +299,12 @@ fn lower_func_body(
     fid: FuncId,
 ) -> Result<(Vec<SymId>, TermId), ElabError> {
     let root_rid = ctx.module.funcs.get(fid).map_or(RegionId(0), |f| f.body);
-    let params: Vec<SymId> = ctx
+    let rparams = ctx
         .module
         .regions
         .get(root_rid)
-        .map_or(&[][..], |r| &r.params)
-        .iter()
-        .map(|&v| val_sym(v))
-        .collect();
+        .map_or(&[][..], |r| &r.params);
+    let params: Vec<SymId> = rparams.iter().map(|&v| val_sym(v)).collect();
     let order = postorder_regions(ctx.module, root_rid);
     let mut reg_terms: FastHashMap<RegionId, TermId> = FastHashMap::default();
     for rid in order {
@@ -339,7 +356,7 @@ fn lower_single_region(
         let Some(node) = ctx.module.nodes.get(nid).copied() else {
             continue;
         };
-        if matches!(node.kind, NodeKind::Return) {
+        if node.kind == NodeKind::Return {
             continue;
         }
         let span = ctx.module.node_span(nid).unwrap_or_else(Span::synthetic);
@@ -382,14 +399,9 @@ fn lower_node(
     match kind {
         NodeKind::Const(cid) => Ok(lower_const(ctx, ctx.module.const_val(cid), span)),
         NodeKind::LoadParam { index } => {
-            let pvid = ctx
-                .module
-                .regions
-                .get(enclosing)
-                .and_then(|r| r.params.get(index as usize))
-                .copied()
-                .unwrap_or(ValueId(0));
-            Ok(ctx.val_var(pvid, span))
+            let reg = ctx.module.regions.get(enclosing);
+            let pvid = reg.and_then(|r| r.params.get(index as usize)).copied();
+            Ok(ctx.val_var(pvid.unwrap_or(ValueId(0)), span))
         }
         NodeKind::Prim(op) => lower_prim(ctx, op, ins, span),
         NodeKind::Apply {
@@ -441,19 +453,6 @@ fn lower_node(
             span,
         }),
     }
-}
-
-fn lower_port_push(ctx: &mut ZirKernelCtx<'_>, port: SymId, ins: &[ValueId], span: Span) -> TermId {
-    let value = match ins.get(1) {
-        Some(&v) => ctx.val_var(v, span),
-        None => ctx.alloc(Term::Lit(Value::Unit), span),
-    };
-    let op = KernelPortOp::Push {
-        port,
-        key: None,
-        value,
-    };
-    ctx.alloc(Term::Port(op), span)
 }
 
 pub(crate) fn wrap_z_combinator(
