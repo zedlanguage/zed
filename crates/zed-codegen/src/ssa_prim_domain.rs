@@ -232,19 +232,81 @@ mod tests {
             interval: Some(IntInterval::closed(Int::from(1i64), Int::from(10i64))),
             ..Default::default()
         });
+        let mut neg_pos_fact = EdgeFact::typed(ZirType::Int);
+        neg_pos_fact.domain = Some(DomainSummary {
+            interval: Some(IntInterval::closed(Int::from(-100i64), Int::from(100i64))),
+            ..Default::default()
+        });
+        let mut sh_ok = EdgeFact::typed(ZirType::Int);
+        sh_ok.domain = Some(DomainSummary {
+            interval: Some(IntInterval::closed(Int::from(0i64), Int::from(3i64))),
+            ..Default::default()
+        });
+        let mut sh_oob = EdgeFact::typed(ZirType::Int);
+        sh_oob.domain = Some(DomainSummary {
+            interval: Some(IntInterval::closed(Int::from(-1i64), Int::from(64i64))),
+            ..Default::default()
+        });
+        let mut cg_fact = EdgeFact::typed(ZirType::Int);
+        cg_fact.domain = Some(DomainSummary {
+            congruence: Congruence::new(Int::zero(), Int::from(6i64)),
+            ..Default::default()
+        });
         let any_i = EdgeFact::typed(ZirType::Int);
         let (fid, r, ps) = b.begin_function(
             it.intern("neg_abs"),
-            &[ParamSpec::new(pos_fact), ParamSpec::new(any_i.clone())],
+            &[
+                ParamSpec::new(pos_fact.clone()),
+                ParamSpec::new(neg_pos_fact),
+                ParamSpec::new(any_i.clone()),
+                ParamSpec::new(sh_ok),
+                ParamSpec::new(sh_oob),
+                ParamSpec::new(cg_fact),
+            ],
             true,
             sp,
         )?;
         b.set_entry(fid);
+        let (_, abs_pos) = b.emit_prim(r, PrimOp::Abs, &[ps[0]], any_i.clone(), sp)?;
         let (_, neg_x) = b.emit_prim(r, PrimOp::Neg, &[ps[0]], any_i.clone(), sp)?;
         let (_, abs_neg) = b.emit_prim(r, PrimOp::Abs, &[neg_x], any_i.clone(), sp)?;
-        let (_, abs_any) = b.emit_prim(r, PrimOp::Abs, &[ps[1]], any_i.clone(), sp)?;
-        let (_, sum) = b.emit_prim(r, PrimOp::Add, &[abs_neg, abs_any], any_i, sp)?;
-        b.set_region_results(r, &[sum])?;
+        let (_, abs_bounded) = b.emit_prim(r, PrimOp::Abs, &[ps[1]], any_i.clone(), sp)?;
+        let (_, abs_any) = b.emit_prim(r, PrimOp::Abs, &[ps[2]], any_i.clone(), sp)?;
+        let (_, shl_ok) = b.emit_prim(r, PrimOp::Shl, &[ps[0], ps[3]], any_i.clone(), sp)?;
+        let (_, shl_any) = b.emit_prim(r, PrimOp::Shl, &[ps[2], ps[3]], any_i.clone(), sp)?;
+        let (_, shl_oob) = b.emit_prim(r, PrimOp::Shl, &[ps[0], ps[4]], any_i.clone(), sp)?;
+        let (_, shr_ok) = b.emit_prim(r, PrimOp::Shr, &[ps[0], ps[3]], any_i.clone(), sp)?;
+        let (_, c20) = b.emit_const_int(r, 20, sp)?;
+        let (_, c3) = b.emit_const_int(r, 3, sp)?;
+        let (_, c4) = b.emit_const_int(r, 4, sp)?;
+        let (_, d_bnd) = b.emit_prim(r, PrimOp::Div, &[ps[0], c20], any_i.clone(), sp)?;
+        let (_, m_bnd) = b.emit_prim(r, PrimOp::Mod, &[ps[0], c20], any_i.clone(), sp)?;
+        let (_, d_nn) = b.emit_prim(r, PrimOp::Div, &[ps[0], c3], any_i.clone(), sp)?;
+        let (_, m_nn) = b.emit_prim(r, PrimOp::Mod, &[ps[0], c3], any_i.clone(), sp)?;
+        let (_, d_cg) = b.emit_prim(r, PrimOp::Div, &[ps[5], c3], any_i.clone(), sp)?;
+        let (_, m_cg) = b.emit_prim(r, PrimOp::Mod, &[ps[5], c3], any_i.clone(), sp)?;
+        let (_, d_ncg) = b.emit_prim(r, PrimOp::Div, &[ps[5], c4], any_i.clone(), sp)?;
+        let mut acc = abs_pos;
+        for v in [
+            abs_neg,
+            abs_bounded,
+            abs_any,
+            shl_ok,
+            shl_any,
+            shl_oob,
+            shr_ok,
+            d_bnd,
+            m_bnd,
+            d_nn,
+            m_nn,
+            d_cg,
+            m_cg,
+            d_ncg,
+        ] {
+            let (_, next) = b.emit_prim(r, PrimOp::Add, &[acc, v], any_i.clone(), sp)?;
+            acc = next;
+        }
+        b.set_region_results(r, &[acc])?;
         let m = b.finish();
         let rc = plan_module_rc(&m)?;
         let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
@@ -252,10 +314,18 @@ mod tests {
         let out = jit.call_by_name_owned(
             it.intern("neg_abs"),
             &mut ctx,
-            &[&OwnedWord::int(4), &OwnedWord::int(-7)],
+            &[
+                &OwnedWord::int(4),
+                &OwnedWord::int(-5),
+                &OwnedWord::int(-7),
+                &OwnedWord::int(1),
+                &OwnedWord::int(1),
+                &OwnedWord::int(-12),
+            ],
         )?;
-        assert_eq!(out.as_int(), Some(11));
-        ctx.heap.release(out);
+        // 4 + 4 + 5 + 7 + 8 + (-14) + 8 + 2 + 0 + 4 + 1 + 1 + (-4) + 0 + (-3) = 23
+        assert_eq!(out.as_int(), Some(23));
+        let _ = ctx.heap.release(out);
         assert_eq!(ctx.heap.live_objects(), 0);
         Ok(())
     }
