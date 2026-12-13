@@ -1,0 +1,122 @@
+//! Surface symbolic calculus (`derivative`, `gradient`, `integral`, `simplify`, `expand`, `jvp`, `vjp`) with
+//! SI physical units (`m`, `s`, `m s^-1`, `m s^-2`, `N`, `W`, `J`, `degC -> K/s`, `.to(...)`, `::units`),
+//! higher-order unit function params, and Boolean/bit-word normal forms (`nnf`, `anf`, `dnf`, `cnf`,
+//! `collect`) (`PortCaps = []`).
+
+/// Linear Celsius temperature profile `20 + 3t` (`degC`) for affine derivative testing.
+temp_profile(t: f64 with units("s")) -> f64 with units("degC") = 20.0
+  + 3.0 * (t without units("s")) with units("degC");
+
+/// Mechanical + thermal energy `10 N * x + 4 W * t` (`J`) for heterogeneous gradient testing.
+total_energy(x: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") = (10.0 with units("N"))
+  * x
+  + (4.0 with units("W")) * t;
+
+/// Higher-order evaluator applying a unit-preserving motion function [f] at [t].
+eval_motion(f: (f64 with units("s")) -> f64 with units("m"), t: f64 with units("s")) -> f64 with units(
+  "m",
+) = f(t);
+
+/// Verifies symbolic `derivative`, `integral`, `simplify`, `expand`, `jvp`, `vjp`, `.to("km")`, `::units`,
+/// and higher-order unit function parameters.
+check_symbolic_units_and_calculus() -> bool {
+  pos = (t: f64 with units("s")) -> (5.0 with units("m s^-2")) * t * t;
+  vel = derivative(pos);
+  acc = derivative(vel);
+  pos_back = integral(vel);
+  s_pos = simplify(pos, laws: #reals);
+  e_pos = expand(pos, laws: #reals);
+  rate = derivative(temp_profile);
+
+  v_s = vel(3.0 with units("s"));
+  v_ms = vel(3000.0 with units("ms"));
+  a_s = acc(3.0 with units("s"));
+  p_back = pos_back(3.0 with units("s"), 1.0 with units("m"));
+  p_hof = eval_motion(pos, 3.0 with units("s"));
+  dist_km = (v_s * (2.0 with units("s"))).to("km");
+
+  (fx, power) = gradient(total_energy, 2.0 with units("m"), 3.0 with units("s"));
+  f_n = fx.to("N");
+  p_w = power.to("W");
+  (jy, jdy) = jvp(pos, 3.0 with units("s"), 1.0 with units("s"));
+  (vy, vdx) = vjp(pos, 3.0 with units("s"), 1.0);
+
+  vals_ok = fabs((v_s without units("m s^-1")) - 30.0) <= 0.01
+    && fabs((v_ms without units("m s^-1")) - 30.0) <= 0.01
+    && fabs((a_s without units("m s^-2")) - 10.0) <= 0.01
+    && fabs((p_back without units("m")) - 46.0) <= 0.01
+    && fabs((p_hof without units("m")) - 45.0) <= 0.01
+    && fabs((dist_km without units("km")) - 0.06) <= 0.001
+    && fabs((f_n without units("N")) - 10.0) <= 0.01
+    && fabs((p_w without units("W")) - 4.0) <= 0.01
+    && fabs((jy without units("m")) - 45.0) <= 0.01
+    && fabs((jdy without units("m")) - 30.0) <= 0.01
+    && fabs((vy without units("m")) - 45.0) <= 0.01
+    && fabs((vdx without units("m s^-1")) - 30.0) <= 0.01;
+  units_ok = v_s::units == "m/s"
+    && a_s::units == "m/s^2"
+    && p_back::units == "m"
+    && s_pos(3.0 with units("s"))::units == "m"
+    && e_pos(3.0 with units("s"))::units == "m"
+    && rate(2.0 with units("s"))::units == "K/s";
+  vals_ok && units_ok
+} test { () -> true }
+
+/// Verifies exact rational and integer symbolic `derivative`, `expand`, and `integral`.
+check_exact_poly_calculus() -> bool {
+  p = (x: rat) -> (x + 1r) * (x + 1r);
+  e = expand(p);
+  d = derivative(p);
+  d2 = derivative(d);
+  i = integral(p);
+  rat_ok = e(3r) + d(3r) + d2(3r) + i(3r, 5r) + integral(p, 3r, 1r) == 74r;
+
+  f = (x: int) -> 3 * x^2 + 2 * x;
+  anti = integral(f);
+  int_ok = anti(4, 7) + integral(f, 2, 1) == 100;
+  rat_ok && int_ok
+} test { () -> true }
+
+/// Verifies Boolean normal forms (`nnf`, `anf`, `dnf`, `cnf`, `collect`) on `(a, b, c)`.
+check_bool_normal_forms(a: bool, b: bool, c: bool) -> bool {
+  orig = (x: bool, y: bool, z: bool) -> !(x && y) || x && z;
+  f_nnf = nnf(orig);
+  f_anf = anf(orig);
+  f_dnf = dnf(orig);
+  f_cnf = cnf(orig);
+  f_col = collect(f_dnf);
+  r0 = orig(a, b, c);
+  f_nnf(a, b, c) == r0
+    && f_anf(a, b, c) == r0
+    && f_dnf(a, b, c) == r0
+    && f_cnf(a, b, c) == r0
+    && f_col(a, b, c) == r0
+} test {
+  (false, false, false) -> true,
+  (false, true, true) -> true,
+  (true, false, true) -> true,
+  (true, true, false) -> true,
+  (true, true, true) -> true,
+}
+
+/// Verifies bit-word normal forms (`collect`, `dnf`, `anf`) over `bitOr`/`bitAnd`.
+check_bitword_normal_forms() -> bool {
+  bw = (x: int, y: int, z: int) -> bitOr(bitAnd(x, y), bitAnd(x, z));
+  col = collect(bw);
+  d = dnf(bw);
+  af = anf(bw);
+  a = 11;
+  b = 13;
+  c = 6;
+  r0 = bw(a, b, c);
+  col(a, b, c) == r0 && d(a, b, c) == r0 && af(a, b, c) == r0
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_symbolic_units_and_calculus() then 1 else 0;
+  c2 = if check_exact_poly_calculus() then 1 else 0;
+  c3 = if check_bool_normal_forms(true, true, false) then 1 else 0;
+  c4 = if check_bitword_normal_forms() then 1 else 0;
+  c1 + c2 + c3 + c4
+}

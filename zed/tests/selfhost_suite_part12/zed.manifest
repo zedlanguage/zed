@@ -1,0 +1,7 @@
+// Pure-Zed selfhost verification suite Part 12 (PortCaps = [], zero Rust harness).
+// Final Rust-to-Pure-Zed test parity closure: W4/W8 tag completeness, Wave O2-A mutual tail SCC,
+// Wave O6/O7 byte/record/LICM/union-array parity, Step 6 Gardel & W7/W8 wavefront boundaries,
+// symbolic calculus with physical units, Step 9A low-float & sub-byte ints, Step 10C 7-target
+// triple resolution, and fail-closed negative controls.
+version = "0.1.0";
+compiler = "0.1.0";

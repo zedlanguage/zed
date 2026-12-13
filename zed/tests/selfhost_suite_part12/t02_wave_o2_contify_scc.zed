@@ -1,0 +1,97 @@
+//! Wave O2-A mutual tail-call SCC contification: 2-node branching mutual tail loops, 3-node deterministic
+//! chain cycles, guarded early-exit mutual tail loops, and non-tail recursive fallback negative controls
+//! (`PortCaps = []`).
+
+/// 2-node mutual tail-call SCC (`even_acc <-> odd_acc`) computing weighted parity sum.
+local even_acc(n: int, acc: int) -> int = if n <= 0 then acc else odd_acc(n - 1, acc + n * 2);
+
+/// Odd state of the 2-node mutual tail-call SCC.
+local odd_acc(n: int, acc: int) -> int = if n <= 0 then acc else even_acc(n - 1, acc + n * 3);
+
+/// Runs the 2-node mutual tail-call SCC from [n].
+run_two_node_scc(n: int) -> int = even_acc(n, 0) test { 0 -> 0, 1 -> 2, 4 -> 24, 10 -> 135 }
+
+/// 3-node deterministic chain SCC (`phase_a -> phase_b -> phase_c -> phase_a`).
+local phase_a(steps: int, x: int, y: int, z: int) -> int = if steps <= 0 then x + y * 3 + z * 5 else phase_b(
+  steps,
+  x + 1,
+  y + x,
+  z,
+);
+
+/// Phase B of the 3-node mutual tail-call SCC.
+local phase_b(steps: int, x: int, y: int, z: int) -> int = phase_c(steps, x, y, bitXor(z + y, 7));
+
+/// Phase C of the 3-node mutual tail-call SCC.
+local phase_c(steps: int, x: int, y: int, z: int) -> int = phase_a(
+  steps - 1,
+  x mod 997,
+  y mod 997,
+  z mod 997,
+);
+
+/// Runs the 3-node chain SCC for [steps] iterations and compares against an iterative loop.
+check_three_node_chain(steps: int) -> bool {
+  scc_res = phase_a(steps, 1, 2, 3);
+  iter_res = loop i {
+    initial .x = 1;
+    initial .y = 2;
+    initial .z = 3;
+    while i < steps;
+    nx = x + 1;
+    ny = y + nx - 1;
+    nz = bitXor(z + ny, 7);
+    x' = nx mod 997;
+    y' = ny mod 997;
+    z' = nz mod 997;
+  };
+  scc_res == iter_res.x + iter_res.y * 3 + iter_res.z * 5
+} test { 0 -> true, 1 -> true, 12 -> true, 50 -> true }
+
+/// Guarded 2-node mutual tail-call SCC (`scan_tok <-> probe_tbl`) with early exit on [limit].
+local scan_tok(pos: int, limit: int, h: int, acc: int, tbl: [int]) -> int = if pos >= limit { acc } else {
+  b = (pos * 37 + 17) mod 32;
+  if b < 4 {
+    if h == 0 { scan_tok(pos + 1, limit, 0, acc, tbl) } else {
+      probe_tbl(pos + 1, limit, h mod 8, h, acc, tbl)
+    }
+  } else { scan_tok(pos + 1, limit, (h * 31 + b) mod 10007, acc, tbl) }
+};
+
+/// Probing state of the guarded 2-node mutual tail-call SCC.
+local probe_tbl(pos: int, limit: int, slot: int, h: int, acc: int, tbl: [int]) -> int {
+  cur = tbl[slot] else #outOfBounds -> 0;
+  if cur == 0 || cur == h {
+    nt = tbl.set(slot, h) else #outOfBounds -> tbl;
+    scan_tok(pos, limit, 0, acc + slot + cur mod 13, nt)
+  } else { probe_tbl(pos, limit, (slot + 1) mod 8, h, acc + 1, tbl) }
+}
+
+/// Runs the guarded mutual-SCC table probe for [n] steps.
+run_guarded_scc(n: int) -> int {
+  tbl = [0, 0, 0, 0, 0, 0, 0, 0];
+  scan_tok(0, n, 0, 0, tbl)
+} test { 0 -> 0, 16 -> 8, 64 -> 50 }
+
+/// Non-tail mutual recursion negative control (`nt_a` adds `1` after returning from `nt_b`).
+local nt_a(n: int) -> int = if n <= 0 then 0 else 1 + nt_b(n - 1);
+
+/// Non-tail partner adding `2` after returning from `nt_a`.
+local nt_b(n: int) -> int = if n <= 0 then 0 else 2 + nt_a(n - 1);
+
+/// Verifies non-tail mutual recursion preserves exact semantics without mis-contification.
+check_non_tail_fallback(n: int) -> bool {
+  got = nt_a(n);
+  pairs = n div 2;
+  rem = n mod 2;
+  got == pairs * 3 + rem
+} test { 0 -> true, 1 -> true, 2 -> true, 7 -> true, 20 -> true }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if run_two_node_scc(10) == 135 then 1 else 0;
+  c2 = if check_three_node_chain(40) then 1 else 0;
+  c3 = if run_guarded_scc(64) == 50 then 1 else 0;
+  c4 = if check_non_tail_fallback(19) then 1 else 0;
+  c1 + c2 + c3 + c4
+}

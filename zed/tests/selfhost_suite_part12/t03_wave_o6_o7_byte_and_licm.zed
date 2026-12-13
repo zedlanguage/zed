@@ -1,0 +1,127 @@
+//! Wave O6 & O7 optimization parity: unboxed `SmallInt` arithmetic and overflow promotion,
+//! `SmallString`/`RopeLeaf`/`RopeConcat` byte scanning, 2-slot and 4-slot `RecordGet`, union-of-arrays
+//! restitution, and loop-invariant hoisting across `FlatI64` and `FlatF64` (`PortCaps = []`).
+
+/// 2-slot record exercising fast `RecordGet` lowering.
+struct ByteSpan { off: int, len: int }
+
+/// 4-slot record exercising cold `RecordGet` fallback.
+struct ReqMeta { a: int, b: int, c: int, d: int }
+
+/// Scans bytes in [s] over [sp] combining bitwise and arithmetic ops on `SmallInt`.
+sum_span_bytes(s: Utf8String, sp: ByteSpan) -> int = loop i {
+  initial .acc = 0;
+  while i < sp.len;
+  b = s.byte_at(sp.off + i) else #outOfBounds -> -1;
+  acc' = bitXor(bitOr(acc + b, bitAnd(b, 15)), shr(b, 2));
+}.acc;
+
+/// Verifies `SmallString`, `RopeLeaf`, `RopeConcat`, `RecordGet`, and `#outOfBounds` parity.
+check_o6_byte_and_record() -> bool {
+  s14 = "0123456789abcd";
+  leaf = "GET /baseline11?a=10&b=32 HTTP/1.1\r\nHost: arena.zed\r\n\r\n";
+  concat = leaf ++ "X-Extra: 1234567890abcdef\r\n";
+  sp1 = ByteSpan(off: 4, len: 10);
+  sp2 = ByteSpan(off: 0, len: 14);
+  m = ReqMeta(a: 11, b: 22, c: 33, d: 44);
+  oob_neg = s14.byte_at(-1) else #outOfBounds -> -7;
+  oob_hi = leaf.byte_at(leaf.byte_len) else #outOfBounds -> -11;
+  bc = concat.byte_at(leaf.byte_len) else #outOfBounds -> -1;
+  sum_span_bytes(s14, sp1) > 0
+    && sum_span_bytes(leaf, sp2) > 0
+    && m.a + m.b + m.c + m.d == 110
+    && oob_neg == -7
+    && oob_hi == -11
+    && bc == 88
+} test { () -> true }
+
+/// Verifies `SmallInt` checked overflow promotion to `BigInt` (`i64::MAX + 1`, `i64::MIN - 1`,
+/// `i64::MAX * 2`) and `shr(255, 64) == 0`.
+check_o6_smallint_overflow() -> bool {
+  big = 9223372036854775807;
+  neg_big = -9223372036854775808;
+  ov_add = big + 1;
+  ov_sub = neg_big - 1;
+  ov_mul = big * 2;
+  ov_add - big == 1 && neg_big - ov_sub == 1 && ov_mul - big == big && shr(255, 64) == 0
+} test { () -> true }
+
+/// Verifies Wave O7 union-of-arrays restitution (`set` with `else #outOfBounds -> []`) preserves exact
+/// permutation sum across [n] swaps.
+union_array_swap_sum(n: int[1..=512]) -> int {
+  arr0 = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(i);
+  }.a;
+  swapped = loop k {
+    initial .a = arr0;
+    while k < n;
+    j = (k * 7 + 3) mod n;
+    vk = a[k] else #outOfBounds -> 0;
+    vj = a[j] else #outOfBounds -> 0;
+    a1: [int] = a.set(k, vj) else #outOfBounds -> [];
+    a2: [int] = a1.set(j, vk) else #outOfBounds -> [];
+    a' = a2;
+  }.a;
+  loop i {
+    initial .s = 0;
+    while i < n;
+    s' = s + (swapped[i] else #outOfBounds -> 0);
+  }.s
+} test { 1 -> 0, 8 -> 28, 32 -> 496, 64 -> 2016 }
+
+/// Verifies Wave O7 loop-invariant hoisting over nested `FlatI64` and `FlatF64` dot-product loops.
+check_o7_licm_flat_loops(n: int[1..=64]) -> bool {
+  xs = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(i * 3 + 1);
+  }.a;
+  ys = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(i * 2 + 5);
+  }.a;
+  fs = loop i {
+    initial .a: [f64] = [];
+    initial v = 0.5;
+    while i < n;
+    a' = a.push(v);
+    v' = v + 1.0;
+  }.a;
+  inv_scale = n * 2 + 1;
+  si = loop r {
+    initial .acc = 0;
+    while r < 4;
+    inner = loop i {
+      initial .s = 0;
+      while i < n;
+      xi = xs[i] else #outOfBounds -> 0;
+      yi = ys[i] else #outOfBounds -> 0;
+      s' = s + xi * yi + inv_scale;
+    }.s;
+    acc' = acc + inner;
+  }.acc;
+  sf = loop r {
+    initial .acc = 0.0;
+    while r < 4;
+    inner = loop i {
+      initial .s = 0.0;
+      while i < n;
+      fv = fs[i] else #outOfBounds -> 0.0;
+      s' = s + fv;
+    }.s;
+    acc' = acc + inner;
+  }.acc;
+  si > 0 && fabs(sf - f64(4 * n * n) * 0.5) <= 0.0001
+} test { 1 -> true, 8 -> true, 32 -> true }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_o6_byte_and_record() then 1 else 0;
+  c2 = if check_o6_smallint_overflow() then 1 else 0;
+  c3 = if union_array_swap_sum(64) == 2016 then 1 else 0;
+  c4 = if check_o7_licm_flat_loops(16) then 1 else 0;
+  c1 + c2 + c3 + c4
+}

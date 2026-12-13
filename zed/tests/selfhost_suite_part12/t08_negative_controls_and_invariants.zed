@@ -1,0 +1,91 @@
+//! Fail-closed negative controls and runtime invariant guards: `#divByZero`, `#outOfBounds`, `#notFinite`,
+//! tampered checksum/certificate rejection, malformed manifest version rejection, and strict contract guard
+//! enforcement (`PortCaps = []`).
+
+/// Proves Euclidean `div` and `mod` fail closed with `#divByZero` when divisor is `0`.
+div_zero_guard(a: int, d: int) -> int = a div d else #divByZero -> -777 test {
+  (42, 0) -> -777,
+  (42, 6) -> 7,
+  (-17, 0) -> -777,
+}
+
+/// Proves array indexing fails closed with `#outOfBounds` on negative and `>= len` indices.
+bounds_guard(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> -555 test {
+  ([10, 20, 30], -1) -> -555,
+  ([10, 20, 30], 3) -> -555,
+  ([10, 20, 30], 1) -> 20,
+  ([], 0) -> -555,
+}
+
+/// Proves float-to-int conversion fails closed with `#notFinite` on `NaN`, `+Inf`, and `-Inf`.
+finite_int_guard(x: f64) -> int = int(x) else #notFinite -> -999;
+
+/// Verifies `#notFinite` triggers on `NaN`, `+Inf`, and `-Inf` while passing finite values.
+check_not_finite_negatives() -> bool {
+  r_nan = finite_int_guard(0.0 / 0.0);
+  r_pinf = finite_int_guard(1.0 / 0.0);
+  r_ninf = finite_int_guard(-1.0 / 0.0);
+  r_ok = finite_int_guard(123.75);
+  r_nan == -999 && r_pinf == -999 && r_ninf == -999 && r_ok == 123
+} test { () -> true }
+
+/// Verifies a certificate checksum fails closed if any single payload byte is tampered.
+cert_verify(payload: [int], expected_mac: int) -> bool {
+  mac = loop i {
+    initial .h = 2166136261;
+    while i < payload.len;
+    b = payload[i] else #outOfBounds -> 0;
+    h' = bitAnd(bitXor(h, b) * 16777619, 4294967295);
+  }.h;
+  mac == expected_mac
+}
+
+/// Proves untampered payload passes while 1-bit tampered payload fails closed.
+check_tampered_cert_rejected() -> bool {
+  good = [12, 34, 56, 78, 90];
+  mac = loop i {
+    initial .h = 2166136261;
+    while i < good.len;
+    b = good[i] else #outOfBounds -> 0;
+    h' = bitAnd(bitXor(h, b) * 16777619, 4294967295);
+  }.h;
+  bad = [12, 34, 57, 78, 90];
+  cert_verify(good, mac) && !cert_verify(bad, mac) && !cert_verify(good, mac + 1)
+} test { () -> true }
+
+/// Validates strict `major.minor.patch` semver digits; rejects empty, negative, or trailing junk.
+is_valid_semver(s: Utf8String) -> bool {
+  n = s.byte_len;
+  if n < 5 { false } else {
+    st = loop i {
+      initial .dots = 0;
+      initial .digits_in_part = 0;
+      initial .ok = true;
+      while i < n && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      is_dig = b >= 48 && b <= 57;
+      is_dot = b == 46;
+      dots' = if is_dot then dots + 1 else dots;
+      digits_in_part' = if is_dot then 0 else if is_dig then digits_in_part + 1 else 0;
+      ok' = if is_dig then true else if is_dot then digits_in_part > 0 else false;
+    };
+    st.ok && st.dots == 2 && st.digits_in_part > 0
+  }
+} test {
+  "0.1.0" -> true,
+  "12.34.56" -> true,
+  "" -> false,
+  "0.1" -> false,
+  "0..1" -> false,
+  "0.1.0-bad" -> false,
+  "v0.1.0" -> false,
+}
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if div_zero_guard(10, 0) == -777 && bounds_guard([1, 2], 5) == -555 then 1 else 0;
+  c2 = if check_not_finite_negatives() then 1 else 0;
+  c3 = if check_tampered_cert_rejected() then 1 else 0;
+  c4 = if is_valid_semver("0.1.0") && !is_valid_semver("0..1") then 1 else 0;
+  c1 + c2 + c3 + c4
+}

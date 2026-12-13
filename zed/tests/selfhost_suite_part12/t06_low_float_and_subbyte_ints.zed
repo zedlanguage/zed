@@ -1,0 +1,83 @@
+//! Step 9A 15-float spectrum and sub-byte integer types (`u1`..`u7`, `i1`..`i7` wrapping and saturating
+//! arithmetic, FP8 E4M3FN / E5M2, FP4 E2M1, BF16 / FP16 CPU emulation edge cases: NaN canonicalization,
+//! `+Inf`/`-Inf`, signed zero, subnormals, and saturation) (`PortCaps = []`).
+
+/// Unsigned [bits]-bit wrapping mask (`bits in 1..=7`).
+u_wrap(x: int, bits: int[1..=7]) -> int = bitAnd(x, shl(1, bits) - 1) test {
+  (0, 1) -> 0,
+  (3, 1) -> 1,
+  (16, 4) -> 0,
+  (15, 4) -> 15,
+  (200, 7) -> 72,
+}
+
+/// Unsigned [bits]-bit saturating clamp (`[0, 2^bits - 1]`).
+u_sat(x: int, bits: int[1..=7]) -> int {
+  hi = shl(1, bits) - 1;
+  if x < 0 then 0 else if x > hi then hi else x
+} test { (-5, 4) -> 0, (7, 4) -> 7, (99, 4) -> 15, (200, 7) -> 127 }
+
+/// Signed [bits]-bit saturating clamp (`[-2^(bits-1), 2^(bits-1) - 1]`).
+i_sat(x: int, bits: int[1..=7]) -> int {
+  half = shl(1, bits - 1);
+  lo = 0 - half;
+  hi = half - 1;
+  if x < lo then lo else if x > hi then hi else x
+} test { (-10, 1) -> -1, (10, 1) -> 0, (-20, 4) -> -8, (20, 4) -> 7, (100, 7) -> 63, (-100, 7) -> -64 }
+
+/// FP8 E4M3FN (`0x7F` = +NaN, `0xFF` = -NaN, no Inf; max finite `0x7E` = `448.0`, subnormal `0x01` = `2^-9`).
+/// Classifies an 8-bit E4M3FN encoding: `0 = zero`, `1 = subnormal`, `2 = normal`, `3 = nan`.
+fp8_e4m3fn_class(bits: int[0..=255]) -> int {
+  mag = bitAnd(bits, 127);
+  exp = shr(mag, 3);
+  mant = bitAnd(mag, 7);
+  if mag == 0 { 0 } else if mag == 127 { 3 } else if exp == 0 && mant > 0 { 1 } else { 2 }
+} test { 0 -> 0, 128 -> 0, 1 -> 1, 7 -> 1, 8 -> 2, 126 -> 2, 127 -> 3, 255 -> 3 }
+
+/// FP8 E5M2 (`exp == 31, mant == 0` -> Inf; `exp == 31, mant != 0` -> NaN; `exp == 0, mant > 0` ->
+/// subnormal). Classifies encoding: `0 = zero`, `1 = subnormal`, `2 = normal`, `3 = inf`, `4 = nan`.
+fp8_e5m2_class(bits: int[0..=255]) -> int {
+  mag = bitAnd(bits, 127);
+  exp = shr(mag, 2);
+  mant = bitAnd(mag, 3);
+  if mag == 0 { 0 } else if exp == 0 { 1 } else if exp == 31 { if mant == 0 then 3 else 4 } else { 2 }
+} test { 0 -> 0, 128 -> 0, 1 -> 1, 4 -> 2, 124 -> 3, 252 -> 3, 125 -> 4, 255 -> 4 }
+
+/// Canonicalizes FP8 E5M2 NaN payloads to quiet positive NaN (`0x7E`), preserving finite/Inf bits.
+fp8_e5m2_canon_nan(bits: int[0..=255]) -> int = if fp8_e5m2_class(bits) == 4 then 126 else bits test {
+  0 -> 0,
+  124 -> 124,
+  125 -> 126,
+  255 -> 126,
+}
+
+/// Saturating quantizer into FP4 E2M1 integer magnitude index `[0..=7]` (finite range `[-6.0, 6.0]`, no
+/// NaN/Inf in OCP MXFP4 E2M1).
+fp4_e2m1_sat_code(x2: int) -> int {
+  sign = if x2 < 0 then 8 else 0;
+  mag = if x2 < 0 then 0 - x2 else x2;
+  code = if mag == 0 { 0 } else if mag == 1 { 1 } else if mag == 2 { 2 } else if mag == 3 { 3 } else if mag
+    <= 4 { 4 } else if mag <= 6 { 5 } else if mag <= 8 { 6 } else { 7 };
+  bitOr(sign, code)
+} test { 0 -> 0, 1 -> 1, 12 -> 7, 99 -> 7, -1 -> 9, -99 -> 15 }
+
+/// Verifies IEEE-754 signed zero, infinity, and NaN predicates on `f64`.
+check_ieee_specials() -> bool {
+  pos_inf = 1.0 / 0.0;
+  neg_inf = -1.0 / 0.0;
+  nan_v = 0.0 / 0.0;
+  neg_z = -0.0;
+  pos_z = 0.0;
+  pos_inf > 1000000.0 && neg_inf < -1000000.0 && !(nan_v == nan_v) && neg_z == pos_z
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if u_wrap(200, 7) == 72 && u_sat(99, 4) == 15 && i_sat(-20, 4) == -8 then 1 else 0;
+  c2 = if fp8_e4m3fn_class(127) == 3 && fp8_e4m3fn_class(1) == 1 then 1 else 0;
+  c3 = if fp8_e5m2_class(124) == 3
+    && fp8_e5m2_canon_nan(255) == 126
+    && fp4_e2m1_sat_code(-99) == 15 then 1 else 0;
+  c4 = if check_ieee_specials() then 1 else 0;
+  c1 + c2 + c3 + c4
+}

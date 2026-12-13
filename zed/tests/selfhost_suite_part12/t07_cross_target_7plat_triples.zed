@@ -1,0 +1,92 @@
+//! Step 10C 7-target cross-compilation manifest/triple resolution (`x86_64-linux`, `aarch64-linux`,
+//! `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`),
+//! ABI/pointer-width/object-format/linker mapping, and deterministic error diagnostics (`PortCaps = []`).
+
+/// Resolved target metadata record for one of the 7 supported platforms.
+struct TargetSpec { id: int, ptr_bits: int, obj_fmt: int, linker_kind: int, diag_code: int }
+
+/// Object format enum codes: `1 = ELF64`, `2 = Mach-O64`, `3 = COFF/PE64`, `4 = Wasm32`.
+OBJ_ELF64 = 1;
+
+/// Mach-O 64-bit object format code.
+OBJ_MACHO64 = 2;
+
+/// COFF/PE 64-bit object format code.
+OBJ_PE64 = 3;
+
+/// WebAssembly 32-bit module format code.
+OBJ_WASM32 = 4;
+
+/// Deterministic error code for unknown target triples (`E_CLI_UNKNOWN_TARGET = 4001`).
+ERR_UNKNOWN_TARGET = 4001;
+
+/// Resolves a canonical platform triple string to its [TargetSpec] (or `diag_code = 4001`).
+resolve_triple(triple: Utf8String) -> TargetSpec = if triple == "x86_64-linux"
+  || triple == "x86_64-unknown-linux-gnu" {
+  TargetSpec(id: 1, ptr_bits: 64, obj_fmt: OBJ_ELF64, linker_kind: 1, diag_code: 0)
+} else if triple == "aarch64-linux" || triple == "aarch64-unknown-linux-gnu" {
+  TargetSpec(id: 2, ptr_bits: 64, obj_fmt: OBJ_ELF64, linker_kind: 1, diag_code: 0)
+} else if triple == "x86_64-macos" || triple == "x86_64-apple-darwin" {
+  TargetSpec(id: 3, ptr_bits: 64, obj_fmt: OBJ_MACHO64, linker_kind: 2, diag_code: 0)
+} else if triple == "aarch64-macos" || triple == "aarch64-apple-darwin" {
+  TargetSpec(id: 4, ptr_bits: 64, obj_fmt: OBJ_MACHO64, linker_kind: 2, diag_code: 0)
+} else if triple == "x86_64-windows" || triple == "x86_64-pc-windows-msvc" {
+  TargetSpec(id: 5, ptr_bits: 64, obj_fmt: OBJ_PE64, linker_kind: 3, diag_code: 0)
+} else if triple == "aarch64-windows" || triple == "aarch64-pc-windows-msvc" {
+  TargetSpec(id: 6, ptr_bits: 64, obj_fmt: OBJ_PE64, linker_kind: 3, diag_code: 0)
+} else if triple == "wasm32-wasi" || triple == "wasm32-wasip1" {
+  TargetSpec(id: 7, ptr_bits: 32, obj_fmt: OBJ_WASM32, linker_kind: 4, diag_code: 0)
+} else { TargetSpec(id: 0, ptr_bits: 0, obj_fmt: 0, linker_kind: 0, diag_code: ERR_UNKNOWN_TARGET) };
+
+/// Returns `true` when [triple] resolves cleanly to target id [want_id] and pointer width [want_bits].
+check_triple(triple: Utf8String, want_id: int, want_bits: int) -> bool {
+  s = resolve_triple(triple);
+  s.diag_code == 0 && s.id == want_id && s.ptr_bits == want_bits
+} test {
+  ("x86_64-linux", 1, 64) -> true,
+  ("aarch64-linux", 2, 64) -> true,
+  ("x86_64-macos", 3, 64) -> true,
+  ("aarch64-macos", 4, 64) -> true,
+  ("x86_64-windows", 5, 64) -> true,
+  ("aarch64-windows", 6, 64) -> true,
+  ("wasm32-wasi", 7, 32) -> true,
+  ("wasm32-wasip1", 7, 32) -> true,
+}
+
+/// Verifies all 7 targets map to unique IDs (`1..=7`) and consistent object-format/linker pairs.
+check_all_seven_targets() -> bool {
+  ts = [
+    "x86_64-linux",
+    "aarch64-linux",
+    "x86_64-macos",
+    "aarch64-macos",
+    "x86_64-windows",
+    "aarch64-windows",
+    "wasm32-wasi",
+  ];
+  loop i {
+    initial .ok = true;
+    initial .id_sum = 0;
+    while i < ts.len && ok;
+    t = ts[i] else #outOfBounds -> "";
+    s = resolve_triple(t);
+    ok' = s.diag_code == 0 && s.id == i + 1 && s.obj_fmt == s.linker_kind;
+    id_sum' = id_sum + s.id;
+  }.ok
+} test { () -> true }
+
+/// Verifies invalid, empty, and unsupported target triples fail closed with `ERR_UNKNOWN_TARGET`.
+check_invalid_triple_rejected(bad: Utf8String) -> bool {
+  s = resolve_triple(bad);
+  s.id == 0 && s.diag_code == ERR_UNKNOWN_TARGET
+} test { "" -> true, "mips64-linux" -> true, "riscv32-unknown" -> true, "x86_64-freebsd" -> true }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_all_seven_targets() then 1 else 0;
+  c2 = if check_triple("x86_64-unknown-linux-gnu", 1, 64)
+    && check_triple("aarch64-apple-darwin", 4, 64) then 1 else 0;
+  c3 = if check_triple("wasm32-wasip1", 7, 32) then 1 else 0;
+  c4 = if check_invalid_triple_rejected("mips64-linux") && check_invalid_triple_rejected("") then 1 else 0;
+  c1 + c2 + c3 + c4
+}

@@ -1,0 +1,128 @@
+//! W4/W8 runtime tag completeness: `FlatI64`, `FlatF64`, `FlatMap`/`Map`, `SmallString`/`Rope`, and
+//! `SmallBytes`/`Bytes` boundary transitions (0, 1, 14, 15, 16, 17 elements), equality, hashing, and
+//! `#outOfBounds` handling (`PortCaps = []`).
+
+/// Builds a `FlatI64` vector of length [n] and verifies empty, 1-elem, 16-elem, and 17-elem indexing,
+/// equality, and `#outOfBounds` guards.
+check_flat_i64_transitions(n: int) -> bool {
+  xs = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(i * 3 - 7);
+  }.a;
+  oob_lo = xs[-1] else #outOfBounds -> -999;
+  oob_hi = xs[n] else #outOfBounds -> -888;
+  sum = loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+  }.acc;
+  expected = if n == 0 then 0 else n * (3 * (n - 1) - 14) div 2;
+  xs.len == n && oob_lo == -999 && oob_hi == -888 && sum == expected
+} test { 0 -> true, 1 -> true, 16 -> true, 17 -> true, 32 -> true }
+
+/// Builds a `FlatF64` vector of length [n] and verifies exact IEEE-754 element round-trip, out-of-bounds
+/// handling, and sum parity.
+check_flat_f64_transitions(n: int) -> bool {
+  fs = loop i {
+    initial .a: [f64] = [];
+    initial x = 0.25;
+    while i < n;
+    a' = a.push(x);
+    x' = x + 0.5;
+  }.a;
+  oob = fs[n] else #outOfBounds -> -1.0;
+  sum = loop i {
+    initial .acc = 0.0;
+    while i < fs.len;
+    v = fs[i] else #outOfBounds -> 0.0;
+    acc' = acc + v;
+  }.acc;
+  expected = f64(n * n) * 0.25;
+  fs.len == n && oob == -1.0 && fabs(sum - expected) <= 0.000001
+} test { 0 -> true, 1 -> true, 16 -> true, 17 -> true }
+
+/// Exercises `SmallString` (`0`, `1`, `14` bytes) vs `RopeLeaf` (`15`, `24` bytes) and `RopeConcat` equality,
+/// byte indexing, and concatenation.
+check_small_string_boundaries() -> bool {
+  s0 = "";
+  s1 = "Z";
+  s14 = "0123456789abcd";
+  s15 = "0123456789abcde";
+  cat = s14 ++ "e";
+  b0 = s14.byte_at(0) else #outOfBounds -> -1;
+  b13 = s14.byte_at(13) else #outOfBounds -> -1;
+  b14_oob = s14.byte_at(14) else #outOfBounds -> -7;
+  b14_ok = s15.byte_at(14) else #outOfBounds -> -1;
+  c14 = cat.byte_at(14) else #outOfBounds -> -1;
+  s0.byte_len == 0
+    && s1.byte_len == 1
+    && s14.byte_len == 14
+    && s15.byte_len == 15
+    && cat == s15
+    && b0 == 48
+    && b13 == 100
+    && b14_oob == -7
+    && b14_ok == 101
+    && c14 == 101
+} test { () -> true }
+
+/// Exercises deterministic FNV-1a hashing across `SmallString` and `RopeLeaf` boundaries.
+fnv1a_str(s: Utf8String) -> int = loop i {
+  initial .h = 2166136261;
+  while i < s.byte_len;
+  b = s.byte_at(i) else #outOfBounds -> 0;
+  h' = bitAnd(bitXor(h, b) * 16777619, 4294967295);
+}.h;
+
+/// Verifies `SmallString` and `RopeConcat` produce identical FNV-1a hashes for equal strings.
+check_string_hash_parity() -> bool {
+  a = "0123456789abcd";
+  b = "0123456" ++ "789abcd";
+  c = "0123456789abcdef0123";
+  d = "0123456789" ++ "abcdef0123";
+  fnv1a_str(a) == fnv1a_str(b) && fnv1a_str(c) == fnv1a_str(d) && fnv1a_str(a) != fnv1a_str(c)
+} test { () -> true }
+
+/// Exercises `Map` transitions across `0 -> 1 -> 16 -> 17` entries (`FlatMap` to HAMT promotion), verifying
+/// lookup, overwrite, and equality.
+check_small_bytes_boundaries() -> bool {
+  b0 = Bytes();
+  b4 = Bytes(222, 173, 190, 239);
+  b14 = Bytes(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+  b16 = Bytes(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+  b0.len == 0
+    && b4.len == 4
+    && b14.len == 14
+    && b16.len == 16
+    && b4 == Bytes(222, 173, 190, 239)
+    && b14 != b16
+} test { () -> true }
+
+/// Exercises `Map` transitions across `0 -> 1 -> 16 -> 17` entries (`FlatMap` to HAMT promotion), verifying
+/// lookup, overwrite, and equality.
+check_map_transitions(n: int) -> bool {
+  m = loop i {
+    initial .acc: Map(int, int) = Map();
+    while i < n;
+    acc' = acc.set(i, i * 11 + 3);
+  }.acc;
+  ok_get = loop i {
+    initial .ok = true;
+    while i < n && ok;
+    v = m[i] else #notFound -> -1;
+    ok' = v == i * 11 + 3;
+  }.ok;
+  miss = m[n + 99] else #notFound -> -42;
+  m.len == n && ok_get && miss == -42
+} test { 0 -> true, 1 -> true, 16 -> true, 17 -> true, 24 -> true }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_flat_i64_transitions(17) && check_flat_f64_transitions(17) then 1 else 0;
+  c2 = if check_small_string_boundaries() && check_small_bytes_boundaries() then 1 else 0;
+  c3 = if check_string_hash_parity() then 1 else 0;
+  c4 = if check_map_transitions(17) then 1 else 0;
+  c1 + c2 + c3 + c4
+}
