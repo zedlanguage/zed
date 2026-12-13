@@ -193,7 +193,8 @@ local finish_lambda_inter_step(
 ) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) {
   (vr, bty) = infer_pop_one(vals, env.arena.never);
   def_f = callable_frame_new(FnContext(ret_ty: #none, ret_span: #none, this_ty: #none), #none);
-  (fs1, fr) = frames.pop() else #empty -> ([], def_f);
+  empty_fs: [CallableFrame] = [];
+  (fs1, fr) = frames.pop() else #empty -> (empty_fs, def_f);
   this_ty = match fs1[fs1.len - 1] { #outOfBounds -> #none, f -> f.ctx.this_ty };
   match finish_lambda_inter_branch_env(env, inputs, lframe, bty, fr, this_ty) {
     #nextBranch(bo) -> {
