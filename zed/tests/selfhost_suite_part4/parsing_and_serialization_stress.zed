@@ -1,0 +1,278 @@
+//! Parsing and serialization stress tests: recursive-descent arithmetic expression parser/evaluator
+//! (precedence, parentheses, unary minus, fail-closed errors), JSON balanced-delimiter validator, and binary
+//! TLV packet frame encode/decode with truncation & corruption rejection.
+//!
+//! Covers:
+//! - Recursive-descent parser for `+`, `-`, `*`, `/`, unary `-`, and nested parentheses
+//! - Fail-closed error reporting (`#parseErr`) on unbalanced parens, trailing tokens, and div-by-zero
+//! - JSON balanced-delimiter structural validator respecting quoted strings & escapes
+//! - Binary TLV (Tag-Length-Value) frame encode/decode with checksum & truncation rejection
+
+/// Parse result carrying `(evaluated_value, next_pos)` or `#parseErr`.
+type ParseRes = (int, int) | #parseErr;
+
+/// Skips ASCII space (`32`) and tab (`9`) code points starting at [pos] in [cps].
+///
+/// ## Params
+/// - [cps]: Code-point array.
+/// - [pos]: Starting index.
+///
+/// ## Returns
+/// First non-whitespace index.
+local skip_ws(cps: [int], pos: int) -> int = loop {
+  initial p = pos;
+  while p < cps.len && ((cps[p] else #outOfBounds -> 0) == 32 || (cps[p] else #outOfBounds -> 0) == 9);
+  p' = p + 1;
+  p'
+};
+
+/// Parses a primary expression: unsigned integer literal, unary `-`, or parenthesized `(expr)`.
+///
+/// ## Params
+/// - [cps]: Input code points.
+/// - [pos]: Starting index.
+///
+/// ## Returns
+/// `(value, next_pos)` or `#parseErr`.
+local parse_atom(cps: [int], pos: int) -> ParseRes {
+  p = skip_ws(cps, pos);
+  if p >= cps.len { #parseErr } else {
+    c = cps[p] else #outOfBounds -> 0;
+    if c == 45 { match parse_atom(cps, p + 1) { #parseErr -> #parseErr, (v, nxt) -> (-v, nxt) } } else if c
+      == 40 {
+      match parse_add(cps, p + 1) {
+        #parseErr -> #parseErr,
+        (v, p1) -> {
+          p2 = skip_ws(cps, p1);
+          if (cps[p2] else #outOfBounds -> 0) == 41 then (v, p2 + 1) else #parseErr
+        },
+      }
+    } else if c >= 48 && c <= 57 {
+      st = loop {
+        initial .idx = p;
+        initial .acc = 0;
+        while idx < cps.len
+          && (cps[idx] else #outOfBounds -> 0) >= 48
+          && (cps[idx] else #outOfBounds -> 0) <= 57;
+        d = (cps[idx] else #outOfBounds -> 48) - 48;
+        acc' = acc * 10 + d;
+        idx' = idx + 1;
+      };
+      (st.acc, st.idx)
+    } else { #parseErr }
+  }
+}
+
+/// Parses multiplicative expressions (`*` and `/`, left-associative).
+///
+/// ## Params
+/// - [cps]: Input code points.
+/// - [pos]: Starting index.
+///
+/// ## Returns
+/// `(value, next_pos)` or `#parseErr`.
+local parse_mul(cps: [int], pos: int) -> ParseRes = match parse_atom(cps, pos) {
+  #parseErr -> #parseErr,
+  (v0, p0) -> {
+    st = loop {
+      initial .val = v0;
+      initial .p = p0;
+      initial .failed = false;
+      initial .done = false;
+      while !done && !failed;
+      q = skip_ws(cps, p);
+      c = cps[q] else #outOfBounds -> 0;
+      if c == 42 || c == 47 {
+        step = parse_atom(cps, q + 1);
+        match step {
+          #parseErr -> {
+            failed' = true;
+          },
+          (rhs, nxt) -> if c == 47 && rhs == 0 {
+            failed' = true;
+          } else {
+            val' = if c == 42 then val * rhs else (val div rhs else #divByZero -> 0);
+            p' = nxt;
+          },
+        }
+      } else {
+        p' = q;
+        done' = true;
+      }
+    };
+    if st.failed then #parseErr else (st.val, st.p)
+  },
+};
+
+/// Parses additive expressions (`+` and `-`, left-associative).
+///
+/// ## Params
+/// - [cps]: Input code points.
+/// - [pos]: Starting index.
+///
+/// ## Returns
+/// `(value, next_pos)` or `#parseErr`.
+local parse_add(cps: [int], pos: int) -> ParseRes = match parse_mul(cps, pos) {
+  #parseErr -> #parseErr,
+  (v0, p0) -> {
+    st = loop {
+      initial .val = v0;
+      initial .p = p0;
+      initial .failed = false;
+      initial .done = false;
+      while !done && !failed;
+      q = skip_ws(cps, p);
+      c = cps[q] else #outOfBounds -> 0;
+      if c == 43 || c == 45 {
+        match parse_mul(cps, q + 1) {
+          #parseErr -> {
+            failed' = true;
+          },
+          (rhs, nxt) -> {
+            val' = if c == 43 then val + rhs else val - rhs;
+            p' = nxt;
+          },
+        }
+      } else {
+        p' = q;
+        done' = true;
+      }
+    };
+    if st.failed then #parseErr else (st.val, st.p)
+  },
+};
+
+/// Evaluates an arithmetic expression string [src], rejecting trailing junk or unbalanced parens.
+///
+/// ## Params
+/// - [src]: Expression text (e.g., `"2 + 3 * (4 - 1)"`).
+///
+/// ## Returns
+/// Evaluated integer or `#parseErr`.
+eval_arith(src: Utf8String) -> int | #parseErr {
+  cps = src::codepoints;
+  match parse_add(cps, 0) {
+    #parseErr -> #parseErr,
+    (v, p) -> if skip_ws(cps, p) == cps::len then v else #parseErr,
+  }
+} test {
+  "2 + 3 * 4" -> 14,
+  "(2 + 3) * 4" -> 20,
+  "-5 + (12 - 3) * 2 / 3" -> 1,
+  "((7))" -> 7,
+  "10 / 0" -> #parseErr,
+  "(1 + 2" -> #parseErr,
+  "1 + 2 )" -> #parseErr,
+  "" -> #parseErr,
+}
+
+/// Validates balanced JSON container delimiters (`{}` / `[]`) while respecting quoted strings & escapes.
+///
+/// ## Params
+/// - [src]: JSON text.
+///
+/// ## Returns
+/// `true` iff delimiters are balanced and no string literal is unterminated.
+json_delims_balanced(src: Utf8String) -> bool {
+  cps = src::codepoints;
+  st = loop i {
+    initial .stack: [int] = [];
+    initial .in_str = false;
+    initial .esc = false;
+    initial .ok = true;
+    while ok && i < cps::len;
+    c = cps[i] else #outOfBounds -> 0;
+    if in_str {
+      in_str' = if esc then true else c != 34;
+      esc' = if esc then false else c == 92;
+    } else if c == 34 {
+      in_str' = true;
+    } else if c == 123 || c == 91 {
+      stack' = stack.push(if c == 123 then 125 else 93);
+    } else if c == 125 || c == 93 {
+      match stack.pop() {
+        #empty -> {
+          ok' = false;
+        },
+        (rest, want) -> {
+          stack' = rest;
+          ok' = want == c;
+        },
+      }
+    }
+  };
+  st.ok && !st.in_str && st.stack.len == 0
+} test {
+  "{\"a\":[1,2,{\"b\":\"x\\\"}\"}]}" -> true,
+  "[1, 2, 3" -> false,
+  "{\"a\": ]}" -> false,
+  "\"unterminated" -> false,
+}
+
+/// Encodes a binary TLV frame: `[tag, len_hi, len_lo, payload..., xor_checksum]`.
+///
+/// ## Params
+/// - [tag]: Frame tag byte (`0..=255`).
+/// - [payload]: Payload byte slice.
+///
+/// ## Returns
+/// Framed byte array with trailing XOR checksum.
+tlv_encode(tag: int[0..=255], payload: [int]) -> [int] {
+  n = payload.len;
+  hdr = [tag, bitAnd(shr(n, 8), 255), bitAnd(n, 255)];
+  body = loop i {
+    initial acc = hdr;
+    while i < n;
+    acc' = acc.push(bitAnd(payload[i] else #outOfBounds -> 0, 255));
+    acc'
+  };
+  csum = loop i {
+    initial x = 0;
+    while i < body.len;
+    x' = bitXor(x, body[i] else #outOfBounds -> 0);
+    x'
+  };
+  body.push(csum)
+}
+
+/// Decodes and validates a binary TLV frame [frame], rejecting truncation or checksum mismatch.
+///
+/// ## Params
+/// - [frame]: Framed byte array.
+///
+/// ## Returns
+/// `(tag, payload)` or `#corruptFrame`.
+tlv_decode(frame: [int]) -> (int, [int]) | #corruptFrame {
+  if frame.len < 4 { #corruptFrame } else {
+    tag = frame[0] else #outOfBounds -> 0;
+    n = (frame[1] else #outOfBounds -> 0) * 256 + (frame[2] else #outOfBounds -> 0);
+    if frame.len != n + 4 { #corruptFrame } else {
+      csum = loop i {
+        initial x = 0;
+        while i < n + 3;
+        x' = bitXor(x, frame[i] else #outOfBounds -> 0);
+        x'
+      };
+      want = frame[n + 3] else #outOfBounds -> -1;
+      if csum != want { #corruptFrame } else {
+        payload = for i in 0..<n { frame[3 + i] else #outOfBounds -> 0 };
+        (tag, payload)
+      }
+    }
+  }
+}
+
+/// Verifies TLV round-trip, truncation rejection, and single-bit corruption rejection.
+test_tlv_roundtrip_and_corruption() -> bool {
+  payload = [10, 20, 30, 40, 50];
+  pkt = tlv_encode(42, payload);
+  ok_dec = match tlv_decode(pkt) { #corruptFrame -> false, (t, p) -> t == 42 && p == payload };
+  trunc = for i in 0..<pkt.len - 1 { pkt[i] else #outOfBounds -> 0 };
+  bad_trunc = match tlv_decode(trunc) { #corruptFrame -> true, _ -> false };
+  flipped = pkt.set(4, bitXor(pkt[4] else #outOfBounds -> 0, 1)) else #outOfBounds -> pkt;
+  bad_flip = match tlv_decode(flipped) { #corruptFrame -> true, _ -> false };
+  ok_dec && bad_trunc && bad_flip
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [test_tlv_roundtrip_and_corruption()].where(b -> b).len;

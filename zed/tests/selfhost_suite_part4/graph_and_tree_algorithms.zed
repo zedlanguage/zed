@@ -1,0 +1,254 @@
+//! Graph and tree algorithms in pure Zed: BFS shortest hops, Dijkstra weighted shortest paths, Union-Find
+//! (disjoint-set union), Fenwick tree (Binary Indexed Tree) prefix sums, and binary min-heap priority queue.
+//!
+//! Covers:
+//! - Unweighted BFS hop distances from a source vertex
+//! - Dijkstra's algorithm on non-negative weighted graphs
+//! - Disjoint-set Union-Find connected component invariants
+//! - Fenwick tree (BIT) point-update & prefix-sum equivalence against naive prefix sums
+//! - Binary min-heap push/pop sorting invariant
+
+/// Computes BFS hop distances from [src] on an `n`-node unweighted graph given as edge list [edges].
+///
+/// ## Params
+/// - [n]: Node count (`1..=16`).
+/// - [edges]: Directed edges `(u, v)`.
+/// - [src]: Source vertex (`0..<n`).
+///
+/// ## Returns
+/// Distance array (`-1` for unreachable nodes).
+bfs_distances(n: int[1..=16], edges: [(int, int)], src: int[0..=15]) -> [int] {
+  d0 = for i in 0..<n { if i == src then 0 else -1 };
+  loop {
+    initial .dist: [int] = d0;
+    initial .queue: [int] = [src];
+    initial .head = 0;
+    while head < queue.len;
+    u = queue[head] else #outOfBounds -> 0;
+    du = dist[u] else #outOfBounds -> 0;
+    step = loop i {
+      initial .d: [int] = dist;
+      initial .q: [int] = queue;
+      while i < edges.len;
+      (eu, ev) = edges[i] else #outOfBounds -> (-1, -1);
+      add = eu == u && ev >= 0 && ev < n && (d[ev] else #outOfBounds -> 0) == -1;
+      d' = if add then (d.set(ev, du + 1) else #outOfBounds -> d) else d;
+      q' = if add then q.push(ev) else q;
+    };
+    dist' = step.d;
+    queue' = step.q;
+    head' = head + 1;
+  }.dist
+}
+
+/// Runs Dijkstra's algorithm from [src] on an `n`-node non-negative weighted graph [edges] `(u, v, w)`.
+///
+/// ## Params
+/// - [n]: Node count (`1..=16`).
+/// - [edges]: Weighted directed edges `(u, v, w)` with `w >= 0`.
+/// - [src]: Source vertex.
+///
+/// ## Returns
+/// Shortest distance array (`1000000` for unreachable).
+dijkstra(n: int[1..=16], edges: [(int, int, int)], src: int[0..=15]) -> [int] {
+  inf = 1000000;
+  d0 = for i in 0..<n { if i == src then 0 else inf };
+  loop iter {
+    initial .dist: [int] = d0;
+    initial .used: Set(int) = Set();
+    while iter < n;
+    pick = loop v {
+      initial .best_v = -1;
+      initial .best_d = inf;
+      while v < n;
+      dv = dist[v] else #outOfBounds -> inf;
+      better = !(v in used) && dv < best_d;
+      best_v' = if better then v else best_v;
+      best_d' = if better then dv else best_d;
+    };
+    u = pick.best_v;
+    used' = if u >= 0 then used.insert(u) else used;
+    dist' = if u < 0 { dist } else {
+      loop i {
+        initial d: [int] = dist;
+        while i < edges.len;
+        (eu, ev, w) = edges[i] else #outOfBounds -> (-1, -1, 0);
+        cand = pick.best_d + w;
+        cur = d[ev] else #outOfBounds -> inf;
+        d' = if eu == u && ev >= 0 && ev < n && cand < cur then (d.set(ev, cand)
+          else #outOfBounds -> d) else d;
+        d'
+      }
+    };
+  }.dist
+}
+
+/// Finds the canonical root of [x] in Union-Find parent array [parent].
+///
+/// ## Params
+/// - [parent]: Parent pointer array (`parent[i] == i` for roots).
+/// - [x]: Element index.
+///
+/// ## Returns
+/// Root representative index.
+uf_find(parent: [int], x: int) -> int = loop {
+  initial cur = x;
+  while (parent[cur] else #outOfBounds -> cur) != cur;
+  cur' = parent[cur] else #outOfBounds -> cur;
+  cur'
+};
+
+/// Merges the sets containing [a] and [b] in Union-Find parent array [parent].
+///
+/// ## Params
+/// - [parent]: Parent pointer array.
+/// - [a]: First element.
+/// - [b]: Second element.
+///
+/// ## Returns
+/// Updated parent array.
+uf_union(parent: [int], a: int, b: int) -> [int] {
+  ra = uf_find(parent, a);
+  rb = uf_find(parent, b);
+  if ra == rb then parent else (parent.set(rb, ra) else #outOfBounds -> parent)
+}
+
+/// Adds [delta] to 1-indexed position [idx] in a Fenwick tree (BIT) [bit].
+///
+/// ## Params
+/// - [bit]: 1-indexed Fenwick array of length `n + 1`.
+/// - [idx]: 1-based position (`1..=n`).
+/// - [delta]: Additive increment.
+///
+/// ## Returns
+/// Updated Fenwick array.
+bit_add(bit: [int], idx: int[1..], delta: int) -> [int] = loop {
+  initial .t: [int] = bit;
+  initial .i = idx;
+  while i < t.len;
+  cur = t[i] else #outOfBounds -> 0;
+  t' = t.set(i, cur + delta) else #outOfBounds -> t;
+  i' = i + bitAnd(i, -i);
+}.t;
+
+/// Computes prefix sum `A[1] + ... + A[idx]` from Fenwick tree [bit].
+///
+/// ## Params
+/// - [bit]: 1-indexed Fenwick array.
+/// - [idx]: 1-based upper index (`0..=n`).
+///
+/// ## Returns
+/// Prefix sum.
+bit_sum(bit: [int], idx: int[0..]) -> int = loop {
+  initial .acc = 0;
+  initial .i = idx;
+  while i > 0;
+  acc' = acc + (bit[i] else #outOfBounds -> 0);
+  i' = i - bitAnd(i, -i);
+}.acc;
+
+/// Inserts [val] into a 0-indexed binary min-heap [heap], restoring heap order via sift-up.
+///
+/// ## Params
+/// - [heap]: Current min-heap array.
+/// - [val]: Value to insert.
+///
+/// ## Returns
+/// Updated min-heap array.
+heap_push(heap: [int], val: int) -> [int] = loop {
+  initial .h: [int] = heap.push(val);
+  initial .i = heap.len;
+  while i > 0;
+  p = (i - 1) div 2;
+  vi = h[i] else #outOfBounds -> 0;
+  vp = h[p] else #outOfBounds -> 0;
+  swap = vi < vp;
+  h1 = h.set(i, vp) else #outOfBounds -> h;
+  h2 = h1.set(p, vi) else #outOfBounds -> h1;
+  h' = if swap then h2 else h;
+  i' = if swap then p else 0;
+}.h;
+
+/// Removes and returns `(min_val, rest_heap)` from a non-empty min-heap [heap].
+///
+/// ## Params
+/// - [heap]: Non-empty min-heap array.
+///
+/// ## Returns
+/// `(min_val, updated_heap)` or `#empty`.
+heap_pop(heap: [int]) -> (int, [int]) | #empty {
+  if heap.len == 0 { #empty } else if heap.len == 1 {
+    empty: [int] = [];
+    (heap[0] else #outOfBounds -> 0, empty)
+  } else {
+    top = heap[0] else #outOfBounds -> 0;
+    last = heap[heap.len - 1] else #outOfBounds -> 0;
+    shrunk = for k in 0..<heap.len - 1 { if k == 0 then last else (heap[k] else #outOfBounds -> 0) };
+    rest = loop {
+      initial .h: [int] = shrunk;
+      initial .i = 0;
+      initial .done = false;
+      while !done;
+      l = i * 2 + 1;
+      r = i * 2 + 2;
+      vi = h[i] else #outOfBounds -> 0;
+      vl = h[l] else #outOfBounds -> vi;
+      vr = h[r] else #outOfBounds -> vi;
+      best_l = if l < h.len && vl < vi then l else i;
+      vbl = h[best_l] else #outOfBounds -> vi;
+      best = if r < h.len && vr < vbl then r else best_l;
+      vb = h[best] else #outOfBounds -> vi;
+      h1 = h.set(i, vb) else #outOfBounds -> h;
+      h2 = h1.set(best, vi) else #outOfBounds -> h1;
+      h' = if best != i then h2 else h;
+      i' = best;
+      done' = best == i;
+    }.h;
+    (top, rest)
+  }
+}
+
+/// Verifies BFS hop distances, Dijkstra weighted shortest paths, and Union-Find components.
+test_bfs_dijkstra_and_union_find() -> bool {
+  bfs = bfs_distances(5, [(0, 1), (0, 2), (1, 3), (2, 3), (3, 4)], 0);
+  dij = dijkstra(4, [(0, 1, 4), (0, 2, 1), (2, 1, 2), (1, 3, 1), (2, 3, 5)], 0);
+  uf0 = [0, 1, 2, 3, 4, 5];
+  uf1 = uf_union(uf_union(uf_union(uf0, 0, 1), 1, 2), 3, 4);
+  bfs == [0, 1, 1, 2, 3]
+    && dij == [0, 3, 1, 4]
+    && uf_find(uf1, 0) == uf_find(uf1, 2)
+    && uf_find(uf1, 3) == uf_find(uf1, 4)
+    && uf_find(uf1, 0) != uf_find(uf1, 3)
+    && uf_find(uf1, 5) == 5
+}
+
+/// Verifies Fenwick tree prefix sums match naive sums and binary min-heap pops in sorted order.
+test_fenwick_and_min_heap() -> bool {
+  vals = [3, 1, 4, 1, 5, 9, 2, 6];
+  bit = loop i {
+    initial t: [int] = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    while i < vals.len;
+    t' = bit_add(t, i + 1, vals[i] else #outOfBounds -> 0);
+    t'
+  };
+  h = loop i {
+    initial acc: [int] = [];
+    while i < vals.len;
+    acc' = heap_push(acc, vals[i] else #outOfBounds -> 0);
+    acc'
+  };
+  empty: [int] = [];
+  popped = loop i {
+    initial .cur: [int] = h;
+    initial .out: [int] = [];
+    while i < vals.len;
+    step = match heap_pop(cur) { #empty -> (0, empty), pair -> pair };
+    (v, nxt) = step;
+    out' = out.push(v);
+    cur' = nxt;
+  }.out;
+  bit_sum(bit, 0) == 0 && bit_sum(bit, 4) == 9 && bit_sum(bit, 8) == 31 && popped == [1, 1, 2, 3, 4, 5, 6, 9]
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [test_bfs_dijkstra_and_union_find(), test_fenwick_and_min_heap()].where(b -> b).len;

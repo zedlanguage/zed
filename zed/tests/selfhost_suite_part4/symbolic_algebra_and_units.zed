@@ -1,0 +1,199 @@
+//! Symbolic algebra (`derivative`, `integral`, `simplify`, `expand`), automatic differentiation (`grad`,
+//! `jvp`, `vjp`, `hvp`), physical SI unit propagation (`m/s`, `m/s^2`, `kg m/s^2`, `J`, `W`), higher-order
+//! derivatives, and affine unit conversion identities.
+//!
+//! Covers:
+//! - Unit-preserving kinematics & dynamics (`m/s`, `m/s^2`, `N = kg m/s^2`, `J = N*m`, `W = J/s`)
+//! - Symbolic `derivative`, second-order `derivative(derivative(...))`, `integral`, `expand`, `simplify`
+//! - Forward `jvp`, reverse `vjp`/`grad`, and second-order `hvp` / `jvp(grad(f))` identities
+//! - Affine temperature (`degC <-> K`) round-trip & difference invariance
+
+/// Tolerance predicate `|a - b| <= tol`.
+///
+/// ## Params
+/// - [a]: First value.
+/// - [b]: Second value.
+/// - [tol]: Allowed absolute tolerance.
+///
+/// ## Returns
+/// `true` iff `|a - b| <= tol`.
+local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts `true` entries without `.where` so AD staging stays pure.
+///
+/// ## Params
+/// - [bs]: Boolean results array.
+///
+/// ## Returns
+/// Number of `true` elements.
+local count_ok(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  acc' = if b then acc + 1 else acc;
+  acc'
+};
+
+/// Computes Newton's second law force `F = m * a` verifying `kg * (m/s^2) == N`.
+///
+/// ## Params
+/// - [mass]: Mass in kilograms (`kg`).
+/// - [accel]: Acceleration in metres per second squared (`m/s^2`).
+///
+/// ## Returns
+/// Force in newtons (`N`).
+newton_force(mass: f64 with units("kg"), accel: f64 with units("m/s^2")) -> f64 with units("N") = mass
+  * accel;
+
+/// Computes mechanical work `W = F * d` verifying `N * m == J`.
+///
+/// ## Params
+/// - [force]: Force in newtons (`N`).
+/// - [dist]: Displacement in metres (`m`).
+///
+/// ## Returns
+/// Work/energy in joules (`J`).
+mech_work(force: f64 with units("N"), dist: f64 with units("m")) -> f64 with units("J") = force * dist;
+
+/// Computes average power `P = E / t` verifying `J / s == W`.
+///
+/// ## Params
+/// - [energy]: Energy in joules (`J`).
+/// - [dt]: Elapsed time in seconds (`s`).
+///
+/// ## Returns
+/// Power in watts (`W`).
+avg_power(energy: f64 with units("J"), dt: f64 with units("s")) -> f64 with units("W") = energy / dt;
+
+/// Computes kinetic energy `0.5 * m * v^2` in joules (`J`).
+///
+/// ## Params
+/// - [mass]: Mass in kilograms (`kg`).
+/// - [vel]: Velocity in metres per second (`m/s`).
+///
+/// ## Returns
+/// Kinetic energy in joules (`J`).
+kinetic_energy(mass: f64 with units("kg"), vel: f64 with units("m/s")) -> f64 with units("J") = 0.5
+  * mass
+  * vel
+  * vel;
+
+/// Scalar trajectory `x(t) = 2 * t^3 - 3 * t^2 + 5 * t + 1` for symbolic & AD calculus checks.
+///
+/// ## Params
+/// - [t]: Time parameter.
+///
+/// ## Returns
+/// Position `x(t)`.
+traj_f64(t: f64) -> f64 = 2.0 * t * t * t - 3.0 * t * t + 5.0 * t + 1.0;
+
+/// Exact rational trajectory `p(t) = (t + 2)^3` for exact symbolic `expand`/`simplify`/`derivative`.
+///
+/// ## Params
+/// - [t]: Rational parameter.
+///
+/// ## Returns
+/// Exact rational `(t + 2)^3`.
+cubic_rat(t: rat) -> rat = (t + 2r) * (t + 2r) * (t + 2r);
+
+/// Symbolic first derivative of `cubic_rat` at [x]: `3 * (x + 2)^2`.
+///
+/// ## Params
+/// - [x]: Evaluation point.
+///
+/// ## Returns
+/// Exact first derivative.
+sym_d1(x: rat) -> rat = derivative(cubic_rat, x) test { 0r -> 12r, 1r -> 27r, -2r -> 0r }
+
+/// Symbolic second derivative of `cubic_rat` at [x]: `6 * (x + 2)`.
+///
+/// ## Params
+/// - [x]: Evaluation point.
+///
+/// ## Returns
+/// Exact second derivative.
+sym_d2(x: rat) -> rat {
+  d1 = derivative(cubic_rat);
+  derivative(d1, x)
+} test { 0r -> 12r, 1r -> 18r, -2r -> 0r }
+
+/// Exact symbolic antiderivative of `4 * t^3 + 3 * t^2 + 2 * t` with constant [c].
+///
+/// ## Params
+/// - [x]: Evaluation point.
+/// - [c]: Integration constant.
+///
+/// ## Returns
+/// Exact `x^4 + x^3 + x^2 + c`.
+sym_integral_poly(x: int, c: int) -> int = integral((t: int) -> 4 * t^3 + 3 * t^2 + 2 * t, x, c) test {
+  (0, 7) -> 7,
+  (2, 0) -> 28,
+  (3, 5) -> 122,
+}
+
+/// Verifies SI unit dimensional propagation across `m/s`, `m/s^2`, `N`, `J`, `W`, and kinetic energy.
+test_si_unit_propagation() -> bool {
+  m = 4.0 with units("kg");
+  a = 3.0 with units("m/s^2");
+  d = 5.0 with units("m");
+  t = 2.0 with units("s");
+  v = 6.0 with units("m/s");
+  f = newton_force(m, a);
+  w = mech_work(f, d);
+  p = avg_power(w, t);
+  ke = kinetic_energy(m, v);
+  approx(f without units("N"), 12.0, 1.0e-12)
+    && approx(w without units("J"), 60.0, 1.0e-12)
+    && approx(p without units("W"), 30.0, 1.0e-12)
+    && approx(ke without units("J"), 72.0, 1.0e-12)
+}
+
+/// Verifies symbolic `expand`, `simplify`, and chained `derivative` / `integral` identities.
+test_symbolic_expand_simplify_and_ftc() -> bool {
+  e_val = expand(cubic_rat, 3r);
+  s_val = simplify(cubic_rat, 3r);
+  orig = cubic_rat(3r);
+  // FTC check: integral of 3 * (t + 2)^2 from 0 to 2 equals (2 + 2)^3 - (0 + 2)^3 = 64 - 8 = 56
+  anti = integral((t: int) -> 3 * t^2 + 12 * t + 12);
+  ftc_diff = anti(2, 0) - anti(0, 0);
+  e_val == orig && s_val == orig && e_val == 125r && ftc_diff == 56
+}
+
+/// Verifies `jvp`, `vjp`, `grad`, and `hvp` agree with analytic velocity/acceleration on `traj_f64`.
+test_ad_jvp_vjp_grad_kinematics() -> bool {
+  t0 = 2.5;
+  (pos, vel_jvp) = jvp(traj_f64, t0, 1.0);
+  (pos_v, pb) = vjp(traj_f64, t0);
+  vel_vjp = pb(1.0);
+  vel_grad = grad(traj_f64, t0);
+  // Analytic derivative: 6*t^2 - 6*t + 5 at t = 2.5 => 27.5; second derivative: 12*t - 6 => 24.0
+  (_, acc_jvp) = jvp(grad(traj_f64), t0, 1.0);
+  acc_hvp = hvp(traj_f64, t0, 1.0);
+  approx(pos, pos_v, 1.0e-12)
+    && approx(vel_jvp, 27.5, 1.0e-12)
+    && approx(vel_vjp, 27.5, 1.0e-12)
+    && approx(vel_grad, 27.5, 1.0e-12)
+    && approx(acc_jvp, 24.0, 1.0e-12)
+    && approx(acc_hvp, 24.0, 1.0e-12)
+}
+
+/// Verifies affine temperature conversions (`degC <-> K`) preserve round-trips and delta differences.
+test_affine_unit_identities() -> bool {
+  c1 = 20.0 with units("degC");
+  c2 = 85.0 with units("degC");
+  k1 = c1.to("K");
+  k2 = c2.to("K");
+  rt1 = k1.to("degC") without units("degC");
+  delta_k = (k2 without units("K")) - (k1 without units("K"));
+  approx(rt1, 20.0, 1.0e-12) && approx(delta_k, 65.0, 1.0e-12)
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = count_ok(
+  [
+    test_si_unit_propagation(),
+    test_symbolic_expand_simplify_and_ftc(),
+    test_ad_jvp_vjp_grad_kinematics(),
+    test_affine_unit_identities(),
+  ],
+);

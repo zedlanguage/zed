@@ -1,0 +1,254 @@
+//! RFC/NIST test vectors for CRC-32, Adler-32, FNV-1a, Hex round-trips, ZigZag/Varint/RLE lossless
+//! compression round-trips, and constant-time equality/comparison.
+//!
+//! Covers:
+//! - Standard IEEE CRC-32 (`"123456789"` -> `0xCBF43926`), RFC 1950 Adler-32 (`"Wikipedia"` -> `0x11E60398`),
+//!   and FNV-1a 32-bit (`"foobar"` -> `0xBF9CF968`)
+//! - RFC 4648 Hex encode/decode lossless round-trips
+//! - ZigZag signed-to-unsigned bijection, LEB128 varint, and RLE lossless round-trips
+//! - Branchless constant-time byte-slice equality (`@cryptosafe`-style XOR fold)
+
+/// Computes standard IEEE CRC-32 (`0xEDB88320`) over byte array [bs].
+///
+/// ## Params
+/// - [bs]: Input byte slice (`0..=255`).
+///
+/// ## Returns
+/// Unsigned 32-bit CRC-32 checksum.
+crc32(bs: [int]) -> int {
+  raw = loop i {
+    initial crc = 4294967295;
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    c0 = bitXor(crc, bitAnd(b, 255));
+    crc' = loop k {
+      initial c = c0;
+      while k < 8;
+      c' = if bitAnd(c, 1) == 1 then bitXor(shr(c, 1), 3988292384) else shr(c, 1);
+      c'
+    };
+    crc'
+  };
+  bitXor(raw, 4294967295)
+} test { [] -> 0, [49, 50, 51, 52, 53, 54, 55, 56, 57] -> 3421780262 }
+
+/// Computes RFC 1950 Adler-32 checksum over byte array [bs].
+///
+/// ## Params
+/// - [bs]: Input byte slice (`0..=255`).
+///
+/// ## Returns
+/// Unsigned 32-bit Adler-32 checksum.
+adler32(bs: [int]) -> int {
+  st = loop i {
+    initial .s1 = 1;
+    initial .s2 = 0;
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    ns1 = (s1 + bitAnd(b, 255)) mod 65521;
+    s1' = ns1;
+    s2' = (s2 + ns1) mod 65521;
+  };
+  st.s2 * 65536 + st.s1
+} test { [] -> 1, [87, 105, 107, 105, 112, 101, 100, 105, 97] -> 300286872 }
+
+/// Computes 32-bit FNV-1a hash (`offset = 0x811C9DC5`, `prime = 0x01000193`) over [bs].
+///
+/// ## Params
+/// - [bs]: Input byte slice (`0..=255`).
+///
+/// ## Returns
+/// Unsigned 32-bit FNV-1a digest.
+fnv1a_32(bs: [int]) -> int = loop i {
+  initial h = 2166136261;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> 0;
+  h' = bitAnd(bitXor(h, bitAnd(b, 255)) * 16777619, 4294967295);
+  h'
+} test { [] -> 2166136261, [102, 111, 111, 98, 97, 114] -> 3214735720 }
+
+/// ZigZag encodes a signed integer [n] into a non-negative integer (`0 -> 0, -1 -> 1, 1 -> 2, ...`).
+///
+/// ## Params
+/// - [n]: Signed integer.
+///
+/// ## Returns
+/// Non-negative ZigZag code.
+zigzag_encode(n: int) -> int[0..] = if n >= 0 then n * 2 else -n * 2 - 1 test {
+  0 -> 0,
+  -1 -> 1,
+  1 -> 2,
+  -2 -> 3,
+  2 -> 4,
+}
+
+/// ZigZag decodes a non-negative integer [u] back to a signed integer.
+///
+/// ## Params
+/// - [u]: Non-negative ZigZag code.
+///
+/// ## Returns
+/// Original signed integer.
+zigzag_decode(u: int[0..]) -> int = if u mod 2 == 0 then u div 2 else -((u + 1) div 2) test {
+  0 -> 0,
+  1 -> -1,
+  2 -> 1,
+  3 -> -2,
+  4 -> 2,
+}
+
+/// Encodes a non-negative integer [v] using unsigned LEB128 varint framing.
+///
+/// ## Params
+/// - [v]: Non-negative integer.
+///
+/// ## Returns
+/// LEB128 byte array.
+leb128_encode(v: int[0..]) -> [int] = if v < 128 { [v] } else {
+  loop {
+    initial .rem = v;
+    initial .out: [int] = [];
+    initial .done = false;
+    while !done;
+    lo = bitAnd(rem, 127);
+    nxt = shr(rem, 7);
+    out' = out.push(if nxt > 0 then bitOr(lo, 128) else lo);
+    rem' = nxt;
+    done' = nxt == 0;
+  }.out
+};
+
+/// Decodes an unsigned LEB128 byte slice [bs].
+///
+/// ## Params
+/// - [bs]: LEB128 encoded bytes.
+///
+/// ## Returns
+/// Decoded non-negative integer.
+leb128_decode(bs: [int]) -> int[0..] = loop i {
+  initial .acc: int[0..] = 0;
+  initial .shift: int[0..] = 0;
+  initial .done = false;
+  while !done && i < bs.len;
+  b = bs[i] else #outOfBounds -> 0;
+  term = shl(bitAnd(b, 127), shift);
+  acc' = if term >= 0 then acc + term else acc;
+  shift' = shift + 7;
+  done' = bitAnd(b, 128) == 0;
+}.acc;
+
+/// Encodes a byte slice [bs] as lowercase hexadecimal ASCII bytes (`2 * bs.len` bytes).
+///
+/// ## Params
+/// - [bs]: Input byte array (`0..=255`).
+///
+/// ## Returns
+/// Hex ASCII byte array.
+hex_encode_bytes(bs: [int]) -> [int] {
+  nib(v: int) -> int = if v < 10 then 48 + v else 87 + v;
+  loop i {
+    initial out: [int] = [];
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    out' = out.push(nib(shr(b, 4))).push(nib(bitAnd(b, 15)));
+    out'
+  }
+}
+
+/// Decodes a lowercase hexadecimal ASCII byte array [hs] back to raw bytes.
+///
+/// ## Params
+/// - [hs]: Even-length hex ASCII byte array.
+///
+/// ## Returns
+/// Decoded raw byte array.
+hex_decode_bytes(hs: [int]) -> [int] {
+  un(c: int) -> int = if c >= 48 && c <= 57 then c - 48 else c - 87;
+  loop i {
+    initial out: [int] = [];
+    while i * 2 + 1 < hs.len;
+    hi = un(hs[i * 2] else #outOfBounds -> 48);
+    lo = un(hs[i * 2 + 1] else #outOfBounds -> 48);
+    out' = out.push(hi * 16 + lo);
+    out'
+  }
+}
+
+/// Encodes a byte slice [bs] with lossless Run-Length Encoding (`[count, value, ...]`).
+///
+/// ## Params
+/// - [bs]: Input byte array.
+///
+/// ## Returns
+/// Alternating `(count, byte)` flat array.
+rle_encode(bs: [int]) -> [int] = if bs.len == 0 { [] } else {
+  st = loop i {
+    initial .cur = bs[0] else #outOfBounds -> 0;
+    initial .cnt = 1;
+    initial .out: [int] = [];
+    while i + 1 < bs.len;
+    nxt = bs[i + 1] else #outOfBounds -> 0;
+    same = nxt == cur;
+    out' = if same then out else out.push(cnt).push(cur);
+    cur' = if same then cur else nxt;
+    cnt' = if same then cnt + 1 else 1;
+  };
+  st.out.push(st.cnt).push(st.cur)
+};
+
+/// Decodes an RLE-encoded flat array [enc] back to the original byte slice.
+///
+/// ## Params
+/// - [enc]: Alternating `(count, byte)` flat array.
+///
+/// ## Returns
+/// Restored byte slice.
+rle_decode(enc: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i * 2 + 1 < enc.len;
+  cnt = enc[i * 2] else #outOfBounds -> 0;
+  val = enc[i * 2 + 1] else #outOfBounds -> 0;
+  out' = loop k {
+    initial acc = out;
+    while k < cnt;
+    acc' = acc.push(val);
+    acc'
+  };
+  out'
+};
+
+/// Branchless constant-time byte-slice equality returning `true` iff [a] and [b] match identically.
+///
+/// ## Params
+/// - [a]: First byte slice.
+/// - [b]: Second byte slice.
+///
+/// ## Returns
+/// `true` iff equal length and zero XOR difference across all positions.
+ct_bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  diff = loop i {
+    initial acc = 0;
+    while i < a.len;
+    av = a[i] else #outOfBounds -> 0;
+    bv = b[i] else #outOfBounds -> 0;
+    acc' = bitOr(acc, bitXor(av, bv));
+    acc'
+  };
+  diff == 0
+};
+
+/// Verifies ZigZag + LEB128 varint round-trip, Hex round-trip, RLE round-trip, and CT equality.
+test_codecs_compression_and_ct_eq() -> bool {
+  zz_probes = [0, -1, 1, -64, 63, -100000, 999999];
+  zz_bad = zz_probes.where(x -> zigzag_decode(leb128_decode(leb128_encode(zigzag_encode(x)))) != x);
+  raw = [0, 15, 16, 171, 205, 255];
+  hex_ok = hex_decode_bytes(hex_encode_bytes(raw)) == raw;
+  rep = [7, 7, 7, 7, 2, 9, 9, 9, 0, 0];
+  enc = rle_encode(rep);
+  rle_ok = rle_decode(enc) == rep && enc.len < rep.len;
+  ct_ok = ct_bytes_eq(raw, raw) && !ct_bytes_eq(raw, [0, 15, 16, 171, 205, 254]);
+  zz_bad.len == 0 && hex_ok && rle_ok && ct_ok
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [test_codecs_compression_and_ct_eq()].where(b -> b).len;

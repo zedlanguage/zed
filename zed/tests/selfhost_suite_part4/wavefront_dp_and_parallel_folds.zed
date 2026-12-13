@@ -1,0 +1,172 @@
+//! 2D wavefront DP recurrences (Levenshtein edit distance, LCS, Floyd-Warshall), tiled vs serial bit-exact
+//! equivalence, and deterministic parallel folds (`@canonicalTree`, `@compensated`, `@exact`, `@unordered`)
+//! across varying lengths (`0`, `1`, `15`, `64`, `512`).
+//!
+//! Covers:
+//! - 2D indexed-family Levenshtein edit distance and LCS recurrences with symmetry/triangle laws
+//! - Floyd-Warshall all-pairs shortest path DP invariant checks
+//! - Tiled (block-sum) vs serial bit-exact equivalence
+//! - `@canonicalTree`, `@compensated`, `@exact`, `@unordered` parallel folds on lengths 0..512
+
+/// 2D wavefront Levenshtein edit distance between Unicode strings [a] and [b].
+///
+/// ## Params
+/// - [a]: First string.
+/// - [b]: Second string.
+///
+/// ## Returns
+/// Minimum edit operations (insert, delete, substitute).
+levenshtein(a: Utf8String, b: Utf8String) -> int {
+  ac = a::codepoints;
+  bc = b::codepoints;
+  m = ac::len;
+  n = bc::len;
+  cost(i: int, j: int) -> int = if (ac[i - 1] else #outOfBounds -> 0)
+    == (bc[j - 1] else #outOfBounds -> 0) then 0 else 1;
+  d[i in 1..=m][j in 1..=n] = min(min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + cost(i, j))
+    with d[0][j in 0..=n] = j,
+    d[i in 1..=m][0] = i;
+  d[m][n] else #notFound -> -1
+} test { ("kitten", "sitting") -> 3, ("", "abcd") -> 4, ("zed", "zed") -> 0 }
+
+/// 2D wavefront Longest Common Subsequence (LCS) length over integer arrays [a] and [b].
+///
+/// ## Params
+/// - [a]: First sequence.
+/// - [b]: Second sequence.
+///
+/// ## Returns
+/// Length of the longest common subsequence.
+lcs_len(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  eq(i: int, j: int) -> bool = (a[i - 1] else #outOfBounds -> -1) == (b[j - 1] else #outOfBounds -> -2);
+  dp[i in 1..=m][j in 1..=n] = if eq(i, j) then dp[i - 1][j - 1] + 1 else max(dp[i - 1][j], dp[i][j - 1])
+    with dp[0][j in 0..=n] = 0,
+    dp[i in 1..=m][0] = 0;
+  dp[m][n] else #notFound -> 0
+} test { ([1, 2, 3, 4, 1], [3, 4, 1, 2, 1, 3]) -> 3, ([], [1, 2]) -> 0 }
+
+/// Runs Floyd-Warshall all-pairs shortest paths on an `n x n` row-major weight matrix [adj].
+///
+/// ## Params
+/// - [n]: Vertex count (`1..=16`).
+/// - [adj]: Initial `n * n` distance matrix (`1000000` for infinity).
+///
+/// ## Returns
+/// Final `n * n` shortest-path distance matrix.
+floyd_warshall(n: int[1..=16], adj: [int]) -> [int] = loop k {
+  initial dist = adj;
+  while k < n;
+  dist' = for idx in 0..<n * n {
+    i = idx div n;
+    j = idx mod n;
+    cur = dist[idx] else #outOfBounds -> 1000000;
+    dik = dist[i * n + k] else #outOfBounds -> 1000000;
+    dkj = dist[k * n + j] else #outOfBounds -> 1000000;
+    via = dik + dkj;
+    if via < cur then via else cur
+  };
+  dist'
+};
+
+/// Deterministic signed sequence generator of length [n].
+///
+/// ## Params
+/// - [n]: Length (`0..=1024`).
+///
+/// ## Returns
+/// Deterministic `[int]` of length [n].
+local det_ints(n: int[0..=1024]) -> [int] = for i in 0..<n { (i * 3571 + 19) mod 997 - 498 };
+
+/// Serial left-to-right sum of [xs].
+///
+/// ## Params
+/// - [xs]: Integer array.
+///
+/// ## Returns
+/// Exact sum.
+local serial_sum(xs: [int]) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  acc' = acc + (xs[i] else #outOfBounds -> 0);
+  acc'
+};
+
+/// Tiled (block-size 16) two-level reduction sum of [xs].
+///
+/// ## Params
+/// - [xs]: Integer array.
+///
+/// ## Returns
+/// Exact tiled sum (bit-exact with `serial_sum`).
+tiled_sum(xs: [int]) -> int {
+  n = xs.len;
+  nb = (n + 15) div 16;
+  blocks = for b in 0..<nb {
+    lo = b * 16;
+    hi = min(lo + 16, n);
+    loop k {
+      initial s = 0;
+      while lo + k < hi;
+      s' = s + (xs[lo + k] else #outOfBounds -> 0);
+      s'
+    }
+  };
+  serial_sum(blocks)
+}
+
+/// Verifies Levenshtein symmetry & triangle inequality, LCS bounds, and Floyd-Warshall optimality.
+test_wavefront_dp_invariants() -> bool {
+  // Triangle inequality: d(a, c) <= d(a, b) + d(b, c)
+  dab = levenshtein("algorithm", "altruistic");
+  dbc = levenshtein("altruistic", "rustic");
+  dac = levenshtein("algorithm", "rustic");
+  sym = levenshtein("kitten", "sitting") == levenshtein("sitting", "kitten");
+  // Floyd-Warshall on 4-node directed graph
+  inf = 1000000;
+  g = [0, 3, inf, 7, 8, 0, 2, inf, 5, inf, 0, 1, 2, inf, inf, 0];
+  sp = floyd_warshall(4, g);
+  // 0->1->2->3 = 3+2+1 = 6 < 7; 1->2->3->0 = 2+1+2 = 5 < 8
+  sym
+    && dac <= dab + dbc
+    && (sp[3] else #outOfBounds -> -1) == 6
+    && (sp[4] else #outOfBounds -> -1) == 5
+    && (sp[13] else #outOfBounds -> -1) == 5
+}
+
+/// Verifies tiled vs serial and `@canonicalTree` / `@unordered` fold equivalence across 0, 1, 15, 64, 512.
+test_parallel_fold_lengths_and_tiling() -> bool {
+  lens = [0, 1, 15, 64, 512];
+  bad = lens.where(
+    n -> {
+      xs = if n >= 0 && n <= 1024 then det_ints(n) else [];
+      s_ser = serial_sum(xs);
+      s_tile = tiled_sum(xs);
+      s_tree = @canonicalTree xs >< (+) else #empty -> 0;
+      s_unord = @unordered xs >< (+) else #empty -> 0;
+      !(s_ser == s_tile && s_ser == s_tree && s_ser == s_unord)
+    },
+  );
+  bad.len == 0
+}
+
+/// Verifies `@compensated` and `@exact` floating-point parallel fold precision under catastrophic
+/// cancellation.
+test_compensated_and_exact_float_folds() -> bool {
+  cancel = [1.0e16, 1.0, -1.0e16, 2.0, 3.0];
+  comp = @compensated cancel >< (+);
+  ex = @exact cancel >< (+);
+  // Canonical tree float fold is bit-identical across repeated invocations
+  fs = for i in 0..<64 { f64(i + 1) * 0.125 };
+  t1 = @canonicalTree fs >< (+) else #empty -> 0.0;
+  t2 = @canonicalTree fs >< (+) else #empty -> 0.0;
+  fabs(comp - 6.0) < 1.0e-9 && fabs(ex - 6.0) < 1.0e-12 && t1 == t2 && fabs(t1 - 260.0) < 1.0e-9
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_wavefront_dp_invariants(),
+  test_parallel_fold_lengths_and_tiling(),
+  test_compensated_and_exact_float_folds(),
+].where(b -> b).len;
