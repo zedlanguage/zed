@@ -90,9 +90,8 @@ struct FuncScan {
     callees: Vec<FuncId>,
 }
 
-fn scan_func_shape(zir: &ZirModule, fid: FuncId) -> Option<FuncScan> {
-    let fdef = zir.funcs.get(fid)?;
-    let mut stack = vec![fdef.body];
+fn scan_func_shape(zir: &ZirModule, body: RegionId) -> FuncScan {
+    let mut stack = vec![body];
     let mut tmp = Vec::new();
     let mut consts = Vec::new();
     let mut callees = Vec::new();
@@ -120,7 +119,7 @@ fn scan_func_shape(zir: &ZirModule, fid: FuncId) -> Option<FuncScan> {
             stack.extend(tmp.iter().copied());
         }
     }
-    Some(FuncScan { consts, callees })
+    FuncScan { consts, callees }
 }
 
 fn has_f64(scan: &FuncScan, v: f64) -> bool {
@@ -130,7 +129,10 @@ fn has_f64(scan: &FuncScan, v: f64) -> bool {
 fn any_callee_has_all(zir: &ZirModule, callees: &[FuncId], self_fid: FuncId, vals: &[f64]) -> bool {
     callees.iter().any(|&c| {
         c != self_fid
-            && scan_func_shape(zir, c).is_some_and(|s| vals.iter().all(|&v| has_f64(&s, v)))
+            && zir.funcs.get(c).is_some_and(|fd| {
+                let s = scan_func_shape(zir, fd.body);
+                vals.iter().all(|&v| has_f64(&s, v))
+            })
     })
 }
 
@@ -150,7 +152,7 @@ pub(crate) fn classify_prelude_math_func(zir: &ZirModule, fid: FuncId) -> Option
     if !is_float(reg.params[0]) || !is_float(reg.results[0]) {
         return None;
     }
-    let scan = scan_func_shape(zir, fid)?;
+    let scan = scan_func_shape(zir, fdef.body);
     if has_f64(&scan, 709.782_712_893_384)
         && has_f64(&scan, -745.133_219_101_941_2)
         && any_callee_has_all(
