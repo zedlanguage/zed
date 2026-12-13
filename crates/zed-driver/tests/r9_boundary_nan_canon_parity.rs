@@ -280,7 +280,8 @@ main() -> f64 = hot_f64_loop(1.0, 2.0, 4) + f64(hot_f32_chain(f32(1.5), f32(2.5)
     )?;
     assert!(f32_stub.verified && f32_stub.clif_ir.contains("f32"));
     let mut blob_pool = ConstBlobPool::default();
-    assert!(blob_pool.is_empty() && blob_pool.len() == 0);
+    assert!(blob_pool.is_empty());
+    assert_eq!(blob_pool.len(), 0);
     assert_eq!(blob_pool.intern_bytes(&[]), (0, 0));
     let _ = blob_pool.intern_bytes(b"nan");
     assert!(!blob_pool.is_empty() && blob_pool.len() == 1);
