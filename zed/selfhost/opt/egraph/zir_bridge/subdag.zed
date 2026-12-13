@@ -2,6 +2,8 @@
 //! `Gamma` branch regions.
 //!
 //! Mirrors: crates/zed-opt/src/egraph/zir_bridge/subdag.rs
+//!
+//! Mirrors: crates/zed-opt/src/egraph/zir_bridge/subdag_lower.rs
 
 import opt.egraph.zir_bridge.types.{zir_type_scalar_tag, zty_is_scalar};
 

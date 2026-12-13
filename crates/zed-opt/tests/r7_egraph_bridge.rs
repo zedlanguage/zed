@@ -1035,5 +1035,54 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
         lower_pure_subdag_to_egraph(&m, &missing_root, &mut eg4, false),
         Err(ZirBridgeError::UnsupportedNode { .. })
     ));
+
+    // Cover max_subdag_nodes cap, nested Theta/Gamma region cap, and missing splice region.
+    let _ = extract_pure_subdags_in_region(
+        &m,
+        r,
+        SubdagConfig {
+            max_subdag_nodes: 1,
+            ..cfg
+        },
+    );
+    let mut b_nest = ModuleBuilder::new();
+    let (_, rn, pn) =
+        b_nest.begin_function(it.intern("nest"), &[ParamSpec::new(fb.clone())], true, sp)?;
+    let (gb0, _) = b_nest.create_region(zed_zir::RegionKind::GammaBranch, &[])?;
+    let (_, c0) = b_nest.emit_const(gb0, ConstVal::Int(Int::from(0i64)), fi.clone(), sp)?;
+    b_nest.set_region_results(gb0, &[c0])?;
+    let (gb1, _) = b_nest.create_region(zed_zir::RegionKind::GammaBranch, &[])?;
+    let (_, c1n) = b_nest.emit_const(gb1, ConstVal::Int(Int::from(1i64)), fi.clone(), sp)?;
+    b_nest.set_region_results(gb1, &[c1n])?;
+    let (_, gout) = b_nest.emit_gamma(rn, pn[0], &[], &[gb0, gb1], &[fi.clone()], sp)?;
+    let (tb, tps) = b_nest.create_region(
+        zed_zir::RegionKind::ThetaBody,
+        &[ParamSpec::new(fi.clone())],
+    )?;
+    let (_, cf) = b_nest.emit_const(tb, ConstVal::Bool(false), fb, sp)?;
+    b_nest.set_region_results(tb, &[cf, tps[0]])?;
+    let (_, tout) = b_nest.emit_theta(rn, tb, &[gout[0]], &[fi], sp)?;
+    b_nest.set_region_results(rn, &[tout[0]])?;
+    let mn = b_nest.finish();
+    assert_eq!(collect_nested_regions(&mn, rn, 1).len(), 1);
+    assert_eq!(collect_nested_regions(&mn, rn, 8).len(), 4);
+
+    let dummy_dag = ExtractedDag {
+        nodes: vec![ExtractedNode::IntConst(0)],
+        root: ExtractedId(0),
+        total_tree_cost: 1,
+        total_dag_cost: 1,
+    };
+    let bad_rep = zed_opt::egraph::zir_bridge::SubdagReplacement {
+        region: RegionId(99_999),
+        root_node: sds[0].root_node,
+        root_value: sds[0].root_value,
+        root_type: ZirType::Int,
+        var_values: vec![],
+        var_types: vec![],
+        extracted: &dummy_dag,
+        span: sp,
+    };
+    let _ = splice_extracted_subdags_into_module(&m, &[bad_rep], &it);
     Ok(())
 }

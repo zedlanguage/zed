@@ -246,7 +246,7 @@ mod tests {
         let m2 = b2.finish();
         assert!(run_subdag_pass(&m2, &[(fid2, false)], &cfg, &it, &mut acc)?.is_none());
         let mut tiny_cfg = cfg;
-        tiny_cfg.converge.limits.max_enodes = 1;
+        tiny_cfg.converge.limits.max_nodes = 1;
         assert!(run_subdag_pass(&m, &[(fid, false)], &tiny_cfg, &it, &mut acc)?.is_none());
         Ok(())
     }

@@ -14,6 +14,10 @@
 
 #![forbid(unsafe_code)]
 
+#[expect(dead_code, reason = "shared selfhost opt test helper")]
+#[path = "r8_selfhost_port_opt/helpers.rs"]
+mod opt_helpers;
+
 use std::error::Error;
 
 use zed_codegen::{OptLevel, dump_module_clif};
@@ -345,4 +349,17 @@ main() -> f64 = ieee_loop(5);
         }
     }
     assert_4way("wave_o4b_subdag_fp_4way", fp_src, "f64:0x0000000000000000")
+}
+
+#[test]
+fn selfhost_subdag_runtime_parity() -> Result<(), Box<dyn Error>> {
+    let glue = r#"
+import opt.egraph.zir_bridge.subdag.{subdag_config_default};
+main() -> int = subdag_config_default().max_subdag_nodes;
+"#;
+    assert_eq!(
+        opt_helpers::run_staged_jit("wave_o4b_subdag_sh", glue)?,
+        "128"
+    );
+    Ok(())
 }
