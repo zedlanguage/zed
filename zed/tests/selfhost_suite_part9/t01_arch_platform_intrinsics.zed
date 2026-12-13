@@ -1,0 +1,332 @@
+//! Arch/platform intrinsics, 7-target ABI descriptors, symlink-safe path confinement, UTF-8 / UTF-16LE codec
+//! round-trip & invalid-sequence negative controls, and PE runtime subsystem pruning (`PortCaps = []`,
+//! mirrors `r10_arch_platform_intrinsics`).
+
+/// Target IDs for the 7 canonical supported deployment targets.
+TGT_LINUX_X64 = 0;
+
+/// Target ID: Linux ARM64.
+TGT_LINUX_ARM64 = 1;
+
+/// Target ID: macOS x86-64.
+TGT_MACOS_X64 = 2;
+
+/// Target ID: macOS ARM64.
+TGT_MACOS_ARM64 = 3;
+
+/// Target ID: Windows x86-64.
+TGT_WIN_X64 = 4;
+
+/// Target ID: Windows ARM64.
+TGT_WIN_ARM64 = 5;
+
+/// Target ID: WebAssembly 32-bit WASI.
+TGT_WASM32_WASI = 6;
+
+/// Binary container format tag: ELF64.
+FMT_ELF64 = 1;
+
+/// Binary container format tag: Mach-O 64.
+FMT_MACHO64 = 2;
+
+/// Binary container format tag: PE32+.
+FMT_PE32P = 3;
+
+/// Binary container format tag: Wasm32.
+FMT_WASM32 = 4;
+
+/// Calling convention tag: System V AMD64.
+ABI_SYSV_X64 = 1;
+
+/// Calling convention tag: AAPCS64.
+ABI_AAPCS64 = 2;
+
+/// Calling convention tag: Darwin ARM64.
+ABI_DARWIN_ARM64 = 3;
+
+/// Calling convention tag: Win64 x86-64.
+ABI_WIN64_X64 = 4;
+
+/// Calling convention tag: Win64 ARM64.
+ABI_WIN64_ARM64 = 5;
+
+/// Calling convention tag: Wasm C ABI.
+ABI_WASM_C = 6;
+
+/// Static ABI and platform descriptor for one of the 7 supported targets.
+///
+/// ## Fields
+/// - [id]: Target index (`0..=6`).
+/// - [ptr_bytes]: Pointer size in bytes (`4` or `8`).
+/// - [stack_align]: Required stack alignment in bytes (`16`).
+/// - [red_zone]: Red-zone size in bytes (`128` on SysV x64 / Darwin ARM64, else `0`).
+/// - [shadow_space]: Home/shadow space in bytes (`32` on Win64 x64, else `0`).
+/// - [obj_fmt]: Container format tag (`FMT_ELF64..FMT_WASM32`).
+/// - [abi]: Calling convention tag (`ABI_SYSV_X64..ABI_WASM_C`).
+/// - [page_bytes]: Default virtual memory page size in bytes.
+/// - [has_threads]: `true` when OS threads are supported.
+struct TargetAbi {
+  id: int,
+  ptr_bytes: int,
+  stack_align: int,
+  red_zone: int,
+  shadow_space: int,
+  obj_fmt: int,
+  abi: int,
+  page_bytes: int,
+  has_threads: bool,
+}
+
+/// PE specialization plan after pruning unused runtime subsystems for a target.
+///
+/// ## Fields
+/// - [keep_locks]: `true` iff mutex/atomic synchronization code is retained.
+/// - [keep_unwind]: `true` iff native DWARF/SEH unwind tables are retained.
+/// - [keep_utf16_bridge]: `true` iff Windows UTF-16LE OS bridge is retained.
+/// - [pruned_count]: Number of runtime subsystems pruned at compile time.
+struct RuntimePrunePlan { keep_locks: bool, keep_unwind: bool, keep_utf16_bridge: bool, pruned_count: int }
+
+/// Safe array lookup returning [def] on out-of-bounds access.
+local gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Constructs a [TargetAbi] record from compact positional arguments.
+local mk_abi(
+  id: int,
+  ptr_bytes: int,
+  red_zone: int,
+  shadow_space: int,
+  obj_fmt: int,
+  abi: int,
+  page_bytes: int,
+  has_threads: bool,
+) -> TargetAbi = TargetAbi(
+  id:,
+  ptr_bytes:,
+  stack_align: 16,
+  red_zone:,
+  shadow_space:,
+  obj_fmt:,
+  abi:,
+  page_bytes:,
+  has_threads:,
+);
+
+/// Returns the canonical [TargetAbi] descriptor for target [id], or `#unknownTarget`.
+target_abi(id: int) -> TargetAbi | #unknownTarget = if id == TGT_LINUX_X64 {
+  mk_abi(id, 8, 128, 0, FMT_ELF64, ABI_SYSV_X64, 4096, true)
+} else if id == TGT_LINUX_ARM64 { mk_abi(id, 8, 0, 0, FMT_ELF64, ABI_AAPCS64, 4096, true) } else if id
+  == TGT_MACOS_X64 { mk_abi(id, 8, 128, 0, FMT_MACHO64, ABI_SYSV_X64, 4096, true) } else if id
+  == TGT_MACOS_ARM64 { mk_abi(id, 8, 128, 0, FMT_MACHO64, ABI_DARWIN_ARM64, 16384, true) } else if id
+  == TGT_WIN_X64 { mk_abi(id, 8, 0, 32, FMT_PE32P, ABI_WIN64_X64, 4096, true) } else if id == TGT_WIN_ARM64 {
+  mk_abi(id, 8, 0, 0, FMT_PE32P, ABI_WIN64_ARM64, 4096, true)
+} else if id == TGT_WASM32_WASI { mk_abi(id, 4, 0, 0, FMT_WASM32, ABI_WASM_C, 65536, false) } else {
+  #unknownTarget
+};
+
+/// Path segment confinement check (`>0` segment, `-1` `..`, `-2` symlink hop, `-3` `/`, `-4` NUL).
+confine_path_tokens(tokens: [int], max_symlink_hops: int) -> int | #pathEscape | #invalidPath {
+  res = loop i {
+    initial .depth = 0;
+    initial .hops = 0;
+    initial .err = 0;
+    while i < tokens.len && err == 0;
+    tok = gi(tokens, i, 0);
+    if tok == -4 || tok == -3 {
+      err' = 1;
+    } else if tok == -1 {
+      if depth == 0 {
+        err' = 2;
+      } else {
+        depth' = depth - 1;
+      };
+    } else if tok == -2 {
+      if hops + 1 > max_symlink_hops {
+        err' = 2;
+      } else {
+        hops' = hops + 1;
+      };
+    } else if tok > 0 {
+      depth' = depth + 1;
+    };
+  };
+  if res.err == 1 { #invalidPath } else if res.err == 2 { #pathEscape } else { res.depth }
+} test {
+  ([1, 2, -1, 3], 4) -> 2,
+  ([1, -1, -1], 4) -> #pathEscape,
+  ([-3, 1], 4) -> #invalidPath,
+  ([1, -4, 2], 4) -> #invalidPath,
+  ([1, -2, -2, -2], 2) -> #pathEscape,
+}
+
+/// Encodes a Unicode scalar value [cp] into UTF-8 bytes, rejecting surrogates and `> 0x10FFFF`.
+encode_utf8_cp(cp: int) -> [int] | #invalidScalar = if cp < 0 || cp > 1114111 || cp >= 55296 && cp <= 57343 {
+  #invalidScalar
+} else if cp <= 127 { [cp] } else if cp <= 2047 {
+  [bitOr(192, shr(cp, 6)), bitOr(128, bitAnd(cp, 63))]
+} else if cp <= 65535 {
+  [bitOr(224, shr(cp, 12)), bitOr(128, bitAnd(shr(cp, 6), 63)), bitOr(128, bitAnd(cp, 63))]
+} else {
+  [
+    bitOr(240, shr(cp, 18)),
+    bitOr(128, bitAnd(shr(cp, 12), 63)),
+    bitOr(128, bitAnd(shr(cp, 6), 63)),
+    bitOr(128, bitAnd(cp, 63)),
+  ]
+};
+
+/// Decodes a single UTF-8 byte sequence [bs] into its Unicode scalar, rejecting overlongs and surrogates.
+decode_utf8_cp(bs: [int]) -> int | #invalidUtf8 {
+  n = bs.len;
+  b0 = gi(bs, 0, -1);
+  if n == 1 && b0 >= 0 && b0 <= 127 { b0 } else if n == 2 && b0 >= 194 && b0 <= 223 {
+    b1 = gi(bs, 1, -1);
+    if bitAnd(b1, 192) != 128 { #invalidUtf8 } else { bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63)) }
+  } else if n == 3 && b0 >= 224 && b0 <= 239 {
+    b1 = gi(bs, 1, -1);
+    b2 = gi(bs, 2, -1);
+    cp = bitOr(bitOr(shl(bitAnd(b0, 15), 12), shl(bitAnd(b1, 63), 6)), bitAnd(b2, 63));
+    if bitAnd(b1, 192) != 128 || bitAnd(b2, 192) != 128 || cp < 2048 || cp >= 55296 && cp <= 57343 {
+      #invalidUtf8
+    } else { cp }
+  } else if n == 4 && b0 >= 240 && b0 <= 244 {
+    b1 = gi(bs, 1, -1);
+    b2 = gi(bs, 2, -1);
+    b3 = gi(bs, 3, -1);
+    cp = bitOr(
+      bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12)),
+      bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)),
+    );
+    if bitAnd(b1, 192) != 128
+      || bitAnd(b2, 192) != 128
+      || bitAnd(b3, 192) != 128
+      || cp < 65536
+      || cp > 1114111 { #invalidUtf8 } else { cp }
+  } else { #invalidUtf8 }
+}
+
+/// Encodes a Unicode scalar [cp] into UTF-16LE bytes (2 bytes BMP, 4 bytes surrogate pair).
+encode_utf16le_cp(cp: int) -> [int] | #invalidScalar = if cp < 0
+  || cp > 1114111
+  || cp >= 55296 && cp <= 57343 { #invalidScalar } else if cp <= 65535 {
+  [bitAnd(cp, 255), bitAnd(shr(cp, 8), 255)]
+} else {
+  u = cp - 65536;
+  hi = 55296 + shr(u, 10);
+  lo = 56320 + bitAnd(u, 1023);
+  [bitAnd(hi, 255), bitAnd(shr(hi, 8), 255), bitAnd(lo, 255), bitAnd(shr(lo, 8), 255)]
+};
+
+/// Decodes a UTF-16LE byte sequence [bs] into its Unicode scalar, rejecting unpaired surrogates.
+decode_utf16le_cp(bs: [int]) -> int | #invalidUtf16 {
+  n = bs.len;
+  if n == 2 {
+    u0 = bitOr(gi(bs, 0, 0), shl(gi(bs, 1, 0), 8));
+    if u0 >= 55296 && u0 <= 57343 { #invalidUtf16 } else { u0 }
+  } else if n == 4 {
+    hi = bitOr(gi(bs, 0, 0), shl(gi(bs, 1, 0), 8));
+    lo = bitOr(gi(bs, 2, 0), shl(gi(bs, 3, 0), 8));
+    if hi < 55296 || hi > 56319 || lo < 56320 || lo > 57343 { #invalidUtf16 } else {
+      65536 + shl(hi - 55296, 10) + (lo - 56320)
+    }
+  } else { #invalidUtf16 }
+}
+
+/// Computes the compile-time PE runtime pruning plan for [abi] and [single_core].
+prune_runtime_for_target(abi: TargetAbi, single_core: bool) -> RuntimePrunePlan {
+  keep_locks = abi.has_threads && !single_core;
+  keep_unwind = abi.obj_fmt != FMT_WASM32;
+  keep_utf16 = abi.obj_fmt == FMT_PE32P;
+  pruned = (if keep_locks then 0 else 1) + (if keep_unwind then 0 else 1) + (if keep_utf16 then 0 else 1);
+  RuntimePrunePlan(keep_locks:, keep_unwind:, keep_utf16_bridge: keep_utf16, pruned_count: pruned)
+}
+
+/// Verifies all 7 canonical target ABI descriptors and fail-closed unknown target handling.
+test_seven_target_abi_descriptors() -> bool {
+  ok_all = loop id {
+    initial .ok = true;
+    while id < 7 && ok;
+    d = target_abi(id)
+      else #unknownTarget -> TargetAbi(
+        id: -1,
+        ptr_bytes: 0,
+        stack_align: 0,
+        red_zone: -1,
+        shadow_space: -1,
+        obj_fmt: 0,
+        abi: 0,
+        page_bytes: 0,
+        has_threads: false,
+      );
+    want_ptr = if id == TGT_WASM32_WASI then 4 else 8;
+    ok' = d.id == id && d.ptr_bytes == want_ptr && d.stack_align == 16 && d.page_bytes >= 4096;
+  }.ok;
+  win_shadow = match target_abi(TGT_WIN_X64) {
+    #unknownTarget -> false,
+    t -> t.shadow_space == 32 && t.red_zone == 0 && t.obj_fmt == FMT_PE32P,
+  };
+  mac_arm = match target_abi(TGT_MACOS_ARM64) {
+    #unknownTarget -> false,
+    t -> t.page_bytes == 16384 && t.red_zone == 128 && t.obj_fmt == FMT_MACHO64,
+  };
+  neg_unknown = match target_abi(99) { #unknownTarget -> true, _ -> false };
+  ok_all && win_shadow && mac_arm && neg_unknown
+}
+
+/// Verifies UTF-8 and UTF-16LE round-trip parity across BMP + astral scalars and negative controls.
+test_utf8_and_utf16le_codec_and_negatives() -> bool {
+  samples = [0, 65, 127, 128, 233, 2047, 2048, 8364, 65535, 65536, 128640, 1114111];
+  rt_ok = loop i {
+    initial .ok = true;
+    while i < samples.len && ok;
+    cp = gi(samples, i, 0);
+    u8 = encode_utf8_cp(cp) else #invalidScalar -> [];
+    u16 = encode_utf16le_cp(cp) else #invalidScalar -> [];
+    d8 = decode_utf8_cp(u8) else #invalidUtf8 -> -1;
+    d16 = decode_utf16le_cp(u16) else #invalidUtf16 -> -1;
+    ok' = d8 == cp && d16 == cp;
+  }.ok;
+  neg_overlong = decode_utf8_cp([192, 128]) == #invalidUtf8;
+  neg_surr_u8 = encode_utf8_cp(55296) == #invalidScalar;
+  neg_surr_u16 = decode_utf16le_cp([0, 216]) == #invalidUtf16;
+  neg_oob_cp = encode_utf16le_cp(1114112) == #invalidScalar;
+  rt_ok && neg_overlong && neg_surr_u8 && neg_surr_u16 && neg_oob_cp
+}
+
+/// Verifies PE compile-time runtime pruning across Linux, Windows, and single-core WASI targets.
+test_pe_runtime_subsystem_pruning() -> bool {
+  fallback = TargetAbi(
+    id: 0,
+    ptr_bytes: 8,
+    stack_align: 16,
+    red_zone: 128,
+    shadow_space: 0,
+    obj_fmt: FMT_ELF64,
+    abi: ABI_SYSV_X64,
+    page_bytes: 4096,
+    has_threads: true,
+  );
+  lin = target_abi(TGT_LINUX_X64) else #unknownTarget -> fallback;
+  win = target_abi(TGT_WIN_X64) else #unknownTarget -> fallback;
+  wasi = target_abi(TGT_WASM32_WASI) else #unknownTarget -> fallback;
+  p_lin = prune_runtime_for_target(lin, false);
+  p_lin_sc = prune_runtime_for_target(lin, true);
+  p_win = prune_runtime_for_target(win, false);
+  p_wasi = prune_runtime_for_target(wasi, false);
+  p_lin.keep_locks
+    && p_lin.keep_unwind
+    && !p_lin.keep_utf16_bridge
+    && p_lin.pruned_count == 1
+    && !p_lin_sc.keep_locks
+    && p_lin_sc.pruned_count == 2
+    && p_win.keep_utf16_bridge
+    && p_win.pruned_count == 0
+    && !p_wasi.keep_locks
+    && !p_wasi.keep_unwind
+    && !p_wasi.keep_utf16_bridge
+    && p_wasi.pruned_count == 3
+}
+
+/// Entrypoint for 4-way differential parity verification (returns bitmask `7`).
+main() -> int = (if test_seven_target_abi_descriptors() then 1 else 0)
+  + (if test_utf8_and_utf16le_codec_and_negatives() then 2 else 0)
+  + (if test_pe_runtime_subsystem_pruning() then 4 else 0);

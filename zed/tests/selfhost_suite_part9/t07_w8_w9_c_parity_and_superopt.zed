@@ -1,0 +1,206 @@
+//! W8/W9 C-parity runtime invariants and Z3-verified ISA superopt identities: power-of-two Euclidean div/mod
+//! strength reduction, SmallString/SmallBytes `0..=14 B` inline threshold vs heap boundary, FlatMap
+//! deterministic open-addressing + tombstone probing, and Z3-verified superopt algebraic/DOIT identities
+//! (`PortCaps = []`, mirrors `r10_w8_c_parity`, `r10_w9_c_parity`, `r10_w4_flat_vecs_parity`, and
+//! `zed/backend/*/superopt.zed`).
+
+/// Safe array lookup returning [def] on out-of-bounds access.
+local gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Exact Euclidean division `a div_e b` for positive divisor `b > 0` (remainder always in `0..b`).
+euclid_div_pos(a: int, b: int) -> int | #divByZero {
+  if b <= 0 { #divByZero } else {
+    q = a div b;
+    r = a - q * b;
+    if r < 0 then q - 1 else q
+  }
+} test { (7, 0) -> #divByZero, (-1, 8) -> -1, (17, 8) -> 2 }
+
+/// Exact Euclidean remainder `a mod_e b` for positive divisor `b > 0` (`0 <= r < b`).
+euclid_mod_pos(a: int, b: int) -> int | #divByZero {
+  if b <= 0 { #divByZero } else {
+    q = euclid_div_pos(a, b) else #divByZero -> 0;
+    a - q * b
+  }
+} test { (-1, 8) -> 7, (17, 8) -> 1 }
+
+/// Power-of-two strength-reduced Euclidean division `shr(a, k)` (exact for signed two's-complement `a`).
+pow2_euclid_div(a: int, k: int[0..=62]) -> int = shr(a, k) test { (-1, 3) -> -1, (17, 3) -> 2 }
+
+/// Power-of-two strength-reduced Euclidean remainder `bitAnd(a, shl(1, k) - 1)`.
+pow2_euclid_mod(a: int, k: int[0..=62]) -> int = bitAnd(a, shl(1, k) - 1) test { (-1, 3) -> 7, (17, 3) -> 1 }
+
+/// Returns `true` iff a string/byte slice of length [n] fits in the `0..=14 B` inline SmallString/SmallBytes
+/// word representation (zero heap allocation), and `false` for `>= 15 B` (heap-allocated).
+is_small_inline_len(n: int) -> bool | #negLen {
+  if n < 0 { #negLen } else { n <= 14 }
+} test { 0 -> true, 14 -> true, 15 -> false, -1 -> #negLen }
+
+/// Open-addressing FlatMap state with linear probing and tombstone (`-2`) preservation.
+///
+/// ## Fields
+/// - [keys]: Slot key array (`-1` = empty, `-2` = tombstone, `>= 0` = live key).
+/// - [vals]: Parallel slot value array.
+/// - [cap]: Power-of-two table capacity.
+struct FlatMap { keys: [int], vals: [int], cap: int }
+
+/// Creates an empty [FlatMap] with power-of-two capacity [cap].
+flat_map_new(cap: int) -> FlatMap {
+  ks = loop i {
+    initial .arr = [];
+    while i < cap;
+    arr' = arr ++ [-1];
+  }.arr;
+  vs = loop i {
+    initial .arr = [];
+    while i < cap;
+    arr' = arr ++ [0];
+  }.arr;
+  FlatMap(keys: ks, vals: vs, cap:)
+}
+
+/// Replaces element at index [idx] in [xs] with [v].
+local set_at(xs: [int], idx: int, v: int) -> [int] = loop i {
+  initial .out = [];
+  while i < xs.len;
+  out' = out ++ [if i == idx then v else gi(xs, i, 0)];
+}.out;
+
+/// Inserts or updates `(k, v)` in [m] (`k >= 0`), reusing the first tombstone slot when absent.
+flat_map_put(m: FlatMap, k: int, v: int) -> FlatMap {
+  mask = m.cap - 1;
+  start = bitAnd(k * 2654435761, mask);
+  probe = loop step {
+    initial .slot = -1;
+    initial .tomb = -1;
+    initial .done = false;
+    while step < m.cap && !done;
+    idx = bitAnd(start + step, mask);
+    cur = gi(m.keys, idx, -1);
+    if cur == k {
+      slot' = idx;
+      done' = true;
+    } else if cur == -1 {
+      slot' = if tomb >= 0 then tomb else idx;
+      done' = true;
+    } else if cur == -2 && tomb < 0 {
+      tomb' = idx;
+    };
+  };
+  target = if probe.slot >= 0 then probe.slot else probe.tomb;
+  if target < 0 { m } else {
+    FlatMap(keys: set_at(m.keys, target, k), vals: set_at(m.vals, target, v), cap: m.cap)
+  }
+}
+
+/// Looks up key [k] in [m], continuing past tombstones (`-2`) until empty (`-1`) or match.
+flat_map_get(m: FlatMap, k: int) -> int | #notFound {
+  mask = m.cap - 1;
+  start = bitAnd(k * 2654435761, mask);
+  res = loop step {
+    initial .found = false;
+    initial .val = 0;
+    initial .stop = false;
+    while step < m.cap && !found && !stop;
+    idx = bitAnd(start + step, mask);
+    cur = gi(m.keys, idx, -1);
+    if cur == k {
+      found' = true;
+      val' = gi(m.vals, idx, 0);
+    } else if cur == -1 {
+      stop' = true;
+    };
+  };
+  if res.found then res.val else #notFound
+}
+
+/// Deletes key [k] from [m] by writing a tombstone (`-2`) so probe chains stay intact.
+flat_map_del(m: FlatMap, k: int) -> FlatMap {
+  mask = m.cap - 1;
+  start = bitAnd(k * 2654435761, mask);
+  res = loop step {
+    initial .slot = -1;
+    initial .stop = false;
+    while step < m.cap && slot < 0 && !stop;
+    idx = bitAnd(start + step, mask);
+    cur = gi(m.keys, idx, -1);
+    if cur == k {
+      slot' = idx;
+    } else if cur == -1 {
+      stop' = true;
+    };
+  };
+  if res.slot < 0 { m } else { FlatMap(keys: set_at(m.keys, res.slot, -2), vals: m.vals, cap: m.cap) }
+}
+
+/// Z3-verified branchless Intel DOIT `abs(x)` identity: `(x ^ (x >> 63)) - (x >> 63)`.
+doit_abs_mask(x: int) -> int {
+  m = shr(x, 63);
+  bitXor(x, m) - m
+}
+
+/// Z3-verified BMI1 `BLSR(x) = bitAnd(x, x - 1)` (clears lowest set bit).
+bmi1_blsr(x: int) -> int = bitAnd(x, x - 1);
+
+/// Z3-verified BMI1 `BLSI(x) = bitAnd(x, 0 - x)` (isolates lowest set bit).
+bmi1_blsi(x: int) -> int = bitAnd(x, 0 - x);
+
+/// Verifies pow2 Euclidean div/mod strength reduction matches exact Euclidean div/mod on signed edges.
+test_pow2_euclid_div_mod_parity() -> bool {
+  samples = [-1025, -1024, -65, -64, -9, -8, -7, -1, 0, 1, 7, 8, 9, 64, 65, 1024, 1025];
+  shifts = [1, 2, 3, 4, 6];
+  loop si {
+    initial .ok = true;
+    while si < shifts.len && ok;
+    raw_k = gi(shifts, si, 1);
+    k = if raw_k >= 0 && raw_k <= 62 then raw_k else 1;
+    d = shl(1, k);
+    ok' = loop i {
+      initial .inner = true;
+      while i < samples.len && inner;
+      a = gi(samples, i, 0);
+      q_ref = euclid_div_pos(a, d) else #divByZero -> 0;
+      r_ref = euclid_mod_pos(a, d) else #divByZero -> -1;
+      q_opt = pow2_euclid_div(a, k);
+      r_opt = pow2_euclid_mod(a, k);
+      inner' = q_opt == q_ref && r_opt == r_ref && q_opt * d + r_opt == a && r_opt >= 0 && r_opt < d;
+    }.inner;
+  }.ok
+}
+
+/// Verifies FlatMap open-addressing tombstone chain preservation, update, and `#notFound` negative control.
+test_flat_map_tombstone_and_lookup_invariants() -> bool {
+  m0 = flat_map_new(8);
+  m1 = flat_map_put(flat_map_put(flat_map_put(flat_map_put(m0, 1, 10), 9, 90), 17, 170), 25, 250);
+  m2 = flat_map_del(m1, 9);
+  m3 = flat_map_put(m2, 33, 330);
+  m4 = flat_map_put(m3, 17, 171);
+  g1 = flat_map_get(m4, 1) else #notFound -> -1;
+  g9 = flat_map_get(m4, 9) == #notFound;
+  g17 = flat_map_get(m4, 17) else #notFound -> -1;
+  g25 = flat_map_get(m4, 25) else #notFound -> -1;
+  g33 = flat_map_get(m4, 33) else #notFound -> -1;
+  g_miss = flat_map_get(m4, 999) == #notFound;
+  g1 == 10 && g9 && g17 == 171 && g25 == 250 && g33 == 330 && g_miss
+}
+
+/// Verifies Z3-verified superopt identities: `LEA` mul9, `x*15 == (x<<4)-x`, `BLSR|BLSI == x`, DOIT `abs`.
+test_z3_superopt_identities() -> bool {
+  xs = [-9999, -128, -7, -1, 0, 1, 7, 12, 42, 1024, 65535];
+  loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    x = gi(xs, i, 0);
+    mul9_ok = shl(x, 3) + x == x * 9;
+    mul15_ok = shl(x, 4) - x == x * 15;
+    bmi_ok = bitOr(bmi1_blsr(x), bmi1_blsi(x)) == x && bitAnd(bmi1_blsr(x), bmi1_blsi(x)) == 0;
+    want_abs = if x < 0 then 0 - x else x;
+    abs_ok = doit_abs_mask(x) == want_abs;
+    ok' = mul9_ok && mul15_ok && bmi_ok && abs_ok;
+  }.ok
+}
+
+/// Entrypoint for 4-way differential parity verification (returns bitmask `7`).
+main() -> int = (if test_pow2_euclid_div_mod_parity() then 1 else 0)
+  + (if test_flat_map_tombstone_and_lookup_invariants() then 2 else 0)
+  + (if test_z3_superopt_identities() then 4 else 0);

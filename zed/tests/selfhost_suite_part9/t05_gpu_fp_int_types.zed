@@ -1,0 +1,212 @@
+//! GPU floating-point and sub-byte integer type descriptors: all 15 float formats (`f4e2m1`..`f128` including
+//! `bf16`, `f8e4m3fn`, `f8e4m3fnuz`, `f8e5m2`, `f6e2m3`, `f6e3m2`), sub-byte signed/unsigned integers
+//! (`i1..i7`, `u1..u7`), IEEE/FN/FNUZ saturation & NaN rules, and software emulation decode parity
+//! (`PortCaps = []`, mirrors `r10_gpu_fp_int_types_parity`).
+
+/// Floating-point format descriptor covering all 15 supported IEEE / OCP / GPU formats.
+///
+/// ## Fields
+/// - [id]: Format ID (`0..=14`).
+/// - [total_bits]: Total storage width in bits (`4..=128`).
+/// - [exp_bits]: Exponent field width in bits.
+/// - [mant_bits]: Explicit significand/mantissa width in bits.
+/// - [bias]: Exponent bias.
+/// - [has_inf]: `true` if format encodes `+-Inf` (false for `fn`/`fnuz`/OCP `f4`/`f6`).
+/// - [has_neg_zero]: `true` if `-0.0` is distinct from `+0.0` (false for `fnuz`).
+struct FpFormat {
+  id: int,
+  total_bits: int,
+  exp_bits: int,
+  mant_bits: int,
+  bias: int,
+  has_inf: bool,
+  has_neg_zero: bool,
+}
+
+/// Returns the [FpFormat] metadata for all 15 supported floating-point formats (`0..=14`).
+fp_format(id: int) -> FpFormat | #unknownFpFormat = if id == 0 {
+  FpFormat(id: 0, total_bits: 4, exp_bits: 2, mant_bits: 1, bias: 1, has_inf: false, has_neg_zero: true)
+} else if id == 1 {
+  FpFormat(id: 1, total_bits: 6, exp_bits: 2, mant_bits: 3, bias: 1, has_inf: false, has_neg_zero: true)
+} else if id == 2 {
+  FpFormat(id: 2, total_bits: 6, exp_bits: 3, mant_bits: 2, bias: 3, has_inf: false, has_neg_zero: true)
+} else if id == 3 {
+  FpFormat(id: 3, total_bits: 8, exp_bits: 4, mant_bits: 3, bias: 7, has_inf: false, has_neg_zero: true)
+} else if id == 4 {
+  FpFormat(id: 4, total_bits: 8, exp_bits: 4, mant_bits: 3, bias: 8, has_inf: false, has_neg_zero: false)
+} else if id == 5 {
+  FpFormat(id: 5, total_bits: 8, exp_bits: 5, mant_bits: 2, bias: 15, has_inf: true, has_neg_zero: true)
+} else if id == 6 {
+  FpFormat(id: 6, total_bits: 8, exp_bits: 5, mant_bits: 2, bias: 16, has_inf: false, has_neg_zero: false)
+} else if id == 7 {
+  FpFormat(id: 7, total_bits: 8, exp_bits: 8, mant_bits: 0, bias: 127, has_inf: false, has_neg_zero: false)
+} else if id == 8 {
+  FpFormat(id: 8, total_bits: 16, exp_bits: 5, mant_bits: 10, bias: 15, has_inf: true, has_neg_zero: true)
+} else if id == 9 {
+  FpFormat(id: 9, total_bits: 16, exp_bits: 8, mant_bits: 7, bias: 127, has_inf: true, has_neg_zero: true)
+} else if id == 10 {
+  FpFormat(id: 10, total_bits: 19, exp_bits: 8, mant_bits: 10, bias: 127, has_inf: true, has_neg_zero: true)
+} else if id == 11 {
+  FpFormat(id: 11, total_bits: 24, exp_bits: 7, mant_bits: 16, bias: 63, has_inf: true, has_neg_zero: true)
+} else if id == 12 {
+  FpFormat(id: 12, total_bits: 32, exp_bits: 8, mant_bits: 23, bias: 127, has_inf: true, has_neg_zero: true)
+} else if id == 13 {
+  FpFormat(id: 13, total_bits: 64, exp_bits: 11, mant_bits: 52, bias: 1023, has_inf: true, has_neg_zero: true)
+} else if id == 14 {
+  FpFormat(
+    id: 14,
+    total_bits: 128,
+    exp_bits: 15,
+    mant_bits: 112,
+    bias: 16383,
+    has_inf: true,
+    has_neg_zero: true,
+  )
+} else { #unknownFpFormat };
+
+/// Computes exact `2^exp` as `f64` for small integer exponents `-30..=30`.
+local pow2_f64(exp: int) -> f64 = if exp >= 0 {
+  loop i {
+    initial .acc = 1.0;
+    while i < exp;
+    acc' = acc * 2.0;
+  }.acc
+} else {
+  loop i {
+    initial .acc = 1.0;
+    while i < 0 - exp;
+    acc' = acc * 0.5;
+  }.acc
+};
+
+/// Software-emulated decode of an `f8e4m3fn` byte (`0..=255`) into `f64`, returning `#isNan` on
+/// `0x7F`/`0xFF`.
+decode_f8e4m3fn(bits: int) -> f64 | #isNan | #badBits {
+  if bits < 0 || bits > 255 { #badBits } else {
+    sign = bitAnd(shr(bits, 7), 1);
+    exp = bitAnd(shr(bits, 3), 15);
+    mant = bitAnd(bits, 7);
+    if exp == 15 && mant == 7 { #isNan } else {
+      mag = if exp == 0 { f64(mant) / 8.0 * pow2_f64(-6) } else {
+        (1.0 + f64(mant) / 8.0) * pow2_f64(exp - 7)
+      };
+      if sign == 1 then 0.0 - mag else mag
+    }
+  }
+}
+
+/// Software-emulated decode of an OCP `f4e2m1` nibble (`0..=15`) into `f64` (exact range `-6.0..=6.0`).
+decode_f4e2m1(bits: int) -> f64 | #badBits {
+  if bits < 0 || bits > 15 { #badBits } else {
+    sign = bitAnd(shr(bits, 3), 1);
+    exp = bitAnd(shr(bits, 1), 3);
+    mant = bitAnd(bits, 1);
+    mag = if exp == 0 { f64(mant) * 0.5 } else { (1.0 + f64(mant) * 0.5) * pow2_f64(exp - 1) };
+    if sign == 1 then 0.0 - mag else mag
+  }
+}
+
+/// Saturating clamp for `f8e4m3fn` (`max_finite = 448.0`) vs rejecting overflow in strict domain mode.
+encode_f8e4m3fn_domain(x: f64, saturate: bool) -> f64 | #domainOverflow {
+  if x > 448.0 { if saturate then 448.0 else #domainOverflow } else if x < -448.0 {
+    if saturate then -448.0 else #domainOverflow
+  } else { x }
+} test { (500.0, false) -> #domainOverflow, (500.0, true) -> 448.0 }
+
+/// Checks sub-byte integer range for signed or unsigned bit width [w] (`1..=7`).
+check_sub_byte_int(val: int, w: int, signed: bool) -> int | #badWidth | #intOverflow {
+  if w < 1 || w > 7 { #badWidth } else if signed {
+    lo = 0 - shl(1, w - 1);
+    hi = shl(1, w - 1) - 1;
+    if val < lo || val > hi { #intOverflow } else { val }
+  } else {
+    hi = shl(1, w) - 1;
+    if val < 0 || val > hi { #intOverflow } else { val }
+  }
+} test {
+  (-8, 4, true) -> -8,
+  (7, 4, true) -> 7,
+  (8, 4, true) -> #intOverflow,
+  (15, 4, false) -> 15,
+  (16, 4, false) -> #intOverflow,
+}
+
+/// Saturating sub-byte integer clamp for width [w] (`1..=7`).
+sat_sub_byte_int(val: int, w: int[1..=7], signed: bool) -> int {
+  if signed {
+    lo = 0 - shl(1, w - 1);
+    hi = shl(1, w - 1) - 1;
+    if val < lo then lo else if val > hi then hi else val
+  } else {
+    hi = shl(1, w) - 1;
+    if val < 0 then 0 else if val > hi then hi else val
+  }
+} test { (100, 4, true) -> 7, (-100, 4, true) -> -8, (-5, 4, false) -> 0 }
+
+/// Verifies all 15 FP formats have consistent bit-width accounting (`sign + exp + mant == total_bits`).
+test_all_15_fp_format_descriptors() -> bool {
+  ok_all = loop id {
+    initial .ok = true;
+    while id < 15 && ok;
+    f = fp_format(id)
+      else #unknownFpFormat -> FpFormat(
+        id: -1,
+        total_bits: 0,
+        exp_bits: 0,
+        mant_bits: 0,
+        bias: 0,
+        has_inf: false,
+        has_neg_zero: false,
+      );
+    sign_bits = if id == 7 then 0 else 1;
+    ok' = f.id == id && sign_bits + f.exp_bits + f.mant_bits == f.total_bits && f.bias >= 1;
+  }.ok;
+  neg = match fp_format(15) { #unknownFpFormat -> true, _ -> false };
+  ok_all && neg
+}
+
+/// Verifies software-emulated `f8e4m3fn` and `f4e2m1` decoding, max finite values, and NaN negative controls.
+test_low_float_software_emulation_parity() -> bool {
+  d_max = decode_f8e4m3fn(126) else #isNan -> -1.0 else #badBits -> -2.0;
+  d_one = decode_f8e4m3fn(56) else #isNan -> -1.0 else #badBits -> -2.0;
+  d_neg_one = decode_f8e4m3fn(184) else #isNan -> -1.0 else #badBits -> -2.0;
+  nan_pos = decode_f8e4m3fn(127) == #isNan;
+  nan_neg = decode_f8e4m3fn(255) == #isNan;
+  f4_max = decode_f4e2m1(7) else #badBits -> -1.0;
+  f4_min = decode_f4e2m1(15) else #badBits -> -1.0;
+  f4_half = decode_f4e2m1(1) else #badBits -> -1.0;
+  d_max == 448.0
+    && d_one == 1.0
+    && d_neg_one == -1.0
+    && nan_pos
+    && nan_neg
+    && f4_max == 6.0
+    && f4_min == -6.0
+    && f4_half == 0.5
+}
+
+/// Verifies sub-byte signed/unsigned integer bounds across widths `i1..i7` and `u1..u7`.
+test_sub_byte_int_bounds_and_saturation() -> bool {
+  loop i {
+    initial .ok = true;
+    while i < 7 && ok;
+    w = i + 1;
+    s_lo = 0 - shl(1, w - 1);
+    s_hi = shl(1, w - 1) - 1;
+    u_hi = shl(1, w) - 1;
+    s_ok = check_sub_byte_int(s_lo, w, true) == s_lo
+      && check_sub_byte_int(s_hi, w, true) == s_hi
+      && check_sub_byte_int(s_hi + 1, w, true) == #intOverflow
+      && check_sub_byte_int(s_lo - 1, w, true) == #intOverflow;
+    u_ok = check_sub_byte_int(0, w, false) == 0
+      && check_sub_byte_int(u_hi, w, false) == u_hi
+      && check_sub_byte_int(u_hi + 1, w, false) == #intOverflow
+      && check_sub_byte_int(-1, w, false) == #intOverflow;
+    ok' = s_ok && u_ok;
+  }.ok
+}
+
+/// Entrypoint for 4-way differential parity verification (returns bitmask `7`).
+main() -> int = (if test_all_15_fp_format_descriptors() then 1 else 0)
+  + (if test_low_float_software_emulation_parity() then 2 else 0)
+  + (if test_sub_byte_int_bounds_and_saturation() then 4 else 0);

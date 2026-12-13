@@ -1,0 +1,213 @@
+//! Native ABI profiles, register allocation move coalescing, spill-pressure invariants, short-branch
+//! relaxation, and stack-frame / Win64 `__chkstk` probe invariants (`PortCaps = []`, mirrors
+//! `r10_abi_regalloc_sched_parity`).
+
+/// Native ABI descriptor for the 5 native codegen ABIs.
+///
+/// ## Fields
+/// - [id]: ABI index (`0`=SysV x64, `1`=Win64 x64, `2`=AAPCS64, `3`=Darwin ARM64, `4`=Win64 ARM64).
+/// - [int_arg_regs]: Number of integer argument registers.
+/// - [flt_arg_regs]: Number of float/SIMD argument registers.
+/// - [callee_saved_gprs]: Count of callee-saved general-purpose registers.
+/// - [home_space]: Caller-allocated shadow/home space in bytes.
+/// - [red_zone]: Leaf red-zone size in bytes.
+/// - [needs_chkstk]: `true` when frames `>= 4096` bytes require stack probing.
+struct NativeAbiProfile {
+  id: int,
+  int_arg_regs: int,
+  flt_arg_regs: int,
+  callee_saved_gprs: int,
+  home_space: int,
+  red_zone: int,
+  needs_chkstk: bool,
+}
+
+/// Safe array lookup returning [def] on out-of-bounds access.
+local gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Returns the [NativeAbiProfile] for ABI [id] (`0..=4`) or `#unknownAbi`.
+native_abi_profile(id: int) -> NativeAbiProfile | #unknownAbi = if id == 0 {
+  NativeAbiProfile(
+    id: 0,
+    int_arg_regs: 6,
+    flt_arg_regs: 8,
+    callee_saved_gprs: 6,
+    home_space: 0,
+    red_zone: 128,
+    needs_chkstk: false,
+  )
+} else if id == 1 {
+  NativeAbiProfile(
+    id: 1,
+    int_arg_regs: 4,
+    flt_arg_regs: 4,
+    callee_saved_gprs: 8,
+    home_space: 32,
+    red_zone: 0,
+    needs_chkstk: true,
+  )
+} else if id == 2 {
+  NativeAbiProfile(
+    id: 2,
+    int_arg_regs: 8,
+    flt_arg_regs: 8,
+    callee_saved_gprs: 10,
+    home_space: 0,
+    red_zone: 0,
+    needs_chkstk: false,
+  )
+} else if id == 3 {
+  NativeAbiProfile(
+    id: 3,
+    int_arg_regs: 8,
+    flt_arg_regs: 8,
+    callee_saved_gprs: 10,
+    home_space: 0,
+    red_zone: 128,
+    needs_chkstk: false,
+  )
+} else if id == 4 {
+  NativeAbiProfile(
+    id: 4,
+    int_arg_regs: 8,
+    flt_arg_regs: 8,
+    callee_saved_gprs: 10,
+    home_space: 0,
+    red_zone: 0,
+    needs_chkstk: true,
+  )
+} else { #unknownAbi };
+
+/// Computes 16-byte-aligned stack frame size and returns number of 4096-byte `__chkstk` probes.
+frame_chkstk_probes(abi: NativeAbiProfile, locals_bytes: int, spill_slots: int) -> int {
+  raw = locals_bytes + spill_slots * 8 + abi.home_space;
+  aligned = bitAnd(raw + 15, 0 - 16);
+  if abi.needs_chkstk && aligned >= 4096 { aligned div 4096 } else { 0 }
+}
+
+/// Returns `true` iff two live intervals `[s0, e0)` and `[s1, e1)` interfere.
+local intervals_interfere(s0: int, e0: int, s1: int, e1: int) -> bool = s0 < e1 && s1 < e0;
+
+/// Counts move instructions `dst = src` that can be safely coalesced (non-interfering intervals).
+coalescable_moves(starts: [int], ends: [int], move_dst: [int], move_src: [int]) -> int {
+  loop i {
+    initial .cnt = 0;
+    while i < move_dst.len;
+    d = gi(move_dst, i, 0);
+    s = gi(move_src, i, 0);
+    interf = intervals_interfere(gi(starts, d, 0), gi(ends, d, 0), gi(starts, s, 0), gi(ends, s, 0));
+    cnt' = if !interf then cnt + 1 else cnt;
+  }.cnt
+} test { ([0, 3, 1], [3, 6, 5], [1, 2], [0, 0]) -> 1 }
+
+/// Computes required spill count given maximum simultaneous live pressure and [k_regs] budget.
+reg_pressure_spills(starts: [int], ends: [int], max_pt: int, k_regs: int) -> int | #invalidBudget {
+  if k_regs <= 0 { #invalidBudget } else {
+    peak = loop p {
+      initial .best = 0;
+      while p < max_pt;
+      live = loop j {
+        initial .c = 0;
+        while j < starts.len;
+        s = gi(starts, j, 0);
+        e = gi(ends, j, 0);
+        c' = if s <= p && p < e then c + 1 else c;
+      }.c;
+      best' = if live > best then live else best;
+    }.best;
+    if peak > k_regs then peak - k_regs else 0
+  }
+} test {
+  ([0, 0, 1], [4, 3, 4], 5, 2) -> 1,
+  ([0, 2, 4], [2, 4, 6], 6, 1) -> 0,
+  ([0], [2], 2, 0) -> #invalidBudget,
+}
+
+/// Iterative fixed-point short-branch relaxation (`rel8` 2B -> `rel32` 6B when disp outside `-128..127`).
+relax_short_branches(block_body_bytes: [int], br_target_blk: [int]) -> int {
+  n = block_body_bytes.len;
+  init_wide = loop k {
+    initial .arr = [];
+    while k < n;
+    arr' = arr ++ [0];
+  }.arr;
+  res = loop iter {
+    initial .wide = init_wide;
+    initial .changed = true;
+    while iter < n + 1 && changed;
+    offs = loop b {
+      initial .acc = 0;
+      initial .out = [];
+      while b < n;
+      out' = out ++ [acc];
+      br_sz = if gi(wide, b, 0) == 1 then 6 else 2;
+      acc' = acc + gi(block_body_bytes, b, 0) + br_sz;
+    }.out;
+    step = loop b {
+      initial .nw = [];
+      initial .any = false;
+      while b < n;
+      cur = gi(wide, b, 0);
+      tgt = gi(br_target_blk, b, b);
+      src_end = gi(offs, b, 0) + gi(block_body_bytes, b, 0) + (if cur == 1 then 6 else 2);
+      disp = gi(offs, tgt, 0) - src_end;
+      w = if cur == 1 || disp < -128 || disp > 127 then 1 else 0;
+      nw' = nw ++ [w];
+      any' = any || w != cur;
+    };
+    wide' = step.nw;
+    changed' = step.any;
+  };
+  loop i {
+    initial .sum = 0;
+    while i < res.wide.len;
+    sum' = sum + gi(res.wide, i, 0);
+  }.sum
+}
+
+/// Verifies all 5 native ABI profiles, Win64 `__chkstk` probe triggers, and `#unknownAbi` negative control.
+test_five_native_abi_profiles_and_chkstk() -> bool {
+  fallback = NativeAbiProfile(
+    id: -1,
+    int_arg_regs: 0,
+    flt_arg_regs: 0,
+    callee_saved_gprs: 0,
+    home_space: 0,
+    red_zone: 0,
+    needs_chkstk: false,
+  );
+  a0 = native_abi_profile(0) else #unknownAbi -> fallback;
+  a1 = native_abi_profile(1) else #unknownAbi -> fallback;
+  a2 = native_abi_profile(2) else #unknownAbi -> fallback;
+  a3 = native_abi_profile(3) else #unknownAbi -> fallback;
+  a4 = native_abi_profile(4) else #unknownAbi -> fallback;
+  neg = match native_abi_profile(5) { #unknownAbi -> true, _ -> false };
+  sysv_ok = a0.int_arg_regs == 6 && a0.red_zone == 128 && frame_chkstk_probes(a0, 8192, 0) == 0;
+  win_ok = a1.int_arg_regs == 4 && a1.home_space == 32 && frame_chkstk_probes(a1, 4096, 4) == 1;
+  aapcs_ok = a2.int_arg_regs == 8 && a2.red_zone == 0 && a3.red_zone == 128;
+  wina64_ok = a4.needs_chkstk && frame_chkstk_probes(a4, 9000, 0) == 2;
+  sysv_ok && win_ok && aapcs_ok && wina64_ok && neg
+}
+
+/// Verifies register allocation move coalescing and spill-pressure monotonicity.
+test_regalloc_coalescing_and_pressure() -> bool {
+  starts = [0, 3, 1, 2];
+  ends = [3, 6, 5, 6];
+  coal = coalescable_moves(starts, ends, [1, 2, 3], [0, 0, 1]);
+  sp_k4 = reg_pressure_spills(starts, ends, 6, 4) else #invalidBudget -> -1;
+  sp_k3 = reg_pressure_spills(starts, ends, 6, 3) else #invalidBudget -> -1;
+  sp_k2 = reg_pressure_spills(starts, ends, 6, 2) else #invalidBudget -> -1;
+  coal == 1 && sp_k4 == 0 && sp_k3 == 0 && sp_k2 == 1
+}
+
+/// Verifies fixed-point short-branch relaxation widens cascading branches when displacement > 127 bytes.
+test_short_branch_relaxation_convergence() -> bool {
+  w_small = relax_short_branches([20, 20, 20, 20], [3, 3, 3, 3]);
+  w_large = relax_short_branches([10, 130, 10, 10], [3, 3, 3, 3]);
+  w_small == 0 && w_large >= 1
+}
+
+/// Entrypoint for 4-way differential parity verification (returns bitmask `7`).
+main() -> int = (if test_five_native_abi_profiles_and_chkstk() then 1 else 0)
+  + (if test_regalloc_coalescing_and_pressure() then 2 else 0)
+  + (if test_short_branch_relaxation_convergence() then 4 else 0);

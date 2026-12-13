@@ -1,0 +1,6 @@
+// Pure-Zed selfhost verification suite Part 9 (PortCaps = [], zero Rust harness).
+// Covers r10_* feature, parity, and fail-closed negative-control suites:
+// arch/platform intrinsics, cross-target linkers, ABI/regalloc/sched, HTTP/net,
+// GPU FP/int types, Gardel/DBSP/wavefront, and W8/W9 C-parity + Z3 superopt.
+version = "0.1.0";
+compiler = "0.1.0";

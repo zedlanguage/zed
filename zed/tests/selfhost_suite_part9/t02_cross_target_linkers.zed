@@ -1,0 +1,292 @@
+//! Cross-target built-in linker invariants: ELF64, Mach-O 64, PE32+, and WASI binary header validation,
+//! identical code folding (ICF) deduplication, alignment/overlap invariants, and fail-closed negative
+//! controls (`PortCaps = []`, mirrors `r10_cross_target_linkers*`).
+
+/// Safe byte read returning `0` when [idx] is out of bounds.
+local gb(bs: [int], idx: int) -> int = bs[idx] else #outOfBounds -> 0;
+
+/// Reads a little-endian 16-bit unsigned integer at offset [off].
+local u16_le(bs: [int], off: int) -> int = bitOr(gb(bs, off), shl(gb(bs, off + 1), 8));
+
+/// Reads a little-endian 32-bit unsigned integer at offset [off].
+local u32_le(bs: [int], off: int) -> int = bitOr(
+  bitOr(gb(bs, off), shl(gb(bs, off + 1), 8)),
+  bitOr(shl(gb(bs, off + 2), 16), shl(gb(bs, off + 3), 24)),
+);
+
+/// Emits a canonical minimal ELF64 header (64 bytes) for machine [e_machine] (`62` x64, `183` arm64).
+emit_elf64_header(e_machine: int, e_entry_lo: int, phnum: int) -> [int] = [
+  127,
+  69,
+  76,
+  70,
+  2,
+  1,
+  1,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  2,
+  0,
+  bitAnd(e_machine, 255),
+  bitAnd(shr(e_machine, 8), 255),
+  1,
+  0,
+  0,
+  0,
+  bitAnd(e_entry_lo, 255),
+  bitAnd(shr(e_entry_lo, 8), 255),
+  bitAnd(shr(e_entry_lo, 16), 255),
+  bitAnd(shr(e_entry_lo, 24), 255),
+  0,
+  0,
+  0,
+  0,
+  64,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  64,
+  0,
+  56,
+  0,
+  bitAnd(phnum, 255),
+  bitAnd(shr(phnum, 8), 255),
+  64,
+  0,
+  0,
+  0,
+  0,
+  0,
+];
+
+/// Validates ELF64 magic, class (`ELFCLASS64=2`), little-endian (`1`), header size (`64`), and machine.
+validate_elf64_header(bs: [int]) -> int | #badElfHeader {
+  if bs.len < 64 { #badElfHeader } else {
+    magic_ok = gb(bs, 0) == 127 && gb(bs, 1) == 69 && gb(bs, 2) == 76 && gb(bs, 3) == 70;
+    cls_ok = gb(bs, 4) == 2 && gb(bs, 5) == 1 && gb(bs, 6) == 1;
+    mach = u16_le(bs, 18);
+    ehsize = u16_le(bs, 52);
+    phent = u16_le(bs, 54);
+    phnum = u16_le(bs, 56);
+    if !magic_ok || !cls_ok || ehsize != 64 || phent != 56 || phnum == 0 || mach != 62 && mach != 183 {
+      #badElfHeader
+    } else { mach }
+  }
+}
+
+/// Emits a canonical 32-byte Mach-O 64 header (`MH_MAGIC_64 = 0xFEEDFACF`) for [cputype].
+emit_macho64_header(cputype: int, ncmds: int, sizeofcmds: int) -> [int] = [
+  207,
+  250,
+  237,
+  254,
+  bitAnd(cputype, 255),
+  bitAnd(shr(cputype, 8), 255),
+  bitAnd(shr(cputype, 16), 255),
+  bitAnd(shr(cputype, 24), 255),
+  0,
+  0,
+  0,
+  0,
+  2,
+  0,
+  0,
+  0,
+  bitAnd(ncmds, 255),
+  bitAnd(shr(ncmds, 8), 255),
+  bitAnd(shr(ncmds, 16), 255),
+  bitAnd(shr(ncmds, 24), 255),
+  bitAnd(sizeofcmds, 255),
+  bitAnd(shr(sizeofcmds, 8), 255),
+  bitAnd(shr(sizeofcmds, 16), 255),
+  bitAnd(shr(sizeofcmds, 24), 255),
+  1,
+  0,
+  32,
+  0,
+  0,
+  0,
+  0,
+  0,
+];
+
+/// Validates Mach-O 64 magic, filetype (`MH_EXECUTE=2`), non-zero load commands, and CPU type.
+validate_macho64_header(bs: [int]) -> int | #badMachoHeader {
+  if bs.len < 32 { #badMachoHeader } else {
+    magic_ok = gb(bs, 0) == 207 && gb(bs, 1) == 250 && gb(bs, 2) == 237 && gb(bs, 3) == 254;
+    cpu = u32_le(bs, 4);
+    ftype = u32_le(bs, 12);
+    ncmds = u32_le(bs, 16);
+    sz = u32_le(bs, 20);
+    cpu_ok = cpu == 16777223 || cpu == 16777228;
+    if !magic_ok || !cpu_ok || ftype != 2 || ncmds == 0 || sz == 0 { #badMachoHeader } else { cpu }
+  }
+}
+
+/// Validates Mach-O segment invariants: `filesize <= vmsize` and `__LINKEDIT` does not overlap `__DATA`+BSS.
+validate_macho_segments(data_vmaddr: int, data_vmsize: int, data_filesize: int, linkedit_vmaddr: int) -> bool
+  | #segmentOverlap
+  | #filesizeExceedsVmsize {
+  if data_filesize > data_vmsize { #filesizeExceedsVmsize } else if linkedit_vmaddr
+    < data_vmaddr + data_vmsize { #segmentOverlap } else { true }
+} test {
+  (65536, 4096, 2048, 69632) -> true,
+  (65536, 4096, 8192, 69632) -> #filesizeExceedsVmsize,
+  (65536, 8192, 4096, 69632) -> #segmentOverlap,
+}
+
+/// Emits a compact PE32+ signature + COFF + Optional Header prefix (`PE\0\0`, machine, magic `0x20B`).
+emit_pe32p_prefix(machine: int, sect_align: int, file_align: int) -> [int] = [
+  80,
+  69,
+  0,
+  0,
+  bitAnd(machine, 255),
+  bitAnd(shr(machine, 8), 255),
+  3,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  240,
+  0,
+  34,
+  0,
+  11,
+  2,
+  0,
+  0,
+  bitAnd(sect_align, 255),
+  bitAnd(shr(sect_align, 8), 255),
+  bitAnd(shr(sect_align, 16), 255),
+  bitAnd(shr(sect_align, 24), 255),
+  bitAnd(file_align, 255),
+  bitAnd(shr(file_align, 8), 255),
+  bitAnd(shr(file_align, 16), 255),
+  bitAnd(shr(file_align, 24), 255),
+];
+
+/// Validates PE32+ signature, machine (`0x8664` x64 or `0xAA64` arm64), magic `0x20B`, and alignment.
+validate_pe32p_prefix(bs: [int]) -> int | #badPeHeader {
+  if bs.len < 36 { #badPeHeader } else {
+    sig_ok = gb(bs, 0) == 80 && gb(bs, 1) == 69 && gb(bs, 2) == 0 && gb(bs, 3) == 0;
+    mach = u16_le(bs, 4);
+    opt_magic = u16_le(bs, 24);
+    s_align = u32_le(bs, 28);
+    f_align = u32_le(bs, 32);
+    mach_ok = mach == 34404 || mach == 43620;
+    align_ok = s_align >= f_align && f_align >= 512 && bitAnd(s_align, s_align - 1) == 0;
+    if !sig_ok || !mach_ok || opt_magic != 523 || !align_ok { #badPeHeader } else { mach }
+  }
+}
+
+/// Validates Wasm/WASI binary header (`\0asm` + version `1`) and memory page limit (`<= 65536`).
+validate_wasi_header(bs: [int], mem_pages: int) -> int | #badWasmHeader | #memTooLarge {
+  if bs.len < 8 { #badWasmHeader } else {
+    magic_ok = gb(bs, 0) == 0 && gb(bs, 1) == 97 && gb(bs, 2) == 115 && gb(bs, 3) == 109;
+    ver_ok = u32_le(bs, 4) == 1;
+    if !magic_ok || !ver_ok { #badWasmHeader } else if mem_pages < 0 || mem_pages > 65536 {
+      #memTooLarge
+    } else { mem_pages }
+  }
+}
+
+/// FNV-1a 64-bit hash over a byte slice for Identical Code Folding (ICF) deduplication.
+fnv1a_bytes(bs: [int]) -> int = loop i {
+  initial .h = 1469598103934665603;
+  while i < bs.len;
+  h' = bitAnd(bitXor(h, bitAnd(gb(bs, i), 255)) * 1099511628211, 9223372036854775807);
+}.h;
+
+/// Counts unique functions after Identical Code Folding (ICF) when [addr_taken] prevents merging.
+icf_unique_count(hashes: [int], addr_taken: [int]) -> int = loop i {
+  initial .kept = 0;
+  while i < hashes.len;
+  hi = hashes[i] else #outOfBounds -> 0;
+  at_i = addr_taken[i] else #outOfBounds -> 1;
+  dup = if at_i == 1 { false } else {
+    loop j {
+      initial .found = false;
+      while j < i && !found;
+      hj = hashes[j] else #outOfBounds -> -1;
+      at_j = addr_taken[j] else #outOfBounds -> 1;
+      found' = hj == hi && at_j == 0;
+    }.found
+  };
+  kept' = if dup then kept else kept + 1;
+}.kept;
+
+/// Aligns virtual address [va] up to power-of-two [align] (`>= 1`), failing closed on invalid align.
+align_va(va: int, align: int) -> int | #badAlign {
+  if align <= 0 || bitAnd(align, align - 1) != 0 { #badAlign } else { bitAnd(va + align - 1, 0 - align) }
+} test { (4097, 64) -> 4160, (4096, 4096) -> 4096, (100, 3) -> #badAlign }
+
+/// Verifies ELF64, Mach-O 64, PE32+, and WASI positive header generation & validation.
+test_four_container_headers_valid() -> bool {
+  elf_x64 = validate_elf64_header(emit_elf64_header(62, 4198400, 3)) == 62;
+  elf_a64 = validate_elf64_header(emit_elf64_header(183, 4198400, 3)) == 183;
+  mac_x64 = validate_macho64_header(emit_macho64_header(16777223, 8, 512)) == 16777223;
+  mac_a64 = validate_macho64_header(emit_macho64_header(16777228, 8, 512)) == 16777228;
+  pe_x64 = validate_pe32p_prefix(emit_pe32p_prefix(34404, 4096, 512)) == 34404;
+  pe_a64 = validate_pe32p_prefix(emit_pe32p_prefix(43620, 4096, 512)) == 43620;
+  wasi_ok = validate_wasi_header([0, 97, 115, 109, 1, 0, 0, 0], 16) == 16;
+  elf_x64 && elf_a64 && mac_x64 && mac_a64 && pe_x64 && pe_a64 && wasi_ok
+}
+
+/// Verifies fail-closed negative controls on malformed ELF64, Mach-O 64, PE32+, and WASI headers.
+test_container_header_negative_controls() -> bool {
+  bad_elf = validate_elf64_header(emit_elf64_header(999, 0, 1)) == #badElfHeader;
+  short_elf = validate_elf64_header([127, 69, 76, 70]) == #badElfHeader;
+  bad_mac = validate_macho64_header(emit_macho64_header(16777228, 0, 0)) == #badMachoHeader;
+  bad_pe = validate_pe32p_prefix(emit_pe32p_prefix(34404, 256, 512)) == #badPeHeader;
+  bad_wasm_ver = validate_wasi_header([0, 97, 115, 109, 2, 0, 0, 0], 4) == #badWasmHeader;
+  huge_wasm_mem = validate_wasi_header([0, 97, 115, 109, 1, 0, 0, 0], 70000) == #memTooLarge;
+  bad_elf && short_elf && bad_mac && bad_pe && bad_wasm_ver && huge_wasm_mem
+}
+
+/// Verifies Identical Code Folding (ICF) merges identical non-address-taken bodies safely.
+test_icf_dedup_and_address_taken_safety() -> bool {
+  h_a = fnv1a_bytes([72, 137, 248, 195]);
+  h_b = fnv1a_bytes([72, 137, 248, 195]);
+  h_c = fnv1a_bytes([72, 131, 192, 1, 195]);
+  u_safe = icf_unique_count([h_a, h_b, h_a, h_c], [0, 0, 1, 0]);
+  u_all = icf_unique_count([h_a, h_b, h_a, h_c], [0, 0, 0, 0]);
+  h_a == h_b && h_a != h_c && u_safe == 3 && u_all == 2
+}
+
+/// Entrypoint for 4-way differential parity verification (returns bitmask `7`).
+main() -> int = (if test_four_container_headers_valid() then 1 else 0)
+  + (if test_container_header_negative_controls() then 2 else 0)
+  + (if test_icf_dedup_and_address_taken_safety() then 4 else 0);
