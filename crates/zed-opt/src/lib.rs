@@ -42,6 +42,8 @@ pub mod fold_plan_zir;
 mod fold_plan_zir_map;
 /// Weld builder loop and map-filter-fold fusion engine with `FusionCert` emission.
 pub mod fuse;
+/// `Gamma` branch-predicate `EdgeFact` domain refinement (`Wave O8`).
+pub mod gamma_refine;
 /// Soft-reactive trap-safe RVSDG hoisting pass lifting `InitOnce` and `LoopInvariant` subgraphs (`R9-01c/reactive-engine`).
 pub mod hoist;
 /// Tier-aware auto-vectorization and wrapper unroll/tiling planner over per-tier RVSDGs (`R9-04b`).
@@ -84,8 +86,13 @@ pub mod strategy;
 pub mod stream_fuse;
 /// Canonical symbolic expression algebra, graded-lex polynomial normalization, differentiation, and Boolean normal forms (`R6-02b/sym-expr`).
 pub mod symbolic;
+/// General pure `Theta` Loop-Invariant Code Motion (`Wave O8`).
+pub mod theta_licm;
 /// Loop & SLP auto-vectorization, EVL predicated tails, 3-region boundary-unswitched tiling, `FastDiv`, single-branch unsigned bounds, and affine register tiling (`R7-02b/simd-vec`).
 pub mod vectorize;
+#[cfg(test)]
+mod wave_o8_tests;
+mod wave_o8_util;
 
 pub use ad_opt::{
     AdOptConfig, AdOptError, AdOptResult, AdOptStats, HvpConfig, HvpResult, RevolveAction,
@@ -143,6 +150,7 @@ pub use fuse::{
     FuseConfig, FusePassResult, FusePlan, FuseStats, FusionDirection, PipelineOptConfig,
     PipelineOptResult, fuse_module, optimize_module,
 };
+pub use gamma_refine::{GammaRefineReport, refine_gamma_predicates};
 pub use laws::{
     LawConfig, LawPassResult, LawStats, LawWitness, LawWitnessDetail, OptLevel, PortCommutativity,
     apply_law, optimize_laws,
@@ -214,6 +222,7 @@ pub use symbolic::{
     dnf, domain_excludes_zero, domain_proves_nonzero, expand, from_zir_region, nnf, simplify,
     to_zir_region,
 };
+pub use theta_licm::{ThetaLicmReport, hoist_pure_theta_invariants};
 pub use vectorize::{
     BoundsCheckPlan, FastDivPlan, LoopVecPlan, LoopVecRejectReason, REGISTER_TILE_DOMAIN,
     RegisterTilePlan, RejectedLoopEntry, SLP_PLAN_DOMAIN, SimdElemKind, SimdIsaKind,
@@ -222,6 +231,7 @@ pub use vectorize::{
     classify_bounds_check_dynamic, plan_module_loop_vectorization, plan_module_slp_packs,
     plan_register_tile, tile_middle_unswitch_boundaries,
 };
+pub use wave_o8_util::run_wave_o8_passes;
 
 use thiserror::Error;
 use zed_hash::ContentAddress;

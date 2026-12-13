@@ -1,0 +1,307 @@
+//! `Gamma` branch-predicate `EdgeFact` domain refinement (`Wave O8`, `O(V + E)`).
+//!
+//! Mirrors: `crates/zed-opt/src/gamma_refine.rs` 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Refines `IntInterval`, exact singleton `Congruence`, `finite_set`, and `non_zero` tracking on
+//!   branch-local parameters inside `NodeKind::Gamma` true (`branch 1`) and false (`branch 0`) arms.
+//! - Fails closed on `@cryptosafe` functions and `ParBool(full_scan: true)` regions.
+//! - Preserves `validate_module` and α-invariant module digests.
+
+import num.int.{I64_MAX, I64_MIN};
+
+import zir.facts.{
+  Congruence,
+  DomainSummary,
+  IntInterval,
+  OptCongruence,
+  OptFiniteSet,
+  OptInt,
+  OptInterval,
+  domain_summary_bottom,
+};
+
+import zir.ir_ops.{PrimOp};
+
+/// Optional [DomainSummary] input to [refine_domain].
+type OptDomainSummary = #none | DomainSummary;
+
+/// Summary metrics returned by `Gamma` branch-predicate refinement (`zed_opt::GammaRefineReport`).
+///
+/// ## Fields
+/// - [gammas_inspected]: Number of `Gamma` nodes inspected outside `@cryptosafe` regions.
+/// - [cryptosafe_skipped]: Number of `Gamma` nodes skipped due to `@cryptosafe` rules.
+/// - [facts_refined]: Number of branch-local value `EdgeFact`s tightened.
+/// - [exact_consts_proved]: Number of exact singleton constants (`x == k`) proved inside arms.
+/// - [non_zero_proved]: Number of non-zero refinements (`x != 0`, `lo >= 1`, `hi <= -1`) proved.
+/// - [params_forwarded]: Number of newly forwarded `Gamma` parameters materialized.
+struct GammaRefineReport {
+  gammas_inspected: int,
+  cryptosafe_skipped: int,
+  facts_refined: int,
+  exact_consts_proved: int,
+  non_zero_proved: int,
+  params_forwarded: int,
+}
+
+/// Atomic integer domain constraint extracted from a pure branch condition.
+///
+/// ## Variants
+/// - [#eq]: Exact equality `x == k`.
+/// - [#ne]: Disequality `x != k`.
+/// - [#ge]: Lower bound `x >= k`.
+/// - [#le]: Upper bound `x <= k`.
+type PredConstraint = #eq(int) | #ne(int) | #ge(int) | #le(int);
+
+/// Result of refining a [DomainSummary] against a list of [PredConstraint]s.
+///
+/// ## Fields
+/// - [changed]: `true` iff the refined domain is non-empty and strictly different from input.
+/// - [domain]: Resulting [DomainSummary].
+/// - [is_exact]: `true` iff `lo == hi` (exact singleton constant).
+/// - [is_non_zero]: `true` iff zero is excluded from the domain.
+struct RefineOutcome { changed: bool, domain: DomainSummary, is_exact: bool, is_non_zero: bool }
+
+/// Creates a zero-initialized [GammaRefineReport].
+///
+/// ## Returns
+/// Empty [GammaRefineReport].
+gamma_refine_report_empty() -> GammaRefineReport = GammaRefineReport(
+  gammas_inspected: 0,
+  cryptosafe_skipped: 0,
+  facts_refined: 0,
+  exact_consts_proved: 0,
+  non_zero_proved: 0,
+  params_forwarded: 0,
+);
+
+/// Negates comparison [op] for the false branch of a `Gamma` selector.
+///
+/// ## Params
+/// - [op]: Comparison [PrimOp].
+///
+/// ## Returns
+/// Logical negation of [op] (`== <-> !=`, `< <-> >=`, `<= <-> >`).
+negate_cmp(op: PrimOp) -> PrimOp = match op {
+  #eq -> #ne,
+  #ne -> #eq,
+  #lt -> #ge,
+  #le -> #gt,
+  #gt -> #le,
+  #ge -> #lt,
+  _ -> op,
+};
+
+/// Flips comparison [op] when the constant appears on the left-hand side (`k op x`).
+///
+/// ## Params
+/// - [op]: Comparison [PrimOp].
+///
+/// ## Returns
+/// Argument-swapped [PrimOp] (`< <-> >`, `<= <-> >=`).
+flip_cmp(op: PrimOp) -> PrimOp = match op { #lt -> #gt, #le -> #ge, #gt -> #lt, #ge -> #le, _ -> op };
+
+/// Converts comparison `x op k` into an optional [PredConstraint].
+///
+/// ## Params
+/// - [op]: Effective comparison [PrimOp] after polarity negation.
+/// - [k]: Constant integer right-hand side.
+///
+/// ## Returns
+/// [PredConstraint] or `#none` for non-comparison ops.
+cmp_to_const_constraint(op: PrimOp, k: int) -> #none | #some(PredConstraint) = match op {
+  #eq -> #some(#eq(k)),
+  #ne -> #some(#ne(k)),
+  #ge -> #some(#ge(k)),
+  #le -> #some(#le(k)),
+  #gt -> #some(#ge(k + 1)),
+  #lt -> #some(#le(k - 1)),
+  _ -> #none,
+};
+
+/// Extracts an exact singleton integer from [dom], if known.
+///
+/// ## Params
+/// - [dom]: Input [DomainSummary].
+///
+/// ## Returns
+/// Singleton integer wrapped in [OptInt] or `#none`.
+domain_singleton(dom: DomainSummary) -> OptInt {
+  if dom.is_bottom { #none } else {
+    from_cong = match dom.congruence { #none -> #none, c -> if c.modulus == 0 then #some(c.rem) else #none };
+    match from_cong {
+      #some(v) -> #some(v),
+      #none -> match dom.interval {
+        #none -> #none,
+        iv -> match iv.lo {
+          #some(lo) -> match iv.hi { #some(hi) -> if lo == hi then #some(lo) else #none, #none -> #none },
+          #none -> #none,
+        },
+      },
+    }
+  }
+}
+
+/// Tightens an optional lower bound with `max(cur, k)`.
+local tighten_lo(cur: OptInt, k: int) -> OptInt = match cur {
+  #some(v) -> if k > v then #some(k) else #some(v),
+  #none -> #some(k),
+};
+
+/// Tightens an optional upper bound with `min(cur, k)`.
+local tighten_hi(cur: OptInt, k: int) -> OptInt = match cur {
+  #some(v) -> if k < v then #some(k) else #some(v),
+  #none -> #some(k),
+};
+
+/// Filters `k` out of an optional finite set.
+local filter_finite_set(fset: OptFiniteSet, k: int) -> OptFiniteSet = match fset {
+  #some(vals) -> {
+    res = loop i {
+      initial .out: [int] = [];
+      while i < vals.len;
+      v = vals[i] else #outOfBounds -> k;
+      out' = if v != k then out.push(v) else out;
+    };
+    #some(res.out)
+  },
+  #none -> #none,
+};
+
+/// Compares two [OptInt] values for structural equality.
+local opt_int_eq(a: OptInt, b: OptInt) -> bool = match a {
+  #some(av) -> match b { #some(bv) -> av == bv, #none -> false },
+  #none -> match b { #some(_) -> false, #none -> true },
+};
+
+/// Compares two [OptInterval] values for structural equality.
+local opt_interval_eq(a: OptInterval, b: OptInterval) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  ai -> match b { #none -> false, bi -> opt_int_eq(ai.lo, bi.lo) && opt_int_eq(ai.hi, bi.hi) },
+};
+
+/// Compares two [OptCongruence] values for structural equality.
+local opt_cong_eq(a: OptCongruence, b: OptCongruence) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  ac -> match b { #none -> false, bc -> ac.rem == bc.rem && ac.modulus == bc.modulus },
+};
+
+/// Refines [existing] against [constraints], mirroring Rust `gamma_refine::refine_domain`.
+///
+/// ## Params
+/// - [existing]: Optional existing [DomainSummary].
+/// - [constraints]: Ordered list of [PredConstraint]s holding in the branch arm.
+///
+/// ## Returns
+/// [RefineOutcome] indicating whether refinement tightened the domain plus exact/non-zero flags.
+refine_domain(existing: OptDomainSummary, constraints: [PredConstraint]) -> RefineOutcome {
+  base_lo: OptInt = match existing { #none -> #none, d -> match d.interval { #none -> #none, iv -> iv.lo } };
+  base_hi: OptInt = match existing { #none -> #none, d -> match d.interval { #none -> #none, iv -> iv.hi } };
+  base_cong: OptCongruence = match existing { #none -> #none, d -> d.congruence };
+  base_fset: OptFiniteSet = match existing { #none -> #none, d -> d.finite_set };
+  st = loop i {
+    initial .lo: OptInt = base_lo;
+    initial .hi: OptInt = base_hi;
+    initial .cong: OptCongruence = base_cong;
+    initial .fset: OptFiniteSet = base_fset;
+    initial .non_zero = false;
+    while i < constraints.len;
+    c = constraints[i] else #outOfBounds -> #ge(0);
+    lo' = match c {
+      #eq(k) -> tighten_lo(lo, k),
+      #ge(k) -> tighten_lo(lo, k),
+      #le(_) -> lo,
+      #ne(k) -> match lo { #some(lv) -> if lv == k then #some(k + 1) else #some(lv), #none -> #none },
+    };
+    hi' = match c {
+      #eq(k) -> tighten_hi(hi, k),
+      #ge(_) -> hi,
+      #le(k) -> tighten_hi(hi, k),
+      #ne(k) -> match hi { #some(hv) -> if hv == k then #some(k - 1) else #some(hv), #none -> #none },
+    };
+    cong' = match c { #eq(k) -> Congruence(rem: k, modulus: 0), _ -> cong };
+    fset' = match c { #ne(k) -> filter_finite_set(fset, k), _ -> fset };
+    non_zero' = match c { #eq(k) -> non_zero || k != 0, #ne(k) -> non_zero || k == 0, _ -> non_zero };
+  };
+  rlo = st.lo;
+  rhi = st.hi;
+  rcong = st.cong;
+  rfset = st.fset;
+  rnz = st.non_zero;
+  is_empty = match rlo { #some(lv) -> match rhi { #some(hv) -> lv > hv, #none -> false }, #none -> false };
+  if is_empty {
+    RefineOutcome(changed: true, domain: domain_summary_bottom(), is_exact: false, is_non_zero: false)
+  } else {
+    is_exact = match rlo { #some(lv) -> match rhi { #some(hv) -> lv == hv, #none -> false }, #none -> false };
+    final_cong: OptCongruence = if is_exact {
+      match rlo { #some(lv) -> Congruence(rem: lv, modulus: 0), #none -> rcong }
+    } else { rcong };
+    lo_pos = match rlo { #some(lv) -> lv > 0, #none -> false };
+    hi_neg = match rhi { #some(hv) -> hv < 0, #none -> false };
+    final_nz = rnz || lo_pos || hi_neg;
+    has_iv = match rlo { #some(_) -> true, #none -> match rhi { #some(_) -> true, #none -> false } };
+    next_iv: OptInterval = if has_iv { IntInterval(lo: rlo, hi: rhi) } else { #none };
+    next = DomainSummary(interval: next_iv, congruence: final_cong, finite_set: rfset, is_bottom: false);
+    same = match existing {
+      #none -> false,
+      d -> opt_interval_eq(d.interval, next.interval) && opt_cong_eq(d.congruence, next.congruence),
+    };
+    no_info = !has_iv && match final_cong { #none -> true, _ -> false };
+    RefineOutcome(changed: !same && !no_info, domain: next, is_exact:, is_non_zero: final_nz)
+  }
+}
+
+/// Checks whether a refined domain proves `Div` safe (non-zero divisor, no `i64::MIN / -1`).
+///
+/// ## Params
+/// - [divisor_dom]: Refined [DomainSummary] of the divisor.
+///
+/// ## Returns
+/// `true` iff the divisor is proved strictly positive or strictly below `-1`.
+domain_proves_div_nonzero(divisor_dom: DomainSummary) -> bool {
+  if divisor_dom.is_bottom { false } else {
+    match divisor_dom.interval {
+      #none -> false,
+      iv -> match iv.lo {
+        #some(lo) -> match iv.hi {
+          #some(hi) -> (lo > 0 || hi < 0) && (lo > -1 || hi < -1) && lo >= I64_MIN && hi <= I64_MAX,
+          #none -> lo > 0,
+        },
+        #none -> false,
+      },
+    }
+  }
+}
+
+/// Self-test verifying `Gamma` domain refinement, singleton proofs, and cmp involutions.
+///
+/// ## Returns
+/// `true` iff every Wave O8 `gamma_refine` assertion holds.
+test_gamma_refine() -> bool {
+  base = DomainSummary(
+    interval: IntInterval(lo: #some(0), hi: #some(1000)),
+    congruence: #none,
+    finite_set: #none,
+    is_bottom: false,
+  );
+  res = refine_domain(base, [#ne(0)]);
+  ok1 = res.changed && res.is_non_zero && !res.is_exact && domain_proves_div_nonzero(res.domain);
+
+  r_eq = refine_domain(#none, [#eq(0)]);
+  ok2 = r_eq.changed
+    && r_eq.is_exact
+    && !r_eq.is_non_zero
+    && opt_int_eq(domain_singleton(r_eq.domain), #some(0));
+
+  r_bounds = refine_domain(#none, [#ge(0), #le(7)]);
+  r_bot = refine_domain(r_bounds.domain, [#ge(10)]);
+  ok3 = r_bounds.changed && !r_bounds.is_exact && r_bot.changed && r_bot.domain.is_bottom;
+
+  ok4 = match negate_cmp(#lt) { #ge -> true, _ -> false }
+    && match negate_cmp(#eq) { #ne -> true, _ -> false }
+    && match flip_cmp(#le) { #ge -> true, _ -> false }
+    && match cmp_to_const_constraint(#gt, 0) { #some(#ge(1)) -> true, _ -> false }
+    && match cmp_to_const_constraint(#lt, 8) { #some(#le(7)) -> true, _ -> false }
+    && gamma_refine_report_empty().facts_refined == 0;
+  ok1 && ok2 && ok3 && ok4
+}

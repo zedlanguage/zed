@@ -162,6 +162,10 @@ pub struct MiddleEndReport {
     pub contify_sccs_fused: usize,
     /// Total member functions fused by `contify_scc` (`Wave O2-A`).
     pub contify_scc_funcs_fused: usize,
+    /// `Gamma` arm `EdgeFact` domains tightened by `gamma_refine` (`Wave O8`).
+    pub gamma_facts_refined: usize,
+    /// Pure loop-invariant nodes hoisted from `Theta` bodies by `theta_licm` (`Wave O8`).
+    pub theta_licm_hoisted: usize,
 }
 
 impl MiddleEndReport {
@@ -489,9 +493,9 @@ fn run_egraph_and_fusion_passes(
     }
     let rf = reuse_fuse_pass::run_reuse_fuse_pass_opts(opt, interner, allow_rec_transform)?;
     reuse_fuse_pass::record_report(report, rf.stats);
-    if let Some((rf_mod, rf_rc)) = rf.replaced {
+    rf.replaced.into_iter().for_each(|(rf_mod, rf_rc)| {
         (*opt, *rc) = (rf_mod, rf_rc);
-    }
+    });
     let reactive_out = reactive_pass::run_reactive_middle_end_pass(
         opt,
         interner,
@@ -509,6 +513,10 @@ fn run_egraph_and_fusion_passes(
     report.stream_fuse_certs_verified = sf.certs_verified;
     report.stream_stages_eliminated = sf.stages_eliminated;
     needs_rc |= vector_par_pass::run_vector_par_passes(opt, interner, report)?;
+    let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
+    report.gamma_facts_refined = gr.facts_refined;
+    report.theta_licm_hoisted = tl.nodes_hoisted;
+    needs_rc |= (gr.facts_refined > 0) | (tl.nodes_hoisted > 0);
     if needs_rc {
         *rc = validate_and_plan_rc(opt)?;
     }

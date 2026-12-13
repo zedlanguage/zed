@@ -1,0 +1,314 @@
+//! General pure `Theta` Loop-Invariant Code Motion (`Wave O8`, `O(V + E)`).
+//!
+//! Mirrors: `crates/zed-opt/src/theta_licm.rs` 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Only pure, non-failing, non-allocating `PrimOp` nodes whose inputs are all loop-invariant (defined
+//!   outside the `Theta` body or forwarded unchanged `results[k + 1] == params[k]`) are admitted for
+//!   hoisting.
+//! - Fails closed on `@cryptosafe` functions/regions, `PortCall`, `Apply`, `Lambda`, allocating ops, and
+//!   unproved `Div`/`Mod`/`ArrayGet`.
+
+import num.int.{I64_MIN};
+
+import zir.facts.{DomainSummary, IntInterval, Purity, ZirType};
+
+import zir.ir_ops.{PrimOp};
+
+/// Optional [DomainSummary] for LICM operand proofs.
+type OptDomainSummary = #none | DomainSummary;
+
+/// Summary metrics returned by pure `Theta` LICM (`zed_opt::ThetaLicmReport`).
+///
+/// ## Fields
+/// - [thetas_inspected]: Number of `Theta` loops inspected outside `@cryptosafe` regions.
+/// - [cryptosafe_skipped]: Number of `Theta` loops skipped due to `@cryptosafe` rules.
+/// - [nodes_hoisted]: Number of loop-invariant pure nodes hoisted out of `Theta` bodies.
+/// - [invariant_slots_added]: Number of new invariant `Theta` input/output/body-param slots wired.
+struct ThetaLicmReport {
+  thetas_inspected: int,
+  cryptosafe_skipped: int,
+  nodes_hoisted: int,
+  invariant_slots_added: int,
+}
+
+/// Optional closed `(lo, hi)` integer bounds extracted from an `EdgeFact` domain.
+///
+/// ## Fields
+/// - [has_bounds]: `true` when both `lo` and `hi` are known with `lo <= hi`.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+struct ClosedBounds { has_bounds: bool, lo: int, hi: int }
+
+/// Lightweight node summary for pure-Zed LICM eligibility verification.
+///
+/// ## Fields
+/// - [node_id]: Unique node identifier in the `Theta` body.
+/// - [op]: Primitive operation performed by the node.
+/// - [purity]: Static [Purity] of the node output.
+/// - [is_state]: `true` if the node output carries a linear port-state token.
+/// - [all_inputs_invariant]: `true` if every input is defined outside or is an invariant param.
+/// - [lhs_dom]: Optional [DomainSummary] of input 0 (for `Div` overflow proof).
+/// - [rhs_dom]: Optional [DomainSummary] of input 1 (for `Div`/`Mod` non-zero proof).
+/// - [first_input_ty]: [ZirType] of input 0 (for `TupleGet`/`RecordGet` aggregate check).
+struct LicmCandidate {
+  node_id: int,
+  op: PrimOp,
+  purity: Purity,
+  is_state: bool,
+  all_inputs_invariant: bool,
+  lhs_dom: OptDomainSummary,
+  rhs_dom: OptDomainSummary,
+  first_input_ty: ZirType,
+}
+
+/// Creates a zero-initialized [ThetaLicmReport].
+///
+/// ## Returns
+/// Empty [ThetaLicmReport].
+theta_licm_report_empty() -> ThetaLicmReport = ThetaLicmReport(
+  thetas_inspected: 0,
+  cryptosafe_skipped: 0,
+  nodes_hoisted: 0,
+  invariant_slots_added: 0,
+);
+
+/// Extracts closed `(lo, hi)` integer bounds from [dom].
+///
+/// ## Params
+/// - [dom]: Optional [DomainSummary].
+///
+/// ## Returns
+/// [ClosedBounds] with `has_bounds = true` iff non-bottom singleton or closed interval exists.
+extract_closed_bounds(dom: OptDomainSummary) -> ClosedBounds {
+  none = ClosedBounds(has_bounds: false, lo: 0, hi: 0);
+  match dom {
+    #none -> none,
+    d -> if d.is_bottom { none } else {
+      from_cong = match d.congruence {
+        #none -> none,
+        c -> if c.modulus == 0 { ClosedBounds(has_bounds: true, lo: c.rem, hi: c.rem) } else { none },
+      };
+      if from_cong.has_bounds { from_cong } else {
+        match d.interval {
+          #none -> none,
+          iv -> match iv.lo {
+            #some(lo) -> match iv.hi {
+              #some(hi) -> if lo <= hi { ClosedBounds(has_bounds: true, lo:, hi:) } else { none },
+              #none -> none,
+            },
+            #none -> none,
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Returns `true` iff `Div(lhs, rhs)` is statically proved free of div-by-zero and `i64::MIN / -1`.
+///
+/// ## Params
+/// - [lhs_dom]: Optional dividend domain.
+/// - [rhs_dom]: Optional divisor domain.
+///
+/// ## Returns
+/// `true` iff divisor is non-zero and cannot trigger signed division overflow.
+div_is_proved_safe(lhs_dom: OptDomainSummary, rhs_dom: OptDomainSummary) -> bool {
+  rb = extract_closed_bounds(rhs_dom);
+  if !rb.has_bounds { false } else {
+    non_zero = rb.lo > 0 || rb.hi < 0;
+    no_ovf = if rb.lo > -1 || rb.hi < -1 { true } else {
+      lb = extract_closed_bounds(lhs_dom);
+      lb.has_bounds && lb.lo > I64_MIN
+    };
+    non_zero && no_ovf
+  }
+}
+
+/// Returns `true` iff `Mod(_, rhs)` is statically proved free of zero/negative divisor traps.
+///
+/// ## Params
+/// - [rhs_dom]: Optional modulus domain.
+///
+/// ## Returns
+/// `true` iff divisor lower bound is at least `1`.
+mod_is_proved_safe(rhs_dom: OptDomainSummary) -> bool {
+  rb = extract_closed_bounds(rhs_dom);
+  rb.has_bounds && rb.lo >= 1
+}
+
+/// Returns `true` iff [op] is an unconditionally pure, non-failing, non-allocating primitive.
+local is_always_safe_licm_op(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #neg -> true,
+  #abs -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #arrayLen -> true,
+  #bytesLen -> true,
+  #strLen -> true,
+  #strByteLen -> true,
+  #mapLen -> true,
+  #setLen -> true,
+  #rangeLen -> true,
+  #atomIs(_) -> true,
+  #isAnyAtom -> true,
+  #castToF64 -> true,
+  #castToF32 -> true,
+  _ -> false,
+};
+
+/// Checks whether [op] is a safe, pure, non-allocating, non-failing LICM primitive.
+///
+/// ## Params
+/// - [op]: Candidate [PrimOp].
+/// - [lhs_dom]: Optional domain of input 0.
+/// - [rhs_dom]: Optional domain of input 1.
+/// - [first_ty]: Type of input 0 for aggregate field projections.
+///
+/// ## Returns
+/// `true` iff [op] may be safely hoisted out of a non-`@cryptosafe` `Theta` body.
+is_safe_licm_prim(
+  op: PrimOp,
+  lhs_dom: OptDomainSummary,
+  rhs_dom: OptDomainSummary,
+  first_ty: ZirType,
+) -> bool {
+  if is_always_safe_licm_op(op) { true } else {
+    match op {
+      #tupleGet(_) -> match first_ty { #tuple(_) -> true, _ -> false },
+      #recordGet(_) -> match first_ty { #record(_) -> true, _ -> false },
+      #div -> div_is_proved_safe(lhs_dom, rhs_dom),
+      #mod -> mod_is_proved_safe(rhs_dom),
+      _ -> false,
+    }
+  }
+}
+
+/// Filters [candidates] in a single $O(V)$ pass to those safe to hoist out of a `Theta` body.
+///
+/// ## Params
+/// - [in_cryptosafe]: `true` when the enclosing function or region is `@cryptosafe`.
+/// - [candidates]: Topologically ordered [LicmCandidate] nodes in the `Theta` body.
+///
+/// ## Returns
+/// Ordered list of hoistable `node_id`s (always empty when [in_cryptosafe] is `true`).
+select_hoistable_ids(in_cryptosafe: bool, candidates: [LicmCandidate]) -> [int] {
+  if in_cryptosafe { [] } else {
+    fallback = LicmCandidate(
+      node_id: -1,
+      op: #arrayGet,
+      purity: #impure,
+      is_state: true,
+      all_inputs_invariant: false,
+      lhs_dom: #none,
+      rhs_dom: #none,
+      first_input_ty: #unknown,
+    );
+    res = loop i {
+      initial .out: [int] = [];
+      while i < candidates.len;
+      c = candidates[i] else #outOfBounds -> fallback;
+      is_pure = match c.purity { #pure -> true, _ -> false };
+      keep = is_pure
+        && !c.is_state
+        && c.all_inputs_invariant
+        && is_safe_licm_prim(c.op, c.lhs_dom, c.rhs_dom, c.first_input_ty);
+      out' = if keep then out.push(c.node_id) else out;
+    };
+    res.out
+  }
+}
+
+/// Self-test verifying pure `Theta` LICM admission and fail-closed safety guards.
+///
+/// ## Returns
+/// `true` iff every Wave O8 `theta_licm` assertion holds.
+test_theta_licm() -> bool {
+  pos_dom = DomainSummary(
+    interval: IntInterval(lo: #some(1), hi: #some(100)),
+    congruence: #none,
+    finite_set: #none,
+    is_bottom: false,
+  );
+  c1 = LicmCandidate(
+    node_id: 1,
+    op: #mul,
+    purity: #pure,
+    is_state: false,
+    all_inputs_invariant: true,
+    lhs_dom: #none,
+    rhs_dom: #none,
+    first_input_ty: #int,
+  );
+  c2 = LicmCandidate(
+    node_id: 2,
+    op: #arrayLen,
+    purity: #pure,
+    is_state: false,
+    all_inputs_invariant: true,
+    lhs_dom: #none,
+    rhs_dom: #none,
+    first_input_ty: #int,
+  );
+  c3 = LicmCandidate(
+    node_id: 3,
+    op: #div,
+    purity: #pure,
+    is_state: false,
+    all_inputs_invariant: true,
+    lhs_dom: #none,
+    rhs_dom: pos_dom,
+    first_input_ty: #int,
+  );
+  ok1 = select_hoistable_ids(false, [c1, c2, c3]).len == 3;
+
+  c_unproved_div = LicmCandidate(
+    node_id: 10,
+    op: #div,
+    purity: #pure,
+    is_state: false,
+    all_inputs_invariant: true,
+    lhs_dom: #none,
+    rhs_dom: #none,
+    first_input_ty: #int,
+  );
+  c_arr_get = LicmCandidate(
+    node_id: 11,
+    op: #arrayGet,
+    purity: #pure,
+    is_state: false,
+    all_inputs_invariant: true,
+    lhs_dom: #none,
+    rhs_dom: #none,
+    first_input_ty: #int,
+  );
+  c_variant = LicmCandidate(
+    node_id: 12,
+    op: #add,
+    purity: #pure,
+    is_state: false,
+    all_inputs_invariant: false,
+    lhs_dom: #none,
+    rhs_dom: #none,
+    first_input_ty: #int,
+  );
+  ok2 = select_hoistable_ids(false, [c_unproved_div, c_arr_get, c_variant]).len == 0
+    && select_hoistable_ids(true, [c1]).len == 0
+    && theta_licm_report_empty().nodes_hoisted == 0;
+  ok1 && ok2
+}
