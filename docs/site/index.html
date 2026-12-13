@@ -220,9 +220,9 @@
             <h3>One Command-Line Tool, 7 Targets</h3>
             <p>A single <code>zedc</code> binary formats, checks, runs, and cross-compiles to Linux, macOS, Windows (<code>x86_64</code> &amp; <code>aarch64</code>), and <code>wasm32-wasi</code> with no external SDK.</p>
             <pre class="cli-snippet"><code>zedc run hello.zed
-zedc build --release --target macos-aarch64 app.zed -o app-mac
-zedc build --release --target windows-x86_64 --single-core app.zed -o app.exe
-zedc build --release --target wasm32-wasi --no-threads app.zed -o app.wasm</code></pre>
+zedc build --opt release --target aarch64-macos app.zed -o app-mac
+zedc build --opt release --target x86_64-windows --single-core app.zed -o app.exe
+zedc build --opt release --target wasm32-wasi --no-threads app.zed -o app.wasm</code></pre>
           </div>
           <div class="eco-card">
             <h3>Repositories &amp; Editor Support</h3>

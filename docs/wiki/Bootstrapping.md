@@ -1,6 +1,6 @@
 # Bootstrapping Zed (`zedc`) from Source
 
-This guide provides complete, reproducible, step-by-step instructions to bootstrap the self-hosted Zed compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage1 -> stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, cross-compile and validate all **7 distribution targets** (`{linux, macos, windows} x {x86_64, aarch64}` plus portable `wasm32-wasi` / `zedc.wasm`), and execute the **10-part, 61-module pure-Zed selfhost verification suite** plus the **9-module selfhost benchmark suite** (70 modules total, `PortCaps = []`).
+This guide provides complete, reproducible, step-by-step instructions to bootstrap the self-hosted Zed compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage1 -> stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, cross-compile and validate all **7 distribution targets** (`{linux, macos, windows} x {x86_64, aarch64}` plus portable `wasm32-wasi` / `zedc.wasm`), and execute the **12-part, 75-module pure-Zed selfhost verification suite** plus the **9-module selfhost benchmark suite** (84 modules total, `PortCaps = []`).
 
 - **Compiler Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
@@ -203,7 +203,7 @@ Because `--target <target_id>` constructs a pure `S0` `TargetSpec` containing ze
 
 ## 6. Run the Pure-Zed Selfhost Verification Suite
 
-Zed ships a **10-part, 61-module pure-Zed verification suite** plus a **9-module selfhost benchmark suite** (70 modules total, `PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
+Zed ships a **12-part, 75-module pure-Zed verification suite** plus a **9-module selfhost benchmark suite** (84 modules total, `PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
 
 | Suite Directory | Modules | Focus Areas |
 | --- | ---: | --- |
@@ -217,10 +217,11 @@ Zed ships a **10-part, 61-module pure-Zed verification suite** plus a **9-module
 | `zed/tests/selfhost_suite_part8/` | 6 | C-parity fast ops, SMT float & bitvector peepholes, backend superopt & ICF, net protocols & tooling, loop generations & primed reads, symbolic units & binary grammars |
 | `zed/tests/selfhost_suite_part9/` | 7 | `arch` platform intrinsics, cross-target linkers, ABI/regalloc/scheduler, `HttpArena` networking, GPU FP/int types, DBSP wavefronts, C-parity & superopt |
 | `zed/tests/selfhost_suite_part10/` | 6 | End-to-end selfhost lowering, codegen/ABI parity, optimizer & verification regressions, stdlib/runtime invariants |
-| `zed/tests/selfhost_suite_part11/` | 6 | Wave O1-A fastdiv/BV peepholes, Wave O4-A horizontal SLP & `@cryptosafe`, 7-target CLI triples, low-float CPU emulation, Z3 domains, oracle & `libzed` rebind |
+| `zed/tests/selfhost_suite_part11/` | 6 | Constant-divisor Euclidean fastdiv & bitvector peepholes, horizontal SLP vectorization & `@cryptosafe`, 7-target CLI triples, low-float CPU emulation, Z3 domains, oracle & `libzed` rebind |
+| `zed/tests/selfhost_suite_part12/` | 8 | Flat-vector tag completeness, SCC contification, byte-fast & LICM lowering, wavefront edges, symbolic unit calculus, low-float/sub-byte ints, 7-target CLI triples & negative controls |
 | `zed/tests/selfhost_bench_suite/` | 9 | Scaling & performance benchmarks (`b01`–`b08`, `zedc bench --dot-assign --size 64`) plus `b09_negative_controls.zed` (148 tests) |
 
-Run all 10 pure-Zed verification suites plus `selfhost_bench_suite` with strict warning denial and zero test caching:
+Run all 12 pure-Zed verification suites plus `selfhost_bench_suite` with strict warning denial and zero test caching:
 
 ```bash
 ZEDC=build/cargo/release/zedc
@@ -237,6 +238,7 @@ for dir in \
   zed/tests/selfhost_suite_part9 \
   zed/tests/selfhost_suite_part10 \
   zed/tests/selfhost_suite_part11 \
+  zed/tests/selfhost_suite_part12 \
   zed/tests/selfhost_bench_suite; do
   matched=0
   for suite in "$dir"/*.zed; do

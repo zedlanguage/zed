@@ -186,7 +186,7 @@ function mountVisualizer(container, vizSpec) {
     const redraw = () => {
       stage.innerHTML = renderDdgSvg({ parallelBool });
       readout.textContent = parallelBool
-        ? 'Independent expressions run side by side in parallel, and &&& cancels the sibling branch as soon as either side returns false.'
+        ? 'Independent expressions run side by side in parallel, and &&& cancels the other branch as soon as either side returns false.'
         : 'One at a time: each step waits for the previous one to finish.';
     };
     controls.querySelector('[data-toggle]').addEventListener('click', (e) => {

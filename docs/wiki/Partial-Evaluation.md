@@ -80,7 +80,7 @@ When compiling for `aarch64-macos`, PE folds `pick_page_size(target)` to the lit
 
 ### 3.2 Static vs. Dynamic Checking: Siloed Type Systems & JITs vs. Unified Domain PE
 
-In **TypeScript** and **Python**, static type annotations are erased or ignored at runtime, forcing developers to duplicate every invariant as manual runtime `if` checks. In **Java**, bounds and null checks are always emitted dynamically and only later speculated away by a heavyweight JIT.
+In **TypeScript** and **Python**, static type annotations are erased or ignored at runtime, forcing developers to duplicate every invariant as manual runtime `if` checks (while Python/Java JITs such as PyPy or HotSpot try to speculate those checks away only after warm-up).
 
 **Before (TypeScript & Java — duplicated runtime guards or speculative JIT elimination):**
 
@@ -98,6 +98,14 @@ function normalizedBucket(xs: number[], idx: number, scale: number): number {
 static int normalizedBucket(int[] xs, int idx, int scale) {
   return xs[idx] / scale; // ArrayIndexOutOfBoundsException / ArithmeticException at runtime
 }
+```
+
+```python
+# Python: type hints are unchecked at runtime; invariants require explicit guards or JIT tracing
+def normalized_bucket(xs: list[int], idx: int, scale: int) -> int:
+    if scale == 0:
+        raise ValueError("div by zero")
+    return xs[idx] // scale
 ```
 
 **After (Zed — one `T | #failureAtom` semantics specialized by Domain PE):**
@@ -174,10 +182,10 @@ When `a` and `b` have small `S0`-known lengths (or literal arrays), `mix` specia
 
 In **C/C++**, **Rust**, **Java**, and **Haskell**, zero-overhead binary parsers, serialization codecs, and static lookup tables usually require external code generators (`protoc`, `yacc`), fragile procedural macros, or complex type-level programming (`Template Haskell`, type families).
 
-**Before (External schema + codegen build step):**
+**Before (External code generator or Rust `proc-macro` token-stream expansion):**
 
 ```text
-schema.proto  -->  protoc (external tool)  -->  generated_pb.rs / .cc / .java
+schema.proto  -->  protoc / #[derive(Decode)] proc-macro  -->  generated parser/serializer code
 ```
 
 **After (Zed — declarative bijective `struct ... grammar`, specialized via `mix` into straight-line native code):**
@@ -201,8 +209,23 @@ Traditional languages either link a large monolithic runtime archive (GC, thread
 
 In Zed, the runtime is parameterized by `TargetSpec` at $\mathbf{S}_0$:
 
-- A `--single-core`, `--no-threads`, `--freestanding`, or `wasm32-wasip1` / `wasm32-wasi` build specializes with `threads_allowed = false`, pruning the work-stealing thread pool (`0 B`) and lowering reference-count updates to plain non-atomic increments/decrements.
+- A `--single-core`, `--no-threads` (`#noThreads` single-core specialization), `--freestanding`, or `wasm32-wasip1` / `wasm32-wasi` build specializes with `threads_allowed = false`, pruning the work-stealing thread pool (`0 B`) and lowering reference-count updates to plain non-atomic increments/decrements.
 - A program that never uses `BigInt`, DBSP streams, or hardware PMU counters prunes those runtime modules completely (`0 B`), producing stripped standalone native executables strictly below `1 MB` with zero leaked compiler symbols.
+
+---
+
+### 3.6 Symbolic Algebra & Physical Units at $\mathbf{S}_0$
+
+In traditional ecosystems, symbolic differentiation, algebraic simplification, and dimensional analysis live in separate external libraries (SymPy, CasADi, Boost.Units) that either incur runtime AST overhead or rely on brittle C++ template metaprogramming. In Zed, `derivative`, `gradient`, `simplify`, and `integral` run directly at $\mathbf{S}_0$ alongside SI dimensional checking, then erase all unit metadata before machine code emission:
+
+```zed
+fall(t: f64 with units("s")) -> f64 with units("m") =
+  0.5 * (9.81 with units("m s^-2")) * t * t;
+
+// Specialized at S0: `derivative(fall)` simplifies to `9.81 * t` with unit `m s^-1`,
+// and unit metadata erases to a single native `fmul` instruction.
+speed_at(t: f64 with units("s")) -> f64 with units("m s^-1") = derivative(fall)(t);
+```
 
 ---
 

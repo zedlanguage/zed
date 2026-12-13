@@ -43,7 +43,7 @@ export function renderDdgSvg({ parallelBool = true } = {}) {
         box(24, 142, 136, 48, 'b = load(cfg)', 'Worker Lane 2', '#4fd1c5', '#172b32', ' data-lane="2"'),
         box(216, 34, 152, 48, 'p = check(a)', 'Parallel LHS', '#7aa2f7', '#1a2538', ' data-lane="1"'),
         box(216, 142, 152, 48, 'q = check(b)', 'Parallel RHS', '#4fd1c5', '#172b32', ' data-lane="2"'),
-        box(426, 88, 186, 52, 'ok = p &&& q', 'Cancel sibling on false', '#9ece6a', '#1d2d22', ' data-node="join"'),
+        box(426, 88, 186, 52, 'ok = p &&& q', 'Cancel other branch on false', '#9ece6a', '#1d2d22', ' data-node="join"'),
       ]
     : [
         box(18, 88, 126, 48, 'a = parse(src)', 'Step 1', '#9fb0c8', '#1a2230', ' data-lane="0"'),

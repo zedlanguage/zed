@@ -215,7 +215,8 @@ function verifyTocPagesAndAnchors() {
   ];
   for (const rel of userFacingFiles) {
     const text = fs.readFileSync(path.join(siteDir, rel), 'utf8');
-    assert.ok(!/zedlanguage\/zed/i.test(text), `Stale zedlanguage/zed link in ${rel}`);
+    assert.ok(!/zedlanguage\/zed|zed-live-docs\.web\.app/i.test(text), `Stale external link in ${rel}`);
+    assert.ok(!/\b(?:Engineering-Zed|post_bootstrap_parity_ledger|DDG\s+siblings?)\b/i.test(text), `Leaked internal term in ${rel}`);
     assert.ok(!/\bR(?:10|[0-9])(?:-[0-9a-z]+)?\b/.test(text), `Internal ring label in ${rel}`);
     assert.ok(!/\b(?:Step\s+9[A-Z]|Wave\s+O[0-9]|plan_dag|MNM)\b/.test(text), `Internal milestone label in ${rel}`);
     assert.ok(!/\b(?:Evals:|Cutoffs:|Budgets:|Recent Wasm)\b/.test(text), `Internal telemetry clutter in ${rel}`);
