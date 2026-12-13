@@ -1,0 +1,43 @@
+//! Regression tests for WasmGC abstract reference subtyping (`PortCaps = []`).
+
+import validate_mod_types.{WasmModMeta, valtype_compat};
+
+local empty_meta() -> WasmModMeta = WasmModMeta(
+  ok: true,
+  err_code: 0,
+  sec_cnt: 0,
+  sec_type_cnt: 0,
+  imp_fn_cnt: 0,
+  def_fn_cnt: 0,
+  code_cnt: 0,
+  exp_cnt: 0,
+  mem_cnt: 0,
+  data_decl: 0,
+  data_seen: 0,
+  code_start: 0,
+  code_end: 0,
+  ty_meta: [],
+  ty_pool: [],
+  fn_ty: [],
+  globs: [],
+  tbl_tys: [],
+);
+
+/// Verifies WasmGC abstract reference hierarchy: `arrayref (106)`, `structref (107)`, `i31ref (108)` `<:`
+/// `eqref (109)` `<:` `anyref (110)`, while remaining disjoint from `funcref (112)` and `externref (111)`.
+test_wasmgc_abstract_ref_subtyping() -> bool {
+  m = empty_meta();
+  pos = valtype_compat(106, 109, m)
+    && valtype_compat(106, 110, m)
+    && valtype_compat(107, 109, m)
+    && valtype_compat(107, 110, m)
+    && valtype_compat(108, 109, m)
+    && valtype_compat(108, 110, m)
+    && valtype_compat(109, 110, m);
+  neg = !valtype_compat(109, 107, m)
+    && !valtype_compat(110, 109, m)
+    && !valtype_compat(107, 106, m)
+    && !valtype_compat(106, 112, m)
+    && !valtype_compat(109, 111, m);
+  pos && neg
+}

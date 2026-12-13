@@ -6,7 +6,7 @@ import encode.{ArmInst, encode_inst, mk_inst};
 
 import ir.{IrFunc, ir_op_is_fp_dst, rt_sym_alloc, rt_sym_closure_new, rt_sym_rc_dec, rt_sym_rc_inc};
 
-import isa_tiers.{cond_eq, cond_ge, cond_gt, cond_le, cond_lt, cond_ne, gi};
+import isa_tiers.{cond_eq, cond_ge, cond_gt, cond_le, cond_lt, cond_mi, cond_ne, gi};
 
 import phi_moves.{resolve_parallel_moves};
 
@@ -312,7 +312,7 @@ emit_fp_op(ws: [int], ra: RegAllocResult, vid: int, op: int, u0: int, u1: int, u
     emit_store_vreg(emit_w(w0, mk_inst(46, 29, 29, 30, 31, 0, 0, 0)), ra, vid, 29)
   } else if op == 29 || op == 30 {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 29), ra, u1, 30);
-    cc = if op == 29 then cond_lt() else cond_eq();
+    cc = if op == 29 then cond_mi() else cond_eq();
     w1 = emit_w(emit_w(w0, mk_inst(47, 0, 29, 30, 0, 0, 0, 0)), mk_inst(22, 16, 0, 0, 0, 0, cc, 0));
     emit_store_vreg(w1, ra, vid, 16)
   } else if op == 31 || op == 33 {

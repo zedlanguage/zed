@@ -1,0 +1,37 @@
+//! Regression tests for ARM64 lowering soundness (`PortCaps = []`).
+
+import decode.{decode_word};
+
+import isa_tiers.{cond_eq, cond_mi, gi};
+
+import lower_ops.{emit_fp_op};
+
+import regalloc.{RegAllocResult};
+
+local sample_ra() -> RegAllocResult = RegAllocResult(
+  vreg_phys: [8, 9, 19],
+  vreg_is_fp: [1, 1, 0],
+  vreg_spill: [-1, -1, -1],
+  callee_gprs: [19],
+  callee_fps: [8, 9],
+  spill_slots: 0,
+  out_stack_bytes: 0,
+  spill_base_off: 0,
+  save_gpr_off: 0,
+  save_fp_off: 0,
+  fp_lr_off: 0,
+  frame_bytes: 32,
+  max_live: 3,
+);
+
+/// `IR_FLTT` (`op == 29`) must emit `CSET` with `MI` (`cond_mi() == 4`, testing `N == 1`) so that unordered
+/// `NaN` comparisons (`NZCV = 0011`) evaluate to `false` instead of `true` (`LT` tests `N != V`).
+test_arm64_fltt_nan_safe_cond_mi() -> bool {
+  ra = sample_ra();
+  ws_lt = emit_fp_op([], ra, 2, 29, 0, 1, 0);
+  ws_eq = emit_fp_op([], ra, 2, 30, 0, 1, 0);
+  // Layout: [FMOV d29, d8], [FMOV d30, d9], [FCMP d29, d30], [CSET x16, cc], [MOV x19, x16].
+  cset_lt = decode_word(gi(ws_lt, 3, 0));
+  cset_eq = decode_word(gi(ws_eq, 3, 0));
+  cset_lt.op == 22 && cset_lt.cond == cond_mi() && cset_eq.op == 22 && cset_eq.cond == cond_eq()
+}

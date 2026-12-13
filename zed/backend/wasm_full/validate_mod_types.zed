@@ -162,7 +162,7 @@ valtype_compat(got: int, exp: int, m: WasmModMeta) -> bool {
     } else if tk == 1 { exp is int[107, 109..=110] } else if tk == 2 { exp is int[106, 109..=110] } else {
       false
     }
-  } else if got == 108 { exp is int[109..=110] } else { false }
+  } else if got is int[106..=108] { exp is int[109..=110] } else if got == 109 { exp == 110 } else { false }
 }
 
 /// Parses a constant initializer expression terminated by `0x0B` whose type matches [exp_ty].

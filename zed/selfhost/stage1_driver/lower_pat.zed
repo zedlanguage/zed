@@ -76,6 +76,16 @@ all_pats_irrefutable(ro: LowerRo, pids: [PatId]) -> bool = loop k {
   };
 }.ok;
 
+/// Inserts the atom name of [pid] into [atoms] iff all of its payload sub-patterns are irrefutable.
+local insert_irref_atom_pat(ro: LowerRo, atoms: Set(Utf8String), pid: PatId) -> Set(
+  Utf8String,
+) = match arena_pat(ro.arena, pid) {
+  #atom(pa) -> if all_pats_irrefutable(ro, pa.ordered) {
+    atoms.insert(interner_resolve_or_empty(ro.it, pa.name))
+  } else { atoms },
+  _ -> atoms,
+};
+
 /// Checks static exhaustiveness and unreachable post-catch-all arms of [arms] against [scrut_ty].
 check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok | CompileErr {
   if arms.len == 0 { err_check("non-exhaustive `match`: empty arm list") } else {
@@ -96,7 +106,7 @@ check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok |
             #none -> match arena_pat(ro.arena, arm.pat) {
               #wild -> (true, atoms, has_t, has_f, has_tup),
               #name(_) -> (true, atoms, has_t, has_f, has_tup),
-              #tuple(_) -> (all, atoms, has_t, has_f, true),
+              #tuple(ps) -> (all, atoms, has_t, has_f, has_tup || all_pats_irrefutable(ro, ps)),
               #bool(flag) -> if flag then (all, atoms, true, has_f, has_tup) else (
                 all,
                 atoms,
@@ -104,11 +114,7 @@ check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok |
                 true,
                 has_tup,
               ),
-              #atom(pa) -> {
-                anm = interner_resolve_or_empty(ro.it, pa.name);
-                sub_any = all_pats_irrefutable(ro, pa.ordered);
-                (all, if sub_any then atoms.insert(anm) else atoms, has_t, has_f, has_tup)
-              },
+              #atom(_) -> (all, insert_irref_atom_pat(ro, atoms, arm.pat), has_t, has_f, has_tup),
               #or(ps) -> {
                 sub = loop j {
                   initial .sa = atoms;
@@ -116,7 +122,7 @@ check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok |
                   initial .sf = has_f;
                   while j < ps.len;
                   sstep = match arena_pat(ro.arena, gi(ps, j, -1)) {
-                    #atom(pa) -> (sa.insert(interner_resolve_or_empty(ro.it, pa.name)), st, sf),
+                    #atom(_) -> (insert_irref_atom_pat(ro, sa, gi(ps, j, -1)), st, sf),
                     #bool(fl) -> if fl then (sa, true, sf) else (sa, st, true),
                     _ -> (sa, st, sf),
                   };

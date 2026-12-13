@@ -1,0 +1,80 @@
+//! Regression tests for `stage1_driver` soundness (`PortCaps = []`).
+
+import ir.{IR_AND, IR_CMP, IR_OR};
+
+import stage1_driver.compiler.{check_source};
+
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
+
+import stage1_driver.lower_frames.{ext_pool_new};
+
+import stage1_driver.mod_graph.{build_workspace_env};
+
+import stage1_driver.rodata.{rodata_pool_new};
+
+import stage1_driver.types.{empty_fn_sig};
+
+local is_check_err(src: Utf8String) -> bool = match check_source(src) {
+  #err(e) -> match e.kind { #check -> true, _ -> false },
+  _ -> false,
+};
+
+local is_check_ok(src: Utf8String) -> bool = match check_source(src) { #err(_) -> false, _ -> true };
+
+local count_op_in_main(src: Utf8String, target_op: int) -> int = match build_workspace_env(
+  Map().set("__main", src),
+  "__main",
+) {
+  #err(_) -> -1,
+  ws -> {
+    sig = ws.fns[0] else #outOfBounds -> empty_fn_sig();
+    match ws.units[sig.unit_idx] {
+      #outOfBounds -> -1,
+      unit -> match lower_fn_to_ir_with_closures(
+        unit.arena,
+        unit.it,
+        unit.scope,
+        sig,
+        ext_pool_new(),
+        rodata_pool_new(),
+      ) {
+        #err(_) -> -1,
+        out -> loop i {
+          initial .cnt = 0;
+          while i < out.irf.ops.len;
+          op = out.irf.ops[i] else #outOfBounds -> -1;
+          if op == target_op {
+            cnt' = cnt + 1;
+          };
+        }.cnt,
+      },
+    }
+  },
+};
+
+/// `check_match_exhaustive` must reject refutable tuple and or-atom patterns while accepting irrefutable
+/// ones.
+test_stage1_exhaustive_rejects_refutable_tuple_and_or_atom() -> bool {
+  bad_tup = is_check_err("main() -> int { p = (1, 2); match p { (0, 0) -> 1 } }");
+  bad_or = is_check_err(
+    "main() -> int { v: #ok(int) | #err(int) = #ok(1); match v { (#ok(0) | #err(0)) -> 1 } }",
+  );
+  ok_tup = is_check_ok("main() -> int { p = (1, 2); match p { (a, b) -> a + b } }");
+  ok_or = is_check_ok(
+    "main() -> int { v: #ok(int) | #err(int) = #ok(1); match v { (#ok(_) | #err(_)) -> 1 } }",
+  );
+  bad_tup && bad_or && ok_tup && ok_or
+}
+
+/// Tagged-union equality (`==`/`!=`) must compare both tag and payload, combining with `IR_AND`/`IR_OR`.
+test_stage1_tagged_eq_compares_payload() -> bool {
+  src_eq = "main() -> int { a: #ok(int) | #err(int) = #ok(1); "
+    ++ "b: #ok(int) | #err(int) = #ok(2); if a == b then 1 else 0 }";
+  src_ne = "main() -> int { a: #ok(int) | #err(int) = #ok(1); "
+    ++ "b: #ok(int) | #err(int) = #ok(2); if a != b then 1 else 0 }";
+  eq_cmps = count_op_in_main(src_eq, IR_CMP);
+  eq_ands = count_op_in_main(src_eq, IR_AND);
+  ne_cmps = count_op_in_main(src_ne, IR_CMP);
+  ne_ors = count_op_in_main(src_ne, IR_OR);
+  eq_cmps >= 2 && eq_ands >= 1 && ne_cmps >= 2 && ne_ors >= 1
+}
