@@ -2,9 +2,10 @@
 //! (`zed/selfhost/stage1_driver/main.zed`).
 //!
 //! Subcommands:
-//! - `stage1 version`
-//! - `stage1 check <in.zed>` (resolves sibling multi-module imports automatically)
-//! - `stage1 fmt <in.zed>`
+//! - `stage1 version` / `stage1 --version`
+//! - `stage1 targets`
+//! - `stage1 check [--deny-warnings] [--dot-assign] <in.zed>`
+//! - `stage1 fmt [--check] <in.zed>`
 //! - `stage1 emit-obj <in.zed> <out.o>` (multi-module compile -> `x64_full` verify -> ELF64 `.o`)
 
 import span.types.{span_int_to_dec};
@@ -47,6 +48,26 @@ local render_check_summary(s: CheckSummary) -> Utf8String = "ok: functions="
   ++ (if s.has_main then "true" else "false")
   ++ "\n";
 
+/// Renders the 7 canonical zero-external-SDK release targets supported by `zedc`.
+local render_targets() -> Utf8String = "release targets (zero_external_sdk=true):\n"
+  ++ "  x86_64-linux     arch=x86_64   os=linux    format=elf64     abi=sysv-amd64\n"
+  ++ "  aarch64-linux    arch=aarch64  os=linux    format=elf64     abi=aapcs64-linux\n"
+  ++ "  x86_64-macos     arch=x86_64   os=macos    format=macho64   abi=sysv-amd64\n"
+  ++ "  aarch64-macos    arch=aarch64  os=macos    format=macho64   abi=apple-arm64\n"
+  ++ "  x86_64-windows   arch=x86_64   os=windows  format=pe32plus  abi=win64\n"
+  ++ "  aarch64-windows  arch=aarch64  os=windows  format=pe32plus  abi=win-arm64\n"
+  ++ "  wasm32-wasi      arch=wasm32   os=wasi     format=wasm      abi=wasm32-wasi\n";
+
+/// Finds the first positional path argument for `check`, skipping recognized check flags.
+local parse_check_path(args: [Utf8String]) -> Utf8String = loop i {
+  initial .found = "";
+  while i + 2 < args.len && found == "";
+  tok = args[i + 2] else #outOfBounds -> "";
+  if tok != "--deny-warnings" && tok != "--dot-assign" && tok != "--no-cache" {
+    found' = tok;
+  };
+}.found;
+
 /// Runs `check` against a disk entry file [in_path] (including any transitively imported sibling modules).
 local run_check_path(in_path: Utf8String) -> CliOutcome = match load_workspace_from_disk(in_path) {
   #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
@@ -57,10 +78,16 @@ local run_check_path(in_path: Utf8String) -> CliOutcome = match load_workspace_f
   },
 };
 
-/// Runs `fmt` against already-read UTF-8 source [src].
-local run_fmt_src(src: Utf8String) -> CliOutcome = match format_source_canon(src) {
+/// Runs `fmt` (or `fmt --check`) against already-read UTF-8 source [src].
+local run_fmt_src(
+  src: Utf8String,
+  check_only: bool,
+  in_path: Utf8String,
+) -> CliOutcome = match format_source_canon(src) {
   #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-  formatted -> #ok(formatted),
+  formatted -> if !check_only { #ok(formatted) } else if formatted == src {
+    #ok("ok: " ++ in_path ++ " is canonically formatted\n")
+  } else { #fail(1, "fmt drift: " ++ in_path ++ "\n") },
 };
 
 /// Runs `emit-obj` against a disk entry file [in_path], writing [out_path] strictly on full verification.
@@ -81,15 +108,23 @@ local run_emit_path(in_path: Utf8String, out_path: Utf8String) -> CliOutcome = m
 /// Dispatches CLI arguments [args] using `port(Fs)` for file reads and returning a [CliOutcome].
 local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
   cmd = args[1] else #outOfBounds -> "";
-  if cmd == "version" { #ok("zed-stage1 0.1.0 (pure-zed x86_64-linux-elf64)\n") } else if cmd == "check" {
-    in_path = args[2] else #outOfBounds -> "";
-    if in_path == "" then #fail(2, "usage: stage1 check <in.zed>\n") else run_check_path(in_path)
+  if cmd == "version" || cmd == "--version" {
+    #ok("zed-stage1 0.1.0 (pure-zed x86_64-linux-elf64)\n")
+  } else if cmd == "targets" { #ok(render_targets()) } else if cmd == "check" {
+    in_path = parse_check_path(args);
+    if in_path == "" then #fail(
+      2,
+      "usage: stage1 check [--deny-warnings] [--dot-assign] <in.zed>\n",
+    ) else run_check_path(in_path)
   } else if cmd == "fmt" {
-    in_path = args[2] else #outOfBounds -> "";
-    if in_path == "" { #fail(2, "usage: stage1 fmt <in.zed>\n") } else {
+    a2 = args[2] else #outOfBounds -> "";
+    (check_only, in_path) = if a2 == "--check" { (true, args[3] else #outOfBounds -> "") } else {
+      (false, a2)
+    };
+    if in_path == "" { #fail(2, "usage: stage1 fmt [--check] <in.zed>\n") } else {
       match read_source_file(in_path) {
         #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-        src -> run_fmt_src(src),
+        src -> run_fmt_src(src, check_only, in_path),
       }
     }
   } else if cmd == "emit-obj" {
@@ -99,10 +134,11 @@ local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
       2,
       "usage: stage1 emit-obj <in.zed> <out.o>\n",
     ) else run_emit_path(in_path, out_path)
-  } else { #fail(2, "usage: stage1 <version|check|fmt|emit-obj> [args...]\n") }
+  } else { #fail(2, "usage: stage1 <version|--version|targets|check|fmt|emit-obj> [args...]\n") }
 }
 
-/// Real OS CLI entrypoint for `stage1` accepting `version`, `check`, `fmt`, and `emit-obj`.
+/// Real OS CLI entrypoint for `stage1` accepting `version`, `--version`, `targets`, `check`, `fmt`, and
+/// `emit-obj`.
 ///
 /// ## Params
 /// - [m]: Explicit `MainArgs` capability bundle (`args`, `stdout`, `stderr`).

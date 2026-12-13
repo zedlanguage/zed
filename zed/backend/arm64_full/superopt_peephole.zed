@@ -41,7 +41,8 @@ import superopt.{
 /// ## Fields
 /// - [is_const]: `1` if SSA vreg `i` is an `IR_CONST_I64`, else `0`.
 /// - [cval]: 64-bit constant value when `is_const[i] == 1`.
-struct Arm64SuperoptInfo { is_const: [int], cval: [int] }
+/// - [last_use]: Max direct-operand use index per vreg (guards indirect-operand fusion).
+struct Arm64SuperoptInfo { is_const: [int], cval: [int], last_use: [int] }
 
 /// Computes the `$O(V)` integer constant table for [fn].
 ///
@@ -55,13 +56,45 @@ analyze_arm64_superopt(fn: IrFunc) -> Arm64SuperoptInfo {
   res = loop i {
     initial .ic = fill_i(n, 0);
     initial .cv = fill_i(n, 0);
+    initial .lu = fill_i(n, -1);
     while i < n;
     if gi(fn.ops, i, -1) == 0 {
       ic' = set_i(ic, i, 1);
       cv' = set_i(cv, i, gi(fn.imm, i, 0));
     };
+    u0 = gi(fn.a0, i, -1);
+    u1 = gi(fn.a1, i, -1);
+    u2 = gi(fn.a2, i, -1);
+    lu1 = if u0 >= 0 && u0 < n && i > gi(lu, u0, -1) then set_i(lu, u0, i) else lu;
+    lu2 = if u1 >= 0 && u1 < n && i > gi(lu1, u1, -1) then set_i(lu1, u1, i) else lu1;
+    lu' = if u2 >= 0 && u2 < n && i > gi(lu2, u2, -1) then set_i(lu2, u2, i) else lu2;
   };
-  Arm64SuperoptInfo(is_const: res.ic, cval: res.cv)
+  Arm64SuperoptInfo(is_const: res.ic, cval: res.cv, last_use: res.lu)
+}
+
+/// Returns `true` iff vreg [v]'s home in [ra] is guaranteed unclobbered at [pos].
+local is_val_avail_a64(fn: IrFunc, ra: RegAllocResult, an: Arm64SuperoptInfo, v: int, pos: int) -> bool {
+  if v < 0 { false } else if gi(an.last_use, v, -1) >= pos { true } else if v >= pos { false } else {
+    r = gi(ra.vreg_phys, v, -1);
+    sp = gi(ra.vreg_spill, v, -1);
+    if r < 0 && sp < 0 { false } else {
+      loop i {
+        initial .ok = true;
+        while v + 1 + i < pos && ok;
+        k = v + 1 + i;
+        op = gi(fn.ops, k, -1);
+        if op == 15
+          || op == 16
+          || op == 17
+          || op == 18
+          || op == 19
+          || r >= 0 && gi(ra.vreg_phys, k, -1) == r
+          || sp >= 0 && gi(ra.vreg_spill, k, -1) == sp {
+          ok' = false;
+        };
+      }.ok
+    }
+  }
 }
 
 /// Returns `true` iff vreg [v] is a known integer constant.
@@ -151,10 +184,10 @@ local try_arm64_add_sub(
     (emit_store_vreg(emit_load_vreg(ws, ra, u0, 16), ra, vid, 16), true)
   } else if !is_sub && has_c(an, u0) && get_c(an, u0) == 0 {
     (emit_store_vreg(emit_load_vreg(ws, ra, u1, 16), ra, vid, 16), true)
-  } else if s1 >= 0 {
+  } else if s1 >= 0 && is_val_avail_a64(fn, ra, an, s1, vid) {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, s1, 17);
     (emit_store_vreg(w0.push(arm64_encode_add_sub_lsl(is_sub, 16, 16, 17, k1)), ra, vid, 16), true)
-  } else if s0 >= 0 {
+  } else if s0 >= 0 && is_val_avail_a64(fn, ra, an, s0, vid) {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, 16), ra, s0, 17);
     (emit_store_vreg(w0.push(arm64_encode_add_sub_lsl(false, 16, 16, 17, k0)), ra, vid, 16), true)
   } else if has_c(an, u1) && get_c(an, u1) > 0 && get_c(an, u1) <= 4095 {
@@ -179,13 +212,13 @@ local try_arm64_extr_ror(
 ) -> ([int], bool) {
   (la, kl) = match_shl_k(fn, an, u0);
   (rb, kr) = match_shr_k(fn, an, u1);
-  if la >= 0 && la == rb && kl + kr == 64 {
+  if la >= 0 && la == rb && kl + kr == 64 && is_val_avail_a64(fn, ra, an, la, vid) {
     w0 = emit_load_vreg(ws, ra, la, 16);
     (emit_store_vreg(w0.push(arm64_encode_extr_ror(16, 16, kr)), ra, vid, 16), true)
   } else {
     (ra2, kr2) = match_shr_k(fn, an, u0);
     (lb2, kl2) = match_shl_k(fn, an, u1);
-    if ra2 >= 0 && ra2 == lb2 && kr2 + kl2 == 64 {
+    if ra2 >= 0 && ra2 == lb2 && kr2 + kl2 == 64 && is_val_avail_a64(fn, ra, an, ra2, vid) {
       w0 = emit_load_vreg(ws, ra, ra2, 16);
       (emit_store_vreg(w0.push(arm64_encode_extr_ror(16, 16, kr2)), ra, vid, 16), true)
     } else { (ws, false) }
@@ -209,7 +242,7 @@ local try_arm64_ubfx(
     (s, k) = match_shr_k(fn, an, u1);
     (s, k, mask_width(get_c(an, u0)))
   } else { (-1, 0, -1) };
-  if src >= 0 && mw > 0 && lsb + mw <= 64 {
+  if src >= 0 && mw > 0 && lsb + mw <= 64 && is_val_avail_a64(fn, ra, an, src, vid) {
     w0 = emit_load_vreg(ws, ra, src, 16);
     (emit_store_vreg(w0.push(arm64_encode_ubfx(16, 16, lsb, mw)), ra, vid, 16), true)
   } else { (ws, false) }
@@ -231,26 +264,26 @@ local try_arm64_logic(
   n0 = match_bitnot(fn, an, u0);
   if op == 10 {
     (wr, ok_r) = try_arm64_extr_ror(ws, fn, ra, an, vid, u0, u1);
-    if ok_r { (wr, true) } else if n1 >= 0 {
+    if ok_r { (wr, true) } else if n1 >= 0 && is_val_avail_a64(fn, ra, an, n1, vid) {
       w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, n1, 17);
       (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
-    } else if n0 >= 0 {
+    } else if n0 >= 0 && is_val_avail_a64(fn, ra, an, n0, vid) {
       w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, 16), ra, n0, 17);
       (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
     } else { (ws, false) }
   } else if op == 9 {
     (wu, ok_u) = try_arm64_ubfx(ws, fn, ra, an, vid, u0, u1);
-    if ok_u { (wu, true) } else if n1 >= 0 {
+    if ok_u { (wu, true) } else if n1 >= 0 && is_val_avail_a64(fn, ra, an, n1, vid) {
       w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, n1, 17);
       (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
-    } else if n0 >= 0 {
+    } else if n0 >= 0 && is_val_avail_a64(fn, ra, an, n0, vid) {
       w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, 16), ra, n0, 17);
       (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
     } else { (ws, false) }
-  } else if n1 >= 0 {
+  } else if n1 >= 0 && is_val_avail_a64(fn, ra, an, n1, vid) {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, n1, 17);
     (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
-  } else if n0 >= 0 {
+  } else if n0 >= 0 && is_val_avail_a64(fn, ra, an, n0, vid) {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, 16), ra, n0, 17);
     (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
   } else { (ws, false) }

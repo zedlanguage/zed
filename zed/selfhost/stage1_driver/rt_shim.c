@@ -268,7 +268,7 @@ int64_t s1_str_from_codepoint(int64_t cp) {
 }
 
 /* --- 3. Persistent 32-way Bitmapped Vector Trie (`[T]`, O(log_32 N)) --- */
-typedef struct S1ArrNode { int64_t slots[32]; } S1ArrNode;
+typedef struct S1ArrNode { int64_t slots[32]; int64_t used; } S1ArrNode;
 typedef struct S1Arr { int64_t len; int64_t shift; S1ArrNode *root; S1ArrNode *tail; } S1Arr;
 static const S1Arr g_empty_arr = {0, 0, NULL, NULL};
 
@@ -354,12 +354,18 @@ int64_t zed_s1_arr_push(int64_t a_ptr, int64_t val) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
     int64_t len = a->len, toff = s1_tail_off(len);
     if (len - toff < 32) {
-        S1ArrNode *nt = s1_node_clone(a->tail);
-        nt->slots[len - toff] = val;
+        int64_t slot = len - toff;
+        S1ArrNode *nt = a->tail;
+        if (nt == NULL || nt->used != slot) {
+            nt = s1_node_clone(a->tail);
+        }
+        nt->slots[slot] = val;
+        nt->used = slot + 1;
         return (int64_t)(uintptr_t)s1_arr_alloc(len + 1, a->shift, a->root, nt);
     }
     S1ArrNode *nt = s1_node_alloc();
     nt->slots[0] = val;
+    nt->used = 1;
     if (a->root == NULL) return (int64_t)(uintptr_t)s1_arr_alloc(len + 1, 0, a->tail, nt);
     int64_t nshift = a->shift;
     S1ArrNode *nroot;
@@ -396,9 +402,11 @@ S1Word s1_arr_get_checked(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
 S1Word s1_arr_set_checked(int64_t a_ptr, int64_t idx, int64_t val, int64_t oob_tag) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
     if (idx < 0 || idx >= a->len) { S1Word w = {oob_tag, 0}; return w; }
+    if (s1_leaf_for(a, idx)->slots[idx & 31] == val) { S1Word w = {0, a_ptr}; return w; }
     if (idx >= s1_tail_off(a->len)) {
         S1ArrNode *nt = s1_node_clone(a->tail);
         nt->slots[idx & 31] = val;
+        nt->used = a->len - s1_tail_off(a->len);
         S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc(a->len, a->shift, a->root, nt)};
         return w;
     }

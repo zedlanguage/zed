@@ -426,7 +426,7 @@ local patch_branch_fixups(code: [int], blk_offs: [int], fix_offs: [int], fix_blk
 /// Populated [UnitImage], or `#invalidIr` if frame size or branch displacement overflows `i32`.
 lower_plan(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> UnitImage | #invalidIr {
   if !fits_i32(ra.sub_rsp) { #invalidIr } else {
-    ana = analyze_x64_superopt(fn);
+    ana = analyze_x64_superopt(fn, vblk);
     st0 = LowerSt(
       buf: emit_prologue(fn, ra),
       rel_offs: [],

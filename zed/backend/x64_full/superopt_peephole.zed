@@ -1,15 +1,7 @@
-//! Deterministic `O(V + E)` x86-64 instruction-level superoptimization peephole pass for
-//! `zed/backend/x64_full/` (`Wave O5-A`).
+//! Deterministic `O(V + E)` x86-64 instruction-level superoptimization peephole pass (`Wave O5-A`).
 //!
-//! Wires the Z3/SMT-proved rules in `superopt.zed` directly into CFG lowering (`lower.zed`):
-//! - Baseline x86-64: `LEA` multiply-by-constant (18 constants), 3-operand `LEA` add, immediate ALU/shift
-//!   strength reductions, and algebraic identity folding.
-//! - CPU-tier-gated BMI1/BMI2: `ANDN`, `BLSI`, `BLSR`, `BLSMSK`, `BZHI`, and `RORX`, firing strictly when
-//!   `fn.host_features` enables `FEAT_BMI1` / `FEAT_BMI2` (never emitted on baseline).
-//! - `@cryptosafe` Intel DOIT branchless `min`/`max`/`abs` fusion via `CMP + MOV + CMOVcc`.
-//!
-//! Pure module (`PortCaps = []`). Every emitted byte decodes canonically through `decode.zed` and passes
-//! `mop_verify.zed` (`Meets` + Lemire ISA gating + 1-bit `#secret` DOIT trace).
+//! Wires Z3-proved baseline `LEA`/ALU/shift rules, tier-gated BMI1/BMI2 idioms (`ANDN`, `BLSI`, `BLSR`,
+//! `BLSMSK`, `BZHI`, `RORX`), and `@cryptosafe` DOIT `CMOVcc` into `lower.zed`. Pure (`PortCaps = []`).
 
 import bytes_util.{
   OP_BMI_ANDN,
@@ -65,7 +57,10 @@ import ir.{
   IR_XOR,
   IrFunc,
   RegAllocPlan,
+  ir_is_call,
 };
+
+import liveness.{compute_liveness};
 
 import par_copy.{emit1, load_gpr, store_gpr};
 
@@ -89,7 +84,8 @@ import superopt.{
 /// ## Fields
 /// - [const_ok]: `1` at vreg `i` iff `fn.ops[i] == IR_CONST_I64`, else `0`.
 /// - [const_val]: Materialized 64-bit constant value at vreg `i` (`0` when non-constant).
-struct X64SuperoptAna { const_ok: [int], const_val: [int] }
+/// - [live_end]: Regalloc live-interval end position per vreg (guards indirect-operand fusion).
+struct X64SuperoptAna { const_ok: [int], const_val: [int], live_end: [int], vblk: [int] }
 
 /// Builds an `O(N)` constant table for [fn] in one linear pass (`RC=1`).
 ///
@@ -98,7 +94,8 @@ struct X64SuperoptAna { const_ok: [int], const_val: [int] }
 ///
 /// ## Returns
 /// Populated [X64SuperoptAna] indexable in `O(1)` per instruction.
-analyze_x64_superopt(fn: IrFunc) -> X64SuperoptAna {
+analyze_x64_superopt(fn: IrFunc, vblk: [int]) -> X64SuperoptAna {
+  live = compute_liveness(fn, vblk);
   st = loop i {
     initial .ok: [int] = [];
     initial .val: [int] = [];
@@ -107,7 +104,28 @@ analyze_x64_superopt(fn: IrFunc) -> X64SuperoptAna {
     ok' = ok.push(if is_c then 1 else 0);
     val' = val.push(if is_c then gi(fn.imm, i, 0) else 0);
   };
-  X64SuperoptAna(const_ok: st.ok, const_val: st.val)
+  X64SuperoptAna(const_ok: st.ok, const_val: st.val, live_end: live.end_pos, vblk:)
+}
+
+/// Returns `true` iff SSA vreg [v]'s register/spill home in [ra] is guaranteed unclobbered at [pos].
+local is_val_avail(fn: IrFunc, ra: RegAllocPlan, ana: X64SuperoptAna, v: int, pos: int) -> bool {
+  if v < 0 { false } else if gi(ana.live_end, v, -1) >= pos { true } else if v >= pos
+    || gi(ana.vblk, v, -1) != gi(ana.vblk, pos, -2) { false } else {
+    r = gi(ra.vreg_reg, v, -1);
+    sp = gi(ra.vreg_spill, v, -1);
+    if r < 0 && sp < 0 || r == 1 || r == 2 { false } else {
+      loop i {
+        initial .ok = true;
+        while v + 1 + i < pos && ok;
+        k = v + 1 + i;
+        if ir_is_call(gi(fn.ops, k, -1))
+          || r >= 0 && gi(ra.vreg_reg, k, -1) == r
+          || sp >= 0 && gi(ra.vreg_spill, k, -1) == sp {
+          ok' = false;
+        };
+      }.ok
+    }
+  }
 }
 
 /// Appends byte slice [tail] onto [buf] in `O(tail.len)`.
@@ -220,8 +238,10 @@ local try_bmi_superopt(
   if op == IR_AND {
     na0 = match_bitnot_src(fn, ana, u0);
     na1 = match_bitnot_src(fn, ana, u1);
-    if na0 >= 0 || na1 >= 0 {
-      (a, b) = if na0 >= 0 then (na0, u1) else (na1, u0);
+    ok_a0 = na0 >= 0 && is_val_avail(fn, ra, ana, na0, dst_v);
+    ok_a1 = na1 >= 0 && is_val_avail(fn, ra, ana, na1, dst_v);
+    if ok_a0 || ok_a1 {
+      (a, b) = if ok_a0 then (na0, u1) else (na1, u0);
       match x64_lower_bmi_idiom(hf, BMI_ANDN, REG_RAX, REG_R10, REG_R11, 0) {
         #unsupportedIsa -> #noMatch,
         #invalidInst -> #noMatch,
@@ -248,8 +268,10 @@ local try_bmi_superopt(
     } else {
       n0 = match_bzhi_mask_idx(fn, ana, u1);
       n1 = match_bzhi_mask_idx(fn, ana, u0);
-      if n0 >= 0 || n1 >= 0 {
-        (x, n) = if n0 >= 0 then (u0, n0) else (u1, n1);
+      ok_n0 = n0 >= 0 && is_val_avail(fn, ra, ana, n0, dst_v);
+      ok_n1 = n1 >= 0 && is_val_avail(fn, ra, ana, n1, dst_v);
+      if ok_n0 || ok_n1 {
+        (x, n) = if ok_n0 then (u0, n0) else (u1, n1);
         match x64_lower_bmi_idiom(hf, BMI_BZHI, REG_RAX, REG_R10, REG_R11, 0) {
           #unsupportedIsa -> #noMatch,
           #invalidInst -> #noMatch,
@@ -267,28 +289,39 @@ local try_bmi_superopt(
       #invalidInst -> #noMatch,
       seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
     }
-  } else if op == IR_OR {
-    op0 = gi(fn.ops, u0, -1);
-    op1 = gi(fn.ops, u1, -1);
-    is_r0 = op0 == IR_SHR && op1 == IR_SHL && gi(fn.a0, u0, -1) == gi(fn.a0, u1, -1);
-    is_r1 = op1 == IR_SHR && op0 == IR_SHL && gi(fn.a0, u0, -1) == gi(fn.a0, u1, -1);
-    if !is_r0 && !is_r1 { #noMatch } else {
-      (sr, sl) = if is_r0 then (u0, u1) else (u1, u0);
-      k_v = gi(fn.a1, sr, -1);
-      m_v = gi(fn.a1, sl, -1);
-      if !is_c(ana, k_v) || !is_c(ana, m_v) { #noMatch } else {
-        k = cv(ana, k_v);
-        if k < 1 || k > 63 || cv(ana, m_v) != 64 - k { #noMatch } else {
-          x = gi(fn.a0, sr, -1);
-          match x64_lower_bmi_idiom(hf, BMI_RORX, REG_RAX, REG_R10, 0, k) {
-            #unsupportedIsa -> #noMatch,
-            #invalidInst -> #noMatch,
-            seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
-          }
+  } else if op == IR_OR { try_bmi_rorx(buf, fn, ra, ana, dst_v, u0, u1) } else { #noMatch }
+}
+
+/// Matches BMI2 `RORX` rotate idiom `(x >> k) | (x << (64 - k))` guarded by `is_live_at`.
+local try_bmi_rorx(
+  buf: [int],
+  fn: IrFunc,
+  ra: RegAllocPlan,
+  ana: X64SuperoptAna,
+  dst_v: int,
+  u0: int,
+  u1: int,
+) -> [int] | #noMatch {
+  op0 = gi(fn.ops, u0, -1);
+  op1 = gi(fn.ops, u1, -1);
+  is_r0 = op0 == IR_SHR && op1 == IR_SHL && gi(fn.a0, u0, -1) == gi(fn.a0, u1, -1);
+  is_r1 = op1 == IR_SHR && op0 == IR_SHL && gi(fn.a0, u0, -1) == gi(fn.a0, u1, -1);
+  if !is_r0 && !is_r1 { #noMatch } else {
+    (sr, sl) = if is_r0 then (u0, u1) else (u1, u0);
+    k_v = gi(fn.a1, sr, -1);
+    m_v = gi(fn.a1, sl, -1);
+    if !is_c(ana, k_v) || !is_c(ana, m_v) { #noMatch } else {
+      k = cv(ana, k_v);
+      x = gi(fn.a0, sr, -1);
+      if k < 1 || k > 63 || cv(ana, m_v) != 64 - k || !is_val_avail(fn, ra, ana, x, dst_v) { #noMatch } else {
+        match x64_lower_bmi_idiom(fn.host_features, BMI_RORX, REG_RAX, REG_R10, 0, k) {
+          #unsupportedIsa -> #noMatch,
+          #invalidInst -> #noMatch,
+          seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
         }
       }
     }
-  } else { #noMatch }
+  }
 }
 
 /// Matches Intel DOIT `@cryptosafe` branchless `min`/`max`/`abs` via `IR_SELECT(IR_CMP(...), ...)`.
@@ -341,7 +374,9 @@ local try_alu_imm_superopt(
       (x, d) = if is_c(ana, u1) then (u0, cv(ana, u1)) else (u1, cv(ana, u0));
       if d == 0 { store_gpr(load_gpr(buf, ra, x, REG_RAX), ra, dst_v, REG_RAX) } else if gi(fn.ops, x, -1)
         == IR_ADD
-        && fits_i32(d) {
+        && fits_i32(d)
+        && is_val_avail(fn, ra, ana, gi(fn.a0, x, -1), dst_v)
+        && is_val_avail(fn, ra, ana, gi(fn.a1, x, -1), dst_v) {
         a = gi(fn.a0, x, -1);
         b = gi(fn.a1, x, -1);
         match x64_lower_add3(REG_RAX, REG_R10, REG_R11, d) {
@@ -403,21 +438,8 @@ local try_alu_imm_superopt(
   } else { #noMatch }
 }
 
-/// Attempts deterministic `O(1)` Z3-proved superopt lowering for one integer Low-ZIR instruction.
-///
-/// ## Params
-/// - [buf]: Output code buffer.
-/// - [fn]: Enclosing Low-ZIR CFG function (supplies `host_features` and producer opcodes).
-/// - [ra]: Register allocation plan.
-/// - [ana]: Precomputed `O(N)` constant table from [analyze_x64_superopt].
-/// - [dst_v]: Destination vreg index.
-/// - [op]: Low-ZIR integer opcode.
-/// - [u0]: First source vreg.
-/// - [u1]: Second source vreg.
-/// - [u2]: Third source vreg or condition code.
-///
-/// ## Returns
-/// Superoptimized code buffer, or `#noMatch` to fall back to standard `lower_int_op`.
+/// Attempts deterministic `O(1)` Z3-proved superopt lowering for one integer Low-ZIR instruction. Returns the
+/// superoptimized buffer, or `#noMatch` to fall back to standard `lower_int_op`.
 try_lower_x64_superopt(
   buf: [int],
   fn: IrFunc,

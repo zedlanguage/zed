@@ -118,8 +118,11 @@ Reference verified `x86_64-linux` fixpoint digests from `zed0-v0.1`:
 
 | Artifact | Size (bytes) | SHA-256 | BLAKE3-256 |
 | --- | ---: | --- | --- |
-| `stage2.o == stage3.o` | `1,761,096` | `ad75b0e6c9fd1646c172e5be8616406f20f40bef4174ed8af810b556328542c0` | deterministic per-stage seal |
-| `stage2 == stage3` (stripped) | `1,293,328` | `c4bf5b444bfcda91e41f64f6f912de4be25830e27c1e1f184e8a84cfedb79371` | `243a856518328501a198cd1583856e5f57f059b60aad8bc7895b743856bdff20` |
+| `stage1` (host `stage0`, `release_speed_lld`, `72.57s`) | `6,869,832` | `cdb643057c6ee43ef8da89f843d14e2dcd319eef6560ba54d7cff17f11b3f383` | distinct host-compiled genesis |
+| `stage2.o == stage3.o` (`s1->s2`: `16.50s`, `s2->s3`: `7.93s`, `1,397` fns) | `1,840,720` | `c9f23b1a4acbbe443c207b103c4985d2476902c77d4ab88c73b934d32d315138` | deterministic per-stage seal |
+| `stage2 == stage3` (stripped ELF64) | `1,349,776` | `e1d02d6d0fefad357b18f9c9381240a1b7ef7c5134dac4b340bd83252b053288` | `8838ba2074fa83174181470ea408d2393b238c7155d89f7d591b77d3fcc1efd7` |
+
+Self-compiled `stage2` / `stage3` (`zed-stage1 0.1.0`) also natively supports `--version`, `targets`, `fmt [--check] <in.zed>`, `check [--deny-warnings] [--dot-assign] <in.zed>`, and hermetic `emit-obj <in.zed> <out.o>` without invoking `stage0` (`zedc-Rust`).
 
 ### Wheeler Diverse Double-Compiling (DDC) Verification
 
