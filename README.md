@@ -74,13 +74,13 @@ main() -> int {
 
 - [`crates/`](crates/) — 22 modular Rust crates in a strictly acyclic DAG (Layers 0–4 compiler/runtime + Layer 5 tooling; see [`design/06-tooling-and-architecture/03-compiler-architecture.md`](design/06-tooling-and-architecture/03-compiler-architecture.md))
 - [`design/`](design/README.md) — complete 7-part language specification, compiler architecture, and the concise LLM authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
-- [`docs/`](docs/) — consolidated roadmap and backlog ([`docs/TODO.md`](docs/TODO.md)), interactive playground site ([`docs/site/`](docs/site/)), and project artwork
+- [`docs/`](docs/) — consolidated roadmap and backlog ([`docs/TODO.md`](docs/TODO.md)), bootstrapping guide ([`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md)), `v0.0.1` release notes ([`docs/RELEASE_NOTES_v0.0.1.md`](docs/RELEASE_NOTES_v0.0.1.md)), interactive playground site ([`docs/site/`](docs/site/)), and project artwork
 - [`verify/lean/`](verify/lean/) — machine-checked Lean 4 (`--trust=0`) soundness proofs for certificate verification
 - [`zed/grammar/`](zed/grammar/) — PEG lexical, surface syntax, and notation grammars
 - [`zed/prelude/`](zed/prelude/) — standard Zed prelude library (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time
 - [`zed/corpus/`](zed/corpus/) — 31 end-to-end reference Zed programs, input/output fixtures, and standalone Rust reference oracle (`zed/corpus/ref/`)
-- [`zed/lib/`](zed/lib/) — pure-Zed protocol and library modules (including declarative RFC 791/793 binary-grammar TCP/IP + DAYTIME in [`zed/lib/net/tcp_ip_stack.zed`](zed/lib/net/tcp_ip_stack.zed))
-- [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler port and native/Wasm/GPU target emitters
+- [`zed/lib/`](zed/lib/) — pure-Zed protocol and flagship library modules, including declarative TCP/IP + HTTP/1.1–3 / gRPC / WebSocket / HttpArena (`zed/lib/net/`) and deterministic ML reference libraries (`zed/lib/ml/{llama,torch,jax}/`)
+- [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler port, native/Wasm/GPU target emitters, and 7-target zero-external-SDK pure-Zed linkers (`zed/backend/link/`)
 
 ---
 

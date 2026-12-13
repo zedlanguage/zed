@@ -154,7 +154,8 @@ Run the built compiler's own checks and tests directly on the target OS/architec
 ./zedc-x86_64-linux info --json
 ./zedc-x86_64-linux targets
 ./zedc-x86_64-linux check --deny-warnings --dot-assign zed/backend/abi/spec.zed
-./zedc-x86_64-linux test --no-cache --dot-assign path/to/suite.zed
+./zedc-x86_64-linux check --deny-warnings --dot-assign zed/backend/link/dispatch.zed
+./zedc-x86_64-linux test --no-cache --dot-assign zed/tests/syntax/dot_assign_blocks.zed
 
 # WASI Preview 1 validation and live execution
 wasm-validate zedc-wasm32-wasi.wasm
@@ -172,7 +173,7 @@ Selecting `--target <target_id>` constructs a pure `S0` `TargetSpec` containing 
 
 ## 6. Verify Zero External SDK Dependencies
 
-Self-hosted `zedc` embeds declarative ABI specs (`zed/backend/abi/`), `S0`-selected OS/ISA adapters (`libzed.sys.arch`), and built-in binary emitters/linkers (ELF64, Mach-O 64 with ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with synthesized OS DLL import tables and SEH `.pdata`/`.xdata`, and Wasm32 WASI Preview 1).
+Self-hosted `zedc` embeds declarative ABI specs (`zed/backend/abi/`), `S0`-selected OS/ISA adapters (`libzed.sys.arch`), and built-in pure-Zed 7-target binary emitters/linkers (`zed/backend/link/`: ELF64, Mach-O 64 with ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with synthesized OS DLL import tables and SEH `.pdata`/`.xdata`, and Wasm32 WASI Preview 1).
 
 Verify zero ambient SDK, C-compiler, or system-linker reliance:
 

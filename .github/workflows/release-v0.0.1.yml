@@ -99,11 +99,16 @@ jobs:
 
       - name: Install Linux linker tools
         if: ${{ runner.os == 'Linux' }}
-        run: sudo apt-get update && sudo apt-get install -y lld
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y lld
 
       - name: Install WASI validation and runtime tools (wabt + wasmtime)
         if: ${{ matrix.is_wasi }}
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update && sudo apt-get install -y wabt
           curl -sSf https://wasmtime.dev/install.sh | bash
           echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
@@ -177,13 +182,22 @@ jobs:
           EOF
           "$BIN" check --deny-warnings --dot-assign "$SELF_TEST"
           "$BIN" test --no-cache --dot-assign "$SELF_TEST"
-          if [ -d zed/tests ]; then
-            for suite in zed/tests/*.zed; do
-              [ -f "$suite" ] || continue
-              "$BIN" check --deny-warnings --dot-assign "$suite"
-              "$BIN" test --no-cache --dot-assign "$suite"
-            done
-          fi
+          ran_suites=0
+          for suite in \
+            zed/tests/syntax/*.zed \
+            zed/tests/types_domains/*.zed \
+            zed/tests/loops_gen/*.zed \
+            zed/tests/parallel_rc/*.zed \
+            zed/tests/stage_pe/*.zed \
+            zed/tests/ad_calculus/*.zed \
+            zed/tests/selfhost_suite/*.zed \
+            zed/tests/diagnostics/repaired_*.zed; do
+            [ -f "$suite" ] || continue
+            "$BIN" check --deny-warnings --dot-assign "$suite"
+            "$BIN" test --no-cache --dot-assign "$suite"
+            ran_suites=$((ran_suites + 1))
+          done
+          test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"
 
       - name: Verify hermetic stage2 == stage3 fixpoint (x86_64-linux)
@@ -286,7 +300,7 @@ jobs:
       - name: Generate structured release notes
         shell: bash
         env:
-          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag || 'v0.0.1' }}
         run: |
           set -euo pipefail
           {
@@ -317,6 +331,7 @@ jobs:
 
       - name: Publish GitHub Release on tag push
         if: ${{ startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true }}
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}

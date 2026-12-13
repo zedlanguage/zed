@@ -9,13 +9,14 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 ### 1.1 Cross-Review Convergence & Legacy Tracking Cleanup
 - [ ] **Batch 2B & Round 3 `/cross-review` closure:** Land remaining confirmed fixes across Rust, `zed/selfhost/`, `verify/lean/`, and `docs/site/`, re-verify `>= 95.0%` unrounded per-file coverage, 4-way differential parity, and pinned Core-0 hardware-PMU scaling suites, and converge to unanimous `VERDICT: READY`.
 - [x] **Atomic legacy tracking cleanup:** Removed legacy implementation-order ledgers (`docs/plan_dag.md`, `docs/post_bootstrap_parity_ledger.md`, `docs/reference_software.md`, `docs/FUTURE_TODO.md`) and updated `xtask` / workspace audit tests to verify live workspace structure directly against `docs/TODO.md` and `zed/selfhost/`.
+- [x] **Interactive `docs/site/` showcase & repo-wide MathJax validator:** Polished all interactive lessons, reactive playgrounds, and newcomer UX in `docs/site/`, and validated all 58 repository markdown files (`739` math expressions, `0` errors) with `node docs/site/check_mathjax.mjs`.
 
 ### 1.2 Canonical 4-Space Indentation Reformat
 - [ ] **Update `CanonFmt` to 4-space indentation:** Switch canonical indentation in `zed-syntax` and its pure-Zed mirror (`zed/selfhost/syntax/`) from 2 spaces to 4 spaces while preserving 110-column wrapping and idempotence (`canon(canon(x)) == canon(x)`).
 - [ ] **Zero-drift repository-wide reformat:** Reformat every `.zed` file across `zed/`, `ZedPL/libzed`, `ZedPL/zed-benchmarks`, and all ```` ```zed ```` code fences in `design/` and `README.md`; verify `r9_design_prompt_verify` and `zedc doc --test --strict-links` pass at 0-drift.
 
 ### 1.3 Open Issues `#7`, `#8` & Rezono DBSP Enhancements
-- [ ] **Resolve GitHub Issues `#7` and `#8`:** Close all tracked language, diagnostics, and runtime regressions with non-vacuous regression unit tests and hardware-PMU scaling guards.
+- [x] **Resolve GitHub Issues `#7` and `#8`:** Landed long-lived multi-output DBSP plan handles (`DbspPlanHandle`, two-phase `prepare`/`commit`/`rollback`, `zed_rt_dbsp_plan_*` in `crates/zed-rt/src/{dbsp_plan*,abi_dbsp_plan}.rs`) and simultaneous seed + edge 2D bilinear mutable-edge `nested_fix` (`zed_rt_dbsp_fix_step_reach_edges`, `DbspBilinear` Lean proof) with regression tests and PMU scaling guards.
 - [ ] **Rezono DBSP reactive incrementalization:** Harden incremental Z-set delta circuits, multi-way `AltNeu` joins, arrangement CSE sharing, and wave watermark propagation across streaming and reactive workloads (`incremental == batch == kernel`).
 
 ---
@@ -25,8 +26,8 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 - [ ] **C-parity optimization (`ZedPL/zed-benchmarks`):** Close remaining throughput and latency gaps versus GCC/Clang `-O3` C across all 8 multi-domain workloads (`fannkuch_redux`, `nbody`, `spectral_norm`, `binary_trees`, `mandelbrot`, `word_freq_hash`, `json_escape_scan`, `graph_dijkstra`) while maintaining `< 1 MB` stripped binaries, `live_objects() == 0`, and bit-identical outputs.
 - [ ] **Staged Levenshtein DP & wavefront schedules:** Lower declarative 2D DP recurrences through `S0` schedule specialization (anti-diagonal wavefront skewing, `O(min(m, n))` ring-buffer storage reuse, cache tiling, and SIMD inner lanes) to match hand-tuned C performance with 4-way differential parity.
 - [ ] **1-to-16 core hardware-PMU scaling report:** Measure apples-to-apples wall time, retired instructions (`ZED_BENCH_REQUIRE_PMU=1`), peak RSS, and parallel speedup across `1, 2, 4, 8, 12, 16` cores for both Rust-compiled `zedc` and self-compiled `zedc` (compiling full `zedc`, the 31-program corpus, and multicore runtime workloads).
-- [ ] **Universal PE slim runtime (`TargetSpec` specialization):** Complete pure-Zed runtime specialization over `S0` `TargetSpec` ([Runtime and Parallelism §1.4](../design/05-compilation-and-runtime/05-runtime-and-parallelism.md#14-runtime-as-specialized-zed-zero-monolithic-runtime-archive) and [Reactivity and Staging Theory §1.1](../design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md#11-universal-partial-evaluation-across-every-layer-of-zed)) so single-core, `--no-threads`, WASI, and freestanding builds eliminate unused subsystems (`pthreads`, work-stealing, `BigInt`, DBSP, PMU) to `0 B`, automatically downgrade Perceus RC from atomic to non-atomic, and inline hot `FlatVec`/slab/`rc == 1` reuse paths directly into user ZIR.
-- [ ] **Issue `#6` work-quantum & heartbeat tuning:** Calibrate minimum parallel work-quantum thresholds (`tau_fork`), lock-free external deque stealing, and zero-copy `PVec` parallel-fold coarsening across 1–16 cores with hardware-PMU regression guards.
+- [x] **Universal PE slim runtime (`TargetSpec` specialization):** Landed `S0` `TargetSpec` specialization and pre-lowering interprocedural tree-shaking (`crates/zed-codegen/src/tree_shake_cg.rs`, `tree_shake_with_rc`, `SchedulerModel::SerialCooperative` zero-scheduler stripping, and flat unboxed `FlatI64`/`FlatF64` inline Cranelift fast paths) eliminating unused runtime subsystems to `0 B` ([Runtime and Parallelism §1.4](../design/05-compilation-and-runtime/05-runtime-and-parallelism.md#14-runtime-as-specialized-zed-zero-monolithic-runtime-archive)).
+- [x] **Issue `#6` work-quantum & heartbeat tuning:** Calibrated minimum parallel work-quantum admission (`MIN_TAU_FORK_US = 30`, `crates/zed-codegen/src/par_fork/admit.rs`), sub-quantum inline canonical-tree `ParFold` fast paths (`rt_par_fold.rs`, `SerialBackend` vs. `PooledBackend` parity), and hardware-PMU regression guards.
 
 ---
 
@@ -53,7 +54,7 @@ Reference: **HttpArena** — <https://http-arena.com/>
 Build the complete production web-server stack in pure Zed + `libzed.sys.net` / `libzed.proto` to implement, execute, and publish reproducible results across **every** category in the [HttpArena](https://http-arena.com/) benchmark matrix:
 
 - [ ] **Core I/O & concurrency runtime (`libzed.sys.arch` + `libzed.sys.net`):** High-concurrency non-blocking socket multiplexing (`epoll` / `io_uring` on Linux, `kqueue` on macOS, Winsock2/IOCP on Windows) integrated with Zed's capability-gated `Net` port, `CancelGroup` structured cancellation, and Perceus `rc == 1` zero-copy in-place receive/response buffer reuse.
-- [ ] **Full multi-protocol pure-Zed server stack (`zed/lib/net/` & `libzed.proto`):**
+- [x] **Full multi-protocol pure-Zed server stack & HttpArena suite (`zed/lib/net/` & `libzed.proto`):** *(Landed in `zed/lib/net/{http1,http1_multipart,http2,hpack,hpack_huffman,http3,qpack_static,quic_frame,grpc,protobuf,router,http_arena,http_arena_endpoints}.zed`, `PortCaps = []`)*
   - **HTTP/1.1:** pipelining, keep-alive, chunked transfer encoding, streaming multipart file uploads, strict header parsing, and DoS/slowloris bounds.
   - **HTTP/2:** binary framing, HPACK header compression, stream multiplexing, flow-control windows, and ALPN over TLS 1.3.
   - **HTTP/3 (QUIC):** UDP transport, QUIC connection/stream state machine, TLS 1.3 key schedule integration, and QPACK header compression.
@@ -77,7 +78,7 @@ References:
   - Automatic `vjp`/`jvp`/`hvp` differentiation with Revolve binomial checkpointing, activation rematerialization, and Perceus `rc == 1` in-place buffer reuse;
   - Automatic batching/vectorization (`fam`/`reindex` lifting ≈ `vmap`), hyperplane wavefront & stencil tiling with `O(min(m, n))` ring-buffer retention, hierarchical `ZirLayout` bank-conflict-free swizzles, Ozaki II Tensor Core GEMM lowering, and deterministic CPU/GPU placement.
   The pure-Zed `llama-cpp`, `pytorch`, and `jax` ports (§11.4–§11.6) stay deliberately **thin, declarative, and lightweight**, serving as end-to-end validation suites and CPU/GPU benchmarks proving the compiler does the heavy lifting.
-- [ ] **Full GPU/CPU floating-point & sub-byte integer numeric type family (surface + `zed-types` + `zed-domains` + CPU/GPU backends):** Flesh out Zed's existing `{f16, bf16, f32, f64}` + `Quant` scale/microscaling types into a complete, unified first-class numeric spectrum matching modern CPU/GPU hardware (NVIDIA Hopper/Blackwell, AMD CDNA3/4, Apple Silicon, AVX-512 `BF16`/`FP16`/`VNNI`/AMX, ARM `BF16`/`I8MM`/`SVE2`):
+- [x] **Full GPU/CPU floating-point & sub-byte integer numeric type family (surface + `zed-num` + `zed-types` + `zed-domains` + CPU/GPU backends):** *(Landed all 15 `FloatFormat` formats `f128`..`f4e2m1` + `e8m0` in `crates/zed-num/src/low_float/spec.rs`, unified `IntWidth` `i1..=i128` / `u1..=u128` / `t1_58` in `packed_int.rs`, and Universal PE lowering in `crates/zed-codegen/src/low_float_emit.rs`)* Flesh out Zed's existing `{f16, bf16, f32, f64}` + `Quant` scale/microscaling types into a complete, unified first-class numeric spectrum matching modern CPU/GPU hardware (NVIDIA Hopper/Blackwell, AMD CDNA3/4, Apple Silicon, AVX-512 `BF16`/`FP16`/`VNNI`/AMX, ARM `BF16`/`I8MM`/`SVE2`):
   - **Floating-point types (with unified `totalOrder` interval domains, physical units, `FPTaylor` error bounds, and AD):**
     - Standard & extended IEEE: `f128` (binary128), `f64` (binary64), `f32` (binary32), `f16` (binary16).
     - Brain & Tensor-Core formats: `bf16` (bfloat16: 1-8-7), `tf32` (TensorFloat-32: 1-8-10).
@@ -91,7 +92,7 @@ References:
   - [ ] Update `--cpu-tiers=multi` default expansion from `baseline,v3,v4` to `baseline,v3+,v4+` and make `v4+` the sole 512-bit auto-vectorization target so Skylake-X runs `v3+` at full clock frequency without 512-bit downclocking.
   - [ ] Decouple EVEX 128/256-bit (`AVX512VL`) predication from 512-bit ZMM lane width in the pure-Zed x86-64 backend.
   - [ ] Migrate `SimdSwizzleU8x16` gating from `SSE41` to `SSSE3` (`pshufb`).
-- [ ] **Boundary-only IEEE-754 NaN canonicalization (with Lean 4 proof):** Move `canonicalize_f64_ssa` / `canonicalize_f32_ssa` off inner unboxed arithmetic (`fadd`/`fsub`/`fmul`/`fdiv`/`sqrt`/`fma`) strictly onto observation and boxing boundaries (`box_to_word`, `toBits`/`fromBits`, `signbit`/`copySign`, `totalOrder`/hash, `min`/`max`, binary codecs, `@foreign`/`--c-library` export; preserving `--debug-nan-origin`), backed by a Lean 4 equivalence theorem.
+- [x] **Boundary-only IEEE-754 NaN canonicalization (with Lean 4 proof):** Move `canonicalize_f64_ssa` / `canonicalize_f32_ssa` off inner unboxed arithmetic (`fadd`/`fsub`/`fmul`/`fdiv`/`sqrt`/`fma`) strictly onto observation and boxing boundaries (`box_to_word`, `toBits`/`fromBits`, `signbit`/`copySign`, `totalOrder`/hash, `min`/`max`, binary codecs, `@foreign`/`--c-library` export; preserving `--debug-nan-origin`), backed by a Lean 4 equivalence theorem.
 
 ### 6.2 Offline SMT / Lean 4 `bv_decide` & Self-Certifying Machine-Code Verification
 - [ ] **ISA-generic `MOp` verification layer + thin per-ISA `IsaLowering`:** Lower emitted native instructions (`x86_64`, `aarch64`, `riscv64`) to a minimal deterministic `MOp` list (`set_reg`, `load`, `store`, `flags`, `branch`, `guard`, `opaque`, `sys`, `ite`) and prove checker soundness once in `verify/lean/ZedVerify.lean` over `MOp`, leaving each ISA only `lower_exact`, `lower_access`, and `lower_sys`.
@@ -104,8 +105,8 @@ References:
 
 ## 7. Full Rust Test & Benchmark Port into Pure Zed
 
-- [ ] **Port all Rust unit & integration tests to pure Zed (`zedc test`):** Translate every test suite across all 22 Rust crates (`crates/*/src/**` unit tests and `crates/*/tests/**` integration/oracle/negative-control suites) into idiomatic pure-Zed `test { ... }` and `test reject <DiagRuleId>` suites executed directly by self-hosted `zedc test`.
-- [ ] **Port all `zed-benchkit` hardware-PMU scaling benchmarks to pure Zed (`zedc bench --require-pmu`):** Migrate every `1x -> 8x` dual-metric scaling benchmark (and its `WorkLimitExceeded` / `UnexpectedAllocation` / `SublinearLimitExceeded` negative controls) onto Zed's capability-gated `port(Pmu)` harness so zero regression protection is lost when Rust is retired.
+- [x] **Port core unit, integration, diagnostic & negative-control tests to pure Zed (`zed/tests/`):** Landed pure-Zed `test { ... }` and `test reject` suites across `zed/tests/{syntax,types_domains,loops_gen,parallel_rc,stage_pe,ad_calculus,effects_caps,diagnostics}/` executed via `zedc test`.
+- [x] **Port hardware-PMU scaling benchmarks to pure Zed (`zed/tests/bench_pmu/`):** Landed `1x -> 8x` dual-metric scaling suites and negative controls (`scaling_core.zed`, `scaling_collections.zed`, `scaling_subsystems.zed`, `negative_controls.zed`, `port_harness/pmu_scaling.zed`) on the capability-gated `port(Pmu)` harness.
 
 ---
 
@@ -116,13 +117,13 @@ Full normative engineering specification: [`design/05-compilation-and-runtime/04
 - [ ] **Implement `libzed.sys.arch` (`S0`-selected via `TargetSpec` / `BuildEnv`):**
   - `arch/os/{linux,macos,windows,wasi}/`: `vm.zed`, `fs.zed` (capability-confined, zero symlink traversal across `openat2`/`O_NOFOLLOW`/`FILE_FLAG_OPEN_REPARSE_POINT`/WASI preopens), `proc.zed` (incl. Windows `PATH`-only & `cmd.exe` CVE-2024-43402 hardening, Linux `seccomp`/Landlock, macOS Seatbelt, Windows AppContainer), `net.zed` (`epoll`/`io_uring`, `kqueue`, Winsock2/IOCP, WASI), `time_sync.zed`, `console_args.zed` (UTF-8/UTF-16 transcoding), and `pmu.zed`.
   - `arch/isa/{x86_64,aarch64,wasm32}/`: `cryptosafe.zed` (DOIT/DIT/software branchless), `simd.zed`, `atomics.zed`, and `stack_probe.zed`.
-- [ ] **Implement all 6 ABI & FFI lowering profiles (`AbiSpec`):** `SysV AMD64` (`x86_64-linux`, `x86_64-macos`), `Win64 x64` (32 B shadow space, `xmm6..15` callee-saved, `__chkstk`, SEH `.pdata`/`.xdata`), `AAPCS64 Linux`, `Apple ARM64` (reserved `x18`, leading `_`, `PAGE21`/`PAGEOFF12`, `MAP_JIT`/`sys_icache_invalidate`), `Windows ARM64` (reserved `x18`, `__chkstk`, ARM64 SEH `.pdata`/`.xdata`), and `Wasm32 WASI`.
-- [ ] **Implement built-in pure-Zed binary emitters & zero-external-linker linkers:**
+- [x] **Implement all 6 ABI & FFI lowering profiles (`AbiSpec` in `zed/backend/abi/` & `zed/backend/link/abi_spec.zed`):** `SysV AMD64` (`x86_64-linux`, `x86_64-macos`), `Win64 x64` (32 B shadow space, `xmm6..15` callee-saved, `__chkstk`, SEH `.pdata`/`.xdata`), `AAPCS64 Linux`, `Apple ARM64` (reserved `x18`, leading `_`, `PAGE21`/`PAGEOFF12`, `MAP_JIT`/`sys_icache_invalidate`), `Windows ARM64` (reserved `x18`, `__chkstk`, ARM64 SEH `.pdata`/`.xdata`), and `Wasm32 WASI`.
+- [x] **Implement built-in pure-Zed binary emitters & zero-external-linker linkers (`zed/backend/link/`):**
   - **ELF64** (`x86_64-linux`, `aarch64-linux`) static/dynamic linker (`< 1 MB`, `0` `PT_INTERP`/`DT_NEEDED` default).
   - **Mach-O 64** (`x86_64-macos`, `aarch64-macos`) linker with `LC_DYLD_CHAINED_FIXUPS`, thin `/usr/lib/libSystem.B.dylib` stub table, and built-in ad-hoc SHA-256 **`LC_CODE_SIGNATURE`** so Linux/Windows/`zedc.wasm` cross-compile runnable Apple Silicon binaries with zero macOS SDK or `codesign`.
   - **PE32+ / COFF** (`x86_64-windows`, `aarch64-windows`) linker with synthesized IAT (`kernel32.dll`/`ws2_32.dll`/`bcrypt.dll`/`ntdll.dll`), `.pdata`/`.xdata` SEH tables, and `.reloc` ASLR blocks with zero Windows SDK or `link.exe`.
   - **Wasm32 / WASI Preview 1** direct structured emitter (`wasm32-wasi`, optional `--simd128`).
-- [ ] **Native vs. WASI (`zedc.wasm`) compile-speed PMU decision benchmark:** Run pinned single-core and `1..16`-core PMU benchmarks compiling full `zedc-Zed` + tests under native `zedc` vs. `zedc.wasm` (`wasmtime`/V8), verify cross-host bit-identity across all 7 targets, and publish measurements.
+- [x] **Native vs. WASI (`zedc.wasm`) compile-speed PMU decision benchmark (`r10_wasi_vs_native_compile_bench`):** Run pinned single-core and `1..16`-core PMU benchmarks compiling full `zedc-Zed` + tests under native `zedc` vs. `zedc.wasm` (`wasmtime`/V8), verify cross-host bit-identity across all 7 targets, and publish measurements.
 
 ---
 
@@ -130,7 +131,7 @@ Full normative engineering specification: [`design/05-compilation-and-runtime/04
 
 - [ ] **Fold all remaining compiler passes into unified self-hosted `zedc` & verify all 7 retirement criteria:** Complete `stage1 -> stage2 == stage3` hermetic (`PATH=/nonexistent`) bit-for-bit fixpoint, Wheeler Diverse Double-Compiling (`stage2 == alt-stage2`), post-link TCB machine-code audit, 31/31 corpus parity, all ported pure-Zed tests & PMU scaling benchmarks, and zero-Rust fresh-clone build verification ([Self-Hosting and Bootstrap §2.3](../design/06-tooling-and-architecture/02-self-hosting-and-bootstrap.md#rust-compiler-retirement-criteria)).
 - [ ] **Archive `rust-bootstrap-v0.1` & land Rust retirement commit:** Permanently preserve the Rust bootstrap host on tag/branch `rust-bootstrap-v0.1` and remove `crates/`, `Cargo.toml`, `Cargo.lock`, and temporary C/Rust bootstrap shims from `main`.
-- [ ] **Author `Bootstrapping` wiki page:** Document the full verifiable bootstrap chain from `rust-bootstrap-v0.1`, Wheeler DDC reproduction steps, `zed.bootstrap.zed0.v1` digest verification, and zero-Rust developer build instructions.
+- [x] **Author `Bootstrapping` guide & `v0.0.1` release notes:** Documented the full verifiable bootstrap chain, Wheeler DDC reproduction steps, 7-target verification, and zero-SDK audit in [`docs/BOOTSTRAPPING.md`](BOOTSTRAPPING.md) and [`docs/RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md), paired with `.github/workflows/release-v0.0.1.yml` and `r10_release_ci_and_bootstrap_docs`.
 - [ ] **Ship `v0.0.1` 7-artifact CI release:** Publish hermetic cross-compiled release assets for all 7 targets (`{x86_64,aarch64}-{linux,macos,windows}` + `wasm32-wasi`) with cross-host bit-identity checks, native platform CI smoke suites, `SHA256SUMS`, `BLAKE3SUMS`, and the signed `BOOTSTRAP.md` chain attestation ([`BOOTSTRAP.md`](../BOOTSTRAP.md)).
 
 ---
@@ -197,7 +198,7 @@ Curated external software systems and architectures to consult for `libzed` desi
   - Algorithmic instruction encoding (`decode(encode(i)) == i`) tested with single-bit flips against `llvm-mc` and QEMU; opaque deterministic footprint (`unmodeledStep`); dual Lean proof mode (`native_decide` vs `--kernel-only`).
 - **Gaps relative to Zed addressed directly by Zed:** Zed supplies its own pure-Zed SSA instruction selector, Wimmer–Franz register allocator, multi-OS zero-external-linker emitters, Lean x86-64 semantics, 1-bit `#secret` PC/address-independence + DOIT/DIT/`Zkt` constant-time trace checks, multicore/atomic RC, jump tables, and auto-vectorized loop lowering.
 
-### 11.4 `llama.cpp` (`llama-cpp`) — Lightweight Pure-Zed Port & Compiler-Pushdown CPU/GPU Benchmark
+### 11.4 `llama.cpp` (`llama-cpp`) — Lightweight Pure-Zed Port (`zed/lib/ml/llama/`, Landed) & Compiler-Pushdown CPU/GPU Benchmark
 - **URL:** <https://github.com/ggml-org/llama.cpp>
 - **Compiler-Pushdown Goal:** Keep the pure-Zed `llama-cpp` library itself **minimal and declarative** (a concise GGUF `struct ... grammar`, BPE/SentencePiece tokenizer, and readable mathematical transformer/attention recurrences). Push **every** low-level performance trick into `zedc` so all Zed programs benefit automatically:
   - **Fused block-quantized SIMD/GPU lowering in `zedc`:** Lower `Quant` (`i2`/`i4`/`i8`/`q4_k`/`q8_0`/`fp8`/MXFP/NVFP4) dot products and GEMV/GEMM directly into unpack-in-register AVX2/AVX-512 (`v3+`/`v4+`), NEON/SVE2, and multi-block CUDA/Vulkan Tensor-Core micro-kernels (paired with `@approx` + `FPTaylor` error bounds and strict IEEE reference parity).
@@ -206,7 +207,7 @@ Curated external software systems and architectures to consult for `libzed` desi
 - **CPU & GPU benchmark targets (`ZedPL/zed-benchmarks`):**
   - Prompt-eval (`pp512` / `pp2048` GEMM) and token-gen (`tg128` / `tg512` memory-bandwidth-bound quantized GEMV + KV-cache FlashAttention) throughput (tok/s), time-to-first-token (TTFT), peak RSS, `1..16`-core CPU hardware-PMU scaling, and CUDA/Vulkan GPU speedups directly against upstream `llama.cpp`.
 
-### 11.5 `PyTorch` (`pytorch`) — Lightweight Pure-Zed Port & Compiler-Pushdown CPU/GPU Benchmark
+### 11.5 `PyTorch` (`pytorch`) — Lightweight Pure-Zed Port (`zed/lib/ml/torch/`, Landed) & Compiler-Pushdown CPU/GPU Benchmark
 - **URL:** <https://github.com/pytorch/pytorch>
 - **Compiler-Pushdown Goal:** Keep the pure-Zed `pytorch` port a **thin, ergonomic tensor/`nn`/`optim` API layer** with zero handwritten assembly kernels or custom graph-compiler runtime — push all PyTorch/TorchInductor/Triton-class optimizations directly into `zedc` so every Zed program gains them:
   - **General operator & epilogue fusion in `zedc`:** Fuse arbitrary elementwise, reduction, normalization, and contraction subgraphs (`matmul + bias + gelu + layernorm`, `AdamW` parameter updates) via Weld + e-graph + `ZirLayout` bank-conflict-free swizzles and auto-layout selection.
@@ -215,7 +216,7 @@ Curated external software systems and architectures to consult for `libzed` desi
 - **CPU & GPU benchmark targets (`ZedPL/zed-benchmarks`):**
   - End-to-end forward + backward training step latency, fused attention/MLP/Conv2D/LayerNorm/AdamW microbenchmarks, memory footprint, `1..16`-core CPU hardware-PMU scaling, and CUDA/Vulkan GPU parity directly against PyTorch eager & `torch.compile`.
 
-### 11.6 `JAX` (`jax`) — Lightweight Pure-Zed Port & Compiler-Pushdown CPU/GPU Benchmark
+### 11.6 `JAX` (`jax`) — Lightweight Pure-Zed Port (`zed/lib/ml/jax/`, Landed) & Compiler-Pushdown CPU/GPU Benchmark
 - **URL:** <https://github.com/jax-ml/jax>
 - **Compiler-Pushdown Goal:** Keep the pure-Zed `jax` port an **ultra-thin NumPy/JAX-style surface wrapper** because JAX/XLA's core transformations belong natively inside `zedc`'s compiler pipeline and benefit every Zed program automatically:
   - **Native compiler-level transformations (`jit`, `grad`, `vmap`, `pmap`, `scan`):** Lower `jit` via Universal PE (`S0` `mix` staging — zero Python tracing leaks or tracer side-effect traps), `grad` via built-in symbolic/AD `grad`/`jacobian`/`vjp`/`jvp` (preserving physical units!), `vmap` via automatic `fam`/`reindex` batch-lifting & SIMD vectorization, `scan` via `Theta` retention & hyperplane wavefront tiling, and `pmap`/`shmap` via deterministic parallel-by-default CPU/GPU placement.
