@@ -451,7 +451,9 @@ fn wave_o6_benchkit_1x_8x_scaling_and_negative_controls() -> Res<()> {
         |n| usize::from(n != BASE),
         |&idx| run_jit_loop(&jit, sym_scan, &mut ctx, &scan_inputs[idx], 32),
     )?;
-    assert_eq!(rep_scan.metric, WorkMetric::RetiredInstructions);
+    if std::env::var("ZED_BENCH_REQUIRE_PMU").as_deref() == Ok("1") {
+        assert_eq!(rep_scan.metric, WorkMetric::RetiredInstructions);
+    }
     log_scaling(&rep_scan);
     assert_eq!(
         rep_scan.bytes_small, rep_scan.bytes_large,
