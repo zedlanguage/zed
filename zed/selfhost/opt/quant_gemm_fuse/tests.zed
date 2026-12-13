@@ -1,0 +1,174 @@
+//! Unit tests for the fused quantized micro-kernel executors and error bounds.
+//!
+//! Mirrors: crates/zed-opt/src/quant_gemm_fuse/tests.rs
+
+import num.float.{f64_to_bits};
+
+import num.rat.{rat_is_positive, rat_one};
+
+import opt.fold_plan_exec_neumaier.{get_f64};
+
+import opt.quant_gemm_fuse.{plan_quant_kernels};
+
+import opt.quant_gemm_fuse.bound.{block_error_bound, quant_fuse_config_default};
+
+import opt.quant_gemm_fuse.kernel.{QuantOperand, quant_gemv_fused, quant_gemv_reference};
+
+import verify.fptaylor.{rat_inv_pow2};
+
+import zir.ir.{zir_module_new};
+
+import zir.ml_kernel.{
+  QuantFormat,
+  QuantKernelPlan,
+  ReductionOrder,
+  quant_format_all,
+  quant_format_canonical_block,
+  quant_format_canonical_codec,
+  quant_format_decode_table,
+};
+
+/// Mask `2^64 - 1` for 64-bit wrapping LCG arithmetic.
+local U64_MASK = shl(1, 64) - 1;
+
+/// Builds a `QuantKernelPlan` matching `tests.rs::plan`.
+local sample_plan(format: QuantFormat, order: ReductionOrder) -> QuantKernelPlan {
+  sb = match format { #q4k -> 64, _ -> 0 };
+  QuantKernelPlan(
+    theta: 0,
+    update: 1,
+    format:,
+    codec: quant_format_canonical_codec(format),
+    shape: #gemv,
+    block: quant_format_canonical_block(format),
+    super_block: sb,
+    lanes: 4,
+    order:,
+    row_parallel: true,
+  )
+}
+
+/// Deterministic LCG stream in `[-0.5, 0.5)` matching `tests.rs::pseudo`.
+local pseudo(n: int, seed: int) -> [f64] {
+  denom = f64(shl(1, 53));
+  loop i {
+    initial s = bitOr(seed, 1);
+    initial .out: [f64] = [];
+    while i < n;
+    ns = bitAnd(s * 6364136223846793005 + 1442695040888963407, U64_MASK);
+    v = f64(shr(ns, 11)) / denom - 0.5;
+    s' = ns;
+    out' = out.push(v);
+  }.out
+}
+
+/// Exact bit-pattern equality between two `[f64]` arrays.
+local f64_bits_eq(a: [f64], b: [f64]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = f64_to_bits(get_f64(a, i, 0.0)) == f64_to_bits(get_f64(b, i, 0.0));
+  }.ok
+};
+
+/// Checks `fused_matches_reference_for_every_format`.
+local check_fused_matches_reference() -> bool {
+  rows = 5;
+  cols = 128;
+  x = pseudo(cols, 3);
+  scales = pseudo(rows * cols, 5);
+  supers = pseudo(rows * cols, 7);
+  fmts = quant_format_all();
+  loop idx {
+    initial .ok = true;
+    while idx < fmts.len && ok;
+    fmt = fmts[idx] else #outOfBounds -> #i2;
+    p = sample_plan(fmt, #sequentialLeftToRight);
+    cpw = max(1, p.codec.codes_per_word);
+    nwords = rows * cols div cpw;
+    words = loop i {
+      initial .ws: [int] = [];
+      while i < nwords;
+      raw = bitAnd(i * 2654435761, U64_MASK) mod 65536;
+      w = if p.codec.mask == 0 then raw mod 255 - 127 else raw;
+      ws' = ws.push(w);
+    }.ws;
+    lut_tbl: [f64] = if p.codec.lut then quant_format_decode_table(fmt) else [];
+    op = QuantOperand(words:, scales:, super_scales: supers, lut: lut_tbl, rows:, cols:);
+    r = quant_gemv_reference(p, op, x);
+    seq_ok = f64_bits_eq(r, quant_gemv_fused(p, op, x, 1))
+      && f64_bits_eq(r, quant_gemv_fused(p, op, x, 3))
+      && f64_bits_eq(r, quant_gemv_fused(p, op, x, 99));
+    t = sample_plan(fmt, #canonicalBlockTree);
+    tree1 = quant_gemv_fused(t, op, x, 1);
+    tree_ok = f64_bits_eq(tree1, quant_gemv_fused(t, op, x, 2))
+      && loop j {
+        initial .near = true;
+        while j < tree1.len && near;
+        a = get_f64(tree1, j, 0.0);
+        b = get_f64(r, j, 0.0);
+        tol = 0.000000001 * (1.0 + abs(b));
+        near' = abs(a - b) <= tol || a != a && b != b;
+      }.near;
+    ok' = seq_ok && tree_ok;
+  }.ok
+}
+
+/// Checks `out_of_range_lut_and_empty_rows_are_total`.
+local check_edge_cases() -> bool {
+  p = sample_plan(#mxFp4, #sequentialLeftToRight);
+  words16 = loop i {
+    initial .ws: [int] = [];
+    while i < 16;
+    ws' = ws.push(119);
+  }.ws;
+  ones32 = loop i {
+    initial .xs: [f64] = [];
+    while i < 32;
+    xs' = xs.push(1.0);
+  }.xs;
+  op = QuantOperand(words: words16, scales: [1.0], super_scales: [], lut: [], rows: 1, cols: 32);
+  lut_zero = f64_bits_eq(quant_gemv_fused(p, op, ones32, 1), [0.0]);
+  empty_ok = quant_gemv_fused(p, op with { rows = 0 }, [], 4).len == 0;
+  pt = sample_plan(#i8, #sequentialLeftToRight) with { block = 0 };
+  ones8 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+  op8 = op with { words = [1, 2, 3, 4, 5, 6, 7, 8], scales = [0.5], rows = 1, cols = 8 };
+  pt_ok = f64_bits_eq(quant_gemv_fused(pt, op8, ones8, 1), [18.0])
+    && f64_bits_eq(quant_gemv_reference(pt, op8, ones8), [18.0]);
+  lut_zero && empty_ok && pt_ok
+}
+
+/// Checks `fptaylor_block_bounds_attach_and_compare_to_budget` and `empty_module_plans_nothing`.
+local check_bounds_and_empty() -> bool {
+  cfg = quant_fuse_config_default();
+  tight = rat_inv_pow2(80);
+  loose = rat_one();
+  fmts = quant_format_all();
+  all_ok = loop i {
+    initial .ok = true;
+    while i < fmts.len && ok;
+    fmt = fmts[i] else #outOfBounds -> #i2;
+    p = sample_plan(fmt, #sequentialLeftToRight);
+    ok_b = match block_error_bound(p, cfg, loose) {
+      #none -> false,
+      #some(b) -> b.within_budget && rat_is_positive(b.abs_error),
+    };
+    bad_b = match block_error_bound(p, cfg, tight) { #none -> false, #some(b) -> !b.within_budget };
+    ok' = ok_b && bad_b;
+  }.ok;
+  pt = sample_plan(#i8, #sequentialLeftToRight) with { block = 0 };
+  pt_b = match block_error_bound(pt, cfg, loose) { #none -> false, #some(b) -> b.block_len == 4 };
+  emp = match plan_quant_kernels(zir_module_new(), cfg) {
+    #err(_) -> false,
+    #ok(rep) -> rep.kernels.len == 0,
+  };
+  all_ok && pt_b && emp
+}
+
+/// Runs every unit test from `quant_gemm_fuse/tests.rs`.
+///
+/// ## Returns
+/// `true` iff all assertions pass.
+run_quant_gemm_fuse_self_tests() -> bool = check_fused_matches_reference()
+  && check_edge_cases()
+  && check_bounds_and_empty();

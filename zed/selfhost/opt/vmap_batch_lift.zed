@@ -1,0 +1,485 @@
+//! Pass 3 — automatic batch lifting (`fam`/`reindex` ≈ `vmap`) and Revolve activation checkpointing for
+//! reverse-mode AD over `scan` loops (`vmap_batch_lift`).
+//!
+//! Mirrors: crates/zed-opt/src/vmap_batch_lift.rs
+
+import hash.digest.{Digest};
+
+import intern.interner.{sym_id};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import opt.ad_opt.revolve.{revolve_num_forward_steps};
+
+import opt.ml_view.{
+  AccSlot,
+  MlView,
+  ml_get_node,
+  ml_get_region,
+  ml_view_binary,
+  ml_view_const_int,
+  ml_view_invariant,
+  ml_view_new,
+  ml_view_owner,
+  ml_view_prim,
+  ml_view_read,
+  ml_view_thetas,
+};
+
+import opt.ml_view_loops.{
+  ml_view_accumulators,
+  ml_view_is_index,
+  ml_view_is_push_builder,
+  ml_view_subtree_nodes,
+};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{OptInt, get_int};
+
+import zir.error.{ZirError};
+
+import zir.ir.{FuncDef, ZirModule, zir_node_outputs};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.linalg_ad_meta.{ZirAdSite};
+
+import zir.ml_kernel.{plans_digest};
+
+import zir.ml_kernel_fusion.{
+  BATCH_PLAN_TAG,
+  BatchLiftPlan,
+  LiftDecision,
+  PhysDim,
+  SCAN_PLAN_TAG,
+  ScanCheckpointPlan,
+  batch_lift_plan_digest,
+  phys_dim_expect,
+  phys_dim_one,
+  phys_dim_per,
+  scan_checkpoint_plan_digest,
+};
+
+import zir.validate.{validate_module};
+
+/// Configuration for [plan_batch_lifts] and [plan_scan_checkpoints].
+///
+/// ## Fields
+/// - [lanes]: SIMD lanes of lifted loops.
+/// - [default_steps]: Scan length assumed when neither the AD site nor the loop bound is static.
+struct BatchLiftConfig { lanes: int, default_steps: int }
+
+/// Default [BatchLiftConfig] (`lanes = 8`, `default_steps = 1024`).
+///
+/// ## Returns
+/// Default [BatchLiftConfig].
+batch_lift_config_default() -> BatchLiftConfig = BatchLiftConfig(lanes: 8, default_steps: 1024);
+
+/// Physical dimensions of one differentiated scan function.
+///
+/// ## Fields
+/// - [func]: Primal function.
+/// - [state_in]: Dimension of the carried state entering a step.
+/// - [state_out]: Dimension of the carried state leaving a step.
+/// - [objective]: Dimension of the differentiated objective.
+/// - [param]: Dimension of the differentiated parameter.
+struct ScanUnits { func: FuncId, state_in: PhysDim, state_out: PhysDim, objective: PhysDim, param: PhysDim }
+
+/// Output of [plan_batch_lifts].
+///
+/// ## Fields
+/// - [plans]: Lift plans in ascending `(outer, inner)` order.
+/// - [digest]: Combined digest.
+struct BatchLiftReport { plans: [BatchLiftPlan], digest: Digest }
+
+/// Output of [plan_scan_checkpoints].
+///
+/// ## Fields
+/// - [plans]: Checkpoint plans in ascending AD-site order.
+/// - [digest]: Combined digest.
+struct ScanCheckpointReport { plans: [ScanCheckpointPlan], digest: Digest }
+
+/// Clamps [x] into the signed 64-bit range `[I64_MIN, I64_MAX]`.
+local sat_i64(x: int) -> int = max(I64_MIN, min(I64_MAX, x));
+
+/// Nearest enclosing `(theta, body)` of [node].
+local enclosing_theta(view: MlView, node: NodeId) -> #none | #some((NodeId, RegionId)) = match ml_get_node(
+  view.m,
+  node,
+) {
+  #none -> #none,
+  #some(nd) -> loop {
+    initial cur: OptInt = #some(nd.region);
+    initial .found: #none | #some((NodeId, RegionId)) = #none;
+    while match cur { #none -> false, #some(_) -> true } && match found { #none -> true, #some(_) -> false };
+    own_nd = match cur {
+      #none -> #none,
+      #some(r) -> match ml_view_owner(view, r) {
+        #none -> #none,
+        #some(own) -> match ml_get_node(view.m, own) { #none -> #none, #some(ond) -> #some((own, ond)) },
+      },
+    };
+    match own_nd {
+      #none -> {
+        cur' = #none;
+      },
+      #some((own, ond)) -> match ond.kind {
+        #theta(body) -> {
+          found' = #some((own, body));
+          cur' = #none;
+        },
+        _ -> {
+          cur' = #some(ond.region);
+        },
+      },
+    };
+  }.found,
+};
+
+/// Explicit worklist item for iterative affine stride derivation.
+local struct StrideItem { val: ValueId, depth: int, known: bool, scale: int }
+
+/// Evaluates affine `(batch_stride, inner_stride)` of index [root] iteratively (max depth 8).
+local derive_strides(view: MlView, root: ValueId, obody: RegionId, ibody: RegionId) -> #none
+  | #some((int, int)) {
+  empty_st: [StrideItem] = [];
+  res = loop {
+    initial work: [StrideItem] = [StrideItem(val: root, depth: 0, known: true, scale: 1)];
+    initial .sb = 0;
+    initial .sj = 0;
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (rest, it) = work.pop() else #empty -> (empty_st, StrideItem(val: -1, depth: 9, known: false, scale: 0));
+    if it.depth > 8 {
+      ok' = false;
+      work' = rest;
+    } else if ml_view_is_index(view, it.val, ibody) {
+      sj' = sat_i64(sj + (if it.known then it.scale else 0));
+      work' = rest;
+    } else if ml_view_is_index(view, it.val, obody) {
+      sb' = sat_i64(sb + (if it.known then it.scale else 0));
+      work' = rest;
+    } else if ml_view_invariant(view, it.val, obody) {
+      work' = rest;
+    } else {
+      step = expand_stride_node(view, it, obody, rest);
+      work' = step[0];
+      ok' = step[1];
+    };
+  };
+  if res.ok then #some((res.sb, res.sj)) else #none
+}
+
+/// Expands one `Add`, `Shl`, or `Mul` index node onto the [work] stack.
+local expand_stride_node(view: MlView, it: StrideItem, obody: RegionId, work: [StrideItem]) -> (
+  [StrideItem],
+  bool,
+) {
+  d = it.depth + 1;
+  push1 = (val: ValueId, kn: bool, sc: int) -> (
+    work.push(StrideItem(val:, depth: d, known: kn, scale: sc)),
+    true,
+  );
+  match ml_view_binary(view, it.val, #add) {
+    #some((a, b)) -> (
+      work
+        .push(StrideItem(val: a, depth: d, known: it.known, scale: it.scale))
+        .push(StrideItem(val: b, depth: d, known: it.known, scale: it.scale)),
+      true,
+    ),
+    #none -> match ml_view_binary(view, it.val, #shl) {
+      #some((a, s)) -> match ml_view_const_int(view, s) {
+        #some(sh) -> if sh >= 0 && sh < 63 then push1(a, it.known, sat_i64(it.scale * shl(1, sh))) else (
+          work,
+          false,
+        ),
+        #none -> (work, false),
+      },
+      #none -> match ml_view_binary(view, it.val, #mul) {
+        #none -> (work, false),
+        #some((a, c)) -> match ml_view_const_int(view, c) {
+          #some(k) -> push1(a, it.known, sat_i64(it.scale * k)),
+          #none -> match ml_view_const_int(view, a) {
+            #some(k) -> push1(c, it.known, sat_i64(it.scale * k)),
+            #none -> if ml_view_invariant(view, c, obody) { push1(a, false, 0) } else if ml_view_invariant(
+              view,
+              a,
+              obody,
+            ) { push1(c, false, 0) } else { (work, false) },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// `true` when [idx] depends on both the outer batch index and the inner loop index.
+local uses_both(view: MlView, idx: ValueId, obody: RegionId, ibody: RegionId) -> bool {
+  empty_ws: [ValueId] = [];
+  st = loop {
+    initial work: [ValueId] = [idx];
+    initial steps = 0;
+    initial .s0 = false;
+    initial .s1 = false;
+    while work.len > 0 && steps < 32;
+    (rest, v) = work.pop() else #empty -> (empty_ws, -1);
+    steps' = steps + 1;
+    s0' = s0 || ml_view_is_index(view, v, obody);
+    s1' = s1 || ml_view_is_index(view, v, ibody);
+    work' = match ml_view_prim(view, v) {
+      #none -> rest,
+      #some((_, ins)) -> loop j {
+        initial .w = rest;
+        while j < ins.len;
+        x = get_int(ins, j, -1);
+        w' = if !ml_view_invariant(view, x, obody) then w.push(x) else w;
+      }.w,
+    };
+  };
+  st.s0 && st.s1
+}
+
+/// Attempts to build a `BatchLiftPlan` for one `(outer, inner)` nest.
+local lift_nest(
+  view: MlView,
+  outer: NodeId,
+  obody: RegionId,
+  inner: NodeId,
+  ibody: RegionId,
+  config: BatchLiftConfig,
+) -> #none | #some(BatchLiftPlan) = match ml_get_region(view.m, ibody) {
+  #none -> #none,
+  #some(reg) -> {
+    found = loop i {
+      initial .hit: #none | #some((int, int)) = #none;
+      while i < reg.nodes.len && match hit { #none -> true, #some(_) -> false };
+      nid = get_int(reg.nodes, i, -1);
+      hit' = match zir_node_outputs(view.m, nid) {
+        #none -> #none,
+        #some(outs) -> if outs.len == 0 { #none } else {
+          match ml_view_read(view, get_int(outs, 0, -1)) {
+            #none -> #none,
+            #some((arr, idx)) -> if !ml_view_invariant(view, arr, obody) { #none } else {
+              match derive_strides(view, idx, obody, ibody) {
+                #none -> #none,
+                #some(pair) -> if uses_both(view, idx, obody, ibody) then #some(pair) else #none,
+              }
+            },
+          }
+        },
+      };
+    }.hit;
+    match found {
+      #none -> #none,
+      #some((batch_stride, inner_stride)) -> {
+        dec_opt: #none | #some(LiftDecision) = if inner_stride == 1 {
+          #some(#keepContiguous)
+        } else if batch_stride == 1 { #some(#liftInward) } else { #none };
+        match dec_opt {
+          #none -> #none,
+          #some(decision) -> #some(
+            BatchLiftPlan(
+              outer:,
+              inner:,
+              batch_stride:,
+              inner_stride:,
+              decision:,
+              lanes: max(1, config.lanes),
+            ),
+          ),
+        }
+      },
+    }
+  },
+};
+
+/// Plans batch lifting for every independent two-level loop nest in [module] (`plan_batch_lifts`).
+///
+/// ## Params
+/// - [module]: Validated `ZirModule`.
+/// - [config]: Batch-lifting configuration.
+///
+/// ## Returns
+/// `#ok(BatchLiftReport)` or `#err(ZirError)` when [module] fails validation.
+plan_batch_lifts(module: ZirModule, config: BatchLiftConfig) -> #ok(BatchLiftReport)
+  | #err(ZirError) = match validate_module(module) {
+  #err(e) -> #err(e),
+  #ok -> {
+    view = ml_view_new(module);
+    thetas = ml_view_thetas(view);
+    res = loop i {
+      initial .plans: [BatchLiftPlan] = [];
+      initial .digests: [Digest] = [];
+      while i < thetas.len;
+      (inner, ibody) = thetas[i] else #outOfBounds -> (-1, -1);
+      (next_p, next_d) = match enclosing_theta(view, inner) {
+        #none -> (plans, digests),
+        #some((outer, obody)) -> {
+          accs = ml_view_accumulators(view, obody);
+          all_push = loop j {
+            initial .ok = true;
+            while j < accs.len && ok;
+            slot = accs[j] else #outOfBounds -> AccSlot(acc: -1, next: -1);
+            ok' = ml_view_is_push_builder(view, slot);
+          }.ok;
+          if all_push {
+            match lift_nest(view, outer, obody, inner, ibody, config) {
+              #none -> (plans, digests),
+              #some(p) -> (plans.push(p), digests.push(batch_lift_plan_digest(p))),
+            }
+          } else { (plans, digests) }
+        },
+      };
+      plans' = next_p;
+      digests' = next_d;
+    };
+    #ok(BatchLiftReport(plans: res.plans, digest: plans_digest(BATCH_PLAN_TAG, res.digests)))
+  },
+};
+
+/// `ceil(log2(steps))`, at least `1` (`ceil_log2`).
+///
+/// ## Params
+/// - [steps]: Positive step count.
+///
+/// ## Returns
+/// `max(1, ceil(log2(steps)))`.
+ceil_log2(steps: int) -> int = if steps <= 2 { 1 } else {
+  loop {
+    initial cur = steps - 1;
+    initial .bits = 0;
+    while cur > 0;
+    cur' = shr(cur, 1);
+    bits' = bits + 1;
+  }.bits
+};
+
+/// Minimum `NodeId` of any `Theta` node nested inside [body].
+local first_theta(view: MlView, body: RegionId) -> OptInt {
+  nodes = ml_view_subtree_nodes(view, body);
+  loop i {
+    initial .best: OptInt = #none;
+    while i < nodes.len;
+    nid = get_int(nodes, i, -1);
+    is_th = match ml_get_node(view.m, nid) {
+      #some(nd) -> match nd.kind { #theta(_) -> true, _ -> false },
+      #none -> false,
+    };
+    if is_th {
+      best' = match best { #none -> #some(nid), #some(cur) -> #some(min(cur, nid)) };
+    };
+  }.best
+}
+
+/// Static trip count when the continue predicate is `next_i < CONST`.
+local static_trip_count(view: MlView, theta: NodeId) -> OptInt = match ml_get_node(view.m, theta) {
+  #none -> #none,
+  #some(nd) -> match nd.kind {
+    #theta(body) -> match ml_get_region(view.m, body) {
+      #none -> #none,
+      #some(reg) -> if reg.results.len == 0 { #none } else {
+        match ml_view_binary(view, get_int(reg.results, 0, -1), #lt) {
+          #none -> #none,
+          #some((_, bound)) -> match ml_view_const_int(view, bound) {
+            #some(n) -> if n >= 0 then #some(n) else #none,
+            #none -> #none,
+          },
+        }
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Looks up a [ScanUnits] entry for [func] in [units].
+local find_scan_units(units: [ScanUnits], func: FuncId) -> #none | #some(ScanUnits) {
+  d = phys_dim_one();
+  def_u = ScanUnits(func: -1, state_in: d, state_out: d, objective: d, param: d);
+  loop i {
+    initial .found: #none | #some(ScanUnits) = #none;
+    while i < units.len && match found { #none -> true, #some(_) -> false };
+    u = units[i] else #outOfBounds -> def_u;
+    if u.func == func {
+      found' = #some(u);
+    };
+  }.found
+}
+
+/// Builds one `ScanCheckpointPlan` for reverse-mode AD [site], or `#err(#unitMismatch(..))`.
+local plan_one_site(view: MlView, site: ZirAdSite, config: BatchLiftConfig, units: [ScanUnits]) -> #skip
+  | #ok(ScanCheckpointPlan)
+  | #err(#unitMismatch(PhysDim, PhysDim)) {
+  is_rev = match site.kind { #vjp -> true, #grad -> true, _ -> false };
+  if !is_rev || site.primal_func < 0 || site.primal_func >= view.m.funcs.len { #skip } else {
+    fd = view.m.funcs[site.primal_func]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    match first_theta(view, fd.body) {
+      #none -> #skip,
+      #some(theta) -> {
+        steps_raw = match site.steps {
+          #some(s) -> s,
+          #none -> match static_trip_count(view, theta) { #some(n) -> n, #none -> config.default_steps },
+        };
+        steps = max(1, steps_raw);
+        slots = max(1, match site.checkpoints { #some(c) -> c, #none -> ceil_log2(steps) });
+        dim_res: #ok((PhysDim, PhysDim)) | #err(#unitMismatch(PhysDim, PhysDim)) = match find_scan_units(
+          units,
+          site.primal_func,
+        ) {
+          #none -> #ok((phys_dim_one(), phys_dim_one())),
+          #some(u) -> match phys_dim_expect(u.state_out, u.state_in) {
+            #err(e) -> #err(e),
+            #ok(sd) -> #ok((sd, phys_dim_per(u.objective, u.param))),
+          },
+        };
+        match dim_res {
+          #err(e) -> #err(e),
+          #ok((state_dim, grad_dim)) -> #ok(
+            ScanCheckpointPlan(
+              theta:,
+              primal: site.primal_func,
+              steps:,
+              slots:,
+              forward_steps: revolve_num_forward_steps(steps, slots),
+              state_dim:,
+              grad_dim:,
+            ),
+          ),
+        }
+      },
+    }
+  }
+}
+
+/// Plans Revolve checkpointing for every reverse-mode AD site over a `scan` (`plan_scan_checkpoints`).
+plan_scan_checkpoints(module: ZirModule, config: BatchLiftConfig, units: [ScanUnits]) -> #ok(
+  ScanCheckpointReport,
+)
+  | #err(#zir(ZirError) | #unitMismatch(PhysDim, PhysDim)) = match validate_module(module) {
+  #err(e) -> #err(#zir(e)),
+  #ok -> {
+    view = ml_view_new(module);
+    res = loop i {
+      initial .plans: [ScanCheckpointPlan] = [];
+      initial .digests: [Digest] = [];
+      initial .err: #none | #some(#unitMismatch(PhysDim, PhysDim)) = #none;
+      while i < module.ad_sites.len && match err { #none -> true, #some(_) -> false };
+      (next_p, next_d, next_e) = match module.ad_sites[i] {
+        #outOfBounds -> (plans, digests, err),
+        site -> match plan_one_site(view, site, config, units) {
+          #skip -> (plans, digests, err),
+          #err(e) -> (plans, digests, #some(e)),
+          #ok(p) -> (plans.push(p), digests.push(scan_checkpoint_plan_digest(p)), err),
+        },
+      };
+      plans' = next_p;
+      digests' = next_d;
+      err' = next_e;
+    };
+    match res.err {
+      #some(e) -> #err(e),
+      #none -> #ok(ScanCheckpointReport(plans: res.plans, digest: plans_digest(SCAN_PLAN_TAG, res.digests))),
+    }
+  },
+};

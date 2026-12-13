@@ -1,0 +1,188 @@
+//! Executable semantics of `BatchLiftPlan` and `ScanCheckpointPlan`: per-example vs batch-lifted
+//! contractions, and full-tape vs Revolve checkpointed reverse sweeps over a linear state-space (`scan`)
+//! recurrence.
+//!
+//! Mirrors: crates/zed-opt/src/vmap_batch_lift/kernel.rs
+
+import ds.id.{fill_ints, set_int};
+
+import opt.ad_opt.types.{RevolveAction, RevolvePlan};
+
+import opt.fold_plan_exec_neumaier.{fill_f64s, get_f64, set_f64};
+
+import zir.arr.{get_int};
+
+import zir.ml_kernel_fusion.{BatchLiftPlan};
+
+/// Per-example reference over a batch-minor `[d, batch]` input: `y[b] = sum_j f(x[j * batch + b]) * w[j]`
+/// (`batched_contract_reference`).
+///
+/// ## Params
+/// - [x]: Batch-minor input matrix `[d, batch]`.
+/// - [w]: Weight vector `[d]`.
+/// - [batch]: Batch size.
+/// - [f]: Element-wise activation.
+///
+/// ## Returns
+/// Output vector of length [batch].
+batched_contract_reference(x: [f64], w: [f64], batch: int, f: f64 -> f64) -> [f64] = loop b {
+  initial .out: [f64] = [];
+  while b < batch;
+  val = loop j {
+    initial .acc = 0.0;
+    while j < w.len;
+    acc' = acc + f(get_f64(x, j * batch + b, 0.0)) * get_f64(w, j, 0.0);
+  }.acc;
+  out' = out.push(val);
+}.out;
+
+/// Batch-lifted execution: with `#liftInward` the batch loop runs innermost over contiguous lanes,
+/// bit-identical to [batched_contract_reference] (`batched_contract_lifted`).
+///
+/// ## Params
+/// - [plan]: Lowered `BatchLiftPlan`.
+/// - [x]: Batch-minor input matrix `[d, batch]`.
+/// - [w]: Weight vector `[d]`.
+/// - [batch]: Batch size.
+/// - [f]: Element-wise activation.
+///
+/// ## Returns
+/// Output vector of length [batch].
+batched_contract_lifted(
+  plan: BatchLiftPlan,
+  x: [f64],
+  w: [f64],
+  batch: int,
+  f: f64 -> f64,
+) -> [f64] = match plan.decision {
+  #keepContiguous -> batched_contract_reference(x, w, batch, f),
+  #liftInward -> loop j {
+    initial .acc = fill_f64s(batch, 0.0);
+    while j < w.len;
+    wj = get_f64(w, j, 0.0);
+    base = j * batch;
+    acc' = loop b {
+      initial .cur = acc;
+      while b < batch;
+      cur' = set_f64(cur, b, get_f64(cur, b, 0.0) + f(get_f64(x, base + b, 0.0)) * wj);
+    }.cur;
+  }.acc,
+};
+
+/// Linear state-space recurrence parameters `h_{t+1} = a * h_t + b * x_t`, `L = sum_t c * h_{t+1}`.
+local struct Ssm { a: f64, b: f64, c: f64, xs: [f64] }
+
+/// Advances the SSM by one step [t] from state [h].
+local ssm_step(ssm: Ssm, t: int, h: f64) -> f64 = ssm.a * h + ssm.b * get_f64(ssm.xs, t, 0.0);
+
+/// Reverse-sweep adjoint state `(dh carried into h_t, dL/da, dL/db)`.
+local struct Adjoint { carry: f64, ga: f64, gb: f64 }
+
+/// Applies one reverse-mode VJP turn at step [t] with primal state [h_t].
+local adjoint_turn(adj: Adjoint, ssm: Ssm, t: int, h_t: f64) -> Adjoint {
+  dh = ssm.c + adj.carry;
+  Adjoint(carry: dh * ssm.a, ga: adj.ga + dh * h_t, gb: adj.gb + dh * get_f64(ssm.xs, t, 0.0))
+}
+
+/// Full-tape reverse sweep (`O(T)` stored states) returning `(dL/da, dL/db)` (`scan_vjp_full_tape`).
+///
+/// ## Params
+/// - [a]: State decay coefficient.
+/// - [b]: Input gain coefficient.
+/// - [c]: Output gain coefficient.
+/// - [h0]: Initial state.
+/// - [xs]: Input sequence.
+///
+/// ## Returns
+/// Gradient pair `(dL/da, dL/db)`.
+scan_vjp_full_tape(a: f64, b: f64, c: f64, h0: f64, xs: [f64]) -> (f64, f64) {
+  ssm = Ssm(a:, b:, c:, xs:);
+  fwd = loop t {
+    initial h = h0;
+    initial .tape: [f64] = [];
+    while t < xs.len;
+    tape' = tape.push(h);
+    h' = ssm_step(ssm, t, h);
+  };
+  adj = loop k {
+    initial .cur = Adjoint(carry: 0.0, ga: 0.0, gb: 0.0);
+    while k < fwd.tape.len;
+    t = fwd.tape.len - 1 - k;
+    cur' = adjoint_turn(cur, ssm, t, get_f64(fwd.tape, t, 0.0));
+  }.cur;
+  (adj.ga, adj.gb)
+}
+
+/// Mutable state threaded through [scan_vjp_checkpointed].
+local struct CkptState {
+  slot_steps: [int],
+  slot_vals: [f64],
+  cur_step: int,
+  cur_h: f64,
+  adj: Adjoint,
+  failed: bool,
+}
+
+/// Executes one `RevolveAction` step on [st].
+local step_ckpt_action(st: CkptState, ssm: Ssm, act: RevolveAction) -> CkptState = match act {
+  #takeCheckpoint(slot, step) -> if st.cur_step != step || slot < 0 || slot >= st.slot_steps.len {
+    st with { failed = true }
+  } else {
+    st with {
+      slot_steps = set_int(st.slot_steps, slot, step),
+      slot_vals = set_f64(st.slot_vals, slot, st.cur_h),
+    }
+  },
+  #advance(from_s, to_s) -> if st.cur_step != from_s { st with { failed = true } } else {
+    h_end = loop k {
+      initial .h = st.cur_h;
+      while from_s + k < to_s;
+      h' = ssm_step(ssm, from_s + k, h);
+    }.h;
+    st with { cur_step = to_s, cur_h = h_end }
+  },
+  #firstTurn(step) -> if st.cur_step != step { st with { failed = true } } else {
+    st with { adj = adjoint_turn(st.adj, ssm, step, st.cur_h), cur_step = -1 }
+  },
+  #youTurn(step) -> if st.cur_step != step { st with { failed = true } } else {
+    st with { adj = adjoint_turn(st.adj, ssm, step, st.cur_h), cur_step = -1 }
+  },
+  #restore(slot, step) -> if slot < 0
+    || slot >= st.slot_steps.len
+    || get_int(st.slot_steps, slot, -1) != step { st with { failed = true } } else {
+    st with { cur_step = step, cur_h = get_f64(st.slot_vals, slot, 0.0) }
+  },
+};
+
+/// Revolve-checkpointed reverse sweep following [plan] (`O(max_slots)` stored states); bit-identical to
+/// [scan_vjp_full_tape] (`scan_vjp_checkpointed`).
+///
+/// ## Params
+/// - [plan]: Revolve checkpoint schedule.
+/// - [a]: State decay coefficient.
+/// - [b]: Input gain coefficient.
+/// - [c]: Output gain coefficient.
+/// - [h0]: Initial state.
+/// - [xs]: Input sequence.
+///
+/// ## Returns
+/// `#some((dL/da, dL/db))` or `#none` on an inconsistent plan.
+scan_vjp_checkpointed(plan: RevolvePlan, a: f64, b: f64, c: f64, h0: f64, xs: [f64]) -> #none
+  | #some((f64, f64)) = if plan.steps != xs.len { #none } else {
+  ssm = Ssm(a:, b:, c:, xs:);
+  init_st = CkptState(
+    slot_steps: fill_ints(plan.max_slots, -1),
+    slot_vals: fill_f64s(plan.max_slots, 0.0),
+    cur_step: 0,
+    cur_h: h0,
+    adj: Adjoint(carry: 0.0, ga: 0.0, gb: 0.0),
+    failed: false,
+  );
+  fin = loop i {
+    initial .st = init_st;
+    while i < plan.actions.len && !st.failed;
+    act: RevolveAction = plan.actions[i] else #outOfBounds -> #firstTurn(-1);
+    st' = step_ckpt_action(st, ssm, act);
+  }.st;
+  if fin.failed then #none else #some((fin.adj.ga, fin.adj.gb))
+};

@@ -1,0 +1,347 @@
+//! Loop induction, accumulator, provenance, and region-subtree queries over `MlView`.
+//!
+//! Mirrors: crates/zed-opt/src/ml_view.rs
+
+import opt.ml_view.{
+  AccSlot,
+  MlView,
+  child_regions,
+  ml_get_node,
+  ml_get_region,
+  ml_view_binary,
+  ml_view_const_int,
+  ml_view_invariant,
+  ml_view_is_const,
+  ml_view_prim,
+  ml_view_producer,
+};
+
+import zir.arr.{OptInt, contains_int, get_int, sort_dedup_ints};
+
+import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Body params whose next value is `param + 1` (`MlView::inductions`).
+///
+/// ## Params
+/// - [v]: Indexed `MlView`.
+/// - [body]: `Theta` body region.
+///
+/// ## Returns
+/// Induction variable `ValueId` list.
+ml_view_inductions(v: MlView, body: RegionId) -> [ValueId] = match ml_get_region(v.m, body) {
+  #none -> [],
+  #some(reg) -> {
+    n = min(reg.params.len, max(0, reg.results.len - 1));
+    loop i {
+      initial .out: [ValueId] = [];
+      while i < n;
+      p = get_int(reg.params, i, -1);
+      nxt = get_int(reg.results, i + 1, -1);
+      is_ind = match ml_view_binary(v, nxt, #add) {
+        #none -> false,
+        #some((a, b)) -> a == p && match ml_view_const_int(v, b) { #some(1) -> true, _ -> false }
+          || b == p && match ml_view_const_int(v, a) { #some(1) -> true, _ -> false },
+      };
+      out' = if is_ind then out.push(p) else out;
+    }.out
+  },
+};
+
+/// `true` iff [vid] is a loop index of [body] (`MlView::is_index`).
+///
+/// ## Params
+/// - [v]: Indexed `MlView`.
+/// - [vid]: Candidate index value.
+/// - [body]: `Theta` body region.
+///
+/// ## Returns
+/// `true` for a counter param or `RangeGet(range, counter)`.
+ml_view_is_index(v: MlView, vid: ValueId, body: RegionId) -> bool {
+  ind = ml_view_inductions(v, body);
+  contains_int(ind, vid)
+    || match ml_view_binary(v, vid, #rangeGet) { #none -> false, #some((_, k)) -> contains_int(ind, k) }
+}
+
+/// Finds the first index of [target] in [xs], or `-1` when absent.
+local index_of_int(xs: [int], target: int) -> int = loop i {
+  initial .found = -1;
+  while i < xs.len && found < 0;
+  if get_int(xs, i, -1) == target {
+    found' = i;
+  };
+}.found;
+
+/// Extracts `AccSlot(acc: val, next: elems[k])` when [k] is in bounds.
+local extract_acc(val: ValueId, elems: [ValueId], k: OptInt) -> #none | #some(AccSlot) = match k {
+  #none -> #none,
+  #some(idx) -> if idx >= 0 && idx < elems.len {
+    #some(AccSlot(acc: val, next: get_int(elems, idx, -1)))
+  } else { #none },
+};
+
+/// Resolves one `(state, k)` projection against [reg]'s packed next-state `ArrayMake`/`TupleMake`.
+local match_acc_slot(v: MlView, reg: Region, val: ValueId, state: ValueId, k: OptInt) -> #none
+  | #some(AccSlot) {
+  pos = index_of_int(reg.params, state);
+  if pos < 0 || pos + 1 >= reg.results.len { #none } else {
+    packed = get_int(reg.results, pos + 1, -1);
+    match ml_view_prim(v, packed) {
+      #some((#arrayMake, elems)) -> extract_acc(val, elems, k),
+      #some((#tupleMake, elems)) -> extract_acc(val, elems, k),
+      _ -> #none,
+    }
+  }
+}
+
+/// Loop-carried accumulators in [body] (`MlView::accumulators`).
+///
+/// ## Params
+/// - [v]: Indexed `MlView`.
+/// - [body]: `Theta` body region.
+///
+/// ## Returns
+/// Recognized `AccSlot` entries.
+ml_view_accumulators(v: MlView, body: RegionId) -> [AccSlot] = match ml_get_region(v.m, body) {
+  #none -> [],
+  #some(reg) -> loop i {
+    initial .out: [AccSlot] = [];
+    while i < reg.nodes.len;
+    nid = get_int(reg.nodes, i, -1);
+    slot: #none | #some(AccSlot) = match zir_node_outputs(v.m, nid) {
+      #none -> #none,
+      #some(outs) -> if outs.len == 0 { #none } else {
+        val = get_int(outs, 0, -1);
+        match ml_view_prim(v, val) {
+          #some((#arrayGet, ins)) -> if ins.len == 2 {
+            match_acc_slot(v, reg, val, get_int(ins, 0, -1), ml_view_const_int(v, get_int(ins, 1, -1)))
+          } else { #none },
+          #some((#tupleGet(k), ins)) -> if ins.len == 1 {
+            match_acc_slot(v, reg, val, get_int(ins, 0, -1), #some(k))
+          } else { #none },
+          _ -> #none,
+        }
+      },
+    };
+    out' = match slot { #none -> out, #some(s) -> out.push(s) };
+  }.out,
+};
+
+/// `true` when [acc] is an append-only builder slot (`acc' = acc.push(e)`) (`MlView::is_push_builder`).
+///
+/// ## Params
+/// - [v]: Indexed `MlView`.
+/// - [acc]: Candidate accumulator slot.
+///
+/// ## Returns
+/// `true` iff `acc.next` pushes onto `acc.acc`.
+ml_view_is_push_builder(v: MlView, acc: AccSlot) -> bool = match ml_view_binary(v, acc.next, #arrayPush) {
+  #none -> false,
+  #some((arr, _)) -> arr == acc.acc,
+};
+
+/// Finds the first `Theta` node directly owned by any branch in [branches].
+local first_gamma_theta(v: MlView, branches: IdSpan) -> OptInt = match zir_region_pool_slice(v.m, branches) {
+  #none -> #none,
+  #some(rs) -> loop i {
+    initial .found: OptInt = #none;
+    while i < rs.len && match found { #none -> true, #some(_) -> false };
+    rid = get_int(rs, i, -1);
+    found' = match ml_get_region(v.m, rid) {
+      #none -> #none,
+      #some(reg) -> loop j {
+        initial .hit: OptInt = #none;
+        while j < reg.nodes.len && match hit { #none -> true, #some(_) -> false };
+        n = get_int(reg.nodes, j, -1);
+        is_th = match ml_get_node(v.m, n) {
+          #some(nd) -> match nd.kind { #theta(_) -> true, _ -> false },
+          #none -> false,
+        };
+        if is_th {
+          hit' = #some(n);
+        };
+      }.hit,
+    };
+  }.found,
+};
+
+/// Finds the first non-constant input in [ins].
+local first_non_const(v: MlView, ins: [ValueId]) -> OptInt = loop i {
+  initial .found: OptInt = #none;
+  while i < ins.len && match found { #none -> true, #some(_) -> false };
+  x = get_int(ins, i, -1);
+  if !ml_view_is_const(v, x) {
+    found' = #some(x);
+  };
+}.found;
+
+/// Returns the first input of [nid], or `#none`.
+local first_input(m: ZirModule, nid: NodeId) -> OptInt = match zir_node_inputs(m, nid) {
+  #none -> #none,
+  #some(ins) -> if ins.len == 0 then #none else #some(get_int(ins, 0, -1)),
+};
+
+/// The `Theta` whose result [vid] carries, looking through projections and guarding `Gamma`
+/// (`MlView::loop_of`).
+///
+/// ## Params
+/// - [v]: Indexed `MlView`.
+/// - [vid]: Candidate loop-result value.
+///
+/// ## Returns
+/// `#some(NodeId)` of the `Theta`, or `#none`.
+ml_view_loop_of(v: MlView, vid: ValueId) -> OptInt = loop step {
+  initial cur: OptInt = #some(vid);
+  initial .res: OptInt = #none;
+  initial done = false;
+  while step < 6 && !done;
+  match cur {
+    #none -> {
+      done' = true;
+    },
+    #some(cv) -> match ml_view_producer(v, cv) {
+      #none -> {
+        done' = true;
+      },
+      #some(nid) -> match ml_get_node(v.m, nid) {
+        #none -> {
+          done' = true;
+        },
+        #some(nd) -> match nd.kind {
+          #theta(_) -> {
+            res' = #some(nid);
+            done' = true;
+          },
+          #gamma(branches) -> {
+            res' = first_gamma_theta(v, branches);
+            done' = true;
+          },
+          (#prim(#arrayGet) | #prim(#tupleGet(_)) | #prim(#recordGet(_))) -> {
+            cur' = first_input(v.m, nid);
+          },
+          #prim(#recordMake) -> {
+            cur' = match zir_node_inputs(v.m, nid) { #none -> #none, #some(ins) -> first_non_const(v, ins) };
+          },
+          _ -> {
+            done' = true;
+          },
+        },
+      },
+    },
+  };
+}.res;
+
+/// Every `Theta` whose result transitively feeds [vid] through pure primitives within [budget]
+/// (`MlView::loops_feeding`).
+///
+/// ## Params
+/// - [v]: Indexed `MlView`.
+/// - [vid]: Target value.
+/// - [budget]: Maximum backward-walk visits.
+///
+/// ## Returns
+/// Sorted deduplicated `[NodeId]`.
+ml_view_loops_feeding(v: MlView, vid: ValueId, budget: int) -> [NodeId] {
+  empty_ws: [ValueId] = [];
+  raw = loop {
+    initial work: [ValueId] = [vid];
+    initial seen = 0;
+    initial .out: [NodeId] = [];
+    while work.len > 0 && seen < budget;
+    (rest, cur) = work.pop() else #empty -> (empty_ws, -1);
+    seen' = seen + 1;
+    match ml_view_loop_of(v, cur) {
+      #some(th) -> {
+        out' = out.push(th);
+        work' = rest;
+      },
+      #none -> {
+        work' = match ml_view_prim(v, cur) {
+          #none -> rest,
+          #some((_, ins)) -> loop j {
+            initial .w = rest;
+            while j < ins.len;
+            w' = w.push(get_int(ins, j, -1));
+          }.w,
+        };
+      },
+    };
+  }.out;
+  sort_dedup_ints(raw)
+}
+
+/// Every node owned by [root] or any region nested inside it (`MlView::subtree_nodes`).
+///
+/// ## Params
+/// - [v]: Indexed `MlView`.
+/// - [root]: Root region.
+///
+/// ## Returns
+/// Owned `NodeId` list in iterative worklist order.
+ml_view_subtree_nodes(v: MlView, root: RegionId) -> [NodeId] {
+  empty_rs: [RegionId] = [];
+  loop {
+    initial work: [RegionId] = [root];
+    initial .out: [NodeId] = [];
+    while work.len > 0;
+    (rest, r) = work.pop() else #empty -> (empty_rs, -1);
+    match ml_get_region(v.m, r) {
+      #none -> {
+        work' = rest;
+      },
+      #some(reg) -> {
+        step = loop i {
+          initial .acc = out;
+          initial .w = rest;
+          while i < reg.nodes.len;
+          nid = get_int(reg.nodes, i, -1);
+          acc' = acc.push(nid);
+          w' = match ml_get_node(v.m, nid) {
+            #none -> w,
+            #some(nd) -> {
+              kids = child_regions(v.m, nd.kind);
+              loop j {
+                initial .wk = w;
+                while j < kids.len;
+                wk' = wk.push(get_int(kids, j, -1));
+              }.wk
+            },
+          };
+        };
+        out' = step.acc;
+        work' = step.w;
+      },
+    };
+  }.out
+}
+
+/// Every value used as a node input inside [body] (transitively) but defined outside it, sorted and
+/// deduplicated (`MlView::free_uses`).
+///
+/// ## Params
+/// - [v]: Indexed `MlView`.
+/// - [body]: Target region.
+///
+/// ## Returns
+/// Ascending deduplicated `[ValueId]`.
+ml_view_free_uses(v: MlView, body: RegionId) -> [ValueId] {
+  nodes = ml_view_subtree_nodes(v, body);
+  raw = loop i {
+    initial .out: [ValueId] = [];
+    while i < nodes.len;
+    nid = get_int(nodes, i, -1);
+    out' = match zir_node_inputs(v.m, nid) {
+      #none -> out,
+      #some(ins) -> loop j {
+        initial .acc = out;
+        while j < ins.len;
+        val = get_int(ins, j, -1);
+        acc' = if ml_view_invariant(v, val, body) then acc.push(val) else acc;
+      }.acc,
+    };
+  }.out;
+  sort_dedup_ints(raw)
+}

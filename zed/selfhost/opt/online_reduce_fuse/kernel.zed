@@ -1,0 +1,308 @@
+//! Executable semantics of `ReduceFusionPlan` schedules for softmax-weighted attention and matmul + bias +
+//! activation + layer normalization.
+//!
+//! Mirrors: crates/zed-opt/src/online_reduce_fuse/kernel.rs
+
+import num.float.{F64_POS_INF_BITS, F64_SIGN_MASK, f64_from_bits};
+
+import opt.fold_plan_exec_neumaier.{fill_f64s, get_f64, set_f64};
+
+import zir.ml_kernel_fusion.{ReduceFusionPlan};
+
+/// Row-major attention operands: queries `[nq, d]`, keys/values `[n, d]`.
+///
+/// ## Fields
+/// - [q]: Queries `[nq, d]`.
+/// - [k]: Keys `[n, d]`.
+/// - [v]: Values `[n, d]`.
+/// - [nq]: Query rows (`n` for prefill, `1` for single-token decode).
+/// - [n]: Key/value rows.
+/// - [d]: Head dimension.
+struct AttnOperands { q: [f64], k: [f64], v: [f64], nq: int, n: int, d: int }
+
+/// IEEE negative infinity (`-inf`).
+local neg_inf() -> f64 = f64_from_bits(bitOr(F64_SIGN_MASK, F64_POS_INF_BITS));
+
+/// Score `s_ij = sum_t q[i,t] * k[j,t]` in left-to-right order.
+local attn_score(op: AttnOperands, i: int, j: int) -> f64 {
+  qb = i * op.d;
+  kb = j * op.d;
+  loop t {
+    initial .acc = 0.0;
+    while t < op.d;
+    acc' = acc + get_f64(op.q, qb + t, 0.0) * get_f64(op.k, kb + t, 0.0);
+  }.acc
+}
+
+/// Deterministic max selection matching `if s > m then s else m`.
+local max_select(s: f64, m: f64) -> f64 = if s > m then s else m;
+
+/// Unfused reference: materializes `S` and `P = exp(S - m)` (`2 nq n` floats), then computes
+/// `o_i = (sum_j P_ij v_j) / (sum_j P_ij)` (`attention_reference`).
+///
+/// ## Params
+/// - [op]: Attention operands.
+/// - [exp_fn]: Exponential function.
+///
+/// ## Returns
+/// Output buffer of length `op.nq * op.d`.
+attention_reference(op: AttnOperands, exp_fn: f64 -> f64) -> [f64] {
+  nq = op.nq;
+  n = op.n;
+  d = op.d;
+  n_div = max(1, n);
+  total_s = nq * n;
+  s = loop ij {
+    initial .out: [f64] = [];
+    while ij < total_s;
+    out' = out.push(attn_score(op, ij div n_div, ij mod n_div));
+  }.out;
+  p = loop i {
+    initial .pbuf = fill_f64s(total_s, 0.0);
+    while i < nq;
+    base = i * n;
+    m = loop j {
+      initial .mx = neg_inf();
+      while j < n;
+      mx' = max_select(get_f64(s, base + j, 0.0), mx);
+    }.mx;
+    pbuf' = loop j {
+      initial .pb = pbuf;
+      while j < n;
+      pb' = set_f64(pb, base + j, exp_fn(get_f64(s, base + j, 0.0) - m));
+    }.pb;
+  }.pbuf;
+  loop i {
+    initial .out: [f64] = [];
+    while i < nq;
+    base = i * n;
+    l = loop j {
+      initial .acc = 0.0;
+      while j < n;
+      acc' = acc + get_f64(p, base + j, 0.0);
+    }.acc;
+    out' = loop t {
+      initial .o = out;
+      while t < d;
+      num = loop j {
+        initial .a = 0.0;
+        while j < n;
+        a' = a + get_f64(p, base + j, 0.0) * get_f64(op.v, j * d + t, 0.0);
+      }.a;
+      o' = o.push(num / l);
+    }.o;
+  }.out
+}
+
+/// Two dependency levels: `m = max_j s_j`, then fused `l = sum_j e_j` and `acc[t] = sum_j e_j v[j,t]`.
+local attn_leveled(op: AttnOperands, exp_fn: f64 -> f64, score_fn: int -> f64) -> (f64, [f64]) {
+  m = loop j {
+    initial .mx = neg_inf();
+    while j < op.n;
+    mx' = max_select(score_fn(j), mx);
+  }.mx;
+  st = loop j {
+    initial .l = 0.0;
+    initial .acc = fill_f64s(op.d, 0.0);
+    while j < op.n;
+    e = exp_fn(score_fn(j) - m);
+    l' = l + e;
+    vb = j * op.d;
+    acc' = loop t {
+      initial .a = acc;
+      while t < op.d;
+      a' = set_f64(a, t, get_f64(a, t, 0.0) + e * get_f64(op.v, vb + t, 0.0));
+    }.a;
+  };
+  (st.l, st.acc)
+}
+
+/// Single online pass with running max rescaling (FlashAttention-style).
+local attn_online(op: AttnOperands, i: int, exp_fn: f64 -> f64) -> (f64, [f64]) {
+  ninf = neg_inf();
+  st = loop j {
+    initial m = ninf;
+    initial .l = 0.0;
+    initial .acc = fill_f64s(op.d, 0.0);
+    while j < op.n;
+    s = attn_score(op, i, j);
+    m_new = max_select(s, m);
+    scale = if m == ninf then 0.0 else exp_fn(m - m_new);
+    e = exp_fn(s - m_new);
+    l' = l * scale + e;
+    vb = j * op.d;
+    acc' = loop t {
+      initial .a = acc;
+      while t < op.d;
+      a' = set_f64(a, t, get_f64(a, t, 0.0) * scale + e * get_f64(op.v, vb + t, 0.0));
+    }.a;
+    m' = m_new;
+  };
+  (st.l, st.acc)
+}
+
+/// Fused attention following `plan.schedule` (`attention_fused`).
+///
+/// ## Params
+/// - [plan]: Lowered `ReduceFusionPlan`.
+/// - [op]: Attention operands.
+/// - [exp_fn]: Exponential function.
+///
+/// ## Returns
+/// Output buffer of length `op.nq * op.d`.
+attention_fused(plan: ReduceFusionPlan, op: AttnOperands, exp_fn: f64 -> f64) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < op.nq;
+  (l, acc) = match plan.schedule {
+    #leveledRemat -> attn_leveled(op, exp_fn, j -> attn_score(op, i, j)),
+    #leveledBuffered -> {
+      row = loop j {
+        initial .r: [f64] = [];
+        while j < op.n;
+        r' = r.push(attn_score(op, i, j));
+      }.r;
+      attn_leveled(op, exp_fn, j -> get_f64(row, j, 0.0))
+    },
+    #onlineRescale -> attn_online(op, i, exp_fn),
+  };
+  out' = loop t {
+    initial .o = out;
+    while t < op.d;
+    o' = o.push(get_f64(acc, t, 0.0) / l);
+  }.o;
+}.out;
+
+/// Dense `[rows, cols]` linear layer operands for the normalization epilogue.
+///
+/// ## Fields
+/// - [w]: Weights `[rows, cols]`.
+/// - [b]: Bias `[rows]`.
+/// - [x]: Input `[cols]`.
+/// - [rows]: Output features.
+/// - [cols]: Input features.
+/// - [eps]: Variance epsilon.
+struct EpilogueOperands { w: [f64], b: [f64], x: [f64], rows: int, cols: int, eps: f64 }
+
+/// Dot product of row [r] of `op.w` with `op.x`.
+local epilogue_dot(op: EpilogueOperands, r: int) -> f64 {
+  base = r * op.cols;
+  n = min(op.cols, op.x.len);
+  loop c {
+    initial .acc = 0.0;
+    while c < n;
+    acc' = acc + get_f64(op.w, base + c, 0.0) * get_f64(op.x, c, 0.0);
+  }.acc
+}
+
+/// Exact IEEE 754 `sqrt(x)` via scaling, Newton-Raphson, and Dekker rounding.
+local f64_sqrt(x: f64) -> f64 = if x != x { x } else if x < 0.0 { 0.0 / 0.0 } else if x == 0.0
+  || x == 1.0 / 0.0 { x } else {
+  sc = loop {
+    initial .m = x;
+    initial .s = 1.0;
+    while m >= 4.0 || m < 0.25;
+    if m >= 16777216.0 {
+      m' = m * 0.000000059604644775390625;
+      s' = s * 4096.0;
+    } else if m < 0.000000059604644775390625 {
+      m' = m * 16777216.0;
+      s' = s * 0.000244140625;
+    } else if m >= 4.0 {
+      m' = m * 0.25;
+      s' = s * 2.0;
+    } else {
+      m' = m * 4.0;
+      s' = s * 0.5;
+    };
+  };
+  g = loop i {
+    initial .cur = 1.0;
+    while i < 12;
+    cur' = 0.5 * (cur + sc.m / cur);
+  }.cur;
+  p = g * g;
+  cg = 134217729.0 * g;
+  gh = cg - (cg - g);
+  gl = g - gh;
+  e = gh * gh - p + 2.0 * gh * gl + gl * gl;
+  rem = sc.m - p - e;
+  ulp_up = if g < 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
+  ulp_dn = if g <= 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
+  rg = if rem > g * ulp_up then g + ulp_up else if rem <= -(g * ulp_dn) then g - ulp_dn else g;
+  rg * sc.s
+};
+
+/// Normalizes [h] using `(h[i] - mean) / sqrt(var + eps)`.
+local normalize_h(h: [f64], mean: f64, var: f64, eps: f64) -> [f64] {
+  denom = f64_sqrt(var + eps);
+  loop i {
+    initial .out: [f64] = [];
+    while i < h.len;
+    out' = out.push((get_f64(h, i, 0.0) - mean) / denom);
+  }.out
+}
+
+/// Unfused reference: `z = W x`, `h = act(z + b)`, `mean`, `var`, normalize (`epilogue_norm_reference`).
+///
+/// ## Params
+/// - [op]: Linear layer operands.
+/// - [act]: Activation function.
+///
+/// ## Returns
+/// Normalized output vector of length `op.rows`.
+epilogue_norm_reference(op: EpilogueOperands, act: f64 -> f64) -> [f64] {
+  z = loop r {
+    initial .out: [f64] = [];
+    while r < op.rows;
+    out' = out.push(epilogue_dot(op, r));
+  }.out;
+  h = loop r {
+    initial .out: [f64] = [];
+    while r < op.rows;
+    out' = out.push(act(get_f64(z, r, 0.0) + get_f64(op.b, r, 0.0)));
+  }.out;
+  n = f64(op.rows);
+  mean = loop r {
+    initial .a = 0.0;
+    while r < h.len;
+    a' = a + get_f64(h, r, 0.0);
+  }.a
+    / n;
+  var = loop r {
+    initial .a = 0.0;
+    while r < h.len;
+    d = get_f64(h, r, 0.0) - mean;
+    a' = a + d * d;
+  }.a
+    / n;
+  normalize_h(h, mean, var, op.eps)
+}
+
+/// Fused epilogue: bias + activation + level-0 `sum(h)` fused into the matmul pass (`epilogue_norm_fused`).
+///
+/// ## Params
+/// - [op]: Linear layer operands.
+/// - [act]: Activation function.
+///
+/// ## Returns
+/// Normalized output vector bit-identical to [epilogue_norm_reference].
+epilogue_norm_fused(op: EpilogueOperands, act: f64 -> f64) -> [f64] {
+  st = loop r {
+    initial .h: [f64] = [];
+    initial .sum = 0.0;
+    while r < op.rows;
+    hr = act(epilogue_dot(op, r) + get_f64(op.b, r, 0.0));
+    sum' = sum + hr;
+    h' = h.push(hr);
+  };
+  n = f64(op.rows);
+  mean = st.sum / n;
+  var = loop r {
+    initial .a = 0.0;
+    while r < st.h.len;
+    d = get_f64(st.h, r, 0.0) - mean;
+    a' = a + d * d;
+  }.a
+    / n;
+  normalize_h(st.h, mean, var, op.eps)
+}

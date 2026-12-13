@@ -1,0 +1,142 @@
+//! `@approx` + `FPTaylor` error-bound attachment for fused quantized kernels, plus [QuantFuseConfig].
+//!
+//! Mirrors: crates/zed-opt/src/quant_gemm_fuse/bound.rs
+//!
+//! Builds the exact rounding DAG of one scale block of the fused kernel
+//! (`acc_j = acc_{j-1} + (s * d_j) * x_j` in binary64, every `d_j` an exactly representable decoded code)
+//! over sound input enclosures and verifies it with the tiny-TCB first-order symbolic Taylor analyzer in
+//! `verify.fptaylor`.
+
+import num.rat.{Rat, rat_abs, rat_cmp, rat_neg, rat_one};
+
+import verify.fptaylor.{fp_node_new, fp_taylor_dag_new, fp_taylor_dag_push, rat_pow2, verify_fptaylor_dag};
+
+import verify.fptaylor.interval.{OptRatInterval, rat_iv_from_i64_range, rat_iv_new};
+
+import verify.fptaylor.model.{FpBinOp, FpInputOp, OptRat};
+
+import zir.arr.{OptInt};
+
+import zir.ml_kernel.{QuantKernelPlan, ReductionOrder, quant_codec_mask_i64};
+
+/// Configuration for `plan_quant_kernels`.
+///
+/// ## Fields
+/// - [lanes]: Register lanes per unpack step (clamped to divide the block).
+/// - [order]: Reduction order (strict default: exact source order).
+/// - [approx_abs_budget]: Optional `@approx` absolute error budget per scale block.
+/// - [scale_bound]: Magnitude bound of scale values used by the error analysis.
+/// - [activation_bound]: Magnitude bound of activation values used by the error analysis.
+struct QuantFuseConfig {
+  lanes: int,
+  order: ReductionOrder,
+  approx_abs_budget: OptRat,
+  scale_bound: Rat,
+  activation_bound: Rat,
+}
+
+/// Default [QuantFuseConfig] (`lanes = 8`, `#sequentialLeftToRight`, unit bounds, no `@approx` budget).
+///
+/// ## Returns
+/// Default [QuantFuseConfig].
+quant_fuse_config_default() -> QuantFuseConfig = QuantFuseConfig(
+  lanes: 8,
+  order: #sequentialLeftToRight,
+  approx_abs_budget: #none,
+  scale_bound: rat_one(),
+  activation_bound: rat_one(),
+);
+
+/// Certified per-block absolute error bound of a fused quantized kernel.
+///
+/// ## Fields
+/// - [block_len]: Elements per analyzed block.
+/// - [abs_error]: Proved worst-case absolute error of one block partial sum.
+/// - [within_budget]: `true` iff `abs_error <= budget`.
+struct QuantErrorBound { block_len: int, abs_error: Rat, within_budget: bool }
+
+/// Exact decoded-value enclosure of one code of [plan]'s format.
+local decode_range(plan: QuantKernelPlan) -> OptRatInterval = match plan.format {
+  #fp8E4m3 -> rat_iv_from_i64_range(-448, 448),
+  #mxFp4 -> rat_iv_from_i64_range(-6, 6),
+  #nvFp4 -> rat_iv_from_i64_range(-6, 6),
+  _ -> {
+    c = plan.codec;
+    if c.mask == 0 { rat_iv_from_i64_range(-128 - c.zero_point, 127 - c.zero_point) } else {
+      rat_iv_from_i64_range(-c.zero_point, quant_codec_mask_i64(c) - c.zero_point)
+    }
+  },
+};
+
+/// Symmetric rational enclosure `[-|bound|, |bound|]`.
+local symmetric_iv(bound: Rat) -> OptRatInterval {
+  b = rat_abs(bound);
+  rat_iv_new(rat_neg(b), b)
+}
+
+/// Proves the per-block error bound of [plan] and compares it to [budget] (`block_error_bound`).
+///
+/// Returns `#none` when the analysis rejects the enclosure (e.g. overflow).
+///
+/// ## Params
+/// - [plan]: Lowered `QuantKernelPlan`.
+/// - [config]: Quantization fusion configuration carrying scale and activation bounds.
+/// - [budget]: Requested per-block absolute error budget.
+///
+/// ## Returns
+/// `#some(QuantErrorBound)` or `#none`.
+block_error_bound(plan: QuantKernelPlan, config: QuantFuseConfig, budget: Rat) -> #none
+  | #some(QuantErrorBound) = match symmetric_iv(config.scale_bound) {
+  #none -> #none,
+  #some(scale_iv) -> match decode_range(plan) {
+    #none -> #none,
+    #some(dec_iv) -> match symmetric_iv(config.activation_bound) {
+      #none -> #none,
+      #some(act_iv) -> {
+        block_len = if plan.block == 0 then plan.lanes else plan.block;
+        s_res = fp_taylor_dag_push(
+          fp_taylor_dag_new(),
+          fp_node_new(#opInput(FpInputOp(index: 0, domain: scale_iv)), #fmtF64),
+        );
+        built = loop step {
+          initial .dag = s_res.dag;
+          initial next_input = 1;
+          initial acc: OptInt = #none;
+          while step < block_len;
+          r_d = fp_taylor_dag_push(
+            dag,
+            fp_node_new(#opInput(FpInputOp(index: next_input, domain: dec_iv)), #fmtF64),
+          );
+          r_x = fp_taylor_dag_push(
+            r_d.dag,
+            fp_node_new(#opInput(FpInputOp(index: next_input + 1, domain: act_iv)), #fmtF64),
+          );
+          r_sd = fp_taylor_dag_push(r_x.dag, fp_node_new(#opMul(FpBinOp(a: s_res.id, b: r_d.id)), #fmtF64));
+          r_t = fp_taylor_dag_push(r_sd.dag, fp_node_new(#opMul(FpBinOp(a: r_sd.id, b: r_x.id)), #fmtF64));
+          (next_dag, next_acc) = match acc {
+            #none -> (r_t.dag, r_t.id),
+            #some(a) -> {
+              r_a = fp_taylor_dag_push(r_t.dag, fp_node_new(#opAdd(FpBinOp(a:, b: r_t.id)), #fmtF64));
+              (r_a.dag, r_a.id)
+            },
+          };
+          dag' = next_dag;
+          next_input' = next_input + 2;
+          acc' = #some(next_acc);
+        };
+        huge = rat_pow2(64);
+        match verify_fptaylor_dag(built.dag, #budgetAbs(huge)) {
+          #err(_) -> #none,
+          #ok(report) -> {
+            within_budget = match rat_cmp(report.total_abs_error, budget) {
+              #lt -> true,
+              #eq -> true,
+              #gt -> false,
+            };
+            #some(QuantErrorBound(block_len:, abs_error: report.total_abs_error, within_budget:))
+          },
+        }
+      },
+    },
+  },
+};

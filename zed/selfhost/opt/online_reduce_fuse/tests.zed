@@ -1,0 +1,141 @@
+//! Unit tests for the leveled reduction-fusion executors.
+//!
+//! Mirrors: crates/zed-opt/src/online_reduce_fuse/tests.rs
+
+import num.float.{f64_scale_pow2, f64_to_bits};
+
+import opt.fold_plan_exec_neumaier.{get_f64};
+
+import opt.online_reduce_fuse.{plan_reduce_fusion, reduce_fuse_config_default};
+
+import opt.online_reduce_fuse.kernel.{
+  AttnOperands,
+  EpilogueOperands,
+  attention_fused,
+  attention_reference,
+  epilogue_norm_fused,
+  epilogue_norm_reference,
+};
+
+import zir.ir.{zir_module_new};
+
+import zir.ml_kernel_fusion.{ReduceFusionPlan, ReduceSchedule};
+
+/// Builds a `ReduceFusionPlan` for [schedule].
+local sample_plan(schedule: ReduceSchedule) -> ReduceFusionPlan {
+  elim = match schedule { #leveledBuffered -> false, _ -> true };
+  ReduceFusionPlan(
+    buffer: 0,
+    producer: #some(1),
+    consumers: [2, 3, 4],
+    levels: [0, 1, 1],
+    kind: #softmaxWeighted,
+    schedule:,
+    passes_before: 4,
+    passes_after: 2,
+    buffer_eliminated: elim,
+    tile: 64,
+    nest_depth: 1,
+  )
+}
+
+/// Pure-Zed `exp(x)` via `ln(2)` range reduction and 24-term Taylor series.
+local exp_f64(x: f64) -> f64 {
+  if x != x { x } else if x > 709.78 { 1.0 / 0.0 } else if x < -745.13 { 0.0 } else {
+    v = x * 1.4426950408889634;
+    k = int(v + (if v >= 0.0 then 0.5 else -0.5)) else #notFinite -> 0;
+    kf = f64(k);
+    r = x - kf * 0.6931471803691238 - kf * 1.9082149292705877e-10;
+    s = loop n {
+      initial term = 1.0;
+      initial .acc = 1.0;
+      while n < 24;
+      t1 = term * r / f64(n + 1);
+      term' = t1;
+      acc' = acc + t1;
+    }.acc;
+    f64_scale_pow2(s, k)
+  }
+}
+
+/// Pure-Zed `sin(x)` via `2*pi` reduction and 16-term Taylor series.
+local sin_f64(x: f64) -> f64 {
+  v = x * 0.15915494309189535;
+  q = int(v + (if v >= 0.0 then 0.5 else -0.5)) else #notFinite -> 0;
+  r = x - f64(q) * 6.283185307179586;
+  r2 = r * r;
+  loop n {
+    initial term = r;
+    initial .acc = r;
+    while n < 16;
+    t1 = -term * r2 / f64((2 * n + 2) * (2 * n + 3));
+    term' = t1;
+    acc' = acc + t1;
+  }.acc
+}
+
+/// Deterministic trigonometric sequence `sin(i * k)`.
+local seq_sin(n: int, k: f64) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < n;
+  out' = out.push(sin_f64(f64(i) * k));
+}.out;
+
+/// Exact bit-pattern equality between two `[f64]` arrays.
+local f64_bits_eq(a: [f64], b: [f64]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = f64_to_bits(get_f64(a, i, 0.0)) == f64_to_bits(get_f64(b, i, 0.0));
+  }.ok
+};
+
+/// Checks `attention_schedules_match_reference`.
+local check_attention() -> bool {
+  n = 9;
+  d = 3;
+  q = seq_sin(n * d, 0.7);
+  k = seq_sin(n * d, 1.3);
+  v = seq_sin(n * d, 0.4);
+  op = AttnOperands(q:, k:, v:, nq: n, n:, d:);
+  exp_fn = (x: f64) -> exp_f64(x);
+  r = attention_reference(op, exp_fn);
+  remat = attention_fused(sample_plan(#leveledRemat), op, exp_fn);
+  buffered = attention_fused(sample_plan(#leveledBuffered), op, exp_fn);
+  online = attention_fused(sample_plan(#onlineRescale), op, exp_fn);
+  online_ok = online.len == r.len
+    && loop i {
+      initial .ok = true;
+      while i < r.len && ok;
+      ok' = abs(get_f64(online, i, 0.0) - get_f64(r, i, 0.0)) <= 0.000000000001;
+    }.ok;
+  empty_ok = attention_fused(sample_plan(#leveledRemat), op with { nq = 0, n = 0 }, exp_fn).len == 0;
+  r.len == n * d && f64_bits_eq(r, remat) && f64_bits_eq(r, buffered) && online_ok && empty_ok
+}
+
+/// Checks `epilogue_fused_matches_reference` and `empty_module_and_config`.
+local check_epilogue_and_empty() -> bool {
+  rows = 7;
+  cols = 4;
+  w = seq_sin(rows * cols, 0.9);
+  b = seq_sin(rows, 2.1);
+  x = seq_sin(cols, 0.3);
+  op = EpilogueOperands(w:, b:, x:, rows:, cols:, eps: 0.00001);
+  act = (z: f64) -> z / (1.0 + exp_f64(-1.702 * z));
+  full_ok = f64_bits_eq(epilogue_norm_reference(op, act), epilogue_norm_fused(op, act));
+  short = op with { b = [] };
+  short_ok = f64_bits_eq(epilogue_norm_reference(short, act), epilogue_norm_fused(short, act));
+  cfg = reduce_fuse_config_default();
+  cfg_ok = cfg.tile == 64 && !cfg.allow_online_rescale;
+  emp_ok = match plan_reduce_fusion(zir_module_new(), #none, cfg) {
+    #err(_) -> false,
+    #ok(rep) -> rep.plans.len == 0,
+  };
+  full_ok && short_ok && cfg_ok && emp_ok
+}
+
+/// Runs every unit test from `online_reduce_fuse/tests.rs`.
+///
+/// ## Returns
+/// `true` iff all assertions pass.
+run_online_reduce_fuse_self_tests() -> bool = check_attention() && check_epilogue_and_empty();

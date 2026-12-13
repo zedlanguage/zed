@@ -1,0 +1,187 @@
+//! Unit tests for batch-lifting and scan-checkpointing executors and helpers.
+//!
+//! Mirrors: crates/zed-opt/src/vmap_batch_lift/tests.rs
+
+import num.float.{f64_to_bits};
+
+import opt.ad_opt.revolve.{plan_revolve};
+
+import opt.ad_opt.types.{RevolveAction};
+
+import opt.fold_plan_exec_neumaier.{get_f64};
+
+import opt.vmap_batch_lift.{batch_lift_config_default, ceil_log2, plan_batch_lifts, plan_scan_checkpoints};
+
+import opt.vmap_batch_lift.kernel.{
+  batched_contract_lifted,
+  batched_contract_reference,
+  scan_vjp_checkpointed,
+  scan_vjp_full_tape,
+};
+
+import zir.ir.{zir_module_new};
+
+import zir.ml_kernel_fusion.{BatchLiftPlan, LiftDecision};
+
+/// Builds a `BatchLiftPlan` with [decision].
+local sample_lift(decision: LiftDecision) -> BatchLiftPlan = BatchLiftPlan(
+  outer: 0,
+  inner: 1,
+  batch_stride: 1,
+  inner_stride: 0,
+  decision:,
+  lanes: 8,
+);
+
+/// Exact bit-pattern equality between two `[f64]` arrays.
+local f64_bits_eq(a: [f64], b: [f64]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = f64_to_bits(get_f64(a, i, 0.0)) == f64_to_bits(get_f64(b, i, 0.0));
+  }.ok
+};
+
+/// Prepends [head] onto [xs].
+local prepend_action(head: RevolveAction, xs: [RevolveAction]) -> [RevolveAction] = loop i {
+  initial .out: [RevolveAction] = [head];
+  while i < xs.len;
+  act: RevolveAction = xs[i] else #outOfBounds -> head;
+  out' = out.push(act);
+}.out;
+
+/// Pure-Zed `sin(x)` via `2*pi` reduction and 16-term Taylor series.
+local sin_f64(x: f64) -> f64 {
+  v = x * 0.15915494309189535;
+  q = int(v + (if v >= 0.0 then 0.5 else -0.5)) else #notFinite -> 0;
+  r = x - f64(q) * 6.283185307179586;
+  r2 = r * r;
+  loop n {
+    initial term = r;
+    initial .acc = r;
+    while n < 16;
+    t1 = -term * r2 / f64((2 * n + 2) * (2 * n + 3));
+    term' = t1;
+    acc' = acc + t1;
+  }.acc
+}
+
+/// Pure-Zed `cos(x)` via `2*pi` reduction and 16-term Taylor series.
+local cos_f64(x: f64) -> f64 {
+  v = x * 0.15915494309189535;
+  q = int(v + (if v >= 0.0 then 0.5 else -0.5)) else #notFinite -> 0;
+  r = x - f64(q) * 6.283185307179586;
+  r2 = r * r;
+  loop n {
+    initial term = 1.0;
+    initial .acc = 1.0;
+    while n < 16;
+    t1 = -term * r2 / f64((2 * n + 1) * (2 * n + 2));
+    term' = t1;
+    acc' = acc + t1;
+  }.acc
+}
+
+/// Checks `lifted_contraction_is_bit_identical`.
+local check_lifted_contraction() -> bool {
+  nb = 5;
+  d = 7;
+  x = loop i {
+    initial .out: [f64] = [];
+    while i < nb * d;
+    out' = out.push(cos_f64(f64(i) * 0.37));
+  }.out;
+  w = loop j {
+    initial .out: [f64] = [];
+    while j < d;
+    out' = out.push(sin_f64(f64(j) * 1.1));
+  }.out;
+  f = (v: f64) -> v * v;
+  r = batched_contract_reference(x, w, nb, f);
+  l1 = batched_contract_lifted(sample_lift(#liftInward), x, w, nb, f);
+  l2 = batched_contract_lifted(sample_lift(#keepContiguous), x, w, nb, f);
+  f64_bits_eq(r, l1) && f64_bits_eq(r, l2)
+}
+
+/// Checks `checkpointed_vjp_matches_full_tape`.
+local check_checkpointed_vjp() -> bool {
+  xs = loop t {
+    initial .out: [f64] = [];
+    while t < 37;
+    out' = out.push(sin_f64(f64(t) * 0.21));
+  }.out;
+  (fg0, fg1) = scan_vjp_full_tape(0.93, 0.4, 1.5, 0.2, xs);
+  slot_list = [1, 2, 3, 6];
+  all_slots = loop i {
+    initial .ok = true;
+    while i < slot_list.len && ok;
+    slots = slot_list[i] else #outOfBounds -> 1;
+    ok' = match plan_revolve(xs.len, slots) {
+      #invalidRevolveBudget(_, _) -> false,
+      #invalidRevolveSchedule(_) -> false,
+      #invalidZir(_) -> false,
+      #vjpError(_) -> false,
+      #jvpError(_) -> false,
+      plan -> match scan_vjp_checkpointed(plan, 0.93, 0.4, 1.5, 0.2, xs) {
+        #none -> false,
+        #some((c0, c1)) -> f64_to_bits(fg0) == f64_to_bits(c0) && f64_to_bits(fg1) == f64_to_bits(c1),
+      },
+    };
+  }.ok;
+  neg_ok = match plan_revolve(xs.len, 3) {
+    #invalidRevolveBudget(_, _) -> false,
+    #invalidRevolveSchedule(_) -> false,
+    #invalidZir(_) -> false,
+    #vjpError(_) -> false,
+    #jvpError(_) -> false,
+    plan -> {
+      xs_tail = loop t {
+        initial .out: [f64] = [];
+        while t + 1 < xs.len;
+        out' = out.push(get_f64(xs, t + 1, 0.0));
+      }.out;
+      len_bad = match scan_vjp_checkpointed(plan, 0.9, 0.4, 1.0, 0.2, xs_tail) {
+        #none -> true,
+        #some(_) -> false,
+      };
+      broken = plan with { actions = prepend_action(#advance(5, 6), plan.actions) };
+      adv_bad = match scan_vjp_checkpointed(broken, 0.9, 0.4, 1.0, 0.2, xs) {
+        #none -> true,
+        #some(_) -> false,
+      };
+      bad_turn = plan with { actions = prepend_action(#youTurn(9), plan.actions) };
+      turn_bad = match scan_vjp_checkpointed(bad_turn, 0.9, 0.4, 1.0, 0.2, xs) {
+        #none -> true,
+        #some(_) -> false,
+      };
+      len_bad && adv_bad && turn_bad
+    },
+  };
+  all_slots && neg_ok
+}
+
+/// Checks `log2_and_empty_modules`.
+local check_log2_and_empty() -> bool {
+  log_ok = ceil_log2(1) == 1
+    && ceil_log2(2) == 1
+    && ceil_log2(3) == 2
+    && ceil_log2(4) == 2
+    && ceil_log2(5) == 3
+    && ceil_log2(64) == 6
+    && ceil_log2(65) == 7
+    && ceil_log2(1024) == 10;
+  cfg = batch_lift_config_default();
+  cfg_ok = cfg.lanes == 8 && cfg.default_steps == 1024;
+  m = zir_module_new();
+  emp_lift = match plan_batch_lifts(m, cfg) { #err(_) -> false, #ok(r) -> r.plans.len == 0 };
+  emp_scan = match plan_scan_checkpoints(m, cfg, []) { #err(_) -> false, #ok(r) -> r.plans.len == 0 };
+  log_ok && cfg_ok && emp_lift && emp_scan
+}
+
+/// Runs every unit test from `vmap_batch_lift/tests.rs`.
+///
+/// ## Returns
+/// `true` iff all assertions pass.
+run_vmap_batch_lift_self_tests() -> bool = check_lifted_contraction()
+  && check_checkpointed_vjp()
+  && check_log2_and_empty();

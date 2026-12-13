@@ -1,0 +1,279 @@
+//! Reduction-fusion, batch-lifting, and scan-checkpointing plan types for the compiler-pushdown passes.
+//!
+//! Mirrors: crates/zed-zir/src/ml_kernel_fusion.rs
+//!
+//! Zed imports are acyclic and have no re-exports, so this module sits below `zir.ml_kernel`: it owns the
+//! `REDUCE_PLAN_TAG`, `BATCH_PLAN_TAG`, and `SCAN_PLAN_TAG` digest tags, and its validators return the
+//! structurally narrow failure variants they can raise (each a subtype of the `zir.ml_kernel` error union).
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.arr.{get_int};
+
+import zir.ir_ids.{FuncId, NodeId, ValueId};
+
+/// Digest tag for [ReduceFusionPlan] (`0xA2`).
+REDUCE_PLAN_TAG = 0xA2;
+
+/// Digest tag for [BatchLiftPlan] (`0xA3`).
+BATCH_PLAN_TAG = 0xA3;
+
+/// Digest tag for [ScanCheckpointPlan] (`0xA4`).
+SCAN_PLAN_TAG = 0xA4;
+
+/// Recognized multi-pass reduction chain over one shared buffer.
+///
+/// ## Variants
+/// - [#softmaxWeighted]: `m = max(s)`, then `sum(f(s - m))` and `sum(f(s - m) * v)` (softmax / attention).
+/// - [#epilogueNorm]: `mean = sum(h)`, then `sum((h - mean)^2)` (matmul epilogue + normalization).
+/// - [#independent]: Mutually independent reductions over the same buffer.
+type ReduceChainKind = #softmaxWeighted | #epilogueNorm | #independent;
+
+/// Fused execution schedule chosen for a [ReduceFusionPlan].
+///
+/// ## Variants
+/// - [#leveledRemat]: One pass per dependency level; the buffer is rematerialized in each pass.
+/// - [#leveledBuffered]: One pass per dependency level reading the stored buffer (bit-identical).
+/// - [#onlineRescale]: Single pass with online max rescaling (opt-in `@approx` only).
+type ReduceSchedule = #leveledRemat | #leveledBuffered | #onlineRescale;
+
+/// Leveled producer-consumer / multi-pass reduction fusion plan.
+///
+/// ## Fields
+/// - [buffer]: Shared intermediate buffer read by every consumer.
+/// - [producer]: Element-wise producer loop (`#none` when the buffer is an opaque input).
+/// - [consumers]: Consumer reduction loops in ascending node order.
+/// - [levels]: Dependency level of each consumer (parallel to [consumers]).
+/// - [kind]: Recognized chain kind.
+/// - [schedule]: Chosen schedule.
+/// - [passes_before]: Loop passes before fusion (producer + consumers).
+/// - [passes_after]: Loop passes after fusion.
+/// - [buffer_eliminated]: `true` when the intermediate buffer is never materialized.
+/// - [tile]: Cache/SRAM tile length of the fused loop.
+/// - [nest_depth]: Enclosing loop depth (`1` = per-row buffer of an `O(N^2)` score matrix).
+struct ReduceFusionPlan {
+  buffer: ValueId,
+  producer: #none | #some(NodeId),
+  consumers: [NodeId],
+  levels: [int],
+  kind: ReduceChainKind,
+  schedule: ReduceSchedule,
+  passes_before: int,
+  passes_after: int,
+  buffer_eliminated: bool,
+  tile: int,
+  nest_depth: int,
+}
+
+/// Validates level/pass invariants (`ReduceFusionPlan::validate`).
+///
+/// ## Params
+/// - [p]: Plan to validate.
+///
+/// ## Returns
+/// `#ok`, or `#err(#invalidFusion(reason))` on empty consumers, mismatched levels, non-reducing pass counts,
+/// inconsistent buffer elimination, or a zero tile.
+reduce_fusion_plan_validate(p: ReduceFusionPlan) -> #ok | #err(#invalidFusion(Utf8String)) {
+  buffered = match p.schedule { #leveledBuffered -> true, #leveledRemat -> false, #onlineRescale -> false };
+  reason = if p.consumers.len == 0 { #some("no consumers") } else if p.levels.len != p.consumers.len {
+    #some("levels/consumers length mismatch")
+  } else if p.passes_after == 0 || p.passes_after > p.passes_before {
+    #some("fusion must not add passes")
+  } else if p.buffer_eliminated != !buffered {
+    #some("buffer elimination contradicts schedule")
+  } else if p.tile == 0 { #some("zero tile") } else { #none };
+  match reason { #none -> #ok, #some(r) -> #err(#invalidFusion(r)) }
+}
+
+/// Deterministic digest independent of node and value numbering (`ReduceFusionPlan::digest`).
+///
+/// ## Params
+/// - [p]: Plan to hash.
+///
+/// ## Returns
+/// Framed `Domain::Zir` `Digest`.
+reduce_fusion_plan_digest(p: ReduceFusionPlan) -> Digest {
+  kind_tag = match p.kind { #softmaxWeighted -> 1, #epilogueNorm -> 2, #independent -> 3 };
+  sched_tag = match p.schedule { #leveledRemat -> 1, #leveledBuffered -> 2, #onlineRescale -> 3 };
+  has_producer = match p.producer { #none -> false, #some(_) -> true };
+  levels = p.levels;
+  h = hasher_new(#zir)
+    .write_tag(REDUCE_PLAN_TAG)
+    .write_u8(kind_tag)
+    .write_u8(sched_tag)
+    .write_bool(has_producer);
+  h1 = h.write_slice(levels.len, (hh, i) -> hh.write_u32(get_int(levels, i, 0)));
+  h2 = h1.write_u32(p.passes_before).write_u32(p.passes_after).write_bool(p.buffer_eliminated);
+  h2.write_u32(p.tile).write_u32(p.nest_depth).finish
+}
+
+/// Batch-lifting decision for a nested `fam` / loop pair.
+///
+/// ## Variants
+/// - [#liftInward]: Interchange so the batch index drives contiguous SIMD lanes.
+/// - [#keepContiguous]: The inner index is already unit-stride; vectorize in place.
+type LiftDecision = #liftInward | #keepContiguous;
+
+/// `vmap`-style batch lifting plan over an outer batch loop and inner loop.
+///
+/// ## Fields
+/// - [outer]: Outer (batch) loop.
+/// - [inner]: Inner (feature / contraction) loop.
+/// - [batch_stride]: Element stride of the batch index in the dominant access.
+/// - [inner_stride]: Element stride of the inner index in the dominant access.
+/// - [decision]: Lifting decision.
+/// - [lanes]: SIMD lanes of the lifted loop.
+struct BatchLiftPlan {
+  outer: NodeId,
+  inner: NodeId,
+  batch_stride: int,
+  inner_stride: int,
+  decision: LiftDecision,
+  lanes: int,
+}
+
+/// Deterministic digest independent of node numbering (`BatchLiftPlan::digest`).
+///
+/// ## Params
+/// - [p]: Plan to hash.
+///
+/// ## Returns
+/// Framed `Domain::Zir` `Digest`.
+batch_lift_plan_digest(p: BatchLiftPlan) -> Digest {
+  lift = match p.decision { #liftInward -> true, #keepContiguous -> false };
+  h = hasher_new(#zir).write_tag(BATCH_PLAN_TAG).write_i64(p.batch_stride).write_i64(p.inner_stride);
+  h.write_bool(lift).write_u32(p.lanes).finish
+}
+
+/// Physical dimension as exponents of the 7 SI base units `(m, kg, s, A, K, mol, cd)`.
+///
+/// ## Fields
+/// - [exps]: Seven `i8` exponents in SI base-unit order.
+struct PhysDim { exps: [int] }
+
+/// Dimensionless (`PhysDim::ONE`).
+///
+/// ## Returns
+/// All-zero [PhysDim].
+phys_dim_one() -> PhysDim = PhysDim(exps: [0, 0, 0, 0, 0, 0, 0]);
+
+/// Length in meters (`PhysDim::METER`).
+///
+/// ## Returns
+/// [PhysDim] with exponent `1` on `m`.
+phys_dim_meter() -> PhysDim = PhysDim(exps: [1, 0, 0, 0, 0, 0, 0]);
+
+/// Time in seconds (`PhysDim::SECOND`).
+///
+/// ## Returns
+/// [PhysDim] with exponent `1` on `s`.
+phys_dim_second() -> PhysDim = PhysDim(exps: [0, 0, 1, 0, 0, 0, 0]);
+
+/// Clamps [x] into the `i8` range `-128..=127` (`i8::saturating_add` / `saturating_sub`).
+///
+/// ## Params
+/// - [x]: Exact sum or difference of two `i8` exponents.
+///
+/// ## Returns
+/// Saturated exponent.
+local sat_i8(x: int) -> int = max(-128, min(127, x));
+
+/// Product dimension: exponents add, saturating (`PhysDim::times`).
+///
+/// ## Params
+/// - [a]: Left dimension.
+/// - [b]: Right dimension.
+///
+/// ## Returns
+/// Saturated product [PhysDim].
+phys_dim_times(a: PhysDim, b: PhysDim) -> PhysDim = PhysDim(
+  exps: for k in 0..<7 { sat_i8(get_int(a.exps, k, 0) + get_int(b.exps, k, 0)) },
+);
+
+/// Quotient dimension: exponents subtract, saturating (`PhysDim::per`).
+///
+/// ## Params
+/// - [a]: Numerator dimension.
+/// - [b]: Denominator dimension.
+///
+/// ## Returns
+/// Saturated quotient [PhysDim].
+phys_dim_per(a: PhysDim, b: PhysDim) -> PhysDim = PhysDim(
+  exps: for k in 0..<7 { sat_i8(get_int(a.exps, k, 0) - get_int(b.exps, k, 0)) },
+);
+
+/// Exponent-wise equality of two dimensions (`PartialEq for PhysDim`).
+///
+/// ## Params
+/// - [a]: Left dimension.
+/// - [b]: Right dimension.
+///
+/// ## Returns
+/// `true` iff all seven exponents agree.
+phys_dim_eq(a: PhysDim, b: PhysDim) -> bool = loop k {
+  initial .same = true;
+  while k < 7 && same;
+  same' = get_int(a.exps, k, 0) == get_int(b.exps, k, 0);
+}.same;
+
+/// Requires `found == expected` (`PhysDim::expect`).
+///
+/// ## Params
+/// - [found]: Observed dimension (Rust `self`).
+/// - [expected]: Required dimension.
+///
+/// ## Returns
+/// `#ok(found)`, or `#err(#unitMismatch(expected, found))` when the dimensions differ.
+phys_dim_expect(found: PhysDim, expected: PhysDim) -> #ok(PhysDim)
+  | #err(#unitMismatch(PhysDim, PhysDim)) = if phys_dim_eq(found, expected) then #ok(found) else #err(
+  #unitMismatch(expected, found),
+);
+
+/// Writes the seven exponents as `i64` words (`PhysDim::hash_into`).
+///
+/// ## Params
+/// - [d]: Dimension to hash.
+/// - [h]: Hasher to extend.
+///
+/// ## Returns
+/// Updated `Hasher`.
+local phys_dim_hash_into(d: PhysDim, h: Hasher) -> Hasher = loop k {
+  initial .cur = h;
+  while k < 7;
+  cur' = cur.write_i64(get_int(d.exps, k, 0));
+}.cur;
+
+/// Revolve binomial-checkpointing plan for reverse-mode AD over a `scan` loop.
+///
+/// ## Fields
+/// - [theta]: Scan loop in the primal function.
+/// - [primal]: Primal function differentiated by the AD site.
+/// - [steps]: Scan steps `T`.
+/// - [slots]: Checkpoint slots `s` (`ceil(log2 T)` by default).
+/// - [forward_steps]: Total forward steps executed by the optimal Revolve schedule.
+/// - [state_dim]: Dimension of the carried state (invariant across steps).
+/// - [grad_dim]: Dimension of the parameter gradient (`objective / parameter`).
+struct ScanCheckpointPlan {
+  theta: NodeId,
+  primal: FuncId,
+  steps: int,
+  slots: int,
+  forward_steps: int,
+  state_dim: PhysDim,
+  grad_dim: PhysDim,
+}
+
+/// Deterministic digest independent of node and function numbering (`ScanCheckpointPlan::digest`).
+///
+/// ## Params
+/// - [p]: Plan to hash.
+///
+/// ## Returns
+/// Framed `Domain::Zir` `Digest`.
+scan_checkpoint_plan_digest(p: ScanCheckpointPlan) -> Digest {
+  h = hasher_new(#zir).write_tag(SCAN_PLAN_TAG).write_u64(p.steps).write_u32(p.slots);
+  h1 = phys_dim_hash_into(p.state_dim, h.write_u64(p.forward_steps));
+  phys_dim_hash_into(p.grad_dim, h1).finish
+}

@@ -61,14 +61,19 @@ pub use intrinsic_vec::{
 };
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
 pub mod laws;
+mod ml_view;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
 pub mod newton_fix;
+/// Pass 2: leveled producer-consumer and multi-pass reduction fusion (online softmax, FlashAttention, matmul epilogues + normalization; `docs/TODO.md` §6.1).
+pub mod online_reduce_fuse;
 /// Static work-stealing fork planner, cheap-first `ParBool` filter, `SpeculativeSelect` admission, and bottom-up HEFT/LPT DAG coarsening (`R7-02b/par-fork-plan`).
 pub mod par_fork_plan;
 /// Strictly iterative `O(V + E)` `DdgEdgeRank`/`TraceOrderCert` antichain-guided multicore CPU & GPU placement solver (`R7-02b/place-solver`).
 pub mod placement;
 /// Proof-trivialized optimization catalog, safe niche unboxing classifier, and `DdgEdgeRank`/`TraceOrderCert` unlock analyzer (`R7-00/zed-trivial-proofs`).
 pub mod proof_catalog;
+/// Pass 1: fused dequantize-in-register blocked GEMV/GEMM lowering with `FPTaylor` error bounds (`docs/TODO.md` §6.1).
+pub mod quant_gemm_fuse;
 #[cfg(test)]
 mod r3_cov_opt2_tests;
 #[cfg(test)]
@@ -97,6 +102,8 @@ pub mod symbolic;
 pub mod theta_licm;
 /// Loop & SLP auto-vectorization, EVL predicated tails, 3-region boundary-unswitched tiling, `FastDiv`, single-branch unsigned bounds, and affine register tiling (`R7-02b/simd-vec`).
 pub mod vectorize;
+/// Pass 3: `vmap`-style batch lifting and Revolve scan checkpointing with physical-unit checks (`docs/TODO.md` §6.1).
+pub mod vmap_batch_lift;
 #[cfg(test)]
 mod wave_o8_tests;
 mod wave_o8_util;
@@ -285,6 +292,9 @@ pub enum OptError {
     /// A `ParFold` or reduction plan violated algebraic or determinism rules.
     #[error("invalid fold plan: {0}")]
     InvalidFoldPlan(#[from] FoldPlanError),
+    /// A compiler-pushdown ML kernel plan violated a structural or unit invariant.
+    #[error("invalid ML kernel plan: {0}")]
+    MlKernel(#[from] zed_zir::ml_kernel::MlKernelError),
 }
 
 /// Folds pure 64-bit integer constant arithmetic nodes (when no overflow occurs)

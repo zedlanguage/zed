@@ -85,6 +85,11 @@ mod keypath_text;
 pub mod layout;
 /// ZIR metadata side-tables for native linalg codegen and AD/symbolic transforms (`R6-02`).
 pub mod linalg_ad_meta;
+/// Compiler-pushdown ML/tensor kernel plans: fused quantized GEMV/GEMM, multi-pass reduction fusion, batch lifting, and scan checkpointing (`docs/TODO.md` §6.1).
+pub mod ml_kernel;
+mod ml_kernel_fusion;
+#[cfg(test)]
+mod ml_kernel_tests;
 /// Authoritative fail-closed safe domain and pointer niche unboxing classifier (`design/05-01 §3.1`).
 pub mod niche;
 /// Flat N-ary parallel temporal short-circuit boolean (`&&&` / `|||`) ZIR support (`R6-00b`).

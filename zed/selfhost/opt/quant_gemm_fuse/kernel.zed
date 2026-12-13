@@ -1,0 +1,149 @@
+//! Executable reference semantics of a lowered `QuantKernelPlan`: the fused block-tiled unpack-in-register
+//! micro-kernel and the unfused scalar reference.
+//!
+//! Mirrors: crates/zed-opt/src/quant_gemm_fuse/kernel.rs
+
+import opt.fold_plan_exec.{canonical_f64_tree_finish, canonical_f64_tree_new, canonical_f64_tree_push};
+
+import opt.fold_plan_exec_neumaier.{fill_f64s, get_f64, set_f64};
+
+import zir.ml_kernel.{QuantKernelPlan, quant_codec_extract};
+
+/// Maximum register tile width supported by the fused kernel (`32`).
+local MAX_LANES = 32;
+
+/// Row-major block-quantized matrix operand.
+///
+/// ## Fields
+/// - [words]: Packed code words (`codes_per_word` codes per word, low bits first).
+/// - [scales]: Block scales (one per `block` elements, or one per-tensor scale).
+/// - [super_scales]: Super-block scales for two-level formats (empty otherwise).
+/// - [lut]: Decode table for table-decoded formats (empty otherwise).
+/// - [rows]: Row count.
+/// - [cols]: Column count (multiple of `codes_per_word`, `block`, and `lanes`).
+struct QuantOperand { words: [int], scales: [f64], super_scales: [f64], lut: [f64], rows: int, cols: int }
+
+/// Reads scale element at block index `g div blk` (or `0` when `blk == 0`).
+local scale_at(xs: [f64], blk: int, g: int) -> f64 {
+  idx = if blk <= 0 then 0 else g div blk;
+  get_f64(xs, idx, 0.0)
+}
+
+/// Combined scale of global element [g], computed as `super * sub` for two-level scales.
+local operand_scale(op: QuantOperand, plan: QuantKernelPlan, g: int) -> f64 = if plan.super_block == 0 {
+  scale_at(op.scales, plan.block, g)
+} else { scale_at(op.super_scales, plan.super_block, g) * scale_at(op.scales, plan.block, g) };
+
+/// Dequantized code value of global element [g] before scaling.
+local operand_decode(op: QuantOperand, plan: QuantKernelPlan, g: int) -> f64 {
+  code = quant_codec_extract(plan.codec, op.words, g);
+  if plan.codec.lut then get_f64(op.lut, code, 0.0) else f64(code)
+}
+
+/// Unfused scalar reference: dequantizes the whole matrix into an `O(rows * cols)` buffer, then computes
+/// `y = W x` left to right (`quant_gemv_reference`).
+///
+/// ## Params
+/// - [plan]: Lowered `QuantKernelPlan`.
+/// - [op]: Quantized matrix operand.
+/// - [x]: Input activation vector.
+///
+/// ## Returns
+/// Output vector of length `op.rows`.
+quant_gemv_reference(plan: QuantKernelPlan, op: QuantOperand, x: [f64]) -> [f64] {
+  total = op.rows * op.cols;
+  dense = loop g {
+    initial .out: [f64] = [];
+    while g < total;
+    out' = out.push(operand_scale(op, plan, g) * operand_decode(op, plan, g));
+  }.out;
+  loop r {
+    initial .ys: [f64] = [];
+    while r < op.rows;
+    base = r * op.cols;
+    n = min(op.cols, x.len);
+    dot = loop c {
+      initial .acc = 0.0;
+      while c < n;
+      w = get_f64(dense, base + c, 0.0);
+      xv = get_f64(x, c, 0.0);
+      acc' = acc + w * xv;
+    }.acc;
+    ys' = ys.push(dot);
+  }.ys
+}
+
+/// Row tile geometry of the fused kernel.
+local struct Tile { base: int, block: int, lanes: int }
+
+/// Accumulates scale block [b] onto [init] in exact source order (`acc = acc + s * d * x`), hoisting the
+/// block scale once and unpacking `lanes` codes per register tile.
+local block_accumulate(plan: QuantKernelPlan, op: QuantOperand, x: [f64], t: Tile, b: int, init: f64) -> f64 {
+  start = t.base + b * t.block;
+  s = operand_scale(op, plan, start);
+  loop {
+    initial tile = 0;
+    initial .acc = init;
+    initial reg = fill_f64s(MAX_LANES, 0.0);
+    while tile < t.block;
+    reg_filled = loop l {
+      initial .r = reg;
+      while l < t.lanes;
+      r' = set_f64(r, l, operand_decode(op, plan, start + tile + l));
+    }.r;
+    next_acc = loop l {
+      initial .a = acc;
+      while l < t.lanes;
+      d = get_f64(reg_filled, l, 0.0);
+      xv = get_f64(x, b * t.block + tile + l, 0.0);
+      a' = a + s * d * xv;
+    }.a;
+    reg' = reg_filled;
+    acc' = next_acc;
+    tile' = tile + t.lanes;
+  }.acc
+}
+
+/// Executes one fused row [r] according to `plan.order`.
+local fused_row(plan: QuantKernelPlan, op: QuantOperand, x: [f64], r: int) -> f64 {
+  lanes = max(1, min(MAX_LANES, plan.lanes));
+  block = max(1, if plan.block <= 0 then lanes else plan.block);
+  t = Tile(base: r * op.cols, block:, lanes:);
+  blocks = op.cols div block;
+  match plan.order {
+    #sequentialLeftToRight -> loop b {
+      initial .acc = 0.0;
+      while b < blocks;
+      acc' = block_accumulate(plan, op, x, t, b, acc);
+    }.acc,
+    #canonicalBlockTree -> {
+      tree = loop b {
+        initial .tr = canonical_f64_tree_new((a, c) -> a + c);
+        while b < blocks;
+        tr' = canonical_f64_tree_push(tr, block_accumulate(plan, op, x, t, b, 0.0));
+      }.tr;
+      fin = canonical_f64_tree_finish(tree);
+      if fin.has_val then fin.val else 0.0
+    },
+  }
+}
+
+/// Fused micro-kernel: per row, per scale block, hoists the block scale once, unpacks `lanes` codes per
+/// register tile, and accumulates in the plan's deterministic order (`quant_gemv_fused`).
+///
+/// ## Params
+/// - [plan]: Lowered `QuantKernelPlan`.
+/// - [op]: Quantized matrix operand.
+/// - [x]: Input activation vector.
+/// - [partitions]: Requested row partition count (results are independent of partition count).
+///
+/// ## Returns
+/// Output vector of length `op.rows`.
+quant_gemv_fused(plan: QuantKernelPlan, op: QuantOperand, x: [f64], partitions: int) -> [f64] {
+  _ = partitions;
+  loop r {
+    initial .out: [f64] = [];
+    while r < op.rows;
+    out' = out.push(fused_row(plan, op, x, r));
+  }.out
+}

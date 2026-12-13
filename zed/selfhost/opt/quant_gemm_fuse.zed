@@ -1,0 +1,338 @@
+//! Pass 1 — fused dequantize-in-register + blocked GEMV/GEMM lowering (`quant_gemm_fuse`).
+//!
+//! Mirrors: crates/zed-opt/src/quant_gemm_fuse.rs
+//!
+//! Recognizes a `Theta` dot-product accumulator `acc' = acc + (scale * dequant(code)) * x[i]` whose `code` is
+//! unpacked from a packed weight word and whose scale is block-indexed, and lowers it to a `QuantKernelPlan`
+//! with optional `@approx` `FPTaylor` error bounds.
+
+import hash.digest.{Digest};
+
+import opt.ml_view.{
+  AccSlot,
+  MlView,
+  ml_view_binary,
+  ml_view_const_int,
+  ml_view_invariant,
+  ml_view_new,
+  ml_view_prim,
+  ml_view_producer,
+  ml_view_read,
+  ml_view_theta_depth,
+  ml_view_thetas,
+};
+
+import opt.ml_view_loops.{ml_view_accumulators, ml_view_is_index};
+
+import opt.quant_gemm_fuse.bound.{QuantErrorBound, QuantFuseConfig, block_error_bound};
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ml_kernel.{
+  KernelShape,
+  QUANT_PLAN_TAG,
+  QuantCodec,
+  QuantFormat,
+  QuantKernelPlan,
+  plans_digest,
+  quant_codec_code_bits,
+  quant_kernel_plan_digest,
+  quant_kernel_plan_validate,
+};
+
+import zir.validate.{validate_module};
+
+/// Optional certified per-block error bound.
+type OptQuantErrorBound = #none | #some(QuantErrorBound);
+
+/// One recognized and lowered quantized contraction.
+///
+/// ## Fields
+/// - [plan]: Lowered micro-kernel plan.
+/// - [bound]: Certified per-block error bound (present when a budget was requested).
+struct QuantFusion { plan: QuantKernelPlan, bound: OptQuantErrorBound }
+
+/// Output of [plan_quant_kernels].
+///
+/// ## Fields
+/// - [kernels]: Fused kernels in ascending `(theta, update)` order.
+/// - [digest]: Combined digest over every plan digest.
+struct QuantFuseReport { kernels: [QuantFusion], digest: Digest }
+
+/// Decoded operand roles of one accumulator term.
+local struct QuantTerm { codec: QuantCodec, scale_blocks: [int] }
+
+/// Greatest common divisor of non-negative integers [a] and [b].
+local gcd_int(a: int, b: int) -> int = loop {
+  initial .x = max(0, a);
+  initial y = max(0, b);
+  while y > 0;
+  t = x mod max(1, y);
+  x' = y;
+  y' = t;
+}.x;
+
+/// Strips one loop-invariant additive offset (`base + e` or `e + base`) (`strip_offset`).
+///
+/// ## Params
+/// - [view]: Indexed `MlView`.
+/// - [vid]: Candidate index value.
+/// - [body]: Loop body region.
+///
+/// ## Returns
+/// Unwrapped index value.
+strip_offset(view: MlView, vid: ValueId, body: RegionId) -> ValueId = match ml_view_binary(view, vid, #add) {
+  #none -> vid,
+  #some((l, r)) -> if ml_view_invariant(view, l, body) { r } else if ml_view_invariant(view, r, body) {
+    l
+  } else { vid },
+};
+
+/// Splits `v = Mul(l, r)` into `#some((other, matched))` where `matched` satisfies [pred].
+local split_mul(view: MlView, vid: ValueId, pred: ValueId -> bool) -> #none
+  | #some((ValueId, ValueId)) = match ml_view_binary(view, vid, #mul) {
+  #none -> #none,
+  #some((l, r)) -> if pred(r) { #some((l, r)) } else if pred(l) { #some((r, l)) } else { #none },
+};
+
+/// `true` iff [vid] is an activation read `arr[i]` invariant in `arr` and indexed by a loop index.
+local is_activation(view: MlView, vid: ValueId, body: RegionId) -> bool = match ml_view_read(view, vid) {
+  #none -> false,
+  #some((arr, idx)) -> ml_view_invariant(view, arr, body)
+    && ml_view_is_index(view, strip_offset(view, idx, body), body),
+};
+
+/// Block length `2^k` when [idx] is `i >> k` over a loop index `i`.
+local block_of(view: MlView, idx: ValueId, body: RegionId) -> #none | #some(int) = match ml_view_binary(
+  view,
+  strip_offset(view, idx, body),
+  #shr,
+) {
+  #none -> #none,
+  #some((i, k_val)) -> match ml_view_const_int(view, k_val) {
+    #none -> #none,
+    #some(k) -> if k >= 0 && k < 31 && ml_view_is_index(view, strip_offset(view, i, body), body) {
+      #some(shl(1, k))
+    } else { #none },
+  },
+};
+
+/// Single block-indexed scale read `s[i >> b]`.
+local single_scale_block(view: MlView, s: ValueId, body: RegionId) -> #none | #some(int) = match ml_view_read(
+  view,
+  s,
+) {
+  #none -> #none,
+  #some((arr, idx)) -> if ml_view_invariant(view, arr, body) then block_of(view, idx, body) else #none,
+};
+
+/// Scale-operand block lengths: one block read, a sorted two-level product, or `[0]` for per-tensor.
+local scale_blocks(view: MlView, s: ValueId, body: RegionId) -> #none | #some([int]) = if ml_view_invariant(
+  view,
+  s,
+  body,
+) { #some([0]) } else {
+  match single_scale_block(view, s, body) {
+    #some(b) -> #some([b]),
+    #none -> match ml_view_binary(view, s, #mul) {
+      #none -> #none,
+      #some((l, r)) -> match single_scale_block(view, l, body) {
+        #none -> #none,
+        #some(bl) -> match single_scale_block(view, r, body) {
+          #none -> #none,
+          #some(br) -> #some(if bl <= br then [bl, br] else [br, bl]),
+        },
+      },
+    },
+  }
+};
+
+/// Recognizes `((w[i >> k] >> sh) & mask) - zp` (each layer optional).
+local code_codec(view: MlView, c0: ValueId, body: RegionId, lut: bool) -> #none | #some(QuantCodec) {
+  zp_step: #none | #some((ValueId, int)) = match ml_view_binary(view, c0, #sub) {
+    #none -> #some((c0, 0)),
+    #some((x, k)) -> match ml_view_const_int(view, k) { #none -> #none, #some(zv) -> #some((x, zv)) },
+  };
+  match zp_step {
+    #none -> #none,
+    #some((c1, zero_point)) -> {
+      mask_step: #none | #some((ValueId, int)) = match ml_view_binary(view, c1, #bitAnd) {
+        #none -> #some((c1, 0)),
+        #some((x, k)) -> match ml_view_const_int(view, k) {
+          #some(m) -> #some((x, m)),
+          #none -> match ml_view_const_int(view, x) { #some(m) -> #some((k, m)), #none -> #none },
+        },
+      };
+      match mask_step {
+        #none -> #none,
+        #some((c2, mask)) -> if mask != 0 && mask != 3 && mask != 15 && mask != 255 { #none } else {
+          (word, shifted) = match ml_view_binary(view, c2, #shr) {
+            #none -> (c2, false),
+            #some((w, _)) -> (w, w != c2),
+          };
+          match ml_view_read(view, word) {
+            #none -> #none,
+            #some((arr, raw_idx)) -> if !ml_view_invariant(view, arr, body) { #none } else {
+              idx = strip_offset(view, raw_idx, body);
+              cpw_opt = if ml_view_is_index(view, idx, body) then #some(1) else block_of(view, idx, body);
+              match cpw_opt {
+                #none -> #none,
+                #some(codes_per_word) -> if codes_per_word > 1 == shifted
+                  && (mask != 0 || codes_per_word == 1) {
+                  #some(QuantCodec(codes_per_word:, mask:, zero_point:, lut:))
+                } else { #none },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Decodes a dequantized leaf: `f64(code)` or `lut[code]`.
+local decode_leaf(view: MlView, vid: ValueId, body: RegionId) -> #none
+  | #some(QuantCodec) = match ml_view_prim(view, vid) {
+  #some((#castToF64, ins)) -> if ins.len == 1 { code_codec(view, get_int(ins, 0, -1), body, false) } else {
+    #none
+  },
+  _ -> match ml_view_read(view, vid) {
+    #none -> #none,
+    #some((lut, idx)) -> if !ml_view_invariant(view, lut, body)
+      || ml_view_is_index(view, strip_offset(view, idx, body), body) { #none } else {
+      code_codec(view, idx, body, true)
+    },
+  },
+};
+
+/// Infers `QuantFormat` from [codec] and sorted scale [blocks].
+local infer_format(codec: QuantCodec, blocks: [int]) -> #none | #some(QuantFormat) {
+  block = get_int(blocks, 0, 0);
+  bits = quant_codec_code_bits(codec);
+  if codec.lut {
+    if bits == 8 { #some(#fp8E4m3) } else if bits == 4 && block == 16 { #some(#nvFp4) } else if bits == 4 {
+      #some(#mxFp4)
+    } else { #none }
+  } else if bits == 2 { #some(#i2) } else if bits == 4 && blocks.len == 2 { #some(#q4k) } else if bits == 4 {
+    #some(#i4)
+  } else if (bits == 8 || bits == 64) && block > 0 { #some(#q80) } else if bits == 8 || bits == 64 {
+    #some(#i8)
+  } else { #none }
+}
+
+/// Lowers one recognized [QuantTerm] into a validated `QuantKernelPlan`.
+local lower_term(view: MlView, theta: NodeId, update: NodeId, t: QuantTerm, config: QuantFuseConfig) -> #none
+  | #some(QuantKernelPlan) = match infer_format(t.codec, t.scale_blocks) {
+  #none -> #none,
+  #some(format) -> {
+    block = get_int(t.scale_blocks, 0, 0);
+    super_block = if t.scale_blocks.len == 2 then get_int(t.scale_blocks, 1, 0) else 0;
+    raw_lanes = max(1, config.lanes);
+    lanes = if block != 0 then gcd_int(raw_lanes, block) else raw_lanes;
+    depth = ml_view_theta_depth(view, theta);
+    shape: KernelShape = if depth == 0 then #dot else if depth == 1 then #gemv else #gemm;
+    row_parallel = match shape { #dot -> false, #gemv -> true, #gemm -> true };
+    plan = QuantKernelPlan(
+      theta:,
+      update:,
+      format:,
+      codec: t.codec,
+      shape:,
+      block:,
+      super_block:,
+      lanes:,
+      order: config.order,
+      row_parallel:,
+    );
+    match quant_kernel_plan_validate(plan) { #ok -> #some(plan), #err(_) -> #none }
+  },
+};
+
+/// Recognizes one accumulator slot `(acc, next)` inside `(theta, body)`.
+local recognize(
+  view: MlView,
+  theta: NodeId,
+  body: RegionId,
+  acc: ValueId,
+  next: ValueId,
+  config: QuantFuseConfig,
+) -> #none | #some(QuantKernelPlan) = match ml_view_binary(view, next, #add) {
+  #none -> #none,
+  #some((a, b)) -> {
+    term_opt = if a == acc then #some(b) else if b == acc then #some(a) else #none;
+    match term_opt {
+      #none -> #none,
+      #some(term) -> match ml_view_producer(view, next) {
+        #none -> #none,
+        #some(update) -> match split_mul(view, term, v -> is_activation(view, v, body)) {
+          #none -> #none,
+          #some((p, _)) -> match split_mul(
+            view,
+            p,
+            v -> match decode_leaf(view, v, body) { #some(_) -> true, #none -> false },
+          ) {
+            #none -> #none,
+            #some((s, d)) -> match decode_leaf(view, d, body) {
+              #none -> #none,
+              #some(codec) -> match scale_blocks(view, s, body) {
+                #none -> #none,
+                #some(sb) -> lower_term(view, theta, update, QuantTerm(codec:, scale_blocks: sb), config),
+              },
+            },
+          },
+        },
+      },
+    }
+  },
+};
+
+/// Recognizes and lowers every block-quantized contraction in [module] (`plan_quant_kernels`).
+///
+/// ## Params
+/// - [module]: Validated `ZirModule`.
+/// - [config]: Quantization fusion configuration.
+///
+/// ## Returns
+/// `#ok(QuantFuseReport)` or `#err(ZirError)` when [module] fails validation.
+plan_quant_kernels(module: ZirModule, config: QuantFuseConfig) -> #ok(QuantFuseReport)
+  | #err(ZirError) = match validate_module(module) {
+  #err(e) -> #err(e),
+  #ok -> {
+    view = ml_view_new(module);
+    thetas = ml_view_thetas(view);
+    res = loop i {
+      initial .kernels: [QuantFusion] = [];
+      initial .digests: [Digest] = [];
+      while i < thetas.len;
+      (theta, body) = thetas[i] else #outOfBounds -> (-1, -1);
+      accs = ml_view_accumulators(view, body);
+      inner = loop j {
+        initial .ks = kernels;
+        initial .ds = digests;
+        while j < accs.len;
+        slot = accs[j] else #outOfBounds -> AccSlot(acc: -1, next: -1);
+        (next_ks, next_ds) = match recognize(view, theta, body, slot.acc, slot.next, config) {
+          #none -> (ks, ds),
+          #some(plan) -> {
+            bound: OptQuantErrorBound = match config.approx_abs_budget {
+              #none -> #none,
+              #some(budget) -> block_error_bound(plan, config, budget),
+            };
+            (ks.push(QuantFusion(plan:, bound:)), ds.push(quant_kernel_plan_digest(plan)))
+          },
+        };
+        ks' = next_ks;
+        ds' = next_ds;
+      };
+      kernels' = inner.ks;
+      digests' = inner.ds;
+    };
+    #ok(QuantFuseReport(kernels: res.kernels, digest: plans_digest(QUANT_PLAN_TAG, res.digests)))
+  },
+};

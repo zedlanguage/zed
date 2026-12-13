@@ -1,0 +1,378 @@
+//! Shared read-only `O(V + E)` ZIR analysis view for the compiler-pushdown ML passes.
+//!
+//! Mirrors: crates/zed-opt/src/ml_view.rs
+//!
+//! Indexes value producers and region ownership once, then answers structural queries (constants, guarded
+//! array reads, dominance/invariance, and `Theta` listing) in `O(1)` or `O(depth)` time. Loop induction,
+//! accumulator, provenance, and subtree queries live in `opt.ml_view_loops`.
+
+import intern.interner.{sym_id};
+
+import num.int.{I64_MAX, I64_MIN};
+
+import verify.law_replay.prim_eq.{prim_op_eq};
+
+import zir.arr.{OptInt, fill_opt_ints, get_int, set_opt_int};
+
+import zir.ir.{
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_const_val,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PrimOp};
+
+/// One loop-carried accumulator recognized in a `Theta` body.
+///
+/// ## Fields
+/// - [acc]: Value reading the previous accumulator inside the body.
+/// - [next]: Value computing the next accumulator inside the body.
+struct AccSlot { acc: ValueId, next: ValueId }
+
+/// Indexed read-only view over one `ZirModule`.
+///
+/// ## Fields
+/// - [m]: Underlying `ZirModule`.
+/// - [owner]: Per-region owning `NodeId` (`#none` for top-level function bodies).
+struct MlView { m: ZirModule, owner: [OptInt] }
+
+/// Default fallback `Node` for already bounds-checked arena reads.
+local empty_node() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Default fallback `Region` for already bounds-checked arena reads.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Default fallback `ValueDef` for already bounds-checked arena reads.
+local empty_value() -> ValueDef = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
+
+/// Bounds-checked node lookup.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [nid]: Node handle.
+///
+/// ## Returns
+/// `#some(Node)` when in bounds, else `#none`.
+ml_get_node(m: ZirModule, nid: NodeId) -> #none | #some(Node) = if nid >= 0 && nid < m.nodes.len {
+  #some(m.nodes[nid] else #outOfBounds -> empty_node())
+} else { #none };
+
+/// Bounds-checked region lookup.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Region handle.
+///
+/// ## Returns
+/// `#some(Region)` when in bounds, else `#none`.
+ml_get_region(m: ZirModule, rid: RegionId) -> #none | #some(Region) = if rid >= 0 && rid < m.regions.len {
+  #some(m.regions[rid] else #outOfBounds -> empty_region())
+} else { #none };
+
+/// Child regions directly owned by a node of kind [kind] (`child_regions`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [kind]: Node kind.
+///
+/// ## Returns
+/// Owned child region IDs.
+child_regions(m: ZirModule, kind: NodeKind) -> [RegionId] = match kind {
+  (#gamma(branches)
+  | #parBool(_, _, branches)
+  | #parFork(_, _, _, branches)
+  | #dagSchedule(_, branches, _)) -> match zir_region_pool_slice(m, branches) {
+    #none -> [],
+    #some(rs) -> rs,
+  },
+  (#theta(body) | #lambda(body, _, _)) -> [body],
+  #elseHandle(body, arms, default_arm) -> {
+    base: [RegionId] = match zir_else_arms(m, arms) {
+      #none -> [body],
+      #some(xs) -> loop i {
+        initial .out: [RegionId] = [body];
+        while i < xs.len;
+        arm = xs[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+        out' = out.push(arm.handler);
+      }.out,
+    };
+    match default_arm { #none -> base, #some(d) -> base.push(d) }
+  },
+  _ -> [],
+};
+
+/// Indexes region ownership in `O(V + E)` (`MlView::new`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Indexed [MlView].
+ml_view_new(m: ZirModule) -> MlView {
+  owner = loop nid {
+    initial .tbl = fill_opt_ints(m.regions.len);
+    while nid < m.nodes.len;
+    nd = m.nodes[nid] else #outOfBounds -> empty_node();
+    kids = child_regions(m, nd.kind);
+    tbl' = loop j {
+      initial .cur = tbl;
+      while j < kids.len;
+      cur' = set_opt_int(cur, get_int(kids, j, -1), #some(nid));
+    }.cur;
+  }.tbl;
+  MlView(m:, owner:)
+}
+
+/// Producer node of [vid] (`#none` for region parameters; `MlView::producer`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [vid]: Target value.
+///
+/// ## Returns
+/// `#some(NodeId)` or `#none`.
+ml_view_producer(v: MlView, vid: ValueId) -> OptInt = if vid < 0 || vid >= v.m.values.len { #none } else {
+  vd = v.m.values[vid] else #outOfBounds -> empty_value();
+  match vd.origin { #nodeOutput(node, _) -> #some(node), #regionParam(_, _) -> #none }
+};
+
+/// `(op, inputs)` when [vid] is produced by a primitive (`MlView::prim`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [vid]: Target value.
+///
+/// ## Returns
+/// `#some((PrimOp, [ValueId]))` or `#none`.
+ml_view_prim(v: MlView, vid: ValueId) -> #none | #some((PrimOp, [ValueId])) = match ml_view_producer(v, vid) {
+  #none -> #none,
+  #some(nid) -> match ml_get_node(v.m, nid) {
+    #none -> #none,
+    #some(nd) -> match nd.kind {
+      #prim(op) -> match zir_node_inputs(v.m, nid) { #none -> #none, #some(ins) -> #some((op, ins)) },
+      _ -> #none,
+    },
+  },
+};
+
+/// Binary primitive operands when `vid = op(a, b)` (`MlView::binary`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [vid]: Target value.
+/// - [op]: Expected `PrimOp`.
+///
+/// ## Returns
+/// `#some((a, b))` or `#none`.
+ml_view_binary(v: MlView, vid: ValueId, op: PrimOp) -> #none | #some((ValueId, ValueId)) = match ml_view_prim(
+  v,
+  vid,
+) {
+  #none -> #none,
+  #some((got, ins)) -> if prim_op_eq(got, op) && ins.len == 2 {
+    #some((get_int(ins, 0, -1), get_int(ins, 1, -1)))
+  } else { #none },
+};
+
+/// Signed 64-bit integer constant value of [vid] (`MlView::const_int`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [vid]: Target value.
+///
+/// ## Returns
+/// `#some(i)` when [vid] is an `i64`-range integer constant, else `#none`.
+ml_view_const_int(v: MlView, vid: ValueId) -> OptInt = match ml_view_producer(v, vid) {
+  #none -> #none,
+  #some(nid) -> match ml_get_node(v.m, nid) {
+    #none -> #none,
+    #some(nd) -> match nd.kind {
+      #constVal(cid) -> match zir_const_val(v.m, cid) {
+        #some(#int(i)) -> if i >= I64_MIN && i <= I64_MAX then #some(i) else #none,
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+  },
+};
+
+/// `true` when [vid] is produced by a `Const` node (`MlView::is_const`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [vid]: Target value.
+///
+/// ## Returns
+/// `true` iff [vid] originates at a `#constVal` node.
+ml_view_is_const(v: MlView, vid: ValueId) -> bool = match ml_view_producer(v, vid) {
+  #none -> false,
+  #some(nid) -> match ml_get_node(v.m, nid) {
+    #none -> false,
+    #some(nd) -> match nd.kind { #constVal(_) -> true, _ -> false },
+  },
+};
+
+/// Region defining [vid] (`MlView::region_of`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [vid]: Target value.
+///
+/// ## Returns
+/// `#some(RegionId)` or `#none`.
+ml_view_region_of(v: MlView, vid: ValueId) -> OptInt = if vid < 0 || vid >= v.m.values.len { #none } else {
+  vd = v.m.values[vid] else #outOfBounds -> empty_value();
+  #some(vd.region)
+};
+
+/// Structural node owning [region] (`MlView::owner`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [region]: Region handle.
+///
+/// ## Returns
+/// `#some(NodeId)` or `#none`.
+ml_view_owner(v: MlView, region: RegionId) -> OptInt = if region < 0 || region >= v.owner.len { #none } else {
+  v.owner[region] else #outOfBounds -> #none
+};
+
+/// `true` iff [region] is [ancestor] or nested transitively inside it (`MlView::inside`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [region]: Candidate inner region.
+/// - [ancestor]: Ancestor region.
+///
+/// ## Returns
+/// `true` when [region] is inside [ancestor].
+ml_view_inside(v: MlView, region: RegionId, ancestor: RegionId) -> bool = loop {
+  initial cur: OptInt = #some(region);
+  initial .hit = false;
+  while !hit && match cur { #none -> false, #some(_) -> true };
+  match cur {
+    #none -> {
+      cur' = #none;
+    },
+    #some(r) -> if r == ancestor {
+      hit' = true;
+      cur' = #none;
+    } else {
+      cur' = match ml_view_owner(v, r) {
+        #none -> #none,
+        #some(n) -> match ml_get_node(v.m, n) { #none -> #none, #some(nd) -> #some(nd.region) },
+      };
+    },
+  };
+}.hit;
+
+/// `true` iff [vid] is defined strictly outside [body] (`MlView::invariant`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [vid]: Target value.
+/// - [body]: Loop body region.
+///
+/// ## Returns
+/// `true` when [vid] is loop-invariant with respect to [body].
+ml_view_invariant(v: MlView, vid: ValueId, body: RegionId) -> bool = match ml_view_region_of(v, vid) {
+  #none -> false,
+  #some(r) -> !ml_view_inside(v, r, body),
+};
+
+/// Number of `Theta` nodes strictly enclosing [node] (`MlView::theta_depth`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [node]: Target node.
+///
+/// ## Returns
+/// Enclosing `Theta` count.
+ml_view_theta_depth(v: MlView, node: NodeId) -> int {
+  start: OptInt = match ml_get_node(v.m, node) { #none -> #none, #some(nd) -> #some(nd.region) };
+  loop {
+    initial cur = start;
+    initial .depth = 0;
+    while match cur { #none -> false, #some(_) -> true };
+    match cur {
+      #none -> {
+        cur' = #none;
+      },
+      #some(r) -> match ml_view_owner(v, r) {
+        #none -> {
+          cur' = #none;
+        },
+        #some(o) -> match ml_get_node(v.m, o) {
+          #none -> {
+            cur' = #none;
+          },
+          #some(ond) -> {
+            is_th = match ond.kind { #theta(_) -> true, _ -> false };
+            if is_th {
+              depth' = depth + 1;
+            };
+            cur' = #some(ond.region);
+          },
+        },
+      },
+    };
+  }.depth
+}
+
+/// Every `(theta, body)` pair in ascending node order (`MlView::thetas`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+///
+/// ## Returns
+/// Ascending list of `(NodeId, RegionId)` pairs.
+ml_view_thetas(v: MlView) -> [(NodeId, RegionId)] = loop nid {
+  initial .out: [(NodeId, RegionId)] = [];
+  while nid < v.m.nodes.len;
+  nd = v.m.nodes[nid] else #outOfBounds -> empty_node();
+  out' = match nd.kind { #theta(body) -> out.push((nid, body)), _ -> out };
+}.out;
+
+/// `(array, index)` when [vid] is `array[index]`, either bare `ArrayGet` or guarded `ElseHandle`
+/// (`MlView::read`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [vid]: Target value.
+///
+/// ## Returns
+/// `#some((array, index))` or `#none`.
+ml_view_read(v: MlView, vid: ValueId) -> #none | #some((ValueId, ValueId)) = match ml_view_binary(
+  v,
+  vid,
+  #arrayGet,
+) {
+  #some(pair) -> #some(pair),
+  #none -> match ml_view_producer(v, vid) {
+    #none -> #none,
+    #some(nid) -> match ml_get_node(v.m, nid) {
+      #none -> #none,
+      #some(nd) -> match nd.kind {
+        #elseHandle(body, _, _) -> match ml_get_region(v.m, body) {
+          #none -> #none,
+          #some(reg) -> if reg.results.len == 0 { #none } else {
+            ml_view_binary(v, get_int(reg.results, 0, -1), #arrayGet)
+          },
+        },
+        _ -> #none,
+      },
+    },
+  },
+};

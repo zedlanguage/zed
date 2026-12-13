@@ -1,0 +1,261 @@
+//! Unit tests for `zir.ml_kernel` and `zir.ml_kernel_fusion` plan types, decoders, digests, and validators.
+//!
+//! Mirrors: crates/zed-zir/src/ml_kernel_tests.rs
+
+import hash.digest.{digest_eq};
+
+import num.float.{f64_scale_pow2};
+
+import zir.ml_kernel.{
+  QUANT_PLAN_TAG,
+  QuantCodec,
+  QuantFormat,
+  QuantKernelPlan,
+  plans_digest,
+  quant_codec_code_bits,
+  quant_codec_extract,
+  quant_codec_mask_i64,
+  quant_format_all,
+  quant_format_canonical_block,
+  quant_format_canonical_codec,
+  quant_format_decode,
+  quant_format_decode_table,
+  quant_format_lut_decoded,
+  quant_format_tag,
+  quant_kernel_plan_digest,
+  quant_kernel_plan_validate,
+};
+
+import zir.ml_kernel_fusion.{
+  BatchLiftPlan,
+  PhysDim,
+  ReduceFusionPlan,
+  ScanCheckpointPlan,
+  batch_lift_plan_digest,
+  phys_dim_eq,
+  phys_dim_expect,
+  phys_dim_meter,
+  phys_dim_one,
+  phys_dim_per,
+  phys_dim_second,
+  phys_dim_times,
+  reduce_fusion_plan_digest,
+  reduce_fusion_plan_validate,
+  scan_checkpoint_plan_digest,
+};
+
+/// Builds a valid [QuantKernelPlan] for [format].
+///
+/// ## Params
+/// - [format]: Quantized format.
+///
+/// ## Returns
+/// Valid [QuantKernelPlan].
+local sample_quant_plan(format: QuantFormat) -> QuantKernelPlan {
+  sb = match format { #q4k -> 256, _ -> 0 };
+  QuantKernelPlan(
+    theta: 1,
+    update: 2,
+    format:,
+    codec: quant_format_canonical_codec(format),
+    shape: #gemv,
+    block: quant_format_canonical_block(format),
+    super_block: sb,
+    lanes: 8,
+    order: #sequentialLeftToRight,
+    row_parallel: true,
+  )
+}
+
+/// Checks exact equality of two `f64` arrays.
+///
+/// ## Params
+/// - [a]: Left array.
+/// - [b]: Right array.
+///
+/// ## Returns
+/// `true` iff lengths and elements match.
+local f64_arr_eq(a: [f64], b: [f64]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    va = a[i] else #outOfBounds -> 0.0;
+    vb = b[i] else #outOfBounds -> 1.0;
+    ok' = va == vb;
+  }.ok
+};
+
+/// Checks exact decoding for every [QuantFormat].
+///
+/// ## Returns
+/// `true` iff all format decoding assertions hold.
+local check_formats_decode() -> bool {
+  i2_ok = f64_arr_eq(quant_format_decode_table(#i2), [-2.0, -1.0, 0.0, 1.0]);
+  i4_ok = quant_format_decode(#i4, 0) == -8.0 && quant_format_decode(#q4k, 15) == 7.0;
+  i8_ok = quant_format_decode(#i8, 255) == -1.0 && quant_format_decode(#q80, 127) == 127.0;
+  fp4 = quant_format_decode_table(#mxFp4);
+  fp4_lo = loop i {
+    initial .out: [f64] = [];
+    while i < 8;
+    out' = out.push(fp4[i] else #outOfBounds -> 0.0);
+  }.out;
+  fp4_ok = f64_arr_eq(fp4_lo, [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    && (fp4[9] else #outOfBounds -> 0.0) == -0.5
+    && quant_format_decode(#nvFp4, 15) == -6.0;
+  fp8 = quant_format_decode_table(#fp8E4m3);
+  nan_a = fp8[127] else #outOfBounds -> 0.0;
+  nan_b = fp8[255] else #outOfBounds -> 0.0;
+  fp8_ok = fp8.len == 256
+    && (fp8[126] else #outOfBounds -> 0.0) == 448.0
+    && (fp8[1] else #outOfBounds -> 0.0) == f64_scale_pow2(1.0, -9)
+    && (fp8[56] else #outOfBounds -> 0.0) == 1.0
+    && (fp8[184] else #outOfBounds -> 0.0) == -1.0
+    && nan_a != nan_a
+    && nan_b != nan_b;
+  all_fmts = quant_format_all();
+  tags_ok = loop i {
+    initial .ok = true;
+    while i < all_fmts.len && ok;
+    f = all_fmts[i] else #outOfBounds -> #i2;
+    ok' = quant_format_tag(f) == i + 1 && quant_format_canonical_codec(f).lut == quant_format_lut_decoded(f);
+  }.ok;
+  i2_ok && i4_ok && i8_ok && fp4_ok && fp8_ok && tags_ok
+}
+
+/// Checks packed-code extraction across bit widths and raw words.
+///
+/// ## Returns
+/// `true` iff all codec assertions hold.
+local check_codec_extract() -> bool {
+  c = quant_format_canonical_codec(#i4);
+  hdr = c.codes_per_word == 2 && c.mask == 15 && c.zero_point == 8 && quant_codec_code_bits(c) == 4;
+  words = [159, 16];
+  ex = quant_codec_extract(c, words, 0) == 7
+    && quant_codec_extract(c, words, 1) == 1
+    && quant_codec_extract(c, words, 2) == -8
+    && quant_codec_extract(c, words, 3) == -7
+    && quant_codec_extract(c, words, 99) == -8;
+  raw = quant_format_canonical_codec(#q80);
+  raw_ok = quant_codec_code_bits(raw) == 64
+    && quant_codec_mask_i64(raw) == -1
+    && quant_codec_extract(raw, [-5, 9], 1) == 9;
+  i2 = quant_format_canonical_codec(#i2);
+  i2_ok = quant_codec_extract(i2, [228], 3) == 1;
+  c2 = QuantCodec(codes_per_word: 4, mask: 3, zero_point: 2, lut: false);
+  hdr && ex && raw_ok && i2_ok && quant_codec_code_bits(c2) == 2
+}
+
+/// Checks [QuantKernelPlan] validation, alpha-renumbering invariance, and [plans_digest].
+///
+/// ## Returns
+/// `true` iff all quantized-plan assertions hold.
+local check_quant_plan() -> bool {
+  all_fmts = quant_format_all();
+  all_ok = loop i {
+    initial .ok = true;
+    while i < all_fmts.len && ok;
+    f = all_fmts[i] else #outOfBounds -> #i2;
+    ok' = match quant_kernel_plan_validate(sample_quant_plan(f)) { #ok -> true, #err(_) -> false };
+  }.ok;
+  base = sample_quant_plan(#i4);
+  bad_lanes0 = match quant_kernel_plan_validate(base with { lanes = 0 }) {
+    #err(#invalidTile(_, _)) -> true,
+    _ -> false,
+  };
+  bad_lanes3 = match quant_kernel_plan_validate(base with { lanes = 3 }) {
+    #err(#invalidTile(32, 3)) -> true,
+    _ -> false,
+  };
+  bad_lut = match quant_kernel_plan_validate(base with { codec = base.codec with { lut = true } }) {
+    #err(#invalidCodec(_)) -> true,
+    _ -> false,
+  };
+  q4k = sample_quant_plan(#q4k);
+  bad_sb = match quant_kernel_plan_validate(q4k with { super_block = 48 }) {
+    #err(#invalidCodec(_)) -> true,
+    _ -> false,
+  };
+  bad_mask = match quant_kernel_plan_validate(base with { codec = base.codec with { mask = 3 } }) {
+    #err(#invalidCodec(_)) -> true,
+    _ -> false,
+  };
+  d0 = quant_kernel_plan_digest(base);
+  d_renum = quant_kernel_plan_digest(base with { theta = 77 });
+  d_dot = quant_kernel_plan_digest(base with { shape = #dot, order = #canonicalBlockTree });
+  d_gemm = quant_kernel_plan_digest(base with { shape = #gemm, order = #canonicalBlockTree });
+  digs_ok = digest_eq(d0, d_renum)
+    && !digest_eq(d0, d_dot)
+    && !digest_eq(d0, d_gemm)
+    && !digest_eq(d_dot, d_gemm)
+    && !digest_eq(plans_digest(QUANT_PLAN_TAG, [d0, d_dot, d_gemm]), plans_digest(QUANT_PLAN_TAG, [d0]));
+  all_ok && bad_lanes0 && bad_lanes3 && bad_lut && bad_sb && bad_mask && digs_ok
+}
+
+/// Checks [ReduceFusionPlan], [BatchLiftPlan], [ScanCheckpointPlan], and [PhysDim].
+///
+/// ## Returns
+/// `true` iff all fusion, batch, scan, and unit assertions hold.
+local check_fusion_batch_scan() -> bool {
+  r0 = ReduceFusionPlan(
+    buffer: 3,
+    producer: #some(4),
+    consumers: [5, 6, 7],
+    levels: [0, 1, 1],
+    kind: #softmaxWeighted,
+    schedule: #leveledRemat,
+    passes_before: 4,
+    passes_after: 2,
+    buffer_eliminated: true,
+    tile: 64,
+    nest_depth: 1,
+  );
+  is_err = (p: ReduceFusionPlan) -> match reduce_fusion_plan_validate(p) {
+    #err(#invalidFusion(_)) -> true,
+    #ok -> false,
+  };
+  r_ok = match reduce_fusion_plan_validate(r0) { #ok -> true, #err(_) -> false }
+    && is_err(r0 with { consumers = [] })
+    && is_err(r0 with { levels = [0] })
+    && is_err(r0 with { passes_after = 9 })
+    && is_err(r0 with { buffer_eliminated = false })
+    && is_err(r0 with { tile = 0 });
+  da = reduce_fusion_plan_digest(r0 with { kind = #softmaxWeighted, schedule = #onlineRescale });
+  db = reduce_fusion_plan_digest(r0 with { kind = #epilogueNorm, schedule = #leveledBuffered });
+  dc = reduce_fusion_plan_digest(r0 with { kind = #independent, schedule = #leveledRemat });
+  b0 = BatchLiftPlan(outer: 1, inner: 2, batch_stride: 1, inner_stride: 0, decision: #liftInward, lanes: 8);
+  b_ok = !digest_eq(
+    batch_lift_plan_digest(b0),
+    batch_lift_plan_digest(b0 with { decision = #keepContiguous }),
+  );
+  v = phys_dim_per(phys_dim_meter(), phys_dim_second());
+  u_ok = phys_dim_eq(phys_dim_times(v, phys_dim_second()), phys_dim_meter())
+    && match phys_dim_expect(phys_dim_meter(), phys_dim_meter()) { #ok(_) -> true, #err(_) -> false }
+    && match phys_dim_expect(v, phys_dim_one()) { #err(#unitMismatch(_, _)) -> true, #ok(_) -> false }
+    && phys_dim_eq(
+      phys_dim_times(
+        PhysDim(exps: [127, 127, 127, 127, 127, 127, 127]),
+        PhysDim(exps: [1, 1, 1, 1, 1, 1, 1]),
+      ),
+      PhysDim(exps: [127, 127, 127, 127, 127, 127, 127]),
+    );
+  s0 = ScanCheckpointPlan(
+    theta: 1,
+    primal: 0,
+    steps: 64,
+    slots: 6,
+    forward_steps: 200,
+    state_dim: phys_dim_meter(),
+    grad_dim: v,
+  );
+  s_ok = !digest_eq(scan_checkpoint_plan_digest(s0), scan_checkpoint_plan_digest(s0 with { slots = 5 }));
+  r_ok && !digest_eq(da, db) && !digest_eq(da, dc) && !digest_eq(db, dc) && b_ok && u_ok && s_ok
+}
+
+/// Runs every assertion from `ml_kernel_tests.rs`, returning `true` iff all pass.
+///
+/// ## Returns
+/// `true` when all `ml_kernel` and `ml_kernel_fusion` self-tests pass.
+run_ml_kernel_self_tests() -> bool = check_formats_decode()
+  && check_codec_extract()
+  && check_quant_plan()
+  && check_fusion_batch_scan();

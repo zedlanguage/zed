@@ -126,8 +126,8 @@ fn every_zir_module_passes_strict_zeddoc_verification() -> TestRes {
     let ws = extract_doc_workspace(&zir_dir(), cfg)?;
     assert_eq!(
         ws.modules.len(),
-        551,
-        "expected all 551 zed/selfhost/zir modules"
+        554,
+        "expected all 554 zed/selfhost/zir modules"
     );
     let report = verify_doc_workspace(&ws, SyntaxMode::DotAssign)?;
     assert!(

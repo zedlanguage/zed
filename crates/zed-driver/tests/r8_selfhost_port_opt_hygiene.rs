@@ -23,7 +23,7 @@ use zed_syntax::{
 
 /// Cohesive top-level subsystem prefixes partition all `zed/selfhost/opt/**/*.zed` files so every
 /// group typechecks a tight transitive closure well under 30 s even in debug builds.
-const SUBSYSTEM_GROUPS: [&[&str]; 14] = [
+const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
     &["ad_opt"],
     &[
         "bilinear_lower",
@@ -37,6 +37,12 @@ const SUBSYSTEM_GROUPS: [&[&str]; 14] = [
     &["fold_plan", "intrinsic_vec"],
     &["fuse"],
     &["laws"],
+    &[
+        "ml_view",
+        "online_reduce_fuse",
+        "quant_gemm_fuse",
+        "vmap_batch_lift",
+    ],
     &["newton_fix", "strategy"],
     &["par_fork_plan", "placement"],
     &["proof_catalog", "rpc_cut"],
@@ -47,7 +53,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 14] = [
 ];
 
 /// Non-hygiene runtime differential test suites whose embedded Zed glues root reachability.
-const RUNTIME_TEST_SUITES: [&str; 16] = [
+const RUNTIME_TEST_SUITES: [&str; 20] = [
     "r8_selfhost_port_opt_core.rs",
     "r8_selfhost_port_opt_symbolic.rs",
     "r8_selfhost_port_opt_egraph.rs",
@@ -64,6 +70,10 @@ const RUNTIME_TEST_SUITES: [&str; 16] = [
     "r10_wave_o8_refine_licm.rs",
     "r10_wave_o12_scalar_returns.rs",
     "r10_wave_o4b_inline_fastpaths.rs",
+    "r10_compiler_pushdown_ml_selfhost_zir.rs",
+    "r10_compiler_pushdown_ml_selfhost_quant.rs",
+    "r10_compiler_pushdown_ml_selfhost_reduce.rs",
+    "r10_compiler_pushdown_ml_selfhost_vmap.rs",
 ];
 
 fn opt_src_dir() -> PathBuf {
@@ -295,11 +305,12 @@ typecheck_tests! {
     typecheck_opt_group_04_fold_plan_intrinsic => 4;
     typecheck_opt_group_05_fuse => 5;
     typecheck_opt_group_06_laws => 6;
-    typecheck_opt_group_07_newton_strategy => 7;
-    typecheck_opt_group_08_par_fork_placement => 8;
-    typecheck_opt_group_09_proof_catalog_rpc => 9;
-    typecheck_opt_group_10_r3_cov => 10;
-    typecheck_opt_group_11_rec_fuse_reuse => 11;
-    typecheck_opt_group_12_stream_vectorize => 12;
-    typecheck_opt_group_13_symbolic => 13;
+    typecheck_opt_group_07_ml_pushdown => 7;
+    typecheck_opt_group_08_newton_strategy => 8;
+    typecheck_opt_group_09_par_fork_placement => 9;
+    typecheck_opt_group_10_proof_catalog_rpc => 10;
+    typecheck_opt_group_11_r3_cov => 11;
+    typecheck_opt_group_12_rec_fuse_reuse => 12;
+    typecheck_opt_group_13_stream_vectorize => 13;
+    typecheck_opt_group_14_symbolic => 14;
 }
