@@ -482,10 +482,7 @@ impl RtHeap {
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by
     /// `self` with one owned reference count transferred to this call.
-    #[expect(
-        unsafe_code,
-        reason = "public unsafe-contract shared raw-Word atomic drop entrypoint returning DropTelemetry"
-    )]
+    #[expect(unsafe_code, reason = "public raw-Word atomic drop entrypoint")]
     pub unsafe fn dec_rc_atomic_with_telemetry(
         &self,
         word: Word,

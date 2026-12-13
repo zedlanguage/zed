@@ -466,10 +466,7 @@ impl RtHeap {
                 let mut hdr = new_hdr;
                 hdr.flags = old_flags;
                 hdr.refcount.store(1, Ordering::Relaxed);
-                #[expect(
-                    unsafe_code,
-                    reason = "re-initializing uniquely owned RcHeader in place during Perceus reuse"
-                )]
+                #[expect(unsafe_code, reason = "Perceus reuse header write")]
                 // SAFETY: `old_ptr` has refcount 1 and identical Layout to `hdr`.
                 unsafe {
                     old_ptr.as_ptr().write(hdr);
