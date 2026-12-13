@@ -365,10 +365,45 @@ fn ssa_prim_const_and_unary_fast_paths_cov() -> TestRes {
     let (_, i_abs) = b.emit_prim(rid, PrimOp::Abs, &[i_neg], bounded_i.clone(), sp)?;
     let (_, i_mod) = b.emit_prim(rid, PrimOp::Mod, &[i_abs, yi], bounded_i, sp)?;
     let (_, f32_abs) = b.emit_prim(rid, PrimOp::Abs, &[xf32], EdgeFact::typed(ZirType::F32), sp)?;
+    let (_, f32_neg) = b.emit_prim(
+        rid,
+        PrimOp::Neg,
+        &[f32_abs],
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
+    let (_, f32_add) = b.emit_prim(
+        rid,
+        PrimOp::Add,
+        &[f32_neg, xf32],
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
+    let (_, f32_sub) = b.emit_prim(
+        rid,
+        PrimOp::Sub,
+        &[f32_add, xf32],
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
+    let (_, f32_mul) = b.emit_prim(
+        rid,
+        PrimOp::Mul,
+        &[f32_sub, xf32],
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
+    let (_, f32_div) = b.emit_prim(
+        rid,
+        PrimOp::Div,
+        &[f32_mul, xf32],
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
     let (_, f32_box_add) = b.emit_prim(
         rid,
         PrimOp::Add,
-        &[xf32, xunk],
+        &[f32_div, xunk],
         EdgeFact::typed(ZirType::F32),
         sp,
     )?;
