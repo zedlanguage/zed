@@ -1054,7 +1054,8 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
     let (gb1, _) = b_nest.create_region(zed_zir::RegionKind::GammaBranch, &[])?;
     let (_, c1n) = b_nest.emit_const(gb1, ConstVal::Int(Int::from(1i64)), fi.clone(), sp)?;
     b_nest.set_region_results(gb1, &[c1n])?;
-    let (_, gout) = b_nest.emit_gamma(rn, pn[0], &[], &[gb0, gb1], &[fi.clone()], sp)?;
+    let (_, gout) =
+        b_nest.emit_gamma(rn, pn[0], &[], &[gb0, gb1], std::slice::from_ref(&fi), sp)?;
     let (tb, tps) = b_nest.create_region(
         zed_zir::RegionKind::ThetaBody,
         &[ParamSpec::new(fi.clone())],
@@ -1087,5 +1088,49 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
         span: sp,
     };
     let _ = splice_extracted_subdags_into_module(&m, &[bad_rep], &it);
+    assert!(splice_extracted_subdags_into_module(&m, &[], &it).is_ok());
+
+    // Cover right-nested AC tree (`a + (b + c)`), missing node, non-pure node, and missing root in subdag_lower
+    let mut br = ModuleBuilder::new();
+    let (_, rr, pr) = br.begin_function(
+        it.intern("r_ac"),
+        &[
+            ParamSpec::new(EdgeFact::typed(ZirType::Int)),
+            ParamSpec::new(EdgeFact::typed(ZirType::Int)),
+            ParamSpec::new(EdgeFact::typed(ZirType::Int)),
+        ],
+        true,
+        sp,
+    )?;
+    let (lp_n, lp_v) = br.emit_load_param(rr, 0, EdgeFact::typed(ZirType::Int), sp)?;
+    let (_, bc) = br.emit_prim(
+        rr,
+        PrimOp::Add,
+        &[pr[1], pr[2]],
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    let (_, abc) = br.emit_prim(
+        rr,
+        PrimOp::Add,
+        &[lp_v, bc],
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    br.set_region_results(rr, &[abc])?;
+    let mr = br.finish();
+    let rsds = extract_pure_subdags_in_region(&mr, rr, SubdagConfig::default());
+    let mut eg_r = EGraph::new(EGraphLimits::default());
+    let _ = lower_pure_subdag_to_egraph(&mr, &rsds[0], &mut eg_r, false)?;
+    let mut bad_miss = rsds[0].clone();
+    bad_miss.node_ids = vec![NodeId(99_999)];
+    assert!(lower_pure_subdag_to_egraph(&mr, &bad_miss, &mut eg_r, false).is_err());
+    let mut bad_kind = rsds[0].clone();
+    bad_kind.node_ids = vec![lp_n];
+    assert!(lower_pure_subdag_to_egraph(&mr, &bad_kind, &mut eg_r, false).is_err());
+    let mut bad_root = rsds[0].clone();
+    bad_root.node_ids.clear();
+    bad_root.root_value = ValueId(99_999);
+    assert!(lower_pure_subdag_to_egraph(&mr, &bad_root, &mut eg_r, false).is_err());
     Ok(())
 }
