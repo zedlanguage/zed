@@ -390,7 +390,7 @@ fn wave_o13_benchkit_1x_to_8x_scaling_and_negative_controls() -> TestRes {
             let mut acc = 0u64;
             for i in 0..n as u64 {
                 for j in 0..n as u64 {
-                    acc = acc.wrapping_add(i.wrapping_mul(j));
+                    acc = acc.wrapping_add(black_box(i).wrapping_mul(j));
                 }
             }
             black_box(acc);
