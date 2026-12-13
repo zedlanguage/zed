@@ -637,7 +637,7 @@ fn flat_vec_edge_branches_oom_and_all_cabi_seq_tags() {
     reason = "verifies bit-identical SerialBackend vs PooledBackend parity on FlatI64/FlatF64"
 )]
 fn flat_vec_fold_serial_and_pooled_parity_and_overflow() {
-    use zed_rt::zed_rt_fold_seq_serial;
+    use zed_rt::abi::zed_rt_fold_seq_serial;
     // SAFETY: All Words belong to `ctx.heap` and are released before exit.
     unsafe {
         let mut ctx = RtContext::default();
