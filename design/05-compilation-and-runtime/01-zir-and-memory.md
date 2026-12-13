@@ -286,6 +286,7 @@ For allocator-heavy inner phases and runtime object storage, `zed-rt` uses two s
 
 1. **Zero user `unsafe` involvement:** Niche availability is proved exclusively by `zed-domains` and `zed-types` (never trusted from user-written bit-pattern traits).
 2. **ABI boundary preservation:** Niche unboxing is strictly an internal SSA / calling-convention optimization; external `@export("c")` / `@foreign` FFI boundaries and generic 16-byte `Word` runtime ABI entrypoints continue to materialize standard 16-byte `(tag, payload)` `Word` or C11 union layouts deterministically.
+3. **Inline `SmallString` / `SmallBytes` (`0..=20` bytes) and flat unboxed collections (`FlatI64`, `FlatF64`, `FlatMap`):** Short UTF-8 strings and byte slices of length `0..=20` bytes store inline without heap allocation or Perceus RC traffic, while homogeneous numeric arrays and maps lower to contiguous unboxed `FlatI64`, `FlatF64`, and `FlatMap` carriers with inline element fast paths and identical value semantics.
 
 ### 3.2 Summary of Memory Guarantees
 

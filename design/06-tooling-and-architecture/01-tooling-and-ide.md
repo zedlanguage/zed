@@ -249,7 +249,7 @@ To support automated refactoring tools, proof assistants, and code-generation ag
 | `check(proof)` | Candidate proof term / law witness + target obligation ID | Structured verdict from the sealed proof kernel (`Accepted(cert)` or `Rejected(mismatch_span, expected, actual)`). |
 | `verify(equivalence, witness)` | Original unit, transformed unit, and optional rewrite witness | Formal equivalence verdict certified by the compiler's equality/certificate checker, backing both LSP refactorings and `zedc rewrite --verify-equiv`. |
 
-Every CLI diagnostic and JSON schema is tested under two dedicated conformance classes — **`command-contracts`** (exact exit codes, plain-text-first output stability, `--expect-hash` atomicity, `--replay-only` isolation, `TargetBlocker` stages) and **`agent-surface`** (schema stability of `zedc dev --json`, `active_constraints`, `RepairSafety`, `zedc explain`, `zedc skills`, and `zed-evals` zero-shot learnability).
+Every CLI diagnostic and JSON schema is tested under two dedicated conformance classes — **`command-contracts`** (exact exit codes, plain-text-first output stability, `--expect-hash` atomicity, `--replay-only` isolation, `TargetBlocker` stages) and **`agent-surface`** (schema stability of `zedc dev --json`, `active_constraints`, `RepairSafety`, `zedc explain`, `zedc skills`, and `zed-evals` zero-shot learnability). Together with Gardel Tier-A semantic compatibility diffing (`compat-diff`), deterministic execution trace replay, black-box mutation-site sensitivity testing, and the `doc-trust-box` executable ZedDoc verification contract, these interfaces keep both human and agent workflows deterministic and machine-verifiable.
 
 ---
 
