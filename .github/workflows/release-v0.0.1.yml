@@ -249,37 +249,22 @@ jobs:
           cargo build --release --locked -p zedc
           HOST_ZEDC="build/cargo/release/zedc"
           mkdir -p dist
-          WASI_SRC="dist/wasi_kernel_self_test.zed"
-          cat > "$WASI_SRC" <<'EOF'
-          scan_tokens(src: Utf8String) -> int {
-            n = src.byte_len;
-            st = loop i {
-              initial .toks = 0;
-              initial .in_word = 0;
-              while i < n;
-              b = src.byte_at(i) else #outOfBounds -> 0;
-              is_ws = if b == 32 || b == 10 || b == 13 || b == 9 then 1 else 0;
-              toks' = if is_ws == 0 && in_word == 0 then toks + 1 else toks;
-              in_word' = if is_ws == 0 then 1 else 0;
-            };
-            st.toks
-          } test {
-            "" -> 0,
-            "main() -> int = 42;" -> 5,
-            "type Nibble = int[0..=15]; main() -> int = 42;" -> 9,
-          }
-
-          main() -> int = scan_tokens("type Nibble = int[0..=15]; main() -> int = 42;");
-          EOF
-          "$HOST_ZEDC" check --deny-warnings --dot-assign "$WASI_SRC"
-          "$HOST_ZEDC" test --no-cache --dot-assign "$WASI_SRC"
-          "$HOST_ZEDC" build --target wasm32-wasip1 --wasi --dot-assign "$WASI_SRC" -o "dist/${{ matrix.artifact_name }}"
+          WASI_WS="dist/wasi_stage1_ws"
+          rm -rf "$WASI_WS" && mkdir -p "$WASI_WS"
+          cp zed/selfhost/stage1_driver/zed.manifest "$WASI_WS/zed.manifest"
+          for pkg in span intern hash ds syntax stage1_driver; do
+            cp -R "zed/selfhost/$pkg" "$WASI_WS/$pkg"
+          done
+          rm -f "$WASI_WS/stage1_driver/zed.manifest"
+          cp zed/backend/x64_full/*.zed "$WASI_WS/"
+          "$HOST_ZEDC" check --deny-warnings --dot-assign "$WASI_WS/stage1_driver/wasi_main.zed"
+          "$HOST_ZEDC" build --target wasm32-wasip1 --wasi --dot-assign "$WASI_WS/stage1_driver/wasi_main.zed" -o "dist/${{ matrix.artifact_name }}"
           wasm-validate "dist/${{ matrix.artifact_name }}"
-          WASI_OUT="$(wasmtime run "dist/${{ matrix.artifact_name }}" | tr -d '\r\n')"
-          NATIVE_OUT="$("$HOST_ZEDC" run --dot-assign "$WASI_SRC" | tr -d '\r\n')"
-          echo "wasi_out=$WASI_OUT native_out=$NATIVE_OUT"
-          test "$WASI_OUT" = "$NATIVE_OUT"
-          rm -f "$WASI_SRC"
+          WASI_VER="$(wasmtime run "dist/${{ matrix.artifact_name }}" version | tr -d '\r\n')"
+          echo "wasi_ver=$WASI_VER"
+          echo "$WASI_VER" | grep -q "zed-wasi 0.1.0"
+          wasmtime run --dir=. "dist/${{ matrix.artifact_name }}" fmt zed/selfhost/stage1_driver/fmt.zed > /dev/null
+          rm -rf "$WASI_WS"
           wasi_suites=0
           for selfhost_dir in \
             zed/tests/selfhost_suite \
@@ -318,6 +303,8 @@ jobs:
             --test r10_wasi_compiler_parity -- --test-threads=1 --nocapture
           cargo test --profile bench-test --all-features -p zed-driver \
             --test r10_wasi_vs_native_compile_bench -- --test-threads=1 --nocapture
+          cargo test --profile bench-test --all-features -p zed-driver \
+            --test r10_wasi_full_compiler_e2e -- --test-threads=1 --nocapture
 
       - name: Upload verified release artifact
         uses: actions/upload-artifact@v4

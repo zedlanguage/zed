@@ -1,0 +1,107 @@
+//! Standalone WASI Preview 1 (`wasm32-wasip1`) CLI entrypoint for the real Pure-Zed compiler
+//! (`zed/selfhost/stage1_driver/wasi_main.zed`).
+//!
+//! Uses only WASI Preview 1 `args_get`, `path_open`/`fd_read` (`readFile`), `fd_write` (`stdout`/`stderr`),
+//! and `proc_exit` with zero `@foreign("c")` or Rust dependencies.
+//!
+//! Subcommands:
+//! - `zedc-wasi version`
+//! - `zedc-wasi check <in.zed>` (lex + parse + check + lower via pure-Zed `stage1_driver`)
+//! - `zedc-wasi fmt <in.zed>` (canonical `DotAssign` formatting via `syntax.format`)
+//! - `zedc-wasi emit-summary <in.zed>` (full pure-Zed compile + `x64_full` verify -> ELF64 byte count)
+
+import span.types.{span_int_to_dec};
+
+import stage1_driver.compiler.{check_source, compile_source_to_elf64_obj};
+
+import stage1_driver.fmt.{format_source_canon};
+
+import stage1_driver.types.{CheckSummary, compile_err_message};
+
+/// Outcome returned by WASI CLI subcommand dispatch before `main` writes `stdout`/`stderr`.
+local type WasiCliOutcome = #ok(Utf8String) | #fail(int, Utf8String);
+
+/// Formats a [CheckSummary] into a deterministic single-line `stdout` status report.
+local render_wasi_check_summary(s: CheckSummary) -> Utf8String = "ok: functions="
+  ++ span_int_to_dec(s.fn_count)
+  ++ " structs="
+  ++ span_int_to_dec(s.struct_count)
+  ++ " consts="
+  ++ span_int_to_dec(s.const_count)
+  ++ " blocks="
+  ++ span_int_to_dec(s.total_blocks)
+  ++ " insts="
+  ++ span_int_to_dec(s.total_insts)
+  ++ " cryptosafe="
+  ++ span_int_to_dec(s.cryptosafe_count)
+  ++ " main="
+  ++ (if s.has_main then "true" else "false")
+  ++ "\n";
+
+/// Reads a UTF-8 `.zed` source file at [path] via WASI Preview 1 `readFile`.
+local read_wasi_source(path: Utf8String) -> Utf8String | #ioErr(Utf8String) = match readFile(path) {
+  #notFound -> #ioErr("file not found: " ++ path),
+  #permissionDenied -> #ioErr("permission denied reading: " ++ path),
+  #invalidUtf8 -> #ioErr("invalid UTF-8 in source file: " ++ path),
+  #ioError -> #ioErr("I/O error reading: " ++ path),
+  #timeout -> #ioErr("timed out reading: " ++ path),
+  text -> text,
+};
+
+/// Runs `check` against a WASI-readable `.zed` file at [in_path].
+local run_wasi_check(in_path: Utf8String) -> WasiCliOutcome = match read_wasi_source(in_path) {
+  #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+  src -> match check_source(src) {
+    #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
+    summary -> #ok(render_wasi_check_summary(summary)),
+  },
+};
+
+/// Runs `fmt` against a WASI-readable `.zed` file at [in_path].
+local run_wasi_fmt(in_path: Utf8String) -> WasiCliOutcome = match read_wasi_source(in_path) {
+  #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+  src -> match format_source_canon(src) {
+    #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
+    formatted -> #ok(formatted),
+  },
+};
+
+/// Runs full pure-Zed compilation (`x64_full` verify + ELF64 `.o` emission) on [in_path].
+local run_wasi_emit_summary(in_path: Utf8String) -> WasiCliOutcome = match read_wasi_source(in_path) {
+  #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+  src -> match compile_source_to_elf64_obj(src) {
+    #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
+    elf_bytes -> #ok(
+      "ok: compiled " ++ span_int_to_dec(elf_bytes.len) ++ " ELF64 bytes from " ++ in_path ++ "\n",
+    ),
+  },
+};
+
+/// Dispatches WASI CLI arguments [args] to `version`, `check`, `fmt`, or `emit-summary`.
+local dispatch_wasi(args: [Utf8String]) -> WasiCliOutcome {
+  cmd = args[1] else #outOfBounds -> "";
+  if cmd == "version" { #ok("zed-wasi 0.1.0 (pure-zed wasm32-wasip1)\n") } else if cmd == "check" {
+    in_path = args[2] else #outOfBounds -> "";
+    if in_path == "" then #fail(2, "usage: zedc-wasi check <in.zed>\n") else run_wasi_check(in_path)
+  } else if cmd == "fmt" {
+    in_path = args[2] else #outOfBounds -> "";
+    if in_path == "" then #fail(2, "usage: zedc-wasi fmt <in.zed>\n") else run_wasi_fmt(in_path)
+  } else if cmd == "emit-summary" {
+    in_path = args[2] else #outOfBounds -> "";
+    if in_path == "" then #fail(2, "usage: zedc-wasi emit-summary <in.zed>\n") else run_wasi_emit_summary(
+      in_path,
+    )
+  } else { #fail(2, "usage: zedc-wasi <version|check|fmt|emit-summary> [args...]\n") }
+}
+
+/// WASI Preview 1 CLI entrypoint (`wasmtime --dir=. zedc-wasm32-wasi.wasm <cmd> [file]`).
+main(m: MainArgs) -> int = match dispatch_wasi(m.args) {
+  #ok(out) -> {
+    m.stdout <- out;
+    0
+  },
+  #fail(code, msg) -> {
+    m.stderr <- msg;
+    code
+  },
+};

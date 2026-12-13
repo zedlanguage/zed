@@ -1,10 +1,16 @@
 //! Minimal standalone static runtime archive (`libzed_aot_rt.a`) cache-key and path planner.
 //!
+//! Primary mode (`#pureZed`) plans and hashes archives strictly from `zed/selfhost/rt/` and
+//! `zed/backend/link/` with zero `crates/` or Cargo dependency.
+//!
 //! Mirrors: crates/zed-codegen/src/rt_archive.rs
 
-import codegen.rt_archive_src.{render_archive_cargo_toml, render_archive_lib_rs};
+import codegen.rt_archive_src.{render_archive_cargo_toml, render_archive_lib_rs, render_pure_zed_rt_manifest};
 
 import hash.hasher.{hasher_new};
+
+/// Runtime archive backend mode (`#pureZed` primary; `#legacyRustBootstrap` opt-in for stage0).
+type RuntimeArchiveMode = #pureZed | #legacyRustBootstrap;
 
 /// Configuration for locating or building the standalone static runtime archive.
 struct RuntimeArchiveConfig {
@@ -36,19 +42,71 @@ runtime_archive_cache_new() -> RuntimeArchiveCache {
   RuntimeArchiveCache(rustc_version: #none, last_ws: "", last_cache: "", last_arch: #none)
 }
 
-/// Clears the memoized archive entry while keeping the cached `rustc` version.
+/// Clears the memoized archive entry while keeping the cached compiler version.
 runtime_archive_cache_invalidate(cache: RuntimeArchiveCache) -> RuntimeArchiveCache {
   cache with { last_arch = #none }
 }
 
-/// Resolves `(ws_root, cache_root)` from [cfg] with fallback [default_ws].
-resolve_archive_dirs(cfg: RuntimeArchiveConfig, default_ws: Utf8String) -> (Utf8String, Utf8String) {
+/// Resolves `(ws_root, cache_root)` for [mode] (`#pureZed` defaults to `<ws>/build/zed-aot-rt`).
+resolve_archive_dirs_for_mode(
+  cfg: RuntimeArchiveConfig,
+  default_ws: Utf8String,
+  mode: RuntimeArchiveMode,
+) -> (Utf8String, Utf8String) {
   ws = match cfg.workspace_root { #some(p) -> p, #none -> default_ws };
-  cr = match cfg.cache_dir { #some(p) -> p, #none -> ws ++ "/build/cargo/zed-aot-rt" };
+  default_cache = match mode {
+    #pureZed -> ws ++ "/build/zed-aot-rt",
+    #legacyRustBootstrap -> ws ++ "/build/cargo/zed-aot-rt",
+  };
+  cr = match cfg.cache_dir { #some(p) -> p, #none -> default_cache };
   (ws, cr)
 }
 
-/// Computes the deterministic `Domain::Module` BLAKE3 hex cache key matching `compute_archive_key`.
+/// Resolves `(ws_root, cache_root)` using the primary pure-Zed mode (`<ws>/build/zed-aot-rt`).
+resolve_archive_dirs(cfg: RuntimeArchiveConfig, default_ws: Utf8String) -> (Utf8String, Utf8String) {
+  resolve_archive_dirs_for_mode(cfg, default_ws, #pureZed)
+}
+
+/// Computes the deterministic `Domain::Module` BLAKE3 hex cache key for pure-Zed AOT archives
+/// (`zed/selfhost/rt/` + `zed/backend/link/`, zero `crates/` paths).
+compute_pure_zed_archive_key(
+  ws_root: Utf8String,
+  compiler_ver: [int],
+  rt_files: [ArchiveSourceFile],
+  link_files: [ArchiveSourceFile],
+) -> Utf8String {
+  manifest = render_pure_zed_rt_manifest(ws_root);
+  h0 = hasher_new(#module).write_str("zed-aot-rt-pure-v1").write_bytes(compiler_ver).write_str(manifest);
+  def_f = ArchiveSourceFile(rel_path: "", bytes: []);
+  h1 = loop i {
+    initial .h = h0.write_str("zed-selfhost-rt");
+    while i < rt_files.len;
+    f = rt_files[i] else #outOfBounds -> def_f;
+    h' = h.write_str(f.rel_path).write_bytes(f.bytes);
+  }.h;
+  h2 = loop i {
+    initial .h = h1.write_str("zed-backend-link");
+    while i < link_files.len;
+    f = link_files[i] else #outOfBounds -> def_f;
+    h' = h.write_str(f.rel_path).write_bytes(f.bytes);
+  }.h;
+  h2.finish.to_hex
+}
+
+/// Plans a standalone pure-Zed [RuntimeArchive] without requiring any `crates/` directory.
+plan_pure_zed_runtime_archive(
+  cfg: RuntimeArchiveConfig,
+  default_ws: Utf8String,
+  compiler_ver: [int],
+  rt_files: [ArchiveSourceFile],
+  link_files: [ArchiveSourceFile],
+) -> RuntimeArchive {
+  (ws, cr) = resolve_archive_dirs_for_mode(cfg, default_ws, #pureZed);
+  key = compute_pure_zed_archive_key(ws, compiler_ver, rt_files, link_files);
+  RuntimeArchive(archive_path: archive_output_path(cr, key), cache_key: key, cached_hit: false)
+}
+
+/// Legacy opt-in: computes the stage0 Rust-bootstrap `Domain::Module` BLAKE3 hex cache key.
 compute_archive_key_from_inputs(
   ws_root: Utf8String,
   rustc_ver: [int],

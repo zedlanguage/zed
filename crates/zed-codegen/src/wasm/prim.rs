@@ -153,6 +153,114 @@ impl Function<'_> {
                 });
                 self.ins("call $bool");
             }
+            _ => return self.str_ops(id, p, a, out),
+        }
+        Ok(())
+    }
+    fn str_ops(&mut self, id: NodeId, p: P, a: &[ValueId], out: ValueId) -> Result {
+        match p {
+            P::StrFromCodepoint => {
+                self.get(a[0]);
+                self.ins("call $integer call $str_from_cp");
+            }
+            P::StrLen => {
+                self.get(a[0]);
+                self.ins("call $str_len");
+            }
+            P::StrSlice => {
+                self.get(a[0]);
+                self.get(a[1]);
+                self.ins("call $integer");
+                self.get(a[2]);
+                self.ins("call $integer call $str_slice");
+            }
+            P::StrCharAt => {
+                self.get(a[0]);
+                self.get(a[1]);
+                self.ins("call $integer call $str_char_at");
+            }
+            P::StrBytes => {
+                self.get(a[0]);
+                self.ins("i64.const 6 call $str_retag");
+            }
+            P::StrFromBytes => {
+                self.get(a[0]);
+                self.ins("i64.const 5 call $str_retag");
+            }
+            P::StrTrim => {
+                self.get(a[0]);
+                self.ins("call $str_trim");
+            }
+            P::StrSplit => {
+                self.gets(a);
+                self.ins("call $str_split");
+            }
+            P::CastToStr => {
+                self.get(a[0]);
+                self.ins("call $cast_to_str");
+            }
+            _ => return self.coll_ops(id, p, a, out),
+        }
+        Ok(())
+    }
+    fn coll_ops(&mut self, id: NodeId, p: P, a: &[ValueId], out: ValueId) -> Result {
+        match p {
+            P::MapMake => self.sequence(P::MapMake, a, out),
+            P::MapGet => {
+                self.gets(a);
+                self.ins("call $map_get");
+            }
+            P::MapSet => {
+                self.gets(a);
+                self.ins("call $map_set");
+            }
+            P::MapRemove => {
+                self.gets(a);
+                self.ins("call $map_remove");
+            }
+            P::MapLen => {
+                self.get(a[0]);
+                self.ins("call $len i32.const 1 i32.shr_u i64.extend_i32_u call $int");
+            }
+            P::MapContains => {
+                self.gets(a);
+                self.ins("call $map_find i32.const -1 i32.ne call $bool");
+            }
+            P::MapKeys => {
+                self.get(a[0]);
+                self.ins("i32.const 0 call $map_proj");
+            }
+            P::MapValues => {
+                self.get(a[0]);
+                self.ins("i32.const 1 call $map_proj");
+            }
+            P::SetMake => {
+                self.ins("i32.const 0 i32.const 8 i64.const 14 call $seq");
+                for &v in a {
+                    self.get(v);
+                    self.ins("call $set_insert");
+                }
+            }
+            P::SetInsert => {
+                self.gets(a);
+                self.ins("call $set_insert");
+            }
+            P::SetRemove => {
+                self.gets(a);
+                self.ins("call $set_remove");
+            }
+            P::SetContains => {
+                self.gets(a);
+                self.ins("call $set_find i32.const -1 i32.ne call $bool");
+            }
+            P::SetLen => {
+                self.get(a[0]);
+                self.ins("call $len i64.extend_i32_u call $int");
+            }
+            P::ArrayPop => {
+                self.get(a[0]);
+                self.ins("call $array_pop");
+            }
             _ => return self.numeric(id, p, a, out),
         }
         Ok(())
@@ -188,6 +296,7 @@ impl Function<'_> {
             P::BytesMake => (1, 6),
             P::ArrayMake => (8, 7),
             P::RecordMake => (8, 9),
+            P::MapMake => (8, 13),
             _ => (8, 8),
         };
         let _ = writeln!(

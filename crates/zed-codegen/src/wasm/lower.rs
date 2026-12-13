@@ -260,18 +260,27 @@ impl<'a> Function<'a> {
                 let out0 = *out.first().ok_or(Error::Invalid("prim missing output"))?;
                 self.prim(id, p, a, out0)?;
             }
-            NodeKind::PortCall { port, .. } => {
-                let fd = if port.0 == self.atoms.stderr_port {
-                    2
+            NodeKind::PortCall { port, op } => {
+                if op == zed_zir::PortOp::Sync {
+                    let path = *a.get(2).ok_or(Error::Invalid("fs.read missing path"))?;
+                    self.ins("i64.const 4");
+                    if out.len() > 1 {
+                        self.get(path);
+                        self.ins("call $wasi_read_file");
+                    }
                 } else {
-                    1
-                };
-                let payload = *a
-                    .get(1)
-                    .ok_or(Error::Invalid("port call missing payload"))?;
-                let _ = writeln!(self.code, "i32.const {fd}");
-                self.get(payload);
-                self.ins("call $write_str i64.const 4");
+                    let fd = if port.0 == self.atoms.stderr_port {
+                        2
+                    } else {
+                        1
+                    };
+                    let payload = *a
+                        .get(1)
+                        .ok_or(Error::Invalid("port call missing payload"))?;
+                    let _ = writeln!(self.code, "i32.const {fd}");
+                    self.get(payload);
+                    self.ins("call $write_str i64.const 4");
+                }
             }
             kind => return self.control(id, kind, a, out),
         }

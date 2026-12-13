@@ -13,7 +13,8 @@ use std::process::{Command, Output, Stdio};
 
 use thiserror::Error;
 use zed_intern::Interner;
-use zed_zir::{NodeId, NodeKind, PortOp, ZirModule};
+use zed_zir::port_ops::OP_FS_READ;
+use zed_zir::{ConstVal, NodeId, NodeKind, PortOp, ValueOrigin, ZirModule};
 
 use crate::AtomTable;
 
@@ -95,15 +96,17 @@ pub fn lower_wat(
         .entry
         .ok_or(WasmLowerError::Invalid("missing entry function"))?;
     for (id, node) in zir.nodes.iter_enumerated() {
-        if let NodeKind::PortCall { port, op } = node.kind
-            && (op != PortOp::Push
-                || ![atoms.stdout_port, atoms.stderr_port, atoms.stdio_port].contains(&port.0))
-        {
-            return Err(WasmLowerError::Port {
-                node: id,
-                port: port.0,
-                op,
-            });
+        if let NodeKind::PortCall { port, op } = node.kind {
+            let is_stdio = op == PortOp::Push
+                && [atoms.stdout_port, atoms.stderr_port, atoms.stdio_port].contains(&port.0);
+            let is_wasi_read = is_wasi_fs_read(zir, names, host, id, port, op);
+            if !is_stdio && !is_wasi_read {
+                return Err(WasmLowerError::Port {
+                    node: id,
+                    port: port.0,
+                    op,
+                });
+            }
         }
         if matches!(
             node.kind,
@@ -121,6 +124,37 @@ pub fn lower_wat(
     }
     let plan = zed_zir::plan_module_rc(zir).map_err(|e| WasmLowerError::Graph(e.to_string()))?;
     module::emit(zir, &plan, names, atoms, host, entry)
+}
+
+fn is_wasi_fs_read(
+    zir: &ZirModule,
+    names: &Interner,
+    host: WasmHost,
+    id: NodeId,
+    port: zed_intern::SymId,
+    op: PortOp,
+) -> bool {
+    if host != WasmHost::Wasi || op != PortOp::Sync || names.resolve(port) != Some("fs") {
+        return false;
+    }
+    let Some(inputs) = zir.node_inputs(id) else {
+        return false;
+    };
+    let Some(&op_val) = inputs.get(1) else {
+        return false;
+    };
+    let ValueOrigin::NodeOutput { node: op_node, .. } =
+        zir.values.as_slice()[op_val.0 as usize].origin
+    else {
+        return false;
+    };
+    let NodeKind::Const(cid) = zir.nodes.as_slice()[op_node.0 as usize].kind else {
+        return false;
+    };
+    matches!(
+        zir.const_val(cid),
+        Some(ConstVal::Int(n)) if n.to_i64() == Some(i64::from(OP_FS_READ))
+    ) && inputs.len() == 3
 }
 
 /// Executes a compiled WASI command with inherited stdout and stderr and the

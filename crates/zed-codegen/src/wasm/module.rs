@@ -12,7 +12,9 @@ use zed_zir::{FuncId, ModuleRcPlan, NodeKind, ZirModule, ZirType};
 
 const CORE: &str = include_str!("runtime.wat");
 const WASI: &str = include_str!("wasi.wat");
+const WASI_FS: &str = include_str!("wasi_fs.wat");
 const ARGV: &str = include_str!("argv.wat");
+const COLLECTIONS: &str = include_str!("collections.wat");
 
 pub(super) fn emit(
     z: &ZirModule,
@@ -27,8 +29,17 @@ pub(super) fn emit(
         .nodes
         .iter_enumerated()
         .any(|(_, n)| matches!(n.kind, NodeKind::PortCall { .. }));
+    let fs_read = z.nodes.iter_enumerated().any(|(_, n)| {
+        matches!(
+            n.kind,
+            NodeKind::PortCall {
+                op: zed_zir::PortOp::Sync,
+                ..
+            }
+        )
+    });
     let mut m = String::from("(module\n");
-    imports(&mut m, host, cli, ports);
+    imports(&mut m, host, cli, ports, fs_read);
     let mut funcs = String::new();
     let mut data = Vec::new();
     let kernels: FastHashMap<_, _> = z
@@ -51,19 +62,7 @@ pub(super) fn emit(
         )?);
     }
     let start = memory(&mut m, &data, atoms)?;
-    m.push_str(CORE);
-    if funcs.contains("call $eq_f32vec") {
-        m.push_str(include_str!("f32.wat"));
-    }
-    if host == WasmHost::Wasi {
-        m.push_str(WASI);
-        if cli {
-            m.push_str(ARGV);
-        }
-    }
-    if ports || host == WasmHost::Wasi {
-        m.push_str("(func $write_str (param $fd i32) (param $v i64) local.get $v call $tag i32.const 5 i32.ne if unreachable end local.get $fd local.get $v call $data local.get $v call $len call $write)\n");
-    }
+    emit_helpers(&mut m, &funcs, host, cli, ports, fs_read);
     m.push_str(&funcs);
     if cli {
         main_args(&mut m, names, host);
@@ -81,6 +80,44 @@ pub(super) fn emit(
     }
     m.push(')');
     Ok(m)
+}
+
+fn emit_helpers(
+    m: &mut String,
+    funcs: &str,
+    host: WasmHost,
+    cli: bool,
+    ports: bool,
+    fs_read: bool,
+) {
+    m.push_str(CORE);
+    if funcs.contains("call $eq_f32vec") {
+        m.push_str(include_str!("f32.wat"));
+    }
+    if [
+        "call $str_",
+        "call $cast_to_str",
+        "call $map_",
+        "call $set_",
+        "call $array_pop",
+    ]
+    .iter()
+    .any(|k| funcs.contains(k))
+    {
+        m.push_str(COLLECTIONS);
+    }
+    if host == WasmHost::Wasi {
+        m.push_str(WASI);
+        if fs_read {
+            m.push_str(WASI_FS);
+        }
+        if cli {
+            m.push_str(ARGV);
+        }
+    }
+    if ports || host == WasmHost::Wasi {
+        m.push_str("(func $write_str (param $fd i32) (param $v i64) local.get $v call $tag i32.const 5 i32.ne if unreachable end local.get $fd local.get $v call $data local.get $v call $len call $write)\n");
+    }
 }
 
 fn entry_signature(z: &ZirModule, entry: FuncId) -> Result<(zed_zir::ValueId, bool)> {
@@ -118,6 +155,9 @@ fn memory(m: &mut String, data: &[u8], atoms: AtomTable) -> Result<usize> {
         ("type_error", atoms.type_mismatch),
         ("invalid", atoms.invalid),
         ("not_finite", atoms.not_finite),
+        ("not_found", atoms.not_found),
+        ("io_error", atoms.io_error),
+        ("empty", atoms.empty),
     ] {
         let _ = writeln!(
             m,
@@ -135,10 +175,15 @@ fn memory(m: &mut String, data: &[u8], atoms: AtomTable) -> Result<usize> {
     Ok(start)
 }
 
-fn imports(m: &mut String, host: WasmHost, cli: bool, ports: bool) {
+fn imports(m: &mut String, host: WasmHost, cli: bool, ports: bool, fs_read: bool) {
     if host == WasmHost::Wasi {
         m.push_str("(import \"wasi_snapshot_preview1\" \"fd_write\" (func $fd_write (param i32 i32 i32 i32) (result i32)))\n");
         m.push_str("(import \"wasi_snapshot_preview1\" \"proc_exit\" (func $exit (param i32)))\n");
+        if fs_read {
+            m.push_str("(import \"wasi_snapshot_preview1\" \"path_open\" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))\n");
+            m.push_str("(import \"wasi_snapshot_preview1\" \"fd_read\" (func $fd_read (param i32 i32 i32 i32) (result i32)))\n");
+            m.push_str("(import \"wasi_snapshot_preview1\" \"fd_close\" (func $fd_close (param i32) (result i32)))\n");
+        }
         if cli {
             for n in ["args_get", "args_sizes_get"] {
                 let _ = writeln!(
