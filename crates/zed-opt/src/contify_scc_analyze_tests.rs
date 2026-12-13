@@ -184,6 +184,9 @@ fn analyze_validate_mismatched_results_and_oob_outputs() {
         .unwrap();
     b5.set_region_results(r5, &c5).unwrap();
     let mut m5 = b5.finish();
+    m5.regions.get_mut(r5).unwrap().results.push(p5[0]);
+    assert!(find_strict_tail_node(&m5, r5).is_none());
+    m5.regions.get_mut(r5).unwrap().results.pop();
     m5.nodes.get_mut(n5).unwrap().outputs.start = 999;
     assert!(find_strict_tail_node(&m5, r5).is_none());
 }

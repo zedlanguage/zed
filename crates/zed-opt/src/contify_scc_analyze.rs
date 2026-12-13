@@ -242,22 +242,18 @@ fn collect_tail_region_info(module: &ZirModule, root: RegionId, info: &mut FuncT
             continue;
         };
         match find_strict_tail_node(module, rid) {
-            Some(tail_nid) => {
-                if let Some(node) = module.nodes.get(tail_nid) {
-                    match node.kind {
-                        NodeKind::Apply {
-                            target: ApplyTarget::Direct(callee),
-                        } => info.tail_callees.push(callee),
-                        NodeKind::Gamma { branches } => {
-                            info.has_tail_gamma = true;
-                            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                                tail_stack.push(br);
-                            }
-                        }
-                        _ => info.has_base_return = true,
+            Some(tail_nid) => match module.nodes.get(tail_nid).map(|n| n.kind) {
+                Some(NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                }) => info.tail_callees.push(callee),
+                Some(NodeKind::Gamma { branches }) => {
+                    info.has_tail_gamma = true;
+                    for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                        tail_stack.push(br);
                     }
                 }
-            }
+                _ => {}
+            },
             None => {
                 if !reg.results.is_empty() {
                     info.has_base_return = true;
