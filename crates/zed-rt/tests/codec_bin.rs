@@ -372,22 +372,22 @@ fn framing_zero_copy_heap_streaming_invariance_and_anti_oom_budget() -> TestRes 
     assert_eq!(heap.inspect_bytes(hf1.bytes.as_ref(&heap)?)?, b"1234");
     assert!(decode_fixed_size_heap(&mut heap, &owned_buf, &mut hcur, 12, 4).is_err());
     assert!(decode_fixed_size_heap(&mut heap, &owned_buf, &mut hcur, 12, 0).is_err());
-    let other_heap = RtHeap::new();
-    let mut h_other = other_heap;
-    let foreign = h_other.alloc_bytes_owned(b"ABCD")?;
+    let mut h_other = RtHeap::new();
+    let foreign = h_other.alloc_bytes_owned(b"0123456789012345678901234")?;
     assert!(decode_fixed_size_heap(&mut heap, &foreign, &mut 0, 0, 4).is_err());
     assert!(decode_fixed_size_heap(&mut heap, &OwnedWord::unit(), &mut 0, 0, 4).is_err());
+    let fs_oom_wire = b"01234567890123456789012345678901";
     let fs_exact_limit = {
         let mut probe = RtHeap::new();
-        let pb = probe.alloc_bytes_owned(&fs_wire)?;
+        let pb = probe.alloc_bytes_owned(fs_oom_wire)?;
         let bytes = probe.stats().live_bytes;
         probe.release(pb).map_err(|e| e.error)?;
         bytes
     };
     let mut tight_fs_heap = RtHeap::with_memory_limit(fs_exact_limit);
-    let tight_fs_buf = tight_fs_heap.alloc_bytes_owned(&fs_wire)?;
+    let tight_fs_buf = tight_fs_heap.alloc_bytes_owned(fs_oom_wire)?;
     assert_eq!(
-        decode_fixed_size_heap(&mut tight_fs_heap, &tight_fs_buf, &mut 0, 12, 4).unwrap_err(),
+        decode_fixed_size_heap(&mut tight_fs_heap, &tight_fs_buf, &mut 0, 12, 24).unwrap_err(),
         BinCodecError::BudgetExceeded {
             at: 12,
             layer: "fixedSize",
@@ -504,7 +504,9 @@ fn framing_zero_copy_heap_streaming_invariance_and_anti_oom_budget() -> TestRes 
         )
         .is_err()
     );
-    let foreign_lp = h_other.alloc_bytes_owned(&lp_wire)?;
+    let lp_heap_wire: Vec<u8> =
+        [24u32.to_be_bytes().as_slice(), b"012345678901234567890123"].concat();
+    let foreign_lp = h_other.alloc_bytes_owned(&lp_heap_wire)?;
     assert!(matches!(
         decode_length_prefixed_heap(
             &mut heap,
@@ -543,13 +545,13 @@ fn framing_zero_copy_heap_streaming_invariance_and_anti_oom_budget() -> TestRes 
     heap.release(trunc_lp_buf).map_err(|e| e.error)?;
     let lp_exact_limit = {
         let mut probe = RtHeap::new();
-        let pb = probe.alloc_bytes_owned(&lp_wire)?;
+        let pb = probe.alloc_bytes_owned(&lp_heap_wire)?;
         let bytes = probe.stats().live_bytes;
         probe.release(pb).map_err(|e| e.error)?;
         bytes
     };
     let mut tight_lp_heap = RtHeap::with_memory_limit(lp_exact_limit);
-    let tight_lp_buf = tight_lp_heap.alloc_bytes_owned(&lp_wire)?;
+    let tight_lp_buf = tight_lp_heap.alloc_bytes_owned(&lp_heap_wire)?;
     assert_eq!(
         decode_length_prefixed_heap(
             &mut tight_lp_heap,
