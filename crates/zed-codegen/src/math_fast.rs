@@ -313,8 +313,16 @@ mod tests {
     use super::*;
     use crate::{AtomTable, EmitKind, InspectConfig, OptLevel, inspect_module_codegen};
 
-    fn build_syn_exp_module()
-    -> Result<(ZirModule, FuncId, FuncId, RegionId), Box<dyn std::error::Error>> {
+    struct SynExpMod {
+        zir: ZirModule,
+        h_fid: FuncId,
+        e_fid: FuncId,
+        u_fid: FuncId,
+        c_fid: FuncId,
+        h_reg: RegionId,
+    }
+
+    fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
         let mut intern = Interner::new();
         let sp = Span::synthetic();
         let (f64_f, f32_f, u_f) = (
@@ -370,7 +378,15 @@ mod tests {
         )?;
         b.set_region_results(e_reg, &[call_h[0]])?;
 
-        let (_, c_reg, c_p) = b.begin_function(
+        let (u_fid, u_reg, u_p) = b.begin_function(
+            intern.intern("non_float"),
+            &[ParamSpec::new(u_f.clone())],
+            true,
+            sp,
+        )?;
+        b.set_region_results(u_reg, &[u_p[0]])?;
+
+        let (c_fid, c_reg, c_p) = b.begin_function(
             intern.intern("caller"),
             &[ParamSpec::new(f32_f.clone()), ParamSpec::new(u_f)],
             true,
@@ -391,31 +407,35 @@ mod tests {
             std::slice::from_ref(&f64_f),
             sp,
         )?;
-        let _ = b.emit_apply(
-            c_reg,
-            ApplyTarget::Direct(e_fid),
-            &[c_p[0], c_p[1]],
-            std::slice::from_ref(&f64_f),
-            sp,
-        )?;
         b.set_region_results(c_reg, &[r_f32[0]])?;
-        Ok((b.finish(), h_fid, e_fid, h_reg))
+        Ok(SynExpMod {
+            zir: b.finish(),
+            h_fid,
+            e_fid,
+            u_fid,
+            c_fid,
+            h_reg,
+        })
     }
 
     #[test]
     fn math_fast_covers_f32_promote_nonfloat_fallback_and_malformed_ir()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (mut zir, h_fid, e_fid, h_reg) = build_syn_exp_module()?;
+        let mut s = build_syn_exp_module()?;
+        let (h_fid, e_fid, u_fid, c_fid, h_reg) = (s.h_fid, s.e_fid, s.u_fid, s.c_fid, s.h_reg);
+        let zir = &mut s.zir;
         assert_eq!(
-            classify_prelude_math_func(&zir, e_fid),
+            classify_prelude_math_func(zir, e_fid),
             Some(FastMathOp::Exp)
         );
-        assert_eq!(classify_prelude_math_func(&zir, FuncId(999)), None);
-        assert!(scan_func_shape(&zir, FuncId(999)).is_none());
+        assert_eq!(classify_prelude_math_func(zir, c_fid), None);
+        assert_eq!(classify_prelude_math_func(zir, u_fid), None);
+        assert_eq!(classify_prelude_math_func(zir, FuncId(999)), None);
+        assert!(scan_func_shape(zir, FuncId(999)).is_none());
 
-        let rc = plan_module_rc(&zir)?;
+        let rc = plan_module_rc(zir)?;
         let clifs = inspect_module_codegen(
-            &zir,
+            zir,
             &rc,
             AtomTable::default(),
             None,
@@ -430,12 +450,12 @@ mod tests {
         if let Some(reg) = zir.regions.get_mut(h_reg) {
             reg.nodes.push(NodeId(999_999));
         }
-        assert!(scan_func_shape(&zir, h_fid).is_some());
+        assert!(scan_func_shape(zir, h_fid).is_some());
         if let Some(fd) = zir.funcs.get_mut(h_fid) {
             fd.body = RegionId(999_999);
         }
-        assert!(scan_func_shape(&zir, h_fid).is_some());
-        assert_eq!(classify_prelude_math_func(&zir, h_fid), None);
+        assert!(scan_func_shape(zir, h_fid).is_some());
+        assert_eq!(classify_prelude_math_func(zir, h_fid), None);
         Ok(())
     }
 }
