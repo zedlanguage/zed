@@ -200,7 +200,7 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'wavefront') {
     let step = 3;
-    controls.innerHTML = `<label class="mini-btn">Step <input type="range" min="0" max="6" value="3" data-step></label>`;
+    controls.innerHTML = `<label class="mini-btn">Step <input type="range" min="0" max="6" step="1" value="3" data-step></label>`;
     const redraw = () => {
       stage.innerHTML = renderWavefrontSvg({ rows: 4, cols: 4, activeStep: step });
       readout.textContent = `Step ${step}: every highlighted cell (row + column == ${step}) depends only on earlier steps, so they can all be computed at once.`;
@@ -215,7 +215,7 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'frame_ring') {
     let tick = 5;
-    controls.innerHTML = `<label class="mini-btn">Step <input type="range" min="0" max="12" value="5" data-tick></label>`;
+    controls.innerHTML = `<label class="mini-btn">Step <input type="range" min="0" max="12" step="1" value="5" data-tick></label>`;
     const redraw = () => {
       stage.innerHTML = `${renderFrameRingSvg({ capacity: 4, windowDepth: 3, currentTick: tick })}<div style="height:0.8rem"></div>${renderDbspWaveSvg({ waveIndex: tick })}`;
       readout.textContent = `Step ${tick}: the newest value lives in slot ${tick % 4}; older slots are reused, so memory stays fixed. Below, only the changed rows (+1 / -1) flow through the stream.`;
@@ -230,7 +230,7 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'dbsp') {
     let wave = 2;
-    controls.innerHTML = `<label class="mini-btn">Update # <input type="range" min="1" max="8" value="2" data-wave></label>`;
+    controls.innerHTML = `<label class="mini-btn">Update # <input type="range" min="1" max="8" step="1" value="2" data-wave></label>`;
     const redraw = () => {
       stage.innerHTML = renderDbspWaveSvg({ waveIndex: wave });
       readout.textContent = `Update #${wave}: only the rows that changed (+1 added / -1 removed) flow through the pipeline, instead of recomputing everything.`;
@@ -294,8 +294,8 @@ function mountVisualizer(container, vizSpec) {
     let scenario = 'affine_ok';
     controls.innerHTML = `
       <select class="mini-btn" data-scenario>
-        <option value="affine_ok">Point(20 degC) + Delta(5 K) -> Valid</option>
-        <option value="affine_err">Point(20 degC) + Point(10 degC) -> Rejected</option>
+        <option value="affine_ok">20 °C (reading) + 5 K (change) -> Valid</option>
+        <option value="affine_err">20 °C (reading) + 10 °C (reading) -> Rejected</option>
         <option value="velocity">100 m / 9.58 s -> Velocity (m/s)</option>
         <option value="kinetic_energy">0.5 * 2 kg * (3 m/s)^2 -> 9 J (kg*m^2/s^2)</option>
       </select>

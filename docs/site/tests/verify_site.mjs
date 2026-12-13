@@ -559,6 +559,16 @@ async function verifyLandingAndControls(siteInfo) {
       }
     }
   }
+  // Both `// @control` / `// @output` (spaced) and `//@control` / `//@output` must parse identically.
+  const spaced = parseDirectives('// @control n slider min=1 max=5 step=1 label="Count"\n// @output result number label="Total"\nmain() -> int = { n = 3; n * 2 };');
+  assert.equal(spaced.controls.length, 1);
+  assert.equal(spaced.controls[0].name, 'n');
+  assert.equal(spaced.controls[0].initialValue, '3');
+  assert.equal(spaced.outputs.length, 1);
+  assert.equal(spaced.outputs[0].name, 'result');
+  assert.ok(!spaced.visibleCode.includes('@control') && !spaced.visibleCode.includes('@output'));
+  assert.equal(snapNumericLiteral(3.7, { min: 1, max: 5, step: 1 }), '4');
+
   return { landingExamples: SHOWCASE_EXAMPLES.length, controlsChecked, variantsRun };
 }
 

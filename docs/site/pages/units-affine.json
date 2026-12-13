@@ -104,13 +104,13 @@
         }
       },
       {
-        "label": "Point + Delta (Valid)",
+        "label": "Reading + Change (Valid)",
         "payload": {
           "scenario": "affine_ok"
         }
       },
       {
-        "label": "Point + Point (Rejected)",
+        "label": "Reading + Reading (Rejected)",
         "payload": {
           "scenario": "affine_err"
         }

@@ -65,7 +65,7 @@ export function parseDirectives(rawSource) {
 
   for (const line of lines) {
     const trimmed = line.trim();
-    const ctrlMatch = /^\/\/@control\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$/.exec(trimmed);
+    const ctrlMatch = /^\/\/\s*@control\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$/.exec(trimmed);
     if (ctrlMatch) {
       const [, name, kind, rest] = ctrlMatch;
       const attrs = parseAttrMap(rest);
@@ -84,7 +84,7 @@ export function parseDirectives(rawSource) {
       continue;
     }
 
-    const outMatch = /^\/\/@output\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$/.exec(trimmed);
+    const outMatch = /^\/\/\s*@output\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$/.exec(trimmed);
     if (outMatch) {
       const [, name, display, rest] = outMatch;
       const attrs = parseAttrMap(rest);

@@ -48,10 +48,11 @@
       "id": "numbers-exact-vs-float",
       "title": "Floats vs. exact fractions",
       "description": "IEEE floats round 0.1 + 0.2 to 0.30000000000000004; exact `rat` fractions do not.",
-      "code": "//@output floatSum number label=\"0.1 + 0.2 with floats (f64)\"\n//@output floatsEqual badge label=\"Floats: 0.1 + 0.2 == 0.3?\"\n//@output exactEqual badge label=\"Exact fractions (rat): 1/10 + 2/10 == 3/10?\"\nmain() = {\n  // f64 follows the IEEE 754 standard, exactly like C, Rust, or JavaScript...\n  .floatSum = 0.1 + 0.2;\n  .floatsEqual = 0.1 + 0.2 == 0.3;\n  // ...while `rat` values (written with an `r` suffix) are exact fractions.\n  .exactEqual = 1r / 10r + 2r / 10r == 3r / 10r;\n};",
+      "code": "//@control pair radio options=\"1:0.1 + 0.2|2:0.2 + 0.4|3:0.1 + 0.7\" label=\"Pair to compare\"\n//@output floatSum number label=\"Sum with floats (f64)\"\n//@output floatsEqual badge label=\"Floats exact?\"\n//@output exactEqual badge label=\"Exact fractions (rat)?\"\ncomparePair(pair: int) = {\n  // f64 follows the IEEE 754 standard, exactly like C, Rust, or JavaScript...\n  .floatSum = match pair { 1 -> 0.1 + 0.2, 2 -> 0.2 + 0.4, _ -> 0.1 + 0.7 };\n  .floatsEqual = match pair { 1 -> 0.1 + 0.2 == 0.3, 2 -> 0.2 + 0.4 == 0.6, _ -> 0.1 + 0.7 == 0.8 };\n  // ...while `rat` values (written with an `r` suffix) are exact fractions.\n  .exactEqual = match pair {\n    1 -> 1r / 10r + 2r / 10r == 3r / 10r,\n    2 -> 2r / 10r + 4r / 10r == 6r / 10r,\n    _ -> 1r / 10r + 7r / 10r == 8r / 10r,\n  };\n};\n\nmain() = {\n  pair = 1;\n  comparePair(pair:)\n};",
       "expectedOutput": "record:{floatSum=f64:0x3fd3333333333334,floatsEqual=bool:false,exactEqual=bool:true}",
       "expectedTypes": [
-        "main: () -> {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004], floatsEqual: bool |}"
+        "comparePair: (int) -> {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004] | f64[0.6..=0.6000000000000001] | f64[0.7999999999999999..=0.8], floatsEqual: bool |}",
+        "main: () -> {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004] | f64[0.6..=0.6000000000000001] | f64[0.7999999999999999..=0.8], floatsEqual: bool |}"
       ]
     },
     {

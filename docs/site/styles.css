@@ -1056,7 +1056,7 @@ html[data-theme="light"] .tok-op { color: #475569; }
   border-right: 1px solid var(--border);
   user-select: none;
   white-space: pre;
-  font-size: 0.82rem;
+  font-size: 0.87rem;
   line-height: 1.6;
   min-width: 2.35rem;
 }

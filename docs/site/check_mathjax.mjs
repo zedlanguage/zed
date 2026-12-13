@@ -551,7 +551,7 @@ function main() {
       // Check that the expression is invariant under GFM unescaping (no parse crash and no
       // silently swallowed braces/row-breaks/pipes/underscores).
       if (!item.display || item.singleLine) {
-        const riskyEsc = item.tex.match(/(^|[^\\])(\\\\|\\[{}_&|#])/);
+        const riskyEsc = item.tex.match(/(^|[^\\])(\\\\|\\[{}_&|#%$])/);
         if (riskyEsc) {
           const unesc = cmarkUnescape(item.tex);
           const gfmRes = mj.render(unesc, item.display);

@@ -122,7 +122,7 @@ biquadStep(x: f32[-1.0..=1.0], a1: f32[-2.0..=2.0], s1: f32[-4.0..=4.0]) -> f32 
 |---|---|---|---|
 | `1/x`, `a/b`, `rsqrt`, `sqrt`, `norm` | Hardware estimate (`RSQRTPS`/`VRSQRT14PS`/`FRSQRTE`/PTX `rsqrt.approx`/`rcp.approx`) + $0, 1,$ or $2$ Newton–Raphson / Goldschmidt iterations | $2^{-11} \to 2^{-22} \to 2^{-44}$ | x86 AVX2/AVX-512, ARM NEON/SVE, GPUs |
 | `exp`, `exp2`, `log`, `log2`, `sin`, `cos`, `tan`, `atan2`, `pow` | Range reduction (elided when `zed-domains` proves bounded range e.g. $[-\pi, \pi]$) + Remez minimax polynomial (Estrin/Horner FMA, deg 1–7) | $10^{-3}$ down to $< 1\text{ ULP}$ | All SIMD CPUs, Wasm, GPUs |
-| Coarse `exp`, `log` | Schraudolph bit-level exponent shift/add (+ optional 16-entry mantissa LUT) | $\sim 3\text{--}4\%$ (or $\sim 0.3\%$ with LUT) | CPUs, WebGPU, `#mcu` (coarse budgets only) |
+| Coarse `exp`, `log` | Schraudolph bit-level exponent shift/add (+ optional 16-entry mantissa LUT) | $\sim 3\text{--}4$% (or $\sim 0.3$% with LUT) | CPUs, WebGPU, `#mcu` (coarse budgets only) |
 | `#mcu` / `#hdl` transcendentals | Shift-add CORDIC (zero multipliers) or fixed-point `Qm.n` PWL / quadratic LUT | Exact $2^{-n}$ controlled by table + iterations | FPU-less `#mcu`, `#hdl` |
 | ML activations (`tanh`, `sigmoid`, `gelu`, `silu`, `erf`, `softmax`, `layernorm`, `rmsnorm`) | Fused rational/PWL (`I-BERT`/`Softermax`, online Flash `softmax`) or **256-entry SIMD LUT** (`PSHUFB`/`VPERMB`/`TBL`, GPU shared memory) for 8-bit inputs | $10^{-4}\text{--}10^{-2}$ (0 grid drift on 8-bit LUT) | AVX-512, NEON/SVE, GPUs, NPUs |
 | Constant/bounded integer `div`/`mod` | Barrett / Granlund–Montgomery `mulHi` + shift | **0 error (exact)** | All CPUs, GPUs, MCUs |

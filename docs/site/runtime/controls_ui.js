@@ -34,6 +34,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
       const out = field.querySelector('[data-out]');
       input.addEventListener('input', () => {
         const snapped = snapNumericLiteral(input.value, ctrl);
+        input.value = snapped;
         out.textContent = snapped + unitSuffix;
         onControlChange?.(ctrl.name, snapped);
       });

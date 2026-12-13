@@ -152,19 +152,19 @@
           },
           "visualizer": {
             "kind": "units",
-            "title": "Physical Dimensions & Affine Temperature Algebra",
+            "title": "Physical Units & Temperature Scales",
             "defaultConfig": {
               "scenario": "affine_ok"
             },
             "presets": [
               {
-                "label": "Point + Delta (Valid)",
+                "label": "Reading + Change (Valid)",
                 "payload": {
                   "scenario": "affine_ok"
                 }
               },
               {
-                "label": "Point + Point (Rejected)",
+                "label": "Reading + Reading (Rejected)",
                 "payload": {
                   "scenario": "affine_err"
                 }
@@ -182,7 +182,7 @@
                 }
               }
             ],
-            "guidance": "Compare `Point(20 degC) + Delta(5 K)` against rejected `Point(20 degC) + Point(10 degC)` and check derived exponents for kinetic energy `9 J`."
+            "guidance": "Compare `20 °C (reading) + 5 K (change)` against rejected `20 °C + 10 °C` and see how derived units combine into `9 J` of kinetic energy."
           }
         },
         {
@@ -814,13 +814,13 @@
                 }
               },
               {
-                "label": "Point + Delta (Valid)",
+                "label": "Reading + Change (Valid)",
                 "payload": {
                   "scenario": "affine_ok"
                 }
               },
               {
-                "label": "Point + Point (Rejected)",
+                "label": "Reading + Reading (Rejected)",
                 "payload": {
                   "scenario": "affine_err"
                 }
