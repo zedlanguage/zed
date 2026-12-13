@@ -339,3 +339,149 @@ fn unboxed_scalar_fast_paths_cover_all_i64_f64_bool_and_atom_is_ops() -> TestRes
         Ok(())
     }
 }
+
+#[test]
+fn ssa_prim_const_and_unary_fast_paths_cov() -> TestRes {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let bounded_i = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(Int::from(1), Int::from(100)),
+    ));
+    let (fid, rid, ps) = b.begin_function(
+        interner.intern("prim_cov"),
+        &[
+            ParamSpec::new(bounded_i.clone()),
+            ParamSpec::new(bounded_i.clone()),
+            ParamSpec::new(EdgeFact::typed(ZirType::F32)),
+            ParamSpec::new(EdgeFact::typed(ZirType::F64)),
+            ParamSpec::new(EdgeFact::unknown()),
+        ],
+        true,
+        sp,
+    )?;
+    let (xi, yi, xf32, xf64, xunk) = (ps[0], ps[1], ps[2], ps[3], ps[4]);
+    let (_, i_neg) = b.emit_prim(rid, PrimOp::Neg, &[xi], bounded_i.clone(), sp)?;
+    let (_, i_abs) = b.emit_prim(rid, PrimOp::Abs, &[i_neg], bounded_i.clone(), sp)?;
+    let (_, i_mod) = b.emit_prim(rid, PrimOp::Mod, &[i_abs, yi], bounded_i, sp)?;
+    let (_, f32_abs) = b.emit_prim(rid, PrimOp::Abs, &[xf32], EdgeFact::typed(ZirType::F32), sp)?;
+    let (_, f32_box_add) = b.emit_prim(
+        rid,
+        PrimOp::Add,
+        &[xf32, xunk],
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
+    let (_, f64_abs) = b.emit_prim(rid, PrimOp::Abs, &[xf64], EdgeFact::typed(ZirType::F64), sp)?;
+    let (_, c_f32_a) = b.emit_const(
+        rid,
+        ConstVal::F32(CanonF32::new(1.5)),
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
+    let (_, c_f32_b) = b.emit_const(
+        rid,
+        ConstVal::F32(CanonF32::new(2.5)),
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
+    let (_, c_f32_fold) = b.emit_prim(
+        rid,
+        PrimOp::Add,
+        &[c_f32_a, c_f32_b],
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
+    let (_, c_f64_a) = b.emit_const(
+        rid,
+        ConstVal::F64(zed_num::CanonF64::new(1.25)),
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
+    let (_, c_f64_b) = b.emit_const(
+        rid,
+        ConstVal::F64(zed_num::CanonF64::new(2.75)),
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
+    let (_, c_f64_fold) = b.emit_prim(
+        rid,
+        PrimOp::Add,
+        &[c_f64_a, c_f64_b],
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
+    let (_, c_str) = b.emit_const(
+        rid,
+        ConstVal::Str("hi".into()),
+        EdgeFact::typed(ZirType::Str),
+        sp,
+    )?;
+    let (_, c_bytes) = b.emit_const(
+        rid,
+        ConstVal::Bytes(vec![1, 2, 3]),
+        EdgeFact::typed(ZirType::Bytes),
+        sp,
+    )?;
+    let (_, c_rat) = b.emit_const(
+        rid,
+        ConstVal::Rat(zed_num::Rat::from_f64(0.75)?),
+        EdgeFact::typed(ZirType::Rat),
+        sp,
+    )?;
+    let (_, c_big) = b.emit_const(
+        rid,
+        ConstVal::Int(Int::from(i128::from(i64::MAX) * 5)),
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    let (_, tup) = b.emit_prim(
+        rid,
+        PrimOp::TupleMake,
+        &[
+            i_mod,
+            f32_abs,
+            f32_box_add,
+            f64_abs,
+            c_f32_fold,
+            c_f64_fold,
+            c_str,
+            c_bytes,
+            c_rat,
+            c_big,
+        ],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    b.set_region_results(rid, &[tup])?;
+    let module = b.finish();
+    let rc = plan_module_rc(&module)?;
+    let jit = JitModule::compile(&module, &rc, JitConfig::default())?;
+    let mut rt = RtContext::default();
+    #[expect(
+        unsafe_code,
+        reason = "testing raw JitModule::call_func and RtHeap::tuple_get on valid JIT-returned tuple"
+    )]
+    // SAFETY: `fid` takes 5 valid Words (`Int, Int, F64, F64, F64`) and returns a live Tuple Word.
+    unsafe {
+        let out = jit.call_func(
+            fid,
+            &mut rt,
+            &[
+                Word::int(7),
+                Word::int(4),
+                Word::f64(-3.5),
+                Word::f64(-2.5),
+                Word::f64(1.0),
+            ],
+        )?;
+        assert_eq!(rt.heap.tuple_get(out, 0)?, Word::int(3));
+        assert_eq!(rt.heap.tuple_get(out, 1)?, Word::f64(3.5));
+        assert_eq!(rt.heap.tuple_get(out, 3)?, Word::f64(2.5));
+        assert_eq!(rt.heap.tuple_get(out, 4)?, Word::f64(4.0));
+        assert_eq!(rt.heap.tuple_get(out, 5)?, Word::f64(4.0));
+        rt.heap.dec_rc(out)?;
+    }
+    assert_eq!(rt.heap.live_objects(), 0);
+    Ok(())
+}

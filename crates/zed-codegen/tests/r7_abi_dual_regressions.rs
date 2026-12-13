@@ -455,3 +455,34 @@ fn p0_3_dual_verifier_export_params_ownership_slots_and_atom_clif_guards() -> Te
     assert!(verify_dual_lowering_plan(&module, &rehash(bad_fcnt), &cfg_fast).is_err());
     Ok(())
 }
+
+#[test]
+fn clif_niche_boundary_f32_f64_and_singleton_atom_coverage() -> TestRes {
+    let f32_plan = classify_dual_niche(&ZirType::F32, None, DualNicheContext::default());
+    let f32_art = emit_niche_boundary_clif("bnd_f32_cov", &f32_plan)?;
+    assert!(f32_art.verified && f32_art.clif_ir.contains("uno"));
+
+    let f32_wit = compute_layout_witness(&ZirType::F32, None);
+    let f32_row = seal_result_row(&ZirType::F32, None, DualNicheContext::default());
+    let f32_stub = emit_dual_strategy_stub_clif(
+        "stub_f32_cov",
+        LoweringStrategy::MonomorphizedSpeed,
+        &f32_wit,
+        &f32_row,
+    )?;
+    assert!(f32_stub.verified && f32_stub.clif_ir.contains("f32"));
+
+    let f64_plan = classify_dual_niche(&ZirType::F64, None, DualNicheContext::default());
+    let f64_art = emit_niche_boundary_clif("bnd_f64_cov", &f64_plan)?;
+    assert!(f64_art.verified && f64_art.clif_ir.contains("uno"));
+
+    let mut atom_singleton = f64_plan;
+    atom_singleton.kind = DualNicheKind::UnboxedSingleton;
+    atom_singleton.register_bytes = 8;
+    atom_singleton.scalar_word_tag = zed_rt::tag::ATOM;
+    atom_singleton.scalar_is_f32 = false;
+    atom_singleton.singleton_wrapper_tag = 77;
+    let atom_art = emit_niche_boundary_clif("bnd_atom_single_cov", &atom_singleton)?;
+    assert!(atom_art.verified && atom_art.clif_ir.contains("77"));
+    Ok(())
+}
