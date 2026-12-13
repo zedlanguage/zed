@@ -140,6 +140,7 @@ pub(crate) fn step_next_match_arm(
         env.set_narrowed(var_def, outcome.matched_ty);
     }
     let or_sites = bind_and_collect_or_sites(env, inputs, &st.pats, &lowered, arm.pat, bind_ty);
+    crate::member_res::record_match_pat_origin(env, inputs, arm.pat, st.scrutinee_expr);
     if outcome.reachable
         && let Some(ref s) = snap
     {

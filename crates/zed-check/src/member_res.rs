@@ -15,7 +15,8 @@ use zed_intern::SymId;
 use zed_resolve::{DefId, DefKind, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Stmt, StmtId, StructField, TypeId as AstTyId,
+    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Pat, PatId, Stmt, StmtId, StructField,
+    TypeId as AstTyId,
 };
 use zed_types::TypeId;
 
@@ -271,6 +272,34 @@ pub(crate) fn record_ctor_origin(
         .insert_struct_origin(call_id, struct_def);
 }
 
+/// Propagates a scrutinee's nominal struct origin onto a simple variable match pattern.
+pub(crate) fn record_match_pat_origin(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    pat: PatId,
+    scrutinee: ExprId,
+) {
+    ensure_seeded(env, inputs);
+    let Some(Pat::Name(sym)) = inputs.ast.pat(pat) else {
+        return;
+    };
+    let def_id = match inputs.resolved.pat_resolution(pat) {
+        Some(Resolution::Single(id)) => *id,
+        _ => {
+            let Some(span) = inputs.ast.pat_span(pat) else {
+                return;
+            };
+            let Some(id) = env.binder_def(*sym, span) else {
+                return;
+            };
+            id
+        }
+    };
+    if let Some(sdef) = resolve_expr_struct_origin(env, inputs, scrutinee, None) {
+        let _ = env.member_origins.def_struct_origin.insert(def_id, sdef);
+    }
+}
+
 /// Propagates nominal struct origin through `base with { ... }` updates.
 pub(crate) fn record_with_origin(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: ExprId) {
     ensure_seeded(env, inputs);
@@ -388,17 +417,16 @@ pub(crate) fn finalize_member_resolutions(env: &mut TypeEnv, ast: &AstArena) {
     env.member_origins.table = rebuilt;
 }
 
-fn resolve_expr_struct_origin(
+pub(crate) fn resolve_expr_struct_origin(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     start_expr: ExprId,
     pure_ty_fallback: Option<TypeId>,
 ) -> Option<DefId> {
+    ensure_seeded(env, inputs);
     let mut visited_exprs: FastHashSet<ExprId> = FastHashSet::default();
     let mut visited_defs: FastHashSet<DefId> = FastHashSet::default();
     let mut cur_expr = start_expr;
-    let mut saw_record_lit = false;
-
     loop {
         if let Some(cached) = env.member_origins.table.expr_struct_owner(cur_expr) {
             env.member_origins
@@ -419,45 +447,51 @@ fn resolve_expr_struct_origin(
                     .insert_struct_origin(start_expr, sdef);
                 return Some(sdef);
             }
-            Some(Expr::Name(_)) => {
-                let Some(Resolution::Single(def_id)) = inputs.resolved.expr_resolution(cur_expr)
-                else {
+            Some(Expr::Name(sym)) => {
+                let Some(def_id) = (match inputs.resolved.expr_resolution(cur_expr) {
+                    Some(Resolution::Single(d)) => Some(*d),
+                    _ => env.lookup_scope_sym(*sym),
+                }) else {
                     break;
                 };
-                if let Some(&sdef) = env.member_origins.def_struct_origin.get(*def_id) {
+                if let Some(&sdef) = env.member_origins.def_struct_origin.get(def_id) {
                     env.member_origins
                         .table
                         .insert_struct_origin(start_expr, sdef);
                     return Some(sdef);
                 }
-                if !visited_defs.insert(*def_id) {
+                if !visited_defs.insert(def_id) {
                     break;
                 }
-                let Some(&rhs) = env.member_origins.bind_rhs_expr.get(def_id) else {
+                if let Some(&rhs) = env.member_origins.bind_rhs_expr.get(&def_id) {
+                    cur_expr = rhs;
+                } else {
                     break;
-                };
-                cur_expr = rhs;
+                }
             }
-            Some(Expr::With { base, .. }) => cur_expr = *base,
-            Some(Expr::Record(_)) => {
-                saw_record_lit = true;
-                break;
-            }
+            Some(
+                Expr::Annotated { expr, .. }
+                | Expr::With { base: expr, .. }
+                | Expr::Else { expr, .. }
+                | Expr::Block {
+                    tail: Some(expr), ..
+                },
+            ) => cur_expr = *expr,
+            Some(Expr::Record(_)) => return None,
             _ => break,
         }
     }
-
-    if saw_record_lit {
-        return None;
-    }
     let pure_ty = pure_ty_fallback.or_else(|| env.expr_types.get(start_expr.0).copied())?;
-    let cands = env.member_origins.struct_by_record_ty.get(&pure_ty)?;
-    if cands.len() == 1 {
-        let sdef = cands[0];
-        env.member_origins
-            .table
-            .insert_struct_origin(start_expr, sdef);
-        return Some(sdef);
-    }
-    None
+    let [sdef] = env
+        .member_origins
+        .struct_by_record_ty
+        .get(&pure_ty)?
+        .as_slice()
+    else {
+        return None;
+    };
+    env.member_origins
+        .table
+        .insert_struct_origin(start_expr, *sdef);
+    Some(*sdef)
 }

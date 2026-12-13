@@ -10,6 +10,7 @@ import check.user_grammar_wire.types.{
   GrammarOpCall,
   GrammarOpKind,
   UnitGrammarTable,
+  unit_grammar_rule_by_def,
   unit_grammar_rule_by_name,
   unit_grammar_rule_for_value_ty,
   unit_grammar_table_is_empty,
@@ -20,6 +21,8 @@ import diag.bag.{DiagBag, diag_bag_push};
 import diag.model.{diag_error};
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{DefId};
 
 import span.types.{Span};
 
@@ -55,7 +58,7 @@ local mode_eq(a: GrammarMode, b: GrammarMode) -> bool = match a {
 /// `parseTextRecovering`, `serializeText`, `serializeBytes`).
 ///
 /// ## Params
-/// - [tbl]: Compiled [UnitGrammarTable].
+/// - [tbl]: Compiled `UnitGrammarTable`.
 /// - [ast]: Parsed `AstArena`.
 /// - [interner]: Shared `StringInterner`.
 /// - [receiver]: Receiver expression handle.
@@ -281,7 +284,7 @@ try_check_grammar_static_call(
 /// `doc.serializeBytes()` property or method call.
 ///
 /// ## Params
-/// - [tbl]: Compiled [UnitGrammarTable].
+/// - [tbl]: Compiled `UnitGrammarTable`.
 /// - [ops]: Recorded `GrammarOpCall` map.
 /// - [arena]: Semantic `TypeArena`.
 /// - [interner]: Shared `StringInterner`.
@@ -301,6 +304,29 @@ try_check_grammar_instance_serialize(
   method: SymId,
   recv_ty: TypeId,
   is_field_prop: bool,
+) -> (Map(ExprId, GrammarOpCall), TypeArena, TypeId | #none) = try_check_grammar_instance_serialize_origin(
+  tbl,
+  ops,
+  arena,
+  interner,
+  expr_id,
+  method,
+  #none,
+  recv_ty,
+  is_field_prop,
+);
+
+/// Typechecks an instance `serializeText` / `serializeBytes` call with optional nominal struct [nominal_def].
+try_check_grammar_instance_serialize_origin(
+  tbl: UnitGrammarTable,
+  ops: Map(ExprId, GrammarOpCall),
+  arena: TypeArena,
+  interner: StringInterner,
+  expr_id: ExprId,
+  method: SymId,
+  nominal_def: DefId | #none,
+  recv_ty: TypeId,
+  is_field_prop: bool,
 ) -> (Map(ExprId, GrammarOpCall), TypeArena, TypeId | #none) = if unit_grammar_table_is_empty(tbl) {
   (ops, arena, #none)
 } else {
@@ -315,9 +341,19 @@ try_check_grammar_instance_serialize(
       wa = without_atoms(arena, recv_ty);
       ar1 = wa.arena;
       pure = wa.id;
-      direct: CheckedGrammarRule | #none = match unit_grammar_rule_for_value_ty(tbl, pure) {
+      nominal: CheckedGrammarRule | #none = match nominal_def {
         #none -> #none,
-        r -> if mode_eq(r.mode, want_mode) then r else #none,
+        sdef -> match unit_grammar_rule_by_def(tbl, sdef) {
+          #none -> #none,
+          r -> if mode_eq(r.mode, want_mode) then r else #none,
+        },
+      };
+      direct: CheckedGrammarRule | #none = match nominal {
+        #none -> match unit_grammar_rule_for_value_ty(tbl, pure) {
+          #none -> #none,
+          r -> if mode_eq(r.mode, want_mode) then r else #none,
+        },
+        r -> r,
       };
       found: CheckedGrammarRule | #none = match direct {
         #none -> loop {

@@ -66,9 +66,19 @@ pub(crate) fn try_check_builtin_method(
     if let [recv_arg] = args
         && let Some(ty) = crate::user_grammar_wire::try_check_grammar_instance_serialize(
             env,
-            inputs.interner,
+            inputs,
             site.call_id,
             site.callee_name,
+            match inputs.ast.expr(site.call_id) {
+                Some(
+                    zed_syntax::ast::Expr::MethodCall { receiver, .. }
+                    | zed_syntax::ast::Expr::MutMethodCall { receiver, .. },
+                ) => Some(*receiver),
+                Some(zed_syntax::ast::Expr::Call { args, .. }) => {
+                    args.first().and_then(|a| a.value)
+                }
+                _ => None,
+            },
             recv_arg.ty,
             false,
             site.span,

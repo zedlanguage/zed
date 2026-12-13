@@ -147,7 +147,8 @@ local tm_parse_value(buf: [int], start: int, n: int) -> TmRes {
   }
 }
 
-// --- Top-Level TOML 1.0 Document Parser (`seen` tags: `0`=scalar, `1`=explicit `[table]`, `2`=parent) ---
+// --- Top-Level TOML 1.0 Document Parser (`seen` tags: `0`=scalar, `1`=explicit `[table]`, `2`=parent,
+// `3`=`[[aot]]`) ---
 
 local tm_doc_section(buf: [int], s: int, n: int, st: TmDocSt) -> TmDocSt {
   is_arr = tm_b(buf, s + 1) == 91;
@@ -156,7 +157,10 @@ local tm_doc_section(buf: [int], s: int, n: int, st: TmDocSt) -> TmDocSt {
     && (if is_arr then tm_b(buf, kr.p) == 93 && tm_b(buf, kr.p + 1) == 93 else tm_b(buf, kr.p) == 93);
   np = if close_ok then tm_finish_line(buf, kr.p + (if is_arr then 2 else 1), n) else -1;
   kl = kr.bytes.len();
-  dup_t = !is_arr && tm_ht_contains(st.seen, 1, kr.bytes, kl)
+  dup_t = (if is_arr then tm_ht_contains(st.seen, 1, kr.bytes, kl)
+    || tm_ht_contains(st.seen, 2, kr.bytes, kl)
+      && !tm_ht_contains(st.seen, 3, kr.bytes, kl) else tm_ht_contains(st.seen, 1, kr.bytes, kl)
+    || tm_ht_contains(st.seen, 3, kr.bytes, kl))
     || tm_ht_contains(st.seen, 0, kr.bytes, kl)
     || tm_has_prefix_tagged(st.seen, 0, kr.bytes, 0);
   if !close_ok || np < 0 { st with { p = n, err = 1 } } else if dup_t { st with { p = n, err = 2 } } else {
@@ -165,7 +169,7 @@ local tm_doc_section(buf: [int], s: int, n: int, st: TmDocSt) -> TmDocSt {
       .push(255)
       .push(bitAnd(shr(ns, 8), 0xFF))
       .push(bitAnd(ns, 0xFF)) else kr.bytes;
-    s1 = if is_arr then st.seen else tm_ht_insert(st.seen, 1, kr.bytes, kl);
+    s1 = tm_ht_insert(st.seen, if is_arr then 3 else 1, kr.bytes, kl);
     st with {
       p = np,
       secs = ns,
@@ -186,6 +190,7 @@ local tm_doc_entry(buf: [int], s: int, n: int, st: TmDocSt) -> TmDocSt {
     dup_k = tm_ht_contains(st.seen, 0, kr.bytes, kl)
       || tm_ht_contains(st.seen, 1, kr.bytes, kl)
       || tm_ht_contains(st.seen, 2, kr.bytes, kl)
+      || tm_ht_contains(st.seen, 3, kr.bytes, kl)
       || tm_has_prefix_tagged(st.seen, 0, kr.bytes, st.cur_sec.len());
     if vr.err == 2 || vr.err == 0 && np >= 0 && dup_k { st with { p = n, err = 2 } } else if vr.err != 0
       || np < 0 { st with { p = n, err = 1 } } else {

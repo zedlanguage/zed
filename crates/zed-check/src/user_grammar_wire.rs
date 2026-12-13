@@ -7,7 +7,7 @@ mod register;
 
 use zed_diag::DiagDoc;
 use zed_hash::FastHashMap;
-use zed_intern::{Interner, SymId};
+use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId};
@@ -77,6 +77,8 @@ pub struct UnitGrammarTable {
     pub rules: Vec<CheckedGrammarRule>,
     /// `O(1)` lookup by interned rule name symbol.
     pub by_name: FastHashMap<SymId, u32>,
+    /// `O(1)` lookup by nominal struct/type `DefId`.
+    pub by_def: FastHashMap<DefId, u32>,
     /// `O(1)` lookup by semantic value [`TypeId`].
     pub by_ty: FastHashMap<TypeId, u32>,
     /// Pre-constructed `#syntaxError({ pos: int, expected: Utf8String })` atom type.
@@ -95,6 +97,14 @@ impl UnitGrammarTable {
     pub fn rule_by_name(&self, sym: SymId) -> Option<&CheckedGrammarRule> {
         self.by_name
             .get(&sym)
+            .and_then(|&idx| self.rules.get(idx as usize))
+    }
+
+    /// Looks up a rule by nominal struct/type [`DefId`].
+    #[must_use]
+    pub fn rule_by_def(&self, def_id: DefId) -> Option<&CheckedGrammarRule> {
+        self.by_def
+            .get(&def_id)
             .and_then(|&idx| self.rules.get(idx as usize))
     }
 
@@ -154,19 +164,19 @@ pub(crate) fn try_check_grammar_static_call(
     match mname {
         "parseText" => Some(check_parse_call(
             env,
+            inputs,
             call_id,
             &rule,
             GrammarMode::Text,
-            env.arena.str_ty,
             args,
             span,
         )),
         "parseBytes" => Some(check_parse_call(
             env,
+            inputs,
             call_id,
             &rule,
             GrammarMode::Binary,
-            env.arena.bytes_ty,
             args,
             span,
         )),
@@ -195,13 +205,17 @@ pub(crate) fn try_check_grammar_static_call(
 
 fn check_parse_call(
     env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
     call_id: ExprId,
     rule: &CheckedGrammarRule,
     mode: GrammarMode,
-    input_ty: TypeId,
     args: &[ResolvedCallArg],
     span: Span,
 ) -> TypeId {
+    let input_ty = match mode {
+        GrammarMode::Text => env.arena.str_ty,
+        GrammarMode::Binary => env.arena.bytes_ty,
+    };
     let syntax_err = env
         .r7
         .user_grammars
@@ -227,6 +241,9 @@ fn check_parse_call(
             is_field_prop: false,
         },
     );
+    if let Some(def_id) = rule.def_id {
+        crate::member_res::record_ctor_origin(env, inputs, call_id, def_id);
+    }
     env.arena.union([rule.value_ty, syntax_err])
 }
 
@@ -306,16 +323,25 @@ pub(crate) fn try_check_grammar_field(
     recv_ty: TypeId,
     span: Span,
 ) -> Option<TypeId> {
-    try_check_grammar_instance_serialize(env, inputs.interner, id, field, recv_ty, true, span)
+    let recv_expr = match inputs.ast.expr(id) {
+        Some(Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. }) => Some(*receiver),
+        _ => None,
+    };
+    try_check_grammar_instance_serialize(env, inputs, id, field, recv_expr, recv_ty, true, span)
 }
 
 /// Typechecks a zero-argument instance `doc.serializeText` / `doc.serializeText()` /
 /// `doc.serializeBytes` / `doc.serializeBytes()` property or method call.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "instance grammar serialize threads check context, receiver expr/type, and call-site metadata"
+)]
 pub(crate) fn try_check_grammar_instance_serialize(
     env: &mut TypeEnv,
-    interner: &Interner,
+    inputs: &CheckInputs<'_>,
     expr_id: ExprId,
     method: SymId,
+    recv_expr: Option<ExprId>,
     recv_ty: TypeId,
     is_field_prop: bool,
     span: Span,
@@ -323,17 +349,23 @@ pub(crate) fn try_check_grammar_instance_serialize(
     if env.r7.user_grammars.is_empty() {
         return None;
     }
-    let want_mode = match interner.resolve(method)? {
+    let want_mode = match inputs.interner.resolve(method)? {
         "serializeText" => GrammarMode::Text,
         "serializeBytes" => GrammarMode::Binary,
         _ => return None,
     };
     let pure = without_atoms(&mut env.arena, recv_ty);
-    let rule = env
-        .r7
-        .user_grammars
-        .rule_for_value_ty(pure)
-        .filter(|r| r.mode == want_mode)
+    let nominal_rule = recv_expr
+        .and_then(|re| crate::member_res::resolve_expr_struct_origin(env, inputs, re, Some(pure)))
+        .and_then(|sdef| env.r7.user_grammars.rule_by_def(sdef))
+        .filter(|r| r.mode == want_mode);
+    let rule = nominal_rule
+        .or_else(|| {
+            env.r7
+                .user_grammars
+                .rule_for_value_ty(pure)
+                .filter(|r| r.mode == want_mode)
+        })
         .or_else(|| {
             env.r7.user_grammars.rules.iter().rev().find(|r| {
                 r.mode == want_mode && is_subtype(&env.arena, pure, r.value_ty).unwrap_or(false)

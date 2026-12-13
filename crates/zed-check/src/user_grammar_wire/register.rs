@@ -239,6 +239,7 @@ fn populate_grammar_types(
         zug1_blob,
         rules: Vec::with_capacity(spec.rules.len()),
         by_name: FastHashMap::default(),
+        by_def: FastHashMap::default(),
         by_ty: FastHashMap::default(),
         syntax_error_ty: Some(syntax_err_ty),
     };
@@ -248,6 +249,9 @@ fn populate_grammar_types(
         };
         let rule_idx = idx as u32;
         table.by_name.insert(raw.name, rule_idx);
+        if let Some(def_id) = raw.def_id {
+            table.by_def.insert(def_id, rule_idx);
+        }
         table.by_ty.insert(rule_tys[idx], rule_idx);
         table.rules.push(CheckedGrammarRule {
             rule_idx,

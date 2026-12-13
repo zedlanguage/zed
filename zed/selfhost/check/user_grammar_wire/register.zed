@@ -61,7 +61,7 @@ local type AstTypeId = ast_ids.TypeId;
 ///
 /// ## Fields
 /// - [arena]: Updated semantic `TypeArena`.
-/// - [table]: Compiled [UnitGrammarTable].
+/// - [table]: Compiled `UnitGrammarTable`.
 /// - [struct_defs]: Synthesized grammar struct definitions (`DefId.raw -> StructInfo`).
 /// - [def_types]: Synthesized grammar type alias/struct definition types (`DefId.raw -> TypeId`).
 /// - [diags]: Updated `DiagBag`.
@@ -299,7 +299,7 @@ local build_zug1_blob(
   _ -> #err("invalid embedded grammar declaration"),
 };
 
-/// Builds the final [UnitGrammarTable] rule array and lookup indices from converged [rt2].
+/// Builds the final `UnitGrammarTable` rule array and lookup indices from converged [rt2].
 local build_checked_grammar_table(
   spec: UserGrammarSpec,
   report: GrammarVerifyReport,
@@ -312,14 +312,15 @@ local build_checked_grammar_table(
   tbl = loop idx {
     initial .rules: [CheckedGrammarRule] = [];
     initial .by_name: Map(int, int) = Map();
+    initial .by_def: Map(int, int) = Map();
     initial .by_ty: Map(int, int) = Map();
     while idx < spec.rules.len;
-    (rs2, bn2, bt2) = match spec.rules[idx] {
-      #outOfBounds -> (rules, by_name, by_ty),
+    (rs2, bn2, bd2, bt2) = match spec.rules[idx] {
+      #outOfBounds -> (rules, by_name, by_def, by_ty),
       r -> match raw_by_name.get(spec_sym_str(spec, r.name)) {
-        #notFound -> (rules, by_name, by_ty),
+        #notFound -> (rules, by_name, by_def, by_ty),
         raw -> match report.rules[idx] {
-          #outOfBounds -> (rules, by_name, by_ty),
+          #outOfBounds -> (rules, by_name, by_def, by_ty),
           info -> {
             vty = rt2[idx] else #outOfBounds -> any_ty;
             ent = CheckedGrammarRule(
@@ -331,19 +332,28 @@ local build_checked_grammar_table(
               value_ty: vty,
               span: raw.span,
             );
-            (rules.push(ent), by_name.set(raw.name.raw, idx), by_ty.set(vty.raw, idx))
+            bd_next = match raw.def_id { #none -> by_def, d -> by_def.set(d.raw, idx) };
+            (rules.push(ent), by_name.set(raw.name.raw, idx), bd_next, by_ty.set(vty.raw, idx))
           },
         },
       },
     };
     rules' = rs2;
     by_name' = bn2;
+    by_def' = bd2;
     by_ty' = bt2;
   };
-  UnitGrammarTable(zug1_blob:, rules: tbl.rules, by_name: tbl.by_name, by_ty: tbl.by_ty, syntax_error_ty:)
+  UnitGrammarTable(
+    zug1_blob:,
+    rules: tbl.rules,
+    by_name: tbl.by_name,
+    by_def: tbl.by_def,
+    by_ty: tbl.by_ty,
+    syntax_error_ty:,
+  )
 }
 
-/// Populates [UnitGrammarTable], `StructInfo`, and definition types from a verified grammar compilation.
+/// Populates `UnitGrammarTable`, `StructInfo`, and definition types from a verified grammar compilation.
 local populate_grammar_table(
   arena: TypeArena,
   diags: DiagBag,

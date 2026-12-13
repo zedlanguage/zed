@@ -63,12 +63,17 @@ q16_div(a: int, b: int) -> int | #divByZero {
 q16_sqrt(x: int) -> int | #domainError {
   if x < 0 { #domainError } else if x == 0 { 0 } else {
     scaled = x * 65536;
-    lp = loop step {
-      initial .g = if x > 65536 then x else 65536;
-      while step < 32;
+    lp = loop {
+      initial .g = scaled;
+      initial done = false;
+      while !done;
       q = scaled div g else #divByZero -> g;
       nxt = (g + q) div 2;
-      g' = if nxt < 1 then 1 else nxt;
+      if nxt >= g {
+        done' = true;
+      } else {
+        g' = if nxt < 1 then 1 else nxt;
+      };
     };
     lp.g
   }

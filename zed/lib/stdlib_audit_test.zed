@@ -1,0 +1,58 @@
+//! Regression tests for audited stdlib bugs under `zed/lib/`.
+import math.{q16_sqrt};
+
+import dataframe.io_delim.{iot_int_to_f64, iot_to_delim_i_impl};
+
+import dataframe.json_num.{df_push_int_ascii};
+
+import formats.toml.{tcfg_parse_toml};
+
+/// Verifies `q16_sqrt` converges for large arbitrary-precision integers (e.g. `2^100`).
+check_q16_sqrt_large(_u: int) -> bool {
+  got = q16_sqrt(shl(1, 100)) else _ -> -1;
+  want = shl(1, 58);
+  got == want
+} test { 0 -> true }
+
+/// Verifies `iot_to_delim_i_impl` does not truncate integers wider than 24 decimal digits.
+check_iot_to_delim_large(_u: int) -> bool {
+  big = shl(1, 100);
+  out = iot_to_delim_i_impl(1, 1, [big], [1], 44, false);
+  b0 = out[0] else _ -> 0;
+  b1 = out[1] else _ -> 0;
+  b2 = out[2] else _ -> 0;
+  out.len == 32 && b0 == 49 && b1 == 50 && b2 == 54
+} test { 0 -> true }
+
+/// Verifies `df_push_int_ascii` does not truncate integers wider than 24 decimal digits.
+check_df_push_int_ascii_large(_u: int) -> bool {
+  big = shl(1, 100);
+  out = df_push_int_ascii([], big);
+  b0 = out[0] else _ -> 0;
+  b1 = out[1] else _ -> 0;
+  b2 = out[2] else _ -> 0;
+  out.len == 31 && b0 == 49 && b1 == 50 && b2 == 54
+} test { 0 -> true }
+
+/// Verifies `iot_int_to_f64` preserves bits at or above `2^64`.
+check_iot_int_to_f64_large(_u: int) -> bool {
+  got = iot_int_to_f64(shl(1, 70));
+  got > 1.0e20
+} test { 0 -> true }
+
+/// Verifies `tcfg_parse_toml` rejects redefining an `[[array-of-tables]]` as `[table]` and vice versa.
+check_toml_aot_table_conflict(_u: int) -> bool {
+  // "[[a]]\nx = 1\n[a]\ny = 2\n"
+  doc1 = [91, 91, 97, 93, 93, 10, 120, 32, 61, 32, 49, 10, 91, 97, 93, 10, 121, 32, 61, 32, 50, 10];
+  r1 = tcfg_parse_toml(doc1);
+  is_dup1 = match r1 { #tomlDuplicateKey -> true, _ -> false };
+  // "[a]\nx = 1\n[[a]]\ny = 2\n"
+  doc2 = [91, 97, 93, 10, 120, 32, 61, 32, 49, 10, 91, 91, 97, 93, 93, 10, 121, 32, 61, 32, 50, 10];
+  r2 = tcfg_parse_toml(doc2);
+  is_dup2 = match r2 { #tomlDuplicateKey -> true, _ -> false };
+  // "[[a]]\nx = 1\n[[a]]\ny = 2\n" (valid repeated array-of-tables)
+  doc3 = [91, 91, 97, 93, 93, 10, 120, 32, 61, 32, 49, 10, 91, 91, 97, 93, 93, 10, 121, 32, 61, 32, 50, 10];
+  r3 = tcfg_parse_toml(doc3);
+  ok3 = match r3 { #tomlSyntaxError -> false, #tomlDuplicateKey -> false, _ -> true };
+  is_dup1 && is_dup2 && ok3
+} test { 0 -> true }

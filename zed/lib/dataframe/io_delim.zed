@@ -19,11 +19,11 @@ local iot_hex_val(b: int) -> int = if b is int[48..=57] then b - 48 else if b is
 
 iot_int_to_f64(n: int) -> f64 {
   neg = n < 0;
-  v = loop s {
+  v = loop {
     initial cur = if neg { 0 - n } else { n };
     initial p = 1.0;
     initial .a = 0.0;
-    while s < 64 && cur > 0;
+    while cur > 0;
     a' = if cur mod 2 != 0 { a + p } else { a };
     p' = p * 2.0;
     cur' = cur div 2;
@@ -122,10 +122,10 @@ local iot_dec_to_f64(m: int, exp10: int, sig_digs: int) -> f64 {
 local iot_push_int_ascii(buf: Vec(int), n: int) -> Vec(int) = if n == 0 { buf.push(48) } else {
   neg = n < 0;
   b0 = if neg { buf.push(45) } else { buf };
-  rev = loop s {
+  rev = loop {
     initial cur = if neg { 0 - n } else { n };
     initial .ds: Vec(int) = [];
-    while s < 24 && cur > 0;
+    while cur > 0;
     ds' = ds.push(48 + cur mod 10);
     cur' = cur div 10;
   }.ds;
