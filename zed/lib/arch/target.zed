@@ -1,0 +1,335 @@
+//! Canonical 7-target platform taxonomy (`{linux, macos, windows} x {x86_64, aarch64}` + `wasm32-wasip1`),
+//! `RuntimeProfile` configuration, and PE-inlined runtime subsystem specialization selectors
+//! (`zed/lib/arch/target.zed`, `PortCaps = []`).
+//!
+//! Target ordering, ABI profiles, `x18` reservation, shadow space, and `__chkstk` thresholds stay aligned
+//! with `zed/backend/link/abi_spec.zed` and `zed/backend/abi/spec.zed`.
+
+/// Canonical 7-target release matrix.
+type ArchTarget = #linuxX86_64
+  | #linuxAarch64
+  | #macosX86_64
+  | #macosAarch64
+  | #windowsX86_64
+  | #windowsAarch64
+  | #wasm32Wasip1;
+
+/// Operating-system substrate.
+type OsKind = #linux | #macos | #windows | #wasi;
+
+/// Instruction-set family.
+type IsaKind = #x86_64 | #aarch64 | #wasm32;
+
+/// Per-OS / per-ISA FFI calling convention.
+type AbiKind = #sysvX64 | #win64X64 | #aapcs64Linux | #aapcs64Darwin | #aapcs64Win | #wasiImport;
+
+/// PMU counter collection mode.
+type PmuMode = #pmuDisabled | #pmuHardware | #pmuBestEffort;
+
+/// W^X JIT memory-protection mode.
+type JitWxMode = #jitDisabled | #jitMprotect | #jitMapJit | #jitVirtualProtect;
+
+/// Compile-time `BuildEnv` / PE runtime specialization knobs.
+///
+/// ## Fields
+/// - [threads_allowed]: Whether OS threads and the work-stealing scheduler may be linked.
+/// - [single_core]: Forces single-core mode (prunes multi-core scheduler and locks at PE time).
+/// - [kernel_mode]: Freestanding / kernel-mode build (prunes OS threads, process spawn, and userland net).
+/// - [cryptosafe_doit]: Enables hardware Data-Independent Timing (Intel DOIT / ARM64 `DIT`) and disables red
+///   zone.
+/// - [pmu_mode]: Hardware performance-counter policy (`#pmuDisabled` prunes PMU hooks).
+/// - [jit_wx_mode]: JIT W^X allocation policy (`#jitDisabled` prunes JIT hooks).
+struct RuntimeProfile {
+  threads_allowed: bool,
+  single_core: bool,
+  kernel_mode: bool,
+  cryptosafe_doit: bool,
+  pmu_mode: PmuMode,
+  jit_wx_mode: JitWxMode,
+}
+
+/// Static architectural metadata for one [ArchTarget].
+struct TargetInfo {
+  target: ArchTarget,
+  id: Utf8String,
+  os: OsKind,
+  isa: IsaKind,
+  abi: AbiKind,
+  page_size: int,
+  pointer_bytes: int,
+  symbol_prefix: Utf8String,
+  x18_reserved: bool,
+  shadow_space_bytes: int,
+  chkstk_threshold: int,
+  supports_threads: bool,
+  supports_pmu: bool,
+  supports_jit_wx: bool,
+  supports_process: bool,
+}
+
+/// PE-specialized runtime subsystem inclusion flags (dead branches folded away at compile time).
+struct PeSubsystemMask {
+  include_threads: bool,
+  include_scheduler: bool,
+  include_jit_wx: bool,
+  include_os_fs: bool,
+  include_os_net: bool,
+  include_os_proc: bool,
+  include_pmu: bool,
+  include_doit_guard: bool,
+}
+
+/// Declarative `@foreign` / syscall descriptor for a single platform OS intrinsic.
+struct ForeignIntrinsicDesc {
+  op: Utf8String,
+  abi: AbiKind,
+  library: Utf8String,
+  symbol: Utf8String,
+  syscall_nr: int,
+  requires_cap: Utf8String,
+  is_async_io: bool,
+}
+
+/// Declarative capability-confined filesystem path policy.
+struct PathConfinementPolicy {
+  mode: Utf8String,
+  open_flags: int,
+  resolve_flags: int,
+  verify_handle_path: bool,
+  reject_symlinks: bool,
+  reject_nul: bool,
+}
+
+/// Declarative constant-time hardware DOIT/DIT hardening descriptor.
+struct DoitHardeningDesc {
+  supported: bool,
+  isa: IsaKind,
+  enable_mnemonic: Utf8String,
+  disable_mnemonic: Utf8String,
+  red_zone_disabled: bool,
+}
+
+/// Declarative PMU backend descriptor.
+struct PmuBackendDesc {
+  available: bool,
+  api_symbol: Utf8String,
+  counter_kind: Utf8String,
+  fail_closed_on_unprivileged: bool,
+}
+
+/// All seven supported targets in canonical order.
+arch_all_targets() -> [ArchTarget] = [
+  #linuxX86_64,
+  #linuxAarch64,
+  #macosX86_64,
+  #macosAarch64,
+  #windowsX86_64,
+  #windowsAarch64,
+  #wasm32Wasip1,
+];
+
+local native_info(
+  target: ArchTarget,
+  id: Utf8String,
+  os: OsKind,
+  isa: IsaKind,
+  abi: AbiKind,
+  page_size: int,
+  prefix: Utf8String,
+  x18_res: bool,
+  shadow: int,
+) -> TargetInfo = TargetInfo(
+  target:,
+  id:,
+  os:,
+  isa:,
+  abi:,
+  page_size:,
+  pointer_bytes: 8,
+  symbol_prefix: prefix,
+  x18_reserved: x18_res,
+  shadow_space_bytes: shadow,
+  chkstk_threshold: page_size,
+  supports_threads: true,
+  supports_pmu: true,
+  supports_jit_wx: true,
+  supports_process: true,
+);
+
+/// Returns static architectural and ABI metadata for [target].
+arch_target_info(target: ArchTarget) -> TargetInfo = match target {
+  #linuxX86_64 -> native_info(#linuxX86_64, "linux-x86_64", #linux, #x86_64, #sysvX64, 4096, "", false, 0),
+  #linuxAarch64 -> native_info(
+    #linuxAarch64,
+    "linux-aarch64",
+    #linux,
+    #aarch64,
+    #aapcs64Linux,
+    4096,
+    "",
+    false,
+    0,
+  ),
+  #macosX86_64 -> native_info(#macosX86_64, "macos-x86_64", #macos, #x86_64, #sysvX64, 4096, "_", false, 0),
+  #macosAarch64 -> native_info(
+    #macosAarch64,
+    "macos-aarch64",
+    #macos,
+    #aarch64,
+    #aapcs64Darwin,
+    16384,
+    "_",
+    true,
+    0,
+  ),
+  #windowsX86_64 -> native_info(
+    #windowsX86_64,
+    "windows-x86_64",
+    #windows,
+    #x86_64,
+    #win64X64,
+    4096,
+    "",
+    false,
+    32,
+  ),
+  #windowsAarch64 -> native_info(
+    #windowsAarch64,
+    "windows-aarch64",
+    #windows,
+    #aarch64,
+    #aapcs64Win,
+    4096,
+    "",
+    true,
+    0,
+  ),
+  #wasm32Wasip1 -> TargetInfo(
+    target: #wasm32Wasip1,
+    id: "wasm32-wasip1",
+    os: #wasi,
+    isa: #wasm32,
+    abi: #wasiImport,
+    page_size: 65536,
+    pointer_bytes: 4,
+    symbol_prefix: "",
+    x18_reserved: false,
+    shadow_space_bytes: 0,
+    chkstk_threshold: 0,
+    supports_threads: false,
+    supports_pmu: false,
+    supports_jit_wx: false,
+    supports_process: false,
+  ),
+};
+
+/// Returns the default [RuntimeProfile] for [target].
+arch_default_profile(target: ArchTarget) -> RuntimeProfile = match target {
+  #linuxX86_64 -> RuntimeProfile(
+    threads_allowed: true,
+    single_core: false,
+    kernel_mode: false,
+    cryptosafe_doit: true,
+    pmu_mode: #pmuBestEffort,
+    jit_wx_mode: #jitMprotect,
+  ),
+  #linuxAarch64 -> RuntimeProfile(
+    threads_allowed: true,
+    single_core: false,
+    kernel_mode: false,
+    cryptosafe_doit: true,
+    pmu_mode: #pmuBestEffort,
+    jit_wx_mode: #jitMprotect,
+  ),
+  #macosX86_64 -> RuntimeProfile(
+    threads_allowed: true,
+    single_core: false,
+    kernel_mode: false,
+    cryptosafe_doit: true,
+    pmu_mode: #pmuBestEffort,
+    jit_wx_mode: #jitMprotect,
+  ),
+  #macosAarch64 -> RuntimeProfile(
+    threads_allowed: true,
+    single_core: false,
+    kernel_mode: false,
+    cryptosafe_doit: true,
+    pmu_mode: #pmuBestEffort,
+    jit_wx_mode: #jitMapJit,
+  ),
+  #windowsX86_64 -> RuntimeProfile(
+    threads_allowed: true,
+    single_core: false,
+    kernel_mode: false,
+    cryptosafe_doit: true,
+    pmu_mode: #pmuBestEffort,
+    jit_wx_mode: #jitVirtualProtect,
+  ),
+  #windowsAarch64 -> RuntimeProfile(
+    threads_allowed: true,
+    single_core: false,
+    kernel_mode: false,
+    cryptosafe_doit: true,
+    pmu_mode: #pmuBestEffort,
+    jit_wx_mode: #jitVirtualProtect,
+  ),
+  #wasm32Wasip1 -> RuntimeProfile(
+    threads_allowed: false,
+    single_core: true,
+    kernel_mode: false,
+    cryptosafe_doit: false,
+    pmu_mode: #pmuDisabled,
+    jit_wx_mode: #jitDisabled,
+  ),
+};
+
+/// Single-core profile that prunes OS threads and the work-stealing scheduler at PE time.
+arch_single_core_profile() -> RuntimeProfile = RuntimeProfile(
+  threads_allowed: false,
+  single_core: true,
+  kernel_mode: false,
+  cryptosafe_doit: true,
+  pmu_mode: #pmuDisabled,
+  jit_wx_mode: #jitDisabled,
+);
+
+/// Freestanding kernel-mode profile that prunes threads, scheduler, process spawn, JIT, and userland net.
+arch_kernel_profile() -> RuntimeProfile = RuntimeProfile(
+  threads_allowed: false,
+  single_core: true,
+  kernel_mode: true,
+  cryptosafe_doit: true,
+  pmu_mode: #pmuDisabled,
+  jit_wx_mode: #jitDisabled,
+);
+
+/// Evaluates compile-time PE runtime subsystem pruning for [target], [profile], and requested port caps.
+arch_pe_select_subsystems(
+  target: ArchTarget,
+  profile: RuntimeProfile,
+  cap_fs: bool,
+  cap_net: bool,
+  cap_proc: bool,
+) -> PeSubsystemMask {
+  info = arch_target_info(target);
+  want_threads = info.supports_threads
+    && profile.threads_allowed
+    && !profile.single_core
+    && !profile.kernel_mode;
+  want_jit = info.supports_jit_wx && profile.jit_wx_mode != #jitDisabled && !profile.kernel_mode;
+  want_pmu = info.supports_pmu && profile.pmu_mode != #pmuDisabled;
+  want_proc = info.supports_process && cap_proc && !profile.kernel_mode;
+  want_fs = cap_fs && !profile.kernel_mode;
+  want_net = cap_net && !profile.kernel_mode;
+  want_doit = profile.cryptosafe_doit && info.isa != #wasm32;
+  PeSubsystemMask(
+    include_threads: want_threads,
+    include_scheduler: want_threads,
+    include_jit_wx: want_jit,
+    include_os_fs: want_fs,
+    include_os_net: want_net,
+    include_os_proc: want_proc,
+    include_pmu: want_pmu,
+    include_doit_guard: want_doit,
+  )
+}

@@ -1,0 +1,287 @@
+//! Cross-target FFI marshaling, symbol-name lowering (`sysv_x64`, `win64_x64`, `aapcs64_linux`,
+//! `aapcs64_darwin`, `aapcs64_win`, `wasi_import`), strict UTF-8 <-> UTF-16LE Windows path conversion, and
+//! PE-driven runtime component tree-shaking (`pe_specialize_runtime`) (`zed/lib/arch/ffi_bridge.zed`,
+//! `PortCaps = []`).
+
+import arch.linux.{linux_intrinsics};
+
+import arch.macos.{macos_intrinsics, macos_mangle_symbol};
+
+import arch.target.{
+  AbiKind,
+  ArchTarget,
+  ForeignIntrinsicDesc,
+  PeSubsystemMask,
+  RuntimeProfile,
+  arch_pe_select_subsystems,
+  arch_target_info,
+};
+
+import arch.wasi.{wasi_intrinsics};
+
+import arch.windows.{windows_intrinsics};
+
+/// Lowered FFI call convention plan for one foreign symbol on one [ArchTarget].
+struct FfiCallPlan {
+  abi: AbiKind,
+  mangled_symbol: Utf8String,
+  arg_gpr_regs: [int],
+  shadow_space_bytes: int,
+  stack_align: int,
+  needs_chkstk: bool,
+  x18_reserved: bool,
+  word16_indirect: bool,
+}
+
+/// Output of PE-driven runtime component tree-shaking (`pe_specialize_runtime`).
+struct PeRuntimePlan {
+  target: ArchTarget,
+  mask: PeSubsystemMask,
+  emitted_symbols: [Utf8String],
+  pruned_subsystems: [Utf8String],
+  thread_symbol_count: int,
+  scheduler_symbol_count: int,
+  jit_symbol_count: int,
+  pmu_symbol_count: int,
+}
+
+/// Lowers [raw_name] to its platform-mangled external symbol spelling for [target].
+lower_ffi_symbol(target: ArchTarget, raw_name: Utf8String) -> Utf8String = match target {
+  #macosX86_64 -> macos_mangle_symbol(raw_name),
+  #macosAarch64 -> macos_mangle_symbol(raw_name),
+  #wasm32Wasip1 -> "wasi_snapshot_preview1::" ++ raw_name,
+  _ -> raw_name,
+};
+
+/// Returns the lowered FFI call marshaling plan for [raw_name] on [target] with caller [frame_bytes].
+lower_ffi_call(target: ArchTarget, raw_name: Utf8String, frame_bytes: int) -> FfiCallPlan {
+  info = arch_target_info(target);
+  arg_regs = match info.abi {
+    #sysvX64 -> [7, 6, 2, 1, 8, 9],
+    #win64X64 -> [1, 2, 8, 9],
+    #aapcs64Linux -> [0, 1, 2, 3, 4, 5, 6, 7],
+    #aapcs64Darwin -> [0, 1, 2, 3, 4, 5, 6, 7],
+    #aapcs64Win -> [0, 1, 2, 3, 4, 5, 6, 7],
+    #wasiImport -> [],
+  };
+  needs_probe = info.chkstk_threshold > 0 && frame_bytes >= info.chkstk_threshold;
+  FfiCallPlan(
+    abi: info.abi,
+    mangled_symbol: lower_ffi_symbol(target, raw_name),
+    arg_gpr_regs: arg_regs,
+    shadow_space_bytes: info.shadow_space_bytes,
+    stack_align: if info.isa == #wasm32 then 16 else 16,
+    needs_chkstk: needs_probe,
+    x18_reserved: info.x18_reserved,
+    word16_indirect: info.abi == #win64X64,
+  )
+}
+
+local gb(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+local append_u16_cp(out: [int], cp: int) -> [int] {
+  if cp <= 65535 { out.push(cp) } else {
+    adj = cp - 65536;
+    hi = 55296 + adj div 1024;
+    lo = 56320 + adj mod 1024;
+    out.push(hi).push(lo)
+  }
+}
+
+/// Converts UTF-8 [bytes] to UTF-16LE code units for Win32 `*W` path APIs.
+///
+/// Fails closed on embedded NUL (`#embeddedNul`) or malformed/overlong/surrogate UTF-8 (`#invalidUtf8`).
+utf8_to_utf16le_checked(bytes: [int]) -> [int] | #embeddedNul | #invalidUtf8 {
+  n = bytes.len;
+  st = loop step {
+    initial .i = 0;
+    initial .out: [int] = [];
+    initial .err = 0;
+    while i < n && err == 0 && step <= n;
+    b0 = gb(bytes, i);
+    if b0 == 0 {
+      err' = 1;
+    } else if b0 < 128 {
+      out' = out.push(b0);
+      i' = i + 1;
+    } else if b0 >= 194 && b0 <= 223 && i + 1 < n {
+      b1 = gb(bytes, i + 1);
+      if b1 < 128 || b1 > 191 {
+        err' = 2;
+      } else {
+        cp = (b0 - 192) * 64 + (b1 - 128);
+        out' = append_u16_cp(out, cp);
+        i' = i + 2;
+      };
+    } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+      b1 = gb(bytes, i + 1);
+      b2 = gb(bytes, i + 2);
+      cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
+      valid = b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 && cp >= 2048 && (cp < 55296 || cp > 57343);
+      if !valid {
+        err' = 2;
+      } else {
+        out' = append_u16_cp(out, cp);
+        i' = i + 3;
+      };
+    } else if b0 >= 240 && b0 <= 244 && i + 3 < n {
+      b1 = gb(bytes, i + 1);
+      b2 = gb(bytes, i + 2);
+      b3 = gb(bytes, i + 3);
+      cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+      valid = b1 >= 128
+        && b1 <= 191
+        && b2 >= 128
+        && b2 <= 191
+        && b3 >= 128
+        && b3 <= 191
+        && cp >= 65536
+        && cp <= 1114111;
+      if !valid {
+        err' = 2;
+      } else {
+        out' = append_u16_cp(out, cp);
+        i' = i + 4;
+      };
+    } else {
+      err' = 2;
+    };
+  };
+  if st.err == 1 { #embeddedNul } else if st.err != 0 { #invalidUtf8 } else { st.out }
+}
+
+local push_utf8_cp(out: [int], cp: int) -> [int] {
+  if cp < 128 { out.push(cp) } else if cp < 2048 {
+    out.push(192 + cp div 64).push(128 + cp mod 64)
+  } else if cp < 65536 {
+    out.push(224 + cp div 4096).push(128 + cp div 64 mod 64).push(128 + cp mod 64)
+  } else {
+    out
+      .push(240 + cp div 262144)
+      .push(128 + cp div 4096 mod 64)
+      .push(128 + cp div 64 mod 64)
+      .push(128 + cp mod 64)
+  }
+}
+
+/// Converts UTF-16LE code units [units] back to UTF-8 bytes.
+///
+/// Fails closed on embedded NUL (`#embeddedNul`) or lone/unpaired surrogates (`#invalidUtf16`).
+utf16le_to_utf8_checked(units: [int]) -> [int] | #embeddedNul | #invalidUtf16 {
+  n = units.len;
+  st = loop step {
+    initial .i = 0;
+    initial .out: [int] = [];
+    initial .err = 0;
+    while i < n && err == 0 && step <= n;
+    u0 = gb(units, i);
+    if u0 == 0 {
+      err' = 1;
+    } else if u0 < 0 || u0 > 65535 {
+      err' = 2;
+    } else if u0 >= 55296 && u0 <= 56319 {
+      if i + 1 >= n {
+        err' = 2;
+      } else {
+        u1 = gb(units, i + 1);
+        if u1 < 56320 || u1 > 57343 {
+          err' = 2;
+        } else {
+          cp = 65536 + (u0 - 55296) * 1024 + (u1 - 56320);
+          out' = push_utf8_cp(out, cp);
+          i' = i + 2;
+        };
+      };
+    } else if u0 >= 56320 && u0 <= 57343 {
+      err' = 2;
+    } else {
+      out' = push_utf8_cp(out, u0);
+      i' = i + 1;
+    };
+  };
+  if st.err == 1 { #embeddedNul } else if st.err != 0 { #invalidUtf16 } else { st.out }
+}
+
+local has_cap(caps: [Utf8String], want: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < caps.len && !found;
+  found' = (caps[i] else #outOfBounds -> "") == want;
+}.found;
+
+local target_raw_intrinsics(
+  target: ArchTarget,
+  profile: RuntimeProfile,
+) -> [ForeignIntrinsicDesc] = match target {
+  #linuxX86_64 -> linux_intrinsics(#x86_64, profile),
+  #linuxAarch64 -> linux_intrinsics(#aarch64, profile),
+  #macosX86_64 -> macos_intrinsics(#x86_64, profile),
+  #macosAarch64 -> macos_intrinsics(#aarch64, profile),
+  #windowsX86_64 -> windows_intrinsics(#x86_64, profile),
+  #windowsAarch64 -> windows_intrinsics(#aarch64, profile),
+  #wasm32Wasip1 -> wasi_intrinsics(profile),
+};
+
+local intrinsic_allowed(d: ForeignIntrinsicDesc, mask: PeSubsystemMask, used_caps: [Utf8String]) -> bool {
+  c = d.requires_cap;
+  if c == "mem" { true } else if c == "threads" { mask.include_threads } else if c == "jit" {
+    mask.include_jit_wx
+  } else if c == "pmu" { mask.include_pmu } else if c == "fs" { mask.include_os_fs } else if c == "net" {
+    mask.include_os_net
+  } else if c == "proc" { mask.include_os_proc } else { has_cap(used_caps, c) }
+}
+
+/// Evaluates compile-time PE runtime tree-shaking for [target], [profile], and [used_caps].
+///
+/// Single-core, kernel-mode, and WASI profiles emit `0` thread symbols and `0` scheduler symbols.
+pe_specialize_runtime(target: ArchTarget, profile: RuntimeProfile, used_caps: [Utf8String]) -> PeRuntimePlan {
+  mask = arch_pe_select_subsystems(
+    target,
+    profile,
+    has_cap(used_caps, "fs"),
+    has_cap(used_caps, "net"),
+    has_cap(used_caps, "proc"),
+  );
+  descs = target_raw_intrinsics(target, profile);
+  st = loop i {
+    initial .syms: [Utf8String] = [];
+    initial .tc = 0;
+    initial .jc = 0;
+    initial .pc = 0;
+    while i < descs.len;
+    d = descs[i]
+      else #outOfBounds -> ForeignIntrinsicDesc(
+        op: "",
+        abi: #sysvX64,
+        library: "",
+        symbol: "",
+        syscall_nr: -1,
+        requires_cap: "",
+        is_async_io: false,
+      );
+    if intrinsic_allowed(d, mask, used_caps) {
+      syms' = syms.push(d.symbol);
+      tc' = tc + (if d.requires_cap == "threads" then 1 else 0);
+      jc' = jc + (if d.requires_cap == "jit" then 1 else 0);
+      pc' = pc + (if d.requires_cap == "pmu" then 1 else 0);
+    };
+  };
+  with_sched = if mask.include_scheduler {
+    st.syms.push(lower_ffi_symbol(target, "zed_rt_work_steal_sched"))
+  } else { st.syms };
+  pruned0: [Utf8String] = [];
+  pruned1 = if !mask.include_threads then pruned0.push("threads") else pruned0;
+  pruned2 = if !mask.include_scheduler then pruned1.push("scheduler") else pruned1;
+  pruned3 = if !mask.include_jit_wx then pruned2.push("jit_wx") else pruned2;
+  pruned4 = if !mask.include_pmu then pruned3.push("pmu") else pruned3;
+  pruned5 = if !mask.include_os_proc then pruned4.push("os_proc") else pruned4;
+  PeRuntimePlan(
+    target:,
+    mask:,
+    emitted_symbols: with_sched,
+    pruned_subsystems: pruned5,
+    thread_symbol_count: st.tc,
+    scheduler_symbol_count: if mask.include_scheduler then 1 else 0,
+    jit_symbol_count: st.jc,
+    pmu_symbol_count: st.pc,
+  )
+}

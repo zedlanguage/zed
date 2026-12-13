@@ -1,0 +1,147 @@
+//! macOS (`x86_64`, `aarch64`) OS intrinsics, leading-`_` Darwin symbol mangling, `MAP_JIT` +
+//! `pthread_jit_write_protect_np` + `sys_icache_invalidate`, `openat(O_NOFOLLOW)` + `fcntl(F_GETPATH)`
+//! step-wise symlink confinement, `kqueue`, `arc4random_buf`, `proc_pid_rusage`, and Apple Silicon `x18` /
+//! `msr DIT, #1` descriptors (`zed/lib/arch/macos.zed`, `PortCaps = []`).
+
+import arch.target.{
+  AbiKind,
+  DoitHardeningDesc,
+  ForeignIntrinsicDesc,
+  IsaKind,
+  PathConfinementPolicy,
+  PmuBackendDesc,
+  RuntimeProfile,
+};
+
+/// macOS `mmap` `MAP_JIT` flag (`0x0800 = 2048`).
+MACOS_MAP_JIT: int = 2048;
+
+/// macOS `openat` `O_NOFOLLOW` flag (`0x0100 = 256`).
+MACOS_O_NOFOLLOW: int = 256;
+
+/// macOS `fcntl` command `F_GETPATH` (`50`).
+MACOS_F_GETPATH: int = 50;
+
+/// macOS `RUSAGE_INFO_V4` selector (`4`, populates `ri_instructions` on Apple Silicon).
+MACOS_RUSAGE_INFO_V4: int = 4;
+
+/// Applies Darwin leading-`_` C ABI symbol mangling.
+macos_mangle_symbol(name: Utf8String) -> Utf8String = "_" ++ name;
+
+/// Returns the macOS step-wise symlink-confined filesystem policy (`openat(O_NOFOLLOW)` +
+/// `fcntl(F_GETPATH)`).
+macos_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
+  mode: "openat(O_NOFOLLOW)+fcntl(F_GETPATH)",
+  open_flags: MACOS_O_NOFOLLOW,
+  resolve_flags: MACOS_F_GETPATH,
+  verify_handle_path: true,
+  reject_symlinks: true,
+  reject_nul: true,
+);
+
+/// Verifies a resolved `F_GETPATH` canonical path stays strictly under [root_prefix] with no symlink hop.
+macos_check_confined_path(root_bytes: [int], resolved_bytes: [int], saw_eloop: bool) -> #ok
+  | #symlinkEscape
+  | #pathTraversal
+  | #invalidPath {
+  rn = root_bytes.len;
+  pn = resolved_bytes.len;
+  if saw_eloop { #symlinkEscape } else if rn == 0 || pn < rn { #pathTraversal } else {
+    has_nul = loop i {
+      initial .found = false;
+      while i < pn && !found;
+      found' = (resolved_bytes[i] else #outOfBounds -> 0) == 0;
+    }.found;
+    if has_nul { #invalidPath } else {
+      pref_ok = loop i {
+        initial .ok = true;
+        while i < rn && ok;
+        ok' = (root_bytes[i] else #outOfBounds -> 0) == (resolved_bytes[i] else #outOfBounds -> 0);
+      }.ok;
+      boundary_ok = pn == rn || (resolved_bytes[rn] else #outOfBounds -> 0) == 47;
+      if pref_ok && boundary_ok then #ok else #pathTraversal
+    }
+  }
+}
+
+/// Returns the macOS hardware DOIT/DIT descriptor for [isa] (`msr DIT, #1` on Apple Silicon).
+macos_doit_desc(isa: IsaKind) -> DoitHardeningDesc = match isa {
+  #aarch64 -> DoitHardeningDesc(
+    supported: true,
+    isa: #aarch64,
+    enable_mnemonic: "msr DIT, #1",
+    disable_mnemonic: "msr DIT, #0",
+    red_zone_disabled: true,
+  ),
+  #x86_64 -> DoitHardeningDesc(
+    supported: true,
+    isa: #x86_64,
+    enable_mnemonic: "wrmsr IA32_UARCH_MISC_CTL, DOIT=1",
+    disable_mnemonic: "wrmsr IA32_UARCH_MISC_CTL, DOIT=0",
+    red_zone_disabled: true,
+  ),
+  #wasm32 -> DoitHardeningDesc(
+    supported: false,
+    isa: #wasm32,
+    enable_mnemonic: "",
+    disable_mnemonic: "",
+    red_zone_disabled: false,
+  ),
+};
+
+/// Queries macOS `proc_pid_rusage` (`ri_instructions` on Apple Silicon), failing closed when disabled/denied.
+macos_pmu_query(isa: IsaKind, profile: RuntimeProfile, rusage_permitted: bool) -> PmuBackendDesc
+  | #pmuUnavailable {
+  if isa == #wasm32 || profile.pmu_mode == #pmuDisabled || !rusage_permitted { #pmuUnavailable } else {
+    PmuBackendDesc(
+      available: true,
+      api_symbol: macos_mangle_symbol("proc_pid_rusage"),
+      counter_kind: if isa == #aarch64 then "ri_instructions" else "ri_cycles",
+      fail_closed_on_unprivileged: true,
+    )
+  }
+}
+
+local mac_desc(
+  op: Utf8String,
+  abi: AbiKind,
+  raw_sym: Utf8String,
+  cap: Utf8String,
+  async_io: bool,
+) -> ForeignIntrinsicDesc = ForeignIntrinsicDesc(
+  op:,
+  abi:,
+  library: "/usr/lib/libSystem.B.dylib",
+  symbol: macos_mangle_symbol(raw_sym),
+  syscall_nr: -1,
+  requires_cap: cap,
+  is_async_io: async_io,
+);
+
+/// Returns PE-specialized macOS (`libSystem.B.dylib`) OS intrinsic descriptors for [isa] and [profile].
+macos_intrinsics(isa: IsaKind, profile: RuntimeProfile) -> [ForeignIntrinsicDesc] {
+  abi = if isa == #aarch64 then #aapcs64Darwin else #sysvX64;
+  base = [
+    mac_desc("vm_alloc", abi, "mmap", "mem", false),
+    mac_desc("fs_open_confined", abi, "openat", "fs", false),
+    mac_desc("fs_getpath", abi, "fcntl", "fs", false),
+    mac_desc("proc_spawn", abi, "posix_spawn", "proc", false),
+    mac_desc("proc_wait", abi, "waitpid", "proc", false),
+    mac_desc("net_poll", abi, "kevent", "net", true),
+    mac_desc("clock_monotonic", abi, "clock_gettime", "clock", false),
+    mac_desc("entropy_random", abi, "arc4random_buf", "random", false),
+  ];
+  with_jit: [ForeignIntrinsicDesc] = if profile.jit_wx_mode != #jitDisabled && !profile.kernel_mode {
+    base
+      .push(mac_desc("jit_wx_toggle", abi, "pthread_jit_write_protect_np", "jit", false))
+      .push(mac_desc("jit_icache_flush", abi, "sys_icache_invalidate", "jit", false))
+  } else { base };
+  with_threads: [ForeignIntrinsicDesc] = if profile.threads_allowed
+    && !profile.single_core
+    && !profile.kernel_mode {
+    with_jit.push(mac_desc("thread_spawn", abi, "pthread_create", "threads", false))
+  } else { with_jit };
+  if profile.pmu_mode != #pmuDisabled {
+    with_threads.push(mac_desc("pmu_rusage", abi, "proc_pid_rusage", "pmu", false))
+  } else { with_threads }
+}

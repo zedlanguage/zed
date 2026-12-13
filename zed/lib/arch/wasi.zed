@@ -1,0 +1,116 @@
+//! WASI (`wasm32-wasip1` / `wasip2`) platform intrinsics, linear-memory `memory.grow`, preopened directory FD
+//! `path_open` capability confinement, single-threaded specialization (zero thread/scheduler code), and
+//! fail-closed `#pmuUnavailable` / `#unsupportedOnTarget` guards (`zed/lib/arch/wasi.zed`, `PortCaps = []`).
+
+import arch.target.{ForeignIntrinsicDesc, PathConfinementPolicy, PmuBackendDesc, RuntimeProfile};
+
+/// WASI linear-memory page size in bytes (`65536`).
+WASI_PAGE_SIZE: int = 65536;
+
+/// WASI `lookupflags` (`0` = do NOT follow symlinks, omitting `LOOKUPFLAGS_SYMLINK_FOLLOW = 1`).
+WASI_LOOKUP_NO_SYMLINKS: int = 0;
+
+/// First valid preopened directory file descriptor in `wasi_snapshot_preview1` (`3`, after stdio `0..=2`).
+WASI_FIRST_PREOPEN_FD: int = 3;
+
+/// Returns the WASI preopened directory FD `path_open` confinement policy.
+wasi_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
+  mode: "wasi::path_open(preopen_fd,LOOKUP_NO_SYMLINKS)",
+  open_flags: 0,
+  resolve_flags: WASI_LOOKUP_NO_SYMLINKS,
+  verify_handle_path: false,
+  reject_symlinks: true,
+  reject_nul: true,
+);
+
+/// Validates a relative path against a WASI preopened directory FD (`preopen_fd >= 3`), rejecting absolute
+/// paths, `..` escapes, symlinks, and embedded NUL bytes.
+wasi_check_preopen_path(preopen_fd: int, rel_bytes: [int], has_symlink_hop: bool) -> #ok
+  | #symlinkEscape
+  | #pathTraversal
+  | #invalidPath {
+  n = rel_bytes.len;
+  if preopen_fd < WASI_FIRST_PREOPEN_FD || n == 0 { #invalidPath } else if (rel_bytes[0]
+    else #outOfBounds -> 0)
+    == 47 { #pathTraversal } else if has_symlink_hop { #symlinkEscape } else {
+    st = loop i {
+      initial .bad_nul = false;
+      initial .bad_dd = false;
+      while i < n && !bad_nul && !bad_dd;
+      b = rel_bytes[i] else #outOfBounds -> 0;
+      bad_nul' = b == 0;
+      prev_sep = i == 0 || (rel_bytes[i - 1] else #outOfBounds -> 0) == 47;
+      next_sep = i + 2 == n || (rel_bytes[i + 2] else #outOfBounds -> 0) == 47;
+      bad_dd' = prev_sep
+        && b == 46
+        && i + 1 < n
+        && (rel_bytes[i + 1] else #outOfBounds -> 0) == 46
+        && next_sep;
+    };
+    if st.bad_nul { #invalidPath } else if st.bad_dd { #pathTraversal } else { #ok }
+  }
+}
+
+/// Hardware PMU counters are unavailable on WASI and always fail closed with `#pmuUnavailable`.
+wasi_pmu_query(_profile: RuntimeProfile) -> PmuBackendDesc | #pmuUnavailable = #pmuUnavailable;
+
+/// Guards native-only operations (`jit_wx`, `proc_spawn`, `raw_syscall`, `threads`) on WASI, failing closed.
+wasi_require_op(op: Utf8String) -> #ok | #unsupportedOnTarget {
+  if op == "vm_grow"
+    || op == "fs_open_confined"
+    || op == "clock_monotonic"
+    || op == "entropy_random"
+    || op == "net_poll" { #ok } else { #unsupportedOnTarget }
+}
+
+/// Returns single-threaded WASI (`wasi_snapshot_preview1`) intrinsic descriptors (zero thread/scheduler ops).
+wasi_intrinsics(_profile: RuntimeProfile) -> [ForeignIntrinsicDesc] {
+  wasi_mod = "wasi_snapshot_preview1";
+  [
+    ForeignIntrinsicDesc(
+      op: "vm_grow",
+      abi: #wasiImport,
+      library: "wasm_core",
+      symbol: "memory.grow",
+      syscall_nr: -1,
+      requires_cap: "mem",
+      is_async_io: false,
+    ),
+    ForeignIntrinsicDesc(
+      op: "fs_open_confined",
+      abi: #wasiImport,
+      library: wasi_mod,
+      symbol: "path_open",
+      syscall_nr: -1,
+      requires_cap: "fs",
+      is_async_io: false,
+    ),
+    ForeignIntrinsicDesc(
+      op: "clock_monotonic",
+      abi: #wasiImport,
+      library: wasi_mod,
+      symbol: "clock_time_get",
+      syscall_nr: -1,
+      requires_cap: "clock",
+      is_async_io: false,
+    ),
+    ForeignIntrinsicDesc(
+      op: "entropy_random",
+      abi: #wasiImport,
+      library: wasi_mod,
+      symbol: "random_get",
+      syscall_nr: -1,
+      requires_cap: "random",
+      is_async_io: false,
+    ),
+    ForeignIntrinsicDesc(
+      op: "net_poll",
+      abi: #wasiImport,
+      library: wasi_mod,
+      symbol: "poll_oneoff",
+      syscall_nr: -1,
+      requires_cap: "net",
+      is_async_io: true,
+    ),
+  ]
+}

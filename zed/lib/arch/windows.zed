@@ -1,0 +1,154 @@
+//! Windows (`x86_64`, `aarch64`) OS intrinsics, Win64 x64 / Windows ARM64 ABI descriptors (`32 B` shadow
+//! space, `x18` TEB reserved, `__chkstk` guard-page probe), `VirtualAlloc`/`VirtualProtect`/`VirtualFree`,
+//! UTF-16 `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` + `GetFinalPathNameByHandleW` prefix-confined FS,
+//! `CreateProcessW`/`CreatePipe`/`GetCommandLineW`/UTF-8 console, Winsock2 (`WSAPoll`/IOCP),
+//! `QueryPerformanceCounter`, `BCryptGenRandom`, `SRWLock`/Win32 threads, and fail-closed cycle/ETW PMU
+//! (`zed/lib/arch/windows.zed`, `PortCaps = []`).
+
+import arch.target.{
+  AbiKind,
+  DoitHardeningDesc,
+  ForeignIntrinsicDesc,
+  IsaKind,
+  PathConfinementPolicy,
+  PmuBackendDesc,
+  RuntimeProfile,
+};
+
+/// Win32 `CreateFileW` flag `FILE_FLAG_OPEN_REPARSE_POINT` (`0x00200000 = 2097152`).
+WIN_FILE_FLAG_OPEN_REPARSE_POINT: int = 2097152;
+
+/// Win32 `GetFinalPathNameByHandleW` flag `VOLUME_NAME_DOS` (`0`).
+WIN_VOLUME_NAME_DOS: int = 0;
+
+/// Win32 UTF-8 console code page (`CP_UTF8 = 65001`).
+WIN_CP_UTF8: int = 65001;
+
+/// Win64 x64 mandatory caller shadow space in bytes (`32`).
+WIN64_SHADOW_SPACE_BYTES: int = 32;
+
+/// Windows `__chkstk` stack-probe page stride in bytes (`4096`).
+WIN_CHKSTK_PAGE_BYTES: int = 4096;
+
+/// Returns the Windows UTF-16 reparse-point-safe capability-confined filesystem policy.
+windows_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
+  mode: "CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)+GetFinalPathNameByHandleW",
+  open_flags: WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+  resolve_flags: WIN_VOLUME_NAME_DOS,
+  verify_handle_path: true,
+  reject_symlinks: true,
+  reject_nul: true,
+);
+
+/// Validates a resolved `GetFinalPathNameByHandleW` UTF-16 code-unit path stays under [root_u16] with no
+/// reparse point or NUL code unit.
+windows_check_confined_path(root_u16: [int], resolved_u16: [int], is_reparse_point: bool) -> #ok
+  | #symlinkEscape
+  | #pathTraversal
+  | #invalidPath {
+  rn = root_u16.len;
+  pn = resolved_u16.len;
+  if is_reparse_point { #symlinkEscape } else if rn == 0 || pn < rn { #pathTraversal } else {
+    has_nul = loop i {
+      initial .found = false;
+      while i < pn && !found;
+      found' = (resolved_u16[i] else #outOfBounds -> 0) == 0;
+    }.found;
+    if has_nul { #invalidPath } else {
+      pref_ok = loop i {
+        initial .ok = true;
+        while i < rn && ok;
+        ok' = (root_u16[i] else #outOfBounds -> 0) == (resolved_u16[i] else #outOfBounds -> 0);
+      }.ok;
+      next_c = resolved_u16[rn] else #outOfBounds -> 0;
+      boundary_ok = pn == rn || next_c == 92 || next_c == 47;
+      if pref_ok && boundary_ok then #ok else #pathTraversal
+    }
+  }
+}
+
+/// Returns the Windows hardware DOIT/DIT descriptor for [isa].
+windows_doit_desc(isa: IsaKind) -> DoitHardeningDesc = match isa {
+  #x86_64 -> DoitHardeningDesc(
+    supported: true,
+    isa: #x86_64,
+    enable_mnemonic: "wrmsr IA32_UARCH_MISC_CTL, DOIT=1",
+    disable_mnemonic: "wrmsr IA32_UARCH_MISC_CTL, DOIT=0",
+    red_zone_disabled: true,
+  ),
+  #aarch64 -> DoitHardeningDesc(
+    supported: true,
+    isa: #aarch64,
+    enable_mnemonic: "msr DIT, #1",
+    disable_mnemonic: "msr DIT, #0",
+    red_zone_disabled: true,
+  ),
+  #wasm32 -> DoitHardeningDesc(
+    supported: false,
+    isa: #wasm32,
+    enable_mnemonic: "",
+    disable_mnemonic: "",
+    red_zone_disabled: false,
+  ),
+};
+
+/// Queries Windows Cycle/ETW PMU backend, failing closed `#pmuUnavailable` when disabled or unprivileged.
+windows_pmu_query(isa: IsaKind, profile: RuntimeProfile, etw_privileged: bool) -> PmuBackendDesc
+  | #pmuUnavailable {
+  if isa == #wasm32 || profile.pmu_mode == #pmuDisabled || !etw_privileged { #pmuUnavailable } else {
+    PmuBackendDesc(
+      available: true,
+      api_symbol: "QueryThreadCycleTime",
+      counter_kind: "ETW_PMC_CYCLES",
+      fail_closed_on_unprivileged: true,
+    )
+  }
+}
+
+local win_desc(
+  op: Utf8String,
+  abi: AbiKind,
+  lib: Utf8String,
+  sym: Utf8String,
+  cap: Utf8String,
+  async_io: bool,
+) -> ForeignIntrinsicDesc = ForeignIntrinsicDesc(
+  op:,
+  abi:,
+  library: lib,
+  symbol: sym,
+  syscall_nr: -1,
+  requires_cap: cap,
+  is_async_io: async_io,
+);
+
+/// Returns PE-specialized Windows Win32/Winsock2/BCrypt intrinsic descriptors for [isa] and [profile].
+windows_intrinsics(isa: IsaKind, profile: RuntimeProfile) -> [ForeignIntrinsicDesc] {
+  abi = if isa == #aarch64 then #aapcs64Win else #win64X64;
+  k32 = "kernel32.dll";
+  base = [
+    win_desc("vm_alloc", abi, k32, "VirtualAlloc", "mem", false),
+    win_desc("vm_protect", abi, k32, "VirtualProtect", "mem", false),
+    win_desc("vm_free", abi, k32, "VirtualFree", "mem", false),
+    win_desc("fs_open_confined", abi, k32, "CreateFileW", "fs", false),
+    win_desc("fs_final_path", abi, k32, "GetFinalPathNameByHandleW", "fs", false),
+    win_desc("proc_spawn", abi, k32, "CreateProcessW", "proc", false),
+    win_desc("proc_pipe", abi, k32, "CreatePipe", "proc", false),
+    win_desc("proc_cmdline", abi, k32, "GetCommandLineW", "proc", false),
+    win_desc("console_utf8", abi, k32, "SetConsoleOutputCP", "stdio", false),
+    win_desc("net_poll", abi, "ws2_32.dll", "WSAPoll", "net", true),
+    win_desc("net_iocp", abi, k32, "CreateIoCompletionPort", "net", true),
+    win_desc("clock_monotonic", abi, k32, "QueryPerformanceCounter", "clock", false),
+    win_desc("entropy_random", abi, "bcrypt.dll", "BCryptGenRandom", "random", false),
+  ];
+  with_threads: [ForeignIntrinsicDesc] = if profile.threads_allowed
+    && !profile.single_core
+    && !profile.kernel_mode {
+    base
+      .push(win_desc("thread_spawn", abi, k32, "CreateThread", "threads", false))
+      .push(win_desc("sync_srwlock", abi, k32, "AcquireSRWLockExclusive", "threads", false))
+  } else { base };
+  if profile.pmu_mode != #pmuDisabled {
+    with_threads.push(win_desc("pmu_cycles", abi, k32, "QueryThreadCycleTime", "pmu", false))
+  } else { with_threads }
+}

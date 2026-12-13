@@ -1,0 +1,165 @@
+//! Linux (`x86_64`, `aarch64`) OS intrinsics, syscall numbers, `openat2(RESOLVE_NO_SYMLINKS)` capability
+//! confinement, Intel DOIT / ARM64 `msr DIT, #1` hardening, and `perf_event_open` PMU descriptors
+//! (`zed/lib/arch/linux.zed`, `PortCaps = []`).
+
+import arch.target.{
+  AbiKind,
+  DoitHardeningDesc,
+  ForeignIntrinsicDesc,
+  IsaKind,
+  PathConfinementPolicy,
+  PmuBackendDesc,
+  RuntimeProfile,
+};
+
+/// Linux `openat2` `resolve` flag: forbid all symlink resolution (`RESOLVE_NO_SYMLINKS = 0x04`).
+LINUX_RESOLVE_NO_SYMLINKS: int = 4;
+
+/// Linux `openat2` `resolve` flag: confine resolution beneath `dirfd` (`RESOLVE_BENEATH = 0x08`).
+LINUX_RESOLVE_BENEATH: int = 8;
+
+/// Linux `openat2` `resolve` flag: treat `dirfd` as root (`RESOLVE_IN_ROOT = 0x10`).
+LINUX_RESOLVE_IN_ROOT: int = 16;
+
+/// Linux `clock_gettime` clock id `CLOCK_MONOTONIC = 1`.
+LINUX_CLOCK_MONOTONIC: int = 1;
+
+/// Linux `O_CLOEXEC` flag (`0x80000`).
+LINUX_O_CLOEXEC: int = 524288;
+
+/// Returns the Linux syscall number for canonical [op] on [isa] (`-1` when libc-only or unsupported).
+linux_syscall_nr(isa: IsaKind, op: Utf8String) -> int = match isa {
+  #x86_64 -> if op == "mmap" { 9 } else if op == "mprotect" { 10 } else if op == "munmap" { 11 } else if op
+    == "openat2" { 437 } else if op == "epoll_create1" { 291 } else if op == "epoll_wait" { 232 } else if op
+    == "clock_gettime" { 228 } else if op == "getrandom" { 318 } else if op == "futex" { 202 } else if op
+    == "perf_event_open" { 298 } else { -1 },
+  #aarch64 -> if op == "mmap" { 222 } else if op == "mprotect" { 226 } else if op == "munmap" {
+    215
+  } else if op == "openat2" { 437 } else if op == "epoll_create1" { 20 } else if op == "epoll_wait" {
+    22
+  } else if op == "clock_gettime" { 113 } else if op == "getrandom" { 278 } else if op == "futex" {
+    98
+  } else if op == "perf_event_open" { 241 } else { -1 },
+  #wasm32 -> -1,
+};
+
+/// Returns the Linux `openat2` capability-confined filesystem policy.
+linux_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
+  mode: "openat2(RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH)",
+  open_flags: LINUX_O_CLOEXEC,
+  resolve_flags: LINUX_RESOLVE_NO_SYMLINKS + LINUX_RESOLVE_BENEATH,
+  verify_handle_path: false,
+  reject_symlinks: true,
+  reject_nul: true,
+);
+
+/// Validates a relative path under Linux `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)` confinement.
+linux_check_path_confined(path_bytes: [int], has_symlink_hop: bool) -> #ok
+  | #symlinkEscape
+  | #pathTraversal
+  | #invalidPath {
+  n = path_bytes.len;
+  if n == 0 { #invalidPath } else if (path_bytes[0] else #outOfBounds -> 0) == 47 {
+    #pathTraversal
+  } else if has_symlink_hop { #symlinkEscape } else {
+    st = loop i {
+      initial .bad_nul = false;
+      initial .bad_dotdot = false;
+      while i < n && !bad_nul && !bad_dotdot;
+      b = path_bytes[i] else #outOfBounds -> 0;
+      bad_nul' = b == 0;
+      prev_sep = i == 0 || (path_bytes[i - 1] else #outOfBounds -> 0) == 47;
+      next_sep = i + 2 == n || (path_bytes[i + 2] else #outOfBounds -> 0) == 47;
+      is_dd = prev_sep
+        && b == 46
+        && i + 1 < n
+        && (path_bytes[i + 1] else #outOfBounds -> 0) == 46
+        && next_sep;
+      bad_dotdot' = is_dd;
+    };
+    if st.bad_nul { #invalidPath } else if st.bad_dotdot { #pathTraversal } else { #ok }
+  }
+}
+
+/// Returns the hardware Data-Independent Timing descriptor for Linux on [isa].
+linux_doit_desc(isa: IsaKind) -> DoitHardeningDesc = match isa {
+  #x86_64 -> DoitHardeningDesc(
+    supported: true,
+    isa: #x86_64,
+    enable_mnemonic: "wrmsr IA32_UARCH_MISC_CTL, DOIT=1",
+    disable_mnemonic: "wrmsr IA32_UARCH_MISC_CTL, DOIT=0",
+    red_zone_disabled: true,
+  ),
+  #aarch64 -> DoitHardeningDesc(
+    supported: true,
+    isa: #aarch64,
+    enable_mnemonic: "msr DIT, #1",
+    disable_mnemonic: "msr DIT, #0",
+    red_zone_disabled: true,
+  ),
+  #wasm32 -> DoitHardeningDesc(
+    supported: false,
+    isa: #wasm32,
+    enable_mnemonic: "",
+    disable_mnemonic: "",
+    red_zone_disabled: false,
+  ),
+};
+
+/// Queries the Linux `perf_event_open` PMU backend, failing closed when disabled or unprivileged.
+linux_pmu_query(isa: IsaKind, profile: RuntimeProfile, perf_event_paranoid: int) -> PmuBackendDesc
+  | #pmuUnavailable {
+  if isa == #wasm32 || profile.pmu_mode == #pmuDisabled || perf_event_paranoid > 2 { #pmuUnavailable } else {
+    PmuBackendDesc(
+      available: true,
+      api_symbol: "perf_event_open",
+      counter_kind: "PERF_COUNT_HW_INSTRUCTIONS",
+      fail_closed_on_unprivileged: true,
+    )
+  }
+}
+
+local lin_desc(
+  op: Utf8String,
+  abi: AbiKind,
+  sym: Utf8String,
+  nr: int,
+  cap: Utf8String,
+  async_io: bool,
+) -> ForeignIntrinsicDesc = ForeignIntrinsicDesc(
+  op:,
+  abi:,
+  library: "libc.so.6",
+  symbol: sym,
+  syscall_nr: nr,
+  requires_cap: cap,
+  is_async_io: async_io,
+);
+
+/// Returns PE-specialized Linux OS intrinsic descriptors for [isa] and [profile].
+linux_intrinsics(isa: IsaKind, profile: RuntimeProfile) -> [ForeignIntrinsicDesc] {
+  abi = if isa == #aarch64 then #aapcs64Linux else #sysvX64;
+  base = [
+    lin_desc("vm_alloc", abi, "mmap", linux_syscall_nr(isa, "mmap"), "mem", false),
+    lin_desc("vm_protect", abi, "mprotect", linux_syscall_nr(isa, "mprotect"), "mem", false),
+    lin_desc("vm_free", abi, "munmap", linux_syscall_nr(isa, "munmap"), "mem", false),
+    lin_desc("fs_open_confined", abi, "openat2", linux_syscall_nr(isa, "openat2"), "fs", false),
+    lin_desc("proc_spawn", abi, "posix_spawn", -1, "proc", false),
+    lin_desc("proc_wait", abi, "waitpid", -1, "proc", false),
+    lin_desc("net_poll", abi, "epoll_wait", linux_syscall_nr(isa, "epoll_wait"), "net", true),
+    lin_desc("clock_monotonic", abi, "clock_gettime", linux_syscall_nr(isa, "clock_gettime"), "clock", false),
+    lin_desc("entropy_random", abi, "getrandom", linux_syscall_nr(isa, "getrandom"), "random", false),
+  ];
+  with_threads: [ForeignIntrinsicDesc] = if profile.threads_allowed
+    && !profile.single_core
+    && !profile.kernel_mode {
+    base
+      .push(lin_desc("thread_spawn", abi, "pthread_create", -1, "threads", false))
+      .push(lin_desc("sync_futex", abi, "futex", linux_syscall_nr(isa, "futex"), "threads", false))
+  } else { base };
+  if profile.pmu_mode != #pmuDisabled {
+    with_threads.push(
+      lin_desc("pmu_open", abi, "perf_event_open", linux_syscall_nr(isa, "perf_event_open"), "pmu", false),
+    )
+  } else { with_threads }
+}

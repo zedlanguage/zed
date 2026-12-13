@@ -1,0 +1,234 @@
+//! Pure-Zed unit tests and negative controls for `zed/lib/arch/` (`PortCaps = []`).
+//!
+//! Verifies all 7 targets (`{linux, macos, windows} x {x86_64, aarch64}` + `wasm32-wasip1`), ABI & Darwin
+//! symbol mangling, Win64 shadow space / `__chkstk`, `x18` reservation, symlink/traversal confinement, UTF-8
+//! <-> UTF-16LE round-trip and lone-surrogate / NUL rejection, PE dead-subsystem pruning (0 thread &
+//! scheduler symbols for single-core / kernel / WASI), and fail-closed `#pmuUnavailable` /
+//! `#unsupportedOnTarget`.
+
+import arch.ffi_bridge.{
+  lower_ffi_call,
+  lower_ffi_symbol,
+  pe_specialize_runtime,
+  utf16le_to_utf8_checked,
+  utf8_to_utf16le_checked,
+};
+
+import arch.linux.{
+  linux_check_path_confined,
+  linux_doit_desc,
+  linux_fs_confinement,
+  linux_pmu_query,
+  linux_syscall_nr,
+};
+
+import arch.macos.{
+  MACOS_F_GETPATH,
+  MACOS_MAP_JIT,
+  MACOS_O_NOFOLLOW,
+  macos_check_confined_path,
+  macos_doit_desc,
+  macos_fs_confinement,
+  macos_pmu_query,
+};
+
+import arch.target.{
+  arch_all_targets,
+  arch_default_profile,
+  arch_kernel_profile,
+  arch_single_core_profile,
+  arch_target_info,
+};
+
+import arch.wasi.{wasi_check_preopen_path, wasi_fs_confinement, wasi_pmu_query, wasi_require_op};
+
+import arch.windows.{
+  WIN_CP_UTF8,
+  WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+  windows_check_confined_path,
+  windows_doit_desc,
+  windows_fs_confinement,
+  windows_pmu_query,
+};
+
+local seq_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ok' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+    }.ok
+  }
+}
+
+/// Verifies all 7 targets, ABI profiles, `x18` reservation, Darwin `_` mangling, Win64 shadow space &
+/// `__chkstk`.
+test_arch_seven_targets_and_abi_lowering() -> bool {
+  ts = arch_all_targets();
+  i_lx64 = arch_target_info(#linuxX86_64);
+  i_la64 = arch_target_info(#linuxAarch64);
+  i_mx64 = arch_target_info(#macosX86_64);
+  i_ma64 = arch_target_info(#macosAarch64);
+  i_wx64 = arch_target_info(#windowsX86_64);
+  i_wa64 = arch_target_info(#windowsAarch64);
+  i_wasi = arch_target_info(#wasm32Wasip1);
+  c_lx64 = lower_ffi_call(#linuxX86_64, "openat2", 128);
+  c_mx64 = lower_ffi_call(#macosX86_64, "kqueue", 128);
+  c_ma64 = lower_ffi_call(#macosAarch64, "pthread_jit_write_protect_np", 16384);
+  c_wx64 = lower_ffi_call(#windowsX86_64, "CreateFileW", 4096);
+  c_wa64 = lower_ffi_call(#windowsAarch64, "VirtualAlloc", 4096);
+  c_wasi = lower_ffi_call(#wasm32Wasip1, "path_open", 4096);
+  ts.len == 7
+    && i_lx64.id == "linux-x86_64"
+    && !i_la64.x18_reserved
+    && i_ma64.x18_reserved
+    && i_wa64.x18_reserved
+    && i_ma64.page_size == 16384
+    && i_wasi.page_size == 65536
+    && i_wasi.pointer_bytes == 4
+    && c_lx64.mangled_symbol == "openat2"
+    && c_lx64.arg_gpr_regs.len == 6
+    && c_mx64.mangled_symbol == "_kqueue"
+    && c_ma64.mangled_symbol == "_pthread_jit_write_protect_np"
+    && c_ma64.x18_reserved
+    && c_ma64.needs_chkstk
+    && c_wx64.shadow_space_bytes == 32
+    && c_wx64.arg_gpr_regs.len == 4
+    && c_wx64.needs_chkstk
+    && c_wx64.word16_indirect
+    && c_wa64.x18_reserved
+    && c_wa64.needs_chkstk
+    && c_wasi.mangled_symbol == "wasi_snapshot_preview1::path_open"
+    && !c_wasi.needs_chkstk
+    && lower_ffi_symbol(#macosAarch64, "mmap") == "_mmap"
+    && linux_syscall_nr(#x86_64, "openat2") == 437
+    && linux_syscall_nr(#aarch64, "mmap") == 222
+    && MACOS_MAP_JIT == 2048
+    && WIN_CP_UTF8 == 65001
+    && linux_doit_desc(#aarch64).enable_mnemonic == "msr DIT, #1"
+    && macos_doit_desc(#aarch64).enable_mnemonic == "msr DIT, #1"
+    && windows_doit_desc(#x86_64).red_zone_disabled
+    && i_mx64.symbol_prefix == "_"
+    && i_wx64.shadow_space_bytes == 32
+}
+
+/// Verifies capability-confined FS rejects symlink escapes, `..` traversal, absolute paths, and NUL bytes.
+test_arch_fs_confinement_and_symlink_rejection() -> bool {
+  // "a/b.txt" = [97, 47, 98, 46, 116, 120, 116]; "../x" = [46, 46, 47, 120]; "/etc" = [47, 101, 116, 99]
+  ok_rel = [97, 47, 98, 46, 116, 120, 116];
+  bad_dd = [46, 46, 47, 120];
+  bad_abs = [47, 101, 116, 99];
+  bad_nul = [97, 0, 98];
+  lin_ok = linux_fs_confinement().resolve_flags == 12
+    && linux_check_path_confined(ok_rel, false) == #ok
+    && linux_check_path_confined(ok_rel, true) == #symlinkEscape
+    && linux_check_path_confined(bad_dd, false) == #pathTraversal
+    && linux_check_path_confined(bad_abs, false) == #pathTraversal
+    && linux_check_path_confined(bad_nul, false) == #invalidPath;
+  // macOS: root "/app" ([47,97,112,112]), child "/app/x", sibling escape "/app2/x"
+  mac_root = [47, 97, 112, 112];
+  mac_ok = macos_fs_confinement().open_flags == MACOS_O_NOFOLLOW
+    && macos_fs_confinement().resolve_flags == MACOS_F_GETPATH
+    && macos_check_confined_path(mac_root, [47, 97, 112, 112, 47, 120], false) == #ok
+    && macos_check_confined_path(mac_root, [47, 97, 112, 112, 47, 120], true) == #symlinkEscape
+    && macos_check_confined_path(mac_root, [47, 97, 112, 112, 50, 47, 120], false) == #pathTraversal;
+  // Windows UTF-16: root "C:\app" ([67,58,92,97,112,112])
+  win_root = [67, 58, 92, 97, 112, 112];
+  win_ok = windows_fs_confinement().open_flags == WIN_FILE_FLAG_OPEN_REPARSE_POINT
+    && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 92, 120], false) == #ok
+    && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 92, 120], true) == #symlinkEscape
+    && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 50, 92, 120], false)
+      == #pathTraversal;
+  wasi_ok = wasi_fs_confinement().reject_symlinks
+    && wasi_check_preopen_path(3, ok_rel, false) == #ok
+    && wasi_check_preopen_path(2, ok_rel, false) == #invalidPath
+    && wasi_check_preopen_path(3, ok_rel, true) == #symlinkEscape
+    && wasi_check_preopen_path(3, bad_dd, false) == #pathTraversal
+    && wasi_check_preopen_path(3, bad_abs, false) == #pathTraversal;
+  lin_ok && mac_ok && win_ok && wasi_ok
+}
+
+/// Verifies UTF-8 <-> UTF-16LE Windows path round-trip (ASCII, BMP, surrogate pair) and rejects lone
+/// surrogates / NUL.
+test_arch_utf8_utf16le_codec_and_negative_controls() -> bool {
+  // "C:\é😀" -> ASCII 'C' ':' '\' + U+00E9 (0xC3 0xA9) + U+1F600 (0xF0 0x9F 0x98 0x80)
+  src = [67, 58, 92, 195, 169, 240, 159, 152, 128];
+  want_u16 = [67, 58, 92, 233, 55357, 56832];
+  rt_ok = match utf8_to_utf16le_checked(src) {
+    #embeddedNul -> false,
+    #invalidUtf8 -> false,
+    u16 -> seq_eq(u16, want_u16)
+      && match utf16le_to_utf8_checked(u16) {
+        #embeddedNul -> false,
+        #invalidUtf16 -> false,
+        back -> seq_eq(back, src),
+      },
+  };
+  rej_nul8 = match utf8_to_utf16le_checked([65, 0, 66]) { #embeddedNul -> true, _ -> false };
+  rej_overlong = match utf8_to_utf16le_checked([192, 175]) { #invalidUtf8 -> true, _ -> false };
+  rej_utf8_surr = match utf8_to_utf16le_checked([237, 160, 128]) { #invalidUtf8 -> true, _ -> false };
+  rej_nul16 = match utf16le_to_utf8_checked([65, 0, 66]) { #embeddedNul -> true, _ -> false };
+  rej_lone_hi = match utf16le_to_utf8_checked([55357, 65]) { #invalidUtf16 -> true, _ -> false };
+  rej_lone_lo = match utf16le_to_utf8_checked([56832]) { #invalidUtf16 -> true, _ -> false };
+  rt_ok && rej_nul8 && rej_overlong && rej_utf8_surr && rej_nul16 && rej_lone_hi && rej_lone_lo
+}
+
+/// Verifies PE runtime tree-shaking prunes threads/scheduler for single-core, kernel, and WASI targets.
+test_arch_pe_runtime_pruning_and_fail_closed_pmu() -> bool {
+  caps = ["fs", "clock", "random"];
+  full_lin = pe_specialize_runtime(#linuxX86_64, arch_default_profile(#linuxX86_64), caps);
+  full_mac = pe_specialize_runtime(#macosAarch64, arch_default_profile(#macosAarch64), caps);
+  sc_lin = pe_specialize_runtime(#linuxX86_64, arch_single_core_profile(), caps);
+  kern_a64 = pe_specialize_runtime(#linuxAarch64, arch_kernel_profile(), caps);
+  wasi_p = pe_specialize_runtime(#wasm32Wasip1, arch_default_profile(#wasm32Wasip1), caps);
+  pe_ok = full_lin.thread_symbol_count == 2
+    && full_lin.scheduler_symbol_count == 1
+    && full_mac.jit_symbol_count == 2
+    && sc_lin.thread_symbol_count == 0
+    && sc_lin.scheduler_symbol_count == 0
+    && sc_lin.pmu_symbol_count == 0
+    && kern_a64.thread_symbol_count == 0
+    && kern_a64.scheduler_symbol_count == 0
+    && !kern_a64.mask.include_os_fs
+    && !kern_a64.mask.include_os_proc
+    && wasi_p.thread_symbol_count == 0
+    && wasi_p.scheduler_symbol_count == 0
+    && wasi_p.jit_symbol_count == 0
+    && wasi_p.pmu_symbol_count == 0;
+  // Fail-closed PMU & WASI unsupported-op checks.
+  pmu_ok = match linux_pmu_query(#x86_64, arch_default_profile(#linuxX86_64), 3) {
+    #pmuUnavailable -> true,
+    _ -> false,
+  }
+    && match linux_pmu_query(#x86_64, arch_default_profile(#linuxX86_64), 1) {
+      #pmuUnavailable -> false,
+      d -> d.available,
+    }
+    && match macos_pmu_query(#aarch64, arch_default_profile(#macosAarch64), false) {
+      #pmuUnavailable -> true,
+      _ -> false,
+    }
+    && match macos_pmu_query(#aarch64, arch_default_profile(#macosAarch64), true) {
+      #pmuUnavailable -> false,
+      d -> d.counter_kind == "ri_instructions",
+    }
+    && match windows_pmu_query(#x86_64, arch_default_profile(#windowsX86_64), false) {
+      #pmuUnavailable -> true,
+      _ -> false,
+    }
+    && match wasi_pmu_query(arch_default_profile(#wasm32Wasip1)) { #pmuUnavailable -> true, _ -> false }
+    && wasi_require_op("fs_open_confined") == #ok
+    && wasi_require_op("jit_wx") == #unsupportedOnTarget
+    && wasi_require_op("proc_spawn") == #unsupportedOnTarget
+    && wasi_require_op("threads") == #unsupportedOnTarget;
+  pe_ok && pmu_ok
+}
+
+/// Deterministic composed self-check returning `707` iff every platform/ABI/PE/confinement test passes.
+arch_self_check() -> int {
+  ok = test_arch_seven_targets_and_abi_lowering()
+    && test_arch_fs_confinement_and_symlink_rejection()
+    && test_arch_utf8_utf16le_codec_and_negative_controls()
+    && test_arch_pe_runtime_pruning_and_fail_closed_pmu();
+  if ok then 707 else -1
+}
