@@ -5,7 +5,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_rt::{ObjTag, Word, tag};
-use zed_zir::{ConstVal, PrimOp};
+use zed_zir::{ConstVal, PrimOp, ValueId};
 
 use crate::abi_map::SsaVal;
 use crate::proof_opts::NodeOptInfo;
