@@ -1,0 +1,146 @@
+//! Inline SSA fast paths for `SmallString` and `SmallBytes` (`0..=14 B`) length and byte-indexing operations.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_small_inline.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  box_to_word_ir,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import rt.word_atoms.{tag_int, tag_small_bytes, tag_small_str};
+
+/// Maximum inline byte capacity for `SmallString` and `SmallBytes` (`14`).
+small_inline_cap() -> int = 14;
+
+/// Byte count packed inside `Word::tag` bytes `2..8` (`6`).
+small_tag_bytes() -> int = 6;
+
+/// Byte offset of byte `0` inside `Word::tag` (`2`).
+small_tag_data_off() -> int = 2;
+
+/// Bit shift of the length byte inside `Word::tag` (`8`).
+small_len_shift() -> int = 8;
+
+/// Emits a branchless register extraction of byte [idx_reg] (`0 <= idx < 14`) from an inline `SmallString` or
+/// `SmallBytes` `(wt, wp)` pair.
+extract_small_inline_byte(f: IrFunc, wt: int, wp: int, idx_reg: int) -> (IrFunc, int) {
+  (f1, in_tag) = ir_emit1(f, "icmp_imm", #i8, [idx_reg], small_tag_bytes(), "ult");
+  (f2, src_w) = ir_emit1(f1, "select", #i64, [in_tag, wt, wp], 0, "");
+  (f3, tag_sh) = ir_emit1(f2, "iadd_imm", #i64, [idx_reg], small_tag_data_off(), "");
+  (f4, pay_sh) = ir_emit1(f3, "iadd_imm", #i64, [idx_reg], -small_tag_bytes(), "");
+  (f5, sh_bytes) = ir_emit1(f4, "select", #i64, [in_tag, tag_sh, pay_sh], 0, "");
+  (f6, sh_bits) = ir_emit1(f5, "ishl_imm", #i64, [sh_bytes], 3, "");
+  (f7, shifted) = ir_emit1(f6, "ushr", #i64, [src_w, sh_bits], 0, "");
+  ir_emit1(f7, "band_imm", #i64, [shifted], 255, "")
+}
+
+/// Emits an inline fast path for `StrByteLen` (`expected_kind = tag_small_str()`) or `BytesLen`
+/// (`expected_kind = tag_small_bytes()`), with cold C-ABI fallback to [slow_sym] for heap ropes/bytes,
+/// failure atoms, or `#typeMismatch`.
+emit_small_len_fast(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  base_sv: SsaVal,
+  expected_kind: int,
+  slow_sym: Utf8String,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  (f0, bw) = box_to_word_ir(f, base_sv);
+  (wt, wp) = bw;
+  (f1, fast_blk) = ir_create_block(f0);
+  (f2, slow_blk) = ir_create_block(f1);
+  (f3, merge_blk) = ir_create_block(f2);
+  (f4, mt) = ir_append_block_param(f3, merge_blk, #i64);
+  (f5, mp) = ir_append_block_param(f4, merge_blk, #i64);
+
+  (f6, kind) = ir_emit1(f5, "band_imm", #i64, [wt], 255, "");
+  (f7, is_kind) = ir_emit1(f6, "icmp_imm", #i8, [kind], expected_kind, "eq");
+  (f8, sh_len) = ir_emit1(f7, "ushr_imm", #i64, [wt], small_len_shift(), "");
+  (f9, len_r) = ir_emit1(f8, "band_imm", #i64, [sh_len], 255, "");
+  (f10, len_ok) = ir_emit1(f9, "icmp_imm", #i8, [len_r], small_inline_cap(), "ule");
+  (f11, fast_ok) = ir_emit1(f10, "band", #i8, [is_kind, len_ok], 0, "");
+  f12 = ir_emit0(f11, "brif", #i8, [fast_ok], fast_blk, "slow");
+
+  f13 = ir_seal_block(ir_switch_to_block(f12, fast_blk), fast_blk);
+  (f14, int_tag) = ir_iconst(f13, #i64, tag_int());
+  f15 = ir_emit0(f14, "jump", #i64, [int_tag, len_r], merge_blk, "");
+
+  f16 = ir_seal_block(ir_switch_to_block(f15, slow_blk), slow_blk);
+  (f17, rs) = ir_emit_inst(f16, "call", #i64, [ctx_reg, atoms_reg, wt, wp], 0, slow_sym, 2);
+  st = rs[0] else #outOfBounds -> 0;
+  sp = rs[1] else #outOfBounds -> 0;
+  f18 = ir_emit0(f17, "jump", #i64, [st, sp], merge_blk, "");
+
+  f19 = ir_seal_block(ir_switch_to_block(f18, merge_blk), merge_blk);
+  unbox_from_word_ir(f19, mt, mp, out_repr)
+}
+
+/// Emits an inline fast path for `StrByteAt` (`expected_kind = tag_small_str()`) or `BytesGet`
+/// (`expected_kind = tag_small_bytes()`), checking `0 <= idx < len` and extracting byte `idx` in registers
+/// with cold fallback to [slow_sym].
+emit_small_byte_at_fast(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  base_sv: SsaVal,
+  idx_sv: SsaVal,
+  expected_kind: int,
+  slow_sym: Utf8String,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  (f0, bw) = box_to_word_ir(f, base_sv);
+  (wt, wp) = bw;
+  idx_reg = match idx_sv { #i64Reg(r) -> r, _ -> -1 };
+  if idx_reg < 0 {
+    (fa, iw) = box_to_word_ir(f0, idx_sv);
+    (it, ip) = iw;
+    (fb, rs) = ir_emit_inst(fa, "call", #i64, [ctx_reg, atoms_reg, wt, wp, it, ip], 0, slow_sym, 2);
+    unbox_from_word_ir(fb, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  } else {
+    (f1, fast_blk) = ir_create_block(f0);
+    (f2, slow_blk) = ir_create_block(f1);
+    (f3, merge_blk) = ir_create_block(f2);
+    (f4, mt) = ir_append_block_param(f3, merge_blk, #i64);
+    (f5, mp) = ir_append_block_param(f4, merge_blk, #i64);
+
+    (f6, kind) = ir_emit1(f5, "band_imm", #i64, [wt], 255, "");
+    (f7, is_kind) = ir_emit1(f6, "icmp_imm", #i8, [kind], expected_kind, "eq");
+    (f8, sh_len) = ir_emit1(f7, "ushr_imm", #i64, [wt], small_len_shift(), "");
+    (f9, len_r) = ir_emit1(f8, "band_imm", #i64, [sh_len], 255, "");
+    (f10, len_ok) = ir_emit1(f9, "icmp_imm", #i8, [len_r], small_inline_cap(), "ule");
+    (f11, in_b) = ir_emit1(f10, "icmp", #i8, [idx_reg, len_r], 0, "ult");
+    (f12, k_and_l) = ir_emit1(f11, "band", #i8, [is_kind, len_ok], 0, "");
+    (f13, fast_ok) = ir_emit1(f12, "band", #i8, [k_and_l, in_b], 0, "");
+    f14 = ir_emit0(f13, "brif", #i8, [fast_ok], fast_blk, "slow");
+
+    f15 = ir_seal_block(ir_switch_to_block(f14, fast_blk), fast_blk);
+    (f16, byte_v) = extract_small_inline_byte(f15, wt, wp, idx_reg);
+    (f17, int_tag) = ir_iconst(f16, #i64, tag_int());
+    f18 = ir_emit0(f17, "jump", #i64, [int_tag, byte_v], merge_blk, "");
+
+    f19 = ir_seal_block(ir_switch_to_block(f18, slow_blk), slow_blk);
+    (f20, it) = ir_iconst(f19, #i64, tag_int());
+    (f21, rs) = ir_emit_inst(f20, "call", #i64, [ctx_reg, atoms_reg, wt, wp, it, idx_reg], 0, slow_sym, 2);
+    st = rs[0] else #outOfBounds -> 0;
+    sp = rs[1] else #outOfBounds -> 0;
+    f22 = ir_emit0(f21, "jump", #i64, [st, sp], merge_blk, "");
+
+    f23 = ir_seal_block(ir_switch_to_block(f22, merge_blk), merge_blk);
+    unbox_from_word_ir(f23, mt, mp, out_repr)
+  }
+}
+
+/// Returns `true` when [tag] identifies a `SmallString` or `SmallBytes` inline kind.
+is_small_inline_kind(kind: int) -> bool = kind == tag_small_str() || kind == tag_small_bytes();

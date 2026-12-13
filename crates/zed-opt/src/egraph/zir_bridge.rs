@@ -17,9 +17,16 @@
 
 mod emit;
 mod lower;
+pub mod subdag;
+mod subdag_lower;
 
 pub use emit::{emit_extracted_to_zir_module, splice_extracted_funcs_into_module};
 pub use lower::lower_zir_func_to_egraph;
+pub use subdag::{
+    PureSubdag, SubdagConfig, SubdagReplacement, collect_nested_regions,
+    extract_pure_subdags_in_region,
+};
+pub use subdag_lower::{lower_pure_subdag_to_egraph, splice_extracted_subdags_into_module};
 
 use thiserror::Error;
 use zed_hash::Digest;

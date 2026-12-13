@@ -17,7 +17,7 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScalarTy {
+pub(super) enum ScalarTy {
     Int,
     Bool,
     F64,
@@ -26,9 +26,9 @@ enum ScalarTy {
 }
 
 #[derive(Default)]
-struct LowerEnv {
-    vals: FastHashMap<ValueId, (EClassId, ScalarTy)>,
-    const_ints: FastHashMap<ValueId, Int>,
+pub(super) struct LowerEnv {
+    pub(super) vals: FastHashMap<ValueId, (EClassId, ScalarTy)>,
+    pub(super) const_ints: FastHashMap<ValueId, Int>,
 }
 
 type AcTreeAnalysis = (
@@ -53,7 +53,10 @@ pub(super) fn resolve_single_result_func(
     Ok((fdef, region))
 }
 
-fn checked_scalar_ty(module: &ZirModule, vid: ValueId) -> Result<ScalarTy, ZirBridgeError> {
+pub(super) fn checked_scalar_ty(
+    module: &ZirModule,
+    vid: ValueId,
+) -> Result<ScalarTy, ZirBridgeError> {
     let Some(fact) = module.edge_facts.get(vid.0 as usize) else {
         return Err(ZirBridgeError::UnsupportedNode {
             detail: "missing edge fact",
@@ -204,7 +207,7 @@ fn analyze_ac_trees(
     Ok((uses, ac_defs, same_op_uses))
 }
 
-const fn classify_pure_ac_op(
+pub(super) const fn classify_pure_ac_op(
     op: PrimOp,
     ta: ScalarTy,
     tb: ScalarTy,
@@ -222,7 +225,7 @@ const fn classify_pure_ac_op(
     }
 }
 
-fn collect_maximal_ac_leaves(
+pub(super) fn collect_maximal_ac_leaves(
     root: ValueId,
     op: EAcOp,
     ac_defs: &FastHashMap<ValueId, (EAcOp, [ValueId; 2])>,
@@ -268,7 +271,7 @@ fn collect_maximal_ac_leaves(
     Ok(leaves)
 }
 
-fn lower_const_node(
+pub(super) fn lower_const_node(
     module: &ZirModule,
     const_id: zed_zir::ConstId,
     out_vid: ValueId,
@@ -295,7 +298,7 @@ fn lower_const_node(
     }
 }
 
-fn lower_prim_node(
+pub(super) fn lower_prim_node(
     op: PrimOp,
     ins: &[ValueId],
     out_ty: ScalarTy,

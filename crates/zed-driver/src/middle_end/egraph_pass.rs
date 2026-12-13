@@ -21,7 +21,7 @@ use zed_opt::newton_fix::NewtonConfig;
 use zed_verify::egraph_verify::{
     CertLawFlags, CertSort, EGraphCert, EGraphVerifyReport, VerifyPolicy, verify_egraph_cert,
 };
-use zed_zir::{FuncDef, FuncId, NodeKind, PrimOp, Region, ZirModule, ZirType};
+use zed_zir::{FuncDef, FuncId, Region, ZirModule, ZirType};
 
 pub use super::egraph_newton::solve_egraph_newton_costs;
 use super::egraph_newton::splice_and_verify_boundaries;
@@ -165,7 +165,7 @@ pub fn egraph_pass_with_config(
 ) -> Result<EGraphPassOutput, DriverError> {
     let (mut funcs, mut merges, mut cryptosafe_skipped, mut newton_sccs) = (0usize, 0usize, 0, 0);
     let mut certs = Vec::new();
-    let mut replacements: Vec<(FuncId, ExtractedDag)> = Vec::new();
+    let (mut replacements, mut subdag_cands) = (Vec::new(), Vec::new());
     let mut is_cs = vec![false; module.funcs.len()];
     for &cf in &module.cryptosafe_funcs {
         if let Some(slot) = is_cs.get_mut(cf.0 as usize) {
@@ -178,23 +178,37 @@ pub fn egraph_pass_with_config(
             cryptosafe_skipped += 1;
             continue;
         }
-        let Some((entry, extracted, should_replace)) =
+        if let Some((entry, extracted, should_replace)) =
             converge_single_func_cs(module, fid, cs, cfg, interner)?
-        else {
-            continue;
-        };
-        funcs += 1;
-        merges += entry.rule_merges;
-        newton_sccs += entry.newton_sccs;
-        certs.push(entry);
-        if should_replace {
-            replacements.push((fid, extracted));
+        {
+            funcs += 1;
+            merges += entry.rule_merges;
+            newton_sccs += entry.newton_sccs;
+            certs.push(entry);
+            if should_replace {
+                replacements.push((fid, extracted));
+            }
+        } else {
+            subdag_cands.push((fid, cs));
         }
     }
-    let replaced_funcs = replacements.len();
-    let spliced = (!replacements.is_empty())
+    let mut replaced_funcs = replacements.len();
+    let mut spliced = (!replacements.is_empty())
         .then(|| splice_and_verify_boundaries(module, &replacements, interner))
         .transpose()?;
+    let base_ref = spliced.as_ref().unwrap_or(module);
+    let mut acc = super::egraph_subdag::SubdagAccum {
+        funcs: &mut funcs,
+        merges: &mut merges,
+        replaced_funcs: &mut replaced_funcs,
+        newton_sccs: &mut newton_sccs,
+        certs: &mut certs,
+    };
+    if let Some(sd_mod) =
+        super::egraph_subdag::run_subdag_pass(base_ref, &subdag_cands, cfg, interner, &mut acc)?
+    {
+        spliced = Some(sd_mod);
+    }
     Ok(EGraphPassOutput {
         funcs,
         merges,
@@ -228,10 +242,10 @@ pub fn check_egraph_cert_with_policy(
 }
 
 pub(super) struct SaturatedFunc {
-    rules: Vec<EGraphRewriteRule>,
-    saturation: SaturationReport,
-    extracted: ExtractedDag,
-    newton_sccs: usize,
+    pub(super) rules: Vec<EGraphRewriteRule>,
+    pub(super) saturation: SaturationReport,
+    pub(super) extracted: ExtractedDag,
+    pub(super) newton_sccs: usize,
 }
 
 struct FuncConvergeCtx<'a> {
@@ -391,7 +405,7 @@ fn certify_and_emit(
         || extracted_ops < fctx.region.nodes.len()
         || (!result_is_float
             && !verify_report.root_is_float
-            && region_has_ac_op(fctx.module, fctx.region));
+            && super::egraph_subdag::region_has_ac_op(fctx.module, fctx.region));
 
     let entry = EGraphCertEntry {
         func_id: fctx.fid,
@@ -423,7 +437,7 @@ fn collect_secret_params(
     secrets
 }
 
-fn build_cert_and_policy(
+pub(super) fn build_cert_and_policy(
     cfg: &EGraphPassConfig,
     param_types: &[ZirType],
     secret_params: &[u32],
@@ -472,18 +486,6 @@ pub(super) fn derive_var_sorts(param_types: &[ZirType]) -> Vec<(u32, CertSort)> 
             u32::try_from(i).ok().map(|v| (v, s))
         })
         .collect()
-}
-
-fn region_has_ac_op(module: &ZirModule, region: &Region) -> bool {
-    use PrimOp::{Add, And, BitAnd, BitOr, BitXor, Mul, Or};
-    region.nodes.iter().any(|&nid| {
-        module.nodes.get(nid).is_some_and(|n| {
-            matches!(
-                n.kind,
-                NodeKind::Prim(Add | Mul | BitAnd | BitOr | BitXor | And | Or)
-            )
-        })
-    })
 }
 
 pub(crate) fn egraph_err(err: &dyn std::fmt::Display) -> DriverError {

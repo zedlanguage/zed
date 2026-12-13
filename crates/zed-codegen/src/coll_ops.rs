@@ -8,16 +8,19 @@ mod ssa_type_test;
 use cranelift_codegen::ir::{InstBuilder, Type, types};
 use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
+use zed_rt::tag;
 use zed_zir::{NodeId, PrimOp, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
 use crate::match_gen::interval_set::{emit_interval_set_pack, emit_test_interval_set_ssa};
+use crate::ssa_flat_map::{emit_flat_map_get_fast, emit_flat_map_len_fast};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_restitute::{
     emit_array_push_fast, emit_array_set_fast, try_emit_pvec_pop_restitute,
 };
+use crate::ssa_small_inline::{emit_small_byte_at_fast, emit_small_len_fast};
 use crate::{rt_coll, rt_coll_map, rt_coll_seq};
 
 /// Declared Cranelift `FuncId` handles for `R3-01` collection runtime shims.
@@ -287,10 +290,11 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
         PrimOp::ArraySet => emit_array_set_fast(fl, nid, inputs, out_repr, elide_bounds),
         PrimOp::ArrayConcat => emit_w2(fl, c.pvec_concat, inputs, out_repr),
         PrimOp::MapMake => emit_pack(fl, c.pmap_make, inputs),
-        PrimOp::MapGet => emit_w2(fl, c.pmap_get, inputs, out_repr),
+        PrimOp::MapGet => emit_flat_map_get_fast(fl, inputs, c.pmap_get, out_repr),
         PrimOp::MapSet => emit_w3(fl, c.pmap_set, inputs, out_repr),
         PrimOp::MapRemove => emit_w2(fl, c.pmap_remove, inputs, out_repr),
-        PrimOp::MapLen | PrimOp::SetLen => emit_w1(fl, fl.mctx.rt.len, inputs, out_repr),
+        PrimOp::MapLen => emit_flat_map_len_fast(fl, inputs, out_repr),
+        PrimOp::SetLen => emit_w1(fl, fl.mctx.rt.len, inputs, out_repr),
         PrimOp::BytesLen => crate::ssa_bytes_fast::emit_bytes_len_fast(fl, inputs, out_repr),
         PrimOp::RangeLen => emit_w1_flag(fl, c.pmap_extract, inputs, 2, out_repr),
         PrimOp::MapContains | PrimOp::SetContains => emit_w2(fl, c.pmap_contains, inputs, out_repr),

@@ -448,3 +448,40 @@ impl RtHeap {
         self.flat_map_to_pmap_inner(map)
     }
 }
+
+/// Byte size of one inline [`FlatMapSlot`] entry (`40` bytes).
+pub const FLAT_MAP_SLOT_SIZE: usize = std::mem::size_of::<FlatMapSlot>();
+/// Byte offset of `FlatMapSlot::hash` (`0`).
+pub const FLAT_MAP_SLOT_HASH_OFF: usize = std::mem::offset_of!(FlatMapSlot, hash);
+/// Byte offset of `FlatMapSlot::key` (`8`).
+pub const FLAT_MAP_SLOT_KEY_OFF: usize = std::mem::offset_of!(FlatMapSlot, key);
+/// Byte offset of `FlatMapSlot::val` (`24`).
+pub const FLAT_MAP_SLOT_VAL_OFF: usize = std::mem::offset_of!(FlatMapSlot, val);
+/// Byte offset of `RcHeader::len` (`12`) inside an [`ObjTag::FlatMap`] object.
+pub const FLAT_MAP_HDR_LEN_OFF: usize = std::mem::offset_of!(RcHeader, len);
+/// Byte offset of `RcHeader::cap` (`16`) inside an [`ObjTag::FlatMap`] object.
+pub const FLAT_MAP_HDR_CAP_OFF: usize = std::mem::offset_of!(RcHeader, cap);
+/// Byte offset of the first [`FlatMapSlot`] after [`RcHeader`] (`24`).
+pub const FLAT_MAP_SLOTS_OFF: usize = std::mem::size_of::<RcHeader>();
+/// Canonical 64-bit hash seed for `Int` keys (matches `map_fast_hash::H_INT`).
+pub const FLAT_MAP_H_INT: u64 = 0xa409_3822_299f_31d0;
+/// Canonical 64-bit hash seed for `SmallString`/`Rope` keys (matches `map_fast_hash::H_STR`).
+pub const FLAT_MAP_H_STR: u64 = 0xbe54_66cf_34e9_0c6c;
+/// Canonical 64-bit multiplicative mixer constant (matches `map_fast_hash::H_MUL`).
+pub const FLAT_MAP_H_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+/// Canonical 64-bit FNV-1a prime for byte streaming (matches `map_fast_hash`).
+pub const FLAT_MAP_FNV_PRIME: u64 = 0x0100_0000_01b3;
+/// Canonical SplitMix64 finalizer constants (matches `map_fast_hash::mix64`).
+pub const FLAT_MAP_MIX1: u64 = 0xbf58_476d_1ce4_e5b9;
+/// Second SplitMix64 finalizer multiplier.
+pub const FLAT_MAP_MIX2: u64 = 0x94d0_49bb_1331_11eb;
+
+const _: () = {
+    assert!(FLAT_MAP_SLOT_SIZE == 40);
+    assert!(FLAT_MAP_SLOT_HASH_OFF == 0);
+    assert!(FLAT_MAP_SLOT_KEY_OFF == 8);
+    assert!(FLAT_MAP_SLOT_VAL_OFF == 24);
+    assert!(FLAT_MAP_HDR_LEN_OFF == 12);
+    assert!(FLAT_MAP_HDR_CAP_OFF == 16);
+    assert!(FLAT_MAP_SLOTS_OFF == 24);
+};

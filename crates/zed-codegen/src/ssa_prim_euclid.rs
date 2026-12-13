@@ -349,6 +349,7 @@ pub(crate) fn try_emit_small_word_eq<M: Module>(
     let slow_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
     let merge_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_blk);
     fl.builder.append_block_param(merge_blk, types::I8);
     fl.builder.ins().brif(fast, fast_blk, &[], slow_blk, &[]);
 

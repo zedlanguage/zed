@@ -6,6 +6,7 @@
 
 mod egraph_newton;
 pub mod egraph_pass;
+mod egraph_subdag;
 mod guard;
 pub mod reactive_pass;
 pub mod reactive_remarks;

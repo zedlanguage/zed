@@ -1,0 +1,194 @@
+//! Pure scalar sub-DAG e-graph saturation, independent `Grade::Proved`
+//! certificate replay, and in-place splicing inside `Theta` loop bodies and
+//! `Gamma` branch regions for [`super::egraph_pass`].
+
+#![forbid(unsafe_code)]
+
+use zed_intern::Interner;
+use zed_opt::egraph::EGraph;
+use zed_opt::egraph::cert::emit_egraph_cert_for_extracted;
+use zed_opt::egraph::zir_bridge::{
+    PureSubdag, SubdagConfig, SubdagReplacement, ZirBridgeError, collect_nested_regions,
+    emit_extracted_to_zir_module, extract_pure_subdags_in_region, lower_pure_subdag_to_egraph,
+    splice_extracted_subdags_into_module,
+};
+use zed_opt::egraph::{ExtractedDag, ExtractedNode};
+use zed_span::Span;
+use zed_zir::{FuncId, NodeKind, PrimOp, Region, ZirModule, ZirType, validate_module};
+
+use super::egraph_pass::{
+    EGraphCertEntry, EGraphPassConfig, build_cert_and_policy, check_egraph_cert_with_policy,
+    egraph_err, egraph_err_val, is_skippable_egraph_err, saturate_and_extract,
+};
+use crate::DriverError;
+
+/// Mutable accumulators updated by [`run_subdag_pass`].
+pub(super) struct SubdagAccum<'a> {
+    pub(super) funcs: &'a mut usize,
+    pub(super) merges: &'a mut usize,
+    pub(super) replaced_funcs: &'a mut usize,
+    pub(super) newton_sccs: &'a mut usize,
+    pub(super) certs: &'a mut Vec<EGraphCertEntry>,
+}
+
+struct PendingSubdag {
+    subdag: PureSubdag,
+    extracted: ExtractedDag,
+    span: Span,
+}
+
+/// Runs bounded pure scalar sub-DAG e-graph convergence over `candidates`
+/// (functions containing `Theta`/`Gamma` or non-flat ops skipped by whole-func
+/// lowering) and splices all independently verified improvements into `module`.
+pub(super) fn run_subdag_pass(
+    module: &ZirModule,
+    candidates: &[(FuncId, bool)],
+    cfg: &EGraphPassConfig,
+    interner: &Interner,
+    acc: &mut SubdagAccum<'_>,
+) -> Result<Option<ZirModule>, DriverError> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let sd_cfg = SubdagConfig::default();
+    let mut pending: Vec<PendingSubdag> = Vec::new();
+    let mut touched_funcs = 0usize;
+
+    for &(fid, is_cryptosafe) in candidates {
+        let Some(fdef) = module.funcs.get(fid) else {
+            continue;
+        };
+        let regions = collect_nested_regions(module, fdef.body, sd_cfg.max_regions_per_func);
+        let mut func_improved = false;
+        for rid in regions {
+            let subdags = extract_pure_subdags_in_region(module, rid, sd_cfg);
+            for sd in subdags {
+                let Some((entry, extracted)) =
+                    converge_one_subdag(module, fid, fdef.name, is_cryptosafe, &sd, cfg, interner)?
+                else {
+                    continue;
+                };
+                *acc.merges += entry.rule_merges;
+                *acc.newton_sccs += entry.newton_sccs;
+                acc.certs.push(entry);
+                pending.push(PendingSubdag {
+                    subdag: sd,
+                    extracted,
+                    span: fdef.span,
+                });
+                func_improved = true;
+            }
+        }
+        if func_improved {
+            *acc.funcs += 1;
+            touched_funcs += 1;
+        }
+    }
+
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let repls: Vec<SubdagReplacement<'_>> = pending
+        .iter()
+        .map(|p| SubdagReplacement {
+            region: p.subdag.region,
+            root_node: p.subdag.root_node,
+            root_value: p.subdag.root_value,
+            root_type: p.subdag.root_type.clone(),
+            var_values: p.subdag.var_values.clone(),
+            var_types: p.subdag.var_types.clone(),
+            extracted: &p.extracted,
+            span: p.span,
+        })
+        .collect();
+    let spliced =
+        splice_extracted_subdags_into_module(module, &repls, interner).map_err(egraph_err_val)?;
+    validate_module(&spliced).map_err(egraph_err_val)?;
+    *acc.replaced_funcs += touched_funcs;
+    Ok(Some(spliced))
+}
+
+fn converge_one_subdag(
+    module: &ZirModule,
+    fid: FuncId,
+    fn_name: zed_intern::SymId,
+    is_cryptosafe: bool,
+    sd: &PureSubdag,
+    cfg: &EGraphPassConfig,
+    interner: &Interner,
+) -> Result<Option<(EGraphCertEntry, ExtractedDag)>, DriverError> {
+    let mut eg = EGraph::with_capacity(sd.node_ids.len() * 4 + 16, cfg.converge.limits)
+        .map_err(egraph_err_val)?;
+    let root = match lower_pure_subdag_to_egraph(module, sd, &mut eg, is_cryptosafe) {
+        Ok(r) => r,
+        Err(err) if is_skippable_egraph_err(&err) => return Ok(None),
+        Err(err) => return Err(egraph_err(&err)),
+    };
+    if let Err(err) = eg.rebuild() {
+        let bridge = ZirBridgeError::EGraph(err);
+        if is_skippable_egraph_err(&bridge) {
+            return Ok(None);
+        }
+        return Err(egraph_err(&bridge));
+    }
+
+    let result_is_float = matches!(sd.root_type, ZirType::F64 | ZirType::F32);
+    let sat = saturate_and_extract(&mut eg, root, result_is_float, cfg)?;
+    let extracted_ops = sat
+        .extracted
+        .nodes
+        .iter()
+        .filter(|n| !matches!(n, ExtractedNode::Var(_)))
+        .count();
+    let improved = sat.saturation.total_merges > 0 || extracted_ops < sd.node_ids.len();
+    if !improved {
+        return Ok(None);
+    }
+
+    let secret_vars: Vec<u32> = if is_cryptosafe {
+        (0..sd.var_values.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (cert_cfg, policy) = build_cert_and_policy(cfg, &sd.var_types, &secret_vars);
+    let cert = emit_egraph_cert_for_extracted(&eg, root, &sat.extracted, &sat.rules, &cert_cfg)
+        .map_err(egraph_err_val)?;
+    let verify_report = check_egraph_cert_with_policy(&cert, &policy)?;
+    let (_canon_mod, canonical_digest) = emit_extracted_to_zir_module(
+        &sat.extracted,
+        fn_name,
+        &sd.var_types,
+        &sd.root_type,
+        interner,
+    )
+    .map_err(egraph_err_val)?;
+
+    let entry = EGraphCertEntry {
+        func_id: fid,
+        func_name: interner.resolve_or_empty(fn_name).to_owned(),
+        is_cryptosafe,
+        rule_merges: sat.saturation.rule_merges,
+        total_merges: sat.saturation.total_merges,
+        newton_sccs: sat.newton_sccs,
+        root_tree_cost: sat.extracted.total_tree_cost,
+        root_dag_cost: sat.extracted.total_dag_cost,
+        canonical_digest,
+        cert,
+        verify_report,
+    };
+    Ok(Some((entry, sat.extracted)))
+}
+
+pub(super) fn region_has_ac_op(module: &ZirModule, region: &Region) -> bool {
+    use PrimOp::{Add, And, BitAnd, BitOr, BitXor, Mul, Or};
+    region.nodes.iter().any(|&nid| {
+        module.nodes.get(nid).is_some_and(|n| {
+            matches!(
+                n.kind,
+                NodeKind::Prim(Add | Mul | BitAnd | BitOr | BitXor | And | Or)
+            )
+        })
+    })
+}

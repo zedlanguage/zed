@@ -9,8 +9,8 @@ use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_zir::hash::{hash_const, hash_prim_op};
 use zed_zir::{
-    ConstVal, EdgeFact, FuncId, IdSpan, ModuleBuilder, Node, NodeKind, ParamSpec, PrimOp, RegionId,
-    ValueDef, ValueId, ValueOrigin, ZirModule, ZirType, alpha_hash_module,
+    ConstVal, EdgeFact, FuncId, IdSpan, ModuleBuilder, Node, NodeId, NodeKind, ParamSpec, PrimOp,
+    RegionId, ValueDef, ValueId, ValueOrigin, ZirModule, ZirType, alpha_hash_module,
 };
 
 use crate::laws::compact::compact_module;
@@ -33,6 +33,7 @@ struct EmitCtx<'a> {
     hashes: Vec<Digest>,
     interner: &'a Interner,
     sp: Span,
+    emitted_nodes: Option<Vec<NodeId>>,
 }
 
 impl EmitCtx<'_> {
@@ -70,7 +71,9 @@ impl EmitCtx<'_> {
         if let Some(node) = self.module.nodes.get_mut(nid) {
             node.outputs = IdSpan::new(out_start, 1);
         }
-        if let Some(reg) = self.module.regions.get_mut(self.body) {
+        if let Some(buf) = self.emitted_nodes.as_mut() {
+            buf.push(nid);
+        } else if let Some(reg) = self.module.regions.get_mut(self.body) {
             reg.nodes.push(nid);
         }
         vid
@@ -199,6 +202,7 @@ fn emit_extracted_into_region(
         hashes: Vec::with_capacity(cap),
         interner,
         sp,
+        emitted_nodes: None,
     };
     for node in &extracted.nodes {
         let (vid, ty, digest) = emit_extracted_node(&mut ctx, node)?;
@@ -213,6 +217,48 @@ fn emit_extracted_into_region(
         });
     }
     Ok(root_vid)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared sub-DAG emitter threads target module, region, var bindings, types, extracted DAG, interner, and span"
+)]
+pub(super) fn emit_extracted_nodes_for_region(
+    module: &mut ZirModule,
+    body: RegionId,
+    params: &[ValueId],
+    param_types: &[ZirType],
+    result_type: &ZirType,
+    extracted: &ExtractedDag,
+    interner: &Interner,
+    sp: Span,
+) -> Result<(ValueId, Vec<NodeId>), ZirBridgeError> {
+    let cap = extracted.nodes.len();
+    let mut ctx = EmitCtx {
+        module,
+        body,
+        params,
+        param_types,
+        vids: Vec::with_capacity(cap),
+        val_tys: Vec::with_capacity(cap),
+        hashes: Vec::with_capacity(cap),
+        interner,
+        sp,
+        emitted_nodes: Some(Vec::with_capacity(cap)),
+    };
+    for node in &extracted.nodes {
+        let (vid, ty, digest) = emit_extracted_node(&mut ctx, node)?;
+        ctx.vids.push(vid);
+        ctx.val_tys.push(ty);
+        ctx.hashes.push(digest);
+    }
+    let root_vid = lookup_vid(&ctx.vids, extracted.root)?;
+    if ctx.val_tys[extracted.root.0 as usize] != *result_type {
+        return Err(ZirBridgeError::Reconstruct {
+            detail: "extracted root type mismatch",
+        });
+    }
+    Ok((root_vid, ctx.emitted_nodes.unwrap_or_default()))
 }
 
 fn lookup_vid(vids: &[ValueId], id: ExtractedId) -> Result<ValueId, ZirBridgeError> {

@@ -1,0 +1,175 @@
+//! Strictly iterative, bounded `O(V + E)` pure scalar sub-DAG extraction inside `Theta` loop bodies and
+//! `Gamma` branch regions.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/zir_bridge/subdag.rs
+
+import opt.egraph.zir_bridge.types.{zir_type_scalar_tag, zty_is_scalar};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ops.{PrimOp};
+
+/// Bounds for pure scalar sub-DAG extraction inside `Theta`/`Gamma` regions.
+struct SubdagConfig {
+  max_regions_per_func: int,
+  max_subdags_per_region: int,
+  max_subdag_nodes: int,
+  min_prim_ops: int,
+}
+
+/// Default bounded configuration matching Rust `SubdagConfig::default()`.
+subdag_config_default() -> SubdagConfig = SubdagConfig(
+  max_regions_per_func: 64,
+  max_subdags_per_region: 16,
+  max_subdag_nodes: 128,
+  min_prim_ops: 2,
+);
+
+/// A maximal pure, statically typed scalar sub-DAG located inside a single ZIR region.
+struct PureSubdag {
+  region: int,
+  root_node: int,
+  root_value: int,
+  node_ids: [int],
+  prim_op_count: int,
+  var_values: [int],
+}
+
+/// Returns `true` when [arr] already contains integer [target].
+local arr_contains_int(arr: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < arr.len && !found;
+  found' = get_int(arr, i, target - 1) == target;
+}.found;
+
+/// Appends unique branch region IDs from `m.region_pool[start..start+len]` onto [queue].
+local push_gamma_branches(m: ZirModule, queue: [int], start: int, len: int) -> [int] = loop bi {
+  initial .q = queue;
+  while bi < len;
+  br = m.region_pool[start + bi] else #outOfBounds -> -1;
+  q' = if br >= 0 && !arr_contains_int(q, br) then q.push(br) else q;
+}.q;
+
+/// Scans region [rid] in [m] and appends any nested `Theta`/`Gamma` regions onto [queue].
+local enqueue_child_regions(m: ZirModule, rid: int, queue: [int]) -> [int] {
+  if rid < 0 || rid >= m.regions.len { queue } else {
+    reg = m.regions[rid] else #outOfBounds -> default_region();
+    loop ni {
+      initial .q = queue;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      node = if nid >= 0 && nid < m.nodes.len { m.nodes[nid] else #outOfBounds -> default_node() } else {
+        default_node()
+      };
+      q' = match node.kind {
+        #theta(body) -> if arr_contains_int(q, body) then q else q.push(body),
+        #gamma(branches) -> push_gamma_branches(m, q, branches.start, branches.len),
+        _ -> q,
+      };
+    }.q
+  }
+}
+
+/// Iteratively collects [root_region] and nested `Theta`/`Gamma` regions in [m] up to [max_regions].
+collect_nested_regions(m: ZirModule, root_region: int, max_regions: int) -> [int] {
+  if max_regions <= 0 { [] } else {
+    loop q_idx {
+      initial .out = [];
+      initial .queue = [root_region];
+      while q_idx < queue.len && out.len < max_regions;
+      rid = get_int(queue, q_idx, -1);
+      out' = if rid >= 0 then out.push(rid) else out;
+      queue' = enqueue_child_regions(m, rid, queue);
+    }.out
+  }
+}
+
+/// Returns `true` when [op] is a pure total scalar primitive eligible for e-graph sub-DAG lowering on scalar
+/// tag [first_tag] with arity [arity] and result tag [out_tag].
+is_supported_subdag_prim(op: PrimOp, first_tag: int, arity: int, out_tag: int) -> bool {
+  if first_tag == 5 || first_tag == 6 {
+    out_tag == first_tag
+      && match op {
+        #add -> arity == 2,
+        #sub -> arity == 2,
+        #mul -> arity == 2,
+        #div -> arity == 2,
+        #neg -> arity == 1,
+        #abs -> arity == 1,
+        _ -> false,
+      }
+  } else if first_tag == 2 {
+    out_tag == 2
+      && match op {
+        #and -> arity == 2,
+        #or -> arity == 2,
+        #not -> arity == 1,
+        #eq -> arity == 2,
+        #ne -> arity == 2,
+        _ -> false,
+      }
+  } else if first_tag == 3 {
+    match op {
+      #add -> arity == 2 && out_tag == 3,
+      #sub -> arity == 2 && out_tag == 3,
+      #mul -> arity == 2 && out_tag == 3,
+      #bitAnd -> arity == 2 && out_tag == 3,
+      #bitOr -> arity == 2 && out_tag == 3,
+      #bitXor -> arity == 2 && out_tag == 3,
+      #neg -> arity == 1 && out_tag == 3,
+      #abs -> arity == 1 && out_tag == 3,
+      #bitNot -> arity == 1 && out_tag == 3,
+      #eq -> arity == 2 && out_tag == 2,
+      #ne -> arity == 2 && out_tag == 2,
+      #lt -> arity == 2 && out_tag == 2,
+      #le -> arity == 2 && out_tag == 2,
+      #gt -> arity == 2 && out_tag == 2,
+      #ge -> arity == 2 && out_tag == 2,
+      _ -> false,
+    }
+  } else { false }
+}
+
+/// Checks whether [vid] in [m] has a `#pure` scalar edge fact and returns its scalar tag (`0` if ineligible).
+subdag_scalar_tag(m: ZirModule, vid: int) -> int {
+  if vid < 0 || vid >= m.edge_facts.len { 0 } else {
+    ef = m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown();
+    is_pure = match ef.purity { #pure -> true, _ -> false };
+    tag = zir_type_scalar_tag(ef.ty);
+    if !is_pure || !zty_is_scalar(tag) { 0 } else { tag }
+  }
+}
+
+/// Counts pure eligible scalar `Prim` nodes inside region [region_id] of [m].
+count_eligible_subdag_prims(m: ZirModule, region_id: int) -> int {
+  if region_id < 0 || region_id >= m.regions.len { 0 } else {
+    reg = m.regions[region_id] else #outOfBounds -> default_region();
+    loop i {
+      initial .count = 0;
+      while i < reg.nodes.len;
+      nid = get_int(reg.nodes, i, -1);
+      ok = if nid >= 0 && nid < m.nodes.len {
+        node = m.nodes[nid] else #outOfBounds -> default_node();
+        outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+        ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+        if outs.len == 1 && ins.len > 0 {
+          out_tag = subdag_scalar_tag(m, get_int(outs, 0, -1));
+          in0_tag = subdag_scalar_tag(m, get_int(ins, 0, -1));
+          match node.kind {
+            #prim(op) -> out_tag > 0
+              && in0_tag > 0
+              && is_supported_subdag_prim(op, in0_tag, ins.len, out_tag),
+            _ -> false,
+          }
+        } else { false }
+      } else { false };
+      count' = if ok then count + 1 else count;
+    }.count
+  }
+}
