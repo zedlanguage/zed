@@ -279,16 +279,12 @@ mod tests {
             timeouts.last().copied().flatten(),
             Some(Duration::from_millis(200))
         );
+        fn noop_sock_timeout(_: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        assert!(noop_sock_timeout(None).is_ok());
         assert_eq!(
-            run_socket_with_deadline(
-                None,
-                |d| {
-                    timeouts.push(d);
-                    Ok(())
-                },
-                || Ok(9usize)
-            )
-            .ok(),
+            run_socket_with_deadline(None, noop_sock_timeout, || Ok(9usize)).ok(),
             Some(9)
         );
         // Exercise `run_udp_deadline` retry closure with a synthetic EINTR on a real UDP socket.
@@ -424,6 +420,10 @@ mod tests {
         .expect("partial + EINTR retry succeeds");
         assert!(t_log.len() >= 3);
 
+        fn noop_slice_timeout(_: &(), _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        assert!(noop_slice_timeout(&(), None).is_ok());
         let err_zero = run_slice_io_deadline(
             &mut dummy,
             4,
@@ -431,7 +431,7 @@ mod tests {
             ErrorKind::WriteZero,
             "timeout",
             "zero",
-            |_, _| Ok(()),
+            noop_slice_timeout,
             |_, _| Ok(0),
             Some(Duration::from_secs(1)),
         );
@@ -444,7 +444,7 @@ mod tests {
             ErrorKind::WriteZero,
             "timeout",
             "zero",
-            |_, _| Ok(()),
+            noop_slice_timeout,
             |_, _| Err(io::Error::new(ErrorKind::BrokenPipe, "pipe")),
             Some(Duration::from_secs(1)),
         );
