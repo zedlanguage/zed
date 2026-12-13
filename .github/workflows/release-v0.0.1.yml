@@ -215,6 +215,14 @@ jobs:
             done
             test "$dir_matched" -gt 0 || { echo "no pure-Zed test files ran in $selfhost_dir"; exit 1; }
           done
+          if [ -d zed/tests/selfhost_suite_part8 ]; then
+            for suite in zed/tests/selfhost_suite_part8/*.zed; do
+              [ -f "$suite" ] || continue
+              "$BIN" check --deny-warnings --dot-assign "$suite"
+              "$BIN" test --no-cache --dot-assign "$suite"
+              ran_suites=$((ran_suites + 1))
+            done
+          fi
           test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"
 
@@ -260,13 +268,43 @@ jobs:
           EOF
           "$HOST_ZEDC" check --deny-warnings --dot-assign "$WASI_SRC"
           "$HOST_ZEDC" test --no-cache --dot-assign "$WASI_SRC"
-          "$HOST_ZEDC" build --target wasm --wasi --dot-assign "$WASI_SRC" -o "dist/${{ matrix.artifact_name }}"
+          "$HOST_ZEDC" build --target wasm32-wasip1 --wasi --dot-assign "$WASI_SRC" -o "dist/${{ matrix.artifact_name }}"
           wasm-validate "dist/${{ matrix.artifact_name }}"
           WASI_OUT="$(wasmtime run "dist/${{ matrix.artifact_name }}" | tr -d '\r\n')"
           NATIVE_OUT="$("$HOST_ZEDC" run --dot-assign "$WASI_SRC" | tr -d '\r\n')"
           echo "wasi_out=$WASI_OUT native_out=$NATIVE_OUT"
           test "$WASI_OUT" = "$NATIVE_OUT"
           rm -f "$WASI_SRC"
+          wasi_suites=0
+          for selfhost_dir in \
+            zed/tests/selfhost_suite \
+            zed/tests/selfhost_suite_part2 \
+            zed/tests/selfhost_suite_part3 \
+            zed/tests/selfhost_suite_part4 \
+            zed/tests/selfhost_suite_part5 \
+            zed/tests/selfhost_suite_part6 \
+            zed/tests/selfhost_suite_part7; do
+            dir_matched=0
+            for suite in "$selfhost_dir"/*.zed; do
+              [ -f "$suite" ] || continue
+              "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
+              "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
+              dir_matched=$((dir_matched + 1))
+              wasi_suites=$((wasi_suites + 1))
+            done
+            test "$dir_matched" -gt 0 || { echo "no pure-Zed test files ran in $selfhost_dir"; exit 1; }
+          done
+          if [ -d zed/tests/selfhost_suite_part8 ]; then
+            for suite in zed/tests/selfhost_suite_part8/*.zed; do
+              [ -f "$suite" ] || continue
+              "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
+              "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
+              wasi_suites=$((wasi_suites + 1))
+            done
+          fi
+          test "$wasi_suites" -gt 0 || { echo "no selfhost test suites ran in WASI job"; exit 1; }
+          cargo test --profile bench-test --all-features -p zed-driver \
+            --test r10_wasi_compiler_parity -- --test-threads=1 --nocapture
           cargo test --profile bench-test --all-features -p zed-driver \
             --test r10_wasi_vs_native_compile_bench -- --test-threads=1 --nocapture
 

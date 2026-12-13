@@ -258,12 +258,15 @@ pub fn detect_toolchain_readiness() -> ToolchainReadiness {
 #[must_use]
 pub fn find_target_spec(raw: &str) -> Option<&'static TargetSpec> {
     let s = raw.trim().trim_start_matches('#');
-    SEVEN_TARGETS.iter().find(|t| {
-        s.len() == t.id.len()
-            && s.bytes()
-                .zip(t.id.bytes())
-                .all(|(a, b)| norm_slug_byte(a) == b)
-    })
+    let is_wasi = slug_eq(s, "wasm32-wasip1") || slug_eq(s, "wasm32-wasi");
+    let canon = if is_wasi { "wasm" } else { s };
+    SEVEN_TARGETS.iter().find(|t| slug_eq(canon, t.id))
+}
+fn slug_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| norm_slug_byte(x) == y)
 }
 const fn norm_slug_byte(a: u8) -> u8 {
     if a == b'_' {

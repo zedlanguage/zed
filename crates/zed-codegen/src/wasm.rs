@@ -67,7 +67,7 @@ pub fn compile_wasm(
     let wat = lower_wat(zir, names, atoms, host)?;
     let out = pipe_input(
         Command::new("wat2wasm")
-            .args(["-", "-o", "-"])
+            .args(["-", "--output=-"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
         wat.as_bytes(),
