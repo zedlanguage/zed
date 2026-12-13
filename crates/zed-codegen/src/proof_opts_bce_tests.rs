@@ -436,5 +436,48 @@ fn bce_context_covers_guards_else_handle_theta_affine_and_aliases() {
     ctx.extract_true_guard_facts(view, deep_and, &mut tmp, 8);
     assert_eq!(ctx.decompose_affine(view, deep, 6), (ctx.resolve(deep), 0));
     assert!(!ctx.proves_in_bounds(view, gb1, c0, fps[1]));
-    assert!(!ctx.proves_in_bounds(view2, gb1, gbp1[0], i_p1));
+    assert!(ctx.proves_in_bounds(view2, gb1, gbp1[0], i_p1));
+    assert!(!ctx.proves_in_bounds(view2, gb1, gbp1[0], deep));
+    // Cover non-binary Add arity guard in decompose_affine and i64::MIN negation overflow.
+    let mut b_edge = ModuleBuilder::new();
+    let (_, re, pe) = b_edge
+        .begin_function(
+            it.intern("edge"),
+            &[ParamSpec {
+                name: None,
+                fact: int_f.clone(),
+            }],
+            true,
+            sp(),
+        )
+        .expect("re");
+    let (_, bad_add) = b_edge
+        .emit_prim(re, PrimOp::Add, &[pe[0]], int_f.clone(), sp())
+        .expect("ba");
+    let (_, cmin) = b_edge
+        .emit_const(re, ConstVal::Int(Int::from(i64::MIN)), int_f.clone(), sp())
+        .expect("cmin");
+    let (_, sub_min) = b_edge
+        .emit_prim(re, PrimOp::Sub, &[pe[0], cmin], int_f.clone(), sp())
+        .expect("smin");
+    let (_, add_k_lhs) = b_edge
+        .emit_prim(re, PrimOp::Add, &[cmin, pe[0]], int_f.clone(), sp())
+        .expect("akl");
+    b_edge.set_region_results(re, &[add_k_lhs]).expect("rer");
+    let me = b_edge.finish();
+    let ne = me.values.len();
+    let kce = DenseMap::with_capacity(ne);
+    let kbe = DenseMap::with_capacity(ne);
+    let vre = DenseMap::with_capacity(ne);
+    let fbe = vec![false; ne];
+    let ve = BceView {
+        module: &me,
+        known_consts: &kce,
+        known_bounds: &kbe,
+        val_reprs: &vre,
+        forced_boxed: &fbe,
+    };
+    assert_eq!(ctx.decompose_affine(ve, bad_add, 0), (bad_add, 0));
+    assert_eq!(ctx.decompose_affine(ve, sub_min, 0), (sub_min, 0));
+    assert_eq!(ctx.decompose_affine(ve, add_k_lhs, 0), (pe[0], i64::MIN));
 }
