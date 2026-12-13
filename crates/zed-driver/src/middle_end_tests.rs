@@ -823,3 +823,42 @@ fn release_optimize_residual_reemits_trace_order_cert_on_prepopulated_ddg() {
     assert_eq!(t1_rep.skipped, None);
     assert!(t1_rep.applied);
 }
+
+#[test]
+fn guard_ad_opt_and_cryptosafe_edge_coverage() {
+    let empty = ZirModule::new();
+    assert_eq!(unsupported_table(&empty), None);
+    let unit = unoptimized();
+    let mut m = residual_of(&unit);
+    let mut rep = MiddleEndReport::default();
+    assert!(
+        super::guard::run_ad_opt_pass(&m, &mut rep)
+            .unwrap()
+            .is_none()
+    );
+    let mk_site = |use_reals, lowered| zed_zir::ZirAdSite {
+        func: FuncId(0),
+        primal_func: FuncId(0),
+        kind: zed_zir::ZirAdKind::Grad,
+        axis: 0,
+        use_reals,
+        kinks_zero: false,
+        checkpoints: None,
+        steps: None,
+        lowered,
+    };
+    m.ad_sites.push(mk_site(true, true));
+    let out1 = super::guard::run_ad_opt_pass(&m, &mut rep)
+        .unwrap()
+        .unwrap();
+    assert!(out1.ad_sites.is_empty());
+    m.ad_sites = vec![mk_site(false, false)];
+    let out2 = super::guard::run_ad_opt_pass(&m, &mut rep)
+        .unwrap()
+        .unwrap();
+    assert_eq!(out2.ad_sites.len(), 1);
+    // Duplicate + OOB cryptosafe entries do not falsely cover all functions.
+    m.cryptosafe_funcs = vec![FuncId(0), FuncId(0), FuncId(999)];
+    assert_eq!(unsupported_table(&m), None);
+    assert!(!rep.to_string().is_empty());
+}

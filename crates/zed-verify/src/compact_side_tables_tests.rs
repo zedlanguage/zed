@@ -475,13 +475,13 @@ fn compact_ddg_ranks_transitively_prunes_invalidated_entries() {
     assert_eq!(out2.ddg_ranks.len(), 1);
 
     // Cover remap_dag_schedule_plan missing plan, map_live None source, and for_each_child_region.
-    let mut dummy_out = ZirModule::new();
+    let mut dummy_out = zed_zir::ZirModule::new();
     assert_eq!(
-        super::remap_dag_schedule_plan(&m2, NodeId(0), 999, &[], &[], &mut dummy_out),
+        super::remap_dag_schedule_plan(&m2, zed_zir::NodeId(0), 999, &[], &[], &mut dummy_out),
         0
     );
     let mut visited = 0usize;
-    super::for_each_child_region(&m, NodeId(99_999), |_| visited += 1);
+    super::for_each_child_region(&m, zed_zir::NodeId(99_999), |_| visited += 1);
     for (nid, _) in m.nodes.iter_enumerated() {
         super::for_each_child_region(&m, nid, |_| visited += 1);
     }
@@ -490,7 +490,7 @@ fn compact_ddg_ranks_transitively_prunes_invalidated_entries() {
     m3.ddg_ranks.clear();
     m3.ddg_ranks.push(ValueDdgRank::new(
         a2,
-        Some(ValueId(99_999)),
+        Some(zed_zir::ValueId(99_999)),
         DdgEdgeRank::Tier1Static,
         VersionRank::new(0, 4),
     ));
