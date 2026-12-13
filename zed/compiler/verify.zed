@@ -402,7 +402,7 @@ verify_farkas_cert(
 }
 
 // --- 5. O(N) synthetic verifier benchmark driver ---
-local verify_bench_egraph(n: int, zeros: Vec(int)) -> EgraphCheckResult {
+local verify_bench_egraph(n: int, zeros: Vec(int)) -> EGraphCheckResult {
   eg = loop i {
     while i < n;
     initial .c1: Vec(int) = [-1, -1];
