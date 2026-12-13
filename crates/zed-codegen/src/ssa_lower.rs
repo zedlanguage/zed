@@ -404,7 +404,10 @@ fn lower_node<M: Module>(
         if let Some(v) = sr::try_lower_fast_node(fl, nid, &inputs, &outputs, opt) {
             v
         } else if let Some(scalar) = opt.const_fold {
-            vec![emit_const_scalar(fl, scalar, first_out_repr(fl, &outputs))]
+            let want = outputs
+                .first()
+                .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
+            vec![emit_const_scalar(fl, scalar, want)]
         } else {
             lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
         };
