@@ -94,9 +94,9 @@ sim = loop {
      outer-scope `x'` mutations are exempt from `if`/`match` exposed-field-set
      agreement across branches. Writing an explicit no-op `x' = x;` emits
      warning `W_REDUNDANT_SELF_NEXT_ASSIGN`.
-   - *(Legacy bootstrap compatibility)*: legacy `initial x = e with carryForward;`
-     was previously required to opt into implicit `x' = x;` carry-forward and
-     is now redundant (accepted with a migration warning to omit `with carryForward`).
+   - Writing the redundant `with carryForward` suffix on `initial x = e;` is
+     unnecessary because implicit carry-forward is always active, and emits an
+     advisory warning to omit it.
    - Inside an indexed definition or `for` body over a domain of size `> 1`,
      a `*.` call whose receiver index does not carry a statically verified
      **algebraic injectivity witness** in the loop key (from the witness

@@ -1292,9 +1292,9 @@ implements the identical `DotAssign` specification:
    and preserve valid `IfStyle` (`if cond then e1 else e2` vs
    `if cond { ... } else { ... }`).
 
-### 5.4 Legacy-to-`DotAssign` Semantics-Preserving Migration Rules (Informative)
+### 5.4 Pre-`DotAssign` Semantics-Preserving Migration Rules (Informative)
 
-Legacy bootstrap `.zed` sources convert mechanically to canonical `DotAssign`
+Pre-`DotAssign` `.zed` sources convert mechanically to canonical `DotAssign`
 by one semantics-preserving AST transform:
 
 1. **Inside every block body (excluding unit top-level and `struct` fields):**

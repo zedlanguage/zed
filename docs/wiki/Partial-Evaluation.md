@@ -115,16 +115,14 @@ type PositiveScale = int[1..=1000];
 
 // Caller with a statically bounded divisor: Domain PE proves `scale != 0` at S0.
 // `#divByZero` is pruned from the return union and zero runtime zero-check is emitted.
-scale_item(xs: [int], idx: int, scale: PositiveScale) -> int | #outOfBounds {
-  v = xs[idx] else #outOfBounds -> return #outOfBounds;
-  v / scale
-}
+scale_item(xs: [int], idx: int, scale: PositiveScale) -> int | #outOfBounds = match xs[idx] {
+  #outOfBounds -> #outOfBounds,
+  v -> v div scale,
+};
 
-// Caller with an unrefined runtime divisor: the exact same `/` keeps `#divByZero`
+// Caller with an unrefined runtime divisor: the exact same `div` keeps `#divByZero`
 // residual in the return type and forces explicit handling.
-safe_div(a: int, b: int) -> int {
-  a / b else #divByZero -> 0
-}
+safe_div(a: int, b: int) -> int = a div b else #divByZero -> 0;
 ```
 
 One semantics covers both ends of the scripting-to-systems spectrum: refine the domain and the check disappears statically; leave the input dynamic and the failure atom remains explicit and checked.
@@ -262,5 +260,5 @@ Zed's partial evaluator obeys five strict invariants verified continuously in CI
 - [Design Philosophy, Goals & Pillars](https://github.com/ZedPL/zedc/blob/main/design/01-philosophy-and-overview/01-design-philosophy.md)
 - [Interleaved Check–PE Compilation DAG, Staging & Totality](https://github.com/ZedPL/zedc/blob/main/design/05-compilation-and-runtime/02-interleaved-check-pe-dag.md)
 - [Universal Partial Evaluation, Reactivity & Multi-Axis Staging Theory](https://github.com/ZedPL/zedc/blob/main/design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md)
-- [Bootstrapping `zedc` from Source](https://github.com/ZedPL/zedc/wiki/Bootstrapping)
+- [Bootstrapping `zedc` from Source](Bootstrapping.md)
 - [Interactive Zed Documentation & Playground](https://zedlang.org/)

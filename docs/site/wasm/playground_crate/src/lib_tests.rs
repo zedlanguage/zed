@@ -1,5 +1,5 @@
 //! Native unit tests for `zed-playground-wasm` covering `lib.rs`, `json.rs`,
-//! `ad.rs`, and `prelude.rs` (R3-A10).
+//! `ad.rs`, and `prelude.rs`.
 
 use std::collections::BTreeMap;
 
@@ -121,7 +121,7 @@ main(m: MainArgs) -> { result: int, label: Utf8String } {
     let res_other = evaluate_source("import nonexistent_unit.{foo};\nmain() -> int = 1;\n", true);
     assert!(res_other.contains("E_RESOLVE"), "{res_other}");
 
-    // Higher-order unit mismatch caught in playground too (R3-A1 parity).
+    // Higher-order unit mismatch caught in playground too.
     let ho_bad = concat!(
         "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n",
         "apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 { y = f(2.0 with units(\"kg\")); y without units(\"m\") }\n",

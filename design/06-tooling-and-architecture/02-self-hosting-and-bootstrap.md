@@ -43,7 +43,7 @@ Every unit inside `zed/selfhost/`, `zed/compiler/`, and `libzed` MUST satisfy fo
 
 ## 2.2 Temporary Cranelift C-ABI Backend Shim (`zed-clif`)
 
-During initial bootstrap bring-up, the compiler front end, type checker, domain solver, partial evaluator, optimizer, proof verifier, and runtime (`libzed`) compile through Zed itself, while native machine-code emission may temporarily delegate to a minimal Rust C-ABI shim crate (`crates/zed-clif/`) wrapping Cranelift before direct pure-Zed machine-code emitters take over completely.
+The self-hosted compiler front end, type checker, domain solver, partial evaluator, optimizer, proof verifier, runtime (`libzed`), and direct pure-Zed machine-code emitters and 7-target linkers (`zed/backend/`) all compile through Zed itself and seal at a hermetic `stage1 -> stage2 == stage3` Wheeler Diverse Double-Compiling (DDC) fixpoint; a minimal optional Rust C-ABI shim boundary (`crates/zed-clif/`) is specified solely for cross-checking Cranelift bring-up parity before Rust retirement.
 
 **Normative Shim Contract:**
 
