@@ -64,7 +64,18 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
     });
     let mut cg_fact = EdgeFact::typed(ZirType::Int);
     cg_fact.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(Int::from(-1000i64), Int::from(1000i64))),
         congruence: Congruence::new(Int::zero(), Int::from(6i64)),
+        ..Default::default()
+    });
+    let mut c3_fact = EdgeFact::typed(ZirType::Int);
+    c3_fact.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(Int::from(3i64), Int::from(3i64))),
+        ..Default::default()
+    });
+    let mut c5_fact = EdgeFact::typed(ZirType::Int);
+    c5_fact.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(Int::from(5i64), Int::from(5i64))),
         ..Default::default()
     });
     let mut big_div = EdgeFact::typed(ZirType::Int);
@@ -75,6 +86,11 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
     let mut pos_div = EdgeFact::typed(ZirType::Int);
     pos_div.domain = Some(DomainSummary {
         interval: Some(IntInterval::closed(Int::from(3i64), Int::from(5i64))),
+        ..Default::default()
+    });
+    let mut neg_min_param = EdgeFact::typed(ZirType::Int);
+    neg_min_param.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(Int::from(i64::MIN), Int::from(-1i64))),
         ..Default::default()
     });
     let any_i = EdgeFact::typed(ZirType::Int);
@@ -89,34 +105,44 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
             ParamSpec::new(cg_fact),
             ParamSpec::new(big_div),
             ParamSpec::new(pos_div),
+            ParamSpec::new(neg_min_param),
         ],
         true,
         sp,
     )?;
     b.set_entry(fid);
+    let mut neg_min_fact = EdgeFact::typed(ZirType::Int);
+    neg_min_fact.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(Int::from(i64::MIN), Int::from(0i64))),
+        ..Default::default()
+    });
     let (_, abs_pos) = b.emit_prim(r, PrimOp::Abs, &[ps[0]], any_i.clone(), sp)?;
-    let (_, neg_x) = b.emit_prim(r, PrimOp::Neg, &[ps[0]], any_i.clone(), sp)?;
+    let (_, neg_x) = b.emit_prim(r, PrimOp::Neg, &[ps[0]], neg_min_fact, sp)?;
     let (_, abs_neg) = b.emit_prim(r, PrimOp::Abs, &[neg_x], any_i.clone(), sp)?;
+    let (_, abs_neg_min) = b.emit_prim(r, PrimOp::Abs, &[ps[8]], any_i.clone(), sp)?;
     let (_, abs_bounded) = b.emit_prim(r, PrimOp::Abs, &[ps[1]], any_i.clone(), sp)?;
     let (_, abs_any) = b.emit_prim(r, PrimOp::Abs, &[ps[2]], any_i.clone(), sp)?;
     let (_, shl_ok) = b.emit_prim(r, PrimOp::Shl, &[ps[0], ps[3]], any_i.clone(), sp)?;
     let (_, shl_any) = b.emit_prim(r, PrimOp::Shl, &[ps[2], ps[3]], any_i.clone(), sp)?;
     let (_, shl_oob) = b.emit_prim(r, PrimOp::Shl, &[ps[0], ps[4]], any_i.clone(), sp)?;
     let (_, shr_ok) = b.emit_prim(r, PrimOp::Shr, &[ps[0], ps[3]], any_i.clone(), sp)?;
-    let (_, c3) = b.emit_const(r, ConstVal::Int(Int::from(3i64)), any_i.clone(), sp)?;
-    let (_, c4) = b.emit_const(r, ConstVal::Int(Int::from(4i64)), any_i.clone(), sp)?;
+    let (_, c3) = b.emit_const(r, ConstVal::Int(Int::from(3i64)), c3_fact, sp)?;
+    let (_, c5) = b.emit_const(r, ConstVal::Int(Int::from(5i64)), c5_fact, sp)?;
+    let (_, abs_c3) = b.emit_prim(r, PrimOp::Abs, &[c3], any_i.clone(), sp)?;
     let (_, d_bnd) = b.emit_prim(r, PrimOp::Div, &[ps[0], ps[6]], any_i.clone(), sp)?;
     let (_, m_bnd) = b.emit_prim(r, PrimOp::Mod, &[ps[0], ps[6]], any_i.clone(), sp)?;
     let (_, d_nn) = b.emit_prim(r, PrimOp::Div, &[ps[0], ps[7]], any_i.clone(), sp)?;
     let (_, m_nn) = b.emit_prim(r, PrimOp::Mod, &[ps[0], ps[7]], any_i.clone(), sp)?;
     let (_, d_cg) = b.emit_prim(r, PrimOp::Div, &[ps[5], c3], any_i.clone(), sp)?;
     let (_, m_cg) = b.emit_prim(r, PrimOp::Mod, &[ps[5], c3], any_i.clone(), sp)?;
-    let (_, d_ncg) = b.emit_prim(r, PrimOp::Div, &[ps[5], c4], any_i.clone(), sp)?;
+    let (_, d_ncg) = b.emit_prim(r, PrimOp::Div, &[ps[5], c5], any_i.clone(), sp)?;
     let mut acc = abs_pos;
     for v in [
         abs_neg,
+        abs_neg_min,
         abs_bounded,
         abs_any,
+        abs_c3,
         shl_ok,
         shl_any,
         shl_oob,
@@ -157,9 +183,10 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
                 &OwnedWord::int(-12),
                 &OwnedWord::int(20),
                 &OwnedWord::int(3),
+                &OwnedWord::int(-2),
             ],
         )?;
-        assert_eq!(out.as_int(), Some(23));
+        assert_eq!(out.as_int(), Some(28));
         let _ = ctx.heap.release(out);
         assert_eq!(ctx.heap.live_objects(), 0);
     }
