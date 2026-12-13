@@ -31,14 +31,12 @@ pub(crate) fn bind_region_params<M: Module>(
     rid: RegionId,
     args: &[SsaVal],
 ) {
-    let Some(reg) = fl.mctx.zir.regions.get(rid) else {
+    let Some(params) = fl.mctx.zir.regions.get(rid).map(|r| r.params.clone()) else {
         return;
     };
-    let params = reg.params.clone();
     for (idx, &pvid) in params.iter().enumerate() {
-        let target = fl.mctx.opt.repr(pvid);
         let val = args.get(idx).copied().unwrap_or(SsaVal::Unit);
-        let converted = convert_repr(&mut fl.builder, val, target);
+        let converted = convert_repr(&mut fl.builder, val, fl.mctx.opt.repr(pvid));
         fl.set_val(pvid, converted);
     }
 }
