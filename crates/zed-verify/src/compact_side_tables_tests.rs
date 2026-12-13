@@ -418,52 +418,24 @@ fn compact_ddg_ranks_transitively_prunes_invalidated_entries() {
             DdgEdgeRank::Tier1Static,
             VersionRank::new(0, 7),
         ),
-        (
-            ep[0],
-            Some(v_th[0]),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 7),
-        ),
-        (
-            ehp[1],
-            Some(v_th[0]),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 7),
-        ),
-        (
-            edp[1],
-            Some(v_th[0]),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 7),
-        ),
+    ];
+    let (t1, vr) = (DdgEdgeRank::Tier1Static, VersionRank::new);
+    let extra = [
+        (ep[0], Some(v_th[0]), t1, vr(0, 7)),
+        (ehp[1], Some(v_th[0]), t1, vr(0, 7)),
+        (edp[1], Some(v_th[0]), t1, vr(0, 7)),
         (
             v_else,
             Some(v_th[0]),
             DdgEdgeRank::Tier2VersionedRead { ver_epoch: 9 },
-            VersionRank::new(9, 8),
+            vr(9, 8),
         ),
-        (
-            v_fin,
-            Some(v_else),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(9, 9),
-        ),
-        // Duplicate entry on p0[0] + self-source entry on v_mix
-        (
-            p0[0],
-            None,
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 0),
-        ),
-        (
-            v_mix,
-            Some(v_mix),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(0, 9),
-        ),
+        (v_fin, Some(v_else), t1, vr(9, 9)),
+        (p0[0], None, t1, vr(0, 0)),
+        (v_mix, Some(v_mix), t1, vr(0, 9)),
     ];
-    for (v, src, er, vr) in entries {
-        m.ddg_ranks.push(ValueDdgRank::new(v, src, er, vr));
+    for (v, src, er, rank) in entries.into_iter().chain(extra) {
+        m.ddg_ranks.push(ValueDdgRank::new(v, src, er, rank));
     }
 
     let mut batch = EditBatch::new(&m);
