@@ -400,6 +400,27 @@ fn ssa_prim_const_and_unary_fast_paths_cov() -> TestRes {
         EdgeFact::typed(ZirType::F32),
         sp,
     )?;
+    let (_, f32_lt) = b.emit_prim(
+        rid,
+        PrimOp::Lt,
+        &[f32_div, xf32],
+        EdgeFact::typed(ZirType::Bool),
+        sp,
+    )?;
+    let (_, f32_pow) = b.emit_prim(
+        rid,
+        PrimOp::Pow,
+        &[f32_div, xf32],
+        EdgeFact::typed(ZirType::F32),
+        sp,
+    )?;
+    let (_, f64_pow) = b.emit_prim(
+        rid,
+        PrimOp::Pow,
+        &[xf64, xf64],
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
     let (_, f32_box_add) = b.emit_prim(
         rid,
         PrimOp::Add,
@@ -484,6 +505,9 @@ fn ssa_prim_const_and_unary_fast_paths_cov() -> TestRes {
             c_bytes,
             c_rat,
             c_big,
+            f32_lt,
+            f32_pow,
+            f64_pow,
         ],
         EdgeFact::unknown(),
         sp,
