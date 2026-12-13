@@ -5,7 +5,7 @@
   "bfsLevel": 1,
   "anchor": "#bindings-blocks",
   "title": "Single Assignment, Shadowing & Blocks",
-  "summary": "Every name in a block is assigned once and never mutated in place. Inner blocks can safely shadow an outer name to refine a value without affecting the outer scope.",
+  "summary": "Every name in a block is given its value once and never changed afterwards. An inner block can reuse (\"shadow\") an outer name for a refined value, without touching the outer one.",
   "highlights": [
     "Every variable has one clear definition in its block — no hunting for hidden reassignments.",
     "Inner blocks can shadow an outer variable cleanly while leaving the outer value untouched.",
@@ -22,21 +22,21 @@
   "sections": [
     {
       "heading": "Why Single Assignment Makes Code Easier to Follow",
-      "body": "When a variable cannot be overwritten halfway down a function, you can read any line and know immediately where every value came from. If you want a transformed version inside a nested calculation, an inner block can shadow the name locally while the outer binding stays intact.",
+      "body": "When a name cannot be overwritten halfway down a function, you can read any line and know exactly where each value came from. If you want an adjusted version for a nested calculation, an inner block can shadow the name locally while the outer value stays intact. This is also the reason Zed can safely run independent lines in parallel.",
       "keyPoints": [
-        "Inside the inner block below, `price` is shadowed with a discounted value, while the outer `price` stays unchanged afterward.",
-        "Assigning a block with a dot-exposed field (`.finalPrice = ...`) creates a tiny self-documenting record.",
-        "Every binding must be used (or prefixed with `_`), preventing forgotten typos."
+        "Inside the inner block below, `price` is shadowed by a discounted value — the outer `price` is unchanged afterwards.",
+        "A block with a dotted field (`.finalPrice = ...`) builds a tiny self-describing record.",
+        "Every value must be used (or start with `_`), so forgotten or misspelled values are caught right away."
       ]
     }
   ],
   "examples": [
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "blocks-shadowing-and-forms",
       "title": "Scoped shadowing inside a pricing block",
       "description": "Computes a discounted inner price without altering the outer base price, then returns both combined.",
-      "mode": "executable",
-      "parityCheck": false,
       "code": "//@control price slider min=10 max=100 step=5 label=\"Base price\"\n//@control discount slider min=0 max=25 step=5 label=\"Inner discount\"\n//@output result number label=\"Base + wrapped discounted price\"\nmain() -> int = {\n  price = 40;\n  discount = 10;\n  discounted = {\n    // Shadows `price` only inside this inner block\n    price = price - discount;\n    price * 2\n  };\n  // Outer `price` is still 40 here!\n  summary = { .finalPrice = discounted + price; };\n  summary.finalPrice\n};",
       "expectedOutput": "int:100",
       "expectedTypes": [

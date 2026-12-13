@@ -5,11 +5,11 @@
   "bfsLevel": 4,
   "anchor": "#c-ffi-dlpack",
   "title": "Clean C Interop, Headers & Overflow Safety",
-  "summary": "Export Zed functions directly to C and C++ with `@export(\"c\")`. Zed generates verified C11 headers and checks fixed-width boundaries so integer overflows cannot sneak across the FFI boundary.",
+  "summary": "Export Zed functions to C and C++ with `@export(\"c\")`. Fixed-width integer types like `i32` are exact ranges, so Zed can prove that values crossing the boundary never overflow.",
   "highlights": [
-    "Fixed-width types like `i32` map directly onto standard C types (`int32_t`) with checked ranges.",
-    "Trying to return an unchecked `a + b` as `i32` when inputs could overflow is rejected at compile time.",
-    "Widening the return type (`(a: i32, b: i32) -> i64`) lets Zed prove zero overflow across every possible 32-bit input."
+    "`i32` is literally the range `int[-2147483648..=2147483647]`, so it maps straight onto C's `int32_t`.",
+    "Returning an unchecked `a + b` as `i32` is rejected, because the sum of two `i32` values can overflow.",
+    "Widening the result (`-> i64`) lets Zed prove the sum always fits — for every possible input."
   ],
   "prerequisites": [
     "showcase-ad-proofs-ffi",
@@ -22,21 +22,22 @@
   "sections": [
     {
       "heading": "Safe Fixed-Width Math Across Language Boundaries",
-      "body": "In C, signed 32-bit integer overflow is undefined behavior. In Zed, fixed-width types like `i32` and `i64` are exact subsets of mathematical `int`. Widening the return type of `addSafe(a: i32, b: i32) -> i64` proves every possible 32-bit sum fits cleanly with zero overflow!",
+      "body": "In C, signed integer overflow is undefined behavior — a common source of security bugs. In Zed, `i32` and `i64` are simply ranges of the mathematical integers, and every operation is checked against them. Adding two `i32` values gives a result that needs 33 bits, so it fits in `i64` but not in `i32` — and the compiler knows it.",
       "keyPoints": [
-        "Use the sliders below to add two bounded integers cleanly.",
-        "Open the \"Try in Playground\" error example below to see Zed statically refuse an unchecked `i32 + i32 -> i32` overflow!"
+        "Use the sliders to add two values; the `i64` result can never overflow.",
+        "Open the error example below to see Zed refuse an unchecked `i32 + i32 -> i32`.",
+        "The visualizer below shows machine integer types as ranges inside the full set of integers."
       ]
     }
   ],
   "examples": [
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "ffi-export-and-foreign-contract",
       "title": "Overflow-checked C-exportable addition",
       "description": "Adds two range-bounded values whose sum is statically guaranteed to fit in a 32-bit C integer.",
-      "mode": "executable",
-      "parityCheck": false,
-      "code": "//@control left slider min=-100 max=100 step=10 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=10 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = 30;\n  right = 12;\n  addSafe(a: left, b: right)\n};",
+      "code": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = 30;\n  right = 12;\n  addSafe(a: left, b: right)\n};",
       "expectedOutput": "int:42",
       "expectedTypes": [
         "main: () -> int"
@@ -50,7 +51,7 @@
       "prompt": "Set `left = -40` and `right = 90` — widening to `i64` handles every `i32` pair cleanly, producing `50`.",
       "hint": "Because every `i32 + i32` fits strictly inside `i64`, Zed proves zero overflow at compile time.",
       "mode": "executable",
-      "tryCode": "//@control left slider min=-100 max=100 step=10 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=10 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = -40;\n  right = 90;\n  addSafe(a: left, b: right)\n};",
+      "tryCode": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = -40;\n  right = 90;\n  addSafe(a: left, b: right)\n};",
       "expectedOutput": "int:50"
     },
     {
@@ -64,25 +65,25 @@
     }
   ],
   "visualizer": {
-    "kind": "dbsp",
-    "title": "DBSP Wave & Boundary Dataflow Visualizer",
+    "kind": "type_lattice",
+    "title": "Machine Integers Are Ranges of Integers",
     "defaultConfig": {
-      "waveIndex": 2
+      "focus": "domain"
     },
     "presets": [
       {
-        "label": "Wave #1",
+        "label": "u8 = int[0..=255]",
         "payload": {
-          "waveIndex": 1
+          "focus": "domain"
         }
       },
       {
-        "label": "Wave #4",
+        "label": "Removing a failure case",
         "payload": {
-          "waveIndex": 4
+          "focus": "narrow"
         }
       }
     ],
-    "guidance": "Scrub the wave index to trace incremental weighted deltas (`+1`/`-1`) flowing across boundary operators."
+    "guidance": "Fixed-width types like `u8` are just ranges inside `int`, which is why Zed can check overflow exactly."
   }
 }

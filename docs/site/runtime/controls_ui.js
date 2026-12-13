@@ -151,6 +151,18 @@ function isFailureAtom(surface) {
   return typeof surface === 'string' && surface.startsWith('#') && surface !== '#ok';
 }
 
+/**
+ * Display surface for one output entry. Floats keep their exact surface unless the
+ * `//@output ... digits=N` directive asks for at most N decimal places.
+ */
+export function formatOutputSurface(spec, entry) {
+  const surface = String(entry?.surface ?? '');
+  if (spec?.digits === null || spec?.digits === undefined) return surface;
+  if (entry?.kind !== 'f64' || typeof entry.number !== 'number' || !Number.isFinite(entry.number)) return surface;
+  const rounded = Number(entry.number.toFixed(spec.digits));
+  return Number.isInteger(rounded) ? rounded.toFixed(1) : String(rounded);
+}
+
 function renderSingleOutputWidget(spec, entry, stdout) {
   const label = escapeHtml(spec.label);
   const unit = spec.unit ? ` <span class="out-unit">${escapeHtml(spec.unit)}</span>` : '';
@@ -173,7 +185,7 @@ function renderSingleOutputWidget(spec, entry, stdout) {
     `;
   }
 
-  const surface = String(entry.surface ?? '');
+  const surface = formatOutputSurface(spec, entry);
   if (spec.display === 'meter') {
     const num = typeof entry.number === 'number' ? entry.number : Number(surface);
     const span = spec.max - spec.min || 1;

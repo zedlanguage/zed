@@ -4,55 +4,85 @@
   "tierId": "showcase",
   "bfsLevel": 0,
   "anchor": "#showcase-ad-proofs-ffi",
-  "title": "Automatic Calculus, Staging & C Interop",
-  "summary": "Differentiate functions symbolically right in the language, specialize hot constants at compile time, and export clean C-compatible functions with verified layouts.",
+  "title": "Built-In Calculus That Understands Units",
+  "summary": "Differentiate ordinary Zed functions with `derivative` and `gradient` — exact answers, no approximation, and the physical units follow along: the derivative of meters over seconds is automatically meters per second.",
   "highlights": [
-    "Built-in `derivative`, `gradient`, `simplify`, and `integral` work directly on ordinary Zed functions.",
-    "Compile-time partial evaluation removes configuration overhead automatically.",
-    "Functions marked `@export(\"c\")` generate self-contained C headers with verified ABI types."
+    "`derivative(fall)` turns a position function into a velocity function — exactly, not by finite-difference guessing.",
+    "Units flow through calculus: `m` → `m s^-1` → `m s^-2`, all checked at compile time.",
+    "`gradient` returns every partial derivative at once — the slope of kinetic energy with respect to speed comes out in `kg m s^-1`: momentum!"
   ],
   "prerequisites": [
-    "showcase-types-failures"
+    "showcase-units-security"
   ],
   "seeAlso": [
     "tensors-ad",
-    "c-ffi-dlpack",
+    "units-affine",
     "interleaved-pe"
   ],
   "sections": [
     {
-      "heading": "From High-Level Math to Clean C Exports",
-      "body": "Whether you are computing exact slopes for physics and machine learning or exporting a fast kernel to C, Python, or Rust, Zed keeps everything in one cohesive language. Below, try switching between the exact symbolic derivative of a cubic curve and a C-exportable fixed-width `i32` kernel.",
+      "heading": "Calculus as a Language Feature",
+      "body": "Most languages make you derive formulas by hand, approximate them numerically, or pull in a big library. In Zed, `derivative(fall)` is simply another function. The compiler differentiates `fall` symbolically (the same rules you learned in school), simplifies the result, and compiles it to a handful of machine instructions. Pick a planet and drag the time slider: distance, speed, and acceleration all update live.",
       "keyPoints": [
-        "Notice how `derivative(cube)(2.0)` differentiates an ordinary Zed function cleanly at compile time.",
-        "Fixed-width types like `i32` let you match C ABIs exactly with checked overflow boundaries.",
-        "Try changing the polynomial in the editor (for example, `x * x * x + 2.0 * x`) and watch the derivative update live!"
+        "For `fall(t) = ½ g t²`, Zed produces `velocity(t) = g t` and `acceleration(t) = g` — exactly.",
+        "Because `fall` takes seconds and returns meters, `derivative(fall)` returns meters per second, and its derivative meters per second squared.",
+        "Try changing `fall` in the editor, for example adding `+ (2.0 with units(\"m s^-1\")) * t` for an initial downward throw."
+      ]
+    },
+    {
+      "heading": "Gradients with a Different Unit per Input",
+      "body": "The second tab differentiates kinetic energy `E = ½ m v²` with respect to both mass and speed. The two answers have different units: joules per kilogram, and `kg m s^-1` — which is exactly momentum. Zed works this out by itself and would refuse to compile if you mixed them up.",
+      "keyPoints": [
+        "The derivative with respect to speed is `m × v`: the momentum of the moving object.",
+        "Declare the wrong unit on a result (like meters for a speed) and the compiler stops you — see the error example below.",
+        "All unit bookkeeping is erased after checking, so the compiled code is pure floating-point math."
       ]
     }
   ],
   "examples": [
     {
-      "id": "ffi-export-scale-add",
-      "title": "Fixed-width scale-and-add kernel",
-      "description": "Computes a bounded linear transform using explicit 32-bit integers ready for C interop.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "//@control scale slider min=1 max=10 step=1 label=\"Scale factor\"\n//@control offset number min=0 max=50 step=1 label=\"Bias offset\"\n//@output result number label=\"Scaled output\"\nscaleAdd(x: int, factor: int, bias: int) -> int = x * factor + bias;\n\nmain() -> int = {\n  scale = 4;\n  offset = 5;\n  scaleAdd(x: 6, factor: scale, bias: offset)\n};",
-      "expectedOutput": "int:29",
+      "id": "calculus-falling-object",
+      "title": "Falling object: distance → speed → acceleration",
+      "description": "Differentiate a position function twice; units go from m to m s^-1 to m s^-2 automatically.",
+      "code": "//@control seconds slider min=0 max=10 step=1 label=\"Time since the drop\" unit=\"s\"\n//@control gravity radio options=\"9.81:Earth|1.62:Moon|3.71:Mars|24.79:Jupiter\" label=\"Where are we?\"\n//@output fallen number label=\"Distance fallen\" unit=\"m\" digits=3\n//@output speed number label=\"Speed = derivative(fall)\" unit=\"m/s\" digits=3\n//@output accel number label=\"Acceleration = derivative(derivative(fall))\" unit=\"m/s²\" digits=3\ngravity = 9.81;\n\n// An ordinary function of time (seconds) that returns a distance (meters).\nfall(t: f64 with units(\"s\")) -> f64 with units(\"m\") =\n  0.5 * (gravity with units(\"m s^-2\")) * t * t;\n\nmain() = {\n  seconds = 3;\n  at = f64(seconds) with units(\"s\");\n  // `derivative` is built in: Zed differentiates `fall` symbolically, and the\n  // units come along for free: m -> m s^-1 -> m s^-2.\n  velocity = derivative(fall);\n  acceleration = derivative(velocity);\n  .fallen = fall(at);\n  .speed = velocity(at);\n  .accel = acceleration(at);\n};",
+      "expectedOutput": "record:{fallen=f64:0x4046128f5c28f5c2,speed=f64:0x403d6e147ae147ae,accel=f64:0x40239eb851eb851f}",
       "expectedTypes": [
-        "main: () -> int"
+        "main: () -> {| accel: f64, fallen: f64, speed: f64 |}"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "calculus-energy-gradient",
+      "title": "Gradient of kinetic energy",
+      "description": "Both partial derivatives of ½mv² at once — one in J/kg, the other in kg m s^-1 (momentum).",
+      "code": "//@control kg slider min=1 max=100 step=1 label=\"Mass\" unit=\"kg\"\n//@control mps slider min=0 max=40 step=1 label=\"Speed\" unit=\"m/s\"\n//@output energy number label=\"Kinetic energy ½mv²\" unit=\"J\" digits=3\n//@output perKg number label=\"∂E/∂m (energy per extra kilogram)\" unit=\"J/kg\" digits=3\n//@output momentum number label=\"∂E/∂v (that's momentum!)\" unit=\"kg·m/s\" digits=3\nenergy(m: f64 with units(\"kg\"), v: f64 with units(\"m s^-1\")) -> f64 with units(\"J\") =\n  0.5 * m * v * v;\n\nmain() = {\n  kg = 2;\n  mps = 3;\n  mass = f64(kg) with units(\"kg\");\n  speed = f64(mps) with units(\"m s^-1\");\n  // `gradient` returns every partial derivative at once, each with its own unit.\n  slopes = gradient(energy)(mass, speed);\n  .energy = energy(mass, speed);\n  .perKg = slopes[0] else #outOfBounds -> 0.0;\n  .momentum = slopes[1] else #outOfBounds -> 0.0;\n};",
+      "expectedOutput": "record:{energy=f64:0x4022000000000000,perKg=f64:0x4012000000000000,momentum=f64:0x4018000000000000}",
+      "expectedTypes": [
+        "main: () -> {| energy: f64, momentum: f64, perKg: f64 |}"
       ]
     }
   ],
   "experiments": [
     {
       "id": "showcase-ad-proofs-ffi-change-input",
-      "title": "Double the scale factor",
-      "prompt": "Set `scale` to 8 and `offset` to 5, then verify `6 * 8 + 5 = 53`.",
-      "hint": "Try editing `x: 6` right in the editor to test any other input value too.",
+      "title": "Drop something on the Moon",
+      "prompt": "Choose the Moon (`gravity = 1.62`) and set `seconds` to 4. How far has it fallen, and how fast is it going?",
+      "hint": "Distance = ½ × 1.62 × 4² = 12.96 m, speed = 1.62 × 4 = 6.48 m/s, and acceleration stays 1.62 m/s².",
       "mode": "executable",
-      "tryCode": "//@control scale slider min=1 max=10 step=1 label=\"Scale factor\"\n//@control offset number min=0 max=50 step=1 label=\"Bias offset\"\n//@output result number label=\"Scaled output\"\nscaleAdd(x: int, factor: int, bias: int) -> int = x * factor + bias;\n\nmain() -> int = {\n  scale = 8;\n  offset = 5;\n  scaleAdd(x: 6, factor: scale, bias: offset)\n};",
-      "expectedOutput": "int:53"
+      "tryCode": "//@control seconds slider min=0 max=10 step=1 label=\"Time since the drop\" unit=\"s\"\n//@control gravity radio options=\"9.81:Earth|1.62:Moon|3.71:Mars|24.79:Jupiter\" label=\"Where are we?\"\n//@output fallen number label=\"Distance fallen\" unit=\"m\" digits=3\n//@output speed number label=\"Speed = derivative(fall)\" unit=\"m/s\" digits=3\n//@output accel number label=\"Acceleration = derivative(derivative(fall))\" unit=\"m/s²\" digits=3\ngravity = 1.62;\n\n// An ordinary function of time (seconds) that returns a distance (meters).\nfall(t: f64 with units(\"s\")) -> f64 with units(\"m\") =\n  0.5 * (gravity with units(\"m s^-2\")) * t * t;\n\nmain() = {\n  seconds = 4;\n  at = f64(seconds) with units(\"s\");\n  // `derivative` is built in: Zed differentiates `fall` symbolically, and the\n  // units come along for free: m -> m s^-1 -> m s^-2.\n  velocity = derivative(fall);\n  acceleration = derivative(velocity);\n  .fallen = fall(at);\n  .speed = velocity(at);\n  .accel = acceleration(at);\n};",
+      "expectedOutput": "record:{fallen=f64:0x4029eb851eb851ec,speed=f64:0x4019eb851eb851ec,accel=f64:0x3ff9eb851eb851ec}"
+    },
+    {
+      "id": "calculus-try-wrong-unit",
+      "title": "Try claiming a speed is a distance",
+      "prompt": "The derivative of meters with respect to seconds is meters per second. Declaring the result as plain meters is caught at compile time.",
+      "hint": "Change `units(\"m\")` to `units(\"m s^-1\")` and it compiles.",
+      "mode": "expected_error",
+      "tryCode": "fall(t: f64 with units(\"s\")) -> f64 with units(\"m\") = 0.5 * (9.81 with units(\"m s^-2\")) * t * t;\n\nmain() -> f64 = {\n  speed: f64 with units(\"m\") = derivative(fall)(3.0 with units(\"s\"));\n  speed\n};",
+      "expectedErrorCode": "E_UNIT_MISMATCH"
     }
   ]
 }

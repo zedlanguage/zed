@@ -4,12 +4,12 @@
   "tierId": "internals",
   "bfsLevel": 5,
   "anchor": "#type-lattice-domains",
-  "title": "Flow-Sensitive Narrowing & Range Types",
-  "summary": "Zed tracks exact integer intervals and automatically narrows variable types inside every `if` and `match` branch — eliminating redundant checks and proving branches safe.",
+  "title": "Smart Narrowing & Range Types",
+  "summary": "Zed tracks the exact range of every integer and narrows it inside each `if` branch — so checks you have already made never need repeating, and impossible failures disappear.",
   "highlights": [
-    "Checking `if x > 0` narrows `x` to `int[1..]` inside the `then` branch automatically.",
-    "Checking `else if x < 0` leaves `x` narrowed to the exact singleton `0` in the final `else` branch!",
-    "Explore the type lattice visualizer below to inspect subset and difference relationships."
+    "After `if x != 0`, Zed knows `x` is not zero inside that branch — so `100 div x` needs no `#divByZero` handling.",
+    "Types are sets: `int[1..]` is \"every integer from 1 up\", and branches intersect these sets automatically.",
+    "Explore the visualizer below to see how ranges and failure cases nest inside each other."
   ],
   "prerequisites": [
     "showcase-types-failures",
@@ -22,20 +22,20 @@
   "sections": [
     {
       "heading": "How Branches Narrow Types Automatically",
-      "body": "In Zed, types are mathematical sets of values. When you write `if x > 0 then ... else if x < 0 then ... else ...`, the compiler intersects `x`'s set with each condition. By the time execution reaches the final `else`, Zed knows mathematically that `x` can ONLY be `0` — no casts or assertions needed.",
+      "body": "In Zed, a type is a set of values. When you write `if x != 0 then ... else ...`, the compiler removes 0 from `x`'s set inside the `then` branch. Dividing by `x` there can no longer fail, so the `#divByZero` case simply vanishes — no casts, no assertions, no runtime check.",
       "keyPoints": [
-        "Slide `x` across negative, zero, and positive values below to see how each narrowed branch responds.",
-        "Because `x` is proven non-zero inside the `x > 0` and `x < 0` branches, dividing by `x` there never even needs a `#divByZero` handler!"
+        "Slide `value` through negative numbers, zero, and positive numbers to see each branch respond.",
+        "Delete the `if` in the editor and the compiler immediately asks you to handle `#divByZero` again."
       ]
     }
   ],
   "examples": [
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "lattice-occurrence-narrowing",
       "title": "Automatic non-zero narrowing eliminates `#divByZero`",
       "description": "Divides 100 by `x` cleanly inside narrowed branches where Zed proves `x != 0` statically.",
-      "mode": "executable",
-      "parityCheck": false,
       "code": "//@control value slider min=-10 max=10 step=1 label=\"Input x (try negative, 0, positive)\"\n//@output result badge label=\"Narrowed result\"\n// Inside `x != 0`, Zed proves `x` cannot be zero, so `100 div x` needs no fallback!\nsafeScale(x: int) -> int =\n  if x != 0 then 100 div x else 0;\n\nmain() -> int = {\n  value = 5;\n  safeScale(x: value)\n};",
       "expectedOutput": "int:20",
       "expectedTypes": [
@@ -56,24 +56,24 @@
   ],
   "visualizer": {
     "kind": "type_lattice",
-    "title": "Interactive Set-Theoretic Subtyping & Narrowing Lattice",
+    "title": "How Types Nest and Narrow",
     "defaultConfig": {
       "focus": "domain"
     },
     "presets": [
       {
-        "label": "Domain Alias u8",
+        "label": "u8 is a range of int",
         "payload": {
           "focus": "domain"
         }
       },
       {
-        "label": "Failure Narrowing",
+        "label": "Handling a failure",
         "payload": {
           "focus": "narrow"
         }
       }
     ],
-    "guidance": "Compare `u8 = int[0..=255]` subset inclusion with flow-sensitive set difference `(int | #divByZero) \\ #divByZero`."
+    "guidance": "Compare `u8 = int[0..=255]` sitting inside `int` with how handling `#divByZero` removes it from a result type."
   }
 }

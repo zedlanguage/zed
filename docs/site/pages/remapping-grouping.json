@@ -4,12 +4,12 @@
   "tierId": "collections",
   "bfsLevel": 2,
   "anchor": "#remapping-grouping",
-  "title": "Grouping, Bucketing & Aggregation",
-  "summary": "Classify records into buckets, tally counts, and compute group totals in clean single-pass loops — the building blocks of fast analytics in Zed.",
+  "title": "Grouping, Bucketing & Totals",
+  "summary": "Sort records into buckets with a plain classification function, then count and total each bucket with a one-line pipeline — the building blocks of fast analytics.",
   "highlights": [
-    "Group items by any computed key (like tier, region, or numeric range) with straightforward pure functions.",
-    "Accumulate multiple summary stats cleanly in one pass without intermediate heap churn.",
-    "Immutable updates ensure aggregations stay deterministic regardless of parallel scheduling."
+    "Classify items into named buckets like `#fast | #normal | #slow` with an ordinary function.",
+    "Count with `.len` and total with `.foldl` — no manual loop counters needed.",
+    "Pure steps mean the work can be split across cores and still give identical totals."
   ],
   "prerequisites": [
     "morphisms-maps",
@@ -21,37 +21,38 @@
   ],
   "sections": [
     {
-      "heading": "Bucketing Data Cleanly in One Pass",
-      "body": "Analytics workloads often split data into buckets — for example, grouping latency measurements into fast, normal, and slow tiers. In Zed, you write a crisp classification helper and accumulate the bucket count or sum directly with primed loop variables.",
+      "heading": "Bucketing Data in One Readable Pass",
+      "body": "Analytics often means splitting data into groups — for example web requests that were fast, normal, or slow. In Zed, `classify` returns one of three named tags, and the pipeline keeps the samples whose tag matches the tier you picked. The type `#fast | #normal | #slow` lists every possible bucket, so a typo like `#medium` is a compile error, not an empty chart.",
       "keyPoints": [
-        "Pick a target tier with the radio buttons below (`#fast`, `#normal`, or `#slow`) to count how many requests fall into that tier.",
-        "Adjust the fast-latency cutoff slider to see counts shift immediately across tiers."
+        "Pick a tier with the radio buttons to see how many requests landed there and how much time they took.",
+        "Move the fast-tier limit to watch requests shift between buckets.",
+        "Try a fourth bucket, `#glacial`, for anything over 80 ms — the compiler will guide you through the changes."
       ]
     }
   ],
   "examples": [
     {
-      "id": "grouping-bucket-count",
-      "title": "Classify and count latency buckets",
-      "description": "Groups latency samples into fast, normal, and slow tiers and counts matches for the chosen tier.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control targetTier radio options=\"0:Fast|1:Normal|2:Slow\" label=\"Tier to count\"\n//@output result meter label=\"Requests in selected tier\" min=0 max=7\nclassify(ms: int, fastLimit: int) -> int =\n  if ms <= fastLimit then 0 else if ms <= fastLimit * 2 then 1 else 2;\n\nmain() -> int = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 20;\n  targetTier = 1;\n  r = loop i {\n    initial .hits = 0;\n    while i < samples.len;\n    ms = samples[i] else #outOfBounds -> 0;\n    hits' = if classify(ms:, fastLimit:) == targetTier then hits + 1 else hits;\n  };\n  r.hits\n};",
-      "expectedOutput": "int:2",
+      "id": "grouping-bucket-count",
+      "title": "Classify, count, and total latency buckets",
+      "description": "Sorts request times into fast, normal, and slow tiers, then counts and totals your chosen tier.",
+      "code": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control tier radio options=\"#fast:Fast|#normal:Normal|#slow:Slow\" label=\"Tier to inspect\"\n//@output count meter label=\"Requests in this tier\" min=0 max=7\n//@output totalMs number label=\"Total time spent in this tier\" unit=\"ms\"\nclassify(ms: int, fastLimit: int) -> #fast | #normal | #slow =\n  if ms <= fastLimit then #fast else if ms <= fastLimit * 2 then #normal else #slow;\n\nmain() = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 20;\n  tier = #normal;\n  inTier = samples.where(ms -> classify(ms:, fastLimit:) == tier);\n  .count = inTier.len;\n  .totalMs = inTier.orderedValues.foldl(0, (a, b) -> a + b);\n};",
+      "expectedOutput": "record:{count=int:2,totalMs=int:57}",
       "expectedTypes": [
-        "main: () -> int"
+        "main: () -> {| count: int[0..], totalMs: int |}"
       ]
     }
   ],
   "experiments": [
     {
       "id": "remapping-grouping-change-input",
-      "title": "Count the fast tier with a 30 ms cutoff",
-      "prompt": "Set `fastLimit` to 30 and `targetTier` to `0` (Fast) to see how many samples finish in 30 ms or less.",
-      "hint": "Samples 8, 15, and 22 are `<= 30`, giving 3 hits.",
+      "title": "Count the fast tier with a 30 ms limit",
+      "prompt": "Set `fastLimit` to 30 and `tier` to `#fast`. How many requests finished in 30 ms or less?",
+      "hint": "8, 15, and 22 are at most 30, so the count is 3 and the total is 45 ms.",
       "mode": "executable",
-      "tryCode": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control targetTier radio options=\"0:Fast|1:Normal|2:Slow\" label=\"Tier to count\"\n//@output result meter label=\"Requests in selected tier\" min=0 max=7\nclassify(ms: int, fastLimit: int) -> int =\n  if ms <= fastLimit then 0 else if ms <= fastLimit * 2 then 1 else 2;\n\nmain() -> int = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 30;\n  targetTier = 0;\n  r = loop i {\n    initial .hits = 0;\n    while i < samples.len;\n    ms = samples[i] else #outOfBounds -> 0;\n    hits' = if classify(ms:, fastLimit:) == targetTier then hits + 1 else hits;\n  };\n  r.hits\n};",
-      "expectedOutput": "int:3"
+      "tryCode": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control tier radio options=\"#fast:Fast|#normal:Normal|#slow:Slow\" label=\"Tier to inspect\"\n//@output count meter label=\"Requests in this tier\" min=0 max=7\n//@output totalMs number label=\"Total time spent in this tier\" unit=\"ms\"\nclassify(ms: int, fastLimit: int) -> #fast | #normal | #slow =\n  if ms <= fastLimit then #fast else if ms <= fastLimit * 2 then #normal else #slow;\n\nmain() = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 30;\n  tier = #fast;\n  inTier = samples.where(ms -> classify(ms:, fastLimit:) == tier);\n  .count = inTier.len;\n  .totalMs = inTier.orderedValues.foldl(0, (a, b) -> a + b);\n};",
+      "expectedOutput": "record:{count=int:3,totalMs=int:45}"
     }
   ]
 }

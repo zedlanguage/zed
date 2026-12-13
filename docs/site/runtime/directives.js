@@ -95,6 +95,7 @@ export function parseDirectives(rawSource) {
         unit: attrs.unit || '',
         min: attrs.min !== undefined ? toFinite(attrs.min, 0) : 0,
         max: attrs.max !== undefined ? toFinite(attrs.max, 100) : 100,
+        digits: attrs.digits !== undefined ? Math.max(0, Math.min(12, Math.trunc(toFinite(attrs.digits, 6)))) : null,
       });
       continue;
     }

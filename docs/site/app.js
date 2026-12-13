@@ -24,6 +24,11 @@ import { renderControlsBar, renderOutputPanel } from './runtime/controls_ui.js';
 import { parseDirectives, writeBindingValue } from './runtime/directives.js';
 import { createPlaygroundRunner } from './runtime/playground_wasm.js';
 
+/** Escapes prose and renders `inline code` spans as <code> for friendlier lesson text. */
+function richText(value) {
+  return escapeHtml(value).replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
 const state = {
   toc: null,
   flatTopics: [],
@@ -83,7 +88,7 @@ function renderTree(filterText = '') {
     html += `<ul class="tier-list" role="group"${isOpen ? '' : ' hidden'}>`;
     for (const t of matched) {
       const cls = t.id === activeId ? 'topic-link active' : 'topic-link';
-      html += `<li role="treeitem"><a class="${cls}" href="${escapeHtml(t.anchor)}" data-topic-id="${escapeHtml(t.id)}">${escapeHtml(t.title)}</a></li>`;
+      html += `<li role="treeitem"><a class="${cls}" href="${escapeHtml(t.anchor)}" data-topic-id="${escapeHtml(t.id)}">${escapeHtml(t.title.replaceAll('`', ''))}</a></li>`;
     }
     html += `</ul></section>`;
   }
@@ -140,7 +145,7 @@ function mountVisualizer(container, vizSpec) {
         <option value="benchMatrix">4-Level Benchmark Matrix</option>
         <option value="raggedTelemetry">Ragged Mixed-Depth Telemetry</option>
       </select>
-      <button class="mini-btn" type="button" data-mode>Switch to Pivot Row+Col</button>
+      <button class="mini-btn" type="button" data-mode>Switch to pivot view</button>
     `;
     const input = document.createElement('textarea');
     input.className = 'code-editor';
@@ -166,7 +171,7 @@ function mountVisualizer(container, vizSpec) {
     });
     controls.querySelector('[data-mode]').addEventListener('click', (e) => {
       mode = mode === 'nested' ? 'pivot' : 'nested';
-      e.target.textContent = mode === 'nested' ? 'Switch to Pivot Row+Col' : 'Switch to Column-Colspan Tree';
+      e.target.textContent = mode === 'nested' ? 'Switch to pivot view' : 'Switch to nested headers';
       redraw();
     });
     input.addEventListener('input', redraw);
@@ -177,16 +182,16 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'dag') {
     let parallelBool = true;
-    controls.innerHTML = `<button class="mini-btn" type="button" data-toggle>Mode: Parallel &&& Active</button>`;
+    controls.innerHTML = `<button class="mini-btn" type="button" data-toggle>Mode: parallel</button>`;
     const redraw = () => {
       stage.innerHTML = renderDdgSvg({ parallelBool });
       readout.textContent = parallelBool
         ? 'Independent expressions run side by side in parallel, and &&& cancels the sibling branch as soon as either side returns false.'
-        : 'Sequential evaluation baseline: each branch waits for the previous one to finish.';
+        : 'One at a time: each step waits for the previous one to finish.';
     };
     controls.querySelector('[data-toggle]').addEventListener('click', (e) => {
       parallelBool = !parallelBool;
-      e.target.textContent = parallelBool ? 'Mode: Parallel &&& Active' : 'Mode: Sequential Baseline';
+      e.target.textContent = parallelBool ? 'Mode: parallel' : 'Mode: one at a time';
       redraw();
     });
     redraw();
@@ -195,10 +200,10 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'wavefront') {
     let step = 3;
-    controls.innerHTML = `<label class="mini-btn">Wavefront Step <input type="range" min="0" max="6" value="3" data-step></label>`;
+    controls.innerHTML = `<label class="mini-btn">Step <input type="range" min="0" max="6" value="3" data-step></label>`;
     const redraw = () => {
       stage.innerHTML = renderWavefrontSvg({ rows: 4, cols: 4, activeStep: step });
-      readout.textContent = `Anti-diagonal i + j == ${step}: all highlighted cells run concurrently.`;
+      readout.textContent = `Step ${step}: every highlighted cell (row + column == ${step}) depends only on earlier steps, so they can all be computed at once.`;
     };
     controls.querySelector('[data-step]').addEventListener('input', (e) => {
       step = Number(e.target.value);
@@ -210,10 +215,10 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'frame_ring') {
     let tick = 5;
-    controls.innerHTML = `<label class="mini-btn">Frame Tick <input type="range" min="0" max="12" value="5" data-tick></label>`;
+    controls.innerHTML = `<label class="mini-btn">Step <input type="range" min="0" max="12" value="5" data-tick></label>`;
     const redraw = () => {
       stage.innerHTML = `${renderFrameRingSvg({ capacity: 4, windowDepth: 3, currentTick: tick })}<div style="height:0.8rem"></div>${renderDbspWaveSvg({ waveIndex: tick })}`;
-      readout.textContent = `Tick t=${tick}: O(1) ring slot ${tick % 4} holds frames[0]; DBSP Z-set wave ${tick} propagates incremental deltas.`;
+      readout.textContent = `Step ${tick}: the newest value lives in slot ${tick % 4}; older slots are reused, so memory stays fixed. Below, only the changed rows (+1 / -1) flow through the stream.`;
     };
     controls.querySelector('[data-tick]').addEventListener('input', (e) => {
       tick = Number(e.target.value);
@@ -225,10 +230,10 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'dbsp') {
     let wave = 2;
-    controls.innerHTML = `<label class="mini-btn">Wave # <input type="range" min="1" max="8" value="2" data-wave></label>`;
+    controls.innerHTML = `<label class="mini-btn">Update # <input type="range" min="1" max="8" value="2" data-wave></label>`;
     const redraw = () => {
       stage.innerHTML = renderDbspWaveSvg({ waveIndex: wave });
-      readout.textContent = `DBSP incremental wave #${wave}: only changed weighted tuples (+1 / -1) traverse the operator graph.`;
+      readout.textContent = `Update #${wave}: only the rows that changed (+1 added / -1 removed) flow through the pipeline, instead of recomputing everything.`;
     };
     controls.querySelector('[data-wave]').addEventListener('input', (e) => {
       wave = Number(e.target.value);
@@ -240,10 +245,10 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'persistent_tree') {
     let inserted = 14;
-    controls.innerHTML = `<label class="mini-btn">Insert Key <select data-key><option value="14">14 (Right Path)</option><option value="3">3 (Left Path)</option></select></label>`;
+    controls.innerHTML = `<label class="mini-btn">Insert <select data-key><option value="14">14 (Right Path)</option><option value="3">3 (Left Path)</option></select></label>`;
     const redraw = () => {
       stage.innerHTML = renderPersistentTreeSvg({ insertKey: inserted });
-      readout.textContent = `Inserting key ${inserted} copies only O(log n) spine nodes while sharing all unchanged subtrees in O(1).`;
+      readout.textContent = `Inserting ${inserted} copies only the few nodes on its path; every other subtree is shared with the old version.`;
     };
     controls.querySelector('[data-key]').addEventListener('change', (e) => {
       inserted = Number(e.target.value);
@@ -255,12 +260,12 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'type_lattice') {
     let focus = 'narrow';
-    controls.innerHTML = `<select class="mini-btn" data-focus><option value="narrow">Narrowing: (int | #divByZero) \\ #divByZero</option><option value="domain">Domain alias: u8 == int[0..=255]</option></select>`;
+    controls.innerHTML = `<select class="mini-btn" data-focus><option value="narrow">Handling a failure: int | #divByZero → int</option><option value="domain">u8 is the range int[0..=255]</option></select>`;
     const redraw = () => {
       stage.innerHTML = renderTypeLatticeSvg({ focus });
       readout.textContent = focus === 'narrow'
-        ? 'Flow-sensitive difference removes #divByZero after an else handler.'
-        : 'Machine integer widths are exact interval subsets of mathematical int.';
+        ? 'Handling the failure with else removes #divByZero, leaving a plain int.'
+        : 'Machine integer types like u8 are exact ranges inside the mathematical integers.';
     };
     controls.querySelector('[data-focus]').addEventListener('change', (e) => {
       focus = e.target.value;
@@ -272,10 +277,10 @@ function mountVisualizer(container, vizSpec) {
 
   if (vizSpec.kind === 'tensor_layout') {
     let layoutMode = 'row_major';
-    controls.innerHTML = `<select class="mini-btn" data-layout><option value="row_major">Row-Major</option><option value="col_major">Column-Major</option><option value="xor_swizzle">XOR-Swizzled (Bank-Conflict-Free)</option></select>`;
+    controls.innerHTML = `<select class="mini-btn" data-layout><option value="row_major">Row-Major</option><option value="col_major">Column-Major</option><option value="xor_swizzle">Swizzled (no bank conflicts)</option></select>`;
     const redraw = () => {
       stage.innerHTML = renderTensorLayoutSvg({ rows: 4, cols: 4, mode: layoutMode });
-      readout.textContent = `4x4 tensor mapped via ${layoutMode.replace('_', ' ')} addressing.`;
+      readout.textContent = `A 4 × 4 tensor stored ${layoutMode === 'row_major' ? 'row by row' : layoutMode === 'col_major' ? 'column by column' : 'with a swizzle that spreads each column across memory banks'}.`;
     };
     controls.querySelector('[data-layout]').addEventListener('change', (e) => {
       layoutMode = e.target.value;
@@ -298,8 +303,8 @@ function mountVisualizer(container, vizSpec) {
     const redraw = () => {
       stage.innerHTML = renderUnitsSvg({ scenario });
       readout.textContent = scenario === 'affine_err'
-        ? 'Static dimensional check rejects adding two absolute affine points.'
-        : 'Compile-time dimension exponents verify and cancel with zero runtime bytes.';
+        ? 'Adding two temperature readings has no physical meaning, so it is rejected before the program runs.'
+        : 'Units are checked and cancelled while compiling, then erased: zero runtime cost.';
     };
     controls.querySelector('[data-scenario]').addEventListener('change', (e) => {
       scenario = e.target.value;
@@ -318,7 +323,7 @@ function renderTopic(index) {
   const view = document.getElementById('topic-view');
   if (!view) return;
   const highlights = (topic.highlights || [])
-    .map((h) => `<li>${escapeHtml(h)}</li>`)
+    .map((h) => `<li>${richText(h)}</li>`)
     .join('');
   const examples = Array.isArray(topic.examples) && topic.examples.length > 0
     ? topic.examples
@@ -333,8 +338,8 @@ function renderTopic(index) {
   view.innerHTML = `
     <header class="topic-header">
       <span class="topic-kicker">${escapeHtml(tier.badge)} &middot; ${escapeHtml(tier.title)}</span>
-      <h1>${escapeHtml(topic.title)}</h1>
-      <p class="topic-summary">${escapeHtml(topic.summary)}</p>
+      <h1>${richText(topic.title)}</h1>
+      <p class="topic-summary">${richText(topic.summary)}</p>
     </header>
     ${highlights ? `<ul class="highlight-list">${highlights}</ul>` : ''}
     <section class="card" data-example-card>
@@ -359,15 +364,15 @@ function renderTopic(index) {
         </details>
       </div>
     </section>
-    ${topic.sections.map((s) => `<section class="card"><h2>${escapeHtml(s.heading)}</h2><p>${escapeHtml(s.body)}</p><ul>${s.keyPoints.map((k) => `<li>${escapeHtml(k)}</li>`).join('')}</ul>${s.surfaceCode ? `<pre class="lesson-code-block"><code>${highlightZed(s.surfaceCode)}</code></pre>` : ''}</section>`).join('')}
-    ${errorExps.map((e, i) => `<details class="card"><summary>${escapeHtml(e.title)} &mdash; <code>${escapeHtml(e.expectedErrorCode)}</code></summary><p>${escapeHtml(e.prompt)}</p><pre class="lesson-code-block"><code>${highlightZed(parseDirectives(e.tryCode).visibleCode)}</code></pre><p class="experiment-hint"><strong>Why Zed catches this:</strong> ${escapeHtml(e.hint)}</p><button class="mini-btn" type="button" data-load-err="${i}">Try in Playground</button></details>`).join('')}
+    ${topic.sections.map((s) => `<section class="card"><h2>${richText(s.heading)}</h2><p>${richText(s.body)}</p><ul>${s.keyPoints.map((k) => `<li>${richText(k)}</li>`).join('')}</ul>${s.surfaceCode ? `<p class="surface-note">Illustration (read-only):</p><pre class="lesson-code-block"><code>${highlightZed(s.surfaceCode)}</code></pre>` : ''}</section>`).join('')}
+    ${errorExps.map((e, i) => `<details class="card"><summary>${richText(e.title)} &mdash; <code>${escapeHtml(e.expectedErrorCode)}</code></summary><p>${richText(e.prompt)}</p><pre class="lesson-code-block"><code>${highlightZed(parseDirectives(e.tryCode).visibleCode)}</code></pre><p class="experiment-hint"><strong>Why Zed catches this:</strong> ${richText(e.hint)}</p><button class="mini-btn" type="button" data-load-err="${i}">Try in Playground</button></details>`).join('')}
     ${runnableExp ? `<section class="card experiment-card">
       <div class="card-head">
         <h2>Try It Yourself</h2>
         <button class="mini-btn" type="button" data-load-exp>Load Challenge into Editor</button>
       </div>
-      <p>${escapeHtml(runnableExp.prompt)}</p>
-      <p class="experiment-hint"><strong>Hint:</strong> ${escapeHtml(runnableExp.hint)}</p>
+      <p>${richText(runnableExp.prompt)}</p>
+      <p class="experiment-hint"><strong>Hint:</strong> ${richText(runnableExp.hint)}</p>
     </section>` : ''}
   `;
 
@@ -419,7 +424,7 @@ function renderTopic(index) {
 
   function loadRawSource(rawCode, descText) {
     activeSpec = parseDirectives(rawCode);
-    description.textContent = descText || '';
+    description.innerHTML = richText(descText || '');
     editor.setValue(activeSpec.visibleCode, { silent: true });
     activeCtrlHandle = renderControlsBar(controlsEl, activeSpec.controls, {
       onControlChange(varName, literal) {

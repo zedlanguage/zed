@@ -5,11 +5,11 @@
   "bfsLevel": 3,
   "anchor": "#frames-dbsp",
   "title": "Sliding Windows & Incremental Streams",
-  "summary": "Many simulations and streaming computations only ever look back a few steps (like the last two Fibonacci values). Zed keeps only that tiny sliding window in constant `O(1)` memory.",
+  "summary": "Many simulations and streams only ever look back a few steps (like the last two Fibonacci numbers). Zed keeps just that small window, so memory use stays constant no matter how long it runs.",
   "highlights": [
-    "Loops that only need the last `k` states run in constant memory — zero unbounded history arrays.",
-    "Primed updates (`prev' = curr; curr' = prev + curr;`) express step-by-step recurrences clearly with zero aliasing bugs.",
-    "Step the interactive ring-buffer visualizer below to see slots wrap around cleanly in `O(1)` space."
+    "Loops that only need the last few states run in constant memory — no ever-growing history arrays.",
+    "Primed updates (`prev' = curr; curr' = prev + curr;`) describe the next step without overwriting anything mid-step.",
+    "Step through the ring-buffer visualizer below to see a fixed set of slots being reused."
   ],
   "prerequisites": [
     "ddg-parallelism",
@@ -22,20 +22,21 @@
   "sections": [
     {
       "heading": "Constant-Memory Recurrences With Primed Updates",
-      "body": "In a traditional imperative loop, updating `prev` and `curr` at the same time is easy to get wrong if you overwrite `prev` before reading it. In Zed, unprimed names (`prev`, `curr`) ALWAYS refer to the start of the current iteration, while primed names (`prev'`, `curr'`) define the next iteration cleanly.",
+      "body": "In a typical loop, updating `prev` and `curr` together is easy to get wrong: overwrite `prev` first and `curr` gets the wrong value. In Zed, plain names (`prev`, `curr`) always mean \"the value at the start of this step\", and primed names (`prev'`, `curr'`) mean \"the value for the next step\". Order does not matter and nothing is clobbered.",
       "keyPoints": [
-        "Slide `steps` up to 20 to watch the Fibonacci sequence grow using just two integer registers!",
-        "Because `prev` never changes mid-iteration, you can even swap the order of `prev' = curr;` and `curr' = prev + curr;` and get the exact same answer."
+        "Slide `steps` up to 20 to watch Fibonacci grow while only two numbers are ever stored.",
+        "Swap the two update lines in the editor — you get exactly the same answer.",
+        "The same idea powers Zed streams: each new input only updates what changed instead of recomputing everything."
       ]
     }
   ],
   "examples": [
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "frames-fib-window",
       "title": "Constant-memory Fibonacci sliding window",
       "description": "Advances a two-slot window across N steps using unambiguous primed updates.",
-      "mode": "executable",
-      "parityCheck": false,
       "code": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nmain() -> int = {\n  steps = 10;\n  fib(n: steps)\n};",
       "expectedOutput": "int:55",
       "expectedTypes": [
@@ -56,7 +57,7 @@
   ],
   "visualizer": {
     "kind": "frame_ring",
-    "title": "O(1) Frame Ring (`frames[-k]`) & DBSP Wave Visualizer",
+    "title": "A Fixed Ring of Slots for Recent Steps",
     "defaultConfig": {
       "capacity": 4,
       "windowDepth": 3,
@@ -64,7 +65,7 @@
     },
     "presets": [
       {
-        "label": "Tick 0 (Startup)",
+        "label": "Step 0 (start)",
         "payload": {
           "capacity": 4,
           "windowDepth": 3,
@@ -72,7 +73,7 @@
         }
       },
       {
-        "label": "Tick 5 (Steady Ring)",
+        "label": "Step 5 (ring in use)",
         "payload": {
           "capacity": 4,
           "windowDepth": 3,
@@ -80,7 +81,7 @@
         }
       },
       {
-        "label": "Tick 10 (Wrapped)",
+        "label": "Step 10 (wrapped around)",
         "payload": {
           "capacity": 4,
           "windowDepth": 3,
@@ -88,6 +89,6 @@
         }
       }
     ],
-    "guidance": "Advance the tick slider to watch `frames[0]`, `frames[-1]`, and `frames[-2]` rotate across 4 fixed slots."
+    "guidance": "Move the step slider: the current and previous two values rotate through the same 4 slots, so memory never grows."
   }
 }

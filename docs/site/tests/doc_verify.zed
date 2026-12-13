@@ -1,4 +1,4 @@
-// Self-hosted automated doc-site and reactive-playground verifier (`R9-01c/docs-verify`). Verifies BFS
+// Self-hosted automated doc-site and reactive-playground verifier. Verifies BFS
 // curriculum and treeview/anchor referential integrity, checked inline doc directives (`{@link}`, `{@type}`,
 // `{@sig}`, `{@source}`, `{@eval}`), colspan multi-level map header sums, and 4-profile
 // reactive/batch/retained commutation in O(V + E).

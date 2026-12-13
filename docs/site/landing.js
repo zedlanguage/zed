@@ -1,103 +1,116 @@
 // Interactive showcase tab switcher and zero-dependency syntax highlighting for the Zed landing page.
+// Every snippet below is compiled and run by `tests/verify_site.mjs` against the live in-browser
+// compiler, and must produce exactly `expected`; `output` is the friendly rendering of that value.
 import { highlightZed } from './highlight.js';
 
 export const SHOWCASE_EXAMPLES = [
   {
-    id: 'refinements',
-    tab: 'Refinements & Failures',
-    kicker: 'Set-Theoretic Types + #atom Failures',
-    title: 'Division-by-zero & invalid ranges eliminated at compile time',
+    id: 'failures',
+    tab: 'No Crashes',
+    kicker: 'Exact types + failures as values',
+    title: 'Division by zero and bad ranges caught before your program runs',
     blurb:
-      'Refinement domains like int[1..] are checked statically across branches. Failure atoms (#divZero) compose as ordinary union values — no exceptions, no nulls, no hidden control flow.',
-    topicAnchor: '#failure-as-data',
-    topicLabel: 'Try Failure-as-Data in Live Playground',
+      'Types are sets of values (int[1..] means "1 or more"), and anything that can fail says so in its type. You handle failures with a short else clause, right where they happen: no exceptions, no nulls, no surprises.',
+    topicAnchor: '#showcase-types-failures',
+    topicLabel: 'Try exact types live',
+    expected: 'int:70',
     output: '70',
-    code: `// Refinement types eliminate invalid ranges statically;
-// failure atoms compose cleanly with zero exceptions or nulls.
-safe_ratio(num: int, den: int) -> int | #divZero =
-  if den == 0 then #divZero else num / den;
+    code: `// Failure is part of the type: no exceptions, no nulls.
+safeRatio(num: int, den: int) -> int | #divByZero = num div den;
 
-scaled_ratio(a: int, b: int, scale: int[1..]) -> int {
-  q = safe_ratio(a, b) else #divZero -> 0;
+// Types are sets of values: \`scale\` can only be 1 or more.
+scaledRatio(a: int, b: int, scale: int[1..]) -> int {
+  q = safeRatio(a, b) else #divByZero -> 0;
   q * scale
 }
 
-main() -> int = scaled_ratio(42, 6, 10) + scaled_ratio(42, 0, 10);`,
+main() -> int = scaledRatio(42, 6, 10) + scaledRatio(42, 0, 10);`,
   },
   {
-    id: 'units',
+    id: 'calculus',
     tab: 'Units & Calculus',
-    kicker: 'Functorial Dimensional Analysis + Symbolic/AD',
-    title: 'Exact derivative & integral with erased physical units',
+    kicker: 'Physical units + built-in symbolic calculus',
+    title: 'derivative() knows that meters per second is a speed',
     blurb:
-      'Physical dimensions propagate symbolically through derivative, integral, gradient, and jvp/vjp (m / s -> m s^-1) and erase completely before codegen for zero runtime overhead.',
-    topicAnchor: '#units-affine',
-    topicLabel: 'Try Units & Calculus in Live Playground',
-    output: '48.2',
-    code: `// Units propagate symbolically through derivative & integral
-// and erase completely at compile time (zero runtime cost).
-pos(t: f64 with units("s")) -> f64 with units("m") =
-  (4.9 with units("m s^-2")) * t * t
-  + (3.0 with units("m s^-1")) * t;
+      'Attach real units to ordinary numbers and differentiate ordinary functions. Zed computes the exact derivative symbolically, derives its unit (m to m s^-1), checks everything at compile time, and then erases the units: the running code is a single multiply.',
+    topicAnchor: '#showcase-ad-proofs-ffi',
+    topicLabel: 'Try calculus with units live',
+    expected: 'f64:0x403d6e147ae147ae',
+    output: '29.43 (m/s)',
+    code: `// Position in meters as a function of time in seconds.
+fall(t: f64 with units("s")) -> f64 with units("m") =
+  0.5 * (9.81 with units("m s^-2")) * t * t;
 
 main() -> f64 {
-  vel = derivative(pos);
-  v_at_2 = vel(2.0 with units("s"));
-  p_at_2 = integral(vel, 2.0 with units("s"), 0.0 with units("m"));
-  (v_at_2 without units("m s^-1")) + (p_at_2 without units("m"))
+  // Exact symbolic derivative; its unit is inferred as m s^-1.
+  velocity = derivative(fall);
+  velocity(3.0 with units("s"))
 }`,
   },
   {
     id: 'parallel',
-    tab: 'Parallel DDG & Loops',
-    kicker: 'Deterministic Parallelism + Unified acc / acc\'',
-    title: 'Automatic dataflow parallelism & transparent loop state',
+    tab: 'Zero-Lock Multicore',
+    kicker: 'Proved acyclic dependency graphs',
+    title: 'Independent work runs on every core, with no locks and no races',
     blurb:
-      'Independent bindings form parallel dataflow branches with bit-identical 1-core == N-core results. Inside loops, acc always means pre-update state and acc\' is DAG-scheduled post-update.',
+      'Values never change after they are created, so the compiler proves which work is independent and spreads it across cores automatically. Totals combine in a fixed tree order, so 1 core and 64 cores give bit-identical answers.',
     topicAnchor: '#ddg-parallelism',
-    topicLabel: 'Explore DDG Visualizer & Playground',
+    topicLabel: 'Explore automatic parallelism',
+    expected: 'int:1463',
     output: '1463',
-    code: `// Default-local blocks, dot-exposed Form 2 records, and acc / acc'.
-summarize(xs: [int]) {
-  total = loop i {
-    initial acc = 0;
-    while i < xs.len;
-    v = xs[i] else #outOfBounds -> 0;
-    acc' = acc + v;
-    acc'
-  };
+    code: `summarize(xs: [int]) {
   .count = xs.len;
-  .sum = total;
+  // Fixed-order tree reduction: same bits on 1 core or 64.
+  .sum = xs >< (+) else #empty -> 0;
 }
 
 main() -> int {
-  // Independent calls schedule in parallel with identical results.
+  // Neither call reads the other: Zed may run them in parallel.
   left = summarize([1, 2, 3, 4]);
   right = summarize([10, 20, 30]);
   (left.count + left.sum) * 100 + (right.count + right.sum)
 }`,
   },
   {
-    id: 'security',
-    tab: '@cryptosafe & Ports',
-    kicker: 'Static Constant-Time + Capability Ports',
-    title: 'Branchless constant-time proofs & pure-by-default I/O',
+    id: 'partial-evaluation',
+    tab: 'Runs at Compile Time',
+    kicker: 'Universal partial evaluation',
+    title: 'One pure function: folded, baked into a table, or run live',
     blurb:
-      '@cryptosafe statically rejects secret-dependent branches and memory indexing. Functions are pure by default — filesystem, network, clock, and PMU access require explicit capability ports.',
-    topicAnchor: '#showcase-units-security',
-    topicLabel: 'Try @cryptosafe & Ports in Live Playground',
-    output: '2068',
-    code: `// @cryptosafe rejects secret-dependent branches at compile time.
-@cryptosafe
-ct_select(flag: int[0..=1], a: int, b: int) -> int =
-  b + (a - b) * flag;
+      'There is no separate compile-time dialect. Whenever a function\'s inputs are already known, the compiler simply runs it: constants fold, a 256-entry lookup table is baked into the binary, proved checks vanish, and the runtime itself is specialized for each target.',
+    topicAnchor: '#interleaved-pe',
+    topicLabel: 'See partial evaluation live',
+    expected: 'int:256',
+    output: '256',
+    code: `brighten(x: int[0..=255]) -> int = (x * x) div 255;
 
-// Pure by default: I/O requires explicit capability ports.
+// Run by the compiler: KNOWN is just the constant 100.
+KNOWN = brighten(160);
+
+// A 256-entry table, built while compiling and stored in the binary.
+TABLE = for i in 0..<256 { brighten(i) };
+
 main() -> int {
-  chosen = ct_select(1, 2026, 9999);
-  fallback = ct_select(0, 2026, 42);
-  chosen + fallback
+  reading = 200;  // in a real program: from a sensor or a file
+  (TABLE[reading] else #outOfBounds -> 0) + KNOWN
 }`,
+  },
+  {
+    id: 'security',
+    tab: 'Constant-Time Secrets',
+    kicker: '@cryptosafe + secret taint',
+    title: 'Secrets can never steer a branch or a memory lookup',
+    blurb:
+      'Mark a function @cryptosafe and a value as secret, and Zed guarantees the secret never controls a jump, a loop, or a table index. An if on a secret compiles to a branch-free select, closing timing side channels.',
+    topicAnchor: '#showcase-units-security',
+    topicLabel: 'Try @cryptosafe live',
+    expected: 'int:49',
+    output: '49',
+    code: `@cryptosafe
+selectShare(bit: bool with taint(#secret), a: int[0..=255], b: int[0..=255]) -> int =
+  if bit then a else b;  // compiled branch-free: timing never reveals \`bit\`
+
+main() -> int = selectShare(true, 42, 7) + selectShare(false, 42, 7);`,
   },
 ];
 

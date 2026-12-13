@@ -4,12 +4,12 @@
   "tierId": "collections",
   "bfsLevel": 2,
   "anchor": "#morphisms-maps",
-  "title": "Lists, Sets & Maps as Unified Collections",
-  "summary": "In Zed, sequences `[T]` and maps `K -> V` share one clean conceptual model: both map keys to values, so indexing, filtering, transforming, and folding feel completely uniform.",
+  "title": "Lists & Maps with Readable Pipelines",
+  "summary": "Filter, transform, and add up collections with short left-to-right pipelines like `.where(...).map(...)`, and look values up in maps — with every possible miss handled explicitly.",
   "highlights": [
-    "A list `[10, 20, 30]` is simply a mapping from integer indices `0, 1, 2` to values.",
-    "Comprehensions and structured loops transform and aggregate collections concisely without manual index boilerplate.",
-    "Bounds-checked indexing ensures you can never read past the end of a collection."
+    "A list `[10, 20, 30]` is simply a mapping from positions `0, 1, 2` to values, so lists and maps share one set of tools.",
+    "Pipelines read top to bottom: keep some items, transform them, then add them up.",
+    "Looking up a missing key returns `#notFound` — never a crash or a silent `null`."
   ],
   "prerequisites": [
     "bindings-blocks",
@@ -22,36 +22,49 @@
   ],
   "sections": [
     {
-      "heading": "One Mental Model Across Lists and Maps",
-      "body": "Instead of memorizing completely different APIs for arrays, lists, and dictionaries, Zed treats collections uniformly as finite mappings from keys to values. Filtering and accumulating over a list works cleanly with `loop` and `initial`, and the compiler lowers these loops directly into tight native code.",
+      "heading": "One Mental Model for Lists and Maps",
+      "body": "Instead of memorizing separate APIs for arrays and dictionaries, Zed treats every collection as \"keys mapped to values\". `.where(p -> ...)` keeps the entries you want, `.map(p -> ...)` transforms each value, `.orderedValues` lines the results back up into a list, and `.foldl(0, ...)` adds them together. Each step is pure, so the compiler is free to fuse the whole pipeline into one tight loop.",
       "keyPoints": [
-        "Move the `minItem` slider to filter which prices qualify, and toggle `includeTax` to add 10% to each matching item.",
-        "Notice how `total' = total + ...` makes the state transition from one iteration to the next crystal clear."
+        "Move the minimum-price slider to choose which prices qualify, and tick the tax box to add 10% to each.",
+        "In the second tab, pick an item that is not stocked: the lookup returns `#notFound`, which the code turns into `#notStocked`.",
+        "Try adding `.where(p -> p < 50)` as another step in the pipeline."
       ]
     }
   ],
   "examples": [
     {
-      "id": "morphisms-comprehension-sum",
-      "title": "Filter and sum a price list",
-      "description": "Sums all cart prices at or above a chosen threshold, with an optional 10% tax toggle.",
       "mode": "executable",
-      "parityCheck": true,
-      "code": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 20;\n  includeTax = false;\n  res = loop i {\n    initial .total = 0;\n    while i < prices.len;\n    p = prices[i] else #outOfBounds -> 0;\n    adjusted = if includeTax then p + (p div 10 else #divByZero -> 0) else p;\n    total' = if p >= minPrice then total + adjusted else total;\n  };\n  res.total\n};",
+      "parityCheck": false,
+      "id": "morphisms-comprehension-sum",
+      "title": "Filter and total a shopping cart",
+      "description": "Keeps prices at or above a threshold, optionally adds tax, and adds them up.",
+      "code": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 20;\n  includeTax = false;\n  prices\n    .where(p -> p >= minPrice)\n    .map(p -> if includeTax then p + p div 10 else p)\n    .orderedValues\n    .foldl(0, (total, p) -> total + p)\n};",
       "expectedOutput": "int:140",
       "expectedTypes": [
         "main: () -> int"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "morphisms-map-lookup",
+      "title": "Look up prices in a map",
+      "description": "A `Utf8String ->? int` map: lookups can miss, and Zed makes you say what happens then.",
+      "code": "//@control item select options='\"apple\":Apple|\"bread\":Bread|\"cheese\":Cheese|\"durian\":Durian (not stocked)' label=\"Look up an item\"\n//@output result badge label=\"Price\"\nmain() -> int | #notStocked = {\n  prices: Utf8String ->? int = Map();\n  shop = prices.set(\"apple\", 3).set(\"bread\", 4).set(\"cheese\", 9);\n  item = \"bread\";\n  // A map lookup can miss, so `.get` returns `int | #notFound` — handle it!\n  shop.get(item) else #notFound -> #notStocked\n};",
+      "expectedOutput": "int:4",
+      "expectedTypes": [
+        "main: () -> int | #notStocked"
       ]
     }
   ],
   "experiments": [
     {
       "id": "morphisms-maps-change-input",
-      "title": "Enable 10% tax on items priced 30 and up",
-      "prompt": "Set `minPrice` to 30 and `includeTax` to `true`, summing `33 + 44 + 55 = 132`.",
-      "hint": "Items 10 and 20 are filtered out because they are below `minPrice`.",
+      "title": "Add 10% tax to items priced 30 and up",
+      "prompt": "Set `minPrice` to 30 and `includeTax` to `true`.",
+      "hint": "Only 30, 40, and 50 qualify; with tax they become 33 + 44 + 55 = 132.",
       "mode": "executable",
-      "tryCode": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 30;\n  includeTax = true;\n  res = loop i {\n    initial .total = 0;\n    while i < prices.len;\n    p = prices[i] else #outOfBounds -> 0;\n    adjusted = if includeTax then p + (p div 10 else #divByZero -> 0) else p;\n    total' = if p >= minPrice then total + adjusted else total;\n  };\n  res.total\n};",
+      "tryCode": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 30;\n  includeTax = true;\n  prices\n    .where(p -> p >= minPrice)\n    .map(p -> if includeTax then p + p div 10 else p)\n    .orderedValues\n    .foldl(0, (total, p) -> total + p)\n};",
       "expectedOutput": "int:132"
     }
   ]

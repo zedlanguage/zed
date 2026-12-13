@@ -1,4 +1,4 @@
-// Regression suite for all 16 P19 W1 evaluator/unit/typing/session findings (`#1077`).
+// Regression suite for evaluator, unit, typing, and session edge cases in the reactive runner.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
@@ -6,7 +6,7 @@ import { createReactiveRunner } from './reactive_runner.js';
 
 const runner = createReactiveRunner();
 
-// P0-1: exact BigInt arithmetic (no double rounding or 32-bit XOR truncation).
+// exact BigInt arithmetic (no double rounding or 32-bit XOR truncation).
 {
   const r1 = runner.eval('x = 9007199254740993;\nx');
   assert.equal(r1.ok, true);
@@ -22,7 +22,7 @@ const runner = createReactiveRunner();
   assert.equal(r3.output, 'int:2147483655');
 }
 
-// P0-2: f64 literals stay f64; mixed int/f64 rejected; f64 division preserves fractional output.
+// f64 literals stay f64; mixed int/f64 rejected; f64 division preserves fractional output.
 {
   const rMix = runner.eval('x = 1.0 / 2;\nx');
   assert.equal(rMix.ok, false);
@@ -33,7 +33,7 @@ const runner = createReactiveRunner();
   assert.equal(rF64.output, 'f64:0.5');
 }
 
-// P0-3: dimensional unit algebra (*, /, comparisons, affine scaling rejection).
+// dimensional unit algebra (*, /, comparisons, affine scaling rejection).
 {
   const rArea = runner.eval('a = 2 m;\nb = 3 m;\nc = a * b;\nc');
   assert.equal(rArea.ok, true);
@@ -55,7 +55,7 @@ const runner = createReactiveRunner();
   assert.ok(rAff.error.includes('Affine'), `expected Affine error, got ${rAff.error}`);
 }
 
-// P0-4: object patch preserves root kind and unit, rejects invalid types (string/null/bool/object).
+// object patch preserves root kind and unit, rejects invalid types (string/null/bool/object).
 {
   const prog = '@reactive d = 10 m;\n@reactive t = 2 s;\nv = d / t;\nv';
   const init = runner.eval(prog, { sessionId: 'u_patch', profile: '#playground' });
@@ -75,7 +75,7 @@ const runner = createReactiveRunner();
   runner.resetSession('u_patch');
 }
 
-// P1-8: ill-typed atom arithmetic/negation and out-of-range integer annotations fail closed.
+// ill-typed atom arithmetic/negation and out-of-range integer annotations fail closed.
 {
   assert.equal(runner.eval('x = #divByZero + 1;\nx').ok, false);
   assert.equal(runner.eval('x = -#a;\nx').ok, false);
@@ -104,7 +104,7 @@ const runner = createReactiveRunner();
   assert.equal(trial.output, topic.experiment.expectedOutput);
 }
 
-// P1-4: no-op comment wave reports true earlyCutoffHits === 0 and evalCount === 0 (no Math.max(1, ...) override).
+// no-op comment wave reports true earlyCutoffHits === 0 and evalCount === 0 (no Math.max(1, ...) override).
 {
   const base = '@reactive s = 5;\ny = s + 1;\ny';
   assert.equal(runner.eval(base, { sessionId: 'c', profile: '#playground' }).ok, true);

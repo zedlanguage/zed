@@ -4,12 +4,12 @@
   "tierId": "internals",
   "bfsLevel": 5,
   "anchor": "#egraph-certs-zir",
-  "title": "Certified Optimizations & Machine-Checked Safety",
-  "summary": "Every algebraic simplification and bounds proof in Zed's optimizer produces a compact certificate checked by a tiny verifier whose soundness is formally proved in Lean 4.",
+  "title": "Optimizations You Can Check",
+  "summary": "Zed's optimizer rewrites your math into faster forms — and every rewrite comes with a small certificate that a tiny, independently verified checker confirms before any machine code is produced.",
   "highlights": [
-    "Algebraic rewrites (like `(x + x) + (x * 0) -> 2 * x`) are checked against formal rewrite certificates.",
-    "A tiny independent verifier validates optimizer output before native code generation.",
-    "You get aggressive optimization without blindly trusting thousands of lines of compiler rewrite rules."
+    "Rewrites like `(x + x) + (x * 0)` → `2 * x` are only accepted with a certificate showing they are equal.",
+    "The checker is small enough that its correctness is proved with a proof assistant (Lean 4).",
+    "You get aggressive optimization without having to trust thousands of lines of optimizer code."
   ],
   "prerequisites": [
     "interleaved-pe",
@@ -22,36 +22,37 @@
   "sections": [
     {
       "heading": "Fast Code You Can Independently Verify",
-      "body": "Compiler optimizer bugs are notoriously subtle. Zed takes a proof-carrying approach: the optimizer explores equivalent algebraic forms using an e-graph and emits a compact step-by-step witness that a small, formally verified checker validates in milliseconds.",
+      "body": "Optimizer bugs are rare but notoriously hard to find. Zed takes a \"show your work\" approach: the optimizer explores many equivalent forms of an expression, picks the cheapest, and records each step of the rewrite. A tiny checker replays those steps before code generation; if anything does not add up, the rewrite is rejected. The example lets you test the same identity yourself across a whole range of inputs.",
       "keyPoints": [
-        "Slide `x` below to verify that the unsimplified algebraic formula and its simplified form always agree (`100%` match!).",
-        "Try changing the expression in the editor — for example `(x * 3) - x` vs `x * 2` — and see it verify live."
+        "Widen the test range with the sliders — the unsimplified and simplified forms agree on every input.",
+        "Change `simplified` to `x * 3` in the editor and the status flips to false immediately.",
+        "Testing checks the inputs you try; the certificate covers every possible input."
       ]
     }
   ],
   "examples": [
     {
-      "id": "egraph-certified-identity",
-      "title": "Algebraic equivalence check",
-      "description": "Compares `(x + x) + (x * 0)` against `2 * x` and confirms they stay equal for every input.",
       "mode": "executable",
-      "parityCheck": true,
-      "code": "//@control x slider min=-20 max=20 step=1 label=\"Test value x\"\n//@output result status label=\"Algebraic identity holds?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() -> bool = {\n  x = 9;\n  unsimplified(x:) == simplified(x:)\n};",
-      "expectedOutput": "bool:true",
+      "parityCheck": false,
+      "id": "egraph-certified-identity",
+      "title": "Test an algebraic identity across a range",
+      "description": "Compares `(x + x) + (x * 0)` with `2 * x` for every x in a range you choose.",
+      "code": "//@control lo slider min=-1000 max=0 step=100 label=\"Test from\"\n//@control hi slider min=0 max=1000 step=100 label=\"Test up to\"\n//@output agree number label=\"Inputs where both forms agree\"\n//@output total number label=\"Inputs tested\"\n//@output identityHolds status label=\"(x + x) + (x * 0) == 2x everywhere tested?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() = {\n  lo = -100;\n  hi = 100;\n  checked = loop i {\n    initial .agree = 0;\n    initial .total = 0;\n    while lo + i <= hi;\n    x = lo + i;\n    agree' = if unsimplified(x) == simplified(x) then agree + 1 else agree;\n    total' = total + 1;\n  };\n  .agree = checked.agree;\n  .total = checked.total;\n  .identityHolds = checked.agree == checked.total;\n};",
+      "expectedOutput": "record:{agree=int:201,total=int:201,identityHolds=bool:true}",
       "expectedTypes": [
-        "main: () -> bool"
+        "main: () -> {| agree: int, identityHolds: bool, total: int |}"
       ]
     }
   ],
   "experiments": [
     {
       "id": "egraph-certs-zir-change-input",
-      "title": "Check negative values too",
-      "prompt": "Slide `x` to `-14` and verify the algebraic identity holds for negative integers as well.",
-      "hint": "Try editing `simplified` to `x * 3` in the editor — the output badge immediately flips to `false`!",
+      "title": "Test a thousand inputs",
+      "prompt": "Set `lo` to -500 and `hi` to 500 and confirm the identity still holds for all 1,001 inputs.",
+      "hint": "Then try breaking `simplified` on purpose and watch the agreement count drop.",
       "mode": "executable",
-      "tryCode": "//@control x slider min=-20 max=20 step=1 label=\"Test value x\"\n//@output result status label=\"Algebraic identity holds?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() -> bool = {\n  x = -14;\n  unsimplified(x:) == simplified(x:)\n};",
-      "expectedOutput": "bool:true"
+      "tryCode": "//@control lo slider min=-1000 max=0 step=100 label=\"Test from\"\n//@control hi slider min=0 max=1000 step=100 label=\"Test up to\"\n//@output agree number label=\"Inputs where both forms agree\"\n//@output total number label=\"Inputs tested\"\n//@output identityHolds status label=\"(x + x) + (x * 0) == 2x everywhere tested?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() = {\n  lo = -500;\n  hi = 500;\n  checked = loop i {\n    initial .agree = 0;\n    initial .total = 0;\n    while lo + i <= hi;\n    x = lo + i;\n    agree' = if unsimplified(x) == simplified(x) then agree + 1 else agree;\n    total' = total + 1;\n  };\n  .agree = checked.agree;\n  .total = checked.total;\n  .identityHolds = checked.agree == checked.total;\n};",
+      "expectedOutput": "record:{agree=int:1001,total=int:1001,identityHolds=bool:true}"
     }
   ]
 }

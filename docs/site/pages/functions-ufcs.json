@@ -5,11 +5,11 @@
   "bfsLevel": 1,
   "anchor": "#functions-ufcs",
   "title": "Functions, Named Arguments & Dot-Chaining",
-  "summary": "Call any function with clear named arguments, chain transformations left-to-right with dot syntax (UFCS), or write binary helpers cleanly between operands with `~name~`.",
+  "summary": "Call functions with clear named arguments, and chain steps left-to-right with dot syntax: `level.scale(factor: 2).clampRange(lo: 0, hi: 100)` — any plain function works this way.",
   "highlights": [
-    "Named arguments (`clamp(val:, lo: 0, hi: 100)`) make call sites self-documenting and prevent swapped-parameter bugs.",
-    "Uniform Function Call Syntax (UFCS) lets you write `x.double().clamp(lo: 0, hi: 100)` without wrapping helper functions in classes.",
-    "When a variable already has the same name as a parameter, shorthand `lo:` passes `lo: lo` cleanly."
+    "Named arguments (`clampRange(x, lo: 0, hi: 100)`) make calls self-documenting and prevent swapped-argument bugs.",
+    "Dot-chaining works with every ordinary function: `x.f(y)` simply means `f(x, y)`. No classes or traits needed.",
+    "When a variable has the same name as the parameter, `lo:` is short for `lo: lo`."
   ],
   "prerequisites": [
     "bindings-blocks"
@@ -31,11 +31,11 @@
   ],
   "examples": [
     {
+      "mode": "executable",
+      "parityCheck": false,
       "id": "ufcs-chain-clamp",
       "title": "Left-to-right signal scaling and clamping pipeline",
       "description": "Chains ordinary functions with dot syntax and named arguments to boost and clamp a sensor level.",
-      "mode": "executable",
-      "parityCheck": false,
       "code": "//@control level slider min=-20 max=80 step=5 label=\"Raw sensor level\"\n//@control gain radio options=\"1:1x|2:2x|3:3x\" label=\"Gain multiplier\"\n//@control ceiling select options=\"50:Cap at 50|100:Cap at 100|150:Cap at 150\" label=\"Upper cap\"\n//@output result meter label=\"Clamped output\" min=0 max=150\nscale(x: int, factor: int) -> int = x * factor;\naddOffset(x: int, bias: int) -> int = x + bias;\nclampRange(x: int, lo: int, hi: int) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nmain() -> int = {\n  level = 25;\n  gain = 2;\n  ceiling = 100;\n  level\n    .scale(factor: gain)\n    .addOffset(bias: 10)\n    .clampRange(lo: 0, hi: ceiling)\n};",
       "expectedOutput": "int:60",
       "expectedTypes": [
