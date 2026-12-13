@@ -11,7 +11,6 @@ use super::{
     tighten_runtime_len_bounds,
 };
 use crate::coll_ops::CollectionOp;
-use crate::env::TypedUnit;
 
 fn sp() -> Span {
     Span::synthetic()
