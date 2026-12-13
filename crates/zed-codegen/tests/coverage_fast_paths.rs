@@ -491,6 +491,48 @@ fn ssa_prim_const_and_unary_fast_paths_cov() -> TestRes {
         EdgeFact::typed(ZirType::Int),
         sp,
     )?;
+    let (_, has_popcnt) = b.emit_prim(
+        rid,
+        PrimOp::TargetHasIntrinsic(zed_zir::IntrinsicId::BitPopcount),
+        &[],
+        EdgeFact::typed(ZirType::Bool),
+        sp,
+    )?;
+    let (_, c_true) = b.emit_const(
+        rid,
+        ConstVal::Bool(true),
+        EdgeFact::typed(ZirType::Bool),
+        sp,
+    )?;
+    let (gu0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, gu_u) = b.emit_const(gu0, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
+    let (_, gu_f) = b.emit_const(
+        gu0,
+        ConstVal::F64(zed_num::CanonF64::new(2.25)),
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
+    b.set_region_results(gu0, &[gu_u, gu_f])?;
+    let (gu1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, gu_u1) = b.emit_const(gu1, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
+    let (_, gu_f1) = b.emit_const(
+        gu1,
+        ConstVal::F64(zed_num::CanonF64::new(3.25)),
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
+    b.set_region_results(gu1, &[gu_u1, gu_f1])?;
+    let (_, g_const_outs) = b.emit_gamma(
+        rid,
+        c_true,
+        &[],
+        &[gu0, gu1],
+        &[
+            EdgeFact::typed(ZirType::Unit),
+            EdgeFact::typed(ZirType::F64),
+        ],
+        sp,
+    )?;
     let (_, tup) = b.emit_prim(
         rid,
         PrimOp::TupleMake,
@@ -508,6 +550,9 @@ fn ssa_prim_const_and_unary_fast_paths_cov() -> TestRes {
             f32_lt,
             f32_pow,
             f64_pow,
+            has_popcnt,
+            g_const_outs[0],
+            g_const_outs[1],
         ],
         EdgeFact::unknown(),
         sp,
