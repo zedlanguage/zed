@@ -1,9 +1,7 @@
 //! Pure-Zed deterministic C11 (`--lang c`) and Python `ctypes` (`--lang python`) ABI bindings generator
 //! mirroring `zedc abi bindings <FILE> [--lang c|python]` (`PortCaps = []`).
 
-import diag.text_util.{diag_int_dec};
-
-import zedc.core.text.{str_to_ascii_lower};
+import diag.text_util.{diag_int_dec, str_to_ascii_upper};
 
 /// Target bindings language (`#c11` or `#python`).
 type BindingLang = #c11 | #python;
@@ -52,8 +50,8 @@ struct BindingFunc {
 /// ## Returns
 /// Parsed [BindingLang], or `#err(reason)`.
 parse_binding_lang(raw: Utf8String) -> BindingLang | #err(Utf8String) {
-  low = str_to_ascii_lower(raw);
-  if low == "c" || low == "c11" { #c11 } else if low == "python" || low == "py" { #python } else {
+  up = str_to_ascii_upper(raw);
+  if up == "C" || up == "C11" { #c11 } else if up == "PYTHON" || up == "PY" { #python } else {
     #err("unsupported `--lang` `" ++ raw ++ "`; expected `c` or `python`")
   }
 }
