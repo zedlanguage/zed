@@ -183,6 +183,7 @@ fn compact_module_preserves_parallel_side_tables_and_metadata() {
         tier_idx: 0,
         variant_func: f1,
     });
+    let mut m_law = m.clone();
     let mut batch = EditBatch::new(&m);
     let (out, _) = compact_module_with_node_map(&mut m, &mut batch);
     validate_module(&out).expect("valid");
@@ -193,6 +194,16 @@ fn compact_module_preserves_parallel_side_tables_and_metadata() {
     assert!(out.ddg_ranks.len() >= 2);
     assert_eq!(out.par_fork_plans.len(), 1);
     assert_eq!(out.dag_schedules.len(), 1);
+
+    let mut rbatch = crate::law_replay::index::ReplayBatch::new(&m_law);
+    let out_law = crate::law_replay::compact::compact_module(&mut m_law, &mut rbatch);
+    validate_module(&out_law).expect("valid law_replay");
+    assert_eq!(out_law.par_fork_plans.len(), 1);
+    assert_eq!(out_law.dag_schedules.len(), 1);
+    assert_eq!(out_law.cryptosafe_funcs, vec![f0]);
+    assert_eq!(out_law.intrinsics.len(), 1);
+    assert_eq!(out_law.cpu_tiers.len(), 1);
+    assert_eq!(out_law.tier_variants.len(), 1);
 }
 
 #[test]

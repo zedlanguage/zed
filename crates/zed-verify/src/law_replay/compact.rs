@@ -176,7 +176,12 @@ fn enqueue_child_regions(
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => {
             visit_region(body, region_map, next_r, queue);
         }
-        NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. } => {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                 visit_region(br, region_map, next_r, queue);
             }
