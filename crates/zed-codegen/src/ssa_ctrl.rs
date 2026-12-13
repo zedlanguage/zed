@@ -159,13 +159,20 @@ pub fn emit_theta<M: Module>(
 
     let mut init_vals = fl.vals(inputs);
     prealloc_theta_builders(fl, body, inputs, &body_params, &mut init_vals);
-    let licm = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
+    let licm_arr = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
+    let mut licm = crate::ssa_flat_header_licm::hoist_theta_flat_headers(
+        fl,
+        body,
+        &body_params,
+        inputs,
+        &init_vals,
+    );
     let header_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, header_blk, &param_reprs);
     jump_with_results(&mut fl.builder, header_blk, &init_vals, &param_reprs);
-
     fl.builder.switch_to_block(header_blk);
     let carried = unpack_block_results(&fl.builder, header_blk, &param_reprs)?;
+    licm.bind_carried(fl, &carried);
     for (&pvid, val) in body_params.iter().zip(carried) {
         fl.set_val(pvid, val);
     }
@@ -173,12 +180,12 @@ pub fn emit_theta<M: Module>(
         .ext
         .active_frame_slots
         .init_scope_slots(&mut fl.builder, body);
-
     fl.mctx.ext.theta_depth += 1;
     let body_res = crate::ssa_gen::try_lower_theta_gen(fl, body, &body_params)
         .map_or_else(|| lower_region(fl, body), Ok);
     fl.mctx.ext.theta_depth -= 1;
-    fl.mctx.ext.active_frame_slots.flat_licm.restore(licm);
+    licm.restore(fl);
+    fl.mctx.ext.active_frame_slots.flat_licm.restore(licm_arr);
     let body_res = body_res?;
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;

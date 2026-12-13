@@ -54,6 +54,7 @@ pub(crate) struct LowerExtState {
     pub(crate) tier_index: TierVariantIndex,
     pub(crate) theta_depth: u32,
     pub(crate) scalar: sr::ScalarRetState,
+    pub(crate) hoisted_flat_vecs: crate::ssa_flat_header_licm::HoistedFlatTable,
 }
 
 impl LowerExtState {

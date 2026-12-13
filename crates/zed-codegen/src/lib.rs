@@ -48,6 +48,7 @@ pub mod par_fork;
 pub mod pmu_ops;
 mod proof_fold;
 pub mod proof_opts;
+mod proof_opts_bce;
 mod proof_taint;
 /// Native Cranelift CPU SIMD lowering for `i1` XNOR-popcnt, `t1_58`/`i2`/`i4` dynamic shuffle LUTs, `i8` VNNI/SDOT, and `Fixed(m, n)`.
 pub mod quant_simd;
@@ -123,6 +124,7 @@ pub mod ssa_dbsp;
 mod ssa_entry;
 mod ssa_fast_div;
 mod ssa_flat_else;
+mod ssa_flat_header_licm;
 mod ssa_flat_licm;
 mod ssa_flat_mut;
 mod ssa_flat_vec;

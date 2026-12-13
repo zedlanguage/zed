@@ -81,17 +81,34 @@ local opt_min_int(a: int | #none, b: int | #none) -> int | #none = match (a, b) 
 eval_expr_int_bounds_in_env(env: CheckEnv, inputs: CheckInputs, eid: ExprId) -> OptIntBounds
   | #none = eval_expr_bounds_rec(env, inputs, eid, 0);
 
+/// Recursive bounded-depth affine bound extractor over `AstArena` expressions. Merges two optional integer
+/// bound endpoints, preferring [a] when finite.
+local or_bound(a: int | #none, b: int | #none) -> int | #none = match a { #none -> b, v -> v };
+
 /// Recursive bounded-depth affine bound extractor over `AstArena` expressions.
 local eval_expr_bounds_rec(env: CheckEnv, inputs: CheckInputs, eid: ExprId, depth: int) -> OptIntBounds
   | #none {
   if depth >= 16 { #none } else {
     match extract_const_i64(inputs.ast, inputs.interner, eid) {
-      #none -> match check_env_expr_ty(env, eid) {
-        #none -> eval_expr_bounds_ast(env, inputs, eid, depth),
-        tid -> match type_int_bounds(env.arena, tid) {
+      #none -> {
+        ty_b: OptIntBounds | #none = match check_env_expr_ty(env, eid) {
+          #none -> #none,
+          tid -> type_int_bounds(env.arena, tid),
+        };
+        match ty_b {
           #none -> eval_expr_bounds_ast(env, inputs, eid, depth),
-          b -> b,
-        },
+          tb -> match (tb.lo, tb.hi) {
+            (#none, _) -> match eval_expr_bounds_ast(env, inputs, eid, depth) {
+              #none -> tb,
+              ab -> OptIntBounds(lo: or_bound(tb.lo, ab.lo), hi: or_bound(tb.hi, ab.hi)),
+            },
+            (_, #none) -> match eval_expr_bounds_ast(env, inputs, eid, depth) {
+              #none -> tb,
+              ab -> OptIntBounds(lo: or_bound(tb.lo, ab.lo), hi: or_bound(tb.hi, ab.hi)),
+            },
+            _ -> tb,
+          },
+        }
       },
       c -> OptIntBounds(lo: c, hi: c),
     }
@@ -202,6 +219,31 @@ local expr_mentions_any(ast: AstArena, root: ExprId, banned: Set(int)) -> bool {
   }.found
 }
 
+/// Extracts constant offset `k` when [eid] is `sv`, `sv + k`, `k + sv`, or `sv - k`.
+local step_var_const_offset(inputs: CheckInputs, eid: ExprId, sv: SymId) -> int | #none = match arena_expr(
+  inputs.ast,
+  eid,
+) {
+  #name(s) -> if s.raw == sv.raw then 0 else #none,
+  #binary(b) -> match b.op {
+    #add -> match arena_expr(inputs.ast, b.lhs) {
+      #name(s) -> if s.raw == sv.raw then extract_const_i64(inputs.ast, inputs.interner, b.rhs) else #none,
+      _ -> match arena_expr(inputs.ast, b.rhs) {
+        #name(s) -> if s.raw == sv.raw then extract_const_i64(inputs.ast, inputs.interner, b.lhs) else #none,
+        _ -> #none,
+      },
+    },
+    #sub -> match arena_expr(inputs.ast, b.lhs) {
+      #name(s) -> if s.raw == sv.raw {
+        match extract_const_i64(inputs.ast, inputs.interner, b.rhs) { #none -> #none, k -> 0 - k }
+      } else { #none },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
 /// Extracts a sound upper bound on [step_var] from a `while` guard expression [cond].
 local while_cond_step_upper_bound(
   env: CheckEnv,
@@ -220,15 +262,23 @@ local while_cond_step_upper_bound(
       #binary(bin) -> match bin.op {
         #and -> (rest.push(bin.lhs).push(bin.rhs), best),
         _ -> {
-          matched: (ExprId, int) | #none = match (
-            bin.op,
-            arena_expr(inputs.ast, bin.lhs),
-            arena_expr(inputs.ast, bin.rhs),
-          ) {
-            (#lt, #name(s), _) -> if s.raw == step_var.raw then (bin.rhs, 0) else #none,
-            (#le, #name(s), _) -> if s.raw == step_var.raw then (bin.rhs, 1) else #none,
-            (#gt, _, #name(s)) -> if s.raw == step_var.raw then (bin.lhs, 0) else #none,
-            (#ge, _, #name(s)) -> if s.raw == step_var.raw then (bin.lhs, 1) else #none,
+          matched: (ExprId, int) | #none = match bin.op {
+            #lt -> match step_var_const_offset(inputs, bin.lhs, step_var) {
+              #none -> #none,
+              off -> (bin.rhs, 0 - off),
+            },
+            #le -> match step_var_const_offset(inputs, bin.lhs, step_var) {
+              #none -> #none,
+              off -> (bin.rhs, 1 - off),
+            },
+            #gt -> match step_var_const_offset(inputs, bin.rhs, step_var) {
+              #none -> #none,
+              off -> (bin.lhs, 0 - off),
+            },
+            #ge -> match step_var_const_offset(inputs, bin.rhs, step_var) {
+              #none -> #none,
+              off -> (bin.lhs, 1 - off),
+            },
             _ -> #none,
           };
           nb = match matched {

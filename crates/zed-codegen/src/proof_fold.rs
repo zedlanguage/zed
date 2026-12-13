@@ -394,3 +394,90 @@ fn push_child_regions(module: &ZirModule, kind: NodeKind, stack: &mut Vec<Region
         _ => {}
     }
 }
+
+/// Decrements `use_counts[vid]` saturating at 0.
+pub(crate) fn dec_use(use_counts: &mut [u32], vid: ValueId) {
+    if let Some(c) = use_counts.get_mut(vid.index()) {
+        *c = c.saturating_sub(1);
+    }
+}
+
+/// Increments `use_counts[vid]` saturating at `u32::MAX`.
+pub(crate) fn inc_use(use_counts: &mut [u32], vid: ValueId) {
+    if let Some(c) = use_counts.get_mut(vid.index()) {
+        *c = c.saturating_add(1);
+    }
+}
+
+/// Counts total direct uses of every `ValueId` across region results and node inputs.
+pub(crate) fn count_value_uses(module: &ZirModule) -> Vec<u32> {
+    let mut uses = vec![0u32; module.values.len()];
+    for (_, region) in module.regions.iter_enumerated() {
+        for &res in &region.results {
+            inc_use(&mut uses, res);
+        }
+    }
+    for (nid, _) in module.nodes.iter_enumerated() {
+        for &inp in module.node_inputs(nid).unwrap_or(&[]) {
+            inc_use(&mut uses, inp);
+        }
+    }
+    uses
+}
+
+/// Computes tight `(lo, hi)` `i128` bounds for `vid` from its `EdgeFact.domain`,
+/// `ConstVal::Int`, or `PrimOp::ArrayLen` (`[0, 2^60]`), recursing up to 2 levels
+/// through pure `Add`/`Sub` nodes so index offsets like `i + 1`, `j - 1`, and
+/// `xs.len - 1` unbox to `ValRepr::UnboxedI64`.
+#[must_use]
+pub(crate) fn value_i128_bounds_shallow(
+    module: &ZirModule,
+    forced_boxed: &[bool],
+    aliases: &[Option<ValueId>],
+    vid: ValueId,
+    depth: usize,
+) -> Option<(i128, i128)> {
+    if depth > 4 || forced_boxed.get(vid.index()).copied().unwrap_or(false) {
+        return None;
+    }
+    let f = module.edge_fact(vid)?;
+    if f.needs_rc() || f.purity != zed_zir::Purity::Pure || f.ty != zed_zir::ZirType::Int {
+        return None;
+    }
+    if let Some(dom) = f.domain.as_ref()
+        && let Some(b) = domain_i128_bounds(dom)
+    {
+        return Some(b);
+    }
+    if let Some(parent) = aliases.get(vid.index()).copied().flatten()
+        && parent != vid
+    {
+        return value_i128_bounds_shallow(module, forced_boxed, aliases, parent, depth + 1);
+    }
+    let zed_zir::ValueOrigin::NodeOutput { node, .. } = module.values.get(vid)?.origin else {
+        return None;
+    };
+    let kind = module.nodes.get(node)?.kind;
+    match kind {
+        NodeKind::Const(cid) => match module.const_val(cid)? {
+            ConstVal::Int(n) => n.to_i64().map(|k| (i128::from(k), i128::from(k))),
+            _ => None,
+        },
+        NodeKind::Prim(PrimOp::ArrayLen) => Some((0, 1i128 << 60)),
+        NodeKind::Prim(op @ (PrimOp::Add | PrimOp::Sub)) if depth < 3 => {
+            let [a, b] = module.node_inputs(node)? else {
+                return None;
+            };
+            let (alo, ahi) =
+                value_i128_bounds_shallow(module, forced_boxed, aliases, *a, depth + 1)?;
+            let (blo, bhi) =
+                value_i128_bounds_shallow(module, forced_boxed, aliases, *b, depth + 1)?;
+            if op == PrimOp::Add {
+                Some((alo.checked_add(blo)?, ahi.checked_add(bhi)?))
+            } else {
+                Some((alo.checked_sub(bhi)?, ahi.checked_sub(blo)?))
+            }
+        }
+        _ => None,
+    }
+}

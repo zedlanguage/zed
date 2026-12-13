@@ -23,6 +23,7 @@ use crate::gen_check::GenLoopPlan;
 use crate::gen_check::boundary_expr::{
     extract_const_i64, extract_index_key_const_interval, push_expr_children,
 };
+use crate::gen_check::bounds_prop_ext::{step_var_const_offset, tighten_runtime_len_bounds};
 use crate::gen_check::presburger::{ClosedFormLen, StepCountKind, synthesize_loop_step_count};
 use crate::infer::CheckInputs;
 
@@ -102,9 +103,10 @@ pub(crate) fn eval_expr_int_bounds_typed(
         eid,
         0,
         &|e| {
-            typed
+            let b = typed
                 .expr_type(e)
-                .and_then(|t| type_int_bounds(&typed.arena, t))
+                .and_then(|t| type_int_bounds(&typed.arena, t));
+            tighten_runtime_len_bounds(typed, e, b)
         },
         &|_, _| None,
     )
@@ -125,10 +127,11 @@ fn eval_expr_bounds_rec(
         let v = Int::from(c);
         return Some((Some(v.clone()), Some(v)));
     }
-    if let Some(b) = expr_ty_bounds(eid) {
-        return Some(b);
+    let ty_b = expr_ty_bounds(eid);
+    if matches!(&ty_b, Some((Some(_), Some(_)))) {
+        return ty_b;
     }
-    match ast.expr(eid)? {
+    let ast_b = ast.expr(eid).and_then(|ex| match ex {
         Expr::Name(sym) => name_def_bounds(eid, *sym),
         Expr::Unary {
             op: UnaryOp::Neg,
@@ -172,21 +175,20 @@ fn eval_expr_bounds_rec(
             }
         }
         _ => None,
+    });
+    match (ty_b, ast_b) {
+        (Some((tlo, thi)), Some((alo, ahi))) => Some((tlo.or(alo), thi.or(ahi))),
+        (Some(b), None) | (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
 fn opt_add(a: Option<Int>, b: Option<Int>) -> Option<Int> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.add(&y)),
-        _ => None,
-    }
+    a.zip(b).map(|(x, y)| x.add(&y))
 }
 
 fn opt_sub(a: Option<Int>, b: Option<Int>) -> Option<Int> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.sub(&y)),
-        _ => None,
-    }
+    a.zip(b).map(|(x, y)| x.sub(&y))
 }
 
 /// Computes a sound finite non-negative upper bound on total executed loop steps
@@ -248,18 +250,7 @@ pub(crate) fn closed_form_max_steps(
         ClosedFormLen::Min(items) => {
             let mut best: Option<Int> = None;
             for item in items {
-                if let Some(u) = closed_form_max_steps(item, get_bounds) {
-                    best = Some(match best {
-                        None => u,
-                        Some(prev) => {
-                            if u < prev {
-                                u
-                            } else {
-                                prev
-                            }
-                        }
-                    });
-                }
+                best = opt_min_int(best, closed_form_max_steps(item, get_bounds));
             }
             best
         }
@@ -296,6 +287,7 @@ fn opt_min_int(a: Option<Int>, b: Option<Int>) -> Option<Int> {
 /// or `bound >= t`) when `bound` is loop-invariant and has a finite upper bound.
 fn while_cond_step_upper_bound(
     ast: &AstArena,
+    interner: &Interner,
     cond: ExprId,
     step_var: SymId,
     non_invariant: &FastHashSet<SymId>,
@@ -304,40 +296,34 @@ fn while_cond_step_upper_bound(
     let mut best: Option<Int> = None;
     let mut stack = vec![cond];
     while let Some(eid) = stack.pop() {
-        let Some(expr) = ast.expr(eid) else {
+        let Some(Expr::Binary { op, lhs, rhs }) = ast.expr(eid) else {
             continue;
         };
-        match expr {
-            Expr::Binary {
-                op: BinOp::And,
-                lhs,
-                rhs,
-            } => {
-                stack.push(*lhs);
-                stack.push(*rhs);
-            }
-            Expr::Binary { op, lhs, rhs } => {
-                let (bound_expr, delta) = match (op, ast.expr(*lhs), ast.expr(*rhs)) {
-                    (BinOp::Lt, Some(Expr::Name(s)), _) if *s == step_var => (*rhs, 0i64),
-                    (BinOp::Le, Some(Expr::Name(s)), _) if *s == step_var => (*rhs, 1i64),
-                    (BinOp::Gt, _, Some(Expr::Name(s))) if *s == step_var => (*lhs, 0i64),
-                    (BinOp::Ge, _, Some(Expr::Name(s))) if *s == step_var => (*lhs, 1i64),
-                    _ => continue,
-                };
-                if expr_mentions_any(ast, bound_expr, non_invariant) {
+        if *op == BinOp::And {
+            stack.push(*lhs);
+            stack.push(*rhs);
+            continue;
+        }
+        let (bound_expr, delta) = match op {
+            BinOp::Lt | BinOp::Le => {
+                let Some(off) = step_var_const_offset(ast, interner, *lhs, step_var) else {
                     continue;
-                }
-                if let Some((_, Some(hi))) = get_bounds(bound_expr) {
-                    let shifted = hi.add(&Int::from(delta));
-                    let clamped = if shifted.is_negative() {
-                        Int::zero()
-                    } else {
-                        shifted
-                    };
-                    best = opt_min_int(best, Some(clamped));
-                }
+                };
+                (*rhs, i64::from(*op == BinOp::Le).saturating_sub(off))
             }
-            _ => {}
+            BinOp::Gt | BinOp::Ge => {
+                let Some(off) = step_var_const_offset(ast, interner, *rhs, step_var) else {
+                    continue;
+                };
+                (*lhs, i64::from(*op == BinOp::Ge).saturating_sub(off))
+            }
+            _ => continue,
+        };
+        if !expr_mentions_any(ast, bound_expr, non_invariant)
+            && let Some((_, Some(hi))) = get_bounds(bound_expr)
+        {
+            let s = hi.add(&Int::from(delta));
+            best = opt_min_int(best, Some(if s.is_negative() { Int::zero() } else { s }));
         }
     }
     best
@@ -370,7 +356,14 @@ pub(crate) fn infer_loop_step_var_interval(
                 && stop.unconditional
                 && let Some(cond) = stop.cond
             {
-                let u = while_cond_step_upper_bound(inputs.ast, cond, sv, &non_inv, &get_bounds);
+                let u = while_cond_step_upper_bound(
+                    inputs.ast,
+                    inputs.interner,
+                    cond,
+                    sv,
+                    &non_inv,
+                    &get_bounds,
+                );
                 best = opt_min_int(best, u);
             }
         }
@@ -404,7 +397,7 @@ pub(crate) fn infer_loop_step_max_typed(
         non_inv.extend(plan.gen_vars.iter().map(|gv| gv.name));
         non_inv.extend(plan.step_locals.iter().map(|sl| sl.name));
         for &cond in while_conds {
-            let u = while_cond_step_upper_bound(ast, cond, sv, &non_inv, &get_bounds);
+            let u = while_cond_step_upper_bound(ast, interner, cond, sv, &non_inv, &get_bounds);
             best = opt_min_int(best, u);
         }
     }

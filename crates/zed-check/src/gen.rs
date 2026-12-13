@@ -8,6 +8,8 @@ pub mod boundary;
 pub mod boundary_expr;
 #[path = "gen/bounds_prop.rs"]
 pub(crate) mod bounds_prop;
+#[path = "gen/bounds_prop_ext.rs"]
+pub(crate) mod bounds_prop_ext;
 #[path = "gen/checkpoint.rs"]
 pub mod checkpoint;
 #[path = "gen/disjoint.rs"]

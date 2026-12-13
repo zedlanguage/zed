@@ -102,6 +102,28 @@ local select_val_repr(fact_opt: #none | #some(EdgeFact)) -> ValRepr {
   }
 }
 
+/// Returns `true` when [vid] is a pure, non-tainted `#arrayLen` primitive output.
+local is_pure_array_len_val(m: ZirModule, vid: ValueId) -> bool {
+  match zir_edge_fact(m, vid) {
+    #none -> false,
+    #some(f) -> {
+      is_int = match f.ty { #int -> true, _ -> false };
+      if edge_fact_needs_rc(f) || f.purity != #pure || !is_int { false } else {
+        match m.values[vid] {
+          #outOfBounds -> false,
+          vdef -> match vdef.origin {
+            #nodeOutput(nid, _) -> match m.nodes[nid] {
+              #outOfBounds -> false,
+              nd -> match nd.kind { #prim(#arrayLen) -> true, _ -> false },
+            },
+            _ -> false,
+          },
+        }
+      }
+    },
+  }
+}
+
 /// Counts total direct uses of every `ValueId` across region results and node inputs.
 count_value_uses(m: ZirModule) -> [int] {
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
@@ -328,7 +350,7 @@ analyze_module_opts(m: ZirModule, rc: ModuleRcPlan, enabled: bool) -> ModuleOptP
     initial .unb = 0;
     while vid < m.values.len;
     r = if enabled && !(forced[vid] else #outOfBounds -> false) {
-      select_val_repr(zir_edge_fact(m, vid))
+      if is_pure_array_len_val(m, vid) { #unboxedI64 } else { select_val_repr(zir_edge_fact(m, vid)) }
     } else { #boxedWord };
     vr' = vr.push(r);
     if r != #boxedWord {
@@ -382,9 +404,16 @@ local seed_domain_facts(m: ZirModule, forced: [bool]) -> (int ->? ConstScalar, i
       (kc2, kb2) = match zir_edge_fact(m, vid) {
         #some(f) -> match f.ty {
           #int -> match f.domain {
-            #none -> (kc, kb),
+            #none -> if is_pure_array_len_val(m, vid) {
+              (kc, kb.set(vid, IntBounds(lo: 0, hi: 1152921504606846976)))
+            } else { (kc, kb) },
             dom -> {
-              nb = match domain_i128_bounds(dom) { #some(b) -> kb.set(vid, b), #none -> kb };
+              nb = match domain_i128_bounds(dom) {
+                #some(b) -> kb.set(vid, b),
+                #none -> if is_pure_array_len_val(m, vid) {
+                  kb.set(vid, IntBounds(lo: 0, hi: 1152921504606846976))
+                } else { kb },
+              };
               nc = match domain_singleton_i64(dom) { #some(k) -> kc.set(vid, #int(k)), #none -> kc };
               (nc, nb)
             },

@@ -1,7 +1,7 @@
 //! Fused `ElseHandle(ArrayGet/Set)` fast-path and branchless `select` lowering.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
+use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value};
 use cranelift_module::Module;
 use zed_ds::Id;
 use zed_zir::{
@@ -13,10 +13,10 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_bytes_fast::emit_fused_bytes_get;
 use crate::ssa_coll::emit_array_get_slow;
+use crate::ssa_flat_header_licm::{flat_len_val, flat_tag_val};
 use crate::ssa_flat_vec::{
-    FLAT_LEN_OFF, FLAT_TAG_OFF, FlatElemSsa, call_array_set_slow_word, emit_flat_elem_store,
-    emit_flat_get_load, emit_flat_get_tag_ok, guard_heap_pre, guard_step, guard_uniq_and_tag,
-    jump_ssa,
+    FLAT_LEN_OFF, FlatElemSsa, call_array_set_slow_word, emit_flat_elem_store, emit_flat_get_load,
+    emit_flat_get_tag_ok, guard_heap_pre, guard_step, guard_uniq_and_tag, jump_ssa,
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
@@ -216,12 +216,10 @@ fn append_merge_params(
     reprs: &[ValRepr],
 ) {
     let mut tys = Vec::with_capacity(reprs.len() * 2);
-    for &r in reprs {
-        r.push_block_types(&mut tys);
-    }
-    for ty in tys {
+    reprs.iter().for_each(|&r| r.push_block_types(&mut tys));
+    tys.into_iter().for_each(|ty| {
         b.append_block_param(blk, ty);
-    }
+    });
 }
 
 /// Attempts to fuse an `ElseHandle` whose body ends in `ArrayGet` or `ArraySet`
@@ -315,18 +313,23 @@ fn emit_fused_get<M: Module>(
     let slow_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
 
-    let cache = &fl.mctx.ext.active_frame_slots.flat_licm;
-    let hoisted = inputs.first().and_then(|&v| cache.lookup(v, out_repr));
-    let fast_val = if let Some(h) = hoisted {
+    let hoisted_arr = inputs
+        .first()
+        .and_then(|&v| fl.mctx.ext.active_frame_slots.flat_licm.lookup(v, out_repr));
+    let fast_val = if let Some(h) = hoisted_arr {
         crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)
     } else {
-        guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
-        let mf = MachMemFlags::trusted();
-        let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
+        let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
+        if hoisted.is_none() {
+            guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
+        } else if let Some(ok) = idx_ok {
+            guard_step(&mut fl.builder, ok, slow_blk);
+        }
+        let obj_tag = flat_tag_val(fl, cp, hoisted);
         let tag_ok = emit_flat_get_tag_ok(&mut fl.builder, obj_tag, out_repr);
         guard_step(&mut fl.builder, tag_ok, slow_blk);
         if !elide {
-            let len = fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF);
+            let len = flat_len_val(fl, cp, hoisted);
             let in_b = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx_reg, len);
             guard_step(&mut fl.builder, in_b, slow_blk);
         }

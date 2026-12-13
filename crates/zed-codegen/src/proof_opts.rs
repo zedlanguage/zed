@@ -8,10 +8,13 @@ use zed_zir::{
 };
 
 use crate::abi_map::ValRepr;
+pub(crate) use crate::proof_fold::count_value_uses;
 use crate::proof_fold::{
-    check_arith_traps, domain_fits_signed_i64, domain_i128_bounds, domain_singleton_i64,
-    record_const_val, region_preorder, static_gamma_choice, try_fold_prim,
+    check_arith_traps, dec_use, domain_fits_signed_i64, domain_i128_bounds, domain_singleton_i64,
+    inc_use, record_const_val, region_preorder, static_gamma_choice, try_fold_prim,
+    value_i128_bounds_shallow,
 };
+use crate::proof_opts_bce::{BceContext, BceView, build_param_aliases};
 use crate::proof_taint::{analyze_taint_and_calls, compute_region_has_calls};
 use crate::ssa_loop_prealloc::propagate_theta_loop_bounds;
 use crate::strategy::analyze_host_strategy_and_niches;
@@ -142,7 +145,12 @@ pub fn analyze_module_opts(
         (Vec::new(), compute_region_has_calls(module, &order))
     };
 
-    let val_reprs = init_val_reprs(module, enabled, &forced_boxed, &mut stats);
+    let aliases = if enabled {
+        build_param_aliases(module)
+    } else {
+        Vec::new()
+    };
+    let val_reprs = init_val_reprs(module, enabled, &forced_boxed, &aliases, &mut stats);
     for (nid, _) in module.nodes.iter_enumerated() {
         node_opts.insert(nid, NodeOptInfo::default());
     }
@@ -157,12 +165,14 @@ pub fn analyze_module_opts(
             known_consts: DenseMap::with_capacity(module.values.len()),
             known_bounds: DenseMap::with_capacity(module.values.len()),
             known_array_len: DenseMap::with_capacity(module.values.len()),
+            bce: BceContext::default(),
             node_opts: &mut node_opts,
             stats: &mut stats,
         };
         seed_value_facts(
             module,
             &forced_boxed,
+            &aliases,
             &mut state.known_consts,
             &mut state.known_bounds,
         );
@@ -196,14 +206,23 @@ fn init_val_reprs(
     module: &ZirModule,
     enabled: bool,
     forced_boxed: &[bool],
+    aliases: &[Option<ValueId>],
     stats: &mut OptStats,
 ) -> DenseMap<ValueId, ValRepr> {
     let mut val_reprs = DenseMap::with_capacity(module.values.len());
     for (vid, _) in module.values.iter_enumerated() {
-        let repr = if enabled && !forced_boxed.get(vid.index()).copied().unwrap_or(false) {
-            select_val_repr(module.edge_fact(vid))
-        } else {
+        let repr = if !enabled || forced_boxed.get(vid.index()).copied().unwrap_or(false) {
             ValRepr::BoxedWord
+        } else {
+            let base = select_val_repr(module.edge_fact(vid));
+            let fit = |(lo, hi)| lo >= i128::from(i64::MIN) && hi <= i128::from(i64::MAX);
+            if base == ValRepr::BoxedWord
+                && value_i128_bounds_shallow(module, forced_boxed, aliases, vid, 0).is_some_and(fit)
+            {
+                ValRepr::UnboxedI64
+            } else {
+                base
+            }
         };
         if repr != ValRepr::BoxedWord {
             stats.unboxed_scalars += 1;
@@ -222,8 +241,21 @@ struct RegionOptState<'a> {
     known_consts: DenseMap<ValueId, Option<ConstScalar>>,
     known_bounds: DenseMap<ValueId, Option<(i128, i128)>>,
     known_array_len: DenseMap<ValueId, Option<usize>>,
+    bce: BceContext,
     node_opts: &'a mut DenseMap<NodeId, NodeOptInfo>,
     stats: &'a mut OptStats,
+}
+
+macro_rules! bce_view {
+    ($st:expr) => {
+        BceView {
+            module: $st.module,
+            known_consts: &$st.known_consts,
+            known_bounds: &$st.known_bounds,
+            val_reprs: $st.val_reprs,
+            forced_boxed: $st.forced_boxed,
+        }
+    };
 }
 
 fn cascade_pure_dce(
@@ -263,18 +295,6 @@ fn cascade_pure_dce(
     }
 }
 
-fn dec_use(use_counts: &mut [u32], vid: ValueId) {
-    if let Some(c) = use_counts.get_mut(vid.index()) {
-        *c = c.saturating_sub(1);
-    }
-}
-
-fn inc_use(use_counts: &mut [u32], vid: ValueId) {
-    if let Some(c) = use_counts.get_mut(vid.index()) {
-        *c = c.saturating_add(1);
-    }
-}
-
 fn select_val_repr(fact: Option<&EdgeFact>) -> ValRepr {
     let Some(f) = fact.filter(|f| !f.needs_rc()) else {
         return ValRepr::BoxedWord;
@@ -295,38 +315,26 @@ fn select_val_repr(fact: Option<&EdgeFact>) -> ValRepr {
 fn seed_value_facts(
     module: &ZirModule,
     forced_boxed: &[bool],
+    aliases: &[Option<ValueId>],
     known_consts: &mut DenseMap<ValueId, Option<ConstScalar>>,
     known_bounds: &mut DenseMap<ValueId, Option<(i128, i128)>>,
 ) {
     for (vid, _) in module.values.iter_enumerated() {
         let (mut c, mut b) = (None, None);
-        if !forced_boxed.get(vid.index()).copied().unwrap_or(false)
-            && let Some(dom) = module
+        if !forced_boxed.get(vid.index()).copied().unwrap_or(false) {
+            if let Some(dom) = module
                 .edge_fact(vid)
                 .filter(|f| f.purity == Purity::Pure && f.ty == ZirType::Int)
                 .and_then(|f| f.domain.as_ref())
-        {
-            b = domain_i128_bounds(dom);
-            c = domain_singleton_i64(dom).map(ConstScalar::Int);
+            {
+                b = domain_i128_bounds(dom);
+                c = domain_singleton_i64(dom).map(ConstScalar::Int);
+            }
+            b = b.or_else(|| value_i128_bounds_shallow(module, forced_boxed, aliases, vid, 0));
         }
         known_consts.insert(vid, c);
         known_bounds.insert(vid, b);
     }
-}
-
-pub(crate) fn count_value_uses(module: &ZirModule) -> Vec<u32> {
-    let mut uses = vec![0u32; module.values.len()];
-    for (_, region) in module.regions.iter_enumerated() {
-        for &res in &region.results {
-            inc_use(&mut uses, res);
-        }
-    }
-    for (nid, _) in module.nodes.iter_enumerated() {
-        for &inp in module.node_inputs(nid).unwrap_or(&[]) {
-            inc_use(&mut uses, inp);
-        }
-    }
-    uses
 }
 
 fn analyze_region(st: &mut RegionOptState<'_>, rid: RegionId) {
@@ -368,7 +376,7 @@ fn analyze_region(st: &mut RegionOptState<'_>, rid: RegionId) {
                 }
             }
             NodeKind::Prim(op) => {
-                analyze_prim_node(st, op, inputs, outputs, rc_free, &mut lvn, &mut info);
+                analyze_prim_node(st, (rid, op), inputs, outputs, rc_free, &mut lvn, &mut info);
             }
             NodeKind::Gamma { branches } => {
                 let br_count = st
@@ -385,51 +393,36 @@ fn analyze_region(st: &mut RegionOptState<'_>, rid: RegionId) {
             }
             _ => {}
         }
-
+        st.bce
+            .on_node(bce_view!(st), rid, node.kind, inputs, outputs);
         st.node_opts.insert(nid, info);
     }
 }
 
-fn is_rc_free_node(
-    module: &ZirModule,
-    nops: Option<&zed_zir::NodeRcOps>,
-    outputs: &[ValueId],
-) -> bool {
-    let ops_clean = nops.is_none_or(|o| {
+fn is_rc_free_node(m: &ZirModule, nops: Option<&zed_zir::NodeRcOps>, outs: &[ValueId]) -> bool {
+    nops.is_none_or(|o| {
         o.pre.is_empty()
             && o.post.is_empty()
             && o.input_modes.iter().all(|&m| m == OwnershipMode::Borrowed)
-    });
-    let outs_scalar = outputs
+    }) && outs
         .iter()
-        .all(|&v| module.edge_fact(v).is_some_and(|f| !f.needs_rc()));
-    ops_clean && outs_scalar
+        .all(|&v| m.edge_fact(v).is_some_and(|f| !f.needs_rc()))
 }
 
-fn is_pure_dce_eligible(
-    module: &ZirModule,
-    kind: NodeKind,
-    outputs: &[ValueId],
-    use_counts: &[u32],
-) -> bool {
-    if outputs.is_empty() || outputs.iter().any(|&v| use_counts[v.index()] > 0) {
-        return false;
-    }
-    let is_pure_kind = matches!(
-        kind,
-        NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. }
-    );
-    let pure_facts = outputs.iter().all(|&v| {
-        module
-            .edge_fact(v)
-            .is_some_and(|f| f.purity == Purity::Pure)
-    });
-    is_pure_kind && pure_facts
+fn is_pure_dce_eligible(m: &ZirModule, kind: NodeKind, outs: &[ValueId], uses: &[u32]) -> bool {
+    !outs.is_empty()
+        && matches!(
+            kind,
+            NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. }
+        )
+        && outs.iter().all(|&v| {
+            uses[v.index()] == 0 && m.edge_fact(v).is_some_and(|f| f.purity == Purity::Pure)
+        })
 }
 
 fn analyze_prim_node(
     st: &mut RegionOptState<'_>,
-    op: PrimOp,
+    (rid, op): (RegionId, PrimOp),
     inputs: &[ValueId],
     outputs: &[ValueId],
     rc_free: bool,
@@ -454,22 +447,18 @@ fn analyze_prim_node(
         return;
     }
     let is_tainted = |v: ValueId| st.forced_boxed.get(v.index()).copied().unwrap_or(false);
+    if inputs.iter().all(|&v| !is_tainted(v)) {
+        st.bce.check_array_bounds(
+            bce_view!(st),
+            &mut st.known_array_len,
+            (rid, op, out),
+            inputs,
+            info,
+            st.stats,
+        );
+    }
     if is_tainted(out) || inputs.iter().any(|&v| is_tainted(v)) {
         return;
-    }
-    if matches!(op, PrimOp::ArrayGet | PrimOp::ArraySet | PrimOp::BytesGet)
-        && let [arr, idx, ..] = inputs
-        && st.val_reprs.get(*idx).copied() == Some(ValRepr::UnboxedI64)
-        && let (Some(len), Some((lo, hi))) = (
-            st.known_array_len.get(*arr).copied().flatten(),
-            st.known_bounds.get(*idx).copied().flatten(),
-        )
-        && lo >= 0
-        && hi < len as i128
-    {
-        info.elide_bounds = true;
-        st.stats.elided_bounds_checks += 1;
-        let _ = (op == PrimOp::ArraySet).then(|| st.known_array_len.insert(out, Some(len)));
     }
     if rc_free && let Some(folded) = try_fold_prim(op, inputs, &st.known_consts) {
         info.const_fold = Some(folded);

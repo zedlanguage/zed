@@ -1,5 +1,6 @@
 //! Iterative typed-AST to canonical RVSDG [`zed_zir::ZirModule`] lowering driver (`R1-07b`).
 
+use crate::gen_check::bounds_prop_ext::tighten_prim_int_fact;
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
@@ -289,22 +290,14 @@ pub(crate) fn binop_to_prim(op: BinOp, span: Span) -> Result<PrimOp, ElabError> 
 
 impl ZirLowerer<'_> {
     pub(crate) fn try_zir<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
-        match res {
-            Ok(v) => v,
-            Err(e) => {
-                if self.first_err.is_none() {
-                    self.first_err = Some(ElabError::from(e));
-                }
-                fallback
-            }
-        }
+        res.unwrap_or_else(|e| {
+            self.first_err.get_or_insert_with(|| ElabError::from(e));
+            fallback
+        })
     }
 
     pub(crate) fn take_err(&mut self) -> Result<(), ElabError> {
-        match self.first_err.take() {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.first_err.take().map_or(Ok(()), Err)
     }
 
     pub(crate) fn emit_const(
@@ -326,7 +319,8 @@ impl ZirLowerer<'_> {
         fact: EdgeFact,
         span: Span,
     ) -> ValueId {
-        let res = self.builder.emit_prim(region, op, args, fact, span);
+        let f = tighten_prim_int_fact(self.builder.module(), op, args, fact);
+        let res = self.builder.emit_prim(region, op, args, f, span);
         self.try_zir(res, (NodeId(0), ValueId(0))).1
     }
 

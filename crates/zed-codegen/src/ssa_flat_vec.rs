@@ -221,20 +221,29 @@ pub(crate) fn emit_array_get_fast<M: Module>(
     let Some((idx_ok, idx_reg, elide)) = idx_fast else {
         return emit_array_get_slow(fl, ct, cp, idx_v, out_repr, elide_bounds);
     };
+    let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
     let (slow_blk, merge_blk) = create_slow_merge(fl, out_repr);
-    let hoisted = inputs
+    let hoisted_arr = inputs
         .first()
         .and_then(|&v| fl.mctx.ext.active_frame_slots.flat_licm.lookup(v, out_repr));
-    let fast_val = if let Some(h) = hoisted {
+    let fast_val = if let Some(h) = hoisted_arr {
         crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)
     } else {
-        guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
+        if hoisted.is_none() {
+            guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
+        } else if let Some(ok) = idx_ok {
+            guard_step(&mut fl.builder, ok, slow_blk);
+        }
         let mf = MachMemFlags::trusted();
-        let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
+        let obj_tag = hoisted.map_or_else(
+            || fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF),
+            |h| h.obj_tag,
+        );
         let tag_ok = emit_flat_get_tag_ok(&mut fl.builder, obj_tag, out_repr);
         guard_step(&mut fl.builder, tag_ok, slow_blk);
         if !elide {
-            let len = fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF);
+            let len =
+                hoisted.map_or_else(|| fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF), |h| h.len);
             let in_b = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx_reg, len);
             guard_step(&mut fl.builder, in_b, slow_blk);
         }
@@ -260,10 +269,16 @@ pub(crate) fn emit_array_len_fast<M: Module>(
     }
     let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (ct, cp) = box_to_word(&mut fl.builder, val);
+    let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
     let (slow_blk, merge_blk) = create_slow_merge(fl, out_repr);
-    guard_heap_pre(&mut fl.builder, ct, None, slow_blk);
+    if hoisted.is_none() {
+        guard_heap_pre(&mut fl.builder, ct, None, slow_blk);
+    }
     let mf = MachMemFlags::trusted();
-    let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
+    let obj_tag = hoisted.map_or_else(
+        || fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF),
+        |h| h.obj_tag,
+    );
     let delta = fl
         .builder
         .ins()
@@ -273,7 +288,7 @@ pub(crate) fn emit_array_len_fast<M: Module>(
         .ins()
         .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, delta, 1);
     guard_step(&mut fl.builder, is_flat, slow_blk);
-    let len = fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF);
+    let len = hoisted.map_or_else(|| fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF), |h| h.len);
     let fast_val = if out_repr == ValRepr::UnboxedI64 {
         SsaVal::I64(len)
     } else {
