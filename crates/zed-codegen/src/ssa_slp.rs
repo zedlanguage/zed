@@ -197,7 +197,7 @@ pub(crate) fn collect_cryptosafe_regions(zir: &ZirModule) -> FastHashSet<RegionI
         {
             for &nid in &reg.nodes {
                 if let Some(node) = zir.nodes.get(nid) {
-                    if let NodeKind::Lambda { body, .. } = node.kind {
+                    if let zed_zir::NodeKind::Lambda { body, .. } = node.kind {
                         stack.push(body);
                     } else {
                         crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
