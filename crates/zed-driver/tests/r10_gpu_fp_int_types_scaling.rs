@@ -17,8 +17,12 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling, keep,
 };
 use zed_check::{CheckConfig, check_module_source_with_config, elaborate_unit_checked};
-use zed_codegen::low_float_emit::{plan_float_lowering, plan_int_lowering};
-use zed_codegen::strategy::ALL_TARGETS;
+use zed_codegen::low_float_emit::{
+    GpuArchProfile, eval_gpu_sw_decode_f32_bits, eval_gpu_sw_encode_f32_bits,
+    eval_gpu_sw_pack_sub_byte, eval_gpu_sw_unpack_sub_byte, plan_float_lowering,
+    plan_float_lowering_for_gpu, plan_int_lowering, plan_int_lowering_for_gpu,
+};
+use zed_codegen::strategy::{ALL_TARGETS, TargetKind};
 use zed_intern::Interner;
 use zed_num::{
     CanonF128, FloatFormat, IntWidth, OverflowMode, dot_t1_58_2bit, pack_fp6_slice,
@@ -256,6 +260,99 @@ fn compiler_check_and_elaborate_gpu_fp_int_programs_nlogn_scaling() -> TestRes {
 }
 
 #[test]
+fn gpu_cap_mask_profile_planner_o1_zero_alloc_scaling() -> TestRes {
+    let rep = check_scaling(
+        "gpu_cap_mask_profile_planner_o1",
+        1_024,
+        7,
+        |n| n,
+        |n| {
+            let mut sum = 0u64;
+            for k in 0..64usize {
+                let idx = black_box(*n) + k;
+                let prof = GpuArchProfile::ALL[idx % GpuArchProfile::ALL.len()];
+                let fmt = FloatFormat::ALL[idx % FloatFormat::ALL.len()];
+                let width = IntWidth::NAMED_STANDARD[idx % IntWidth::NAMED_STANDARD.len()];
+                let fp = plan_float_lowering_for_gpu(TargetKind::GpuCuda, prof, fmt);
+                let ip = plan_int_lowering_for_gpu(TargetKind::GpuCuda, prof, width);
+                let exts = prof.required_spirv_extensions();
+                let ext_cnt = exts.iter().filter(|e| e.is_some()).count() as u64;
+                sum = sum.wrapping_add(
+                    u64::from(prof.caps.bits())
+                        + u64::from(fp.format.spec().total_bits)
+                        + u64::from(ip.width.layout().bit_width)
+                        + ext_cnt,
+                );
+            }
+            black_box(sum)
+        },
+    )?;
+    log_report(&rep);
+    rep.assert_bytes(BytesExpectation::ExpectZero)?;
+    rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+    Ok(())
+}
+
+#[test]
+fn gpu_sw_batch_decode_encode_linear_zero_alloc_scaling() -> TestRes {
+    let rep = check_scaling(
+        "gpu_sw_batch_decode_encode_o_n",
+        2_048,
+        5,
+        |n| {
+            (0..n)
+                .map(|i| (((i as u32).wrapping_mul(2654435761)) >> 16) & 0xffff)
+                .collect::<Vec<u32>>()
+        },
+        |raws| {
+            let fmts = [
+                FloatFormat::F16,
+                FloatFormat::Bf16,
+                FloatFormat::Tf32,
+                FloatFormat::F8E4M3,
+                FloatFormat::F8E4M3Fn,
+                FloatFormat::F8E4M3Fnuz,
+                FloatFormat::F8E5M2,
+                FloatFormat::F8E5M2Fnuz,
+                FloatFormat::F6E2M3,
+                FloatFormat::F6E3M2,
+                FloatFormat::F4E2M1,
+                FloatFormat::E8M0,
+            ];
+            let sub_widths = [
+                IntWidth::Signed(1),
+                IntWidth::Signed(2),
+                IntWidth::Signed(4),
+                IntWidth::TernaryT158,
+            ];
+            let mut acc = 0u64;
+            for (idx, &raw) in raws.iter().enumerate() {
+                let fmt = fmts[idx % fmts.len()];
+                let f32_bits = eval_gpu_sw_decode_f32_bits(fmt, black_box(raw)).unwrap_or(0);
+                let sat = (idx & 1) != 0;
+                let re = eval_gpu_sw_encode_f32_bits(fmt, f32_bits, sat).unwrap_or(0);
+                let w = sub_widths[idx % sub_widths.len()];
+                let u = eval_gpu_sw_unpack_sub_byte(w, raw, (idx & 7) as u32).unwrap_or(0);
+                let p = eval_gpu_sw_pack_sub_byte(w, u, (idx & 7) as u32).unwrap_or(0);
+                acc = acc.wrapping_add(u64::from(re ^ p));
+            }
+            keep(raws);
+            black_box(acc)
+        },
+    )?;
+    log_report(&rep);
+    rep.assert_bytes(BytesExpectation::ExpectZero)?;
+    rep.assert_work(WorkExpectation::Linear { min_ratio: 3.5 })?;
+    assert!(
+        rep.work_ratio <= PREFERRED_RATIO,
+        "work ratio {:.2}x > {:.2}x",
+        rep.work_ratio,
+        PREFERRED_RATIO
+    );
+    Ok(())
+}
+
+#[test]
 fn negative_controls_prove_scaling_and_allocation_checks_fail_closed() -> TestRes {
     // 1. Quadratic O(n^2) workload must be rejected by default O(n log n) ceiling.
     let quad = check_scaling(
@@ -324,6 +421,31 @@ fn negative_controls_prove_scaling_and_allocation_checks_fail_closed() -> TestRe
             Err(BenchError::SublinearLimitExceeded { .. })
         ),
         "expected SublinearLimitExceeded"
+    );
+
+    // 4. Negative control for GpuCapMask planner O(1) bound: linear loop over `n` must fail Sublinear.
+    let gpu_lin_rep = check_scaling(
+        "neg_ctrl_gpu_planner_non_o1",
+        512,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc = 0u64;
+            for i in 0..n {
+                let prof = GpuArchProfile::ALL[i % GpuArchProfile::ALL.len()];
+                let fmt = FloatFormat::ALL[i % FloatFormat::ALL.len()];
+                let p = plan_float_lowering_for_gpu(TargetKind::GpuCuda, prof, fmt);
+                acc = acc.wrapping_add(u64::from(p.format.spec().total_bits));
+            }
+            black_box(acc)
+        },
+    )?;
+    assert!(
+        matches!(
+            gpu_lin_rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 }),
+            Err(BenchError::SublinearLimitExceeded { .. })
+        ),
+        "expected SublinearLimitExceeded for O(n) GPU planner loop"
     );
     Ok(())
 }

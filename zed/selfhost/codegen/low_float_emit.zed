@@ -1,7 +1,14 @@
-//! Universal PE (`TargetSpec`) hardware lowering & bit-exact software fallback planner for the full GPU/CPU
-//! floating-point and fixed-width/sub-byte integer family.
+//! Universal PE (`TargetSpec` / `GpuCapMask` / `GpuArchProfile`) hardware lowering & bit-exact software
+//! fallback planner for the full GPU/CPU floating-point and fixed-width/sub-byte integer family.
 //!
-//! Mirrors `crates/zed-codegen/src/low_float_emit.rs` and `low_float_emit/decoders.rs`.
+//! Mirrors `crates/zed-codegen/src/low_float_emit.rs` and `low_float_emit/caps.rs`.
+
+import codegen.low_float_emit.decoders.{
+  int_width_descriptors,
+  ptx_float_descriptor,
+  simd_float_descriptors,
+  spirv_float_descriptor,
+};
 
 import domains.low_float.{FloatFormat, float_format_preferred_acc};
 
@@ -20,6 +27,13 @@ type NumericTargetKind = #x86_64Avx2
   | #gpuCuda
   | #gpuRocm
   | #gpuMetal;
+
+/// GPU backend family paired with a [GpuArchProfile].
+type GpuBackendKind = #cuda | #rocm | #vulkan | #metal;
+
+/// Named or capability-driven GPU architecture profile driving per-format native-vs-emulation lowering
+/// decisions in Universal PE.
+struct GpuArchProfile { name: Utf8String, backend: GpuBackendKind, caps: int, ozaki2_f64: bool }
 
 /// Lowering strategy selected by Universal PE for one `(target, format)` pair.
 type FloatLoweringMode = #nativeHardware(Utf8String)
@@ -54,135 +68,124 @@ struct IntTargetPlan {
   neon_desc: Utf8String,
 }
 
-/// Returns the native PTX type/instruction descriptor for [fmt].
-ptx_float_descriptor(fmt: FloatFormat) -> Utf8String = match fmt {
-  #f128 -> "sw_f128_u128_pair",
-  #f64 -> ".f64",
-  #f32 -> ".f32",
-  #tf32 -> ".tf32 (cvt.rn.tf32.f32 / mma.sync.tf32)",
-  #f16 -> ".f16 (mma.sync.f16)",
-  #bf16 -> ".bf16 (cvt.rn.bf16.f32 / mma.sync.bf16)",
-  #f8e4m3 -> "sw_f8e4m3_ieee_inf",
-  #f8e4m3fn -> ".e4m3 (cvt.rn.satfinite.e4m3x2.f32 / wgmma / tcgen05)",
-  #f8e4m3fnuz -> "sw_f8e4m3fnuz_cdna3",
-  #f8e5m2 -> ".e5m2 (cvt.rn.satfinite.e5m2x2.f32 / wgmma / tcgen05)",
-  #f8e5m2fnuz -> "sw_f8e5m2fnuz_cdna3",
-  #f6e2m3 -> ".e2m3 (tcgen05.mma.kind::mxf8f6f4)",
-  #f6e3m2 -> ".e3m2 (tcgen05.mma.kind::mxf8f6f4)",
-  #f4e2m1 -> ".e2m1 (cvt.rn.satfinite.e2m1x2.f32 / tcgen05.mma.kind::mxf4)",
-  #e8m0 -> ".ue8m0 (cvt.rp.satfinite.ue8m0x2.f32)",
+/// Returns `true` iff every bit in [need] is present in capability mask [caps].
+gpu_cap_contains(caps: int, need: int) -> bool = bitAnd(caps, need) == need;
+
+/// Returns the deterministic 12-bit capability bit for a named capability tag.
+gpu_cap_bit(cap_name: Utf8String) -> int = match cap_name {
+  "FP64" -> 1,
+  "FP16" -> 2,
+  "BF16" -> 4,
+  "TF32" -> 8,
+  "FP8_OCP" -> 16,
+  "FP8_FNUZ" -> 32,
+  "FP6_MX" -> 64,
+  "FP4_MX" -> 128,
+  "E8M0" -> 256,
+  "INT8_DP4A" -> 512,
+  "INT4_MMA" -> 1024,
+  "INT1_BMMA" -> 2048,
+  _ -> 0,
 };
 
-/// Returns the Vulkan / SPIR-V extension/type descriptor for [fmt].
-spirv_float_descriptor(fmt: FloatFormat) -> Utf8String = match fmt {
-  #f128 -> "sw_glsl_f128_uvec4",
-  #f64 -> "OpTypeFloat 64 (Float64)",
-  #f32 -> "OpTypeFloat 32",
-  #tf32 -> "sw_glsl_tf32_round_f32",
-  #f16 -> "OpTypeFloat 16 (SPV_KHR_16bit_storage)",
-  #bf16 -> "OpTypeFloat 16 BFloat16KHR (SPV_KHR_bfloat16)",
-  #f8e4m3 -> "sw_glsl_f8e4m3_ieee_inf",
-  #f8e4m3fn -> "OpTypeFloat 8 Float8E4M3EXT (SPV_EXT_float8)",
-  #f8e4m3fnuz -> "sw_glsl_f8e4m3fnuz_cdna3",
-  #f8e5m2 -> "OpTypeFloat 8 Float8E5M2EXT (SPV_EXT_float8)",
-  #f8e5m2fnuz -> "sw_glsl_f8e5m2fnuz_cdna3",
-  #f6e2m3 -> "sw_glsl_f6e2m3_packed6",
-  #f6e3m2 -> "sw_glsl_f6e3m2_packed6",
-  #f4e2m1 -> "sw_glsl_f4e2m1_packed4",
-  #e8m0 -> "sw_glsl_ue8m0_scale",
+local mk_gpu_profile(
+  name: Utf8String,
+  backend: GpuBackendKind,
+  caps: int,
+  ozaki2_f64: bool,
+) -> GpuArchProfile = GpuArchProfile(name:, backend:, caps:, ozaki2_f64:);
+
+/// Resolves any of the 16 named GPU architecture profiles (`sm_70`..`sm_100`, `gfx90a`..`gfx950`, `vulkan_*`,
+/// `apple7_8`, `apple9_plus`).
+gpu_arch_profile_by_name(name: Utf8String) -> GpuArchProfile | #none = match name {
+  "sm_70" -> mk_gpu_profile("sm_70", #cuda, 515, false),
+  "sm_75" -> mk_gpu_profile("sm_75", #cuda, 3587, false),
+  "sm_80" -> mk_gpu_profile("sm_80", #cuda, 3599, false),
+  "sm_89" -> mk_gpu_profile("sm_89", #cuda, 3615, false),
+  "sm_90" -> mk_gpu_profile("sm_90", #cuda, 3615, false),
+  "sm_100" -> mk_gpu_profile("sm_100", #cuda, 4063, false),
+  "gfx90a" -> mk_gpu_profile("gfx90a", #rocm, 519, false),
+  "gfx942" -> mk_gpu_profile("gfx942", #rocm, 551, false),
+  "gfx950" -> mk_gpu_profile("gfx950", #rocm, 1015, false),
+  ("vulkan_base" | "VulkanBase") -> mk_gpu_profile("vulkan_base", #vulkan, 0, false),
+  ("vulkan_fp16" | "VulkanFp16") -> mk_gpu_profile("vulkan_fp16", #vulkan, 2, false),
+  ("vulkan_bf16" | "VulkanBf16") -> mk_gpu_profile("vulkan_bf16", #vulkan, 6, false),
+  ("vulkan_fp8_ext" | "VulkanFp8Ext") -> mk_gpu_profile("vulkan_fp8_ext", #vulkan, 534, false),
+  ("vulkan_full" | "VulkanFull") -> mk_gpu_profile("vulkan_full", #vulkan, 535, false),
+  ("apple7" | "apple8" | "apple7_8") -> mk_gpu_profile("apple7_8", #metal, 6, false),
+  ("apple9" | "apple9+" | "apple9_plus") -> mk_gpu_profile("apple9_plus", #metal, 6, true),
+  _ -> #none,
 };
 
-/// Returns `(avx512_desc, neon_desc)` for [fmt].
-simd_float_descriptors(fmt: FloatFormat) -> (Utf8String, Utf8String) = match fmt {
-  #f128 -> ("sw_f128_u128_rne", "sw_f128_u128_rne"),
-  #f64 -> ("AVX512F vfmadd213pd", "NEON/SVE fmla.2d"),
-  #f32 -> ("AVX512F vfmadd213ps", "NEON/SVE fmla.4s"),
-  #tf32 -> ("sw_tf32_rne_over_f32", "sw_tf32_rne_over_f32"),
-  #f16 -> ("AVX512FP16 vfmadd213ph", "ARMv8.2-FP16 fmla.8h"),
-  #bf16 -> ("AVX512BF16 vdpbf16ps / AMX tdpbf16ps", "ARMv8.6-BF16 bfdot/bfmmla"),
-  (#f8e4m3 | #f8e4m3fn | #f8e4m3fnuz | #f8e5m2 | #f8e5m2fnuz) -> (
-    "sw_fp8_lut_over_f32",
-    "sw_fp8_tbl_over_f32",
-  ),
-  (#f6e2m3 | #f6e3m2) -> ("sw_fp6_bitunpack_f32", "sw_fp6_bitunpack_f32"),
-  #f4e2m1 -> ("AVX512VBMI vpermb_fp4_lut", "NEON tbl_fp4_lut"),
-  #e8m0 -> ("AVX512 vpslld_e8m0_scale", "NEON shl_e8m0_scale"),
+/// Returns the default flagship [GpuArchProfile] for a GPU target, or `#none`.
+gpu_default_profile_for_target(target: NumericTargetKind) -> GpuArchProfile | #none = match target {
+  #gpuCuda -> mk_gpu_profile("sm_100", #cuda, 4063, false),
+  #gpuRocm -> mk_gpu_profile("gfx950", #rocm, 1015, false),
+  #gpuMetal -> mk_gpu_profile("apple9_plus", #metal, 6, true),
+  _ -> #none,
 };
 
-/// Returns `(ptx, spirv, avx512, neon)` descriptors for [width].
-int_width_descriptors(width: IntWidth) -> (Utf8String, Utf8String, Utf8String, Utf8String) {
-  lay = int_width_layout(width);
-  if lay.is_ternary {
-    ("sw_t1_58_addsub_lut", "sw_glsl_t1_58_packed2", "AVX512VBMI vpermb_t1_58_lut", "NEON tbl_t1_58_lut")
-  } else if lay.bit_width == 1 {
-    (
-      "bmma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc",
-      "OpBitwiseXor + OpBitCount",
-      "AVX512VPOPCNTDQ vpxord + vpopcntd",
-      "NEON eor + cnt",
-    )
-  } else if lay.bit_width == 4 {
-    (
-      "mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32",
-      "sw_glsl_int4_nibble_unpack",
-      "AVX512VBMI vpermb_i4_lut",
-      "NEON tbl_i4_lut",
-    )
-  } else if lay.bit_width == 8 {
-    (
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 / dp4a",
-      "OpSDotKHR (SPV_KHR_integer_dot_product)",
-      "AVX512VNNI vpdpbusd / AMX tdpbssd",
-      "ARMv8.2-DotProd sdot / i8mm smmla",
-    )
-  } else if lay.bit_width < 8 {
-    ("sw_ptx_sub_byte_bitpack", "sw_glsl_sub_byte_bitpack", "AVX512VBMI vpermb_sub_byte", "NEON tbl_sub_byte")
-  } else if lay.bit_width <= 64 {
-    (".s32/.s64 native", "OpTypeInt 32/64", "AVX512F vpaddd/vpaddq", "NEON add.4s/add.2d")
-  } else {
-    ("ptx_u128_addc_pair", "OpIAddCarry uvec4", "x86_64 add/adc 128b pair", "aarch64 adds/adc 128b pair")
+/// Returns `true` iff [profile] supports native hardware instructions for [fmt].
+gpu_profile_supports_float(profile: GpuArchProfile, fmt: FloatFormat) -> bool = match fmt {
+  #f32 -> true,
+  (#f128 | #f8e4m3) -> false,
+  #f64 -> gpu_cap_contains(profile.caps, 1),
+  #f16 -> gpu_cap_contains(profile.caps, 2),
+  #bf16 -> gpu_cap_contains(profile.caps, 4),
+  #tf32 -> gpu_cap_contains(profile.caps, 8),
+  (#f8e4m3fn | #f8e5m2) -> gpu_cap_contains(profile.caps, 16),
+  (#f8e4m3fnuz | #f8e5m2fnuz) -> gpu_cap_contains(profile.caps, 32),
+  (#f6e2m3 | #f6e3m2) -> gpu_cap_contains(profile.caps, 64),
+  #f4e2m1 -> gpu_cap_contains(profile.caps, 128),
+  #e8m0 -> gpu_cap_contains(profile.caps, 256),
+};
+
+/// Returns the bit-exact GPU shader software codec symbol for [fmt].
+gpu_sw_float_helper(fmt: FloatFormat) -> Utf8String = match fmt {
+  #f128 -> "zed_num::CanonF128",
+  #f64 -> "zed_sw_f64_emulation",
+  #f32 -> "f32_native",
+  #tf32 -> "zed_encode_tf32",
+  #f16 -> "zed_encode_f16",
+  #bf16 -> "zed_encode_bf16",
+  #f8e4m3 -> "zed_encode_f8e4m3",
+  #f8e4m3fn -> "zed_encode_f8e4m3fn",
+  #f8e4m3fnuz -> "zed_encode_f8e4m3fnuz",
+  #f8e5m2 -> "zed_encode_f8e5m2",
+  #f8e5m2fnuz -> "zed_encode_f8e5m2fnuz",
+  #f6e2m3 -> "zed_encode_f6e2m3",
+  #f6e3m2 -> "zed_encode_f6e3m2",
+  #f4e2m1 -> "zed_encode_f4e2m1",
+  #e8m0 -> "zed_encode_e8m0",
+};
+
+local select_gpu_float_mode(profile: GpuArchProfile, fmt: FloatFormat) -> FloatLoweringMode {
+  match fmt {
+    #f128 -> #softwareExactEmulation("zed_num::CanonF128"),
+    _ -> if gpu_profile_supports_float(profile, fmt) {
+      isa = match profile.backend {
+        #cuda -> ptx_float_descriptor(fmt),
+        #rocm -> "amdgpu_cdna_mfma_fp",
+        #vulkan -> spirv_float_descriptor(fmt),
+        #metal -> "msl_simdgroup_fp",
+      };
+      #nativeHardware(isa)
+    } else {
+      match fmt {
+        #f64 -> if profile.ozaki2_f64 then #softwareExactEmulation(
+          "zed_ozaki2_crt_f64",
+        ) else #softwareExactEmulation("zed_sw_f64_emulation"),
+        _ -> #narrowestHardwareWithRound(#f32, gpu_sw_float_helper(fmt)),
+      }
+    },
   }
 }
 
-local select_float_mode(target: NumericTargetKind, fmt: FloatFormat) -> FloatLoweringMode {
+local select_non_gpu_float_mode(target: NumericTargetKind, fmt: FloatFormat) -> FloatLoweringMode {
   (avx, neon) = simd_float_descriptors(fmt);
   match fmt {
     #f128 -> #softwareExactEmulation("zed_num::CanonF128"),
     _ -> match target {
-      #gpuCuda -> match fmt {
-        (#f64
-        | #f32
-        | #f16
-        | #bf16
-        | #tf32
-        | #f8e4m3fn
-        | #f8e5m2
-        | #f6e2m3
-        | #f6e3m2
-        | #f4e2m1
-        | #e8m0) -> #nativeHardware(ptx_float_descriptor(fmt)),
-        _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
-      },
-      #gpuRocm -> match fmt {
-        (#f64
-        | #f32
-        | #f16
-        | #bf16
-        | #f8e4m3fnuz
-        | #f8e5m2fnuz
-        | #f8e4m3fn
-        | #f8e5m2
-        | #f6e2m3
-        | #f6e3m2
-        | #f4e2m1
-        | #e8m0) -> #nativeHardware("amdgpu_cdna_mfma_fp"),
-        _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
-      },
-      #gpuMetal -> match fmt {
-        (#f32 | #f16 | #bf16) -> #nativeHardware("msl_simdgroup_fp"),
-        #f64 -> #softwareExactEmulation("zed_ozaki2_crt_f64"),
-        _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
-      },
       #x86_64Avx512 -> match fmt {
         (#f64 | #f32 | #f16 | #bf16) -> #nativeHardware(avx),
         _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
@@ -196,17 +199,22 @@ local select_float_mode(target: NumericTargetKind, fmt: FloatFormat) -> FloatLow
         _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
       },
       (#mcuCortexM | #mcuRv32im | #hdlVerilog) -> #softwareExactEmulation("zed_jit_cast_float_format"),
+      _ -> #narrowestHardwareWithRound(#f32, "zed_jit_cast_float_format"),
     },
   }
 }
 
-/// Resolves the deterministic Universal PE lowering plan for `(target, fmt)`.
-plan_float_lowering(target: NumericTargetKind, fmt: FloatFormat) -> FloatTargetPlan {
+/// Resolves the capability-gated GPU lowering plan for `(target, profile, fmt)`.
+plan_float_lowering_for_gpu(
+  target: NumericTargetKind,
+  profile: GpuArchProfile,
+  fmt: FloatFormat,
+) -> FloatTargetPlan {
   (avx512_desc, neon_desc) = simd_float_descriptors(fmt);
   FloatTargetPlan(
     target:,
     format: fmt,
-    mode: select_float_mode(target, fmt),
+    mode: select_gpu_float_mode(profile, fmt),
     accumulator: float_format_preferred_acc(fmt),
     ptx_desc: ptx_float_descriptor(fmt),
     spirv_desc: spirv_float_descriptor(fmt),
@@ -215,30 +223,86 @@ plan_float_lowering(target: NumericTargetKind, fmt: FloatFormat) -> FloatTargetP
   )
 }
 
+/// Resolves the deterministic Universal PE lowering plan for `(target, fmt)`.
+plan_float_lowering(target: NumericTargetKind, fmt: FloatFormat) -> FloatTargetPlan {
+  match gpu_default_profile_for_target(target) {
+    #none -> {
+      (avx512_desc, neon_desc) = simd_float_descriptors(fmt);
+      FloatTargetPlan(
+        target:,
+        format: fmt,
+        mode: select_non_gpu_float_mode(target, fmt),
+        accumulator: float_format_preferred_acc(fmt),
+        ptx_desc: ptx_float_descriptor(fmt),
+        spirv_desc: spirv_float_descriptor(fmt),
+        avx512_desc:,
+        neon_desc:,
+      )
+    },
+    profile -> plan_float_lowering_for_gpu(target, profile, fmt),
+  }
+}
+
+local select_gpu_int_mode(profile: GpuArchProfile, width: IntWidth) -> IntLoweringMode {
+  lay = int_width_layout(width);
+  if lay.bit_width > 64 { #softwareBitPacked(128) } else if !lay.is_sub_byte {
+    if lay.bit_width == 8 && gpu_cap_contains(profile.caps, 512) {
+      isa = match profile.backend {
+        #cuda -> "dp4a.s32 / mma.sync.s8",
+        #rocm -> "amdgpu_v_dot4_i32_i8",
+        #vulkan -> "OpSDotKHR (SPV_KHR_integer_dot_product)",
+        #metal -> "msl_int8_dot",
+      };
+      #nativeHardware(isa)
+    } else { #nativeHardware("gpu_int_native") }
+  } else if !lay.is_ternary && lay.bit_width == 1 && gpu_cap_contains(profile.caps, 2048) {
+    #nativeHardware("bmma.sync.b1.xor.popc")
+  } else if !lay.is_ternary && lay.bit_width == 4 && gpu_cap_contains(profile.caps, 1024) {
+    #nativeHardware("mma.sync.s4")
+  } else { #softwareBitPacked(lay.register_bits) }
+}
+
+/// Resolves the capability-gated GPU lowering plan for `(target, profile, width)`.
+plan_int_lowering_for_gpu(
+  target: NumericTargetKind,
+  profile: GpuArchProfile,
+  width: IntWidth,
+) -> IntTargetPlan {
+  (ptx_desc, spirv_desc, avx512_desc, neon_desc) = int_width_descriptors(width);
+  IntTargetPlan(
+    target:,
+    width:,
+    mode: select_gpu_int_mode(profile, width),
+    ptx_desc:,
+    spirv_desc:,
+    avx512_desc:,
+    neon_desc:,
+  )
+}
+
 /// Resolves the deterministic Universal PE lowering plan for `(target, width)`.
 plan_int_lowering(target: NumericTargetKind, width: IntWidth) -> IntTargetPlan {
-  (ptx_desc, spirv_desc, avx512_desc, neon_desc) = int_width_descriptors(width);
-  lay = int_width_layout(width);
-  mode = if !lay.is_sub_byte && lay.bit_width <= 64 {
-    isa = match target {
-      (#gpuCuda | #gpuRocm) -> "gpu_int_native",
-      (#x86_64Avx512 | #x86_64Avx2) -> "x86_int_native",
-      (#arm64Neon | #arm64Sve) -> "arm64_int_native",
-      _ -> "scalar_int_native",
-    };
-    #nativeHardware(isa)
-  } else if lay.bit_width > 64 { #softwareBitPacked(128) } else {
-    match target {
-      #gpuCuda -> if !lay.is_ternary && lay.bit_width == 1 then #nativeHardware(
-        "bmma.sync.b1.xor.popc",
-      ) else if !lay.is_ternary && lay.bit_width == 4 then #nativeHardware(
-        "mma.sync.s4",
-      ) else #softwareBitPacked(lay.register_bits),
-      #x86_64Avx512 -> #packedSimdLut(avx512_desc, lay.bit_width),
-      (#arm64Neon | #arm64Sve) -> #packedSimdLut(neon_desc, lay.bit_width),
-      (#x86_64Avx2 | #wasmSimd128) -> #packedSimdLut("swizzle_lut_16x8", lay.bit_width),
-      _ -> #softwareBitPacked(lay.register_bits),
-    }
-  };
-  IntTargetPlan(target:, width:, mode:, ptx_desc:, spirv_desc:, avx512_desc:, neon_desc:)
+  match gpu_default_profile_for_target(target) {
+    #none -> {
+      (ptx_desc, spirv_desc, avx512_desc, neon_desc) = int_width_descriptors(width);
+      lay = int_width_layout(width);
+      mode = if !lay.is_sub_byte && lay.bit_width <= 64 {
+        isa = match target {
+          (#x86_64Avx512 | #x86_64Avx2) -> "x86_int_native",
+          (#arm64Neon | #arm64Sve) -> "arm64_int_native",
+          _ -> "scalar_int_native",
+        };
+        #nativeHardware(isa)
+      } else if lay.bit_width > 64 { #softwareBitPacked(128) } else {
+        match target {
+          #x86_64Avx512 -> #packedSimdLut(avx512_desc, lay.bit_width),
+          (#arm64Neon | #arm64Sve) -> #packedSimdLut(neon_desc, lay.bit_width),
+          (#x86_64Avx2 | #wasmSimd128) -> #packedSimdLut("swizzle_lut_16x8", lay.bit_width),
+          _ -> #softwareBitPacked(lay.register_bits),
+        }
+      };
+      IntTargetPlan(target:, width:, mode:, ptx_desc:, spirv_desc:, avx512_desc:, neon_desc:)
+    },
+    profile -> plan_int_lowering_for_gpu(target, profile, width),
+  }
 }

@@ -1,9 +1,53 @@
-//! Bit-exact CUDA C / PTX and Vulkan GLSL 450 / SPIR-V software fallback
-//! decoders for the full GPU/CPU low-precision float & sub-byte integer family.
+//! Bit-exact CUDA C / PTX, Vulkan GLSL 450 / SPIR-V, and Metal MSL software
+//! fallback decoders and sub-byte integer unpackers for the full GPU/CPU
+//! low-precision float & sub-byte integer family.
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
+
 use zed_num::{FloatFormat, IntWidth};
+
+/// Target GPU shading/kernel language dialect for software codec emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ShaderLang {
+    Cuda,
+    Glsl450,
+    MetalMsl,
+}
+
+impl ShaderLang {
+    pub(super) const fn fn_qual(self) -> &'static str {
+        match self {
+            Self::Cuda => "__device__ __forceinline__ ",
+            Self::Glsl450 => "",
+            Self::MetalMsl => "static inline ",
+        }
+    }
+
+    pub(super) const fn u32_ty(self) -> &'static str {
+        match self {
+            Self::Cuda => "uint32_t",
+            Self::Glsl450 | Self::MetalMsl => "uint",
+        }
+    }
+
+    pub(super) const fn u2f(self) -> &'static str {
+        match self {
+            Self::Cuda => "__uint_as_float",
+            Self::Glsl450 => "uintBitsToFloat",
+            Self::MetalMsl => "metal::as_type<float>",
+        }
+    }
+
+    pub(super) const fn f2u(self) -> &'static str {
+        match self {
+            Self::Cuda => "__float_as_uint",
+            Self::Glsl450 => "floatBitsToUint",
+            Self::MetalMsl => "metal::as_type<uint>",
+        }
+    }
+}
 
 /// Returns the native PTX type/instruction descriptor for a [`FloatFormat`].
 #[must_use]
@@ -126,79 +170,264 @@ pub const fn int_width_descriptors(
     }
 }
 
-/// Emits bit-exact CUDA `__device__` decoders for ALL OCP-MX / CDNA3 / TF32 / sub-byte
-/// formats matching `zed_num::FloatFormat` bit-for-bit.
-#[must_use]
-pub fn emit_cuda_low_float_decoders() -> String {
-    "\
-__device__ __forceinline__ float zed_decode_f4e2m1(uint8_t c) {\n\
-  static const float LUT[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};\n\
-  float v = LUT[c & 7u];\n\
-  return (c & 8u) ? -v : v;\n\
-}\n\
-__device__ __forceinline__ float zed_decode_f6e2m3(uint8_t c) {\n\
-  int e = (int)((c >> 3) & 3u); int m = (int)(c & 7u);\n\
-  if (e == 0 && m == 0) return (c & 0x20u) ? -0.0f : 0.0f;\n\
-  float v = (e == 0) ? ldexpf((float)m, -3) : ldexpf((float)(8 + m), e - 4);\n\
-  return (c & 0x20u) ? -v : v;\n\
-}\n\
-__device__ __forceinline__ float zed_decode_f6e3m2(uint8_t c) {\n\
-  int e = (int)((c >> 2) & 7u); int m = (int)(c & 3u);\n\
-  if (e == 0 && m == 0) return (c & 0x20u) ? -0.0f : 0.0f;\n\
-  float v = (e == 0) ? ldexpf((float)m, -4) : ldexpf((float)(4 + m), e - 5);\n\
-  return (c & 0x20u) ? -v : v;\n\
-}\n\
-__device__ __forceinline__ float zed_decode_f8e4m3fnuz(uint8_t b) {\n\
-  if (b == 0x80u) return NAN;\n\
-  int e = (int)((b >> 3) & 15u); int m = (int)(b & 7u);\n\
-  if (e == 0 && m == 0) return 0.0f;\n\
-  float v = (e == 0) ? ldexpf((float)m, -10) : ldexpf((float)(8 + m), e - 11);\n\
-  return (b & 0x80u) ? -v : v;\n\
-}\n\
-__device__ __forceinline__ float zed_decode_f8e5m2fnuz(uint8_t b) {\n\
-  if (b == 0x80u) return NAN;\n\
-  int e = (int)((b >> 2) & 31u); int m = (int)(b & 3u);\n\
-  if (e == 0 && m == 0) return 0.0f;\n\
-  float v = (e == 0) ? ldexpf((float)m, -17) : ldexpf((float)(4 + m), e - 18);\n\
-  return (b & 0x80u) ? -v : v;\n\
-}\n\
-__device__ __forceinline__ float zed_decode_tf32(uint32_t bits19) {\n\
-  return __uint_as_float((bits19 & 0x7FFFFu) << 13);\n\
-}\n"
-    .to_owned()
+fn push_wide_float_decoders(out: &mut String, lang: ShaderLang) {
+    let (q, u, u2f) = (lang.fn_qual(), lang.u32_ty(), lang.u2f());
+    let _ = writeln!(
+        out,
+        "{q}float zed_decode_ieee_core({u} sign, {u} e, {u} m, int bias, {u} m_bits) {{\n\
+  {u} s = sign << 31u;\n\
+  if (e == 0u) {{\n\
+    if (m == 0u) return {u2f}(s);\n\
+    int exp = 1 - bias;\n\
+    {u} lead = 1u << m_bits;\n\
+    while ((m & lead) == 0u) {{ m <<= 1u; exp -= 1; }}\n\
+    m &= lead - 1u;\n\
+    return {u2f}(s | ({u}(exp + 127) << 23u) | (m << (23u - m_bits)));\n\
+  }}\n\
+  {u} f32_e = {u}(int(e) - bias + 127);\n\
+  return {u2f}(s | (f32_e << 23u) | (m << (23u - m_bits)));\n\
+}}\n\
+{q}float zed_decode_f16({u} raw) {{\n\
+  {u} b = raw & 0xFFFFu; {u} s = b >> 15u; {u} e = (b >> 10u) & 0x1Fu; {u} m = b & 0x3FFu;\n\
+  if (e == 31u) return {u2f}((m != 0u) ? 0x7FC00000u : ((s << 31u) | 0x7F800000u));\n\
+  return zed_decode_ieee_core(s, e, m, 15, 10u);\n\
+}}\n\
+{q}float zed_decode_bf16({u} raw) {{\n\
+  {u} b = raw & 0xFFFFu;\n\
+  if ((b & 0x7FFFu) > 0x7F80u) return {u2f}(0x7FC00000u);\n\
+  return {u2f}(b << 16u);\n\
+}}\n\
+{q}float zed_decode_tf32({u} bits19) {{\n\
+  {u} b = bits19 & 0x7FFFFu;\n\
+  if ((b & 0x3FFFFu) > 0x3FC00u) return {u2f}(0x7FC00000u);\n\
+  return {u2f}(b << 13u);\n\
+}}"
+    );
 }
 
-/// Emits bit-exact Vulkan GLSL 450 compute shader decoders for FP4/FP6/FP8-FNUZ/TF32/E8M0
-/// matching `zed_num::FloatFormat` bit-for-bit.
+fn push_narrow_float_decoders(out: &mut String, lang: ShaderLang) {
+    let (q, u, u2f) = (lang.fn_qual(), lang.u32_ty(), lang.u2f());
+    let _ = writeln!(
+        out,
+        "{q}float zed_decode_f8e4m3({u} raw) {{\n\
+  {u} b = raw & 0xFFu; {u} s = b >> 7u; {u} e = (b >> 3u) & 0xFu; {u} m = b & 7u;\n\
+  if (e == 15u) return {u2f}((m != 0u) ? 0x7FC00000u : ((s << 31u) | 0x7F800000u));\n\
+  return zed_decode_ieee_core(s, e, m, 7, 3u);\n\
+}}\n\
+{q}float zed_decode_f8e4m3fn({u} raw) {{\n\
+  {u} b = raw & 0xFFu; {u} s = b >> 7u; {u} e = (b >> 3u) & 0xFu; {u} m = b & 7u;\n\
+  if (e == 15u && m == 7u) return {u2f}(0x7FC00000u);\n\
+  return zed_decode_ieee_core(s, e, m, 7, 3u);\n\
+}}\n\
+{q}float zed_decode_f8e4m3fnuz({u} raw) {{\n\
+  {u} b = raw & 0xFFu;\n\
+  if (b == 0x80u) return {u2f}(0x7FC00000u);\n\
+  if (b == 0u) return {u2f}(0u);\n\
+  return zed_decode_ieee_core(b >> 7u, (b >> 3u) & 0xFu, b & 7u, 8, 3u);\n\
+}}\n\
+{q}float zed_decode_f8e5m2({u} raw) {{\n\
+  {u} b = raw & 0xFFu; {u} s = b >> 7u; {u} e = (b >> 2u) & 0x1Fu; {u} m = b & 3u;\n\
+  if (e == 31u) return {u2f}((m != 0u) ? 0x7FC00000u : ((s << 31u) | 0x7F800000u));\n\
+  return zed_decode_ieee_core(s, e, m, 15, 2u);\n\
+}}\n\
+{q}float zed_decode_f8e5m2fnuz({u} raw) {{\n\
+  {u} b = raw & 0xFFu;\n\
+  if (b == 0x80u) return {u2f}(0x7FC00000u);\n\
+  if (b == 0u) return {u2f}(0u);\n\
+  return zed_decode_ieee_core(b >> 7u, (b >> 2u) & 0x1Fu, b & 3u, 16, 2u);\n\
+}}\n\
+{q}float zed_decode_f6e2m3({u} raw) {{\n\
+  {u} b = raw & 0x3Fu;\n\
+  return zed_decode_ieee_core(b >> 5u, (b >> 3u) & 3u, b & 7u, 1, 3u);\n\
+}}\n\
+{q}float zed_decode_f6e3m2({u} raw) {{\n\
+  {u} b = raw & 0x3Fu;\n\
+  return zed_decode_ieee_core(b >> 5u, (b >> 2u) & 7u, b & 3u, 3, 2u);\n\
+}}\n\
+{q}float zed_decode_f4e2m1({u} raw) {{\n\
+  {u} b = raw & 0xFu;\n\
+  return zed_decode_ieee_core(b >> 3u, (b >> 1u) & 3u, b & 1u, 1, 1u);\n\
+}}\n\
+{q}float zed_decode_e8m0({u} raw) {{\n\
+  {u} b = raw & 0xFFu;\n\
+  if (b == 0xFFu) return {u2f}(0x7FC00000u);\n\
+  if (b == 0u) return {u2f}(0x00400000u);\n\
+  return {u2f}(b << 23u);\n\
+}}"
+    );
+}
+
+fn push_int_unpackers(out: &mut String, lang: ShaderLang) {
+    let q = lang.fn_qual();
+    let u = lang.u32_ty();
+    let _ = writeln!(
+        out,
+        "{q}int zed_unpack_i1({u} word, {u} lane) {{\n\
+  return (((word >> (lane & 31u)) & 1u) != 0u) ? 1 : -1;\n\
+}}\n\
+{q}int zed_unpack_i2({u} word, {u} lane) {{\n\
+  {u} r = (word >> ((lane & 15u) * 2u)) & 3u;\n\
+  return (r >= 2u) ? (int(r) - 4) : int(r);\n\
+}}\n\
+{q}int zed_unpack_i4({u} word, {u} lane) {{\n\
+  {u} r = (word >> ((lane & 7u) * 4u)) & 0xFu;\n\
+  return (r >= 8u) ? (int(r) - 16) : int(r);\n\
+}}\n\
+{q}int zed_unpack_t1_58({u} word, {u} lane) {{\n\
+  {u} r = (word >> ((lane & 15u) * 2u)) & 3u;\n\
+  return (r == 1u) ? 1 : ((r == 2u) ? -1 : 0);\n\
+}}"
+    );
+}
+
+pub(super) fn emit_low_float_decoders_for(lang: ShaderLang) -> String {
+    let mut out = String::with_capacity(2800);
+    push_wide_float_decoders(&mut out, lang);
+    push_narrow_float_decoders(&mut out, lang);
+    push_int_unpackers(&mut out, lang);
+    out
+}
+
+/// Emits bit-exact CUDA `__device__ __forceinline__` decoders for all 12 emulated
+/// float formats (`f16`, `bf16`, `tf32`, `f8e4m3*`, `f8e5m2*`, `f6*`, `f4e2m1`,
+/// `e8m0`) plus packed sub-byte integer unpackers (`i1`, `i2`, `i4`, `t1_58`).
+#[must_use]
+pub fn emit_cuda_low_float_decoders() -> String {
+    emit_low_float_decoders_for(ShaderLang::Cuda)
+}
+
+/// Emits bit-exact Vulkan GLSL 450 compute shader decoders for all 12 emulated
+/// float formats (`f16`, `bf16`, `tf32`, `f8e4m3*`, `f8e5m2*`, `f6*`, `f4e2m1`,
+/// `e8m0`) plus packed sub-byte integer unpackers (`i1`, `i2`, `i4`, `t1_58`).
 #[must_use]
 pub fn emit_spirv_low_float_decoders() -> String {
-    "\
-float zed_decode_f4e2m1(uint c) {\n\
-  const float LUT[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);\n\
-  float v = LUT[c & 7u];\n\
-  return ((c & 8u) != 0u) ? -v : v;\n\
-}\n\
-float zed_decode_f6e2m3(uint c) {\n\
-  int e = int((c >> 3u) & 3u); int m = int(c & 7u);\n\
-  if (e == 0 && m == 0) return ((c & 0x20u) != 0u) ? -0.0 : 0.0;\n\
-  float v = (e == 0) ? ldexp(float(m), -3) : ldexp(float(8 + m), e - 4);\n\
-  return ((c & 0x20u) != 0u) ? -v : v;\n\
-}\n\
-float zed_decode_f6e3m2(uint c) {\n\
-  int e = int((c >> 2u) & 7u); int m = int(c & 3u);\n\
-  if (e == 0 && m == 0) return ((c & 0x20u) != 0u) ? -0.0 : 0.0;\n\
-  float v = (e == 0) ? ldexp(float(m), -4) : ldexp(float(4 + m), e - 5);\n\
-  return ((c & 0x20u) != 0u) ? -v : v;\n\
-}\n\
-float zed_decode_f8e4m3fnuz(uint b) {\n\
-  if (b == 0x80u) return uintBitsToFloat(0x7FC00000u);\n\
-  int e = int((b >> 3u) & 15u); int m = int(b & 7u);\n\
-  if (e == 0 && m == 0) return 0.0;\n\
-  float v = (e == 0) ? ldexp(float(m), -10) : ldexp(float(8 + m), e - 11);\n\
-  return ((b & 0x80u) != 0u) ? -v : v;\n\
-}\n\
-float zed_decode_tf32(uint bits19) {\n\
-  return uintBitsToFloat((bits19 & 0x7FFFFu) << 13u);\n\
-}\n"
-    .to_owned()
+    emit_low_float_decoders_for(ShaderLang::Glsl450)
+}
+
+const fn decode_ieee_core(sign: u32, e: u32, mut m: u32, bias: i32, m_bits: u32) -> u32 {
+    let s = sign << 31;
+    if e == 0 {
+        if m == 0 {
+            return s;
+        }
+        let mut exp = 1 - bias;
+        let lead = 1u32 << m_bits;
+        while (m & lead) == 0 {
+            m <<= 1;
+            exp -= 1;
+        }
+        m &= lead - 1;
+        return s | (((exp + 127) as u32) << 23) | (m << (23 - m_bits));
+    }
+    let f32_e = ((e as i32) - bias + 127) as u32;
+    s | (f32_e << 23) | (m << (23 - m_bits))
+}
+
+const fn decode_ieee_with_inf(s: u32, e: u32, m: u32, inf_e: u32, bias: i32, m_bits: u32) -> u32 {
+    if e == inf_e {
+        if m != 0 {
+            0x7fc0_0000
+        } else {
+            (s << 31) | 0x7f80_0000
+        }
+    } else {
+        decode_ieee_core(s, e, m, bias, m_bits)
+    }
+}
+
+/// Pure-integer Rust mirror of the emitted GPU shader decoders, returning canonical
+/// IEEE 754 `f32` bits for all 12 emulated float formats (`None` for `F32`/`F64`/`F128`).
+#[must_use]
+pub const fn eval_gpu_sw_decode_f32_bits(fmt: FloatFormat, raw: u32) -> Option<u32> {
+    const QNAN: u32 = 0x7fc0_0000;
+    let bits = match fmt {
+        FloatFormat::F16 => {
+            decode_ieee_with_inf((raw >> 15) & 1, (raw >> 10) & 0x1f, raw & 0x3ff, 31, 15, 10)
+        }
+        FloatFormat::Bf16 => {
+            let b = raw & 0xffff;
+            if (b & 0x7fff) > 0x7f80 { QNAN } else { b << 16 }
+        }
+        FloatFormat::Tf32 => {
+            let b = raw & 0x7_ffff;
+            if (b & 0x3_ffff) > 0x3_fc00 {
+                QNAN
+            } else {
+                b << 13
+            }
+        }
+        FloatFormat::F8E4M3 => {
+            decode_ieee_with_inf((raw >> 7) & 1, (raw >> 3) & 0xf, raw & 7, 15, 7, 3)
+        }
+        FloatFormat::F8E4M3Fn => {
+            let (s, e, m) = ((raw >> 7) & 1, (raw >> 3) & 0xf, raw & 7);
+            if e == 15 && m == 7 {
+                QNAN
+            } else {
+                decode_ieee_core(s, e, m, 7, 3)
+            }
+        }
+        FloatFormat::F8E4M3Fnuz => match raw & 0xff {
+            0x80 => QNAN,
+            0 => 0,
+            b => decode_ieee_core(b >> 7, (b >> 3) & 0xf, b & 7, 8, 3),
+        },
+        FloatFormat::F8E5M2 => {
+            decode_ieee_with_inf((raw >> 7) & 1, (raw >> 2) & 0x1f, raw & 3, 31, 15, 2)
+        }
+        FloatFormat::F8E5M2Fnuz => match raw & 0xff {
+            0x80 => QNAN,
+            0 => 0,
+            b => decode_ieee_core(b >> 7, (b >> 2) & 0x1f, b & 3, 16, 2),
+        },
+        FloatFormat::F6E2M3 => {
+            let b = raw & 0x3f;
+            decode_ieee_core(b >> 5, (b >> 3) & 3, b & 7, 1, 3)
+        }
+        FloatFormat::F6E3M2 => {
+            let b = raw & 0x3f;
+            decode_ieee_core(b >> 5, (b >> 2) & 7, b & 3, 3, 2)
+        }
+        FloatFormat::F4E2M1 => {
+            let b = raw & 0x0f;
+            decode_ieee_core(b >> 3, (b >> 1) & 3, b & 1, 1, 1)
+        }
+        FloatFormat::E8M0 => match raw & 0xff {
+            0xff => QNAN,
+            0 => 0x0040_0000,
+            b => b << 23,
+        },
+        FloatFormat::F32 | FloatFormat::F64 | FloatFormat::F128 => return None,
+    };
+    Some(bits)
+}
+
+/// Pure-integer Rust mirror of the emitted GPU sub-byte integer unpackers
+/// (`i1` bipolar, `i2`, `i4`, `t1_58`).
+#[must_use]
+pub const fn eval_gpu_sw_unpack_sub_byte(width: IntWidth, word: u32, lane: u32) -> Option<i32> {
+    match width {
+        IntWidth::Signed(1) => Some(if ((word >> (lane & 31)) & 1) != 0 {
+            1
+        } else {
+            -1
+        }),
+        IntWidth::Signed(2) => {
+            let r = (word >> ((lane & 15) * 2)) & 3;
+            Some(if r >= 2 { (r as i32) - 4 } else { r as i32 })
+        }
+        IntWidth::Signed(4) => {
+            let r = (word >> ((lane & 7) * 4)) & 0xf;
+            Some(if r >= 8 { (r as i32) - 16 } else { r as i32 })
+        }
+        IntWidth::TernaryT158 => {
+            let r = (word >> ((lane & 15) * 2)) & 3;
+            Some(match r {
+                1 => 1,
+                2 => -1,
+                _ => 0,
+            })
+        }
+        _ => None,
+    }
 }

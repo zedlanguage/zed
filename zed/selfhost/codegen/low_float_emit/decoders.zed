@@ -1,0 +1,345 @@
+//! Bit-exact CUDA C / PTX, Vulkan GLSL 450 / SPIR-V, and Metal MSL software fallback decoders, sub-byte
+//! integer unpackers, and ISA descriptors.
+//!
+//! Mirrors `crates/zed-codegen/src/low_float_emit/decoders.rs`.
+
+import domains.low_float.{FloatFormat};
+
+import types.numeric_family.{IntWidth, int_width_layout};
+
+/// Target GPU shading/kernel language dialect for software codec emission.
+type GpuShaderLang = #cuda | #glsl450 | #metalMsl;
+
+/// Returns the function qualifier prefix for [lang].
+shader_fn_qual(lang: GpuShaderLang) -> Utf8String = match lang {
+  #cuda -> "__device__ __forceinline__ ",
+  #glsl450 -> "",
+  #metalMsl -> "static inline ",
+};
+
+/// Returns the unsigned 32-bit integer type name for [lang].
+shader_u32_ty(lang: GpuShaderLang) -> Utf8String = match lang {
+  #cuda -> "uint32_t",
+  (#glsl450 | #metalMsl) -> "uint",
+};
+
+/// Returns the uint32-to-float bit-cast intrinsic for [lang].
+shader_u2f(lang: GpuShaderLang) -> Utf8String = match lang {
+  #cuda -> "__uint_as_float",
+  #glsl450 -> "uintBitsToFloat",
+  #metalMsl -> "metal::as_type<float>",
+};
+
+/// Returns the float-to-uint32 bit-cast intrinsic for [lang].
+shader_f2u(lang: GpuShaderLang) -> Utf8String = match lang {
+  #cuda -> "__float_as_uint",
+  #glsl450 -> "floatBitsToUint",
+  #metalMsl -> "metal::as_type<uint>",
+};
+
+/// Returns the native PTX type/instruction descriptor for [fmt].
+ptx_float_descriptor(fmt: FloatFormat) -> Utf8String = match fmt {
+  #f128 -> "sw_f128_u128_pair",
+  #f64 -> ".f64",
+  #f32 -> ".f32",
+  #tf32 -> ".tf32 (cvt.rn.tf32.f32 / mma.sync.tf32)",
+  #f16 -> ".f16 (mma.sync.f16)",
+  #bf16 -> ".bf16 (cvt.rn.bf16.f32 / mma.sync.bf16)",
+  #f8e4m3 -> "sw_f8e4m3_ieee_inf",
+  #f8e4m3fn -> ".e4m3 (cvt.rn.satfinite.e4m3x2.f32 / wgmma / tcgen05)",
+  #f8e4m3fnuz -> "sw_f8e4m3fnuz_cdna3",
+  #f8e5m2 -> ".e5m2 (cvt.rn.satfinite.e5m2x2.f32 / wgmma / tcgen05)",
+  #f8e5m2fnuz -> "sw_f8e5m2fnuz_cdna3",
+  #f6e2m3 -> ".e2m3 (tcgen05.mma.kind::mxf8f6f4)",
+  #f6e3m2 -> ".e3m2 (tcgen05.mma.kind::mxf8f6f4)",
+  #f4e2m1 -> ".e2m1 (cvt.rn.satfinite.e2m1x2.f32 / tcgen05.mma.kind::mxf4)",
+  #e8m0 -> ".ue8m0 (cvt.rp.satfinite.ue8m0x2.f32)",
+};
+
+/// Returns the Vulkan / SPIR-V extension/type descriptor for [fmt].
+spirv_float_descriptor(fmt: FloatFormat) -> Utf8String = match fmt {
+  #f128 -> "sw_glsl_f128_uvec4",
+  #f64 -> "OpTypeFloat 64 (Float64)",
+  #f32 -> "OpTypeFloat 32",
+  #tf32 -> "sw_glsl_tf32_round_f32",
+  #f16 -> "OpTypeFloat 16 (SPV_KHR_16bit_storage)",
+  #bf16 -> "OpTypeFloat 16 BFloat16KHR (SPV_KHR_bfloat16)",
+  #f8e4m3 -> "sw_glsl_f8e4m3_ieee_inf",
+  #f8e4m3fn -> "OpTypeFloat 8 Float8E4M3EXT (SPV_EXT_float8)",
+  #f8e4m3fnuz -> "sw_glsl_f8e4m3fnuz_cdna3",
+  #f8e5m2 -> "OpTypeFloat 8 Float8E5M2EXT (SPV_EXT_float8)",
+  #f8e5m2fnuz -> "sw_glsl_f8e5m2fnuz_cdna3",
+  #f6e2m3 -> "sw_glsl_f6e2m3_packed6",
+  #f6e3m2 -> "sw_glsl_f6e3m2_packed6",
+  #f4e2m1 -> "sw_glsl_f4e2m1_packed4",
+  #e8m0 -> "sw_glsl_ue8m0_scale",
+};
+
+/// Returns `(avx512_desc, neon_desc)` for [fmt].
+simd_float_descriptors(fmt: FloatFormat) -> (Utf8String, Utf8String) = match fmt {
+  #f128 -> ("sw_f128_u128_rne", "sw_f128_u128_rne"),
+  #f64 -> ("AVX512F vfmadd213pd", "NEON/SVE fmla.2d"),
+  #f32 -> ("AVX512F vfmadd213ps", "NEON/SVE fmla.4s"),
+  #tf32 -> ("sw_tf32_rne_over_f32", "sw_tf32_rne_over_f32"),
+  #f16 -> ("AVX512FP16 vfmadd213ph", "ARMv8.2-FP16 fmla.8h"),
+  #bf16 -> ("AVX512BF16 vdpbf16ps / AMX tdpbf16ps", "ARMv8.6-BF16 bfdot/bfmmla"),
+  (#f8e4m3 | #f8e4m3fn | #f8e4m3fnuz | #f8e5m2 | #f8e5m2fnuz) -> (
+    "sw_fp8_lut_over_f32",
+    "sw_fp8_tbl_over_f32",
+  ),
+  (#f6e2m3 | #f6e3m2) -> ("sw_fp6_bitunpack_f32", "sw_fp6_bitunpack_f32"),
+  #f4e2m1 -> ("AVX512VBMI vpermb_fp4_lut", "NEON tbl_fp4_lut"),
+  #e8m0 -> ("AVX512 vpslld_e8m0_scale", "NEON shl_e8m0_scale"),
+};
+
+/// Returns `(ptx, spirv, avx512, neon)` descriptors for [width].
+int_width_descriptors(width: IntWidth) -> (Utf8String, Utf8String, Utf8String, Utf8String) {
+  lay = int_width_layout(width);
+  if lay.is_ternary {
+    ("sw_t1_58_addsub_lut", "sw_glsl_t1_58_packed2", "AVX512VBMI vpermb_t1_58_lut", "NEON tbl_t1_58_lut")
+  } else if lay.bit_width == 1 {
+    (
+      "bmma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc",
+      "OpBitwiseXor + OpBitCount",
+      "AVX512VPOPCNTDQ vpxord + vpopcntd",
+      "NEON eor + cnt",
+    )
+  } else if lay.bit_width == 4 {
+    (
+      "mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32",
+      "sw_glsl_int4_nibble_unpack",
+      "AVX512VBMI vpermb_i4_lut",
+      "NEON tbl_i4_lut",
+    )
+  } else if lay.bit_width == 8 {
+    (
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 / dp4a",
+      "OpSDotKHR (SPV_KHR_integer_dot_product)",
+      "AVX512VNNI vpdpbusd / AMX tdpbssd",
+      "ARMv8.2-DotProd sdot / i8mm smmla",
+    )
+  } else if lay.bit_width < 8 {
+    ("sw_ptx_sub_byte_bitpack", "sw_glsl_sub_byte_bitpack", "AVX512VBMI vpermb_sub_byte", "NEON tbl_sub_byte")
+  } else if lay.bit_width <= 64 {
+    (".s32/.s64 native", "OpTypeInt 32/64", "AVX512F vpaddd/vpaddq", "NEON add.4s/add.2d")
+  } else {
+    ("ptx_u128_addc_pair", "OpIAddCarry uvec4", "x86_64 add/adc 128b pair", "aarch64 adds/adc 128b pair")
+  }
+}
+
+local emit_wide_decoders(lang: GpuShaderLang) -> Utf8String {
+  q = shader_fn_qual(lang);
+  u = shader_u32_ty(lang);
+  u2f = shader_u2f(lang);
+  a = q
+    ++ "float zed_decode_ieee_core("
+    ++ u
+    ++ " sign, "
+    ++ u
+    ++ " e, "
+    ++ u
+    ++ " m, int bias, "
+    ++ u
+    ++ " m_bits) {\n  "
+    ++ u
+    ++ " s = sign << 31u;\n  if (e == 0u) {\n    if (m == 0u) return "
+    ++ u2f
+    ++ "(s);\n    int exp = 1 - bias;\n    "
+    ++ u
+    ++ " lead = 1u << m_bits;\n    while ((m & lead) == 0u) { m <<= 1u; exp -= 1; }\n"
+    ++ "    m &= lead - 1u;\n    return "
+    ++ u2f
+    ++ "(s | ("
+    ++ u
+    ++ "(exp + 127) << 23u) | (m << (23u - m_bits)));\n  }\n  "
+    ++ u
+    ++ " f32_e = "
+    ++ u
+    ++ "(int(e) - bias + 127);\n  return "
+    ++ u2f
+    ++ "(s | (f32_e << 23u) | (m << (23u - m_bits)));\n}\n";
+  b = q
+    ++ "float zed_decode_f16("
+    ++ u
+    ++ " raw) {\n  "
+    ++ u
+    ++ " b = raw & 0xFFFFu; "
+    ++ u
+    ++ " s = b >> 15u; "
+    ++ u
+    ++ " e = (b >> 10u) & 0x1Fu; "
+    ++ u
+    ++ " m = b & 0x3FFu;\n  if (e == 31u) return "
+    ++ u2f
+    ++ "((m != 0u) ? 0x7FC00000u : ((s << 31u) | 0x7F800000u));\n"
+    ++ "  return zed_decode_ieee_core(s, e, m, 15, 10u);\n}\n"
+    ++ q
+    ++ "float zed_decode_bf16("
+    ++ u
+    ++ " raw) {\n  "
+    ++ u
+    ++ " b = raw & 0xFFFFu;\n  if ((b & 0x7FFFu) > 0x7F80u) return "
+    ++ u2f
+    ++ "(0x7FC00000u);\n  return "
+    ++ u2f
+    ++ "(b << 16u);\n}\n"
+    ++ q
+    ++ "float zed_decode_tf32("
+    ++ u
+    ++ " bits19) {\n  "
+    ++ u
+    ++ " b = bits19 & 0x7FFFFu;\n  if ((b & 0x3FFFFu) > 0x3FC00u) return "
+    ++ u2f
+    ++ "(0x7FC00000u);\n  return "
+    ++ u2f
+    ++ "(b << 13u);\n}\n";
+  a ++ b
+}
+
+local emit_fp8_decoders(lang: GpuShaderLang) -> Utf8String {
+  q = shader_fn_qual(lang);
+  u = shader_u32_ty(lang);
+  u2f = shader_u2f(lang);
+  a = q
+    ++ "float zed_decode_f8e4m3("
+    ++ u
+    ++ " raw) {\n  "
+    ++ u
+    ++ " b = raw & 0xFFu; "
+    ++ u
+    ++ " s = b >> 7u; "
+    ++ u
+    ++ " e = (b >> 3u) & 0xFu; "
+    ++ u
+    ++ " m = b & 7u;\n  if (e == 15u) return "
+    ++ u2f
+    ++ "((m != 0u) ? 0x7FC00000u : ((s << 31u) | 0x7F800000u));\n"
+    ++ "  return zed_decode_ieee_core(s, e, m, 7, 3u);\n}\n"
+    ++ q
+    ++ "float zed_decode_f8e4m3fn("
+    ++ u
+    ++ " raw) {\n  "
+    ++ u
+    ++ " b = raw & 0xFFu; "
+    ++ u
+    ++ " s = b >> 7u; "
+    ++ u
+    ++ " e = (b >> 3u) & 0xFu; "
+    ++ u
+    ++ " m = b & 7u;\n  if (e == 15u && m == 7u) return "
+    ++ u2f
+    ++ "(0x7FC00000u);\n  return zed_decode_ieee_core(s, e, m, 7, 3u);\n}\n"
+    ++ q
+    ++ "float zed_decode_f8e4m3fnuz("
+    ++ u
+    ++ " raw) {\n  "
+    ++ u
+    ++ " b = raw & 0xFFu;\n  if (b == 0x80u) return "
+    ++ u2f
+    ++ "(0x7FC00000u);\n  if (b == 0u) return "
+    ++ u2f
+    ++ "(0u);\n  return zed_decode_ieee_core(b >> 7u, (b >> 3u) & 0xFu, b & 7u, 8, 3u);\n}\n";
+  b = q
+    ++ "float zed_decode_f8e5m2("
+    ++ u
+    ++ " raw) {\n  "
+    ++ u
+    ++ " b = raw & 0xFFu; "
+    ++ u
+    ++ " s = b >> 7u; "
+    ++ u
+    ++ " e = (b >> 2u) & 0x1Fu; "
+    ++ u
+    ++ " m = b & 3u;\n  if (e == 31u) return "
+    ++ u2f
+    ++ "((m != 0u) ? 0x7FC00000u : ((s << 31u) | 0x7F800000u));\n"
+    ++ "  return zed_decode_ieee_core(s, e, m, 15, 2u);\n}\n"
+    ++ q
+    ++ "float zed_decode_f8e5m2fnuz("
+    ++ u
+    ++ " raw) {\n  "
+    ++ u
+    ++ " b = raw & 0xFFu;\n  if (b == 0x80u) return "
+    ++ u2f
+    ++ "(0x7FC00000u);\n  if (b == 0u) return "
+    ++ u2f
+    ++ "(0u);\n  return zed_decode_ieee_core(b >> 7u, (b >> 2u) & 0x1Fu, b & 3u, 16, 2u);\n}\n";
+  a ++ b
+}
+
+local emit_sub_fp_and_int_unpackers(lang: GpuShaderLang) -> Utf8String {
+  q = shader_fn_qual(lang);
+  u = shader_u32_ty(lang);
+  u2f = shader_u2f(lang);
+  q
+    ++ "float zed_decode_f6e2m3("
+    ++ u
+    ++ " raw) { "
+    ++ u
+    ++ " b = raw & 0x3Fu; return zed_decode_ieee_core(b >> 5u, (b >> 3u) & 3u, b & 7u, 1, 3u); }\n"
+    ++ q
+    ++ "float zed_decode_f6e3m2("
+    ++ u
+    ++ " raw) { "
+    ++ u
+    ++ " b = raw & 0x3Fu; return zed_decode_ieee_core(b >> 5u, (b >> 2u) & 7u, b & 3u, 3, 2u); }\n"
+    ++ q
+    ++ "float zed_decode_f4e2m1("
+    ++ u
+    ++ " raw) { "
+    ++ u
+    ++ " b = raw & 0xFu; return zed_decode_ieee_core(b >> 3u, (b >> 1u) & 3u, b & 1u, 1, 1u); }\n"
+    ++ q
+    ++ "float zed_decode_e8m0("
+    ++ u
+    ++ " raw) { "
+    ++ u
+    ++ " b = raw & 0xFFu; if (b == 0xFFu) return "
+    ++ u2f
+    ++ "(0x7FC00000u); if (b == 0u) return "
+    ++ u2f
+    ++ "(0x00400000u); return "
+    ++ u2f
+    ++ "(b << 23u); }\n"
+    ++ q
+    ++ "int zed_unpack_i1("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { return (((word >> (lane & 31u)) & 1u) != 0u) ? 1 : -1; }\n"
+    ++ q
+    ++ "int zed_unpack_i2("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { "
+    ++ u
+    ++ " r = (word >> ((lane & 15u) * 2u)) & 3u; return (r >= 2u) ? (int(r) - 4) : int(r); }\n"
+    ++ q
+    ++ "int zed_unpack_i4("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { "
+    ++ u
+    ++ " r = (word >> ((lane & 7u) * 4u)) & 0xFu; return (r >= 8u) ? (int(r) - 16) : int(r); }\n"
+    ++ q
+    ++ "int zed_unpack_t1_58("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { "
+    ++ u
+    ++ " r = (word >> ((lane & 15u) * 2u)) & 3u; return (r == 1u) ? 1 : ((r == 2u) ? -1 : 0); }\n"
+}
+
+/// Emits decoders and sub-byte integer unpackers for [lang].
+emit_low_float_decoders_for_lang(lang: GpuShaderLang) -> Utf8String = emit_wide_decoders(lang)
+  ++ emit_fp8_decoders(lang)
+  ++ emit_sub_fp_and_int_unpackers(lang);
+
+/// Emits bit-exact CUDA `__device__ __forceinline__` decoders & sub-byte unpackers.
+emit_cuda_low_float_decoders() -> Utf8String = emit_low_float_decoders_for_lang(#cuda);
+
+/// Emits bit-exact Vulkan GLSL 450 decoders & sub-byte unpackers.
+emit_spirv_low_float_decoders() -> Utf8String = emit_low_float_decoders_for_lang(#glsl450);

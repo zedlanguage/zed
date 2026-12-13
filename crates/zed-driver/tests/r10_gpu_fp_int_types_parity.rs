@@ -20,8 +20,10 @@ use zed_check::numeric_family::{
 };
 use zed_codegen::ffi_call::extract_elf_rpaths;
 use zed_codegen::low_float_emit::{
-    FloatLoweringMode, IntLoweringMode, emit_cuda_low_float_decoders,
-    emit_spirv_low_float_decoders, plan_float_lowering, plan_int_lowering,
+    FloatLoweringMode, GpuArchProfile, IntLoweringMode, emit_cuda_low_float_decoders,
+    emit_cuda_low_float_encoders, emit_metal_low_float_codecs, emit_spirv_low_float_decoders,
+    emit_spirv_low_float_encoders, plan_float_lowering, plan_float_lowering_for_gpu,
+    plan_int_lowering, plan_int_lowering_for_gpu,
 };
 use zed_codegen::strategy::{ALL_TARGETS, TargetKind};
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
@@ -43,10 +45,12 @@ use zed_verify::{
 type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const SELFHOST_MODULES: [&str; 4] = [
+const SELFHOST_MODULES: [&str; 6] = [
     "zed/selfhost/domains/low_float.zed",
     "zed/selfhost/types/numeric_family.zed",
     "zed/selfhost/check/numeric_family.zed",
+    "zed/selfhost/codegen/low_float_emit/decoders.zed",
+    "zed/selfhost/codegen/low_float_emit/encoders.zed",
     "zed/selfhost/codegen/low_float_emit.zed",
 ];
 
@@ -417,7 +421,7 @@ local int_mode_code(m: IntLoweringMode) -> int = match m {{
   #softwareBitPacked(_) -> 3,
 }};
 
-probe_selfhost() -> (int, int, int, int, int, int, int, f64, f64, f64) {{
+probe_selfhost() -> (int, int, int, int, int, int, int, int, f64, f64, f64) {{
   fs = float_format_all();
   spec_sum = loop {{
     initial i = 0;
@@ -456,15 +460,45 @@ probe_selfhost() -> (int, int, int, int, int, int, int, f64, f64, f64) {{
   i4_avx = int_mode_code(plan_int_lowering(#x86_64Avx512, #signed(4)).mode);
   i128_sw = int_mode_code(plan_int_lowering(#x86_64Avx512, #signed(128)).mode);
   int_pe_sig = i4_cuda * 100 + i4_avx * 10 + i128_sw;
-  // Type checker parity: bf8 alias + FNUZ guard + domain check
-  bf8_ok = if check_int_domain_literal("i4", 7) && !check_int_domain_literal("i4", 8) then 1 else 0;
+  // Per-GPU capability gating parity across sm_70/sm_80/sm_90/sm_100, gfx90a/gfx942/gfx950, Vulkan & Metal
+  cap_names = ["sm_70", "sm_75", "sm_80", "sm_89", "sm_90", "sm_100", "gfx90a", "gfx942", "gfx950", "vulkan_base", "vulkan_fp16", "vulkan_bf16", "vulkan_fp8_ext", "vulkan_full", "apple7_8", "apple9_plus"];
+  gpu_cap_sig = loop {{
+    initial pi = 0;
+    initial .acc = 0;
+    while pi < cap_names.len;
+    pname = cap_names[pi] else #outOfBounds -> "sm_70";
+    prof = match gpu_arch_profile_by_name(pname) {{
+      #none -> GpuArchProfile(name: "none", backend: #cuda, caps: 0, ozaki2_f64: false),
+      p -> p,
+    }};
+    f_sum = loop {{
+      initial fi = 0;
+      initial .fa = 0;
+      while fi < fs.len;
+      ff = fs[fi] else #outOfBounds -> #f32;
+      mc = mode_code(plan_float_lowering_for_gpu(#gpuCuda, prof, ff).mode);
+      fa' = fa + mc * (fi + 1);
+      fi' = fi + 1;
+    }}.fa;
+    i4_c = int_mode_code(plan_int_lowering_for_gpu(#gpuCuda, prof, #signed(4)).mode);
+    i1_c = int_mode_code(plan_int_lowering_for_gpu(#gpuCuda, prof, #signed(1)).mode);
+    acc' = acc + prof.caps + f_sum + i4_c * 7 + i1_c * 13;
+    pi' = pi + 1;
+  }}.acc;
+  // Type checker parity: bf8 alias + FNUZ guard + domain check + selfhost codec emitters non-empty
+  codecs_ok = if emit_cuda_low_float_decoders().len > 1000
+    && emit_cuda_low_float_encoders().len > 1000
+    && emit_spirv_low_float_decoders().len > 1000
+    && emit_spirv_low_float_encoders().len > 1000
+    && emit_metal_low_float_codecs().len > 2000 then 1 else 0;
+  bf8_ok = if check_int_domain_literal("i4", 7) && !check_int_domain_literal("i4", 8) && codecs_ok == 1 then 1 else 0;
   d_fn = low_float_decode_f64(#f8e4m3fn, 126);
   d_fnuz = low_float_decode_f64(#f8e4m3fnuz, 127);
   d_fp4 = low_float_decode_f64(#f4e2m1, 7);
-  (fs.len, spec_sum, key_sum, int_sig, pe_sig, int_pe_sig, bf8_ok, d_fn, d_fnuz, d_fp4)
+  (fs.len, spec_sum, key_sum, int_sig, pe_sig, int_pe_sig, gpu_cap_sig, bf8_ok, d_fn, d_fnuz, d_fp4)
 }}
 
-main() -> (int, int, int, int, int, int, int, f64, f64, f64) = probe_selfhost();
+main() -> (int, int, int, int, int, int, int, int, f64, f64, f64) = probe_selfhost();
 "#
     );
 
@@ -508,14 +542,34 @@ main() -> (int, int, int, int, int, int, int, f64, f64, f64) = probe_selfhost();
         * 100
         + im_code(plan_int_lowering(TargetKind::X86_64Avx512, IntWidth::Signed(4)).mode) * 10
         + im_code(plan_int_lowering(TargetKind::X86_64Avx512, IntWidth::Signed(128)).mode);
+    let rust_gpu_cap_sig: u64 = GpuArchProfile::ALL
+        .iter()
+        .map(|&prof| {
+            let f_sum: u64 = FloatFormat::ALL
+                .iter()
+                .enumerate()
+                .map(|(fi, &ff)| {
+                    (m_code(plan_float_lowering_for_gpu(TargetKind::GpuCuda, prof, ff).mode) as u64)
+                        * ((fi as u64) + 1)
+                })
+                .sum();
+            let i4_c = im_code(
+                plan_int_lowering_for_gpu(TargetKind::GpuCuda, prof, IntWidth::Signed(4)).mode,
+            ) as u64;
+            let i1_c = im_code(
+                plan_int_lowering_for_gpu(TargetKind::GpuCuda, prof, IntWidth::Signed(1)).mode,
+            ) as u64;
+            u64::from(prof.caps.bits()) + f_sum + i4_c * 7 + i1_c * 13
+        })
+        .sum();
     let want_canon = format!(
-        "tuple:(int:15,int:{rust_spec_sum},int:{rust_key_sum},int:{rust_int_sig},int:{rust_pe_sig},int:{rust_int_pe_sig},int:1,{},{},{})",
+        "tuple:(int:15,int:{rust_spec_sum},int:{rust_key_sum},int:{rust_int_sig},int:{rust_pe_sig},int:{rust_int_pe_sig},int:{rust_gpu_cap_sig},int:1,{},{},{})",
         canon_f64(448.0),
         canon_f64(240.0),
         canon_f64(6.0),
     );
     let want_surf = format!(
-        "(15, {rust_spec_sum}, {rust_key_sum}, {rust_int_sig}, {rust_pe_sig}, {rust_int_pe_sig}, 1, 448, 240, 6)"
+        "(15, {rust_spec_sum}, {rust_key_sum}, {rust_int_sig}, {rust_pe_sig}, {rust_int_pe_sig}, {rust_gpu_cap_sig}, 1, 448, 240, 6)"
     );
 
     // 4-way differential parity on the selfhost mirror itself!
@@ -554,6 +608,9 @@ main() -> (int, int, int, int, int, int, int, f64, f64, f64) = probe_selfhost();
         }
     }
     assert!(emit_cuda_low_float_decoders().contains("zed_decode_f6e2m3"));
+    assert!(emit_cuda_low_float_encoders().contains("zed_encode_f8e4m3fnuz"));
     assert!(emit_spirv_low_float_decoders().contains("zed_decode_tf32"));
+    assert!(emit_spirv_low_float_encoders().contains("zed_encode_e8m0"));
+    assert!(emit_metal_low_float_codecs().contains("zed_pack_t1_58"));
     Ok(())
 }
