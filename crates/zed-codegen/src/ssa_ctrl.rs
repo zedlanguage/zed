@@ -156,7 +156,6 @@ pub fn emit_theta<M: Module>(
         .map_or_else(Vec::new, |r| r.params.clone());
     let param_reprs: Vec<ValRepr> = body_params.iter().map(|&p| fl.mctx.opt.repr(p)).collect();
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
-
     let mut init_vals = fl.vals(inputs);
     prealloc_theta_builders(fl, body, inputs, &body_params, &mut init_vals);
     let licm_arr = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
