@@ -340,6 +340,27 @@ local commit_sched_step(
   )
 }
 
+local finish_sched_result(
+  meta: DagMeta,
+  order: [int],
+  pg: int,
+  pv: int,
+  thr: int,
+  fu: int,
+  pls: int,
+  gu: int,
+) -> SchedResult = SchedResult(
+  order:,
+  cp_height: meta.cp_height,
+  peak_gpr_live: pg,
+  peak_vec_live: pv,
+  throttle_events: thr,
+  fused_cmp_branch: fu,
+  paired_ldp_stp: pls,
+  spectre_guards_intact: gu,
+  critical_path_cycles: meta.max_cp,
+);
+
 /// Schedules basic-block DAG [blk] in strictly `O(N log N)` time under [model] using `RC=1` in-place arrays.
 schedule_block(model: ArchSchedModel, blk: SchedBlock) -> SchedResult {
   n = blk.num_nodes;
@@ -403,17 +424,13 @@ schedule_block(model: ArchSchedModel, blk: SchedBlock) -> SchedResult {
       gu' = u2;
       fnext' = n2;
       pls' = pls + pi;
+    } else {
+      cp_d' = cp1;
+      cp_l' = cpl1;
+      kl_d' = kl1;
+      kl_l' = kll1;
+      thr' = thr1;
     };
   };
-  SchedResult(
-    order: fin.order,
-    cp_height: meta.cp_height,
-    peak_gpr_live: fin.pg,
-    peak_vec_live: fin.pv,
-    throttle_events: fin.thr,
-    fused_cmp_branch: fin.fu,
-    paired_ldp_stp: fin.pls,
-    spectre_guards_intact: fin.gu,
-    critical_path_cycles: meta.max_cp,
-  )
+  finish_sched_result(meta, fin.order, fin.pg, fin.pv, fin.thr, fin.fu, fin.pls, fin.gu)
 }
