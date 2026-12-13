@@ -8,12 +8,8 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     Block, BlockArg, FuncRef, Function, InstBuilder, MachMemFlags, Value, types,
 };
-use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId as ClifFuncId, Module};
-
-use crate::loop_gen_body::LoopBodyProgram;
-use crate::loop_gen_body_ssa::{FailSink, emit_body_ssa};
 
 fn load_i64(b: &mut FunctionBuilder<'_>, base: Value, idx: Value) -> Value {
     let off = b.ins().ishl_imm_u(idx, 3);
@@ -25,33 +21,6 @@ fn store_i64(b: &mut FunctionBuilder<'_>, base: Value, idx: Value, val: Value) {
     let off = b.ins().ishl_imm_u(idx, 3);
     let addr = b.ins().iadd(base, off);
     b.ins().store(MachMemFlags::trusted(), val, addr, 0);
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "cell evaluation helper threads builder, optional ZIR body, inputs, neighbor values, coordinates, and fail sink"
-)]
-fn emit_2d_cell_val(
-    b: &mut FunctionBuilder<'_>,
-    body: Option<&LoopBodyProgram>,
-    ca: Value,
-    cb: Value,
-    up: Value,
-    left: Value,
-    diag: Value,
-    r: Value,
-    c: Value,
-    sink: FailSink,
-) -> Value {
-    if let Some(prog) = body {
-        return emit_body_ssa(b, prog, &[ca, cb, up, left, diag, r, c], sink);
-    }
-    let neq = b.ins().icmp(IntCC::NotEqual, ca, cb);
-    let cost = b.ins().uextend(types::I64, neq);
-    let sub = b.ins().iadd(diag, cost);
-    let ul = b.ins().smin(up, left);
-    let ul_p1 = b.ins().iadd_imm_s(ul, 1);
-    b.ins().smin(sub, ul_p1)
 }
 
 fn emit_copy_i64_loop(b: &mut FunctionBuilder<'_>, src: Value, dst: Value, count: Value) {
@@ -84,180 +53,6 @@ fn emit_guarded_store_idx(b: &mut FunctionBuilder<'_>, base: Value, idx: Value, 
     b.ins().jump(cont, &[]);
     b.switch_to_block(cont);
     b.seal_block(cont);
-}
-
-struct TileLoopVals {
-    c0: Value,
-    w: Value,
-    b_ptr: Value,
-    row_buf: Value,
-    fail_cell_out: Value,
-    r: Value,
-    ca: Value,
-    r_stride: Value,
-    exit: Block,
-}
-
-fn emit_tile_col_loop(
-    b: &mut FunctionBuilder<'_>,
-    body: Option<&LoopBodyProgram>,
-    tv: &TileLoopVals,
-    diag0: Value,
-    left0: Value,
-) -> Value {
-    let one = b.ins().iconst(types::I64, 1);
-    let (col_hdr, col_body, row_tail) = (b.create_block(), b.create_block(), b.create_block());
-    for _ in 0..3 {
-        b.append_block_param(col_hdr, types::I64);
-    }
-    b.append_block_param(row_tail, types::I64);
-    b.ins().jump(
-        col_hdr,
-        &[
-            BlockArg::Value(one),
-            BlockArg::Value(diag0),
-            BlockArg::Value(left0),
-        ],
-    );
-    b.switch_to_block(col_hdr);
-    let cps = b.block_params(col_hdr);
-    let (x, diag, left) = (cps[0], cps[1], cps[2]);
-    let col_cond = b.ins().icmp(IntCC::SignedLessThanOrEqual, x, tv.w);
-    b.ins()
-        .brif(col_cond, col_body, &[], row_tail, &[BlockArg::Value(left)]);
-
-    b.switch_to_block(col_body);
-    b.seal_block(col_body);
-    let c = b.ins().iadd(tv.c0, x);
-    let cm1 = b.ins().iadd_imm_s(c, -1);
-    let b_addr = b.ins().iadd(tv.b_ptr, cm1);
-    let cb = b
-        .ins()
-        .uload8(types::I64, MachMemFlags::trusted(), b_addr, 0);
-    let up = load_i64(b, tv.row_buf, x);
-    let cell_idx = b.ins().iadd(tv.r_stride, c);
-    let val = emit_2d_cell_val(
-        b,
-        body,
-        tv.ca,
-        cb,
-        up,
-        left,
-        diag,
-        tv.r,
-        c,
-        FailSink::LoopExit {
-            exit_blk: tv.exit,
-            fail_idx_out: tv.fail_cell_out,
-            idx_val: cell_idx,
-        },
-    );
-    store_i64(b, tv.row_buf, x, val);
-    let next_x = b.ins().iadd_imm_s(x, 1);
-    b.ins().jump(
-        col_hdr,
-        &[
-            BlockArg::Value(next_x),
-            BlockArg::Value(up),
-            BlockArg::Value(val),
-        ],
-    );
-    b.seal_block(col_hdr);
-
-    b.switch_to_block(row_tail);
-    b.seal_block(row_tail);
-    b.block_params(row_tail)[0]
-}
-
-/// Emits native Cranelift SSA for a `WavefrontTile2DCb` tile kernel:
-/// `(r0, r1, c0, c1, row_buf, left_in, right_out, env_ptr, fail_cell_out) -> i64`.
-pub(crate) fn build_wavefront_tile_2d_cb_ir(
-    func: &mut Function,
-    target_cfg: TargetFrontendConfig,
-    body: Option<&LoopBodyProgram>,
-) {
-    let mut fb_ctx = FunctionBuilderContext::new();
-    let mut b = FunctionBuilder::new(func, &mut fb_ctx);
-    let entry = b.create_block();
-    b.append_block_params_for_function_params(entry);
-    b.switch_to_block(entry);
-    b.seal_block(entry);
-
-    let ps = b.block_params(entry);
-    let (r0, r1, c0, c1) = (ps[0], ps[1], ps[2], ps[3]);
-    let (row_buf, left_in, right_out, env_ptr, fail_cell_out) = (ps[4], ps[5], ps[6], ps[7], ps[8]);
-    let (h, w) = (b.ins().isub(r1, r0), b.ins().isub(c1, c0));
-    let a_ptr = b
-        .ins()
-        .load(types::I64, MachMemFlags::trusted(), env_ptr, 0);
-    let b_ptr = b
-        .ins()
-        .load(types::I64, MachMemFlags::trusted(), env_ptr, 8);
-    let cols_stride = b
-        .ins()
-        .load(types::I64, MachMemFlags::trusted(), env_ptr, 16);
-    let (ok_val, zero) = (
-        b.ins().iconst(types::I64, -1),
-        b.ins().iconst(types::I64, 0),
-    );
-    let (row_hdr, row_body, exit) = (b.create_block(), b.create_block(), b.create_block());
-    b.append_block_param(row_hdr, types::I64);
-    b.append_block_param(exit, types::I64);
-    b.ins().jump(row_hdr, &[BlockArg::Value(zero)]);
-
-    b.switch_to_block(row_hdr);
-    let k = b.block_params(row_hdr)[0];
-    let row_cond = b.ins().icmp(IntCC::SignedLessThan, k, h);
-    b.ins()
-        .brif(row_cond, row_body, &[], exit, &[BlockArg::Value(ok_val)]);
-
-    b.switch_to_block(row_body);
-    b.seal_block(row_body);
-    let r_base = b.ins().iadd(r0, k);
-    let r = b.ins().iadd_imm_s(r_base, 1);
-    let diag0 = b
-        .ins()
-        .load(types::I64, MachMemFlags::trusted(), row_buf, 0);
-    let left0 = load_i64(&mut b, left_in, k);
-    b.ins().store(MachMemFlags::trusted(), left0, row_buf, 0);
-    let a_addr = b.ins().iadd(a_ptr, r_base);
-    let ca = b
-        .ins()
-        .uload8(types::I64, MachMemFlags::trusted(), a_addr, 0);
-    let tv = TileLoopVals {
-        c0,
-        w,
-        b_ptr,
-        row_buf,
-        fail_cell_out,
-        r,
-        ca,
-        r_stride: b.ins().imul(r, cols_stride),
-        exit,
-    };
-    let row_end_val = emit_tile_col_loop(&mut b, body, &tv, diag0, left0);
-    emit_guarded_store_idx(&mut b, right_out, k, row_end_val);
-    let next_k = b.ins().iadd_imm_s(k, 1);
-    b.ins().jump(row_hdr, &[BlockArg::Value(next_k)]);
-    b.seal_block(row_hdr);
-
-    b.switch_to_block(exit);
-    b.seal_block(exit);
-    let ret = b.block_params(exit)[0];
-    b.ins().return_(&[ret]);
-    b.finalize(target_cfg);
-}
-
-fn emit_guarded_copy_i64_loop(b: &mut FunctionBuilder<'_>, src: Value, dst: Value, len: Value) {
-    let nz = b.ins().icmp_imm_s(IntCC::NotEqual, dst, 0);
-    let (do_b, done_b) = (b.create_block(), b.create_block());
-    b.ins().brif(nz, do_b, &[], done_b, &[]);
-    b.switch_to_block(do_b);
-    b.seal_block(do_b);
-    emit_copy_i64_loop(b, src, dst, len);
-    b.ins().jump(done_b, &[]);
-    b.switch_to_block(done_b);
-    b.seal_block(done_b);
 }
 
 #[expect(

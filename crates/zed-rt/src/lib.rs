@@ -36,6 +36,7 @@ pub mod abi_gen;
 pub mod abi_gen_patch;
 mod abi_gen_patch_map;
 pub mod abi_gen_wave;
+mod abi_gen_wave_family;
 mod abi_gen_wave_tiled;
 pub mod abi_keypath;
 pub mod abi_maps;

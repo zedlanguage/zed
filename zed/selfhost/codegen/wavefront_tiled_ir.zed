@@ -113,3 +113,45 @@ build_wavefront_auto_dispatch_ir(
   };
   (m1, f1)
 }
+
+/// Returns the 2-parameter `I64` C-ABI signature matching `WavefrontCol0Cb(i, env_ptr) -> i64`.
+///
+/// ## Returns
+/// Canonical [IrSig] for declarative 2D family column-0 initializers.
+wavefront_col0_cb_sig() -> IrSig = IrSig(params: [#i64, #i64], returns: [#i64]);
+
+/// Returns the 2-parameter `I64` C-ABI signature matching `zed_rt_wavefront_tiled_2d_family_run`.
+///
+/// ## Returns
+/// Canonical [IrSig] for the declarative 2D family runtime bridge.
+wavefront_family_run_sig() -> IrSig = IrSig(params: [#i64, #i64], returns: [#i64]);
+
+/// Emits the IR representation of `{symbol}_col0` for declarative 2D family column-0 seeding.
+///
+/// ## Params
+/// - [symbol]: Base symbol prefix.
+///
+/// ## Returns
+/// Constructed [IrFunc] for `{symbol}_col0`.
+build_wavefront_col0_cb_ir(symbol: Utf8String) -> IrFunc {
+  f0 = ir_func_new(symbol ++ "_col0", wavefront_col0_cb_sig());
+  f1, _r = ir_emit1(f0, "wf_col0_cb", #i64, [], 0, "");
+  f1
+}
+
+/// Emits `{symbol}_tile_cb` with optional Audit #41 interior-tile boundary unswitching.
+///
+/// ## Params
+/// - [symbol]: Base symbol prefix.
+/// - [unswitch_interior]: `true` to branch once at tile entry (`r0 > 0 && c0 > 0`) to a specialized interior
+///   loop with boundary comparisons folded away.
+///
+/// ## Returns
+/// Constructed [IrFunc] for the tile callback.
+build_wavefront_tile_2d_unswitched_cb_ir(symbol: Utf8String, unswitch_interior: bool) -> IrFunc {
+  if !unswitch_interior { build_wavefront_tile_2d_cb_ir(symbol) } else {
+    f0 = ir_func_new(symbol ++ "_tile_cb", wavefront_tile_cb_sig());
+    f1, _r = ir_emit1(f0, "wf_tile_2d_unswitched", #i64, [], 0, "r0>0&&c0>0");
+    f1
+  }
+}

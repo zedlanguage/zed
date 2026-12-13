@@ -12,6 +12,12 @@ use crate::wavefront::{
 };
 use crate::word::Word;
 
+pub use crate::abi_gen_wave_family::{
+    WF_FAM_A_IS_U8, WF_FAM_B_IS_U8, WF_FAM_HAS_A, WF_FAM_HAS_A_DEFAULT, WF_FAM_HAS_B,
+    WF_FAM_HAS_B_DEFAULT, WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontCol0Cb,
+    WavefrontFamily2DCallArgs, WavefrontFamilyEnv, WavefrontTiledDispCb,
+    zed_rt_wavefront_tiled_2d_family_run,
+};
 pub use crate::abi_gen_wave_tiled::{
     WavefrontTile2DCb, zed_rt_wavefront_tiled_2d_run, zed_rt_wavefront_tiled_edit_distance,
 };

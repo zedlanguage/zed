@@ -59,6 +59,8 @@ pub struct GenRtSymbols {
     pub wf_tiled_2d_run: ClifFuncId,
     /// `zed_rt_wavefront_tiled_edit_distance(...) -> i64`
     pub wf_tiled_edit_distance: ClifFuncId,
+    /// `zed_rt_wavefront_tiled_2d_family_run(ctx, args_ptr) -> i64`
+    pub wf_tiled_2d_family_run: ClifFuncId,
 }
 
 const I64: Type = types::I64;
@@ -120,6 +122,7 @@ const GEN_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
         WF_TILED_EDIT_ARGS,
         &[I64],
     ),
+    ("zed_rt_wavefront_tiled_2d_family_run", &[I64, I64], &[I64]),
 ];
 
 /// Registers all `abi_gen` symbols into a Cranelift [`JITBuilder`].
@@ -153,6 +156,7 @@ pub(crate) fn register_gen_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_wavefront_edit_distance,
         zed_rt_wavefront_tiled_2d_run,
         zed_rt_wavefront_tiled_edit_distance,
+        zed_rt_wavefront_tiled_2d_family_run,
     );
 }
 
@@ -189,5 +193,6 @@ pub(crate) fn declare_gen_rt_symbols<M: Module>(
         wf_edit_distance: ids[20],
         wf_tiled_2d_run: ids[21],
         wf_tiled_edit_distance: ids[22],
+        wf_tiled_2d_family_run: ids[23],
     })
 }

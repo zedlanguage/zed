@@ -131,6 +131,9 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub(crate) par_bool: ParBoolLowerState,
     /// Per-module strict-IEEE 128-bit SIMD SLP lowering state.
     pub(crate) slp: ModuleSlpState,
+    /// Lowered declarative 2D `Ring2` wavefront families keyed by outer `Theta` `NodeId`.
+    pub(crate) wavefront_2d_families:
+        FastHashMap<NodeId, crate::wavefront_tiled::LoweredWavefront2DFamily>,
 }
 
 impl<M: Module> LowerModuleCtx<'_, M> {
@@ -244,7 +247,8 @@ pub(crate) fn lower_module_inner<M: Module>(
     let mut ext = LowerExtState::build(zir, rc, opt, &rest_funcs, opts.fuel_limits, clif)?;
     let funcs = declare_top_funcs(zir, opt, &rest_funcs, &ext, clif)?;
     let wf_rt = Some(rt.gen_ops.wf_tiled_2d_run);
-    let vec_prep = prepare_vec_backends(zir, clif, wf_rt, opts.backends, &mut ext)?;
+    let mut vec_prep = prepare_vec_backends(zir, opt, clif, wf_rt, opts.backends, &mut ext)?;
+    let wavefront_2d_families = std::mem::take(&mut vec_prep.wavefront_2d_families);
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
     let par_bool = declare_par_bool_thunks(zir, opt, clif, opts.par_lowering)?;
     let has_lambdas = !lambda_list.is_empty();
@@ -280,6 +284,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         ext,
         par_bool,
         slp: ModuleSlpState::new(zir, opt.enabled, opts.backends),
+        wavefront_2d_families,
     });
     let mut fb_ctx = Box::new(FunctionBuilderContext::new());
     let func_metas: Vec<FuncMeta> = mctx.funcs.iter().map(|(_, &m)| m).collect();
@@ -470,7 +475,7 @@ fn lower_node_kind<M: Module>(
                 .map(RegionOutcome::into_values)
         }
         NodeKind::Gamma { branches } => emit_gamma(fl, branches, inputs, outputs, opt),
-        NodeKind::Theta { body } => emit_theta(fl, body, inputs, outputs),
+        NodeKind::Theta { body } => emit_theta(fl, nid, body, inputs, outputs),
         NodeKind::ElseHandle {
             body,
             arms,

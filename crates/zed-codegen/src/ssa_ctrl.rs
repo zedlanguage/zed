@@ -142,6 +142,7 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
 /// Lowers `NodeKind::Theta` using SSA loop-header and exit block parameters.
 pub fn emit_theta<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
     body: RegionId,
     inputs: &[ValueId],
     outputs: &[ValueId],
@@ -166,7 +167,22 @@ pub fn emit_theta<M: Module>(
     );
     let header_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, header_blk, &param_reprs);
-    jump_with_results(&mut fl.builder, header_blk, &init_vals, &param_reprs);
+    let exit_blk = fl.builder.create_block();
+    append_merge_params(&mut fl.builder, exit_blk, &out_reprs);
+    if let Some(wf) = fl.mctx.wavefront_2d_families.get(&nid).cloned() {
+        fl.mctx.loop_gen_thetas_lowered += 1;
+        crate::wavefront_tiled::emit_wavefront_2d_fast_path(
+            fl,
+            &wf,
+            &init_vals,
+            &param_reprs,
+            &out_reprs,
+            header_blk,
+            exit_blk,
+        )?;
+    } else {
+        jump_with_results(&mut fl.builder, header_blk, &init_vals, &param_reprs);
+    }
     fl.builder.switch_to_block(header_blk);
     let carried = unpack_block_results(&fl.builder, header_blk, &param_reprs)?;
     licm.bind_carried(fl, &carried);
@@ -187,9 +203,6 @@ pub fn emit_theta<M: Module>(
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;
     let cond_val = ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);
-
-    let exit_blk = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, exit_blk, &out_reprs);
     emit_theta_branch_with_fuel(
         fl,
         body,

@@ -9,7 +9,14 @@ import codegen.strategy.profiles.{target_profile};
 
 import codegen.strategy.targets.{TargetKind, scheduler_allows_cpu_threads};
 
-import rt.wavefront_tile.{default_tile_cols, default_tile_rows, tile_spec_new, wavefront_min_work_quantum};
+import rt.wavefront_tile.{
+  TileRegion,
+  classify_tile_region,
+  default_tile_cols,
+  default_tile_rows,
+  tile_spec_new,
+  wavefront_min_work_quantum,
+};
 
 import zir.ddg_rank.{DdgEdgeRank};
 
@@ -278,3 +285,42 @@ wavefront_plan_should_emit_parallel(plan: WavefrontTiled2DPlan) -> bool {
     #inlineSerialRing2(_) -> false,
   }
 }
+
+/// Element storage kind for `a` and `b` sequence buffers passed to `W7` 2D wavefront kernels.
+///
+/// ## Variants
+/// - [#none]: Sequence input unused (kernel loads constant `0`).
+/// - [#u8]: Contiguous `Bytes` (`u8`) buffer.
+/// - [#i64]: Contiguous unboxed `[int]` (`i64`) buffer (`FlatI64`).
+type SeqElemKind = #none | #u8 | #i64;
+
+/// Sequence element types and captured scalar count for a 2D wavefront family kernel.
+///
+/// ## Fields
+/// - [a_kind]: Storage kind of row sequence `a`.
+/// - [b_kind]: Storage kind of column sequence `b`.
+/// - [extra_count]: Number of captured scalar `i64` parameters hoisted at tile entry.
+struct WavefrontTileInputSpec { a_kind: SeqElemKind, b_kind: SeqElemKind, extra_count: int }
+
+/// Returns the default `Bytes` (`#u8`, `#u8`, `0` extras) [WavefrontTileInputSpec].
+///
+/// ## Returns
+/// Canonical byte-sequence [WavefrontTileInputSpec].
+wavefront_tile_input_spec_u8() -> WavefrontTileInputSpec = WavefrontTileInputSpec(
+  a_kind: #u8,
+  b_kind: #u8,
+  extra_count: 0,
+);
+
+/// Returns `true` iff a tile at `(r0, c0)` is strictly interior (`r0 > 0 && c0 > 0`).
+///
+/// ## Params
+/// - [r0]: Zero-based tile start row.
+/// - [c0]: Zero-based tile start column.
+///
+/// ## Returns
+/// `true` when [classify_tile_region] yields `#interior`.
+wavefront_tile_region_is_interior(r0: int, c0: int) -> bool = match classify_tile_region(r0, c0) {
+  #interior -> true,
+  #border -> false,
+};

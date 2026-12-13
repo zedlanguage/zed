@@ -321,3 +321,30 @@ edit_distance_tiled_pure(a: [int], b: [int], spec: TileSpec) -> #ok(int) | #err(
     },
   }
 }
+
+/// Audit #41 tile region classification for interior-tile boundary unswitching.
+///
+/// ## Variants
+/// - [#border]: Tile touches global row `r0 == 0` or global column `c0 == 0`.
+/// - [#interior]: Strictly interior tile (`r0 > 0 && c0 > 0`, every cell has `r >= 2 && c >= 2`).
+type TileRegion = #border | #interior;
+
+/// Classifies a tile starting at `(r0, c0)` as `#border` or `#interior` (Audit #41).
+///
+/// ## Params
+/// - [r0]: Zero-based tile start row.
+/// - [c0]: Zero-based tile start column.
+///
+/// ## Returns
+/// `#interior` iff `r0 > 0 && c0 > 0`, otherwise `#border`.
+classify_tile_region(r0: int, c0: int) -> TileRegion = if r0 > 0 && c0 > 0 { #interior } else { #border };
+
+/// Returns the number of strictly interior tiles (`ti > 0 && tj > 0`) in [lay].
+///
+/// ## Params
+/// - [lay]: Validated [TileGridLayout].
+///
+/// ## Returns
+/// Count of interior tiles eligible for boundary-check-free unswitched execution.
+tile_grid_interior_tile_count(lay: TileGridLayout) -> int = max(lay.ti_count - 1, 0)
+  * max(lay.tj_count - 1, 0);

@@ -12,9 +12,13 @@ use crate::word::{Word, builtin_atom};
 
 pub use crate::abi_gen_patch::{zed_rt_pmap_patch, zed_rt_pvec_patch, zed_rt_pvec_splice};
 pub use crate::abi_gen_wave::{
-    WavefrontCellCb, WavefrontTile2DCb, zed_rt_wavefront_edit_distance,
-    zed_rt_wavefront_grid_2d_run, zed_rt_wavefront_hyperplane_run, zed_rt_wavefront_stencil_1d_run,
-    zed_rt_wavefront_tiled_2d_run, zed_rt_wavefront_tiled_edit_distance,
+    WF_FAM_A_IS_U8, WF_FAM_B_IS_U8, WF_FAM_HAS_A, WF_FAM_HAS_A_DEFAULT, WF_FAM_HAS_B,
+    WF_FAM_HAS_B_DEFAULT, WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontCellCb,
+    WavefrontCol0Cb, WavefrontFamily2DCallArgs, WavefrontFamilyEnv, WavefrontTile2DCb,
+    WavefrontTiledDispCb, zed_rt_wavefront_edit_distance, zed_rt_wavefront_grid_2d_run,
+    zed_rt_wavefront_hyperplane_run, zed_rt_wavefront_stencil_1d_run,
+    zed_rt_wavefront_tiled_2d_family_run, zed_rt_wavefront_tiled_2d_run,
+    zed_rt_wavefront_tiled_edit_distance,
 };
 
 fn decode_retention(tag: u8, cap: u32) -> Option<FrameRetention> {

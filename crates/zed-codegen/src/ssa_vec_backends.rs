@@ -30,6 +30,7 @@ use crate::approx_math::{
     compile_approx_kernel_jit_with_isa, lower_approx_plan_into_module,
 };
 use crate::jit::{JitConfig, JitModule};
+use crate::proof_opts::ModuleOptPlan;
 use crate::quant_simd::{
     CompiledQuantKernel, QuantKernelPlan, QuantLowerError, compile_quant_kernel_jit_with_isa,
     lower_quant_plan_into_module,
@@ -40,8 +41,9 @@ use crate::simd::{
 };
 use crate::ssa_par_fork::{ParForkAuditSummary, audit_module_par_forks};
 use crate::wavefront_tiled::{
-    WavefrontDispatchPolicy, WavefrontTiled2DPlan, detect_certified_wavefront_2d_thetas,
-    lower_wavefront_tiled_2d_into_module,
+    LoweredWavefront2DFamily, WavefrontDispatchPolicy, WavefrontTiled2DPlan,
+    detect_certified_wavefront_2d_thetas, extract_wavefront_2d_families,
+    lower_wavefront_tiled_2d_family_into_module, lower_wavefront_tiled_2d_into_module,
 };
 use crate::{CodegenError, OptLevel};
 
@@ -182,7 +184,7 @@ fn emit_bundle_kernels<M: Module>(
 
 /// Pre-lowering backend audit and gated kernel counters produced by
 /// [`prepare_vec_backends`] ahead of SSA function lowering.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PreparedVecBackends {
     isa_tier: X86IsaTier,
     simd_kernels_lowered: usize,
@@ -191,23 +193,53 @@ pub(crate) struct PreparedVecBackends {
     wavefront_certified_thetas: usize,
     wavefront_tiled_2d_kernels: usize,
     par_fork_audit: ParForkAuditSummary,
+    pub(crate) wavefront_2d_families:
+        zed_hash::FastHashMap<zed_zir::NodeId, LoweredWavefront2DFamily>,
 }
+
+type WavefrontEmitOut = (
+    usize,
+    usize,
+    zed_hash::FastHashMap<zed_zir::NodeId, LoweredWavefront2DFamily>,
+);
 
 fn emit_wavefront_tiled_kernels<M: Module>(
     zir: &ZirModule,
+    opt: &ModuleOptPlan,
     clif: &mut M,
     rt_wf_tiled: Option<ClifFuncId>,
     target: crate::strategy::TargetKind,
     bundle: Option<&BackendKernelBundle>,
-) -> Result<(usize, usize), CodegenError> {
+) -> Result<WavefrontEmitOut, CodegenError> {
     let no_threads = bundle.is_some_and(|b| b.no_threads);
+    let policy = WavefrontDispatchPolicy::for_target(target, no_threads);
     let certified = detect_certified_wavefront_2d_thetas(zir);
+    let extracted = extract_wavefront_2d_families(zir, opt);
+    let mut families = zed_hash::FastHashMap::default();
     let mut lowered = 0usize;
+    for (idx, fam) in extracted.into_iter().enumerate() {
+        let sym = format!("zed_wf_fam_t{}_{idx}", fam.outer_theta.0);
+        let (disp_fid, col0_fid) =
+            lower_wavefront_tiled_2d_family_into_module(clif, rt_wf_tiled, &sym, policy, &fam)?;
+        let outer = fam.outer_theta;
+        families.insert(
+            outer,
+            LoweredWavefront2DFamily {
+                extracted: fam,
+                disp_fid,
+                col0_fid,
+                force_single_worker: !policy.allows_parallel(),
+            },
+        );
+        lowered += 1;
+    }
     if !certified.is_empty()
         && let Ok(sched) = plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]])
     {
-        let policy = WavefrontDispatchPolicy::for_target(target, no_threads);
         for (idx, cert) in certified.iter().enumerate() {
+            if families.contains_key(&cert.outer_theta) {
+                continue;
+            }
             let plan = WavefrontTiled2DPlan {
                 symbol: format!("zed_wf_auto_t{}_{idx}", cert.outer_theta.0),
                 schedule: sched.clone(),
@@ -225,7 +257,7 @@ fn emit_wavefront_tiled_kernels<M: Module>(
             lowered += 1;
         }
     }
-    Ok((certified.len(), lowered))
+    Ok((certified.len(), lowered, families))
 }
 
 /// Resolves the module ISA tier fail-closed, updates `ext.par_fork_policy`,
@@ -234,6 +266,7 @@ fn emit_wavefront_tiled_kernels<M: Module>(
 /// before SSA function lowering.
 pub(crate) fn prepare_vec_backends<M: Module>(
     zir: &ZirModule,
+    opt: &ModuleOptPlan,
     clif: &mut M,
     rt_wf_tiled: Option<ClifFuncId>,
     bundle: Option<&BackendKernelBundle>,
@@ -248,8 +281,8 @@ pub(crate) fn prepare_vec_backends<M: Module>(
         Some(b) => emit_bundle_kernels(zir, clif, b, isa_tier, available_mask)?,
         None => (0, 0, 0),
     };
-    let (wavefront_certified_thetas, wavefront_tiled_2d_kernels) =
-        emit_wavefront_tiled_kernels(zir, clif, rt_wf_tiled, isa_tier.target_kind(), bundle)?;
+    let (wavefront_certified_thetas, wavefront_tiled_2d_kernels, wavefront_2d_families) =
+        emit_wavefront_tiled_kernels(zir, opt, clif, rt_wf_tiled, isa_tier.target_kind(), bundle)?;
     Ok(PreparedVecBackends {
         isa_tier,
         simd_kernels_lowered,
@@ -258,6 +291,7 @@ pub(crate) fn prepare_vec_backends<M: Module>(
         wavefront_certified_thetas,
         wavefront_tiled_2d_kernels,
         par_fork_audit,
+        wavefront_2d_families,
     })
 }
 

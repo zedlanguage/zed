@@ -9,8 +9,12 @@ import codegen.wavefront_tiled.{WavefrontTiled2DPlan, wavefront_plan_should_emit
 import codegen.wavefront_tiled_ir.{
   ParallelDispatchTarget,
   build_wavefront_auto_dispatch_ir,
+  build_wavefront_col0_cb_ir,
   build_wavefront_serial_ring2_ir,
   build_wavefront_tile_2d_cb_ir,
+  build_wavefront_tile_2d_unswitched_cb_ir,
+  wavefront_col0_cb_sig,
+  wavefront_family_run_sig,
   wavefront_tile_cb_sig,
 };
 
@@ -57,4 +61,60 @@ lower_wavefront_tiled_2d_into_module(m: IrModule, plan: WavefrontTiled2DPlan) ->
   } else { (m2, #none) };
   (m4, disp_fn) = build_wavefront_auto_dispatch_ir(m3, plan.symbol, ser_fid, par_opt);
   LoweredWavefrontTiled2D(module: m4, emitted_parallel_path: emit_par, funcs: [cb_fn, ser_fn, disp_fn])
+}
+
+/// Lowers a declarative 2D hyperplane family [plan] into [m], emitting `{symbol}_col0`, `{symbol}_tile_cb`
+/// (with optional Audit #41 interior-tile unswitching), `{symbol}_serial`, and `{symbol}_dispatch`, and
+/// declaring `zed_rt_wavefront_tiled_2d_family_run`.
+///
+/// ## Params
+/// - [m]: Target `IrModule`.
+/// - [plan]: Certified 2D wavefront lowering plan.
+/// - [unswitch_interior]: `true` when interior-tile boundary unswitching simplified the body.
+///
+/// ## Returns
+/// [LoweredWavefrontTiled2D] summary including `col0`, `tile_cb`, `serial`, and `dispatch`.
+lower_wavefront_2d_family_into_module(
+  m: IrModule,
+  plan: WavefrontTiled2DPlan,
+  unswitch_interior: bool,
+) -> LoweredWavefrontTiled2D {
+  (m0, _fam_fid) = ir_module_declare_func(
+    m,
+    "zed_rt_wavefront_tiled_2d_family_run",
+    wavefront_family_run_sig(),
+    false,
+  );
+  (m1, _col0_fid) = ir_module_declare_func(m0, plan.symbol ++ "_col0", wavefront_col0_cb_sig(), false);
+  (m2, cb_fid) = ir_module_declare_func(m1, plan.symbol ++ "_tile_cb", wavefront_tile_cb_sig(), false);
+  (m3, ser_fid) = ir_module_declare_func(m2, plan.symbol ++ "_serial", wavefront_tile_cb_sig(), false);
+  col0_fn = build_wavefront_col0_cb_ir(plan.symbol);
+  cb_fn = build_wavefront_tile_2d_unswitched_cb_ir(plan.symbol, unswitch_interior);
+  ser_fn = build_wavefront_serial_ring2_ir(plan.symbol, cb_fid);
+  emit_par = wavefront_plan_should_emit_parallel(plan);
+  (m4, par_opt) = if emit_par {
+    rt_sig = IrSig(
+      params: [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64],
+      returns: [#i64],
+    );
+    (mr, rt_fid) = ir_module_declare_func(m3, "zed_rt_wavefront_tiled_2d_run", rt_sig, false);
+    (
+      mr,
+      #some(
+        ParallelDispatchTarget(
+          rt_tiled_2d_fid: rt_fid,
+          tile_cb_fid: cb_fid,
+          tile_r: plan.policy.tile_r,
+          tile_c: plan.policy.tile_c,
+          min_work_quantum: plan.policy.min_work_quantum,
+        ),
+      ),
+    )
+  } else { (m3, #none) };
+  (m5, disp_fn) = build_wavefront_auto_dispatch_ir(m4, plan.symbol, ser_fid, par_opt);
+  LoweredWavefrontTiled2D(
+    module: m5,
+    emitted_parallel_path: emit_par,
+    funcs: [col0_fn, cb_fn, ser_fn, disp_fn],
+  )
 }

@@ -254,7 +254,21 @@ fn ssa_vec_backends_cryptosafe_simd_approx_and_valid_gated_compiles() -> TestRes
         feature_mask_override: Some(cpu_feat::SSE2),
         ..BackendKernelBundle::default()
     };
-    assert!(prepare_vec_backends(&cs_mod, &mut clif, None, Some(&bad_tier), &mut ext).is_err());
+    assert!(
+        prepare_vec_backends(
+            &cs_mod,
+            &crate::proof_opts::analyze_module_opts(
+                &cs_mod,
+                &zed_zir::ModuleRcPlan::default(),
+                false
+            ),
+            &mut clif,
+            None,
+            Some(&bad_tier),
+            &mut ext
+        )
+        .is_err()
+    );
 
     // Build a @cryptosafe module with parallel CancelOnFalse ParFork to exercise line 193.
     let mut pb = ModuleBuilder::new();
@@ -292,12 +306,27 @@ fn ssa_vec_backends_cryptosafe_simd_approx_and_valid_gated_compiles() -> TestRes
     pb.set_region_results(pbody, &[pouts[0]])?;
     let mut bad_cs_pf = pb.finish();
     bad_cs_pf.cryptosafe_funcs.push(pfid);
-    assert!(prepare_vec_backends(&bad_cs_pf, &mut clif, None, None, &mut ext).is_err());
+    assert!(
+        prepare_vec_backends(
+            &bad_cs_pf,
+            &crate::proof_opts::analyze_module_opts(
+                &bad_cs_pf,
+                &zed_zir::ModuleRcPlan::default(),
+                false
+            ),
+            &mut clif,
+            None,
+            None,
+            &mut ext
+        )
+        .is_err()
+    );
 
     // Direct finalize_vec_backends error path on invalid ZIR module (invalid entry FuncId).
     let mut bad_zir = ZirModule::new();
     bad_zir.entry = Some(FuncId(99));
     let prep = PreparedVecBackends {
+        wavefront_2d_families: Default::default(),
         isa_tier: X86IsaTier::BaselineSse2,
         simd_kernels_lowered: 0,
         quant_kernels_lowered: 0,
@@ -306,7 +335,7 @@ fn ssa_vec_backends_cryptosafe_simd_approx_and_valid_gated_compiles() -> TestRes
         wavefront_tiled_2d_kernels: 0,
         par_fork_audit: ParForkAuditSummary::default(),
     };
-    assert!(finalize_vec_backends(&bad_zir, &clif, None, true, prep).is_err());
+    assert!(finalize_vec_backends(&bad_zir, &clif, None, true, prep.clone()).is_err());
     let fallback = finalize_vec_backends(&bad_zir, &clif, None, false, prep)?;
     assert_eq!(
         (

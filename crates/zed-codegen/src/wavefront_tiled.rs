@@ -1,7 +1,12 @@
 //! Automatic `W7` codegen policy, ZIR `ddg_ranks`/`Theta` certified 2D `(1, 1)`
 //! hyperplane wavefront detection, and lowering plan descriptors.
 
+pub(crate) mod dispatch;
 mod emit;
+pub mod extract;
+mod extract_body;
+mod family_ir;
+pub mod unswitch;
 
 use zed_rt::{
     DEFAULT_TILE_COLS, DEFAULT_TILE_ROWS, HyperplaneSchedule, SkewSchedule2D, TileSpec,
@@ -12,10 +17,17 @@ use zed_zir::{DdgEdgeRank, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::loop_gen_body::LoopBodyProgram;
 use crate::strategy::{TargetKind, target_profile};
 
+pub(crate) use dispatch::{LoweredWavefront2DFamily, emit_wavefront_2d_fast_path};
+pub(crate) use emit::lower_wavefront_tiled_2d_family_into_module;
 pub use emit::{
     CompiledWavefrontTiled2DKernel, compile_wavefront_tiled_2d_jit, dump_wavefront_tiled_2d_clif,
     emit_wavefront_tiled_2d_object, exec_wavefront_tiled_edit_jit,
     lower_wavefront_tiled_2d_into_module,
+};
+pub use extract::{ExtractedWavefront2DFamily, SeqInputBinding, extract_wavefront_2d_families};
+pub use unswitch::{
+    SeqElemKind, Wavefront2DUnswitchPlan, WavefrontTileInputSpec, WavefrontTileRegion,
+    classify_tile_region, unswitch_wavefront_2d_interior_body,
 };
 
 /// C-ABI environment header passed via `env_ptr` to compiled 2D tiled wavefront kernels.
@@ -184,7 +196,7 @@ pub struct CertifiedWavefront2DTheta {
 /// wavefront `Theta` nests without modifying `zed-check`.
 #[must_use]
 pub fn detect_certified_wavefront_2d_thetas(zir: &ZirModule) -> Vec<CertifiedWavefront2DTheta> {
-    if zir.ddg_ranks.is_empty() {
+    if zir.ddg_ranks.is_empty() && zir.theta_plans.is_empty() {
         return Vec::new();
     }
     let mut hyp_by_val = zed_hash::FastHashMap::default();
@@ -193,7 +205,8 @@ pub fn detect_certified_wavefront_2d_thetas(zir: &ZirModule) -> Vec<CertifiedWav
             hyp_by_val.insert(entry.value, schedule_id);
         }
     }
-    if hyp_by_val.is_empty() {
+    let has_wf_plans = zir.theta_plans.iter().any(|p| p.wavefront.is_some());
+    if hyp_by_val.is_empty() && !has_wf_plans {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -217,6 +230,15 @@ pub fn detect_certified_wavefront_2d_thetas(zir: &ZirModule) -> Vec<CertifiedWav
                 schedule_id,
                 normal: [1, 1],
                 theta_plan_index: plan_idx,
+            });
+        } else if let Some((matched_idx, tv)) = find_theta_plan_wavefront(zir, nid) {
+            out.push(CertifiedWavefront2DTheta {
+                outer_theta: nid,
+                inner_theta,
+                target_value: tv,
+                schedule_id: matched_idx as u32,
+                normal: [1, 1],
+                theta_plan_index: Some(matched_idx),
             });
         }
     }
@@ -295,4 +317,20 @@ impl WavefrontTiled2DPlan {
             WavefrontDispatchDecision::ParallelTiledAntiDiag { .. }
         )
     }
+}
+
+fn find_theta_plan_wavefront(zir: &ZirModule, theta_nid: NodeId) -> Option<(usize, ValueId)> {
+    let span = zir.node_span(theta_nid)?;
+    let idx = zir.theta_plans.iter().position(|p| {
+        p.span == span
+            && p.wavefront.as_ref().is_some_and(|w| {
+                w.normal == [1, 1]
+                    && !w.dependence_vectors.is_empty()
+                    && w.dependence_vectors
+                        .iter()
+                        .all(|d| matches!(d.as_slice(), [1, 0] | [0, 1] | [1, 1]))
+            })
+    })?;
+    let tv = *zir.node_outputs(theta_nid)?.first()?;
+    Some((idx, tv))
 }

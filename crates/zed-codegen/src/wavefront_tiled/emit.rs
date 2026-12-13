@@ -12,8 +12,13 @@ use crate::abi_map::make_sig;
 use crate::loop_gen::LoopGenError;
 use crate::loop_gen_body::LoopBodyKind;
 use crate::ssa_gen::register_gen_rt_symbols;
-use crate::wavefront_tiled::{WavefrontEditEnv, WavefrontTiled2DPlan};
-use crate::wavefront_tiled_ir::{build_wavefront_serial_ring2_ir, build_wavefront_tile_2d_cb_ir};
+use crate::wavefront_tiled::extract::ExtractedWavefront2DFamily;
+use crate::wavefront_tiled::family_ir::{
+    build_wavefront_col0_cb_ir, build_wavefront_tile_2d_family_cb_ir,
+};
+use crate::wavefront_tiled::unswitch::WavefrontTileInputSpec;
+use crate::wavefront_tiled::{WavefrontDispatchPolicy, WavefrontEditEnv, WavefrontTiled2DPlan};
+use crate::wavefront_tiled_ir::build_wavefront_serial_ring2_ir;
 use crate::{CodegenError, OptLevel, backend_err, host_isa, host_isa_pic};
 
 fn new_pic_obj_module(name: &str, opt: OptLevel) -> Result<ObjectModule, CodegenError> {
@@ -78,7 +83,14 @@ fn lower_wavefront_tiled_2d_inner<M: Module>(
         Linkage::Local,
         9,
         clif_out.as_deref_mut(),
-        |m, f| build_wavefront_tile_2d_cb_ir(f, m.target_config(), plan.body.as_ref()),
+        |m, f| {
+            build_wavefront_tile_2d_family_cb_ir(
+                f,
+                m.target_config(),
+                plan.body.as_ref(),
+                WavefrontTileInputSpec::default(),
+            )
+        },
     )?;
     let ser_name = format!("{}_serial", plan.symbol);
     let ser_hdr = format!("; {ser_name}\n");
@@ -126,6 +138,55 @@ fn lower_wavefront_tiled_2d_inner<M: Module>(
         clif_out,
         |m, f| build_wavefront_auto_dispatch_ir(m, f, ser_fid, par_target),
     )
+}
+
+/// Lowers an extracted declarative 2D `Ring2` hyperplane family (`col0` + unswitched
+/// `tile_cb` + `serial` + `dispatch` wrapper) into `module`, returning `(disp_fid, col0_fid)`.
+pub(crate) fn lower_wavefront_tiled_2d_family_into_module<M: Module>(
+    module: &mut M,
+    rt_tiled_2d_fid: Option<ClifFuncId>,
+    symbol: &str,
+    policy: WavefrontDispatchPolicy,
+    fam: &ExtractedWavefront2DFamily,
+) -> Result<(ClifFuncId, ClifFuncId), CodegenError> {
+    let spec = fam.input_spec();
+    let col0_name = format!("{symbol}_col0");
+    let col0_fid =
+        declare_and_define_wf(module, &col0_name, "", Linkage::Local, 2, None, |m, f| {
+            build_wavefront_col0_cb_ir(f, m.target_config(), &fam.col0_body, spec.extra_count)
+        })?;
+    let cb_name = format!("{symbol}_tile_cb");
+    let cb_fid = declare_and_define_wf(module, &cb_name, "", Linkage::Local, 9, None, |m, f| {
+        build_wavefront_tile_2d_family_cb_ir(f, m.target_config(), Some(&fam.cell_body), spec)
+    })?;
+    let ser_name = format!("{symbol}_serial");
+    let ser_fid = declare_and_define_wf(module, &ser_name, "", Linkage::Local, 9, None, |m, f| {
+        build_wavefront_serial_ring2_ir(m, f, cb_fid)
+    })?;
+    let par_target = if policy.allows_parallel() && policy.tile_r > 0 && policy.tile_c > 0 {
+        let rt_fid = match rt_tiled_2d_fid {
+            Some(fid) => fid,
+            None => {
+                let sig = make_sig(module, &[types::I64; 14], &[types::I64]);
+                module.declare_function("zed_rt_wavefront_tiled_2d_run", Linkage::Import, &sig)?
+            }
+        };
+        Some(ParallelDispatchTarget {
+            rt_tiled_2d_fid: rt_fid,
+            tile_cb_fid: cb_fid,
+            tile_r: policy.tile_r,
+            tile_c: policy.tile_c,
+            min_work_quantum: policy.min_work_quantum,
+        })
+    } else {
+        None
+    };
+    let disp_name = format!("{symbol}_dispatch");
+    let disp_fid =
+        declare_and_define_wf(module, &disp_name, "", Linkage::Local, 11, None, |m, f| {
+            build_wavefront_auto_dispatch_ir(m, f, ser_fid, par_target)
+        })?;
+    Ok((disp_fid, col0_fid))
 }
 
 /// Lowers `plan` into Cranelift module `module`, returning the `FuncId` of the

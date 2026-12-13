@@ -140,6 +140,7 @@ fn ssa_emit_helpers_reactive_resource_rpc_lower_cleanly_to_object() -> TestRes {
     fctx.func.signature = sig;
 
     let mut mctx = LowerModuleCtx {
+        wavefront_2d_families: Default::default(),
         zir: &zir,
         rc: &rc,
         opt: &opt,
