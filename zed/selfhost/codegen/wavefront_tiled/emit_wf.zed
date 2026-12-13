@@ -1,0 +1,60 @@
+//! Module lowering and CLIF/dispatch summary drivers for [WavefrontTiled2DPlan] (`W7`).
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/emit.rs
+
+import codegen.s3_core.clif_ir.{IrFunc, IrModule, IrSig, IrType, ir_module_declare_func};
+
+import codegen.wavefront_tiled.{WavefrontTiled2DPlan, wavefront_plan_should_emit_parallel};
+
+import codegen.wavefront_tiled_ir.{
+  ParallelDispatchTarget,
+  build_wavefront_auto_dispatch_ir,
+  build_wavefront_serial_ring2_ir,
+  build_wavefront_tile_2d_cb_ir,
+  wavefront_tile_cb_sig,
+};
+
+/// Result of lowering a [WavefrontTiled2DPlan] into an `IrModule`.
+///
+/// ## Fields
+/// - [module]: Updated `IrModule` with declared tile/serial/dispatch symbols.
+/// - [emitted_parallel_path]: `true` iff `zed_rt_wavefront_tiled_2d_run` dispatch was emitted.
+/// - [funcs]: Lowered IR function bodies (`tile_cb`, `serial`, `dispatch`).
+struct LoweredWavefrontTiled2D { module: IrModule, emitted_parallel_path: bool, funcs: [IrFunc] }
+
+/// Lowers [plan] into [m], emitting `{symbol}_tile_cb`, `{symbol}_serial`, and `{symbol}_dispatch`.
+///
+/// ## Params
+/// - [m]: Target `IrModule`.
+/// - [plan]: Certified 2D wavefront lowering plan.
+///
+/// ## Returns
+/// [LoweredWavefrontTiled2D] summary matching Rust `lower_wavefront_tiled_2d_into_module`.
+lower_wavefront_tiled_2d_into_module(m: IrModule, plan: WavefrontTiled2DPlan) -> LoweredWavefrontTiled2D {
+  (m1, cb_fid) = ir_module_declare_func(m, plan.symbol ++ "_tile_cb", wavefront_tile_cb_sig(), false);
+  (m2, ser_fid) = ir_module_declare_func(m1, plan.symbol ++ "_serial", wavefront_tile_cb_sig(), false);
+  cb_fn = build_wavefront_tile_2d_cb_ir(plan.symbol);
+  ser_fn = build_wavefront_serial_ring2_ir(plan.symbol, cb_fid);
+  emit_par = wavefront_plan_should_emit_parallel(plan);
+  (m3, par_opt) = if emit_par {
+    rt_sig = IrSig(
+      params: [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64],
+      returns: [#i64],
+    );
+    (mr, rt_fid) = ir_module_declare_func(m2, "zed_rt_wavefront_tiled_2d_run", rt_sig, false);
+    (
+      mr,
+      #some(
+        ParallelDispatchTarget(
+          rt_tiled_2d_fid: rt_fid,
+          tile_cb_fid: cb_fid,
+          tile_r: plan.policy.tile_r,
+          tile_c: plan.policy.tile_c,
+          min_work_quantum: plan.policy.min_work_quantum,
+        ),
+      ),
+    )
+  } else { (m2, #none) };
+  (m4, disp_fn) = build_wavefront_auto_dispatch_ir(m3, plan.symbol, ser_fid, par_opt);
+  LoweredWavefrontTiled2D(module: m4, emitted_parallel_path: emit_par, funcs: [cb_fn, ser_fn, disp_fn])
+}

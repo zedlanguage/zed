@@ -36,6 +36,7 @@ pub mod abi_gen;
 pub mod abi_gen_patch;
 mod abi_gen_patch_map;
 pub mod abi_gen_wave;
+mod abi_gen_wave_tiled;
 pub mod abi_keypath;
 pub mod abi_maps;
 pub mod abi_memo;
@@ -228,9 +229,11 @@ pub mod vfs;
 pub mod wavefront;
 mod wavefront_grid;
 mod wavefront_stencil;
+mod wavefront_tile;
 pub mod word;
 pub mod word_cmp;
 mod word_cmp_key;
+mod worker_env;
 pub mod zset;
 mod zset_altneu;
 mod zset_float;
@@ -326,7 +329,9 @@ pub use heartbeat::{
     DEFAULT_MAX_UNFOLDING_DEPTH, DEFAULT_MIN_GRAIN, DEFAULT_TIMED_CHECK_STRIDE, DequeError,
     HeartbeatClockHandle, HeartbeatConfig, HeartbeatError, HeartbeatMode, HeartbeatScheduler,
     HeartbeatStats, MAX_HEARTBEAT_WORKERS, MIN_DEQUE_CAPACITY, SplitResult, Steal, WorkStealer,
-    WorkWorker, WorkerCtx, canonical_tree_split, is_deterministic_mode, work_deque,
+    WorkWorker, WorkerCtx, ZED_RT_WORKERS_ENV, ZED_THREADS_ENV, canonical_tree_split,
+    is_deterministic_mode, parse_worker_count_str, resolve_env_workers, resolve_env_workers_from,
+    resolve_executor_workers, resolve_executor_workers_from, work_deque,
 };
 pub use interval_set::{RT_INTERVAL_LINEAR_LIMIT, RtInterval};
 pub use iter_drop::{
@@ -446,16 +451,7 @@ pub use user_grammar_rt::{
     parse_text as rt_grammar_parse_text, parse_text_recovering as rt_grammar_parse_text_recovering,
     serialize_bytes as rt_grammar_serialize_bytes, serialize_text as rt_grammar_serialize_text,
 };
-pub use wavefront::{
-    CellOutcome, DpDep2D, HyperplanePlan, HyperplaneSchedule, HyperplaneWorkspace,
-    PAR_CELL_THRESHOLD, SkewSchedule2D, Stencil2DConfig, StencilDep1D, StencilHalo1D,
-    StencilRing1D, UnswitchedRegions1D, UnswitchedRegions2D, WavefrontError,
-    edit_distance_memo_pull, edit_distance_wavefront, par_patch_pvec_owned, par_seq_update,
-    par_stencil_1d_step_unswitched, plan_wavefront_hyperplane, plan_wavefront_skew_2d,
-    tile_middle_unswitch_boundaries, tile_middle_unswitch_boundaries_2d, validate_stencil_deps_1d,
-    wavefront_grid_step, wavefront_grid_step_general, wavefront_hyperplane_step,
-    wavefront_stencil_2d_step,
-};
+pub use wavefront::*;
 pub use word::{CANON_NAN_BITS, Word, builtin_atom, tag};
 pub use zset::{
     AltNeu, AltNeuInput, CanonF64, FloatFoldPolicy, ZArrangement, ZBatch, ZEntry, ZFloatTree,
@@ -490,7 +486,7 @@ impl Scheduler for SerialScheduler {
         (fa(), fb())
     }
 }
-pub use crate::abi_gen_wave::WavefrontCellCb;
+pub use crate::abi_gen_wave::{WavefrontCellCb, WavefrontTile2DCb};
 
 #[cfg(test)]
 extern crate self as zed_rt;

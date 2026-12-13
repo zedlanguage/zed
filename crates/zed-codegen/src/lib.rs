@@ -145,6 +145,8 @@ mod tail_lower;
 pub mod wasm;
 #[cfg(test)]
 mod wave1b_cov_tests;
+pub mod wavefront_tiled;
+mod wavefront_tiled_ir;
 
 pub use abi_map::{AtomTable, SsaVal, ValRepr};
 pub use code_inspect::{
@@ -208,6 +210,14 @@ use std::path::Path;
 pub use ssa_vec_backends::{BackendKernelBundle, VecBackendSummary, X86IsaTier};
 pub use tail_call::{FuncTailPlan, analyze_func_tail_calls};
 use thiserror::Error;
+pub use wavefront_tiled::{
+    CertifiedWavefront2DTheta, CompiledWavefrontTiled2DKernel, SerialFallbackReason,
+    WavefrontDispatchDecision, WavefrontDispatchPolicy, WavefrontEditEnv, WavefrontTiled2DPlan,
+    compile_wavefront_tiled_2d_jit, decide_skew_2d_dispatch, decide_wavefront_2d_dispatch,
+    detect_certified_wavefront_2d_thetas, dump_wavefront_tiled_2d_clif,
+    emit_wavefront_tiled_2d_object, exec_wavefront_tiled_edit_jit,
+    lower_wavefront_tiled_2d_into_module,
+};
 use zed_intern::SymId;
 use zed_zir::{FuncId, RcPlanError, ZirGraph, ZirOp};
 

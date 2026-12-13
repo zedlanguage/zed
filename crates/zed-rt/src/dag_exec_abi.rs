@@ -10,7 +10,7 @@ use crate::dag_exec::{
     ParForkOutcome, SpecBranchResult, SpecPolicyRuntime, eval_par_fork_all, eval_speculative_select,
 };
 use crate::heap::RtHeap;
-use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
+use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler, resolve_executor_workers};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom, tag};
 
@@ -54,7 +54,7 @@ pub unsafe extern "C" fn zed_rt_par_fork_all(
     if cancelled {
         return Word::atom(PAR_BOOL_CANCELLED_ATOM);
     }
-    if has_fuel || lane_count <= 1 {
+    if has_fuel || lane_count <= 1 || pool_worker_count(lane_count) <= 1 {
         let out_raw = if out_slice.is_empty() {
             std::ptr::null_mut()
         } else {
@@ -110,7 +110,12 @@ pub unsafe extern "C" fn zed_rt_par_fork_spec_select(
     if cancelled {
         return Word::atom(PAR_BOOL_CANCELLED_ATOM);
     }
-    if has_fuel || spec_arm_mask == 0 || headroom_pct == 0 || headroom_pct > 50 {
+    if has_fuel
+        || spec_arm_mask == 0
+        || headroom_pct == 0
+        || headroom_pct > 50
+        || pool_worker_count(lanes.len()) <= 1
+    {
         // SAFETY: Exclusive `ctx` and valid `lanes`/`env`.
         return unsafe { run_spec_select_serial(ctx, lanes, env) };
     }
@@ -417,9 +422,8 @@ fn decode_select_arm_index(cond: Word, arm_count: usize) -> Option<usize> {
 
 #[inline]
 pub(crate) fn pool_worker_count(work_items: usize) -> usize {
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(2)
-        .clamp(2, 4)
-        .min(work_items.max(1))
+    if work_items <= 1 {
+        return 1;
+    }
+    resolve_executor_workers(0, None, work_items, 2, 2, 4).min(work_items)
 }

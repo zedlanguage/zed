@@ -55,6 +55,10 @@ pub struct GenRtSymbols {
     pub wf_stencil_1d_run: ClifFuncId,
     /// `zed_rt_wavefront_edit_distance(...) -> i64`
     pub wf_edit_distance: ClifFuncId,
+    /// `zed_rt_wavefront_tiled_2d_run(...) -> i64`
+    pub wf_tiled_2d_run: ClifFuncId,
+    /// `zed_rt_wavefront_tiled_edit_distance(...) -> i64`
+    pub wf_tiled_edit_distance: ClifFuncId,
 }
 
 const I64: Type = types::I64;
@@ -65,6 +69,8 @@ const PATCH_ARGS: &[Type] = &[I64, I64, I64, I64, I64, I32, I64];
 const WF_HYP_ARGS: &[Type] = &[I64; 12];
 const WF_GRID_ARGS: &[Type] = &[I64; 13];
 const WF_STENCIL_ARGS: &[Type] = &[I64; 8];
+const WF_TILED_2D_ARGS: &[Type] = &[I64; 14];
+const WF_TILED_EDIT_ARGS: &[Type] = &[I64; 7];
 
 const GEN_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_frame_ring_new", &[I8, I32, I64], &[I64]),
@@ -108,6 +114,12 @@ const GEN_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_wavefront_grid_2d_run", WF_GRID_ARGS, &[I64]),
     ("zed_rt_wavefront_stencil_1d_run", WF_STENCIL_ARGS, &[I64]),
     ("zed_rt_wavefront_edit_distance", &[I64; 5], &[I64]),
+    ("zed_rt_wavefront_tiled_2d_run", WF_TILED_2D_ARGS, &[I64]),
+    (
+        "zed_rt_wavefront_tiled_edit_distance",
+        WF_TILED_EDIT_ARGS,
+        &[I64],
+    ),
 ];
 
 /// Registers all `abi_gen` symbols into a Cranelift [`JITBuilder`].
@@ -139,6 +151,8 @@ pub(crate) fn register_gen_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_wavefront_grid_2d_run,
         zed_rt_wavefront_stencil_1d_run,
         zed_rt_wavefront_edit_distance,
+        zed_rt_wavefront_tiled_2d_run,
+        zed_rt_wavefront_tiled_edit_distance,
     );
 }
 
@@ -173,5 +187,7 @@ pub(crate) fn declare_gen_rt_symbols<M: Module>(
         wf_grid_2d_run: ids[18],
         wf_stencil_1d_run: ids[19],
         wf_edit_distance: ids[20],
+        wf_tiled_2d_run: ids[21],
+        wf_tiled_edit_distance: ids[22],
     })
 }

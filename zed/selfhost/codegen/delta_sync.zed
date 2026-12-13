@@ -204,6 +204,22 @@ import codegen.tail_return_call.{
 
 import codegen.tail_return_indirect.{emit_c_closure_wrapper, emit_indirect_apply, emit_indirect_tail_call};
 
+import codegen.wavefront_tiled.{
+  WavefrontTiled2DPlan,
+  decide_skew_2d_dispatch,
+  decide_wavefront_2d_dispatch,
+  detect_certified_wavefront_2d_thetas,
+  wavefront_dispatch_policy_for_target,
+  wavefront_plan_should_emit_parallel,
+  wavefront_policy_allows_parallel,
+};
+
+import codegen.wavefront_tiled.emit_wf.{lower_wavefront_tiled_2d_into_module};
+
+import codegen.wavefront_tiled_ir.{wavefront_auto_dispatch_sig, wavefront_tile_cb_sig};
+
+import codegen.s3_core.clif_ir.{ir_module_new};
+
 /// Returns the deterministic smoke checksum verifying all synced delta-sync codegen subsystems load cleanly.
 delta_sync_smoke_checksum() -> int {
   c1 = port_rt_symbol_specs().len;
@@ -218,5 +234,20 @@ delta_sync_smoke_checksum() -> int {
   c10 = if DLPACK_MAJOR_VERSION == 1 && OP_PMU_OPEN == 90 && OP_HEAP_ALLOC_BYTES == 94 { 1 } else { 0 };
   c11 = if OP_LINALG_DYN_GEMM == 1 && pure_zed_default_x64_mask() > 0 { 1 } else { 0 };
   c12 = archive_abi_prefix().byte_len;
-  c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + (if c12 > 100 then 1 else 0)
+  wf_pol = wavefront_dispatch_policy_for_target(#x86_64Avx2, false);
+  wf_plan = WavefrontTiled2DPlan(
+    symbol: "wf_smoke",
+    normal: [1, 1],
+    min_wave_step: 1,
+    policy: wf_pol,
+    static_m: -1,
+    static_n: -1,
+  );
+  wf_low = lower_wavefront_tiled_2d_into_module(ir_module_new(), wf_plan);
+  wf_ok = if wavefront_policy_allows_parallel(wf_pol)
+    && wavefront_plan_should_emit_parallel(wf_plan)
+    && wf_low.emitted_parallel_path
+    && wavefront_tile_cb_sig().params.len == 9
+    && wavefront_auto_dispatch_sig().params.len == 11 { 1 } else { 0 };
+  c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + (if c12 > 100 then 1 else 0) + wf_ok
 }

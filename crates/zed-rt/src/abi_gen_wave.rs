@@ -8,9 +8,13 @@ use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
 use crate::wavefront::{
     CellOutcome, DpDep2D, HyperplanePlan, HyperplaneSchedule, HyperplaneWorkspace, StencilDep1D,
     StencilRing1D, WavefrontError, edit_distance_wavefront, plan_wavefront_skew_2d,
-    validate_stencil_deps_1d, wavefront_grid_step,
+    resolve_wavefront_workers, validate_stencil_deps_1d, wavefront_grid_step,
 };
 use crate::word::Word;
+
+pub use crate::abi_gen_wave_tiled::{
+    WavefrontTile2DCb, zed_rt_wavefront_tiled_2d_run, zed_rt_wavefront_tiled_edit_distance,
+};
 
 /// C-ABI cell evaluation callback for wavefront hyperplane / 2D grid execution.
 pub type WavefrontCellCb = unsafe extern "C" fn(
@@ -23,7 +27,7 @@ pub type WavefrontCellCb = unsafe extern "C" fn(
 ) -> i64;
 
 #[derive(Clone, Copy)]
-struct SyncEnvPtr(*const u8);
+pub(crate) struct SyncEnvPtr(pub(crate) *const u8);
 
 #[expect(
     unsafe_code,
@@ -44,11 +48,11 @@ fn with_optional_sched<R>(
     workers: usize,
     f: impl FnOnce(Option<&HeartbeatScheduler>) -> R,
 ) -> Result<R, i64> {
-    if workers <= 1 {
+    let eff = resolve_wavefront_workers(workers).map_err(|_| -2)?;
+    if eff <= 1 {
         return Ok(f(None));
     }
-    let sched =
-        HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1)).map_err(|_| -2)?;
+    let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(eff, 1)).map_err(|_| -2)?;
     let out = f(Some(&sched));
     sched.shutdown();
     Ok(out)
@@ -75,7 +79,7 @@ fn write_fail_outputs(
     }
 }
 
-fn map_wavefront_result(
+pub(crate) fn map_wavefront_result(
     res: Result<(), WavefrontError>,
     fail_wave_out: *mut usize,
     fail_cell_out: *mut usize,

@@ -28,13 +28,14 @@ pub use crate::abi_dbsp::{
 };
 pub use crate::abi_fuel::{zed_rt_cpu_features_mask, zed_rt_fuel_enter, zed_rt_fuel_exit};
 pub use crate::abi_gen::{
-    WavefrontCellCb, zed_rt_frame_bank_free, zed_rt_frame_bank_get_abs, zed_rt_frame_bank_get_rel,
-    zed_rt_frame_bank_new, zed_rt_frame_bank_push, zed_rt_frame_ring_free,
-    zed_rt_frame_ring_get_abs, zed_rt_frame_ring_get_rel, zed_rt_frame_ring_len,
-    zed_rt_frame_ring_new, zed_rt_frame_ring_push, zed_rt_frame_ring_push_sentinel,
-    zed_rt_frame_ring_retained, zed_rt_frame_ring_snapshot, zed_rt_pmap_patch, zed_rt_pvec_patch,
-    zed_rt_pvec_splice, zed_rt_wavefront_edit_distance, zed_rt_wavefront_grid_2d_run,
-    zed_rt_wavefront_hyperplane_run, zed_rt_wavefront_stencil_1d_run,
+    WavefrontCellCb, WavefrontTile2DCb, zed_rt_frame_bank_free, zed_rt_frame_bank_get_abs,
+    zed_rt_frame_bank_get_rel, zed_rt_frame_bank_new, zed_rt_frame_bank_push,
+    zed_rt_frame_ring_free, zed_rt_frame_ring_get_abs, zed_rt_frame_ring_get_rel,
+    zed_rt_frame_ring_len, zed_rt_frame_ring_new, zed_rt_frame_ring_push,
+    zed_rt_frame_ring_push_sentinel, zed_rt_frame_ring_retained, zed_rt_frame_ring_snapshot,
+    zed_rt_pmap_patch, zed_rt_pvec_patch, zed_rt_pvec_splice, zed_rt_wavefront_edit_distance,
+    zed_rt_wavefront_grid_2d_run, zed_rt_wavefront_hyperplane_run, zed_rt_wavefront_stencil_1d_run,
+    zed_rt_wavefront_tiled_2d_run, zed_rt_wavefront_tiled_edit_distance,
 };
 pub use crate::abi_keypath::{
     zed_rt_keypath_entries, zed_rt_keypath_origin, zed_rt_keypath_origin_show,

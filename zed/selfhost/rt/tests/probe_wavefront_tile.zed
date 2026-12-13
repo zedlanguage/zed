@@ -1,0 +1,84 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.par_fold.{resolve_par_fold_workers, resolve_par_fold_workers_with_env};
+
+import rt.wavefront_tile.{
+  TileSpec,
+  default_tile_cols,
+  default_tile_rows,
+  edit_distance_tiled_pure,
+  tile_grid_diag_row_range,
+  tile_grid_frontier_boundary_cells,
+  tile_grid_full_boundary_cells,
+  tile_grid_layout_plan,
+  tile_grid_should_parallelize,
+  tile_spec_new,
+  tile_spec_or_default,
+  wavefront_min_work_quantum,
+};
+
+import rt.worker_env.{
+  parse_worker_count_str,
+  resolve_env_workers_from,
+  resolve_executor_workers_from,
+  zed_rt_workers_env,
+  zed_threads_env,
+};
+
+/// Exercises `worker_env`, `par_fold` env resolution, and `wavefront_tile` anti-diagonal DP.
+///
+/// ## Returns
+/// Deterministic `[int]` observation vector matching Rust `zed-rt` W7 oracles.
+probe_wavefront_tile() -> [int] {
+  env_ok = if zed_threads_env() == "ZED_THREADS" && zed_rt_workers_env() == "ZED_RT_WORKERS" { 1 } else { 0 };
+  p1 = match parse_worker_count_str(" 8 ") { #some(n) -> n, #none -> -1 };
+  p0 = match parse_worker_count_str("0") { #some(n) -> n, #none -> 0 };
+  w_prec = match resolve_env_workers_from(#some("1"), #some("8")) { #some(n) -> n, #none -> -1 };
+  w_fall = match resolve_env_workers_from(#some("0"), #some("6")) { #some(n) -> n, #none -> -1 };
+  w_pf = resolve_par_fold_workers_with_env(0, 0, 65536, #some("1"), #some("8"), 16);
+  _w_pf_old = resolve_par_fold_workers(0, 0, 65536, 16);
+  w_exec = resolve_executor_workers_from(0, 0, #some("0"), #some("4"), 16, 100000, 16384, 2, 4);
+  def_spec = tile_spec_or_default(0, 0);
+  bad_spec = match tile_spec_new(0, 16) { #err(#invalidTileSize) -> 1, #ok(_) -> 0 };
+  (full_b, front_b, par_hi, par_lo, d_lo, d_hi) = match tile_grid_layout_plan(4096, 4096, def_spec) {
+    #ok(lay) -> {
+      (lo, hi) = tile_grid_diag_row_range(lay, 15);
+      (
+        tile_grid_full_boundary_cells(lay),
+        tile_grid_frontier_boundary_cells(lay),
+        if tile_grid_should_parallelize(lay, 4) then 1 else 0,
+        if tile_grid_should_parallelize(lay, 1) then 1 else 0,
+        lo,
+        hi,
+      )
+    },
+    #err(_) -> (-1, -1, -1, -1, -1, -1),
+  };
+  a = [107, 105, 116, 116, 101, 110];
+  b = [115, 105, 116, 116, 105, 110, 103];
+  d_t2 = match edit_distance_tiled_pure(a, b, TileSpec(tile_r: 2, tile_c: 3)) { #ok(d) -> d, #err(_) -> -1 };
+  d_t5 = match edit_distance_tiled_pure(a, b, TileSpec(tile_r: 5, tile_c: 5)) { #ok(d) -> d, #err(_) -> -1 };
+  d_empty = match edit_distance_tiled_pure([], b, def_spec) { #ok(d) -> d, #err(_) -> -1 };
+  [
+    env_ok,
+    p1,
+    p0,
+    w_prec,
+    w_fall,
+    w_pf,
+    w_exec,
+    default_tile_rows(),
+    default_tile_cols(),
+    wavefront_min_work_quantum(),
+    bad_spec,
+    full_b,
+    front_b,
+    par_hi,
+    par_lo,
+    d_lo,
+    d_hi,
+    d_t2,
+    d_t5,
+    d_empty,
+  ]
+}

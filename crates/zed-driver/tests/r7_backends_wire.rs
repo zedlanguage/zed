@@ -733,6 +733,7 @@ fn t3_gated_simd_quant_approx_jit_and_aot_bundle_execution_vs_rat_oracle() -> Te
         feature_mask_override: Some(host_mask),
         no_speculate: false,
         polymorphic_funcs: FastHashSet::default(),
+        ..BackendKernelBundle::default()
     };
     let jit = JitModule::compile_with_backends(
         &res.residual_module,

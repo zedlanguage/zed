@@ -125,6 +125,20 @@ scheduler_allows_parallel_fork(s: SchedulerModel) -> bool = match s {
   #staticClockedPipeline -> false,
 };
 
+/// Returns `true` when [s] executes on multi-core host CPU threads (`HeartbeatScheduler`).
+///
+/// ## Params
+/// - [s]: Scheduler model.
+///
+/// ## Returns
+/// `true` strictly for `#heartbeatWorkStealing`.
+scheduler_allows_cpu_threads(s: SchedulerModel) -> bool = match s {
+  #heartbeatWorkStealing -> true,
+  #gpuPipelineBarrier -> false,
+  #serialCooperative -> false,
+  #staticClockedPipeline -> false,
+};
+
 /// Returns the canonical discriminant tag (`1..=4`) for [s].
 ///
 /// ## Params

@@ -134,6 +134,13 @@ impl SchedulerModel {
         }
     }
 
+    /// Returns `true` when this scheduler runs multi-core host CPU threads (`HeartbeatScheduler`).
+    #[inline]
+    #[must_use]
+    pub const fn allows_cpu_threads(self) -> bool {
+        matches!(self, Self::HeartbeatWorkStealing)
+    }
+
     /// Stable discriminant tag for BLAKE3 hashing.
     #[inline]
     #[must_use]

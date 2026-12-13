@@ -7,7 +7,7 @@ use crate::cancel_group::{
     eval_par_bool_with_group,
 };
 use crate::cancel_group_clone::{ClonedWord, materialize_word, snapshot_word};
-use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
+use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler, resolve_executor_workers};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom, tag};
 
@@ -88,11 +88,16 @@ pub unsafe extern "C" fn zed_rt_par_bool_run(
         // SAFETY: `lanes[0]` is a compiled Cranelift branch thunk valid for `(ctx, env_ptr, flag)`.
         return unsafe { (lanes[0])(ctx, env.as_ptr(), flag_ptr) };
     }
+    let workers = resolve_executor_workers(0, None, lanes.len(), 2, 2, 4).min(lanes.len());
+    if workers <= 1 {
+        // SAFETY: `ctx` is exclusively owned; single-worker env (`ZED_THREADS=1`) skips pool spawn.
+        return unsafe { run_par_bool_serial_fueled(ctx, op, lanes, env) };
+    }
     // SAFETY: `ctx` was validated non-null and exclusively borrowed above.
     let Some(parent) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    run_par_bool_multi(parent, op, lanes, env)
+    run_par_bool_multi(parent, op, lanes, env, workers)
 }
 
 #[expect(
@@ -163,12 +168,8 @@ fn run_par_bool_multi(
     op: RtParBoolOp,
     lanes: &[ParBoolLaneFn],
     env: &[Word],
+    workers: usize,
 ) -> Word {
-    let workers = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(2)
-        .clamp(2, 4)
-        .min(lanes.len());
     let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1)) else {
         return Word::atom(builtin_atom::ALLOC_FAILED);
     };

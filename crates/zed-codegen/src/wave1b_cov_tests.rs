@@ -403,6 +403,7 @@ fn vec_backends_isa_gate_jit_aot_and_error_edges() -> TestRes {
         feature_mask_override: Some(cpu_feat::SSE2),
         no_speculate: true,
         polymorphic_funcs: poly.clone(),
+        ..BackendKernelBundle::default()
     };
     let jit = JitModule::compile_with_backends(&zir, &rc, JitConfig::default(), &bundle)?;
     assert_eq!(jit.vec_backend_summary().simd_kernels_lowered, 1);

@@ -3,16 +3,14 @@
 //!
 //! Guarantees bit-exact canonical binary-decomposition reductions across
 //! `1..=256` workers (configurable per-call, per-`RtContext`, or via
-//! `ZED_RT_WORKERS`), `O(1)` zero-allocation cached root-summary lookup on
+//! `ZED_THREADS` / `ZED_RT_WORKERS`), `O(1)` zero-allocation cached root-summary lookup on
 //! `PamSeq`, zero-allocation in-place `&[Word]` reductions on `Array` and
 //! `Range`, and fail-closed validation with zero handle leaks.
 
 #![forbid(unsafe_code)]
 
-use std::num::NonZeroUsize;
-
 use crate::heap::{ObjTag, RtError, RtHeap};
-use crate::heartbeat::MAX_HEARTBEAT_WORKERS;
+use crate::heartbeat::{ZED_RT_WORKERS_ENV, resolve_executor_workers};
 use crate::par_fold::{
     F64ReduceOp, par_fold_f64_canonical, par_fold_f64_compensated, par_fold_f64_exact,
 };
@@ -26,8 +24,9 @@ use crate::pvec::chunk_inplace::PVecView;
 use crate::stack::{ParFoldSchedSlot, RtContext};
 use crate::word::{CANON_NAN_BITS, Word};
 
-/// Environment variable overriding default worker count for `zed_rt_par_fold_*`.
-pub const PAR_FOLD_WORKERS_ENV: &str = "ZED_RT_WORKERS";
+/// Legacy fallback environment variable overriding default worker count for `zed_rt_par_fold_*`
+/// (`ZED_THREADS` takes precedence when set).
+pub const PAR_FOLD_WORKERS_ENV: &str = ZED_RT_WORKERS_ENV;
 
 /// Minimum element count for automatic multi-worker promotion when no explicit
 /// worker override is set via argument, [`RtContext`], or [`PAR_FOLD_WORKERS_ENV`].
@@ -119,39 +118,19 @@ impl ParFoldCfg {
     }
 }
 
-/// Resolves the deterministic worker count for a reduction of `len` elements.
+/// Resolves the deterministic worker count for a reduction of `len` elements,
+/// checking explicit request, context override, `ZED_THREADS`, `ZED_RT_WORKERS`,
+/// and bounded host parallelism in order.
 #[must_use]
 pub fn resolve_par_fold_workers(ctx_override: Option<u32>, requested: u32, len: usize) -> usize {
-    if len <= 1 {
-        return 1;
-    }
-    let explicit = if requested > 0 {
-        Some(requested as usize)
-    } else if let Some(w) = ctx_override.filter(|&w| w > 0) {
-        Some(w as usize)
-    } else {
-        parse_env_workers()
-    };
-    if let Some(w) = explicit {
-        return w.clamp(1, MAX_HEARTBEAT_WORKERS);
-    }
-    if len < PAR_FOLD_MIN_PARALLEL_ELEMS {
-        return 1;
-    }
-    std::thread::available_parallelism()
-        .map(NonZeroUsize::get)
-        .unwrap_or(2)
-        .clamp(2, 4)
-}
-
-fn parse_workers_str(raw: &str) -> Option<usize> {
-    let n = raw.trim().parse::<usize>().ok()?;
-    (n > 0).then_some(n)
-}
-
-fn parse_env_workers() -> Option<usize> {
-    let raw = std::env::var(PAR_FOLD_WORKERS_ENV).ok()?;
-    parse_workers_str(&raw)
+    resolve_executor_workers(
+        requested as usize,
+        ctx_override,
+        len,
+        PAR_FOLD_MIN_PARALLEL_ELEMS,
+        2,
+        4,
+    )
 }
 
 #[inline]
@@ -438,12 +417,14 @@ fn reduce_words_borrowed<B: FoldBackend>(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_workers_str;
+    use crate::heartbeat::{parse_worker_count_str, resolve_env_workers_from};
 
     #[test]
     fn parse_workers_str_handles_valid_zero_and_malformed() {
-        assert_eq!(parse_workers_str(" 4 "), Some(4));
-        assert_eq!(parse_workers_str("0"), None);
-        assert_eq!(parse_workers_str("bad"), None);
+        assert_eq!(parse_worker_count_str(" 4 "), Some(4));
+        assert_eq!(parse_worker_count_str("0"), None);
+        assert_eq!(parse_worker_count_str("bad"), None);
+        assert_eq!(resolve_env_workers_from(Some("1"), Some("8")), Some(1));
+        assert_eq!(resolve_env_workers_from(Some("0"), Some("6")), Some(6));
     }
 }

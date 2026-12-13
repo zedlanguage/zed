@@ -1,0 +1,321 @@
+//! Mirrors: crates/zed-rt/src/wavefront_tile.rs
+
+/// Default tile row height `R` (`256`).
+///
+/// ## Returns
+/// Constant `256`.
+default_tile_rows() -> int = 256;
+
+/// Default tile column width `C` (`256`).
+///
+/// ## Returns
+/// Constant `256`.
+default_tile_cols() -> int = 256;
+
+/// Minimum grid cell count (`m * n >= 65536`) required for parallel tiled wavefront dispatch.
+///
+/// ## Returns
+/// Constant `65536`.
+wavefront_min_work_quantum() -> int = 65536;
+
+/// Tile dimensions `(tile_r, tile_c)` for `R x C` anti-diagonal wavefront tiling.
+///
+/// ## Fields
+/// - [tile_r]: Tile height `R >= 1`.
+/// - [tile_c]: Tile width `C >= 1`.
+struct TileSpec { tile_r: int, tile_c: int }
+
+/// Validates and constructs a [TileSpec], rejecting non-positive dimensions fail-closed.
+///
+/// ## Params
+/// - [tile_r]: Tile height `R`.
+/// - [tile_c]: Tile width `C`.
+///
+/// ## Returns
+/// `#ok(TileSpec)` or `#err(#invalidTileSize)`.
+tile_spec_new(tile_r: int, tile_c: int) -> #ok(TileSpec) | #err(#invalidTileSize) = if tile_r <= 0
+  || tile_c <= 0 { #err(#invalidTileSize) } else { #ok(TileSpec(tile_r:, tile_c:)) };
+
+/// Constructs a [TileSpec], substituting `256` whenever an argument is `<= 0`.
+///
+/// ## Params
+/// - [tile_r]: Tile height (`<= 0` selects `256`).
+/// - [tile_c]: Tile width (`<= 0` selects `256`).
+///
+/// ## Returns
+/// Validated [TileSpec].
+tile_spec_or_default(tile_r: int, tile_c: int) -> TileSpec = TileSpec(
+  tile_r: if tile_r <= 0 then default_tile_rows() else tile_r,
+  tile_c: if tile_c <= 0 then default_tile_cols() else tile_c,
+);
+
+/// Validated `R x C` tile-grid decomposition and boundary-storage accounting for an `m x n` DP.
+///
+/// ## Fields
+/// - [m]: Interior row count.
+/// - [n]: Interior column count.
+/// - [tile_r]: Tile height `R`.
+/// - [tile_c]: Tile width `C`.
+/// - [ti_count]: Number of tile rows `ceil(m / R)`.
+/// - [tj_count]: Number of tile columns `ceil(n / C)`.
+/// - [diagonals]: Total anti-diagonals `ti_count + tj_count - 1` (`0` when empty).
+struct TileGridLayout {
+  m: int,
+  n: int,
+  tile_r: int,
+  tile_c: int,
+  ti_count: int,
+  tj_count: int,
+  diagonals: int,
+}
+
+/// Computes `ceil(a / b)` for non-negative [a] and positive [b].
+///
+/// ## Params
+/// - [a]: Non-negative numerator.
+/// - [b]: Positive denominator.
+///
+/// ## Returns
+/// Exact ceiling quotient.
+local ceil_div_pos(a: int, b: int) -> int = (a + b - 1) div b else #divByZero -> 0;
+
+/// Plans an `R x C` anti-diagonal tile-grid layout for an `m x n` grid (`O(1)`).
+///
+/// ## Params
+/// - [m]: Interior row count (`>= 0`).
+/// - [n]: Interior column count (`>= 0`).
+/// - [spec]: Tile dimensions.
+///
+/// ## Returns
+/// Validated [TileGridLayout], or `#err(#invalidTileSize | #invalidGridDims)`.
+tile_grid_layout_plan(m: int, n: int, spec: TileSpec) -> #ok(TileGridLayout)
+  | #err(#invalidTileSize | #invalidGridDims) = if spec.tile_r <= 0 || spec.tile_c <= 0 {
+  #err(#invalidTileSize)
+} else if m < 0 || n < 0 { #err(#invalidGridDims) } else if m == 0 || n == 0 {
+  #ok(
+    TileGridLayout(m:, n:, tile_r: spec.tile_r, tile_c: spec.tile_c, ti_count: 0, tj_count: 0, diagonals: 0),
+  )
+} else {
+  ti = ceil_div_pos(m, spec.tile_r);
+  tj = ceil_div_pos(n, spec.tile_c);
+  #ok(
+    TileGridLayout(
+      m:,
+      n:,
+      tile_r: spec.tile_r,
+      tile_c: spec.tile_c,
+      ti_count: ti,
+      tj_count: tj,
+      diagonals: ti + tj - 1,
+    ),
+  )
+};
+
+/// Returns full tile-boundary cell count `(ceil(m/R) + 1) * (n + 1) + (ceil(n/C) + 1) * (m + 1)`.
+///
+/// ## Params
+/// - [lay]: Validated [TileGridLayout].
+///
+/// ## Returns
+/// Total cells across all horizontal and vertical tile boundaries.
+tile_grid_full_boundary_cells(lay: TileGridLayout) -> int = (lay.ti_count + 1) * (lay.n + 1)
+  + (lay.tj_count + 1) * (lay.m + 1);
+
+/// Returns active anti-diagonal frontier cell count `2 * m + 2 * n + ceil(n / C) + 2`.
+///
+/// ## Params
+/// - [lay]: Validated [TileGridLayout].
+///
+/// ## Returns
+/// Active frontier boundary cell count (`O(m + n)`).
+tile_grid_frontier_boundary_cells(lay: TileGridLayout) -> int = 2 * lay.m + 2 * lay.n + lay.tj_count + 2;
+
+/// Returns `true` iff [workers] > 1 and `m * n >= 65536`.
+///
+/// ## Params
+/// - [lay]: Validated [TileGridLayout].
+/// - [workers]: Effective worker count.
+///
+/// ## Returns
+/// `true` when parallel anti-diagonal tiled dispatch is warranted.
+tile_grid_should_parallelize(lay: TileGridLayout, workers: int) -> bool = workers > 1
+  && lay.m > 0
+  && lay.n > 0
+  && lay.m * lay.n >= wavefront_min_work_quantum();
+
+/// Returns inclusive tile-row bounds `(ti_lo, ti_hi)` active on anti-diagonal [diag].
+///
+/// ## Params
+/// - [lay]: Non-empty [TileGridLayout].
+/// - [diag]: Zero-based diagonal index `0..lay.diagonals`.
+///
+/// ## Returns
+/// Pair `(ti_lo, ti_hi)`.
+tile_grid_diag_row_range(lay: TileGridLayout, diag: int) -> (int, int) {
+  lo = max(0, diag - (lay.tj_count - 1));
+  hi = min(diag, lay.ti_count - 1);
+  (lo, hi)
+}
+
+/// Builds `[0, 1, ..., n]` as an initial DP boundary vector.
+///
+/// ## Params
+/// - [n]: Maximum index (`>= 0`).
+///
+/// ## Returns
+/// Array `[0..=n]`.
+local iota_boundary(n: int) -> [int] = loop j {
+  initial .out: [int] = [];
+  while j <= n;
+  out' = out.push(j);
+}.out;
+
+/// Runs one cache-resident single-row scalar Levenshtein tile `(r0..r1, c0..c1)`.
+///
+/// ## Params
+/// - [a]: Row sequence bytes.
+/// - [b]: Column sequence bytes.
+/// - [r0]: Start row.
+/// - [r1]: End row.
+/// - [c0]: Start col.
+/// - [c1]: End col.
+/// - [seed]: Top boundary row `D[r0][c0..=c1]`.
+/// - [left_col]: Left boundary column `D[r0+1..=r1][c0]`.
+///
+/// ## Returns
+/// Pair `(bottom_row_1_to_w, right_col_0_to_h)`.
+local run_edit_tile_pure(
+  a: [int],
+  b: [int],
+  r0: int,
+  r1: int,
+  c0: int,
+  c1: int,
+  seed: [int],
+  left_col: [int],
+) -> ([int], [int]) {
+  w = c1 - c0;
+  h = r1 - r0;
+  fin = loop k {
+    initial .buf = seed;
+    initial .right: [int] = [];
+    while k < h;
+    ai = a[r0 + k] else #outOfBounds -> 0;
+    diag0 = buf[0] else #outOfBounds -> 0;
+    left0 = left_col[k] else #outOfBounds -> 0;
+    row_st = loop x {
+      initial .next_row = [left0];
+      initial .diag = diag0;
+      initial .left = left0;
+      while x < w;
+      bj = b[c0 + x] else #outOfBounds -> 0;
+      up = buf[x + 1] else #outOfBounds -> 0;
+      cost = if ai == bj then 0 else 1;
+      v = min(diag + cost, min(up, left) + 1);
+      next_row' = next_row.push(v);
+      diag' = up;
+      left' = v;
+    };
+    buf' = row_st.next_row;
+    right' = right.push(row_st.left);
+  };
+  (fin.buf.slice(1, w + 1), fin.right)
+}
+
+/// Replaces elements `[start..start + src.len]` of [dst] with [src].
+///
+/// ## Params
+/// - [dst]: Target array.
+/// - [start]: Start index in [dst].
+/// - [src]: Source slice.
+///
+/// ## Returns
+/// Updated array.
+local copy_range(dst: [int], start: int, src: [int]) -> [int] = loop i {
+  initial .cur = dst;
+  while i < src.len;
+  v = src[i] else #outOfBounds -> 0;
+  cur' = cur.set(start + i, v) else #outOfBounds -> cur;
+}.cur;
+
+/// Evaluates all tiles along anti-diagonal [diag] on active-frontier state `(hb, vb, corners)`.
+///
+/// ## Params
+/// - [a]: Row sequence.
+/// - [b]: Column sequence.
+/// - [lay]: Tile grid layout.
+/// - [diag]: Current diagonal index.
+/// - [hb]: Active horizontal boundary frontier.
+/// - [vb]: Active vertical boundary frontier.
+/// - [corners]: Saved top-left corners per tile column.
+///
+/// ## Returns
+/// Updated `(hb, vb, corners)` after diagonal [diag].
+local step_tiled_diagonal(
+  a: [int],
+  b: [int],
+  lay: TileGridLayout,
+  diag: int,
+  hb: [int],
+  vb: [int],
+  corners: [int],
+) -> ([int], [int], [int]) {
+  (ti_lo, ti_hi) = tile_grid_diag_row_range(lay, diag);
+  st = loop idx {
+    initial .hb_next = hb;
+    initial .vb_next = vb;
+    initial .c_next = corners;
+    while idx <= ti_hi - ti_lo;
+    ti = ti_lo + idx;
+    tj = diag - ti;
+    r0 = ti * lay.tile_r;
+    r1 = min(r0 + lay.tile_r, lay.m);
+    c0 = tj * lay.tile_c;
+    c1 = min(c0 + lay.tile_c, lay.n);
+    tl = if tj == 0 { r0 } else { corners[tj] else #outOfBounds -> 0 };
+    seed = [tl].concat(hb.slice(c0 + 1, c1 + 1));
+    l_in = vb.slice(r0 + 1, r1 + 1);
+    (h_out, v_out) = run_edit_tile_pure(a, b, r0, r1, c0, c1, seed, l_in);
+    c_next' = if tj + 1 < lay.tj_count {
+      old_c = hb[c1] else #outOfBounds -> 0;
+      c_next.set(tj + 1, old_c) else #outOfBounds -> c_next
+    } else { c_next };
+    hb_next' = copy_range(hb_next, c0 + 1, h_out);
+    vb_next' = copy_range(vb_next, r0 + 1, v_out);
+  };
+  (st.hb_next, st.vb_next, st.c_next)
+}
+
+/// Computes exact Levenshtein edit distance via `R x C` anti-diagonal tiled wavefronts over `O(m + n)`
+/// active-frontier boundary storage, bit-identical to Rust `edit_distance_tiled`.
+///
+/// ## Params
+/// - [a]: First byte sequence.
+/// - [b]: Second byte sequence.
+/// - [spec]: Tile dimensions `(tile_r, tile_c)`.
+///
+/// ## Returns
+/// `#ok(distance)` or `#err(#invalidTileSize)`.
+edit_distance_tiled_pure(a: [int], b: [int], spec: TileSpec) -> #ok(int) | #err(#invalidTileSize) {
+  match tile_grid_layout_plan(a.len, b.len, spec) {
+    #err(_) -> #err(#invalidTileSize),
+    #ok(lay) -> if lay.m == 0 { #ok(lay.n) } else if lay.n == 0 { #ok(lay.m) } else {
+      c0 = loop j {
+        initial .out: [int] = [];
+        while j < lay.tj_count;
+        out' = out.push(0);
+      }.out;
+      fin = loop d {
+        initial .hb = iota_boundary(lay.n);
+        initial .vb = iota_boundary(lay.m);
+        initial .corners = c0;
+        while d < lay.diagonals;
+        (hb2, vb2, c2) = step_tiled_diagonal(a, b, lay, d, hb, vb, corners);
+        hb' = hb2;
+        vb' = vb2;
+        corners' = c2;
+      };
+      #ok(fin.hb[lay.n] else #outOfBounds -> 0)
+    },
+  }
+}

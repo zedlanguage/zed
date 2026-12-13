@@ -6,6 +6,8 @@ import rt.word_atoms.{canon_nan_bits};
 
 import rt.word_f64.{f64_to_bits};
 
+import rt.worker_env.{resolve_executor_workers_from};
+
 /// Built-in IEEE-754 `f64` reduction operators supported on Zed's canonical tree.
 ///
 /// ## Variants
@@ -376,3 +378,34 @@ resolve_par_fold_workers(ctx_override: int, requested: int, len: int, avail_para
   <= 1 { 1 } else if requested > 0 { min(256, max(1, requested)) } else if ctx_override > 0 {
   min(256, max(1, ctx_override))
 } else if len < par_fold_min_parallel_elems() { 1 } else { min(4, max(2, avail_parallelism)) };
+
+/// Resolves deterministic parallel-fold worker count honoring `ZED_THREADS` over `ZED_RT_WORKERS`.
+///
+/// ## Params
+/// - [ctx_override]: Context worker override (`0` when unset).
+/// - [requested]: Explicit per-call worker request (`0` when unset).
+/// - [len]: Collection length.
+/// - [zed_threads]: Optional `ZED_THREADS` value.
+/// - [zed_rt_workers]: Optional `ZED_RT_WORKERS` value.
+/// - [avail_parallelism]: Host hardware parallelism (`>= 1`).
+///
+/// ## Returns
+/// Resolved worker count in `1..=256`.
+resolve_par_fold_workers_with_env(
+  ctx_override: int,
+  requested: int,
+  len: int,
+  zed_threads: #none | #some(Utf8String),
+  zed_rt_workers: #none | #some(Utf8String),
+  avail_parallelism: int,
+) -> int = resolve_executor_workers_from(
+  requested,
+  ctx_override,
+  zed_threads,
+  zed_rt_workers,
+  avail_parallelism,
+  len,
+  par_fold_min_parallel_elems(),
+  2,
+  4,
+);

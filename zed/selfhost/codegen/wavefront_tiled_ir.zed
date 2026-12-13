@@ -1,0 +1,115 @@
+//! Pure SSA IR specification builders for `W7` `R x C` tiled 2D wavefront callbacks, inline serial ring-2
+//! fallback kernels, and automatic work-quantum dispatch wrappers.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled_ir.rs
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  IrModule,
+  IrSig,
+  IrType,
+  ir_emit1,
+  ir_func_new,
+  ir_module_declare_func,
+};
+
+/// Optional parallel dispatch target configuration for [build_wavefront_auto_dispatch_ir].
+///
+/// ## Fields
+/// - [rt_tiled_2d_fid]: Declared handle for `zed_rt_wavefront_tiled_2d_run`.
+/// - [tile_cb_fid]: Declared handle for `{symbol}_tile_cb`.
+/// - [tile_r]: Tile height `R`.
+/// - [tile_c]: Tile width `C`.
+/// - [min_work_quantum]: Minimum grid cells `m * n` for parallel dispatch.
+struct ParallelDispatchTarget {
+  rt_tiled_2d_fid: int,
+  tile_cb_fid: int,
+  tile_r: int,
+  tile_c: int,
+  min_work_quantum: int,
+}
+
+/// Returns the 9-parameter `I64` C-ABI signature matching `WavefrontTile2DCb`.
+///
+/// ## Returns
+/// Canonical [IrSig] for tile callback and serial ring-2 helpers.
+wavefront_tile_cb_sig() -> IrSig = IrSig(
+  params: [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64],
+  returns: [#i64],
+);
+
+/// Returns the 11-parameter `I64` C-ABI signature for `{symbol}_dispatch`.
+///
+/// ## Returns
+/// Canonical [IrSig] for automatic tiled/serial dispatch wrappers.
+wavefront_auto_dispatch_sig() -> IrSig = IrSig(
+  params: [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64],
+  returns: [#i64],
+);
+
+/// Emits the IR representation of `{symbol}_tile_cb` matching `build_wavefront_tile_2d_cb_ir`.
+///
+/// ## Params
+/// - [symbol]: Base symbol prefix.
+///
+/// ## Returns
+/// Constructed [IrFunc] for the cache-resident single-row tile kernel.
+build_wavefront_tile_2d_cb_ir(symbol: Utf8String) -> IrFunc {
+  f0 = ir_func_new(symbol ++ "_tile_cb", wavefront_tile_cb_sig());
+  f1, _r = ir_emit1(f0, "wf_tile_2d_cb", #i64, [], 0, "");
+  f1
+}
+
+/// Emits the IR representation of `{symbol}_serial` reusing `{symbol}_tile_cb` in place.
+///
+/// ## Params
+/// - [symbol]: Base symbol prefix.
+/// - [tile_cb_fid]: Declared handle of `{symbol}_tile_cb`.
+///
+/// ## Returns
+/// Constructed [IrFunc] for the inline serial ring-2 fallback.
+build_wavefront_serial_ring2_ir(symbol: Utf8String, tile_cb_fid: int) -> IrFunc {
+  f0 = ir_func_new(symbol ++ "_serial", wavefront_tile_cb_sig());
+  f1, _r = ir_emit1(f0, "call", #i64, [tile_cb_fid], 0, symbol ++ "_tile_cb");
+  f1
+}
+
+/// Emits the IR representation of `{symbol}_dispatch` (calling `zed_rt_wavefront_tiled_2d_run` when
+/// [parallel] is `#some(...)`, or calling `{symbol}_serial` directly when `#none`).
+///
+/// ## Params
+/// - [m]: Target [IrModule].
+/// - [symbol]: Base symbol prefix.
+/// - [serial_fid]: Declared handle of `{symbol}_serial`.
+/// - [parallel]: Optional [ParallelDispatchTarget].
+///
+/// ## Returns
+/// Pair `(updated_module, dispatch_ir_func)`.
+build_wavefront_auto_dispatch_ir(
+  m: IrModule,
+  symbol: Utf8String,
+  serial_fid: int,
+  parallel: #none | #some(ParallelDispatchTarget),
+) -> (IrModule, IrFunc) {
+  (m1, _dfid) = ir_module_declare_func(m, symbol ++ "_dispatch", wavefront_auto_dispatch_sig(), true);
+  f0 = ir_func_new(symbol ++ "_dispatch", wavefront_auto_dispatch_sig());
+  f1 = match parallel {
+    #none -> {
+      (fa, _) = ir_emit1(f0, "call", #i64, [serial_fid], 0, symbol ++ "_serial");
+      fa
+    },
+    #some(p) -> {
+      (fa, _) = ir_emit1(
+        f0,
+        "call",
+        #i64,
+        [p.rt_tiled_2d_fid, p.tile_cb_fid, p.tile_r, p.tile_c, p.min_work_quantum],
+        0,
+        "zed_rt_wavefront_tiled_2d_run",
+      );
+      (fb, _) = ir_emit1(fa, "call", #i64, [serial_fid], 0, symbol ++ "_serial");
+      fb
+    },
+  };
+  (m1, f1)
+}

@@ -30,6 +30,10 @@ pub use crate::heartbeat_deque::{
     DequeError, MIN_DEQUE_CAPACITY, Steal, WorkStealer, WorkWorker, work_deque,
 };
 pub use crate::heartbeat_pool::{HeartbeatScheduler, is_deterministic_mode};
+pub use crate::worker_env::{
+    ZED_RT_WORKERS_ENV, ZED_THREADS_ENV, parse_worker_count_str, resolve_env_workers,
+    resolve_env_workers_from, resolve_executor_workers, resolve_executor_workers_from,
+};
 
 /// Outcome of one split step in [`WorkerCtx::divide_and_conquer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

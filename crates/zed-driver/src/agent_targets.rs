@@ -10,7 +10,6 @@ use zed_diag::{TargetBlocker, TargetBlockerStage, render_json, render_plain};
 use zed_span::{SourceMap, Span};
 
 use crate::agent_json::JsonWriter;
-
 /// Port-kind support matrix row for one compilation target (`design/05-04 §5`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetPortMatrix {
@@ -31,7 +30,6 @@ pub struct TargetPortMatrix {
     /// `fifo_pin` / MMIO support.
     pub fifo_pin_mmio: &'static str,
 }
-
 /// Authoritative specification row for one of Zed's 7 compilation targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetSpec {
@@ -48,7 +46,13 @@ pub struct TargetSpec {
     /// Supported port-kind capability matrix.
     pub ports: TargetPortMatrix,
 }
-
+impl TargetSpec {
+    /// Returns `true` when this target admits multi-core host OS thread pools.
+    #[must_use]
+    pub fn allows_threads(&self) -> bool {
+        matches!(self.id, "cpu" | "cluster" | "c-library")
+    }
+}
 /// Authoritative 7-target matrix from `design/05-04 §5`.
 pub const SEVEN_TARGETS: &[TargetSpec] = &[
     TargetSpec {
@@ -233,9 +237,10 @@ pub struct ToolchainReadiness {
 /// Detects host toolchain availability without spawning external subshells.
 #[must_use]
 pub fn detect_toolchain_readiness() -> ToolchainReadiness {
-    let active_linker = match LinkerKind::detect() {
-        LinkerKind::Lld => "ld.lld",
-        LinkerKind::SystemDriver => "cc",
+    let active_linker = if LinkerKind::detect() == LinkerKind::Lld {
+        "ld.lld"
+    } else {
+        "cc"
     };
     ToolchainReadiness {
         host_arch: env::consts::ARCH,
@@ -249,7 +254,6 @@ pub fn detect_toolchain_readiness() -> ToolchainReadiness {
         verilator: tool_on_path("verilator"),
     }
 }
-
 /// Looks up a canonical target by slug/atom (`O(1)`, zero allocations).
 #[must_use]
 pub fn find_target_spec(raw: &str) -> Option<&'static TargetSpec> {
@@ -432,38 +436,35 @@ pub fn render_targets_report(json: bool) -> String {
 
 fn render_targets_plain(tc: &ToolchainReadiness) -> String {
     let mut out = String::with_capacity(1024);
-    let (a, o, lk) = (tc.host_arch, tc.host_os, tc.active_linker);
-    let (ll, cc, mo, wl, ml, ve) = (
+    let _ = writeln!(
+        out,
+        "targets (host={}-{}, linker={}, lld={}, cc={}, mold={}, wasm-ld={}, mlir-opt={}, verilator={})",
+        tc.host_arch,
+        tc.host_os,
+        tc.active_linker,
         tc.lld,
         tc.cc,
         tc.mold,
         tc.wasm_ld,
         tc.mlir_opt,
-        tc.verilator,
-    );
-    let _ = writeln!(
-        out,
-        "targets (host={a}-{o}, linker={lk}, lld={ll}, cc={cc}, mold={mo}, wasm-ld={wl}, mlir-opt={ml}, verilator={ve})"
+        tc.verilator
     );
     for t in SEVEN_TARGETS {
-        let (id, at, lc, be, rq) = (
+        let p = &t.ports;
+        let rq = t.required_mode.unwrap_or("default");
+        let _ = writeln!(
+            out,
+            "  {:<10} {:<10} lifecycle={:<8} backend={:<10} mode={rq:<26} stdio={} fs={} net={} foreign={} gpu={} mmio={}",
             t.id,
             t.atom,
             t.lifecycle,
             t.default_backend,
-            t.required_mode.unwrap_or("default"),
-        );
-        let (io, fs, nt, fg, gp, mm) = (
-            t.ports.stdio,
-            t.ports.fs,
-            t.ports.net,
-            t.ports.foreign_c_abi,
-            t.ports.gpu_buffer,
-            t.ports.fifo_pin_mmio,
-        );
-        let _ = writeln!(
-            out,
-            "  {id:<10} {at:<10} lifecycle={lc:<8} backend={be:<10} mode={rq:<26} stdio={io} fs={fs} net={nt} foreign={fg} gpu={gp} mmio={mm}"
+            p.stdio,
+            p.fs,
+            p.net,
+            p.foreign_c_abi,
+            p.gpu_buffer,
+            p.fifo_pin_mmio
         );
     }
     out.trim_end_matches('\n').to_owned()

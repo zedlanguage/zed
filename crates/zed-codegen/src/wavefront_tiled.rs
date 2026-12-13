@@ -1,0 +1,298 @@
+//! Automatic `W7` codegen policy, ZIR `ddg_ranks`/`Theta` certified 2D `(1, 1)`
+//! hyperplane wavefront detection, and lowering plan descriptors.
+
+mod emit;
+
+use zed_rt::{
+    DEFAULT_TILE_COLS, DEFAULT_TILE_ROWS, HyperplaneSchedule, SkewSchedule2D, TileSpec,
+    WAVEFRONT_MIN_WORK_QUANTUM,
+};
+use zed_zir::{DdgEdgeRank, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+
+use crate::loop_gen_body::LoopBodyProgram;
+use crate::strategy::{TargetKind, target_profile};
+
+pub use emit::{
+    CompiledWavefrontTiled2DKernel, compile_wavefront_tiled_2d_jit, dump_wavefront_tiled_2d_clif,
+    emit_wavefront_tiled_2d_object, exec_wavefront_tiled_edit_jit,
+    lower_wavefront_tiled_2d_into_module,
+};
+
+/// C-ABI environment header passed via `env_ptr` to compiled 2D tiled wavefront kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WavefrontEditEnv {
+    /// Pointer to input byte sequence `a` (length `>= m`).
+    pub a_ptr: *const u8,
+    /// Pointer to input byte sequence `b` (length `>= n`).
+    pub b_ptr: *const u8,
+    /// Row stride `n + 1` used when encoding deterministic failing `cell_idx = r * (n + 1) + c`.
+    pub cols_stride: usize,
+}
+
+/// Target and threading policy controlling automatic 2D tiled wavefront dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WavefrontDispatchPolicy {
+    /// Compilation target kind checked against [`target_profile`]'s CPU scheduler capability.
+    pub target: TargetKind,
+    /// Explicit `--no-threads` / single-core override disabling parallel tiled dispatch.
+    pub no_threads: bool,
+    /// Tile row height `R` (default `256`).
+    pub tile_r: usize,
+    /// Tile column width `C` (default `256`).
+    pub tile_c: usize,
+    /// Minimum grid cell work quantum `m * n` (default `65_536`).
+    pub min_work_quantum: usize,
+}
+
+impl WavefrontDispatchPolicy {
+    /// Constructs the default policy for `target` and `no_threads` (`256 x 256` tiles, `65_536` quantum).
+    #[must_use]
+    pub const fn for_target(target: TargetKind, no_threads: bool) -> Self {
+        Self {
+            target,
+            no_threads,
+            tile_r: DEFAULT_TILE_ROWS,
+            tile_c: DEFAULT_TILE_COLS,
+            min_work_quantum: WAVEFRONT_MIN_WORK_QUANTUM,
+        }
+    }
+
+    /// Returns `true` iff `target` supports multi-core CPU threads and `no_threads` is false.
+    #[inline]
+    #[must_use]
+    pub const fn allows_parallel(self) -> bool {
+        !self.no_threads && target_profile(self.target).scheduler.allows_cpu_threads()
+    }
+}
+
+impl Default for WavefrontDispatchPolicy {
+    fn default() -> Self {
+        Self::for_target(TargetKind::X86_64Avx2, false)
+    }
+}
+
+/// Explicit reason why a 2D wavefront fell back to inline serial ring-2 execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SerialFallbackReason {
+    /// Target architecture does not support multi-core CPU thread pools (`Wasm`, `MCU`, `HDL`, `GPU`).
+    TargetNoThreads,
+    /// Explicit `--no-threads` flag disabled multi-threaded dispatch.
+    NoThreadsFlag,
+    /// Schedule is not a certified 2D `(1, 1)` unit anti-diagonal hyperplane.
+    NonUnitAntiDiagNormal,
+    /// Grid cell volume `m * n` is strictly below `min_work_quantum`.
+    SubQuantumDomain,
+    /// Configured tile height or width was zero.
+    InvalidTileSpec,
+}
+
+/// Lowering decision selected for a certified 2D wavefront `Theta` or [`WavefrontTiled2DPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WavefrontDispatchDecision {
+    /// Dispatch to `zed_rt_wavefront_tiled_2d_run` with a compiled `R x C` tile callback.
+    ParallelTiledAntiDiag {
+        /// Selected tile height `R`.
+        tile_r: usize,
+        /// Selected tile width `C`.
+        tile_c: usize,
+    },
+    /// Emit inline serial single-row / ring-2 loop with zero runtime scheduler dependency.
+    InlineSerialRing2 {
+        /// Deterministic reason serial fallback was chosen.
+        reason: SerialFallbackReason,
+    },
+}
+
+/// Decides whether a validated [`HyperplaneSchedule`] over an `m x n` grid dispatches
+/// to `zed_rt_wavefront_tiled_2d_run` or falls back to inline serial ring-2 execution.
+#[must_use]
+pub fn decide_wavefront_2d_dispatch(
+    schedule: &HyperplaneSchedule,
+    m: usize,
+    n: usize,
+    policy: WavefrontDispatchPolicy,
+) -> WavefrontDispatchDecision {
+    if policy.no_threads {
+        return WavefrontDispatchDecision::InlineSerialRing2 {
+            reason: SerialFallbackReason::NoThreadsFlag,
+        };
+    }
+    if !target_profile(policy.target).scheduler.allows_cpu_threads() {
+        return WavefrontDispatchDecision::InlineSerialRing2 {
+            reason: SerialFallbackReason::TargetNoThreads,
+        };
+    }
+    if schedule.dims() != 2 || schedule.normal() != [1, 1] || schedule.min_wave_step() < 1 {
+        return WavefrontDispatchDecision::InlineSerialRing2 {
+            reason: SerialFallbackReason::NonUnitAntiDiagNormal,
+        };
+    }
+    if TileSpec::new(policy.tile_r, policy.tile_c).is_err() {
+        return WavefrontDispatchDecision::InlineSerialRing2 {
+            reason: SerialFallbackReason::InvalidTileSpec,
+        };
+    }
+    let cells = m.checked_mul(n);
+    if cells.is_some_and(|c| c < policy.min_work_quantum) {
+        return WavefrontDispatchDecision::InlineSerialRing2 {
+            reason: SerialFallbackReason::SubQuantumDomain,
+        };
+    }
+    WavefrontDispatchDecision::ParallelTiledAntiDiag {
+        tile_r: policy.tile_r,
+        tile_c: policy.tile_c,
+    }
+}
+
+/// Decides tiled parallel vs inline serial dispatch for a 2D [`SkewSchedule2D`].
+#[must_use]
+pub fn decide_skew_2d_dispatch(
+    schedule: SkewSchedule2D,
+    m: usize,
+    n: usize,
+    policy: WavefrontDispatchPolicy,
+) -> WavefrontDispatchDecision {
+    match schedule.to_hyperplane() {
+        Ok(hyp) => decide_wavefront_2d_dispatch(&hyp, m, n, policy),
+        Err(_) => WavefrontDispatchDecision::InlineSerialRing2 {
+            reason: SerialFallbackReason::NonUnitAntiDiagNormal,
+        },
+    }
+}
+
+/// Certified nested 2-axis `(1, 1)` hyperplane wavefront `Theta` discovered from
+/// `ZirModule::ddg_ranks` and `ZirModule::theta_plans`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CertifiedWavefront2DTheta {
+    /// Outer `NodeKind::Theta` node ID.
+    pub outer_theta: NodeId,
+    /// First nested inner `NodeKind::Theta` node ID inside `outer_theta`'s body.
+    pub inner_theta: NodeId,
+    /// Certified value carrying [`DdgEdgeRank::Tier3Hyperplane`].
+    pub target_value: ValueId,
+    /// Verified hyperplane schedule ID from `ddg_ranks`.
+    pub schedule_id: u32,
+    /// Certified 2D anti-diagonal normal (`[1, 1]`).
+    pub normal: [i64; 2],
+    /// Optional matching `ZirModule::theta_plans` index.
+    pub theta_plan_index: Option<usize>,
+}
+
+/// Scans `zir` (`ddg_ranks` + nested `NodeKind::Theta` structure + `theta_plans`) in
+/// deterministic `O(V + E)` time to locate all certified 2D `(1, 1)` hyperplane
+/// wavefront `Theta` nests without modifying `zed-check`.
+#[must_use]
+pub fn detect_certified_wavefront_2d_thetas(zir: &ZirModule) -> Vec<CertifiedWavefront2DTheta> {
+    if zir.ddg_ranks.is_empty() {
+        return Vec::new();
+    }
+    let mut hyp_by_val = zed_hash::FastHashMap::default();
+    for entry in &zir.ddg_ranks {
+        if let DdgEdgeRank::Tier3Hyperplane { schedule_id } = entry.edge_rank {
+            hyp_by_val.insert(entry.value, schedule_id);
+        }
+    }
+    if hyp_by_val.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut theta_ord = 0usize;
+    for (nid, node) in zir.nodes.iter_enumerated() {
+        let NodeKind::Theta { body } = node.kind else {
+            continue;
+        };
+        let plan_idx = (theta_ord < zir.theta_plans.len()).then_some(theta_ord);
+        theta_ord += 1;
+        let Some(inner_theta) = find_first_nested_theta(zir, body) else {
+            continue;
+        };
+        if let Some((target_value, schedule_id)) =
+            find_hyperplane_rank_for_theta(zir, nid, body, &hyp_by_val)
+        {
+            out.push(CertifiedWavefront2DTheta {
+                outer_theta: nid,
+                inner_theta,
+                target_value,
+                schedule_id,
+                normal: [1, 1],
+                theta_plan_index: plan_idx,
+            });
+        }
+    }
+    out
+}
+
+fn find_first_nested_theta(zir: &ZirModule, root: RegionId) -> Option<NodeId> {
+    let mut stack = vec![root];
+    let mut seen = zed_hash::FastHashSet::default();
+    while let Some(rid) = stack.pop() {
+        if !seen.insert(rid) {
+            continue;
+        }
+        let Some(reg) = zir.regions.get(rid) else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            let Some(node) = zir.nodes.get(nid) else {
+                continue;
+            };
+            if matches!(node.kind, NodeKind::Theta { .. }) {
+                return Some(nid);
+            }
+            crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
+        }
+    }
+    None
+}
+
+fn find_hyperplane_rank_for_theta(
+    zir: &ZirModule,
+    theta_nid: NodeId,
+    body: RegionId,
+    hyp_by_val: &zed_hash::FastHashMap<ValueId, u32>,
+) -> Option<(ValueId, u32)> {
+    for &ov in zir.node_outputs(theta_nid).unwrap_or(&[]) {
+        if let Some(&sid) = hyp_by_val.get(&ov) {
+            return Some((ov, sid));
+        }
+    }
+    let reg = zir.regions.get(body)?;
+    for &nid in &reg.nodes {
+        for &ov in zir.node_outputs(nid).unwrap_or(&[]) {
+            if let Some(&sid) = hyp_by_val.get(&ov) {
+                return Some((ov, sid));
+            }
+        }
+    }
+    None
+}
+
+/// Codegen plan for lowering one certified 2D `(1, 1)` tiled wavefront kernel + auto-dispatch wrapper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WavefrontTiled2DPlan {
+    /// Exported symbol base name (e.g. `"zed_wf_2d_0"`).
+    pub symbol: String,
+    /// Certified 2D hyperplane schedule (`normal == [1, 1]` enables parallel tiling).
+    pub schedule: HyperplaneSchedule,
+    /// Optional verified scalar ZIR `Wavefront2D` cell body (7 params); `None` emits Levenshtein.
+    pub body: Option<LoopBodyProgram>,
+    /// Target & threading dispatch policy.
+    pub policy: WavefrontDispatchPolicy,
+    /// Optional statically known `(m, n)` domain dims (used for compile-time sub-quantum folding).
+    pub static_dims: Option<(usize, usize)>,
+}
+
+impl WavefrontTiled2DPlan {
+    /// Resolves whether parallel tiled dispatch is emitted for this plan.
+    #[must_use]
+    pub fn should_emit_parallel_dispatch(&self) -> bool {
+        let (m, n) = self
+            .static_dims
+            .unwrap_or((self.policy.min_work_quantum, 1));
+        matches!(
+            decide_wavefront_2d_dispatch(&self.schedule, m, n, self.policy),
+            WavefrontDispatchDecision::ParallelTiledAntiDiag { .. }
+        )
+    }
+}

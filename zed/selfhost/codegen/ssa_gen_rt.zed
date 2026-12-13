@@ -4,7 +4,7 @@
 
 import codegen.s3_core.clif_ir.{IrModule, IrSig, IrType, ir_module_declare_func};
 
-/// Declared `IrModule` handles for all 21 `abi_gen` runtime C-ABI symbols.
+/// Declared `IrModule` handles for all 23 `abi_gen` runtime C-ABI symbols.
 struct GenRtSymbols {
   frame_ring_new: int,
   frame_ring_push: int,
@@ -27,15 +27,19 @@ struct GenRtSymbols {
   wf_grid_2d_run: int,
   wf_stencil_1d_run: int,
   wf_edit_distance: int,
+  wf_tiled_2d_run: int,
+  wf_tiled_edit_distance: int,
 }
 
-/// Returns all 21 canonical `(symbol_name, param_types, return_types)` specs matching `GEN_DECL_SPECS`.
+/// Returns all 23 canonical `(symbol_name, param_types, return_types)` specs matching `GEN_DECL_SPECS`.
 gen_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
   w: [IrType] = [#i64, #i64];
   patch: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i32, #i64];
   wf12: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
   wf13: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  wf14: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
   wf8: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64];
+  wf7: [IrType] = [#i64, #i64, #i64, #i64, #i64, #i64, #i64];
   wf5: [IrType] = [#i64, #i64, #i64, #i64, #i64];
   [
     ("zed_rt_frame_ring_new", [#i8, #i32, #i64], [#i64]),
@@ -59,10 +63,12 @@ gen_rt_symbol_specs() -> [(Utf8String, [IrType], [IrType])] {
     ("zed_rt_wavefront_grid_2d_run", wf13, [#i64]),
     ("zed_rt_wavefront_stencil_1d_run", wf8, [#i64]),
     ("zed_rt_wavefront_edit_distance", wf5, [#i64]),
+    ("zed_rt_wavefront_tiled_2d_run", wf14, [#i64]),
+    ("zed_rt_wavefront_tiled_edit_distance", wf7, [#i64]),
   ]
 }
 
-/// Declares all 21 `abi_gen` C-ABI runtime imports inside [m].
+/// Declares all 23 `abi_gen` C-ABI runtime imports inside [m].
 declare_gen_rt_symbols(m: IrModule) -> (IrModule, GenRtSymbols) {
   specs = gen_rt_symbol_specs();
   st = loop i {
@@ -99,6 +105,8 @@ declare_gen_rt_symbols(m: IrModule) -> (IrModule, GenRtSymbols) {
       wf_grid_2d_run: g(18),
       wf_stencil_1d_run: g(19),
       wf_edit_distance: g(20),
+      wf_tiled_2d_run: g(21),
+      wf_tiled_edit_distance: g(22),
     ),
   )
 }

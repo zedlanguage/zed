@@ -14,8 +14,9 @@ pub use isa_gate::{
 pub(crate) use isa_gate::{isa_for_module_with_backends, resolve_module_isa_tier};
 
 use cranelift_codegen::settings::OptLevel as ClifOptLevel;
-use cranelift_module::Module;
+use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_hash::FastHashSet;
+use zed_rt::plan_wavefront_hyperplane;
 use zed_zir::{DomainSummary, FuncId, ModuleRcPlan, ZirModule, ZirType};
 
 use crate::abi_dual::{
@@ -38,6 +39,10 @@ use crate::simd::{
     lower_simd_plan_into_module,
 };
 use crate::ssa_par_fork::{ParForkAuditSummary, audit_module_par_forks};
+use crate::wavefront_tiled::{
+    WavefrontDispatchPolicy, WavefrontTiled2DPlan, detect_certified_wavefront_2d_thetas,
+    lower_wavefront_tiled_2d_into_module,
+};
 use crate::{CodegenError, OptLevel};
 
 /// Optional bundle of validated SIMD, quantized SIMD, `@approx` math, and
@@ -56,6 +61,10 @@ pub struct BackendKernelBundle {
     pub feature_mask_override: Option<u64>,
     /// Disables `SpeculativeSelect` lowering globally (`--no-speculate`).
     pub no_speculate: bool,
+    /// Disables multi-threaded tiled wavefront dispatch globally (`--no-threads`).
+    pub no_threads: bool,
+    /// Explicit 2D `(1, 1)` tiled wavefront plans lowered alongside certified ZIR `Theta`s.
+    pub wavefront_tiled_plans: Vec<WavefrontTiled2DPlan>,
     /// Optional set of polymorphic [`FuncId`]s for `abi_dual` witness-table planning.
     pub polymorphic_funcs: FastHashSet<FuncId>,
 }
@@ -72,6 +81,10 @@ pub struct VecBackendSummary {
     pub quant_kernels_lowered: usize,
     /// Number of `zed_codegen::approx_math` kernels emitted into the Cranelift module.
     pub approx_kernels_lowered: usize,
+    /// Number of certified 2D `(1, 1)` hyperplane wavefront `Theta` nests detected in `zir`.
+    pub wavefront_certified_thetas: usize,
+    /// Number of `zed_codegen::wavefront_tiled` kernels emitted into the Cranelift module.
+    pub wavefront_tiled_2d_kernels: usize,
     /// Number of SSA values classified into safe internal niches by `abi_dual`.
     pub dual_niched_values: usize,
     /// Number of polymorphic functions lowered via `LayoutPolymorphicWitness`.
@@ -173,16 +186,54 @@ pub(crate) struct PreparedVecBackends {
     simd_kernels_lowered: usize,
     quant_kernels_lowered: usize,
     approx_kernels_lowered: usize,
+    wavefront_certified_thetas: usize,
+    wavefront_tiled_2d_kernels: usize,
     par_fork_audit: ParForkAuditSummary,
+}
+
+fn emit_wavefront_tiled_kernels<M: Module>(
+    zir: &ZirModule,
+    clif: &mut M,
+    rt_wf_tiled: Option<ClifFuncId>,
+    target: crate::strategy::TargetKind,
+    bundle: Option<&BackendKernelBundle>,
+) -> Result<(usize, usize), CodegenError> {
+    let no_threads = bundle.is_some_and(|b| b.no_threads);
+    let certified = detect_certified_wavefront_2d_thetas(zir);
+    let mut lowered = 0usize;
+    if !certified.is_empty()
+        && let Ok(sched) = plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]])
+    {
+        let policy = WavefrontDispatchPolicy::for_target(target, no_threads);
+        for (idx, cert) in certified.iter().enumerate() {
+            let plan = WavefrontTiled2DPlan {
+                symbol: format!("zed_wf_auto_t{}_{idx}", cert.outer_theta.0),
+                schedule: sched.clone(),
+                body: None,
+                policy,
+                static_dims: None,
+            };
+            let _ = lower_wavefront_tiled_2d_into_module(clif, rt_wf_tiled, &plan)?;
+            lowered += 1;
+        }
+    }
+    if let Some(b) = bundle {
+        for plan in &b.wavefront_tiled_plans {
+            let _ = lower_wavefront_tiled_2d_into_module(clif, rt_wf_tiled, plan)?;
+            lowered += 1;
+        }
+    }
+    Ok((certified.len(), lowered))
 }
 
 /// Resolves the module ISA tier fail-closed, updates `ext.par_fork_policy`,
 /// runs `ssa_par_fork` `@cryptosafe` & policy audits, and emits gated `simd` /
-/// `quant_simd` / `approx_math` kernels directly inside `clif` before SSA
-/// function lowering.
+/// `quant_simd` / `approx_math` / `wavefront_tiled` kernels directly inside `clif`
+/// before SSA function lowering.
 pub(crate) fn prepare_vec_backends<M: Module>(
     zir: &ZirModule,
     clif: &mut M,
+    rt_wf_tiled: Option<ClifFuncId>,
     bundle: Option<&BackendKernelBundle>,
     ext: &mut crate::ssa_lower_ext::LowerExtState,
 ) -> Result<PreparedVecBackends, CodegenError> {
@@ -195,11 +246,15 @@ pub(crate) fn prepare_vec_backends<M: Module>(
         Some(b) => emit_bundle_kernels(zir, clif, b, isa_tier, available_mask)?,
         None => (0, 0, 0),
     };
+    let (wavefront_certified_thetas, wavefront_tiled_2d_kernels) =
+        emit_wavefront_tiled_kernels(zir, clif, rt_wf_tiled, isa_tier.target_kind(), bundle)?;
     Ok(PreparedVecBackends {
         isa_tier,
         simd_kernels_lowered,
         quant_kernels_lowered,
         approx_kernels_lowered,
+        wavefront_certified_thetas,
+        wavefront_tiled_2d_kernels,
         par_fork_audit,
     })
 }
@@ -269,6 +324,8 @@ pub(crate) fn finalize_vec_backends<M: Module>(
         simd_kernels_lowered: prep.simd_kernels_lowered,
         quant_kernels_lowered: prep.quant_kernels_lowered,
         approx_kernels_lowered: prep.approx_kernels_lowered,
+        wavefront_certified_thetas: prep.wavefront_certified_thetas,
+        wavefront_tiled_2d_kernels: prep.wavefront_tiled_2d_kernels,
         dual_niched_values,
         dual_witness_funcs,
         dual_exported_boundaries,

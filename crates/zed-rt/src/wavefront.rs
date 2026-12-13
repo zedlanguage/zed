@@ -26,6 +26,12 @@ pub use crate::wavefront_grid::{
 pub use crate::wavefront_stencil::{
     StencilRing1D, par_patch_pvec_owned, par_seq_update, par_stencil_1d_step_unswitched,
 };
+pub use crate::wavefront_tile::{
+    DEFAULT_TILE_COLS, DEFAULT_TILE_ROWS, TileBounds, TileGridLayout, TileSpec,
+    TiledWavefrontResult, WAVEFRONT_DEFAULT_MAX_WORKERS, WAVEFRONT_MIN_WORK_QUANTUM,
+    edit_distance_serial_omin, edit_distance_tiled, edit_distance_tiled_boundaries,
+    edit_distance_tiled_with_sched, resolve_wavefront_workers, wavefront_tiled_2d_run,
+};
 pub use hyperplane::{
     HyperplanePlan, HyperplaneSchedule, HyperplaneWorkspace, plan_wavefront_hyperplane,
     wavefront_hyperplane_step,

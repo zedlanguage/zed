@@ -203,11 +203,11 @@ unsafe fn run_dag_desc(
         out_slice.fill(Word::unit());
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    if !parent.fuel.is_empty() {
-        // SAFETY: `s` indices and slices validated above; executes serially on caller `parent` preserving `@fuel`.
+    let workers = pool_worker_count(n);
+    if !parent.fuel.is_empty() || workers <= 1 {
+        // SAFETY: `s` indices and slices validated above; executes serially on caller `parent` preserving `@fuel` / `ZED_THREADS=1`.
         return unsafe { run_dag_serial_on_parent(parent, &plan, &s, env, out_slice) };
     }
-    let workers = pool_worker_count(n);
     let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1)) else {
         out_slice.fill(Word::unit());
         return Word::atom(builtin_atom::ALLOC_FAILED);
