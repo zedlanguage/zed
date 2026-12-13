@@ -1,8 +1,6 @@
-//! Differential probe support for the Rust runtime oracle.
-//! Covers `ZedPL/zedc#7` and `ZedPL/zedc#8` DBSP plans and mutable-edge reachability. This module has
-//! no production counterpart.
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
-import rt.dbsp.{DbspError};
+import rt.dbsp.{DbspError, dbsp_from_zset};
 
 import rt.dbsp_fix.{
   FiniteLatticeWitness,
@@ -438,5 +436,6 @@ local probe_sink() -> [int] = match decode_plan_spec(sink_spec()) {
 probe_dbsp_issues() -> [int] {
   a = cat(probe_reach(), probe_payload());
   b = cat(a, probe_fact_map_and_witness());
-  cat(cat(b, probe_rezono()), probe_sink())
+  c = cat(cat(b, probe_rezono()), probe_sink());
+  if err_code(dbsp_from_zset(#weightOverflow)) == 1 then c else []
 }
