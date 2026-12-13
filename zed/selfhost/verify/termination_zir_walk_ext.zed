@@ -15,6 +15,8 @@ import zir.arr.{contains_int, get_int};
 import verify.termination.{OptIntVal};
 
 import verify.termination_zir_arith.{
+  any_non_int_numeric,
+  is_non_int_numeric,
   i64_bounds_get,
   i64_bounds_insert,
   is_exact_arith_op,
@@ -163,11 +165,13 @@ record_prim(
   };
   // Propagate symbolic affine/div/subterm value model to the first output.
   if outputs.len > 0 {
-    em = eval_prim_model(op, inputs, state.models, state.arena);
-    models = if em.model.has { val_models_insert(state.models, get_int(outputs, 0, -1), em.model.val) } else {
-      state.models
-    };
-    state with { arena = em.arena, models = models, int_bounds = arith.ib, facts = facts }
+    out0 = get_int(outputs, 0, -1);
+    non_int = is_non_int_numeric(module, out0) || any_non_int_numeric(module, inputs);
+    if !non_int {
+      em = eval_prim_model(op, inputs, state.models, state.arena);
+      models = if em.model.has { val_models_insert(state.models, out0, em.model.val) } else { state.models };
+      state with { arena = em.arena, models = models, int_bounds = arith.ib, facts = facts }
+    } else { state with { int_bounds = arith.ib, facts = facts } }
   } else { state with { int_bounds = arith.ib, facts = facts } }
 }
 

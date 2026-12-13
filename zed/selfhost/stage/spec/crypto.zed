@@ -38,21 +38,23 @@ annots_has(annots: [Annot], interner: StringInterner, target: Utf8String) -> boo
   target,
 );
 
-/// Returns `true` iff facet clause `(facet, args)` marks `#secret` or `taint(#secret)`.
+/// Returns `true` iff facet clause `(facet, args)` marks `#secret`, `#untrusted`, or `taint(...)`.
 facet_is_secret(
   ast: AstArena,
   facet: SymId,
   args: [CallArg],
   interner: StringInterner,
-) -> bool = cf_facet_is_taint(ast, facet, args, interner, "secret");
+) -> bool = cf_facet_is_taint(ast, facet, args, interner, "secret")
+  || cf_facet_is_taint(ast, facet, args, interner, "untrusted");
 
-/// Iteratively checks whether AST type [root] carries a `#secret` facet anywhere in its structure.
+/// Iteratively checks whether AST type [root] carries a `#secret` or `#untrusted` facet anywhere.
 ast_type_is_secret(ast: AstArena, root: TypeId, interner: StringInterner) -> bool = cf_ast_type_has_taint(
   ast,
   root,
   interner,
   "secret",
-);
+)
+  || cf_ast_type_has_taint(ast, root, interner, "untrusted");
 
 /// Returns `true` when [root] mentions a secret-tainted definition or wraps a value in `with secret()`.
 ///

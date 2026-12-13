@@ -12,6 +12,8 @@ import verify.termination_error.{int_map_insert};
 import zir.arr.{get_int, slice_ints};
 
 import verify.termination_zir_arith.{
+  any_non_int_numeric,
+  is_non_int_numeric,
   zir_empty_node,
   zir_empty_region,
   zir_inputs_or_empty,
@@ -151,7 +153,7 @@ local pop_theta_frame(work: [ThetaFrame]) -> [ThetaFrame] {
 ///
 /// ## Returns
 /// Seeded [ThetaFrame] with every parameter registered as a `#tsParam` slot and array base.
-local build_init_frame(body: int, params: [int], param_count: int) -> ThetaFrame {
+local build_init_frame(module: ZirModule, body: int, params: [int], param_count: int) -> ThetaFrame {
   init = theta_frame_empty(body, param_count);
   st = loop idx {
     initial .local_vals = init.local_vals;
@@ -163,7 +165,9 @@ local build_init_frame(body: int, params: [int], param_count: int) -> ThetaFrame
     p_vid = get_int(params, idx, -1);
     slot: ThetaSlot = #tsParam(idx);
     local_vals' = add_unique_int(local_vals, p_vid);
-    models' = val_models_insert(models, p_vid, #vmParam(idx));
+    if !is_non_int_numeric(module, p_vid) {
+      models' = val_models_insert(models, p_vid, #vmParam(idx));
+    };
     slot_origin' = slot_origin_insert(slot_origin, p_vid, slot);
     slot_var' = slot_var_insert(slot_var, slot, idx);
     arr_base' = int_map_insert(arr_base, p_vid, idx);
@@ -300,7 +304,9 @@ local step_theta_node(
       },
       #constVal(cid) -> step_theta_const(module, cid, outputs, f0, arena, gamma_outs),
       #prim(op) -> {
-        sr = step_theta_prim(op, inputs, outputs, f0, arena);
+        non_int = outputs.len > 0 && is_non_int_numeric(module, get_int(outputs, 0, -1))
+          || any_non_int_numeric(module, inputs);
+        sr = step_theta_prim(op, inputs, outputs, non_int, f0, arena);
         StepNodeRes(frame: sr.frame, arena: sr.arena, gamma_outs:)
       },
       #gamma(branches) -> if inputs.len > 0 {
@@ -341,7 +347,7 @@ extract_theta_info(module: ZirModule, body: int) -> ZirThetaInfo {
     def_f = theta_frame_empty(0, 0);
     root_reg = module.regions[body] else #outOfBounds -> def_reg;
     param_count = root_reg.params.len;
-    init_work = [build_init_frame(body, root_reg.params, param_count)];
+    init_work = [build_init_frame(module, body, root_reg.params, param_count)];
     // Iterative LIFO worklist capped at `MAX_THETA_PATHS = 256`.
     st = loop {
       initial arena = affine_arena_new();

@@ -79,6 +79,22 @@ zir_edge_fact_or_unknown(module: ZirModule, vid: int) -> EdgeFact = match zir_ed
   #none -> edge_fact_unknown(),
 };
 
+/// Returns `true` when [vid] carries a non-integer numeric type (`#f64`, `#f32`, or `#rat`).
+is_non_int_numeric(module: ZirModule, vid: int) -> bool = if vid < 0 || vid >= module.edge_facts.len {
+  false
+} else {
+  match zir_edge_fact_or_unknown(module, vid).ty { #f64 -> true, #f32 -> true, #rat -> true, _ -> false }
+};
+
+/// Returns `true` when any value in [vids] carries a non-integer numeric type (`#f64`, `#f32`, or `#rat`).
+any_non_int_numeric(module: ZirModule, vids: [int]) -> bool = loop i {
+  initial .hit = false;
+  while i < vids.len && !hit;
+  if is_non_int_numeric(module, get_int(vids, i, -1)) {
+    hit' = true;
+  };
+}.hit;
+
 /// Synthetic fallback `Region` for unreachable `#outOfBounds` array defaults.
 zir_empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 

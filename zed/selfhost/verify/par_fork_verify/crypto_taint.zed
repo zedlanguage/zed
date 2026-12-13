@@ -151,8 +151,14 @@ local append_node_extra_edges(
     crid = get_int(children, ci, -1);
     if crid >= 0 && crid < m.regions.len {
       reg = m.regions[crid] else #outOfBounds -> def_region();
-      a1 = loop pi {
+      num_vals = if limit > m.nodes.len then limit - m.nodes.len else 0;
+      a0 = loop ni {
         initial .e = acc;
+        while ni < reg.nodes.len;
+        e' = push_checked(e, nv, num_vals + get_int(reg.nodes, ni, -1), limit);
+      }.e;
+      a1 = loop pi {
+        initial .e = a0;
         while pi < reg.params.len;
         e' = push_checked(e, nv, get_int(reg.params, pi, -1), limit);
       }.e;

@@ -192,11 +192,26 @@ local decide_rules_1_to_3_or_stage_memo(
       c_eval = get_int_or(lat.node_costs, nid, 1);
       s_val = estimate_value_bytes(m, nid);
       s_code = estimate_code_bytes(nd.kind);
+      is_untrusted = get_bool_or(lat.node_untrusted, nid, false);
       if stratum_eq(stratum, #staticStratum) {
-        (rem, b2) = evaluate_static_node(nid, c_eval, s_val, s_code, profile, budgets);
-        (rem, b2, cands)
+        if is_untrusted && profile.max_untrusted_entries == 0 {
+          (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #memoBudgetExhausted), budgets, cands)
+        } else {
+          (rem, b2) = evaluate_static_node(nid, c_eval, s_val, s_code, profile, budgets);
+          (rem, b2, cands)
+        }
       } else {
-        (lut_opt, b2) = try_finite_domain_lut(m, nid, stratum, c_eval, s_val, spec, profile, budgets);
+        (lut_opt, b2) = try_finite_domain_lut(
+          m,
+          nid,
+          stratum,
+          c_eval,
+          s_val,
+          is_untrusted,
+          spec,
+          profile,
+          budgets,
+        );
         match lut_opt {
           #none -> {
             node_depth = get_int_or(lat.region_loop_depth, nd.region, 0);
@@ -270,12 +285,16 @@ local try_finite_domain_lut(
   stratum: ChangeStratum,
   c_eval: int,
   s_val: int,
+  is_untrusted: bool,
   spec: WaveRootSpec,
   profile: ReactivityProfile,
   budgets: BudgetState,
 ) -> (ReactiveRemark | #none, BudgetState) {
   card = estimate_domain_card(m, nid, spec);
-  if card <= 1 || card > max_finite_lut_card() { (#none, budgets) } else {
+  if card <= 1 || card > max_finite_lut_card() { (#none, budgets) } else if is_untrusted
+    && (profile.max_untrusted_entries == 0 || card > profile.max_untrusted_entries) {
+    (#none, budgets)
+  } else {
     s_lut = sat_mul_u64(card, s_val);
     work_need = sat_mul_u64(card, c_eval);
     rem_w = sat_sub_u64(profile.compile_work_budget, budgets.compile_work_used);

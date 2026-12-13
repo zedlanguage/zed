@@ -9,7 +9,13 @@ import zir.arr.{get_int};
 
 import verify.termination.{OptIntVal};
 
-import verify.termination_zir_arith.{I64BoundMap, zir_empty_node, zir_empty_value_def, zir_inputs_or_empty};
+import verify.termination_zir_arith.{
+  I64BoundMap,
+  any_non_int_numeric,
+  zir_empty_node,
+  zir_empty_value_def,
+  zir_inputs_or_empty,
+};
 
 import zir.ir.{Node, ValueDef, ZirModule};
 
@@ -160,7 +166,7 @@ extract_branch_guards(module: ZirModule, state: ZirWalkState, sel: int) -> Branc
     if nid < 0 || nid >= module.nodes.len { branch_guards_none() } else {
       nd = module.nodes[nid] else #outOfBounds -> zir_empty_node();
       ins = zir_inputs_or_empty(module, nid);
-      if ins.len != 2 { branch_guards_none() } else {
+      if ins.len != 2 || any_non_int_numeric(module, ins) { branch_guards_none() } else {
         match nd.kind {
           #prim(op) -> {
             m0 = val_models_get(state.models, get_int(ins, 0, -1));

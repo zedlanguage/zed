@@ -91,8 +91,14 @@ local push_gamma_branch_edges(
   edges: TaintEdges,
 ) -> TaintEdges = if br_id < 0 || br_id >= module.regions.len { edges } else {
   reg = module.regions[br_id] else #outOfBounds -> empty_zir_region();
-  e1 = loop i {
+  num_vals = max(0, total - module.nodes.len);
+  e0 = loop i {
     initial .es = edges;
+    while i < reg.nodes.len;
+    es' = push_checked(es, node_v, num_vals + get_int(reg.nodes, i, -1), total);
+  }.es;
+  e1 = loop i {
+    initial .es = e0;
     while i < reg.params.len;
     es' = push_checked(es, node_v, get_int(reg.params, i, -1), total);
   }.es;
@@ -121,9 +127,15 @@ local push_theta_edges(
   edges: TaintEdges,
 ) -> TaintEdges = if body_id < 0 || body_id >= module.regions.len { edges } else {
   reg = module.regions[body_id] else #outOfBounds -> empty_zir_region();
+  num_vals = max(0, total - module.nodes.len);
+  e0 = loop i {
+    initial .es = edges;
+    while i < reg.nodes.len;
+    es' = push_checked(es, node_v, num_vals + get_int(reg.nodes, i, -1), total);
+  }.es;
   in_lim = min(inputs.len, reg.params.len);
   e1 = loop i {
-    initial .es = edges;
+    initial .es = e0;
     while i < in_lim;
     es' = push_checked(es, get_int(inputs, i, -1), get_int(reg.params, i, -1), total);
   }.es;
@@ -162,8 +174,14 @@ local push_else_handler_edges(
   edges: TaintEdges,
 ) -> TaintEdges = if reg_id < 0 || reg_id >= module.regions.len { edges } else {
   reg = module.regions[reg_id] else #outOfBounds -> empty_zir_region();
-  e1 = loop i {
+  num_vals = max(0, total - module.nodes.len);
+  e0 = loop i {
     initial .es = edges;
+    while i < reg.nodes.len;
+    es' = push_checked(es, node_v, num_vals + get_int(reg.nodes, i, -1), total);
+  }.es;
+  e1 = loop i {
+    initial .es = e0;
     while i < reg.params.len;
     es' = push_checked(es, node_v, get_int(reg.params, i, -1), total);
   }.es;

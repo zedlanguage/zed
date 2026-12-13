@@ -19,6 +19,7 @@ import verify.termination_zir_arith.{
   extract_edge_fact_interval,
   i64_bounds_insert,
   i64_bounds_new,
+  is_non_int_numeric,
   param_edge_fact_i64_bound,
   zir_empty_region,
 };
@@ -137,7 +138,9 @@ local seed_root_region(module: ZirModule, body: int, state: ZirWalkState) -> Zir
       initial .cand_hi = f.param_cand_hi;
       while idx < root.params.len;
       vid = get_int(root.params, idx, -1);
-      models' = val_models_insert(models, vid, #vmParam(idx));
+      if !is_non_int_numeric(module, vid) {
+        models' = val_models_insert(models, vid, #vmParam(idx));
+      };
       bp = extract_edge_fact_interval(module, vid);
       if bp.lo.has {
         cand_lo' = int_map_insert(cand_lo, idx, bp.lo.val);

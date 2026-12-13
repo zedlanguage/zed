@@ -401,9 +401,23 @@ local step_walk_call(
     cdef -> match env.fn_by_def.get(cdef.raw) {
       #notFound -> record_external_call_effects(env, evaled.st, call_eid, callee),
       fi -> {
-        def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
-        info = env.fns[fi] else #outOfBounds -> def_fi;
-        raw_args = build_call_spec_args(info, args, evaled.sargs, false, #dynamic);
+        def_fi: FnParamInfo = FnParamInfo(
+          def: DefId(raw: 0),
+          decl: 0,
+          body: -1,
+          param_defs: [],
+          param_names: [],
+        );
+        info: FnParamInfo = env.fns[fi] else #outOfBounds -> def_fi;
+        base_args: [SpecArg] = build_call_spec_args(info, args, evaled.sargs, false, #dynamic);
+        raw_args = loop slot {
+          initial .ra: [SpecArg] = base_args;
+          while slot < info.param_defs.len && slot < ra.len;
+          pd = info.param_defs[slot] else #outOfBounds -> -1;
+          if pd >= 0 && env.crypto.secret_defs.contains(pd) {
+            ra' = ra.set(slot, #dynamic) else #outOfBounds -> ra;
+          };
+        }.ra;
         site = make_live_call_site(call_eid, cdef, raw_args);
         evaled.st with { out = evaled.st.out with { live_calls = evaled.st.out.live_calls.push(site) } }
       },

@@ -208,7 +208,7 @@ local rewrite_bool_and_or(
     a,
     abs_val,
   )
-    && (carrier == carrier_bool() || is_pure(may_fail, b)) {
+    && is_pure(may_fail, b) {
     (a1, c) = bool_const(arena, carrier, abs_val);
     (a1, c, true)
   } else if is_bool_val(arena, carrier, b, id_val) { (arena, a, true) } else if is_bool_val(

@@ -329,7 +329,8 @@ local eval_shift_metered(
   max_pow_bits: int,
 ) -> #ok(ConstVal) | #err(ResidualReason) {
   if is_shl && a == 0 { #ok(#int(0)) } else if pow_exceeds_bit_budget(2, b, max_pow_bits) {
-    if !is_shl then #ok(#int(if a < 0 then -1 else 0)) else #err(#memoryLimitExceeded)
+    a_bits = int_bit_len(int_from_zed(if a < 0 then -a else a));
+    if !is_shl && b >= a_bits then #ok(#int(if a < 0 then -1 else 0)) else #err(#memoryLimitExceeded)
   } else {
     match run_kernel_prim(#pow, [#int(2), #int(b)], atoms, limits, false) {
       #err(e) -> #err(e),

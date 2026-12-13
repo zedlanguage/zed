@@ -171,7 +171,7 @@ local verify_par_fork_node(
     #ok -> if join_mode == #speculativeSelect {
       r2 = r1 with { speculative_select_count = r1.speculative_select_count + 1 };
       match verify_speculative_arms(m, nid, spec_arm_mask, branches) { #err(e) -> #err(e), #ok -> #ok(r2) }
-    } else if fork_mode != #inline && is_cancel {
+    } else if fork_mode != #inline {
       match verify_cancellable_arms(m, nid, br_ids) { #err(e) -> #err(e), #ok -> #ok(r1) }
     } else { #ok(r1) },
   }
@@ -253,40 +253,48 @@ local verify_dag_schedule_node(
   if fork_mode == #guarded && derived_cryptosafe_node_is_cryptosafe(derived_cs, m, nid, ch_ids) {
     #err(#cryptosafeViolation(nid, "dynamic ForkGuard on DagSchedule forbidden inside @cryptosafe"))
   } else {
-    n = plan.chunks.len;
-    match validate_dag_acyclic_and_transitive_reduced(schedule_idx, n, plan.edges) {
-      #err(e) -> #err(#invalidZir(e)),
-      _ -> {
-        def_edge = DagChunkEdge(from_chunk: 0, to_chunk: 0);
-        heft_err = loop ei {
-          initial .he: #ok | #err(ParForkVerifyError) = #ok;
-          while ei < plan.edges.len && match he { #ok -> true, #err(_) -> false };
-          edge = plan.edges[ei] else #outOfBounds -> def_edge;
-          cu = plan.chunks[edge.from_chunk] else #outOfBounds -> def_chunk_meta();
-          cv = plan.chunks[edge.to_chunk] else #outOfBounds -> def_chunk_meta();
-          if cu.heft_rank < cv.heft_rank {
-            he' = #err(
-              #dagOrderViolation(
-                schedule_idx,
-                "HEFT upward rank must be non-increasing along every directed edge",
-              ),
-            );
-          };
-        }.he;
-        match heft_err {
-          #err(e) -> #err(e),
-          #ok -> {
-            trace_res = if rank_count > 0 {
-              verify_dag_trace_order(m, schedule_idx, plan, rank_by_val)
-            } else { #ok };
-            match trace_res {
+    arm_check: #ok | #err(ParForkVerifyError) = if fork_mode != #inline {
+      verify_cancellable_arms(m, nid, ch_ids)
+    } else { #ok };
+    match arm_check {
+      #err(e) -> #err(e),
+      #ok -> {
+        n = plan.chunks.len;
+        match validate_dag_acyclic_and_transitive_reduced(schedule_idx, n, plan.edges) {
+          #err(e) -> #err(#invalidZir(e)),
+          _ -> {
+            def_edge = DagChunkEdge(from_chunk: 0, to_chunk: 0);
+            heft_err = loop ei {
+              initial .he: #ok | #err(ParForkVerifyError) = #ok;
+              while ei < plan.edges.len && match he { #ok -> true, #err(_) -> false };
+              edge = plan.edges[ei] else #outOfBounds -> def_edge;
+              cu = plan.chunks[edge.from_chunk] else #outOfBounds -> def_chunk_meta();
+              cv = plan.chunks[edge.to_chunk] else #outOfBounds -> def_chunk_meta();
+              if cu.heft_rank < cv.heft_rank {
+                he' = #err(
+                  #dagOrderViolation(
+                    schedule_idx,
+                    "HEFT upward rank must be non-increasing along every directed edge",
+                  ),
+                );
+              };
+            }.he;
+            match heft_err {
               #err(e) -> #err(e),
-              #ok -> #ok(
-                r1 with {
-                  dag_chunks_verified = r1.dag_chunks_verified + n,
-                  dag_edges_verified = r1.dag_edges_verified + plan.edges.len,
-                },
-              ),
+              #ok -> {
+                trace_res = if rank_count > 0 {
+                  verify_dag_trace_order(m, schedule_idx, plan, rank_by_val)
+                } else { #ok };
+                match trace_res {
+                  #err(e) -> #err(e),
+                  #ok -> #ok(
+                    r1 with {
+                      dag_chunks_verified = r1.dag_chunks_verified + n,
+                      dag_edges_verified = r1.dag_edges_verified + plan.edges.len,
+                    },
+                  ),
+                }
+              },
             }
           },
         }

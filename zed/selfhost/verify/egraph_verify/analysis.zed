@@ -115,8 +115,9 @@ local node_base_flags(node: CertNode, s_idx: CertSort) -> NodeBaseFlags {
   nonfin = match node {
     #cnConstF64(bits) -> !f64_bits_is_finite(bits),
     #cnConstF32(bits) -> !f32_bits_is_finite(bits),
+    #cnVar(_) -> cert_sort_is_float(s_idx),
     #cnUnary(u) -> match u.op { #cuExp -> true, #cuLog -> true, _ -> false },
-    #cnOp(o) -> o.tag == 4100,
+    #cnOp(_) -> flt,
     _ -> false,
   };
   wipe = match node { #cnUnary(u) -> match u.op { #cuWipe -> true, _ -> false }, _ -> false };
@@ -180,11 +181,16 @@ local derive_term_facts(
       cs_nf' = cs_nf || get_bool(nonfin, ci, false);
       cs_wipe' = cs_wipe || get_bool(wipe, ci, false);
     };
-    is_div = match node { #cnBinary(b) -> match b.op { #cbDiv -> true, _ -> false }, _ -> false };
+    is_nonfin_op = match node {
+      #cnBinary(b) -> match b.op { #cbDiv -> true, #cbSub -> true, _ -> false },
+      #cnAcMulti(a) -> match a.op { #caAdd -> true, #caMul -> true, _ -> false },
+      #cnOp(_) -> true,
+      _ -> false,
+    };
     sec' = set_secret(sec, idx, agg.cs_sec);
     tot' = tot.push(node_totality(cert.terms, node, agg.cs_tot, cert_sort_is_float(s_idx)));
     flt' = set_bool(flt, idx, agg.cs_flt);
-    nonfin' = set_bool(nonfin, idx, agg.cs_nf || agg.cs_flt && is_div);
+    nonfin' = set_bool(nonfin, idx, agg.cs_nf || agg.cs_flt && is_nonfin_op);
     wipe' = set_bool(wipe, idx, agg.cs_wipe);
   };
   TermAnalysis(

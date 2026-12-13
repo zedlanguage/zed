@@ -198,8 +198,8 @@ local snapshot_theta_iter_exit(eng0: MixEngine, st: ThetaUnrollState) -> (MixEng
         eng_get_const(eng0, cont_vid)
       } else { #none };
       (e1, cont_ssa) = match cont_const {
-        #none -> eng_materialize_val(eng0, cont_vid, st.dst_region, st.span),
-        _ -> (eng0, -1),
+        #bool(_) -> (eng0, -1),
+        _ -> eng_materialize_val(eng0, cont_vid, st.dst_region, st.span),
       };
       res = loop i {
         initial .e = e1;

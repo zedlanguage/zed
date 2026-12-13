@@ -169,8 +169,11 @@ emit_pow_node(
   span: Span,
 ) -> (ModuleBuilder, int, SymRefusal) {
   va = lowered.get(lhs) else #notFound -> 0;
+  is_float = match fact.ty { #f64 -> true, #f32 -> true, _ -> false };
   match exact_int_exp(arena, rhs) {
-    #some(exp) -> if exp >= 2 && exp <= 16 { emit_small_pow_mul(b, rid, va, exp, fact, span) } else {
+    #some(exp) -> if !is_float && exp >= 2 && exp <= 16 {
+      emit_small_pow_mul(b, rid, va, exp, fact, span)
+    } else {
       match builder_emit_const(b, rid, #int(exp), edge_fact_typed(#int), span) {
         #err(ze) -> (b, 0, ref_invalid_zir(zir_error_show(ze))),
         (b1, _, vb_int) -> emit_prim_one(b1, rid, #pow, [va, vb_int], fact, span),

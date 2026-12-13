@@ -423,27 +423,18 @@ local record_theta_array_set(inputs: [int], out: int, frame: ThetaFrame, arena: 
 /// Executes symbolic transfer for one `NodeKind::Prim` inside a `Theta` region.
 ///
 /// Mirrors `crates/zed-verify/src/termination_zir_theta.rs::step_theta_prim`.
-///
-/// ## Params
-/// - [op]: primitive ZIR op.
-/// - [inputs]: operand SSA value ids.
-/// - [outputs]: output SSA value ids.
-/// - [frame]: active `Theta` frame.
-/// - [arena]: affine expression arena.
-///
-/// ## Returns
-/// [StepPrimRes] carrying updated frame and affine arena.
 step_theta_prim(
   op: PrimOp,
   inputs: [int],
   outputs: [int],
+  non_int: bool,
   frame: ThetaFrame,
   arena: AffineArena,
 ) -> StepPrimRes {
   if outputs.len == 0 { StepPrimRes(frame:, arena:) } else {
     out = get_int(outputs, 0, -1);
     em = eval_prim_model(op, inputs, frame.models, arena);
-    f1 = if em.model.has {
+    f1 = if !non_int && em.model.has {
       theta_frame_with_models(frame, val_models_insert(frame.models, out, em.model.val))
     } else { frame };
     // Dispatch tracked array, monotone fixpoint, boolean, and comparison primitives.
@@ -479,16 +470,8 @@ step_theta_prim(
         theta_frame_with_preds(f1, bool_preds_insert(f1.bool_preds, out, #bpAnd([p0, p1])))
       } else { f1 },
       _ -> {
-        is_cmp = match op {
-          #eq -> true,
-          #ne -> true,
-          #lt -> true,
-          #le -> true,
-          #gt -> true,
-          #ge -> true,
-          _ -> false,
-        };
-        if is_cmp && inputs.len == 2 {
+        is_cmp = match op { (#eq | #ne | #lt | #le | #gt | #ge) -> true, _ -> false };
+        if is_cmp && inputs.len == 2 && !non_int {
           cr = build_theta_cmp_pred(op, get_int(inputs, 0, -1), get_int(inputs, 1, -1), f1, em.arena);
           theta_frame_with_preds(cr.frame, bool_preds_insert(cr.frame.bool_preds, out, cr.pred))
         } else { f1 }
