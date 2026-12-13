@@ -761,15 +761,23 @@ fn wave_o16_large_record_heap_pairs_and_rope_bytes_len() {
     let (c, a) = (&raw mut ctx, &raw const at);
     // SAFETY: `c` and `a` are valid live pointers for this test.
     unsafe {
-        // 17-field record exercises SmallPairsBuf::Heap + fallback unpack_record_pairs.
+        // 17-field UNSORTED record forces alloc_record_sorted_owned -> Ok(None) -> SmallPairsBuf::Heap.
         let mut items = Vec::with_capacity(34);
         for k in 0u32..17 {
-            items.push(Word::atom(100 + k));
+            items.push(Word::atom(100 + (16 - k)));
             items.push(Word::int(i64::from(k)));
         }
         let rec17 = zed_jit_record_make_owned(c, a, items.as_ptr(), items.len());
         assert!(rec17.is_heap_ptr());
         let _ = (*c).heap.dec_rc(rec17);
+        // Sorted 2-field record under 0-byte heap budget hits Err(OutOfMemory) -> alloc_failed.
+        let mut oom_ctx = RtContext::new(0);
+        let oc = &raw mut oom_ctx;
+        let sorted = [Word::atom(10), Word::int(1), Word::atom(20), Word::int(2)];
+        assert_eq!(
+            zed_jit_record_make_owned(oc, a, sorted.as_ptr(), sorted.len()),
+            Word::atom(at.alloc_failed)
+        );
         // Duplicate key triggers alloc_record_sorted_owned -> Ok(None) -> unpack_record_pairs.
         let dup = [Word::atom(20), Word::int(1), Word::atom(20), Word::int(2)];
         let rec_dup = zed_jit_record_make_owned(c, a, dup.as_ptr(), dup.len());
