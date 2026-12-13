@@ -863,6 +863,15 @@ fn guard_ad_opt_and_cryptosafe_edge_coverage() {
     assert!(super::guard::validate_cryptosafe_entries(&m).is_err());
     m.cryptosafe_funcs = vec![FuncId(0)];
     assert!(super::guard::validate_cryptosafe_entries(&m).is_ok());
+    let mut bad = broken(m.clone());
+    bad.ad_sites = vec![mk_site(true, false)];
+    bad.cryptosafe_funcs.clear();
+    assert!(super::guard::run_ad_opt_pass(&bad, &mut rep).is_err());
+    let mut rc = zed_zir::plan_module_rc(&m).unwrap();
+    assert!(
+        super::guard::run_contify_scc_pass(&mut bad, &mut rc, &unit.interner, true, &mut rep)
+            .is_err()
+    );
     assert!(!rep.to_string().is_empty());
     rep.skipped = Some("test");
     assert!(rep.to_string().contains("skipped=test"));
