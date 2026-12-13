@@ -474,6 +474,15 @@ impl RtHeap {
             ObjTag::BytesSlice => {
                 push(self.bytes_slice_body_ref(ptr).buf, out);
             }
+            ObjTag::FlatMap => {
+                let cap = Self::header_cap_raw(ptr) as usize;
+                for slot in self.flat_map_slots_raw(ptr, cap) {
+                    if slot.hash != 0 {
+                        push(slot.key, out);
+                        push(slot.val, out);
+                    }
+                }
+            }
         }
     }
 }

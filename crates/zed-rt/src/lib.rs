@@ -127,6 +127,8 @@ pub mod join;
 mod keypath_fmt;
 mod keypath_shard;
 pub mod limits;
+pub mod map_fast;
+mod map_fast_hash;
 pub mod memo;
 pub mod objects;
 pub mod owned;
@@ -233,6 +235,8 @@ mod wavefront_tile;
 pub mod word;
 pub mod word_cmp;
 mod word_cmp_key;
+mod word_cmp_leaf;
+mod word_small;
 mod worker_env;
 pub mod zset;
 mod zset_altneu;
@@ -250,6 +254,7 @@ pub use abi_rpc_split::{
     RT_RPC_VERSION, RtRpcClient, RtRpcError, RtRpcFrame, RtRpcLoopbackServer, RtRpcPipeClient,
     RtRpcTcpClient, rt_decode_rpc_frame, rt_encode_rpc_frame, rt_rpc_frame_checksum,
 };
+pub use bytes::BytesView;
 pub use cancel_group::{
     CancelGroup, CancelToken, ParBoolLaneResult, ParBoolOutcome, RtParBoolOp, TaskPriority,
     eval_par_bool_parallel, eval_par_bool_serial, eval_par_bool_with_group,
@@ -344,6 +349,7 @@ pub use iter_drop::{
     exit_reclaim_raw, layout_on_cycle,
 };
 pub use limits::{LimitError, LimitTracker, MainLimits};
+pub use map_fast::FlatMapSlot;
 pub use memo::{
     ArenaPolicy, ConcurrentHit, ConcurrentInsertOutcome, ConcurrentMemoArena, CutoffResult,
     FactAddr, FactDomain, FactHasher, KeyCoordinate, MemoArena, MemoCallInput, MemoContextId,
@@ -455,7 +461,7 @@ pub use user_grammar_rt::{
     serialize_bytes as rt_grammar_serialize_bytes, serialize_text as rt_grammar_serialize_text,
 };
 pub use wavefront::*;
-pub use word::{CANON_NAN_BITS, Word, builtin_atom, tag};
+pub use word::{CANON_NAN_BITS, SMALL_INLINE_CAP, Word, builtin_atom, tag};
 pub use zset::{
     AltNeu, AltNeuInput, CanonF64, FloatFoldPolicy, ZArrangement, ZBatch, ZEntry, ZFloatTree,
     ZSetError, altneu_join_k_delta, altneu_join2_delta, altneu_join3_delta,

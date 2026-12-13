@@ -450,7 +450,7 @@ pub(crate) unsafe fn word_len_u128(
                 c.heap.rope_char_len(word).ok().map(|v| v as u128)
             }
             ObjTag::BytesSlice => c.heap.bytes_len(word).ok().map(|v| v as u128),
-            ObjTag::PMap => c.heap.pmap_len(word).ok().map(u128::from),
+            ObjTag::PMap | ObjTag::FlatMap => c.heap.pmap_len(word).ok().map(u128::from),
             ObjTag::PSet => c.heap.pset_len(word).ok().map(u128::from),
             ObjTag::Range => c.heap.range_len(word).ok().flatten(),
             ObjTag::IntervalSet => c.heap.interval_set_total_len(word).ok(),

@@ -14,7 +14,10 @@ fn compare_releases_heap_results_on_missing_native_target() {
     let name = unit.interner.get("words").unwrap();
     let rt = RtContext::new(64);
     let mut owner = RtContext::new(64);
-    let foreign = owner.heap.alloc_rope_str_owned("foreign").unwrap();
+    let foreign = owner
+        .heap
+        .alloc_rope_str_owned("foreign-heap-rope-payload")
+        .unwrap();
     let number = zed_rt::OwnedWord::int(1);
     assert!(compare_values(&rt, &unit, &foreign, &number, "bad actual").is_err());
     assert!(compare_values(&rt, &unit, &number, &foreign, "bad expected").is_err());
@@ -85,8 +88,14 @@ fn a_foreign_word_does_not_prevent_releasing_its_companion() {
     let mut owner = RtContext::new(64);
     let mut rt = RtContext::new(64);
     for swap in [false, true] {
-        let foreign = owner.heap.alloc_rope_str_owned("foreign").unwrap();
-        let local = rt.heap.alloc_rope_str_owned("local").unwrap();
+        let foreign = owner
+            .heap
+            .alloc_rope_str_owned("foreign-heap-rope-payload")
+            .unwrap();
+        let local = rt
+            .heap
+            .alloc_rope_str_owned("local-heap-rope-payload")
+            .unwrap();
         let mut pair = [foreign, local];
         if swap {
             pair.swap(0, 1);

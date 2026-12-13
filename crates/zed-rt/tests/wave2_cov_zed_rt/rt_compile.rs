@@ -29,7 +29,7 @@ unsafe extern "C" fn target_sum_trampoline(
     for &w in args {
         if let Some(n) = w.as_int() {
             sum += n;
-        } else if w.is_heap_ptr() {
+        } else if w.is_heap_ptr() || w.is_small_str() {
             // SAFETY: `w` is an owned live heap word transferred into this trampoline.
             if let Ok(s) = unsafe { c.heap.rope_to_string(w) } {
                 sum += s.len() as i64;
@@ -96,7 +96,7 @@ impl RtCompileHost for MockHost {
         for a in dyn_args {
             if let Some(n) = a.as_raw_word().as_int() {
                 total += n;
-            } else if a.as_raw_word().is_heap_ptr() {
+            } else if a.as_raw_word().is_heap_ptr() || a.as_raw_word().is_small_str() {
                 // SAFETY: `a` is a live `OwnedWord` on `ctx.heap`.
                 if let Ok(s) = unsafe { ctx.heap.rope_to_string(a.as_raw_word()) } {
                     total += s.len() as i64;
@@ -609,7 +609,7 @@ fn rt_compile_host_and_partial_trampolines_full_paths() -> TestRes {
     let rt_target =
         rctx.heap
             .alloc_closure_owned(target_sum_trampoline as *const () as usize, 2, &[])?;
-    let sat_rope = rctx.heap.alloc_rope_str_owned("sat")?;
+    let sat_rope = rctx.heap.alloc_rope_str_owned("sat-heap-saturated-rope")?;
     let b_args = [
         Word::int(10),
         Word::int(10),

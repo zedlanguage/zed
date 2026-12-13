@@ -310,7 +310,7 @@ unsafe fn push_word_children(ctx: &RtContext, tag: ObjTag, w: Word, stack: &mut 
                     push_if_heap(f.value, stack);
                 }
             }
-            ObjTag::PMap => {
+            ObjTag::PMap | ObjTag::FlatMap => {
                 for (k, v) in ctx.heap.pmap_entries(w).unwrap_or_default() {
                     push_if_heap(k, stack);
                     push_if_heap(v, stack);

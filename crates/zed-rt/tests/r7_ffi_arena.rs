@@ -191,7 +191,9 @@ fn roundtrip_all_value_kinds_and_zero_leak() {
 #[test]
 fn deep_diamond_dag_2_pow_30_preserves_sharing_and_o1_free() {
     let mut src = RtHeap::new();
-    let mut cur = src.alloc_rope_str_owned("shared-leaf").expect("leaf");
+    let mut cur = src
+        .alloc_rope_str_owned("shared-heap-leaf-payload")
+        .expect("leaf");
     for _ in 0..30 {
         let next = src.alloc_tuple_owned(&[&cur, &cur]).expect("diamond level");
         src.release(cur).expect("release prev");
@@ -237,7 +239,9 @@ fn deep_diamond_dag_2_pow_30_preserves_sharing_and_o1_free() {
 fn encode_rejections_limits_and_hashmap_growth() {
     let mut h1 = RtHeap::new();
     let h2 = RtHeap::new();
-    let s1 = h1.alloc_rope_str_owned("cross").expect("s1");
+    let s1 = h1
+        .alloc_rope_str_owned("cross-heap-arena-rope")
+        .expect("s1");
     let s1_ref = s1.as_ref(&h1).expect("s1 ref");
     assert!(matches!(
         encode_dag_arena(&h2, s1_ref, &FfiArenaLimits::DEFAULT),
@@ -345,7 +349,10 @@ fn encode_rejections_limits_and_hashmap_growth() {
     // Wide DAG (> 160 distinct shared nodes) forces U64NodeMap growth + rehash.
     let mut wide_nodes = Vec::with_capacity(160);
     for i in 0..160 {
-        wide_nodes.push(h1.alloc_rope_str_owned(&format!("n-{i}")).expect("wide"));
+        wide_nodes.push(
+            h1.alloc_rope_str_owned(&format!("wide-dag-heap-node-{i:04}"))
+                .expect("wide"),
+        );
     }
     let mut wide_refs = Vec::with_capacity(320);
     for n in &wide_nodes {

@@ -211,9 +211,11 @@ pub(crate) unsafe fn matches_carrier(ctx: &RtContext, code: u8, word: Word) -> b
             4 => word.is_f64(),
             5 => is_rope(ctx, word),
             6 => {
-                ctx.heap
-                    .header(word)
-                    .is_ok_and(|h| matches!(h.tag, ObjTag::BytesBuf | ObjTag::BytesSlice))
+                word.is_small_bytes()
+                    || ctx
+                        .heap
+                        .header(word)
+                        .is_ok_and(|h| matches!(h.tag, ObjTag::BytesBuf | ObjTag::BytesSlice))
                     || ctx
                         .heap
                         .atom_payload_parts(word)
@@ -230,7 +232,10 @@ pub(crate) unsafe fn matches_carrier(ctx: &RtContext, code: u8, word: Word) -> b
                 )
             }),
             8 => ctx.heap.header(word).is_ok_and(|h| h.tag == ObjTag::PSet),
-            9 => ctx.heap.header(word).is_ok_and(|h| h.tag == ObjTag::PMap),
+            9 => ctx
+                .heap
+                .header(word)
+                .is_ok_and(|h| matches!(h.tag, ObjTag::PMap | ObjTag::FlatMap)),
             10 => ctx.heap.header(word).is_ok_and(|h| h.tag == ObjTag::Range),
             11 => ctx
                 .heap

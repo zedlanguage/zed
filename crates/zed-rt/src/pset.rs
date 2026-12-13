@@ -99,7 +99,7 @@ impl RtHeap {
         self.tree_wrapper_combine(ObjTag::PSet, CombineOp::Diff, a, b)
     }
 
-    /// Persistent `O(log n)` key-range slice on `PMap` reusing intact interior subtrees.
+    /// Persistent `O(log n)` key-range slice on `PMap` (or materialized `FlatMap`).
     pub(crate) fn pmap_slice_by_key_inner(
         &mut self,
         map: Word,
@@ -107,6 +107,12 @@ impl RtHeap {
         hi_opt: Option<Word>,
         inclusive_hi: bool,
     ) -> Result<Word, RtError> {
+        if self.is_flat_map_word(map) {
+            let pmap = self.flat_map_to_pmap_inner(map)?;
+            let res = self.tree_wrapper_slice_by_key(ObjTag::PMap, pmap, lo, hi_opt, inclusive_hi);
+            self.release_live(pmap);
+            return res;
+        }
         self.tree_wrapper_slice_by_key(ObjTag::PMap, map, lo, hi_opt, inclusive_hi)
     }
 

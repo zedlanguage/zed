@@ -15,6 +15,7 @@ import rt.heap_tags.{
   obj_tag_closure,
   obj_tag_flat_f64,
   obj_tag_flat_i64,
+  obj_tag_flat_map,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pmap,
@@ -28,6 +29,8 @@ import rt.heap_tags.{
 };
 
 import rt.word.{Word, word_is_scalar, word_unit};
+
+import rt.word_small.{word_is_small_bytes, word_is_small_str};
 
 import rt.word_atoms.{mask_u64, tag_atom, tag_bool, tag_f64, tag_heap_ptr, tag_int, tag_unit};
 
@@ -192,11 +195,11 @@ norm_ptr_pair_key(a: int, b: int) -> int {
 ///
 /// ## Returns
 /// Rank integer in `[0, 13]`.
-tag_rank(w: Word, heap_tag: int) -> int = if w.tag == tag_unit() { 0 } else if w.tag == tag_bool() {
-  1
-} else if w.tag == tag_int() { 2 } else if w.tag == tag_f64() { 3 } else if w.tag == tag_atom() {
-  4
-} else if w.tag == tag_heap_ptr() {
+tag_rank(w: Word, heap_tag: int) -> int = if word_is_small_str(w) { 5 } else if word_is_small_bytes(w) {
+  6
+} else if w.tag == tag_unit() { 0 } else if w.tag == tag_bool() { 1 } else if w.tag == tag_int() {
+  2
+} else if w.tag == tag_f64() { 3 } else if w.tag == tag_atom() { 4 } else if w.tag == tag_heap_ptr() {
   if heap_tag == obj_tag_bigint() { 2 } else if heap_tag == obj_tag_atom_payload() { 4 } else if heap_tag
     == obj_tag_rope_leaf()
     || heap_tag == obj_tag_rope_concat() { 5 } else if heap_tag == obj_tag_bytes_buf()
@@ -207,7 +210,8 @@ tag_rank(w: Word, heap_tag: int) -> int = if w.tag == tag_unit() { 0 } else if w
     || heap_tag == obj_tag_pvec_root()
     || heap_tag == obj_tag_pam_seq() { 8 } else if heap_tag == obj_tag_record() { 9 } else if heap_tag
     == obj_tag_pmap()
-    || heap_tag == obj_tag_pset() { 10 } else if heap_tag == obj_tag_interval_set() { 11 } else { 12 }
+    || heap_tag == obj_tag_pset()
+    || heap_tag == obj_tag_flat_map() { 10 } else if heap_tag == obj_tag_interval_set() { 11 } else { 12 }
 } else { 13 };
 
 /// Returns `true` iff [tag] is a leaf orderable object tag containing zero child closures.

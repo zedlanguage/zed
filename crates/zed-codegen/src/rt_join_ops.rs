@@ -408,7 +408,10 @@ pub(crate) unsafe extern "C" fn zed_jit_join_diff_owned(
 unsafe fn ensure_pmap(c: &mut RtContext, w: Word) -> Result<(Word, bool), ConvErr> {
     // SAFETY: Caller guarantees `w` is live in `c.heap`.
     unsafe {
-        if c.heap.header(w).map_err(|_| ConvErr::TypeMismatch)?.tag == ObjTag::PMap {
+        if matches!(
+            c.heap.header(w).map_err(|_| ConvErr::TypeMismatch)?.tag,
+            ObjTag::PMap | ObjTag::FlatMap
+        ) {
             return Ok((w, false));
         }
         let kvs = extract_sorted_kv_res(c, w)?;

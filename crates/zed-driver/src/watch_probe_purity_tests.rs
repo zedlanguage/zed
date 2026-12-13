@@ -171,7 +171,10 @@ fn promote_probe_covers_all_rejection_and_splice_forms() {
 
     let mut rt_a = RtContext::new(DEFAULT_STACK_LIMIT);
     let mut rt_b = RtContext::new(DEFAULT_STACK_LIMIT);
-    let foreign_w = rt_b.heap.alloc_rope_str_owned("foreign").expect("alloc b");
+    let foreign_w = rt_b
+        .heap
+        .alloc_rope_str_owned("foreign-heap-rope-payload")
+        .expect("alloc b");
     assert!(matches!(
         finalize_probe_result(&mut rt_a, foreign_w, &interner, 2),
         Err(WatchProbeError::EvalError { line: 2, .. })
@@ -181,7 +184,7 @@ fn promote_probe_covers_all_rejection_and_splice_forms() {
     let w_ret = rt_leak.heap.alloc_rope_str_owned("ret").expect("alloc ret");
     let leaked = rt_leak
         .heap
-        .alloc_rope_str_owned("leak")
+        .alloc_rope_str_owned("leak-heap-rope-payload")
         .expect("alloc leak");
     assert!(matches!(
         finalize_probe_result(&mut rt_leak, w_ret, &interner, 3),

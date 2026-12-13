@@ -475,26 +475,18 @@ mod tests {
         let cloned = materialize_word(&mut h2, snapped);
         assert_eq!(h2.interval_set_count_inner(cloned).ok(), Some(2));
         assert_eq!(h2.interval_set_total_len_inner(cloned).ok(), Some(22));
-        let bytes = h1.alloc_bytes(b"interval").expect("byte slice");
+        let bytes = h1.alloc_bytes(b"interval-backing-buf").expect("byte slice");
         let buf = h1.bytes_backing_word_inner(bytes).expect("backing buffer");
         let cloned_bytes = materialize_word(&mut h2, snapshot_word(&h1, buf));
-        assert_eq!(
-            h2.bytes_as_slice_inner(cloned_bytes).ok(),
-            Some(b"interval".as_slice())
-        );
+        let raw_b = h2.bytes_as_slice_inner(cloned_bytes).ok();
+        assert_eq!(raw_b.as_deref(), Some(b"interval-backing-buf".as_slice()));
         let pam = h1.alloc_pam_seq_empty().expect("empty sequence");
         let cloned_pam = materialize_word(&mut h2, snapshot_word(&h1, pam));
-        assert_eq!(
-            h2.pam_seq_to_vec_inner(cloned_pam)
-                .expect("cloned sequence"),
-            Vec::<Word>::new()
-        );
-        for word in [w, bytes, pam] {
-            h1.release_live(word);
-        }
-        for word in [cloned, cloned_bytes, cloned_pam] {
-            h2.release_live(word);
-        }
+        assert!(h2.pam_seq_to_vec_inner(cloned_pam).expect("seq").is_empty());
+        [w, bytes, pam].into_iter().for_each(|x| h1.release_live(x));
+        [cloned, cloned_bytes, cloned_pam]
+            .into_iter()
+            .for_each(|x| h2.release_live(x));
         assert_eq!((h1.live_objects(), h2.live_objects()), (0, 0));
     }
 }

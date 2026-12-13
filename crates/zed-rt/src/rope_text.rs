@@ -140,8 +140,9 @@ mod tests {
 
         // Tight heap budget lets initial strings allocate, then fails mid-split with zero leaks.
         let mut tight = RtHeap::with_memory_limit(1024);
-        let long_csv = "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z";
-        let ts = tight.alloc_rope_str(long_csv).unwrap_or(bad);
+        let seg = "0123456789abcdef";
+        let long_csv = vec![seg; 24].join(",");
+        let ts = tight.alloc_rope_str(&long_csv).unwrap_or(bad);
         let tsep = tight.alloc_rope_str(",").unwrap_or(bad);
         let tempty = tight.alloc_rope_str("").unwrap_or(bad);
         assert_ne!(ts, bad);

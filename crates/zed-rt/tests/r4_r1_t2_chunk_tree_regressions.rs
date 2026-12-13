@@ -93,7 +93,7 @@ fn build_deep_chunk_tree(
 fn shrink_headroom(heap: &mut RtHeap, target_rem: usize) -> Vec<Word> {
     let mut pads = Vec::new();
     while heap.remaining_budget().unwrap_or(0) > target_rem {
-        let Ok(w) = heap.alloc_bytes(&[0u8; 1]) else {
+        let Ok(w) = heap.alloc_bigint(1, &[1]) else {
             break;
         };
         pads.push(w);

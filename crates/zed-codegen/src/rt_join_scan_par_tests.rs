@@ -632,7 +632,10 @@ unsafe extern "C" fn tramp_fallback_probe(
             // 13: FSM/OrAnd returns non-bool / user atom when disallowed
             13 => Word::atom(100),
             // 14: FSM returns heap rope (non-scalar)
-            14 => c.heap.alloc_rope_str("heap-state").unwrap_or(Word::unit()),
+            14 => c
+                .heap
+                .alloc_rope_str("heap-state-non-scalar")
+                .unwrap_or(Word::unit()),
             // 15: FSM state growth: 0 -> 1 -> 2 -> 3 (exceeds max_states = 2)
             15 => Word::int((sv + 1) % 4),
             // 99: FSM with non-scalar element (rope elem): 0 -> 1 -> 0
@@ -668,7 +671,7 @@ fn r3_29_parallel_scan_defensive_fallbacks_and_edge_branches()
         let clo = ctx
             .heap
             .alloc_closure(tramp_fallback_probe as *const () as usize, 2, &[])?;
-        let rope = ctx.heap.alloc_rope_str("elem-or-init")?;
+        let rope = ctx.heap.alloc_rope_str("elem-or-init-heap-rope")?;
 
         // 1. Direct fast-scan fallbacks: user atom elem, unknown fast_op, bad elem/init type,
         //    init combine overflow, and i64 add/mul overflow.

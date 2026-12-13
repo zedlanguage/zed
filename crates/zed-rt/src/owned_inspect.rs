@@ -6,19 +6,17 @@
 use std::cmp::Ordering;
 use std::marker::PhantomData;
 
+use crate::bytes::BytesView;
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::RangeBody;
 use crate::interval_set::RtInterval;
 use crate::owned::WordRef;
-use crate::word::{Word, tag};
+use crate::word::Word;
 
 impl<'a> WordRef<'a> {
     /// Creates a [`WordRef`] for an immediate scalar value (valid for any heap borrow).
     pub fn from_scalar(_heap: &'a RtHeap, word: Word) -> Result<Self, RtError> {
-        if !matches!(
-            word.tag(),
-            tag::UNIT | tag::BOOL | tag::INT | tag::F64 | tag::ATOM
-        ) {
+        if !word.is_valid_scalar() {
             return Err(RtError::RefCount {
                 reason: "cannot wrap raw heap pointer or unknown tag as scalar WordRef",
             });
@@ -95,6 +93,18 @@ impl<'a> WordRef<'a> {
     #[must_use]
     pub const fn is_atom(self) -> bool {
         self.word.is_atom()
+    }
+
+    /// Returns `true` if this value is an inline `SmallString` (`0..=14` UTF-8 bytes).
+    #[must_use]
+    pub const fn is_small_str(self) -> bool {
+        self.word.is_small_str()
+    }
+
+    /// Returns `true` if this value is an inline `SmallBytes` (`0..=14` bytes).
+    #[must_use]
+    pub const fn is_small_bytes(self) -> bool {
+        self.word.is_small_bytes()
     }
 
     /// Returns `true` if this value references an RC-managed heap object.
@@ -228,8 +238,8 @@ impl RtHeap {
             .collect())
     }
 
-    /// Returns the borrowed byte slice view of a `BytesSlice` referenced by `word`.
-    pub fn inspect_bytes<'a>(&'a self, word: WordRef<'a>) -> Result<&'a [u8], RtError> {
+    /// Returns the borrowed or inline byte view of a `SmallBytes` / `BytesSlice` referenced by `word`.
+    pub fn inspect_bytes<'a>(&'a self, word: WordRef<'a>) -> Result<BytesView<'a>, RtError> {
         let w = self.check_ref(word)?;
         self.bytes_as_slice_inner(w)
     }

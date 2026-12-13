@@ -175,8 +175,8 @@ fn check_less_fails_closed_on_duplicate_and_as_ref_error() -> Result<(), Box<dyn
 {
     let mut heap_a = RtHeap::new();
     let mut heap_b = RtHeap::new();
-    let w0 = heap_a.alloc_rope_str_owned("alpha")?;
-    let w1 = heap_b.alloc_rope_str_owned("beta")?;
+    let w0 = heap_a.alloc_rope_str_owned("alpha-heap-owned-key")?;
+    let w1 = heap_b.alloc_rope_str_owned("beta-heap-owned-key")?;
     let nodes = [w0, w1];
     let meta = [(0usize, 32u64), (0usize, 32u64)];
     let mut budget = KeyOrderBudget::new(&FfiArenaLimits::DEFAULT);

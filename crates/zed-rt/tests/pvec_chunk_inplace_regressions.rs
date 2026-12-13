@@ -238,7 +238,7 @@ fn run_chunk_op_oom_probe(extra: usize, mode: u8) -> Result<bool, RtError> {
         let elem = h.alloc_rope_str("oom-chunk")?;
         let mut pads = Vec::new();
         while h.remaining_budget().unwrap_or(0) > extra {
-            let Ok(p) = h.alloc_bytes(&[0u8; 1]) else {
+            let Ok(p) = h.alloc_bigint(1, &[1]) else {
                 break;
             };
             pads.push(p);
@@ -354,7 +354,7 @@ fn chunk_unique_radix_growth_and_oom_restitutes() -> TestRes {
             let elem = h.alloc_rope_str("grow-oom")?;
             let mut pads = Vec::new();
             while h.remaining_budget().unwrap_or(0) > extra {
-                let Ok(p) = h.alloc_bytes(&[0u8; 1]) else {
+                let Ok(p) = h.alloc_bigint(1, &[1]) else {
                     break;
                 };
                 pads.push(p);

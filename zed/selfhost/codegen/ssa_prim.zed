@@ -35,6 +35,10 @@ import codegen.ssa_restitute_ops.{has_dismantle_take};
 
 import intern.interner.{sym_id};
 
+import rt.text_ws.{utf8_bytes};
+
+import rt.word_small.{word_small_bytes, word_small_str_from_bytes};
+
 import zir.bytes.{int_fits_i64};
 
 import zir.ir.{ZirModule, zir_const_val};
@@ -152,15 +156,29 @@ emit_const(f: IrFunc, zir: ZirModule, ctx_reg: int, atoms_reg: int, cid: ConstId
         (f1, r) = p;
         #ok(convert_repr_ir(f1, #atomReg(r), repr))
       },
-      #str(_) -> {
-        pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], cid, "zed_jit_const_str", 2);
-        (f1, rs) = pc;
-        #ok(unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, repr))
+      #str(s) -> match word_small_str_from_bytes(utf8_bytes(s)) {
+        #none -> {
+          pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], cid, "zed_jit_const_str", 2);
+          (f1, rs) = pc;
+          #ok(unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, repr))
+        },
+        w -> {
+          (f1, tr) = ir_iconst(f, #i64, w.tag);
+          (f2, pr) = ir_iconst(f1, #i64, w.payload);
+          #ok(unbox_from_word_ir(f2, tr, pr, repr))
+        },
       },
-      #bytes(_) -> {
-        pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], cid, "zed_jit_const_bytes", 2);
-        (f1, rs) = pc;
-        #ok(unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, repr))
+      #bytes(bs) -> match word_small_bytes(bs) {
+        #none -> {
+          pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], cid, "zed_jit_const_bytes", 2);
+          (f1, rs) = pc;
+          #ok(unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, repr))
+        },
+        w -> {
+          (f1, tr) = ir_iconst(f, #i64, w.tag);
+          (f2, pr) = ir_iconst(f1, #i64, w.payload);
+          #ok(unbox_from_word_ir(f2, tr, pr, repr))
+        },
       },
       #rat(_) -> {
         pc = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], cid, "zed_jit_const_rat", 2);
@@ -169,6 +187,50 @@ emit_const(f: IrFunc, zir: ZirModule, ctx_reg: int, atoms_reg: int, cid: ConstId
       },
     },
   }
+}
+
+/// Emits branchless inline Euclidean `i64` division (`sdiv` + `srem` + Euclidean adjustment).
+///
+/// Mirrors `crates/zed-codegen/src/ssa_prim_euclid.rs::emit_inline_euclid_div` 1-to-1.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [a_reg]: Dividend `i64` register.
+/// - [b_reg]: Proven non-zero, non-overflowing divisor `i64` register.
+///
+/// ## Returns
+/// Pair `(updated_func, quotient_reg)`.
+local emit_inline_euclid_div_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, int) {
+  (f1, q) = ir_emit1(f, "sdiv", #i64, [a_reg, b_reg], 0, "");
+  (f1b, qb) = ir_emit1(f1, "imul", #i64, [q, b_reg], 0, "");
+  (f2, r) = ir_emit1(f1b, "isub", #i64, [a_reg, qb], 0, "");
+  (f3, zero) = ir_iconst(f2, #i64, 0);
+  (f4, r_neg) = ir_emit1(f3, "icmp", #i8, [r, zero], 0, "slt");
+  (f5, b_pos) = ir_emit1(f4, "icmp", #i8, [b_reg, zero], 0, "sgt");
+  (f6, neg1) = ir_iconst(f5, #i64, -1);
+  (f7, pos1) = ir_iconst(f6, #i64, 1);
+  (f8, delta) = ir_emit1(f7, "select", #i64, [b_pos, neg1, pos1], 0, "");
+  (f9, adj) = ir_emit1(f8, "select", #i64, [r_neg, delta, zero], 0, "");
+  ir_emit1(f9, "iadd", #i64, [q, adj], 0, "")
+}
+
+/// Emits branchless inline positive Euclidean `i64` modulo (`srem` + positive adjustment).
+///
+/// Mirrors `crates/zed-codegen/src/ssa_prim_euclid.rs::emit_inline_euclid_mod_pos` 1-to-1.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [a_reg]: Dividend `i64` register.
+/// - [b_reg]: Proven positive divisor `i64` register (`b >= 1`).
+///
+/// ## Returns
+/// Pair `(updated_func, remainder_reg)`.
+local emit_inline_euclid_mod_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, int) {
+  (f1, r) = ir_emit1(f, "srem", #i64, [a_reg, b_reg], 0, "");
+  (f2, zero) = ir_iconst(f1, #i64, 0);
+  (f3, r_neg) = ir_emit1(f2, "icmp", #i8, [r, zero], 0, "slt");
+  (f4, r_plus_b) = ir_emit1(f3, "iadd", #i64, [r, b_reg], 0, "");
+  ir_emit1(f4, "select", #i64, [r_neg, r_plus_b, r], 0, "")
 }
 
 /// Emits unboxed signed `i64` arithmetic/comparison when overflow/div-by-zero checks are proved safe.
@@ -196,9 +258,12 @@ local try_unboxed_i64_bin(
     (f1, r) = ir_emit1(f, mnem, #i64, [a_reg, b_reg], 0, "");
     #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
   } else { #none },
-  (#div | #mod) -> if nopt.elide_div_zero {
-    sym = match op { #div -> "zed_jit_i64_div_euclid", #mod -> "zed_jit_i64_rem_pos" };
-    (f1, r) = ir_emit1(f, "call", #i64, [a_reg, b_reg], 0, sym);
+  #div -> if nopt.elide_div_zero && nopt.elide_overflow {
+    (f1, r) = emit_inline_euclid_div_ir(f, a_reg, b_reg);
+    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+  } else { #none },
+  #mod -> if nopt.elide_div_zero {
+    (f1, r) = emit_inline_euclid_mod_ir(f, a_reg, b_reg);
     #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
   } else { #none },
   (#eq | #ne | #lt | #le | #gt | #ge) -> {

@@ -61,6 +61,9 @@ pub enum ObjTag {
     FlatI64 = 20,
     /// Flat unboxed `f64` array (`payload`: inline canonical-NaN `[f64; cap]` at `+24`, `len <= cap`).
     FlatF64 = 21,
+    /// Perceus-unique open-addressed Robin-Hood map (`payload`: `[FlatMapSlot; cap]`, tag `22`
+    /// reserved past `FlatI64 = 20` and `FlatF64 = 21`).
+    FlatMap = 22,
 }
 
 /// Fixed 24-byte C-ABI header prefixed to every heap-allocated Zed runtime object.

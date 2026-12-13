@@ -59,7 +59,10 @@ pub unsafe extern "C" fn zed_rt_pmap_patch(
     if let Some(atom) = propagate_atom(&mut c.heap, map, delta) {
         return atom;
     }
-    if c.heap.header_inner(map).map(|h| h.tag) != Ok(ObjTag::PMap) {
+    if !matches!(
+        c.heap.header_inner(map).map(|h| h.tag),
+        Ok(ObjTag::PMap | ObjTag::FlatMap)
+    ) {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     }
     let Ok(base) = retain_owned_word(&mut c.heap, map) else {

@@ -151,9 +151,15 @@ pub fn rt_decode_rpc_frame(bytes: &[u8], max_payload: usize) -> Result<RtRpcFram
 }
 
 fn read_bytes_or_str(heap: &RtHeap, word: Word) -> Option<Vec<u8>> {
+    if word.is_small_bytes() {
+        return heap.bytes_as_slice_inner(word).ok().map(|v| v.to_vec());
+    }
+    if word.is_small_str() {
+        return heap.rope_to_string_inner(word).ok().map(String::into_bytes);
+    }
     match heap.header_inner(word).ok()?.tag {
         ObjTag::BytesBuf | ObjTag::BytesSlice => {
-            heap.bytes_as_slice_inner(word).ok().map(<[u8]>::to_vec)
+            heap.bytes_as_slice_inner(word).ok().map(|v| v.to_vec())
         }
         ObjTag::RopeLeaf | ObjTag::RopeConcat => {
             heap.rope_to_string_inner(word).ok().map(String::into_bytes)

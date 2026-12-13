@@ -39,7 +39,7 @@ unsafe extern "C" fn stub_leak(ctx: *mut RtContext, _args: *const Word, _len: us
     // SAFETY: Test driver passes valid live `ctx`.
     unsafe {
         let c = &mut *ctx;
-        let _ = c.heap.alloc_rope_str("leaked");
+        let _ = c.heap.alloc_rope_str("leaked-heap-string-payload");
         Word::unit()
     }
 }
@@ -264,7 +264,10 @@ fn run_aot_entry_handles_zero_arg_and_cli_protocols() {
             (2, ExitReclaimPolicy::FullTeardownVerify)
         );
         let mut owned_ctx = RtContext::new(64);
-        let w = owned_ctx.heap.alloc_rope_str_owned("reclaim_me").unwrap();
+        let w = owned_ctx
+            .heap
+            .alloc_rope_str_owned("reclaim_me_heap_rope")
+            .unwrap();
         let mut roots = vec![w];
         let mut log = Vec::<&'static str>::new();
         let mut res_reg = ResourceFinalizerRegistry::new();

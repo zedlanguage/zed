@@ -46,7 +46,7 @@ fn promoted_word_lifecycle_atomic_rc_and_heap_isolation() -> TestResult {
     p_sc_owned.release(&mut heap_a).map_err(|(_, e)| e)?;
 
     // Reject heap pointer in `from_scalar`.
-    let raw_str = heap_a.alloc_rope_str_owned("heap-val")?;
+    let raw_str = heap_a.alloc_rope_str_owned("heap-allocated-string-val")?;
     assert!(PromotedWord::from_scalar(raw_str.as_raw_word()).is_err());
 
     // Cross-heap promote fails returning untouched OwnedWord.
@@ -104,7 +104,7 @@ fn concurrent_arena_single_thread_growth_limits_and_cryptosafe() -> TestResult {
 
     // Insert 120 heap entries triggering resizes 16 -> 32 -> 64 -> 128 -> 256.
     for i in 0..120u64 {
-        let s = heap_a.alloc_rope_str_owned(&format!("cval-{i}"))?;
+        let s = heap_a.alloc_rope_str_owned(&format!("concurrent-heap-val-{i}"))?;
         let d = FactHasher::hash_word(&heap_a, s.as_ref(&heap_a)?)?;
         let p = PromotedWord::promote(&mut heap_a, s).map_err(|(_, e)| e)?;
         let out = arena.insert(key_for(i), p, d, i + 1).map_err(|(_, e)| e)?;
@@ -115,7 +115,7 @@ fn concurrent_arena_single_thread_growth_limits_and_cryptosafe() -> TestResult {
     assert!(arena.stats().resizes >= 4);
 
     // Duplicate insert returns AlreadyPresent with untouched rejected handle.
-    let dup_s = heap_a.alloc_rope_str_owned("dup-loser")?;
+    let dup_s = heap_a.alloc_rope_str_owned("dup-loser-heap-rope")?;
     let dup_d = FactHasher::hash_word(&heap_a, dup_s.as_ref(&heap_a)?)?;
     let dup_p = PromotedWord::promote(&mut heap_a, dup_s).map_err(|(_, e)| e)?;
     match arena
@@ -154,7 +154,7 @@ fn concurrent_arena_single_thread_growth_limits_and_cryptosafe() -> TestResult {
     }
 
     // Cross-heap insert & release_all fail closed.
-    let sb = heap_b.alloc_rope_str_owned("wrong-heap")?;
+    let sb = heap_b.alloc_rope_str_owned("wrong-heap-string-val")?;
     let pb = PromotedWord::promote(&mut heap_b, sb).map_err(|(_, e)| e)?;
     match arena.insert(key_for(500), pb, digest_for(500), 1) {
         Err((ret, MemoError::HeapMismatch)) => ret.release(&mut heap_b).map_err(|(_, e)| e)?,
@@ -367,13 +367,13 @@ fn concurrent_arena_cross_heap_retire_tight_budget_and_unpoisoned_empty_heap() -
 
     // D1(a): Bound arena rejects cross-heap `retire_duplicate` untouched (zero corruption).
     let mut bound_a = ConcurrentMemoArena::new();
-    let sa = heap_a.alloc_rope_str_owned("from-a")?;
+    let sa = heap_a.alloc_rope_str_owned("from-heap-a-rope")?;
     let pa = PromotedWord::promote(&mut heap_a, sa).map_err(|(_, e)| e)?;
     bound_a
         .insert(key_for(1), pa, digest_for(1), 1)
         .map_err(|(_, e)| e)?;
 
-    let sb = heap_b.alloc_rope_str_owned("from-b")?;
+    let sb = heap_b.alloc_rope_str_owned("from-heap-b-rope")?;
     let pb = PromotedWord::promote(&mut heap_b, sb).map_err(|(_, e)| e)?;
     match bound_a.retire_duplicate(pb) {
         Err((recovered, MemoError::HeapMismatch)) => {
@@ -387,7 +387,7 @@ fn concurrent_arena_cross_heap_retire_tight_budget_and_unpoisoned_empty_heap() -
 
     // D1(b): Unbound arena receiving `retire_duplicate(heap_a)` binds `heap_a`, so `release_all(heap_b)` fails closed!
     let mut retire_only = ConcurrentMemoArena::new();
-    let sa2 = heap_a.alloc_rope_str_owned("retired-only-a")?;
+    let sa2 = heap_a.alloc_rope_str_owned("retired-only-heap-a")?;
     let pa2 = PromotedWord::promote(&mut heap_a, sa2).map_err(|(_, e)| e)?;
     retire_only.retire_duplicate(pa2).map_err(|(_, e)| e)?;
     assert_eq!(

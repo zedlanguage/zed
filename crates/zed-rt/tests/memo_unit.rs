@@ -500,7 +500,7 @@ fn iterative_merkle_dag_100k_chain_on_256kib_stack_and_64_diamond_dag() -> TestR
 fn context_factoring_call_location_exclusion_and_keypaths() -> TestResult {
     let mut heap = RtHeap::new();
     let fn_addr = key_for(0x55aa);
-    let inv_s = heap.alloc_rope_str_owned("graph-v1")?;
+    let inv_s = heap.alloc_rope_str_owned("graph-v1-heap-invariant")?;
     let ctx1 = FactHasher::factor_context(&heap, fn_addr, &[inv_s.as_ref(&heap)?])?;
     let ctx2 = FactHasher::factor_context(&heap, fn_addr, &[inv_s.as_ref(&heap)?])?;
     assert_eq!(ctx1, ctx2);
@@ -725,9 +725,9 @@ fn memo_arena_limits_heap_mismatch_closure_and_cryptosafe_wipe() -> TestResult {
     // Entry limit & byte budget enforcement with zero leaked handles.
     let limits = MemoLimits::unbounded().with_max_entries(2);
     let mut arena = MemoArena::with_config(limits, ArenaPolicy::CryptoWipeOnDrop);
-    let s1 = heap_a.alloc_rope_str_owned("one")?;
-    let s2 = heap_a.alloc_rope_str_owned("two")?;
-    let s3 = heap_a.alloc_rope_str_owned("three")?;
+    let s1 = heap_a.alloc_rope_str_owned("heap-entry-one-val")?;
+    let s2 = heap_a.alloc_rope_str_owned("heap-entry-two-val")?;
+    let s3 = heap_a.alloc_rope_str_owned("heap-entry-three-val")?;
     arena
         .insert(&heap_a, key_for(1), s1, 1)
         .map_err(|(_, e)| e)?;
@@ -761,7 +761,7 @@ fn memo_arena_limits_heap_mismatch_closure_and_cryptosafe_wipe() -> TestResult {
         arena.get_ref(&heap_b, key_for(1)).err(),
         Some(MemoError::HeapMismatch)
     );
-    let sb = heap_b.alloc_rope_str_owned("other-heap")?;
+    let sb = heap_b.alloc_rope_str_owned("other-heap-rope-payload")?;
     match arena.insert(&heap_b, key_for(9), sb, 1) {
         Err((ret, MemoError::HeapMismatch)) => heap_b.release(ret)?,
         other => return Err(format!("expected HeapMismatch, got {other:?}").into()),
@@ -770,7 +770,7 @@ fn memo_arena_limits_heap_mismatch_closure_and_cryptosafe_wipe() -> TestResult {
         Err((_, MemoError::HeapMismatch)) => {}
         other => return Err(format!("expected scalar HeapMismatch, got {other:?}").into()),
     }
-    let sb2 = heap_b.alloc_rope_str_owned("other-heap-2")?;
+    let sb2 = heap_b.alloc_rope_str_owned("other-heap-rope-payload-2")?;
     match arena.cutoff_update(&mut heap_b, key_for(1), sb2, 2) {
         Err((ret, MemoError::HeapMismatch)) => heap_b.release(ret)?,
         other => return Err(format!("expected cutoff HeapMismatch, got {other:?}").into()),
@@ -866,7 +866,7 @@ fn memo_arena_limits_heap_mismatch_closure_and_cryptosafe_wipe() -> TestResult {
     scalar_first
         .insert(&heap_a, key_for(7), OwnedWord::int(1), 1)
         .map_err(|(_, e)| e)?;
-    let heap_val = heap_a.alloc_rope_str_owned("promoted-slot")?;
+    let heap_val = heap_a.alloc_rope_str_owned("promoted-heap-slot-val")?;
     let prev_sc = scalar_first
         .insert(&heap_a, key_for(7), heap_val, 2)
         .map_err(|(_, e)| e)?

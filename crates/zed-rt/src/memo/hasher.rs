@@ -397,6 +397,23 @@ pub(super) fn hash_canonical_int(sign: i8, limbs: &[u64]) -> FactAddr {
 }
 
 pub(super) fn hash_scalar_word(word: Word) -> Result<FactAddr, MemoError> {
+    if word.is_small_str() {
+        let (buf, len) = word.unpack_small_bytes();
+        let mut h = FactHasher::new(FactDomain::Value);
+        h.write_raw(&[KIND_VARIANT, VAL_STR]);
+        h.write_u64(len as u64);
+        h.write_raw(&buf[..len]);
+        h.write_raw(&[KIND_END]);
+        return Ok(h.finish());
+    }
+    if word.is_small_bytes() {
+        let (buf, len) = word.unpack_small_bytes();
+        let mut h = FactHasher::new(FactDomain::Value);
+        h.write_raw(&[KIND_VARIANT, VAL_BYTES]);
+        h.write_bytes(&buf[..len]);
+        h.write_raw(&[KIND_END]);
+        return Ok(h.finish());
+    }
     match word.tag() {
         tag::UNIT => {
             let mut h = FactHasher::new(FactDomain::Value);

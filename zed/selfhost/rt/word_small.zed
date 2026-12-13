@@ -1,0 +1,134 @@
+//! Mirrors: crates/zed-rt/src/word_small.rs
+
+import rt.word.{Word};
+
+import rt.word_atoms.{
+  small_inline_cap,
+  tag_atom,
+  tag_bool,
+  tag_f64,
+  tag_int,
+  tag_small_bytes,
+  tag_small_str,
+  tag_unit,
+};
+
+/// Returns `true` iff [w] is an inline `SmallString` (`0..=14` UTF-8 bytes).
+///
+/// ## Params
+/// - [w]: Word to inspect.
+///
+/// ## Returns
+/// `true` when byte 0 is [tag_small_str] and byte 1 is `<= 14`.
+word_is_small_str(w: Word) -> bool = bitAnd(w.tag, 255) == tag_small_str()
+  && bitAnd(shr(w.tag, 8), 255) <= small_inline_cap();
+
+/// Returns `true` iff [w] is an inline `SmallBytes` (`0..=14` raw bytes).
+///
+/// ## Params
+/// - [w]: Word to inspect.
+///
+/// ## Returns
+/// `true` when byte 0 is [tag_small_bytes] and byte 1 is `<= 14`.
+word_is_small_bytes(w: Word) -> bool = bitAnd(w.tag, 255) == tag_small_bytes()
+  && bitAnd(shr(w.tag, 8), 255) <= small_inline_cap();
+
+/// Returns `true` iff [w] is a valid non-heap immediate scalar word.
+///
+/// ## Params
+/// - [w]: Word to inspect.
+///
+/// ## Returns
+/// `true` for `Unit`, `Bool`, `Int`, `F64`, bare `Atom`, `SmallString`, or `SmallBytes`.
+word_is_valid_scalar(w: Word) -> bool = w.tag == tag_unit()
+  || w.tag == tag_bool()
+  || w.tag == tag_int()
+  || w.tag == tag_f64()
+  || w.tag == tag_atom()
+  || word_is_small_str(w)
+  || word_is_small_bytes(w);
+
+/// Extracts the active inline byte length (`0..=14`) of a `SmallString` or `SmallBytes` word.
+///
+/// ## Params
+/// - [w]: Inline word.
+///
+/// ## Returns
+/// Byte length in `[0, 14]`.
+word_small_len(w: Word) -> int = bitAnd(shr(w.tag, 8), 255);
+
+/// Packs `0..=14` bytes into a canonical zero-padded 16-byte inline [Word].
+///
+/// ## Params
+/// - [kind]: Inline tag byte (`tag_small_str()` or `tag_small_bytes()`).
+/// - [bytes]: Byte array (`0..=255`).
+///
+/// ## Returns
+/// Packed inline [Word], or `#none` when `bytes.len > 14`.
+word_pack_small_inline(kind: int, bytes: [int]) -> Word | #none = if bytes.len > small_inline_cap() {
+  #none
+} else {
+  packed = loop i {
+    initial .t = bitOr(bitAnd(kind, 255), shl(bytes.len, 8));
+    initial .p = 0;
+    while i < bytes.len;
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, 255);
+    if i < 6 {
+      t' = bitOr(t, shl(b, (i + 2) * 8));
+    } else {
+      p' = bitOr(p, shl(b, (i - 6) * 8));
+    };
+  };
+  Word(tag: packed.t, payload: packed.p)
+};
+
+/// Constructs an inline `SmallString` [Word] from validated UTF-8 bytes (`len <= 14`).
+///
+/// ## Params
+/// - [bytes]: Valid UTF-8 bytes (`0..=255`).
+///
+/// ## Returns
+/// Inline `SmallString` [Word], or `#none` when `bytes.len > 14`.
+word_small_str_from_bytes(bytes: [int]) -> Word | #none = word_pack_small_inline(tag_small_str(), bytes);
+
+/// Constructs an inline `SmallBytes` [Word] (`len <= 14`).
+///
+/// ## Params
+/// - [bytes]: Raw bytes (`0..=255`).
+///
+/// ## Returns
+/// Inline `SmallBytes` [Word], or `#none` when `bytes.len > 14`.
+word_small_bytes(bytes: [int]) -> Word | #none = word_pack_small_inline(tag_small_bytes(), bytes);
+
+/// Extracts the active bytes `[0..len)` from an inline `SmallString` or `SmallBytes` [Word].
+///
+/// ## Params
+/// - [w]: Inline word.
+///
+/// ## Returns
+/// Byte array of length `word_small_len(w)`.
+word_unpack_small_bytes(w: Word) -> [int] {
+  n = word_small_len(w);
+  cap = if n <= small_inline_cap() then n else 0;
+  loop i {
+    initial .out: [int] = [];
+    while i < cap;
+    b = if i < 6 then bitAnd(shr(w.tag, (i + 2) * 8), 255) else bitAnd(shr(w.payload, (i - 6) * 8), 255);
+    out' = out.push(b);
+  }.out
+}
+
+/// Reads inline byte [idx] of a `SmallString` or `SmallBytes` [Word].
+///
+/// ## Params
+/// - [w]: Inline word.
+/// - [idx]: Byte offset (`0 <= idx < len`).
+///
+/// ## Returns
+/// Byte value `0..=255`, or `#none` if out of bounds or not inline.
+word_small_byte_at(w: Word, idx: int) -> int | #none = if !(word_is_small_str(w) || word_is_small_bytes(w))
+  || idx < 0
+  || idx >= word_small_len(w) { #none } else if idx < 6 { bitAnd(shr(w.tag, (idx + 2) * 8), 255) } else {
+  sh = if idx >= 6 then (idx - 6) * 8 else 0;
+  bitAnd(shr(w.payload, sh), 255)
+};

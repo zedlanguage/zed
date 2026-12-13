@@ -12,6 +12,7 @@ import rt.heap_tags.{
   obj_tag_closure,
   obj_tag_flat_f64,
   obj_tag_flat_i64,
+  obj_tag_flat_map,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pam_seq_node,
@@ -212,7 +213,8 @@ object_layout(tag: int, cap: int) -> int | RtError {
       == obj_tag_record() { cap * 24 } else if tag == obj_tag_pvec_root() { 48 } else if tag
       == obj_tag_pmap_node() { 80 } else if tag == obj_tag_pam_seq_node() { 72 } else if tag
       == obj_tag_bytes_slice()
-      || tag == obj_tag_range() { 32 } else if tag == obj_tag_interval_set() { cap * 16 } else { -1 };
+      || tag == obj_tag_range() { 32 } else if tag == obj_tag_interval_set() { cap * 16 } else if tag
+      == obj_tag_flat_map() { cap * 40 } else { -1 };
     if payload < 0 { rt_err_out_of_memory(cap) } else {
       total = header_size() + payload;
       max_layout = shl(1, 63) - header_align();

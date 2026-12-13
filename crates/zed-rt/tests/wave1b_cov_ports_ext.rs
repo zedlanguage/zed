@@ -119,7 +119,7 @@ fn abi_ports_ext_full_edge_and_oom_matrix() {
             Word::atom(builtin_atom::IO_ERROR)
         );
         let b_w = zed_rt_port_stdin_read_bytes(cp, Word::int(4));
-        assert!(!b_w.is_scalar());
+        assert!(b_w.is_small_bytes() || b_w.is_heap_ptr());
         ctx.heap.dec_rc(b_w).expect("dec b");
 
         assert_eq!(

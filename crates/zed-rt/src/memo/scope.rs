@@ -148,7 +148,9 @@ mod tests {
         let mut h = FactHasher::new(FactDomain::FactAddr);
         h.write_u64(42);
         let key = h.finish();
-        let val = heap.alloc_rope_str_owned("cached").expect("alloc rope");
+        let val = heap
+            .alloc_rope_str_owned("cached-heap-entry-value")
+            .expect("alloc rope");
         let ep = stack.epoch();
         assert!(stack.arena_mut().insert(&heap, key, val, ep).is_ok());
         assert_eq!(heap.live_objects(), 1);

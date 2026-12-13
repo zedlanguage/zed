@@ -4,8 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::marker::PhantomData;
-
 use crate::codec_bin::{BinCodecError, BinCursor, Endian, LengthWidth};
 use crate::heap::RtHeap;
 use crate::owned::OwnedWord;
@@ -115,11 +113,7 @@ pub fn decode_fixed_size_heap(
     *cursor = end;
     Ok(HeapFrameSlice {
         base_offset: base_offset.saturating_add(start as u64),
-        bytes: OwnedWord {
-            word: sliced,
-            heap_id: heap.heap_id(),
-            _not_send_sync: PhantomData,
-        },
+        bytes: heap.wrap_allocated(sliced),
     })
 }
 
@@ -190,7 +184,7 @@ pub fn decode_length_prefixed_heap(
                 layer: "lengthPrefixed",
                 why: "input handle is not a BytesSlice",
             })?;
-        parse_length_prefixed_bounds(full, *cursor, base_offset, width, endian, max_frame_len)?
+        parse_length_prefixed_bounds(&full, *cursor, base_offset, width, endian, max_frame_len)?
     };
     let sliced = heap
         .bytes_slice_inner(raw, payload_start, payload_end)
@@ -202,11 +196,7 @@ pub fn decode_length_prefixed_heap(
     *cursor = payload_end;
     Ok(HeapFrameSlice {
         base_offset: base_offset.saturating_add(payload_start as u64),
-        bytes: OwnedWord {
-            word: sliced,
-            heap_id: heap.heap_id(),
-            _not_send_sync: PhantomData,
-        },
+        bytes: heap.wrap_allocated(sliced),
     })
 }
 

@@ -317,7 +317,7 @@ fn abi_ports_store_exhaustive_cabi_and_limits_matrix() {
     }
 
     // Tight heap budget causes OOM on `alloc_rope_str(&val)` in `zed_rt_port_store_get`.
-    let mut tctx = RtContext::with_limits(64, 120);
+    let mut tctx = RtContext::with_limits(64, 96);
     let tk = tctx.heap.alloc_rope_str("k").expect("tk");
     let tv = tctx
         .heap

@@ -404,7 +404,9 @@ fn fail_closed_guards_cover_reconcile_and_engine_errors() -> UnitRes {
     let s1 = eng.code.live_add_fn(&base, make_idem_spec("f1", b"v1"))?;
     let d_a = compute_body_alpha_hash(b"a");
 
-    let foreign = other_rt.heap.alloc_rope_str_owned("foreign")?;
+    let foreign = other_rt
+        .heap
+        .alloc_rope_str_owned("foreign-heap-rope-payload")?;
     assert!(
         eng.values
             .insert_memo_cell(&rt.heap, s1, d_a, d_a, foreign)
@@ -583,14 +585,14 @@ fn fail_closed_guards_cover_osr_and_stack_release() -> UnitRes {
         LocalBinding {
             ty: FieldTypeTag::Str,
             slice_hash: sk,
-            value: other_rt.heap.alloc_rope_str_owned("x")?,
+            value: other_rt.heap.alloc_rope_str_owned("foreign-heap-rope-x")?,
         },
     );
     assert!(f_bad.release_locals_only(&mut rt.heap).is_err());
     let mut f_bad2 = make_idem_frame(s1, ep, vec![]);
     f_bad2
         .entry_args
-        .push(other_rt.heap.alloc_rope_str_owned("y")?);
+        .push(other_rt.heap.alloc_rope_str_owned("foreign-heap-rope-y")?);
     let mut st_bad = LiveStackSnapshot {
         frames: vec![f_bad2],
         ..LiveStackSnapshot::default()
@@ -682,7 +684,7 @@ fn fail_closed_guards_cover_osr_and_stack_release() -> UnitRes {
         LocalBinding {
             ty: FieldTypeTag::Str,
             slice_hash: sk,
-            value: other_rt.heap.alloc_rope_str_owned("z")?,
+            value: other_rt.heap.alloc_rope_str_owned("foreign-heap-rope-z")?,
         },
     );
     let mut st_err = LiveStackSnapshot {
@@ -707,7 +709,7 @@ fn fail_closed_guards_cover_osr_and_stack_release() -> UnitRes {
     let _ = eng.complete_deferred_frames(&mut st_rem);
     let mut f_sh = make_idem_frame(s1, ep, vec![]);
     f_sh.entry_args
-        .push(other_rt.heap.alloc_rope_str_owned("sh")?);
+        .push(other_rt.heap.alloc_rope_str_owned("foreign-heap-rope-sh")?);
     let mut st_sh = LiveStackSnapshot {
         frames: vec![f_sh],
         ..LiveStackSnapshot::default()
@@ -734,7 +736,7 @@ fn fail_closed_guards_cover_reconcile_clear_and_shutdown() -> UnitRes {
         "k".to_owned(),
         (
             FieldTypeTag::Str,
-            other_rt.heap.alloc_rope_str_owned("bad_rec")?,
+            other_rt.heap.alloc_rope_str_owned("foreign-heap-bad_rec")?,
         ),
     );
     let _ = eng.values.insert_record(super::LiveRecordValue {
@@ -742,7 +744,9 @@ fn fail_closed_guards_cover_reconcile_clear_and_shutdown() -> UnitRes {
         fields: r_fields,
     });
     assert!(eng.values.clear_all(&mut rt.heap).is_err());
-    let w_cell = other_rt.heap.alloc_rope_str_owned("bad_cell")?;
+    let w_cell = other_rt
+        .heap
+        .alloc_rope_str_owned("foreign-heap-bad_cell")?;
     let _ = eng
         .values
         .insert_memo_cell(&other_rt.heap, s1, d_a, d_a, w_cell)?;
@@ -757,7 +761,7 @@ fn fail_closed_guards_cover_reconcile_clear_and_shutdown() -> UnitRes {
         s1,
         d_a,
         d_a,
-        vec![other_rt.heap.alloc_rope_str_owned("bad_cl")?],
+        vec![other_rt.heap.alloc_rope_str_owned("foreign-heap-bad_cl")?],
     );
     let (ec, eh, eo, ei) = Default::default();
     let ed_cl = [(s1, make_idem_spec("f1", b"v2"))];
@@ -811,7 +815,7 @@ fn fail_closed_guards_cover_reconcile_clear_and_shutdown() -> UnitRes {
         s1,
         d_a,
         d_a,
-        vec![other_rt.heap.alloc_rope_str_owned("c1")?],
+        vec![other_rt.heap.alloc_rope_str_owned("foreign-heap-rope-c1")?],
     );
     let mut rep_e = LivePatchReport::new(
         ChangeCheckpoint::BodyOnlyCutoff,
@@ -834,11 +838,11 @@ fn fail_closed_guards_cover_reconcile_clear_and_shutdown() -> UnitRes {
         s1,
         d_a,
         d_a,
-        vec![other_rt.heap.alloc_rope_str_owned("c2")?],
+        vec![other_rt.heap.alloc_rope_str_owned("foreign-heap-rope-c2")?],
     );
     assert!(store_cl2.clear_all(&mut rt.heap).is_err());
     let mut store_rem = super::LiveValueStore::new();
-    let w_rm = other_rt.heap.alloc_rope_str_owned("rm")?;
+    let w_rm = other_rt.heap.alloc_rope_str_owned("foreign-heap-rope-rm")?;
     let _ = store_rem.insert_memo_cell(&other_rt.heap, s1, d_a, d_a, w_rm)?;
     assert!(
         store_rem
@@ -875,7 +879,9 @@ fn fail_closed_guards_cover_osr_and_policy_b_release_errors() -> UnitRes {
         LocalBinding {
             ty: FieldTypeTag::Str,
             slice_hash: sk,
-            value: other_rt.heap.alloc_rope_str_owned("obs")?,
+            value: other_rt
+                .heap
+                .alloc_rope_str_owned("foreign-heap-rope-obs")?,
         },
     );
     let om = BTreeMap::from([(
@@ -910,9 +916,11 @@ fn fail_closed_guards_cover_osr_and_policy_b_release_errors() -> UnitRes {
     );
 
     let mut f_pop = make_idem_frame(s1, ep, vec![]);
-    f_pop
-        .entry_args
-        .push(other_rt.heap.alloc_rope_str_owned("pop")?);
+    f_pop.entry_args.push(
+        other_rt
+            .heap
+            .alloc_rope_str_owned("foreign-heap-rope-pop")?,
+    );
     let mut st_t2 = LiveStackSnapshot {
         frames: vec![make_idem_frame(s1, ep, vec![]), f_pop],
         ..LiveStackSnapshot::default()
@@ -933,8 +941,11 @@ fn fail_closed_guards_cover_osr_and_policy_b_release_errors() -> UnitRes {
     let mut f_b0 = make_idem_frame(s1, ep, vec![]);
     f_b0.has_committed_external_write = true;
     let mut f_b1 = make_idem_frame(s1, ep, vec![]);
-    f_b1.entry_args
-        .push(other_rt.heap.alloc_rope_str_owned("bpop")?);
+    f_b1.entry_args.push(
+        other_rt
+            .heap
+            .alloc_rope_str_owned("foreign-heap-rope-bpop")?,
+    );
     let mut st_b1 = LiveStackSnapshot {
         frames: vec![f_b0, f_b1],
         ..LiveStackSnapshot::default()
@@ -958,7 +969,7 @@ fn fail_closed_guards_cover_osr_and_policy_b_release_errors() -> UnitRes {
         LocalBinding {
             ty: FieldTypeTag::Str,
             slice_hash: sk,
-            value: other_rt.heap.alloc_rope_str_owned("bl")?,
+            value: other_rt.heap.alloc_rope_str_owned("foreign-heap-rope-bl")?,
         },
     );
     let mut st_b2 = LiveStackSnapshot {

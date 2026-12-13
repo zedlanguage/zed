@@ -87,7 +87,7 @@ fn word_getters_canonicalization_and_owned_scalar_guards() -> TestRes {
 
     // Heap pointer words cannot be wrapped via `from_scalar`, and empty heap rejects `from_raw_word`.
     let mut h_src = RtHeap::new();
-    let live = h_src.alloc_rope_str_owned("secret")?;
+    let live = h_src.alloc_rope_str_owned("secret-heap-string-payload")?;
     let raw_live = live.as_raw_word();
     assert!(matches!(
         OwnedWord::from_scalar(raw_live),
@@ -121,8 +121,8 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
     let mut heap_a = RtHeap::new();
     let mut heap_b = RtHeap::new();
 
-    let s = heap_a.alloc_rope_str_owned("hello")?;
-    let by = heap_a.alloc_bytes_owned(&[1, 2, 3])?;
+    let s = heap_a.alloc_rope_str_owned("hello-heap-rope-payload")?;
+    let by = heap_a.alloc_bytes_owned(b"0123456789abcdef")?;
     let bi = heap_a.alloc_bigint_owned(1, &[0, 1])?;
     let rg = heap_a.alloc_range_owned(0, 10, 1, false)?;
     let rgo = heap_a.alloc_range_open_owned(5, 2)?;
@@ -152,8 +152,14 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
         assert!(heap_a.owns_word_ref(sr));
         assert!(!heap_b.owns_word_ref(sr));
         assert_eq!(heap_a.inspect_obj_tag(sr)?, ObjTag::RopeLeaf);
-        assert_eq!(heap_a.inspect_rope_to_string(sr)?, "hello");
-        assert_eq!(heap_a.inspect_bytes(by.as_ref(&heap_a)?)?, &[1, 2, 3]);
+        assert_eq!(
+            heap_a.inspect_rope_to_string(sr)?,
+            "hello-heap-rope-payload"
+        );
+        assert_eq!(
+            heap_a.inspect_bytes(by.as_ref(&heap_a)?)?,
+            b"0123456789abcdef"
+        );
         assert_eq!(
             heap_a.inspect_bigint(bi.as_ref(&heap_a)?)?,
             (1, &[0, 1][..])
@@ -163,7 +169,10 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
 
         let t_items = heap_a.inspect_tuple_items(tup.as_ref(&heap_a)?)?;
         assert_eq!(t_items.len(), 2);
-        assert_eq!(heap_a.inspect_rope_to_string(t_items[0])?, "hello");
+        assert_eq!(
+            heap_a.inspect_rope_to_string(t_items[0])?,
+            "hello-heap-rope-payload"
+        );
         assert_eq!(t_items[1].as_int(), Some(1));
 
         let a_items = heap_a.inspect_array_items(arr.as_ref(&heap_a)?)?;
@@ -171,7 +180,7 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
 
         let pv_items = heap_a.inspect_pvec_items(pv.as_ref(&heap_a)?)?;
         assert_eq!(pv_items.len(), 2);
-        assert_eq!(heap_a.inspect_bytes(pv_items[1])?, &[1, 2, 3]);
+        assert_eq!(heap_a.inspect_bytes(pv_items[1])?, b"0123456789abcdef");
 
         let ps_items = heap_a.inspect_pset_items(ps.as_ref(&heap_a)?)?;
         assert_eq!(ps_items[0].as_int(), Some(1));
@@ -179,15 +188,24 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
 
         let pm_entries = heap_a.inspect_pmap_entries(pm.as_ref(&heap_a)?)?;
         assert_eq!(pm_entries.len(), 2);
-        assert_eq!(heap_a.inspect_rope_to_string(pm_entries[0].1)?, "hello");
+        assert_eq!(
+            heap_a.inspect_rope_to_string(pm_entries[0].1)?,
+            "hello-heap-rope-payload"
+        );
 
         let rec_fields = heap_a.inspect_record_fields(rec.as_ref(&heap_a)?)?;
         assert_eq!(rec_fields[0].0, 10);
-        assert_eq!(heap_a.inspect_rope_to_string(rec_fields[0].1)?, "hello");
+        assert_eq!(
+            heap_a.inspect_rope_to_string(rec_fields[0].1)?,
+            "hello-heap-rope-payload"
+        );
 
         let (aid, apay) = heap_a.inspect_atom_payload(ap.as_ref(&heap_a)?)?;
         assert_eq!(aid, 77);
-        assert_eq!(heap_a.inspect_rope_to_string(apay)?, "hello");
+        assert_eq!(
+            heap_a.inspect_rope_to_string(apay)?,
+            "hello-heap-rope-payload"
+        );
 
         assert_eq!(
             heap_a.inspect_obj_tag(cl.as_ref(&heap_a)?)?,
@@ -203,7 +221,7 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
     // Cross-heap isolation: give `heap_b` its own non-zero `heap_id`, then prove EVERY
     // safe method on `heap_b` rejects `heap_a`'s `OwnedWord` / `WordRef` with `RefCount`
     // without ever dereferencing `heap_a`'s memory!
-    let b_str = heap_b.alloc_rope_str_owned("other")?;
+    let b_str = heap_b.alloc_rope_str_owned("other-heap-rope-payload")?;
     assert!(!heap_b.owns_word(&s));
     assert!(matches!(s.as_ref(&heap_b), Err(RtError::RefCount { .. })));
     assert!(matches!(
@@ -505,11 +523,11 @@ fn owned_word_and_word_ref_full_container_lifecycle_and_cross_heap_isolation() -
     let mut oom = RtHeap::with_memory_limit(0);
     let i0 = OwnedWord::int(0);
     assert!(matches!(
-        oom.alloc_rope_str_owned("x"),
+        oom.alloc_rope_str_owned("long-heap-rope-oom-probe"),
         Err(RtError::OutOfMemory { .. })
     ));
     assert!(matches!(
-        oom.alloc_bytes_owned(b"x"),
+        oom.alloc_bytes_owned(b"0123456789abcdef"),
         Err(RtError::OutOfMemory { .. })
     ));
     assert!(matches!(

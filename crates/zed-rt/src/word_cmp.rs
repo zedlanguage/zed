@@ -14,9 +14,7 @@ use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::word::Word;
-use crate::word_cmp_key::{
-    PtrSet, RopeStack, cmp_signed_limbs, i64_parts, norm_ptr_pair, tag_rank,
-};
+use crate::word_cmp_key::{PtrSet, cmp_signed_limbs, i64_parts, norm_ptr_pair, tag_rank};
 
 enum CmpTask {
     Words(Word, Word),
@@ -41,6 +39,11 @@ enum CmpTask {
         /// Marks which sides are `PSet` (interpreted as the partial self-map `k -> k`).
         sets: (bool, bool),
     },
+    SortedPairs {
+        a: Vec<(Word, Word)>,
+        b: Vec<(Word, Word)>,
+        idx: usize,
+    },
 }
 
 impl RtHeap {
@@ -58,7 +61,7 @@ impl RtHeap {
         if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
             return Ok(x.total_cmp(&y));
         }
-        if let Some(ord) = self.try_cmp_leaf_heap(a, b)? {
+        if let Some(ord) = self.try_cmp_str_or_bytes_fast(a, b)? {
             return Ok(ord);
         }
         let mut equal_memo: PtrSet<(usize, usize)> = PtrSet::default();
@@ -98,6 +101,9 @@ impl RtHeap {
                     mut stack_b,
                     sets,
                 } => self.step_cmp_tree(&mut stack_a, &mut stack_b, sets, &mut work),
+                CmpTask::SortedPairs { a: pa, b: pb, idx } => {
+                    Self::step_cmp_sorted_pairs(pa, pb, idx, &mut work)
+                }
             };
             if ord != Ordering::Equal {
                 return Ok(ord);
@@ -109,29 +115,6 @@ impl RtHeap {
     /// Returns `true` iff `a` and `b` are canonically equal under [`Self::cmp_words`].
     pub(crate) fn words_eq_inner(&self, a: Word, b: Word) -> Result<bool, RtError> {
         Ok(self.cmp_words_inner(a, b)? == Ordering::Equal)
-    }
-
-    fn try_cmp_leaf_heap(&self, a: Word, b: Word) -> Result<Option<Ordering>, RtError> {
-        if !a.is_heap_ptr() || !b.is_heap_ptr() {
-            return Ok(None);
-        }
-        let (pa, ta) = (Self::ptr_of(a)?, self.header_inner(a)?.tag);
-        let (pb, tb) = (Self::ptr_of(b)?, self.header_inner(b)?.tag);
-        match (ta, tb) {
-            (ObjTag::RopeLeaf | ObjTag::RopeConcat, ObjTag::RopeLeaf | ObjTag::RopeConcat) => {
-                Ok(Some(self.cmp_ropes(pa, pb)))
-            }
-            (ObjTag::BytesBuf | ObjTag::BytesSlice, ObjTag::BytesBuf | ObjTag::BytesSlice) => {
-                Ok(Some(
-                    self.bytes_slice_from_ptr(pa)
-                        .cmp(self.bytes_slice_from_ptr(pb)),
-                ))
-            }
-            (ObjTag::FlatI64, ObjTag::FlatI64) | (ObjTag::FlatF64, ObjTag::FlatF64) => {
-                Ok(Some(self.flat_cmp_same_ptr(pa, pb, ta)))
-            }
-            _ => Ok(None),
-        }
     }
 
     fn inspect_heap_word(
@@ -182,10 +165,8 @@ impl RtHeap {
             (2, _, _) => Ok(self.cmp_exact_ints(a, pa, b, pb)),
             (3, _, _) => Ok(f64::from_bits(a.payload).total_cmp(&f64::from_bits(b.payload))),
             (4, _, _) => Ok(self.cmp_atoms(a, pa, b, pb, work)),
-            (5, Some(xa), Some(xb)) => Ok(self.cmp_ropes(xa, xb)),
-            (6, Some(xa), Some(xb)) => Ok(self
-                .bytes_slice_from_ptr(xa)
-                .cmp(self.bytes_slice_from_ptr(xb))),
+            (5, _, _) => Ok(self.cmp_any_str(a, pa, b, pb)),
+            (6, _, _) => Ok(self.cmp_any_bytes(a, pa, b, pb)),
             (7 | 8, Some(xa), Some(xb)) => {
                 let (px, py) = norm_ptr_pair(xa, xb);
                 work.push(CmpTask::MarkEqual(px, py));
@@ -213,9 +194,21 @@ impl RtHeap {
             (10, Some(xa), Some(xb)) => {
                 let (px, py) = norm_ptr_pair(xa, xb);
                 work.push(CmpTask::MarkEqual(px, py));
+                let ta = ha.map(|x| x.1);
+                let tb = hb.map(|x| x.1);
+                if matches!(ta, Some(ObjTag::FlatMap)) || matches!(tb, Some(ObjTag::FlatMap)) {
+                    let ea = self.collect_map_like_sorted(a, ta)?;
+                    let eb = self.collect_map_like_sorted(b, tb)?;
+                    work.push(CmpTask::SortedPairs {
+                        a: ea,
+                        b: eb,
+                        idx: 0,
+                    });
+                    return Ok(Ordering::Equal);
+                }
                 let sets = (
-                    matches!(ha, Some((_, ObjTag::PSet))),
-                    matches!(hb, Some((_, ObjTag::PSet))),
+                    matches!(ta, Some(ObjTag::PSet)),
+                    matches!(tb, Some(ObjTag::PSet)),
                 );
                 Ok(self.enqueue_tree(xa, xb, sets, work))
             }
@@ -297,56 +290,6 @@ impl RtHeap {
             (None, Some(_)) => Ordering::Less,
             (Some(_), None) => Ordering::Greater,
         }
-    }
-
-    fn cmp_ropes(&self, a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> Ordering {
-        let (ha, hb) = (self.header_ref(a), self.header_ref(b));
-        if ha.tag == ObjTag::RopeLeaf && hb.tag == ObjTag::RopeLeaf {
-            return self
-                .bytes_slice_raw(a, ha.len as usize)
-                .cmp(self.bytes_slice_raw(b, hb.len as usize));
-        }
-        let (mut sa, mut sb) = (RopeStack::new(a), RopeStack::new(b));
-        let (mut chunk_a, mut chunk_b): (&[u8], &[u8]) = (&[], &[]);
-        loop {
-            if chunk_a.is_empty() {
-                chunk_a = self.next_rope_chunk(&mut sa);
-            }
-            if chunk_b.is_empty() {
-                chunk_b = self.next_rope_chunk(&mut sb);
-            }
-            if chunk_a.is_empty() || chunk_b.is_empty() {
-                return (!chunk_a.is_empty()).cmp(&!chunk_b.is_empty());
-            }
-            let n = chunk_a.len().min(chunk_b.len());
-            let ord = chunk_a[..n].cmp(&chunk_b[..n]);
-            if ord != Ordering::Equal {
-                return ord;
-            }
-            chunk_a = &chunk_a[n..];
-            chunk_b = &chunk_b[n..];
-        }
-    }
-
-    fn next_rope_chunk(&self, stack: &mut RopeStack) -> &[u8] {
-        while let Some(ptr) = stack.pop() {
-            let hdr = self.header_ref(ptr);
-            if hdr.tag == ObjTag::RopeConcat {
-                let body = self.concat_body_ref(ptr);
-                if let Some(rp) = Self::opt_ptr(body.right) {
-                    stack.push(rp);
-                }
-                if let Some(lp) = Self::opt_ptr(body.left) {
-                    stack.push(lp);
-                }
-            } else {
-                let slice = self.bytes_slice_raw(ptr, hdr.len as usize);
-                if !slice.is_empty() {
-                    return slice;
-                }
-            }
-        }
-        &[]
     }
 
     fn seq_len_ptr(&self, ptr: NonNull<RcHeader>) -> usize {
@@ -482,6 +425,40 @@ impl RtHeap {
             stack.push(ptr);
             node = self.pmap_node_ref(ptr).left;
         }
+    }
+
+    fn collect_map_like_sorted(
+        &self,
+        w: Word,
+        tag_opt: Option<ObjTag>,
+    ) -> Result<Vec<(Word, Word)>, RtError> {
+        match tag_opt {
+            Some(ObjTag::FlatMap) => self.flat_map_entries_sorted_inner(w),
+            Some(ObjTag::PMap) => self.pmap_entries_inner(w),
+            Some(ObjTag::PSet) => Ok(self
+                .pset_to_vec_inner(w)?
+                .into_iter()
+                .map(|k| (k, k))
+                .collect()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn step_cmp_sorted_pairs(
+        a: Vec<(Word, Word)>,
+        b: Vec<(Word, Word)>,
+        idx: usize,
+        work: &mut Vec<CmpTask>,
+    ) -> Ordering {
+        if idx >= a.len() || idx >= b.len() {
+            return a.len().cmp(&b.len());
+        }
+        let (ka, va) = a[idx];
+        let (kb, vb) = b[idx];
+        work.push(CmpTask::SortedPairs { a, b, idx: idx + 1 });
+        work.push(CmpTask::Words(va, vb));
+        work.push(CmpTask::Words(ka, kb));
+        Ordering::Equal
     }
 
     fn cmp_ranges(&self, a: NonNull<RcHeader>, b: NonNull<RcHeader>) -> Ordering {

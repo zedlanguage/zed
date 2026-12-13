@@ -10,7 +10,7 @@ use super::encode::{ArenaEncoder, EncTask};
 impl<'a> ArenaEncoder<'a> {
     fn emit_leaf_bytes(
         &mut self,
-        heap_key: u64,
+        heap_key: Option<u64>,
         kind: ArenaKind,
         flags: u8,
         meta: u32,
@@ -34,15 +34,15 @@ impl<'a> ArenaEncoder<'a> {
                 data_a: off,
                 data_b: 0,
             },
-            Some(heap_key),
+            heap_key,
         )?;
         emitted.push(id);
         Ok(())
     }
 
-    pub(super) fn emit_str(
+    pub(super) fn emit_str_opt(
         &mut self,
-        heap_key: u64,
+        heap_key: Option<u64>,
         text: &str,
         emitted: &mut Vec<u32>,
     ) -> Result<(), FfiArenaError> {
@@ -56,9 +56,18 @@ impl<'a> ArenaEncoder<'a> {
         )
     }
 
-    pub(super) fn emit_bytes(
+    pub(super) fn emit_str(
         &mut self,
         heap_key: u64,
+        text: &str,
+        emitted: &mut Vec<u32>,
+    ) -> Result<(), FfiArenaError> {
+        self.emit_str_opt(Some(heap_key), text, emitted)
+    }
+
+    pub(super) fn emit_bytes_opt(
+        &mut self,
+        heap_key: Option<u64>,
         bytes: &[u8],
         emitted: &mut Vec<u32>,
     ) -> Result<(), FfiArenaError> {
@@ -70,6 +79,15 @@ impl<'a> ArenaEncoder<'a> {
             bytes,
             emitted,
         )
+    }
+
+    pub(super) fn emit_bytes(
+        &mut self,
+        heap_key: u64,
+        bytes: &[u8],
+        emitted: &mut Vec<u32>,
+    ) -> Result<(), FfiArenaError> {
+        self.emit_bytes_opt(Some(heap_key), bytes, emitted)
     }
 
     pub(super) fn emit_bigint(
@@ -90,7 +108,7 @@ impl<'a> ArenaEncoder<'a> {
             raw.extend_from_slice(&limb.to_le_bytes());
         }
         self.emit_leaf_bytes(
-            heap_key,
+            Some(heap_key),
             ArenaKind::BigInt,
             flags,
             limbs.len() as u32,
@@ -112,7 +130,7 @@ impl<'a> ArenaEncoder<'a> {
         raw[0..8].copy_from_slice(&start.to_le_bytes());
         raw[8..16].copy_from_slice(&end.to_le_bytes());
         raw[16..24].copy_from_slice(&step.to_le_bytes());
-        self.emit_leaf_bytes(heap_key, ArenaKind::Range, flags, 24, &raw, emitted)
+        self.emit_leaf_bytes(Some(heap_key), ArenaKind::Range, flags, 24, &raw, emitted)
     }
 
     pub(super) fn schedule_seq(

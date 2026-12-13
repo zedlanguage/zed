@@ -326,7 +326,7 @@ fn run_coll_inner<B: FoldBackend>(
         ObjTag::PamSeq => run_pam_seq_inner::<B>(ctx, coll, cfg, w),
         ObjTag::Range => reduce_range_inner::<B>(ctx, coll, cfg),
         ObjTag::PVecRoot => run_pvec_inner::<B>(ctx, coll, cfg, w),
-        ObjTag::PMap => {
+        ObjTag::PMap | ObjTag::FlatMap => {
             let vals: Vec<Word> = ctx
                 .heap
                 .pmap_entries_inner(coll)?

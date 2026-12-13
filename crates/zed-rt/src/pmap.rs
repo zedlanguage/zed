@@ -166,14 +166,20 @@ impl RtHeap {
         lh as i32 - rh as i32
     }
 
-    /// Returns the number of entries in `map` in `O(1)`.
+    /// Returns the number of entries in `map` (`PMap` or `FlatMap`) in `O(1)`.
     pub(crate) fn pmap_len_inner(&self, map: Word) -> Result<u64, RtError> {
+        if self.is_flat_map_word(map) {
+            return self.flat_map_len_inner(map);
+        }
         let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
         Ok(self.pmap_node_meta(root).0)
     }
 
-    /// Looks up `key` in `map` in `O(log N)` time under canonical [`Self::cmp_words`].
+    /// Looks up `key` in `map` (`O(1)` on `FlatMap`, `O(log N)` on `PMap`) under canonical [`Self::cmp_words`].
     pub(crate) fn pmap_get_inner(&self, map: Word, key: Word) -> Result<Option<Word>, RtError> {
+        if self.is_flat_map_word(map) {
+            return self.flat_map_get_inner(map, key);
+        }
         let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
         self.tree_find(root, key)
     }
@@ -201,8 +207,11 @@ impl RtHeap {
         Ok(None)
     }
 
-    /// Returns the `rank`-th `(key, val)` pair in canonical ascending key order in `O(log N)`.
+    /// Returns the `rank`-th `(key, val)` pair in canonical ascending key order.
     pub(crate) fn pmap_kth_inner(&self, map: Word, rank: u64) -> Result<(Word, Word), RtError> {
+        if self.is_flat_map_word(map) {
+            return self.flat_map_kth_inner(map, rank);
+        }
         let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
         self.tree_kth(root, rank)
     }
@@ -233,8 +242,11 @@ impl RtHeap {
         })
     }
 
-    /// Collects all `(key, val)` entries of `map` in canonical ascending key order (`O(N)`).
+    /// Collects all `(key, val)` entries of `map` (`PMap` or `FlatMap`) in canonical ascending key order.
     pub(crate) fn pmap_entries_inner(&self, map: Word) -> Result<Vec<(Word, Word)>, RtError> {
+        if self.is_flat_map_word(map) {
+            return self.flat_map_entries_sorted_inner(map);
+        }
         let (_, root) = self.tree_wrapper_root(map, ObjTag::PMap)?;
         let total = usize::try_from(self.pmap_node_meta(root).0).unwrap_or(0);
         let mut out = Vec::with_capacity(total);
@@ -248,11 +260,8 @@ impl RtHeap {
         Ok(out)
     }
 
-    /// Inserts or updates `(key, val)` in `old` in `O(log N)` time.
-    ///
-    /// Uses Perceus refcount-1 in-place reuse: updating an existing key in a uniquely
-    /// owned map performs **zero heap allocations**; inserting a new key mutates unique
-    /// ancestors in place and allocates only the single new leaf node.
+    /// Inserts or updates `(key, val)` in `old` (`O(1)` amortized on unique `FlatMap`,
+    /// `O(log N)` on `PMap`).
     ///
     /// Consumes one ownership reference to `old` on `Ok` and retains `key` and `val`.
     pub(crate) fn pmap_insert_inner(
@@ -261,6 +270,9 @@ impl RtHeap {
         key: Word,
         val: Word,
     ) -> Result<Word, RtError> {
+        if self.is_flat_map_word(old) {
+            return self.flat_map_insert_inner(old, key, val);
+        }
         self.tree_wrapper_insert(old, ObjTag::PMap, key, val)
     }
 

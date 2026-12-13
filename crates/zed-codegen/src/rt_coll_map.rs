@@ -34,7 +34,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_make_owned(
             return Word::atom(tbl.type_mismatch);
         }
         let pairs: Vec<(Word, Word)> = chunks.iter().map(|&[k, v]| (k, v)).collect();
-        let out = or_rt_err(tbl, c.heap.alloc_pmap(&pairs));
+        let out = or_rt_err(tbl, c.heap.alloc_flat_map(&pairs));
         release_items(c, items);
         out
     }
@@ -69,7 +69,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_get_owned(
             return Word::atom(tbl.type_mismatch);
         };
         match hdr.tag {
-            ObjTag::PMap => match c.heap.pmap_get(base, key).ok().flatten() {
+            ObjTag::PMap | ObjTag::FlatMap => match c.heap.pmap_get(base, key).ok().flatten() {
                 Some(v) => {
                     let _ = c.heap.inc_rc(v);
                     v
@@ -224,7 +224,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_contains(
             return Word::atom(tbl.type_mismatch);
         };
         let ok = match hdr.tag {
-            ObjTag::PMap => c.heap.pmap_contains(base, key).unwrap_or(false),
+            ObjTag::PMap | ObjTag::FlatMap => c.heap.pmap_contains(base, key).unwrap_or(false),
             ObjTag::PSet => c.heap.pset_contains(base, key).unwrap_or(false),
             ObjTag::IntervalSet => {
                 if user_atom_id_of(c, key).is_some() {

@@ -23,6 +23,7 @@ use crate::ssa_coll::{
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
 use crate::ssa_par_fold::try_emit_par_fold;
+use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_restitute::has_dismantle_take;
 use crate::ssa_rt_compile::try_emit_r7_prim;
 use crate::str_ops::try_emit_str_prim;
@@ -133,11 +134,17 @@ pub fn emit_const<M: Module>(
             ConstVal::Atom(sym) => {
                 SsaVal::Atom(fl.builder.ins().iconst(types::I64, i64::from(sym.0)))
             }
-            ConstVal::Str(s) => emit_blob_call(fl, s.as_bytes(), fl.mctx.rt.const_str)?,
+            ConstVal::Str(s) => match try_emit_small_const(fl, &cv) {
+                Some(inline) => inline,
+                None => emit_blob_call(fl, s.as_bytes(), fl.mctx.rt.const_str)?,
+            },
             ConstVal::Bytes(b) if is_interval_set_unit_const(fl.mctx.zir, b, out_vid) => {
                 SsaVal::Unit
             }
-            ConstVal::Bytes(b) => emit_blob_call(fl, b, fl.mctx.rt.const_bytes)?,
+            ConstVal::Bytes(b) => match try_emit_small_const(fl, &cv) {
+                Some(inline) => inline,
+                None => emit_blob_call(fl, b, fl.mctx.rt.const_bytes)?,
+            },
             ConstVal::Rat(r) => {
                 let blob = encode_rat_blob(r);
                 emit_blob_call(fl, &blob, fl.mctx.rt.const_rat)?
@@ -368,6 +375,9 @@ fn try_emit_unboxed_fast_path<M: Module>(
             Some(SsaVal::Bool(fl.builder.ins().bxor(*a, one)))
         }
         [SsaVal::I64(a), SsaVal::I64(b)] => try_fast_i64_binop(fl, op, *a, *b, opt),
+        [SsaVal::Word(ta, pa), SsaVal::Word(tb, pb)] => {
+            try_emit_small_word_eq(fl, op, *ta, *pa, *tb, *pb)
+        }
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_f32_binop(fl, op, *a, *b),
         [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_f64_binop(fl, op, *a, *b),
         [SsaVal::Bool(a), SsaVal::Bool(b)] => try_fast_bool_binop(fl, op, *a, *b),
@@ -386,21 +396,8 @@ fn try_fast_i64_binop<M: Module>(
         PrimOp::Add if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().iadd(a, b))),
         PrimOp::Sub if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().isub(a, b))),
         PrimOp::Mul if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().imul(a, b))),
-        PrimOp::Div if opt.elide_div_zero && opt.elide_overflow => {
-            let callee = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.i64_div_euclid, fl.builder.func);
-            let call = fl.builder.ins().call(callee, &[a, b]);
-            Some(SsaVal::I64(fl.builder.inst_results(call)[0]))
-        }
-        PrimOp::Mod if opt.elide_div_zero => {
-            let callee = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.i64_rem_pos, fl.builder.func);
-            let call = fl.builder.ins().call(callee, &[a, b]);
-            Some(SsaVal::I64(fl.builder.inst_results(call)[0]))
+        PrimOp::Div | PrimOp::Mod => {
+            emit_i64_div_or_mod(fl, op, a, b, opt.elide_div_zero, opt.elide_overflow)
         }
         PrimOp::BitAnd => Some(SsaVal::I64(fl.builder.ins().band(a, b))),
         PrimOp::BitOr => Some(SsaVal::I64(fl.builder.ins().bor(a, b))),

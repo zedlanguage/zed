@@ -112,6 +112,9 @@ pub fn object_layout(tag: ObjTag, cap: u32) -> Result<Layout, RtError> {
         ObjTag::IntervalSet => {
             cap_usize.checked_mul(std::mem::size_of::<crate::interval_set::RtInterval>())
         }
+        ObjTag::FlatMap => {
+            cap_usize.checked_mul(std::mem::size_of::<crate::map_fast::FlatMapSlot>())
+        }
     }
     .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
     let total = HEADER_SIZE

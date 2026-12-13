@@ -133,7 +133,7 @@ pub(crate) unsafe fn extract_seq_words_res(
                 .tuple_items(coll)
                 .map(<[Word]>::to_vec)
                 .map_err(ConvErr::Rt),
-            ObjTag::PMap => c
+            ObjTag::PMap | ObjTag::FlatMap => c
                 .heap
                 .pmap_entries(coll)
                 .map(|es| es.into_iter().map(|(_, v)| v).collect())
@@ -170,7 +170,7 @@ pub(crate) unsafe fn extract_sorted_kv_res(
     unsafe {
         let tag = c.heap.header(coll).map_err(|_| ConvErr::TypeMismatch)?.tag;
         match tag {
-            ObjTag::PMap => c.heap.pmap_entries(coll).map_err(ConvErr::Rt),
+            ObjTag::PMap | ObjTag::FlatMap => c.heap.pmap_entries(coll).map_err(ConvErr::Rt),
             ObjTag::PSet => c
                 .heap
                 .pset_to_vec(coll)
@@ -386,6 +386,13 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_slice_owned(
         };
         if let Some(merged) = propagate_borrowed_atoms(c, at, &[seq, a1, a2]) {
             return merged;
+        }
+        if seq.is_small_bytes() {
+            let len = seq.small_len();
+            let Some((lo, hi)) = resolve_pos_bounds(c, a1, a2, len) else {
+                return Word::atom(at.out_of_bounds);
+            };
+            return or_rt_err(at, c.heap.bytes_slice(seq, lo, hi));
         }
         let Ok(hdr) = c.heap.header(seq) else {
             return Word::atom(at.type_mismatch);

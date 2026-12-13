@@ -114,6 +114,12 @@ impl<T: Copy + Eq + Hash> PtrSet<T> {
 }
 
 pub(crate) fn tag_rank(word: Word, heap_tag: Option<ObjTag>) -> u8 {
+    if word.is_small_str() {
+        return 5;
+    }
+    if word.is_small_bytes() {
+        return 6;
+    }
     match word.tag {
         tag::UNIT => 0,
         tag::BOOL => 1,
@@ -135,7 +141,7 @@ pub(crate) fn tag_rank(word: Word, heap_tag: Option<ObjTag>) -> u8 {
             ) => 8,
             Some(ObjTag::Record) => 9,
             // `Set(K)` denotes the partial self-map `K ->? K` (`design/03-02`, `design/04-01`).
-            Some(ObjTag::PMap | ObjTag::PSet) => 10,
+            Some(ObjTag::PMap | ObjTag::PSet | ObjTag::FlatMap) => 10,
             Some(ObjTag::IntervalSet) => 11,
             _ => 12,
         },
@@ -226,6 +232,14 @@ impl RtHeap {
                 ObjTag::PamSeqNode => {
                     let b = *self.pam_seq_node_ref(ptr);
                     stack.extend([b.left, b.right, b.val]);
+                }
+                ObjTag::FlatMap => {
+                    for slot in self.flat_map_slots_raw(ptr, hdr.cap as usize) {
+                        if slot.hash != 0 {
+                            stack.push(slot.key);
+                            stack.push(slot.val);
+                        }
+                    }
                 }
                 _ => {}
             }

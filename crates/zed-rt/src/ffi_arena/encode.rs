@@ -168,6 +168,14 @@ impl<'a> ArenaEncoder<'a> {
                 limit: self.limits.max_depth,
             });
         }
+        if word.is_small_str() {
+            let s = self.heap.inspect_rope_to_string(word)?;
+            return self.emit_str_opt(None, &s, emitted);
+        }
+        if word.is_small_bytes() {
+            let bytes = self.heap.inspect_bytes(word)?;
+            return self.emit_bytes_opt(None, &bytes, emitted);
+        }
         let (kind, flags, meta, data_a) = match word.tag() {
             tag::UNIT => (ArenaKind::Unit, 0, 0, 0),
             tag::BOOL => (ArenaKind::Bool, u8::from(word.payload_bits() != 0), 0, 0),
@@ -226,7 +234,7 @@ impl<'a> ArenaEncoder<'a> {
             }
             ObjTag::BytesSlice => {
                 let bytes = self.heap.inspect_bytes(word)?;
-                self.emit_bytes(heap_key, bytes, emitted)
+                self.emit_bytes(heap_key, &bytes, emitted)
             }
             ObjTag::BigInt => {
                 let (sign, limbs) = self.heap.inspect_bigint(word)?;
@@ -256,7 +264,7 @@ impl<'a> ArenaEncoder<'a> {
                 let items = items_res?;
                 self.schedule_seq(heap_key, kind, items, depth, stack)
             }
-            ObjTag::PMap => {
+            ObjTag::PMap | ObjTag::FlatMap => {
                 let entries = self.heap.inspect_pmap_entries(word)?;
                 self.schedule_pmap(heap_key, entries, depth, stack)
             }

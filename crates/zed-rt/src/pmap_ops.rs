@@ -234,10 +234,37 @@ impl RtHeap {
         a: Word,
         b: Word,
     ) -> Result<Word, RtError> {
-        let (_, ra) = self.tree_wrapper_root(a, tag)?;
-        let (_, rb) = self.tree_wrapper_root(b, tag)?;
-        let out_root = self.avl_combine_roots(op, ra, rb)?;
-        self.alloc_tree_wrapper(tag, out_root)
+        let (a_mat, a_owned) = if tag == ObjTag::PMap && self.is_flat_map_word(a) {
+            (self.flat_map_to_pmap_inner(a)?, true)
+        } else {
+            (a, false)
+        };
+        let (b_mat, b_owned) = if tag == ObjTag::PMap && self.is_flat_map_word(b) {
+            match self.flat_map_to_pmap_inner(b) {
+                Ok(w) => (w, true),
+                Err(err) => {
+                    if a_owned {
+                        self.release_live(a_mat);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            (b, false)
+        };
+        let res = (|| {
+            let (_, ra) = self.tree_wrapper_root(a_mat, tag)?;
+            let (_, rb) = self.tree_wrapper_root(b_mat, tag)?;
+            let out_root = self.avl_combine_roots(op, ra, rb)?;
+            self.alloc_tree_wrapper(tag, out_root)
+        })();
+        if a_owned {
+            self.release_live(a_mat);
+        }
+        if b_owned {
+            self.release_live(b_mat);
+        }
+        res
     }
 
     fn avl_combine_roots(&mut self, op: CombineOp, ra: Word, rb: Word) -> Result<Word, RtError> {

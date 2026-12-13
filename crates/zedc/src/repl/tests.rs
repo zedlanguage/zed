@@ -22,7 +22,10 @@ fn native_calls_fail_closed_and_check_real_heap_objects() {
         zed_driver::compile_source("bad", "main() -> int = false;", Default::default()).unwrap();
     assert!(native::compile(&bad).is_err());
     let mut rt = RtContext::new(32);
-    let owned = rt.heap.alloc_rope_str_owned("live").unwrap();
+    let owned = rt
+        .heap
+        .alloc_rope_str_owned("live-heap-rope-payload")
+        .unwrap();
     assert!(native::check_heap(&rt).is_err());
     let mut unrelated = RtContext::new(32);
     let failed_release = unrelated.heap.release(owned);

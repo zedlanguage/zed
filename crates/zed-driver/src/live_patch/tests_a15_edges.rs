@@ -172,7 +172,7 @@ fn a15_digest_all_heap_tags_and_sig_hash_grants() -> UnitRes {
     let mut rt = RtContext::default();
     let (i1, i2) = (OwnedWord::int(7), OwnedWord::int(9));
     let words = vec![
-        rt.heap.alloc_rope_str_owned("hello")?,
+        rt.heap.alloc_rope_str_owned("hello-heap-digest-rope")?,
         rt.heap.alloc_bytes_owned(b"abc")?,
         rt.heap.alloc_bigint_owned(1, &[42, 99])?,
         rt.heap.alloc_range_owned(0, 10, 1, false)?,
@@ -394,7 +394,7 @@ fn a15_txn_undo_commit_error_propagation() -> UnitRes {
     let mut uc = PatchUndo::new(&eng.code);
     uc.updated_cells.push((
         ValId(1),
-        other.heap.alloc_rope_str_owned("f1")?,
+        other.heap.alloc_rope_str_owned("foreign-heap-rope-f1")?,
         d1,
         ValuePartition::Clean,
         d1,
@@ -405,7 +405,7 @@ fn a15_txn_undo_commit_error_propagation() -> UnitRes {
         producer_alpha: d1,
         args_digest: d1,
         val_digest: d1,
-        value: other.heap.alloc_rope_str_owned("f2")?,
+        value: other.heap.alloc_rope_str_owned("foreign-heap-rope-f2")?,
         partition: ValuePartition::Clean,
         dependents: vec![],
     });
@@ -415,7 +415,10 @@ fn a15_txn_undo_commit_error_propagation() -> UnitRes {
         surviving_old_types: vec![],
         dropped_fields: vec![(
             "x".to_owned(),
-            (FieldTypeTag::Str, other.heap.alloc_rope_str_owned("f3")?),
+            (
+                FieldTypeTag::Str,
+                other.heap.alloc_rope_str_owned("foreign-heap-rope-f3")?,
+            ),
         )],
         added_field_names: vec![],
     });
@@ -424,7 +427,7 @@ fn a15_txn_undo_commit_error_propagation() -> UnitRes {
         fn_slot: s1,
         sig_hash: d1,
         capture_layout_hash: d1,
-        env_words: vec![other.heap.alloc_rope_str_owned("f4")?],
+        env_words: vec![other.heap.alloc_rope_str_owned("foreign-heap-rope-f4")?],
         active: true,
     });
     assert!(uc.commit(&mut rt.heap).is_err());
@@ -450,13 +453,16 @@ fn a15_txn_undo_rollback_error_propagation() -> UnitRes {
         schema_id: 2,
         fields: BTreeMap::from([(
             "new_f".to_owned(),
-            (FieldTypeTag::Str, other.heap.alloc_rope_str_owned("f5")?),
+            (
+                FieldTypeTag::Str,
+                other.heap.alloc_rope_str_owned("foreign-heap-rope-f5")?,
+            ),
         )]),
     });
     ur.updated_cells
         .push((cid, OwnedWord::int(0), d1, ValuePartition::Clean, d1));
     if let Some(c) = eng.values.cells.get_mut(&cid) {
-        c.value = other.heap.alloc_rope_str_owned("f6")?;
+        c.value = other.heap.alloc_rope_str_owned("foreign-heap-rope-f6")?;
     }
     ur.migrated_records.push(RecordPreImage {
         val_id: rid,

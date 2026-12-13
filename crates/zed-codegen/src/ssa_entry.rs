@@ -209,8 +209,7 @@ pub(crate) fn emit_rc_ops<M: Module>(
                 let val = fl.val(vid);
                 let (wt, wp) = box_to_word(&mut fl.builder, val);
                 let sym = fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, vid);
-                let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-                fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+                crate::ssa_prim_euclid::emit_heap_guarded_rc_call(fl, sym, wt, wp);
             }
             RcOp::Drop(vid) => emit_guarded_drop(fl, rid, vid),
             RcOp::DropResidual { agg, .. } => emit_unconditional_dec_rc(fl, agg),

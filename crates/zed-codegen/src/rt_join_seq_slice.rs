@@ -82,10 +82,14 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_slice_by_key_owned(
         };
         let force_scan = kf_opt.is_some() && kf_may_fail;
         match hdr.tag {
-            ObjTag::PMap | ObjTag::PSet if kf_opt.is_none() || (kf_id_proj && !kf_may_fail) => {
+            ObjTag::PMap | ObjTag::FlatMap | ObjTag::PSet
+                if kf_opt.is_none() || (kf_id_proj && !kf_may_fail) =>
+            {
                 slice_map_or_set_by_key(c, at, coll, hdr.tag, spec)
             }
-            ObjTag::PMap | ObjTag::PSet => scan_entries_by_key(c, at, coll, hdr.tag, spec),
+            ObjTag::PMap | ObjTag::FlatMap | ObjTag::PSet => {
+                scan_entries_by_key(c, at, coll, hdr.tag, spec)
+            }
             ObjTag::PamSeq if !force_scan => slice_pam_seq_by_key(c, at, coll, spec),
             ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 if !force_scan => {
                 slice_pvec_by_key(c, at, coll, spec)
@@ -468,7 +472,7 @@ unsafe fn scan_entries_by_key(
                 let xs: Vec<Word> = kept.into_iter().map(|(k, _)| k).collect();
                 or_rt_err(at, c.heap.alloc_pset(&xs))
             }
-            ObjTag::PMap => or_rt_err(at, c.heap.alloc_pmap(&kept)),
+            ObjTag::PMap | ObjTag::FlatMap => or_rt_err(at, c.heap.alloc_pmap(&kept)),
             _ => {
                 let xs: Vec<Word> = kept.into_iter().map(|(_, v)| v).collect();
                 or_rt_err(at, c.heap.alloc_pam_seq(&xs))

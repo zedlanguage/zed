@@ -350,7 +350,7 @@ mod tests {
     fn shrink_to(heap: &mut RtHeap, rem: usize) -> Vec<Word> {
         let mut pads = Vec::new();
         while heap.remaining_budget().unwrap_or(0) > rem {
-            let Ok(w) = heap.alloc_bytes(&[0u8; 1]) else {
+            let Ok(w) = heap.alloc_bigint(1, &[1]) else {
                 break;
             };
             pads.push(w);

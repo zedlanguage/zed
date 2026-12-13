@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 
+use crate::bytes::BytesView;
 use crate::heap::{RcHeader, RtError, RtHeap};
 use crate::word::Word;
 
@@ -386,11 +387,11 @@ impl RtHeap {
         self.bytes_len_inner(word)
     }
 
-    /// Returns the borrowed byte slice view of a `BytesSlice` word.
+    /// Returns the borrowed or inline byte view of a `SmallBytes` or `BytesSlice` word.
     ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
-    pub unsafe fn bytes_as_slice(&self, word: Word) -> Result<&[u8], RtError> {
+    pub unsafe fn bytes_as_slice(&self, word: Word) -> Result<BytesView<'_>, RtError> {
         self.bytes_as_slice_inner(word)
     }
 

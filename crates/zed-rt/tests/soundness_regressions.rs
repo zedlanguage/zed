@@ -47,8 +47,9 @@ fn bytes_buf_word_cmp_no_ub_and_atom_antisymmetry() {
     unsafe {
         let mut heap = RtHeap::new();
 
-        // 1-byte BytesBuf (< 32 bytes — would OOB read if misinterpreted as BytesSliceBody).
-        let s1 = heap.alloc_bytes(b"a").unwrap();
+        // 16-byte BytesBuf (< 32 bytes — would OOB read if misinterpreted as BytesSliceBody).
+        let small16 = b"a0123456789abcde";
+        let s1 = heap.alloc_bytes(small16).unwrap();
         let buf1 = heap.bytes_backing_word(s1).unwrap();
 
         // 32-byte BytesBuf starting with forged `tag::HEAP_PTR` + invalid pointer `0xDEAD_BEEF...`.
@@ -63,11 +64,11 @@ fn bytes_buf_word_cmp_no_ub_and_atom_antisymmetry() {
         // Comparing BytesBuf vs BytesBuf and BytesBuf vs BytesSlice uses raw byte content safely.
         assert_eq!(
             heap.cmp_words(buf1, buf_forged).unwrap(),
-            b"a".as_slice().cmp(&forged)
+            small16.as_slice().cmp(&forged)
         );
         assert_eq!(
             heap.cmp_words(buf_forged, buf1).unwrap(),
-            forged.as_slice().cmp(b"a")
+            forged.as_slice().cmp(small16)
         );
         assert_eq!(heap.cmp_words(buf1, s1).unwrap(), Ordering::Equal);
         assert_eq!(

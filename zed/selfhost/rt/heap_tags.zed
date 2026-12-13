@@ -126,6 +126,11 @@ obj_tag_flat_i64() -> int = 20;
 /// Object tag `21`.
 obj_tag_flat_f64() -> int = 21;
 
+/// Discriminant for Perceus-unique open-addressed Robin-Hood maps (`22`, past `FlatI64=20`, `FlatF64=21`).
+///
+/// ## Returns
+/// Object tag `22`.
+obj_tag_flat_map() -> int = 22;
 /// Fixed byte size of the C-ABI `RcHeader` (`24` bytes).
 ///
 /// ## Returns

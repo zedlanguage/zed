@@ -286,7 +286,7 @@ unsafe fn cmp_bytes_pair(ctx: &RtContext, a: Word, b: Word) -> Option<Ordering> 
     // SAFETY: Caller guarantees `a` and `b` live in `ctx.heap`.
     unsafe {
         if let (Ok(ba), Ok(bb)) = (ctx.heap.bytes_as_slice(a), ctx.heap.bytes_as_slice(b)) {
-            return Some(ba.cmp(bb));
+            return Some(ba.cmp(&bb));
         }
         let (ba, bb) = (word_bytes_items(ctx, a)?, word_bytes_items(ctx, b)?);
         for (&xa, &xb) in ba.iter().zip(bb.iter()) {
@@ -490,8 +490,11 @@ pub(crate) unsafe fn eval_order_binary(
     ))
 }
 
-#[expect(unsafe_code, reason = "checking Rope tag on raw Word")]
+#[expect(unsafe_code, reason = "checking Rope or SmallString tag on raw Word")]
 pub(crate) unsafe fn is_rope(ctx: &RtContext, w: Word) -> bool {
+    if w.is_small_str() {
+        return true;
+    }
     // SAFETY: Caller guarantees `w` belongs to `ctx.heap`.
     unsafe { ctx.heap.header(w) }
         .is_ok_and(|h| matches!(h.tag, ObjTag::RopeLeaf | ObjTag::RopeConcat))

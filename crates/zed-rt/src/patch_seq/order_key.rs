@@ -33,9 +33,12 @@ pub(crate) fn initial_order_key(rank: usize, total: usize) -> Word {
 }
 
 #[inline]
-fn unpack_order_key(heap: &RtHeap, key: Word) -> Result<(i64, &[u8]), RtError> {
+fn unpack_order_key(
+    heap: &RtHeap,
+    key: Word,
+) -> Result<(i64, crate::bytes::BytesView<'_>), RtError> {
     if let Some(base) = key.as_int() {
-        return Ok((base, &[]));
+        return Ok((base, crate::bytes::BytesView::Borrowed(&[])));
     }
     let parts = heap.tuple_items_inner(key)?;
     let base = parts
@@ -59,7 +62,7 @@ pub(crate) fn cmp_order_key(heap: &RtHeap, a: Word, b: Word) -> Result<Ordering,
     }
     let (ba, fa) = unpack_order_key(heap, a)?;
     let (bb, fb) = unpack_order_key(heap, b)?;
-    Ok(ba.cmp(&bb).then_with(|| fa.cmp(fb)))
+    Ok(ba.cmp(&bb).then_with(|| fa.as_slice().cmp(fb.as_slice())))
 }
 
 /// Finds the current 0-based rank of `target_ok` inside `PamSeq` `root` in
@@ -192,9 +195,9 @@ fn mint_one_between(heap: &mut RtHeap, lo: Word, hi: Word) -> Result<Word, RtErr
             return Ok(Word::int(((ba as i128 + bb as i128) / 2) as i64));
         }
         if diff == 1 {
-            (ba, next_above(fa))
+            (ba, next_above(&fa))
         } else {
-            (ba, midpoint_bytes(fa, fb))
+            (ba, midpoint_bytes(&fa, &fb))
         }
     };
     alloc_frac_order_key(heap, base, &bytes)

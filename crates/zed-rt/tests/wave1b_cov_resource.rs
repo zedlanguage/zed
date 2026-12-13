@@ -147,7 +147,10 @@ fn perceus_resource_heap_owned_managed_order_and_oom() {
 
     // Non-resource AtomPayload drop exercises `finalize_dead_resource_ptr` early return,
     // and non-resource OwnedWords hit `resource_slot_ref` tag mismatch / error branches.
-    let rope_ow = ctx.heap.alloc_rope_str_owned("not-a-res").expect("rope");
+    let rope_ow = ctx
+        .heap
+        .alloc_rope_str_owned("not-a-resource-heap-rope")
+        .expect("rope");
     let payload = OwnedWord::int(7);
     let user_atom = ctx
         .heap

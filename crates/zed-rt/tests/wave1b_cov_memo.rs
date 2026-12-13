@@ -22,8 +22,8 @@ fn abi_memo_and_concurrent_memo_full_matrix() {
     let mut ctx = RtContext::new(64);
     let cp = &raw mut ctx;
     let null_m: *mut RtContext = std::ptr::null_mut();
-    let r = ctx.heap.alloc_rope_str("mixed-arg").expect("r");
-    let r2 = ctx.heap.alloc_rope_str("v2").expect("r2");
+    let r = ctx.heap.alloc_rope_str("mixed-arg-heap-rope").expect("r");
+    let r2 = ctx.heap.alloc_rope_str("value-v2-heap-rope").expect("r2");
     // SAFETY: No captured words (`&[]`), valid code pointer sentinel for hash-rejection test.
     let clo = unsafe { ctx.heap.alloc_closure(0x2000, 1, &[]) }.expect("clo");
     let mixed_args = [Word::int(7), r];
@@ -226,7 +226,10 @@ fn abi_memo_and_concurrent_memo_full_matrix() {
         ctx.heap.dec_rc(out).expect("dec out");
         // Cross-heap lookup returns HeapMismatch (`MEMO_STATUS_SKIP` + CONTRACT_MISMATCH atom).
         let mut other_ctx = RtContext::new(64);
-        let other_r = other_ctx.heap.alloc_rope_str("mixed-arg").expect("or");
+        let other_r = other_ctx
+            .heap
+            .alloc_rope_str("mixed-arg-heap-rope")
+            .expect("or");
         let other_args = [Word::int(7), other_r];
         assert_eq!(
             zed_rt_memo_lookup(

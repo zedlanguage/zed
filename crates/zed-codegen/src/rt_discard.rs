@@ -200,7 +200,10 @@ unsafe fn try_descend_child_family(
         let Ok(hdr) = c.heap.header(val) else {
             return Ok(None);
         };
-        if !matches!(hdr.tag, ObjTag::PMap | ObjTag::PSet | ObjTag::Range) {
+        if !matches!(
+            hdr.tag,
+            ObjTag::PMap | ObjTag::FlatMap | ObjTag::PSet | ObjTag::Range
+        ) {
             return Ok(None);
         }
         extract_sorted_kv_res(c, val)

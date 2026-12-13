@@ -15,8 +15,8 @@ use super::validate::{
 fn reactive_dag_slots_error_branches() -> Result<(), Box<dyn Error>> {
     let mut h1 = RtHeap::new();
     let mut h2 = RtHeap::new();
-    let w1 = h1.alloc_rope_str_owned("w1")?;
-    let w2 = h2.alloc_rope_str_owned("w2")?;
+    let w1 = h1.alloc_rope_str_owned("reactive-heap-word-1")?;
+    let w2 = h2.alloc_rope_str_owned("reactive-heap-word-2")?;
     assert!(words_eq(&h2, &w1, &w2).is_err());
     assert!(words_eq(&h1, &w1, &w2).is_err());
     assert!(estimate_owned_word_bytes(&h2, &w1).is_err());
@@ -25,7 +25,7 @@ fn reactive_dag_slots_error_branches() -> Result<(), Box<dyn Error>> {
     assert!(retain_into(&mut h2, &w1, &mut err).is_none());
     assert!(check_rel_err(err).is_err());
 
-    let w_pair = h1.alloc_rope_str_owned("wp")?;
+    let w_pair = h1.alloc_rope_str_owned("reactive-heap-pair-val")?;
     let (mut p, mut c, mut perr) = (None, None, None);
     assert!(store_slot_pair(&mut h2, &mut p, &mut c, w_pair, &mut perr).is_err());
 
@@ -42,9 +42,9 @@ fn reactive_dag_slots_tuple_array_shared_and_eq() -> Result<(), Box<dyn Error>> 
     let mut h = RtHeap::new();
     let i7 = crate::owned::OwnedWord::int(7);
     assert_eq!(estimate_owned_word_bytes(&h, &i7)?, 0);
-    let s1 = h.alloc_rope_str_owned("shared")?;
-    let s2 = h.alloc_rope_str_owned("shared")?;
-    let s3 = h.alloc_rope_str_owned("other")?;
+    let s1 = h.alloc_rope_str_owned("shared-heap-rope-payload")?;
+    let s2 = h.alloc_rope_str_owned("shared-heap-rope-payload")?;
+    let s3 = h.alloc_rope_str_owned("other-heap-rope-payload")?;
     assert!(words_eq(&h, &s1, &s2)?);
     assert!(!words_eq(&h, &s1, &s3)?);
     assert!(check_rel_err(None).is_ok());

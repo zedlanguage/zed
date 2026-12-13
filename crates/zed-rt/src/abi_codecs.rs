@@ -80,11 +80,22 @@ fn read(heap: &RtHeap, word: Word, depth: u8) -> Option<CodecValue<'_>> {
     if let Some(n) = word.as_f64() {
         return Some(CodecValue::Float(n));
     }
-    match heap.header_inner(word).ok()?.tag {
-        ObjTag::BytesBuf | ObjTag::BytesSlice => heap
+    if word.is_small_str() {
+        return heap.rope_to_string_inner(word).ok().map(CodecValue::Text);
+    }
+    if word.is_small_bytes() {
+        return heap
             .bytes_as_slice_inner(word)
             .ok()
-            .map(|s| CodecValue::Bytes(s.into())),
+            .map(|v| CodecValue::Bytes(v.to_vec().into()));
+    }
+    match heap.header_inner(word).ok()?.tag {
+        ObjTag::BytesBuf | ObjTag::BytesSlice => {
+            heap.bytes_as_slice_inner(word).ok().map(|v| match v {
+                crate::bytes::BytesView::Borrowed(s) => CodecValue::Bytes(s.into()),
+                crate::bytes::BytesView::Inline { .. } => CodecValue::Bytes(v.to_vec().into()),
+            })
+        }
         ObjTag::RopeLeaf | ObjTag::RopeConcat => {
             heap.rope_to_string_inner(word).ok().map(CodecValue::Text)
         }

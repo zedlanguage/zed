@@ -490,11 +490,10 @@ pub(crate) fn emit_maybe_masked_dec_rc<M: Module>(
     }
 }
 
-/// Emits an unconditional RC decrement call on `vid` (atomic or non-atomic per `SharePlan`).
+/// Emits an RC decrement on `vid` guarded by `wt == tag::HEAP_PTR` (atomic or non-atomic per `SharePlan`).
 pub(crate) fn emit_unconditional_dec_rc<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId) {
     let val = fl.val(vid);
     let (wt, wp) = box_to_word(&mut fl.builder, val);
     let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, vid);
-    let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-    fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
+    crate::ssa_prim_euclid::emit_heap_guarded_rc_call(fl, sym, wt, wp);
 }

@@ -225,8 +225,9 @@ fn c_abi_round_trip_empty_slices_wrong_tags_and_oom() {
         // OOM (`#allocFailed`) via memory-capped RtContext across constructors & split.
         let mut limited = RtContext::with_limits(4, 16);
         let lctx: *mut RtContext = &mut limited;
+        let long_oom = b"0123456789abcdef_oom";
         assert_eq!(
-            zed_rt_str_new(lctx, a_bytes.as_ptr(), a_bytes.len()),
+            zed_rt_str_new(lctx, long_oom.as_ptr(), long_oom.len()),
             alloc_err
         );
         assert_eq!(
@@ -243,12 +244,13 @@ fn c_abi_round_trip_empty_slices_wrong_tags_and_oom() {
             alloc_err
         );
 
-        // Split succeeds on the two leaves (30B each) but fails when allocating the 2-tuple (56B).
-        let mut split_cap = RtContext::with_limits(4, 96);
+        // Split succeeds on the two heap leaves (40B each) but fails when allocating the 2-tuple (56B).
+        let mut split_cap = RtContext::with_limits(4, 150);
         let sctx: *mut RtContext = &mut split_cap;
-        let small = zed_rt_str_new(sctx, a_bytes.as_ptr(), a_bytes.len());
-        assert_eq!(zed_rt_str_split(sctx, small, 3), alloc_err);
-        zed_rt_dec_rc(sctx, small);
+        let big_s = b"0123456789abcdef0123456789abcdef";
+        let big_w = zed_rt_str_new(sctx, big_s.as_ptr(), big_s.len());
+        assert_eq!(zed_rt_str_split(sctx, big_w, 16), alloc_err);
+        zed_rt_dec_rc(sctx, big_w);
         assert_eq!(zed_rt_live_objects(sctx), 0);
     }
 }
@@ -369,7 +371,7 @@ fn c_abi_ports_and_limits_round_trip() {
         let mut oom_ctx = RtContext::with_limits(8, 16);
         oom_ctx.set_ports(Box::new(
             MemoryPortHost::new(PortCaps::stdio().with_clock(true))
-                .with_stdin("toolong\n")
+                .with_stdin("toolong-heap-line-exceeding-14-bytes\n")
                 .with_clock(u64::MAX, u64::MAX, 0),
         ));
         let optr: *mut RtContext = &mut oom_ctx;
@@ -506,15 +508,19 @@ fn c_abi_str_extended_oom_and_invalid_utf8_paths() {
         }
         assert_eq!(zed_rt_live_objects(cptr), 0);
 
-        // Tiny heap budget exercises OOM `error_atom` arms in `abi_str.rs`.
-        let mut oom_ctx = RtContext::with_limits(8, 34);
+        // Tiny heap budget exercises OOM `error_atom` arms in `abi_str.rs` for > 14B strings,
+        // while single-codepoint inline `SmallString` succeeds with 0 B heap allocation!
+        let mut oom_ctx = RtContext::with_limits(8, 60);
         let optr: *mut RtContext = &mut oom_ctx;
-        let small = zed_rt_str_new(optr, b"ab".as_ptr(), 2);
-        assert_eq!(zed_rt_str_from_codepoint(optr, 65), alloc_err);
-        assert_eq!(zed_rt_str_char_at(optr, small, 0), alloc_err);
-        assert_eq!(zed_rt_str_slice(optr, small, 0, 1), alloc_err);
-        assert_eq!(zed_rt_str_to_bytes(optr, small), alloc_err);
-        zed_rt_dec_rc(optr, small);
+        let long_s = zed_rt_str_new(optr, b"0123456789abcdefghij".as_ptr(), 20);
+        assert!(long_s.is_heap_ptr());
+        let cp_ok = zed_rt_str_from_codepoint(optr, 65);
+        assert!(cp_ok.is_small_str());
+        let ch_ok = zed_rt_str_char_at(optr, long_s, 0);
+        assert!(ch_ok.is_small_str());
+        assert_eq!(zed_rt_str_slice(optr, long_s, 0, 18), alloc_err);
+        assert_eq!(zed_rt_str_to_bytes(optr, long_s), alloc_err);
+        zed_rt_dec_rc(optr, long_s);
         assert_eq!(zed_rt_live_objects(optr), 0);
     }
 }

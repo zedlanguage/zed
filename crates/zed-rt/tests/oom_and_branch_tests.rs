@@ -454,9 +454,12 @@ fn bytes_range_pset_and_word_cmp_edge_paths() {
         // Bytes & Range OOM sweeps.
         assert!(
             sweep_oom(
-                256,
+                320,
                 16,
-                |h| Ok((h.alloc_bytes(b"hello")?, h.alloc_bytes(b"world")?)),
+                |h| Ok((
+                    h.alloc_bytes(b"hello-0123456789")?,
+                    h.alloc_bytes(b"world-0123456789")?,
+                )),
                 |h, &(a, b)| h.bytes_concat(a, b),
                 |h, (a, b)| {
                     h.dec_rc(a)?;
@@ -468,12 +471,12 @@ fn bytes_range_pset_and_word_cmp_edge_paths() {
         );
         assert!(
             sweep_oom(
-                128,
+                256,
                 16,
-                |h| h.alloc_bytes(b"hello"),
+                |h| h.alloc_bytes(b"hello-world-0123456789abcdef"),
                 |h, &a| {
                     h.inc_rc(a)?;
-                    match h.bytes_slice_or_reuse(a, 1, 4) {
+                    match h.bytes_slice_or_reuse(a, 1, 20) {
                         Ok(w) => Ok(w),
                         Err(e) => {
                             h.dec_rc(a)?;

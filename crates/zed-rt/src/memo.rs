@@ -29,7 +29,7 @@ mod concurrent_table;
 mod concurrent_tests;
 mod hasher;
 mod scope;
-mod word_hash;
+pub(crate) mod word_hash;
 
 use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
@@ -38,7 +38,7 @@ use thiserror::Error;
 
 use crate::heap::{RtError, RtHeap};
 use crate::owned::{OwnedWord, WordRef};
-use crate::word::{Word, builtin_atom, tag};
+use crate::word::{Word, builtin_atom};
 
 pub use self::arena::MemoArena;
 pub use self::concurrent::ConcurrentMemoArena;
@@ -391,10 +391,7 @@ pub struct PromotedWord {
 impl PromotedWord {
     /// Wraps an immediate scalar [`Word`] with zero RC or heap binding.
     pub fn from_scalar(word: Word) -> Result<Self, MemoError> {
-        if !matches!(
-            word.tag(),
-            tag::UNIT | tag::BOOL | tag::INT | tag::F64 | tag::ATOM
-        ) {
+        if !word.is_valid_scalar() {
             return Err(MemoError::Heap(RtError::RefCount {
                 reason: "cannot wrap raw heap pointer or unknown tag as scalar PromotedWord",
             }));

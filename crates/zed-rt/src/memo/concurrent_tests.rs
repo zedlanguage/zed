@@ -453,8 +453,8 @@ fn whitebox_inplace_scrub_migrating_touch_and_cross_heap_slot_rollback() {
         ArenaPolicy::Standard,
     );
     if let (Ok(sa), Ok(sb)) = (
-        heap_a.alloc_rope_str_owned("ha"),
-        heap_b.alloc_rope_str_owned("hb"),
+        heap_a.alloc_rope_str_owned("heap-a-promoted-str"),
+        heap_b.alloc_rope_str_owned("heap-b-promoted-str"),
     ) && let (Ok(pa), Ok(pb)) = (
         PromotedWord::promote(&mut heap_a, sa),
         PromotedWord::promote(&mut heap_b, sb),
@@ -483,8 +483,8 @@ fn whitebox_inplace_scrub_migrating_touch_and_cross_heap_slot_rollback() {
             ArenaPolicy::CryptoWipeOnDrop,
         );
         if let (Ok(sa2), Ok(sa3)) = (
-            heap_a.alloc_rope_str_owned("ha2"),
-            heap_a.alloc_rope_str_owned("ha3-retired"),
+            heap_a.alloc_rope_str_owned("heap-a2-promoted-str"),
+            heap_a.alloc_rope_str_owned("heap-a3-retired-str"),
         ) && let (Ok(pa2), Ok(pa3)) = (
             PromotedWord::promote(&mut heap_a, sa2),
             PromotedWord::promote(&mut heap_a, sa3),

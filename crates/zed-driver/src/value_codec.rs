@@ -230,6 +230,14 @@ fn enter_word_to_kernel<'a>(
         vals.push(Value::F64(CanonF64::new(f)));
     } else if let Some(r) = rt_owned::word_ref_to_rat(ctx, word) {
         vals.push(Value::Rat(r));
+    } else if word.is_small_str() {
+        vals.push(Value::Str(
+            ctx.heap.inspect_rope_to_string(word).map_err(rt_err)?,
+        ));
+    } else if word.is_small_bytes() {
+        vals.push(Value::Bytes(
+            ctx.heap.inspect_bytes(word).map_err(rt_err)?.to_vec(),
+        ));
     } else if let Some((id, payloads)) = rt_owned::decode_atom_payload_ref(ctx, word) {
         work.push(FromWordTask::FinishAtom(id, payloads.len()));
         work.extend(payloads.into_iter().rev().map(FromWordTask::Enter));
@@ -282,7 +290,7 @@ fn enter_heap_word_to_kernel<'a>(
             ));
             work.extend(fs.into_iter().rev().map(|(_, v)| FromWordTask::Enter(v)));
         }
-        ObjTag::PMap => {
+        ObjTag::PMap | ObjTag::FlatMap => {
             let es = ctx.heap.inspect_pmap_entries(word).map_err(rt_err)?;
             work.push(FromWordTask::FinishPMap(es.len()));
             for (k, v) in es.into_iter().rev() {
@@ -438,10 +446,11 @@ fn format_heap_step<'a>(
         }
         return;
     }
-    if ctx
-        .heap
-        .inspect_header(word)
-        .is_ok_and(|h| matches!(h.tag, ObjTag::RopeLeaf | ObjTag::RopeConcat))
+    if (word.is_small_str()
+        || ctx
+            .heap
+            .inspect_header(word)
+            .is_ok_and(|h| matches!(h.tag, ObjTag::RopeLeaf | ObjTag::RopeConcat)))
         && let Ok(s) = ctx.heap.inspect_rope_to_string(word)
     {
         let _ = write!(out, "{s:?}");
@@ -457,7 +466,7 @@ fn format_heap_step<'a>(
     {
         push_seq_tasks(&items, "[", "]", stack);
     } else if let Ok(bytes) = ctx.heap.inspect_bytes(word) {
-        crate::value_codec_typed::write_bytes_surface(bytes, out);
+        crate::value_codec_typed::write_bytes_surface(&bytes, out);
     } else if let Ok(entries) = ctx.heap.inspect_pmap_entries(word) {
         stack.push(FmtTask::Lit(")"));
         for (i, &(k, v)) in entries.iter().enumerate().rev() {

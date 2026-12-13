@@ -38,7 +38,10 @@ fn read_word_seq(heap: &RtHeap, list_word: Word) -> Result<Vec<Word>, RtError> {
     }
 }
 
-fn extract_der_slices(heap: &RtHeap, list_word: Word) -> Result<Vec<&[u8]>, RtError> {
+fn extract_der_slices(
+    heap: &RtHeap,
+    list_word: Word,
+) -> Result<Vec<crate::bytes::BytesView<'_>>, RtError> {
     let items = read_word_seq(heap, list_word)?;
     let mut slices = Vec::with_capacity(items.len());
     for item in items {
@@ -137,12 +140,13 @@ pub unsafe extern "C" fn zed_rt_tls_verify_chain(
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     let mut store = TrustStore::new();
-    for root_der in root_slices {
+    for root_der in &root_slices {
         if let Err(ref err) = store.add_root_der(root_der) {
             return chain_error_atom(err);
         }
     }
-    match verify_certificate_chain(&chain_slices, &store, &host_str, now) {
+    let chain_refs: Vec<&[u8]> = chain_slices.iter().map(|v| v.as_slice()).collect();
+    match verify_certificate_chain(&chain_refs, &store, &host_str, now) {
         Ok(_) => Word::bool(true),
         Err(ref err) => chain_error_atom(err),
     }
@@ -186,9 +190,9 @@ pub unsafe extern "C" fn zed_rt_tls_seal_record(
     }
     let mut key = [0u8; 32];
     let mut iv = [0u8; 12];
-    key.copy_from_slice(k_slice);
-    iv.copy_from_slice(iv_slice);
-    let sealed = seal_at_seq(&key, &iv, seq_u64, pt_slice);
+    key.copy_from_slice(&k_slice);
+    iv.copy_from_slice(&iv_slice);
+    let sealed = seal_at_seq(&key, &iv, seq_u64, &pt_slice);
     crate::tls_tcp::wipe_bytes(&mut key);
     crate::tls_tcp::wipe_bytes(&mut iv);
     let frame = match sealed {

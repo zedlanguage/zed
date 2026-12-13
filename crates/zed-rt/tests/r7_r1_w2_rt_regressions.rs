@@ -202,7 +202,10 @@ fn u09_par_fork_and_dag_abi_pre_zero_out_ptr_and_clone_closures() -> TestRes {
     unsafe {
         let elems = ctx_b.heap.tuple_items(out_b[0])?;
         assert_eq!(elems.len(), 2);
-        assert_eq!(ctx_b.heap.bytes_as_slice(elems[0])?, b"fork_bytes");
+        assert_eq!(
+            ctx_b.heap.bytes_as_slice(elems[0])?,
+            b"fork_bytes_heap_backing_buf"
+        );
         assert_eq!(ctx_b.heap.pvec_len(elems[1])?, 3);
         ctx_b.heap.dec_rc(out_b[0])?;
     }
@@ -253,7 +256,7 @@ unsafe extern "C" fn lane_make_bytes_and_pvec(
 ) -> Word {
     // SAFETY: `ctx` is an exclusive per-worker `RtContext` provided by `zed_rt_par_fork_all`.
     let ctx_ref = unsafe { &mut *ctx };
-    let Ok(bs) = ctx_ref.heap.alloc_bytes(b"fork_bytes") else {
+    let Ok(bs) = ctx_ref.heap.alloc_bytes(b"fork_bytes_heap_backing_buf") else {
         return Word::atom(builtin_atom::OUT_OF_MEMORY);
     };
     // SAFETY: `bytes_backing_word`, `alloc_pvec_empty`, `pvec_push`, and `alloc_tuple` operate on exclusive `ctx_ref.heap`.

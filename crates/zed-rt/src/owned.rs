@@ -117,10 +117,7 @@ impl OwnedWord {
 
     /// Wraps a scalar [`Word`] into an [`OwnedWord`], rejecting heap pointers and unknown tags.
     pub fn from_scalar(word: Word) -> Result<Self, RtError> {
-        if !matches!(
-            word.tag(),
-            tag::UNIT | tag::BOOL | tag::INT | tag::F64 | tag::ATOM
-        ) {
+        if !word.is_valid_scalar() {
             return Err(RtError::RefCount {
                 reason: "cannot wrap raw heap pointer or unknown tag as scalar OwnedWord",
             });
@@ -235,6 +232,18 @@ impl OwnedWord {
         self.word.is_atom()
     }
 
+    /// Returns `true` if this value is an inline `SmallString` (`0..=14` UTF-8 bytes).
+    #[must_use]
+    pub const fn is_small_str(&self) -> bool {
+        self.word.is_small_str()
+    }
+
+    /// Returns `true` if this value is an inline `SmallBytes` (`0..=14` bytes).
+    #[must_use]
+    pub const fn is_small_bytes(&self) -> bool {
+        self.word.is_small_bytes()
+    }
+
     /// Returns `true` if this value references an RC-managed heap object.
     #[must_use]
     pub const fn is_heap_ptr(&self) -> bool {
@@ -303,7 +312,21 @@ impl RtHeap {
         Ok(word.word)
     }
 
-    fn wrap_allocated(&self, word: Word) -> OwnedWord {
+    /// Safely allocates a Perceus-unique open-addressed [`crate::ObjTag::FlatMap`]
+    /// after validating every pair belongs to `self`.
+    pub fn alloc_flat_map_owned(
+        &mut self,
+        entries: &[(&OwnedWord, &OwnedWord)],
+    ) -> Result<OwnedWord, RtError> {
+        let mut raw = Vec::with_capacity(entries.len());
+        for &(k, v) in entries {
+            raw.push((self.check_owned(k)?, self.check_owned(v)?));
+        }
+        let w = self.alloc_flat_map_inner(&raw)?;
+        Ok(self.wrap_allocated(w))
+    }
+
+    pub(crate) fn wrap_allocated(&self, word: Word) -> OwnedWord {
         if word.is_heap_ptr() {
             OwnedWord::heap_word(self.heap_id(), word)
         } else {

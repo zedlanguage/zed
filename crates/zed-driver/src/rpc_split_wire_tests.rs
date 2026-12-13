@@ -378,7 +378,10 @@ fn wired_tcp_pipe_empty_and_atom_failure_paths() {
     // 4b. decode_rpc_response_word and release_rpc_words error paths (cross-heap & non-rope).
     let mut rt_a = RtContext::new(DEFAULT_STACK_LIMIT);
     let mut rt_b = RtContext::new(DEFAULT_STACK_LIMIT);
-    let foreign_w = rt_b.heap.alloc_rope_str_owned("foreign").expect("foreign");
+    let foreign_w = rt_b
+        .heap
+        .alloc_rope_str_owned("foreign-heap-rope-payload")
+        .expect("foreign");
     assert!(decode_rpc_response_word(&rt_a, &foreign_w).is_err());
     let bytes_w = rt_a.heap.alloc_bytes_owned(b"raw").expect("bytes");
     assert!(decode_rpc_response_word(&rt_a, &bytes_w).is_err());

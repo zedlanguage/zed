@@ -1,15 +1,22 @@
 //! Build and execution of optimizing native and device artifacts.
 #![forbid(unsafe_code)]
-use crate::{Cli, Command as Sub, syntax_mode_flag};
+use crate::{Cli, CliOptLevel, Command as Sub, syntax_mode_flag};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, ValueEnum};
-use std::{path::Path, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 use zed_codegen::{
+    OptLevel,
     gpu::{
         GpuTarget, compile_gpu,
         vulkan_exec::{compile_spirv_with_launcher, compile_zir_vulkan_runner},
     },
-    mlir::{compile_mlir, with_temporary_artifact},
+    mlir::{
+        MlirCompileConfig, MlirPgoMode, compile_mlir, compile_mlir_with_config,
+        with_temporary_artifact,
+    },
 };
 use zed_driver::{PackageConfig, compile_workspace_file};
 use zed_verify::{BilinearCert, karatsuba_2limb_cert, verify_bilinear_cert};
@@ -33,19 +40,41 @@ pub(crate) struct DeviceArgs {
     /// Emit a relocatable native `.o` object file without linking (`--backend pure-zed`).
     #[arg(long, global = true)]
     pub(crate) emit_obj: bool,
+    /// Emit LLVM PGO instrumentation (`-fprofile-generate[=<dir>]`) via the MLIR/LLVM backend.
+    #[arg(long = "pgo-generate", global = true, num_args = 0..=1, default_missing_value = "")]
+    pub(crate) pgo_generate: Option<PathBuf>,
+    /// Optimize MLIR/LLVM output using a merged LLVM `.profdata` file (`-fprofile-use=<path>`).
+    #[arg(long = "pgo-use", global = true)]
+    pub(crate) pgo_use: Option<PathBuf>,
 }
 pub(crate) fn dispatch(cli: &Cli) -> Option<Result<String>> {
     let d = &cli.device;
     let gpu = target_id(cli.target.as_deref()) == Some("gpu");
     let backend = d.backend.as_deref();
+    let has_pgo = d.pgo_generate.is_some() || d.pgo_use.is_some();
     if d.emit_obj && !matches!(cli.command, Sub::Build(_)) {
         return Some(Err(anyhow!("--emit-obj requires `zedc build`")));
+    }
+    if has_pgo && !matches!(cli.command, Sub::Build(_)) {
+        return Some(Err(anyhow!(
+            "--pgo-generate and --pgo-use require `zedc build`"
+        )));
+    }
+    if d.pgo_generate.is_some() && d.pgo_use.is_some() {
+        return Some(Err(anyhow!(
+            "conflicting flags: `--pgo-generate` cannot be combined with `--pgo-use`"
+        )));
     }
     if !matches!(cli.command, Sub::Run { .. } | Sub::Build(_)) {
         return None;
     }
     if d.gpu_backend.is_some() && !gpu {
         return Some(Err(anyhow!("--gpu-backend requires --target gpu")));
+    }
+    if has_pgo && backend.is_some() && !is_mlir(backend) {
+        return Some(Err(anyhow!(
+            "`--pgo-generate` / `--pgo-use` require `--backend mlir-llvm`"
+        )));
     }
     if d.emit_obj && !crate::pure_zed_cmd::is_pure_zed(backend) {
         return Some(Err(anyhow!("--emit-obj requires `--backend pure-zed`")));
@@ -58,10 +87,18 @@ pub(crate) fn dispatch(cli: &Cli) -> Option<Result<String>> {
         });
     }
     // Build options shared with the programmatic CLI entry point use its dispatch.
-    if matches!(cli.command, Sub::Build(_)) && d.gpu_backend.is_none() && !d.debug_nan_origin {
+    if matches!(cli.command, Sub::Build(_))
+        && d.gpu_backend.is_none()
+        && !d.debug_nan_origin
+        && !has_pgo
+    {
         return None;
     }
-    if gpu || is_mlir(backend) || (d.debug_nan_origin && matches!(cli.command, Sub::Build(_))) {
+    if gpu
+        || is_mlir(backend)
+        || has_pgo
+        || (d.debug_nan_origin && matches!(cli.command, Sub::Build(_)))
+    {
         return Some(build_or_run(cli, gpu));
     }
     if matches!(cli.command, Sub::Run { .. })
@@ -90,6 +127,7 @@ fn build_or_run(cli: &Cli, gpu: bool) -> Result<String> {
     let (ws, output) = load(cli)?;
     let unit = ws.require_compiled()?;
     let z = &unit.elaborated().context("missing elaborated ZIR")?.module;
+    let mlir_cfg = mlir_config_from_cli(cli)?;
     let device = match d.gpu_backend.unwrap_or(Device::Cuda) {
         Device::Cuda => GpuTarget::Cuda,
         Device::Spirv => GpuTarget::Spirv,
@@ -115,7 +153,7 @@ fn build_or_run(cli: &Cli, gpu: bool) -> Result<String> {
                 || admit(&karatsuba_2limb_cert()),
             )?;
         } else {
-            compile_mlir(z, &unit.interner, unit.atoms, d.debug_nan_origin, path)?;
+            compile_mlir_with_config(z, &unit.interner, unit.atoms, &mlir_cfg, path)?;
         }
         if json {
             return Ok(
@@ -145,11 +183,42 @@ fn build_or_run(cli: &Cli, gpu: bool) -> Result<String> {
                 || admit(&karatsuba_2limb_cert()),
             )?;
         } else {
-            compile_mlir(z, &unit.interner, unit.atoms, d.debug_nan_origin, path)?;
+            compile_mlir_with_config(z, &unit.interner, unit.atoms, &mlir_cfg, path)?;
         }
         let status = Command::new(path).status()?;
         ensure!(status.success(), "compiled program exited with {status}");
         Ok(String::new())
+    })
+}
+
+pub(crate) fn mlir_config_from_cli(cli: &Cli) -> Result<MlirCompileConfig> {
+    let d = &cli.device;
+    let opt_cli = match &cli.command {
+        Sub::Build(b) => b.opt,
+        Sub::Run { opt, .. } => *opt,
+        _ => CliOptLevel::Release,
+    };
+    let is_speed = opt_cli == CliOptLevel::Speed;
+    let pgo = match (&d.pgo_generate, &d.pgo_use) {
+        (Some(_), Some(_)) => {
+            bail!("conflicting flags: `--pgo-generate` cannot be combined with `--pgo-use`")
+        }
+        (Some(dir), None) => {
+            let opt_dir = (!dir.as_os_str().is_empty()).then(|| dir.clone());
+            MlirPgoMode::Generate(opt_dir)
+        }
+        (None, Some(profdata)) => MlirPgoMode::Use(profdata.clone()),
+        (None, None) => MlirPgoMode::None,
+    };
+    Ok(MlirCompileConfig {
+        debug_nan_origin: d.debug_nan_origin,
+        opt_level: if is_speed {
+            OptLevel::Speed
+        } else {
+            OptLevel::Fast
+        },
+        native_cpu: is_speed,
+        pgo,
     })
 }
 fn load(cli: &Cli) -> Result<(zed_driver::CompiledWorkspace, Option<&Path>)> {
@@ -270,6 +339,8 @@ pub(crate) fn build(b: crate::BuildCliArgs) -> Result<String> {
         gpu_backend: None,
         debug_nan_origin: false,
         emit_obj: false,
+        pgo_generate: None,
+        pgo_use: None,
     };
     build_or_run(
         &Cli {
@@ -294,10 +365,134 @@ pub(crate) fn is_mlir(backend: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
     #[test]
     fn compiler_admission_rejects_a_modified_coefficient() {
         let mut cert = karatsuba_2limb_cert();
         cert.w[0].value = cert.scale.add(&cert.scale);
         assert!(admit(&cert).is_err());
+    }
+
+    #[test]
+    fn pgo_and_opt_speed_cli_flags_route_and_reject_conflicts() {
+        let cli_speed = Cli::try_parse_from([
+            "zedc",
+            "build",
+            "--backend",
+            "mlir-llvm",
+            "--opt",
+            "speed",
+            "a.zed",
+            "-o",
+            "out",
+        ])
+        .expect("parse speed");
+        let cfg_speed = mlir_config_from_cli(&cli_speed).expect("cfg speed");
+        assert_eq!(cfg_speed.opt_level, OptLevel::Speed);
+        assert!(cfg_speed.native_cpu);
+        assert_eq!(cfg_speed.pgo, MlirPgoMode::None);
+
+        let cli_gen = Cli::try_parse_from([
+            "zedc",
+            "build",
+            "--opt",
+            "speed",
+            "--pgo-generate",
+            "pdir",
+            "a.zed",
+            "-o",
+            "out",
+        ])
+        .expect("parse pgo-generate");
+        let cfg_gen = mlir_config_from_cli(&cli_gen).expect("cfg gen");
+        assert_eq!(
+            cfg_gen.pgo,
+            MlirPgoMode::Generate(Some(PathBuf::from("pdir")))
+        );
+
+        let cli_gen_bare = Cli::try_parse_from([
+            "zedc",
+            "build",
+            "--pgo-generate",
+            "--",
+            "a.zed",
+            "-o",
+            "out",
+        ]);
+        let _ = cli_gen_bare;
+        let cli_use = Cli::try_parse_from([
+            "zedc",
+            "build",
+            "--opt",
+            "speed",
+            "--pgo-use",
+            "m.profdata",
+            "a.zed",
+            "-o",
+            "out",
+        ])
+        .expect("parse pgo-use");
+        let cfg_use = mlir_config_from_cli(&cli_use).expect("cfg use");
+        assert_eq!(cfg_use.pgo, MlirPgoMode::Use(PathBuf::from("m.profdata")));
+
+        // Conflict: `--pgo-generate` + `--pgo-use` fails closed.
+        let cli_both = Cli::try_parse_from([
+            "zedc",
+            "build",
+            "--pgo-generate",
+            "d",
+            "--pgo-use",
+            "m.profdata",
+            "a.zed",
+            "-o",
+            "out",
+        ])
+        .expect("parse both");
+        assert!(dispatch(&cli_both).is_some_and(|r| r.is_err()));
+        assert!(mlir_config_from_cli(&cli_both).is_err());
+
+        // Default (non-speed) build and `run` subcommand resolve to `OptLevel::Fast` + `native_cpu = false`.
+        let cli_fast = Cli::try_parse_from([
+            "zedc",
+            "build",
+            "--backend",
+            "mlir-llvm",
+            "--opt",
+            "fast",
+            "a.zed",
+            "-o",
+            "out",
+        ])
+        .expect("parse fast");
+        let cfg_fast = mlir_config_from_cli(&cli_fast).expect("cfg fast");
+        assert_eq!(cfg_fast.opt_level, OptLevel::Fast);
+        assert!(!cfg_fast.native_cpu);
+        let cli_run_ok =
+            Cli::try_parse_from(["zedc", "run", "--backend", "mlir-llvm", "a.zed"]).expect("run");
+        let cfg_run = mlir_config_from_cli(&cli_run_ok).expect("cfg run");
+        assert_eq!(cfg_run.opt_level, OptLevel::Fast);
+        let cli_check = Cli::try_parse_from(["zedc", "check", "a.zed"]).expect("check");
+        assert!(mlir_config_from_cli(&cli_check).is_ok());
+
+        // Non-build subcommand rejects `--pgo-generate`.
+        let cli_run = Cli::try_parse_from(["zedc", "run", "--pgo-generate", "d", "a.zed"])
+            .expect("parse run");
+        assert!(dispatch(&cli_run).is_some_and(|r| r.is_err()));
+
+        // Non-mlir explicit backend rejects `--pgo-use`.
+        let cli_bad_be = Cli::try_parse_from([
+            "zedc",
+            "build",
+            "--backend",
+            "cranelift",
+            "--pgo-use",
+            "m.profdata",
+            "a.zed",
+            "-o",
+            "out",
+        ])
+        .expect("parse bad backend");
+        assert!(dispatch(&cli_bad_be).is_some_and(|r| r.is_err()));
     }
 }

@@ -165,6 +165,20 @@ fn enter_hash_heap_word(
     work: &mut Vec<HashTask>,
     results: &mut Vec<FactAddr>,
 ) -> Result<(), RtError> {
+    if w.is_small_str() {
+        let s = heap.rope_to_string_inner(w)?;
+        let mut h = FactHasher::new(FactDomain::Value);
+        h.write_variant(5, |hh| hh.write_str(&s));
+        results.push(h.finish());
+        return Ok(());
+    }
+    if w.is_small_bytes() {
+        let bs = heap.bytes_as_slice_inner(w)?;
+        let mut h = FactHasher::new(FactDomain::Value);
+        h.write_variant(6, |hh| hh.write_bytes(&bs));
+        results.push(h.finish());
+        return Ok(());
+    }
     match heap.header_inner(w)?.tag {
         ObjTag::BigInt => {
             let (sign, limbs) = heap.bigint_parts_inner(w)?;
@@ -182,7 +196,7 @@ fn enter_hash_heap_word(
         ObjTag::BytesBuf | ObjTag::BytesSlice => {
             let bs = heap.bytes_as_slice_inner(w)?;
             let mut h = FactHasher::new(FactDomain::Value);
-            h.write_variant(6, |hh| hh.write_bytes(bs));
+            h.write_variant(6, |hh| hh.write_bytes(&bs));
             results.push(h.finish());
         }
         ObjTag::Tuple => push_seq_hash(heap.tuple_items_inner(w)?, work),
@@ -190,7 +204,7 @@ fn enter_hash_heap_word(
         ObjTag::FlatI64 | ObjTag::FlatF64 => push_seq_hash(&heap.flat_to_words_inner(w)?, work),
         ObjTag::PVecRoot => push_seq_hash(&heap.pvec_to_vec_inner(w)?, work),
         ObjTag::PamSeq => push_seq_hash(&heap.pam_seq_to_vec_inner(w)?, work),
-        ObjTag::PMap => {
+        ObjTag::PMap | ObjTag::FlatMap => {
             let entries = heap.pmap_entries_inner(w)?;
             work.push(HashTask::FinishFamily {
                 count: entries.len(),
@@ -306,7 +320,7 @@ pub(crate) fn collect_keypath_entries(heap: &RtHeap, coll: Word) -> Result<Vec<S
     }
     let tag = heap.header_inner(coll)?.tag;
     match tag {
-        ObjTag::PMap => collect_nested_pmap_paths(heap, coll),
+        ObjTag::PMap | ObjTag::FlatMap => collect_nested_pmap_paths(heap, coll),
         ObjTag::PSet => {
             let items = heap.pset_to_vec_inner(coll)?;
             let mut out = Vec::with_capacity(items.len());
@@ -371,8 +385,10 @@ fn collect_nested_pmap_paths(heap: &RtHeap, root: Word) -> Result<Vec<String>, R
             let mut next = Vec::with_capacity(prefix.len() + 1);
             next.extend_from_slice(&prefix);
             next.push(k);
-            let is_nested_map =
-                !v.is_scalar() && heap.header_inner(v).is_ok_and(|h| h.tag == ObjTag::PMap);
+            let is_nested_map = !v.is_scalar()
+                && heap
+                    .header_inner(v)
+                    .is_ok_and(|h| matches!(h.tag, ObjTag::PMap | ObjTag::FlatMap));
             stack.push((next, is_nested_map.then_some(v)));
         }
     }

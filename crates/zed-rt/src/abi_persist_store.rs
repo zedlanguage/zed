@@ -94,7 +94,7 @@ pub unsafe extern "C" fn zed_rt_persist_store_op(
     let Some(sym_bytes) = c.heap.bytes_as_slice_inner(raw_args[1]).ok() else {
         return Word::atom(invalid_fallback);
     };
-    let Some(syms) = StoreSymTable::decode(sym_bytes) else {
+    let Some(syms) = StoreSymTable::decode(&sym_bytes) else {
         return Word::atom(invalid_fallback);
     };
     let atoms = StoreAtoms::unpack(
@@ -116,26 +116,10 @@ pub unsafe extern "C" fn zed_rt_persist_store_op(
 }
 
 fn read_store_word(heap: &RtHeap, atoms: StoreAtoms, word: Word) -> Option<RtStoreVal> {
-    if let Some(n) = word.as_int() {
-        return Some(RtStoreVal::Int(n));
-    }
-    if let Some(b) = word.as_bool() {
-        return Some(RtStoreVal::Bool(b));
-    }
-    if let Some(f) = word.as_f64() {
-        return Some(RtStoreVal::F64(f));
-    }
-    if let Some(atom) = word.as_atom() {
-        return (atom == atoms.none).then_some(RtStoreVal::Atom(StoreAtomKind::NoneAtom));
+    if let Some(v) = read_store_scalar(heap, atoms, word) {
+        return Some(v);
     }
     match heap.header_inner(word).ok()?.tag {
-        ObjTag::RopeLeaf | ObjTag::RopeConcat => {
-            heap.rope_to_string_inner(word).ok().map(RtStoreVal::Str)
-        }
-        ObjTag::BytesBuf | ObjTag::BytesSlice => heap
-            .bytes_as_slice_inner(word)
-            .ok()
-            .map(|b| RtStoreVal::Bytes(b.to_vec())),
         ObjTag::Record => {
             let raw = heap.record_fields_inner(word).ok()?;
             let mut fields = Vec::with_capacity(raw.len());
@@ -162,6 +146,15 @@ fn read_store_scalar(heap: &RtHeap, atoms: StoreAtoms, word: Word) -> Option<RtS
     }
     if let Some(atom) = word.as_atom() {
         return (atom == atoms.none).then_some(RtStoreVal::Atom(StoreAtomKind::NoneAtom));
+    }
+    if word.is_small_str() {
+        return heap.rope_to_string_inner(word).ok().map(RtStoreVal::Str);
+    }
+    if word.is_small_bytes() {
+        return heap
+            .bytes_as_slice_inner(word)
+            .ok()
+            .map(|b| RtStoreVal::Bytes(b.to_vec()));
     }
     match heap.header_inner(word).ok()?.tag {
         ObjTag::RopeLeaf | ObjTag::RopeConcat => {

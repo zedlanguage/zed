@@ -41,8 +41,8 @@ pub use crate::iter_drop_retire::{
 /// Number of distinct [`ObjTag`] variants that may contain child heap pointers.
 ///
 /// Heterogeneous mutual recursion in the stack-allocated `DropQueue.outer` chain is
-/// strictly bounded by this constant (`14`), independent of runtime value depth.
-pub const CYCLIC_TAG_COUNT: usize = 14;
+/// strictly bounded by this constant (`15`), independent of runtime value depth.
+pub const CYCLIC_TAG_COUNT: usize = 15;
 
 /// Returns `true` iff heap objects with `tag` may reference child heap objects and
 /// therefore participate in iterative teardown via [`IntrusiveDropQueue`].
@@ -73,7 +73,8 @@ pub const fn layout_on_cycle(tag: ObjTag) -> bool {
         | ObjTag::PSet
         | ObjTag::BytesSlice
         | ObjTag::PamSeq
-        | ObjTag::PamSeqNode => true,
+        | ObjTag::PamSeqNode
+        | ObjTag::FlatMap => true,
     }
 }
 

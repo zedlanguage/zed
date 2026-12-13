@@ -102,7 +102,7 @@ fn a15_p0_2_remove_and_edit_same_slot_is_noop() -> UnitRes {
         .live_add_fn(&cap, pure_spec("f1", "->int", b"v1", vec![]))?;
     let ep_before = eng.code.current_epoch();
     let alpha_before = eng.code.get(s1).ok_or("s1")?.alpha_hash;
-    let w = rt.heap.alloc_rope_str_owned("kept")?;
+    let w = rt.heap.alloc_rope_str_owned("kept-heap-rope-payload")?;
     let _ = eng
         .values
         .insert_memo_cell(&rt.heap, s1, alpha_before, alpha_before, w)?;

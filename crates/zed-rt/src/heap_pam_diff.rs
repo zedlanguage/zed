@@ -34,6 +34,40 @@ impl RtHeap {
         new_map: Word,
         atoms: PMapDiffAtoms,
     ) -> Result<Word, RtError> {
+        let (old_mat, old_owned) = if self.is_flat_map_word(old_map) {
+            (self.flat_map_to_pmap_inner(old_map)?, true)
+        } else {
+            (old_map, false)
+        };
+        let (new_mat, new_owned) = if self.is_flat_map_word(new_map) {
+            match self.flat_map_to_pmap_inner(new_map) {
+                Ok(w) => (w, true),
+                Err(err) => {
+                    if old_owned {
+                        self.release_live(old_mat);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            (new_map, false)
+        };
+        let res = self.pmap_struct_diff_trees(old_mat, new_mat, atoms);
+        if old_owned {
+            self.release_live(old_mat);
+        }
+        if new_owned {
+            self.release_live(new_mat);
+        }
+        res
+    }
+
+    fn pmap_struct_diff_trees(
+        &mut self,
+        old_map: Word,
+        new_map: Word,
+        atoms: PMapDiffAtoms,
+    ) -> Result<Word, RtError> {
         let (_, ra) = self.tree_wrapper_root(old_map, ObjTag::PMap)?;
         let (_, rb) = self.tree_wrapper_root(new_map, ObjTag::PMap)?;
         if ra == rb {

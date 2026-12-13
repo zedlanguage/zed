@@ -58,7 +58,7 @@ pub unsafe extern "C" fn zed_rt_user_grammar_parse(
             Err(_) => RtGrammarOutcome::Invalid,
         },
         RtGrammarMode::Binary => match c.heap.bytes_as_slice_inner(input) {
-            Ok(bytes) => parse_bytes(&prog, ri, bytes),
+            Ok(bytes) => parse_bytes(&prog, ri, &bytes),
             Err(_) => RtGrammarOutcome::Invalid,
         },
     };
@@ -163,7 +163,8 @@ pub unsafe extern "C" fn zed_rt_user_grammar_serialize(
 }
 
 fn decode_blob(heap: &RtHeap, blob: Word) -> Option<RtGrammarProgram> {
-    decode_zug1(heap.bytes_as_slice_inner(blob).ok()?)
+    let view = heap.bytes_as_slice_inner(blob).ok()?;
+    decode_zug1(&view)
 }
 
 fn write_outcome(
@@ -319,6 +320,16 @@ fn push_heap_read_task(
     work: &mut Vec<ReadTask>,
     vals: &mut Vec<RtGrammarVal>,
 ) -> Option<()> {
+    if word.is_small_str() {
+        vals.push(RtGrammarVal::Str(heap.rope_to_string_inner(word).ok()?));
+        return Some(());
+    }
+    if word.is_small_bytes() {
+        vals.push(RtGrammarVal::Bytes(
+            heap.bytes_as_slice_inner(word).ok()?.to_vec(),
+        ));
+        return Some(());
+    }
     match heap.header_inner(word).ok()?.tag {
         ObjTag::RopeLeaf | ObjTag::RopeConcat => {
             vals.push(RtGrammarVal::Str(heap.rope_to_string_inner(word).ok()?));

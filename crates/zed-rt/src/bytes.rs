@@ -1,28 +1,128 @@
-//! Zero-copy reference-counted byte slices (`ObjTag::BytesBuf` + `ObjTag::BytesSlice`).
+//! Zero-copy reference-counted byte slices (`ObjTag::BytesBuf` + `ObjTag::BytesSlice`)
+//! with inline [`crate::tag::SMALL_BYTES`] (`0..=14` bytes packed directly into 16-byte [`Word`]).
 //!
-//! Provides `O(1)` length and byte indexing, `O(1)` zero-copy sub-slicing sharing
-//! the underlying immutable buffer (with zero allocation when uniquely reused via
-//! Perceus), `O(N)` concatenation, and exact lexicographic byte ordering.
+//! Provides `O(1)` length and byte indexing, zero-allocation inline representation for
+//! `0..=14`-byte values (including slices shrinking into inline capacity), `O(1)` zero-copy
+//! sub-slicing sharing the underlying immutable buffer for larger buffers, `O(N)`
+//! concatenation, and exact lexicographic byte ordering.
 
 use std::cmp::Ordering;
+use std::ops::Deref;
 use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::BytesSliceBody;
 use crate::heap_raw::len_to_u32;
-use crate::word::Word;
+use crate::word::{SMALL_INLINE_CAP, Word};
+
+/// Zero-allocation byte view over either a heap [`ObjTag::BytesSlice`]/[`ObjTag::BytesBuf`]
+/// or an inline 16-byte [`Word`] (`SmallBytes`, `0..=14` bytes).
+#[derive(Clone, Copy, Debug)]
+pub enum BytesView<'a> {
+    /// Zero-copy borrow of a heap-backed byte buffer.
+    Borrowed(&'a [u8]),
+    /// Inline byte payload extracted directly from a scalar [`Word`].
+    Inline {
+        /// Zero-padded inline bytes.
+        buf: [u8; SMALL_INLINE_CAP],
+        /// Active byte length (`0..=14`).
+        len: u8,
+    },
+}
+
+impl BytesView<'_> {
+    /// Returns the active byte slice of this view.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+        }
+    }
+}
+
+impl Deref for BytesView<'_> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for BytesView<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for BytesView<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for BytesView<'_> {}
+
+impl PartialOrd for BytesView<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BytesView<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl PartialEq<[u8]> for BytesView<'_> {
+    #[inline]
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for BytesView<'_> {
+    #[inline]
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<[u8; N]> for BytesView<'_> {
+    #[inline]
+    fn eq(&self, other: &[u8; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for BytesView<'_> {
+    #[inline]
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<u8>> for BytesView<'_> {
+    #[inline]
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
 
 impl RtHeap {
-    /// Allocates an immutable [`ObjTag::BytesSlice`] backed by an [`ObjTag::BytesBuf`].
-    ///
-    /// Empty slices allocate only the 32-byte slice descriptor with `buf = Word::unit()`.
+    /// Allocates an immutable byte sequence: inline `SmallBytes` (`0 B` heap) when
+    /// `data.len() <= SMALL_INLINE_CAP` (`14`), or [`ObjTag::BytesSlice`] backed by
+    /// [`ObjTag::BytesBuf`] for longer buffers.
     pub fn alloc_bytes(&mut self, data: &[u8]) -> Result<Word, RtError> {
-        if data.is_empty() {
-            return self.alloc_bytes_slice_raw(BytesSliceBody {
-                buf: Word::unit(),
-                offset: 0,
-                len: 0,
-            });
+        if let Some(small) = Word::small_bytes(data) {
+            return Ok(small);
         }
         let buf = self.alloc_bytes_buf(data)?;
         match self.alloc_bytes_slice_raw(BytesSliceBody {
@@ -98,35 +198,61 @@ impl RtHeap {
         full.get(start..end).unwrap_or(&[])
     }
 
-    /// Returns the byte length of a [`ObjTag::BytesSlice`] in `O(1)`.
+    /// Returns the byte length of a `SmallBytes` or [`ObjTag::BytesSlice`] in `O(1)`.
     pub(crate) fn bytes_len_inner(&self, word: Word) -> Result<usize, RtError> {
+        if word.is_small_bytes() {
+            return Ok(word.small_len());
+        }
         Ok(self.bytes_slice_body(word)?.1.len as usize)
     }
 
-    /// Borrows the exact underlying byte slice `[offset..offset + len]` in `O(1)`.
-    pub(crate) fn bytes_as_slice_inner(&self, word: Word) -> Result<&[u8], RtError> {
+    /// Borrows or unpacks the exact byte slice `[offset..offset + len]` in `O(1)`.
+    pub(crate) fn bytes_as_slice_inner(&self, word: Word) -> Result<BytesView<'_>, RtError> {
+        if word.is_small_bytes() {
+            let (buf, len) = word.unpack_small_bytes();
+            return Ok(BytesView::Inline {
+                buf,
+                len: len as u8,
+            });
+        }
         let (ptr, _) = self.bytes_slice_body(word)?;
-        Ok(self.bytes_slice_from_ptr(ptr))
+        Ok(BytesView::Borrowed(self.bytes_slice_from_ptr(ptr)))
     }
 
-    /// Reads byte `idx` of a [`ObjTag::BytesSlice`] in `O(1)`.
+    /// Reads byte `idx` of a `SmallBytes` or [`ObjTag::BytesSlice`] in `O(1)`.
     pub(crate) fn bytes_get_inner(&self, word: Word, idx: usize) -> Result<u8, RtError> {
-        let slice = self.bytes_as_slice_inner(word)?;
-        slice.get(idx).copied().ok_or(RtError::OutOfBounds {
+        if word.is_small_bytes() {
+            return word.small_byte_at(idx).ok_or_else(|| RtError::OutOfBounds {
+                index: idx,
+                len: word.small_len(),
+            });
+        }
+        let view = self.bytes_as_slice_inner(word)?;
+        view.get(idx).copied().ok_or(RtError::OutOfBounds {
             index: idx,
-            len: slice.len(),
+            len: view.len(),
         })
     }
 
-    /// Creates a zero-copy sub-slice `word[start..end]` sharing `word`'s backing buffer
-    /// in `O(1)` time (borrows `word`, returns an owned [`ObjTag::BytesSlice`]).
+    /// Creates a sub-slice `word[start..end]`: returns inline `SmallBytes` (`0 B` heap)
+    /// when `end - start <= SMALL_INLINE_CAP`, else shares `word`'s backing buffer in `O(1)`.
     pub(crate) fn bytes_slice_inner(
         &mut self,
         word: Word,
         start: usize,
         end: usize,
     ) -> Result<Word, RtError> {
-        let (_, body) = self.bytes_slice_body(word)?;
+        if word.is_small_bytes() {
+            let (buf, len) = word.unpack_small_bytes();
+            if start > end || end > len {
+                return Err(RtError::OutOfBounds {
+                    index: end.max(start),
+                    len,
+                });
+            }
+            return Ok(Word::small_bytes(&buf[start..end]).unwrap_or_else(Word::unit));
+        }
+        let (ptr, body) = self.bytes_slice_body(word)?;
         let len = body.len as usize;
         if start > end || end > len {
             return Err(RtError::OutOfBounds {
@@ -134,26 +260,24 @@ impl RtHeap {
                 len,
             });
         }
-        let new_len = (end - start) as u64;
-        if new_len == 0 {
-            return self.alloc_bytes_slice_raw(BytesSliceBody {
-                buf: Word::unit(),
-                offset: 0,
-                len: 0,
-            });
+        let new_len = end - start;
+        if new_len <= SMALL_INLINE_CAP {
+            let sub = &self.bytes_slice_from_ptr(ptr)[start..end];
+            return Ok(Word::small_bytes(sub).unwrap_or_else(Word::unit));
         }
         let new_offset = body.offset + start as u64;
         let out = self.alloc_bytes_slice_raw(BytesSliceBody {
             buf: body.buf,
             offset: new_offset,
-            len: new_len,
+            len: new_len as u64,
         })?;
         self.retain_live(body.buf);
         Ok(out)
     }
 
-    /// Sub-slices `old[start..end]` in `O(1)`, reusing the [`ObjTag::BytesSlice`]
-    /// descriptor in place with zero allocation when `old` is uniquely owned (`refcount == 1`).
+    /// Sub-slices `old[start..end]` in `O(1)`, demoting to zero-alloc inline `SmallBytes`
+    /// when `end - start <= SMALL_INLINE_CAP`, or reusing the [`ObjTag::BytesSlice`]
+    /// descriptor in place when uniquely owned (`refcount == 1`).
     ///
     /// Consumes one ownership reference to `old` on `Ok`.
     pub(crate) fn bytes_slice_or_reuse_inner(
@@ -162,6 +286,9 @@ impl RtHeap {
         start: usize,
         end: usize,
     ) -> Result<Word, RtError> {
+        if old.is_small_bytes() {
+            return self.bytes_slice_inner(old, start, end);
+        }
         let (ptr, body) = self.bytes_slice_body(old)?;
         let len = body.len as usize;
         if start > end || end > len {
@@ -170,23 +297,18 @@ impl RtHeap {
                 len,
             });
         }
+        let new_len = end - start;
+        if new_len <= SMALL_INLINE_CAP {
+            let inline = Word::small_bytes(&self.bytes_slice_from_ptr(ptr)[start..end])
+                .unwrap_or_else(Word::unit);
+            self.release_live(old);
+            return Ok(inline);
+        }
         if self.is_unique_ptr(ptr) {
-            let new_len = (end - start) as u64;
-            if new_len == 0 {
-                let prev_buf = body.buf;
-                *self.bytes_slice_body_mut(ptr) = BytesSliceBody {
-                    buf: Word::unit(),
-                    offset: 0,
-                    len: 0,
-                };
-                self.bump_reuse_count();
-                self.release_live(prev_buf);
-            } else {
-                let dst = self.bytes_slice_body_mut(ptr);
-                dst.offset = body.offset + start as u64;
-                dst.len = new_len;
-                self.bump_reuse_count();
-            }
+            let dst = self.bytes_slice_body_mut(ptr);
+            dst.offset = body.offset + start as u64;
+            dst.len = new_len as u64;
+            self.bump_reuse_count();
             return Ok(old);
         }
         let sliced = self.bytes_slice_inner(old, start, end)?;
@@ -194,10 +316,11 @@ impl RtHeap {
         Ok(sliced)
     }
 
-    /// Concatenates two borrowed [`ObjTag::BytesSlice`] values into a new slice.
+    /// Concatenates two borrowed `Bytes` values (`SmallBytes` or [`ObjTag::BytesSlice`]).
     ///
-    /// Returns a zero-copy retained handle in `O(1)` when either operand is empty,
-    /// and allocates directly on [`RtHeap`] without an intermediate host `Vec`.
+    /// Returns inline `SmallBytes` (`0 B` heap) when `len_a + len_b <= SMALL_INLINE_CAP`,
+    /// retains in `O(1)` when either side is empty, and promotes directly to [`ObjTag::BytesBuf`]
+    /// when overflowing inline capacity.
     pub(crate) fn bytes_concat_inner(&mut self, a: Word, b: Word) -> Result<Word, RtError> {
         let len_a = self.bytes_as_slice_inner(a)?.len();
         let len_b = self.bytes_as_slice_inner(b)?.len();
@@ -212,6 +335,12 @@ impl RtHeap {
         let total = len_a
             .checked_add(len_b)
             .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
+        if total <= SMALL_INLINE_CAP {
+            let mut buf = [0u8; SMALL_INLINE_CAP];
+            buf[..len_a].copy_from_slice(&self.bytes_as_slice_inner(a)?);
+            buf[len_a..total].copy_from_slice(&self.bytes_as_slice_inner(b)?);
+            return Ok(Word::small_bytes(&buf[..total]).unwrap_or_else(Word::unit));
+        }
         let len_u32 = len_to_u32(total)?;
         let dst = self.alloc_raw(RcHeader {
             refcount: std::sync::atomic::AtomicU64::new(1),
@@ -224,9 +353,9 @@ impl RtHeap {
         })?;
         {
             let sa = self.bytes_as_slice_inner(a)?;
-            Self::write_bytes_at_offset(dst, 0, sa);
+            Self::write_bytes_at_offset(dst, 0, &sa);
             let sb = self.bytes_as_slice_inner(b)?;
-            Self::write_bytes_at_offset(dst, len_a, sb);
+            Self::write_bytes_at_offset(dst, len_a, &sb);
         }
         let buf = Self::word_from_ptr(dst);
         match self.alloc_bytes_slice_raw(BytesSliceBody {
@@ -242,20 +371,23 @@ impl RtHeap {
         }
     }
 
-    /// Compares two [`ObjTag::BytesSlice`] values lexicographically by unsigned byte order.
+    /// Compares two `Bytes` values lexicographically by unsigned byte order.
     pub(crate) fn bytes_cmp_inner(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
         Ok(self
             .bytes_as_slice_inner(a)?
-            .cmp(self.bytes_as_slice_inner(b)?))
+            .cmp(&self.bytes_as_slice_inner(b)?))
     }
 
-    /// Returns `true` iff two [`ObjTag::BytesSlice`] values hold identical byte sequences.
+    /// Returns `true` iff two `Bytes` values hold identical byte sequences.
     pub(crate) fn bytes_eq_inner(&self, a: Word, b: Word) -> Result<bool, RtError> {
         Ok(self.bytes_as_slice_inner(a)? == self.bytes_as_slice_inner(b)?)
     }
 
-    /// Returns the raw backing [`ObjTag::BytesBuf`] handle (for zero-copy sharing checks).
+    /// Returns the raw backing [`ObjTag::BytesBuf`] handle (`Word::unit()` for inline `SmallBytes`).
     pub(crate) fn bytes_backing_word_inner(&self, word: Word) -> Result<Word, RtError> {
+        if word.is_small_bytes() {
+            return Ok(Word::unit());
+        }
         Ok(self.bytes_slice_body(word)?.1.buf)
     }
 }

@@ -92,6 +92,7 @@ pub(crate) enum IndexedKind {
     Words,
     ClosureCaptures,
     RecordFields,
+    FlatMapSlots,
 }
 
 /// Stack-only description of the child [`Word`] slots owned by a dead or reused object.
@@ -181,6 +182,7 @@ pub(crate) fn read_indexed_child_word(
                     .value
             }
         }
+        IndexedKind::FlatMapSlots => crate::map_fast::read_flat_map_child_word(ptr, idx),
     }
 }
 
@@ -249,6 +251,10 @@ pub(crate) fn extract_child_source(ptr: NonNull<RcHeader>, tag: ObjTag) -> Child
             kind: IndexedKind::RecordFields,
             len: RtHeap::header_len_raw(ptr) as usize,
         },
+        ObjTag::FlatMap => ChildSource::Indexed {
+            kind: IndexedKind::FlatMapSlots,
+            len: (RtHeap::header_cap_raw(ptr) as usize).saturating_mul(2),
+        },
     }
 }
 
@@ -285,6 +291,7 @@ fn validated_free_layout(ptr: NonNull<RcHeader>) -> Result<(ObjTag, Layout), RtE
             | ObjTag::Record
             | ObjTag::FlatI64
             | ObjTag::FlatF64
+            | ObjTag::FlatMap
     );
     if variable_sized && len > cap {
         return Err(RtError::OutOfMemory {

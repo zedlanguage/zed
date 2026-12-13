@@ -21,7 +21,20 @@ pub mod tag {
     pub const ATOM: u64 = 5;
     /// Alias for [`ATOM`] preserving compatibility with runtime failure sentinels.
     pub const ERR: u64 = ATOM;
+    /// Inline small UTF-8 string (`0..=14` bytes packed into the 16-byte [`super::Word`]).
+    ///
+    /// Byte 0 of `Word::tag` is `SMALL_STR` (`6`), byte 1 is the byte length `0..=14`,
+    /// bytes 2..8 of `Word::tag` hold UTF-8 bytes `0..6`, and `Word::payload` holds
+    /// UTF-8 bytes `6..14` (zero-padded for unused trailing slots).
+    pub const SMALL_STR: u64 = 6;
+    /// Inline small immutable byte sequence (`0..=14` bytes packed into the 16-byte [`super::Word`]).
+    ///
+    /// Uses the identical canonical zero-padded layout as [`SMALL_STR`] with byte 0 set to `7`.
+    pub const SMALL_BYTES: u64 = 7;
 }
+
+/// Maximum byte length stored inline inside a 16-byte [`Word`] without heap allocation.
+pub const SMALL_INLINE_CAP: usize = 14;
 
 /// Built-in runtime failure atom identifiers (`u32`).
 pub mod builtin_atom {
@@ -187,7 +200,8 @@ impl Word {
     }
 
     /// Reconstructs a [`Word`] from raw C-ABI `(tag, payload)` register halves,
-    /// canonicalizing `F64` NaN bit patterns, `Bool`, `Unit`, and bare `Atom` payloads.
+    /// canonicalizing `F64` NaN bit patterns, `Bool`, `Unit`, bare `Atom`, and
+    /// inline `SmallString`/`SmallBytes` payloads.
     ///
     /// # Safety
     /// If `tag == tag::HEAP_PTR`, `payload` must be an exposed pointer address to a live
@@ -198,6 +212,13 @@ impl Word {
     )]
     #[must_use]
     pub const unsafe fn from_raw_parts(tag: u64, payload: u64) -> Self {
+        let low = tag & 0xFF;
+        if low == tag::SMALL_STR || low == tag::SMALL_BYTES {
+            let len = ((tag >> 8) & 0xFF) as usize;
+            if len <= SMALL_INLINE_CAP {
+                return Self::canonicalize_small_inline(tag, payload, len);
+            }
+        }
         let canon = match tag {
             tag::UNIT => 0,
             tag::BOOL => (payload != 0) as u64,

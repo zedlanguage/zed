@@ -153,6 +153,15 @@ fn push_word_diag(
         let _ = write!(out, "#{id}");
         return Ok(());
     }
+    if w.is_small_str() {
+        let s = heap.rope_to_string_inner(w)?;
+        let _ = write!(out, "{s:?}");
+        return Ok(());
+    }
+    if w.is_small_bytes() {
+        let _ = write!(out, "bytes({})", w.small_len());
+        return Ok(());
+    }
     let hdr = heap.header_inner(w)?;
     match hdr.tag {
         ObjTag::RopeLeaf | ObjTag::RopeConcat => {
@@ -181,11 +190,11 @@ fn push_word_diag(
             let items = heap.pam_seq_to_vec_inner(w)?;
             push_joined(out, "(", ")", &items, stack);
         }
-        ObjTag::PMap | ObjTag::PSet => {
-            let len = if hdr.tag == ObjTag::PMap {
-                heap.pmap_len_inner(w)?
-            } else {
+        ObjTag::PMap | ObjTag::FlatMap | ObjTag::PSet => {
+            let len = if hdr.tag == ObjTag::PSet {
                 heap.pset_len_inner(w)?
+            } else {
+                heap.pmap_len_inner(w)?
             };
             let _ = write!(out, "family({len})");
         }

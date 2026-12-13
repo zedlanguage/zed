@@ -1,0 +1,297 @@
+//! Mirrors: crates/zed-rt/src/map_fast.rs
+
+import rt.word.{Word, word_as_int, word_raw_eq, word_unit};
+
+import rt.word_atoms.{mask_u64, tag_atom, tag_bool, tag_f64, tag_unit};
+
+import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
+
+/// One 40-byte open-addressed Robin-Hood slot (`hash == 0` marks an empty slot).
+///
+/// ## Fields
+/// - [hash]: Deterministic non-zero 64-bit hash (`0` = empty).
+/// - [key]: Stored entry key [Word] (`word_unit()` when empty).
+/// - [val]: Stored entry value [Word] (`word_unit()` when empty).
+struct FlatMapSlot { hash: int, key: Word, val: Word }
+
+/// Open-addressed Robin-Hood table mirroring `ObjTag::FlatMap = 22`.
+///
+/// ## Fields
+/// - [slots]: Power-of-two slot array (`0` or `>= 8`).
+/// - [len]: Occupied entry count.
+struct FlatMapTable { slots: [FlatMapSlot], len: int }
+
+/// Canonical empty [FlatMapSlot] sentinel.
+///
+/// ## Returns
+/// Empty slot with `hash = 0`, `key = word_unit()`, `val = word_unit()`.
+flat_map_empty_slot() -> FlatMapSlot = FlatMapSlot(hash: 0, key: word_unit(), val: word_unit());
+
+/// Constructs an empty [FlatMapTable] with zero slots.
+///
+/// ## Returns
+/// Empty [FlatMapTable].
+flat_map_empty() -> FlatMapTable = FlatMapTable(slots: [], len: 0);
+
+/// Deterministic SplitMix64 finalizer guaranteeing a non-zero 64-bit hash (`>= 1`).
+///
+/// ## Params
+/// - [raw]: 64-bit accumulator value.
+///
+/// ## Returns
+/// Non-zero 64-bit hash in `[1, 2^64 - 1]`.
+local mix64_nonzero(raw: int) -> int {
+  x0 = mask_u64(raw);
+  x1 = mask_u64(bitXor(x0, shr(x0, 30)) * 13787848793156543929);
+  x2 = mask_u64(bitXor(x1, shr(x1, 27)) * 10723151780598845931);
+  out = mask_u64(bitXor(x2, shr(x2, 31)));
+  if out == 0 then 1 else out
+}
+
+/// Folds a byte array through the deterministic FNV-style streaming step.
+///
+/// ## Params
+/// - [seed]: Domain seed.
+/// - [bytes]: Byte sequence (`0..=255`).
+///
+/// ## Returns
+/// Mixed 64-bit accumulator.
+local stream_bytes_hash(seed: int, bytes: [int]) -> int = loop i {
+  initial .acc = seed;
+  while i < bytes.len;
+  b = bitAnd(bytes[i] else #outOfBounds -> 0, 255);
+  acc' = mask_u64(bitXor(acc, b) * 1099511628211);
+}.acc;
+
+/// Computes the deterministic non-zero 64-bit scalar hash matching Rust `fast_word_hash`.
+///
+/// ## Params
+/// - [w]: Scalar [Word] (`Unit`, `Bool`, `Int`, `F64`, `Atom`, `SmallString`, `SmallBytes`).
+///
+/// ## Returns
+/// Deterministic non-zero 64-bit hash.
+flat_map_hash_scalar(w: Word) -> int = match word_as_int(w) {
+  #none -> if word_is_small_str(w) {
+    bs = word_unpack_small_bytes(w);
+    mix64_nonzero(bitXor(stream_bytes_hash(13714700968914390124, bs), bs.len))
+  } else if word_is_small_bytes(w) {
+    bs = word_unpack_small_bytes(w);
+    mix64_nonzero(bitXor(stream_bytes_hash(13883516395628228829, bs), bs.len))
+  } else if w.tag == tag_unit() { mix64_nonzero(2611923443488327891) } else if w.tag == tag_bool() {
+    mix64_nonzero(bitXor(1376283091369222980, w.payload))
+  } else if w.tag == tag_f64() { mix64_nonzero(bitXor(589684664245021833, w.payload)) } else if w.tag
+    == tag_atom() { mix64_nonzero(bitXor(4983271122026369911, w.payload)) } else {
+    mix64_nonzero(bitXor(w.tag, w.payload))
+  },
+  n -> {
+    h_int = 11820042282791285200;
+    h_mul = 11400714819323198485;
+    if n == 0 { mix64_nonzero(h_int) } else {
+      sign = if n > 0 then 1 else 2;
+      mag = if n > 0 then n else -n;
+      a0 = bitXor(h_int, mask_u64(sign * h_mul));
+      a1 = mask_u64(bitXor(a0, mask_u64(mag)) * h_mul);
+      a2 = bitXor(a1, shr(a1, 29));
+      mix64_nonzero(bitXor(a2, 1))
+    }
+  },
+};
+
+/// Computes Robin-Hood probe distance from home bucket `(hash & mask)` to [idx].
+///
+/// ## Params
+/// - [idx]: Current slot index.
+/// - [hash]: Non-zero slot hash.
+/// - [mask]: Table bitmask (`cap - 1`).
+///
+/// ## Returns
+/// Non-negative probe distance in `[0, mask]`.
+flat_map_probe_dist(idx: int, hash: int, mask: int) -> int = bitAnd(idx - bitAnd(hash, mask), mask);
+
+/// Looks up scalar [key] in [tbl] in `O(1)` expected time with Robin-Hood early exit.
+///
+/// ## Params
+/// - [tbl]: Flat map table.
+/// - [key]: Scalar key [Word].
+///
+/// ## Returns
+/// Mapped value [Word], or `#none` when absent.
+flat_map_get(tbl: FlatMapTable, key: Word) -> Word | #none = if tbl.len == 0 || tbl.slots.len == 0 {
+  #none
+} else {
+  h = flat_map_hash_scalar(key);
+  mask = tbl.slots.len - 1;
+  loop {
+    initial idx = bitAnd(h, mask);
+    initial dist = 0;
+    initial .out: Word | #none = #none;
+    initial done = false;
+    while !done;
+    slot = tbl.slots[idx] else #outOfBounds -> flat_map_empty_slot();
+    if slot.hash == 0 || dist > flat_map_probe_dist(idx, slot.hash, mask) {
+      done' = true;
+    } else if slot.hash == h && word_raw_eq(slot.key, key) {
+      out' = slot.val;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+      dist' = dist + 1;
+    };
+  }.out
+};
+
+/// Places a guaranteed-distinct entry `(h, k, v)` into [slots] via Robin-Hood displacement.
+///
+/// ## Params
+/// - [slots]: Slot array with at least one empty slot.
+/// - [h]: Non-zero hash.
+/// - [k]: Key word.
+/// - [v]: Value word.
+///
+/// ## Returns
+/// Updated slot array.
+local place_new(slots: [FlatMapSlot], h: int, k: Word, v: Word) -> [FlatMapSlot] {
+  mask = slots.len - 1;
+  loop {
+    initial .arr = slots;
+    initial idx = bitAnd(h, mask);
+    initial ch = h;
+    initial ck = k;
+    initial cv = v;
+    initial cd = 0;
+    initial done = false;
+    while !done;
+    slot = arr[idx] else #outOfBounds -> flat_map_empty_slot();
+    if slot.hash == 0 {
+      arr' = arr.set(idx, FlatMapSlot(hash: ch, key: ck, val: cv)) else #outOfBounds -> arr;
+      done' = true;
+    } else {
+      sd = flat_map_probe_dist(idx, slot.hash, mask);
+      if cd > sd {
+        arr' = arr.set(idx, FlatMapSlot(hash: ch, key: ck, val: cv)) else #outOfBounds -> arr;
+        ch' = slot.hash;
+        ck' = slot.key;
+        cv' = slot.val;
+        cd' = sd + 1;
+      } else {
+        cd' = cd + 1;
+      };
+      idx' = bitAnd(idx + 1, mask);
+    };
+  }.arr
+}
+
+/// Allocates a doubled Robin-Hood table and rehashes all live entries from [tbl].
+///
+/// ## Params
+/// - [tbl]: Full flat map table.
+///
+/// ## Returns
+/// Grown [FlatMapTable] with capacity `max(8, 2 * cap)`.
+local flat_map_grow(tbl: FlatMapTable) -> FlatMapTable {
+  new_cap = if tbl.slots.len == 0 then 8 else tbl.slots.len * 2;
+  empty_slots = loop i {
+    initial .out: [FlatMapSlot] = [];
+    while i < new_cap;
+    out' = out.push(flat_map_empty_slot());
+  }.out;
+  rehashed = loop i {
+    initial .arr = empty_slots;
+    while i < tbl.slots.len;
+    slot = tbl.slots[i] else #outOfBounds -> flat_map_empty_slot();
+    if slot.hash != 0 {
+      arr' = place_new(arr, slot.hash, slot.key, slot.val);
+    };
+  }.arr;
+  FlatMapTable(slots: rehashed, len: tbl.len)
+}
+
+/// Inserts or updates scalar `(key, val)` in [tbl] in `O(1)` amortized time.
+///
+/// ## Params
+/// - [tbl]: Owned [FlatMapTable].
+/// - [key]: Scalar key [Word].
+/// - [val]: Value [Word].
+///
+/// ## Returns
+/// Updated [FlatMapTable].
+flat_map_insert(tbl: FlatMapTable, key: Word, val: Word) -> FlatMapTable {
+  h = flat_map_hash_scalar(key);
+  existing = if tbl.slots.len == 0 { -1 } else {
+    mask = tbl.slots.len - 1;
+    loop {
+      initial idx = bitAnd(h, mask);
+      initial dist = 0;
+      initial .hit = -1;
+      initial done = false;
+      while !done;
+      slot = tbl.slots[idx] else #outOfBounds -> flat_map_empty_slot();
+      if slot.hash == 0 || dist > flat_map_probe_dist(idx, slot.hash, mask) {
+        done' = true;
+      } else if slot.hash == h && word_raw_eq(slot.key, key) {
+        hit' = idx;
+        done' = true;
+      } else {
+        idx' = bitAnd(idx + 1, mask);
+        dist' = dist + 1;
+      };
+    }.hit
+  };
+  if existing >= 0 {
+    next = tbl.slots.set(existing, FlatMapSlot(hash: h, key:, val:)) else #outOfBounds -> tbl.slots;
+    FlatMapTable(slots: next, len: tbl.len)
+  } else {
+    t1 = if tbl.slots.len == 0 || (tbl.len + 1) * 10 > tbl.slots.len * 7 then flat_map_grow(tbl) else tbl;
+    FlatMapTable(slots: place_new(t1.slots, h, key, val), len: t1.len + 1)
+  }
+}
+
+/// Removes scalar [key] via Robin-Hood backward-shift deletion (zero tombstones).
+///
+/// ## Params
+/// - [tbl]: Owned [FlatMapTable].
+/// - [key]: Scalar key [Word] to remove.
+///
+/// ## Returns
+/// Updated [FlatMapTable] (unchanged if [key] is absent).
+flat_map_remove(tbl: FlatMapTable, key: Word) -> FlatMapTable = if tbl.len == 0 || tbl.slots.len == 0 {
+  tbl
+} else {
+  h = flat_map_hash_scalar(key);
+  mask = tbl.slots.len - 1;
+  found = loop {
+    initial idx = bitAnd(h, mask);
+    initial dist = 0;
+    initial .hit = -1;
+    initial done = false;
+    while !done;
+    slot = tbl.slots[idx] else #outOfBounds -> flat_map_empty_slot();
+    if slot.hash == 0 || dist > flat_map_probe_dist(idx, slot.hash, mask) {
+      done' = true;
+    } else if slot.hash == h && word_raw_eq(slot.key, key) {
+      hit' = idx;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+      dist' = dist + 1;
+    };
+  }.hit;
+  if found < 0 { tbl } else {
+    shifted = loop {
+      initial .arr = tbl.slots;
+      initial hole = found;
+      initial done = false;
+      while !done;
+      next = bitAnd(hole + 1, mask);
+      ns = arr[next] else #outOfBounds -> flat_map_empty_slot();
+      if ns.hash == 0 || flat_map_probe_dist(next, ns.hash, mask) == 0 {
+        arr' = arr.set(hole, flat_map_empty_slot()) else #outOfBounds -> arr;
+        done' = true;
+      } else {
+        arr' = arr.set(hole, ns) else #outOfBounds -> arr;
+        hole' = next;
+      };
+    }.arr;
+    FlatMapTable(slots: shifted, len: tbl.len - 1)
+  }
+};

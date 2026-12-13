@@ -458,7 +458,7 @@ mod tests {
         assert!(finalize_patch_appends(&mut h, Word::unit(), 1, vec![(p1, v1)]).is_err());
         let (p2, v2) = (h.alloc_bytes(b"k2").unwrap(), h.alloc_bytes(b"v2").unwrap());
         let mut pads = Vec::new();
-        while let Ok(w) = h.alloc_bytes(&[0u8; 1]) {
+        while let Ok(w) = h.alloc_bytes(&[0u8; 32]) {
             pads.push(w);
         }
         assert!(matches!(

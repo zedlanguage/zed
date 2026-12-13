@@ -53,7 +53,10 @@ fn driver_checks_source_and_runs_verified_jit_pipeline() {
 
     let mut rt = zed_rt::RtContext::default();
     assert_eq!(check_zero_leaks(&rt), Ok(0));
-    let w = rt.heap.alloc_rope_str_owned("probe").unwrap();
+    let w = rt
+        .heap
+        .alloc_rope_str_owned("probe-heap-leak-object")
+        .unwrap();
     assert_eq!(
         check_zero_leaks(&rt),
         Err(DriverError::HeapLeak { live_objects: 1 })

@@ -141,6 +141,24 @@ tag_heap_ptr() -> int = 4;
 /// Tag constant `5`.
 tag_atom() -> int = 5;
 
+/// Discriminant tag byte for inline `SmallString` words (`6`, `0..=14` UTF-8 bytes).
+///
+/// ## Returns
+/// Tag constant `6`.
+tag_small_str() -> int = 6;
+
+/// Discriminant tag byte for inline `SmallBytes` words (`7`, `0..=14` bytes).
+///
+/// ## Returns
+/// Tag constant `7`.
+tag_small_bytes() -> int = 7;
+
+/// Maximum byte length stored inline inside a 16-byte [Word] without heap allocation (`14`).
+///
+/// ## Returns
+/// Capacity constant `14`.
+small_inline_cap() -> int = 14;
+
 /// Built-in failure atom ID for `#divByZero` (`1`).
 ///
 /// ## Returns

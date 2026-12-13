@@ -527,7 +527,10 @@ fn value_codec_owned_helpers_cross_heap_surface_and_temp_dir_sanitization() {
     let mut rt_a = RtContext::default();
     let mut rt_b = RtContext::default();
     let sa = rt_a.heap.alloc_rope_str_owned("hello").unwrap();
-    let sb = rt_b.heap.alloc_rope_str_owned("foreign").unwrap();
+    let sb = rt_b
+        .heap
+        .alloc_rope_str_owned("foreign-heap-rope-b")
+        .unwrap();
 
     // Cross-heap `WordRef` and `OwnedWord` fall back cleanly to `"<invalid-heap-word>"`.
     let rb = sb.as_ref(&rt_b.heap).unwrap();

@@ -278,7 +278,7 @@ fn closures_bigints_memory_limits_and_leak_free_error_paths() {
             heap.alloc_closure(1, 1, &[bad_ptr]),
             Err(RtError::NotHeapPtr { tag: tag::HEAP_PTR })
         ));
-        let kept = heap.alloc_rope_str("kept").unwrap();
+        let kept = heap.alloc_rope_str("kept-heap-rope-payload").unwrap();
         assert!(matches!(
             heap.atom_payload_or_reuse(bad_ptr, 1, kept),
             Err(RtError::NotHeapPtr { tag: tag::HEAP_PTR })
@@ -361,7 +361,7 @@ fn closures_bigints_memory_limits_and_leak_free_error_paths() {
         let mut bounded = RtHeap::with_memory_limit(80);
         assert_eq!(bounded.memory_limit(), Some(80));
         let small = bounded.alloc_tuple(&[Word::int(1)]).unwrap();
-        let tag_str = bounded.alloc_rope_str("hi").unwrap();
+        let tag_str = bounded.alloc_rope_str("hi-heap-rope-tag").unwrap();
         assert!(matches!(
             bounded.alloc_tuple(&[Word::int(1), Word::int(2), Word::int(3)]),
             Err(RtError::OutOfMemory { .. })

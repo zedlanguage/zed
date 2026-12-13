@@ -154,7 +154,7 @@ fn abi_gen_patch_and_map_splice_full_paths() -> TestRes {
     let pv = ctx.heap.alloc_pvec_owned(&[&i10, &i2])?;
     let pam = alloc_pam_owned(&mut ctx.heap, &[&i10, &i2])?;
     let empty_map = ctx.heap.alloc_pmap_owned(&[])?;
-    let rope = ctx.heap.alloc_rope_str_owned("k")?;
+    let rope = ctx.heap.alloc_rope_str_owned("k-heap-saturated-rope")?;
 
     // SAFETY: Valid `ctx_ptr` and live words.
     let r = unsafe {
@@ -1598,7 +1598,13 @@ fn keypath_fmt_shard_abi_frame_ring_and_stack_gaps() -> TestRes {
     // Exact tight-heap OOM for abi_keypath.rs closures (L41, L87, L92-93, L99, L226, L233)!
     {
         let mut s_oom = RtContext::with_limits(64, 16);
-        let sa = [Word::unit(), Word::int(0), Word::int(123456)];
+        let sa = [
+            Word::unit(),
+            Word::int(0),
+            Word::int(123456),
+            Word::int(789012),
+            Word::int(345678),
+        ];
         // SAFETY: Valid `s_oom`; 16-byte limit forces `alloc_rope_str` OOM on L41!
         assert_eq!(
             // SAFETY: `ctx_ptr` and all descriptor/slice pointers are valid for the duration of this FFI call (or deliberately null to test fail-closed ABI guards).
@@ -1671,7 +1677,9 @@ fn keypath_fmt_shard_abi_frame_ring_and_stack_gaps() -> TestRes {
         let sat_ap = ctx
             .heap
             .alloc_atom_payload_owned(0x5001, &OwnedWord::int(1))?;
-        let sat_s = ctx.heap.alloc_rope_str_owned("orig_show")?;
+        let sat_s = ctx
+            .heap
+            .alloc_rope_str_owned("orig_show_heap_rope_payload")?;
         let sat_tup = ctx.heap.alloc_tuple_owned(&[&sat_s, &sat_s])?;
         let prev_ap = swap_rc(sat_ap.as_raw_word(), RC_COUNT_MASK)?;
         let prev_s = swap_rc(sat_s.as_raw_word(), RC_COUNT_MASK)?;
@@ -1853,7 +1861,7 @@ fn keypath_fmt_shard_abi_frame_ring_and_stack_gaps() -> TestRes {
     let refs: Vec<&OwnedWord> = vals.iter().collect();
     wide.push_owned_refs(&mut ctx.heap, &refs)?;
     let mut other_h = RtHeap::new();
-    let foreign = other_h.alloc_rope_str_owned("f")?;
+    let foreign = other_h.alloc_rope_str_owned("foreign-frame-ring-rope")?;
     let mut bad_refs = refs;
     bad_refs[0] = &foreign;
     assert!(wide.push_owned_refs(&mut ctx.heap, &bad_refs).is_err());

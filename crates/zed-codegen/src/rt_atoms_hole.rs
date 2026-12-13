@@ -294,6 +294,13 @@ pub(crate) unsafe extern "C" fn zed_jit_len(
             let _ = c.heap.inc_rc(word);
             return word;
         }
+        if word.is_small_str() {
+            let n = c.heap.rope_char_len(word).unwrap_or(0);
+            return Word::int(n as i64);
+        }
+        if word.is_small_bytes() {
+            return Word::int(word.small_len() as i64);
+        }
         let Ok(hdr) = c.heap.header(word) else {
             return Word::atom(at.type_mismatch);
         };

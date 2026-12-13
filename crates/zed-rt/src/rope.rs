@@ -7,6 +7,7 @@
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap};
 use crate::heap_raw::len_to_u32;
 use crate::rope_balance::{LEAF_COALESCE_BYTES, MAX_ROPE_DEPTH, MAX_ROPE_LEAF_BYTES};
+use crate::rope_ops::{count_utf8_chars, nth_utf8_char};
 use crate::word::Word;
 
 #[derive(Clone, Copy, Debug)]
@@ -22,10 +23,14 @@ pub(crate) enum RopeNode<'a> {
 }
 
 impl RtHeap {
-    /// Allocates an immutable UTF-8 rope from a string slice, chunking strings
-    /// larger than `MAX_ROPE_LEAF_BYTES` into an AVL-balanced tree so `rope_char_at`
-    /// and `rope_split_byte` stay `O(log N)` worst-case.
+    /// Allocates an immutable UTF-8 string: inline `SmallString` (`0 B` heap) when
+    /// `text.len() <= SMALL_INLINE_CAP` (`14`), else a heap `RopeLeaf` or AVL-balanced
+    /// tree chunked at `MAX_ROPE_LEAF_BYTES` so `rope_char_at` and `rope_split_byte`
+    /// stay `O(log N)` worst-case.
     pub fn alloc_rope_str(&mut self, text: &str) -> Result<Word, RtError> {
+        if let Some(small) = Word::small_str(text) {
+            return Ok(small);
+        }
         if text.len() <= MAX_ROPE_LEAF_BYTES {
             return self.alloc_rope_leaf_str(text);
         }
@@ -50,7 +55,7 @@ impl RtHeap {
         self.fold_rope_chunks_balanced(level)
     }
 
-    fn alloc_rope_leaf_str(&mut self, text: &str) -> Result<Word, RtError> {
+    pub(crate) fn alloc_rope_leaf_str(&mut self, text: &str) -> Result<Word, RtError> {
         let bytes = text.as_bytes();
         let len_u32 = len_to_u32(bytes.len())?;
         let chars_u32 = len_to_u32(count_utf8_chars(bytes))?;
@@ -117,27 +122,37 @@ impl RtHeap {
         }
     }
 
-    /// Returns the total UTF-8 byte length of a rope in `O(1)`.
+    /// Returns the total UTF-8 byte length of a string (`SmallString` or rope) in `O(1)`.
     pub(crate) fn rope_byte_len_inner(&self, word: Word) -> Result<u64, RtError> {
+        if word.is_small_str() {
+            return Ok(word.small_len() as u64);
+        }
         Ok(self.rope_meta(word)?.bytes)
     }
 
-    /// Returns the total Unicode scalar (`char`) count of a rope in `O(1)`.
+    /// Returns the total Unicode scalar (`char`) count of a string in `O(1)`.
     pub(crate) fn rope_char_len_inner(&self, word: Word) -> Result<u64, RtError> {
         Ok(self.rope_meta(word)?.chars)
     }
 
-    /// Returns the AVL tree height of a rope in `O(1)` (`0` for a single leaf).
+    /// Returns the AVL tree height of a string in `O(1)` (`0` for inline or single leaf).
     pub(crate) fn rope_height_inner(&self, word: Word) -> Result<u8, RtError> {
         Ok(self.rope_meta(word)?.height)
     }
 
-    /// Returns the UTF-8 byte at `byte_idx` in `O(log N)` time.
+    /// Returns the UTF-8 byte at `byte_idx` in `O(1)` (inline) or `O(log N)` (rope).
     pub(crate) fn rope_byte_at_inner(
         &self,
         mut word: Word,
         mut byte_idx: u64,
     ) -> Result<u8, RtError> {
+        if word.is_small_str() {
+            let len = word.small_len();
+            let idx = usize::try_from(byte_idx).unwrap_or(usize::MAX);
+            return word
+                .small_byte_at(idx)
+                .ok_or(RtError::OutOfBounds { index: idx, len });
+        }
         let total = self.rope_byte_len_inner(word)?;
         if byte_idx >= total {
             return Err(RtError::OutOfBounds {
@@ -163,12 +178,21 @@ impl RtHeap {
         }
     }
 
-    /// Returns the Unicode scalar (`char`) at `char_idx` in `O(log N)` time.
+    /// Returns the Unicode scalar (`char`) at `char_idx` in `O(1)` (inline) or `O(log N)` (rope).
     pub(crate) fn rope_char_at_inner(
         &self,
         mut word: Word,
         mut char_idx: u64,
     ) -> Result<char, RtError> {
+        if word.is_small_str() {
+            let (buf, len) = word.unpack_small_bytes();
+            let chars = count_utf8_chars(&buf[..len]);
+            let target = usize::try_from(char_idx).unwrap_or(usize::MAX);
+            return nth_utf8_char(&buf[..len], target).ok_or(RtError::OutOfBounds {
+                index: target,
+                len: chars,
+            });
+        }
         let total = self.rope_char_len_inner(word)?;
         if char_idx >= total {
             return Err(RtError::OutOfBounds {
@@ -212,6 +236,15 @@ impl RtHeap {
         word: Word,
         visit: &mut dyn FnMut(&str),
     ) -> Result<(), RtError> {
+        if word.is_small_str() {
+            let (buf, len) = word.unpack_small_bytes();
+            if len > 0
+                && let Ok(text) = std::str::from_utf8(&buf[..len])
+            {
+                visit(text);
+            }
+            return Ok(());
+        }
         let _ = self.rope_meta(word)?;
         let mut stack = vec![word];
         while let Some(cur) = stack.pop() {
@@ -231,11 +264,15 @@ impl RtHeap {
         Ok(())
     }
 
-    /// Materializes a rope into a contiguous Rust [`String`] iteratively in `O(N)`.
+    /// Materializes a string (`SmallString` or rope) into a contiguous Rust [`String`] in `O(N)`.
     ///
     /// Returns [`RtError::OutOfMemory`] without panicking when the logical rope length
     /// exceeds host address-space or allocator capacity.
     pub(crate) fn rope_to_string_inner(&self, word: Word) -> Result<String, RtError> {
+        if word.is_small_str() {
+            let (buf, len) = word.unpack_small_bytes();
+            return Ok(std::str::from_utf8(&buf[..len]).unwrap_or("").to_owned());
+        }
         let total = self.rope_byte_len_inner(word)?;
         let cap = usize::try_from(total).map_err(|_| RtError::OutOfMemory { bytes: usize::MAX })?;
         let mut out = String::new();
@@ -278,13 +315,29 @@ impl RtHeap {
         self.join_owned(left, right)
     }
 
-    /// Splits a borrowed rope at `byte_idx` into `(left, right)` in `O(log N)`
-    /// time, validating that `byte_idx` falls on a UTF-8 character boundary.
+    /// Splits a borrowed string (`SmallString` or rope) at `byte_idx` into `(left, right)`
+    /// in `O(1)` (inline) or `O(log N)` (rope), validating UTF-8 char boundaries.
     pub(crate) fn rope_split_byte_inner(
         &mut self,
         word: Word,
         byte_idx: u64,
     ) -> Result<(Word, Word), RtError> {
+        if word.is_small_str() {
+            let (buf, len) = word.unpack_small_bytes();
+            let split_at = usize::try_from(byte_idx).unwrap_or(usize::MAX);
+            if split_at > len {
+                return Err(RtError::OutOfBounds {
+                    index: split_at,
+                    len,
+                });
+            }
+            if split_at < len && (buf[split_at] & 0xC0) == 0x80 {
+                return Err(RtError::InvalidUtf8 { offset: split_at });
+            }
+            let l = Word::small_str_from_utf8(&buf[..split_at]).unwrap_or_else(Word::unit);
+            let r = Word::small_str_from_utf8(&buf[split_at..len]).unwrap_or_else(Word::unit);
+            return Ok((l, r));
+        }
         let total = self.rope_byte_len_inner(word)?;
         if byte_idx > total {
             return Err(RtError::OutOfBounds {
@@ -349,12 +402,13 @@ impl RtHeap {
                 }
             }
         };
-        self.rejoin_split_siblings(
+        let (l, r) = self.rejoin_split_siblings(
             left_acc,
             right_acc,
             &left_siblings[..left_len],
             &right_siblings[..right_len],
-        )
+        )?;
+        Ok((self.demote_small_rope(l), self.demote_small_rope(r)))
     }
 
     fn split_rope_leaf(
@@ -413,29 +467,6 @@ impl RtHeap {
         Ok((left_acc, right_acc))
     }
 
-    /// Extracts the sub-rope `word[start..end]` in `O(log N)` time via two splits.
-    pub(crate) fn rope_slice_bytes_inner(
-        &mut self,
-        word: Word,
-        start: u64,
-        end: u64,
-    ) -> Result<Word, RtError> {
-        let total = self.rope_byte_len_inner(word)?;
-        if start > end || end > total {
-            return Err(RtError::OutOfBounds {
-                index: usize::try_from(end.max(start)).unwrap_or(usize::MAX),
-                len: usize::try_from(total).unwrap_or(usize::MAX),
-            });
-        }
-        let (prefix, rest) = self.rope_split_byte_inner(word, start)?;
-        self.release_live(prefix);
-        let split = self.rope_split_byte_inner(rest, end - start);
-        self.release_live(rest);
-        let (mid, suffix) = split?;
-        self.release_live(suffix);
-        Ok(mid)
-    }
-
     fn copy_rope_leaf_range(
         &mut self,
         src_ptr: std::ptr::NonNull<RcHeader>,
@@ -459,37 +490,4 @@ impl RtHeap {
         Self::write_bytes_at(dst, &src_bytes[offset..offset + len]);
         Ok(Self::word_from_ptr(dst))
     }
-}
-
-#[inline]
-fn count_utf8_chars(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count()
-}
-
-#[inline]
-pub(crate) const fn utf8_char_width(lead: u8) -> usize {
-    if lead < 0x80 {
-        1
-    } else if lead < 0xE0 {
-        2
-    } else if lead < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
-
-fn nth_utf8_char(bytes: &[u8], target: usize) -> Option<char> {
-    let mut seen = 0usize;
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let width = utf8_char_width(bytes[pos]);
-        if seen == target {
-            let end = (pos + width).min(bytes.len());
-            return std::str::from_utf8(&bytes[pos..end]).ok()?.chars().next();
-        }
-        seen += 1;
-        pos += width;
-    }
-    None
 }

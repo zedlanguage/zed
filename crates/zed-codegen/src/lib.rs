@@ -129,6 +129,7 @@ pub mod ssa_par_fork;
 mod ssa_persist_store;
 mod ssa_ports;
 pub mod ssa_prim;
+mod ssa_prim_euclid;
 pub mod ssa_reactive;
 pub mod ssa_resource;
 mod ssa_restitute;

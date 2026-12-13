@@ -16,7 +16,10 @@ use std::fs;
 use std::process::Command;
 
 use thiserror::Error;
-use zed_codegen::mlir::{MlirLowerError, compile_mlir, lower_mlir, with_temporary_artifact};
+use zed_codegen::mlir::{
+    MlirCompileConfig, MlirLowerError, compile_mlir_with_config, lower_mlir,
+    with_temporary_artifact,
+};
 use zed_codegen::{AtomTable, COMPILER_SYMBOL_DENYLIST};
 use zed_hash::Digest;
 use zed_intern::Interner;
@@ -240,8 +243,29 @@ pub fn compile_and_run_mlir_module(
     debug_nan_origin: bool,
     verify_elf_hygiene: bool,
 ) -> Result<(String, u64), LlvmOracleError> {
+    compile_and_run_mlir_module_with_config(
+        module,
+        interner,
+        atoms,
+        &MlirCompileConfig {
+            debug_nan_origin,
+            ..MlirCompileConfig::default()
+        },
+        verify_elf_hygiene,
+    )
+}
+
+/// Compiles `module` through the MLIR/LLVM native toolchain using explicit [`MlirCompileConfig`]
+/// (`-O3 -mcpu=native` and/or PGO), audits optional ELF hygiene (`< 1 MB`), and executes the binary.
+pub fn compile_and_run_mlir_module_with_config(
+    module: &ZirModule,
+    interner: &Interner,
+    atoms: AtomTable,
+    cfg: &MlirCompileConfig,
+    verify_elf_hygiene: bool,
+) -> Result<(String, u64), LlvmOracleError> {
     with_temporary_artifact(|exe_path| -> Result<(String, u64), LlvmOracleError> {
-        compile_mlir(module, interner, atoms, debug_nan_origin, exe_path)?;
+        compile_mlir_with_config(module, interner, atoms, cfg, exe_path)?;
         audit_and_exec_elf(exe_path, verify_elf_hygiene)
     })
 }

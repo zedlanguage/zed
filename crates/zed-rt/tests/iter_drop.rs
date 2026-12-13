@@ -36,6 +36,7 @@ fn layout_on_cycle_classifies_all_tags_exhaustively() {
         ObjTag::BytesSlice,
         ObjTag::PamSeq,
         ObjTag::PamSeqNode,
+        ObjTag::FlatMap,
     ];
     assert_eq!(cyclic.len(), CYCLIC_TAG_COUNT);
     for t in cyclic {
@@ -400,7 +401,7 @@ fn atomic_rc_intrusive_teardown_across_workers_and_mixed_parents() {
         assert_eq!(heap.stats().live_bytes, 0);
 
         // Mixed graph: non-atomic parent holding promoted atomic child, dropped via `dec_rc`.
-        let atomic_leaf = heap.alloc_rope_str("promoted-leaf").unwrap();
+        let atomic_leaf = heap.alloc_rope_str("promoted-heap-leaf-payload").unwrap();
         let atomic_child = heap.alloc_tuple(&[atomic_leaf, Word::int(1)]).unwrap();
         heap.dec_rc(atomic_leaf).unwrap();
         heap.promote_rc_atomic(atomic_child).unwrap();
@@ -482,7 +483,7 @@ fn retire_queue_quantum_backpressure_heartbeat_and_owned_api() {
         assert_eq!(q_leaf.drained.freed_objects, 0);
 
         // Build a 120-node mixed Inline + Indexed + leaf chain.
-        let mut cur = heap.alloc_rope_str("tail-leaf").unwrap();
+        let mut cur = heap.alloc_rope_str("tail-heap-leaf-payload").unwrap();
         for i in 0..40i64 {
             let a = heap.alloc_atom_payload(1, cur).unwrap();
             heap.dec_rc(cur).unwrap();

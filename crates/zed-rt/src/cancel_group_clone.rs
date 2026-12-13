@@ -215,7 +215,7 @@ fn push_snap_word(heap: &RtHeap, w: Word, work: &mut Vec<SnapStep>, vals: &mut V
                 work.push(SnapStep::Read(f.value));
             }
         }
-        ObjTag::PVecRoot | ObjTag::PMap | ObjTag::PSet | ObjTag::PamSeq => {
+        ObjTag::PVecRoot | ObjTag::PMap | ObjTag::FlatMap | ObjTag::PSet | ObjTag::PamSeq => {
             push_snap_coll(heap, ptr, tag, work);
         }
         _ => vals.push(ClonedWord::Scalar(Word::atom(builtin_atom::TYPE_MISMATCH))),
@@ -244,6 +244,20 @@ fn push_snap_coll(heap: &RtHeap, ptr: NonNull<RcHeader>, tag: ObjTag, work: &mut
         }
         ObjTag::PMap => {
             let pairs = collect_pmap_raw(heap, heap.words_slice_raw(ptr, 1)[0]);
+            work.push(SnapStep::FinishPMap(pairs.len()));
+            for (k, v) in pairs.into_iter().rev() {
+                work.push(SnapStep::Read(v));
+                work.push(SnapStep::Read(k));
+            }
+        }
+        ObjTag::FlatMap => {
+            let cap = RtHeap::header_cap_raw(ptr) as usize;
+            let pairs: Vec<(Word, Word)> = heap
+                .flat_map_slots_raw(ptr, cap)
+                .iter()
+                .filter(|s| s.hash != 0)
+                .map(|s| (s.key, s.val))
+                .collect();
             work.push(SnapStep::FinishPMap(pairs.len()));
             for (k, v) in pairs.into_iter().rev() {
                 work.push(SnapStep::Read(v));

@@ -299,13 +299,15 @@ fn rope_50k_appends_error_paths_and_oom_cleanup() {
         assert_eq!(tight.live_objects(), 0);
 
         // OOM on second leaf of rope_split_byte releases first leaf cleanly.
-        let mut split_tight = RtHeap::with_memory_limit(75);
-        let ten = split_tight.alloc_rope_str("0123456789").unwrap();
+        let mut split_tight = RtHeap::with_memory_limit(105);
+        let thirty_two = split_tight
+            .alloc_rope_str("0123456789abcdef0123456789abcdef")
+            .unwrap();
         assert!(matches!(
-            split_tight.rope_split_byte(ten, 5),
+            split_tight.rope_split_byte(thirty_two, 16),
             Err(RtError::OutOfMemory { .. })
         ));
-        split_tight.dec_rc(ten).unwrap();
+        split_tight.dec_rc(thirty_two).unwrap();
         assert_eq!(split_tight.live_objects(), 0);
 
         // OOM inside tail-leaf coalescing (`try_append_tail_leaf`) leaves existing rope intact.

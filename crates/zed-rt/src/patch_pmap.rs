@@ -32,11 +32,30 @@ pub fn patch_pmap_owned<U: HeapUpdateFn + Copy>(
     edits: &[HeapKeyedEdit<'_, U>],
     atoms: PatchAtoms,
 ) -> Result<OwnedWord, PatchError> {
-    let map_w = heap.check_owned(map)?;
+    let raw_w = heap.check_owned(map)?;
+    let (map_w, mat_owned) = if heap.is_flat_map_word(raw_w) {
+        (heap.flat_map_to_pmap_inner(raw_w)?, true)
+    } else {
+        (raw_w, false)
+    };
+    let res = patch_pmap_word_inner(heap, map, map_w, edits, atoms);
+    if mat_owned {
+        heap.release_live(map_w);
+    }
+    res
+}
+
+fn patch_pmap_word_inner<U: HeapUpdateFn + Copy>(
+    heap: &mut RtHeap,
+    orig_map: &OwnedWord,
+    map_w: Word,
+    edits: &[HeapKeyedEdit<'_, U>],
+    atoms: PatchAtoms,
+) -> Result<OwnedWord, PatchError> {
     let (_, root) = heap.tree_wrapper_root(map_w, ObjTag::PMap)?;
     let groups = group_heap_pmap_edits(heap, edits)?;
     if groups.is_empty() {
-        return Ok(heap.retain_owned(map)?);
+        return Ok(heap.retain_owned(orig_map)?);
     }
     heap.retain_live(root);
     let mut tasks = vec![HeapPmapTask::Run {

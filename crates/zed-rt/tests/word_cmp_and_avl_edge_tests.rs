@@ -251,7 +251,7 @@ fn bytes_and_range_edge_coverage() {
         let mut heap = RtHeap::new();
 
         // Empty sub-slice via `bytes_slice`.
-        let b = heap.alloc_bytes(b"abcd").unwrap();
+        let b = heap.alloc_bytes(b"0123456789abcdef").unwrap();
         let e = heap.bytes_slice(b, 2, 2).unwrap();
         assert_eq!(heap.bytes_len(e).unwrap(), 0);
 

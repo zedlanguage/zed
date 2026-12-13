@@ -31,25 +31,33 @@ fn bytes_zero_copy_slice_reuse_concat_and_oom() {
             Err(RtError::OutOfBounds { index: 0, len: 0 })
         ));
 
-        let full = heap.alloc_bytes(b"hello, zed bytes!").unwrap();
-        assert_eq!(heap.bytes_len(full).unwrap(), 17);
+        let full = heap
+            .alloc_bytes(b"hello, zed zero-copy long byte buffer!")
+            .unwrap();
+        assert_eq!(heap.bytes_len(full).unwrap(), 38);
         assert_eq!(heap.bytes_get(full, 7).unwrap(), b'z');
 
-        // Zero-copy sub-slice shares the EXACT same backing BytesBuf with refcount == 2!
-        let sub = heap.bytes_slice(full, 7, 16).unwrap();
-        assert_eq!(heap.bytes_as_slice(sub).unwrap(), b"zed bytes");
+        // Zero-copy sub-slice (> 14 bytes) shares the EXACT same backing BytesBuf with refcount == 2!
+        let sub = heap.bytes_slice(full, 7, 37).unwrap();
+        assert_eq!(
+            heap.bytes_as_slice(sub).unwrap(),
+            b"zed zero-copy long byte buffer"
+        );
         let buf_full = heap.bytes_backing_word(full).unwrap();
         let buf_sub = heap.bytes_backing_word(sub).unwrap();
         assert_eq!(buf_full, buf_sub);
         assert_eq!(heap.refcount(buf_full).unwrap(), 2);
 
-        // Chained sub-slice with Perceus reuse allocates ZERO bytes!
+        // Chained sub-slice (> 14 bytes) with Perceus reuse allocates ZERO bytes!
         let allocs_before = heap.stats().total_allocs;
-        let sub2 = heap.bytes_slice_or_reuse(sub, 4, 9).unwrap();
+        let sub2 = heap.bytes_slice_or_reuse(sub, 4, 29).unwrap();
         assert_eq!(heap.stats().total_allocs, allocs_before);
-        assert_eq!(heap.bytes_as_slice(sub2).unwrap(), b"bytes");
+        assert_eq!(
+            heap.bytes_as_slice(sub2).unwrap(),
+            b"zero-copy long byte buffe"
+        );
 
-        // Unique empty sub-slice releases backing buffer reference cleanly.
+        // Unique empty sub-slice demotes to inline SmallBytes and releases backing buffer ref cleanly.
         let sub_empty = heap.bytes_slice_or_reuse(sub2, 2, 2).unwrap();
         assert_eq!(heap.bytes_len(sub_empty).unwrap(), 0);
         assert_eq!(heap.refcount(buf_full).unwrap(), 1);
@@ -58,7 +66,10 @@ fn bytes_zero_copy_slice_reuse_concat_and_oom() {
         heap.inc_rc(full).unwrap();
         let shared_slice = heap.bytes_slice_or_reuse(full, 0, 5).unwrap();
         assert_eq!(heap.bytes_as_slice(shared_slice).unwrap(), b"hello");
-        assert_eq!(heap.bytes_as_slice(full).unwrap(), b"hello, zed bytes!");
+        assert_eq!(
+            heap.bytes_as_slice(full).unwrap(),
+            b"hello, zed zero-copy long byte buffer!"
+        );
 
         // Concat (empty fast-paths + non-empty) and compare.
         let c_left = heap.bytes_concat(empty, shared_slice).unwrap();
@@ -108,9 +119,9 @@ fn bytes_zero_copy_slice_reuse_concat_and_oom() {
 
         // OOM check on Bytes allocation & concat (must observe BOTH OOM and Ok).
         let (mut a_oom, mut a_ok, mut b_oom, mut b_ok) = (0usize, 0usize, 0usize, 0usize);
-        for limit in [0u64, 32, 64, 96, 128, 160, 256] {
+        for limit in [0u64, 32, 64, 96, 128, 160, 256, 384] {
             let mut h = RtHeap::with_memory_limit(limit);
-            match h.alloc_bytes(b"abcdefgh") {
+            match h.alloc_bytes(b"0123456789abcdef") {
                 Ok(a) => {
                     a_ok += 1;
                     match h.bytes_concat(a, a) {

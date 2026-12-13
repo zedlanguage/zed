@@ -39,6 +39,9 @@ impl RtHeap {
         old: Word,
         key: Word,
     ) -> Result<(Word, Option<Word>), RtError> {
+        if self.is_flat_map_word(old) {
+            return self.flat_map_remove_inner(old, key);
+        }
         self.tree_wrapper_remove(old, ObjTag::PMap, key)
     }
 

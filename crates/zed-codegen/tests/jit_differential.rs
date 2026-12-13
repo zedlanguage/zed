@@ -86,6 +86,12 @@ fn word_to_kernel(ctx: &RtContext, word: Word) -> Result<Value, Box<dyn Error>> 
                 payload,
             });
         }
+        if word.is_small_str() {
+            return Ok(Value::Str(ctx.heap.rope_to_string(word)?));
+        }
+        if word.is_small_bytes() {
+            return Ok(Value::Bytes(ctx.heap.bytes_as_slice(word)?.to_vec()));
+        }
         let hdr = ctx.heap.header(word)?;
         Ok(match hdr.tag {
             ObjTag::RopeLeaf | ObjTag::RopeConcat => Value::Str(ctx.heap.rope_to_string(word)?),

@@ -91,7 +91,8 @@ fn frame_ring_and_frame_bank_cabi_all_modes_and_errors() {
         // FixedRing(2) with heap strings, sentinels, wrap-around, snapshot, and zero leaks.
         let ring = abi::zed_rt_frame_ring_new(1, 2, 2);
         assert!(!ring.is_null());
-        let s0 = abi::zed_rt_str_new(ctx, b"sentinel".as_ptr(), 8);
+        let s0_bytes = b"sentinel-heap-frame-row";
+        let s0 = abi::zed_rt_str_new(ctx, s0_bytes.as_ptr(), s0_bytes.len());
         let sent = [s0, Word::int(-1)];
         assert!(abi::zed_rt_frame_ring_push_sentinel(ctx, ring, sent.as_ptr(), 2).is_unit());
         abi::zed_rt_dec_rc(ctx, s0);

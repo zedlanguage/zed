@@ -286,12 +286,13 @@ fn rt_shims_and_atoms_cover_inplace_tuple_reuse_and_oom_fallbacks() {
             zed_jit_closure_reuse_owned(octx, shifted_atoms, 0, 0, 1, 0, std::ptr::null(), 0),
             af
         );
+        let long_oom = b"0123456789abcdef_oom";
         assert_eq!(
-            zed_jit_const_str(octx, shifted_atoms, b"oom".as_ptr(), 3),
+            zed_jit_const_str(octx, shifted_atoms, long_oom.as_ptr(), long_oom.len()),
             af
         );
         assert_eq!(
-            zed_jit_const_bytes(octx, shifted_atoms, raw_bytes.as_ptr(), 3),
+            zed_jit_const_bytes(octx, shifted_atoms, long_oom.as_ptr(), long_oom.len()),
             af
         );
         assert_eq!(

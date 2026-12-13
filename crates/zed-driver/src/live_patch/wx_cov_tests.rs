@@ -967,7 +967,9 @@ fn wx_bridge_and_live_resume_edge_paths() -> UnitRes {
     );
     // Stale `LiveClosure` holding a foreign heap word triggers `undo.commit(&mut rt.heap)?` Err at `live_resume.rs:153`!
     let mut foreign_rt2 = RtContext::default();
-    let bad_cl_w = foreign_rt2.heap.alloc_rope_str_owned("stale_cl")?;
+    let bad_cl_w = foreign_rt2
+        .heap
+        .alloc_rope_str_owned("stale-cl-foreign-heap-rope")?;
     let _cl_id = e_deny.values.insert_closure(
         deny_slots[0],
         zed_hash::Digest::from_bytes([0xbb; 32]),
@@ -1024,7 +1026,9 @@ fn wx_bridge_and_live_resume_edge_paths() -> UnitRes {
     e_bad_rec.values.clear_all(&mut rt.heap)?;
     // Foreign heap word triggers `decode_and_release_word` L453 (`word.as_ref` Err).
     let mut foreign_rt = RtContext::default();
-    let foreign_w = foreign_rt.heap.alloc_rope_str_owned("foreign")?;
+    let foreign_w = foreign_rt
+        .heap
+        .alloc_rope_str_owned("foreign-heap-rope-payload")?;
     assert!(super::live_resume::decode_and_release_word(&mut rt, foreign_w).is_err());
     // Note: foreign_rt owns its backing allocation; drop cleans it.
     let _ = foreign_rt;

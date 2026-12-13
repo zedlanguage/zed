@@ -142,11 +142,16 @@ pub(crate) unsafe fn invoke_key_fn(
 unsafe fn eval_reverse_only(c: &mut RtContext, at: &AtomTable, coll: Word) -> Word {
     // SAFETY: Caller guarantees `coll` is a live word in `c.heap`.
     unsafe {
-        if c.heap
-            .header(coll)
-            .is_ok_and(|h| h.tag == ObjTag::BytesSlice)
+        if coll.is_small_bytes()
+            || c.heap
+                .header(coll)
+                .is_ok_and(|h| h.tag == ObjTag::BytesSlice)
         {
-            let mut bs = c.heap.bytes_as_slice(coll).unwrap_or(&[]).to_vec();
+            let mut bs = c
+                .heap
+                .bytes_as_slice(coll)
+                .map(|v| v.to_vec())
+                .unwrap_or_default();
             bs.reverse();
             return or_rt_err(at, c.heap.alloc_bytes(&bs));
         }

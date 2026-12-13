@@ -334,7 +334,9 @@ fn wx_page_getters_zero_alloc_fast_path_and_leak_check() -> TestRes {
     // invoke_i64_zero_alloc CodegenFailed when given an OwnedWord from another RtContext,
     // plus invoke_values CodegenFailed when entry_func is unknown in JitModule.
     let mut other_rt = RtContext::new(DEFAULT_STACK_LIMIT);
-    let foreign = other_rt.heap.alloc_rope_str_owned("foreign")?;
+    let foreign = other_rt
+        .heap
+        .alloc_rope_str_owned("foreign-heap-rope-payload")?;
     assert!(matches!(
         page.invoke_i64_zero_alloc(&mut rt, &foreign),
         Err(LiveEvalError::CodegenFailed { .. })
@@ -357,7 +359,7 @@ fn wx_page_getters_zero_alloc_fast_path_and_leak_check() -> TestRes {
 
     // release_and_verify_zero_leaks succeeds cleanly on owned words and catches leaks.
     release_and_verify_zero_leaks(&mut rt, vec![OwnedWord::int(9)])?;
-    let leaked = rt.heap.alloc_rope_str_owned("leaked")?;
+    let leaked = rt.heap.alloc_rope_str_owned("leaked-heap-rope-payload")?;
     assert!(matches!(
         release_and_verify_zero_leaks(&mut rt, Vec::new()),
         Err(LiveEvalError::HeapLeak { live_objects: 1 })

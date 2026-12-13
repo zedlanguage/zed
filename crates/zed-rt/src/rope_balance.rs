@@ -3,7 +3,8 @@
 
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap};
 use crate::rope::RopeMeta;
-use crate::word::Word;
+use crate::rope_ops::count_utf8_chars;
+use crate::word::{SMALL_INLINE_CAP, Word};
 
 /// Maximum byte length of a coalesced/tail `RopeLeaf` chunk.
 ///
@@ -42,6 +43,14 @@ pub(crate) const MAX_ROPE_DEPTH: usize = 128;
 
 impl RtHeap {
     pub(crate) fn rope_meta(&self, word: Word) -> Result<RopeMeta, RtError> {
+        if word.is_small_str() {
+            let (buf, len) = word.unpack_small_bytes();
+            return Ok(RopeMeta {
+                height: 0,
+                bytes: len as u64,
+                chars: count_utf8_chars(&buf[..len]) as u64,
+            });
+        }
         let ptr = Self::ptr_of(word)?;
         let hdr = self.header_ref(ptr);
         match hdr.tag {
@@ -90,20 +99,29 @@ impl RtHeap {
         (body.left, body.right)
     }
 
+    fn copy_leaf_or_small(&self, word: Word, dst: &mut [u8]) -> Result<(usize, u32), RtError> {
+        if word.is_small_str() {
+            let (buf, len) = word.unpack_small_bytes();
+            dst[..len].copy_from_slice(&buf[..len]);
+            return Ok((len, count_utf8_chars(&buf[..len]) as u32));
+        }
+        let ptr = Self::ptr_of(word)?;
+        let hdr = self.header_ref(ptr);
+        let bytes = self.bytes_slice_raw(ptr, hdr.len as usize);
+        dst[..bytes.len()].copy_from_slice(bytes);
+        Ok((bytes.len(), hdr.reserved))
+    }
+
     pub(crate) fn coalesce_leaves(&mut self, left: Word, right: Word) -> Result<Word, RtError> {
         let mut buf = [0u8; LEAF_COALESCE_BYTES];
-        let (len_l, len_r, chars_total) = {
-            let pl = Self::ptr_of(left)?;
-            let pr = Self::ptr_of(right)?;
-            let hl = self.header_ref(pl);
-            let hr = self.header_ref(pr);
-            let bl = self.bytes_slice_raw(pl, hl.len as usize);
-            let br = self.bytes_slice_raw(pr, hr.len as usize);
-            buf[..bl.len()].copy_from_slice(bl);
-            buf[bl.len()..bl.len() + br.len()].copy_from_slice(br);
-            (bl.len(), br.len(), hl.reserved.saturating_add(hr.reserved))
-        };
+        let (len_l, chars_l) = self.copy_leaf_or_small(left, &mut buf)?;
+        let (len_r, chars_r) = self.copy_leaf_or_small(right, &mut buf[len_l..])?;
         let total_len = len_l + len_r;
+        if total_len <= SMALL_INLINE_CAP {
+            return Word::small_str_from_utf8(&buf[..total_len])
+                .ok_or(RtError::InvalidUtf8 { offset: 0 });
+        }
+        let chars_total = chars_l.saturating_add(chars_r);
         let ptr = self.alloc_raw(RcHeader {
             refcount: std::sync::atomic::AtomicU64::new(1),
             tag: ObjTag::RopeLeaf,
@@ -119,10 +137,32 @@ impl RtHeap {
 
     /// Allocates a `RopeConcat` consuming owned `left` and `right` (releasing both on `Err`).
     ///
-    /// Rejects `u64` byte/char overflow and heights `>= MAX_ROPE_DEPTH` cleanly with
-    /// [`RtError::OutOfMemory`], preventing silent length saturation or spine overflow
-    /// on DAG-shared self-concatenated ropes.
+    /// Materializes any inline `SmallString` operand into a heap `RopeLeaf` so every
+    /// `RopeConcat` child is strictly a live heap pointer. Rejects `u64` byte/char
+    /// overflow and heights `>= MAX_ROPE_DEPTH` cleanly with [`RtError::OutOfMemory`].
     pub(crate) fn alloc_concat_owned(&mut self, left: Word, right: Word) -> Result<Word, RtError> {
+        let left = if left.is_small_str() {
+            match self.materialize_small_str_leaf(left) {
+                Ok(w) => w,
+                Err(err) => {
+                    self.release_live(right);
+                    return Err(err);
+                }
+            }
+        } else {
+            left
+        };
+        let right = if right.is_small_str() {
+            match self.materialize_small_str_leaf(right) {
+                Ok(w) => w,
+                Err(err) => {
+                    self.release_live(left);
+                    return Err(err);
+                }
+            }
+        } else {
+            right
+        };
         let ml = self.rope_meta_valid(left);
         let mr = self.rope_meta_valid(right);
         let height = ml.height.max(mr.height).saturating_add(1);
@@ -212,6 +252,9 @@ impl RtHeap {
         left: Word,
         right: Word,
     ) -> Result<Option<Word>, RtError> {
+        if left.is_small_str() {
+            return Ok(None);
+        }
         let ptr = Self::ptr_of(left)?;
         if self.header_ref(ptr).tag == ObjTag::RopeConcat {
             let body = self.concat_body_raw(ptr);
@@ -221,8 +264,12 @@ impl RtHeap {
                 return Ok(None);
             }
         }
-        self.retain_live(right);
-        let mut carry = right;
+        let mut carry = if right.is_small_str() {
+            self.materialize_small_str_leaf(right)?
+        } else {
+            self.retain_live(right);
+            right
+        };
         let mut carry_h = 0u8;
         let mut cur = left;
         let mut cptr = ptr;

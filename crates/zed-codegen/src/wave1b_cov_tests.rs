@@ -248,7 +248,7 @@ fn ssa_emit_helpers_reactive_resource_rpc_lower_cleanly_to_object() -> TestRes {
         &route,
         &frame,
     )?;
-    assert!(dec.tag() == zed_rt::tag::HEAP_PTR || dec.as_atom().is_some());
+    assert!(dec.tag() == zed_rt::tag::HEAP_PTR || dec.is_small_str() || dec.as_atom().is_some());
     let no_transport = rpc_jit.call_rpc_owned(&mut rt_ctx, &route, &digest, &payload, true)?;
     assert!(no_transport.as_atom().is_some());
     for w in [digest, route, payload, frame, dec, no_transport] {

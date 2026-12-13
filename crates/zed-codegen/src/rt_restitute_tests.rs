@@ -51,7 +51,7 @@ fn rt_restitute_shims_cover_unique_shared_oob_empty_and_error_branches() -> Test
 
         // pvec_set_restitute: Array & PVec OOB (restituted + non-restituted), in-bounds, bad type, atom bubble.
         let arr = rt.heap.alloc_array(&[Word::int(10), Word::int(20)])?;
-        let val_s = rt.heap.alloc_rope_str("v")?;
+        let val_s = rt.heap.alloc_rope_str("heap-restitute-val-s")?;
         let idx_oob = Word::int(9);
         let idx_neg = Word::int(-1);
         let idx_ok = Word::int(1);

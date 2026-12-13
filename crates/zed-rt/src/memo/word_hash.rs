@@ -110,7 +110,7 @@ pub(super) enum FinishFrame {
     },
 }
 
-pub(super) fn hash_heap_word_dag(heap: &RtHeap, root: Word) -> Result<FactAddr, MemoError> {
+pub(crate) fn hash_heap_word_dag(heap: &RtHeap, root: Word) -> Result<FactAddr, MemoError> {
     let mut memo = PtrDigestTable::new();
     let mut stack = Vec::with_capacity(32);
     let mut results: Vec<FactAddr> = Vec::with_capacity(32);
@@ -255,7 +255,7 @@ pub(super) fn try_hash_leaf_heap_word(
             let bytes = heap.bytes_as_slice_inner(word)?;
             let mut h = FactHasher::new(FactDomain::Value);
             h.write_raw(&[KIND_VARIANT, VAL_BYTES]);
-            h.write_bytes(bytes);
+            h.write_bytes(&bytes);
             h.write_raw(&[KIND_END]);
             Ok(Some(h.finish()))
         }
@@ -338,7 +338,7 @@ pub(super) fn push_compound_heap_word(
                 stack.push(HashFrame::Visit(f.value));
             }
         }
-        ObjTag::PMap => {
+        ObjTag::PMap | ObjTag::FlatMap => {
             let entries = heap.pmap_entries_inner(word)?;
             stack.push(HashFrame::Finish(FinishFrame::Map {
                 addr,

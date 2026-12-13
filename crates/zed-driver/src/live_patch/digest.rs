@@ -92,6 +92,20 @@ pub fn compute_word_digest(heap: &RtHeap, word: &OwnedWord) -> Result<Digest, Li
     let root = word.as_ref(heap).map_err(map_rt_err)?;
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
+        if cur.is_small_str() {
+            h.write_u8(1);
+            h.write_u8(ObjTag::RopeLeaf as u8);
+            let s = heap.inspect_rope_to_string(cur).map_err(map_rt_err)?;
+            h.write_str(&s);
+            continue;
+        }
+        if cur.is_small_bytes() {
+            h.write_u8(1);
+            h.write_u8(ObjTag::BytesSlice as u8);
+            let bs = heap.inspect_bytes(cur).map_err(map_rt_err)?;
+            h.write_bytes(&bs);
+            continue;
+        }
         if !cur.is_heap_ptr() {
             h.write_u8(0);
             h.write_u64(cur.tag());
@@ -99,8 +113,13 @@ pub fn compute_word_digest(heap: &RtHeap, word: &OwnedWord) -> Result<Digest, Li
             continue;
         }
         let tag = heap.inspect_obj_tag(cur).map_err(map_rt_err)?;
+        let norm_tag = if tag == ObjTag::FlatMap {
+            ObjTag::PMap
+        } else {
+            tag
+        };
         h.write_u8(1);
-        h.write_u8(tag as u8);
+        h.write_u8(norm_tag as u8);
         hash_heap_children(heap, cur, tag, &mut h, &mut stack).map_err(map_rt_err)?;
     }
     Ok(h.finish())
@@ -118,7 +137,7 @@ fn hash_heap_children<'a>(
             heap.inspect_rope_to_string(cur).map(|s| h.write_str(&s))
         }
         ObjTag::BytesSlice | ObjTag::BytesBuf => {
-            heap.inspect_bytes(cur).map(|bs| h.write_bytes(bs))
+            heap.inspect_bytes(cur).map(|bs| h.write_bytes(&bs))
         }
         ObjTag::BigInt => heap.inspect_bigint(cur).map(|(sign, limbs)| {
             h.write_u8(sign.to_ne_bytes()[0]);
@@ -154,7 +173,7 @@ fn hash_heap_children<'a>(
                 }
             })
         }
-        ObjTag::PMap => heap.inspect_pmap_entries(cur).map(|entries| {
+        ObjTag::PMap | ObjTag::FlatMap => heap.inspect_pmap_entries(cur).map(|entries| {
             h.write_u64(entries.len() as u64);
             for (k, v) in entries.into_iter().rev() {
                 stack.push(v);

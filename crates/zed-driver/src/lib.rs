@@ -207,8 +207,8 @@ pub use live_eval::{
 pub use llvm_oracle::{
     LlvmOracleConfig, LlvmOracleError, LlvmOracleReport, SelfProofBundle, audit_self_proof_bundle,
     build_module_farkas_witness, build_self_proof_bundle, compile_and_run_mlir_module,
-    mlir_surface_to_canonical, verify_farkas_witness, verify_llvm_differential_and_self_proof,
-    verify_tier_parity,
+    compile_and_run_mlir_module_with_config, mlir_surface_to_canonical, verify_farkas_witness,
+    verify_llvm_differential_and_self_proof, verify_tier_parity,
 };
 pub use lsp_session::{
     CompletionItemKind, EditCutoffKind, FastDevLinkResult, InlayFact, InlayFactKind,
@@ -252,6 +252,9 @@ pub use pipeline::{
     RunOutput, build_aot, compile_source_with_mode_and_taint, emit_aot_object, format_source,
     format_source_with_mode, link_aot_object, replay_jit, replay_zir, run_jit, run_jit_recorded,
     run_zir_jit, run_zir_recorded,
+};
+pub use zed_codegen::mlir::{
+    MlirCompileConfig, MlirLlvmToolPlan, MlirPgoMode, compile_mlir_with_config, mlir_llvm_tool_plan,
 };
 
 /// Compiles `source` under an explicit [`SyntaxMode`] (`Legacy` or `DotAssign`).

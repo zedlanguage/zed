@@ -250,7 +250,9 @@ mod tests {
         );
 
         // Wave 2: input changes, node 1 returns identical bytes -> `updated == false` cutoff!
-        let w2 = heap.alloc_bytes_owned(b"v2").expect("alloc");
+        let w2 = heap
+            .alloc_bytes_owned(b"wave2-heap-bytes-payload")
+            .expect("alloc");
         let rep2 = engine
             .commit_wave_selective(&mut heap, 2, vec![(ConeNodeId(0), w2)], |_, _, h, _| {
                 let word = h
@@ -271,7 +273,9 @@ mod tests {
 
         // Cross-heap mismatch fails closed cleanly.
         let mut other_heap = RtHeap::new();
-        let w_other = other_heap.alloc_bytes_owned(b"x").expect("alloc");
+        let w_other = other_heap
+            .alloc_bytes_owned(b"cross-heap-bytes-payload")
+            .expect("alloc");
         assert!(
             engine
                 .commit_wave_selective(

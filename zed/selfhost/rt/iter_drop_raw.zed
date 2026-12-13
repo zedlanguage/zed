@@ -20,6 +20,7 @@ import rt.heap_tags.{
   obj_tag_closure,
   obj_tag_flat_f64,
   obj_tag_flat_i64,
+  obj_tag_flat_map,
   obj_tag_interval_set,
   obj_tag_pvec_node,
   obj_tag_range,
@@ -183,6 +184,8 @@ extract_child_source(heap: RtHeap, addr: int, tag: int) -> ChildSource {
     ChildSource(is_indexed: true, kind: indexed_kind_closure_captures(), len: slot.hdr.len, words: [])
   } else if tag == obj_tag_record() {
     ChildSource(is_indexed: true, kind: indexed_kind_record_fields(), len: slot.hdr.len, words: [])
+  } else if tag == obj_tag_flat_map() {
+    ChildSource(is_indexed: true, kind: indexed_kind_words(), len: slot.words.len, words: [])
   } else {
     ws = slot_child_words(slot);
     ChildSource(is_indexed: false, kind: 0, len: ws.len, words: ws)
@@ -209,7 +212,8 @@ validated_free_layout(slot: HeapSlot) -> (int, int) | RtError {
     || t == obj_tag_closure()
     || t == obj_tag_record()
     || t == obj_tag_flat_i64()
-    || t == obj_tag_flat_f64();
+    || t == obj_tag_flat_f64()
+    || t == obj_tag_flat_map();
   if variable && len > cap { rt_err_out_of_memory(len) } else {
     match object_layout(t, cap) { #rtErr(e) -> #rtErr(e), layout -> (t, layout) }
   }

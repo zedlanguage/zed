@@ -131,7 +131,7 @@ fn retire_handles_still_live_acyclic_leaves_limits_and_drain_all() -> TestRes {
         heap.set_retire_quantum(8);
 
         // 1. Acyclic leaf bypasses retire queue and updates telemetry directly.
-        let leaf = heap.alloc_rope_str("acyclic-leaf")?;
+        let leaf = heap.alloc_rope_str("acyclic-heap-leaf-payload")?;
         let leaf_tel = heap.dec_rc_with_telemetry(leaf)?;
         assert_eq!(leaf_tel.freed_objects, 1);
         assert_eq!(leaf_tel.acyclic_bypassed, 1);
