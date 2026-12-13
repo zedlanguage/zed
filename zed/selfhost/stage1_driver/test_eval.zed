@@ -1,0 +1,441 @@
+//! Strictly iterative bounded AST evaluator for `zed/selfhost/stage1_driver/` (`PortCaps = []`).
+//!
+//! Executes pure Zed module functions (`main()` or synthesized `__zed_test_entry()`) using an explicit
+//! continuation stack (`O(1)` native call stack, zero recursion) with fail-closed step and depth budgets.
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import span.types.{span_int_to_dec};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_item.{DeclFunction};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import stage1_driver.const_eval.{unwrap_decl_annots};
+
+import stage1_driver.types.{parse_int_lit_signed};
+
+/// Maximum evaluation steps per test or `main()` invocation (prevents non-termination).
+local MAX_EVAL_STEPS: int = 100000;
+
+/// Maximum call-frame nesting depth for pure function calls.
+local MAX_CALL_DEPTH: int = 32;
+
+/// Runtime value produced by the pure iterative evaluator.
+///
+/// ## Variants
+/// - `#int`: Signed integer value.
+/// - `#bool`: Boolean value.
+/// - `#unit`: Unit value `()`.
+type EvalVal = #int(int) | #bool(bool) | #unit;
+
+/// Explicit continuation frame for strictly iterative expression evaluation.
+local type Cont = #evalExpr(ExprId)
+  | #applyUnary(UnaryOp)
+  | #evalBinRhs(BinOp, ExprId)
+  | #applyBin(BinOp, EvalVal)
+  | #branchIf(ExprId, ExprId | #none)
+  | #runBlock([StmtId], int, ExprId | #none)
+  | #bindStmt(Utf8String)
+  | #dropStmt
+  | #evalCallArgs(Utf8String, [CallArg], int, [EvalVal])
+  | #popEnv(Map(Utf8String, EvalVal))
+  | #unwindReturn;
+
+/// Step state threaded through the iterative continuation evaluator.
+local struct EvalState {
+  stack: [Cont],
+  val: EvalVal,
+  env: Map(Utf8String, EvalVal),
+  depth: int,
+  err: Utf8String,
+}
+
+/// Formats a runtime [EvalVal] into a deterministic string.
+///
+/// ## Params
+/// - [v]: Evaluated value to format.
+///
+/// ## Returns
+/// Canonical string representation of [v].
+render_eval_val(v: EvalVal) -> Utf8String = match v {
+  #int(n) -> span_int_to_dec(n),
+  #bool(b) -> if b then "true" else "false",
+  #unit -> "()",
+};
+
+/// Returns `true` iff two runtime [EvalVal]s are equal.
+local val_eq(a: EvalVal, b: EvalVal) -> bool = match a {
+  #int(x) -> match b { #int(y) -> x == y, _ -> false },
+  #bool(x) -> match b { #bool(y) -> x == y, _ -> false },
+  #unit -> match b { #unit -> true, _ -> false },
+};
+
+/// Pushes one [Cont] onto [stk] while preserving the exact `[Cont]` element type.
+local push_cont(stk: [Cont], c: Cont) -> [Cont] = stk.push(c);
+
+/// Applies unary operator [op] to [v].
+local apply_unary(op: UnaryOp, v: EvalVal) -> EvalVal | #err(Utf8String) = match op {
+  #neg -> match v { #int(n) -> #int(0 - n), _ -> #err("unary `-` expects int") },
+  #not -> match v { #bool(b) -> #bool(!b), _ -> #err("unary `!` expects bool") },
+};
+
+/// Applies binary operator [op] to [lhs] and [rhs] with fail-closed division-by-zero checks.
+local apply_binary(op: BinOp, lhs: EvalVal, rhs: EvalVal) -> EvalVal | #err(Utf8String) = match op {
+  #eq -> #bool(val_eq(lhs, rhs)),
+  #ne -> #bool(!val_eq(lhs, rhs)),
+  #and -> match (lhs, rhs) { (#bool(a), #bool(b)) -> #bool(a && b), _ -> #err("`&&` expects bool") },
+  #or -> match (lhs, rhs) { (#bool(a), #bool(b)) -> #bool(a || b), _ -> #err("`||` expects bool") },
+  _ -> match (lhs, rhs) {
+    (#int(a), #int(b)) -> match op {
+      #add -> #int(a + b),
+      #sub -> #int(a - b),
+      #mul -> #int(a * b),
+      #div -> if b == 0 then #err("division by zero") else #int(a div b),
+      #intDiv -> if b == 0 then #err("division by zero") else #int(a div b),
+      #mod -> if b == 0 then #err("modulo by zero") else #int(a mod b else #divByZero -> 0),
+      #lt -> #bool(a < b),
+      #le -> #bool(a <= b),
+      #gt -> #bool(a > b),
+      #ge -> #bool(a >= b),
+      _ -> #err("unsupported binary operator in pure evaluator"),
+    },
+    _ -> #err("binary arithmetic/comparison expects int operands"),
+  },
+};
+
+/// Steps a single `#evalExpr` continuation on [eid].
+local step_eval_expr(
+  arena: AstArena,
+  it: StringInterner,
+  consts: Map(Utf8String, EvalVal),
+  s: EvalState,
+  rest: [Cont],
+  eid: ExprId,
+) -> EvalState = match arena_expr(arena, eid) {
+  #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(it, sym), false) {
+    #badInt -> s with { err = "invalid integer literal" },
+    n -> s with { val = #int(n), stack = rest },
+  },
+  #bool(b) -> s with { val = #bool(b), stack = rest },
+  #name(sym) -> {
+    nm = interner_resolve_or_empty(it, sym);
+    match s.env.get(nm) {
+      #notFound -> match consts.get(nm) {
+        #notFound -> s with { err = "unbound identifier `" ++ nm ++ "`" },
+        cv -> s with { val = cv, stack = rest },
+      },
+      lv -> s with { val = lv, stack = rest },
+    }
+  },
+  #unary(u) -> s with { stack = push_cont(push_cont(rest, #applyUnary(u.op)), #evalExpr(u.operand)) },
+  #binary(b) -> s with { stack = push_cont(push_cont(rest, #evalBinRhs(b.op, b.rhs)), #evalExpr(b.lhs)) },
+  #if(fi) -> s with {
+    stack = push_cont(push_cont(rest, #branchIf(fi.then_branch, fi.else_branch)), #evalExpr(fi.cond)),
+  },
+  #block(blk) -> {
+    z: int = 0;
+    s with { stack = push_cont(rest, #runBlock(blk.stmts, z, blk.tail)) }
+  },
+  #call(c) -> match arena_expr(arena, c.callee) {
+    #name(sym) -> {
+      fn_nm = interner_resolve_or_empty(it, sym);
+      empty_vals: [EvalVal] = [];
+      if c.args.len == 0 {
+        z: int = 0;
+        s with { stack = push_cont(rest, #evalCallArgs(fn_nm, c.args, z, empty_vals)) }
+      } else {
+        match c.args[0] {
+          #outOfBounds -> s with { err = "missing call argument expression" },
+          a0 -> match a0.value {
+            #none -> s with { err = "missing call argument expression" },
+            aeid -> {
+              one: int = 1;
+              s with {
+                stack = push_cont(
+                  push_cont(rest, #evalCallArgs(fn_nm, c.args, one, empty_vals)),
+                  #evalExpr(aeid),
+                ),
+              }
+            },
+          },
+        }
+      }
+    },
+    _ -> s with { err = "unsupported indirect callee in pure evaluator" },
+  },
+  _ -> s with { err = "unsupported expression kind in pure evaluator" },
+};
+
+/// Steps a `#runBlock` continuation for statement index [idx] or trailing expression [tail].
+local step_run_block(
+  arena: AstArena,
+  it: StringInterner,
+  s: EvalState,
+  rest: [Cont],
+  stmts: [StmtId],
+  idx: int,
+  tail: ExprId | #none,
+) -> EvalState = if idx < stmts.len {
+  sid = stmts[idx] else #outOfBounds -> 0;
+  s_next = push_cont(rest, #runBlock(stmts, idx + 1, tail));
+  match arena_stmt(arena, sid) {
+    #bind(b) -> {
+      bname = match b.targets[0] {
+        #outOfBounds -> "",
+        t -> match t { #name(sym) -> interner_resolve_or_empty(it, sym), #wild -> "" },
+      };
+      s with { stack = push_cont(push_cont(s_next, #bindStmt(bname)), #evalExpr(b.value)) }
+    },
+    #expr(eid) -> s with { stack = push_cont(push_cont(s_next, #dropStmt), #evalExpr(eid)) },
+    #return(es) -> if es.len == 0 { s with { val = #unit, stack = push_cont(rest, #unwindReturn) } } else {
+      reid = es[0] else #outOfBounds -> 0;
+      s with { stack = push_cont(push_cont(rest, #unwindReturn), #evalExpr(reid)) }
+    },
+    _ -> s with { err = "unsupported statement in pure evaluator" },
+  }
+} else {
+  match tail {
+    #none -> s with { val = #unit, stack = rest },
+    teid -> s with { stack = push_cont(rest, #evalExpr(teid)) },
+  }
+};
+
+/// Invokes builtin `assert`/`assert_eq` or module function [fn_nm] with evaluated arguments [acc1].
+local invoke_call_fn(
+  it: StringInterner,
+  fns: Map(Utf8String, DeclFunction),
+  s: EvalState,
+  rest: [Cont],
+  fn_nm: Utf8String,
+  acc1: [EvalVal],
+) -> EvalState = if fn_nm == "assert" {
+  if acc1.len != 1 { s with { err = "`assert` expects 1 boolean argument" } } else {
+    match acc1[0] {
+      #outOfBounds -> s with { err = "assertion failed" },
+      #bool(ok) -> if ok then s with { val = #unit, stack = rest } else s with { err = "assertion failed" },
+      _ -> s with { err = "`assert` argument must be bool" },
+    }
+  }
+} else if fn_nm == "assert_eq" {
+  if acc1.len != 2 { s with { err = "`assert_eq` expects 2 arguments" } } else {
+    v0 = acc1[0] else #outOfBounds -> #unit;
+    v1 = acc1[1] else #outOfBounds -> #unit;
+    if val_eq(v0, v1) then s with { val = #unit, stack = rest } else s with {
+      err = "assert_eq failed: " ++ render_eval_val(v0) ++ " != " ++ render_eval_val(v1),
+    }
+  }
+} else {
+  match fns.get(fn_nm) {
+    #notFound -> s with { err = "unknown function `" ++ fn_nm ++ "`" },
+    callee -> if s.depth >= MAX_CALL_DEPTH {
+      s with { err = "call depth limit exceeded" }
+    } else if callee.params.len != acc1.len {
+      s with { err = "wrong argument count calling `" ++ fn_nm ++ "`" }
+    } else {
+      cenv = loop k {
+        initial .m: Map(Utf8String, EvalVal) = Map();
+        while k < callee.params.len;
+        m' = match callee.params[k] {
+          #outOfBounds -> m,
+          pm -> m.set(interner_resolve_or_empty(it, pm.name), acc1[k] else #outOfBounds -> #unit),
+        };
+      }.m;
+      s with {
+        stack = push_cont(push_cont(rest, #popEnv(s.env)), #evalExpr(callee.body)),
+        env = cenv,
+        depth = s.depth + 1,
+      }
+    },
+  }
+};
+
+/// Steps `#evalCallArgs`, collecting evaluated argument values before dispatching [invoke_call_fn].
+local step_call_args(
+  it: StringInterner,
+  fns: Map(Utf8String, DeclFunction),
+  s: EvalState,
+  rest: [Cont],
+  fn_nm: Utf8String,
+  args: [CallArg],
+  idx: int,
+  acc: [EvalVal],
+) -> EvalState {
+  acc1 = if idx == 0 then acc else acc.push(s.val);
+  if idx < args.len {
+    match args[idx] {
+      #outOfBounds -> s with { err = "missing call argument expression" },
+      ak -> match ak.value {
+        #none -> s with { err = "missing call argument expression" },
+        aeid -> s with {
+          stack = push_cont(push_cont(rest, #evalCallArgs(fn_nm, args, idx + 1, acc1)), #evalExpr(aeid)),
+        },
+      },
+    }
+  } else { invoke_call_fn(it, fns, s, rest, fn_nm, acc1) }
+}
+
+/// Unwinds continuation stack [rest] to the enclosing `#popEnv` frame on `#return`.
+local step_unwind_return(s: EvalState, rest: [Cont]) -> EvalState {
+  u = loop {
+    initial .st: [Cont] = rest;
+    initial done = false;
+    initial .restored: Map(Utf8String, EvalVal) = s.env;
+    initial .new_depth = s.depth;
+    while st.len > 0 && !done;
+    match st.pop() {
+      #empty -> {
+        done' = true;
+      },
+      pair -> {
+        (rem, top) = pair;
+        st' = rem;
+        match top {
+          #popEnv(oe) -> {
+            restored' = oe;
+            new_depth' = if new_depth > 0 then new_depth - 1 else 0;
+            done' = true;
+          },
+          _ -> {
+            done' = false;
+          },
+        };
+      },
+    };
+  };
+  s with { env = u.restored, depth = u.new_depth, stack = u.st }
+}
+
+/// Executes one continuation step on [s].
+local eval_one_step(
+  arena: AstArena,
+  it: StringInterner,
+  fns: Map(Utf8String, DeclFunction),
+  consts: Map(Utf8String, EvalVal),
+  s: EvalState,
+) -> EvalState = match s.stack.pop() {
+  #empty -> s,
+  pair -> {
+    (rest, top) = pair;
+    match top {
+      #evalExpr(eid) -> step_eval_expr(arena, it, consts, s, rest, eid),
+      #applyUnary(op) -> match apply_unary(op, s.val) {
+        #err(msg) -> s with { err = msg },
+        nv -> s with { val = nv, stack = rest },
+      },
+      #evalBinRhs(op, rhs) -> s with {
+        stack = push_cont(push_cont(rest, #applyBin(op, s.val)), #evalExpr(rhs)),
+      },
+      #applyBin(op, lhs) -> match apply_binary(op, lhs, s.val) {
+        #err(msg) -> s with { err = msg },
+        nv -> s with { val = nv, stack = rest },
+      },
+      #branchIf(th, el) -> match s.val {
+        #bool(cond) -> if cond { s with { stack = push_cont(rest, #evalExpr(th)) } } else {
+          match el {
+            #none -> s with { val = #unit, stack = rest },
+            eeid -> s with { stack = push_cont(rest, #evalExpr(eeid)) },
+          }
+        },
+        _ -> s with { err = "`if` condition must evaluate to bool" },
+      },
+      #runBlock(stmts, idx, tail) -> step_run_block(arena, it, s, rest, stmts, idx, tail),
+      #bindStmt(bname) -> if bname != "" then s with {
+        env = s.env.set(bname, s.val),
+        stack = rest,
+      } else s with { stack = rest },
+      #dropStmt -> s with { val = #unit, stack = rest },
+      #popEnv(oe) -> s with { env = oe, depth = if s.depth > 0 then s.depth - 1 else 0, stack = rest },
+      #unwindReturn -> step_unwind_return(s, rest),
+      #evalCallArgs(fn_nm, args, idx, acc) -> step_call_args(it, fns, s, rest, fn_nm, args, idx, acc),
+    }
+  },
+};
+
+/// Evaluates zero-argument function [entry_name] inside parsed module ([arena], [it], [fns], [consts]).
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner for identifiers and literals.
+/// - [fns]: Map of top-level functions by name.
+/// - [consts]: Map of top-level literal constants by name.
+/// - [entry_name]: Zero-argument entrypoint function name.
+///
+/// ## Returns
+/// Evaluated [EvalVal] or `#err(reason)` fail-closed.
+eval_entry_fn(
+  arena: AstArena,
+  it: StringInterner,
+  fns: Map(Utf8String, DeclFunction),
+  consts: Map(Utf8String, EvalVal),
+  entry_name: Utf8String,
+) -> EvalVal | #err(Utf8String) = match fns.get(entry_name) {
+  #notFound -> #err("missing function `" ++ entry_name ++ "`"),
+  entry -> if entry.params.len != 0 {
+    #err("entry function `" ++ entry_name ++ "` must take 0 arguments")
+  } else {
+    init_stk: [Cont] = [#evalExpr(entry.body)];
+    st = loop {
+      initial .cur = EvalState(stack: init_stk, val: #unit, env: Map(), depth: 0, err: "");
+      initial .steps = 0;
+      while cur.stack.len > 0 && cur.err == "" && steps < MAX_EVAL_STEPS;
+      steps' = steps + 1;
+      cur' = eval_one_step(arena, it, fns, consts, cur);
+    };
+    if st.cur.err != "" then #err(st.cur.err) else if st.steps >= MAX_EVAL_STEPS then #err(
+      "evaluation step limit exceeded",
+    ) else st.cur.val
+  },
+};
+
+/// Evaluates a simple top-level literal constant expression into [EvalVal], or `#none`.
+local eval_simple_const(arena: AstArena, it: StringInterner, eid: ExprId) -> EvalVal
+  | #none = match arena_expr(arena, eid) {
+  #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(it, sym), false) {
+    #badInt -> #none,
+    n -> #int(n),
+  },
+  #bool(bv) -> #bool(bv),
+  _ -> #none,
+};
+
+/// Collects top-level functions and simple literal constants from parsed declarations [decls].
+///
+/// ## Params
+/// - [arena]: Parsed `AstArena`.
+/// - [it]: Interner for declaration names.
+/// - [decls]: Top-level declaration IDs.
+///
+/// ## Returns
+/// Pair `(fns_map, consts_map)`.
+collect_module_items(arena: AstArena, it: StringInterner, decls: [DeclId]) -> (
+  Map(Utf8String, DeclFunction),
+  Map(Utf8String, EvalVal),
+) {
+  st = loop i {
+    initial .fns: Map(Utf8String, DeclFunction) = Map();
+    initial .consts: Map(Utf8String, EvalVal) = Map();
+    while i < decls.len;
+    did = decls[i] else #outOfBounds -> 0;
+    (inner, _) = unwrap_decl_annots(arena, it, did);
+    (fns', consts') = match arena_decl(arena, inner) {
+      #function(f) -> (fns.set(interner_resolve_or_empty(it, f.name), f), consts),
+      #bind(b) -> {
+        bname = match b.targets[0] {
+          #outOfBounds -> "",
+          t -> match t { #name(sym) -> interner_resolve_or_empty(it, sym), #wild -> "" },
+        };
+        nc = if bname == "" { consts } else {
+          match eval_simple_const(arena, it, b.value) { #none -> consts, cv -> consts.set(bname, cv) }
+        };
+        (fns, nc)
+      },
+      _ -> (fns, consts),
+    };
+  };
+  (st.fns, st.consts)
+}

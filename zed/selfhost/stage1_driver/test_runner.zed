@@ -1,0 +1,228 @@
+//! Pure `test` block extractor and `run` entrypoint driver for `zed/selfhost/stage1_driver/`
+//! (`PortCaps = []`).
+//!
+//! Extracts top-level `test "name" { ... }` blocks, verifies the stripped module via `compiler.check_source`,
+//! and executes each test block (or `main()` for `run`) via `stage1_driver.test_eval`.
+
+import intern.interner.{interner_new};
+
+import span.source_file.{utf8_byte_slice};
+
+import span.types.{file_id_new, span_int_to_dec};
+
+import syntax.error.{syntax_error_display};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.token.{Token};
+
+import stage1_driver.compiler.{check_source};
+
+import stage1_driver.parse_decl.{parse_stage1_module};
+
+import stage1_driver.test_eval.{collect_module_items, eval_entry_fn, render_eval_val};
+
+import stage1_driver.types.{compile_err_message};
+
+/// Extracted top-level `test "name" { body }` block.
+local struct TestBlock { name: Utf8String, body_src: Utf8String, ends_semi: bool }
+
+/// Extracted test suite alongside the stripped module source.
+local struct ExtractedSuite { stripped: Utf8String, tests: [TestBlock] }
+
+/// Strips surrounding double quotes from a raw string token slice.
+local strip_quotes(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  if n >= 2
+    && (raw.byte_at(0) else #outOfBounds -> 0) == 34
+    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 {
+    utf8_byte_slice(raw, 1, n - 1) else #none -> raw
+  } else { raw }
+}
+
+/// Finds the matching closing `#rBrace` index for an open `#lBrace` at [open_idx], or `-1` if unclosed.
+local find_matching_rbrace(toks: [Token], open_idx: int) -> int = loop {
+  initial j = open_idx + 1;
+  initial d = 1;
+  initial .end_idx = -1;
+  while j < toks.len && end_idx < 0;
+  match toks[j] {
+    #outOfBounds -> {
+      j' = toks.len;
+    },
+    tj -> match tj.kind {
+      #lBrace -> {
+        d' = d + 1;
+        j' = j + 1;
+      },
+      #rBrace -> if d == 1 {
+        end_idx' = j;
+      } else {
+        d' = d - 1;
+        j' = j + 1;
+      },
+      _ -> {
+        j' = j + 1;
+      },
+    },
+  };
+}.end_idx;
+
+/// Parses one top-level `test "name" { ... }` block starting at token index [i].
+local parse_one_test_block(src: Utf8String, toks: [Token], i: int) -> (int, int, TestBlock)
+  | #err(Utf8String) = match toks[i + 1] {
+  #outOfBounds -> #err("incomplete `test` block header"),
+  name_tok -> match toks[i + 2] {
+    #outOfBounds -> #err("incomplete `test` block header"),
+    lb_tok -> {
+      name_ok = match name_tok.kind { #stringLit -> true, _ -> false };
+      lb_ok = match lb_tok.kind { #lBrace -> true, _ -> false };
+      if !name_ok || !lb_ok { #err("expected `test \"name\" { ... }`") } else {
+        rb_idx = find_matching_rbrace(toks, i + 2);
+        if rb_idx < 0 { #err("unclosed `test` block brace") } else {
+          match toks[rb_idx] {
+            #outOfBounds -> #err("unclosed `test` block brace"),
+            rb_tok -> {
+              ends_s = match toks[rb_idx - 1] {
+                #outOfBounds -> true,
+                pt -> match pt.kind { #semi -> true, #rBrace -> true, _ -> false },
+              };
+              raw_nm = utf8_byte_slice(src, name_tok.span.start.raw, name_tok.span.end.raw) else #none -> "";
+              body = utf8_byte_slice(src, lb_tok.span.end.raw, rb_tok.span.start.raw) else #none -> "";
+              (
+                rb_idx + 1,
+                rb_tok.span.end.raw,
+                TestBlock(name: strip_quotes(raw_nm), body_src: body, ends_semi: ends_s),
+              )
+            },
+          }
+        }
+      }
+    },
+  },
+};
+
+/// Extracts all top-level `test "name" { ... }` blocks from [src] and returns stripped source + tests.
+local extract_top_tests(src: Utf8String) -> ExtractedSuite | #err(Utf8String) {
+  (_, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+  if lexed.errors.len > 0 {
+    msg = match lexed.errors[0] { #outOfBounds -> "lexical error", se -> syntax_error_display(se) };
+    #err(msg)
+  } else {
+    toks = lexed.tokens;
+    st = loop {
+      initial i = 0;
+      initial depth = 0;
+      initial .last_cut = 0;
+      initial .out_src = "";
+      initial .tests: [TestBlock] = [];
+      initial .err = "";
+      while i < toks.len && err == "";
+      match toks[i] {
+        #outOfBounds -> {
+          i' = toks.len;
+        },
+        tok -> match tok.kind {
+          #kw(#test) -> if depth == 0 {
+            match parse_one_test_block(src, toks, i) {
+              #err(msg) -> {
+                err' = msg;
+              },
+              triple -> {
+                (next_i, end_byte, tb) = triple;
+                pre = utf8_byte_slice(src, last_cut, tok.span.start.raw) else #none -> "";
+                out_src' = out_src ++ pre ++ "\n";
+                last_cut' = end_byte;
+                tests' = tests.push(tb);
+                i' = next_i;
+              },
+            };
+          } else {
+            i' = i + 1;
+          },
+          #lBrace -> {
+            depth' = depth + 1;
+            i' = i + 1;
+          },
+          #rBrace -> {
+            depth' = if depth > 0 then depth - 1 else 0;
+            i' = i + 1;
+          },
+          _ -> {
+            i' = i + 1;
+          },
+        },
+      };
+    };
+    if st.err != "" { #err(st.err) } else {
+      tail = utf8_byte_slice(src, st.last_cut, src.byte_len) else #none -> "";
+      ExtractedSuite(stripped: st.out_src ++ tail, tests: st.tests)
+    }
+  }
+}
+
+/// Runs all top-level `test "name" { ... }` blocks in [src] after checking the stripped module.
+///
+/// ## Params
+/// - [src]: UTF-8 Zed source text containing zero or more `test "name" { ... }` blocks.
+///
+/// ## Returns
+/// Deterministic test summary line ending in `\n`, or `#testErr(reason)` fail-closed.
+run_source_tests(src: Utf8String) -> Utf8String | #testErr(Utf8String) = match extract_top_tests(src) {
+  #err(msg) -> #testErr(msg),
+  suite -> match check_source(suite.stripped) {
+    #err(d) -> #testErr(compile_err_message(#err(d))),
+    _ -> {
+      st = loop i {
+        initial .passed = 0;
+        initial .fail_msg = "";
+        while i < suite.tests.len && fail_msg == "";
+        tb = suite.tests[i] else #outOfBounds -> TestBlock(name: "", body_src: "", ends_semi: true);
+        body_wrapped = if tb.ends_semi then tb.body_src ++ "\n0\n" else "assert(" ++ tb.body_src ++ ");\n0\n";
+        combined = suite.stripped ++ "\n__zed_test_entry() -> int {\n" ++ body_wrapped ++ "}\n";
+        match parse_stage1_module(combined) {
+          #err(d) -> {
+            fail_msg' = "FAIL: test \"" ++ tb.name ++ "\": " ++ compile_err_message(#err(d));
+          },
+          parsed -> {
+            (it, arena, decls) = parsed;
+            (fns, consts) = collect_module_items(arena, it, decls);
+            match eval_entry_fn(arena, it, fns, consts, "__zed_test_entry") {
+              #err(msg) -> {
+                fail_msg' = "FAIL: test \"" ++ tb.name ++ "\": " ++ msg;
+              },
+              _ -> {
+                passed' = passed + 1;
+              },
+            };
+          },
+        };
+      };
+      if st.fail_msg != "" { #testErr(st.fail_msg) } else {
+        "ok: " ++ span_int_to_dec(st.passed) ++ "/" ++ span_int_to_dec(suite.tests.len) ++ " tests passed\n"
+      }
+    },
+  },
+};
+
+/// Checks [src] and evaluates its zero-argument `main()` function via the pure iterative evaluator.
+///
+/// ## Params
+/// - [src]: UTF-8 Zed source text defining `main()`.
+///
+/// ## Returns
+/// Formatted result line `"ok: main() => <val>\n"`, or `#runErr(reason)` fail-closed.
+run_source_main(src: Utf8String) -> Utf8String | #runErr(Utf8String) = match check_source(src) {
+  #err(d) -> #runErr(compile_err_message(#err(d))),
+  _ -> match parse_stage1_module(src) {
+    #err(d) -> #runErr(compile_err_message(#err(d))),
+    parsed -> {
+      (it, arena, decls) = parsed;
+      (fns, consts) = collect_module_items(arena, it, decls);
+      match eval_entry_fn(arena, it, fns, consts, "main") {
+        #err(msg) -> #runErr(msg),
+        v -> "ok: main() => " ++ render_eval_val(v) ++ "\n",
+      }
+    },
+  },
+};

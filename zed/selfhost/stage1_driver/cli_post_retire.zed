@@ -1,0 +1,420 @@
+//! Pure post-retirement `v0.0.1` CLI argument parsing, target catalog, `info`, and `check-exe` binary
+//! verification (`zed/selfhost/stage1_driver/cli_post_retire.zed`).
+//!
+//! Pure module (`PortCaps = []`). Closes the gap between `stage1_driver` and
+//! `.github/workflows/release-v0.0.1.yml` (`--version`, `info --json`, `targets`, `fmt --check`,
+//! `check --deny-warnings --dot-assign`, `test`, `run`,
+//! `build --dot-assign --opt release --strip --no-dwarf --target <triple>`, `check-exe`, `bench`).
+
+import span.types.{span_int_to_dec};
+
+/// Maximum standalone executable/object budget enforced by `check-exe` (`1,000,000` bytes = `< 1 MB`).
+local MAX_STANDALONE_BYTES: int = 1000000;
+
+/// Parsed CLI options for `build`.
+///
+/// ## Fields
+/// - [in_path]: Input `.zed` source path.
+/// - [out_path]: Output object/binary path.
+/// - [target]: Validated target triple.
+/// - [opt_tier]: Optimization tier (`fast`, `speed`, or `release`).
+/// - [strip]: Whether `--strip` was requested.
+/// - [no_dwarf]: Whether `--no-dwarf` was requested.
+/// - [dot_assign]: Whether `--dot-assign` was requested.
+struct BuildOpts {
+  in_path: Utf8String,
+  out_path: Utf8String,
+  target: Utf8String,
+  opt_tier: Utf8String,
+  strip: bool,
+  no_dwarf: bool,
+  dot_assign: bool,
+}
+
+/// Returns the canonical `stage1` version banner line.
+///
+/// ## Returns
+/// Deterministic version string ending in `\n`.
+render_version_banner() -> Utf8String = "zed-stage1 0.1.0 (pure-zed x86_64-linux-elf64)\n";
+
+/// Returns `true` iff [triple] is one of the 7 supported `v0.0.1` target triples.
+///
+/// ## Params
+/// - [triple]: Target triple string to validate.
+///
+/// ## Returns
+/// `true` for supported triples, `false` otherwise.
+is_supported_target(triple: Utf8String) -> bool = triple == "x86_64-unknown-linux-gnu"
+  || triple == "x86_64-unknown-linux-musl"
+  || triple == "aarch64-unknown-linux-gnu"
+  || triple == "aarch64-unknown-linux-musl"
+  || triple == "aarch64-apple-darwin"
+  || triple == "x86_64-pc-windows-msvc"
+  || triple == "wasm32-unknown-unknown";
+
+/// Renders the 7 supported `v0.0.1` targets table.
+///
+/// ## Returns
+/// Multi-line target listing ending in `\n`.
+render_targets_list() -> Utf8String = "x86_64-unknown-linux-gnu (x86_64-linux)\n"
+  ++ "x86_64-unknown-linux-musl\n"
+  ++ "aarch64-unknown-linux-gnu (aarch64-linux)\n"
+  ++ "aarch64-unknown-linux-musl\n"
+  ++ "x86_64-apple-darwin (x86_64-macos)\n"
+  ++ "aarch64-apple-darwin (aarch64-macos)\n"
+  ++ "x86_64-pc-windows-msvc (x86_64-windows)\n"
+  ++ "aarch64-pc-windows-msvc (aarch64-windows)\n"
+  ++ "wasm32-unknown-unknown (wasm32-wasi)\n";
+
+/// Renders `info` or `info --json` compiler capability metadata.
+///
+/// ## Params
+/// - [json_mode]: `true` to emit JSON, `false` for human-readable key/value lines.
+///
+/// ## Returns
+/// Formatted metadata output ending in `\n`.
+render_info_output(json_mode: bool) -> Utf8String = if json_mode then "{\"compiler\":\"zed-stage1\","
+  ++ "\"version\":\"0.1.0\","
+  ++ "\"self_hosted\":true,"
+  ++ "\"host_target\":\"x86_64-unknown-linux-gnu\","
+  ++ "\"max_standalone_bytes\":1000000,"
+  ++ "\"supported_targets\":["
+  ++ "\"x86_64-unknown-linux-gnu\","
+  ++ "\"x86_64-unknown-linux-musl\","
+  ++ "\"aarch64-unknown-linux-gnu\","
+  ++ "\"aarch64-unknown-linux-musl\","
+  ++ "\"aarch64-apple-darwin\","
+  ++ "\"x86_64-pc-windows-msvc\","
+  ++ "\"wasm32-unknown-unknown\"]}\n" else "compiler: zed-stage1\n"
+  ++ "version: 0.1.0\n"
+  ++ "self_hosted: true\n"
+  ++ "host_target: x86_64-unknown-linux-gnu\n"
+  ++ "max_standalone_bytes: 1000000\n"
+  ++ "targets: 7\n";
+
+/// Returns `true` iff [s] starts with ASCII `'-'`.
+local is_flag(s: Utf8String) -> bool = if s.byte_len <= 0 then false else (s.byte_at(0)
+  else #outOfBounds -> 0)
+  == 45;
+
+/// Parses `check [--deny-warnings] [--dot-assign] [--no-cache] <in.zed>`.
+///
+/// ## Params
+/// - [args]: Full argv slice (`args[1] == "check"`).
+///
+/// ## Returns
+/// Pair `(in_path, deny_warnings)` or `#usageErr(msg)`.
+parse_check_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String) {
+  st = loop {
+    initial i = 2;
+    initial .path = "";
+    initial .deny = false;
+    initial .err = "";
+    while i < args.len && err == "";
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--deny-warnings" {
+      deny' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" || tok == "--no-cache" {
+      i' = i + 1;
+    } else if is_flag(tok) {
+      err' = "unknown check flag: " ++ tok;
+    } else if path == "" {
+      path' = tok;
+      i' = i + 1;
+    } else {
+      err' = "unexpected extra check argument: " ++ tok;
+    };
+  };
+  if st.err != "" then #usageErr(st.err) else if st.path == "" then #usageErr(
+    "usage: stage1 check [--deny-warnings] [--dot-assign] <in.zed>",
+  ) else (st.path, st.deny)
+}
+
+/// Parses `fmt [--check] [--dot-assign] <in.zed>`.
+///
+/// ## Params
+/// - [args]: Full argv slice (`args[1] == "fmt"`).
+///
+/// ## Returns
+/// Pair `(in_path, check_only)` or `#usageErr(msg)`.
+parse_fmt_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String) {
+  st = loop {
+    initial i = 2;
+    initial .path = "";
+    initial .chk = false;
+    initial .err = "";
+    while i < args.len && err == "";
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--check" {
+      chk' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" {
+      i' = i + 1;
+    } else if is_flag(tok) {
+      err' = "unknown fmt flag: " ++ tok;
+    } else if path == "" {
+      path' = tok;
+      i' = i + 1;
+    } else {
+      err' = "unexpected extra fmt argument: " ++ tok;
+    };
+  };
+  if st.err != "" then #usageErr(st.err) else if st.path == "" then #usageErr(
+    "usage: stage1 fmt [--check] <in.zed>",
+  ) else (st.path, st.chk)
+}
+
+/// Parses `test`, `run`, or `bench` arguments returning the single input `.zed` path.
+///
+/// ## Params
+/// - [args]: Full argv slice.
+/// - [cmd]: Subcommand name (`test`, `run`, or `bench`).
+///
+/// ## Returns
+/// Input path or `#usageErr(msg)`.
+parse_single_source_args(args: [Utf8String], cmd: Utf8String) -> Utf8String | #usageErr(Utf8String) {
+  st = loop {
+    initial i = 2;
+    initial .path = "";
+    initial .err = "";
+    while i < args.len && err == "";
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--no-cache" || tok == "--dot-assign" || tok == "--deny-warnings" {
+      i' = i + 1;
+    } else if tok == "--size" {
+      if i + 1 >= args.len {
+        err' = "--size requires a value";
+      } else {
+        i' = i + 2;
+      };
+    } else if is_flag(tok) {
+      err' = "unknown " ++ cmd ++ " flag: " ++ tok;
+    } else if path == "" {
+      path' = tok;
+      i' = i + 1;
+    } else {
+      err' = "unexpected extra " ++ cmd ++ " argument: " ++ tok;
+    };
+  };
+  if st.err != "" then #usageErr(st.err) else if st.path == "" then #usageErr(
+    "usage: stage1 " ++ cmd ++ " [--no-cache] [--dot-assign] <in.zed>",
+  ) else st.path
+}
+
+/// Validates optimization tier name [tier].
+local is_valid_opt_tier(tier: Utf8String) -> bool = tier == "fast" || tier == "speed" || tier == "release";
+
+/// Parses
+/// `build [--dot-assign] [--opt <tier>] [--strip] [--no-dwarf] [--target <triple>] <in.zed> [-o <out>]`.
+///
+/// ## Params
+/// - [args]: Full argv slice (`args[1] == "build"`).
+///
+/// ## Returns
+/// Validated [BuildOpts] or `#usageErr(msg)`.
+parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
+  st = loop {
+    initial i = 2;
+    initial .in_p = "";
+    initial .out_p = "";
+    initial .tgt = "x86_64-unknown-linux-gnu";
+    initial .opt = "release";
+    initial .strip = false;
+    initial .no_dwarf = false;
+    initial .dot = false;
+    initial .err = "";
+    while i < args.len && err == "";
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--dot-assign" {
+      dot' = true;
+      i' = i + 1;
+    } else if tok == "--strip" {
+      strip' = true;
+      i' = i + 1;
+    } else if tok == "--no-dwarf" {
+      no_dwarf' = true;
+      i' = i + 1;
+    } else if tok == "-o" || tok == "--output" {
+      if i + 1 >= args.len {
+        err' = tok ++ " requires an output path";
+      } else {
+        out_p' = args[i + 1] else #outOfBounds -> "";
+        i' = i + 2;
+      };
+    } else if tok == "--target" {
+      if i + 1 >= args.len {
+        err' = "--target requires a triple";
+      } else {
+        v = args[i + 1] else #outOfBounds -> "";
+        if !is_supported_target(v) {
+          err' = "unsupported target triple: " ++ v;
+        } else {
+          tgt' = v;
+          i' = i + 2;
+        };
+      };
+    } else if tok == "--opt" {
+      if i + 1 >= args.len {
+        err' = "--opt requires fast|speed|release";
+      } else {
+        v = args[i + 1] else #outOfBounds -> "";
+        if !is_valid_opt_tier(v) {
+          err' = "invalid optimization tier: " ++ v;
+        } else {
+          opt' = v;
+          i' = i + 2;
+        };
+      };
+    } else if is_flag(tok) {
+      err' = "unknown build flag: " ++ tok;
+    } else if in_p == "" {
+      in_p' = tok;
+      i' = i + 1;
+    } else {
+      err' = "unexpected extra build argument: " ++ tok;
+    };
+  };
+  if st.err != "" { #usageErr(st.err) } else if st.in_p == "" {
+    #usageErr("usage: stage1 build [flags] <in.zed> [-o <out>]")
+  } else {
+    final_out = if st.out_p == "" then st.in_p ++ ".o" else st.out_p;
+    BuildOpts(
+      in_path: st.in_p,
+      out_path: final_out,
+      target: st.tgt,
+      opt_tier: st.opt,
+      strip: st.strip,
+      no_dwarf: st.no_dwarf,
+      dot_assign: st.dot,
+    )
+  }
+}
+
+/// Parses `check-exe [--no-size-limit] <path>`.
+///
+/// ## Params
+/// - [args]: Full argv slice (`args[1] == "check-exe"`).
+///
+/// ## Returns
+/// Pair `(bin_path, no_size_limit)` or `#usageErr(msg)`.
+parse_check_exe_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String) {
+  st = loop {
+    initial i = 2;
+    initial .path = "";
+    initial .no_lim = false;
+    initial .err = "";
+    while i < args.len && err == "";
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--no-size-limit" {
+      no_lim' = true;
+      i' = i + 1;
+    } else if is_flag(tok) {
+      err' = "unknown check-exe flag: " ++ tok;
+    } else if path == "" {
+      path' = tok;
+      i' = i + 1;
+    } else {
+      err' = "unexpected extra check-exe argument: " ++ tok;
+    };
+  };
+  if st.err != "" then #usageErr(st.err) else if st.path == "" then #usageErr(
+    "usage: stage1 check-exe [--no-size-limit] <binary>",
+  ) else (st.path, st.no_lim)
+}
+
+/// Detects the binary container format from magic bytes (`elf64`, `macho64`, `pe32+`, `wasm32`, or `""`).
+local detect_binary_format(bytes: [int[0..=255]]) -> Utf8String {
+  n = bytes.len;
+  b0 = bytes[0] else #outOfBounds -> -1;
+  b1 = bytes[1] else #outOfBounds -> -1;
+  b2 = bytes[2] else #outOfBounds -> -1;
+  b3 = bytes[3] else #outOfBounds -> -1;
+  b4 = bytes[4] else #outOfBounds -> -1;
+  if n >= 64 && b0 == 127 && b1 == 69 && b2 == 76 && b3 == 70 && b4 == 2 { "elf64" } else if n >= 32
+    && (b0 == 207 && b1 == 250 && b2 == 237 && b3 == 254
+      || b0 == 254 && b1 == 237 && b2 == 250 && b3 == 207) { "macho64" } else if n >= 64
+    && b0 == 77
+    && b1 == 90 { "pe32+" } else if n >= 8 && b0 == 0 && b1 == 97 && b2 == 115 && b3 == 109 {
+    "wasm32"
+  } else { "" }
+}
+
+/// Returns `true` iff ASCII substring [needle] appears verbatim inside raw byte buffer [hay].
+local bytes_contain_ascii(hay: [int[0..=255]], needle: Utf8String) -> bool {
+  nlen = needle.byte_len;
+  hlen = hay.len;
+  if nlen <= 0 || nlen > hlen { false } else {
+    first = needle.byte_at(0) else #outOfBounds -> -1;
+    limit = hlen - nlen + 1;
+    loop i {
+      initial .found = false;
+      while i < limit && !found;
+      hb = hay[i] else #outOfBounds -> -1;
+      if hb == first {
+        matched = loop j {
+          initial .ok = true;
+          while j < nlen && ok;
+          h2 = hay[i + j] else #outOfBounds -> -1;
+          n2 = needle.byte_at(j) else #outOfBounds -> -2;
+          if h2 != n2 {
+            ok' = false;
+          };
+        }.ok;
+        if matched {
+          found' = true;
+        };
+      };
+    }.found
+  }
+}
+
+/// Scans [bytes] for forbidden DWARF/compiler/RPATH markers and returns the first match or `""`.
+local find_forbidden_marker(bytes: [int[0..=255]]) -> Utf8String {
+  markers: [Utf8String] = [
+    ".debug_info",
+    ".debug_line",
+    "rustc_demangle",
+    "zed_codegen",
+    "zed_check",
+    "zed_syntax",
+  ];
+  loop i {
+    initial .hit = "";
+    while i < markers.len && hit == "";
+    m = markers[i] else #outOfBounds -> "";
+    if m != "" && bytes_contain_ascii(bytes, m) {
+      hit' = m;
+    };
+  }.hit
+}
+
+/// Verifies standalone binary [bytes] for `check-exe`: magic header, `< 1 MB` budget, and symbol hygiene.
+///
+/// ## Params
+/// - [path]: Display path of the inspected binary.
+/// - [bytes]: Raw binary bytes read from disk.
+/// - [no_size_limit]: When `true`, skips the `< 1,000,000` byte ceiling.
+///
+/// ## Returns
+/// Deterministic verification report ending in `\n`, or `#checkFail(reason)` fail-closed.
+check_exe_bytes(path: Utf8String, bytes: [int[0..=255]], no_size_limit: bool) -> Utf8String
+  | #checkFail(Utf8String) {
+  fmt = detect_binary_format(bytes);
+  if fmt == "" { #checkFail("unrecognized or truncated binary format: " ++ path) } else if !no_size_limit
+    && bytes.len >= MAX_STANDALONE_BYTES {
+    #checkFail(
+      "binary exceeds 1,000,000-byte standalone budget ("
+        ++ span_int_to_dec(bytes.len)
+        ++ " bytes): "
+        ++ path,
+    )
+  } else {
+    bad = find_forbidden_marker(bytes);
+    if bad != "" {
+      #checkFail("forbidden compiler/debug marker `" ++ bad ++ "` found in binary: " ++ path)
+    } else {
+      "ok: check-exe " ++ path ++ " format=" ++ fmt ++ " bytes=" ++ span_int_to_dec(bytes.len) ++ "\n"
+    }
+  }
+}

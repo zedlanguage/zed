@@ -447,3 +447,46 @@ write_binary_file(path: Utf8String, bytes: [int[0..=255]]) -> #ok | #ioErr(Utf8S
     }
   }
 }
+
+/// Reads raw binary bytes from [path] (up to 16 MiB) using C11 `fopen("rb")` / `fgetc` / `fclose`.
+///
+/// ## Params
+/// - [path]: Filesystem path of the binary to inspect.
+///
+/// ## Returns
+/// Raw byte array (`[int[0..=255]]`), or `#ioErr(reason)` fail-closed.
+read_binary_file(path: Utf8String) -> [int[0..=255]] | #ioErr(Utf8String) {
+  if !path_is_c_safe(path) { #ioErr("invalid binary path: " ++ path) } else {
+    pbuf = alloc_c_string(path);
+    if pbuf == 0 { #ioErr("failed to allocate binary path buffer") } else {
+      mbuf = alloc_c_string("rb");
+      if mbuf == 0 {
+        _ = c_free(pbuf) else #lost -> ();
+        #ioErr("failed to allocate fopen mode buffer")
+      } else {
+        fp = c_fopen(pbuf, mbuf) else #lost -> 0;
+        _ = c_free(mbuf) else #lost -> ();
+        _ = c_free(pbuf) else #lost -> ();
+        if fp == 0 { #ioErr("cannot open binary file: " ++ path) } else {
+          st = loop {
+            initial .out: [int[0..=255]] = [];
+            initial done = false;
+            initial .too_big = false;
+            while !done && !too_big;
+            ch = c_fgetc(fp) else #lost -> -1;
+            if ch < 0 {
+              done' = true;
+            } else if out.len >= 16777216 {
+              too_big' = true;
+            } else {
+              b: int[0..=255] = if ch <= 255 then ch else 0;
+              out' = out.push(b);
+            };
+          };
+          _ = c_fclose(fp) else #lost -> -1;
+          if st.too_big then #ioErr("binary exceeds 16 MiB inspection limit: " ++ path) else st.out
+        }
+      }
+    }
+  }
+}

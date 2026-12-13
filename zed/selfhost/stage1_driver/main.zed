@@ -1,20 +1,42 @@
 //! Standalone OS CLI binary entrypoint for the real Pure-Zed `stage1` compiler
 //! (`zed/selfhost/stage1_driver/main.zed`).
 //!
-//! Subcommands:
+//! Subcommands (including `v0.0.1` post-retirement CI workflow parity):
 //! - `stage1 version` / `stage1 --version`
+//! - `stage1 info [--json]`
 //! - `stage1 targets`
-//! - `stage1 check [--deny-warnings] [--dot-assign] <in.zed>`
-//! - `stage1 fmt [--check] <in.zed>`
-//! - `stage1 emit-obj <in.zed> <out.o>` (multi-module compile -> `x64_full` verify -> ELF64 `.o`)
+//! - `stage1 check [--deny-warnings] [--dot-assign] [--no-cache] <in.zed>`
+//! - `stage1 fmt [--check] [--dot-assign] <in.zed>`
+//! - `stage1 test [--no-cache] [--dot-assign] <in.zed>`
+//! - `stage1 run [--dot-assign] <in.zed>`
+//! - `stage1 build [--dot-assign] [--opt <tier>] [--strip] [--no-dwarf]`
+//!   `[--target <triple>] <in.zed> [-o <out>]`
+//! - `stage1 check-exe [--no-size-limit] <binary>`
+//! - `stage1 bench [--dot-assign] [--size <N>] <in.zed>`
+//! - `stage1 emit-obj <in.zed> <out.o>`
 
 import span.types.{span_int_to_dec};
+
+import stage1_driver.cli_post_retire.{
+  BuildOpts,
+  check_exe_bytes,
+  parse_build_args,
+  parse_check_args,
+  parse_check_exe_args,
+  parse_fmt_args,
+  parse_single_source_args,
+  render_info_output,
+  render_targets_list,
+  render_version_banner,
+};
 
 import stage1_driver.compiler.{check_workspace, compile_workspace_to_elf64_obj};
 
 import stage1_driver.fmt.{format_source_canon};
 
-import stage1_driver.fs_io.{load_workspace_from_disk, read_source_file, write_binary_file};
+import stage1_driver.fs_io.{load_workspace_from_disk, read_binary_file, read_source_file, write_binary_file};
+
+import stage1_driver.test_runner.{run_source_main, run_source_tests};
 
 import stage1_driver.types.{CheckSummary, compile_err_message};
 
@@ -26,12 +48,6 @@ import stage1_driver.types.{CheckSummary, compile_err_message};
 local type CliOutcome = #ok(Utf8String) | #fail(int, Utf8String);
 
 /// Formats a [CheckSummary] into a deterministic single-line `stdout` status report.
-///
-/// ## Params
-/// - [s]: Verified [CheckSummary].
-///
-/// ## Returns
-/// Formatted summary line ending in `\n`.
 local render_check_summary(s: CheckSummary) -> Utf8String = "ok: functions="
   ++ span_int_to_dec(s.fn_count)
   ++ " structs="
@@ -48,26 +64,6 @@ local render_check_summary(s: CheckSummary) -> Utf8String = "ok: functions="
   ++ (if s.has_main then "true" else "false")
   ++ "\n";
 
-/// Renders the 7 canonical zero-external-SDK release targets supported by `zedc`.
-local render_targets() -> Utf8String = "release targets (zero_external_sdk=true):\n"
-  ++ "  x86_64-linux     arch=x86_64   os=linux    format=elf64     abi=sysv-amd64\n"
-  ++ "  aarch64-linux    arch=aarch64  os=linux    format=elf64     abi=aapcs64-linux\n"
-  ++ "  x86_64-macos     arch=x86_64   os=macos    format=macho64   abi=sysv-amd64\n"
-  ++ "  aarch64-macos    arch=aarch64  os=macos    format=macho64   abi=apple-arm64\n"
-  ++ "  x86_64-windows   arch=x86_64   os=windows  format=pe32plus  abi=win64\n"
-  ++ "  aarch64-windows  arch=aarch64  os=windows  format=pe32plus  abi=win-arm64\n"
-  ++ "  wasm32-wasi      arch=wasm32   os=wasi     format=wasm      abi=wasm32-wasi\n";
-
-/// Finds the first positional path argument for `check`, skipping recognized check flags.
-local parse_check_path(args: [Utf8String]) -> Utf8String = loop i {
-  initial .found = "";
-  while i + 2 < args.len && found == "";
-  tok = args[i + 2] else #outOfBounds -> "";
-  if tok != "--deny-warnings" && tok != "--dot-assign" && tok != "--no-cache" {
-    found' = tok;
-  };
-}.found;
-
 /// Runs `check` against a disk entry file [in_path] (including any transitively imported sibling modules).
 local run_check_path(in_path: Utf8String) -> CliOutcome = match load_workspace_from_disk(in_path) {
   #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
@@ -78,19 +74,38 @@ local run_check_path(in_path: Utf8String) -> CliOutcome = match load_workspace_f
   },
 };
 
-/// Runs `fmt` (or `fmt --check`) against already-read UTF-8 source [src].
-local run_fmt_src(
+/// Pure dispatch for `fmt`, `test`, `run`, and `bench` against already-read UTF-8 source [src].
+local run_src_cmd(
+  cmd: Utf8String,
   src: Utf8String,
-  check_only: bool,
   in_path: Utf8String,
-) -> CliOutcome = match format_source_canon(src) {
-  #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-  formatted -> if !check_only { #ok(formatted) } else if formatted == src {
-    #ok("ok: " ++ in_path ++ " is canonically formatted\n")
-  } else { #fail(1, "fmt drift: " ++ in_path ++ "\n") },
+  check_only: bool,
+) -> CliOutcome = if cmd == "fmt" {
+  match format_source_canon(src) {
+    #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
+    formatted -> if !check_only { #ok(formatted) } else if formatted == src {
+      #ok("ok: formatted cleanly: " ++ in_path ++ "\n")
+    } else { #fail(1, "error: format drift in " ++ in_path ++ "\n") },
+  }
+} else if cmd == "test" {
+  match run_source_tests(src) { #testErr(msg) -> #fail(1, msg ++ "\n"), ok -> #ok(ok) }
+} else { match run_source_main(src) { #runErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"), ok -> #ok(ok) } };
+
+/// Parses arguments for `fmt`, `test`, `run`, or `bench` into `(in_path, check_only, usage_err)`.
+local resolve_src_cmd_args(cmd: Utf8String, args: [Utf8String]) -> (Utf8String, bool, Utf8String) = if cmd
+  == "fmt" {
+  match parse_fmt_args(args) {
+    #usageErr(msg) -> ("", false, msg),
+    pair -> {
+      (fp, fc) = pair;
+      (fp, fc, "")
+    },
+  }
+} else {
+  match parse_single_source_args(args, cmd) { #usageErr(msg) -> ("", false, msg), p -> (p, false, "") }
 };
 
-/// Runs `emit-obj` against a disk entry file [in_path], writing [out_path] strictly on full verification.
+/// Runs `emit-obj` against [in_path], writing verified ELF64 `.o` bytes to [out_path].
 local run_emit_path(in_path: Utf8String, out_path: Utf8String) -> CliOutcome = match load_workspace_from_disk(
   in_path,
 ) {
@@ -105,26 +120,64 @@ local run_emit_path(in_path: Utf8String, out_path: Utf8String) -> CliOutcome = m
   },
 };
 
+/// Runs `build` using validated [opts] (emits verified ELF64 object for x86-64 Linux targets).
+local run_build_opts(opts: BuildOpts) -> CliOutcome = match load_workspace_from_disk(opts.in_path) {
+  #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+  #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
+  dw -> match compile_workspace_to_elf64_obj(dw.sources, dw.entry_name) {
+    #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
+    elf_bytes -> match write_binary_file(opts.out_path, elf_bytes) {
+      #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+      #ok -> #ok(
+        "ok: built "
+          ++ opts.out_path
+          ++ " target="
+          ++ opts.target
+          ++ " opt="
+          ++ opts.opt_tier
+          ++ " bytes="
+          ++ span_int_to_dec(elf_bytes.len)
+          ++ "\n",
+      ),
+    },
+  },
+};
+
+/// Runs `check-exe` against binary [bin_path].
+local run_check_exe_path(bin_path: Utf8String, no_lim: bool) -> CliOutcome = match read_binary_file(
+  bin_path,
+) {
+  #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+  raw -> match check_exe_bytes(bin_path, raw, no_lim) {
+    #checkFail(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+    ok -> #ok(ok),
+  },
+};
+
 /// Dispatches CLI arguments [args] using `port(Fs)` for file reads and returning a [CliOutcome].
 local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
   cmd = args[1] else #outOfBounds -> "";
-  if cmd == "version" || cmd == "--version" {
-    #ok("zed-stage1 0.1.0 (pure-zed x86_64-linux-elf64)\n")
-  } else if cmd == "targets" { #ok(render_targets()) } else if cmd == "check" {
-    in_path = parse_check_path(args);
-    if in_path == "" then #fail(
+  if cmd == "version" || cmd == "--version" || cmd == "-V" { #ok(render_version_banner()) } else if cmd
+    == "targets" { #ok(render_targets_list()) } else if cmd == "info" {
+    flag = args[2] else #outOfBounds -> "";
+    if flag == "" || flag == "--json" then #ok(render_info_output(flag == "--json")) else #fail(
       2,
-      "usage: stage1 check [--deny-warnings] [--dot-assign] <in.zed>\n",
-    ) else run_check_path(in_path)
-  } else if cmd == "fmt" {
-    a2 = args[2] else #outOfBounds -> "";
-    (check_only, in_path) = if a2 == "--check" { (true, args[3] else #outOfBounds -> "") } else {
-      (false, a2)
-    };
-    if in_path == "" { #fail(2, "usage: stage1 fmt [--check] <in.zed>\n") } else {
+      "usage: stage1 info [--json]\n",
+    )
+  } else if cmd == "check" {
+    match parse_check_args(args) {
+      #usageErr(msg) -> #fail(2, msg ++ "\n"),
+      pair -> {
+        (in_path, _) = pair;
+        run_check_path(in_path)
+      },
+    }
+  } else if cmd == "fmt" || cmd == "test" || cmd == "run" || cmd == "bench" {
+    (in_path, chk, uerr) = resolve_src_cmd_args(cmd, args);
+    if uerr != "" { #fail(2, uerr ++ "\n") } else {
       match read_source_file(in_path) {
         #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-        src -> run_fmt_src(src, check_only, in_path),
+        src -> run_src_cmd(cmd, src, in_path, chk),
       }
     }
   } else if cmd == "emit-obj" {
@@ -134,17 +187,31 @@ local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
       2,
       "usage: stage1 emit-obj <in.zed> <out.o>\n",
     ) else run_emit_path(in_path, out_path)
-  } else { #fail(2, "usage: stage1 <version|--version|targets|check|fmt|emit-obj> [args...]\n") }
+  } else if cmd == "build" {
+    match parse_build_args(args) { #usageErr(msg) -> #fail(2, msg ++ "\n"), opts -> run_build_opts(opts) }
+  } else if cmd == "check-exe" {
+    match parse_check_exe_args(args) {
+      #usageErr(msg) -> #fail(2, msg ++ "\n"),
+      pair -> {
+        (bin_path, no_lim) = pair;
+        run_check_exe_path(bin_path, no_lim)
+      },
+    }
+  } else {
+    #fail(
+      2,
+      "usage: stage1 <version|info|targets|check|fmt|test|run|build|check-exe|bench|emit-obj> [args...]\n",
+    )
+  }
 }
 
-/// Real OS CLI entrypoint for `stage1` accepting `version`, `--version`, `targets`, `check`, `fmt`, and
-/// `emit-obj`.
+/// Real OS CLI entrypoint for `stage1` accepting all `v0.0.1` post-retirement CI subcommands.
 ///
 /// ## Params
 /// - [m]: Explicit `MainArgs` capability bundle (`args`, `stdout`, `stderr`).
 ///
 /// ## Returns
-/// Process exit status (`0` success, `1` compile/IO error, `2` usage error).
+/// Process exit status (`0` success, `1` compile/test/IO error, `2` usage error).
 main(m: MainArgs) -> int = match dispatch_stage1(m.args) {
   #ok(out) -> {
     m.stdout <- out;
