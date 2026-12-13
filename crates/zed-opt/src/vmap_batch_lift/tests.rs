@@ -288,4 +288,22 @@ fn strides_covers_shl_mul_commuted_and_non_unit_rejection() {
     assert_eq!(enclosing_theta(&view, in_nid), Some((out_nid, ob)));
     assert_eq!(strides(&view, c1, ob, ib, 0), Some((0, 0)));
     assert_eq!(strides(&view, shl_v, ob, ib, 32), None);
+    let mut m_ad = m;
+    m_ad.ad_sites.push(zed_zir::ZirAdSite {
+        func: zed_zir::FuncId(0),
+        primal_func: zed_zir::FuncId(999),
+        kind: zed_zir::ZirAdKind::Grad,
+        axis: 0,
+        use_reals: false,
+        kinks_zero: false,
+        checkpoints: None,
+        steps: None,
+        lowered: false,
+    });
+    assert!(
+        plan_scan_checkpoints(&m_ad, &BatchLiftConfig::default(), &[])
+            .unwrap()
+            .plans
+            .is_empty()
+    );
 }
