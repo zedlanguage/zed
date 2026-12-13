@@ -127,6 +127,7 @@ int_width_descriptors(width: IntWidth) -> (Utf8String, Utf8String, Utf8String, U
   }
 }
 
+/// Emits the wide (`f16`, `bf16`, `tf32`) IEEE decoder functions for [lang].
 local emit_wide_decoders(lang: GpuShaderLang) -> Utf8String {
   q = shader_fn_qual(lang);
   u = shader_u32_ty(lang);
@@ -196,6 +197,7 @@ local emit_wide_decoders(lang: GpuShaderLang) -> Utf8String {
   a ++ b
 }
 
+/// Emits the 8-bit floating-point (`f8*`) decoder functions for [lang].
 local emit_fp8_decoders(lang: GpuShaderLang) -> Utf8String {
   q = shader_fn_qual(lang);
   u = shader_u32_ty(lang);
@@ -267,6 +269,7 @@ local emit_fp8_decoders(lang: GpuShaderLang) -> Utf8String {
   a ++ b
 }
 
+/// Emits the sub-byte float (`f6*`, `f4e2m1`, `e8m0`) decoders and sub-byte int unpackers for [lang].
 local emit_sub_fp_and_int_unpackers(lang: GpuShaderLang) -> Utf8String {
   q = shader_fn_qual(lang);
   u = shader_u32_ty(lang);

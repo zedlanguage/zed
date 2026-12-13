@@ -28,8 +28,8 @@ pub type TestRes = Result<(), Box<dyn Error>>;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const PKGS: [&str; 8] = [
-    "codegen", "zir", "rt", "span", "hash", "ds", "intern", "num",
+const PKGS: [&str; 10] = [
+    "codegen", "domains", "types", "zir", "rt", "span", "hash", "ds", "intern", "num",
 ];
 
 pub struct StagedWorkspace {

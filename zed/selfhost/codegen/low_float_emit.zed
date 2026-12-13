@@ -88,6 +88,7 @@ gpu_cap_bit(cap_name: Utf8String) -> int = match cap_name {
   _ -> 0,
 };
 
+/// Constructs a [GpuArchProfile] record.
 local mk_gpu_profile(
   name: Utf8String,
   backend: GpuBackendKind,
@@ -159,6 +160,7 @@ gpu_sw_float_helper(fmt: FloatFormat) -> Utf8String = match fmt {
   #e8m0 -> "zed_encode_e8m0",
 };
 
+/// Selects the GPU floating-point lowering mode for [profile] and [fmt].
 local select_gpu_float_mode(profile: GpuArchProfile, fmt: FloatFormat) -> FloatLoweringMode {
   match fmt {
     #f128 -> #softwareExactEmulation("zed_num::CanonF128"),
@@ -181,6 +183,7 @@ local select_gpu_float_mode(profile: GpuArchProfile, fmt: FloatFormat) -> FloatL
   }
 }
 
+/// Selects the non-GPU floating-point lowering mode for [target] and [fmt].
 local select_non_gpu_float_mode(target: NumericTargetKind, fmt: FloatFormat) -> FloatLoweringMode {
   (avx, neon) = simd_float_descriptors(fmt);
   match fmt {
@@ -243,6 +246,7 @@ plan_float_lowering(target: NumericTargetKind, fmt: FloatFormat) -> FloatTargetP
   }
 }
 
+/// Selects the GPU integer lowering mode for [profile] and [width].
 local select_gpu_int_mode(profile: GpuArchProfile, width: IntWidth) -> IntLoweringMode {
   lay = int_width_layout(width);
   if lay.bit_width > 64 { #softwareBitPacked(128) } else if !lay.is_sub_byte {
