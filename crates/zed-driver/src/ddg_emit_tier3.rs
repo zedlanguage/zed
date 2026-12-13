@@ -400,6 +400,7 @@ fn extract_hyperplane_witnesses(
         .filter_map(|p| {
             p.wavefront
                 .as_ref()
+                .filter(|w| !w.normal.is_empty() && !w.dependence_vectors.is_empty())
                 .map(|w| (w.normal.clone(), w.dependence_vectors.clone()))
         })
         .collect();
