@@ -20,7 +20,6 @@ use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_restitute::{
     emit_array_push_fast, emit_array_set_fast, try_emit_pvec_pop_restitute,
 };
-use crate::ssa_small_inline::{emit_small_byte_at_fast, emit_small_len_fast};
 use crate::{rt_coll, rt_coll_map, rt_coll_seq};
 
 /// Declared Cranelift `FuncId` handles for `R3-01` collection runtime shims.
