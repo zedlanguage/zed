@@ -19,9 +19,13 @@ import zir.arr.{get_bool, get_int};
 
 import zir.facts.{EdgeFact};
 
-import zir.ir.{ZirModule};
+import zir.ddg_rank.{ValueDdgRank, value_ddg_rank_new, version_rank_default};
+
+import zir.ir.{ZirModule, zir_dag_schedule_plan};
 
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+import zir.par_fork.{DagChunkMeta, DagSchedulePlan, ParForkPlan, work_quantum_zero};
 
 import zir.keypath.{KeyPath, KeyStep, ValueKeyPath};
 
@@ -126,12 +130,56 @@ local remap_region_span(m: ZirModule, branches: IdSpan, maps: CompactMaps, out: 
   RemapSpanOut(out: out1, span: IdSpan(start:, len: span_len))
 }
 
+/// Sentinel fallback `DagChunkMeta` for typed `#outOfBounds` guards.
+local default_dag_chunk_meta() -> DagChunkMeta = DagChunkMeta(
+  region: -1,
+  quantum: work_quantum_zero(),
+  heft_rank: 0,
+  lpt_rank: 0,
+  heft_lane: 0,
+  input_sources: [],
+  result_count: 0,
+);
+
+/// Sentinel fallback `ParForkPlan` for typed `#outOfBounds` guards.
+local default_par_fork_plan() -> ParForkPlan = ParForkPlan(
+  node: -1,
+  branch_quanta: [],
+  guard: #none,
+  spec_mem_headroom_pct: 0,
+  cryptosafe: false,
+);
+
+/// Remaps a surviving `DagSchedulePlan` into `out.dag_schedules` and returns `(out2, new_idx)`.
+local remap_dag_schedule_plan(m: ZirModule, old_nid: int, sidx: int, maps: CompactMaps, out: ZirModule) -> (
+  ZirModule,
+  int,
+) {
+  new_idx = out.dag_schedules.len;
+  scheds2 = match zir_dag_schedule_plan(m, sidx) {
+    #none -> out.dag_schedules,
+    #some(plan) -> {
+      mapped_nid = get_int(maps.node_map, old_nid, -1);
+      new_nid = if mapped_nid >= 0 then mapped_nid else old_nid;
+      new_chunks = loop ci {
+        initial .cs: [DagChunkMeta] = [];
+        while ci < plan.chunks.len;
+        cm: DagChunkMeta = plan.chunks[ci] else #outOfBounds -> default_dag_chunk_meta();
+        cs' = cs.push(cm with { region = compact_map_reg_id(maps, cm.region) });
+      }.cs;
+      out.dag_schedules.push(plan with { node = new_nid, chunks = new_chunks })
+    },
+  };
+  (out with { dag_schedules = scheds2 }, new_idx)
+}
+
 /// Remaps all child-region handles inside [kind] into [out]'s pools.
 ///
 /// Mirrors `compact::remap_node_kind` and also remaps `#parFork` and `#dagSchedule`.
 ///
 /// ## Params
 /// - [m]: Source `ZirModule`.
+/// - [old_nid]: Pre-compaction `NodeId`.
 /// - [kind]: Original `NodeKind`.
 /// - [maps]: Computed [CompactMaps].
 /// - [out]: Output `ZirModule`.
@@ -140,6 +188,7 @@ local remap_region_span(m: ZirModule, branches: IdSpan, maps: CompactMaps, out: 
 /// [RemapKindOut] carrying updated `ZirModule` and remapped `NodeKind`.
 remap_node_kind(
   m: ZirModule,
+  old_nid: int,
   kind: NodeKind,
   maps: CompactMaps,
   out: ZirModule,
@@ -160,7 +209,8 @@ remap_node_kind(
   },
   #dagSchedule(fm, chunks, sidx) -> {
     rs = remap_region_span(m, chunks, maps, out);
-    RemapKindOut(out: rs.out, kind: #dagSchedule(fm, rs.span, sidx))
+    (out2, new_idx) = remap_dag_schedule_plan(m, old_nid, sidx, maps, rs.out);
+    RemapKindOut(out: out2, kind: #dagSchedule(fm, rs.span, new_idx))
   },
   #elseHandle(body, arms_span, def_arm) -> {
     arms = else_arms_slice(m, arms_span);
@@ -343,12 +393,52 @@ local copy_attached_plans_local(
     sp = m.splice_plans[i] else #outOfBounds -> def_sp;
     acc' = push_remapped_splice(acc, sp, batch, maps);
   }.acc;
+  ranks2 = loop i {
+    initial .acc = out.ddg_ranks;
+    while i < m.ddg_ranks.len;
+    rk: ValueDdgRank = m.ddg_ranks[i]
+      else #outOfBounds -> value_ddg_rank_new(-1, #none, #tier1Static, version_rank_default());
+    new_val = get_int(maps.value_map, rk.value, -1);
+    if new_val >= 0 {
+      acc' = match rk.source {
+        #none -> acc.push(value_ddg_rank_new(new_val, #none, rk.edge_rank, rk.version_rank)),
+        #some(sv) -> match map_live(batch, maps, sv) {
+          #none -> acc,
+          #some(ns) -> acc.push(value_ddg_rank_new(new_val, #some(ns), rk.edge_rank, rk.version_rank)),
+        },
+      };
+    };
+  }.acc;
+  pf_plans = loop i {
+    initial .ps = out.par_fork_plans;
+    while i < m.par_fork_plans.len;
+    plan: ParForkPlan = m.par_fork_plans[i] else #outOfBounds -> default_par_fork_plan();
+    new_nid = get_int(maps.node_map, plan.node, -1);
+    if new_nid >= 0 {
+      new_guard: #none | #some(int) = match plan.guard {
+        #none -> #none,
+        #some(gv) -> map_live(batch, maps, gv),
+      };
+      ps' = ps.push(plan with { node = new_nid, guard = new_guard });
+    };
+  }.ps;
   out with {
+    ddg_ranks = ranks2,
     theta_plans = m.theta_plans,
     frame_plans = m.frame_plans,
     stream_plans = m.stream_plans,
     patch_plans = pps,
     splice_plans = sps,
+    par_fork_plans = pf_plans,
+    intrinsics = m.intrinsics,
+    cryptosafe_funcs = m.cryptosafe_funcs,
+    memoized_funcs = m.memoized_funcs,
+    cpu_tiers = m.cpu_tiers,
+    tier_variants = m.tier_variants,
+    foreign_imports = m.foreign_imports,
+    c_exports = m.c_exports,
+    linalg_tags = m.linalg_tags,
+    ad_sites = m.ad_sites,
   }
 }
 

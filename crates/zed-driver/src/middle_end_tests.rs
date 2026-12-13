@@ -27,7 +27,8 @@ fn unoptimized() -> crate::CompiledUnit {
     .unwrap();
     assert!(!unit.has_errors());
     let res = unit.staged.residual.as_mut().unwrap();
-    assert_eq!(unsupported_table(&res.residual_module), Some("ddg_ranks"));
+    assert!(!res.residual_module.ddg_ranks.is_empty());
+    assert_eq!(unsupported_table(&res.residual_module), None);
     res.residual_module.ddg_ranks.clear();
     unit
 }
@@ -114,7 +115,9 @@ fn unsupported_tables_and_missing_residual_skip() {
     let mut unit = unoptimized();
     let mut m = residual_of(&unit);
     assert_eq!(unsupported_table(&m), None);
-    m.cryptosafe_funcs.push(FuncId(0));
+    for idx in 0..m.funcs.len() {
+        m.cryptosafe_funcs.push(FuncId(idx as u32));
+    }
     assert_eq!(unsupported_table(&m), Some("cryptosafe_funcs"));
     let (none, rep) = optimize_residual(&m, &unit.interner, MiddleEndLevel::Release).unwrap();
     assert!(none.is_none() && !rep.applied);

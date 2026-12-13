@@ -34,7 +34,7 @@ import opt.fuse.ir_util.{gamma_brs, node_ins, node_outs, read_edge_fact};
 
 import opt.fuse.types.{FuseConfig};
 
-import opt.laws.index.{ModuleIndex, idx_producer};
+import opt.laws.index.{ModuleIndex, idx_is_cryptosafe_region, idx_producer};
 
 import zir.arr.{get_int, slice_ints};
 
@@ -334,13 +334,14 @@ module_fuse_view_build(
     initial .high_by_out = fill_ints(m.values.len, -1);
     while rid < m.regions.len;
     reg = m.regions[rid] else #outOfBounds -> default_region();
+    reg_nodes = if idx_is_cryptosafe_region(idx, rid) then [] else reg.nodes;
     step = loop pos {
       initial .ls = loops;
       initial .hs = high_nodes;
       initial .lbo = loop_by_out;
       initial .hbo = high_by_out;
-      while pos < reg.nodes.len;
-      nid = get_int(reg.nodes, pos, -1);
+      while pos < reg_nodes.len;
+      nid = get_int(reg_nodes, pos, -1);
       cl_out = try_analyze_counted_loop(m, idx, interner, config, rid, nid, pos);
       if cl_out.ok {
         li = ls.len;

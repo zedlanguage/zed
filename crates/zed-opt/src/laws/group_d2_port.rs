@@ -25,6 +25,9 @@ pub(crate) fn apply_port_commutation_barrier(
 ) {
     let rids: Vec<RegionId> = module.regions.iter_enumerated().map(|(r, _)| r).collect();
     for rid in rids {
+        if idx.is_cryptosafe_region(rid) {
+            continue;
+        }
         let in_theta = region_inside_theta(module, idx, rid);
         let nodes = module
             .regions

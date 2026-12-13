@@ -15,6 +15,7 @@ mod cert_error;
 mod cert_replay;
 mod cert_validate;
 mod codec;
+mod compact_side_tables;
 pub mod contify_scc_check;
 pub mod cost_cert;
 pub mod discharge;

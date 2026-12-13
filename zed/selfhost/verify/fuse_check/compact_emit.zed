@@ -169,7 +169,7 @@ local materialize_one_node(
   st: RegMatState,
 ) -> RegMatState {
   old_node = m.nodes[old_nid] else #outOfBounds -> node_empty();
-  rk = remap_node_kind(m, old_node.kind, maps, st.out);
+  rk = remap_node_kind(m, old_nid, old_node.kind, maps, st.out);
   in_start = rk.out.value_pool.len;
   vp_in = if rk.kind is #returnNode { concat_ints(rk.out.value_pool, new_results) } else {
     old_ins = node_ins(m, old_nid);

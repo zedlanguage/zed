@@ -4,7 +4,7 @@
 //!
 //! Mirrors: crates/zed-driver/src/middle_end/reuse_fuse_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
-import driver.middle_end.guard.{MiddleEndReport, ensure_proved_grade, unsupported_table};
+import driver.middle_end.guard.{MiddleEndReport, ensure_proved_grade};
 
 import driver.s2_core.types.{DriverError};
 
@@ -170,8 +170,7 @@ is_isolated_module(m: ZirModule) -> bool {
     || m.splice_plans.len > 0
     || m.stream_plans.len > 0
     || has_cryptosafe_theta_plan(m);
-  has_unsup = match unsupported_table(m) { #none -> false, _ -> true };
-  m.cryptosafe_funcs.len > 0 || has_blocking_plans || m.par_fork_plans.len > 0 || has_unsup
+  m.cryptosafe_funcs.len > 0 || has_blocking_plans || m.par_fork_plans.len > 0
 }
 
 /// Returns `true` iff [m] contains any `#parBool`, `#parFork`, or `#dagSchedule` parallel node.

@@ -289,7 +289,7 @@ fn materialize_regions_and_nodes(
                 if maps.node_map[old_nid.index()].is_some()
                     && let Some(old_node) = module.nodes.get(old_nid)
                 {
-                    let new_kind = remap_node_kind(module, old_node.kind, maps, out);
+                    let new_kind = remap_node_kind(module, old_nid, old_node.kind, maps, out);
                     let in_start = u32::try_from(out.value_pool.len()).unwrap_or(u32::MAX);
                     if matches!(new_kind, NodeKind::Return) {
                         out.value_pool.extend_from_slice(&new_results);
@@ -335,6 +335,7 @@ fn materialize_regions_and_nodes(
 
 fn remap_node_kind(
     module: &ZirModule,
+    old_nid: NodeId,
     mut kind: NodeKind,
     maps: &CompactMaps,
     out: &mut ZirModule,
@@ -344,10 +345,7 @@ fn remap_node_kind(
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => *body = map_r(*body),
         NodeKind::Gamma { branches }
         | NodeKind::ParBool { branches, .. }
-        | NodeKind::ParFork { branches, .. }
-        | NodeKind::DagSchedule {
-            chunks: branches, ..
-        } => {
+        | NodeKind::ParFork { branches, .. } => {
             let start = u32::try_from(out.region_pool.len()).unwrap_or(u32::MAX);
             for &br in module.gamma_branches(*branches).unwrap_or(&[]) {
                 out.region_pool.push(map_r(br));
@@ -356,6 +354,28 @@ fn remap_node_kind(
                 .unwrap_or(0)
                 .saturating_sub(start);
             *branches = IdSpan::new(start, len);
+        }
+        NodeKind::DagSchedule {
+            chunks,
+            schedule_idx,
+            ..
+        } => {
+            let start = u32::try_from(out.region_pool.len()).unwrap_or(u32::MAX);
+            for &br in module.gamma_branches(*chunks).unwrap_or(&[]) {
+                out.region_pool.push(map_r(br));
+            }
+            let len = u32::try_from(out.region_pool.len())
+                .unwrap_or(0)
+                .saturating_sub(start);
+            *chunks = IdSpan::new(start, len);
+            *schedule_idx = crate::compact_side_tables::remap_dag_schedule_plan(
+                module,
+                old_nid,
+                *schedule_idx,
+                &maps.region_map,
+                &maps.node_map,
+                out,
+            );
         }
         NodeKind::ElseHandle {
             body,
@@ -439,12 +459,13 @@ fn remap_metadata(
             });
         }
     }
-    out.memoized_funcs = module.memoized_funcs.clone();
-    out.foreign_imports = module.foreign_imports.clone();
-    out.c_exports = module.c_exports.clone();
-    out.linalg_tags = module.linalg_tags.clone();
-    out.ad_sites = module.ad_sites.clone();
-    zed_zir::copy_attached_plans(module, out, map_live, Some);
+    crate::compact_side_tables::preserve_verify_side_tables(
+        module,
+        &maps.value_map,
+        &maps.node_map,
+        &map_live,
+        out,
+    );
 }
 
 #[cfg(test)]

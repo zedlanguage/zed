@@ -25,7 +25,7 @@ import opt.fuse.prune_uses.{
   seed_dead_node_inputs,
 };
 
-import opt.laws.index_batch.{RewriteBatch, batch_is_dead, batch_mark_dead, batch_resolve};
+import opt.laws.index_batch.{RewriteBatch, batch_is_dead, batch_is_protected, batch_mark_dead, batch_resolve};
 
 import verify.fuse_check.unique_alias as live_unique;
 
@@ -120,7 +120,10 @@ prune_orphaned_pure_defs(m: ZirModule, batch: RewriteBatch) -> RewriteBatch {
     is_live_reg = def_nid >= 0
       && def_nid < m.nodes.len
       && get_bool(live_regions, (m.nodes[def_nid] else #outOfBounds -> default_node()).region, false);
-    if is_live_reg && !batch_is_dead(b, def_nid) && is_orphan_prunable(m, def_nid) {
+    if is_live_reg
+      && !batch_is_dead(b, def_nid)
+      && !batch_is_protected(b, def_nid)
+      && is_orphan_prunable(m, def_nid) {
       outs = node_outs(m, def_nid);
       any_live_out = loop oi {
         initial .live_o = false;

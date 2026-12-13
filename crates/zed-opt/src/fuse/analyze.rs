@@ -205,6 +205,9 @@ impl ModuleFuseView {
         let mut high_by_out = vec![None; module.values.len()];
 
         for (rid, reg) in module.regions.iter_enumerated() {
+            if idx.is_cryptosafe_region(rid) {
+                continue;
+            }
             for (pos, &nid) in reg.nodes.iter().enumerate() {
                 if let Some(cl) =
                     try_analyze_counted_loop(module, idx, interner, config, rid, nid, pos)

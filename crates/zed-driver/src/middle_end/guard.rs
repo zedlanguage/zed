@@ -11,28 +11,35 @@ use super::{MiddleEndReport, OptimizedModule, Optimizer};
 use crate::DriverError;
 use crate::oracle_opt::{check_r3_opt_audit, plan_and_verify_opt_rc};
 
-/// Returns the name of the first module table that compaction does not carry
-/// across, or `None` when the module is safe to optimize.
-///
-/// `cryptosafe_funcs` takes independent precedence over every other table: a
-/// `@cryptosafe` module always selects the protected constant-time fast path,
-/// whatever DDG, schedule, intrinsic, or tier metadata it also carries.
+/// Returns `Some("cryptosafe_funcs")` when every function in `m` is tagged
+/// `@cryptosafe` (enabling the zero-alloc constant-time fast path), or `None`
+/// when the module is eligible for certified middle-end optimization.
 #[must_use]
 pub fn unsupported_table(m: &ZirModule) -> Option<&'static str> {
-    if !m.cryptosafe_funcs.is_empty() {
-        return Some("cryptosafe_funcs");
+    if !m.funcs.is_empty() && all_funcs_cryptosafe(m) {
+        Some("cryptosafe_funcs")
+    } else {
+        None
     }
-    let tables = [
-        (m.ddg_ranks.is_empty(), "ddg_ranks"),
-        (m.dag_schedules.is_empty(), "dag_schedules"),
-        (m.intrinsics.is_empty(), "intrinsics"),
-        (m.cpu_tiers.is_empty(), "cpu_tiers"),
-        (m.tier_variants.is_empty(), "tier_variants"),
-    ];
-    tables
-        .iter()
-        .find(|(empty, _)| !empty)
-        .map(|&(_, name)| name)
+}
+
+/// Returns `true` iff `m` has at least one function and every `FuncId` in
+/// `0..m.funcs.len()` appears in `m.cryptosafe_funcs`.
+fn all_funcs_cryptosafe(m: &ZirModule) -> bool {
+    let n = m.funcs.len();
+    if n == 0 || m.cryptosafe_funcs.len() < n {
+        return false;
+    }
+    let mut covered = vec![false; n];
+    let mut count = 0usize;
+    for &fid in &m.cryptosafe_funcs {
+        let idx = fid.0 as usize;
+        if idx < n && !covered[idx] {
+            covered[idx] = true;
+            count += 1;
+        }
+    }
+    count == n
 }
 
 pub(super) fn optimize_and_check(

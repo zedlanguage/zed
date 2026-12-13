@@ -32,7 +32,11 @@ pub(crate) fn prune_orphaned_pure_defs(module: &ZirModule, batch: &mut RewriteBa
             .get(def_nid)
             .and_then(|n| live_regions.get(n.region.index()).copied())
             .unwrap_or(false);
-        if !is_live_region || batch.is_dead(def_nid) || !is_orphan_prunable(module, def_nid) {
+        if !is_live_region
+            || batch.is_dead(def_nid)
+            || batch.is_protected(def_nid)
+            || !is_orphan_prunable(module, def_nid)
+        {
             continue;
         }
         let any_live_out = module

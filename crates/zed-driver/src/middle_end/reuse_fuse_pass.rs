@@ -29,7 +29,7 @@ use zed_verify::{
 use zed_zir::{AliasClass, ModuleRcPlan, NodeKind, ZirModule, validate_module, verify_rc_balance};
 
 use crate::DriverError;
-use crate::middle_end::{MiddleEndReport, unsupported_table};
+use crate::middle_end::MiddleEndReport;
 use crate::oracle_opt::ensure_proved_grade;
 
 /// Summary counters emitted by [`run_reuse_fuse_pass`].
@@ -262,7 +262,6 @@ fn is_isolated_module(module: &ZirModule) -> bool {
             .iter()
             .any(|p| p.key_only_split.cryptosafe_padded_bound.is_some())
         || module.has_par_fork_plans()
-        || unsupported_table(module).is_some()
 }
 
 fn has_unclonable_parallel_nodes(module: &ZirModule) -> bool {

@@ -11,7 +11,7 @@ pub(crate) mod analyze_loop;
 mod audit;
 mod audit_hash;
 mod audit_iso;
-mod compact;
+pub(crate) mod compact;
 mod emit;
 mod emit_stages;
 mod emit_stages_ext;

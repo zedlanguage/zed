@@ -6,6 +6,8 @@
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
 
+import opt.laws.cryptosafe.{build_cryptosafe_nodes};
+
 import opt.laws.op_mask.{edge_fact_of};
 
 import opt.laws.types.{LawWitness, LawWitnessDetail};
@@ -41,6 +43,7 @@ struct InsertBefore { region: int, anchor: int, new_nid: int }
 struct RewriteBatch {
   subst: [int],
   dead_nodes: [bool],
+  protected_nodes: [bool],
   insert_before: [InsertBefore],
   matched: [int],
   witnesses: [LawWitness],
@@ -61,6 +64,7 @@ struct RewriteBatch {
 batch_new(m: ZirModule, remaining_budget: int) -> RewriteBatch = RewriteBatch(
   subst: fill_ints(m.values.len, -1),
   dead_nodes: fill_bools(m.nodes.len, false),
+  protected_nodes: build_cryptosafe_nodes(m),
   insert_before: [],
   matched: [],
   witnesses: [],
@@ -100,6 +104,16 @@ batch_has_budget(b: RewriteBatch) -> bool = b.remaining_budget > 0;
 /// Tombstone boolean.
 batch_is_dead(b: RewriteBatch, nid: int) -> bool = get_bool(b.dead_nodes, nid, false);
 
+/// Returns `true` iff [nid] belongs to a protected `@cryptosafe` function (`is_protected`).
+///
+/// ## Params
+/// - [b]: Active [RewriteBatch].
+/// - [nid]: Target `NodeId`.
+///
+/// ## Returns
+/// Protection boolean.
+batch_is_protected(b: RewriteBatch, nid: int) -> bool = get_bool(b.protected_nodes, nid, false);
+
 /// Checks whether [nid] may be visited under budget, updating `budget_hit` when exhausted.
 ///
 /// ## Params
@@ -108,9 +122,11 @@ batch_is_dead(b: RewriteBatch, nid: int) -> bool = get_bool(b.dead_nodes, nid, f
 ///
 /// ## Returns
 /// Pair `(updated_batch, can_visit)`.
-batch_can_visit(b: RewriteBatch, nid: int) -> (RewriteBatch, bool) = if b.remaining_budget == 0 {
-  (b with { budget_hit = true }, false)
-} else { (b, !batch_is_dead(b, nid)) };
+batch_can_visit(b: RewriteBatch, nid: int) -> (RewriteBatch, bool) = if batch_is_protected(b, nid) {
+  (b, false)
+} else if b.remaining_budget == 0 { (b with { budget_hit = true }, false) } else {
+  (b, !batch_is_dead(b, nid))
+};
 
 /// Marks [nid] as dead in [b].
 ///

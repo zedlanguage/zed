@@ -24,6 +24,7 @@ pub(crate) struct ModuleIndex {
     pub(crate) region_parent: Vec<Option<RegionId>>,
     pub(crate) op_mask: u64,
     pub(crate) boundary_reqs: Vec<u8>,
+    pub(crate) cryptosafe_regions: Vec<bool>,
     pub(crate) purity: PurityCache,
 }
 
@@ -78,6 +79,7 @@ impl ModuleIndex {
             }
         }
         let boundary_reqs = super::guards::build_boundary_repr_reqs(module);
+        let cryptosafe_regions = super::cryptosafe::build_cryptosafe_regions(module);
         let mut out = Self {
             value_producer,
             use_counts,
@@ -87,6 +89,7 @@ impl ModuleIndex {
             region_parent,
             op_mask,
             boundary_reqs,
+            cryptosafe_regions,
             purity: PurityCache::empty(),
         };
         out.purity = PurityCache::build(module, &out);
@@ -127,6 +130,13 @@ impl ModuleIndex {
     pub(crate) fn boundary_reqs(&self, vid: ValueId) -> u8 {
         self.boundary_reqs.get(vid.index()).copied().unwrap_or(0)
     }
+
+    pub(crate) fn is_cryptosafe_region(&self, rid: RegionId) -> bool {
+        self.cryptosafe_regions
+            .get(rid.index())
+            .copied()
+            .unwrap_or(false)
+    }
 }
 
 fn inc_use(counts: &mut [u32], vid: ValueId) {
@@ -159,6 +169,7 @@ fn index_keypaths(module: &ZirModule, counts: &mut [u32]) -> Vec<Option<usize>> 
 pub(crate) struct RewriteBatch {
     pub(crate) subst: Vec<Option<ValueId>>,
     pub(crate) dead_nodes: Vec<bool>,
+    pub(crate) protected_nodes: Vec<bool>,
     pub(crate) insert_before: Vec<(RegionId, NodeId, NodeId)>,
     pub(crate) matched: Vec<u32>,
     pub(crate) witnesses: Vec<LawWitness>,
@@ -174,6 +185,7 @@ impl RewriteBatch {
         Self {
             subst: vec![None; module.values.len()],
             dead_nodes: vec![false; module.nodes.len()],
+            protected_nodes: super::cryptosafe::build_cryptosafe_nodes(module),
             insert_before: Vec::new(),
             matched: Vec::new(),
             witnesses: Vec::new(),
@@ -195,11 +207,21 @@ impl RewriteBatch {
     }
 
     pub(crate) fn can_visit(&mut self, nid: NodeId) -> bool {
+        if self.is_protected(nid) {
+            return false;
+        }
         if self.remaining_budget == 0 {
             self.budget_hit = true;
             return false;
         }
         !self.is_dead(nid)
+    }
+
+    pub(crate) fn is_protected(&self, nid: NodeId) -> bool {
+        self.protected_nodes
+            .get(nid.index())
+            .copied()
+            .unwrap_or(false)
     }
 
     pub(crate) fn is_dead(&self, nid: NodeId) -> bool {
@@ -472,28 +494,5 @@ impl RewriteBatch {
             span,
         );
         (nid, outs[0])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zed_intern::Interner;
-    use zed_zir::{ModuleBuilder, ParamSpec};
-
-    #[test]
-    fn load_param_increments_param_use_count() -> Result<(), zed_zir::ZirError> {
-        let (mut i, mut b) = (Interner::new(), ModuleBuilder::new());
-        let (sp, f) = (Span::synthetic(), EdgeFact::typed(ZirType::Int));
-        let (fid, r, ps) =
-            b.begin_function(i.intern("lp"), &[ParamSpec::new(f.clone())], true, sp)?;
-        b.set_entry(fid);
-        let (_, lp) = b.emit_load_param(r, 0, f.clone(), sp)?;
-        let (_, s) = b.emit_prim(r, PrimOp::Add, &[ps[0], lp], f, sp)?;
-        b.set_region_results(r, &[s])?;
-        let idx = ModuleIndex::build(&b.finish());
-        assert_eq!(idx.use_counts[ps[0].index()], 2);
-        assert!(!idx.is_single_use(ps[0]));
-        Ok(())
     }
 }

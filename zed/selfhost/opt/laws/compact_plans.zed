@@ -410,8 +410,13 @@ preserve_module_side_tables(src: ZirModule, subst: [int], value_map: [int], out:
     stream_plans = src.stream_plans,
     intrinsics = src.intrinsics,
     cryptosafe_funcs = src.cryptosafe_funcs,
+    memoized_funcs = src.memoized_funcs,
     cpu_tiers = src.cpu_tiers,
     tier_variants = src.tier_variants,
+    foreign_imports = src.foreign_imports,
+    c_exports = src.c_exports,
+    linalg_tags = src.linalg_tags,
+    ad_sites = src.ad_sites,
   }
 }
 

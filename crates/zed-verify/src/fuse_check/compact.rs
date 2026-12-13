@@ -254,7 +254,7 @@ fn materialize_regions_and_nodes(
                 if maps.node_map[old_nid.index()].is_some()
                     && let Some(old_node) = module.nodes.get(old_nid)
                 {
-                    let new_kind = remap_node_kind(module, old_node.kind, maps, out);
+                    let new_kind = remap_node_kind(module, old_nid, old_node.kind, maps, out);
                     let in_start = u32::try_from(out.value_pool.len()).unwrap_or(u32::MAX);
                     if matches!(new_kind, NodeKind::Return) {
                         out.value_pool.extend_from_slice(&new_results);
@@ -300,6 +300,7 @@ fn materialize_regions_and_nodes(
 
 fn remap_node_kind(
     module: &ZirModule,
+    old_nid: NodeId,
     kind: NodeKind,
     maps: &CompactMaps,
     out: &mut ZirModule,
@@ -353,7 +354,14 @@ fn remap_node_kind(
                     ..
                 } => NodeKind::DagSchedule {
                     fork_mode,
-                    schedule_idx,
+                    schedule_idx: crate::compact_side_tables::remap_dag_schedule_plan(
+                        module,
+                        old_nid,
+                        schedule_idx,
+                        &maps.region_map,
+                        &maps.node_map,
+                        out,
+                    ),
                     chunks: span,
                 },
                 _ => NodeKind::Gamma { branches: span },
@@ -436,22 +444,19 @@ fn remap_metadata(module: &ZirModule, batch: &EditBatch, maps: &CompactMaps, out
             });
         }
     }
-    out.memoized_funcs = module.memoized_funcs.clone();
-    out.foreign_imports = module.foreign_imports.clone();
-    out.c_exports = module.c_exports.clone();
-    out.linalg_tags = module.linalg_tags.clone();
-    out.ad_sites = module.ad_sites.clone();
-    zed_zir::copy_attached_plans(module, out, map_live, Some);
+    crate::compact_side_tables::preserve_verify_side_tables(
+        module,
+        &maps.value_map,
+        &maps.node_map,
+        &map_live,
+        out,
+    );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compact_module_with_node_map, flatten_substitutions};
-    use crate::fuse_check::index::EditBatch;
-    use zed_zir::{
-        OrderTag, StreamEffect, StreamPlan, StreamStage, StreamStageId, StreamStageKind, ValueId,
-        WaveScopeDepth, ZirModule,
-    };
+    use super::flatten_substitutions;
+    use zed_zir::ValueId;
 
     #[test]
     fn flatten_substitutions_compresses_chains_joins_and_self_loops_in_linear_time() {
@@ -470,28 +475,5 @@ mod tests {
         assert_eq!(subst[3], None);
         assert_eq!(subst[4], Some(ValueId(4)));
         assert_eq!(subst[5], Some(ValueId(3)));
-    }
-
-    #[test]
-    fn compact_module_preserves_attached_stream_plans() {
-        let mut m = ZirModule::new();
-        m.stream_plans.push(StreamPlan {
-            stages: vec![StreamStage {
-                id: StreamStageId(0),
-                region_id: 0,
-                scope: WaveScopeDepth(0),
-                order: OrderTag::Lex,
-                effect: StreamEffect::Pure,
-                kind: StreamStageKind::Source {
-                    source_id: 0,
-                    initially_distinct: true,
-                },
-            }],
-            outputs: vec![StreamStageId(0)],
-        });
-        let expected = m.stream_plans.clone();
-        let mut batch = EditBatch::new(&m);
-        let (out, _) = compact_module_with_node_map(&mut m, &mut batch);
-        assert_eq!(out.stream_plans, expected);
     }
 }

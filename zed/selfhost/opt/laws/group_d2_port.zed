@@ -10,7 +10,7 @@ import opt.laws.clone.{node_span};
 
 import opt.laws.guards.{debug_filter_allows};
 
-import opt.laws.index.{ModuleIndex, idx_is_single_use};
+import opt.laws.index.{ModuleIndex, idx_is_cryptosafe_region, idx_is_single_use};
 
 import opt.laws.index_batch.{
   RewriteBatch,
@@ -67,7 +67,7 @@ apply_port_commutation_barrier(m: ZirModule, idx: ModuleIndex, config: LawConfig
     while rid < n_regions;
     in_theta = region_inside_theta(cur_m, idx, rid);
     reg: Region = cur_m.regions[rid] else #outOfBounds -> default_region();
-    nodes = reg.nodes;
+    nodes = if idx_is_cryptosafe_region(idx, rid) then [] else reg.nodes;
     inner = loop {
       initial .i = 0;
       initial .im = cur_m;

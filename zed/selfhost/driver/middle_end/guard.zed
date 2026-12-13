@@ -255,23 +255,41 @@ middle_end_report_display(rep: MiddleEndReport) -> Utf8String {
   match rep.skipped { #none -> p2, reason -> p2 ++ " skipped=" ++ reason }
 }
 
-/// Returns the name of the first attached `ZirModule` table compaction does not carry across, or `#none`.
+/// Returns `true` iff every `FuncId` in `0..m.funcs.len` appears in `m.cryptosafe_funcs`.
+local all_funcs_cryptosafe(m: ZirModule) -> bool {
+  n = m.funcs.len;
+  if n == 0 || m.cryptosafe_funcs.len < n { false } else {
+    loop fid {
+      initial .all_ok = true;
+      while fid < n && all_ok;
+      found = loop ci {
+        initial .hit = false;
+        while ci < m.cryptosafe_funcs.len && !hit;
+        cf = m.cryptosafe_funcs[ci] else #outOfBounds -> -1;
+        if cf == fid {
+          hit' = true;
+        };
+      }.hit;
+      if !found {
+        all_ok' = false;
+      };
+    }.all_ok
+  }
+}
+
+/// Returns `"cryptosafe_funcs"` when every function in [m] is tagged `@cryptosafe`, or `#none` when [m] is
+/// eligible for certified middle-end optimization.
 ///
-/// Mirrors `crates/zed-driver/src/middle_end/guard.rs::unsupported_table`: `cryptosafe_funcs` takes
-/// independent precedence over every other table so `@cryptosafe` modules always select the protected path.
+/// Mirrors `crates/zed-driver/src/middle_end/guard.rs::unsupported_table`.
 ///
 /// ## Params
 /// - [m]: Candidate `ZirModule`.
 ///
 /// ## Returns
-/// Table name string or `#none` when safe to optimize.
-unsupported_table(m: ZirModule) -> Utf8String | #none = if m.cryptosafe_funcs.len > 0 {
+/// `"cryptosafe_funcs"` for all-`@cryptosafe` modules, or `#none`.
+unsupported_table(m: ZirModule) -> Utf8String | #none = if m.funcs.len > 0 && all_funcs_cryptosafe(m) {
   "cryptosafe_funcs"
-} else if m.ddg_ranks.len > 0 { "ddg_ranks" } else if m.dag_schedules.len > 0 {
-  "dag_schedules"
-} else if m.intrinsics.len > 0 { "intrinsics" } else if m.cpu_tiers.len > 0 {
-  "cpu_tiers"
-} else if m.tier_variants.len > 0 { "tier_variants" } else { #none };
+} else { #none };
 
 /// Resets every input `#unique` alias edge fact in [m] to `#unknown` (`untrusted_unique`).
 ///

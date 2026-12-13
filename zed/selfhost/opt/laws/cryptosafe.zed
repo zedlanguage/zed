@@ -1,0 +1,102 @@
+//! Per-function `@cryptosafe` region and node protection masks for `opt.laws` and `opt.fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/laws/cryptosafe.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed, computing the
+//! transitive set of regions and nodes reachable from `m.cryptosafe_funcs` in strictly $O(V + E)$ iterative
+//! time (empty array in $O(1)$ when `m.cryptosafe_funcs` is empty).
+
+import ds.id.{fill_bools, set_bool};
+
+import intern.interner.{SymId};
+
+import opt.laws.op_mask.{node_child_regions};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.util.{default_node, default_region};
+
+import zir.ir.{FuncDef, Region, ZirModule};
+
+/// Sentinel `FuncDef` for typed `#outOfBounds` guards.
+local default_func_def() -> FuncDef = FuncDef(
+  name: SymId(raw: 0),
+  body: -1,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Returns a dense `RegionId -> bool` mask marking every region transitively belonging to any function in
+/// `m.cryptosafe_funcs` (`build_cryptosafe_regions`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Dense `[bool]` region mask, or `[]` in $O(1)$ when `m.cryptosafe_funcs` is empty.
+build_cryptosafe_regions(m: ZirModule) -> [bool] = if m.cryptosafe_funcs.len == 0 { [] } else {
+  seed = loop fi {
+    initial .marked = fill_bools(m.regions.len, false);
+    initial .stack: [int] = [];
+    while fi < m.cryptosafe_funcs.len;
+    fid = get_int(m.cryptosafe_funcs, fi, -1);
+    if fid >= 0 && fid < m.funcs.len {
+      func = m.funcs[fid] else #outOfBounds -> default_func_def();
+      if func.body >= 0 && func.body < marked.len && !get_bool(marked, func.body, true) {
+        marked' = set_bool(marked, func.body, true);
+        stack' = stack.push(func.body);
+      };
+    };
+  };
+  empty_is: [int] = [];
+  loop {
+    initial .marked = seed.marked;
+    initial .stack = seed.stack;
+    while stack.len > 0;
+    (rest, rid) = stack.pop() else #empty -> (empty_is, -1);
+    reg: Region = m.regions[rid] else #outOfBounds -> default_region();
+    step = loop ni {
+      initial .mk = marked;
+      initial .st = rest;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      kids = node_child_regions(m, nid);
+      inner = loop ki {
+        initial .mk2 = mk;
+        initial .st2 = st;
+        while ki < kids.len;
+        ch = get_int(kids, ki, -1);
+        if ch >= 0 && ch < mk2.len && !get_bool(mk2, ch, true) {
+          mk2' = set_bool(mk2, ch, true);
+          st2' = st2.push(ch);
+        };
+      };
+      mk' = inner.mk2;
+      st' = inner.st2;
+    };
+    marked' = step.mk;
+    stack' = step.st;
+  }.marked
+};
+
+/// Returns a dense `NodeId -> bool` mask marking every node whose enclosing region belongs to a `@cryptosafe`
+/// function (`build_cryptosafe_nodes`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Dense `[bool]` node mask, or `[]` in $O(1)$ when `m.cryptosafe_funcs` is empty.
+build_cryptosafe_nodes(m: ZirModule) -> [bool] {
+  cs_regions = build_cryptosafe_regions(m);
+  if cs_regions.len == 0 { [] } else {
+    loop nid {
+      initial .nodes = fill_bools(m.nodes.len, false);
+      while nid < m.nodes.len;
+      nd = m.nodes[nid] else #outOfBounds -> default_node();
+      if get_bool(cs_regions, nd.region, false) {
+        nodes' = set_bool(nodes, nid, true);
+      };
+    }.nodes
+  }
+}
