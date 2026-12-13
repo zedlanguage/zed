@@ -73,19 +73,25 @@ fn is_prunable_panic_root(sec_name: &str) -> bool {
         || sec_name.contains("default_alloc_error_hook")
 }
 
-fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
-    let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
-    Some(u16::from_le_bytes(bytes))
+fn u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
 }
 
-fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
-    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
+fn u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
-    let bytes: [u8; 8] = buf.get(off..off + 8)?.try_into().ok()?;
-    Some(u64::from_le_bytes(bytes))
+fn u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
 }
 
 fn write_trap_body(body: &mut [u8], machine: u16) -> bool {
@@ -107,44 +113,43 @@ fn write_trap_body(body: &mut [u8], machine: u16) -> bool {
 }
 
 fn resolve_shdr_table(obj: &[u8]) -> Option<(u16, usize, usize, usize, usize)> {
-    if obj.len() < 64 || &obj[..4] != ELF_MAGIC {
+    if obj.len() < 64
+        || &obj[..4] != ELF_MAGIC
+        || obj[4] != ELFCLASS64
+        || obj[5] != ELFDATA2LSB
+        || u16_le(obj, 16) != ET_REL
+    {
         return None;
     }
-    if obj[4] != ELFCLASS64 || obj[5] != ELFDATA2LSB {
-        return None;
-    }
-    if read_u16_le(obj, 16)? != ET_REL {
-        return None;
-    }
-    let machine = read_u16_le(obj, 18)?;
+    let machine = u16_le(obj, 18);
     if machine != EM_X86_64 && machine != EM_AARCH64 {
         return None;
     }
-    let shoff = usize::try_from(read_u64_le(obj, 40)?).ok()?;
-    let shentsize = usize::from(read_u16_le(obj, 58)?);
-    if shentsize < SHDR64_MIN_SIZE || shoff == 0 || shoff + shentsize > obj.len() {
+    let shoff = u64_le(obj, 40) as usize;
+    let shentsize = usize::from(u16_le(obj, 58));
+    if shentsize < SHDR64_MIN_SIZE || shoff == 0 || shoff.saturating_add(shentsize) > obj.len() {
         return None;
     }
-    let raw_shnum = usize::from(read_u16_le(obj, 60)?);
-    let raw_shstrndx = usize::from(read_u16_le(obj, 62)?);
+    let raw_shnum = usize::from(u16_le(obj, 60));
+    let raw_shstrndx = usize::from(u16_le(obj, 62));
     let shnum = if raw_shnum == 0 {
-        usize::try_from(read_u64_le(obj, shoff + 32)?).ok()?
+        u64_le(obj, shoff + 32) as usize
     } else {
         raw_shnum
     };
     let shstrndx = if raw_shstrndx == 0xffff {
-        usize::try_from(read_u32_le(obj, shoff + 44)?).ok()?
+        u32_le(obj, shoff + 44) as usize
     } else {
         raw_shstrndx
     };
-    let table_end = shoff.checked_add(shnum.checked_mul(shentsize)?)?;
+    let table_end = shoff.saturating_add(shnum.saturating_mul(shentsize));
     if table_end > obj.len() || shstrndx >= shnum {
         return None;
     }
     let shstr_hdr = shoff + shstrndx * shentsize;
-    let shstr_off = usize::try_from(read_u64_le(obj, shstr_hdr + 24)?).ok()?;
-    let shstr_size = usize::try_from(read_u64_le(obj, shstr_hdr + 32)?).ok()?;
-    if shstr_off.checked_add(shstr_size)? > obj.len() {
+    let shstr_off = u64_le(obj, shstr_hdr + 24) as usize;
+    let shstr_size = u64_le(obj, shstr_hdr + 32) as usize;
+    if shstr_off.saturating_add(shstr_size) > obj.len() {
         return None;
     }
     Some((machine, shoff, shentsize, shnum, shstr_off))
@@ -163,13 +168,8 @@ fn prune_elf64_rel_panic_roots(obj: &mut [u8]) -> usize {
     let mut ops: Vec<(bool, usize, usize)> = Vec::new();
     for idx in 0..shnum {
         let hdr = shoff + idx * shentsize;
-        let Some(name_off) = read_u32_le(obj, hdr).and_then(|v| usize::try_from(v).ok()) else {
-            continue;
-        };
-        let Some(sec_name) = shstr_off
-            .checked_add(name_off)
-            .and_then(|o| cstr_at(obj, o))
-        else {
+        let name_off = u32_le(obj, hdr) as usize;
+        let Some(sec_name) = cstr_at(obj, shstr_off.saturating_add(name_off)) else {
             continue;
         };
         if sec_name == ".eh_frame"
@@ -184,22 +184,12 @@ fn prune_elf64_rel_panic_roots(obj: &mut [u8]) -> usize {
             continue;
         }
         if sec_name.starts_with(".text.") {
-            let Some(sec_off) = read_u64_le(obj, hdr + 24).and_then(|v| usize::try_from(v).ok())
-            else {
-                continue;
-            };
-            let Some(sec_size) = read_u64_le(obj, hdr + 32).and_then(|v| usize::try_from(v).ok())
-            else {
-                continue;
-            };
-            if sec_off
-                .checked_add(sec_size)
-                .is_some_and(|end| end <= obj.len())
-            {
+            let sec_off = u64_le(obj, hdr + 24) as usize;
+            let sec_size = u64_le(obj, hdr + 32) as usize;
+            if sec_off.saturating_add(sec_size) <= obj.len() {
                 ops.push((true, sec_off, sec_size));
             }
-        } else if sec_name.starts_with(".rela.text.") || sec_name.starts_with(".gcc_except_table.")
-        {
+        } else if sec_name.starts_with(".rela.text.") {
             ops.push((false, hdr + 32, 0));
         }
     }

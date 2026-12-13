@@ -136,7 +136,7 @@ fn rejects_malformed_ar_elf_and_short_trap_buffers() {
     e_shstrndx[62..64].copy_from_slice(&99u16.to_le_bytes());
     assert_eq!(prune_elf64_rel_panic_roots(&mut e_shstrndx), 0);
     let mut e_shstr = base.clone();
-    let shoff = usize::try_from(read_u64_le(&e_shstr, 40).unwrap()).unwrap();
+    let shoff = u64_le(&e_shstr, 40) as usize;
     e_shstr[shoff + SHDR64_MIN_SIZE + 32..shoff + SHDR64_MIN_SIZE + 40]
         .copy_from_slice(&999_999u64.to_le_bytes());
     assert_eq!(prune_elf64_rel_panic_roots(&mut e_shstr), 0);
@@ -198,7 +198,4 @@ fn prunes_eh_frame_and_skips_oob_alloc_error_hook_section() {
     add_h(999_999, eh_off, 4); // OOB sh_name -> cstr_at None
     assert_eq!(prune_elf64_rel_panic_roots(&mut obj), 2);
     assert!(cstr_at(b"no_nul", 0).is_none());
-    assert!(read_u16_le(&[0], 0).is_none());
-    assert!(read_u32_le(&[0; 2], 0).is_none());
-    assert!(read_u64_le(&[0; 4], 0).is_none());
 }
