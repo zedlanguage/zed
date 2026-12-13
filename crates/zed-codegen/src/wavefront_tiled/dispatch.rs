@@ -14,7 +14,7 @@ use zed_rt::abi::{
     WF_FAM_A_IS_U8, WF_FAM_B_IS_U8, WF_FAM_HAS_A, WF_FAM_HAS_A_DEFAULT, WF_FAM_HAS_B,
     WF_FAM_HAS_B_DEFAULT, WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontFamily2DCallArgs,
 };
-use zed_zir::ValueId;
+use zed_zir::{NodeId, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{
@@ -338,4 +338,32 @@ fn populate_call_args_slot<M: Module>(
         offset_of!(WavefrontFamily2DCallArgs, out_last_col),
         out_col_ptr,
     );
+}
+
+/// Dispatches a `Theta` entry through the lowered 2D wavefront fast path when `nid`
+/// was extracted, otherwise jumps straight to `header_blk` with `init_vals`.
+pub(crate) fn emit_theta_entry_or_wf_fast_path<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    init_vals: &[SsaVal],
+    param_reprs: &[ValRepr],
+    out_reprs: &[ValRepr],
+    header_blk: Block,
+    exit_blk: Block,
+) -> Result<(), CodegenError> {
+    if let Some(wf) = fl.mctx.wavefront_2d_families.get(&nid).cloned() {
+        fl.mctx.loop_gen_thetas_lowered += 1;
+        emit_wavefront_2d_fast_path(
+            fl,
+            &wf,
+            init_vals,
+            param_reprs,
+            out_reprs,
+            header_blk,
+            exit_blk,
+        )
+    } else {
+        jump_with_results(&mut fl.builder, header_blk, init_vals, param_reprs);
+        Ok(())
+    }
 }

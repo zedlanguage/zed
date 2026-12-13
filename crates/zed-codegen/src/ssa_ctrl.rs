@@ -169,20 +169,15 @@ pub fn emit_theta<M: Module>(
     append_merge_params(&mut fl.builder, header_blk, &param_reprs);
     let exit_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, exit_blk, &out_reprs);
-    if let Some(wf) = fl.mctx.wavefront_2d_families.get(&nid).cloned() {
-        fl.mctx.loop_gen_thetas_lowered += 1;
-        crate::wavefront_tiled::emit_wavefront_2d_fast_path(
-            fl,
-            &wf,
-            &init_vals,
-            &param_reprs,
-            &out_reprs,
-            header_blk,
-            exit_blk,
-        )?;
-    } else {
-        jump_with_results(&mut fl.builder, header_blk, &init_vals, &param_reprs);
-    }
+    crate::wavefront_tiled::emit_theta_entry_or_wf_fast_path(
+        fl,
+        nid,
+        &init_vals,
+        &param_reprs,
+        &out_reprs,
+        header_blk,
+        exit_blk,
+    )?;
     fl.builder.switch_to_block(header_blk);
     let carried = unpack_block_results(&fl.builder, header_blk, &param_reprs)?;
     licm.bind_carried(fl, &carried);
@@ -246,17 +241,6 @@ pub fn emit_else_handle<M: Module>(
     .map(RegionOutcome::into_values)
 }
 
-const fn is_non_atom_unboxed(repr: ValRepr) -> bool {
-    matches!(
-        repr,
-        ValRepr::UnboxedUnit
-            | ValRepr::UnboxedBool
-            | ValRepr::UnboxedI64
-            | ValRepr::UnboxedF32
-            | ValRepr::UnboxedF64
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "ElseHandle outcome lowering threads enclosing region, body, arms, default, inputs, outputs, and tail flag"
@@ -283,7 +267,14 @@ pub(crate) fn emit_else_handle_outcome<M: Module>(
         bind_region_params(fl, body, &fwd_vals);
         let res = lower_region(fl, body)?;
         let first_val = res.first().copied().unwrap_or(SsaVal::Unit);
-        if is_non_atom_unboxed(first_val.repr()) {
+        if matches!(
+            first_val.repr(),
+            ValRepr::UnboxedUnit
+                | ValRepr::UnboxedBool
+                | ValRepr::UnboxedI64
+                | ValRepr::UnboxedF32
+                | ValRepr::UnboxedF64
+        ) {
             return Ok(RegionOutcome::Value(
                 res.into_iter()
                     .zip(out_reprs)

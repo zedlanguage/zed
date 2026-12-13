@@ -6,18 +6,24 @@ mod emit;
 pub mod extract;
 mod extract_body;
 mod family_ir;
+#[cfg(test)]
+mod o3b_cov_tests;
 pub mod unswitch;
 
+use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_rt::{
     DEFAULT_TILE_COLS, DEFAULT_TILE_ROWS, HyperplaneSchedule, SkewSchedule2D, TileSpec,
-    WAVEFRONT_MIN_WORK_QUANTUM,
+    WAVEFRONT_MIN_WORK_QUANTUM, plan_wavefront_hyperplane,
 };
 use zed_zir::{DdgEdgeRank, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
+use crate::CodegenError;
 use crate::loop_gen_body::LoopBodyProgram;
+use crate::proof_opts::ModuleOptPlan;
+use crate::ssa_vec_backends::BackendKernelBundle;
 use crate::strategy::{TargetKind, target_profile};
 
-pub(crate) use dispatch::{LoweredWavefront2DFamily, emit_wavefront_2d_fast_path};
+pub(crate) use dispatch::{LoweredWavefront2DFamily, emit_theta_entry_or_wf_fast_path};
 pub(crate) use emit::lower_wavefront_tiled_2d_family_into_module;
 pub use emit::{
     CompiledWavefrontTiled2DKernel, compile_wavefront_tiled_2d_jit, dump_wavefront_tiled_2d_clif,
@@ -333,4 +339,67 @@ fn find_theta_plan_wavefront(zir: &ZirModule, theta_nid: NodeId) -> Option<(usiz
     })?;
     let tv = *zir.node_outputs(theta_nid)?.first()?;
     Some((idx, tv))
+}
+
+pub(crate) type WavefrontEmitOut = (
+    usize,
+    usize,
+    zed_hash::FastHashMap<NodeId, LoweredWavefront2DFamily>,
+);
+
+pub(crate) fn emit_wavefront_tiled_kernels<M: Module>(
+    zir: &ZirModule,
+    opt: &ModuleOptPlan,
+    clif: &mut M,
+    rt_wf_tiled: Option<ClifFuncId>,
+    target: TargetKind,
+    bundle: Option<&BackendKernelBundle>,
+) -> Result<WavefrontEmitOut, CodegenError> {
+    let no_threads = bundle.is_some_and(|b| b.no_threads);
+    let policy = WavefrontDispatchPolicy::for_target(target, no_threads);
+    let certified = detect_certified_wavefront_2d_thetas(zir);
+    let extracted = extract_wavefront_2d_families(zir, opt);
+    let mut families = zed_hash::FastHashMap::default();
+    let mut lowered = 0usize;
+    for (idx, fam) in extracted.into_iter().enumerate() {
+        let sym = format!("zed_wf_fam_t{}_{idx}", fam.outer_theta.0);
+        let (disp_fid, col0_fid) =
+            lower_wavefront_tiled_2d_family_into_module(clif, rt_wf_tiled, &sym, policy, &fam)?;
+        let outer = fam.outer_theta;
+        families.insert(
+            outer,
+            LoweredWavefront2DFamily {
+                extracted: fam,
+                disp_fid,
+                col0_fid,
+                force_single_worker: !policy.allows_parallel(),
+            },
+        );
+        lowered += 1;
+    }
+    if !certified.is_empty()
+        && let Ok(sched) = plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]])
+    {
+        for (idx, cert) in certified.iter().enumerate() {
+            if families.contains_key(&cert.outer_theta) {
+                continue;
+            }
+            let plan = WavefrontTiled2DPlan {
+                symbol: format!("zed_wf_auto_t{}_{idx}", cert.outer_theta.0),
+                schedule: sched.clone(),
+                body: None,
+                policy,
+                static_dims: None,
+            };
+            let _ = lower_wavefront_tiled_2d_into_module(clif, rt_wf_tiled, &plan)?;
+            lowered += 1;
+        }
+    }
+    if let Some(b) = bundle {
+        for plan in &b.wavefront_tiled_plans {
+            let _ = lower_wavefront_tiled_2d_into_module(clif, rt_wf_tiled, plan)?;
+            lowered += 1;
+        }
+    }
+    Ok((certified.len(), lowered, families))
 }

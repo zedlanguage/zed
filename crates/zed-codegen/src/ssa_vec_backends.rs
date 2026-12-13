@@ -16,7 +16,6 @@ pub(crate) use isa_gate::{isa_for_module_with_backends, resolve_module_isa_tier}
 use cranelift_codegen::settings::OptLevel as ClifOptLevel;
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_hash::FastHashSet;
-use zed_rt::plan_wavefront_hyperplane;
 use zed_zir::{DomainSummary, FuncId, ModuleRcPlan, ZirModule, ZirType};
 
 use crate::abi_dual::{
@@ -41,9 +40,7 @@ use crate::simd::{
 };
 use crate::ssa_par_fork::{ParForkAuditSummary, audit_module_par_forks};
 use crate::wavefront_tiled::{
-    LoweredWavefront2DFamily, WavefrontDispatchPolicy, WavefrontTiled2DPlan,
-    detect_certified_wavefront_2d_thetas, extract_wavefront_2d_families,
-    lower_wavefront_tiled_2d_family_into_module, lower_wavefront_tiled_2d_into_module,
+    LoweredWavefront2DFamily, WavefrontTiled2DPlan, emit_wavefront_tiled_kernels,
 };
 use crate::{CodegenError, OptLevel};
 
@@ -195,69 +192,6 @@ pub(crate) struct PreparedVecBackends {
     par_fork_audit: ParForkAuditSummary,
     pub(crate) wavefront_2d_families:
         zed_hash::FastHashMap<zed_zir::NodeId, LoweredWavefront2DFamily>,
-}
-
-type WavefrontEmitOut = (
-    usize,
-    usize,
-    zed_hash::FastHashMap<zed_zir::NodeId, LoweredWavefront2DFamily>,
-);
-
-fn emit_wavefront_tiled_kernels<M: Module>(
-    zir: &ZirModule,
-    opt: &ModuleOptPlan,
-    clif: &mut M,
-    rt_wf_tiled: Option<ClifFuncId>,
-    target: crate::strategy::TargetKind,
-    bundle: Option<&BackendKernelBundle>,
-) -> Result<WavefrontEmitOut, CodegenError> {
-    let no_threads = bundle.is_some_and(|b| b.no_threads);
-    let policy = WavefrontDispatchPolicy::for_target(target, no_threads);
-    let certified = detect_certified_wavefront_2d_thetas(zir);
-    let extracted = extract_wavefront_2d_families(zir, opt);
-    let mut families = zed_hash::FastHashMap::default();
-    let mut lowered = 0usize;
-    for (idx, fam) in extracted.into_iter().enumerate() {
-        let sym = format!("zed_wf_fam_t{}_{idx}", fam.outer_theta.0);
-        let (disp_fid, col0_fid) =
-            lower_wavefront_tiled_2d_family_into_module(clif, rt_wf_tiled, &sym, policy, &fam)?;
-        let outer = fam.outer_theta;
-        families.insert(
-            outer,
-            LoweredWavefront2DFamily {
-                extracted: fam,
-                disp_fid,
-                col0_fid,
-                force_single_worker: !policy.allows_parallel(),
-            },
-        );
-        lowered += 1;
-    }
-    if !certified.is_empty()
-        && let Ok(sched) = plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]])
-    {
-        for (idx, cert) in certified.iter().enumerate() {
-            if families.contains_key(&cert.outer_theta) {
-                continue;
-            }
-            let plan = WavefrontTiled2DPlan {
-                symbol: format!("zed_wf_auto_t{}_{idx}", cert.outer_theta.0),
-                schedule: sched.clone(),
-                body: None,
-                policy,
-                static_dims: None,
-            };
-            let _ = lower_wavefront_tiled_2d_into_module(clif, rt_wf_tiled, &plan)?;
-            lowered += 1;
-        }
-    }
-    if let Some(b) = bundle {
-        for plan in &b.wavefront_tiled_plans {
-            let _ = lower_wavefront_tiled_2d_into_module(clif, rt_wf_tiled, plan)?;
-            lowered += 1;
-        }
-    }
-    Ok((certified.len(), lowered, families))
 }
 
 /// Resolves the module ISA tier fail-closed, updates `ext.par_fork_policy`,

@@ -41,6 +41,7 @@ use crate::ssa_share::{ShareLowerIndex, emit_node_promotions, emit_region_exit_p
 use crate::ssa_slp::{ModuleSlpState, lower_region_nodes};
 use crate::ssa_vec_backends::{finalize_vec_backends, prepare_vec_backends};
 use crate::tail_lower::{RegionOutcome, TailLoopState, define_top_function, lower_tail_node};
+use crate::wavefront_tiled::LoweredWavefront2DFamily;
 
 /// Output handles returned by [`lower_module`] and [`lower_module_aot`].
 #[derive(Debug)]
@@ -132,8 +133,7 @@ pub struct LowerModuleCtx<'a, M: Module> {
     /// Per-module strict-IEEE 128-bit SIMD SLP lowering state.
     pub(crate) slp: ModuleSlpState,
     /// Lowered declarative 2D `Ring2` wavefront families keyed by outer `Theta` `NodeId`.
-    pub(crate) wavefront_2d_families:
-        FastHashMap<NodeId, crate::wavefront_tiled::LoweredWavefront2DFamily>,
+    pub(crate) wavefront_2d_families: FastHashMap<NodeId, LoweredWavefront2DFamily>,
 }
 
 impl<M: Module> LowerModuleCtx<'_, M> {
@@ -442,12 +442,6 @@ fn lower_node<M: Module>(
     Ok(())
 }
 
-fn first_out_repr<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, outputs: &[ValueId]) -> ValRepr {
-    outputs
-        .first()
-        .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v))
-}
-
 fn lower_node_kind<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
@@ -457,7 +451,9 @@ fn lower_node_kind<M: Module>(
     outputs: &[ValueId],
     opt: NodeOptInfo,
 ) -> Result<Vec<SsaVal>, CodegenError> {
-    let first_repr = first_out_repr(fl, outputs);
+    let first_repr = outputs
+        .first()
+        .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
     match kind {
         NodeKind::Const(cid) => {
             emit_const(fl, cid, outputs.first().copied(), first_repr).map(|v| vec![v])
