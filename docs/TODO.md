@@ -181,3 +181,34 @@ Curated external software systems and architectures to consult for `libzed` desi
   - Relational equivalence (`Meets` + `PartialEquiv` => `TotalRefine` & `RelSim`), cut-point affine/degree-2 invariants, nonlinear hint lemmas (`rowMajor`/`mulLe`), `bv_decide` on loop-free branch pairs, and segment-by-segment whole-program replacement with dead-register/dead-stack maps.
   - Algorithmic instruction encoding (`decode(encode(i)) == i`) tested with single-bit flips against `llvm-mc` and QEMU; opaque deterministic footprint (`unmodeledStep`); dual Lean proof mode (`native_decide` vs `--kernel-only`).
 - **Gaps relative to Zed addressed directly by Zed:** Zed supplies its own pure-Zed SSA instruction selector, Wimmer–Franz register allocator, multi-OS zero-external-linker emitters, Lean x86-64 semantics, 1-bit `#secret` PC/address-independence + DOIT/DIT/`Zkt` constant-time trace checks, multicore/atomic RC, jump tables, and auto-vectorized loop lowering.
+
+### 11.4 `llama.cpp` (`llama-cpp`) — Quantized LLM Inference Engine (Port + CPU/GPU Benchmarks)
+- **URL:** <https://github.com/ggml-org/llama.cpp>
+- **Domain:** Zero-dependency quantized LLM inference, GGUF model/tensor binary format, BPE/SentencePiece tokenization, KV-cache paged attention, FlashAttention, and quantized GEMV/GEMM kernels across CPU SIMD and CUDA/Vulkan GPUs.
+- **Zed capabilities stressed as a flagship port:**
+  - **Lossless GGUF codec & zero-copy weights:** Declarative `struct ... grammar` GGUF reader/writer paired with Perceus-managed `VfsSlice` memory-mapped weight views (`live_objects() == 0 && open_resources() == 0`).
+  - **First-class quantization & precision facets:** Explicit opt-in `Quant` (`i2`/`i4`/`i8`/`q4_k`/`q8_0`/`fp8`/MXFP/NVFP4) and `@approx` + `FPTaylor` error-bound tracking alongside strict IEEE `f64`/`f32` reference parity.
+  - **Dual-Strategy Lowering & Universal PE:** `S0` `TargetSpec` specialization emitting AVX2/AVX-512 (`v3+`/`v4+`), NEON/SVE2, and multi-block CUDA/Vulkan GPU kernels from one pure-Zed transformer definition, with zero unused runtime overhead on single-core or edge builds.
+  - **Deterministic token generation:** Exact `1-core == N-core` and CPU-vs-GPU logit/token reproducibility under canonical reductions and keyed `seededRandom` sampling.
+- **CPU & GPU benchmark targets (`ZedPL/zed-benchmarks`):**
+  - Prompt-eval (`pp512` / `pp2048` GEMM) and token-gen (`tg128` / `tg512` memory-bandwidth-bound quantized GEMV + KV-cache FlashAttention) throughput (tok/s), time-to-first-token (TTFT), peak RSS, `1..16`-core CPU hardware-PMU scaling, and CUDA/Vulkan GPU speedups directly against upstream `llama.cpp`.
+
+### 11.5 `PyTorch` (`pytorch`) — Eager/Compiled Tensor Runtime, Autograd & Deep Learning (Port + CPU/GPU Benchmarks)
+- **URL:** <https://github.com/pytorch/pytorch>
+- **Domain:** Full N-dimensional strided tensor engine, dynamic reverse-mode & higher-order autograd, `nn` modules/layers, `optim` optimizers, `DataLoader` streaming pipelines, checkpoint serialization, and eager-plus-compiled (`torch.compile` / Inductor-class) CPU/GPU kernel fusion.
+- **Zed capabilities stressed as a flagship port:**
+  - **Dependent tensor shapes & unified AD:** Static compile-time shape/broadcast/unit verification (`[T; d1, ..., dk]`) paired with Zed's built-in `vjp`/`jvp`/`hvp` automatic differentiation, Revolve binomial checkpointing, and `#notDifferentiable` kink propagation (extending §11.1 FrankenTorch to full PyTorch-class operator & training parity).
+  - **Zero-overhead kernel fusion & memory reuse:** Weld + e-graph operator fusion (`matmul + bias + gelu + layernorm`), hierarchical `ZirLayout` bank-conflict-free GPU swizzles, Perceus `rc == 1` in-place buffer reuse for activations/gradients, and zero-copy DLPack v1.0 interoperability with Python/C++ ecosystems.
+  - **Strict deterministic training:** Reproducible multi-core CPU and multi-block CUDA/Vulkan GPU forward/backward passes without nondeterministic atomic-add gradient drift by default.
+- **CPU & GPU benchmark targets (`ZedPL/zed-benchmarks`):**
+  - End-to-end forward + backward training step latency, fused attention/MLP/Conv2D/LayerNorm/AdamW microbenchmarks, memory footprint, `1..16`-core CPU hardware-PMU scaling, and CUDA/Vulkan GPU parity directly against PyTorch eager & `torch.compile`.
+
+### 11.6 `JAX` (`jax`) — Composable Functional Program Transformations & Staged Array Computing (Port + CPU/GPU Benchmarks)
+- **URL:** <https://github.com/jax-ml/jax>
+- **Domain:** Pure functional NumPy-style array computing with composable whole-program transformations (`jit`, `grad`, `vmap`, `pmap`/`shmap`, `scan`, `lax.cond`), XLA-class staged fusion, and deterministic PRNG key splitting.
+- **Zed capabilities stressed as a flagship port:**
+  - **Native 1-to-1 correspondence with Zed's core calculus:** JAX's pure immutable arrays, explicit PRNG splitting, and composable transforms map directly onto Zed's acyclic DDG morphisms (`fam`/`reindex`/`fold`/`gen`), Universal PE (`S0` `mix` staging ≈ `jax.jit` without Python tracing leaks or tracer side-effect traps!), built-in symbolic/AD `grad`/`jacobian`/`vjp`/`jvp`, automatic vectorization/batching (`vmap` via `fam` lifting), and parallel-by-default multicore/GPU lowering (`pmap`/`shmap`).
+  - **Zero tracing overhead & static shape proofs:** Because staging, differentiation, and shape checking live directly in Zed's `O(n log n)` checker + ZIR pipeline, compiled Zed binaries execute with zero interpreter/tracer overhead and `< 1 MB` standalone AOT footprints.
+  - **High-precision scientific computing:** Ozaki II high-precision matrix multiplication on Tensor Cores, exact balanced-tree reductions, physical units preserved across `grad`/`vmap`/`scan`, and certified `FPTaylor` error bounds.
+- **CPU & GPU benchmark targets (`ZedPL/zed-benchmarks`):**
+  - Staged ODE/PDE stencils, batched `vmap(grad(f))` per-example gradients, `scan`-based RNN/state-space models (Mamba/SSM), batched linear algebra (Cholesky/QR/SVD/GEMM), compile-plus-run cold start vs steady-state throughput, `1..16`-core CPU hardware-PMU scaling, and CUDA/Vulkan GPU speedups directly against JAX/XLA.
