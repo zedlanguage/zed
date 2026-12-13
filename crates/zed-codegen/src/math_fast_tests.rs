@@ -161,7 +161,7 @@ fn math_fast_covers_f32_promote_nonfloat_fallback_and_malformed_ir()
     assert_eq!(classify_prelude_math_func(zir, FuncId(999)), None);
     let saved_body = zir.funcs.get(u_fid).map(|f| f.body);
     if let Some(fd) = zir.funcs.get_mut(u_fid) {
-        fd.body = RegionId::from_u32(999);
+        fd.body = RegionId(999);
     }
     assert_eq!(classify_prelude_math_func(zir, u_fid), None);
     if let (Some(fd), Some(b)) = (zir.funcs.get_mut(u_fid), saved_body) {

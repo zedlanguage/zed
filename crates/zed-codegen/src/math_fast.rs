@@ -11,7 +11,8 @@ use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_rt::{abi, tag};
 use zed_zir::{
-    ApplyTarget, ConstVal, FuncId, IntrinsicId, NodeId, NodeKind, ValueId, ZirModule, ZirType,
+    ApplyTarget, ConstVal, FuncId, IntrinsicId, NodeId, NodeKind, RegionId, ValueId, ZirModule,
+    ZirType,
 };
 
 use crate::CodegenError;
