@@ -307,21 +307,6 @@ local solve_placement(m: ZirModule, cfg: PlacementConfig) -> PlacementPlan {
   )
 }
 
-/// Returns `true` iff [m] needs DDG rank emission / `TraceOrderCert` re-emission: either `m.ddg_ranks` is
-/// empty or it carries witness-backed `#tier2DisjointWrite`/`#tier3Hyperplane` entries.
-///
-/// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::needs_trace_order_cert`.
-local needs_trace_order_cert(m: ZirModule) -> bool = if m.ddg_ranks.len == 0 { true } else {
-  loop i {
-    initial .need = false;
-    while i < m.ddg_ranks.len && !need;
-    need' = match m.ddg_ranks[i] {
-      #outOfBounds -> false,
-      r -> match r.edge_rank { #tier2DisjointWrite(_) -> true, #tier3Hyperplane(_) -> true, _ -> false },
-    };
-  }.need
-};
-
 /// Runs all 5 vector/parallel passes on [m] consuming optional verified `TraceOrderCert` [cert].
 local analyze_with_populated_ddg(
   m: ZirModule,

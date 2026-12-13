@@ -771,12 +771,13 @@ fn verify_real_trusting_trust_trojan(
 }
 
 fn verify_tcb_trace_order_cert() -> Result<(CompiledUnit, TocAudit), Box<dyn Error>> {
-    // Uncertified recursive call-graph SCC (Collatz-like mutual recursion on dynamic input)
-    // must fail closed in `verify_compiled_trace_order`.
+    // Uncertified non-tail recursive call-graph SCC (Collatz-like mutual recursion on dynamic
+    // input, non-tail so `contify_scc` cannot turn it into a Theta loop) must fail closed in
+    // `verify_compiled_trace_order`.
     let rec_u = compile_dot(
         "ddc_rec_scc_neg",
-        "f(n: int) -> int = if n <= 1 then 0 else if n mod 2 == 0 then g(n div 2) else g(3 * n + 1);\n\
-         g(n: int) -> int = if n <= 1 then 1 else f(n);\n\
+        "f(n: int) -> int = if n <= 1 then 0 else if n mod 2 == 0 then 1 + g(n div 2) else 1 + g(3 * n + 1);\n\
+         g(n: int) -> int = if n <= 1 then 1 else 1 + f(n);\n\
          main(n: int) -> int = f(n);\n",
     )?;
     assert!(
