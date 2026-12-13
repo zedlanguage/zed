@@ -461,6 +461,7 @@ fn format_heap_step<'a>(
     } else if let Ok(items) = ctx
         .heap
         .inspect_pam_seq_items(word)
+        .or_else(|_| ctx.heap.inspect_flat_items(word))
         .or_else(|_| ctx.heap.inspect_pvec_items(word))
         .or_else(|_| ctx.heap.inspect_array_items(word))
     {

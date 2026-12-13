@@ -268,6 +268,8 @@ pub(crate) unsafe fn contains_closure(ctx: &RtContext, root: Word) -> bool {
                 | ObjTag::BytesSlice
                 | ObjTag::Range
                 | ObjTag::IntervalSet
+                | ObjTag::FlatI64
+                | ObjTag::FlatF64
         ) {
             return false;
         }

@@ -339,6 +339,7 @@ pub fn take_byte_array(ctx: &mut RtContext, word: OwnedWord) -> Res<Vec<u8>> {
         let wref = word.as_ref(&ctx.heap)?;
         match ctx.heap.inspect_obj_tag(wref)? {
             ObjTag::Array => ctx.heap.inspect_array_items(wref)?,
+            ObjTag::FlatI64 | ObjTag::FlatF64 => ctx.heap.inspect_flat_items(wref)?,
             ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(wref)?,
             ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(wref)?,
             ObjTag::FlatI64 => ctx.heap.inspect_flat_items(wref)?,

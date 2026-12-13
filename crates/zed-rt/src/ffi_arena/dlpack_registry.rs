@@ -123,9 +123,11 @@ impl HeldTensorRegistry {
         byte_offset: u64,
     ) -> Result<DLManagedTensorVersioned, DlPackError> {
         let wref = backing.as_ref(heap)?;
-        let obj_tag = heap.inspect_obj_tag(wref)?;
-        if obj_tag != ObjTag::BytesSlice {
-            return Err(DlPackError::UnsupportedBackingTag(obj_tag));
+        if !wref.as_word().is_small_bytes() {
+            let obj_tag = heap.inspect_obj_tag(wref)?;
+            if obj_tag != ObjTag::BytesSlice {
+                return Err(DlPackError::UnsupportedBackingTag(obj_tag));
+            }
         }
         let backing_len = heap.inspect_bytes(wref)?.len();
         let (resolved_strides, required_bytes) =

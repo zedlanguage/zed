@@ -120,7 +120,7 @@ word_unpack_tag(packed: int) -> int[0..=7] = packed mod 8;
 word_unpack_payload(packed: int) -> int = packed div 8;
 
 /// Exact heap allocation byte size (24-byte `RcHeader` + payload) for [obj_tag] and capacity [cap]; returns
-/// [#invalidTag] outside `1..=21`.
+/// [#invalidTag] outside `1..=22`.
 obj_layout_bytes(obj_tag: int, cap: int) -> int | #invalidTag {
   c = if cap < 0 then 0 else cap;
   match obj_tag {
@@ -135,6 +135,7 @@ obj_layout_bytes(obj_tag: int, cap: int) -> int | #invalidTag {
     11 -> 24 + 80,
     (15 | 16) -> 24 + 32,
     18 -> 24 + 72,
+    22 -> 24 + c * 40,
     _ -> #invalidTag,
   }
 }

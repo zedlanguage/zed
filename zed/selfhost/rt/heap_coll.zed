@@ -12,6 +12,7 @@ import rt.heap_tags.{
   obj_tag_closure,
   obj_tag_flat_f64,
   obj_tag_flat_i64,
+  obj_tag_flat_map,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pam_seq_node,
@@ -379,7 +380,7 @@ slot_child_words(slot: HeapSlot) -> [Word] {
     || t == obj_tag_closure()
     || t == obj_tag_record() {
     if slot.hdr.len < slot.words.len then slot.words.slice(0, slot.hdr.len) else slot.words
-  } else { [] }
+  } else if t == obj_tag_flat_map() { slot.words } else { [] }
 }
 
 /// Updates `hdr.len` in place on a uniquely owned `PVecNode` slot.

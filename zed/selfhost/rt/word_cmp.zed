@@ -2,6 +2,8 @@
 
 import rt.bytes.{cmp_byte_slices, heap_bytes_slice_from_ptr};
 
+import rt.rope.{heap_rope_to_utf8_bytes};
+
 import rt.heap_coll.{slot_read_pmap_node, slot_read_range};
 
 import rt.heap_raw.{RtHeap, heap_slot_at_known_address};
@@ -50,6 +52,8 @@ import rt.word_cmp_leaf.{
 };
 
 import rt.word_f64.{f64_bits_total_cmp};
+
+import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
 
 /// Mutable state threaded through each iteration of the word-comparison worklist.
 ///
@@ -324,9 +328,25 @@ local step_cmp_words_pair(
           finish_ord(st, cmp_exact_ints(heap, wa, pa, wb, pb))
         } else if ra == 3 { finish_ord(st, f64_bits_total_cmp(wa.payload, wb.payload)) } else if ra == 4 {
           step_cmp_atom(heap, st, rest, wa, pa, wb, pb)
-        } else if ra == 5 { finish_ord(st, cmp_ropes(heap, pa, pb)) } else if ra == 6 {
-          sa = heap_bytes_slice_from_ptr(heap, pa);
-          sb = heap_bytes_slice_from_ptr(heap, pb);
+        } else if ra == 5 {
+          if word_is_small_str(wa) || word_is_small_str(wb) {
+            sa = if word_is_small_str(wa) { word_unpack_small_bytes(wa) } else {
+              match heap_rope_to_utf8_bytes(heap, wa) { #rtErr(_) -> [], bs -> bs }
+            };
+            sb = if word_is_small_str(wb) { word_unpack_small_bytes(wb) } else {
+              match heap_rope_to_utf8_bytes(heap, wb) { #rtErr(_) -> [], bs -> bs }
+            };
+            finish_ord(st, cmp_byte_slices(sa, sb))
+          } else { finish_ord(st, cmp_ropes(heap, pa, pb)) }
+        } else if ra == 6 {
+          sa = if word_is_small_bytes(wa) then word_unpack_small_bytes(wa) else heap_bytes_slice_from_ptr(
+            heap,
+            pa,
+          );
+          sb = if word_is_small_bytes(wb) then word_unpack_small_bytes(wb) else heap_bytes_slice_from_ptr(
+            heap,
+            pb,
+          );
           finish_ord(st, cmp_byte_slices(sa, sb))
         } else { step_cmp_compound(heap, st, rest, ra, pa, ta, pb, tb, wa, wb) }
       },

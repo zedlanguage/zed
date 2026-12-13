@@ -358,7 +358,7 @@ fn libzed_zed_jit_matches_rust_zed_rt_abi_and_invariants() -> TestRes {
         format!("int:{}", builtin_atom::OK)
     );
 
-    // 2. Exact heap layout sizes across all 18 `zed_rt::ObjTag` variants + fail-closed bounds.
+    // 2. Exact heap layout sizes across all 22 `zed_rt::ObjTag` variants + fail-closed bounds.
     let all_obj_tags = [
         ObjTag::BigInt,
         ObjTag::RopeLeaf,
@@ -381,6 +381,7 @@ fn libzed_zed_jit_matches_rust_zed_rt_abi_and_invariants() -> TestRes {
         ObjTag::IntervalSet,
         ObjTag::FlatI64,
         ObjTag::FlatF64,
+        ObjTag::FlatMap,
     ];
     for obj_tag in all_obj_tags {
         for cap in [0u32, 1, 3, 7] {
@@ -401,7 +402,7 @@ fn libzed_zed_jit_matches_rust_zed_rt_abi_and_invariants() -> TestRes {
             );
         }
     }
-    for bad_tag in [0i64, 22] {
+    for bad_tag in [0i64, 23] {
         assert_eq!(
             call_jit_surface(
                 &jit,

@@ -19,6 +19,7 @@ import rt.heap_tags.{
   obj_tag_bytes_slice,
   obj_tag_flat_f64,
   obj_tag_flat_i64,
+  obj_tag_flat_map,
   obj_tag_pam_seq,
   obj_tag_pmap,
   obj_tag_pset,
@@ -38,6 +39,10 @@ import rt.pvec.{heap_pvec_to_vec};
 import rt.rope.{heap_rope_char_len};
 
 import rt.word.{Word, word_atom, word_int, word_unit};
+
+import rt.word_small.{word_is_small_bytes, word_is_small_str, word_small_len, word_unpack_small_bytes};
+
+import span.utf8.{is_utf8_cont_byte};
 
 /// Extracts `(heap, word)` from a fallible heap op or returns `(heap, word_atom(fallback))`.
 ///
@@ -326,29 +331,40 @@ zed_jit_array_slice_owned(heap: RtHeap, atoms: AtomTable, arr: Word, start_w: Wo
 /// - [w]: Target collection or string word.
 ///
 /// ## Returns
-/// Length integer `Word` or failure atom `Word`.
+/// Length integer `Word` or failure atom `Word`. Counts Unicode scalar values in valid UTF-8 [bs].
+local utf8_char_count(bs: [int]) -> int = loop i {
+  initial .n = 0;
+  while i < bs.len;
+  n' = if is_utf8_cont_byte(bs[i] else #outOfBounds -> 0) then n else n + 1;
+}.n;
+
 zed_jit_len(heap: RtHeap, atoms: AtomTable, w: Word) -> Word {
   match user_atom_id_of(heap, w) {
     #some(_) -> w,
-    #none -> match heap_header(heap, w) {
-      #rtErr(_) -> word_atom(atoms.type_mismatch),
-      hdr -> if hdr.tag == obj_tag_rope_leaf() || hdr.tag == obj_tag_rope_concat() {
-        match heap_rope_char_len(heap, w) { #rtErr(_) -> word_atom(atoms.type_mismatch), n -> word_int(n) }
-      } else if hdr.tag == obj_tag_pvec_root() {
-        match heap_pvec_to_vec(heap, w) {
-          #rtErr(_) -> word_atom(atoms.type_mismatch),
-          xs -> word_int(xs.len),
-        }
-      } else if hdr.tag == obj_tag_array()
-        || hdr.tag == obj_tag_flat_i64()
-        || hdr.tag == obj_tag_flat_f64()
-        || hdr.tag == obj_tag_tuple()
-        || hdr.tag == obj_tag_bytes_buf()
-        || hdr.tag == obj_tag_bytes_slice()
-        || hdr.tag == obj_tag_record()
-        || hdr.tag == obj_tag_pmap()
-        || hdr.tag == obj_tag_pset()
-        || hdr.tag == obj_tag_pam_seq() { word_int(hdr.len) } else { word_atom(atoms.type_mismatch) },
+    #none -> if word_is_small_str(w) {
+      word_int(utf8_char_count(word_unpack_small_bytes(w)))
+    } else if word_is_small_bytes(w) { word_int(word_small_len(w)) } else {
+      match heap_header(heap, w) {
+        #rtErr(_) -> word_atom(atoms.type_mismatch),
+        hdr -> if hdr.tag == obj_tag_rope_leaf() || hdr.tag == obj_tag_rope_concat() {
+          match heap_rope_char_len(heap, w) { #rtErr(_) -> word_atom(atoms.type_mismatch), n -> word_int(n) }
+        } else if hdr.tag == obj_tag_pvec_root() {
+          match heap_pvec_to_vec(heap, w) {
+            #rtErr(_) -> word_atom(atoms.type_mismatch),
+            xs -> word_int(xs.len),
+          }
+        } else if hdr.tag == obj_tag_array()
+          || hdr.tag == obj_tag_flat_i64()
+          || hdr.tag == obj_tag_flat_f64()
+          || hdr.tag == obj_tag_tuple()
+          || hdr.tag == obj_tag_bytes_buf()
+          || hdr.tag == obj_tag_bytes_slice()
+          || hdr.tag == obj_tag_record()
+          || hdr.tag == obj_tag_pmap()
+          || hdr.tag == obj_tag_flat_map()
+          || hdr.tag == obj_tag_pset()
+          || hdr.tag == obj_tag_pam_seq() { word_int(hdr.len) } else { word_atom(atoms.type_mismatch) },
+      }
     },
   }
 }

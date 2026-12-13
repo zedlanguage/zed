@@ -21,6 +21,7 @@ import rt.heap_tags.{
   obj_tag_closure,
   obj_tag_flat_f64,
   obj_tag_flat_i64,
+  obj_tag_flat_map,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pmap,
@@ -34,6 +35,8 @@ import rt.heap_tags.{
 };
 
 import rt.word.{Word, word_as_f64_bits, word_is_int, word_is_unit};
+
+import rt.word_small.{word_is_small_bytes, word_is_small_str};
 
 import rt.word_atoms.{tag_bool, tag_f64};
 
@@ -135,11 +138,12 @@ matches_carrier(heap: RtHeap, code: int, word: Word) -> bool = match code {
     || match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_bigint() },
   3 -> is_internal_payload(heap, word, 4294967294),
   4 -> word.tag == tag_f64(),
-  5 -> is_heap_rope(heap, word),
-  6 -> match heap_header(heap, word) {
-    #rtErr(_) -> false,
-    h -> h.tag == obj_tag_bytes_buf() || h.tag == obj_tag_bytes_slice(),
-  }
+  5 -> word_is_small_str(word) || is_heap_rope(heap, word),
+  6 -> word_is_small_bytes(word)
+    || match heap_header(heap, word) {
+      #rtErr(_) -> false,
+      h -> h.tag == obj_tag_bytes_buf() || h.tag == obj_tag_bytes_slice(),
+    }
     || is_internal_payload(heap, word, INTERNAL_BYTES_TAG),
   7 -> match heap_header(heap, word) {
     #rtErr(_) -> false,
@@ -150,7 +154,10 @@ matches_carrier(heap: RtHeap, code: int, word: Word) -> bool = match code {
       || h.tag == obj_tag_pam_seq(),
   },
   8 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pset() },
-  9 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pmap() },
+  9 -> match heap_header(heap, word) {
+    #rtErr(_) -> false,
+    h -> h.tag == obj_tag_pmap() || h.tag == obj_tag_flat_map(),
+  },
   10 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_range() },
   11 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_interval_set() },
   12 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_record() },

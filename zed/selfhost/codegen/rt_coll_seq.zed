@@ -24,6 +24,8 @@ import rt.range.{exact_finite_len, heap_alloc_range, heap_range_body};
 
 import rt.word.{Word, word_atom, word_int, word_unit};
 
+import rt.word_small.{word_is_small_bytes, word_unpack_small_bytes};
+
 /// Allocates a `Bytes` buffer from integer words (each must lie in `0..=255`).
 ///
 /// ## Params
@@ -67,11 +69,15 @@ zed_jit_bytes_make_owned(heap: RtHeap, at: AtomTable, items: [Word]) -> (RtHeap,
 ///
 /// ## Returns
 /// `#some(bytes)` or `#none`.
-local read_bytes_word(heap: RtHeap, w: Word) -> #none | #some([int]) = match heap_header(heap, w) {
-  #rtErr(_) -> #none,
-  hdr -> if hdr.tag == obj_tag_bytes_buf() || hdr.tag == obj_tag_bytes_slice() {
-    match heap_ptr_of(w) { #rtErr(_) -> #none, addr -> #some(heap_bytes_slice_from_ptr(heap, addr)) }
-  } else { #none },
+local read_bytes_word(heap: RtHeap, w: Word) -> #none | #some([int]) = if word_is_small_bytes(w) {
+  #some(word_unpack_small_bytes(w))
+} else {
+  match heap_header(heap, w) {
+    #rtErr(_) -> #none,
+    hdr -> if hdr.tag == obj_tag_bytes_buf() || hdr.tag == obj_tag_bytes_slice() {
+      match heap_ptr_of(w) { #rtErr(_) -> #none, addr -> #some(heap_bytes_slice_from_ptr(heap, addr)) }
+    } else { #none },
+  }
 };
 
 /// Reads byte `bs[idx]` returning an integer word (`0..=255`) or `#outOfBounds`.

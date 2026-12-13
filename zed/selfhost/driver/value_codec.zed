@@ -101,6 +101,8 @@ decode_range_spec(b: RangeBodySpec) -> #ok(IntRange) | #err(DriverError) = decod
 /// `true` for sequence heap tags.
 is_seq_heap_tag(tag: int) -> bool = tag == obj_tag_tuple()
   || tag == obj_tag_array()
+  || tag == obj_tag_flat_i64()
+  || tag == obj_tag_flat_f64()
   || tag == obj_tag_pvec_root()
   || tag == obj_tag_pam_seq()
   || tag == obj_tag_flat_i64()

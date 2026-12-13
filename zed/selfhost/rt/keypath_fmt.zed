@@ -20,6 +20,7 @@ import rt.heap_tags.{
   obj_tag_bytes_slice,
   obj_tag_flat_f64,
   obj_tag_flat_i64,
+  obj_tag_flat_map,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pmap,
@@ -45,6 +46,8 @@ import rt.rope.{heap_rope_to_utf8_bytes};
 import rt.rope_utf8.{utf8_bytes_to_string};
 
 import rt.word.{Word, word_as_atom, word_as_bool, word_as_int, word_is_unit, word_unit};
+
+import rt.word_small.{word_is_small_bytes, word_is_small_str, word_small_len, word_unpack_small_bytes};
 
 /// Lowest reserved internal `ObjTag::AtomPayload` tag (`u32::MAX - 4 = 4294967291`).
 ///
@@ -232,6 +235,8 @@ local fmt_heap_word(heap: RtHeap, out: [int], w: Word, stack: [FmtTask]) -> ([in
           #rtErr(e) -> #rtErr(e),
           items -> push_joined_seq(out, items, stack),
         }
+      } else if tag == obj_tag_flat_map() {
+        (push_int_dec(push_bytes(out, [102, 97, 109, 105, 108, 121, 40]), slot.hdr.len).push(41), stack)
       } else if tag == obj_tag_pmap() {
         match heap_pmap_entries(heap, w) {
           #rtErr(e) -> #rtErr(e),
@@ -290,6 +295,12 @@ format_word_diag_bytes(heap: RtHeap, root: Word) -> [int] | RtError {
       #fmtVal(w) -> {
         if word_is_unit(w) {
           out' = push_bytes(out, [40, 41]);
+          stack' = rest;
+        } else if word_is_small_str(w) {
+          out' = push_quoted_str(out, word_unpack_small_bytes(w));
+          stack' = rest;
+        } else if word_is_small_bytes(w) {
+          out' = push_int_dec(push_bytes(out, [98, 121, 116, 101, 115, 40]), word_small_len(w)).push(41);
           stack' = rest;
         } else {
           match word_as_bool(w) {

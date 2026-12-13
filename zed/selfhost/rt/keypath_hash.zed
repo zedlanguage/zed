@@ -23,6 +23,7 @@ import rt.heap_tags.{
   obj_tag_bytes_slice,
   obj_tag_flat_f64,
   obj_tag_flat_i64,
+  obj_tag_flat_map,
   obj_tag_pam_seq,
   obj_tag_pmap,
   obj_tag_pset,
@@ -50,14 +51,9 @@ import rt.word.{Word, word_as_atom, word_as_bool, word_as_f64_bits, word_as_int,
 
 import rt.word_atoms.{i64_to_u64_bits, mask_u32, mask_u64};
 
+import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
+
 /// Appends [src] bytes onto [dst] in `O(src.len)`.
-///
-/// ## Params
-/// - [dst]: Owned destination buffer.
-/// - [src]: Source byte slice.
-///
-/// ## Returns
-/// Extended byte slice.
 local push_bs(dst: [int], src: [int]) -> [int] = loop i {
   initial .out = dst;
   while i < src.len;
@@ -67,8 +63,7 @@ local push_bs(dst: [int], src: [int]) -> [int] = loop i {
 /// Appends `FactHasher::write_tag(tag)` (`[KIND_TAG, tag]`).
 ///
 /// ## Params
-/// - [h]: Owned [FactHasher].
-/// - [tag]: Tag byte `0..=255`.
+/// - [h]: Owned [FactHasher]. - [tag]: Tag byte `0..=255`.
 ///
 /// ## Returns
 /// Updated [FactHasher].
@@ -83,8 +78,7 @@ kp_fh_tag(h: FactHasher, tag: int) -> FactHasher = match h {
 /// Opens a framed variant (`[KIND_VARIANT, tag]`) without allocating a closure.
 ///
 /// ## Params
-/// - [h]: Owned [FactHasher].
-/// - [tag]: Variant tag `0..=255`.
+/// - [h]: Owned [FactHasher]. - [tag]: Variant tag `0..=255`.
 ///
 /// ## Returns
 /// Updated [FactHasher].
@@ -132,8 +126,7 @@ local kp_fh_u32(h: FactHasher, v: int) -> FactHasher = match h {
 /// Appends `FactHasher::write_u64(v)` (`[KIND_U64, le64(v)]`).
 ///
 /// ## Params
-/// - [h]: Owned [FactHasher].
-/// - [v]: Unsigned 64-bit value.
+/// - [h]: Owned [FactHasher]. - [v]: Unsigned 64-bit value.
 ///
 /// ## Returns
 /// Updated [FactHasher].
@@ -165,8 +158,7 @@ local kp_fh_str_bytes(h: FactHasher, raw: [int]) -> FactHasher = match h {
 /// Appends `FactHasher::write_addr(addr)` (`[KIND_DIGEST, 32_bytes]`).
 ///
 /// ## Params
-/// - [h]: Owned [FactHasher].
-/// - [addr]: 32-byte [FactAddr].
+/// - [h]: Owned [FactHasher]. - [addr]: 32-byte [FactAddr].
 ///
 /// ## Returns
 /// Updated [FactHasher].
@@ -215,6 +207,21 @@ i64_canon_signed_bytes_le(small: int) -> [int] {
 /// [FactAddr] for scalars, or `#none` for heap pointers.
 hash_scalar_word(w: Word) -> FactAddr | #none = if word_is_unit(w) {
   fact_hasher_finish(kp_fh_tag(fact_hasher_new(fact_domain_value()), 0))
+} else if word_is_small_str(w) {
+  fact_hasher_finish(
+    kp_fh_vclose(
+      kp_fh_str_bytes(kp_fh_vopen(fact_hasher_new(fact_domain_value()), 5), word_unpack_small_bytes(w)),
+    ),
+  )
+} else if word_is_small_bytes(w) {
+  fact_hasher_finish(
+    kp_fh_vclose(
+      fact_hasher_write_bytes(
+        kp_fh_vopen(fact_hasher_new(fact_domain_value()), 6),
+        word_unpack_small_bytes(w),
+      ),
+    ),
+  )
 } else {
   match word_as_bool(w) {
     #none -> match word_as_int(w) {
@@ -247,9 +254,7 @@ hash_scalar_word(w: Word) -> FactAddr | #none = if word_is_unit(w) {
 /// Iterative hash task mirroring `HashTask`.
 ///
 /// ## Variants
-/// - [#htEnter]: Enter and hash a [Word].
-/// - [#htFinishSeq]: Finalize sequence tag `8` over `count` top results.
-/// - [#htFinishFam]: Finalize sorted family tag `12` over `count` key/val digest pairs.
+/// - [#htEnter]: Hash a [Word]. - [#htFinishSeq]: Finalize tag-8 seq. - [#htFinishFam]: Finalize tag-12 map.
 type HashTask = #htEnter(Word) | #htFinishSeq(int) | #htFinishFam(int);
 
 /// Pushes sequence hashing tasks in reverse order onto [work].
@@ -261,14 +266,6 @@ local push_seq_tasks(items: [Word], work: [HashTask]) -> [HashTask] = loop i {
 }.w;
 
 /// Hashes a `Range` heap slot into a kernel-compatible [FactAddr].
-///
-/// ## Params
-/// - [start_v]: Range start bound.
-/// - [end_v]: Range end bound.
-/// - [flags]: Range flags (`RANGE_FLAG_INCLUSIVE`, `RANGE_FLAG_OPEN`).
-///
-/// ## Returns
-/// Canonical range [FactAddr].
 local hash_range_parts(start_v: int, end_v: int, flags: int) -> FactAddr {
   hh = kp_fh_vopen(fact_hasher_new(fact_domain_value()), 11);
   h_body = if bitAnd(flags, range_flag_open()) != 0 {
@@ -308,9 +305,7 @@ local kp_tree_entries(heap: RtHeap, root: Word) -> [(Word, Word)] = loop {
 /// Traversal frame for zero-closure `PVec` radix and chunk-tree materialization.
 ///
 /// ## Fields
-/// - [is_tree]: `true` for chunk-tree tuple node, `false` for radix-32 `PVecNode`.
-/// - [addr]: 1-based slot address.
-/// - [level]: Radix bit shift (`0` at leaves).
+/// - [is_tree]: Chunk-tree flag. - [addr]: 1-based slot address. - [level]: Radix bit shift.
 struct KpPvecFrame { is_tree: bool, addr: int, level: int }
 
 /// Materializes all UTF-8 bytes of a rope word iteratively in `O(N)`.
@@ -338,8 +333,7 @@ local kp_rope_bytes(heap: RtHeap, root: Word) -> [int] = loop {
 /// Materializes a `PVecRoot` slot into its `[Word]` elements in index order.
 ///
 /// ## Params
-/// - [heap]: Live [RtHeap].
-/// - [slot]: Validated `PVecRoot` [HeapSlot].
+/// - [heap]: Live [RtHeap]. - [slot]: Validated `PVecRoot` [HeapSlot].
 ///
 /// ## Returns
 /// Element [Word] array in exact index order.
@@ -417,8 +411,7 @@ local kp_push_seq_left(heap: RtHeap, node: Word, stack: [int]) -> [int] = loop {
 /// Materializes a `PamSeq` wrapper [slot] into its `[Word]` elements in index order.
 ///
 /// ## Params
-/// - [heap]: Live [RtHeap].
-/// - [slot]: Validated `PamSeq` wrapper [HeapSlot].
+/// - [heap]: Live [RtHeap]. - [slot]: Validated `PamSeq` wrapper [HeapSlot].
 ///
 /// ## Returns
 /// Element [Word] array in exact index order.
@@ -439,10 +432,7 @@ kp_pam_seq_items(heap: RtHeap, slot: HeapSlot) -> [Word] {
 /// Enters one heap word into the iterative kernel-compatible hasher (`enter_hash_heap_word`).
 ///
 /// ## Params
-/// - [heap]: Live [RtHeap].
-/// - [w]: Heap pointer [Word].
-/// - [work]: Work stack.
-/// - [res]: Result digest stack.
+/// - [heap]: Live [RtHeap]. - [w]: Heap pointer [Word]. - [work]: Work stack. - [res]: Result stack.
 ///
 /// ## Returns
 /// `(updated_work, updated_results)` or [#rtErr].
@@ -477,6 +467,17 @@ enter_heap_hash(heap: RtHeap, w: Word, work: [HashTask], res: [FactAddr]) -> ([H
         (push_seq_tasks(kp_pvec_items(heap, slot), work), res)
       } else if tag == obj_tag_pam_seq() {
         (push_seq_tasks(kp_pam_seq_items(heap, slot), work), res)
+      } else if tag == obj_tag_flat_map() {
+        cnt = slot.words.len div 2;
+        w1 = loop i {
+          initial .wk = work.push(#htFinishFam(cnt));
+          while i < cnt;
+          idx = (cnt - 1 - i) * 2;
+          wk' = wk
+            .push(#htEnter(slot.words[idx + 1] else #outOfBounds -> word_unit()))
+            .push(#htEnter(slot.words[idx] else #outOfBounds -> word_unit()));
+        }.wk;
+        (w1, res)
       } else if tag == obj_tag_pmap() || tag == obj_tag_pset() {
         root = slot.words[0] else #outOfBounds -> word_unit();
         es = kp_tree_entries(heap, root);

@@ -14,6 +14,8 @@ import rt.rope.{heap_alloc_rope_str, heap_rope_byte_len, heap_rope_to_string, he
 
 import rt.word.{Word, word_atom, word_unit};
 
+import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
+
 import rt.word_atoms.{
   atom_alloc_failed,
   atom_invalid_utf8,
@@ -103,15 +105,22 @@ local budgeted_rope_str(heap: RtHeap, w: Word) -> Utf8String | #errWord(Word) = 
 ///
 /// ## Returns
 /// Raw byte array (`0..=255`) or failure atom [Word].
-local extract_bytes_word(heap: RtHeap, w: Word) -> [int] | #errWord(Word) = match heap_ptr_of(w) {
-  #rtErr(e) -> #errWord(rt_err_to_word(e)),
-  addr -> match heap_header(heap, w) {
+local extract_bytes_word(heap: RtHeap, w: Word) -> [int] | #errWord(Word) = if word_is_small_bytes(w) {
+  word_unpack_small_bytes(w)
+} else {
+  match heap_ptr_of(w) {
     #rtErr(e) -> #errWord(rt_err_to_word(e)),
-    hdr -> if hdr.tag == obj_tag_bytes_buf() || hdr.tag == obj_tag_bytes_slice() {
-      bs = heap_bytes_slice_from_ptr(heap, addr);
-      match heap_check_budget(heap, bs.len) { #rtErr(e) -> #errWord(rt_err_to_word(e)), (true | false) -> bs }
-    } else { #errWord(word_atom(atom_type_mismatch())) },
-  },
+    addr -> match heap_header(heap, w) {
+      #rtErr(e) -> #errWord(rt_err_to_word(e)),
+      hdr -> if hdr.tag == obj_tag_bytes_buf() || hdr.tag == obj_tag_bytes_slice() {
+        bs = heap_bytes_slice_from_ptr(heap, addr);
+        match heap_check_budget(heap, bs.len) {
+          #rtErr(e) -> #errWord(rt_err_to_word(e)),
+          (true | false) -> bs,
+        }
+      } else { #errWord(word_atom(atom_type_mismatch())) },
+    },
+  }
 };
 
 /// Validates that [w] is a live rope word (typecheck before permission denial).
@@ -122,11 +131,15 @@ local extract_bytes_word(heap: RtHeap, w: Word) -> [int] | #errWord(Word) = matc
 ///
 /// ## Returns
 /// `true` if valid rope, else `#errWord(atom)`.
-local check_rope_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = match heap_header(heap, w) {
-  #rtErr(e) -> #errWord(rt_err_to_word(e)),
-  hdr -> if hdr.tag == obj_tag_rope_leaf() || hdr.tag == obj_tag_rope_concat() { true } else {
-    #errWord(word_atom(atom_type_mismatch()))
-  },
+local check_rope_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = if word_is_small_str(w) {
+  true
+} else {
+  match heap_header(heap, w) {
+    #rtErr(e) -> #errWord(rt_err_to_word(e)),
+    hdr -> if hdr.tag == obj_tag_rope_leaf() || hdr.tag == obj_tag_rope_concat() { true } else {
+      #errWord(word_atom(atom_type_mismatch()))
+    },
+  }
 };
 
 /// Validates that [w] is a live `BytesBuf`/`BytesSlice` word (typecheck before permission denial).
@@ -137,11 +150,15 @@ local check_rope_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = match
 ///
 /// ## Returns
 /// `true` if valid bytes word, else `#errWord(atom)`.
-local check_bytes_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = match heap_header(heap, w) {
-  #rtErr(e) -> #errWord(rt_err_to_word(e)),
-  hdr -> if hdr.tag == obj_tag_bytes_buf() || hdr.tag == obj_tag_bytes_slice() { true } else {
-    #errWord(word_atom(atom_type_mismatch()))
-  },
+local check_bytes_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = if word_is_small_bytes(w) {
+  true
+} else {
+  match heap_header(heap, w) {
+    #rtErr(e) -> #errWord(rt_err_to_word(e)),
+    hdr -> if hdr.tag == obj_tag_bytes_buf() || hdr.tag == obj_tag_bytes_slice() { true } else {
+      #errWord(word_atom(atom_type_mismatch()))
+    },
+  }
 };
 
 /// Appends [src] bytes into [dst] via `O(|src|)` push loop (zero hot-loop `.concat`).
