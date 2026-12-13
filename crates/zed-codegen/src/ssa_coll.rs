@@ -1,15 +1,20 @@
 //! Tuple, array, record, and failure-atom primitive SSA lowering helpers.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::{FuncId as ClifFuncId, Module};
-use zed_rt::tag;
+use zed_rt::{ObjTag, tag};
 use zed_zir::ValueId;
 
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, unbox_from_word};
+use crate::abi_map::{
+    INTERNAL_RESOURCE_TAG, SsaVal, ValRepr, box_to_word, convert_repr, unbox_from_word,
+};
 use crate::closure_gen::pack_words_to_slot;
-use crate::ssa_flat_vec::{emit_array_get_fast, emit_array_len_fast};
+use crate::ssa_flat_vec::{
+    FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, emit_array_get_fast, emit_array_len_fast, guard_step,
+};
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_prim_euclid::emit_atom_is_inline_word;
 
 /// Unboxes an owned runtime-returned [`zed_rt::Word`] into `out_repr`, releasing
 /// any unexpected heap object (such as `#errs(PSet)` from malformed dynamic inputs)
@@ -79,15 +84,13 @@ pub(crate) fn emit_word_seq_alloc<M: Module>(
     SsaVal::Word(res[0], res[1])
 }
 
-pub(crate) fn emit_tuple_get<M: Module>(
+fn emit_tuple_get_slow<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    inputs: &[ValueId],
+    tt: Value,
+    tp: Value,
     idx: u32,
-    out_repr: ValRepr,
     dismantle_take: bool,
-) -> SsaVal {
-    let tup_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
-    let (tt, tp) = box_to_word(&mut fl.builder, tup_val);
+) -> (Value, Value) {
     let idx_v = fl.builder.ins().iconst(types::I64, i64::from(idx));
     let atoms_ptr = fl.atoms_ptr_val();
     let sym = if dismantle_take {
@@ -100,11 +103,70 @@ pub(crate) fn emit_tuple_get<M: Module>(
         .builder
         .ins()
         .call(callee, &[fl.ctx_val, atoms_ptr, tt, tp, idx_v]);
-    let (rt, rp) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
+    let r = fl.builder.inst_results(call);
+    (r[0], r[1])
+}
+
+pub(crate) fn emit_tuple_get<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    idx: u32,
+    out_repr: ValRepr,
+    dismantle_take: bool,
+) -> SsaVal {
+    let tup_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (tt, tp) = box_to_word(&mut fl.builder, tup_val);
+    let byte_off = i32::try_from(idx)
+        .ok()
+        .and_then(|i| i.checked_mul(16))
+        .and_then(|o| o.checked_add(FLAT_DATA_OFF));
+    let Some(off) = byte_off.filter(|_| !dismantle_take) else {
+        let (rt, rp) = emit_tuple_get_slow(fl, tt, tp, idx, dismantle_take);
+        return unbox_owned_word(fl, out_repr, rt, rp);
     };
-    unbox_owned_word(fl, out_repr, rt, rp)
+    let slow_blk = fl.builder.create_block();
+    let merge_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_blk);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.append_block_param(merge_blk, types::I64);
+
+    let is_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, tt, tag::HEAP_PTR as i64);
+    guard_step(&mut fl.builder, is_heap, slow_blk);
+    let non_null = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, tp, 0);
+    guard_step(&mut fl.builder, non_null, slow_blk);
+    let mf = MachMemFlags::trusted();
+    let obj_tag = fl.builder.ins().uload8(types::I64, mf, tp, FLAT_TAG_OFF);
+    let is_tup = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, obj_tag, ObjTag::Tuple as i64);
+    guard_step(&mut fl.builder, is_tup, slow_blk);
+    let len = fl.builder.ins().uload32(mf, tp, FLAT_LEN_OFF);
+    let in_b = fl
+        .builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedGreaterThan, len, i64::from(idx));
+    guard_step(&mut fl.builder, in_b, slow_blk);
+
+    let et = fl.builder.ins().load(types::I64, mf, tp, off);
+    let ep = fl.builder.ins().load(types::I64, mf, tp, off + 8);
+    crate::ssa_stack_fast::emit_tuple_elem_inc_rc(fl, mf, et, ep, merge_blk);
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let (st, sp) = emit_tuple_get_slow(fl, tt, tp, idx, false);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
+
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let ps = fl.builder.block_params(merge_blk);
+    let (mt, mp) = (ps[0], ps[1]);
+    unbox_owned_word(fl, out_repr, mt, mp)
 }
 
 pub(crate) fn emit_array_get<M: Module>(
@@ -248,15 +310,28 @@ pub(crate) fn emit_atom_is<M: Module>(
     out_repr: ValRepr,
 ) -> SsaVal {
     let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
-    let (wt, wp) = box_to_word(&mut fl.builder, val);
-    let id_v = fl.builder.ins().iconst(types::I32, i64::from(atom_id));
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.atom_is, fl.builder.func);
-    let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp, id_v]);
-    let b = fl.builder.inst_results(call)[0];
-    convert_repr(&mut fl.builder, SsaVal::Bool(b), out_repr)
+    let raw_bool = match val {
+        SsaVal::Unit | SsaVal::Bool(_) | SsaVal::I64(_) | SsaVal::F32(_) | SsaVal::F64(_) => {
+            fl.builder.ins().iconst(types::I8, 0)
+        }
+        SsaVal::Atom(p) => fl
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, p, i64::from(atom_id)),
+        SsaVal::Word(wt, wp) if atom_id < INTERNAL_RESOURCE_TAG => {
+            emit_atom_is_inline_word(fl, wt, wp, atom_id)
+        }
+        SsaVal::Word(wt, wp) => {
+            let id_v = fl.builder.ins().iconst(types::I32, i64::from(atom_id));
+            let callee = fl
+                .mctx
+                .clif
+                .declare_func_in_func(fl.mctx.rt.atom_is, fl.builder.func);
+            let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp, id_v]);
+            fl.builder.inst_results(call)[0]
+        }
+    };
+    convert_repr(&mut fl.builder, SsaVal::Bool(raw_bool), out_repr)
 }
 
 pub(crate) fn emit_is_any_atom<M: Module>(

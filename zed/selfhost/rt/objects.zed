@@ -132,3 +132,28 @@ local word_seq_items(heap: RtHeap, w: Word, expected: int) -> [Word] | RtError =
 /// ## Returns
 /// Array element words, or [#rtErr].
 heap_array_items(heap: RtHeap, w: Word) -> [Word] | RtError = word_seq_items(heap, w, obj_tag_array());
+
+/// Allocates an immutable `Tuple` taking ownership of caller-owned [items] without redundant RC churn.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Caller-owned tuple elements whose ownership transfers directly into the tuple.
+///
+/// ## Returns
+/// Pair `(updated_heap, tuple_word)`, or [#rtErr].
+heap_alloc_tuple_moving(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | RtError = match validate_words(
+  heap,
+  items,
+) {
+  #rtErr(e) -> #rtErr(e),
+  _ -> match len_to_u32(items.len) {
+    #rtErr(e) -> #rtErr(e),
+    len32 -> {
+      hdr = rc_header_new(obj_tag_tuple(), 0, 0, len32, len32, 0);
+      match heap_alloc_raw(heap, hdr, items, [], []) {
+        #rtErr(e) -> #rtErr(e),
+        (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+      }
+    },
+  },
+};

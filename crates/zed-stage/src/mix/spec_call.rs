@@ -11,6 +11,7 @@ use zed_zir::{ApplyTarget, EdgeFact, FuncId, NodeId, RegionId, ValueId};
 use crate::memo::{CacheInsertRequest, MixL1Key};
 use crate::mix::engine::{MixEngine, MixRegionWork, MixWorkItem, NODE_ARENA_BYTES};
 use crate::mix::local_hash::{extract_pure_const_body, hash_specialized_body, project_spec_params};
+use crate::mix::loop_guard::widen_mix_self_varying_loop_args;
 use crate::mix::structured_par::spec_signatures_compatible;
 use crate::residual_topo::find_region_return_span;
 use crate::spec::SpecArg;
@@ -113,7 +114,8 @@ impl MixEngine<'_> {
         out_facts: &[EdgeFact],
         span: Span,
     ) -> bool {
-        let raw_args = self.build_call_spec_args(old_ins);
+        let mut raw_args = self.build_call_spec_args(old_ins);
+        widen_mix_self_varying_loop_args(self.src, callee, &mut raw_args);
         let mut args = self.apply_recursive_widening(callee, raw_args);
         if args.iter().all(SpecArg::is_dynamic) {
             let base = self

@@ -25,12 +25,22 @@ static NEVER_CANCELLED_FLAG: AtomicBool = AtomicBool::new(false);
 /// Default maximum call-frame nesting depth before returning `#stackOverflow`.
 pub const DEFAULT_STACK_LIMIT: u32 = 4_096;
 
+/// Byte offset of `StackGuard::depth` inside [`RtContext`].
+pub const STACK_DEPTH_OFF: usize = 0;
+/// Byte offset of `StackGuard::fast_limit` inside [`RtContext`].
+pub const STACK_FAST_LIMIT_OFF: usize = 4;
+/// Byte offset of `StackGuard::peak` inside [`RtContext`].
+pub const STACK_PEAK_OFF: usize = 12;
+
 /// Explicit recursion depth guard returning `#stackOverflow` instead of crashing.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StackGuard {
     depth: u32,
+    fast_limit: u32,
     limit: u32,
     peak: u32,
+    fast_disabled: bool,
 }
 
 impl Default for StackGuard {
@@ -45,8 +55,10 @@ impl StackGuard {
     pub const fn new(limit: u32) -> Self {
         Self {
             depth: 0,
+            fast_limit: limit,
             limit,
             peak: 0,
+            fast_disabled: false,
         }
     }
 
@@ -55,40 +67,37 @@ impl StackGuard {
     pub const fn depth(&self) -> u32 {
         self.depth
     }
-
     /// Configured maximum call depth.
     #[must_use]
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
     /// Peak depth reached during this context's lifetime.
     #[must_use]
     pub const fn peak(&self) -> u32 {
         self.peak
     }
-
     /// Updates the maximum allowed depth.
     pub fn set_limit(&mut self, limit: u32) {
         self.limit = limit;
+        self.fast_limit = if self.fast_disabled { 0 } else { limit };
     }
-
+    pub(crate) fn set_fast_disabled(&mut self, disabled: bool) {
+        self.fast_disabled = disabled;
+        self.fast_limit = if disabled { 0 } else { self.limit };
+    }
     /// Enters one call frame, returning `Err(Word::atom(STACK_OVERFLOW))` if the
     /// configured depth limit would be exceeded.
     pub fn enter(&mut self) -> Result<(), Word> {
-        let Some(next) = self.depth.checked_add(1) else {
-            return Err(Word::atom(builtin_atom::STACK_OVERFLOW));
-        };
-        if next > self.limit {
-            return Err(Word::atom(builtin_atom::STACK_OVERFLOW));
-        }
+        let next = self
+            .depth
+            .checked_add(1)
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| Word::atom(builtin_atom::STACK_OVERFLOW))?;
         self.depth = next;
-        if next > self.peak {
-            self.peak = next;
-        }
+        self.peak = self.peak.max(next);
         Ok(())
     }
-
     /// Leaves one call frame (saturating at zero).
     pub fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
@@ -133,11 +142,12 @@ pub(crate) type ParFoldSchedSlot = Option<Box<dyn ErasedSubsystem<(usize, Heartb
 /// Contains the precise RC [`RtHeap`], guarded [`StackGuard`], [`LimitTracker`],
 /// and optional capability-enforcing [`RtPortHost`] with zero hidden global or
 /// thread-local state.
+#[repr(C)]
 pub struct RtContext {
+    /// Recursion depth guard (pinned at offset `0` for inline `stack_enter`/`stack_leave`).
+    pub stack: StackGuard,
     /// Precise RC heap with Perceus reuse accounting.
     pub heap: RtHeap,
-    /// Recursion depth guard.
-    pub stack: StackGuard,
     /// Deterministic resource limit tracker (`MainLimits`).
     pub limits: LimitTracker,
     /// Active `@fuel(n)` SCC scope stack for re-entrant closure/callback calls.
@@ -308,6 +318,7 @@ impl RtContext {
     /// Replaces the active cooperative [`CancelToken`] attached to this context,
     /// returning the previous token (if any).
     pub fn set_cancel_token(&mut self, token: Option<CancelToken>) -> Option<CancelToken> {
+        self.stack.set_fast_disabled(token.is_some());
         std::mem::replace(&mut self.cancel_token, token)
     }
 
@@ -411,7 +422,6 @@ impl RtContext {
     pub fn set_rpc_client(&mut self, client: Box<dyn crate::abi_rpc_split::RtRpcClient>) {
         self.rpc_client = Some(client);
     }
-
     /// Exclusive view of the attached auto-split RPC client transport, if any.
     #[must_use]
     pub fn rpc_client_mut(
@@ -419,7 +429,6 @@ impl RtContext {
     ) -> Option<&mut (dyn crate::abi_rpc_split::RtRpcClient + 'static)> {
         self.rpc_client.as_deref_mut()
     }
-
     /// Detaches and returns the attached auto-split RPC client transport, if any.
     pub fn take_rpc_client(&mut self) -> Option<Box<dyn crate::abi_rpc_split::RtRpcClient>> {
         self.rpc_client.take()
@@ -444,52 +453,48 @@ impl RtContext {
     pub fn has_pmu_cap(&self) -> bool {
         self.ports.as_ref().is_some_and(|h| h.caps().pmu)
     }
-
+    fn require_pmu_cap(&self) -> Result<(), PmuError> {
+        self.has_pmu_cap()
+            .then_some(())
+            .ok_or(PmuError::Unavailable)
+    }
     /// Opens a capability-gated hardware PMU instruction counter on this context.
     pub fn pmu_open(&mut self) -> Result<i64, PmuError> {
-        if !self.has_pmu_cap() {
-            return Err(PmuError::Unavailable);
-        }
+        self.require_pmu_cap()?;
         self.pmu.open()
     }
-
     /// Resets and enables PMU counter `handle` after verifying `PortCaps::pmu`.
     pub fn pmu_start(&mut self, handle: i64) -> Result<(), PmuError> {
-        if !self.has_pmu_cap() {
-            return Err(PmuError::Unavailable);
-        }
+        self.require_pmu_cap()?;
         self.pmu.start(handle)
     }
-
     /// Disables and reads validated `(count, time_enabled, time_running)` from `handle`.
     pub fn pmu_stop_read(&mut self, handle: i64) -> Result<PmuReading, PmuError> {
-        if !self.has_pmu_cap() {
-            return Err(PmuError::Unavailable);
-        }
+        self.require_pmu_cap()?;
         self.pmu.stop_read(handle)
     }
-
     /// Closes PMU counter `handle` idempotently after verifying `PortCaps::pmu`.
     pub fn pmu_close(&mut self, handle: i64) -> Result<(), PmuError> {
-        if !self.has_pmu_cap() {
-            return Err(PmuError::Unavailable);
-        }
+        self.require_pmu_cap()?;
         self.pmu.close(handle)
     }
-
     /// Returns cumulative allocated heap bytes after verifying `PortCaps::pmu`.
     pub fn heap_alloc_bytes(&self) -> Result<u64, PmuError> {
-        if !self.has_pmu_cap() {
-            return Err(PmuError::Unavailable);
-        }
+        self.require_pmu_cap()?;
         Ok(self.heap.total_alloc_bytes())
     }
-
     /// Returns live RC heap object count after verifying `PortCaps::pmu`.
     pub fn heap_live_objects(&self) -> Result<u64, PmuError> {
-        if !self.has_pmu_cap() {
-            return Err(PmuError::Unavailable);
-        }
+        self.require_pmu_cap()?;
         Ok(self.heap.live_objects())
     }
 }
+
+const _: () = {
+    assert!(
+        std::mem::offset_of!(RtContext, stack) == 0
+            && std::mem::offset_of!(StackGuard, depth) == STACK_DEPTH_OFF
+            && std::mem::offset_of!(StackGuard, fast_limit) == STACK_FAST_LIMIT_OFF
+            && std::mem::offset_of!(StackGuard, peak) == STACK_PEAK_OFF
+    );
+};

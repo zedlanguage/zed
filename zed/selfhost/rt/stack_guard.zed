@@ -4,6 +4,24 @@ import rt.word.{Word, word_atom};
 
 import rt.word_atoms.{atom_stack_overflow, u32_max};
 
+/// Byte offset of `StackGuard::depth` (`u32`) inside `RtContext`.
+///
+/// ## Returns
+/// Exact `#[repr(C)]` field offset `0`.
+stack_depth_off() -> int = 0;
+
+/// Byte offset of `StackGuard::fast_limit` (`u32`) inside `RtContext`.
+///
+/// ## Returns
+/// Exact `#[repr(C)]` field offset `4`.
+stack_fast_limit_off() -> int = 4;
+
+/// Byte offset of `StackGuard::peak` (`u32`) inside `RtContext`.
+///
+/// ## Returns
+/// Exact `#[repr(C)]` field offset `12`.
+stack_peak_off() -> int = 12;
+
 /// Explicit recursion depth guard returning `#stackOverflow` instead of crashing.
 ///
 /// ## Fields
@@ -20,6 +38,18 @@ struct StackGuard { depth: int, limit: int, peak: int }
 /// ## Returns
 /// Fresh [StackGuard] at depth `0`.
 stack_guard_new(limit: int) -> StackGuard = StackGuard(depth: 0, limit:, peak: 0);
+
+/// Computes the effective inline fast-path limit for [guard] given [fast_disabled].
+///
+/// ## Params
+/// - [guard]: Current [StackGuard].
+/// - [fast_disabled]: `true` when a cooperative `CancelToken` is active on `RtContext`.
+///
+/// ## Returns
+/// `0` when [fast_disabled] is `true` (forcing the slow C-ABI check), otherwise `guard.limit`.
+stack_guard_fast_limit(guard: StackGuard, fast_disabled: bool) -> int = if fast_disabled { 0 } else {
+  guard.limit
+};
 
 /// Enters one call frame, returning `(updated_guard, word_atom(0))` on success or `(guard, #stackOverflow)`
 /// if `depth + 1 > limit` or `u32` overflow occurs.

@@ -134,6 +134,7 @@ pub struct RtHeap {
     atomic_freed_objects: AtomicU64,
     pub(crate) atomic_freed_bytes: AtomicU64,
     pub(crate) retire: RetireQueue,
+    pub(crate) tuple2_free: IntrusiveDropQueue,
     pub(crate) retire_quantum: usize,
     pub(crate) resources: Option<Box<crate::abi_resource::RtResourceTable>>,
     _not_send_sync: PhantomData<*mut RcHeader>,
@@ -159,6 +160,7 @@ impl RtHeap {
             atomic_freed_objects: AtomicU64::new(0),
             atomic_freed_bytes: AtomicU64::new(0),
             retire: RetireQueue::new(),
+            tuple2_free: IntrusiveDropQueue::new(),
             retire_quantum: 0,
             resources: None,
             _not_send_sync: PhantomData,
@@ -395,18 +397,25 @@ impl RtHeap {
         let layout = object_layout(hdr.tag, hdr.cap)?;
         let size_u64 = layout.size() as u64;
         let cur_live = self.budget_check_with_retire_relief(layout.size())?;
-        #[expect(
-            unsafe_code,
-            reason = "allocating a single contiguous [RcHeader | payload] block from global allocator"
-        )]
-        // SAFETY: `layout` has non-zero size (`>= 24`) and valid power-of-two alignment `8`.
-        let raw = unsafe { alloc(layout) };
-        let Some(nn_u8) = NonNull::new(raw) else {
-            return Err(RtError::OutOfMemory {
-                bytes: layout.size(),
-            });
+        let ptr = if hdr.tag == ObjTag::Tuple
+            && hdr.cap == 2
+            && let Some(recycled) = self.tuple2_free.pop_dead()
+        {
+            recycled
+        } else {
+            #[expect(
+                unsafe_code,
+                reason = "allocating a single contiguous [RcHeader | payload] block from global allocator"
+            )]
+            // SAFETY: `layout` has non-zero size (`>= 24`) and valid power-of-two alignment `8`.
+            let raw = unsafe { alloc(layout) };
+            let Some(nn_u8) = NonNull::new(raw) else {
+                return Err(RtError::OutOfMemory {
+                    bytes: layout.size(),
+                });
+            };
+            nn_u8.cast::<RcHeader>()
         };
-        let ptr = nn_u8.cast::<RcHeader>();
         #[expect(
             unsafe_code,
             reason = "initializing newly allocated RcHeader at start of freshly allocated block"
@@ -475,5 +484,15 @@ impl RtHeap {
         write_payload(fresh);
         self.release_live(old);
         Ok(Self::word_from_ptr(fresh))
+    }
+}
+
+impl Drop for RtHeap {
+    fn drop(&mut self) {
+        if let Ok(layout) = object_layout(ObjTag::Tuple, 2) {
+            while let Some(ptr) = self.tuple2_free.pop_dead() {
+                crate::iter_drop_raw::dealloc_dead_node(ptr, layout);
+            }
+        }
     }
 }

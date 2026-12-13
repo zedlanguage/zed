@@ -104,6 +104,14 @@ impl RtHeap {
         self.alloc_tuple_inner(items)
     }
 
+    /// Allocates an immutable fixed-length tuple moving ownership of `items` directly.
+    ///
+    /// # Safety
+    /// Every heap-pointer [`Word`] in `items` must be an owned reference belonging to `self`.
+    pub unsafe fn alloc_tuple_moving(&mut self, items: &[Word]) -> Result<Word, RtError> {
+        self.alloc_tuple_moving_inner(items)
+    }
+
     /// Allocates an immutable flat array retaining every element in `items`.
     ///
     /// # Safety

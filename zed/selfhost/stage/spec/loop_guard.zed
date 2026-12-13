@@ -1,0 +1,52 @@
+//! Mirrors: crates/zed-stage/src/spec/loop_guard.rs
+
+/// Returns `true` when a self-recursive function meets the non-trivial loop threshold (`arity >= 6` or
+/// `arity >= 4 && body_size >= 40`) so specializing on self-varying parameters would split a single
+/// self-tail-recursive loop into mutual recursion.
+///
+/// ## Params
+/// - [arity]: Parameter count of the candidate function.
+/// - [body_size]: AST expression count (in `spec`) or ZIR node count (in `mix`).
+/// - [has_self_call]: `true` when the function body contains a direct self-call.
+///
+/// ## Returns
+/// `true` iff self-varying loop parameters should be widened on dynamic calls.
+is_nontrivial_self_loop(arity: int, body_size: int, has_self_call: bool) -> bool = has_self_call
+  && (arity >= 6 || arity >= 4 && body_size >= 40);
+
+/// Widens self-varying parameter slots to `false` (dynamic) when [is_static] contains at least one dynamic
+/// argument and the callee satisfies [is_nontrivial_self_loop].
+///
+/// ## Params
+/// - [is_static]: Per-parameter staticness flags from the call site (`true` = static, `false` = dynamic).
+/// - [varying]: Per-parameter self-variation flags (`true` = parameter changes across self-calls).
+/// - [body_size]: AST expression count or ZIR node count of the callee.
+/// - [has_self_call]: `true` when the callee calls itself directly.
+///
+/// ## Returns
+/// Updated per-parameter staticness flags preserving loop-invariant static parameters while widening
+/// self-varying accumulators and state-machine flags to dynamic.
+widen_self_varying_static_mask(
+  is_static: [bool],
+  varying: [bool],
+  body_size: int,
+  has_self_call: bool,
+) -> [bool] {
+  arity = is_static.len;
+  has_dyn = loop i {
+    initial .found = false;
+    while i < arity && !found;
+    if !(is_static[i] else #outOfBounds -> false) {
+      found' = true;
+    };
+  }.found;
+  if !has_dyn || !is_nontrivial_self_loop(arity, body_size, has_self_call) { is_static } else {
+    loop i {
+      initial .out: [bool] = [];
+      while i < arity;
+      st = is_static[i] else #outOfBounds -> false;
+      vr = varying[i] else #outOfBounds -> false;
+      out' = out.push(st && !vr);
+    }.out
+  }
+}

@@ -30,6 +30,32 @@ impl RtHeap {
         self.alloc_word_seq(ObjTag::Tuple, items)
     }
 
+    /// Allocates an immutable [`ObjTag::Tuple`] taking direct ownership of already-owned
+    /// `items` without an `inc_rc` + `dec_rc` round-trip (releasing `items` on error).
+    pub(crate) fn alloc_tuple_moving_inner(&mut self, items: &[Word]) -> Result<Word, RtError> {
+        let res = (|| {
+            self.validate_words(items)?;
+            let len_u32 = len_to_u32(items.len())?;
+            let ptr = self.alloc_raw(RcHeader {
+                refcount: std::sync::atomic::AtomicU64::new(1),
+                tag: ObjTag::Tuple,
+                aux: 0,
+                flags: 0,
+                len: len_u32,
+                cap: len_u32,
+                reserved: 0,
+            })?;
+            Self::write_words_at(ptr, items);
+            Ok(Self::word_from_ptr(ptr))
+        })();
+        if res.is_err() {
+            for &w in items {
+                self.release_live(w);
+            }
+        }
+        res
+    }
+
     /// Allocates a flat [`ObjTag::Array`] copying `items` and retaining every
     /// heap child reference.
     pub(crate) fn alloc_array_inner(&mut self, items: &[Word]) -> Result<Word, RtError> {

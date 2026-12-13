@@ -20,6 +20,7 @@ use crate::eval_r1::PureFnTable;
 use crate::spec::const_eval::SpecBudget;
 use crate::spec::crypto::scan_crypto_info;
 use crate::spec::eval::{EvalBodyOut, EvalEnv, LiveCallSite, eval_specialized_body};
+use crate::spec::loop_guard::widen_self_varying_loop_args;
 use crate::spec::mask::{collect_unit_fns, compute_spec_masks, index_binders};
 use crate::spec::{
     SpecArg, SpecConfig, SpecFallbackReason, SpecId, SpecKey, SpecMask, SpecOutcome,
@@ -331,6 +332,7 @@ impl SpecEngine<'_> {
             return SpecId::Base(callee_def);
         }
         let mut proj = mask.project(raw_args);
+        widen_self_varying_loop_args(&self.env, callee_def, raw_args, &mut proj);
         if proj.iter().all(SpecArg::is_dynamic) {
             return SpecId::Base(callee_def);
         }

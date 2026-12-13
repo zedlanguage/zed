@@ -22,6 +22,7 @@ mod eval;
 mod eval_call;
 mod eval_ctrl;
 mod eval_facts;
+mod loop_guard;
 mod mask;
 mod mask_flow;
 mod solve;

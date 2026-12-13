@@ -1,0 +1,145 @@
+//! Mirrors: crates/zed-codegen/src/ssa_stack_fast.rs
+
+import codegen.s3_core.abi.{SsaVal};
+
+import codegen.s3_core.clif_ir.{IrFunc, ir_emit1, ir_emit_inst, ir_iconst};
+
+import rt.stack_guard.{stack_depth_off, stack_fast_limit_off, stack_peak_off};
+
+import rt.word_atoms.{tag_atom, tag_heap_ptr, tag_int};
+
+/// Returns `true` when [d] is a strictly positive power of two (`d > 0 && (d & (d - 1)) == 0`).
+///
+/// ## Params
+/// - [d]: Candidate constant integer divisor.
+///
+/// ## Returns
+/// `true` iff [d] is a positive power of two.
+is_pos_pow2_i64(d: int) -> bool = d > 0 && bitAnd(d, d - 1) == 0;
+
+/// Returns the base-2 exponent `k` for a positive power-of-two integer [d] (`2^k == d`).
+///
+/// ## Params
+/// - [d]: Positive power-of-two integer.
+///
+/// ## Returns
+/// Exact non-negative shift count `k`.
+pow2_shift_i64(d: int) -> int = loop _step {
+  initial .v = d;
+  initial .k = 0;
+  while v > 1;
+  v' = v div 2;
+  k' = k + 1;
+}.k;
+
+/// Emits single-op Euclidean `div`/`mod` strength reduction for a positive power-of-two constant [d].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [is_div]: `true` for Euclidean `div` (`sshr_imm`), `false` for Euclidean `mod` (`band_imm`).
+/// - [a_reg]: Dividend `i64` SSA register.
+/// - [d]: Positive power-of-two constant divisor.
+///
+/// ## Returns
+/// Pair `(updated_func, result_reg)`.
+emit_pow2_euclid_ir(f: IrFunc, is_div: bool, a_reg: int, d: int) -> (IrFunc, int) = if is_div {
+  shift = pow2_shift_i64(d);
+  if shift == 0 then (f, a_reg) else ir_emit1(f, "sshr_imm", #i64, [a_reg], shift, "")
+} else {
+  mask = d - 1;
+  if mask == 0 then ir_iconst(f, #i64, 0) else ir_emit1(f, "band_imm", #i64, [a_reg], mask, "")
+};
+
+/// Emits an inline `StackGuard::enter` fast-path check against `fast_limit` at offset `4` of [ctx_reg].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ctx_reg]: Pointer register to `RtContext`.
+///
+/// ## Returns
+/// Pair `(updated_func, fast_ok_bool_reg)`.
+emit_stack_enter_fast_ir(f: IrFunc, ctx_reg: int) -> (IrFunc, int) {
+  (f1, depth) = ir_emit1(f, "load", #i32, [ctx_reg], stack_depth_off(), "trusted");
+  (f2, lim) = ir_emit1(f1, "load", #i32, [ctx_reg], stack_fast_limit_off(), "trusted");
+  (f3, ok) = ir_emit1(f2, "icmp", #i8, [depth, lim], 0, "ult");
+  (f4, next) = ir_emit1(f3, "iadd_imm", #i32, [depth], 1, "");
+  (f5, _s1) = ir_emit_inst(f4, "store", #i32, [next, ctx_reg], stack_depth_off(), "trusted", 0);
+  (f6, peak) = ir_emit1(f5, "load", #i32, [ctx_reg], stack_peak_off(), "trusted");
+  (f7, gt) = ir_emit1(f6, "icmp", #i8, [next, peak], 0, "ugt");
+  (f8, np) = ir_emit1(f7, "select", #i32, [gt, next, peak], 0, "");
+  (f9, _s2) = ir_emit_inst(f8, "store", #i32, [np, ctx_reg], stack_peak_off(), "trusted", 0);
+  (f9, ok)
+}
+
+/// Emits a branchless inline `StackGuard::leave` (`depth = saturating_sub(depth, 1)`) on [ctx_reg].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [ctx_reg]: Pointer register to `RtContext`.
+///
+/// ## Returns
+/// Updated [IrFunc].
+emit_stack_leave_inline_ir(f: IrFunc, ctx_reg: int) -> IrFunc {
+  (f1, depth) = ir_emit1(f, "load", #i32, [ctx_reg], stack_depth_off(), "trusted");
+  (f2, nz) = ir_emit1(f1, "icmp_imm", #i8, [depth], 0, "ne");
+  (f3, dec) = ir_emit1(f2, "iadd_imm", #i32, [depth], -1, "");
+  (f4, next) = ir_emit1(f3, "select", #i32, [nz, dec, depth], 0, "");
+  (f5, _s) = ir_emit_inst(f4, "store", #i32, [next, ctx_reg], stack_depth_off(), "trusted", 0);
+  f5
+}
+
+/// Emits an inline `AtomIs(tag_id)` check handling both immediate `tag::ATOM` and heap `AtomPayload`.
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [wt]: Boxed `Word` tag register.
+/// - [wp]: Boxed `Word` payload register.
+/// - [tag_id]: Expected atom symbol ID.
+///
+/// ## Returns
+/// Pair `(updated_func, is_match_bool_reg)`.
+emit_atom_is_inline_ir(f: IrFunc, wt: int, wp: int, tag_id: int) -> (IrFunc, int) {
+  (f1, is_atom) = ir_emit1(f, "icmp_imm", #i8, [wt], tag_atom(), "eq");
+  (f2, is_heap) = ir_emit1(f1, "icmp_imm", #i8, [wt], tag_heap_ptr(), "eq");
+  (f3, pay_eq) = ir_emit1(f2, "icmp_imm", #i8, [wp], tag_id, "eq");
+  (f4, imm_hit) = ir_emit1(f3, "band", #i8, [is_atom, pay_eq], 0, "");
+  (f5, _keep) = ir_emit1(f4, "bor", #i8, [imm_hit, is_heap], 0, "");
+  (f5, imm_hit)
+}
+
+/// Emits an inline `tag::INT` overflow-checked `Add`/`Sub` fast path for boxed integer [lhs] and [rhs].
+///
+/// ## Params
+/// - [f]: Function builder.
+/// - [is_add]: `true` for `sadd_overflow`, `false` for `ssub_overflow`.
+/// - [lhs]: Left operand SSA value (`#wordReg` or `#i64Reg`).
+/// - [rhs]: Right operand SSA value (`#wordReg` or `#i64Reg`).
+///
+/// ## Returns
+/// `#some((updated_func, tag_ok_reg, res_word))` when eligible, or `#none`.
+emit_boxed_int_add_sub_ir(f: IrFunc, is_add: bool, lhs: SsaVal, rhs: SsaVal) -> #none
+  | #some((IrFunc, int, SsaVal)) {
+  match lhs {
+    #wordReg(ta, pa) -> match rhs {
+      #i64Reg(pb) -> {
+        (f1, ok) = ir_emit1(f, "icmp_imm", #i8, [ta], tag_int(), "eq");
+        mnem = if is_add then "sadd_overflow" else "ssub_overflow";
+        (f2, rs) = ir_emit_inst(f1, mnem, #i64, [pa, pb], 0, "", 2);
+        (f3, itag) = ir_iconst(f2, #i64, tag_int());
+        #some((f3, ok, #wordReg(itag, rs[0] else #outOfBounds -> 0)))
+      },
+      #wordReg(tb, pb) -> {
+        (f1, da) = ir_emit1(f, "bxor_imm", #i64, [ta], tag_int(), "");
+        (f2, db) = ir_emit1(f1, "bxor_imm", #i64, [tb], tag_int(), "");
+        (f3, both) = ir_emit1(f2, "bor", #i64, [da, db], 0, "");
+        (f4, ok) = ir_emit1(f3, "icmp_imm", #i8, [both], 0, "eq");
+        mnem = if is_add then "sadd_overflow" else "ssub_overflow";
+        (f5, rs) = ir_emit_inst(f4, mnem, #i64, [pa, pb], 0, "", 2);
+        (f6, itag) = ir_iconst(f5, #i64, tag_int());
+        #some((f6, ok, #wordReg(itag, rs[0] else #outOfBounds -> 0)))
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  }
+}

@@ -108,11 +108,7 @@ pub(crate) fn finish_top_func_body<M: Module>(
         emit_tail_borrowed_exit_drops(&mut fl);
         finish_top_frame_and_fuel(&mut fl, body, &results, result_reprs, needs_stack_guard);
         if needs_stack_guard {
-            let leave = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.stack_leave, fl.builder.func);
-            fl.builder.ins().call(leave, &[fl.ctx_val]);
+            crate::ssa_stack_fast::emit_stack_leave_inline(&mut fl.builder, fl.ctx_val);
         }
         crate::ssa_memo::emit_memo_epilogue(&mut fl, &results, result_reprs);
         let mut ret_raw = Vec::new();
@@ -230,20 +226,14 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
     val_map: &FuncValMap,
     guard_mask: PrologueGuardMask,
 ) {
-    let enter_fn = mctx
-        .clif
-        .declare_func_in_func(mctx.rt.stack_enter, builder.func);
-    let call = builder.ins().call(enter_fn, &[ctx_val]);
-    let (st, sp) = {
-        let r = builder.inst_results(call);
-        (r[0], r[1])
-    };
-    let ok = builder.ins().icmp_imm_s(IntCC::Equal, st, tag::UNIT as i64);
-    let (body_blk, ovf_blk) = (builder.create_block(), builder.create_block());
-    builder.ins().brif(ok, body_blk, &[], ovf_blk, &[]);
+    let (body_blk, ovf_blk) = crate::ssa_stack_fast::emit_stack_enter_fast(mctx, builder, ctx_val);
 
     builder.switch_to_block(ovf_blk);
     builder.seal_block(ovf_blk);
+    let (st, sp) = {
+        let ps = builder.block_params(ovf_blk);
+        (ps[0], ps[1])
+    };
     let rest_guard = match guard_mask {
         PrologueGuardMask::Restitute(mv, om) => Some((mv, om)),
         PrologueGuardMask::None | PrologueGuardMask::TailBorrow(_, _) => None,

@@ -153,9 +153,7 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_new_owned(
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
             return Word::atom(at.type_mismatch);
         };
-        let out = or_atom(c.heap.alloc_tuple(items), at.alloc_failed);
-        release_items(c, items);
-        out
+        or_atom(c.heap.alloc_tuple_moving(items), at.alloc_failed)
     }
 }
 

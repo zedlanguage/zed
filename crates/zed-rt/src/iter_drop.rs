@@ -93,10 +93,13 @@ pub struct DropTelemetry {
     pub max_outer_depth: u8,
 }
 
+const TUPLE2_FREE_CAP: usize = 65_536;
+const TUPLE2_BYTES: usize = crate::heap_raw::HEADER_SIZE + 2 * std::mem::size_of::<Word>();
 trait DropBackend {
     fn dec_to_dead(&mut self, ptr: NonNull<RcHeader>) -> Result<Option<(ObjTag, Layout)>, RtError>;
     fn record_free(&mut self, bytes: u64);
     fn on_resource_dead(&self, ptr: NonNull<RcHeader>);
+    fn free_dead_node(&mut self, ptr: NonNull<RcHeader>, tag: ObjTag, layout: Layout);
 }
 
 struct MutDropBackend<'a>(&'a mut RtHeap);
@@ -116,6 +119,18 @@ impl DropBackend for MutDropBackend<'_> {
     fn on_resource_dead(&self, ptr: NonNull<RcHeader>) {
         self.0.finalize_dead_resource_ptr(ptr);
     }
+
+    #[inline]
+    fn free_dead_node(&mut self, ptr: NonNull<RcHeader>, tag: ObjTag, layout: Layout) {
+        let recycle = tag == ObjTag::Tuple
+            && layout.size() == TUPLE2_BYTES
+            && self.0.tuple2_free.len() < TUPLE2_FREE_CAP;
+        if recycle {
+            self.0.tuple2_free.push_dead(ptr);
+        } else {
+            dealloc_dead_node(ptr, layout);
+        }
+    }
 }
 
 struct AtomicDropBackend<'a>(&'a RtHeap);
@@ -134,6 +149,11 @@ impl DropBackend for AtomicDropBackend<'_> {
     #[inline]
     fn on_resource_dead(&self, ptr: NonNull<RcHeader>) {
         self.0.finalize_dead_resource_ptr(ptr);
+    }
+
+    #[inline]
+    fn free_dead_node(&mut self, ptr: NonNull<RcHeader>, _tag: ObjTag, layout: Layout) {
+        dealloc_dead_node(ptr, layout);
     }
 }
 
@@ -253,7 +273,7 @@ fn drop_frame<B: DropBackend>(
                 if kind == ObjTag::AtomPayload {
                     backend.on_resource_dead(ptr);
                 }
-                dealloc_dead_node(ptr, layout);
+                backend.free_dead_node(ptr, kind, layout);
                 backend.record_free(bytes);
                 telemetry.freed_objects += 1;
                 telemetry.freed_bytes += bytes;
@@ -265,7 +285,7 @@ fn drop_frame<B: DropBackend>(
             } => {
                 let res =
                     visit_indexed_children(backend, ptr, idx_kind, len, &mut frame, telemetry);
-                dealloc_dead_node(ptr, layout);
+                backend.free_dead_node(ptr, kind, layout);
                 backend.record_free(bytes);
                 telemetry.freed_objects += 1;
                 telemetry.freed_bytes += bytes;
