@@ -315,6 +315,7 @@ fn zed_threads_precedence_clamping_and_zero_pool_single_thread_execution() -> Te
 
 #[test]
 fn tiled_wavefront_bit_identity_across_workers_tiles_and_degenerate_dims() -> TestResult {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Degenerate & tiny dimensions: 0x0, 0x17, 17x0, 1x1, 1x300, 300x1, 40x60, 255x255.
     let small_cases: &[(usize, usize)] = &[
         (0, 0),
@@ -406,6 +407,7 @@ fn tiled_wavefront_bit_identity_across_workers_tiles_and_degenerate_dims() -> Te
 
 #[test]
 fn tiled_wavefront_cabi_parity_failure_precedence_and_negative_controls() -> TestResult {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. TileSpec / TileGridLayout negative controls & boundary cell accounting.
     assert!(matches!(
         TileSpec::new(0, 16),
@@ -798,6 +800,7 @@ fn tiled_wavefront_cabi_parity_failure_precedence_and_negative_controls() -> Tes
 
 #[test]
 fn tiled_wavefront_subquadratic_boundary_memory_and_zero_alloc_subquantum() -> TestResult {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Sub-quantum 255 x 255 = 65_025 < 65_536 allocates 0 bytes (zero scheduler, zero heap)!
     let a_sub = gen_bytes(255, 17);
     let b_sub = gen_bytes(255, 31);
@@ -913,6 +916,7 @@ fn tiled_wavefront_subquadratic_boundary_memory_and_zero_alloc_subquantum() -> T
 
 #[test]
 fn tiled_wavefront_multicore_4_vs_1_worker_wall_time_speedup_4096x4096() -> TestResult {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let n = 4096usize;
     let a = gen_bytes(n, 42);
     let b = gen_bytes(n, 1337);

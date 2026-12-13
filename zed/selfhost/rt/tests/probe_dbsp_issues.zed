@@ -1,4 +1,5 @@
-//! Differential probe support for the Rust runtime oracle (`ZedPL/zedc#7`, `ZedPL/zedc#8`). This module has
+//! Differential probe support for the Rust runtime oracle.
+//! Covers `ZedPL/zedc#7` and `ZedPL/zedc#8` DBSP plans and mutable-edge reachability. This module has
 //! no production counterpart.
 
 import rt.dbsp.{DbspError};
