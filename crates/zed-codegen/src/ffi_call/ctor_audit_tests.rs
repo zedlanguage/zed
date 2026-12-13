@@ -247,4 +247,154 @@ fn unix_archive_and_path_audit_and_malformed_fail_closed() {
         )
         .is_err()
     );
+    assert!(
+        audit_ffi_library_path(
+            Path::new("/nonexistent_zed_ctor_lib.so"),
+            &CtorAuditPolicy::strict()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn covers_elf_be_phdr_dynamic_tags_and_ar_error_paths() {
+    // Big-endian ELF64 with PT_DYNAMIC (no SHT_DYNAMIC) covering DT_FINI/INIT_ARRAY/FINI_ARRAY + shstrndx OOB.
+    let mut elf_be = vec![0u8; 64];
+    elf_be[0..4].copy_from_slice(b"\x7fELF");
+    elf_be[4] = 2;
+    elf_be[5] = 2; // big-endian
+    let dyn_off = 64u64;
+    for &(tag, val) in &[(13u64, 0x10u64), (25, 0x20), (26, 0x30), (99, 1), (0, 0)] {
+        elf_be.extend_from_slice(&tag.to_be_bytes());
+        elf_be.extend_from_slice(&val.to_be_bytes());
+    }
+    let dyn_sz = elf_be.len() as u64 - dyn_off;
+    let phoff = elf_be.len() as u64;
+    let mut ph = [0u8; 56];
+    ph[0..4].copy_from_slice(&2u32.to_be_bytes()); // PT_DYNAMIC
+    ph[8..16].copy_from_slice(&dyn_off.to_be_bytes());
+    ph[32..40].copy_from_slice(&dyn_sz.to_be_bytes());
+    elf_be.extend_from_slice(&ph);
+    let shoff = elf_be.len() as u64;
+    let mut sh = [0u8; 64];
+    sh[4..8].copy_from_slice(&14u32.to_be_bytes()); // SHT_INIT_ARRAY, nameless (shstrndx OOB)
+    sh[32..40].copy_from_slice(&8u64.to_be_bytes());
+    elf_be.extend_from_slice(&sh);
+    elf_be[32..40].copy_from_slice(&phoff.to_be_bytes());
+    elf_be[40..48].copy_from_slice(&shoff.to_be_bytes());
+    elf_be[54..56].copy_from_slice(&56u16.to_be_bytes());
+    elf_be[56..58].copy_from_slice(&1u16.to_be_bytes());
+    elf_be[58..60].copy_from_slice(&64u16.to_be_bytes());
+    elf_be[60..62].copy_from_slice(&1u16.to_be_bytes());
+    elf_be[62..64].copy_from_slice(&99u16.to_be_bytes());
+    let rep = audit_ffi_library_bytes("be.so", &elf_be, &CtorAuditPolicy::isolated()).unwrap();
+    assert_eq!(rep.findings.len(), 4);
+    assert!(rep.findings[0].detail.starts_with("SHT(14)"));
+
+    // ELF64 error edges: bad endianness, bad shentsize, truncated shstrtab, truncated dynamic.
+    let mut bad_end = vec![0u8; 64];
+    bad_end[0..4].copy_from_slice(b"\x7fELF");
+    bad_end[4] = 2;
+    bad_end[5] = 9;
+    assert!(audit_ffi_library_bytes("e.so", &bad_end, &CtorAuditPolicy::strict()).is_err());
+    bad_end[5] = 1;
+    bad_end[40..48].copy_from_slice(&64u64.to_le_bytes());
+    bad_end[58..60].copy_from_slice(&32u16.to_le_bytes());
+    bad_end[60..62].copy_from_slice(&1u16.to_le_bytes());
+    assert!(audit_ffi_library_bytes("e2.so", &bad_end, &CtorAuditPolicy::strict()).is_err());
+
+    let mut bad_shstr = synth_elf64(&[(".text", 1, &[0xC3])], &[]);
+    let shoff_le = u64::from_le_bytes(bad_shstr[40..48].try_into().unwrap()) as usize;
+    let shstr_idx = u16::from_le_bytes(bad_shstr[62..64].try_into().unwrap()) as usize;
+    let ss_hdr = shoff_le + shstr_idx * 64;
+    bad_shstr[ss_hdr + 32..ss_hdr + 40].copy_from_slice(&999_999u64.to_le_bytes());
+    assert!(audit_ffi_library_bytes("e3.so", &bad_shstr, &CtorAuditPolicy::strict()).is_err());
+
+    let mut bad_dyn = synth_elf64(&[(".text", 1, &[0xC3])], &[(12, 1)]);
+    let shoff_d = u64::from_le_bytes(bad_dyn[40..48].try_into().unwrap()) as usize;
+    bad_dyn[shoff_d + 2 * 64 + 32..shoff_d + 2 * 64 + 40]
+        .copy_from_slice(&999_999u64.to_le_bytes());
+    assert!(audit_ffi_library_bytes("e4.so", &bad_dyn, &CtorAuditPolicy::strict()).is_err());
+
+    // Low-level helpers + ar header errors.
+    assert_eq!(read_cstr(b"abc", 10), "");
+    assert!(r_u16(&[0], 0, true).is_err() && r_u32(&[0; 2], 0, true).is_err());
+    assert!(r_u64(&[0; 4], 0, true).is_err());
+    assert!(audit_ffi_library_bytes("t.a", b"!<arch>\nshort", &CtorAuditPolicy::strict()).is_err());
+    let mut bad_magic = b"!<arch>\n".to_vec();
+    bad_magic.extend_from_slice(&[b' '; 60]);
+    assert!(audit_ffi_library_bytes("m.a", &bad_magic, &CtorAuditPolicy::strict()).is_err());
+    bad_magic[8 + 58] = 0x60;
+    bad_magic[8 + 59] = 0x0A;
+    assert!(audit_ffi_library_bytes("s.a", &bad_magic, &CtorAuditPolicy::strict()).is_err());
+    let mut bad_utf8 = bad_magic.clone();
+    bad_utf8[8] = 0xFF;
+    assert!(audit_ffi_library_bytes("u.a", &bad_utf8, &CtorAuditPolicy::strict()).is_err());
+    let mut bad_sz_utf8 = bad_magic.clone();
+    bad_sz_utf8[8 + 48] = 0xFF;
+    assert!(audit_ffi_library_bytes("u2.a", &bad_sz_utf8, &CtorAuditPolicy::strict()).is_err());
+    let trunc_ar = synth_ar(&[("a.o/", &[0u8; 4])]);
+    assert!(
+        audit_ffi_library_bytes(
+            "tr.a",
+            &trunc_ar[..trunc_ar.len() - 2],
+            &CtorAuditPolicy::strict()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn covers_macho_pe32_raw_coff_long_names_and_truncations() {
+    // Big-endian Mach-O 64 error cases (bad cmdsize, truncated section_64).
+    let mut m_bad_cmd = vec![0u8; 40];
+    m_bad_cmd[0..4].copy_from_slice(&[0xFE, 0xED, 0xFA, 0xCF]);
+    m_bad_cmd[16..20].copy_from_slice(&1u32.to_be_bytes());
+    m_bad_cmd[36..40].copy_from_slice(&4u32.to_be_bytes()); // cmdsize < 8
+    assert!(audit_ffi_library_bytes("m1.dylib", &m_bad_cmd, &CtorAuditPolicy::strict()).is_err());
+
+    let mut m_trunc_sect = vec![0u8; 32 + 72];
+    m_trunc_sect[0..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
+    m_trunc_sect[16..20].copy_from_slice(&1u32.to_le_bytes());
+    m_trunc_sect[32..36].copy_from_slice(&0x19u32.to_le_bytes());
+    m_trunc_sect[36..40].copy_from_slice(&72u32.to_le_bytes());
+    m_trunc_sect[32 + 64..32 + 68].copy_from_slice(&1u32.to_le_bytes()); // nsects=1 but no room
+    assert!(
+        audit_ffi_library_bytes("m2.dylib", &m_trunc_sect, &CtorAuditPolicy::strict()).is_err()
+    );
+
+    // Raw COFF object (no MZ header) with long string-table section name `/4` -> `.CRT$XCU`.
+    let mut coff = vec![0u8; 20];
+    coff[0..2].copy_from_slice(&0x8664u16.to_le_bytes());
+    coff[2..4].copy_from_slice(&1u16.to_le_bytes()); // nsects=1
+    let sym_off = 20u32 + 40;
+    coff[8..12].copy_from_slice(&sym_off.to_le_bytes());
+    coff[12..16].copy_from_slice(&1u32.to_le_bytes()); // nsyms=1 (18 bytes)
+    let mut sh = [0u8; 40];
+    sh[0..2].copy_from_slice(b"/4");
+    sh[8..12].copy_from_slice(&8u32.to_le_bytes());
+    coff.extend_from_slice(&sh);
+    coff.extend_from_slice(&[0u8; 18]); // 1 symbol entry
+    coff.extend_from_slice(&16u32.to_le_bytes()); // strtab size header (4 bytes)
+    coff.extend_from_slice(b".CRT$XCU\0");
+    let err = audit_ffi_library_bytes("obj.obj", &coff, &CtorAuditPolicy::strict()).unwrap_err();
+    assert!(err.to_string().contains(".CRT$XCU"));
+
+    // PE32 (0x010B) with TLS directory + unknown magic (0x9999) + truncated PE section header.
+    let mut pe32 = synth_pe64(&[(".text", 16)], None);
+    let opt_off = 64 + 4 + 20;
+    pe32[opt_off..opt_off + 2].copy_from_slice(&0x010Bu16.to_le_bytes());
+    pe32[opt_off + 92..opt_off + 96].copy_from_slice(&16u32.to_le_bytes());
+    let tls_off = opt_off + 96 + 9 * 8;
+    pe32[tls_off..tls_off + 4].copy_from_slice(&0x3000u32.to_le_bytes());
+    pe32[tls_off + 4..tls_off + 8].copy_from_slice(&24u32.to_le_bytes());
+    let err32 = audit_ffi_library_bytes("p32.dll", &pe32, &CtorAuditPolicy::strict()).unwrap_err();
+    assert!(err32.to_string().contains("IMAGE_DIRECTORY_ENTRY_TLS"));
+
+    let mut pe_unk = synth_pe64(&[(".text", 16)], None);
+    pe_unk[opt_off..opt_off + 2].copy_from_slice(&0x9999u16.to_le_bytes());
+    assert!(audit_ffi_library_bytes("unk.dll", &pe_unk, &CtorAuditPolicy::strict()).is_ok());
+
+    let pe_trunc = &pe_unk[..pe_unk.len() - 36];
+    assert!(audit_ffi_library_bytes("trunc.dll", pe_trunc, &CtorAuditPolicy::strict()).is_err());
 }

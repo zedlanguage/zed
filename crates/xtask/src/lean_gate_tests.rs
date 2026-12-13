@@ -102,3 +102,64 @@ fn tamper_negative_controls_all_caught_fail_closed() {
     let stripped = strip_lean_comments_and_strings(&with_str).unwrap();
     assert!(scan_forbidden_constructs(&stripped).is_empty());
 }
+
+#[test]
+fn covers_multiline_strings_comments_axioms_and_file_io_edges() {
+    use crate::lean_gate::{
+        LEAN_LOCK_REL, LEAN_VERIFY_REL, check_lean_baseline_files, update_lean_baseline_files,
+    };
+
+    // Multiline block comment, escaped & raw newlines inside strings, private/protected/noncomputable decls,
+    // multiline theorem signature stopped at `| ` pattern arm, and `sorryAx` direct token.
+    let multi = "\
+/- block\ncomment -/\n\
+private noncomputable def helper (x : Nat) : Nat :=\n  x + 1\n\
+protected abbrev Alias := Nat\n\
+theorem multi_sig\n  (n : Nat)\n  : helper n = n + 1\n| 0 => rfl\n\
+def s : String := \"line1\\\nline2\nline3\"\n\
+#print axioms multi_sig\n";
+    let b = compute_lean_baseline(multi).unwrap();
+    assert_eq!(b.theorem_count, 1);
+    assert_eq!(b.definition_count, 3);
+    assert_eq!(b.axiom_guard_count, 1);
+
+    // Direct `sorryAx` token & `#guard_msgs` axiom-list poison.
+    assert!(
+        compute_lean_baseline(&format!("{CLEAN_SAMPLE}\ndef x := sorryAx\n"))
+            .unwrap_err()
+            .contains("sorryAx")
+    );
+    assert!(
+        compute_lean_baseline(
+            "info: 'bad' depends on axioms: [propext, sorryAx]\ntheorem t : True := trivial\n"
+        )
+        .unwrap_err()
+        .contains("sorryAx")
+    );
+
+    // No theorems & unmatched `#print axioms` fail closed.
+    assert!(
+        compute_lean_baseline("def only_def := 1\n")
+            .unwrap_err()
+            .contains("no `theorem`")
+    );
+    assert!(
+        compute_lean_baseline("theorem ok : True := trivial\n#print axioms missing_thm\n")
+            .unwrap_err()
+            .contains("does not match")
+    );
+
+    // File-based update + check + missing file errors.
+    let tmp = std::env::temp_dir().join("zed_lean_gate_file_cov_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(check_lean_baseline_files(&tmp).is_err());
+    assert!(update_lean_baseline_files(&tmp).is_err());
+    std::fs::create_dir_all(tmp.join("verify/lean")).unwrap();
+    std::fs::write(tmp.join(LEAN_VERIFY_REL), CLEAN_SAMPLE).unwrap();
+    assert!(check_lean_baseline_files(&tmp).is_err());
+    let updated = update_lean_baseline_files(&tmp).unwrap();
+    let checked = check_lean_baseline_files(&tmp).unwrap();
+    assert_eq!(updated, checked);
+    assert!(tmp.join(LEAN_LOCK_REL).exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
