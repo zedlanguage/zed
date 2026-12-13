@@ -19,6 +19,7 @@ pub mod eval;
 pub mod policy;
 pub mod replay;
 pub mod rules;
+mod rules_match;
 pub mod term;
 mod trace_bind;
 pub mod trace_preserve;

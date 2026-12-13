@@ -1,9 +1,16 @@
-//! Built-in algebraic pattern matchers (rules `1..=19`, `100`) for `verify.egraph_verify.rules`.
+//! Built-in algebraic pattern matchers (rules `1..=30`, `100`) for `verify.egraph_verify.rules`.
 //!
-//! Mirrors: crates/zed-verify/src/egraph_verify/rules.rs (built-in structural pattern matchers) 1-to-1 so
-//! every module stays strictly under 500 LOC.
+//! Mirrors: crates/zed-verify/src/egraph_verify/rules_match.rs
 
-import verify.egraph_verify.term.{CertAcOp, CertNode, CertUnaryOp, cert_ac_tag, cert_unary_tag};
+import verify.egraph_verify.term.{
+  CertAcOp,
+  CertBinOp,
+  CertNode,
+  CertUnaryOp,
+  cert_ac_tag,
+  cert_bin_tag,
+  cert_unary_tag,
+};
 
 import zir.arr.{get_int};
 
@@ -14,20 +21,33 @@ import zir.arr.{get_int};
 local f64_one_bits() -> int = 4607182418800017408;
 
 /// Tests whether [node] matches constant predicate selector [kind]: `0` = `ConstInt(0)`, `1` = `ConstInt(1)`,
-/// `2` = `ConstBool(false)`, `3` = `ConstF64(+0.0)`, `4` = `ConstF64(+1.0)`.
+/// `2` = `ConstBool(false)`, `3` = `ConstF64(+0.0)`, `4` = `ConstF64(+1.0)`, `5` = `ConstInt(-1)`.
 ///
 /// ## Params
 /// - [node]: term node.
-/// - [kind]: constant kind selector (`0..=4`).
+/// - [kind]: constant kind selector (`0..=5`).
 ///
 /// ## Returns
 /// `true` iff [node] matches the specified constant.
 local is_const_kind(node: CertNode, kind: int) -> bool = match node {
-  #cnConstInt(v) -> kind == 0 && v == 0 || kind == 1 && v == 1,
+  #cnConstInt(v) -> kind == 0 && v == 0 || kind == 1 && v == 1 || kind == 5 && v == -1,
   #cnConstBool(b) -> kind == 2 && !b,
   #cnConstF64(bits) -> kind == 3 && bits == 0 || kind == 4 && bits == f64_one_bits(),
   _ -> false,
 };
+
+/// Matches binary node `op(x, 0) -> x`.
+local match_bin_const_zero_to_var(terms: [CertNode], src: int, dst: int, op: CertBinOp) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  sn: CertNode = terms[src] else #outOfBounds -> def_nd;
+  match sn {
+    #cnBinary(b) -> if cert_bin_tag(b.op) == cert_bin_tag(op) && b.lhs == dst {
+      rn: CertNode = terms[b.rhs] else #outOfBounds -> def_nd;
+      is_const_kind(rn, 0)
+    } else { false },
+    _ -> false,
+  }
+}
 
 /// Matches binary AC node `op(x, c) -> x` (either operand order).
 ///
@@ -343,6 +363,17 @@ match_builtin_rule(terms: [CertNode], rule_id: int, src: int, dst: int) -> bool 
     17 -> match_ac2_const_to_var(terms, src, dst, #caAdd, 3),
     18 -> match_ac2_const_to_var(terms, src, dst, #caMul, 4),
     19 -> match_sub_self(terms, src, dst, true),
+    20 -> match_bin_const_zero_to_var(terms, src, dst, #cbSub),
+    21 -> match_double_unary(terms, src, dst, #cuBitNot, false),
+    22 -> match_ac2_const_to_const(terms, src, dst, #caBitAnd, 0),
+    23 -> match_ac2_const_to_var(terms, src, dst, #caBitAnd, 5),
+    24 -> match_ac2_const_to_var(terms, src, dst, #caBitOr, 0),
+    25 -> match_ac2_const_to_const(terms, src, dst, #caBitOr, 5),
+    26 -> match_ac2_const_to_var(terms, src, dst, #caBitXor, 0),
+    27 -> match_bin_const_zero_to_var(terms, src, dst, #cbShl),
+    28 -> match_bin_const_zero_to_var(terms, src, dst, #cbShr),
+    29 -> match_ac2_same_to_var(terms, src, dst, #caMin),
+    30 -> match_ac2_same_to_var(terms, src, dst, #caMax),
     100 -> match_distribute_pair(terms, src, dst),
     _ -> false,
   }

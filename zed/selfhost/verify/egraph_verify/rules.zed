@@ -1,4 +1,4 @@
-//! Independent tiny-TCB rewrite-rule kernel verifying built-in algebraic rules (`1..=19`, `100`) and
+//! Independent tiny-TCB rewrite-rule kernel verifying built-in algebraic rules (`1..=30`, `100`) and
 //! policy-authorized custom `Grade::Proved` rules for `verify.egraph_verify`.
 //!
 //! Mirrors: crates/zed-verify/src/egraph_verify/rules.rs 1-to-1.
@@ -75,7 +75,15 @@ local builtin_rule_meta(rule_id: int, forward: bool) -> #none | #some(RuleMeta) 
   bit_f = flag_exact_boolean_bitwise_bit();
   flt_f = flag_approx_or_reals_bit();
   dist_f = flag_distributive_bit();
-  if rule_id == 1 || rule_id == 2 || rule_id == 4 || rule_id == 5 || rule_id == 6 || rule_id == 7 {
+  if rule_id == 1
+    || rule_id == 2
+    || rule_id == 4
+    || rule_id == 5
+    || rule_id == 6
+    || rule_id == 7
+    || rule_id == 20
+    || rule_id == 29
+    || rule_id == 30 {
     #some(
       RuleMeta(safety: #crsSecretSafe, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: int_f),
     )
@@ -88,9 +96,19 @@ local builtin_rule_meta(rule_id: int, forward: bool) -> #none | #some(RuleMeta) 
     )
   } else if rule_id == 8 || rule_id == 9 || rule_id == 11 || rule_id == 13 {
     #some(RuleMeta(safety: #crsSecretSafe, guard: #crgAlways, has_flag: true, required_flag_bit: bit_f))
-  } else if rule_id == 10 {
+  } else if rule_id == 10
+    || rule_id == 21
+    || rule_id == 23
+    || rule_id == 24
+    || rule_id == 26
+    || rule_id == 27
+    || rule_id == 28 {
     #some(
       RuleMeta(safety: #crsSecretSafe, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: bit_f),
+    )
+  } else if rule_id == 22 || rule_id == 25 {
+    #some(
+      RuleMeta(safety: #crsPublicOnly, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: bit_f),
     )
   } else if rule_id == 12 || rule_id == 14 || rule_id == 15 {
     #some(RuleMeta(safety: #crsPublicOnly, guard: #crgAlways, has_flag: true, required_flag_bit: bit_f))
@@ -170,6 +188,7 @@ local verify_builtin_carrier_totality_and_finiteness(
   pair = StepPairErr(step: args.step_idx, lhs: args.lhs, rhs: args.rhs);
   req_sort: OptCertSort = if args.rule_id >= 1 && args.rule_id <= 10
     || args.rule_id == 16
+    || args.rule_id >= 20 && args.rule_id <= 30
     || args.rule_id == 100 { #some(#csInt) } else if args.rule_id == 11 || args.rule_id == 12 {
     #some(#csBool)
   } else if args.rule_id >= 17 && args.rule_id <= 19 { #some(#csF64) } else { #none };
@@ -186,18 +205,20 @@ local verify_builtin_carrier_totality_and_finiteness(
   if sort_bad { #err(#egSortMismatch(pair)) } else {
     def_nd: CertNode = #cnConstBool(false);
     sn: CertNode = ctx.terms[src] else #outOfBounds -> def_nd;
+    rid = args.rule_id;
+    is_absorb = rid == 3 || rid == 12 || rid == 22 || rid == 25;
     disc_fault = match sn {
-      #cnAcMulti(a) -> if (args.rule_id == 3 || args.rule_id == 12) && a.args.len == 2 {
+      #cnAcMulti(a) -> if is_absorb && a.args.len == 2 {
         term_may_fault(ctx, get_int(a.args, 0, 0)) || term_may_fault(ctx, get_int(a.args, 1, 0))
-      } else if args.rule_id == 10 && cert_ac_tag(a.op) == 5 && a.args.len == 2 {
+      } else if rid == 10 && cert_ac_tag(a.op) == 5 && a.args.len == 2 {
         term_may_fault(ctx, get_int(a.args, 0, 0))
       } else { false },
-      #cnBinary(b) -> if args.rule_id == 4 || args.rule_id == 19 {
+      #cnBinary(b) -> if rid == 4 || rid == 19 {
         match b.op { #cbSub -> term_may_fault(ctx, b.lhs), _ -> false }
       } else { false },
-      #cnCtSelect(s) -> if args.rule_id == 13 { term_may_fault(ctx, s.cond) } else if args.rule_id == 14 {
+      #cnCtSelect(s) -> if rid == 13 { term_may_fault(ctx, s.cond) } else if rid == 14 {
         term_may_fault(ctx, s.else_val)
-      } else if args.rule_id == 15 { term_may_fault(ctx, s.then_val) } else { false },
+      } else if rid == 15 { term_may_fault(ctx, s.then_val) } else { false },
       _ -> false,
     };
     if disc_fault { #err(#egTotalityViolation(pair)) } else {
