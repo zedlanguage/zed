@@ -66,7 +66,9 @@ fn run_zed_ints(tag: &str, src: &str, fn_name: &str) -> Result<Vec<i64>, Box<dyn
     let out = jit.call_by_name_owned(sym, &mut ctx, &[])?;
     let items = match ctx.heap.inspect_obj_tag(out.as_ref(&ctx.heap)?)? {
         ObjTag::Array => ctx.heap.inspect_array_items(out.as_ref(&ctx.heap)?)?,
-        ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(out.as_ref(&ctx.heap)?)?,
+        ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            ctx.heap.inspect_pvec_items(out.as_ref(&ctx.heap)?)?
+        }
         ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(out.as_ref(&ctx.heap)?)?,
         other => return Err(format!("expected list, got {other:?}").into()),
     };

@@ -103,6 +103,7 @@ pub(crate) fn extract_u8_vec(ctx: &RtContext, word: &zed_rt::OwnedWord) -> Resul
     let items = match ctx.heap.inspect_obj_tag(w)? {
         ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(w).unwrap_or_default(),
         ObjTag::Array => ctx.heap.inspect_array_items(w).unwrap_or_default(),
+        ObjTag::FlatI64 | ObjTag::FlatF64 => ctx.heap.inspect_flat_items(w).unwrap_or_default(),
         other => return Err(format!("unexpected arm64_full return tag `{other:?}`").into()),
     };
     let mut bytes = Vec::with_capacity(items.len());

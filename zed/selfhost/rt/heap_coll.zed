@@ -10,6 +10,8 @@ import rt.heap_tags.{
   obj_tag_bytes_buf,
   obj_tag_bytes_slice,
   obj_tag_closure,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pam_seq_node,
@@ -355,7 +357,9 @@ slot_child_words(slot: HeapSlot) -> [Word] {
     || t == obj_tag_rope_leaf()
     || t == obj_tag_bytes_buf()
     || t == obj_tag_range()
-    || t == obj_tag_interval_set() { [] } else if t == obj_tag_atom_payload()
+    || t == obj_tag_interval_set()
+    || t == obj_tag_flat_i64()
+    || t == obj_tag_flat_f64() { [] } else if t == obj_tag_atom_payload()
     || t == obj_tag_pmap()
     || t == obj_tag_pset()
     || t == obj_tag_pam_seq()

@@ -132,10 +132,17 @@ fn hash_heap_children<'a>(
             h.write_u32(atom_id);
             stack.push(payload);
         }),
-        ObjTag::Tuple | ObjTag::Array | ObjTag::PVecRoot | ObjTag::PamSeq | ObjTag::PSet => {
+        ObjTag::Tuple
+        | ObjTag::Array
+        | ObjTag::FlatI64
+        | ObjTag::FlatF64
+        | ObjTag::PVecRoot
+        | ObjTag::PamSeq
+        | ObjTag::PSet => {
             let res = match tag {
                 ObjTag::Tuple => heap.inspect_tuple_items(cur),
                 ObjTag::Array => heap.inspect_array_items(cur),
+                ObjTag::FlatI64 | ObjTag::FlatF64 => heap.inspect_flat_items(cur),
                 ObjTag::PVecRoot => heap.inspect_pvec_items(cur),
                 ObjTag::PamSeq => heap.inspect_pam_seq_items(cur),
                 _ => heap.inspect_pset_items(cur),

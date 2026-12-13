@@ -87,7 +87,9 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_slice_by_key_owned(
             }
             ObjTag::PMap | ObjTag::PSet => scan_entries_by_key(c, at, coll, hdr.tag, spec),
             ObjTag::PamSeq if !force_scan => slice_pam_seq_by_key(c, at, coll, spec),
-            ObjTag::PVecRoot if !force_scan => slice_pvec_by_key(c, at, coll, spec),
+            ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 if !force_scan => {
+                slice_pvec_by_key(c, at, coll, spec)
+            }
             ObjTag::Range if !force_scan => slice_range_by_key(c, at, coll, spec),
             _ => scan_entries_by_key(c, at, coll, ObjTag::PamSeq, spec),
         }
@@ -268,14 +270,16 @@ unsafe fn slice_pvec_by_key(
             )
         });
         match bounds {
-            Ok((start, end)) => or_rt_err(
-                at,
-                c.heap.pvec_slice(
-                    vec_w,
-                    u64::try_from(start).unwrap_or(n),
-                    u64::try_from(end).unwrap_or(n),
-                ),
-            ),
+            Ok((start, end)) => {
+                let s = u64::try_from(start).unwrap_or(n);
+                let e = u64::try_from(end).unwrap_or(n);
+                let sliced = if c.heap.flat_kind(vec_w).is_some() {
+                    c.heap.flat_slice(vec_w, s, e)
+                } else {
+                    c.heap.pvec_slice(vec_w, s, e)
+                };
+                or_rt_err(at, sliced)
+            }
             Err(atom) => atom,
         }
     }

@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 use crate::heap::{ObjTag, RtError, RtHeap};
+use crate::heartbeat::HeartbeatScheduler;
 use crate::pam_f64::ExactF64Acc;
 use crate::pam_monoid::canon_f64;
 use crate::par_fold::{F64ReduceOp, NeumaierPair};
@@ -83,6 +84,20 @@ pub(crate) trait FoldBackend {
         step: i128,
         len: usize,
     ) -> FoldOut;
+
+    /// Dispatches a flat unboxed array fold through either the zero-scheduler
+    /// serial leaf (`serial`) or the pooled heartbeat scheduler (`pooled`).
+    fn run_flat<F, G>(
+        slot: &mut ParFoldSchedSlot,
+        ctx_workers: Option<u32>,
+        len: usize,
+        cfg: ParFoldCfg,
+        serial: F,
+        pooled: G,
+    ) -> FoldOut
+    where
+        F: FnOnce() -> FoldOut,
+        G: FnOnce(&HeartbeatScheduler) -> FoldOut;
 }
 
 /// Quantum-gated backend: inline [`SerialFold`] below the work quantum, cached
@@ -125,6 +140,28 @@ impl FoldBackend for PooledBackend {
             Err(_) => FoldOut::Word(Word::atom(builtin_atom::ALLOC_FAILED)),
         }
     }
+
+    fn run_flat<F, G>(
+        slot: &mut ParFoldSchedSlot,
+        ctx_workers: Option<u32>,
+        len: usize,
+        cfg: ParFoldCfg,
+        serial: F,
+        pooled: G,
+    ) -> FoldOut
+    where
+        F: FnOnce() -> FoldOut,
+        G: FnOnce(&HeartbeatScheduler) -> FoldOut,
+    {
+        let workers = resolve_par_fold_workers(ctx_workers, cfg.req_workers, len);
+        if workers <= 1 {
+            return serial();
+        }
+        match RtContext::ensure_par_fold_scheduler(slot, workers) {
+            Ok(sched) => pooled(sched),
+            Err(_) => FoldOut::Word(Word::atom(builtin_atom::ALLOC_FAILED)),
+        }
+    }
 }
 
 /// `SchedulerModel::SerialCooperative` backend: always [`SerialFold`], with zero
@@ -152,6 +189,21 @@ impl FoldBackend for SerialBackend {
         len: usize,
     ) -> FoldOut {
         fold_range_with(&SerialFold, cfg.op, start, step, len)
+    }
+
+    fn run_flat<F, G>(
+        _slot: &mut ParFoldSchedSlot,
+        _ctx_workers: Option<u32>,
+        _len: usize,
+        _cfg: ParFoldCfg,
+        serial: F,
+        _pooled: G,
+    ) -> FoldOut
+    where
+        F: FnOnce() -> FoldOut,
+        G: FnOnce(&HeartbeatScheduler) -> FoldOut,
+    {
+        serial()
     }
 }
 

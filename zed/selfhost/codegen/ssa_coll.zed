@@ -4,6 +4,8 @@
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
 
+import codegen.ssa_flat_vec.{emit_array_get_flat_fast};
+
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -180,32 +182,7 @@ emit_array_get(
   vs = lookup_vals(vmap, inputs);
   arr_sv = vs[0] else #outOfBounds -> #unit;
   idx_sv = vs[1] else #outOfBounds -> #unit;
-  p1 = box_to_word_ir(f, arr_sv);
-  (f1, aw) = p1;
-  (at, ap) = aw;
-  if elide_bounds {
-    p2 = convert_repr_ir(f1, idx_sv, #unboxedI64);
-    (f2, i_unbox) = p2;
-    idx_r = match i_unbox { #i64Reg(r) -> r, _ -> 0 };
-    pc = ir_emit_inst(f2, "call", #i64, [ctx_reg, at, ap, idx_r], 0, "zed_jit_array_get_unchecked_owned", 2);
-    (f3, rs) = pc;
-    unbox_from_word_ir(f3, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
-  } else {
-    p2 = box_to_word_ir(f1, idx_sv);
-    (f2, iw) = p2;
-    (it, ip) = iw;
-    pc = ir_emit_inst(
-      f2,
-      "call",
-      #i64,
-      [ctx_reg, atoms_reg, at, ap, it, ip],
-      0,
-      "zed_jit_array_get_owned",
-      2,
-    );
-    (f3, rs) = pc;
-    unbox_from_word_ir(f3, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
-  }
+  emit_array_get_flat_fast(f, ctx_reg, atoms_reg, arr_sv, idx_sv, out_repr, elide_bounds)
 }
 
 /// Lowers `ArraySlice` via `zed_jit_array_slice_owned`.

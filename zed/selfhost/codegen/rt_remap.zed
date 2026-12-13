@@ -2,7 +2,7 @@
 //!
 //! Mirrors: crates/zed-codegen/src/rt_remap.rs
 
-import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, rt_err_atom, seq_items_vec};
+import codegen.rt_coll.{or_rt_err, propagate_borrowed_atoms, rt_err_atom, seq_items_vec, seq_len_checked};
 
 import codegen.rt_owned.{user_atom_id_of};
 
@@ -14,7 +14,7 @@ import rt.heap_pam_seq.{heap_pam_seq_to_vec};
 
 import rt.heap_raw.{RtHeap};
 
-import rt.heap_tags.{obj_tag_array, obj_tag_pam_seq, obj_tag_pmap, obj_tag_pvec_root};
+import rt.heap_tags.{obj_tag_pam_seq, obj_tag_pmap};
 
 import rt.pmap.{heap_alloc_pmap, heap_pmap_entries};
 
@@ -32,31 +32,24 @@ import rt.word_cmp.{heap_cmp_words};
 ///
 /// ## Returns
 /// `#some(pairs)` or `#none`.
+local index_seq_kv(xs: [Word]) -> [(Word, Word)] = loop i {
+  initial .out: [(Word, Word)] = [];
+  while i < xs.len;
+  out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
+}.out;
+
 local extract_kv(heap: RtHeap, coll: Word) -> #none | #some([(Word, Word)]) = match heap_header(heap, coll) {
   #rtErr(_) -> #none,
   hdr -> if hdr.tag == obj_tag_pmap() {
     match heap_pmap_entries(heap, coll) { #rtErr(_) -> #none, es -> #some(es) }
   } else if hdr.tag == obj_tag_pam_seq() {
-    match heap_pam_seq_to_vec(heap, coll) {
-      #rtErr(_) -> #none,
-      xs -> #some(
-        loop i {
-          initial .out: [(Word, Word)] = [];
-          while i < xs.len;
-          out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
-        }.out,
-      ),
+    match heap_pam_seq_to_vec(heap, coll) { #rtErr(_) -> #none, xs -> #some(index_seq_kv(xs)) }
+  } else {
+    match seq_len_checked(heap, coll) {
+      #none -> #none,
+      #some(_) -> #some(index_seq_kv(seq_items_vec(heap, coll))),
     }
-  } else if hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root() {
-    xs = seq_items_vec(heap, coll);
-    #some(
-      loop i {
-        initial .out: [(Word, Word)] = [];
-        while i < xs.len;
-        out' = out.push((word_int(i), xs[i] else #outOfBounds -> word_unit()));
-      }.out,
-    )
-  } else { #none },
+  },
 };
 
 /// Returns `true` iff [a] orders `<=` [b] under canonical `heap_cmp_words`.

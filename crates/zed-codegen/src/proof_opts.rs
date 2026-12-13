@@ -97,6 +97,8 @@ pub struct ModuleOptPlan {
     pub strategy_plan_digest: [u8; 32],
     /// Precomputed bottom-up flag per [`RegionId`] indicating whether any `Apply` exists.
     pub(crate) region_calls: Vec<bool>,
+    /// Per-[`ValueId`] failure-atom taint flags from `proof_taint` (`true` = may carry atom).
+    pub(crate) atom_tainted: Vec<bool>,
 }
 
 impl ModuleOptPlan {
@@ -185,6 +187,7 @@ pub fn analyze_module_opts(
         stats,
         strategy_plan_digest,
         region_calls,
+        atom_tainted: forced_boxed,
     }
 }
 
@@ -453,8 +456,8 @@ fn analyze_prim_node(
     if is_tainted(out) || inputs.iter().any(|&v| is_tainted(v)) {
         return;
     }
-    if op == PrimOp::ArrayGet
-        && let [arr, idx] = inputs
+    if matches!(op, PrimOp::ArrayGet | PrimOp::ArraySet)
+        && let [arr, idx, ..] = inputs
         && st.val_reprs.get(*idx).copied() == Some(ValRepr::UnboxedI64)
         && let (Some(len), Some((lo, hi))) = (
             st.known_array_len.get(*arr).copied().flatten(),
@@ -465,8 +468,8 @@ fn analyze_prim_node(
     {
         info.elide_bounds = true;
         st.stats.elided_bounds_checks += 1;
+        let _ = (op == PrimOp::ArraySet).then(|| st.known_array_len.insert(out, Some(len)));
     }
-
     if rc_free && let Some(folded) = try_fold_prim(op, inputs, &st.known_consts) {
         info.const_fold = Some(folded);
         st.known_consts.insert(out, Some(folded));
@@ -478,9 +481,7 @@ fn analyze_prim_node(
         st.stats.const_folded += 1;
         return;
     }
-
     check_arith_traps(op, inputs, out, &mut st.known_bounds, info, st.stats);
-
     let all_unboxed_in = inputs
         .iter()
         .all(|&v| st.val_reprs.get(v).copied().unwrap_or(ValRepr::BoxedWord) != ValRepr::BoxedWord);

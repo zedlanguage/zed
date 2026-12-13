@@ -87,6 +87,12 @@ impl FuncTailPlan {
         !self.self_tail_applies.is_empty()
     }
 
+    /// Returns all self-recursive tail `Apply` node IDs.
+    #[must_use]
+    pub fn self_tail_apply_ids(&self) -> Vec<NodeId> {
+        self.self_tail_applies.iter().copied().collect()
+    }
+
     /// Returns the number of self-recursive tail `Apply` sites scheduled for loop lowering.
     #[must_use]
     pub fn tail_call_count(&self) -> usize {

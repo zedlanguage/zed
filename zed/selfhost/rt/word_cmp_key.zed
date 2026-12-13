@@ -13,6 +13,8 @@ import rt.heap_tags.{
   obj_tag_bytes_buf,
   obj_tag_bytes_slice,
   obj_tag_closure,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pmap,
@@ -200,6 +202,8 @@ tag_rank(w: Word, heap_tag: int) -> int = if w.tag == tag_unit() { 0 } else if w
     || heap_tag == obj_tag_rope_concat() { 5 } else if heap_tag == obj_tag_bytes_buf()
     || heap_tag == obj_tag_bytes_slice() { 6 } else if heap_tag == obj_tag_tuple() { 7 } else if heap_tag
     == obj_tag_array()
+    || heap_tag == obj_tag_flat_i64()
+    || heap_tag == obj_tag_flat_f64()
     || heap_tag == obj_tag_pvec_root()
     || heap_tag == obj_tag_pam_seq() { 8 } else if heap_tag == obj_tag_record() { 9 } else if heap_tag
     == obj_tag_pmap()
@@ -219,7 +223,9 @@ is_leaf_orderable(tag: int) -> bool = tag == obj_tag_bigint()
   || tag == obj_tag_bytes_buf()
   || tag == obj_tag_bytes_slice()
   || tag == obj_tag_range()
-  || tag == obj_tag_interval_set();
+  || tag == obj_tag_interval_set()
+  || tag == obj_tag_flat_i64()
+  || tag == obj_tag_flat_f64();
 
 /// Appends every [Word] from [src] onto [dst] in place.
 ///

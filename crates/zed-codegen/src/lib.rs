@@ -116,6 +116,8 @@ pub mod ssa_ctrl;
 mod ssa_ctrl_branch;
 pub mod ssa_dbsp;
 mod ssa_entry;
+mod ssa_flat_else;
+mod ssa_flat_vec;
 pub mod ssa_gen;
 pub mod ssa_lower;
 mod ssa_lower_ext;
@@ -153,7 +155,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
 use cranelift_object::{ObjectBuilder, ObjectModule};
 pub use dwarf5::{DecodedLineEntry, DwarfSummary, inspect_dwarf5_lines};
-pub use jit::{JitConfig, JitModule};
+pub use jit::{JitArg, JitConfig, JitModule};
 pub use lld_link::{
     LinkConfig, LinkedBinary, link_executable, link_executable_with_cache,
     link_executable_with_native_libs,

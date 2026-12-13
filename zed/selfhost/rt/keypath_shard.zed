@@ -1,8 +1,18 @@
 //! Mirrors: crates/zed-rt/src/keypath_shard.rs
 
+import rt.flat_vec.{heap_flat_to_words};
+
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
 
-import rt.heap_tags.{RtError, obj_tag_array, obj_tag_pam_seq, obj_tag_pvec_root, obj_tag_tuple};
+import rt.heap_tags.{
+  RtError,
+  obj_tag_array,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  obj_tag_pam_seq,
+  obj_tag_pvec_root,
+  obj_tag_tuple,
+};
 
 import rt.keypath_hash.{
   HashTask,
@@ -276,6 +286,9 @@ compute_keypath_shard(heap: RtHeap, kp: Word, prefix_len: int, shard_count: int)
         tag = slot.hdr.tag;
         if tag == obj_tag_tuple() || tag == obj_tag_array() {
           hash_keypath_steps(heap, slot.words.slice(0, slot.hdr.len), prefix_len, shard_count)
+        } else if tag == obj_tag_flat_i64() || tag == obj_tag_flat_f64() {
+          xs = match heap_flat_to_words(heap, kp) { #rtErr(_) -> [], items -> items };
+          hash_keypath_steps(heap, xs, prefix_len, shard_count)
         } else if tag == obj_tag_pvec_root() {
           hash_keypath_steps(heap, kp_pvec_items(heap, slot), prefix_len, shard_count)
         } else if tag == obj_tag_pam_seq() {

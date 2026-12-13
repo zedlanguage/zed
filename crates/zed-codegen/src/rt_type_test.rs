@@ -446,11 +446,11 @@ unsafe fn eval_array_node(
                 });
                 None
             }
-            ObjTag::PVecRoot | ObjTag::PamSeq => {
-                let items = if hdr.tag == ObjTag::PVecRoot {
-                    ctx.heap.pvec_to_vec(word).ok()?
-                } else {
-                    ctx.heap.pam_seq_to_vec(word).ok()?
+            ObjTag::PVecRoot | ObjTag::PamSeq | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                let items = match hdr.tag {
+                    ObjTag::PVecRoot => ctx.heap.pvec_to_vec(word).ok()?,
+                    ObjTag::PamSeq => ctx.heap.pam_seq_to_vec(word).ok()?,
+                    _ => ctx.heap.flat_to_words(word).ok()?,
                 };
                 let Some(&first) = items.first() else {
                     return Some(true);

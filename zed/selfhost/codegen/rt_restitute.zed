@@ -13,11 +13,13 @@ import codegen.rt_coll.{
 
 import codegen.s3_core.abi.{AtomTable};
 
-import rt.heap.{heap_release_live, heap_retain_live};
+import rt.flat_vec.{heap_flat_set};
+
+import rt.heap.{heap_header, heap_release_live, heap_retain_live};
 
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get, heap_slot_set};
 
-import rt.heap_tags.{obj_tag_record, obj_tag_tuple};
+import rt.heap_tags.{obj_tag_flat_f64, obj_tag_flat_i64, obj_tag_record, obj_tag_tuple};
 
 import rt.iter_drop_raw.{rc_count_of};
 
@@ -72,13 +74,20 @@ zed_jit_pvec_set_restitute(
           h1 = if restitute == 0 then heap_release_live(heap, arr) else heap;
           (heap_release_live(h1, val), word_atom(at.out_of_bounds))
         },
-        #inBounds(idx) -> match ensure_pvec_owned(heap, arr) {
+        #inBounds(idx) -> match heap_header(heap, arr) {
           #rtErr(e) -> (heap, rt_err_atom(at, e)),
-          (h1, pv) -> {
-            res = or_rt_err(h1, at, heap_pvec_set(h1, pv, idx, val));
-            (h2, out) = res;
-            h3 = heap_release_live(heap_release_live(h2, pv), arr);
-            (h3, out)
+          hdr -> if hdr.tag == obj_tag_flat_i64() || hdr.tag == obj_tag_flat_f64() {
+            or_rt_err(heap, at, heap_flat_set(heap, arr, idx, val))
+          } else {
+            match ensure_pvec_owned(heap, arr) {
+              #rtErr(e) -> (heap, rt_err_atom(at, e)),
+              (h1, pv) -> {
+                res = or_rt_err(h1, at, heap_pvec_set(h1, pv, idx, val));
+                (h2, out) = res;
+                h3 = heap_release_live(heap_release_live(h2, pv), arr);
+                (h3, out)
+              },
+            }
           },
         },
       },

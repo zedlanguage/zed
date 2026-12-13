@@ -252,10 +252,18 @@ fn enter_heap_word_to_kernel<'a>(
                 ctx.heap.inspect_rope_to_string(word).map_err(rt_err)?,
             ));
         }
-        ObjTag::Tuple | ObjTag::Array | ObjTag::PVecRoot | ObjTag::PamSeq => {
+        ObjTag::Tuple
+        | ObjTag::Array
+        | ObjTag::FlatI64
+        | ObjTag::FlatF64
+        | ObjTag::PVecRoot
+        | ObjTag::PamSeq => {
             let xs = match hdr.tag {
                 ObjTag::Tuple => ctx.heap.inspect_tuple_items(word).map_err(rt_err)?,
                 ObjTag::Array => ctx.heap.inspect_array_items(word).map_err(rt_err)?,
+                ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                    ctx.heap.inspect_flat_items(word).map_err(rt_err)?
+                }
                 ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(word).map_err(rt_err)?,
                 _ => ctx.heap.inspect_pam_seq_items(word).map_err(rt_err)?,
             };

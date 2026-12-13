@@ -16,9 +16,9 @@ use crate::match_gen::interval_set::is_interval_set_unit_const;
 use crate::proof_opts::{ConstScalar, NodeOptInfo};
 use crate::rt_arith::encode_rat_blob;
 use crate::ssa_coll::{
-    emit_array_get, emit_array_slice, emit_atom_is, emit_atom_wrap, emit_is_any_atom,
-    emit_record_get, emit_record_make, emit_record_with, emit_tuple_get, emit_unary_rt_word,
-    emit_word_seq_alloc, unbox_owned_word,
+    emit_array_get, emit_array_len, emit_array_slice, emit_atom_is, emit_atom_wrap,
+    emit_is_any_atom, emit_record_get, emit_record_make, emit_record_with, emit_tuple_get,
+    emit_unary_rt_word, emit_word_seq_alloc, unbox_owned_word,
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
@@ -207,7 +207,7 @@ pub fn emit_prim<M: Module>(
             emit_tuple_get(fl, inputs, idx, out_repr, has_dismantle_take(fl, nid))
         }
         PrimOp::ArrayGet => emit_array_get(fl, inputs, out_repr, opt.elide_bounds),
-        PrimOp::ArrayLen => emit_unary_rt_word(fl, inputs, fl.mctx.rt.len, out_repr),
+        PrimOp::ArrayLen => emit_array_len(fl, inputs, out_repr),
         PrimOp::ArraySlice => emit_array_slice(fl, inputs, out_repr),
         PrimOp::AtomWrap(sym) => emit_atom_wrap(fl, sym.0, inputs, opt.reuse_from),
         PrimOp::AtomTag => emit_unary_rt_word(fl, inputs, fl.mctx.rt.atom_tag, out_repr),
@@ -222,14 +222,22 @@ pub fn emit_prim<M: Module>(
         PrimOp::BoxAllocZeroed => emit_box_alloc_zeroed(fl, inputs, opt.reuse_from)?,
         PrimOp::WriteHoleSlot => emit_write_hole_slot(fl, inputs, out_repr)?,
         PrimOp::TargetHasIntrinsic(id) => emit_target_has_intrinsic(fl, id, out_repr),
-        _ => match try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)?
-            .or_else(|| try_emit_r3_join_prim(fl, nid, op, inputs, out_repr))
-            .or_else(|| try_emit_str_prim(fl, op, inputs, out_repr))
-            .or_else(|| try_emit_par_fold(fl, op, inputs, out_repr))
-            .or_else(|| crate::ssa_dbsp::try_emit_dbsp_prim(fl, op, inputs, out_repr))
-            .or_else(|| crate::ssa_gen::try_emit_gen_prim(fl, nid, op, inputs, out_repr))
-            .or_else(|| try_emit_keypath_prim(fl, op, inputs, out_repr))
-            .or_else(|| try_emit_r7_prim(fl, op, inputs, out_repr))
+        _ => match try_emit_r3_coll_prim(
+            fl,
+            nid,
+            op,
+            inputs,
+            out_repr,
+            opt.reuse_from,
+            opt.elide_bounds,
+        )?
+        .or_else(|| try_emit_r3_join_prim(fl, nid, op, inputs, out_repr))
+        .or_else(|| try_emit_str_prim(fl, op, inputs, out_repr))
+        .or_else(|| try_emit_par_fold(fl, op, inputs, out_repr))
+        .or_else(|| crate::ssa_dbsp::try_emit_dbsp_prim(fl, op, inputs, out_repr))
+        .or_else(|| crate::ssa_gen::try_emit_gen_prim(fl, nid, op, inputs, out_repr))
+        .or_else(|| try_emit_keypath_prim(fl, op, inputs, out_repr))
+        .or_else(|| try_emit_r7_prim(fl, op, inputs, out_repr))
         {
             Some(res) => res,
             None => emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?,

@@ -30,6 +30,10 @@ pub(crate) fn compute_keypath_shard(
         ObjTag::Array => {
             hash_keypath_steps(heap, heap.array_items_inner(kp)?, prefix_len, shard_count)
         }
+        ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            let steps = heap.flat_to_words_inner(kp)?;
+            hash_keypath_steps(heap, &steps, prefix_len, shard_count)
+        }
         ObjTag::PVecRoot => {
             let steps = heap.pvec_to_vec_inner(kp)?;
             hash_keypath_steps(heap, &steps, prefix_len, shard_count)
@@ -183,6 +187,7 @@ fn enter_hash_heap_word(
         }
         ObjTag::Tuple => push_seq_hash(heap.tuple_items_inner(w)?, work),
         ObjTag::Array => push_seq_hash(heap.array_items_inner(w)?, work),
+        ObjTag::FlatI64 | ObjTag::FlatF64 => push_seq_hash(&heap.flat_to_words_inner(w)?, work),
         ObjTag::PVecRoot => push_seq_hash(&heap.pvec_to_vec_inner(w)?, work),
         ObjTag::PamSeq => push_seq_hash(&heap.pam_seq_to_vec_inner(w)?, work),
         ObjTag::PMap => {
@@ -310,8 +315,11 @@ pub(crate) fn collect_keypath_entries(heap: &RtHeap, coll: Word) -> Result<Vec<S
             }
             Ok(out)
         }
-        ObjTag::PVecRoot | ObjTag::Array | ObjTag::PamSeq => {
+        ObjTag::PVecRoot | ObjTag::Array | ObjTag::PamSeq | ObjTag::FlatI64 | ObjTag::FlatF64 => {
             let len = match tag {
+                ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                    usize::try_from(heap.flat_len_inner(coll).unwrap_or(0)).unwrap_or(0)
+                }
                 ObjTag::PVecRoot => {
                     usize::try_from(heap.pvec_len_inner(coll).unwrap_or(0)).unwrap_or(0)
                 }

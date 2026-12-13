@@ -57,7 +57,9 @@ pub const fn layout_on_cycle(tag: ObjTag) -> bool {
         | ObjTag::RopeLeaf
         | ObjTag::BytesBuf
         | ObjTag::Range
-        | ObjTag::IntervalSet => false,
+        | ObjTag::IntervalSet
+        | ObjTag::FlatI64
+        | ObjTag::FlatF64 => false,
         ObjTag::RopeConcat
         | ObjTag::Tuple
         | ObjTag::Array

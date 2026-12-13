@@ -219,10 +219,16 @@ pub(crate) unsafe fn matches_carrier(ctx: &RtContext, code: u8, word: Word) -> b
                         .atom_payload_parts(word)
                         .is_ok_and(|(id, _)| id == INTERNAL_BYTES_TAG)
             }
-            7 => ctx
-                .heap
-                .header(word)
-                .is_ok_and(|h| matches!(h.tag, ObjTag::Array | ObjTag::PVecRoot | ObjTag::PamSeq)),
+            7 => ctx.heap.header(word).is_ok_and(|h| {
+                matches!(
+                    h.tag,
+                    ObjTag::Array
+                        | ObjTag::PVecRoot
+                        | ObjTag::PamSeq
+                        | ObjTag::FlatI64
+                        | ObjTag::FlatF64
+                )
+            }),
             8 => ctx.heap.header(word).is_ok_and(|h| h.tag == ObjTag::PSet),
             9 => ctx.heap.header(word).is_ok_and(|h| h.tag == ObjTag::PMap),
             10 => ctx.heap.header(word).is_ok_and(|h| h.tag == ObjTag::Range),

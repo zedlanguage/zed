@@ -89,7 +89,9 @@ pub(crate) fn len_to_u32(len: usize) -> Result<u32, RtError> {
 pub fn object_layout(tag: ObjTag, cap: u32) -> Result<Layout, RtError> {
     let cap_usize = cap as usize;
     let payload_bytes = match tag {
-        ObjTag::BigInt => cap_usize.checked_mul(std::mem::size_of::<u64>()),
+        ObjTag::BigInt | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            cap_usize.checked_mul(std::mem::size_of::<u64>())
+        }
         ObjTag::RopeLeaf | ObjTag::BytesBuf => Some(cap_usize),
         ObjTag::RopeConcat => Some(std::mem::size_of::<RopeConcatBody>()),
         ObjTag::Tuple | ObjTag::Array | ObjTag::PVecNode => {

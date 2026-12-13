@@ -55,11 +55,11 @@ pub use crate::abi_memo::{
     zed_rt_memo_scope_exit,
 };
 pub use crate::abi_objects::{
-    zed_rt_array_get, zed_rt_array_len, zed_rt_array_new, zed_rt_array_set_reuse,
-    zed_rt_atom_payload_get, zed_rt_atom_payload_new, zed_rt_atom_payload_tag,
-    zed_rt_closure_arity, zed_rt_closure_capture, zed_rt_closure_fn_ptr, zed_rt_closure_new,
-    zed_rt_record_get, zed_rt_record_new, zed_rt_record_with, zed_rt_tuple_get, zed_rt_tuple_len,
-    zed_rt_tuple_new, zed_rt_tuple_set_reuse,
+    zed_rt_array_get, zed_rt_array_len, zed_rt_array_make, zed_rt_array_new, zed_rt_array_push,
+    zed_rt_array_set_reuse, zed_rt_array_slice, zed_rt_atom_payload_get, zed_rt_atom_payload_new,
+    zed_rt_atom_payload_tag, zed_rt_closure_arity, zed_rt_closure_capture, zed_rt_closure_fn_ptr,
+    zed_rt_closure_new, zed_rt_record_get, zed_rt_record_new, zed_rt_record_with, zed_rt_tuple_get,
+    zed_rt_tuple_len, zed_rt_tuple_new, zed_rt_tuple_set_reuse,
 };
 pub use crate::abi_par_fold::{
     zed_rt_fold_seq_serial, zed_rt_par_fold_canonical_tree, zed_rt_par_fold_f64_canonical,

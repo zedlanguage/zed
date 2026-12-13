@@ -523,7 +523,13 @@ fn rc_restitute_and_dismantle_o1_heap_bytes_and_shared_persistence() -> TestRes 
                     .expect("PVec restitute call must succeed");
                 let allocs = rt.heap.stats().total_allocs;
                 assert!(allocs <= 4, "PVec restitute loop allocated O(N): {allocs}");
-                assert!(rt.heap.stats().total_reuses >= (steps as u64) / 4);
+                let is_flat = rt.heap.header(res).is_ok_and(|h| {
+                    matches!(h.tag, zed_rt::ObjTag::FlatI64 | zed_rt::ObjTag::FlatF64)
+                });
+                assert!(
+                    is_flat || rt.heap.stats().total_reuses >= (steps as u64) / 4,
+                    "expected in-place reuse or inline FlatI64 mutation"
+                );
                 assert_eq!(rt.heap.pvec_get(res, 1).expect("pvec_get"), Word::int(1));
                 rt.heap.dec_rc(res).expect("dec_rc");
                 assert_eq!(rt.heap.live_objects(), 0);

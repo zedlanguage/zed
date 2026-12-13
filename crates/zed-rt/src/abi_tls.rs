@@ -30,6 +30,7 @@ fn read_word_seq(heap: &RtHeap, list_word: Word) -> Result<Vec<Word>, RtError> {
     match hdr.tag {
         ObjTag::Array => Ok(heap.array_items_inner(list_word)?.to_vec()),
         ObjTag::PVecRoot => heap.pvec_to_vec_inner(list_word),
+        ObjTag::FlatI64 | ObjTag::FlatF64 => heap.flat_to_words_inner(list_word),
         other => Err(RtError::TagMismatch {
             expected: ObjTag::Array,
             actual: other,

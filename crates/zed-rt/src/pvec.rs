@@ -141,13 +141,19 @@ impl RtHeap {
         }
     }
 
-    /// Returns the logical element count of a persistent vector in `O(1)`.
+    /// Returns the logical element count of a persistent vector (or flat array) in `O(1)`.
     pub(crate) fn pvec_len_inner(&self, word: Word) -> Result<u64, RtError> {
+        if let Ok(v) = self.flat_view(word) {
+            return Ok(v.len as u64);
+        }
         Ok(self.pvec_root_body(word)?.1.len)
     }
 
-    /// Reads element `idx` of a persistent vector in `O(log_32 N)` (<= 6 hops).
+    /// Reads element `idx` of a persistent vector (or flat array).
     pub(crate) fn pvec_get_inner(&self, word: Word, idx: u64) -> Result<Word, RtError> {
+        if self.flat_view(word).is_ok() {
+            return self.flat_get_inner(word, idx);
+        }
         let (_, body) = self.pvec_root_body(word)?;
         if idx >= body.len {
             return Err(RtError::OutOfBounds {
@@ -418,19 +424,25 @@ impl RtHeap {
         }
     }
 
-    /// Visits every element of a persistent vector left-to-right iteratively in `O(N)`.
+    /// Visits every element of a persistent vector (or flat array) left-to-right in `O(N)`.
     pub(crate) fn pvec_for_each_inner(
         &self,
         word: Word,
         visit: impl FnMut(Word),
     ) -> Result<(), RtError> {
+        if self.flat_view(word).is_ok() {
+            return self.flat_for_each_inner(word, visit);
+        }
         let (_, body) = self.pvec_root_body(word)?;
         self.pvec_for_each_body(body, visit);
         Ok(())
     }
 
-    /// Materializes a persistent vector into a Rust `Vec<Word>` in `O(N)` time.
+    /// Materializes a persistent vector (or flat array) into a Rust `Vec<Word>` in `O(N)`.
     pub(crate) fn pvec_to_vec_inner(&self, word: Word) -> Result<Vec<Word>, RtError> {
+        if self.flat_view(word).is_ok() {
+            return self.flat_to_words_inner(word);
+        }
         let (_, body) = self.pvec_root_body(word)?;
         let cap = usize::try_from(body.len).unwrap_or(0);
         let mut out = Vec::with_capacity(cap);

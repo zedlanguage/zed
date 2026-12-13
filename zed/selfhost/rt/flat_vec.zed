@@ -1,0 +1,465 @@
+//! Mirrors: crates/zed-rt/src/flat_vec.rs
+
+import rt.heap.{heap_alloc_raw, heap_bump_reuse_count, heap_header, heap_release_live, heap_retain_live};
+
+import rt.heap_raw.{
+  HeapSlot,
+  RtHeap,
+  heap_ptr_of,
+  heap_slot_get,
+  heap_slot_set,
+  heap_word_from_ptr,
+  len_to_u32,
+  rc_header_new,
+};
+
+import rt.heap_tags.{
+  RtError,
+  header_size,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  rt_err_out_of_bounds,
+  rt_err_tag_mismatch,
+};
+
+import rt.pvec.{heap_alloc_pvec};
+
+import rt.word.{Word, word_int, word_is_scalar};
+
+import rt.word_atoms.{canon_nan_bits, i64_to_u64_bits, mask_u64, tag_f64, tag_int, u32_max};
+
+/// Byte offset of element `0` inside a flat unboxed array (`24`, immediately after `RcHeader`).
+///
+/// ## Returns
+/// Byte offset `24`.
+flat_payload_offset() -> int = header_size();
+
+/// Element kind code for inline two's-complement `i64` arrays (`0`).
+///
+/// ## Returns
+/// Kind code `0`.
+flat_kind_i64() -> int = 0;
+
+/// Element kind code for inline canonical-NaN `f64` arrays (`1`).
+///
+/// ## Returns
+/// Kind code `1`.
+flat_kind_f64() -> int = 1;
+
+/// Canonicalizes any IEEE-754 NaN bit pattern to [canon_nan_bits].
+///
+/// ## Params
+/// - [bits]: Raw unsigned 64-bit IEEE-754 payload bits.
+///
+/// ## Returns
+/// Canonicalized unsigned 64-bit IEEE-754 payload bits.
+canon_f64_bits(bits: int) -> int {
+  u = mask_u64(bits);
+  exp = bitAnd(shr(u, 52), 2047);
+  frac = bitAnd(u, 4503599627370495);
+  if exp == 2047 && frac != 0 then canon_nan_bits() else u
+}
+
+/// Maps a flat element kind code (`0` or `1`) to its `ObjTag` (`20` or `21`).
+///
+/// ## Params
+/// - [kind]: Flat element kind code.
+///
+/// ## Returns
+/// Corresponding `ObjTag` discriminant.
+flat_kind_obj_tag(kind: int) -> int = if kind == flat_kind_i64() { obj_tag_flat_i64() } else {
+  obj_tag_flat_f64()
+};
+
+/// Classifies an `ObjTag` discriminant as a flat element kind (`-1` when not flat).
+///
+/// ## Params
+/// - [tag]: `ObjTag` discriminant.
+///
+/// ## Returns
+/// `0` (`FlatI64`), `1` (`FlatF64`), or `-1`.
+flat_kind_of_tag(tag: int) -> int = if tag == obj_tag_flat_i64() { flat_kind_i64() } else if tag
+  == obj_tag_flat_f64() { flat_kind_f64() } else { -1 };
+
+/// Classifies a scalar [Word] as a flat element kind (`-1` for non-`int`/non-`f64`).
+///
+/// ## Params
+/// - [w]: Element word.
+///
+/// ## Returns
+/// `0` (`int`), `1` (`f64`), or `-1`.
+flat_kind_of_word(w: Word) -> int = if w.tag == tag_int() { flat_kind_i64() } else if w.tag == tag_f64() {
+  flat_kind_f64()
+} else { -1 };
+
+/// Reconstructs the element [Word] for `(kind, bits)`.
+///
+/// ## Params
+/// - [kind]: Flat element kind (`0` or `1`).
+/// - [bits]: Stored 64-bit scalar payload bits.
+///
+/// ## Returns
+/// Scalar [Word].
+flat_word_of(kind: int, bits: int) -> Word = if kind == flat_kind_i64() {
+  Word(tag: tag_int(), payload: mask_u64(bits))
+} else { Word(tag: tag_f64(), payload: canon_f64_bits(bits)) };
+
+/// Extracts canonical 64-bit element bits when [w] matches [kind], or `#none`.
+///
+/// ## Params
+/// - [kind]: Required flat element kind.
+/// - [w]: Candidate element word.
+///
+/// ## Returns
+/// `#some(bits)` or `#none`.
+flat_bits_of(kind: int, w: Word) -> #none | #some(int) = if kind == flat_kind_i64() && w.tag == tag_int() {
+  #some(mask_u64(w.payload))
+} else if kind == flat_kind_f64() && w.tag == tag_f64() { #some(canon_f64_bits(w.payload)) } else { #none };
+
+/// Computes amortized `2x` growth capacity from [len] (at least `4`, capped at `u32::MAX`).
+///
+/// ## Params
+/// - [len]: Current logical element count.
+///
+/// ## Returns
+/// Next capacity (`>= max(4, len + 1)`).
+flat_grown_cap(len: int) -> int {
+  doubled = len * 2;
+  at_least = if doubled > len then doubled else len + 1;
+  c = if at_least < 4 then 4 else at_least;
+  if c > u32_max() then u32_max() else c
+}
+
+/// Allocates a flat array of [kind] storing [bits] with capacity `max(cap, bits.len)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [kind]: Element kind (`0` or `1`).
+/// - [bits]: Initial raw 64-bit element payloads.
+/// - [cap]: Requested element capacity.
+///
+/// ## Returns
+/// Pair `(updated_heap, flat_word)` or [#rtErr].
+heap_flat_alloc_bits(heap: RtHeap, kind: int, bits: [int], cap: int) -> (RtHeap, Word) | RtError {
+  eff_cap = if cap > bits.len then cap else bits.len;
+  match len_to_u32(eff_cap) {
+    #rtErr(e) -> #rtErr(e),
+    cap32 -> match len_to_u32(bits.len) {
+      #rtErr(e) -> #rtErr(e),
+      len32 -> {
+        hdr = rc_header_new(flat_kind_obj_tag(kind), 0, 0, len32, cap32, 0);
+        match heap_alloc_raw(heap, hdr, [], [], bits) {
+          #rtErr(e) -> #rtErr(e),
+          (h1, addr) -> (h1, heap_word_from_ptr(addr)),
+        }
+      },
+    },
+  }
+}
+
+/// Allocates a `FlatI64` holding signed integer elements [items] with capacity `max(cap, items.len)`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Signed `i64` elements.
+/// - [cap]: Requested capacity.
+///
+/// ## Returns
+/// Pair `(updated_heap, flat_word)` or [#rtErr].
+heap_alloc_flat_i64(heap: RtHeap, items: [int], cap: int) -> (RtHeap, Word) | RtError {
+  bits = loop i {
+    initial .out: [int] = [];
+    while i < items.len;
+    out' = out.push(i64_to_u64_bits(items[i] else #outOfBounds -> 0));
+  }.out;
+  heap_flat_alloc_bits(heap, flat_kind_i64(), bits, cap)
+}
+
+/// Allocates a `FlatF64` holding raw IEEE-754 bit patterns [bits] (NaNs canonicalized).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [bits]: Raw 64-bit IEEE-754 element bit patterns.
+/// - [cap]: Requested capacity.
+///
+/// ## Returns
+/// Pair `(updated_heap, flat_word)` or [#rtErr].
+heap_alloc_flat_f64_bits(heap: RtHeap, bits: [int], cap: int) -> (RtHeap, Word) | RtError {
+  canon = loop i {
+    initial .out: [int] = [];
+    while i < bits.len;
+    out' = out.push(canon_f64_bits(bits[i] else #outOfBounds -> 0));
+  }.out;
+  heap_flat_alloc_bits(heap, flat_kind_f64(), canon, cap)
+}
+
+/// Allocates a flat array of [len] copies of [init] when [init] is inline `int` or `f64`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [len]: Element count.
+/// - [init]: Fill element word.
+///
+/// ## Returns
+/// `#some((updated_heap, flat_word))`, `#none`, or [#rtErr].
+heap_alloc_flat_filled(heap: RtHeap, len: int, init: Word) -> #none | #some((RtHeap, Word)) | RtError {
+  kind = flat_kind_of_word(init);
+  if kind < 0 { #none } else {
+    match flat_bits_of(kind, init) {
+      #none -> #none,
+      #some(b) -> {
+        bits = loop i {
+          initial .out: [int] = [];
+          while i < len;
+          out' = out.push(b);
+        }.out;
+        match heap_flat_alloc_bits(heap, kind, bits, len) { #rtErr(e) -> #rtErr(e), pair -> #some(pair) }
+      },
+    }
+  }
+}
+
+/// Allocates a flat array from [items] when non-empty and homogeneous `int`/`f64`, else `#none`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [items]: Element words.
+///
+/// ## Returns
+/// `#some((updated_heap, flat_word))`, `#none`, or [#rtErr].
+heap_alloc_flat_from_words(heap: RtHeap, items: [Word]) -> #none | #some((RtHeap, Word)) | RtError {
+  if items.len == 0 { #none } else {
+    w0 = items[0] else #outOfBounds -> word_int(0);
+    kind = flat_kind_of_word(w0);
+    if kind < 0 { #none } else {
+      st = loop i {
+        initial .ok = true;
+        initial .bits: [int] = [];
+        while i < items.len && ok;
+        w = items[i] else #outOfBounds -> word_int(0);
+        match flat_bits_of(kind, w) {
+          #some(b) -> {
+            bits' = bits.push(b);
+          },
+          #none -> {
+            ok' = false;
+          },
+        };
+      };
+      if !st.ok { #none } else {
+        match heap_flat_alloc_bits(heap, kind, st.bits, st.bits.len) {
+          #rtErr(e) -> #rtErr(e),
+          pair -> #some(pair),
+        }
+      }
+    }
+  }
+}
+
+/// Starts a growable singleton flat array `[val]` (cap `4`) when [val] is inline `int`/`f64`.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [val]: First element word.
+///
+/// ## Returns
+/// `#some((updated_heap, flat_word))`, `#none`, or [#rtErr].
+heap_flat_singleton(heap: RtHeap, val: Word) -> #none | #some((RtHeap, Word)) | RtError {
+  kind = flat_kind_of_word(val);
+  if kind < 0 { #none } else {
+    match flat_bits_of(kind, val) {
+      #none -> #none,
+      #some(b) -> match heap_flat_alloc_bits(heap, kind, [b], flat_grown_cap(0)) {
+        #rtErr(e) -> #rtErr(e),
+        pair -> #some(pair),
+      },
+    }
+  }
+}
+
+/// Resolves [w] into `(addr, kind, slot)` when live and flat, or `#rtErr`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Candidate flat array word.
+///
+/// ## Returns
+/// Triple `(addr, kind, slot)` or [#rtErr].
+local flat_slot(heap: RtHeap, w: Word) -> (int, int, HeapSlot) | RtError = match heap_ptr_of(w) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      kind = flat_kind_of_tag(slot.hdr.tag);
+      if !slot.alive || kind < 0 then rt_err_tag_mismatch(obj_tag_flat_i64(), slot.hdr.tag) else (
+        addr,
+        kind,
+        slot,
+      )
+    },
+  },
+};
+
+/// Returns the logical element count of a live flat array.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Flat array word.
+///
+/// ## Returns
+/// Element count or [#rtErr].
+heap_flat_len(heap: RtHeap, w: Word) -> int | RtError = match flat_slot(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  (_, _, slot) -> slot.hdr.len,
+};
+
+/// Reads element [idx] of a live flat array as a scalar [Word].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Flat array word.
+/// - [idx]: 0-based index.
+///
+/// ## Returns
+/// Scalar element [Word] or [#rtErr].
+heap_flat_get(heap: RtHeap, w: Word, idx: int) -> Word | RtError = match flat_slot(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  (_, kind, slot) -> if idx < 0 || idx >= slot.hdr.len { rt_err_out_of_bounds(idx, slot.hdr.len) } else {
+    flat_word_of(kind, slot.ints[idx] else #outOfBounds -> 0)
+  },
+};
+
+/// Materializes all elements of a live flat array as scalar [Word]s.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [w]: Flat array word.
+///
+/// ## Returns
+/// Array of element [Word]s or [#rtErr].
+heap_flat_to_words(heap: RtHeap, w: Word) -> [Word] | RtError = match flat_slot(heap, w) {
+  #rtErr(e) -> #rtErr(e),
+  (_, kind, slot) -> loop i {
+    initial .out: [Word] = [];
+    while i < slot.hdr.len;
+    out' = out.push(flat_word_of(kind, slot.ints[i] else #outOfBounds -> 0));
+  }.out,
+};
+
+/// Updates element [idx] of flat array [old] (`rc == 1` in place, COW copy when shared, or promotion to
+/// `PVec` on element-kind mismatch).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed flat array word.
+/// - [idx]: 0-based index.
+/// - [val]: Replacement element word.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_word)` or [#rtErr].
+heap_flat_set(heap: RtHeap, old: Word, idx: int, val: Word) -> (RtHeap, Word) | RtError {
+  match flat_slot(heap, old) {
+    #rtErr(e) -> #rtErr(e),
+    (addr, kind, slot) -> if idx < 0 || idx >= slot.hdr.len { rt_err_out_of_bounds(idx, slot.hdr.len) } else {
+      match flat_bits_of(kind, val) {
+        #some(b) -> if slot.hdr.refcount == 1 {
+          next_ints = slot.ints.set(idx, b) else #outOfBounds -> slot.ints;
+          h1 = heap_slot_set(heap, addr, slot with { ints = next_ints });
+          (heap_bump_reuse_count(h1), old)
+        } else {
+          copied = slot.ints.slice(0, slot.hdr.len).set(idx, b) else #outOfBounds -> slot.ints;
+          match heap_flat_alloc_bits(heap, kind, copied, slot.hdr.len) {
+            #rtErr(e) -> #rtErr(e),
+            (h1, fresh) -> (heap_release_live(h1, old), fresh),
+          }
+        },
+        #none -> {
+          valid = if word_is_scalar(val) { true } else {
+            match heap_header(heap, val) { #rtErr(_) -> false, _ -> true }
+          };
+          if !valid { rt_err_tag_mismatch(obj_tag_flat_i64(), val.tag) } else {
+            words = loop i {
+              initial .out: [Word] = [];
+              while i < slot.hdr.len;
+              w_i = if i == idx { val } else { flat_word_of(kind, slot.ints[i] else #outOfBounds -> 0) };
+              out' = out.push(w_i);
+            }.out;
+            match heap_alloc_pvec(heap, words) {
+              #rtErr(e) -> #rtErr(e),
+              (h1, pv) -> (heap_release_live(h1, old), pv),
+            }
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Appends [val] to flat array [old] (`rc == 1 && len < cap` in place, `2x` growth when full or shared, or
+/// promotion to `PVec` on element-kind mismatch).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [old]: Consumed flat array word.
+/// - [val]: Element to append.
+///
+/// ## Returns
+/// Pair `(updated_heap, new_word)` or [#rtErr].
+heap_flat_push(heap: RtHeap, old: Word, val: Word) -> (RtHeap, Word) | RtError {
+  match flat_slot(heap, old) {
+    #rtErr(e) -> #rtErr(e),
+    (addr, kind, slot) -> match flat_bits_of(kind, val) {
+      #some(b) -> match len_to_u32(slot.hdr.len + 1) {
+        #rtErr(e) -> #rtErr(e),
+        new_len -> if slot.hdr.refcount == 1 && slot.hdr.len < slot.hdr.cap {
+          next_ints = slot.ints.slice(0, slot.hdr.len).push(b);
+          h1 = heap_slot_set(
+            heap,
+            addr,
+            slot with { hdr = slot.hdr with { len = new_len }, ints = next_ints },
+          );
+          (heap_bump_reuse_count(h1), old)
+        } else {
+          next_ints = slot.ints.slice(0, slot.hdr.len).push(b);
+          match heap_flat_alloc_bits(heap, kind, next_ints, flat_grown_cap(slot.hdr.len)) {
+            #rtErr(e) -> #rtErr(e),
+            (h1, fresh) -> (heap_release_live(h1, old), fresh),
+          }
+        },
+      },
+      #none -> {
+        words = loop i {
+          initial .out: [Word] = [];
+          while i < slot.hdr.len;
+          out' = out.push(flat_word_of(kind, slot.ints[i] else #outOfBounds -> 0));
+        }.out.push(val);
+        match heap_alloc_pvec(heap, words) {
+          #rtErr(e) -> #rtErr(e),
+          (h1, pv) -> (heap_release_live(h1, old), pv),
+        }
+      },
+    },
+  }
+}
+
+/// Slices a live flat array `w[start..end)` (full range retains `w` in `O(1)`).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Borrowed flat array word.
+/// - [start]: Inclusive start index.
+/// - [end]: Exclusive end index.
+///
+/// ## Returns
+/// Pair `(updated_heap, sliced_word)` or [#rtErr].
+heap_flat_slice(heap: RtHeap, w: Word, start: int, end: int) -> (RtHeap, Word) | RtError {
+  match flat_slot(heap, w) {
+    #rtErr(e) -> #rtErr(e),
+    (_, kind, slot) -> if start < 0 || start > end || end > slot.hdr.len {
+      rt_err_out_of_bounds(if end > start then end else start, slot.hdr.len)
+    } else if start == 0 && end == slot.hdr.len { (heap_retain_live(heap, w), w) } else {
+      sub = slot.ints.slice(start, end);
+      heap_flat_alloc_bits(heap, kind, sub, sub.len)
+    },
+  }
+}

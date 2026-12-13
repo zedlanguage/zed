@@ -12,7 +12,12 @@ import rt.heap.{heap_header};
 
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
 
-import rt.heap_tags.{obj_tag_array, obj_tag_pvec_root, obj_tag_record};
+import rt.heap_tags.{obj_tag_array, obj_tag_flat_f64, obj_tag_flat_i64, obj_tag_pvec_root, obj_tag_record};
+
+local is_seq_tag(t: int) -> bool = t == obj_tag_pvec_root()
+  || t == obj_tag_array()
+  || t == obj_tag_flat_i64()
+  || t == obj_tag_flat_f64();
 
 import rt.pvec.{heap_alloc_pvec};
 
@@ -30,10 +35,7 @@ struct FlatBatchMatF64 { batch: int, rows: int, cols: int, data: [f64] }
 
 /// Extracts the underlying `PVec`/`Array` word from a structured matrix `Record` or direct collection.
 unwrap_struct_pvec(heap: RtHeap, word: Word) -> #none | #some(Word) {
-  is_seq = match heap_header(heap, word) {
-    #rtErr(_) -> false,
-    h -> h.tag == obj_tag_pvec_root() || h.tag == obj_tag_array(),
-  };
+  is_seq = match heap_header(heap, word) { #rtErr(_) -> false, h -> is_seq_tag(h.tag) };
   if is_seq { #some(word) } else {
     match heap_ptr_of(word) {
       #rtErr(_) -> #none,
@@ -44,10 +46,7 @@ unwrap_struct_pvec(heap: RtHeap, word: Word) -> #none | #some(Word) {
             initial .found: #none | #some(Word) = #none;
             while i < slot.words.len && match found { #none -> true, #some(_) -> false };
             fw = slot.words[i] else #outOfBounds -> word_unit();
-            ok = match heap_header(heap, fw) {
-              #rtErr(_) -> false,
-              fh -> fh.tag == obj_tag_pvec_root() || fh.tag == obj_tag_array(),
-            };
+            ok = match heap_header(heap, fw) { #rtErr(_) -> false, fh -> is_seq_tag(fh.tag) };
             if ok {
               found' = #some(fw);
             };
@@ -58,12 +57,9 @@ unwrap_struct_pvec(heap: RtHeap, word: Word) -> #none | #some(Word) {
   }
 }
 
-/// Reads a flat 1D `[f64]` vector from a live `PVec`/`Array` word in [heap].
+/// Reads a flat 1D `[f64]` vector from a live `PVec`/`Array`/`FlatF64` word in [heap].
 read_vec_f64(heap: RtHeap, word: Word) -> #none | #some([f64]) {
-  is_seq = match heap_header(heap, word) {
-    #rtErr(_) -> false,
-    h -> h.tag == obj_tag_pvec_root() || h.tag == obj_tag_array(),
-  };
+  is_seq = match heap_header(heap, word) { #rtErr(_) -> false, h -> is_seq_tag(h.tag) };
   if !is_seq { #none } else {
     items = seq_items_vec(heap, word);
     st = loop i {
@@ -86,10 +82,7 @@ read_vec_f64(heap: RtHeap, word: Word) -> #none | #some([f64]) {
 
 /// Reads a rectangular 2D `f64` matrix from a nested `PVec`/`Array` word in [heap].
 read_mat_f64(heap: RtHeap, word: Word) -> #none | #some(FlatMatF64) {
-  is_seq = match heap_header(heap, word) {
-    #rtErr(_) -> false,
-    h -> h.tag == obj_tag_pvec_root() || h.tag == obj_tag_array(),
-  };
+  is_seq = match heap_header(heap, word) { #rtErr(_) -> false, h -> is_seq_tag(h.tag) };
   if !is_seq { #none } else {
     row_ws = seq_items_vec(heap, word);
     if row_ws.len == 0 { #some(FlatMatF64(rows: 0, cols: 0, data: [])) } else {
@@ -126,10 +119,7 @@ read_mat_f64(heap: RtHeap, word: Word) -> #none | #some(FlatMatF64) {
 
 /// Reads a rectangular 3D batched `f64` matrix tensor from a nested `PVec`/`Array` word in [heap].
 read_batch_mat_f64(heap: RtHeap, word: Word) -> #none | #some(FlatBatchMatF64) {
-  is_seq = match heap_header(heap, word) {
-    #rtErr(_) -> false,
-    h -> h.tag == obj_tag_pvec_root() || h.tag == obj_tag_array(),
-  };
+  is_seq = match heap_header(heap, word) { #rtErr(_) -> false, h -> is_seq_tag(h.tag) };
   if !is_seq { #none } else {
     mats = seq_items_vec(heap, word);
     if mats.len == 0 { #none } else {

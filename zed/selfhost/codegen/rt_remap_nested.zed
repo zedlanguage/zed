@@ -14,7 +14,14 @@ import rt.heap_pam_seq.{heap_pam_seq_to_vec};
 
 import rt.heap_raw.{RtHeap};
 
-import rt.heap_tags.{obj_tag_array, obj_tag_pam_seq, obj_tag_pmap, obj_tag_pvec_root};
+import rt.heap_tags.{
+  obj_tag_array,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  obj_tag_pam_seq,
+  obj_tag_pmap,
+  obj_tag_pvec_root,
+};
 
 import rt.pmap.{heap_alloc_pmap, heap_pmap_entries};
 
@@ -44,7 +51,10 @@ local extract_level_kv(heap: RtHeap, cur: Word) -> #none | #some([(Word, Word)])
         }.out,
       ),
     }
-  } else if hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root() {
+  } else if hdr.tag == obj_tag_array()
+    || hdr.tag == obj_tag_flat_i64()
+    || hdr.tag == obj_tag_flat_f64()
+    || hdr.tag == obj_tag_pvec_root() {
     xs = seq_items_vec(heap, cur);
     #some(
       loop i {

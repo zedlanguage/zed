@@ -336,6 +336,13 @@ fn push_heap_read_task(
                 work.push(ReadTask::Enter(rf.value));
             }
         }
+        ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            let ws = heap.flat_to_words_inner(word).ok()?;
+            work.push(ReadTask::FinishList(ws.len()));
+            for &w in ws.iter().rev() {
+                work.push(ReadTask::Enter(w));
+            }
+        }
         ObjTag::PVecRoot => {
             let ws = heap.pvec_to_vec_inner(word).ok()?;
             work.push(ReadTask::FinishList(ws.len()));

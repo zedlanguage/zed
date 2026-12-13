@@ -94,6 +94,10 @@ pub mod ffi_isolate;
 pub mod ffi_runtime;
 pub mod ffi_runtime_desc;
 pub mod ffi_runtime_dl;
+pub mod flat_vec;
+mod flat_vec_api;
+mod flat_vec_fold;
+mod flat_vec_ops;
 pub mod frame_ring;
 mod frame_ring_ops;
 pub mod fuel;
@@ -306,6 +310,7 @@ pub use ffi_runtime::{
 };
 pub use ffi_runtime_desc::{DecodedFfiDesc, candidate_library_paths, decode_ffi_desc};
 pub use ffi_runtime_dl::ExportInvokeArg;
+pub use flat_vec::{FLAT_PAYLOAD_OFFSET, FlatKind, canon_f64_bits};
 pub use frame_ring::{FrameBank, FrameRetention, FrameRing, FrameRingError};
 pub use fuel::{FuelScope, FuelScopeStack, INLINE_FUEL_DEPTH};
 pub use heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap, RtStats};

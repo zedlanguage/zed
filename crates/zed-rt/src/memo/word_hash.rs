@@ -318,6 +318,10 @@ pub(super) fn push_compound_heap_word(
         }
         ObjTag::Tuple => push_seq_frame(stack, addr, VAL_TUPLE, heap.tuple_items_inner(word)?),
         ObjTag::Array => push_seq_frame(stack, addr, VAL_SEQ, heap.array_items_inner(word)?),
+        ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            let items = heap.flat_to_words_inner(word)?;
+            push_seq_frame(stack, addr, VAL_SEQ, &items);
+        }
         ObjTag::PVecRoot => {
             let items = heap.pvec_to_vec_inner(word)?;
             push_seq_frame(stack, addr, VAL_SEQ, &items);

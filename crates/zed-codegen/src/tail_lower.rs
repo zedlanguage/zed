@@ -75,6 +75,7 @@ pub(crate) struct TailLoopState {
     pub(crate) body_rid: RegionId,
     pub(crate) header_blk: Option<Block>,
     pub(crate) param_reprs: Vec<ValRepr>,
+    pub(crate) carried_indices: Vec<usize>,
     pub(crate) borrowed_slots: Vec<BorrowedLoopSlot>,
     pub(crate) needs_stack_guard: bool,
     pub(crate) lambda_clo: Option<LambdaCloOwned>,
@@ -93,6 +94,7 @@ impl TailLoopState {
             body_rid,
             header_blk: None,
             param_reprs: Vec::new(),
+            carried_indices: Vec::new(),
             borrowed_slots: Vec::new(),
             needs_stack_guard,
             lambda_clo: Some(lambda_clo),
@@ -122,6 +124,7 @@ fn build_mask_only_tail_state(
         body_rid,
         header_blk: None,
         param_reprs: Vec::new(),
+        carried_indices: Vec::new(),
         borrowed_slots,
         needs_stack_guard,
         lambda_clo: None,
@@ -139,6 +142,7 @@ fn build_mask_only_tail_state(
 )]
 pub(crate) fn enter_tail_loop_header(
     builder: &mut FunctionBuilder<'_>,
+    zir: &zed_zir::ZirModule,
     opt: &ModuleOptPlan,
     body_rid: RegionId,
     param_vids: &[ValueId],
@@ -169,11 +173,17 @@ pub(crate) fn enter_tail_loop_header(
         )));
     }
 
-    let mut header_reprs: Vec<ValRepr> = param_vids.iter().map(|&p| opt.repr(p)).collect();
-    let param_reprs = header_reprs.clone();
-    let mut init_vals: Vec<SsaVal> = param_vids
+    let param_reprs: Vec<ValRepr> = param_vids.iter().map(|&p| opt.repr(p)).collect();
+    let carried_indices = crate::ssa_restitute_ops::compute_self_tail_carried_params(
+        zir,
+        body_rid,
+        param_vids,
+        &tail_plan.self_tail_apply_ids(),
+    );
+    let mut header_reprs: Vec<ValRepr> = carried_indices.iter().map(|&i| param_reprs[i]).collect();
+    let mut init_vals: Vec<SsaVal> = carried_indices
         .iter()
-        .map(|&p| val_map.get(p).copied().unwrap_or(SsaVal::Unit))
+        .map(|&i| val_map.get(param_vids[i]).copied().unwrap_or(SsaVal::Unit))
         .collect();
     for flag in init_flags {
         header_reprs.push(ValRepr::UnboxedBool);
@@ -186,12 +196,12 @@ pub(crate) fn enter_tail_loop_header(
     builder.switch_to_block(header_blk);
 
     let carried = unpack_block_results(builder, header_blk, &header_reprs)?;
-    for (&pvid, &val) in param_vids.iter().zip(carried.iter()) {
-        val_map.insert(pvid, val);
+    for (&pidx, &val) in carried_indices.iter().zip(carried.iter()) {
+        val_map.insert(param_vids[pidx], val);
     }
     let mut borrowed_slots = Vec::with_capacity(active_borrowed.len());
     for (slot_i, &(param_idx, param_vid)) in active_borrowed.iter().enumerate() {
-        if let SsaVal::Bool(owned_flag) = carried[param_vids.len() + slot_i] {
+        if let SsaVal::Bool(owned_flag) = carried[carried_indices.len() + slot_i] {
             borrowed_slots.push(BorrowedLoopSlot {
                 param_idx,
                 param_vid,
@@ -203,6 +213,7 @@ pub(crate) fn enter_tail_loop_header(
         body_rid,
         header_blk: Some(header_blk),
         param_reprs,
+        carried_indices,
         borrowed_slots,
         needs_stack_guard,
         lambda_clo: None,

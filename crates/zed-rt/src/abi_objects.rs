@@ -91,7 +91,8 @@ pub unsafe extern "C" fn zed_rt_tuple_set_reuse(
     }
 }
 
-/// Allocates a flat array from `(ptr, len)`.
+/// Allocates a flat array from `(ptr, len)` (`ObjTag::FlatI64`/`FlatF64` when non-empty
+/// and homogeneously inline `int`/`f64`, otherwise `ObjTag::Array`).
 ///
 /// # Safety
 /// `ctx` must be null or exclusively borrowed; when `len > 0`, `ptr` must point
@@ -108,13 +109,31 @@ pub unsafe extern "C" fn zed_rt_array_new(
     else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.alloc_array_inner(items) {
+    match c.heap.array_any_new_inner(items) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
 }
 
-/// Returns the element count of a flat array, or `-1` on error.
+/// Allocates a length-`len` array initialized with `init` (`FlatI64` for inline `int`,
+/// `FlatF64` for `f64`, otherwise `ObjTag::Array`).
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `init` must be scalar or live in `ctx`.
+#[expect(unsafe_code, reason = "C-ABI filled array constructor")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_array_make(ctx: *mut RtContext, len: usize, init: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.array_any_make_inner(len, init) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Returns the element count of an array (`FlatI64`/`FlatF64`/`Array`/`PVec`/`PamSeq`), or `-1`.
 ///
 /// # Safety
 /// `ctx` must be null or a valid live [`RtContext`] pointer.
@@ -126,9 +145,9 @@ pub unsafe extern "C" fn zed_rt_array_len(ctx: *const RtContext, word: Word) -> 
         return -1;
     };
     c.heap
-        .array_items_inner(word)
+        .array_any_len_inner(word)
         .ok()
-        .and_then(|s| i64::try_from(s.len()).ok())
+        .and_then(|n| i64::try_from(n).ok())
         .unwrap_or(-1)
 }
 
@@ -147,13 +166,14 @@ pub unsafe extern "C" fn zed_rt_array_get(ctx: *const RtContext, word: Word, idx
     let Some(c) = (unsafe { ctx_ref(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.array_get_inner(word, idx) {
+    match c.heap.array_any_get_inner(word, idx) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
 }
 
-/// Updates array element `idx`, reusing `old` in place via Perceus when unique.
+/// Updates array element `idx`, reusing `old` in place via Perceus when unique (promoting
+/// flat arrays to `PVec` on element-kind mismatch).
 ///
 /// # Safety
 /// `ctx` must be null or exclusively borrowed; `old` and `val` must be live words
@@ -170,7 +190,47 @@ pub unsafe extern "C" fn zed_rt_array_set_reuse(
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match c.heap.array_set_or_reuse_inner(old, idx, val) {
+    match c.heap.array_any_set_reuse_inner(old, idx, val) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Appends `val` to an array (`FlatI64`/`FlatF64`/`Array`/`PVec`) with Perceus in-place
+/// append and amortized `2x` growth (promoting flat arrays to `PVec` on type mismatch).
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `old` transfers one owned reference on `Ok`.
+#[expect(unsafe_code, reason = "C-ABI Perceus array push entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_array_push(ctx: *mut RtContext, old: Word, val: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.array_any_push_inner(old, val) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Slices `word[start..end)` for `FlatI64`, `FlatF64`, `Array`, or `PVec`.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `word` (borrowed) must be live in `ctx`.
+#[expect(unsafe_code, reason = "C-ABI array slice entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_array_slice(
+    ctx: *mut RtContext,
+    word: Word,
+    start: usize,
+    end: usize,
+) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.array_any_slice_inner(word, start, end) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }

@@ -233,7 +233,9 @@ fn call_jit_bytes(
     let bytes = {
         let wref = out.as_ref(&ctx.heap)?;
         let items = match ctx.heap.inspect_obj_tag(wref)? {
-            ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(wref)?,
+            ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                ctx.heap.inspect_pvec_items(wref)?
+            }
             ObjTag::Array => ctx.heap.inspect_array_items(wref)?,
             ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(wref)?,
             other => {

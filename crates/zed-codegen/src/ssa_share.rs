@@ -224,6 +224,16 @@ impl ShareLowerIndex {
         self.rc_dec_for_flag(rt, self.is_atomic(zir, vid))
     }
 
+    #[inline]
+    pub(crate) fn has_node_promotions(&self, nid: NodeId) -> bool {
+        self.promote_before_node.contains_key(&nid)
+    }
+
+    #[inline]
+    pub(crate) fn has_region_exit_promotions(&self, rid: RegionId) -> bool {
+        self.promote_at_region_exit.contains_key(&rid)
+    }
+
     pub(crate) fn into_plan_and_stats(self) -> (SharePlan, ShareStats) {
         (self.plan, self.stats)
     }

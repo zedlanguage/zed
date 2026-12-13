@@ -18,6 +18,8 @@ import rt.heap_tags.{
   obj_tag_bigint,
   obj_tag_bytes_buf,
   obj_tag_closure,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_interval_set,
   obj_tag_pvec_node,
   obj_tag_range,
@@ -67,7 +69,9 @@ layout_on_cycle(tag: int) -> bool = !(tag == obj_tag_bigint()
   || tag == obj_tag_rope_leaf()
   || tag == obj_tag_bytes_buf()
   || tag == obj_tag_range()
-  || tag == obj_tag_interval_set());
+  || tag == obj_tag_interval_set()
+  || tag == obj_tag_flat_i64()
+  || tag == obj_tag_flat_f64());
 
 /// Zero-allocation intrusive singly-linked queue of dead (`rc == 0`) heap slots.
 ///
@@ -203,7 +207,9 @@ validated_free_layout(slot: HeapSlot) -> (int, int) | RtError {
     || t == obj_tag_array()
     || t == obj_tag_pvec_node()
     || t == obj_tag_closure()
-    || t == obj_tag_record();
+    || t == obj_tag_record()
+    || t == obj_tag_flat_i64()
+    || t == obj_tag_flat_f64();
   if variable && len > cap { rt_err_out_of_memory(len) } else {
     match object_layout(t, cap) { #rtErr(e) -> #rtErr(e), layout -> (t, layout) }
   }

@@ -348,6 +348,13 @@ pub(crate) fn read_dbsp_word(heap: &RtHeap, word: Word, depth: u8) -> Option<Dbs
             }
             Some(DbspVal::Tuple(out))
         }
+        ObjTag::FlatI64 => Some(DbspVal::List(
+            heap.flat_i64_slice_inner(word)
+                .ok()?
+                .iter()
+                .map(|&n| DbspVal::Int(n))
+                .collect(),
+        )),
         ObjTag::Array => read_word_list(heap, heap.array_items_inner(word).ok()?, depth),
         ObjTag::PVecRoot => read_word_list(heap, &heap.pvec_to_vec_inner(word).ok()?, depth),
         ObjTag::PamSeq => read_word_list(heap, &heap.pam_seq_to_vec_inner(word).ok()?, depth),

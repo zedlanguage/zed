@@ -1,5 +1,7 @@
 //! Mirrors: crates/zed-rt/src/interval_set.rs
 
+import rt.flat_vec.{heap_flat_to_words};
+
 import rt.heap.{heap_header};
 
 import rt.heap_coll.{RtInterval, range_flag_inclusive, range_flag_open};
@@ -12,6 +14,8 @@ import rt.heap_tags.{
   RtErr,
   RtError,
   obj_tag_array,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pvec_root,
@@ -136,6 +140,33 @@ heap_interval_set_from_words_owned(heap: RtHeap, items: [OwnedWord]) -> (RtHeap,
   },
 };
 
+/// Returns `true` iff [t] is a sequence tag whose elements can feed interval collection.
+///
+/// ## Params
+/// - [t]: `ObjTag` discriminant.
+///
+/// ## Returns
+/// `true` for `Array`, `FlatI64`, `FlatF64`, `PVecRoot`, or `PamSeq`.
+local is_interval_seq_tag(t: int) -> bool = t == obj_tag_array()
+  || t == obj_tag_flat_i64()
+  || t == obj_tag_flat_f64()
+  || t == obj_tag_pvec_root()
+  || t == obj_tag_pam_seq();
+
+/// Extracts element words from a sequence handle [w] with tag [t].
+///
+/// ## Params
+/// - [heap]: Runtime heap.
+/// - [t]: Validated sequence `ObjTag`.
+/// - [w]: Live sequence word.
+///
+/// ## Returns
+/// Element word slice or [#rtErr].
+local interval_seq_children(heap: RtHeap, t: int, w: Word) -> [Word] | RtError = if t == obj_tag_array() {
+  heap_array_items(heap, w)
+} else if t == obj_tag_flat_i64() || t == obj_tag_flat_f64() { heap_flat_to_words(heap, w) } else if t
+  == obj_tag_pvec_root() { heap_pvec_to_vec(heap, w) } else { heap_pam_seq_to_vec(heap, w) };
+
 /// Builds a canonical `IntervalSet` from an array of `Int`, `Range`, `IntervalSet`, or `Array` words.
 ///
 /// ## Params
@@ -190,12 +221,8 @@ heap_interval_set_from_words(heap: RtHeap, items: [Word]) -> (RtHeap, Word) | Rt
                 work' = rest;
               },
             }
-          } else if hdr.tag == obj_tag_array()
-            || hdr.tag == obj_tag_pvec_root()
-            || hdr.tag == obj_tag_pam_seq() {
-            children = if hdr.tag == obj_tag_array() { heap_array_items(heap, w) } else if hdr.tag
-              == obj_tag_pvec_root() { heap_pvec_to_vec(heap, w) } else { heap_pam_seq_to_vec(heap, w) };
-            match children {
+          } else if is_interval_seq_tag(hdr.tag) {
+            match interval_seq_children(heap, hdr.tag, w) {
               #rtErr(e) -> {
                 has_err' = true;
                 err_val' = e;

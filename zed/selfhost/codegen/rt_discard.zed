@@ -14,7 +14,15 @@ import rt.heap_pam_seq.{heap_alloc_pam_seq, heap_pam_seq_to_vec};
 
 import rt.heap_raw.{RtHeap};
 
-import rt.heap_tags.{obj_tag_array, obj_tag_pam_seq, obj_tag_pmap, obj_tag_pset, obj_tag_pvec_root};
+import rt.heap_tags.{
+  obj_tag_array,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  obj_tag_pam_seq,
+  obj_tag_pmap,
+  obj_tag_pset,
+  obj_tag_pvec_root,
+};
 
 import rt.pmap.{heap_alloc_pmap, heap_pmap_entries};
 
@@ -44,7 +52,11 @@ zed_jit_seq_filter_owned(heap: RtHeap, at: AtomTable, coll: Word, pred: (RtHeap,
       #rtErr(e) -> (heap, rt_err_atom(at, e)),
       hdr -> {
         is_pam = hdr.tag == obj_tag_pam_seq();
-        is_seq = is_pam || hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root();
+        is_seq = is_pam
+          || hdr.tag == obj_tag_array()
+          || hdr.tag == obj_tag_flat_i64()
+          || hdr.tag == obj_tag_flat_f64()
+          || hdr.tag == obj_tag_pvec_root();
         if !is_seq { (heap, word_atom(at.type_mismatch)) } else {
           xs: [Word] = if is_pam {
             match heap_pam_seq_to_vec(heap, coll) { #rtErr(_) -> [], ys -> ys }

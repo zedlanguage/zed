@@ -2,6 +2,8 @@
 
 import rt.bytes.{heap_bytes_slice_from_ptr};
 
+import rt.flat_vec.{heap_flat_to_words};
+
 import rt.heap_coll.{
   range_flag_inclusive,
   range_flag_open,
@@ -19,6 +21,8 @@ import rt.heap_tags.{
   obj_tag_array,
   obj_tag_bytes_buf,
   obj_tag_bytes_slice,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_pam_seq,
   obj_tag_pmap,
   obj_tag_pset,
@@ -467,6 +471,8 @@ enter_heap_hash(heap: RtHeap, w: Word, work: [HashTask], res: [FactAddr]) -> ([H
         (work, res.push(d))
       } else if tag == obj_tag_tuple() || tag == obj_tag_array() {
         (push_seq_tasks(slot.words.slice(0, slot.hdr.len), work), res)
+      } else if tag == obj_tag_flat_i64() || tag == obj_tag_flat_f64() {
+        (push_seq_tasks(match heap_flat_to_words(heap, w) { #rtErr(_) -> [], xs -> xs }, work), res)
       } else if tag == obj_tag_pvec_root() {
         (push_seq_tasks(kp_pvec_items(heap, slot), work), res)
       } else if tag == obj_tag_pam_seq() {

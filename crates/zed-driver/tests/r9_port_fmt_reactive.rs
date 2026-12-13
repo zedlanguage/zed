@@ -227,7 +227,9 @@ impl JitRunner {
         let vals = {
             let wref = out.as_ref(&self.ctx.heap)?;
             let items = match self.ctx.heap.inspect_obj_tag(wref)? {
-                ObjTag::PVecRoot => self.ctx.heap.inspect_pvec_items(wref)?,
+                ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                    self.ctx.heap.inspect_pvec_items(wref)?
+                }
                 ObjTag::Array => self.ctx.heap.inspect_array_items(wref)?,
                 ObjTag::PamSeq => self.ctx.heap.inspect_pam_seq_items(wref)?,
                 other => return Err(format!("bad tag {other:?}").into()),

@@ -387,6 +387,7 @@ pub(crate) fn build_top_func_ir<M: Module>(
     let borrowed_meta = mctx.ext.tail_borrow.borrowed_of(meta.zir_id).to_vec();
     let tail_loop = enter_tail_loop_header(
         &mut builder,
+        mctx.zir,
         mctx.opt,
         meta.body,
         param_vids,

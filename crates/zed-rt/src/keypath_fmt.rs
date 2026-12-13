@@ -169,6 +169,10 @@ fn push_word_diag(
         }
         ObjTag::Tuple => push_joined(out, "(", ")", heap.tuple_items_inner(w)?, stack),
         ObjTag::Array => push_joined(out, "(", ")", heap.array_items_inner(w)?, stack),
+        ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            let items = heap.flat_to_words_inner(w)?;
+            push_joined(out, "(", ")", &items, stack);
+        }
         ObjTag::PVecRoot => {
             let items = heap.pvec_to_vec_inner(w)?;
             push_joined(out, "(", ")", &items, stack);

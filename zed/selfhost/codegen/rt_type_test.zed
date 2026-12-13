@@ -27,6 +27,8 @@ import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
 import rt.heap_tags.{
   obj_tag_array,
   obj_tag_atom_payload,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_pam_seq,
   obj_tag_pvec_root,
   obj_tag_record,
@@ -34,6 +36,11 @@ import rt.heap_tags.{
 };
 
 import rt.word.{Word, word_as_atom, word_as_bool, word_unit};
+
+local is_array_or_flat_tag(tag: int) -> bool = tag == obj_tag_array()
+  || tag == obj_tag_flat_i64()
+  || tag == obj_tag_flat_f64()
+  || tag == obj_tag_pvec_root();
 
 /// Worklist task executed iteratively during `ZEDTY\x01\x00\x00` evaluation.
 type TypeTestTask = #eval(int, Word)
@@ -195,7 +202,7 @@ local step_eval_compound(
       if elem_n < 0 || elem_n >= offs.len { (#some(false), stk) } else {
         match heap_header(heap, word) {
           #rtErr(_) -> (#some(false), stk),
-          h -> if h.tag == obj_tag_array() || h.tag == obj_tag_pvec_root() {
+          h -> if is_array_or_flat_tag(h.tag) {
             xs = seq_items_vec(heap, word);
             if xs.len == 0 { (#some(true), stk) } else {
               (

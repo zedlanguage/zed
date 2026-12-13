@@ -19,6 +19,8 @@ import rt.heap_tags.{
   obj_tag_bytes_buf,
   obj_tag_bytes_slice,
   obj_tag_closure,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pmap,
@@ -141,7 +143,11 @@ matches_carrier(heap: RtHeap, code: int, word: Word) -> bool = match code {
     || is_internal_payload(heap, word, INTERNAL_BYTES_TAG),
   7 -> match heap_header(heap, word) {
     #rtErr(_) -> false,
-    h -> h.tag == obj_tag_array() || h.tag == obj_tag_pvec_root() || h.tag == obj_tag_pam_seq(),
+    h -> h.tag == obj_tag_array()
+      || h.tag == obj_tag_flat_i64()
+      || h.tag == obj_tag_flat_f64()
+      || h.tag == obj_tag_pvec_root()
+      || h.tag == obj_tag_pam_seq(),
   },
   8 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pset() },
   9 -> match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_pmap() },

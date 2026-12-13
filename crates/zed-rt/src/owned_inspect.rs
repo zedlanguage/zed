@@ -174,6 +174,32 @@ impl RtHeap {
             .collect())
     }
 
+    /// Returns borrowed element references of a flat unboxed array (`FlatI64`/`FlatF64`).
+    pub fn inspect_flat_items<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<Vec<WordRef<'a>>, RtError> {
+        let w = self.check_ref(word)?;
+        let hid = self.heap_id();
+        Ok(self
+            .flat_to_words_inner(w)?
+            .into_iter()
+            .map(|item| WordRef::from_heap_child(hid, item))
+            .collect())
+    }
+
+    /// Borrows the raw `i64` elements of a `FlatI64` array with zero copying.
+    pub fn inspect_flat_i64_slice<'a>(&'a self, word: WordRef<'a>) -> Result<&'a [i64], RtError> {
+        let w = self.check_ref(word)?;
+        self.flat_i64_slice_inner(w)
+    }
+
+    /// Borrows the raw `f64` elements of a `FlatF64` array with zero copying.
+    pub fn inspect_flat_f64_slice<'a>(&'a self, word: WordRef<'a>) -> Result<&'a [f64], RtError> {
+        let w = self.check_ref(word)?;
+        self.flat_f64_slice_inner(w)
+    }
+
     /// Returns borrowed element references of a persistent `PVec` referenced by `word`.
     pub fn inspect_pvec_items<'a>(
         &'a self,

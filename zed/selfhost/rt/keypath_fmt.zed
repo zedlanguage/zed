@@ -4,6 +4,8 @@ import rt.bytes.{heap_bytes_slice_from_ptr};
 
 import rt.heap.{heap_header};
 
+import rt.flat_vec.{heap_flat_to_words};
+
 import rt.heap_coll.{range_flag_inclusive, range_flag_open, slot_read_range};
 
 import rt.heap_pam_seq.{heap_pam_seq_to_vec};
@@ -16,6 +18,8 @@ import rt.heap_tags.{
   obj_tag_atom_payload,
   obj_tag_bytes_buf,
   obj_tag_bytes_slice,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pmap,
@@ -213,6 +217,11 @@ local fmt_heap_word(heap: RtHeap, out: [int], w: Word, stack: [FmtTask]) -> ([in
         (push_int_dec(push_bytes(out, [98, 121, 116, 101, 115, 40]), bs.len).push(41), stack)
       } else if tag == obj_tag_tuple() || tag == obj_tag_array() {
         push_joined_seq(out, slot.words.slice(0, slot.hdr.len), stack)
+      } else if tag == obj_tag_flat_i64() || tag == obj_tag_flat_f64() {
+        match heap_flat_to_words(heap, w) {
+          #rtErr(e) -> #rtErr(e),
+          items -> push_joined_seq(out, items, stack),
+        }
       } else if tag == obj_tag_pvec_root() {
         match heap_pvec_to_vec(heap, w) {
           #rtErr(e) -> #rtErr(e),

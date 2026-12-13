@@ -6,6 +6,8 @@ import codegen.rt_owned.{encode_atom_payload_owned, user_atom_id_of, word_to_int
 
 import codegen.s3_core.abi.{AtomTable};
 
+import rt.flat_vec.{heap_flat_push, heap_flat_set, heap_flat_singleton, heap_flat_to_words};
+
 import rt.heap.{heap_header, heap_release_live, heap_retain_live};
 
 import rt.heap_raw.{RtHeap};
@@ -16,6 +18,8 @@ import rt.heap_tags.{
   obj_tag_array,
   obj_tag_bytes_buf,
   obj_tag_bytes_slice,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_pam_seq,
   obj_tag_pmap,
   obj_tag_pset,
@@ -154,12 +158,14 @@ clamp_slice_words(heap: RtHeap, start_w: Word, end_w: Word, len: int) -> #none |
 /// `(updated_heap, pvec_word)` or `RtError`.
 ensure_pvec_owned(heap: RtHeap, w: Word) -> (RtHeap, Word) | RtError = match heap_header(heap, w) {
   #rtErr(e) -> #rtErr(e),
-  hdr -> if hdr.tag == obj_tag_pvec_root() { (heap_retain_live(heap, w), w) } else {
-    match heap_array_items(heap, w) { #rtErr(e) -> #rtErr(e), xs -> heap_alloc_pvec(heap, xs) }
-  },
+  hdr -> if hdr.tag == obj_tag_pvec_root() { (heap_retain_live(heap, w), w) } else if hdr.tag
+    == obj_tag_flat_i64()
+    || hdr.tag == obj_tag_flat_f64() {
+    match heap_flat_to_words(heap, w) { #rtErr(e) -> #rtErr(e), xs -> heap_alloc_pvec(heap, xs) }
+  } else { match heap_array_items(heap, w) { #rtErr(e) -> #rtErr(e), xs -> heap_alloc_pvec(heap, xs) } },
 };
 
-/// Returns the element count of a flat `Array` or `PVecRoot`, or `#none`.
+/// Returns the element count of a flat `Array`, `FlatI64`/`FlatF64`, or `PVecRoot`, or `#none`.
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
@@ -169,12 +175,14 @@ ensure_pvec_owned(heap: RtHeap, w: Word) -> (RtHeap, Word) | RtError = match hea
 /// `#some(len)` or `#none`.
 seq_len_checked(heap: RtHeap, w: Word) -> #none | #some(int) = match heap_header(heap, w) {
   #rtErr(_) -> #none,
-  hdr -> if hdr.tag == obj_tag_array() { #some(hdr.len) } else if hdr.tag == obj_tag_pvec_root() {
+  hdr -> if hdr.tag == obj_tag_array() || hdr.tag == obj_tag_flat_i64() || hdr.tag == obj_tag_flat_f64() {
+    #some(hdr.len)
+  } else if hdr.tag == obj_tag_pvec_root() {
     match heap_pvec_to_vec(heap, w) { #rtErr(_) -> #none, xs -> #some(xs.len) }
   } else { #none },
 };
 
-/// Extracts all element words of a flat `Array` or `PVecRoot`.
+/// Extracts all element words of a flat `Array`, `FlatI64`/`FlatF64`, or `PVecRoot`.
 ///
 /// ## Params
 /// - [heap]: Runtime heap.
@@ -182,8 +190,11 @@ seq_len_checked(heap: RtHeap, w: Word) -> #none | #some(int) = match heap_header
 ///
 /// ## Returns
 /// Element word slice (empty if invalid).
-seq_items_vec(heap: RtHeap, w: Word) -> [Word] = match heap_array_items(heap, w) {
-  #rtErr(_) -> match heap_pvec_to_vec(heap, w) { #rtErr(_) -> [], xs -> xs },
+seq_items_vec(heap: RtHeap, w: Word) -> [Word] = match heap_flat_to_words(heap, w) {
+  #rtErr(_) -> match heap_array_items(heap, w) {
+    #rtErr(_) -> match heap_pvec_to_vec(heap, w) { #rtErr(_) -> [], xs -> xs },
+    xs -> xs,
+  },
   xs -> xs,
 };
 
@@ -225,12 +236,32 @@ preflight_seq_set_index(heap: RtHeap, len: int, idx_w: Word) -> PreflightIdx = m
 zed_jit_pvec_push_owned(heap: RtHeap, at: AtomTable, arr: Word, val: Word) -> (RtHeap, Word) {
   match propagate_borrowed_atoms(heap, at, [arr, val]) {
     #some(p) -> p,
-    #none -> match ensure_pvec_owned(heap, arr) {
+    #none -> match heap_header(heap, arr) {
       #rtErr(e) -> (heap, rt_err_atom(at, e)),
-      (h1, pv) -> {
-        res = or_rt_err(h1, at, heap_pvec_push(h1, pv, val));
-        (h2, out) = res;
-        (heap_release_live(h2, pv), out)
+      hdr -> if hdr.tag == obj_tag_flat_i64() || hdr.tag == obj_tag_flat_f64() {
+        or_rt_err(heap, at, heap_flat_push(heap, arr, val))
+      } else if seq_len_checked(heap, arr) == #some(0) {
+        match heap_flat_singleton(heap, val) {
+          #some((h1, flat)) -> (heap_release_live(h1, arr), flat),
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          #none -> match ensure_pvec_owned(heap, arr) {
+            #rtErr(e) -> (heap, rt_err_atom(at, e)),
+            (h1, pv) -> {
+              res = or_rt_err(h1, at, heap_pvec_push(h1, pv, val));
+              (h2, out) = res;
+              (heap_release_live(h2, pv), out)
+            },
+          },
+        }
+      } else {
+        match ensure_pvec_owned(heap, arr) {
+          #rtErr(e) -> (heap, rt_err_atom(at, e)),
+          (h1, pv) -> {
+            res = or_rt_err(h1, at, heap_pvec_push(h1, pv, val));
+            (h2, out) = res;
+            (heap_release_live(h2, pv), out)
+          },
+        }
       },
     },
   }
@@ -288,12 +319,19 @@ zed_jit_pvec_set_owned(heap: RtHeap, at: AtomTable, arr: Word, idx_w: Word, val:
       #some(n) -> match preflight_seq_set_index(heap, n, idx_w) {
         #typeErr -> (heap, word_atom(at.type_mismatch)),
         #oob -> (heap, word_atom(at.out_of_bounds)),
-        #inBounds(idx) -> match ensure_pvec_owned(heap, arr) {
+        #inBounds(idx) -> match heap_header(heap, arr) {
           #rtErr(e) -> (heap, rt_err_atom(at, e)),
-          (h1, pv) -> {
-            res = or_rt_err(h1, at, heap_pvec_set(h1, pv, idx, val));
-            (h2, out) = res;
-            (heap_release_live(h2, pv), out)
+          hdr -> if hdr.tag == obj_tag_flat_i64() || hdr.tag == obj_tag_flat_f64() {
+            or_rt_err(heap, at, heap_flat_set(heap, arr, idx, val))
+          } else {
+            match ensure_pvec_owned(heap, arr) {
+              #rtErr(e) -> (heap, rt_err_atom(at, e)),
+              (h1, pv) -> {
+                res = or_rt_err(h1, at, heap_pvec_set(h1, pv, idx, val));
+                (h2, out) = res;
+                (heap_release_live(h2, pv), out)
+              },
+            }
           },
         },
       },
@@ -354,6 +392,8 @@ word_len_u128(heap: RtHeap, w: Word) -> #none | #some(int) = match heap_header(h
   } else if hdr.tag == obj_tag_rope_leaf() || hdr.tag == obj_tag_rope_concat() {
     match heap_rope_char_len(heap, w) { #rtErr(_) -> #none, n -> #some(n) }
   } else if hdr.tag == obj_tag_pvec_root() { seq_len_checked(heap, w) } else if hdr.tag == obj_tag_array()
+    || hdr.tag == obj_tag_flat_i64()
+    || hdr.tag == obj_tag_flat_f64()
     || hdr.tag == obj_tag_tuple()
     || hdr.tag == obj_tag_bytes_buf()
     || hdr.tag == obj_tag_bytes_slice()

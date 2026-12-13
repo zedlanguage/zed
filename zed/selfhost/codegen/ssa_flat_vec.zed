@@ -1,0 +1,343 @@
+//! Inline SSA fast paths for flat unboxed `i64`/`f64` arrays (`ObjTag::FlatI64 = 20`,
+//! `ObjTag::FlatF64 = 21`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_vec.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  box_to_word_ir,
+  convert_repr_ir,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import rt.heap_tags.{obj_tag_flat_f64, obj_tag_flat_i64};
+
+import rt.word_atoms.{tag_f64, tag_heap_ptr, tag_int};
+
+/// Byte offset of the 64-bit `refcount` header field (`0`).
+flat_rc_off() -> int = 0;
+
+/// Byte offset of the 8-bit `ObjTag` header field (`8`).
+flat_tag_off() -> int = 8;
+
+/// Byte offset of the 32-bit `len` header field (`12`).
+flat_len_off() -> int = 12;
+
+/// Byte offset of the 32-bit `cap` header field (`16`).
+flat_cap_off() -> int = 16;
+
+/// Byte offset of inline scalar element `0` (`24`).
+flat_data_off() -> int = 24;
+
+/// Emits `obj_tag == expected` check for `FlatI64`/`FlatF64` element read.
+local emit_get_tag_ok(f: IrFunc, obj_tag: int, out_repr: ValRepr) -> (IrFunc, int) {
+  match out_repr {
+    #unboxedI64 -> ir_emit1(f, "icmp_imm", #i8, [obj_tag], obj_tag_flat_i64(), "eq"),
+    #unboxedF64 -> ir_emit1(f, "icmp_imm", #i8, [obj_tag], obj_tag_flat_f64(), "eq"),
+    _ -> {
+      (f1, delta) = ir_emit1(f, "iadd_imm", #i64, [obj_tag], -obj_tag_flat_i64(), "");
+      ir_emit1(f1, "icmp_imm", #i8, [delta], 1, "ule")
+    },
+  }
+}
+
+/// Emits `obj_tag` match check for writing [val_sv] into a flat array.
+local emit_elem_tag_ok(f: IrFunc, obj_tag: int, val_sv: SsaVal) -> (IrFunc, int) {
+  match val_sv {
+    #i64Reg(_) -> ir_emit1(f, "icmp_imm", #i8, [obj_tag], obj_tag_flat_i64(), "eq"),
+    #f64Reg(_) -> ir_emit1(f, "icmp_imm", #i8, [obj_tag], obj_tag_flat_f64(), "eq"),
+    #wordReg(vt, _) -> {
+      (f1, delta) = ir_emit1(f, "iadd_imm", #i64, [obj_tag], -obj_tag_flat_i64(), "");
+      (f2, is_flat) = ir_emit1(f1, "icmp_imm", #i8, [delta], 1, "ule");
+      (f3, exp_vt) = ir_emit1(f2, "iadd_imm", #i64, [obj_tag], tag_int() - obj_tag_flat_i64(), "");
+      (f4, vt_ok) = ir_emit1(f3, "icmp", #i8, [vt, exp_vt], 0, "eq");
+      ir_emit1(f4, "band", #i8, [is_flat, vt_ok], 0, "")
+    },
+    _ -> ir_iconst(f, #i8, 0),
+  }
+}
+
+/// Stores scalar [val_sv] at `[elem_ptr + 24]`, canonicalizing NaN bits for `#f64Reg`.
+local emit_elem_store(f: IrFunc, elem_ptr: int, val_sv: SsaVal) -> IrFunc {
+  match val_sv {
+    #i64Reg(v) -> ir_emit0(f, "store", #i64, [v, elem_ptr], flat_data_off(), ""),
+    #wordReg(_, vp) -> ir_emit0(f, "store", #i64, [vp, elem_ptr], flat_data_off(), ""),
+    #f64Reg(v) -> {
+      (f1, canon) = ir_emit1(f, "canon_f64", #f64, [v], 0, "");
+      ir_emit0(f1, "store", #f64, [canon, elem_ptr], flat_data_off(), "")
+    },
+    _ -> f,
+  }
+}
+
+/// Emits the C-ABI slow fallback for `ArrayGet`.
+local emit_get_slow(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  at: int,
+  ap: int,
+  idx_sv: SsaVal,
+  out_repr: ValRepr,
+  elide_bounds: bool,
+) -> (IrFunc, SsaVal) {
+  if elide_bounds {
+    (f1, i_unbox) = convert_repr_ir(f, idx_sv, #unboxedI64);
+    idx_r = match i_unbox { #i64Reg(r) -> r, _ -> 0 };
+    (f2, rs) = ir_emit_inst(
+      f1,
+      "call",
+      #i64,
+      [ctx_reg, at, ap, idx_r],
+      0,
+      "zed_jit_array_get_unchecked_owned",
+      2,
+    );
+    unbox_from_word_ir(f2, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  } else {
+    (f1, iw) = box_to_word_ir(f, idx_sv);
+    (it, ip) = iw;
+    (f2, rs) = ir_emit_inst(
+      f1,
+      "call",
+      #i64,
+      [ctx_reg, atoms_reg, at, ap, it, ip],
+      0,
+      "zed_jit_array_get_owned",
+      2,
+    );
+    unbox_from_word_ir(f2, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  }
+}
+
+/// Emits `ArrayGet` with an inline `FlatI64`/`FlatF64` fast path (eliding the bounds check when
+/// [elide_bounds] is `true`) and cold C-ABI fallback.
+emit_array_get_flat_fast(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  arr_sv: SsaVal,
+  idx_sv: SsaVal,
+  out_repr: ValRepr,
+  elide_bounds: bool,
+) -> (IrFunc, SsaVal) {
+  (f0, aw) = box_to_word_ir(f, arr_sv);
+  (ct, cp) = aw;
+  is_fast_repr = match out_repr { #unboxedI64 -> true, #unboxedF64 -> true, #boxedWord -> true, _ -> false };
+  idx_reg = match idx_sv { #i64Reg(r) -> r, _ -> -1 };
+  if !is_fast_repr || idx_reg < 0 {
+    emit_get_slow(f0, ctx_reg, atoms_reg, ct, cp, idx_sv, out_repr, elide_bounds)
+  } else {
+    (f1, check_blk) = ir_create_block(f0);
+    (f2, fast_blk) = ir_create_block(f1);
+    (f3, slow_blk) = ir_create_block(f2);
+    (f4, merge_blk) = ir_create_block(f3);
+    (f5, is_heap) = ir_emit1(f4, "icmp_imm", #i8, [ct], tag_heap_ptr(), "eq");
+    f6 = ir_emit0(f5, "brif", #i8, [is_heap], check_blk, "slow");
+    f7 = ir_seal_block(ir_switch_to_block(f6, check_blk), check_blk);
+    (f8, obj_tag) = ir_emit1(f7, "uload8", #i64, [cp], flat_tag_off(), "");
+    (f9, tag_ok) = emit_get_tag_ok(f8, obj_tag, out_repr);
+    (f10, ok) = if elide_bounds { (f9, tag_ok) } else {
+      (fa, len_r) = ir_emit1(f9, "uload32", #i64, [cp], flat_len_off(), "");
+      (fb, in_b) = ir_emit1(fa, "icmp", #i8, [idx_reg, len_r], 0, "ult");
+      ir_emit1(fb, "band", #i8, [tag_ok, in_b], 0, "")
+    };
+    f11 = ir_emit0(f10, "brif", #i8, [ok], fast_blk, "slow");
+    f12 = ir_seal_block(ir_switch_to_block(f11, fast_blk), fast_blk);
+    (f13, off) = ir_emit1(f12, "ishl_imm", #i64, [idx_reg], 3, "");
+    (f14, ptr) = ir_emit1(f13, "iadd", #i64, [cp, off], 0, "");
+    (f15, fast_args) = match out_repr {
+      #unboxedI64 -> {
+        (fa, v) = ir_emit1(f14, "load", #i64, [ptr], flat_data_off(), "");
+        (fa, [v])
+      },
+      #unboxedF64 -> {
+        (fa, v) = ir_emit1(f14, "load", #f64, [ptr], flat_data_off(), "");
+        (fa, [v])
+      },
+      _ -> {
+        (fa, v) = ir_emit1(f14, "load", #i64, [ptr], flat_data_off(), "");
+        (fb, wt) = ir_emit1(fa, "iadd_imm", #i64, [obj_tag], tag_int() - obj_tag_flat_i64(), "");
+        (fb, [wt, v])
+      },
+    };
+    f16 = ir_emit0(f15, "jump", #i64, fast_args, merge_blk, "");
+    f17 = ir_seal_block(ir_switch_to_block(f16, slow_blk), slow_blk);
+    (f18, _slow_sv) = emit_get_slow(f17, ctx_reg, atoms_reg, ct, cp, idx_sv, out_repr, elide_bounds);
+    f19 = ir_emit0(f18, "jump", #i64, [], merge_blk, "");
+    f20 = ir_seal_block(ir_switch_to_block(f19, merge_blk), merge_blk);
+    match out_repr {
+      #unboxedI64 -> {
+        (fm, r0) = ir_append_block_param(f20, merge_blk, #i64);
+        (fm, #i64Reg(r0))
+      },
+      #unboxedF64 -> {
+        (fm, r0) = ir_append_block_param(f20, merge_blk, #f64);
+        (fm, #f64Reg(r0))
+      },
+      _ -> {
+        (fm1, r0) = ir_append_block_param(f20, merge_blk, #i64);
+        (fm2, r1) = ir_append_block_param(fm1, merge_blk, #i64);
+        (fm2, #wordReg(r0, r1))
+      },
+    }
+  }
+}
+
+/// Emits `ArraySet` with an inline `rc == 1` `FlatI64`/`FlatF64` fast path and cold fallback.
+emit_array_set_flat_fast(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  arr_sv: SsaVal,
+  idx_sv: SsaVal,
+  val_sv: SsaVal,
+  out_repr: ValRepr,
+  rest_flag: int,
+  elide_bounds: bool,
+) -> (IrFunc, SsaVal) {
+  (f0, aw) = box_to_word_ir(f, arr_sv);
+  (at, ap) = aw;
+  idx_reg = match idx_sv { #i64Reg(r) -> r, _ -> -1 };
+  val_ok = match val_sv { #i64Reg(_) -> true, #f64Reg(_) -> true, #wordReg(_, _) -> true, _ -> false };
+  if idx_reg < 0 || !val_ok {
+    (f1, iw) = box_to_word_ir(f0, idx_sv);
+    (it, ip) = iw;
+    (f2, vw) = box_to_word_ir(f1, val_sv);
+    (vt, vp) = vw;
+    (f3, fl_r) = ir_iconst(f2, #i8, rest_flag);
+    (f4, rs) = ir_emit_inst(
+      f3,
+      "call",
+      #i64,
+      [ctx_reg, atoms_reg, at, ap, it, ip, vt, vp, fl_r],
+      0,
+      "zed_jit_pvec_set_restitute_owned",
+      2,
+    );
+    unbox_from_word_ir(f4, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  } else {
+    (f1, check_blk) = ir_create_block(f0);
+    (f2, fast_blk) = ir_create_block(f1);
+    (f3, slow_blk) = ir_create_block(f2);
+    (f4, merge_blk) = ir_create_block(f3);
+    (f5, is_heap) = ir_emit1(f4, "icmp_imm", #i8, [at], tag_heap_ptr(), "eq");
+    f6 = ir_emit0(f5, "brif", #i8, [is_heap], check_blk, "slow");
+    f7 = ir_seal_block(ir_switch_to_block(f6, check_blk), check_blk);
+    (f8, rc) = ir_emit1(f7, "load", #i64, [ap], flat_rc_off(), "");
+    (f9, obj_tag) = ir_emit1(f8, "uload8", #i64, [ap], flat_tag_off(), "");
+    (f10, is_uniq) = ir_emit1(f9, "icmp_imm", #i8, [rc], 1, "eq");
+    (f11, tag_ok) = emit_elem_tag_ok(f10, obj_tag, val_sv);
+    (f12, u_tag) = ir_emit1(f11, "band", #i8, [is_uniq, tag_ok], 0, "");
+    (f13, ok) = if elide_bounds { (f12, u_tag) } else {
+      (fa, len_r) = ir_emit1(f12, "uload32", #i64, [ap], flat_len_off(), "");
+      (fb, in_b) = ir_emit1(fa, "icmp", #i8, [idx_reg, len_r], 0, "ult");
+      ir_emit1(fb, "band", #i8, [u_tag, in_b], 0, "")
+    };
+    f14 = ir_emit0(f13, "brif", #i8, [ok], fast_blk, "slow");
+    f15 = ir_seal_block(ir_switch_to_block(f14, fast_blk), fast_blk);
+    (f16, off) = ir_emit1(f15, "ishl_imm", #i64, [idx_reg], 3, "");
+    (f17, ptr) = ir_emit1(f16, "iadd", #i64, [ap, off], 0, "");
+    f18 = ir_emit0(emit_elem_store(f17, ptr, val_sv), "jump", #i64, [at, ap], merge_blk, "");
+    f19 = ir_seal_block(ir_switch_to_block(f18, slow_blk), slow_blk);
+    (f20, iw) = box_to_word_ir(f19, idx_sv);
+    (it, ip) = iw;
+    (f21, vw) = box_to_word_ir(f20, val_sv);
+    (vt, vp) = vw;
+    (f22, fl_r) = ir_iconst(f21, #i8, rest_flag);
+    (f23, rs) = ir_emit_inst(
+      f22,
+      "call",
+      #i64,
+      [ctx_reg, atoms_reg, at, ap, it, ip, vt, vp, fl_r],
+      0,
+      "zed_jit_pvec_set_restitute_owned",
+      2,
+    );
+    f24 = ir_emit0(f23, "jump", #i64, rs, merge_blk, "");
+    f25 = ir_seal_block(ir_switch_to_block(f24, merge_blk), merge_blk);
+    (f26, mt) = ir_append_block_param(f25, merge_blk, #i64);
+    (f27, mp) = ir_append_block_param(f26, merge_blk, #i64);
+    unbox_from_word_ir(f27, mt, mp, out_repr)
+  }
+}
+
+/// Emits `ArrayPush` with an inline `rc == 1 && len < cap` `FlatI64`/`FlatF64` fast path.
+emit_array_push_flat_fast(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  arr_sv: SsaVal,
+  val_sv: SsaVal,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  (f0, aw) = box_to_word_ir(f, arr_sv);
+  (at, ap) = aw;
+  val_ok = match val_sv { #i64Reg(_) -> true, #f64Reg(_) -> true, #wordReg(_, _) -> true, _ -> false };
+  if !val_ok {
+    (f1, vw) = box_to_word_ir(f0, val_sv);
+    (vt, vp) = vw;
+    (f2, rs) = ir_emit_inst(
+      f1,
+      "call",
+      #i64,
+      [ctx_reg, atoms_reg, at, ap, vt, vp],
+      0,
+      "zed_jit_pvec_push_owned",
+      2,
+    );
+    unbox_from_word_ir(f2, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+  } else {
+    (f1, check_blk) = ir_create_block(f0);
+    (f2, fast_blk) = ir_create_block(f1);
+    (f3, slow_blk) = ir_create_block(f2);
+    (f4, merge_blk) = ir_create_block(f3);
+    (f5, is_heap) = ir_emit1(f4, "icmp_imm", #i8, [at], tag_heap_ptr(), "eq");
+    f6 = ir_emit0(f5, "brif", #i8, [is_heap], check_blk, "slow");
+    f7 = ir_seal_block(ir_switch_to_block(f6, check_blk), check_blk);
+    (f8, rc) = ir_emit1(f7, "load", #i64, [ap], flat_rc_off(), "");
+    (f9, obj_tag) = ir_emit1(f8, "uload8", #i64, [ap], flat_tag_off(), "");
+    (f10, len_r) = ir_emit1(f9, "uload32", #i64, [ap], flat_len_off(), "");
+    (f11, cap_r) = ir_emit1(f10, "uload32", #i64, [ap], flat_cap_off(), "");
+    (f12, is_uniq) = ir_emit1(f11, "icmp_imm", #i8, [rc], 1, "eq");
+    (f13, tag_ok) = emit_elem_tag_ok(f12, obj_tag, val_sv);
+    (f14, has_cap) = ir_emit1(f13, "icmp", #i8, [len_r, cap_r], 0, "ult");
+    (f15, u_tag) = ir_emit1(f14, "band", #i8, [is_uniq, tag_ok], 0, "");
+    (f16, ok) = ir_emit1(f15, "band", #i8, [u_tag, has_cap], 0, "");
+    f17 = ir_emit0(f16, "brif", #i8, [ok], fast_blk, "slow");
+    f18 = ir_seal_block(ir_switch_to_block(f17, fast_blk), fast_blk);
+    (f19, off) = ir_emit1(f18, "ishl_imm", #i64, [len_r], 3, "");
+    (f20, ptr) = ir_emit1(f19, "iadd", #i64, [ap, off], 0, "");
+    f21 = emit_elem_store(f20, ptr, val_sv);
+    (f22, next_len) = ir_emit1(f21, "iadd_imm", #i64, [len_r], 1, "");
+    f23 = ir_emit0(f22, "store", #i32, [next_len, ap], flat_len_off(), "");
+    f24 = ir_emit0(f23, "jump", #i64, [at, ap], merge_blk, "");
+    f25 = ir_seal_block(ir_switch_to_block(f24, slow_blk), slow_blk);
+    (f26, vw) = box_to_word_ir(f25, val_sv);
+    (vt, vp) = vw;
+    (f27, rs) = ir_emit_inst(
+      f26,
+      "call",
+      #i64,
+      [ctx_reg, atoms_reg, at, ap, vt, vp],
+      0,
+      "zed_jit_pvec_push_owned",
+      2,
+    );
+    f28 = ir_emit0(f27, "jump", #i64, rs, merge_blk, "");
+    f29 = ir_seal_block(ir_switch_to_block(f28, merge_blk), merge_blk);
+    (f30, mt) = ir_append_block_param(f29, merge_blk, #i64);
+    (f31, mp) = ir_append_block_param(f30, merge_blk, #i64);
+    unbox_from_word_ir(f31, mt, mp, out_repr)
+  }
+}

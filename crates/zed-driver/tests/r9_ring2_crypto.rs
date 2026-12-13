@@ -179,7 +179,7 @@ fn release_all(ctx: &mut RtContext, ws: impl IntoIterator<Item = OwnedWord>) -> 
 fn read_list_bytes(heap: &RtHeap, wref: WordRef<'_>) -> Result<Vec<u8>, Box<dyn Error>> {
     let items = match heap.inspect_obj_tag(wref)? {
         ObjTag::Array => heap.inspect_array_items(wref)?,
-        ObjTag::PVecRoot => heap.inspect_pvec_items(wref)?,
+        ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 => heap.inspect_pvec_items(wref)?,
         ObjTag::PamSeq => heap.inspect_pam_seq_items(wref)?,
         other => return Err(format!("expected list, got {other:?}").into()),
     };

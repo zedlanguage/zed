@@ -95,6 +95,12 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
         return Ok(res);
     }
 
+    if let Some(sel_res) =
+        crate::ssa_flat_else::try_emit_select_gamma(fl, sel_vid, &br_ids, &fwd_vals, &out_reprs)?
+    {
+        return Ok(RegionOutcome::Value(vec![sel_res]));
+    }
+
     let mut merge_blk: Option<Block> = None;
     let Some(sel_i64) = lower_gamma_selector(
         fl,
@@ -249,40 +255,35 @@ pub(crate) fn emit_else_handle_outcome<M: Module>(
 ) -> Result<RegionOutcome, CodegenError> {
     let fwd_vals = fl.vals(inputs);
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
-
-    bind_region_params(fl, body, &fwd_vals);
-    let body_res = lower_region(fl, body)?;
-    let first_val = body_res.first().copied().unwrap_or(SsaVal::Unit);
-
-    if is_non_atom_unboxed(first_val.repr()) {
-        return Ok(RegionOutcome::Value(
-            body_res
-                .into_iter()
-                .zip(out_reprs)
-                .map(|(v, r)| convert_repr(&mut fl.builder, v, r))
-                .collect(),
-        ));
-    }
-
     let arm_list = fl.mctx.zir.else_arms(arms).unwrap_or(&[]).to_vec();
-    let (bt, bp) = box_to_word(&mut fl.builder, first_val);
-    let check_fn = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
-    let id_call = fl.builder.ins().call(check_fn, &[fl.ctx_val, bt, bp]);
-    let atom_id_val = fl.builder.inst_results(id_call)[0];
 
-    let merge_blk = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, merge_blk, &out_reprs);
+    let (merge_blk, bt, bp, body_res, fused_cold) = if let Some((mb, sbt, sbp)) =
+        crate::ssa_flat_else::try_emit_fused_else_flat_op(fl, body, &fwd_vals, outputs, &out_reprs)?
+    {
+        (mb, sbt, sbp, vec![SsaVal::Word(sbt, sbp)], true)
+    } else {
+        bind_region_params(fl, body, &fwd_vals);
+        let res = lower_region(fl, body)?;
+        let first_val = res.first().copied().unwrap_or(SsaVal::Unit);
+        if is_non_atom_unboxed(first_val.repr()) {
+            return Ok(RegionOutcome::Value(
+                res.into_iter()
+                    .zip(out_reprs)
+                    .map(|(v, r)| convert_repr(&mut fl.builder, v, r))
+                    .collect(),
+            ));
+        }
+        let (t, p) = box_to_word(&mut fl.builder, first_val);
+        let mb = fl.builder.create_block();
+        append_merge_params(&mut fl.builder, mb, &out_reprs);
+        (mb, t, p, res, false)
+    };
 
-    let neg1 = fl.builder.ins().iconst(types::I64, -1);
-    let is_atom = fl.builder.ins().icmp(IntCC::NotEqual, atom_id_val, neg1);
     let dispatch_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(dispatch_blk);
+    fl.builder.append_block_param(dispatch_blk, types::I64);
     let ok_blk = fl.builder.create_block();
-    fl.builder
-        .ins()
-        .brif(is_atom, dispatch_blk, &[], ok_blk, &[]);
+    crate::ssa_restitute::emit_else_fast_atom_check(fl, bt, bp, ok_blk, dispatch_blk, fused_cold);
 
     fl.builder.switch_to_block(ok_blk);
     fl.builder.seal_block(ok_blk);
@@ -290,6 +291,7 @@ pub(crate) fn emit_else_handle_outcome<M: Module>(
 
     fl.builder.switch_to_block(dispatch_blk);
     fl.builder.seal_block(dispatch_blk);
+    let atom_id_val = fl.builder.block_params(dispatch_blk)[0];
     let ectx = ElseCtx {
         parent_rid,
         body,
@@ -336,6 +338,8 @@ fn emit_else_dispatch<M: Module>(
         for arm in arm_list {
             let hit_blk = fl.builder.create_block();
             let next_blk = fl.builder.create_block();
+            fl.builder.set_cold_block(hit_blk);
+            fl.builder.set_cold_block(next_blk);
             let target_id = fl.builder.ins().iconst(types::I64, i64::from(arm.atom.0));
             let matches = fl
                 .builder

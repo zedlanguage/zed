@@ -6,6 +6,11 @@
 
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
+#[path = "jit_move.rs"]
+mod jit_move;
+
+pub use jit_move::JitArg;
+
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;

@@ -98,6 +98,20 @@ fn read(heap: &RtHeap, word: Word, depth: u8) -> Option<CodecValue<'_>> {
             heap.tuple_items_inner(word).ok()?,
             depth,
         )?)),
+        ObjTag::FlatI64 => Some(CodecValue::List(
+            heap.flat_i64_slice_inner(word)
+                .ok()?
+                .iter()
+                .map(|&n| CodecValue::Int(i128::from(n)))
+                .collect(),
+        )),
+        ObjTag::FlatF64 => Some(CodecValue::List(
+            heap.flat_f64_slice_inner(word)
+                .ok()?
+                .iter()
+                .map(|&f| CodecValue::Float(f))
+                .collect(),
+        )),
         ObjTag::Array => Some(CodecValue::List(read_seq(
             heap,
             heap.array_items_inner(word).ok()?,

@@ -56,7 +56,9 @@ fn call_bytes(
     let bytes = {
         let wref = out.as_ref(&ctx.heap)?;
         let items = match ctx.heap.inspect_obj_tag(wref)? {
-            ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(wref)?,
+            ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                ctx.heap.inspect_pvec_items(wref)?
+            }
             ObjTag::Array => ctx.heap.inspect_array_items(wref)?,
             ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(wref)?,
             other => return Err(format!("unexpected tag {other:?}").into()),
@@ -509,7 +511,9 @@ fn adversarial_x25519_aead_tls13_net_codec_math_hardening() -> TestRes {
     {
         if au.interner.resolve(zed_intern::SymId(sid)) == Some("tag") {
             let items = match ctx.heap.inspect_obj_tag(fv)? {
-                ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(fv)?,
+                ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                    ctx.heap.inspect_pvec_items(fv)?
+                }
                 ObjTag::Array => ctx.heap.inspect_array_items(fv)?,
                 ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(fv)?,
                 other => return Err(format!("unexpected tag {other:?}").into()),
@@ -612,7 +616,9 @@ main() -> int = 0;
         &[&big_n],
     )?;
     let big_bytes: Vec<u8> = match ctx.heap.inspect_obj_tag(big_s.as_ref(&ctx.heap)?)? {
-        ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(big_s.as_ref(&ctx.heap)?)?,
+        ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            ctx.heap.inspect_pvec_items(big_s.as_ref(&ctx.heap)?)?
+        }
         ObjTag::Array => ctx.heap.inspect_array_items(big_s.as_ref(&ctx.heap)?)?,
         ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(big_s.as_ref(&ctx.heap)?)?,
         other => return Err(format!("unexpected {other:?}").into()),

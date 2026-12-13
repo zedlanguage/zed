@@ -7,7 +7,7 @@ use crate::abi_map::{
     AtomTable, INTERNAL_BYTES_TAG, INTERNAL_MULTI_PAYLOAD_TAG, INTERNAL_RAT_TAG,
     INTERNAL_RESOURCE_TAG,
 };
-use crate::rt_coll::{clamp_slice_words, or_rt_err, propagate_borrowed_atoms};
+use crate::rt_coll::{alloc_seq_best, clamp_slice_words, or_rt_err, propagate_borrowed_atoms};
 
 pub(crate) fn or_atom(res: Result<Word, RtError>, fallback: u32) -> Word {
     match res {
@@ -251,7 +251,18 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_get_owned(
     }
 }
 
-/// Allocates a persistent radix-32 vector consuming owned references in `items[0..len]`.
+#[expect(unsafe_code, reason = "fresh seq allocation replacing dying old Word")]
+unsafe fn alloc_seq_replacing(c: &mut RtContext, old: Word, items: &[Word], oom: u32) -> Word {
+    // SAFETY: Caller guarantees `old` and `items` are live in `c.heap`.
+    unsafe {
+        let fresh = or_atom(alloc_seq_best(c, items), oom);
+        let _ = c.heap.dec_rc(old);
+        fresh
+    }
+}
+
+/// Allocates a flat unboxed array (`FlatI64`/`FlatF64` when homogeneous non-empty
+/// inline `int`/`f64`) or persistent vector, consuming owned references in `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move array allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_array_new_owned(
     ctx: *mut RtContext,
@@ -265,14 +276,14 @@ pub(crate) unsafe extern "C" fn zed_jit_array_new_owned(
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
             return Word::atom(at.type_mismatch);
         };
-        let out = or_atom(c.heap.alloc_pvec(items), at.alloc_failed);
+        let out = or_atom(alloc_seq_best(c, items), at.alloc_failed);
         release_items(c, items);
         out
     }
 }
 
-/// Reuses `old` in place via Perceus for a persistent vector or flat array of
-/// matching length when uniquely owned.
+/// Reuses `old` in place via Perceus for a flat unboxed array, persistent vector,
+/// or boxed array of compatible length when uniquely owned.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for Perceus array reuse")]
 pub(crate) unsafe extern "C" fn zed_jit_array_reuse_owned(
     ctx: *mut RtContext,
@@ -289,24 +300,24 @@ pub(crate) unsafe extern "C" fn zed_jit_array_reuse_owned(
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
             return Word::atom(at.type_mismatch);
         };
-        let out = if !items.is_empty() && c.heap.is_unique(old) {
-            if c.heap.pvec_len(old).ok() == Some(items.len() as u64) {
-                reuse_pvec_slots_inplace(c, old, items, at.alloc_failed)
-            } else if c
-                .heap
-                .array_items(old)
-                .is_ok_and(|s| s.len() == items.len())
-            {
-                reuse_slots_inplace(c, old, items, false, at.alloc_failed)
-            } else {
-                let fresh = or_atom(c.heap.alloc_pvec(items), at.alloc_failed);
-                let _ = c.heap.dec_rc(old);
-                fresh
+        let out = if let Ok(Some(reused)) = c.heap.flat_reuse_from_words(old, items) {
+            reused
+        } else if !items.is_empty() && c.heap.is_unique(old) {
+            match c.heap.header(old).map(|h| h.tag) {
+                Ok(ObjTag::PVecRoot) if c.heap.pvec_len(old).ok() == Some(items.len() as u64) => {
+                    reuse_pvec_slots_inplace(c, old, items, at.alloc_failed)
+                }
+                Ok(ObjTag::Array)
+                    if c.heap
+                        .array_items(old)
+                        .is_ok_and(|s| s.len() == items.len()) =>
+                {
+                    reuse_slots_inplace(c, old, items, false, at.alloc_failed)
+                }
+                _ => alloc_seq_replacing(c, old, items, at.alloc_failed),
             }
         } else {
-            let fresh = or_atom(c.heap.alloc_pvec(items), at.alloc_failed);
-            let _ = c.heap.dec_rc(old);
-            fresh
+            alloc_seq_replacing(c, old, items, at.alloc_failed)
         };
         release_items(c, items);
         out
@@ -363,12 +374,14 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_owned(
         let Some(idx) = index.as_int().and_then(|n| usize::try_from(n).ok()) else {
             return Word::atom(at.out_of_bounds);
         };
-        let elem = c
-            .heap
-            .pam_seq_get(coll, idx as u64)
-            .or_else(|_| c.heap.pvec_get(coll, idx as u64))
-            .or_else(|_| c.heap.array_get(coll, idx))
-            .or_else(|_| c.heap.tuple_get(coll, idx));
+        let elem = match c.heap.header(coll).map(|h| h.tag) {
+            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => c.heap.flat_get(coll, idx as u64),
+            Ok(ObjTag::PVecRoot) => c.heap.pvec_get(coll, idx as u64),
+            Ok(ObjTag::PamSeq) => c.heap.pam_seq_get(coll, idx as u64),
+            Ok(ObjTag::Array) => c.heap.array_get(coll, idx),
+            Ok(ObjTag::Tuple) => c.heap.tuple_get(coll, idx),
+            _ => return Word::atom(at.out_of_bounds),
+        };
         match elem {
             Ok(w) => {
                 let _ = c.heap.inc_rc(w);
@@ -397,11 +410,13 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_unchecked_owned(
         let Some(c) = ctx_mut(ctx) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
-        let elem = c
-            .heap
-            .pam_seq_get(arr, idx as u64)
-            .or_else(|_| c.heap.pvec_get(arr, idx as u64))
-            .or_else(|_| c.heap.array_get(arr, idx as usize));
+        let elem = match c.heap.header(arr).map(|h| h.tag) {
+            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => c.heap.flat_get(arr, idx as u64),
+            Ok(ObjTag::PVecRoot) => c.heap.pvec_get(arr, idx as u64),
+            Ok(ObjTag::PamSeq) => c.heap.pam_seq_get(arr, idx as u64),
+            Ok(ObjTag::Array) => c.heap.array_get(arr, idx as usize),
+            _ => return Word::atom(builtin_atom::OUT_OF_BOUNDS),
+        };
         let Ok(w) = elem else {
             return Word::atom(builtin_atom::OUT_OF_BOUNDS);
         };
@@ -438,6 +453,13 @@ pub(crate) unsafe extern "C" fn zed_jit_array_slice_owned(
             return Word::atom(at.type_mismatch);
         };
         match hdr.tag {
+            ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                let len = usize::try_from(c.heap.flat_len(arr).unwrap_or(0)).unwrap_or(usize::MAX);
+                let Some((lo, hi)) = clamp_slice_words(c, start, end, len) else {
+                    return Word::atom(at.out_of_bounds);
+                };
+                or_rt_err(at, c.heap.flat_slice(arr, lo as u64, hi as u64))
+            }
             ObjTag::PamSeq | ObjTag::PVecRoot => {
                 let is_pam = hdr.tag == ObjTag::PamSeq;
                 let raw = if is_pam {

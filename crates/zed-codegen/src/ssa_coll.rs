@@ -8,6 +8,7 @@ use zed_zir::ValueId;
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
+use crate::ssa_flat_vec::{emit_array_get_fast, emit_array_len_fast};
 use crate::ssa_lower::FuncLowerCtx;
 
 /// Unboxes an owned runtime-returned [`zed_rt::Word`] into `out_repr`, releasing
@@ -112,9 +113,17 @@ pub(crate) fn emit_array_get<M: Module>(
     out_repr: ValRepr,
     elide_bounds: bool,
 ) -> SsaVal {
-    let coll_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
-    let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
-    let (ct, cp) = box_to_word(&mut fl.builder, coll_v);
+    emit_array_get_fast(fl, inputs, out_repr, elide_bounds)
+}
+
+pub(crate) fn emit_array_get_slow<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    ct: Value,
+    cp: Value,
+    idx_v: SsaVal,
+    out_repr: ValRepr,
+    elide_bounds: bool,
+) -> SsaVal {
     let (rt, rp) = if elide_bounds && let SsaVal::I64(idx_i64) = idx_v {
         let callee = fl
             .mctx
@@ -141,6 +150,14 @@ pub(crate) fn emit_array_get<M: Module>(
         (r[0], r[1])
     };
     unbox_owned_word(fl, out_repr, rt, rp)
+}
+
+pub(crate) fn emit_array_len<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+) -> SsaVal {
+    emit_array_len_fast(fl, inputs, out_repr)
 }
 
 pub(crate) fn emit_array_slice<M: Module>(

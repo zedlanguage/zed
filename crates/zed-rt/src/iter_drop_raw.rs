@@ -192,7 +192,9 @@ pub(crate) fn extract_child_source(ptr: NonNull<RcHeader>, tag: ObjTag) -> Child
         | ObjTag::RopeLeaf
         | ObjTag::BytesBuf
         | ObjTag::Range
-        | ObjTag::IntervalSet => ChildSource::Inline {
+        | ObjTag::IntervalSet
+        | ObjTag::FlatI64
+        | ObjTag::FlatF64 => ChildSource::Inline {
             words: [u, u, u, u],
             len: 0,
         },
@@ -281,6 +283,8 @@ fn validated_free_layout(ptr: NonNull<RcHeader>) -> Result<(ObjTag, Layout), RtE
             | ObjTag::PVecNode
             | ObjTag::Closure
             | ObjTag::Record
+            | ObjTag::FlatI64
+            | ObjTag::FlatF64
     );
     if variable_sized && len > cap {
         return Err(RtError::OutOfMemory {

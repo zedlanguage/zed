@@ -127,6 +127,9 @@ impl RtHeap {
                         .cmp(self.bytes_slice_from_ptr(pb)),
                 ))
             }
+            (ObjTag::FlatI64, ObjTag::FlatI64) | (ObjTag::FlatF64, ObjTag::FlatF64) => {
+                Ok(Some(self.flat_cmp_same_ptr(pa, pb, ta)))
+            }
             _ => Ok(None),
         }
     }
@@ -351,6 +354,7 @@ impl RtHeap {
         match hdr.tag {
             ObjTag::PVecRoot => self.pvec_root_ref(ptr).len as usize,
             ObjTag::PamSeq => self.pam_seq_len_ptr(ptr) as usize,
+            ObjTag::FlatI64 | ObjTag::FlatF64 => hdr.len as usize,
             _ => hdr.len as usize,
         }
     }
@@ -363,6 +367,7 @@ impl RtHeap {
                 self.pvec_get_from_body(body, idx as u64)
             }
             ObjTag::PamSeq => self.pam_seq_get_ptr(ptr, idx as u64),
+            ObjTag::FlatI64 | ObjTag::FlatF64 => self.flat_get_ptr(ptr, idx),
             _ => self.words_slice_raw(ptr, hdr.len as usize)[idx],
         }
     }

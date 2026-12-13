@@ -20,7 +20,10 @@ pub(crate) unsafe fn unwrap_struct_pvec(c: &RtContext, word: Word) -> Option<Wor
     // SAFETY: Caller guarantees `word` is a live Word in `c.heap`.
     unsafe {
         if let Ok(h) = c.heap.header(word)
-            && matches!(h.tag, ObjTag::PVecRoot | ObjTag::Array)
+            && matches!(
+                h.tag,
+                ObjTag::PVecRoot | ObjTag::Array | ObjTag::FlatI64 | ObjTag::FlatF64
+            )
         {
             return Some(word);
         }
@@ -28,7 +31,10 @@ pub(crate) unsafe fn unwrap_struct_pvec(c: &RtContext, word: Word) -> Option<Wor
         for f in fields {
             if f.value.is_heap_ptr()
                 && let Ok(h) = c.heap.header(f.value)
-                && matches!(h.tag, ObjTag::PVecRoot | ObjTag::Array)
+                && matches!(
+                    h.tag,
+                    ObjTag::PVecRoot | ObjTag::Array | ObjTag::FlatI64 | ObjTag::FlatF64
+                )
             {
                 return Some(f.value);
             }
@@ -37,10 +43,16 @@ pub(crate) unsafe fn unwrap_struct_pvec(c: &RtContext, word: Word) -> Option<Wor
     }
 }
 
-#[expect(unsafe_code, reason = "reading flat f64 vector from RtHeap PVec")]
+#[expect(
+    unsafe_code,
+    reason = "reading flat f64 vector from RtHeap FlatF64/PVec"
+)]
 pub(crate) unsafe fn read_vec_f64(c: &RtContext, word: Word) -> Option<Vec<f64>> {
     // SAFETY: Caller guarantees `word` belongs to `c.heap`.
     unsafe {
+        if let Ok(slice) = c.heap.flat_f64_slice(word) {
+            return Some(slice.to_vec());
+        }
         let len = usize::try_from(c.heap.pvec_len(word).ok()?).ok()?;
         let mut out = Vec::with_capacity(len);
         let mut ok = true;
@@ -59,7 +71,7 @@ pub(crate) unsafe fn read_vec_f64(c: &RtContext, word: Word) -> Option<Vec<f64>>
 
 #[expect(
     unsafe_code,
-    reason = "reading rectangular 2D f64 matrix from RtHeap PVec"
+    reason = "reading rectangular 2D f64 matrix from RtHeap FlatF64/PVec"
 )]
 pub(crate) unsafe fn read_mat_f64(c: &RtContext, word: Word) -> Option<(usize, usize, Vec<f64>)> {
     // SAFETY: Caller guarantees `word` belongs to `c.heap`.
@@ -73,6 +85,13 @@ pub(crate) unsafe fn read_mat_f64(c: &RtContext, word: Word) -> Option<(usize, u
         let cap = rows.checked_mul(cols)?;
         let mut out = Vec::with_capacity(cap);
         for &rw in &row_words {
+            if let Ok(slice) = c.heap.flat_f64_slice(rw) {
+                if slice.len() != cols {
+                    return None;
+                }
+                out.extend_from_slice(slice);
+                continue;
+            }
             let rlen = usize::try_from(c.heap.pvec_len(rw).ok()?).ok()?;
             if rlen != cols {
                 return None;

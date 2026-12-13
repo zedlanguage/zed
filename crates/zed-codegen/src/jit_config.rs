@@ -88,6 +88,9 @@ pub(crate) unsafe fn validate_arg_word(
         }
         ValRepr::UnboxedF32 | ValRepr::UnboxedF64 if arg.tag() != tag::F64 => Err(bad("float")),
         ValRepr::UnboxedAtom if arg.tag() != tag::ATOM => Err(bad("bare atom")),
+        ValRepr::BoxedWord if spec.require_heap && arg.tag() != tag::HEAP_PTR => {
+            Err(bad("heap array"))
+        }
         ValRepr::BoxedWord if arg.tag() == tag::HEAP_PTR => {
             // SAFETY: Caller guarantees `arg` belongs to `ctx.heap`.
             unsafe { ctx.heap.header(arg) }
@@ -106,16 +109,20 @@ mod tests {
     #[expect(unsafe_code, reason = "unit test exercises validate_arg_word checks")]
     fn validate_arg_word_rejects_mismatched_tags_and_out_of_domain_ints() {
         let ctx = RtContext::default();
-        let cases = [
-            (ValRepr::UnboxedUnit, None, Word::int(1)),
-            (ValRepr::UnboxedBool, None, Word::int(1)),
-            (ValRepr::UnboxedI64, None, Word::bool(true)),
-            (ValRepr::UnboxedI64, Some((0, 10)), Word::int(99)),
-            (ValRepr::UnboxedF64, None, Word::int(1)),
-            (ValRepr::UnboxedAtom, None, Word::int(1)),
-        ];
-        for (repr, bounds, w) in cases {
-            let spec = ParamExpectation { repr, bounds };
+        for (repr, bounds, require_heap, w) in [
+            (ValRepr::UnboxedUnit, None, false, Word::int(1)),
+            (ValRepr::UnboxedBool, None, false, Word::int(1)),
+            (ValRepr::UnboxedI64, None, false, Word::bool(true)),
+            (ValRepr::UnboxedI64, Some((0, 10)), false, Word::int(99)),
+            (ValRepr::UnboxedF64, None, false, Word::int(1)),
+            (ValRepr::UnboxedAtom, None, false, Word::int(1)),
+            (ValRepr::BoxedWord, None, true, Word::int(1)),
+        ] {
+            let spec = ParamExpectation {
+                repr,
+                bounds,
+                require_heap,
+            };
             // SAFETY: Every `w` above is a scalar Word (no heap pointer).
             assert!(unsafe { validate_arg_word(&ctx, w, spec) }.is_err());
         }

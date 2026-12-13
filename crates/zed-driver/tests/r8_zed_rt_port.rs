@@ -378,6 +378,9 @@ fn libzed_zed_jit_matches_rust_zed_rt_abi_and_invariants() -> TestRes {
         ObjTag::Range,
         ObjTag::PamSeq,
         ObjTag::PamSeqNode,
+        ObjTag::IntervalSet,
+        ObjTag::FlatI64,
+        ObjTag::FlatF64,
     ];
     for obj_tag in all_obj_tags {
         for cap in [0u32, 1, 3, 7] {
@@ -398,7 +401,7 @@ fn libzed_zed_jit_matches_rust_zed_rt_abi_and_invariants() -> TestRes {
             );
         }
     }
-    for bad_tag in [0i64, 19] {
+    for bad_tag in [0i64, 22] {
         assert_eq!(
             call_jit_surface(
                 &jit,

@@ -137,6 +137,7 @@ unsafe fn is_fast_empty_coll(c: &RtContext, coll: Word) -> bool {
     // SAFETY: Caller guarantees `coll` is a live Word in `c.heap`.
     unsafe {
         match c.heap.header(coll).map(|h| h.tag) {
+            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => c.heap.flat_len(coll) == Ok(0),
             Ok(ObjTag::Array) => c.heap.array_items(coll).is_ok_and(<[Word]>::is_empty),
             Ok(ObjTag::PamSeq) => c.heap.pam_seq_len(coll) == Ok(0),
             Ok(ObjTag::Range) => c.heap.range_len(coll) == Ok(Some(0)),

@@ -342,6 +342,8 @@ fn run_coll_inner<B: FoldBackend>(
                 cfg,
             ))
         }
+        ObjTag::FlatI64 => crate::flat_vec_fold::reduce_flat_i64_inner::<B>(ctx, coll, cfg),
+        ObjTag::FlatF64 => crate::flat_vec_fold::reduce_flat_f64_inner::<B>(ctx, coll, cfg),
         ObjTag::PamSeq => run_pam_seq_inner::<B>(ctx, coll, cfg, w),
         ObjTag::Range => reduce_range_inner::<B>(ctx, coll, cfg),
         ObjTag::PVecRoot => run_pvec_inner::<B>(ctx, coll, cfg, w),

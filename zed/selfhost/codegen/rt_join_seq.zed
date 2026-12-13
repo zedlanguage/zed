@@ -14,7 +14,15 @@ import rt.heap_pam_seq.{heap_alloc_pam_seq, heap_pam_seq_to_vec};
 
 import rt.heap_raw.{RtHeap};
 
-import rt.heap_tags.{obj_tag_array, obj_tag_pam_seq, obj_tag_pmap, obj_tag_pset, obj_tag_pvec_root};
+import rt.heap_tags.{
+  obj_tag_array,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  obj_tag_pam_seq,
+  obj_tag_pmap,
+  obj_tag_pset,
+  obj_tag_pvec_root,
+};
 
 import rt.pmap.{heap_pmap_entries};
 
@@ -75,9 +83,10 @@ extract_seq_words_res(heap: RtHeap, coll: Word) -> #ok([Word]) | #err(ConvErr) =
   #rtErr(_) -> #err(#typeMismatch),
   hdr -> if hdr.tag == obj_tag_pam_seq() {
     match heap_pam_seq_to_vec(heap, coll) { #rtErr(_) -> #err(#oom), xs -> #ok(xs) }
-  } else if hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root() {
-    #ok(seq_items_vec(heap, coll))
-  } else if hdr.tag == obj_tag_pset() {
+  } else if hdr.tag == obj_tag_array()
+    || hdr.tag == obj_tag_flat_i64()
+    || hdr.tag == obj_tag_flat_f64()
+    || hdr.tag == obj_tag_pvec_root() { #ok(seq_items_vec(heap, coll)) } else if hdr.tag == obj_tag_pset() {
     match heap_pset_to_vec(heap, coll) { #rtErr(_) -> #err(#oom), xs -> #ok(xs) }
   } else if hdr.tag == obj_tag_pmap() {
     match heap_pmap_entries(heap, coll) {
@@ -121,7 +130,11 @@ extract_sorted_kv_res(heap: RtHeap, coll: Word) -> #ok([(Word, Word)]) | #err(Co
         }.out,
       ),
     }
-  } else if hdr.tag == obj_tag_pam_seq() || hdr.tag == obj_tag_array() || hdr.tag == obj_tag_pvec_root() {
+  } else if hdr.tag == obj_tag_pam_seq()
+    || hdr.tag == obj_tag_array()
+    || hdr.tag == obj_tag_flat_i64()
+    || hdr.tag == obj_tag_flat_f64()
+    || hdr.tag == obj_tag_pvec_root() {
     match extract_seq_words_res(heap, coll) {
       #err(e) -> #err(e),
       #ok(xs) -> #ok(

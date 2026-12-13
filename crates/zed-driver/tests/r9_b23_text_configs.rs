@@ -248,7 +248,9 @@ fn new_p0_2_new_p1_2_hash_collision_and_new_p1_7_toml10_and_utf8() -> TestRes {
 fn take_bytes(ctx: &mut RtContext, w: OwnedWord) -> Result<Vec<u8>, Box<dyn Error>> {
     let items = match ctx.heap.inspect_obj_tag(w.as_ref(&ctx.heap)?)? {
         ObjTag::Array => ctx.heap.inspect_array_items(w.as_ref(&ctx.heap)?)?,
-        ObjTag::PVecRoot => ctx.heap.inspect_pvec_items(w.as_ref(&ctx.heap)?)?,
+        ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            ctx.heap.inspect_pvec_items(w.as_ref(&ctx.heap)?)?
+        }
         ObjTag::PamSeq => ctx.heap.inspect_pam_seq_items(w.as_ref(&ctx.heap)?)?,
         other => return Err(format!("expected list, got {other:?}").into()),
     };

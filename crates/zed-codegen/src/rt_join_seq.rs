@@ -120,6 +120,7 @@ pub(crate) unsafe fn extract_seq_words_res(
     unsafe {
         let tag = c.heap.header(coll).map_err(|_| ConvErr::TypeMismatch)?.tag;
         match tag {
+            ObjTag::FlatI64 | ObjTag::FlatF64 => c.heap.flat_to_words(coll).map_err(ConvErr::Rt),
             ObjTag::PamSeq => c.heap.pam_seq_to_vec(coll).map_err(ConvErr::Rt),
             ObjTag::PVecRoot => c.heap.pvec_to_vec(coll).map_err(ConvErr::Rt),
             ObjTag::Array => c
@@ -175,7 +176,12 @@ pub(crate) unsafe fn extract_sorted_kv_res(
                 .pset_to_vec(coll)
                 .map(|xs| xs.into_iter().map(|x| (x, x)).collect())
                 .map_err(ConvErr::Rt),
-            ObjTag::PamSeq | ObjTag::PVecRoot | ObjTag::Array | ObjTag::Tuple => {
+            ObjTag::PamSeq
+            | ObjTag::PVecRoot
+            | ObjTag::Array
+            | ObjTag::FlatI64
+            | ObjTag::FlatF64
+            | ObjTag::Tuple => {
                 let xs = extract_seq_words_res(c, coll)?;
                 Ok(xs
                     .into_iter()

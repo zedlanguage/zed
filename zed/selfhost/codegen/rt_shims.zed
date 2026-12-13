@@ -6,6 +6,8 @@ import codegen.rt_owned.{user_atom_id_of, word_to_int};
 
 import codegen.s3_core.abi.{AtomTable};
 
+import rt.flat_vec.{heap_alloc_flat_from_words, heap_flat_slice, heap_flat_to_words};
+
 import rt.heap.{heap_bump_reuse_count, heap_header, heap_release_live, heap_retain_live};
 
 import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get, heap_slot_set};
@@ -15,6 +17,8 @@ import rt.heap_tags.{
   obj_tag_array,
   obj_tag_bytes_buf,
   obj_tag_bytes_slice,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_pam_seq,
   obj_tag_pmap,
   obj_tag_pset,
@@ -158,7 +162,11 @@ zed_jit_tuple_get_owned(heap: RtHeap, atoms: AtomTable, w: Word, idx: int) -> (R
 /// ## Returns
 /// Pair `(updated_heap, array_or_atom_word)`.
 zed_jit_array_new_owned(heap: RtHeap, atoms: AtomTable, items: [Word]) -> (RtHeap, Word) {
-  or_atom(heap, heap_alloc_array(heap, items), atoms.alloc_failed)
+  match heap_alloc_flat_from_words(heap, items) {
+    #rtErr(_) -> (heap, word_atom(atoms.alloc_failed)),
+    #some(pair) -> pair,
+    #none -> or_atom(heap, heap_alloc_array(heap, items), atoms.alloc_failed),
+  }
 }
 
 /// Allocates an array, reusing [old] in place when `rc == 1` and length matches.
@@ -212,11 +220,14 @@ zed_jit_array_reuse_owned(heap: RtHeap, atoms: AtomTable, old: Word, items: [Wor
 ///
 /// ## Returns
 /// `#some(items)` or `#none`.
-local array_or_pvec_items(heap: RtHeap, arr: Word) -> #none | #some([Word]) = match heap_array_items(
+local array_or_pvec_items(heap: RtHeap, arr: Word) -> #none | #some([Word]) = match heap_flat_to_words(
   heap,
   arr,
 ) {
-  #rtErr(_) -> match heap_pvec_to_vec(heap, arr) { #rtErr(_) -> #none, xs -> #some(xs) },
+  #rtErr(_) -> match heap_array_items(heap, arr) {
+    #rtErr(_) -> match heap_pvec_to_vec(heap, arr) { #rtErr(_) -> #none, xs -> #some(xs) },
+    xs -> #some(xs),
+  },
   xs -> #some(xs),
 };
 
@@ -290,12 +301,17 @@ zed_jit_array_slice_owned(heap: RtHeap, atoms: AtomTable, arr: Word, start_w: Wo
       #some(lo) -> match word_to_int(heap, end_w) {
         #none -> (heap, word_atom(atoms.type_mismatch)),
         #some(hi) -> if lo < 0 || hi < lo || hi > xs.len { (heap, word_atom(atoms.out_of_bounds)) } else {
-          sub = loop i {
-            initial .out: [Word] = [];
-            while i < hi - lo;
-            out' = out.push(xs[lo + i] else #outOfBounds -> word_unit());
-          }.out;
-          zed_jit_array_new_owned(heap, atoms, sub)
+          match heap_flat_slice(heap, arr, lo, hi) {
+            #rtErr(_) -> {
+              sub = loop i {
+                initial .out: [Word] = [];
+                while i < hi - lo;
+                out' = out.push(xs[lo + i] else #outOfBounds -> word_unit());
+              }.out;
+              zed_jit_array_new_owned(heap, atoms, sub)
+            },
+            pair -> pair,
+          }
         },
       },
     },
@@ -324,6 +340,8 @@ zed_jit_len(heap: RtHeap, atoms: AtomTable, w: Word) -> Word {
           xs -> word_int(xs.len),
         }
       } else if hdr.tag == obj_tag_array()
+        || hdr.tag == obj_tag_flat_i64()
+        || hdr.tag == obj_tag_flat_f64()
         || hdr.tag == obj_tag_tuple()
         || hdr.tag == obj_tag_bytes_buf()
         || hdr.tag == obj_tag_bytes_slice()

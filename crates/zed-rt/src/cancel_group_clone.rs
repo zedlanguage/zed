@@ -11,6 +11,7 @@
 use std::ptr::NonNull;
 
 pub(crate) use crate::cancel_group_clone_mat::materialize_word;
+use crate::flat_vec::FlatKind;
 use crate::heap::{ObjTag, RcHeader, RtHeap};
 use crate::heap_atomic::check_rc_live;
 use crate::heap_coll::{PVecRootBody, RangeBody};
@@ -34,6 +35,7 @@ pub(crate) enum ClonedWord {
     },
     Range(RangeBody),
     IntervalSet(Vec<RtInterval>),
+    Flat(FlatKind, Vec<u64>),
     AtomPayload {
         atom_id: u32,
         payload: Box<ClonedWord>,
@@ -166,6 +168,14 @@ fn push_snap_word(heap: &RtHeap, w: Word, work: &mut Vec<SnapStep>, vals: &mut V
             let len = RtHeap::header_len_raw(ptr) as usize;
             vals.push(ClonedWord::IntervalSet(
                 heap.interval_set_slice_raw(ptr, len).to_vec(),
+            ));
+        }
+        ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            let len = RtHeap::header_len_raw(ptr) as usize;
+            let kind = FlatKind::of_tag(tag).unwrap_or(FlatKind::I64);
+            vals.push(ClonedWord::Flat(
+                kind,
+                heap.flat_bits_raw(ptr, len).to_vec(),
             ));
         }
         ObjTag::AtomPayload => {

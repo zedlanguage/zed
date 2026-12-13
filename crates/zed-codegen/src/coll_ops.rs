@@ -15,7 +15,9 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
 use crate::match_gen::interval_set::{emit_interval_set_pack, emit_test_interval_set_ssa};
 use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_restitute::{try_emit_pvec_pop_restitute, try_emit_pvec_set_restitute};
+use crate::ssa_restitute::{
+    emit_array_push_fast, emit_array_set_fast, try_emit_pvec_pop_restitute,
+};
 use crate::{rt_coll, rt_coll_map, rt_coll_seq};
 
 /// Declared Cranelift `FuncId` handles for `R3-01` collection runtime shims.
@@ -275,14 +277,14 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
     inputs: &[ValueId],
     out_repr: ValRepr,
     reuse_from: Option<ValueId>,
+    elide_bounds: bool,
 ) -> Result<Option<SsaVal>, CodegenError> {
     let c = fl.mctx.rt.coll;
     let out = match op {
-        PrimOp::ArrayPush => emit_w2(fl, c.pvec_push, inputs, out_repr),
+        PrimOp::ArrayPush => emit_array_push_fast(fl, inputs, out_repr),
         PrimOp::ArrayPop => try_emit_pvec_pop_restitute(fl, nid, inputs, out_repr)
             .unwrap_or_else(|| emit_w1(fl, c.pvec_pop, inputs, out_repr)),
-        PrimOp::ArraySet => try_emit_pvec_set_restitute(fl, nid, inputs, out_repr)
-            .unwrap_or_else(|| emit_w3(fl, c.pvec_set, inputs, out_repr)),
+        PrimOp::ArraySet => emit_array_set_fast(fl, nid, inputs, out_repr, elide_bounds),
         PrimOp::ArrayConcat => emit_w2(fl, c.pvec_concat, inputs, out_repr),
         PrimOp::MapMake => emit_pack(fl, c.pmap_make, inputs),
         PrimOp::MapGet => emit_w2(fl, c.pmap_get, inputs, out_repr),

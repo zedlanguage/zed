@@ -57,6 +57,10 @@ pub enum ObjTag {
     PamSeqNode = 18,
     /// Canonical sorted disjoint `i64` interval set (`payload`: `[RtInterval; cap]`).
     IntervalSet = 19,
+    /// Flat unboxed `i64` array (`payload`: inline `[i64; cap]` at `+24`, `len <= cap`).
+    FlatI64 = 20,
+    /// Flat unboxed `f64` array (`payload`: inline canonical-NaN `[f64; cap]` at `+24`, `len <= cap`).
+    FlatF64 = 21,
 }
 
 /// Fixed 24-byte C-ABI header prefixed to every heap-allocated Zed runtime object.

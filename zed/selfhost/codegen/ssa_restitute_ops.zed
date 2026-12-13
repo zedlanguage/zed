@@ -4,6 +4,8 @@
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
 
+import codegen.ssa_flat_vec.{emit_array_push_flat_fast, emit_array_set_flat_fast};
+
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -253,30 +255,19 @@ emit_pvec_set_restitute(
   out_repr: ValRepr,
   rest_flag: int,
 ) -> (IrFunc, SsaVal) {
-  p1 = box_to_word_ir(f, arr_sv);
-  (f1, a_w) = p1;
-  (at, ap) = a_w;
-  p2 = box_to_word_ir(f1, idx_sv);
-  (f2, i_w) = p2;
-  (it, ip) = i_w;
-  p3 = box_to_word_ir(f2, val_sv);
-  (f3, v_w) = p3;
-  (vt, vp) = v_w;
-  p4 = ir_iconst(f3, #i8, rest_flag);
-  (f4, fl_r) = p4;
-  p5 = ir_emit_inst(
-    f4,
-    "call",
-    #i64,
-    [ctx_reg, atoms_reg, at, ap, it, ip, vt, vp, fl_r],
-    0,
-    "zed_jit_pvec_set_restitute_owned",
-    2,
-  );
-  (f5, rs) = p5;
-  rt = rs[0] else #outOfBounds -> 0;
-  rp = rs[1] else #outOfBounds -> 0;
-  unbox_from_word_ir(f5, rt, rp, out_repr)
+  emit_array_set_flat_fast(f, ctx_reg, atoms_reg, arr_sv, idx_sv, val_sv, out_repr, rest_flag, false)
+}
+
+/// Lowers `PrimOp::ArrayPush` with the inline `FlatI64`/`FlatF64` fast path.
+emit_pvec_push_restitute(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  arr_sv: SsaVal,
+  val_sv: SsaVal,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  emit_array_push_flat_fast(f, ctx_reg, atoms_reg, arr_sv, val_sv, out_repr)
 }
 
 /// Lowers `PrimOp::ArrayPop` through its §2.4.1 restituting runtime shim when active.

@@ -209,6 +209,7 @@ unsafe fn seq_vec_items(ctx: &RtContext, word: Word) -> Option<Vec<Word>> {
     // SAFETY: Caller guarantees `word` is a live word in `ctx.heap`.
     unsafe {
         match ctx.heap.header(word).ok()?.tag {
+            ObjTag::FlatI64 | ObjTag::FlatF64 => ctx.heap.flat_to_words(word).ok(),
             ObjTag::PamSeq => ctx.heap.pam_seq_to_vec(word).ok(),
             ObjTag::PVecRoot => ctx.heap.pvec_to_vec(word).ok(),
             ObjTag::Array => ctx.heap.array_items(word).ok().map(<[Word]>::to_vec),

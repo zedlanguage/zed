@@ -237,7 +237,7 @@ pub(crate) fn emit_self_tail_jump<M: Module>(
     emit_node_promotions(fl, nid);
     emit_region_exit_promotions(fl, rid);
     let next_args = fl.vals(inputs);
-    let (body_rid, header_blk, mut jump_reprs, borrowed_slots, mut cleanups) = {
+    let (body_rid, header_blk, param_reprs, carried_indices, borrowed_slots, mut cleanups) = {
         let tl = crate::need(fl.tail_loop.as_ref(), "missing tail loop state")?;
         let blk = crate::need(tl.header_blk, "missing self-tail header block")?;
         let ops: Vec<RcOp> = tl
@@ -250,25 +250,27 @@ pub(crate) fn emit_self_tail_jump<M: Module>(
             tl.body_rid,
             blk,
             tl.param_reprs.clone(),
+            tl.carried_indices.clone(),
             tl.borrowed_slots.clone(),
             ops,
         )
     };
 
-    let mut jump_vals = next_args;
+    let mut full_vals = next_args;
+    let mut flag_vals = Vec::with_capacity(borrowed_slots.len());
     let mut forwarded = vec![false; borrowed_slots.len()];
     for slot in &borrowed_slots {
         let arg_vid = inputs[slot.param_idx];
         let next_owned = compute_transfer_owned_flag(
             fl,
             arg_vid,
-            jump_vals[slot.param_idx],
+            full_vals[slot.param_idx],
             &borrowed_slots,
             &mut forwarded,
             &mut cleanups,
         );
-        jump_vals.push(SsaVal::Bool(next_owned));
-        jump_reprs.push(ValRepr::UnboxedBool);
+        flag_vals.push(SsaVal::Bool(next_owned));
+        full_vals.push(SsaVal::Bool(next_owned));
     }
 
     emit_rc_ops(fl, rid, &cleanups, None);
@@ -277,8 +279,11 @@ pub(crate) fn emit_self_tail_jump<M: Module>(
             emit_conditional_drop(fl, slot.owned_flag, slot.param_vid);
         }
     }
-    let param_count = jump_reprs.len() - borrowed_slots.len();
-    emit_tail_jump_frame_and_fuel(fl, body_rid, param_count, &jump_vals, &borrowed_slots);
+    emit_tail_jump_frame_and_fuel(fl, body_rid, param_reprs.len(), &full_vals, &borrowed_slots);
+    let mut jump_vals: Vec<SsaVal> = carried_indices.iter().map(|&i| full_vals[i]).collect();
+    let mut jump_reprs: Vec<ValRepr> = carried_indices.iter().map(|&i| param_reprs[i]).collect();
+    jump_vals.extend(flag_vals);
+    jump_reprs.resize(jump_vals.len(), ValRepr::UnboxedBool);
     jump_with_results(&mut fl.builder, header_blk, &jump_vals, &jump_reprs);
     Ok(RegionOutcome::TailJumped)
 }

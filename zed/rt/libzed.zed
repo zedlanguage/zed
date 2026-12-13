@@ -62,6 +62,12 @@ obj_tag_pam_seq() -> int = 17;
 
 obj_tag_pam_seq_node() -> int = 18;
 
+obj_tag_interval_set() -> int = 19;
+
+obj_tag_flat_i64() -> int = 20;
+
+obj_tag_flat_f64() -> int = 21;
+
 atom_div_by_zero() -> int = 1;
 
 atom_int_overflow() -> int = 2;
@@ -114,14 +120,14 @@ word_unpack_tag(packed: int) -> int[0..=7] = packed mod 8;
 word_unpack_payload(packed: int) -> int = packed div 8;
 
 /// Exact heap allocation byte size (24-byte `RcHeader` + payload) for [obj_tag] and capacity [cap]; returns
-/// [#invalidTag] outside `1..=18`.
+/// [#invalidTag] outside `1..=21`.
 obj_layout_bytes(obj_tag: int, cap: int) -> int | #invalidTag {
   c = if cap < 0 then 0 else cap;
   match obj_tag {
-    1 -> 24 + c * 8,
+    (1 | 20 | 21) -> 24 + c * 8,
     (2 | 14) -> 24 + c,
     3 -> 24 + 64,
-    (4 | 5 | 10) -> 24 + c * 16,
+    (4 | 5 | 10 | 19) -> 24 + c * 16,
     (6 | 12 | 13 | 17) -> 24 + 16,
     7 -> 24 + 8 + c * 16,
     8 -> 24 + c * 24,

@@ -2,6 +2,8 @@
 
 import rt.heap.{heap_header};
 
+import rt.flat_vec.{flat_kind_of_tag, flat_word_of};
+
 import rt.heap_coll.{slot_read_concat, slot_read_pam_seq_node, slot_read_pmap_node, slot_read_pvec_root};
 
 import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_at_known_address, heap_slot_get};
@@ -10,6 +12,8 @@ import rt.heap_shared_view.{heap_shared_view, shared_view_pam_seq_get, shared_vi
 
 import rt.heap_tags.{
   RtError,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_pam_seq,
   obj_tag_pvec_root,
   obj_tag_rope_concat,
@@ -250,6 +254,10 @@ seq_get_ptr(heap: RtHeap, addr: int, idx: int) -> Word | RtError = match heap_sl
     shared_view_pvec_get(heap_shared_view(heap), Word(tag: 4, payload: addr), idx)
   } else if slot.hdr.tag == obj_tag_pam_seq() {
     shared_view_pam_seq_get(heap_shared_view(heap), Word(tag: 4, payload: addr), idx)
+  } else if slot.hdr.tag == obj_tag_flat_i64() || slot.hdr.tag == obj_tag_flat_f64() {
+    if idx < 0 || idx >= slot.hdr.len { rt_err_out_of_bounds(idx, slot.hdr.len) } else {
+      flat_word_of(flat_kind_of_tag(slot.hdr.tag), slot.ints[idx] else #outOfBounds -> 0)
+    }
   } else { slot.words[idx] else #outOfBounds -> rt_err_out_of_bounds(idx, slot.words.len) },
 };
 

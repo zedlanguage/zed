@@ -180,7 +180,9 @@ impl SuiteJit {
         let vals = {
             let w = out.as_ref(&self.ctx.heap)?;
             let items = match self.ctx.heap.inspect_obj_tag(w)? {
-                ObjTag::PVecRoot => self.ctx.heap.inspect_pvec_items(w)?,
+                ObjTag::PVecRoot | ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                    self.ctx.heap.inspect_pvec_items(w)?
+                }
                 ObjTag::Array => self.ctx.heap.inspect_array_items(w)?,
                 ObjTag::PamSeq => self.ctx.heap.inspect_pam_seq_items(w)?,
                 t => return Err(format!("bad tag {t:?}").into()),

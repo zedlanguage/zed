@@ -10,6 +10,8 @@ import rt.heap_tags.{
   obj_tag_bytes_buf,
   obj_tag_bytes_slice,
   obj_tag_closure,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
   obj_tag_interval_set,
   obj_tag_pam_seq,
   obj_tag_pam_seq_node,
@@ -198,9 +200,10 @@ len_to_u32(len: int) -> int | RtError = if len < 0 || len > u32_max() then rt_er
 /// Exact allocation byte size `24 + payload_bytes`, or [#rtErr] (`OutOfMemory`).
 object_layout(tag: int, cap: int) -> int | RtError {
   if cap < 0 || cap > u32_max() { rt_err_out_of_memory(cap) } else {
-    payload = if tag == obj_tag_bigint() { cap * 8 } else if tag == obj_tag_rope_leaf()
-      || tag == obj_tag_bytes_buf() { cap } else if tag == obj_tag_rope_concat() { 64 } else if tag
-      == obj_tag_tuple()
+    payload = if tag == obj_tag_bigint() || tag == obj_tag_flat_i64() || tag == obj_tag_flat_f64() {
+      cap * 8
+    } else if tag == obj_tag_rope_leaf() || tag == obj_tag_bytes_buf() { cap } else if tag
+      == obj_tag_rope_concat() { 64 } else if tag == obj_tag_tuple()
       || tag == obj_tag_array()
       || tag == obj_tag_pvec_node() { cap * 16 } else if tag == obj_tag_atom_payload()
       || tag == obj_tag_pmap()

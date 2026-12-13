@@ -161,6 +161,7 @@ fn read_seq_words(heap: &RtHeap, word: Word) -> Result<Vec<Word>, RtError> {
         ObjTag::PVecRoot => heap.pvec_to_vec_inner(word),
         ObjTag::Array => Ok(heap.array_items_inner(word)?.to_vec()),
         ObjTag::PamSeq => heap.pam_seq_to_vec_inner(word),
+        ObjTag::FlatI64 | ObjTag::FlatF64 => heap.flat_to_words_inner(word),
         actual => Err(RtError::TagMismatch {
             expected: ObjTag::PVecRoot,
             actual,
@@ -181,6 +182,10 @@ pub(crate) fn retain_owned_pvec(heap: &mut RtHeap, word: Word) -> Result<OwnedWo
         }
         ObjTag::PamSeq => {
             let items = heap.pam_seq_to_vec_inner(word)?;
+            heap.alloc_pvec_inner(&items)?
+        }
+        ObjTag::FlatI64 | ObjTag::FlatF64 => {
+            let items = heap.flat_to_words_inner(word)?;
             heap.alloc_pvec_inner(&items)?
         }
         actual => {

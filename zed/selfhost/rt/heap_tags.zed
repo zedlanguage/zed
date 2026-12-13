@@ -114,6 +114,18 @@ obj_tag_pam_seq_node() -> int = 18;
 /// Object tag `19`.
 obj_tag_interval_set() -> int = 19;
 
+/// Discriminant for flat unboxed `i64` arrays (`20`, inline `[i64; cap]` at `+24`).
+///
+/// ## Returns
+/// Object tag `20`.
+obj_tag_flat_i64() -> int = 20;
+
+/// Discriminant for flat unboxed `f64` arrays (`21`, inline canonical-NaN `[f64; cap]` at `+24`).
+///
+/// ## Returns
+/// Object tag `21`.
+obj_tag_flat_f64() -> int = 21;
+
 /// Fixed byte size of the C-ABI `RcHeader` (`24` bytes).
 ///
 /// ## Returns

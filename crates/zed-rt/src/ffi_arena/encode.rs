@@ -236,10 +236,19 @@ impl<'a> ArenaEncoder<'a> {
                 let rb = self.heap.inspect_range(word)?;
                 self.emit_range(heap_key, rb.start, rb.end, rb.step, rb.flags as u8, emitted)
             }
-            ObjTag::Tuple | ObjTag::Array | ObjTag::PVecRoot | ObjTag::PamSeq | ObjTag::PSet => {
+            ObjTag::Tuple
+            | ObjTag::Array
+            | ObjTag::FlatI64
+            | ObjTag::FlatF64
+            | ObjTag::PVecRoot
+            | ObjTag::PamSeq
+            | ObjTag::PSet => {
                 let (kind, items_res) = match obj_tag {
                     ObjTag::Tuple => (ArenaKind::Tuple, self.heap.inspect_tuple_items(word)),
                     ObjTag::Array => (ArenaKind::Array, self.heap.inspect_array_items(word)),
+                    ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                        (ArenaKind::PVec, self.heap.inspect_flat_items(word))
+                    }
                     ObjTag::PVecRoot => (ArenaKind::PVec, self.heap.inspect_pvec_items(word)),
                     ObjTag::PamSeq => (ArenaKind::PVec, self.heap.inspect_pam_seq_items(word)),
                     _ => (ArenaKind::PSet, self.heap.inspect_pset_items(word)),

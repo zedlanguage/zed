@@ -9,6 +9,7 @@ use zed_rt::{ObjTag, RtContext, RtError, Word, builtin_atom};
 
 use crate::abi_map::{AtomTable, INTERNAL_BYTES_TAG};
 use crate::rt_arith::word_to_int;
+use crate::rt_restitute::{pop_seq_owned, push_seq_owned, set_seq_owned};
 use crate::rt_shims::{atoms_ref, ctx_mut, user_atom_id_of};
 
 pub(crate) fn rt_err_atom(at: &AtomTable, err: &RtError) -> Word {
@@ -143,30 +144,41 @@ pub(crate) unsafe fn clamp_slice_words(
     Some((lo, hi))
 }
 
-#[expect(unsafe_code, reason = "normalizing raw Array/PVec Word on RtHeap")]
+#[expect(unsafe_code, reason = "allocating FlatI64/FlatF64 or PVec on RtHeap")]
+pub(crate) unsafe fn alloc_seq_best(c: &mut RtContext, items: &[Word]) -> Result<Word, RtError> {
+    // SAFETY: Caller guarantees every heap word in `items` belongs to `c.heap`.
+    unsafe {
+        match c.heap.alloc_flat_from_words(items)? {
+            Some(flat) => Ok(flat),
+            None => c.heap.alloc_pvec(items),
+        }
+    }
+}
+
+#[expect(unsafe_code, reason = "normalizing raw Array/Flat/PVec Word on RtHeap")]
 pub(crate) unsafe fn ensure_pvec_owned(ctx: &mut RtContext, w: Word) -> Result<Word, RtError> {
     // SAFETY: Caller passes an owned live `Word` belonging to `ctx.heap`.
     unsafe {
-        let hdr = ctx.heap.header(w)?;
-        if hdr.tag == ObjTag::PVecRoot {
-            return Ok(w);
+        match ctx.heap.header(w)?.tag {
+            ObjTag::PVecRoot => Ok(w),
+            ObjTag::FlatI64 | ObjTag::FlatF64 => ctx.heap.flat_promote(w),
+            ObjTag::PamSeq => {
+                let items = ctx.heap.pam_seq_to_vec(w)?;
+                let pv = ctx.heap.alloc_pvec(&items)?;
+                let _ = ctx.heap.dec_rc(w);
+                Ok(pv)
+            }
+            ObjTag::Array => {
+                let items = ctx.heap.array_items(w)?.to_vec();
+                let pv = ctx.heap.alloc_pvec(&items)?;
+                let _ = ctx.heap.dec_rc(w);
+                Ok(pv)
+            }
+            actual => Err(RtError::TagMismatch {
+                expected: ObjTag::PVecRoot,
+                actual,
+            }),
         }
-        if hdr.tag == ObjTag::PamSeq {
-            let items = ctx.heap.pam_seq_to_vec(w)?;
-            let pv = ctx.heap.alloc_pvec(&items)?;
-            let _ = ctx.heap.dec_rc(w);
-            return Ok(pv);
-        }
-        if hdr.tag == ObjTag::Array {
-            let items = ctx.heap.array_items(w)?.to_vec();
-            let pv = ctx.heap.alloc_pvec(&items)?;
-            let _ = ctx.heap.dec_rc(w);
-            return Ok(pv);
-        }
-        Err(RtError::TagMismatch {
-            expected: ObjTag::PVecRoot,
-            actual: hdr.tag,
-        })
     }
 }
 
@@ -191,25 +203,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_push_owned(
             let _ = c.heap.dec_rc(val);
             return arr;
         }
-        let pv = match ensure_pvec_owned(c, arr) {
-            Ok(w) => w,
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(arr);
-                let _ = c.heap.dec_rc(val);
-                return rt_err_atom(tbl, err);
-            }
-        };
-        match c.heap.pvec_push(pv, val) {
-            Ok(out) => {
-                let _ = c.heap.dec_rc(val);
-                out
-            }
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(pv);
-                let _ = c.heap.dec_rc(val);
-                rt_err_atom(tbl, err)
-            }
-        }
+        push_seq_owned(c, tbl, arr, val)
     }
 }
 
@@ -218,6 +212,7 @@ pub(crate) unsafe fn seq_len_checked(c: &RtContext, word: Word) -> Option<u64> {
     // SAFETY: Caller guarantees `word` belongs to `c.heap`.
     unsafe {
         match c.heap.header(word).ok()?.tag {
+            ObjTag::FlatI64 | ObjTag::FlatF64 => c.heap.flat_len(word).ok(),
             ObjTag::PamSeq => c.heap.pam_seq_len(word).ok(),
             ObjTag::PVecRoot => c.heap.pvec_len(word).ok(),
             ObjTag::Array => c.heap.array_items(word).ok().map(|s| s.len() as u64),
@@ -231,6 +226,7 @@ pub(crate) unsafe fn seq_items_vec(c: &RtContext, word: Word) -> Vec<Word> {
     // SAFETY: Caller guarantees `word` belongs to `c.heap`.
     unsafe {
         match c.heap.header(word).map(|h| h.tag) {
+            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => c.heap.flat_to_words(word).unwrap_or_default(),
             Ok(ObjTag::PamSeq) => c.heap.pam_seq_to_vec(word).unwrap_or_default(),
             Ok(ObjTag::PVecRoot) => c.heap.pvec_to_vec(word).unwrap_or_default(),
             Ok(ObjTag::Array) => c
@@ -286,25 +282,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_pop_owned(
             let _ = c.heap.dec_rc(arr);
             return Word::atom(tbl.empty);
         }
-        let pv = match ensure_pvec_owned(c, arr) {
-            Ok(w) => w,
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(arr);
-                return rt_err_atom(tbl, err);
-            }
-        };
-        match c.heap.pvec_pop(pv) {
-            Ok((new_vec, popped)) => {
-                let res = c.heap.alloc_tuple(&[new_vec, popped]);
-                let _ = c.heap.dec_rc(new_vec);
-                let _ = c.heap.dec_rc(popped);
-                or_rt_err(tbl, res)
-            }
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(pv);
-                rt_err_atom(tbl, err)
-            }
-        }
+        pop_seq_owned(c, tbl, arr)
     }
 }
 
@@ -352,25 +330,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_set_owned(
                 return Word::atom(tbl.out_of_bounds);
             }
         };
-        let pv = match ensure_pvec_owned(c, arr) {
-            Ok(w) => w,
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(arr);
-                let _ = c.heap.dec_rc(val);
-                return rt_err_atom(tbl, err);
-            }
-        };
-        match c.heap.pvec_set(pv, idx, val) {
-            Ok(out) => {
-                let _ = c.heap.dec_rc(val);
-                out
-            }
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(pv);
-                let _ = c.heap.dec_rc(val);
-                rt_err_atom(tbl, err)
-            }
-        }
+        set_seq_owned(c, tbl, arr, idx, val)
     }
 }
 
@@ -403,6 +363,9 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_concat_owned(
         };
         if rlen == 0 {
             let _ = c.heap.dec_rc(rhs);
+            if c.heap.flat_kind(lhs).is_some() {
+                return lhs;
+            }
             return match ensure_pvec_owned(c, lhs) {
                 Ok(w) => w,
                 Err(ref err) => {
@@ -413,6 +376,9 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_concat_owned(
         }
         if llen == 0 {
             let _ = c.heap.dec_rc(lhs);
+            if c.heap.flat_kind(rhs).is_some() {
+                return rhs;
+            }
             return match ensure_pvec_owned(c, rhs) {
                 Ok(w) => w,
                 Err(ref err) => {
@@ -420,6 +386,19 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_concat_owned(
                     rt_err_atom(tbl, err)
                 }
             };
+        }
+        match c.heap.flat_concat(lhs, rhs) {
+            Ok(Some(flat)) => {
+                let _ = c.heap.dec_rc(lhs);
+                let _ = c.heap.dec_rc(rhs);
+                return flat;
+            }
+            Ok(None) => {}
+            Err(ref err) => {
+                let _ = c.heap.dec_rc(lhs);
+                let _ = c.heap.dec_rc(rhs);
+                return rt_err_atom(tbl, err);
+            }
         }
         let lhs_unique_pvec = c.heap.header(lhs).is_ok_and(|h| h.tag == ObjTag::PVecRoot)
             && c.heap.is_unique(lhs)
@@ -462,6 +441,7 @@ pub(crate) unsafe fn word_len_u128(
     // SAFETY: Caller verified `word` belongs to `c.heap` and carries `tag`.
     unsafe {
         match tag {
+            ObjTag::FlatI64 | ObjTag::FlatF64 => c.heap.flat_len(word).ok().map(u128::from),
             ObjTag::PamSeq => c.heap.pam_seq_len(word).ok().map(u128::from),
             ObjTag::PVecRoot => c.heap.pvec_len(word).ok().map(u128::from),
             ObjTag::Array => c.heap.array_items(word).ok().map(|s| s.len() as u128),

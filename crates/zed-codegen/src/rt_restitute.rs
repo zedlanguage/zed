@@ -4,7 +4,7 @@
 //! Zero compiler or kernel dependencies so this module compiles directly into
 //! both Cranelift JIT and the standalone `< 1 MB` `libzed_aot_rt.a` archive.
 
-use zed_rt::{RtContext, Word, builtin_atom};
+use zed_rt::{ObjTag, RtContext, Word, builtin_atom};
 
 use crate::abi_map::AtomTable;
 use crate::rt_coll::{
@@ -12,6 +12,155 @@ use crate::rt_coll::{
     rt_err_atom, seq_len_checked,
 };
 use crate::rt_shims::{atoms_ref, ctx_mut, user_atom_id_of};
+
+/// Performs `push` preserving or promoting to flat unboxed arrays (`FlatI64`/`FlatF64`).
+#[expect(unsafe_code, reason = "dispatching flat/PVec push on owned Words")]
+pub(crate) unsafe fn push_seq_owned(
+    c: &mut RtContext,
+    tbl: &AtomTable,
+    arr: Word,
+    val: Word,
+) -> Word {
+    // SAFETY: Caller passes owned live `arr` and `val` in `c.heap`.
+    unsafe {
+        let tag = match c.heap.header(arr) {
+            Ok(h) => h.tag,
+            Err(ref err) => {
+                let _ = c.heap.dec_rc(arr);
+                let _ = c.heap.dec_rc(val);
+                return rt_err_atom(tbl, err);
+            }
+        };
+        if matches!(tag, ObjTag::FlatI64 | ObjTag::FlatF64) {
+            return match c.heap.flat_push(arr, val) {
+                Ok(out) => {
+                    let _ = c.heap.dec_rc(val);
+                    out
+                }
+                Err(ref err) => {
+                    let _ = c.heap.dec_rc(arr);
+                    let _ = c.heap.dec_rc(val);
+                    rt_err_atom(tbl, err)
+                }
+            };
+        }
+        if matches!(tag, ObjTag::PVecRoot | ObjTag::Array) && seq_len_checked(c, arr) == Some(0) {
+            match c.heap.flat_singleton(val) {
+                Ok(Some(flat)) => {
+                    let _ = c.heap.dec_rc(arr);
+                    return flat;
+                }
+                Ok(None) => {}
+                Err(ref err) => {
+                    let _ = c.heap.dec_rc(arr);
+                    return rt_err_atom(tbl, err);
+                }
+            }
+        }
+        let pv = match ensure_pvec_owned(c, arr) {
+            Ok(w) => w,
+            Err(ref err) => {
+                let _ = c.heap.dec_rc(arr);
+                let _ = c.heap.dec_rc(val);
+                return rt_err_atom(tbl, err);
+            }
+        };
+        match c.heap.pvec_push(pv, val) {
+            Ok(out) => {
+                let _ = c.heap.dec_rc(val);
+                out
+            }
+            Err(ref err) => {
+                let _ = c.heap.dec_rc(pv);
+                let _ = c.heap.dec_rc(val);
+                rt_err_atom(tbl, err)
+            }
+        }
+    }
+}
+
+/// Updates slot `idx` of a validated `FlatI64`/`FlatF64`/`PVec`/`Array`/`PamSeq`.
+#[expect(unsafe_code, reason = "dispatching flat/PVec set on owned Words")]
+pub(crate) unsafe fn set_seq_owned(
+    c: &mut RtContext,
+    tbl: &AtomTable,
+    arr: Word,
+    idx: u64,
+    val: Word,
+) -> Word {
+    // SAFETY: Caller verified `idx < len(arr)` and owns `arr` and `val` in `c.heap`.
+    unsafe {
+        if c.heap.flat_kind(arr).is_some() {
+            return match c.heap.flat_set(arr, idx, val) {
+                Ok(out) => {
+                    let _ = c.heap.dec_rc(val);
+                    out
+                }
+                Err(ref err) => {
+                    let _ = c.heap.dec_rc(arr);
+                    let _ = c.heap.dec_rc(val);
+                    rt_err_atom(tbl, err)
+                }
+            };
+        }
+        let pv = match ensure_pvec_owned(c, arr) {
+            Ok(w) => w,
+            Err(ref err) => {
+                let _ = c.heap.dec_rc(arr);
+                let _ = c.heap.dec_rc(val);
+                return rt_err_atom(tbl, err);
+            }
+        };
+        match c.heap.pvec_set(pv, idx, val) {
+            Ok(out) => {
+                let _ = c.heap.dec_rc(val);
+                out
+            }
+            Err(ref err) => {
+                let _ = c.heap.dec_rc(pv);
+                let _ = c.heap.dec_rc(val);
+                rt_err_atom(tbl, err)
+            }
+        }
+    }
+}
+
+/// Pops the last element of a validated non-empty `FlatI64`/`FlatF64`/`PVec`/`Array`/`PamSeq`.
+#[expect(unsafe_code, reason = "dispatching flat/PVec pop on owned Word")]
+pub(crate) unsafe fn pop_seq_owned(c: &mut RtContext, tbl: &AtomTable, arr: Word) -> Word {
+    // SAFETY: Caller verified `len(arr) > 0` and owns `arr` in `c.heap`.
+    unsafe {
+        let popped = if c.heap.flat_kind(arr).is_some() {
+            c.heap.flat_pop(arr)
+        } else {
+            match ensure_pvec_owned(c, arr) {
+                Ok(pv) => match c.heap.pvec_pop(pv) {
+                    Ok(pair) => Ok(pair),
+                    Err(err) => {
+                        let _ = c.heap.dec_rc(pv);
+                        return rt_err_atom(tbl, &err);
+                    }
+                },
+                Err(ref err) => {
+                    let _ = c.heap.dec_rc(arr);
+                    return rt_err_atom(tbl, err);
+                }
+            }
+        };
+        match popped {
+            Ok((new_vec, last)) => {
+                let res = c.heap.alloc_tuple(&[new_vec, last]);
+                let _ = c.heap.dec_rc(new_vec);
+                let _ = c.heap.dec_rc(last);
+                or_rt_err(tbl, res)
+            }
+            Err(ref err) => {
+                let _ = c.heap.dec_rc(arr);
+                rt_err_atom(tbl, err)
+            }
+        }
+    }
+}
 
 /// Restituting persistent vector update `(restitute_mask, arr, idx, val) -> arr | #outOfBounds`.
 ///
@@ -72,25 +221,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_set_restitute(
                 return Word::atom(tbl.out_of_bounds);
             }
         };
-        let pv = match ensure_pvec_owned(c, arr) {
-            Ok(w) => w,
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(arr);
-                let _ = c.heap.dec_rc(val);
-                return rt_err_atom(tbl, err);
-            }
-        };
-        match c.heap.pvec_set(pv, valid_idx, val) {
-            Ok(out) => {
-                let _ = c.heap.dec_rc(val);
-                out
-            }
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(pv);
-                let _ = c.heap.dec_rc(val);
-                rt_err_atom(tbl, err)
-            }
-        }
+        set_seq_owned(c, tbl, arr, valid_idx, val)
     }
 }
 
@@ -131,25 +262,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_pop_restitute(
             }
             return Word::atom(tbl.empty);
         }
-        let pv = match ensure_pvec_owned(c, arr) {
-            Ok(w) => w,
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(arr);
-                return rt_err_atom(tbl, err);
-            }
-        };
-        match c.heap.pvec_pop(pv) {
-            Ok((new_vec, popped)) => {
-                let res = c.heap.alloc_tuple(&[new_vec, popped]);
-                let _ = c.heap.dec_rc(new_vec);
-                let _ = c.heap.dec_rc(popped);
-                or_rt_err(tbl, res)
-            }
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(pv);
-                rt_err_atom(tbl, err)
-            }
-        }
+        pop_seq_owned(c, tbl, arr)
     }
 }
 

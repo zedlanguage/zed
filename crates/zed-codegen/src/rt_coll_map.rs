@@ -305,7 +305,14 @@ unsafe fn propagate_interval_set_atoms(
         while let Some(w) = work.pop() {
             if matches!(
                 c.heap.header(w),
-                Ok(h) if matches!(h.tag, ObjTag::Array | ObjTag::PVecRoot | ObjTag::PamSeq)
+                Ok(h) if matches!(
+                    h.tag,
+                    ObjTag::Array
+                        | ObjTag::PVecRoot
+                        | ObjTag::PamSeq
+                        | ObjTag::FlatI64
+                        | ObjTag::FlatF64
+                )
             ) {
                 work.extend(crate::rt_coll::seq_items_vec(c, w).into_iter().rev());
             } else {

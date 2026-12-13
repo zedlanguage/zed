@@ -394,18 +394,18 @@ impl RtHeap {
                         out.push(iv);
                     }
                 }
-                ObjTag::Array => {
-                    let elems = self.array_items_inner(w)?;
-                    work.extend(elems.iter().rev().copied());
+                ObjTag::FlatI64 => {
+                    out.extend(
+                        self.flat_i64_slice_inner(w)?
+                            .iter()
+                            .copied()
+                            .map(RtInterval::singleton),
+                    );
                 }
-                ObjTag::PVecRoot => {
-                    let elems = self.pvec_to_vec_inner(w)?;
-                    work.extend(elems.into_iter().rev());
-                }
-                ObjTag::PamSeq => {
-                    let elems = self.pam_seq_to_vec_inner(w)?;
-                    work.extend(elems.into_iter().rev());
-                }
+                ObjTag::FlatF64 => work.extend(self.flat_to_words_inner(w)?.into_iter().rev()),
+                ObjTag::Array => work.extend(self.array_items_inner(w)?.iter().rev().copied()),
+                ObjTag::PVecRoot => work.extend(self.pvec_to_vec_inner(w)?.into_iter().rev()),
+                ObjTag::PamSeq => work.extend(self.pam_seq_to_vec_inner(w)?.into_iter().rev()),
                 actual => {
                     return Err(RtError::TagMismatch {
                         expected: ObjTag::IntervalSet,

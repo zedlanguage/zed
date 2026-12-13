@@ -183,6 +183,7 @@ pub(crate) fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> V
 pub(crate) struct ParamExpectation {
     pub(crate) repr: ValRepr,
     pub(crate) bounds: Option<(i128, i128)>,
+    pub(crate) require_heap: bool,
 }
 
 /// Builds per-parameter [`ParamExpectation`]s for a lowered JIT function body.
@@ -202,7 +203,13 @@ pub(crate) fn build_param_expectations(
             let bounds = (repr == ValRepr::UnboxedI64)
                 .then(|| dom.and_then(domain_i128_bounds))
                 .flatten();
-            ParamExpectation { repr, bounds }
+            let require_heap = repr == ValRepr::BoxedWord
+                && crate::ssa_flat_else::is_guaranteed_heap_array(opt_plan, zir, pvid);
+            ParamExpectation {
+                repr,
+                bounds,
+                require_heap,
+            }
         })
         .collect()
 }

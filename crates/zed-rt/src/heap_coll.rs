@@ -424,7 +424,9 @@ impl RtHeap {
             | ObjTag::RopeLeaf
             | ObjTag::BytesBuf
             | ObjTag::Range
-            | ObjTag::IntervalSet => {}
+            | ObjTag::IntervalSet
+            | ObjTag::FlatI64
+            | ObjTag::FlatF64 => {}
             ObjTag::RopeConcat => {
                 let body = self.concat_body_raw(ptr);
                 push(body.left, out);
