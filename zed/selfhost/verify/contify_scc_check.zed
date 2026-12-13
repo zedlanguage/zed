@@ -1,9 +1,6 @@
 //! Independent tiny-TCB certificate verifier for Mutual Tail-Call SCC Contification (`Wave O2-A`).
 //!
-//! Mirrors: crates/zed-verify/src/contify_scc_check.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`).
-//! Re-validates structural ZIR invariants, alpha-invariant BLAKE3 digests, SCC strong connectivity in
-//! `before`, preservation of function signatures, presence of the fused `Theta` loop, and absence of
-//! remaining intra-SCC tail `Apply` edges in `after`.
+//! Mirrors: crates/zed-verify/src/contify_scc_check.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
 
@@ -24,6 +21,8 @@ import zir.error.{ZirError};
 import zir.hash.{alpha_hash_module};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan};
 
 import zir.ir.{
   ZirModule,
@@ -188,6 +187,13 @@ local collect_tail_direct_callees(m: ZirModule, root: RegionId) -> [FuncId] {
   }.out
 }
 
+/// Appends all child regions in `brs` onto `st`.
+local push_branch_span(m: ZirModule, brs: IdSpan, st: [RegionId], th: int, ia: int) -> (
+  [RegionId],
+  int,
+  int,
+) = match zir_region_pool_slice(m, brs) { #none -> (st, th, ia), #some(bs) -> (st.concat(bs), th, ia) };
+
 /// Counts `(theta_count, intra_scc_apply_count)` across the entire region tree rooted at `root`.
 local scan_region_tree(m: ZirModule, root: RegionId, members: [FuncId]) -> (int, int) {
   step = loop {
@@ -211,10 +217,10 @@ local scan_region_tree(m: ZirModule, root: RegionId, members: [FuncId]) -> (int,
                 #outOfBounds -> (st, th, ia),
                 nd -> match nd.kind {
                   #theta(body) -> (st.push(body), th + 1, ia),
-                  #gamma(brs) -> match zir_region_pool_slice(m, brs) {
-                    #none -> (st, th, ia),
-                    #some(bs) -> (st.concat(bs), th, ia),
-                  },
+                  #gamma(brs) -> push_branch_span(m, brs, st, th, ia),
+                  #parBool(_, _, brs) -> push_branch_span(m, brs, st, th, ia),
+                  #parFork(_, _, _, brs) -> push_branch_span(m, brs, st, th, ia),
+                  #dagSchedule(_, chunks, _) -> push_branch_span(m, chunks, st, th, ia),
                   #lambda(body, _, _) -> (st.push(body), th, ia),
                   #elseHandle(body, arms, def_arm) -> {
                     s1 = st.push(body);
@@ -428,15 +434,18 @@ verify_contify_scc_cert(
               };
               match res.err {
                 #some(e) -> #err(e),
-                #none -> #ok(
-                  ContifySccAuditReport(
-                    groups_verified: cert.groups.len,
-                    funcs_fused: res.funcs,
-                    chain_cycles_verified: res.chains,
-                    state_machines_verified: res.sms,
-                    grade: #proved,
+                #none -> match verify_module_preservation(before, after, res.seen) {
+                  #err(e) -> #err(e),
+                  #ok -> #ok(
+                    ContifySccAuditReport(
+                      groups_verified: cert.groups.len,
+                      funcs_fused: res.funcs,
+                      chain_cycles_verified: res.chains,
+                      state_machines_verified: res.sms,
+                      grade: #proved,
+                    ),
                   ),
-                ),
+                },
               }
             }
           },
@@ -445,3 +454,46 @@ verify_contify_scc_cert(
     },
   },
 };
+
+/// Checks equality of two `FuncId` arrays.
+local func_list_eq(a: [FuncId], b: [FuncId]) -> bool = a.len == b.len
+  && loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    ok' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+  }.ok;
+
+/// Verifies `entry`, `cryptosafe_funcs`, `memoized_funcs`, and non-SCC signatures are preserved.
+local verify_module_preservation(before: ZirModule, after: ZirModule, seen: [FuncId]) -> #ok
+  | #err(ContifySccCheckError) {
+  entry_ok = match (before.entry, after.entry) {
+    (#none, #none) -> true,
+    (#some(a), #some(b)) -> a == b,
+    _ -> false,
+  };
+  if !entry_ok
+    || !func_list_eq(before.cryptosafe_funcs, after.cryptosafe_funcs)
+    || !func_list_eq(before.memoized_funcs, after.memoized_funcs)
+    || after.funcs.len < before.funcs.len {
+    #err(#transitionMismatch("module metadata or function count changed during contify-scc"))
+  } else {
+    loop i {
+      initial .res: #ok | #err(ContifySccCheckError) = #ok;
+      while i < before.funcs.len && res is #ok;
+      res' = if func_list_contains(seen, i) { #ok } else {
+        match (before.funcs[i], after.funcs[i]) {
+          (bf, af) -> match (before.regions[bf.body], after.regions[af.body]) {
+            (br, ar) -> if bf.name.raw != af.name.raw
+              || bf.exported != af.exported
+              || br.params.len != ar.params.len
+              || br.results.len != ar.results.len {
+              #err(#transitionMismatch("non-SCC function signature or export changed during contify-scc"))
+            } else { #ok },
+            _ -> #err(#transitionMismatch("non-SCC function body missing")),
+          },
+          _ -> #err(#transitionMismatch("non-SCC function missing in after module")),
+        }
+      };
+    }.res
+  }
+}

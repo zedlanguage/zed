@@ -327,9 +327,9 @@ local pow_bound(b: Bound, exp: int, round_down: bool) -> Bound = match b {
 /// Sound enclosing power [RawInterval].
 pow_interval(iv: RawInterval, exp: int) -> RawInterval = match iv {
   #empty -> #empty,
-  #range(lo, hi) -> if exp == 0 { #range(lo: #finite(v: 1), hi: #finite(v: 1)) } else if exp == 1 {
-    iv
-  } else if exp mod 2 == 1 {
+  #range(lo, hi) -> if exp < 0 { #range(lo: #negInf, hi: #posInf) } else if exp == 0 {
+    #range(lo: #finite(v: 1), hi: #finite(v: 1))
+  } else if exp == 1 { iv } else if exp mod 2 == 1 {
     // Odd powers are monotonically increasing over all of Z.
     raw_closed(pow_bound(lo, exp, true), pow_bound(hi, exp, false))
   } else {

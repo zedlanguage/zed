@@ -36,6 +36,9 @@ pub(crate) mod index;
 mod monoid;
 mod purity_cache;
 #[cfg(test)]
+#[path = "../tests/support/r10_compact_audit_tests.rs"]
+mod r10_compact_audit_tests;
+#[cfg(test)]
 mod r3_cov_domain_tests;
 #[cfg(test)]
 mod r3_cov_inc2_tests;

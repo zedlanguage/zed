@@ -15,7 +15,7 @@ use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, FastHashSet, Hasher};
 use zed_intern::Interner;
 use zed_zir::{
-    ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirError, ZirModule,
+    ApplyTarget, FuncId, NodeId, NodeKind, Region, RegionId, ValueId, ZirError, ZirModule,
     alpha_hash_module, validate_module,
 };
 
@@ -200,6 +200,7 @@ pub fn verify_contify_scc_cert(
             ContifySccKind::StateMachine => state_machines += 1,
         }
     }
+    verify_module_preservation(before, after, &seen_global)?;
 
     Ok(ContifySccAuditReport {
         groups_verified: cert.groups.len(),
@@ -249,6 +250,33 @@ fn verify_group(
     verify_after_fused_structure(before, after, group, &member_set)
 }
 
+fn func_body_region<'a>(
+    module: &'a ZirModule,
+    fid: FuncId,
+    reason: &'static str,
+) -> Result<(RegionId, &'a Region), ContifySccCheckError> {
+    module
+        .funcs
+        .get(fid)
+        .and_then(|f| module.regions.get(f.body).map(|r| (f.body, r)))
+        .ok_or(ContifySccCheckError::TransitionMismatch { reason })
+}
+
+fn func_body_pair<'a>(
+    before: &'a ZirModule,
+    after: &'a ZirModule,
+    fid: FuncId,
+    reason: &'static str,
+) -> Result<(&'a Region, &'a Region), ContifySccCheckError> {
+    let b = before
+        .funcs
+        .get(fid)
+        .and_then(|f| before.regions.get(f.body));
+    let a = after.funcs.get(fid).and_then(|f| after.regions.get(f.body));
+    b.zip(a)
+        .ok_or(ContifySccCheckError::TransitionMismatch { reason })
+}
+
 fn verify_before_scc_connectivity(
     before: &ZirModule,
     group: &ContifySccGroupCert,
@@ -257,22 +285,14 @@ fn verify_before_scc_connectivity(
     let k = group.members.len();
     let mut gb = DiGraphBuilder::with_nodes(k);
     for (i, &fid) in group.members.iter().enumerate() {
-        let Some(fdef) = before.funcs.get(fid) else {
-            return Err(ContifySccCheckError::TransitionMismatch {
-                reason: "missing function definition in before module",
-            });
-        };
-        let Some(reg) = before.regions.get(fdef.body) else {
-            return Err(ContifySccCheckError::TransitionMismatch {
-                reason: "missing function body region in before module",
-            });
-        };
+        let (body_id, reg) =
+            func_body_region(before, fid, "missing function body region in before module")?;
         if reg.results.len() != group.result_count as usize {
             return Err(ContifySccCheckError::CertMismatch {
                 reason: "SCC member result arity disagrees with cert.result_count",
             });
         }
-        let callees = collect_tail_direct_callees(before, fdef.body);
+        let callees = collect_tail_direct_callees(before, body_id);
         for callee in callees {
             if member_set.contains(&callee)
                 && let Some(j) = group.members.iter().position(|&m| m == callee)
@@ -300,16 +320,12 @@ fn verify_after_fused_structure(
     member_set: &FastHashSet<FuncId>,
 ) -> Result<(), ContifySccCheckError> {
     for &fid in &group.members {
-        let b_reg = before
-            .funcs
-            .get(fid)
-            .and_then(|f| before.regions.get(f.body));
-        let a_reg = after.funcs.get(fid).and_then(|f| after.regions.get(f.body));
-        let (Some(br), Some(ar)) = (b_reg, a_reg) else {
-            return Err(ContifySccCheckError::TransitionMismatch {
-                reason: "missing function body region when checking arity preservation",
-            });
-        };
+        let (br, ar) = func_body_pair(
+            before,
+            after,
+            fid,
+            "missing body region when checking arity",
+        )?;
         if br.params.len() != ar.params.len() || br.results.len() != ar.results.len() {
             return Err(ContifySccCheckError::TransitionMismatch {
                 reason: "SCC member signature arity changed in after module",
@@ -430,4 +446,51 @@ fn scan_region_tree(
         }
     }
     (thetas, intra_applies)
+}
+
+fn verify_module_preservation(
+    before: &ZirModule,
+    after: &ZirModule,
+    seen_global: &FastHashSet<FuncId>,
+) -> Result<(), ContifySccCheckError> {
+    if before.entry != after.entry {
+        return Err(ContifySccCheckError::TransitionMismatch {
+            reason: "entry function changed during contify-scc",
+        });
+    }
+    if before.cryptosafe_funcs != after.cryptosafe_funcs {
+        return Err(ContifySccCheckError::TransitionMismatch {
+            reason: "cryptosafe_funcs metadata changed during contify-scc",
+        });
+    }
+    if before.memoized_funcs != after.memoized_funcs {
+        return Err(ContifySccCheckError::TransitionMismatch {
+            reason: "memoized_funcs metadata changed during contify-scc",
+        });
+    }
+    if after.funcs.len() < before.funcs.len() {
+        return Err(ContifySccCheckError::TransitionMismatch {
+            reason: "functions dropped during contify-scc",
+        });
+    }
+    for ((fid, bf), (_, af)) in before
+        .funcs
+        .iter_enumerated()
+        .zip(after.funcs.iter_enumerated())
+    {
+        if seen_global.contains(&fid) {
+            continue;
+        }
+        let (breg, areg) = func_body_pair(before, after, fid, "non-SCC function body missing")?;
+        if bf.name != af.name
+            || bf.exported != af.exported
+            || breg.params.len() != areg.params.len()
+            || breg.results.len() != areg.results.len()
+        {
+            return Err(ContifySccCheckError::TransitionMismatch {
+                reason: "non-SCC function signature or export changed during contify-scc",
+            });
+        }
+    }
+    Ok(())
 }

@@ -83,8 +83,10 @@ iv_bit_not(a: Interval) -> Interval = match a {
 /// Shifted [Interval].
 iv_shl(a: Interval, k: int) -> Interval = match a {
   #empty -> #empty,
-  #range(lo, hi) -> {
-    s = #finite(v: if k >= 0 then shl(1, k) else 1);
+  #range(lo, hi) -> if k < 0 { #range(lo: #negInf, hi: #posInf) } else if k == 0 { a } else if k > 65535 {
+    #range(lo: #negInf, hi: #posInf)
+  } else {
+    s = #finite(v: shl(1, k));
     #range(lo: bound_mul_endpoint(lo, s), hi: bound_mul_endpoint(hi, s))
   },
 };
@@ -99,8 +101,10 @@ iv_shl(a: Interval, k: int) -> Interval = match a {
 /// Shifted [Interval].
 iv_shr(a: Interval, k: int) -> Interval = match a {
   #empty -> #empty,
-  #range(lo, hi) -> {
-    d = if k >= 0 then shl(1, k) else 1;
+  #range(lo, hi) -> if k < 0 { #range(lo: #negInf, hi: #posInf) } else if k == 0 { a } else if k > 65535 {
+    #range(lo: #negInf, hi: #posInf)
+  } else {
+    d = shl(1, k);
     #range(lo: bound_div_floor_by_nonzero(lo, d), hi: bound_div_floor_by_nonzero(hi, d))
   },
 };
