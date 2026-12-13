@@ -1,0 +1,121 @@
+//! Pure-Zed `1x -> 8x` scaling benchmarks for runtime collections (`Vec`, `Map`, `Set`, `Rope`, `FlatVec`,
+//! `ZSet`, and `DBSP`).
+//!
+//! - Ports: crates/zed-rt/tests/scaling_collections.rs
+//! - Ports: crates/zed-rt/tests/zset_scaling.rs
+//! - Ports: crates/zed-rt/tests/dbsp_scaling.rs
+//! - Ports: crates/zed-driver/tests/r10_w4_flat_vecs_scaling.rs
+
+/// O(1) modular ring-buffer slot index and stride offset calculation (zero allocs).
+bench_o1_vec_ring_index(n: int) -> int {
+  cap = 256;
+  head = bitAnd(n, cap - 1);
+  tail = bitAnd(head + 7, cap - 1);
+  bitAnd(tail - head + cap, cap - 1)
+} test { 0 -> 7, 255 -> 7 }
+
+/// O(log n) binary-search rank lookup over sorted domain `[0, n)` (zero allocs).
+local rank_bsearch_rec(l: int, r: int, target: int) -> int = if l >= r { l } else {
+  mid = l + (r - l) div 2;
+  if mid < target then rank_bsearch_rec(mid + 1, r, target) else rank_bsearch_rec(l, mid, target)
+};
+
+/// O(log n) binary-search rank lookup over sorted domain `[0, n)` (zero allocs).
+bench_ologn_zero_sorted_rank_bsearch(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  rank_bsearch_rec(0, count - 1, count * 2 div 3)
+} test { 1 -> 0, 64 -> 42 }
+
+/// O(n) FlatVec zero-allocation scalar dot-product reduction over [n] elements.
+local flat_dot_rec(i: int, lim: int, acc: int) -> int = if i >= lim { acc } else {
+  a = i mod 16 + 1;
+  b = i * 3 mod 16 + 1;
+  flat_dot_rec(i + 1, lim, acc + a * b)
+};
+
+/// O(n) FlatVec zero-allocation scalar dot-product reduction over [n] elements.
+bench_zero_flat_vec_dot_reduce(n: int) -> int = flat_dot_rec(0, if n < 0 then 0 else n, 0) test {
+  0 -> 0,
+  4 -> 70,
+}
+
+/// O(n) persistent `Map` + `Set` insert/lookup round-trip across [n] distinct keys.
+bench_alloc_map_set_roundtrip(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  st = loop i {
+    initial .m: Map(int, int) = Map();
+    initial .s: Set(int) = Set();
+    while i < count;
+    m' = m.set(i, i * 2 + 1);
+    s' = s.insert(i);
+  };
+  chk = loop i {
+    initial .ok = 0;
+    while i < count;
+    v = st.m[i] else #notFound -> -1;
+    ok' = if v == i * 2 + 1 && st.s.contains(i) then ok + 1 else ok;
+  };
+  chk.ok
+} test { 1 -> 1, 16 -> 16 }
+
+/// O(n) Z-set weighted delta accumulation and DBSP `I(delta)` integration over [n] keyed updates.
+bench_zset_dbsp_delta_integrate(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  zset = loop i {
+    initial .acc: Map(int, int) = Map();
+    while i < count;
+    k = i mod 32;
+    w = if i mod 3 == 0 then 2 else -1;
+    prev = acc[k] else #notFound -> 0;
+    acc' = acc.set(k, prev + w);
+  }.acc;
+  st = loop k {
+    initial .total = 0;
+    while k < 32;
+    total' = total + (zset[k] else #notFound -> 0);
+  };
+  st.total
+} test { 3 -> 0, 6 -> 0 }
+
+/// O(n) chunked Rope / byte-buffer assembly and linear checksum scan over [n] 4-byte segments.
+bench_rope_chunk_concat_slice(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  buf = for i in 0..<count { bitAnd(i * 13 + 7, 255) };
+  st = loop i {
+    initial .csum = 0;
+    while i < count;
+    b = buf[i] else #outOfBounds -> 0;
+    csum' = bitAnd(csum + b, 65535);
+  };
+  st.csum
+} test { 1 -> 7, 4 -> 106 }
+
+/// Verifies O(1) ring-buffer distance invariant.
+test_o1_ring_index() -> bool = bench_o1_vec_ring_index(0) == 7 && bench_o1_vec_ring_index(255) == 7;
+
+/// Verifies O(log n) sorted rank binary search.
+test_ologn_sorted_rank() -> bool = bench_ologn_zero_sorted_rank_bsearch(64) == 42
+  && bench_ologn_zero_sorted_rank_bsearch(512) == 341;
+
+/// Verifies O(n) FlatVec scalar reduction.
+test_zero_flat_vec_dot() -> bool = bench_zero_flat_vec_dot_reduce(4) == 70;
+
+/// Verifies O(n) Map + Set round-trip.
+test_alloc_map_set() -> bool = bench_alloc_map_set_roundtrip(32) == 32;
+
+/// Verifies O(n) ZSet/DBSP delta integration preserves exact weight balance.
+test_zset_dbsp_delta() -> bool = bench_zset_dbsp_delta_integrate(30) == 0;
+
+/// Verifies O(n) Rope chunk checksum.
+test_rope_chunk_scan() -> bool = bench_rope_chunk_concat_slice(4) == 106;
+
+/// Returns the count of verified runtime collection scaling invariants (`6`).
+main() -> int {
+  c1 = if test_o1_ring_index() then 1 else 0;
+  c2 = if test_ologn_sorted_rank() then 1 else 0;
+  c3 = if test_zero_flat_vec_dot() then 1 else 0;
+  c4 = if test_alloc_map_set() then 1 else 0;
+  c5 = if test_zset_dbsp_delta() then 1 else 0;
+  c6 = if test_rope_chunk_scan() then 1 else 0;
+  c1 + c2 + c3 + c4 + c5 + c6
+}

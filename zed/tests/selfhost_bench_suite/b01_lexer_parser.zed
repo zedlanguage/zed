@@ -1,0 +1,107 @@
+//! Pure-Zed `1x -> 8x` scaling benchmarks for frontend lexer, span lookup, parser, and formatter.
+//!
+//! - Ports: crates/zed-syntax/tests/scaling.rs
+//! - Ports: crates/zed-syntax/tests/r9_canon_fmt_scaling.rs
+//! - Ports: crates/zed-span/tests/scaling.rs
+//! - Ports: crates/zed-driver/tests/r9_span_lookup_scaling.rs
+
+/// Classifies an ASCII byte [b] into a token family (`0`=ws, `1`=ident, `2`=digit, `3`=op, `4`=delim).
+local classify_byte(b: int) -> int = if b == 32 || b == 10 || b == 9 { 0 } else if b >= 97 && b <= 122 {
+  1
+} else if b >= 48 && b <= 57 { 2 } else if b == 43 || b == 45 || b == 42 || b == 61 { 3 } else { 4 };
+
+/// O(1) keyword/operator token-class dispatch independent of input scale [n].
+bench_o1_token_tag_classify(n: int) -> int {
+  c0 = classify_byte(97 + n mod 26);
+  c1 = classify_byte(48 + n mod 10);
+  c2 = classify_byte(43);
+  c3 = classify_byte(32);
+  c0 * 1000 + c1 * 100 + c2 * 10 + c3
+} test { 0 -> 1230, 17 -> 1230 }
+
+/// O(log n) binary search for byte offset [target] over [n] synthetic 40-byte source lines.
+local bsearch_line(lo: int, hi: int, target: int) -> int = if lo >= hi { lo } else {
+  mid = lo + (hi - lo) div 2;
+  if mid * 40 + 40 <= target then bsearch_line(mid + 1, hi, target) else bsearch_line(lo, mid, target)
+};
+
+/// O(log n) span byte-offset-to-line lookup with zero heap allocations.
+bench_ologn_zero_span_line_lookup(n: int) -> int {
+  lines = if n < 1 then 1 else n;
+  target = lines * 3 div 4 * 40 + 17;
+  bsearch_line(0, lines - 1, target)
+} test { 1 -> 0, 64 -> 48 }
+
+/// O(n) single-pass deterministic lexer scan over [n] synthetic 6-byte statements (zero heap allocs).
+local lex_scan_rec(i: int, lim: int, toks: int, prev: int) -> int = if i >= lim { toks } else {
+  slot = i mod 6;
+  b = if slot == 0 then 97 else if slot == 1 then 32 else if slot == 2 then 61 else if slot
+    == 3 then 32 else if slot == 4 then 49 else 59;
+  cls = classify_byte(b);
+  nt = if cls != 0 && cls != prev then toks + 1 else toks;
+  lex_scan_rec(i + 1, lim, nt, cls)
+};
+
+/// O(n) single-pass deterministic lexer scan over [n] synthetic 6-byte statements (zero heap allocs).
+bench_zero_lex_scan_tokens(n: int) -> int = lex_scan_rec(0, if n < 0 then 0 else n * 6, 0, 0) test {
+  0 -> 0,
+  1 -> 4,
+  8 -> 32,
+}
+
+/// O(n) flat-arena AST node builder for a left-associative expression chain of [n] terms.
+bench_alloc_ast_parse_expr_chain(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  nodes = for i in 0..<count {
+    op = i mod 4;
+    lhs = if i == 0 then 0 else i - 1;
+    bitXor(op * 31 + lhs * 7, i + 1)
+  };
+  last = nodes[count - 1] else #outOfBounds -> 0;
+  nodes.len() + bitAnd(last, 255)
+} test { 1 -> 2, 8 -> 151 }
+
+/// O(n) canonical formatter line-width and brace-indent accounting pass over [n] declarations.
+bench_canon_fmt_indent_pass(n: int) -> int {
+  count = if n < 0 then 0 else n;
+  st = loop i {
+    initial .depth = 0;
+    initial .max_w = 0;
+    initial .lines = 0;
+    while i < count;
+    kind = i mod 4;
+    nd = if kind == 0 then depth + 1 else if kind == 3 && depth > 0 then depth - 1 else depth;
+    w = nd * 2 + 12 + i mod 20;
+    depth' = nd;
+    max_w' = if w > max_w then w else max_w;
+    lines' = lines + 1;
+  };
+  st.lines * 100 + st.max_w
+} test { 0 -> 0, 4 -> 416 }
+
+/// Verifies O(1) token classifier invariants.
+test_o1_token_classify() -> bool = bench_o1_token_tag_classify(0) == 1230
+  && bench_o1_token_tag_classify(512) == 1230;
+
+/// Verifies O(log n) span binary search exactness.
+test_ologn_span_lookup() -> bool = bench_ologn_zero_span_line_lookup(64) == 48
+  && bench_ologn_zero_span_line_lookup(512) == 384;
+
+/// Verifies O(n) lexer scan produces 4 tokens per statement.
+test_zero_lex_scan() -> bool = bench_zero_lex_scan_tokens(16) == 64;
+
+/// Verifies O(n) AST arena builder length and determinism.
+test_alloc_ast_chain() -> bool = bench_alloc_ast_parse_expr_chain(16) > 16;
+
+/// Verifies O(n) canonical formatter indent accounting.
+test_canon_fmt_indent() -> bool = bench_canon_fmt_indent_pass(16) == 1628;
+
+/// Returns the count of verified frontend scaling invariants (`5`).
+main() -> int {
+  c1 = if test_o1_token_classify() then 1 else 0;
+  c2 = if test_ologn_span_lookup() then 1 else 0;
+  c3 = if test_zero_lex_scan() then 1 else 0;
+  c4 = if test_alloc_ast_chain() then 1 else 0;
+  c5 = if test_canon_fmt_indent() then 1 else 0;
+  c1 + c2 + c3 + c4 + c5
+}

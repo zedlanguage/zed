@@ -1,0 +1,105 @@
+//! Negative controls proving every `zedc bench` scaling and allocation contract fails closed.
+//!
+//! - expect-bench-fail: bench_zero_neg_quadratic_pairs WorkLimitExceeded
+//! - expect-bench-fail: bench_o1_neg_hidden_linear SublinearLimitExceeded
+//! - expect-bench-fail: bench_ologn_zero_neg_hidden_linear SublinearLimitExceeded
+//! - expect-bench-fail: bench_zero_neg_hidden_alloc UnexpectedAllocation
+//! - expect-bench-fail: bench_alloc_neg_zero_bytes UnexpectedZeroBytes
+//! - expect-bench-fail: bench_alloc_neg_quadratic_bytes BytesLimitExceeded
+//!
+//! - Ports: crates/zed-benchkit/src/tests.rs
+//! - Ports: crates/zed-driver/tests/r10_pure_zed_pmu_bench_scaling.rs
+
+/// Counts matching `(i, j)` pairs for a fixed [i] over `j in [j, n)`.
+local neg_inner_pairs(i: int, j: int, n: int, acc: int) -> int = if j >= n then acc else neg_inner_pairs(
+  i,
+  j + 1,
+  n,
+  acc + (if (i + j) mod 7 == 0 then 1 else 0),
+);
+
+/// Counts ordered pairs `i < j < n` with `(i + j) mod 7 == 0` (`O(n^2)` work, zero allocation).
+local neg_outer_pairs(i: int, n: int, acc: int) -> int = if i >= n then acc else neg_outer_pairs(
+  i + 1,
+  n,
+  acc + neg_inner_pairs(i, i + 1, n, 0),
+);
+
+/// Tail-recursive linear sum of `i mod m` over `[i, lim)`.
+local neg_mod_sum(i: int, lim: int, m: int[1..=64], acc: int) -> int = if i >= lim then acc else neg_mod_sum(
+  i + 1,
+  lim,
+  m,
+  acc + i mod m,
+);
+
+/// Tail-recursive linear sum of `i` over `[i, lim)`.
+local neg_sum_rec(i: int, lim: int, acc: int) -> int = if i >= lim then acc else neg_sum_rec(
+  i + 1,
+  lim,
+  acc + i,
+);
+
+/// O(n^2) nested pair count mislabeled as linear (`WorkLimitExceeded`, ~64x work at 8x scale).
+bench_zero_neg_quadratic_pairs(n: int) -> int = neg_outer_pairs(0, if n < 0 then 0 else n, 0) test {
+  0 -> 0,
+  8 -> 4,
+}
+
+/// O(n) linear loop mislabeled as `O(1)` (`SublinearLimitExceeded`, ~8x work > 1.5x).
+bench_o1_neg_hidden_linear(n: int) -> int = neg_mod_sum(0, if n < 0 then 0 else n * 4, 13, 0) test {
+  0 -> 0,
+  4 -> 81,
+}
+
+/// O(n) linear loop mislabeled as `O(log n)` (`SublinearLimitExceeded`, ~8x work > 2.0x).
+bench_ologn_zero_neg_hidden_linear(n: int) -> int = neg_mod_sum(0, if n < 0 then 0 else n * 4, 11, 0) test {
+  0 -> 0,
+  4 -> 65,
+}
+
+/// Allocates a `[int]` vector under `bench_zero_*` (`UnexpectedAllocation`).
+bench_zero_neg_hidden_alloc(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  xs = for i in 0..<count { i + 1 };
+  xs.len()
+} test { 1 -> 1, 8 -> 8 }
+
+/// Performs zero heap allocations under `bench_alloc_*` (`UnexpectedZeroBytes`).
+bench_alloc_neg_zero_bytes(n: int) -> int = neg_sum_rec(0, if n < 0 then 0 else n, 0) test { 0 -> 0, 8 -> 28 }
+
+/// Allocates `O(n^2)` heap elements under `bench_alloc_*` (`BytesLimitExceeded`, ~64x bytes).
+bench_alloc_neg_quadratic_bytes(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  mat = for i in 0..<count { for j in 0..<count { i + j } };
+  mat.len()
+} test { 1 -> 1, 4 -> 4 }
+
+/// Verifies functional baseline of quadratic-work negative control.
+test_neg_quadratic_pairs() -> bool = bench_zero_neg_quadratic_pairs(8) == 4;
+
+/// Verifies functional baseline of O(1)-violation negative control.
+test_neg_o1_linear() -> bool = bench_o1_neg_hidden_linear(4) == 81;
+
+/// Verifies functional baseline of O(log n)-violation negative control.
+test_neg_ologn_linear() -> bool = bench_ologn_zero_neg_hidden_linear(4) == 65;
+
+/// Verifies functional baseline of ExpectZero-violation negative control.
+test_neg_hidden_alloc() -> bool = bench_zero_neg_hidden_alloc(8) == 8;
+
+/// Verifies functional baseline of MustAllocate-violation negative control.
+test_neg_zero_bytes() -> bool = bench_alloc_neg_zero_bytes(8) == 28;
+
+/// Verifies functional baseline of quadratic-bytes negative control.
+test_neg_quadratic_bytes() -> bool = bench_alloc_neg_quadratic_bytes(4) == 4;
+
+/// Returns the count of verified negative-control functional baselines (`6`).
+main() -> int {
+  c1 = if test_neg_quadratic_pairs() then 1 else 0;
+  c2 = if test_neg_o1_linear() then 1 else 0;
+  c3 = if test_neg_ologn_linear() then 1 else 0;
+  c4 = if test_neg_hidden_alloc() then 1 else 0;
+  c5 = if test_neg_zero_bytes() then 1 else 0;
+  c6 = if test_neg_quadratic_bytes() then 1 else 0;
+  c1 + c2 + c3 + c4 + c5 + c6
+}

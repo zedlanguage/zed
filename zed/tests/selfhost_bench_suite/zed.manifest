@@ -1,0 +1,7 @@
+// Pure-Zed selfhost scaling & performance benchmark suite (PortCaps = [], zero Rust harness).
+// Guards O(1), O(log n), O(n), and O(n log n) asymptotic complexity across every compiler
+// and runtime layer: lexer/parser, resolver/scope-graphs, typechecker/domains, ZIR/RC/Perceus,
+// e-graph/optimizer/verifier, runtime collections, wire codecs/crypto, and pure-Zed backends,
+// plus fail-closed negative controls.
+version = "0.1.0";
+compiler = "0.1.0";

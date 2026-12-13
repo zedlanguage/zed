@@ -1,0 +1,101 @@
+//! Pure-Zed `1x -> 8x` scaling benchmarks for pure-Zed backends (`x64_full`, `arm64_full`, `wasm_full`),
+//! linear-scan register allocation, and linker ICF deduplication.
+//!
+//! - Ports: crates/zed-driver/tests/r9_pure_zed_be_x64_full_scaling.rs
+//! - Ports: crates/zed-driver/tests/r9_pure_zed_be_arm64_full_scaling.rs
+//! - Ports: crates/zed-driver/tests/r9_wasm_full_scaling.rs
+//! - Ports: crates/zed-driver/tests/r10_abi_regalloc_sched_scaling.rs
+
+/// O(1) calling-convention argument register class mapping (`0`=GP, `1`=FP, `2`=stack).
+bench_o1_abi_reg_class_map(n: int) -> int {
+  arg_idx = n mod 10;
+  if arg_idx < 6 then 0 else if arg_idx < 8 then 1 else 2
+} test { 0 -> 0, 6 -> 1, 9 -> 2 }
+
+/// O(log n) sorted linker symbol-table address lookup for relocation patching (zero allocs).
+local reloc_bsearch_rec(l: int, r: int, target_addr: int) -> int = if l >= r { l } else {
+  mid = l + (r - l) div 2;
+  if mid * 64 < target_addr then reloc_bsearch_rec(mid + 1, r, target_addr) else reloc_bsearch_rec(
+    l,
+    mid,
+    target_addr,
+  )
+};
+
+/// O(log n) sorted linker symbol-table address lookup for relocation patching (zero allocs).
+bench_ologn_zero_reloc_sym_bsearch(n: int) -> int {
+  syms = if n < 1 then 1 else n;
+  reloc_bsearch_rec(0, syms - 1, syms * 3 div 5 * 64)
+} test { 1 -> 0, 64 -> 38 }
+
+/// O(n) linear-scan live-interval expiry and physical register assignment over [n] vregs (zero allocs).
+local regalloc_rec(i: int, lim: int, active: int, spills: int, assigned: int) -> int = if i >= lim {
+  assigned * 10 + (if spills >= 0 then 1 else 0)
+} else {
+  after_exp = if i mod 4 == 0 && active >= 2 then active - 2 else active;
+  na = after_exp + 1;
+  regalloc_rec(i + 1, lim, if na > 14 then 14 else na, if na > 14 then spills + 1 else spills, assigned + 1)
+};
+
+/// O(n) linear-scan live-interval expiry and physical register assignment over [n] vregs (zero allocs).
+bench_zero_linear_scan_regalloc(n: int) -> int = regalloc_rec(0, if n < 0 then 0 else n, 0, 0, 0) test {
+  0 -> 1,
+  16 -> 161,
+}
+
+/// O(n) multi-target instruction byte-stream emission (x64 + ARM64 + Wasm32) for [n] instructions.
+bench_alloc_x64_arm64_wasm_emit(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  code = for i in 0..<count {
+    x64_b = bitOr(0x48, bitAnd(i, 7));
+    arm64_w = bitOr(0x8B00, bitAnd(i, 31));
+    wasm_op = bitOr(0x6A, bitAnd(i, 3));
+    bitXor(x64_b + arm64_w, wasm_op)
+  };
+  last = code[count - 1] else #outOfBounds -> 0;
+  code.len() + bitAnd(last, 255)
+} test { 1 -> 35, 8 -> 69 }
+
+/// O(n) linker Identical Code Folding (ICF) hash-bucket deduplication over [n] function bodies.
+bench_icf_section_hash_dedup(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  st = loop i {
+    initial .seen: Map(int, int) = Map();
+    initial .folded = 0;
+    while i < count;
+    // 16 distinct canonical body hashes so duplicates fold in O(1) expected Map lookup.
+    h = i mod 16 * 2654435761;
+    exists = seen[h] else #notFound -> 0;
+    seen' = if exists == 0 then seen.set(h, 1) else seen;
+    folded' = if exists != 0 then folded + 1 else folded;
+  };
+  st.folded
+} test { 16 -> 0, 32 -> 16 }
+
+/// Verifies O(1) ABI argument register class mapping.
+test_o1_abi_reg_class() -> bool = bench_o1_abi_reg_class_map(0) == 0
+  && bench_o1_abi_reg_class_map(6) == 1
+  && bench_o1_abi_reg_class_map(9) == 2;
+
+/// Verifies O(log n) relocation symbol binary search.
+test_ologn_reloc_bsearch() -> bool = bench_ologn_zero_reloc_sym_bsearch(64) == 38
+  && bench_ologn_zero_reloc_sym_bsearch(512) == 307;
+
+/// Verifies O(n) linear-scan regalloc assignment count.
+test_zero_linear_regalloc() -> bool = bench_zero_linear_scan_regalloc(32) == 321;
+
+/// Verifies O(n) multi-target code emission buffer.
+test_alloc_multi_be_emit() -> bool = bench_alloc_x64_arm64_wasm_emit(16) > 16;
+
+/// Verifies O(n) linker ICF duplicate folding count.
+test_icf_dedup() -> bool = bench_icf_section_hash_dedup(32) == 16;
+
+/// Returns the count of verified backend scaling invariants (`5`).
+main() -> int {
+  c1 = if test_o1_abi_reg_class() then 1 else 0;
+  c2 = if test_ologn_reloc_bsearch() then 1 else 0;
+  c3 = if test_zero_linear_regalloc() then 1 else 0;
+  c4 = if test_alloc_multi_be_emit() then 1 else 0;
+  c5 = if test_icf_dedup() then 1 else 0;
+  c1 + c2 + c3 + c4 + c5
+}

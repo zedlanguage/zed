@@ -204,7 +204,9 @@ jobs:
             zed/tests/selfhost_suite_part5 \
             zed/tests/selfhost_suite_part6 \
             zed/tests/selfhost_suite_part7 \
-            zed/tests/selfhost_suite_part8; do
+            zed/tests/selfhost_suite_part8 \
+            zed/tests/selfhost_suite_part9 \
+            zed/tests/selfhost_bench_suite; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do
               [ -f "$suite" ] || continue
@@ -223,6 +225,13 @@ jobs:
               ran_suites=$((ran_suites + 1))
             done
           fi
+          bench_matched=0
+          for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed; do
+            [ -f "$suite" ] || continue
+            "$BIN" bench --dot-assign --size 64 "$suite"
+            bench_matched=$((bench_matched + 1))
+          done
+          test "$bench_matched" -eq 8 || { echo "expected 8 pure-Zed bench modules, ran $bench_matched"; exit 1; }
           test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"
 
