@@ -50,13 +50,14 @@ pub(super) fn tcp_write_all_deadline(
         return crate::port_io_reason::retry_on_eintr(|| stream.write_all(bytes));
     };
     run_slice_io_deadline(
+        stream,
         bytes.len(),
         MonotonicDeadline::after(dur),
         ErrorKind::WriteZero,
         "monotonic deadline elapsed during tcp write_all",
         "failed to write whole buffer",
-        |d| stream.set_write_timeout(d),
-        |off| stream.write(&bytes[off..]),
+        TcpStream::set_write_timeout,
+        |s, off| s.write(&bytes[off..]),
         configured,
     )
 }
@@ -72,13 +73,14 @@ pub(super) fn tcp_read_exact_deadline(
         return crate::port_io_reason::retry_on_eintr(|| stream.read_exact(buf));
     };
     run_slice_io_deadline(
+        stream,
         buf.len(),
         dl,
         ErrorKind::UnexpectedEof,
         "monotonic deadline elapsed during tcp read_exact",
         "failed to fill whole buffer",
-        |d| stream.set_read_timeout(d),
-        |off| stream.read(&mut buf[off..]),
+        TcpStream::set_read_timeout,
+        |s, off| s.read(&mut buf[off..]),
         configured,
     )
 }
@@ -87,14 +89,15 @@ pub(super) fn tcp_read_exact_deadline(
     clippy::too_many_arguments,
     reason = "shared bounded-slice EINTR/deadline I/O loop for TCP read_exact and write_all"
 )]
-fn run_slice_io_deadline(
+fn run_slice_io_deadline<S>(
+    state: &mut S,
     total: usize,
     deadline: MonotonicDeadline,
     zero_kind: ErrorKind,
     timeout_msg: &'static str,
     zero_msg: &'static str,
-    mut set_timeout: impl FnMut(Option<Duration>) -> io::Result<()>,
-    mut step: impl FnMut(usize) -> io::Result<usize>,
+    mut set_timeout: impl FnMut(&S, Option<Duration>) -> io::Result<()>,
+    mut step: impl FnMut(&mut S, usize) -> io::Result<usize>,
     configured: Option<Duration>,
 ) -> io::Result<()> {
     let mut offset = 0usize;
@@ -106,10 +109,10 @@ fn run_slice_io_deadline(
         let Some(rem) = deadline.remaining() else {
             break Err(io::Error::new(ErrorKind::TimedOut, timeout_msg));
         };
-        if updated && let Err(err) = set_timeout(Some(rem)) {
+        if updated && let Err(err) = set_timeout(state, Some(rem)) {
             break Err(err);
         }
-        match step(offset) {
+        match step(state, offset) {
             Ok(0) => break Err(io::Error::new(zero_kind, zero_msg)),
             Ok(n) => {
                 offset += n;
@@ -122,7 +125,7 @@ fn run_slice_io_deadline(
         }
     };
     if updated {
-        let _ = set_timeout(configured);
+        let _ = set_timeout(state, configured);
     }
     res
 }
@@ -396,17 +399,19 @@ mod tests {
         // WriteZero, and non-EINTR error paths directly.
         let mut t_log = Vec::new();
         let mut step_n = 0usize;
+        let mut dummy = ();
         run_slice_io_deadline(
+            &mut dummy,
             4,
             MonotonicDeadline::after(Duration::from_secs(1)),
             ErrorKind::WriteZero,
             "timeout",
             "zero",
-            |d| {
+            |_, d| {
                 t_log.push(d);
                 Ok(())
             },
-            |off| {
+            |_, off| {
                 step_n += 1;
                 match step_n {
                     1 => Err(io::Error::new(ErrorKind::Interrupted, "eintr")),
@@ -420,25 +425,27 @@ mod tests {
         assert!(t_log.len() >= 3);
 
         let err_zero = run_slice_io_deadline(
+            &mut dummy,
             4,
             MonotonicDeadline::after(Duration::from_secs(1)),
             ErrorKind::WriteZero,
             "timeout",
             "zero",
-            |_| Ok(()),
-            |_| Ok(0),
+            |_, _| Ok(()),
+            |_, _| Ok(0),
             Some(Duration::from_secs(1)),
         );
         assert_eq!(err_zero.err().map(|e| e.kind()), Some(ErrorKind::WriteZero));
 
         let err_other = run_slice_io_deadline(
+            &mut dummy,
             4,
             MonotonicDeadline::after(Duration::from_secs(1)),
             ErrorKind::WriteZero,
             "timeout",
             "zero",
-            |_| Ok(()),
-            |_| Err(io::Error::new(ErrorKind::BrokenPipe, "pipe")),
+            |_, _| Ok(()),
+            |_, _| Err(io::Error::new(ErrorKind::BrokenPipe, "pipe")),
             Some(Duration::from_secs(1)),
         );
         assert_eq!(
@@ -448,16 +455,17 @@ mod tests {
 
         let mut set_calls = 0usize;
         let err_set = run_slice_io_deadline(
+            &mut dummy,
             4,
             MonotonicDeadline::after(Duration::from_secs(1)),
             ErrorKind::WriteZero,
             "timeout",
             "zero",
-            |_| {
+            |_, _| {
                 set_calls += 1;
                 Err(io::Error::new(ErrorKind::InvalidInput, "bad timeout"))
             },
-            |_| Err(io::Error::new(ErrorKind::Interrupted, "eintr")),
+            |_, _| Err(io::Error::new(ErrorKind::Interrupted, "eintr")),
             Some(Duration::from_secs(1)),
         );
         assert_eq!(
