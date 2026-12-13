@@ -37,6 +37,7 @@ import rt.heap_tags.{
 
 import rt.word.{Word, word_as_atom, word_as_bool, word_unit};
 
+/// Returns `true` iff heap tag [tag] represents a fixed `Array`, `FlatI64`, or `FlatF64` buffer.
 local is_array_or_flat_tag(tag: int) -> bool = tag == obj_tag_array()
   || tag == obj_tag_flat_i64()
   || tag == obj_tag_flat_f64()
