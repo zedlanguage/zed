@@ -1,0 +1,227 @@
+# Partial Evaluation in Zed
+
+Most programming languages accumulate a dozen separate, mutually incompatible sub-languages over time: a static type checker, a runtime validation layer, a restricted `const fn` or `constexpr` dialect, a textual preprocessor (`#ifdef` / `#[cfg]`), templates or `const generics` alongside dynamic vtables, a separate macro system or external parser generator (`protoc`, `yacc`), a monolithic runtime archive alongside `no_std` forks, and manual caching or reactive frameworks.
+
+Beneath the surface, every one of those mechanisms is a restricted fragment of a single mathematical idea: **Partial Evaluation (PE)** — specializing a program $p$ with respect to its early-known inputs $s$ to produce a residual program $\text{mix}(p, s)$ such that for all late-arriving inputs $d$:
+
+$$\text{eval}\big(\text{mix}(p, s),\, d\big) \;=\; \text{eval}(p,\, s,\, d)$$
+
+Because every pure Zed subgraph is referentially transparent and every runtime execution trace is statically proved to be an acyclic data-dependency graph (DDG), Zed elevates Partial Evaluation into one **universal, composable mechanism** across the entire compiler, standard library, and runtime.
+
+---
+
+## 1. Two Generalizations That Unify Everything
+
+Textbook partial evaluation splits inputs into just two buckets — concrete compile-time constants vs. unknown runtime values. Zed generalizes that model along two axes:
+
+1. **Abstract values as early inputs (Domain PE):** The early input $s$ does not have to be a single literal number. It can be an abstract set of values tracked by `zed-domains`: an exact integer interval (`int[1..=65535]`), a congruence (`x mod 4 == 0`), a structural union, a physical dimension (`units("m s^-2")`), or a taint label (`#untrusted`). Partially evaluating a safety predicate against abstract inputs *is* static typechecking and proof discharge.
+2. **A five-tier variability spectrum (`ChangeStratum`):** Inputs do not arrive only at compile time or per call. Every value-producing node in Zed's RVSDG IR (`ZirModule`) sits on a totally ordered variability lattice:
+
+$$\mathbf{S}_0 \;<\; \mathbf{I}_1 \;<\; \mathbf{L}_1 \;<\; \dots \;<\; \mathbf{L}_{D-1} \;<\; \mathbf{W}_D \;<\; \mathbf{H}_\infty$$
+
+| Stratum | Name | When It Stabilizes | Compiler Action |
+| --- | --- | --- | --- |
+| **$\mathbf{S}_0$** | `Static` | Build time (literals, pinned `@hash` files, `TargetSpec`, types, shapes, units) | Constant folding, `mix` specialization, `.rodata` LUTs, dead-arm erasure |
+| **$\mathbf{I}_1$** | `InitOnce` | Once at startup/session boundary (CLI flags, loaded config, schema) | One-shot hoisting into a direct slot — zero per-wave tracking overhead |
+| **$\mathbf{L}_d$** | `LoopInvariant(d)` | Invariant across inner loop levels $d+1 \dots D$ | Trap-safe loop-invariant code motion (LICM) |
+| **$\mathbf{W}_D$** | `WaveReactive(D)` | Changes across reactive waves, stream ticks, or live edits | Selective `@reactive` / DBSP incremental memoization with early cutoff |
+| **$\mathbf{H}_\infty$** | `HotTransient` | Impure ports, `@cryptosafe` / `#secret` values, trivial transients | Inline recomputation; **never** cached, specialized, or LUT-indexed |
+
+Because type checking and partial evaluation depend on each other (types can depend on compile-time values, and PE requires resolved, type-checked pure expressions), `zed-stage` schedules fine-grained facts in a single **interleaved Check–PE `CompileDag`** governed by a zero-duplication PE-blocker barrier.
+
+---
+
+## 2. How PE Powers Every Layer of Zed
+
+- **Unified static and dynamic checking (Domain PE):** Every partial operation (division, array indexing, narrowed contracts) obeys one pure `T | #failureAtom` semantics. Partially evaluating the check against `zed-domains` either proves it statically (pruning the failure atom and emitting zero runtime guard), refutes it statically (producing a concrete counterexample witness), or leaves it residual as an explicit runtime check.
+- **Constant folding and `S0` / `S1` staging (`mix`):** Any pure Zed function runs at compile time under explicit, deterministic resource caps (`StageLimits(W, M)`, defaulting to $W = 10^8$ abstract steps and $M = 64\text{ MiB}$). Call-site polyvariant specialization projects arguments onto a relevance mask (`SpecMask`) so irrelevant constants never cause code bloat, deduplicates folded clones by content hash (`CanonicalSpecHash`), and applies **Jones's "The Trick"** to turn small finite-domain dynamic lookups into `.rodata` tables.
+- **Runtime tree-shaking (`< 1 MB` standalone binaries):** Zed's pure-Zed runtime is ordinary library code parameterized by an `S0` `TargetSpec` record (`os`, `arch`, `cores`, `threads_allowed`, `freestanding`, `has_fpu`, `has_pmu`). Specializing over `TargetSpec` and pruning unreachable arms drops unused subsystems (`pthreads`, work-stealing, `BigInt`, DBSP, hardware PMU) to `0 B`, downgrades single-core and WASI reference counting from atomic to non-atomic without maintaining a separate `no_std` fork, and keeps stripped standalone executables strictly under `1 MB`.
+- **Target, ISA, and OS specialization (`BuildEnv` / `TargetSpec`):** Platform configuration is an ordinary typed `S0` record. Every OS and ISA branch is parsed and type-checked on every build; `GuardSelect` evaluates the `S0` condition and erases non-matching target branches completely — eliminating `#ifdef` / `#[cfg]` bit-rot.
+- **Physical unit, taint, and contract erasure:** Physical units (`units("m s^-2")`), taint labels, `@erased` ghost proof fields, and symbolic/AD unit metadata sit at $\mathbf{S}_0$. Once verified and unit conversions are folded (`km -> m` folds to `* 1000.0`), projecting away $\mathbf{S}_0$ leaves raw unboxed registers with zero runtime overhead.
+- **Dual-strategy lowering and Futamura 1st-projection libraries:** One generic or shape-polymorphic function specializes via `mix` when type descriptors or matrix dimensions are $\mathbf{S}_0$, and lowers cleanly through witness/stride descriptors when dynamic. Likewise, declarative `struct ... grammar` codecs, format strings, regex matchers, HTTP/gRPC routers, and static bijective maps (`K <-> V`) are pure Zed interpreters that `mix` specializes into straight-line native loops and zero-heap `.rodata` tables.
+
+---
+
+## 3. Concrete Before / After Examples
+
+### 3.1 Platform Specialization: `#ifdef` / `#[cfg]` vs. Typed `TargetSpec` PE
+
+In **C/C++** and **Rust**, conditional compilation uses a separate preprocessor or attribute dialect that strips inactive tokens before type checking, so a typo in a non-host OS branch silently rots until CI runs on that OS.
+
+**Before (C / Rust — untyped textual or AST-stripping conditional compilation):**
+
+```c
+// C: inactive branch is never even parsed or type-checked on Linux
+#if defined(_WIN32)
+  uint64_t ticks = win32_qpc_ticks(); // typo here goes undetected on Linux!
+#elif defined(__linux__)
+  uint64_t ticks = linux_monotonic_ns();
+#endif
+```
+
+**After (Zed — ordinary typed `match` on `S0` `TargetSpec`, dead arms erased by `GuardSelect`):**
+
+```zed
+// Zed: every branch is type-checked on every host; GuardSelect prunes dead OS arms at S0.
+// Unreachable target imports, capability grants, and runtime helpers drop to 0 bytes.
+pick_page_size(target: TargetSpec) -> int {
+  match target.os {
+    #macos -> if target.arch == #aarch64 then 16384 else 4096,
+    #linux -> 4096,
+    #windows -> 4096,
+    #wasi -> 65536,
+  }
+}
+```
+
+When compiling for `aarch64-macos`, PE folds `pick_page_size(target)` to the literal constant `16384` and erases all other OS branches — while still type-checking every branch on Linux, macOS, and Windows builds alike.
+
+---
+
+### 3.2 Static vs. Dynamic Checking: Siloed Type Systems & JITs vs. Unified Domain PE
+
+In **TypeScript** and **Python**, static type annotations are erased or ignored at runtime, forcing developers to duplicate every invariant as manual runtime `if` checks. In **Java**, bounds and null checks are always emitted dynamically and only later speculated away by a heavyweight JIT.
+
+**Before (TypeScript — duplicated static types and manual runtime validation):**
+
+```ts
+// Static type cannot express non-zero or bounded range; must duplicate runtime checks
+function normalizedBucket(xs: number[], idx: number, scale: number): number {
+  if (scale === 0) throw new Error("div by zero");
+  if (idx < 0 || idx >= xs.length) throw new Error("out of bounds");
+  return xs[idx] / scale;
+}
+```
+
+**After (Zed — one `T | #failureAtom` semantics specialized by Domain PE):**
+
+```zed
+type PositiveScale = int[1..=1000];
+
+// Caller with a statically bounded divisor: Domain PE proves `scale != 0` at S0.
+// `#divByZero` is pruned from the return union and zero runtime zero-check is emitted.
+scale_item(xs: [int], idx: int, scale: PositiveScale) -> int | #outOfBounds {
+  v = xs[idx] else #outOfBounds -> return #outOfBounds;
+  v / scale
+}
+
+// Caller with an unrefined runtime divisor: the exact same `/` keeps `#divByZero`
+// residual in the return type and forces explicit handling.
+safe_div(a: int, b: int) -> int {
+  a / b else #divByZero -> 0
+}
+```
+
+One semantics covers both ends of the scripting-to-systems spectrum: refine the domain and the check disappears statically; leave the input dynamic and the failure atom remains explicit and checked.
+
+---
+
+### 3.3 `constexpr` / Templates vs. Stage-Polymorphic `mix` & Dual-Strategy Lowering
+
+In **C++** and **Rust**, compile-time evaluation is confined to a restricted sub-language (`constexpr`, `const fn`), while compile-time polymorphism (templates / monomorphization) and runtime polymorphism (`virtual` / `dyn Trait`) require completely different syntax and signatures.
+
+**Before (C++ — split `constexpr` / template world vs. runtime world):**
+
+```cpp
+// Must write a separate template + constexpr version for compile-time size N,
+// and a separate runtime version when N is only known at runtime.
+template <size_t N>
+constexpr double dot_static(const double (&a)[N], const double (&b)[N]) {
+  double acc = 0.0;
+  for (size_t i = 0; i < N; ++i) acc += a[i] * b[i];
+  return acc;
+}
+```
+
+**After (Zed — one ordinary function; `S0` dimensions specialize, `I1`/`W_D` dimensions run dynamically):**
+
+```zed
+// One pure Zed function — no `constexpr`, no template syntax, no separate runtime copy.
+dot(a: [f64], b: [f64]) -> f64 {
+  n = if a.len < b.len then a.len else b.len;
+  loop i {
+    initial acc = 0.0;
+    while i < n;
+    av = a[i] else #outOfBounds -> 0.0;
+    bv = b[i] else #outOfBounds -> 0.0;
+    acc' = acc + av * bv;
+    acc'
+  }
+}
+```
+
+When `a` and `b` have small `S0`-known lengths (or literal arrays), `mix` specializes and folds `dot` directly at compile time; when lengths arrive at runtime, the exact same function lowers to a tight native loop with `zed-domains` eliminating both `#outOfBounds` guards inside `i < n`.
+
+---
+
+### 3.4 External Parser Generators & Macros vs. Futamura 1st-Projection Codecs
+
+In **C/C++**, **Rust**, **Java**, and **Haskell**, zero-overhead binary parsers, serialization codecs, and static lookup tables usually require external code generators (`protoc`, `yacc`), fragile procedural macros, or complex type-level programming (`Template Haskell`, type families).
+
+**Before (External schema + codegen build step):**
+
+```text
+schema.proto  -->  protoc (external tool)  -->  generated_pb.rs / .cc / .java
+```
+
+**After (Zed — declarative bijective `struct ... grammar`, specialized via `mix` into straight-line native code):**
+
+```zed
+// Ordinary pure-Zed declarative grammar: both parser and serializer are derived
+// and specialized by PE at S0 into zero-allocation native byte loads/stores.
+struct GgufHeader grammar {
+  bytes(0x47, 0x47, 0x55, 0x46)
+  version: u32 with endian(#little)
+  tensor_count: u64 with endian(#little)
+  kv_count: u64 with endian(#little)
+}
+```
+
+---
+
+### 3.5 Monolithic Runtime & `no_std` Forks vs. Slim PE Runtime (`< 1 MB`)
+
+Traditional languages either link a large monolithic runtime archive (GC, thread pool, reflection, formatting tables) into every binary or force the ecosystem to maintain a parallel `no_std` / embedded fork.
+
+In Zed, the runtime is parameterized by `TargetSpec` at $\mathbf{S}_0$:
+
+- A single-threaded CLI tool or `wasm32-wasi` build specializes with `threads_allowed = false`, pruning the work-stealing thread pool (`0 B`) and lowering reference-count updates to plain non-atomic increments/decrements.
+- A program that never uses `BigInt`, DBSP streams, or hardware PMU counters prunes those runtime modules completely (`0 B`), producing stripped standalone native executables strictly below `1 MB` with zero leaked compiler symbols.
+
+---
+
+## 4. Unification Map: Traditional Mechanisms vs. Zed PE
+
+| Traditional Siloed Mechanism | Common Languages | What It Really Is | How Zed Unifies It via PE |
+| --- | --- | --- | --- |
+| `#ifdef`, `#[cfg]`, build tags | C, C++, Rust, Go | Untyped textual/AST pruning of compile-time flags | Type-checked `S0` `BuildEnv` & `TargetSpec` records pruned by `GuardSelect` |
+| `constexpr`, `const fn`, `comptime` | C++, Rust, Zig | Restricted subset of the language evaluated at `S0` | Any pure Zed function runs at `S0` under deterministic `StageLimits(W, M)` |
+| Templates, monomorphization, `const generics` | C++, Rust | Compile-time specialization over `S0` types/constants | Stage-polymorphic `mix` + `SpecMask` + Dual-Strategy Lowering |
+| Static typechecker vs. runtime guards | TypeScript, Python, Java | Split checking: compile-time vs. always-runtime | Unified Domain PE over `zed-domains` and `T \| #failureAtom` |
+| JIT tracing & inline caches | Java (HotSpot), Python, JS | Late dynamic specialization over hot runtime values | `ChangeStratum` hoisting (`I1`/`L_d`) + explicit `@reactive` / `mix` |
+| Proc-macros, `protoc`, `yacc`, regex JITs | Rust, C++, Java | Ad-hoc staging / Futamura 1st projection | Pure-Zed interpreters (`struct ... grammar`, codecs, routers) specialized by `mix` |
+| Type families, rewrite rules, phantom types | Haskell, Rust | Encoding `S0` metadata inside the type system | First-class `S0` facets (`units(...)`, taint, `@erased` proofs) erased after checking |
+| Monolithic runtime vs. `no_std` forks | Go, Java, Rust | Manually maintaining separate runtime builds per target | `TargetSpec`-parameterized pure-Zed Slim Runtime tree-shaken to `0 B` unused |
+| Manual caches & reactive frameworks | JS, Java, Python | Ad-hoc memoization of partially invariant computations | Unified `ChangeStratum` (`S0` fold, `I1`/`L_d` hoist, `W_D` `@reactive` early cutoff) |
+
+---
+
+## 5. Non-Negotiable PE Guardrails
+
+Zed's partial evaluator obeys five strict invariants verified continuously in CI:
+
+1. **Bit-exact 4-way semantic parity:** `zed-kernel == Pre-PE JIT == Post-PE JIT == Stripped AOT` across integers, canonical IEEE-754 floats, balanced-tree parallel reductions, and failure atoms.
+2. **Deterministic resource termination:** Specialization never uses wall-clock timeouts. Exceeding `StageLimits(W, M)` or the per-function clone cap (`K_spec`) deterministically residualizes the subgraph at a later stratum with identical semantics.
+3. **Hard `@cryptosafe` / `#secret` barrier ($\mathbf{H}_\infty$):** Secret-tainted values are statically forbidden from driving branches, specialization keys, code clones, `.rodata` LUT lookups, or reactive memo tables — preserving hardware constant-time execution (Intel DOIT, Arm DIT, RISC-V `Zkt`).
+4. **Trap and effect purity:** Impure capability-port operations never reorder or duplicate across stages, and fallible expressions never hoist out of potentially zero-trip loops unless proved total or guarded behind a one-shot lazy slot.
+5. **Full inspectability:** Developers and tooling can inspect pre-PE IR (`f::zir`), post-PE specialized IR (`f::residual`), and specialization decisions (`zedc explain --pe`) deterministically.
+
+---
+
+## Further Reading
+
+- [Design Philosophy, Goals & Pillars](https://github.com/ZedPL/zedc/blob/main/design/01-philosophy-and-overview/01-design-philosophy.md)
+- [Interleaved Check–PE Compilation DAG, Staging & Totality](https://github.com/ZedPL/zedc/blob/main/design/05-compilation-and-runtime/02-interleaved-check-pe-dag.md)
+- [Universal Partial Evaluation, Reactivity & Multi-Axis Staging Theory](https://github.com/ZedPL/zedc/blob/main/design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md)
+- [Bootstrapping `zedc` from Source](https://github.com/ZedPL/zedc/wiki/Bootstrapping)
+- [Interactive Zed Documentation & Playground](https://zedlang.org/)

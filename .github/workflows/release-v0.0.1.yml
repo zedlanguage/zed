@@ -190,12 +190,27 @@ jobs:
             zed/tests/parallel_rc/*.zed \
             zed/tests/stage_pe/*.zed \
             zed/tests/ad_calculus/*.zed \
-            zed/tests/selfhost_suite/*.zed \
             zed/tests/diagnostics/repaired_*.zed; do
             [ -f "$suite" ] || continue
             "$BIN" check --deny-warnings --dot-assign "$suite"
             "$BIN" test --no-cache --dot-assign "$suite"
             ran_suites=$((ran_suites + 1))
+          done
+          for selfhost_dir in \
+            zed/tests/selfhost_suite \
+            zed/tests/selfhost_suite_part2 \
+            zed/tests/selfhost_suite_part3 \
+            zed/tests/selfhost_suite_part4 \
+            zed/tests/selfhost_suite_part5; do
+            dir_matched=0
+            for suite in "$selfhost_dir"/*.zed; do
+              [ -f "$suite" ] || continue
+              "$BIN" check --deny-warnings --dot-assign "$suite"
+              "$BIN" test --no-cache --dot-assign "$suite"
+              dir_matched=$((dir_matched + 1))
+              ran_suites=$((ran_suites + 1))
+            done
+            test "$dir_matched" -gt 0 || { echo "no pure-Zed test files ran in $selfhost_dir"; exit 1; }
           done
           test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"

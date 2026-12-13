@@ -7,12 +7,13 @@ Zed `v0.0.1` is the first multi-platform release of the bootstrapped Zed compile
 - **Standard Library:** <https://github.com/ZedPL/libzed>
 - **Benchmarks:** <https://github.com/ZedPL/zed-benchmarks>
 - **Bootstrapping Guide:** [`docs/BOOTSTRAPPING.md`](BOOTSTRAPPING.md) (Wiki: <https://github.com/ZedPL/zedc/wiki/Bootstrapping>)
+- **Partial Evaluation Guide:** [`docs/wiki/Partial-Evaluation.md`](wiki/Partial-Evaluation.md) (Wiki: <https://github.com/ZedPL/zedc/wiki/Partial-Evaluation>)
 
 ---
 
 ## 1. Distribution Artifacts (7 Targets + `SHA256SUMS.txt`)
 
-Every release artifact is built and natively self-tested (`zedc check --deny-warnings`, `zedc test --no-cache`, plus `stage2 == stage3` fixpoint verification on Linux `x86_64` and `wasm-validate` + live `wasmtime` execution for `wasm32-wasi`) on its target platform before publication:
+Every release artifact is built and natively self-tested (`zedc check --deny-warnings`, `zedc test --no-cache` across all 5 pure-Zed selfhost verification suites — 30 modules, 446+ tests, `PortCaps = []` — plus `stage2 == stage3` fixpoint verification on Linux `x86_64` and `wasm-validate` + live `wasmtime` execution for `wasm32-wasi`) on its target platform before publication:
 
 | # | Target | Artifact | Format & ABI |
 | --- | --- | --- | --- |

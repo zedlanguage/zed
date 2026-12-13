@@ -1,0 +1,250 @@
+# Bootstrapping Zed (`zedc`) from Source
+
+This guide provides complete, reproducible, step-by-step instructions to bootstrap the self-hosted Zed compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage1 -> stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, cross-compile and validate all **7 distribution targets** (`{linux, macos, windows} x {x86_64, aarch64}` plus `wasm32-wasi`), and execute the **446+ test pure-Zed selfhost verification suite** (`PortCaps = []`).
+
+- **Compiler Repository:** <https://github.com/ZedPL/zedc>
+- **Standard Library:** <https://github.com/ZedPL/libzed>
+- **Interactive Docs & Playground:** <https://zedlang.org/>
+- **In-Repo Reference:** [`docs/BOOTSTRAPPING.md`](https://github.com/ZedPL/zedc/blob/main/docs/BOOTSTRAPPING.md) and [`BOOTSTRAP.md`](https://github.com/ZedPL/zedc/blob/main/BOOTSTRAP.md)
+
+---
+
+## 1. Pinned Rust Bootstrap Anchor (`rust-bootstrap-v0.1`)
+
+Compiled executables are **never** committed to Git history. The trust chain is anchored to an immutable source tag in [`ZedPL/zedc`](https://github.com/ZedPL/zedc):
+
+| Anchor Tag | Pinned Commit Hash | Role |
+| --- | --- | --- |
+| `rust-bootstrap-v0.1` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` *(final Rust-retirement commit hash updated when the Rust host crate is retired per `BOOTSTRAP.md` §7)* | Genesis Rust bootstrap compiler (`stage0` / `zedc-Rust`) |
+| `zed0-v0.1` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` | Initial sealed self-hosted `stage2 == stage3` Wheeler-DDC compiler chain |
+
+### Prerequisites
+
+- **Rust toolchain:** The exact channel pinned in `rust-toolchain.toml` (`nightly-2026-11-18` with `rustfmt`, `clippy`, and `llvm-tools`).
+- **Linux linker tools (Linux hosts):** `lld` and a C99 compiler (`cc`) for linking the minimal 658-line bootstrap runtime shim (`zed/selfhost/stage1_driver/rt_shim.c`).
+- **WASI validation tools (for `wasm32-wasi` verification):** `wabt` (`wasm-validate`) and `wasmtime`.
+- **Optional formal-proof & digest tools:** `lean` (Lean 4 for `--trust=0` proof kernel verification) and `b3sum` (BLAKE3-256).
+
+### Clone and Verify the Pinned Anchor
+
+```bash
+git clone https://github.com/ZedPL/zedc.git
+git clone https://github.com/ZedPL/libzed.git
+cd zedc
+
+# To reproduce from the pinned genesis tag:
+git checkout rust-bootstrap-v0.1
+test "$(git rev-parse HEAD)" = "96d04e55267b5d28ba0c5eeb716d9fdf40fb6660"
+
+# Or, to verify the latest v0.0.1 release / main branch:
+# git checkout v0.0.1
+```
+
+---
+
+## 2. Build `stage0` (`zedc-Rust`) and Verify Workspace Soundness
+
+Point `ZED_LIBZED_DIR` at the sibling `libzed` checkout and build the locked release binary:
+
+```bash
+export ZED_LIBZED_DIR="$(cd ../libzed && pwd)"
+cargo build --release --locked -p zedc
+
+build/cargo/release/zedc --version
+build/cargo/release/zedc info --json
+build/cargo/release/zedc targets
+```
+
+Verify formatting, strict acyclic crate DAG architecture, and machine-checked Lean 4 proof kernel soundness (`--trust=0`, zero `sorryAx`):
+
+```bash
+cargo fmt --all -- --check
+cargo run --offline -p xtask -- check-dag
+lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean
+```
+
+---
+
+## 3. Compile `stage1` (`zedc-Zed`) from `stage0`
+
+Use `stage0` (`zedc-Rust`) to type-check and compile the pure-Zed self-hosting compiler (`zed/selfhost/stage1_driver/main.zed`, `zed/backend/x64_full/`, and `zed/selfhost/{span,intern,hash,ds,syntax}/`) into `stage1`:
+
+```bash
+mkdir -p build/bootstrap/{dir_a,dir_b,out}
+cp -R zed/selfhost zed/backend build/bootstrap/dir_a/
+cp -R zed/selfhost zed/backend build/bootstrap/dir_b/
+
+build/cargo/release/zedc check --deny-warnings --dot-assign \
+  zed/selfhost/stage1_driver/main.zed
+
+build/cargo/release/zedc build --dot-assign --strip --no-dwarf --opt release \
+  zed/selfhost/stage1_driver/main.zed -o build/bootstrap/out/stage1
+```
+
+`stage1` is compiled by the host Rust compiler (`stage0`) and is expected to differ bit-for-bit from self-compiled `stage2`.
+
+---
+
+## 4. Verify Hermetic `stage1 -> stage2 == stage3` Fixpoint
+
+Every self-compilation step executes under a completely cleared environment (`env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0`) from two distinct source directory paths (`dir_a` vs. `dir_b`) to prove zero ambient tool dependency, zero timestamp leakage, and zero host-path leakage:
+
+```bash
+# Stage 1 compiles the pure-Zed compiler from dir_a -> stage2.o -> stage2
+env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 \
+  ./build/bootstrap/out/stage1 emit-obj \
+  build/bootstrap/dir_a/selfhost/stage1_driver/main.zed \
+  build/bootstrap/out/stage2.o
+
+cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
+  build/bootstrap/out/stage2.o \
+  zed/selfhost/stage1_driver/rt_shim.c \
+  -lm -o build/bootstrap/out/stage2
+
+# Stage 2 compiles the identical pure-Zed compiler from dir_b -> stage3.o -> stage3
+env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 \
+  ./build/bootstrap/out/stage2 emit-obj \
+  build/bootstrap/dir_b/selfhost/stage1_driver/main.zed \
+  build/bootstrap/out/stage3.o
+
+cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
+  build/bootstrap/out/stage3.o \
+  zed/selfhost/stage1_driver/rt_shim.c \
+  -lm -o build/bootstrap/out/stage3
+```
+
+### Bit-Identity & Cryptographic Digest Check
+
+Both the relocatable object files and the stripped executables must match byte-for-byte:
+
+```bash
+cmp -s build/bootstrap/out/stage2.o build/bootstrap/out/stage3.o
+cmp -s build/bootstrap/out/stage2   build/bootstrap/out/stage3
+
+sha256sum build/bootstrap/out/stage2.o build/bootstrap/out/stage3.o \
+          build/bootstrap/out/stage2   build/bootstrap/out/stage3
+
+b3sum build/bootstrap/out/stage2.o build/bootstrap/out/stage3.o \
+      build/bootstrap/out/stage2   build/bootstrap/out/stage3
+```
+
+Reference `x86_64-linux` fixpoint digests from `zed0-v0.1`:
+
+| Artifact | Size (bytes) | SHA-256 | BLAKE3-256 |
+| --- | ---: | --- | --- |
+| `stage2.o == stage3.o` | `1,761,096` | `ad75b0e6c9fd1646c172e5be8616406f20f40bef4174ed8af810b556328542c0` | deterministic per-stage seal |
+| `stage2 == stage3` (stripped) | `1,293,328` | `c4bf5b444bfcda91e41f64f6f912de4be25830e27c1e1f184e8a84cfedb79371` | `243a856518328501a198cd1583856e5f57f059b60aad8bc7895b743856bdff20` |
+
+### Automated Fixpoint & Wheeler Diverse Double-Compiling (DDC) Verification
+
+To run the automated hermetic fixpoint and Wheeler DDC proofs (building two genuinely distinct genesis compilers `stage1_A != stage1_B` and proving `stage2_A == stage2_B` bit-for-bit, plus a fail-closed Trusting-Trust trojan negative control):
+
+```bash
+cargo test --profile bench-test --all-features -p zed-driver \
+  --test r8_stage2_3_fixpoint -- --test-threads=1
+
+cargo test --profile bench-test --all-features -p zed-driver \
+  --test r8_ddc_audit -- --test-threads=1
+```
+
+---
+
+## 5. Cross-Compile and Verify All 7 Distribution Targets
+
+Zed builds **7 distribution targets** — 6 native OS/architecture platforms plus portable `wasm32-wasi` — with built-in pure-Zed linkers (`zed/backend/link/`) requiring zero external platform SDKs (no Xcode SDK, no Windows SDK, no `link.exe`, no `wasm-ld`):
+
+| # | Target ID | Artifact Name | Binary Format & ABI |
+| --- | --- | --- | --- |
+| 1 | `x86_64-linux` | `zedc-x86_64-linux` | ELF64 (`W^X`), SysV AMD64 |
+| 2 | `aarch64-linux` | `zedc-aarch64-linux` | ELF64 (`W^X`), AAPCS64 Linux |
+| 3 | `x86_64-macos` | `zedc-x86_64-macos` | Mach-O 64 + chained fixups + ad-hoc SHA-256 `LC_CODE_SIGNATURE` |
+| 4 | `aarch64-macos` | `zedc-aarch64-macos` | Mach-O 64 + chained fixups + ad-hoc SHA-256 `LC_CODE_SIGNATURE` (`x18` reserved) |
+| 5 | `x86_64-windows` | `zedc-x86_64-windows.exe` | PE32+ / COFF + IAT + SEH `.pdata`/`.xdata` + `.reloc`, Win64 x64 |
+| 6 | `aarch64-windows` | `zedc-aarch64-windows.exe` | PE32+ / COFF ARM64 + IAT + SEH `.pdata`/`.xdata` + `.reloc` (`x18` TEB) |
+| 7 | `wasm32-wasi` | `zedc-wasm32-wasi.wasm` | Wasm32 WASI Preview 1 (`wasi_snapshot_preview1`) |
+
+### Cross-Compile a User Program for All 6 Native Targets + `wasm32-wasi`
+
+```bash
+ZEDC=build/cargo/release/zedc
+SRC=zed/corpus/01-word-count/main.zed
+mkdir -p build/cross
+
+for target in \
+  x86_64-linux aarch64-linux \
+  x86_64-macos aarch64-macos \
+  x86_64-windows aarch64-windows; do
+  "$ZEDC" build --dot-assign --target "$target" --strip --no-dwarf "$SRC" \
+    -o "build/cross/app-$target"
+done
+
+"$ZEDC" build --dot-assign --target wasm --wasi "$SRC" \
+  -o build/cross/app-wasm32-wasi.wasm
+
+wasm-validate build/cross/app-wasm32-wasi.wasm
+wasmtime run build/cross/app-wasm32-wasi.wasm
+```
+
+### Verify Standalone Binary Hygiene & Release Checksums
+
+```bash
+# Audit standalone executable hygiene (< 1 MB, 0 leaked compiler syms, 0 RPATH, 0 RWX)
+./build/cargo/release/zedc check-exe build/cross/app-x86_64-linux
+readelf -d build/cross/app-x86_64-linux   # verify zero DT_RPATH / DT_RUNPATH
+readelf -l build/cross/app-x86_64-linux   # verify zero RWX PT_LOAD & non-exec GNU_STACK
+
+# Verify all 7 downloaded release artifacts against the published manifest
+sha256sum -c SHA256SUMS.txt
+```
+
+Because `--target <target_id>` constructs a pure `S0` `TargetSpec` containing zero host paths or timestamps, compiling the same pure-Zed workspace for any target produces bit-identical SHA-256 and BLAKE3 digests across Linux, macOS, Windows, and WASI hosts.
+
+---
+
+## 6. Run the 446+ Test Pure-Zed Selfhost Verification Suite
+
+Zed ships a **5-part, 30-module, 446+ test pure-Zed verification suite** (`PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
+
+| Suite Directory | Modules | Focus Areas |
+| --- | ---: | --- |
+| `zed/tests/selfhost_suite/` | 7 | Core semantics, types/subtyping/polymorphism, collections/DBSP/parallelism, text & binary grammars, physical units & autodiff, benchmark kernels |
+| `zed/tests/selfhost_suite_part2/` | 6 | 15-format GPU/CPU floats & sub-byte ints, staging/PE/records, security taint & `@cryptosafe`, net/stdlib codecs, ML libs smoke, 7-target linkers & binary formats |
+| `zed/tests/selfhost_suite_part3/` | 6 | Closures/HOFs/recursion, collection laws & immutability, control flow & primed loops, error handling & contracts, exact math & intervals, UTF-8 strings & ropes |
+| `zed/tests/selfhost_suite_part4/` | 6 | Compression & crypto test vectors, graph & tree algorithms, linear algebra & numerical methods, parsing & serialization stress, symbolic algebra & units, wavefront DP & parallel folds |
+| `zed/tests/selfhost_suite_part5/` | 5 | Binary TCP/IP grammars, bitvector domains & peepholes, compat diff & trace replay, GPU numeric emulation, ML (softmax/attention/GGUF) & HTTP/HPACK/WebSocket end-to-end |
+
+Run all 5 pure-Zed suites with strict warning denial and zero test caching:
+
+```bash
+ZEDC=build/cargo/release/zedc
+ran=0
+for dir in \
+  zed/tests/selfhost_suite \
+  zed/tests/selfhost_suite_part2 \
+  zed/tests/selfhost_suite_part3 \
+  zed/tests/selfhost_suite_part4 \
+  zed/tests/selfhost_suite_part5; do
+  matched=0
+  for suite in "$dir"/*.zed; do
+    [ -f "$suite" ] || continue
+    "$ZEDC" check --deny-warnings --dot-assign "$suite"
+    "$ZEDC" test --no-cache --dot-assign "$suite"
+    matched=$((matched + 1))
+    ran=$((ran + 1))
+  done
+  test "$matched" -gt 0 || { echo "ERROR: no .zed files found in $dir"; exit 1; }
+done
+echo "Passed all $ran pure-Zed selfhost verification modules."
+```
+
+---
+
+## 7. Hardware-PMU WASI vs. Native Verification (Optional)
+
+To reproduce the pinned single-core bare-metal `RetiredInstructions` benchmark comparing native stripped AOT ELF against WASI Preview 1 (`wasmtime`):
+
+```bash
+ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 \
+  cargo test --profile bench-test --all-features -p zed-driver \
+  --test r10_wasi_vs_native_compile_bench -- --test-threads=1 --nocapture
+```

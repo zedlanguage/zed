@@ -157,6 +157,19 @@ Run the built compiler's own checks and tests directly on the target OS/architec
 ./zedc-x86_64-linux check --deny-warnings --dot-assign zed/backend/link/dispatch.zed
 ./zedc-x86_64-linux test --no-cache --dot-assign zed/tests/syntax/dot_assign_blocks.zed
 
+# Run all 5 pure-Zed selfhost verification suites (30 modules, 446+ tests, PortCaps=[])
+for dir in \
+  zed/tests/selfhost_suite \
+  zed/tests/selfhost_suite_part2 \
+  zed/tests/selfhost_suite_part3 \
+  zed/tests/selfhost_suite_part4 \
+  zed/tests/selfhost_suite_part5; do
+  for suite in "$dir"/*.zed; do
+    ./zedc-x86_64-linux check --deny-warnings --dot-assign "$suite"
+    ./zedc-x86_64-linux test --no-cache --dot-assign "$suite"
+  done
+done
+
 # WASI Preview 1 validation and live execution
 wasm-validate zedc-wasm32-wasi.wasm
 wasmtime run zedc-wasm32-wasi.wasm
