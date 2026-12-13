@@ -360,4 +360,26 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
     let rc = ModuleRcPlan::default();
     let opt = analyze_module_opts(&m, &rc, true);
     assert!(extract_wavefront_2d_families(&m, &opt).is_empty());
+
+    // Empty module -> 0 certified thetas; ddg_ranks Tier3Hyperplane on outer output & inner output both match
+    assert!(detect_certified_wavefront_2d_thetas(&zed_zir::ZirModule::new()).is_empty());
+    let mut m_no_wf = m.clone();
+    m_no_wf.theta_plans.clear();
+    assert!(detect_certified_wavefront_2d_thetas(&m_no_wf).is_empty());
+    let mut m_hyp = m_no_wf.clone();
+    m_hyp.ddg_ranks.push(zed_zir::ValueDdgRank {
+        value: o_outs[0],
+        version_rank: zed_zir::VersionRank::static_step(1),
+        edge_rank: zed_zir::DdgEdgeRank::Tier3Hyperplane { schedule_id: 7 },
+        source: None,
+    });
+    assert_eq!(detect_certified_wavefront_2d_thetas(&m_hyp).len(), 1);
+    let mut m_hyp2 = m_no_wf;
+    m_hyp2.ddg_ranks.push(zed_zir::ValueDdgRank {
+        value: inner_outs[0],
+        version_rank: zed_zir::VersionRank::static_step(2),
+        edge_rank: zed_zir::DdgEdgeRank::Tier3Hyperplane { schedule_id: 8 },
+        source: None,
+    });
+    assert_eq!(detect_certified_wavefront_2d_thetas(&m_hyp2).len(), 1);
 }

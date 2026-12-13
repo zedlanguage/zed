@@ -384,3 +384,49 @@ main() -> int = exp_dp(40, 40);
     );
     Ok(())
 }
+
+#[test]
+fn t06_bytes_u8_and_needs_last_col_four_way_parity() -> TestRes {
+    let src = r#"
+local lev_bytes_last_col(a: Bytes, b: Bytes, m: int[0..=1000], n: int[0..=1000]) -> int {
+  d[i in 1..=m][j in 1..=n] = min(
+    min(d[i - 1][j] + 1, d[i][j - 1] + 1),
+    d[i - 1][j - 1]
+      + (if (a[i - 1] else #outOfBounds -> 0) == (b[j - 1] else #outOfBounds -> 0) then 0 else 1),
+  )
+    with d[0][j in 0..=n] = j,
+    d[i in 1..=m][0] = i;
+  (d[m][n] else #notFound -> 0) + (d[1][n] else #notFound -> 0)
+}
+
+main() -> int {
+  a = Bytes(65, 67, 71, 84, 65, 67, 71, 84);
+  b = Bytes(67, 71, 84, 65, 67, 71, 84, 65);
+  lev_bytes_last_col(a, b, 8, 8)
+}
+"#;
+    let (elab, mut interner) = elab_source(src)?;
+    let opt = analyze_module_opts(&elab.module, &elab.rc_plan, true);
+    let fams = extract_wavefront_2d_families(&elab.module, &opt);
+    assert_eq!(fams.len(), 1, "expected Bytes + last_col family to extract");
+    assert!(fams[0].needs_last_col, "expected needs_last_col == true");
+    let residual = build_residual_zir(&elab.module, &FastHashMap::default(), &interner)?;
+    let k_out = eval_kernel_entry(&elab, &mut interner)?;
+    let pre_jit = eval_jit_entry(&elab.module, &elab.rc_plan, &mut interner)?;
+    let post_jit = eval_jit_entry(
+        &residual.residual_module,
+        &residual.residual_rc_plan,
+        &mut interner,
+    )?;
+    let (aot_out, _) = build_and_run_aot(
+        &residual.residual_module,
+        &residual.residual_rc_plan,
+        &mut interner,
+        "bytes_lastcol",
+        Some("1"),
+    )?;
+    assert_eq!(k_out, pre_jit);
+    assert_eq!(k_out, post_jit);
+    assert_eq!(k_out, aot_out);
+    Ok(())
+}
