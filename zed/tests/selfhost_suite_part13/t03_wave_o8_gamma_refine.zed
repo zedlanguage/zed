@@ -1,0 +1,74 @@
+//! Wave O8 pure-RVSDG `Gamma` branch-predicate refinement and sibling non-leakage negative controls
+//! (`PortCaps = []`).
+
+/// Equality guard `x == 7` refines `x` in the `then` branch without affecting `else`.
+gamma_eq_refine(x: int) -> int {
+  if x == 7 {
+    // Inside this arm, `x == 7` holds so `x * 3 == 21` and `x != 0`.
+    a = if x == 7 then x * 3 else -999;
+    b = 42 div x;
+    a + b
+  } else {
+    // Sibling arm negative control: `x == 7` MUST NOT hold here (`x` may be 0!).
+    if x == 0 { -100 } else { 42 div x else #divByZero -> -200 }
+  }
+} test { 7 -> 27, 0 -> -100, 6 -> 7, -3 -> -14 }
+
+/// Inequality guard `x != 0` refines divisor safety in `then` while `else` sees `x == 0`.
+gamma_ne_zero_refine(n: int, x: int) -> int {
+  if x != 0 {
+    q = n div x;
+    r = n mod x else #divByZero -> -888;
+    q * 10 + r
+  } else {
+    // Negative control: `x` is 0 here, so division must fail closed to `#divByZero`.
+    n div x else #divByZero -> -555
+  }
+} test { (23, 5) -> 43, (23, 0) -> -555, (-17, 4) -> -47, (0, 0) -> -555 }
+
+/// Nested order-predicate refinement (`x >= 0` then `x < xs.len`) for safe indexing.
+gamma_nested_bounds_refine(xs: [int], idx: int) -> int {
+  if idx >= 0 {
+    if idx < xs.len {
+      v = xs[idx] else #outOfBounds -> -1;
+      // Redundant inner check `idx >= 0` is refined to true.
+      if idx >= 0 then v * 2 else -999
+    } else {
+      // Negative control: `idx >= xs.len` here, so indexing must fail closed.
+      xs[idx] else #outOfBounds -> -2
+    }
+  } else {
+    // Negative control: `idx < 0` here, so `abs(idx) == -idx` and indexing fails closed.
+    miss = xs[idx] else #outOfBounds -> -3;
+    miss - idx
+  }
+} test { ([10, 20, 30], 1) -> 40, ([10, 20, 30], 0) -> 20, ([10, 20, 30], 3) -> -2, ([10, 20, 30], -4) -> 1 }
+
+/// Sibling-branch isolation: two sequential `if` guards over the same variable must not cross-pollute.
+gamma_sibling_isolation(x: int) -> int {
+  first = if x > 10 { if x > 5 then x + 1 else -999 } else { if x > 10 then -888 else x - 1 };
+  second = if x < 0 { -x } else { x };
+  first + second
+} test { 15 -> 31, 10 -> 19, 0 -> -1, -5 -> -1 }
+
+/// Chained `if / else if / else` refinement ladder with exact negative boundary checks.
+gamma_ladder_refine(x: int) -> int {
+  if x < -10 { if x < 0 then 1 else -999 } else if x < 0 { if x >= -10 && x < 0 then 2 else -999 } else if x
+    == 0 { if x == 0 then 3 else -999 } else if x <= 10 { if x > 0 && x <= 10 then 4 else -999 } else {
+    if x > 10 then 5 else -999
+  }
+} test { -11 -> 1, -10 -> 2, -1 -> 2, 0 -> 3, 1 -> 4, 10 -> 4, 11 -> 5 }
+
+/// Entrypoint returning deterministic check count (`5`) for 4-way differential parity.
+main() -> int {
+  c1 = if gamma_eq_refine(7) == 27 && gamma_eq_refine(0) == -100 then 1 else 0;
+  c2 = if gamma_ne_zero_refine(23, 5) == 43 && gamma_ne_zero_refine(23, 0) == -555 then 1 else 0;
+  c3 = if gamma_nested_bounds_refine([10, 20, 30], 1) == 40
+    && gamma_nested_bounds_refine([10, 20, 30], 3) == -2
+    && gamma_nested_bounds_refine([10, 20, 30], -4) == 1 then 1 else 0;
+  c4 = if gamma_sibling_isolation(15) == 31 && gamma_sibling_isolation(-5) == -1 then 1 else 0;
+  c5 = if gamma_ladder_refine(-11) == 1
+    && gamma_ladder_refine(0) == 3
+    && gamma_ladder_refine(11) == 5 then 1 else 0;
+  c1 + c2 + c3 + c4 + c5
+}

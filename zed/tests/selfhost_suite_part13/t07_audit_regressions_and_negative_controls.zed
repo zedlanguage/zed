@@ -1,0 +1,121 @@
+//! Batch 2 audited regressions & fail-closed negative controls: signed range-match edges, LZSS back-reference
+//! bounds & malformed header rejection, ZIP EOCD & path-traversal rejection, and fail-closed error-tag /
+//! invariant negative controls (`PortCaps = []`).
+
+/// Signed range-match edge regression (`match_plan/range` negative-to-positive spans).
+classify_signed_edge(x: int) -> int {
+  match x { (-1000..=-2) -> -2, (-1..=-1) -> -1, (0..=0) -> 0, (1..=1) -> 1, (2..=1000) -> 2, _ -> 99 }
+} test { -1001 -> 99, -1000 -> -2, -2 -> -2, -1 -> -1, 0 -> 0, 1 -> 1, 2 -> 2, 1000 -> 2, 1001 -> 99 }
+
+/// Validate an LZSS back-reference `(dist, copy_len)` against current output length and cap.
+lzss_backref_valid(out_len: int, dist: int, copy_len: int, max_out: int) -> bool {
+  dist >= 1 && dist <= out_len && copy_len >= 1 && out_len + copy_len <= max_out
+} test {
+  (10, 1, 5, 64) -> true,
+  (10, 10, 4, 14) -> true,
+  (10, 0, 5, 64) -> false,
+  (10, 11, 5, 64) -> false,
+  (10, 3, 0, 64) -> false,
+  (10, 3, 55, 64) -> false,
+}
+
+/// Overlap-safe LZSS copy step (e.g. RLE expansion when `dist == 1`) with fail-closed rejection.
+lzss_apply_copy(buf: [int], dist: int, copy_len: int, max_out: int) -> [int] {
+  n = len(buf);
+  if !lzss_backref_valid(n, dist, copy_len, max_out) { [] } else {
+    loop step {
+      initial .out = buf;
+      while step < copy_len;
+      src_idx = len(out) - dist;
+      b = out[src_idx] else #outOfBounds -> -1;
+      out' = out.push(b);
+    }.out
+  }
+} test {
+  ([65], 1, 4, 16) -> [65, 65, 65, 65, 65],
+  ([65, 66], 2, 3, 16) -> [65, 66, 65, 66, 65],
+  ([65], 0, 2, 16) -> [],
+  ([65], 2, 2, 16) -> [],
+  ([65], 1, 20, 16) -> [],
+}
+
+/// ZIP End-of-Central-Directory (EOCD) signature check (`0x06054b50` little-endian) and size guard.
+zip_eocd_header_valid(bytes: [int]) -> bool {
+  n = len(bytes);
+  if n < 22 { false } else {
+    b0 = bytes[0] else #outOfBounds -> -1;
+    b1 = bytes[1] else #outOfBounds -> -1;
+    b2 = bytes[2] else #outOfBounds -> -1;
+    b3 = bytes[3] else #outOfBounds -> -1;
+    b0 == 80 && b1 == 75 && b2 == 5 && b3 == 6
+  }
+}
+
+/// Verify ZIP EOCD check accepts valid 22-byte header and rejects truncated or bad-magic buffers.
+check_zip_eocd_cases() -> bool {
+  valid = loop i {
+    initial .bs: [int] = [];
+    while i < 22;
+    v = match i { 0 -> 80, 1 -> 75, 2 -> 5, 3 -> 6, _ -> 0 };
+    bs' = bs.push(v);
+  }.bs;
+  short = [80, 75, 5, 6];
+  bad_magic = valid.set(0, 81) else #outOfBounds -> [];
+  zip_eocd_header_valid(valid) && !zip_eocd_header_valid(short) && !zip_eocd_header_valid(bad_magic)
+} test { () -> true }
+
+/// Archive entry path safety check over ASCII byte codes: rejects empty, NUL (`0`), leading `/` (`47`),
+/// backslash `\` (`92`), and `..` (`46, 46`) traversal segments.
+is_safe_archive_path(path: [int]) -> bool {
+  n = len(path);
+  if n == 0 { false } else {
+    first = path[0] else #outOfBounds -> 0;
+    if first == 47 { false } else {
+      loop i {
+        initial .ok = true;
+        while i < n && ok;
+        c = path[i] else #outOfBounds -> 0;
+        bad_char = c == 0 || c == 92;
+        is_dotdot = if c == 46 && i + 1 < n {
+          next_c = path[i + 1] else #outOfBounds -> 0;
+          prev_sep = i == 0 || (path[i - 1] else #outOfBounds -> 0) == 47;
+          next_sep = i + 2 == n || (path[i + 2] else #outOfBounds -> 0) == 47;
+          next_c == 46 && prev_sep && next_sep
+        } else { false };
+        ok' = ok && !bad_char && !is_dotdot;
+      }.ok
+    }
+  }
+} test {
+  [97, 47, 98, 46, 116, 120, 116] -> true,
+  [] -> false,
+  [47, 101, 116, 99] -> false,
+  [46, 46, 47, 97] -> false,
+  [97, 47, 46, 46, 47, 98] -> false,
+  [97, 92, 98] -> false,
+  [97, 0, 98] -> false,
+}
+
+/// Fail-closed negative controls: `#divByZero` and `#outOfBounds` MUST trigger on invalid ops.
+check_fail_closed_traps() -> bool {
+  div_trapped = (42 div 0 else #divByZero -> -777) == -777;
+  mod_trapped = (42 mod 0 else #divByZero -> -888) == -888;
+  xs = [10, 20, 30];
+  oob_neg = (xs[-1] else #outOfBounds -> -111) == -111;
+  oob_hi = (xs[3] else #outOfBounds -> -222) == -222;
+  set_oob = len(xs.set(5, 99) else #outOfBounds -> []) == 0;
+  div_trapped && mod_trapped && oob_neg && oob_hi && set_oob
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`5`) for 4-way differential parity.
+main() -> int {
+  c1 = if classify_signed_edge(-1) == -1
+    && classify_signed_edge(0) == 0
+    && classify_signed_edge(1) == 1 then 1 else 0;
+  c2 = if len(lzss_apply_copy([65], 1, 4, 16)) == 5
+    && len(lzss_apply_copy([65], 0, 2, 16)) == 0 then 1 else 0;
+  c3 = if check_zip_eocd_cases() then 1 else 0;
+  c4 = if is_safe_archive_path([97, 47, 98]) && !is_safe_archive_path([46, 46, 47, 97]) then 1 else 0;
+  c5 = if check_fail_closed_traps() then 1 else 0;
+  c1 + c2 + c3 + c4 + c5
+}

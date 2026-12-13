@@ -209,6 +209,7 @@ jobs:
             zed/tests/selfhost_suite_part10 \
             zed/tests/selfhost_suite_part11 \
             zed/tests/selfhost_suite_part12 \
+            zed/tests/selfhost_suite_part13 \
             zed/tests/selfhost_bench_suite; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do
@@ -292,6 +293,8 @@ jobs:
             zed/tests/selfhost_suite_part9 \
             zed/tests/selfhost_suite_part10 \
             zed/tests/selfhost_suite_part11 \
+            zed/tests/selfhost_suite_part12 \
+            zed/tests/selfhost_suite_part13 \
             zed/tests/selfhost_bench_suite; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do

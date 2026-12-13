@@ -171,6 +171,7 @@ for dir in \
   zed/tests/selfhost_suite_part10 \
   zed/tests/selfhost_suite_part11 \
   zed/tests/selfhost_suite_part12 \
+  zed/tests/selfhost_suite_part13 \
   zed/tests/selfhost_bench_suite; do
   for suite in "$dir"/*.zed; do
     ./zedc-x86_64-linux check --deny-warnings --dot-assign "$suite"

@@ -1,0 +1,95 @@
+//! Z3 Pass 2 domain-guided arithmetic: `abs` on nonneg/nonpos/`i64::MIN` boundary, bounded `shl`/`shr`, exact
+//! congruence `div`/`mod`, and negative Euclidean `div`/`mod` edge cases (`PortCaps = []`).
+
+type NonNeg = int[0..=1000];
+
+type NonPos = int[-1000..=0];
+
+type ShiftAmt = int[0..=12];
+
+type PosDiv = int[1..=64];
+
+/// Non-negative domain `abs` is identity (`0 <= x <= 1000`).
+abs_nonneg(x: NonNeg) -> int = abs(x) test { 0 -> 0, 1 -> 1, 42 -> 42, 1000 -> 1000 }
+
+/// Non-positive domain `abs` negates (`-1000 <= x <= 0`).
+abs_nonpos(x: NonPos) -> int = abs(x) test { 0 -> 0, -1 -> 1, -37 -> 37, -1000 -> 1000 }
+
+/// Exact `i64::MIN` boundary must promote cleanly to positive `2^63` without wraparound.
+check_abs_i64_min_boundary() -> bool {
+  i64_min = -9223372036854775807 - 1;
+  pos_min = abs(i64_min);
+  expected = 9223372036854775807 + 1;
+  pos_min == expected && pos_min > 0 && abs(-i64_min) == expected
+} test { () -> true }
+
+/// Bounded left/right shifts over non-negative domains match exact power-of-two arithmetic.
+bounded_shl_shr(x: NonNeg, s: ShiftAmt) -> int {
+  shifted = shl(x, s);
+  shr(shifted, s)
+} test { (0, 0) -> 0, (1, 12) -> 1, (317, 7) -> 317, (1000, 12) -> 1000 }
+
+/// Exact congruence `div`/`mod` for multiples of 2, 4, and 8.
+exact_congruence_div_mod(k: int[-500..=500]) -> bool {
+  e2 = k * 2;
+  e4 = k * 4;
+  e8 = k * 8;
+  q2 = e2 div 2;
+  r2 = e2 mod 2;
+  q4 = e4 div 4;
+  r4 = e4 mod 4;
+  q8 = e8 div 8;
+  r8 = e8 mod 8;
+  q2 == k && r2 == 0 && q4 == k && r4 == 0 && q8 == k && r8 == 0
+} test { 0 -> true, 1 -> true, -1 -> true, 137 -> true, -499 -> true }
+
+/// Euclidean `div`/`mod` law: for `d > 0`, `a == q * d + r` and `0 <= r < d`; for `d <= 0`, `mod` traps
+/// `#divByZero`.
+euclid_law_holds(a: int, d: int) -> bool {
+  if d > 0 {
+    q = a div d;
+    r = a mod d;
+    a == q * d + r && r >= 0 && r < d
+  } else if d < 0 {
+    q = a div d else #divByZero -> -777;
+    r = a mod d else #divByZero -> -888;
+    rem = a - q * d;
+    r == -888 && rem >= 0 && rem < abs(d)
+  } else {
+    q = a div d else #divByZero -> -999;
+    r = a mod d else #divByZero -> -888;
+    q == -999 && r == -888
+  }
+} test {
+  (17, 5) -> true,
+  (-17, 5) -> true,
+  (17, -5) -> true,
+  (-17, -5) -> true,
+  (-1, 8) -> true,
+  (-16, 8) -> true,
+  (0, -7) -> true,
+  (42, 0) -> true,
+}
+
+/// Positive-divisor range `div`/`mod` sweep verifying no negative remainders.
+sweep_pos_div_mod(d: PosDiv) -> bool {
+  loop i {
+    initial .ok = true;
+    while i < 80 && ok;
+    a = i - 40;
+    q = a div d;
+    r = a mod d;
+    ok' = ok && a == q * d + r && r >= 0 && r < d;
+  }.ok
+} test { 1 -> true, 2 -> true, 3 -> true, 7 -> true, 16 -> true, 64 -> true }
+
+/// Entrypoint returning deterministic check count (`6`) for 4-way differential parity.
+main() -> int {
+  c1 = if abs_nonneg(42) == 42 && abs_nonpos(-37) == 37 then 1 else 0;
+  c2 = if check_abs_i64_min_boundary() then 1 else 0;
+  c3 = if bounded_shl_shr(317, 7) == 317 then 1 else 0;
+  c4 = if exact_congruence_div_mod(-499) && exact_congruence_div_mod(137) then 1 else 0;
+  c5 = if euclid_law_holds(-17, 5) && euclid_law_holds(-17, -5) && euclid_law_holds(9, 0) then 1 else 0;
+  c6 = if sweep_pos_div_mod(7) && sweep_pos_div_mod(16) then 1 else 0;
+  c1 + c2 + c3 + c4 + c5 + c6
+}

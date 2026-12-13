@@ -1,0 +1,159 @@
+//! Wave O11 stack-fast & zero-leak algorithmic workloads: `mergesort`, `primes_sieve`, and deterministic
+//! FNV-1a open-addressing `word_freq_hash` under high iteration counts (`PortCaps = []`).
+
+/// Slice an integer list over `[start, stop)`.
+slice_ints(xs: [int], start: int, stop: int) -> [int] {
+  loop i {
+    initial .out: [int] = [];
+    while start + i < stop;
+    v = xs[start + i] else #outOfBounds -> 0;
+    out' = out.push(v);
+  }.out
+}
+
+/// Merge two sorted integer lists into a single sorted list.
+merge_sorted(a: [int], b: [int]) -> [int] {
+  la = len(a);
+  lb = len(b);
+  loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [int] = [];
+    while i < la || j < lb;
+    if i < la && j < lb {
+      va = a[i] else #outOfBounds -> 0;
+      vb = b[j] else #outOfBounds -> 0;
+      if va <= vb {
+        out' = out.push(va);
+        i' = i + 1;
+      } else {
+        out' = out.push(vb);
+        j' = j + 1;
+      }
+    } else if i < la {
+      va = a[i] else #outOfBounds -> 0;
+      out' = out.push(va);
+      i' = i + 1;
+    } else {
+      vb = b[j] else #outOfBounds -> 0;
+      out' = out.push(vb);
+      j' = j + 1;
+    }
+  }.out
+}
+
+/// Top-down pure recursive mergesort over `[int]`.
+mergesort(xs: [int]) -> [int] {
+  n = len(xs);
+  if n <= 1 { xs } else {
+    mid = n div 2;
+    left = slice_ints(xs, 0, mid);
+    right = slice_ints(xs, mid, n);
+    merge_sorted(mergesort(left), mergesort(right))
+  }
+}
+
+/// Verify non-decreasing order of an integer list.
+is_sorted(xs: [int]) -> bool {
+  n = len(xs);
+  loop i {
+    initial .ok = true;
+    while i + 1 < n && ok;
+    a = xs[i] else #outOfBounds -> 0;
+    b = xs[i + 1] else #outOfBounds -> 0;
+    ok' = ok && a <= b;
+  }.ok
+}
+
+/// Deterministic sum checksum over an integer list.
+sum_list(xs: [int]) -> int {
+  n = len(xs);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+  }.acc
+}
+
+/// Verify `mergesort` preserves multiset sum and produces sorted output on LCG data.
+check_mergesort(n: int[0..=128]) -> bool {
+  raw = loop i {
+    initial .seed = 1337;
+    initial .arr: [int] = [];
+    while i < n;
+    next_seed = (seed * 1103515245 + 12345) mod 2147483648;
+    val = next_seed mod 997 - 500;
+    seed' = next_seed;
+    arr' = arr.push(val);
+  }.arr;
+  sorted = mergesort(raw);
+  len(sorted) == n && is_sorted(sorted) && sum_list(sorted) == sum_list(raw)
+} test { 0 -> true, 1 -> true, 17 -> true, 64 -> true }
+
+/// Count primes `<= limit` via trial-division sieve with early square-root exit.
+count_primes_up_to(limit: int[0..=2000]) -> int {
+  loop n {
+    initial .cnt = 0;
+    while n <= limit;
+    is_p = if n < 2 { false } else if n == 2 { true } else if n mod 2 == 0 { false } else {
+      loop {
+        initial .d = 3;
+        initial .ok = true;
+        while d * d <= n && ok;
+        ok' = ok && (n mod d else #divByZero -> 1) != 0;
+        d' = d + 2;
+      }.ok
+    };
+    cnt' = cnt + (if is_p then 1 else 0);
+  }.cnt
+} test { 1 -> 0, 10 -> 4, 100 -> 25, 500 -> 95, 2000 -> 303 }
+
+/// Deterministic FNV-1a-style hash for integer token IDs.
+fnv_token_hash(tok: int, mask: int) -> int {
+  h1 = (2166136261 + tok) * 16777619 mod 2147483647;
+  bitAnd(abs(h1), mask)
+}
+
+/// Open-addressing frequency counter over `n` cyclic token IDs (`cap = 64`).
+word_freq_total(n: int[0..=1000], vocab: int[1..=32]) -> int {
+  cap = 64;
+  mask = 63;
+  init_keys = loop i {
+    initial .ks: [int] = [];
+    while i < cap;
+    ks' = ks.push(-1);
+  }.ks;
+  init_vals = loop i {
+    initial .vs: [int] = [];
+    while i < cap;
+    vs' = vs.push(0);
+  }.vs;
+  final_state = loop i {
+    initial .ks = init_keys;
+    initial .vs = init_vals;
+    while i < n;
+    tok = (i * 7 + 3) mod vocab;
+    start = fnv_token_hash(tok, mask);
+    slot = loop step {
+      initial .found = -1;
+      while step < cap && found < 0;
+      idx = bitAnd(start + step, mask);
+      k = ks[idx] else #outOfBounds -> -1;
+      found' = if k == -1 || k == tok then idx else -1;
+    }.found;
+    cur = vs[slot] else #outOfBounds -> 0;
+    ks' = ks.set(slot, tok) else #outOfBounds -> ks;
+    vs' = vs.set(slot, cur + 1) else #outOfBounds -> vs;
+  };
+  sum_list(final_state.vs)
+} test { (0, 8) -> 0, (100, 16) -> 100, (500, 29) -> 500 }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_mergesort(64) && check_mergesort(17) then 1 else 0;
+  c2 = if count_primes_up_to(100) == 25 && count_primes_up_to(500) == 95 then 1 else 0;
+  c3 = if count_primes_up_to(2000) == 303 then 1 else 0;
+  c4 = if word_freq_total(500, 29) == 500 then 1 else 0;
+  c1 + c2 + c3 + c4
+}

@@ -1,0 +1,79 @@
+//! Congruence domain transfer laws (mod 2/4/8/16) and E-graph Pass 2 algebraic, bitwise, absorption, and
+//! idempotence identities (`PortCaps = []`).
+
+/// Verifies congruence preservation under add, sub, mul, neg, and shifts modulo 8.
+congruence_transfers_mod8(a: int, b: int) -> bool {
+  x = a * 8 + 3;
+  y = b * 8 + 5;
+  r_add = (x + y) mod 8;
+  r_sub = (x - y) mod 8;
+  r_mul = x * y mod 8;
+  r_neg = -x mod 8;
+  r_shl = shl(x, 2) mod 4;
+  r_and = bitAnd(x, 7);
+  r_add == 0 && r_sub == 6 && r_mul == 7 && r_neg == 5 && r_shl == 0 && r_and == 3
+} test { (0, 0) -> true, (1, 2) -> true, (-7, 11) -> true, (-100, -23) -> true, (999, -512) -> true }
+
+/// Verifies congruence-guided power-of-two `bitAnd` vs Euclidean `mod`.
+congruence_mask_eq_mod(x: int) -> bool {
+  m2 = x mod 2;
+  m4 = x mod 4;
+  m8 = x mod 8;
+  m16 = x mod 16;
+  bitAnd(x, 1) == m2 && bitAnd(x, 3) == m4 && bitAnd(x, 7) == m8 && bitAnd(x, 15) == m16
+} test { 0 -> true, 1 -> true, -1 -> true, -17 -> true, 255 -> true, -1024 -> true }
+
+/// E-graph Pass 2 arithmetic cancellation and `abs` laws.
+egraph_arith_laws(x: int, c: int) -> bool {
+  add_sub = x + c - c == x;
+  sub_add = x - c + c == x;
+  neg_neg = --x == x;
+  abs_idem = abs(abs(x)) == abs(x);
+  abs_neg = abs(-x) == abs(x);
+  mul_zero = x * 0 == 0 && 0 * x == 0;
+  mul_one = x * 1 == x && 1 * x == x;
+  add_sub && sub_add && neg_neg && abs_idem && abs_neg && mul_zero && mul_one
+} test { (0, 0) -> true, (42, 17) -> true, (-999, 12345) -> true, (1000000, -777777) -> true }
+
+/// E-graph Pass 2 bitwise absorption, involution, and De Morgan laws.
+egraph_bitwise_laws(x: int, y: int) -> bool {
+  xor_cancel = bitXor(bitXor(x, y), y) == x;
+  xor_self = bitXor(x, x) == 0;
+  and_self = bitAnd(x, x) == x;
+  or_self = bitOr(x, x) == x;
+  abs_and_or = bitAnd(x, bitOr(x, y)) == x;
+  abs_or_and = bitOr(x, bitAnd(x, y)) == x;
+  and_zero = bitAnd(x, 0) == 0;
+  or_zero = bitOr(x, 0) == x;
+  xor_cancel && xor_self && and_self && or_self && abs_and_or && abs_or_and && and_zero && or_zero
+} test { (0, 0) -> true, (255, 170) -> true, (-1, 123456) -> true, (-8191, -4096) -> true }
+
+/// E-graph Pass 2 `min`/`max` lattice absorption and idempotence laws.
+egraph_minmax_laws(a: int, b: int) -> bool {
+  mn_id = min(a, a) == a;
+  mx_id = max(a, a) == a;
+  mn_comm = min(a, b) == min(b, a);
+  mx_comm = max(a, b) == max(b, a);
+  abs_1 = min(a, max(a, b)) == a;
+  abs_2 = max(a, min(a, b)) == a;
+  sum_law = min(a, b) + max(a, b) == a + b;
+  mn_id && mx_id && mn_comm && mx_comm && abs_1 && abs_2 && sum_law
+} test { (0, 0) -> true, (-50, 75) -> true, (100, -100) -> true, (999999, 999998) -> true }
+
+/// Negative control: non-multiple of 8 must fail exact-divisibility check (`mod 8 != 0`).
+non_congruent_negative_control(k: int) -> bool {
+  odd = k * 8 + 3;
+  r = odd mod 8;
+  r != 0 && r == 3
+} test { 0 -> true, -5 -> true, 19 -> true }
+
+/// Entrypoint returning deterministic check count (`6`) for 4-way differential parity.
+main() -> int {
+  c1 = if congruence_transfers_mod8(-7, 11) then 1 else 0;
+  c2 = if congruence_mask_eq_mod(-17) && congruence_mask_eq_mod(255) then 1 else 0;
+  c3 = if egraph_arith_laws(-999, 12345) then 1 else 0;
+  c4 = if egraph_bitwise_laws(-1, 123456) then 1 else 0;
+  c5 = if egraph_minmax_laws(-50, 75) then 1 else 0;
+  c6 = if non_congruent_negative_control(-5) then 1 else 0;
+  c1 + c2 + c3 + c4 + c5 + c6
+}

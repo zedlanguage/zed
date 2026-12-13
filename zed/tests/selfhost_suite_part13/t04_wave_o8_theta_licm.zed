@@ -1,0 +1,75 @@
+//! Wave O8 pure `Theta` general LICM: loop-invariant scalar/helper hoisting, nested loop hoisting, and
+//! negative controls for zero-trip fallibles and loop-variant ops (`PortCaps = []`).
+
+/// Pure helper used inside loops to test pure-call LICM.
+poly_coeff(a: int, b: int) -> int = a * a + 3 * b + 7;
+
+/// Single-loop LICM: invariant `k = poly_coeff(a, b) * 2` and `xs.len` stay constant across all iterations.
+licm_scalar_and_len(xs: [int], a: int, b: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    k = poly_coeff(a, b) * 2;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v + k + xs.len;
+  }.acc
+} test { ([], 3, 4) -> 0, ([1, 2, 3], 3, 4) -> 183, ([10, -5], 0, 1) -> 49 }
+
+/// Nested-loop LICM: outer invariant `c_out` and middle invariant `row_bias` hoist cleanly.
+licm_nested_loops(rows: int[0..=20], cols: int[0..=20], a: int, b: int) -> int {
+  loop r {
+    initial .total = 0;
+    while r < rows;
+    c_out = poly_coeff(a, b);
+    row_bias = r * 10 + c_out;
+    row_sum = loop c {
+      initial .s = 0;
+      while c < cols;
+      inv = row_bias + c_out;
+      s' = s + inv + c;
+    }.s;
+    total' = total + row_sum;
+  }.total
+} test { (0, 5, 2, 3) -> 0, (5, 0, 2, 3) -> 0, (3, 4, 2, 3) -> 618 }
+
+/// Negative control 1: zero-trip loop with fallible `100 div d` MUST NOT hoist and trap when `n == 0` and
+/// `d == 0`.
+licm_zero_trip_fallible_guard(n: int[0..=20], d: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    q = 100 div d else #divByZero -> -1000;
+    acc' = acc + q + i;
+  }.acc
+} test { (0, 0) -> 0, (3, 0) -> -2997, (4, 5) -> 86 }
+
+/// Negative control 2: conditionally executed fallible `100 div i` inside `if i == 0` MUST NOT hoist out of
+/// the guard.
+licm_conditional_fallible_guard(n: int[0..=10]) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    term = if i == 0 { 1 } else { 100 div i };
+    acc' = acc + term;
+  }.acc
+} test { 0 -> 0, 1 -> 1, 5 -> 209 }
+
+/// Negative control 3: loop-variant dependency (`acc` changes every step) MUST NOT be hoisted as invariant.
+licm_variant_dependency(n: int[0..=15], seed: int) -> int {
+  loop i {
+    initial .acc = seed;
+    while i < n;
+    step = poly_coeff(acc mod 7, i);
+    acc' = acc + step;
+  }.acc
+} test { (0, 5) -> 5, (1, 5) -> 37, (4, 2) -> 113 }
+
+/// Entrypoint returning deterministic check count (`5`) for 4-way differential parity.
+main() -> int {
+  c1 = if licm_scalar_and_len([1, 2, 3], 3, 4) == 183 && licm_scalar_and_len([], 3, 4) == 0 then 1 else 0;
+  c2 = if licm_nested_loops(3, 4, 2, 3) == 618 && licm_nested_loops(0, 5, 2, 3) == 0 then 1 else 0;
+  c3 = if licm_zero_trip_fallible_guard(0, 0) == 0 && licm_zero_trip_fallible_guard(4, 5) == 86 then 1 else 0;
+  c4 = if licm_conditional_fallible_guard(5) == 209 && licm_conditional_fallible_guard(0) == 0 then 1 else 0;
+  c5 = if licm_variant_dependency(4, 2) == 113 && licm_variant_dependency(0, 5) == 5 then 1 else 0;
+  c1 + c2 + c3 + c4 + c5
+}
