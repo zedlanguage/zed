@@ -10,7 +10,6 @@ import driver.kernel_port_bridge_host.{
   host_file_read_bytes,
   host_file_write_bytes,
   host_log_write,
-  host_monotonic_ns_unchecked,
   virtual_host_new,
 };
 
@@ -87,7 +86,7 @@ kernel_port_bridge_with_host(
   m1 = ports_add_output(m0, out_sym, #none, false, 0);
   m2 = ports_add_output(m1, err_sym, #none, false, 0);
   m3 = ports_add_log(m2, log_sym);
-  tracker = limit_tracker_set_start_ns(limit_tracker_new(limits), host_monotonic_ns_unchecked(host));
+  tracker = limit_tracker_set_start_ns(limit_tracker_new(limits), host.clock_mono_ns);
   br = KernelRtPortBridge(
     mem: m3,
     host:,

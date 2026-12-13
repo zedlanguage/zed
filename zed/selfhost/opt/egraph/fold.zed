@@ -13,7 +13,7 @@ import opt.egraph.analysis.{EClassData, eclass_data_empty, mr_const_fold, rs_sec
 
 import opt.egraph.core.{EGraph, eg_add};
 
-import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_live_roots, egraph_index_nodes_of};
+import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_nodes_of};
 
 import opt.egraph.fold_ops.{
   SaturationError,
@@ -200,7 +200,7 @@ apply_const_folds(
   config: SchedulerConfig,
   report: SaturationReport,
 ) -> FoldPassResult {
-  roots = egraph_index_live_roots(index);
+  roots = index.live_roots;
   res = loop ri {
     initial .g = eg;
     initial .ts = taint;

@@ -284,15 +284,6 @@ pti_build(eg: EGraph) -> ProofTreeIndex {
   )
 }
 
-/// Returns the number of e-nodes indexed by [idx].
-///
-/// ## Params
-/// - [idx]: [ProofTreeIndex].
-///
-/// ## Returns
-/// Total indexed e-node count.
-pti_node_count(idx: ProofTreeIndex) -> int = idx.node_count;
-
 /// Returns `true` iff [a] and [b] lie in the same proof-forest connected component ($O(1)$).
 ///
 /// ## Params

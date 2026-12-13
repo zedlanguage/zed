@@ -307,12 +307,3 @@ pipeline_build_aot(
   archive_cache_hit,
   config,
 );
-
-/// Returns the active `CompileConfig` prelude/middle-end plan for [cfg].
-///
-/// ## Params
-/// - [cfg]: Compilation configuration (`CompileConfig`).
-///
-/// ## Returns
-/// `true` iff embedded prelude linking is enabled.
-compile_config_uses_prelude(cfg: CompileConfig) -> bool = cfg.use_prelude;

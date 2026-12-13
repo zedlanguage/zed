@@ -15,7 +15,6 @@ import num.int.bigint.{
   limbs_bit_len,
   limbs_cmp,
   limbs_from_nonneg,
-  limbs_is_zero,
   limbs_mul,
   limbs_mul_small,
   limbs_norm,
@@ -193,7 +192,7 @@ limbs_to_dec(xs: [int]) -> Utf8String {
     chunks = loop {
       initial cur = xs;
       initial .rev: [int] = [];
-      while !limbs_is_zero(cur);
+      while cur.len != 0;
       sd = limbs_div_rem_small(cur, 1000000000);
       rev' = rev.push(sd.rem);
       cur' = sd.q;
@@ -231,7 +230,7 @@ limbs_to_dec(xs: [int]) -> Utf8String {
 limbs_gcd(a: [int], b: [int]) -> [int] = loop {
   initial .x = a;
   initial y = b;
-  while !limbs_is_zero(y);
+  while y.len != 0;
   dr = limbs_div_rem(x, y);
   x' = y;
   y' = dr.r;

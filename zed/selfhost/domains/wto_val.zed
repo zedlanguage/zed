@@ -152,24 +152,6 @@ wto_config_with_narrowing(cfg: WtoConfig, narrowing: bool) -> WtoConfig = cfg wi
 /// Sorted landmarks array.
 wto_config_landmarks(cfg: WtoConfig) -> [int] = cfg.landmarks;
 
-/// Returns the configured exact-join revisit delay (`WtoConfig::widen_delay`).
-///
-/// ## Params
-/// - [cfg]: Configuration to inspect.
-///
-/// ## Returns
-/// Revisit delay.
-wto_config_widen_delay(cfg: WtoConfig) -> int = cfg.widen_delay;
-
-/// Returns whether Phase-2 synchronous narrowing is enabled (`WtoConfig::narrowing`).
-///
-/// ## Params
-/// - [cfg]: Configuration to inspect.
-///
-/// ## Returns
-/// `true` iff narrowing is enabled.
-wto_config_narrowing(cfg: WtoConfig) -> bool = cfg.narrowing;
-
 /// Unified carrier element allowing one exact Bourdoncle WTO engine to serve `Interval`, `FloatInterval`, and
 /// `ScalarDomain` with zero logic duplication.
 ///

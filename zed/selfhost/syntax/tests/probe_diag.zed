@@ -38,7 +38,6 @@ import syntax.compat.{
   ExprId,
   compat_arena_alloc_decl,
   compat_arena_alloc_expr,
-  compat_arena_decls,
   compat_arena_expr,
   compat_arena_expr_span,
   compat_arena_new,
@@ -199,5 +198,5 @@ probe_compat(x: int, y: int, k: int) -> ([ExprId], [DeclId], [Expr | #none], [Sp
     es' = es.push(compat_arena_expr(a8, id));
     ss' = ss.push(compat_arena_expr_span(a8, id));
   };
-  ([e0, e1, e2, e3, e4, e5], [d0, d1], reads.es, reads.ss, compat_arena_decls(a8))
+  ([e0, e1, e2, e3, e4, e5], [d0, d1], reads.es, reads.ss, a8.decls)
 }

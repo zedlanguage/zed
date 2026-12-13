@@ -69,24 +69,6 @@ import opt.symbolic.types.{
   refusal_ok,
 };
 
-/// Returns the scalar carrier tag of [p].
-///
-/// ## Params
-/// - [p]: target `Poly`.
-///
-/// ## Returns
-/// Carrier tag `p.carrier`.
-poly_carrier(p: Poly) -> int = p.carrier;
-
-/// Returns the canonical descending-grlex `PolyTerm` slice of [p].
-///
-/// ## Params
-/// - [p]: target `Poly`.
-///
-/// ## Returns
-/// Canonical term array.
-poly_terms(p: Poly) -> [PolyTerm] = p.terms;
-
 /// Returns `true` iff [p] is identically zero.
 ///
 /// ## Params

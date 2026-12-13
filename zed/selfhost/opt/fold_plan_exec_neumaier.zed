@@ -169,15 +169,6 @@ neumaier_f64_tree_new() -> NeumaierF64Tree = NeumaierF64Tree(
   mask: 0,
 );
 
-/// Returns the number of elements pushed into [tree] (`NeumaierF64Tree::len`).
-///
-/// ## Params
-/// - [tree]: Active [NeumaierF64Tree].
-///
-/// ## Returns
-/// Element count stored in `tree.mask`.
-neumaier_f64_tree_len(tree: NeumaierF64Tree) -> int = tree.mask;
-
 /// Returns `true` when zero elements have been pushed into [tree] (`NeumaierF64Tree::is_empty`).
 ///
 /// ## Params

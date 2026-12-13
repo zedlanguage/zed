@@ -33,7 +33,6 @@ import kernel.lineage.{
 import kernel.lineage_hooks.{
   opt_term_id_some,
   prov_events_recorded,
-  prov_into_lineage,
   prov_new,
   prov_pop_step,
   prov_push_step,
@@ -104,7 +103,7 @@ probe_prov_hooks(
     opt_interner_none(),
   );
   tr5 = prov_pop_step(tr4);
-  [prov_events_recorded(tr5), lineage_len(prov_into_lineage(tr5))]
+  [prov_events_recorded(tr5), lineage_len(tr5.lineage)]
 }
 
 /// Probes `LineageMap` (multi-hop, diamond, swap-cycle, overwrite cleanup, failures) and `ProvenanceTracker`.

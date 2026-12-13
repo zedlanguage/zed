@@ -76,28 +76,6 @@ node_id_from_index(idx: int) -> NodeId | #none = if idx >= 0 && idx <= u32_max()
   raw: idx,
 ) else #none;
 
-/// Returns the raw zero-based `u32` representation of [id].
-///
-/// Mirrors `impl Id for NodeId::to_u32`.
-///
-/// ## Params
-/// - [id]: Vertex handle to inspect.
-///
-/// ## Returns
-/// The underlying [NodeId::raw] field of [id].
-node_id_to_u32(id: NodeId) -> int = id.raw;
-
-/// Returns the zero-based dense array index of [id].
-///
-/// Mirrors `NodeId::index` and `impl Id for NodeId::index`.
-///
-/// ## Params
-/// - [id]: Vertex handle to convert.
-///
-/// ## Returns
-/// The zero-based array index `id.raw`.
-node_id_index(id: NodeId) -> int = id.raw;
-
 /// Checks exact structural equality of two [NodeId] handles.
 ///
 /// ## Params

@@ -22,7 +22,6 @@ import kernel.keypath.{
   keypath_eq,
   keypath_root,
   opt_keypath_none,
-  origin_fact_addr,
   origin_new,
 };
 
@@ -329,7 +328,7 @@ lineage_record_with_addrs(
   source_addrs_in: [FactAddr],
 ) -> LineageMap {
   dk = keypath_root();
-  addr = origin_fact_addr(entry_in.origin);
+  addr = entry_in.origin.fact_addr;
   da = FactAddr(static_node_addr: addr.static_node_addr, dynamic_keypath: dk);
   filled_srcs = if entry_in.sources.len == 0 && source_addrs_in.len > 0 {
     loop i {

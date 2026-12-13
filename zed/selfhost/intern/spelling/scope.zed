@@ -192,17 +192,6 @@ spelling_scope_clear(sc: SpellingScope) -> SpellingScope = SpellingScope(
   bound: [],
 );
 
-/// Returns the underlying visible-only [SpellingIndex] of [sc].
-///
-/// Mirrors `SpellingScope::as_index`.
-///
-/// ## Params
-/// - [sc]: Spelling scope to project.
-///
-/// ## Returns
-/// Underlying [SpellingIndex].
-spelling_scope_as_index(sc: SpellingScope) -> SpellingIndex = sc.index;
-
 /// Returns up to [max_results] deterministic visible suggestions for [query].
 ///
 /// Mirrors `SpellingScope::suggest`.

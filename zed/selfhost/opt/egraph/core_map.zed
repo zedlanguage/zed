@@ -103,15 +103,6 @@ enmap_new(cap_hint: int) -> ENodeMap {
   )
 }
 
-/// Returns the number of live entries currently stored in [m].
-///
-/// ## Params
-/// - [m]: target [ENodeMap].
-///
-/// ## Returns
-/// Live entry count.
-enmap_len(m: ENodeMap) -> int = m.len;
-
 /// Looks up [key] in [m] in $O(1)$ amortized time.
 ///
 /// ## Params

@@ -12,7 +12,6 @@ import num.int.bigint.{
   limbs_cmp,
   limbs_from_nonneg,
   limbs_is_odd,
-  limbs_is_zero,
   limbs_mul,
   limbs_sub,
   limbs_to_nonneg,
@@ -83,7 +82,7 @@ int_one() -> Int = Int(repr: #small(1));
 /// ## Returns
 /// Normalized [Int] honoring the inline `i64` invariant.
 int_from_bigint(neg: bool, limbs: [int]) -> Int {
-  if limbs_is_zero(limbs) { int_zero() } else {
+  if limbs.len == 0 { int_zero() } else {
     bits = limbs_bit_len(limbs);
     // Any magnitude < 63 bits fits in i64; 64-bit magnitude fits iff value == -2^63 (I64_MIN).
     if bits < 64 {

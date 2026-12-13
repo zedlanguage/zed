@@ -39,7 +39,7 @@ import opt.egraph.cert.witness.{CongruencePlan};
 
 import opt.egraph.cert.witness_fold.{raw_child_reps};
 
-import opt.egraph.cert.witness_rule.{RulePlan, matched_pat_anchor};
+import opt.egraph.cert.witness_rule.{RulePlan};
 
 import opt.egraph.cert.witness_rule_search.{MatchedPat, matched_pat_empty, var_index};
 
@@ -286,7 +286,7 @@ local prove_matched_compound(
     mc = nodes[mc_slot] else #outOfBounds -> matched_pat_empty();
     raw_rep_tid = em_cached_term(e, raw_rep);
     // Bridge `raw_rep -> mc.node`, then the child's own pattern bridge.
-    (e1, sub, e_err) = em_memo_into(e, eg, raw_rep, matched_pat_anchor(mc), [], ce_err_ok());
+    (e1, sub, e_err) = em_memo_into(e, eg, raw_rep, mc.node, [], ce_err_ok());
     p = get_int(proofs, mc_slot, -1);
     sub2 = if p >= 0 then sub.push(p) else sub;
     (e2, cs, e_err2) = if ce_err_is_ok(e_err) then em_chain_steps(e1, raw_rep_tid, mc_tid, sub2) else (

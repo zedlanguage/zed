@@ -48,7 +48,7 @@ import opt.symbolic.arena_node.{
   sym_node_empty,
 };
 
-import opt.symbolic.assumptions.{BinderAssumptions, binder_assumptions_get, binder_assumptions_specs};
+import opt.symbolic.assumptions.{BinderAssumptions, binder_assumptions_get};
 
 import opt.symbolic.types.{
   SymRefusal,
@@ -426,7 +426,7 @@ to_zir_region_with_math(
       ZirLowerMathOutcome(module: zir_module_new(), extern_map: [], refusal: cerr)
     } else {
       var_span = if has_max then max_var + 1 else 0;
-      spec_len = binder_assumptions_specs(assumptions).len;
+      spec_len = assumptions.binders.len;
       param_count = if spec_len > var_span then spec_len else var_span;
       if param_count > max_zir_params() {
         ZirLowerMathOutcome(

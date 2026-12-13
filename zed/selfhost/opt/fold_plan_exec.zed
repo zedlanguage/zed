@@ -146,15 +146,6 @@ fold_f32(plan: FoldPlan, values: [f32], init: OptF32) -> OptF32 | FoldPlanError 
 /// Empty `NeumaierF64Tree`.
 neumaier_f64_tree_new() -> NeumaierF64Tree = neu.neumaier_f64_tree_new();
 
-/// Re-exported wrapper for `opt.fold_plan_exec_neumaier.neumaier_f64_tree_len`.
-///
-/// ## Params
-/// - [tree]: Active `NeumaierF64Tree`.
-///
-/// ## Returns
-/// Number of pushed elements.
-neumaier_f64_tree_len(tree: NeumaierF64Tree) -> int = neu.neumaier_f64_tree_len(tree);
-
 /// Re-exported wrapper for `opt.fold_plan_exec_neumaier.neumaier_f64_tree_is_empty`.
 ///
 /// ## Params
@@ -237,15 +228,6 @@ canonical_f64_tree_new(op: (f64, f64) -> f64) -> CanonicalF64Tree = CanonicalF64
   mask: 0,
   op:,
 );
-
-/// Returns the number of elements pushed into [tree] (`CanonicalF64Tree::len`).
-///
-/// ## Params
-/// - [tree]: Active [CanonicalF64Tree].
-///
-/// ## Returns
-/// Element count stored in `tree.mask`.
-canonical_f64_tree_len(tree: CanonicalF64Tree) -> int = tree.mask;
 
 /// Returns `true` when zero elements have been pushed into [tree] (`CanonicalF64Tree::is_empty`).
 ///

@@ -278,17 +278,6 @@ struct CompiledUserGrammar {
   use_memo: bool,
 }
 
-/// Returns the strict grammar mode (`#text` or `#binary`).
-///
-/// Mirrors `CompiledUserGrammar::mode`.
-///
-/// ## Params
-/// - [g]: Compiled grammar.
-///
-/// ## Returns
-/// [GrammarMode].
-ug_mode(g: CompiledUserGrammar) -> GrammarMode = g.mode;
-
 /// Returns the number of compiled rules.
 ///
 /// Mirrors `CompiledUserGrammar::rule_count`.

@@ -49,24 +49,6 @@ mono_one() -> Monomial = Monomial(factors: [], total_degree: 0);
 /// Degree-1 [Monomial].
 mono_var(var_idx: int) -> Monomial = Monomial(factors: [MonoFactor(var_idx:, exp: 1)], total_degree: 1);
 
-/// Returns the canonical [MonoFactor] array of [m].
-///
-/// ## Params
-/// - [m]: target [Monomial].
-///
-/// ## Returns
-/// Array of `(var_idx, exp)` factors.
-mono_factors(m: Monomial) -> [MonoFactor] = m.factors;
-
-/// Returns the total degree of [m].
-///
-/// ## Params
-/// - [m]: target [Monomial].
-///
-/// ## Returns
-/// Sum of all variable exponents.
-mono_total_degree(m: Monomial) -> int = m.total_degree;
-
 /// Returns `true` iff [m] is the constant monomial `1`.
 ///
 /// ## Params

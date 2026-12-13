@@ -22,7 +22,7 @@ import num.int.{
   int_zero,
 };
 
-import num.int.bigint.{limbs_from_nonneg, limbs_is_zero, limbs_shl, limbs_shr};
+import num.int.bigint.{limbs_from_nonneg, limbs_shl, limbs_shr};
 
 import num.int.bigint_div.{limbs_div_rem, limbs_gcd, limbs_pow};
 
@@ -40,8 +40,8 @@ local int_trunc_div_rem(a: Int, b: Int) -> { q: Int, r: Int } {
   sa = int_to_signed_limbs(a);
   sb = int_to_signed_limbs(b);
   dr = limbs_div_rem(sa.limbs, sb.limbs);
-  q_neg = sa.neg != sb.neg && !limbs_is_zero(dr.q);
-  r_neg = sa.neg && !limbs_is_zero(dr.r);
+  q_neg = sa.neg != sb.neg && dr.q.len != 0;
+  r_neg = sa.neg && dr.r.len != 0;
   .q = int_from_bigint(q_neg, dr.q);
   .r = int_from_bigint(r_neg, dr.r);
 }

@@ -237,15 +237,6 @@ sym_map_iter_new(m: SymMap) -> SymMapIter = SymMapIter(
   remaining: m.len,
 );
 
-/// Returns the exact number of remaining unyielded entries in [it].
-///
-/// ## Params
-/// - [it]: Iterator state.
-///
-/// ## Returns
-/// Remaining entry count `it.remaining`.
-sym_map_iter_len(it: SymMapIter) -> int = it.remaining;
-
 /// Advances [it] to the next populated `(SymId, int)` entry in ascending order.
 ///
 /// Mirrors `Iterator::next` for `SymMapIter`.

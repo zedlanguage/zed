@@ -388,17 +388,6 @@ incremental_session_snapshot(sess: IncrementalWorkspaceSession, unit_name: Utf8S
   idx -> sess.snapshots[idx] else #outOfBounds -> #none,
 };
 
-/// Returns all unit snapshots in deterministic registration order.
-///
-/// Mirrors `IncrementalWorkspaceSession::snapshots`.
-///
-/// ## Params
-/// - [sess]: Active [IncrementalWorkspaceSession].
-///
-/// ## Returns
-/// Array of [UnitCheckSnapshot] entries.
-incremental_session_snapshots(sess: IncrementalWorkspaceSession) -> [UnitCheckSnapshot] = sess.snapshots;
-
 /// Returns the count of live cached node values currently retained by the session engine.
 ///
 /// Mirrors `IncrementalWorkspaceSession::live_heap_objects`.

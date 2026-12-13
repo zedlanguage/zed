@@ -74,7 +74,6 @@ import syntax.format.doc.{
   doc_blank_line,
   doc_comment_reflow,
   doc_concat,
-  doc_empty,
   doc_group,
   doc_hard_line,
   doc_if_break,
@@ -250,7 +249,7 @@ probe_doc_render_sample(width: int) -> Utf8String {
   (d3, t_b) = doc_text(d2, "beta");
   (d4, t_comma) = doc_text(d3, ",");
   (d5, t_close) = doc_text(d4, ")");
-  (d6, trail) = doc_if_break(d5, t_comma, doc_empty(d5));
+  (d6, trail) = doc_if_break(d5, t_comma, d5.empty_id);
   (d7, inner) = doc_concat(d6, [doc_soft_line(d6), t_a, doc_line(d6), t_b, trail]);
   (d8, nested) = doc_nest(d7, canon_indent_width(), inner);
   (d9, body) = doc_concat(d8, [t_open, nested, doc_soft_line(d8), t_close]);
@@ -324,9 +323,6 @@ local build_corpus_fs(
   }.fs
 }
 
-/// Formats a [CorpusError] payload explicitly to assist union narrowing.
-local err_str(err: CorpusError) -> Utf8String = corpus_error_display(err);
-
 /// Runs [load_corpus] on a snapshot and returns either a summary tuple or error display string.
 probe_corpus_load_and_verify(
   corpus_dir: Utf8String,
@@ -344,12 +340,12 @@ probe_corpus_load_and_verify(
 ) -> (int, int, int, int, Utf8String, Utf8String, int, int) | Utf8String {
   fs = build_corpus_fs(dir_keys, dir_vals, file_keys, file_vals, ferr_keys, ferr_vals, derr_keys, derr_vals);
   match load_corpus(fs, corpus_dir) {
-    #io(e) -> err_str(#io(e)),
-    #missingFile(e) -> err_str(#missingFile(e)),
-    #invalidLayerHeader(e) -> err_str(#invalidLayerHeader(e)),
-    #duplicateNumber(e) -> err_str(#duplicateNumber(e)),
-    #incompleteCorpus(e) -> err_str(#incompleteCorpus(e)),
-    #lexFailed(e) -> err_str(#lexFailed(e)),
+    #io(e) -> corpus_error_display(#io(e)),
+    #missingFile(e) -> corpus_error_display(#missingFile(e)),
+    #invalidLayerHeader(e) -> corpus_error_display(#invalidLayerHeader(e)),
+    #duplicateNumber(e) -> corpus_error_display(#duplicateNumber(e)),
+    #incompleteCorpus(e) -> corpus_error_display(#incompleteCorpus(e)),
+    #lexFailed(e) -> corpus_error_display(#lexFailed(e)),
     m -> {
       by_n = match corpus_by_number(m, lookup_num) { #none -> "", e -> e.slug };
       by_s = match corpus_get_slug(m, lookup_slug) { #none -> "", e -> program_layout_main_file(e.layout) };
@@ -363,12 +359,12 @@ probe_corpus_load_and_verify(
         };
       }.cnt;
       match corpus_smoke_lex_all(m, fs) {
-        #io(e) -> err_str(#io(e)),
-        #missingFile(e) -> err_str(#missingFile(e)),
-        #invalidLayerHeader(e) -> err_str(#invalidLayerHeader(e)),
-        #duplicateNumber(e) -> err_str(#duplicateNumber(e)),
-        #incompleteCorpus(e) -> err_str(#incompleteCorpus(e)),
-        #lexFailed(e) -> err_str(#lexFailed(e)),
+        #io(e) -> corpus_error_display(#io(e)),
+        #missingFile(e) -> corpus_error_display(#missingFile(e)),
+        #invalidLayerHeader(e) -> corpus_error_display(#invalidLayerHeader(e)),
+        #duplicateNumber(e) -> corpus_error_display(#duplicateNumber(e)),
+        #incompleteCorpus(e) -> corpus_error_display(#incompleteCorpus(e)),
+        #lexFailed(e) -> corpus_error_display(#lexFailed(e)),
         sum -> {
           (_, parsed_res) = corpus_smoke_parse_entry(m, fs, lookup_num, interner_new());
           parse_errs = match parsed_res {

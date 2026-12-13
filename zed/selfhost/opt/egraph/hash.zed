@@ -72,15 +72,6 @@ cd_class_digest(cd: CanonicalDigests, eg: EGraph, id: int) -> (Digest, EGraphErr
   }
 }
 
-/// Returns the whole-graph canonical BLAKE3 digest stored in [cd].
-///
-/// ## Params
-/// - [cd]: computed [CanonicalDigests].
-///
-/// ## Returns
-/// 32-byte whole-graph `Digest`.
-cd_graph_digest(cd: CanonicalDigests) -> Digest = cd.graph_digest;
-
 /// Returns the number of live canonical e-classes hashed in [cd].
 ///
 /// ## Params

@@ -43,9 +43,6 @@ carrier_all() -> int = 262143;
 /// Computes carrier-mask union `a | b`.
 mask_union(a: int, b: int) -> int = bitOr(a, b);
 
-/// Computes carrier-mask intersection `a & b`.
-mask_inter(a: int, b: int) -> int = bitAnd(a, b);
-
 /// Computes 18-bit carrier complement `~a`.
 mask_compl(a: int) -> int = bitXor(262143, bitAnd(a, 262143));
 

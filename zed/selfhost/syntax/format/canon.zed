@@ -57,7 +57,7 @@ import syntax.format.canon_trivia.{
 
 import syntax.format.canon_ty_pat.{canon_expand_ty};
 
-import syntax.format.doc.{doc_empty, doc_hard_line, doc_if_break, doc_line, doc_soft_line, doc_text};
+import syntax.format.doc.{doc_hard_line, doc_if_break, doc_line, doc_soft_line, doc_text};
 
 import syntax.format.doc_render.{doc_render};
 
@@ -101,7 +101,7 @@ local canon_step_task(c: CanonFmt, task: BuildTask) -> CanonFmt = match task {
   #hardLine -> canon_emit_doc(c, doc_hard_line(c.docs)),
   #trailingComma -> {
     (d1, comma) = doc_text(c.docs, ",");
-    empty = doc_empty(d1);
+    empty = d1.empty_id;
     (d2, doc) = doc_if_break(d1, comma, empty);
     canon_emit_doc(c with { docs = d2 }, doc)
   },

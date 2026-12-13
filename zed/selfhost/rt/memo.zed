@@ -30,15 +30,6 @@ fact_addr_from_bytes(raw: [int]) -> FactAddr {
   FactAddr(bytes: bs)
 }
 
-/// Borrows the raw 32-byte digest array of [addr].
-///
-/// ## Params
-/// - [addr]: Target [FactAddr].
-///
-/// ## Returns
-/// 32-element byte array.
-fact_addr_as_bytes(addr: FactAddr) -> [int] = addr.bytes;
-
 /// Packs 8 consecutive little-endian bytes from [bs] starting at [off] into a `u64`.
 ///
 /// ## Params

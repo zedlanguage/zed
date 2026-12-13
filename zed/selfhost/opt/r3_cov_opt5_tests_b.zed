@@ -49,9 +49,6 @@ struct Opt5Build { b: ModuleBuilder, ok: bool }
 /// Creates an empty [Opt5Build] with `ok = true`.
 local o5_new() -> Opt5Build = Opt5Build(b: builder_new(), ok: true);
 
-/// Returns the synthetic `Span` used by opt5 test builders.
-local o5_sp() -> Span = span_synthetic();
-
 /// Returns `EdgeFact` typed as `#int`.
 local o5_int() -> EdgeFact = edge_fact_typed(#int);
 
@@ -77,7 +74,7 @@ local o5_func(t: Opt5Build, name: SymId, facts: [EdgeFact], exported: bool) -> (
   FuncId,
   RegionId,
   [ValueId],
-) = match builder_begin_function(t.b, name, o5_specs(facts), exported, o5_sp()) {
+) = match builder_begin_function(t.b, name, o5_specs(facts), exported, span_synthetic()) {
   #err(_) -> (t with { ok = false }, 0, 0, []),
   (b1, fid, rid, ps) -> (t with { b = b1 }, fid, rid, ps),
 };
@@ -107,7 +104,7 @@ local o5_const(t: Opt5Build, rid: RegionId, val: ConstVal, fact: EdgeFact) -> (
   Opt5Build,
   NodeId,
   ValueId,
-) = match builder_emit_const(t.b, rid, val, fact, o5_sp()) {
+) = match builder_emit_const(t.b, rid, val, fact, span_synthetic()) {
   #err(_) -> (t with { ok = false }, 0, 0),
   (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
 };
@@ -117,7 +114,7 @@ local o5_prim(t: Opt5Build, rid: RegionId, op: PrimOp, ins: [ValueId], fact: Edg
   Opt5Build,
   NodeId,
   ValueId,
-) = match builder_emit_prim(t.b, rid, op, ins, fact, o5_sp()) {
+) = match builder_emit_prim(t.b, rid, op, ins, fact, span_synthetic()) {
   #err(_) -> (t with { ok = false }, 0, 0),
   (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
 };
@@ -131,7 +128,16 @@ local o5_lambda(
   rc: int,
   caps: [ValueId],
   fact: EdgeFact,
-) -> (Opt5Build, NodeId, ValueId) = match builder_emit_lambda(t.b, rid, body, pc, rc, caps, fact, o5_sp()) {
+) -> (Opt5Build, NodeId, ValueId) = match builder_emit_lambda(
+  t.b,
+  rid,
+  body,
+  pc,
+  rc,
+  caps,
+  fact,
+  span_synthetic(),
+) {
   #err(_) -> (t with { ok = false }, 0, 0),
   (b1, nid, vid) -> (t with { b = b1 }, nid, vid),
 };

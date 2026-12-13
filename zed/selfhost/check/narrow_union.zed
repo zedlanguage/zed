@@ -13,8 +13,6 @@ import check.s5b_core.env.{TypeEnv, env_push_diag};
 
 import check.s5b_core.env_tx.{env_begin_tx, env_mark_unreachable, env_rollback_tx};
 
-import check.tx.{tx_mark_narrowed_stack_len};
-
 import diag.model.{diag_error, diag_with_repair};
 
 import diag.repair.{repair_single, repair_with_safety};
@@ -130,7 +128,7 @@ narrow_disj_branches(
       while bi < branches.len;
       conj: [(ExprId, bool)] = branches[bi] else #outOfBounds -> [];
       (e0, mark) = env_begin_tx(e);
-      mark_len = tx_mark_narrowed_stack_len(mark);
+      mark_len = mark.narrowed_stack_len;
       e1 = loop ci {
         initial .ec = e0;
         while ci < conj.len && !ec.unreachable;

@@ -116,11 +116,6 @@ local doc_push_node(a: DocArena, node: DocNode, flat_len: int) -> (DocArena, Doc
 /// Mirrors `DocArena::flat_len`.
 doc_flat_len(a: DocArena, id: DocId) -> int = a.flat_lens[id] else #outOfBounds -> 0;
 
-/// Returns the singleton empty document handle.
-///
-/// Mirrors `DocArena::empty`.
-doc_empty(a: DocArena) -> DocId = a.empty_id;
-
 /// Returns the singleton `#line` handle (space when flat, newline + indent when broken).
 ///
 /// Mirrors `DocArena::line`.

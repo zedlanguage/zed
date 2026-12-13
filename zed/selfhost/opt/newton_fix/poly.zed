@@ -30,15 +30,6 @@ struct PolyVar { id: int }
 /// `PolyVar(id: raw)`.
 poly_var_from_u32(raw: int) -> PolyVar = PolyVar(id: raw);
 
-/// Extracts the raw zero-based index of [v] (`PolyVar::to_u32`).
-///
-/// ## Params
-/// - [v]: Variable handle.
-///
-/// ## Returns
-/// `v.id`.
-poly_var_to_u32(v: PolyVar) -> int = v.id;
-
 /// Formats a non-negative integer [n] into a decimal UTF-8 string iteratively.
 ///
 /// ## Params
@@ -336,15 +327,6 @@ poly_system_push_term(sys: PolySystem, var: PolyVar, term: PolyTerm) -> PolySyst
 /// ## Returns
 /// `sys.equations.len`.
 poly_system_num_vars(sys: PolySystem) -> int = sys.equations.len;
-
-/// Returns all equations in [sys] indexed by `PolyVar.id`.
-///
-/// ## Params
-/// - [sys]: Target [PolySystem].
-///
-/// ## Returns
-/// Equation array `[PolyExpr]`.
-poly_system_equations(sys: PolySystem) -> [PolyExpr] = sys.equations;
 
 /// Validates that every [PolyVar] referenced in every term lies in `0..<num_vars`.
 ///

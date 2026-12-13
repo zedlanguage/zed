@@ -38,7 +38,6 @@ import intern.interner.{
   sym_id_cmp,
   sym_id_eq,
   sym_id_from_index,
-  sym_id_index,
   sym_id_raw,
 };
 
@@ -99,7 +98,6 @@ import intern.spelling.rank.{
 
 import intern.spelling.scope.{
   SpellingScope,
-  spelling_scope_as_index,
   spelling_scope_bind,
   spelling_scope_clear,
   spelling_scope_contains,
@@ -129,7 +127,6 @@ import intern.sym_map.{
   sym_map_insert,
   sym_map_is_empty,
   sym_map_iter,
-  sym_map_iter_len,
   sym_map_iter_new,
   sym_map_iter_next,
   sym_map_keys,
@@ -160,7 +157,6 @@ import intern.sym_set.{
   sym_set_is_empty,
   sym_set_is_subset,
   sym_set_iter,
-  sym_set_iter_len,
   sym_set_iter_new,
   sym_set_iter_next,
   sym_set_len,

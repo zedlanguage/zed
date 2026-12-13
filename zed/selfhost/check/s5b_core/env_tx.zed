@@ -20,8 +20,6 @@ import check.tx.{
   tx_begin,
   tx_commit,
   tx_is_active,
-  tx_mark_narrowed_stack_len,
-  tx_mark_refined_stack_len,
   tx_mark_with_stack_lens,
   tx_record,
   tx_rollback,
@@ -67,8 +65,8 @@ local env_tx_tables(env: TypeEnv) -> TxTables = TxTables(
 
 /// Applies restored [TxTables] and stack truncations back onto [env].
 local env_apply_tx_tables(env: TypeEnv, tx: TrialTx, tb: TxTables, mark: TxMark, diag_len: int) -> TypeEnv {
-  n_len = tx_mark_narrowed_stack_len(mark);
-  r_len = tx_mark_refined_stack_len(mark);
+  n_len = mark.narrowed_stack_len;
+  r_len = mark.refined_stack_len;
   d0 = env.diags;
   ns0 = env.narrowed_stack;
   rs0 = env.refined_local_stack;

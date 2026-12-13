@@ -31,7 +31,7 @@ import syntax.ast.dot_assign_arena.{arena_syntax_mode};
 
 import syntax.lexer.string_decode.{PlannedInterpEntry, RawStringSegment, extract_string_segments};
 
-import syntax.parser.core.{Parser, parser_depth, precompute_matching_close, take_planned_segments};
+import syntax.parser.core.{Parser, precompute_matching_close, take_planned_segments};
 
 import syntax.parser.core_cursor.{
   at_eof,
@@ -254,7 +254,7 @@ hole_sub_parser(
   in_block_depth = 0,
   loop_frames = [],
   last_error_pos = #none,
-  depth = parser_depth(p),
+  depth = p.depth,
 };
 
 /// Parses the expression of one `${...}` hole with a sub-parser that shares the arena and interner.

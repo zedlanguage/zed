@@ -33,7 +33,7 @@ import rt.heap_tags.{
   obj_tag_tuple,
 };
 
-import rt.memo.{FactAddr, fact_addr_as_bytes, fact_addr_zero};
+import rt.memo.{FactAddr, fact_addr_zero};
 
 import rt.memo.framing.{framing_tags, push_le_bytes};
 
@@ -174,7 +174,7 @@ kp_fh_addr(h: FactHasher, addr: FactAddr) -> FactHasher = match h {
   FactHasher(use_derive_key:, derive_context:, buf:) -> FactHasher(
     use_derive_key:,
     derive_context:,
-    buf: push_bs(buf.push(framing_tags().digest_tag), fact_addr_as_bytes(addr)),
+    buf: push_bs(buf.push(framing_tags().digest_tag), addr.bytes),
   ),
 };
 

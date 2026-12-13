@@ -103,15 +103,6 @@ stream_plan_executor_new(plan: StreamPlan) -> StreamPlanExecutor
   #err(err) -> #invalidPlan(err),
 };
 
-/// Returns the statistics accumulated by [ex] (Rust `StreamPlanExecutor::stats`).
-///
-/// ## Params
-/// - [ex]: Executor.
-///
-/// ## Returns
-/// Accumulated `StreamEvalStats`.
-stream_plan_executor_stats(ex: StreamPlanExecutor) -> StreamEvalStats = ex.stats;
-
 /// Pushes [incoming] onto the delay ring of stage [stage_idx].
 ///
 /// ## Params

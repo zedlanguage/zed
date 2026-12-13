@@ -135,15 +135,6 @@ struct Deadline { deadline_ns: int }
 /// Constructed [Deadline].
 deadline_at_ns(deadline_ns: int) -> Deadline = Deadline(deadline_ns:);
 
-/// Returns the monotonic deadline timestamp in nanoseconds.
-///
-/// ## Params
-/// - [dl]: Active [Deadline].
-///
-/// ## Returns
-/// Monotonic deadline timestamp.
-deadline_ns_val(dl: Deadline) -> int = dl.deadline_ns;
-
 /// Returns remaining nanoseconds before expiration (`0` once expired).
 ///
 /// ## Params

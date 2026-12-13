@@ -21,7 +21,6 @@ import driver.pipeline.{
   CompiledUnitSummary,
   build_config_new,
   check_zero_leaks,
-  compile_config_uses_prelude,
   run_config_default,
   select_unit_zir_tier,
 };
@@ -180,7 +179,7 @@ probe_wf_pins_and_replay() -> int {
     && match check_blocking_pin_errors([]) { #ok -> true, _ -> false }
     && build_config_new("a.out").strip
     && run_config_default().enable_proof_opts
-    && compile_config_uses_prelude(compile_config_default())
+    && compile_config_default().use_prelude
     && match classify_continue_tier(1, 2, 3, 3) { #ctRecomputeDownstream -> true, _ -> false };
   if pin_ok && rep_ok && rh_ok && pipe_ok then 1 else 0
 }

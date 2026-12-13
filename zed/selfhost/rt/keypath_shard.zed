@@ -27,7 +27,7 @@ import rt.keypath_hash.{
   kp_pvec_items,
 };
 
-import rt.memo.{FactAddr, fact_addr_as_bytes, fact_addr_u64_prefix, fact_addr_zero};
+import rt.memo.{FactAddr, fact_addr_u64_prefix, fact_addr_zero};
 
 import rt.memo.hasher.{fact_domain_value, fact_hasher_finish, fact_hasher_new};
 
@@ -42,8 +42,8 @@ import rt.word.{Word, word_is_scalar, word_unit};
 /// ## Returns
 /// `true` iff `a < b`.
 local addr_lt(a: FactAddr, b: FactAddr) -> bool {
-  ab = fact_addr_as_bytes(a);
-  bb = fact_addr_as_bytes(b);
+  ab = a.bytes;
+  bb = b.bytes;
   loop i {
     initial .decided = false;
     initial .res = false;

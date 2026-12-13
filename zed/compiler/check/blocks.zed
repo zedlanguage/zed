@@ -40,9 +40,6 @@ ty_atom_part(m: int) -> int = bitAnd(m, 7936);
 /// Computes set-theoretic union `a | b`.
 ty_join(a: int, b: int) -> int = bitOr(a, b);
 
-/// Computes set-theoretic intersection `a & b`.
-ty_meet(a: int, b: int) -> int = bitAnd(a, b);
-
 /// Strips bits in [remove] from type bitmask [m].
 ty_strip(m: int, remove: int) -> int = bitAnd(m, bitXor(7967, bitAnd(remove, 7967)));
 

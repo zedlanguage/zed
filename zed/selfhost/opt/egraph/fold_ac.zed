@@ -16,7 +16,7 @@ import opt.egraph.core.{EGraph, eg_add};
 
 import opt.egraph.core_ops.{eg_is_secret_imm};
 
-import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_live_roots, egraph_index_nodes_of};
+import opt.egraph.ematch_vm_ops.{EGraphIndex, egraph_index_nodes_of};
 
 import opt.egraph.fold.{FoldPassResult, class_bool_const, class_int_const};
 
@@ -319,7 +319,7 @@ apply_nary_ac_reductions(
   config: SchedulerConfig,
   report: SaturationReport,
 ) -> FoldPassResult {
-  roots = egraph_index_live_roots(index);
+  roots = index.live_roots;
   res = loop ri {
     initial .g = eg;
     initial .ts = taint;

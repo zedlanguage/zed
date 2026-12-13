@@ -88,15 +88,6 @@ struct CertTermBuilder { terms: [CertNode], slots: [int], max_terms: int }
 /// Empty builder with a 16-slot table.
 ctb_new(max_terms: int) -> CertTermBuilder = CertTermBuilder(terms: [], slots: fill_ints(16, 0), max_terms:);
 
-/// Returns the interned term arena of [b] (`terms()` / `into_terms()`).
-///
-/// ## Params
-/// - [b]: builder to read.
-///
-/// ## Returns
-/// Post-ordered `CertNode` arena.
-ctb_terms(b: CertTermBuilder) -> [CertNode] = b.terms;
-
 /// Finds the slot index holding a term equal to [node], or the first empty slot on its probe chain.
 ///
 /// ## Params

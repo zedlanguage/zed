@@ -18,7 +18,7 @@ import opt.egraph.core.{EGraph, EgIdResult, eg_add, eg_add_secret, eg_find, eg_m
 
 import opt.egraph.core_ac.{eg_add_ac_flattened};
 
-import opt.egraph.core_ops.{eg_equiv, eg_explain_classes, eg_explain_nodes, eg_num_classes, eg_num_nodes};
+import opt.egraph.core_ops.{eg_equiv, eg_explain_classes, eg_explain_nodes, eg_num_nodes};
 
 import opt.egraph.ematch.{EmatchConfig, EmatchProgram, ematch_compile, ematch_config_default};
 
@@ -230,7 +230,7 @@ egraph_mark_secret(eg: EGraph, id: int) -> EGraph = eg_mark_secret(eg, id).eg;
 ///
 /// ## Returns
 /// Tuple `(num_nodes, num_classes)`.
-egraph_counts(eg: EGraph) -> (int, int) = (eg_num_nodes(eg), eg_num_classes(eg));
+egraph_counts(eg: EGraph) -> (int, int) = (eg_num_nodes(eg), eg.num_live_classes);
 
 /// Resolves [id] to its canonical leader with path halving.
 ///

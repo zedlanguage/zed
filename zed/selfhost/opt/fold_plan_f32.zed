@@ -124,15 +124,6 @@ canonical_f32_tree_new(op: (f32, f32) -> f32) -> CanonicalF32Tree = CanonicalF32
   op:,
 );
 
-/// Returns the number of elements pushed into [tree] (`CanonicalF32Tree::len`).
-///
-/// ## Params
-/// - [tree]: Active [CanonicalF32Tree].
-///
-/// ## Returns
-/// Element count stored in `tree.mask`.
-canonical_f32_tree_len(tree: CanonicalF32Tree) -> int = tree.mask;
-
 /// Returns `true` when zero elements have been pushed into [tree] (`CanonicalF32Tree::is_empty`).
 ///
 /// ## Params

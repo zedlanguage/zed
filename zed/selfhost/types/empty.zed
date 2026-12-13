@@ -116,15 +116,6 @@ empty_engine_new(arena: TypeArena) -> EmptyEngine = EmptyEngine(
   saw_conservative: false,
 );
 
-/// Returns the arena the engine was created for.
-///
-/// ## Params
-/// - [eng]: Engine.
-///
-/// ## Returns
-/// The engine's [TypeArena].
-engine_arena(eng: EmptyEngine) -> TypeArena = eng.arena;
-
 /// Decides `ty = never`.
 ///
 /// ## Params

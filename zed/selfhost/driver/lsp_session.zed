@@ -96,28 +96,6 @@ lsp_session_enable_live_patch(
   config = sess.config with { live_patch_cap = patch_cap, live_eval_cap = eval_cap },
 };
 
-/// Returns the prelinked host base image (`compiler_sym_count == 0`).
-///
-/// Mirrors `LspWorkspaceSession::host_image`.
-///
-/// ## Params
-/// - [sess]: Active [LspWorkspaceSession].
-///
-/// ## Returns
-/// [PrelinkedHostImage].
-lsp_session_host_image(sess: LspWorkspaceSession) -> PrelinkedHostImage = sess.host;
-
-/// Returns the live-patch engine for direct inspection.
-///
-/// Mirrors `LspWorkspaceSession::live_engine`.
-///
-/// ## Params
-/// - [sess]: Active [LspWorkspaceSession].
-///
-/// ## Returns
-/// [LivePatchEngine].
-lsp_session_live_engine(sess: LspWorkspaceSession) -> LivePatchEngine = sess.live_engine;
-
 /// Returns the number of currently open workspace units.
 ///
 /// Mirrors `LspWorkspaceSession::open_unit_count`.

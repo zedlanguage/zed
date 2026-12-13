@@ -73,15 +73,6 @@ theorem_seal(prop: ProofExpr, grade: Grade, digest: Digest, law_deps: [LawId]) -
   law_deps:,
 );
 
-/// Returns the verified proposition of [thm] in `O(1)` time.
-///
-/// ## Params
-/// - [thm]: Sealed [Theorem].
-///
-/// ## Returns
-/// Verified [ProofExpr].
-theorem_prop(thm: Theorem) -> ProofExpr = thm.prop;
-
 /// Returns the achieved [Grade] of [thm] in `O(1)` time.
 ///
 /// ## Params
@@ -99,15 +90,6 @@ theorem_grade(thm: Theorem) -> Grade = thm.grade;
 /// ## Returns
 /// Canonical 32-byte `Digest`.
 theorem_digest(thm: Theorem) -> Digest = thm.digest;
-
-/// Returns the sorted, deduplicated law identifiers cited while proving [thm].
-///
-/// ## Params
-/// - [thm]: Sealed [Theorem].
-///
-/// ## Returns
-/// Sorted [LawId] slice.
-theorem_law_deps(thm: Theorem) -> [LawId] = thm.law_deps;
 
 /// Immutable law record managed inside a [LawContext] mirroring `RegisteredLaw`.
 ///

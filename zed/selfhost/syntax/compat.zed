@@ -137,14 +137,3 @@ compat_arena_expr(a: AstArena, id: ExprId) -> Expr | #none = a.exprs[id] else #o
 /// ## Returns
 /// The span, or `#none` when [id] is out of range.
 compat_arena_expr_span(a: AstArena, id: ExprId) -> Span | #none = a.expr_spans[id] else #outOfBounds -> #none;
-
-/// Returns every declaration in source order.
-///
-/// Mirrors `AstArena::decls`.
-///
-/// ## Params
-/// - [a]: Arena.
-///
-/// ## Returns
-/// The declarations.
-compat_arena_decls(a: AstArena) -> [Decl] = a.decls;

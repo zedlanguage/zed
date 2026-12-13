@@ -338,15 +338,6 @@ sym_set_iter_new(s: SymSet) -> SymSetIter {
   SymSetIter(words: s.words, word_idx: 0, current: first, remaining: s.len)
 }
 
-/// Returns the exact number of remaining symbols in [it].
-///
-/// ## Params
-/// - [it]: Iterator state.
-///
-/// ## Returns
-/// Remaining symbol count `it.remaining`.
-sym_set_iter_len(it: SymSetIter) -> int = it.remaining;
-
 /// Advances [it] by one ascending [SymId], returning `(next_iter, SymId | #none)`.
 ///
 /// Mirrors `Iterator::next` for `SymSetIter`.

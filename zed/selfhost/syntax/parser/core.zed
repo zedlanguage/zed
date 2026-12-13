@@ -209,17 +209,6 @@ parser_new_with_arena(
   )
 }
 
-/// Returns the current recursion depth.
-///
-/// Mirrors `Parser::depth`.
-///
-/// ## Params
-/// - [p]: Parser state.
-///
-/// ## Returns
-/// `p.depth`.
-parser_depth(p: Parser) -> int = p.depth;
-
 /// Reports whether the parser runs in `#dotAssign` mode.
 ///
 /// Mirrors `Parser::is_dot_assign` (`parser/dot_bind.rs`).

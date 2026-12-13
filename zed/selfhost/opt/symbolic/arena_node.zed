@@ -208,15 +208,6 @@ mk_node_unary(tag: int, a: int) -> SymNode = sym_node_empty() with { tag = tag, 
 /// Encoded [SymNode].
 mk_node_binary(tag: int, a: int, b: int) -> SymNode = sym_node_empty() with { tag = tag, lhs = a, rhs = b };
 
-/// Returns the canonical discriminant tag (`0..=20`) of [node].
-///
-/// ## Params
-/// - [node]: target [SymNode].
-///
-/// ## Returns
-/// Integer tag matching Rust `SymNode::tag()`.
-sym_node_tag(node: SymNode) -> int = node.tag;
-
 /// Returns `true` iff [tag] denotes a unary symbolic operator.
 ///
 /// ## Params

@@ -137,15 +137,6 @@ work_budget_default() -> WorkBudget = WorkBudget(limit: 4096);
 /// Configured [WorkBudget].
 work_budget_new(limit: int) -> WorkBudget = WorkBudget(limit:);
 
-/// Returns the numeric limit $W$ of [budget].
-///
-/// ## Params
-/// - [budget]: configured [WorkBudget].
-///
-/// ## Returns
-/// Integer cap `budget.limit`.
-work_budget_limit(budget: WorkBudget) -> int = budget.limit;
-
 // --- Proof-Carrying Rewrite Rules (`SymRewriteRule`) ---
 
 /// Sentinel indicating no rewrite rule fired (`None`).

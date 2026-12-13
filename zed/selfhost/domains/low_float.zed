@@ -10,7 +10,7 @@ type OverflowMode = #nonSaturate | #saturate;
 /// NaN encoding rule for a floating-point format.
 type NanPolicy = #ieeeExpAllOnes | #allOnesPayload | #negativeZero0x80 | #scaleAllOnes0xFF | #none;
 
-/// Complete 15-format modern CPU/GPU floating-point spectrum (`docs/TODO.md §6.1`).
+/// Complete 15-format modern CPU/GPU floating-point spectrum (IEEE 754 / OCP MX v1.0 / AMD CDNA3).
 type FloatFormat = #f128
   | #f64
   | #f32

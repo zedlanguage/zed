@@ -3,7 +3,7 @@
 //!
 //! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs
 
-import driver.kernel_port_bridge_host.{VirtualPortHost, host_monotonic_ns_unchecked};
+import driver.kernel_port_bridge_host.{VirtualPortHost};
 
 import driver.kernel_port_bridge_tables.{RtPolicyTable, RtStoreTable, policy_err_to_builtin_atom};
 
@@ -236,7 +236,7 @@ bridge_map_policy_err(br: KernelRtPortBridge, va: ValArena, err: PolicyErr) -> (
 /// Ticks [br]'s [LimitTracker] using the host's unchecked monotonic clock.
 bridge_check_limits(br: KernelRtPortBridge, va: ValArena) -> #ok((KernelRtPortBridge, ValArena))
   | #err((KernelRtPortBridge, ValArena, ValId)) {
-  now_ns = host_monotonic_ns_unchecked(br.host);
+  now_ns = br.host.clock_mono_ns;
   match limit_tracker_tick(br.limits, 1, now_ns, 0, 0) {
     #ok(tr1) -> #ok((br with { limits = tr1 }, va)),
     #err(raw_atom) -> {

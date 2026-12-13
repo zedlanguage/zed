@@ -6,7 +6,6 @@ import rt.port_policy.{
   PolicyErr,
   PolicyError,
   deadline_check,
-  deadline_ns_val,
   manual_clock_advance_ns,
   manual_clock_now_ns,
   policy_err_is_retryable,
@@ -170,9 +169,7 @@ local next_backoff_or_stop(
     delay = backoff_delay_for_attempt(rp.backoff, attempt);
     if has_deadline {
       next_ns = policy_sat_add_u64(now_ns, delay);
-      if next_ns >= deadline_ns_val(dl) { #policyErr(#timeout((deadline_ns_val(dl), next_ns))) } else {
-        delay
-      }
+      if next_ns >= dl.deadline_ns { #policyErr(#timeout((dl.deadline_ns, next_ns))) } else { delay }
     } else { delay }
   }
 }

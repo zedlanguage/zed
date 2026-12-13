@@ -23,7 +23,6 @@ import types.empty.{
   EmptyEngine,
   EngineRes,
   empty_engine_new,
-  engine_arena,
   engine_is_conj_diff_empty,
   engine_is_empty,
   engine_is_subtype,
@@ -76,7 +75,7 @@ checker_new(arena: TypeArena) -> SubtypeChecker = SubtypeChecker(engine: empty_e
 ///
 /// ## Returns
 /// The [TypeArena] the checker was created for.
-checker_arena(ck: SubtypeChecker) -> TypeArena = engine_arena(ck.engine);
+checker_arena(ck: SubtypeChecker) -> TypeArena = ck.engine.arena;
 
 /// Decides `ty = never`.
 ///

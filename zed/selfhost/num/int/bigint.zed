@@ -47,15 +47,6 @@ limbs_norm(xs: [int]) -> [int] {
   if end == xs.len then xs else xs.slice(0, end)
 }
 
-/// Returns `true` when the canonical limb magnitude [xs] equals zero.
-///
-/// ## Params
-/// - [xs]: Canonical limb array.
-///
-/// ## Returns
-/// `true` iff [xs] represents $0$.
-limbs_is_zero(xs: [int]) -> bool = xs.len == 0;
-
 /// Returns `true` when the canonical limb magnitude [xs] is odd.
 ///
 /// ## Params

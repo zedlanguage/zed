@@ -12,7 +12,7 @@ import opt.egraph.analysis.{ConstLattice, EClassData, cl_unknown, eclass_data_em
 
 import opt.egraph.core.{EGraph, EgBoolResult, EgIdResult, EgOptIdResult, eg_find, eg_find_imm};
 
-import opt.egraph.core_map.{enmap_get, enmap_len};
+import opt.egraph.core_map.{enmap_get};
 
 import opt.egraph.node.{ENode, enode_empty};
 
@@ -20,7 +20,7 @@ import opt.egraph.node_limits.{EGraphError, EGraphLimits, eg_err_invalid_node, e
 
 import opt.egraph.node_ops.{enode_canonicalize, enode_canonicalize_imm, enode_validate_children};
 
-import opt.egraph.proof_log.{ProofEdge, ProofStep, pf_edge, pf_edges, pf_explain_path};
+import opt.egraph.proof_log.{ProofEdge, ProofStep, pf_edge, pf_explain_path};
 
 import ds.union_find.{uf_find};
 
@@ -55,15 +55,6 @@ struct EgExplainResult { eg: EGraph, found: bool, steps: [ProofStep], err: EGrap
 
 // --- Read-Only Counters & Accessors ---
 
-/// Returns the active resource limits of [eg].
-///
-/// ## Params
-/// - [eg]: target `EGraph`.
-///
-/// ## Returns
-/// Configured `EGraphLimits`.
-eg_limits(eg: EGraph) -> EGraphLimits = eg.limits;
-
 /// Returns the total number of distinct e-nodes interned in [eg].
 ///
 /// ## Params
@@ -72,15 +63,6 @@ eg_limits(eg: EGraph) -> EGraphLimits = eg.limits;
 /// ## Returns
 /// Total interned `ENode` count.
 eg_num_nodes(eg: EGraph) -> int = eg.raw_nodes.len;
-
-/// Returns the number of currently live canonical equivalence classes in [eg].
-///
-/// ## Params
-/// - [eg]: target `EGraph`.
-///
-/// ## Returns
-/// Live e-class count.
-eg_num_classes(eg: EGraph) -> int = eg.num_live_classes;
 
 /// Returns the total number of e-class slots allocated in [eg].
 ///
@@ -98,16 +80,7 @@ eg_total_classes(eg: EGraph) -> int = eg.classes.len;
 ///
 /// ## Returns
 /// Hashcons table live entry count.
-eg_hashcons_len(eg: EGraph) -> int = enmap_len(eg.hashcons);
-
-/// Returns `true` when congruence invariants of [eg] are up to date (`pending` empty).
-///
-/// ## Params
-/// - [eg]: target `EGraph`.
-///
-/// ## Returns
-/// Cleanliness flag.
-eg_is_clean(eg: EGraph) -> bool = eg.clean;
+eg_hashcons_len(eg: EGraph) -> int = eg.hashcons.len;
 
 // --- Equivalence, Lookup, Secret & Class Queries ---
 
@@ -303,7 +276,7 @@ eg_node_class(eg: EGraph, id: int) -> EgIdResult {
 ///
 /// ## Returns
 /// Chronological `ProofEdge` array.
-eg_proof_edges(eg: EGraph) -> [ProofEdge] = pf_edges(eg.proof_log);
+eg_proof_edges(eg: EGraph) -> [ProofEdge] = eg.proof_log.edges;
 
 /// Returns a specific recorded `ProofEdge` by index [id].
 ///

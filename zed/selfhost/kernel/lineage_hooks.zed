@@ -178,15 +178,6 @@ prov_pop_step(tr: ProvenanceTracker) -> ProvenanceTracker = if tr.active_prefix.
   )
 };
 
-/// Extracts the recorded [LineageMap] (`into_lineage`).
-///
-/// ## Params
-/// - [tr]: [ProvenanceTracker].
-///
-/// ## Returns
-/// [LineageMap] result.
-prov_into_lineage(tr: ProvenanceTracker) -> LineageMap = tr.lineage;
-
 /// Returns the number of recorded provenance events (`provenance_events_recorded`).
 ///
 /// ## Params

@@ -151,17 +151,6 @@ arena_set(a: Arena, id: int, value: int) -> Arena | #none = if id < 0 || id >= a
 /// Contiguous array of stored elements.
 arena_as_slice(a: Arena) -> [int] = a.items;
 
-/// Returns all stored values in deterministic ascending handle order.
-///
-/// Mirrors `Arena::values`.
-///
-/// ## Params
-/// - [a]: Arena to inspect.
-///
-/// ## Returns
-/// Array of all stored values.
-arena_values(a: Arena) -> [int] = a.items;
-
 /// Enumerates `(id, item)` pairs in deterministic ascending handle order (`$O(n)$`).
 ///
 /// Mirrors `Arena::iter_enumerated`.

@@ -28,17 +28,6 @@ struct SymId { raw: int }
 /// `SymId(raw:)`.
 sym_id(raw: int) -> SymId = SymId(raw:);
 
-/// Returns the zero-based dense array index of [id].
-///
-/// Mirrors `SymId::index`.
-///
-/// ## Params
-/// - [id]: Symbol handle.
-///
-/// ## Returns
-/// Zero-based index `id.raw`.
-sym_id_index(id: SymId) -> int = id.raw;
-
 /// Returns the underlying `u32` handle value of [id].
 ///
 /// Mirrors `SymId::raw`.

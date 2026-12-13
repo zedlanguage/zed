@@ -280,15 +280,6 @@ egraph_index_build(eg: EGraph) -> EGraphIndex {
   )
 }
 
-/// Returns all live canonical root `EClassId`s in ascending order.
-///
-/// ## Params
-/// - [index]: snapshot [EGraphIndex].
-///
-/// ## Returns
-/// Ascending root array.
-egraph_index_live_roots(index: EGraphIndex) -> [int] = index.live_roots;
-
 /// Returns deduplicated canonical `ENode`s belonging to live class [root].
 ///
 /// ## Params

@@ -194,9 +194,6 @@ host_file_list(host: VirtualPortHost, dir: Utf8String) -> #ok([Utf8String]) | #e
   #ok(sort_dedup_strs(found))
 };
 
-/// Returns the current unchecked monotonic timestamp in nanoseconds (`monotonic_ns_unchecked`).
-host_monotonic_ns_unchecked(host: VirtualPortHost) -> int = host.clock_mono_ns;
-
 /// Reads `(wall_ns, monotonic_ns)` and advances the deterministic virtual clock by `clock_step_ns`.
 host_clock_now(host: VirtualPortHost) -> #ok((VirtualPortHost, int, int)) | #err(int) = if !host.caps.clock {
   #err(11)

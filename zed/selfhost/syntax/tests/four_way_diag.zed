@@ -10,14 +10,7 @@ import intern.interner.{sym_id};
 
 import span.types.{byte_pos_new, file_id_new, span_new};
 
-import syntax.compat.{
-  Decl,
-  ExprBinary,
-  compat_arena_alloc_decl,
-  compat_arena_alloc_expr,
-  compat_arena_decls,
-  compat_arena_new,
-};
+import syntax.compat.{Decl, ExprBinary, compat_arena_alloc_decl, compat_arena_alloc_expr, compat_arena_new};
 
 import syntax.diag.{SyntaxDiag, syntax_diag_primary_span, syntax_repair_apply, syntax_repair_multi};
 
@@ -85,5 +78,5 @@ four_way_diag_checksum(src: Utf8String) -> int {
   (a2, ex1) = compat_arena_alloc_expr(a1, #int(11), sp_tok);
   (a3, ex2) = compat_arena_alloc_expr(a2, #binary(ExprBinary(op: #add, lhs: ex0, rhs: ex1)), sp_eof);
   (a4, _d0) = compat_arena_alloc_decl(a3, Decl(name: sym_id(0), body: ex2, span: sp_open));
-  fold(d_acc, compat_arena_decls(a4).len)
+  fold(d_acc, a4.decls.len)
 }

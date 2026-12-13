@@ -85,15 +85,6 @@ rule_plan_empty() -> RulePlan = RulePlan(
   var_nodes: [],
 );
 
-/// Returns the raw node anchoring a matched slot (`MatchedPat::anchor`).
-///
-/// ## Params
-/// - [mp]: matched slot.
-///
-/// ## Returns
-/// Anchor `ENodeId`.
-matched_pat_anchor(mp: MatchedPat) -> int = mp.node;
-
 /// Appends every sub-path a matched pattern tree needs to [out].
 ///
 /// ## Params

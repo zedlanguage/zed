@@ -20,7 +20,6 @@ import check.blocks.{
   ty_val_part,
   ty_atom_part,
   ty_join,
-  ty_meet,
   ty_strip,
   ty_is_sub,
   BlockStmt,

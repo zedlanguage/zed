@@ -465,14 +465,8 @@ origin_new(fact_addr: FactAddr, span: Span, source_path: OptKeyPath, kind: Origi
 /// Returns the dynamic [KeyPath] of [origin].
 origin_keypath(origin: Origin) -> KeyPath = origin.fact_addr.dynamic_keypath;
 
-/// Returns the [FactAddr] of [origin].
-origin_fact_addr(origin: Origin) -> FactAddr = origin.fact_addr;
-
 /// Returns the source `Span` of [origin].
 origin_span(origin: Origin) -> Span = origin.span;
-
-/// Returns the immediate upstream source [KeyPath], if any.
-origin_source_keypath(origin: Origin) -> OptKeyPath = origin.source_path;
 
 /// Returns the [OriginKind] of [origin].
 origin_kind(origin: Origin) -> OriginKind = origin.kind;

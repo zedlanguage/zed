@@ -5,7 +5,6 @@ import rt.port_policy.{
   ManualClock,
   PolicyError,
   deadline_check,
-  deadline_ns_val,
   deadline_remaining_ns,
   manual_clock_advance_ns,
   manual_clock_now_ns,
@@ -84,10 +83,10 @@ local finish_hedge(
 ) -> (ManualClock, HedgeOutcome | PolicyError) {
   start = manual_clock_now_ns(clk);
   observed = policy_sat_add_u64(start, elapsed);
-  if has_dl && observed >= deadline_ns_val(dl) {
+  if has_dl && observed >= dl.deadline_ns {
     (
       manual_clock_advance_ns(clk, deadline_remaining_ns(dl, start)),
-      #policyErr(#timeout((deadline_ns_val(dl), observed))),
+      #policyErr(#timeout((dl.deadline_ns, observed))),
     )
   } else { (manual_clock_advance_ns(clk, elapsed), result) }
 }
@@ -189,10 +188,10 @@ hedge_policy_execute_raced(
           #launch -> {
             offset = if fast then p.duration_ns else hp.hedge_after_ns;
             launch = policy_sat_add_u64(start, offset);
-            if has_dl && launch >= deadline_ns_val(dl) {
+            if has_dl && launch >= dl.deadline_ns {
               (
                 manual_clock_advance_ns(clk, deadline_remaining_ns(dl, start)),
-                #policyErr(#timeout((deadline_ns_val(dl), launch))),
+                #policyErr(#timeout((dl.deadline_ns, launch))),
               )
             } else {
               s = secondary();

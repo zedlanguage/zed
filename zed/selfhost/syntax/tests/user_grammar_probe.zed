@@ -46,7 +46,7 @@ import syntax.user_grammar.charset.{
   charset_words,
 };
 
-import syntax.user_grammar.compile_types.{ug_mode, ug_rule_count, ug_rule_id, ug_rule_name};
+import syntax.user_grammar.compile_types.{ug_rule_count, ug_rule_id, ug_rule_name};
 
 import syntax.user_grammar.engine_doc.{join_str_parts};
 
@@ -218,7 +218,7 @@ probe_ug_compile_info(src: Utf8String) -> Utf8String = match ug_compile_spec_ok(
       acc' = acc.push(part);
     }.acc;
     "OK:"
-      ++ grammar_mode_as_str(ug_mode(g))
+      ++ grammar_mode_as_str(g.mode)
       ++ ":n="
       ++ int_to_str(n)
       ++ ":cons="

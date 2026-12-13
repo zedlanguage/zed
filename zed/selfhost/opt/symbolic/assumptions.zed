@@ -333,15 +333,6 @@ binder_assumptions_set(a: BinderAssumptions, var_idx: int, spec: BinderSpec) -> 
   } else { a }
 }
 
-/// Returns all [BinderSpec] entries of [a].
-///
-/// ## Params
-/// - [a]: target [BinderAssumptions].
-///
-/// ## Returns
-/// Array of indexed [BinderSpec]s.
-binder_assumptions_specs(a: BinderAssumptions) -> [BinderSpec] = a.binders;
-
 /// Looks up the [BinderSpec] at index [var_idx], or `#none` when out of bounds.
 ///
 /// ## Params

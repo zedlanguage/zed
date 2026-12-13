@@ -422,15 +422,6 @@ splice_plan_from_inner(inner: PatchPlan) -> SplicePlan {
   SplicePlan(inner: inner with { op_kind = #splice })
 }
 
-/// Returns the underlying [PatchPlan] of [sp] (`SplicePlan::as_patch_plan`).
-///
-/// ## Params
-/// - [sp]: splice plan.
-///
-/// ## Returns
-/// The wrapped [PatchPlan].
-splice_plan_as_patch_plan(sp: SplicePlan) -> PatchPlan = sp.inner;
-
 /// Creates an empty [SplicePlan] with no edits and a zero digest.
 splice_plan_empty(target_kind: PatchTargetKind, key_ty: ZirType, val_ty: ZirType, span: Span) -> SplicePlan {
   SplicePlan(

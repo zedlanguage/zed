@@ -23,7 +23,6 @@ import types.arena.{
   carrier_range,
   carrier_all,
   mask_union,
-  mask_inter,
   mask_compl,
   mask_diff,
   mask_disjoint,

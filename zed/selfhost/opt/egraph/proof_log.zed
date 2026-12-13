@@ -135,15 +135,6 @@ pf_record_merge(pf: ProofForest, lhs: int, rhs: int, lhs_class: int, rhs_class: 
   (pf3, id)
 }
 
-/// Returns all recorded [ProofEdge]s in chronological insertion order.
-///
-/// ## Params
-/// - [pf]: target [ProofForest].
-///
-/// ## Returns
-/// Edge array.
-pf_edges(pf: ProofForest) -> [ProofEdge] = pf.edges;
-
 /// Looks up [ProofEdge] by index [id], returning `(found, edge)`.
 ///
 /// ## Params
