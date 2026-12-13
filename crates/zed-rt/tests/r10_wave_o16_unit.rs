@@ -277,6 +277,11 @@ fn range_unit_stride_and_general_stride_exact_len_and_get() {
     let r2 = heap.alloc_range(10, 5, 1, false).expect("r2");
     let r3 = heap.alloc_range(5, 5, 1, true).expect("r3");
     let r4 = heap.alloc_range(0, 10, 3, false).expect("r4");
+    let r5 = heap.alloc_range(10, 5, 1, true).expect("r5");
+    let r6 = heap.alloc_range(10, 5, 2, true).expect("r6");
+    let r7 = heap.alloc_range(10, 5, 2, false).expect("r7");
+    let r8 = heap.alloc_range(0, 10, -2, true).expect("r8");
+    let r9 = heap.alloc_range(0, 10, -2, false).expect("r9");
     // SAFETY: test exclusively owns RtContext/RtHeap and live Words.
     unsafe {
         assert_eq!(heap.range_len(r1).expect("len r1"), Some(10));
@@ -285,7 +290,10 @@ fn range_unit_stride_and_general_stride_exact_len_and_get() {
         assert_eq!(heap.range_len(r2).expect("len r2"), Some(0));
         assert_eq!(heap.range_len(r3).expect("len r3"), Some(1));
         assert_eq!(heap.range_len(r4).expect("len r4"), Some(4));
-        for r in [r1, r2, r3, r4] {
+        for r in [r5, r6, r7, r8, r9] {
+            assert_eq!(heap.range_len(r).expect("len empty"), Some(0));
+        }
+        for r in [r1, r2, r3, r4, r5, r6, r7, r8, r9] {
             heap.dec_rc(r).expect("dec range");
         }
     }

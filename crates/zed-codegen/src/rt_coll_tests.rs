@@ -791,8 +791,8 @@ fn wave_o16_large_record_heap_pairs_and_rope_bytes_len() {
             crate::rt_atoms::zed_jit_record_make_reuse_owned(
                 c,
                 a,
-                Word::unit().tag,
-                Word::unit().payload,
+                Word::unit().tag(),
+                Word::unit().payload(),
                 bad_inline.as_ptr(),
                 bad_inline.len()
             ),
