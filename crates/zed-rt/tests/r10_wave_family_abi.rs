@@ -13,7 +13,19 @@ use zed_rt::abi::{
     WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontFamily2DCallArgs, WavefrontFamilyEnv,
     zed_rt_wavefront_tiled_2d_family_run,
 };
-use zed_rt::{DEFAULT_STACK_LIMIT, RtContext, Word};
+use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, Word};
+
+fn take_owned(ctx: &RtContext, w: Word) -> Result<OwnedWord, Box<dyn Error>> {
+    // SAFETY: `w` is an owned heap Word allocated on `ctx.heap` with refcount >= 1.
+    Ok(unsafe { OwnedWord::from_raw_word(&ctx.heap, w)? })
+}
+
+fn release_raw(ctx: &mut RtContext, w: Word) -> Result<(), Box<dyn Error>> {
+    let ow = take_owned(ctx, w)?;
+    ctx.heap
+        .release(ow)
+        .map_err(|e| Box::new(e.error) as Box<dyn Error>)
+}
 
 unsafe extern "C" fn col0_linear(i: i64, extras_ptr: *const i64) -> i64 {
     let scale = if extras_ptr.is_null() {
@@ -159,20 +171,12 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() -> Result<
     a1.extras_len = 1;
     a1.flags = WF_FAM_NEEDS_LAST_COL | WF_FAM_HAS_A | WF_FAM_HAS_B | WF_FAM_HAS_B_DEFAULT;
     assert_eq!(run_abi(&mut ctx, &a1), 0);
-    assert_eq!(
-        ctx.heap
-            .inspect_flat_i64_slice(out_row.as_ref(&ctx.heap).ok_or("missing out_row")?)
-            .ok_or("not flat i64")?[4],
-        9
-    );
-    assert_eq!(
-        ctx.heap
-            .inspect_flat_i64_slice(out_col.as_ref(&ctx.heap).ok_or("missing out_col")?)
-            .ok_or("not flat i64")?[3],
-        10
-    );
-    ctx.heap.release(out_row)?;
-    ctx.heap.release(out_col)?;
+    let ow_row = take_owned(&ctx, out_row)?;
+    let ow_col = take_owned(&ctx, out_col)?;
+    assert_eq!(ctx.heap.inspect_flat_i64_slice(ow_row.as_ref())?[4], 9);
+    assert_eq!(ctx.heap.inspect_flat_i64_slice(ow_col.as_ref())?[3], 10);
+    ctx.heap.release(ow_row).map_err(|e| e.error)?;
+    ctx.heap.release(ow_col).map_err(|e| e.error)?;
 
     // 3. Short flat without default fails closed; disp_fail fails closed; unproven huge col0 fails closed
     let scratch2 = ctx.heap.alloc_flat_i64(&[0; 5], 5)?;
@@ -210,7 +214,7 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() -> Result<
     // Same huge col0 succeeds when WF_FAM_UNBOXED_PROVEN is set!
     huge_c.flags = WF_FAM_UNBOXED_PROVEN;
     assert_eq!(run_abi(&mut ctx, &huge_c), 0);
-    ctx.heap.release(out_row)?;
+    release_raw(&mut ctx, out_row)?;
 
     // 4. Boxed ArrayAny + Bytes u8 (with and without default)
     let boxed_row0 = ctx
@@ -242,11 +246,11 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() -> Result<
     ab.flags =
         WF_FAM_HAS_A | WF_FAM_HAS_A_DEFAULT | WF_FAM_HAS_B | WF_FAM_B_IS_U8 | WF_FAM_HAS_B_DEFAULT;
     assert_eq!(run_abi(&mut ctx, &ab), 0);
-    ctx.heap.release(out_row)?;
+    release_raw(&mut ctx, out_row)?;
 
     // Release all owned test inputs and assert zero RC leaks!
     for w in [row0, a_flat, b_short, boxed_row0, boxed_a, bytes_b] {
-        ctx.heap.release(w)?;
+        release_raw(&mut ctx, w)?;
     }
     assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())

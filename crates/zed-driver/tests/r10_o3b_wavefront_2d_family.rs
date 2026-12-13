@@ -34,6 +34,7 @@ use zed_codegen::{
     compute_loop_body_digest, dump_module_clif, dump_wavefront_tiled_2d_clif, emit_module_object,
     eval_wavefront_2d_body_ref, exec_wavefront_tiled_edit_jit,
 };
+use zed_driver::{RunConfig, run_zir_jit};
 use zed_hash::{Digest, FastHashMap};
 use zed_rt::plan_wavefront_hyperplane;
 use zed_stage::build_residual_zir;
