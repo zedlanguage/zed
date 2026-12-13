@@ -1,0 +1,123 @@
+//! Second-pass ISA encoding and ABI unwind regression tests for `zed/backend/abi/`.
+//!
+//! Pure module (`PortCaps = []`). Verifies Wasm32 SLEB128 shadow-stack frame adjustments, AArch64 odd
+//! callee-saved FP register saves/restores (`LDP dN, dN` rejection), Windows ARM64 packed `.pdata` and full
+//! `.xdata` unwind bitfields, and AArch64 DWARF CFI ULEB128 / `DW_CFA_offset_extended` encodings.
+
+import call_frame.{synthesize_call_frame};
+
+import inst_arm64.{ARM_LDP_D_OFF, ARM_LDP_OFF, ARM_LDP_POST, ArmInst, arm64_decode_word, arm64_encode_word};
+
+import seh_cfi.{DW_CFA_DEF_CFA, emit_dwarf_cfi_data, emit_win_arm64_seh, verify_seh_unwind};
+
+import spec.{TARGET_AARCH64_LINUX, TARGET_AARCH64_WINDOWS, TARGET_WASM32_WASI, abi_spec_for_target};
+
+import util.{gi, read_u32_le};
+
+/// Regression test for Bug 1: Wasm32 shadow-stack prologue/epilogue must encode `fb >= 64` with SLEB128.
+reg_bug1_wasm32_sleb_frame(local_bytes: int) -> (int, int, int, int) {
+  match abi_spec_for_target(TARGET_WASM32_WASI) {
+    #invalidTarget -> (-1, -1, -1, -1),
+    spec -> {
+      f = synthesize_call_frame(spec, [], [], local_bytes, 0, true, false);
+      (f.prologue_bytes.len, gi(f.prologue_bytes, 3, -1), gi(f.prologue_bytes, 4, -1), f.epilogue_bytes.len)
+    },
+  }
+} test { 64 -> (8, 192, 0, 9), 128 -> (8, 128, 1, 9) }
+
+/// Regression test for Bug 2: AArch64 must reject `LDP` with `rd == ra` and avoid `LDP dN, dN` for odd FP
+/// saves.
+reg_bug2_arm64_odd_fp_ldp(_k: int) -> (int, int, int, bool, bool) {
+  e_d = arm64_encode_word(
+    ArmInst(op: ARM_LDP_D_OFF, rd: 8, rn: 31, rm: 0, ra: 8, imm: 16, cond: 0, shift: 0),
+  );
+  e_g = arm64_encode_word(
+    ArmInst(op: ARM_LDP_OFF, rd: 19, rn: 31, rm: 0, ra: 19, imm: 16, cond: 0, shift: 0),
+  );
+  e_p = arm64_encode_word(
+    ArmInst(op: ARM_LDP_POST, rd: 29, rn: 31, rm: 0, ra: 29, imm: 16, cond: 0, shift: 0),
+  );
+  match abi_spec_for_target(TARGET_AARCH64_LINUX) {
+    #invalidTarget -> (e_d, e_g, e_p, false, false),
+    spec -> {
+      f = synthesize_call_frame(spec, [19, 20], [8, 9, 10], 32, 0, false, false);
+      n_words = f.epilogue_bytes.len div 4;
+      no_dup = loop i {
+        initial .good = true;
+        while i < n_words && good;
+        w = read_u32_le(f.epilogue_bytes, i * 4);
+        match arm64_decode_word(w) {
+          #decodeError -> {
+            good' = false;
+          },
+          ins -> {
+            if ins.op == ARM_LDP_D_OFF && ins.rd == ins.ra {
+              good' = false;
+            };
+          },
+        };
+      }.good;
+      (e_d, e_g, e_p, f.roundtrip_ok, no_dup)
+    },
+  }
+} test { 0 -> (-1, -1, -1, true, true) }
+
+/// Regression test for Bug 3: Windows ARM64 packed `.pdata` bitfields must not collide with Function Length.
+reg_bug3_win_arm64_packed_pdata(_k: int) -> (bool, bool, int, int, int, int) {
+  match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+    #invalidTarget -> (false, false, -1, -1, -1, -1),
+    spec -> {
+      f = synthesize_call_frame(spec, [19], [8, 9], 32, 0, false, false);
+      w1 = read_u32_le(f.seh.pdata, 4);
+      (
+        f.seh.is_packed_arm64,
+        f.roundtrip_ok,
+        bitAnd(shr(w1, 13), 7),
+        bitAnd(shr(w1, 16), 15),
+        bitAnd(shr(w1, 21), 3),
+        bitAnd(shr(w1, 23), 511),
+      )
+    },
+  }
+} test { 0 -> (true, true, 2, 1, 3, 5) }
+
+/// Regression test for Bug 4: Windows ARM64 `.xdata` `save_regp` and `save_fregp` register-pair packing.
+reg_bug4_win_arm64_xdata_pairs(_k: int) -> (bool, int, int, int, int, int, int) {
+  match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+    #invalidTarget -> (false, -1, -1, -1, -1, -1, -1),
+    spec -> {
+      seh = emit_win_arm64_seh(4096, 64, 8192, 4096, 10, 8, true);
+      ok = !seh.is_packed_arm64 && verify_seh_unwind(spec, seh, 64);
+      // Pair k=1 (x21,x22): (200, 132); pair k=4 (x27,x28): (202, 10); FP pair k=2 (d12,d13): (217, 16).
+      (
+        ok,
+        gi(seh.xdata, 7, -1),
+        gi(seh.xdata, 8, -1),
+        gi(seh.xdata, 13, -1),
+        gi(seh.xdata, 14, -1),
+        gi(seh.xdata, 19, -1),
+        gi(seh.xdata, 20, -1),
+      )
+    },
+  }
+} test { 0 -> (true, 200, 132, 202, 10, 217, 16) }
+
+/// Regression test for Bug 5: AArch64 DWARF CFI ULEB128 CFA offset (`>= 128`) and `DW_CFA_offset_extended`.
+reg_bug5_arm64_dwarf_cfi(_k: int) -> (int, int, int, int, int, int) {
+  match abi_spec_for_target(TARGET_AARCH64_LINUX) {
+    #invalidTarget -> (-1, -1, -1, -1, -1, -1),
+    spec -> {
+      cfi = emit_dwarf_cfi_data(spec, [19], [8], 160);
+      // Bytes 0..3: DW_CFA_DEF_CFA(12), 31, ULEB128(160)=[160, 1]; Bytes 8..10: DW_CFA_offset_extended(5),
+      // ULEB128(72)=72, ULEB128(3)=3.
+      (
+        gi(cfi.cfa_bytes, 0, -1),
+        gi(cfi.cfa_bytes, 2, -1),
+        gi(cfi.cfa_bytes, 3, -1),
+        gi(cfi.cfa_bytes, 8, -1),
+        gi(cfi.cfa_bytes, 9, -1),
+        gi(cfi.cfa_bytes, 10, -1),
+      )
+    },
+  }
+} test { 0 -> (DW_CFA_DEF_CFA, 160, 1, 5, 72, 3) }

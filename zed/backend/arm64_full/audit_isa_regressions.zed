@@ -1,0 +1,34 @@
+//! Second-pass ISA regression test for `zed/backend/arm64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Verifies that `@cryptosafe` `IR_WIPE` zeroes an FP register (`dN`) via
+//! `FMOV dN, xzr` rather than clobbering GPR `xN` with `EOR xN, xN, xN`.
+
+import decode.{decode_word};
+
+import isa_tiers.{gi};
+
+import lower_ctrl.{emit_wipe_inst};
+
+import regalloc.{RegAllocResult};
+
+/// Regression test for Bug 6: `emit_wipe_inst` must emit `FMOV d8, xzr` (`op=50, rd=8, rn=31`) for FP vreg.
+reg_bug6_arm64_wipe_fp(_k: int) -> (int, int, int) {
+  ra = RegAllocResult(
+    vreg_phys: [8, 9],
+    vreg_is_fp: [1, 0],
+    vreg_spill: [-1, -1],
+    callee_gprs: [],
+    callee_fps: [8],
+    spill_slots: 0,
+    out_stack_bytes: 0,
+    spill_base_off: 0,
+    save_gpr_off: 0,
+    save_fp_off: 0,
+    fp_lr_off: 16,
+    frame_bytes: 32,
+    max_live: 2,
+  );
+  ws = emit_wipe_inst([], ra, 1, 0);
+  ins = decode_word(gi(ws, 0, -1));
+  (ins.op, ins.rd, ins.rn)
+} test { 0 -> (50, 8, 31) }

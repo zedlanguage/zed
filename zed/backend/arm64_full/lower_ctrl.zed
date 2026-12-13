@@ -23,7 +23,13 @@ import regalloc.{RegAllocResult};
 /// Extended instruction word buffer.
 emit_wipe_inst(ws: [int], ra: RegAllocResult, vid: int, u0: int) -> [int] {
   tr = gi(ra.vreg_phys, u0, -1);
-  w1 = if tr >= 0 { emit_w(ws, mk_inst(17, tr, tr, tr, 0, 0, 0, 0)) } else {
+  is_fp = gi(ra.vreg_is_fp, u0, 0) != 0;
+  w1 = if tr >= 0 {
+    if is_fp then emit_w(ws, mk_inst(50, tr, 31, 0, 0, 0, 0, 0)) else emit_w(
+      ws,
+      mk_inst(17, tr, tr, tr, 0, 0, 0, 0),
+    )
+  } else {
     off = ra.spill_base_off + gi(ra.vreg_spill, u0, 0) * 8;
     emit_w(ws, mk_inst(29, 31, 31, 0, 0, off, 0, 0))
   };

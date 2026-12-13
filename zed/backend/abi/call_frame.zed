@@ -11,6 +11,7 @@ import inst_arm64.{
   ARM_LDP_D_OFF,
   ARM_LDP_OFF,
   ARM_LDP_POST,
+  ARM_LDR_D_OFF,
   ARM_LDR_OFF,
   ARM_MOVK,
   ARM_MOVZ,
@@ -19,6 +20,7 @@ import inst_arm64.{
   ARM_STP_D_OFF,
   ARM_STP_OFF,
   ARM_STP_PRE,
+  ARM_STR_D_OFF,
   ARM_STR_OFF,
   ARM_SUB_EXT_SP,
   ARM_SUB_IMM,
@@ -326,10 +328,13 @@ local build_arm64_prologue(
     initial .ins = p3;
     while k * 2 < saved_vecs.len;
     v0 = gi(saved_vecs, k * 2, 8);
-    v1 = if k * 2 + 1 < saved_vecs.len then gi(saved_vecs, k * 2 + 1, 9) else v0;
-    ins' = ins.push(
-      ArmInst(op: ARM_STP_D_OFF, rd: v0, rn: 31, rm: 0, ra: v1, imm: fp_base + k * 16, cond: 0, shift: 0),
-    );
+    off = fp_base + k * 16;
+    if k * 2 + 1 < saved_vecs.len {
+      v1 = gi(saved_vecs, k * 2 + 1, 9);
+      ins' = ins.push(ArmInst(op: ARM_STP_D_OFF, rd: v0, rn: 31, rm: 0, ra: v1, imm: off, cond: 0, shift: 0));
+    } else {
+      ins' = ins.push(ArmInst(op: ARM_STR_D_OFF, rd: v0, rn: 31, rm: 0, ra: 0, imm: off, cond: 0, shift: 0));
+    };
   }.ins
 }
 
@@ -345,10 +350,13 @@ local build_arm64_epilogue(
     initial .ins: [ArmInst] = [];
     while k * 2 < saved_vecs.len;
     v0 = gi(saved_vecs, k * 2, 8);
-    v1 = if k * 2 + 1 < saved_vecs.len then gi(saved_vecs, k * 2 + 1, 9) else v0;
-    ins' = ins.push(
-      ArmInst(op: ARM_LDP_D_OFF, rd: v0, rn: 31, rm: 0, ra: v1, imm: fp_base + k * 16, cond: 0, shift: 0),
-    );
+    off = fp_base + k * 16;
+    if k * 2 + 1 < saved_vecs.len {
+      v1 = gi(saved_vecs, k * 2 + 1, 9);
+      ins' = ins.push(ArmInst(op: ARM_LDP_D_OFF, rd: v0, rn: 31, rm: 0, ra: v1, imm: off, cond: 0, shift: 0));
+    } else {
+      ins' = ins.push(ArmInst(op: ARM_LDR_D_OFF, rd: v0, rn: 31, rm: 0, ra: 0, imm: off, cond: 0, shift: 0));
+    };
   }.ins;
   e1 = loop k {
     initial .ins = e0;
@@ -430,10 +438,24 @@ local synth_arm64_frame(
   )
 }
 
+/// Appends canonical signed LEB128 bytes for non-negative [val] onto [buf].
+local push_sleb_pos(buf: [int], val: int) -> [int] = loop t {
+  initial rem = val;
+  initial .out = buf;
+  initial done = false;
+  while !done && t < 6;
+  b7 = bitAnd(rem, 127);
+  nxt = shr(rem, 7);
+  fin = nxt == 0 && b7 < 64;
+  out' = out.push(if fin then b7 else b7 + 128);
+  rem' = nxt;
+  done' = fin;
+}.out;
+
 local synth_wasm_frame(local_bytes: int) -> SynthesizedFrame {
   fb = align_up(local_bytes, 16);
-  p = if fb > 0 then [35, 0, 65, bitAnd(fb, 127), 107, 36, 0] else [];
-  e = if fb > 0 then [35, 0, 65, bitAnd(fb, 127), 106, 36, 0, 15] else [15];
+  p = if fb > 0 then push_sleb_pos([35, 0, 65], fb).push(107).push(36).push(0) else [];
+  e = if fb > 0 then push_sleb_pos([35, 0, 65], fb).push(106).push(36).push(0).push(15) else [15];
   SynthesizedFrame(
     frame_bytes: fb,
     shadow_bytes: 0,

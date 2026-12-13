@@ -187,7 +187,25 @@ step_gc_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> Body
   if gpk < 0 { fail_body(st) } else {
     sub = pk_val(gpk);
     p = pk_pos(gpk);
-    if sub is int[0..=5] { step_gc_struct(bytes, sub, p, end, st, m) } else if sub is int[6..=7, 11..=14] {
+    if sub is int[0..=5] { step_gc_struct(bytes, sub, p, end, st, m) } else if sub == 8 {
+      tpk = read_u32_pk(bytes, p, end);
+      ti = if tpk >= 0 then pk_val(tpk) else -1;
+      npk = if tpk >= 0 && ti < ty_count(m) && ty_kind(m, ti) == 2 then read_u32_pk(
+        bytes,
+        pk_pos(tpk),
+        end,
+      ) else -1;
+      if npk < 0 { fail_body(st) } else {
+        vt = gc_storage_to_val(ty_fld(m, ti, 3, 0));
+        cnt = pk_val(npk);
+        s_lp = loop k {
+          initial .cur = set_pos(st, pk_pos(npk));
+          while k < cnt && cur.ok;
+          cur' = pop_ty(cur, vt, m)[0];
+        }.cur;
+        push_ty(s_lp, enc_ref_nonnull(ti))
+      }
+    } else if sub is int[6..=7, 11..=14] {
       tpk = read_u32_pk(bytes, p, end);
       ti = if tpk >= 0 then pk_val(tpk) else -1;
       if tpk < 0 || ti >= ty_count(m) || ty_kind(m, ti) != 2 { fail_body(st) } else {
