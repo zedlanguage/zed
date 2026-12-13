@@ -127,20 +127,20 @@ cpu_feat_arm_sve2() -> int = shl(1, 39);
 /// Composite capability mask for x86-64-v2+ (SSE2..SSE4.2 + POPCNT + PCLMULQDQ + AES).
 cpu_feat_x86_v2_plus() -> int = 33564687;
 
-/// Composite capability mask for x86-64-v3 (SSE2..FMA3).
-cpu_feat_x86_v3() -> int = 1023;
+/// Composite capability mask for x86-64-v3 (SSE2..FMA3 + SSSE3; psABI `v3` strictly includes `v2`).
+cpu_feat_x86_v3() -> int = 33555455;
 
 /// Composite capability mask for x86-64-v3+ (v3 + SSSE3 + PCLMULQDQ + AES).
 cpu_feat_x86_v3_plus() -> int = 33565695;
 
 /// Composite capability mask for x86-64-v4 (v3 + AVX-512F + AES-NI + PCLMULQDQ, without SHA-NI).
-cpu_feat_x86_v4() -> int = 12287;
+cpu_feat_x86_v4() -> int = 33566719;
 
 /// Composite capability mask for x86-64-v4+ (v3+ + full AVX-512 + GFNI + VAES + VPCLMULQDQ).
 cpu_feat_x86_v4_plus() -> int = bitOr(bitOr(cpu_feat_x86_v3_plus(), cpu_feat_avx512f()), shl(8191, 26));
 
 /// Composite capability mask for x86-64 crypto tier (v3 + AES + SHA + PCLMULQDQ, no AVX-512).
-cpu_feat_x86_crypto() -> int = 15359;
+cpu_feat_x86_crypto() -> int = 33569791;
 
 /// Composite capability mask for AArch64 crypto tier (NEON..ARM_DOTPROD).
 cpu_feat_aarch64_crypto() -> int = 1032192;

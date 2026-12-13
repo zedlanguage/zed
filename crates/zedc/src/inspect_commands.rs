@@ -79,7 +79,7 @@ pub(crate) struct InspectArgs {
     /// Emit deterministic JSON instead of concise plain text.
     #[arg(long)]
     pub(crate) json: bool,
-    /// Optional comma-separated CPU tiers (`baseline,v3`, `baseline,v3,v4`, `multi`).
+    /// Optional comma-separated CPU tiers (`baseline,v3`, `baseline,v3+,v4+`, `multi`).
     #[arg(long)]
     pub(crate) cpu_tiers: Option<String>,
 }

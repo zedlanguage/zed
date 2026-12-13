@@ -318,3 +318,36 @@ fn ssa_vec_backends_cryptosafe_simd_approx_and_valid_gated_compiles() -> TestRes
     );
     Ok(())
 }
+
+#[test]
+fn quant_pshufb_gate_requires_ssse3_bit_not_sse41_proxy() {
+    use super::{quant_isa_gate_ok, validate_quant_isa_gate};
+    use crate::intrinsics::{TargetIntrinsicLowering, target_intrinsic_lowering};
+    use crate::quant_simd::LutQuantFormat;
+    use zed_zir::{IntrinsicId, TargetArch};
+    let lut = QuantKernelOp::QuantLutDot {
+        format: LutQuantFormat::I4,
+    };
+    // Negative control: SSE4.1 without SSSE3 was previously accepted as a `pshufb` proxy.
+    let sse41_only = cpu_feat::SSE2 | cpu_feat::SSE41;
+    assert!(!quant_isa_gate_ok(lut, sse41_only));
+    assert!(validate_quant_isa_gate(lut, sse41_only).is_err());
+    for mask in [
+        cpu_feat::SSE2 | cpu_feat::SSSE3,
+        cpu_feat::X86_V3,
+        cpu_feat::X86_V4,
+    ] {
+        assert!(quant_isa_gate_ok(lut, mask));
+        assert!(validate_quant_isa_gate(lut, mask).is_ok());
+    }
+    let swz =
+        |mask| target_intrinsic_lowering(TargetArch::X86_64, mask, IntrinsicId::SimdSwizzleU8x16);
+    assert!(matches!(
+        swz(cpu_feat::X86_V3),
+        TargetIntrinsicLowering::NativeInst {
+            clif_mnemonic: "pshufb",
+            ..
+        }
+    ));
+    assert_eq!(swz(sse41_only), TargetIntrinsicLowering::FallbackToZedBody);
+}

@@ -87,7 +87,7 @@ pub struct MultiTierOracleReport {
     pub vector_plans: Vec<TierVectorPlan>,
 }
 
-/// Parses a CLI `--cpu-tiers` value (e.g. `"baseline,v3"`, `"baseline,v3,v4"`, `"multi"`)
+/// Parses a CLI `--cpu-tiers` value (e.g. `"baseline,v3"`, `"baseline,v3+,v4+"`, `"multi"`)
 /// for the current host [`TargetArch`].
 pub fn parse_cpu_tiers_flag(spec: &str) -> Result<Vec<CpuTierSpec>, DriverError> {
     CpuTierSpec::parse_tier_list(spec, TargetArch::host()).map_err(DriverError::Runtime)

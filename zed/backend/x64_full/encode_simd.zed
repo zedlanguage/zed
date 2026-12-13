@@ -33,6 +33,8 @@ import inst.{
   OP_VXORPD,
   OP_XORPD,
   X64Inst,
+  evex_inst_ll,
+  evex_inst_ok,
 };
 
 /// Returns `true` iff [r] is a valid x86-64 register index in `0..=15`.
@@ -125,14 +127,27 @@ local emit_vex(buf: [int], reg: int, vvvv: int, rm: int, map: int, w: int, l: in
   }
 }
 
-/// Emits canonical 4-byte (`0x62`) EVEX prefix (`z=0, b=0, aaa=0`, `0..=15`).
-local emit_evex(buf: [int], reg: int, vvvv: int, rm: int, mmm: int, w: int, pp: int, ll: int) -> [int] {
+/// Emits canonical 4-byte (`0x62`) EVEX prefix with orthogonal lane width and opmask predication.
+///
+/// `P2 = z << 7 | LL << 5 | b << 4 | V' << 3 | aaa` with `b = 0` and `V' = 1` (registers `0..=15`), where
+/// [pred] packs `aaa + 8 * z`; 128/256-bit `AVX512VL` predication never implies 512-bit `LL = 2`.
+local emit_evex(
+  buf: [int],
+  reg: int,
+  vvvv: int,
+  rm: int,
+  mmm: int,
+  w: int,
+  pp: int,
+  ll: int,
+  pred: int,
+) -> [int] {
   r_inv = 1 - shr(reg, 3);
   b_inv = 1 - shr(rm, 3);
   v_inv = 15 - bitAnd(vvvv, 15);
   p0 = r_inv * 128 + 64 + b_inv * 32 + 16 + mmm;
   p1 = w * 128 + v_inv * 8 + 4 + pp;
-  p2 = ll * 32 + 8;
+  p2 = shr(pred, 3) * 128 + ll * 32 + 8 + bitAnd(pred, 7);
   buf.push(98).push(p0).push(p1).push(p2)
 }
 
@@ -220,14 +235,26 @@ enc_simd_ext(buf: [int], i: X64Inst) -> [int] | #invalidInst {
     emit_vex(buf, i.dst, i.src, i.src2, 1, 0, 0, 1).push(87).push(calc_modrm_rr(i.dst, i.src2))
   } else if op == OP_VFMADD213SD {
     emit_vex(buf, i.dst, i.src, i.src2, 2, 1, 0, 1).push(169).push(calc_modrm_rr(i.dst, i.src2))
-  } else if op == OP_VGF2P8AFFINEQB {
-    if i.imm < 0 || i.imm > 255 then #invalidInst else emit_evex(buf, i.dst, i.src, i.src2, 3, 1, 1, 0)
-      .push(206)
-      .push(calc_modrm_rr(i.dst, i.src2))
-      .push(i.imm)
-  } else if op == OP_VPERMB {
-    emit_evex(buf, i.dst, i.src, i.src2, 2, 0, 1, 0).push(141).push(calc_modrm_rr(i.dst, i.src2))
-  } else if op == OP_VPDPBUSD_ZMM {
-    emit_evex(buf, i.dst, i.src, i.src2, 2, 0, 1, 2).push(80).push(calc_modrm_rr(i.dst, i.src2))
-  } else { #invalidInst }
+  } else if op < OP_VGF2P8AFFINEQB || op > OP_VPDPBUSD_ZMM || !evex_inst_ok(i) { #invalidInst } else {
+    ll = evex_inst_ll(i);
+    if op == OP_VGF2P8AFFINEQB {
+      if i.imm < 0 || i.imm > 255 then #invalidInst else emit_evex(
+        buf,
+        i.dst,
+        i.src,
+        i.src2,
+        3,
+        1,
+        1,
+        ll,
+        i.cc,
+      )
+        .push(206)
+        .push(calc_modrm_rr(i.dst, i.src2))
+        .push(i.imm)
+    } else {
+      opc = if op == OP_VPERMB then 141 else 80;
+      emit_evex(buf, i.dst, i.src, i.src2, 2, 0, 1, ll, i.cc).push(opc).push(calc_modrm_rr(i.dst, i.src2))
+    }
+  }
 }

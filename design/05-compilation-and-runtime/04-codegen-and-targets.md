@@ -233,12 +233,12 @@ Every backend (`cranelift`, `pure-zed` x86-64/AArch64, `wami`, `mlir-llvm`, `gpu
 - **x86-64 (Intel & AMD):**
   - `baseline` (SSE2, 128-bit),
   - `v2+` (Lemire extended v2: SSE2, SSSE3, SSE4.1, SSE4.2, POPCNT, PCLMULQDQ, AES-NI; 128-bit),
-  - `v3` (SSE2, SSE4.1, SSE4.2, POPCNT, LZCNT, BMI1, BMI2, AVX, AVX2, FMA; 256-bit),
+  - `v3` (SSE2, SSSE3, SSE4.1, SSE4.2, POPCNT, LZCNT, BMI1, BMI2, AVX, AVX2, FMA — psABI `v3` strictly includes `v2`, hence `SSSE3`; 256-bit),
   - `v3+` (Lemire extended v3: `v3` + SSSE3, PCLMULQDQ, AES-NI — excluding `SHA`, which is probed independently; 256-bit),
   - `crypto` (`v3` + AES-NI, SHA, PCLMULQDQ; 256-bit),
-  - `v4` (`X86_V4 = X86_V3 | AVX512F | AES | PCLMULQDQ` — excluding `SHA`, which is probed independently and included in `crypto`; 512-bit),
-  - `v4+` (`X86_V4_PLUS`: Lemire extended v4 = `X86_V3_PLUS` + AVX-512 `{F, BW, CD, DQ, VL, VBMI, VBMI2, BITALG, VPOPCNTDQ, VNNI, IFMA}`, GFNI, VAES, VPCLMULQDQ — excluding `SHA`, which is probed independently so Ice Lake / Zen 4 / Sapphire Rapids machines without or with `SHA` never lose `v4+` vector acceleration; 512-bit).
-  - Dispatched strictly by **ISA feature bits** (never CPU vendor strings); `--cpu-tiers multi` expands to `baseline,v3,v4`.
+  - `v4` (`X86_V4 = X86_V3 | AVX512F | AES | PCLMULQDQ` — excluding `SHA`, which is probed independently and included in `crypto`; **256-bit**: bare Skylake-X AVX-512F never auto-vectorizes at 512 bits, avoiding license-based frequency downclocking; masked 128/256-bit EVEX (`AVX512F | AVX512VL`) remains legal),
+  - `v4+` (`X86_V4_PLUS`: Lemire extended v4 = `X86_V3_PLUS` + AVX-512 `{F, BW, CD, DQ, VL, VBMI, VBMI2, BITALG, VPOPCNTDQ, VNNI, IFMA}`, GFNI, VAES, VPCLMULQDQ — excluding `SHA`, which is probed independently so Ice Lake / Zen 4 / Sapphire Rapids machines without or with `SHA` never lose `v4+` vector acceleration; 512-bit — the **sole** x86-64 512-bit auto-vectorization target).
+  - Dispatched strictly by **ISA feature bits** (never CPU vendor strings); `--cpu-tiers multi` expands to `baseline,v3+,v4+` (128/256/512-bit). `simd.swizzle_u8x16` (`pshufb`) is gated on `SSSE3`.
 - **ARM / AArch64:** ARMv7 `softfp` (no FPU, integer/CORDIC fallback) + `vfpv4-neon` (hardware FPU + NEON); AArch64 `baseline` (ASIMD/NEON) + `crypto` (`AARCH64_CRYPTO = NEON | ARM_CRC32 | ARM_AES | ARM_SHA2 | ARM_PMULL | ARM_DOTPROD`; 128-bit) + `sve2` (`AARCH64_SVE2 = AARCH64_CRYPTO | ARM_SVE2`, bit `1 << 39`, 256-bit nominal EVL predication; `--cpu-tiers multi` expands to `baseline,crypto`).
 - **WebAssembly (`wasm32`):** `baseline` (64-bit scalar) + `simd128` (`--cpu-tiers multi` expands to `baseline,simd128`).
 - **RISC-V (`riscv64`):** `rv64imac` (no FPU) + `rv64gc_zbb_zkt` (hardware F/D FPU + bitmanip + constant-time `Zkt`; `--cpu-tiers multi` expands to `rv64imac,rv64gc_zbb_zkt`).

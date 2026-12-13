@@ -1,0 +1,153 @@
+//! Zero-setup-noise scaling benchmark builders and runners for the pure-Zed post-link `MOp` certificate
+//! checker (`zed/backend/mop_verify/`).
+//!
+//! Every `mv_bench_build_*` helper runs outside the `zed-benchkit` measured closure; every `mv_bench_run_*`
+//! helper executes strictly the algorithm under test (`cert_lower_a64 + mop_check`,
+//! `cert_lower_x64 + ct_infer_hints + ct_check`, and `cert_encode + cert_decode`) with zero setup/teardown
+//! noise. Pure module (`PortCaps = []`).
+
+import a64.{A64_LDR, A64_RET, A64_STR, a64_encode, a64_inst};
+
+import check.{MopHints, PtrFact, mop_check};
+
+import ct.{ct_check, ct_infer_hints};
+
+import mop.{MOp, cert_decode, cert_encode, mk_mop, mops_eq};
+
+import pipeline.{cert_lower_a64, cert_lower_x64};
+
+import x64.{X64_CMOVCC, X64_CMP_RR, X64_LOAD, X64_RET, X64_STORE, x64_encode_into, x64_inst};
+
+/// Pre-built AArch64 `.text` word buffer and matching untrusted [MopHints] for memory-safety scaling.
+///
+/// ## Fields
+/// - [words]: Linked 32-bit AArch64 instruction words.
+/// - [hints]: Untrusted per-PC pointer facts and liveness masks.
+struct BenchA64Case { words: [int], hints: MopHints }
+
+/// Builds a valid [n]-instruction AArch64 `.text` stream (`n >= 2`) and matching untrusted [MopHints].
+///
+/// ## Params
+/// - [n]: Instruction count (`>= 2`).
+///
+/// ## Returns
+/// Populated [BenchA64Case] ready for [mv_bench_run_a64_check].
+mv_bench_build_a64_check(n: int) -> BenchA64Case {
+  count = max(n, 2);
+  st = loop i {
+    initial .words: [int] = [];
+    initial .facts: [PtrFact] = [];
+    initial .live: [int] = [];
+    while i < count;
+    is_last = i + 1 == count;
+    off = i mod 8 * 8;
+    inst = if is_last then a64_inst(A64_RET, 0, 0, 0, 0, 0) else if i mod 2 == 0 then a64_inst(
+      A64_LDR,
+      1,
+      0,
+      0,
+      off,
+      0,
+    ) else a64_inst(A64_STR, 1, 0, 0, off, 0);
+    w = match a64_encode(inst) { #invalidInst -> -1, v -> v };
+    words' = words.push(w);
+    facts' = if is_last then facts else facts.push(
+      PtrFact(pc: i, reg: 0, region: 0, lo: 0, hi: 0, md: 0, res: 0),
+    );
+    live' = live.push(1);
+  };
+  BenchA64Case(
+    words: st.words,
+    hints: MopHints(region_lens: [64], facts: st.facts, live: st.live, callee_saved: 0),
+  )
+}
+
+/// Runs `cert_lower_a64` + `mop_check` on a pre-built [BenchA64Case] (`O(n log n)`).
+///
+/// ## Params
+/// - [c]: Pre-built AArch64 program and hints.
+///
+/// ## Returns
+/// Positive `accesses * 100000 + edges` digest on certification success, or `-1` on failure.
+mv_bench_run_a64_check(c: BenchA64Case) -> int = match cert_lower_a64(c.words) {
+  #decodeError -> -1,
+  prog -> match mop_check(prog, c.hints) {
+    #hintError -> -1,
+    #boundsFault -> -1,
+    #uafFault -> -1,
+    #alignFault -> -1,
+    #cfgError -> -1,
+    #hintMismatch -> -1,
+    r -> r.accesses * 100000 + r.edges,
+  },
+};
+
+/// Builds a valid constant-time x86-64 `.text` byte stream of [blocks] 4-instruction `@cryptosafe` blocks
+/// (`load`/`cmp`/`cmovcc`/`store`) followed by `ret`.
+///
+/// ## Params
+/// - [blocks]: Number of 4-instruction blocks (`>= 1`).
+///
+/// ## Returns
+/// Linked x86-64 machine-code byte buffer ready for [mv_bench_run_x64_ct].
+mv_bench_build_x64_ct(blocks: int) -> [int] {
+  count = max(blocks, 1);
+  empty: [int] = [];
+  body = loop i {
+    initial .buf: [int] = [];
+    while i < count;
+    off = i mod 7 * 8;
+    b0 = x64_encode_into(buf, x64_inst(X64_LOAD, 3, 0, 0, 0, off, 0)) else #invalidInst -> empty;
+    b1 = x64_encode_into(b0, x64_inst(X64_CMP_RR, 1, 5, 0, 0, 0, 0)) else #invalidInst -> empty;
+    b2 = x64_encode_into(b1, x64_inst(X64_CMOVCC, 6, 1, 0, 0, 0, 12)) else #invalidInst -> empty;
+    buf' = x64_encode_into(b2, x64_inst(X64_STORE, 6, 0, 0, 0, off + 8, 0)) else #invalidInst -> empty;
+  }.buf;
+  x64_encode_into(body, x64_inst(X64_RET, 0, 0, 0, 0, 0, 0)) else #invalidInst -> empty
+}
+
+/// Runs `cert_lower_x64` + `ct_infer_hints` + `ct_check` on a pre-built x86-64 byte stream (`O(n log n)`).
+///
+/// ## Params
+/// - [code]: Linked x86-64 machine-code bytes.
+///
+/// ## Returns
+/// Positive `mops * 10000 + secret_selects` digest on certification success, or `-1` on failure.
+mv_bench_run_x64_ct(code: [int]) -> int = match cert_lower_x64(code) {
+  #decodeError -> -1,
+  prog -> {
+    h = ct_infer_hints(prog, 2);
+    match ct_check(prog, h, 2) {
+      #hintError -> -1,
+      #ctViolation -> -1,
+      #cfgError -> -1,
+      #hintMismatch -> -1,
+      r -> r.mops * 10000 + r.secret_selects,
+    }
+  },
+};
+
+/// Builds a deterministic list of [n] varied [MOp] entries for certificate codec scaling.
+///
+/// ## Params
+/// - [n]: Number of micro-ops.
+///
+/// ## Returns
+/// Micro-op list ready for [mv_bench_run_cert_roundtrip].
+mv_bench_build_cert(n: int) -> [MOp] = loop i {
+  initial .out: [MOp] = [];
+  while i < n;
+  imm = i * 2654435761 mod 2000003 - 1000001;
+  out' = out.push(mk_mop(i mod 9, i mod 31, -1, i mod 29, imm, i mod 6));
+}.out;
+
+/// Runs canonical `cert_encode` + `cert_decode` + equality check on pre-built micro-ops (`O(n)`).
+///
+/// ## Params
+/// - [ms]: Pre-built micro-op list.
+///
+/// ## Returns
+/// Encoded byte count on exact round-trip match, or `-1` on mismatch.
+mv_bench_run_cert_roundtrip(ms: [MOp]) -> int {
+  bytes = cert_encode(ms);
+  match cert_decode(bytes) { #certError -> -1, d -> if mops_eq(d, ms) then bytes.len else -1 }
+}

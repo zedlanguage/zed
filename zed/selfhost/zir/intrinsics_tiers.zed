@@ -13,7 +13,6 @@ import zir.intrinsics.{
   cpu_feat_arm_sve2,
   cpu_feat_arm_vfpv4_neon,
   cpu_feat_avx2,
-  cpu_feat_avx512f,
   cpu_feat_dit_doit,
   cpu_feat_neon,
   cpu_feat_rv64gc_zbb_zkt,
@@ -230,6 +229,8 @@ local cpu_tier_new_tier(
 
 /// Resolves one named tier slug [name] for [arch], or returns `#err(msg)`.
 ///
+/// `v4+` is the sole x86-64 512-bit tier; bare Skylake-X `v4` uses 256-bit vectors (no downclocking).
+///
 /// ## Params
 /// - [name]: Tier slug (`"baseline"`, `"v3"`, `"v4"`, `"crypto"`, `"simd128"`, ...).
 /// - [arch]: Target architecture family.
@@ -245,7 +246,7 @@ cpu_tier_from_name(name: Utf8String, arch: TargetArch) -> CpuTierSpec | #err(Utf
         cpu_tier_new_tier("v3+", arch, cpu_feat_x86_v3_plus(), 256, true)
       } else if t == "crypto" {
         cpu_tier_new_tier("crypto", arch, cpu_feat_x86_crypto(), 256, true)
-      } else if t == "v4" { cpu_tier_new_tier("v4", arch, cpu_feat_x86_v4(), 512, true) } else if t == "v4+" {
+      } else if t == "v4" { cpu_tier_new_tier("v4", arch, cpu_feat_x86_v4(), 256, true) } else if t == "v4+" {
         cpu_tier_new_tier("v4+", arch, cpu_feat_x86_v4_plus(), 512, true)
       } else { #err("unknown CPU tier `" ++ t ++ "` for " ++ target_arch_debug(arch)) },
       #aarch64 -> if t == "crypto" {
@@ -291,7 +292,7 @@ local split_comma(s: Utf8String) -> [Utf8String] {
 }
 
 /// Parses a comma-separated `--cpu-tiers` specification (or `"multi"`), always placing
-/// `cpu_tier_baseline(arch)` at index `0` and deduplicating by name.
+/// `cpu_tier_baseline(arch)` at index `0` and deduplicating by name (x86-64 `"multi"` is `baseline,v3+,v4+`).
 ///
 /// ## Params
 /// - [spec]: Raw tier list string.
@@ -303,7 +304,7 @@ cpu_tier_parse_tier_list(spec: Utf8String, arch: TargetArch) -> [CpuTierSpec] | 
   raw = trim_unicode(spec);
   expanded = if raw == "multi" {
     match arch {
-      #x86_64 -> "baseline,v3,v4",
+      #x86_64 -> "baseline,v3+,v4+",
       #aarch64 -> "baseline,crypto",
       #armSoftfp -> "softfp,vfpv4-neon",
       #wasm32 -> "baseline,simd128",
@@ -345,6 +346,8 @@ cpu_tier_parse_tier_list(spec: Utf8String, arch: TargetArch) -> [CpuTierSpec] | 
 
 /// Builds a [CpuTierSpec] directly from a probed host capability [mask].
 ///
+/// x86-64 selects 512-bit only for the full `X86_V4_PLUS` mask (never bare Skylake-X `AVX512F`).
+///
 /// ## Params
 /// - [arch]: Host architecture family.
 /// - [mask]: Probed ISA capability bitmask.
@@ -352,10 +355,11 @@ cpu_tier_parse_tier_list(spec: Utf8String, arch: TargetArch) -> [CpuTierSpec] | 
 /// ## Returns
 /// Host [CpuTierSpec] named `"host"`.
 cpu_tier_from_host_mask(arch: TargetArch, mask: int) -> CpuTierSpec {
+  v4p = cpu_feat_x86_v4_plus();
   width = match arch {
-    #x86_64 -> if bitAnd(mask, cpu_feat_avx512f()) != 0 { 512 } else if bitAnd(mask, cpu_feat_avx2()) != 0 {
-      256
-    } else { 128 },
+    #x86_64 -> if bitAnd(mask, v4p) == v4p { 512 } else if bitAnd(mask, cpu_feat_avx2()) != 0 { 256 } else {
+      128
+    },
     #aarch64 -> if bitAnd(mask, cpu_feat_arm_sve2()) != 0 then 256 else 128,
     #wasm32 -> 128,
     #armSoftfp -> if bitAnd(mask, cpu_feat_arm_vfpv4_neon()) != 0 then 128 else 64,

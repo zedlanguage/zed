@@ -123,7 +123,8 @@ fn isa_supports_req_mask(isa: &dyn cranelift_codegen::isa::TargetIsa, req_mask: 
     };
     use zed_zir::cpu_feat;
     let check = |bit: u64, flag: &str| (req_mask & bit) == 0 || has_flag(flag);
-    check(cpu_feat::SSE41, "has_sse41")
+    check(cpu_feat::SSSE3, "has_ssse3")
+        && check(cpu_feat::SSE41, "has_sse41")
         && check(cpu_feat::SSE42, "has_sse42")
         && check(cpu_feat::POPCNT, "has_popcnt")
         && check(cpu_feat::LZCNT, "has_lzcnt")

@@ -241,7 +241,8 @@ local or_bits(bits: [int]) -> int = loop i {
 cpu_tier_masks() -> CpuTierMasks {
   b = cpu_feat_bits();
   v2p = or_bits([b.sse2, b.ssse3, b.sse41, b.sse42, b.popcnt, b.pclmulqdq, b.aes]);
-  v3 = or_bits([b.sse2, b.sse41, b.sse42, b.popcnt, b.lzcnt, b.bmi1, b.bmi2, b.avx, b.avx2, b.fma]);
+  // psABI `x86-64-v3` strictly includes `v2`, hence `SSSE3`.
+  v3 = or_bits([b.sse2, b.ssse3, b.sse41, b.sse42, b.popcnt, b.lzcnt, b.bmi1, b.bmi2, b.avx, b.avx2, b.fma]);
   v3p = or_bits([v3, b.ssse3, b.pclmulqdq, b.aes]);
   v4 = or_bits([v3, b.avx512f, b.aes, b.pclmulqdq]);
   v4p = or_bits(

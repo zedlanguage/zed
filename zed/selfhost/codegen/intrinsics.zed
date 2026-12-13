@@ -96,7 +96,7 @@ local lowering_x86_64(mask: int, id: IntrinsicId) -> TargetIntrinsicLowering {
     #cryptoClmul -> make_lowering(mask, req, "pclmulqdq", ct, true),
     #bytesMemchr -> make_lowering(mask, req, "vpcmpeqb", ct, false),
     #bytesUtf8Validate -> make_lowering(mask, req, "vpshufb", ct, false),
-    #simdSwizzleU8x16 -> make_lowering(mask, req, "swizzle", ct, true),
+    #simdSwizzleU8x16 -> make_lowering(mask, req, "pshufb", ct, true),
     #simdDotI8 -> make_lowering(mask, req, "vpmaddubsw", ct, true),
   }
 }

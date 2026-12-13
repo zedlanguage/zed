@@ -678,7 +678,7 @@ fn r9_04b_selfhost_e2e_rust_vs_zed_differential_parity_all_4_subsystems() -> Tes
     )?;
     for (spec_str, mask, exp_tiers) in [
         ("baseline,v3", cpu_feat::X86_V3_PLUS, 2_i64),
-        ("baseline,v3,v4", cpu_feat::X86_V4, 3_i64),
+        ("multi", cpu_feat::X86_V4_PLUS, 3_i64),
     ] {
         let rust_tiers = CpuTierSpec::parse_tier_list(spec_str, TargetArch::X86_64)?;
         assert_eq!(rust_tiers.len() as i64, exp_tiers);

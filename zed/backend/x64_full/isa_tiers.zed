@@ -76,6 +76,8 @@ import inst.{
   OP_XORPD,
   OP_XOR_RI,
   OP_XOR_RR,
+  X64Inst,
+  evex_inst_ll,
 };
 
 // --- 1. ISA Capability Bitmasks (Mirrors `zed_zir::intrinsics::cpu_feat`) ---
@@ -341,4 +343,52 @@ isa_o1_tier_doit_probe(n: int) -> int {
   doit = if isa_inst_is_doit_safe(op) then 1 else 0;
   sha = if isa_has_sha(mask) then 1 else 0;
   tier * 64 + vl * 32 + zmm * 16 + doit * 8 + sha
+}
+
+// --- 4. Decoupled EVEX Lane Width vs Opmask Predication Gating ---
+
+/// Returns the ISA features required by EVEX lane width [ll] (`0` = 128, `1` = 256, `2` = 512), independently
+/// of opmask predication [masked] (`{k1..k7}` / `{z}`).
+///
+/// 128/256-bit EVEX (masked or not) needs only `AVX512F | AVX512VL`, so Skylake-X (`TIER_V4_SKYLAKE_MASK`)
+/// keeps predicated VL lowering at full clock; only 512-bit ZMM (`LL = 2`) requires the full `v4+` mask.
+/// Opmask registers belong to `AVX512F`, which every lane width already requires.
+///
+/// ## Params
+/// - [ll]: EVEX `LL` lane-width field.
+/// - [masked]: `true` when the instruction is opmask-predicated (`aaa != 0`).
+///
+/// ## Returns
+/// Required capability bitmask, or `-1` (unsatisfiable) for reserved `LL = 3` / out-of-range values.
+isa_evex_req_features(ll: int, masked: bool) -> int {
+  vl = bitOr(FEAT_AVX512F, FEAT_AVX512VL);
+  base = if ll == 0 || ll == 1 then vl else if ll == 2 then TIER_V4_PLUS_MASK else -1;
+  if masked && base >= 0 then bitOr(base, FEAT_AVX512F) else base
+}
+
+/// Returns the exact ISA features required by EVEX instruction [i] (op extension + lane width + predication).
+///
+/// ## Params
+/// - [i]: EVEX `X64Inst` (`OP_VGF2P8AFFINEQB`, `OP_VPERMB`, or `OP_VPDPBUSD_ZMM`).
+///
+/// ## Returns
+/// Required capability bitmask, or `-1` for non-EVEX opcodes / reserved lane widths.
+isa_evex_inst_req_features(i: X64Inst) -> int {
+  ext = if i.op == OP_VGF2P8AFFINEQB then FEAT_GFNI else if i.op
+    == OP_VPERMB then FEAT_AVX512VBMI else if i.op == OP_VPDPBUSD_ZMM then FEAT_AVX512VNNI else -1;
+  base = isa_evex_req_features(evex_inst_ll(i), i.cc != 0);
+  if ext < 0 || base < 0 then -1 else bitOr(ext, base)
+}
+
+/// Returns `true` iff [host_mask] may execute EVEX instruction [i] at its encoded lane width and predication.
+///
+/// ## Params
+/// - [host_mask]: Probed host ISA capability bitmask.
+/// - [i]: EVEX `X64Inst`.
+///
+/// ## Returns
+/// `true` iff [isa_evex_inst_req_features] is satisfiable and satisfied by [host_mask].
+isa_allows_evex_inst(host_mask: int, i: X64Inst) -> bool {
+  req = isa_evex_inst_req_features(i);
+  req >= 0 && isa_has_features(host_mask, req)
 }

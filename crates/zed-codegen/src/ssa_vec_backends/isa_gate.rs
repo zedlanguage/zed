@@ -173,10 +173,13 @@ pub fn validate_simd_isa_gate(
 
 /// `O(1)` zero-allocation `const` predicate returning `true` iff `available_mask`
 /// satisfies `SSSE3` (`pshufb`) and `AVX512VNNI` requirements for `op`.
+///
+/// `pshufb` is gated strictly on the `SSSE3` bit (never `SSE41` as a proxy):
+/// every composite x86-64 tier mask above baseline carries `SSSE3`.
 #[inline]
 #[must_use]
 pub const fn quant_isa_gate_ok(op: QuantKernelOp, available_mask: u64) -> bool {
-    if op.requires_pshufb_tbl() && (available_mask & (cpu_feat::SSSE3 | cpu_feat::SSE41)) == 0 {
+    if op.requires_pshufb_tbl() && (available_mask & cpu_feat::SSSE3) == 0 {
         return false;
     }
     if op.requires_hw_vnni_sdot() && (available_mask & cpu_feat::AVX512VNNI) == 0 {
@@ -188,7 +191,7 @@ pub const fn quant_isa_gate_ok(op: QuantKernelOp, available_mask: u64) -> bool {
 /// `O(1)` zero-allocation ISA guard verifying `SSSE3` (`pshufb`) and
 /// `AVX512VNNI` requirements for a [`QuantKernelOp`] against `available_mask`.
 pub fn validate_quant_isa_gate(op: QuantKernelOp, available_mask: u64) -> Result<(), CodegenError> {
-    if op.requires_pshufb_tbl() && (available_mask & (cpu_feat::SSSE3 | cpu_feat::SSE41)) == 0 {
+    if op.requires_pshufb_tbl() && (available_mask & cpu_feat::SSSE3) == 0 {
         return Err(CodegenError::Target(
             "quant_simd PSHUFB LUT lowering requires SSSE3 capability bit".to_owned(),
         ));

@@ -15,6 +15,9 @@
 pub mod ad_opt;
 /// Checked-in `BilinearCert`-verified exact-ring lowering and `@approx` + `FPTaylor` float Strassen (`R7-02b/approx-math`).
 pub mod bilinear_lower;
+/// Verified `i64` machine-word peephole / superoptimizer rewrite catalog backed by
+/// kernel-checked `verify/lean/ZedVerify.lean` `BitVec 64` theorems (`Step 9C`).
+pub mod bv_peephole;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
 pub mod converge;
 /// Flat-arena e-graph congruence closure core with sorted AC multisets, framed BLAKE3 hashing, and `@cryptosafe` guards (`R7-02a/egraph-core`).

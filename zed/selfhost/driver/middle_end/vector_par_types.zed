@@ -5,7 +5,7 @@
 
 import hash.digest.{Digest};
 
-import zir.intrinsics.{IntrinsicId, cpu_feat_avx2, cpu_feat_avx512f, cpu_feat_sse2};
+import zir.intrinsics.{IntrinsicId, cpu_feat_avx2, cpu_feat_sse2, cpu_feat_x86_v4_plus};
 
 import zir.intrinsics_tiers.{CpuTierSpec};
 
@@ -29,19 +29,22 @@ type SimdElemKind = #sekI64 | #sekF64 | #sekF32 | #sekI32;
 /// ## Variants
 /// - [#x86Sse2]: Baseline 128-bit SSE2.
 /// - [#x86Avx2]: 256-bit AVX2.
-/// - [#x86Avx512]: 512-bit AVX-512F.
+/// - [#x86Avx512]: 512-bit full `X86_V4_PLUS` (`v4+`, never bare Skylake-X `AVX512F`).
 type X86IsaTier = #x86Sse2 | #x86Avx2 | #x86Avx512;
 
 /// Selects the highest x86-64 ISA tier satisfied by feature bitmask [mask].
+///
+/// 512-bit is selected only for the full `X86_V4_PLUS` mask (bare `AVX512F` stays 256-bit AVX2).
 ///
 /// ## Params
 /// - [mask]: Active CPU feature bitmask.
 ///
 /// ## Returns
 /// Selected [X86IsaTier].
-active_x86_isa_tier(mask: int) -> X86IsaTier = if bitAnd(mask, cpu_feat_avx512f()) != 0 {
-  #x86Avx512
-} else if bitAnd(mask, cpu_feat_avx2()) != 0 { #x86Avx2 } else { #x86Sse2 };
+active_x86_isa_tier(mask: int) -> X86IsaTier = if bitAnd(mask, cpu_feat_x86_v4_plus())
+  == cpu_feat_x86_v4_plus() { #x86Avx512 } else if bitAnd(mask, cpu_feat_avx2()) != 0 { #x86Avx2 } else {
+  #x86Sse2
+};
 
 /// Converts [tier] and constant-time DIT flag [ct_dit_active] into a `CpuTierSpec`.
 ///
@@ -67,9 +70,9 @@ x86_tier_to_cpu_tier_spec(tier: X86IsaTier, ct_dit_active: bool) -> CpuTierSpec 
     ct_dit_active:,
   ),
   #x86Avx512 -> CpuTierSpec(
-    name: "v4",
+    name: "v4+",
     arch: #x86_64,
-    req_mask: bitOr(bitOr(cpu_feat_sse2(), cpu_feat_avx2()), cpu_feat_avx512f()),
+    req_mask: cpu_feat_x86_v4_plus(),
     vector_width_bits: 512,
     ct_dit_active:,
   ),

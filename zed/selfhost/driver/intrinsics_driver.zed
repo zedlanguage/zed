@@ -70,7 +70,8 @@ struct MultiTierPlanOutput {
   vector_plans: [TierVectorPlan],
 }
 
-/// Parses a CLI `--cpu-tiers` specification (`"baseline,v3"`, `"multi"`, etc.) for the host `TargetArch`.
+/// Parses a CLI `--cpu-tiers` specification (`"baseline,v3"`, `"multi"` = `baseline,v3+,v4+`, etc.) for the
+/// host `TargetArch`.
 ///
 /// Mirrors `intrinsics_driver::parse_cpu_tiers_flag`.
 parse_cpu_tiers_flag(spec: Utf8String) -> #ok([CpuTierSpec]) | #err(DriverError) = parse_cpu_tiers_for_arch(

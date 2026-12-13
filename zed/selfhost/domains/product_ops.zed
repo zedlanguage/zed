@@ -3,7 +3,7 @@
 //! Mirrors `crates/zed-domains/src/product_ops.rs` line-by-line, keeping `domains.product` strictly acyclic
 //! (`product.zed` imports `product_ops.zed`).
 
-import domains.congruence.{Congruence, cong_contains, cong_new, cong_top};
+import domains.congruence.{Congruence, cong_contains, cong_new, cong_singleton, cong_top};
 
 import domains.core_ds.{get_int};
 
@@ -58,8 +58,8 @@ lattice_subset_of_finite(interval: Interval, congruence: Congruence, s2: FiniteS
   _ -> false,
 };
 
-/// Sound congruence for $x \bmod d$ preserving $\gcd(m_x, m_d)$ when every divisor in [rhs] is a multiple of
-/// $m_d$.
+/// Sound congruence for $x \bmod d$ preserving $\gcd(m_x, s)$, where $s = \gcd(m_d, r_d)$ divides every
+/// divisor $d \equiv r_d \pmod{m_d}$ (`cong_rem_euclid_sound` in `verify/lean/ZedVerify.lean`).
 ///
 /// ## Params
 /// - [lhs]: Dividend congruence.
@@ -68,10 +68,32 @@ lattice_subset_of_finite(interval: Interval, congruence: Congruence, s2: FiniteS
 /// ## Returns
 /// Sound remainder `Congruence`.
 rem_euclid_congruence(lhs: Congruence, rhs: Congruence) -> Congruence {
-  div_step = if rhs.modulus == 0 then abs(rhs.residue) else if rhs.residue == 0 then rhs.modulus else 0;
+  div_step = int_gcd(rhs.modulus, rhs.residue);
   if div_step == 0 { cong_top() } else {
     g = if lhs.modulus == 0 then div_step else int_gcd(lhs.modulus, div_step);
     cong_new(g, lhs.residue)
+  }
+}
+
+/// Sound congruence for $x \operatorname{div} d$ with a singleton nonzero divisor $d$.
+///
+/// When $x \equiv r \pmod m$ and $d \mid m$, the quotient satisfies
+/// $q \equiv r \operatorname{div} d \pmod{|m / d|}$ (`cong_div_euclid_sound` in
+/// `verify/lean/ZedVerify.lean`); other shapes yield $\mathbb{Z}$.
+///
+/// ## Params
+/// - [lhs]: Dividend congruence.
+/// - [rhs]: Divisor congruence.
+///
+/// ## Returns
+/// Sound quotient `Congruence`.
+div_euclid_congruence(lhs: Congruence, rhs: Congruence) -> Congruence {
+  d = rhs.residue;
+  if rhs.modulus != 0 || d == 0 { cong_top() } else {
+    quot = lhs.residue div d;
+    if lhs.modulus == 0 { cong_singleton(quot) } else if (rem_positive(lhs.modulus, abs(d))
+      else #nonPositiveModulus -> 1)
+      == 0 { cong_new(lhs.modulus div d, quot) } else { cong_top() }
   }
 }
 

@@ -1,0 +1,130 @@
+//! Post-link decode-and-lower pipeline: decodes linked `.text` words / bytes for one ISA, lowers every
+//! instruction through its thin `IsaLowering`, and flattens the result into one `MOp` program whose branch
+//! targets are micro-op indices — the exact input of `check.mop_check` and `ct.ct_check`.
+//!
+//! The pipeline keeps the instruction selector, register allocator, and linker out of the TCB: only the
+//! decoders below, the `MOp` semantics, and the two checkers are trusted. Pure module (`PortCaps = []`).
+
+import a64.{a64_decode, a64_lower_exact};
+
+import mop.{MOP_BRANCH, MOP_SYS, MOp, SYS_CALL, mk_mop};
+
+import x64.{X64_CALL, X64_JCC, X64_JMP, X64Inst, x64_decode_at, x64_inst, x64_lower_exact};
+
+/// Decoded x86-64 instruction stream with byte offsets.
+///
+/// ## Fields
+/// - [insts]: Decoded instructions in address order.
+/// - [pcs]: Byte offset of every instruction.
+/// - [index_of]: Byte offset -> instruction index.
+/// - [end]: Byte length consumed.
+struct X64Stream { insts: [X64Inst], pcs: [int], index_of: Map(int, int), end: int }
+
+/// Flattens per-instruction `MOp` lists, remapping branch / call targets from instruction indices to micro-op
+/// indices (unknown targets become `-1`, which the checkers reject as `#cfgError`).
+///
+/// ## Params
+/// - [per_inst]: `lower_exact` output per instruction, branch targets as instruction indices.
+///
+/// ## Returns
+/// Flat micro-op program.
+flatten_mops(per_inst: [[MOp]]) -> [MOp] {
+  empty: [MOp] = [];
+  starts = loop i {
+    initial .out: [int] = [];
+    initial .cur = 0;
+    while i < per_inst.len;
+    out' = out.push(cur);
+    cur' = cur + (per_inst[i] else #outOfBounds -> empty).len;
+  }.out;
+  loop i {
+    initial .out: [MOp] = [];
+    while i < per_inst.len;
+    ms = per_inst[i] else #outOfBounds -> empty;
+    out' = loop k {
+      initial .o = out;
+      while k < ms.len;
+      m = ms[k] else #outOfBounds -> mk_mop(0, -1, -1, -1, 0, 0);
+      is_ctrl = m.kind == MOP_BRANCH || m.kind == MOP_SYS && m.flag == SYS_CALL;
+      tgt = if is_ctrl { starts[m.imm] else #outOfBounds -> -1 } else { m.imm };
+      o' = o.push(mk_mop(m.kind, m.dst, m.src1, m.src2, tgt, m.flag));
+    }.o;
+  }.out
+}
+
+/// Decodes and lowers a linked AArch64 `.text` word sequence into a flat `MOp` program.
+///
+/// ## Params
+/// - [words]: 32-bit instruction words in address order.
+///
+/// ## Returns
+/// Flat micro-op program, or `#decodeError` on any non-canonical word.
+cert_lower_a64(words: [int]) -> [MOp] | #decodeError {
+  st = loop i {
+    initial .per: [[MOp]] = [];
+    initial .bad = false;
+    while i < words.len && !bad;
+    match a64_decode(words[i] else #outOfBounds -> -1) {
+      #decodeError -> {
+        bad' = true;
+      },
+      inst -> {
+        per' = per.push(a64_lower_exact(inst, i));
+      },
+    };
+  };
+  if st.bad then #decodeError else flatten_mops(st.per)
+}
+
+/// Decodes a linked x86-64 `.text` byte sequence into an instruction stream.
+///
+/// ## Params
+/// - [bytes]: Machine-code bytes.
+///
+/// ## Returns
+/// [X64Stream], or `#decodeError` on any non-canonical encoding.
+decode_x64_stream(bytes: [int]) -> X64Stream | #decodeError {
+  st = loop {
+    initial .insts: [X64Inst] = [];
+    initial .pcs: [int] = [];
+    initial .index_of: Map(int, int) = Map();
+    initial .off = 0;
+    initial .bad = false;
+    while off < bytes.len && !bad;
+    match x64_decode_at(bytes, off) {
+      #decodeError -> {
+        bad' = true;
+      },
+      d -> {
+        index_of' = index_of.set(off, insts.len);
+        insts' = insts.push(d.inst);
+        pcs' = pcs.push(off);
+        off' = d.next;
+      },
+    };
+  };
+  if st.bad then #decodeError else X64Stream(insts: st.insts, pcs: st.pcs, index_of: st.index_of, end: st.off)
+}
+
+/// Decodes and lowers a linked x86-64 `.text` byte sequence into a flat `MOp` program.
+///
+/// ## Params
+/// - [bytes]: Machine-code bytes.
+///
+/// ## Returns
+/// Flat micro-op program, or `#decodeError` on any non-canonical encoding.
+cert_lower_x64(bytes: [int]) -> [MOp] | #decodeError = match decode_x64_stream(bytes) {
+  #decodeError -> #decodeError,
+  s -> {
+    per = loop i {
+      initial .out: [[MOp]] = [];
+      while i < s.insts.len;
+      inst = s.insts[i] else #outOfBounds -> x64_inst(0, 0, 0, 0, 0, 0, 0);
+      next_pc = if i + 1 < s.pcs.len { s.pcs[i + 1] else #outOfBounds -> s.end } else { s.end };
+      is_rel = inst.op == X64_JCC || inst.op == X64_JMP || inst.op == X64_CALL;
+      tgt = if is_rel { s.index_of.get(next_pc + inst.disp) else #notFound -> -1 } else { 0 };
+      out' = out.push(x64_lower_exact(inst, tgt));
+    }.out;
+    flatten_mops(per)
+  },
+};

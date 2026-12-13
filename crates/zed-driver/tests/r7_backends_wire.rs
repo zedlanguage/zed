@@ -581,7 +581,7 @@ fn t3_gated_simd_quant_approx_jit_and_aot_bundle_execution_vs_rat_oracle() -> Te
         eval_i8_dot_ss_ref(&i8a, &i8b)?
     );
 
-    if (host_mask & (cpu_feat::SSSE3 | cpu_feat::SSE41)) != 0 {
+    if (host_mask & cpu_feat::SSSE3) != 0 {
         let kt1 = compile_gated_quant_kernel(&q_t1, OptLevel::Speed, safe_tier, host_mask)?;
         let pk_t = pack_t1_58_two_bit(&[-1, 0, 1, 1, -1, 0, 1, -1, 1])?;
         assert_eq!(
@@ -722,7 +722,7 @@ fn t3_gated_simd_quant_approx_jit_and_aot_bundle_execution_vs_rat_oracle() -> Te
     )?;
     let res = unit.residual().ok_or("missing residual")?;
     let mut quant_plans = vec![q_i1, q_f16, q_f32, q_i8];
-    if (host_mask & (cpu_feat::SSSE3 | cpu_feat::SSE41)) != 0 {
+    if (host_mask & cpu_feat::SSSE3) != 0 {
         quant_plans.push(q_i4);
     }
     let bundle = BackendKernelBundle {

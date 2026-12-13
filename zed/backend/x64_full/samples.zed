@@ -5,6 +5,8 @@
 //! `xmm8..xmm15`), `rsp`/`rbp`/`r12`/`r13` ModRM/SIB encodings, shortest `disp8`/`disp32`, 2/3-byte VEX
 //! (`AVX`/`FMA`), and 4-byte EVEX (`AVX512VL`/`VBMI`/`GFNI`/`VNNI`).
 
+import bytes_util.{si};
+
 import decode.{decode_inst, decode_stream};
 
 import encode.{encode_inst, encode_inst_into};
@@ -85,6 +87,7 @@ import inst.{
   OP_XOR_RI,
   OP_XOR_RR,
   X64Inst,
+  inst_evex,
   inst_mem,
   inst_ri,
   inst_rr,
@@ -272,3 +275,80 @@ bench_encode_decode_samples(samples: [X64Inst], n: int) -> int {
 /// ## Returns
 /// Total decoded instruction count (`== n` on full round-trip match, else `-1`).
 bench_encode_decode(n: int) -> int = bench_encode_decode_samples(all_opcode_samples(), n);
+
+/// Returns 9 canonical EVEX samples with independent lane width `LL` and opmask predication (`aaa`, `{z}`).
+///
+/// ## Returns
+/// Masked/unmasked, merge/zeroing `xmm`/`ymm`/`zmm` `vpermb`, `vgf2p8affineqb`, and `vpdpbusd` samples.
+evex_pred_samples() -> [X64Inst] = [
+  inst_evex(OP_VPERMB, 3, 4, 11, 0, 1, 0, 0),
+  inst_evex(OP_VPERMB, 12, 5, 6, 1, 7, 1, 0),
+  inst_evex(OP_VPERMB, 0, 15, 8, 2, 0, 0, 0),
+  inst_evex(OP_VPERMB, 9, 1, 2, 2, 3, 1, 0),
+  inst_evex(OP_VGF2P8AFFINEQB, 1, 2, 9, 0, 2, 1, 27),
+  inst_evex(OP_VGF2P8AFFINEQB, 14, 13, 10, 1, 5, 0, 255),
+  inst_evex(OP_VGF2P8AFFINEQB, 7, 8, 15, 2, 6, 1, 0),
+  inst_evex(OP_VPDPBUSD_ZMM, 5, 6, 12, 0, 4, 0, 0),
+  inst_evex(OP_VPDPBUSD_ZMM, 13, 0, 3, 0, 1, 1, 0),
+];
+
+/// Verifies `decode(encode(inst)) == inst` across all [evex_pred_samples].
+///
+/// ## Returns
+/// Number of passing samples (`9` on full bijectivity).
+verify_evex_pred_roundtrip() -> int {
+  samples = evex_pred_samples();
+  empty = inst_zero(OP_NOP);
+  loop i {
+    initial .passed = 0;
+    while i < samples.len;
+    if check_inst_roundtrip(samples[i] else #outOfBounds -> empty) {
+      passed' = passed + 1;
+    };
+  }.passed
+}
+
+/// Encodes all [evex_pred_samples] consecutively (for `llvm-mc` and `P2`-byte oracle checks).
+///
+/// ## Returns
+/// Concatenated encoded bytes.
+encode_evex_pred_samples() -> [int] {
+  samples = evex_pred_samples();
+  empty = inst_zero(OP_NOP);
+  loop i {
+    initial .b: [int] = [];
+    while i < samples.len;
+    b' = encode_inst_into(b, samples[i] else #outOfBounds -> empty) else #invalidInst -> b.push(6);
+  }.b
+}
+
+/// Returns `1` iff [bytes] fail to decode as one whole canonical instruction, else `0`.
+local rejects_bytes(bytes: [int]) -> int = match decode_inst(bytes, 0) {
+  #decodeError -> 1,
+  dec -> if dec.next_off != bytes.len then 1 else 0,
+};
+
+/// Returns `1` iff [inst] is rejected by the encoder, else `0`.
+local rejects_inst(inst: X64Inst) -> int = match encode_inst(inst) { #invalidInst -> 1, _ -> 0 };
+
+/// Counts rejected non-canonical EVEX predication/lane-width forms (encoder and decoder).
+///
+/// ## Returns
+/// Number of rejected negative controls (`8` when every non-canonical form is refused).
+evex_noncanonical_rejections() -> int {
+  // `vpermb xmm3, xmm4, xmm11` bytes: `62 d2 5d 08 8d db` (`P2` at index 3).
+  empty: [int] = [];
+  base = encode_inst(inst_evex(OP_VPERMB, 3, 4, 11, 0, 0, 0, 0)) else #invalidInst -> empty;
+  vnni = encode_inst(inst_evex(OP_VPDPBUSD_ZMM, 5, 6, 12, 0, 0, 0, 0)) else #invalidInst -> empty;
+  p2 = base[3] else #outOfBounds -> 0;
+  q2 = vnni[3] else #outOfBounds -> 0;
+  e = rejects_inst(inst_evex(OP_VPERMB, 3, 4, 11, 0, 0, 1, 0))
+    + rejects_inst(inst_evex(OP_VPERMB, 3, 4, 11, 3, 1, 0, 0))
+    + rejects_inst(inst_evex(OP_VPERMB, 3, 4, 11, 0, 1, 2, 0))
+    + rejects_inst(inst_evex(OP_VPDPBUSD_ZMM, 5, 6, 12, 1, 1, 0, 0));
+  d = rejects_bytes(si(base, 3, bitOr(p2, 128)))
+    + rejects_bytes(si(base, 3, bitOr(p2, 16)))
+    + rejects_bytes(si(base, 3, bitOr(p2, 96)))
+    + rejects_bytes(si(vnni, 3, bitAnd(q2, 159) + 32));
+  if base.len == 6 && vnni.len == 6 then e + d else -1
+}

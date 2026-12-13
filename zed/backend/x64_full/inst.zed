@@ -283,13 +283,13 @@ OP_VXORPD = 57;
 /// `vfmadd213sd xmm, xmm, xmm` (3-byte VEX, `v3+` `FMA`).
 OP_VFMADD213SD = 58;
 
-/// `vgf2p8affineqb xmm, xmm, xmm, imm8` (4-byte EVEX 128-bit, `AVX512VL + GFNI`).
+/// `vgf2p8affineqb xmm/ymm/zmm, ..., imm8` (4-byte EVEX, `scale` = `LL`, `cc` = opmask predication; `GFNI`).
 OP_VGF2P8AFFINEQB = 59;
 
-/// `vpermb xmm, xmm, xmm` (4-byte EVEX 128-bit, `AVX512VL + AVX512VBMI`).
+/// `vpermb xmm/ymm/zmm, ...` (4-byte EVEX, `scale` = `LL`, `cc` = opmask predication; `AVX512VBMI`).
 OP_VPERMB = 60;
 
-/// `vpdpbusd zmm, zmm, zmm` (4-byte EVEX 512-bit, `v4+` `AVX512VNNI`).
+/// `vpdpbusd zmm, zmm, zmm` (4-byte EVEX 512-bit only, `scale = 0`, `cc` = opmask predication; `v4+`).
 OP_VPDPBUSD_ZMM = 61;
 
 /// `jmp rel32`.
@@ -325,8 +325,8 @@ OP_NOP = 69;
 /// - [dst]: Destination register (`0..=15`), or memory base for stores (`0` when unused).
 /// - [src]: Source register (`0..=15`), or memory base for loads (`0` when unused).
 /// - [src2]: Second source register (`0..=15`) for VEX/EVEX or SIB index (`0` when unused).
-/// - [scale]: SIB scale shift in `0..=3` (`0` when unused).
-/// - [cc]: Condition code in `0..=15` (`0` when unused).
+/// - [scale]: SIB scale shift in `0..=3`, or EVEX lane width `LL` (`0..=2`) (`0` when unused).
+/// - [cc]: Condition code in `0..=15`, or EVEX predication `aaa + 8 * z` (`0` when unused).
 /// - [disp]: Signed displacement (`disp8`/`disp32`/`rel32`, `0` when unused).
 /// - [imm]: Immediate value (`imm8`/`imm32`/`imm64`, `0` when unused).
 struct X64Inst { op: int, dst: int, src: int, src2: int, scale: int, cc: int, disp: int, imm: int }
@@ -442,3 +442,43 @@ x64_inst_eq(a: X64Inst, b: X64Inst) -> bool = a.op == b.op
   && a.cc == b.cc
   && a.disp == b.disp
   && a.imm == b.imm;
+
+// --- 5. EVEX Lane Width (`LL`) & Opmask Predication (`aaa`, `z`) ---
+
+/// Packs EVEX opmask register [aaa] (`k0..k7`, `0` = unmasked) and zeroing bit [z] into `aaa + 8 * z`.
+evex_pred_pack(aaa: int, z: int) -> int = aaa + z * 8;
+
+/// Returns `true` iff packed predication [pred] is canonical (`aaa` in `0..=7`; `z = 1` needs `aaa != 0`).
+evex_pred_ok(pred: int) -> bool = pred >= 0 && pred <= 15 && pred != 8;
+
+/// Returns the EVEX `LL` lane width of [i] (`OP_VPDPBUSD_ZMM` is ZMM-only, so its `LL` is fixed at `2`).
+evex_inst_ll(i: X64Inst) -> int = if i.op == OP_VPDPBUSD_ZMM then 2 else i.scale;
+
+/// Returns `true` iff EVEX [i] carries canonical lane width and predication fields.
+evex_inst_ok(i: X64Inst) -> bool = evex_pred_ok(i.cc)
+  && (if i.op == OP_VPDPBUSD_ZMM then i.scale == 0 else i.scale >= 0 && i.scale <= 2);
+
+/// Constructs a register-register EVEX [X64Inst] with independent lane width [ll] and opmask predication.
+///
+/// ## Params
+/// - [op]: EVEX opcode tag (`OP_VGF2P8AFFINEQB`, `OP_VPERMB`, or `OP_VPDPBUSD_ZMM` with `ll = 0`).
+/// - [dst]: Destination vector register (`0..=15`).
+/// - [src]: First source vector register (`EVEX.vvvv`).
+/// - [src2]: Second source vector register (`ModRM.rm`).
+/// - [ll]: Lane width `LL` (`0` = 128, `1` = 256, `2` = 512).
+/// - [aaa]: Opmask register (`0` = unmasked, `1..=7` = `{k1}..{k7}`).
+/// - [z]: `1` for zeroing-masking `{z}`, `0` for merge-masking.
+/// - [imm]: Immediate byte (`0` when unused).
+///
+/// ## Returns
+/// Populated [X64Inst] (`scale = ll`, `cc = aaa + 8 * z`).
+inst_evex(op: int, dst: int, src: int, src2: int, ll: int, aaa: int, z: int, imm: int) -> X64Inst = mk_inst(
+  op,
+  dst,
+  src,
+  src2,
+  ll,
+  evex_pred_pack(aaa, z),
+  0,
+  imm,
+);

@@ -1,0 +1,240 @@
+//! 1-bit `#secret` PC/address-independence (constant-time) certificate checker over `MOp` programs, with a
+//! DIT/DOIT variable-latency whitelist and a concrete observation-trace interpreter used as a dynamic oracle.
+//!
+//! Executable mirror of `ct_trace_equiv` in `verify/lean/ZedVerify.lean`: every register (plus the flags and
+//! memory) carries one taint bit; branch conditions and load/store addresses must be public, `ite`
+//! (`cmov`/`csel`) may select on secret flags, and secret operands of variable-latency ops (`mul`,
+//! secret-controlled `unmodeled` shuffles) require hardware DIT/DOIT mode. Taint and DIT facts arrive as
+//! UNTRUSTED per-PC hints re-validated on every CFG edge; `ct_infer_hints` is the (untrusted) producer for
+//! forward CFGs. If `ct_check` accepts, two runs from states agreeing on public registers and memory emit
+//! identical `(pc, address)` traces. Pure module (`PortCaps = []`).
+
+import mop.{
+  MOP_BRANCH,
+  MOP_FLAGS,
+  MOP_GUARD,
+  MOP_ITE,
+  MOP_LOAD,
+  MOP_SET_REG,
+  MOP_STORE,
+  MOP_SYS,
+  MOP_UNMODELED,
+  MOp,
+  SYS_CALL,
+  SYS_DIT,
+  SYS_RET,
+  mk_mop,
+};
+
+/// Taint-mask bit holding the flags taint.
+CT_FLAGS_BIT = 32;
+
+/// Taint-mask bit holding the (summarized) memory taint.
+CT_MEM_BIT = 33;
+
+/// Untrusted per-PC constant-time hints.
+///
+/// ## Fields
+/// - [sec_in]: Taint mask before each micro-op (bits `0..=31` registers, `32` flags, `33` memory).
+/// - [dit_in]: `1` iff DIT/DOIT mode is guaranteed on before each micro-op.
+struct CtHints { sec_in: [int], dit_in: [int] }
+
+/// Successful constant-time certification summary.
+///
+/// ## Fields
+/// - [mops]: Micro-ops checked.
+/// - [secret_selects]: `ite` selects on secret flags (branchless `@cryptosafe` idioms).
+/// - [dit_ops]: Variable-latency ops on secrets admitted under DIT/DOIT.
+struct CtReport { mops: int, secret_selects: int, dit_ops: int }
+
+/// Concrete run result of [mop_run].
+///
+/// ## Fields
+/// - [trace]: Observation trace (`pc` per step, `-1 - addr` per memory access).
+/// - [regs]: Final register file.
+/// - [trapped]: `true` iff execution hit a guard or an invalid access.
+struct RunOut { trace: [int], regs: [int], trapped: bool }
+
+/// Returns `true` iff taint bit [r] is set in [mask].
+local is_sec(mask: int, r: int) -> bool = r >= 0 && r <= 33 && bitAnd(shr(mask, r), 1) == 1;
+
+/// Sets taint bit [r] of [mask] to [t] (registers outside `0..=33` are ignored).
+local set_sec(mask: int, r: int, t: bool) -> int = if r < 0 || r > 33 then mask else if t then bitOr(
+  mask,
+  shl(1, r),
+) else mask - bitAnd(mask, shl(1, r));
+
+/// Taint transfer and local CT rule check of [m]; returns the post mask or `-1` on a violation.
+local ct_step(m: MOp, mask: int, dit: int) -> int {
+  s1 = is_sec(mask, m.src1);
+  s2 = is_sec(mask, m.src2);
+  k = m.kind;
+  if k == MOP_SET_REG {
+    t = if m.flag == 1 then false else s1 || m.flag != 0 && s2;
+    if m.flag == 3 && t && dit != 1 then -1 else set_sec(mask, m.dst, t)
+  } else if k == MOP_LOAD { if s1 then -1 else set_sec(mask, m.dst, is_sec(mask, CT_MEM_BIT)) } else if k
+    == MOP_STORE { if s1 then -1 else set_sec(mask, CT_MEM_BIT, is_sec(mask, CT_MEM_BIT) || s2) } else if k
+    == MOP_FLAGS { set_sec(mask, CT_FLAGS_BIT, s1 || s2) } else if k == MOP_BRANCH {
+    if m.flag == 1 && is_sec(mask, CT_FLAGS_BIT) then -1 else mask
+  } else if k == MOP_UNMODELED {
+    if m.flag == 1 && s2 && dit != 1 then -1 else set_sec(mask, m.dst, s1 || s2)
+  } else if k == MOP_ITE { set_sec(mask, m.dst, is_sec(mask, CT_FLAGS_BIT) || s1 || s2) } else if k == MOP_SYS
+    && m.flag == SYS_CALL { set_sec(mask, m.dst, bitAnd(mask, 17179869183) != 0) } else { mask }
+}
+
+/// DIT/DOIT must-be-on state after [m] (`SYS_DIT` sets it; calls conservatively clear it).
+local dit_post(m: MOp, dit: int) -> int = if m.kind == MOP_SYS && m.flag == SYS_DIT { m.imm } else if m.kind
+  == MOP_SYS
+  && m.flag == SYS_CALL { 0 } else { dit };
+
+/// Successor micro-op indices of [m] at [pc].
+local ct_successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_BRANCH {
+  if m.flag == 1 then [pc + 1, m.imm] else [m.imm]
+} else if m.kind == MOP_GUARD || m.kind == MOP_SYS && m.flag == SYS_RET { [] } else { [pc + 1] };
+
+/// Untrusted hint producer for forward CFGs: joins taint and meets DIT along forward edges in $O(n)$.
+///
+/// ## Params
+/// - [prog]: Flat micro-op program.
+/// - [entry_secret]: Taint mask of the entry state.
+///
+/// ## Returns
+/// Candidate [CtHints] (re-validated by [ct_check]; back edges are rejected there).
+ct_infer_hints(prog: [MOp], entry_secret: int) -> CtHints {
+  n = prog.len;
+  st = loop pc {
+    initial .sec: [int] = [entry_secret];
+    initial .dit: [int] = [0];
+    initial acc_sec: Map(int, int) = Map();
+    initial acc_dit: Map(int, int) = Map();
+    while pc < n;
+    cur_s = if pc == 0 { entry_secret } else { acc_sec.get(pc) else #notFound -> 0 };
+    cur_d = if pc == 0 { 0 } else { acc_dit.get(pc) else #notFound -> 1 };
+    m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, -1, -1, -1, 0, 0);
+    post = ct_step(m, cur_s, cur_d);
+    dp = dit_post(m, cur_d);
+    succ = ct_successors(m, pc);
+    upd = loop k {
+      initial .ms = acc_sec;
+      initial .md = acc_dit;
+      while k < succ.len;
+      s = succ[k] else #outOfBounds -> -1;
+      ms' = ms.set(s, bitOr(ms.get(s) else #notFound -> 0, if post < 0 then 0 else post));
+      md' = md.set(s, bitAnd(md.get(s) else #notFound -> 1, dp));
+    };
+    sec' = if pc == 0 then sec else sec.push(cur_s);
+    dit' = if pc == 0 then dit else dit.push(cur_d);
+    acc_sec' = upd.ms;
+    acc_dit' = upd.md;
+  };
+  CtHints(sec_in: st.sec, dit_in: st.dit)
+}
+
+/// Certifies 1-bit `#secret` PC/address independence of [prog] under untrusted [hints].
+///
+/// ## Params
+/// - [prog]: Flat micro-op program.
+/// - [hints]: Per-PC taint masks and DIT facts.
+/// - [entry_secret]: Taint mask of the entry state (must be covered by `hints.sec_in[0]`).
+///
+/// ## Returns
+/// [CtReport], or `#hintError` / `#ctViolation` / `#cfgError` / `#hintMismatch` fail-closed.
+ct_check(prog: [MOp], hints: CtHints, entry_secret: int) -> CtReport
+  | #hintError
+  | #ctViolation
+  | #cfgError
+  | #hintMismatch {
+  n = prog.len;
+  s0 = hints.sec_in[0] else #outOfBounds -> 0;
+  d0 = hints.dit_in[0] else #outOfBounds -> 1;
+  if hints.sec_in.len != n || hints.dit_in.len != n || bitAnd(s0, entry_secret) != entry_secret || d0 != 0 {
+    #hintError
+  } else {
+    st = loop pc {
+      initial .code = 0;
+      initial .sel = 0;
+      initial .dops = 0;
+      while pc < n && code == 0;
+      m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, -1, -1, -1, 0, 0);
+      cur_s = hints.sec_in[pc] else #outOfBounds -> 0;
+      cur_d = hints.dit_in[pc] else #outOfBounds -> 0;
+      post = ct_step(m, cur_s, cur_d);
+      dp = dit_post(m, cur_d);
+      succ = ct_successors(m, pc);
+      bad = loop k {
+        initial .c = 0;
+        while k < succ.len && c == 0;
+        s = succ[k] else #outOfBounds -> -1;
+        ss = hints.sec_in[s] else #outOfBounds -> -1;
+        sd = hints.dit_in[s] else #outOfBounds -> 1;
+        c' = if s < 0 || s >= n then 3 else if bitAnd(post, ss) != post || sd == 1 && dp != 1 then 4 else 0;
+      }.c;
+      code' = if post < 0 then 2 else bad;
+      sel' = sel + (if m.kind == MOP_ITE && is_sec(cur_s, CT_FLAGS_BIT) then 1 else 0);
+      dops' = dops + (if cur_d == 1 && m.kind == MOP_SET_REG && m.flag == 3 then 1 else 0);
+    };
+    match st.code {
+      0 -> CtReport(mops: n, secret_selects: st.sel, dit_ops: st.dops),
+      2 -> #ctViolation,
+      3 -> #cfgError,
+      _ -> #hintMismatch,
+    }
+  }
+}
+
+/// Reads register [r] (`0` for `-1` / out-of-range).
+local reg(regs: [int], r: int) -> int = regs[r] else #outOfBounds -> 0;
+
+/// Writes register [r] in place (`RC=1`), ignoring `-1`.
+local set_reg(regs: [int], r: int, v: int) -> [int] = if r >= 0 && r < regs.len {
+  regs.set(r, v) else #outOfBounds -> regs
+} else { regs };
+
+/// Concrete deterministic `MOp` interpreter producing the `(pc, address)` observation trace.
+///
+/// ## Params
+/// - [prog]: Flat micro-op program.
+/// - [regs0]: Initial register file.
+/// - [mem0]: Initial memory (8-byte words, byte address `8 * i`).
+/// - [fuel]: Maximum number of steps.
+///
+/// ## Returns
+/// [RunOut] with the observation trace.
+mop_run(prog: [MOp], regs0: [int], mem0: [int], fuel: int) -> RunOut {
+  st = loop {
+    initial pc = 0;
+    initial steps = 0;
+    initial flag = false;
+    initial mem = mem0;
+    initial .regs = regs0;
+    initial .trace: [int] = [];
+    initial .trapped = false;
+    initial done = false;
+    while !done && steps < fuel && pc >= 0 && pc < prog.len;
+    m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, -1, -1, -1, 0, 0);
+    a = reg(regs, m.src1);
+    b = reg(regs, m.src2);
+    addr = a + m.imm;
+    widx = addr div 8;
+    is_mem = m.kind == MOP_LOAD || m.kind == MOP_STORE;
+    bad_mem = is_mem && (addr mod 8 != 0 || widx < 0 || widx >= mem.len);
+    t0 = trace.push(pc);
+    trace' = if is_mem then t0.push(-1 - addr) else t0;
+    val = if m.kind == MOP_SET_REG {
+      if m.flag == 1 then m.imm else if m.flag == 2 then a + shl(b, max(m.imm, 0)) else if m.flag == 3 then a
+        * b else a + m.imm
+    } else if m.kind == MOP_LOAD { mem[widx] else #outOfBounds -> 0 } else if m.kind == MOP_ITE {
+      if flag then a else b
+    } else if m.kind == MOP_UNMODELED { bitXor(a, b) } else { 0 };
+    writes = m.kind == MOP_SET_REG || m.kind == MOP_LOAD || m.kind == MOP_ITE || m.kind == MOP_UNMODELED;
+    regs' = if bad_mem { regs } else if writes { set_reg(regs, m.dst, val) } else if m.kind == MOP_SYS
+      && m.flag == SYS_CALL { set_reg(regs, m.dst, 0) } else { regs };
+    mem' = if m.kind == MOP_STORE && !bad_mem { mem.set(widx, b) else #outOfBounds -> mem } else { mem };
+    flag' = if m.kind == MOP_FLAGS then a < b else flag;
+    trapped' = bad_mem || m.kind == MOP_GUARD;
+    done' = bad_mem || m.kind == MOP_GUARD || m.kind == MOP_SYS && m.flag == SYS_RET;
+    pc' = if m.kind == MOP_BRANCH && (m.flag == 0 || flag) then m.imm else pc + 1;
+    steps' = steps + 1;
+  };
+  RunOut(trace: st.trace, regs: st.regs, trapped: st.trapped)
+}

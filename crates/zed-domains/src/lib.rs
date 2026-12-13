@@ -33,6 +33,7 @@ pub mod float_spec;
 pub mod injective;
 /// Exact unbounded integer interval lattice and transfer operations.
 pub mod interval;
+mod interval_bits;
 mod interval_ops;
 /// Exact backward preimage narrowing for arithmetic and comparison guards.
 pub mod preimage;

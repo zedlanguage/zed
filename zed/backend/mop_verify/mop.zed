@@ -1,0 +1,265 @@
+//! ISA-generic deterministic `MOp` micro-operation IR and computed binary certificate codec for the post-link
+//! `MOp` certificate checker (`NoCompiler`-style `IsaLowering`).
+//!
+//! Mirrors the `MOp` model of `verify/lean/ZedVerify.lean` (`mop_checker_sound`, `ct_trace_equiv`): every
+//! native instruction lowers to a short list of `set_reg`, `load`, `store`, `flags`, `branch`, `guard`,
+//! `unmodeled` (deterministic register-only footprint, `unmodeledStep`), `sys`, and `ite` micro-ops, so the
+//! safety and constant-time checkers are written once over `MOp` and each ISA supplies only `lower_exact` /
+//! `lower_access` / `lower_sys`. Pure module (`PortCaps = []`).
+//!
+//! Certificate wire format (computed, canonical, `decode(encode(c)) == c`): magic `0x5A 0x4D`, a zigzag
+//! LEB128 count, then per `MOp` one kind byte followed by six zigzag LEB128 fields. Decoding is strict:
+//! overlong varints, unknown kinds, and trailing bytes fail closed with `#certError`.
+
+/// Register assignment `dst = f(src1, src2, imm)` (`flag`: `0` ALU-imm, `1` constant, `2` ALU-reg, `3` mul).
+MOP_SET_REG = 0;
+
+/// Memory load `dst = mem[src1 + imm]` (8-byte access).
+MOP_LOAD = 1;
+
+/// Memory store `mem[src1 + imm] = src2` (8-byte access).
+MOP_STORE = 2;
+
+/// Condition-flags update `flags = cmp(src1, src2)`.
+MOP_FLAGS = 3;
+
+/// Branch to absolute instruction index `imm` (`flag == 1`: conditional on flags).
+MOP_BRANCH = 4;
+
+/// Unconditional safety trap (`ud2` / `brk`).
+MOP_GUARD = 5;
+
+/// Deterministic register-only opaque footprint `dst = g(src1, src2)` (`unmodeledStep`).
+MOP_UNMODELED = 6;
+
+/// ABI / runtime boundary (`flag`: `0` call, `2` ret, `4` DIT/DOIT set to `imm`, `5` free region `imm`).
+MOP_SYS = 7;
+
+/// Branchless conditional select `dst = flags ? src1 : src2` (`cmov` / `csel`).
+MOP_ITE = 8;
+
+/// `MOP_SYS` flag: direct call.
+SYS_CALL = 0;
+
+/// `MOP_SYS` flag: return.
+SYS_RET = 2;
+
+/// `MOP_SYS` flag: hardware data-independent timing (`DIT` / `DOITM`) mode set to `imm`.
+SYS_DIT = 4;
+
+/// `MOP_SYS` flag: Perceus drop / free of region `imm`.
+SYS_FREE = 5;
+
+/// One ISA-generic micro-operation (register fields are `-1` when unused).
+///
+/// ## Fields
+/// - [kind]: Micro-op kind in `0..=8`.
+/// - [dst]: Destination register (`-1` if none).
+/// - [src1]: First source / base register (`-1` if none).
+/// - [src2]: Second source / stored-value register (`-1` if none).
+/// - [imm]: Immediate, displacement, branch target index, or `SYS` payload.
+/// - [flag]: Kind-specific sub-tag.
+struct MOp { kind: int, dst: int, src1: int, src2: int, imm: int, flag: int }
+
+/// Decoded `MOp` paired with the byte offset following it.
+///
+/// ## Fields
+/// - [mop]: Decoded micro-op.
+/// - [next]: Offset of the first byte after [mop].
+struct MopDec { mop: MOp, next: int }
+
+/// Decoded varint paired with the byte offset following it.
+///
+/// ## Fields
+/// - [val]: Decoded signed value.
+/// - [next]: Offset of the first byte after the varint.
+local struct VarDec { val: int, next: int }
+
+/// Constructs a canonical [MOp].
+///
+/// ## Params
+/// - [k]: Kind in `0..=8`.
+/// - [d]: Destination register.
+/// - [s1]: First source register.
+/// - [s2]: Second source register.
+/// - [imm]: Immediate payload.
+/// - [f]: Kind-specific flag.
+///
+/// ## Returns
+/// Populated [MOp].
+mk_mop(k: int, d: int, s1: int, s2: int, imm: int, f: int) -> MOp = MOp(
+  kind: k,
+  dst: d,
+  src1: s1,
+  src2: s2,
+  imm:,
+  flag: f,
+);
+
+/// Structural equality of two [MOp]s.
+///
+/// ## Params
+/// - [a]: Left micro-op.
+/// - [b]: Right micro-op.
+///
+/// ## Returns
+/// `true` iff every field matches.
+mop_eq(a: MOp, b: MOp) -> bool = a.kind == b.kind
+  && a.dst == b.dst
+  && a.src1 == b.src1
+  && a.src2 == b.src2
+  && a.imm == b.imm
+  && a.flag == b.flag;
+
+/// Structural equality of two `MOp` lists.
+///
+/// ## Params
+/// - [xs]: Left list.
+/// - [ys]: Right list.
+///
+/// ## Returns
+/// `true` iff both lists have equal length and pairwise-equal elements.
+mops_eq(xs: [MOp], ys: [MOp]) -> bool = xs.len == ys.len
+  && loop k {
+    initial .ok = true;
+    while k < xs.len && ok;
+    a = xs[k] else #outOfBounds -> mk_mop(-1, 0, 0, 0, 0, 0);
+    b = ys[k] else #outOfBounds -> mk_mop(-2, 0, 0, 0, 0, 0);
+    ok' = mop_eq(a, b);
+  }.ok;
+
+/// Appends a zigzag LEB128 varint encoding of [v] onto [buf].
+local push_varint(buf: [int], v: int) -> [int] {
+  z = if v >= 0 then v * 2 else -v * 2 - 1;
+  loop {
+    initial .out = buf;
+    initial rest = z;
+    initial done = false;
+    while !done;
+    low = bitAnd(rest, 127);
+    hi = shr(rest, 7);
+    out' = out.push(if hi == 0 then low else low + 128);
+    rest' = hi;
+    done' = hi == 0;
+  }.out
+}
+
+/// Reads one canonical zigzag LEB128 varint at [off] (rejecting truncation and overlong encodings).
+local read_varint(buf: [int], off: int) -> VarDec | #certError {
+  st = loop {
+    initial .acc = 0;
+    initial .shift = 0;
+    initial .pos = off;
+    initial .done = false;
+    initial .bad = false;
+    while !done && !bad;
+    b = buf[pos] else #outOfBounds -> -1;
+    bad' = b < 0 || b > 255 || shift > 70 || b == 0 && pos > off;
+    acc' = acc + shl(bitAnd(b, 127), max(shift, 0));
+    shift' = shift + 7;
+    pos' = pos + 1;
+    done' = b >= 0 && b < 128;
+  };
+  if st.bad { #certError } else {
+    z = st.acc;
+    VarDec(val: if bitAnd(z, 1) == 0 then shr(z, 1) else -shr(z, 1) - 1, next: st.pos)
+  }
+}
+
+/// Appends the canonical encoding of one [MOp] onto [buf].
+///
+/// ## Params
+/// - [buf]: Target byte buffer.
+/// - [m]: Micro-op to encode.
+///
+/// ## Returns
+/// Extended byte buffer.
+mop_encode_into(buf: [int], m: MOp) -> [int] {
+  b0 = push_varint(push_varint(buf.push(m.kind), m.dst), m.src1);
+  push_varint(push_varint(push_varint(push_varint(b0, m.src2), m.imm), m.flag), 0)
+}
+
+/// Decodes one [MOp] at [off] (kind must be in `0..=8`, reserved trailing field must be `0`).
+///
+/// ## Params
+/// - [buf]: Source byte buffer.
+/// - [off]: Start offset.
+///
+/// ## Returns
+/// [MopDec] or `#certError`.
+mop_decode_at(buf: [int], off: int) -> MopDec | #certError {
+  k = buf[off] else #outOfBounds -> -1;
+  if k < 0 || k > 8 { #certError } else {
+    match read_varint(buf, off + 1) {
+      #certError -> #certError,
+      d -> match read_varint(buf, d.next) {
+        #certError -> #certError,
+        s1 -> match read_varint(buf, s1.next) {
+          #certError -> #certError,
+          s2 -> match read_varint(buf, s2.next) {
+            #certError -> #certError,
+            im -> match read_varint(buf, im.next) {
+              #certError -> #certError,
+              fl -> match read_varint(buf, fl.next) {
+                #certError -> #certError,
+                rz -> if rz.val != 0 then #certError else MopDec(
+                  mop: mk_mop(k, d.val, s1.val, s2.val, im.val, fl.val),
+                  next: rz.next,
+                ),
+              },
+            },
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Encodes a full `MOp` certificate (magic, count, micro-ops).
+///
+/// ## Params
+/// - [ms]: Micro-op list.
+///
+/// ## Returns
+/// Canonical certificate bytes.
+cert_encode(ms: [MOp]) -> [int] = loop k {
+  initial .out = push_varint([90, 77], ms.len);
+  while k < ms.len;
+  m = ms[k] else #outOfBounds -> mk_mop(MOP_GUARD, -1, -1, -1, 0, 0);
+  out' = mop_encode_into(out, m);
+}.out;
+
+/// Strictly decodes a full `MOp` certificate, failing closed on any malformed or trailing byte.
+///
+/// ## Params
+/// - [bytes]: Certificate bytes.
+///
+/// ## Returns
+/// Decoded micro-op list or `#certError`.
+cert_decode(bytes: [int]) -> [MOp] | #certError {
+  m0 = bytes[0] else #outOfBounds -> -1;
+  m1 = bytes[1] else #outOfBounds -> -1;
+  if m0 != 90 || m1 != 77 { #certError } else {
+    match read_varint(bytes, 2) {
+      #certError -> #certError,
+      cnt -> {
+        st = loop {
+          initial .out: [MOp] = [];
+          initial .pos = cnt.next;
+          initial .bad = cnt.val < 0;
+          while !bad && out.len < cnt.val;
+          match mop_decode_at(bytes, pos) {
+            #certError -> {
+              bad' = true;
+            },
+            md -> {
+              out' = out.push(md.mop);
+              pos' = md.next;
+            },
+          };
+        };
+        if st.bad || st.pos != bytes.len then #certError else st.out
+      },
+    }
+  }
+}

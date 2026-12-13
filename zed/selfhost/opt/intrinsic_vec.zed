@@ -45,7 +45,13 @@ import opt.vectorize.types.{
   simd_target_wasm_simd128,
 };
 
-import zir.intrinsics.{IntrinsicId, cpu_feat_avx2, cpu_feat_avx512f, cpu_feat_neon, cpu_feat_wasm_simd128};
+import zir.intrinsics.{
+  IntrinsicId,
+  cpu_feat_avx2,
+  cpu_feat_neon,
+  cpu_feat_wasm_simd128,
+  cpu_feat_x86_v4_plus,
+};
 
 import zir.intrinsics_tiers.{CpuTierSpec, TargetArch};
 
@@ -73,6 +79,9 @@ struct TierVectorPlan {
 
 /// Maps a `CpuTierSpec` to the exact `SimdTargetSpec` used by `opt.vectorize.*` (`simd_target_for_tier`).
 ///
+/// x86-64 512-bit EVL is selected only for the full `X86_V4_PLUS` (`v4+`) mask; bare Skylake-X `v4` stays on
+/// the 256-bit AVX2 profile (no 512-bit downclocking).
+///
 /// Baseline x86-64 (SSE2) shares the 128-bit `f64`-capable vector width class (`isa = #neon128`,
 /// `vector_bits = 128`, `vector_regs = 16`, no EVL predication).
 ///
@@ -82,11 +91,9 @@ struct TierVectorPlan {
 /// ## Returns
 /// Corresponding `SimdTargetSpec`.
 simd_target_for_tier(tier: CpuTierSpec) -> SimdTargetSpec = match tier.arch {
-  #x86_64 -> if bitAnd(tier.req_mask, cpu_feat_avx512f()) != 0 { simd_target_avx512_evl() } else if bitAnd(
-    tier.req_mask,
-    cpu_feat_avx2(),
-  )
-    != 0 { simd_target_avx2() } else {
+  #x86_64 -> if bitAnd(tier.req_mask, cpu_feat_x86_v4_plus()) == cpu_feat_x86_v4_plus() {
+    simd_target_avx512_evl()
+  } else if bitAnd(tier.req_mask, cpu_feat_avx2()) != 0 { simd_target_avx2() } else {
     SimdTargetSpec(
       isa: #neon128,
       vector_bits: 128,

@@ -8,7 +8,7 @@ use crate::congruence::Congruence;
 use crate::finite_set::FiniteSet;
 use crate::float_interval::{FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16};
 use crate::interval::Interval;
-use crate::product_ops::{congruences_disjoint, lattice_subset_of_finite, rem_euclid_congruence};
+use crate::product_ops::{congruences_disjoint, lattice_subset_of_finite};
 use crate::refusal::DomainRefusal;
 
 /// Reduced product of an exact [`Interval`] and [`Congruence`].
@@ -303,32 +303,6 @@ impl IntDomain {
         let interval = self.interval.mul(&other.interval);
         let congruence = self.congruence.mul(&other.congruence);
         Self::reduce(interval, congruence, None).unwrap_or_else(Self::top)
-    }
-
-    /// Sound forward Euclidean division `self div_euclid other` over nonzero divisors.
-    ///
-    /// Returns `None` when `other` contains only `0`.
-    #[must_use]
-    pub fn div_euclid(&self, other: &Self) -> Option<Self> {
-        let interval = self.interval.div_euclid(&other.interval);
-        if interval.is_empty() {
-            return None;
-        }
-        Self::reduce(interval, Congruence::top(), None)
-    }
-
-    /// Sound forward Euclidean remainder `self rem_euclid other` (`0 <= r < |d|`),
-    /// preserving modular congruence when divisor residues share a common step.
-    ///
-    /// Returns `None` when `other` contains only `0`.
-    #[must_use]
-    pub fn rem_euclid(&self, other: &Self) -> Option<Self> {
-        let interval = self.interval.rem_euclid(&other.interval);
-        if interval.is_empty() {
-            return None;
-        }
-        let congruence = rem_euclid_congruence(&self.congruence, &other.congruence);
-        Self::reduce(interval, congruence, None)
     }
 }
 

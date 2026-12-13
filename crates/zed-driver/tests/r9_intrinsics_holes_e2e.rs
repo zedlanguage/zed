@@ -57,7 +57,7 @@ fn t1_x86_v4_sha_decoupling_and_aarch64_sve2_spec_alignment() -> TestRes {
 
     let v4 = CpuTierSpec::from_name("v4", TargetArch::X86_64)?;
     assert_eq!(v4.req_mask, cpu_feat::X86_V4);
-    assert_eq!(v4.vector_width_bits, 512);
+    assert_eq!(v4.vector_width_bits, 256);
     assert!(v4.supports_intrinsic(IntrinsicId::CryptoAesEncRound));
     assert!(v4.supports_intrinsic(IntrinsicId::CryptoClmul));
     assert!(!v4.supports_intrinsic(IntrinsicId::CryptoSha256Compress));

@@ -104,7 +104,7 @@ const fn lowering_x86_64(mask: u64, id: IntrinsicId) -> TargetIntrinsicLowering 
         I::CryptoClmul => make_lowering(mask, req, "pclmulqdq", ct, true),
         I::BytesMemchr => make_lowering(mask, req, "vpcmpeqb", ct, false),
         I::BytesUtf8Validate => make_lowering(mask, req, "vpshufb", ct, false),
-        I::SimdSwizzleU8x16 => make_lowering(mask, req, "swizzle", ct, true),
+        I::SimdSwizzleU8x16 => make_lowering(mask, req, "pshufb", ct, true),
         I::SimdDotI8 => make_lowering(mask, req, "vpmaddubsw", ct, true),
     }
 }

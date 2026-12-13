@@ -32,6 +32,8 @@ import inst.{
   OP_VXORPD,
   OP_XORPD,
   X64Inst,
+  evex_pred_ok,
+  evex_pred_pack,
   inst_mem,
   inst_rr,
   mk_inst,
@@ -242,14 +244,16 @@ dec_vex3(buf: [int], off: int) -> DecodeResult | #decodeError {
   }
 }
 
-/// Decodes a canonical 4-byte EVEX (`0x62`) instruction.
+/// Decodes a canonical 4-byte EVEX (`0x62`) instruction with independent `LL` and opmask predication.
+///
+/// Rejects `EVEX.b = 1`, `V' = 0`, reserved `LL = 3`, and non-canonical `{z}` without an opmask (`aaa = 0`).
 ///
 /// ## Params
 /// - [buf]: Source byte buffer.
 /// - [off]: Offset of the `0x62` prefix.
 ///
 /// ## Returns
-/// [DecodeResult] or `#decodeError`.
+/// [DecodeResult] (`scale = LL`, `cc = aaa + 8 * z`) or `#decodeError`.
 dec_evex(buf: [int], off: int) -> DecodeResult | #decodeError {
   p0 = byte_at(buf, off + 1) else #decodeError -> -1;
   p1 = byte_at(buf, off + 2) else #decodeError -> -1;
@@ -268,22 +272,23 @@ dec_evex(buf: [int], off: int) -> DecodeResult | #decodeError {
     one_bit = bitAnd(shr(p1, 2), 1);
     pp = bitAnd(p1, 3);
     ll = bitAnd(shr(p2, 5), 3);
-    p2_rest = bitAnd(p2, 159);
-    if x != 0 || rp != 0 || z0 != 0 || one_bit != 1 || pp != 1 || p2_rest != 8 || shr(m, 6) != 3 {
+    pred = evex_pred_pack(bitAnd(p2, 7), shr(p2, 7));
+    bad_p2 = bitAnd(p2, 24) != 8 || ll == 3 || !evex_pred_ok(pred);
+    if x != 0 || rp != 0 || z0 != 0 || one_bit != 1 || pp != 1 || bad_p2 || shr(m, 6) != 3 {
       #decodeError
     } else {
       dst = bitAnd(shr(m, 3), 7) + r * 8;
       src2 = bitAnd(m, 7) + b * 8;
-      if opc == 206 && mmm == 3 && w == 1 && ll == 0 {
+      if opc == 206 && mmm == 3 && w == 1 {
         imm = byte_at(buf, off + 6) else #decodeError -> -1;
         if imm < 0 then #decodeError else DecodeResult(
-          inst: mk_inst(OP_VGF2P8AFFINEQB, dst, vvvv, src2, 0, 0, 0, imm),
+          inst: mk_inst(OP_VGF2P8AFFINEQB, dst, vvvv, src2, ll, pred, 0, imm),
           next_off: off + 7,
         )
-      } else if opc == 141 && mmm == 2 && w == 0 && ll == 0 {
-        DecodeResult(inst: mk_inst(OP_VPERMB, dst, vvvv, src2, 0, 0, 0, 0), next_off: off + 6)
+      } else if opc == 141 && mmm == 2 && w == 0 {
+        DecodeResult(inst: mk_inst(OP_VPERMB, dst, vvvv, src2, ll, pred, 0, 0), next_off: off + 6)
       } else if opc == 80 && mmm == 2 && w == 0 && ll == 2 {
-        DecodeResult(inst: mk_inst(OP_VPDPBUSD_ZMM, dst, vvvv, src2, 0, 0, 0, 0), next_off: off + 6)
+        DecodeResult(inst: mk_inst(OP_VPDPBUSD_ZMM, dst, vvvv, src2, 0, pred, 0, 0), next_off: off + 6)
       } else { #decodeError }
     }
   }

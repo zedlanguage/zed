@@ -65,7 +65,12 @@ import domains.interval.{
   iv_widen,
 };
 
-import domains.product_ops.{congruences_disjoint, lattice_subset_of_finite, rem_euclid_congruence};
+import domains.product_ops.{
+  congruences_disjoint,
+  div_euclid_congruence,
+  lattice_subset_of_finite,
+  rem_euclid_congruence,
+};
 
 import domains.refusal.{DomainRefusal};
 
@@ -423,10 +428,10 @@ idom_mul(a: IntDomain, b: IntDomain) -> IntDomain = idom_reduce(
 /// - [b]: Divisor integer domain.
 ///
 /// ## Returns
-/// Reduced quotient [IntDomain] or [#none].
+/// Reduced quotient [IntDomain] (congruence refined by `div_euclid_congruence`) or [#none].
 idom_div_euclid(a: IntDomain, b: IntDomain) -> IntDomain | #none {
   iv = iv_div_euclid(a.interval, b.interval);
-  if iv_is_empty(iv) then #none else idom_reduce(iv, cong_top(), #none)
+  if iv_is_empty(iv) then #none else idom_reduce(iv, div_euclid_congruence(a.congruence, b.congruence), #none)
 }
 
 /// Sound forward Euclidean remainder preserving modular congruence when divisors share a step.

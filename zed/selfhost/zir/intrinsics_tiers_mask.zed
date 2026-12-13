@@ -26,6 +26,7 @@ import zir.intrinsics.{
   cpu_feat_sse2,
   cpu_feat_sse41,
   cpu_feat_sse42,
+  cpu_feat_ssse3,
   cpu_feat_wasm_simd128,
 };
 
@@ -68,7 +69,7 @@ local required_x86_64_mask(id: IntrinsicId) -> int {
     #cryptoClmul -> cpu_feat_pclmulqdq(),
     #bytesMemchr -> cpu_feat_avx2(),
     #bytesUtf8Validate -> cpu_feat_avx2(),
-    #simdSwizzleU8x16 -> cpu_feat_sse41(),
+    #simdSwizzleU8x16 -> cpu_feat_ssse3(),
     #simdDotI8 -> cpu_feat_avx2(),
   }
 }

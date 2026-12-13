@@ -35,6 +35,7 @@ import zir.intrinsics.{
   cpu_feat_popcnt,
   cpu_feat_sse41,
   cpu_feat_sse42,
+  cpu_feat_ssse3,
 };
 
 import zir.intrinsics_tiers.{
@@ -153,7 +154,8 @@ scalar_op_needs_arg1_nan_canon(op: ScalarIntrinsicOp) -> bool = op == #mathCopys
 
 /// Checks whether [flags] supports every x86-64 capability bit present in [req_mask].
 isa_supports_req_mask(flags: X86IsaFlags, req_mask: int) -> bool {
-  ok1 = (bitAnd(req_mask, cpu_feat_sse41()) == 0 || flags.has_sse41)
+  ok1 = (bitAnd(req_mask, cpu_feat_ssse3()) == 0 || flags.has_ssse3)
+    && (bitAnd(req_mask, cpu_feat_sse41()) == 0 || flags.has_sse41)
     && (bitAnd(req_mask, cpu_feat_sse42()) == 0 || flags.has_sse42)
     && (bitAnd(req_mask, cpu_feat_popcnt()) == 0 || flags.has_popcnt)
     && (bitAnd(req_mask, cpu_feat_lzcnt()) == 0 || flags.has_lzcnt)

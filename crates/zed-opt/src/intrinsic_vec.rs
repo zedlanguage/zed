@@ -33,11 +33,15 @@ pub struct TierVectorPlan {
 }
 
 /// Maps a [`CpuTierSpec`] to the exact [`SimdTargetSpec`] used by `zed-opt`.
+///
+/// x86-64 512-bit EVL auto-vectorization is selected **only** for the full
+/// `X86_V4_PLUS` (`v4+`) mask; bare Skylake-X `AVX512F` (`v4`) stays on the
+/// 256-bit AVX2 profile to avoid 512-bit frequency downclocking.
 #[must_use]
 pub const fn simd_target_for_tier(tier: &CpuTierSpec) -> SimdTargetSpec {
     match tier.arch {
         TargetArch::X86_64 => {
-            if (tier.req_mask & cpu_feat::AVX512F) != 0 {
+            if (tier.req_mask & cpu_feat::X86_V4_PLUS) == cpu_feat::X86_V4_PLUS {
                 SimdTargetSpec::avx512_evl()
             } else if (tier.req_mask & cpu_feat::AVX2) != 0 {
                 SimdTargetSpec::avx2()

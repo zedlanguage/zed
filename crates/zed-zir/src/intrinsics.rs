@@ -89,8 +89,14 @@ pub mod cpu_feat {
 
     /// Composite mask for x86-64-v2+ (Westmere+: SSE2..SSE4.2 + POPCNT + PCLMULQDQ + AES).
     pub const X86_V2_PLUS: u64 = SSE2 | SSSE3 | SSE41 | SSE42 | POPCNT | PCLMULQDQ | AES;
-    /// Composite mask for x86-64-v3 (AVX2 + FMA3 + BMI1/BMI2 + POPCNT + LZCNT + SSE4.1/4.2).
-    pub const X86_V3: u64 = SSE2 | SSE41 | SSE42 | POPCNT | LZCNT | BMI1 | BMI2 | AVX | AVX2 | FMA;
+    /// Composite mask for x86-64-v3 (AVX2 + FMA3 + BMI1/BMI2 + POPCNT + LZCNT + SSSE3 + SSE4.1/4.2).
+    ///
+    /// psABI `x86-64-v3` strictly includes `x86-64-v2`, which mandates `SSSE3`;
+    /// carrying the bit here keeps `v3`, `v4`, and `crypto` (all derived from
+    /// this mask) eligible for `SSSE3`-gated `pshufb` lowerings such as
+    /// `simd.swizzle_u8x16`.
+    pub const X86_V3: u64 =
+        SSE2 | SSSE3 | SSE41 | SSE42 | POPCNT | LZCNT | BMI1 | BMI2 | AVX | AVX2 | FMA;
     /// Composite mask for x86-64-v3+ (Haswell+/Zen+: v3 + SSSE3 + PCLMULQDQ + AES, without SHA-NI).
     pub const X86_V3_PLUS: u64 = X86_V3 | SSSE3 | PCLMULQDQ | AES;
     /// Composite mask for x86-64-v4 (v3 + AVX-512F + AES-NI + PCLMULQDQ, without SHA-NI).

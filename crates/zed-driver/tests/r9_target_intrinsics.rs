@@ -9,7 +9,7 @@
 //! 3. All 10 IEEE-754 math `@intrinsic` helpers (`fabs`, `floor_f64`, `ceil_f64`,
 //!    `trunc_f64`, `round_even`, `copysign`, `min_ieee`, `max_ieee`, `sqrt`, `fma`)
 //!    with 4-way differential parity and `vcode` / fallback pruning.
-//! 4. Multi-target `--cpu-tiers` (`baseline,v3`, `baseline,v3,crypto`, `baseline,v3,v4`)
+//! 4. Multi-target `--cpu-tiers` (`baseline,v3`, `baseline,v3,crypto`, `...,v4,v4+`)
 //!    `@equivalent` specialization, top-of-function dispatch, tier-invariant single
 //!    emission, per-tier `zed-opt` vectorization plans, and cross-tier JIT + stripped
 //!    AOT ELF parity via `CpuFeatureOverride`.
@@ -446,8 +446,8 @@ main() -> (int, int, f64, int) = {
 };
 "#;
     let dir = temp_dir("multi_tier")?;
-    let tiers = parse_cpu_tiers_flag("baseline,v3,crypto,v4")?;
-    assert_eq!(tiers.len(), 4);
+    let tiers = parse_cpu_tiers_flag("baseline,v3,crypto,v4,v4+")?;
+    assert_eq!(tiers.len(), 5);
 
     let report = verify_multi_tier_differential("multi_tier.zed", src, &tiers, &dir)?;
     assert_eq!(report.kernel_canonical, report.pre_pe_jit_canonical);
@@ -470,8 +470,8 @@ main() -> (int, int, f64, int) = {
         .map(|p| p.target_spec.vector_bits)
         .collect();
     let tiles: Vec<u16> = report.vector_plans.iter().map(|p| p.tile_bytes).collect();
-    assert!(widths.contains(&128) && widths.contains(&256) && widths.contains(&512));
-    assert!(tiles.contains(&16) && tiles.contains(&32) && tiles.contains(&64));
+    assert_eq!(widths, [128, 256, 256, 256, 512], "only `v4+` is 512-bit");
+    assert_eq!(tiles, [16, 32, 32, 32, 64]);
     assert_multi_tier_vcode(src, &tiers)?;
     let _ = fs::remove_dir_all(&dir);
     Ok(())

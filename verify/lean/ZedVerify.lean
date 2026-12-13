@@ -3218,4 +3218,2056 @@ theorem issue8_acceptance_converged :
 
 end DbspBilinear
 
+
+/-!
+## Step 9C — offline SMT / self-certifying machine-code verification layer
+
+Rust / pure-Zed correspondence for the material below (see `docs/TODO.md` §6.2, §11.3):
+
+* `crates/zed-domains/src/product_ops.rs` — congruence transfer functions
+  (`rem_euclid_congruence`, `div_euclid_congruence`) ↔ A1/A2
+  (`cong_divisor_step_dvd`, `cong_rem_euclid_sound`, `cong_div_euclid_sound`).
+* `crates/zed-domains/src/interval_bits.rs` — interval bitwise transfer
+  (`bit_not`, `shl`, `shr`, nonnegative `and`/`or`/`xor`) ↔ B1–B5 (`ival_*_sound`).
+* `crates/zed-opt/src/bv_peephole.rs` — verified i64 peephole catalog ↔ C1–C11
+  (`peep_*`), all over `BitVec 64` with exact two's-complement semantics.
+* `zed/backend/mop_verify/` — the pure-Zed binary verifier: decodes linked `.text`
+  words, lowers them to the ISA-generic `MOp` list and re-checks untrusted per-PC
+  hints (intervals, congruences, Perceus liveness, region bounds) and the 1-bit
+  `#secret` taint discipline ↔ `MOpLayer.check`, `MOpLayer.ctCheck`, with soundness
+  `MOpLayer.mop_checker_sound` and `MOpLayer.ct_trace_equiv`.
+* `zed/backend/x64_full/mop_lower.zed` — the thin per-ISA lowering
+  (`lower_exact`, `lower_access`, `lower_sys`) ↔ `MOpLayer.IsaLowering`, transferred by
+  `MOpLayer.isa_lowering_sound`.
+
+Every proof below is kernel-checked from Lean 4 core (no Mathlib, no compiled or
+native evaluation tactics); each headline theorem has a `#guard_msgs` audit pinning
+its kernel dependency list to a subset of `[propext, Classical.choice, Quot.sound]`.
+Lines tagged `-- ablation:<name>` are the load-bearing hypotheses mutated by the
+negative-ablation test (each mutation must make this file fail to check).
+-/
+
+section Step9CDomains
+
+/-! ### A. Congruence rules (`crates/zed-domains/src/product_ops.rs`) -/
+
+/-- A1 (divisor step): every `d ≡ rd (mod md)` is a multiple of `gcd(md, rd)`. -/
+theorem cong_divisor_step_dvd (md rd d : Int) (h : md ∣ d - rd) :
+    (Int.gcd md rd : Int) ∣ d := by
+  have h1 : (Int.gcd md rd : Int) ∣ d - rd := Int.dvd_trans (Int.gcd_dvd_left md rd) h
+  have h2 : (Int.gcd md rd : Int) ∣ rd := Int.gcd_dvd_right md rd
+  have h3 := Int.dvd_add h1 h2
+  rwa [Int.sub_add_cancel] at h3
+
+/-- A1 (`rem_euclid_congruence`): for `x ≡ rx (mod mx)` and `d ≡ rd (mod md)`,
+    `x % d ≡ rx (mod gcd(mx, gcd(md, rd)))` (holds for every `d`, including the
+    `d ≠ 0` case used by the Rust transfer function). -/
+theorem cong_rem_euclid_sound (x rx mx d rd md : Int)
+    (hx : mx ∣ x - rx) (hd : md ∣ d - rd) :
+    (Int.gcd mx (Int.gcd md rd) : Int) ∣ x % d - rx := by
+  have hg1 : (Int.gcd mx (Int.gcd md rd) : Int) ∣ x - rx :=
+    Int.dvd_trans (Int.gcd_dvd_left _ _) hx
+  have hg2 : (Int.gcd mx (Int.gcd md rd) : Int) ∣ d :=
+    Int.dvd_trans (Int.gcd_dvd_right _ _) (cong_divisor_step_dvd md rd d hd)
+  have hg3 : (Int.gcd mx (Int.gcd md rd) : Int) ∣ d * (x / d) := Int.dvd_trans hg2 (Int.dvd_mul_right _ _)
+  have he : x % d - rx = (x - rx) - d * (x / d) := by rw [Int.emod_def]; omega
+  rw [he]
+  exact Int.dvd_sub hg1 hg3
+
+/-- A2 (`div_euclid_congruence`): `x ≡ r (mod m)`, `d ≠ 0`, `d ∣ m` ⇒
+    `x / d ≡ r / d (mod |m / d|)`. -/
+theorem cong_div_euclid_sound (x r m d : Int)
+    (hx : m ∣ x - r) (hd : d ≠ 0) (hdm : d ∣ m) : -- ablation:div-dvd
+    ((m / d).natAbs : Int) ∣ x / d - r / d := by
+  obtain ⟨k, hk⟩ := hdm
+  obtain ⟨t, ht⟩ := hx
+  have hxe : x = r + d * (k * t) := by
+    rw [← Int.mul_assoc, ← hk]; omega
+  have hq : x / d = r / d + k * t := by
+    rw [hxe, Int.add_mul_ediv_left _ _ hd]
+  have hmd : m / d = k := by rw [hk, Int.mul_ediv_cancel_left _ hd]
+  rw [hq, hmd, show r / d + k * t - r / d = k * t by omega]
+  exact Int.natAbs_dvd.mpr (Int.dvd_mul_right k t)
+
+/-! ### B. Interval bitwise transfer (`crates/zed-domains/src/interval_bits.rs`) -/
+
+/-- B1: `~x = -x - 1` maps `[lo, hi]` to `[-hi-1, -lo-1]`. -/
+theorem ival_bit_not_sound (x lo hi : Int) (h1 : lo ≤ x) (h2 : x ≤ hi) :
+    -hi - 1 ≤ ~~~x ∧ ~~~x ≤ -lo - 1 := by
+  have hn : ~~~x = -x - 1 := by
+    cases x <;> simp [Complement.complement, Int.not] <;> omega
+  rw [hn]; omega
+
+/-- B2: `x <<< k = x * 2^k` maps `[lo, hi]` to `[lo*2^k, hi*2^k]`. -/
+theorem ival_shl_sound (x lo hi : Int) (k : Nat) (h1 : lo ≤ x) (h2 : x ≤ hi) :
+    lo * 2 ^ k ≤ x <<< k ∧ x <<< k ≤ hi * 2 ^ k := by
+  rw [Int.shiftLeft_eq]
+  have hp : (0 : Int) ≤ 2 ^ k := Int.le_of_lt (Int.pow_pos (by decide))
+  exact ⟨Int.mul_le_mul_of_nonneg_right h1 hp, Int.mul_le_mul_of_nonneg_right h2 hp⟩
+
+/-- B3: arithmetic (floor) shift right is monotone. -/
+theorem ival_shr_sound (x lo hi : Int) (k : Nat) (h1 : lo ≤ x) (h2 : x ≤ hi) :
+    lo >>> k ≤ x >>> k ∧ x >>> k ≤ hi >>> k := by
+  rw [Int.shiftRight_eq_div_pow, Int.shiftRight_eq_div_pow, Int.shiftRight_eq_div_pow]
+  have hp : (0 : Int) < ((2 ^ k : Nat) : Int) := by
+    have := Nat.two_pow_pos k; omega
+  exact ⟨Int.ediv_le_ediv hp h1, Int.ediv_le_ediv hp h2⟩
+
+/-- B4: nonnegative `and` is bounded by both operands. -/
+theorem ival_and_nonneg_sound (a b : Nat) : a &&& b ≤ min a b :=
+  Nat.le_min.mpr ⟨Nat.and_le_left, Nat.and_le_right⟩
+
+/-- B5: nonnegative `or` stays below `2^n` and dominates both operands. -/
+theorem ival_or_nonneg_sound (a b n : Nat) (ha : a < 2 ^ n) (hb : b < 2 ^ n) :
+    a ||| b < 2 ^ n ∧ max a b ≤ a ||| b :=
+  ⟨Nat.or_lt_two_pow ha hb, Nat.max_le.mpr ⟨Nat.left_le_or, Nat.right_le_or⟩⟩
+
+/-- B5: nonnegative `xor` stays below `2^n`. -/
+theorem ival_xor_nonneg_sound (a b n : Nat) (ha : a < 2 ^ n) (hb : b < 2 ^ n) :
+    a ^^^ b < 2 ^ n :=
+  Nat.xor_lt_two_pow ha hb
+
+/-! ### C. Verified i64 bitvector peephole catalog (`crates/zed-opt/src/bv_peephole.rs`) -/
+
+/-- C1 `MulLea3`. -/
+theorem peep_mul_lea3 (x : BitVec 64) : x * 3 = x + (x <<< 1) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- C1 `MulLea5`. -/
+theorem peep_mul_lea5 (x : BitVec 64) : x * 5 = x + (x <<< 2) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- C1 `MulLea9`. -/
+theorem peep_mul_lea9 (x : BitVec 64) : x * 9 = x + (x <<< 3) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- C2 `MulPow2Shl` (any width, any `k`). -/
+theorem peep_mul_pow2_shl {w : Nat} (x : BitVec w) (k : Nat) : x * (1#w <<< k) = x <<< k := by
+  rw [BitVec.shiftLeft_eq_mul_twoPow x k]; rfl
+
+/-- C3 `UDivPow2Shr`. -/
+theorem peep_udiv_pow2_shr (x : BitVec 64) (k : Nat) (hk : k < 64) :
+    x / (1#64 <<< k) = x >>> k :=
+  BitVec.udiv_twoPow_eq_of_lt hk
+
+/-- C4 `URemPow2Mask`. -/
+theorem peep_urem_pow2_mask (x : BitVec 64) (k : Nat) (hk : k < 64) :
+    x % (1#64 <<< k) = x &&& ((1#64 <<< k) - 1) := by
+  apply BitVec.eq_of_toNat_eq
+  have hp : 2 ^ k < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) hk
+  have hp0 : 0 < 2 ^ k := Nat.two_pow_pos k
+  have h1 : (1#64 <<< k).toNat = 2 ^ k := by
+    simp [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]; omega
+  have h2 : ((1#64 <<< k) - 1).toNat = 2 ^ k - 1 := by
+    rw [BitVec.toNat_sub, h1]; simp; omega
+  rw [BitVec.toNat_umod, BitVec.toNat_and, h1, h2, Nat.and_two_pow_sub_one_eq_mod]
+
+/-- C5 `DivEuclidPow2Sar`: floor division by `2^k` is `sar` for all `x`
+    (including `intMin 64`) and all `k`. -/
+theorem peep_div_euclid_pow2_sar (x : BitVec 64) (k : Nat) :
+    (x.sshiftRight k).toInt = x.toInt / 2 ^ k := by
+  rw [BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow]; simp
+
+/-- C6 `RemEuclidPow2Mask` (`k ≤ 62`, all `x`). -/
+theorem peep_rem_euclid_pow2_mask (x : BitVec 64) (k : Nat) (hk : k ≤ 62) :
+    (x &&& ((1#64 <<< k) - 1)).toInt = x.toInt % 2 ^ k := by
+  have hp : 2 ^ k ≤ 2 ^ 62 := Nat.pow_le_pow_right (by decide) hk
+  have hp0 : 0 < 2 ^ k := Nat.two_pow_pos k
+  have h1 : (1#64 <<< k).toNat = 2 ^ k := by
+    simp [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]; omega
+  have h2 : ((1#64 <<< k) - 1).toNat = 2 ^ k - 1 := by
+    rw [BitVec.toNat_sub, h1]; simp; omega
+  have hn : (x &&& ((1#64 <<< k) - 1)).toNat = x.toNat % 2 ^ k := by
+    rw [BitVec.toNat_and, h2, Nat.and_two_pow_sub_one_eq_mod]
+  have hlt : x.toNat % 2 ^ k < 2 ^ k := Nat.mod_lt _ hp0
+  have hmsb : (x &&& ((1#64 <<< k) - 1)).msb = false := by
+    rw [BitVec.msb_eq_false_iff_two_mul_lt, hn]; omega
+  rw [BitVec.toInt_eq_toNat_of_msb hmsb, hn, BitVec.toInt_eq_toNat_cond]
+  have hk2 : ((2 ^ k : Nat) : Int) = (2 : Int) ^ k := by simp
+  split
+  · rw [Int.natCast_emod, hk2]
+  · have h64 : ((2 ^ 64 : Nat) : Int) = (2 : Int) ^ k * (2 : Int) ^ (64 - k) := by
+      rw [← Int.pow_add, Nat.add_sub_cancel' (by omega)]; simp
+    rw [h64, Int.natCast_emod, hk2, Int.sub_eq_add_neg, ← Int.mul_neg, Int.add_mul_emod_self_left]
+
+/-- C7 `SDivPow2NonNeg`: truncating `sdiv` by `2^k` is `shr` on range-proved
+    nonnegative operands. -/
+theorem peep_sdiv_pow2_nonneg (x : BitVec 64) (k : Nat) (hk : k ≤ 62) (hx : 0 ≤ x.toInt) : -- ablation:sdiv-nonneg
+    x.sdiv (1#64 <<< k) = x >>> k := by
+  have hxm : x.msb = false := by
+    rw [BitVec.msb_eq_false_iff_two_mul_lt]
+    rw [BitVec.toInt_eq_toNat_cond] at hx
+    have := x.isLt
+    split at hx
+    · assumption
+    · omega
+  have hp : 2 ^ k ≤ 2 ^ 62 := Nat.pow_le_pow_right (by decide) hk
+  have hp2 : 2 ^ k < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by omega)
+  have h1 : (1#64 <<< k).toNat = 2 ^ k := by
+    simp [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]; omega
+  have hym : (1#64 <<< k).msb = false := by
+    rw [BitVec.msb_eq_false_iff_two_mul_lt, h1]; omega
+  rw [BitVec.sdiv_eq, hxm, hym]
+  exact BitVec.udiv_twoPow_eq_of_lt (by omega)
+
+/-- C8 `SelectMask`: branchless `@cryptosafe` select. -/
+theorem peep_select_mask {w : Nat} (a b : BitVec w) (c : Bool) :
+    b ^^^ ((a ^^^ b) &&& (0#w - (if c then 1#w else 0#w))) = if c then a else b := by
+  cases c
+  · simp
+  · have hm : 0#w - 1#w = BitVec.allOnes w := by
+      apply BitVec.eq_of_toNat_eq
+      simp [BitVec.toNat_allOnes]
+      rcases Nat.eq_zero_or_pos w with hw | hw
+      · subst hw; decide
+      · have h2 : 2 ^ 1 ≤ 2 ^ w := Nat.pow_le_pow_right (by decide) hw
+        rw [Nat.mod_eq_of_lt (show 1 < 2 ^ w by omega), Nat.mod_eq_of_lt (by omega)]
+    simp only [ite_true, hm, BitVec.and_allOnes]
+    rw [BitVec.xor_comm a b, ← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor]
+
+/-- C9 `SDivNegOne`: `x.sdiv (-1) = -x` for all `x` (wrapping). -/
+theorem peep_sdiv_neg_one (x : BitVec 64) : x.sdiv (-1) = -x := by
+  apply BitVec.toInt_inj.mp
+  rw [BitVec.toInt_sdiv, show (-1 : BitVec 64).toInt = -1 by decide, BitVec.toInt_neg]
+  simp [Int.tdiv_neg, Int.tdiv_one]
+
+/-- C9 edge case: `-(intMin 64) = intMin 64`. -/
+theorem peep_neg_int_min : -(BitVec.intMin 64) = BitVec.intMin 64 := BitVec.neg_intMin
+
+/-- C9 edge case: `(intMin 64).sdiv (-1) = intMin 64`. -/
+theorem peep_sdiv_int_min_neg_one : (BitVec.intMin 64).sdiv (-1) = BitVec.intMin 64 := by
+  decide
+
+/-- Trapping x86 `idiv` model: `none` on `#DE` (divide by zero or `intMin / -1`). -/
+def sdivTrap (x y : BitVec 64) : Option (BitVec 64) :=
+  if y = 0 ∨ (x = BitVec.intMin 64 ∧ y = -1) then none else some (x.sdiv y)
+
+/-- C9 as a refinement of trapping `idiv`: whenever the trapping source returns
+    `some v`, the total rewrite `-x` returns `v`. -/
+theorem peep_sdiv_neg_one_refines (x v : BitVec 64) (h : sdivTrap x (-1) = some v) : -x = v := by
+  unfold sdivTrap at h
+  split at h
+  · exact absurd h (by simp)
+  · injection h with h; rw [← h, peep_sdiv_neg_one]
+
+/-- Sign mask: `x.sshiftRight 63` is all-ones or zero. -/
+theorem sshiftRight63_eq (x : BitVec 64) :
+    x.sshiftRight 63 = if x.msb then BitVec.allOnes 64 else 0#64 := by
+  apply BitVec.toInt_inj.mp
+  rw [BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow, BitVec.toInt_eq_toNat_cond]
+  have := x.isLt
+  cases hm : x.msb
+  · rw [BitVec.msb_eq_false_iff_two_mul_lt] at hm
+    simp only [hm, ite_true]
+    simp; omega
+  · have hm' : ¬ 2 * x.toNat < 2 ^ 64 := by
+      intro h; rw [← BitVec.msb_eq_false_iff_two_mul_lt] at h; rw [h] at hm; cases hm
+    simp only [hm', ite_false]
+    simp; omega
+
+/-- C10 `AbsBranchless`. -/
+theorem peep_abs_branchless (x : BitVec 64) :
+    (x ^^^ x.sshiftRight 63) - x.sshiftRight 63 = if x.msb then -x else x := by
+  rw [sshiftRight63_eq]
+  cases x.msb
+  · simp
+  · simp only [ite_true, BitVec.xor_allOnes]
+    apply BitVec.eq_of_toNat_eq
+    simp [BitVec.toNat_sub, BitVec.toNat_not, BitVec.toNat_neg]
+    omega
+
+/-- C10 negative edge case: branchless abs of `intMin 64` is still negative, so
+    `abs(x) ≥ 0` must not be assumed on i64 words. -/
+theorem peep_abs_int_min_negative :
+    ¬ (0 ≤ ((BitVec.intMin 64 ^^^ (BitVec.intMin 64).sshiftRight 63)
+            - (BitVec.intMin 64).sshiftRight 63).toInt) := by
+  decide
+
+/-- C11 refutation: truncating `sdiv` by 2 differs from `sar 1` (at `x = -1`),
+    so C5 genuinely needs Euclidean semantics. -/
+theorem peep_sdiv_ne_sar_refuted : ∃ x : BitVec 64, x.sdiv (1#64 <<< 1) ≠ x.sshiftRight 1 :=
+  ⟨-1, by decide⟩
+
+/-! ### Axiom audit (Step 9C domain and peephole theorems) -/
+
+/--
+info: 'ZedVerify.cong_divisor_step_dvd' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_divisor_step_dvd
+
+/--
+info: 'ZedVerify.cong_rem_euclid_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_rem_euclid_sound
+
+/--
+info: 'ZedVerify.cong_div_euclid_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_div_euclid_sound
+
+/--
+info: 'ZedVerify.ival_bit_not_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ival_bit_not_sound
+
+/--
+info: 'ZedVerify.ival_shl_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ival_shl_sound
+
+/--
+info: 'ZedVerify.ival_shr_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ival_shr_sound
+
+/--
+info: 'ZedVerify.ival_and_nonneg_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ival_and_nonneg_sound
+
+/--
+info: 'ZedVerify.ival_or_nonneg_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ival_or_nonneg_sound
+
+/--
+info: 'ZedVerify.ival_xor_nonneg_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ival_xor_nonneg_sound
+
+/--
+info: 'ZedVerify.peep_mul_lea3' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_mul_lea3
+
+/--
+info: 'ZedVerify.peep_mul_lea5' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_mul_lea5
+
+/--
+info: 'ZedVerify.peep_mul_lea9' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_mul_lea9
+
+/--
+info: 'ZedVerify.peep_mul_pow2_shl' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_mul_pow2_shl
+
+/--
+info: 'ZedVerify.peep_udiv_pow2_shr' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_udiv_pow2_shr
+
+/--
+info: 'ZedVerify.peep_urem_pow2_mask' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_urem_pow2_mask
+
+/--
+info: 'ZedVerify.peep_div_euclid_pow2_sar' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_div_euclid_pow2_sar
+
+/--
+info: 'ZedVerify.peep_rem_euclid_pow2_mask' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_rem_euclid_pow2_mask
+
+/--
+info: 'ZedVerify.peep_sdiv_pow2_nonneg' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_sdiv_pow2_nonneg
+
+/--
+info: 'ZedVerify.peep_select_mask' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_select_mask
+
+/--
+info: 'ZedVerify.peep_sdiv_neg_one' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_sdiv_neg_one
+
+/--
+info: 'ZedVerify.peep_neg_int_min' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_neg_int_min
+
+/--
+info: 'ZedVerify.peep_sdiv_int_min_neg_one' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms peep_sdiv_int_min_neg_one
+
+/--
+info: 'ZedVerify.peep_sdiv_neg_one_refines' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_sdiv_neg_one_refines
+
+/--
+info: 'ZedVerify.peep_abs_branchless' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_abs_branchless
+
+/--
+info: 'ZedVerify.peep_abs_int_min_negative' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms peep_abs_int_min_negative
+
+/--
+info: 'ZedVerify.peep_sdiv_ne_sar_refuted' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms peep_sdiv_ne_sar_refuted
+
+end Step9CDomains
+
+namespace MOpLayer
+
+/-!
+### ISA-generic micro-op (`MOp`) verification layer
+
+A minimal deterministic micro-op IR (`setReg`, `load`, `store`, `flags`, `branch`,
+`guard`, `unmodeled`, `sys`, `ite`) with a fuel-bounded small-step semantics over a
+machine state of `BitVec 64` registers, one flag bit, a program counter, cell
+memory, a heap of regions carrying a Perceus liveness bit, a DOIT/DIT mode bit and
+an observation trace of `(pc, accessed addresses, latency leak)`.
+
+* `unmodeled` is the register-only footprint step (`unmodeledStep`): an arbitrary
+  deterministic function of its input registers, written to one output register,
+  touching no memory and no control flow (FP/SIMD steps are abstracted this way).
+* Memory accesses fault with `bounds` (outside every region), `uaf` (only inside
+  freed regions), or `misaligned`; `free` of a non-live pointer faults with
+  `invalidFree`. `guard` failure and `ud2`/`brk` are safe `trapped` stops.
+
+Results proved once over `MOp`:
+* `mop_checker_sound` — the decidable per-PC hint checker `check` (invariant
+  preservation) implies that no run of any length faults;
+* `isa_lowering_sound` — the transfer to any `IsaLowering` instance (tiny
+  `x86_64` and `aarch64` subsets are instantiated below);
+* `rel_total_refine_of_meets_partial`, `relsim_partial_equiv` — the relational
+  framework (`Meets`, `PartialEquiv`, `TotalRefine`, `RelSim`), instantiated by the
+  `imul`→`lea` total refinement `mop_mul3_lea_total_refine`;
+* `ct_trace_equiv` — 1-bit `#secret` PC/address/latency independence.
+-/
+
+
+/-- 64-bit machine word. -/
+abbrev Word := BitVec 64
+
+/-- Binary ALU operators of the generic micro-op layer. -/
+inductive BinOp where
+  | add | sub | mul | band | bor | bxor | shl | lshr | ashr | udiv | urem
+  deriving DecidableEq, Repr
+
+/-- Exact `BitVec 64` semantics of each ALU operator (shift amounts are taken
+    verbatim; ISA lowerings insert any architectural masking explicitly). -/
+def BinOp.eval : BinOp → Word → Word → Word
+  | .add, a, b => a + b
+  | .sub, a, b => a - b
+  | .mul, a, b => a * b
+  | .band, a, b => a &&& b
+  | .bor, a, b => a ||| b
+  | .bxor, a, b => a ^^^ b
+  | .shl, a, b => a <<< b.toNat
+  | .lshr, a, b => a >>> b.toNat
+  | .ashr, a, b => a.sshiftRight b.toNat
+  | .udiv, a, b => a / b
+  | .urem, a, b => a % b
+
+/-- Data-independent-timing whitelist: `mul` is constant-time only under the
+    DOIT/DIT mode bit; division is never whitelisted. -/
+def BinOp.dataIndep (doit : Bool) : BinOp → Bool
+  | .mul => doit
+  | .udiv => false
+  | .urem => false
+  | _ => true
+
+/-- Pure register expressions. -/
+inductive Expr where
+  | reg (r : Nat)
+  | imm (v : Word)
+  | bin (op : BinOp) (a b : Expr)
+  deriving DecidableEq, Repr
+
+def Expr.eval (rf : Nat → Word) : Expr → Word
+  | .reg r => rf r
+  | .imm v => v
+  | .bin op a b => op.eval (a.eval rf) (b.eval rf)
+
+/-- Observable latency of evaluating an expression: whitelisted operators are
+    constant-time (contribute `0`); others leak through the latency oracle. -/
+def Expr.lat (lat : BinOp → Word → Word → Nat) (doit : Bool) (rf : Nat → Word) : Expr → Nat
+  | .reg _ => 0
+  | .imm _ => 0
+  | .bin op a b =>
+      a.lat lat doit rf + b.lat lat doit rf +
+        (if op.dataIndep doit then 0 else lat op (a.eval rf) (b.eval rf))
+
+inductive CmpOp where
+  | eq | ult | slt
+  deriving DecidableEq, Repr
+
+def CmpOp.eval : CmpOp → Word → Word → Bool
+  | .eq, a, b => a == b
+  | .ult, a, b => a.ult b
+  | .slt, a, b => a.slt b
+
+inductive Cond where
+  | always | ifSet | ifClear
+  deriving DecidableEq, Repr
+
+def Cond.eval (f : Bool) : Cond → Bool
+  | .always => true
+  | .ifSet => f
+  | .ifClear => !f
+
+/-- Effective address `base + idx * scale + disp` (wrapping, as on hardware),
+    with required alignment `2 ^ alg`. -/
+structure Addr where
+  base : Nat
+  idx : Nat
+  scale : Nat
+  disp : Nat
+  alg : Nat
+  deriving DecidableEq, Repr
+
+def Addr.ea (rf : Nat → Word) (a : Addr) : Nat :=
+  (rf a.base + rf a.idx * BitVec.ofNat 64 a.scale + BitVec.ofNat 64 a.disp).toNat
+
+inductive SysOp where
+  | call (fid : Nat) (args : List Nat) (dst : Nat)
+  | free (r : Nat)
+  | ret
+  | trap
+  deriving DecidableEq, Repr
+
+/-- The ISA-generic deterministic micro-op IR. -/
+inductive MOp where
+  | setReg (dst : Nat) (e : Expr)
+  | load (dst : Nat) (a : Addr)
+  | store (a : Addr) (src : Nat)
+  | flags (op : CmpOp) (a b : Expr)
+  | branch (c : Cond) (target : Nat)
+  | guard (r : Nat) (lo hi : Nat)
+  | unmodeled (fid : Nat) (ins : List Nat) (dst : Nat)
+  | sys (op : SysOp)
+  | ite (dst : Nat) (c : Cond) (a b : Nat)
+  deriving DecidableEq, Repr
+
+/-- Heap region with Perceus liveness bit. -/
+structure Region where
+  base : Nat
+  size : Nat
+  live : Bool
+  deriving DecidableEq, Repr
+
+inductive Fault where
+  | bounds | uaf | misaligned | invalidFree
+  deriving DecidableEq, Repr
+
+inductive Status where
+  | running | halted | trapped
+  | fault (f : Fault)
+  deriving DecidableEq, Repr
+
+/-- One observation: program counter, accessed addresses, and latency leak. -/
+structure Obs where
+  pc : Nat
+  addrs : List Nat
+  lat : Nat
+  deriving DecidableEq, Repr
+
+structure MState where
+  regs : Nat → Word
+  flag : Bool
+  pc : Nat
+  mem : Nat → Word
+  regions : List Region
+  status : Status
+  doit : Bool
+  trace : List Obs
+
+/-- Deterministic environment: register-only footprint functions for
+    `unmodeled` steps, external-call results, and the variable-latency oracle. -/
+structure Env where
+  unm : Nat → List Word → Word
+  ext : Nat → List Word → Word
+  lat : BinOp → Word → Word → Nat
+
+def upd (f : Nat → Word) (r : Nat) (v : Word) : Nat → Word :=
+  fun i => if i = r then v else f i
+
+def inRegion (a : Nat) (g : Region) : Bool :=
+  decide (g.base ≤ a) && decide (a < g.base + g.size)
+
+def accessFault (rs : List Region) (a alg : Nat) : Option Fault :=
+  if a % 2 ^ alg ≠ 0 then some .misaligned
+  else if rs.any (fun g => g.live && inRegion a g) then none
+  else if rs.any (fun g => inRegion a g) then some .uaf
+  else some .bounds
+
+def killBase (b : Nat) (rs : List Region) : List Region :=
+  rs.map (fun g => if g.base = b then { g with live := false } else g)
+
+/-- Execute one micro-op (the instruction at `s.pc`). -/
+def exec (env : Env) (i : MOp) (s : MState) : MState :=
+  match i with
+  | .setReg d e =>
+      { s with regs := upd s.regs d (e.eval s.regs), pc := s.pc + 1,
+               trace := ⟨s.pc, [], e.lat env.lat s.doit s.regs⟩ :: s.trace }
+  | .load d a =>
+      match accessFault s.regions (a.ea s.regs) a.alg with
+      | some f => { s with status := .fault f, trace := ⟨s.pc, [a.ea s.regs], 0⟩ :: s.trace }
+      | none => { s with regs := upd s.regs d (s.mem (a.ea s.regs)), pc := s.pc + 1,
+                         trace := ⟨s.pc, [a.ea s.regs], 0⟩ :: s.trace }
+  | .store a src =>
+      match accessFault s.regions (a.ea s.regs) a.alg with
+      | some f => { s with status := .fault f, trace := ⟨s.pc, [a.ea s.regs], 0⟩ :: s.trace }
+      | none => { s with mem := upd s.mem (a.ea s.regs) (s.regs src), pc := s.pc + 1,
+                         trace := ⟨s.pc, [a.ea s.regs], 0⟩ :: s.trace }
+  | .flags op a b =>
+      { s with flag := op.eval (a.eval s.regs) (b.eval s.regs), pc := s.pc + 1,
+               trace := ⟨s.pc, [], a.lat env.lat s.doit s.regs + b.lat env.lat s.doit s.regs⟩ :: s.trace }
+  | .branch c t =>
+      { s with pc := if c.eval s.flag then t else s.pc + 1, trace := ⟨s.pc, [], 0⟩ :: s.trace }
+  | .guard r lo hi =>
+      if lo ≤ (s.regs r).toNat ∧ (s.regs r).toNat ≤ hi then
+        { s with pc := s.pc + 1, trace := ⟨s.pc, [], 0⟩ :: s.trace }
+      else { s with status := .trapped, trace := ⟨s.pc, [], 0⟩ :: s.trace }
+  | .unmodeled fid ins d =>
+      { s with regs := upd s.regs d (env.unm fid (ins.map s.regs)), pc := s.pc + 1,
+               trace := ⟨s.pc, [], 0⟩ :: s.trace }
+  | .sys (.call fid args d) =>
+      { s with regs := upd s.regs d (env.ext fid (args.map s.regs)), pc := s.pc + 1,
+               trace := ⟨s.pc, [], 0⟩ :: s.trace }
+  | .sys (.free r) =>
+      if s.regions.any (fun g => g.live && g.base == (s.regs r).toNat) then
+        { s with regions := killBase (s.regs r).toNat s.regions, pc := s.pc + 1,
+                 trace := ⟨s.pc, [], 0⟩ :: s.trace }
+      else { s with status := .fault .invalidFree, trace := ⟨s.pc, [], 0⟩ :: s.trace }
+  | .sys .ret => { s with status := .halted, trace := ⟨s.pc, [], 0⟩ :: s.trace }
+  | .sys .trap => { s with status := .trapped, trace := ⟨s.pc, [], 0⟩ :: s.trace }
+  | .ite d c a b =>
+      { s with regs := upd s.regs d (if c.eval s.flag then s.regs a else s.regs b),
+               pc := s.pc + 1, trace := ⟨s.pc, [], 0⟩ :: s.trace }
+
+def step (env : Env) (p : List MOp) (s : MState) : MState :=
+  match s.status with
+  | .running =>
+      match p[s.pc]? with
+      | some i => exec env i s
+      | none => { s with status := .trapped }
+  | _ => s
+
+/-- Fuel-bounded execution. -/
+def run (env : Env) (p : List MOp) : Nat → MState → MState
+  | 0, s => s
+  | n + 1, s => run env p n (step env p s)
+
+theorem step_of_not_running (env : Env) (p : List MOp) (s : MState)
+    (h : s.status ≠ .running) : step env p s = s := by
+  unfold step; split
+  · rename_i h'; exact absurd h' h
+  · rfl
+
+theorem run_of_not_running (env : Env) (p : List MOp) (s : MState)
+    (h : s.status ≠ .running) : ∀ n, run env p n s = s := by
+  intro n
+  induction n with
+  | zero => rfl
+  | succ n ih => simp only [run, step_of_not_running env p s h, ih]
+
+theorem run_add (env : Env) (p : List MOp) (m n : Nat) (s : MState) :
+    run env p (m + n) s = run env p n (run env p m s) := by
+  induction m generalizing s with
+  | zero => simp [run]
+  | succ m ih => rw [Nat.succ_add]; simp only [run]; exact ih _
+
+/-! ### Abstract per-PC hints and the memory-safety checker -/
+
+inductive Fact where
+  | ival (r : Nat) (lo hi : Nat)
+  | cong (r : Nat) (m c : Nat)
+  | ptr (r : Nat) (k : Nat)
+  | live (k : Nat)
+  | rgn (k : Nat) (sz al : Nat)
+  deriving DecidableEq, Repr
+
+def Fact.sat (rf : Nat → Word) (rs : List Region) : Fact → Prop
+  | .ival r lo hi => lo ≤ (rf r).toNat ∧ (rf r).toNat ≤ hi
+  | .cong r m c => (rf r).toNat % m = c % m
+  | .ptr r k => ∃ g, rs[k]? = some g ∧ (rf r).toNat = g.base
+  | .live k => ∃ g, rs[k]? = some g ∧ g.live = true
+  | .rgn k sz al => ∃ g, rs[k]? = some g ∧ sz ≤ g.size ∧ g.base + sz ≤ 2 ^ 64 ∧ g.base % 2 ^ al = 0
+
+def Fact.mentions (d : Nat) : Fact → Bool
+  | .ival r _ _ => r == d
+  | .cong r _ _ => r == d
+  | .ptr r _ => r == d
+  | .live _ => false
+  | .rgn _ _ _ => false
+
+def Fact.entails : Fact → Fact → Bool
+  | .ival r lo hi, .ival r' lo' hi' => r == r' && decide (lo' ≤ lo) && decide (hi ≤ hi')
+  | f, g => f == g
+
+def implies (fs gs : List Fact) : Bool :=
+  gs.all (fun g => fs.any (fun f => f.entails g))
+
+def kill (d : Nat) (h : List Fact) : List Fact :=
+  h.filter (fun f => !f.mentions d)
+
+def rename (src dst : Nat) : Fact → Option Fact
+  | .ival r lo hi => if r = src then some (.ival dst lo hi) else none
+  | .cong r m c => if r = src then some (.cong dst m c) else none
+  | .ptr r k => if r = src then some (.ptr dst k) else none
+  | _ => none
+
+def boundedBy (r c : Nat) : Fact → Bool
+  | .ival r' _ hi => r' == r && decide (hi + c < 2 ^ 64)
+  | _ => false
+
+def shiftFact (r d c : Nat) (h : List Fact) : Fact → Option Fact
+  | .ival r' lo hi => if r' = r ∧ hi + c < 2 ^ 64 then some (.ival d (lo + c) (hi + c)) else none
+  | .cong r' m a => if r' = r ∧ h.any (boundedBy r c) = true then some (.cong d m (a + c)) else none
+  | _ => none
+
+/-- Facts generated for `dst := e`. -/
+def genSet (d : Nat) (h : List Fact) : Expr → List Fact
+  | .reg r => h.filterMap (rename r d)
+  | .imm v => [.ival d v.toNat v.toNat, .cong d 0 v.toNat]
+  | .bin .band _ (.imm m) => [.ival d 0 m.toNat]
+  | .bin .add (.reg r) (.imm c) => h.filterMap (shiftFact r d c.toNat h)
+  | _ => []
+
+def freePost (r : Nat) (h : List Fact) : List Fact :=
+  h.filter (fun f => match f with
+    | .live j => !(h.contains (.ptr r j)) -- ablation:free
+    | _ => true)
+
+/-- Abstract transformer. -/
+def post (i : MOp) (h : List Fact) : List Fact :=
+  match i with
+  | .setReg d e => kill d h ++ genSet d h e
+  | .load d _ => kill d h
+  | .store _ _ => h
+  | .flags _ _ _ => h
+  | .branch _ _ => h
+  | .guard r lo hi => .ival r lo hi :: h
+  | .unmodeled _ _ d => kill d h
+  | .sys (.call _ _ d) => kill d h
+  | .sys (.free r) => freePost r h
+  | .sys .ret => h
+  | .sys .trap => h
+  | .ite d _ _ _ => kill d h
+
+def succs (pc : Nat) : MOp → List Nat
+  | .branch _ t => [t, pc + 1]
+  | .sys .ret => []
+  | .sys .trap => []
+  | _ => [pc + 1]
+
+/-- Upper bounds known for register `r` (the trivial word bound is always available). -/
+def hisOf (h : List Fact) (r : Nat) : List Nat :=
+  (2 ^ 64 - 1) :: h.filterMap (fun f => match f with
+    | .ival r' _ hi => if r' = r then some hi else none
+    | _ => none)
+
+/-- Congruences known for register `r` (the trivial `x ≡ 0 (mod 1)` is always available). -/
+def congsOf (h : List Fact) (r : Nat) : List (Nat × Nat) :=
+  (1, 0) :: h.filterMap (fun f => match f with
+    | .cong r' m c => if r' = r then some (m, c) else none
+    | _ => none)
+
+def rgnOk (h : List Fact) (a : Addr) (k : Nat) : Fact → Bool
+  | .rgn k' sz al =>
+      k' == k && decide (a.alg ≤ al) &&
+      (hisOf h a.idx).any (fun hi => decide (hi * a.scale + a.disp < sz)) && -- ablation:bounds
+      (congsOf h a.idx).any (fun mc =>
+        decide (mc.1 * a.scale % 2 ^ a.alg = 0) &&
+        decide ((mc.2 % mc.1 * a.scale + a.disp) % 2 ^ a.alg = 0))
+  | _ => false
+
+def ptrOk (h : List Fact) (a : Addr) : Fact → Bool
+  | .ptr r k => r == a.base && h.contains (.live k) && h.any (rgnOk h a k) -- ablation:liveness
+  | _ => false
+
+def accessOk (h : List Fact) (a : Addr) : Bool := h.any (ptrOk h a)
+
+def freeOk (r : Nat) (h : List Fact) : Bool :=
+  h.any (fun f => match f with
+    | .ptr r' k => r' == r && h.contains (.live k)
+    | _ => false)
+
+def pre (h : List Fact) : MOp → Bool
+  | .load _ a => accessOk h a
+  | .store a _ => accessOk h a
+  | .sys (.free r) => freeOk r h
+  | _ => true
+
+def hintAt (hs : List (List Fact)) (pc : Nat) : List Fact := hs.getD pc []
+
+def checkAt (hs : List (List Fact)) (pc : Nat) (i : MOp) : Bool :=
+  pre (hintAt hs pc) i && (succs pc i).all (fun t => implies (post i (hintAt hs pc)) (hintAt hs t))
+
+def checkFrom (hs : List (List Fact)) : Nat → List MOp → Bool
+  | _, [] => true
+  | pc, i :: rest => checkAt hs pc i && checkFrom hs (pc + 1) rest
+
+/-- The decidable per-PC hint checker. -/
+def check (p : List MOp) (hs : List (List Fact)) : Bool := checkFrom hs 0 p
+
+/-! ### Soundness of the memory-safety checker (proved once over `MOp`) -/
+
+def AllSat (h : List Fact) (rf : Nat → Word) (rs : List Region) : Prop :=
+  ∀ f ∈ h, f.sat rf rs
+
+/-- Region bases are pairwise distinct (heap well-formedness; preserved by `free`). -/
+def Distinct (rs : List Region) : Prop :=
+  ∀ (i j : Nat) (gi gj : Region), rs[i]? = some gi → rs[j]? = some gj → gi.base = gj.base → i = j
+
+theorem checkFrom_get (hs : List (List Fact)) :
+    ∀ (l : List MOp) (pc0 j : Nat) (i : MOp), checkFrom hs pc0 l = true → l[j]? = some i →
+      checkAt hs (pc0 + j) i = true := by
+  intro l
+  induction l with
+  | nil => intro _ _ _ _ hj; simp at hj
+  | cons x rest ih =>
+      intro pc0 j i hc hj
+      simp only [checkFrom, Bool.and_eq_true] at hc
+      cases j with
+      | zero => simp at hj; subst hj; simpa using hc.1
+      | succ j =>
+          have := ih (pc0 + 1) j i hc.2 (by simpa using hj)
+          rwa [Nat.add_assoc, Nat.add_comm 1 j] at this
+
+theorem entails_sound (rf : Nat → Word) (rs : List Region) :
+    ∀ f g : Fact, f.entails g = true → f.sat rf rs → g.sat rf rs := by
+  intro f g he hf
+  cases f <;> cases g <;> simp_all [Fact.entails, Fact.sat] <;> omega
+
+theorem implies_sound (rf : Nat → Word) (rs : List Region) (fs gs : List Fact)
+    (hi : implies fs gs = true) (hf : AllSat fs rf rs) : AllSat gs rf rs := by
+  intro g hg
+  simp only [implies, List.all_eq_true] at hi
+  obtain ⟨f, hfm, he⟩ := List.any_eq_true.mp (hi g hg)
+  exact entails_sound rf rs f g he (hf f hfm)
+
+theorem sat_upd (rf : Nat → Word) (rs : List Region) (d : Nat) (v : Word) (f : Fact)
+    (hm : f.mentions d = false) (hf : f.sat rf rs) : f.sat (upd rf d v) rs := by
+  cases f <;> simp_all [Fact.mentions, Fact.sat, upd]
+
+theorem kill_sound (rf : Nat → Word) (rs : List Region) (d : Nat) (v : Word) (h : List Fact)
+    (hs : AllSat h rf rs) : AllSat (kill d h) (upd rf d v) rs := by
+  intro f hf
+  simp only [kill, List.mem_filter, Bool.not_eq_true'] at hf
+  exact sat_upd rf rs d v f hf.2 (hs f hf.1)
+
+theorem toNat_add_of_lt (x c : Word) (h : x.toNat + c.toNat < 2 ^ 64) :
+    (x + c).toNat = x.toNat + c.toNat := by
+  rw [BitVec.toNat_add, Nat.mod_eq_of_lt h]
+
+theorem genSet_sound (rf : Nat → Word) (rs : List Region) (d : Nat) (h : List Fact)
+    (hs : AllSat h rf rs) (e : Expr) : AllSat (genSet d h e) (upd rf d (e.eval rf)) rs := by
+  intro f hf
+  cases e with
+  | reg r =>
+      simp only [genSet, List.mem_filterMap] at hf
+      obtain ⟨g, hg, hr⟩ := hf
+      have hsat := hs g hg
+      cases g <;> simp only [rename] at hr <;> (try split at hr) <;> (try cases hr) <;>
+        (try contradiction) <;> simp_all [Fact.sat, upd, Expr.eval]
+  | imm v =>
+      simp only [genSet, List.mem_cons, List.not_mem_nil, or_false] at hf
+      rcases hf with hf | hf <;> subst hf <;> simp [Fact.sat, upd, Expr.eval]
+  | bin op a b =>
+      cases op <;> cases a <;> cases b <;> simp only [genSet, List.not_mem_nil] at hf
+      · -- add (reg r) (imm c)
+        rename_i r c
+        simp only [List.mem_filterMap] at hf
+        obtain ⟨g, hg, hr⟩ := hf
+        have hsat := hs g hg
+        cases g with
+        | ival r' lo hi =>
+            simp only [shiftFact] at hr
+            split at hr
+            · rename_i hc
+              cases hr
+              obtain ⟨hr', hlt⟩ := hc
+              subst hr'
+              simp only [Fact.sat] at hsat ⊢
+              simp only [upd, ite_true, Expr.eval, BinOp.eval]
+              rw [toNat_add_of_lt _ _ (by omega)]
+              omega
+            · cases hr
+        | cong r' m a0 =>
+            simp only [shiftFact] at hr
+            split at hr
+            · rename_i hc
+              cases hr
+              obtain ⟨hr', hb⟩ := hc
+              subst hr'
+              obtain ⟨g2, hg2, hb2⟩ := List.any_eq_true.mp hb
+              have hsat2 := hs g2 hg2
+              cases g2 <;> simp only [boundedBy, Bool.false_eq_true] at hb2
+              rename_i r2 lo2 hi2
+              simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hb2
+              obtain ⟨hr2, hlt⟩ := hb2
+              subst hr2
+              simp only [Fact.sat] at hsat hsat2 ⊢
+              simp only [upd, ite_true, Expr.eval, BinOp.eval]
+              rw [toNat_add_of_lt _ _ (by omega), Nat.add_mod, hsat, ← Nat.add_mod]
+            · cases hr
+        | ptr _ _ => simp [shiftFact] at hr
+        | live _ => simp [shiftFact] at hr
+        | rgn _ _ _ => simp [shiftFact] at hr
+      all_goals
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
+        subst hf
+        simp only [Fact.sat, upd, ite_true, Expr.eval, BinOp.eval, BitVec.toNat_and]
+        exact ⟨Nat.zero_le _, Nat.and_le_right⟩
+
+theorem ea_eq (b i : Word) (s d : Nat) (h : b.toNat + i.toNat * s + d < 2 ^ 64) :
+    (b + i * BitVec.ofNat 64 s + BitVec.ofNat 64 d).toNat = b.toNat + i.toNat * s + d := by
+  have hd : d % 2 ^ 64 = d := Nat.mod_eq_of_lt (by omega)
+  have his : i.toNat * (s % 2 ^ 64) = i.toNat * s := by
+    rcases Nat.eq_zero_or_pos i.toNat with h0 | h0
+    · simp [h0]
+    · have : s ≤ i.toNat * s := Nat.le_mul_of_pos_left s h0
+      rw [Nat.mod_eq_of_lt (by omega)]
+  simp only [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_ofNat, hd, his]
+  have h1 : i.toNat * s % 2 ^ 64 = i.toNat * s := Nat.mod_eq_of_lt (by omega)
+  rw [h1, Nat.mod_eq_of_lt (a := b.toNat + i.toNat * s) (by omega), Nat.mod_eq_of_lt h]
+
+theorem hisOf_sound (rf : Nat → Word) (rs : List Region) (h : List Fact) (r hi : Nat)
+    (hs : AllSat h rf rs) (hm : hi ∈ hisOf h r) : (rf r).toNat ≤ hi := by
+  simp only [hisOf, List.mem_cons, List.mem_filterMap] at hm
+  rcases hm with hm | ⟨f, hf, he⟩
+  · have := (rf r).isLt; omega
+  · have := hs f hf
+    cases f with
+    | ival r' lo hi' =>
+        simp only at he
+        split at he
+        · cases he; rename_i hr; subst hr; exact this.2
+        · cases he
+    | _ => simp at he
+
+theorem congsOf_sound (rf : Nat → Word) (rs : List Region) (h : List Fact) (r : Nat)
+    (mc : Nat × Nat) (hs : AllSat h rf rs) (hm : mc ∈ congsOf h r) :
+    (rf r).toNat % mc.1 = mc.2 % mc.1 := by
+  simp only [congsOf, List.mem_cons, List.mem_filterMap] at hm
+  rcases hm with hm | ⟨f, hf, he⟩
+  · subst hm; simp [Nat.mod_one]
+  · have := hs f hf
+    cases f with
+    | cong r' m c =>
+        simp only at he
+        split at he
+        · cases he; rename_i hr; subst hr; exact this
+        · cases he
+    | _ => simp at he
+
+theorem align_sound (B i s d m c al alg : Nat) (hB : B % 2 ^ al = 0) (hal : alg ≤ al)
+    (hc : i % m = c % m) (h1 : m * s % 2 ^ alg = 0) (h2 : (c % m * s + d) % 2 ^ alg = 0) :
+    (B + i * s + d) % 2 ^ alg = 0 := by
+  apply Nat.mod_eq_zero_of_dvd
+  have hB' : 2 ^ alg ∣ B :=
+    Nat.dvd_trans (Nat.pow_dvd_pow 2 hal) (Nat.dvd_of_mod_eq_zero hB)
+  have key : B + i * s + d = B + (m * s) * (i / m) + (c % m * s + d) := by
+    have hdm := Nat.div_add_mod i m
+    rw [hc] at hdm
+    conv => lhs; rw [← hdm]
+    rw [Nat.add_mul, Nat.mul_right_comm m (i / m) s]
+    omega
+  rw [key]
+  exact Nat.dvd_add (Nat.dvd_add hB' (Nat.dvd_mul_right_of_dvd (Nat.dvd_of_mod_eq_zero h1) _))
+    (Nat.dvd_of_mod_eq_zero h2)
+
+theorem accessOk_sound (rf : Nat → Word) (rs : List Region) (h : List Fact) (a : Addr)
+    (hok : accessOk h a = true) (hs : AllSat h rf rs) : accessFault rs (a.ea rf) a.alg = none := by
+  obtain ⟨f, hf, hp⟩ := List.any_eq_true.mp hok
+  cases f <;> simp only [ptrOk, Bool.false_eq_true] at hp
+  rename_i r k
+  simp only [Bool.and_eq_true, beq_iff_eq] at hp
+  obtain ⟨⟨hr, hlive⟩, hrg⟩ := hp
+  subst hr
+  obtain ⟨g', hg', hro⟩ := List.any_eq_true.mp hrg
+  cases g' <;> simp only [rgnOk, Bool.false_eq_true] at hro
+  rename_i k' sz al
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hro
+  obtain ⟨⟨⟨hk, hal⟩, hhi⟩, hcg⟩ := hro
+  subst hk
+  obtain ⟨hi, hhim, hhil⟩ := List.any_eq_true.mp hhi
+  obtain ⟨mc, hmcm, hmcl⟩ := List.any_eq_true.mp hcg
+  simp only [decide_eq_true_eq, Bool.and_eq_true] at hhil hmcl
+  have hp := hs _ hf
+  have hl := hs _ ((List.contains_iff_mem).mp hlive)
+  have hg := hs _ hg'
+  simp only [Fact.sat] at hp hl hg
+  obtain ⟨g, hgk, hbase⟩ := hp
+  obtain ⟨g2, hg2k, hg2l⟩ := hl
+  obtain ⟨g3, hg3k, hsz, hfit, halign⟩ := hg
+  rw [hgk] at hg2k hg3k
+  cases hg2k; cases hg3k
+  have hidx := hisOf_sound rf rs h a.idx hi hs hhim
+  have hcong := congsOf_sound rf rs h a.idx mc hs hmcm
+  have hmul : (rf a.idx).toNat * a.scale ≤ hi * a.scale := Nat.mul_le_mul_right _ hidx
+  have hea : a.ea rf = g.base + (rf a.idx).toNat * a.scale + a.disp := by
+    unfold Addr.ea
+    rw [ea_eq _ _ _ _ (by omega), hbase]
+  have hal' := align_sound g.base (rf a.idx).toNat a.scale a.disp mc.1 mc.2 al a.alg
+    halign hal hcong hmcl.1 hmcl.2
+  have hin : rs.any (fun g => g.live && inRegion (a.ea rf) g) = true := by
+    apply List.any_eq_true.mpr
+    refine ⟨g, List.mem_of_getElem? hgk, ?_⟩
+    simp only [hg2l, inRegion, Bool.true_and, Bool.and_eq_true, decide_eq_true_eq, hea]
+    omega
+  simp only [accessFault, hea] at hin ⊢
+  rw [hal']
+  simp [hin]
+
+theorem distinct_killBase (b : Nat) (rs : List Region) (hd : Distinct rs) :
+    Distinct (killBase b rs) := by
+  intro i j gi gj hi hj he
+  simp only [killBase, List.getElem?_map] at hi hj
+  cases hri : rs[i]? <;> cases hrj : rs[j]? <;> simp only [hri, hrj, Option.map] at hi hj <;>
+    (try cases hi) <;> (try cases hj)
+  rename_i gi' gj'
+  apply hd i j gi' gj' hri hrj
+  revert he
+  split <;> split <;> simp
+
+theorem killBase_get (b : Nat) (rs : List Region) (k : Nat) :
+    (killBase b rs)[k]? = rs[k]?.map (fun g => if g.base = b then { g with live := false } else g) := by
+  simp [killBase, List.getElem?_map]
+
+theorem freeOk_sound (rf : Nat → Word) (rs : List Region) (h : List Fact) (r : Nat)
+    (hok : freeOk r h = true) (hs : AllSat h rf rs) :
+    ∃ k g, Fact.ptr r k ∈ h ∧ rs[k]? = some g ∧ g.live = true ∧ (rf r).toNat = g.base := by
+  obtain ⟨f, hf, hp⟩ := List.any_eq_true.mp hok
+  cases f <;> simp only [Bool.false_eq_true] at hp
+  rename_i r' k
+  simp only [Bool.and_eq_true, beq_iff_eq] at hp
+  obtain ⟨hr, hlive⟩ := hp
+  subst hr
+  have hp := hs _ hf
+  have hl := hs _ ((List.contains_iff_mem).mp hlive)
+  simp only [Fact.sat] at hp hl
+  obtain ⟨g, hgk, hbase⟩ := hp
+  obtain ⟨g2, hg2k, hg2l⟩ := hl
+  rw [hgk] at hg2k; cases hg2k
+  exact ⟨k, g, hf, hgk, hg2l, hbase⟩
+
+theorem freePost_sound (rf : Nat → Word) (rs : List Region) (h : List Fact) (r k : Nat) (g : Region)
+    (hs : AllSat h rf rs) (hd : Distinct rs) (hpk : Fact.ptr r k ∈ h) (hgk : rs[k]? = some g)
+    (hbase : (rf r).toNat = g.base) :
+    AllSat (freePost r h) rf (killBase (rf r).toNat rs) := by
+  intro f hf
+  simp only [freePost, List.mem_filter] at hf
+  obtain ⟨hfm, hkeep⟩ := hf
+  have hsat := hs f hfm
+  cases f with
+  | ival _ _ _ => exact hsat
+  | cong _ _ _ => exact hsat
+  | ptr r' k' =>
+      obtain ⟨g', hg', hb'⟩ := hsat
+      refine ⟨if g'.base = (rf r).toNat then { g' with live := false } else g',
+        by rw [killBase_get, hg']; rfl, ?_⟩
+      split <;> simpa using hb'
+  | rgn k' sz al =>
+      obtain ⟨g', hg', h1, h2, h3⟩ := hsat
+      refine ⟨if g'.base = (rf r).toNat then { g' with live := false } else g',
+        by rw [killBase_get, hg']; rfl, ?_⟩
+      split <;> exact ⟨h1, h2, h3⟩
+  | live j =>
+      obtain ⟨g', hg', hl'⟩ := hsat
+      simp only [Bool.not_eq_true'] at hkeep
+      have hne : g'.base ≠ (rf r).toNat := by
+        intro heq
+        have hjk := hd j k g' g hg' hgk (by rw [heq, hbase])
+        subst hjk
+        have : Fact.ptr r j ∈ h := hpk
+        simp_all
+      refine ⟨if g'.base = (rf r).toNat then { g' with live := false } else g',
+        by rw [killBase_get, hg']; rfl, ?_⟩
+      simp [hne, hl']
+
+/-- One-step invariant preservation for a single micro-op. -/
+theorem exec_good (env : Env) (i : MOp) (s : MState) (h : List Fact)
+    (hrun : s.status = .running) (hpre : pre h i = true)
+    (hs : AllSat h s.regs s.regions) (hd : Distinct s.regions) :
+    (∀ f, (exec env i s).status ≠ .fault f) ∧
+    ((exec env i s).status = .running →
+      (exec env i s).pc ∈ succs s.pc i ∧ AllSat (post i h) (exec env i s).regs (exec env i s).regions) ∧
+    Distinct (exec env i s).regions := by
+  cases i with
+  | setReg d e =>
+      refine ⟨by simp [exec, hrun], fun _ => ⟨by simp [exec, succs], ?_⟩, hd⟩
+      intro f hf
+      simp only [post, List.mem_append] at hf
+      rcases hf with hf | hf
+      · exact kill_sound _ _ d _ h hs f hf
+      · exact genSet_sound _ _ d h hs e f hf
+  | load d a =>
+      have hn := accessOk_sound _ _ h a hpre hs
+      refine ⟨by simp [exec, hn, hrun], fun _ => ⟨by simp [exec, hn, succs], ?_⟩, by simp [exec, hn, hd]⟩
+      simp only [exec, hn, post]
+      exact kill_sound _ _ d _ h hs
+  | store a src =>
+      have hn := accessOk_sound _ _ h a hpre hs
+      refine ⟨by simp [exec, hn, hrun], fun _ => ⟨by simp [exec, hn, succs], ?_⟩, by simp [exec, hn, hd]⟩
+      simp only [exec, hn, post]
+      exact hs
+  | flags op a b =>
+      exact ⟨by simp [exec, hrun], fun _ => ⟨by simp [exec, succs], hs⟩, hd⟩
+  | branch c t =>
+      refine ⟨by simp [exec, hrun], fun _ => ⟨?_, hs⟩, hd⟩
+      simp only [exec, succs]
+      split <;> simp
+  | guard r lo hi =>
+      simp only [exec]
+      split
+      · rename_i hg
+        refine ⟨by simp [hrun], fun _ => ⟨by simp [succs], ?_⟩, hd⟩
+        intro f hf
+        simp only [post, List.mem_cons] at hf
+        rcases hf with hf | hf
+        · subst hf; exact hg
+        · exact hs f hf
+      · exact ⟨by simp, by simp, hd⟩
+  | unmodeled fid ins d =>
+      exact ⟨by simp [exec, hrun], fun _ => ⟨by simp [exec, succs], kill_sound _ _ d _ h hs⟩, hd⟩
+  | sys op =>
+      cases op with
+      | call fid args d =>
+          exact ⟨by simp [exec, hrun], fun _ => ⟨by simp [exec, succs], kill_sound _ _ d _ h hs⟩, hd⟩
+      | free r =>
+          obtain ⟨k, g, hpk, hgk, hgl, hbase⟩ := freeOk_sound _ _ h r hpre hs
+          have hany : s.regions.any (fun g => g.live && g.base == (s.regs r).toNat) = true :=
+            List.any_eq_true.mpr ⟨g, List.mem_of_getElem? hgk, by simp [hgl, hbase]⟩
+          simp only [exec, hany, ite_true]
+          exact ⟨by simp [hrun], fun _ => ⟨by simp [succs],
+            freePost_sound _ _ h r k g hs hd hpk hgk hbase⟩, distinct_killBase _ _ hd⟩
+      | ret => exact ⟨by simp [exec], by simp [exec], hd⟩
+      | trap => exact ⟨by simp [exec], by simp [exec], hd⟩
+  | ite d c a b =>
+      exact ⟨by simp [exec, hrun], fun _ => ⟨by simp [exec, succs], kill_sound _ _ d _ h hs⟩, hd⟩
+
+/-- Global invariant: no fault so far, the current hint holds, heap well-formed. -/
+def Good (hs : List (List Fact)) (s : MState) : Prop :=
+  (∀ f, s.status ≠ .fault f) ∧
+  (s.status = .running → AllSat (hintAt hs s.pc) s.regs s.regions) ∧
+  Distinct s.regions
+
+theorem step_good (env : Env) (p : List MOp) (hs : List (List Fact))
+    (hc : check p hs = true) (s : MState) (hg : Good hs s) : Good hs (step env p s) := by
+  obtain ⟨hnf, hsat, hd⟩ := hg
+  by_cases hrun : s.status = .running
+  · unfold step
+    rw [hrun]
+    simp only
+    cases hi : p[s.pc]? with
+    | none => exact ⟨by simp, by simp, hd⟩
+    | some i =>
+        have hca := checkFrom_get hs p 0 s.pc i hc hi
+        rw [Nat.zero_add] at hca
+        simp only [checkAt, Bool.and_eq_true, List.all_eq_true] at hca
+        obtain ⟨hpre, hsucc⟩ := hca
+        obtain ⟨h1, h2, h3⟩ := exec_good env i s _ hrun hpre (hsat hrun) hd
+        refine ⟨h1, fun hr => ?_, h3⟩
+        obtain ⟨hpc, hpost⟩ := h2 hr
+        exact implies_sound _ _ _ _ (hsucc _ hpc) hpost
+  · rw [step_of_not_running env p s hrun]
+    exact ⟨hnf, hsat, hd⟩
+
+/-- **Memory-safety soundness, proved once over `MOp`.** If the decidable per-PC hint
+    checker accepts the decoded program and the entry state satisfies the entry hint
+    (with a well-formed heap), then no execution prefix of any length raises a fault:
+    in particular no bounds fault, no use-after-free fault, no misaligned access and
+    no invalid free. -/
+theorem mop_checker_sound (env : Env) (p : List MOp) (hs : List (List Fact))
+    (hc : check p hs = true) (s0 : MState) (hrun : s0.status = .running)
+    (hentry : AllSat (hintAt hs s0.pc) s0.regs s0.regions) (hdist : Distinct s0.regions) :
+    ∀ n f, (run env p n s0).status ≠ .fault f := by
+  have hgood : ∀ n s, Good hs s → Good hs (run env p n s) := by
+    intro n
+    induction n with
+    | zero => intro s hg; exact hg
+    | succ n ih => intro s hg; exact ih _ (step_good env p hs hc s hg)
+  intro n f
+  exact (hgood n s0 ⟨by simp [hrun], fun _ => hentry, hdist⟩).1 f
+
+/-! ### 1-bit `#secret` PC/address-independence (constant-time trace equivalence) -/
+
+/-- Taint configuration: public registers (all others secret), whether the flag
+    bit is public, whether memory is public, and the DOIT/DIT mode bit. -/
+structure CtCfg where
+  pub : List Nat
+  flagPub : Bool
+  memPub : Bool
+  doit : Bool
+
+def CtCfg.isPub (c : CtCfg) (r : Nat) : Bool := c.pub.contains r
+
+def Expr.pubB (c : CtCfg) : Expr → Bool
+  | .reg r => c.isPub r
+  | .imm _ => true
+  | .bin _ a b => a.pubB c && b.pubB c
+
+def Expr.ctOk (c : CtCfg) : Expr → Bool
+  | .reg _ => true
+  | .imm _ => true
+  | .bin op a b =>
+      a.ctOk c && b.ctOk c && ((a.pubB c && b.pubB c) || op.dataIndep c.doit) -- ablation:doit
+
+def condPub (c : CtCfg) (k : Cond) : Bool := k == .always || c.flagPub
+
+def ctInstr (c : CtCfg) : MOp → Bool
+  | .setReg d e => e.ctOk c && (!c.isPub d || e.pubB c)
+  | .load d a => c.isPub a.base && c.isPub a.idx && (!c.isPub d || c.memPub)
+  | .store a src => c.isPub a.base && c.isPub a.idx && (!c.memPub || c.isPub src)
+  | .flags _ a b => a.ctOk c && b.ctOk c && (!c.flagPub || (a.pubB c && b.pubB c))
+  | .branch k _ => condPub c k -- ablation:ct-branch
+  | .guard r _ _ => c.isPub r
+  | .unmodeled _ ins d => !c.isPub d || ins.all c.isPub
+  | .sys (.call _ args _) => args.all c.isPub
+  | .sys (.free r) => c.isPub r
+  | .sys .ret => true
+  | .sys .trap => true
+  | .ite d k a b => !c.isPub d || (condPub c k && c.isPub a && c.isPub b)
+
+/-- The decidable 1-bit taint checker. -/
+def ctCheck (c : CtCfg) (p : List MOp) : Bool := p.all (ctInstr c)
+
+/-- Low-equivalence: identical public view (pc, status, trace, heap layout,
+    DOIT mode, public flag, public registers, public memory). -/
+structure LowEq (c : CtCfg) (s1 s2 : MState) : Prop where
+  pc : s1.pc = s2.pc
+  status : s1.status = s2.status
+  trace : s1.trace = s2.trace
+  regions : s1.regions = s2.regions
+  doit1 : s1.doit = c.doit
+  doit2 : s2.doit = c.doit
+  flag : c.flagPub = true → s1.flag = s2.flag
+  regs : ∀ r, c.isPub r = true → s1.regs r = s2.regs r
+  mem : c.memPub = true → s1.mem = s2.mem
+
+theorem Expr.eval_pub (c : CtCfg) (rf1 rf2 : Nat → Word) (hr : ∀ r, c.isPub r = true → rf1 r = rf2 r) :
+    ∀ e : Expr, e.pubB c = true → e.eval rf1 = e.eval rf2 := by
+  intro e
+  induction e with
+  | reg r => intro h; exact hr r h
+  | imm _ => intro _; rfl
+  | bin op a b iha ihb =>
+      intro h
+      simp only [Expr.pubB, Bool.and_eq_true] at h
+      simp only [Expr.eval, iha h.1, ihb h.2]
+
+theorem Expr.lat_eq (c : CtCfg) (L : BinOp → Word → Word → Nat) (rf1 rf2 : Nat → Word)
+    (hr : ∀ r, c.isPub r = true → rf1 r = rf2 r) :
+    ∀ e : Expr, e.ctOk c = true → e.lat L c.doit rf1 = e.lat L c.doit rf2 := by
+  intro e
+  induction e with
+  | reg _ => intro _; rfl
+  | imm _ => intro _; rfl
+  | bin op a b iha ihb =>
+      intro h
+      simp only [Expr.ctOk, Bool.and_eq_true, Bool.or_eq_true] at h
+      obtain ⟨⟨ha, hb⟩, hpub⟩ := h
+      simp only [Expr.lat, iha ha, ihb hb]
+      rcases hpub with ⟨hpa, hpb⟩ | hdi
+      · rw [Expr.eval_pub c rf1 rf2 hr a hpa, Expr.eval_pub c rf1 rf2 hr b hpb]
+      · simp [hdi]
+
+theorem upd_low (c : CtCfg) (rf1 rf2 : Nat → Word) (d : Nat) (v1 v2 : Word)
+    (hr : ∀ r, c.isPub r = true → rf1 r = rf2 r) (hv : c.isPub d = true → v1 = v2) :
+    ∀ r, c.isPub r = true → upd rf1 d v1 r = upd rf2 d v2 r := by
+  intro r hp
+  simp only [upd]
+  split
+  · rename_i h; subst h; exact hv hp
+  · exact hr r hp
+
+theorem cond_low (c : CtCfg) (k : Cond) (f1 f2 : Bool) (hk : condPub c k = true)
+    (hf : c.flagPub = true → f1 = f2) : k.eval f1 = k.eval f2 := by
+  simp only [condPub, Bool.or_eq_true, beq_iff_eq] at hk
+  rcases hk with hk | hk
+  · subst hk; rfl
+  · rw [hf hk]
+
+theorem list_map_low (c : CtCfg) (rf1 rf2 : Nat → Word) (hr : ∀ r, c.isPub r = true → rf1 r = rf2 r)
+    (l : List Nat) (hl : l.all c.isPub = true) : l.map rf1 = l.map rf2 := by
+  apply List.map_congr_left
+  intro r hm
+  exact hr r ((List.all_eq_true.mp hl) r hm)
+
+theorem exec_low (env : Env) (c : CtCfg) (i : MOp) (s1 s2 : MState)
+    (hi : ctInstr c i = true) (L : LowEq c s1 s2) : LowEq c (exec env i s1) (exec env i s2) := by
+  obtain ⟨hpc, hst, htr, hrg, hd1, hd2, hfl, hrs, hmem⟩ := L
+  cases i with
+  | setReg d e =>
+      simp only [ctInstr, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hi
+      obtain ⟨hok, hpub⟩ := hi
+      refine ⟨by simp [exec, hpc], by simp [exec, hst], ?_, by simp [exec, hrg], by simp [exec, hd1],
+        by simp [exec, hd2], by simp [exec]; exact hfl, ?_, by simp [exec]; exact hmem⟩
+      · simp only [exec, hpc, htr, hd1, hd2, Expr.lat_eq c env.lat s1.regs s2.regs hrs e hok]
+      · simp only [exec]
+        apply upd_low c _ _ d _ _ hrs
+        intro hp
+        rcases hpub with hpub | hpub
+        · rw [hp] at hpub; cases hpub
+        · exact Expr.eval_pub c _ _ hrs e hpub
+  | load d a =>
+      simp only [ctInstr, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hi
+      obtain ⟨⟨hb, hix⟩, hdst⟩ := hi
+      have hea : a.ea s1.regs = a.ea s2.regs := by
+        simp only [Addr.ea, hrs _ hb, hrs _ hix]
+      simp only [exec, hea, hrg]
+      cases accessFault s2.regions (a.ea s2.regs) a.alg with
+      | some f =>
+          exact ⟨by simp [hpc], by simp, by simp [hpc, htr], by simp, by simp [hd1], by simp [hd2],
+            hfl, hrs, hmem⟩
+      | none =>
+          refine ⟨by simp [hpc], by simp [hst], by simp [hpc, htr], by simp, by simp [hd1],
+            by simp [hd2], hfl, ?_, hmem⟩
+          apply upd_low c _ _ d _ _ hrs
+          intro hp
+          rcases hdst with hdst | hdst
+          · rw [hp] at hdst; cases hdst
+          · rw [hmem hdst]
+  | store a src =>
+      simp only [ctInstr, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hi
+      obtain ⟨⟨hb, hix⟩, hsrc⟩ := hi
+      have hea : a.ea s1.regs = a.ea s2.regs := by
+        simp only [Addr.ea, hrs _ hb, hrs _ hix]
+      simp only [exec, hea, hrg]
+      cases accessFault s2.regions (a.ea s2.regs) a.alg with
+      | some f =>
+          exact ⟨by simp [hpc], by simp, by simp [hpc, htr], by simp, by simp [hd1], by simp [hd2],
+            hfl, hrs, hmem⟩
+      | none =>
+          refine ⟨by simp [hpc], by simp [hst], by simp [hpc, htr], by simp, by simp [hd1],
+            by simp [hd2], hfl, hrs, ?_⟩
+          intro hm
+          simp only
+          rw [hmem hm]
+          rcases hsrc with hsrc | hsrc
+          · rw [hm] at hsrc; cases hsrc
+          · rw [hrs _ hsrc]
+  | flags op a b =>
+      simp only [ctInstr, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hi
+      obtain ⟨⟨ha, hb⟩, hfp⟩ := hi
+      refine ⟨by simp [exec, hpc], by simp [exec, hst], ?_, by simp [exec, hrg], by simp [exec, hd1],
+        by simp [exec, hd2], ?_, by simp [exec]; exact hrs, by simp [exec]; exact hmem⟩
+      · simp only [exec, hpc, htr, hd1, hd2, Expr.lat_eq c env.lat s1.regs s2.regs hrs a ha,
+          Expr.lat_eq c env.lat s1.regs s2.regs hrs b hb]
+      · intro hf
+        simp only [exec]
+        rcases hfp with hfp | ⟨hpa, hpb⟩
+        · rw [hf] at hfp; cases hfp
+        · rw [Expr.eval_pub c _ _ hrs a hpa, Expr.eval_pub c _ _ hrs b hpb]
+  | branch k t =>
+      simp only [ctInstr] at hi
+      have hk := cond_low c k s1.flag s2.flag hi hfl
+      exact ⟨by simp [exec, hpc, hk], by simp [exec, hst], by simp [exec, hpc, htr], by simp [exec, hrg],
+        by simp [exec, hd1], by simp [exec, hd2], by simp [exec]; exact hfl, by simp [exec]; exact hrs,
+        by simp [exec]; exact hmem⟩
+  | guard r lo hi' =>
+      simp only [ctInstr] at hi
+      simp only [exec, hrs r hi]
+      split
+      · exact ⟨by simp [hpc], by simp [hst], by simp [hpc, htr], by simp [hrg], by simp [hd1],
+          by simp [hd2], hfl, hrs, hmem⟩
+      · exact ⟨by simp [hpc], by simp, by simp [hpc, htr], by simp [hrg], by simp [hd1],
+          by simp [hd2], hfl, hrs, hmem⟩
+  | unmodeled fid ins d =>
+      simp only [ctInstr, Bool.or_eq_true, Bool.not_eq_true'] at hi
+      refine ⟨by simp [exec, hpc], by simp [exec, hst], by simp [exec, hpc, htr], by simp [exec, hrg],
+        by simp [exec, hd1], by simp [exec, hd2], by simp [exec]; exact hfl, ?_,
+        by simp [exec]; exact hmem⟩
+      simp only [exec]
+      apply upd_low c _ _ d _ _ hrs
+      intro hp
+      rcases hi with hi | hi
+      · rw [hp] at hi; cases hi
+      · rw [list_map_low c _ _ hrs ins hi]
+  | sys op =>
+      cases op with
+      | call fid args d =>
+          simp only [ctInstr] at hi
+          refine ⟨by simp [exec, hpc], by simp [exec, hst], by simp [exec, hpc, htr], by simp [exec, hrg],
+            by simp [exec, hd1], by simp [exec, hd2], by simp [exec]; exact hfl, ?_,
+            by simp [exec]; exact hmem⟩
+          simp only [exec]
+          apply upd_low c _ _ d _ _ hrs
+          intro _
+          rw [list_map_low c _ _ hrs args hi]
+      | free r =>
+          simp only [ctInstr] at hi
+          simp only [exec, hrs r hi, hrg]
+          split
+          · exact ⟨by simp [hpc], by simp [hst], by simp [hpc, htr], by simp, by simp [hd1],
+              by simp [hd2], hfl, hrs, hmem⟩
+          · exact ⟨by simp [hpc], by simp, by simp [hpc, htr], by simp, by simp [hd1],
+              by simp [hd2], hfl, hrs, hmem⟩
+      | ret =>
+          exact ⟨by simp [exec, hpc], by simp [exec], by simp [exec, hpc, htr], by simp [exec, hrg],
+            by simp [exec, hd1], by simp [exec, hd2], by simp [exec]; exact hfl, by simp [exec]; exact hrs,
+            by simp [exec]; exact hmem⟩
+      | trap =>
+          exact ⟨by simp [exec, hpc], by simp [exec], by simp [exec, hpc, htr], by simp [exec, hrg],
+            by simp [exec, hd1], by simp [exec, hd2], by simp [exec]; exact hfl, by simp [exec]; exact hrs,
+            by simp [exec]; exact hmem⟩
+  | ite d k a b =>
+      simp only [ctInstr, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_true] at hi
+      refine ⟨by simp [exec, hpc], by simp [exec, hst], by simp [exec, hpc, htr], by simp [exec, hrg],
+        by simp [exec, hd1], by simp [exec, hd2], by simp [exec]; exact hfl, ?_,
+        by simp [exec]; exact hmem⟩
+      simp only [exec]
+      apply upd_low c _ _ d _ _ hrs
+      intro hp
+      rcases hi with hi | ⟨⟨hk, ha⟩, hb⟩
+      · rw [hp] at hi; cases hi
+      · rw [cond_low c k s1.flag s2.flag hk hfl, hrs a ha, hrs b hb]
+
+theorem step_low (env : Env) (c : CtCfg) (p : List MOp) (hc : ctCheck c p = true)
+    (s1 s2 : MState) (L : LowEq c s1 s2) : LowEq c (step env p s1) (step env p s2) := by
+  by_cases hrun : s1.status = .running
+  · have hrun2 : s2.status = .running := L.status ▸ hrun
+    unfold step
+    rw [hrun, hrun2]
+    simp only
+    rw [L.pc]
+    cases hi : p[s2.pc]? with
+    | none =>
+        dsimp only
+        exact ⟨rfl, rfl, L.trace, L.regions, L.doit1, L.doit2, L.flag, L.regs, L.mem⟩
+    | some i =>
+        exact exec_low env c i s1 s2
+          ((List.all_eq_true.mp hc) i (List.mem_of_getElem? hi)) L
+  · have hrun2 : s2.status ≠ .running := L.status ▸ hrun
+    rw [step_of_not_running env p s1 hrun, step_of_not_running env p s2 hrun2]
+    exact L
+
+/-- **Constant-time observational equivalence.** If the 1-bit taint checker accepts
+    the program, two runs from low-equivalent states (agreeing on all public
+    registers, the public flag, public memory and the heap layout) produce identical
+    observation traces — program counters, accessed addresses and latency leaks —
+    for every fuel bound. -/
+theorem ct_trace_equiv (env : Env) (c : CtCfg) (p : List MOp) (hc : ctCheck c p = true)
+    (s1 s2 : MState) (L : LowEq c s1 s2) :
+    ∀ n, (run env p n s1).trace = (run env p n s2).trace := by
+  have hlow : ∀ n s1 s2, LowEq c s1 s2 → LowEq c (run env p n s1) (run env p n s2) := by
+    intro n
+    induction n with
+    | zero => intro s1 s2 L; exact L
+    | succ n ih => intro s1 s2 L; exact ih _ _ (step_low env c p hc s1 s2 L)
+  intro n
+  exact (hlow n s1 s2 L).trace
+
+/-! ### Relational equivalence: `Meets`, `PartialEquiv`, `TotalRefine`, `RelSim` -/
+
+/-- Functional view of a state (the timing/observation trace erased). -/
+def erase (s : MState) : MState := { s with trace := [] }
+
+def Halts (env : Env) (p : List MOp) (s s' : MState) : Prop :=
+  ∃ n, run env p n s = s' ∧ s'.status = .halted
+
+def Safe (env : Env) (p : List MOp) (s : MState) : Prop :=
+  ∀ n f, (run env p n s).status ≠ .fault f
+
+/-- Unary safety of both programs from related inputs. -/
+def Meets (env : Env) (p q : List MOp) (R : MState → MState → Prop) : Prop :=
+  ∀ s t, R s t → Safe env p s ∧ Safe env q t
+
+/-- Whenever both programs terminate from related inputs, the outputs agree. -/
+def PartialEquiv (env : Env) (p q : List MOp) (R O : MState → MState → Prop) : Prop :=
+  ∀ s t s' t', R s t → Halts env p s s' → Halts env q t t' → O s' t'
+
+/-- The target `q` is safe on related inputs and terminates with an agreeing output
+    whenever the source `p` terminates. -/
+def TotalRefine (env : Env) (p q : List MOp) (R O : MState → MState → Prop) : Prop :=
+  (∀ s t, R s t → Safe env q t) ∧
+  (∀ s t s', R s t → Halts env p s s' → ∃ t', Halts env q t t' ∧ O s' t')
+
+/-- Segment simulation: each source step is matched by `k ≥ 0` target steps. -/
+structure RelSim (env : Env) (p q : List MOp) (R O S : MState → MState → Prop) : Prop where
+  init : ∀ s t, R s t → S s t
+  step : ∀ s t, S s t → s.status = .running → ∃ k, S (step env p s) (run env q k t)
+  stop : ∀ s t, S s t → s.status = .halted → t.status = .halted ∧ O s t
+
+theorem rel_total_refine_of_meets_partial (env : Env) (p q : List MOp) (R O : MState → MState → Prop)
+    (hm : Meets env p q R) (hpe : PartialEquiv env p q R O)
+    (hterm : ∀ s t s', R s t → Halts env p s s' → ∃ t', Halts env q t t') :
+    TotalRefine env p q R O := by
+  refine ⟨fun s t hr => (hm s t hr).2, fun s t s' hr hh => ?_⟩
+  obtain ⟨t', ht'⟩ := hterm s t s' hr hh
+  exact ⟨t', ht', hpe s t s' t' hr hh ht'⟩
+
+theorem run_halted_eq (env : Env) (q : List MOp) (t : MState) (m : Nat)
+    (hm : (run env q m t).status = .halted) (t' : MState) (ht : Halts env q t t') :
+    run env q m t = t' := by
+  obtain ⟨n, hn, hs⟩ := ht
+  have hnr1 : (run env q m t).status ≠ .running := by rw [hm]; simp
+  have hnr2 : (run env q n t).status ≠ .running := by rw [hn, hs]; simp
+  rcases Nat.le_total m n with hle | hle
+  · obtain ⟨j, rfl⟩ := Nat.exists_eq_add_of_le hle
+    rw [← hn, run_add, run_of_not_running env q _ hnr1]
+  · obtain ⟨j, rfl⟩ := Nat.exists_eq_add_of_le hle
+    rw [run_add, run_of_not_running env q _ hnr2, hn]
+
+theorem relsim_run (env : Env) (p q : List MOp) (R O S : MState → MState → Prop)
+    (hsim : RelSim env p q R O S) :
+    ∀ n s t, S s t → ∃ m, S (run env p n s) (run env q m t) := by
+  intro n
+  induction n with
+  | zero => intro s t h; exact ⟨0, h⟩
+  | succ n ih =>
+      intro s t h
+      by_cases hr : s.status = .running
+      · obtain ⟨k, hk⟩ := hsim.step s t h hr
+        obtain ⟨m, hm⟩ := ih _ _ hk
+        refine ⟨k + m, ?_⟩
+        show S (run env p n (step env p s)) _
+        rw [run_add env q k m t]
+        exact hm
+      · refine ⟨0, ?_⟩
+        simp only [run, step_of_not_running env p s hr, run_of_not_running env p s hr]
+        exact h
+
+theorem relsim_partial_equiv (env : Env) (p q : List MOp) (R O S : MState → MState → Prop)
+    (hsim : RelSim env p q R O S) : PartialEquiv env p q R O := by
+  intro s t s' t' hr hp hq
+  obtain ⟨n, hn, hs⟩ := hp
+  obtain ⟨m, hm⟩ := relsim_run env p q R O S hsim n s t (hsim.init s t hr)
+  rw [hn] at hm
+  obtain ⟨hth, ho⟩ := hsim.stop _ _ hm hs
+  rw [run_halted_eq env q t m hth t' hq] at ho
+  exact ho
+
+/-- Pointwise functional equivalence of micro-ops (traces may differ). -/
+def InstrEq (i j : MOp) : Prop := ∀ env s, erase (exec env i s) = erase (exec env j s)
+
+theorem exec_erase (env : Env) (i : MOp) (s : MState) :
+    erase (exec env i (erase s)) = erase (exec env i s) := by
+  cases i with
+  | load d a =>
+      simp only [exec, erase]
+      cases accessFault s.regions (a.ea s.regs) a.alg <;> rfl
+  | store a src =>
+      simp only [exec, erase]
+      cases accessFault s.regions (a.ea s.regs) a.alg <;> rfl
+  | guard r lo hi =>
+      by_cases hg : lo ≤ (s.regs r).toNat ∧ (s.regs r).toNat ≤ hi <;>
+        simp only [exec, erase, hg, and_self, ↓reduceIte]
+  | sys op =>
+      cases op with
+      | free r =>
+          by_cases hf : s.regions.any (fun g => g.live && g.base == (s.regs r).toNat) = true <;>
+            simp only [exec, erase, hf, ↓reduceIte, Bool.false_eq_true]
+      | _ => rfl
+  | _ => rfl
+
+theorem step_pointwise (env : Env) (p q : List MOp) (hlen : p.length = q.length)
+    (hpw : ∀ (k : Nat) (i j : MOp), p[k]? = some i → q[k]? = some j → InstrEq i j) (u : MState) :
+    erase (step env p u) = erase (step env q u) := by
+  unfold step
+  cases u.status with
+  | running =>
+      simp only
+      cases hp : p[u.pc]? <;> cases hq : q[u.pc]?
+      · rfl
+      · rw [List.getElem?_eq_none_iff] at hp
+        have : u.pc < q.length := (List.getElem?_eq_some_iff.mp hq).1
+        omega
+      · rw [List.getElem?_eq_none_iff] at hq
+        have : u.pc < p.length := (List.getElem?_eq_some_iff.mp hp).1
+        omega
+      · exact hpw _ _ _ hp hq env u
+  | _ => rfl
+
+theorem step_erase (env : Env) (p : List MOp) (s : MState) :
+    erase (step env p (erase s)) = erase (step env p s) := by
+  unfold step
+  simp only [show (erase s).status = s.status from rfl, show (erase s).pc = s.pc from rfl]
+  cases s.status with
+  | running =>
+      simp only
+      cases p[s.pc]? with
+      | none => rfl
+      | some i => exact exec_erase env i s
+  | _ => rfl
+
+/-- Programs that are pointwise functionally equivalent are related by a lock-step
+    `RelSim` on erased states. -/
+theorem relsim_pointwise (env : Env) (p q : List MOp) (hlen : p.length = q.length)
+    (hpw : ∀ (k : Nat) (i j : MOp), p[k]? = some i → q[k]? = some j → InstrEq i j)
+    (R : MState → MState → Prop) (hR : ∀ s t, R s t → erase s = erase t) :
+    RelSim env p q R (fun s t => erase s = erase t) (fun s t => erase s = erase t) := by
+  refine ⟨hR, fun s t h _ => ⟨1, ?_⟩, fun s t h hs => ⟨?_, h⟩⟩
+  · show erase (step env p s) = erase (step env q t)
+    rw [← step_erase env p s, h, step_erase, step_pointwise env p q hlen hpw]
+  · have : (erase s).status = (erase t).status := by rw [h]
+    exact this ▸ hs
+
+theorem instrEq_refl (i : MOp) : InstrEq i i := fun _ _ => rfl
+
+theorem setReg_instrEq (d : Nat) (e1 e2 : Expr) (h : ∀ rf, e1.eval rf = e2.eval rf) :
+    InstrEq (.setReg d e1) (.setReg d e2) := by
+  intro env s
+  simp [exec, erase, h]
+
+/-- C1 at the micro-op level: `d := r * 3` ≡ `d := r + (r << 1)` (`lea d, [r + r*2]`). -/
+theorem mop_mul3_lea (d r : Nat) :
+    InstrEq (.setReg d (.bin .mul (.reg r) (.imm 3)))
+      (.setReg d (.bin .add (.reg r) (.bin .shl (.reg r) (.imm 1)))) :=
+  setReg_instrEq _ _ _ (fun rf => by
+    simp only [Expr.eval, BinOp.eval]
+    exact peep_mul_lea3 (rf r))
+
+/-- C2 at the micro-op level: multiply by `2^k` ≡ shift left by `k`. -/
+theorem mop_mul_pow2_shl (d r k : Nat) (hk : k < 64) :
+    InstrEq (.setReg d (.bin .mul (.reg r) (.imm (1#64 <<< k))))
+      (.setReg d (.bin .shl (.reg r) (.imm (BitVec.ofNat 64 k)))) :=
+  setReg_instrEq _ _ _ (fun rf => by
+    have hk' : (BitVec.ofNat 64 k).toNat = k := by
+      simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (Nat.lt_trans hk (by decide))
+    simp only [Expr.eval, BinOp.eval, hk']
+    exact peep_mul_pow2_shl (rf r) k)
+
+/-- C3 at the micro-op level: unsigned divide by `2^k` ≡ logical shift right by `k`. -/
+theorem mop_udiv_pow2_shr (d r k : Nat) (hk : k < 64) :
+    InstrEq (.setReg d (.bin .udiv (.reg r) (.imm (1#64 <<< k))))
+      (.setReg d (.bin .lshr (.reg r) (.imm (BitVec.ofNat 64 k)))) :=
+  setReg_instrEq _ _ _ (fun rf => by
+    have hk' : (BitVec.ofNat 64 k).toNat = k := by
+      simp only [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (Nat.lt_trans hk (by decide))
+    simp only [Expr.eval, BinOp.eval, hk']
+    exact peep_udiv_pow2_shr (rf r) k hk)
+
+/-- Source: `rax := rbx * 3; ret` (`imul rax, rbx, 3`). -/
+def mulProg : List MOp := [.setReg 0 (.bin .mul (.reg 1) (.imm 3)), .sys .ret]
+
+/-- Target: `rax := rbx + (rbx << 1); ret` (`lea rax, [rbx + rbx*2]`). -/
+def leaProg : List MOp := [.setReg 0 (.bin .add (.reg 1) (.bin .shl (.reg 1) (.imm 1))), .sys .ret]
+
+/-- Related entry states: same functional state, running at pc 0, well-formed heap. -/
+def EntryRel (s t : MState) : Prop :=
+  erase s = erase t ∧ s.status = .running ∧ s.pc = 0 ∧ Distinct s.regions
+
+theorem mulProg_check : check mulProg [] = true := by decide
+theorem leaProg_check : check leaProg [] = true := by decide
+
+/-- The `imul` sequence is totally refined by the `lea` sequence: obtained from
+    `Meets` (via `mop_checker_sound`), `PartialEquiv` (via `relsim_partial_equiv`)
+    and target termination, through `rel_total_refine_of_meets_partial`. -/
+theorem mop_mul3_lea_total_refine (env : Env) :
+    TotalRefine env mulProg leaProg EntryRel (fun s t => erase s = erase t) := by
+  have hst : ∀ s t, erase s = erase t → s.status = t.status ∧ s.pc = t.pc ∧ s.regions = t.regions :=
+    fun s t h => by
+      have h1 := congrArg MState.status h
+      have h2 := congrArg MState.pc h
+      have h3 := congrArg MState.regions h
+      exact ⟨h1, h2, h3⟩
+  apply rel_total_refine_of_meets_partial
+  · intro s t ⟨he, hr, _, hd⟩
+    obtain ⟨hs1, _, hs3⟩ := hst s t he
+    exact ⟨mop_checker_sound env mulProg [] mulProg_check s hr (by simp [AllSat, hintAt]) hd,
+      mop_checker_sound env leaProg [] leaProg_check t (hs1 ▸ hr) (by simp [AllSat, hintAt])
+        (hs3 ▸ hd)⟩
+  · apply relsim_partial_equiv env mulProg leaProg EntryRel _ _
+      (relsim_pointwise env mulProg leaProg rfl ?_ EntryRel (fun s t h => h.1))
+    intro k i j hi hj
+    cases k with
+    | zero =>
+        simp only [mulProg, leaProg, List.getElem?_cons_zero, Option.some.injEq] at hi hj
+        subst hi; subst hj; exact mop_mul3_lea 0 1
+    | succ k =>
+        cases k with
+        | zero =>
+            simp only [mulProg, leaProg, List.getElem?_cons_succ, List.getElem?_cons_zero,
+              Option.some.injEq] at hi hj
+            subst hi; subst hj; exact instrEq_refl _
+        | succ k => simp [mulProg] at hi
+  · intro s t _ ⟨he, hr, hpc, _⟩ _
+    obtain ⟨hs1, hs2, _⟩ := hst s t he
+    refine ⟨run env leaProg 2 t, 2, rfl, ?_⟩
+    have ht : t.status = .running := hs1 ▸ hr
+    have htp : t.pc = 0 := hs2 ▸ hpc
+    simp [run, step, ht, htp, exec, leaProg]
+
+/-! ### Thin per-ISA lowering (`IsaLowering`) -/
+
+/-- Memory footprint of a micro-op. -/
+def MOp.accesses : MOp → List Addr
+  | .load _ a => [a]
+  | .store a _ => [a]
+  | _ => []
+
+/-- System effects of a micro-op. -/
+def MOp.sysOps : MOp → List SysOp
+  | .sys o => [o]
+  | _ => []
+
+/-- A thin ISA lowering: exact micro-op semantics, declared memory footprint, and
+    declared system effects of every instruction. Branch targets are micro-op PCs
+    (resolved by the decoder's PC map). -/
+structure IsaLowering (I : Type) where
+  lower_exact : I → List MOp
+  lower_access : I → List Addr
+  lower_sys : I → List SysOp
+
+/-- Footprint agreement: declared accesses/system effects are exactly those of the
+    exact lowering. -/
+def IsaLowering.Wf {I : Type} (L : IsaLowering I) : Prop :=
+  ∀ i, (L.lower_exact i).flatMap MOp.accesses = L.lower_access i ∧
+       (L.lower_exact i).flatMap MOp.sysOps = L.lower_sys i
+
+/-- Decode a straight-line instruction sequence into the micro-op program. -/
+def IsaLowering.decode {I : Type} (L : IsaLowering I) (code : List I) : List MOp :=
+  code.flatMap L.lower_exact
+
+/-- **Transfer theorem.** The memory-safety result proved once over `MOp` applies
+    verbatim to any ISA lowering: no ISA-specific proof obligation beyond the
+    lowering itself. -/
+theorem isa_lowering_sound {I : Type} (L : IsaLowering I) (code : List I) (env : Env)
+    (hs : List (List Fact)) (hc : check (L.decode code) hs = true) (s0 : MState)
+    (hrun : s0.status = .running) (hentry : AllSat (hintAt hs s0.pc) s0.regs s0.regions)
+    (hdist : Distinct s0.regions) :
+    ∀ n f, (run env (L.decode code) n s0).status ≠ .fault f :=
+  mop_checker_sound env (L.decode code) hs hc s0 hrun hentry hdist
+
+/-- The micro-op-level memory footprint of a decoded program is exactly the
+    concatenation of the per-instruction declared footprints. -/
+theorem isa_decode_footprint {I : Type} (L : IsaLowering I) (hw : L.Wf) (code : List I) :
+    (L.decode code).flatMap MOp.accesses = code.flatMap L.lower_access ∧
+    (L.decode code).flatMap MOp.sysOps = code.flatMap L.lower_sys := by
+  induction code with
+  | nil => simp [IsaLowering.decode]
+  | cons i rest ih =>
+      simp only [IsaLowering.decode, List.flatMap_cons, List.flatMap_append] at ih ⊢
+      rw [(hw i).1, (hw i).2, ih.1, ih.2]
+      exact ⟨rfl, rfl⟩
+
+/-- Tiny `x86_64` instruction subset. `boundsTrap r hi` is the fused macro-op
+    `cmp r, hi; ja .ud2`; `callFree r` is `call free` with the pointer in `r`. -/
+inductive X86 where
+  | mov (d s : Nat)
+  | movImm (d : Nat) (v : Word)
+  | add (d s : Nat)
+  | lea (d b i sh disp : Nat)
+  | load (d : Nat) (a : Addr)
+  | store (a : Addr) (s : Nat)
+  | cmp (a b : Nat)
+  | jcc (c : Cond) (t : Nat)
+  | cmov (c : Cond) (d s : Nat)
+  | andImm (d : Nat) (m : Word)
+  | call (fid : Nat) (args : List Nat) (d : Nat)
+  | callFree (r : Nat)
+  | ret
+  | ud2
+  | boundsTrap (r hi : Nat)
+
+def x86Lower : X86 → List MOp
+  | .mov d s => [.setReg d (.reg s)]
+  | .movImm d v => [.setReg d (.imm v)]
+  | .add d s => [.setReg d (.bin .add (.reg d) (.reg s)), .flags .eq (.reg d) (.imm 0)]
+  | .lea d b i sh disp =>
+      [.setReg d (.bin .add (.bin .add (.reg b) (.bin .shl (.reg i) (.imm (BitVec.ofNat 64 sh))))
+        (.imm (BitVec.ofNat 64 disp)))]
+  | .load d a => [.load d a]
+  | .store a s => [.store a s]
+  | .cmp a b => [.flags .ult (.reg a) (.reg b)]
+  | .jcc c t => [.branch c t]
+  | .cmov c d s => [.ite d c s d]
+  | .andImm d m => [.setReg d (.bin .band (.reg d) (.imm m)), .flags .eq (.reg d) (.imm 0)]
+  | .call fid args d => [.sys (.call fid args d)]
+  | .callFree r => [.sys (.free r)]
+  | .ret => [.sys .ret]
+  | .ud2 => [.sys .trap]
+  | .boundsTrap r hi => [.guard r 0 hi]
+
+def x86Access : X86 → List Addr
+  | .load _ a => [a]
+  | .store a _ => [a]
+  | _ => []
+
+def x86Sys : X86 → List SysOp
+  | .call fid args d => [.call fid args d]
+  | .callFree r => [.free r]
+  | .ret => [.ret]
+  | .ud2 => [.trap]
+  | _ => []
+
+def x86Lowering : IsaLowering X86 where
+  lower_exact := x86Lower
+  lower_access := x86Access
+  lower_sys := x86Sys
+
+/-- Tiny `aarch64` instruction subset. `cmpBhiBrk r hi` is the fused
+    `cmp r, #hi; b.hi .brk`; `blFree r` is `bl free` with the pointer in `r`. -/
+inductive A64 where
+  | movReg (d s : Nat)
+  | movz (d : Nat) (v : Word)
+  | addReg (d n m : Nat)
+  | addLsl (d n m sh : Nat)
+  | ldr (d : Nat) (a : Addr)
+  | str (a : Addr) (s : Nat)
+  | cmpReg (a b : Nat)
+  | bcond (c : Cond) (t : Nat)
+  | csel (d : Nat) (c : Cond) (n m : Nat)
+  | andImm (d n : Nat) (m : Word)
+  | bl (fid : Nat) (args : List Nat) (d : Nat)
+  | blFree (r : Nat)
+  | ret
+  | brk
+  | cmpBhiBrk (r hi : Nat)
+
+def a64Lower : A64 → List MOp
+  | .movReg d s => [.setReg d (.reg s)]
+  | .movz d v => [.setReg d (.imm v)]
+  | .addReg d n m => [.setReg d (.bin .add (.reg n) (.reg m))]
+  | .addLsl d n m sh => [.setReg d (.bin .add (.reg n) (.bin .shl (.reg m) (.imm (BitVec.ofNat 64 sh))))]
+  | .ldr d a => [.load d a]
+  | .str a s => [.store a s]
+  | .cmpReg a b => [.flags .ult (.reg a) (.reg b)]
+  | .bcond c t => [.branch c t]
+  | .csel d c n m => [.ite d c n m]
+  | .andImm d n m => [.setReg d (.bin .band (.reg n) (.imm m))]
+  | .bl fid args d => [.sys (.call fid args d)]
+  | .blFree r => [.sys (.free r)]
+  | .ret => [.sys .ret]
+  | .brk => [.sys .trap]
+  | .cmpBhiBrk r hi => [.guard r 0 hi]
+
+def a64Access : A64 → List Addr
+  | .ldr _ a => [a]
+  | .str a _ => [a]
+  | _ => []
+
+def a64Sys : A64 → List SysOp
+  | .bl fid args d => [.call fid args d]
+  | .blFree r => [.free r]
+  | .ret => [.ret]
+  | .brk => [.trap]
+  | _ => []
+
+def a64Lowering : IsaLowering A64 where
+  lower_exact := a64Lower
+  lower_access := a64Access
+  lower_sys := a64Sys
+
+theorem x86Lowering_wf : x86Lowering.Wf := by
+  intro i; cases i <;> exact ⟨rfl, rfl⟩
+
+theorem a64Lowering_wf : a64Lowering.Wf := by
+  intro i; cases i <;> exact ⟨rfl, rfl⟩
+
+theorem x86_load_footprint (d : Nat) (a : Addr) : x86Lowering.lower_access (.load d a) = [a] := rfl
+theorem a64_free_effect (r : Nat) : a64Lowering.lower_sys (.blFree r) = [.free r] := rfl
+
+/-! #### Conformance vectors: checked array access, then free -/
+
+/-- `rbx` (reg 1) points to region 0 (64 cells, 8-aligned); `rcx` (reg 2) is an
+    untrusted index; `rax` (reg 0) receives the element. -/
+def x86Demo : List X86 :=
+  [.boundsTrap 2 7,
+   .load 0 ⟨1, 2, 8, 0, 3⟩,
+   .callFree 1,
+   .ret]
+
+def demoHints : List (List Fact) :=
+  [[.ptr 1 0, .live 0, .rgn 0 64 3],
+   [.ival 2 0 7, .ptr 1 0, .live 0, .rgn 0 64 3],
+   [.ptr 1 0, .live 0, .rgn 0 64 3],
+   [.ptr 1 0, .rgn 0 64 3]]
+
+theorem x86Demo_check : check (x86Lowering.decode x86Demo) demoHints = true := by decide
+
+/-- Use-after-free is rejected: loading through `rbx` after `call free`. -/
+def x86Uaf : List X86 := [.boundsTrap 2 7, .callFree 1, .load 0 ⟨1, 2, 8, 0, 3⟩, .ret]
+def uafHints : List (List Fact) :=
+  [[.ptr 1 0, .live 0, .rgn 0 64 3],
+   [.ival 2 0 7, .ptr 1 0, .live 0, .rgn 0 64 3],
+   [.ival 2 0 7, .ptr 1 0, .rgn 0 64 3],
+   []]
+theorem x86Uaf_rejected : check (x86Lowering.decode x86Uaf) uafHints = false := by decide
+
+/-- Off-by-one bounds check (`ja` on 8 instead of 7) is rejected. -/
+def x86Oob : List X86 := [.boundsTrap 2 8, .load 0 ⟨1, 2, 8, 0, 3⟩, .ret]
+def oobHints : List (List Fact) :=
+  [[.ptr 1 0, .live 0, .rgn 0 64 3],
+   [.ival 2 0 8, .ptr 1 0, .live 0, .rgn 0 64 3],
+   []]
+theorem x86Oob_rejected : check (x86Lowering.decode x86Oob) oobHints = false := by decide
+
+/-- Same checked access on `aarch64` (`cmp x2, #7; b.hi brk; ldr x0, [x1, x2, lsl #3]`). -/
+def a64Demo : List A64 := [.cmpBhiBrk 2 7, .ldr 0 ⟨1, 2, 8, 0, 3⟩, .blFree 1, .ret]
+theorem a64Demo_check : check (a64Lowering.decode a64Demo) demoHints = true := by decide
+
+theorem x86Demo_safe (env : Env) (s0 : MState) (hrun : s0.status = .running) (hpc : s0.pc = 0)
+    (hentry : AllSat [.ptr 1 0, .live 0, .rgn 0 64 3] s0.regs s0.regions)
+    (hdist : Distinct s0.regions) :
+    ∀ n f, (run env (x86Lowering.decode x86Demo) n s0).status ≠ .fault f :=
+  isa_lowering_sound x86Lowering x86Demo env demoHints x86Demo_check s0 hrun
+    (by rw [hpc]; exact hentry) hdist
+
+/-! #### Constant-time conformance vectors -/
+
+/-- reg 1 public pointer, reg 2 public index, reg 3/4 secret, reg 0 secret result. -/
+def ctCfgDemo : CtCfg := ⟨[1, 2], false, false, true⟩
+
+/-- Branchless select on a secret flag: `cmp r3, r4; cmovb r0, r3`. -/
+def ctSelect : List X86 := [.load 3 ⟨1, 2, 8, 0, 3⟩, .cmp 3 4, .cmov .ifSet 0 3, .ret]
+theorem ctSelect_ok : ctCheck ctCfgDemo (x86Lowering.decode ctSelect) = true := by decide
+
+/-- Branch on a secret flag is rejected. -/
+def ctLeakBranch : List X86 := [.load 3 ⟨1, 2, 8, 0, 3⟩, .cmp 3 4, .jcc .ifSet 0, .ret]
+theorem ctLeakBranch_rejected : ctCheck ctCfgDemo (x86Lowering.decode ctLeakBranch) = false := by
+  decide
+
+/-- Secret-indexed load is rejected. -/
+def ctLeakAddr : List X86 := [.load 0 ⟨1, 3, 8, 0, 3⟩, .ret]
+theorem ctLeakAddr_rejected : ctCheck ctCfgDemo (x86Lowering.decode ctLeakAddr) = false := by
+  decide
+
+/-- Secret multiply needs DOIT/DIT: accepted with the mode bit, rejected without. -/
+theorem ctSelect_trace_equiv (env : Env) (s1 s2 : MState) (L : LowEq ctCfgDemo s1 s2) :
+    ∀ n, (run env (x86Lowering.decode ctSelect) n s1).trace =
+      (run env (x86Lowering.decode ctSelect) n s2).trace :=
+  ct_trace_equiv env ctCfgDemo _ ctSelect_ok s1 s2 L
+
+def ctMul : List MOp := [.setReg 0 (.bin .mul (.reg 3) (.reg 4)), .sys .ret]
+theorem ctMul_doit_ok : ctCheck ctCfgDemo ctMul = true := by decide
+theorem ctMul_nodoit_rejected : ctCheck { ctCfgDemo with doit := false } ctMul = false := by decide
+
+
+/-! ### Axiom audit (`MOp` layer) -/
+
+/--
+info: 'ZedVerify.MOpLayer.mop_checker_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms mop_checker_sound
+
+/--
+info: 'ZedVerify.MOpLayer.isa_lowering_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms isa_lowering_sound
+
+/--
+info: 'ZedVerify.MOpLayer.isa_decode_footprint' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms isa_decode_footprint
+
+/--
+info: 'ZedVerify.MOpLayer.x86Lowering_wf' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms x86Lowering_wf
+
+/--
+info: 'ZedVerify.MOpLayer.a64Lowering_wf' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms a64Lowering_wf
+
+/--
+info: 'ZedVerify.MOpLayer.x86Demo_safe' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms x86Demo_safe
+
+/--
+info: 'ZedVerify.MOpLayer.rel_total_refine_of_meets_partial' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms rel_total_refine_of_meets_partial
+
+/--
+info: 'ZedVerify.MOpLayer.relsim_partial_equiv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms relsim_partial_equiv
+
+/--
+info: 'ZedVerify.MOpLayer.relsim_pointwise' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms relsim_pointwise
+
+/--
+info: 'ZedVerify.MOpLayer.mop_mul3_lea' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms mop_mul3_lea
+
+/--
+info: 'ZedVerify.MOpLayer.mop_mul_pow2_shl' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms mop_mul_pow2_shl
+
+/--
+info: 'ZedVerify.MOpLayer.mop_udiv_pow2_shr' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms mop_udiv_pow2_shr
+
+/--
+info: 'ZedVerify.MOpLayer.mop_mul3_lea_total_refine' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms mop_mul3_lea_total_refine
+
+/--
+info: 'ZedVerify.MOpLayer.ct_trace_equiv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ct_trace_equiv
+
+/--
+info: 'ZedVerify.MOpLayer.ctSelect_trace_equiv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ctSelect_trace_equiv
+
+end MOpLayer
+
 end ZedVerify

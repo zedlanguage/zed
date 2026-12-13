@@ -111,6 +111,10 @@ impl CpuTierSpec {
     }
 
     /// Resolves one named tier slug for `arch`.
+    ///
+    /// `v4+` is the **sole** x86-64 512-bit auto-vectorization tier: bare `v4`
+    /// (Skylake-X `AVX512F` without the Ice Lake / Zen 4 `X86_V4_PLUS` set) uses
+    /// 256-bit vectors so it never triggers 512-bit license-based downclocking.
     pub fn from_name(name: &str, arch: TargetArch) -> Result<Self, String> {
         let t = name.trim();
         let mk = |mask, width| Ok(Self::new_tier(t, arch, mask, width, true));
@@ -120,7 +124,7 @@ impl CpuTierSpec {
             (TargetArch::X86_64, "v3") => mk(cpu_feat::X86_V3, 256),
             (TargetArch::X86_64, "v3+") => mk(cpu_feat::X86_V3_PLUS, 256),
             (TargetArch::X86_64, "crypto") => mk(cpu_feat::X86_CRYPTO, 256),
-            (TargetArch::X86_64, "v4") => mk(cpu_feat::X86_V4, 512),
+            (TargetArch::X86_64, "v4") => mk(cpu_feat::X86_V4, 256),
             (TargetArch::X86_64, "v4+") => mk(cpu_feat::X86_V4_PLUS, 512),
             (TargetArch::Aarch64, "crypto") => mk(cpu_feat::AARCH64_CRYPTO, 128),
             (TargetArch::Aarch64, "sve2") => mk(cpu_feat::AARCH64_SVE2, 256),
@@ -135,11 +139,13 @@ impl CpuTierSpec {
 
     /// Parses a comma-separated `--cpu-tiers` specification (or `"multi"`),
     /// ensuring the universal baseline tier is always present at index `0`.
+    ///
+    /// On x86-64, `"multi"` expands to `baseline,v3+,v4+` (128/256/512-bit).
     pub fn parse_tier_list(spec: &str, arch: TargetArch) -> Result<Vec<Self>, String> {
         let raw = spec.trim();
         let expanded = if raw == "multi" {
             match arch {
-                TargetArch::X86_64 => "baseline,v3,v4",
+                TargetArch::X86_64 => "baseline,v3+,v4+",
                 TargetArch::Aarch64 => "baseline,crypto",
                 TargetArch::ArmSoftfp => "softfp,vfpv4-neon",
                 TargetArch::Wasm32 => "baseline,simd128",
@@ -159,11 +165,15 @@ impl CpuTierSpec {
     }
 
     /// Builds a [`CpuTierSpec`] directly from a probed host capability bitmask.
+    ///
+    /// x86-64 hosts select 512-bit vectors only when the full `X86_V4_PLUS`
+    /// mask is present (never on bare Skylake-X `AVX512F`), else 256-bit with
+    /// `AVX2`, else 128-bit.
     #[must_use]
     pub fn from_host_mask(arch: TargetArch, mask: u64) -> Self {
         let width = match arch {
             TargetArch::X86_64 => {
-                if (mask & cpu_feat::AVX512F) != 0 {
+                if (mask & cpu_feat::X86_V4_PLUS) == cpu_feat::X86_V4_PLUS {
                     512
                 } else if (mask & cpu_feat::AVX2) != 0 {
                     256
@@ -227,9 +237,11 @@ const fn required_x86_64_mask(id: IntrinsicId) -> u64 {
             cpu_feat::SSE2
         }
         I::MathFma => cpu_feat::FMA,
-        I::MathFloor | I::MathCeil | I::MathTrunc | I::MathRoundEven | I::SimdSwizzleU8x16 => {
-            cpu_feat::SSE41
-        }
+        I::MathFloor | I::MathCeil | I::MathTrunc | I::MathRoundEven => cpu_feat::SSE41,
+        // `pshufb` is an SSSE3 instruction (psABI `x86-64-v2` and above; every
+        // composite `X86_V2_PLUS` / `X86_V3*` / `X86_V4*` / `X86_CRYPTO` mask
+        // carries the `SSSE3` bit, so no named tier above baseline regresses).
+        I::SimdSwizzleU8x16 => cpu_feat::SSSE3,
         I::CryptoCrc32cStep => cpu_feat::SSE42,
         I::CryptoAesEncRound | I::CryptoAesDecRound => cpu_feat::AES,
         I::CryptoSha256Compress => cpu_feat::SHA,

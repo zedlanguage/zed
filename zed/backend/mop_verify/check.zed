@@ -1,0 +1,248 @@
+//! ISA-generic post-link memory-safety certificate checker over decoded `MOp` programs.
+//!
+//! Compiler facts (interval offsets, congruence alignment, region bounds, and Perceus liveness) arrive as
+//! UNTRUSTED per-PC hints and are re-checked locally on every CFG edge: the facts claimed at each successor
+//! must be implied by the transfer of the current `MOp` from the facts claimed at the current PC, and every
+//! `load` / `store` must be proved in-bounds, aligned, and on a live region. This is the executable mirror of
+//! `mop_checker_sound` in `verify/lean/ZedVerify.lean`: if `mop_check` accepts and the entry state satisfies
+//! the PC-0 facts, execution never raises a bounds, alignment, or use-after-free fault. Runs in
+//! $O((n + F) \log F)$ for `n` micro-ops and `F` facts. Pure module (`PortCaps = []`).
+
+import mop.{
+  MOP_BRANCH,
+  MOP_GUARD,
+  MOP_ITE,
+  MOP_LOAD,
+  MOP_SET_REG,
+  MOP_STORE,
+  MOP_SYS,
+  MOP_UNMODELED,
+  MOp,
+  SYS_CALL,
+  SYS_FREE,
+  SYS_RET,
+  mk_mop,
+};
+
+/// Untrusted pointer fact: at micro-op index [pc], register [reg] holds `base(region) + off` with
+/// `off ∈ [lo, hi]` and `off ≡ res (mod md)` (`md == 0` means the singleton `off == res`).
+///
+/// ## Fields
+/// - [pc]: Micro-op index the fact holds before.
+/// - [reg]: Register index (`0..=63`).
+/// - [region]: Region index into [MopHints.region_lens].
+/// - [lo]: Inclusive lower offset bound.
+/// - [hi]: Inclusive upper offset bound.
+/// - [md]: Congruence modulus (`>= 0`).
+/// - [res]: Congruence residue.
+struct PtrFact { pc: int, reg: int, region: int, lo: int, hi: int, md: int, res: int }
+
+/// Untrusted per-program hints (facts sorted strictly by `(pc, reg)`).
+///
+/// ## Fields
+/// - [region_lens]: Byte length of every region.
+/// - [facts]: Pointer facts sorted by `(pc, reg)`.
+/// - [live]: Per-PC live-region bitmask (bit `r` set iff region `r` is owned and not yet freed).
+/// - [callee_saved]: Register bitmask preserved across `SYS_CALL`.
+struct MopHints { region_lens: [int], facts: [PtrFact], live: [int], callee_saved: int }
+
+/// Successful certification summary.
+///
+/// ## Fields
+/// - [mops]: Micro-ops checked.
+/// - [accesses]: Proved memory accesses.
+/// - [edges]: CFG edges whose hint transfer was re-validated.
+/// - [facts]: Pointer facts consumed.
+struct CheckReport { mops: int, accesses: int, edges: int, facts: int }
+
+/// Per-PC fact lookup index (first fact index per PC plus `(pc, reg)` map).
+local struct FactIndex { starts: [int], by_key: Map(int, int) }
+
+/// Returns the fact for `(pc, reg)` or [#none].
+local fact_at(hints: MopHints, ix: FactIndex, pc: int, reg: int) -> PtrFact | #none = match ix.by_key.get(
+  pc * 64 + reg,
+) {
+  #notFound -> #none,
+  k -> hints.facts[k] else #outOfBounds -> #none,
+};
+
+/// Returns the PC of fact [k] (`-1` when out of range).
+local fact_pc(hints: MopHints, k: int) -> int {
+  f = hints.facts[k] else #outOfBounds -> PtrFact(pc: -1, reg: 0, region: 0, lo: 0, hi: 0, md: 0, res: 0);
+  f.pc
+}
+
+/// Validates fact ordering / ranges and builds the [FactIndex] in $O(F \log F)$.
+local build_index(n: int, hints: MopHints) -> FactIndex | #hintError {
+  st = loop k {
+    initial .by_key: Map(int, int) = Map();
+    initial .prev = -1;
+    initial .bad = hints.live.len != n;
+    while k < hints.facts.len && !bad;
+    f = hints.facts[k] else #outOfBounds -> PtrFact(pc: -1, reg: 0, region: 0, lo: 0, hi: 0, md: 0, res: 0);
+    key = f.pc * 64 + f.reg;
+    region_ok = f.region >= 0 && f.region < hints.region_lens.len;
+    bad' = key <= prev
+      || f.pc < 0
+      || f.pc >= n
+      || f.reg < 0
+      || f.reg > 63
+      || !region_ok
+      || f.lo > f.hi
+      || f.md < 0;
+    prev' = key;
+    by_key' = by_key.set(key, k);
+  };
+  if st.bad { #hintError } else {
+    starts = loop pc {
+      initial .out: [int] = [];
+      initial .cur = 0;
+      while pc <= n;
+      out' = out.push(cur);
+      cur' = loop {
+        initial .c = cur;
+        while c < hints.facts.len && fact_pc(hints, c) == pc;
+        c' = c + 1;
+      }.c;
+    }.out;
+    FactIndex(starts:, by_key: st.by_key)
+  }
+}
+
+/// Returns `true` iff derived fact [d] implies claimed fact [c] (same region, tighter interval, congruence
+/// subset).
+local fact_implies(d: PtrFact, c: PtrFact) -> bool {
+  cong_ok = if c.md == 1 { true } else if c.md == 0 { d.md == 0 && d.res == c.res } else {
+    (d.md mod c.md else #divByZero -> 1) == 0 && ((d.res - c.res) mod c.md else #divByZero -> 1) == 0
+  };
+  d.region == c.region && d.lo >= c.lo && d.hi <= c.hi && cong_ok
+}
+
+/// Derives the post-state fact for register [reg] after [m] at [pc], or [#none] when nothing is provable.
+local derive_post(hints: MopHints, ix: FactIndex, m: MOp, pc: int, reg: int) -> PtrFact | #none {
+  writes = (m.kind == MOP_SET_REG || m.kind == MOP_LOAD || m.kind == MOP_ITE || m.kind == MOP_UNMODELED)
+    && m.dst == reg;
+  clobbered = m.kind == MOP_SYS
+    && m.flag == SYS_CALL
+    && (reg < 0 || bitAnd(shr(hints.callee_saved, reg), 1) == 0);
+  if clobbered { #none } else if !writes { fact_at(hints, ix, pc, reg) } else if m.kind == MOP_SET_REG
+    && m.flag == 0 {
+    match fact_at(hints, ix, pc, m.src1) {
+      #none -> #none,
+      f -> PtrFact(
+        pc: pc + 1,
+        reg:,
+        region: f.region,
+        lo: f.lo + m.imm,
+        hi: f.hi + m.imm,
+        md: f.md,
+        res: f.res + m.imm,
+      ),
+    }
+  } else { #none }
+}
+
+/// Live-region mask after [m] given the claimed pre-state mask [live].
+local live_post(m: MOp, live: int) -> int {
+  r = m.imm;
+  if m.kind == MOP_SYS && m.flag == SYS_FREE && r >= 0 { live - bitAnd(live, shl(1, r)) } else { live }
+}
+
+/// Successor micro-op indices of [m] at [pc] (`-1` slots unused).
+local successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_BRANCH {
+  if m.flag == 1 then [pc + 1, m.imm] else [m.imm]
+} else if m.kind == MOP_GUARD || m.kind == MOP_SYS && m.flag == SYS_RET { [] } else { [pc + 1] };
+
+/// Re-validates every fact and the liveness mask claimed at successor [s] against the transfer of [m].
+local edge_ok(hints: MopHints, ix: FactIndex, m: MOp, pc: int, s: int) -> bool {
+  lp = live_post(m, hints.live[pc] else #outOfBounds -> 0);
+  ls = hints.live[s] else #outOfBounds -> -1;
+  live_ok = ls >= 0 && bitAnd(ls, lp) == ls;
+  lo = ix.starts[s] else #outOfBounds -> 0;
+  hi = ix.starts[s + 1] else #outOfBounds -> 0;
+  live_ok
+    && loop k {
+      initial .ok = true;
+      initial .j = lo;
+      while j < hi && ok;
+      c = hints.facts[j]
+        else #outOfBounds -> PtrFact(pc: -1, reg: 0, region: -1, lo: 0, hi: 0, md: 0, res: 0);
+      ok' = match derive_post(hints, ix, m, pc, c.reg) { #none -> false, d -> fact_implies(d, c) };
+      j' = j + 1;
+    }.ok
+}
+
+/// Proves one `load` / `store` in-bounds, 8-byte aligned, and on a live region.
+local access_ok(hints: MopHints, ix: FactIndex, m: MOp, pc: int) -> int {
+  match fact_at(hints, ix, pc, m.src1) {
+    #none -> 1,
+    f -> {
+      r = f.region;
+      len = hints.region_lens[r] else #outOfBounds -> -1;
+      live = r >= 0 && bitAnd(shr(hints.live[pc] else #outOfBounds -> 0, r), 1) == 1;
+      aligned = if f.md == 0 { (f.res + m.imm) mod 8 == 0 } else {
+        f.md mod 8 == 0 && (f.res + m.imm) mod 8 == 0
+      };
+      if !live { 2 } else if f.lo + m.imm < 0 || f.hi + m.imm + 8 > len { 1 } else if !aligned { 3 } else {
+        0
+      }
+    },
+  }
+}
+
+/// Certifies memory safety of a decoded `MOp` program against untrusted per-PC hints.
+///
+/// ## Params
+/// - [prog]: Flat micro-op program (branch targets are micro-op indices).
+/// - [hints]: Untrusted facts, liveness masks, and calling-convention mask.
+///
+/// ## Returns
+/// [CheckReport] on success, or `#hintError` / `#boundsFault` / `#uafFault` / `#alignFault` / `#cfgError` /
+/// `#hintMismatch` fail-closed.
+mop_check(prog: [MOp], hints: MopHints) -> CheckReport
+  | #hintError
+  | #boundsFault
+  | #uafFault
+  | #alignFault
+  | #cfgError
+  | #hintMismatch {
+  n = prog.len;
+  match build_index(n, hints) {
+    #hintError -> #hintError,
+    ix -> {
+      st = loop pc {
+        initial .code = 0;
+        initial .accesses = 0;
+        initial .edges = 0;
+        while pc < n && code == 0;
+        m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, -1, -1, -1, 0, 0);
+        is_mem = m.kind == MOP_LOAD || m.kind == MOP_STORE;
+        acc = if is_mem then access_ok(hints, ix, m, pc) else 0;
+        succ = successors(m, pc);
+        cfg_bad = loop k {
+          initial .bad = false;
+          while k < succ.len;
+          s = succ[k] else #outOfBounds -> -1;
+          bad' = bad || s < 0 || s >= n;
+        }.bad;
+        edges_bad = !cfg_bad
+          && loop k {
+            initial .bad = false;
+            while k < succ.len && !bad;
+            bad' = !edge_ok(hints, ix, m, pc, succ[k] else #outOfBounds -> -1);
+          }.bad;
+        code' = if acc != 0 then acc else if cfg_bad then 4 else if edges_bad then 5 else 0;
+        accesses' = accesses + (if is_mem then 1 else 0);
+        edges' = edges + succ.len;
+      };
+      match st.code {
+        0 -> CheckReport(mops: n, accesses: st.accesses, edges: st.edges, facts: hints.facts.len),
+        1 -> #boundsFault,
+        2 -> #uafFault,
+        3 -> #alignFault,
+        4 -> #cfgError,
+        _ -> #hintMismatch,
+      }
+    },
+  }
+}

@@ -15,7 +15,6 @@ import codegen.strategy.targets.{TargetKind};
 import zir.intrinsics.{
   cpu_feat_avx512vnni,
   cpu_feat_sse2,
-  cpu_feat_sse41,
   cpu_feat_ssse3,
   cpu_feat_x86_v2_plus,
   cpu_feat_x86_v3,
@@ -148,17 +147,17 @@ validate_simd_isa_gate(plan: SimdKernelPlan, tier: X86IsaTier, available_mask: i
 }
 
 /// `O(1)` predicate returning `true` iff [available_mask] satisfies `SSSE3` and `AVX512VNNI` for [op].
+///
+/// `pshufb` is gated strictly on the `SSSE3` bit (never `SSE41` as a proxy).
 quant_isa_gate_ok(op: QuantKernelOp, available_mask: int) -> bool {
-  ps_ok = !quant_op_requires_pshufb_tbl(op)
-    || bitAnd(available_mask, bitOr(cpu_feat_ssse3(), cpu_feat_sse41())) != 0;
+  ps_ok = !quant_op_requires_pshufb_tbl(op) || bitAnd(available_mask, cpu_feat_ssse3()) != 0;
   vnni_ok = !quant_op_requires_hw_vnni_sdot(op) || bitAnd(available_mask, cpu_feat_avx512vnni()) != 0;
   ps_ok && vnni_ok
 }
 
 /// `O(1)` fail-closed ISA guard checking `SSSE3` (`pshufb`) and `AVX512VNNI` for [op].
 validate_quant_isa_gate(op: QuantKernelOp, available_mask: int) -> #ok | #err(CodegenError) {
-  if quant_op_requires_pshufb_tbl(op)
-    && bitAnd(available_mask, bitOr(cpu_feat_ssse3(), cpu_feat_sse41())) == 0 {
+  if quant_op_requires_pshufb_tbl(op) && bitAnd(available_mask, cpu_feat_ssse3()) == 0 {
     #err(#targetErr("quant_simd PSHUFB LUT lowering requires SSSE3 capability bit"))
   } else if quant_op_requires_hw_vnni_sdot(op) && bitAnd(available_mask, cpu_feat_avx512vnni()) == 0 {
     #err(#targetErr("quant_simd hardware VNNI dot lowering requires AVX512VNNI capability bit"))

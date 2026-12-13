@@ -41,16 +41,16 @@ pub(crate) fn lattice_subset_of_finite(
     true
 }
 
-/// Sound congruence for `x rem_euclid d` preserving `gcd(m_x, m_d)` when every
-/// divisor in `other` is a multiple of `m_d`.
+/// Sound congruence for `x rem_euclid d` preserving `gcd(m_x, s)`, where
+/// `s = gcd(m_d, r_d)` divides every divisor `d ≡ r_d (mod m_d)`.
+///
+/// `x rem_euclid d = x - q * d` with `s | d`, so the remainder stays congruent to
+/// `x` modulo `gcd(m_x, s)` (`cong_divisor_step_dvd` / `cong_rem_euclid_sound` in
+/// `verify/lean/ZedVerify.lean`). The step generalizes singleton divisors
+/// (`gcd(0, r) = |r|`) and zero-residue divisors (`gcd(m, 0) = m`) to every
+/// residue class, e.g. `d ≡ 2 (mod 4)` keeps step `2`.
 pub(crate) fn rem_euclid_congruence(lhs: &Congruence, rhs: &Congruence) -> Congruence {
-    let div_step = if rhs.modulus.is_zero() {
-        rhs.residue.abs()
-    } else if rhs.residue.is_zero() {
-        rhs.modulus.clone()
-    } else {
-        return Congruence::top();
-    };
+    let div_step = gcd(&rhs.modulus, &rhs.residue);
     if div_step.is_zero() {
         return Congruence::top();
     }
@@ -60,6 +60,30 @@ pub(crate) fn rem_euclid_congruence(lhs: &Congruence, rhs: &Congruence) -> Congr
         gcd(&lhs.modulus, &div_step)
     };
     Congruence::new(g, lhs.residue.clone())
+}
+
+/// Sound congruence for `x div_euclid d` with a singleton nonzero divisor `d`.
+///
+/// When `x ≡ r (mod m)` and `d | m`, writing `x = r + d * (m / d) * k` gives
+/// `x div_euclid d = r div_euclid d + (m / d) * k`, so the quotient satisfies
+/// `q ≡ r div_euclid d (mod |m / d|)` (`cong_div_euclid_sound` in
+/// `verify/lean/ZedVerify.lean`). Every other shape conservatively yields `ℤ`.
+pub(crate) fn div_euclid_congruence(lhs: &Congruence, rhs: &Congruence) -> Congruence {
+    if !rhs.is_singleton() || rhs.residue.is_zero() {
+        return Congruence::top();
+    }
+    // `d != 0` below, so the exact `Int` divisions cannot fail.
+    let d = &rhs.residue;
+    let quot = lhs.residue.div_euclid(d).unwrap_or_default();
+    if lhs.is_singleton() {
+        return Congruence::singleton(quot);
+    }
+    match lhs.modulus.rem_euclid(d) {
+        Ok(rem) if rem.is_zero() => {
+            Congruence::new(lhs.modulus.div_euclid(d).unwrap_or_default(), quot)
+        }
+        _ => Congruence::top(),
+    }
 }
 
 /// Returns `true` iff two congruences have empty intersection, without computing `lcm`.
@@ -86,5 +110,33 @@ impl IntDomain {
         let interval = self.interval().pow(exp);
         let congruence = self.congruence().pow(exp);
         Self::reduce(interval, congruence, None).unwrap_or_else(Self::top)
+    }
+
+    /// Sound forward Euclidean division `self div_euclid other` over nonzero divisors,
+    /// refining the quotient congruence via `div_euclid_congruence`.
+    ///
+    /// Returns `None` when `other` contains only `0`.
+    #[must_use]
+    pub fn div_euclid(&self, other: &Self) -> Option<Self> {
+        let interval = self.interval().div_euclid(other.interval());
+        if interval.is_empty() {
+            return None;
+        }
+        let congruence = div_euclid_congruence(self.congruence(), other.congruence());
+        Self::reduce(interval, congruence, None)
+    }
+
+    /// Sound forward Euclidean remainder `self rem_euclid other` (`0 <= r < |d|`),
+    /// preserving modular congruence via `rem_euclid_congruence`.
+    ///
+    /// Returns `None` when `other` contains only `0`.
+    #[must_use]
+    pub fn rem_euclid(&self, other: &Self) -> Option<Self> {
+        let interval = self.interval().rem_euclid(other.interval());
+        if interval.is_empty() {
+            return None;
+        }
+        let congruence = rem_euclid_congruence(self.congruence(), other.congruence());
+        Self::reduce(interval, congruence, None)
     }
 }
