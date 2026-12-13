@@ -90,28 +90,43 @@ pub(crate) fn emit_i64_mul_const<M: Module>(
     x: Value,
     c: i64,
 ) -> Value {
+    let emit_pos = |fl: &mut FuncLowerCtx<'_, '_, M>, cu: u64, neg: bool| -> Option<Value> {
+        if cu.is_power_of_two() {
+            let sh = fl
+                .builder
+                .ins()
+                .ishl_imm_u(x, i64::from(cu.trailing_zeros()));
+            return Some(if neg { fl.builder.ins().ineg(sh) } else { sh });
+        }
+        if (cu - 1).is_power_of_two() {
+            let sh = fl
+                .builder
+                .ins()
+                .ishl_imm_u(x, i64::from((cu - 1).trailing_zeros()));
+            let sum = fl.builder.ins().iadd(sh, x);
+            return Some(if neg { fl.builder.ins().ineg(sum) } else { sum });
+        }
+        if (cu + 1).is_power_of_two() {
+            let sh = fl
+                .builder
+                .ins()
+                .ishl_imm_u(x, i64::from((cu + 1).trailing_zeros()));
+            return Some(if neg {
+                fl.builder.ins().isub(x, sh)
+            } else {
+                fl.builder.ins().isub(sh, x)
+            });
+        }
+        None
+    };
     match c {
         0 => fl.builder.ins().iconst(types::I64, 0),
         1 => x,
         -1 => fl.builder.ins().ineg(x),
-        _ if c > 1 => {
-            let cu = c.cast_unsigned();
-            if cu.is_power_of_two() {
-                let k = i64::from(cu.trailing_zeros());
-                return fl.builder.ins().ishl_imm_u(x, k);
-            }
-            if (cu - 1).is_power_of_two() {
-                let k = i64::from((cu - 1).trailing_zeros());
-                let sh = fl.builder.ins().ishl_imm_u(x, k);
-                return fl.builder.ins().iadd(sh, x);
-            }
-            if (cu + 1).is_power_of_two() {
-                let k = i64::from((cu + 1).trailing_zeros());
-                let sh = fl.builder.ins().ishl_imm_u(x, k);
-                return fl.builder.ins().isub(sh, x);
-            }
-            fl.builder.ins().imul_imm_s(x, c)
-        }
+        _ if c > 1 => emit_pos(fl, c.cast_unsigned(), false)
+            .unwrap_or_else(|| fl.builder.ins().imul_imm_s(x, c)),
+        _ if c != i64::MIN => emit_pos(fl, c.unsigned_abs(), true)
+            .unwrap_or_else(|| fl.builder.ins().imul_imm_s(x, c)),
         _ => fl.builder.ins().imul_imm_s(x, c),
     }
 }

@@ -89,6 +89,28 @@ emit_i64_mul_const_ir(f: IrFunc, x: int, c: int) -> (IrFunc, int) = if c == 0 {
       },
     },
   }
+} else if c > -9223372036854775808 {
+  ac = -c;
+  match pow2_exp(ac) {
+    #some(k) -> {
+      (f1, sh) = ir_emit1(f, "ishl_imm", #i64, [x], k, "");
+      ir_emit1(f1, "ineg", #i64, [sh], 0, "")
+    },
+    #none -> match pow2_exp(ac - 1) {
+      #some(k) -> {
+        (f1, sh) = ir_emit1(f, "ishl_imm", #i64, [x], k, "");
+        (f2, sum) = ir_emit1(f1, "iadd", #i64, [sh, x], 0, "");
+        ir_emit1(f2, "ineg", #i64, [sum], 0, "")
+      },
+      #none -> match pow2_exp(ac + 1) {
+        #some(k) -> {
+          (f1, sh) = ir_emit1(f, "ishl_imm", #i64, [x], k, "");
+          ir_emit1(f1, "isub", #i64, [x, sh], 0, "")
+        },
+        #none -> ir_emit1(f, "imul_imm", #i64, [x], c, ""),
+      },
+    },
+  }
 } else { ir_emit1(f, "imul_imm", #i64, [x], c, "") };
 
 /// Emits division-free Euclidean `a div d` for compile-time constant `d` (`d > 0` or `d == -1`).
