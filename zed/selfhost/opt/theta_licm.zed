@@ -1,6 +1,6 @@
 //! General pure `Theta` Loop-Invariant Code Motion (`Wave O8`, `O(V + E)`).
 //!
-//! Mirrors: `crates/zed-opt/src/theta_licm.rs` 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//! Mirrors: crates/zed-opt/src/theta_licm.rs
 //!
 //! ## Invariants
 //! - Only pure, non-failing, non-allocating `PrimOp` nodes whose inputs are all loop-invariant (defined

@@ -1,6 +1,10 @@
 //! `Gamma` branch-predicate `EdgeFact` domain refinement (`Wave O8`, `O(V + E)`).
 //!
-//! Mirrors: `crates/zed-opt/src/gamma_refine.rs` 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//! Mirrors: crates/zed-opt/src/gamma_refine.rs
+//!
+//! Mirrors: crates/zed-opt/src/wave_o8_util.rs
+//!
+//! Mirrors: crates/zed-opt/src/wave_o8_tests.rs
 //!
 //! ## Invariants
 //! - Refines `IntInterval`, exact singleton `Congruence`, `finite_set`, and `non_zero` tracking on

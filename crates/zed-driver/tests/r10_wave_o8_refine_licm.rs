@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+#[expect(dead_code, reason = "shared selfhost opt test helper")]
+#[path = "r8_selfhost_port_opt/helpers.rs"]
+mod opt_helpers;
+
 use std::error::Error;
 use std::fs;
 use std::hint::black_box;
@@ -437,16 +441,6 @@ fn wave_o8_benchkit_scaling_and_negative_control() -> Res {
         },
     )?;
     let br = lin.bytes_ratio.ok_or("missing bytes_ratio")?;
-    eprintln!(
-        "SCALING_LINEAR: work={:.2}x ({}->{}) bytes={:.2}x ({}->{} B) metric={:?}",
-        lin.work_ratio,
-        lin.work_small,
-        lin.work_large,
-        br,
-        lin.bytes_small,
-        lin.bytes_large,
-        lin.metric,
-    );
     lin.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     lin.assert_bytes(BytesExpectation::MustAllocate)?;
     assert!(lin.work_ratio <= PREFERRED_RATIO && br <= PREFERRED_RATIO);
@@ -469,14 +463,6 @@ fn wave_o8_benchkit_scaling_and_negative_control() -> Res {
             black_box(acc)
         },
     )?;
-    eprintln!(
-        "SCALING_ZERO_ALLOC: work={:.2}x ({}->{}) bytes={}->{} B",
-        zero_rep.work_ratio,
-        zero_rep.work_small,
-        zero_rep.work_large,
-        zero_rep.bytes_small,
-        zero_rep.bytes_large,
-    );
     zero_rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     zero_rep.assert_bytes(BytesExpectation::ExpectZero)?;
 
@@ -496,5 +482,19 @@ fn wave_o8_benchkit_scaling_and_negative_control() -> Res {
         },
     );
     assert!(matches!(quad, Err(BenchError::WorkLimitExceeded { .. })));
+    Ok(())
+}
+
+#[test]
+fn selfhost_wave_o8_runtime_parity() -> Res {
+    let glue = r#"
+import opt.gamma_refine.{test_gamma_refine};
+import opt.theta_licm.{test_theta_licm};
+main() -> bool = test_gamma_refine() && test_theta_licm();
+"#;
+    assert_eq!(
+        opt_helpers::run_staged_jit("wave_o8_selfhost", glue)?,
+        "true"
+    );
     Ok(())
 }

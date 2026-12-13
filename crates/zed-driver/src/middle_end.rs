@@ -1,15 +1,6 @@
 //! Driver middle end: strategy-driven `zed_opt::strategy` + `proof_catalog`
-//! scheduling, certified `zed-opt` algebraic laws + Weld fusion, fold-plan
-//! extraction, and per-function e-graph saturation + Newtonian semiring cost
-//! extraction + independent `zed-verify` certificate replay (`R3`, `R7-00`, `R7-02a`).
-//!
-//! Order: strategy validation (`zed_opt::strategy` + `zed_codegen::strategy`)
-//! -> `validate_module` -> `optimize_module` (algebraic laws, then Weld fusion,
-//! each followed by compaction) -> `validate_module` -> strict
-//! `verify_combined_cert` replay (`Grade::Proved` required) -> refcount
-//! re-planning and balance check -> fold-plan extraction -> per-function
-//! e-graph saturation, DAG-aware & Newtonian cost extraction, and independent
-//! `EGraphCert` replay -> `proof_catalog` niche/DDG unlock accounting.
+//! scheduling, certified algebraic laws + Weld fusion, fold-plan extraction,
+//! e-graph saturation + Newtonian extraction + `zed-verify` replay.
 
 #![forbid(unsafe_code)]
 
