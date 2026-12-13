@@ -1,12 +1,15 @@
 //! Mutual Tail-Call SCC Contification (`Wave O2-A`) in pure `DotAssign` Zed.
 //!
-//! Mirrors: crates/zed-opt/src/contify_scc.rs, crates/zed-opt/src/contify_scc_analyze.rs, Mirrors:
-//! crates/zed-opt/src/contify_scc_clone.rs, crates/zed-opt/src/contify_scc_lower.rs, Mirrors:
-//! crates/zed-opt/src/contify_scc_lower_sm.rs, crates/zed-opt/src/contify_scc_slots.rs. Runs strictly
-//! `O(V + E)` iterative Tarjan SCC discovery over direct tail-position `Apply` edges, identifies eligible
-//! mutually tail-recursive SCCs (`k >= 2`), classifies deterministic-chain cycles vs. general state machines,
-//! enforces `@cryptosafe`, `@memoized`, escaping-closure, and `max_scc_nodes` guards, and emits a verifiable
-//! [ContifySccCert] checked by `verify.contify_scc_check`.
+//! Mirrors: crates/zed-opt/src/contify_scc.rs, crates/zed-opt/src/contify_scc_analyze.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_clone.rs, crates/zed-opt/src/contify_scc_lower.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_lower_sm.rs, crates/zed-opt/src/contify_scc_slots.rs
+//!
+//! Runs strictly `O(V + E)` iterative Tarjan SCC discovery over direct tail-position `Apply` edges,
+//! identifies eligible mutually tail-recursive SCCs (`k >= 2`), classifies deterministic-chain cycles vs.
+//! general state machines, enforces `@cryptosafe`, `@memoized`, escaping-closure, and `max_scc_nodes` guards,
+//! and emits a verifiable [ContifySccCert] checked by `verify.contify_scc_check`.
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
 
