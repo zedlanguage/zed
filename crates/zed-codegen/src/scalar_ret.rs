@@ -111,31 +111,22 @@ fn build_excluded_funcs(
     tail_borrow: Option<&TailBorrowPlan>,
 ) -> FastHashSet<FuncId> {
     let mut excl = FastHashSet::default();
-    for &fid in &zir.memoized_funcs {
-        excl.insert(fid);
-    }
-    for tag in &zir.intrinsics {
-        excl.insert(tag.func);
-    }
-    for exp in &zir.c_exports {
-        excl.insert(exp.func);
-    }
-    for tag in &zir.linalg_tags {
-        excl.insert(tag.func);
-    }
-    for site in &zir.ad_sites {
-        excl.insert(site.func);
-    }
+    excl.extend(zir.memoized_funcs.iter().copied());
+    excl.extend(zir.intrinsics.iter().map(|t| t.func));
+    excl.extend(zir.foreign_imports.iter().map(|i| i.func));
+    excl.extend(zir.c_exports.iter().map(|e| e.func));
+    excl.extend(zir.linalg_tags.iter().map(|t| t.func));
+    excl.extend(zir.ad_sites.iter().map(|s| s.func));
     for tv in &zir.tier_variants {
         excl.insert(tv.base_func);
         excl.insert(tv.variant_func);
     }
     if let Some(tb) = tail_borrow {
-        for (fid, _) in zir.funcs.iter_enumerated() {
-            if tb.has_mask(fid) {
-                excl.insert(fid);
-            }
-        }
+        excl.extend(
+            zir.funcs
+                .iter_enumerated()
+                .filter_map(|(fid, _)| tb.has_mask(fid).then_some(fid)),
+        );
     }
     excl
 }

@@ -26,6 +26,11 @@ const REC_FIELD_STRIDE: i64 = 24;
 const REC_VAL_TAG_OFF: i32 = 32;
 const REC_VAL_PAY_OFF: i32 = 40;
 const NON_ATOMIC_RC_LIMIT: i64 = i64::MAX - 1;
+const LARGE_MODULE_INLINE_CAP: usize = 64;
+
+fn prefer_inline_fast_path<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
+    fl.mctx.zir.funcs.len() <= LARGE_MODULE_INLINE_CAP
+}
 
 fn guard_heap_tag_nonempty<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -138,6 +143,10 @@ pub(crate) fn emit_record_get_fast<M: Module>(
 ) -> SsaVal {
     let rec_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (rt, rp) = box_to_word(&mut fl.builder, rec_val);
+    if !prefer_inline_fast_path(fl) {
+        let (st, sp) = emit_record_get_slow(fl, rt, rp, field_id, dismantle_take);
+        return unbox_owned_word(fl, out_repr, st, sp);
+    }
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
     let len = guard_heap_tag_nonempty(fl, rt, rp, ObjTag::Record, dismantle_take, slow_blk);
     let entry_ptr = emit_record_bsearch(fl, rp, len, field_id, slow_blk);
@@ -192,6 +201,10 @@ pub(crate) fn emit_record_with_fast<M: Module>(
     let new_val = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (bt, bp) = box_to_word(&mut fl.builder, base_val);
     let (vt, vp) = box_to_word(&mut fl.builder, new_val);
+    if !prefer_inline_fast_path(fl) {
+        let (st, sp) = emit_record_with_slow(fl, bt, bp, field_id, vt, vp);
+        return unbox_owned_word(fl, out_repr, st, sp);
+    }
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
     let len = guard_heap_tag_nonempty(fl, bt, bp, ObjTag::Record, true, slow_blk);
     let entry_ptr = emit_record_bsearch(fl, bp, len, field_id, slow_blk);
@@ -237,6 +250,10 @@ fn emit_inline_rc_step<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId
     let SsaVal::Word(wt, wp) = fl.val(vid) else {
         return;
     };
+    if !prefer_inline_fast_path(fl) {
+        emit_heap_guarded_rc_call(fl, sym, wt, wp);
+        return;
+    }
     let done_blk = fl.builder.create_block();
     let check_blk = fl.builder.create_block();
     let fast_blk = fl.builder.create_block();

@@ -205,6 +205,9 @@ fn build_special_func_mask(module: &ZirModule) -> Vec<bool> {
     for exp in &module.c_exports {
         mark(exp.func);
     }
+    for imp in &module.foreign_imports {
+        mark(imp.func);
+    }
     for tag in &module.linalg_tags {
         mark(tag.func);
     }

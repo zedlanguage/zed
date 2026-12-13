@@ -393,3 +393,56 @@ fn inline_small_skips_non_leaf_callee_inside_recursive_caller() {
         "expected recursive caller non-leaf skip + self-call skip: {st:?}"
     );
 }
+
+#[test]
+fn inline_small_and_scalar_ret_never_inline_foreign_c_imports()
+-> Result<(), Box<dyn std::error::Error>> {
+    use zed_driver::{SyntaxMode, compile_source_with_mode};
+
+    let src = r#"@foreign("c", "malloc")
+c_malloc: (n: i64) -> i64 | #lost;
+
+@foreign("c", "free")
+c_free: (p: i64) -> () | #lost;
+
+local alloc_and_free(n: i64) -> int {
+    p = c_malloc(n) else #lost -> 0;
+    if p <= 0 { -1 } else {
+        _ = c_free(p) else #lost -> ();
+        1
+    }
+}
+
+main() -> int = alloc_and_free(64);
+"#;
+    let unit = compile_source_with_mode(
+        "o12_foreign_import_guard",
+        src,
+        CompileConfig::at(MiddleEndLevel::Release),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(!unit.has_errors(), "{:?}", unit.diagnostics);
+    let res = unit.residual().ok_or("missing residual")?;
+    assert!(!res.residual_module.foreign_imports.is_empty());
+    let jit = zed_codegen::JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        zed_codegen::JitConfig {
+            atoms: unit.atoms,
+            opt_level: zed_codegen::OptLevel::Speed,
+            ..zed_codegen::JitConfig::default()
+        },
+    )?;
+    let main_sym = unit.interner.get("main").ok_or("missing main")?;
+    let mut ctx = zed_rt::RtContext::new(zed_rt::DEFAULT_STACK_LIMIT);
+    let val = jit.call_by_name_owned(main_sym, &mut ctx, &[])?;
+    let got = val
+        .as_ref(&ctx.heap)?
+        .as_word()
+        .as_int()
+        .ok_or("main did not return int")?;
+    ctx.heap.release(val)?;
+    assert_eq!(ctx.heap.live_objects(), 0);
+    assert_eq!(got, 1);
+    Ok(())
+}
