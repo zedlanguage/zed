@@ -56,7 +56,7 @@ clamped_prealloc_cap(heap: RtHeap, requested: int, elem_bytes: int) -> int {
   if requested <= 0 || elem_bytes <= 0 { 0 } else {
     cap0 = if requested > max_prealloc_cap() { max_prealloc_cap() } else { requested };
     if !heap.has_max_live_bytes { cap0 } else {
-      rem = heap.max_live_bytes - heap.stats.live_bytes;
+      rem = heap.max_live_bytes - heap_current_live_bytes(heap);
       if rem < header_size() { 0 } else {
         avail = rem - header_size();
         budget_cap = avail div (2 * elem_bytes);
@@ -81,7 +81,7 @@ heap_alloc_array_with_capacity(heap: RtHeap, kind: int, requested_cap: int) -> (
   obj_tag = if kind == array_prealloc_flat_i64() { obj_tag_flat_i64() } else if kind
     == array_prealloc_flat_f64() { obj_tag_flat_f64() } else { obj_tag_array() };
   need_bytes = header_size() + cap * elem_bytes;
-  if cap > 0 && heap.has_max_live_bytes && heap.stats.live_bytes + need_bytes > heap.max_live_bytes {
+  if cap > 0 && heap.has_max_live_bytes && heap_current_live_bytes(heap) + need_bytes > heap.max_live_bytes {
     rt_err_out_of_memory(need_bytes)
   } else {
     hdr = rc_header_new(obj_tag, 0, 0, 0, cap, 0);

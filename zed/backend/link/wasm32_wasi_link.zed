@@ -166,14 +166,17 @@ local patch_data_relocs(
       ext = gb(img.rel_ext, r);
       add = gb(img.rel_add, r);
       pos = gb(atom_addr, aid) - sect_base + gb(img.rel_off, r);
+      target = gb(atom_addr, tgt) + add;
       if kind != R_WASM_ADDR_I32
         || ext != TGT_ATOM
         || gb(img.atom_sect, tgt) == SEC_TEXT
         || pos < 0
-        || pos + 4 > out.len {
+        || pos + 4 > out.len
+        || target < -2147483648
+        || target > 4294967295 {
         ok' = false;
       } else {
-        out' = patch_u32(out, pos, gb(atom_addr, tgt) + add);
+        out' = patch_u32(out, pos, target);
       };
     };
   };

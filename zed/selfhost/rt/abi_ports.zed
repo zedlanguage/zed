@@ -97,6 +97,18 @@ local budgeted_rope_str(heap: RtHeap, w: Word) -> Utf8String | #errWord(Word) = 
   },
 };
 
+local budgeted_rope_bytes(heap: RtHeap, w: Word, extra: int) -> [int]
+  | #errWord(Word) = match heap_rope_byte_len(heap, w) {
+  #rtErr(e) -> #errWord(rt_err_to_word(e)),
+  n -> match heap_check_budget(heap, extra + n) {
+    #rtErr(e) -> #errWord(rt_err_to_word(e)),
+    (true | false) -> match heap_rope_to_utf8_bytes(heap, w) {
+      #rtErr(e) -> #errWord(rt_err_to_word(e)),
+      bs -> bs,
+    },
+  },
+};
+
 /// Validates that [w] is a live `BytesBuf` or `BytesSlice` word and extracts its raw bytes.
 ///
 /// ## Params
@@ -342,16 +354,22 @@ abi_port_file_write_bytes(ctx: PortAbiCtx, path_w: Word, data_w: Word) -> (
     #errWord(a) -> (ctx, a),
     raw_path -> match extract_bytes_word(ctx.heap, data_w) {
       #errWord(a) -> (ctx, a),
-      body -> match port_caps_check_write(ctx.host.caps, raw_path) {
-        #permissionDenied(c, t) -> (ctx, port_error_to_atom(#permissionDenied(c, t))),
-        #invalidPath(p) -> (ctx, port_error_to_atom(#invalidPath(p))),
-        #notFound(p) -> (ctx, port_error_to_atom(#notFound(p))),
-        #io(o, d) -> (ctx, port_error_to_atom(#io(o, d))),
-        #replayMismatch(i, d) -> (ctx, port_error_to_atom(#replayMismatch(i, d))),
-        #corruptReplayLog(i, d) -> (ctx, port_error_to_atom(#corruptReplayLog(i, d))),
-        #budgetExceeded(b, l) -> (ctx, port_error_to_atom(#budgetExceeded(b, l))),
-        norm -> match ctx {
-          PortAbiCtx(heap:, host:) -> (PortAbiCtx(heap:, host: host_put_file(host, norm, body)), word_unit()),
+      body -> match heap_check_budget(ctx.heap, raw_path.byte_len + body.len) {
+        #rtErr(e) -> (ctx, rt_err_to_word(e)),
+        (true | false) -> match port_caps_check_write(ctx.host.caps, raw_path) {
+          #permissionDenied(c, t) -> (ctx, port_error_to_atom(#permissionDenied(c, t))),
+          #invalidPath(p) -> (ctx, port_error_to_atom(#invalidPath(p))),
+          #notFound(p) -> (ctx, port_error_to_atom(#notFound(p))),
+          #io(o, d) -> (ctx, port_error_to_atom(#io(o, d))),
+          #replayMismatch(i, d) -> (ctx, port_error_to_atom(#replayMismatch(i, d))),
+          #corruptReplayLog(i, d) -> (ctx, port_error_to_atom(#corruptReplayLog(i, d))),
+          #budgetExceeded(b, l) -> (ctx, port_error_to_atom(#budgetExceeded(b, l))),
+          norm -> match ctx {
+            PortAbiCtx(heap:, host:) -> (
+              PortAbiCtx(heap:, host: host_put_file(host, norm, body)),
+              word_unit(),
+            ),
+          },
         },
       },
     },
@@ -420,8 +438,8 @@ abi_port_file_write(ctx: PortAbiCtx, path_w: Word, content_w: Word) -> (
 } else {
   match budgeted_rope_str(ctx.heap, path_w) {
     #errWord(a) -> (ctx, a),
-    raw_path -> match heap_rope_to_utf8_bytes(ctx.heap, content_w) {
-      #rtErr(e) -> (ctx, rt_err_to_word(e)),
+    raw_path -> match budgeted_rope_bytes(ctx.heap, content_w, raw_path.byte_len) {
+      #errWord(a) -> (ctx, a),
       body -> match port_caps_check_write(ctx.host.caps, raw_path) {
         #permissionDenied(c, t) -> (ctx, port_error_to_atom(#permissionDenied(c, t))),
         #invalidPath(p) -> (ctx, port_error_to_atom(#invalidPath(p))),
@@ -455,8 +473,8 @@ abi_port_stream_write(ctx: PortAbiCtx, text_w: Word, is_stderr: bool) -> (PortAb
       (true | false) -> (ctx, word_atom(atom_permission_denied())),
     }
   } else {
-    match heap_rope_to_utf8_bytes(ctx.heap, text_w) {
-      #rtErr(e) -> (ctx, rt_err_to_word(e)),
+    match budgeted_rope_bytes(ctx.heap, text_w, 0) {
+      #errWord(a) -> (ctx, a),
       bs -> match ctx {
         PortAbiCtx(heap:, host:) -> (
           PortAbiCtx(heap:, host: host_append_stream(host, bs, is_stderr)),

@@ -1,12 +1,5 @@
 //! Deterministic `O(V + E)` small pure non-recursive helper inlining and
-//! immediate tuple/record projection folding (`Wave O12`).
-//!
-//! Inlines small acyclic pure helper callees (`<= 24` ZIR nodes, bounded
-//! expansion budget, zero ports, no `@cryptosafe` boundary crossings, no
-//! recursive SCCs) into `Theta` loop bodies and callers, then folds
-//! `TupleGet(TupleMake)` / `RecordGet(RecordMake)` projections and prunes dead
-//! pure allocations so downstream scalar unboxing, BCE, and CSE fire across
-//! the call boundary with zero heap traffic.
+//! tuple/record projection folding (`Wave O12`).
 
 #![forbid(unsafe_code)]
 
@@ -412,10 +405,8 @@ fn inline_calls_in_region(
 }
 
 /// Runs deterministic `O(V + E)` small pure non-recursive helper inlining and
-/// tuple/record projection folding across `module` in place.
-///
-/// Respects `@cryptosafe` boundaries, skips recursive SCCs and port-bearing or
-/// control-flow-heavy callees, and enforces bounded module/caller expansion.
+/// tuple/record projection folding across `module` in place (respecting `@cryptosafe`,
+/// recursive SCCs, ports, and bounded module/caller growth).
 pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> InlineSmallStats {
     let mut stats = InlineSmallStats::default();
     let func_count = module.funcs.len();
@@ -426,17 +417,16 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
     let special = crate::inline_small_else::build_special_func_mask(module);
     let mut cryptosafe = vec![false; func_count];
     for &fid in &module.cryptosafe_funcs {
-        if fid.index() < func_count {
-            cryptosafe[fid.index()] = true;
+        if let Some(slot) = cryptosafe.get_mut(fid.index()) {
+            *slot = true;
         }
     }
     let eligibility = (0..func_count)
         .map(|i| classify_callee(module, FuncId(i as u32), recursive[i], special[i], cfg))
         .collect();
-    let module_budget = if cfg.max_module_growth == 0 {
-        module.nodes.len().saturating_mul(2).max(256)
-    } else {
-        cfg.max_module_growth
+    let module_budget = match cfg.max_module_growth {
+        0 => module.nodes.len().saturating_mul(2).max(256),
+        b => b,
     };
     let mut env = InlineEnv {
         cfg,
@@ -448,25 +438,35 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
     };
 
     for caller_idx in 0..func_count {
-        if let Some(caller_body) = module.funcs.get(FuncId(caller_idx as u32)).map(|f| f.body) {
-            let mut caller_growth = 0usize;
-            let mut caller_changed = false;
-            for (rid, in_theta) in collect_func_regions_with_theta(module, caller_body) {
-                if inline_calls_in_region(
-                    module,
-                    caller_idx,
-                    rid,
-                    in_theta,
-                    &mut env,
-                    &mut caller_growth,
-                    &mut stats,
-                ) {
-                    caller_changed = true;
-                }
-            }
-            if caller_changed && cfg.fold_projections {
+        let fid = FuncId(caller_idx as u32);
+        let Some(caller_body) = module.funcs.get(fid).map(|f| f.body) else {
+            continue;
+        };
+        let (mut caller_growth, mut caller_changed) = (0usize, false);
+        for (rid, in_theta) in collect_func_regions_with_theta(module, caller_body) {
+            caller_changed |= inline_calls_in_region(
+                module,
+                caller_idx,
+                rid,
+                in_theta,
+                &mut env,
+                &mut caller_growth,
+                &mut stats,
+            );
+        }
+        if caller_changed {
+            if cfg.fold_projections {
                 fold_projections_and_dce_in_func(module, caller_body, &mut stats);
             }
+            let (rec, sp) = (env.recursive[caller_idx], special[caller_idx]);
+            let prev_c = matches!(
+                env.eligibility[caller_idx],
+                CalleeEligibility::Eligible(_, true)
+            );
+            env.eligibility[caller_idx] = match classify_callee(module, fid, rec, sp, cfg) {
+                CalleeEligibility::Eligible(n, c) => CalleeEligibility::Eligible(n, c || prev_c),
+                other => other,
+            };
         }
     }
     if stats.inlined_calls > 0 || stats.dce_removed > 0 {

@@ -213,27 +213,25 @@ inline_plan_sweep(
           caller_rec = rec_mask[site.caller_id] else #outOfBounds -> false;
           is_rec = rec_mask[site.callee_id] else #outOfBounds -> true;
           cur_cg = cg[site.caller_id] else #outOfBounds -> 0;
-          if caller_rec && callee.callees.len > 0 {
-            st' = add_skip(st, 0);
-          } else {
-            match inline_classify_callee(callee, is_rec, cfg) {
-              #eligible(nc) -> if mg + nc > mod_budget || cur_cg + nc > cfg.max_caller_growth {
-                st' = add_skip(st, 4);
-              } else {
-                st' = add_inlined(st, site, cfg.fold_projections);
-                mg' = mg + nc;
-                cg' = cg.set(site.caller_id, cur_cg + nc) else #outOfBounds -> cg;
-              },
-              #recursive -> {
-                st' = add_skip(st, 0);
-              },
-              #impureOrSpecial -> {
-                st' = add_skip(st, 2);
-              },
-              #tooLarge -> {
-                st' = add_skip(st, 3);
-              },
-            }
+          match inline_classify_callee(callee, is_rec, cfg) {
+            #eligible(nc) -> if caller_rec && callee.callees.len > 0 {
+              st' = add_skip(st, 0);
+            } else if mg + nc > mod_budget || cur_cg + nc > cfg.max_caller_growth {
+              st' = add_skip(st, 4);
+            } else {
+              st' = add_inlined(st, site, cfg.fold_projections);
+              mg' = mg + nc;
+              cg' = cg.set(site.caller_id, cur_cg + nc) else #outOfBounds -> cg;
+            },
+            #recursive -> {
+              st' = add_skip(st, 0);
+            },
+            #impureOrSpecial -> {
+              st' = add_skip(st, 2);
+            },
+            #tooLarge -> {
+              st' = add_skip(st, 3);
+            },
           }
         }
       }

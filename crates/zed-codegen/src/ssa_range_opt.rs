@@ -395,7 +395,49 @@ pub(crate) fn try_emit_i64_superopt<M: Module>(
     }
 }
 
+fn is_pure_range_branch<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) -> bool {
+    let (Some(reg), Some(rplan)) = (fl.mctx.zir.regions.get(rid), fl.mctx.rc.region(rid)) else {
+        return false;
+    };
+    if reg.results.len() != 1
+        || !reg.params.is_empty()
+        || !rplan.entry_ops.is_empty()
+        || !rplan.exit_ops.is_empty()
+        || !fl.mctx.rc.region_refills(rid).is_empty()
+        || fl.mctx.share.has_region_exit_promotions(rid)
+    {
+        return false;
+    }
+    let res_nid = fl
+        .mctx
+        .zir
+        .values
+        .get(reg.results[0])
+        .and_then(|v| match v.origin {
+            ValueOrigin::NodeOutput { node, .. } => Some(node),
+            _ => None,
+        });
+    rplan.node_order.iter().all(|&nid| {
+        let has_rc = fl
+            .mctx
+            .rc
+            .node(nid)
+            .is_some_and(|o| !o.pre.is_empty() || !o.post.is_empty());
+        !has_rc
+            && !fl.mctx.share.has_node_promotions(nid)
+            && (fl.mctx.opt.node(nid).is_dead
+                || Some(nid) == res_nid
+                || matches!(
+                    fl.mctx.zir.nodes.get(nid).map(|n| n.kind),
+                    Some(NodeKind::Const(_))
+                ))
+    })
+}
+
 fn region_const_bool<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) -> Option<bool> {
+    if !is_pure_range_branch(fl, rid) {
+        return None;
+    }
     fl.mctx
         .zir
         .regions

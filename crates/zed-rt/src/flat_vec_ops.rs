@@ -411,7 +411,7 @@ impl RtHeap {
                     self.release_live(old);
                     return Ok(flat);
                 }
-                if self.is_unique_ptr(ptr) && len < cap {
+                if self.is_unique_ptr(ptr) && len < cap && val != old {
                     if !val.is_scalar() {
                         self.header_inner(val)?;
                     }

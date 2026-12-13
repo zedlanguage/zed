@@ -19,6 +19,7 @@ import unit_image.{
   R_WASM_MEM_ADDR,
   R_X64_ABS64,
   R_X64_GOTPCREL,
+  R_X64_PC32,
   SEC_TEXT,
   TGT_ATOM,
   UnitImage,
@@ -63,10 +64,16 @@ local compute_pinned(img: UnitImage, addr_taken: [int]) -> [int] {
     tgt = gb(img.rel_tgt, r);
     ext = gb(img.rel_ext, r);
     k = gb(img.rel_kind, r);
+    pc32_addr = k == R_X64_PC32
+      && {
+        ro = gb(img.rel_off, r);
+        op = if ro > 0 then gb(img.bytes, gb(img.atom_start, src) + ro - 1) else -1;
+        op != 232 && op != 233
+      };
     pin_tgt = ext == TGT_ATOM
       && tgt >= 0
       && tgt < na
-      && (is_addr_taking_reloc(k) || gb(img.atom_sect, src) != SEC_TEXT);
+      && (is_addr_taking_reloc(k) || pc32_addr || gb(img.atom_sect, src) != SEC_TEXT);
     p' = if pin_tgt then sb(p, tgt, 1) else p;
   }.p
 }
@@ -135,11 +142,28 @@ local atom_content_hash(img: UnitImage, ord: [int], pref: [int], canon: [int], a
   }.h
 }
 
+local atom_unwind_idx(img: UnitImage, a: int) -> int = loop u {
+  initial .found = -1;
+  while u < img.unw_atom.len && found < 0;
+  found' = if gb(img.unw_atom, u) == a then u else found;
+}.found;
+
+local atom_unwind_eq(img: UnitImage, a: int, b: int) -> bool {
+  ua = atom_unwind_idx(img, a);
+  ub = atom_unwind_idx(img, b);
+  if ua < 0 && ub < 0 { true } else if ua < 0 || ub < 0 { false } else {
+    gb(img.unw_prolog, ua) == gb(img.unw_prolog, ub)
+      && gb(img.unw_frame, ua) == gb(img.unw_frame, ub)
+      && gb(img.unw_fp, ua) == gb(img.unw_fp, ub)
+  }
+}
+
 local atoms_identical(img: UnitImage, ord: [int], pref: [int], canon: [int], a: int, b: int) -> bool {
   sz = gb(img.atom_size, a);
   if sz != gb(img.atom_size, b)
     || gb(img.atom_align, a) != gb(img.atom_align, b)
-    || gb(img.atom_wasm_type, a) != gb(img.atom_wasm_type, b) { false } else {
+    || gb(img.atom_wasm_type, a) != gb(img.atom_wasm_type, b)
+    || !atom_unwind_eq(img, a, b) { false } else {
     ra0 = gb(pref, a);
     ra1 = gb(pref, a + 1);
     rb0 = gb(pref, b);

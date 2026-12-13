@@ -148,7 +148,9 @@ local fixups_valid(fx: ChainedFixups, d_va: int, d_end: int) -> bool = loop j {
   while j < fx.addr.len && ok;
   a = gb(fx.addr, j);
   ad = gb(fx.addend, j);
-  ad_ok = gb(fx.bind, j) == 0 || ad >= 0 && ad <= 255;
+  v = gb(fx.value, j);
+  b = gb(fx.bind, j);
+  ad_ok = b == 0 && v >= 0 && v < 68719476736 || b != 0 && ad >= 0 && ad <= 255;
   in_d = a >= d_va && a < d_end;
   d_ok = !in_d
     || bitAnd(a - d_va, 3) == 0

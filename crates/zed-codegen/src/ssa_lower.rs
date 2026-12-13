@@ -399,23 +399,27 @@ fn lower_node<M: Module>(
     fl.rc_ledger
         .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
     emit_node_promotions(fl, nid);
-    emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
-    let out_vals: Vec<SsaVal> =
-        if let Some(v) = sr::try_lower_fast_node(fl, nid, &inputs, &outputs, opt) {
-            v
-        } else if let Some(scalar) = opt.const_fold {
-            let want = outputs
-                .first()
-                .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
-            vec![emit_const_scalar(fl, scalar, want)]
-        } else {
-            lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
-        };
+    let pre_reuse = opt
+        .reuse_from
+        .filter(|_| !fl.mctx.ext.scalar.plan.is_skipped_alloc(nid));
+    emit_rc_ops(fl, rid, &nops.pre, pre_reuse);
+    let out_vals = if let Some(v) = sr::try_lower_fast_node(fl, nid, &inputs, &outputs, opt) {
+        v
+    } else if let Some(sc) = opt.const_fold {
+        vec![emit_const_scalar(fl, sc, first_out_repr(fl, &outputs))]
+    } else {
+        lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
+    };
     sr::commit_node_outputs(fl, &outputs, out_vals);
     emit_rc_ops(fl, rid, &nops.post, None);
     fl.rc_ledger
         .after_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
     Ok(())
+}
+fn first_out_repr<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, outputs: &[ValueId]) -> ValRepr {
+    outputs
+        .first()
+        .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v))
 }
 
 fn lower_node_kind<M: Module>(
@@ -427,9 +431,7 @@ fn lower_node_kind<M: Module>(
     outputs: &[ValueId],
     opt: NodeOptInfo,
 ) -> Result<Vec<SsaVal>, CodegenError> {
-    let first_repr = outputs
-        .first()
-        .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
+    let first_repr = first_out_repr(fl, outputs);
     match kind {
         NodeKind::Const(cid) => {
             emit_const(fl, cid, outputs.first().copied(), first_repr).map(|v| vec![v])

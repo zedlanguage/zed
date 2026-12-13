@@ -172,3 +172,114 @@ fn prealloc_budget_clamping_and_c_abi_edge_cases() -> TestRes {
     assert_eq!(ctx.heap.stats().live_objects, 0);
     Ok(())
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercises C-ABI array_push self-insertion cycle-leak regression"
+)]
+fn repro_bug5_array_any_push_self_insertion_no_cycle_leak() -> TestRes {
+    let mut ctx = RtContext::new(256);
+    // Distinct heap element into unique preallocated boxed Array reuses in place.
+    let a0 = ctx
+        .heap
+        .alloc_array_with_capacity(ARRAY_PREALLOC_BOXED, 4)?;
+    // SAFETY: scalar Word::int(7) requires no heap ownership.
+    let elem = unsafe { ctx.heap.alloc_tuple(&[Word::int(7)]) }?;
+    // SAFETY: `ctx` is exclusively owned and `a0`/`elem` are live in `ctx.heap`.
+    let a1 = unsafe { zed_rt_array_push(&raw mut ctx, a0, elem) };
+    // SAFETY: `a1` and `elem` are live in `ctx.heap`.
+    unsafe {
+        assert_eq!(a1, a0);
+        assert_eq!(ctx.heap.header(a1)?.len, 1);
+        ctx.heap.dec_rc(elem)?;
+        ctx.heap.dec_rc(a1)?;
+    }
+    assert_eq!(ctx.heap.stats().live_objects, 0);
+
+    let arr = ctx
+        .heap
+        .alloc_array_with_capacity(ARRAY_PREALLOC_BOXED, 4)?;
+    // SAFETY: `ctx` is exclusively owned and `arr` is live in `ctx.heap`.
+    let out = unsafe { zed_rt_array_push(&raw mut ctx, arr, arr) };
+    // SAFETY: `out` is the live owned Word returned by `zed_rt_array_push`.
+    unsafe {
+        assert_eq!(ctx.heap.pvec_len(out)?, 1);
+        ctx.heap.dec_rc(out)?;
+    }
+    assert_eq!(
+        ctx.heap.stats().live_objects,
+        0,
+        "BUG #5: self-insertion into unique preallocated Array created uncollectable RC cycle"
+    );
+    // OOM sweep across promotion/push boundaries cleans up without leaking.
+    for lim in (64u64..=1024).step_by(32) {
+        let mut oom_ctx = RtContext::with_limits(256, lim);
+        let Ok(small) = oom_ctx
+            .heap
+            .alloc_array_with_capacity(ARRAY_PREALLOC_BOXED, 1)
+        else {
+            continue;
+        };
+        // SAFETY: `oom_ctx` is exclusively owned and `small` is live.
+        let p1 = unsafe { zed_rt_array_push(&raw mut oom_ctx, small, Word::int(1)) };
+        if p1.is_atom() {
+            // SAFETY: `small` is still live on error.
+            unsafe { oom_ctx.heap.dec_rc(small)? };
+            assert_eq!(oom_ctx.heap.stats().live_objects, 0);
+            continue;
+        }
+        // SAFETY: `oom_ctx` is exclusively owned and `p1` is live.
+        let p2 = unsafe { zed_rt_array_push(&raw mut oom_ctx, p1, Word::int(2)) };
+        let live = if p2.is_atom() { p1 } else { p2 };
+        // SAFETY: `live` is live in `oom_ctx.heap`.
+        unsafe { oom_ctx.heap.dec_rc(live)? };
+        assert_eq!(oom_ctx.heap.stats().live_objects, 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercises OOM rollback after Array->PVec promotion in array_any_push_inner"
+)]
+fn array_any_push_pvec_push_oom_releases_pv() -> TestRes {
+    let mut saw_oom = false;
+    for lim in (512u64..=4096).step_by(16) {
+        let mut ctx = RtContext::with_limits(256, lim);
+        let Ok(mut arr) = ctx.heap.alloc_array_with_capacity(ARRAY_PREALLOC_BOXED, 32) else {
+            continue;
+        };
+        let mut filled = true;
+        for i in 0..32i64 {
+            // SAFETY: `ctx` is exclusively owned and `arr` is live.
+            let next = unsafe { zed_rt_array_push(&raw mut ctx, arr, Word::int(i)) };
+            if next.is_atom() {
+                filled = false;
+                break;
+            }
+            arr = next;
+        }
+        if !filled {
+            // SAFETY: `arr` is still live.
+            unsafe { ctx.heap.dec_rc(arr)? };
+            assert_eq!(ctx.heap.stats().live_objects, 0);
+            continue;
+        }
+        // `arr` is now at len == cap == 32; pushing triggers `alloc_pvec_inner` + `pvec_push_inner`.
+        // SAFETY: `ctx` is exclusively owned and `arr` is live.
+        let pushed = unsafe { zed_rt_array_push(&raw mut ctx, arr, Word::int(32)) };
+        let live = if pushed.is_atom() {
+            saw_oom = true;
+            arr
+        } else {
+            pushed
+        };
+        // SAFETY: `live` is live in `ctx.heap`.
+        unsafe { ctx.heap.dec_rc(live)? };
+        assert_eq!(ctx.heap.stats().live_objects, 0);
+    }
+    assert!(saw_oom, "expected OOM during Array->PVec promotion/push");
+    Ok(())
+}

@@ -380,7 +380,7 @@ pub(crate) fn fold_projections_and_dce_in_func(
                         == Some(NodeKind::Prim(PrimOp::RecordMake)) =>
                 {
                     if let Some(m_ins) = module.node_inputs(def_n) {
-                        for pair in m_ins.as_chunks::<2>().0 {
+                        for pair in m_ins.as_chunks::<2>().0.iter().rev() {
                             if const_atom_sym(module, pair[0]) == Some(field) {
                                 subst.insert(out_vid, resolve_subst(&subst, pair[1]));
                                 folded_nodes.insert(nid);

@@ -22,6 +22,17 @@ const MAX_SELECT_GAMMA_DEPTH: u8 = 2;
 /// Maximum cheap ALU nodes per arm of a branchless `select` `Gamma`.
 const MAX_SELECT_ARM_OPS: usize = 3;
 
+const fn is_select_scalar_repr(repr: ValRepr) -> bool {
+    matches!(
+        repr,
+        ValRepr::UnboxedBool
+            | ValRepr::UnboxedI64
+            | ValRepr::UnboxedAtom
+            | ValRepr::UnboxedF32
+            | ValRepr::UnboxedF64
+    )
+}
+
 fn is_pure_select_node<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, nid: NodeId, depth: u8) -> bool {
     fl.mctx.zir.nodes.get(nid).is_some_and(|node| {
         let opt = fl.mctx.opt.node(nid);
@@ -44,7 +55,11 @@ fn is_pure_select_node<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, nid: NodeId, dep
             .all(|&v| fl.mctx.opt.repr(v) != ValRepr::BoxedWord);
         match node.kind {
             NodeKind::Const(_) => unboxed,
-            NodeKind::Gamma { branches } if depth > 0 && outs.len() == 1 && unboxed => {
+            NodeKind::Gamma { branches }
+                if depth > 0
+                    && outs.len() == 1
+                    && is_select_scalar_repr(fl.mctx.opt.repr(outs[0])) =>
+            {
                 let ins = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]);
                 let brs = fl.mctx.zir.gamma_branches(branches).unwrap_or(&[]);
                 ins.first()
@@ -175,10 +190,7 @@ pub(crate) fn try_emit_nested_select_gamma<M: Module>(
     _fwd_vals: &[SsaVal],
     out_repr: ValRepr,
 ) -> Result<Option<SsaVal>, CodegenError> {
-    if !matches!(
-        out_repr,
-        ValRepr::UnboxedBool | ValRepr::UnboxedI64 | ValRepr::UnboxedF32 | ValRepr::UnboxedF64
-    ) {
+    if !is_select_scalar_repr(out_repr) {
         return Ok(None);
     }
     let (Some(res_f), Some(res_t)) = (
@@ -193,6 +205,7 @@ pub(crate) fn try_emit_nested_select_gamma<M: Module>(
     Ok(Some(match out_repr {
         ValRepr::UnboxedBool => SsaVal::Bool(chosen),
         ValRepr::UnboxedI64 => SsaVal::I64(chosen),
+        ValRepr::UnboxedAtom => SsaVal::Atom(chosen),
         ValRepr::UnboxedF32 => SsaVal::F32(chosen),
         _ => SsaVal::F64(chosen),
     }))
