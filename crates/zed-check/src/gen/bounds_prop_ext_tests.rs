@@ -71,11 +71,20 @@ fn bounds_prop_ext_covers_len_ops_step_offsets_and_prim_tightening() {
         },
         sp(),
     );
+    let e_nonconst = ast.alloc_expr(
+        Expr::Binary {
+            op: BinOp::Add,
+            lhs: e_sv,
+            rhs: e_other,
+        },
+        sp(),
+    );
     assert_eq!(step_var_const_offset(&ast, &it, e_sv, sv), Some(0));
     assert_eq!(step_var_const_offset(&ast, &it, e_add, sv), Some(3));
     assert_eq!(step_var_const_offset(&ast, &it, e_sub, sv), Some(-3));
     assert_eq!(step_var_const_offset(&ast, &it, e_comm, sv), Some(3));
     assert_eq!(step_var_const_offset(&ast, &it, e_bad, sv), None);
+    assert_eq!(step_var_const_offset(&ast, &it, e_nonconst, sv), None);
     assert_eq!(step_var_const_offset(&ast, &it, e_other, sv), None);
 
     let (_, _, mut typed) =
@@ -102,6 +111,9 @@ fn bounds_prop_ext_covers_len_ops_step_offsets_and_prim_tightening() {
         finite_set: Some(vec![Int::from(1), Int::from(5)]),
         is_bottom: false,
     });
+    let f_half = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::at_least(Int::from(0)),
+    ));
     let f_unb = EdgeFact::typed(ZirType::Int);
     let f_bool = EdgeFact::typed(ZirType::Bool);
     let (_, rid, ps) = b
@@ -123,6 +135,10 @@ fn bounds_prop_ext_covers_len_ops_step_offsets_and_prim_tightening() {
                 ParamSpec {
                     name: None,
                     fact: f_bool.clone(),
+                },
+                ParamSpec {
+                    name: None,
+                    fact: f_half,
                 },
             ],
             true,
@@ -177,6 +193,10 @@ fn bounds_prop_ext_covers_len_ops_step_offsets_and_prim_tightening() {
     );
     assert_eq!(
         tighten_prim_int_fact(&m, PrimOp::Sub, &[ps[0], ps[3]], f_unb.clone()),
+        f_unb
+    );
+    assert_eq!(
+        tighten_prim_int_fact(&m, PrimOp::Add, &[ps[0], ps[4]], f_unb.clone()),
         f_unb
     );
     assert_eq!(

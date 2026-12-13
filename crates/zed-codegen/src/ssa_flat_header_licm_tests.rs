@@ -279,7 +279,7 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
     // Direct capture read of outer `fps[0]` (carried_indices empty -> unwrap_or_else fl.val!)
     let (_, len_cap) = b.emit_prim(outer_tb, PrimOp::ArrayLen, &[fps[0]], int_f.clone(), sp())?;
     // Locally built array read inside Theta (local_defs contains root -> skipped!)
-    let (_, loc_arr) = b.emit_prim(outer_tb, PrimOp::ArrayNew, &[z0], arr_f.clone(), sp())?;
+    let (_, loc_arr) = b.emit_prim(outer_tb, PrimOp::ArrayMake, &[z0], arr_f.clone(), sp())?;
     let (_, len_loc) = b.emit_prim(outer_tb, PrimOp::ArrayLen, &[loc_arr], int_f.clone(), sp())?;
     // Invariant carried param outer_tps[0] whose outer init_v fps[1] is directly mutated -> skipped!
     let (_, len_mut) = b.emit_prim(
@@ -343,8 +343,13 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
         cfg.enable_proof_opts = enable_proof_opts;
         let jit = JitModule::compile(&m, &rc, cfg)?;
         let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-        let a1 = OwnedWord::from_raw_word(ctx.heap.alloc_flat_i64(&[10, 20, 30])?);
-        let a2 = OwnedWord::from_raw_word(ctx.heap.alloc_flat_i64(&[40, 50])?);
+        let i10 = OwnedWord::int(10);
+        let i20 = OwnedWord::int(20);
+        let i30 = OwnedWord::int(30);
+        let i40 = OwnedWord::int(40);
+        let i50 = OwnedWord::int(50);
+        let a1 = ctx.heap.alloc_array_owned(&[&i10, &i20, &i30])?;
+        let a2 = ctx.heap.alloc_array_owned(&[&i40, &i50])?;
         let out = jit.call_by_name_owned(it.intern("nested_cap_licm"), &mut ctx, &[&a1, &a2])?;
         // len_cap(3) + len_loc(1) + len_mut(2) + inner_len(3) = 9
         assert_eq!(out.as_int(), Some(9));
