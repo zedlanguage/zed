@@ -118,6 +118,59 @@ region_has_non_tail_calls(
   tail_plan: FuncTailPlan,
 ) -> bool = region_has_non_tail_calls_with_leaves(zir, opt, root, tail_plan, []);
 
+/// Inspects one live non-self-tail node [nid], returning `(next_worklist, found_non_tail_call)`.
+local scan_non_tail_node(
+  zir: ZirModule,
+  opt: #none | #some(ModuleOptPlan),
+  leaf_funcs: [bool],
+  nid: NodeId,
+  wk: [RegionId],
+  hit: bool,
+) -> ([RegionId], bool) = match s3_node_at(zir, nid).kind {
+  #apply(#direct(callee)) -> if leaf_funcs[callee] else #outOfBounds -> false then (wk, hit) else (wk, true),
+  #apply(_) -> (wk, true),
+  #gamma(brs) -> match zir_region_pool_slice(zir, brs) {
+    #none -> (wk, true),
+    #some(_) -> {
+      ts = scan_gamma_targets(zir, opt, nid, brs);
+      nwk = loop j {
+        initial .acc = wk;
+        while j < ts.len;
+        acc' = acc.push(ts[j] else #outOfBounds -> 0);
+      }.acc;
+      (nwk, hit)
+    },
+  },
+  #parBool(_, _, brs) -> match zir_region_pool_slice(zir, brs) {
+    #none -> (wk, true),
+    #some(_) -> (s3_push_reg_span(zir, brs, wk), hit),
+  },
+  #parFork(_, _, _, brs) -> match zir_region_pool_slice(zir, brs) {
+    #none -> (wk, true),
+    #some(_) -> (s3_push_reg_span(zir, brs, wk), hit),
+  },
+  #dagSchedule(_, brs, _) -> match zir_region_pool_slice(zir, brs) {
+    #none -> (wk, true),
+    #some(_) -> (s3_push_reg_span(zir, brs, wk), hit),
+  },
+  #theta(body) -> (wk.push(body), hit),
+  #elseHandle(body, arms, def_arm) -> match zir_else_arms(zir, arms) {
+    #none -> (wk, true),
+    #some(alist) -> {
+      a1 = wk.push(body);
+      a2 = loop j {
+        initial .acc = a1;
+        while j < alist.len;
+        arm = alist[j] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+        acc' = acc.push(arm.handler);
+      }.acc;
+      nwk = match def_arm { #some(dr) -> a2.push(dr), #none -> a2 };
+      (nwk, hit)
+    },
+  },
+  _ -> (wk, hit),
+};
+
 /// Same as [region_has_non_tail_calls], exempting direct calls to proven `O(1)`-stack leaf callees.
 region_has_non_tail_calls_with_leaves(
   zir: ZirModule,
@@ -143,53 +196,7 @@ region_has_non_tail_calls_with_leaves(
           nid = reg.nodes[i] else #outOfBounds -> -1;
           dead = match opt { #some(o) -> module_opt_plan_node(o, nid).is_dead, #none -> false };
           if !dead && !func_tail_plan_is_self_tail(tail_plan, nid) && nid >= 0 && nid < zir.nodes.len {
-            (wk2, hit2) = match s3_node_at(zir, nid).kind {
-              #apply(#direct(callee)) -> if leaf_funcs[callee] else #outOfBounds -> false then (
-                wk,
-                hit,
-              ) else (wk, true),
-              #apply(_) -> (wk, true),
-              #gamma(brs) -> match zir_region_pool_slice(zir, brs) {
-                #none -> (wk, true),
-                #some(_) -> {
-                  ts = scan_gamma_targets(zir, opt, nid, brs);
-                  nwk = loop j {
-                    initial .acc = wk;
-                    while j < ts.len;
-                    acc' = acc.push(ts[j] else #outOfBounds -> 0);
-                  }.acc;
-                  (nwk, hit)
-                },
-              },
-              #parBool(_, _, brs) -> match zir_region_pool_slice(zir, brs) {
-                #none -> (wk, true),
-                #some(_) -> (s3_push_reg_span(zir, brs, wk), hit),
-              },
-              #parFork(_, _, _, brs) -> match zir_region_pool_slice(zir, brs) {
-                #none -> (wk, true),
-                #some(_) -> (s3_push_reg_span(zir, brs, wk), hit),
-              },
-              #dagSchedule(_, brs, _) -> match zir_region_pool_slice(zir, brs) {
-                #none -> (wk, true),
-                #some(_) -> (s3_push_reg_span(zir, brs, wk), hit),
-              },
-              #theta(body) -> (wk.push(body), hit),
-              #elseHandle(body, arms, def_arm) -> match zir_else_arms(zir, arms) {
-                #none -> (wk, true),
-                #some(alist) -> {
-                  a1 = wk.push(body);
-                  a2 = loop j {
-                    initial .acc = a1;
-                    while j < alist.len;
-                    arm = alist[j] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
-                    acc' = acc.push(arm.handler);
-                  }.acc;
-                  nwk = match def_arm { #some(dr) -> a2.push(dr), #none -> a2 };
-                  (nwk, hit)
-                },
-              },
-              _ -> (wk, hit),
-            };
+            (wk2, hit2) = scan_non_tail_node(zir, opt, leaf_funcs, nid, wk, hit);
             wk' = wk2;
             hit' = hit2;
           };
