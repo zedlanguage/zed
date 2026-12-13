@@ -20,6 +20,7 @@ mod hygiene_docs;
 mod hygiene_prose;
 mod lean_gate;
 mod lean_gate_sha256;
+mod mathjax;
 mod plan_dag;
 mod plan_dag_validate;
 
@@ -31,6 +32,8 @@ mod hygiene_prose_tests;
 mod lean_gate_tests;
 #[cfg(test)]
 mod main_tests;
+#[cfg(test)]
+mod mathjax_tests;
 #[cfg(test)]
 mod plan_dag_tests;
 
@@ -58,6 +61,8 @@ pub(crate) enum Task {
     CheckLeanGate,
     /// Regenerate `verify/lean/baseline.lock` from `verify/lean/ZedVerify.lean` after audited proof updates.
     UpdateLeanBaseline,
+    /// Validate all Markdown inline/display MathJax expressions across the repository.
+    CheckMathjax,
 }
 
 #[derive(Deserialize)]
@@ -391,6 +396,13 @@ pub(crate) fn run_task_with(
                 b.combined_sha256
             );
         }
+        Task::CheckMathjax => {
+            let summary = mathjax::check_repo_mathjax(root).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "xtask check-mathjax OK (files={}, expressions={})",
+                summary.files_checked, summary.expressions_checked
+            );
+        }
     }
     Ok(())
 }
@@ -413,6 +425,8 @@ fn main() -> Result<()> {
 fn run_cli_dispatches_parsed_subcommand() {
     let parsed = Cli::try_parse_from(["xtask", "check-dag"]).unwrap();
     assert!(run_cli(&workspace_root(), parsed).is_ok());
+    let mj = Cli::try_parse_from(["xtask", "check-mathjax"]).unwrap();
+    assert!(run_cli(&workspace_root(), mj).is_ok());
 }
 
 #[cfg(test)]
