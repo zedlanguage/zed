@@ -383,8 +383,8 @@ tuple_fn(a: (int, int)) -> _ = a;
 
         // Cover Type::Hole, Type::Atom, non-string/atom expr, and fallback branches directly.
         let mut arena = parsed.arena;
-        let t_hole = arena.alloc_type(Type::Hole);
-        let t_atom = arena.alloc_type(Type::Atom(interner.intern("ok")));
+        let t_hole = arena.alloc_type(Type::Hole, Span::synthetic());
+        let t_atom = arena.alloc_type(Type::Atom(interner.intern("ok")), Span::synthetic());
         assert_eq!(render_type(&arena, t_hole, &interner), "?");
         assert_eq!(render_type(&arena, t_atom, &interner), "#ok");
         assert_eq!(render_type(&arena, TypeId(999_999), &interner), "_");
