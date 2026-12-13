@@ -25,7 +25,7 @@ import check.elab.block_plan.{BranchSpec};
 
 import check.elab.lower_closure.{compute_lambda_captures_typed};
 
-import check.elab.lower_intrinsic.{seed_if_branch_ports};
+import check.elab.lower_intrinsic.{seed_if_branch_ports, seed_roots_ports};
 
 import check.elab.lower_expr_step.{
   LowerStep,
@@ -36,7 +36,6 @@ import check.elab.lower_expr_step.{
   zir_create_region,
   zir_def_fact_ro,
   zir_emit_const,
-  zir_emit_gamma,
   zir_emit_lambda,
   zir_emit_prim,
   zir_rollback_scope,
@@ -156,9 +155,10 @@ step_after_short_circuit_lhs(
 ) -> (ZirLowerer, [LowerStep], [ValueId]) {
   (v_rest, lhs_val) = pop_val(vals);
   parent = ctx.cur_region;
-  (c1, br_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  c0 = seed_roots_ports(ctx, parent, [rhs], span);
+  (c1, br_rid, _) = zir_create_region(c0, #gammaBranch, []);
   mk = zir_scope_mark(c1);
-  c2 = c1 with { cur_region = br_rid };
+  c2 = inherit_parent_port_states(c1, parent, br_rid) with { cur_region = br_rid };
   w1 = work
     .push(#finishShortCircuitBranch(parent, br_rid, mk, is_and, lhs_val, fact, span))
     .push(#enterExpr(rhs));
@@ -181,10 +181,13 @@ step_finish_short_circuit(
   c1 = zir_set_region_results(ctx, br_rid, [rhs_val]);
   c2 = zir_rollback_scope(c1, mark) with { cur_region = parent };
   (c3, short_rid, _) = zir_create_region(c2, #gammaBranch, []);
-  (c4, short_c) = zir_emit_const(c3, short_rid, #bool(!is_and), edge_fact_typed(#bool), span);
+  c3a = inherit_parent_port_states(c3, parent, short_rid);
+  (c4, short_c) = zir_emit_const(c3a, short_rid, #bool(!is_and), edge_fact_typed(#bool), span);
   c5 = zir_set_region_results(c4, short_rid, [short_c]);
-  branches = if is_and then [short_rid, br_rid] else [br_rid, short_rid];
-  (c6, gv) = zir_emit_gamma(c5, parent, lhs_val, [], branches, fact, span);
+  (e_rid, t_rid, e_v, t_v) = if is_and { (short_rid, br_rid, short_c, rhs_val) } else {
+    (br_rid, short_rid, rhs_val, short_c)
+  };
+  (c6, gv) = emit_if_gamma_with_ports(c5, parent, lhs_val, e_rid, t_rid, e_v, t_v, fact, span);
   (c6, v_rest.push(gv))
 }
 

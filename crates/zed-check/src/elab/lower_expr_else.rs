@@ -18,6 +18,10 @@ use self::shared::{
     launch_shared_tag_thunk, tag_is_statically_payloadless,
 };
 use crate::elab::ElabError;
+use crate::elab::block_elab::stdio_push::{
+    collect_stdio_push_ports, emit_if_gamma_with_ports, ensure_zir_port_state,
+    inherit_parent_port_states,
+};
 use crate::elab::lower_expr_pat::emit_pat_predicate;
 use crate::elab::lower_expr_pat_bind::bind_pat_value;
 use crate::elab::lower_expr_step::{
@@ -342,11 +346,12 @@ fn finish_active_match_arm(
         while let Some((owner_rid, pred, else_rid, t_rid)) = st.pending_gammas.pop() {
             ctx.set_region_results(else_rid, &[cur_val]);
             ctx.cur_region = owner_rid;
-            cur_val = ctx.emit_gamma(
+            cur_val = emit_if_gamma_with_ports(
+                ctx,
                 owner_rid,
                 pred,
-                &[],
-                &[else_rid, t_rid],
+                else_rid,
+                t_rid,
                 &st.out_fact,
                 st.span,
             );
@@ -384,6 +389,14 @@ fn step_match(
             vals.push(u);
             return Ok(());
         }
+        let mut roots = Vec::with_capacity(st.arms.len());
+        for arm in &st.arms {
+            roots.push(arm.body);
+            roots.extend(arm.guard);
+        }
+        for p in collect_stdio_push_ports(ctx, &roots) {
+            let _ = ensure_zir_port_state(ctx, st.parent, p, st.span);
+        }
     }
 
     let arm = st.arms[st.idx];
@@ -404,6 +417,7 @@ fn step_match(
     let pat_pred = emit_pat_predicate(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span)?;
     if let Some(guard_expr) = arm.guard {
         let (guard_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+        inherit_parent_port_states(ctx, owner, guard_rid);
         ctx.cur_region = guard_rid;
         let mark = ctx.mark_scope();
         bind_pat_value(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span)?;
@@ -435,6 +449,7 @@ fn after_match_guard(
     ctx.rollback_scope(gs.mark);
     let bool_f = EdgeFact::typed(ZirType::Bool);
     let (false_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    inherit_parent_port_states(ctx, gs.owner, false_rid);
     let fv = ctx.emit_const(
         false_rid,
         ConstVal::Bool(false),
@@ -443,11 +458,12 @@ fn after_match_guard(
     );
     ctx.set_region_results(false_rid, &[fv]);
     ctx.cur_region = gs.owner;
-    let eff_pred = ctx.emit_gamma(
+    let eff_pred = emit_if_gamma_with_ports(
+        ctx,
         gs.owner,
         gs.pat_pred,
-        &[],
-        &[false_rid, gs.guard_rid],
+        false_rid,
+        gs.guard_rid,
         &bool_f,
         gs.arm.span,
     );
@@ -465,6 +481,8 @@ fn launch_match_arm_branch(
 ) -> Result<(), ElabError> {
     let (then_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
     let (else_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    inherit_parent_port_states(ctx, owner, then_rid);
+    inherit_parent_port_states(ctx, owner, else_rid);
     st.pending_gammas.push((owner, pred, else_rid, then_rid));
 
     ctx.cur_region = then_rid;

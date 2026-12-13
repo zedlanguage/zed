@@ -271,17 +271,13 @@ local populate_helper_port_domains(
         d -> if !reach.kept_all_fallback && !reach.live_defs.contains(d.raw) { (entry, cands, cset) } else {
           is_m = match main_sym { #none -> false, ms -> ms.raw == f.name.raw };
           is_intr = extract_decl_intrinsic_id(ctx.ast, ctx.interner, raw) is not #none;
-          (
-            if is_m || entry < 0 then d.raw else entry,
-            cands.push((d.raw, f.body, is_intr)),
-            cset.insert(d.raw),
-          )
+          (if is_m then d.raw else entry, cands.push((d.raw, f.body, is_intr)), cset.insert(d.raw))
         },
       },
       #method(m) -> match resolved_decl_def(ctx.resolved, did) {
         #none -> (entry, cands, cset),
         d -> if !reach.kept_all_fallback && !reach.live_defs.contains(d.raw) { (entry, cands, cset) } else {
-          (if entry < 0 then d.raw else entry, cands.push((d.raw, m.body, false)), cset.insert(d.raw))
+          (entry, cands.push((d.raw, m.body, false)), cset.insert(d.raw))
         },
       },
       _ -> (entry, cands, cset),

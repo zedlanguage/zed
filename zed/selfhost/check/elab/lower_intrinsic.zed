@@ -13,7 +13,7 @@ import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
 
 import syntax.ast.decl_annot.{Annot};
 
-import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.expr_ops.{CallArg, MatchArm};
 
 import syntax.ast.ids.{DeclId, ExprId};
 
@@ -312,6 +312,23 @@ seed_if_branch_ports(
   span: Span,
 ) -> ZirLowerer {
   roots = collect_branch_roots(ctx.ast, else_br, collect_branch_roots(ctx.ast, then_br, []));
+  seed_roots_ports(ctx, parent, roots, span)
+}
+
+/// Ensures [parent] holds an active `State(port)` token for every port domain touched in match [arms].
+seed_match_arm_ports(ctx: ZirLowerer, parent: RegionId, arms: [MatchArm], span: Span) -> ZirLowerer {
+  roots = loop i {
+    initial .acc: [ExprId] = [];
+    while i < arms.len;
+    a = arms[i] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span:);
+    a1 = acc.push(a.body);
+    acc' = match a.guard { #none -> a1, g -> a1.push(g) };
+  }.acc;
+  seed_roots_ports(ctx, parent, roots, span)
+}
+
+/// Ensures [parent] holds a `State(port)` token for every port touched in [roots].
+seed_roots_ports(ctx: ZirLowerer, parent: RegionId, roots: [ExprId], span: Span) -> ZirLowerer {
   ports = collect_roots_ports(ctx, roots);
   loop i {
     initial .c = ctx;

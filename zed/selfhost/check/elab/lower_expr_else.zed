@@ -16,6 +16,8 @@ import zir.ir_ids.{ValueId};
 
 import zir.ir_ops as zops;
 
+import check.elab.block_elab.stdio_push.{emit_if_gamma_with_ports, inherit_parent_port_states};
+
 import check.elab.lower_expr_else.shared.{collect_else_arm_tags, else_arm_is_default};
 
 import check.elab.lower_expr_pat.{emit_pat_predicate_ty};
@@ -30,11 +32,12 @@ import check.elab.lower_expr_step.{
   zir_create_region,
   zir_emit_const,
   zir_emit_else,
-  zir_emit_gamma,
   zir_rollback_scope,
   zir_scope_mark,
   zir_set_region_results,
 };
+
+import check.elab.lower_intrinsic.{seed_match_arm_ports};
 
 import check.elab.reach_walk.{is_pruned_else_arm, is_pruned_match_arm};
 
@@ -170,7 +173,10 @@ step_zir_match(ctx: ZirLowerer, st: MatchBuildState, work: [LowerStep], vals: [V
   [ValueId],
 ) {
   match st.active_then {
-    #none -> advance_match_arms(ctx, st, work, vals),
+    #none -> {
+      c0 = if st.idx == 0 then seed_match_arm_ports(ctx, st.parent, st.arms, st.span) else ctx;
+      advance_match_arms(c0, st, work, vals)
+    },
     (then_rid, tmark) -> {
       (v_rest, arm_v) = pop_val(vals);
       ca = zir_rollback_scope(ctx, tmark);
@@ -212,9 +218,11 @@ local advance_match_arms(ctx: ZirLowerer, st: MatchBuildState, work: [LowerStep]
       (c1, pred_v) = emit_pat_predicate_ty(ctx, arm.pat, st.scrutinee, st.scrutinee_ty, arm.span);
       (c2, then_rid, _) = zir_create_region(c1, #gammaBranch, []);
       (c3, else_rid, _) = zir_create_region(c2, #gammaBranch, []);
-      mk = zir_scope_mark(c3);
+      c3a = inherit_parent_port_states(c3, owner, then_rid);
+      c3b = inherit_parent_port_states(c3a, owner, else_rid);
+      mk = zir_scope_mark(c3b);
       c4 = bind_pat_value(
-        c3 with { cur_region = then_rid },
+        c3b with { cur_region = then_rid },
         arm.pat,
         st.scrutinee,
         st.scrutinee_ty,
@@ -243,7 +251,21 @@ local unwind_match_gammas(
     (rest, frame) = pg.pop() else #empty -> ([], (0, 0, 0, 0));
     (owner, pred_v, else_rid, then_rid) = frame;
     c1 = zir_set_region_results(c, else_rid, [cur_v]);
-    (c2, gv) = zir_emit_gamma(c1, owner, pred_v, [], [else_rid, then_rid], st.out_fact, st.span);
+    t_val = match c1.builder.module.regions[then_rid] {
+      #outOfBounds -> 0,
+      r -> r.results[0] else #outOfBounds -> 0,
+    };
+    (c2, gv) = emit_if_gamma_with_ports(
+      c1,
+      owner,
+      pred_v,
+      else_rid,
+      then_rid,
+      cur_v,
+      t_val,
+      st.out_fact,
+      st.span,
+    );
     c' = c2 with { cur_region = owner };
     cur_v' = gv;
     pg' = rest;

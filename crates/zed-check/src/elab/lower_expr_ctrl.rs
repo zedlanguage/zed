@@ -7,6 +7,7 @@ use zed_syntax::ast::{ExprId, Param};
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::elab::ElabError;
+use crate::elab::block_elab::stdio_push as sp;
 use crate::elab::block_plan::BranchSpec;
 use crate::elab::lower_closure::{CaptureInputs, CaptureSet, compute_lambda_captures_for_expr};
 use crate::elab::lower_expr_else::step_else_or_match;
@@ -136,8 +137,12 @@ fn after_short_circuit_lhs(
 ) -> Result<(), ElabError> {
     let lhs_val = pop_val(vals);
     let parent = ctx.cur_region;
+    for p in sp::collect_stdio_push_ports(ctx, &[rhs]) {
+        let _ = sp::ensure_zir_port_state(ctx, parent, p, span);
+    }
     let mark = ctx.mark_scope();
     let (branch_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    sp::inherit_parent_port_states(ctx, parent, branch_rid);
     ctx.cur_region = branch_rid;
     work.push(LowerStep::FinishShortCircuitBranch {
         parent,
@@ -173,21 +178,19 @@ fn finish_short_circuit_branch(
     ctx.set_region_results(branch_rid, &[rhs_val]);
     ctx.rollback_scope(mark);
     let (short_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    let short_const = ctx.emit_const(
-        short_rid,
-        ConstVal::Bool(!is_and),
-        EdgeFact::typed(ZirType::Bool),
-        span,
-    );
+    sp::inherit_parent_port_states(ctx, parent, short_rid);
+    let b_fact = EdgeFact::typed(ZirType::Bool);
+    let short_const = ctx.emit_const(short_rid, ConstVal::Bool(!is_and), b_fact, span);
     ctx.set_region_results(short_rid, &[short_const]);
     ctx.cur_region = parent;
-    let branches = if is_and {
-        [short_rid, branch_rid]
+    let (e_rid, t_rid) = if is_and {
+        (short_rid, branch_rid)
     } else {
-        [branch_rid, short_rid]
+        (branch_rid, short_rid)
     };
-    let out = ctx.emit_gamma(parent, lhs_val, &[], &branches, &fact, span);
-    vals.push(out);
+    vals.push(sp::emit_if_gamma_with_ports(
+        ctx, parent, lhs_val, e_rid, t_rid, &fact, span,
+    ));
     Ok(())
 }
 
@@ -239,7 +242,7 @@ fn after_if_cond(
     crate::elab::lower_intrinsic::seed_if_branch_ports(ctx, parent, &then_br, &else_br, span);
     let then_mark = ctx.mark_scope();
     let (then_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    crate::elab::block_elab::stdio_push::inherit_parent_port_states(ctx, parent, then_rid);
+    sp::inherit_parent_port_states(ctx, parent, then_rid);
     ctx.cur_region = then_rid;
     work.push(LowerStep::AfterIfThen {
         parent,
@@ -275,7 +278,7 @@ fn after_if_then(
     ctx.rollback_scope(then_mark);
     let else_mark = ctx.mark_scope();
     let (else_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-    crate::elab::block_elab::stdio_push::inherit_parent_port_states(ctx, parent, else_rid);
+    sp::inherit_parent_port_states(ctx, parent, else_rid);
     ctx.cur_region = else_rid;
     work.push(LowerStep::FinishIfElse {
         parent,
@@ -309,10 +312,9 @@ fn finish_if_else(
     ctx.set_region_results(else_rid, &[else_val]);
     ctx.rollback_scope(else_mark);
     ctx.cur_region = parent;
-    let out = crate::elab::block_elab::stdio_push::emit_if_gamma_with_ports(
+    vals.push(sp::emit_if_gamma_with_ports(
         ctx, parent, cond_val, else_rid, then_rid, &fact, span,
-    );
-    vals.push(out);
+    ));
     Ok(())
 }
 

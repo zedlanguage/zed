@@ -339,7 +339,7 @@ fn collect_port_candidates(
                 if let Some(d) = ctx.resolved.decl_def(did)
                     && live_defs.is_none_or(|l| l.contains(&d))
                 {
-                    if Some(*name) == main_sym || entry_def.is_none() {
+                    if Some(*name) == main_sym {
                         entry_def = Some(d);
                     }
                     let stub =
@@ -351,9 +351,6 @@ fn collect_port_candidates(
                 if let Some(d) = ctx.resolved.decl_def(did)
                     && live_defs.is_none_or(|l| l.contains(&d))
                 {
-                    if entry_def.is_none() {
-                        entry_def = Some(d);
-                    }
                     cands.push((d, *body, false));
                 }
             }
