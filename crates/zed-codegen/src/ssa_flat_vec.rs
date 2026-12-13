@@ -118,14 +118,11 @@ pub(crate) fn guard_step(b: &mut FunctionBuilder<'_>, cond: Value, slow_blk: Blo
 pub(crate) fn guard_heap_pre(
     b: &mut FunctionBuilder<'_>,
     ct: Value,
-    skip_heap_check: bool,
     extra: Option<Value>,
     slow_blk: Block,
 ) {
-    if !skip_heap_check {
-        let is_heap = b.ins().icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
-        guard_step(b, is_heap, slow_blk);
-    }
+    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
+    guard_step(b, is_heap, slow_blk);
     if let Some(e) = extra {
         guard_step(b, e, slow_blk);
     }
@@ -221,11 +218,8 @@ pub(crate) fn emit_array_get_fast<M: Module>(
     let Some((idx_ok, idx_reg, elide)) = idx_fast else {
         return emit_array_get_slow(fl, ct, cp, idx_v, out_repr, elide_bounds);
     };
-    let skip_heap = inputs.first().is_some_and(|&v| {
-        crate::ssa_flat_else::is_guaranteed_heap_array(fl.mctx.opt, fl.mctx.zir, v)
-    });
     let (slow_blk, merge_blk) = create_slow_merge(fl, out_repr);
-    guard_heap_pre(&mut fl.builder, ct, skip_heap, idx_ok, slow_blk);
+    guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
     let mf = MachMemFlags::trusted();
     let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
     let tag_ok = emit_flat_get_tag_ok(&mut fl.builder, obj_tag, out_repr);
@@ -256,11 +250,8 @@ pub(crate) fn emit_array_len_fast<M: Module>(
     }
     let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (ct, cp) = box_to_word(&mut fl.builder, val);
-    let skip_heap = inputs.first().is_some_and(|&v| {
-        crate::ssa_flat_else::is_guaranteed_heap_array(fl.mctx.opt, fl.mctx.zir, v)
-    });
     let (slow_blk, merge_blk) = create_slow_merge(fl, out_repr);
-    guard_heap_pre(&mut fl.builder, ct, skip_heap, None, slow_blk);
+    guard_heap_pre(&mut fl.builder, ct, None, slow_blk);
     let mf = MachMemFlags::trusted();
     let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
     let delta = fl
@@ -388,11 +379,8 @@ pub(crate) fn emit_array_set_fast<M: Module>(
         let (rt, rp) = call_array_set_slow_word(fl, mask, at, ap, idx_v, val_v);
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     };
-    let skip_heap = inputs.first().is_some_and(|&v| {
-        crate::ssa_flat_else::is_guaranteed_heap_array(fl.mctx.opt, fl.mctx.zir, v)
-    });
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
-    guard_heap_pre(&mut fl.builder, at, skip_heap, idx_ok, slow_blk);
+    guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);
     guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
     let mf = MachMemFlags::trusted();
     if !elide {
@@ -450,11 +438,8 @@ pub(crate) fn emit_array_push_fast<M: Module>(
         let (rt, rp) = call_array_push_slow_word(fl, at, ap, val_v);
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     };
-    let skip_heap = inputs.first().is_some_and(|&v| {
-        crate::ssa_flat_else::is_guaranteed_heap_array(fl.mctx.opt, fl.mctx.zir, v)
-    });
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
-    guard_heap_pre(&mut fl.builder, at, skip_heap, None, slow_blk);
+    guard_heap_pre(&mut fl.builder, at, None, slow_blk);
     guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
     let mf = MachMemFlags::trusted();
     let len = fl.builder.ins().uload32(mf, ap, FLAT_LEN_OFF);

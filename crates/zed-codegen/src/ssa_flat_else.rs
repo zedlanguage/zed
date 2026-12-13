@@ -312,10 +312,7 @@ fn emit_fused_get<M: Module>(
     let slow_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
 
-    let skip_heap = inputs
-        .first()
-        .is_some_and(|&v| is_guaranteed_heap_array(fl.mctx.opt, fl.mctx.zir, v));
-    guard_heap_pre(&mut fl.builder, ct, skip_heap, idx_ok, slow_blk);
+    guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
     let mf = MachMemFlags::trusted();
     let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
     let tag_ok = emit_flat_get_tag_ok(&mut fl.builder, obj_tag, out_repr);
@@ -355,10 +352,7 @@ fn emit_fused_set<M: Module>(
     let slow_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
 
-    let skip_heap = inputs
-        .first()
-        .is_some_and(|&v| is_guaranteed_heap_array(fl.mctx.opt, fl.mctx.zir, v));
-    guard_heap_pre(&mut fl.builder, at, skip_heap, idx_ok, slow_blk);
+    guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);
     guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
     let mf = MachMemFlags::trusted();
     if !elide {
