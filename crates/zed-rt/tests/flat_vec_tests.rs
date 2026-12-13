@@ -630,3 +630,64 @@ fn flat_vec_edge_branches_oom_and_all_cabi_seq_tags() {
         assert_eq!(bad_h.live_objects(), 0);
     }
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "verifies bit-identical SerialBackend vs PooledBackend parity on FlatI64/FlatF64"
+)]
+fn flat_vec_fold_serial_and_pooled_parity_and_overflow() {
+    use zed_rt::zed_rt_fold_seq_serial;
+    // SAFETY: All Words belong to `ctx.heap` and are released before exit.
+    unsafe {
+        let mut ctx = RtContext::default();
+        let cptr: *mut RtContext = &mut ctx;
+        let w2: u32 = 2 << 16;
+        let emp = builtin_atom::OUT_OF_BOUNDS;
+        let tm = builtin_atom::TYPE_MISMATCH;
+
+        let fi = ctx.heap.alloc_flat_i64(&[3, 5, 7, 11], 0).unwrap();
+        let fi_ov = ctx.heap.alloc_flat_i64(&[i64::MAX, 2], 0).unwrap();
+        let ff = ctx
+            .heap
+            .alloc_flat_f64(&[1e16, 1.0, -1e16, 2.5], 0)
+            .unwrap();
+
+        for (op, expected) in [
+            (par_fold_op::ADD, Word::int(26)),
+            (par_fold_op::MUL, Word::int(1155)),
+            (par_fold_op::MIN, Word::int(3)),
+        ] {
+            let s = zed_rt_fold_seq_serial(cptr, fi, op, 0, emp, tm);
+            let p = zed_rt_par_fold_seq_canonical(cptr, fi, op, w2, emp, tm);
+            assert_eq!(s, expected);
+            assert_eq!(p, expected);
+        }
+        // MUL overflow on both serial and pooled paths.
+        assert_eq!(
+            zed_rt_fold_seq_serial(cptr, fi_ov, par_fold_op::MUL, 0, emp, tm),
+            Word::atom(builtin_atom::INT_OVERFLOW)
+        );
+        assert_eq!(
+            zed_rt_par_fold_seq_canonical(cptr, fi_ov, par_fold_op::MUL, w2, emp, tm),
+            Word::atom(builtin_atom::INT_OVERFLOW)
+        );
+
+        // FlatF64 across CanonicalTree, Compensated, and Exact policies on both backends.
+        for (op, pol) in [
+            (par_fold_op::MAX, par_fold_policy::CANONICAL_TREE),
+            (par_fold_op::ADD, par_fold_policy::COMPENSATED_F64),
+            (par_fold_op::ADD, par_fold_policy::EXACT_F64),
+        ] {
+            let pf = u32::from(pol) << 4;
+            let s = zed_rt_fold_seq_serial(cptr, ff, op, pf, emp, tm);
+            let p = zed_rt_par_fold_seq_canonical(cptr, ff, op, w2 | pf, emp, tm);
+            assert_eq!(s, p);
+        }
+
+        for w in [fi, fi_ov, ff] {
+            ctx.heap.dec_rc(w).unwrap();
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
+}
