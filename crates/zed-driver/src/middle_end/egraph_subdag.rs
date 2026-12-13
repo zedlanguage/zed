@@ -227,8 +227,8 @@ mod tests {
         assert!(run_subdag_pass(&m, &[], &cfg, &it, &mut acc)?.is_none());
         let out = run_subdag_pass(&m, &[(FuncId(99), false), (fid, true)], &cfg, &it, &mut acc)?;
         assert!(out.is_some());
-        assert_eq!(funcs, 1);
-        assert!(certs.iter().all(|c| c.is_cryptosafe));
+        assert_eq!(*acc.funcs, 1);
+        assert!(acc.certs.iter().all(|c| c.is_cryptosafe));
 
         // Cover !improved + pending.is_empty() + skippable limit error paths
         let mut b2 = ModuleBuilder::new();

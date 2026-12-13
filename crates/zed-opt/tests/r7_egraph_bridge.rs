@@ -1068,10 +1068,13 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
     assert_eq!(collect_nested_regions(&mn, rn, 8).len(), 4);
 
     let dummy_dag = ExtractedDag {
-        nodes: vec![ExtractedNode::IntConst(0)],
+        nodes: vec![ExtractedNode::ConstInt(Int::zero())],
+        source_classes: vec![zed_opt::EClassId(0)],
         root: ExtractedId(0),
         total_tree_cost: 1,
         total_dag_cost: 1,
+        root_is_secret: false,
+        contains_wipe: false,
     };
     let bad_rep = zed_opt::egraph::zir_bridge::SubdagReplacement {
         region: RegionId(99_999),
