@@ -382,125 +382,53 @@ mod tests {
         assert!(admit(&cert).is_err());
     }
 
+    fn parse_cli(cmd: &str) -> Cli {
+        Cli::try_parse_from(cmd.split_whitespace()).expect(cmd)
+    }
+
     #[test]
     fn pgo_and_opt_speed_cli_flags_route_and_reject_conflicts() {
-        let cli_speed = Cli::try_parse_from([
-            "zedc",
-            "build",
-            "--backend",
-            "mlir-llvm",
-            "--opt",
-            "speed",
-            "a.zed",
-            "-o",
-            "out",
-        ])
-        .expect("parse speed");
+        let cli_speed = parse_cli("zedc build --backend mlir-llvm --opt speed a.zed -o out");
         let cfg_speed = mlir_config_from_cli(&cli_speed).expect("cfg speed");
         assert_eq!(cfg_speed.opt_level, OptLevel::Speed);
         assert!(cfg_speed.native_cpu);
         assert_eq!(cfg_speed.pgo, MlirPgoMode::None);
 
-        let cli_gen = Cli::try_parse_from([
-            "zedc",
-            "build",
-            "--opt",
-            "speed",
-            "--pgo-generate",
-            "pdir",
-            "a.zed",
-            "-o",
-            "out",
-        ])
-        .expect("parse pgo-generate");
+        let cli_gen = parse_cli("zedc build --opt speed --pgo-generate pdir a.zed -o out");
         let cfg_gen = mlir_config_from_cli(&cli_gen).expect("cfg gen");
         assert_eq!(
             cfg_gen.pgo,
             MlirPgoMode::Generate(Some(PathBuf::from("pdir")))
         );
 
-        let cli_gen_bare = Cli::try_parse_from([
-            "zedc",
-            "build",
-            "--pgo-generate",
-            "--",
-            "a.zed",
-            "-o",
-            "out",
-        ]);
-        let _ = cli_gen_bare;
-        let cli_use = Cli::try_parse_from([
-            "zedc",
-            "build",
-            "--opt",
-            "speed",
-            "--pgo-use",
-            "m.profdata",
-            "a.zed",
-            "-o",
-            "out",
-        ])
-        .expect("parse pgo-use");
+        let _ = Cli::try_parse_from("zedc build --pgo-generate -- a.zed -o out".split_whitespace());
+        let cli_use = parse_cli("zedc build --opt speed --pgo-use m.profdata a.zed -o out");
         let cfg_use = mlir_config_from_cli(&cli_use).expect("cfg use");
         assert_eq!(cfg_use.pgo, MlirPgoMode::Use(PathBuf::from("m.profdata")));
 
         // Conflict: `--pgo-generate` + `--pgo-use` fails closed.
-        let cli_both = Cli::try_parse_from([
-            "zedc",
-            "build",
-            "--pgo-generate",
-            "d",
-            "--pgo-use",
-            "m.profdata",
-            "a.zed",
-            "-o",
-            "out",
-        ])
-        .expect("parse both");
+        let cli_both = parse_cli("zedc build --pgo-generate d --pgo-use m.profdata a.zed -o out");
         assert!(dispatch(&cli_both).is_some_and(|r| r.is_err()));
         assert!(mlir_config_from_cli(&cli_both).is_err());
 
         // Default (non-speed) build and `run` subcommand resolve to `OptLevel::Fast` + `native_cpu = false`.
-        let cli_fast = Cli::try_parse_from([
-            "zedc",
-            "build",
-            "--backend",
-            "mlir-llvm",
-            "--opt",
-            "fast",
-            "a.zed",
-            "-o",
-            "out",
-        ])
-        .expect("parse fast");
+        let cli_fast = parse_cli("zedc build --backend mlir-llvm --opt fast a.zed -o out");
         let cfg_fast = mlir_config_from_cli(&cli_fast).expect("cfg fast");
         assert_eq!(cfg_fast.opt_level, OptLevel::Fast);
         assert!(!cfg_fast.native_cpu);
-        let cli_run_ok =
-            Cli::try_parse_from(["zedc", "run", "--backend", "mlir-llvm", "a.zed"]).expect("run");
+        let cli_run_ok = parse_cli("zedc run --backend mlir-llvm a.zed");
         let cfg_run = mlir_config_from_cli(&cli_run_ok).expect("cfg run");
         assert_eq!(cfg_run.opt_level, OptLevel::Fast);
-        let cli_check = Cli::try_parse_from(["zedc", "check", "a.zed"]).expect("check");
+        let cli_check = parse_cli("zedc check a.zed");
         assert!(mlir_config_from_cli(&cli_check).is_ok());
 
         // Non-build subcommand rejects `--pgo-generate`.
-        let cli_run = Cli::try_parse_from(["zedc", "run", "--pgo-generate", "d", "a.zed"])
-            .expect("parse run");
+        let cli_run = parse_cli("zedc run --pgo-generate d a.zed");
         assert!(dispatch(&cli_run).is_some_and(|r| r.is_err()));
 
         // Non-mlir explicit backend rejects `--pgo-use`.
-        let cli_bad_be = Cli::try_parse_from([
-            "zedc",
-            "build",
-            "--backend",
-            "cranelift",
-            "--pgo-use",
-            "m.profdata",
-            "a.zed",
-            "-o",
-            "out",
-        ])
-        .expect("parse bad backend");
+        let cli_bad_be =
+            parse_cli("zedc build --backend cranelift --pgo-use m.profdata a.zed -o out");
         assert!(dispatch(&cli_bad_be).is_some_and(|r| r.is_err()));
     }
 }
