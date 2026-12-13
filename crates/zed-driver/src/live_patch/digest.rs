@@ -12,7 +12,7 @@ use zed_rt::{ObjTag, OwnedWord, PortCaps, RtHeap};
 use crate::live_patch::types::{FnSlotId, LivePatchError};
 
 /// Computes canonical BLAKE3 signature digest over type signature, external effect flags,
-/// and all 11 [`PortCaps`] fields (`stdin..log`, `read_paths`, `write_paths`, `net_connect`,
+/// and all 12 [`PortCaps`] fields (`stdin..pmu`, `read_paths`, `write_paths`, `net_connect`,
 /// `net_listen`, `proc_spawn`, `env_vars`).
 #[must_use]
 pub fn compute_sig_hash(
@@ -29,7 +29,8 @@ pub fn compute_sig_hash(
         | (u8::from(caps.stdout) << 1)
         | (u8::from(caps.stderr) << 2)
         | (u8::from(caps.clock) << 3)
-        | (u8::from(caps.log) << 4);
+        | (u8::from(caps.log) << 4)
+        | (u8::from(caps.pmu) << 5);
     h.write_u8(mask);
     hash_str_set(&mut h, &caps.read_paths);
     hash_str_set(&mut h, &caps.write_paths);

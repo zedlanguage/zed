@@ -192,25 +192,22 @@ fn run_workspace(
         middle_end: args.middle_end,
         ..PackageConfig::default()
     };
-    let (label, mut source) = read_source(args.file)?;
-    let ws = if source.starts_with("#!") {
-        anyhow::ensure!(!verify_pins, "pin verification requires a package entry");
+    let (_label, mut source) = read_source(args.file)?;
+    let has_shebang = source.starts_with("#!");
+    if has_shebang {
         source.replace_range(..2, "//");
-        let unit = zed_driver::compile_source_with_mode(
-            &label,
-            &source,
-            CompileConfig::at(args.middle_end),
-            args.syntax_mode,
-        )?;
-        zed_driver::CompiledWorkspace {
-            diagnostics: unit.diagnostics.clone(),
-            compiled: Some(unit),
-            workspace: None,
-            linked_source: None,
-        }
-    } else {
-        compile_workspace_file(args.file, cfg)?
-    };
+    }
+    let ws = compile_workspace_file(args.file, cfg)?;
+    if has_shebang
+        && verify_pins
+        && ws
+            .workspace
+            .as_ref()
+            .and_then(|w| w.manifest.as_ref())
+            .is_none()
+    {
+        anyhow::bail!("pin verification requires a package entry");
+    }
     Ok((ws, source))
 }
 

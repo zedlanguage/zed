@@ -42,17 +42,25 @@ export async function loadPlaygroundCompiler(customUrl) {
         throw new Error(`Missing WASM export ${fnName}`);
       }
       const input = encoder.encode(String(source ?? ''));
-      const inPtr = exports.alloc(input.length);
+      const inPtr = exports.alloc(input.length) >>> 0;
       if (inPtr === 0) throw new Error('WASM allocator returned null');
-      new Uint8Array(exports.memory.buffer, inPtr, input.length).set(input);
-      const packed = BigInt(fn(inPtr, input.length));
-      exports.dealloc(inPtr, input.length);
+      let packed;
+      try {
+        new Uint8Array(exports.memory.buffer, inPtr, input.length).set(input);
+        packed = BigInt(fn(inPtr, input.length));
+      } finally {
+        exports.dealloc(inPtr, input.length);
+      }
 
       const outPtr = Number((packed >> 32n) & 0xffffffffn);
       const outLen = Number(packed & 0xffffffffn);
       if (outPtr === 0) throw new Error('WASM returned empty response buffer');
-      const jsonText = decoder.decode(new Uint8Array(exports.memory.buffer, outPtr, outLen));
-      exports.dealloc(outPtr, outLen);
+      let jsonText;
+      try {
+        jsonText = decoder.decode(new Uint8Array(exports.memory.buffer, outPtr, outLen));
+      } finally {
+        exports.dealloc(outPtr, outLen);
+      }
       return JSON.parse(jsonText);
     }
 

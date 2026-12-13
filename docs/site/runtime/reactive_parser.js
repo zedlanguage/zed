@@ -163,10 +163,13 @@ function tokenizeExpr(expr) {
 function parseExpressionAst(expr) {
   const lexed = tokenizeExpr(expr);
   if (!lexed.ok) return lexed;
+  const MAX_EXPR_DEPTH = 128;
   const toks = lexed.toks;
   let pos = 0;
+  let depth = 0;
   const peek = () => toks[pos] ?? null;
   const take = () => toks[pos++] ?? null;
+  const depthErr = () => ({ ok: false, error: `Expression nesting exceeds maximum depth (${MAX_EXPR_DEPTH})` });
 
   function parseCmp() {
     let left = parseAdd();
@@ -203,8 +206,11 @@ function parseExpressionAst(expr) {
   }
   function parseUnary() {
     if (peek()?.kind === 'op' && peek().text === '-') {
+      if (depth >= MAX_EXPR_DEPTH) return depthErr();
       take();
+      depth += 1;
       const inner = parseUnary();
+      depth -= 1;
       return inner.ok ? { ok: true, node: { kind: 'neg', inner: inner.node } } : inner;
     }
     return parsePrimary();
@@ -215,8 +221,11 @@ function parseExpressionAst(expr) {
     if (t.kind === 'num') { take(); return { ok: true, node: { kind: 'num', val: t.val, unit: t.unit } }; }
     if (t.kind === 'atom') { take(); return { ok: true, node: { kind: 'atom', text: t.text } }; }
     if (t.kind === 'op' && t.text === '(') {
+      if (depth >= MAX_EXPR_DEPTH) return depthErr();
       take();
+      depth += 1;
       const inner = parseCmp();
+      depth -= 1;
       if (!inner.ok) return inner;
       if (peek()?.kind !== 'op' || peek().text !== ')') return { ok: false, error: 'Missing closing parenthesis `)`' };
       take();
@@ -225,17 +234,20 @@ function parseExpressionAst(expr) {
     if (t.kind === 'ident') {
       take();
       if (peek()?.kind === 'op' && peek().text === '(') {
+        if (depth >= MAX_EXPR_DEPTH) return depthErr();
         take();
+        depth += 1;
         const args = [];
         if (!(peek()?.kind === 'op' && peek().text === ')')) {
           while (true) {
             const a = parseCmp();
-            if (!a.ok) return a;
+            if (!a.ok) { depth -= 1; return a; }
             args.push(a.node);
             if (peek()?.kind === 'op' && peek().text === ',') { take(); continue; }
             break;
           }
         }
+        depth -= 1;
         if (peek()?.kind !== 'op' || peek().text !== ')') return { ok: false, error: `Missing ')' after call to ${t.text}` };
         take();
         return { ok: true, node: { kind: 'call', fn: t.text, args } };

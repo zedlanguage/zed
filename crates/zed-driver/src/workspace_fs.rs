@@ -398,6 +398,22 @@ pub(crate) fn source_has_imports(source: &str) -> bool {
     !zed_resolve::extract_all_imports_from_ast(&parsed.arena, &parsed.top_decls).is_empty()
 }
 
+pub(crate) fn read_unit_source(
+    overlays: &std::collections::BTreeMap<PathBuf, String>,
+    canon: &Path,
+    disk_path: &Path,
+) -> Result<String, DriverError> {
+    let mut source = overlays
+        .get(canon)
+        .or_else(|| overlays.get(disk_path))
+        .cloned()
+        .map_or_else(|| fs::read_to_string(disk_path).map_err(io_err), Ok)?;
+    if source.starts_with("#!") {
+        source.replace_range(..2, "//");
+    }
+    Ok(source)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

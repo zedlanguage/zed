@@ -370,19 +370,19 @@ pub(crate) fn read_lsp_frame(reader: &mut dyn BufRead) -> std::io::Result<Option
             content_length = Some(parsed);
         }
     }
-    let Some(len) = content_length else {
-        return Err(invalid_frame("missing Content-Length header"));
-    };
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(len).is_err() {
-        return Err(invalid_frame("Content-Length exceeds available memory"));
+    const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
+    let len = content_length.ok_or_else(|| invalid_frame("missing Content-Length header"))?;
+    if len > MAX_LSP_FRAME_BYTES {
+        return Err(invalid_frame("Content-Length exceeds maximum frame size"));
     }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| invalid_frame("Content-Length exceeds available memory"))?;
     buf.resize(len, 0u8);
     reader.read_exact(&mut buf)?;
-    match String::from_utf8(buf) {
-        Ok(s) => Ok(Some(s)),
-        Err(_) => Err(invalid_frame("non-utf8 lsp body")),
-    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| invalid_frame("non-utf8 lsp body"))
 }
 
 /// Writes a single LSP `Content-Length` framed UTF-8 JSON message and flushes.

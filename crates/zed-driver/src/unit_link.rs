@@ -16,6 +16,7 @@ use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId};
 pub(crate) use self::interp::LinkAccum;
 use self::interp::{collect_import_erasure_edits, collect_unit_string_interp_edits};
 
+use crate::DriverError;
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, RunConfig, RunOutput, build_aot, run_jit,
@@ -44,7 +45,6 @@ use crate::workspace_loader::{
     LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root,
     load_workspace_with_overlays_opts,
 };
-use crate::{DriverError, io_err};
 
 /// Complete multi-unit compilation output produced by [`compile_workspace_file`].
 #[derive(Debug)]
@@ -157,10 +157,7 @@ pub(crate) fn compile_workspace_with_overlays_opts(
     allow_test_harness: bool,
 ) -> Result<(CompiledWorkspace, Option<LinkedSpanMap>), DriverError> {
     let canon = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
-    let source = match overlays.get(&canon).or_else(|| overlays.get(entry_file)) {
-        Some(t) => t.clone(),
-        None => fs::read_to_string(entry_file).map_err(io_err)?,
-    };
+    let source = crate::workspace_fs::read_unit_source(overlays, &canon, entry_file)?;
     let name = entry_file.display().to_string();
     let mut cfg = CompileConfig {
         stage_limits: config.stage_limits,

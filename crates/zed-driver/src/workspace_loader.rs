@@ -29,7 +29,7 @@ use crate::workspace_ext::{
 };
 use crate::workspace_fs::{
     compute_entry_unit_path, discover_all_zed_units, effective_workspace_mode, load_root_manifest,
-    parse_unit_with_libzed_compat, record_dependency_package_with_ext,
+    parse_unit_with_libzed_compat, read_unit_source, record_dependency_package_with_ext,
 };
 pub use crate::workspace_fs::{discover_package_root, resolve_unit_file, unit_path_from_file};
 use crate::{DriverError, io_err};
@@ -434,12 +434,7 @@ fn register_and_load_unit(
     st: &mut LoaderState<'_>,
 ) -> Result<UnitId, DriverError> {
     let canon = fs::canonicalize(disk_path).unwrap_or_else(|_| disk_path.to_path_buf());
-    let source = st
-        .overlays
-        .get(&canon)
-        .or_else(|| st.overlays.get(disk_path))
-        .cloned()
-        .map_or_else(|| fs::read_to_string(disk_path).map_err(io_err), Ok)?;
+    let source = read_unit_source(st.overlays, &canon, disk_path)?;
     let file_id = st
         .sources
         .add_file_raw(disk_path.display().to_string(), &source)
