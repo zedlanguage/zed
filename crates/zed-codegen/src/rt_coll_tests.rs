@@ -770,10 +770,21 @@ fn wave_o16_large_record_heap_pairs_and_rope_bytes_len() {
         let rec17 = zed_jit_record_make_owned(c, a, items.as_ptr(), items.len());
         assert!(rec17.is_heap_ptr());
         let _ = (*c).heap.dec_rc(rec17);
-        // 17-field record with non-atom last key covers Heap `tag_w.as_atom()?` None path.
+        // 17-field record with non-atom last key covers sorted Err(TagMismatch) AND reuse Heap `as_atom()?`.
         items[32] = Word::int(99);
         assert_eq!(
             zed_jit_record_make_owned(c, a, items.as_ptr(), items.len()),
+            Word::atom(at.type_mismatch)
+        );
+        assert_eq!(
+            crate::rt_atoms::zed_jit_record_make_reuse_owned(
+                c,
+                a,
+                Word::unit().tag(),
+                Word::unit().payload(),
+                items.as_ptr(),
+                items.len()
+            ),
             Word::atom(at.type_mismatch)
         );
         // Sorted 2-field record under 0-byte heap budget hits Err(OutOfMemory) -> alloc_failed.
@@ -784,8 +795,9 @@ fn wave_o16_large_record_heap_pairs_and_rope_bytes_len() {
             zed_jit_record_make_owned(oc, a, sorted.as_ptr(), sorted.len()),
             Word::atom(at.alloc_failed)
         );
-        // Cover `decode_atom_payload` non-atom None + `record_make_reuse_owned` non-atom inline None.
+        // Cover `decode_atom_payload` non-atom + bare-atom None and `record_make_reuse_owned` non-atom inline None.
         assert!(crate::rt_atoms::decode_atom_payload(&*c, Word::int(1)).is_none());
+        assert!(crate::rt_atoms::decode_atom_payload(&*c, Word::atom(100)).is_none());
         let bad_inline = [Word::int(7), Word::int(8)];
         assert_eq!(
             crate::rt_atoms::zed_jit_record_make_reuse_owned(
