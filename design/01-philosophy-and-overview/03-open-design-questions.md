@@ -2,34 +2,34 @@
 
 [Specification Index](../README.md) › [Part I](README.md) › Open Design Questions & Surface Ratifications
 
-This chapter records the remaining open language-design questions and `R9` surface-API ratification items, alongside the closed decisions settled and implemented across sealed architectural layers `R1`–`R9`. Every open item below has a defined **working default** so implementation proceeds deterministically without blocking.
+This chapter records the remaining open language-design questions and ecosystem surface-API ratification items, alongside the closed foundational decisions settled across the specification. Every open item below has a defined **working default** so implementation proceeds deterministically without blocking.
 
 ---
 
 ## 1. Open Language-Design Questions
 
-| # | Target Ring | Topic | Options Under Review | Current Working Default |
+| # | Scope | Topic | Options Under Review | Current Working Default |
 |---:|---|---|---|---|
-| **Q3** | `R9+` | **Lattice fixpoint syntax for cyclic recursive functions (`with join(op)`)** | Monotone recursive definitions such as shortest-path equations can converge on a finite-height lattice even when call dependencies cycle. Options: **(a)** add an optional `with join(op)` clause on recursive function declarations (requiring a proved semilattice join `op`) that elaborates to lattice `fix`; **(b)** restrict recursive functions to definedness `fix` and guide cyclic monotone computations to `loop` via diagnostic repairs. | **(b)** Keep definedness-only recursion for functions; guide cyclic monotone fixpoints to `loop` via diagnostic repairs unless `with join(op)` is ratified later. |
+| **Q3** | **Post-v1 Evaluation** | **Lattice fixpoint syntax for cyclic recursive functions (`with join(op)`)** | Monotone recursive definitions such as shortest-path equations can converge on a finite-height lattice even when call dependencies cycle. Options: **(a)** add an optional `with join(op)` clause on recursive function declarations (requiring a proved semilattice join `op`) that elaborates to lattice `fix`; **(b)** restrict recursive functions to definedness `fix` and guide cyclic monotone computations to `loop` via diagnostic repairs. | **(b)** Keep definedness-only recursion for functions; guide cyclic monotone fixpoints to `loop` via diagnostic repairs unless `with join(op)` is ratified later. |
 
 ---
 
-## 2. Remaining `R9` Surface-API Ratification Queue
+## 2. Ecosystem Surface-API Ratification Queue
 
-The following surface-API items remain open for `R9` ratification against ecosystem libraries and real-world ergonomics:
+The following surface-API items remain open for ratification against ecosystem libraries and real-world ergonomics:
 
-| # | Target Ring | Surface Area | Working Design Pending Ratification |
+| # | Scope | Surface Area | Working Design Pending Ratification |
 |---:|---|---|---|
-| **S3** | `R9` | **String & untyped JSON prelude helpers** | `stripPrefix` on `Utf8String`, and `JsonValue` helper functions (`field`, `at`, `text`, `number`, `bool`, `entries`, `items`) chained with `?.` for schema-free JSON traversal alongside `Json.decode` for typed decoding. |
-| **S4** | `R9` | **Short-circuit logical implication (`p.implies(q)`)** | Currently `p.implies(q)` desugars to `if p { q } else { true }` (evaluating `q` only where `p` holds). Ratify whether to keep the prelude method special form or replace it with a dedicated law-context form or operator. |
-| **S7** | `R9` | **Ecosystem target & library ordering** | Active `release` targets are `cpu` (`cranelift` + `pthreads`), `wasm` (`wami`), `gpu` (`mlir-llvm`: CUDA PTX + Vulkan SPIR-V), and `c-library`, alongside `--backend mlir-llvm`; `mcu`, `hdl`, and `cluster` remain planned (`TargetBlocker` fail-closed). Confirm priority order for planned targets and `libzed` ecosystem libraries. |
+| **S3** | **Prelude & Ecosystem** | **String & untyped JSON prelude helpers** | `stripPrefix` on `Utf8String`, and `JsonValue` helper functions (`field`, `at`, `text`, `number`, `bool`, `entries`, `items`) chained with `?.` for schema-free JSON traversal alongside `Json.decode` for typed decoding. |
+| **S4** | **Prelude & Contracts** | **Short-circuit logical implication (`p.implies(q)`)** | Currently `p.implies(q)` desugars to `if p { q } else { true }` (evaluating `q` only where `p` holds). Ratify whether to keep the prelude method special form or replace it with a dedicated law-context form or operator. |
+| **S7** | **Targets & `libzed`** | **Ecosystem target & library ordering** | Active `release` targets are `cpu` (`cranelift` + `pthreads`, plus `--backend pure-zed`), `wasm` (`wami`), `gpu` (`mlir-llvm`: CUDA PTX + Vulkan SPIR-V), and `c-library`, alongside `--backend mlir-llvm`; `mcu`, `hdl`, and `cluster` remain planned (`TargetBlocker` fail-closed). Confirm priority order for planned targets and `libzed` ecosystem libraries. |
 
 ---
 
 ## 3. Closed Decisions (Reference Summary)
 
-> **Note (informative):** The following foundational design choices are **settled**, implemented across sealed architectural layers `R1`–`R9`, and normative across all chapters of this specification:
-> - **Polynomial core domains:** Core checking (`R1`–`R5`) uses strictly polynomial domains (intervals, finite sets, congruences, IEEE `totalOrder` floats, `O(n log n)` difference/UTVPI/acyclic linear systems, and Bourdoncle WTO) with deterministic structural refusal and zero wall-clock caps.
+> **Note (informative):** The following foundational design choices are **settled** and normative across all chapters of this specification:
+> - **Polynomial core domains:** Core static checking uses strictly polynomial domains (intervals, finite sets, congruences, IEEE `totalOrder` floats, `O(n log n)` difference/UTVPI/acyclic linear systems, and Bourdoncle WTO) with deterministic structural refusal and zero wall-clock caps.
 > - **Strict IEEE 754 default (`Q1`, settled):** Strict IEEE 754 `f64`/`f32` is the inviolable default everywhere (`P13(2)` forbids ambient semantic mode switches); `@checked` surfaces float failure atoms (`#NaN`, `#inf`, `#overflow`, `#divByZero`, `#underflow`, `#lossOfPrecision`), while `@approx(relErr:, absErr:)`, `Fixed(m, n)`, and `Quant(...)` are strictly opt-in and tracked via the precision facet lattice ([IV.5](../04-type-system-and-verification/05-numerics-and-approx.md)).
 > - **Empty codomain functions (`Q2`, settled):** `D -> Never` is empty for non-empty `D`; non-terminating loops and recursive functions are accepted in normal mode (with termination warning) and rejected under `--total` unless termination is proved.
 > - **No speculation past `break;` (`Q4`, settled):** Nothing is speculated past a `break;` checkpoint by default; `U_k` barriers strictly isolate post-break work.

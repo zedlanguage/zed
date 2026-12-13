@@ -1,23 +1,48 @@
-# 5.7 Unified Theory of Reactivity, Hoisting, and Multi-Axis Partial Evaluation
+# 5.7 Universal Partial Evaluation, Reactivity, Hoisting, and Multi-Axis Staging Theory
 
-This chapter develops Zed's formal theory unifying **constant folding**, **compile-time partial evaluation (`mix`) and static LUT generation**, **loop- and init-once hoisting ("soft reactivity")**, and **wave-incremental reactive DAG memoization (`@reactive` / `@memoized`)** under a single ordered variability lattice and an explicit **four-axis user tradeoff profile**.
+This chapter develops Zed's formal theory elevating **Partial Evaluation (PE)** into a **universal architectural principle** spanning static/dynamic checking, erased metadata, target-specialized runtimes, Futamura 1st-projection libraries, constant folding, static LUT generation, loop- and init-once hoisting ("soft reactivity"), and wave-incremental reactive DAG memoization (`@reactive` / `@memoized`) under a single ordered variability lattice and an explicit **four-axis user tradeoff profile**.
 
 ---
 
-## 1. Unifying Principle: One Variability Spectrum
+## 1. Unifying Principle: Universal Partial Evaluation Across One Variability Spectrum
 
-Compilers have historically treated four closely related transformations as unrelated passes:
+Mainstream languages split one mathematical idea — **Partial Evaluation** (`eval(mix(p, s), d) == eval(p, s, d)`) — into eight mutually incompatible, ad-hoc fragments: restricted `const fn`/`constexpr` vs. `build.rs`, static typechecking vs. dynamic runtime checks, generics/`const generics` vs. dynamic vtables, `#ifdef`/`#[cfg]` preprocessors vs. manual SIMD dispatch, proc-macros and external parser/codec generators, monolithic runtime archives vs. `no_std` forks, constant folding vs. LICM vs. caching vs. reactive frameworks, and boxed middleware / fixed AoS data layouts.
 
-1. **Constant folding** ("soft partial evaluation") — evaluating small static expressions at compile time when the result is no larger than the code it replaces.
-2. **Partial evaluation (`mix`) and static lookup tables (LUTs)** — specializing pure subgraphs over compile-time or finite-domain inputs, trading compile time and compiled binary size for runtime speed.
-3. **Loop-invariant and init-once hoisting** ("soft reactivity") — computing pure runtime expressions whose inputs do **not** vary across loop iterations or successive reactive waves **once** per binding lifetime and reusing the result from a direct frame/register slot with zero hash-table or dependency-graph overhead.
-4. **Full reactive incrementalization (`@reactive`, `@memoized`, DBSP waves)** — tracking ONLY the **hot-path transitive closure** from dynamic inputs that actually change across successive waves, while pre-computing, hoisting, or early-cutoff-memoizing everything outside that dirty cone.
+Two generalizations turn textbook partial evaluation into Zed's complete compilation model:
 
-**Normative Principle:** In Zed, all four transformations are instances of **one single static analysis and cost-bounded placement problem** over the pure RVSDG (`ZirModule`):
+1. **Abstract values as early inputs (Abstract Interpretation = Domain PE):** The early input `s` need not be a single concrete scalar; it can be an abstract set of values — an exact integer interval `int[1..=65535]`, a congruence `x mod 4 == 0`, a structural union, a physical dimension `m s^-2`, or a taint label `#untrusted`. Partially evaluating a predicate against abstract inputs *is* static typechecking and proof discharge.
+2. **A five-tier variability spectrum (`ChangeStratum`):** Inputs do not arrive at only "compile time" or "runtime." Values stabilize at build time ($\mathbf{S}_0$), once at process/session startup ($\mathbf{I}_1$), across inner loop iterations ($\mathbf{L}_d$), or across reactive waves ($\mathbf{W}_D$), unifying four classical compiler passes:
+   - **Constant folding** ("soft partial evaluation") — evaluating small static expressions at compile time when the result is no larger than the code it replaces.
+   - **Partial evaluation (`mix`) and static lookup tables (LUTs)** — specializing pure subgraphs over compile-time or finite-domain inputs, trading compile time and compiled binary size for runtime speed.
+   - **Loop-invariant and init-once hoisting** ("soft reactivity") — computing pure runtime expressions whose inputs do **not** vary across loop iterations or successive reactive waves **once** per binding lifetime and reusing the result from a direct frame/register slot with zero hash-table or dependency-graph overhead.
+   - **Full reactive incrementalization (`@reactive`, `@memoized`, DBSP waves)** — tracking ONLY the **hot-path transitive closure** from dynamic inputs that actually change across successive waves, while pre-computing, hoisting, or early-cutoff-memoizing everything outside that dirty cone.
+
+**Normative Principle:** In Zed, all four transformations — together with checking, metadata erasure, runtime specialization, and library staging — are instances of **one single static analysis and cost-bounded placement problem** over the pure RVSDG (`ZirModule`):
 
 - Anything independent of runtime inputs ($\mathbf{S}_0$) belongs to compile-time partial evaluation within the user's compile-time and code-size budgets.
 - Anything dependent on runtime inputs that **remain constant across successive waves or loop iterations** ($\mathbf{I}_1$, $\mathbf{L}_d$) belongs to **one-shot hoisting** ("soft reactivity"): compute once when the dynamic input arrives, bind to a slot, and pay zero per-wave memoization overhead.
 - Only nodes inside the **forward hot-path transitive closure** $\text{Reach}^+(\mathcal{R}_{\text{wave}})$ of wave-varying inputs (port reads repeated per wave, live playground edits, stream ticks, or loop-varying iterators) ever re-execute across waves — and even inside that hot path, reactive memoization checkpoints are placed **selectively** where provable time savings outweigh lookup, insertion, and memory costs under the user's explicit tradeoff profile.
+
+### 1.1 Universal Partial Evaluation Across Every Layer of Zed
+
+| Traditional Fragment | Unified Zed Realization via Universal PE |
+|---|---|
+| `const fn` / `constexpr` / `build.rs` | Any pure Zed function evaluated at stratum $\mathbf{S}_0$ under deterministic `StageLimits(W, M)`. |
+| Separate static typechecker + runtime validation guards | **Unified Domain-PE Checking:** Every safety check (`div`, indexing, bounds, contracts) has one pure `T \| #failureAtom` predicate semantics. Domain PE over `zed-domains` proves it `true` (pruning the failure atom and runtime check), `false` (compile-time rejection with counterexample witness), or residual (retained checked runtime guard). |
+| Separate unit/taint/proof runtime wrappers | **Erased $\mathbf{S}_0$ Projection:** Physical units (`units("m s^-2")`), taint (`#clean < #untrusted`), `@erased` ghost proof fields, and functorial symbolic/AD unit calculus are $\mathbf{S}_0$ metadata paired with values; after checking and compile-time conversion folding (`km -> m` folds to `* 1000.0`), projecting away $\mathbf{S}_0$ leaves raw unboxed registers with zero runtime cost. |
+| Monolithic runtime archive / `no_std` forks | **Runtime-as-Specialized-Zed:** The pure-Zed runtime (`zed/selfhost/rt/` + `libzed.sys.arch`) is parameterized by an $\mathbf{S}_0$ `TargetSpec` (`os`, `arch`, `cores`, `threads_allowed`, `freestanding`, `has_fpu`, `has_pmu`). PE + tree-shaking drops unused subsystems (`pthreads`, work-stealing, `BigInt`, DBSP, PMU) to `0 B`, downgrades single-core/WASI RC to non-atomic, and inlines hot slab/reuse/indexing paths directly into user loops ([Runtime and Parallelism §1.4](./05-runtime-and-parallelism.md#14-runtime-as-specialized-zed-zero-monolithic-runtime-archive)). |
+| Generics + `const generics` + dynamic vtables | **Stage-Polymorphic Generics & Dimensions:** One function `matmul(a, b)` over element type `T` and shapes `(m, k, n)` monomorphizes and unrolls via `mix` when `T` and shapes are $\mathbf{S}_0$, and lowers via witness/stride descriptors under Dual-Strategy Lowering when dynamic. |
+| `#ifdef` / `#[cfg]` / manual SIMD dispatch | **Type-Checked `BuildEnv` & `TargetSpec` PE:** Platform branches inspect typed $\mathbf{S}_0$ records (`BuildEnv`, `TargetSpec`) or $\mathbf{S}_0$/$\mathbf{I}_1$ `target::has_intrinsic(...)` inside `@equivalent`. Every OS/ISA branch is type-checked on every build; PE erases non-matching branches with zero preprocessor bit-rot. |
+| Proc-macros / `protoc` / `yacc` / regex JITs | **Futamura 1st Projection & Static `.rodata` Bijective Maps:** Clean pure-Zed interpreters for bijective text/binary `struct T grammar` codecs, format strings, regex DFAs, HTTP/gRPC routers, and DBSP query plans specialize via `mix` into straight-line native code. Static ($\mathbf{S}_0$) bijective maps (`K <-> V`) lower both forward `m[k]` and inverse `m.inv[v]` into zero-heap `.rodata` perfect hashes/LUTs (`0 B` heap, `O(1)` lookup), while dynamic bijective maps use the runtime co-indexed structure. |
+| Fixed AoS layouts / hand-tiled DP / boxed middleware | **Staged Layouts, Wavefront Schedules & Zero-Tax EOP:** Passing $\mathbf{S}_0$ representation policies (`Packed`, `SoA`, `NicheTagged`, `InlineSmall`), anti-diagonal DP wavefront tiling + `O(min(m, n))` ring-buffer schedules, and `WireGraph`/`Layer`/capability/logging environments collapses layout and middleware abstractions before codegen — compiling disabled tracing or debug logging to `0` emitted instructions. |
+
+### 1.2 Five Non-Negotiable Universal PE Guardrails (Normative)
+
+1. **Bit-Exact Semantic Invariance:** `eval(mix(p, s), d) == eval(p, s, d)` holds strictly across integers, canonical IEEE-754 floats, balanced-tree reductions, and failure atoms — continuously checked by the 4-way differential oracle (`zed-kernel == Pre-PE JIT == Post-PE JIT == Stripped AOT`).
+2. **Strict `O(n log n)` / Deterministic `StageLimits(W, M)` Termination:** Specialization never relies on wall-clock timeouts or unbounded unfolding; exceeding budget deterministically leaves the subgraph residual at a later stratum ($\mathbf{I}_1$ or $\mathbf{W}_D$) with identical semantics.
+3. **Hard `@cryptosafe` / `#secret` Barrier ($\mathbf{H}_\infty$):** Secret-tainted values are statically forbidden from driving branches, specialization keys, code clones, or `.rodata` LUT lookups — preserving hardware constant-time guarantees (Intel DOIT / Arm DIT / RISC-V `Zkt`).
+4. **Trap & Effect Purity:** Impure port operations never reorder or duplicate across stages, and fallible expressions never hoist out of zero-trip loops unless proved total or guarded behind a one-shot lazy slot.
+5. **Inspectable Residuals (`::residual`, `zedc explain --pe`):** Every specialization, `.rodata` LUT, hoisted slot, and residual check is deterministic and inspectable by both humans and automated agents.
 
 ---
 

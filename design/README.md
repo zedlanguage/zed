@@ -8,7 +8,6 @@ Every document in this specification is synchronized with the executable artifac
 - **Normative PEG Grammars:** [`../zed/grammar/lexical.peg`](../zed/grammar/lexical.peg), [`../zed/grammar/syntax.peg`](../zed/grammar/syntax.peg), and [`../zed/grammar/notation.peg`](../zed/grammar/notation.peg)
 - **Standard Prelude (in Zed):** [`../zed/prelude/`](../zed/prelude/) (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`)
 - **Reference Corpus (31 End-to-End Programs):** [`../zed/corpus/`](../zed/corpus/)
-- **Implementation Plan DAG (`R0`–`R9`):** [`../docs/plan_dag.md`](../docs/plan_dag.md)
 - **Workspace Engineering Standards:** [`../RUST_STANDARDS.md`](../RUST_STANDARDS.md)
 - **Repository Overview:** [`../README.md`](../README.md)
 
@@ -18,7 +17,7 @@ Every document in this specification is synchronized with the executable artifac
 
 Throughout `design/`, normative requirements and informative explanations are explicitly separated:
 
-- The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** denote normative conformance requirements (following RFC 2119). A conforming Zed compiler, interpreter, verifier, or formatter obeys every **MUST** / **SHALL** rule in the chapters covering its supported architectural layer (`R0`–`R9`).
+- The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** denote normative conformance requirements (following RFC 2119). A conforming Zed compiler, interpreter, verifier, or formatter obeys every **MUST** / **SHALL** rule in the chapters covering its supported language profile and target backend.
 - Callout blocks labeled **Note (informative)**, **Rationale (informative)**, and **Example (informative)** provide motivation, comparisons, or illustrations; they do not add requirements beyond the normative rules.
 - Where prose in Part II and a grammar production in `../zed/grammar/{lexical,syntax,notation}.peg` appear to disagree on token acceptance, the PEG file defines the syntactic acceptance boundary and the prose defines the static-semantic rejection and repair rules applied after parsing.
 - Typing judgments in prose use spaced colons (`e : T`); valid Zed source text writes colons flush against names (`x: T = e;`). Lines marked `// ✗` inside code blocks denote programs that a conforming compiler **MUST** reject.
@@ -33,9 +32,9 @@ Foundational goals, the acyclic dataflow premise, an example-driven tour of the 
 
 | Chapter | Title | Scope |
 |---|---|---|
-| [I.1](01-philosophy-and-overview/01-design-philosophy.md) | Design Philosophy, Goals & Pillars | Fundamental Principle, `G1`–`G10`, formal limits, structural consequences, query-iteration duality, `P1`–`P13`, `R0`–`R9` layering, non-goals |
+| [I.1](01-philosophy-and-overview/01-design-philosophy.md) | Design Philosophy, Goals & Pillars | Fundamental Principle, `G1`–`G10`, formal limits, structural consequences, query-iteration duality, Universal Partial Evaluation, `P1`–`P13`, conceptual language strata, non-goals |
 | [I.2](01-philosophy-and-overview/02-language-overview.md) | Language Overview & Power Gallery | End-to-end tour of Zed's surface constructs and 20 representative programs illustrating core mechanisms |
-| [I.3](01-philosophy-and-overview/03-open-design-questions.md) | Open Design Questions & Surface Ratifications | Tracked open language-design items and upcoming ring API ratifications with working defaults |
+| [I.3](01-philosophy-and-overview/03-open-design-questions.md) | Open Design Questions & Surface Ratifications | Tracked open language-design items and ecosystem API ratifications with working defaults |
 
 ### [Part II — Lexical and Syntactic Structure](02-lexical-and-syntax/README.md)
 
@@ -84,7 +83,7 @@ ZIR representation, interleaved checking and partial evaluation, certificate-ver
 | [V.1](05-compilation-and-runtime/01-zir-and-memory.md) | ZIR Representation & Perceus Memory Planning | RVSDG graph arena, typed `EdgeFact`s, alpha-invariant BLAKE3 addressing, borrow inference, exact RC, Perceus reuse, contification |
 | [V.2](05-compilation-and-runtime/02-interleaved-check-pe-dag.md) | Interleaved Check/PE DAG & Multi-Stage `mix` | Fact-level `CompileDag`, `pe_dirty` zero-duplication barrier, binding-time specialization, `::zir` introspection, `ends()` |
 | [V.3](05-compilation-and-runtime/03-optimization-and-certs.md) | Algebraic Optimization, Fusion & Certificates | 28 algebraic laws, Weld builder fusion, congruence-closure e-graphs, cost models, independent `zed-verify` certificates |
-| [V.4](05-compilation-and-runtime/04-codegen-and-targets.md) | Code Generation & Execution Targets | SSA Cranelift JIT/AOT (`< 1 MB` static binary, DWARF5), SIMD, opt-in quantization lowering, Wasm, MCU/HDL, GPU/MLIR, pure-Zed backend |
+| [V.4](05-compilation-and-runtime/04-codegen-and-targets.md) | Code Generation & Execution Targets | SSA JIT/AOT (`< 1 MB` static binary, DWARF5), SIMD, opt-in quantization lowering, Wasm, MCU/HDL, GPU/MLIR, pure-Zed backend, 7-target zero-external-SDK cross-compilation |
 | [V.5](05-compilation-and-runtime/05-runtime-and-parallelism.md) | Runtime, Work-Stealing Parallelism & Arenas | 16-byte `Word` ABI, share-analyzed RC, heartbeat work-stealing scheduler, bit-identical parallel folds, `@memoized` arenas |
 | [V.6](05-compilation-and-runtime/06-ffi-and-interoperability.md) | Foreign Function Interface & Interoperability | `@foreign`, `@export("c")`, symmetric `O(n)` DAG-preserving arena marshaling, handle safety (`#lost`), isolation boundaries |
 | [V.7](05-compilation-and-runtime/07-reactivity-and-staging-theory.md) | Unified Theory of Reactivity, Hoisting & Multi-Axis PE | Five-tier `ChangeStratum` lattice, hot-path transitive closure, soft-reactive hoisting, four-axis `ReactivityProfile`, closed-form memo/LUT admission, live playground workbench |
@@ -99,7 +98,7 @@ Developer and agent tooling, 3-stage bootstrap, compiler workspace architecture,
 |---|---|---|
 | [VI.1](06-tooling-and-architecture/01-tooling-and-ide.md) | Tooling, CLI, LSP & Debugging | `zedc` CLI, LSP server with `↑ #atom` inlays, structured JSON Agent API, mutation testing, doc-fence checks, DWARF5 debugging |
 | [VI.2](06-tooling-and-architecture/02-self-hosting-and-bootstrap.md) | Self-Hosting & Bootstrap Architecture | 3-stage `Zed_0` bootstrap (`stage1 -> stage2 -> stage3` byte identity), diverse double-compiling (DDC), pure-Zed migration path |
-| [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) | Compiler Architecture & Layer Plan (`R0`–`R9`) | 5-layer 22-crate acyclic DAG, 10 strictly nested architectural layers `R0`–`R9`, 4-way differential oracle, `O(n log n)` scaling discipline |
+| [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) | Compiler Architecture & Verification | 5-layer 22-crate acyclic DAG, conceptual language strata, 31-program falsification corpus, 4-way differential oracle, hardware-PMU `O(n log n)` scaling discipline |
 | [VI.4](06-tooling-and-architecture/04-consistency-and-invariants.md) | Cross-Cutting Consistency & Invariants | End-to-end language invariants, corner-case resolutions, cross-chapter coherence rules |
 
 ### [Part VII — References](07-references/README.md)
@@ -114,7 +113,7 @@ Developer and agent tooling, 3-stage bootstrap, compiler workspace architecture,
 
 - **Authoring idiomatic Zed (human or LLM system prompt):** [`ZED_AUTHORING_PROMPT.md`](ZED_AUTHORING_PROMPT.md) → drill down into linked chapters as needed.
 - **Learning Zed as a programmer:** [I.1](01-philosophy-and-overview/01-design-philosophy.md) → [I.2](01-philosophy-and-overview/02-language-overview.md) → [II.1](02-lexical-and-syntax/01-lexical-structure.md) → [II.2](02-lexical-and-syntax/02-grammar-and-surface.md) → [III.3](03-core-calculus-and-semantics/03-collections-and-remapping.md) → [IV.3](04-type-system-and-verification/03-checking-and-narrowing.md).
-- **Implementing a compiler layer (`R0`–`R9`):** [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) → [`../docs/plan_dag.md`](../docs/plan_dag.md) → [`../RUST_STANDARDS.md`](../RUST_STANDARDS.md) → the target Part (II, III, IV, or V) → [VI.4](06-tooling-and-architecture/04-consistency-and-invariants.md).
+- **Understanding the compiler architecture:** [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) → [`../RUST_STANDARDS.md`](../RUST_STANDARDS.md) → the target Part (II, III, IV, or V) → [VI.4](06-tooling-and-architecture/04-consistency-and-invariants.md).
 - **Auditing semantics, safety, and verification:** [I.1](01-philosophy-and-overview/01-design-philosophy.md) → [III.1](03-core-calculus-and-semantics/01-kernel-calculus.md) → [IV.1](04-type-system-and-verification/01-set-theoretic-types.md)–[IV.6](04-type-system-and-verification/06-contracts-and-proofs.md) → [V.3](05-compilation-and-runtime/03-optimization-and-certs.md).
 
 ---
@@ -126,4 +125,4 @@ Developer and agent tooling, 3-stage bootstrap, compiler workspace architecture,
 3. **Explicit Failure Handling:** Loose failure atoms propagate through expressions and **MUST** be handled by explicit atom patterns (`else #atom -> fallback`, `else (#a | #b) -> fallback`, `else _ -> fallback`, or `match`). Bare `else` without a pattern + `->` is rejected (`E_SYN_BARE_ELSE`).
 4. **Strict IEEE Default, Opt-In Approximation:** Floating-point arithmetic uses strict IEEE 754 `f64`/`f32` and bit-identical canonical tree reductions by default; `@approx`, `Fixed(m, n)`, and `Quant(...)` are strictly opt-in and statically error-bound tracked.
 5. **Tractable Polynomial Verification Core:** Core domain analysis runs in deterministic polynomial time (`O(n log n)` relational core) with deterministic structural refusal instead of wall-clock timeouts.
-6. **Strictly Acyclic 5-Layer Workspace & Nested Rings `R0`–`R9`:** Every crate dependency points strictly downward across 22 workspace members, and every outer layer `R(k+1)` strictly extends `R(k)` without reinterpreting valid `R(k)` programs.
+6. **Strictly Acyclic 5-Layer Architecture & Conservative Layering:** Every compiler dependency points strictly downward across 5 acyclic layers, and every optional verification, staging, or target stratum strictly extends the core language without reinterpreting valid core programs.

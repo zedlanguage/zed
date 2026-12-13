@@ -1,12 +1,12 @@
-# 5.4 Code Generation, Linking, Targets, and Constant-Time Lowering
+# 5.4 Code Generation, Linking, Targets, Constant-Time Lowering, and 7-Target Cross-Compilation
 
-This chapter specifies Zed's **code generation backends** (`zed-codegen`), **content-addressed linking architecture**, **7 compilation targets**, **target port-kind capability matrix**, and **`@cryptosafe` constant-time lowering guarantees**.
+This chapter specifies Zed's **code generation backends** (`zed-codegen` and pure-Zed `zed/backend/`), **content-addressed linking architecture**, **7 compilation targets**, **target port-kind capability matrix**, **`@cryptosafe` constant-time lowering guarantees**, and **zero-external-SDK 7-target cross-compilation architecture**.
 
 ---
 
 ## 1. SSA Cranelift JIT and AOT Backend (`zed-codegen`)
 
-From nested architectural layer `R1` through `R7`, Zed's primary native backend lowers legalized Low ZIR to machine code via **Cranelift** (`x86_64`, `aarch64`, `riscv64`). In the Rust bootstrap `zedc` workspace, native machine-code emission targets the host **x86-64 Cranelift SSA JIT/AOT ELF** path while non-x86-64 backends live as self-hosted pure-Zed modules under `zed/backend/` (see [§3.1](#31-bootstrap-rust-zedc-vs-self-hosted-pure-zed-zedbackend-split)).
+In the Rust bootstrap host, Zed's primary native backend lowers legalized Low ZIR to machine code via **Cranelift** (`x86_64`, `aarch64`, `riscv64`). Native host emission in the bootstrap workspace targets the host **x86-64 Cranelift SSA JIT/AOT ELF** path while self-hosted pure-Zed backends live under `zed/backend/` (see [§3.1](#31-bootstrap-rust-zedc-vs-self-hosted-pure-zed-zedbackend-split)) and scale across all 7 zero-external-SDK release targets ([§7](#7-zero-external-sdk-7-target-cross-compilation-architecture)).
 
 ### 1.1 True SSA Lowering
 
@@ -86,12 +86,12 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 
 ## 3. Additional Backend Paths: MLIR/LLVM, WAMI, and Pure-Zed Self-Hosted
 
-| Backend | Target Layer | Architecture | Primary Role |
+| Backend | Lifecycle / Scope | Architecture | Primary Role |
 |---|---|---|---|
-| **Cranelift SSA** | `R1`–`R7` | Flat-arena Low ZIR -> Cranelift CLIF SSA -> native JIT & AOT | Fast developer loop, JIT/REPL, compact AOT binaries, bootstrap host. |
-| **Pure-Zed Self-Hosted Backend** | `R8`–`R9` | Written 100% in Zed: **SSA with block parameters** (no phi nodes) + **Wimmer–Franz linear-scan register allocator** + direct ELF/Mach-O/PE emitter | Self-hosted `stage1 -> stage2 -> stage3` byte-identical compiler with zero external Rust/C++ backend dependencies; validated on hardware and QEMU emulators (`x86_64`, `aarch64`, `riscv64`). |
-| **MLIR / LLVM Optimizing Path** | `R9` | Mid/Low ZIR -> MLIR (`arith`, `scf`, `linalg`, `vector`, `gpu`, `llvm`) -> LLVM | Peak HPC SIMD/auto-vectorization, GPU PTX/SPIR-V/Metal kernels, and cross-language LLVM IR inlining with C/C++ libraries. |
-| **WAMI / Direct Wasm** | `R9` | Structured RVSDG `Gamma`/`Theta` -> Wasm structured `block`/`loop`/`if` directly | Zero Relooper/Stackifier overhead; emits compact WasmGC / linear-memory + WASI + SIMD128 modules. |
+| **Cranelift SSA** | Bootstrap host | Flat-arena Low ZIR -> Cranelift CLIF SSA -> native JIT & AOT | Fast developer loop, JIT/REPL, compact AOT binaries, bootstrap host (`Zed₀`). |
+| **Pure-Zed Self-Hosted Backend** | Self-hosted primary | Written 100% in Zed: **SSA with block parameters** (no phi nodes) + **Wimmer–Franz linear-scan register allocator** + built-in ELF64 / Mach-O 64 / PE32+ / Wasm32 emitters & linkers | Self-hosted `stage1 -> stage2 -> stage3` byte-identical compiler and zero-external-SDK 7-target cross-compilation with zero external Rust/C++/SDK/linker dependencies; validated on hardware and QEMU emulators (`x86_64`, `aarch64`, `riscv64`). |
+| **MLIR / LLVM Optimizing Path** | Optimizing HPC / GPU | Mid/Low ZIR -> MLIR (`arith`, `scf`, `linalg`, `vector`, `gpu`, `llvm`) -> LLVM | Peak HPC SIMD/auto-vectorization, GPU PTX/SPIR-V/Metal kernels, and cross-language LLVM IR inlining with C/C++ libraries. |
+| **WAMI / Direct Wasm** | Direct WebAssembly | Structured RVSDG `Gamma`/`Theta` -> Wasm structured `block`/`loop`/`if` directly | Zero Relooper/Stackifier overhead; emits compact Wasm32/WasmGC + WASI Preview 1 + SIMD128 modules. |
 
 ### 3.1 Bootstrap Rust `zedc` vs. Self-Hosted Pure-Zed `zed/backend/` Split
 
@@ -337,3 +337,176 @@ Compiler optimization passes can accidentally convert branchless IR back into co
    - physical power/electromagnetic side channels (DPA/SPA/EM) or fault-injection (Rowhammer, voltage glitching),
    - a compromised OS kernel, hypervisor, or malicious debugger with root privileges, or
    - undocumented CPU microarchitectural errata beyond published Intel DOIT, Arm DIT, RISC-V `Zkt`, and `select_spectre_guard` mitigations.
+
+---
+
+## 7. Zero-External-SDK 7-Target Cross-Compilation Architecture
+
+**Normative:** Every self-hosted `zedc` binary running on **any host** — Linux (`x86_64`/`aarch64`), macOS (`x86_64`/`aarch64`), Windows (`x86_64`/`aarch64`), or running portably as **`zedc.wasm`** inside a WASI Preview 1 runtime — **MUST** cross-compile pure-Zed programs to all **7 release targets** with **ZERO external C compiler, ZERO external OS SDK/sysroot, and ZERO external linker** (`ld`, `lld`, `link.exe`, Apple `ld64`, or `codesign`).
+
+### 7.1 The Seven Release Targets and Host-Independent Determinism
+
+| # | Target Triple | OS / Runtime Substrate | ISA | Output Binary Format | External SDK / Linker Required |
+|---|---|---|---|---|---|
+| 1 | `x86_64-linux` | Linux syscalls (static default; optional dynamic glibc/musl) | `x86_64` | ELF64 (`ET_EXEC` / static `ET_DYN` PIE) | **None** |
+| 2 | `aarch64-linux` | Linux syscalls (static default; optional dynamic glibc/musl) | `aarch64` | ELF64 (`ET_EXEC` / static `ET_DYN` PIE) | **None** |
+| 3 | `x86_64-macos` | System `/usr/lib/libSystem.B.dylib` (stable macOS ABI) | `x86_64` | Mach-O 64 + `LC_DYLD_CHAINED_FIXUPS` + ad-hoc `LC_CODE_SIGNATURE` | **None** |
+| 4 | `aarch64-macos` | System `/usr/lib/libSystem.B.dylib` (Apple Silicon) | `aarch64` | Mach-O 64 + `LC_DYLD_CHAINED_FIXUPS` + mandatory ad-hoc SHA-256 `LC_CODE_SIGNATURE` | **None** |
+| 5 | `x86_64-windows` | `kernel32.dll`, `ws2_32.dll`, `bcrypt.dll`, `ntdll.dll` | `x86_64` | PE32+ / COFF + IAT + SEH `.pdata`/`.xdata` + `.reloc` | **None** |
+| 6 | `aarch64-windows` | `kernel32.dll`, `ws2_32.dll`, `bcrypt.dll`, `ntdll.dll` | `aarch64` | PE32+ / COFF ARM64 + IAT + SEH `.pdata`/`.xdata` + `.reloc` | **None** |
+| 7 | `wasm32-wasi` | `wasi_snapshot_preview1` capability imports | `wasm32` | Wasm32 binary (optional `--simd128`) | **None** |
+
+**Cross-Host Bit-Identity Invariant:** Selecting `--target <triple>` constructs an immutable `S0` `TargetSpec` / `BuildEnv` record containing zero host-environment paths, host timestamps, or host endianness leakage. Compiling the same pure-Zed workspace for `--target aarch64-macos` (or any other triple) on Linux `x86_64`, macOS `aarch64`, Windows `x86_64`, or `zedc.wasm` **MUST** produce a **bit-for-bit identical** BLAKE3 digest.
+
+### 7.2 `libzed.sys.arch` Modular Directory Layout and `S0` Target Selection
+
+All OS-specific and ISA-specific runtime primitives live in **`libzed.sys.arch`**, cleanly factored along two orthogonal axes (`arch/os/` and `arch/isa/`) and selected at stratum `S0` via Universal Partial Evaluation over `TargetSpec` / `BuildEnv` ([07-reactivity-and-staging-theory.md §1.1](./07-reactivity-and-staging-theory.md#11-universal-partial-evaluation-across-every-layer-of-zed)). Because every module is ordinary type-checked Zed (zero `#ifdef` / `#[cfg]` token deletion), **every OS and ISA adapter is type-checked on every build** and non-selected target branches are erased cleanly by `S0` PE + interprocedural tree-shaking (`0` dead bytes emitted).
+
+```text
+libzed/src/sys/arch/
+├── spec.zed                      # S0 TargetSpec, BuildEnv, OsKind, IsaKind, AbiKind
+├── os/                           # Uniform capability-gated OS substrate
+│   ├── linux/
+│   │   ├── vm.zed                # mmap/munmap/mprotect/madvise/mlock, guard pages
+│   │   ├── fs.zed                # openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) / O_NOFOLLOW|O_DIRECTORY
+│   │   ├── proc.zed              # clone3/fork+execve/pidfd, pipe2(O_CLOEXEC), seccomp-bpf + Landlock
+│   │   ├── net.zed               # non-blocking sockets, epoll_create1/epoll_ctl/epoll_wait (+ io_uring)
+│   │   ├── time_sync.zed         # clock_gettime(MONOTONIC/REALTIME), getrandom, clone/futex threads
+│   │   ├── console_args.zed      # raw UTF-8 argv/envp, stdin/stdout/stderr FD I/O
+│   │   └── pmu.zed               # perf_event_open(PERF_COUNT_HW_INSTRUCTIONS), fail-closed multiplex check
+│   ├── macos/
+│   │   ├── vm.zed                # mmap/mprotect/mlock, MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate
+│   │   ├── fs.zed                # openat(O_NOFOLLOW|O_DIRECTORY), ELOOP/ENOTDIR normalization, F_GETPATH check
+│   │   ├── proc.zed              # posix_spawn, pipe + F_SETFD(FD_CLOEXEC), Seatbelt sandbox profiles
+│   │   ├── net.zed               # BSD sockets + kqueue/kevent readiness multiplexing
+│   │   ├── time_sync.zed         # clock_gettime/mach_absolute_time, getentropy, pthread + __ulock_wait
+│   │   ├── console_args.zed      # UTF-8 argv/envp, POSIX FD console I/O
+│   │   └── pmu.zed               # kpc/KPERF where permitted, else fail-closed #pmuUnavailable + RtHeap bytes
+│   ├── windows/
+│   │   ├── vm.zed                # VirtualAlloc/VirtualFree/VirtualProtect/VirtualLock, 4 KiB guard commits
+│   │   ├── fs.zed                # CreateFileW/NtCreateFile with FILE_FLAG_OPEN_REPARSE_POINT symlink ban + \\?\ UTF-16
+│   │   ├── proc.zed              # CreateProcessW (PATH-only, no implicit CWD, .bat/.cmd dot ban, cmd.exe escape, AppContainer)
+│   │   ├── net.zed               # Winsock2 WSAStartup/WSASocketW/WSAPoll + IOCP readiness loop
+│   │   ├── time_sync.zed         # QueryPerformanceCounter/GetSystemTimePreciseAsFileTime, BCryptGenRandom, CreateThread/WaitOnAddress
+│   │   ├── console_args.zed      # GetCommandLineW/GetEnvironmentStringsW (UTF-16->UTF-8), WriteConsoleW/ReadConsoleW vs pipe handles
+│   │   └── pmu.zed               # QueryThreadCycleTime/ETW PMC or fail-closed #pmuUnavailable + RtHeap bytes
+│   └── wasi/
+│       ├── vm.zed                # Wasm linear memory.grow bump/slab allocator
+│       ├── fs.zed                # wasi_snapshot_preview1 path_open over preopened capability directories (no symlinks)
+│       ├── proc.zed              # fail-closed #unsupported for process spawn; proc_exit for clean exit codes
+│       ├── net.zed               # WASI sock_accept/sock_recv/sock_send + poll_oneoff
+│       ├── time_sync.zed         # clock_time_get(MONOTONIC/REALTIME), random_get, single-thread SerialScheduler
+│       ├── console_args.zed      # args_sizes_get/args_get, environ_sizes_get/environ_get, fd_read/fd_write
+│       └── pmu.zed               # deterministic #pmuUnavailable + exact RtHeap allocation counters
+└── isa/                          # Uniform ISA-specific hardware substrate
+    ├── x86_64/
+    │   ├── cryptosafe.zed        # Intel DOIT opcode whitelist, cmovcc/select_spectre_guard, stack/XMM wipe
+    │   ├── simd.zed              # baseline SSE2, v2+, v3 AVX2/FMA, v3+, crypto, v4, v4+ AVX-512/GFNI/VAES/VPCLMULQDQ
+    │   ├── atomics.zed           # lock xadd/cmpxchg, mfence, pause (S0-specialized to non-atomic when single-threaded)
+    │   └── stack_probe.zed       # zed_rt_stack_enter + 4 KiB descending guard-page probe / Win64 __chkstk
+    ├── aarch64/
+    │   ├── cryptosafe.zed        # Arm FEAT_DIT (msr dit, #1 trampoline), csel whitelist, stack/NEON wipe
+    │   ├── simd.zed              # ASIMD/NEON baseline, crypto (AES/SHA2/PMULL/CRC32/DOTPROD), SVE2 predication
+    │   ├── atomics.zed           # LSE ldaddal/casal + LL/SC baseline, dmb ish, yield (S0 non-atomic when single-threaded)
+    │   └── stack_probe.zed       # zed_rt_stack_enter + 4 KiB page probe / WinARM64 __chkstk (x15 = bytes / 16)
+    └── wasm32/
+        ├── cryptosafe.zed        # software branchless bitwise masking (no secret br_if/br_table/memory index)
+        ├── simd.zed              # Wasm SIMD128 (i8x16.swizzle, i32x4.dot) with scalar baseline fallback
+        ├── atomics.zed           # S0-erased non-atomic RC default (optional memory.atomic.* when threads enabled)
+        └── stack_probe.zed       # linear-memory $__stack_pointer bounds check against stack guard limit
+```
+
+**Capability-Confined Filesystem Invariant (All 4 OS Adapters):** Every `arch/os/*/fs.zed` implementation enforces symlink-free directory confinement with normalized `IoReason` error atoms (`#notFound`, `#notADirectory`, `#denied`, `#badName`, `#unsupported`):
+- Linux uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` with component-wise `openat(O_NOFOLLOW | O_DIRECTORY)` fallback on older kernels.
+- macOS uses component-wise `openat(O_NOFOLLOW | O_DIRECTORY)`, normalizing `ELOOP` vs. `ENOTDIR` identically to Linux, and verifies final path containment via `F_GETPATH`.
+- Windows opens handles component-wise relative to the root directory handle (`FILE_FLAG_OPEN_REPARSE_POINT`, rejecting `FILE_ATTRIBUTE_REPARSE_POINT` symlinks/junctions fail-closed), normalizes UTF-8 internal paths to UTF-16 `\\?\` extended-length paths, and rejects reserved DOS device names (`CON`, `NUL`, `AUX`, `PRN`, `COM1`..`LPT9`).
+- WASI opens strictly beneath host-preopened directory descriptors via `path_open` with `LOOKUPFLAGS = 0` (no symlink follow).
+
+### 7.3 Per-OS / Per-ISA ABI and FFI Call-Lowering Architecture
+
+Both internal Zed calls (which may optimize private calling conventions freely after whole-module analysis) and OS/FFI (`@foreign` / `@export("c")`) call boundaries are driven by one declarative `AbiSpec` covering all **6 ABI profiles**:
+
+| ABI Profile | Targets | Arg Registers | Return Registers | Callee-Saved Registers | Shadow / Stack / Alignment | Platform-Specific Mandatory Rules |
+|---|---|---|---|---|---|---|
+| **SysV AMD64** | `x86_64-linux`, `x86_64-macos` | GPR: `rdi, rsi, rdx, rcx, r8, r9`; FP: `xmm0..xmm7` (`al` = XMM count for varargs) | `rax, rdx` (16 B `Word` direct) / `xmm0, xmm1` | `rbx, rbp, r12..r15` | `0 B` shadow; `rsp % 16 == 0` before `call`; 128 B red zone (disabled in `@cryptosafe`) | Leading `_` symbol prefix on `x86_64-macos`; raw `syscall` (`rax, rdi, rsi, rdx, r10, r8, r9`) on Linux. |
+| **Win64 x64** | `x86_64-windows` | 4 shared register slots (`rcx/xmm0, rdx/xmm1, r8/xmm2, r9/xmm3`); rest on stack | `rax` / `xmm0`; 16 B `Word` & aggregates `> 8 B` via hidden caller pointer in `rcx` (shifting args to `rdx, r8, r9`) | `rbx, rbp, rdi, rsi, r12..r15` **AND `xmm6..xmm15`** (160 B!) | **Mandatory 32 B shadow (home) space** above return address on every call; `rsp % 16 == 0`; `0 B` red zone | Synthesized pure-Zed **`__chkstk`** invoked for frames `>= 4096 B` (probing every 4 KiB guard page downward); mandatory **SEH `.pdata` (`RUNTIME_FUNCTION`) + `.xdata` (`UNWIND_INFO` / `UNWIND_CODE`)** on every non-leaf function with canonical epilogue sequence. |
+| **AAPCS64 Linux** | `aarch64-linux` | GPR: `x0..x7`; FP/SIMD: `v0..v7`; indirect struct ptr in `x8` | `x0, x1` (16 B `Word` direct) / `v0..v3` (HFAs) | `x19..x28, x29 (fp), x30 (lr), d8..d15` | `0 B` shadow; hardware-enforced 16 B `sp` alignment; `0 B` red zone | Raw Linux `svc #0` (`x8` = syscall nr, `x0..x5` args); LSE atomics feature-gated with LL/SC baseline. |
+| **Apple ARM64** | `aarch64-macos` | GPR: `x0..x7`; FP/SIMD: `v0..v7`; indirect ptr in `x8`; **all variadic args on stack** | `x0, x1` (16 B `Word` direct) / `v0..v3` | `x19..x28, x29, x30, d8..d15` | `0 B` shadow; 16 B `sp` align; stack args `< 8 B` pack to natural alignment | **`x18` strictly reserved** (excluded from allocatable set); **leading `_` symbol prefix**; `ADRP` + `ADD`/`LDR` `PAGE21`/`PAGEOFF12` (and `GOT_LOAD_PAGE21`/`PAGEOFF12` via `__got`); JIT pages use `MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate`. |
+| **Windows ARM64** | `aarch64-windows` | GPR: `x0..x7`; FP/SIMD: `v0..v7`; indirect ptr in `x8` | `x0, x1` (16 B `Word` direct) / `v0..v3` | `x19..x28, x29, x30, d8..d15` | `0 B` shadow; 16 B `sp` align; `0 B` red zone | **`x18` strictly reserved** for Windows TEB (excluded from allocatable set); **`__chkstk`** invoked for frames `>= 4096 B` (`x15 = bytes / 16`); mandatory **ARM64 SEH `.pdata`/`.xdata`** (packed 1-word `RUNTIME_FUNCTION` where eligible or full ARM64 unwind codes). |
+| **Wasm32 WASI** | `wasm32-wasi` | Typed Wasm value-stack params (`i32`/`i64`/`f32`/`f64`/`v128`) | Multi-value `(i64, i64)` for 16 B `Word` or linear-memory out-pointer | Structured Wasm locals (no physical spill registers) | Linear-memory shadow stack via global `$__stack_pointer` (16 B aligned) | Direct `wasi_snapshot_preview1` imports; zero raw syscalls or hardware unwind tables. |
+
+**Win64 16-Byte `Word` ABI Note:** On SysV AMD64 and all AArch64 ABIs, Zed's 16-byte `Word { tag: u64, payload: u64 }` passes and returns in two registers (`(rax, rdx)` or `(x0, x1)`). On Win64 x64, external C ABI functions (`@export("c")` / `@foreign`) strictly follow Microsoft's rule (16-byte structs pass and return by hidden pointer in `rcx`), while Zed-internal `fastcc` functions keep `(rax, rdx)` register-pair returns with zero stack round-trip!
+
+### 7.4 Parameterized Lowerer, `ArchRegModel`, and `ArchSchedModel`
+
+To prevent N-target code duplication and divergence across `x86_64`, `aarch64`, and `wasm32`, the pure-Zed backend shares one SSA block-parameter lowerer, one `O(N log N)` Wimmer–Franz SSA linear-scan register allocator, and one list instruction scheduler parameterized purely by declarative per-target tables:
+
+1. **Parameterized MIR Lowerer (`AbiSpec` + `IsaLowering`):**
+   - Lowers legalized Low ZIR (post-tree-shake, post-contification, post-Perceus RC) into SSA block-parameter MIR (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/wasm_full/`).
+   - Call/return/prologue/epilogue synthesis reads `AbiSpec` directly (`shadow_space_bytes`, `callee_saved_gpr`, `callee_saved_vec`, `reserved_regs`, `stack_probe_threshold`, `symbol_prefix`, `emit_seh_unwind`), so Linux, macOS, and Windows share the exact same x86-64 or AArch64 instruction selection rules.
+   - All instruction encoders compute encodings algorithmically (REX/VEX/EVEX/ModRM/SIB on x86-64; 32-bit fixed instruction fields on AArch64; LEB128/bytecode on Wasm32) and enforce `decode(encode(inst)) == inst` round-trip verification.
+2. **Wimmer–Franz SSA Linear-Scan Register Allocator (`ArchRegModel`):**
+   - Operates strictly in `O(N log N)` using a start-position min-heap for unhandled intervals and per-register balanced interval trees for active/inactive intervals, parameterized by `ArchRegModel`:
+     - **`allocatable_gpr` / `allocatable_vec`:** Computed as `isa_regs & ~abi.reserved_regs` (automatically removing `rsp`/`rbp` on x86-64, `sp`/`x29`/`x30` on all AArch64 targets, and **`x18`** on `aarch64-macos` and `aarch64-windows`).
+     - **`operand_form`:** Handles x86-64 two-address destructive ops (`dst == src0`, inserting minimal coalesced moves only when `src0` remains live) vs. AArch64 three-address non-destructive ops (`add xd, xn, xm`).
+     - **`fixed_constraints`:** Pre-colors fixed-register operands (x86-64 `idiv` in `rax:rdx`, variable shift count in `cl`, call argument/return registers, callee-saved clobber masks including `xmm6..xmm15` on Win64).
+     - **`par_copy` resolution:** Lowers SSA block-parameter parallel copies cycle-safely using a dedicated scratch register (`r11` on x86-64, `x16`/`x17` IP0/IP1 on AArch64) or register swap without corrupting live values.
+     - **`spill_layout`:** Assigns `8 B` aligned GPR spill slots and `16 B` aligned vector spill slots, reserving `32 B` below frame locals on Win64 for outgoing shadow space and emitting exact SEH `UNWIND_CODE` / DWARF CFI frame offsets simultaneously.
+3. **Register-Pressure-Aware Instruction Scheduler (`ArchSchedModel`):**
+   - Runs a deterministic `O(N log N)` list scheduler per basic block parameterized by `ArchSchedModel`:
+     - **Latency & critical-path ranking:** Hides load-to-use (`3–5` cycles), integer multiply (`3–4` cycles), and FP/FMA (`4–5` cycles) latencies by prioritizing nodes on the longest downward latency chain.
+     - **Pressure throttling:** Tracks live GPR and vector counts against `ArchRegModel` headroom (`14` allocatable GPRs on x86-64 vs. `26–27` on AArch64), immediately preferring value-killing instructions when live pressure approaches `allocatable - 2` to prevent avoidable spills.
+     - **ISA macro-fusion & pairing:** Keeps `cmp`/`test` adjacent to `jcc` on x86-64; keeps `adds`/`subs`/`cmp` adjacent to `b.cc` and pairs adjacent stack/frame loads & stores into `ldp`/`stp` on AArch64.
+     - **`@cryptosafe` barrier:** Forbids hoisting or reordering secret-tainted operations across `DOIT`/`DIT` boundaries or breaking `select_spectre_guard` sequences.
+
+### 7.5 Built-In Pure-Zed Binary Emitters and Zero-External-Linker Linkers
+
+Format-neutral `UnitImage` caches (relocatable code/data atoms, structured relocation records, unwind/DWARF fragments, and external import stubs) feed four built-in pure-Zed binary emitters & linkers — eliminating every external system linker on the cross-compilation path:
+
+1. **ELF64 Emitter & Static/Dynamic Linker (`x86_64-linux`, `aarch64-linux`):**
+   - Performs `--gc-sections` atom reachability mark-sweep from `_start` / `@export` roots and deterministic section layout (`PT_LOAD` RX `.text`, RO `.rodata`, RW `.data`/`.bss`, `PT_GNU_STACK` non-executable).
+   - Resolves all x86-64 (`R_X86_64_PC32`, `PLT32`, `64`, `GOTPCREL`) and AArch64 (`R_AARCH64_CALL26`, `JUMP26`, `ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`, `LDST64_ABS_LO12_NC`) relocations directly into linked section bytes, synthesizing branch veneers/islands automatically when call distance exceeds AArch64's `±128 MiB` `BL` range.
+   - Emits pure-Zed Linux syscall startup `_start` (`argc`/`argv`/`envp` extraction -> `main` -> `exit_group`), producing **zero-`PT_INTERP`, zero-`DT_NEEDED` fully static ELF64 binaries `< 1 MB`** with optional `.debug_line` DWARF 5 sections and Sealed Object Boundary local symbol binding.
+2. **Mach-O 64 Emitter, Chained-Fixups Linker & Built-In Ad-Hoc SHA-256 Code Signer (`x86_64-macos`, `aarch64-macos`):**
+   - Emits 64-bit Mach-O executables (`MH_MAGIC_64`, `CPU_TYPE_X86_64` / `CPU_TYPE_ARM64`, `MH_EXECUTE`, `MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE`) laid out on 16 KiB Apple Silicon page alignment (compatible with both 4 KiB x86-64 and 16 KiB ARM64 macOS kernels!):
+     - Segments: `__PAGEZERO` (`0..4 GiB`), `__TEXT` (RX: `__text`, `__stubs`, `__const`, `__cstring`), `__DATA_CONST` (RO-after-fixup: `__got`), `__DATA` (RW: `__data`, `__bss`), and `__LINKEDIT` (RO).
+     - Load commands: `LC_SEGMENT_64`, `LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`, `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_LOAD_DYLINKER` (`/usr/lib/dyld`), `LC_LOAD_DYLIB` (`/usr/lib/libSystem.B.dylib` only — no macOS SDK `.tbd` files required because Zed embeds the minimal typed symbol table for POSIX/Mach primitives in `libSystem.B.dylib`), `LC_BUILD_VERSION`, `LC_MAIN`, deterministic BLAKE3-derived `LC_UUID`, and `LC_CODE_SIGNATURE`.
+   - **Chained fixups (`LC_DYLD_CHAINED_FIXUPS`):** Encodes modern `dyld_chained_fixups_header`, `dyld_chained_starts_in_image`, and `DYLD_CHAINED_PTR_64_BIND` / `DYLD_CHAINED_PTR_64_REBASE` chains directly inside `__DATA_CONST.__got` and `__DATA`, linking `__stubs` trampolines (`adrp x16, slot@GOTPAGE; ldr x16, [x16, slot@GOTPAGEOFF]; br x16` on ARM64; `jmp [rip + got_slot]` on x86-64) with zero Apple `ld64` dependency.
+   - **Built-in ad-hoc SHA-256 `LC_CODE_SIGNATURE`:** Because Apple Silicon enforces mandatory code signatures on every executed Mach-O image, the Mach-O linker computes and appends a complete `CS_MAGIC_EMBEDDED_SIGNATURE` SuperBlob containing a `CS_MAGIC_CODEDIRECTORY` (`version = 0x20400`, `flags = CS_ADHOC | CS_LINKER_SIGNED`, `hashType = CS_HASHTYPE_SHA256`, `pageSize = 12` [4 KiB], `execSegBase`/`execSegLimit`/`execSegFlags = CS_EXECSEG_MAIN_BINARY`) hashing every 4 KiB code page from offset `0` to the signature offset. Cross-compiled binaries from Linux, Windows, or `zedc.wasm` execute immediately on macOS ARM64/x86-64 with zero `codesign` step.
+3. **PE32+ / COFF Emitter & Linker (`x86_64-windows`, `aarch64-windows`):**
+   - Emits DOS stub + `PE\0\0` signature + COFF header (`IMAGE_FILE_MACHINE_AMD64` `0x8664` / `IMAGE_FILE_MACHINE_ARM64` `0xAA64`) + PE32+ Optional Header (`Magic = 0x20B`, `Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI | GUI`, `DllCharacteristics = HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE`, deterministic zero `TimeDateStamp`, computed PE checksum).
+   - Sections: `.text` (RX), `.rdata` (RO: `.rodata` constants, `.xdata` SEH unwind tables, and synthesized Import Directory Table / ILT / IAT / Hint-Name entries importing strictly standard OS DLLs `kernel32.dll`, `ws2_32.dll`, `bcrypt.dll`, `ntdll.dll`), `.pdata` (RO: address-sorted `RUNTIME_FUNCTION` array registered in Data Directory #3 `Exception Table`), `.data` (RW), and `.reloc` (RO: base relocation directory enabling full 64-bit ASLR).
+   - Emits indirect IAT call thunks (`call [rip + iat_rva]` on x64; `adrp + ldr + blr` on ARM64) directly from declarative OS import tables — requiring zero Windows SDK `.lib` files, zero `link.exe`, and zero MinGW toolchain.
+4. **Wasm32 / WASI Preview 1 Emitter (`wasm32-wasi`):**
+   - Emits validated Wasm32 binaries directly from structured RVSDG `Gamma`/`Theta` regions (Type, Import `wasi_snapshot_preview1`, Function, Table, Memory, Global `$__stack_pointer`, Export `memory`/`_start`, Element, Code, and Data sections) with optional `--simd128` vector lowering and zero external `wasm-ld` invocation.
+
+### 7.6 Native vs. WASI (`zedc.wasm`) PMU Benchmark Methodology and 7-Artifact CI Release Pipeline (`v0.0.1`)
+
+#### Empirical Native vs. WASI (`zedc.wasm`) Compile-Speed PMU Decision Benchmark
+
+Because self-hosted `zedc` compiles to `wasm32-wasi` (`zedc.wasm`) as well as all 6 native OS/ISA binaries, compiler distribution policy is grounded in reproducible hardware-PMU measurements comparing native host `zedc` against `zedc.wasm` (executed under `wasmtime` and V8/Node):
+
+1. **Benchmark Workloads:**
+   - **Workload A (Full Self-Compilation):** Compiling the entire self-hosted `zedc` compiler (`zed/selfhost/` + `zed/backend/`) from scratch to native `stage3`.
+   - **Workload B (Corpus & Full Test Suite):** Compiling and checking all 31 falsification corpus programs plus the pure-Zed unit/integration test suite.
+   - **Workload C (Incremental Edit Latency):** Single-module dirty-cone re-check and `UnitImage` relink (modeling LSP / `zedc dev` turnaround).
+2. **Pinned Hardware-PMU & Scaling Protocol:**
+   - Executed on a quiet, CPU-pinned host with `ZED_BENCH_REQUIRE_PMU=1` (failing closed on counter multiplexing), recording wall-clock time, hardware `RetiredInstructions`, peak RSS, cold startup latency, and **multi-core scaling at `1, 2, 4, 8, 12, 16` cores** (`Speedup(p)` and parallel efficiency vs. single-threaded WASI Preview 1).
+   - **Distribution policy:** Native hosts receive full multi-core work-stealing speed and zero external runtime dependency via the 6 native release binaries, while **`zedc.wasm`** ships alongside them as the universal zero-install portable compiler, interactive browser playground compiler, and independent Diverse Double-Compiling (DDC) cross-check host.
+
+#### Seven-Artifact CI Release Pipeline (`v0.0.1`)
+
+Every tagged release (`v0.0.1` onward) executes a deterministic, hermetic 5-stage release pipeline:
+
+1. **Hermetic Fixpoint & DDC Gate:** Build `stage1 -> stage2 == stage3` on Linux `x86_64` under `env PATH=/nonexistent`, assert bit-for-bit BLAKE3 equality (`stage2 == stage3`), and verify Wheeler DDC (`stage2 == alt-stage2` via an independent host / `zedc.wasm` path).
+2. **Single-Host 7-Target Cross-Build:** Invoke `stage3` under `PATH=/nonexistent` (zero external SDK or linker!) to cross-compile all **7 release artifacts**:
+   - `zedc-<ver>-x86_64-linux.tar.gz`
+   - `zedc-<ver>-aarch64-linux.tar.gz`
+   - `zedc-<ver>-x86_64-macos.tar.gz`
+   - `zedc-<ver>-aarch64-macos.tar.gz`
+   - `zedc-<ver>-x86_64-windows.zip`
+   - `zedc-<ver>-aarch64-windows.zip`
+   - `zedc-<ver>-wasm32-wasi.wasm`
+3. **Cross-Host Bit-Identity Attestation:** Run the freshly produced `aarch64-macos` binary (on macOS Apple Silicon runner) and `zedc-<ver>-wasm32-wasi.wasm` (under `wasmtime`) to cross-compile the same 7 release targets and assert **identical BLAKE3 digests across all 7 outputs** regardless of host OS or ISA.
+4. **Native Execution Smoke & Corpus Matrix:** Execute every artifact natively on its platform runner (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15` Apple Silicon, `macos-13`/Rosetta x86-64, `windows-latest` x64, `windows-11-arm`, and `wasmtime` for `wasm32-wasi`), verifying `zedc --version`, corpus compilation & execution, capability-confined FS/net/process tests, and `live_objects() == 0`.
+5. **Signed Checksums & Bootstrap Chain Attestation:** Publish all 7 release assets alongside `SHA256SUMS`, `BLAKE3SUMS`, and a machine-verifiable `zed.bootstrap.zed0.v1` manifest appended to [`BOOTSTRAP.md`](../../BOOTSTRAP.md).

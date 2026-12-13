@@ -2,7 +2,7 @@
 
 [Specification Index](../README.md) › [Part I](README.md) › Design Philosophy, Goals & Pillars
 
-Zed is a general-purpose programming language designed from one foundational premise: **every program's runtime execution trace is statically determinable at compile time to be an acyclic data-dependency graph (DDG)**. This chapter specifies the design goals (`G1`–`G10`), the Fundamental Principle, the Three-Tier Algebraic DDG Stratification and its structural consequences, the query-iteration duality, the architectural pillars (`P1`–`P13`), the core-versus-optional layering discipline (`R0`–`R9`), and Zed's intentional non-goals.
+Zed is a general-purpose programming language designed from one foundational premise: **every program's runtime execution trace is statically determinable at compile time to be an acyclic data-dependency graph (DDG)**. This chapter specifies the design goals (`G1`–`G10`), the Fundamental Principle, the Three-Tier Algebraic DDG Stratification and its structural consequences, Universal Partial Evaluation, the query-iteration duality, the architectural pillars (`P1`–`P13`), the core-versus-optional conceptual strata, and Zed's intentional non-goals.
 
 ---
 
@@ -102,6 +102,19 @@ Removing mutable places simultaneously simplifies nine subsystems that mainstrea
 | **8** | **Capability-Isolated Effects** | External state enters only through explicit capability ports passed to `main(m: MainArgs)`, making unit testing and deterministic execution replay trivial. |
 | **9** | **No Function Coloring** | Waiting on a port value is a data dependency in the graph rather than a separate `async`/`await` type world; latency is tracked as an optional facet, not a coloring split. |
 
+### Universal Partial Evaluation as a Unifying Principle
+
+Mainstream languages routinely bolt together a dozen separate, mutually incompatible sub-languages: a type checker, a constant folder, a restricted `const fn`/`constexpr` dialect, templates/`const generics` vs. dynamic vtables, a `#ifdef`/`#[cfg]` preprocessor, proc-macros and external parser/codec generators, a monolithic runtime archive, loop-invariant hoisting, and a reactive/memoization framework. Beneath the surface, nearly all of these are restricted fragments of **one mathematical mechanism: Partial Evaluation (PE)**.
+
+Because every pure Zed subgraph is referentially transparent and every runtime trace is a statically proved acyclic DDG, Zed elevates Partial Evaluation into a **universal architectural principle** spanning the type checker, standard library, runtime, optimizer, code generator, and live tooling (formalized across the five-tier `ChangeStratum` lattice in [V.7](../05-compilation-and-runtime/07-reactivity-and-staging-theory.md)):
+
+1. **Unified static checking & runtime validation (Domain PE):** Safety predicates (division by zero, array bounds, range refinements, contracts) obey one pure `T | #failureAtom` semantics. Partially evaluating a check against `zed-domains` abstract values proves it statically (eliminating the failure atom and runtime check), refutes it statically (emitting a concrete witness), or leaves it residual as a checked runtime guard.
+2. **Zero-overhead `S0` metadata projection:** Physical units (`units("m s^-2")`), taint labels, `@erased` ghost proof fields, and symbolic/AD unit calculus are static-stratum (`S0`) projections paired with runtime values; once verified and specialized, projecting away `S0` fields leaves raw unboxed registers with zero runtime cost.
+3. **Runtime-as-specialized-Zed (zero monolithic runtime archive):** The pure-Zed runtime is ordinary library code parameterized by an `S0` `TargetSpec` (`os`, `arch`, `cores`, `threads_allowed`, `freestanding`, `has_fpu`, `has_pmu`). Specializing over `TargetSpec` and tree-shaking eliminates unused runtime subsystems down to `0 B`, downgrades single-core/WASI/freestanding reference counting from atomic to non-atomic without a `no_std` fork, and inlines hot slab/reuse/indexing paths directly into user ZIR.
+4. **Stage-polymorphic generics, dimensions & type-checked `BuildEnv`:** Generic functions and shaped tensors (`Matrix(rows, cols)`) specialize via `mix` when type descriptors or dimensions sit at `S0` and lower cleanly through witness tables when dynamic. Platform configuration (`BuildEnv`, `TargetSpec`, CPU feature tiers) is an ordinary typed record — every branch is type-checked unconditionally and dead target branches are erased by PE with zero `#ifdef`/`#[cfg]` bit-rot.
+5. **Futamura 1st-projection libraries & static `.rodata` bijective maps:** Bijective text/binary `grammar` codecs, format strings, regex matchers, HTTP/gRPC route tables, DBSP query plans, and static bijective maps (`K <-> V` forward `m[k]` and inverse `m.inv[v]`) are ordinary pure-Zed interpreters/structures specialized by `mix` into zero-heap `.rodata` tables and straight-line native loops.
+6. **Staged layouts, wavefront schedules & zero-tax EOP/middleware:** Data-representation policies (`Packed`, `SoA`, `NicheTagged`, `InlineSmall`), tiled anti-diagonal DP wavefront schedules, and capability/Effect-Oriented Programming (`Wire`/`Layer`, logging, tracing) specialize away at `S0`/`I1` — devirtualizing production middleware and reducing disabled tracing/debug checks to zero emitted instructions.
+
 ---
 
 ## 4. Query-Iteration Duality & Three-Region Joins
@@ -142,36 +155,35 @@ Thirteen normative pillars bind the specification together. No language feature 
 | **P6** | **Generational time, never mutation** | Iterative state is modeled as immutable frames indexed by step number (`-1` initial sentinel, `0..` steps) with explicit primed updates (`x'`) and checkpointed `break;` barriers (`#skippedByBreak`). |
 | **P7** | **Capability ports & replay** | All external I/O, clocks, randomness, files, sockets, and processes flow through typed ports injected via `main(m: MainArgs)`. Recording port responses enables deterministic replay. |
 | **P8** | **Unified facet metadata** | Physical units, taint labels, algebraic properties, storage bounds, target hints, and precision tags all use one typed facet mechanism (`with facet(...)` / `@facet`), inspected via `::`. |
-| **P9** | **Staging via partial evaluation** | Compile-time computation, generic specialization, and grammar/codec derivation use one uniform partial evaluator (`mix`) over the same Zed language — no separate macro language or template preprocessor. |
+| **P9** | **Universal partial evaluation & staging** | Compile-time computation, static/dynamic domain checking, generic/dimension specialization, target-specialized runtime elimination, grammar/codec derivation, and reactive hoisting share one uniform partial evaluator (`mix`) and `ChangeStratum` lattice over pure Zed — no separate macro language, `const fn` dialect, or textual preprocessor. |
 | **P10** | **Actionable 4-part diagnostics** | Every compiler rejection **MUST** provide: (1) a concrete witness or counterexample, (2) exact span and stable rule hash, (3) a verified closed repair menu whose edits compile past the error, and (4) a concise causal derivation. |
 | **P11** | **Certificate-verified optimization** | Optimizations beyond the trusted lowering core (algebraic rewrites, fusion, e-graph saturation, proof tactics) emit checkable certificates validated independently by `zed-verify`. |
 | **P12** | **Content-addressed identity** | Every top-level unit and canonical ZIR subgraph has a deterministic, alpha-invariant BLAKE3-256 content address enabling exact caching, reproducible builds, and `@hash(...)` dependency pinning. |
-| **P13** | **No-surprises invariance (Inviolable)** | Three strict rules that **SHALL NEVER** be broken: **(1) Context invariance** — every operator and core construct has the exact same meaning in every module (no user operator overloading, no implicit coercions); **(2) No ambient semantic modes** — no compiler flag, pragma, or annotation may silently change the semantics of unmodified arithmetic or control-flow syntax (strict IEEE `f64`/`f32` is always the default; opt-in approximation/quantization is locally explicit); **(3) Layer monotonicity** — enabling a higher architectural layer `R(k+1)` **MUST NOT** change the parse tree, type, or value of any valid program accepted in `R(k)`. |
+| **P13** | **No-surprises invariance (Inviolable)** | Three strict rules that **SHALL NEVER** be broken: **(1) Context invariance** — every operator and core construct has the exact same meaning in every module (no user operator overloading, no implicit coercions); **(2) No ambient semantic modes** — no compiler flag, pragma, or annotation may silently change the semantics of unmodified arithmetic or control-flow syntax (strict IEEE `f64`/`f32` is always the default; opt-in approximation/quantization is locally explicit); **(3) Stratum monotonicity** — enabling any optional verification, staging, or target stratum **MUST NOT** change the parse tree, type, or value of any valid core program that does not invoke it. |
 
 ---
 
-## 6. Core vs. Optional Architectural Layers (`R0`–`R9`)
+## 6. Conceptual Language Strata (Core to Advanced)
 
-Zed is constructed as ten strictly nested architectural layers (`R0` through `R9`), tracked live in [`../../docs/plan_dag.md`](../../docs/plan_dag.md):
+Zed is organized from simplest foundational mechanisms to advanced verification, staging, and multi-target execution as strictly conservative conceptual strata:
 
-| Band | Ring | Title | Role |
-|---|---|---|---|
-| **Core** | **R0** | Foundation & Kernel | Spans, interner, BLAKE3 hashing, exact numerics, PEG syntax & round-trip formatter, 7-generator kernel evaluator, shared graph/arena data structures |
-| **Core** | **R1** | Core Pure Language & Native JIT/AOT | Intervals, congruences, `O(n log n)` relational domains, set-theoretic types, ZIR & Perceus RC planner, bidirectional checking, interleaved Check/PE foundation, Cranelift JIT/AOT + LLD, deterministic `R1` ports |
-| **Core** | **R2** | Data Modeling, Match & Modules | Structural structs, width subtyping, `with` updates, UFCS methods, infix calls, overloads, exhaustive `match`, acyclic modules & `@hash` pinning, Zed prelude & contified tail calls |
-| **Core** | **R3** | Collections, Joins & Multicore Parallelism | Persistent vectors/ropes/`Map`/`Set`, keypath remapping, ordered sequences, 3-region joins, canonical tree/compensated folds, 28-law optimizer, `zed-verify`, heartbeat work-stealing runtime |
-| **Core** | **R4** | Generations, Loops, Recursion & Reuse | Acyclic DAG generations & `loop` (`while`/`until`/`break;`), `::frames` windows, `patch`/`splice`, recursive functions & structural termination, Perceus in-place reuse |
-| **Core** | **R5** | Streams, Waves, Ports & DBSP | Full capability ports & test doubles, lossless codecs, ordered streams, bounded epoch waves, DBSP incremental deltas, `@memoized` fact-address caches |
-| **Optional** | **R6** | Facets, Units, Linear Algebra & Proofs | Physical units, taint & `@cryptosafe`, opt-in `@approx`/`Fixed(m, n)`/`Quant(...)`, tensors/linalg, symbolic & automatic differentiation, `@ensure`/`@invariant` ladder & proof kernel |
-| **Optional** | **R7** | Staging, E-Graph, SIMD & C FFI | Full `mix` partial evaluation, congruence-closure e-graphs, CPU SIMD & opt-in quantized lowering, symmetric `O(n)` C FFI, embedded PEG grammars & algebraic theories |
-| **Self-Host** | **R8** | Self-Hosting Bootstrap | Compiler crates ported 1-to-1 into pure Zed; `stage1 -> stage2 -> stage3` byte-identical self-hosted binary |
-| **Ecosystem** | **R9** | Tooling, Extra Targets & Ecosystem | LSP & Agent JSON API, Wasm & FPU-less MCU/HDL backends, MLIR/LLVM & GPU/distributed targets, REPL/debugger, standard ecosystem libraries |
+| Band | Stratum | Scope & Role |
+|---|---|---|
+| **Core** | **1. Lexical, Syntactic & Kernel Foundation** | Spans, interner, BLAKE3 hashing, exact numerics, PEG syntax & 110-col `CanonFmt`, 7-generator semantic kernel evaluator (`zed-kernel`), shared graph/arena foundations |
+| **Core** | **2. Pure Expressions, Types & Native Execution** | Exact intervals, congruences, `O(n log n)` relational domains, set-theoretic types, canonical RVSDG ZIR & Perceus RC planner, bidirectional checking & narrowing, explicit failure atoms (`else #atom ->`), interleaved Check/PE foundation, standalone `< 1 MB` runtime, native JIT/AOT execution |
+| **Core** | **3. Structured Data, Pattern Matching & Modules** | Structural `struct`, width subtyping, `with` updates, UFCS methods, `~infix~` calls, arrow-intersection overloads, exhaustive narrowing `match`, acyclic compilation units, transitive capability grants, `@hash` pinning, standard prelude, dominator contification & zero-frame tail calls |
+| **Core** | **4. Collections, Joins & Multicore Parallelism** | Persistent vectors/ropes/`Map`/`Set`/`Seq`, keypath remapping & collision witnesses, 3-region joins, canonical balanced-tree & compensated reductions, 28 algebraic laws & Weld fusion, isolated `zed-verify` proof kernel & Lean 4 audit, heartbeat work-stealing runtime |
+| **Core** | **5. Generations, Loops, Recursion & In-Place Reuse** | Acyclic DAG `loop` & generations (`initial` carry-forward, `while`/`until`/`break;` `U_k` checkpoints, `::frames` windows), `.patch`/`.splice`, recursive unions & structural termination, Perceus refcount-1 in-place reuse, Value-Hole TRMC, Frame Callables, intrusive `DropQueue` |
+| **Core** | **6. Streams, Waves, Ports, Codecs & DBSP** | Capability-gated ports & deterministic test doubles/replay, layered lossless codecs, persistent stores & resilience combinators, ordered streams, hierarchical epoch waves, DBSP incremental Z-set deltas, `@memoized` fact-address dirty-cone caches |
+| **Opt-In Rigor** | **7. Facets, Physical Units, Security & Proofs** | Unified `Facet(E, V)` model, dimensional analysis over $\mathbb{Q}^n$ + affine/log units, taint & `@sanitizer`, `@cryptosafe` constant-time lowering, opt-in `@approx`/`Fixed(m, n)`/`Quant(...)`, tensors/linalg, symbolic calculus & AD (`jvp`/`vjp`/`hvp`), `@ensure`/`@invariant`, `law`/`proof`, `zed.proof --replay-only`, `@cost`, `@equivalent` |
+| **Opt-In Staging** | **8. Universal Partial Evaluation, E-Graphs, Grammars & FFI** | Full `mix` partial evaluation, `ChangeStratum` reactivity & `ReactivityProfile`, congruence-closure e-graphs with `zed-verify` certificates, bijective text/binary `struct ... grammar`, algebraic theories & `@decides` normalizers, dual-strategy lowering, `@intrinsic` / `--cpu-tiers`, symmetric `O(n)` DAG-preserving C FFI (`@foreign`, `@export("c")`) |
+| **Platform** | **9. Self-Hosting, Multi-Target Lowering & Tooling** | Pure-Zed self-hosted `zedc` (`stage2 == stage3` fixpoint, Wheeler DDC), 8-domain `libzed` standard library, zero-external-SDK 7-target cross-compilation, Wasm/MLIR/LLVM/GPU/C-library backends, LSP/MCP/REPL/debugger/ZedDoc, inverse-Futamura live evolution, interactive Wasm docs workbench |
 
-### Three Optional-Layer Rules (Normative)
+### Three Optional-Stratum Rules (Normative)
 
-Every feature introduced in optional layers (`R6`–`R9`) **MUST** obey three rules:
+Every feature in the opt-in verification, staging, and platform strata **MUST** obey three rules:
 
-1. **Zero cost when unused:** A core (`R0`–`R5`) program that does not name an optional facet, proof, grammar, or target annotation **SHALL** compile and run with no additional annotations and no semantic change.
+1. **Zero cost when unused:** A core program that does not name an optional facet, proof, grammar, or target annotation **SHALL** compile and run with no additional annotations and no semantic change.
 2. **Conservative refinement:** Adding a checking annotation (such as `@ensure`, `@invariant`, `units(...)`, `taint(...)`, or `@cost(...)`) **MAY** reject an invalid program or enable a provably equivalent optimization, and **MUST NOT** alter the observable output of an accepted program.
 3. **Explicit opt-in for semantic relaxation:** Any feature that permits controlled approximation or non-canonical ordering (`unordered`, `@approx`, `Fixed(m, n)`, `Quant(...)`) **MUST** be written explicitly at the declaration or expression site and tracked through the facet system so strict code cannot silently absorb approximate values.
 

@@ -670,11 +670,11 @@ To prevent downstream compiler passes from reintroducing secret-dependent branch
 
 ---
 
-## 8. Architectural Layer and Crate Mapping
+## 8. Conceptual Stratum and Crate Mapping
 
-| Feature Area | Architectural Layer | Primary Workspace Crates |
+| Feature Area | Conceptual Stratum | Primary Workspace Crates |
 |---|---|---|
-| Core `Facet`/`Lattice` structs, `::` dispatch, `order`, `units` algebra, `taint` lattice | `R3` (`order`), `R6` | `zed-types`, `zed-domains`, `zed-check` |
-| `assumedUnits`, `.to(...)`, affine point units, log units, $O(d \log d)$ treap printer, `inexact` | `R6` | `zed-types`, `zed-num`, `zed-ds`, `zed-diag` |
-| Capability/grant checking, provenance graph, `@sanitizer` accounting | `R2`/`R5` (grants/provenance), `R6` | `zed-resolve`, `zed-check`, `zed-zir` |
-| `@cryptosafe` branch-free rewrites, padded loops, ZIR/CLIF/machine-code DIT audit & wiping | `R6` (facet rules), `R7`–`R9` (backend audit & wiping) | `zed-check`, `zed-opt`, `zed-codegen`, `zed-verify` |
+| Core `Facet`/`Lattice` structs, `::` dispatch, `order`, `units` algebra, `taint` lattice | Core (`order`) / Opt-In Facets & Units | `zed-types`, `zed-domains`, `zed-check` |
+| `assumedUnits`, `.to(...)`, affine point units, log units, $O(d \log d)$ treap printer, `inexact` | Opt-In Facets & Units | `zed-types`, `zed-num`, `zed-ds`, `zed-diag` |
+| Capability/grant checking, provenance graph, `@sanitizer` accounting | Core Modules & Ports / Opt-In Security | `zed-resolve`, `zed-check`, `zed-zir` |
+| `@cryptosafe` branch-free rewrites, padded loops, ZIR/CLIF/machine-code DIT audit & wiping | Opt-In Security & Native Backends | `zed-check`, `zed-opt`, `zed-codegen`, `zed-verify` |

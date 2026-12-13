@@ -2,7 +2,7 @@
 
 This chapter specifies Zed's reactive semantics for unbounded streams,
 hierarchical wave stamps, compile-time progress tracking and watermarks, and
-the Ring `R5` DBSP/DDlog incremental dataflow engine (including hybrid
+the DBSP/DDlog incremental dataflow engine (including hybrid
 push-pull `@memoized` dirty-cone cutoff).
 
 ---
@@ -138,10 +138,10 @@ an explicit event-time timestamp field:
 
 ---
 
-## 5.3 DBSP Incremental Reactive Engine (Ring `R5`)
+## 5.3 DBSP Incremental Reactive Engine
 
 **Normative.** Rather than recomputing derived collections from scratch on
-every arriving wave, Zed's Ring `R5` reactive compiler lifts pure collection
+every arriving wave, Zed's reactive compiler lifts pure collection
 queries `Q` into incremental delta circuits `Q^Δ` grounded in **DBSP** (Budiu
 et al.) and **Differential Dataflow / DDlog**.
 
@@ -325,12 +325,12 @@ excluded structurally in Zed:
 
 ---
 
-## 5.6 Ring `R5` Architectural Crate Blueprint
+## 5.6 Incremental Engine Crate Architecture
 
-**Note.** In the workspace architecture ([`docs/plan_dag.md`](../../docs/plan_dag.md)),
-incremental reactive execution spans five crates cleanly:
+**Note.** In the compiler architecture, incremental reactive execution spans
+five crates cleanly:
 
-| Crate | Ring `R5` Responsibility |
+| Crate | Incremental Engine Responsibility |
 |---|---|
 | `zed-zir` | First-class `Arrangement`, `Diff`, `Integrate`, `Delay(k)`, `EnterScope`, `LeaveScope`, `StreamJoin`, `StreamSemijoin`, and `AltNeu` multi-way delta join nodes with scope-alignment and positive-delay cycle validation |
 | `zed-opt` | Static `distinct` elision via injectivity witnesses, `Arrangement` CSE sharing, `Q -> Q^Δ` incremental circuit lifting, and builder fusion |

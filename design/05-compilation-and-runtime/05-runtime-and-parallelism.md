@@ -4,9 +4,9 @@ This chapter specifies the **minimal standalone Zed runtime** (`zed-rt`), its **
 
 ---
 
-## 1. Standalone Minimal Runtime ABI (`zed-rt`)
+## 1. Standalone Minimal Runtime ABI (`zed-rt`) and Target-Specialized Pure-Zed Runtime
 
-**Normative:** `zed-rt` is a standalone execution crate (isolated in Layer 4 with **zero workspace dependencies** on any compiler, type-checker, solver, kernel, or codegen crate).
+**Normative:** In the Rust bootstrap toolchain, `zed-rt` is a standalone execution crate isolated in Layer 4 with **zero workspace dependencies** on any compiler, type-checker, solver, kernel, or codegen crate. In the self-hosted architecture, Zed eliminates the traditional monolithic runtime archive entirely through **Universal Partial Evaluation over `TargetSpec`** (§1.4).
 
 ### 1.1 The 16-Byte Tagged `Word` ABI
 
@@ -69,6 +69,15 @@ Unboxed scalar ZIR edges (`ValueRepr::UnboxedScalar`) stay directly in native 64
   - Recursive/cyclic layouts (`layoutOnCycle == true`) drain in `O(1)` stack via a **zero-allocation intrusive `DropQueue`** that reuses the dead `rc == 0` header word directly as the intrusive next-object pointer (100% OOM-safe, including Step 2 stop-release walks); acyclic layouts bypass the queue completely with zero overhead.
 - **Resource accounting (`MainLimits`, `LimitTracker`, `StackGuard`):** Enforces declared memory, CPU/step, and stack limits cleanly, returning typed failure atoms or entering the stop-release protocol ([06-ffi-and-interoperability.md](./06-ffi-and-interoperability.md)).
 - **Capability ports, hardware PMU registry, and lossless replay (`RtPortHost`, `PmuRegistry`, `ReplayLog`):** `StdPortHost` binds live OS capabilities (`stdio`, `fs`, `clock`, `net`, `process`); `PmuRegistry` (bounded at `MAX_OPEN_PMU_HANDLES = 64`, with deterministic `ScriptedPmuPlan` test double) manages capability-gated Linux `perf_event_open` retired-instruction handles and `RtHeap` allocation counters (`pmu_open`..`heap_live_objects`), closing all open FDs on `RtContext` drop; `MemoryPortHost` provides deterministic in-memory test doubles; `RecordingHost` and `ReplayHost` capture and replay every external port event losslessly in binary form.
+
+### 1.4 Runtime-as-Specialized-Zed (Zero Monolithic Runtime Archive)
+
+**Normative:** Unlike languages that link a fixed monolithic runtime archive (`libc`/`libpthread`, tracing GC, or scheduler) into every executable — or require a fractured `no_std` sub-language for WebAssembly, microcontrollers, and OS kernels — Zed's self-hosted runtime (`zed/selfhost/rt/` + `libzed.sys.arch`) is ordinary pure Zed parameterized by an **`S0` `TargetSpec` record** (`os`, `arch`, `cores`, `threads_allowed`, `freestanding`, `has_fpu`, `has_pmu`, `simd_width`, `allocator`):
+
+1. **Zero-byte elimination of unused runtime subsystems:** When compiling for single-core targets, `--no-threads`, `wasm32-wasi`, embedded `#mcu`, or freestanding kernel modules, `zed-stage` folds `target.threads_allowed && target.cores > 1` to `false` at `S0`. Post-specialization interprocedural tree-shaking ([01-zir-and-memory.md §1.11](./01-zir-and-memory.md#111-post-specialization-ir-tree-shaking-zed-zirtree_shake)) eliminates the work-stealing deque pool, heartbeat timer threads, `pthread` / Win32 thread imports, and unused runtime domains (`BigInt`, `Map`, DBSP, PMU, sockets) down to **`0` bytes**.
+2. **Automatic single-thread RC specialization:** Whenever `TargetSpec` proves `threads_allowed == false || cores == 1` (or `zed-zir::share` proves a value never crosses a parallel fork), Perceus reference counting specializes automatically from atomic (`lock xadd` / `ldaddal`) to plain non-atomic integer increments/decrements without a separate runtime build or `#ifdef` fork.
+3. **Inlined hot runtime fast paths (zero `extern "C"` boundary):** Because runtime collections (`FlatVec` indexing, Perceus `rc == 1` in-place reuse checks, slab allocator fast paths, `CancelGroup` inline short-circuits) compile as ordinary ZIR alongside user code, `zed-opt` and `zed-stage` inline hot runtime paths directly into user loops while preserving the 16-byte `Word` ABI at polymorphic and `@export("c")` boundaries.
+4. **Zero-tax EOP & middleware devirtualization:** Capability ports, `Schedule` retry policies, `WireGraph`/`Layer` middleware stacks, `TestClock`/`TestRandom` doubles, and `trace_enabled`/`log_level` flags are ordinary typed values. Specializing at `S0`/`I1` devirtualizes production middleware completely and compiles disabled tracing or debug logging to zero emitted instructions (not even a runtime branch).
 
 ---
 

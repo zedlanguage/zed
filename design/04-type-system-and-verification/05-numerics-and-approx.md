@@ -400,7 +400,7 @@ Derived callables preserve lossless input rescaling (e.g., calling `vel(3000.0 w
 
 ---
 
-## 10. Hardware Target Matrix and Phased Layer Mapping (`R6`–`R9`)
+## 10. Hardware Target Matrix and Conceptual Stratum Mapping
 
 | Target Family | Native Low-Precision / Quantized Hardware | Critical Hardware Constraints | Priority Zed Lowerings |
 |---|---|---|---|
@@ -412,9 +412,9 @@ Derived callables preserve lossless input rescaling (e.g., calling `vel(3000.0 w
 | **WebGPU & Wasm SIMD128** | Wasm `i32x4.dot`/`i8x16.swizzle`; WebGPU `f32`/`f16`/`i32` | **WebGPU has zero `f64`** | Wasm `swizzle` LUTs (`i4`/`t1_58`), browser `Fixed` & `f16` |
 | **Microcontrollers & FPGAs (`#mcu`, `#hdl`)** | Integer ALU/DSP (`SMLAD`/`QADD`), rarely `f64` FPU | Soft-float `f64` exceeds cycle/flash budgets; silent fixed overflow unsafe | `zed-domains`-verified `Fixed(m, n)` auto-integerization, CORDIC, PWL LUTs |
 
-| Architectural Layer | Numerical Capabilities Delivered | Primary Workspace Crates |
+| Conceptual Stratum | Numerical Capabilities Delivered | Primary Workspace Crates |
 |---|---|---|
-| `R0`–`R3` | Exact `Int`, `Rat`, `CanonF64`/`F32`/`F16`/`Bf16`, IEEE ties-to-even rounding, `places:`, `allocate` | `zed-num`, `zed-domains`, `zed-kernel` |
-| `R6` | Precision lattice (`inexact` / `#exact`..`#quantized`), generalized `@approx`, `Fixed(m, n)`, `Quant(...)`, seeded `#stochastic`, division algebras & tensors, symbolic CAS & `jvp`/`vjp`/`hvp`, `FPTaylor` verification in `zed-verify` | `zed-types`, `zed-check`, `zed-zir`, `zed-verify` |
-| `R7` | CPU SIMD lowering for `i1`/`t1_58`/`i2`/`i4`/`i8` LUTs & dot products, `Fixed` SIMD, vectorized Remez minimax & activation LUTs | `zed-opt`, `zed-codegen` |
-| `R9` | Wasm SIMD128 & FPU-less `#mcu`/`#hdl` CORDIC/`Fixed`; GPU/MLIR `MXFP*`/`NVFP4`, seeded `cvt.rs`, and capability-verified Ozaki II `fp64` emulation | `zed-codegen`, `zed-verify` |
+| **Core Numerics & Arithmetic** | Exact `Int`, `Rat`, `CanonF64`/`F32`/`F16`/`Bf16`, IEEE ties-to-even rounding, `places:`, `allocate` | `zed-num`, `zed-domains`, `zed-kernel` |
+| **Opt-In Precision, Algebras & AD** | Precision lattice (`inexact` / `#exact`..`#quantized`), generalized `@approx`, `Fixed(m, n)`, `Quant(...)`, seeded `#stochastic`, division algebras & tensors, symbolic CAS & `jvp`/`vjp`/`hvp`, `FPTaylor` verification in `zed-verify` | `zed-types`, `zed-check`, `zed-zir`, `zed-verify` |
+| **CPU SIMD & Quantized Lowering** | CPU SIMD lowering for `i1`/`t1_58`/`i2`/`i4`/`i8` LUTs & dot products, `Fixed` SIMD, vectorized Remez minimax & activation LUTs | `zed-opt`, `zed-codegen` |
+| **Multi-Target & Accelerator Lowering** | Wasm SIMD128 & FPU-less `#mcu`/`#hdl` CORDIC/`Fixed`; GPU/MLIR `MXFP*`/`NVFP4`, seeded `cvt.rs`, and capability-verified Ozaki II `fp64` emulation | `zed-codegen`, `zed-verify` |

@@ -2,7 +2,7 @@
 
 This part specifies how verified Zed programs are represented in intermediate form, staged and partially evaluated, optimized with independently checkable certificates, lowered to native and heterogeneous targets, executed by the runtime and memory system, and integrated with foreign code and libraries.
 
-Part V is normative for compiler and runtime implementations across nested architectural layers `R0`–`R9` (see [plan_dag.md](../../docs/plan_dag.md)) and follows the crate layering and Rust engineering invariants in [RUST_STANDARDS.md](../../RUST_STANDARDS.md).
+Part V is normative for compiler and runtime implementations across core and optional language strata and follows the crate layering and engineering invariants in [RUST_STANDARDS.md](../../RUST_STANDARDS.md).
 
 ## Reading Guide
 
@@ -42,7 +42,7 @@ Part V is normative for compiler and runtime implementations across nested archi
         ▼
   ┌─────────────────────────────────────────────────────────────────────┐
   │  Legalization, Lowering & Linking (zed-codegen L4, zed-driver L4)   │
-  │  • Cranelift SSA JIT/AOT (R1–R7), pure-Zed backend (R8), MLIR/LLVM  │
+  │  • Cranelift SSA JIT/AOT, pure-Zed 7-target backend, MLIR/LLVM, WAMI│
   │  • Targets: Native, Wasm, GPU, Distributed, HDL, C Library, MCU     │
   │  • Content-addressed ZIR ThinLTO/WHOPR + LLD standalone linking     │
   └─────────────────────────────────────────────────────────────────────┘
