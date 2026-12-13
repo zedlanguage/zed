@@ -19,6 +19,13 @@ pub mod bilinear_lower;
 /// kernel-checked `verify/lean/ZedVerify.lean` `BitVec 64` theorems (`Step 9C`).
 pub mod bv_peephole;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
+/// Mutual tail-call SCC contification (`Wave O2-A`).
+pub mod contify_scc;
+mod contify_scc_analyze;
+mod contify_scc_clone;
+mod contify_scc_lower;
+mod contify_scc_lower_sm;
+mod contify_scc_slots;
 pub mod converge;
 /// Flat-arena e-graph congruence closure core with sorted AC multisets, framed BLAKE3 hashing, and `@cryptosafe` guards (`R7-02a/egraph-core`).
 pub mod egraph;
@@ -94,6 +101,10 @@ pub use bilinear_lower::{
     gauss_complex_cert, karatsuba_2limb_cert, strassen_winograd_2x2_cert, toom_cook_3way_cert,
     verify_and_lower_bilinear, verify_custom_bilinear_cert, verify_float_strassen_fptaylor,
     verify_float_strassen_fptaylor_for_size,
+};
+pub use contify_scc::{
+    ContifySccConfig, ContifySccError, ContifySccResult, ContifySccStats, DEFAULT_MAX_SCC_NODES,
+    contify_scc_module,
 };
 pub use converge::{
     CONVERGE_CERT_TAG, ConvergeCert, ConvergeConfig, ConvergeError, ConvergeKind, ConvergeResult,

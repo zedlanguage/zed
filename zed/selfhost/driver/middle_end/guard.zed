@@ -88,6 +88,8 @@ middle_end_level_name(level: MiddleEndLevel) -> Utf8String = match level {
 /// - [stream_plans_fused]: DBSP stream plans rewritten by the stream fusion pass.
 /// - [stream_fuse_certs_verified]: Stream fusion certificates verified at `Grade::Proved`.
 /// - [stream_stages_eliminated]: Stream pipeline stages eliminated by fusion.
+/// - [contify_sccs_fused]: Mutually tail-recursive SCCs fused into `Theta` loops.
+/// - [contify_scc_funcs_fused]: Total member functions fused by `contify_scc`.
 /// - [nodes_before]: Node count of residual module before optimization.
 /// - [nodes_after]: Node count of residual module after optimization.
 struct MiddleEndReport {
@@ -122,6 +124,8 @@ struct MiddleEndReport {
   stream_plans_fused: int,
   stream_fuse_certs_verified: int,
   stream_stages_eliminated: int,
+  contify_sccs_fused: int,
+  contify_scc_funcs_fused: int,
   nodes_before: int,
   nodes_after: int,
 }
@@ -166,6 +170,8 @@ middle_end_report_new(level: MiddleEndLevel, nodes_before: int) -> MiddleEndRepo
   stream_plans_fused: 0,
   stream_fuse_certs_verified: 0,
   stream_stages_eliminated: 0,
+  contify_sccs_fused: 0,
+  contify_scc_funcs_fused: 0,
   nodes_before:,
   nodes_after: nodes_before,
 );

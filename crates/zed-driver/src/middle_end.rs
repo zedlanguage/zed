@@ -39,7 +39,8 @@ use guard::{optimize_and_check, run_ad_opt_pass};
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
 use zed_opt::{
-    Determinism, OptError, PipelineOptConfig, PipelineOptResult, apply_fold_plans, optimize_module,
+    ContifySccConfig, Determinism, OptError, PipelineOptConfig, PipelineOptResult,
+    apply_fold_plans, contify_scc_module, optimize_module,
 };
 use zed_stage::{StageLimits, StagedUnit};
 use zed_zir::{ModuleRcPlan, ZirModule, validate_module};
@@ -157,6 +158,10 @@ pub struct MiddleEndReport {
     pub stream_fuse_certs_verified: usize,
     /// Intermediate stream stages eliminated by `stream_fuse`.
     pub stream_stages_eliminated: usize,
+    /// Mutually tail-recursive SCCs fused into `Theta` loops (`Wave O2-A`).
+    pub contify_sccs_fused: usize,
+    /// Total member functions fused by `contify_scc` (`Wave O2-A`).
+    pub contify_scc_funcs_fused: usize,
 }
 
 impl MiddleEndReport {
@@ -428,9 +433,25 @@ fn run_egraph_and_fusion_passes(
     allow_rec_transform: bool,
     report: &mut MiddleEndReport,
 ) -> Result<Vec<EGraphCertEntry>, DriverError> {
+    let mut needs_rc = false;
+    if allow_rec_transform && opt.cryptosafe_funcs.is_empty() {
+        let cs_cfg = ContifySccConfig::release();
+        let cs = contify_scc_module(opt, interner, &cs_cfg)
+            .map_err(|e| DriverError::Runtime(format!("contify_scc failed: {e}")))?;
+        if cs.stats.sccs_contified > 0 {
+            let audit = zed_verify::verify_contify_scc_cert(opt, &cs.module, &cs.cert, interner)
+                .map_err(|e| DriverError::Runtime(format!("contify_scc verify failed: {e}")))?;
+            crate::oracle_opt::ensure_proved_grade(audit.grade)?;
+            report.contify_sccs_fused = audit.groups_verified;
+            report.contify_scc_funcs_fused = audit.funcs_fused;
+            *opt = cs.module;
+            *rc = validate_and_plan_rc(opt)?;
+            needs_rc = false;
+        }
+    }
     let fp = apply_fold_plans(opt, Determinism::BitIdentical)?;
     report.fold_plans = fp.total_plans;
-    let mut needs_rc = fp.changed;
+    needs_rc |= fp.changed;
     let eg_cfg = EGraphPassConfig {
         run_newton_cost_check: schedule.run_newton_fix,
         ..EGraphPassConfig::default()

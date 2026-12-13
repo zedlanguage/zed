@@ -15,6 +15,7 @@ mod cert_error;
 mod cert_replay;
 mod cert_validate;
 mod codec;
+pub mod contify_scc_check;
 pub mod cost_cert;
 pub mod discharge;
 mod domain_fact;
@@ -78,6 +79,10 @@ pub use cert_replay::{
     verify_combined_trace,
 };
 pub use cert_validate::{replay_linear_witnesses, validate_verify_cert, verify_linear_witness};
+pub use contify_scc_check::{
+    CONTIFY_SCC_CERT_HASH_TAG, ContifySccAuditReport, ContifySccCert, ContifySccCheckError,
+    ContifySccGroupCert, ContifySccKind, compute_contify_scc_cert_digest, verify_contify_scc_cert,
+};
 pub use cost_cert::{
     COST_CERT_HASH_TAG, CostBoundsSummary, CostCert, CostCertError, CostClaim, CostClaimKind,
     CostExpr, CostMonomial, CostTerm, CostVerifyReport, ExpFactor, KIND_COST_CERT, MAX_COST_TERMS,

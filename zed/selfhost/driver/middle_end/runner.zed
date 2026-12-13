@@ -31,6 +31,8 @@ import driver.s2_core.types.{DriverError};
 
 import intern.interner.{StringInterner};
 
+import verify.contify_scc_check.{ContifySccCert, verify_contify_scc_cert};
+
 import verify.trace_order_types.{TraceOrderCert};
 
 import zir.error_show.{zir_error_show};
@@ -174,6 +176,41 @@ local run_post_reuse_subpasses(
     },
   }
 }
+
+/// Verifies a `contify_scc` transformation certificate under the Release-mode gate
+/// (`allow_rec_transform && before.cryptosafe_funcs.len == 0`) and records fused SCC counters.
+///
+/// Mirrors the `Wave O2-A` gate in `crates/zed-driver/src/middle_end.rs::run_egraph_and_fusion_passes`.
+///
+/// ## Params
+/// - [before]: Pre-contification `ZirModule`.
+/// - [after]: Post-contification `ZirModule`.
+/// - [cert]: Candidate [ContifySccCert].
+/// - [interner]: String interner.
+/// - [allow_rec_transform]: `false` when `@fuel(n)` bounds prohibit recursive reshaping.
+/// - [rep]: Incoming [MiddleEndReport].
+///
+/// ## Returns
+/// `#ok(updated_report)` or `#err(DriverError)` (fail-closed on certificate or grade mismatch).
+verify_contify_scc_gate(
+  before: ZirModule,
+  after: ZirModule,
+  cert: ContifySccCert,
+  interner: StringInterner,
+  allow_rec_transform: bool,
+  rep: me_guard.MiddleEndReport,
+) -> #ok(me_guard.MiddleEndReport) | #err(DriverError) = if !allow_rec_transform
+  || before.cryptosafe_funcs.len > 0 { #ok(rep) } else {
+  match verify_contify_scc_cert(before, after, cert, interner) {
+    #err(_) -> #err(#errOpt("contify_scc certificate verification failed")),
+    #ok(audit) -> match me_guard.ensure_proved_grade(audit.grade) {
+      #err(e) -> #err(e),
+      #ok -> #ok(
+        rep with { contify_sccs_fused = audit.groups_verified, contify_scc_funcs_fused = audit.funcs_fused },
+      ),
+    },
+  }
+};
 
 /// Runs release-only e-graph, reuse/TRMC, reactive/port, stream-fuse, and vector/parallel subpasses.
 local run_release_subpasses(
