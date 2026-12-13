@@ -1,0 +1,56 @@
+//! End-to-end pure-Zed exercise of Z3 Pass 2 built-in e-graph rules `20..=30` verified through
+//! `egraph_verify` (`Sub 0`, double `bitNot`, `bitAnd 0/-1`, `bitOr 0/-1`, `bitXor 0`, `shl/shr 0`, `min/max`
+//! idempotence) + fault-totality negative controls (`PortCaps = []`).
+
+/// Rules 20, 21, 29, 30: `x - 0 == x`, `bitXor(bitXor(x, -1), -1) == x`, `min(x, x) == x`, `max(x, x) == x`.
+check_rules_20_21_29_30(x: int) -> bool {
+  r20 = x - 0 == x;
+  r21 = bitXor(bitXor(x, -1), -1) == x;
+  r29 = min(x, x) == x;
+  r30 = max(x, x) == x;
+  r20 && r21 && r29 && r30
+} test { 0 -> true, 1 -> true, -1 -> true, 42 -> true, -987654321 -> true }
+
+/// Rules 22..=26: `bitAnd(x, 0) == 0`, `bitAnd(x, -1) == x`, `bitOr(x, 0) == x`, `bitOr(x, -1) == -1`,
+/// `bitXor(x, 0) == x`.
+check_rules_22_to_26(x: int) -> bool {
+  r22 = bitAnd(x, 0) == 0;
+  r23 = bitAnd(x, -1) == x;
+  r24 = bitOr(x, 0) == x;
+  r25 = bitOr(x, -1) == -1;
+  r26 = bitXor(x, 0) == x;
+  r22 && r23 && r24 && r25 && r26
+} test { 0 -> true, 1 -> true, -1 -> true, 123456 -> true, -654321 -> true }
+
+/// Rules 27 & 28: `shl(x, 0) == x` and `shr(x, 0) == x`.
+check_rules_27_28(x: int) -> bool {
+  shl(x, 0) == x && shr(x, 0) == x
+} test { 0 -> true, 1 -> true, -1 -> true, 255 -> true, -1024 -> true }
+
+/// Chained composition of all 11 rules `20..=30` inside a single expression.
+chain_rules_20_to_30(x: int) -> int {
+  a = bitXor(bitXor(x - 0, -1), -1);
+  b = bitOr(bitAnd(a, -1), 0);
+  c = bitXor(shl(shr(b, 0), 0), 0);
+  d = min(max(c, c), c);
+  d + bitAnd(x, 0) + (bitOr(x, -1) + 1)
+} test { 0 -> 0, 17 -> 17, -42 -> -42, 100000 -> 100000 }
+
+/// Fault-totality negative controls for rules 22 & 25 (`bitAnd(_, 0)` and `bitOr(_, -1)`): a fallible operand
+/// (`a div 0` / `a mod 0`) MUST still trap `#divByZero` rather than being absorbed!
+check_fault_totality_guards(a: int, d: int) -> int {
+  v_and = bitAnd(a div d, 0) else #divByZero -> -101;
+  v_or = bitOr(a mod d, -1) else #divByZero -> -202;
+  v_and + v_or
+} test { (10, 0) -> -303, (10, 3) -> -1, (0, 0) -> -303 }
+
+/// Entrypoint returning deterministic check count (`5`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_rules_20_21_29_30(-987654321) && check_rules_20_21_29_30(0) then 1 else 0;
+  c2 = if check_rules_22_to_26(123456) && check_rules_22_to_26(-1) then 1 else 0;
+  c3 = if check_rules_27_28(-1024) && check_rules_27_28(255) then 1 else 0;
+  c4 = if chain_rules_20_to_30(-42) == -42 && chain_rules_20_to_30(100000) == 100000 then 1 else 0;
+  c5 = if check_fault_totality_guards(10, 0) == -303
+    && check_fault_totality_guards(10, 3) == -1 then 1 else 0;
+  c1 + c2 + c3 + c4 + c5
+}

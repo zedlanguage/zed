@@ -1,0 +1,62 @@
+//! Wave O12: small pure non-recursive helper inlining, chained `TupleGet(TupleMake)` and
+//! `RecordGet(RecordMake)` projection folding, multi-level helper composition, plus recursive helper and
+//! fallible-boundary negative controls (`PortCaps = []`).
+
+struct Vec2 { x: int, y: int }
+
+/// Tiny pure scalar helper (inlining candidate).
+square(x: int) -> int = x * x;
+
+/// Tiny pure linear helper (inlining candidate).
+affine(x: int, m: int, b: int) -> int = x * m + b;
+
+/// Tiny tuple-returning helper exercising `TupleGet(TupleMake)` projection folding.
+divmod_pair(a: int, d: int[1..=100]) -> (int, int) = (a div d, a mod d);
+
+/// Tiny record-returning helper exercising `RecordGet(RecordMake)` projection folding.
+make_vec2(x: int, y: int) -> Vec2 = Vec2(x:, y:);
+
+/// Record-to-record small helper composition.
+add_vec2(a: Vec2, b: Vec2) -> Vec2 = make_vec2(a.x + b.x, a.y + b.y);
+
+/// Multi-level helper composition folding nested tuple and record projections.
+composed_inline_eval(a: int, b: int, d: int[1..=100]) -> int {
+  (q, r) = divmod_pair(affine(a, 3, b), d);
+  v1 = make_vec2(q, r);
+  v2 = make_vec2(square(r), a - b);
+  v3 = add_vec2(v1, v2);
+  v3.x * 10 + v3.y
+} test { (4, 1, 5) -> 116, (10, 2, 7) -> 212, (0, 0, 1) -> 0 }
+
+/// Loop calling tiny pure helpers to verify inlining + LICM + projection folding together.
+loop_tiny_helpers(n: int[0..=200], m: int) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    v = add_vec2(make_vec2(i, m), make_vec2(1, square(m)));
+    acc' = acc + affine(v.x, 2, v.y);
+  }.acc
+} test { (0, 3) -> 0, (5, 3) -> 90, (10, 2) -> 170 }
+
+/// Negative control 1: direct recursive helper MUST NOT infinitely inline.
+fib_rec(n: int[0..=20]) -> int {
+  if n <= 1 { n } else { fib_rec(n - 1) + fib_rec(n - 2) }
+} test { 0 -> 0, 1 -> 1, 10 -> 55, 15 -> 610 }
+
+/// Negative control 2: fallible helper boundary MUST preserve `#divByZero` propagation.
+safe_div_helper(a: int, d: int) -> int | #divByZero = a div d;
+
+/// Verify fallible helper preserves `#divByZero` when called from a trapping boundary.
+check_fallible_helper_boundary(a: int, d: int) -> int {
+  safe_div_helper(a, d) else #divByZero -> -404
+} test { (20, 4) -> 5, (20, 0) -> -404, (-15, 3) -> -5 }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if composed_inline_eval(4, 1, 5) == 116 && composed_inline_eval(10, 2, 7) == 212 then 1 else 0;
+  c2 = if loop_tiny_helpers(5, 3) == 90 && loop_tiny_helpers(10, 2) == 170 then 1 else 0;
+  c3 = if fib_rec(10) == 55 && fib_rec(15) == 610 then 1 else 0;
+  c4 = if check_fallible_helper_boundary(20, 0) == -404
+    && check_fallible_helper_boundary(20, 4) == 5 then 1 else 0;
+  c1 + c2 + c3 + c4
+}

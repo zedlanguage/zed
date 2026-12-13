@@ -1,0 +1,100 @@
+//! Wave O10: `Theta` loop-builder capacity preallocation for `[int]`, `[f64]`, `Bytes`, and `Utf8String`
+//! across zero-trip, small, medium, and large trip counts, nested builders, and budget-capped negative
+//! controls (`PortCaps = []`).
+
+/// Preallocated `[int]` loop builder across zero, small, medium, and large trip counts.
+build_prealloc_ints(n: int[0..=4096]) -> int {
+  xs = loop i {
+    initial .arr: [int] = [];
+    while i < n;
+    arr' = arr.push(i * 3 - 5);
+  }.arr;
+  sum = loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+  }.acc;
+  expected = 3 * (n * (n - 1) div 2) - 5 * n;
+  if xs.len == n && sum == expected then xs.len else -1
+} test { 0 -> 0, 1 -> 1, 16 -> 16, 256 -> 256, 2048 -> 2048 }
+
+/// Preallocated `[f64]` loop builder verifying exact length and reduction sum.
+build_prealloc_f64(n: int[0..=1024]) -> bool {
+  fs = loop i {
+    initial .arr: [f64] = [];
+    while i < n;
+    arr' = arr.push(f64(i) * 0.25 + 1.0);
+  }.arr;
+  sum = loop i {
+    initial .acc = 0.0;
+    while i < fs.len;
+    v = fs[i] else #outOfBounds -> 0.0;
+    acc' = acc + v;
+  }.acc;
+  expected = f64(n * (n - 1)) * 0.125 + f64(n);
+  fs.len == n && fabs(sum - expected) <= 0.000001
+} test { 0 -> true, 1 -> true, 64 -> true, 512 -> true }
+
+/// Preallocated `Bytes` and `Utf8String` loop builders across zero, small, and heap sizes.
+build_prealloc_bytes_and_str(n: int[0..=512]) -> bool {
+  bs = loop i {
+    initial .b = Bytes();
+    while i < n;
+    b' = b ++ Bytes((i + 65) mod 256);
+  }.b;
+  ss = loop i {
+    initial .s = "";
+    while i < n;
+    s' = s ++ "a";
+  }.s;
+  first_b = if n == 0 then 65 else (bs[0] else #outOfBounds -> -1);
+  last_b = if n == 0 then 65 else (bs[n - 1] else #outOfBounds -> -1);
+  bs.len == n && ss.byte_len == n && first_b == 65 && last_b == (if n == 0 then 65 else (n - 1 + 65) mod 256)
+} test { 0 -> true, 1 -> true, 15 -> true, 128 -> true }
+
+/// Nested loop builders verifying inner and outer preallocated arrays stay isolated and leak-free.
+nested_prealloc_matrix(rows: int[0..=32], cols: int[0..=32]) -> int {
+  row_sums = loop r {
+    initial .rs: [int] = [];
+    while r < rows;
+    row = loop c {
+      initial .cs: [int] = [];
+      while c < cols;
+      cs' = cs.push(r * 100 + c);
+    }.cs;
+    s = loop c {
+      initial .acc = 0;
+      while c < row.len;
+      v = row[c] else #outOfBounds -> 0;
+      acc' = acc + v;
+    }.acc;
+    rs' = rs.push(s);
+  }.rs;
+  loop i {
+    initial .tot = 0;
+    while i < row_sums.len;
+    v = row_sums[i] else #outOfBounds -> 0;
+    tot' = tot + v;
+  }.tot
+} test { (0, 5) -> 0, (5, 0) -> 0, (4, 5) -> 3040, (10, 10) -> 45450 }
+
+/// Negative control: early-exit / budget-capped builder stops before `limit` without over-pushing.
+capped_early_exit_builder(limit: int[0..=1000], cap: int[0..=1000]) -> int {
+  xs = loop i {
+    initial .arr: [int] = [];
+    while i < limit && arr.len < cap;
+    arr' = arr.push(i);
+  }.arr;
+  xs.len
+} test { (500, 0) -> 0, (500, 12) -> 12, (10, 500) -> 10 }
+
+/// Entrypoint returning deterministic check count (`5`) for 4-way differential parity.
+main() -> int {
+  c1 = if build_prealloc_ints(2048) == 2048 && build_prealloc_ints(0) == 0 then 1 else 0;
+  c2 = if build_prealloc_f64(512) && build_prealloc_f64(0) then 1 else 0;
+  c3 = if build_prealloc_bytes_and_str(128) && build_prealloc_bytes_and_str(0) then 1 else 0;
+  c4 = if nested_prealloc_matrix(10, 10) == 45450 && nested_prealloc_matrix(0, 5) == 0 then 1 else 0;
+  c5 = if capped_early_exit_builder(500, 12) == 12 && capped_early_exit_builder(500, 0) == 0 then 1 else 0;
+  c1 + c2 + c3 + c4 + c5
+}

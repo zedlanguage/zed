@@ -1,0 +1,74 @@
+//! Wave O12: unboxed multi-scalar tuple (`(int, int)`, `(int, f64, bool)`) and record returns across
+//! branches, loops, and nested calls, verifying 4-way differential parity and zero heap leaks
+//! (`PortCaps = []`).
+
+struct Stats { count: int, total: f64, valid: bool }
+
+/// Multi-scalar `(int, int)` return across conditional branches.
+minmax_pair(a: int, b: int) -> (int, int) {
+  if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Heterogeneous `(int, f64, bool)` scalar tuple return across branches.
+classify_sample(x: int) -> (int, f64, bool) {
+  if x >= 0 { (x * 2, f64(x) * 0.5, true) } else { (-x, f64(-x) * 0.25, false) }
+}
+
+/// Multi-scalar record return combining nested tuple-returning calls.
+compute_stats(n: int[0..=200]) -> Stats {
+  st = loop i {
+    initial .cnt = 0;
+    initial .tot = 0.0;
+    initial .all_ok = true;
+    while i < n;
+    (lo, hi) = minmax_pair(i - 50, 25 - i);
+    (mag, w, pos) = classify_sample(hi - lo);
+    cnt' = cnt + (if pos then 1 else 0);
+    tot' = tot + w + f64(mag) * 0.1;
+    all_ok' = all_ok && lo <= hi;
+  };
+  Stats(count: st.cnt, total: st.tot, valid: st.all_ok)
+}
+
+/// Verify multi-scalar tuple returns across positive, negative, and boundary inputs.
+check_tuple_returns() -> bool {
+  (a0, b0) = minmax_pair(9, -3);
+  (a1, b1) = minmax_pair(-5, -5);
+  (m0, w0, p0) = classify_sample(10);
+  (m1, w1, p1) = classify_sample(-8);
+  a0 == -3
+    && b0 == 9
+    && a1 == -5
+    && b1 == -5
+    && m0 == 20
+    && fabs(w0 - 5.0) <= 0.000001
+    && p0
+    && m1 == 8
+    && fabs(w1 - 2.0) <= 0.000001
+    && !p1
+} test { () -> true }
+
+/// Verify unboxed multi-scalar record returns across zero, small, and medium loop counts.
+check_record_returns(n: int[0..=100]) -> bool {
+  s = compute_stats(n);
+  s.count == n && s.valid && s.total >= 0.0
+} test { 0 -> true, 1 -> true, 20 -> true, 100 -> true }
+
+/// Nested multi-scalar return chain (record -> tuple -> scalar) under high iteration count.
+nested_scalar_return_stress(iters: int[0..=500]) -> int {
+  loop i {
+    initial .acc = 0;
+    while i < iters;
+    (lo, hi) = minmax_pair(i mod 17, 16 - i mod 17);
+    (mag, _, pos) = classify_sample(hi - lo);
+    acc' = acc + mag + (if pos then 1 else 0);
+  }.acc
+} test { 0 -> 0, 17 -> 305, 100 -> 1768 }
+
+/// Entrypoint returning deterministic check count (`3`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_tuple_returns() then 1 else 0;
+  c2 = if check_record_returns(0) && check_record_returns(100) then 1 else 0;
+  c3 = if nested_scalar_return_stress(17) == 305 && nested_scalar_return_stress(100) == 1768 then 1 else 0;
+  c1 + c2 + c3
+}

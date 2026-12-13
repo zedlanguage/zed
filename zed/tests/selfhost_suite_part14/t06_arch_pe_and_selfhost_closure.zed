@@ -1,0 +1,99 @@
+//! Pure-Zed `arch` 7-target triple resolution, `#noThreads` single-core & WASI PE runtime specialization
+//! invariants, ABI symbol mangling, and fail-closed target capability negative controls (`PortCaps = []`).
+
+struct TargetSpec { id: int, is_wasi: bool, darwin_prefix: bool, win64_shadow: int, supports_threads: bool }
+
+/// Fallback invalid target spec.
+invalid_spec() -> TargetSpec = TargetSpec(
+  id: 0,
+  is_wasi: false,
+  darwin_prefix: false,
+  win64_shadow: 0,
+  supports_threads: false,
+);
+
+/// Resolve canonical 7-target release triple into its target spec (`#unknownTarget` on invalid).
+parse_arch_triple(triple: Utf8String) -> TargetSpec | #unknownTarget {
+  if triple == "x86_64-unknown-linux-gnu" {
+    TargetSpec(id: 1, is_wasi: false, darwin_prefix: false, win64_shadow: 0, supports_threads: true)
+  } else if triple == "aarch64-unknown-linux-gnu" {
+    TargetSpec(id: 2, is_wasi: false, darwin_prefix: false, win64_shadow: 0, supports_threads: true)
+  } else if triple == "x86_64-apple-darwin" {
+    TargetSpec(id: 3, is_wasi: false, darwin_prefix: true, win64_shadow: 0, supports_threads: true)
+  } else if triple == "aarch64-apple-darwin" {
+    TargetSpec(id: 4, is_wasi: false, darwin_prefix: true, win64_shadow: 0, supports_threads: true)
+  } else if triple == "x86_64-pc-windows-msvc" {
+    TargetSpec(id: 5, is_wasi: false, darwin_prefix: false, win64_shadow: 32, supports_threads: true)
+  } else if triple == "aarch64-pc-windows-msvc" {
+    TargetSpec(id: 6, is_wasi: false, darwin_prefix: false, win64_shadow: 0, supports_threads: true)
+  } else if triple == "wasm32-wasip1" {
+    TargetSpec(id: 7, is_wasi: true, darwin_prefix: false, win64_shadow: 0, supports_threads: false)
+  } else { #unknownTarget }
+}
+
+/// PE runtime subsystem specialization: returns `(emit_threads, emit_scheduler, emit_futex)`. `#noThreads` or
+/// WASI MUST strip all thread/scheduler/futex runtime subsystems.
+pe_runtime_flags(spec: TargetSpec, no_threads: bool, kernel_mode: bool) -> (bool, bool, bool) {
+  allow_threads = spec.supports_threads && !no_threads && !kernel_mode && !spec.is_wasi;
+  (allow_threads, allow_threads, allow_threads)
+}
+
+/// Platform FFI symbol mangling (Mach-O Darwin prepends `_`; ELF/PE/WASM preserve verbatim).
+mangle_c_symbol(spec: TargetSpec, sym: Utf8String) -> Utf8String {
+  if spec.darwin_prefix { "_" ++ sym } else { sym }
+}
+
+/// Verify all 7 release triples resolve cleanly with distinct IDs and exact ABI flags.
+check_all_7_triples() -> bool {
+  triples = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "wasm32-wasip1",
+  ];
+  st = loop i {
+    initial .ok = true;
+    initial .id_sum = 0;
+    while i < triples.len && ok;
+    t = triples[i] else #outOfBounds -> "";
+    spec = parse_arch_triple(t) else #unknownTarget -> invalid_spec();
+    ok' = ok && spec.id == i + 1;
+    id_sum' = id_sum + spec.id;
+  };
+  bad = match parse_arch_triple("riscv64-unknown-none") { #unknownTarget -> true, _ -> false };
+  st.ok && st.id_sum == 28 && bad
+} test { () -> true }
+
+/// Verify `#noThreads`, kernel mode, and WASI strip 100% of thread/scheduler/futex subsystems.
+check_pe_no_threads_stripping() -> bool {
+  lin = parse_arch_triple("x86_64-unknown-linux-gnu") else #unknownTarget -> invalid_spec();
+  wasi = parse_arch_triple("wasm32-wasip1") else #unknownTarget -> invalid_spec();
+  (t1, s1, f1) = pe_runtime_flags(lin, false, false);
+  (t2, s2, f2) = pe_runtime_flags(lin, true, false);
+  (t3, s3, f3) = pe_runtime_flags(lin, false, true);
+  (t4, s4, f4) = pe_runtime_flags(wasi, false, false);
+  t1 && s1 && f1 && (!t2 && !s2 && !f2) && (!t3 && !s3 && !f3) && (!t4 && !s4 && !f4)
+} test { () -> true }
+
+/// Verify Darwin Mach-O `_` prefix mangling vs ELF/Win64/WASI verbatim symbols & Win64 32B shadow space.
+check_abi_mangling_and_shadow() -> bool {
+  mac = parse_arch_triple("aarch64-apple-darwin") else #unknownTarget -> invalid_spec();
+  win = parse_arch_triple("x86_64-pc-windows-msvc") else #unknownTarget -> invalid_spec();
+  lin = parse_arch_triple("x86_64-unknown-linux-gnu") else #unknownTarget -> invalid_spec();
+  mangle_c_symbol(mac, "zed_main") == "_zed_main"
+    && mangle_c_symbol(lin, "zed_main") == "zed_main"
+    && mangle_c_symbol(win, "zed_main") == "zed_main"
+    && win.win64_shadow == 32
+    && lin.win64_shadow == 0
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`3`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_all_7_triples() then 1 else 0;
+  c2 = if check_pe_no_threads_stripping() then 1 else 0;
+  c3 = if check_abi_mangling_and_shadow() then 1 else 0;
+  c1 + c2 + c3
+}

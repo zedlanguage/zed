@@ -1,0 +1,103 @@
+//! Wave O10: unboxed `FlatF64` (`[f64]`) arithmetic, reductions, and indexing, plus `Bytes` fast indexing
+//! (`SmallBytes` / `BytesBuf` / `BytesSlice`), slicing, length, equality, boundary cases, and `#outOfBounds`
+//! negative controls (`PortCaps = []`).
+
+/// Build a deterministic `FlatF64` vector of length `n` with `f64(i) * 0.5 - 3.25`.
+build_flat_f64(n: int[0..=256]) -> [f64] {
+  loop i {
+    initial .xs: [f64] = [];
+    while i < n;
+    v = f64(i) * 0.5 - 3.25;
+    xs' = xs.push(v);
+  }.xs
+}
+
+/// Sum and dot-product reduction over `FlatF64` verifying unboxed load/arithmetic parity.
+check_flat_f64_ops(n: int[0..=128]) -> bool {
+  xs = build_flat_f64(n);
+  st = loop i {
+    initial .sum = 0.0;
+    initial .sq = 0.0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0.0;
+    sum' = sum + v;
+    sq' = sq + v * v;
+  };
+  expected_sum = f64(n * (n - 1)) * 0.25 - f64(n) * 3.25;
+  oob_neg = xs[-1] else #outOfBounds -> -999.0;
+  oob_hi = xs[n] else #outOfBounds -> -888.0;
+  xs.len == n
+    && fabs(st.sum - expected_sum) <= 0.000001
+    && st.sq >= 0.0
+    && oob_neg == -999.0
+    && oob_hi == -888.0
+} test { 0 -> true, 1 -> true, 16 -> true, 64 -> true, 128 -> true }
+
+/// Build a deterministic `Bytes` buffer of length `n` crossing `SmallBytes` (<=14) to heap.
+make_bytes_buf(n: int[0..=128]) -> Bytes {
+  loop i {
+    initial .b = Bytes();
+    while i < n;
+    b' = b ++ Bytes((i * 29 + 7) mod 256);
+  }.b
+}
+
+/// Verify `Bytes` indexing, length, equality, concatenation, and `#outOfBounds` across empty, inline
+/// `SmallBytes` (1, 14), and heap `BytesBuf` (15, 32, 64) boundaries.
+check_bytes_fast_paths(n: int[0..=64]) -> bool {
+  b = make_bytes_buf(n);
+  b2 = make_bytes_buf(n);
+  st = loop i {
+    initial .ok = true;
+    initial .acc = 0;
+    while i < b.len && ok;
+    got = b[i] else #outOfBounds -> -1;
+    exp = (i * 29 + 7) mod 256;
+    ok' = ok && got == exp;
+    acc' = acc + got;
+  };
+  oob_neg = b[-1] else #outOfBounds -> -77;
+  oob_end = b[n] else #outOfBounds -> -88;
+  b.len == n && b == b2 && st.ok && st.acc >= 0 && oob_neg == -77 && oob_end == -88
+} test { 0 -> true, 1 -> true, 14 -> true, 15 -> true, 32 -> true, 64 -> true }
+
+/// Verify `Bytes` empty, boundary, and sub-range slicing parity via `slice` + `++`.
+check_bytes_slicing() -> bool {
+  b = make_bytes_buf(40);
+  empty = b.slice(0, 0);
+  head = b.slice(0, 14);
+  tail = b.slice(14, 40);
+  mid = b.slice(10, 26);
+  mid_b0 = mid[0] else #outOfBounds -> -1;
+  mid_b15 = mid[15] else #outOfBounds -> -1;
+  mid_oob = mid[16] else #outOfBounds -> -55;
+  empty.len == 0
+    && head.len == 14
+    && tail.len == 26
+    && head ++ tail == b
+    && mid.len == 16
+    && mid_b0 == (10 * 29 + 7) mod 256
+    && mid_b15 == (25 * 29 + 7) mod 256
+    && mid_oob == -55
+} test { () -> true }
+
+/// Negative control: non-equal `Bytes` and `FlatF64` values must NOT compare equal.
+check_negative_controls() -> bool {
+  b1 = Bytes(1, 2, 3, 4);
+  b2 = Bytes(1, 2, 3, 5);
+  b3 = Bytes(1, 2, 3);
+  f1 = build_flat_f64(8);
+  f2 = f1.set(3, 999.0) else #outOfBounds -> f1;
+  v_orig = f1[3] else #outOfBounds -> 0.0;
+  v_mut = f2[3] else #outOfBounds -> 0.0;
+  b1 != b2 && b1 != b3 && v_orig != v_mut && v_mut == 999.0
+} test { () -> true }
+
+/// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.
+main() -> int {
+  c1 = if check_flat_f64_ops(64) && check_flat_f64_ops(0) then 1 else 0;
+  c2 = if check_bytes_fast_paths(14) && check_bytes_fast_paths(64) then 1 else 0;
+  c3 = if check_bytes_slicing() then 1 else 0;
+  c4 = if check_negative_controls() then 1 else 0;
+  c1 + c2 + c3 + c4
+}
