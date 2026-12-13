@@ -7,7 +7,7 @@
 //!
 //! ## Invariants
 //! - All stage/fold step helpers live in `opt.rec_fuse.eval_core`.
-//! - Mid-chain failures release all allocated cells via [drop_chain] so `live_objects == 0`.
+//! - Mid-chain failures release all allocated cells via `drop_chain` so `live_objects == 0`.
 
 import ds.id.{ints_eq};
 

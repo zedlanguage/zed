@@ -92,7 +92,7 @@ frame_lowered_verify_digest(bundle: FrameLoweredIr, m: ZirModule, interner: Stri
 /// Result of [lower_frame_window_to_zir]: the emitted module, the updated interner and the lowered bundle.
 type LowerFrameRes = (ZirModule, StringInterner, FrameLoweredIr) | #err(FramePlanError);
 
-/// Entry points emitted while lowering one plan, carried from emission to [seal_frame_module].
+/// Entry points emitted while lowering one plan, carried from emission to `seal_frame_module`.
 ///
 /// ## Fields
 /// - [step_fn]: Step driver function.

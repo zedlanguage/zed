@@ -167,7 +167,7 @@ local scan_func_calls(m: ZirModule, fid: FuncId, body: RegionId, seen0: [int], e
 /// CSR call graph with one vertex per function.
 ///
 /// ## Fails
-/// - Any error from [scan_func_calls].
+/// - Any error from `scan_func_calls`.
 build_call_graph(m: ZirModule) -> DiGraph | #err(ZirError) {
   st = loop fi {
     initial .ok = true;

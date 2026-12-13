@@ -398,7 +398,7 @@ local walk_region_worklist(
 /// `#ok(Reachability)`.
 ///
 /// ## Fails
-/// Any error of `check_table_invariants`, [seed_root_funcs], the callee-list builders, or the traversal.
+/// Any error of `check_table_invariants`, `seed_root_funcs`, the callee-list builders, or the traversal.
 compute_reachability(m: ZirModule, roots: TreeShakeRoots) -> #ok(Reachability)
   | #err(ZirError) = match check_table_invariants(m) {
   #err(e) -> #err(e),

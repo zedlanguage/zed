@@ -1,0 +1,408 @@
+//! Iterative AST declaration, statement, pattern, and expression walker for `#secret` and `@cryptosafe`
+//! binding-edge collection (`design/04-04 §7.2`, `design/05-02 §2.5(4)`).
+//!
+//! Mirrors: crates/zed-stage/src/spec/crypto.rs (`scan_decl`, `scan_params`, `scan_expr`,
+//! `record_bind_targets`, `record_init`, `record_pat_binds`, `push_pat_fields`) in pure
+//! `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.gen_keys.{InitTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import stage.p2_core.ast_util.{StageResolvedView, push_expr_children};
+
+import stage.spec.crypto_facets.{cf_annots_has, cf_ast_type_has_taint, cf_facet_is_taint};
+
+/// Mutable-style accumulator threaded iteratively across `scan_decl` and `scan_expr`.
+struct CryptoScanAcc {
+  cs: Map(int, bool),
+  sec: Map(int, bool),
+  bind_rhss: [(DefId, ExprId)],
+  expr_work: [ExprId],
+}
+
+/// Creates an empty [CryptoScanAcc].
+crypto_scan_acc_new() -> CryptoScanAcc = CryptoScanAcc(cs: Map(), sec: Map(), bind_rhss: [], expr_work: []);
+
+/// Unwraps `#annotated` wrappers on [raw_id], returning `(inner_decl, is_cryptosafe, is_secret)`.
+local unwrap_crypto_annots(ast: AstArena, raw_id: DeclId, interner: StringInterner) -> (DeclId, bool, bool) {
+  unw = loop {
+    initial .cur = raw_id;
+    initial .is_cs = false;
+    initial .is_sec = false;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        if cf_annots_has(an.annots, interner, "cryptosafe") {
+          is_cs' = true;
+        };
+        any_s = loop j {
+          initial .h = false;
+          while j < an.annots.len && !h;
+          is_a = match an.annots[j] {
+            #outOfBounds -> false,
+            a -> cf_facet_is_taint(ast, a.name, a.args, interner, "secret"),
+          };
+          if is_a {
+            h' = true;
+          };
+        }.h;
+        if any_s {
+          is_sec' = true;
+        };
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (unw.cur, unw.is_cs, unw.is_sec)
+}
+
+/// Scans parameter list [params] for `#secret` types and default value expressions.
+local scan_params(
+  ast: AstArena,
+  params: [Param],
+  interner: StringInterner,
+  binders: Map(int, DefId),
+  acc0: CryptoScanAcc,
+) -> CryptoScanAcc {
+  loop j {
+    initial .acc = acc0;
+    while j < params.len;
+    acc' = match params[j] {
+      #outOfBounds -> acc,
+      p -> {
+        sec1 = match p.ty {
+          #none -> acc.sec,
+          tid -> if cf_ast_type_has_taint(ast, tid, interner, "secret") {
+            match binders.get(p.name.raw) { #notFound -> acc.sec, d -> acc.sec.set(d.raw, true) }
+          } else { acc.sec },
+        };
+        ew1 = match p.default { #none -> acc.expr_work, d -> acc.expr_work.push(d) };
+        acc with { sec = sec1, expr_work = ew1 }
+      },
+    };
+  }.acc
+}
+
+/// Records `#secret` type seeds and def-use binding edges for every name target in [targets].
+local record_bind_targets(
+  ast: AstArena,
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+  decl_def: DefId | #none,
+  interner: StringInterner,
+  binders: Map(int, DefId),
+  acc0: CryptoScanAcc,
+) -> CryptoScanAcc {
+  ty_sec = match ty { #none -> false, t -> cf_ast_type_has_taint(ast, t, interner, "secret") };
+  loop idx {
+    initial .acc = acc0;
+    while idx < targets.len;
+    acc' = match targets[idx] {
+      #outOfBounds -> acc,
+      #wild -> acc,
+      #name(sym) -> {
+        d_opt: DefId | #none = if idx == 0 && targets.len == 1 {
+          match decl_def { #none -> match binders.get(sym.raw) { #notFound -> #none, d -> d }, d -> d }
+        } else { match binders.get(sym.raw) { #notFound -> #none, d -> d } };
+        match d_opt {
+          #none -> acc,
+          d -> {
+            s1 = if ty_sec then acc.sec.set(d.raw, true) else acc.sec;
+            acc with { sec = s1, bind_rhss = acc.bind_rhss.push((d, value)) }
+          },
+        }
+      },
+    };
+  }.acc
+}
+
+/// Records `#secret` type seeds and def-use edges for loop `initial` target [target].
+local record_init(
+  ast: AstArena,
+  target: InitTarget,
+  value: ExprId,
+  interner: StringInterner,
+  binders: Map(int, DefId),
+  acc0: CryptoScanAcc,
+) -> CryptoScanAcc {
+  syms: [SymId] = match target {
+    #typed(t) -> [t.name],
+    #names(ns) -> ns,
+    #indexed(ix) -> [ix.name],
+    #frameBoundary(_) -> [],
+  };
+  sec1 = match target {
+    #typed(t) -> if cf_ast_type_has_taint(ast, t.ty, interner, "secret") {
+      match binders.get(t.name.raw) { #notFound -> acc0.sec, d -> acc0.sec.set(d.raw, true) }
+    } else { acc0.sec },
+    _ -> acc0.sec,
+  };
+  rhs1 = loop i {
+    initial .rs = acc0.bind_rhss;
+    while i < syms.len;
+    rs' = match syms[i] {
+      #outOfBounds -> rs,
+      sym -> match binders.get(sym.raw) { #notFound -> rs, d -> rs.push((d, value)) },
+    };
+  }.rs;
+  acc0 with { sec = sec1, bind_rhss = rhs1 }
+}
+
+/// Pushes field sub-patterns onto [stk] and records shorthand field binders against [src].
+local push_pat_fields(
+  fields: [PatField],
+  binders: Map(int, DefId),
+  src: ExprId,
+  stk0: [PatId],
+  rhss0: [(DefId, ExprId)],
+) -> ([PatId], [(DefId, ExprId)]) {
+  st = loop i {
+    initial .stk = stk0;
+    initial .rhss = rhss0;
+    while i < fields.len;
+    (stk', rhss') = match fields[i] {
+      #outOfBounds -> (stk, rhss),
+      f -> match f.pat {
+        #none -> (stk, match binders.get(f.name.raw) { #notFound -> rhss, d -> rhss.push((d, src)) }),
+        sub -> (stk.push(sub), rhss),
+      },
+    };
+  };
+  (st.stk, st.rhss)
+}
+
+/// Appends every `PatId` in [xs] onto [stk].
+local push_pat_slice(xs: [PatId], stk: [PatId]) -> [PatId] {
+  loop i {
+    initial .out = stk;
+    while i < xs.len;
+    out' = match xs[i] { #outOfBounds -> out, p -> out.push(p) };
+  }.out
+}
+
+/// Iteratively records all pattern binders in [root] as derived from [src].
+local record_pat_binds(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  root: PatId,
+  src: ExprId,
+  rhss0: [(DefId, ExprId)],
+) -> [(DefId, ExprId)] {
+  loop {
+    initial stk: [PatId] = [root];
+    initial .rhss = rhss0;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, pid) -> match arena_pat(ast, pid) {
+        #none -> {
+          stk' = rest;
+        },
+        #name(_) -> {
+          stk' = rest;
+          rhss' = match resolved.pat_defs.get(pid) { #notFound -> rhss, d -> rhss.push((d, src)) };
+        },
+        #is(pi) -> {
+          stk' = rest;
+          rhss' = match pi.binder {
+            #none -> rhss,
+            _ -> match resolved.pat_defs.get(pid) { #notFound -> rhss, d -> rhss.push((d, src)) },
+          };
+        },
+        #atom(pa) -> {
+          (s1, r1) = push_pat_fields(pa.fields, binders, src, rest, rhss);
+          stk' = push_pat_slice(pa.ordered, s1);
+          rhss' = r1;
+        },
+        #record(fs) -> {
+          (stk', rhss') = push_pat_fields(fs, binders, src, rest, rhss);
+        },
+        #ctor(pc) -> {
+          (stk', rhss') = push_pat_fields(pc.fields, binders, src, rest, rhss);
+        },
+        #list(pl) -> {
+          r1 = match pl.rest {
+            #none -> rhss,
+            sym -> match binders.get(sym.raw) { #notFound -> rhss, d -> rhss.push((d, src)) },
+          };
+          stk' = push_pat_slice(pl.items, rest);
+          rhss' = r1;
+        },
+        #tuple(xs) -> {
+          stk' = push_pat_slice(xs, rest);
+        },
+        #or(xs) -> {
+          stk' = push_pat_slice(xs, rest);
+        },
+        _ -> {
+          stk' = rest;
+        },
+      },
+    };
+  }.rhss
+}
+
+/// Scans one function or method declaration's signature, parameters, and body.
+local scan_callable_decl(
+  ast: AstArena,
+  params: [Param],
+  ret_ty: TypeId | #none,
+  body: ExprId,
+  decl_def: DefId | #none,
+  interner: StringInterner,
+  binders: Map(int, DefId),
+  acc0: CryptoScanAcc,
+) -> CryptoScanAcc {
+  acc1 = match decl_def {
+    #none -> acc0,
+    d -> {
+      s1 = match ret_ty {
+        #none -> acc0.sec,
+        rt -> if cf_ast_type_has_taint(ast, rt, interner, "secret") then acc0.sec.set(
+          d.raw,
+          true,
+        ) else acc0.sec,
+      };
+      acc0 with { sec = s1, bind_rhss = acc0.bind_rhss.push((d, body)) }
+    },
+  };
+  acc2 = scan_params(ast, params, interner, binders, acc1);
+  acc2 with { expr_work = acc2.expr_work.push(body) }
+}
+
+/// Scans declaration [raw_id] into [acc0], enqueueing nested expressions on `acc.expr_work`.
+crypto_scan_decl(
+  ast: AstArena,
+  raw_id: DeclId,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  binders: Map(int, DefId),
+  acc0: CryptoScanAcc,
+) -> CryptoScanAcc {
+  (cur, is_cs, is_sec) = unwrap_crypto_annots(ast, raw_id, interner);
+  decl_def: DefId | #none = match resolved.decl_defs.get(cur) { #notFound -> #none, d -> d };
+  acc1 = match decl_def {
+    #none -> acc0,
+    d -> acc0 with {
+      cs = if is_cs then acc0.cs.set(d.raw, true) else acc0.cs,
+      sec = if is_sec then acc0.sec.set(d.raw, true) else acc0.sec,
+    },
+  };
+  match arena_decl(ast, cur) {
+    #function(f) -> scan_callable_decl(ast, f.params, f.ret_ty, f.body, decl_def, interner, binders, acc1),
+    #method(m) -> scan_callable_decl(ast, m.params, m.ret_ty, m.body, decl_def, interner, binders, acc1),
+    #signature(sg) -> match decl_def {
+      #none -> acc1,
+      d -> if cf_ast_type_has_taint(ast, sg.ty, interner, "secret") {
+        acc1 with { sec = acc1.sec.set(d.raw, true) }
+      } else { acc1 },
+    },
+    #bind(b) -> {
+      acc2 = record_bind_targets(ast, b.targets, b.ty, b.value, decl_def, interner, binders, acc1);
+      acc2 with { expr_work = acc2.expr_work.push(b.value) }
+    },
+    #expr(e) -> acc1 with { expr_work = acc1.expr_work.push(e) },
+    #push(p) -> acc1 with { expr_work = acc1.expr_work.push(p.value) },
+    _ -> acc1,
+  }
+}
+
+/// Processes one expression [eid] for nested bindings and pushes its child expressions onto `acc.expr_work`.
+local scan_one_expr(
+  ast: AstArena,
+  eid: ExprId,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  binders: Map(int, DefId),
+  acc0: CryptoScanAcc,
+) -> CryptoScanAcc {
+  acc1 = match arena_expr(ast, eid) {
+    #block(blk) -> loop i {
+      initial .acc = acc0;
+      while i < blk.stmts.len;
+      sid = blk.stmts[i] else #outOfBounds -> -1;
+      acc' = match arena_stmt(ast, sid) {
+        #bind(sb) -> record_bind_targets(ast, sb.targets, sb.ty, sb.value, #none, interner, binders, acc),
+        #initial(si) -> record_init(ast, si.target, si.value, interner, binders, acc),
+        #decl(did) -> crypto_scan_decl(ast, did, resolved, interner, binders, acc),
+        _ -> acc,
+      };
+    }.acc,
+    #match(em) -> {
+      rhss1 = loop i {
+        initial .rs = acc0.bind_rhss;
+        while i < em.arms.len;
+        rs' = match em.arms[i] {
+          #outOfBounds -> rs,
+          arm -> record_pat_binds(ast, resolved, binders, arm.pat, em.scrutinee, rs),
+        };
+      }.rs;
+      acc0 with { bind_rhss = rhss1 }
+    },
+    #else(ee) -> {
+      rhss1 = loop i {
+        initial .rs = acc0.bind_rhss;
+        while i < ee.arms.len;
+        rs' = match ee.arms[i] {
+          #outOfBounds -> rs,
+          arm -> match arm.pat { #none -> rs, p -> record_pat_binds(ast, resolved, binders, p, ee.expr, rs) },
+        };
+      }.rs;
+      acc0 with { bind_rhss = rhss1 }
+    },
+    #for(ef) -> loop i {
+      initial .acc = acc0;
+      while i < ef.gens.len;
+      acc' = match ef.gens[i] {
+        #outOfBounds -> acc,
+        g -> record_bind_targets(ast, g.binders, #none, g.iter, #none, interner, binders, acc),
+      };
+    }.acc,
+    #lambda(el) -> scan_params(ast, el.params, interner, binders, acc0),
+    _ -> acc0,
+  };
+  acc1 with { expr_work = push_expr_children(ast, eid, acc1.expr_work) }
+}
+
+/// Drains `acc0.expr_work` iteratively, recording every nested binding, pattern, and lambda parameter.
+crypto_drain_expr_work(
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+  binders: Map(int, DefId),
+  acc0: CryptoScanAcc,
+) -> CryptoScanAcc {
+  loop {
+    initial .acc = acc0;
+    while acc.expr_work.len > 0;
+    match acc.expr_work.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, eid) -> {
+        acc' = scan_one_expr(ast, eid, resolved, interner, binders, acc with { expr_work = rest });
+      },
+    };
+  }.acc
+}

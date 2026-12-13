@@ -23,6 +23,12 @@ import stage.p2_core.check_types.{e_introspect_decl_required, e_introspect_stage
 
 import stage.residual.{ResidualZir};
 
+import stage.bta.types.{BtaSeeds, BtaSummary};
+
+import stage.spec.crypto.{scan_crypto_info};
+
+import stage.spec.crypto_facets.{cf_ast_type_has_taint, cf_facet_is_taint};
+
 import stage.spec_dedup.{DeduplicatedSpecUnit, dedup_unit_zir_func};
 
 /// Checks whether declaration [decl] is a top-level `f::residual` query, returning `(read_expr, receiver)`.
@@ -266,6 +272,155 @@ publish_residual_queries(
         };
       };
       (res.views, res.diags)
+    },
+  }
+}
+
+/// Computes the set of protected (`@cryptosafe`, `#secret`, or `#untrusted`) callable `DefId`s from settled
+/// BTA summaries and seeds.
+///
+/// Mirrors `crates/zed-stage/src/pipeline/queries.rs::protected_callables`.
+protected_callables(interner: StringInterner, bta: BtaSummary, seeds: BtaSeeds) -> Map(int, bool) {
+  match interner_get(interner, "residual") {
+    #none -> Map(),
+    _ -> {
+      fkeys = seeds.func_defs.keys();
+      p1 = loop i {
+        initial .out: Map(int, bool) = Map();
+        while i < fkeys.len;
+        fid = fkeys[i] else #outOfBounds -> -1;
+        out' = match seeds.func_defs.get(fid) {
+          #notFound -> out,
+          def_id -> {
+            intro = match bta.funcs[fid] {
+              #outOfBounds -> false,
+              f -> f.introduces_secret || f.introduces_untrusted,
+            };
+            if intro || seeds.cryptosafe_funcs.contains(fid) then out.set(def_id.raw, true) else out
+          },
+        };
+      }.out;
+      sp_keys = seeds.secret_params.keys();
+      p2 = loop i {
+        initial .out = p1;
+        while i < sp_keys.len;
+        (fid, _) = sp_keys[i] else #outOfBounds -> (-1, -1);
+        out' = match seeds.func_defs.get(fid) { #notFound -> out, d -> out.set(d.raw, true) };
+      }.out;
+      up_keys = seeds.untrusted_params.keys();
+      loop i {
+        initial .out = p2;
+        while i < up_keys.len;
+        (fid, _) = up_keys[i] else #outOfBounds -> (-1, -1);
+        out' = match seeds.func_defs.get(fid) { #notFound -> out, d -> out.set(d.raw, true) };
+      }.out
+    },
+  }
+}
+
+/// Returns `true` iff top-level declaration [raw_id] carries `#untrusted` annotations, parameter types, or
+/// return type.
+local decl_has_untrusted(ast: AstArena, raw_id: DeclId, interner: StringInterner) -> (DeclId, bool) {
+  unw = loop {
+    initial .cur = raw_id;
+    initial .is_u = false;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        hit = loop j {
+          initial .h = false;
+          while j < an.annots.len && !h;
+          is_a = match an.annots[j] {
+            #outOfBounds -> false,
+            a -> cf_facet_is_taint(ast, a.name, a.args, interner, "untrusted"),
+          };
+          if is_a {
+            h' = true;
+          };
+        }.h;
+        if hit {
+          is_u' = true;
+        };
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  sig_u = match arena_decl(ast, unw.cur) {
+    #function(f) -> {
+      p_u = loop j {
+        initial .h = false;
+        while j < f.params.len && !h;
+        ok = match f.params[j] {
+          #outOfBounds -> false,
+          p -> match p.ty { #none -> false, t -> cf_ast_type_has_taint(ast, t, interner, "untrusted") },
+        };
+        if ok {
+          h' = true;
+        };
+      }.h;
+      r_u = match f.ret_ty { #none -> false, t -> cf_ast_type_has_taint(ast, t, interner, "untrusted") };
+      p_u || r_u
+    },
+    #method(m) -> {
+      p_u = loop j {
+        initial .h = false;
+        while j < m.params.len && !h;
+        ok = match m.params[j] {
+          #outOfBounds -> false,
+          p -> match p.ty { #none -> false, t -> cf_ast_type_has_taint(ast, t, interner, "untrusted") },
+        };
+        if ok {
+          h' = true;
+        };
+      }.h;
+      r_u = match m.ret_ty { #none -> false, t -> cf_ast_type_has_taint(ast, t, interner, "untrusted") };
+      p_u || r_u
+    },
+    _ -> false,
+  };
+  (unw.cur, unw.is_u || sig_u)
+}
+
+/// Computes the set of protected (`@cryptosafe`, `#secret`, or `#untrusted`) callable `DefId`s directly from
+/// the AST when a standalone BTA summary is not attached.
+protected_callables_from_ast(
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: StageResolvedView,
+  binders: Map(int, DefId),
+  interner: StringInterner,
+) -> Map(int, bool) {
+  match interner_get(interner, "residual") {
+    #none -> Map(),
+    _ -> {
+      info = scan_crypto_info(ast, top_decls, resolved, interner, binders);
+      cs_keys = info.cryptosafe_defs.keys();
+      p1 = loop i {
+        initial .out: Map(int, bool) = Map();
+        while i < cs_keys.len;
+        k = cs_keys[i] else #outOfBounds -> -1;
+        out' = if k >= 0 then out.set(k, true) else out;
+      }.out;
+      sec_keys = info.secret_defs.keys();
+      p2 = loop i {
+        initial .out = p1;
+        while i < sec_keys.len;
+        k = sec_keys[i] else #outOfBounds -> -1;
+        out' = if k >= 0 then out.set(k, true) else out;
+      }.out;
+      loop i {
+        initial .out = p2;
+        while i < top_decls.len;
+        raw_id = top_decls[i] else #outOfBounds -> -1;
+        (cur, is_u) = decl_has_untrusted(ast, raw_id, interner);
+        out' = if is_u {
+          match resolved.decl_defs.get(cur) { #notFound -> out, d -> out.set(d.raw, true) }
+        } else { out };
+      }.out
     },
   }
 }

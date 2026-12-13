@@ -72,7 +72,7 @@ struct ClusterSlots {
   preserves_unique: bool,
 }
 
-/// Result of [emit_horizontal_cluster].
+/// Result of `emit_horizontal_cluster`.
 ///
 /// ## Fields
 /// - [ok]: `false` when the shared source could not be set up (Rust `None`).

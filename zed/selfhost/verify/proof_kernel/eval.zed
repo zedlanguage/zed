@@ -43,7 +43,7 @@ type EvalTask = #eval(ProofExpr)
 /// - [prev]: Prior bound value (ignored when `!has_prev`).
 struct ShadowUndo { sym_raw: int, has_prev: bool, prev: ProofVal }
 
-/// Helper state returned by [dispatch_eval] and [handle_bin_lhs].
+/// Helper state returned by `dispatch_eval` and `handle_bin_lhs`.
 ///
 /// ## Fields
 /// - [tasks]: Updated evaluation worklist.

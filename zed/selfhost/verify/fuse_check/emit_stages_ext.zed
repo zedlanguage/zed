@@ -78,7 +78,7 @@ local fact_of(m: ZirModule, v: int) -> #some(EdgeFact) | #none = if v < 0 || v >
 /// Inlines a flatMap appender body up to its inner loop, then opens the inner guarded Theta.
 ///
 /// Mirrors `emit_stages_ext::emit_flat_map_stage`: the inner loop's outer, condition, and length nodes are
-/// skipped because the inner Theta is re-emitted by [emit_flat_map_inner_theta].
+/// skipped because the inner Theta is re-emitted by `emit_flat_map_inner_theta`.
 ///
 /// ## Params
 /// - [m]: Owning `ZirModule`.

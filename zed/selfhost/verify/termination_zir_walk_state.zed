@@ -79,10 +79,10 @@ local struct BranchGuards {
   false_neq: OptVarTarget,
 }
 
-/// Returns an empty [BranchGuards] carrying no derived inequalities or disequalities.
+/// Returns an empty `BranchGuards` carrying no derived inequalities or disequalities.
 ///
 /// ## Returns
-/// All-absent [BranchGuards].
+/// All-absent `BranchGuards`.
 branch_guards_none() -> BranchGuards {
   no_vt = OptVarTarget(has: false, val: VarTarget(var: 0, target: 0));
   BranchGuards(true_g: #none, false_g: #none, true_neq: no_vt, false_neq: no_vt)
@@ -96,7 +96,7 @@ branch_guards_none() -> BranchGuards {
 /// - [diff]: materialized affine difference `lhs - rhs`.
 ///
 /// ## Returns
-/// Derived [BranchGuards].
+/// Derived `BranchGuards`.
 local cmp_branch_guards(op: PrimOp, diff: MatAffine) -> BranchGuards {
   neg = -diff.constant;
   no_vt = OptVarTarget(has: false, val: VarTarget(var: 0, target: 0));
@@ -151,7 +151,7 @@ local cmp_branch_guards(op: PrimOp, diff: MatAffine) -> BranchGuards {
 /// - [sel]: selector SSA value id (`inputs[0]`).
 ///
 /// ## Returns
-/// [BranchGuards] carrying optional true/false inequalities and single-var `!=` targets.
+/// `BranchGuards` carrying optional true/false inequalities and single-var `!=` targets.
 extract_branch_guards(module: ZirModule, state: ZirWalkState, sel: int) -> BranchGuards {
   if sel < 0 || sel >= module.values.len { branch_guards_none() } else {
     def_vd = zir_empty_value_def();

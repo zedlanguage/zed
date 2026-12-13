@@ -65,7 +65,7 @@ struct ThetaPair { t1: int, b1: int, t2: int, b2: int }
 /// - [on_next]: `true` when the compare reads the stepped index.
 struct Driver { ok: bool, step_op: PrimOp, step_c: int, cmp_op: PrimOp, bound_c: int, on_next: bool }
 
-/// Result of [emit_fused_theta].
+/// Result of `emit_fused_theta`.
 ///
 /// ## Fields
 /// - [m]: Updated `ZirModule`.

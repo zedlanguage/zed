@@ -143,7 +143,7 @@ struct LawContext { entries: [RegisteredLaw], reflect_procs: Map(int, ReflectPro
 /// - [id]: Assigned dense [LawId].
 struct LawRegOut { ctx: LawContext, id: LawId }
 
-/// Pair returned by [peel_implications] splitting curried `p0 => p1 => ... => conc`.
+/// Pair returned by `peel_implications` splitting curried `p0 => p1 => ... => conc`.
 ///
 /// ## Fields
 /// - [premises]: Ordered antecedent propositions.

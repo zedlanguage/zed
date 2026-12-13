@@ -58,7 +58,7 @@ import span.types.{Span};
 /// Result of [lower_theta_plan_to_zir]: the extended module, the updated interner and the lowered bundle.
 type LowerThetaRes = (ZirModule, StringInterner, ThetaLoweredIr) | #err(ThetaError);
 
-/// Ids emitted while lowering one plan, carried from emission to [seal_lowered_module].
+/// Ids emitted while lowering one plan, carried from emission to `seal_lowered_module`.
 ///
 /// ## Fields
 /// - [driver_fn]: Driver function.

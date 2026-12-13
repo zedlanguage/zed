@@ -188,7 +188,7 @@ local scan_body_node(
 /// The updated tables; unchanged when the body is missing or dismantles no outer aggregate.
 ///
 /// ## Fails
-/// - `#invalidDismantle`: See [record_one_shell].
+/// - `#invalidDismantle`: See `record_one_shell`.
 record_else_outer_shell(
   m: ZirModule,
   plan: ModuleRcPlan,

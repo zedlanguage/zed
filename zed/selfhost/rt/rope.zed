@@ -89,7 +89,7 @@ local fold_rope_chunks_balanced(heap: RtHeap, init_level: [Word]) -> (RtHeap, Wo
 /// Allocates a balanced immutable UTF-8 rope from already-validated UTF-8 [bytes].
 ///
 /// Splits inputs longer than [rope_max_leaf_bytes] on UTF-8 character boundaries into leaves and folds them
-/// bottom-up via [fold_rope_chunks_balanced].
+/// bottom-up via `fold_rope_chunks_balanced`.
 ///
 /// ## Params
 /// - [heap]: Owned [RtHeap].

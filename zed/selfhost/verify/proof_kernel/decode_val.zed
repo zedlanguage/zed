@@ -114,7 +114,7 @@ read_binop(r: Reader) -> #ok(ReadBinOp) | #err(CertError) {
 /// - [#buildTuple]: Pop `n` decoded values and assemble `#tuple`.
 type ValFrame = #read | #buildTuple(int);
 
-/// State returned by [read_val_head].
+/// State returned by `read_val_head`.
 ///
 /// ## Fields
 /// - [reader]: Advanced [Reader].

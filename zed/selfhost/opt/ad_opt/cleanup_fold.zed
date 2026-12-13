@@ -5,7 +5,7 @@
 //! LOC.
 //!
 //! ## Invariants
-//! - [simplify_scalar_prim] strictly honors `#strictIeee` vs `#reals` float semantics and prevents
+//! - `simplify_scalar_prim` strictly honors `#strictIeee` vs `#reals` float semantics and prevents
 //!   zero-folding across atom-bearing unions.
 //! - [is_dce_safe_node] permits elimination only when all outputs carry `#pure` purity and the opcode is
 //!   total and side-effect-free.

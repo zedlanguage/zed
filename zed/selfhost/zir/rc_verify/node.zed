@@ -347,7 +347,7 @@ local verify_node_inputs(
 ///
 /// ## Fails
 /// - `#invalidZir(#nodeOutOfBounds)`: [nid] is not a node.
-/// - Any failure of the op replays or [verify_node_inputs].
+/// - Any failure of the op replays or `verify_node_inputs`.
 verify_node_step(
   ctx: VerifyCtx,
   rid: RegionId,

@@ -149,7 +149,7 @@ local try_unfold_theta_one(
   }
 }
 
-/// Returns the child regions walked by [downgrade_outer_unique_refs] for node [nid].
+/// Returns the child regions walked by `downgrade_outer_unique_refs` for node [nid].
 local unfold_child_regions(m: ZirModule, nid: int) -> [int] = if nid < 0 || nid >= m.nodes.len { [] } else {
   nd = m.nodes[nid] else #outOfBounds -> default_node();
   match nd.kind {
@@ -173,7 +173,7 @@ local unfold_child_regions(m: ZirModule, nid: int) -> [int] = if nid < 0 || nid 
   }
 };
 
-/// Result of the region walk in [downgrade_outer_unique_refs].
+/// Result of the region walk in `downgrade_outer_unique_refs`.
 ///
 /// ## Fields
 /// - [inner]: Set of visited `RegionId`s.

@@ -78,7 +78,7 @@ local start_fold_nested_leaf(
   }
 }
 
-/// Step outcome for one iteration of [drive_fold_nested_trampoline].
+/// Step outcome for one iteration of `drive_fold_nested_trampoline`.
 ///
 /// ## Variants
 /// - [#cont]: Carries `s: EvalSession, st: FoldNestedState`.
@@ -179,7 +179,7 @@ local step_nested_frame(
   }
 };
 
-/// Loop state for [drive_fold_nested_trampoline].
+/// Loop state for `drive_fold_nested_trampoline`.
 ///
 /// ## Fields
 /// - [s]: [EvalSession] field.
@@ -201,7 +201,7 @@ local struct NestedTrampSt {
   brk_v: EvalBreak,
 }
 
-/// Steps [drive_fold_nested_trampoline] once.
+/// Steps `drive_fold_nested_trampoline` once.
 ///
 /// ## Params
 /// - [lp]: [NestedTrampSt].

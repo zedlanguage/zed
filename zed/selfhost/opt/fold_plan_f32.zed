@@ -5,7 +5,7 @@
 //! bit-for-bit on every combiner, carrier, initial accumulator, and `AccumulatorSide`.
 //!
 //! ## Invariants
-//! - Every leaf and every intermediate combiner output is NaN-canonicalized via [canon_f32].
+//! - Every leaf and every intermediate combiner output is NaN-canonicalized via `canon_f32`.
 //! - IEEE 754-2019 `minimum`/`maximum` propagate `NaN` and order `-0.0f32 < +0.0f32`.
 //! - Every array write uses an empty typed fallback so Perceus preserves `RC=1` in-place mutation.
 

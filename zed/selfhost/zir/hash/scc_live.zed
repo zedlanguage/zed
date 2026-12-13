@@ -373,7 +373,7 @@ local walk_region(c: LiveCollector, root: RegionId) -> LiveCollector {
 
 /// Walks the body [root] of SCC vertex [self_idx] and returns its live peer calls in walk order.
 ///
-/// Builds a `LivePeerCollector` and runs [walk_region] on it. Every node reached is stamped with [stamp] in
+/// Builds a `LivePeerCollector` and runs `walk_region` on it. Every node reached is stamped with [stamp] in
 /// `scratch.visited_nodes` and given its live slot in `scratch.live_slot`.
 ///
 /// ## Params

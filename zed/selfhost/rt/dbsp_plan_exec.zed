@@ -237,7 +237,7 @@ local eval_op(h: DbspPlanHandle, i: int) -> (NodeState, ZBatch) | DbspError {
   match h.plan.ops[i] else #outOfBounds -> #negate(0) {
     #input(port) -> (node, h.pending[port] else #outOfBounds -> zbatch_empty()),
     #map(m) -> wrap(node, eval_map(dl(h, m.src), m.tag, m.param)),
-    #filter(f) -> (node, eval_filter(dl(h, f.src), f.tag, f.param)),
+    #filter(f) -> wrap(node, eval_filter(dl(h, f.src), f.tag, f.param)),
     #add(a) -> wrap(node, linear_combine(dl(h, a.lhs), dl(h, a.rhs), false)),
     #negate(s) -> wrap(node, linear_combine(dl(h, s), zbatch_empty(), true)),
     #join(j) -> wrap(node, join_delta(h, j)),

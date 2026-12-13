@@ -186,7 +186,7 @@ check_guard_poly_viol(
 
 /// Checks linear token use across a `#parFork` node, mirroring `check_par_fork_lin`. All branches of an
 /// `#all` or cancel join run, so each branch's tokens are consumed in turn; a speculative select is handled
-/// by [check_spec_select_lin].
+/// by `check_spec_select_lin`.
 ///
 /// ## Params
 /// - [c]: Active [LinCtx](types_lin.zed).

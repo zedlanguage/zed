@@ -78,7 +78,7 @@ struct WaiterPass1Out {
   deg: [int],
 }
 
-/// Combined output of [build_selective_waiters] seeding initial constants and CSR waiters.
+/// Combined output of `build_selective_waiters` seeding initial constants and CSR waiters.
 ///
 /// ## Fields
 /// - [waiters]: Constructed [SelectiveWaiters] CSR table.

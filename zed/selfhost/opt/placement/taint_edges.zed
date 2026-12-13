@@ -1,0 +1,376 @@
+//! Directed `#secret` taint edge emission helpers for ZIR nodes and structured child regions.
+//!
+//! Mirrors: crates/zed-opt/src/placement/taint.rs (`design/05-05 §3.1`) in pure `SyntaxMode::DotAssign` Zed.
+
+import intern.interner.{sym_id};
+
+import zir.arr.{get_int};
+
+import zir.ir.{
+  Node,
+  Region,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ops.{ElseArm, IdSpan, id_span_empty};
+
+/// Flat directed taint edge list accumulator `(src, dst)`.
+///
+/// ## Fields
+/// - [src]: Parallel source vertex indices.
+/// - [dst]: Parallel destination vertex indices.
+struct TaintEdges { src: [int], dst: [int] }
+
+/// Sentinel `Node` for safe out-of-bounds reads.
+empty_zir_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Sentinel `Region` for safe out-of-bounds reads.
+local empty_zir_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns input `ValueId` slice of node [nid], or empty array if out of bounds.
+local node_in_slice(module: ZirModule, nid: int) -> [int] = match zir_node_inputs(module, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Returns output `ValueId` slice of node [nid], or empty array if out of bounds.
+local node_out_slice(module: ZirModule, nid: int) -> [int] = match zir_node_outputs(module, nid) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Returns region pool slice for [sp], or empty array if out of bounds.
+local region_pool_or_empty(module: ZirModule, sp: IdSpan) -> [int] = match zir_region_pool_slice(module, sp) {
+  #none -> [],
+  #some(xs) -> xs,
+};
+
+/// Appends directed edge `(u -> v)` if both endpoints lie strictly below [limit].
+push_checked(es: TaintEdges, u: int, v: int, limit: int) -> TaintEdges = if u >= 0
+  && u < limit
+  && v >= 0
+  && v < limit { TaintEdges(src: es.src.push(u), dst: es.dst.push(v)) } else { es };
+
+/// Wires standard dataflow taint edges `inputs -> node_v -> outputs`.
+local push_standard_node_edges(
+  inputs: [int],
+  outputs: [int],
+  node_v: int,
+  total: int,
+  edges: TaintEdges,
+) -> TaintEdges {
+  e1 = loop i {
+    initial .es = edges;
+    while i < inputs.len;
+    es' = push_checked(es, get_int(inputs, i, -1), node_v, total);
+  }.es;
+  loop i {
+    initial .es = e1;
+    while i < outputs.len;
+    es' = push_checked(es, node_v, get_int(outputs, i, -1), total);
+  }.es
+}
+
+/// Wires taint edges for one `#gamma` branch region [br_id].
+local push_gamma_branch_edges(
+  module: ZirModule,
+  br_id: int,
+  node_v: int,
+  inputs: [int],
+  outputs: [int],
+  total: int,
+  edges: TaintEdges,
+) -> TaintEdges = if br_id < 0 || br_id >= module.regions.len { edges } else {
+  reg = module.regions[br_id] else #outOfBounds -> empty_zir_region();
+  e1 = loop i {
+    initial .es = edges;
+    while i < reg.params.len;
+    es' = push_checked(es, node_v, get_int(reg.params, i, -1), total);
+  }.es;
+  cap_lim = min(max(0, inputs.len - 1), reg.params.len);
+  e2 = loop i {
+    initial .es = e1;
+    while i < cap_lim;
+    es' = push_checked(es, get_int(inputs, i + 1, -1), get_int(reg.params, i, -1), total);
+  }.es;
+  res_lim = min(reg.results.len, outputs.len);
+  loop i {
+    initial .es = e2;
+    while i < res_lim;
+    es' = push_checked(es, get_int(reg.results, i, -1), get_int(outputs, i, -1), total);
+  }.es
+};
+
+/// Wires taint edges for a `#theta` loop body region [body_id].
+local push_theta_edges(
+  module: ZirModule,
+  body_id: int,
+  node_v: int,
+  inputs: [int],
+  outputs: [int],
+  total: int,
+  edges: TaintEdges,
+) -> TaintEdges = if body_id < 0 || body_id >= module.regions.len { edges } else {
+  reg = module.regions[body_id] else #outOfBounds -> empty_zir_region();
+  in_lim = min(inputs.len, reg.params.len);
+  e1 = loop i {
+    initial .es = edges;
+    while i < in_lim;
+    es' = push_checked(es, get_int(inputs, i, -1), get_int(reg.params, i, -1), total);
+  }.es;
+  e2 = if reg.results.len > 0 { push_checked(e1, get_int(reg.results, 0, -1), node_v, total) } else { e1 };
+  e3 = loop i {
+    initial .es = e2;
+    while i < reg.params.len;
+    es' = push_checked(es, node_v, get_int(reg.params, i, -1), total);
+  }.es;
+  e4 = loop i {
+    initial .es = e3;
+    while i < outputs.len;
+    es' = push_checked(es, node_v, get_int(outputs, i, -1), total);
+  }.es;
+  next_len = max(0, reg.results.len - 1);
+  back_lim = min(next_len, reg.params.len);
+  e5 = loop i {
+    initial .es = e4;
+    while i < back_lim;
+    es' = push_checked(es, get_int(reg.results, i + 1, -1), get_int(reg.params, i, -1), total);
+  }.es;
+  out_lim = min(next_len, outputs.len);
+  loop i {
+    initial .es = e5;
+    while i < out_lim;
+    es' = push_checked(es, get_int(reg.results, i + 1, -1), get_int(outputs, i, -1), total);
+  }.es
+};
+
+/// Wires `node_v -> reg.params` and `reg.results -> node_v` for a handler or lambda region [reg_id].
+local push_else_handler_edges(
+  module: ZirModule,
+  reg_id: int,
+  node_v: int,
+  total: int,
+  edges: TaintEdges,
+) -> TaintEdges = if reg_id < 0 || reg_id >= module.regions.len { edges } else {
+  reg = module.regions[reg_id] else #outOfBounds -> empty_zir_region();
+  e1 = loop i {
+    initial .es = edges;
+    while i < reg.params.len;
+    es' = push_checked(es, node_v, get_int(reg.params, i, -1), total);
+  }.es;
+  loop i {
+    initial .es = e1;
+    while i < reg.results.len;
+    es' = push_checked(es, get_int(reg.results, i, -1), node_v, total);
+  }.es
+};
+
+/// Wires `inputs -> reg.params` and `reg.results -> node_v` for one child region [reg_id].
+local push_region_io_edges(
+  module: ZirModule,
+  reg_id: int,
+  node_v: int,
+  inputs: [int],
+  total: int,
+  edges: TaintEdges,
+) -> TaintEdges = if reg_id < 0 || reg_id >= module.regions.len { edges } else {
+  reg = module.regions[reg_id] else #outOfBounds -> empty_zir_region();
+  lim = min(inputs.len, reg.params.len);
+  e1 = loop i {
+    initial .es = edges;
+    while i < lim;
+    es' = push_checked(es, get_int(inputs, i, -1), get_int(reg.params, i, -1), total);
+  }.es;
+  loop i {
+    initial .es = e1;
+    while i < reg.results.len;
+    es' = push_checked(es, get_int(reg.results, i, -1), node_v, total);
+  }.es
+};
+
+/// Wires direct call taint edges `inputs -> callee.params` and `callee.results -> outputs`.
+local push_direct_apply_edges(
+  module: ZirModule,
+  fid: int,
+  inputs: [int],
+  outputs: [int],
+  total: int,
+  edges: TaintEdges,
+) -> TaintEdges = match module.funcs[fid] {
+  #outOfBounds -> edges,
+  f -> if f.body < 0 || f.body >= module.regions.len { edges } else {
+    body = module.regions[f.body] else #outOfBounds -> empty_zir_region();
+    in_lim = min(inputs.len, body.params.len);
+    e1 = loop i {
+      initial .es = edges;
+      while i < in_lim;
+      es' = push_checked(es, get_int(inputs, i, -1), get_int(body.params, i, -1), total);
+    }.es;
+    out_lim = min(body.results.len, outputs.len);
+    loop i {
+      initial .es = e1;
+      while i < out_lim;
+      es' = push_checked(es, get_int(body.results, i, -1), get_int(outputs, i, -1), total);
+    }.es
+  },
+};
+
+/// Wires standard node edges plus child-region IO edges for every region in [sp].
+local push_branch_list_edges(
+  module: ZirModule,
+  sp: IdSpan,
+  node_v: int,
+  inputs: [int],
+  outputs: [int],
+  total: int,
+  edges: TaintEdges,
+) -> TaintEdges {
+  e1 = push_standard_node_edges(inputs, outputs, node_v, total, edges);
+  brs = region_pool_or_empty(module, sp);
+  loop bi {
+    initial .es = e1;
+    while bi < brs.len;
+    es' = push_region_io_edges(module, get_int(brs, bi, -1), node_v, inputs, total, es);
+  }.es
+}
+
+/// Wires `#gamma` predicate, output, and per-branch region edges.
+local push_gamma_node_edges(
+  module: ZirModule,
+  branches: IdSpan,
+  node_v: int,
+  inputs: [int],
+  outputs: [int],
+  total: int,
+  edges: TaintEdges,
+) -> TaintEdges {
+  e1 = if inputs.len > 0 then push_checked(edges, get_int(inputs, 0, -1), node_v, total) else edges;
+  e2 = loop i {
+    initial .es = e1;
+    while i < outputs.len;
+    es' = push_checked(es, node_v, get_int(outputs, i, -1), total);
+  }.es;
+  brs = region_pool_or_empty(module, branches);
+  loop bi {
+    initial .es = e2;
+    while bi < brs.len;
+    es' = push_gamma_branch_edges(module, get_int(brs, bi, -1), node_v, inputs, outputs, total, es);
+  }.es
+}
+
+/// Wires `#elseHandle` body, arm handler, and default handler edges.
+local push_else_handle_node_edges(
+  module: ZirModule,
+  body: int,
+  arms: IdSpan,
+  default_arm: #none | #some(int),
+  node_v: int,
+  inputs: [int],
+  outputs: [int],
+  total: int,
+  edges: TaintEdges,
+) -> TaintEdges {
+  def_arm = ElseArm(atom: sym_id(0), handler: -1);
+  e1 = push_region_io_edges(
+    module,
+    body,
+    node_v,
+    inputs,
+    total,
+    push_standard_node_edges(inputs, outputs, node_v, total, edges),
+  );
+  arm_list: [ElseArm] = match zir_else_arms(module, arms) { #none -> [], #some(xs) -> xs };
+  e2 = loop ai {
+    initial .es = e1;
+    while ai < arm_list.len;
+    arm = arm_list[ai] else #outOfBounds -> def_arm;
+    es' = push_else_handler_edges(module, arm.handler, node_v, total, es);
+  }.es;
+  match default_arm {
+    #none -> e2,
+    #some(def_reg) -> push_else_handler_edges(module, def_reg, node_v, total, e2),
+  }
+}
+
+/// Emits taint edges for one ZIR [node] at index [nid].
+push_val_node_edges(module: ZirModule, nid: int, node: Node, num_vals: int, edges: TaintEdges) -> TaintEdges {
+  total = num_vals + module.nodes.len;
+  node_v = num_vals + nid;
+  inputs = node_in_slice(module, nid);
+  outputs = node_out_slice(module, nid);
+  match node.kind {
+    #loadParam(index) -> {
+      e1 = push_standard_node_edges(inputs, outputs, node_v, total, edges);
+      if node.region >= 0 && node.region < module.regions.len {
+        reg = module.regions[node.region] else #outOfBounds -> empty_zir_region();
+        p = get_int(reg.params, index, -1);
+        if p >= 0 then push_checked(e1, p, node_v, total) else e1
+      } else { e1 }
+    },
+    #apply(#direct(fid)) -> push_direct_apply_edges(
+      module,
+      fid,
+      inputs,
+      outputs,
+      total,
+      push_standard_node_edges(inputs, outputs, node_v, total, edges),
+    ),
+    #lambda(body, _, _) -> push_else_handler_edges(
+      module,
+      body,
+      node_v,
+      total,
+      push_standard_node_edges(inputs, outputs, node_v, total, edges),
+    ),
+    #gamma(branches) -> push_gamma_node_edges(module, branches, node_v, inputs, outputs, total, edges),
+    #theta(body) -> push_theta_edges(module, body, node_v, inputs, outputs, total, edges),
+    #elseHandle(body, arms, default_arm) -> push_else_handle_node_edges(
+      module,
+      body,
+      arms,
+      default_arm,
+      node_v,
+      inputs,
+      outputs,
+      total,
+      edges,
+    ),
+    #parBool(_, _, branches) -> push_branch_list_edges(
+      module,
+      branches,
+      node_v,
+      inputs,
+      outputs,
+      total,
+      edges,
+    ),
+    #parFork(_, _, _, branches) -> push_branch_list_edges(
+      module,
+      branches,
+      node_v,
+      inputs,
+      outputs,
+      total,
+      edges,
+    ),
+    #dagSchedule(_, chunks, _) -> push_branch_list_edges(
+      module,
+      chunks,
+      node_v,
+      inputs,
+      outputs,
+      total,
+      edges,
+    ),
+    _ -> push_standard_node_edges(inputs, outputs, node_v, total, edges),
+  }
+}

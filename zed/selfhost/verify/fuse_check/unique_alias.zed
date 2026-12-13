@@ -24,7 +24,7 @@ import zir.ir.{ValueDef, ZirModule};
 
 import zir.keypath.{ValueKeyPath, key_step_dynamic_value};
 
-/// BFS worklist accumulator used during [build_region_owners].
+/// BFS worklist accumulator used during `build_region_owners`.
 ///
 /// ## Fields
 /// - [gamma_nid]: Enclosing `#gamma` `NodeId` table.

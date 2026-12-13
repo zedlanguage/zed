@@ -139,7 +139,7 @@ local build_bounded_port_fix(c0: EvalCtx, n: int, cap: int) -> (EvalCtx, TermId,
   (c19, t_fix, KernelPortsPair(port: sp, cap:))
 }
 
-/// Carrier pairing a bounded port symbol and capacity limit for [build_bounded_port_fix].
+/// Carrier pairing a bounded port symbol and capacity limit for `build_bounded_port_fix`.
 ///
 /// ## Fields
 /// - [port]: `SymId` field.

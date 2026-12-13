@@ -186,8 +186,6 @@ validate_ffi_metadata(m: ZirModule) -> #ok | #err(ZirError) {
   }
 }
 
-/// Mixes FFI import and C export side-tables of [m] into [base] under tag `0xA8`.
-///
 /// Writes an optional atom name resolved through [interner] (`u32_max()` denotes absent).
 local write_opt_atom_name(h: FramedHasher, interner: StringInterner, raw: int) -> FramedHasher = if raw
   == u32_max() { h.write_bool(false) } else {

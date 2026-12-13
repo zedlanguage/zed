@@ -1,6 +1,6 @@
 //! Perceus reuse candidate pool: `DropSource`, `ReuseCandidate`, `ReusePool`, and `pop_non_input`.
 //!
-//! Mirrors: crates/zed-zir/src/rc_reuse.rs
+//! Mirrors: crates/zed-zir/src/rc_reuse_pool.rs
 //!
 //! Each pushed candidate gets an id that is placed on two LIFO stacks: one keyed by its exact layout and one
 //! keyed by its size class. Taking a candidate marks its slot as taken (Rust sets it to `None`), so the copy
@@ -9,7 +9,7 @@
 //! one of those inputs is skipped and stays on the stack in its original order.
 //!
 //! The Rust pool also keeps a reusable `skipped` scratch vector; here the skipped ids are a local list in
-//! [pop_non_input], which gives the same stack contents after every take.
+//! `pop_non_input`, which gives the same stack contents after every take.
 
 import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key, reuse_size_class, reuse_size_class_key};
 

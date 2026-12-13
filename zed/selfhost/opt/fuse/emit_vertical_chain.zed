@@ -8,7 +8,7 @@
 //! ## Invariants
 //! - [collect_producer_chain] runs in $O(\text{chain\_len})$ with an explicit visited set to guarantee
 //!   termination on any malformed cycle.
-//! - [verify_stage_properties] rejects any chain where an index-reading stage follows a non-index-preserving
+//! - `verify_stage_properties` rejects any chain where an index-reading stage follows a non-index-preserving
 //!   stage or an unguarded loop follows a potentially shrinking stage.
 
 import ds.id.{set_bool};
@@ -70,7 +70,7 @@ struct ProducerChain {
 /// - [chain]: Populated [ProducerChain] when [ok] is `true`.
 struct ProducerChainOut { ok: bool, chain: ProducerChain }
 
-/// Result of [verify_stage_properties].
+/// Result of `verify_stage_properties`.
 ///
 /// ## Fields
 /// - [ok]: `true` when every stage satisfies index, key, and empty-guard invariants.

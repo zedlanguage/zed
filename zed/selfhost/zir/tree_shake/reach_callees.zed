@@ -190,7 +190,7 @@ local record_dynamic_patch_callee(m: ZirModule, spec: DynamicPatchSpec, by_regio
 /// `#ok(by_region)`, empty when no dynamic spec names a callee.
 ///
 /// ## Fails
-/// Any error of [record_dynamic_patch_callee].
+/// Any error of `record_dynamic_patch_callee`.
 build_region_patch_callees(m: ZirModule) -> #ok([[FuncId]]) | #err(ZirError) {
   // The patch plans come first, then the splice plans, each in table order.
   specs = loop i {

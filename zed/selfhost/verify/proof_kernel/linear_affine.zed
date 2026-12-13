@@ -177,7 +177,7 @@ type AffineBinOp = #add | #sub | #mul;
 /// - [#bin]: Combine top two affine forms via [AffineBinOp].
 type AffineTask = #visit(ProofExpr) | #neg | #bin(AffineBinOp);
 
-/// Step result returned by [visit_affine_node].
+/// Step result returned by `visit_affine_node`.
 ///
 /// ## Fields
 /// - [ok]: `false` when `node` is nonlinear or unsupported.

@@ -302,29 +302,47 @@ port_caps_check_write(caps: PortCaps, path: Utf8String) -> Utf8String | PortErro
   path,
 );
 
-/// Intersects two normalized path-grant lists so narrowing never amplifies privileges.
+/// Symmetrically intersects two normalized path-grant lists (`port_cap/narrow.rs::intersect_path_sets`).
 ///
 /// ## Params
 /// - [parent]: Parent granted path prefixes.
 /// - [child]: Requested child path prefixes.
 ///
 /// ## Returns
-/// Narrowed list containing only child paths permitted by [parent].
-local narrow_path_list(parent: [Utf8String], child: [Utf8String]) -> [Utf8String] = loop i {
-  initial .out: [Utf8String] = [];
-  while i < child.len;
-  c = child[i] else #outOfBounds -> "";
-  allowed = loop j {
-    initial .hit = false;
-    while j < parent.len && !hit;
-    if path_matches_grant(c, parent[j] else #outOfBounds -> "") {
-      hit' = true;
+/// Narrowed list containing all paths in [parent] covered by [child] and all paths in [child] covered by
+/// [parent].
+local narrow_path_list(parent: [Utf8String], child: [Utf8String]) -> [Utf8String] {
+  out1 = loop i {
+    initial .out: [Utf8String] = [];
+    while i < parent.len;
+    p = parent[i] else #outOfBounds -> "";
+    covered = loop j {
+      initial .hit = false;
+      while j < child.len && !hit;
+      if path_matches_grant(p, child[j] else #outOfBounds -> "") {
+        hit' = true;
+      };
+    }.hit;
+    if covered {
+      out' = push_unique_str(out, p);
     };
-  }.hit;
-  if allowed {
-    out' = push_unique_str(out, c);
-  };
-}.out;
+  }.out;
+  loop i {
+    initial .out = out1;
+    while i < child.len;
+    c = child[i] else #outOfBounds -> "";
+    allowed = loop j {
+      initial .hit = false;
+      while j < parent.len && !hit;
+      if path_matches_grant(c, parent[j] else #outOfBounds -> "") {
+        hit' = true;
+      };
+    }.hit;
+    if allowed {
+      out' = push_unique_str(out, c);
+    };
+  }.out
+}
 
 /// Monotonically narrows [parent] capabilities to at most [requested] (`port_cap/narrow.rs`).
 ///

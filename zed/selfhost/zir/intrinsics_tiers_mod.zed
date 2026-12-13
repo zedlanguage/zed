@@ -89,11 +89,7 @@ validate_intrinsics_metadata(m: ZirModule) -> #ok | #err(ZirError) {
   }
 }
 
-/// Mixes `intrinsics`, `cryptosafe_funcs`, `cpu_tiers`, and `tier_variants` into [base] digest under tag
-/// `0xA7`, returning [base] unchanged when all four tables are empty.
-///
-/// ## Params
-/// - [base]: Core module α-invariant digest. Writes an optional function digest from [func_digests] into [h].
+/// Writes an optional function digest from [func_digests] into [h].
 local write_opt_fdig(
   h: FramedHasher,
   func_digests: int ->? Digest,

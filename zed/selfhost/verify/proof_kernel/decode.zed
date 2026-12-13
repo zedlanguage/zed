@@ -72,7 +72,7 @@ type TermFrame = #readTerm
   | #buildInduction(SymId)
   | #buildImplies(ProofExpr);
 
-/// State returned by [read_term_head].
+/// State returned by `read_term_head`.
 ///
 /// ## Fields
 /// - [reader]: Advanced [Reader].

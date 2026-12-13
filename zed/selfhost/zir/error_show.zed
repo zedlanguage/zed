@@ -307,7 +307,7 @@ local zir_error_show_tail(err: ZirError) -> Utf8String | #other {
 ///
 /// Handle fields use Rust's derived `Debug` form (`NodeId(3)`, `RegionId(0)`); lists and options follow
 /// `Vec`/`Option` `Debug`. Variants from `DuplicateRegionOwnership` onward are delegated to
-/// [zir_error_show_tail].
+/// `zir_error_show_tail`.
 ///
 /// ## Params
 /// - [err]: Structural validation error.

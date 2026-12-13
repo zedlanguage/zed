@@ -52,7 +52,11 @@ import stage.p2_core.limits.{StageError, StageLimits};
 
 import stage.pe_barrier.{ScheduleMetrics, pe_barrier_run, pe_barrier_scheduler_new};
 
-import stage.pipeline.queries.{audit_residual_queries, publish_residual_queries};
+import stage.pipeline.queries.{
+  audit_residual_queries,
+  protected_callables_from_ast,
+  publish_residual_queries,
+};
 
 import stage.pipeline.settle.{
   ProductionStaging,
@@ -172,6 +176,7 @@ local finish_staged_summary(
   ast: AstArena,
   top_decls: [DeclId],
   resolved: StageResolvedView,
+  binders: Map(int, DefId),
   func_ids: Map(int, FuncId),
   known0: KnownFacts,
   metrics: ScheduleMetrics,
@@ -202,7 +207,10 @@ local finish_staged_summary(
       empty_ds: [DiagDoc] = [];
       (views, pub_diags) = match res_opt {
         #none -> (empty_vs, empty_ds),
-        res -> publish_residual_queries(ast, top_decls, resolved, res, spec_dedup, func_ids, Map(), it1),
+        res -> {
+          protected = protected_callables_from_ast(ast, top_decls, resolved, binders, it1);
+          publish_residual_queries(ast, top_decls, resolved, res, spec_dedup, func_ids, protected, it1)
+        },
       };
       f_opt = match facts_opt { #none -> #none, #some(r) -> r };
       st0 = production_staging_default() with { intrinsic_report = intr_rep };
@@ -302,6 +310,7 @@ run_staged_pipeline_full(
       ast,
       top_decls,
       resolved,
+      binders,
       func_ids,
       known0,
       metrics,

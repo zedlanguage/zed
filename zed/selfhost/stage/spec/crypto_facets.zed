@@ -1,0 +1,140 @@
+//! Pure AST annotation and taint-facet (`#secret`, `#untrusted`, `@cryptosafe`) inspection helpers.
+//!
+//! Mirrors: crates/zed-stage/src/spec/crypto.rs (`annots_has`, `ast_type_is_secret`, `facet_is_secret`) in
+//! pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{TypeId};
+
+/// Returns `true` iff annotation list [annots] contains an annotation named [target].
+cf_annots_has(annots: [Annot], interner: StringInterner, target: Utf8String) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < annots.len && !hit;
+    h = match annots[i] {
+      #outOfBounds -> false,
+      a -> match interner_resolve(interner, a.name) { #none -> false, s -> s == target },
+    };
+    if h {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Returns `true` iff facet clause `(facet, args)` marks taint tag [tag] or `taint(#<tag>)`.
+cf_facet_is_taint(
+  ast: AstArena,
+  facet: SymId,
+  args: [CallArg],
+  interner: StringInterner,
+  tag: Utf8String,
+) -> bool {
+  quoted = "\"" ++ tag ++ "\"";
+  match interner_resolve(interner, facet) {
+    #none -> false,
+    name -> if name == tag { true } else if name == "taint" {
+      loop i {
+        initial .hit = false;
+        while i < args.len && !hit;
+        h = match args[i] {
+          #outOfBounds -> false,
+          a -> match a.value {
+            #none -> false,
+            v -> match arena_expr(ast, v) {
+              #atom(s) -> match interner_resolve(interner, s) { #none -> false, t -> t == tag },
+              #name(s) -> match interner_resolve(interner, s) { #none -> false, t -> t == tag },
+              #string(s) -> match interner_resolve(interner, s) {
+                #none -> false,
+                t -> t == quoted || t == tag,
+              },
+              _ -> false,
+            },
+          },
+        };
+        if h {
+          hit' = true;
+        };
+      }.hit
+    } else { false },
+  }
+}
+
+/// Iteratively checks whether AST type [root] carries a taint facet matching [tag] anywhere in its structure.
+cf_ast_type_has_taint(ast: AstArena, root: TypeId, interner: StringInterner, tag: Utf8String) -> bool {
+  loop {
+    initial stk: [TypeId] = [root];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, tid) -> {
+        f_hit = match ast.type_facets.get(tid) {
+          #notFound -> false,
+          fs -> loop i {
+            initial .fh = false;
+            while i < fs.len && !fh;
+            is_t = match fs[i] {
+              #outOfBounds -> false,
+              f -> cf_facet_is_taint(ast, f.facet, f.args, interner, tag),
+            };
+            if is_t {
+              fh' = true;
+            };
+          }.fh,
+        };
+        if f_hit {
+          hit' = true;
+          stk' = [];
+        } else {
+          stk' = match arena_ty(ast, tid) {
+            #arrow(ar) -> rest.push(ar.ret),
+            #tuple(xs) -> loop j {
+              initial .acc = rest;
+              while j < xs.len;
+              acc' = acc.push(xs[j] else #outOfBounds -> -1);
+            }.acc,
+            #and(xs) -> loop j {
+              initial .acc = rest;
+              while j < xs.len;
+              acc' = acc.push(xs[j] else #outOfBounds -> -1);
+            }.acc,
+            #or(xs) -> loop j {
+              initial .acc = rest;
+              while j < xs.len;
+              acc' = acc.push(xs[j] else #outOfBounds -> -1);
+            }.acc,
+            #diff(df) -> rest.push(df.base).push(df.without_ty),
+            #array(t) -> rest.push(t),
+            #not(t) -> rest.push(t),
+            #range(r) -> rest.push(r.base),
+            #record(fs) -> loop j {
+              initial .acc = rest;
+              while j < fs.len;
+              acc' = match fs[j] { #outOfBounds -> acc, f -> acc.push(f.ty) };
+            }.acc,
+            #apply(ap) -> loop j {
+              initial .acc = rest;
+              while j < ap.args.len;
+              acc' = match ap.args[j] { #outOfBounds -> acc, a -> acc.push(a.ty) };
+            }.acc,
+            #atomApply(ap) -> loop j {
+              initial .acc = rest;
+              while j < ap.args.len;
+              acc' = match ap.args[j] { #outOfBounds -> acc, a -> acc.push(a.ty) };
+            }.acc,
+            _ -> rest,
+          };
+        };
+      },
+    };
+  }.hit
+}

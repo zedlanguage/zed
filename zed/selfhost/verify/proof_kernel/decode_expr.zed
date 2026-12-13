@@ -48,7 +48,7 @@ type ExprFrame = #read
   | #buildCall(SymId, int)
   | #buildLet(SymId);
 
-/// State returned by [read_expr_head].
+/// State returned by `read_expr_head`.
 ///
 /// ## Fields
 /// - [reader]: Advanced [Reader].

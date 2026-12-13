@@ -51,7 +51,7 @@ type UseSite = #consuming(#some(int) | #none, int) | #borrowed(int, int);
 /// - [#gammaBranches]: `(gamma_nid, gamma_pos, branch_pos_map)` disjoint `#gamma` consumes.
 type ConsumeSummary = #none | #single(int, int) | #gammaBranches(int, int, Map(int, int));
 
-/// Direct `#gamma` branch descriptor returned by [gamma_owner_in_reg] and [branch_consume_info].
+/// Direct `#gamma` branch descriptor returned by `gamma_owner_in_reg` and `branch_consume_info`.
 ///
 /// ## Fields
 /// - [gamma_nid]: Owning `#gamma` `NodeId`.
@@ -59,7 +59,7 @@ type ConsumeSummary = #none | #single(int, int) | #gammaBranches(int, int, Map(i
 /// - [gamma_pos]: Position of [gamma_nid] inside `def_reg`.
 struct GammaBranchInfo { gamma_nid: int, branch_idx: int, gamma_pos: int }
 
-/// Control-node parent descriptor inside `def_reg` returned by [ctrl_in_reg].
+/// Control-node parent descriptor inside `def_reg` returned by `ctrl_in_reg`.
 ///
 /// ## Fields
 /// - [nid]: Control `NodeId` inside `def_reg`.

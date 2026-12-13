@@ -112,7 +112,7 @@ local find_first_batch_borrowed(
   .batch = res.hit_batch;
 }
 
-/// Mutable state threaded through [run_incremental_fusion] and [apply_caller_batch].
+/// Mutable state threaded through [run_incremental_fusion] and `apply_caller_batch`.
 ///
 /// ## Fields
 /// - [module]: Current `ZirModule` after every batch applied so far.

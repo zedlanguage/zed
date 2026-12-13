@@ -4,7 +4,7 @@
 //! incremental distinct, epoch rings, nested reachability), plus the linear map/filter kernels
 //! (`eval_zset_map` / `eval_zset_filter`).
 
-import rt.dbsp.{DbspError};
+import rt.dbsp.{DbspError, dbsp_from_zset};
 
 import rt.dbsp_fix.{FixConfig};
 
@@ -200,9 +200,9 @@ local wi(e: ZEntry) -> (int, int) = (word_as_int(e.key) else #none -> 0, word_as
 ///
 /// ## Returns
 /// Canonical mapped batch or [DbspError].
-eval_map(b: ZBatch, tag: int, param: int) -> ZBatch | DbspError = if b.entries.len == 0 {
-  zbatch_empty()
-} else {
+eval_map(b: ZBatch, tag: int, param: int) -> ZBatch | DbspError = if tag == 5 && param <= 0
+  || tag < 0
+  || tag > 5 { #invalidWaveOrder } else if b.entries.len == 0 { zbatch_empty() } else {
   st = loop i {
     initial .out: [ZEntry] = [];
     initial .bad = false;
@@ -229,29 +229,33 @@ eval_map(b: ZBatch, tag: int, param: int) -> ZBatch | DbspError = if b.entries.l
   }
 };
 
-/// Linear filter kernel (`FILTER_*` tags `0..=5`).
+/// Linear filter kernel (`FILTER_*` tags `0..=6`, checked modulo safety).
 ///
 /// ## Params
 /// - [b]: Input batch.
-/// - [tag]: Filter tag.
+/// - [tag]: Filter tag (`0..=6`).
 /// - [param]: Filter parameter.
 ///
 /// ## Returns
-/// Filtered batch.
-eval_filter(b: ZBatch, tag: int, param: int) -> ZBatch {
+/// Filtered batch or [DbspError].
+eval_filter(b: ZBatch, tag: int, param: int) -> ZBatch | DbspError = if tag == 5 && param <= 0
+  || tag < 0
+  || tag > 6 { #invalidWaveOrder } else if b.entries.len == 0 { zbatch_empty() } else {
   out = loop i {
     initial .acc: [ZEntry] = [];
     while i < b.entries.len;
     e = zentry_at(b.entries, i);
     (k, v) = wi(e);
     keep = if tag == 0 { true } else if tag == 1 { v > param } else if tag == 2 { v < param } else if tag
-      == 3 { k >= param } else if tag == 4 { k < param } else { (v mod param else #divByZero -> 1) == 0 };
+      == 3 { k >= param } else if tag == 4 { k < param } else if tag == 5 {
+      (v mod param else #divByZero -> 1) == 0
+    } else { e.weight > 0 };
     if keep {
       acc' = acc.push(e);
     };
   }.acc;
   ZBatch(entries: out)
-}
+};
 
 /// Picks join column [col] from row `(k, l, r)`.
 ///
@@ -377,5 +381,5 @@ stage_reach(n: ReachNode, epoch: int, edges: ZBatch, seeds: ZBatch) -> (NodeStat
 /// Result batch or `#weightOverflow`.
 linear_combine(a: ZBatch, b: ZBatch, negate: bool) -> ZBatch | DbspError {
   res = if negate then zbatch_negate(a) else zbatch_add(a, b);
-  match res { #zsetErr(_) -> #weightOverflow, z -> z }
+  match res { #zsetErr(_) -> dbsp_from_zset(#weightOverflow), z -> z }
 }

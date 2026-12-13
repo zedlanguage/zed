@@ -328,7 +328,7 @@ local prim_strict_in_atoms(op: PrimOp) -> bool = match op {
 /// Enforces the hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).
 ///
 /// A failure atom bubbles only through an `#apply` whose parameter rejects atoms or through a scalar
-/// primitive in [prim_strict_in_atoms]; every other node is a boundary.
+/// primitive in `prim_strict_in_atoms`; every other node is a boundary.
 ///
 /// ## Params
 /// - [m]: Owning `ZirModule`.

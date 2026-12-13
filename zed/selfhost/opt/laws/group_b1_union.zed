@@ -56,7 +56,7 @@ import zir.ir_ops.{IdSpan, PrimOp, id_span_empty};
 /// - [branches]: Branch `IdSpan` inside `region_pool`.
 struct GammaCand { region: int, node: int, branches: IdSpan }
 
-/// Result of [match_gamma_theta_fold].
+/// Result of `match_gamma_theta_fold`.
 ///
 /// ## Fields
 /// - [ok]: `true` when the `#gamma` is a splittable fold.

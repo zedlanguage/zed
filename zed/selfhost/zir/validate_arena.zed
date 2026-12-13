@@ -113,7 +113,7 @@ local pool_children(m: ZirModule, span: IdSpan, role: RegionKind) -> [ChildRegio
 ///
 /// ## Fails
 /// The first ownership, origin, or bounds `ZirError` in region order, then `#regionOutOfBounds` or
-/// `#orphanNode` for the first unowned node, then [check_all_value_defs_match] errors.
+/// `#orphanNode` for the first unowned node, then `check_all_value_defs_match` errors.
 check_arena_bounds_and_ownership(m: ZirModule) -> #ok | #err(ZirError) = match check_regions_owned(m) {
   #err(e) -> #err(e),
   #ok(owned) -> {

@@ -61,7 +61,7 @@ local opt_int_none() -> OptInt = OptInt(valid: false, num: int_zero());
 /// [OptInt] result.
 local opt_int_some(num: Int) -> OptInt = OptInt(valid: true, num:);
 
-/// Recorded window operation along a domain-length chain for iterative [known_domain_len].
+/// Recorded window operation along a domain-length chain for iterative `known_domain_len`.
 ///
 /// ## Variants
 /// - [#take]: Carries `limit: int`.

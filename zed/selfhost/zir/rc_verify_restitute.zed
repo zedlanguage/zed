@@ -378,7 +378,7 @@ local verify_branch_restitutions(
 /// The tables with the dead-on-entry and consumed entries filled.
 ///
 /// ## Fails
-/// - `#invalidRestitution`: See [verify_single_gamma_restitute].
+/// - `#invalidRestitution`: See `verify_single_gamma_restitute`.
 verify_gamma_restitutions_ext(
   m: ZirModule,
   plan: ModuleRcPlan,

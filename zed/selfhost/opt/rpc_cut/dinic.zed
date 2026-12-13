@@ -43,7 +43,7 @@ struct DinicNet {
   cur_arc: [int],
 }
 
-/// Result of running [dinic_bfs_levels] on a [DinicNet].
+/// Result of running `dinic_bfs_levels` on a [DinicNet].
 ///
 /// ## Fields
 /// - [net]: Updated [DinicNet] with populated `level` array.

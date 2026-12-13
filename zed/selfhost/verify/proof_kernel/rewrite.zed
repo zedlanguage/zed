@@ -41,7 +41,7 @@ type SubstTask = #visit(ProofExpr)
   | #enterLetBody(SymId, ProofExpr)
   | #finishLet(SymId);
 
-/// Step result returned by [visit_subst].
+/// Step result returned by `visit_subst`.
 ///
 /// ## Fields
 /// - [tasks]: Updated substitution worklist.

@@ -5,7 +5,7 @@
 //! and independent verification live in `opt.rpc_cut.verify`.
 //!
 //! ## Invariants
-//! - [check_hard_constraint_feasibility] runs $O(V + E)$ BFS over uncuttable edges before max-flow,
+//! - `check_hard_constraint_feasibility` runs $O(V + E)$ BFS over uncuttable edges before max-flow,
 //!   prioritizing `#secret` conflict witnesses identically to Rust.
 //! - [solve_rpc_cut] returns the unique minimal minimum-cut partition sorted by `cut_edge_cmp`.
 

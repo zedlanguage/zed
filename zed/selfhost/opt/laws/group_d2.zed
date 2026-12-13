@@ -133,7 +133,7 @@ local try_pushdown_one(
   }
 }
 
-/// The matched `#discard`/`#join3` pair handed to [emit_pushed_join3].
+/// The matched `#discard`/`#join3` pair handed to `emit_pushed_join3`.
 ///
 /// ## Fields
 /// - [rid]: Enclosing `RegionId`.

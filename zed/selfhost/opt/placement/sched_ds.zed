@@ -132,7 +132,7 @@ local bucket_le(module: ZirModule, metrics: NodeMetrics, a: int, b: int) -> bool
   }
 }
 
-/// Sorts rank-index bucket [xs] via iterative $O(n \log n)$ merge sort by [bucket_le].
+/// Sorts rank-index bucket [xs] via iterative $O(n \log n)$ merge sort by `bucket_le`.
 ///
 /// ## Params
 /// - [module]: Source `ZirModule`.

@@ -54,7 +54,7 @@ struct FuseRunState {
   err: Utf8String,
 }
 
-/// Result of [record_pending_plans].
+/// Result of `record_pending_plans`.
 ///
 /// ## Fields
 /// - [plans]: Plans with the new `FusePlan`s appended.
