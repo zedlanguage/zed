@@ -44,15 +44,24 @@ pub(crate) fn declare_math_fast_rt_symbols<M: Module>(
     module: &mut M,
 ) -> Result<MathFastRtSymbols, CodegenError> {
     let sig = make_sig(module, &[types::F64], &[types::F64]);
-    let mut decl = |name: &str| match module.declare_function(name, Linkage::Import, &sig) {
-        Ok(id) => Ok(id),
-        Err(e) => Err(CodegenError::Backend(e.to_string())),
-    };
+    let names = [
+        "zed_rt_math_exp_f64",
+        "zed_rt_math_sin_f64",
+        "zed_rt_math_cos_f64",
+        "zed_rt_math_ln_f64",
+    ];
+    let mut ids = [ClifFuncId::from_u32(0); 4];
+    for (slot, name) in ids.iter_mut().zip(names) {
+        *slot = match module.declare_function(name, Linkage::Import, &sig) {
+            Ok(id) => id,
+            Err(e) => return Err(CodegenError::Backend(e.to_string())),
+        };
+    }
     Ok(MathFastRtSymbols {
-        exp_f64: decl("zed_rt_math_exp_f64")?,
-        sin_f64: decl("zed_rt_math_sin_f64")?,
-        cos_f64: decl("zed_rt_math_cos_f64")?,
-        ln_f64: decl("zed_rt_math_ln_f64")?,
+        exp_f64: ids[0],
+        sin_f64: ids[1],
+        cos_f64: ids[2],
+        ln_f64: ids[3],
     })
 }
 

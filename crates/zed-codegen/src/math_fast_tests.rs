@@ -1,5 +1,5 @@
-//! Unit tests covering `F32` `fpromote`, non-float fallback, and malformed-IR
-//! guard paths in [`super`].
+//! Unit tests covering `F32` `fpromote`, `@cryptosafe` skip, non-float fallback,
+//! and malformed-IR guard paths in [`super`].
 
 #![forbid(unsafe_code)]
 
@@ -23,36 +23,25 @@ struct SynExpMod {
     h_reg: RegionId,
 }
 
-fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
-    let mut intern = Interner::new();
-    let sp = Span::synthetic();
-    let (f64_f, f32_f, u_f) = (
-        EdgeFact::typed(ZirType::F64),
-        EdgeFact::typed(ZirType::F32),
-        EdgeFact::typed(ZirType::Unit),
-    );
-    let mut b = ModuleBuilder::new();
+fn add_syn_exp_callees(
+    b: &mut ModuleBuilder,
+    intern: &mut Interner,
+    f64_f: &EdgeFact,
+    f32_f: &EdgeFact,
+    sp: Span,
+) -> Result<(FuncId, FuncId, RegionId), Box<dyn std::error::Error>> {
     let (h_fid, h_reg, h_p) = b.begin_function(
         intern.intern("exp_helper"),
         &[ParamSpec::new(f64_f.clone())],
         true,
         sp,
     )?;
-    let _ = b.emit_const(
-        h_reg,
-        ConstVal::F64(CanonF64::new(11.090_354_888_959_125)),
-        f64_f.clone(),
-        sp,
-    )?;
-    let _ = b.emit_const(
-        h_reg,
-        ConstVal::F64(CanonF64::new(0.346_573_590_279_972_64)),
-        f64_f.clone(),
-        sp,
-    )?;
+    for c in [11.090_354_888_959_125, 0.346_573_590_279_972_64] {
+        let _ = b.emit_const(h_reg, ConstVal::F64(CanonF64::new(c)), f64_f.clone(), sp)?;
+    }
     b.set_region_results(h_reg, &[h_p[0]])?;
 
-    let (e_fid, e_reg, _e_p) = b.begin_function(
+    let (e_fid, e_reg, _) = b.begin_function(
         intern.intern("syn_exp"),
         &[ParamSpec::new(f32_f.clone())],
         true,
@@ -74,10 +63,23 @@ fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
         e_reg,
         ApplyTarget::Direct(h_fid),
         &[c0],
-        std::slice::from_ref(&f64_f),
+        std::slice::from_ref(f64_f),
         sp,
     )?;
     b.set_region_results(e_reg, &[call_h[0]])?;
+    Ok((h_fid, e_fid, h_reg))
+}
+
+fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
+    let mut intern = Interner::new();
+    let sp = Span::synthetic();
+    let (f64_f, f32_f, u_f) = (
+        EdgeFact::typed(ZirType::F64),
+        EdgeFact::typed(ZirType::F32),
+        EdgeFact::typed(ZirType::Unit),
+    );
+    let mut b = ModuleBuilder::new();
+    let (h_fid, e_fid, h_reg) = add_syn_exp_callees(&mut b, &mut intern, &f64_f, &f32_f, sp)?;
 
     let (u_fid, u_reg, u_p) = b.begin_function(
         intern.intern("non_float"),
@@ -93,7 +95,7 @@ fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
         true,
         sp,
     )?;
-    let (_, f32_c) = b.emit_const(c_reg, ConstVal::F32(CanonF32::new(1.5)), f32_f, sp)?;
+    let (_, f32_c) = b.emit_const(c_reg, ConstVal::F32(CanonF32::new(1.5)), f32_f.clone(), sp)?;
     let (_, r_f32) = b.emit_apply(
         c_reg,
         ApplyTarget::Direct(e_fid),
@@ -109,8 +111,33 @@ fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
         sp,
     )?;
     b.set_region_results(c_reg, &[r_f32[0]])?;
+
+    let (cs_fid, cs_reg, cs_p) = b.begin_function(
+        intern.intern("cs_caller"),
+        &[ParamSpec::new(f32_f)],
+        true,
+        sp,
+    )?;
+    let (_, cs_r) = b.emit_apply(
+        cs_reg,
+        ApplyTarget::Direct(e_fid),
+        &[cs_p[0]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    let _ = b.emit_apply(
+        cs_reg,
+        ApplyTarget::Direct(c_fid),
+        &[cs_p[0], cs_p[0]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    b.set_region_results(cs_reg, &[cs_r[0]])?;
+
+    let mut zir = b.finish();
+    zir.cryptosafe_funcs.push(cs_fid);
     Ok(SynExpMod {
-        zir: b.finish(),
+        zir,
         h_fid,
         e_fid,
         u_fid,
