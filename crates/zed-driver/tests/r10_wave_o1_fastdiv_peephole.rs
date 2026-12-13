@@ -59,6 +59,10 @@ nonneg_div(a: NonNeg) -> I64 = {
 };
 
 mul_peephole(x: Small) -> I64 = {
+    a0 = x * 0;
+    a1 = x * 1;
+    am1 = x * (-1);
+    am3 = x * (-3);
     a = x * 2;
     b = x * 3;
     c = x * 5;
@@ -67,7 +71,9 @@ mul_peephole(x: Small) -> I64 = {
     f = x * 15;
     g = x * 256;
     h = x * 257;
-    a + b + c + d + e + f + g + h
+    z0 = (x + 0) + (0 + x) + (x - 0) + (3 * x);
+    dneg = x div (-1);
+    a0 + a1 + am1 + am3 + a + b + c + d + e + f + g + h + z0 + dneg
 };
 
 dyn_guarded(a: I64, b: I64) -> int = {
