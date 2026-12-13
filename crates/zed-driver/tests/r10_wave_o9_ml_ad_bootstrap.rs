@@ -314,6 +314,26 @@ fn part4_unboxed_f32_rounding_and_math_intrinsics_lower_to_native_clif() -> Test
     let f_rn = mk_u1("rn32", zed_zir::IntrinsicId::MathRoundEven)?;
 
     let f64_f = EdgeFact::typed(ZirType::F64);
+    let (f_exp_h, r_exp_h, p_exp_h) = mb.begin_function(
+        interner.intern("exp_h"),
+        &[ParamSpec::new(f64_f.clone())],
+        false,
+        sp,
+    )?;
+    let (_, _) = mb.emit_const(
+        r_exp_h,
+        ConstVal::F64(zed_num::CanonF64::new(11.090_354_888_959_125)),
+        f64_f.clone(),
+        sp,
+    )?;
+    let (_, _) = mb.emit_const(
+        r_exp_h,
+        ConstVal::F64(zed_num::CanonF64::new(0.346_573_590_279_972_64)),
+        f64_f.clone(),
+        sp,
+    )?;
+    mb.set_region_results(r_exp_h, &[p_exp_h[0]])?;
+
     let (f_exp, r_exp, p_exp) = mb.begin_function(
         interner.intern("exp"),
         &[ParamSpec::new(f64_f.clone())],
@@ -332,13 +352,14 @@ fn part4_unboxed_f32_rounding_and_math_intrinsics_lower_to_native_clif() -> Test
         f64_f.clone(),
         sp,
     )?;
-    let (_, _) = mb.emit_const(
+    let (_, eh_res) = mb.emit_apply(
         r_exp,
-        ConstVal::F64(zed_num::CanonF64::new(core::f64::consts::LN_2)),
-        f64_f.clone(),
+        ApplyTarget::Direct(f_exp_h),
+        &[p_exp[0]],
+        std::slice::from_ref(&f64_f),
         sp,
     )?;
-    mb.set_region_results(r_exp, &[p_exp[0]])?;
+    mb.set_region_results(r_exp, &[eh_res[0]])?;
 
     let (f_cs, r_cs, pcs) = mb.begin_function(
         interner.intern("cs32"),

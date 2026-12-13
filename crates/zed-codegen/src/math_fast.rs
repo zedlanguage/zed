@@ -44,10 +44,9 @@ pub(crate) fn declare_math_fast_rt_symbols<M: Module>(
     module: &mut M,
 ) -> Result<MathFastRtSymbols, CodegenError> {
     let sig = make_sig(module, &[types::F64], &[types::F64]);
-    let mut decl = |name: &str| {
-        module
-            .declare_function(name, Linkage::Import, &sig)
-            .map_err(|e| CodegenError::Backend(e.to_string()))
+    let mut decl = |name: &str| match module.declare_function(name, Linkage::Import, &sig) {
+        Ok(id) => Ok(id),
+        Err(e) => Err(CodegenError::Backend(e.to_string())),
     };
     Ok(MathFastRtSymbols {
         exp_f64: decl("zed_rt_math_exp_f64")?,

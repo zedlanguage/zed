@@ -38,6 +38,8 @@ import codegen.match_gen.{analyze_module_switch_plans, dump_switch_plan_clif, sh
 
 import codegen.match_plan.{collect_switch_chain};
 
+import codegen.match_plan.skip.{is_skippable_pred_node};
+
 import codegen.mlir.{lower_mlir, plan_compile_mlir};
 
 import codegen.obj_emit.{
@@ -78,6 +80,22 @@ import codegen.rt_cli.{
 };
 
 import codegen.rt_cmp.{format_word_canonical, word_ieee_order, word_surface_eq};
+
+import codegen.scalar_ret.{is_unboxed_scalar_repr};
+
+import codegen.ssa_bytes_fast.{bytes_tag_off};
+
+import codegen.ssa_flat_licm.{max_hoisted_per_theta};
+
+import codegen.ssa_flat_mut.{rec_payload_off};
+
+import codegen.ssa_loop_prealloc.{prealloc_kind_for_repr};
+
+import codegen.ssa_prim_domain.{congruence_divisible_by};
+
+import codegen.ssa_range_opt.{is_redundant_bitmask};
+
+import codegen.ssa_slp.{slp_carrier_lanes};
 
 /// Verifies Shard 2 umbrella smoke checks across linalg and quant_simd subsystems.
 shard2_smoke_count() -> int {
