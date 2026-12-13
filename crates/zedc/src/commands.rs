@@ -394,12 +394,8 @@ pub(super) fn execute_target(cli: crate::Cli) -> Result<String> {
         return result;
     }
     match &cli.command {
-        Command::Run { .. } if wasm => {
-            anyhow::ensure!(!cli.standalone, "run requires the WASI command host");
-            crate::execute_pkg_command(cli.command, true)
-        }
-        Command::Build(b) if wasm => build_wasm(b, cli.standalone),
         Command::Run { .. } if let Some(triple) = release_triple => {
+            anyhow::ensure!(!cli.standalone, "run requires the WASI command host");
             crate::pure_zed_cmd::run_cross_target(&cli, triple)
         }
         Command::Build(b) if let Some(triple) = release_triple => {
@@ -410,6 +406,11 @@ pub(super) fn execute_target(cli: crate::Cli) -> Result<String> {
                 cli.device.debug_nan_origin,
             )
         }
+        Command::Run { .. } if wasm => {
+            anyhow::ensure!(!cli.standalone, "run requires the WASI command host");
+            crate::execute_pkg_command(cli.command, true)
+        }
+        Command::Build(b) if wasm => build_wasm(b, cli.standalone),
         Command::Run { .. } => {
             if cli.target.is_some() {
                 zed_driver::validate_target_request(target, None).map_err(|b| {
