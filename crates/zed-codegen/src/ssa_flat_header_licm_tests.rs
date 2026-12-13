@@ -274,10 +274,21 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
                 name: None,
                 fact: int_f.clone(),
             },
+            ParamSpec {
+                name: None,
+                fact: arr_f.clone(),
+            },
         ],
     )?;
-    // Direct capture read of outer `fps[0]` (carried_indices empty -> unwrap_or_else fl.val!)
+    // Direct capture read of outer `fps[0]` + invariant carried param `outer_tps[2]` (covers bind_carried!)
     let (_, len_cap) = b.emit_prim(outer_tb, PrimOp::ArrayLen, &[fps[0]], int_f.clone(), sp())?;
+    let (_, len_car) = b.emit_prim(
+        outer_tb,
+        PrimOp::ArrayLen,
+        &[outer_tps[2]],
+        int_f.clone(),
+        sp(),
+    )?;
     // Locally built array read inside Theta (local_defs contains root -> skipped!)
     let (_, loc_arr) = b.emit_prim(outer_tb, PrimOp::ArrayMake, &[z0], arr_f.clone(), sp())?;
     let (_, len_loc) = b.emit_prim(outer_tb, PrimOp::ArrayLen, &[loc_arr], int_f.clone(), sp())?;
@@ -330,9 +341,16 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
         int_f.clone(),
         sp(),
     )?;
+    let (_, s4) = b.emit_prim(outer_tb, PrimOp::Add, &[s3, len_car], int_f.clone(), sp())?;
     let (_, stop_o) = b.emit_const(outer_tb, ConstVal::Bool(false), bool_f, sp())?;
-    b.set_region_results(outer_tb, &[stop_o, outer_tps[0], s3])?;
-    let (_, th_outs) = b.emit_theta(rid, outer_tb, &[fps[1], z0], &[arr_f, int_f.clone()], sp())?;
+    b.set_region_results(outer_tb, &[stop_o, outer_tps[0], s4, outer_tps[2]])?;
+    let (_, th_outs) = b.emit_theta(
+        rid,
+        outer_tb,
+        &[fps[1], z0, fps[0]],
+        &[arr_f.clone(), int_f.clone(), arr_f],
+        sp(),
+    )?;
     b.set_region_results(rid, &[th_outs[1]])?;
     let m = b.finish();
     let rc = plan_module_rc(&m)?;
@@ -351,8 +369,8 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
         let a1 = ctx.heap.alloc_array_owned(&[&i10, &i20, &i30])?;
         let a2 = ctx.heap.alloc_array_owned(&[&i40, &i50])?;
         let out = jit.call_by_name_owned(it.intern("nested_cap_licm"), &mut ctx, &[&a1, &a2])?;
-        // len_cap(3) + len_loc(1) + len_mut(2) + inner_len(3) = 9
-        assert_eq!(out.as_int(), Some(9));
+        // len_cap(3) + len_loc(1) + len_mut(2) + inner_len(3) + len_car(3) = 12
+        assert_eq!(out.as_int(), Some(12));
         let _ = ctx.heap.release(out);
         let _ = ctx.heap.release(a1);
         let _ = ctx.heap.release(a2);

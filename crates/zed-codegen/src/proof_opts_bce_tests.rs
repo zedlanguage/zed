@@ -348,10 +348,51 @@ fn bce_context_covers_guards_else_handle_theta_affine_and_aliases() {
 
     let mut pf = RegionBceFacts::default();
     pf.record_upper(c0, fps[0], 0);
+    pf.record_upper(c1, fps[0], 1);
     assert_eq!(
         find_base_case_margin(view, &pf, c1, Some(1), fps[0]),
-        Some(-1)
+        Some(1)
     );
+
+    // Cover known_consts fast path, const_ok closure, known_bounds lower check, and margin overflow rejection.
+    let mut kc2 = DenseMap::with_capacity(nvals);
+    kc2.insert(c0, Some(crate::proof_opts::ConstScalar::Int(0)));
+    kc2.insert(c1, Some(crate::proof_opts::ConstScalar::Int(1)));
+    let mut kb2 = DenseMap::with_capacity(nvals);
+    kb2.insert(gbp1[1], Some((0, 3)));
+    kb2.insert(fps[1], Some((0, 10)));
+    kb2.insert(i_m1, Some((-1, 2)));
+    let view2 = BceView {
+        module: &m,
+        known_consts: &kc2,
+        known_bounds: &kb2,
+        val_reprs: &val_reprs,
+        forced_boxed: &forced_boxed,
+    };
+    assert_eq!(const_i64_of(view2, c0), Some(0));
+    let mut info_const = NodeOptInfo::default();
+    let mut stats2 = OptStats::default();
+    ctx.check_array_bounds(
+        view2,
+        &mut klen,
+        (rid, PrimOp::ArrayGet, get_ok),
+        &[gbp1[0], gbp1[1]],
+        &mut info_const,
+        &mut stats2,
+    );
+    assert!(info_const.elide_bounds);
+    assert!(ctx.proves_in_bounds(view2, gb1, gbp1[0], gbp1[1]));
+    assert!(!ctx.proves_in_bounds(view2, gb1, gbp1[0], deep));
+    let mut kb_base_only = DenseMap::with_capacity(nvals);
+    kb_base_only.insert(fps[1], Some((2, 5)));
+    let view3 = BceView {
+        module: &m,
+        known_consts: &kc2,
+        known_bounds: &kb_base_only,
+        val_reprs: &val_reprs,
+        forced_boxed: &forced_boxed,
+    };
+    assert!(ctx.proves_in_bounds(view3, gb1, gbp1[0], i_m1));
 
     let aliases = build_param_aliases(&m);
     assert_eq!(aliases.len(), nvals);
