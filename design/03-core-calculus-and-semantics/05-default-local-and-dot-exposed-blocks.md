@@ -197,9 +197,10 @@ braced function, method, or lambda bodies:
      `::frames[-k]` boundary target is redundant and rejected with repair
      moving `.` to `initial .p = ...;`).
    - A top-level next-state update `.x' = f(x);` in a Form 2 loop exposes the
-     final post-update field `r.x'` alongside any `initial .x = e0;` penultimate
-     field `r.x` (and for sentinel-free `until` loops with no `initial x`,
-     exposes `.x'`). Putting `.` on a next-state update `.x' = expr;` inside
+     final post-update field `r.x'` alongside any `initial .x = e0;` final
+     committed field `r.x` (while a Form 3 bare tail `x` returns the penultimate
+     value `s_{N-1}`, and sentinel-free `until` loops with no `initial x`
+     expose `.x'`). Putting `.` on a next-state update `.x' = expr;` inside
      nested `if`/`match`/sub-blocks is unconditionally rejected
      (`E_DOT_ON_STATE_UPDATE`) with repair stripping `.`.
 

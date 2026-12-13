@@ -36,16 +36,16 @@ use crate::unit_check::{
 };
 
 #[derive(Clone, Debug)]
-struct DerivedFnUnits {
-    params: Vec<Option<QuantityType>>,
-    ret_scalar: Option<QuantityType>,
-    ret_tuple: Option<Vec<Option<TupleElemUnit>>>,
-    is_vjp: bool,
-    fallback_num: NumericKind,
+pub(super) struct DerivedFnUnits {
+    pub(super) params: Vec<Option<QuantityType>>,
+    pub(super) ret_scalar: Option<QuantityType>,
+    pub(super) ret_tuple: Option<Vec<Option<TupleElemUnit>>>,
+    pub(super) is_vjp: bool,
+    pub(super) fallback_num: NumericKind,
 }
 
 impl DerivedFnUnits {
-    fn has_any_unit(&self) -> bool {
+    pub(super) fn has_any_unit(&self) -> bool {
         self.params.iter().any(Option::is_some)
             || self.ret_scalar.is_some()
             || self.ret_tuple.iter().flatten().any(Option::is_some)
@@ -228,7 +228,7 @@ fn extract_target_units(
     }
 }
 
-fn extract_lambda_units(
+pub(super) fn extract_lambda_units(
     sh: &mut Shared<'_>,
     env: &mut UnitCheckEnv,
     ctx: &mut UnitCheckContext,

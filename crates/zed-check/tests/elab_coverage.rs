@@ -470,14 +470,27 @@ main() -> int = run_rich(3);
             .is_ok()
     );
 
-    // 5. Kernel lowering rejects standalone generation statement (`break;`) and handles unit-ending guard `if`.
+    // 5. Kernel & ZIR lowering reject standalone generation statement (`break;`), handle
+    //    block-local decl, empty block, `~infix~`, and reject unsupported expr in kernel.
     let mut b_int = Interner::new();
     let (bp, br, bt) = check_module_source(FileId(0), "f() -> int = { break; 1 };\n", &mut b_int);
     let k_err = zed_check::elab::lower_unit_to_kernel(&bp.arena, &bp.top_decls, &br, &bt, &b_int);
     assert!(matches!(k_err, Err(ElabError::UnsupportedExpr { .. })));
+    let z_err =
+        zed_check::elab::lower_expr::lower_unit_to_zir(&bp.arena, &bp.top_decls, &br, &bt, &b_int);
+    assert!(matches!(z_err, Err(ElabError::UnsupportedExpr { .. })));
 
-    let (g_unit, mut g_int) =
-        eval_src("g(c: bool) -> int = { if c { return 7; }; 0 };\nmain() -> int = g(true);\n")?;
+    let mut h_int = Interner::new();
+    let (hp, hr, ht) = check_module_source(FileId(0), "f() -> int = ?;\n", &mut h_int);
+    let kh_err = zed_check::elab::lower_unit_to_kernel(&hp.arena, &hp.top_decls, &hr, &ht, &h_int);
+    assert!(matches!(kh_err, Err(ElabError::UnsupportedExpr { .. })));
+
+    let (g_unit, mut g_int) = eval_src(
+        "add2(a: int, b: int) -> int = a + b;\n\
+         nop() -> () = ();\n\
+         g(c: bool) -> int = { _ = nop(); if c { return 3 ~add2~ 4; }; 0 };\n\
+         main() -> int = g(true);\n",
+    )?;
     assert_eq!(
         g_unit.kernel.eval_entry(&mut g_int)?,
         Some(Value::Int(Int::from(7)))

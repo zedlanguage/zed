@@ -4,17 +4,23 @@
 
 import check.block_check.analyze.{scan_block_items};
 
+import check.block_check.bare_step.{bare_reads_step, widen_step_dependent_bare};
+
 import check.block_check.diags.{UnmaskedBindingInfo, emit_multiple_bare_expressions};
 
 import check.block_check.dot_diags.{emit_bare_with_exposed};
 
-import check.block_check.types.{BlockForm, BlockTable, EmptyBlockCheck, block_table_is_empty};
+import check.block_check.types.{
+  BlockForm,
+  BlockTable,
+  EmptyBlockCheck,
+  block_table_is_empty,
+  dot_assign_active,
+};
 
-import check.cone_walk.{push_children_rev};
+import check.gen.dot_loop.{collect_loop_gen_exposure};
 
 import check.s3_core.env.{CheckEnv, CheckInputs};
-
-import check.s5a_core.env_ops.{unwrap_annotated_decl};
 
 import diag.text_util.{str_cmp_bytes};
 
@@ -22,15 +28,11 @@ import intern.interner.{StringInterner, SymId, interner_resolve};
 
 import span.types.{Span};
 
-import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_stmt_span};
+import syntax.ast.{AstArena, arena_stmt, arena_stmt_span};
 
-import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.gen.{GenVarUpdate, InitialInfo, LoopSyntaxSummary};
 
-import syntax.ast.expr_ops.{CallArg, Param, RecordField};
-
-import syntax.ast.gen.{InitialInfo, LoopSyntaxSummary, primed_base_name};
-
-import syntax.ast.ids.{ExprId, StmtId};
+import syntax.ast.ids.{ExprId};
 
 import types.arena_node.{TypeId, type_id_eq};
 
@@ -45,6 +47,12 @@ import types.arena_ops_union.{arena_union};
 /// - [summary]: Structural `LoopSyntaxSummary`.
 /// - [body_ty]: Optional evaluated body type.
 /// - [guard_atoms]: Failure atoms bubbled from loop guards.
+/// - [step_var]: Optional loop step variable `t`.
+/// - [loop_name]: Optional enclosing loop binding name.
+/// - [may_zero]: `true` when zero iterations are possible.
+/// - [has_breaks]: `true` when the loop contains at least one `break;`.
+/// - [oob_ty]: `#outOfBounds` atom `TypeId`.
+/// - [skipped_ty]: `#skippedByBreak` atom `TypeId`.
 struct LoopUniformInput {
   id: ExprId,
   body: ExprId,
@@ -52,6 +60,12 @@ struct LoopUniformInput {
   summary: LoopSyntaxSummary,
   body_ty: TypeId | #none,
   guard_atoms: TypeId,
+  step_var: SymId | #none,
+  loop_name: SymId | #none,
+  may_zero: bool,
+  has_breaks: bool,
+  oob_ty: TypeId,
+  skipped_ty: TypeId,
 }
 
 /// Output of [finish_loop_uniform].
@@ -142,20 +156,44 @@ local sort_dedup_field_syms(interner: StringInterner, syms: [SymId]) -> [SymId] 
   }
 }
 
-/// Collects exposed generation variables and non-local step-locals for [loop_in].
+/// Finds the first update span for primed symbol [psym] in [updates], falling back to [fallback].
+local find_primed_update_span(updates: [GenVarUpdate], psym: SymId, fallback: Span) -> Span = loop k {
+  initial .found: Span | #none = #none;
+  while found is #none && k < updates.len;
+  found' = match updates[k] { #outOfBounds -> #none, u -> if u.sym.raw == psym.raw then u.span else #none };
+}.found
+  else #none -> fallback;
+
+/// Collects exposed generation variables (respecting `DotAssign` `.x` / `.x'` markers) and non-local
+/// step-locals for [loop_in].
 local collect_loop_exposed(
   ast: AstArena,
   loop_in: LoopUniformInput,
   lh_set: Set(int),
 ) -> [UnmaskedBindingInfo] {
   init_spans = index_initial_spans(ast, loop_in.summary.initials);
+  dot_exp = if dot_assign_active(ast) then #some(collect_loop_gen_exposure(ast, loop_in.summary)) else #none;
   exp0 = loop i {
     initial .out: [UnmaskedBindingInfo] = [];
     while i < loop_in.summary.gen_vars.len;
     gv = loop_in.summary.gen_vars[i] else #outOfBounds -> SymId(raw: -1);
-    if !lh_set.contains(gv.raw) {
-      sp = init_spans.get(gv.raw) else #notFound -> loop_in.span;
-      out' = out.push(UnmaskedBindingInfo(name: gv, stmt_span: sp, can_prepend_local: false));
+    sp = init_spans.get(gv.raw) else #notFound -> loop_in.span;
+    out' = match dot_exp {
+      #some(exp) -> {
+        o1: [UnmaskedBindingInfo] = if exp.base_exposed.contains(gv.raw) {
+          out.push(UnmaskedBindingInfo(name: gv, stmt_span: sp, can_prepend_local: false))
+        } else { out };
+        match exp.primed_exposed.get(gv.raw) {
+          #notFound -> o1,
+          psym -> {
+            psp = find_primed_update_span(loop_in.summary.gen_updates, psym, sp);
+            o1.push(UnmaskedBindingInfo(name: psym, stmt_span: psp, can_prepend_local: false))
+          },
+        }
+      },
+      #none -> if !lh_set.contains(gv.raw) {
+        out.push(UnmaskedBindingInfo(name: gv, stmt_span: sp, can_prepend_local: false))
+      } else { out },
     };
   }.out;
   loop i {
@@ -219,6 +257,7 @@ finish_loop_uniform(
   inputs: CheckInputs,
   loop_in: LoopUniformInput,
 ) -> LoopUniformOut {
+  _brs = bare_reads_step;
   lh_set = loop i {
     initial .s: Set(int) = Set();
     while i < loop_in.summary.local_hidden.len;
@@ -262,216 +301,55 @@ finish_loop_uniform(
   } else if scan.bare_exprs.len == 0 {
     finalize_empty_loop(e2, t1, loop_in, scan.has_loop_or_stream_effect)
   } else {
-    bare_ty = match scan.bare_exprs[0] { #outOfBounds -> e2.arena.unit, (_, _, bt) -> bt };
-    form: BlockForm = if scan.has_local_bind || lh_set.len > 0 then #maskedBareExpr else #bareExpr;
-    (ar_f, res_ty) = if !type_id_eq(loop_in.guard_atoms, e2.arena.never) {
-      ru = arena_union(e2.arena, [bare_ty, loop_in.guard_atoms]);
-      (ru.arena, ru.id)
-    } else { (e2.arena, bare_ty) };
-    LoopUniformOut(
-      env: e2 with { arena = ar_f },
-      tbl: t1 with { block_forms = t1.block_forms.set(loop_in.id, form) },
-      frame_ty: bare_ty,
-      result_ty: res_ty,
-    )
+    (bare_eid, bare_ty) = match scan.bare_exprs[0] {
+      #outOfBounds -> (#none, e2.arena.unit),
+      (beid, _, bt) -> (beid, bt),
+    };
+    masked = scan.has_local_bind || lh_set.len > 0;
+    finalize_bare_loop(e2, t1, inputs, loop_in, bare_eid, bare_ty, masked)
   }
 }
 
-/// Checks whether any punned call argument in [args] mentions a symbol in [names].
-local args_have_step_pun(args: [CallArg], names: Set(int)) -> bool = loop i {
-  initial .hit = false;
-  while !hit && i < args.len;
-  hit' = match args[i] {
-    #outOfBounds -> false,
-    a -> a.value is #none && match a.label { #none -> false, l -> names.contains(l.raw) },
-  };
-}.hit;
-
-/// Checks whether any punned record field in [fields] mentions a symbol in [names].
-local fields_have_step_pun(fields: [RecordField], names: Set(int)) -> bool = loop i {
-  initial .hit = false;
-  while !hit && i < fields.len;
-  hit' = match fields[i] { #outOfBounds -> false, rf -> rf.value is #none && names.contains(rf.name.raw) };
-}.hit;
-
-/// Checks whether any binding target in [targets] writes a primed generation variable (`x'`).
-local targets_have_primed(interner: StringInterner, targets: [BindTarget]) -> bool = loop i {
-  initial .hit = false;
-  while !hit && i < targets.len;
-  hit' = match targets[i] {
-    #outOfBounds -> false,
-    #name(s) -> primed_base_name(interner, s) is not #none,
-    _ -> false,
-  };
-}.hit;
-
-/// Checks whether a block statement list carries depth-0 loop control/mutation taint.
-local block_has_step_taint(
-  ast: AstArena,
-  interner: StringInterner,
-  stmts: [StmtId],
-  loop_d: int,
-  fn_d: int,
-) -> bool = loop i {
-  initial .hit = false;
-  while !hit && i < stmts.len;
-  sid = stmts[i] else #outOfBounds -> -1;
-  hit' = match arena_stmt(ast, sid) {
-    #break -> loop_d == 0,
-    #push(_) -> loop_d == 0,
-    #emit(_) -> loop_d == 0,
-    #return(_) -> fn_d == 0,
-    #bind(b) -> loop_d == 0 && targets_have_primed(interner, b.targets),
-    #decl(did) -> match arena_decl(ast, unwrap_annotated_decl(ast, did)) {
-      #push(_) -> loop_d == 0,
-      #bind(b) -> loop_d == 0 && targets_have_primed(interner, b.targets),
-      _ -> false,
-    },
-    _ -> false,
-  };
-}.hit;
-
-/// Inserts all non-empty parameter-default expression IDs from [params] into [init_roots].
-local insert_param_defaults(params: [Param], init_roots: Set(int)) -> Set(int) = loop j {
-  initial .s = init_roots;
-  while j < params.len;
-  s' = match params[j] { #outOfBounds -> s, p -> match p.default { #none -> s, d -> s.insert(d) } };
-}.s;
-
-/// Records nested `#function` / `#method` body and parameter-default roots declared in [stmts].
-local collect_block_fn_roots(ast: AstArena, stmts: [StmtId], init_roots: Set(int)) -> Set(int) = loop i {
-  initial .roots = init_roots;
-  while i < stmts.len;
-  sid = stmts[i] else #outOfBounds -> -1;
-  roots' = match arena_stmt(ast, sid) {
-    #decl(did) -> match arena_decl(ast, unwrap_annotated_decl(ast, did)) {
-      #function(f) -> insert_param_defaults(f.params, roots.insert(f.body)),
-      #method(m) -> insert_param_defaults(m.params, roots.insert(m.body)),
-      _ -> roots,
-    },
-    _ -> roots,
-  };
-}.roots;
-
-/// Pushes child expressions of [eid] onto [rest] with updated `(loop_d, fn_d)` depth counters.
-local push_bare_step_children(
-  ast: AstArena,
-  eid: ExprId,
-  loop_d: int,
-  fn_d: int,
-  fn_roots: Set(int),
-  rest: [(ExprId, int, int)],
-) -> [(ExprId, int, int)] = match arena_expr(ast, eid) {
-  #loop(lp) -> rest.push((lp.body, loop_d + 1, fn_d)),
-  #for(fe) -> {
-    s1 = rest.push((fe.body, loop_d + 1, fn_d));
-    s2 = match fe.guard { #none -> s1, g -> s1.push((g, loop_d + 1, fn_d)) };
-    loop j {
-      initial .a = s2;
-      while j < fe.gens.len;
-      a' = match fe.gens[fe.gens.len - 1 - j] { #outOfBounds -> a, g -> a.push((g.iter, loop_d, fn_d)) };
-    }.a
-  },
-  #lambda(lam) -> {
-    s1 = rest.push((lam.body, loop_d, fn_d + 1));
-    loop j {
-      initial .a = s1;
-      while j < lam.params.len;
-      a' = match lam.params[lam.params.len - 1 - j] {
-        #outOfBounds -> a,
-        p -> match p.default { #none -> a, d -> a.push((d, loop_d, fn_d + 1)) },
-      };
-    }.a
-  },
-  _ -> {
-    kids = push_children_rev(ast, eid, []);
-    loop j {
-      initial .a = rest;
-      while j < kids.len;
-      k = kids[j] else #outOfBounds -> -1;
-      next_fn_d = if fn_roots.contains(k) then fn_d + 1 else fn_d;
-      a' = a.push((k, loop_d, next_fn_d));
-    }.a
-  },
-};
-
-/// Returns `true` iff [bare] reads a step-local, the step index, or the loop's own name, or performs depth-0
-/// loop mutation/control (`BareEvalSite::PerStepInStep`) in `O(|bare|)`.
-///
-/// Mirrors `block_check::bare_reads_step`.
-bare_reads_step(
-  ast: AstArena,
-  interner: StringInterner,
-  summary: LoopSyntaxSummary,
-  step_var: SymId | #none,
-  loop_name: SymId | #none,
-  bare: ExprId,
-) -> bool {
-  n0 = loop i {
-    initial .s: Set(int) = Set();
-    while i < summary.step_locals.len;
-    s' = match summary.step_locals[i] { #outOfBounds -> s, sl -> s.insert(sl.name.raw) };
-  }.s;
-  n1 = match step_var { #none -> n0, sv -> n0.insert(sv.raw) };
-  names = match loop_name { #none -> n1, ln -> n1.insert(ln.raw) };
-  ew: [(ExprId, int, int)] = [];
-  loop {
-    initial stk: [(ExprId, int, int)] = [(bare, 0, 0)];
-    initial fn_roots: Set(int) = Set();
-    initial .hit = false;
-    while !hit && stk.len > 0;
-    (rest, item) = stk.pop() else #empty -> (ew, (-1, 0, 0));
-    (eid, loop_d, fn_d) = item;
-    tainted = match arena_expr(ast, eid) {
-      #name(sym) -> names.contains(sym.raw),
-      #mutMethodCall(mmc) -> loop_d == 0 || args_have_step_pun(mmc.args, names),
-      #call(c) -> args_have_step_pun(c.args, names),
-      #methodCall(mc) -> args_have_step_pun(mc.args, names),
-      #withFacet(wf) -> args_have_step_pun(wf.args, names),
-      #record(fs) -> fields_have_step_pun(fs, names),
-      #block(blk) -> block_has_step_taint(ast, interner, blk.stmts, loop_d, fn_d),
-      _ -> false,
-    };
-    if tainted {
-      hit' = true;
-      stk' = rest;
-      fn_roots' = fn_roots;
-    } else {
-      next_roots = match arena_expr(ast, eid) {
-        #block(blk) -> collect_block_fn_roots(ast, blk.stmts, fn_roots),
-        _ -> fn_roots,
-      };
-      fn_roots' = next_roots;
-      stk' = push_bare_step_children(ast, eid, loop_d, fn_d, next_roots, rest);
-    };
-  }.hit
-}
-
-/// Widens a Form 1/3 bare expression exit type with `#outOfBounds` / `#skippedByBreak` when the bare
-/// expression is step-dependent and the loop may execute zero steps or break (`design/03-04 §4.1`, `§4.3`).
-///
-/// Mirrors `block_check::widen_step_dependent_bare`.
-widen_step_dependent_bare(
+/// Finalizes a Form 1/3 bare loop expression, widening step-dependent exits with `#outOfBounds` and
+/// `#skippedByBreak` when applicable.
+local finalize_bare_loop(
   env: CheckEnv,
-  ast: AstArena,
-  interner: StringInterner,
-  summary: LoopSyntaxSummary,
-  step_var: SymId | #none,
-  loop_name: SymId | #none,
-  may_zero: bool,
-  has_breaks: bool,
-  oob_ty: TypeId,
-  skipped_ty: TypeId,
-  bare: ExprId,
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  loop_in: LoopUniformInput,
+  bare_eid: ExprId | #none,
   bare_ty: TypeId,
-) -> (CheckEnv, TypeId) = if !(may_zero || has_breaks)
-  || !bare_reads_step(ast, interner, summary, step_var, loop_name, bare) { (env, bare_ty) } else {
-  p0: [TypeId] = [bare_ty];
-  p1 = if may_zero then p0.push(oob_ty) else p0;
-  parts = if has_breaks then p1.push(skipped_ty) else p1;
-  ru = arena_union(env.arena, parts);
-  (env with { arena = ru.arena }, ru.id)
-};
+  masked: bool,
+) -> LoopUniformOut {
+  form: BlockForm = if masked then #maskedBareExpr else #bareExpr;
+  (e3, exit_ty) = match bare_eid {
+    #none -> (env, bare_ty),
+    bare -> widen_step_dependent_bare(
+      env,
+      inputs.ast,
+      inputs.interner,
+      loop_in.summary,
+      loop_in.step_var,
+      loop_in.loop_name,
+      loop_in.may_zero,
+      loop_in.has_breaks,
+      loop_in.oob_ty,
+      loop_in.skipped_ty,
+      bare,
+      bare_ty,
+    ),
+  };
+  (ar_f, res_ty) = if !type_id_eq(loop_in.guard_atoms, e3.arena.never) {
+    ru = arena_union(e3.arena, [exit_ty, loop_in.guard_atoms]);
+    (ru.arena, ru.id)
+  } else { (e3.arena, exit_ty) };
+  LoopUniformOut(
+    env: e3 with { arena = ar_f },
+    tbl: tbl with { block_forms = tbl.block_forms.set(loop_in.id, form) },
+    frame_ty: bare_ty,
+    result_ty: res_ty,
+  )
+}
 
 /// Applies the uniform four-form rule to a finished `#for` expression.
 ///

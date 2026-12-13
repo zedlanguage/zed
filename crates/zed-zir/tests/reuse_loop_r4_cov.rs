@@ -780,8 +780,31 @@ fn trmc_and_indep_layout_edge_and_negative_coverage() -> TestRes {
         zed_zir::OriginDescriptor::synthetic(),
     ))?;
     let mut tmod = tb.finish();
+    tmod.cryptosafe_funcs.push(nc_fid);
     zed_zir::validate_module(&tmod)?;
     assert!(detect_trmc_candidates(&tmod).is_empty());
+    // Also exercise `ParBool` early-return guard in `detect_trmc_candidates`.
+    let mut pb = zed_zir::ModuleBuilder::new();
+    let (pb_fid, pb_root, _) = pb.begin_function(interner.intern("pb_skip"), &[], true, sp())?;
+    let (br0, _) = pb.create_region(RegionKind::ParBoolBranch, &[])?;
+    let (_, bt0) = pb.emit_const(br0, ConstVal::Bool(true), f_bool(), sp())?;
+    pb.set_region_results(br0, &[bt0])?;
+    let (br1, _) = pb.create_region(RegionKind::ParBoolBranch, &[])?;
+    let (_, bt1) = pb.emit_const(br1, ConstVal::Bool(true), f_bool(), sp())?;
+    pb.set_region_results(br1, &[bt1])?;
+    let (_, pb_out) = pb.emit_par_bool(
+        pb_root,
+        zed_zir::ParBoolOp::And,
+        false,
+        &[],
+        &[br0, br1],
+        f_bool(),
+        sp(),
+    )?;
+    pb.set_region_results(pb_root, &[pb_out])?;
+    pb.set_entry(pb_fid);
+    let pb_mod = pb.finish();
+    assert!(detect_trmc_candidates(&pb_mod).is_empty());
     // Also exercise `lower_trmc_module` validation error path on an invalid module.
     tmod.entry = Some(zed_zir::FuncId(999));
     assert!(lower_trmc_module(&tmod).is_err());

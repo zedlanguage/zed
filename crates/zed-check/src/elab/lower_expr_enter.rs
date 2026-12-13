@@ -125,36 +125,15 @@ fn enter_op_or_coll_expr(
     work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
-    if try_enter_r3_wire_expr(ctx, eid, fact.clone(), span, work, vals)? {
-        return Ok(());
-    }
-    if crate::elab::lower_r7_wire::try_enter_r7_zir_expr(ctx, eid, &expr, &fact, span, work)? {
-        return Ok(());
-    }
-    if let Some(plan) = ctx.typed.remap_plan(eid).cloned() {
-        return enter_remap_op(ctx, eid, plan, expr, fact, span, work);
-    }
-    if let Some(plan) = ctx.typed.join_plan(eid).cloned() {
-        return enter_r3_join(ctx, plan, expr, fact, span, work);
-    }
-    if let Some(plan) = ctx.typed.scan_plan(eid).cloned() {
-        return enter_r3_scan(ctx, eid, plan, expr, fact, span, work);
-    }
-    if let Some(plan) = ctx.typed.streams.get(eid) {
-        return crate::elab::lower_stream::enter_stream_op(ctx, plan, expr, fact, span, work);
-    }
-    if let Some(cop) = ctx.typed.coll_op(eid) {
-        return enter_coll_op(ctx, eid, cop, expr, fact, span, work);
-    }
-    if let Some(plan) = ctx.typed.order_plan(eid).cloned()
-        && enter_r3_order(ctx, plan, expr.clone(), fact.clone(), span, work)?
-    {
-        return Ok(());
+    if let Some(res) = try_enter_planned_expr(ctx, eid, &expr, &fact, span, work, vals) {
+        return res;
     }
     match expr {
         Expr::Unary { op, operand } => {
-            work.push(LowerStep::FinishUnary { op, fact, span });
-            work.push(LowerStep::PopNonTail);
+            work.extend([
+                LowerStep::FinishUnary { op, fact, span },
+                LowerStep::PopNonTail,
+            ]);
             ctx.non_tail_depth += 1;
             work.push(LowerStep::EnterExpr(operand));
             Ok(())
@@ -165,15 +144,17 @@ fn enter_op_or_coll_expr(
                 return Ok(());
             }
             let is_and = op == BinOp::And;
-            work.push(LowerStep::AfterShortCircuitLhs {
-                is_and,
-                rhs,
-                fact,
-                span,
-            });
-            work.push(LowerStep::PopNonTail);
+            work.extend([
+                LowerStep::AfterShortCircuitLhs {
+                    is_and,
+                    rhs,
+                    fact,
+                    span,
+                },
+                LowerStep::PopNonTail,
+                LowerStep::EnterExpr(lhs),
+            ]);
             ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(lhs));
             Ok(())
         }
         Expr::Binary {
@@ -182,11 +163,13 @@ fn enter_op_or_coll_expr(
             rhs,
         } => crate::elab::lower_reduce::enter_zir_reduce(ctx, eid, lhs, rhs, fact, span, work),
         Expr::Binary { op, lhs, rhs } => {
-            work.push(LowerStep::FinishBinary { op, fact, span });
-            work.push(LowerStep::PopNonTail);
+            work.extend([
+                LowerStep::FinishBinary { op, fact, span },
+                LowerStep::PopNonTail,
+                LowerStep::EnterExpr(rhs),
+                LowerStep::EnterExpr(lhs),
+            ]);
             ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(rhs));
-            work.push(LowerStep::EnterExpr(lhs));
             Ok(())
         }
         Expr::Annotated { expr: inner, .. } => {
@@ -202,6 +185,51 @@ fn enter_op_or_coll_expr(
     }
 }
 
+fn bool_res(r: Result<bool, ElabError>) -> Option<Result<(), ElabError>> {
+    match r {
+        Ok(true) => Some(Ok(())),
+        Ok(false) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+
+fn try_enter_planned_expr(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    expr: &Expr,
+    fact: &EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+    vals: &mut Vec<ValueId>,
+) -> Option<Result<(), ElabError>> {
+    let r3 = try_enter_r3_wire_expr(ctx, eid, fact.clone(), span, work, vals);
+    if let Some(r) = bool_res(r3) {
+        return Some(r);
+    }
+    let r7 = crate::elab::lower_r7_wire::try_enter_r7_zir_expr(ctx, eid, expr, fact, span, work);
+    if let Some(r) = bool_res(r7) {
+        return Some(r);
+    }
+    let (e, f) = (expr.clone(), fact.clone());
+    if let Some(p) = ctx.typed.remap_plan(eid).cloned() {
+        Some(enter_remap_op(ctx, eid, p, e, f, span, work))
+    } else if let Some(p) = ctx.typed.join_plan(eid).cloned() {
+        Some(enter_r3_join(ctx, p, e, f, span, work))
+    } else if let Some(p) = ctx.typed.scan_plan(eid).cloned() {
+        Some(enter_r3_scan(ctx, eid, p, e, f, span, work))
+    } else if let Some(p) = ctx.typed.streams.get(eid) {
+        Some(crate::elab::lower_stream::enter_stream_op(
+            ctx, p, e, f, span, work,
+        ))
+    } else if let Some(cop) = ctx.typed.coll_op(eid) {
+        Some(enter_coll_op(ctx, eid, cop, e, f, span, work))
+    } else if let Some(p) = ctx.typed.order_plan(eid).cloned() {
+        bool_res(enter_r3_order(ctx, p, e, f, span, work))
+    } else {
+        None
+    }
+}
+
 fn enter_coll_or_is_expr(
     ctx: &mut ZirLowerer<'_>,
     eid: ExprId,
@@ -211,41 +239,23 @@ fn enter_coll_or_is_expr(
     work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
+    let is_array = matches!(expr, Expr::Array(_));
     match expr {
-        Expr::Tuple(items) => {
-            if items.is_empty() {
-                let v = ctx.emit_const(
-                    ctx.cur_region,
-                    ConstVal::Unit,
-                    EdgeFact::typed(ZirType::Unit),
-                    span,
-                );
-                vals.push(v);
-            } else {
-                work.push(LowerStep::FinishTuple {
-                    count: items.len(),
-                    fact,
-                    span,
-                });
-                work.push(LowerStep::PopNonTail);
-                ctx.non_tail_depth += 1;
-                for &it in items.iter().rev() {
-                    work.push(LowerStep::EnterExpr(it));
-                }
-            }
+        Expr::Tuple(items) if items.is_empty() => {
+            let unit = EdgeFact::typed(ZirType::Unit);
+            vals.push(ctx.emit_const(ctx.cur_region, ConstVal::Unit, unit, span));
             Ok(())
         }
-        Expr::Array(items) => {
-            work.push(LowerStep::FinishArray {
-                count: items.len(),
-                fact,
-                span,
-            });
-            work.push(LowerStep::PopNonTail);
+        Expr::Tuple(items) | Expr::Array(items) => {
+            let count = items.len();
+            let step = if is_array {
+                LowerStep::FinishArray { count, fact, span }
+            } else {
+                LowerStep::FinishTuple { count, fact, span }
+            };
+            work.extend([step, LowerStep::PopNonTail]);
             ctx.non_tail_depth += 1;
-            for &it in items.iter().rev() {
-                work.push(LowerStep::EnterExpr(it));
-            }
+            work.extend(items.iter().rev().copied().map(LowerStep::EnterExpr));
             Ok(())
         }
         Expr::Record(fields) => enter_record_lit(ctx, eid, &fields, fact, span, work),
@@ -257,15 +267,15 @@ fn enter_coll_or_is_expr(
             expr: target,
             negated,
             ty,
-        } => enter_is_expr(ctx, eid, target, negated, ty, fact, span, work),
+        } => enter_is_expr(ctx, eid, (target, negated, ty), fact, span, work),
         Expr::Range { start, kind, end } => {
-            work.push(LowerStep::Coll(CollStep::Range {
+            let step = LowerStep::Coll(CollStep::Range {
                 inclusive: kind == RangeKind::Through,
                 has_end: end.is_some(),
                 fact,
                 span,
-            }));
-            work.push(LowerStep::PopNonTail);
+            });
+            work.extend([step, LowerStep::PopNonTail]);
             ctx.non_tail_depth += 1;
             if let Some(e) = end {
                 work.push(LowerStep::EnterExpr(e));
@@ -277,16 +287,10 @@ fn enter_coll_or_is_expr(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "lowering `is` passes the enclosing expression id, target, negation, type, fact, and span"
-)]
 fn enter_is_expr(
     ctx: &mut ZirLowerer<'_>,
     eid: ExprId,
-    target: ExprId,
-    negated: bool,
-    ty: zed_syntax::ast::TypeId,
+    (target, negated, ty): (ExprId, bool, zed_syntax::ast::TypeId),
     fact: EdgeFact,
     span: Span,
     work: &mut Vec<LowerStep>,
@@ -298,15 +302,14 @@ fn enter_is_expr(
             span,
         });
     };
-    work.push(LowerStep::FinishIs {
+    let step = LowerStep::FinishIs {
         negated,
         kind,
         fact,
         span,
-    });
-    work.push(LowerStep::PopNonTail);
+    };
+    work.extend([step, LowerStep::PopNonTail, LowerStep::EnterExpr(target)]);
     ctx.non_tail_depth += 1;
-    work.push(LowerStep::EnterExpr(target));
     Ok(())
 }
 
@@ -350,20 +353,12 @@ fn enter_ctrl_or_call_expr(
         }
         Expr::Call { callee, args } => enter_call(ctx, eid, callee, &args, fact, span, work),
         Expr::MethodCall { receiver, args, .. } => {
-            if ctx.typed.rec_fold_plan(eid).is_some() || ctx.typed.rec_map_plan(eid).is_some() {
-                return Err(ElabError::UnsupportedExpr {
-                    kind: "recursive .fold/.map outside generation-aware lowering",
-                    span,
-                });
-            }
-            enter_selected_call(ctx, eid, Some(receiver), &args, fact, span, work)
+            enter_method_call(ctx, eid, receiver, &args, fact, span, work)
         }
-        Expr::MutMethodCall { .. } => crate::elab::lower_mut_method::enter_zir_mut_method(
-            ctx,
-            eid,
-            crate::elab::lower_mut_method::ZirMutMode::ExprOnly,
-            work,
-        ),
+        Expr::MutMethodCall { .. } => {
+            let mode = crate::elab::lower_mut_method::ZirMutMode::ExprOnly;
+            crate::elab::lower_mut_method::enter_zir_mut_method(ctx, eid, mode, work)
+        }
         Expr::InfixCall { lhs, rhs, .. } => enter_infix_call(ctx, eid, lhs, rhs, fact, span, work),
         Expr::Else { expr: base, arms } => {
             work.push(LowerStep::EnterElse {
@@ -393,6 +388,24 @@ fn enter_ctrl_or_call_expr(
             span,
         }),
     }
+}
+
+fn enter_method_call(
+    ctx: &mut ZirLowerer<'_>,
+    eid: ExprId,
+    receiver: ExprId,
+    args: &[CallArg],
+    fact: EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) -> Result<(), ElabError> {
+    if ctx.typed.rec_fold_plan(eid).is_some() || ctx.typed.rec_map_plan(eid).is_some() {
+        return Err(ElabError::UnsupportedExpr {
+            kind: "recursive .fold/.map outside generation-aware lowering",
+            span,
+        });
+    }
+    enter_selected_call(ctx, eid, Some(receiver), args, fact, span, work)
 }
 
 fn enter_infix_call(

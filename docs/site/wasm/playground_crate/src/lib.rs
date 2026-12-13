@@ -42,7 +42,6 @@ pub fn evaluate_source(source: &str, execute: bool) -> String {
         allow_intrinsic_decls: false,
         trusted_prelude_start: prepared.trusted_prelude_start,
     };
-
     let mut staged = match compile_unit_interleaved_with_mode(
         file_id,
         &prepared.effective,
@@ -54,26 +53,12 @@ pub fn evaluate_source(source: &str, execute: bool) -> String {
         Ok(s) => s,
         Err(e) => return json::encode_error(&format!("Stage error: {e}"), &[], Some(&sources)),
     };
-
     let mut diags = collect_diagnostics(&staged, &interner, user_len);
-    if !diags.has_errors() && source.contains("@erased") {
-        let er = check_unit_erased(&staged.parsed.arena, &staged.parsed.top_decls, &interner);
-        if !er.is_ok() {
-            for r in er.refusals {
-                diags.push(DiagDoc::error(
-                    "E_ERASED_FLOW",
-                    Span::synthetic(),
-                    format!("{r:?}"),
-                ));
-            }
-        }
-    }
-
+    append_erased_diags(source, &staged, &interner, &mut diags);
     if diags.has_errors() {
         let rendered = render_plain_batch(diags.as_slice(), &sources);
         return json::encode_error(&rendered, diags.as_slice(), Some(&sources));
     }
-
     if let Err(e) = ad::lower_staged_ad(&mut staged, &interner) {
         return json::encode_error(
             &format!("AD lowering error: {e}"),
@@ -81,7 +66,6 @@ pub fn evaluate_source(source: &str, execute: bool) -> String {
             Some(&sources),
         );
     }
-
     let inlays = collect_top_inlays(&staged, &interner, user_len);
     if !execute {
         return json::encode_success(
@@ -93,61 +77,130 @@ pub fn evaluate_source(source: &str, execute: bool) -> String {
             &interner,
         );
     }
+    execute_staged_main(&staged, &mut interner, &inlays, &diags, &sources)
+}
 
+fn append_erased_diags(
+    source: &str,
+    staged: &zed_stage::StagedUnit,
+    interner: &Interner,
+    diags: &mut DiagBag,
+) {
+    if !diags.has_errors() && source.contains("@erased") {
+        let er = check_unit_erased(&staged.parsed.arena, &staged.parsed.top_decls, interner);
+        if !er.is_ok() {
+            for r in er.refusals {
+                diags.push(DiagDoc::error(
+                    "E_ERASED_FLOW",
+                    Span::synthetic(),
+                    format!("{r:?}"),
+                ));
+            }
+        }
+    }
+}
+
+fn build_main_args_record(interner: &mut Interner) -> Value {
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        interner.intern("args"),
+        Value::Tuple(vec![Value::Str("playground".to_owned())]),
+    );
+    fields.insert(interner.intern("env"), Value::Family(BTreeMap::new()));
+    fields.insert(interner.intern("stderr"), Value::Tuple(Vec::new()));
+    fields.insert(interner.intern("stdin"), Value::Tuple(Vec::new()));
+    fields.insert(interner.intern("stdout"), Value::Tuple(Vec::new()));
+    Value::Record(fields)
+}
+
+fn execute_staged_main(
+    staged: &zed_stage::StagedUnit,
+    interner: &mut Interner,
+    inlays: &[String],
+    diags: &DiagBag,
+    sources: &SourceMap,
+) -> String {
     let Some(main_sym) = interner.get("main") else {
         return json::encode_error(
             "Define a `main() { ... }` function to run this program.",
             diags.as_slice(),
-            Some(&sources),
+            Some(sources),
         );
     };
-
     let Some(elab) = staged.elaborated.as_ref() else {
         return json::encode_error(
             "Program checked cleanly but produced no executable body.",
             diags.as_slice(),
-            Some(&sources),
+            Some(sources),
         );
     };
-
-    let Some((main_def, fn_sym)) = elab
-        .kernel
-        .functions
-        .iter()
-        .find_map(|&(n, d, s)| (n == main_sym).then_some((d, s)))
-    else {
+    let Some((fn_sym, main_arity)) = resolve_main_entry(elab, main_sym) else {
         return json::encode_error(
             "Define a `main()` or `main(m: MainArgs)` function to run this program.",
             diags.as_slice(),
-            Some(&sources),
+            Some(sources),
         );
     };
+    let mut ports = MemoryPorts::new();
+    KernelOracle::register_stdio_outputs(&mut ports, interner);
+    let stdout_sym = interner.intern("stdout");
+    let atoms = BuiltinAtoms::from_interner(interner);
+    let (arena, body) = build_main_call_term(elab, fn_sym, main_arity, interner);
+    let cfg = EvalConfig {
+        fuel: Some(PLAYGROUND_FUEL_BUDGET),
+        fix_schedule: FixSchedule::Pull,
+    };
+    let val = match EvalSession::new(&arena, BTreeMap::new(), &mut ports, atoms, cfg)
+        .with_interner(interner)
+        .eval(body)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return json::encode_error(
+                &format!("Runtime evaluation stopped: {e}"),
+                diags.as_slice(),
+                Some(sources),
+            );
+        }
+    };
+    let mut stdout = String::new();
+    for entry in ports.output_entries(stdout_sym) {
+        match &entry.value {
+            Value::Str(s) => stdout.push_str(s),
+            other => stdout.push_str(&json::format_surface(other, interner)),
+        }
+    }
+    json::encode_success(&val, &stdout, inlays, diags.as_slice(), sources, interner)
+}
 
+fn resolve_main_entry(
+    elab: &zed_check::elab::ElaboratedUnit,
+    main_sym: zed_intern::SymId,
+) -> Option<(zed_intern::SymId, usize)> {
+    let (main_def, fn_sym) = elab
+        .kernel
+        .functions
+        .iter()
+        .find_map(|&(n, d, s)| (n == main_sym).then_some((d, s)))?;
     let main_arity = elab
         .func_ids
         .get(main_def)
         .and_then(|&fid| elab.module.funcs.get(fid))
         .and_then(|f| elab.module.regions.get(f.body))
         .map_or(0, |r| r.params.len());
+    Some((fn_sym, main_arity))
+}
 
-    let mut ports = MemoryPorts::new();
-    KernelOracle::register_stdio_outputs(&mut ports, &mut interner);
-    let stdout_sym = interner.intern("stdout");
-    let atoms = BuiltinAtoms::from_interner(&mut interner);
-
+fn build_main_call_term(
+    elab: &zed_check::elab::ElaboratedUnit,
+    fn_sym: zed_intern::SymId,
+    main_arity: usize,
+    interner: &mut Interner,
+) -> (zed_kernel::TermArena, zed_kernel::TermId) {
     let mut arena = elab.kernel.arena.clone();
     let callee = arena.alloc(Term::Var(fn_sym));
     let args = if main_arity == 1 {
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            interner.intern("args"),
-            Value::Tuple(vec![Value::Str("playground".to_owned())]),
-        );
-        fields.insert(interner.intern("env"), Value::Family(BTreeMap::new()));
-        fields.insert(interner.intern("stderr"), Value::Tuple(Vec::new()));
-        fields.insert(interner.intern("stdin"), Value::Tuple(Vec::new()));
-        fields.insert(interner.intern("stdout"), Value::Tuple(Vec::new()));
-        vec![arena.alloc(Term::Lit(Value::Record(fields)))]
+        vec![arena.alloc(Term::Lit(build_main_args_record(interner)))]
     } else {
         Vec::new()
     };
@@ -159,41 +212,7 @@ pub fn evaluate_source(source: &str, execute: bool) -> String {
             body,
         });
     }
-
-    let cfg = EvalConfig {
-        fuel: Some(PLAYGROUND_FUEL_BUDGET),
-        fix_schedule: FixSchedule::Pull,
-    };
-    let val = match EvalSession::new(&arena, BTreeMap::new(), &mut ports, atoms, cfg)
-        .with_interner(&interner)
-        .eval(body)
-    {
-        Ok(v) => v,
-        Err(e) => {
-            return json::encode_error(
-                &format!("Runtime evaluation stopped: {e}"),
-                diags.as_slice(),
-                Some(&sources),
-            );
-        }
-    };
-
-    let mut stdout = String::new();
-    for entry in ports.output_entries(stdout_sym) {
-        match &entry.value {
-            Value::Str(s) => stdout.push_str(s),
-            other => stdout.push_str(&json::format_surface(other, &interner)),
-        }
-    }
-
-    json::encode_success(
-        &val,
-        &stdout,
-        &inlays,
-        diags.as_slice(),
-        &sources,
-        &interner,
-    )
+    (arena, body)
 }
 
 /// Formats arbitrary Zed source code canonically (`SyntaxMode::DotAssign`).

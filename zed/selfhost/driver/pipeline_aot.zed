@@ -1,6 +1,10 @@
 //! Standalone native ELF AOT build configuration, hygiene audit, and linking helpers for `pipeline`.
 //!
-//! Mirrors: crates/zed-driver/src/pipeline_aot.rs
+//! Mirrors: crates/zed-driver/src/pipeline_aot.rs, crates/zed-driver/src/pure_zed_be.rs
+//!
+//! Mirrors: crates/zed-driver/src/pure_zed_be/arm64.rs, crates/zed-driver/src/pure_zed_be/cache.rs
+//!
+//! Mirrors: crates/zed-driver/src/pure_zed_be/link.rs
 
 import driver.agent_elf.{verify_standalone_aot_hygiene_bytes};
 

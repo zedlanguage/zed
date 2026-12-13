@@ -39,7 +39,7 @@ import syntax.parser.wire.{parse_hooks};
 /// - [errors]: All lexical and syntactic errors, lexical errors first.
 struct ParseOutput { arena: AstArena, top_decls: [DeclId], errors: [SyntaxError] }
 
-/// Parses a complete Zed compilation unit in `#legacy` mode.
+/// Parses a complete Zed compilation unit in `#dotAssign` mode.
 ///
 /// Mirrors `parser::parse_module`.
 ///
@@ -51,7 +51,7 @@ struct ParseOutput { arena: AstArena, top_decls: [DeclId], errors: [SyntaxError]
 /// ## Returns
 /// The interner and the parse output.
 parse_module(file: FileId, source: Utf8String, it: StringInterner) -> (StringInterner, ParseOutput) {
-  parse_module_with_mode(file, source, it, #legacy)
+  parse_module_with_mode(file, source, it, #dotAssign)
 }
 
 /// Parses a complete Zed compilation unit in an explicit syntax mode.
@@ -103,7 +103,7 @@ parse_module_with_prelude(
     while !at_eof(q);
     q_step = match prelude_start {
       #none -> q,
-      off -> if current(q).span.start.raw >= off then q with { mode = #legacy } else q,
+      off -> if current(q).span.start.raw >= off then q with { mode = #dotAssign } else q,
     };
     before = q_step.pos;
     // Bind the tuple first: a destructuring call in a loop body runs once per binder.
@@ -122,7 +122,7 @@ parse_module_with_prelude(
   (q.interner, ParseOutput(arena: q.arena, top_decls: r.top_decls, errors: q.errors))
 }
 
-/// Parses a single Zed expression in `#legacy` mode.
+/// Parses a single Zed expression in `#dotAssign` mode.
 ///
 /// Mirrors `parser::parse_expr`.
 ///
@@ -138,7 +138,7 @@ parse_expr(file: FileId, source: Utf8String, it: StringInterner) -> (
   AstArena,
   ExprId,
   [SyntaxError],
-) = parse_expr_with_mode(file, source, it, #legacy);
+) = parse_expr_with_mode(file, source, it, #dotAssign);
 
 /// Reports an unexpected token when input remains after a complete parse.
 ///
@@ -183,7 +183,7 @@ parse_expr_with_mode(file: FileId, source: Utf8String, it: StringInterner, mode:
   (p3.interner, p3.arena, expr_id, p3.errors)
 }
 
-/// Parses a single Zed type expression in `#legacy` mode.
+/// Parses a single Zed type expression in `#dotAssign` mode.
 ///
 /// Mirrors `parser::parse_type`. Input left after the type is reported once.
 ///
@@ -209,7 +209,7 @@ parse_type(file: FileId, source: Utf8String, it: StringInterner) -> (
   (p3.interner, p3.arena, ty_id, p3.errors)
 }
 
-/// Parses a single Zed pattern in `#legacy` mode.
+/// Parses a single Zed pattern in `#dotAssign` mode.
 ///
 /// Mirrors `parser::parse_pat`. Input left after the pattern is reported once.
 ///

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use zed_diag::DiagBag;
 use zed_hash::Digest;
-use zed_intern::{Interner, SymId};
+use zed_intern::Interner;
 use zed_resolve::{
     GrantPolicy, PackageManifest, PinMismatch, PreludeConfig, ResolvedWorkspace, UnitGraph, UnitId,
     WorkspaceUnitInput, canonical_import_cycles, compute_unit_export_address,
@@ -25,7 +25,7 @@ use crate::workspace_diags::{
 };
 use crate::workspace_ext::{
     LIBZED_PKG_NAME, WorkspaceGrantCtx, canonicalize_import_segs, check_workspace_all_grants,
-    expected_dep_display, resolve_dep_unit_file, rewrite_import_spec,
+    expected_dep_display, resolve_dep_unit_file_for_pkg, rewrite_import_spec,
 };
 use crate::workspace_fs::{
     compute_entry_unit_path, discover_all_zed_units, effective_workspace_mode, load_root_manifest,
@@ -37,18 +37,20 @@ use crate::{DriverError, io_err};
 /// Configuration controlling multi-unit loading, capability grants, and pin checks.
 #[derive(Clone, Copy, Debug)]
 pub struct PackageConfig {
-    /// Maximum heartbeat workers preparing disjoint resolved units.
+    /// Parallel worker threads for multi-unit link/compile stages.
     pub link_workers: usize,
-    /// Staging work and memory bounds for downstream compilation.
+    /// Resource limits enforced on staged compile-time execution.
     pub stage_limits: StageLimits,
-    /// When `true`, requires every reachable import and lockfile entry to be pinned and valid.
+    /// When `true`, verify manifest pin digests against loaded units.
     pub verify_pins: bool,
-    /// Capability grant enforcement policy across loaded units (`AllNonPrelude` by default).
+    /// Capability grant enforcement policy across package boundaries.
     pub grant_policy: GrantPolicy,
-    /// Surface syntax mode (`DotAssign` by default, or `Legacy`).
+    /// Surface syntax mode (`DotAssign` by default).
     pub syntax_mode: SyntaxMode,
-    /// Middle-end optimization level for the linked unit (`Release` by default).
+    /// Middle-end optimization level.
     pub middle_end: crate::MiddleEndLevel,
+    /// Ignore `ZED_LIBZED_DIR` env override when resolving `libzed` packages.
+    pub ignore_env_libzed: bool,
 }
 
 impl Default for PackageConfig {
@@ -60,6 +62,7 @@ impl Default for PackageConfig {
             grant_policy: GrantPolicy::AllNonPrelude,
             syntax_mode: SyntaxMode::DotAssign,
             middle_end: crate::MiddleEndLevel::default(),
+            ignore_env_libzed: false,
         }
     }
 }
@@ -148,7 +151,7 @@ struct LoaderState<'a> {
     diagnostics: DiagBag,
     overlays: &'a BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
-    syntax_mode: SyntaxMode,
+    config: &'a PackageConfig,
     root_is_libzed: bool,
 }
 
@@ -170,7 +173,6 @@ pub(crate) fn load_workspace_with_overlays_opts(
 ) -> Result<LoadedWorkspace, DriverError> {
     let abs_entry = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
     let mut st = new_loader_state(&abs_entry, config, overlays, allow_test_harness);
-
     let (manifest, manifest_file_id, manifest_source) = load_root_manifest(
         st.package_root.as_deref(),
         &mut st.sources,
@@ -178,14 +180,12 @@ pub(crate) fn load_workspace_with_overlays_opts(
     )?;
     st.root_is_libzed =
         manifest.as_ref().and_then(|m| m.cprefix.as_deref()) == Some(LIBZED_PKG_NAME);
-
     let entry_path = compute_entry_unit_path(st.package_root.as_deref(), &abs_entry);
     let entry_unit = register_and_load_unit(&entry_path, &abs_entry, false, &mut st)?;
     let mut queue = VecDeque::from([(entry_path, false)]);
     let missing_prelude = enqueue_manifest_prelude(manifest.as_ref(), &mut st, &mut queue)?;
     let missing_count = missing_prelude + discover_transitive_units(&mut st, &mut queue)?;
     let cycle_graph = populate_import_graphs(&mut st, entry_unit);
-
     let cycles = canonical_import_cycles(&cycle_graph, &st.interner);
     st.diagnostics
         .extend_docs(cycles.iter().map(|r| import_cycle_to_doc(r, &st.interner)));
@@ -212,7 +212,7 @@ pub(crate) fn load_workspace_with_overlays_opts(
         &mut st.diagnostics,
     )?;
     st.diagnostics.sort_and_dedup();
-    let syntax_mode = effective_workspace_mode(st.syntax_mode, &st.units);
+    let syntax_mode = effective_workspace_mode(st.config.syntax_mode, &st.units);
     Ok(LoadedWorkspace {
         package_root: st.package_root,
         manifest,
@@ -235,7 +235,7 @@ pub(crate) fn load_workspace_with_overlays_opts(
 
 fn new_loader_state<'a>(
     abs_entry: &Path,
-    config: &PackageConfig,
+    config: &'a PackageConfig,
     overlays: &'a BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
 ) -> LoaderState<'a> {
@@ -251,7 +251,7 @@ fn new_loader_state<'a>(
         diagnostics: DiagBag::new(),
         overlays,
         allow_test_harness,
-        syntax_mode: config.syntax_mode,
+        config,
         root_is_libzed: false,
     }
 }
@@ -339,17 +339,15 @@ fn discover_transitive_units(
             if st.loaded_by_dotted.contains_key(&dep_dotted) {
                 continue;
             }
-            let Some(dep_file) = resolve_dep_unit_file(&root, &dep_segs) else {
+            let Some(dep_file) =
+                resolve_dep_unit_file_for_pkg(&root, &dep_segs, st.config.ignore_env_libzed)
+            else {
                 if missing_reported.insert((dep_dotted.clone(), spec.span)) {
                     let avail =
                         available_cache.get_or_insert_with(|| discover_all_zed_units(&root));
                     let expected = expected_dep_display(&root, &dep_segs);
-                    st.diagnostics.push(missing_unit_file_doc(
-                        &dep_dotted,
-                        &expected,
-                        spec.span,
-                        avail,
-                    ));
+                    let doc = missing_unit_file_doc(&dep_dotted, &expected, spec.span, avail);
+                    st.diagnostics.push(doc);
                 }
                 continue;
             };
@@ -436,27 +434,31 @@ fn register_and_load_unit(
     st: &mut LoaderState<'_>,
 ) -> Result<UnitId, DriverError> {
     let canon = fs::canonicalize(disk_path).unwrap_or_else(|_| disk_path.to_path_buf());
-    let source = match st
+    let source = st
         .overlays
         .get(&canon)
         .or_else(|| st.overlays.get(disk_path))
-    {
-        Some(text) => text.clone(),
-        None => fs::read_to_string(disk_path).map_err(io_err)?,
-    };
+        .cloned()
+        .map_or_else(|| fs::read_to_string(disk_path).map_err(io_err), Ok)?;
     let file_id = st
         .sources
         .add_file_raw(disk_path.display().to_string(), &source)
         .map_err(io_err)?;
     let is_lz = st.root_is_libzed || segs.first().map(String::as_str) == Some(LIBZED_PKG_NAME);
-    let parsed =
-        parse_unit_with_libzed_compat(file_id, &source, st.syntax_mode, is_lz, &mut st.interner);
+    let parsed = parse_unit_with_libzed_compat(
+        file_id,
+        &source,
+        st.config.syntax_mode,
+        is_lz,
+        &mut st.interner,
+    );
     st.diagnostics
         .extend_docs(syntax_errors_to_docs(&parsed.errors));
     let export_address =
         compute_unit_export_address(&parsed.arena, &parsed.top_decls, &st.interner);
-    let sym_path: Vec<SymId> = segs.iter().map(|s| st.interner.intern(s)).collect();
-    let uid = st.graph.add_unit(sym_path);
+    let uid = st
+        .graph
+        .add_unit(segs.iter().map(|s| st.interner.intern(s)).collect());
     let dotted = segs.join(".");
     st.loaded_by_dotted.insert(dotted.clone(), uid);
 

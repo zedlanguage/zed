@@ -180,7 +180,22 @@ extract_position(doc: JsonDoc, pos_id: int | #none) -> (int, int) | #none = matc
 write_semantic_capabilities(w: JsonWriter) -> JsonWriter {
   w0a = jw_field_bool(jw_field_bool(w, "hoverProvider", true), "definitionProvider", true);
   w0 = jw_field_bool(w0a, "inlayHintProvider", true);
-  w1a = jw_begin_field_obj(jw_begin_field_obj(w0, "semanticTokensProvider"), "legend");
+  w0c = jw_end_obj(
+    jw_field_bool(
+      jw_end_arr(
+        jw_str_val(
+          jw_str_val(
+            jw_begin_field_arr(jw_begin_field_obj(w0, "completionProvider"), "triggerCharacters"),
+            ".",
+          ),
+          "?",
+        ),
+      ),
+      "resolveProvider",
+      false,
+    ),
+  );
+  w1a = jw_begin_field_obj(jw_begin_field_obj(w0c, "semanticTokensProvider"), "legend");
   w1 = jw_begin_field_arr(w1a, "tokenTypes");
   tts = semantic_token_types();
   w2 = loop i {

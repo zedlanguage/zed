@@ -106,8 +106,8 @@ const STAGED_PKGS: [&str; 13] = [
     "resolve", "zir", "kernel",
 ];
 
-/// Exact 75 Rust production modules belonging to Shard 5A (`crates/zed-check/src/`).
-const EXPECTED_S5A_MIRRORS: [&str; 75] = [
+/// Exact 77 Rust production modules belonging to Shard 5A (`crates/zed-check/src/`).
+const EXPECTED_S5A_MIRRORS: [&str; 77] = [
     "crates/zed-check/src/ad.rs",
     "crates/zed-check/src/ad/check.rs",
     "crates/zed-check/src/ad/surface.rs",
@@ -155,6 +155,8 @@ const EXPECTED_S5A_MIRRORS: [&str; 75] = [
     "crates/zed-check/src/facet_wire/families.rs",
     "crates/zed-check/src/facet_wire/shapes.rs",
     "crates/zed-check/src/facet_wire/units_lower.rs",
+    "crates/zed-check/src/facet_wire/units_lower/ho_fn.rs",
+    "crates/zed-check/src/facet_wire/units_lower/ho_fn_sub.rs",
     "crates/zed-check/src/facet_wire/units_lower/plan.rs",
     "crates/zed-check/src/facet_wire/units_lower/rewrites.rs",
     "crates/zed-check/src/facet_wire/units_lower/sigs.rs",
@@ -489,7 +491,7 @@ fn selfhost_check_s5a_exact_75_mirrors_and_100pct_reachability() -> TestRes {
         missing.is_empty(),
         "missing Shard 5A mirror targets: {missing:?}"
     );
-    assert_eq!(mirrored_mods.len(), 75);
+    assert_eq!(mirrored_mods.len(), EXPECTED_S5A_MIRRORS.len());
 
     for root in ["check.shard5a", "check.tests_s5a.probe_infer"] {
         let mut seen: BTreeSet<String> = BTreeSet::new();

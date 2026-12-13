@@ -1,6 +1,6 @@
 //! Iterative AST kink-primitive (`abs`/`min`/`max`) reachability scan for `check.ad.wire` (`R6-02b`).
 //!
-//! Helper split from `check.ad.wire_rules` (covering `crates/zed-check/src/ad/wire_rules.rs` kink rules).
+//! Helper split from `check.ad.wire_rules` (Mirrors: crates/zed-check/src/ad/wire_rules.rs#kinks).
 
 import check.ad.wire_types.{AdTarget};
 

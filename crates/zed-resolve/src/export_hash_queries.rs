@@ -19,6 +19,15 @@ use crate::lookup::ResolvedUnit;
 use crate::model::{DefId, DefKind, Namespace, Resolution, UnitId};
 use crate::units::ImportTarget;
 
+struct QueryCtx<'a> {
+    arena: &'a AstArena,
+    resolved: &'a ResolvedUnit,
+    interner: &'a StringInterner,
+    unit_names: &'a FastHashMap<UnitId, String>,
+    alias_to_unit: &'a FastHashMap<SymId, Vec<String>>,
+    wildcard_units: &'a [String],
+}
+
 /// Extracts exact resolved outgoing `(target_unit, symbol_name, Namespace) -> DefFingerprint`
 /// queries from a resolved unit in strictly `O((E + T + P + Q) log Q)` time.
 #[must_use]
@@ -44,24 +53,16 @@ pub fn extract_unit_symbol_queries<'a>(
         &mut keys,
     );
     collect_resolved_def_queries(resolved, interner, unit_names, &mut keys);
-    collect_ast_expr_queries(
+    let qctx = QueryCtx {
         arena,
         resolved,
         interner,
         unit_names,
-        &alias_to_unit,
-        &whole_unit_targets,
+        alias_to_unit: &alias_to_unit,
         wildcard_units,
-        &mut keys,
-    );
-    collect_type_pat_stmt_queries(
-        arena,
-        resolved,
-        interner,
-        &alias_to_unit,
-        wildcard_units,
-        &mut keys,
-    );
+    };
+    collect_ast_expr_queries(&qctx, &whole_unit_targets, &mut keys);
+    collect_type_pat_stmt_queries(&qctx, &mut keys);
 
     let absent = DefFingerprint::absent();
     let entries = keys
@@ -153,30 +154,20 @@ fn collect_resolved_def_queries(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "collects resolved qualified, UFCS, punned, and wildcard expression queries in one pass"
-)]
 fn collect_ast_expr_queries(
-    arena: &AstArena,
-    resolved: &ResolvedUnit,
-    interner: &StringInterner,
-    unit_names: &FastHashMap<UnitId, String>,
-    alias_to_unit: &FastHashMap<SymId, Vec<String>>,
+    q: &QueryCtx<'_>,
     whole_unit_targets: &BTreeSet<String>,
-    wildcard_units: &[String],
     keys: &mut BTreeSet<SymbolQueryKey>,
 ) {
     let mut ufcs_targets: Vec<&str> = whole_unit_targets.iter().map(String::as_str).collect();
-    for w in wildcard_units {
+    for w in q.wildcard_units {
         if !whole_unit_targets.contains(w) {
             ufcs_targets.push(w.as_str());
         }
     }
-
-    for raw in 0..arena.expr_count() {
+    for raw in 0..q.arena.expr_count() {
         let eid = ExprId(u32::try_from(raw).unwrap_or(u32::MAX));
-        let Some(expr) = arena.expr(eid) else {
+        let Some(expr) = q.arena.expr(eid) else {
             continue;
         };
         match expr {
@@ -192,175 +183,126 @@ fn collect_ast_expr_queries(
                 method: field,
                 ..
             } => {
-                let member = interner.resolve_or_empty(*field);
-                if let Some(Resolution::UnitQual(uid)) = resolved.expr_resolution(*receiver) {
-                    if let Some(target_u) = unit_names.get(uid) {
-                        push_key(keys, target_u, member, Namespace::Value);
-                    } else if let Some(units) =
-                        qualified_receiver_units(arena, *receiver, alias_to_unit)
-                    {
-                        for u in units {
-                            push_key(keys, u, member, Namespace::Value);
-                        }
-                    }
-                } else {
-                    for &u in &ufcs_targets {
-                        push_key(keys, u, member, Namespace::Value);
-                    }
-                }
+                record_member_access_query(q, &ufcs_targets, *receiver, *field, keys);
                 if let Expr::MethodCall { args, .. } | Expr::MutMethodCall { args, .. } = expr {
-                    record_punned_call_args(eid, args, resolved, interner, wildcard_units, keys);
+                    record_punned_call_args(q, eid, args, keys);
                 }
             }
-            Expr::Call { args, .. } => {
-                record_punned_call_args(eid, args, resolved, interner, wildcard_units, keys);
-            }
-            Expr::Record(fields) if !wildcard_units.is_empty() => {
+            Expr::Call { args, .. } => record_punned_call_args(q, eid, args, keys),
+            Expr::Record(fields) if !q.wildcard_units.is_empty() => {
                 for (idx, field) in fields.iter().enumerate() {
                     if field.value.is_none()
                         && !is_strictly_local_resolution(
-                            resolved,
-                            resolved.record_field_pun_resolution(eid, idx),
+                            q.resolved,
+                            q.resolved.record_field_pun_resolution(eid, idx),
                         )
                     {
-                        let s = interner.resolve_or_empty(field.name);
-                        for w in wildcard_units {
-                            push_key(keys, w, s, Namespace::Value);
-                        }
+                        let s = q.interner.resolve_or_empty(field.name);
+                        push_wildcard_keys(keys, q.wildcard_units, s, Namespace::Value);
                     }
                 }
             }
             Expr::Name(sym)
-                if !wildcard_units.is_empty()
-                    && !is_strictly_local_resolution(resolved, resolved.expr_resolution(eid)) =>
+                if !q.wildcard_units.is_empty()
+                    && !is_strictly_local_resolution(
+                        q.resolved,
+                        q.resolved.expr_resolution(eid),
+                    ) =>
             {
-                let s = interner.resolve_or_empty(*sym);
-                for w in wildcard_units {
-                    push_key(keys, w, s, Namespace::Value);
-                }
+                let s = q.interner.resolve_or_empty(*sym);
+                push_wildcard_keys(keys, q.wildcard_units, s, Namespace::Value);
             }
-            Expr::InfixCall { op, .. } if !wildcard_units.is_empty() => {
-                let s = interner.resolve_or_empty(*op);
-                for w in wildcard_units {
-                    push_key(keys, w, s, Namespace::Value);
-                }
+            Expr::InfixCall { op, .. } if !q.wildcard_units.is_empty() => {
+                let s = q.interner.resolve_or_empty(*op);
+                push_wildcard_keys(keys, q.wildcard_units, s, Namespace::Value);
             }
             _ => {}
+        }
+    }
+}
+
+fn record_member_access_query(
+    q: &QueryCtx<'_>,
+    ufcs_targets: &[&str],
+    receiver: ExprId,
+    field: SymId,
+    keys: &mut BTreeSet<SymbolQueryKey>,
+) {
+    let member = q.interner.resolve_or_empty(field);
+    if let Some(Resolution::UnitQual(uid)) = q.resolved.expr_resolution(receiver) {
+        if let Some(target_u) = q.unit_names.get(uid) {
+            push_key(keys, target_u, member, Namespace::Value);
+        } else if let Some(units) = qualified_receiver_units(q.arena, receiver, q.alias_to_unit) {
+            for u in units {
+                push_key(keys, u, member, Namespace::Value);
+            }
+        }
+    } else {
+        for &u in ufcs_targets {
+            push_key(keys, u, member, Namespace::Value);
         }
     }
 }
 
 fn record_punned_call_args(
+    q: &QueryCtx<'_>,
     eid: ExprId,
     args: &[zed_syntax::ast::CallArg],
-    resolved: &ResolvedUnit,
-    interner: &StringInterner,
-    wildcard_units: &[String],
     keys: &mut BTreeSet<SymbolQueryKey>,
 ) {
-    if wildcard_units.is_empty() {
+    if q.wildcard_units.is_empty() {
         return;
     }
     for (idx, arg) in args.iter().enumerate() {
         if arg.value.is_none()
             && let Some(lbl) = arg.label
-            && !is_strictly_local_resolution(resolved, resolved.call_arg_pun_resolution(eid, idx))
+            && !is_strictly_local_resolution(
+                q.resolved,
+                q.resolved.call_arg_pun_resolution(eid, idx),
+            )
         {
-            let s = interner.resolve_or_empty(lbl);
-            for w in wildcard_units {
-                push_key(keys, w, s, Namespace::Value);
-            }
+            let s = q.interner.resolve_or_empty(lbl);
+            push_wildcard_keys(keys, q.wildcard_units, s, Namespace::Value);
         }
     }
 }
 
-fn collect_type_pat_stmt_queries(
-    arena: &AstArena,
-    resolved: &ResolvedUnit,
-    interner: &StringInterner,
-    alias_to_unit: &FastHashMap<SymId, Vec<String>>,
-    wildcard_units: &[String],
-    keys: &mut BTreeSet<SymbolQueryKey>,
-) {
-    for raw in 0..arena.type_count() {
+fn collect_type_pat_stmt_queries(q: &QueryCtx<'_>, keys: &mut BTreeSet<SymbolQueryKey>) {
+    for raw in 0..q.arena.type_count() {
         let tid = TypeId(u32::try_from(raw).unwrap_or(u32::MAX));
-        if let Some(Type::Name(path) | Type::Apply { path, .. }) = arena.ty(tid) {
-            record_path_type_query(
-                path,
-                resolved,
-                resolved.type_resolution(tid),
-                interner,
-                alias_to_unit,
-                wildcard_units,
-                keys,
-            );
+        if let Some(Type::Name(path) | Type::Apply { path, .. }) = q.arena.ty(tid) {
+            record_path_type_query(q, path, q.resolved.type_resolution(tid), keys);
         }
     }
-    for raw in 0..arena.pat_count() {
+    for raw in 0..q.arena.pat_count() {
         let pid = PatId(u32::try_from(raw).unwrap_or(u32::MAX));
-        if let Some(Pat::Ctor { path, .. }) = arena.pat(pid) {
-            record_path_type_query(
-                path,
-                resolved,
-                resolved.pat_resolution(pid),
-                interner,
-                alias_to_unit,
-                wildcard_units,
-                keys,
-            );
+        if let Some(Pat::Ctor { path, .. }) = q.arena.pat(pid) {
+            record_path_type_query(q, path, q.resolved.pat_resolution(pid), keys);
         }
     }
-    for raw in 0..arena.stmt_count() {
+    for raw in 0..q.arena.stmt_count() {
         let sid = StmtId(u32::try_from(raw).unwrap_or(u32::MAX));
-        if let Some(Stmt::Push { target, .. }) = arena.stmt(sid)
-            && let [alias, member] = target.path.as_slice()
-            && let Some(targets) = alias_to_unit.get(alias)
-        {
-            for target_u in targets {
-                push_key(
-                    keys,
-                    target_u,
-                    interner.resolve_or_empty(*member),
-                    Namespace::Value,
-                );
-            }
+        if let Some(Stmt::Push { target, .. }) = q.arena.stmt(sid) {
+            record_push_target_query(q, &target.path, keys);
         }
     }
-    for raw in 0..arena.decl_count() {
+    collect_decl_queries(q, keys);
+}
+
+fn collect_decl_queries(q: &QueryCtx<'_>, keys: &mut BTreeSet<SymbolQueryKey>) {
+    for raw in 0..q.arena.decl_count() {
         let did = DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
-        match arena.decl(did) {
-            Some(Decl::Push { target, .. }) => {
-                if let [alias, member] = target.path.as_slice()
-                    && let Some(targets) = alias_to_unit.get(alias)
-                {
-                    for target_u in targets {
-                        push_key(
-                            keys,
-                            target_u,
-                            interner.resolve_or_empty(*member),
-                            Namespace::Value,
-                        );
-                    }
-                }
-            }
-            Some(Decl::Method { receiver, .. }) if !wildcard_units.is_empty() => {
-                let s = interner.resolve_or_empty(*receiver);
-                for w in wildcard_units {
-                    push_key(keys, w, s, Namespace::Type);
-                }
+        match q.arena.decl(did) {
+            Some(Decl::Push { target, .. }) => record_push_target_query(q, &target.path, keys),
+            Some(Decl::Method { receiver, .. }) if !q.wildcard_units.is_empty() => {
+                let s = q.interner.resolve_or_empty(*receiver);
+                push_wildcard_keys(keys, q.wildcard_units, s, Namespace::Type);
             }
             Some(Decl::Struct { fields, .. }) => {
                 for (f_idx, field) in fields.iter().enumerate() {
                     if let StructField::Import { path, .. } = field {
-                        record_path_type_query(
-                            path,
-                            resolved,
-                            resolved.struct_import_resolution(did, f_idx),
-                            interner,
-                            alias_to_unit,
-                            wildcard_units,
-                            keys,
-                        );
+                        let res = q.resolved.struct_import_resolution(did, f_idx);
+                        record_path_type_query(q, path, res, keys);
                     }
                 }
             }
@@ -369,33 +311,56 @@ fn collect_type_pat_stmt_queries(
     }
 }
 
-fn record_path_type_query(
-    path: &[SymId],
-    resolved: &ResolvedUnit,
-    res: Option<&Resolution>,
-    interner: &StringInterner,
-    alias_to_unit: &FastHashMap<SymId, Vec<String>>,
+fn record_push_target_query(q: &QueryCtx<'_>, path: &[SymId], keys: &mut BTreeSet<SymbolQueryKey>) {
+    if let [alias, member] = path
+        && let Some(targets) = q.alias_to_unit.get(alias)
+    {
+        for target_u in targets {
+            push_key(
+                keys,
+                target_u,
+                q.interner.resolve_or_empty(*member),
+                Namespace::Value,
+            );
+        }
+    }
+}
+
+fn push_wildcard_keys(
+    keys: &mut BTreeSet<SymbolQueryKey>,
     wildcard_units: &[String],
+    sym: &str,
+    ns: Namespace,
+) {
+    for w in wildcard_units {
+        push_key(keys, w, sym, ns);
+    }
+}
+
+fn record_path_type_query(
+    q: &QueryCtx<'_>,
+    path: &[SymId],
+    res: Option<&Resolution>,
     keys: &mut BTreeSet<SymbolQueryKey>,
 ) {
     match path {
         [alias, member] => {
-            if let Some(targets) = alias_to_unit.get(alias) {
+            if let Some(targets) = q.alias_to_unit.get(alias) {
                 for target_u in targets {
                     push_key(
                         keys,
                         target_u,
-                        interner.resolve_or_empty(*member),
+                        q.interner.resolve_or_empty(*member),
                         Namespace::Type,
                     );
                 }
             }
         }
-        [single] if !wildcard_units.is_empty() && !is_strictly_local_resolution(resolved, res) => {
-            let s = interner.resolve_or_empty(*single);
-            for w in wildcard_units {
-                push_key(keys, w, s, Namespace::Type);
-            }
+        [single]
+            if !q.wildcard_units.is_empty() && !is_strictly_local_resolution(q.resolved, res) =>
+        {
+            let s = q.interner.resolve_or_empty(*single);
+            push_wildcard_keys(keys, q.wildcard_units, s, Namespace::Type);
         }
         _ => {}
     }

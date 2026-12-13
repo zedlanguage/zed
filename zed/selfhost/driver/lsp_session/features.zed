@@ -3,7 +3,7 @@
 //! - `O(M log M)` span fact construction over declarations and identifier references,
 //! - Typed inlay facts (inferred types, `↑ #atom` failure propagation, live slot version, watch probes).
 //!
-//! Mirrors: crates/zed-driver/src/lsp_session/features.rs
+//! Mirrors: crates/zed-driver/src/lsp_session/features.rs, crates/zed-driver/src/lsp_session/span_lookup.rs
 
 import driver.agent_ast_walk.{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
 

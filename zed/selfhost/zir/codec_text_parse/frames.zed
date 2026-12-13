@@ -1,7 +1,8 @@
 //! Frame types and the frame-completion helper for the iterative text `ZirType` parser.
 //!
-//! Mirrors: crates/zed-zir/src/codec_text_parse/frames.rs Mirrors: crates/zed-zir/src/codec_text_parse.rs
-//! (`expect_head`, `UnaryTextType`, `TypeFrame`)
+//! Mirrors: crates/zed-zir/src/codec_text_parse/frames.rs
+//!
+//! Mirrors: crates/zed-zir/src/codec_text_parse.rs (`expect_head`, `UnaryTextType`, `TypeFrame`)
 
 import intern.interner.{SymId};
 

@@ -27,19 +27,42 @@ local max_verbatim_hops() -> int = 6;
 /// Shortest-path BFS metadata for one reachable function.
 local struct HopMeta { root: FuncId, root_kind: Utf8String, first_hop: int, parent: int, depth: int }
 
-/// Computes shortest BFS reachability chains from `entry` and exported functions to every reachable `FuncId`
-/// in [module] in `O(V + E)` time and `O(V)` output size.
+/// Computes shortest BFS reachability chains from `entry`, then any remaining unvisited exported library
+/// roots, to every reachable `FuncId` in [module] in `O(V + E)` time and `O(V)` output size.
 ///
 /// Mirrors `agent_size_chains::compute_zir_retention_chains`.
 compute_zir_retention_chains(module: ZirModule, interner: StringInterner) -> int ->? Utf8String {
   adj = build_direct_call_graph(module);
-  seeds = seed_root_queue(module);
-  (meta0, queue0) = seeds;
+  empty_m: int ->? HopMeta = Map();
+  empty_q: [FuncId] = [];
+  (m0, q0) = match module.entry {
+    #none -> (empty_m, empty_q),
+    #some(e) -> (
+      empty_m.set(e, HopMeta(root: e, root_kind: "entry", first_hop: -1, parent: -1, depth: 0)),
+      [e],
+    ),
+  };
+  meta1 = drain_bfs(adj, m0, q0);
+  (m2, q2) = seed_unvisited_exports(module, meta1);
+  meta_done = drain_bfs(adj, m2, q2);
+  def_h = HopMeta(root: 0, root_kind: "", first_hop: -1, parent: -1, depth: 0);
+  loop fid {
+    initial .chains: int ->? Utf8String = Map();
+    while fid < module.funcs.len;
+    if meta_done.contains(fid) {
+      hop = meta_done.get(fid) else #notFound -> def_h;
+      chains' = chains.set(fid, format_hop_chain(fid, hop, meta_done, module, interner));
+    };
+  }.chains
+}
+
+/// Drains one BFS stage over [adj] starting from `(meta0, queue0)`.
+local drain_bfs(adj: int ->? [FuncId], meta0: int ->? HopMeta, queue0: [FuncId]) -> int ->? HopMeta {
   def_h = HopMeta(root: 0, root_kind: "", first_hop: -1, parent: -1, depth: 0);
   def_ints: [int] = [];
-  bfs = loop {
+  loop {
     initial .meta = meta0;
-    initial .q = queue0;
+    initial q = queue0;
     initial head = 0;
     while head < q.len;
     cur = q[head] else #outOfBounds -> 0;
@@ -66,32 +89,15 @@ compute_zir_retention_chains(module: ZirModule, interner: StringInterner) -> int
     };
     meta' = step.m;
     q' = step.nq;
-  };
-  loop fid {
-    initial .chains: int ->? Utf8String = Map();
-    while fid < module.funcs.len;
-    if bfs.meta.contains(fid) {
-      hop = bfs.meta.get(fid) else #notFound -> def_h;
-      chains' = chains.set(fid, format_hop_chain(fid, hop, bfs.meta, module, interner));
-    };
-  }.chains
+  }.meta
 }
 
-/// Seeds the BFS frontier with `module.entry` followed by all remaining exported functions.
-local seed_root_queue(module: ZirModule) -> (int ->? HopMeta, [FuncId]) {
-  empty_m: int ->? HopMeta = Map();
-  empty_q: [FuncId] = [];
-  (m0, q0) = match module.entry {
-    #none -> (empty_m, empty_q),
-    #some(e) -> (
-      empty_m.set(e, HopMeta(root: e, root_kind: "entry", first_hop: -1, parent: -1, depth: 0)),
-      [e],
-    ),
-  };
+/// Seeds any exported functions not already reached during the `module.entry` BFS stage.
+local seed_unvisited_exports(module: ZirModule, meta0: int ->? HopMeta) -> (int ->? HopMeta, [FuncId]) {
   def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
   st = loop fid {
-    initial .m = m0;
-    initial .q: [FuncId] = q0;
+    initial .m = meta0;
+    initial .q: [FuncId] = [];
     while fid < module.funcs.len;
     fdef = module.funcs[fid] else #outOfBounds -> def_f;
     if fdef.exported && !m.contains(fid) {

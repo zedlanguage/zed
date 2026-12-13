@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::hygiene_docs::is_banned_model_token;
+
 /// Scans all workspace crates' Rust source files and rejects banned prose terms
 /// in comments, doc comments, diagnostics, string literals, and test titles.
 pub(crate) fn check_banned_prose(members: &[(String, PathBuf)]) -> Result<()> {
@@ -37,7 +39,7 @@ fn is_scanner_self_file(pkg: &str, path: &Path) -> bool {
     }
     matches!(
         path.file_name().and_then(|n| n.to_str()),
-        Some("hygiene_prose.rs" | "hygiene_prose_tests.rs")
+        Some("hygiene_docs.rs" | "hygiene_prose.rs" | "hygiene_prose_tests.rs")
     )
 }
 
@@ -317,9 +319,6 @@ const BANNED_SINGLE_WORDS: &[(&str, &str)] = &[
     ("guardrails", "guardrail"),
 ];
 
-const BANNED_MODEL_NAMES: &str =
-    "carbon fable astra claude codex gemini opus sonnet anthropic openai";
-
 const GATE_PREFIX_WORDS: &str = concat!(
     "test tests check checks coverage scaling pmu perf performance verification verify ci ",
     "release merge quality hard soft pass passing fail failing audit review stage phase ",
@@ -355,7 +354,7 @@ fn check_prose_tokens(tokens: &[(String, usize)]) -> Option<(usize, &'static str
                 return Some((line, label));
             }
         }
-        if BANNED_MODEL_NAMES.split(' ').any(|m| m == word) {
+        if is_banned_model_token(word) {
             return Some((line, "AI model name"));
         }
         if word == "russian"

@@ -81,7 +81,7 @@ local ctx_run(c: EqCtx, w: [EqTask]) -> #ok | #err(AstMismatch) {
 
 /// Checks exact structural equality of two parsed modules, ignoring only spans and trivia.
 ///
-/// Mirrors `check_modules_structurally_equal`, which uses `SyntaxMode` `#legacy`.
+/// Mirrors `check_modules_structurally_equal`, which uses `SyntaxMode` `#dotAssign`.
 ///
 /// ## Params
 /// - [a]: Arena of the first module.
@@ -100,7 +100,7 @@ check_modules_structurally_equal(
   b: AstArena,
   ib: StringInterner,
   db: [DeclId],
-) -> #ok | #err(AstMismatch) = check_modules_structurally_equal_with_mode(a, ia, da, b, ib, db, #legacy);
+) -> #ok | #err(AstMismatch) = check_modules_structurally_equal_with_mode(a, ia, da, b, ib, db, #dotAssign);
 
 /// Checks structural equality of two parsed modules under a syntax mode.
 ///

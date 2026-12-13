@@ -67,6 +67,7 @@ pub(crate) enum BreakEntry {
     Expr(ExprId),
 }
 
+#[derive(Default)]
 pub(crate) struct ParsedLoopBody {
     pub(crate) init_specs: Vec<InitEvalSpec>,
     pub(crate) while_conds: Vec<ExprId>,
@@ -116,22 +117,12 @@ pub(crate) fn parse_loop_body_ast(
         .collect();
     let gv_len = plan.gen_vars.len();
     let mut out = ParsedLoopBody {
-        init_specs: Vec::new(),
-        while_conds: Vec::new(),
-        until_conds: Vec::new(),
-        step_local_stmts: Vec::new(),
         step_local_by_slot: vec![None; plan.step_locals.len()],
         init_span_by_gv: vec![None; gv_len],
-        primed_updates: Vec::new(),
         breaks_by_level: vec![Vec::new(); plan.checkpoints.checkpoints.len()],
-        break_stmt_levels: FastHashMap::default(),
         neg_depths: vec![0; gv_len],
         ring_depths: vec![0; gv_len],
-        unbounded_self_frames: false,
-        bare_expr: None,
-        effect_exprs: Vec::new(),
-        effect_ports: FastHashMap::default(),
-        port_syms: Vec::new(),
+        ..ParsedLoopBody::default()
     };
     let Some(Expr::Block { stmts, tail }) = ast.expr(body) else {
         return out;
@@ -267,19 +258,19 @@ fn expand_initial_stmt(
             for &sym in names {
                 record_init_span(out, gv_idx_map, sym, span, true);
             }
+            let kind = InitTargetKind::UnkeyedNames(names.clone());
             out.init_specs.push(InitEvalSpec {
-                kind: InitTargetKind::UnkeyedNames(names.clone()),
+                kind,
                 bound_var: None,
                 value,
             });
         }
-        InitTarget::FrameBoundary { keys, field, .. } => {
-            record_init_span(out, gv_idx_map, *field, span, false);
-            expand_neg_boundary(ast, interner, *field, keys, value, gv_idx_map, out);
+        InitTarget::FrameBoundary {
+            keys, field: sym, ..
         }
-        InitTarget::Indexed { name, keys } => {
-            record_init_span(out, gv_idx_map, *name, span, false);
-            expand_neg_boundary(ast, interner, *name, keys, value, gv_idx_map, out);
+        | InitTarget::Indexed { name: sym, keys } => {
+            record_init_span(out, gv_idx_map, *sym, span, false);
+            expand_neg_boundary(ast, interner, *sym, keys, value, gv_idx_map, out);
         }
     }
 }
@@ -304,16 +295,14 @@ fn expand_neg_boundary(
     let need = u32::try_from(lo.unsigned_abs()).unwrap_or(u32::MAX);
     out.neg_depths[gv_idx] = out.neg_depths[gv_idx].max(need);
     match *key {
-        IndexKey::Expr { .. } => {
-            out.init_specs.push(InitEvalSpec {
-                kind: InitTargetKind::NegPoint {
-                    gv_idx,
-                    neg_step: lo,
-                },
-                bound_var: None,
-                value,
-            });
-        }
+        IndexKey::Expr { .. } => out.init_specs.push(InitEvalSpec {
+            kind: InitTargetKind::NegPoint {
+                gv_idx,
+                neg_step: lo,
+            },
+            bound_var: None,
+            value,
+        }),
         IndexKey::Bound {
             name, span: bspan, ..
         } => {
@@ -461,35 +450,43 @@ fn scan_expr_breaks_and_updates(
                 ) {
                     continue;
                 }
-                match ast.expr(cur) {
-                    Some(Expr::Annotated { expr, .. }) => stack.push(PreOrderItem::Expr(*expr)),
-                    Some(Expr::Block { stmts, tail }) => {
-                        if let Some(t) = tail {
-                            stack.push(PreOrderItem::Expr(*t));
-                        }
-                        for &sid in stmts.iter().rev() {
-                            stack.push(PreOrderItem::Stmt(sid));
-                        }
-                    }
-                    Some(Expr::If {
-                        then_branch,
-                        else_branch,
-                        ..
-                    }) => {
-                        if let Some(eb) = else_branch {
-                            stack.push(PreOrderItem::Expr(*eb));
-                        }
-                        stack.push(PreOrderItem::Expr(*then_branch));
-                    }
-                    Some(Expr::Match { arms, .. }) => {
-                        for arm in arms.iter().rev() {
-                            stack.push(PreOrderItem::Expr(arm.body));
-                        }
-                    }
-                    _ => {}
-                }
+                push_preorder_expr_children(ast, cur, &mut stack);
             }
         }
+    }
+}
+
+fn push_preorder_expr_children(
+    ast: &zed_syntax::ast::AstArena,
+    cur: ExprId,
+    stack: &mut Vec<PreOrderItem>,
+) {
+    match ast.expr(cur) {
+        Some(Expr::Annotated { expr, .. }) => stack.push(PreOrderItem::Expr(*expr)),
+        Some(Expr::Block { stmts, tail }) => {
+            if let Some(t) = tail {
+                stack.push(PreOrderItem::Expr(*t));
+            }
+            for &sid in stmts.iter().rev() {
+                stack.push(PreOrderItem::Stmt(sid));
+            }
+        }
+        Some(Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        }) => {
+            if let Some(eb) = else_branch {
+                stack.push(PreOrderItem::Expr(*eb));
+            }
+            stack.push(PreOrderItem::Expr(*then_branch));
+        }
+        Some(Expr::Match { arms, .. }) => {
+            for arm in arms.iter().rev() {
+                stack.push(PreOrderItem::Expr(arm.body));
+            }
+        }
+        _ => {}
     }
 }
 

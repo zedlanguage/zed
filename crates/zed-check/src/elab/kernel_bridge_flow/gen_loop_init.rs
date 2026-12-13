@@ -145,12 +145,8 @@ fn build_kneg_maps(
                     .get(&(gv_idx, g))
                     .copied()
                     .unwrap_or(init_gv_syms[gv_idx]);
-                m = kprim(
-                    Prim::MapSet,
-                    vec![m, kint(g, span, ctx), kvar(vs, span, ctx)],
-                    span,
-                    ctx,
-                );
+                let args = vec![m, kint(g, span, ctx), kvar(vs, span, ctx)];
+                m = kprim(Prim::MapSet, args, span, ctx);
             }
             let ms = ctx.fresh_sym();
             let_wraps.push((ms, m));
@@ -188,65 +184,80 @@ pub(super) fn eval_kstep_items(
                 binds.push((sl_syms[slot], vt));
             }
             StepItem::Primed(u_idx) => {
-                let Some(upd) = parsed.primed_updates.get(u_idx) else {
-                    continue;
-                };
-                let carry = kvar(next_gv_syms[upd.gv_idx], span, ctx);
-                let uterm = match upd.kind {
-                    PrimedUpdateKind::Direct { expr: rhs, proj } => {
-                        let raw =
-                            eval_shared_krhs(ctx, rhs, proj, &mut shared_rhs, binds, upd.span)?;
-                        project_kernel_loop_val(ctx, raw, proj, upd.span)
-                    }
-                    PrimedUpdateKind::CondTree(root) => {
-                        let mode = TreeMode::Primed {
-                            targets: vec![PrimedTreeTarget {
-                                base_sym: upd.base_sym,
-                                primed_sym: upd.primed_sym,
-                                fact: EdgeFact::unknown(),
-                            }],
-                        };
-                        let mut primed_cache = TreeDepCache::default();
-                        lower_ktree_expr(
-                            ctx,
-                            root,
-                            &mode,
-                            carry,
-                            &parsed.break_stmt_levels,
-                            &mut primed_cache,
-                            upd.span,
-                        )?
-                    }
-                    PrimedUpdateKind::MutCall { .. } | PrimedUpdateKind::MutFor { .. } => {
-                        let init_gv = next_gv_syms[upd.gv_idx];
-                        eval_kmut_primed_update(
-                            ctx,
-                            upd,
-                            loop_defs,
-                            init_gv,
-                            &mut shared_rhs,
-                            binds,
-                        )?
-                        .unwrap_or(carry)
-                    }
-                };
-                let ns = ctx.fresh_sym();
-                binds.push((ns, uterm));
-                next_gv_syms[upd.gv_idx] = ns;
-                if let Some(flag) = computed_primed.get_mut(upd.gv_idx) {
-                    *flag = true;
-                }
-                if let Some(ps) = upd.primed_sym {
-                    ctx.bind_scope(ps, ns);
-                    if let Some(&pdef) = ctx.binder_defs.get(&(ps, upd.span)) {
-                        ctx.gen_state.rebind_def(pdef, ns);
-                    }
-                }
-                if let Some(Some((_, pdef))) = loop_defs.primed_gen_vars.get(upd.gv_idx) {
-                    ctx.gen_state.rebind_def(*pdef, ns);
+                if let Some(upd) = parsed.primed_updates.get(u_idx) {
+                    eval_kprimed_item(
+                        ctx,
+                        (parsed, loop_defs, upd),
+                        (next_gv_syms, computed_primed),
+                        (&mut shared_rhs, binds),
+                        span,
+                    )?;
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn eval_kprimed_item(
+    ctx: &mut KernelLowerer<'_>,
+    meta: (
+        &ParsedLoopBody,
+        &LoopDefs,
+        &crate::elab::lower_gen_parse::PrimedUpdateStmt,
+    ),
+    state: (&mut [SymId], &mut [bool]),
+    cache: (&mut FastHashMap<ExprId, SymId>, &mut Vec<(SymId, TermId)>),
+    span: Span,
+) -> Result<(), ElabError> {
+    let (parsed, loop_defs, upd) = meta;
+    let (next_gv_syms, computed_primed) = state;
+    let (shared_rhs, binds) = cache;
+    let carry = kvar(next_gv_syms[upd.gv_idx], span, ctx);
+    let uterm = match upd.kind {
+        PrimedUpdateKind::Direct { expr: rhs, proj } => {
+            let raw = eval_shared_krhs(ctx, rhs, proj, shared_rhs, binds, upd.span)?;
+            project_kernel_loop_val(ctx, raw, proj, upd.span)
+        }
+        PrimedUpdateKind::CondTree(root) => {
+            let mode = TreeMode::Primed {
+                targets: vec![PrimedTreeTarget {
+                    base_sym: upd.base_sym,
+                    primed_sym: upd.primed_sym,
+                    fact: EdgeFact::unknown(),
+                }],
+            };
+            let mut primed_cache = TreeDepCache::default();
+            lower_ktree_expr(
+                ctx,
+                root,
+                &mode,
+                carry,
+                &parsed.break_stmt_levels,
+                &mut primed_cache,
+                upd.span,
+            )?
+        }
+        PrimedUpdateKind::MutCall { .. } | PrimedUpdateKind::MutFor { .. } => {
+            let init_gv = next_gv_syms[upd.gv_idx];
+            eval_kmut_primed_update(ctx, upd, loop_defs, init_gv, shared_rhs, binds)?
+                .unwrap_or(carry)
+        }
+    };
+    let ns = ctx.fresh_sym();
+    binds.push((ns, uterm));
+    next_gv_syms[upd.gv_idx] = ns;
+    if let Some(flag) = computed_primed.get_mut(upd.gv_idx) {
+        *flag = true;
+    }
+    if let Some(ps) = upd.primed_sym {
+        ctx.bind_scope(ps, ns);
+        if let Some(&pdef) = ctx.binder_defs.get(&(ps, upd.span)) {
+            ctx.gen_state.rebind_def(pdef, ns);
+        }
+    }
+    if let Some(Some((_, pdef))) = loop_defs.primed_gen_vars.get(upd.gv_idx) {
+        ctx.gen_state.rebind_def(*pdef, ns);
     }
     Ok(())
 }
@@ -316,17 +327,20 @@ pub(super) fn append_kloop_step_frame(
     );
     let_binds.push((next_t_sym, t_plus_1));
     let src = KStepLocalsSource::AllComputed(sl_syms);
-    let frame_rec = build_kloop_value(
-        ctx,
-        plan,
-        kmode,
-        next_gv_syms,
-        src,
-        bare_sym,
-        oob_atom,
-        skipped_atom,
-        span,
-    );
+    let mk_val = |c: &mut KernelLowerer<'_>| {
+        build_kloop_value(
+            c,
+            plan,
+            kmode,
+            next_gv_syms,
+            src,
+            bare_sym,
+            oob_atom,
+            skipped_atom,
+            span,
+        )
+    };
+    let frame_rec = mk_val(ctx);
     let next_fr_sym = ctx.fresh_sym();
     let fr_ins = kprim(
         Prim::MapSet,
@@ -335,17 +349,7 @@ pub(super) fn append_kloop_step_frame(
         ctx,
     );
     let_binds.push((next_fr_sym, fr_ins));
-    let done_rec = build_kloop_value(
-        ctx,
-        plan,
-        kmode,
-        next_gv_syms,
-        src,
-        bare_sym,
-        oob_atom,
-        skipped_atom,
-        span,
-    );
+    let done_rec = mk_val(ctx);
     (next_t_sym, next_fr_sym, done_rec)
 }
 

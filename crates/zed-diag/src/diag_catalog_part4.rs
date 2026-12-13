@@ -99,6 +99,16 @@ pub(crate) const RULES_PART4: &[RuleExplain] = &[
         typical_safety: PRES,
     },
     RuleExplain {
+        code: "E_AD_UNSUPPORTED",
+        title: "Symbolic transform has no supported closed form",
+        severity: ERR,
+        summary: "A symbolic `derivative` or `integral` request falls outside the supported exact calculus (for example a non-polynomial integrand or an affine point-unit integrand).",
+        spec_ref: SPEC_AD,
+        bad_example: "integral(f)(1.0, 0.0) where f returns units(\"degC\")",
+        good_example: "Convert the integrand to a linear (delta) unit before integrating.",
+        typical_safety: PRES,
+    },
+    RuleExplain {
         code: "E_ALG_CARRIER_MISMATCH",
         title: "Mismatched scalar carriers in division-algebra operation",
         severity: ERR,

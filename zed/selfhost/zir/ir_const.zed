@@ -2,34 +2,67 @@
 //!
 //! Mirrors: crates/zed-zir/src/ir_const.rs
 
-import hash.digest.{Digest};
+import hash.digest.{Digest, digest_zero};
 
-import hash.hasher.{hasher_new};
+import hash.hasher.{FramedHasher, hasher_new};
 
 import zir.arr.{OptInt};
 
+import zir.hash.sort_util.{sort_digests};
+
 import zir.ir_ids.{FuncId};
 
-/// Mixes `@memoized` function IDs into [base] under tag `0xA8`, or returns [base] unchanged when [funcs] is
-/// empty.
+/// Writes a sorted list of optional function digests (`None` before `Some`, matching Rust `Option<Digest>`).
+///
+/// ## Params
+/// - [h]: Active `FramedHasher`.
+/// - [funcs]: Function IDs to resolve through [func_digests].
+/// - [func_digests]: Finalized per-function α-invariant digests.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+write_sorted_opt_func_digests(
+  h: FramedHasher,
+  funcs: [FuncId],
+  func_digests: int ->? Digest,
+) -> FramedHasher {
+  split = loop i {
+    initial .nones = 0;
+    initial .somes: [Digest] = [];
+    while i < funcs.len;
+    fid = funcs[i] else #outOfBounds -> -1;
+    (nn, ns) = match func_digests.get(fid) { #notFound -> (nones + 1, somes), d -> (nones, somes.push(d)) };
+    nones' = nn;
+    somes' = ns;
+  };
+  sorted = sort_digests(split.somes);
+  h1 = loop i {
+    initial .acc = h.write_u64(funcs.len);
+    while i < split.nones;
+    acc' = acc.write_option(false, hn -> hn);
+  }.acc;
+  loop i {
+    initial .acc = h1;
+    while i < sorted.len;
+    d = sorted[i] else #outOfBounds -> digest_zero();
+    acc' = acc.write_option(true, hh -> hh.write_digest(d));
+  }.acc
+}
+
+/// Mixes `@memoized` function digests α-invariantly into [base] under tag `0xA8`, or returns [base] unchanged
+/// when [funcs] is empty.
 ///
 /// ## Params
 /// - [base]: Pre-mixed module BLAKE3 digest.
-/// - [funcs]: Sorted `@memoized` [FuncId] handles to mix into the digest.
+/// - [funcs]: `@memoized` [FuncId] handles to mix into the digest.
+/// - [func_digests]: Finalized per-function α-invariant digests.
 ///
 /// ## Returns
 /// Updated `Digest` incorporating `@memoized` metadata, or [base] when [funcs] is empty.
-mix_memoized_digest(base: Digest, funcs: [FuncId]) -> Digest {
+mix_memoized_digest(base: Digest, funcs: [FuncId], func_digests: int ->? Digest) -> Digest {
   if funcs.len == 0 { base } else {
-    // Domain tag `0xA8 = 168` followed by base digest, count, and each `FuncId`.
-    h0 = hasher_new(#zir).write_tag(168).write_digest(base).write_u64(funcs.len);
-    h1 = loop i {
-      initial .h = h0;
-      while i < funcs.len;
-      fid = funcs[i] else #outOfBounds -> 0;
-      h' = h.write_u32(fid);
-    }.h;
-    h1.finish
+    h0 = hasher_new(#zir).write_tag(168).write_digest(base);
+    write_sorted_opt_func_digests(h0, funcs, func_digests).finish
   }
 }
 

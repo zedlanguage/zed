@@ -40,32 +40,22 @@ pub(crate) fn lower_compound_kexpr(
 ) -> Result<(), ElabError> {
     if let Some(q) = ctx.typed.remap_wire.keypath_queries.get(&eid).cloned() {
         return crate::elab::kernel_bridge_keypath::enter_kkeypath(ctx, q, span, work, vals);
-    }
-    if let Some(plan) = ctx.typed.remap_wire.remap_exprs.get(&eid).cloned() {
-        return crate::elab::kernel_bridge_remap_expr::enter_kremap_expr(
-            ctx, eid, plan, span, work,
-        );
-    }
-    if crate::elab::lower_r7_wire::try_enter_r7_kernel_expr(ctx, eid, &expr, span, work)? {
+    } else if let Some(p) = ctx.typed.remap_wire.remap_exprs.get(&eid).cloned() {
+        return crate::elab::kernel_bridge_remap_expr::enter_kremap_expr(ctx, eid, p, span, work);
+    } else if crate::elab::lower_r7_wire::try_enter_r7_kernel_expr(ctx, eid, &expr, span, work)? {
         return Ok(());
-    }
-    if let Some(plan) = ctx.typed.remap_plan(eid).cloned() {
-        return enter_kremap_op(ctx, eid, plan, expr, span, work);
-    }
-    if let Some(plan) = ctx.typed.join_plan(eid).cloned() {
-        return enter_kr3_join(plan, expr, span, work);
-    }
-    if let Some(plan) = ctx.typed.scan_plan(eid).cloned() {
-        return enter_kr3_scan(ctx, eid, plan, expr, span, work);
-    }
-    if let Some(plan) = ctx.typed.streams.get(eid) {
-        return crate::elab::lower_stream::enter_kstream_op(plan, expr, span, work);
-    }
-    if let Some(cop) = ctx.typed.coll_op(eid) {
+    } else if let Some(p) = ctx.typed.remap_plan(eid).cloned() {
+        return enter_kremap_op(ctx, eid, p, expr, span, work);
+    } else if let Some(p) = ctx.typed.join_plan(eid).cloned() {
+        return enter_kr3_join(p, expr, span, work);
+    } else if let Some(p) = ctx.typed.scan_plan(eid).cloned() {
+        return enter_kr3_scan(ctx, eid, p, expr, span, work);
+    } else if let Some(p) = ctx.typed.streams.get(eid) {
+        return crate::elab::lower_stream::enter_kstream_op(p, expr, span, work);
+    } else if let Some(cop) = ctx.typed.coll_op(eid) {
         return enter_kcoll_op(ctx, eid, cop, expr, span, work);
-    }
-    if let Some(plan) = ctx.typed.order_plan(eid).cloned()
-        && enter_kr3_order(ctx, plan, expr.clone(), span, work)?
+    } else if let Some(p) = ctx.typed.order_plan(eid).cloned()
+        && enter_kr3_order(ctx, p, expr.clone(), span, work)?
     {
         return Ok(());
     }
@@ -96,61 +86,60 @@ pub(crate) fn lower_compound_kexpr(
         Expr::ParBool { op, operands } => {
             crate::elab::lower_par_bool::enter_kpar_bool(ctx, eid, op, operands, span, work, vals)
         }
-        Expr::Tuple(_) | Expr::Array(_) | Expr::Range { .. } => {
-            lower_kcoll_expr(ctx, expr, span, work, vals)
-        }
-        _ => lower_kctrl_expr(ctx, eid, expr, span, work),
-    }
-}
-
-fn lower_kcoll_expr(
-    ctx: &mut KernelLowerer<'_>,
-    expr: Expr,
-    span: Span,
-    work: &mut Vec<KStep>,
-    vals: &mut Vec<TermId>,
-) -> Result<(), ElabError> {
-    let is_array = matches!(expr, Expr::Array(_));
-    match expr {
         Expr::Tuple(items) if items.is_empty() => {
             vals.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
             Ok(())
         }
-        Expr::Tuple(items) | Expr::Array(items) => {
-            let count = items.len();
-            work.push(if is_array {
-                KStep::Coll(KCollStep::Op {
-                    eid: ExprId(u32::MAX),
-                    op: CollectionOp::SeqMake,
-                    count,
-                    span,
-                })
-            } else {
-                KStep::FinishTuple { count, span }
-            });
-            work.push(KStep::PopNonTail);
-            for &it in items.iter().rev() {
-                work.push(KStep::EnterExpr(it));
-            }
-            work.push(KStep::PushNonTail);
-            Ok(())
-        }
-        Expr::Range { start, kind, end } => {
-            work.push(KStep::FinishRange {
-                inclusive: kind == RangeKind::Through,
-                has_end: end.is_some(),
-                span,
-            });
-            work.push(KStep::PopNonTail);
-            if let Some(e) = end {
-                work.push(KStep::EnterExpr(e));
-            }
-            work.push(KStep::EnterExpr(start));
-            work.push(KStep::PushNonTail);
-            Ok(())
-        }
-        _ => Ok(()),
+        Expr::Tuple(items) => lower_kseq_expr(false, items, span, work),
+        Expr::Array(items) => lower_kseq_expr(true, items, span, work),
+        Expr::Range { start, kind, end } => lower_krange_expr(start, kind, end, span, work),
+        _ => lower_kctrl_expr(ctx, eid, expr, span, work),
     }
+}
+
+fn lower_kseq_expr(
+    is_array: bool,
+    items: Vec<ExprId>,
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
+    let count = items.len();
+    let finish = if is_array {
+        KStep::Coll(KCollStep::Op {
+            eid: ExprId(u32::MAX),
+            op: CollectionOp::SeqMake,
+            count,
+            span,
+        })
+    } else {
+        KStep::FinishTuple { count, span }
+    };
+    work.extend([finish, KStep::PopNonTail]);
+    work.extend(items.iter().rev().copied().map(KStep::EnterExpr));
+    work.push(KStep::PushNonTail);
+    Ok(())
+}
+
+fn lower_krange_expr(
+    start: ExprId,
+    kind: RangeKind,
+    end: Option<ExprId>,
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
+    work.extend([
+        KStep::FinishRange {
+            inclusive: kind == RangeKind::Through,
+            has_end: end.is_some(),
+            span,
+        },
+        KStep::PopNonTail,
+    ]);
+    if let Some(e) = end {
+        work.push(KStep::EnterExpr(e));
+    }
+    work.extend([KStep::EnterExpr(start), KStep::PushNonTail]);
+    Ok(())
 }
 
 fn lower_kctrl_expr(
@@ -183,10 +172,12 @@ fn lower_kctrl_expr(
             if let Some(eb) = else_branch {
                 work.push(KStep::EnterExpr(eb));
             }
-            work.push(KStep::EnterExpr(then_branch));
-            work.push(KStep::PopNonTail);
-            work.push(KStep::EnterExpr(cond));
-            work.push(KStep::PushNonTail);
+            work.extend([
+                KStep::EnterExpr(then_branch),
+                KStep::PopNonTail,
+                KStep::EnterExpr(cond),
+                KStep::PushNonTail,
+            ]);
             Ok(())
         }
         Expr::Lambda { params, body } => enter_klambda(ctx, eid, &params, body, span, work),
@@ -207,22 +198,9 @@ fn lower_kctrl_expr(
                 ctx, eid, receiver, &args, span, work,
             )
         }
-        Expr::InfixCall { lhs, rhs, .. } => {
-            let args = [
-                CallArg {
-                    label: None,
-                    value: Some(lhs),
-                    span,
-                },
-                CallArg {
-                    label: None,
-                    value: Some(rhs),
-                    span,
-                },
-            ];
-            enter_kselected_call(ctx, eid, None, &args, span, work)
-        }
-        Expr::Else { .. } | Expr::Match { .. } => lower_kelse_or_match(ctx, expr, span, work),
+        Expr::InfixCall { lhs, rhs, .. } => enter_kinfix_call(ctx, eid, lhs, rhs, span, work),
+        Expr::Else { expr: base, arms } => lower_kelse(base, &arms, span, work),
+        Expr::Match { scrutinee, arms } => lower_kmatch(ctx, scrutinee, &arms, span, work),
         Expr::WithFacet { .. } => {
             crate::elab::kernel_bridge_with::enter_kmust_consume(ctx, eid, span, work)
         }
@@ -235,6 +213,29 @@ fn lower_kctrl_expr(
             span,
         }),
     }
+}
+
+fn enter_kinfix_call(
+    ctx: &mut KernelLowerer<'_>,
+    eid: ExprId,
+    lhs: ExprId,
+    rhs: ExprId,
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
+    let args = [
+        CallArg {
+            label: None,
+            value: Some(lhs),
+            span,
+        },
+        CallArg {
+            label: None,
+            value: Some(rhs),
+            span,
+        },
+    ];
+    enter_kselected_call(ctx, eid, None, &args, span, work)
 }
 
 fn enter_kis(
@@ -253,68 +254,74 @@ fn enter_kis(
             span,
         });
     };
-    work.push(KStep::FinishIs {
-        negated,
-        kind,
-        span,
-    });
-    work.push(KStep::PopNonTail);
-    work.push(KStep::EnterExpr(target));
-    work.push(KStep::PushNonTail);
+    work.extend([
+        KStep::FinishIs {
+            negated,
+            kind,
+            span,
+        },
+        KStep::PopNonTail,
+        KStep::EnterExpr(target),
+        KStep::PushNonTail,
+    ]);
     Ok(())
 }
 
-fn lower_kelse_or_match(
-    ctx: &KernelLowerer<'_>,
-    expr: Expr,
+fn lower_kelse(
+    base: ExprId,
+    arms: &[zed_syntax::ast::ElseArm],
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
-    match expr {
-        Expr::Else { expr: base, arms } => {
-            work.push(KStep::FinishElse {
-                arms: arms.clone(),
-                span,
-            });
-            for arm in arms.iter().rev() {
-                work.push(KStep::PopScopeMark);
-                work.push(KStep::EnterExpr(arm.body));
-                work.push(KStep::BindElseArm(arm.pat));
-                work.push(KStep::PushScopeMark);
-            }
-            work.push(KStep::PopNonTail);
-            work.push(KStep::EnterExpr(base));
-            work.push(KStep::PushNonTail);
-            Ok(())
-        }
-        Expr::Match { scrutinee, arms } => {
-            let scrutinee_ty = ctx
-                .typed
-                .expr_type(scrutinee)
-                .unwrap_or(ctx.typed.arena.any);
-            work.push(KStep::FinishMatch {
-                scrutinee_ty,
-                arms: arms.clone(),
-                span,
-            });
-            for arm in arms.iter().rev() {
-                work.push(KStep::PopScopeMark);
-                work.push(KStep::EnterExpr(arm.body));
-                if let Some(g) = arm.guard {
-                    work.push(KStep::PopNonTail);
-                    work.push(KStep::EnterExpr(g));
-                    work.push(KStep::PushNonTail);
-                }
-                work.push(KStep::BindMatchArm(arm.pat));
-                work.push(KStep::PushScopeMark);
-            }
-            work.push(KStep::PopNonTail);
-            work.push(KStep::EnterExpr(scrutinee));
-            work.push(KStep::PushNonTail);
-            Ok(())
-        }
-        _ => Ok(()),
+    work.push(KStep::FinishElse {
+        arms: arms.to_vec(),
+        span,
+    });
+    for arm in arms.iter().rev() {
+        work.extend([
+            KStep::PopScopeMark,
+            KStep::EnterExpr(arm.body),
+            KStep::BindElseArm(arm.pat),
+            KStep::PushScopeMark,
+        ]);
     }
+    work.extend([
+        KStep::PopNonTail,
+        KStep::EnterExpr(base),
+        KStep::PushNonTail,
+    ]);
+    Ok(())
+}
+
+fn lower_kmatch(
+    ctx: &KernelLowerer<'_>,
+    scrutinee: ExprId,
+    arms: &[zed_syntax::ast::MatchArm],
+    span: Span,
+    work: &mut Vec<KStep>,
+) -> Result<(), ElabError> {
+    let scrutinee_ty = ctx
+        .typed
+        .expr_type(scrutinee)
+        .unwrap_or(ctx.typed.arena.any);
+    work.push(KStep::FinishMatch {
+        scrutinee_ty,
+        arms: arms.to_vec(),
+        span,
+    });
+    for arm in arms.iter().rev() {
+        work.extend([KStep::PopScopeMark, KStep::EnterExpr(arm.body)]);
+        if let Some(g) = arm.guard {
+            work.extend([KStep::PopNonTail, KStep::EnterExpr(g), KStep::PushNonTail]);
+        }
+        work.extend([KStep::BindMatchArm(arm.pat), KStep::PushScopeMark]);
+    }
+    work.extend([
+        KStep::PopNonTail,
+        KStep::EnterExpr(scrutinee),
+        KStep::PushNonTail,
+    ]);
+    Ok(())
 }
 
 pub(crate) fn run_k_ctrl_step(
@@ -335,28 +342,12 @@ pub(crate) fn run_k_ctrl_step(
         }
         KStep::EvalArg(src) => eval_karg(ctx, src, work, vals),
         KStep::BindKStmt { targets, span } => bind_k_stmt(ctx, &targets, span),
-        KStep::BindLocalSym { name, synth } => {
-            ctx.bind_scope(name, synth);
-            Ok(())
-        }
-        KStep::PushUnit(span) => {
-            vals.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
-            Ok(())
-        }
         KStep::EnterKLambda {
             params,
             body,
             self_rec_sym,
             span,
         } => enter_klambda_impl(ctx, None, &params, body, self_rec_sym, span, work),
-        KStep::BindElseArm(pat) => {
-            bind_else_pat_syms(ctx, pat);
-            Ok(())
-        }
-        KStep::BindMatchArm(pat) => {
-            bind_kpat_syms(ctx, pat);
-            Ok(())
-        }
         KStep::FinishCall {
             call_id,
             kind,
@@ -409,6 +400,12 @@ fn finish_kterm_step(
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
     match step {
+        KStep::BindLocalSym { name, synth } => ctx.bind_scope(name, synth),
+        KStep::PushUnit(span) => {
+            vals.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
+        }
+        KStep::BindElseArm(pat) => bind_else_pat_syms(ctx, pat),
+        KStep::BindMatchArm(pat) => bind_kpat_syms(ctx, pat),
         KStep::PushNonTail => ctx.non_tail_depth += 1,
         KStep::PopNonTail => ctx.non_tail_depth = ctx.non_tail_depth.saturating_sub(1),
         KStep::PushScopeMark => ctx.scope_marks.push(ctx.sym_undo.len()),
@@ -432,41 +429,6 @@ fn finish_kterm_step(
             kind,
             span,
         } => return finish_kis(ctx, negated, kind, span, vals),
-        KStep::FinishTuple { count, span } => {
-            let items = drain_terms(vals, count);
-            vals.push(ctx.arena.alloc_spanned(Term::Tuple(items), span));
-        }
-        KStep::FinishRange {
-            inclusive,
-            has_end,
-            span,
-        } => {
-            let (end, start) = (has_end.then(|| pop_term(vals)), pop_term(vals));
-            vals.push(ctx.arena.alloc_spanned(
-                Term::Range {
-                    start,
-                    end,
-                    inclusive,
-                },
-                span,
-            ));
-        }
-        KStep::FinishIf { has_else, span } => {
-            let else_br = if has_else {
-                pop_term(vals)
-            } else {
-                ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span)
-            };
-            let (then_br, cond) = (pop_term(vals), pop_term(vals));
-            vals.push(ctx.arena.alloc_spanned(
-                Term::If {
-                    cond,
-                    then_br,
-                    else_br,
-                },
-                span,
-            ));
-        }
         KStep::FinishLambda {
             params,
             pat_slots,
@@ -486,6 +448,46 @@ fn finish_kterm_step(
                 vals,
             );
         }
+        other => finish_kcompound_term(ctx, other, vals),
+    }
+    Ok(())
+}
+
+fn finish_kcompound_term(ctx: &mut KernelLowerer<'_>, step: KStep, vals: &mut Vec<TermId>) {
+    match step {
+        KStep::FinishTuple { count, span } => {
+            let items = drain_terms(vals, count);
+            vals.push(ctx.arena.alloc_spanned(Term::Tuple(items), span));
+        }
+        KStep::FinishRange {
+            inclusive,
+            has_end,
+            span,
+        } => {
+            let (end, start) = (has_end.then(|| pop_term(vals)), pop_term(vals));
+            let term = Term::Range {
+                start,
+                end,
+                inclusive,
+            };
+            vals.push(ctx.arena.alloc_spanned(term, span));
+        }
+        KStep::FinishIf { has_else, span } => {
+            let else_br = if has_else {
+                pop_term(vals)
+            } else {
+                ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span)
+            };
+            let (then_br, cond) = (pop_term(vals), pop_term(vals));
+            vals.push(ctx.arena.alloc_spanned(
+                Term::If {
+                    cond,
+                    then_br,
+                    else_br,
+                },
+                span,
+            ));
+        }
         KStep::ProjectMutRet { span } => {
             let raw = pop_term(vals);
             let out = crate::elab::kernel_bridge_flow::gen_loop::ktuple_get(raw, 1, span, ctx);
@@ -493,5 +495,4 @@ fn finish_kterm_step(
         }
         _ => {}
     }
-    Ok(())
 }

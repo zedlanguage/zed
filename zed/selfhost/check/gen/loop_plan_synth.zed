@@ -296,13 +296,10 @@ local build_gen_var_plans(
         retention: ret_w,
       ),
     );
-    (ff1, rf1) = if exp_base {
-      (ff.push(RecordField(name: gv.raw, ty:)), rf.push(RecordField(name: gv.raw, ty:)))
-    } else { (ff, rf) };
-    (ff', rf') = match exp_primed {
-      #some(psym) -> (ff1.push(RecordField(name: psym.raw, ty:)), rf1.push(RecordField(name: psym.raw, ty:))),
-      #none -> (ff1, rf1),
-    };
+    ff1: [RecordField] = if exp_base { ff.push(RecordField(name: gv.raw, ty:)) } else { ff };
+    rf1: [RecordField] = if exp_base { rf.push(RecordField(name: gv.raw, ty:)) } else { rf };
+    ff' = match exp_primed { #some(psym) -> ff1.push(RecordField(name: psym.raw, ty:)), #none -> ff1 };
+    rf' = match exp_primed { #some(psym) -> rf1.push(RecordField(name: psym.raw, ty:)), #none -> rf1 };
   };
   (gvp.out, gvp.ff, gvp.rf)
 }

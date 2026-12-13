@@ -1,5 +1,6 @@
 //! Zero-dependency RFC 8259 JSON formatting and Zed value surface/canonical renderers.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use zed_diag::{DiagDoc, Severity, render_plain_batch};
@@ -31,94 +32,100 @@ pub fn format_surface(val: &Value, interner: &Interner) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Int(i) => i.to_string(),
         Value::Rat(r) => format!("{r}"),
-        Value::F64(f) => {
-            let x = f.get();
-            if x.is_nan() {
-                "NaN".to_owned()
-            } else if x.is_infinite() {
-                if x.is_sign_negative() { "-inf" } else { "inf" }.to_owned()
-            } else if x.fract() == 0.0 && x.abs() < 1e15 {
-                format!("{x:.1}")
-            } else {
-                format!("{x}")
-            }
-        }
+        Value::F64(f) => format_f64_surface(f.get()),
         Value::Str(s) => format!("{s:?}"),
         Value::Bytes(bs) => format!("bytes[{}]", bs.len()),
-        Value::Atom { name, payload } => {
-            let nm = interner.resolve_or_empty(*name);
-            if payload.is_empty() {
-                format!("#{nm}")
-            } else {
-                let args: Vec<String> = payload
-                    .iter()
-                    .map(|v| format_surface(v, interner))
-                    .collect();
-                format!("#{nm}({})", args.join(", "))
-            }
-        }
+        Value::Atom { name, payload } => format_atom_surface(*name, payload, interner),
         Value::Tuple(items) => {
             let parts: Vec<String> = items.iter().map(|v| format_surface(v, interner)).collect();
             format!("({})", parts.join(", "))
         }
-        Value::Record(map) => {
-            if map.is_empty() {
-                return "{}".to_owned();
-            }
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| {
-                    format!(
-                        "{}: {}",
-                        interner.resolve_or_empty(*k),
-                        format_surface(v, interner)
-                    )
-                })
-                .collect();
-            format!("{{ {} }}", parts.join(", "))
-        }
-        Value::KeyPath(kp) => {
-            let parts: Vec<String> = kp
-                .iter()
-                .map(|v| format!("[{}]", format_surface(v, interner)))
-                .collect();
-            parts.join("")
-        }
+        Value::Record(map) => format_record_surface(map, interner),
+        Value::KeyPath(kp) => kp
+            .iter()
+            .map(|v| format!("[{}]", format_surface(v, interner)))
+            .collect(),
         Value::Range(r) => format!("{r:?}"),
-        Value::IntervalSet(iv) => {
-            let parts: Vec<String> = iv
-                .iter()
-                .map(|(lo, hi)| {
-                    if lo == hi {
-                        format!("{lo}")
-                    } else {
-                        format!("{lo}..={hi}")
-                    }
-                })
-                .collect();
-            format!("IntervalSet[{}]", parts.join(", "))
-        }
-        Value::Family(m) => {
-            if is_seq_family(m) {
-                let parts: Vec<String> = m.values().map(|v| format_surface(v, interner)).collect();
-                format!("[{}]", parts.join(", "))
-            } else {
-                let parts: Vec<String> = m
-                    .iter()
-                    .map(|(k, v)| {
-                        format!(
-                            "{} -> {}",
-                            format_surface(k, interner),
-                            format_surface(v, interner)
-                        )
-                    })
-                    .collect();
-                format!("{{ {} }}", parts.join(", "))
-            }
-        }
+        Value::IntervalSet(iv) => format_interval_set_surface(iv),
+        Value::Family(m) => format_family_surface(m, interner),
         Value::Closure(_) => "<fn>".to_owned(),
         Value::Lazy(_) => "<lazy>".to_owned(),
         Value::UnboundKey => "<unbound>".to_owned(),
+    }
+}
+
+fn format_f64_surface(x: f64) -> String {
+    if x.is_nan() {
+        "NaN".to_owned()
+    } else if x.is_infinite() {
+        if x.is_sign_negative() { "-inf" } else { "inf" }.to_owned()
+    } else if x.fract() == 0.0 && x.abs() < 1e15 {
+        format!("{x:.1}")
+    } else {
+        format!("{x}")
+    }
+}
+
+fn format_atom_surface(name: zed_intern::SymId, payload: &[Value], interner: &Interner) -> String {
+    let nm = interner.resolve_or_empty(name);
+    if payload.is_empty() {
+        format!("#{nm}")
+    } else {
+        let args: Vec<String> = payload
+            .iter()
+            .map(|v| format_surface(v, interner))
+            .collect();
+        format!("#{nm}({})", args.join(", "))
+    }
+}
+
+fn format_record_surface(map: &BTreeMap<zed_intern::SymId, Value>, interner: &Interner) -> String {
+    if map.is_empty() {
+        return "{}".to_owned();
+    }
+    let parts: Vec<String> = map
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}: {}",
+                interner.resolve_or_empty(*k),
+                format_surface(v, interner)
+            )
+        })
+        .collect();
+    format!("{{ {} }}", parts.join(", "))
+}
+
+fn format_interval_set_surface(iv: &[(i64, i64)]) -> String {
+    let parts: Vec<String> = iv
+        .iter()
+        .map(|(lo, hi)| {
+            if lo == hi {
+                format!("{lo}")
+            } else {
+                format!("{lo}..={hi}")
+            }
+        })
+        .collect();
+    format!("IntervalSet[{}]", parts.join(", "))
+}
+
+fn format_family_surface(m: &BTreeMap<Value, Value>, interner: &Interner) -> String {
+    if is_seq_family(m) {
+        let parts: Vec<String> = m.values().map(|v| format_surface(v, interner)).collect();
+        format!("[{}]", parts.join(", "))
+    } else {
+        let parts: Vec<String> = m
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{} -> {}",
+                    format_surface(k, interner),
+                    format_surface(v, interner)
+                )
+            })
+            .collect();
+        format!("{{ {} }}", parts.join(", "))
     }
 }
 

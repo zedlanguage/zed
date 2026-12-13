@@ -232,7 +232,7 @@ mix_ddg_and_attached_plans_digest(
   with_plans = if zir_has_attached_plans(m) {
     mix_attached_plans(with_ranks, m, interner, value_digests, func_digests)
   } else { with_ranks };
-  with_intr = mix_intrinsics_digest(mix_par_fork_plans_digest(with_plans, m, value_digests), m);
-  with_ffi = mix_ffi_digest(with_intr, m);
+  with_intr = mix_intrinsics_digest(mix_par_fork_plans_digest(with_plans, m, value_digests), m, func_digests);
+  with_ffi = mix_ffi_digest(with_intr, m, interner, func_digests);
   mix_linalg_ad_digest(with_ffi, m, interner, func_digests)
 }

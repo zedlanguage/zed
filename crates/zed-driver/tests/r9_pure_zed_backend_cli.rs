@@ -85,15 +85,19 @@ fn locate_or_build_zedc() -> Result<PathBuf, Box<dyn Error>> {
             return Ok(cand);
         }
     }
-    let profile_dir = exe
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("cannot locate cargo profile directory")?;
-    let profile_name = profile_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("debug");
+    let mut profile_dir = None;
+    let mut profile_name = "debug";
+    for anc in exe.ancestors().skip(1) {
+        if let Some(name) = anc.file_name().and_then(|n| n.to_str())
+            && matches!(name, "debug" | "release" | "bench-test")
+        {
+            profile_dir = Some(anc.to_path_buf());
+            profile_name = name;
+            break;
+        }
+    }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let profile_dir = profile_dir.unwrap_or_else(|| root.join("build/cargo/debug"));
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&root)
         .args(["build", "--offline", "-p", "zedc", "--bin", "zedc"]);

@@ -61,7 +61,7 @@ import syntax.format.doc.{doc_empty, doc_hard_line, doc_if_break, doc_line, doc_
 
 import syntax.format.doc_render.{doc_render};
 
-import syntax.format.options.{FormatOptions, format_options_for_mode, format_options_legacy};
+import syntax.format.options.{FormatOptions, format_options_for_mode};
 
 import syntax.format.trivia.{
   SourceTrivia,
@@ -221,7 +221,11 @@ format_module_canonical_with_mode(
 ///
 /// Mirrors `zed_syntax::format_source_canonical`.
 format_source_canonical(file: FileId, source: Utf8String) -> CanonicalFormatOutput
-  | CanonicalFormatError = format_source_canonical_with_options(file, source, format_options_legacy());
+  | CanonicalFormatError = format_source_canonical_with_options(
+  file,
+  source,
+  format_options_for_mode(#dotAssign),
+);
 
 /// Formats [source] under explicit syntax [mode] at 110 columns with fail-closed AST and comment
 /// verification.

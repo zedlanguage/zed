@@ -960,3 +960,149 @@ main() -> int {
     );
     Ok(())
 }
+
+#[test]
+fn t07_higher_order_fn_param_units_and_subtyping_four_way() -> TestRes {
+    // 1. Positive 4-way parity: matching function-typed parameter units (`i1_8m`) AND
+    //    `assumedUnits(u)` parameter accepting strict `units(u)` function (`design/04-04:498`).
+    let ok_strict = r#"
+pos(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t;
+apply(f: (f64 with units("s")) -> f64 with units("m")) -> f64 {
+    y = f(2.0 with units("s"));
+    y without units("m")
+}
+apply_jvp(f: (f64 with units("s"), f64 with units("s")) -> (f64 with units("m"), f64 with units("m"))) -> f64 {
+    (_, dy) = f(2.0 with units("s"), 1.0 with units("s"));
+    dy without units("m")
+}
+apply_assumed(f: (f64 with assumedUnits("s")) -> f64 with units("m")) -> f64 {
+    y = f(2.0 with units("s"));
+    y without units("m")
+}
+main() -> int {
+    a = apply(pos);
+    b = apply_jvp(jvp(pos));
+    c = apply_assumed(pos);
+    if a > 11.9 && a < 12.1 && b > 11.9 && b < 12.1 && c > 11.9 && c < 12.1 then 123 else 0
+}
+"#;
+    assert_four_way("ho_fn_param_units_ok", ok_strict, "int:123")?;
+
+    // 2. Negative controls (`i1_8h`..`i1_8l` + strict-rejects-assumed + unitless-fn-reject):
+    for (tag, bad_src, code) in [
+        (
+            "i1_8h_jvp_wrong_tangent_param",
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n\
+             apply(f: (f64 with units(\"s\"), f64 with units(\"kg\")) -> (f64 with units(\"m\"), f64 with units(\"m\"))) -> f64 {\n\
+                 (_, dy) = f(2.0 with units(\"s\"), 1.0 with units(\"kg\"));\n\
+                 dy without units(\"m\")\n\
+             }\n\
+             main() -> f64 = apply(jvp(pos));\n",
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "i1_8i_named_fn_param_mismatch",
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n\
+             apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 { y = f(2.0 with units(\"kg\")); y without units(\"m\") }\n\
+             main() -> f64 = apply(pos);\n",
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "i1_8j_inline_lambda_param_mismatch",
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n\
+             apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 { y = f(2.0 with units(\"kg\")); y without units(\"m\") }\n\
+             main() -> f64 = apply((t: f64 with units(\"s\")) -> pos(t));\n",
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "i1_8k_internal_param_call_wrong_unit",
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n\
+             apply(f: (f64 with units(\"kg\")) -> f64 with units(\"m\")) -> f64 { y = f(2.0 with units(\"s\")); y without units(\"m\") }\n\
+             main() -> f64 = apply(pos);\n",
+            "E_UNIT_RESCALE_REJECTED",
+        ),
+        (
+            "i1_8l_return_unit_mismatch",
+            "pos(t: f64 with units(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n\
+             apply(f: (f64 with units(\"s\")) -> f64 with units(\"kg\")) -> f64 { y = f(2.0 with units(\"s\")); y without units(\"kg\") }\n\
+             main() -> f64 = apply(pos);\n",
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "ho_strict_param_rejects_assumed_fn",
+            "pos_a(t: f64 with assumedUnits(\"s\")) -> f64 with units(\"m\") = (3.0 with units(\"m s^-2\")) * t * t;\n\
+             apply(f: (f64 with units(\"s\")) -> f64 with units(\"m\")) -> f64 { y = f(2.0 with units(\"s\")); y without units(\"m\") }\n\
+             main() -> f64 = apply(pos_a);\n",
+            "E_UNIT_MISMATCH",
+        ),
+        (
+            "ho_unit_param_rejects_unitless_fn",
+            "plain(t: f64) -> f64 = 3.0 * t * t;\n\
+             apply(f: (f64 with units(\"s\")) -> f64 with units(\"m\")) -> f64 { y = f(2.0 with units(\"s\")); y without units(\"m\") }\n\
+             main() -> f64 = apply(plain);\n",
+            "E_UNIT_MISMATCH",
+        ),
+    ] {
+        assert_compile_diag(tag, bad_src, code)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn t08_ho_fn_param_units_methods_lambdas_nested_tuples_and_unitless() -> TestRes {
+    let ok_src = r#"
+struct Runner { tag: int }
+pos(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t;
+nested(t: f64 with units("s")) -> ((f64 with units("m"), f64), f64) = ((pos(t), 1.0), 2.0);
+unitless_in_tup(x: f64) -> (f64 with units("m"), f64) = (x with units("m"), x);
+plain_scalar(x: f64) -> f64 = x + 1.0;
+Runner.run(f: (f64 with units("s")) -> f64 with units("m")) -> f64 {
+    y = f(2.0 with units("s"));
+    y without units("m")
+}
+apply_nested(f: (f64 with units("s")) -> ((f64 with units("m"), f64), f64)) -> f64 {
+    (p, _) = f(2.0 with units("s"));
+    (a, _) = p;
+    a without units("m")
+}
+apply_u_tup(f: (f64) -> (f64 with units("m"), f64)) -> f64 {
+    (a, _) = f(12.0);
+    a without units("m")
+}
+apply_plain(f: (f64) -> f64) -> f64 = f(2.0);
+apply_bool(f: (bool) -> bool) -> bool = f(true);
+id_bool(b: bool) -> bool = b;
+fn_no_ret(x: f64) = x;
+apply_def(f: (f64 with units("s")) -> f64 with units("m") = pos) -> f64 {
+    y = f(2.0 with units("s"));
+    y without units("m")
+}
+main() -> int {
+    r = Runner(tag: 1);
+    a = r.run(pos);
+    b = apply_nested(nested);
+    c = apply_plain(plain_scalar) + apply_plain((x) -> fn_no_ret(x));
+    h = (g: (f64 with units("s")) -> f64 with units("m")) -> (g(2.0 with units("s")) without units("m"));
+    h_plain = (g: (f64) -> f64) -> g(2.0);
+    d = h(pos) + h_plain(plain_scalar) - 3.0;
+    e = r.run(if true then pos else pos);
+    f = apply_u_tup(unitless_in_tup);
+    k = apply_def();
+    e2 = (if true then apply_plain else apply_plain)(plain_scalar);
+    e3 = r.run((t: f64 with units("s")) -> (3.0 with units("m s^-2")) * t * t);
+    if apply_bool(id_bool) && a > 11.9 && b > 11.9 && c > 4.9 && d > 11.9 && e > 11.9 && f > 11.9 && k > 11.9 && e2 > 2.9 && e3 > 11.9 then 42 else 0
+}
+"#;
+    assert_four_way("ho_fn_edges_ok", ok_src, "int:42")?;
+    let bad_tup = r#"
+plain_tup(t: f64) -> (f64, f64) = (t, t);
+apply_t(f: (f64 with units("s")) -> (f64 with units("m"), f64 with units("m"))) -> f64 {
+    (a, _) = f(2.0 with units("s"));
+    a without units("m")
+}
+forward_t(g: (f64) -> (f64, f64)) -> f64 = apply_t(g);
+main() -> f64 = apply_t(plain_tup) + forward_t(plain_tup);
+"#;
+    assert_compile_diag("ho_fn_unitless_tup_reject", bad_tup, "E_UNIT_MISMATCH")?;
+    Ok(())
+}

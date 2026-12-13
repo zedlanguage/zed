@@ -136,6 +136,12 @@ impl StagedWorkspace {
                 fs::copy(&src, &dst)?;
             }
         }
+        let member_res = selfhost.join("check/member_res.zed");
+        if member_res.is_file() {
+            let dst = root.join("check/member_res.zed");
+            fs::create_dir_all(dst.parent().ok_or("no parent dir")?)?;
+            fs::copy(&member_res, &dst)?;
+        }
         Ok(Self { root })
     }
 

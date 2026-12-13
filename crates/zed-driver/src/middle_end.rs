@@ -343,40 +343,7 @@ fn optimize_residual_inner(
     };
     let ad_cleaned = run_ad_opt_pass(module, &mut report)?;
     if let Some(table) = unsupported_table(module) {
-        let mut early_opt = ad_cleaned;
-        if table == "cryptosafe_funcs" {
-            let fast = validate_cryptosafe_fast_path(host_target_kind())?;
-            report.strategy_digest = fast.strategy_digest;
-            report.codegen_strategy_digest = fast.codegen_strategy_digest;
-            report.proof_unlocks = fast.catalog_unlocks;
-        } else if level == MiddleEndLevel::Release {
-            let mut opt = module.clone();
-            let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
-            report.fold_plans = fp.total_plans;
-            if fp.changed {
-                early_opt = Some(opt);
-            }
-        }
-        report.skipped = Some(table);
-        if level == MiddleEndLevel::Release {
-            let plan_mod = early_opt.as_ref().unwrap_or(module);
-            vector_par_pass::run_tier_vector_plan_only(plan_mod, &mut report)?;
-        }
-        if let Some(mut early) = early_opt {
-            let rc = validate_and_plan_rc(&mut early)?;
-            report.nodes_after = early.nodes.len();
-            report.applied = true;
-            return Ok(MiddleEndOutput {
-                optimized: Some((early, rc)),
-                report,
-                egraph_certs: Vec::new(),
-            });
-        }
-        return Ok(MiddleEndOutput {
-            optimized: None,
-            report,
-            egraph_certs: Vec::new(),
-        });
+        return run_unsupported_table_path(module, table, level, ad_cleaned, report);
     }
     let schedule = validate_strategy_for_mode(mode, level, host_target_kind())?;
     let cfg = if schedule.run_fusion {
@@ -386,52 +353,18 @@ fn optimize_residual_inner(
     };
     let opt_input = ad_cleaned.as_ref().unwrap_or(module);
     let (mut opt, mut rc) = optimize_and_check(opt_input, interner, &cfg, optimizer, &mut report)?;
-    let mut egraph_certs = Vec::new();
-    if schedule.run_egraph {
-        let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
-        report.fold_plans = fp.total_plans;
-        let mut needs_rc = fp.changed;
-        let eg_cfg = EGraphPassConfig {
-            run_newton_cost_check: schedule.run_newton_fix,
-            ..EGraphPassConfig::default()
-        };
-        let eg = egraph_pass_with_config(&opt, interner, &eg_cfg)?;
-        report.egraph_funcs = eg.funcs;
-        report.egraph_merges = eg.merges;
-        report.egraph_certs_verified = eg.certs.len();
-        report.egraph_newton_sccs = eg.newton_sccs;
-        egraph_certs = eg.certs;
-        if let Some(spliced) = eg.module {
-            opt = spliced;
-            needs_rc = true;
-        }
-        let rf = reuse_fuse_pass::run_reuse_fuse_pass_opts(&opt, interner, allow_rec_transform)?;
-        reuse_fuse_pass::record_report(&mut report, rf.stats);
-        if let Some((rf_mod, rf_rc)) = rf.replaced {
-            (opt, rc) = (rf_mod, rf_rc);
-        }
-        let reactive_out = reactive_pass::run_reactive_middle_end_pass(
-            &opt,
+    let egraph_certs = if schedule.run_egraph {
+        run_egraph_and_fusion_passes(
+            &mut opt,
+            &mut rc,
             interner,
-            None,
-            zed_stage::reactive::ReactivityProfile::balanced(),
-            zed_rt::retained_port::PortRetentionProfile::balanced(),
-            &[],
-        )?;
-        report.reactive = reactive_out.stats;
-        if let Some((hoisted_mod, hoisted_rc)) = reactive_out.rewritten {
-            opt = hoisted_mod;
-            rc = hoisted_rc;
-        }
-        let sf = stream_fuse_pass::run_stream_fuse_pass(&mut opt)?;
-        report.stream_plans_fused = sf.plans_optimized;
-        report.stream_fuse_certs_verified = sf.certs_verified;
-        report.stream_stages_eliminated = sf.stages_eliminated;
-        needs_rc |= vector_par_pass::run_vector_par_passes(&mut opt, interner, &mut report)?;
-        if needs_rc {
-            rc = validate_and_plan_rc(&mut opt)?;
-        }
-    }
+            &schedule,
+            allow_rec_transform,
+            &mut report,
+        )?
+    } else {
+        Vec::new()
+    };
     let unlocks = compute_module_proof_unlocks(&opt, None, &schedule)?;
     report.strategy_digest = unlocks.strategy_digest;
     report.codegen_strategy_digest = unlocks.codegen_plan_digest;
@@ -445,6 +378,98 @@ fn optimize_residual_inner(
         report,
         egraph_certs,
     })
+}
+
+fn run_unsupported_table_path(
+    module: &ZirModule,
+    table: &'static str,
+    level: MiddleEndLevel,
+    mut early_opt: Option<ZirModule>,
+    mut report: MiddleEndReport,
+) -> Result<MiddleEndOutput, DriverError> {
+    if table == "cryptosafe_funcs" {
+        let fast = validate_cryptosafe_fast_path(host_target_kind())?;
+        report.strategy_digest = fast.strategy_digest;
+        report.codegen_strategy_digest = fast.codegen_strategy_digest;
+        report.proof_unlocks = fast.catalog_unlocks;
+    } else if level == MiddleEndLevel::Release {
+        let mut opt = module.clone();
+        let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
+        report.fold_plans = fp.total_plans;
+        if fp.changed {
+            early_opt = Some(opt);
+        }
+    }
+    report.skipped = Some(table);
+    if level == MiddleEndLevel::Release && table != "cryptosafe_funcs" {
+        let plan_mod = early_opt.as_ref().unwrap_or(module);
+        vector_par_pass::run_tier_vector_plan_only(plan_mod, &mut report)?;
+    }
+    let optimized = if let Some(mut early) = early_opt {
+        let rc = validate_and_plan_rc(&mut early)?;
+        report.nodes_after = early.nodes.len();
+        report.applied = true;
+        Some((early, rc))
+    } else {
+        None
+    };
+    Ok(MiddleEndOutput {
+        optimized,
+        report,
+        egraph_certs: Vec::new(),
+    })
+}
+
+fn run_egraph_and_fusion_passes(
+    opt: &mut ZirModule,
+    rc: &mut ModuleRcPlan,
+    interner: &Interner,
+    schedule: &StrategySchedule,
+    allow_rec_transform: bool,
+    report: &mut MiddleEndReport,
+) -> Result<Vec<EGraphCertEntry>, DriverError> {
+    let fp = apply_fold_plans(opt, Determinism::BitIdentical)?;
+    report.fold_plans = fp.total_plans;
+    let mut needs_rc = fp.changed;
+    let eg_cfg = EGraphPassConfig {
+        run_newton_cost_check: schedule.run_newton_fix,
+        ..EGraphPassConfig::default()
+    };
+    let eg = egraph_pass_with_config(opt, interner, &eg_cfg)?;
+    report.egraph_funcs = eg.funcs;
+    report.egraph_merges = eg.merges;
+    report.egraph_certs_verified = eg.certs.len();
+    report.egraph_newton_sccs = eg.newton_sccs;
+    if let Some(spliced) = eg.module {
+        *opt = spliced;
+        needs_rc = true;
+    }
+    let rf = reuse_fuse_pass::run_reuse_fuse_pass_opts(opt, interner, allow_rec_transform)?;
+    reuse_fuse_pass::record_report(report, rf.stats);
+    if let Some((rf_mod, rf_rc)) = rf.replaced {
+        (*opt, *rc) = (rf_mod, rf_rc);
+    }
+    let reactive_out = reactive_pass::run_reactive_middle_end_pass(
+        opt,
+        interner,
+        None,
+        zed_stage::reactive::ReactivityProfile::balanced(),
+        zed_rt::retained_port::PortRetentionProfile::balanced(),
+        &[],
+    )?;
+    report.reactive = reactive_out.stats;
+    if let Some((hoisted_mod, hoisted_rc)) = reactive_out.rewritten {
+        (*opt, *rc) = (hoisted_mod, hoisted_rc);
+    }
+    let sf = stream_fuse_pass::run_stream_fuse_pass(opt)?;
+    report.stream_plans_fused = sf.plans_optimized;
+    report.stream_fuse_certs_verified = sf.certs_verified;
+    report.stream_stages_eliminated = sf.stages_eliminated;
+    needs_rc |= vector_par_pass::run_vector_par_passes(opt, interner, report)?;
+    if needs_rc {
+        *rc = validate_and_plan_rc(opt)?;
+    }
+    Ok(eg.certs)
 }
 
 #[cfg(test)]

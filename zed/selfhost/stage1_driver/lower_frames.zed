@@ -143,7 +143,6 @@ struct Emit { b: IrBuilder, exts: ExtPool }
 /// - [loop_step_var]: Immutable `loop i` step variable name (`""` if absent).
 /// - [in_loop]: `true` when inside at least one enclosing `loop`.
 /// - [break_jmps]: Recorded `IR_JMP` instruction indices emitted by `break;` inside the active loop.
-/// - [break_snaps]: Snapshotted flat vreg vectors parallel to [break_jmps].
 /// - [consts]: Known compile-time constant integer map (`vreg_id -> int`) for div-by-zero & bounds checks.
 /// - [exts]: Lazy [ExtPool] for external runtime helpers.
 /// - [terminated]: `true` when the currently open block has already emitted its terminator.
@@ -157,7 +156,6 @@ struct LowerSt {
   loop_step_var: Utf8String,
   in_loop: bool,
   break_jmps: [int],
-  break_snaps: [[int]],
   consts: Map(int, int),
   exts: ExtPool,
   rodata: RodataPool,
@@ -364,11 +362,11 @@ struct LoopBodyFrame {
   outer_step_var: Utf8String,
   outer_in_loop: bool,
   outer_bjs: [int],
-  outer_bsn: [[int]],
   parts: LoopParts,
   names: [Utf8String],
   shapes: [LowerVal],
   exposed_flags: [bool],
+  primed_exposed_flags: [bool],
   hdr_blk: int,
   hdr_vs: [int],
   prev_hdr_vs: [int],

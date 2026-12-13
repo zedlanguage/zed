@@ -150,91 +150,27 @@ pub(crate) enum StepItem {
 /// `O(|items| log |items| + |AST_edges|)` time so every producer (`x` or `x'`)
 /// evaluates before any consumer in the same checkpoint level or post-checkpoint
 /// batch, breaking ties deterministically by ascending input position.
-pub(crate) fn topo_sort_step_items(
-    ast: &AstArena,
-    step_local_idx: &FastHashMap<SymId, usize>,
-    parsed: &ParsedLoopBody,
-    items: &mut Vec<StepItem>,
-) {
+fn step_item_root_expr(parsed: &ParsedLoopBody, item: StepItem) -> Option<ExprId> {
+    match item {
+        StepItem::Local(slot) => parsed
+            .step_local_by_slot
+            .get(slot)
+            .copied()
+            .flatten()
+            .map(|p| parsed.step_local_stmts[p].value),
+        StepItem::Primed(u) => parsed.primed_updates.get(u).map(|upd| match upd.kind {
+            PrimedUpdateKind::Direct { expr, .. }
+            | PrimedUpdateKind::CondTree(expr)
+            | PrimedUpdateKind::MutCall { call_eid: expr }
+            | PrimedUpdateKind::MutFor { for_eid: expr, .. } => expr,
+        }),
+    }
+}
+
+fn kahn_order_items(items: &[StepItem], adj: &[Vec<usize>], mut indeg: Vec<u32>) -> Vec<StepItem> {
     let n = items.len();
-    if n <= 1 {
-        return;
-    }
-    let mut pos_by_local: FastHashMap<usize, usize> = FastHashMap::default();
-    let mut pos_by_primed: FastHashMap<SymId, usize> = FastHashMap::default();
-    let mut pos_by_mut_call: FastHashMap<ExprId, usize> = FastHashMap::default();
-    for (pos, &item) in items.iter().enumerate() {
-        match item {
-            StepItem::Local(s) => {
-                pos_by_local.insert(s, pos);
-            }
-            StepItem::Primed(u) => {
-                if let Some(upd) = parsed.primed_updates.get(u) {
-                    if let Some(ps) = upd.primed_sym {
-                        pos_by_primed.entry(ps).or_insert(pos);
-                    }
-                    if let PrimedUpdateKind::MutCall { call_eid } = upd.kind {
-                        pos_by_mut_call.entry(call_eid).or_insert(pos);
-                    }
-                }
-            }
-        }
-    }
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut indeg: Vec<u32> = vec![0; n];
-    let mut syms = Vec::new();
-    let mut seen = FastHashSet::default();
-    let mut edge_seen = FastHashSet::default();
-    for (idx, &item) in items.iter().enumerate() {
-        let root = match item {
-            StepItem::Local(slot) => parsed
-                .step_local_by_slot
-                .get(slot)
-                .copied()
-                .flatten()
-                .map(|p| parsed.step_local_stmts[p].value),
-            StepItem::Primed(u) => parsed.primed_updates.get(u).map(|upd| match upd.kind {
-                PrimedUpdateKind::Direct { expr, .. }
-                | PrimedUpdateKind::CondTree(expr)
-                | PrimedUpdateKind::MutCall { call_eid: expr }
-                | PrimedUpdateKind::MutFor { for_eid: expr, .. } => expr,
-            }),
-        };
-        let Some(expr) = root else {
-            continue;
-        };
-        syms.clear();
-        seen.clear();
-        edge_seen.clear();
-        if matches!(item, StepItem::Local(_))
-            && let Some(&mut_pos) = pos_by_mut_call.get(&expr)
-            && mut_pos != idx
-            && edge_seen.insert(mut_pos)
-        {
-            adj[mut_pos].push(idx);
-            indeg[idx] += 1;
-        }
-        collect_expr_ident_syms(ast, &[expr], &mut syms, &mut seen);
-        for &sym in &syms {
-            let dep_opt = step_local_idx
-                .get(&sym)
-                .and_then(|s| pos_by_local.get(s).copied())
-                .or_else(|| pos_by_primed.get(&sym).copied());
-            if let Some(dep_idx) = dep_opt
-                && dep_idx != idx
-                && edge_seen.insert(dep_idx)
-            {
-                adj[dep_idx].push(idx);
-                indeg[idx] += 1;
-            }
-        }
-    }
-    let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(n);
-    for (idx, &deg) in indeg.iter().enumerate() {
-        if deg == 0 {
-            ready.push(Reverse(idx));
-        }
-    }
+    let mut ready: BinaryHeap<Reverse<usize>> =
+        (0..n).filter(|&i| indeg[i] == 0).map(Reverse).collect();
     let mut ordered = Vec::with_capacity(n);
     let mut emitted = vec![false; n];
     while let Some(Reverse(u)) = ready.pop() {
@@ -254,7 +190,75 @@ pub(crate) fn topo_sort_step_items(
             }
         }
     }
-    *items = ordered;
+    ordered
+}
+
+pub(crate) fn topo_sort_step_items(
+    ast: &AstArena,
+    step_local_idx: &FastHashMap<SymId, usize>,
+    parsed: &ParsedLoopBody,
+    items: &mut Vec<StepItem>,
+) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    let (mut pos_local, mut pos_primed, mut pos_mut) = (
+        FastHashMap::default(),
+        FastHashMap::default(),
+        FastHashMap::default(),
+    );
+    for (pos, &item) in items.iter().enumerate() {
+        match item {
+            StepItem::Local(s) => {
+                pos_local.insert(s, pos);
+            }
+            StepItem::Primed(u) => {
+                if let Some(upd) = parsed.primed_updates.get(u) {
+                    if let Some(ps) = upd.primed_sym {
+                        pos_primed.entry(ps).or_insert(pos);
+                    }
+                    if let PrimedUpdateKind::MutCall { call_eid } = upd.kind {
+                        pos_mut.entry(call_eid).or_insert(pos);
+                    }
+                }
+            }
+        }
+    }
+    let (mut adj, mut indeg) = (vec![Vec::new(); n], vec![0u32; n]);
+    let (mut syms, mut seen, mut edge_seen) =
+        (Vec::new(), FastHashSet::default(), FastHashSet::default());
+    for (idx, &item) in items.iter().enumerate() {
+        let Some(expr) = step_item_root_expr(parsed, item) else {
+            continue;
+        };
+        syms.clear();
+        seen.clear();
+        edge_seen.clear();
+        if matches!(item, StepItem::Local(_))
+            && let Some(&mp) = pos_mut.get(&expr)
+            && mp != idx
+            && edge_seen.insert(mp)
+        {
+            adj[mp].push(idx);
+            indeg[idx] += 1;
+        }
+        collect_expr_ident_syms(ast, &[expr], &mut syms, &mut seen);
+        for &sym in &syms {
+            let dep = step_local_idx
+                .get(&sym)
+                .and_then(|s| pos_local.get(s).copied())
+                .or_else(|| pos_primed.get(&sym).copied());
+            if let Some(d) = dep
+                && d != idx
+                && edge_seen.insert(d)
+            {
+                adj[d].push(idx);
+                indeg[idx] += 1;
+            }
+        }
+    }
+    *items = kahn_order_items(items, &adj, indeg);
 }
 
 fn classify_loop_kind(plan: &GenLoopPlan) -> ThetaLoopKind {

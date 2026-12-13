@@ -5,6 +5,10 @@
 
 import ds.id.{fill_bools, set_bool};
 
+import resolve.deps.text.{int_to_str};
+
+import span.types.{Span};
+
 import verify.trace_order_types.{GenPlanRef};
 
 import zir.arr.{get_bool, get_int};
@@ -28,13 +32,19 @@ import zir.theta.{ThetaRetentionSpec, ThetaStepCountSpec, theta_step_count_has_p
 /// - [has_nested_theta]: `true` when [body] transitively encloses another `#theta` node.
 struct ThetaEntry { node: NodeId, body: RegionId, outputs: [ValueId], has_nested_theta: bool }
 
-/// Candidate lag-window entry `(plan, var_slot, max_window)` from `frame_plans` or `theta_plans`.
+/// Candidate lag-window entry `(plan, var_slot, max_window, span)` from `frame_plans` or `theta_plans`.
 ///
 /// ## Fields
 /// - [plan]: Owning `GenPlanRef`.
 /// - [var_slot]: Variable slot index.
 /// - [max_window]: Upper lookback window bound (`>= 1`).
-struct LagPlanCand { plan: GenPlanRef, var_slot: int, max_window: int }
+/// - [span]: Source `Span` of the loop plan.
+struct LagPlanCand { plan: GenPlanRef, var_slot: int, max_window: int, span: Span }
+
+/// Encodes a non-synthetic `Span` [sp] into a deterministic key string, or `""` when synthetic.
+lag_span_key(sp: Span) -> Utf8String = if sp.is_synthetic { "" } else {
+  int_to_str(sp.file.raw) ++ ":" ++ int_to_str(sp.start.raw) ++ ":" ++ int_to_str(sp.end.raw)
+};
 
 /// Updates `ranks[pos].edge_rank` in place at `RC=1` when [pos] is in bounds.
 ///
@@ -298,6 +308,7 @@ collect_lag_plan_candidates(module: ZirModule) -> [LagPlanCand] {
               plan: #gprFramePlan(if idx > 4294967295 then 4294967295 else idx),
               var_slot: slot,
               max_window: max_w,
+              span: fp.span,
             ),
           ),
         }
@@ -329,6 +340,7 @@ collect_lag_plan_candidates(module: ZirModule) -> [LagPlanCand] {
                 plan: #gprThetaPlan(if idx > 4294967295 then 4294967295 else idx),
                 var_slot: slot,
                 max_window: max_w,
+                span: tp.span,
               ),
             ),
           }

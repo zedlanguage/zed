@@ -99,7 +99,7 @@ struct Parser {
   depth: int,
 }
 
-/// Creates a `#legacy` parser at depth 0.
+/// Creates a `#dotAssign` parser at depth 0.
 ///
 /// Mirrors `Parser::new`.
 ///
@@ -110,13 +110,13 @@ struct Parser {
 /// - [errors]: Lexical errors, kept in front of the syntax errors.
 ///
 /// ## Returns
-/// A fresh parser in `#legacy` mode.
+/// A fresh parser in `#dotAssign` mode.
 parser_new(
   source: Utf8String,
   tokens: [Token],
   it: StringInterner,
   errors: [SyntaxError],
-) -> Parser = parser_new_with_mode(source, tokens, it, errors, #legacy);
+) -> Parser = parser_new_with_mode(source, tokens, it, errors, #dotAssign);
 
 /// Creates a parser at depth 0 in an explicit syntax mode.
 ///

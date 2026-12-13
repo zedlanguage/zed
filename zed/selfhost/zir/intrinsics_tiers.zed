@@ -44,6 +44,21 @@ target_arch_host() -> TargetArch {
   #x86_64
 }
 
+/// Returns the canonical stable discriminant tag (`1..=5`) for α-invariant digest hashing of [arch].
+///
+/// ## Params
+/// - [arch]: Target architecture variant.
+///
+/// ## Returns
+/// Integer tag matching `TargetArch::tag`.
+target_arch_tag(arch: TargetArch) -> int = match arch {
+  #x86_64 -> 1,
+  #aarch64 -> 2,
+  #armSoftfp -> 3,
+  #wasm32 -> 4,
+  #riscv64 -> 5,
+};
+
 /// One compiled CPU microarchitecture tier inside a single- or multi-target build.
 ///
 /// ## Fields

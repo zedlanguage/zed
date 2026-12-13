@@ -239,33 +239,59 @@ pub(crate) fn run_coll_par_fold(ctx: &mut RtContext, coll: Word, cfg: ParFoldCfg
     }
 }
 
-fn run_coll_inner(ctx: &mut RtContext, coll: Word, cfg: ParFoldCfg) -> Result<FoldOut, RtError> {
-    let tag = ctx.heap.header_inner(coll)?.tag;
-    let ctx_workers = ctx.par_fold_workers();
-    match tag {
-        ObjTag::Array => {
-            let items = ctx.heap.array_items_inner(coll)?;
-            Ok(reduce_words_borrowed(
-                &ctx.heap,
-                &mut ctx.par_fold_sched,
-                ctx_workers,
-                items,
-                cfg,
-            ))
-        }
-        ObjTag::PamSeq => {
-            let len = ctx.heap.pam_seq_len_inner(coll)?;
-            if len == 0 {
-                return Ok(FoldOut::Word(empty_result_word(cfg)));
-            }
-            if cfg.op == par_fold_op::ADD
-                && cfg.policy == par_fold_policy::CANONICAL_TREE
-                && matches!(cfg.carrier, par_fold_carrier::AUTO | par_fold_carrier::INT)
-                && let Ok(Some(sum)) = ctx.heap.pam_seq_range_sum_i64_inner(coll, 0, len)
+fn run_pam_seq_inner(
+    ctx: &mut RtContext,
+    coll: Word,
+    cfg: ParFoldCfg,
+    ctx_workers: Option<u32>,
+) -> Result<FoldOut, RtError> {
+    let len = ctx.heap.pam_seq_len_inner(coll)?;
+    if len == 0 {
+        return Ok(FoldOut::Word(empty_result_word(cfg)));
+    }
+    if cfg.op == par_fold_op::ADD
+        && cfg.policy == par_fold_policy::CANONICAL_TREE
+        && matches!(cfg.carrier, par_fold_carrier::AUTO | par_fold_carrier::INT)
+        && let Ok(Some(sum)) = ctx.heap.pam_seq_range_sum_i64_inner(coll, 0, len)
+    {
+        return Ok(FoldOut::Word(Word::int(sum)));
+    }
+    let items = ctx.heap.pam_seq_to_vec_inner(coll)?;
+    Ok(reduce_words_borrowed(
+        &ctx.heap,
+        &mut ctx.par_fold_sched,
+        ctx_workers,
+        &items,
+        cfg,
+    ))
+}
+
+fn run_pvec_inner(
+    ctx: &mut RtContext,
+    coll: Word,
+    cfg: ParFoldCfg,
+    ctx_workers: Option<u32>,
+) -> Result<FoldOut, RtError> {
+    match ctx.heap.pvec_view_inner(coll)? {
+        PVecView::Empty => Ok(FoldOut::Word(empty_result_word(cfg))),
+        PVecView::Single(items) => Ok(reduce_words_borrowed(
+            &ctx.heap,
+            &mut ctx.par_fold_sched,
+            ctx_workers,
+            items,
+            cfg,
+        )),
+        PVecView::Leaves(len, leaves) => {
+            if let Some(out) =
+                try_reduce_pvec_leaves(&mut ctx.par_fold_sched, ctx_workers, len, &leaves, cfg)
             {
-                return Ok(FoldOut::Word(Word::int(sum)));
+                return Ok(out);
             }
-            let items = ctx.heap.pam_seq_to_vec_inner(coll)?;
+            let items = ctx.heap.pvec_to_vec_inner(coll)?;
+            Ok(reduce_words_slow(&ctx.heap, &items, cfg))
+        }
+        PVecView::ChunkTree => {
+            let items = ctx.heap.pvec_to_vec_inner(coll)?;
             Ok(reduce_words_borrowed(
                 &ctx.heap,
                 &mut ctx.par_fold_sched,
@@ -274,36 +300,26 @@ fn run_coll_inner(ctx: &mut RtContext, coll: Word, cfg: ParFoldCfg) -> Result<Fo
                 cfg,
             ))
         }
-        ObjTag::Range => reduce_range_inner(ctx, coll, cfg),
-        ObjTag::PVecRoot => match ctx.heap.pvec_view_inner(coll)? {
-            PVecView::Empty => Ok(FoldOut::Word(empty_result_word(cfg))),
-            PVecView::Single(items) => Ok(reduce_words_borrowed(
+    }
+}
+
+fn run_coll_inner(ctx: &mut RtContext, coll: Word, cfg: ParFoldCfg) -> Result<FoldOut, RtError> {
+    let tag = ctx.heap.header_inner(coll)?.tag;
+    let w = ctx.par_fold_workers();
+    match tag {
+        ObjTag::Array => {
+            let items = ctx.heap.array_items_inner(coll)?;
+            Ok(reduce_words_borrowed(
                 &ctx.heap,
                 &mut ctx.par_fold_sched,
-                ctx_workers,
+                w,
                 items,
                 cfg,
-            )),
-            PVecView::Leaves(len, leaves) => {
-                if let Some(out) =
-                    try_reduce_pvec_leaves(&mut ctx.par_fold_sched, ctx_workers, len, &leaves, cfg)
-                {
-                    return Ok(out);
-                }
-                let items = ctx.heap.pvec_to_vec_inner(coll)?;
-                Ok(reduce_words_slow(&ctx.heap, &items, cfg))
-            }
-            PVecView::ChunkTree => {
-                let items = ctx.heap.pvec_to_vec_inner(coll)?;
-                Ok(reduce_words_borrowed(
-                    &ctx.heap,
-                    &mut ctx.par_fold_sched,
-                    ctx_workers,
-                    &items,
-                    cfg,
-                ))
-            }
-        },
+            ))
+        }
+        ObjTag::PamSeq => run_pam_seq_inner(ctx, coll, cfg, w),
+        ObjTag::Range => reduce_range_inner(ctx, coll, cfg),
+        ObjTag::PVecRoot => run_pvec_inner(ctx, coll, cfg, w),
         ObjTag::PMap => {
             let vals: Vec<Word> = ctx
                 .heap
@@ -314,7 +330,7 @@ fn run_coll_inner(ctx: &mut RtContext, coll: Word, cfg: ParFoldCfg) -> Result<Fo
             Ok(reduce_words_borrowed(
                 &ctx.heap,
                 &mut ctx.par_fold_sched,
-                ctx_workers,
+                w,
                 &vals,
                 cfg,
             ))
@@ -324,7 +340,7 @@ fn run_coll_inner(ctx: &mut RtContext, coll: Word, cfg: ParFoldCfg) -> Result<Fo
             Ok(reduce_words_borrowed(
                 &ctx.heap,
                 &mut ctx.par_fold_sched,
-                ctx_workers,
+                w,
                 &items,
                 cfg,
             ))

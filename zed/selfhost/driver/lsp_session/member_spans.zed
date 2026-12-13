@@ -26,7 +26,7 @@ struct MemberSpanSite { expr_id: ExprId, start: int, end: int }
 ///
 /// ## Params
 /// - [sites]: Member-access sites in source order.
-/// - [table]: Post-check [MemberResTable].
+/// - [table]: Post-check `MemberResTable`.
 /// - [interner]: String interner for resolving member names.
 ///
 /// ## Returns

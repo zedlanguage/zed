@@ -163,7 +163,11 @@ local sort_locs(xs: [FuncLineLoc]) -> [FuncLineLoc] {
 }
 
 /// Encodes DWARF5 `.debug_line` header (version 5, address_size 8, directory + file tables).
-local encode_line_header(dir_clean: Utf8String, files: [Utf8String]) -> [int] {
+///
+/// Populates a secondary relative directory entry alongside [dir_clean] and appends a fallback entry for
+/// [file_clean] so single-file compilation units always populate File Table Entry `1` alongside Entry `0`
+/// (`DWARF5 §6.2.2` initializes the line-program `file` register to `1`).
+local encode_line_header(dir_clean: Utf8String, file_clean: Utf8String, files: [Utf8String]) -> [int] {
   b0 = push_u32_le([], 0);
   b1 = push_u16_le(b0, 5);
   b2 = push_u8(b1, 8);
@@ -173,12 +177,14 @@ local encode_line_header(dir_clean: Utf8String, files: [Utf8String]) -> [int] {
   hdr_start = b4.len;
   // min_inst_len=1, max_ops=1, default_is_stmt=1, line_base=-5, line_range=14, opcode_base=13.
   b5 = push_bytes(b4, [1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
-  // Directory format: 1 entry (DW_LNCT_path=1, DW_FORM_string=8), 1 directory.
-  b6 = push_cstr(push_bytes(b5, [1, 1, 8, 1]), dir_clean);
+  // Directory format: 1 entry (DW_LNCT_path=1, DW_FORM_string=8), 2 directories (dir_clean and rel_dir).
+  rel_dir = if dir_clean == "." then "./" else ".";
+  b6 = push_cstr(push_cstr(push_bytes(b5, [1, 1, 8, 2]), dir_clean), rel_dir);
   // File name format: 2 entries (DW_LNCT_path=1/FORM_string=8, DW_LNCT_directory_index=2/FORM_udata=15).
-  fcount = if files.len == 0 then 1 else files.len;
+  base_cnt = if files.len == 0 then 1 else files.len;
+  fcount = base_cnt + 1;
   b7 = push_uleb128(push_bytes(b6, [2, 1, 8, 2, 15]), fcount);
-  b8 = if files.len == 0 { push_uleb128(push_cstr(b7, "<zed>"), 0) } else {
+  b8a = if files.len == 0 { push_uleb128(push_cstr(b7, file_clean), 0) } else {
     loop i {
       initial .acc = b7;
       while i < files.len;
@@ -186,6 +192,7 @@ local encode_line_header(dir_clean: Utf8String, files: [Utf8String]) -> [int] {
       acc' = push_uleb128(push_cstr(acc, nm), 0);
     }.acc
   };
+  b8 = push_uleb128(push_cstr(b8a, file_clean), 1);
   patch_u32_le(b8, hdr_len_pos, b8.len - hdr_start)
 }
 
@@ -276,7 +283,7 @@ emit_dwarf5_sections(
   primary = if source_files.len > 0 then (source_files[0] else #outOfBounds -> module_name) else module_name;
   file_clean = sanitize_dwarf_str(primary, "<zed>");
   files_tbl = if source_files.len > 0 then source_files else [file_clean];
-  line_hdr = encode_line_header(dir_clean, files_tbl);
+  line_hdr = encode_line_header(dir_clean, file_clean, files_tbl);
   res = loop i {
     initial .line_buf = line_hdr;
     initial .relocs: [DwarfReloc] = [];

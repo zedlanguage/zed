@@ -107,10 +107,9 @@ pub fn analyze_loop_flow(
 ) -> LoopFlowAnalysis {
     let mut out = LoopFlowAnalysis::default();
     let gen_set: FastHashSet<SymId> = summary.gen_vars.iter().copied().collect();
-
     for (idx, sl) in summary.step_locals.iter().enumerate() {
-        let u = u32::try_from(idx).unwrap_or(u32::MAX);
-        out.binding_index.insert(sl.name, u);
+        out.binding_index
+            .insert(sl.name, u32::try_from(idx).unwrap_or(u32::MAX));
         out.break_dag.bindings.push(BindingNodeInput {
             name: sl.name,
             stmt: sl.stmt,
@@ -137,7 +136,6 @@ pub fn analyze_loop_flow(
             reads_primed: false,
         });
     }
-
     let ctx = FlowScanCtx {
         arena,
         interner,
@@ -191,18 +189,23 @@ fn scan_loop_body(ctx: &FlowScanCtx<'_>, body: ExprId, out: &mut LoopFlowAnalysi
             ScanTask::PopAliases(saved) => restore_block_aliases(&mut out.binding_index, saved),
             ScanTask::PushShadow(names) => apply_shadow_delta(&mut shadowed, names, true),
             ScanTask::PopShadow(names) => apply_shadow_delta(&mut shadowed, names, false),
-            ScanTask::Stmt { id, top_level } => scan_stmt(
-                ctx,
-                id,
-                top_level,
-                nested_owners.last().copied(),
-                block_owners.last().copied(),
-                &cond_stack,
-                &mut cond_breaks_by_depth,
-                &mut head_cond_breaks,
-                &mut tasks,
-                out,
-            ),
+            ScanTask::Stmt { id, top_level } => {
+                let sc = StmtCtx {
+                    top_level,
+                    nested_owner: nested_owners.last().copied(),
+                    block_owner: block_owners.last().copied(),
+                    cond_stack: &cond_stack,
+                };
+                scan_stmt(
+                    ctx,
+                    id,
+                    &sc,
+                    &mut cond_breaks_by_depth,
+                    &mut head_cond_breaks,
+                    &mut tasks,
+                    out,
+                );
+            }
             ScanTask::Expr {
                 id,
                 owner,
@@ -231,17 +234,17 @@ fn apply_shadow_delta(shadowed: &mut FastHashMap<SymId, u32>, names: Vec<SymId>,
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "iterative statement scanner threads nesting owner, condition stack, break depths, and worklist"
-)]
-fn scan_stmt(
-    ctx: &FlowScanCtx<'_>,
-    sid: StmtId,
+struct StmtCtx<'a> {
     top_level: bool,
     nested_owner: Option<ReadOwner>,
     block_owner: Option<ReadOwner>,
-    cond_stack: &[CondFrame],
+    cond_stack: &'a [CondFrame],
+}
+
+fn scan_stmt(
+    ctx: &FlowScanCtx<'_>,
+    sid: StmtId,
+    sc: &StmtCtx<'_>,
     cond_breaks_by_depth: &mut [Vec<u32>],
     head_cond_breaks: &mut [Vec<u32>],
     tasks: &mut Vec<ScanTask>,
@@ -251,62 +254,62 @@ fn scan_stmt(
         return;
     };
     let span = ctx.arena.stmt_span(sid).unwrap_or_else(Span::synthetic);
-    let in_nested = nested_owner.is_some();
-    let eff_outer = nested_owner.or(block_owner);
+    let in_nested = sc.nested_owner.is_some();
+    let eff_outer = sc.nested_owner.or(sc.block_owner);
     match stmt {
         Stmt::Bind { targets, value, .. } => {
-            record_cond_primed_deps(ctx, targets, cond_stack, out);
-            record_multi_target_primed_stmt(ctx, sid, targets, top_level, out);
-            let owner = resolve_stmt_owner(ctx, targets, top_level, nested_owner, block_owner, out);
-            push_expr_task(*value, owner, false, tasks);
+            scan_bind_stmt(ctx, sid, targets, *value, sc, tasks, out)
         }
         Stmt::Initial { value, .. } => {
-            if let Some(owner) = nested_owner {
+            if let Some(owner) = sc.nested_owner {
                 push_expr_task(*value, owner, false, tasks);
             }
         }
         Stmt::Error => {}
         Stmt::Break if in_nested => {}
         Stmt::While(cond) => {
-            let owner = nested_owner.unwrap_or(ReadOwner::WhileGuard);
-            push_expr_task(*cond, owner, false, tasks);
+            let own = sc.nested_owner.unwrap_or(ReadOwner::WhileGuard);
+            push_expr_task(*cond, own, false, tasks);
         }
         Stmt::Until(cond) => {
-            let owner = nested_owner.unwrap_or(ReadOwner::UntilGuard);
-            push_expr_task(*cond, owner, !in_nested, tasks);
+            let own = sc.nested_owner.unwrap_or(ReadOwner::UntilGuard);
+            push_expr_task(*cond, own, !in_nested, tasks);
         }
         Stmt::Break => record_break_stmt(
             sid,
             span,
-            cond_stack,
+            sc.cond_stack,
             cond_breaks_by_depth,
             head_cond_breaks,
             out,
         ),
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             scan_push_stmt(ctx, target, *value, span, eff_outer, tasks, out);
         }
-        Stmt::Emit { target, value } => match target {
-            Some(t) => scan_push_stmt(ctx, t, *value, span, eff_outer, tasks, out),
-            None => push_expr_task(
+        Stmt::Emit {
+            target: None,
+            value,
+        }
+        | Stmt::Expr(value) => {
+            push_expr_task(
                 *value,
                 eff_outer.unwrap_or(ReadOwner::General),
                 false,
                 tasks,
-            ),
-        },
+            );
+        }
         Stmt::IndexedDef {
             name,
             keys,
             value,
             boundaries,
         } => {
-            let target = [BindTarget::Name(*name)];
-            let owner = resolve_stmt_owner(ctx, &target, top_level, nested_owner, block_owner, out);
-            push_indexed_scan(keys, *value, boundaries, owner, tasks);
-        }
-        Stmt::Expr(e) => {
-            push_expr_task(*e, eff_outer.unwrap_or(ReadOwner::General), false, tasks);
+            let own = resolve_stmt_owner(ctx, &[BindTarget::Name(*name)], sc, out);
+            push_indexed_scan(keys, *value, boundaries, own, tasks);
         }
         Stmt::Return(es) => {
             let owner = eff_outer.unwrap_or(ReadOwner::General);
@@ -314,18 +317,23 @@ fn scan_stmt(
                 push_expr_task(e, owner, false, tasks);
             }
         }
-        Stmt::Decl(did) => scan_local_decl(
-            ctx,
-            sid,
-            *did,
-            top_level,
-            nested_owner,
-            block_owner,
-            cond_stack,
-            tasks,
-            out,
-        ),
+        Stmt::Decl(did) => scan_local_decl(ctx, sid, *did, sc, tasks, out),
     }
+}
+
+fn scan_bind_stmt(
+    ctx: &FlowScanCtx<'_>,
+    sid: StmtId,
+    targets: &[BindTarget],
+    value: ExprId,
+    sc: &StmtCtx<'_>,
+    tasks: &mut Vec<ScanTask>,
+    out: &mut LoopFlowAnalysis,
+) {
+    record_cond_primed_deps(ctx, targets, sc.cond_stack, out);
+    record_multi_target_primed_stmt(ctx, sid, targets, sc.top_level, out);
+    let own = resolve_stmt_owner(ctx, targets, sc, out);
+    push_expr_task(value, own, false, tasks);
 }
 
 fn record_multi_target_primed_stmt(
@@ -352,16 +360,14 @@ fn record_multi_target_primed_stmt(
 fn resolve_stmt_owner(
     ctx: &FlowScanCtx<'_>,
     targets: &[BindTarget],
-    top_level: bool,
-    nested_owner: Option<ReadOwner>,
-    block_owner: Option<ReadOwner>,
+    sc: &StmtCtx<'_>,
     out: &mut LoopFlowAnalysis,
 ) -> ReadOwner {
-    if let Some(n) = nested_owner {
+    if let Some(n) = sc.nested_owner {
         return n;
     }
-    let own = classify_bind_owner(ctx, targets, top_level, out);
-    match (block_owner, own) {
+    let own = classify_bind_owner(ctx, targets, sc.top_level, out);
+    match (sc.block_owner, own) {
         (Some(bo), ReadOwner::General) => bo,
         (Some(bo), other) => combine_owners(bo, other, out),
         (None, other) => other,
@@ -385,24 +391,23 @@ fn record_break_stmt(
     out: &mut LoopFlowAnalysis,
 ) {
     let b_idx = u32::try_from(out.break_dag.breaks.len()).unwrap_or(u32::MAX);
-    let mut direct_reach_bindings = Vec::new();
-    let mut direct_break_deps = Vec::new();
-    let mut cond_bindings = Vec::new();
+    let (mut direct_reach_bindings, mut direct_break_deps, mut cond_bindings) =
+        (Vec::new(), Vec::new(), Vec::new());
     let mut direct_reads_primed = false;
     for frame in cond_stack {
-        direct_reach_bindings.extend(frame.binds.iter().copied());
-        direct_break_deps.extend(frame.prior_breaks.iter().copied());
-        if let Some(cb) = frame.cond_bind {
-            cond_bindings.push(cb);
-        }
+        direct_reach_bindings.extend_from_slice(&frame.binds);
+        direct_break_deps.extend_from_slice(&frame.prior_breaks);
+        cond_bindings.extend(frame.cond_bind);
         direct_reads_primed |= frame.primed;
     }
-    direct_reach_bindings.sort_unstable();
-    direct_reach_bindings.dedup();
-    direct_break_deps.sort_unstable();
-    direct_break_deps.dedup();
-    cond_bindings.sort_unstable();
-    cond_bindings.dedup();
+    for v in [
+        &mut direct_reach_bindings,
+        &mut direct_break_deps,
+        &mut cond_bindings,
+    ] {
+        v.sort_unstable();
+        v.dedup();
+    }
     out.break_dag.breaks.push(BreakNodeInput {
         stmt: sid,
         span,
@@ -446,35 +451,21 @@ fn scan_push_stmt(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "local decl scanner mirrors scan_stmt ownership and condition context"
-)]
 fn scan_local_decl(
     ctx: &FlowScanCtx<'_>,
     sid: StmtId,
     mut did: DeclId,
-    top_level: bool,
-    nested_owner: Option<ReadOwner>,
-    block_owner: Option<ReadOwner>,
-    cond_stack: &[CondFrame],
+    sc: &StmtCtx<'_>,
     tasks: &mut Vec<ScanTask>,
     out: &mut LoopFlowAnalysis,
 ) {
     while let Some(Decl::Annotated { decl, .. }) = ctx.arena.decl(did) {
         did = *decl;
     }
-    let eff_outer = nested_owner.or(block_owner);
+    let eff_outer = sc.nested_owner.or(sc.block_owner);
     match ctx.arena.decl(did) {
         Some(Decl::Bind { targets, value, .. }) => {
-            record_cond_primed_deps(ctx, targets, cond_stack, out);
-            record_multi_target_primed_stmt(ctx, sid, targets, top_level, out);
-            let owner = resolve_stmt_owner(ctx, targets, top_level, nested_owner, block_owner, out);
-            tasks.push(ScanTask::Expr {
-                id: *value,
-                owner,
-                in_until: false,
-            });
+            scan_bind_stmt(ctx, sid, targets, *value, sc, tasks, out)
         }
         Some(Decl::IndexedDef {
             name,
@@ -483,15 +474,12 @@ fn scan_local_decl(
             boundaries,
             ..
         }) => {
-            let target = [BindTarget::Name(*name)];
-            let owner = resolve_stmt_owner(ctx, &target, top_level, nested_owner, block_owner, out);
-            push_indexed_scan(keys, *value, boundaries, owner, tasks);
+            let own = resolve_stmt_owner(ctx, &[BindTarget::Name(*name)], sc, out);
+            push_indexed_scan(keys, *value, boundaries, own, tasks);
         }
-        Some(Decl::Expr(e) | Decl::Push { value: e, .. }) => tasks.push(ScanTask::Expr {
-            id: *e,
-            owner: eff_outer.unwrap_or(ReadOwner::General),
-            in_until: false,
-        }),
+        Some(Decl::Expr(e) | Decl::Push { value: e, .. }) => {
+            push_expr_task(*e, eff_outer.unwrap_or(ReadOwner::General), false, tasks);
+        }
         _ => {}
     }
 }

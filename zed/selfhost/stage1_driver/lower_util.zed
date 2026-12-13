@@ -223,19 +223,6 @@ lookup_loop_val(
   lv -> lv,
 };
 
-/// Snapshots the flattened scalar vregs of every active variable in `st.loop_vars` in deterministic order.
-snapshot_loop_vars(st: LowerSt) -> [int] = loop k {
-  initial .out: [int] = [];
-  while k < st.loop_vars.len;
-  lv_nm = st.loop_vars[k] else #outOfBounds -> "";
-  flat = match lookup_loop_val(st.env, st.primed, lv_nm) { #none -> [], lv -> flatten_lower_val(lv) };
-  out' = loop j {
-    initial .acc = out;
-    while j < flat.len;
-    acc' = acc.push(gi(flat, j, 0));
-  }.acc;
-}.out;
-
 /// Validates declared type [ty_opt] against lowered [val] and coerces containers/tagged values.
 local check_bind_type(ro: LowerRo, st: LowerSt, ty_opt: TypeId | #none, val: LowerVal) -> (LowerSt, LowerVal)
   | CompileErr = match ty_opt {

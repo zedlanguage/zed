@@ -101,12 +101,13 @@ pub(crate) fn discover_libzed_root_with_env(
 
 /// Resolves a dependency unit path strictly confined within its owning package root.
 #[must_use]
-pub(crate) fn resolve_dep_unit_file(package_root: &Path, dep_segs: &[String]) -> Option<PathBuf> {
-    resolve_dep_unit_file_with_env(
-        package_root,
-        dep_segs,
-        std::env::var_os("ZED_LIBZED_DIR").as_deref(),
-    )
+pub(crate) fn resolve_dep_unit_file_for_pkg(
+    package_root: &Path,
+    dep_segs: &[String],
+    ignore_env_libzed: bool,
+) -> Option<PathBuf> {
+    let env = (!ignore_env_libzed).then(|| std::env::var_os("ZED_LIBZED_DIR"));
+    resolve_dep_unit_file_with_env(package_root, dep_segs, env.flatten().as_deref())
 }
 
 pub(crate) fn resolve_dep_unit_file_with_env(

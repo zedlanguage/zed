@@ -1,0 +1,173 @@
+//! Higher-order function-parameter physical-unit subtyping checks (`design/04-04 §4.6`, line 498).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/ho_fn_sub.rs
+
+import check.facet_wire.units_lower.ho_fn.{
+  E_HO_UNIT_MISMATCH,
+  HoFnUnits,
+  HoTupleElem,
+  ho_elem_scalar,
+  opt_graded,
+  opt_numeric_ok,
+};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.unit_check.model.{describe_opt_graded, fn_param_subtype_ok, fn_return_subtype_ok};
+
+import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{DiagDoc, diag_error};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.types.{GradedUnit};
+
+import span.types.{Span};
+
+/// Formats a parameter unit-subtyping error diagnostic.
+local ho_param_mismatch(
+  env: UnitCheckEnv,
+  idx: int,
+  exp_u: GradedUnit | #none,
+  act_u: GradedUnit | #none,
+  interner: StringInterner,
+  span: Span,
+) -> DiagDoc {
+  exp_desc = describe_opt_graded(env, exp_u, interner);
+  act_desc = describe_opt_graded(env, act_u, interner);
+  diag_error(
+    E_HO_UNIT_MISMATCH,
+    span,
+    "function parameter #"
+      ++ s5a_int_to_str(idx + 1)
+      ++ " unit subtyping mismatch: expected `"
+      ++ exp_desc
+      ++ "`, found `"
+      ++ act_desc
+      ++ "`",
+  )
+}
+
+/// Formats a return unit-subtyping error diagnostic.
+local ho_ret_mismatch(
+  env: UnitCheckEnv,
+  exp_u: GradedUnit | #none,
+  act_u: GradedUnit | #none,
+  interner: StringInterner,
+  span: Span,
+) -> DiagDoc {
+  exp_desc = describe_opt_graded(env, exp_u, interner);
+  act_desc = describe_opt_graded(env, act_u, interner);
+  diag_error(
+    E_HO_UNIT_MISMATCH,
+    span,
+    "function return unit subtyping mismatch: expected `" ++ exp_desc ++ "`, found `" ++ act_desc ++ "`",
+  )
+}
+
+/// Iteratively checks tuple return subtyping `actual <: expected` element-by-element (`design/04-04 §4.6`).
+local check_ho_tuple_ret(
+  env: UnitCheckEnv,
+  actual: [HoTupleElem | #none],
+  expected: [HoTupleElem | #none],
+  interner: StringInterner,
+  span: Span,
+) -> #ok | #err(DiagDoc) {
+  empty_stk: [([HoTupleElem | #none], [HoTupleElem | #none])] = [];
+  empty_els: [HoTupleElem | #none] = [];
+  loop {
+    initial stk: [([HoTupleElem | #none], [HoTupleElem | #none])] = [(actual, expected)];
+    initial .out: #ok | #err(DiagDoc) = #ok;
+    while stk.len > 0 && out is #ok;
+    (rest, pair) = stk.pop() else #empty -> (empty_stk, (empty_els, empty_els));
+    (act_s, exp_s) = pair;
+    if act_s.len != exp_s.len {
+      stk' = rest;
+      out' = #err(diag_error(E_HO_UNIT_MISMATCH, span, "function tuple return arity mismatch"));
+    } else {
+      step = loop i {
+        initial .s = rest;
+        initial .res: #ok | #err(DiagDoc) = #ok;
+        while i < act_s.len && res is #ok;
+        a_el = act_s[i] else #outOfBounds -> #none;
+        e_el = exp_s[i] else #outOfBounds -> #none;
+        (ns, nr) = match (a_el, e_el) {
+          (#none, #none) -> (s, res),
+          (#nested(ai), #nested(ei)) -> (s.push((ai, ei)), res),
+          _ -> {
+            aq = ho_elem_scalar(a_el);
+            eq = ho_elem_scalar(e_el);
+            au = opt_graded(aq);
+            eu = opt_graded(eq);
+            if !opt_numeric_ok(eq, aq) || !fn_return_subtype_ok(eu, au) {
+              (s, #err(ho_ret_mismatch(env, eu, au, interner, span)))
+            } else { (s, res) }
+          },
+        };
+        s' = ns;
+        res' = nr;
+      };
+      stk' = step.s;
+      out' = step.res;
+    };
+  }.out
+}
+
+/// Checks higher-order function unit subtyping `actual <: expected` (`design/04-04 §4.6`, line 498):
+/// - Expected parameter `assumedUnits(u)` accepts `units(u)` or `assumedUnits(u)`.
+/// - Expected parameter `units(u)` accepts only `units(u)`.
+/// - Scalar and tuple returns are checked covariantly via `fn_return_subtype_ok`.
+///
+/// ## Params
+/// - [env]: Active `UnitCheckEnv`.
+/// - [actual]: Actual passed function's unit signature.
+/// - [expected]: Declared function-typed parameter's unit signature.
+/// - [interner]: Shared `StringInterner`.
+/// - [span]: Call-site argument `Span`.
+///
+/// ## Returns
+/// `#ok` when compatible, or `#err(DiagDoc)` with `E_UNIT_MISMATCH`.
+check_ho_fn_subtype(
+  env: UnitCheckEnv,
+  actual: HoFnUnits,
+  expected: HoFnUnits,
+  interner: StringInterner,
+  span: Span,
+) -> #ok | #err(DiagDoc) = if actual.params.len != expected.params.len {
+  #err(diag_error(E_HO_UNIT_MISMATCH, span, "function arity mismatch"))
+} else {
+  p_chk = loop i {
+    initial .res: #ok | #err(DiagDoc) = #ok;
+    while i < expected.params.len && res is #ok;
+    eq = expected.params[i] else #outOfBounds -> #none;
+    aq = actual.params[i] else #outOfBounds -> #none;
+    eu = opt_graded(eq);
+    au = opt_graded(aq);
+    if !opt_numeric_ok(eq, aq) || !fn_param_subtype_ok(eu, au) {
+      res' = #err(ho_param_mismatch(env, i, eu, au, interner, span));
+    };
+  }.res;
+  match p_chk {
+    #err(d) -> #err(d),
+    #ok -> match expected.ret_tuple {
+      #none -> {
+        eu = opt_graded(expected.ret_scalar);
+        au = opt_graded(actual.ret_scalar);
+        if !opt_numeric_ok(expected.ret_scalar, actual.ret_scalar) || !fn_return_subtype_ok(eu, au) {
+          #err(ho_ret_mismatch(env, eu, au, interner, span))
+        } else { #ok }
+      },
+      exp_tup -> match actual.ret_tuple {
+        #none -> #err(
+          diag_error(
+            E_HO_UNIT_MISMATCH,
+            span,
+            "function return unit subtyping mismatch: expected tuple return with units",
+          ),
+        ),
+        act_tup -> check_ho_tuple_ret(env, act_tup, exp_tup, interner, span),
+      },
+    },
+  }
+};

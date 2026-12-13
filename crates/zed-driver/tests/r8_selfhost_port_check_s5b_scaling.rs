@@ -41,8 +41,8 @@ const PREFERRED: f64 = 9.0;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const PKGS: [&str; 12] = [
-    "check", "span", "intern", "hash", "ds", "num", "diag", "domains", "syntax", "types",
+const PKGS: [&str; 13] = [
+    "check", "span", "intern", "hash", "ds", "num", "diag", "domains", "kernel", "syntax", "types",
     "resolve", "zir",
 ];
 

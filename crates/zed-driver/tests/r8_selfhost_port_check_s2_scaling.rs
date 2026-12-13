@@ -44,9 +44,9 @@ type BenchRes = Result<(), Box<dyn Error>>;
 const HARD_CAP: f64 = 10.5;
 const PREFERRED: f64 = 9.0;
 
-const STAGE_PKGS: [&str; 12] = [
-    "check", "diag", "domains", "ds", "hash", "intern", "kernel", "num", "span", "syntax", "types",
-    "zir",
+const STAGE_PKGS: [&str; 13] = [
+    "check", "diag", "domains", "ds", "hash", "intern", "kernel", "num", "resolve", "span",
+    "syntax", "types", "zir",
 ];
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

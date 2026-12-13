@@ -217,18 +217,26 @@ fn lag_window_for_retention(
     }
 }
 
-fn collect_lag_plan_candidates(module: &ZirModule) -> Vec<(GenPlanRef, u32, u32)> {
+struct LagCand {
+    plan_ref: GenPlanRef,
+    var_slot: u32,
+    max_window: u32,
+    span: zed_span::Span,
+}
+
+fn collect_lag_plan_candidates(module: &ZirModule) -> Vec<LagCand> {
     let mut cands = Vec::new();
     for (idx, fp) in module.frame_plans.iter().enumerate() {
         if let Some((slot, max_w)) = fp.vars.iter().find_map(|v| {
             lag_window_for_retention(v.retention, fp.step_count, v.max_lookback)
                 .map(|w| (v.slot, w))
         }) {
-            cands.push((
-                GenPlanRef::FramePlan(u32::try_from(idx).unwrap_or(u32::MAX)),
-                slot,
-                max_w,
-            ));
+            cands.push(LagCand {
+                plan_ref: GenPlanRef::FramePlan(u32::try_from(idx).unwrap_or(u32::MAX)),
+                var_slot: slot,
+                max_window: max_w,
+                span: fp.span,
+            });
         }
     }
     if cands.is_empty() {
@@ -237,15 +245,54 @@ fn collect_lag_plan_candidates(module: &ZirModule) -> Vec<(GenPlanRef, u32, u32)
                 lag_window_for_retention(gv.retention, tp.step_count, gv.max_lookback)
                     .map(|w| (gv.slot, w))
             }) {
-                cands.push((
-                    GenPlanRef::ThetaPlan(u32::try_from(idx).unwrap_or(u32::MAX)),
-                    slot,
-                    max_w,
-                ));
+                cands.push(LagCand {
+                    plan_ref: GenPlanRef::ThetaPlan(u32::try_from(idx).unwrap_or(u32::MAX)),
+                    var_slot: slot,
+                    max_window: max_w,
+                    span: tp.span,
+                });
             }
         }
     }
     cands
+}
+
+struct LagClaimState<'a> {
+    module: &'a mut ZirModule,
+    thetas: &'a [ThetaEntry],
+    rank_idx: &'a FastHashMap<ValueId, usize>,
+    claimed: &'a mut FastHashSet<ValueId>,
+    theta_lag_claimed: &'a mut [bool],
+    out: &'a mut Vec<GenLagWitness>,
+}
+
+fn claim_theta_for_lag(st: &mut LagClaimState<'_>, ti: usize, cand: &LagCand) -> bool {
+    if st.theta_lag_claimed[ti] {
+        return false;
+    }
+    let Some(&target_val) = st.thetas[ti]
+        .outputs
+        .iter()
+        .find(|v| !st.claimed.contains(v) && st.rank_idx.contains_key(v))
+    else {
+        return false;
+    };
+    let Some(&r_pos) = st.rank_idx.get(&target_val) else {
+        return false;
+    };
+    st.module.ddg_ranks[r_pos].edge_rank = DdgEdgeRank::Tier3GenLag {
+        min_lag: 1,
+        max_window: cand.max_window,
+    };
+    st.claimed.insert(target_val);
+    st.theta_lag_claimed[ti] = true;
+    st.out.push(GenLagWitness {
+        target_value: target_val,
+        theta_node: st.thetas[ti].node,
+        plan: cand.plan_ref,
+        var_slot: cand.var_slot,
+    });
+    true
 }
 
 fn extract_gen_lag_witnesses(
@@ -257,34 +304,42 @@ fn extract_gen_lag_witnesses(
     out: &mut Vec<GenLagWitness>,
 ) {
     let candidates = collect_lag_plan_candidates(module);
+    let mut by_span: FastHashMap<zed_span::Span, Vec<usize>> = FastHashMap::default();
+    for (ti, th) in thetas.iter().enumerate() {
+        if let Some(&sp) = module.node_spans.get(th.node.0 as usize)
+            && !sp.is_synthetic()
+        {
+            by_span.entry(sp).or_default().push(ti);
+        }
+    }
+    let mut st = LagClaimState {
+        module,
+        thetas,
+        rank_idx,
+        claimed,
+        theta_lag_claimed,
+        out,
+    };
     let mut next_theta = 0usize;
-    for (plan_ref, var_slot, max_window) in candidates {
-        while next_theta < thetas.len() {
+    for cand in &candidates {
+        let mut matched = false;
+        if !cand.span.is_synthetic()
+            && let Some(indices) = by_span.get(&cand.span)
+        {
+            for &ti in indices {
+                if claim_theta_for_lag(&mut st, ti, cand) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        while next_theta < st.thetas.len() {
             let ti = next_theta;
             next_theta += 1;
-            if theta_lag_claimed[ti] {
-                continue;
-            }
-            let Some(&target_val) = thetas[ti]
-                .outputs
-                .iter()
-                .find(|v| !claimed.contains(v) && rank_idx.contains_key(v))
-            else {
-                continue;
-            };
-            if let Some(&r_pos) = rank_idx.get(&target_val) {
-                module.ddg_ranks[r_pos].edge_rank = DdgEdgeRank::Tier3GenLag {
-                    min_lag: 1,
-                    max_window,
-                };
-                claimed.insert(target_val);
-                theta_lag_claimed[ti] = true;
-                out.push(GenLagWitness {
-                    target_value: target_val,
-                    theta_node: thetas[ti].node,
-                    plan: plan_ref,
-                    var_slot,
-                });
+            if claim_theta_for_lag(&mut st, ti, cand) {
                 break;
             }
         }

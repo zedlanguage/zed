@@ -163,7 +163,7 @@ build_next_loop_vregs(
   (st with { b = b1 }, out)
 }
 
-/// Builds the Form 2 exposed loop record strictly from `initial .x` variables in [fr] over [Emit].
+/// Builds the Form 2 exposed loop record from `initial .x` and top-level `.x' = ...` variables in [fr].
 local build_exposed_loop_agg(ro: LowerRo, em_in: Emit, fr: LoopBodyFrame, final_vs: [int]) -> (Emit, AggVal)
   | CompileErr {
   ag_built = loop k {
@@ -180,7 +180,8 @@ local build_exposed_loop_agg(ro: LowerRo, em_in: Emit, fr: LoopBodyFrame, final_
     sh = fr.shapes[k] else #outOfBounds -> #void;
     (lv, next_off) = unflatten_lower_val(sh, final_vs, off);
     is_exp = fr.exposed_flags[k] else #outOfBounds -> false;
-    if is_exp {
+    is_pexp = fr.primed_exposed_flags[k] else #outOfBounds -> false;
+    if is_exp || is_pexp {
       ty = val_type_of(sh);
       match box_val_to_word(ro.mod_env.fns.len, cur, lv) {
         #err(e) -> {
@@ -188,11 +189,18 @@ local build_exposed_loop_agg(ro: LowerRo, em_in: Emit, fr: LoopBodyFrame, final_
         },
         (em1, wv) -> {
           cur' = em1;
-          fm' = fm.set(nm, wv);
-          ft' = ft.set(nm, ty);
-          sn' = sn.push(nm);
-          sl' = sl.push(wv);
-          stys' = stys.push(ty);
+          (fm1, ft1, sn1, sl1, stys1) = if is_exp {
+            (fm.set(nm, wv), ft.set(nm, ty), sn.push(nm), sl.push(wv), stys.push(ty))
+          } else { (fm, ft, sn, sl, stys) };
+          pnm = nm ++ "'";
+          (fm2, ft2, sn2, sl2, stys2) = if is_pexp {
+            (fm1.set(pnm, wv), ft1.set(pnm, ty), sn1.push(pnm), sl1.push(wv), stys1.push(ty))
+          } else { (fm1, ft1, sn1, sl1, stys1) };
+          fm' = fm2;
+          ft' = ft2;
+          sn' = sn2;
+          sl' = sl2;
+          stys' = stys2;
         },
       };
     };
@@ -255,12 +263,11 @@ close_loop_exit_block(
     u_src = if track_prev then concat_vregs(next_vs, fr.hdr_vs) else next_vs;
     b_ex2 = if w_jmp >= 0 then irb_patch_jmp_phi(b_ex1, w_jmp, exit_blk, all_phis, w_src) else b_ex1;
     b_ex3 = if until_jmp >= 0 then irb_patch_jmp_phi(b_ex2, until_jmp, exit_blk, all_phis, u_src) else b_ex2;
+    b_src = if track_prev then concat_vregs(fr.hdr_vs, fr.hdr_vs) else fr.hdr_vs;
     b_ex4 = loop k {
       initial .b = b_ex3;
       while k < st_end.break_jmps.len;
       bj = gi(st_end.break_jmps, k, -1);
-      sn = st_end.break_snaps[k] else #outOfBounds -> fr.hdr_vs;
-      b_src = if track_prev then concat_vregs(sn, fr.prev_hdr_vs) else sn;
       b' = irb_patch_jmp_phi(b, bj, exit_blk, all_phis, b_src);
     }.b;
     (b_ex4, exit_phis, if track_prev then prev_phis else exit_phis)
@@ -286,7 +293,6 @@ close_loop_exit_block(
           loop_step_var: fr.outer_step_var,
           in_loop: fr.outer_in_loop,
           break_jmps: fr.outer_bjs,
-          break_snaps: fr.outer_bsn,
           consts: st_end.consts,
           exts: em2.exts,
           rodata: st_end.rodata,

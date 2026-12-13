@@ -2,9 +2,13 @@
 //!
 //! Mirrors: crates/zed-zir/src/ffi_meta.rs
 
-import hash.digest.{Digest};
+import hash.digest.{Digest, digest_zero};
 
-import hash.hasher.{hasher_new};
+import hash.hasher.{FramedHasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import span.types.{u32_max};
 
 import zir.arr.{OptInt};
 
@@ -13,6 +17,8 @@ import zir.builder.{ModuleBuilder};
 import zir.error.{ZirError};
 
 import zir.ffi_meta.{ZirCExport, ZirForeignImport, zir_ffi_prim_tag};
+
+import zir.hash.sort_util.{sort_digests};
 
 import zir.ir.{ZirModule};
 
@@ -182,63 +188,94 @@ validate_ffi_metadata(m: ZirModule) -> #ok | #err(ZirError) {
 
 /// Mixes FFI import and C export side-tables of [m] into [base] under tag `0xA8`.
 ///
+/// Writes an optional atom name resolved through [interner] (`u32_max()` denotes absent).
+local write_opt_atom_name(h: FramedHasher, interner: StringInterner, raw: int) -> FramedHasher = if raw
+  == u32_max() { h.write_bool(false) } else {
+  h.write_bool(true).write_str(interner_resolve_or_empty(interner, SymId(raw:)))
+};
+
+/// Hashes one [ZirForeignImport] α-invariantly under tag `0x5D` (`93`).
+local hash_foreign_import(
+  imp: ZirForeignImport,
+  interner: StringInterner,
+  func_digests: int ->? Digest,
+) -> Digest {
+  h0 = hasher_new(#zir).write_tag(93);
+  h1 = match func_digests.get(imp.func) {
+    #notFound -> h0.write_option(false, hn -> hn),
+    d -> h0.write_option(true, hh -> hh.write_digest(d)),
+  };
+  ha = h1.write_str(imp.library).write_str(imp.symbol).write_bool(imp.isolated).write_bool(imp.commutes_all);
+  hb = loop j {
+    initial .hp = ha.write_u64(imp.params.len);
+    while j < imp.params.len;
+    p = imp.params[j] else #outOfBounds -> #void;
+    hp' = hp.write_tag(zir_ffi_prim_tag(p));
+  }.hp;
+  hc = loop j {
+    initial .hc0 = hb.write_u64(imp.param_consumes.len);
+    while j < imp.param_consumes.len;
+    c = imp.param_consumes[j] else #outOfBounds -> false;
+    hc0' = hc0.write_bool(c);
+  }.hc0;
+  hd = hc.write_tag(zir_ffi_prim_tag(imp.ret)).write_bool(imp.ret_must_consume);
+  he = match imp.release_symbol {
+    #none -> hd.write_bool(false),
+    #some(rel) -> hd.write_bool(true).write_str(rel),
+  };
+  hf = write_opt_atom_name(write_opt_atom_name(he, interner, imp.lost_atom), interner, imp.signal_atom);
+  write_opt_atom_name(write_opt_atom_name(hf, interner, imp.exit_atom), interner, imp.none_atom).finish
+}
+
+/// Mixes FFI import and C export side-tables α-invariantly into [base] under tag `0xA9` (`169`).
+///
 /// ## Params
 /// - [base]: `Digest`.
 /// - [m]: [ZirModule].
+/// - [interner]: `StringInterner` resolving atom names.
+/// - [func_digests]: Finalized per-function α-invariant digests.
 ///
 /// ## Returns
 /// `Digest`.
-mix_ffi_digest(base: Digest, m: ZirModule) -> Digest {
+mix_ffi_digest(base: Digest, m: ZirModule, interner: StringInterner, func_digests: int ->? Digest) -> Digest {
   if m.foreign_imports.len == 0 && m.c_exports.len == 0 { base } else {
-    h0 = hasher_new(#zir).write_tag(168).write_digest(base).write_u64(m.foreign_imports.len);
+    imp_ds = sort_digests(
+      loop i {
+        initial .acc: [Digest] = [];
+        while i < m.foreign_imports.len;
+        acc' = match m.foreign_imports[i] {
+          #outOfBounds -> acc,
+          imp -> acc.push(hash_foreign_import(imp, interner, func_digests)),
+        };
+      }.acc,
+    );
+    exp_ds = sort_digests(
+      loop i {
+        initial .acc: [Digest] = [];
+        while i < m.c_exports.len;
+        acc' = match m.c_exports[i] {
+          #outOfBounds -> acc,
+          exp -> {
+            eh0 = hasher_new(#zir).write_tag(94);
+            eh1 = match func_digests.get(exp.func) {
+              #notFound -> eh0.write_option(false, hn -> hn),
+              d -> eh0.write_option(true, hh -> hh.write_digest(d)),
+            };
+            acc.push(eh1.write_str(exp.c_symbol).write_str(exp.zed_name).write_bool(exp.arena_mode).finish)
+          },
+        };
+      }.acc,
+    );
+    h0 = hasher_new(#zir).write_tag(169).write_digest(base);
     h1 = loop i {
-      initial .h = h0;
-      while i < m.foreign_imports.len;
-      h' = match m.foreign_imports[i] {
-        #outOfBounds -> h,
-        imp -> {
-          ha = h
-            .write_u32(imp.func)
-            .write_str(imp.library)
-            .write_str(imp.symbol)
-            .write_bool(imp.isolated)
-            .write_bool(imp.commutes_all);
-          hb = loop j {
-            initial .hp = ha.write_u64(imp.params.len);
-            while j < imp.params.len;
-            p = imp.params[j] else #outOfBounds -> #void;
-            hp' = hp.write_tag(zir_ffi_prim_tag(p));
-          }.hp;
-          hc = loop j {
-            initial .hc0 = hb.write_u64(imp.param_consumes.len);
-            while j < imp.param_consumes.len;
-            c = imp.param_consumes[j] else #outOfBounds -> false;
-            hc0' = hc0.write_bool(c);
-          }.hc0;
-          hd = hc.write_tag(zir_ffi_prim_tag(imp.ret)).write_bool(imp.ret_must_consume);
-          he = match imp.release_symbol {
-            #none -> hd.write_bool(false),
-            #some(rel) -> hd.write_bool(true).write_str(rel),
-          };
-          he
-            .write_u32(imp.lost_atom)
-            .write_u32(imp.signal_atom)
-            .write_u32(imp.exit_atom)
-            .write_u32(imp.none_atom)
-        },
-      };
+      initial .h = h0.write_u64(imp_ds.len);
+      while i < imp_ds.len;
+      h' = h.write_digest(imp_ds[i] else #outOfBounds -> digest_zero());
     }.h;
     h2 = loop i {
-      initial .h = h1.write_u64(m.c_exports.len);
-      while i < m.c_exports.len;
-      h' = match m.c_exports[i] {
-        #outOfBounds -> h,
-        exp -> h
-          .write_u32(exp.func)
-          .write_str(exp.c_symbol)
-          .write_str(exp.zed_name)
-          .write_bool(exp.arena_mode),
-      };
+      initial .h = h1.write_u64(exp_ds.len);
+      while i < exp_ds.len;
+      h' = h.write_digest(exp_ds[i] else #outOfBounds -> digest_zero());
     }.h;
     h2.finish
   }

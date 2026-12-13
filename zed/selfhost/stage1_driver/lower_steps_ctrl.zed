@@ -51,7 +51,6 @@ import stage1_driver.lower_util.{
   is_pure_ct_expr,
   lower_val_type,
   pop_val,
-  snapshot_loop_vars,
 };
 
 import stage1_driver.s1_types.{s1_union_merge};
@@ -287,14 +286,8 @@ local step_block_advance(ro: LowerRo, m: Machine, bf: BlockStepFrame) -> Machine
       m with { frames = m.frames.push(#afterRet).push(#eval(gi(exprs, 0, -1), true)) }
     },
     #break -> if !m.st.in_loop { err_check("`break` statement outside loop") } else {
-      snap = snapshot_loop_vars(m.st);
       (b2, jidx) = irb_emit_jmp_placeholder(m.st.b);
-      st2 = m.st with {
-        b = b2,
-        break_jmps = m.st.break_jmps.push(jidx),
-        break_snaps = m.st.break_snaps.push(snap),
-        terminated = true,
-      };
+      st2 = m.st with { b = b2, break_jmps = m.st.break_jmps.push(jidx), terminated = true };
       m with { st = st2, vals = m.vals.push(#term) }
     },
     #expr(eid) -> m with { frames = m.frames.push(#afterExprStmt(nxt)).push(#eval(eid, false)) },

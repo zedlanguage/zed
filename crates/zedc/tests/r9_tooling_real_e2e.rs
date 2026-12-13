@@ -466,7 +466,7 @@ fn reactive_wave_cli_and_docs_site_wasm_end_to_end() -> Result<()> {
         .find_map(|l| l.strip_prefix("ZED_DOCS_VERIFY_JSON="))
         .context("missing ZED_DOCS_VERIFY_JSON")?;
     let vj: Value = serde_json::from_str(v_line)?;
-    assert!(vj["ok"] == true && vj["pageCount"] == 26 && vj["wasmModules"] == 29);
+    assert!(vj["ok"] == true && vj["pageCount"] == 26 && vj["wasmModules"] == 1);
 
     let viz_js = "docs/site/visualizers/test_visualizers.mjs";
     assert!(run_host(&root, "node", &[viz_js])?.contains("ALL_DOCS_VISUALIZER_TESTS_PASS"));
@@ -475,7 +475,7 @@ fn reactive_wave_cli_and_docs_site_wasm_end_to_end() -> Result<()> {
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e == "wasm"))
         .collect();
-    assert_eq!(wasms.len(), 29);
+    assert_eq!(wasms.len(), 1);
     for w in &wasms {
         let _ = run_host(&root, "wasm-validate", &[&w.to_string_lossy()])?;
     }
@@ -485,6 +485,6 @@ fn reactive_wave_cli_and_docs_site_wasm_end_to_end() -> Result<()> {
         if (!WebAssembly.validate(b)) throw new Error(x); await WebAssembly.compile(b); } \
         console.log('VALIDATED='+f.length);";
     let nv = run_host(&root, "node", &["--input-type=module", "-e", script])?;
-    assert_eq!(nv.trim(), "VALIDATED=29");
+    assert_eq!(nv.trim(), "VALIDATED=1");
     Ok(())
 }

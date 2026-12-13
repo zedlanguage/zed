@@ -7,20 +7,26 @@
 import driver.ddg_emit_rec.{extract_disjoint_write_witnesses};
 
 import driver.ddg_emit_tier3_scan.{
+  LagPlanCand,
   ThetaEntry,
   collect_lag_plan_candidates,
   collect_thetas_deterministic,
   find_region_stream_target,
   find_unclaimed_ranked,
+  lag_span_key,
   pick_theta_hyperplane_value,
   tier3_set_rank_edge,
 };
 
 import ds.id.{fill_bools, set_bool};
 
+import span.types.{span_synthetic};
+
 import verify.trace_order_types.{DisjointWriteWitness, GenLagWitness, HyperplaneWitness, WaveDelayWitness};
 
-import zir.arr.{get_bool};
+import zir.arr.{get_bool, get_int};
+
+import zir.ddg_rank.{ValueDdgRank};
 
 import zir.ir.{ZirModule};
 
@@ -69,7 +75,59 @@ extracted_tier_witnesses_empty() -> ExtractedTierWitnesses = ExtractedTierWitnes
   wave_delays: [],
 );
 
-/// Extracts Tier-3 generation-lag witnesses and upgrades matching `ddg_ranks` entries.
+/// Attempts to claim theta index [ti] for [cand], returning `(ranks, claimed, t_claimed, out, ok)`.
+local claim_theta_for_lag(
+  thetas: [ThetaEntry],
+  ti: int,
+  cand: LagPlanCand,
+  rank_idx: Map(int, int),
+  ranks: [ValueDdgRank],
+  claimed: Set(int),
+  t_claimed: [bool],
+  out: [GenLagWitness],
+) -> ([ValueDdgRank], Set(int), [bool], [GenLagWitness], bool) = if get_bool(t_claimed, ti, true) {
+  (ranks, claimed, t_claimed, out, false)
+} else {
+  match thetas[ti] {
+    #outOfBounds -> (ranks, claimed, t_claimed, out, false),
+    th -> match find_unclaimed_ranked(th.outputs, rank_idx, claimed) {
+      #none -> (ranks, claimed, t_claimed, out, false),
+      #some(tv) -> match rank_idx.get(tv) {
+        #notFound -> (ranks, claimed, t_claimed, out, false),
+        r_pos -> {
+          w = GenLagWitness(target_value: tv, theta_node: th.node, plan: cand.plan, var_slot: cand.var_slot);
+          (
+            tier3_set_rank_edge(ranks, r_pos, #tier3GenLag(1, cand.max_window)),
+            claimed.insert(tv),
+            set_bool(t_claimed, ti, true),
+            out.push(w),
+            true,
+          )
+        },
+      },
+    },
+  }
+};
+
+/// Indexes non-synthetic theta node spans to deterministic theta indices.
+local build_theta_span_index(module: ZirModule, thetas: [ThetaEntry]) -> Map(Utf8String, [int]) = loop ti {
+  initial .idx: Map(Utf8String, [int]) = Map();
+  while ti < thetas.len;
+  idx' = match thetas[ti] {
+    #outOfBounds -> idx,
+    th -> {
+      sp = module.node_spans[th.node] else #outOfBounds -> span_synthetic();
+      key = lag_span_key(sp);
+      if key == "" { idx } else {
+        prev: [int] = idx.get(key) else #notFound -> [];
+        idx.set(key, prev.push(ti))
+      }
+    },
+  };
+}.idx;
+
+/// Extracts Tier-3 generation-lag witnesses and upgrades matching `ddg_ranks` entries, preferring exact
+/// `plan.span == theta_node.span` matches before falling back to positional order.
 local extract_gen_lag_witnesses(
   module: ZirModule,
   thetas: [ThetaEntry],
@@ -77,6 +135,7 @@ local extract_gen_lag_witnesses(
   claimed0: Set(int),
 ) -> (ZirModule, Set(int), [GenLagWitness]) {
   cands = collect_lag_plan_candidates(module);
+  by_span = build_theta_span_index(module, thetas);
   ranks0 = module.ddg_ranks;
   m_base = module with { ddg_ranks = [] };
   st = loop ci {
@@ -89,49 +148,33 @@ local extract_gen_lag_witnesses(
     (nr, nc, ntc, nnt, no) = match cands[ci] {
       #outOfBounds -> (ranks, claimed, t_claimed, next_t, out),
       cand -> {
-        inner = loop {
+        key = lag_span_key(cand.span);
+        span_hits: [int] = if key == "" then [] else (by_span.get(key) else #notFound -> []);
+        sp_try = loop si {
           initial .r = ranks;
           initial .cl = claimed;
           initial .tc = t_claimed;
-          initial .nt = next_t;
           initial .o = out;
           initial .done = false;
-          while nt < thetas.len && !done;
-          ti = nt;
-          nt' = nt + 1;
-          if !get_bool(tc, ti, true) {
-            (r1, cl1, tc1, o1, d1) = match thetas[ti] {
-              #outOfBounds -> (r, cl, tc, o, done),
-              th -> match find_unclaimed_ranked(th.outputs, rank_idx, cl) {
-                #none -> (r, cl, tc, o, done),
-                #some(tv) -> match rank_idx.get(tv) {
-                  #notFound -> (r, cl, tc, o, done),
-                  r_pos -> {
-                    w = GenLagWitness(
-                      target_value: tv,
-                      theta_node: th.node,
-                      plan: cand.plan,
-                      var_slot: cand.var_slot,
-                    );
-                    (
-                      tier3_set_rank_edge(r, r_pos, #tier3GenLag(1, cand.max_window)),
-                      cl.insert(tv),
-                      set_bool(tc, ti, true),
-                      o.push(w),
-                      true,
-                    )
-                  },
-                },
-              },
-            };
-            r' = r1;
-            cl' = cl1;
-            tc' = tc1;
-            o' = o1;
-            done' = d1;
-          };
+          while si < span_hits.len && !done;
+          ti = get_int(span_hits, si, -1);
+          (r', cl', tc', o', done') = claim_theta_for_lag(thetas, ti, cand, rank_idx, r, cl, tc, o);
         };
-        (inner.r, inner.cl, inner.tc, inner.nt, inner.o)
+        if sp_try.done { (sp_try.r, sp_try.cl, sp_try.tc, next_t, sp_try.o) } else {
+          inner = loop {
+            initial .r = sp_try.r;
+            initial .cl = sp_try.cl;
+            initial .tc = sp_try.tc;
+            initial .nt = next_t;
+            initial .o = sp_try.o;
+            initial .done = false;
+            while nt < thetas.len && !done;
+            ti = nt;
+            nt' = nt + 1;
+            (r', cl', tc', o', done') = claim_theta_for_lag(thetas, ti, cand, rank_idx, r, cl, tc, o);
+          };
+          (inner.r, inner.cl, inner.tc, inner.nt, inner.o)
+        }
       },
     };
     ranks' = nr;

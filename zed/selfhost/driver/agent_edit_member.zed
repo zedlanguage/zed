@@ -47,14 +47,14 @@ def_matches_selector(
 };
 
 /// Collects byte-range rename edits for every member-projection or method-call expression targeting
-/// [target_struct] / [target_member] using [table].
+/// `target_struct` / [target_member] using [table].
 ///
 /// Mirrors `agent_edit_member::collect_member_rename_edits`.
 ///
 /// ## Params
 /// - [expr_ids]: Candidate expression handles in source order.
 /// - [expr_ends]: Ending byte offset of each expression's member identifier.
-/// - [table]: Post-check [MemberResTable].
+/// - [table]: Post-check `MemberResTable`.
 /// - [target_member]: Original member symbol being renamed.
 /// - [old_len]: Byte length of the old member name.
 /// - [new_name]: Replacement identifier text.

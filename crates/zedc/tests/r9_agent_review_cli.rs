@@ -320,6 +320,43 @@ fn diff_detects_capability_escalation_and_previews_dry_run_effect_plan() -> Test
     assert!(esc_plain.status.success());
     let ep = String::from_utf8_lossy(&esc_plain.stdout);
     assert!(ep.contains("capability_escalation=true") && ep.contains("dry-run effect plan:"));
+
+    // Additional `diff` surface: `old..new` syntax, 0-change plain, `--impact` plain, added/type decls, parse error.
+    let range_arg = format!("{}..{}", pure_v1.display(), pure_v1.display());
+    let zero_plain = Command::new(bin)
+        .args(["diff", &range_arg, "--dot-assign"])
+        .output()?;
+    assert!(zero_plain.status.success());
+    assert!(String::from_utf8_lossy(&zero_plain.stdout).contains("0 semantic changes"));
+
+    let v3_added = tmp.0.join("v3_added.zed");
+    fs::write(
+        &v3_added,
+        "type Alias = int;\nstruct Pt { x: int }\ncompute(x: int) -> int = x + 1;\nextra(y: int) -> int = y * 2;\nmain() -> int = compute(10);\n",
+    )?;
+    let impact_plain = Command::new(bin)
+        .args(["diff"])
+        .arg(&pure_v1)
+        .arg(&v3_added)
+        .args(["--dot-assign", "--impact"])
+        .output()?;
+    assert!(impact_plain.status.success());
+    let ip = String::from_utf8_lossy(&impact_plain.stdout);
+    assert!(ip.contains("[added]") && ip.contains("safety="));
+
+    let bad_src = tmp.0.join("bad_diff.zed");
+    fs::write(&bad_src, "broken( -> ???\n")?;
+    let bad_diff = Command::new(bin)
+        .args(["diff"])
+        .arg(&pure_v1)
+        .arg(&bad_src)
+        .args(["--dot-assign"])
+        .output()?;
+    assert!(!bad_diff.status.success());
+    let bad_arg = Command::new(bin)
+        .args(["diff", "missing_second"])
+        .output()?;
+    assert!(!bad_arg.status.success());
     Ok(())
 }
 

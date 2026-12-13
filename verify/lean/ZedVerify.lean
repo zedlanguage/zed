@@ -2680,4 +2680,89 @@ private def refGraphEditT : UnitDeclGraph :=
 #guard closedSummaryBounded refGraphBase 4 1 == closedSummaryBounded refGraphEditBar 4 1
 #guard closedSummaryBounded refGraphBase 4 1 != closedSummaryBounded refGraphEditT 4 1
 
+/-! ### Closed-Fingerprint Soundness: equal collision-free unfoldings imply `ClosedAgreement` (`I2.11`) -/
+
+/-- Collision-free closed reference-graph unfolding to depth `k` from root `u`,
+    carrying each declaration's identifier and own digest along every path. -/
+inductive ClosedSummary where
+  | node (sym own : Nat) (succs : List ClosedSummary)
+
+/-- Depth-`k` reference-graph unfolding rooted at declaration `u`. -/
+def closedSummary (g : UnitDeclGraph) : Nat → Nat → ClosedSummary
+  | 0, u => .node u (g.ownDigest u) []
+  | k + 1, u => .node u (g.ownDigest u) ((g.refs u).map (closedSummary g k))
+
+theorem closedSummary_sym_eq (g1 g2 : UnitDeclGraph) (k a b : Nat)
+    (h : closedSummary g1 k a = closedSummary g2 k b) : a = b := by
+  cases k with
+  | zero => injection h
+  | succ k => injection h
+
+theorem refs_eq_of_map_summary_eq (g1 g2 : UnitDeclGraph) (k : Nat) :
+    ∀ (l1 l2 : List Nat),
+      l1.map (closedSummary g1 k) = l2.map (closedSummary g2 k) → l1 = l2
+  | [], [], _ => rfl
+  | [], _ :: _, h => by cases h
+  | _ :: _, [], h => by cases h
+  | a :: as, b :: bs, h => by
+      injection h with hHead hTail
+      have hab : a = b := closedSummary_sym_eq g1 g2 k a b hHead
+      have hRest : as = bs := refs_eq_of_map_summary_eq g1 g2 k as bs hTail
+      rw [hab, hRest]
+
+theorem mem_map_summary_eq (g1 g2 : UnitDeclGraph) (k : Nat) :
+    ∀ (l : List Nat),
+      l.map (closedSummary g1 k) = l.map (closedSummary g2 k) →
+      ∀ w, w ∈ l → closedSummary g1 k w = closedSummary g2 k w
+  | [], _, _, hMem => by cases hMem
+  | _ :: as, h, w, hMem => by
+      injection h with hHead hTail
+      cases hMem with
+      | head => exact hHead
+      | tail _ hIn => exact mem_map_summary_eq g1 g2 k as hTail w hIn
+
+theorem refs_eq_of_summary_eq (g1 g2 : UnitDeclGraph) (u : Nat)
+    (hEq : ∀ k, closedSummary g1 k u = closedSummary g2 k u) :
+    g1.refs u = g2.refs u := by
+  have h1 := hEq 1
+  injection h1 with _ _ hMap
+  exact refs_eq_of_map_summary_eq g1 g2 0 (g1.refs u) (g2.refs u) hMap
+
+theorem closed_agreement_of_summary_eq (g1 g2 : UnitDeclGraph) :
+    ∀ (n u v : Nat), ReachesIn g1 n u v →
+      (∀ k, closedSummary g1 k u = closedSummary g2 k u) →
+      g1.ownDigest v = g2.ownDigest v ∧ g1.refs v = g2.refs v := by
+  intro n u v hReach
+  induction hReach with
+  | refl u k =>
+      intro hEq
+      have h0 := hEq 0
+      injection h0 with _ hOwn _
+      exact ⟨hOwn, refs_eq_of_summary_eq g1 g2 u hEq⟩
+  | @step u w v k hEdge _ ih =>
+      intro hEq
+      apply ih
+      intro j
+      have hj := hEq (j + 1)
+      injection hj with _ _ hMap
+      have hRefs := refs_eq_of_summary_eq g1 g2 u hEq
+      rw [← hRefs] at hMap
+      exact mem_map_summary_eq g1 g2 j (g1.refs u) hMap w hEdge
+
+/-- Axiom-free closed-fingerprint soundness theorem: if two unit declaration
+    graphs have identical depth-`k` reference-graph unfoldings at root `u` for all
+    `k`, then they satisfy `ClosedAgreement` (identical `ownDigest` and `refs`
+    at every transitively reachable declaration `v`). -/
+theorem closed_fingerprint_sound (g1 g2 : UnitDeclGraph) (u : Nat)
+    (hEq : ∀ k, closedSummary g1 k u = closedSummary g2 k u) :
+    ClosedAgreement g1 g2 u := by
+  intro k v hReach
+  exact closed_agreement_of_summary_eq g1 g2 k u v hReach hEq
+
+/--
+info: 'ZedVerify.closed_fingerprint_sound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms closed_fingerprint_sound
+
 end ZedVerify

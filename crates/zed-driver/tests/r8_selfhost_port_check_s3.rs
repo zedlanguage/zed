@@ -65,9 +65,9 @@ type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Every transitive self-hosted package needed to stage and run `zed/selfhost/check/`.
-const STAGE_PKGS: [&str; 12] = [
-    "check", "zir", "resolve", "types", "syntax", "domains", "diag", "ds", "hash", "intern", "num",
-    "span",
+const STAGE_PKGS: [&str; 13] = [
+    "check", "zir", "resolve", "types", "syntax", "domains", "diag", "ds", "hash", "intern",
+    "kernel", "num", "span",
 ];
 
 /// The six `crates/zed-check/src/` subsystems covered 1-to-1 by this port.

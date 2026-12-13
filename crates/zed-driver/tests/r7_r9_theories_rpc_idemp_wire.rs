@@ -477,7 +477,7 @@ fn rpc_split_real_tcp_and_pipe_corpus30_partitions_and_negative_controls() -> Te
     verify_4way_and_stripped_elf(
         "rpc_split_wired_corpus30",
         &split_src,
-        SyntaxMode::Legacy,
+        SyntaxMode::DotAssign,
         &expected_canon,
     )?;
 
@@ -486,7 +486,7 @@ fn rpc_split_real_tcp_and_pipe_corpus30_partitions_and_negative_controls() -> Te
     //    (b) missing server capability -> rejected fail-closed
     //    (c) tainted/oversized `#untrusted` payload -> rejected fail-closed
     //    (d) `#secret` cut edge -> rejected at partition-plan time!
-    let parts = compile_split_partitions(&plan, SyntaxMode::Legacy, OptLevel::Fast)?;
+    let parts = compile_split_partitions(&plan, SyntaxMode::DotAssign, OptLevel::Fast)?;
     let strict_policy = RpcSanitizePolicy {
         max_leaf_bytes: 3, // rejects `"apple"` (`5 > 3`) as tainted/oversized!
         ..RpcSanitizePolicy::default()
@@ -819,7 +819,7 @@ main() -> int = 7;
     //    and negative controls (wrong kind, wrong digest, wrong route, replay nonce).
     let setup = validate_corpus_30_store_schema()?;
     let plan = build_corpus_30_split_plan(&setup.validated_schema, &setup.interner)?;
-    let parts = compile_split_partitions(&plan, SyntaxMode::Legacy, OptLevel::Fast)?;
+    let parts = compile_split_partitions(&plan, SyntaxMode::DotAssign, OptLevel::Fast)?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let route = ctx.heap.alloc_rope_str_owned("api.answer")?;
     let wrong_route = ctx.heap.alloc_rope_str_owned("api.other")?;

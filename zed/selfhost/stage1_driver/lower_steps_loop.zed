@@ -11,7 +11,9 @@ import syntax.ast.{arena_stmt};
 
 import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names};
 
-import syntax.ast.ids.{TypeId};
+import syntax.ast.gen.{primed_base_of};
+
+import syntax.ast.ids.{StmtId, TypeId};
 
 import stage1_driver.ir_build.{
   irb_emit_br_placeholder,
@@ -82,17 +84,46 @@ local flatten_all_vals(vals: [LowerVal]) -> [int] = loop k {
   }.a;
 }.out;
 
+/// Collects per-loop-variable flags for top-level dot-exposed primed updates (`.x' = expr;`) in [body_stmts].
+local collect_primed_exposed_flags(ro: LowerRo, body_stmts: [StmtId], names: [Utf8String]) -> [bool] {
+  pexp = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < body_stmts.len;
+    sid = gi(body_stmts, i, -1);
+    exp_syms = arena_stmt_exposed_names(ro.arena, sid);
+    s' = loop k {
+      initial .cur = s;
+      while k < exp_syms.len;
+      cur' = match exp_syms[k] {
+        #outOfBounds -> cur,
+        sym -> match primed_base_of(interner_resolve_or_empty(ro.it, sym)) {
+          #none -> cur,
+          base -> cur.insert(base),
+        },
+      };
+    }.cur;
+  }.s;
+  loop k {
+    initial .fs: [bool] = [];
+    while k < names.len;
+    fs' = fs.push(pexp.contains(names[k] else #outOfBounds -> ""));
+  }.fs
+}
+
 /// Opens the loop header block with flattened `IR_BLOCK_PARAM`s after all `initial` values are evaluated.
-local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
+local open_loop_header(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
+  primed_exposed_flags = collect_primed_exposed_flags(ro, lif.parts.body_stmts, lif.names);
   has_exp = loop k {
     initial .yes = false;
     while k < lif.exposed_flags.len && !yes;
-    if lif.exposed_flags[k] else #outOfBounds -> false {
+    e_base = lif.exposed_flags[k] else #outOfBounds -> false;
+    e_primed = primed_exposed_flags[k] else #outOfBounds -> false;
+    if e_base || e_primed {
       yes' = true;
     };
   }.yes;
   bad_mix = has_exp && match lif.tail { #none -> false, _ -> true };
-  if bad_mix { err_check("cannot mix `initial .x` with bare return expression in loop") } else {
+  if bad_mix { err_check("cannot mix `initial .x` or `.x'` with bare return expression in loop") } else {
     flat_inits = flatten_all_vals(lif.init_vals);
     track_prev = match lif.tail { #none -> false, _ -> true };
     (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);
@@ -111,11 +142,11 @@ local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
       outer_step_var: m.st.loop_step_var,
       outer_in_loop: m.st.in_loop,
       outer_bjs: m.st.break_jmps,
-      outer_bsn: m.st.break_snaps,
       parts: lif.parts,
       names: lif.names,
       shapes: lif.init_vals,
       exposed_flags: lif.exposed_flags,
+      primed_exposed_flags:,
       hdr_blk:,
       hdr_vs:,
       prev_hdr_vs:,
@@ -134,7 +165,6 @@ local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
       loop_step_var: lif.step_name,
       in_loop: true,
       break_jmps: [],
-      break_snaps: [],
       consts: m.st.consts,
       exts: m.st.exts,
       rodata: m.st.rodata,
@@ -163,7 +193,7 @@ local open_loop_header(m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
 
 /// Advances `#loopInit` (evaluating `initial` statements or opening `header_blk`).
 local step_loop_init_frame(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine | CompileErr = if lif.idx
-  >= lif.parts.init_stmts.len { open_loop_header(m, lif) } else {
+  >= lif.parts.init_stmts.len { open_loop_header(ro, m, lif) } else {
   sid = gi(lif.parts.init_stmts, lif.idx, -1);
   nxt = lif with { idx = lif.idx + 1 };
   match arena_stmt(ro.arena, sid) {

@@ -96,6 +96,7 @@ pub(super) struct Shared<'a> {
     pub(super) binders: FastHashMap<(SymId, Span), DefId>,
     pub(super) values: FastHashMap<DefId, QuantityType>,
     pub(super) callees: FastHashMap<DefId, UnitCallee>,
+    pub(super) ho_callees: FastHashMap<DefId, super::ho_fn::HoCalleeSlots>,
     pub(super) ad_expr_callees: FastHashMap<ExprId, UnitCallee>,
     pub(super) fn_bodies: FastHashMap<DefId, (ExprId, Vec<(DefId, QuantityType)>)>,
     pub(super) lambda_params: FastHashMap<ExprId, Vec<(DefId, QuantityType)>>,
@@ -250,6 +251,7 @@ pub(super) fn register_fn(
     let (mut out, sig_params, slot_sig, mut valid) =
         grade_fn_params(sh, env, params, body, is_method);
     let fn_def = sh.resolved.decl_def(did);
+    super::ho_fn::register_fn_ho_params(sh, env, fn_def, params, is_method);
     let ret_numeric = fn_def.and_then(|d| sh.ret_numeric(d));
     let mut ret_texts = facet_texts(sh.ast, sh.interner, ret_ty);
     ret_texts.0 = ret_texts.0.or(annot);
@@ -265,7 +267,8 @@ pub(super) fn register_fn(
     if let Some(def) = fn_def {
         sh.fn_bodies.insert(def, (body, out.params.clone()));
     }
-    let has_units = !sig_params.is_empty() || out.ret.is_some();
+    let tuple_ret = super::ho_fn::extract_decl_tuple_ret(sh, env, fn_def, ret_ty, span);
+    let has_units = !sig_params.is_empty() || out.ret.is_some() || tuple_ret.is_some();
     if let Some(def) = fn_def.filter(|_| valid && has_units) {
         let callee = UnitCallee {
             sym: sh.def_sym(def),
@@ -275,7 +278,7 @@ pub(super) fn register_fn(
             slot_sig,
             param_q: sig_params,
             ret: out.ret.clone(),
-            tuple_ret: None,
+            tuple_ret,
         };
         sh.callees.insert(def, callee);
     }
@@ -371,6 +374,7 @@ pub(super) fn register_lambdas(sh: &mut Shared<'_>, env: &mut UnitCheckEnv) {
         if !graded.is_empty() {
             sh.lambda_params.insert(eid, graded);
         }
+        super::ho_fn::register_lambda_ho_params(sh, env, &params);
     }
 }
 

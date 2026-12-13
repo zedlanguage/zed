@@ -347,7 +347,7 @@ local write_digest_vec(h: FramedHasher, ds: [Digest]) -> FramedHasher {
   }.acc
 }
 
-/// Mixes `linalg_tags` and `ad_sites` of [m] into [base] under tag `0xA8`.
+/// Mixes `linalg_tags` and `ad_sites` of [m] into [base] under tag `0xAA` (`170`).
 ///
 /// ## Params
 /// - [base]: `Digest`.
@@ -377,7 +377,7 @@ mix_linalg_ad_digest(
       while i < m.ad_sites.len;
       acc' = match m.ad_sites[i] { #outOfBounds -> acc, site -> acc.push(hash_ad_site(site, func_digests)) };
     }.acc;
-    h0 = hasher_new(#zir).write_tag(168).write_digest(base);
+    h0 = hasher_new(#zir).write_tag(170).write_digest(base);
     h1 = write_digest_vec(h0, sort_digests(l_entries));
     write_digest_vec(h1, sort_digests(a_entries)).finish
   }

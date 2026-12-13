@@ -1,0 +1,58 @@
+//! Higher-order function-parameter physical-unit types and scalar helpers (`design/04-04 §4.6`, line 498).
+//!
+//! Mirrors: crates/zed-check/src/facet_wire/units_lower/ho_fn.rs
+
+import check.unit_check.model_a.{QuantityType};
+
+import domains.units.types.{GradedUnit};
+
+/// Diagnostic code emitted when a higher-order function argument violates parameter/return unit subtyping.
+E_HO_UNIT_MISMATCH: Utf8String = "E_UNIT_MISMATCH";
+
+/// Normalized scalar or nested tuple return unit descriptor for a higher-order function value.
+type HoTupleElem = #scalar(QuantityType) | #nested([HoTupleElem | #none]);
+
+/// Normalized unit signature of a first-class function value or function-typed parameter.
+///
+/// ## Fields
+/// - [params]: Per-parameter declared `QuantityType` (`#none` when unitless).
+/// - [ret_scalar]: Declared scalar return `QuantityType`, if non-tuple.
+/// - [ret_tuple]: Declared per-element tuple return quantities, if tuple-returning.
+/// - [has_units]: `true` when at least one parameter or return slot carries a unit.
+struct HoFnUnits {
+  params: [QuantityType | #none],
+  ret_scalar: QuantityType | #none,
+  ret_tuple: [HoTupleElem | #none] | #none,
+  has_units: bool,
+}
+
+/// Returns `true` when [exp_q] and [act_q] have compatible numeric carriers (or either is absent).
+///
+/// ## Params
+/// - [exp_q]: Expected parameter or return `QuantityType`.
+/// - [act_q]: Actual parameter or return `QuantityType`.
+///
+/// ## Returns
+/// `true` iff carriers match or either slot is absent.
+opt_numeric_ok(exp_q: QuantityType | #none, act_q: QuantityType | #none) -> bool = match exp_q {
+  #none -> true,
+  eq -> match act_q { #none -> true, aq -> eq.numeric == aq.numeric },
+};
+
+/// Extracts the optional `GradedUnit` carried by [q_opt].
+///
+/// ## Params
+/// - [q_opt]: Optional `QuantityType`.
+///
+/// ## Returns
+/// The underlying `GradedUnit` or `#none`.
+opt_graded(q_opt: QuantityType | #none) -> GradedUnit | #none = match q_opt { #none -> #none, q -> q.unit };
+
+/// Extracts the scalar `QuantityType` of a [HoTupleElem], or `#none` for nested tuples.
+///
+/// ## Params
+/// - [el]: Optional tuple element descriptor.
+///
+/// ## Returns
+/// Underlying scalar `QuantityType` or `#none`.
+ho_elem_scalar(el: HoTupleElem | #none) -> QuantityType | #none = match el { #scalar(q) -> q, _ -> #none };

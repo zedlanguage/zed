@@ -21,8 +21,8 @@ import resolve.export_hash_symbol.{
 ///
 /// ## Fields
 /// - [unit_names]: Canonical dotted unit names aligned with dense unit indices.
-/// - [exports]: Per-unit [UnitExportFingerprints] map keyed by unit name.
-/// - [queries]: Per-unit [UnitSymbolQueries] array indexed by dense unit index.
+/// - [exports]: Per-unit `UnitExportFingerprints` map keyed by unit name.
+/// - [queries]: Per-unit `UnitSymbolQueries` array indexed by dense unit index.
 /// - [subscribers]: Reverse index from `"unit::ns::symbol"` to subscribed unit indices.
 struct PerSymbolState {
   unit_names: [Utf8String],
@@ -46,13 +46,13 @@ per_symbol_state_new(unit_names: [Utf8String]) -> PerSymbolState {
   PerSymbolState(unit_names:, exports: st.ex, queries: [], subscribers: Map())
 }
 
-/// Looks up cached outgoing [UnitSymbolQueries] for dense unit index [idx].
+/// Looks up cached outgoing `UnitSymbolQueries` for dense unit index [idx].
 ///
 /// Mirrors `PerSymbolState::unit_queries`.
 per_symbol_state_unit_queries(state: PerSymbolState, idx: int) -> #none
   | #some(UnitSymbolQueries) = match state.queries[idx] { #outOfBounds -> #none, q -> #some(q) };
 
-/// Looks up cached [UnitExportFingerprints] for dense unit index [idx].
+/// Looks up cached `UnitExportFingerprints` for dense unit index [idx].
 ///
 /// Mirrors `PerSymbolState::unit_exports`.
 per_symbol_state_unit_exports(state: PerSymbolState, idx: int) -> #none

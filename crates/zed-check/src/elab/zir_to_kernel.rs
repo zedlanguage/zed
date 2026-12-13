@@ -168,7 +168,6 @@ pub fn zir_module_to_kernel_oracle(
         let call = ctx.app(callee, Vec::new(), fdef.span);
         Some(ctx.wrap_lets(&preamble, call, fdef.span))
     });
-
     Ok(KernelOracle {
         arena: ctx.arena,
         entry,
@@ -436,24 +435,25 @@ fn lower_node(
         NodeKind::PortCall {
             port,
             op: PortOp::Push,
-        } => {
-            let value = if let Some(&v) = ins.get(1) {
-                ctx.val_var(v, span)
-            } else {
-                ctx.alloc(Term::Lit(Value::Unit), span)
-            };
-            let op = KernelPortOp::Push {
-                port,
-                key: None,
-                value,
-            };
-            Ok(ctx.alloc(Term::Port(op), span))
-        }
+        } => Ok(lower_port_push(ctx, port, ins, span)),
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported ZIR node in AD kernel oracle",
             span,
         }),
     }
+}
+
+fn lower_port_push(ctx: &mut ZirKernelCtx<'_>, port: SymId, ins: &[ValueId], span: Span) -> TermId {
+    let value = match ins.get(1) {
+        Some(&v) => ctx.val_var(v, span),
+        None => ctx.alloc(Term::Lit(Value::Unit), span),
+    };
+    let op = KernelPortOp::Push {
+        port,
+        key: None,
+        value,
+    };
+    ctx.alloc(Term::Port(op), span)
 }
 
 pub(crate) fn wrap_z_combinator(

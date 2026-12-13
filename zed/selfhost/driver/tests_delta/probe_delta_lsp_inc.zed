@@ -3,6 +3,8 @@
 //!
 //! Shard F4 pure-Zed LSP/incremental/query probe suite.
 
+import driver.agent_edit_member.{def_matches_selector};
+
 import driver.agent_query_holes.{format_typed_holes_json, query_typed_holes_parsed};
 
 import driver.agent_query_sem.{DefEffectFlags, def_effects_is_pure};
@@ -25,6 +27,8 @@ import driver.incremental_session_eval.{IncrementalUnitInput};
 
 import driver.incremental_session_graph.{incremental_session_config_default};
 
+import driver.incremental_session_symbol.{per_symbol_state_new};
+
 import driver.lsp_session.{
   lsp_session_apply_unit_edit,
   lsp_session_new,
@@ -32,7 +36,15 @@ import driver.lsp_session.{
   lsp_session_open_unit_count,
 };
 
+import driver.lsp_session.completion_dot.{extract_dot_member_prefix};
+
+import driver.lsp_session.member_spans.{MemberSpanSite};
+
 import driver.lsp_session.types.{lsp_session_config_default};
+
+import intern.interner.{interner_new};
+
+import resolve.model.{DefId};
 
 import driver.watch_probe.{evaluate_watch_probes, extract_watch_probes};
 
@@ -75,4 +87,14 @@ probe_delta_lsp_inc_all() -> int {
     DefEffectFlags(reads_external: false, writes_external: false),
   ) then 1 else 0;
   lsp_ok + wp_ok + inc_ok + dc_ok + holes_ok + ws_ok + sem_ok
+}
+
+/// Probes scope-graph completion, selective per-symbol cutoff, and member-span helper reachability (`4` on
+/// pass).
+probe_delta_scope_graph_modules() -> int {
+  m_ok = if !def_matches_selector([], interner_new(), DefId(raw: 0), "foo") then 1 else 0;
+  p_ok = if per_symbol_state_new(["a"]).unit_names.len == 1 then 1 else 0;
+  c_ok = match extract_dot_member_prefix("obj.fi") { #some(p) -> if p == "fi" then 1 else 0, #none -> 0 };
+  s_ok = if MemberSpanSite(expr_id: 0, start: 0, end: 1).end == 1 then 1 else 0;
+  m_ok + p_ok + c_ok + s_ok
 }

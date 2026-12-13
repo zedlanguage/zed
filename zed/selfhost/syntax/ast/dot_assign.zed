@@ -214,14 +214,14 @@ struct DotAssignTables {
   decl_dot_meta: Map(DeclId, DotBindMeta),
 }
 
-/// Creates empty dot-assign side tables in `#legacy` mode.
+/// Creates empty dot-assign side tables in `#dotAssign` mode.
 ///
 /// Mirrors `DotAssignTables::new`.
 ///
 /// ## Returns
 /// A [DotAssignTables] with empty maps.
 dot_assign_tables_new() -> DotAssignTables = DotAssignTables(
-  syntax_mode: #legacy,
+  syntax_mode: #dotAssign,
   legacy_prelude_start: #none,
   if_styles: Map(),
   stmt_dot_meta: Map(),

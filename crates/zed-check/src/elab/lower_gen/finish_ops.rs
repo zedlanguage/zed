@@ -180,50 +180,11 @@ pub(crate) fn finish_post_theta_bare_expr(
 ) {
     let post_val = pop_val(vals);
     ctx.rollback_scope(frame.scope_mark);
-    let bare_val = if let Some((locals_buf, bare_slot)) = frame.fallback_locals {
-        let zero = ctx.emit_const(
-            frame.eval_reg,
-            ConstVal::Int(zed_num::Int::from(0)),
-            EdgeFact::typed(ZirType::Int),
-            frame.span,
-        );
-        let bool_f = EdgeFact::typed(ZirType::Bool);
-        let is_zero = ctx.emit_prim(
-            frame.eval_reg,
-            PrimOp::Eq,
-            &[frame.steps, zero],
-            bool_f.clone(),
-            frame.span,
-        );
-        let use_fb = ctx.emit_prim(
-            frame.eval_reg,
-            PrimOp::Or,
-            &[is_zero, frame.broke],
-            bool_f,
-            frame.span,
-        );
-        let (br_step, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-        let step_v = emit_array_get(
-            ctx,
-            br_step,
-            locals_buf,
-            bare_slot,
-            &frame.bare_fact,
-            frame.span,
-        );
-        ctx.set_region_results(br_step, &[step_v]);
-        let (br_fb, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-        ctx.set_region_results(br_fb, &[post_val]);
-        ctx.emit_gamma(
-            frame.eval_reg,
-            use_fb,
-            &[],
-            &[br_step, br_fb],
-            &frame.bare_fact,
-            frame.span,
-        )
-    } else {
-        post_val
+    let bare_val = match frame.fallback_locals {
+        Some((locals_buf, bare_slot)) => {
+            emit_per_step_fallback(ctx, &frame, locals_buf, bare_slot, post_val)
+        }
+        None => post_val,
     };
     let frames_ok = maybe_append_broken_post_theta_frame(ctx, &frame, bare_val);
     if let Some((is_err, br_ok, br_err)) = frame.guard_gamma {
@@ -276,6 +237,56 @@ pub(crate) fn finish_post_theta_bare_expr(
     }
 }
 
+fn emit_per_step_fallback(
+    ctx: &mut ZirLowerer<'_>,
+    frame: &PostThetaBareFrame,
+    locals_buf: ValueId,
+    bare_slot: usize,
+    post_val: ValueId,
+) -> ValueId {
+    let zero = ctx.emit_const(
+        frame.eval_reg,
+        ConstVal::Int(zed_num::Int::from(0)),
+        EdgeFact::typed(ZirType::Int),
+        frame.span,
+    );
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let is_zero = ctx.emit_prim(
+        frame.eval_reg,
+        PrimOp::Eq,
+        &[frame.steps, zero],
+        bool_f.clone(),
+        frame.span,
+    );
+    let use_fb = ctx.emit_prim(
+        frame.eval_reg,
+        PrimOp::Or,
+        &[is_zero, frame.broke],
+        bool_f,
+        frame.span,
+    );
+    let (br_step, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    let step_v = emit_array_get(
+        ctx,
+        br_step,
+        locals_buf,
+        bare_slot,
+        &frame.bare_fact,
+        frame.span,
+    );
+    ctx.set_region_results(br_step, &[step_v]);
+    let (br_fb, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    ctx.set_region_results(br_fb, &[post_val]);
+    ctx.emit_gamma(
+        frame.eval_reg,
+        use_fb,
+        &[],
+        &[br_step, br_fb],
+        &frame.bare_fact,
+        frame.span,
+    )
+}
+
 fn materialize_fresh_facet_val(
     ctx: &mut ZirLowerer<'_>,
     parent: RegionId,
@@ -308,7 +319,50 @@ pub(crate) fn materialize_level_refs(
     {
         ctx.bind_local(def_id, Some(t_sym), st.cur_t);
     }
-    let mut roots: Vec<ExprId> = Vec::with_capacity(level_items.len() + 2);
+    let roots = collect_level_ref_roots(st, level_items, cp_idx);
+    let mut syms = Vec::new();
+    let mut seen = FastHashSet::default();
+    collect_expr_ident_syms(ctx.ast, &roots, &mut syms, &mut seen);
+    for sym in syms {
+        if let Some(&gv_idx) = st.gen_var_idx.get(&sym)
+            && let Some(span) = st.parsed.init_span_by_gv.get(gv_idx).copied().flatten()
+            && let Some(&def_id) = ctx.binder_defs.get(&(sym, span))
+        {
+            let v = emit_array_get(
+                ctx,
+                st.cur_reg,
+                st.cur_gen_state,
+                gv_idx,
+                &st.gen_facts[gv_idx],
+                st.span,
+            );
+            ctx.bind_local(def_id, Some(sym), v);
+        } else if let Some(base_str) = primed_base_name(ctx.interner, sym)
+            && let Some(base_sym) = ctx.interner.get(base_str)
+            && let Some(&gv_idx) = st.gen_var_idx.get(&base_sym)
+            && let Some(&def_id) = ctx.binder_defs.get(&(sym, st.span))
+        {
+            let (buf, slot) = if st.computed_primed.get(gv_idx).copied().unwrap_or(false)
+                && let Some(base) = st.primed_buf_base
+            {
+                (st.cur_locals_buf, base + gv_idx)
+            } else {
+                (st.cur_gen_state, gv_idx)
+            };
+            let v = emit_array_get(ctx, st.cur_reg, buf, slot, &st.gen_facts[gv_idx], st.span);
+            ctx.bind_local(def_id, Some(sym), v);
+        } else {
+            load_computed_local_sym(ctx, st, sym);
+        }
+    }
+}
+
+fn collect_level_ref_roots(
+    st: &LoopLowerState,
+    level_items: &[StepItem],
+    cp_idx: usize,
+) -> Vec<ExprId> {
+    let mut roots = Vec::with_capacity(level_items.len() + 2);
     for &item in level_items {
         match item {
             StepItem::Local(slot) => {
@@ -335,54 +389,7 @@ pub(crate) fn materialize_level_refs(
             }
         }
     }
-    let mut syms = Vec::new();
-    let mut seen = FastHashSet::default();
-    collect_expr_ident_syms(ctx.ast, &roots, &mut syms, &mut seen);
-    for sym in syms {
-        if let Some(&gv_idx) = st.gen_var_idx.get(&sym)
-            && let Some(span) = st.parsed.init_span_by_gv.get(gv_idx).copied().flatten()
-            && let Some(&def_id) = ctx.binder_defs.get(&(sym, span))
-        {
-            let v = emit_array_get(
-                ctx,
-                st.cur_reg,
-                st.cur_gen_state,
-                gv_idx,
-                &st.gen_facts[gv_idx],
-                st.span,
-            );
-            ctx.bind_local(def_id, Some(sym), v);
-        } else if let Some(base_str) = primed_base_name(ctx.interner, sym)
-            && let Some(base_sym) = ctx.interner.get(base_str)
-            && let Some(&gv_idx) = st.gen_var_idx.get(&base_sym)
-            && let Some(&def_id) = ctx.binder_defs.get(&(sym, st.span))
-        {
-            let v = if st.computed_primed.get(gv_idx).copied().unwrap_or(false)
-                && let Some(base) = st.primed_buf_base
-            {
-                emit_array_get(
-                    ctx,
-                    st.cur_reg,
-                    st.cur_locals_buf,
-                    base + gv_idx,
-                    &st.gen_facts[gv_idx],
-                    st.span,
-                )
-            } else {
-                emit_array_get(
-                    ctx,
-                    st.cur_reg,
-                    st.cur_gen_state,
-                    gv_idx,
-                    &st.gen_facts[gv_idx],
-                    st.span,
-                )
-            };
-            ctx.bind_local(def_id, Some(sym), v);
-        } else {
-            load_computed_local_sym(ctx, st, sym);
-        }
-    }
+    roots
 }
 
 fn load_computed_local_sym(ctx: &mut ZirLowerer<'_>, st: &LoopLowerState, sym: zed_intern::SymId) {

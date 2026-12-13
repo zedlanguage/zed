@@ -777,8 +777,8 @@ fn every_check_s1_rust_file_is_mirrored_1_to_1() -> TestRes {
     let rust = collect_s1_rust_files()?;
     assert_eq!(
         rust.len(),
-        140,
-        "expected exactly 140 Rust files in Shard 1"
+        144,
+        "expected exactly 144 Rust files in Shard 1"
     );
     let mut mirrored = BTreeSet::new();
     for path in s1_zed_files(&check_dir())? {

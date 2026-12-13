@@ -128,8 +128,8 @@ fn all_49_zedc_rust_prod_files_are_mirrored_1_to_1() -> TestRes {
     rust_prod_files(&zedc_src_dir(), &mut rust)?;
     assert_eq!(
         rust.len(),
-        49,
-        "expected exactly 49 non-test crates/zedc/src/*.rs files"
+        51,
+        "expected exactly 51 non-test crates/zedc/src/*.rs files"
     );
     let mut mirrored = BTreeSet::new();
     for path in zed_files(&zedc_dir())? {

@@ -107,9 +107,10 @@ local handle_skipped_table(
     #err(e) -> #err(e),
     #ok(rep1) -> {
       plan_mod = match ad_cleaned { #some(am) -> am, #none -> m };
-      rep2_res: #ok(me_guard.MiddleEndReport) | #err(DriverError) = if level == #meRelease {
-        vp_pass.run_tier_vector_plan_only(plan_mod, rep1)
-      } else { #ok(rep1) };
+      rep2_res: #ok(me_guard.MiddleEndReport) | #err(DriverError) = if level == #meRelease
+        && table != "cryptosafe_funcs" { vp_pass.run_tier_vector_plan_only(plan_mod, rep1) } else {
+        #ok(rep1)
+      };
       match rep2_res {
         #err(e) -> #err(e),
         #ok(rep2) -> match ad_cleaned {

@@ -16,6 +16,7 @@ use serde::Deserialize;
 mod cov;
 mod cov_json;
 mod hygiene;
+mod hygiene_docs;
 mod hygiene_prose;
 mod plan_dag;
 mod plan_dag_validate;
@@ -188,6 +189,7 @@ pub(crate) fn check_workspace_dag(root: &Path) -> Result<usize> {
     }
     hygiene::check_interior_mutability(&member_dirs)?;
     hygiene_prose::check_banned_prose(&member_dirs)?;
+    hygiene_docs::check_docs_model_names(root)?;
     Ok(manifests.len())
 }
 

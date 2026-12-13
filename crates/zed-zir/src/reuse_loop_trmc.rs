@@ -396,9 +396,20 @@ pub fn lower_trmc_module(
     }
     remap_module_metadata(module, &mut e, &scratch);
     let mut out = e.finish()?;
-    crate::intrinsics_tiers::remap_intrinsics_metadata(module, &func_remap, &mut out);
-    crate::ffi_meta::remap_ffi_metadata(module, &func_remap, &mut out);
-    crate::linalg_ad_meta::remap_linalg_ad_metadata(module, &func_remap, &mut out);
+    finish_trmc_metadata(module, &func_remap, &scratch, &mut out);
+    validate_module(&out)?;
+    Ok((out, lowered))
+}
+
+fn finish_trmc_metadata(
+    module: &ZirModule,
+    func_remap: &[Option<FuncId>],
+    scratch: &CloneScratch,
+    out: &mut ZirModule,
+) {
+    crate::intrinsics_tiers::remap_intrinsics_metadata(module, func_remap, out);
+    crate::ffi_meta::remap_ffi_metadata(module, func_remap, out);
+    crate::linalg_ad_meta::remap_linalg_ad_metadata(module, func_remap, out);
     for ef in &mut out.edge_facts {
         if let AliasClass::Region(old_rid) = ef.alias {
             ef.alias = scratch
@@ -408,6 +419,4 @@ pub fn lower_trmc_module(
                 .map_or(AliasClass::Shared, AliasClass::Region);
         }
     }
-    validate_module(&out)?;
-    Ok((out, lowered))
 }

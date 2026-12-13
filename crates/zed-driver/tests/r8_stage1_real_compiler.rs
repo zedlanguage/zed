@@ -173,7 +173,9 @@ fn eval_host_zedc_i64(tag: &str, src: &str) -> Result<i64, Box<dyn Error>> {
 }
 
 fn eval_host_zedc_workspace_i64(tag: &str, entry_file: &Path) -> Result<i64, Box<dyn Error>> {
-    let cw = compile_workspace_file(entry_file, dot_pkg_config())?;
+    let mut cfg = dot_pkg_config();
+    cfg.ignore_env_libzed = tag == "19_libzed_and_subpkg";
+    let cw = compile_workspace_file(entry_file, cfg)?;
     assert!(
         !cw.has_errors(),
         "[{tag}] ws compile failed:\n{}",

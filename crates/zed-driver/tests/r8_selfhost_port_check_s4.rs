@@ -198,7 +198,7 @@ fn rust_elab_prod_files(dir: &Path, out: &mut BTreeSet<String>) -> TestRes {
             && !path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with("_tests.rs"))
+                .is_some_and(|n| n == "tests.rs" || n.ends_with("_tests.rs"))
         {
             let rel = path.strip_prefix(&src_root)?;
             out.insert(rel.to_string_lossy().replace('\\', "/"));

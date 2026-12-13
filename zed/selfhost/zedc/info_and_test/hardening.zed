@@ -1,7 +1,7 @@
 //! Deterministic verification-hardening probes for `zedc test`: `--distrust` (boundary probing), `--hostile`
 //! (6 adversarial profiles), and `--fault-all` (bounded exhaustive multi-fault site exploration).
 //!
-//! Mirrors: crates/zedc/src/info_and_test/hardening.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+//! Mirrors: crates/zedc/src/info_and_test/hardening.rs, crates/zedc/src/info_and_test/hardening_faults.rs
 
 import diag.text_util.{diag_int_dec};
 
