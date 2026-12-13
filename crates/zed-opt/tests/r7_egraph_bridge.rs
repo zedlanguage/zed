@@ -1121,7 +1121,30 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
     let mr = br.finish();
     let rsds = extract_pure_subdags_in_region(&mr, rr, SubdagConfig::default());
     let mut eg_r = EGraph::new();
-    let _ = lower_pure_subdag_to_egraph(&mr, &rsds[0], &mut eg_r, false)?;
+    let _ = lower_pure_subdag_to_egraph(&mr, &rsds[0], &mut eg_r, true)?;
+    // Cover non-AC PrimOp (`Sub`) lowering in `lower_pure_subdag_to_egraph`
+    let mut bsub = ModuleBuilder::new();
+    let (_, rsub, psub) = bsub.begin_function(
+        it.intern("sub_dag"),
+        &[
+            ParamSpec::new(EdgeFact::typed(ZirType::Int)),
+            ParamSpec::new(EdgeFact::typed(ZirType::Int)),
+        ],
+        true,
+        sp,
+    )?;
+    let (_, sv) = bsub.emit_prim(
+        rsub,
+        PrimOp::Sub,
+        &[psub[0], psub[1]],
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    bsub.set_region_results(rsub, &[sv])?;
+    let msub = bsub.finish();
+    let ssds = extract_pure_subdags_in_region(&msub, rsub, SubdagConfig::default());
+    let mut eg_s = EGraph::new();
+    let _ = lower_pure_subdag_to_egraph(&msub, &ssds[0], &mut eg_s, false)?;
     let mut bad_miss = rsds[0].clone();
     bad_miss.node_ids = vec![NodeId(99_999)];
     assert!(lower_pure_subdag_to_egraph(&mr, &bad_miss, &mut eg_r, false).is_err());
