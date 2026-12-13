@@ -28,8 +28,10 @@ import verify.termination_zir_ineq_eval.{eval_prim_model};
 import verify.termination_zir_theta_maps.{
   arr_writes_get,
   arr_writes_insert,
+  arr_writes_record_make,
   bool_preds_get,
   bool_preds_insert,
+  clone_arr_writes,
   monotone_vals_get,
   monotone_vals_insert,
   slot_origin_get,
@@ -39,7 +41,6 @@ import verify.termination_zir_theta_maps.{
 };
 
 import verify.termination_zir_theta_types.{
-  ArrWriteEntry,
   BoolPred,
   MonotoneValEntry,
   ThetaFrame,
@@ -184,34 +185,6 @@ local extract_nonneg_i64_index(frame: ThetaFrame, arena: AffineArena, vid: int) 
     oc = affine_arena_as_const_int(arena, om.val);
     if oc.has && int_fits_i64(oc.val) && oc.val >= 0 then oc.val else -1
   } else { -1 }
-}
-
-/// Copies all constant-index array writes attached to [src_vid] onto [dst_vid].
-///
-/// ## Params
-/// - [writes]: existing array-write table.
-/// - [src_vid]: source array SSA value id.
-/// - [dst_vid]: destination array SSA value id.
-///
-/// ## Returns
-/// Updated array-write table containing cloned entries for [dst_vid].
-local clone_arr_writes(writes: [ArrWriteEntry], src_vid: int, dst_vid: int) -> [ArrWriteEntry] {
-  def_aw = ArrWriteEntry(arr_vid: -1, index: -1, val_vid: -1);
-  // Snapshot matching writes first so linear insertion never aliases reads.
-  copied = loop i {
-    initial .out: [ArrWriteEntry] = [];
-    while i < writes.len;
-    e = writes[i] else #outOfBounds -> def_aw;
-    if e.arr_vid == src_vid {
-      out' = out.push(ArrWriteEntry(arr_vid: dst_vid, index: e.index, val_vid: e.val_vid));
-    };
-  }.out;
-  loop i {
-    initial .aw = writes;
-    while i < copied.len;
-    c = copied[i] else #outOfBounds -> def_aw;
-    aw' = arr_writes_insert(aw, c.arr_vid, c.index, c.val_vid);
-  }.aw
 }
 
 /// Propagates all tracked symbolic state from [src] to [dst] inside [frame].
@@ -441,6 +414,7 @@ step_theta_prim(
     f2 = match op {
       #arrayGet -> if inputs.len == 2 then record_theta_array_get(inputs, out, f1, em.arena) else f1,
       #arraySet -> if inputs.len == 3 then record_theta_array_set(inputs, out, f1, em.arena) else f1,
+      #arrayMake -> f1 with { arr_writes = arr_writes_record_make(f1.arr_writes, out, inputs) },
       #setUnion -> if inputs.len >= 2 {
         record_monotone_join(get_int(inputs, 0, -1), [get_int(inputs, 1, -1)], false, out, f1)
       } else { f1 },

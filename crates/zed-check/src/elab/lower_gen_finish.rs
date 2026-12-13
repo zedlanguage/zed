@@ -18,13 +18,12 @@ pub(crate) use crate::elab::lower_gen::finish_ops::{
     BareEvalSite, materialize_level_refs, materialize_post_checkpoint,
     schedule_post_theta_bare_expr,
 };
-use crate::elab::lower_gen::loop_guards::insert_and_trim_frame_map_raw;
+use crate::elab::lower_gen::loop_guards::{insert_and_trim_frame_map_raw, pack_next_gen_state};
 use crate::elab::lower_gen::unpacked::{
     LoopGenOutput, LoopThetaOutputs, build_frame_record, emit_final_loop_value,
     emit_unpacked_theta_and_gamma, int_const_fact, set_unpacked_theta_results,
 };
 use crate::elab::lower_gen_body::{BarrierGammaFrame, LoopLowerState};
-use crate::elab::lower_gen_loop_ops::emit_array_set;
 
 /// Emits an `O(1)` checkpoint `Gamma` barrier forwarding only the 5 scalar/buffer
 /// handles `[t, gen_state, locals_buf, frames_map, hist_state]`.
@@ -97,21 +96,7 @@ pub(crate) fn open_checkpoint_barrier(
 /// frame record at exact absolute key `cur_t` when `track_frames` is enabled.
 pub(crate) fn finish_all_primed_updates(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) {
     if !st.unpacked_gen_state {
-        let mut cur_gs = st.cur_gen_state;
-        for (idx, &nv) in st.next_gen_vals.iter().enumerate() {
-            if st.old_gen_vals.get(idx).copied() != Some(nv) {
-                cur_gs = emit_array_set(
-                    ctx,
-                    st.cur_reg,
-                    cur_gs,
-                    idx,
-                    nv,
-                    &st.gen_state_fact,
-                    st.span,
-                );
-            }
-        }
-        st.next_gen_state = cur_gs;
+        st.next_gen_state = pack_next_gen_state(ctx, st);
         st.next_hist_state = update_hist_rings(ctx, st);
     }
     let one = ctx.emit_const(

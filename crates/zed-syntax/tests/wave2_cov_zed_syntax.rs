@@ -223,14 +223,14 @@ fn parser_grammar_block_all_constructs_and_errors() {
 
 #[test]
 fn remap_depth_exhaustion_terminates_without_infinite_loop() {
-    // Regression test for parser/remap.rs: `as` at MAX_PARSE_DEPTH (384) must
+    // Regression test for parser/remap.rs: `as` at MAX_PARSE_DEPTH (288) must
     // advance past `as` rather than spinning forever in the Pratt loop.
     let mut deep = String::from("f(m: int) -> int = ");
-    for _ in 0..384 {
+    for _ in 0..288 {
         deep.push('(');
     }
     deep.push_str("m as k -> v into k -> v");
-    for _ in 0..384 {
+    for _ in 0..288 {
         deep.push(')');
     }
     let mut interner = Interner::new();

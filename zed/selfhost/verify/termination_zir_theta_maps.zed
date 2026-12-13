@@ -221,6 +221,54 @@ arr_writes_insert(writes: [ArrWriteEntry], arr_vid: int, index: int, val_vid: in
   }
 }
 
+/// Copies all constant-index array writes attached to [src_vid] onto [dst_vid].
+///
+/// ## Params
+/// - [writes]: existing array-write table.
+/// - [src_vid]: source array SSA value id.
+/// - [dst_vid]: destination array SSA value id.
+///
+/// ## Returns
+/// Updated array-write table containing cloned entries for [dst_vid].
+clone_arr_writes(writes: [ArrWriteEntry], src_vid: int, dst_vid: int) -> [ArrWriteEntry] {
+  def_aw = ArrWriteEntry(arr_vid: -1, index: -1, val_vid: -1);
+  // Snapshot matching writes first so linear insertion never aliases reads.
+  copied = loop i {
+    initial .out: [ArrWriteEntry] = [];
+    while i < writes.len;
+    e = writes[i] else #outOfBounds -> def_aw;
+    if e.arr_vid == src_vid {
+      out' = out.push(ArrWriteEntry(arr_vid: dst_vid, index: e.index, val_vid: e.val_vid));
+    };
+  }.out;
+  loop i {
+    initial .aw = writes;
+    while i < copied.len;
+    c = copied[i] else #outOfBounds -> def_aw;
+    aw' = arr_writes_insert(aw, c.arr_vid, c.index, c.val_vid);
+  }.aw
+}
+
+/// Records every element of a fresh `ArrayMake` result [arr_vid] as an explicit write.
+///
+/// Mirrors the `PrimOp::ArrayMake` arm of `crates/zed-verify/src/termination_zir_theta.rs::step_theta_prim`.
+///
+/// ## Params
+/// - [writes]: recorded array writes.
+/// - [arr_vid]: fresh array SSA value id with no prior entries.
+/// - [elems]: element SSA value ids in slot order.
+///
+/// ## Returns
+/// Updated array-write table.
+arr_writes_record_make(writes: [ArrWriteEntry], arr_vid: int, elems: [int]) -> [ArrWriteEntry] {
+  loop i {
+    initial .aw = writes;
+    while i < elems.len;
+    v = elems[i] else #outOfBounds -> -1;
+    aw' = aw.push(ArrWriteEntry(arr_vid:, index: i, val_vid: v));
+  }.aw
+}
+
 /// Looks up [vid] in [entries] (`ValueId -> MonotoneValEntry`).
 ///
 /// ## Params

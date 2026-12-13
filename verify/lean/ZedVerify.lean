@@ -2765,6 +2765,37 @@ info: 'ZedVerify.closed_fingerprint_sound' does not depend on any axioms
 #guard_msgs in
 #print axioms closed_fingerprint_sound
 
+/-- `v` with own digest `d` is a member of the reference closure of `u`. Under
+    collision freedom this is what a `compute_closed_export_summaries` digest
+    determines: it hashes the sorted `(name, kind, digest)` members of every
+    reachable strongly connected component, and no reference lists. -/
+def ClosureMember (g : UnitDeclGraph) (u v d : Nat) : Prop :=
+  ∃ k, ReachesIn g k u v ∧ g.ownDigest v = d
+
+/-- Soundness of the digest that `compute_closed_export_summaries` computes: if
+    every closure member of `u` in `g1` is a closure member in `g2`
+    (`hMembers`, from equal collision-free digests), and a declaration with an
+    unchanged own digest has an unchanged reference list (`hRefsOfOwn`:
+    `unit_ref_graph` reads references from the declaration's own content), then
+    `ClosedAgreement` holds. Unlike `closed_fingerprint_sound`, this does not
+    assume a summary that records reference lists. -/
+theorem closed_digest_sound (g1 g2 : UnitDeclGraph) (u : Nat)
+    (hMembers : ∀ v d, ClosureMember g1 u v d → ClosureMember g2 u v d)
+    (hRefsOfOwn : ∀ v, g1.ownDigest v = g2.ownDigest v → g1.refs v = g2.refs v) :
+    ClosedAgreement g1 g2 u := by
+  intro k v hReach
+  have hOwn : g1.ownDigest v = g2.ownDigest v :=
+    match hMembers v (g1.ownDigest v) ⟨k, hReach, rfl⟩ with
+    | ⟨_, _, h⟩ => h.symm
+  exact ⟨hOwn, hRefsOfOwn v hOwn⟩
+
+/--
+info: 'ZedVerify.closed_digest_sound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms closed_digest_sound
+
+
 /-!
 ## Boundary-Only IEEE-754 NaN Canonicalization Soundness (Track 2 Phase 1)
 

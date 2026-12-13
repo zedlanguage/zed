@@ -252,7 +252,7 @@ fn a7_erased_and_obligations_reordered_named_iife_calls() -> TestRes {
 
 #[test]
 fn deep_nested_blocks_check_iteratively_without_stack_overflow() -> TestRes {
-    // 180 nested blocks (within parser MAX_NESTING=384, with statement semicolons so `{ ... }`
+    // 180 nested blocks (within parser MAX_NESTING=288, with statement semicolons so `{ ... }`
     // parses as Block, not Set) ending in a diverging `if` exercise strictly iterative `expr_always_returns`.
     let depth = 180;
     let mut src = String::from("f(c: bool) -> int ");

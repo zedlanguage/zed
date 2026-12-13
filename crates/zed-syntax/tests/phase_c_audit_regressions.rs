@@ -115,6 +115,38 @@ fn so3_deep_leading_dot_recovery_is_iterative() {
 }
 
 #[test]
+fn so4_deep_braced_if_loop_and_for_nesting_fit_a_2_mib_stack() -> Result<(), Box<dyn Error>> {
+    // 400 braced levels must be rejected with `NestingTooDeep` on a 2 MiB thread (the default
+    // for spawned threads) instead of overflowing it; 256 braced `if` levels must still parse.
+    let cases = [
+        ("if c { ", "1", " } else { 0 }", 400usize, true),
+        ("loop { ", "break;", " }", 400, true),
+        ("for k in xs { ", "1", " }", 400, true),
+        ("if c { ", "1", " } else { 0 }", 256, false),
+    ];
+    for (open, mid, close, depth, want_too_deep) in cases {
+        let src = format!(
+            "f(c: bool, xs: [int]) -> int = {}{mid}{};\n",
+            open.repeat(depth),
+            close.repeat(depth)
+        );
+        let handle = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let mut interner = Interner::new();
+                let out =
+                    parse_module_with_mode(FileId(0), &src, &mut interner, SyntaxMode::DotAssign);
+                out.errors
+                    .iter()
+                    .any(|e| matches!(e, SyntaxError::NestingTooDeep { .. }))
+            })?;
+        let too_deep = handle.join().map_err(|_| "parser thread panicked")?;
+        assert_eq!(too_deep, want_too_deep, "{open:?} at depth {depth}");
+    }
+    Ok(())
+}
+
+#[test]
 fn deep_block_expr_nesting_triggers_depth_guard_safely() {
     let depth = 400usize;
     let mut src = String::with_capacity(depth * 2 + 32);

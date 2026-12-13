@@ -110,7 +110,7 @@ fn generate_long_block(n: usize) -> String {
 }
 
 /// S2-26: right-deep (`^` and `->`) expression chains of depth `n` (`32 -> 256`,
-/// strictly below `MAX_PARSE_DEPTH = 384`, repeated 8x to separate from startup noise).
+/// strictly below `MAX_PARSE_DEPTH = 288`, repeated 8x to separate from startup noise).
 /// Any `O(depth^2)` right-spine walk in parsing or formatting trips ~64x.
 fn generate_right_deep_expr(depth: usize) -> String {
     let mut out = String::with_capacity(8 * depth * 12 + 64);

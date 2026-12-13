@@ -291,6 +291,12 @@ fn step_theta_prim(
     match op {
         PrimOp::ArrayGet if inputs.len() == 2 => record_theta_array_get(inputs, out, frame, arena),
         PrimOp::ArraySet if inputs.len() == 3 => record_theta_array_set(inputs, out, frame, arena),
+        PrimOp::ArrayMake => {
+            // A fresh generation-state array: every slot is written explicitly.
+            for (idx, &v) in (0u64..).zip(inputs) {
+                frame.arr_writes.insert((out, idx), v);
+            }
+        }
         PrimOp::SetUnion | PrimOp::SetInsert | PrimOp::BitOr | PrimOp::Or if inputs.len() >= 2 => {
             record_monotone_join(inputs[0], &[inputs[1]], false, out, frame);
         }

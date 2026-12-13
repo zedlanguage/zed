@@ -157,7 +157,10 @@ pub fn parse_pat(
 }
 
 /// Maximum recursive syntax nesting depth for expressions, types, and declarations.
-pub(crate) const MAX_PARSE_DEPTH: u32 = 384;
+///
+/// A braced `if`, `loop`, or `for` level is charged one unit and uses about 6.2 KiB of native
+/// stack in an unoptimized build, so 288 levels stay below a 2 MiB thread stack.
+pub(crate) const MAX_PARSE_DEPTH: u32 = 288;
 /// Maximum recursive pattern nesting depth (lightweight frames safely support deep or-patterns).
 pub(crate) const MAX_PAT_DEPTH: u32 = 1024;
 

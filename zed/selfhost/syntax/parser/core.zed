@@ -35,8 +35,8 @@ import syntax.lexer.string_decode.{PlannedInterpEntry, RawStringSegment};
 /// Mirrors `parser::MAX_PARSE_DEPTH`.
 ///
 /// ## Returns
-/// `384`.
-max_parse_depth() -> int = 384;
+/// `288`.
+max_parse_depth() -> int = 288;
 
 /// Maximum recursive pattern nesting depth.
 ///

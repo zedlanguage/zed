@@ -430,6 +430,28 @@ type Chain(A) = #nil | #cons(A, Chain(A));
 }
 
 #[test]
+fn total_loops_carrying_a_container_are_verified_through_array_make_state() -> TestRes {
+    // A loop whose state holds a container packs a fresh `ArrayMake` each step; the
+    // termination checker must read the next-step counter through it.
+    let ok = "@total gen_vec(n: int[0..]) -> int = { s = loop { initial .k = n; \
+              initial .xs: [int] = []; while k > 0; k' = k - 1; xs' = xs.push(k); }; s.xs.len };\n";
+    let stage = |src: &str| {
+        let mut interner = Interner::new();
+        compile_unit_interleaved(FileId(13), src, &mut interner, StageLimits::default())
+    };
+    let staged_ok = stage(ok)?;
+    assert!(!staged_ok.typed.has_errors(), "{:?}", staged_ok.typed.diags);
+    for step in ["k' = k + 1;", "k' = k;"] {
+        let staged = stage(&ok.replace("k' = k - 1;", step))?;
+        assert!(
+            has_code(&staged.typed, E_TOTAL_UNPROVED_TERMINATION),
+            "{step}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn compile_unit_interleaved_checks_top_level_indexed_defs() -> TestRes {
     let ok_src = "fib[i in 0..<4] = fib[i - 1] + fib[i - 2] with fib[-1] = 1, fib[-2] = 0;\n";
     let mut int_ok = Interner::new();

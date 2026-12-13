@@ -420,6 +420,37 @@ pub(crate) fn emit_array_set(
     )
 }
 
+/// Returns `true` when no value of type `ty` can hold a copy-on-write container.
+const fn is_container_free(ty: &ZirType) -> bool {
+    matches!(
+        ty,
+        ZirType::Unit | ZirType::Bool | ZirType::Int | ZirType::Rat | ZirType::F64 | ZirType::F32
+    )
+}
+
+/// Packs `next_gen_vals` into the next generation-state array. A loop whose
+/// state is only numbers and booleans updates `cur_gen_state` in place (no
+/// allocation per step). Any other loop packs a fresh `ArrayMake`, so
+/// `cur_gen_state` dies right after body unpack and loop-carried containers
+/// reach refcount 1 for Perceus in-place mutation.
+pub(crate) fn pack_next_gen_state(ctx: &mut ZirLowerer<'_>, st: &LoopLowerState) -> ValueId {
+    let updated = |idx: usize, nv: ValueId| st.old_gen_vals.get(idx).copied() != Some(nv);
+    if !(st.next_gen_vals.iter().enumerate()).any(|(idx, &nv)| updated(idx, nv)) {
+        return st.cur_gen_state;
+    }
+    if !st.gen_facts.iter().all(|f| is_container_free(&f.ty)) {
+        let (vals, fact) = (&st.next_gen_vals, st.gen_state_fact.clone());
+        return ctx.emit_prim(st.cur_reg, PrimOp::ArrayMake, vals, fact, st.span);
+    }
+    let mut cur = st.cur_gen_state;
+    for (idx, &nv) in st.next_gen_vals.iter().enumerate() {
+        if updated(idx, nv) {
+            cur = emit_array_set(ctx, st.cur_reg, cur, idx, nv, &st.gen_state_fact, st.span);
+        }
+    }
+    cur
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "frame-map insertion helper threads ctx, region, bound, map fact, span, map, key, and frame value"

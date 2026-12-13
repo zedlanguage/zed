@@ -367,6 +367,27 @@ local analyze_with_populated_ddg(m: ZirModule, cfg: VectorParConfig) -> #ok(Vect
   }
 }
 
+/// Whether DDG ranks (and their `TraceOrderCert`) must be emitted before planning: the module has no ranks,
+/// or its ranks carry a `#tier2DisjointWrite` or `#tier3Hyperplane` entry whose witness lives in the
+/// certificate.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_pass.rs::needs_trace_order_cert`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `true` when `emit_module_ddg_ranks` must run.
+local needs_trace_order_cert(m: ZirModule) -> bool = m.ddg_ranks.len == 0
+  || loop i {
+    initial .hit = false;
+    while i < m.ddg_ranks.len && !hit;
+    hit' = match m.ddg_ranks[i] {
+      #outOfBounds -> false,
+      r -> match r.edge_rank { #tier2DisjointWrite(_) -> true, #tier3Hyperplane(_) -> true, _ -> false },
+    };
+  }.hit;
+
 /// Runs all 5 vector/parallel passes (`vectorize`, `intrinsic_vec`, `bilinear_lower`, `par_fork_plan`,
 /// `placement`) over [m] under [cfg] with independent certificate verification.
 ///
@@ -382,7 +403,7 @@ local analyze_with_populated_ddg(m: ZirModule, cfg: VectorParConfig) -> #ok(Vect
 analyze_module_vector_par(m: ZirModule, interner: StringInterner, cfg: VectorParConfig) -> #ok(
   VectorParPlanBundle,
 )
-  | #err(DriverError) = if m.ddg_ranks.len == 0 {
+  | #err(DriverError) = if needs_trace_order_cert(m) {
   match emit_module_ddg_ranks(m, interner) {
     #err(e) -> #err(#errRuntime(driver_error_display(e))),
     #ok(ddg_out) -> analyze_with_populated_ddg(ddg_out.module, cfg),
@@ -410,7 +431,7 @@ run_vector_par_passes(m: ZirModule, interner: StringInterner, report: MiddleEndR
     #err(e) -> #err(e),
     #ok((m1, promoted)) -> {
       had_ddg = m1.ddg_ranks.len > 0;
-      ddg_res: #ok(ZirModule) | #err(DriverError) = if !had_ddg {
+      ddg_res: #ok(ZirModule) | #err(DriverError) = if needs_trace_order_cert(m1) {
         match emit_module_ddg_ranks(m1, interner) {
           #err(e) -> #err(#errRuntime(driver_error_display(e))),
           #ok(out) -> #ok(out.module),

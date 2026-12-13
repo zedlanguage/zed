@@ -403,9 +403,9 @@ fn s2_05_deep_100k_nesting_zero_stack_overflow_across_all_passes() {
         );
     }
 
-    // Deeply nested block declarations hit `parse_decl`'s depth guard at exact limit 384.
-    // Top-level `parse_decl` (1) + 383 nested blocks via `parse_expr_ctx` = 384!
-    let deep_decl = format!("{}local x = 1;{}", "{".repeat(383), "}".repeat(383));
+    // Deeply nested block declarations hit `parse_decl`'s depth guard at exact limit 288.
+    // Top-level `parse_decl` (1) + 287 nested blocks via `parse_expr_ctx` = 288!
+    let deep_decl = format!("{}local x = 1;{}", "{".repeat(287), "}".repeat(287));
     let decl_out = parse_module(FileId(0), &deep_decl, &mut interner);
     assert!(
         decl_out

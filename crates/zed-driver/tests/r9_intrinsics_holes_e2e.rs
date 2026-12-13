@@ -581,7 +581,9 @@ never_int() -> int[1..=2] & !1 & !2 = ?;
     assert_eq!(wild_out.holes.len(), 1);
     assert!(wild_out.holes[0].enclosing.is_empty());
 
-    // 5. Broken cryptosafe module fails closed through Release `run_tier_vector_plan_only`.
+    // 5. A `@cryptosafe` module takes the `O(1)` Release skip path, which computes no tier
+    // vector plan; the same broken module under a `cpu_tiers` table still fails closed through
+    // `run_tier_vector_plan_only`.
     let mut broken_cs = ModuleBuilder::new().finish();
     let mut b_int = zed_intern::Interner::new();
     broken_cs.funcs.push(zed_zir::FuncDef {
@@ -590,9 +592,18 @@ never_int() -> int[1..=2] & !1 & !2 = ?;
         exported: true,
         span: zed_span::Span::synthetic(),
     });
+    let mut broken_tiers = broken_cs.clone();
     broken_cs.cryptosafe_funcs.push(zed_zir::FuncId(0));
+    let (cs_opt, cs_rep) =
+        zed_driver::middle_end::optimize_residual(&broken_cs, &b_int, MiddleEndLevel::Release)?;
+    assert!(cs_opt.is_none());
+    assert_eq!(cs_rep.skipped, Some("cryptosafe_funcs"));
+    assert_eq!(cs_rep.tier_vector_plans, 0);
+    broken_tiers
+        .cpu_tiers
+        .push(CpuTierSpec::baseline(TargetArch::host()));
     assert!(
-        zed_driver::middle_end::optimize_residual(&broken_cs, &b_int, MiddleEndLevel::Release)
+        zed_driver::middle_end::optimize_residual(&broken_tiers, &b_int, MiddleEndLevel::Release)
             .is_err()
     );
     Ok(())
