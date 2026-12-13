@@ -12,6 +12,7 @@ use zed_zir::{FuncId, IdSpan, NodeId, RegionId, ValueId};
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::NodeOptInfo;
+use crate::scalar_ret_lower as sr;
 use crate::ssa_ctrl_branch::{find_gamma_node, lower_gamma_selector};
 use crate::ssa_loop_prealloc::prealloc_theta_builders;
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
@@ -481,20 +482,15 @@ pub(crate) fn emit_direct_apply_call<M: Module>(
     let reg = crate::need(fl.mctx.zir.regions.get(fmeta.body), "missing func body")?;
     let opt = fl.mctx.opt;
     let p_reprs: Vec<ValRepr> = reg.params.iter().map(|&p| opt.repr(p)).collect();
-    let r_reprs: Vec<ValRepr> = reg.results.iter().map(|&r| opt.repr(r)).collect();
+    let scalar_spec = fl.mctx.ext.scalar.plan.get(fid);
+    let r_reprs = sr::call_result_reprs(scalar_spec, reg, opt);
     let mut call_args = vec![fl.ctx_val];
     for (&inp, &prepr) in inputs.iter().zip(p_reprs.iter()) {
         let v = fl.val(inp);
         convert_repr(&mut fl.builder, v, prepr).push_values(&mut call_args);
     }
     let raw_res = emit_direct_call_or_fueled(fl, nid, fid, fmeta, inputs, call_args, &r_reprs)?;
-    let (mut pos, mut out) = (0, Vec::with_capacity(outputs.len()));
-    for (idx, &out_vid) in outputs.iter().enumerate() {
-        let rr = r_reprs.get(idx).copied().unwrap_or(ValRepr::BoxedWord);
-        let raw = SsaVal::from_slice(rr, &raw_res, &mut pos)?;
-        let want = fl.mctx.opt.repr(out_vid);
-        out.push(convert_repr(&mut fl.builder, raw, want));
-    }
+    let out = sr::bind_direct_call_outputs(fl, scalar_spec, outputs, &r_reprs, &raw_res)?;
     emit_extra_callee_tag_drops(fl, nid, inputs, &out);
     Ok(out)
 }

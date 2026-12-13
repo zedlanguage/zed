@@ -158,6 +158,10 @@ pub struct MiddleEndReport {
     pub gamma_facts_refined: usize,
     /// Pure loop-invariant nodes hoisted from `Theta` bodies by `theta_licm` (`Wave O8`).
     pub theta_licm_hoisted: usize,
+    /// Small pure non-recursive helper calls inlined by `zed_opt::inline_small` (`Wave O12`).
+    pub inlined_small_helpers: usize,
+    /// `TupleGet(TupleMake)` and `RecordGet(RecordMake)` projections folded after inlining (`Wave O12`).
+    pub folded_small_projections: usize,
 }
 
 impl MiddleEndReport {
@@ -412,6 +416,16 @@ fn run_unsupported_table_path(
         report.strategy_digest = fast.strategy_digest;
         report.codegen_strategy_digest = fast.codegen_strategy_digest;
         report.proof_unlocks = fast.catalog_unlocks;
+        if level == MiddleEndLevel::Release {
+            let mut opt = early_opt.take().unwrap_or_else(|| module.clone());
+            let inl =
+                zed_opt::inline_small_helpers(&mut opt, &zed_opt::InlineSmallConfig::default());
+            report.inlined_small_helpers += inl.inlined_calls;
+            report.folded_small_projections += inl.folded_tuple_gets + inl.folded_record_gets;
+            if inl.inlined_calls > 0 {
+                early_opt = Some(opt);
+            }
+        }
     } else if level == MiddleEndLevel::Release {
         let mut opt = module.clone();
         let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
@@ -451,7 +465,10 @@ fn run_egraph_and_fusion_passes(
     allow_rec_transform: bool,
     report: &mut MiddleEndReport,
 ) -> Result<Vec<EGraphCertEntry>, DriverError> {
-    let mut needs_rc = false;
+    let inl = zed_opt::inline_small_helpers(opt, &zed_opt::InlineSmallConfig::default());
+    report.inlined_small_helpers += inl.inlined_calls;
+    report.folded_small_projections += inl.folded_tuple_gets + inl.folded_record_gets;
+    let mut needs_rc = inl.inlined_calls > 0;
     run_contify_scc_pass(opt, rc, interner, allow_rec_transform, report)?;
     let fp = apply_fold_plans(opt, Determinism::BitIdentical)?;
     report.fold_plans = fp.total_plans;

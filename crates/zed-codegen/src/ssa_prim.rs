@@ -15,10 +15,11 @@ use crate::keypath_ops::try_emit_keypath_prim;
 use crate::match_gen::interval_set::is_interval_set_unit_const;
 use crate::proof_opts::{ConstScalar, NodeOptInfo};
 use crate::rt_arith::encode_rat_blob;
+use crate::scalar_ret_lower as sr;
 use crate::ssa_coll::{
     emit_array_get, emit_array_len, emit_array_slice, emit_atom_is, emit_atom_wrap,
-    emit_is_any_atom, emit_record_get, emit_record_make, emit_record_with, emit_tuple_get,
-    emit_unary_rt_word, emit_word_seq_alloc, unbox_owned_word,
+    emit_is_any_atom, emit_record_make, emit_record_with, emit_unary_rt_word, emit_word_seq_alloc,
+    unbox_owned_word,
 };
 use crate::ssa_fast_div::{
     emit_fast_i64_arith, resolve_const_i64, resolve_nonneg_i64, try_emit_i64_const_rhs,
@@ -215,7 +216,7 @@ pub fn emit_prim<M: Module>(
         PrimOp::TupleMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, true),
         PrimOp::ArrayMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, false),
         PrimOp::TupleGet(idx) => {
-            emit_tuple_get(fl, inputs, idx, out_repr, has_dismantle_take(fl, nid))
+            sr::tuple_get_or_scalar(fl, inputs, idx, out_repr, has_dismantle_take(fl, nid))
         }
         PrimOp::ArrayGet => emit_array_get(fl, inputs, out_repr, opt.elide_bounds),
         PrimOp::ArrayLen => emit_array_len(fl, inputs, out_repr),
@@ -227,7 +228,7 @@ pub fn emit_prim<M: Module>(
         PrimOp::IsAnyAtom => emit_is_any_atom(fl, inputs, out_repr),
         PrimOp::RecordMake => emit_record_make(fl, inputs, opt.reuse_from),
         PrimOp::RecordGet(sym) => {
-            emit_record_get(fl, inputs, sym.0, out_repr, has_dismantle_take(fl, nid))
+            sr::record_get_or_scalar(fl, inputs, sym, out_repr, has_dismantle_take(fl, nid))
         }
         PrimOp::RecordWith(sym) => emit_record_with(fl, inputs, sym.0, out_repr),
         PrimOp::BoxAllocZeroed => emit_box_alloc_zeroed(fl, inputs, opt.reuse_from)?,

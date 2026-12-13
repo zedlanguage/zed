@@ -8,6 +8,7 @@ use zed_hash::FastHashMap;
 use zed_span::Span;
 use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirModule};
 
+use crate::scalar_ret_lower as sr;
 use crate::ssa_entry::{
     FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue, finish_top_func_body,
 };
@@ -52,6 +53,7 @@ pub(crate) struct LowerExtState {
     pub(crate) par_fork_policy: crate::ssa_par_fork::ParForkPolicyState,
     pub(crate) tier_index: TierVariantIndex,
     pub(crate) theta_depth: u32,
+    pub(crate) scalar: sr::ScalarRetState,
 }
 
 impl LowerExtState {
@@ -70,6 +72,7 @@ impl LowerExtState {
         let fueled_workers = declare_fueled_workers(zir, opt, fl, &tail_borrow, clif)?;
         let fueled_rest_workers = declare_fueled_rest_workers(zir, opt, rest_funcs, fl, clif)?;
         let tier_index = TierVariantIndex::build(zir, clif.isa())?;
+        let scalar = sr::build_scalar_ret_plan(zir, opt, &tail_borrow, &fueled_workers, rest_funcs);
         Ok(Self {
             frame_index: FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow),
             fueled_workers,
@@ -78,6 +81,7 @@ impl LowerExtState {
             fuel_scc,
             tail_borrow,
             tier_index,
+            scalar,
             ..Self::default()
         })
     }
@@ -85,6 +89,7 @@ impl LowerExtState {
     pub(crate) fn clear_func(&mut self) {
         (self.active_fuel, self.active_func_id, self.active_memo) = (None, None, None);
         self.active_frame_slots.clear();
+        self.scalar.clear();
     }
 
     pub(crate) fn prepare_root(
@@ -272,14 +277,7 @@ pub(crate) fn top_func_signature<M: Module>(
             &mctx.ext.tail_borrow,
         )
     } else {
-        func_tail_sig(
-            mctx.zir,
-            mctx.opt,
-            mctx.clif,
-            meta.zir_id,
-            meta.body,
-            &mctx.ext.tail_borrow,
-        )
+        sr::top_func_tail_sig(mctx, &meta)
     };
     (sig, worker)
 }

@@ -25,7 +25,13 @@ use zed_syntax::{
 /// group typechecks a tight transitive closure well under 30 s even in debug builds.
 const SUBSYSTEM_GROUPS: [&[&str]; 14] = [
     &["ad_opt"],
-    &["bilinear_lower", "bv_peephole", "hoist", "lib"],
+    &[
+        "bilinear_lower",
+        "bv_peephole",
+        "hoist",
+        "inline_small",
+        "lib",
+    ],
     &["contify_scc", "converge", "gamma_refine", "theta_licm"],
     &["egraph"],
     &["fold_plan", "intrinsic_vec"],
@@ -41,7 +47,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 14] = [
 ];
 
 /// Non-hygiene runtime differential test suites whose embedded Zed glues root reachability.
-const RUNTIME_TEST_SUITES: [&str; 14] = [
+const RUNTIME_TEST_SUITES: [&str; 15] = [
     "r8_selfhost_port_opt_core.rs",
     "r8_selfhost_port_opt_symbolic.rs",
     "r8_selfhost_port_opt_egraph.rs",
@@ -56,6 +62,7 @@ const RUNTIME_TEST_SUITES: [&str; 14] = [
     "r10_wave_o4a_slp_vec.rs",
     "r10_wave_o2_contify_scc.rs",
     "r10_wave_o8_refine_licm.rs",
+    "r10_wave_o12_scalar_returns.rs",
 ];
 
 fn opt_src_dir() -> PathBuf {

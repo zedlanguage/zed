@@ -25,7 +25,6 @@ use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_ou
 pub(crate) use crate::ssa_lower_ext::resolve_mach_srcloc;
 pub(crate) use crate::ssa_lower_ext::{extract_compiled_debug, finish_top_frame_and_fuel};
 use crate::ssa_restitute::{emit_guarded_drop, emit_unconditional_dec_rc};
-use crate::tail_call::tail_borrow::TailBorrowPlan;
 use crate::tail_lower::tail_return_call::{emit_tail_borrow_mask_prologue_drops, func_tail_sig};
 use crate::tail_lower::{RegionOutcome, emit_tail_borrowed_exit_drops, seal_tail_loop_header};
 
@@ -58,7 +57,7 @@ pub(crate) fn declare_top_funcs<M: Module>(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     rest_funcs: &zed_hash::FastHashMap<zed_zir::FuncId, ClifFuncId>,
-    tail_borrow: &TailBorrowPlan,
+    ext: &crate::ssa_lower_ext::LowerExtState,
     clif: &mut M,
 ) -> Result<DenseMap<zed_zir::FuncId, FuncMeta>, CodegenError> {
     let mut funcs = DenseMap::with_capacity(zir.funcs.len());
@@ -69,7 +68,8 @@ pub(crate) fn declare_top_funcs<M: Module>(
         if !live_funcs[fid.0 as usize] {
             continue;
         }
-        let sig = func_tail_sig(zir, opt, clif, fid, fdef.body, tail_borrow);
+        let mut sig = func_tail_sig(zir, opt, clif, fid, fdef.body, &ext.tail_borrow);
+        crate::scalar_ret_lower::apply_scalar_ret_sig(&ext.scalar.plan, fid, &mut sig);
         let clif_id = clif.declare_function(&format!("zed_fn_{}", fid.0), Linkage::Local, &sig)?;
         let wrapper_id =
             clif.declare_function(&format!("zed_entry_{}", fid.0), Linkage::Export, &wrap_sig)?;
@@ -112,9 +112,11 @@ pub(crate) fn finish_top_func_body<M: Module>(
         }
         crate::ssa_memo::emit_memo_epilogue(&mut fl, &results, result_reprs);
         let mut ret_raw = Vec::new();
-        for (idx, &repr) in result_reprs.iter().enumerate() {
-            let v = results.get(idx).copied().unwrap_or(SsaVal::Unit);
-            convert_repr(&mut fl.builder, v, repr).push_values(&mut ret_raw);
+        if !crate::scalar_ret_lower::try_push_scalar_return(&mut fl, body, &mut ret_raw) {
+            for (idx, &repr) in result_reprs.iter().enumerate() {
+                let v = results.get(idx).copied().unwrap_or(SsaVal::Unit);
+                convert_repr(&mut fl.builder, v, repr).push_values(&mut ret_raw);
+            }
         }
         fl.builder.ins().return_(&ret_raw);
     }
@@ -201,6 +203,7 @@ pub(crate) fn emit_rc_ops<M: Module>(
 ) {
     for &op in ops {
         match op {
+            _ if crate::scalar_ret_lower::is_scalar_pair_rc_op(fl, op) => {}
             RcOp::Dup(vid) => {
                 let val = fl.val(vid);
                 let (wt, wp) = box_to_word(&mut fl.builder, val);
@@ -436,7 +439,15 @@ pub(crate) fn define_entry_wrapper<M: Module>(
         let call = builder.ins().call(target_ref, &call_args);
         let raw_res = builder.inst_results(call).to_vec();
         crate::ssa_memo::emit_memo_scope_exit(mctx, &mut builder, ctx_val);
-        let (rt, rp) = if let Some(&first_r) = ret_reprs.first() {
+        let (rt, rp) = if let Some(spec) = mctx.ext.scalar.plan.get(meta.zir_id) {
+            crate::scalar_ret::box_scalar_pair_in_wrapper(
+                mctx,
+                &mut builder,
+                ctx_val,
+                spec,
+                &raw_res,
+            )?
+        } else if let Some(&first_r) = ret_reprs.first() {
             let mut pos = 0;
             box_to_word(
                 &mut builder,

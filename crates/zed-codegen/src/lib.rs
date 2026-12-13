@@ -110,6 +110,9 @@ pub(crate) mod rt_type_test;
 mod rt_type_test_ops;
 #[cfg(test)]
 mod rt_unit_tests;
+/// Multi-value unboxed Cranelift return scalarization for 2-tuples and 2-field structs (`Wave O12`).
+pub mod scalar_ret;
+pub(crate) mod scalar_ret_lower;
 /// Native Cranelift SIMD, EVL/masked-tail, 3-region stencil, `FastDiv`, and bounds lowering (`R7-02b/simd-vec`).
 pub mod simd;
 mod ssa_bytes_fast;

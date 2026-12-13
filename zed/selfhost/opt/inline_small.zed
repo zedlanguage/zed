@@ -1,0 +1,289 @@
+//! Deterministic `O(V + E)` small pure non-recursive helper inlining and tuple/record projection folding.
+//!
+//! Mirrors: crates/zed-opt/src/inline_small.rs, crates/zed-opt/src/inline_small_clone.rs
+
+/// Configuration bounds for small pure helper inlining.
+struct InlineSmallConfig {
+  max_callee_nodes: int,
+  max_gamma_nodes: int,
+  max_module_growth: int,
+  max_caller_growth: int,
+  fold_projections: bool,
+}
+
+/// Summary counters for one small-helper inlining sweep.
+struct InlineSmallStats {
+  inlined_calls: int,
+  inlined_in_theta: int,
+  folded_tuple_gets: int,
+  folded_record_gets: int,
+  dce_removed: int,
+  skipped_recursive: int,
+  skipped_cryptosafe: int,
+  skipped_impure_or_ports: int,
+  skipped_too_large: int,
+  skipped_budget: int,
+}
+
+/// Per-function summary used by the pure-Zed inlining eligibility analyzer.
+struct InlineFuncSummary {
+  func_id: int,
+  node_count: int,
+  gamma_count: int,
+  has_ports_or_loop: bool,
+  is_special: bool,
+  is_cryptosafe: bool,
+  callees: [int],
+}
+
+/// One direct call site inside a caller function.
+struct InlineCallSite { caller_id: int, callee_id: int, in_theta: bool, tuple_gets: int, record_gets: int }
+
+/// Callee eligibility classification.
+type CalleeEligibility = #eligible(int) | #recursive | #impureOrSpecial | #tooLarge;
+
+/// Default configuration (`max_callee_nodes = 24`, `max_gamma_nodes = 1`, `max_caller_growth = 128`).
+inline_small_default_config() -> InlineSmallConfig = InlineSmallConfig(
+  max_callee_nodes: 24,
+  max_gamma_nodes: 1,
+  max_module_growth: 0,
+  max_caller_growth: 128,
+  fold_projections: true,
+);
+
+/// Zero-initialized inlining statistics record.
+inline_small_empty_stats() -> InlineSmallStats = InlineSmallStats(
+  inlined_calls: 0,
+  inlined_in_theta: 0,
+  folded_tuple_gets: 0,
+  folded_record_gets: 0,
+  dce_removed: 0,
+  skipped_recursive: 0,
+  skipped_cryptosafe: 0,
+  skipped_impure_or_ports: 0,
+  skipped_too_large: 0,
+  skipped_budget: 0,
+);
+
+/// Builds an empty function summary value for out-of-bounds fallback.
+local empty_func_summary(id: int) -> InlineFuncSummary = InlineFuncSummary(
+  func_id: id,
+  node_count: 0,
+  gamma_count: 0,
+  has_ports_or_loop: false,
+  is_special: false,
+  is_cryptosafe: false,
+  callees: [],
+);
+
+/// Increments the skip counter corresponding to `kind` (0=rec, 1=crypto, 2=impure, 3=large, 4=budget).
+local add_skip(st: InlineSmallStats, kind: int) -> InlineSmallStats = InlineSmallStats(
+  inlined_calls: st.inlined_calls,
+  inlined_in_theta: st.inlined_in_theta,
+  folded_tuple_gets: st.folded_tuple_gets,
+  folded_record_gets: st.folded_record_gets,
+  dce_removed: st.dce_removed,
+  skipped_recursive: st.skipped_recursive + (if kind == 0 then 1 else 0),
+  skipped_cryptosafe: st.skipped_cryptosafe + (if kind == 1 then 1 else 0),
+  skipped_impure_or_ports: st.skipped_impure_or_ports + (if kind == 2 then 1 else 0),
+  skipped_too_large: st.skipped_too_large + (if kind == 3 then 1 else 0),
+  skipped_budget: st.skipped_budget + (if kind == 4 then 1 else 0),
+);
+
+/// Records an inlined call site and any immediately folded tuple/record projections.
+local add_inlined(st: InlineSmallStats, site: InlineCallSite, fold: bool) -> InlineSmallStats {
+  fg_t = if fold then site.tuple_gets else 0;
+  fg_r = if fold then site.record_gets else 0;
+  InlineSmallStats(
+    inlined_calls: st.inlined_calls + 1,
+    inlined_in_theta: st.inlined_in_theta + (if site.in_theta then 1 else 0),
+    folded_tuple_gets: st.folded_tuple_gets + fg_t,
+    folded_record_gets: st.folded_record_gets + fg_r,
+    dce_removed: st.dce_removed + fg_t + fg_r,
+    skipped_recursive: st.skipped_recursive,
+    skipped_cryptosafe: st.skipped_cryptosafe,
+    skipped_impure_or_ports: st.skipped_impure_or_ports,
+    skipped_too_large: st.skipped_too_large,
+    skipped_budget: st.skipped_budget,
+  )
+}
+
+/// Checks whether `target` is reachable from `start` in the directed call graph (detecting cycles).
+local can_reach(funcs: [InlineFuncSummary], start: int, target: int) -> bool {
+  n = funcs.len;
+  init_vis = loop i {
+    initial .acc: [bool] = [];
+    while i < n;
+    acc' = acc.push(false);
+  }.acc;
+  loop {
+    initial .stack: [int] = [start];
+    initial .vis: [bool] = init_vis;
+    initial .found: bool = false;
+    while !found && stack.len > 0;
+    top_idx = stack.len - 1;
+    cur = stack[top_idx] else #outOfBounds -> -1;
+    rest = stack.slice(0, top_idx);
+    if cur < 0 || cur >= n {
+      stack' = rest;
+      found' = false;
+    } else if vis[cur] else #outOfBounds -> true {
+      stack' = rest;
+      found' = false;
+    } else {
+      vis1 = vis.set(cur, true) else #outOfBounds -> vis;
+      f = funcs[cur] else #outOfBounds -> empty_func_summary(cur);
+      step = loop j {
+        initial .st: [int] = rest;
+        initial .hit: bool = false;
+        while j < f.callees.len;
+        nxt = f.callees[j] else #outOfBounds -> -1;
+        hit' = hit || nxt == target;
+        st' = if nxt >= 0 && nxt < n then st.push(nxt) else st;
+      };
+      stack' = step.st;
+      vis' = vis1;
+      found' = step.hit;
+    }
+  }.found
+}
+
+/// Computes the per-function recursive SCC mask (`true` iff `f` can reach itself via >= 1 call edge).
+inline_compute_recursive_mask(funcs: [InlineFuncSummary]) -> [bool] = loop i {
+  initial .acc: [bool] = [];
+  while i < funcs.len;
+  acc' = acc.push(can_reach(funcs, i, i));
+}.acc;
+
+/// Classifies one callee against size, `Gamma`, purity, and recursion limits.
+inline_classify_callee(
+  f: InlineFuncSummary,
+  is_recursive: bool,
+  cfg: InlineSmallConfig,
+) -> CalleeEligibility {
+  if is_recursive then #recursive else if f.is_special
+    || f.has_ports_or_loop then #impureOrSpecial else if f.node_count > cfg.max_callee_nodes
+    || f.gamma_count > cfg.max_gamma_nodes then #tooLarge else #eligible(f.node_count)
+}
+
+/// Simulates deterministic bounded small-helper inlining and projection folding over call sites.
+inline_plan_sweep(
+  funcs: [InlineFuncSummary],
+  sites: [InlineCallSite],
+  cfg: InlineSmallConfig,
+) -> InlineSmallStats {
+  n = funcs.len;
+  rec_mask = inline_compute_recursive_mask(funcs);
+  total_nodes = loop i {
+    initial .s: int = 0;
+    while i < n;
+    f = funcs[i] else #outOfBounds -> empty_func_summary(i);
+    s' = s + f.node_count;
+  }.s;
+  mod_budget = if cfg.max_module_growth == 0 then max(256, total_nodes * 2) else cfg.max_module_growth;
+  init_growth = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(0);
+  }.acc;
+  loop i {
+    initial .st: InlineSmallStats = inline_small_empty_stats();
+    initial .mg: int = 0;
+    initial .cg: [int] = init_growth;
+    while i < sites.len;
+    site = sites[i]
+      else #outOfBounds -> InlineCallSite(
+        caller_id: -1,
+        callee_id: -1,
+        in_theta: false,
+        tuple_gets: 0,
+        record_gets: 0,
+      );
+    if site.caller_id >= 0 && site.caller_id < n && site.callee_id >= 0 && site.callee_id < n {
+      if site.caller_id == site.callee_id {
+        st' = add_skip(st, 0);
+      } else {
+        caller = funcs[site.caller_id] else #outOfBounds -> empty_func_summary(0);
+        callee = funcs[site.callee_id] else #outOfBounds -> empty_func_summary(0);
+        if caller.is_cryptosafe != callee.is_cryptosafe {
+          st' = add_skip(st, 1);
+        } else {
+          is_rec = rec_mask[site.callee_id] else #outOfBounds -> true;
+          cur_cg = cg[site.caller_id] else #outOfBounds -> 0;
+          match inline_classify_callee(callee, is_rec, cfg) {
+            #eligible(nc) -> if mg + nc > mod_budget || cur_cg + nc > cfg.max_caller_growth {
+              st' = add_skip(st, 4);
+            } else {
+              st' = add_inlined(st, site, cfg.fold_projections);
+              mg' = mg + nc;
+              cg' = cg.set(site.caller_id, cur_cg + nc) else #outOfBounds -> cg;
+            },
+            #recursive -> {
+              st' = add_skip(st, 0);
+            },
+            #impureOrSpecial -> {
+              st' = add_skip(st, 2);
+            },
+            #tooLarge -> {
+              st' = add_skip(st, 3);
+            },
+          }
+        }
+      }
+    }
+  }.st
+}
+
+/// Self-check verifying small helper inlining, `@cryptosafe` boundary rejection, and cycle rejection.
+inline_small_self_check() -> int {
+  cfg = inline_small_default_config();
+  funcs = [
+    InlineFuncSummary(
+      func_id: 0,
+      node_count: 6,
+      gamma_count: 0,
+      has_ports_or_loop: false,
+      is_special: false,
+      is_cryptosafe: false,
+      callees: [],
+    ),
+    InlineFuncSummary(
+      func_id: 1,
+      node_count: 10,
+      gamma_count: 0,
+      has_ports_or_loop: true,
+      is_special: false,
+      is_cryptosafe: false,
+      callees: [0, 2, 3],
+    ),
+    InlineFuncSummary(
+      func_id: 2,
+      node_count: 5,
+      gamma_count: 0,
+      has_ports_or_loop: false,
+      is_special: false,
+      is_cryptosafe: true,
+      callees: [],
+    ),
+    InlineFuncSummary(
+      func_id: 3,
+      node_count: 4,
+      gamma_count: 0,
+      has_ports_or_loop: false,
+      is_special: false,
+      is_cryptosafe: false,
+      callees: [3],
+    ),
+  ];
+  sites = [
+    InlineCallSite(caller_id: 1, callee_id: 0, in_theta: true, tuple_gets: 2, record_gets: 0),
+    InlineCallSite(caller_id: 1, callee_id: 2, in_theta: true, tuple_gets: 2, record_gets: 0),
+    InlineCallSite(caller_id: 1, callee_id: 3, in_theta: false, tuple_gets: 0, record_gets: 0),
+  ];
+  st = inline_plan_sweep(funcs, sites, cfg);
+  if st.inlined_calls == 1
+    && st.inlined_in_theta == 1
+    && st.folded_tuple_gets == 2
+    && st.skipped_cryptosafe == 1
+    && st.skipped_recursive == 1 then 0 else 1
+}

@@ -13,12 +13,13 @@ use zed_zir::{
 };
 
 use crate::CodegenError;
-use crate::abi_map::{AtomTable, ConstBlobPool, RtSymbols, SsaVal, ValRepr, convert_repr};
+use crate::abi_map::{AtomTable, ConstBlobPool, RtSymbols, SsaVal, ValRepr};
 use crate::closure_gen::{
     LambdaMeta, declare_lambdas, define_lambda_function, emit_indirect_apply,
 };
 use crate::pmu_ops::emit_port_call_with_pmu;
 use crate::proof_opts::{ModuleOptPlan, NodeOptInfo};
+use crate::scalar_ret_lower as sr;
 use crate::ssa_ctrl::ssa_lower_par_bool::{
     ParBoolLowerState, declare_par_bool_thunks, define_par_bool_thunks, emit_par_bool,
 };
@@ -58,6 +59,8 @@ pub struct LoweredModule {
     pub loop_gen_thetas_lowered: usize,
     /// Count of native Cranelift linalg kernels lowered via `zed-codegen/src/linalg/`.
     pub linalg_kernels_lowered: usize,
+    /// Count of functions with unboxed multi-value scalar returns (`Wave O12`).
+    pub scalar_returns_lowered: usize,
     /// `true` when the module compiled at least one `NodeKind::Lambda` trampoline.
     pub has_lambdas: bool,
     /// `true` when the module contains at least one `ApplyTarget::Indirect` site.
@@ -239,7 +242,7 @@ pub(crate) fn lower_module_inner<M: Module>(
     let share = ShareLowerIndex::build(zir, opts.share_roots, opts.strict_share)?;
     let rest_funcs = declare_restitute_funcs(zir, rc, opt, clif)?;
     let mut ext = LowerExtState::build(zir, rc, opt, &rest_funcs, opts.fuel_limits, clif)?;
-    let funcs = declare_top_funcs(zir, opt, &rest_funcs, &ext.tail_borrow, clif)?;
+    let funcs = declare_top_funcs(zir, opt, &rest_funcs, &ext, clif)?;
     let wf_rt = Some(rt.gen_ops.wf_tiled_2d_run);
     let vec_prep = prepare_vec_backends(zir, clif, wf_rt, opts.backends, &mut ext)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
@@ -303,6 +306,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         frame_callables_lowered: mctx.ext.frame_index.lowered_count,
         loop_gen_thetas_lowered: mctx.loop_gen_thetas_lowered,
         linalg_kernels_lowered: mctx.linalg_kernels_lowered,
+        scalar_returns_lowered: mctx.ext.scalar.plan.count(),
         has_lambdas,
         has_indirect_apply,
         share_plan,
@@ -418,18 +422,15 @@ fn lower_node<M: Module>(
         .before_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
     emit_node_promotions(fl, nid);
     emit_rc_ops(fl, rid, &nops.pre, opt.reuse_from);
-    let out_vals: Vec<SsaVal> = if let Some(alias) = opt.cse_alias {
-        let (v, want) = (fl.val(alias), first_out_repr(fl, &outputs));
-        vec![convert_repr(&mut fl.builder, v, want)]
-    } else if let Some(scalar) = opt.const_fold {
-        vec![emit_const_scalar(fl, scalar, first_out_repr(fl, &outputs))]
-    } else {
-        lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
-    };
-    for (&ovid, val) in outputs.iter().zip(out_vals) {
-        let conv = convert_repr(&mut fl.builder, val, fl.mctx.opt.repr(ovid));
-        fl.set_val(ovid, conv);
-    }
+    let out_vals: Vec<SsaVal> =
+        if let Some(v) = sr::try_lower_fast_node(fl, nid, &inputs, &outputs, opt) {
+            v
+        } else if let Some(scalar) = opt.const_fold {
+            vec![emit_const_scalar(fl, scalar, first_out_repr(fl, &outputs))]
+        } else {
+            lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
+        };
+    sr::commit_node_outputs(fl, &outputs, out_vals);
     emit_rc_ops(fl, rid, &nops.post, None);
     fl.rc_ledger
         .after_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);

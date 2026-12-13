@@ -1,0 +1,121 @@
+//! Multi-value unboxed Cranelift return scalarization for internal non-escaping functions returning 2-tuples
+//! or 2-field structs of unboxed scalars.
+//!
+//! Mirrors: crates/zed-codegen/src/scalar_ret.rs, crates/zed-codegen/src/scalar_ret_lower.rs
+
+/// Native SSA register representation class for scalar return analysis.
+type ScalarValRepr = #unboxedUnit
+  | #unboxedBool
+  | #unboxedI64
+  | #unboxedF32
+  | #unboxedF64
+  | #unboxedAtom
+  | #boxedWord;
+
+/// Aggregate shape of a scalarized 2-element return.
+type ScalarPairKind = #tuple2 | #record2(int, int);
+
+/// Verified 2-scalar multi-value return specification.
+struct ScalarRetSpec { kind: ScalarPairKind, elem0: ScalarValRepr, elem1: ScalarValRepr }
+
+/// Per-function candidate metadata for multi-value return scalarization.
+struct ScalarRetCandidate {
+  func_id: int,
+  is_excluded: bool,
+  has_calls: bool,
+  kind: ScalarPairKind,
+  elem0: ScalarValRepr,
+  elem1: ScalarValRepr,
+  direct_call_count: int,
+  all_calls_non_escaping: bool,
+}
+
+/// Returns `true` when `repr` is a single-register RC-free unboxed scalar.
+is_unboxed_scalar_repr(repr: ScalarValRepr) -> bool = match repr {
+  #unboxedI64 -> true,
+  #unboxedF64 -> true,
+  #unboxedF32 -> true,
+  #unboxedBool -> true,
+  #unboxedAtom -> true,
+  _ -> false,
+};
+
+/// Validates a single candidate function and returns its [`ScalarRetSpec`] when eligible.
+scalar_ret_classify(cand: ScalarRetCandidate) -> #some(ScalarRetSpec) | #none {
+  if cand.is_excluded
+    || cand.has_calls
+    || cand.direct_call_count <= 0
+    || !cand.all_calls_non_escaping then #none else if !is_unboxed_scalar_repr(cand.elem0)
+    || !is_unboxed_scalar_repr(cand.elem1) then #none else match cand.kind {
+    #tuple2 -> #some(ScalarRetSpec(kind: #tuple2, elem0: cand.elem0, elem1: cand.elem1)),
+    #record2(f0, f1) -> if f0 == f1 then #none else #some(
+      ScalarRetSpec(kind: #record2(f0, f1), elem0: cand.elem0, elem1: cand.elem1),
+    ),
+  }
+}
+
+/// Counts eligible functions in a candidate list.
+scalar_ret_plan_count(cands: [ScalarRetCandidate]) -> int = loop i {
+  initial .acc: int = 0;
+  while i < cands.len;
+  c = cands[i]
+    else #outOfBounds -> ScalarRetCandidate(
+      func_id: -1,
+      is_excluded: true,
+      has_calls: true,
+      kind: #tuple2,
+      elem0: #boxedWord,
+      elem1: #boxedWord,
+      direct_call_count: 0,
+      all_calls_non_escaping: false,
+    );
+  add = match scalar_ret_classify(c) { #some(_) -> 1, #none -> 0 };
+  acc' = acc + add;
+}.acc;
+
+/// Self-check verifying 2-tuple, 2-field struct, mixed `(i64, f64)`, and escaping rejection.
+scalar_ret_self_check() -> int {
+  cands = [
+    ScalarRetCandidate(
+      func_id: 0,
+      is_excluded: false,
+      has_calls: false,
+      kind: #tuple2,
+      elem0: #unboxedI64,
+      elem1: #unboxedI64,
+      direct_call_count: 1,
+      all_calls_non_escaping: true,
+    ),
+    ScalarRetCandidate(
+      func_id: 1,
+      is_excluded: false,
+      has_calls: false,
+      kind: #record2(10, 20),
+      elem0: #unboxedI64,
+      elem1: #unboxedF64,
+      direct_call_count: 2,
+      all_calls_non_escaping: true,
+    ),
+    ScalarRetCandidate(
+      func_id: 2,
+      is_excluded: false,
+      has_calls: false,
+      kind: #tuple2,
+      elem0: #unboxedI64,
+      elem1: #unboxedI64,
+      direct_call_count: 1,
+      all_calls_non_escaping: false,
+    ),
+    ScalarRetCandidate(
+      func_id: 3,
+      is_excluded: false,
+      has_calls: false,
+      kind: #tuple2,
+      elem0: #unboxedI64,
+      elem1: #boxedWord,
+      direct_call_count: 1,
+      all_calls_non_escaping: true,
+    ),
+  ];
+  if scalar_ret_plan_count(cands) == 2 then 0 else 1
+}
