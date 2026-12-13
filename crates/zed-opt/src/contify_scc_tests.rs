@@ -36,7 +36,7 @@ fn contify_deterministic_chain_3way_and_budget_and_cryptosafe_guards() -> Res {
     let mut b = ModuleBuilder::new();
     let x = it.intern("x");
     let ps = [ParamSpec {
-        name: x,
+        name: Some(x),
         fact: f_int(),
     }];
 
@@ -48,31 +48,35 @@ fn contify_deterministic_chain_3way_and_budget_and_cryptosafe_guards() -> Res {
 
     let (_, z) = b.emit_const(rh, ConstVal::Int(Int::from(0)), f_int(), sp())?;
     let (_, cond) = b.emit_prim(rh, PrimOp::Le, &[ph[0], z], f_bool(), sp())?;
-    let br0 = b.begin_region(RegionKind::GammaBranch, &[f_int()], sp())?;
+    let p_anon = [ParamSpec {
+        name: None,
+        fact: f_int(),
+    }];
+    let (br0, _) = b.create_region(RegionKind::GammaBranch, &p_anon)?;
     let (_, c0) = b.emit_const(br0, ConstVal::Int(Int::from(0)), f_int(), sp())?;
-    b.finish_region(br0, &[c0])?;
-    let br1 = b.begin_region(RegionKind::GammaBranch, &[f_int()], sp())?;
-    let b1p = b.region_params(br1)?[0];
+    b.set_region_results(br0, &[c0])?;
+    let (br1, br1_ps) = b.create_region(RegionKind::GammaBranch, &p_anon)?;
+    let b1p = br1_ps[0];
     let (_, one) = b.emit_const(br1, ConstVal::Int(Int::from(1)), f_int(), sp())?;
     let (_, dec) = b.emit_prim(br1, PrimOp::Sub, &[b1p, one], f_int(), sp())?;
     let (_, call1) = b.emit_apply(br1, ApplyTarget::Direct(fm1), &[dec], &[f_int()], sp())?;
-    b.finish_region(br1, &call1)?;
+    b.set_region_results(br1, &call1)?;
     let (_, g_out) = b.emit_gamma(rh, cond, &[ph[0]], &[br0, br1], &[f_int()], sp())?;
-    b.finish_region(rh, &g_out)?;
+    b.set_region_results(rh, &g_out)?;
 
     // m1 uses LoadParam + Add -> calls m2
     let (_, lp1) = b.emit_load_param(rm1, 0, f_int(), sp())?;
     let (_, one1) = b.emit_const(rm1, ConstVal::Int(Int::from(1)), f_int(), sp())?;
     let (_, inc1) = b.emit_prim(rm1, PrimOp::Add, &[lp1, one1], f_int(), sp())?;
     let (_, call2) = b.emit_apply(rm1, ApplyTarget::Direct(fm2), &[inc1], &[f_int()], sp())?;
-    b.finish_region(rm1, &call2)?;
+    b.set_region_results(rm1, &call2)?;
     let _ = pm1;
 
     // m2 calls h
     let (_, two) = b.emit_const(rm2, ConstVal::Int(Int::from(2)), f_int(), sp())?;
     let (_, sub2) = b.emit_prim(rm2, PrimOp::Sub, &[pm2[0], two], f_int(), sp())?;
     let (_, callh) = b.emit_apply(rm2, ApplyTarget::Direct(fh), &[sub2], &[f_int()], sp())?;
-    b.finish_region(rm2, &callh)?;
+    b.set_region_results(rm2, &callh)?;
 
     let m = b.finish();
     let res = contify_scc_module(&m, &it, &ContifySccConfig::default())?;
@@ -108,11 +112,11 @@ fn contify_state_machine_asymmetric_heap_slot_and_unify_result_facts() -> Res {
         it.intern("f0"),
         &[
             ParamSpec {
-                name: x,
+                name: Some(x),
                 fact: f_int(),
             },
             ParamSpec {
-                name: arr,
+                name: Some(arr),
                 fact: f_arr_int(),
             },
         ],
@@ -122,7 +126,7 @@ fn contify_state_machine_asymmetric_heap_slot_and_unify_result_facts() -> Res {
     let (f1, r1, p1) = b.begin_function(
         it.intern("f1"),
         &[ParamSpec {
-            name: x,
+            name: Some(x),
             fact: f_int(),
         }],
         true,
@@ -130,27 +134,31 @@ fn contify_state_machine_asymmetric_heap_slot_and_unify_result_facts() -> Res {
     )?;
     b.set_entry(f0);
 
+    let p_anon = [ParamSpec {
+        name: None,
+        fact: f_int(),
+    }];
     let (_, z0) = b.emit_const(r0, ConstVal::Int(Int::from(0)), f_int(), sp())?;
     let (_, c0) = b.emit_prim(r0, PrimOp::Le, &[p0[0], z0], f_bool(), sp())?;
-    let b0a = b.begin_region(RegionKind::GammaBranch, &[f_int()], sp())?;
+    let (b0a, _) = b.create_region(RegionKind::GammaBranch, &p_anon)?;
     let (_, v1) = b.emit_const(b0a, ConstVal::Int(Int::from(1)), f_int(), sp())?;
-    b.finish_region(b0a, &[v1])?;
-    let b0b = b.begin_region(RegionKind::GammaBranch, &[f_int()], sp())?;
-    let p0b = b.region_params(b0b)?[0];
+    b.set_region_results(b0a, &[v1])?;
+    let (b0b, b0b_ps) = b.create_region(RegionKind::GammaBranch, &p_anon)?;
+    let p0b = b0b_ps[0];
     let (_, o0) = b.emit_const(b0b, ConstVal::Int(Int::from(1)), f_int(), sp())?;
     let (_, d0) = b.emit_prim(b0b, PrimOp::Sub, &[p0b, o0], f_int(), sp())?;
     let (_, k1) = b.emit_apply(b0b, ApplyTarget::Direct(f1), &[d0], &[f_int()], sp())?;
-    b.finish_region(b0b, &k1)?;
+    b.set_region_results(b0b, &k1)?;
     let (_, g0) = b.emit_gamma(r0, c0, &[p0[0]], &[b0a, b0b], &[f_int()], sp())?;
-    b.finish_region(r0, &g0)?;
+    b.set_region_results(r0, &g0)?;
 
     let (_, z1) = b.emit_const(r1, ConstVal::Int(Int::from(0)), f_int(), sp())?;
     let (_, c1) = b.emit_prim(r1, PrimOp::Le, &[p1[0], z1], f_bool(), sp())?;
-    let b1a = b.begin_region(RegionKind::GammaBranch, &[f_int()], sp())?;
+    let (b1a, _) = b.create_region(RegionKind::GammaBranch, &p_anon)?;
     let (_, v2) = b.emit_const(b1a, ConstVal::Int(Int::from(2)), f_int(), sp())?;
-    b.finish_region(b1a, &[v2])?;
-    let b1b = b.begin_region(RegionKind::GammaBranch, &[f_int()], sp())?;
-    let p1b = b.region_params(b1b)?[0];
+    b.set_region_results(b1a, &[v2])?;
+    let (b1b, b1b_ps) = b.create_region(RegionKind::GammaBranch, &p_anon)?;
+    let p1b = b1b_ps[0];
     let (_, o1) = b.emit_const(b1b, ConstVal::Int(Int::from(1)), f_int(), sp())?;
     let (_, d1) = b.emit_prim(b1b, PrimOp::Sub, &[p1b, o1], f_int(), sp())?;
     let (_, empty_arr) = b.emit_prim(b1b, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
@@ -161,9 +169,9 @@ fn contify_state_machine_asymmetric_heap_slot_and_unify_result_facts() -> Res {
         &[f_int()],
         sp(),
     )?;
-    b.finish_region(b1b, &k0)?;
+    b.set_region_results(b1b, &k0)?;
     let (_, g1) = b.emit_gamma(r1, c1, &[p1[0]], &[b1a, b1b], &[f_int()], sp())?;
-    b.finish_region(r1, &g1)?;
+    b.set_region_results(r1, &g1)?;
 
     let m = b.finish();
     let res = contify_scc_module(&m, &it, &ContifySccConfig::default())?;
@@ -174,13 +182,13 @@ fn contify_state_machine_asymmetric_heap_slot_and_unify_result_facts() -> Res {
     let mut b2 = ModuleBuilder::new();
     let (fa, ra, _) = b2.begin_function(it.intern("fa"), &[], false, sp())?;
     let (_, ca) = b2.emit_const(ra, ConstVal::Int(Int::from(1)), f_int(), sp())?;
-    b2.finish_region(ra, &[ca])?;
+    b2.set_region_results(ra, &[ca])?;
     let (fb, rb, _) = b2.begin_function(it.intern("fb"), &[], false, sp())?;
     let (_, cb) = b2.emit_const(rb, ConstVal::Bool(true), f_bool(), sp())?;
-    b2.finish_region(rb, &[cb])?;
+    b2.set_region_results(rb, &[cb])?;
     let (fc, rc, _) = b2.begin_function(it.intern("fc"), &[], false, sp())?;
     let (_, cc) = b2.emit_prim(rc, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
-    b2.finish_region(rc, &[cc])?;
+    b2.set_region_results(rc, &[cc])?;
     let m2 = b2.finish();
     let uni_ib = unify_result_facts(&m2, &[fa, fb], 1).expect("int+bool widens");
     assert_eq!(uni_ib[0].ty, ZirType::Unknown);

@@ -42,7 +42,11 @@ fn build_mutual_scc_pair(
     let x_s = interner.intern("x");
     let boom = interner.intern("boom");
     let ps = [ParamSpec {
-        name: x_s,
+        name: Some(x_s),
+        fact: f_int(),
+    }];
+    let p_anon = [ParamSpec {
+        name: None,
         fact: f_int(),
     }];
 
@@ -52,20 +56,18 @@ fn build_mutual_scc_pair(
     let (f1, r1, p1) = b.begin_function(f1_s, &ps, true, sp())?;
     b.set_entry(f0);
     let (_, cond) = b.emit_const(r0, ConstVal::Bool(true), f_bool(), sp())?;
-    let br0 = b.begin_region(RegionKind::GammaBranch, &[f_int()], sp())?;
-    let br0_p = b.region_params(br0)?[0];
+    let (br0, br0_ps) = b.create_region(RegionKind::GammaBranch, &p_anon)?;
     let (_, c0) = b.emit_const(br0, ConstVal::Int(Int::from(1)), f_int(), sp())?;
-    let _ = br0_p;
-    b.finish_region(br0, &[c0])?;
-    let br1 = b.begin_region(RegionKind::GammaBranch, &[f_int()], sp())?;
-    let br1_p = b.region_params(br1)?[0];
-    let (_, call1) = b.emit_apply(br1, ApplyTarget::Direct(f1), &[br1_p], &[f_int()], sp())?;
-    b.finish_region(br1, &call1)?;
+    let _ = br0_ps[0];
+    b.set_region_results(br0, &[c0])?;
+    let (br1, br1_ps) = b.create_region(RegionKind::GammaBranch, &p_anon)?;
+    let (_, call1) = b.emit_apply(br1, ApplyTarget::Direct(f1), &[br1_ps[0]], &[f_int()], sp())?;
+    b.set_region_results(br1, &call1)?;
     let (_, g_out) = b.emit_gamma(r0, cond, &[p0[0]], &[br0, br1], &[f_int()], sp())?;
-    b.finish_region(r0, &g_out)?;
+    b.set_region_results(r0, &g_out)?;
 
     let (_, call0) = b.emit_apply(r1, ApplyTarget::Direct(f0), &[p1[0]], &[f_int()], sp())?;
-    b.finish_region(r1, &call0)?;
+    b.set_region_results(r1, &call0)?;
     let before = b.finish();
 
     // After module: f0 optionally has a Theta (and optional Lambda/ElseHandle/intra-SCC Apply).
@@ -74,44 +76,46 @@ fn build_mutual_scc_pair(
     let (af1, ar1, ap1) = a.begin_function(f1_s, &ps, true, sp())?;
     a.set_entry(af0);
     let ret_val = if include_theta_after {
-        let tb = a.begin_region(RegionKind::ThetaBody, &[f_int()], sp())?;
-        let tp = a.region_params(tb)?[0];
+        let (tb, tb_ps) = a.create_region(RegionKind::ThetaBody, &p_anon)?;
+        let tp = tb_ps[0];
         let (_, stop) = a.emit_const(tb, ConstVal::Bool(false), f_bool(), sp())?;
         let next_v = if leave_intra_apply {
             a.emit_apply(tb, ApplyTarget::Direct(af1), &[tp], &[f_int()], sp())?
                 .1[0]
         } else if extra_after_nodes {
-            let lb = a.begin_region(RegionKind::Lambda, &[f_int()], sp())?;
-            let lp = a.region_params(lb)?[0];
-            a.finish_region(lb, &[lp])?;
+            let (lb, lb_ps) = a.create_region(RegionKind::Lambda, &p_anon)?;
+            a.set_region_results(lb, &[lb_ps[0]])?;
             let _ = a.emit_lambda(
                 tb,
                 lb,
                 1,
                 1,
                 &[],
-                EdgeFact::typed(ZirType::Fn {
+                EdgeFact::typed(ZirType::Function {
                     params: vec![ZirType::Int],
-                    ret: Box::new(ZirType::Int),
+                    results: vec![ZirType::Int],
                 }),
                 sp(),
             )?;
-            let eb = a.begin_region(RegionKind::ElseBody, &[], sp())?;
+            let (eb, _) = a.create_region(RegionKind::ElseBody, &[])?;
             let (_, ev) = a.emit_const(eb, ConstVal::Int(Int::from(7)), f_int(), sp())?;
-            a.finish_region(eb, &[ev])?;
-            let ea = a.begin_region(RegionKind::ElseArm, &[], sp())?;
+            a.set_region_results(eb, &[ev])?;
+            let atom_p = [ParamSpec {
+                name: None,
+                fact: EdgeFact::typed(ZirType::Atom(None)),
+            }];
+            let (ea, _) = a.create_region(RegionKind::ElseHandler, &atom_p)?;
             let (_, av) = a.emit_const(ea, ConstVal::Int(Int::from(8)), f_int(), sp())?;
-            a.finish_region(ea, &[av])?;
-            let ed = a.begin_region(RegionKind::ElseArm, &[], sp())?;
+            a.set_region_results(ea, &[av])?;
+            let (ed, _) = a.create_region(RegionKind::ElseHandler, &atom_p)?;
             let (_, dv) = a.emit_const(ed, ConstVal::Int(Int::from(9)), f_int(), sp())?;
-            a.finish_region(ed, &[dv])?;
+            a.set_region_results(ed, &[dv])?;
             a.emit_else_handle(
                 tb,
                 eb,
                 &[ElseArm {
                     atom: boom,
                     handler: ea,
-                    payload_arity: 0,
                 }],
                 Some(ed),
                 &[],
@@ -122,13 +126,13 @@ fn build_mutual_scc_pair(
         } else {
             tp
         };
-        a.finish_region(tb, &[stop, next_v])?;
+        a.set_region_results(tb, &[stop, next_v])?;
         a.emit_theta(ar0, tb, &[ap0[0]], &[f_int()], sp())?.1[0]
     } else {
         ap0[0]
     };
-    a.finish_region(ar0, &[ret_val])?;
-    a.finish_region(ar1, &[ap1[0]])?;
+    a.set_region_results(ar0, &[ret_val])?;
+    a.set_region_results(ar1, &[ap1[0]])?;
     let after = a.finish();
     Ok((before, after, af0, af1))
 }
@@ -291,11 +295,11 @@ fn contify_scc_check_accepts_valid_and_rejects_every_tamper_mode() -> Res {
         interner.intern("even"),
         &[
             ParamSpec {
-                name: x_s,
+                name: Some(x_s),
                 fact: f_int(),
             },
             ParamSpec {
-                name: y_s,
+                name: Some(y_s),
                 fact: f_int(),
             },
         ],
@@ -305,15 +309,15 @@ fn contify_scc_check_accepts_valid_and_rejects_every_tamper_mode() -> Res {
     let (af1, ar1, ap1) = arity_b.begin_function(
         interner.intern("odd"),
         &[ParamSpec {
-            name: x_s,
+            name: Some(x_s),
             fact: f_int(),
         }],
         true,
         sp(),
     )?;
     arity_b.set_entry(af0);
-    arity_b.finish_region(ar0, &[ap0[0]])?;
-    arity_b.finish_region(ar1, &[ap1[0]])?;
+    arity_b.set_region_results(ar0, &[ap0[0]])?;
+    arity_b.set_region_results(ar1, &[ap1[0]])?;
     let after_arity = arity_b.finish();
     let c_arity = make_cert(
         &before,
