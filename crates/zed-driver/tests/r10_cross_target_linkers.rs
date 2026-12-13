@@ -30,6 +30,7 @@ use zed_span::FileId;
 use zed_syntax::parse_module_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
+type ByteMatrix = Vec<Vec<u8>>;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -153,7 +154,7 @@ fn parse_byte_matrix(tag_name: &str, rendered: &str) -> Result<Vec<Vec<u8>>, Box
 fn jit_eval_all_seven_binaries(
     tag_name: &str,
     main_body: &str,
-) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), Box<dyn Error>> {
+) -> Result<(ByteMatrix, ByteMatrix), Box<dyn Error>> {
     let linked = link_program_source(main_body)?;
     let unit = compile_source_with_mode(tag_name, &linked, CompileConfig::default(), DotAssign)?;
     if unit.has_errors() {
@@ -165,7 +166,7 @@ fn jit_eval_all_seven_binaries(
         &res.residual_rc_plan,
         JitConfig {
             opt_level: OptLevel::Speed,
-            atoms: unit.atoms.clone(),
+            atoms: unit.atoms,
             ..JitConfig::default()
         },
     )?;
