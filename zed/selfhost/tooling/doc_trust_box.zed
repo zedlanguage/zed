@@ -60,15 +60,13 @@ local join_csv_step(xs: [Utf8String], idx: int, rem: int, acc: Utf8String) -> Ut
   }
 };
 
-/// Renders a concise HTML `<aside class="trust-boundary-box">` summary box.
+/// Escapes HTML special characters in [s] for safe Trust-Boundary Box rendering.
 ///
 /// ## Params
-/// - [scope]: Scope label (`"module"` or function name).
-/// - [tb]: Trust-boundary metadata.
+/// - [s]: Raw string to escape.
 ///
 /// ## Returns
-/// HTML markup for the Trust-Boundary Summary Box. Escapes HTML special characters in [s] for safe
-/// Trust-Boundary Box rendering.
+/// HTML-escaped string.
 local html_escape_trust(s: Utf8String) -> Utf8String = loop i {
   initial .out = "";
   while i < s.len;
@@ -77,6 +75,14 @@ local html_escape_trust(s: Utf8String) -> Utf8String = loop i {
   out' = out ++ seg;
 }.out;
 
+/// Renders a concise HTML `<aside class="trust-boundary-box">` summary box.
+///
+/// ## Params
+/// - [scope]: Scope label (`"module"` or function name).
+/// - [tb]: Trust-boundary metadata.
+///
+/// ## Returns
+/// HTML markup for the Trust-Boundary Summary Box.
 render_trust_box_html(scope: Utf8String, tb: TrustBoundaryBox) -> Utf8String {
   ports = html_escape_trust(join_or_empty(tb.required_ports, "none (pure)"));
   foreign = html_escape_trust(join_or_empty(tb.foreign_boundaries, "none"));
