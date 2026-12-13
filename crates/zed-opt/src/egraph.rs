@@ -46,6 +46,7 @@ pub mod rebuild;
 /// Algebraic and proof-enabled rewrite rules with `@cryptosafe` / IEEE guards.
 pub mod rules;
 mod rules_catalog;
+mod rules_catalog_pass4;
 /// Deterministic backoff equality-saturation scheduler.
 pub mod scheduler;
 /// Strictly iterative ZIR <-> E-Graph <-> canonical ZIR convergence bridge (`R7-02a/egraph-scale`).

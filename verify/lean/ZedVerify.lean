@@ -6341,4 +6341,327 @@ theorem rotl32_shift_or_equiv (x : BitVec 32) (k : Nat) (_hk0 : 0 < k) (hk32 : k
 
 end Z3OptPass3
 
+/-! ## Offline Z3 Superoptimization Pass 4 (`Z3OptPass4`)
+
+Machine-checked Lean 4 kernel proofs (zero `sorry`, zero `Lean.ofReduceBool` /
+`Lean.trustCompiler`) for:
+- `zed-domains` Congruence tightening (`bit_and` `{0}` annihilation & one-sided
+  power-of-two zero-bit alignment, `bit_or` `{-1}` annihilation, `min`/`max`
+  lattice join soundness).
+- `zed-opt` / `zed-verify` Pass 4 e-graph rules `31..=47` (exact integer,
+  min/max absorption, bitwise complement/absorption/cancellation, and
+  two's-complement bridges).
+- `x64_full` / `arm64_full` Pass 4 backend superopt peepholes (`x * -3, -5, -9`
+  via `NEG(LEA/ADD_LSL)` and `x + x = x <<< 1`).
+-/
+namespace Z3OptPass4
+
+/-- Congruence `bit_and` `{0}` annihilation: `0 &&& y = 0`. -/
+theorem cong_bit_and_zero_annihilate (y : BitVec 64) : 0#64 &&& y = 0#64 := by
+  simp
+
+/-- Congruence `bit_and` one-sided trailing zero-bit preservation modulo `2^k`. -/
+theorem cong_bit_and_onesided_pow2 (x y : BitVec 64) (k : Nat)
+    (hx : x.toNat % 2 ^ k = 0) :
+    (x &&& y).toNat % 2 ^ k = 0 := by
+  rw [BitVec.toNat_and, Nat.and_mod_two_pow, hx, Nat.zero_and]
+
+/-- Congruence `bit_or` `{-1}` annihilation: `(-1) ||| y = -1`. -/
+theorem cong_bit_or_neg_one_annihilate (y : BitVec 64) : (-1#64) ||| y = -1#64 := by
+  have h : (-1#64 : BitVec 64) = BitVec.allOnes 64 := by decide
+  rw [h, BitVec.allOnes_or]
+
+/-- Congruence `min` lattice-join soundness: `min x y` belongs to `{x, y}`. -/
+theorem cong_min_join_sound (x y : Int) : min x y = x ∨ min x y = y := by
+  by_cases h : x ≤ y
+  · exact Or.inl (Int.min_eq_left h)
+  · exact Or.inr (Int.min_eq_right (by omega))
+
+/-- Congruence `max` lattice-join soundness: `max x y` belongs to `{x, y}`. -/
+theorem cong_max_join_sound (x y : Int) : max x y = x ∨ max x y = y := by
+  by_cases h : y ≤ x
+  · exact Or.inl (Int.max_eq_left h)
+  · exact Or.inr (Int.max_eq_right (by omega))
+
+/-- Rule 31 (`add_neg_self`): `x + (-x) = 0`. -/
+theorem egraph_add_neg_self (x : Int) : x + (-x) = 0 := by
+  omega
+
+/-- Rule 32 (`sub_from_zero`): `0 - x = -x`. -/
+theorem egraph_sub_from_zero (x : Int) : 0 - x = -x := by
+  omega
+
+/-- Rule 33 (`sub_neg_rhs`): `x - (-y) = x + y`. -/
+theorem egraph_sub_neg_rhs (x y : Int) : x - (-y) = x + y := by
+  omega
+
+/-- Rule 34 (`abs_neg`): `|-x| = |x|`. -/
+theorem egraph_abs_neg (x : Int) :
+    (if 0 ≤ -x then -x else -(-x)) = (if 0 ≤ x then x else -x) := by
+  split <;> split <;> omega
+
+/-- Rule 35 (`mul_neg_one`): `x * (-1) = -x`. -/
+theorem egraph_mul_neg_one (x : Int) : x * (-1) = -x := by
+  omega
+
+/-- Rule 36 (`min_absorb_max`): `min x (max x y) = x`. -/
+theorem egraph_min_absorb_max (x y : Int) : min x (max x y) = x := by
+  by_cases h : x ≤ y
+  · rw [Int.max_eq_right h, Int.min_eq_left h]
+  · rw [Int.max_eq_left (by omega), Int.min_self]
+
+/-- Rule 37 (`max_absorb_min`): `max x (min x y) = x`. -/
+theorem egraph_max_absorb_min (x y : Int) : max x (min x y) = x := by
+  by_cases h : x ≤ y
+  · rw [Int.min_eq_left h, Int.max_self]
+  · rw [Int.min_eq_right (by omega), Int.max_eq_left (by omega)]
+
+/-- Rule 38 (`bitand_bitnot_self`): `x &&& (~~~x) = 0`. -/
+theorem egraph_bitand_bitnot_self (x : BitVec 64) : x &&& (~~~x) = 0#64 := by
+  ext i hi
+  simp
+
+/-- Rule 39 (`bitor_bitnot_self`): `x ||| (~~~x) = -1`. -/
+theorem egraph_bitor_bitnot_self (x : BitVec 64) : x ||| (~~~x) = -1#64 := by
+  have h : (-1#64 : BitVec 64) = BitVec.allOnes 64 := by decide
+  rw [h]
+  ext i hi
+  simp only [BitVec.getElem_or, BitVec.getElem_not, BitVec.getElem_allOnes]
+  cases x[i] <;> rfl
+
+/-- Rule 40 (`bitxor_bitnot_self`): `x ^^^ (~~~x) = -1`. -/
+theorem egraph_bitxor_bitnot_self (x : BitVec 64) : x ^^^ (~~~x) = -1#64 := by
+  have h : (-1#64 : BitVec 64) = BitVec.allOnes 64 := by decide
+  rw [h]
+  ext i hi
+  simp only [BitVec.getElem_xor, BitVec.getElem_not, BitVec.getElem_allOnes]
+  cases x[i] <;> rfl
+
+/-- Rule 41 (`bitxor_neg_one`): `x ^^^ (-1) = ~~~x`. -/
+theorem egraph_bitxor_neg_one (x : BitVec 64) : x ^^^ (-1#64) = ~~~x := by
+  have h : (-1#64 : BitVec 64) = BitVec.allOnes 64 := by decide
+  rw [h]
+  ext i hi
+  simp only [BitVec.getElem_xor, BitVec.getElem_not, BitVec.getElem_allOnes]
+  cases x[i] <;> rfl
+
+/-- Rule 42 (`bitand_absorb_bitor`): `x &&& (x ||| y) = x`. -/
+theorem egraph_bitand_absorb_bitor (x y : BitVec 64) : x &&& (x ||| y) = x := by
+  ext i hi
+  simp only [BitVec.getElem_and, BitVec.getElem_or]
+  cases x[i] <;> cases y[i] <;> rfl
+
+/-- Rule 43 (`bitor_absorb_bitand`): `x ||| (x &&& y) = x`. -/
+theorem egraph_bitor_absorb_bitand (x y : BitVec 64) : x ||| (x &&& y) = x := by
+  ext i hi
+  simp only [BitVec.getElem_or, BitVec.getElem_and]
+  cases x[i] <;> cases y[i] <;> rfl
+
+/-- Rule 44 (`bitxor_cancel_self`): `x ^^^ (x ^^^ y) = y`. -/
+theorem egraph_bitxor_cancel_self (x y : BitVec 64) : x ^^^ (x ^^^ y) = y := by
+  ext i hi
+  simp
+
+/-- Rule 45 (`add_bitnot_one`): `(~~~x) + 1 = -x`. -/
+theorem egraph_add_bitnot_one (x : BitVec 64) : (~~~x) + 1#64 = -x := by
+  exact (BitVec.neg_eq_not_add x).symm
+
+/-- Rule 46 (`neg_bitnot`): `-(~~~x) = x + 1`. -/
+theorem egraph_neg_bitnot (x : BitVec 64) : -(~~~x) = x + 1#64 := by
+  rw [BitVec.neg_eq_not_add, BitVec.not_not]
+
+/-- Rule 47 (`bitnot_neg`): `~~~(-x) = x - 1`. -/
+theorem egraph_bitnot_neg (x : BitVec 64) : ~~~(-x) = x - 1#64 := by
+  have h : -(~~~(-x)) = -x + 1#64 := egraph_neg_bitnot (-x)
+  have h2 : ~~~(-x) = -(-x + 1#64) := by
+    rw [← h, BitVec.neg_neg]
+  rw [h2, BitVec.neg_add, BitVec.neg_neg, BitVec.sub_eq_add_neg]
+
+/-- Backend superopt: `x + x = x <<< 1` for all `x : BitVec 64`. -/
+theorem superopt_add_self_shl1 (x : BitVec 64) : x + x = x <<< 1 := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mul_two]
+
+/-- Backend superopt: `x * (-3) = -(x + (x <<< 1))` for all `x : BitVec 64`. -/
+theorem superopt_mul_neg3 (x : BitVec 64) : x * (-3#64) = -(x + (x <<< 1)) := by
+  have h : (-3#64 : BitVec 64) = -(1#64 + 2#64) := by decide
+  rw [h, BitVec.mul_neg, BitVec.mul_add, BitVec.mul_one]
+  congr 1; congr 1
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_shiftLeft, BitVec.toNat_mul, Nat.shiftLeft_eq]
+
+/-- Backend superopt: `x * (-5) = -(x + (x <<< 2))` for all `x : BitVec 64`. -/
+theorem superopt_mul_neg5 (x : BitVec 64) : x * (-5#64) = -(x + (x <<< 2)) := by
+  have h : (-5#64 : BitVec 64) = -(1#64 + 4#64) := by decide
+  rw [h, BitVec.mul_neg, BitVec.mul_add, BitVec.mul_one]
+  congr 1; congr 1
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_shiftLeft, BitVec.toNat_mul, Nat.shiftLeft_eq]
+
+/-- Backend superopt: `x * (-9) = -(x + (x <<< 3))` for all `x : BitVec 64`. -/
+theorem superopt_mul_neg9 (x : BitVec 64) : x * (-9#64) = -(x + (x <<< 3)) := by
+  have h : (-9#64 : BitVec 64) = -(1#64 + 8#64) := by decide
+  rw [h, BitVec.mul_neg, BitVec.mul_add, BitVec.mul_one]
+  congr 1; congr 1
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_shiftLeft, BitVec.toNat_mul, Nat.shiftLeft_eq]
+
+/--
+info: 'ZedVerify.Z3OptPass4.cong_bit_and_zero_annihilate' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_bit_and_zero_annihilate
+
+/--
+info: 'ZedVerify.Z3OptPass4.cong_bit_and_onesided_pow2' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_bit_and_onesided_pow2
+
+/--
+info: 'ZedVerify.Z3OptPass4.cong_bit_or_neg_one_annihilate' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_bit_or_neg_one_annihilate
+
+/--
+info: 'ZedVerify.Z3OptPass4.cong_min_join_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_min_join_sound
+
+/--
+info: 'ZedVerify.Z3OptPass4.cong_max_join_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cong_max_join_sound
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_add_neg_self' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_add_neg_self
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_sub_from_zero' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_sub_from_zero
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_sub_neg_rhs' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_sub_neg_rhs
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_abs_neg' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_abs_neg
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_mul_neg_one' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_mul_neg_one
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_min_absorb_max' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_min_absorb_max
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_max_absorb_min' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_max_absorb_min
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_bitand_bitnot_self' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitand_bitnot_self
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_bitor_bitnot_self' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitor_bitnot_self
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_bitxor_bitnot_self' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitxor_bitnot_self
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_bitxor_neg_one' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitxor_neg_one
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_bitand_absorb_bitor' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitand_absorb_bitor
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_bitor_absorb_bitand' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitor_absorb_bitand
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_bitxor_cancel_self' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitxor_cancel_self
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_add_bitnot_one' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_add_bitnot_one
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_neg_bitnot' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_neg_bitnot
+
+/--
+info: 'ZedVerify.Z3OptPass4.egraph_bitnot_neg' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms egraph_bitnot_neg
+
+/--
+info: 'ZedVerify.Z3OptPass4.superopt_add_self_shl1' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms superopt_add_self_shl1
+
+/--
+info: 'ZedVerify.Z3OptPass4.superopt_mul_neg3' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms superopt_mul_neg3
+
+/--
+info: 'ZedVerify.Z3OptPass4.superopt_mul_neg5' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms superopt_mul_neg5
+
+/--
+info: 'ZedVerify.Z3OptPass4.superopt_mul_neg9' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms superopt_mul_neg9
+
+end Z3OptPass4
+
 end ZedVerify

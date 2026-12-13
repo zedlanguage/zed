@@ -130,7 +130,7 @@ fn verify_builtin_carrier_totality_and_finiteness(
     src: CertTermId,
 ) -> Result<(), EGraphVerifyError> {
     let required_sort = match args.rule_id {
-        1..=10 | 16 | 20..=30 | 100 => Some(CertSort::Int),
+        1..=10 | 16 | 20..=47 | 100 => Some(CertSort::Int),
         11 | 12 => Some(CertSort::Bool),
         17..=19 => Some(CertSort::F64),
         _ => None,
@@ -147,7 +147,7 @@ fn verify_builtin_carrier_totality_and_finiteness(
         }
     }
     let discarded_may_fault = match (args.rule_id, &ctx.terms[src.0 as usize]) {
-        (3 | 12 | 22 | 25, CertNode::AcMulti(_, xs)) if xs.len() == 2 => {
+        (3 | 12 | 22 | 25 | 31 | 36..=40 | 42..=44, CertNode::AcMulti(_, xs)) if xs.len() == 2 => {
             ctx.ta.totality[xs[0].0 as usize] == TotalityFact::MayFault
                 || ctx.ta.totality[xs[1].0 as usize] == TotalityFact::MayFault
         }
@@ -194,7 +194,7 @@ fn builtin_rule_meta(rule_id: u32, forward: bool) -> Option<RuleMeta> {
     let flt_f = Some(CertLawFlags::APPROX_OR_REALS_BIT);
     let dist_f = Some(CertLawFlags::DISTRIBUTIVE_BIT);
     let (safety, guard, required_flag_bit) = match rule_id {
-        1 | 2 | 4 | 5 | 6 | 7 | 20 | 29 | 30 => (
+        1 | 2 | 4 | 5 | 6 | 7 | 20 | 29 | 30 | 32..=35 => (
             CertRewriteSafety::SecretSafe,
             CertRuleGuard::NonFloatClass,
             int_f,
@@ -204,18 +204,18 @@ fn builtin_rule_meta(rule_id: u32, forward: bool) -> Option<RuleMeta> {
             CertRuleGuard::NonFloatClass,
             if forward { int_f } else { dist_f },
         ),
-        3 => (
+        3 | 31 | 36 | 37 => (
             CertRewriteSafety::PublicOnly,
             CertRuleGuard::NonFloatClass,
             int_f,
         ),
         8 | 9 | 11 | 13 => (CertRewriteSafety::SecretSafe, CertRuleGuard::Always, bit_f),
-        10 | 21 | 23 | 24 | 26 | 27 | 28 => (
+        10 | 21 | 23 | 24 | 26 | 27 | 28 | 41 | 45..=47 => (
             CertRewriteSafety::SecretSafe,
             CertRuleGuard::NonFloatClass,
             bit_f,
         ),
-        22 | 25 => (
+        22 | 25 | 38..=40 | 42..=44 => (
             CertRewriteSafety::PublicOnly,
             CertRuleGuard::NonFloatClass,
             bit_f,

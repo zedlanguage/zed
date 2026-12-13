@@ -20,6 +20,7 @@ pub mod policy;
 pub mod replay;
 pub mod rules;
 mod rules_match;
+mod rules_match_pass4;
 pub mod term;
 mod trace_bind;
 pub mod trace_preserve;

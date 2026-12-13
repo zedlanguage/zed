@@ -12,6 +12,8 @@ import verify.egraph_verify.term.{
   cert_unary_tag,
 };
 
+import verify.egraph_verify.rules_match_pass4.{match_builtin_pass4};
+
 import zir.arr.{get_int};
 
 /// IEEE-754 binary64 bit pattern for `+1.0` (`0x3ff0_0000_0000_0000`).
@@ -375,6 +377,6 @@ match_builtin_rule(terms: [CertNode], rule_id: int, src: int, dst: int) -> bool 
     29 -> match_ac2_same_to_var(terms, src, dst, #caMin),
     30 -> match_ac2_same_to_var(terms, src, dst, #caMax),
     100 -> match_distribute_pair(terms, src, dst),
-    _ -> false,
+    _ -> if rule_id >= 31 && rule_id <= 47 then match_builtin_pass4(terms, rule_id, src, dst) else false,
   }
 }

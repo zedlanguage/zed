@@ -393,35 +393,53 @@ local cong_pow2_factor(m: int) -> int = if m == 0 { 0 } else {
   }.p
 };
 
-/// Sound forward bitwise AND $a \mathbin{\&} b$ modulo $\gcd(2^{v_2(m_1)}, 2^{v_2(m_2)})$.
-///
-/// ## Params
-/// - [a]: Left operand congruence.
-/// - [b]: Right operand congruence.
-///
-/// ## Returns
-/// Sound bitwise-AND [Congruence].
+/// Sound forward bitwise AND $a \mathbin{\&} b$ with `{0}` annihilation and one-sided zero-bit alignment.
 cong_bitAnd(a: Congruence, b: Congruence) -> Congruence {
-  res = bitAnd(a.residue, b.residue);
-  if cong_is_singleton(a) && cong_is_singleton(b) { cong_singleton(res) } else {
-    cong_new(int_gcd(cong_pow2_factor(a.modulus), cong_pow2_factor(b.modulus)), res)
+  if cong_is_singleton(a) && a.residue == 0 || cong_is_singleton(b) && b.residue == 0 {
+    cong_singleton(0)
+  } else {
+    res = bitAnd(a.residue, b.residue);
+    if cong_is_singleton(a) && cong_is_singleton(b) { cong_singleton(res) } else {
+      p1 = cong_pow2_factor(a.modulus);
+      p2 = cong_pow2_factor(b.modulus);
+      z1 = int_gcd(p1, cong_pow2_factor(a.residue));
+      z2 = int_gcd(p2, cong_pow2_factor(b.residue));
+      g = int_gcd(p1, p2);
+      m1 = if g >= z1 then g else z1;
+      best_m = if m1 >= z2 then m1 else z2;
+      cong_new(best_m, res)
+    }
   }
 }
 
-/// Sound forward bitwise OR $a \mathbin{|} b$ modulo $\gcd(2^{v_2(m_1)}, 2^{v_2(m_2)})$.
-///
-/// ## Params
-/// - [a]: Left operand congruence.
-/// - [b]: Right operand congruence.
-///
-/// ## Returns
-/// Sound bitwise-OR [Congruence].
+/// Sound forward bitwise OR $a \mathbin{|} b$ with `{-1}` annihilation and one-sided all-ones alignment.
 cong_bitOr(a: Congruence, b: Congruence) -> Congruence {
-  res = bitOr(a.residue, b.residue);
-  if cong_is_singleton(a) && cong_is_singleton(b) { cong_singleton(res) } else {
-    cong_new(int_gcd(cong_pow2_factor(a.modulus), cong_pow2_factor(b.modulus)), res)
+  if cong_is_singleton(a) && a.residue == -1 || cong_is_singleton(b) && b.residue == -1 {
+    cong_singleton(-1)
+  } else {
+    res = bitOr(a.residue, b.residue);
+    if cong_is_singleton(a) && cong_is_singleton(b) { cong_singleton(res) } else {
+      p1 = cong_pow2_factor(a.modulus);
+      p2 = cong_pow2_factor(b.modulus);
+      o1 = int_gcd(p1, cong_pow2_factor(a.residue + 1));
+      o2 = int_gcd(p2, cong_pow2_factor(b.residue + 1));
+      g = int_gcd(p1, p2);
+      m1 = if g >= o1 then g else o1;
+      best_m = if m1 >= o2 then m1 else o2;
+      cong_new(best_m, res)
+    }
   }
 }
+
+/// Sound forward minimum `min(a, b)` (exact on singletons; lattice join otherwise).
+cong_min(a: Congruence, b: Congruence) -> Congruence = if cong_is_singleton(a) && cong_is_singleton(b) {
+  cong_singleton(if a.residue <= b.residue then a.residue else b.residue)
+} else { cong_join(a, b) };
+
+/// Sound forward maximum `max(a, b)` (exact on singletons; lattice join otherwise).
+cong_max(a: Congruence, b: Congruence) -> Congruence = if cong_is_singleton(a) && cong_is_singleton(b) {
+  cong_singleton(if a.residue >= b.residue then a.residue else b.residue)
+} else { cong_join(a, b) };
 
 /// Sound forward bitwise XOR $a \oplus b$ modulo $\gcd(2^{v_2(m_1)}, 2^{v_2(m_2)})$.
 ///

@@ -335,24 +335,83 @@ impl Congruence {
 
     /// Sound forward two's-complement bitwise AND `self & other`.
     ///
-    /// Preserves the low-bit residue modulo `gcd(pow2_factor(m1), pow2_factor(m2))`
-    /// (and exact singleton result when both operands are singletons).
+    /// Preserves singleton `{0}` annihilation, one-sided guaranteed trailing
+    /// zero-bit alignment (`x ≡ 0 (mod 2^k) => (x & y) ≡ 0 (mod 2^k)`), and
+    /// low-bit residue modulo `gcd(pow2_factor(m1), pow2_factor(m2))`.
     #[must_use]
     pub fn bit_and(&self, other: &Self) -> Self {
-        self.bit_binop(other, |a, b| {
-            Int::from_bigint(a.to_bigint() & b.to_bigint())
-        })
+        if (self.is_singleton() && self.residue.is_zero())
+            || (other.is_singleton() && other.residue.is_zero())
+        {
+            return Self::singleton(Int::zero());
+        }
+        let res = Int::from_bigint(self.residue.to_bigint() & other.residue.to_bigint());
+        if self.is_singleton() && other.is_singleton() {
+            return Self::singleton(res);
+        }
+        let p1 = pow2_factor(&self.modulus);
+        let p2 = pow2_factor(&other.modulus);
+        let z1 = gcd(&p1, &pow2_factor(&self.residue));
+        let z2 = gcd(&p2, &pow2_factor(&other.residue));
+        let best_m = gcd(&p1, &p2).max(z1).max(z2);
+        Self::new(best_m, res)
     }
 
     /// Sound forward two's-complement bitwise OR `self | other`.
     ///
-    /// Preserves the low-bit residue modulo `gcd(pow2_factor(m1), pow2_factor(m2))`
-    /// (and exact singleton result when both operands are singletons).
+    /// Preserves singleton `{-1}` annihilation, one-sided guaranteed trailing
+    /// one-bit alignment (`x ≡ 2^k - 1 (mod 2^k) => (x | y) ≡ 2^k - 1 (mod 2^k)`),
+    /// and low-bit residue modulo `gcd(pow2_factor(m1), pow2_factor(m2))`.
     #[must_use]
     pub fn bit_or(&self, other: &Self) -> Self {
-        self.bit_binop(other, |a, b| {
-            Int::from_bigint(a.to_bigint() | b.to_bigint())
-        })
+        let neg_one = Int::from(-1i64);
+        if (self.is_singleton() && self.residue == neg_one)
+            || (other.is_singleton() && other.residue == neg_one)
+        {
+            return Self::singleton(neg_one);
+        }
+        let res = Int::from_bigint(self.residue.to_bigint() | other.residue.to_bigint());
+        if self.is_singleton() && other.is_singleton() {
+            return Self::singleton(res);
+        }
+        let p1 = pow2_factor(&self.modulus);
+        let p2 = pow2_factor(&other.modulus);
+        let o1 = gcd(&p1, &pow2_factor(&self.residue.add(&Int::one())));
+        let o2 = gcd(&p2, &pow2_factor(&other.residue.add(&Int::one())));
+        let best_m = gcd(&p1, &p2).max(o1).max(o2);
+        Self::new(best_m, res)
+    }
+
+    /// Sound forward integer minimum `min(self, other)`.
+    ///
+    /// Exact for singletons; otherwise returns the exact lattice join
+    /// `self ⊔ other` since `min(x, y) ∈ {x, y}`.
+    #[must_use]
+    pub fn min(&self, other: &Self) -> Self {
+        if self.is_singleton() && other.is_singleton() {
+            return Self::singleton(if self.residue <= other.residue {
+                self.residue.clone()
+            } else {
+                other.residue.clone()
+            });
+        }
+        self.join(other)
+    }
+
+    /// Sound forward integer maximum `max(self, other)`.
+    ///
+    /// Exact for singletons; otherwise returns the exact lattice join
+    /// `self ⊔ other` since `max(x, y) ∈ {x, y}`.
+    #[must_use]
+    pub fn max(&self, other: &Self) -> Self {
+        if self.is_singleton() && other.is_singleton() {
+            return Self::singleton(if self.residue >= other.residue {
+                self.residue.clone()
+            } else {
+                other.residue.clone()
+            });
+        }
+        self.join(other)
     }
 
     /// Sound forward two's-complement bitwise XOR `self ^ other`.

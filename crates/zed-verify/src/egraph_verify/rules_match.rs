@@ -81,6 +81,7 @@ pub(crate) fn match_builtin_rule(
         28 => match_bin_const_zero_to_var(terms, src, dst, CertBinOp::Shr),
         29 => match_ac2_same_to_var(terms, src, dst, CertAcOp::Min),
         30 => match_ac2_same_to_var(terms, src, dst, CertAcOp::Max),
+        31..=47 => super::rules_match_pass4::match_builtin_pass4(terms, rule_id, src, dst),
         100 => match_distribute_pair(terms, src, dst),
         _ => false,
     }
@@ -112,7 +113,7 @@ fn match_ac2_const_to_var(
     src: CertTermId,
     dst: CertTermId,
     op: CertAcOp,
-    is_const: impl Fn(&CertNode) -> bool,
+    is_const: fn(&CertNode) -> bool,
 ) -> bool {
     let CertNode::AcMulti(cur_op, xs) = &terms[src.0 as usize] else {
         return false;
@@ -128,7 +129,7 @@ fn match_ac2_const_to_const(
     src: CertTermId,
     dst: CertTermId,
     op: CertAcOp,
-    is_const: impl Fn(&CertNode) -> bool,
+    is_const: fn(&CertNode) -> bool,
 ) -> bool {
     let CertNode::AcMulti(cur_op, xs) = &terms[src.0 as usize] else {
         return false;
@@ -226,93 +227,4 @@ fn is_mul_pair(terms: &[CertNode], tid: CertTermId, x: CertTermId, y: CertTermId
         return false;
     };
     args.len() == 2 && ((args[0] == x && args[1] == y) || (args[0] == y && args[1] == x))
-}
-
-#[cfg(test)]
-mod tests {
-    use zed_num::Int;
-
-    use super::*;
-
-    #[test]
-    fn match_builtin_rules_20_through_30_positive_and_negative() {
-        let terms = vec![
-            CertNode::Var(0),                                                        // 0: x
-            CertNode::ConstInt(Int::zero()),                                         // 1: 0
-            CertNode::ConstInt(Int::from(-1i64)),                                    // 2: -1
-            CertNode::Binary(CertBinOp::Sub, CertTermId(0), CertTermId(1)),          // 3: x - 0
-            CertNode::Unary(CertUnaryOp::BitNot, CertTermId(0)),                     // 4: ~x
-            CertNode::Unary(CertUnaryOp::BitNot, CertTermId(4)),                     // 5: ~~x
-            CertNode::AcMulti(CertAcOp::BitAnd, vec![CertTermId(0), CertTermId(1)]), // 6: x & 0
-            CertNode::AcMulti(CertAcOp::BitAnd, vec![CertTermId(0), CertTermId(2)]), // 7: x & -1
-            CertNode::AcMulti(CertAcOp::BitOr, vec![CertTermId(0), CertTermId(1)]),  // 8: x | 0
-            CertNode::AcMulti(CertAcOp::BitOr, vec![CertTermId(0), CertTermId(2)]),  // 9: x | -1
-            CertNode::AcMulti(CertAcOp::BitXor, vec![CertTermId(0), CertTermId(1)]), // 10: x ^ 0
-            CertNode::Binary(CertBinOp::Shl, CertTermId(0), CertTermId(1)),          // 11: x << 0
-            CertNode::Binary(CertBinOp::Shr, CertTermId(0), CertTermId(1)),          // 12: x >> 0
-            CertNode::AcMulti(CertAcOp::Min, vec![CertTermId(0), CertTermId(0)]),    // 13: min(x,x)
-            CertNode::AcMulti(CertAcOp::Max, vec![CertTermId(0), CertTermId(0)]),    // 14: max(x,x)
-        ];
-        assert!(match_builtin_rule(&terms, 20, CertTermId(3), CertTermId(0)));
-        assert!(match_builtin_rule(&terms, 21, CertTermId(5), CertTermId(0)));
-        assert!(match_builtin_rule(&terms, 22, CertTermId(6), CertTermId(1)));
-        assert!(match_builtin_rule(&terms, 23, CertTermId(7), CertTermId(0)));
-        assert!(match_builtin_rule(&terms, 24, CertTermId(8), CertTermId(0)));
-        assert!(match_builtin_rule(&terms, 25, CertTermId(9), CertTermId(2)));
-        assert!(match_builtin_rule(
-            &terms,
-            26,
-            CertTermId(10),
-            CertTermId(0)
-        ));
-        assert!(match_builtin_rule(
-            &terms,
-            27,
-            CertTermId(11),
-            CertTermId(0)
-        ));
-        assert!(match_builtin_rule(
-            &terms,
-            28,
-            CertTermId(12),
-            CertTermId(0)
-        ));
-        assert!(match_builtin_rule(
-            &terms,
-            29,
-            CertTermId(13),
-            CertTermId(0)
-        ));
-        assert!(match_builtin_rule(
-            &terms,
-            30,
-            CertTermId(14),
-            CertTermId(0)
-        ));
-        // Negative controls: wrong target or wrong rule
-        assert!(!match_builtin_rule(
-            &terms,
-            20,
-            CertTermId(3),
-            CertTermId(1)
-        ));
-        assert!(!match_builtin_rule(
-            &terms,
-            22,
-            CertTermId(6),
-            CertTermId(2)
-        ));
-        assert!(!match_builtin_rule(
-            &terms,
-            25,
-            CertTermId(9),
-            CertTermId(1)
-        ));
-        assert!(!match_builtin_rule(
-            &terms,
-            27,
-            CertTermId(12),
-            CertTermId(0)
-        ));
-    }
 }

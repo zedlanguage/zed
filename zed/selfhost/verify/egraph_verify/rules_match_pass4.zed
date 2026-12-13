@@ -1,0 +1,231 @@
+//! Pass 4 built-in algebraic pattern matchers (rules `31..=47`) for `verify.egraph_verify.rules_match`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/rules_match_pass4.rs
+
+import verify.egraph_verify.term.{CertAcOp, CertNode, CertUnaryOp, cert_ac_tag, cert_unary_tag};
+
+import zir.arr.{get_int};
+
+/// Tests whether [terms[tid]] is `ConstInt(val)`.
+local is_int_at(terms: [CertNode], tid: int, val: int) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  nd: CertNode = terms[tid] else #outOfBounds -> def_nd;
+  match nd { #cnConstInt(v) -> v == val, _ -> false }
+}
+
+/// Returns inner argument handle if [terms[tid]] is `Unary(op, arg)`, else `-1`.
+local unary_arg_at(terms: [CertNode], tid: int, op: CertUnaryOp) -> int {
+  def_nd: CertNode = #cnConstBool(false);
+  nd: CertNode = terms[tid] else #outOfBounds -> def_nd;
+  match nd { #cnUnary(u) -> if cert_unary_tag(u.op) == cert_unary_tag(op) then u.arg else -1, _ -> -1 }
+}
+
+/// Matches `AcMulti(ac, [x, Unary(uop, x)]) -> ConstInt(val)`.
+local match_ac2_unary_self_const(
+  terms: [CertNode],
+  src: int,
+  dst: int,
+  ac: CertAcOp,
+  uop: CertUnaryOp,
+  val: int,
+) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  sn: CertNode = terms[src] else #outOfBounds -> def_nd;
+  match sn {
+    #cnAcMulti(a) -> if cert_ac_tag(a.op) == cert_ac_tag(ac)
+      && a.args.len == 2
+      && is_int_at(terms, dst, val) {
+      x0 = get_int(a.args, 0, -1);
+      x1 = get_int(a.args, 1, -1);
+      unary_arg_at(terms, x1, uop) == x0 && x0 >= 0 || unary_arg_at(terms, x0, uop) == x1 && x1 >= 0
+    } else { false },
+    _ -> false,
+  }
+}
+
+/// Matches `Sub(0, x) -> Neg(x)`.
+local match_sub_zero_lhs_neg(terms: [CertNode], src: int, dst: int) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  sn: CertNode = terms[src] else #outOfBounds -> def_nd;
+  match sn {
+    #cnBinary(b) -> match b.op {
+      #cbSub -> is_int_at(terms, b.lhs, 0) && unary_arg_at(terms, dst, #cuNeg) == b.rhs && b.rhs >= 0,
+      _ -> false,
+    },
+    _ -> false,
+  }
+}
+
+/// Matches `Sub(x, Neg(y)) -> Add(x, y)`.
+local match_sub_neg_rhs_add(terms: [CertNode], src: int, dst: int) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  sn: CertNode = terms[src] else #outOfBounds -> def_nd;
+  dn: CertNode = terms[dst] else #outOfBounds -> def_nd;
+  match sn {
+    #cnBinary(b) -> match b.op {
+      #cbSub -> {
+        y = unary_arg_at(terms, b.rhs, #cuNeg);
+        if y < 0 { false } else {
+          match dn {
+            #cnAcMulti(a) -> if cert_ac_tag(a.op) == 1 && a.args.len == 2 {
+              y0 = get_int(a.args, 0, -1);
+              y1 = get_int(a.args, 1, -1);
+              y0 == b.lhs && y1 == y || y0 == y && y1 == b.lhs
+            } else { false },
+            _ -> false,
+          }
+        }
+      },
+      _ -> false,
+    },
+    _ -> false,
+  }
+}
+
+/// Matches `Abs(Neg(x)) -> Abs(x)`.
+local match_abs_neg(terms: [CertNode], src: int, dst: int) -> bool {
+  mid = unary_arg_at(terms, src, #cuAbs);
+  if mid < 0 { false } else {
+    x = unary_arg_at(terms, mid, #cuNeg);
+    x >= 0 && unary_arg_at(terms, dst, #cuAbs) == x
+  }
+}
+
+/// Matches `AcMulti(ac, [x, ConstInt(val)]) -> Unary(uop, x)`.
+local match_ac2_const_to_unary(
+  terms: [CertNode],
+  src: int,
+  dst: int,
+  ac: CertAcOp,
+  val: int,
+  uop: CertUnaryOp,
+) -> bool {
+  rx = unary_arg_at(terms, dst, uop);
+  if rx < 0 { false } else {
+    def_nd: CertNode = #cnConstBool(false);
+    sn: CertNode = terms[src] else #outOfBounds -> def_nd;
+    match sn {
+      #cnAcMulti(a) -> if cert_ac_tag(a.op) == cert_ac_tag(ac) && a.args.len == 2 {
+        x0 = get_int(a.args, 0, -1);
+        x1 = get_int(a.args, 1, -1);
+        x0 == rx && is_int_at(terms, x1, val) || x1 == rx && is_int_at(terms, x0, val)
+      } else { false },
+      _ -> false,
+    }
+  }
+}
+
+/// Checks one orientation of `AcMulti(outer, [x, AcMulti(inner, [x, y])]) -> x` (or `y`).
+local match_absorb_orient(
+  terms: [CertNode],
+  x: int,
+  sub_id: int,
+  dst: int,
+  inner: CertAcOp,
+  ret_other: bool,
+) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  sn: CertNode = terms[sub_id] else #outOfBounds -> def_nd;
+  match sn {
+    #cnAcMulti(s) -> if cert_ac_tag(s.op) == cert_ac_tag(inner) && s.args.len == 2 {
+      y0 = get_int(s.args, 0, -1);
+      y1 = get_int(s.args, 1, -1);
+      if ret_other then y0 == x && y1 == dst || y1 == x && y0 == dst else x == dst && (y0 == x || y1 == x)
+    } else { false },
+    _ -> false,
+  }
+}
+
+/// Matches absorption or cancellation `outer(x, inner(x, y)) -> x` (or `y`).
+local match_ac_absorb(
+  terms: [CertNode],
+  src: int,
+  dst: int,
+  outer: CertAcOp,
+  inner: CertAcOp,
+  ret_other: bool,
+) -> bool {
+  def_nd: CertNode = #cnConstBool(false);
+  sn: CertNode = terms[src] else #outOfBounds -> def_nd;
+  match sn {
+    #cnAcMulti(a) -> if cert_ac_tag(a.op) == cert_ac_tag(outer) && a.args.len == 2 {
+      x0 = get_int(a.args, 0, -1);
+      x1 = get_int(a.args, 1, -1);
+      match_absorb_orient(terms, x0, x1, dst, inner, ret_other)
+        || match_absorb_orient(terms, x1, x0, dst, inner, ret_other)
+    } else { false },
+    _ -> false,
+  }
+}
+
+/// Matches `Add(BitNot(x), 1) -> Neg(x)`.
+local match_add_bitnot_one(terms: [CertNode], src: int, dst: int) -> bool {
+  x = unary_arg_at(terms, dst, #cuNeg);
+  if x < 0 { false } else {
+    def_nd: CertNode = #cnConstBool(false);
+    sn: CertNode = terms[src] else #outOfBounds -> def_nd;
+    match sn {
+      #cnAcMulti(a) -> if cert_ac_tag(a.op) == 1 && a.args.len == 2 {
+        x0 = get_int(a.args, 0, -1);
+        x1 = get_int(a.args, 1, -1);
+        unary_arg_at(terms, x0, #cuBitNot) == x && is_int_at(terms, x1, 1)
+          || unary_arg_at(terms, x1, #cuBitNot) == x && is_int_at(terms, x0, 1)
+      } else { false },
+      _ -> false,
+    }
+  }
+}
+
+/// Matches `Neg(BitNot(x)) -> Add(x, 1)`.
+local match_neg_bitnot(terms: [CertNode], src: int, dst: int) -> bool {
+  mid = unary_arg_at(terms, src, #cuNeg);
+  x = if mid >= 0 then unary_arg_at(terms, mid, #cuBitNot) else -1;
+  if x < 0 { false } else {
+    def_nd: CertNode = #cnConstBool(false);
+    dn: CertNode = terms[dst] else #outOfBounds -> def_nd;
+    match dn {
+      #cnAcMulti(a) -> if cert_ac_tag(a.op) == 1 && a.args.len == 2 {
+        y0 = get_int(a.args, 0, -1);
+        y1 = get_int(a.args, 1, -1);
+        y0 == x && is_int_at(terms, y1, 1) || y1 == x && is_int_at(terms, y0, 1)
+      } else { false },
+      _ -> false,
+    }
+  }
+}
+
+/// Matches `BitNot(Neg(x)) -> Sub(x, 1)`.
+local match_bitnot_neg(terms: [CertNode], src: int, dst: int) -> bool {
+  mid = unary_arg_at(terms, src, #cuBitNot);
+  x = if mid >= 0 then unary_arg_at(terms, mid, #cuNeg) else -1;
+  if x < 0 { false } else {
+    def_nd: CertNode = #cnConstBool(false);
+    dn: CertNode = terms[dst] else #outOfBounds -> def_nd;
+    match dn {
+      #cnBinary(b) -> match b.op { #cbSub -> b.lhs == x && is_int_at(terms, b.rhs, 1), _ -> false },
+      _ -> false,
+    }
+  }
+}
+
+/// Matches built-in Pass 4 algebraic rule [rule_id] (`31..=47`) on `(src, dst)`.
+match_builtin_pass4(terms: [CertNode], rule_id: int, src: int, dst: int) -> bool = match rule_id {
+  31 -> match_ac2_unary_self_const(terms, src, dst, #caAdd, #cuNeg, 0),
+  32 -> match_sub_zero_lhs_neg(terms, src, dst),
+  33 -> match_sub_neg_rhs_add(terms, src, dst),
+  34 -> match_abs_neg(terms, src, dst),
+  35 -> match_ac2_const_to_unary(terms, src, dst, #caMul, -1, #cuNeg),
+  36 -> match_ac_absorb(terms, src, dst, #caMin, #caMax, false),
+  37 -> match_ac_absorb(terms, src, dst, #caMax, #caMin, false),
+  38 -> match_ac2_unary_self_const(terms, src, dst, #caBitAnd, #cuBitNot, 0),
+  39 -> match_ac2_unary_self_const(terms, src, dst, #caBitOr, #cuBitNot, -1),
+  40 -> match_ac2_unary_self_const(terms, src, dst, #caBitXor, #cuBitNot, -1),
+  41 -> match_ac2_const_to_unary(terms, src, dst, #caBitXor, -1, #cuBitNot),
+  42 -> match_ac_absorb(terms, src, dst, #caBitAnd, #caBitOr, false),
+  43 -> match_ac_absorb(terms, src, dst, #caBitOr, #caBitAnd, false),
+  44 -> match_ac_absorb(terms, src, dst, #caBitXor, #caBitXor, true),
+  45 -> match_add_bitnot_one(terms, src, dst),
+  46 -> match_neg_bitnot(terms, src, dst),
+  47 -> match_bitnot_neg(terms, src, dst),
+  _ -> false,
+};

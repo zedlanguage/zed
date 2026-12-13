@@ -15,13 +15,14 @@ use super::rules::{EGraphRewriteRule, ProofLawFlag, RuleGuard};
 /// bitwise, `ctselect`, factoring, and opt-in `ApproxOrReals` float rules.
 #[must_use]
 pub fn standard_algebraic_rules() -> Vec<EGraphRewriteRule> {
-    let mut rules = Vec::with_capacity(30);
+    let mut rules = Vec::with_capacity(47);
     push_int_ring_rules(&mut rules);
     push_int_factor_rules(&mut rules);
     push_bitwise_rules(&mut rules);
     push_select_rules(&mut rules);
     push_float_approx_rules(&mut rules);
     push_pass2_rules(&mut rules);
+    super::rules_catalog_pass4::push_pass4_rules(&mut rules);
     rules
 }
 

@@ -53,6 +53,8 @@ import num.float.{canon_f64_from_bits};
 
 import opt.egraph.rules_catalog_pass2.{push_pass2_rules};
 
+import opt.egraph.rules_catalog_pass4.{push_pass4_rules};
+
 // --- Rule Pattern Construction Helpers ---
 
 /// Builds `AcMulti(op, [?v0, ConstInt(val)]) -> ?v0`.
@@ -403,7 +405,7 @@ standard_algebraic_rules() -> [EGraphRewriteRule] {
   r3 = push_bitwise_rules(r2);
   r4 = push_select_rules(r3);
   r5 = push_float_approx_rules(r4);
-  push_pass2_rules(r5)
+  push_pass4_rules(push_pass2_rules(r5))
 }
 
 /// Returns the optional expanding distributive rule `a * (b + c) -> a * b + a * c` (`id = 100`).

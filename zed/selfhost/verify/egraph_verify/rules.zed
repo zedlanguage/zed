@@ -83,14 +83,15 @@ local builtin_rule_meta(rule_id: int, forward: bool) -> #none | #some(RuleMeta) 
     || rule_id == 7
     || rule_id == 20
     || rule_id == 29
-    || rule_id == 30 {
+    || rule_id == 30
+    || rule_id >= 32 && rule_id <= 35 {
     #some(
       RuleMeta(safety: #crsSecretSafe, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: int_f),
     )
   } else if rule_id == 16 {
     fb = if forward then int_f else dist_f;
     #some(RuleMeta(safety: #crsSecretSafe, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: fb))
-  } else if rule_id == 3 {
+  } else if rule_id == 3 || rule_id == 31 || rule_id == 36 || rule_id == 37 {
     #some(
       RuleMeta(safety: #crsPublicOnly, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: int_f),
     )
@@ -102,11 +103,16 @@ local builtin_rule_meta(rule_id: int, forward: bool) -> #none | #some(RuleMeta) 
     || rule_id == 24
     || rule_id == 26
     || rule_id == 27
-    || rule_id == 28 {
+    || rule_id == 28
+    || rule_id == 41
+    || rule_id >= 45 && rule_id <= 47 {
     #some(
       RuleMeta(safety: #crsSecretSafe, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: bit_f),
     )
-  } else if rule_id == 22 || rule_id == 25 {
+  } else if rule_id == 22
+    || rule_id == 25
+    || rule_id >= 38 && rule_id <= 40
+    || rule_id >= 42 && rule_id <= 44 {
     #some(
       RuleMeta(safety: #crsPublicOnly, guard: #crgNonFloatClass, has_flag: true, required_flag_bit: bit_f),
     )
@@ -188,7 +194,7 @@ local verify_builtin_carrier_totality_and_finiteness(
   pair = StepPairErr(step: args.step_idx, lhs: args.lhs, rhs: args.rhs);
   req_sort: OptCertSort = if args.rule_id >= 1 && args.rule_id <= 10
     || args.rule_id == 16
-    || args.rule_id >= 20 && args.rule_id <= 30
+    || args.rule_id >= 20 && args.rule_id <= 47
     || args.rule_id == 100 { #some(#csInt) } else if args.rule_id == 11 || args.rule_id == 12 {
     #some(#csBool)
   } else if args.rule_id >= 17 && args.rule_id <= 19 { #some(#csF64) } else { #none };
@@ -206,7 +212,13 @@ local verify_builtin_carrier_totality_and_finiteness(
     def_nd: CertNode = #cnConstBool(false);
     sn: CertNode = ctx.terms[src] else #outOfBounds -> def_nd;
     rid = args.rule_id;
-    is_absorb = rid == 3 || rid == 12 || rid == 22 || rid == 25;
+    is_absorb = rid == 3
+      || rid == 12
+      || rid == 22
+      || rid == 25
+      || rid == 31
+      || rid >= 36 && rid <= 40
+      || rid >= 42 && rid <= 44;
     disc_fault = match sn {
       #cnAcMulti(a) -> if is_absorb && a.args.len == 2 {
         term_may_fault(ctx, get_int(a.args, 0, 0)) || term_may_fault(ctx, get_int(a.args, 1, 0))

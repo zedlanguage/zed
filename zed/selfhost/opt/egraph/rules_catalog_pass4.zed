@@ -1,0 +1,241 @@
+//! Pass 4 Z3/Lean-verified weakly term-acyclic integer, min/max absorption, bitwise
+//! complement/absorption/cancellation, and two's-complement bridge rewrite rules (`ids 31..=47`).
+//!
+//! Mirrors: crates/zed-opt/src/egraph/rules_catalog_pass4.rs
+
+import opt.egraph.analysis.{rs_public_only, rs_secret_safe};
+
+import opt.egraph.node.{
+  eac_add,
+  eac_bit_and,
+  eac_bit_or,
+  eac_bit_xor,
+  eac_max,
+  eac_min,
+  eac_mul,
+  ebop_sub,
+  euop_abs,
+  euop_bit_not,
+  euop_neg,
+};
+
+import opt.egraph.pat_builder.{
+  epb_ac_multi,
+  epb_binary,
+  epb_const_int,
+  epb_finish_valid,
+  epb_new,
+  epb_unary,
+  epb_var,
+};
+
+import opt.egraph.rules.{EGraphRewriteRule, plf_exact_bool_bit, plf_exact_int, rg_non_float, rule_from_valid};
+
+/// Builds `AcMulti(ac, [?v0, Unary(uop, ?v0)]) -> ConstInt(val)` (`PublicOnly`, `NonFloatClass`).
+local make_ac_unary_self_const(
+  id: int,
+  name: Utf8String,
+  ac: int,
+  uop: int,
+  val: int,
+  flag: int,
+) -> EGraphRewriteRule {
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, ux) = epb_unary(b1, uop, x);
+  (b3, lroot) = epb_ac_multi(b2, ac, [x, ux]);
+  (r1, rk) = epb_const_int(epb_new(), val);
+  rule_from_valid(
+    id,
+    name,
+    epb_finish_valid(b3, lroot),
+    epb_finish_valid(r1, rk),
+    rs_public_only(),
+    rg_non_float(),
+    true,
+    flag,
+  )
+}
+
+/// Builds `AcMulti(ac, [?v0, ConstInt(val)]) -> Unary(uop, ?v0)` (`SecretSafe`, `NonFloatClass`).
+local make_ac_const_to_unary(
+  id: int,
+  name: Utf8String,
+  ac: int,
+  val: int,
+  uop: int,
+  flag: int,
+) -> EGraphRewriteRule {
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, k) = epb_const_int(b1, val);
+  (b3, lroot) = epb_ac_multi(b2, ac, [x, k]);
+  (r1, rx) = epb_var(epb_new(), 0);
+  (r2, rroot) = epb_unary(r1, uop, rx);
+  rule_from_valid(
+    id,
+    name,
+    epb_finish_valid(b3, lroot),
+    epb_finish_valid(r2, rroot),
+    rs_secret_safe(),
+    rg_non_float(),
+    true,
+    flag,
+  )
+}
+
+/// Builds `AcMulti(outer, [?v0, AcMulti(inner, [?v0, ?v1])]) -> ?v{pick_var}` (`PublicOnly`).
+local make_ac_absorb(
+  id: int,
+  name: Utf8String,
+  outer: int,
+  inner: int,
+  pick_var: int,
+  flag: int,
+) -> EGraphRewriteRule {
+  (b1, x) = epb_var(epb_new(), 0);
+  (b2, y) = epb_var(b1, 1);
+  (b3, in_n) = epb_ac_multi(b2, inner, [x, y]);
+  (b4, lroot) = epb_ac_multi(b3, outer, [x, in_n]);
+  (r1, rp) = epb_var(epb_new(), pick_var);
+  rule_from_valid(
+    id,
+    name,
+    epb_finish_valid(b4, lroot),
+    epb_finish_valid(r1, rp),
+    rs_public_only(),
+    rg_non_float(),
+    true,
+    flag,
+  )
+}
+
+/// Appends Pass 4 exact integer rules (`ids 31..=37`) onto [out].
+local push_pass4_int_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
+  fi = plf_exact_int();
+  o1 = out.push(make_ac_unary_self_const(31, "add_neg_self", eac_add(), euop_neg(), 0, fi));
+  (l1, z) = epb_const_int(epb_new(), 0);
+  (l2, x) = epb_var(l1, 0);
+  (l3, lr) = epb_binary(l2, ebop_sub(), z, x);
+  (r1, rx) = epb_var(epb_new(), 0);
+  (r2, rr) = epb_unary(r1, euop_neg(), rx);
+  r32 = rule_from_valid(
+    32,
+    "sub_from_zero",
+    epb_finish_valid(l3, lr),
+    epb_finish_valid(r2, rr),
+    rs_secret_safe(),
+    rg_non_float(),
+    true,
+    fi,
+  );
+  (s1, sx) = epb_var(epb_new(), 0);
+  (s2, sy) = epb_var(s1, 1);
+  (s3, sny) = epb_unary(s2, euop_neg(), sy);
+  (s4, slr) = epb_binary(s3, ebop_sub(), sx, sny);
+  (sr1, srx) = epb_var(epb_new(), 0);
+  (sr2, sry) = epb_var(sr1, 1);
+  (sr3, srr) = epb_ac_multi(sr2, eac_add(), [srx, sry]);
+  r33 = rule_from_valid(
+    33,
+    "sub_neg_rhs",
+    epb_finish_valid(s4, slr),
+    epb_finish_valid(sr3, srr),
+    rs_secret_safe(),
+    rg_non_float(),
+    true,
+    fi,
+  );
+  (a1, ax) = epb_var(epb_new(), 0);
+  (a2, anx) = epb_unary(a1, euop_neg(), ax);
+  (a3, alr) = epb_unary(a2, euop_abs(), anx);
+  (ar1, arx) = epb_var(epb_new(), 0);
+  (ar2, arr) = epb_unary(ar1, euop_abs(), arx);
+  r34 = rule_from_valid(
+    34,
+    "abs_neg",
+    epb_finish_valid(a3, alr),
+    epb_finish_valid(ar2, arr),
+    rs_secret_safe(),
+    rg_non_float(),
+    true,
+    fi,
+  );
+  o2 = o1.push(r32).push(r33).push(r34);
+  o3 = o2.push(make_ac_const_to_unary(35, "mul_neg_one", eac_mul(), -1, euop_neg(), fi));
+  o4 = o3.push(make_ac_absorb(36, "min_absorb_max", eac_min(), eac_max(), 0, fi));
+  o4.push(make_ac_absorb(37, "max_absorb_min", eac_max(), eac_min(), 0, fi))
+}
+
+/// Appends Pass 4 bitwise & two's-complement rules (`ids 38..=47`) onto [out].
+local push_pass4_bit_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
+  fb = plf_exact_bool_bit();
+  o1 = out.push(make_ac_unary_self_const(38, "bitand_bitnot_self", eac_bit_and(), euop_bit_not(), 0, fb));
+  o2 = o1.push(make_ac_unary_self_const(39, "bitor_bitnot_self", eac_bit_or(), euop_bit_not(), -1, fb));
+  o3 = o2.push(make_ac_unary_self_const(40, "bitxor_bitnot_self", eac_bit_xor(), euop_bit_not(), -1, fb));
+  o4 = o3.push(make_ac_const_to_unary(41, "bitxor_neg_one", eac_bit_xor(), -1, euop_bit_not(), fb));
+  o5 = o4.push(make_ac_absorb(42, "bitand_absorb_bitor", eac_bit_and(), eac_bit_or(), 0, fb));
+  o6 = o5.push(make_ac_absorb(43, "bitor_absorb_bitand", eac_bit_or(), eac_bit_and(), 0, fb));
+  o7 = o6.push(make_ac_absorb(44, "bitxor_cancel_self", eac_bit_xor(), eac_bit_xor(), 1, fb));
+  // 45: add(bitnot(x), 1) -> neg(x)
+  (p1, px) = epb_var(epb_new(), 0);
+  (p2, pnx) = epb_unary(p1, euop_bit_not(), px);
+  (p3, pone) = epb_const_int(p2, 1);
+  (p4, plr) = epb_ac_multi(p3, eac_add(), [pnx, pone]);
+  (pr1, prx) = epb_var(epb_new(), 0);
+  (pr2, prr) = epb_unary(pr1, euop_neg(), prx);
+  r45 = rule_from_valid(
+    45,
+    "add_bitnot_one",
+    epb_finish_valid(p4, plr),
+    epb_finish_valid(pr2, prr),
+    rs_secret_safe(),
+    rg_non_float(),
+    true,
+    fb,
+  );
+  // 46: neg(bitnot(x)) -> add(x, 1)
+  (q1, qx) = epb_var(epb_new(), 0);
+  (q2, qbx) = epb_unary(q1, euop_bit_not(), qx);
+  (q3, qlr) = epb_unary(q2, euop_neg(), qbx);
+  (qr1, qrx) = epb_var(epb_new(), 0);
+  (qr2, qone) = epb_const_int(qr1, 1);
+  (qr3, qrr) = epb_ac_multi(qr2, eac_add(), [qrx, qone]);
+  r46 = rule_from_valid(
+    46,
+    "neg_bitnot",
+    epb_finish_valid(q3, qlr),
+    epb_finish_valid(qr3, qrr),
+    rs_secret_safe(),
+    rg_non_float(),
+    true,
+    fb,
+  );
+  // 47: bitnot(neg(x)) -> sub(x, 1)
+  (t1, tx) = epb_var(epb_new(), 0);
+  (t2, tnx) = epb_unary(t1, euop_neg(), tx);
+  (t3, tlr) = epb_unary(t2, euop_bit_not(), tnx);
+  (tr1, trx) = epb_var(epb_new(), 0);
+  (tr2, tone) = epb_const_int(tr1, 1);
+  (tr3, trr) = epb_binary(tr2, ebop_sub(), trx, tone);
+  r47 = rule_from_valid(
+    47,
+    "bitnot_neg",
+    epb_finish_valid(t3, tlr),
+    epb_finish_valid(tr3, trr),
+    rs_secret_safe(),
+    rg_non_float(),
+    true,
+    fb,
+  );
+  o7.push(r45).push(r46).push(r47)
+}
+
+/// Appends the 17 Pass 4 Z3/Lean-verified rules (`ids 31..=47`) onto [out].
+///
+/// ## Params
+/// - [out]: Rule accumulator array.
+///
+/// ## Returns
+/// Extended rule array.
+push_pass4_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
+  push_pass4_bit_rules(push_pass4_int_rules(out))
+}
