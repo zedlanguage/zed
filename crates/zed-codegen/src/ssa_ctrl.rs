@@ -14,6 +14,7 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::NodeOptInfo;
 use crate::scalar_ret_lower as sr;
 use crate::ssa_ctrl_branch::{find_gamma_node, lower_gamma_selector};
+use crate::ssa_flat_header_licm::hoist_theta_flat_headers;
 use crate::ssa_loop_prealloc::prealloc_theta_builders;
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
 use crate::ssa_lower_ext::{emit_direct_call_or_fueled, emit_theta_branch_with_fuel};
@@ -158,13 +159,7 @@ pub fn emit_theta<M: Module>(
     let mut init_vals = fl.vals(inputs);
     prealloc_theta_builders(fl, body, inputs, &body_params, &mut init_vals);
     let licm_arr = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
-    let mut licm = crate::ssa_flat_header_licm::hoist_theta_flat_headers(
-        fl,
-        body,
-        &body_params,
-        inputs,
-        &init_vals,
-    );
+    let mut licm = hoist_theta_flat_headers(fl, body, &body_params, inputs, &init_vals);
     let header_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, header_blk, &param_reprs);
     let exit_blk = fl.builder.create_block();
