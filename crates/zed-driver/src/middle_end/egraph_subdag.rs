@@ -143,7 +143,7 @@ fn converge_one_subdag(
         .iter()
         .filter(|n| !matches!(n, ExtractedNode::Var(_)))
         .count();
-    let improved = sat.saturation.total_merges > 0 || extracted_ops < sd.node_ids.len();
+    let improved = extracted_ops < sd.node_ids.len();
     if !improved {
         return Ok(None);
     }

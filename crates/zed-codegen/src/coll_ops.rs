@@ -8,7 +8,6 @@ mod ssa_type_test;
 use cranelift_codegen::ir::{InstBuilder, Type, types};
 use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
-use zed_rt::tag;
 use zed_zir::{NodeId, PrimOp, ValueId};
 
 use crate::CodegenError;

@@ -895,4 +895,14 @@ fn guard_ad_opt_and_cryptosafe_edge_coverage() {
     for n in 0..16 {
         let _ = std::fmt::write(&mut FailAfter(n), format_args!("{rep}"));
     }
+    // Exercise egraph_subdag invalid-limits error propagation (`converge_one_subdag` + caller `?`).
+    let loop_u = crate::compile_source(
+        "o4b_subdag_err.zed",
+        "f(n: int) -> int = loop i { initial .a = 0; while i < n; a' = (a + 0) + i; }.a;\nmain() -> int = f(4);\n",
+        CompileConfig::at(MiddleEndLevel::Off),
+    )
+    .unwrap();
+    let mut bad_cfg = EGraphPassConfig::default();
+    bad_cfg.converge.limits.max_nodes = 0;
+    assert!(egraph_pass_with_config(&residual_of(&loop_u), &loop_u.interner, &bad_cfg).is_err());
 }

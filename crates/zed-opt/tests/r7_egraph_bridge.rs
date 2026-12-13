@@ -1162,5 +1162,79 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
     bad_root.node_ids.clear();
     bad_root.root_value = ValueId(99_999);
     assert!(lower_pure_subdag_to_egraph(&mr, &bad_root, &mut eg_r, false).is_err());
+
+    // Exercise remaining error `?` branches in `subdag_lower.rs` (limits, non-scalar, bad const/prim, splice).
+    let mut bad_var = rsds[0].clone();
+    bad_var.var_values = vec![ValueId(99_999)];
+    assert!(lower_pure_subdag_to_egraph(&mr, &bad_var, &mut EGraph::new(), false).is_err());
+    let mut lim = zed_opt::EGraphLimits::default();
+    lim.max_nodes = 1;
+    let mut eg_lim1 = EGraph::with_capacity(4, lim)?;
+    assert!(lower_pure_subdag_to_egraph(&mr, &rsds[0], &mut eg_lim1, false).is_err());
+    lim.max_nodes = 3;
+    let mut eg_lim3 = EGraph::with_capacity(4, lim)?;
+    assert!(lower_pure_subdag_to_egraph(&mr, &rsds[0], &mut eg_lim3, false).is_err());
+    lim.max_nodes = 2;
+    let mut eg_lim2 = EGraph::with_capacity(4, lim)?;
+    assert!(lower_pure_subdag_to_egraph(&msub, &ssds[0], &mut eg_lim2, false).is_err());
+    let mut lim_ac = zed_opt::EGraphLimits::default();
+    lim_ac.max_ac_arity = 2;
+    let mut eg_ac = EGraph::with_capacity(8, lim_ac)?;
+    assert!(lower_pure_subdag_to_egraph(&mr, &rsds[0], &mut eg_ac, false).is_err());
+    let mut bbad = ModuleBuilder::new();
+    let (_, rbad, pbad) = bbad.begin_function(
+        it.intern("bad_sd"),
+        &[ParamSpec::new(EdgeFact::typed(ZirType::Int))],
+        true,
+        sp,
+    )?;
+    let (n_str_ty, _) = bbad.emit_const(
+        rbad,
+        ConstVal::Str(it.intern("s")),
+        EdgeFact::typed(ZirType::Str),
+        sp,
+    )?;
+    let (n_bad_c, _) = bbad.emit_const(
+        rbad,
+        ConstVal::Str(it.intern("c")),
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    let (n_bad_p, _) = bbad.emit_prim(
+        rbad,
+        PrimOp::ArrayMake,
+        &[pbad[0]],
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    bbad.set_region_results(rbad, &[pbad[0]])?;
+    let mbad = bbad.finish();
+    for nid in [n_str_ty, n_bad_c, n_bad_p] {
+        let mut sd_b = ssds[0].clone();
+        sd_b.var_values = vec![pbad[0]];
+        sd_b.var_types = vec![ZirType::Int];
+        sd_b.node_ids = vec![nid];
+        assert!(lower_pure_subdag_to_egraph(&mbad, &sd_b, &mut EGraph::new(), false).is_err());
+    }
+    let oob_dag = ExtractedDag {
+        nodes: vec![ExtractedNode::Var(99)],
+        source_classes: vec![zed_opt::EClassId(0)],
+        root: ExtractedId(0),
+        total_tree_cost: 1,
+        total_dag_cost: 1,
+        root_is_secret: false,
+        contains_wipe: false,
+    };
+    let oob_rep = zed_opt::egraph::zir_bridge::SubdagReplacement {
+        region: rr,
+        root_node: rsds[0].root_node,
+        root_value: rsds[0].root_value,
+        root_type: ZirType::Int,
+        var_values: vec![],
+        var_types: vec![],
+        extracted: &oob_dag,
+        span: sp,
+    };
+    assert!(splice_extracted_subdags_into_module(&mr, &[oob_rep], &it).is_err());
     Ok(())
 }
