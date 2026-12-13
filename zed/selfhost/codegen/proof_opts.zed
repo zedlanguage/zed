@@ -349,11 +349,15 @@ analyze_module_opts(m: ZirModule, rc: ModuleRcPlan, enabled: bool) -> ModuleOptP
     initial .vr: [ValRepr] = [];
     initial .unb = 0;
     while vid < m.values.len;
-    r = if enabled && !(forced[vid] else #outOfBounds -> false) {
+    is_state = match zir_edge_fact(m, vid) {
+      #some(f) -> match f.ty { #state(_) -> true, _ -> false },
+      #none -> false,
+    };
+    r = if is_state { #unboxedUnit } else if enabled && !(forced[vid] else #outOfBounds -> false) {
       if is_pure_array_len_val(m, vid) { #unboxedI64 } else { select_val_repr(zir_edge_fact(m, vid)) }
     } else { #boxedWord };
     vr' = vr.push(r);
-    if r != #boxedWord {
+    if enabled && r != #boxedWord {
       unb' = unb + 1;
     };
   };

@@ -211,7 +211,12 @@ fn init_val_reprs(
 ) -> DenseMap<ValueId, ValRepr> {
     let mut val_reprs = DenseMap::with_capacity(module.values.len());
     for (vid, _) in module.values.iter_enumerated() {
-        let repr = if !enabled || forced_boxed.get(vid.index()).copied().unwrap_or(false) {
+        let is_state = module
+            .edge_fact(vid)
+            .is_some_and(|f| matches!(f.ty, ZirType::State(_)));
+        let repr = if is_state {
+            ValRepr::UnboxedUnit
+        } else if !enabled || forced_boxed.get(vid.index()).copied().unwrap_or(false) {
             ValRepr::BoxedWord
         } else {
             let base = select_val_repr(module.edge_fact(vid));
@@ -224,7 +229,7 @@ fn init_val_reprs(
                 base
             }
         };
-        if repr != ValRepr::BoxedWord {
+        if enabled && repr != ValRepr::BoxedWord {
             stats.unboxed_scalars += 1;
         }
         val_reprs.insert(vid, repr);
