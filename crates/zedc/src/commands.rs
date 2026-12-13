@@ -381,9 +381,10 @@ pub(super) fn execute_target(cli: crate::Cli) -> Result<String> {
         .target
         .as_deref()
         .and_then(zed_driver::parse_explicit_release_triple);
-    let wasi_ok = wasm || release_triple == Some(zed_driver::ReleaseTargetTriple::Wasm32Wasi);
+    let wasm_class = wasm && release_triple.is_none();
+    let wasi_ok = wasm_class || release_triple == Some(zed_driver::ReleaseTargetTriple::Wasm32Wasi);
     anyhow::ensure!(
-        !cli.standalone || wasm,
+        !cli.standalone || wasm_class,
         "Wasm host options require --target wasm"
     );
     anyhow::ensure!(
