@@ -328,34 +328,5 @@ fn for_each_child_region(module: &ZirModule, nid: NodeId, mut f: impl FnMut(Regi
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::fuse_check::compact::compact_module_with_node_map;
-    use crate::fuse_check::index::EditBatch;
-    use zed_zir::{
-        OrderTag, StreamEffect, StreamPlan, StreamStage, StreamStageId, StreamStageKind,
-        WaveScopeDepth, ZirModule,
-    };
-
-    #[test]
-    fn compact_module_preserves_attached_stream_plans() {
-        let mut m = ZirModule::new();
-        m.stream_plans.push(StreamPlan {
-            stages: vec![StreamStage {
-                id: StreamStageId(0),
-                region_id: 0,
-                scope: WaveScopeDepth(0),
-                order: OrderTag::Lex,
-                effect: StreamEffect::Pure,
-                kind: StreamStageKind::Source {
-                    source_id: 0,
-                    initially_distinct: true,
-                },
-            }],
-            outputs: vec![StreamStageId(0)],
-        });
-        let expected = m.stream_plans.clone();
-        let mut batch = EditBatch::new(&m);
-        let (out, _) = compact_module_with_node_map(&mut m, &mut batch);
-        assert_eq!(out.stream_plans, expected);
-    }
-}
+#[path = "compact_side_tables_tests.rs"]
+mod tests;
