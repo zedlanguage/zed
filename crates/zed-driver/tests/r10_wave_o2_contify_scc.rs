@@ -4,6 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+#[expect(dead_code, reason = "shared test helper module")]
+#[path = "r8_selfhost_port_opt/helpers.rs"]
+mod opt_helpers;
+
 use std::error::Error;
 use zed_driver::{
     CompileConfig, MAX_STANDALONE_AOT_BYTES, MiddleEndLevel, OracleConfig, RunConfig, SyntaxMode,
@@ -485,5 +489,19 @@ fn negative_controls_do_not_contify() -> TestRes {
             "negative control '{name}' must NOT be contified"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn selfhost_contify_scc_and_check_runtime_parity() -> TestRes {
+    let glue = r#"
+import opt.contify_scc.{default_max_scc_nodes};
+import verify.contify_scc_check.{contify_scc_kind_tag_byte};
+main() -> int = default_max_scc_nodes() + contify_scc_kind_tag_byte(#deterministicChain);
+"#;
+    assert_eq!(
+        opt_helpers::run_staged_jit("contify_selfhost", glue)?,
+        "2049"
+    );
     Ok(())
 }
