@@ -24,8 +24,8 @@ use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_atomic::rc_is_atomic;
 use crate::heap_raw::object_layout;
 use crate::iter_drop_raw::{
-    ChildSource, dec_header_atomic_raw, dec_header_mut_raw, extract_child_source,
-    read_indexed_child_word,
+    ChildSource, dealloc_dead_node, dec_header_atomic_raw, dec_header_mut_raw,
+    extract_child_source, read_indexed_child_word,
 };
 use crate::word::Word;
 
@@ -191,7 +191,7 @@ fn free_acyclic_leaf<B: DropBackend>(
     telemetry: &mut DropTelemetry,
 ) {
     let bytes = layout.size() as u64;
-    backend.free_node(ptr, layout);
+    dealloc_dead_node(ptr, layout);
     backend.record_free(bytes);
     telemetry.freed_objects += 1;
     telemetry.freed_bytes += bytes;
@@ -346,7 +346,7 @@ fn drain_local_dead_links<B: DropBackend>(
             if kind == ObjTag::AtomPayload {
                 backend.on_resource_dead(dead_ptr);
             }
-            backend.free_node(dead_ptr, layout);
+            backend.free_dead_node(dead_ptr, kind, layout);
             backend.record_free(bytes);
             telemetry.freed_objects += 1;
             telemetry.freed_bytes += bytes;
