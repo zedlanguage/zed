@@ -1,0 +1,256 @@
+//! HttpArena benchmark workload endpoints: `/baseline11` (plaintext + query sum + body echo), `/json`,
+//! `/upload` (chunked + streaming multipart), confined `/static/*`, `/db`, and `/queries`
+//! (`zed/lib/net/http_arena_endpoints.zed`, `PortCaps = []`).
+
+import net.http1_multipart.{http1_extract_boundary, http1_parse_multipart, http1_stream_upload_stats};
+
+import net.http_types.{
+  ByteSpan,
+  HttpHeader,
+  HttpResponse,
+  QueryParam,
+  http_append_bytes,
+  http_append_int,
+  http_bytes_eq_str,
+  http_bytes_starts_with,
+  http_parse_int_bytes,
+  http_parse_query,
+  http_str_bytes,
+};
+
+import net.router.{
+  RouteMatch,
+  RouteParam,
+  Router,
+  StaticEntry,
+  http_compress_response,
+  json_append_kv_int,
+  json_encode_db_row,
+  json_encode_message,
+  router_add,
+  router_match,
+  static_etag,
+  static_serve,
+};
+
+/// Deterministic in-memory HttpArena database table (`id: 1..=rows.len -> randomNumber`).
+struct ArenaDb { rows: [int] = [] }
+
+/// Pre-seeded deterministic `ArenaDb` of [count] rows (`randomNumber` in `1..=10000`).
+arena_db_new(count: int) -> ArenaDb {
+  n = if count < 1 then 1 else count;
+  rows = loop i {
+    initial seed = 2463534242;
+    initial .out: [int] = [];
+    while i < n;
+    ns = bitAnd(seed * 1103515245 + 12345, 2147483647);
+    out' = out.push(ns mod 10000 + 1);
+    seed' = ns;
+  }.out;
+  ArenaDb(rows:)
+}
+
+/// Queries a single deterministic row by 1-based [id] in [db].
+arena_db_get(db: ArenaDb, id: int) -> int {
+  n = db.rows.len;
+  if n == 0 { 0 } else {
+    idx = if id <= 0 then 0 else (id - 1) mod n;
+    db.rows[idx] else #outOfBounds -> 0
+  }
+}
+
+/// Builds one confined `StaticEntry` with precomputed strong `ETag` from [path], [ctype], and [text].
+local arena_static_entry(path: Utf8String, ctype: Utf8String, text: Utf8String) -> StaticEntry {
+  body = http_str_bytes(text);
+  StaticEntry(path: http_str_bytes(path), content_type: http_str_bytes(ctype), body:, etag: static_etag(body))
+}
+
+/// Builds the confined static virtual root used by `/static/*path`.
+arena_static_files() -> [StaticEntry] = [
+  arena_static_entry("/index.html", "text/html; charset=utf-8", "<!doctype html><h1>Zed HttpArena</h1>"),
+  arena_static_entry("/app.js", "application/javascript; charset=utf-8", "export const ok = true;"),
+  arena_static_entry("/style.css", "text/css; charset=utf-8", "body{margin:0}"),
+  arena_static_entry("/data.json", "application/json", "{\"arena\":\"zed\"}"),
+];
+
+/// Builds the canonical deterministic radix router for all HttpArena benchmark endpoints.
+arena_router() -> Router {
+  r0 = router_add(router_add(Router(), 0, "/baseline11", 1), 1, "/baseline11", 1);
+  r1 = router_add(router_add(r0, 0, "/json", 2), 1, "/upload", 3);
+  r2 = router_add(router_add(r1, 0, "/static/*path", 4), 0, "/db", 5);
+  router_add(router_add(r2, 0, "/db/:id", 5), 0, "/queries", 6)
+}
+
+/// Builds a typed `HttpResponse` with `content-type` [ctype] and [body].
+arena_resp(status: int, keep_alive: bool, ctype: [int], body: [int]) -> HttpResponse = HttpResponse(
+  status:,
+  keep_alive:,
+  headers: [HttpHeader(name: http_str_bytes("content-type"), value: ctype)],
+  body:,
+);
+
+/// Handles `/baseline11` (plaintext + query integer sum + POST body echo).
+local arena_handle_baseline(query_raw: [int], body: [int], keep_alive: bool) -> HttpResponse {
+  ct = http_str_bytes("text/plain; charset=utf-8");
+  match http_parse_query(query_raw, ByteSpan(off: 0, len: query_raw.len)) {
+    #badRequest -> arena_resp(400, keep_alive, ct, http_str_bytes("bad query")),
+    params -> {
+      qs = loop i {
+        initial .sum = 0;
+        initial .cnt = 0;
+        while i < params.len;
+        p = params[i] else #outOfBounds -> QueryParam();
+        (add_s, add_c) = match http_parse_int_bytes(p.value) { #badRequest -> (0, 0), v -> (v, 1) };
+        sum' = sum + add_s;
+        cnt' = cnt + add_c;
+      };
+      out_body = if qs.cnt > 0 && body.len > 0 {
+        http_append_bytes(http_append_int(http_str_bytes("sum="), qs.sum).push(58), body)
+      } else if qs.cnt > 0 { http_append_int(http_str_bytes("sum="), qs.sum) } else if body.len > 0 {
+        body
+      } else { http_str_bytes("Hello, World!") };
+      arena_resp(200, keep_alive, ct, out_body)
+    },
+  }
+}
+
+/// Handles `/upload` for chunked raw payloads and `multipart/form-data` streaming uploads.
+local arena_handle_upload(ct_bytes: [int], body: [int], keep_alive: bool) -> HttpResponse {
+  (err, parts) = if ct_bytes.len > 0 && http_bytes_starts_with(ct_bytes, "multipart/form-data", true) {
+    match http1_extract_boundary(ct_bytes, ByteSpan(off: 0, len: ct_bytes.len)) {
+      #badRequest -> (1, []),
+      bnd -> match http1_parse_multipart(body, bnd, 64) {
+        #badRequest -> (1, []),
+        #payloadTooLarge -> (2, []),
+        ps -> (0, ps),
+      },
+    }
+  } else { (0, []) };
+  if err != 0 {
+    arena_resp(
+      if err == 2 then 413 else 400,
+      keep_alive,
+      http_str_bytes("text/plain; charset=utf-8"),
+      http_str_bytes("upload rejected"),
+    )
+  } else {
+    st = http1_stream_upload_stats(body, parts);
+    j0 = json_append_kv_int([123], "bytes", st.total_bytes, true);
+    j1 = json_append_kv_int(j0, "sum", st.byte_sum, false);
+    j2 = json_append_kv_int(j1, "crc32", st.crc32, false);
+    jb = json_append_kv_int(j2, "parts", st.part_count, false).push(125);
+    arena_resp(200, keep_alive, http_str_bytes("application/json"), jb)
+  }
+}
+
+/// Handles `/db`, `/db/:id`, and `/queries` deterministic DB single-query and multi-query endpoints.
+local arena_handle_db(db: ArenaDb, rm: RouteMatch, query_raw: [int], keep_alive: bool) -> HttpResponse {
+  multi = rm.handler_id == 6;
+  ct_json = http_str_bytes("application/json");
+  params: [QueryParam] = http_parse_query(query_raw, ByteSpan(off: 0, len: query_raw.len))
+    else #badRequest -> [];
+  p_id = if rm.params.len > 0 {
+    http_parse_int_bytes((rm.params[0] else #outOfBounds -> RouteParam()).value) else #badRequest -> 1
+  } else { 1 };
+  q_vals = loop i {
+    initial .id = p_id;
+    initial .cnt = 1;
+    while i < params.len;
+    p = params[i] else #outOfBounds -> QueryParam();
+    if http_bytes_eq_str(p.key, "id", false) {
+      id' = http_parse_int_bytes(p.value) else #badRequest -> id;
+    } else if http_bytes_eq_str(p.key, "queries", false) {
+      cnt' = http_parse_int_bytes(p.value) else #badRequest -> 1;
+    };
+  };
+  if !multi {
+    rid = if q_vals.id < 1 then 1 else q_vals.id;
+    arena_resp(200, keep_alive, ct_json, json_encode_db_row(rid, arena_db_get(db, rid)))
+  } else {
+    cnt = if q_vals.cnt < 1 then 1 else if q_vals.cnt > 500 then 500 else q_vals.cnt;
+    dlen = db.rows.len;
+    n: int[1..] = if dlen > 0 then dlen else 1;
+    arr = loop i {
+      initial .out: [int] = [91];
+      while i < cnt;
+      rid = (q_vals.id + i - 1) mod n + 1;
+      row = json_encode_db_row(rid, arena_db_get(db, rid));
+      p0 = if i > 0 then out.push(44) else out;
+      out' = http_append_bytes(p0, row);
+    }.out.push(93);
+    arena_resp(200, keep_alive, ct_json, arr)
+  }
+}
+
+/// Dispatches a matched core route (`1=/baseline11, 2=/json, 5=/db, 6=/queries`).
+local arena_core_rm(
+  db: ArenaDb,
+  rm: RouteMatch,
+  query: [int],
+  body: [int],
+  keep_alive: bool,
+) -> HttpResponse = match rm.handler_id {
+  1 -> arena_handle_baseline(query, body, keep_alive),
+  2 -> arena_resp(200, keep_alive, http_str_bytes("application/json"), json_encode_message("Hello, World!")),
+  (5 | 6) -> arena_handle_db(db, rm, query, keep_alive),
+  _ -> arena_resp(404, keep_alive, http_str_bytes("text/plain; charset=utf-8"), http_str_bytes("not found")),
+};
+
+/// Dispatches core dynamic HttpArena endpoints (`/baseline11`, `/json`, `/db`, `/queries`).
+arena_dispatch_core(
+  router: Router,
+  db: ArenaDb,
+  method_id: int,
+  path: [int],
+  query: [int],
+  body: [int],
+  keep_alive: bool,
+) -> HttpResponse {
+  ct_txt = http_str_bytes("text/plain; charset=utf-8");
+  if !(method_id is int[0..=7]) {
+    arena_resp(405, keep_alive, ct_txt, http_str_bytes("method not allowed"))
+  } else {
+    match router_match(router, method_id, path) {
+      #notFound -> arena_resp(404, keep_alive, ct_txt, http_str_bytes("not found")),
+      #methodNotAllowed -> arena_resp(405, keep_alive, ct_txt, http_str_bytes("method not allowed")),
+      rm -> arena_core_rm(db, rm, query, body, keep_alive),
+    }
+  }
+}
+
+/// Full HTTP/1.1 HttpArena dispatcher adding `/upload`, confined `/static/*`, and gzip/deflate compression.
+arena_dispatch_http(
+  router: Router,
+  files: [StaticEntry],
+  db: ArenaDb,
+  method_id: int,
+  path: [int],
+  query: [int],
+  content_type: [int],
+  if_none_match: [int],
+  accept_encoding: [int],
+  body: [int],
+  keep_alive: bool,
+) -> HttpResponse {
+  ct_txt = http_str_bytes("text/plain; charset=utf-8");
+  raw_resp = if !(method_id is int[0..=7]) {
+    arena_resp(405, keep_alive, ct_txt, http_str_bytes("method not allowed"))
+  } else {
+    match router_match(router, method_id, path) {
+      #notFound -> arena_resp(404, keep_alive, ct_txt, http_str_bytes("not found")),
+      #methodNotAllowed -> arena_resp(405, keep_alive, ct_txt, http_str_bytes("method not allowed")),
+      rm -> match rm.handler_id {
+        3 -> arena_handle_upload(content_type, body, keep_alive),
+        4 -> match static_serve(files, rm.wildcard, if_none_match) {
+          #forbidden -> arena_resp(403, keep_alive, ct_txt, http_str_bytes("forbidden")),
+          #notFound -> arena_resp(404, keep_alive, ct_txt, http_str_bytes("not found")),
+          sr -> sr with { keep_alive = keep_alive },
+        },
+        _ -> arena_core_rm(db, rm, query, body, keep_alive),
+      },
+    }
+  };
+  if accept_encoding.len > 0 && raw_resp.status == 200 && raw_resp.body.len > 0 {
+    http_compress_response(raw_resp, accept_encoding)
+  } else { raw_resp }
+}

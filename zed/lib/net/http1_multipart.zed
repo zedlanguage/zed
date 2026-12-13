@@ -1,0 +1,195 @@
+//! Streaming RFC 2046 / RFC 7578 `multipart/form-data` boundary extractor, zero-copy part parser, and
+//! streaming upload digest/sum calculator (`zed/lib/net/http1_multipart.zed`, `PortCaps = []`).
+
+import net.http_types.{
+  ByteSpan,
+  HttpUploadStats,
+  MultipartPart,
+  http_append_bytes,
+  http_crc32_table,
+  http_crc32_update,
+  http_find_crlf,
+  http_kmp_find,
+  http_span_eq_str,
+  http_str_bytes,
+  http_trim_left,
+  http_trim_right,
+};
+
+/// Internal header parse state for one multipart part.
+local struct MpPartHdrs {
+  next_pos: int = 0,
+  name: [int] = [],
+  filename: [int] = [],
+  content_type: [int] = [],
+  ok: bool = false,
+}
+
+/// Parses a quoted parameter `key="value"` inside a part header line `[start, end)`.
+local mp_extract_quoted(buf: [int], start: int, end: int, key_eq: [int]) -> [int] {
+  idx = http_kmp_find(buf, ByteSpan(off: start, len: end - start), key_eq);
+  if idx < 0 { [] } else {
+    s = idx + key_eq.len;
+    e = loop {
+      initial .p = s;
+      while p < end && (buf[p] else #outOfBounds -> 0) != 34;
+      p' = p + 1;
+    }.p;
+    buf.slice(s, e)
+  }
+}
+
+/// Parses part headers starting at [start] up to the blank CRLF separator.
+local mp_parse_part_headers(body: [int], start: int) -> MpPartHdrs {
+  lp = loop {
+    initial .hp = start;
+    initial .name: [int] = [];
+    initial .fname: [int] = [];
+    initial .ctype: [int] = [];
+    initial .hdone = false;
+    initial .herr = false;
+    while !hdone && !herr;
+    le = http_find_crlf(body, hp, body.len);
+    if le < 0 {
+      herr' = true;
+    } else if le == hp {
+      hdone' = true;
+      hp' = le + 2;
+    } else {
+      col = loop {
+        initial .p = hp;
+        while p < le && (body[p] else #outOfBounds -> 0) != 58;
+        p' = p + 1;
+      }.p;
+      nsp = ByteSpan(off: hp, len: col - hp);
+      if http_span_eq_str(body, nsp, "content-disposition", true) {
+        name' = mp_extract_quoted(body, col + 1, le, http_str_bytes("name=\""));
+        fname' = mp_extract_quoted(body, col + 1, le, http_str_bytes("filename=\""));
+      } else if http_span_eq_str(body, nsp, "content-type", true) {
+        vs = http_trim_left(body, col + 1, le);
+        ve = http_trim_right(body, vs, le);
+        ctype' = body.slice(vs, ve);
+      };
+      hp' = le + 2;
+    };
+  };
+  MpPartHdrs(
+    next_pos: lp.hp,
+    name: lp.name,
+    filename: lp.fname,
+    content_type: lp.ctype,
+    ok: lp.hdone && !lp.herr,
+  )
+}
+
+/// Extracts the RFC 2046 multipart boundary from a `Content-Type` header span [ct].
+http1_extract_boundary(raw: [int], ct: ByteSpan) -> [int] | #badRequest {
+  end = ct.off + ct.len;
+  pre = "multipart/form-data";
+  if ct.len < pre.byte_len || !http_span_eq_str(raw, ByteSpan(off: ct.off, len: pre.byte_len), pre, true) {
+    #badRequest
+  } else {
+    key = http_str_bytes("boundary=");
+    idx = http_kmp_find(raw, ct, key);
+    if idx < 0 { #badRequest } else {
+      vs = idx + key.len;
+      quoted = vs < end && (raw[vs] else #outOfBounds -> 0) == 34;
+      s = if quoted then vs + 1 else vs;
+      ve = loop {
+        initial .p = s;
+        while p < end
+          && (if quoted then (raw[p] else #outOfBounds -> 0) != 34 else !((raw[p]
+            else #outOfBounds -> 0) is int[9, 32, 59]));
+        p' = p + 1;
+      }.p;
+      blen = ve - s;
+      if blen < 1 || blen > 70 { #badRequest } else { raw.slice(s, ve) }
+    }
+  }
+}
+
+/// Parses streaming `multipart/form-data` [body] with [boundary] into zero-copy `MultipartPart` slices.
+http1_parse_multipart(body: [int], boundary: [int], max_parts: int) -> [MultipartPart]
+  | #badRequest
+  | #payloadTooLarge {
+  delim = http_append_bytes([45, 45], boundary);
+  first = http_kmp_find(body, ByteSpan(off: 0, len: body.len), delim);
+  if boundary.len == 0 || first < 0 { #badRequest } else {
+    lp = loop {
+      initial pos = first + delim.len;
+      initial .parts: [MultipartPart] = [];
+      initial .done = false;
+      initial .err = 0;
+      while !done && err == 0;
+      b0 = body[pos] else #outOfBounds -> -1;
+      b1 = body[pos + 1] else #outOfBounds -> -1;
+      if b0 == 45 && b1 == 45 {
+        done' = true;
+      } else if b0 != 13 || b1 != 10 {
+        err' = 1;
+      } else if parts.len >= max_parts {
+        err' = 2;
+      } else {
+        hdr = mp_parse_part_headers(body, pos + 2);
+        if !hdr.ok {
+          err' = 1;
+        } else {
+          nxt = http_kmp_find(body, ByteSpan(off: hdr.next_pos, len: body.len - hdr.next_pos), delim);
+          if nxt < hdr.next_pos + 2
+            || (body[nxt - 2] else #outOfBounds -> 0) != 13
+            || (body[nxt - 1] else #outOfBounds -> 0) != 10 {
+            err' = 1;
+          } else {
+            parts' = parts.push(
+              MultipartPart(
+                name: hdr.name,
+                filename: hdr.filename,
+                content_type: hdr.content_type,
+                body_off: hdr.next_pos,
+                body_len: nxt - 2 - hdr.next_pos,
+              ),
+            );
+            pos' = nxt + delim.len;
+          };
+        };
+      };
+    };
+    if lp.err == 1 then #badRequest else if lp.err == 2 then #payloadTooLarge else lp.parts
+  }
+}
+
+/// Computes streaming byte count, byte sum, and IEEE CRC-32 across zero-copy multipart [parts] or raw [body].
+http1_stream_upload_stats(body: [int], parts: [MultipartPart]) -> HttpUploadStats {
+  tbl = http_crc32_table();
+  if parts.len == 0 {
+    sum = loop i {
+      initial .s = 0;
+      while i < body.len;
+      s' = s + bitAnd(body[i] else #outOfBounds -> 0, 0xFF);
+    }.s;
+    crc = bitXor(http_crc32_update(tbl, 4294967295, body, 0, body.len), 4294967295);
+    HttpUploadStats(total_bytes: body.len, byte_sum: sum, crc32: crc, part_count: 1)
+  } else {
+    lp = loop i {
+      initial .tot = 0;
+      initial .sum = 0;
+      initial .crc = 4294967295;
+      while i < parts.len;
+      pt = parts[i] else #outOfBounds -> MultipartPart();
+      p_sum = loop j {
+        initial .s = 0;
+        while j < pt.body_len;
+        s' = s + bitAnd(body[pt.body_off + j] else #outOfBounds -> 0, 0xFF);
+      }.s;
+      tot' = tot + pt.body_len;
+      sum' = sum + p_sum;
+      crc' = http_crc32_update(tbl, crc, body, pt.body_off, pt.body_len);
+    };
+    HttpUploadStats(
+      total_bytes: lp.tot,
+      byte_sum: lp.sum,
+      crc32: bitXor(lp.crc, 4294967295),
+      part_count: parts.len,
+    )
+  }
+}

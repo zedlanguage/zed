@@ -1,0 +1,374 @@
+//! RFC 6455 WebSocket handshake (FIPS 180-4 SHA-1 + RFC 4648 Base64 `Sec-WebSocket-Accept`), masked/unmasked
+//! binary/text/control frame codec (7/16/64-bit lengths), and deterministic room broadcast fan-out
+//! (`zed/lib/net/websocket.zed`, `PortCaps = []`).
+
+import net.http1.{http1_find_header};
+
+import net.http_types.{
+  ByteSpan,
+  HttpRequestView,
+  http_append_bytes,
+  http_append_str,
+  http_kmp_find,
+  http_lower_byte,
+  http_span_eq_str,
+  http_str_bytes,
+};
+
+/// RFC 6455 WebSocket frame opcodes.
+WS_CONT = 0;
+
+WS_TEXT = 1;
+
+WS_BINARY = 2;
+
+WS_CLOSE = 8;
+
+WS_PING = 9;
+
+WS_PONG = 10;
+
+/// Parsed or outbound RFC 6455 WebSocket frame.
+struct WsFrame {
+  fin: bool = true,
+  opcode: int = 1,
+  masked: bool = false,
+  mask_key: [int] = [],
+  payload: [int] = [],
+}
+
+/// Decoded WebSocket frame paired with next byte offset [next_off].
+struct WsDecodeOut { frame: WsFrame, next_off: int = 0 }
+
+/// Deterministic chat/broadcast room tracking sorted [member_ids] and monotonic message [seq].
+struct WsRoom { room_id: int = 0, member_ids: [int] = [], seq: int = 0 }
+
+/// Single targeted WebSocket frame delivery produced by room broadcast fan-out.
+struct WsDelivery { client_id: int = 0, frame: [int] = [] }
+
+/// Result of broadcasting to a [WsRoom]: incremented [room] and ordered [deliveries].
+struct WsBroadcastOut { room: WsRoom, deliveries: [WsDelivery] = [] }
+
+/// Adds two 32-bit unsigned words modulo 2^32.
+local ws_u32_add(a: int, b: int) -> int = bitAnd(a + b, 4294967295);
+
+/// Rotates 32-bit unsigned word [x] left by [r] (`1..=31`) bits.
+local ws_u32_rotl(x: int, r: int[1..=31]) -> int {
+  v = bitAnd(x, 4294967295);
+  sr: int[1..=31] = 32 - r;
+  bitAnd(bitOr(shl(v, r), shr(v, sr)), 4294967295)
+}
+
+/// Pads [msg] to a multiple of 64 bytes per FIPS 180-4 SHA-1.
+local ws_sha1_pad(msg: [int]) -> [int] {
+  mlen = msg.len;
+  bit_len = mlen * 8;
+  rem = (mlen + 1) mod 64;
+  zpad = if rem <= 56 then 56 - rem else 120 - rem;
+  total = mlen + 1 + zpad + 8;
+  for i in 0..<total {
+    if i < mlen { bitAnd(msg[i] else #outOfBounds -> 0, 255) } else if i == mlen { 0x80 } else if i
+      < mlen + 1 + zpad { 0 } else {
+      sh_raw = (7 - (i - (mlen + 1 + zpad))) * 8;
+      sh: int[0..=56] = if sh_raw is int[0..=56] then sh_raw else 0;
+      bitAnd(shr(bit_len, sh), 255)
+    }
+  }
+}
+
+/// Compresses one 64-byte SHA-1 block at [base] in [padded] into 5-word state [st].
+local ws_sha1_compress(st: [int], padded: [int], base: int) -> [int] {
+  w16 = for i in 0..<16 {
+    p = base + i * 4;
+    shl(bitAnd(padded[p] else #outOfBounds -> 0, 255), 24)
+      + shl(bitAnd(padded[p + 1] else #outOfBounds -> 0, 255), 16)
+      + shl(bitAnd(padded[p + 2] else #outOfBounds -> 0, 255), 8)
+      + bitAnd(padded[p + 3] else #outOfBounds -> 0, 255)
+  };
+  w = loop t {
+    initial .acc = w16;
+    while t < 64;
+    i = t + 16;
+    x = bitXor(
+      bitXor(acc[i - 3] else #outOfBounds -> 0, acc[i - 8] else #outOfBounds -> 0),
+      bitXor(acc[i - 14] else #outOfBounds -> 0, acc[i - 16] else #outOfBounds -> 0),
+    );
+    acc' = acc.push(ws_u32_rotl(x, 1));
+  }.acc;
+  h0 = st[0] else #outOfBounds -> 0;
+  h1 = st[1] else #outOfBounds -> 0;
+  h2 = st[2] else #outOfBounds -> 0;
+  h3 = st[3] else #outOfBounds -> 0;
+  h4 = st[4] else #outOfBounds -> 0;
+  lp = loop t {
+    initial .a = h0;
+    initial .b = h1;
+    initial .c = h2;
+    initial .d = h3;
+    initial .e = h4;
+    while t < 80;
+    (f, k) = if t < 20 { (bitOr(bitAnd(b, c), bitAnd(bitXor(b, 4294967295), d)), 0x5A827999) } else if t
+      < 40 { (bitXor(bitXor(b, c), d), 0x6ED9EBA1) } else if t < 60 {
+      (bitOr(bitOr(bitAnd(b, c), bitAnd(b, d)), bitAnd(c, d)), 0x8F1BBCDC)
+    } else { (bitXor(bitXor(b, c), d), 0xCA62C1D6) };
+    wt = w[t] else #outOfBounds -> 0;
+    tmp = ws_u32_add(ws_u32_add(ws_u32_rotl(a, 5), f), ws_u32_add(ws_u32_add(e, k), wt));
+    e' = d;
+    d' = c;
+    c' = ws_u32_rotl(b, 30);
+    b' = a;
+    a' = tmp;
+  };
+  [
+    ws_u32_add(h0, lp.a),
+    ws_u32_add(h1, lp.b),
+    ws_u32_add(h2, lp.c),
+    ws_u32_add(h3, lp.d),
+    ws_u32_add(h4, lp.e),
+  ]
+}
+
+/// Computes the 20-byte FIPS 180-4 SHA-1 digest of [msg] (required by RFC 6455 §4.2.2).
+ws_sha1(msg: [int]) -> [int] {
+  padded = ws_sha1_pad(msg);
+  blocks = padded.len div 64;
+  fin = loop b {
+    initial .st = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    while b < blocks;
+    st' = ws_sha1_compress(st, padded, b * 64);
+  }.st;
+  for i in 0..<20 {
+    word = fin[i div 4] else #outOfBounds -> 0;
+    sh_raw = (3 - i mod 4) * 8;
+    sh: int[0..=24] = if sh_raw is int[0..=24] then sh_raw else 0;
+    bitAnd(shr(word, sh), 255)
+  }
+}
+
+/// Maps 6-bit Base64 index [v] (`0..=63`) to its RFC 4648 ASCII byte.
+local ws_b64_char(v: int[0..=63]) -> int = if v < 26 { 65 + v } else if v < 52 { 71 + v } else if v < 62 {
+  v - 4
+} else if v == 62 { 43 } else { 47 };
+
+/// Encodes octet vector [data] into RFC 4648 padded Base64 ASCII bytes.
+ws_base64_encode(data: [int]) -> [int] {
+  n = data.len;
+  loop {
+    initial pos = 0;
+    initial .out: [int] = [];
+    while pos < n;
+    b0 = bitAnd(data[pos] else #outOfBounds -> 0, 255);
+    has1 = pos + 1 < n;
+    has2 = pos + 2 < n;
+    b1 = if has1 then bitAnd(data[pos + 1] else #outOfBounds -> 0, 255) else 0;
+    b2 = if has2 then bitAnd(data[pos + 2] else #outOfBounds -> 0, 255) else 0;
+    v0: int[0..=63] = shr(b0, 2);
+    v1: int[0..=63] = bitOr(shl(bitAnd(b0, 3), 4), shr(b1, 4));
+    v2: int[0..=63] = bitOr(shl(bitAnd(b1, 15), 2), shr(b2, 6));
+    v3: int[0..=63] = bitAnd(b2, 63);
+    c0 = ws_b64_char(v0);
+    c1 = ws_b64_char(v1);
+    c2 = if has1 then ws_b64_char(v2) else 61;
+    c3 = if has2 then ws_b64_char(v3) else 61;
+    out' = out.push(c0).push(c1).push(c2).push(c3);
+    pos' = pos + 3;
+  }.out
+}
+
+/// Computes RFC 6455 §4.2.2 `Sec-WebSocket-Accept` from [client_key] (`Base64(SHA-1(key || GUID))`).
+ws_accept_key(client_key: [int]) -> [int] = ws_base64_encode(
+  ws_sha1(http_append_str(client_key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")),
+);
+
+/// Validates an RFC 6455 HTTP/1.1 Upgrade request [req] in [raw] and builds the `101` handshake response.
+ws_handshake_response(raw: [int], req: HttpRequestView) -> [int] | #badRequest {
+  is_get = http_span_eq_str(raw, req.method, "GET", false);
+  upg = http1_find_header(raw, req, "upgrade") else #notFound -> ByteSpan();
+  conn = http1_find_header(raw, req, "connection") else #notFound -> ByteSpan();
+  ver = http1_find_header(raw, req, "sec-websocket-version") else #notFound -> ByteSpan();
+  key = http1_find_header(raw, req, "sec-websocket-key") else #notFound -> ByteSpan();
+  conn_low = for i in 0..<conn.len { http_lower_byte(raw[conn.off + i] else #outOfBounds -> 0) };
+  has_upg_tok = http_kmp_find(conn_low, ByteSpan(off: 0, len: conn_low.len), http_str_bytes("upgrade")) >= 0;
+  if !is_get
+    || !http_span_eq_str(raw, upg, "websocket", true)
+    || !has_upg_tok
+    || !http_span_eq_str(raw, ver, "13", false)
+    || key.len != 24 { #badRequest } else {
+    acc = ws_accept_key(raw.slice(key.off, key.off + key.len));
+    p0 = http_append_str(
+      [],
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+    );
+    http_append_str(http_append_bytes(p0, acc), "\r\n\r\n")
+  }
+}
+
+/// Returns `true` iff [op] is a defined RFC 6455 opcode (`0, 1, 2, 8, 9, 10`).
+local ws_valid_opcode(op: int) -> bool = op is int[0..=2, 8..=10];
+
+/// Encodes one RFC 6455 WebSocket frame supporting 7-bit, 16-bit, and 64-bit lengths and masking.
+ws_encode_frame(fin: bool, opcode: int, masked: bool, mask_key: [int], payload: [int]) -> [int]
+  | #wsProtocolError {
+  plen = payload.len;
+  is_ctrl = opcode >= 8;
+  if !ws_valid_opcode(opcode) || is_ctrl && (!fin || plen > 125) || masked && mask_key.len != 4 {
+    #wsProtocolError
+  } else {
+    b0 = bitOr(if fin then 0x80 else 0, opcode);
+    mbit = if masked then 0x80 else 0;
+    hdr0: [int] = if plen <= 125 { [b0, bitOr(mbit, plen)] } else if plen <= 65535 {
+      [b0, bitOr(mbit, 126), bitAnd(shr(plen, 8), 255), bitAnd(plen, 255)]
+    } else {
+      loop i {
+        initial .h: [int] = [b0, bitOr(mbit, 127)];
+        while i < 8;
+        sh_raw = (7 - i) * 8;
+        sh: int[0..=56] = if sh_raw is int[0..=56] then sh_raw else 0;
+        h' = h.push(bitAnd(shr(plen, sh), 255));
+      }.h
+    };
+    if masked {
+      mk0 = bitAnd(mask_key[0] else #outOfBounds -> 0, 255);
+      mk1 = bitAnd(mask_key[1] else #outOfBounds -> 0, 255);
+      mk2 = bitAnd(mask_key[2] else #outOfBounds -> 0, 255);
+      mk3 = bitAnd(mask_key[3] else #outOfBounds -> 0, 255);
+      hdr1 = hdr0.push(mk0).push(mk1).push(mk2).push(mk3);
+      loop i {
+        initial .out = hdr1;
+        while i < plen;
+        pb = bitAnd(payload[i] else #outOfBounds -> 0, 255);
+        kb = match bitAnd(i, 3) { 0 -> mk0, 1 -> mk1, 2 -> mk2, _ -> mk3 };
+        out' = out.push(bitXor(pb, kb));
+      }.out
+    } else { http_append_bytes(hdr0, payload) }
+  }
+}
+
+/// Decodes one RFC 6455 WebSocket frame starting at [off], enforcing [require_mask] and [max_payload].
+ws_decode_frame(buf: [int], off: int, require_mask: bool, max_payload: int) -> WsDecodeOut
+  | #incomplete
+  | #wsProtocolError
+  | #payloadTooLarge {
+  if off < 0 || off + 2 > buf.len { #incomplete } else {
+    b0 = bitAnd(buf[off] else #outOfBounds -> 0, 255);
+    b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, 255);
+    fin = bitAnd(b0, 0x80) != 0;
+    rsv = bitAnd(b0, 0x70);
+    op = bitAnd(b0, 0x0F);
+    masked = bitAnd(b1, 0x80) != 0;
+    len7 = bitAnd(b1, 0x7F);
+    is_ctrl = op >= 8;
+    if rsv != 0 || !ws_valid_opcode(op) || is_ctrl && (!fin || len7 > 125) || require_mask && !masked {
+      #wsProtocolError
+    } else {
+      (plen, p_off, bad_len) = if len7 <= 125 { (len7, off + 2, 0) } else if len7 == 126 {
+        if off + 4 > buf.len { (0, 0, 1) } else {
+          (
+            shl(bitAnd(buf[off + 2] else #outOfBounds -> 0, 255), 8)
+              + bitAnd(buf[off + 3] else #outOfBounds -> 0, 255),
+            off + 4,
+            0,
+          )
+        }
+      } else if off + 10 > buf.len { (0, 0, 1) } else if bitAnd(buf[off + 2] else #outOfBounds -> 0, 0x80)
+        != 0 { (0, 0, 2) } else {
+        v64 = loop i {
+          initial .v = 0;
+          while i < 8;
+          v' = shl(v, 8) + bitAnd(buf[off + 2 + i] else #outOfBounds -> 0, 255);
+        }.v;
+        (v64, off + 10, 0)
+      };
+      if bad_len == 1 { #incomplete } else if bad_len == 2 { #wsProtocolError } else if plen > max_payload {
+        #payloadTooLarge
+      } else {
+        m_len = if masked then 4 else 0;
+        data_off = p_off + m_len;
+        if data_off + plen > buf.len { #incomplete } else if masked {
+          mk = buf.slice(p_off, p_off + 4);
+          mk0 = bitAnd(mk[0] else #outOfBounds -> 0, 255);
+          mk1 = bitAnd(mk[1] else #outOfBounds -> 0, 255);
+          mk2 = bitAnd(mk[2] else #outOfBounds -> 0, 255);
+          mk3 = bitAnd(mk[3] else #outOfBounds -> 0, 255);
+          pl = for i in 0..<plen {
+            kb = match bitAnd(i, 3) { 0 -> mk0, 1 -> mk1, 2 -> mk2, _ -> mk3 };
+            bitXor(bitAnd(buf[data_off + i] else #outOfBounds -> 0, 255), kb)
+          };
+          WsDecodeOut(
+            frame: WsFrame(fin:, opcode: op, masked: true, mask_key: mk, payload: pl),
+            next_off: data_off + plen,
+          )
+        } else {
+          WsDecodeOut(
+            frame: WsFrame(
+              fin:,
+              opcode: op,
+              masked: false,
+              mask_key: [],
+              payload: buf.slice(data_off, data_off + plen),
+            ),
+            next_off: data_off + plen,
+          )
+        }
+      }
+    }
+  }
+}
+
+/// Builds an unmasked server RFC 6455 `CLOSE` frame with 16-bit status [code] and [reason].
+ws_make_close_frame(code: int, reason: [int]) -> [int] {
+  pl = http_append_bytes([bitAnd(shr(code, 8), 255), bitAnd(code, 255)], reason);
+  ws_encode_frame(true, WS_CLOSE, false, [], pl) else #wsProtocolError -> []
+}
+
+/// Inserts [client_id] into [room] maintaining canonical sorted order without duplicates.
+ws_room_join(room: WsRoom, client_id: int) -> WsRoom {
+  lp = loop i {
+    initial .out: [int] = [];
+    initial .inserted = false;
+    while i < room.member_ids.len;
+    cid = room.member_ids[i] else #outOfBounds -> 0;
+    if !inserted && client_id < cid {
+      out' = out.push(client_id).push(cid);
+      inserted' = true;
+    } else if cid == client_id {
+      out' = out.push(cid);
+      inserted' = true;
+    } else {
+      out' = out.push(cid);
+    };
+  };
+  fin = if lp.inserted then lp.out else lp.out.push(client_id);
+  room with { member_ids = fin }
+}
+
+/// Removes [client_id] from [room] while preserving deterministic ascending member order.
+ws_room_leave(room: WsRoom, client_id: int) -> WsRoom {
+  fin = loop i {
+    initial .out: [int] = [];
+    while i < room.member_ids.len;
+    cid = room.member_ids[i] else #outOfBounds -> 0;
+    out' = if cid == client_id then out else out.push(cid);
+  }.out;
+  room with { member_ids = fin }
+}
+
+/// Encodes one server frame and deterministically fans it out to members of [room] in sorted ID order.
+ws_room_broadcast(
+  room: WsRoom,
+  sender_id: int,
+  opcode: int,
+  payload: [int],
+  include_sender: bool,
+) -> WsBroadcastOut {
+  wire = ws_encode_frame(true, opcode, false, [], payload) else #wsProtocolError -> [];
+  delivs = loop i {
+    initial .out: [WsDelivery] = [];
+    while i < room.member_ids.len;
+    cid = room.member_ids[i] else #outOfBounds -> 0;
+    out' = if include_sender || cid != sender_id then out.push(
+      WsDelivery(client_id: cid, frame: wire),
+    ) else out;
+  }.out;
+  WsBroadcastOut(room: room with { seq = room.seq + 1 }, deliveries: delivs)
+}

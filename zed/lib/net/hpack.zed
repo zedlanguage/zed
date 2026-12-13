@@ -1,0 +1,361 @@
+//! Full RFC 7541 HPACK header compression codec with all 61 static-table entries, O(1)-insert FIFO dynamic
+//! table with eviction, and canonical Appendix B Huffman coding (`zed/lib/net/hpack.zed`, `PortCaps = []`).
+
+import net.hpack_huffman.{
+  HpackHuffTable,
+  hpack_decode_int,
+  hpack_encode_int,
+  hpack_huff_decode_with,
+  hpack_huff_encode_with,
+  hpack_huff_table,
+};
+
+import net.http_types.{HttpHeader, http_append_bytes, http_bytes_eq, http_bytes_eq_str, http_str_bytes};
+
+/// Stateful HPACK encoder/decoder context carrying dynamic table and prebuilt Huffman table.
+struct HpackContext {
+  max_protocol_size: int = 4096,
+  max_size: int = 4096,
+  cur_size: int = 0,
+  dyn_head: int = 0,
+  dyn: [HttpHeader] = [],
+  huff: HpackHuffTable = HpackHuffTable(),
+}
+
+/// Output of HPACK header block encoding: updated [ctx] and encoded [wire] bytes.
+struct HpackEncodeOut { ctx: HpackContext, wire: [int] = [] }
+
+/// Output of HPACK header block decoding: updated [ctx] and decoded [headers].
+struct HpackDecodeOut { ctx: HpackContext, headers: [HttpHeader] = [] }
+
+/// Internal decoded string literal paired with next byte offset.
+local struct HpackStrOut { value: [int] = [], next_off: int = 0 }
+
+/// Internal table search result (`exact_idx` > 0 if both match, else `name_idx` > 0 if name matches).
+local struct HpackFindOut { exact_idx: int = 0, name_idx: int = 0 }
+
+/// Initializes an [HpackContext] with RFC 7541 dynamic table limit [max_size] and prebuilt Huffman table.
+hpack_context_new(max_size: int) -> HpackContext {
+  cap = if max_size < 0 then 0 else max_size;
+  HpackContext(
+    max_protocol_size: cap,
+    max_size: cap,
+    cur_size: 0,
+    dyn_head: 0,
+    dyn: [],
+    huff: hpack_huff_table(),
+  )
+}
+
+/// Returns the RFC 7541 Appendix A static-table header name for index [idx] (`1..=61`).
+hpack_static_name(idx: int) -> Utf8String = match idx {
+  1 -> ":authority",
+  2 -> ":method",
+  3 -> ":method",
+  4 -> ":path",
+  5 -> ":path",
+  6 -> ":scheme",
+  7 -> ":scheme",
+  (8..=14) -> ":status",
+  15 -> "accept-charset",
+  16 -> "accept-encoding",
+  17 -> "accept-language",
+  18 -> "accept-ranges",
+  19 -> "accept",
+  20 -> "access-control-allow-origin",
+  21 -> "age",
+  22 -> "allow",
+  23 -> "authorization",
+  24 -> "cache-control",
+  25 -> "content-disposition",
+  26 -> "content-encoding",
+  27 -> "content-language",
+  28 -> "content-length",
+  29 -> "content-location",
+  30 -> "content-range",
+  31 -> "content-type",
+  32 -> "cookie",
+  33 -> "date",
+  34 -> "etag",
+  35 -> "expect",
+  36 -> "expires",
+  37 -> "from",
+  38 -> "host",
+  39 -> "if-match",
+  40 -> "if-modified-since",
+  41 -> "if-none-match",
+  42 -> "if-range",
+  43 -> "if-unmodified-since",
+  44 -> "last-modified",
+  45 -> "link",
+  46 -> "location",
+  47 -> "max-forwards",
+  48 -> "proxy-authenticate",
+  49 -> "proxy-authorization",
+  50 -> "range",
+  51 -> "referer",
+  52 -> "refresh",
+  53 -> "retry-after",
+  54 -> "server",
+  55 -> "set-cookie",
+  56 -> "strict-transport-security",
+  57 -> "transfer-encoding",
+  58 -> "user-agent",
+  59 -> "vary",
+  60 -> "via",
+  61 -> "www-authenticate",
+  _ -> "",
+};
+
+/// Returns the RFC 7541 Appendix A static-table header value for index [idx] (`1..=61`).
+hpack_static_value(idx: int) -> Utf8String = match idx {
+  2 -> "GET",
+  3 -> "POST",
+  4 -> "/",
+  5 -> "/index.html",
+  6 -> "http",
+  7 -> "https",
+  8 -> "200",
+  9 -> "204",
+  10 -> "206",
+  11 -> "304",
+  12 -> "400",
+  13 -> "404",
+  14 -> "500",
+  16 -> "gzip, deflate",
+  _ -> "",
+};
+
+/// Computes RFC 7541 §4.1 entry size (`name.len + value.len + 32`).
+local hp_entry_size(h: HttpHeader) -> int = h.name.len + h.value.len + 32;
+
+/// Evicts oldest dynamic entries from [ctx] until `cur_size <= target`.
+local hp_evict(ctx: HpackContext, target: int) -> HpackContext {
+  lp = loop {
+    initial .head = ctx.dyn_head;
+    initial .sz = ctx.cur_size;
+    while sz > target && head < ctx.dyn.len;
+    e = ctx.dyn[head] else #outOfBounds -> HttpHeader();
+    sz' = sz - hp_entry_size(e);
+    head' = head + 1;
+  };
+  if lp.head >= 64 && lp.head * 2 >= ctx.dyn.len {
+    ctx with { cur_size = lp.sz, dyn_head = 0, dyn = ctx.dyn.slice(lp.head, ctx.dyn.len) }
+  } else { ctx with { cur_size = lp.sz, dyn_head = lp.head } }
+}
+
+/// Inserts header [h] into [ctx]'s dynamic table with RFC 7541 §4.4 eviction rules.
+hpack_dyn_insert(ctx: HpackContext, h: HttpHeader) -> HpackContext {
+  esz = hp_entry_size(h);
+  if esz > ctx.max_size { ctx with { cur_size = 0, dyn_head = 0, dyn = [] } } else {
+    ev = hp_evict(ctx, ctx.max_size - esz);
+    ev with { cur_size = ev.cur_size + esz, dyn = ev.dyn.push(h) }
+  }
+}
+
+/// Resizes [ctx]'s dynamic table limit to [new_size], evicting entries as required.
+hpack_set_max_size(ctx: HpackContext, new_size: int) -> HpackContext {
+  ev = hp_evict(ctx, new_size);
+  ev with { max_size = new_size }
+}
+
+/// Resolves 1-based HPACK table index [idx] across static (`1..=61`) and dynamic (`>= 62`) tables.
+hpack_lookup_index(ctx: HpackContext, idx: int) -> HttpHeader | #hpackError {
+  if idx <= 0 { #hpackError } else if idx <= 61 {
+    HttpHeader(name: http_str_bytes(hpack_static_name(idx)), value: http_str_bytes(hpack_static_value(idx)))
+  } else {
+    k = idx - 62;
+    live = ctx.dyn.len - ctx.dyn_head;
+    if k >= live { #hpackError } else { ctx.dyn[ctx.dyn.len - 1 - k] else #outOfBounds -> HttpHeader() }
+  }
+}
+
+/// Searches static and dynamic tables in [ctx] for an exact or name-only match to [h].
+local hp_find_header(ctx: HpackContext, h: HttpHeader) -> HpackFindOut {
+  st = loop i {
+    initial .ex = 0;
+    initial .nm = 0;
+    while i < 61 && ex == 0;
+    idx = i + 1;
+    if http_bytes_eq_str(h.name, hpack_static_name(idx), false) {
+      nm' = if nm == 0 then idx else nm;
+      if http_bytes_eq_str(h.value, hpack_static_value(idx), false) {
+        ex' = idx;
+      };
+    };
+  };
+  if st.ex > 0 { HpackFindOut(exact_idx: st.ex, name_idx: st.nm) } else {
+    live = ctx.dyn.len - ctx.dyn_head;
+    dy = loop k {
+      initial .ex = 0;
+      initial .nm = st.nm;
+      while k < live && ex == 0;
+      e = ctx.dyn[ctx.dyn.len - 1 - k] else #outOfBounds -> HttpHeader();
+      if http_bytes_eq(h.name, e.name, false) {
+        idx = 62 + k;
+        nm' = if nm == 0 then idx else nm;
+        if http_bytes_eq(h.value, e.value, false) {
+          ex' = idx;
+        };
+      };
+    };
+    HpackFindOut(exact_idx: dy.ex, name_idx: dy.nm)
+  }
+}
+
+/// Encodes one HPACK string literal [raw] onto [dst] using Huffman coding when [use_huffman] is `true`.
+local hp_encode_str(dst: [int], huff: HpackHuffTable, raw: [int], use_huffman: bool) -> [int] {
+  if use_huffman {
+    enc = hpack_huff_encode_with(huff, raw);
+    http_append_bytes(hpack_encode_int(dst, 7, 128, enc.len), enc)
+  } else { http_append_bytes(hpack_encode_int(dst, 7, 0, raw.len), raw) }
+}
+
+/// Decodes one HPACK string literal (raw or Huffman) starting at [off] in [buf].
+local hp_decode_str(buf: [int], off: int, huff: HpackHuffTable) -> HpackStrOut | #hpackError {
+  if off < 0 || off >= buf.len { #hpackError } else {
+    is_huff = bitAnd(buf[off] else #outOfBounds -> 0, 128) != 0;
+    match hpack_decode_int(buf, off, 7) {
+      #hpackError -> #hpackError,
+      lo -> if lo.next_off + lo.value > buf.len { #hpackError } else {
+        raw = buf.slice(lo.next_off, lo.next_off + lo.value);
+        if is_huff {
+          match hpack_huff_decode_with(huff, raw) {
+            #hpackError -> #hpackError,
+            dec -> HpackStrOut(value: dec, next_off: lo.next_off + lo.value),
+          }
+        } else { HpackStrOut(value: raw, next_off: lo.next_off + lo.value) }
+      },
+    }
+  }
+}
+
+/// Encodes [headers] into an RFC 7541 HPACK header block, updating dynamic table in [ctx].
+hpack_encode(ctx: HpackContext, headers: [HttpHeader], use_huffman: bool) -> HpackEncodeOut {
+  lp = loop i {
+    initial .c = ctx;
+    initial .out: [int] = [];
+    while i < headers.len;
+    h = headers[i] else #outOfBounds -> HttpHeader();
+    hit = hp_find_header(c, h);
+    if hit.exact_idx > 0 {
+      out' = hpack_encode_int(out, 7, 128, hit.exact_idx);
+    } else if hit.name_idx > 0 {
+      p0 = hpack_encode_int(out, 6, 64, hit.name_idx);
+      out' = hp_encode_str(p0, c.huff, h.value, use_huffman);
+      c' = hpack_dyn_insert(c, h);
+    } else {
+      p0 = out.push(64);
+      p1 = hp_encode_str(p0, c.huff, h.name, use_huffman);
+      out' = hp_encode_str(p1, c.huff, h.value, use_huffman);
+      c' = hpack_dyn_insert(c, h);
+    };
+  };
+  HpackEncodeOut(ctx: lp.c, wire: lp.out)
+}
+
+/// Decodes a literal HPACK field representation starting at [pos] with [prefix_bits] and [index_entry].
+local hp_decode_literal(
+  ctx: HpackContext,
+  block: [int],
+  pos: int,
+  prefix_bits: int[1..=8],
+  index_entry: bool,
+) -> (HpackContext, HttpHeader, int) | #hpackError {
+  match hpack_decode_int(block, pos, prefix_bits) {
+    #hpackError -> #hpackError,
+    io -> if io.value == 0 {
+      match hp_decode_str(block, io.next_off, ctx.huff) {
+        #hpackError -> #hpackError,
+        ns -> match hp_decode_str(block, ns.next_off, ctx.huff) {
+          #hpackError -> #hpackError,
+          vs -> {
+            hdr = HttpHeader(name: ns.value, value: vs.value);
+            nc = if index_entry then hpack_dyn_insert(ctx, hdr) else ctx;
+            (nc, hdr, vs.next_off)
+          },
+        },
+      }
+    } else {
+      match hpack_lookup_index(ctx, io.value) {
+        #hpackError -> #hpackError,
+        base -> match hp_decode_str(block, io.next_off, ctx.huff) {
+          #hpackError -> #hpackError,
+          vs -> {
+            hdr = HttpHeader(name: base.name, value: vs.value);
+            nc = if index_entry then hpack_dyn_insert(ctx, hdr) else ctx;
+            (nc, hdr, vs.next_off)
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Decodes a single HPACK header representation step starting at [pos], updating [c] and [headers].
+local hp_decode_step(
+  c: HpackContext,
+  block: [int],
+  pos: int,
+  headers: [HttpHeader],
+  seen_hdr: bool,
+  max_headers: int,
+) -> (HpackContext, [HttpHeader], int, bool) | #hpackError {
+  b = bitAnd(block[pos] else #outOfBounds -> 0, 255);
+  if bitAnd(b, 128) != 0 {
+    if headers.len >= max_headers { #hpackError } else {
+      match hpack_decode_int(block, pos, 7) {
+        #hpackError -> #hpackError,
+        io -> match hpack_lookup_index(c, io.value) {
+          #hpackError -> #hpackError,
+          hdr -> (c, headers.push(hdr), io.next_off, true),
+        },
+      }
+    }
+  } else if bitAnd(b, 64) != 0 {
+    if headers.len >= max_headers { #hpackError } else {
+      match hp_decode_literal(c, block, pos, 6, true) {
+        #hpackError -> #hpackError,
+        (nc, hdr, np) -> (nc, headers.push(hdr), np, true),
+      }
+    }
+  } else if bitAnd(b, 32) != 0 {
+    if seen_hdr { #hpackError } else {
+      match hpack_decode_int(block, pos, 5) {
+        #hpackError -> #hpackError,
+        io -> if io.value > c.max_protocol_size { #hpackError } else {
+          (hpack_set_max_size(c, io.value), headers, io.next_off, seen_hdr)
+        },
+      }
+    }
+  } else if headers.len >= max_headers { #hpackError } else {
+    match hp_decode_literal(c, block, pos, 4, false) {
+      #hpackError -> #hpackError,
+      (nc, hdr, np) -> (nc, headers.push(hdr), np, true),
+    }
+  }
+}
+
+/// Decodes an RFC 7541 HPACK header block [block] into up to [max_headers] headers, updating [ctx].
+hpack_decode(ctx: HpackContext, block: [int], max_headers: int) -> HpackDecodeOut | #hpackError {
+  lp = loop {
+    initial pos = 0;
+    initial .c = ctx;
+    initial .headers: [HttpHeader] = [];
+    initial seen_hdr = false;
+    initial .bad = false;
+    while pos < block.len && !bad;
+    match hp_decode_step(c, block, pos, headers, seen_hdr, max_headers) {
+      #hpackError -> {
+        bad' = true;
+      },
+      (nc, nh, np, ns) -> {
+        c' = nc;
+        headers' = nh;
+        pos' = np;
+        seen_hdr' = ns;
+      },
+    };
+  };
+  if lp.bad then #hpackError else HpackDecodeOut(ctx: lp.c, headers: lp.headers)
+}

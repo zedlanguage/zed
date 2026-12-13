@@ -1,0 +1,294 @@
+//! Pure-Zed HttpArena multi-protocol transport facade dispatching HTTP/1.1 (pipelined, keep-alive, chunked,
+//! multipart, gzip), HTTP/2 multiplexed streams, HTTP/3 + QPACK over QUIC, gRPC unary and streaming calls,
+//! and RFC 6455 WebSocket upgrade + room broadcast (`zed/lib/net/http_arena.zed`, `PortCaps = []`).
+
+import net.grpc.{grpc_handle_h2_call};
+
+import net.http1.{
+  http1_find_header,
+  http1_parse_pipeline,
+  http1_parse_request,
+  http1_request_body,
+  http1_serialize_response,
+};
+
+import net.http2.{
+  H2Conn,
+  H2Frame,
+  H2RespFramesOut,
+  H2Stream,
+  h2_conn_step,
+  h2_decode_frame,
+  h2_encode_frame,
+  h2_encode_response,
+  h2_has_preface,
+};
+
+import net.http3.{QpackTable, h3_decode_message_quic, h3_encode_message_quic};
+
+import net.http_arena_endpoints.{
+  ArenaDb,
+  arena_db_new,
+  arena_dispatch_core,
+  arena_dispatch_http,
+  arena_resp,
+  arena_router,
+  arena_static_files,
+};
+
+import net.http_types.{
+  ByteSpan,
+  HttpHeader,
+  HttpLimits,
+  HttpRequestView,
+  http_append_bytes,
+  http_append_uint,
+  http_bytes_eq_str,
+  http_span_eq_str,
+  http_str_bytes,
+};
+
+import net.router.{Router, StaticEntry, router_method_id};
+
+import net.websocket.{
+  WS_BINARY,
+  WS_CLOSE,
+  WS_PING,
+  WS_PONG,
+  WS_TEXT,
+  WsDelivery,
+  WsRoom,
+  ws_decode_frame,
+  ws_encode_frame,
+  ws_handshake_response,
+  ws_make_close_frame,
+  ws_room_broadcast,
+};
+
+/// Result of handling one HTTP/2 or gRPC wire buffer: updated [conn], outbound [wire], and [handled] count.
+struct ArenaH2Out { conn: H2Conn, wire: [int] = [], handled: int = 0 }
+
+/// Result of handling one WebSocket frame inside a room: updated [room], direct [reply], and [broadcasts].
+struct ArenaWsOut { room: WsRoom, reply: [int] = [], broadcasts: [WsDelivery] = [] }
+
+/// Serializes an HTTP/1.1 plain-text error response with [status] and [msg].
+local arena_err_wire(status: int, msg: Utf8String) -> [int] = http1_serialize_response(
+  arena_resp(status, false, http_str_bytes("text/plain; charset=utf-8"), http_str_bytes(msg)),
+  false,
+)
+  else #badRequest -> [];
+
+/// Dispatches one parsed HTTP/1.1 request against the HttpArena router.
+local arena_exec_h1_req(
+  router: Router,
+  files: [StaticEntry],
+  db: ArenaDb,
+  wire: [int],
+  req: HttpRequestView,
+) -> [int] {
+  ct_sp = http1_find_header(wire, req, "content-type") else #notFound -> ByteSpan();
+  inm_sp = http1_find_header(wire, req, "if-none-match") else #notFound -> ByteSpan();
+  ae_sp = http1_find_header(wire, req, "accept-encoding") else #notFound -> ByteSpan();
+  resp = arena_dispatch_http(
+    router,
+    files,
+    db,
+    router_method_id(wire, req.method),
+    wire.slice(req.path.off, req.path.off + req.path.len),
+    wire.slice(req.query.off, req.query.off + req.query.len),
+    wire.slice(ct_sp.off, ct_sp.off + ct_sp.len),
+    wire.slice(inm_sp.off, inm_sp.off + inm_sp.len),
+    wire.slice(ae_sp.off, ae_sp.off + ae_sp.len),
+    http1_request_body(wire, req),
+    req.keep_alive,
+  );
+  http1_serialize_response(resp, false) else #badRequest -> []
+}
+
+/// Handles a single or pipelined HTTP/1.1 connection buffer [wire] under DoS limits [lim].
+arena_handle_http1(router: Router, files: [StaticEntry], db: ArenaDb, wire: [int], lim: HttpLimits) -> [int] {
+  empty_rs: [HttpRequestView] = [];
+  (err_st, reqs) = match http1_parse_pipeline(wire, lim) {
+    #badRequest -> (400, empty_rs),
+    #payloadTooLarge -> (413, empty_rs),
+    #headersTooLarge -> (431, empty_rs),
+    #incomplete -> (400, empty_rs),
+    rs -> (0, rs),
+  };
+  if err_st != 0 { arena_err_wire(err_st, "request rejected") } else {
+    loop i {
+      initial .out: [int] = [];
+      while i < reqs.len;
+      req = reqs[i] else #outOfBounds -> HttpRequestView();
+      out' = http_append_bytes(out, arena_exec_h1_req(router, files, db, wire, req));
+    }.out
+  }
+}
+
+/// Extracts `(method_id, path, query)` from HTTP/2 or HTTP/3 header list [hs].
+local arena_extract_pseudo(hs: [HttpHeader]) -> (int, [int], [int]) {
+  lp = loop i {
+    initial .mid = -1;
+    initial .target: [int] = [];
+    while i < hs.len;
+    h = hs[i] else #outOfBounds -> HttpHeader();
+    if http_bytes_eq_str(h.name, ":method", false) {
+      mid' = router_method_id(h.value, ByteSpan(off: 0, len: h.value.len));
+    } else if http_bytes_eq_str(h.name, ":path", false) {
+      target' = h.value;
+    };
+  };
+  q = loop i {
+    initial .p = -1;
+    while i < lp.target.len && p == -1;
+    p' = if (lp.target[i] else #outOfBounds -> 0) == 63 then i else -1;
+  }.p;
+  (
+    lp.mid,
+    if q >= 0 then lp.target.slice(0, q) else lp.target,
+    if q >= 0 then lp.target.slice(q + 1, lp.target.len) else [],
+  )
+}
+
+/// Generic HTTP/2 multiplexed frame loop invoking [on_stream] for each completed request stream.
+local arena_h2_run(
+  conn: H2Conn,
+  wire: [int],
+  on_stream: (H2Conn, int, H2Stream) -> H2RespFramesOut,
+) -> ArenaH2Out {
+  lp = loop {
+    initial pos = if h2_has_preface(wire, 0) then 24 else 0;
+    initial .c = conn;
+    initial .out: [int] = [];
+    initial .handled = 0;
+    initial .stop = false;
+    while pos < wire.len && !stop;
+    match h2_decode_frame(wire, pos, c.max_frame_size) {
+      (#incomplete | #h2FrameSizeError | #h2ProtocolError) -> {
+        stop' = true;
+      },
+      dec -> match h2_conn_step(c, dec.frame) {
+        (#h2ProtocolError | #h2FlowControlError | #h2StreamClosed | #h2CompressionError) -> {
+          stop' = true;
+        },
+        step -> {
+          o1 = loop j {
+            initial .acc = out;
+            while j < step.replies.len;
+            rf = step.replies[j] else #outOfBounds -> H2Frame();
+            enc = h2_encode_frame(rf, step.conn.max_frame_size)
+              else (#h2FrameSizeError | #h2ProtocolError) -> [];
+            acc' = http_append_bytes(acc, enc);
+          }.acc;
+          if step.ready_stream_id > 0 {
+            slot = step.conn.stream_idx.get(step.ready_stream_id) else #notFound -> -1;
+            st = step.conn.streams[slot] else #outOfBounds -> H2Stream();
+            res = on_stream(step.conn, step.ready_stream_id, st);
+            c' = res.conn;
+            out' = http_append_bytes(o1, res.wire);
+            handled' = handled + 1;
+            pos' = dec.next_off;
+          } else {
+            c' = step.conn;
+            out' = o1;
+            pos' = dec.next_off;
+          };
+        },
+      },
+    };
+  };
+  ArenaH2Out(conn: lp.c, wire: lp.out, handled: lp.handled)
+}
+
+/// Processes multiplexed HTTP/2 request streams in [wire] over `/baseline11`, `/json`, `/db`, `/queries`.
+arena_handle_http2(router: Router, db: ArenaDb, conn: H2Conn, wire: [int]) -> ArenaH2Out = arena_h2_run(
+  conn,
+  wire,
+  (c, sid, st) -> {
+    (mid, path, query) = arena_extract_pseudo(st.headers);
+    hr = arena_dispatch_core(router, db, mid, path, query, st.body, true);
+    h2_encode_response(c, sid, hr.status, hr.headers, hr.body, [])
+  },
+);
+
+/// Processes multiplexed gRPC unary and streaming calls over HTTP/2 frames in [wire].
+arena_handle_grpc(conn: H2Conn, wire: [int], max_msg_bytes: int) -> ArenaH2Out = arena_h2_run(
+  conn,
+  wire,
+  (c, sid, st) -> grpc_handle_h2_call(c, sid, st.headers, st.body, max_msg_bytes),
+);
+
+/// Handles one HTTP/3 + QPACK request inside a QUIC 1-RTT packet [packet_wire] and encodes the reply packet.
+arena_handle_http3(
+  router: Router,
+  db: ArenaDb,
+  tbl: QpackTable,
+  dcid: [int],
+  packet_num: int,
+  packet_wire: [int],
+) -> [int] | #incomplete | #quicProtocolError | #h3FrameError | #qpackError = match h3_decode_message_quic(
+  tbl,
+  packet_wire,
+  dcid.len,
+) {
+  #incomplete -> #incomplete,
+  #quicProtocolError -> #quicProtocolError,
+  #h3FrameError -> #h3FrameError,
+  #qpackError -> #qpackError,
+  msg -> {
+    (mid, path, query) = arena_extract_pseudo(msg.headers);
+    hr = arena_dispatch_core(router, db, mid, path, query, msg.body, true);
+    rh = [HttpHeader(name: http_str_bytes(":status"), value: http_append_uint([], hr.status))].concat(
+      hr.headers,
+    );
+    h3_encode_message_quic(dcid, packet_num, msg.stream_id, tbl, rh, hr.body, true)
+  },
+};
+
+/// Handles an HTTP/1.1 WebSocket RFC 6455 Upgrade handshake request on `/ws`.
+arena_handle_ws_upgrade(wire: [int], lim: HttpLimits) -> [int] = match http1_parse_request(wire, 0, lim) {
+  (#badRequest | #payloadTooLarge | #headersTooLarge | #incomplete) -> arena_err_wire(
+    400,
+    "bad ws handshake",
+  ),
+  req -> if http_span_eq_str(wire, req.path, "/ws", false) {
+    ws_handshake_response(wire, req) else #badRequest -> arena_err_wire(400, "bad ws handshake")
+  } else { arena_err_wire(404, "not found") },
+};
+
+/// Handles one masked client WebSocket frame in [room], responding to control frames or echoing +
+/// broadcasting.
+arena_handle_ws_frame(room: WsRoom, sender_id: int, raw_frame: [int], max_payload: int) -> ArenaWsOut
+  | #incomplete
+  | #wsProtocolError
+  | #payloadTooLarge = match ws_decode_frame(raw_frame, 0, true, max_payload) {
+  #incomplete -> #incomplete,
+  #wsProtocolError -> #wsProtocolError,
+  #payloadTooLarge -> #payloadTooLarge,
+  dec -> {
+    op = dec.frame.opcode;
+    if op == WS_PING {
+      ArenaWsOut(
+        room:,
+        reply: ws_encode_frame(true, WS_PONG, false, [], dec.frame.payload) else #wsProtocolError -> [],
+      )
+    } else if op == WS_CLOSE { ArenaWsOut(room:, reply: ws_make_close_frame(1000, [])) } else if op == WS_TEXT
+      || op == WS_BINARY {
+      echo = ws_encode_frame(true, op, false, [], dec.frame.payload) else #wsProtocolError -> [];
+      bc = ws_room_broadcast(room, sender_id, op, dec.frame.payload, false);
+      ArenaWsOut(room: bc.room, reply: echo, broadcasts: bc.deliveries)
+    } else { ArenaWsOut(room:) }
+  },
+};
+
+/// Standalone smoke entrypoint verifying core HttpArena HTTP/1.1 baseline + JSON routing.
+main() -> int {
+  resp = arena_handle_http1(
+    arena_router(),
+    arena_static_files(),
+    arena_db_new(32),
+    http_str_bytes("GET /baseline11?a=10&b=32 HTTP/1.1\r\nHost: arena.zed\r\n\r\n"),
+    HttpLimits(),
+  );
+  if resp.len > 40 then 1 else 0
+}

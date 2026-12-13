@@ -1,0 +1,493 @@
+//! RFC 9114 HTTP/3 frame codec (`DATA`, `HEADERS`, `SETTINGS`, `GOAWAY`), RFC 9204 QPACK static+dynamic field
+//! section encoder/decoder, and QUIC-stream HTTP/3 message round-trips (`zed/lib/net/http3.zed`,
+//! `PortCaps = []`).
+
+import net.hpack_huffman.{
+  HpackHuffTable,
+  hpack_decode_int,
+  hpack_encode_int,
+  hpack_huff_decode_with,
+  hpack_huff_encode_with,
+  hpack_huff_table,
+};
+
+import net.http_types.{HttpHeader, http_append_bytes, http_bytes_eq, http_str_bytes};
+
+import net.qpack_static.{qpack_static_find, qpack_static_name, qpack_static_value};
+
+import net.quic_frame.{
+  QUIC_FRAME_STREAM,
+  QuicFrame,
+  quic_append_varint,
+  quic_decode_frames,
+  quic_decode_packet,
+  quic_decode_varint,
+  quic_encode_frame,
+  quic_encode_short_packet,
+};
+
+/// RFC 9114 HTTP/3 frame type constants (`DATA`, `HEADERS`, `SETTINGS`, `GOAWAY`).
+H3_DATA = 0x00;
+
+H3_HEADERS = 0x01;
+
+H3_SETTINGS = 0x04;
+
+H3_GOAWAY = 0x07;
+
+/// Decoded or outbound RFC 9114 HTTP/3 frame.
+struct H3Frame { frame_type: int = 0, payload: [int] = [] }
+
+/// Decoded HTTP/3 frame paired with [next_off].
+struct H3FrameOut { frame: H3Frame, next_off: int = 0 }
+
+/// RFC 9114 §7.2.4 HTTP/3 SETTINGS parameters.
+struct H3Settings {
+  qpack_max_table_capacity: int = 0,
+  max_field_section_size: int = 65536,
+  qpack_blocked_streams: int = 0,
+}
+
+/// Stateful RFC 9204 QPACK dynamic table with FIFO eviction and prebuilt Huffman table.
+struct QpackTable {
+  max_capacity: int = 4096,
+  cur_size: int = 0,
+  insert_count: int = 0,
+  dropped_count: int = 0,
+  dyn_head: int = 0,
+  dyn: [HttpHeader] = [],
+  huff: HpackHuffTable = HpackHuffTable(),
+}
+
+/// Result of QPACK field-section encoding: updated [table] and wire [wire] bytes.
+struct QpackEncodeOut { table: QpackTable, wire: [int] = [] }
+
+/// Decoded HTTP/3 request or response extracted from a QUIC packet.
+struct H3QuicMessage { stream_id: int = 0, headers: [HttpHeader] = [], body: [int] = [] }
+
+/// Internal decoded string literal paired with next offset.
+local struct QpStrOut { value: [int] = [], next_off: int = 0 }
+
+/// Initializes an RFC 9204 [QpackTable] with capacity [max_capacity] and prebuilt Huffman table.
+qpack_table_new(max_capacity: int) -> QpackTable = QpackTable(
+  max_capacity: if max_capacity < 0 then 0 else max_capacity,
+  huff: hpack_huff_table(),
+);
+
+/// Encodes one RFC 9114 HTTP/3 frame (`varint type + varint len + payload`).
+h3_encode_frame(frame_type: int, payload: [int]) -> [int] | #h3FrameError {
+  match quic_append_varint([], frame_type) {
+    #quicVarintOverflow -> #h3FrameError,
+    p0 -> match quic_append_varint(p0, payload.len) {
+      #quicVarintOverflow -> #h3FrameError,
+      p1 -> http_append_bytes(p1, payload),
+    },
+  }
+}
+
+/// Decodes one RFC 9114 HTTP/3 frame starting at [off] in [buf].
+h3_decode_frame(buf: [int], off: int) -> H3FrameOut | #incomplete | #h3FrameError {
+  match quic_decode_varint(buf, off) {
+    #incomplete -> #incomplete,
+    tv -> match quic_decode_varint(buf, tv.next_off) {
+      #incomplete -> #incomplete,
+      lv -> if lv.next_off + lv.value > buf.len { #incomplete } else {
+        H3FrameOut(
+          frame: H3Frame(frame_type: tv.value, payload: buf.slice(lv.next_off, lv.next_off + lv.value)),
+          next_off: lv.next_off + lv.value,
+        )
+      },
+    },
+  }
+}
+
+/// Appends one `(id, val)` setting pair onto [dst].
+local h3_append_setting(dst: [int], id: int, val: int) -> [int] {
+  p0 = quic_append_varint(dst, id) else #quicVarintOverflow -> [];
+  quic_append_varint(p0, val) else #quicVarintOverflow -> []
+}
+
+/// Encodes an RFC 9114 `SETTINGS` frame payload from [s].
+h3_encode_settings(s: H3Settings) -> [int] {
+  p0 = h3_append_setting([], 0x01, s.qpack_max_table_capacity);
+  p1 = h3_append_setting(p0, 0x06, s.max_field_section_size);
+  h3_append_setting(p1, 0x07, s.qpack_blocked_streams)
+}
+
+/// Decodes an RFC 9114 `SETTINGS` payload [payload], rejecting HTTP/2 reserved IDs `0x02..=0x05` and
+/// duplicates.
+h3_decode_settings(payload: [int]) -> H3Settings | #h3SettingsError {
+  lp = loop {
+    initial pos = 0;
+    initial .cap = 0;
+    initial .max_fs = 65536;
+    initial .blk = 0;
+    initial seen = 0;
+    initial .bad = false;
+    while pos < payload.len && !bad;
+    match quic_decode_varint(payload, pos) {
+      #incomplete -> {
+        bad' = true;
+      },
+      iv -> match quic_decode_varint(payload, iv.next_off) {
+        #incomplete -> {
+          bad' = true;
+        },
+        vv -> {
+          bit = match iv.value { 0x01 -> 1, 0x06 -> 2, 0x07 -> 4, _ -> 0 };
+          if iv.value is int[0x02..=0x05] || bit != 0 && bitAnd(seen, bit) != 0 {
+            bad' = true;
+          } else {
+            cap' = if iv.value == 0x01 then vv.value else cap;
+            max_fs' = if iv.value == 0x06 then vv.value else max_fs;
+            blk' = if iv.value == 0x07 then vv.value else blk;
+            seen' = bitOr(seen, bit);
+            pos' = vv.next_off;
+          };
+        },
+      },
+    };
+  };
+  if lp.bad { #h3SettingsError } else {
+    H3Settings(
+      qpack_max_table_capacity: lp.cap,
+      max_field_section_size: lp.max_fs,
+      qpack_blocked_streams: lp.blk,
+    )
+  }
+}
+
+/// Encodes an RFC 9114 `GOAWAY` frame carrying [stream_id].
+h3_encode_goaway(stream_id: int) -> [int] | #h3FrameError {
+  match quic_append_varint([], stream_id) {
+    #quicVarintOverflow -> #h3FrameError,
+    pl -> h3_encode_frame(H3_GOAWAY, pl),
+  }
+}
+
+/// Decodes an RFC 9114 `GOAWAY` frame payload into its stream/push ID.
+h3_decode_goaway(payload: [int]) -> int | #h3FrameError = match quic_decode_varint(payload, 0) {
+  #incomplete -> #h3FrameError,
+  v -> if v.next_off != payload.len then #h3FrameError else v.value,
+};
+
+/// Inserts header [h] into RFC 9204 [tbl] with FIFO eviction (`name.len + value.len + 32`).
+qpack_table_insert(tbl: QpackTable, h: HttpHeader) -> QpackTable {
+  esz = h.name.len + h.value.len + 32;
+  if esz > tbl.max_capacity { tbl } else {
+    ev = loop {
+      initial .head = tbl.dyn_head;
+      initial .sz = tbl.cur_size;
+      initial .dropped = tbl.dropped_count;
+      while sz + esz > tbl.max_capacity && head < tbl.dyn.len;
+      old = tbl.dyn[head] else #outOfBounds -> HttpHeader();
+      sz' = sz - (old.name.len + old.value.len + 32);
+      head' = head + 1;
+      dropped' = dropped + 1;
+    };
+    ndyn = if ev.head >= 64 && ev.head * 2 >= tbl.dyn.len {
+      tbl.dyn.slice(ev.head, tbl.dyn.len).push(h)
+    } else { tbl.dyn.push(h) };
+    nhead = if ev.head >= 64 && ev.head * 2 >= tbl.dyn.len then 0 else ev.head;
+    tbl with {
+      cur_size = ev.sz + esz,
+      insert_count = tbl.insert_count + 1,
+      dropped_count = ev.dropped,
+      dyn_head = nhead,
+      dyn = ndyn,
+    }
+  }
+}
+
+/// Looks up absolute dynamic index [abs_idx] in [tbl].
+qpack_lookup_dynamic(tbl: QpackTable, abs_idx: int) -> HttpHeader | #qpackError {
+  if abs_idx < tbl.dropped_count || abs_idx >= tbl.insert_count { #qpackError } else {
+    slot = tbl.dyn_head + (abs_idx - tbl.dropped_count);
+    if slot < 0 || slot >= tbl.dyn.len then #qpackError else tbl.dyn[slot] else #outOfBounds -> HttpHeader()
+  }
+}
+
+/// Encodes a QPACK prefixed string literal (`H` bit at `1 << prefix_bits`).
+local qp_encode_str(
+  dst: [int],
+  huff: HpackHuffTable,
+  raw: [int],
+  pbits: int[1..=7],
+  mask: int,
+  use_huff: bool,
+) -> [int] {
+  if use_huff {
+    enc = hpack_huff_encode_with(huff, raw);
+    http_append_bytes(hpack_encode_int(dst, pbits, bitOr(mask, shl(1, pbits)), enc.len), enc)
+  } else { http_append_bytes(hpack_encode_int(dst, pbits, mask, raw.len), raw) }
+}
+
+/// Decodes a QPACK prefixed string literal starting at [off] with length prefix [pbits].
+local qp_decode_str(buf: [int], off: int, huff: HpackHuffTable, pbits: int[1..=7]) -> QpStrOut | #qpackError {
+  if off < 0 || off >= buf.len { #qpackError } else {
+    is_huff = bitAnd(buf[off] else #outOfBounds -> 0, shl(1, pbits)) != 0;
+    match hpack_decode_int(buf, off, pbits) {
+      #hpackError -> #qpackError,
+      lo -> if lo.next_off + lo.value > buf.len { #qpackError } else {
+        raw = buf.slice(lo.next_off, lo.next_off + lo.value);
+        if is_huff {
+          match hpack_huff_decode_with(huff, raw) {
+            #hpackError -> #qpackError,
+            dec -> QpStrOut(value: dec, next_off: lo.next_off + lo.value),
+          }
+        } else { QpStrOut(value: raw, next_off: lo.next_off + lo.value) }
+      },
+    }
+  }
+}
+
+/// Searches static (`0..=98`) and dynamic entries in [tbl] for exact or name match to [h].
+local qp_find(tbl: QpackTable, h: HttpHeader) -> (int, int, int, int) {
+  (st_ex, st_nm) = qpack_static_find(h.name, h.value);
+  if st_ex >= 0 { (1, st_ex, -1, st_nm) } else {
+    dy = loop i {
+      initial .ex = -1;
+      initial .nm = -1;
+      while tbl.dyn_head + i < tbl.dyn.len && ex == -1;
+      slot = tbl.dyn.len - 1 - i;
+      e = tbl.dyn[slot] else #outOfBounds -> HttpHeader();
+      abs_i = tbl.insert_count - 1 - i;
+      if http_bytes_eq(h.name, e.name, false) {
+        nm' = if nm == -1 then abs_i else nm;
+        if http_bytes_eq(h.value, e.value, false) {
+          ex' = abs_i;
+        };
+      };
+    };
+    (0, dy.ex, dy.nm, st_nm)
+  }
+}
+
+/// Encodes [headers] into an RFC 9204 QPACK field section referencing static and dynamic entries in [tbl].
+qpack_encode_headers(tbl: QpackTable, headers: [HttpHeader], use_huffman: bool) -> QpackEncodeOut {
+  base = tbl.insert_count;
+  body_lp = loop i {
+    initial .out: [int] = [];
+    initial .max_ref = 0;
+    while i < headers.len;
+    h = headers[i] else #outOfBounds -> HttpHeader();
+    (is_st_ex, ex_idx, dyn_nm, st_nm) = qp_find(tbl, h);
+    if is_st_ex == 1 {
+      out' = hpack_encode_int(out, 6, 0xC0, ex_idx);
+    } else if ex_idx >= 0 {
+      out' = hpack_encode_int(out, 6, 0x80, base - 1 - ex_idx);
+      max_ref' = if ex_idx + 1 > max_ref then ex_idx + 1 else max_ref;
+    } else if st_nm >= 0 {
+      p0 = hpack_encode_int(out, 4, 0x50, st_nm);
+      out' = qp_encode_str(p0, tbl.huff, h.value, 7, 0, use_huffman);
+    } else if dyn_nm >= 0 {
+      p0 = hpack_encode_int(out, 4, 0x40, base - 1 - dyn_nm);
+      out' = qp_encode_str(p0, tbl.huff, h.value, 7, 0, use_huffman);
+      max_ref' = if dyn_nm + 1 > max_ref then dyn_nm + 1 else max_ref;
+    } else {
+      p0 = qp_encode_str(out, tbl.huff, h.name, 3, 0x20, use_huffman);
+      out' = qp_encode_str(p0, tbl.huff, h.value, 7, 0, use_huffman);
+    };
+  };
+  ric = body_lp.max_ref;
+  max_ent = tbl.max_capacity div 32;
+  enc_ric = if ric == 0 || max_ent <= 0 then 0 else ric mod (2 * max_ent) + 1;
+  sign_mask = if ric > base then 0x80 else 0;
+  delta = if ric > base then ric - base - 1 else base - ric;
+  pre = hpack_encode_int(hpack_encode_int([], 8, 0, enc_ric), 7, sign_mask, delta);
+  QpackEncodeOut(table: tbl, wire: http_append_bytes(pre, body_lp.out))
+}
+
+/// Resolves either static entry [idx] (`is_static == true`) or dynamic absolute entry [idx] in [tbl].
+local qp_resolve(tbl: QpackTable, is_static: bool, idx: int) -> HttpHeader | #qpackError = if is_static {
+  if idx < 0 || idx >= 99 { #qpackError } else {
+    HttpHeader(name: http_str_bytes(qpack_static_name(idx)), value: http_str_bytes(qpack_static_value(idx)))
+  }
+} else { qpack_lookup_dynamic(tbl, idx) };
+
+/// Decodes one RFC 9204 §4.5 field line starting at [pos] under dynamic [base].
+local qp_decode_line(tbl: QpackTable, block: [int], pos: int, base: int) -> (HttpHeader, int) | #qpackError {
+  b = bitAnd(block[pos] else #outOfBounds -> 0, 255);
+  if bitAnd(b, 0x80) != 0 || bitAnd(b, 0xF0) == 0x10 {
+    is_st = bitAnd(b, 0x80) != 0 && bitAnd(b, 0x40) != 0;
+    post = bitAnd(b, 0x80) == 0;
+    pb: int[1..=8] = if post then 4 else 6;
+    match hpack_decode_int(block, pos, pb) {
+      #hpackError -> #qpackError,
+      io -> {
+        idx = if is_st then io.value else if post then base + io.value else base - 1 - io.value;
+        match qp_resolve(tbl, is_st, idx) { #qpackError -> #qpackError, hdr -> (hdr, io.next_off) }
+      },
+    }
+  } else if bitAnd(b, 0x40) != 0 || bitAnd(b, 0xE0) == 0 {
+    is_st = bitAnd(b, 0x40) != 0 && bitAnd(b, 0x10) != 0;
+    post = bitAnd(b, 0x40) == 0;
+    pb: int[1..=8] = if post then 3 else 4;
+    match hpack_decode_int(block, pos, pb) {
+      #hpackError -> #qpackError,
+      io -> {
+        idx = if is_st then io.value else if post then base + io.value else base - 1 - io.value;
+        match qp_resolve(tbl, is_st, idx) {
+          #qpackError -> #qpackError,
+          bh -> match qp_decode_str(block, io.next_off, tbl.huff, 7) {
+            #qpackError -> #qpackError,
+            vs -> (HttpHeader(name: bh.name, value: vs.value), vs.next_off),
+          },
+        }
+      },
+    }
+  } else {
+    match qp_decode_str(block, pos, tbl.huff, 3) {
+      #qpackError -> #qpackError,
+      ns -> match qp_decode_str(block, ns.next_off, tbl.huff, 7) {
+        #qpackError -> #qpackError,
+        vs -> (HttpHeader(name: ns.value, value: vs.value), vs.next_off),
+      },
+    }
+  }
+}
+
+/// Decodes an RFC 9204 QPACK field section [block] into up to [max_headers] headers against [tbl].
+qpack_decode_headers(tbl: QpackTable, block: [int], max_headers: int) -> [HttpHeader] | #qpackError {
+  match hpack_decode_int(block, 0, 8) {
+    #hpackError -> #qpackError,
+    ric_enc -> match hpack_decode_int(block, ric_enc.next_off, 7) {
+      #hpackError -> #qpackError,
+      db -> {
+        max_ent = tbl.max_capacity div 32;
+        ric = if ric_enc.value == 0 { 0 } else if max_ent <= 0 { -1 } else {
+          full = 2 * max_ent;
+          max_v = tbl.insert_count + max_ent;
+          wrapped = max_v - max_v mod full;
+          cand = wrapped + ric_enc.value - 1;
+          if cand > max_v then cand - full else cand
+        };
+        sign = bitAnd(block[ric_enc.next_off] else #outOfBounds -> 0, 0x80) != 0;
+        base = if sign then ric - db.value - 1 else ric + db.value;
+        if ric < 0 || ric > tbl.insert_count || base < 0 { #qpackError } else {
+          lp = loop {
+            initial pos = db.next_off;
+            initial .out: [HttpHeader] = [];
+            initial .bad = false;
+            while pos < block.len && !bad;
+            if out.len >= max_headers {
+              bad' = true;
+            } else {
+              match qp_decode_line(tbl, block, pos, base) {
+                #qpackError -> {
+                  bad' = true;
+                },
+                (hdr, np) -> {
+                  out' = out.push(hdr);
+                  pos' = np;
+                },
+              };
+            };
+          };
+          if lp.bad then #qpackError else lp.out
+        }
+      },
+    },
+  }
+}
+
+/// Wraps QPACK-encoded [headers] and [body] into HTTP/3 `HEADERS`/`DATA` frames inside a QUIC 1-RTT packet.
+h3_encode_message_quic(
+  dcid: [int],
+  packet_num: int,
+  stream_id: int,
+  tbl: QpackTable,
+  headers: [HttpHeader],
+  body: [int],
+  use_huffman: bool,
+) -> [int] | #quicProtocolError | #h3FrameError {
+  qenc = qpack_encode_headers(tbl, headers, use_huffman);
+  match h3_encode_frame(H3_HEADERS, qenc.wire) {
+    #h3FrameError -> #h3FrameError,
+    hf -> {
+      h3_wire = if body.len == 0 { hf } else {
+        match h3_encode_frame(H3_DATA, body) { #h3FrameError -> [], df -> http_append_bytes(hf, df) }
+      };
+      if h3_wire.len == 0 { #h3FrameError } else {
+        match quic_encode_frame(
+          QuicFrame(frame_type: QUIC_FRAME_STREAM, stream_id:, fin: true, data: h3_wire),
+        ) {
+          #quicProtocolError -> #quicProtocolError,
+          sf -> quic_encode_short_packet(dcid, packet_num, false, sf),
+        }
+      }
+    },
+  }
+}
+
+/// Internal helper decoding HTTP/3 frames from one QUIC `STREAM` payload [sdata].
+local h3_decode_stream_frames(tbl: QpackTable, sid: int, sdata: [int]) -> H3QuicMessage
+  | #incomplete
+  | #h3FrameError
+  | #qpackError {
+  flp = loop {
+    initial pos = 0;
+    initial .hdrs: [HttpHeader] = [];
+    initial .body: [int] = [];
+    initial .err = 0;
+    while pos < sdata.len && err == 0;
+    match h3_decode_frame(sdata, pos) {
+      #incomplete -> {
+        err' = 1;
+      },
+      #h3FrameError -> {
+        err' = 2;
+      },
+      fo -> {
+        if fo.frame.frame_type == H3_HEADERS {
+          match qpack_decode_headers(tbl, fo.frame.payload, 128) {
+            #qpackError -> {
+              err' = 3;
+            },
+            hs -> {
+              hdrs' = hs;
+            },
+          };
+        } else if fo.frame.frame_type == H3_DATA {
+          body' = http_append_bytes(body, fo.frame.payload);
+        };
+        pos' = fo.next_off;
+      },
+    };
+  };
+  match flp.err {
+    1 -> #incomplete,
+    2 -> #h3FrameError,
+    3 -> #qpackError,
+    _ -> H3QuicMessage(stream_id: sid, headers: flp.hdrs, body: flp.body),
+  }
+}
+
+/// Decodes a QUIC 1-RTT packet containing an HTTP/3 `STREAM` (`HEADERS` + optional `DATA`) using [tbl].
+h3_decode_message_quic(tbl: QpackTable, packet_wire: [int], short_dcid_len: int) -> H3QuicMessage
+  | #incomplete
+  | #quicProtocolError
+  | #h3FrameError
+  | #qpackError {
+  match quic_decode_packet(packet_wire, 0, short_dcid_len) {
+    #incomplete -> #incomplete,
+    #quicProtocolError -> #quicProtocolError,
+    po -> match quic_decode_frames(po.packet.payload) {
+      #incomplete -> #incomplete,
+      #quicProtocolError -> #quicProtocolError,
+      qfs -> {
+        st = loop i {
+          initial .sid = -1;
+          initial .sdata: [int] = [];
+          while i < qfs.len && sid == -1;
+          qf = qfs[i] else #outOfBounds -> QuicFrame();
+          if qf.frame_type == QUIC_FRAME_STREAM {
+            sid' = qf.stream_id;
+            sdata' = qf.data;
+          };
+        };
+        if st.sid < 0 then #h3FrameError else h3_decode_stream_frames(tbl, st.sid, st.sdata)
+      },
+    },
+  }
+}

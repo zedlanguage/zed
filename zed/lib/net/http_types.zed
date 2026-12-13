@@ -1,0 +1,434 @@
+//! Shared zero-copy HTTP wire types, DoS bounds, percent-decoding, query parsing, O(N + M) KMP search, and
+//! IEEE 802.3 CRC-32 primitives (`zed/lib/net/http_types.zed`, `PortCaps = []`).
+
+/// Zero-copy slice view `[off, off + len)` referencing an underlying wire octet buffer.
+struct ByteSpan { off: int = 0, len: int = 0 }
+
+/// Zero-copy HTTP header field referencing name and value slices inside a request buffer.
+struct HttpHeaderSpan { name: ByteSpan = ByteSpan(), value: ByteSpan = ByteSpan() }
+
+/// Materialized HTTP header name/value octet pair used for responses, HTTP/2, and HTTP/3.
+struct HttpHeader { name: [int] = [], value: [int] = [] }
+
+/// DoS and slowloris resource bounds enforced during HTTP parsing.
+struct HttpLimits {
+  max_req_line: int = 8192,
+  max_headers: int = 64,
+  max_header_bytes: int = 16384,
+  max_body_bytes: int = 1048576,
+  max_pipeline: int = 64,
+}
+
+/// Zero-copy parsed HTTP/1.1 request view with pipelining cursor [consumed].
+struct HttpRequestView {
+  method: ByteSpan = ByteSpan(),
+  target: ByteSpan = ByteSpan(),
+  path: ByteSpan = ByteSpan(),
+  query: ByteSpan = ByteSpan(),
+  version_minor: int = 1,
+  headers: [HttpHeaderSpan] = [],
+  keep_alive: bool = true,
+  chunked: bool = false,
+  content_length: int = 0,
+  body_off: int = 0,
+  body_len: int = 0,
+  consumed: int = 0,
+  decoded_body: [int] = [],
+}
+
+/// Structured HTTP response ready for HTTP/1.1, HTTP/2, or HTTP/3 serialization.
+struct HttpResponse {
+  status: int = 200,
+  keep_alive: bool = true,
+  headers: [HttpHeader] = [],
+  body: [int] = [],
+}
+
+/// Decoded URL query parameter pair (`key=value`).
+struct QueryParam { key: [int] = [], value: [int] = [] }
+
+/// Zero-copy multipart/form-data part descriptor pointing into the upload body buffer.
+struct MultipartPart {
+  name: [int] = [],
+  filename: [int] = [],
+  content_type: [int] = [],
+  body_off: int = 0,
+  body_len: int = 0,
+}
+
+/// Streaming upload statistics produced without copying part payloads.
+struct HttpUploadStats { total_bytes: int = 0, byte_sum: int = 0, crc32: int = 0, part_count: int = 0 }
+
+/// Returns `true` iff [b] is a valid RFC 9110 HTTP token byte (`tchar`).
+http_is_tchar(
+  b: int,
+) -> bool = b is int[33, 35..=39, 42..=43, 45..=46, 48..=57, 65..=90, 94..=96, 97..=122, 124, 126];
+
+/// Lowercases an ASCII uppercase byte [b] (`65..=90 -> 97..=122`).
+http_lower_byte(b: int) -> int = if b is int[65..=90] then b + 32 else b;
+
+/// Decodes an ASCII hex digit byte [b] to `0..=15`, or `-1` if invalid.
+http_hex_val(b: int) -> int = if b is int[48..=57] then b - 48 else if b is int[65..=70] then b
+  - 55 else if b is int[97..=102] then b - 87 else -1;
+
+/// Encodes a 4-bit nibble [n] (`0..=15`) as a lowercase ASCII hex byte.
+http_hex_digit(n: int[0..=15]) -> int = if n < 10 then 48 + n else 87 + n;
+
+/// Converts UTF-8 string [s] into an octet vector (`0..=255`).
+http_str_bytes(s: Utf8String) -> [int] = for i in 0..<s.byte_len { s.byte_at(i) else #outOfBounds -> 0 };
+
+/// Appends [src] octets masked to `0..=255` onto [dst] with unique `RC=1` growth.
+http_append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
+}.acc;
+
+/// Appends slice [sp] of [src] onto [dst].
+http_append_span(dst: [int], src: [int], sp: ByteSpan) -> [int] = loop i {
+  initial .acc = dst;
+  while i < sp.len;
+  acc' = acc.push(bitAnd(src[sp.off + i] else #outOfBounds -> 0, 0xFF));
+}.acc;
+
+/// Appends UTF-8 bytes of string [s] onto [dst].
+http_append_str(dst: [int], s: Utf8String) -> [int] = loop i {
+  initial .acc = dst;
+  while i < s.byte_len;
+  acc' = acc.push(s.byte_at(i) else #outOfBounds -> 0);
+}.acc;
+
+/// Appends non-negative integer [n] in ASCII decimal onto [dst].
+http_append_uint(dst: [int], n: int) -> [int] {
+  if n <= 0 { dst.push(48) } else {
+    rev = loop {
+      initial cur = n;
+      initial .ds: [int] = [];
+      while cur > 0;
+      ds' = ds.push(48 + cur mod 10);
+      cur' = cur div 10;
+    }.ds;
+    loop i {
+      initial .acc = dst;
+      while i < rev.len;
+      acc' = acc.push(rev[rev.len - 1 - i] else #outOfBounds -> 48);
+    }.acc
+  }
+}
+
+/// Appends signed integer [n] in ASCII decimal onto [dst].
+http_append_int(dst: [int], n: int) -> [int] = if n < 0 { http_append_uint(dst.push(45), 0 - n) } else {
+  http_append_uint(dst, n)
+};
+
+/// Appends non-negative integer [n] in lowercase ASCII hex padded to at least [min_digits] onto [dst].
+http_append_hex(dst: [int], n: int, min_digits: int) -> [int] {
+  val = if n < 0 then 0 else n;
+  rev = loop {
+    initial cur = val;
+    initial .ds: [int] = [];
+    while cur > 0 || ds.len < min_digits || ds.len == 0;
+    nib: int[0..=15] = bitAnd(cur, 15);
+    ds' = ds.push(http_hex_digit(nib));
+    cur' = shr(cur, 4);
+  }.ds;
+  loop i {
+    initial .acc = dst;
+    while i < rev.len;
+    acc' = acc.push(rev[rev.len - 1 - i] else #outOfBounds -> 48);
+  }.acc
+}
+
+/// Compares span [sp] in [buf] against octet vector [target] (ASCII case-insensitively if [ci]).
+http_span_eq_bytes(buf: [int], sp: ByteSpan, target: [int], ci: bool) -> bool {
+  if sp.len != target.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < sp.len && ok;
+      raw_a = buf[sp.off + i] else #outOfBounds -> -1;
+      a = if ci then http_lower_byte(raw_a) else raw_a;
+      ok' = a == (target[i] else #outOfBounds -> -2);
+    }.ok
+  }
+}
+
+/// Compares span [sp] in [buf] against string [target] (case-insensitively when [ci] is `true`).
+http_span_eq_str(buf: [int], sp: ByteSpan, target: Utf8String, ci: bool) -> bool = if sp.len
+  != target.byte_len { false } else { http_span_eq_bytes(buf, sp, http_str_bytes(target), ci) };
+
+/// Compares octet vectors [a] and [b] (ASCII case-insensitively when [ci] is `true`).
+http_bytes_eq(a: [int], b: [int], ci: bool) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      va = a[i] else #outOfBounds -> -1;
+      vb = b[i] else #outOfBounds -> -2;
+      ok' = (if ci then http_lower_byte(va) else va) == (if ci then http_lower_byte(vb) else vb);
+    }.ok
+  }
+}
+
+/// Compares octet vector [a] against string [target] (ASCII case-insensitively when [ci] is `true`).
+http_bytes_eq_str(a: [int], target: Utf8String, ci: bool) -> bool = http_span_eq_str(
+  a,
+  ByteSpan(off: 0, len: a.len),
+  target,
+  ci,
+);
+
+/// Returns `true` iff [buf] begins with [prefix] (ASCII case-insensitively when [ci] is `true`).
+http_bytes_starts_with(buf: [int], prefix: Utf8String, ci: bool) -> bool {
+  if buf.len < prefix.byte_len { false } else {
+    http_span_eq_str(buf, ByteSpan(off: 0, len: prefix.byte_len), prefix, ci)
+  }
+}
+
+/// Advances [start] past leading HTTP OWS (`SP` and `HTAB`) within `[start, end)`.
+http_trim_left(buf: [int], start: int, end: int) -> int = loop {
+  initial .cur = start;
+  while cur < end && (buf[cur] else #outOfBounds -> 0) is int[9, 32];
+  cur' = cur + 1;
+}.cur;
+
+/// Retreats [end] past trailing HTTP OWS (`SP` and `HTAB`) within `[start, end)`.
+http_trim_right(buf: [int], start: int, end: int) -> int = loop {
+  initial .cur = end;
+  while cur > start && (buf[cur - 1] else #outOfBounds -> 0) is int[9, 32];
+  cur' = cur - 1;
+}.cur;
+
+/// Parses a trimmed ASCII unsigned decimal integer (`0..=2147483647`) in [buf] `[start, end)`.
+http_parse_uint_span(buf: [int], start: int, end: int) -> int | #badRequest {
+  s = http_trim_left(buf, start, end);
+  e = http_trim_right(buf, s, end);
+  if s >= e || e - s > 10 { #badRequest } else {
+    lp = loop i {
+      initial .val = 0;
+      initial .ok = true;
+      while s + i < e && ok;
+      b = buf[s + i] else #outOfBounds -> 0;
+      is_d = b is int[48..=57];
+      next_v = if is_d && val <= 214748364 then val * 10 + (b - 48) else 2147483648;
+      ok' = is_d && next_v <= 2147483647;
+      val' = next_v;
+    };
+    if lp.ok then lp.val else #badRequest
+  }
+}
+
+/// Parses a signed ASCII decimal integer from [buf], returning `#badRequest` on invalid syntax.
+http_parse_int_bytes(buf: [int]) -> int | #badRequest {
+  if buf.len == 0 { #badRequest } else {
+    neg = (buf[0] else #outOfBounds -> 0) == 45;
+    s = if neg then 1 else 0;
+    match http_parse_uint_span(buf, s, buf.len) { #badRequest -> #badRequest, v -> if neg then 0 - v else v }
+  }
+}
+
+/// Percent-decodes `[off, off + len)` from [buf] per RFC 3986 (`%XX` hex escapes).
+local http_pct_decode_core(buf: [int], sp: ByteSpan) -> [int] | #badRequest {
+  end = sp.off + sp.len;
+  if sp.off < 0 || sp.len < 0 || end > buf.len { #badRequest } else {
+    lp = loop {
+      initial pos = sp.off;
+      initial .out: [int] = [];
+      initial .bad = false;
+      while pos < end && !bad;
+      b = buf[pos] else #outOfBounds -> -1;
+      if b == 37 {
+        if pos + 2 >= end {
+          bad' = true;
+        } else {
+          hi = http_hex_val(buf[pos + 1] else #outOfBounds -> -1);
+          lo = http_hex_val(buf[pos + 2] else #outOfBounds -> -1);
+          if hi < 0 || lo < 0 {
+            bad' = true;
+          } else {
+            out' = out.push(hi * 16 + lo);
+            pos' = pos + 3;
+          };
+        };
+      } else if b < 0 || b > 255 {
+        bad' = true;
+      } else {
+        out' = out.push(b);
+        pos' = pos + 1;
+      };
+    };
+    if lp.bad then #badRequest else lp.out
+  }
+}
+
+/// Percent-decodes `[off, off + len)` from [buf], converting raw `+` to space when [plus_as_space] is `true`.
+http_percent_decode(buf: [int], off: int, len: int, plus_as_space: bool) -> [int] | #badRequest {
+  if !plus_as_space { http_pct_decode_core(buf, ByteSpan(off:, len:)) } else if off < 0
+    || len < 0
+    || off + len > buf.len { #badRequest } else {
+    norm = for i in 0..<len {
+      b = buf[off + i] else #outOfBounds -> -1;
+      if b == 43 then 32 else b
+    };
+    http_pct_decode_core(norm, ByteSpan(off: 0, len:))
+  }
+}
+
+/// Parses `&`-delimited URL query parameters in [q] with RFC 3986 / form percent-decoding.
+http_parse_query(buf: [int], q: ByteSpan) -> [QueryParam] | #badRequest {
+  end = q.off + q.len;
+  if q.len == 0 { [] } else {
+    lp = loop {
+      initial pos = q.off;
+      initial .params: [QueryParam] = [];
+      initial .bad = false;
+      while pos < end && !bad;
+      seg_end = loop {
+        initial .p = pos;
+        while p < end && (buf[p] else #outOfBounds -> 0) != 38;
+        p' = p + 1;
+      }.p;
+      eq = loop {
+        initial .p = pos;
+        while p < seg_end && (buf[p] else #outOfBounds -> 0) != 61;
+        p' = p + 1;
+      }.p;
+      k_len = eq - pos;
+      v_off = if eq < seg_end then eq + 1 else seg_end;
+      v_len = seg_end - v_off;
+      if k_len > 0 || v_len > 0 {
+        match http_percent_decode(buf, pos, k_len, true) {
+          #badRequest -> {
+            bad' = true;
+          },
+          kd -> match http_percent_decode(buf, v_off, v_len, true) {
+            #badRequest -> {
+              bad' = true;
+            },
+            vd -> {
+              params' = params.push(QueryParam(key: kd, value: vd));
+              pos' = seg_end + 1;
+            },
+          },
+        };
+      } else {
+        pos' = seg_end + 1;
+      };
+    };
+    if lp.bad then #badRequest else lp.params
+  }
+}
+
+/// Returns the canonical HTTP reason phrase for status code [status].
+http_status_reason(status: int) -> Utf8String = match status {
+  101 -> "Switching Protocols",
+  200 -> "OK",
+  201 -> "Created",
+  204 -> "No Content",
+  304 -> "Not Modified",
+  400 -> "Bad Request",
+  403 -> "Forbidden",
+  404 -> "Not Found",
+  405 -> "Method Not Allowed",
+  413 -> "Payload Too Large",
+  415 -> "Unsupported Media Type",
+  431 -> "Request Header Fields Too Large",
+  500 -> "Internal Server Error",
+  503 -> "Service Unavailable",
+  _ -> "Unknown",
+};
+
+/// Builds the O(M) KMP prefix failure table for [needle].
+local kmp_lps(needle: [int]) -> [int] {
+  m = needle.len;
+  loop i {
+    initial .lps = for _k in 0..<m { 0 };
+    initial prev = 0;
+    while i < m;
+    if i == 0 {
+      prev' = 0;
+    } else {
+      nb = needle[i] else #outOfBounds -> -1;
+      j = loop {
+        initial .k = prev;
+        while k > 0 && (needle[k] else #outOfBounds -> -2) != nb;
+        k' = lps[k - 1] else #outOfBounds -> 0;
+      }.k;
+      nj = if (needle[j] else #outOfBounds -> -2) == nb then j + 1 else 0;
+      lps' = if i >= 0 && i < lps.len then (lps.set(i, nj) else #outOfBounds -> []) else lps;
+      prev' = nj;
+    };
+  }.lps
+}
+
+/// Finds the first occurrence of [needle] in [buf] within [sp] in O(N + M) time, or `-1` if absent.
+http_kmp_find(buf: [int], sp: ByteSpan, needle: [int]) -> int {
+  m = needle.len;
+  start = sp.off;
+  end = sp.off + sp.len;
+  if m == 0 { start } else if start < 0 || sp.len < m || end > buf.len { -1 } else {
+    lps = kmp_lps(needle);
+    loop {
+      initial i = start;
+      initial j = 0;
+      initial .found = -1;
+      while i < end && found == -1;
+      b = buf[i] else #outOfBounds -> -1;
+      nj0 = loop {
+        initial .k = j;
+        while k > 0 && (needle[k] else #outOfBounds -> -2) != b;
+        k' = lps[k - 1] else #outOfBounds -> 0;
+      }.k;
+      nj = if (needle[nj0] else #outOfBounds -> -2) == b then nj0 + 1 else 0;
+      if nj == m {
+        found' = i - m + 1;
+      } else {
+        i' = i + 1;
+        j' = nj;
+      };
+    }.found
+  }
+}
+
+/// Builds the 256-entry IEEE 802.3 reflected CRC-32 lookup table (`0xEDB88320`).
+http_crc32_table() -> [int] = loop i {
+  initial .tbl: [int] = [];
+  while i < 256;
+  c = loop j {
+    initial .v = i;
+    while j < 8;
+    v' = if bitAnd(v, 1) != 0 then bitXor(3988292384, shr(v, 1)) else shr(v, 1);
+  }.v;
+  tbl' = tbl.push(c);
+}.tbl;
+
+/// Updates running inverted IEEE CRC-32 state [crc] across [data] `[off, off + len)` using [tbl].
+http_crc32_update(tbl: [int], crc: int, data: [int], off: int, len: int) -> int = loop i {
+  initial .c = crc;
+  while i < len;
+  b = bitAnd(data[off + i] else #outOfBounds -> 0, 0xFF);
+  idx = bitAnd(bitXor(c, b), 255);
+  c' = bitXor(tbl[idx] else #outOfBounds -> 0, shr(c, 8));
+}.c;
+
+/// Finds next CRLF in [raw] from [pos] up to [max_end]; returns CR offset, `-1` EOF, `-2` bare CR/LF, or `-3`
+/// limit.
+http_find_crlf(raw: [int], pos: int, max_end: int) -> int {
+  n = raw.len;
+  lim = if max_end < n then max_end else n;
+  lp = loop i {
+    initial .found = -1;
+    while pos + i < lim && found == -1;
+    p = pos + i;
+    b = raw[p] else #outOfBounds -> -1;
+    nxt = if p + 1 < n then (raw[p + 1] else #outOfBounds -> -1) else -1;
+    found' = if b == 13 then if nxt == 10 then p else if p + 1 >= n then -1 else -2 else if b
+      == 10 then -2 else -1;
+  }.found;
+  if lp == -1 && lim < n && max_end < n then -3 else lp
+}
+
+/// Computes the IEEE 802.3 CRC-32 checksum of [data] in O(N) time.
+http_crc32(data: [int]) -> int {
+  tbl = http_crc32_table();
+  bitXor(http_crc32_update(tbl, 4294967295, data, 0, data.len), 4294967295)
+}

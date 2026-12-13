@@ -1,0 +1,207 @@
+//! RFC 7541 Appendix B canonical Huffman codec and §5.1 prefix-integer codec shared by HPACK (HTTP/2) and
+//! QPACK (HTTP/3) (`zed/lib/net/hpack_huffman.zed`, `PortCaps = []`).
+
+/// Decoded prefix integer [value] and next byte offset [next_off].
+struct HpackIntOut { value: int = 0, next_off: int = 0 }
+
+/// Prebuilt canonical RFC 7541 Appendix B Huffman encoder and decoder tables.
+struct HpackHuffTable {
+  lens: [int] = [],
+  codes: [int] = [],
+  counts: [int] = [],
+  first_code: [int] = [],
+  offsets: [int] = [],
+  syms: [int] = [],
+}
+
+/// Encodes non-negative integer [value] with [prefix_bits] (`1..=8`) and high-bit [first_mask].
+hpack_encode_int(dst: [int], prefix_bits: int[1..=8], first_mask: int, value: int) -> [int] {
+  max_pre = shl(1, prefix_bits) - 1;
+  if value < max_pre { dst.push(bitOr(first_mask, value)) } else {
+    p0 = dst.push(bitOr(first_mask, max_pre));
+    loop {
+      initial rem = value - max_pre;
+      initial .out = p0;
+      initial done = false;
+      while !done;
+      if rem < 128 {
+        out' = out.push(rem);
+        done' = true;
+      } else {
+        out' = out.push(bitOr(bitAnd(rem, 127), 128));
+        rem' = shr(rem, 7);
+      };
+    }.out
+  }
+}
+
+/// Decodes an RFC 7541 §5.1 prefix integer (`<= 2^28`) starting at [off] with [prefix_bits] (`1..=8`).
+hpack_decode_int(buf: [int], off: int, prefix_bits: int[1..=8]) -> HpackIntOut | #hpackError {
+  if off < 0 || off >= buf.len { #hpackError } else {
+    max_pre = shl(1, prefix_bits) - 1;
+    first = bitAnd(buf[off] else #outOfBounds -> 0, max_pre);
+    if first < max_pre { HpackIntOut(value: first, next_off: off + 1) } else {
+      lp = loop step {
+        initial .pos = off + 1;
+        initial .val = first;
+        initial .done = false;
+        initial .bad = false;
+        while !done && !bad && step < 6;
+        if pos >= buf.len {
+          bad' = true;
+        } else {
+          b = bitAnd(buf[pos] else #outOfBounds -> 0, 255);
+          add = shl(bitAnd(b, 127), step * 7);
+          nv = val + add;
+          if nv > 268435455 {
+            bad' = true;
+          } else {
+            val' = nv;
+            pos' = pos + 1;
+            done' = bitAnd(b, 128) == 0;
+          };
+        };
+      };
+      if lp.bad || !lp.done then #hpackError else HpackIntOut(value: lp.val, next_off: lp.pos)
+    }
+  }
+}
+
+/// Returns the canonical 256-entry RFC 7541 Appendix B symbol bit-length vector (`5..=30`).
+hpack_huff_lengths() -> [int] = [13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28]
+  .concat([28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28])
+  .concat([6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6])
+  .concat([5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10])
+  .concat([13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7])
+  .concat([7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6])
+  .concat([15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5])
+  .concat([6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28])
+  .concat([20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23])
+  .concat([24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24])
+  .concat([22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23])
+  .concat([21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23])
+  .concat([26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25])
+  .concat([19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27])
+  .concat([20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23])
+  .concat([26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26]);
+
+/// Updates slot [idx] in integer array [xs] with unique `RC=1` in-place reuse.
+local hh_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Builds the canonical RFC 7541 Appendix B Huffman encoder and decoder tables (`O(256)`).
+hpack_huff_table() -> HpackHuffTable {
+  lens = hpack_huff_lengths();
+  counts = loop s {
+    initial .c = for _i in 0..<31 { 0 };
+    while s < 256;
+    l = lens[s] else #outOfBounds -> 0;
+    c' = hh_set(c, l, (c[l] else #outOfBounds -> 0) + 1);
+  }.c;
+  meta = loop l {
+    initial code = 0;
+    initial off = 0;
+    initial .fc = for _i in 0..<31 { 0 };
+    initial .offs = for _i in 0..<31 { 0 };
+    while l < 31;
+    cnt = counts[l] else #outOfBounds -> 0;
+    fc' = hh_set(fc, l, code);
+    offs' = hh_set(offs, l, off);
+    code' = (code + cnt) * 2;
+    off' = off + cnt;
+  };
+  filled = loop s {
+    initial .codes = for _i in 0..<256 { 0 };
+    initial .syms = for _i in 0..<256 { 0 };
+    initial cur_c = meta.fc;
+    initial cur_o = meta.offs;
+    while s < 256;
+    l = lens[s] else #outOfBounds -> 0;
+    cc = cur_c[l] else #outOfBounds -> 0;
+    co = cur_o[l] else #outOfBounds -> 0;
+    codes' = hh_set(codes, s, cc);
+    syms' = hh_set(syms, co, s);
+    cur_c' = hh_set(cur_c, l, cc + 1);
+    cur_o' = hh_set(cur_o, l, co + 1);
+  };
+  HpackHuffTable(
+    lens:,
+    codes: filled.codes,
+    counts:,
+    first_code: meta.fc,
+    offsets: meta.offs,
+    syms: filled.syms,
+  )
+}
+
+/// Huffman-encodes octet vector [data] using prebuilt [tbl] with MSB-first EOS `1`-bit padding.
+hpack_huff_encode_with(tbl: HpackHuffTable, data: [int]) -> [int] {
+  lp = loop i {
+    initial .out: [int] = [];
+    initial .acc = 0;
+    initial .nbits = 0;
+    while i < data.len;
+    b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    clen_raw = tbl.lens[b] else #outOfBounds -> 0;
+    clen: int[0..=30] = if clen_raw is int[0..=30] then clen_raw else 0;
+    code = tbl.codes[b] else #outOfBounds -> 0;
+    packed = bitOr(shl(acc, clen), code);
+    tot = nbits + clen;
+    flush = loop {
+      initial .o = out;
+      initial .v = packed;
+      initial .k = tot;
+      while k >= 8;
+      nk: int[0..] = if k >= 8 then k - 8 else 0;
+      o' = o.push(bitAnd(shr(v, nk), 255));
+      v' = bitAnd(v, shl(1, nk) - 1);
+      k' = nk;
+    };
+    out' = flush.o;
+    acc' = flush.v;
+    nbits' = flush.k;
+  };
+  if lp.nbits <= 0 || lp.nbits >= 8 { lp.out } else {
+    pad_raw = 8 - lp.nbits;
+    pad: int[1..=7] = if pad_raw is int[1..=7] then pad_raw else 1;
+    lp.out.push(bitOr(shl(lp.acc, pad), shl(1, pad) - 1))
+  }
+}
+
+/// Huffman-decodes octet vector [data] using prebuilt [tbl], strictly checking RFC 7541 EOS padding.
+hpack_huff_decode_with(tbl: HpackHuffTable, data: [int]) -> [int] | #hpackError {
+  total_bits = data.len * 8;
+  lp = loop bit_idx {
+    initial .out: [int] = [];
+    initial .code = 0;
+    initial .clen = 0;
+    initial .bad = false;
+    while bit_idx < total_bits && !bad;
+    byte_v = bitAnd(data[shr(bit_idx, 3)] else #outOfBounds -> 0, 255);
+    bit_v = bitAnd(shr(byte_v, 7 - bitAnd(bit_idx, 7)), 1);
+    nc = shl(code, 1) + bit_v;
+    nl = clen + 1;
+    if nl > 30 {
+      bad' = true;
+    } else {
+      fc = tbl.first_code[nl] else #outOfBounds -> 0;
+      cnt = tbl.counts[nl] else #outOfBounds -> 0;
+      if cnt > 0 && nc >= fc && nc < fc + cnt {
+        off = tbl.offsets[nl] else #outOfBounds -> 0;
+        sym = tbl.syms[off + (nc - fc)] else #outOfBounds -> 0;
+        out' = out.push(sym);
+        code' = 0;
+        clen' = 0;
+      } else {
+        code' = nc;
+        clen' = nl;
+      };
+    };
+  };
+  if lp.bad || lp.clen > 7 { #hpackError } else if lp.clen > 0 {
+    rem_raw = lp.clen;
+    rem: int[1..=7] = if rem_raw is int[1..=7] then rem_raw else 1;
+    if lp.code != shl(1, rem) - 1 then #hpackError else lp.out
+  } else { lp.out }
+}
