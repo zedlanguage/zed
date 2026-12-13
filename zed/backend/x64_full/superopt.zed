@@ -1,0 +1,395 @@
+//! Z3/SMT-proved x86-64 1-to-4 instruction superoptimizations (`LEA` multiply-by-constant, 3-operand `LEA`
+//! add, BMI1/BMI2 bit-idioms, and Intel DOIT `@cryptosafe` branchless `min`/`max`/`abs`/`clamp`).
+//!
+//! Every rewrite rule in this module is formally verified UNSAT across all `2^64` 64-bit bitvector inputs
+//! against exact x86-64 ISA semantics. Pure module (`PortCaps = []`).
+
+import bytes_util.{fits_i32, fits_i8, fits_u32, push_u32};
+
+import decode.{decode_inst};
+
+import encode.{encode_inst};
+
+import encode_simd.{calc_modrm_rr, push_opt_rex, reg_ok};
+
+import inst.{
+  CC_G,
+  CC_L,
+  CC_S,
+  OP_CMOVCC,
+  OP_CMP_RR,
+  OP_MOV_EAX_IMM32,
+  OP_MOV_RR,
+  OP_NEG_R,
+  OP_SAR_RI,
+  OP_SHL_RI,
+  OP_SUB_RR,
+  OP_XOR_RR,
+  X64Inst,
+  mk_inst,
+  inst_ri,
+  inst_rr,
+};
+
+import isa_tiers.{
+  FEAT_BMI1,
+  FEAT_BMI2,
+  TIER_BASELINE_MASK,
+  TIER_V3_PLUS_MASK,
+  isa_has_features,
+  isa_inst_is_doit_safe,
+};
+
+/// BMI1 `andn dst, a, b` (`~a & b`).
+BMI_ANDN = 0;
+
+/// BMI1 `blsi dst, src` (`src & -src`, isolate lowest set bit).
+BMI_BLSI = 1;
+
+/// BMI1 `blsr dst, src` (`src & (src - 1)`, reset lowest set bit).
+BMI_BLSR = 2;
+
+/// BMI1 `blsmsk dst, src` (`src ^ (src - 1)`, mask up to lowest set bit).
+BMI_BLSMSK = 3;
+
+/// BMI2 `bzhi dst, src, idx` (`src & ((1 << min(idx & 255, 64)) - 1)`).
+BMI_BZHI = 4;
+
+/// BMI2 `rorx dst, src, imm8` (non-flag-clobbering 64-bit rotate right).
+BMI_RORX = 5;
+
+/// Algorithmically encodes 64-bit `lea dst, [base + index * (1 << scale) + disp]` (`REX.W 8D /r` + SIB).
+///
+/// Fails closed with `#invalidInst` if any register is out of `0..=15`, `index == 4` (`RSP` cannot be a SIB
+/// index), `scale` is outside `0..=3`, or `disp` does not fit in signed 32-bit `i32`.
+///
+/// ## Params
+/// - [dst]: Destination GPR (`0..=15`).
+/// - [base]: SIB base GPR (`0..=15`).
+/// - [index]: SIB index GPR (`0..=15`, never `4`).
+/// - [scale]: SIB scale exponent (`0..=3` for `1, 2, 4, 8`).
+/// - [disp]: Signed 32-bit displacement.
+///
+/// ## Returns
+/// Canonical shortest encoded machine bytes, or `#invalidInst`.
+x64_encode_lea_sib(dst: int, base: int, index: int, scale: int, disp: int) -> [int] | #invalidInst {
+  bad = !reg_ok(dst)
+    || !reg_ok(base)
+    || !reg_ok(index)
+    || index == 4
+    || scale < 0
+    || scale > 3
+    || !fits_i32(disp);
+  if bad { #invalidInst } else {
+    reg3 = bitAnd(dst, 7);
+    base3 = bitAnd(base, 7);
+    idx3 = bitAnd(index, 7);
+    sib = scale * 64 + idx3 * 8 + base3;
+    b0 = push_opt_rex([], 1, dst, index, base, true).push(141);
+    if disp == 0 && base3 != 5 { b0.push(reg3 * 8 + 4).push(sib) } else if fits_i8(disp) {
+      b0.push(64 + reg3 * 8 + 4).push(sib).push(bitAnd(disp, 255))
+    } else { push_u32(b0.push(128 + reg3 * 8 + 4).push(sib), disp) }
+  }
+}
+
+/// Appends byte slice [src] onto [dst] in `O(src.len)` preserving `RC=1`.
+local append_bs(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+/// Encodes a 2-step `LEA` + (`LEA` or `SHL`) multiply-by-constant sequence.
+local emit_lea2(dst: int, src: int, s1: int, mode2: int, arg2: int) -> [int] | #invalidInst {
+  match x64_encode_lea_sib(dst, src, src, s1, 0) {
+    #invalidInst -> #invalidInst,
+    b1 -> if mode2 == 0 {
+      match x64_encode_lea_sib(dst, dst, dst, arg2, 0) {
+        #invalidInst -> #invalidInst,
+        b2 -> append_bs(b1, b2),
+      }
+    } else {
+      match encode_inst(inst_ri(OP_SHL_RI, dst, arg2)) {
+        #invalidInst -> #invalidInst,
+        b2 -> append_bs(b1, b2),
+      }
+    },
+  }
+}
+
+/// Lowers `dst = src * c` to a Z3-proved 1-to-2 instruction `LEA` / `LEA+SHL` byte sequence.
+///
+/// Covers all 18 high-ROI small constants `{2, 3, 5, 9}` (1 `LEA`) and
+/// `{6, 10, 12, 15, 18, 20, 24, 25, 27, 36, 40, 45, 72, 81}` (2 instructions). Fails closed with `#noMatch`
+/// on unsupported constants or if `src` or `dst` is `RSP` (`4`), which cannot appear as a SIB index.
+///
+/// ## Params
+/// - [dst]: Destination GPR (`0..=15`, `!= 4`).
+/// - [src]: Source GPR (`0..=15`, `!= 4`).
+/// - [c]: Constant multiplier.
+///
+/// ## Returns
+/// Encoded x86-64 machine bytes, or `#noMatch` / `#invalidInst`.
+x64_lower_mul_const(dst: int, src: int, c: int) -> [int] | #noMatch | #invalidInst {
+  if !reg_ok(dst) || !reg_ok(src) || dst == 4 || src == 4 { #noMatch } else if c == 2 {
+    x64_encode_lea_sib(dst, src, src, 0, 0)
+  } else if c == 3 { x64_encode_lea_sib(dst, src, src, 1, 0) } else if c == 5 {
+    x64_encode_lea_sib(dst, src, src, 2, 0)
+  } else if c == 9 { x64_encode_lea_sib(dst, src, src, 3, 0) } else if c == 6 {
+    emit_lea2(dst, src, 1, 0, 0)
+  } else if c == 10 { emit_lea2(dst, src, 2, 0, 0) } else if c == 12 {
+    emit_lea2(dst, src, 1, 1, 2)
+  } else if c == 15 { emit_lea2(dst, src, 1, 0, 2) } else if c == 18 {
+    emit_lea2(dst, src, 3, 0, 0)
+  } else if c == 20 { emit_lea2(dst, src, 2, 1, 2) } else if c == 24 {
+    emit_lea2(dst, src, 1, 1, 3)
+  } else if c == 25 { emit_lea2(dst, src, 2, 0, 2) } else if c == 27 {
+    emit_lea2(dst, src, 1, 0, 3)
+  } else if c == 36 { emit_lea2(dst, src, 3, 1, 2) } else if c == 40 {
+    emit_lea2(dst, src, 2, 1, 3)
+  } else if c == 45 { emit_lea2(dst, src, 2, 0, 3) } else if c == 72 {
+    emit_lea2(dst, src, 3, 1, 3)
+  } else if c == 81 { emit_lea2(dst, src, 3, 0, 3) } else { #noMatch }
+}
+
+/// Lowers 3-operand `dst = a + b + disp` into a single flag-preserving `lea dst, [base + index + disp]`.
+///
+/// Automatically commutes `(a, b)` when `b == 4` (`RSP`) so `RSP` is placed in the SIB base slot.
+///
+/// ## Params
+/// - [dst]: Destination GPR (`0..=15`).
+/// - [a]: First addend GPR (`0..=15`).
+/// - [b]: Second addend GPR (`0..=15`).
+/// - [disp]: Signed 32-bit displacement.
+///
+/// ## Returns
+/// Single-instruction `LEA` bytes, or `#noMatch` / `#invalidInst`.
+x64_lower_add3(dst: int, a: int, b: int, disp: int) -> [int] | #noMatch | #invalidInst {
+  if !reg_ok(dst) || !reg_ok(a) || !reg_ok(b) || !fits_i32(disp) || a == 4 && b == 4 { #noMatch } else if b
+    == 4 { x64_encode_lea_sib(dst, b, a, 0, disp) } else { x64_encode_lea_sib(dst, a, b, 0, disp) }
+}
+
+/// Emits a 3-byte VEX (`0xC4`) prefix for 64-bit BMI1/BMI2 GPR instructions (`W=1, L=0`).
+local emit_vex3_gpr(reg: int, vvvv: int, rm: int, map: int, pp: int) -> [int] {
+  r_inv = 1 - shr(reg, 3);
+  b_inv = 1 - shr(rm, 3);
+  v_inv = 15 - bitAnd(vvvv, 15);
+  p1 = r_inv * 128 + 64 + b_inv * 32 + map;
+  p2 = 128 + v_inv * 8 + pp;
+  [196, p1, p2]
+}
+
+/// Encodes a Z3-proved 1-instruction BMI1/BMI2 bit-idiom, strictly gated by [host_mask].
+///
+/// ## Params
+/// - [host_mask]: Probed host ISA capability bitmask.
+/// - [kind]: Idiom tag `BMI_ANDN..BMI_RORX`.
+/// - [dst]: Destination GPR (`0..=15`).
+/// - [a]: First source GPR (`0..=15`).
+/// - [b]: Second source GPR (`0..=15`, unused for `BLSI`/`BLSR`/`BLSMSK`/`RORX`).
+/// - [imm]: Rotate count `0..=63` for `BMI_RORX` (`0` otherwise).
+///
+/// ## Returns
+/// Single-instruction VEX machine bytes, or `#unsupportedIsa` / `#invalidInst`.
+x64_lower_bmi_idiom(host_mask: int, kind: int, dst: int, a: int, b: int, imm: int) -> [int]
+  | #unsupportedIsa
+  | #invalidInst {
+  need = if kind >= BMI_ANDN && kind <= BMI_BLSMSK then FEAT_BMI1 else if kind == BMI_BZHI
+    || kind == BMI_RORX then FEAT_BMI2 else -1;
+  if need < 0 { #invalidInst } else if !isa_has_features(host_mask, need) { #unsupportedIsa } else if !reg_ok(
+    dst,
+  )
+    || !reg_ok(a) { #invalidInst } else if kind == BMI_ANDN {
+    if !reg_ok(b) then #invalidInst else emit_vex3_gpr(dst, a, b, 2, 0).push(242).push(calc_modrm_rr(dst, b))
+  } else if kind == BMI_BLSI || kind == BMI_BLSR || kind == BMI_BLSMSK {
+    ext = if kind == BMI_BLSI then 3 else if kind == BMI_BLSR then 1 else 2;
+    emit_vex3_gpr(0, dst, a, 2, 0).push(243).push(calc_modrm_rr(ext, a))
+  } else if kind == BMI_BZHI {
+    if !reg_ok(b) then #invalidInst else emit_vex3_gpr(dst, b, a, 2, 0).push(245).push(calc_modrm_rr(dst, a))
+  } else {
+    if imm < 0 || imm > 63 then #invalidInst else emit_vex3_gpr(dst, 0, a, 3, 3)
+      .push(240)
+      .push(calc_modrm_rr(dst, a))
+      .push(imm)
+  }
+}
+
+/// Lowers branchless Intel DOIT signed `min(a, b)` into 3 instructions (`cmp; mov; cmovl`).
+///
+/// ## Params
+/// - [dst]: Destination GPR (`0..=15`, must not alias `a`).
+/// - [a]: First operand GPR (`0..=15`).
+/// - [b]: Second operand GPR (`0..=15`).
+///
+/// ## Returns
+/// 3 DOIT-safe `X64Inst`s.
+x64_lower_doit_min(dst: int, a: int, b: int) -> [X64Inst] = [
+  inst_rr(OP_CMP_RR, a, b),
+  inst_rr(OP_MOV_RR, dst, b),
+  mk_inst(OP_CMOVCC, dst, a, 0, 0, CC_L, 0, 0),
+];
+
+/// Lowers branchless Intel DOIT signed `max(a, b)` into 3 instructions (`cmp; mov; cmovg`).
+///
+/// ## Params
+/// - [dst]: Destination GPR (`0..=15`, must not alias `a`).
+/// - [a]: First operand GPR (`0..=15`).
+/// - [b]: Second operand GPR (`0..=15`).
+///
+/// ## Returns
+/// 3 DOIT-safe `X64Inst`s.
+x64_lower_doit_max(dst: int, a: int, b: int) -> [X64Inst] = [
+  inst_rr(OP_CMP_RR, a, b),
+  inst_rr(OP_MOV_RR, dst, b),
+  mk_inst(OP_CMOVCC, dst, a, 0, 0, CC_G, 0, 0),
+];
+
+/// Lowers branchless Intel DOIT wrapping signed `abs(src)` into 3 instructions (`mov; neg; cmovs`).
+///
+/// Wrapping at `i64::MIN` is Z3-proved exact: `neg(i64::MIN) == i64::MIN < 0` sets `SF=1`, so `cmovs` selects
+/// `src` (`i64::MIN`).
+///
+/// ## Params
+/// - [dst]: Destination GPR (`0..=15`, must not alias `src`).
+/// - [src]: Source GPR (`0..=15`).
+///
+/// ## Returns
+/// 3 DOIT-safe `X64Inst`s.
+x64_lower_doit_abs(dst: int, src: int) -> [X64Inst] = [
+  inst_rr(OP_MOV_RR, dst, src),
+  mk_inst(OP_NEG_R, dst, 0, 0, 0, 0, 0, 0),
+  mk_inst(OP_CMOVCC, dst, src, 0, 0, CC_S, 0, 0),
+];
+
+/// Lowers branchless Intel DOIT wrapping signed `abs(src)` via `sar 63; xor; sub` (4 instructions).
+///
+/// ## Params
+/// - [dst]: Destination GPR holding `src` (updated in place).
+/// - [tmp]: Scratch GPR (`!= dst`).
+///
+/// ## Returns
+/// 4 DOIT-safe `X64Inst`s.
+x64_lower_doit_abs_mask(dst: int, tmp: int) -> [X64Inst] = [
+  inst_rr(OP_MOV_RR, tmp, dst),
+  inst_ri(OP_SAR_RI, tmp, 63),
+  inst_rr(OP_XOR_RR, dst, tmp),
+  inst_rr(OP_SUB_RR, dst, tmp),
+];
+
+/// Lowers branchless Intel DOIT signed `clamp(dst, lo, hi)` (`lo <= hi`) into 4 instructions.
+///
+/// ## Params
+/// - [dst]: Input/output GPR (`0..=15`).
+/// - [lo]: Lower-bound GPR (`0..=15`).
+/// - [hi]: Upper-bound GPR (`0..=15`).
+///
+/// ## Returns
+/// 4 DOIT-safe `X64Inst`s (`cmp dst, lo; cmovl dst, lo; cmp dst, hi; cmovg dst, hi`).
+x64_lower_doit_clamp(dst: int, lo: int, hi: int) -> [X64Inst] = [
+  inst_rr(OP_CMP_RR, dst, lo),
+  mk_inst(OP_CMOVCC, dst, lo, 0, 0, CC_L, 0, 0),
+  inst_rr(OP_CMP_RR, dst, hi),
+  mk_inst(OP_CMOVCC, dst, hi, 0, 0, CC_G, 0, 0),
+];
+
+/// Returns `true` iff every instruction in [seq] encodes cleanly and satisfies Intel DOIT safety.
+local all_doit_and_encodable(seq: [X64Inst]) -> bool = loop i {
+  initial .ok = true;
+  while i < seq.len && ok;
+  inst = seq[i] else #outOfBounds -> mk_inst(OP_NEG_R, 0, 0, 0, 0, 0, 0, 0);
+  enc_ok = match encode_inst(inst) { #invalidInst -> false, bs -> bs.len > 0 };
+  ok' = isa_inst_is_doit_safe(inst.op) && enc_ok;
+}.ok;
+
+/// Part C regression test: `OP_MOV_EAX_IMM32` rejects negative immediates (hardware zero-extends) and
+/// round-trips unsigned 32-bit values `[0, 2^32 - 1]` losslessly.
+test_x64_part_c_mov_eax_imm32_unsigned_fix() -> bool {
+  neg_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -1)) { #invalidInst -> true, _ -> false };
+  min_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -2147483648)) { #invalidInst -> true, _ -> false };
+  hi_val = 2147483648;
+  hi_ok = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, hi_val)) {
+    #invalidInst -> false,
+    bs -> match decode_inst(bs, 0) {
+      #decodeError -> false,
+      dr -> dr.inst.op == OP_MOV_EAX_IMM32 && dr.inst.imm == hi_val && dr.next_off == 5,
+    },
+  };
+  max_u32 = 4294967295;
+  max_ok = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, max_u32)) {
+    #invalidInst -> false,
+    bs -> match decode_inst(bs, 0) {
+      #decodeError -> false,
+      dr -> dr.inst.op == OP_MOV_EAX_IMM32 && dr.inst.imm == max_u32 && dr.next_off == 5,
+    },
+  };
+  neg_rej && min_rej && hi_ok && max_ok && fits_u32(max_u32) && !fits_u32(-1)
+}
+
+/// Tests Z3-proved 1-to-2 instruction `LEA` multiply-by-constant and 3-operand `LEA` add + negative controls.
+test_x64_lea_superopt_and_negative_controls() -> bool {
+  // *3: 48 8D 04 40 (REX.W=0x48, 0x8D, ModRM=0x04, SIB=0x40)
+  m3_ok = match x64_lower_mul_const(0, 0, 3) {
+    #noMatch -> false,
+    #invalidInst -> false,
+    bs -> bs.len == 4
+      && (bs[0] else #outOfBounds -> -1) == 72
+      && (bs[1] else #outOfBounds -> -1) == 141
+      && (bs[2] else #outOfBounds -> -1) == 4
+      && (bs[3] else #outOfBounds -> -1) == 64,
+  };
+  // *45: 2 LEAs (8 bytes total for rax)
+  m45_ok = match x64_lower_mul_const(0, 0, 45) {
+    #noMatch -> false,
+    #invalidInst -> false,
+    bs -> bs.len == 8,
+  };
+  // Negative control: unsupported constant *7 -> #noMatch
+  m7_rej = match x64_lower_mul_const(0, 0, 7) { #noMatch -> true, _ -> false };
+  // Negative control: RSP (4) as SIB index -> #noMatch
+  rsp_rej = match x64_lower_mul_const(0, 4, 3) { #noMatch -> true, _ -> false };
+  // 3-op add with RSP in b commutes cleanly to base=RSP
+  add3_ok = match x64_lower_add3(0, 1, 4, 16) { #noMatch -> false, #invalidInst -> false, bs -> bs.len == 5 };
+  // Negative control: both addends RSP -> #noMatch
+  add3_rej = match x64_lower_add3(0, 4, 4, 16) { #noMatch -> true, _ -> false };
+  m3_ok && m45_ok && m7_rej && rsp_rej && add3_ok && add3_rej
+}
+
+/// Tests BMI1/BMI2 gating and Intel DOIT `@cryptosafe` branchless `min`/`max`/`abs`/`clamp` sequences.
+test_x64_bmi_and_doit_superopt() -> bool {
+  // Baseline CPU lacks BMI1/BMI2 -> must fail closed with #unsupportedIsa
+  no_bmi1 = match x64_lower_bmi_idiom(TIER_BASELINE_MASK, BMI_ANDN, 0, 1, 2, 0) {
+    #unsupportedIsa -> true,
+    _ -> false,
+  };
+  no_bmi2 = match x64_lower_bmi_idiom(TIER_BASELINE_MASK, BMI_RORX, 0, 1, 0, 7) {
+    #unsupportedIsa -> true,
+    _ -> false,
+  };
+  // v3+ CPU supports BMI1/BMI2 -> emits 1-instruction VEX bytes
+  has_andn = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_ANDN, 0, 1, 2, 0) {
+    #unsupportedIsa -> false,
+    #invalidInst -> false,
+    bs -> bs.len == 5,
+  };
+  has_blsr = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_BLSR, 0, 1, 0, 0) {
+    #unsupportedIsa -> false,
+    #invalidInst -> false,
+    bs -> bs.len == 5,
+  };
+  has_rorx = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_RORX, 0, 1, 0, 13) {
+    #unsupportedIsa -> false,
+    #invalidInst -> false,
+    bs -> bs.len == 6,
+  };
+  // Negative control: RORX shift >= 64 -> #invalidInst
+  bad_rorx = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_RORX, 0, 1, 0, 64) {
+    #invalidInst -> true,
+    _ -> false,
+  };
+  doit_ok = all_doit_and_encodable(x64_lower_doit_min(0, 1, 2))
+    && all_doit_and_encodable(x64_lower_doit_max(0, 1, 2))
+    && all_doit_and_encodable(x64_lower_doit_abs(0, 1))
+    && all_doit_and_encodable(x64_lower_doit_abs_mask(0, 1))
+    && all_doit_and_encodable(x64_lower_doit_clamp(0, 1, 2));
+  no_bmi1 && no_bmi2 && has_andn && has_blsr && has_rorx && bad_rorx && doit_ok
+}

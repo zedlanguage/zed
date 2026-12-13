@@ -5,7 +5,7 @@
 //! vs `C5` VEX prefixes, and single-bit corruptions fail-closed with `#decodeError`. Delegates ModRM/SIB and
 //! SSE2/VEX/EVEX decoding to `decode_simd.zed`. Pure module (`PortCaps = []`).
 
-import bytes_util.{fits_i8, read_i32_le, read_i64_le, sign_extend_8};
+import bytes_util.{fits_i8, read_i32_le, read_u32_le, read_i64_le, sign_extend_8};
 
 import decode_simd.{
   DecodeResult,
@@ -270,7 +270,7 @@ local dec_gpr_ctrl(
   if opc >= 184 && opc <= 191 {
     if !has_rex {
       if opc != 184 || !check_len(buf, off + 1, 4) then #decodeError else DecodeResult(
-        inst: inst_ri(OP_MOV_EAX_IMM32, 0, read_i32_le(buf, off + 1)),
+        inst: inst_ri(OP_MOV_EAX_IMM32, 0, read_u32_le(buf, off + 1)),
         next_off: off + 5,
       )
     } else if rw != 1 || rr != 0 || rx != 0 || !check_len(buf, off + 1, 8) { #decodeError } else {

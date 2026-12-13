@@ -4,7 +4,7 @@
 //! from operand widths and register indices — zero hardcoded per-opcode REX tables. Delegates SSE2/VEX/EVEX
 //! encoding to `encode_simd.zed`. Pure module (`PortCaps = []`).
 
-import bytes_util.{fits_i32, fits_i8, push_u32, push_u64};
+import bytes_util.{fits_i32, fits_i8, fits_u32, push_u32, push_u64};
 
 import encode_simd.{calc_modrm_rr, emit_modrm_mem, enc_simd_ext, enc_sse2, push_opt_rex, reg_ok};
 
@@ -137,7 +137,7 @@ local enc_gpr_mov_cond(buf: [int], i: X64Inst) -> [int] | #invalidInst {
       i.imm,
     )
   } else if op == OP_MOV_EAX_IMM32 {
-    if i.dst != 0 || !fits_i32(i.imm) then #invalidInst else push_u32(buf.push(184), i.imm)
+    if i.dst != 0 || !fits_u32(i.imm) then #invalidInst else push_u32(buf.push(184), i.imm)
   } else if op == OP_SETCC {
     if !reg_ok(i.dst) || i.cc < 0 || i.cc > 15 then #invalidInst else push_opt_rex(
       buf,

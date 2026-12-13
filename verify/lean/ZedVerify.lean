@@ -5497,4 +5497,91 @@ info: 'ZedVerify.MOpLayer.ctSelect_trace_equiv' depends on axioms: [propext, Cla
 
 end MOpLayer
 
+/-!
+## Part D: Z3/SMT-Verified ISA Superoptimization Bitvector Theorems
+
+Pure `BitVec 64` algebraic identities backing `zed/backend/{x64_full,arm64_full,wasm_full}/superopt.zed`
+and the Part C `OP_MOV_EAX_IMM32` unsigned zero-extension fix. Zero `sorry`, `axiom`, or `admit`.
+-/
+namespace IsaSuperopt
+
+/-- Part C: 32-bit `mov eax, imm32` zero-extension equals exact 64-bit value iff `n < 2^32`. -/
+theorem x64_mov_eax_imm32_zext (n : Nat) (hn : n < 2 ^ 32) :
+    BitVec.zeroExtend 64 (BitVec.ofNat 32 n) = BitVec.ofNat 64 n := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.zeroExtend, BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+  omega
+
+/-- x86-64 2-instruction `LEA` multiply by 6: `t = x + (x << 1); dst = t + t`. -/
+theorem x64_lea2_mul_6 (x : BitVec 64) :
+    x * 6 = (x + (x <<< 1)) + (x + (x <<< 1)) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- x86-64 2-instruction `LEA` multiply by 10: `t = x + (x << 2); dst = t + t`. -/
+theorem x64_lea2_mul_10 (x : BitVec 64) :
+    x * 10 = (x + (x <<< 2)) + (x + (x <<< 2)) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- x86-64 2-instruction `LEA + SHL` multiply by 12: `t = x + (x << 1); dst = t << 2`. -/
+theorem x64_lea2_mul_12 (x : BitVec 64) :
+    x * 12 = (x + (x <<< 1)) <<< 2 := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- x86-64 / ARM64 2-instruction `LEA`/`ADD LSL` multiply by 15: `t = 3x; dst = t + (t << 2)`. -/
+theorem x64_lea2_mul_15 (x : BitVec 64) :
+    x * 15 = (x + (x <<< 1)) + ((x + (x <<< 1)) <<< 2) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- x86-64 2-instruction `LEA` multiply by 25: `t = 5x; dst = t + (t << 2)`. -/
+theorem x64_lea2_mul_25 (x : BitVec 64) :
+    x * 25 = (x + (x <<< 2)) + ((x + (x <<< 2)) <<< 2) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- x86-64 2-instruction `LEA` multiply by 45: `t = 5x; dst = t + (t << 3)`. -/
+theorem x64_lea2_mul_45 (x : BitVec 64) :
+    x * 45 = (x + (x <<< 2)) + ((x + (x <<< 2)) <<< 3) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- x86-64 2-instruction `LEA` multiply by 81: `t = 9x; dst = t + (t << 3)`. -/
+theorem x64_lea2_mul_81 (x : BitVec 64) :
+    x * 81 = (x + (x <<< 3)) + ((x + (x <<< 3)) <<< 3) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- ARM64 / Wasm 1-instruction `ADD LSL` multiply by 17: `x * 17 = x + (x << 4)`. -/
+theorem arm64_mul_17_add_lsl (x : BitVec 64) :
+    x * 17 = x + (x <<< 4) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, BitVec.toNat_add, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  omega
+
+/-- Wasm `@cryptosafe` masked select (mask = 0): `b ^ ((a ^ b) & 0) = b`. -/
+theorem wasm_ct_masked_select_zero (a b : BitVec 64) :
+    b ^^^ ((a ^^^ b) &&& 0#64) = b := by
+  simp
+
+/-- Wasm `@cryptosafe` masked select (mask = -1): `b ^ ((a ^ b) & ~0) = a`. -/
+theorem wasm_ct_masked_select_all_ones (a b : BitVec 64) :
+    b ^^^ ((a ^^^ b) &&& ~~~0#64) = a := by
+  have h1 : ~~~(0#64) = BitVec.allOnes 64 := by decide
+  rw [h1, BitVec.and_allOnes]
+  ext i
+  simp only [BitVec.getElem_xor]
+  cases a[i] <;> cases b[i] <;> rfl
+
+end IsaSuperopt
+
 end ZedVerify

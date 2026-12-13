@@ -157,6 +157,22 @@ read_i32_le(buf: [int], off: int) -> int {
   if b3 >= 128 then u - 4294967296 else u
 }
 
+/// Reads an unsigned 32-bit little-endian integer at [off] in [buf] (zero-extended to 64-bit).
+///
+/// ## Params
+/// - [buf]: Source byte buffer.
+/// - [off]: Start byte offset.
+///
+/// ## Returns
+/// Unsigned 32-bit integer in `[0, 2^32 - 1]`.
+read_u32_le(buf: [int], off: int) -> int {
+  b0 = bitAnd(gi(buf, off, 0), 255);
+  b1 = bitAnd(gi(buf, off + 1, 0), 255);
+  b2 = bitAnd(gi(buf, off + 2, 0), 255);
+  b3 = bitAnd(gi(buf, off + 3, 0), 255);
+  b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24)
+}
+
 /// Reads a signed 64-bit little-endian integer at [off] in [buf] without BigInt promotion.
 ///
 /// ## Params
@@ -197,6 +213,15 @@ fits_i8(v: int) -> bool = v >= -128 && v <= 127;
 /// ## Returns
 /// `true` iff `-2147483648 <= v <= 2147483647`.
 fits_i32(v: int) -> bool = v >= -2147483648 && v <= 2147483647;
+
+/// Returns `true` iff [v] fits in unsigned 32-bit integer range `[0, 2^32 - 1]`.
+///
+/// ## Params
+/// - [v]: Integer to check.
+///
+/// ## Returns
+/// `true` iff `0 <= v <= 4294967295`.
+fits_u32(v: int) -> bool = v >= 0 && v <= 4294967295;
 
 /// Computes alignment padding needed to advance [len] to a multiple of [align] (power of 2).
 ///

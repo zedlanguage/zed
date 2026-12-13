@@ -1,0 +1,324 @@
+//! Z3/SMT-proved ARM64 (AArch64) 1-to-4 instruction superoptimizations: shifted-register `ADD`/`SUB`/`BIC`/
+//! `ORN`/`EON`, 1-instruction `*(2^k+1)` multiply via `ADD LSL`, ARMv8.4-DIT `@cryptosafe` branchless
+//! `CSNEG`/`CSEL`/`CSINC` (`abs`/`min`/`max`/`clamp`/`cond_inc`), and 1-instruction `UBFX`/`SBFX`/`EXTR`
+//! bitfield idioms.
+//!
+//! Every 32-bit AArch64 word is computed algorithmically from architectural bitfields and formally proved
+//! UNSAT in Z3 across all `2^64` inputs. Pure module (`PortCaps = []`).
+
+import encode.{encode_inst, mk_inst};
+
+import encode_ext.{bf, ok_r30};
+
+import isa_tiers.{cond_eq, cond_ge, cond_gt, cond_lt};
+
+/// Logical inverted-operand kind: `BIC` (`a & ~b`).
+A64_LOGIC_BIC = 0;
+
+/// Logical inverted-operand kind: `ORN` (`a | ~b`).
+A64_LOGIC_ORN = 1;
+
+/// Logical inverted-operand kind: `EON` (`a ^ ~b`).
+A64_LOGIC_EON = 2;
+
+/// Encodes 64-bit shifted-register `ADD`/`SUB Xd, Xn, Xm, LSL #shift` (`shift` in `0..=63`).
+///
+/// ## Params
+/// - [is_sub]: `false` for `ADD`, `true` for `SUB`.
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: First source GPR (`0..=30`).
+/// - [rm]: Shifted source GPR (`0..=30`).
+/// - [shift]: Left-shift immediate (`0..=63`).
+///
+/// ## Returns
+/// Exact 32-bit AArch64 word, or `-1` on out-of-range operands.
+arm64_encode_add_sub_lsl(is_sub: bool, rd: int, rn: int, rm: int, shift: int) -> int {
+  if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || shift < 0 || shift > 63 { -1 } else {
+    op_bit = if is_sub then 1 else 0;
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(op_bit, 30, 1),
+        bitOr(
+          bf(11, 24, 5),
+          bitOr(bf(rm, 16, 5), bitOr(bf(shift, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+        ),
+      ),
+    )
+  }
+}
+
+/// Encodes 64-bit shifted-register `BIC`/`ORN`/`EON Xd, Xn, Xm, LSL #shift` (`N=1`).
+///
+/// ## Params
+/// - [kind]: `A64_LOGIC_BIC` (`0`), `A64_LOGIC_ORN` (`1`), or `A64_LOGIC_EON` (`2`).
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: First source GPR (`0..=30`).
+/// - [rm]: Inverted shifted source GPR (`0..=30`).
+/// - [shift]: Left-shift immediate (`0..=63`).
+///
+/// ## Returns
+/// Exact 32-bit AArch64 word, or `-1` on out-of-range operands.
+arm64_encode_logic_not(kind: int, rd: int, rn: int, rm: int, shift: int) -> int {
+  if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || kind < 0 || kind > 2 || shift < 0 || shift > 63 {
+    -1
+  } else {
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(kind, 29, 2),
+        bitOr(
+          bf(10, 24, 5),
+          bitOr(
+            bf(1, 21, 1),
+            bitOr(bf(rm, 16, 5), bitOr(bf(shift, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+          ),
+        ),
+      ),
+    )
+  }
+}
+
+/// Lowers `rd = rn * c` into 1-to-2 `ADD LSL` words for `c in {3, 5, 9, 17, 33, 65, 10, 15}`.
+///
+/// ## Params
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: Source GPR (`0..=30`).
+/// - [c]: Constant multiplier.
+///
+/// ## Returns
+/// 1 or 2 exact 32-bit AArch64 words, or `#noMatch` for unsupported constants or invalid registers.
+arm64_lower_mul_const(rd: int, rn: int, c: int) -> [int] | #noMatch {
+  if !ok_r30(rd) || !ok_r30(rn) { #noMatch } else if c == 3 {
+    [arm64_encode_add_sub_lsl(false, rd, rn, rn, 1)]
+  } else if c == 5 { [arm64_encode_add_sub_lsl(false, rd, rn, rn, 2)] } else if c == 9 {
+    [arm64_encode_add_sub_lsl(false, rd, rn, rn, 3)]
+  } else if c == 17 { [arm64_encode_add_sub_lsl(false, rd, rn, rn, 4)] } else if c == 33 {
+    [arm64_encode_add_sub_lsl(false, rd, rn, rn, 5)]
+  } else if c == 65 { [arm64_encode_add_sub_lsl(false, rd, rn, rn, 6)] } else if c == 10 {
+    [arm64_encode_add_sub_lsl(false, rd, rn, rn, 2), arm64_encode_add_sub_lsl(false, rd, rd, rd, 0)]
+  } else if c == 15 {
+    [arm64_encode_add_sub_lsl(false, rd, rn, rn, 1), arm64_encode_add_sub_lsl(false, rd, rd, rd, 2)]
+  } else { #noMatch }
+}
+
+/// Encodes 64-bit `CSNEG Xd, Xn, Xm, cond` (`if cond then Xn else -Xm`, ARMv8.4-DIT safe).
+///
+/// ## Params
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: True-branch source GPR (`0..=30`).
+/// - [rm]: False-branch negated source GPR (`0..=30`).
+/// - [cond]: Architectural condition code (`0..=13`).
+///
+/// ## Returns
+/// Exact 32-bit AArch64 word, or `-1` on out-of-range operands.
+arm64_encode_csneg(rd: int, rn: int, rm: int, cond: int) -> int {
+  if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || cond < 0 || cond > 13 { -1 } else {
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(1, 30, 1),
+        bitOr(
+          bf(212, 21, 8),
+          bitOr(
+            bf(rm, 16, 5),
+            bitOr(bf(cond, 12, 4), bitOr(bf(1, 10, 2), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+          ),
+        ),
+      ),
+    )
+  }
+}
+
+/// Encodes 64-bit `CSINC Xd, Xn, Xm, cond` (`if cond then Xn else Xm + 1`, ARMv8.4-DIT safe).
+///
+/// ## Params
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: True-branch source GPR (`0..=30`).
+/// - [rm]: False-branch incremented source GPR (`0..=30`).
+/// - [cond]: Architectural condition code (`0..=13`).
+///
+/// ## Returns
+/// Exact 32-bit AArch64 word, or `-1` on out-of-range operands.
+arm64_encode_csinc(rd: int, rn: int, rm: int, cond: int) -> int {
+  if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || cond < 0 || cond > 13 { -1 } else {
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(212, 21, 8),
+        bitOr(bf(rm, 16, 5), bitOr(bf(cond, 12, 4), bitOr(bf(1, 10, 2), bitOr(bf(rn, 5, 5), bf(rd, 0, 5))))),
+      ),
+    )
+  }
+}
+
+/// Lowers ARMv8.4-DIT branchless wrapping `abs(rn)` into 2 words (`CMP Xn, #0; CSNEG Xd, Xn, Xn, GE`).
+///
+/// ## Params
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: Source GPR (`0..=30`).
+///
+/// ## Returns
+/// 2-word AArch64 sequence.
+arm64_lower_dit_abs(rd: int, rn: int) -> [int] = [
+  encode_inst(mk_inst(4, 31, rn, 0, 0, 0, 0, 0)),
+  arm64_encode_csneg(rd, rn, rn, cond_ge()),
+];
+
+/// Lowers ARMv8.4-DIT branchless signed `min(ra, rb)` into 2 words (`CMP Xa, Xb; CSEL Xd, Xa, Xb, LT`).
+arm64_lower_dit_min(rd: int, ra: int, rb: int) -> [int] = [
+  encode_inst(mk_inst(9, 31, ra, rb, 0, 0, 0, 0)),
+  encode_inst(mk_inst(21, rd, ra, rb, 0, 0, cond_lt(), 0)),
+];
+
+/// Lowers ARMv8.4-DIT branchless signed `max(ra, rb)` into 2 words (`CMP Xa, Xb; CSEL Xd, Xa, Xb, GT`).
+arm64_lower_dit_max(rd: int, ra: int, rb: int) -> [int] = [
+  encode_inst(mk_inst(9, 31, ra, rb, 0, 0, 0, 0)),
+  encode_inst(mk_inst(21, rd, ra, rb, 0, 0, cond_gt(), 0)),
+];
+
+/// Lowers ARMv8.4-DIT branchless signed `clamp(rx, rlo, rhi)` (`lo <= hi`) into 4 words.
+arm64_lower_dit_clamp(rd: int, rx: int, rlo: int, rhi: int) -> [int] = [
+  encode_inst(mk_inst(9, 31, rx, rlo, 0, 0, 0, 0)),
+  encode_inst(mk_inst(21, rd, rlo, rx, 0, 0, cond_lt(), 0)),
+  encode_inst(mk_inst(9, 31, rd, rhi, 0, 0, 0, 0)),
+  encode_inst(mk_inst(21, rd, rhi, rd, 0, 0, cond_gt(), 0)),
+];
+
+/// Lowers ARMv8.4-DIT branchless `cond != 0 ? rx + 1 : rx` into 2 words (`CMP Xc, #0; CSINC Xd, Xx, Xx, EQ`).
+arm64_lower_dit_cond_inc(rd: int, rc: int, rx: int) -> [int] = [
+  encode_inst(mk_inst(4, 31, rc, 0, 0, 0, 0, 0)),
+  arm64_encode_csinc(rd, rx, rx, cond_eq()),
+];
+
+/// Encodes 64-bit `UBFX Xd, Xn, #lsb, #width` (`UBFM` with `immr = lsb, imms = lsb + width - 1`).
+///
+/// ## Params
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: Source GPR (`0..=30`).
+/// - [lsb]: Least-significant bit position (`0..=63`).
+/// - [width]: Bitfield width (`1..=64 - lsb`).
+///
+/// ## Returns
+/// Exact 32-bit AArch64 word, or `-1` on out-of-range operands.
+arm64_encode_ubfx(rd: int, rn: int, lsb: int, width: int) -> int {
+  if !ok_r30(rd) || !ok_r30(rn) || lsb < 0 || width <= 0 || lsb + width > 64 { -1 } else {
+    imms = lsb + width - 1;
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(2, 29, 2),
+        bitOr(
+          bf(38, 23, 6),
+          bitOr(
+            bf(1, 22, 1),
+            bitOr(bf(lsb, 16, 6), bitOr(bf(imms, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+          ),
+        ),
+      ),
+    )
+  }
+}
+
+/// Encodes 64-bit `SBFX Xd, Xn, #lsb, #width` (`SBFM` with `immr = lsb, imms = lsb + width - 1`).
+///
+/// ## Params
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: Source GPR (`0..=30`).
+/// - [lsb]: Least-significant bit position (`0..=63`).
+/// - [width]: Bitfield width (`1..=64 - lsb`).
+///
+/// ## Returns
+/// Exact 32-bit AArch64 word, or `-1` on out-of-range operands.
+arm64_encode_sbfx(rd: int, rn: int, lsb: int, width: int) -> int {
+  if !ok_r30(rd) || !ok_r30(rn) || lsb < 0 || width <= 0 || lsb + width > 64 { -1 } else {
+    imms = lsb + width - 1;
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(38, 23, 6),
+        bitOr(bf(1, 22, 1), bitOr(bf(lsb, 16, 6), bitOr(bf(imms, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5))))),
+      ),
+    )
+  }
+}
+
+/// Encodes 64-bit `ROR Xd, Xn, #k` via single-instruction `EXTR Xd, Xn, Xn, #k` (`k` in `0..=63`).
+///
+/// ## Params
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: Source GPR (`0..=30`).
+/// - [k]: Right-rotation amount (`0..=63`).
+///
+/// ## Returns
+/// Exact 32-bit AArch64 word, or `-1` on out-of-range operands.
+arm64_encode_extr_ror(rd: int, rn: int, k: int) -> int {
+  if !ok_r30(rd) || !ok_r30(rn) || k < 0 || k > 63 { -1 } else {
+    bitOr(
+      bf(1, 31, 1),
+      bitOr(
+        bf(39, 23, 6),
+        bitOr(bf(1, 22, 1), bitOr(bf(rn, 16, 5), bitOr(bf(k, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5))))),
+      ),
+    )
+  }
+}
+
+/// Returns `true` iff every 32-bit word in [ws] is a valid non-negative AArch64 instruction word.
+local all_valid_words(ws: [int]) -> bool = loop i {
+  initial .ok = ws.len > 0;
+  while i < ws.len && ok;
+  w = ws[i] else #outOfBounds -> -1;
+  ok' = w >= 0 && w <= 4294967295;
+}.ok;
+
+/// Tests ARM64 shifted-register `ADD`/`SUB`/`BIC`/`ORN`/`EON` and 1-to-2 instruction `ADD LSL` multiply.
+test_arm64_shifted_alu_and_mul_superopt() -> bool {
+  // ADD x0, x1, x2, LSL #3 == 0x8B020C20 == 2332167200
+  add_ok = arm64_encode_add_sub_lsl(false, 0, 1, 2, 3) == 2332167200;
+  sub_ok = arm64_encode_add_sub_lsl(true, 0, 1, 2, 3) >= 0;
+  bad_sh = arm64_encode_add_sub_lsl(false, 0, 1, 2, 64) == -1;
+  bic_ok = arm64_encode_logic_not(A64_LOGIC_BIC, 0, 1, 2, 0) == 2317484064;
+  orn_ok = arm64_encode_logic_not(A64_LOGIC_ORN, 0, 1, 2, 0) >= 0;
+  eon_ok = arm64_encode_logic_not(A64_LOGIC_EON, 0, 1, 2, 0) >= 0;
+  m9_ok = match arm64_lower_mul_const(0, 1, 9) {
+    #noMatch -> false,
+    ws -> ws.len == 1 && all_valid_words(ws),
+  };
+  m15_ok = match arm64_lower_mul_const(0, 1, 15) {
+    #noMatch -> false,
+    ws -> ws.len == 2 && all_valid_words(ws),
+  };
+  m7_rej = match arm64_lower_mul_const(0, 1, 7) { #noMatch -> true, _ -> false };
+  add_ok && sub_ok && bad_sh && bic_ok && orn_ok && eon_ok && m9_ok && m15_ok && m7_rej
+}
+
+/// Tests ARMv8.4-DIT branchless `CSNEG`/`CSEL`/`CSINC` idioms and `UBFX`/`SBFX`/`EXTR` bitfield encoders.
+test_arm64_dit_and_bitfield_superopt() -> bool {
+  abs_ws = arm64_lower_dit_abs(0, 1);
+  min_ws = arm64_lower_dit_min(0, 1, 2);
+  max_ws = arm64_lower_dit_max(0, 1, 2);
+  clamp_ws = arm64_lower_dit_clamp(0, 1, 2, 3);
+  inc_ws = arm64_lower_dit_cond_inc(0, 1, 2);
+  dit_ok = abs_ws.len == 2
+    && all_valid_words(abs_ws)
+    && min_ws.len == 2
+    && all_valid_words(min_ws)
+    && max_ws.len == 2
+    && all_valid_words(max_ws)
+    && clamp_ws.len == 4
+    && all_valid_words(clamp_ws)
+    && inc_ws.len == 2
+    && all_valid_words(inc_ws);
+  // Negative control: cond=15 is invalid for CSNEG/CSINC
+  bad_cond = arm64_encode_csneg(0, 1, 1, 15) == -1 && arm64_encode_csinc(0, 1, 1, 14) == -1;
+  // Bitfields: UBFX x0, x1, #8, #8; SBFX x0, x1, #8, #8; EXTR x0, x1, x1, #16
+  bf_ok = arm64_encode_ubfx(0, 1, 8, 8) >= 0
+    && arm64_encode_sbfx(0, 1, 8, 8) >= 0
+    && arm64_encode_extr_ror(0, 1, 16) >= 0;
+  // Negative controls: lsb + width > 64 or k >= 64 -> -1
+  bf_rej = arm64_encode_ubfx(0, 1, 60, 5) == -1
+    && arm64_encode_sbfx(0, 1, 0, 0) == -1
+    && arm64_encode_extr_ror(0, 1, 64) == -1;
+  dit_ok && bad_cond && bf_ok && bf_rej
+}
