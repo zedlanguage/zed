@@ -133,9 +133,7 @@ fn converge_one_subdag(
         Ok(r) => r,
         Err(err) => return skip_or_egraph_err(err),
     };
-    if let Err(err) = eg.rebuild() {
-        return skip_or_egraph_err(ZirBridgeError::EGraph(err));
-    }
+    eg.rebuild().map_err(egraph_err_val)?;
 
     let result_is_float = matches!(sd.root_type, ZirType::F64 | ZirType::F32);
     let sat = saturate_and_extract(&mut eg, root, result_is_float, cfg)?;

@@ -1133,14 +1133,21 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
         true,
         sp,
     )?;
-    let (_, sv) = bsub.emit_prim(
+    let (_, sv1) = bsub.emit_prim(
         rsub,
         PrimOp::Sub,
         &[psub[0], psub[1]],
         EdgeFact::typed(ZirType::Int),
         sp,
     )?;
-    bsub.set_region_results(rsub, &[sv])?;
+    let (_, sv2) = bsub.emit_prim(
+        rsub,
+        PrimOp::Sub,
+        &[sv1, psub[1]],
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    bsub.set_region_results(rsub, &[sv2])?;
     let msub = bsub.finish();
     let ssds = extract_pure_subdags_in_region(&msub, rsub, SubdagConfig::default());
     let mut eg_s = EGraph::new();

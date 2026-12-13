@@ -60,6 +60,9 @@ fn subdag_pass_handles_empty_missing_and_cryptosafe_candidates()
     let mut tiny_cfg = cfg.clone();
     tiny_cfg.converge.limits.max_nodes = 1;
     assert!(run_subdag_pass(&m, &[(fid, false)], &tiny_cfg, &it, &mut acc)?.is_none());
+    let mut zero_cfg = cfg.clone();
+    zero_cfg.converge.limits.max_classes = 0;
+    let _ = run_subdag_pass(&m, &[(fid, false)], &zero_cfg, &it, &mut acc);
     assert!(skip_or_egraph_err(ZirBridgeError::Reconstruct { detail: "boom" }).is_err());
     // Cover F64 sub-DAG lowering + extraction path (`result_is_float == true`)
     let ff = EdgeFact::typed(ZirType::F64);
