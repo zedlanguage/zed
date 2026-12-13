@@ -9,7 +9,11 @@
 
 use std::error::Error;
 
-use zed_codegen::abi_dual::{DualNicheContext, classify_dual_niche, emit_niche_boundary_clif};
+use zed_codegen::abi_dual::{
+    DualNicheContext, LoweringStrategy, classify_dual_niche, compute_layout_witness,
+    emit_dual_strategy_stub_clif, emit_niche_boundary_clif, seal_result_row,
+};
+use zed_codegen::abi_map::ConstBlobPool;
 use zed_codegen::simd::{
     SimdElem, SimdKernelOp, SimdKernelPlan, compile_simd_kernel_jit, inspect_simd_kernel_codegen,
 };
@@ -180,6 +184,10 @@ main() -> (f64, f64, f64, f64, f64) {
     Ok(())
 }
 
+fn has_fcmp_uno(clif: &str) -> bool {
+    clif.contains("fcmp uno") || clif.contains("fcmp.f64 uno") || clif.contains("fcmp.f32 uno")
+}
+
 #[test]
 fn t03_clif_ir_elides_interior_nan_canon_and_preserves_boundaries() -> TestRes {
     let src = r#"
@@ -218,14 +226,23 @@ main() -> f64 = hot_f64_loop(1.0, 2.0, 4) + f64(hot_f32_chain(f32(1.5), f32(2.5)
         .iter()
         .find(|f| f.name == "hot_f64_loop")
         .ok_or("missing hot_f64_loop in inspect output")?;
+    let loop_body = hot_f64
+        .clif
+        .split("\nblock")
+        .find(|blk| blk.contains("sqrt") && blk.contains("fdiv"))
+        .ok_or_else(|| {
+            format!(
+                "expected unboxed float loop block in hot_f64_loop:\n{}",
+                hot_f64.clif
+            )
+        })?;
     assert!(
-        !hot_f64.clif.contains("fcmp uno"),
-        "hot_f64_loop must emit ZERO interior fcmp uno instructions:\n{}",
-        hot_f64.clif
+        !has_fcmp_uno(loop_body),
+        "hot_f64_loop body must emit ZERO interior fcmp uno instructions:\n{loop_body}"
     );
     assert!(
-        hot_f64.clif.contains("sqrt") && hot_f64.clif.contains("fdiv"),
-        "expected unboxed float ops in hot_f64_loop:\n{}",
+        has_fcmp_uno(&hot_f64.clif) && hot_f64.clif.contains("bitcast.i64"),
+        "hot_f64_loop exit Word-boxing boundary must preserve fcmp uno canonicalization:\n{}",
         hot_f64.clif
     );
 
@@ -234,7 +251,7 @@ main() -> f64 = hot_f64_loop(1.0, 2.0, 4) + f64(hot_f32_chain(f32(1.5), f32(2.5)
         .find(|f| f.name == "hot_f32_chain")
         .ok_or("missing hot_f32_chain in inspect output")?;
     assert!(
-        !hot_f32.clif.contains("fcmp uno"),
+        !has_fcmp_uno(&hot_f32.clif),
         "hot_f32_chain must emit ZERO interior fcmp uno instructions:\n{}",
         hot_f32.clif
     );
@@ -244,7 +261,7 @@ main() -> f64 = hot_f64_loop(1.0, 2.0, 4) + f64(hot_f32_chain(f32(1.5), f32(2.5)
         .find(|f| f.name == "copysign_user")
         .ok_or("missing copysign_user in inspect output")?;
     assert!(
-        cs_fn.clif.contains("fcopysign") && cs_fn.clif.contains("fcmp uno"),
+        cs_fn.clif.contains("fcopysign") && has_fcmp_uno(&cs_fn.clif),
         "copysign_user must emit fcopysign with arg2 fcmp uno boundary canon:\n{}",
         cs_fn.clif
     );
@@ -252,10 +269,24 @@ main() -> f64 = hot_f64_loop(1.0, 2.0, 4) + f64(hot_f32_chain(f32(1.5), f32(2.5)
     // Dual-niche ABI boundary adapters for F32 and F64 must canonicalize NaN before bitcast.
     let f32_plan = classify_dual_niche(&ZirType::F32, None, DualNicheContext::default());
     let f32_art = emit_niche_boundary_clif("bnd_f32", &f32_plan)?;
-    assert!(f32_art.verified && f32_art.clif_ir.contains("fcmp uno"));
+    assert!(f32_art.verified && has_fcmp_uno(&f32_art.clif_ir));
+    let f32_wit = compute_layout_witness(&ZirType::F32, None);
+    let f32_row = seal_result_row(&ZirType::F32, None, DualNicheContext::default());
+    let f32_stub = emit_dual_strategy_stub_clif(
+        "stub_f32",
+        LoweringStrategy::MonomorphizedSpeed,
+        &f32_wit,
+        &f32_row,
+    )?;
+    assert!(f32_stub.verified && f32_stub.clif_ir.contains("f32"));
+    let mut blob_pool = ConstBlobPool::default();
+    assert!(blob_pool.is_empty() && blob_pool.len() == 0);
+    assert_eq!(blob_pool.intern_bytes(&[]), (0, 0));
+    let _ = blob_pool.intern_bytes(b"nan");
+    assert!(!blob_pool.is_empty() && blob_pool.len() == 1);
     let f64_plan = classify_dual_niche(&ZirType::F64, None, DualNicheContext::default());
     let f64_art = emit_niche_boundary_clif("bnd_f64", &f64_plan)?;
-    assert!(f64_art.verified && f64_art.clif_ir.contains("fcmp uno"));
+    assert!(f64_art.verified && has_fcmp_uno(&f64_art.clif_ir));
 
     // SIMD canonical binary-tree reduction scalar returns must canonicalize negative/payload NaN.
     let plan64 = SimdKernelPlan::new(
@@ -269,7 +300,7 @@ main() -> f64 = hot_f64_loop(1.0, 2.0, 4) + f64(hot_f32_chain(f32(1.5), f32(2.5)
     )?;
     let clif64 = inspect_simd_kernel_codegen(&plan64, OptLevel::Speed)?;
     assert!(
-        clif64.clif.contains("fcmp uno"),
+        has_fcmp_uno(&clif64.clif),
         "SIMD F64 scalar return missing fcmp uno:\n{}",
         clif64.clif
     );
@@ -289,7 +320,7 @@ main() -> f64 = hot_f64_loop(1.0, 2.0, 4) + f64(hot_f32_chain(f32(1.5), f32(2.5)
     )?;
     let clif32 = inspect_simd_kernel_codegen(&plan32, OptLevel::Speed)?;
     assert!(
-        clif32.clif.contains("fcmp uno"),
+        has_fcmp_uno(&clif32.clif),
         "SIMD F32 scalar return missing fcmp uno:\n{}",
         clif32.clif
     );
