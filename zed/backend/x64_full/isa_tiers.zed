@@ -192,9 +192,9 @@ TIER_V2_PLUS_MASK = bitOr(
   bitOr(FEAT_POPCNT, bitOr(FEAT_PCLMULQDQ, FEAT_AES)),
 );
 
-/// Standard psABI `v3` core mask (`SSE2 + SSE4.1 + SSE4.2 + POPCNT + LZCNT + BMI1/2 + AVX/2 + FMA`).
+/// Standard psABI `v3` core mask (`SSE2 + SSSE3 + SSE4.1 + SSE4.2 + POPCNT + LZCNT + BMI1/2 + AVX/2 + FMA`).
 TIER_V3_CORE_MASK = bitOr(
-  bitOr(bitOr(FEAT_SSE2, FEAT_SSE41), bitOr(FEAT_SSE42, FEAT_POPCNT)),
+  bitOr(bitOr(FEAT_SSE2, FEAT_SSSE3), bitOr(bitOr(FEAT_SSE41, FEAT_SSE42), FEAT_POPCNT)),
   bitOr(bitOr(FEAT_LZCNT, FEAT_BMI1), bitOr(FEAT_BMI2, bitOr(FEAT_AVX, bitOr(FEAT_AVX2, FEAT_FMA)))),
 );
 

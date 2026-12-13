@@ -40,6 +40,7 @@ import opt.vectorize.types.{
   VecError,
   simd_target_avx2,
   simd_target_avx512_evl,
+  simd_target_sve_evl,
   simd_target_neon,
   simd_target_scalar_only,
   simd_target_wasm_simd128,
@@ -47,6 +48,7 @@ import opt.vectorize.types.{
 
 import zir.intrinsics.{
   IntrinsicId,
+  cpu_feat_arm_sve2,
   cpu_feat_avx2,
   cpu_feat_neon,
   cpu_feat_wasm_simd128,
@@ -103,7 +105,9 @@ simd_target_for_tier(tier: CpuTierSpec) -> SimdTargetSpec = match tier.arch {
       is_cryptosafe_target: false,
     )
   },
-  #aarch64 -> simd_target_neon(),
+  #aarch64 -> if bitAnd(tier.req_mask, cpu_feat_arm_sve2()) != 0 { simd_target_sve_evl() } else {
+    simd_target_neon()
+  },
   #armSoftfp -> if bitAnd(tier.req_mask, cpu_feat_neon()) != 0 { simd_target_neon() } else {
     simd_target_scalar_only()
   },

@@ -291,7 +291,7 @@ struct X86IsaFlags {
 /// Derives all 17 Cranelift x86-64 ISA feature flags from [mask], [opt], and [is_pic].
 build_x86_isa_flags(opt: OptLevel, is_pic: bool, mask: int) -> X86IsaFlags {
   has = (bit: int) -> bitAnd(mask, bit) == bit;
-  ssse3 = has(cpu_feat_ssse3()) || has(cpu_feat_sse41());
+  ssse3 = has(cpu_feat_ssse3());
   sse41 = ssse3 && has(cpu_feat_sse41());
   sse42 = sse41 && has(cpu_feat_sse42());
   avx = sse42 && has(cpu_feat_avx());

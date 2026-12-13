@@ -411,7 +411,7 @@ fn apply_x86_64_mask_flags(
     mask: u64,
 ) -> Result<(), CodegenError> {
     let has = |bit: u64| (mask & bit) == bit;
-    let ssse3 = has(cpu_feat::SSSE3) || has(cpu_feat::SSE41);
+    let ssse3 = has(cpu_feat::SSSE3);
     let sse41 = ssse3 && has(cpu_feat::SSE41);
     let sse42 = sse41 && has(cpu_feat::SSE42);
     let avx = sse42 && has(cpu_feat::AVX);

@@ -1,0 +1,106 @@
+//! Pure-Zed regression tests for Lemire x86-64 microarchitecture tiers across `zed/selfhost/`:
+//! 1. `--cpu-tiers=multi` expands to `baseline,v3+,v4+` (`128/256/512`-bit), `v4+` is sole 512-bit tier.
+//! 2. `build_x86_isa_flags` gates `has_ssse3` strictly on `SSSE3` (never `SSE41` proxy) and decouples
+//!    `has_avx512vl` from 512-bit auto-vectorization.
+//! 3. `simd_target_for_tier` selects 512-bit EVL only on `v4+` and mirrors `ARM_SVE2` on AArch64.
+
+import codegen.intrinsics.{build_x86_isa_flags, target_intrinsic_lowering};
+
+import opt.intrinsic_vec.{simd_target_for_tier};
+
+import zir.intrinsics.{
+  cpu_feat_arm_sve2,
+  cpu_feat_avx512bw,
+  cpu_feat_avx512cd,
+  cpu_feat_avx512dq,
+  cpu_feat_avx512vl,
+  cpu_feat_sse2,
+  cpu_feat_sse41,
+  cpu_feat_ssse3,
+  cpu_feat_x86_v4,
+  cpu_feat_x86_v4_plus,
+};
+
+import zir.intrinsics_tiers.{
+  cpu_tier_baseline,
+  cpu_tier_from_host_mask,
+  cpu_tier_from_name,
+  cpu_tier_parse_tier_list,
+};
+
+/// Verifies `"multi"` expands to `baseline,v3+,v4+` with widths `128,256,512` and `v4` stays 256-bit.
+lemire_multi_and_v4_plus_only_512() -> bool {
+  multi_ok = match cpu_tier_parse_tier_list("multi", #x86_64) {
+    #err(_) -> false,
+    ts -> ts.len == 3
+      && match ts[0] { #outOfBounds -> false, t -> t.name == "baseline" && t.vector_width_bits == 128 }
+      && match ts[1] { #outOfBounds -> false, t -> t.name == "v3+" && t.vector_width_bits == 256 }
+      && match ts[2] { #outOfBounds -> false, t -> t.name == "v4+" && t.vector_width_bits == 512 },
+  };
+  v4_ok = match cpu_tier_from_name("v4", #x86_64) {
+    #err(_) -> false,
+    t -> {
+      st = simd_target_for_tier(t);
+      t.vector_width_bits == 256 && st.isa == #avx2_256 && st.vector_bits == 256 && !st.has_evl_predication
+    },
+  };
+  v4p_ok = match cpu_tier_from_name("v4+", #x86_64) {
+    #err(_) -> false,
+    t -> {
+      st = simd_target_for_tier(t);
+      t.vector_width_bits == 512 && st.isa == #avx512Evl512 && st.vector_bits == 512 && st.has_evl_predication
+    },
+  };
+  multi_ok && v4_ok && v4p_ok
+} test { lemire_multi_and_v4_plus_only_512() -> true }
+
+/// Verifies `SSSE3`-only accepts `SimdSwizzleU8x16` (`pshufb`) while `SSE41`-only & baseline reject it.
+lemire_ssse3_strict_gating_no_sse41_proxy() -> bool {
+  ssse3_only = bitOr(cpu_feat_sse2(), cpu_feat_ssse3());
+  sse41_only = bitOr(cpu_feat_sse2(), cpu_feat_sse41());
+  base = cpu_feat_sse2();
+  f_ssse3 = build_x86_isa_flags(#speed, false, ssse3_only);
+  f_sse41 = build_x86_isa_flags(#speed, false, sse41_only);
+  f_base = build_x86_isa_flags(#speed, false, base);
+  low_ssse3 = match target_intrinsic_lowering(#x86_64, ssse3_only, #simdSwizzleU8x16) {
+    #nativeInst(n) -> n.clif_mnemonic == "pshufb",
+    #fallbackToZedBody -> false,
+  };
+  low_sse41 = match target_intrinsic_lowering(#x86_64, sse41_only, #simdSwizzleU8x16) {
+    #fallbackToZedBody -> true,
+    #nativeInst(_) -> false,
+  };
+  low_base = match target_intrinsic_lowering(#x86_64, base, #simdSwizzleU8x16) {
+    #fallbackToZedBody -> true,
+    #nativeInst(_) -> false,
+  };
+  f_ssse3.has_ssse3
+    && !f_ssse3.has_sse41
+    && !f_sse41.has_ssse3
+    && !f_base.has_ssse3
+    && low_ssse3
+    && low_sse41
+    && low_base
+} test { lemire_ssse3_strict_gating_no_sse41_proxy() -> true }
+
+/// Verifies Skylake-X `AVX512VL` decouples from 512-bit auto-vec and AArch64 `ARM_SVE2` selects SVE EVL.
+lemire_skx_vl_decoupling_and_aarch64_sve2() -> bool {
+  skx_mask = bitOr(
+    cpu_feat_x86_v4(),
+    bitOr(cpu_feat_avx512bw(), bitOr(cpu_feat_avx512cd(), bitOr(cpu_feat_avx512dq(), cpu_feat_avx512vl()))),
+  );
+  skx_tier = cpu_tier_from_host_mask(#x86_64, skx_mask);
+  skx_flags = build_x86_isa_flags(#speed, false, skx_mask);
+  v4p_flags = build_x86_isa_flags(#speed, false, cpu_feat_x86_v4_plus());
+  a64_base = cpu_tier_baseline(#aarch64);
+  a64_sve2 = cpu_tier_from_host_mask(#aarch64, cpu_feat_arm_sve2());
+  skx_tier.vector_width_bits == 256
+    && simd_target_for_tier(skx_tier).isa == #avx2_256
+    && simd_target_for_tier(skx_tier).vector_bits == 256
+    && skx_flags.has_avx512vl
+    && v4p_flags.has_avx512vl
+    && v4p_flags.has_avx512vbmi
+    && v4p_flags.has_avx512vnni
+    && simd_target_for_tier(a64_base).isa == #neon128
+    && simd_target_for_tier(a64_sve2).isa == #sveEvl
+} test { lemire_skx_vl_decoupling_and_aarch64_sve2() -> true }
