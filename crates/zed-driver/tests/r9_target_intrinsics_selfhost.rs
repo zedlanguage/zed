@@ -1128,11 +1128,11 @@ main() -> (int, int) = {
     m_csq = mlir_emit_ti_func(0, 1023, true, 7, true);
     m_cop = mlir_emit_ti_func(0, 1023, true, 14, false);
     m_u8v = mlir_emit_ti_func(0, 1023, true, 23, false);
-    ok_mlir = if m_fma == "func.func @zed_ti_call(%a: f64, %b: f64, %c: f64) -> f64 { %r = math.fma %a, %b, %c : f64; return %r : f64 }"
-        && m_rot == "func.func @zed_ti_call(%a: i64, %b: i64) -> i64 { %r = llvm.fshl.i64 %a, %a, %b : i64; return %r : i64 }"
-        && m_csq == "func.func @zed_ti_call(%a: f64) -> f64 { %r = func.call @zed_fallback(%a) : (f64) -> f64; return %r : f64 }"
-        && m_cop == "func.func @zed_ti_call(%a: f64, %b: f64) -> f64 { %r = math.copysign %a, %b : f64; return %r : f64 }"
-        && m_u8v == "func.func @zed_ti_call(%a: vector<16xi8>) -> i1 { %r = vector.utf8.swizzle %a : (vector<16xi8>) -> i1; return %r : i1 }"
+    ok_mlir = if m_fma == "func.func @zed_ti_call(%a: f64, %b: f64, %c: f64) -> f64 {\n  %r = math.fma %a, %b, %c : f64\n  func.return %r : f64\n}"
+        && m_rot == "func.func @zed_ti_call(%a: i64, %b: i64) -> i64 {\n  %r = \"llvm.intr.fshl\"(%a, %a, %b) : (i64, i64, i64) -> i64\n  func.return %r : i64\n}"
+        && m_csq == "func.func @zed_ti_call(%a: f64) -> f64 {\n  %r = func.call @zed_fallback(%a) : (f64) -> f64\n  func.return %r : f64\n}"
+        && m_cop == "func.func @zed_ti_call(%a: f64, %b: f64) -> f64 {\n  %r = math.copysign %a, %b : f64\n  func.return %r : f64\n}"
+        && m_u8v == "func.func @zed_ti_call(%a: vector<16xi8>) -> i1 {\n  %r = func.call @zed_simd_utf8_validate(%a) : (vector<16xi8>) -> i1\n  func.return %r : i1\n}"
     then 1 else 0;
     (ok_hdl, ok_mlir)
 };

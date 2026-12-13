@@ -137,20 +137,30 @@ local sext(f: int, bits: int) -> int = if bits <= 0 then f else if f >= shl(1, b
 local a64_fields_ok(i: A64Inst) -> bool {
   op = i.op;
   regs3 = reg_ok(i.rd) && reg_ok(i.rn) && reg_ok(i.rm);
+  z_regs = i.rd == 0 && i.rn == 0 && i.rm == 0;
   if op == A64_ADD_IMM || op == A64_SUB_IMM {
-    reg_ok(i.rd) && reg_ok(i.rn) && i.imm >= 0 && i.imm <= 4095
-  } else if op == A64_ADD_LSL { regs3 && i.imm >= 0 && i.imm <= 63 } else if op == A64_MUL {
-    regs3
+    reg_ok(i.rd) && reg_ok(i.rn) && i.rm == 0 && i.cond == 0 && i.imm >= 0 && i.imm <= 4095
+  } else if op == A64_ADD_LSL { regs3 && i.cond == 0 && i.imm >= 0 && i.imm <= 63 } else if op == A64_MUL {
+    regs3 && i.imm == 0 && i.cond == 0
   } else if op == A64_LDR || op == A64_STR {
-    reg_ok(i.rd) && reg_ok(i.rn) && i.imm >= 0 && i.imm <= 32760 && bitAnd(i.imm, 7) == 0
-  } else if op == A64_CMP { reg_ok(i.rn) && reg_ok(i.rm) } else if op == A64_CSEL {
-    regs3 && i.cond >= 0 && i.cond <= 13
-  } else if op == A64_BCOND { i.imm >= -262144 && i.imm < 262144 && i.cond >= 0 && i.cond <= 13 } else if op
-    == A64_B
-    || op == A64_BL { i.imm >= -33554432 && i.imm < 33554432 } else if op == A64_RET { true } else if op
-    == A64_BRK
-    || op == A64_MOVZ { i.imm >= 0 && i.imm <= 65535 && (op == A64_BRK || reg_ok(i.rd)) } else if op
-    == A64_MSR_DIT { i.imm == 0 || i.imm == 1 } else { false }
+    reg_ok(i.rd)
+      && reg_ok(i.rn)
+      && i.rm == 0
+      && i.cond == 0
+      && i.imm >= 0
+      && i.imm <= 32760
+      && bitAnd(i.imm, 7) == 0
+  } else if op == A64_CMP {
+    i.rd == 0 && reg_ok(i.rn) && reg_ok(i.rm) && i.imm == 0 && i.cond == 0
+  } else if op == A64_CSEL { regs3 && i.imm == 0 && i.cond >= 0 && i.cond <= 13 } else if op == A64_BCOND {
+    z_regs && i.imm >= -262144 && i.imm < 262144 && i.cond >= 0 && i.cond <= 13
+  } else if op == A64_B || op == A64_BL {
+    z_regs && i.cond == 0 && i.imm >= -33554432 && i.imm < 33554432
+  } else if op == A64_RET { z_regs && i.imm == 0 && i.cond == 0 } else if op == A64_BRK {
+    z_regs && i.cond == 0 && i.imm >= 0 && i.imm <= 65535
+  } else if op == A64_MOVZ {
+    reg_ok(i.rd) && i.rn == 0 && i.rm == 0 && i.cond == 0 && i.imm >= 0 && i.imm <= 65535
+  } else if op == A64_MSR_DIT { z_regs && i.cond == 0 && (i.imm == 0 || i.imm == 1) } else { false }
 }
 
 /// Algorithmically encodes one canonical A64 instruction into its 32-bit word.

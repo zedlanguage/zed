@@ -109,8 +109,8 @@ local lt_validate_zir_ops(
       ar = lt_op_arity(op);
       want_ty = lt_op_operand_ty(op);
       want_ty2 = if op == 9 then 2 else 1;
-      bad_const = op == 1 && (av < min_i64 || av > max_i64);
-      bad_op = op < 1 || op > 17 || op == 13 && av < 0 || bad_const;
+      bad_const = op is int[1..=2] && (av < min_i64 || av > max_i64);
+      bad_op = op < 1 || op > 17 || op == 13 && (av < 0 || av > max_i64) || bad_const;
       bad_r0 = ar >= 1 && (x0 < 0 || x0 >= i || lt_op_result_ty(lt_get(ops, x0, 0)) != want_ty);
       bad_r1 = ar >= 2 && (x1 < 0 || x1 >= i || lt_op_result_ty(lt_get(ops, x1, 0)) != want_ty);
       bad_r2 = ar >= 3 && (av < 0 || av >= i || lt_op_result_ty(lt_get(ops, av, 0)) != want_ty2);

@@ -59,11 +59,10 @@ struct CheckReport { mops: int, accesses: int, edges: int, facts: int }
 local struct FactIndex { starts: [int], by_key: Map(int, int) }
 
 /// Returns the fact for `(pc, reg)` or [#none].
-local fact_at(hints: MopHints, ix: FactIndex, pc: int, reg: int) -> PtrFact | #none = match ix.by_key.get(
-  pc * 64 + reg,
-) {
-  #notFound -> #none,
-  k -> hints.facts[k] else #outOfBounds -> #none,
+local fact_at(hints: MopHints, ix: FactIndex, pc: int, reg: int) -> PtrFact | #none = if reg < 0 || reg > 63 {
+  #none
+} else {
+  match ix.by_key.get(pc * 64 + reg) { #notFound -> #none, k -> hints.facts[k] else #outOfBounds -> #none }
 };
 
 /// Returns the PC of fact [k] (`-1` when out of range).
@@ -150,7 +149,7 @@ local live_post(m: MOp, live: int) -> int {
 
 /// Successor micro-op indices of [m] at [pc] (`-1` slots unused).
 local successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_BRANCH {
-  if m.flag == 1 then [pc + 1, m.imm] else [m.imm]
+  if m.flag != 0 then [pc + 1, m.imm] else [m.imm]
 } else if m.kind == MOP_GUARD || m.kind == MOP_SYS && m.flag == SYS_RET { [] } else { [pc + 1] };
 
 /// Re-validates every fact and the liveness mask claimed at successor [s] against the transfer of [m].
@@ -219,8 +218,9 @@ mop_check(prog: [MOp], hints: MopHints) -> CheckReport
         is_mem = m.kind == MOP_LOAD || m.kind == MOP_STORE;
         acc = if is_mem then access_ok(hints, ix, m, pc) else 0;
         succ = successors(m, pc);
+        call_bad = m.kind == MOP_SYS && m.flag == SYS_CALL && (m.imm < 0 || m.imm >= n);
         cfg_bad = loop k {
-          initial .bad = false;
+          initial .bad = call_bad;
           while k < succ.len;
           s = succ[k] else #outOfBounds -> -1;
           bad' = bad || s < 0 || s >= n;

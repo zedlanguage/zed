@@ -142,7 +142,7 @@ pipeline_emit_mlir_schedule(plan: GpuPipelinePlan) -> Utf8String | #targetBlocke
       ++ mb_ty
       ++ "  nvgpu.mbarrier.init %mb[%c0], %c32 : "
       ++ mb_ty
-      ++ "  %tok = nvgpu.device_async_copy %gmem[%c0], %smem[%c0], 16 : "
+      ++ "  %tok = nvgpu.device_async_copy %gmem[%c0], %smem[%c0], 8 : "
       ++ "memref<?xf16, 1> to memref<?xf16, 3>\n"
       ++ "  nvgpu.mbarrier.arrive.expect_tx %mb[%c0], %tx_bytes : "
       ++ mb_ty
@@ -161,7 +161,7 @@ pipeline_emit_mlir_schedule(plan: GpuPipelinePlan) -> Utf8String | #targetBlocke
       ++ ", smem="
       ++ b_str
       ++ "B)\n"
-      ++ "  %val = amdgpu.raw_buffer_load %gmem[%c0] : memref<?xf16, 1>, i32 -> vector<4xf16>\n"
+      ++ "  %val = amdgpu.raw_buffer_load %gmem[%c0_i32] : memref<?xf16, 1>, i32 -> vector<4xf16>\n"
       ++ "  %slot = arith.andi %head, %c"
       ++ mask_str
       ++ " : index\n"

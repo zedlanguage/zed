@@ -207,6 +207,15 @@ smem_plan_tile(
   }
 }
 
+/// Greatest common divisor for positive integers.
+local lay_gcd(a: int, b: int) -> int = loop {
+  initial .x = a;
+  initial y = b;
+  while y != 0;
+  x' = y;
+  y' = x mod y else #divByZero -> 0;
+}.x;
+
 /// Target-validated MMA warp-tile distribution (`dtype_tag`: 1=f16/bf16, 2=fp8/i8, 3=f64, 4=f32). ISA tags:
 /// 1=cuda_m16n8k16, 2=cuda_m16n8k32, 3=cuda_m8n8k4_f64, 4=rocm_16x16x16, 5=rocm_16x16x32_fnuz,
 /// 6=rocm_16x16x4_f64, 7=metal_8x8x8, 8=spirv_coopmat_16x16x16.
@@ -239,18 +248,21 @@ mma_plan_warp_tile(
     } else {
       wm = tile_m div mma_m;
       wn = tile_n div mma_n;
-      if wm * wn < num_warps || wm * wn mod num_warps != 0 then #invalidLayout else MmaTilePlan(
-        target_id:,
-        mma_m:,
-        mma_n:,
-        mma_k:,
-        warp_width: warp_w,
-        warps_m: wm,
-        warps_n: wn,
-        k_steps: tile_k div mma_k,
-        smem_bytes: smem_req,
-        isa_tag: isa,
-      )
+      if wm * wn < num_warps || wm * wn mod num_warps != 0 { #invalidLayout } else {
+        g = lay_gcd(wm, num_warps);
+        MmaTilePlan(
+          target_id:,
+          mma_m:,
+          mma_n:,
+          mma_k:,
+          warp_width: warp_w,
+          warps_m: g,
+          warps_n: num_warps div g else #divByZero -> 1,
+          k_steps: tile_k div mma_k,
+          smem_bytes: smem_req,
+          isa_tag: isa,
+        )
+      }
     }
   }
 }

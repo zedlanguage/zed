@@ -64,22 +64,28 @@ local set_sec(mask: int, r: int, t: bool) -> int = if r < 0 || r > 33 then mask 
   shl(1, r),
 ) else mask - bitAnd(mask, shl(1, r));
 
+/// Returns `true` iff [r] is a valid GPR index (`0..=31`) or unused (`-1`).
+local gpr_ok(r: int) -> bool = r >= -1 && r <= 31;
+
 /// Taint transfer and local CT rule check of [m]; returns the post mask or `-1` on a violation.
 local ct_step(m: MOp, mask: int, dit: int) -> int {
-  s1 = is_sec(mask, m.src1);
-  s2 = is_sec(mask, m.src2);
-  k = m.kind;
-  if k == MOP_SET_REG {
-    t = if m.flag == 1 then false else s1 || m.flag != 0 && s2;
-    if m.flag == 3 && t && dit != 1 then -1 else set_sec(mask, m.dst, t)
-  } else if k == MOP_LOAD { if s1 then -1 else set_sec(mask, m.dst, is_sec(mask, CT_MEM_BIT)) } else if k
-    == MOP_STORE { if s1 then -1 else set_sec(mask, CT_MEM_BIT, is_sec(mask, CT_MEM_BIT) || s2) } else if k
-    == MOP_FLAGS { set_sec(mask, CT_FLAGS_BIT, s1 || s2) } else if k == MOP_BRANCH {
-    if m.flag == 1 && is_sec(mask, CT_FLAGS_BIT) then -1 else mask
-  } else if k == MOP_UNMODELED {
-    if m.flag == 1 && s2 && dit != 1 then -1 else set_sec(mask, m.dst, s1 || s2)
-  } else if k == MOP_ITE { set_sec(mask, m.dst, is_sec(mask, CT_FLAGS_BIT) || s1 || s2) } else if k == MOP_SYS
-    && m.flag == SYS_CALL { set_sec(mask, m.dst, bitAnd(mask, 17179869183) != 0) } else { mask }
+  if !gpr_ok(m.dst) || !gpr_ok(m.src1) || !gpr_ok(m.src2) { -1 } else {
+    s1 = is_sec(mask, m.src1);
+    s2 = is_sec(mask, m.src2);
+    k = m.kind;
+    if k == MOP_SET_REG {
+      t = if m.flag == 1 then false else s1 || m.flag != 0 && s2;
+      if m.flag == 3 && t && dit != 1 then -1 else set_sec(mask, m.dst, t)
+    } else if k == MOP_LOAD { if s1 then -1 else set_sec(mask, m.dst, is_sec(mask, CT_MEM_BIT)) } else if k
+      == MOP_STORE { if s1 then -1 else set_sec(mask, CT_MEM_BIT, is_sec(mask, CT_MEM_BIT) || s2) } else if k
+      == MOP_FLAGS { set_sec(mask, CT_FLAGS_BIT, s1 || s2) } else if k == MOP_BRANCH {
+      if m.flag != 0 && is_sec(mask, CT_FLAGS_BIT) then -1 else mask
+    } else if k == MOP_UNMODELED {
+      if m.flag == 1 && s2 && dit != 1 then -1 else set_sec(mask, m.dst, s1 || s2)
+    } else if k == MOP_ITE { set_sec(mask, m.dst, is_sec(mask, CT_FLAGS_BIT) || s1 || s2) } else if k
+      == MOP_SYS
+      && m.flag == SYS_CALL { set_sec(mask, m.dst, bitAnd(mask, 17179869183) != 0) } else { mask }
+  }
 }
 
 /// DIT/DOIT must-be-on state after [m] (`SYS_DIT` sets it; calls conservatively clear it).
@@ -89,7 +95,7 @@ local dit_post(m: MOp, dit: int) -> int = if m.kind == MOP_SYS && m.flag == SYS_
 
 /// Successor micro-op indices of [m] at [pc].
 local ct_successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_BRANCH {
-  if m.flag == 1 then [pc + 1, m.imm] else [m.imm]
+  if m.flag != 0 then [pc + 1, m.imm] else [m.imm]
 } else if m.kind == MOP_GUARD || m.kind == MOP_SYS && m.flag == SYS_RET { [] } else { [pc + 1] };
 
 /// Untrusted hint producer for forward CFGs: joins taint and meets DIT along forward edges in $O(n)$.
@@ -169,7 +175,8 @@ ct_check(prog: [MOp], hints: CtHints, entry_secret: int) -> CtReport
         sd = hints.dit_in[s] else #outOfBounds -> 1;
         c' = if s < 0 || s >= n then 3 else if bitAnd(post, ss) != post || sd == 1 && dp != 1 then 4 else 0;
       }.c;
-      code' = if post < 0 then 2 else bad;
+      call_bad = m.kind == MOP_SYS && m.flag == SYS_CALL && (m.imm < 0 || m.imm >= n);
+      code' = if post < 0 then 2 else if call_bad then 3 else bad;
       sel' = sel + (if m.kind == MOP_ITE && is_sec(cur_s, CT_FLAGS_BIT) then 1 else 0);
       dops' = dops + (if cur_d == 1 && m.kind == MOP_SET_REG && m.flag == 3 then 1 else 0);
     };

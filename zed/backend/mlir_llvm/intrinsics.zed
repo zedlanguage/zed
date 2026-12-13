@@ -47,13 +47,13 @@ mlir_ti_req_mask(arch: int, id: int) -> int = if !(id is int[0..=25]) { -1 } els
 
 /// Returns the canonical MLIR/LLVM dialect op name for [arch] and intrinsic [id].
 mlir_ti_op_name(arch: int, id: int) -> Utf8String = match id {
-  0 -> "llvm.ctpop.i64",
-  1 -> "llvm.ctlz.i64",
-  2 -> "llvm.cttz.i64",
-  3 -> "llvm.fshl.i64",
-  4 -> "llvm.fshr.i64",
-  5 -> "llvm.bswap.i64",
-  6 -> "llvm.bitreverse.i64",
+  0 -> "llvm.intr.ctpop",
+  1 -> "llvm.intr.ctlz",
+  2 -> "llvm.intr.cttz",
+  3 -> "llvm.intr.fshl",
+  4 -> "llvm.intr.fshr",
+  5 -> "llvm.intr.bswap",
+  6 -> "llvm.intr.bitreverse",
   7 -> "math.sqrt",
   8 -> "math.fma",
   9 -> "math.absf",
@@ -69,10 +69,10 @@ mlir_ti_op_name(arch: int, id: int) -> Utf8String = match id {
   19 -> if arch == 1 then "llvm.aarch64.crypto.aesd" else "llvm.x86.aesni.aesdec",
   20 -> if arch == 1 then "llvm.aarch64.crypto.sha256h" else "llvm.x86.sha256rnds2",
   21 -> if arch == 1 then "llvm.aarch64.crypto.pmull64" else "llvm.x86.pclmulqdq",
-  22 -> "vector.cmpeq.i8",
-  23 -> "vector.utf8.swizzle",
-  24 -> "vector.swizzle.u8x16",
-  25 -> if arch == 1 then "llvm.aarch64.neon.sdot" else "vector.dot.i8",
+  22 -> "func.call @zed_simd_cmpeq_i8",
+  23 -> "func.call @zed_simd_utf8_validate",
+  24 -> "func.call @zed_simd_swizzle_u8x16",
+  25 -> if arch == 1 then "llvm.aarch64.neon.sdot.v4i32.v16i8" else "func.call @zed_simd_dot_i8",
   _ -> "",
 };
 
@@ -120,49 +120,86 @@ mlir_ti_effective_lowering(
   )
 };
 
-local mti_sig_params(id: int) -> Utf8String = match id {
-  (is int[0..=2, 5..=6]) -> "(%a: i64) -> i64",
-  (is int[3..=4, 17, 21]) -> "(%a: i64, %b: i64) -> i64",
-  (is int[7, 9..=13]) -> "(%a: f64) -> f64",
-  8 -> "(%a: f64, %b: f64, %c: f64) -> f64",
-  (is int[14..=16]) -> "(%a: f64, %b: f64) -> f64",
-  (is int[18..=20, 24]) -> "(%a: vector<16xi8>, %b: vector<16xi8>) -> vector<16xi8>",
-  22 -> "(%a: vector<16xi8>, %b: i64) -> i64",
-  23 -> "(%a: vector<16xi8>) -> i1",
-  _ -> "(%a: vector<16xi8>, %b: vector<16xi8>) -> i64",
-};
+local mti_sig_params(arch: int, id: int) -> Utf8String {
+  v16 = "vector<16xi8>";
+  v2 = "vector<2xi64>";
+  v4 = "vector<4xi32>";
+  match id {
+    (is int[0..=2, 5..=6]) -> "(%a: i64) -> i64",
+    (is int[3..=4]) -> "(%a: i64, %b: i64) -> i64",
+    (is int[7, 9..=13]) -> "(%a: f64) -> f64",
+    8 -> "(%a: f64, %b: f64, %c: f64) -> f64",
+    (is int[14..=16]) -> "(%a: f64, %b: f64) -> f64",
+    17 -> if arch == 1 then "(%a: i32, %b: i64) -> i32" else "(%a: i64, %b: i64) -> i64",
+    (18 | 19) -> {
+      t = if arch == 1 then v16 else v2;
+      "(%a: " ++ t ++ ", %b: " ++ t ++ ") -> " ++ t
+    },
+    20 -> "(%a: " ++ v4 ++ ", %b: " ++ v4 ++ ", %c: " ++ v4 ++ ") -> " ++ v4,
+    21 -> if arch == 1 { "(%a: i64, %b: i64) -> " ++ v16 } else {
+      "(%a: " ++ v2 ++ ", %b: " ++ v2 ++ ", %imm: i8) -> " ++ v2
+    },
+    22 -> "(%a: " ++ v16 ++ ", %b: i64) -> i64",
+    23 -> "(%a: " ++ v16 ++ ") -> i1",
+    24 -> "(%a: " ++ v16 ++ ", %b: " ++ v16 ++ ") -> " ++ v16,
+    _ -> if arch == 1 { "(%a: " ++ v4 ++ ", %b: " ++ v16 ++ ", %c: " ++ v16 ++ ") -> " ++ v4 } else {
+      "(%a: " ++ v16 ++ ", %b: " ++ v16 ++ ") -> i64"
+    },
+  }
+}
 
-local mti_call_sig(id: int) -> Utf8String = match id {
-  (is int[0..=2, 5..=6]) -> "(%a) : (i64) -> i64",
-  (is int[3..=4, 17, 21]) -> "(%a, %b) : (i64, i64) -> i64",
-  (is int[7, 9..=13]) -> "(%a) : (f64) -> f64",
-  8 -> "(%a, %b, %c) : (f64, f64, f64) -> f64",
-  (is int[14..=16]) -> "(%a, %b) : (f64, f64) -> f64",
-  (is int[18..=20, 24]) -> "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> vector<16xi8>",
-  22 -> "(%a, %b) : (vector<16xi8>, i64) -> i64",
-  23 -> "(%a) : (vector<16xi8>) -> i1",
-  _ -> "(%a, %b) : (vector<16xi8>, vector<16xi8>) -> i64",
-};
+local mti_call_sig(arch: int, id: int) -> Utf8String {
+  v16 = "vector<16xi8>";
+  v2 = "vector<2xi64>";
+  v4 = "vector<4xi32>";
+  match id {
+    (is int[0..=2, 5..=6]) -> "(%a) : (i64) -> i64",
+    (is int[3..=4]) -> "(%a, %b) : (i64, i64) -> i64",
+    (is int[7, 9..=13]) -> "(%a) : (f64) -> f64",
+    8 -> "(%a, %b, %c) : (f64, f64, f64) -> f64",
+    (is int[14..=16]) -> "(%a, %b) : (f64, f64) -> f64",
+    17 -> if arch == 1 then "(%a, %b) : (i32, i64) -> i32" else "(%a, %b) : (i64, i64) -> i64",
+    (18 | 19) -> {
+      t = if arch == 1 then v16 else v2;
+      "(%a, %b) : (" ++ t ++ ", " ++ t ++ ") -> " ++ t
+    },
+    20 -> "(%a, %b, %c) : (" ++ v4 ++ ", " ++ v4 ++ ", " ++ v4 ++ ") -> " ++ v4,
+    21 -> if arch == 1 { "(%a, %b) : (i64, i64) -> " ++ v16 } else {
+      "(%a, %b, %imm) : (" ++ v2 ++ ", " ++ v2 ++ ", i8) -> " ++ v2
+    },
+    22 -> "(%a, %b) : (" ++ v16 ++ ", i64) -> i64",
+    23 -> "(%a) : (" ++ v16 ++ ") -> i1",
+    24 -> "(%a, %b) : (" ++ v16 ++ ", " ++ v16 ++ ") -> " ++ v16,
+    _ -> if arch == 1 { "(%a, %b, %c) : (" ++ v4 ++ ", " ++ v16 ++ ", " ++ v16 ++ ") -> " ++ v4 } else {
+      "(%a, %b) : (" ++ v16 ++ ", " ++ v16 ++ ") -> i64"
+    },
+  }
+}
 
-local mti_ret_ty(id: int) -> Utf8String = match id {
+local mti_ret_ty(arch: int, id: int) -> Utf8String = match id {
   (is int[7..=16]) -> "f64",
-  (is int[18..=20, 24]) -> "vector<16xi8>",
+  17 -> if arch == 1 then "i32" else "i64",
+  (18 | 19) -> if arch == 1 then "vector<16xi8>" else "vector<2xi64>",
+  20 -> "vector<4xi32>",
+  21 -> if arch == 1 then "vector<16xi8>" else "vector<2xi64>",
   23 -> "i1",
+  24 -> "vector<16xi8>",
+  25 -> if arch == 1 then "vector<4xi32>" else "i64",
   _ -> "i64",
 };
 
-local mti_native_body(id: int, op: Utf8String) -> Utf8String = match id {
-  (is int[0, 5..=6]) -> "%r = " ++ op ++ " %a : i64",
-  (is int[1..=2]) -> "%false = llvm.mlir.constant(false) : i1; %r = " ++ op ++ " %a, %false : i64",
-  (is int[3..=4]) -> "%r = " ++ op ++ " %a, %a, %b : i64",
+local mti_native_body(arch: int, id: int, op: Utf8String) -> Utf8String = match id {
+  (is int[0, 5..=6]) -> "%r = \"" ++ op ++ "\"(%a) : (i64) -> i64",
+  (is int[1..=2]) -> "%r = \"" ++ op ++ "\"(%a) <{is_zero_poison = false}> : (i64) -> i64",
+  (is int[3..=4]) -> "%r = \"" ++ op ++ "\"(%a, %a, %b) : (i64, i64, i64) -> i64",
   (is int[7, 9..=13]) -> "%r = " ++ op ++ " %a : f64",
   8 -> "%r = " ++ op ++ " %a, %b, %c : f64",
   (is int[14..=16]) -> "%r = " ++ op ++ " %a, %b : f64",
-  (17 | 21) -> "%r = " ++ op ++ " %a, %b : i64",
-  (is int[18..=20, 24]) -> "%r = " ++ op ++ " %a, %b : vector<16xi8>",
-  22 -> "%r = " ++ op ++ " %a, %b : (vector<16xi8>, i64) -> i64",
-  23 -> "%r = " ++ op ++ " %a : (vector<16xi8>) -> i1",
-  _ -> "%r = " ++ op ++ " %a, %b : (vector<16xi8>, vector<16xi8>) -> i64",
+  (is int[17..=21]) -> "%r = llvm.call_intrinsic \"" ++ op ++ "\"" ++ mti_call_sig(arch, id),
+  (is int[22..=24]) -> "%r = " ++ op ++ mti_call_sig(arch, id),
+  _ -> if arch == 1 then "%r = llvm.call_intrinsic \"" ++ op ++ "\"" ++ mti_call_sig(arch, id) else "%r = "
+    ++ op
+    ++ mti_call_sig(arch, id),
 };
 
 /// Emits a type-accurate MLIR `func.func` for [arch], [tier_mask], [ct_dit_active], [id], and
@@ -176,13 +213,11 @@ mlir_emit_ti_func(
 ) -> Utf8String {
   low = mlir_ti_effective_lowering(arch, tier_mask, ct_dit_active, id, in_cryptosafe);
   if !low.valid { "" } else {
-    sig = mti_sig_params(id);
-    rty = mti_ret_ty(id);
-    body = if !low.is_native then "%r = func.call @zed_fallback" ++ mti_call_sig(id) else mti_native_body(
-      id,
-      low.op_name,
-    );
-    "func.func @zed_ti_call" ++ sig ++ " { " ++ body ++ "; return %r : " ++ rty ++ " }"
+    sig = mti_sig_params(arch, id);
+    rty = mti_ret_ty(arch, id);
+    body = if !low.is_native then "%r = func.call @zed_fallback"
+      ++ mti_call_sig(arch, id) else mti_native_body(arch, id, low.op_name);
+    "func.func @zed_ti_call" ++ sig ++ " {\n  " ++ body ++ "\n  func.return %r : " ++ rty ++ "\n}"
   }
 }
 
@@ -201,13 +236,13 @@ mlir_intrinsics_self_check() -> int {
   ir_pop = mlir_emit_ti_func(0, 1023, true, 0, true);
   ir_fma = mlir_emit_ti_func(0, 1023, true, 8, false);
   ir_fb = mlir_emit_ti_func(0, 1023, true, 7, true);
-  exp_fma = "func.func @zed_ti_call(%a: f64, %b: f64, %c: f64) -> f64 "
-    ++ "{ %r = math.fma %a, %b, %c : f64; return %r : f64 }";
-  exp_fb = "func.func @zed_ti_call(%a: f64) -> f64 "
-    ++ "{ %r = func.call @zed_fallback(%a) : (f64) -> f64; return %r : f64 }";
+  exp_fma = "func.func @zed_ti_call(%a: f64, %b: f64, %c: f64) -> f64 {\n"
+    ++ "  %r = math.fma %a, %b, %c : f64\n  func.return %r : f64\n}";
+  exp_fb = "func.func @zed_ti_call(%a: f64) -> f64 {\n"
+    ++ "  %r = func.call @zed_fallback(%a) : (f64) -> f64\n  func.return %r : f64\n}";
   ok = x_pop.valid
     && x_pop.is_native
-    && x_pop.op_name == "llvm.ctpop.i64"
+    && x_pop.op_name == "llvm.intr.ctpop"
     && x_pop_nodit.valid
     && !x_pop_nodit.is_native
     && x_sqrt_cs.valid
@@ -222,7 +257,7 @@ mlir_intrinsics_self_check() -> int {
     && !s_softfp.is_native
     && w_swiz.valid
     && w_swiz.is_native
-    && w_swiz.op_name == "vector.swizzle.u8x16"
+    && w_swiz.op_name == "func.call @zed_simd_swizzle_u8x16"
     && r_pop.valid
     && r_pop.is_native
     && !bad.valid
