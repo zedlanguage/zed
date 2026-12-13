@@ -326,7 +326,9 @@ fn r9_live_patch_reconcile_values_schemas_closures_handles_zero_leaks() -> TestR
         compute_word_digest(&rt.heap, &OwnedWord::int(42))?,
         compute_word_digest(&rt.heap, &OwnedWord::int(43))?
     );
-    let w_rope = rt.heap.alloc_rope_str_owned("clean_val_heap_rope_payload")?;
+    let w_rope = rt
+        .heap
+        .alloc_rope_str_owned("clean_val_heap_rope_payload")?;
     assert!(matches!(
         compute_word_digest(&RtContext::default().heap, &w_rope),
         Err(LivePatchError::HeapError(_))
@@ -578,7 +580,9 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     f1.must_consume_handles.insert(HandleId(9));
     let slice_x = compute_body_alpha_hash(b"slice_x");
     let w_x = rt.heap.alloc_rope_str_owned("iter_42_heap_rope_payload")?;
-    let w_obs = rt.heap.alloc_rope_str_owned("drop_on_osr_heap_rope_payload")?;
+    let w_obs = rt
+        .heap
+        .alloc_rope_str_owned("drop_on_osr_heap_rope_payload")?;
     f1.live_locals
         .insert("x".into(), lbind(FieldTypeTag::Str, slice_x, w_x));
     f1.live_locals.insert(
