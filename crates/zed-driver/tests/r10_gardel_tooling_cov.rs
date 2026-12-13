@@ -226,7 +226,12 @@ fn cov_compat_diff_types_extract_compare_decls() -> TestRes {
         values: vec![CompatType::Named("f64".to_owned())],
         atoms: BTreeSet::from(["err".to_owned()]),
     };
-    assert_eq!(single_u.c_abi_layout(&known), Some((8, 8)));
+    assert_eq!(single_u.c_abi_layout(&known), None);
+    let single_val_u = CompatType::Union {
+        values: vec![CompatType::Named("f64".to_owned())],
+        atoms: BTreeSet::new(),
+    };
+    assert_eq!(single_val_u.c_abi_layout(&known), Some((8, 8)));
 
     // Full AST extraction + diff covering methods, @packed/@align, @export("c"), @requires,
     // all port field names, negative range bounds, generic Apply, Record, Tuple, Arrow, etc.

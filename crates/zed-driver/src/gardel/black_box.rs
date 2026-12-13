@@ -51,6 +51,7 @@ pub struct BlackBoxReport {
 struct PrivateIndex {
     private_defs: BTreeMap<DefId, String>,
     local_struct_fields: BTreeSet<(String, String)>,
+    struct_field_sets: BTreeMap<String, Vec<zed_intern::SymId>>,
 }
 
 /// Audits all inline `test { ... }` rows, `test_*`, and `prop_*` declarations in
@@ -203,6 +204,7 @@ fn build_private_index(
         }
     }
     let mut local_struct_fields = BTreeSet::new();
+    let mut struct_field_sets: BTreeMap<String, Vec<zed_intern::SymId>> = BTreeMap::new();
     for &raw_id in top_decls {
         if ast
             .decl_span(raw_id)
@@ -218,20 +220,25 @@ fn build_private_index(
         }) = ast.decl(inner)
         {
             let st_str = interner.resolve_or_empty(*sname).to_owned();
+            let mut all_fields = Vec::new();
             for f in fields {
-                if let StructField::Typed {
-                    name, local: true, ..
-                } = f
-                {
-                    local_struct_fields
-                        .insert((st_str.clone(), interner.resolve_or_empty(*name).to_owned()));
+                if let StructField::Typed { name, local, .. } = f {
+                    all_fields.push(*name);
+                    if *local {
+                        local_struct_fields
+                            .insert((st_str.clone(), interner.resolve_or_empty(*name).to_owned()));
+                    }
                 }
+            }
+            if !all_fields.is_empty() {
+                struct_field_sets.insert(st_str, all_fields);
             }
         }
     }
     PrivateIndex {
         private_defs,
         local_struct_fields,
+        struct_field_sets,
     }
 }
 
@@ -259,34 +266,9 @@ fn scan_expr_for_private(
                 }
                 if hit.is_none()
                     && let Some(Expr::Field { receiver, field }) = ast.expr(eid)
+                    && match_private_field(priv_idx, ast, typed, interner, *receiver, *field)
                 {
-                    let fname = interner.resolve_or_empty(*field);
-                    let recv_struct = typed
-                        .expr_type(*receiver)
-                        .and_then(|tid| match typed.arena.get(tid) {
-                            Some(zed_types::TypeNode::AtomPayload { tag, .. }) => {
-                                Some(interner.resolve_or_empty(*tag).to_owned())
-                            }
-                            _ => None,
-                        })
-                        .or_else(|| match ast.expr(*receiver) {
-                            Some(Expr::Call { callee, .. }) => match ast.expr(*callee) {
-                                Some(Expr::Name(s)) => {
-                                    Some(interner.resolve_or_empty(*s).to_owned())
-                                }
-                                _ => None,
-                            },
-                            _ => None,
-                        });
-                    let matched = match recv_struct {
-                        Some(st) => priv_idx
-                            .local_struct_fields
-                            .contains(&(st, fname.to_owned())),
-                        None => false,
-                    };
-                    if matched {
-                        hit = Some(format!(".{fname}"));
-                    }
+                    hit = Some(format!(".{}", interner.resolve_or_empty(*field)));
                 }
                 if let Some(sym) = hit {
                     let (line, col) = span_line_col(sf, ast.expr_span(eid));
@@ -317,6 +299,49 @@ fn scan_expr_for_private(
             WalkItem::Decl(_) => {}
         }
     }
+}
+
+fn match_private_field(
+    priv_idx: &PrivateIndex,
+    ast: &AstArena,
+    typed: &zed_check::TypedUnit,
+    interner: &zed_intern::Interner,
+    receiver: ExprId,
+    field: zed_intern::SymId,
+) -> bool {
+    let fname = interner.resolve_or_empty(field);
+    let nominal = typed
+        .expr_type(receiver)
+        .and_then(|tid| match typed.arena.get(tid) {
+            Some(zed_types::TypeNode::AtomPayload { tag, .. }) => {
+                Some(interner.resolve_or_empty(*tag).to_owned())
+            }
+            _ => None,
+        })
+        .or_else(|| match ast.expr(receiver) {
+            Some(Expr::Call { callee, .. }) => match ast.expr(*callee) {
+                Some(Expr::Name(s)) => Some(interner.resolve_or_empty(*s).to_owned()),
+                _ => None,
+            },
+            _ => None,
+        });
+    if let Some(st) = nominal {
+        return priv_idx
+            .local_struct_fields
+            .contains(&(st, fname.to_owned()));
+    }
+    if let Some(tid) = typed.expr_type(receiver)
+        && let Some(zed_types::TypeNode::Record(rec)) = typed.arena.get(tid)
+    {
+        return priv_idx.local_struct_fields.iter().any(|(st, lf)| {
+            lf == fname
+                && priv_idx
+                    .struct_field_sets
+                    .get(st)
+                    .is_some_and(|fs| fs.iter().all(|&f| rec.field(f).is_some()))
+        });
+    }
+    false
 }
 
 fn resolution_private_hit(
