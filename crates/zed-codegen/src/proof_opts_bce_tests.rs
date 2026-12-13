@@ -401,4 +401,40 @@ fn bce_context_covers_guards_else_handle_theta_affine_and_aliases() {
         NodeKind::LoadParam { index: 0 },
         NodeKind::LoadParam { .. }
     ));
+
+    // Cover missing-region, invalid-span, depth-cap, and upper/margin-rejection paths.
+    ctx.alias_region_params(&m, RegionId(99), &[fps[0]]);
+    ctx.on_node(
+        view,
+        rid,
+        NodeKind::Gamma {
+            branches: zed_zir::IdSpan { start: 999, len: 2 },
+        },
+        &[],
+        &[],
+    );
+    ctx.on_node(view, rid, NodeKind::Theta { body: RegionId(99) }, &[], &[]);
+    let mut b_empty = ModuleBuilder::new();
+    let (er_empty, _) = b_empty
+        .create_region(RegionKind::ThetaBody, &[])
+        .expect("et");
+    let m_empty = b_empty.finish();
+    let v_empty = BceView {
+        module: &m_empty,
+        known_consts: &known_consts,
+        known_bounds: &known_bounds,
+        val_reprs: &val_reprs,
+        forced_boxed: &forced_boxed,
+    };
+    ctx.on_node(
+        v_empty,
+        RegionId(0),
+        NodeKind::Theta { body: er_empty },
+        &[],
+        &[],
+    );
+    ctx.extract_true_guard_facts(view, deep_and, &mut tmp, 8);
+    assert_eq!(ctx.decompose_affine(view, deep, 6), (ctx.resolve(deep), 0));
+    assert!(!ctx.proves_in_bounds(view, gb1, c0, fps[1]));
+    assert!(!ctx.proves_in_bounds(view2, gb1, gbp1[0], i_p1));
 }
