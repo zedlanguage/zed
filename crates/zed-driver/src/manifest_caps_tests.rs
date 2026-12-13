@@ -275,13 +275,12 @@ fn audit_foreign_native_library_covers_manifest_waiver_and_missing_path() {
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    // Non-native bytes pass cleanly with no constructors; also exercise manifest Some + missing path Err.
+    // Non-native bytes fail closed on unrecognized format; also exercise manifest Some + missing path Err.
     fs::write(&tmp_path, b"ZED_NON_NATIVE_STUB").expect("write stub");
     let mut manifest = PackageManifest::default();
     manifest.options.push("waive_ffi_ctors=libfoo".to_owned());
-    let rep =
-        audit_foreign_native_library(&tmp_path, false, Some(&manifest)).expect("stub passes audit");
-    assert!(rep.findings.is_empty());
+    let err_fmt = audit_foreign_native_library(&tmp_path, false, Some(&manifest));
+    assert!(err_fmt.is_err());
     let _ = fs::remove_file(&tmp_path);
 
     let err = audit_foreign_native_library(
