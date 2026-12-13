@@ -225,7 +225,7 @@ mod tests {
             certs: &mut certs,
         };
         assert!(run_subdag_pass(&m, &[], &cfg, &it, &mut acc)?.is_none());
-        assert!(region_has_ac_op(&m, &m.regions[r]));
+        assert!(region_has_ac_op(&m, m.regions.get(r).expect("reg")));
         let out_pub = run_subdag_pass(&m, &[(fid, false)], &cfg, &it, &mut acc)?;
         assert!(out_pub.is_some());
         let out = run_subdag_pass(&m, &[(FuncId(99), false), (fid, true)], &cfg, &it, &mut acc)?;
@@ -248,7 +248,7 @@ mod tests {
         let (_, p2) = b2.emit_prim(r2, PrimOp::Sub, &[p1, c2], fi, sp)?;
         b2.set_region_results(r2, &[p2])?;
         let m2 = b2.finish();
-        assert!(!region_has_ac_op(&m2, &m2.regions[r2]));
+        assert!(!region_has_ac_op(&m2, m2.regions.get(r2).expect("reg2")));
         assert!(run_subdag_pass(&m2, &[(fid2, false)], &cfg, &it, &mut acc)?.is_none());
         let mut tiny_cfg = cfg;
         tiny_cfg.converge.limits.max_nodes = 1;

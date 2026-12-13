@@ -1120,7 +1120,7 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
     br.set_region_results(rr, &[abc])?;
     let mr = br.finish();
     let rsds = extract_pure_subdags_in_region(&mr, rr, SubdagConfig::default());
-    let mut eg_r = EGraph::new(EGraphLimits::default());
+    let mut eg_r = EGraph::new();
     let _ = lower_pure_subdag_to_egraph(&mr, &rsds[0], &mut eg_r, false)?;
     let mut bad_miss = rsds[0].clone();
     bad_miss.node_ids = vec![NodeId(99_999)];
