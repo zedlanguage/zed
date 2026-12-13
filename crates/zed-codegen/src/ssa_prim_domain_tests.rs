@@ -67,6 +67,16 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
         congruence: Congruence::new(Int::zero(), Int::from(6i64)),
         ..Default::default()
     });
+    let mut big_div = EdgeFact::typed(ZirType::Int);
+    big_div.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(Int::from(20i64), Int::from(30i64))),
+        ..Default::default()
+    });
+    let mut pos_div = EdgeFact::typed(ZirType::Int);
+    pos_div.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(Int::from(3i64), Int::from(5i64))),
+        ..Default::default()
+    });
     let any_i = EdgeFact::typed(ZirType::Int);
     let (fid, r, ps) = b.begin_function(
         it.intern("neg_abs"),
@@ -77,6 +87,8 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
             ParamSpec::new(sh_ok),
             ParamSpec::new(sh_oob),
             ParamSpec::new(cg_fact),
+            ParamSpec::new(big_div),
+            ParamSpec::new(pos_div),
         ],
         true,
         sp,
@@ -91,13 +103,12 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
     let (_, shl_any) = b.emit_prim(r, PrimOp::Shl, &[ps[2], ps[3]], any_i.clone(), sp)?;
     let (_, shl_oob) = b.emit_prim(r, PrimOp::Shl, &[ps[0], ps[4]], any_i.clone(), sp)?;
     let (_, shr_ok) = b.emit_prim(r, PrimOp::Shr, &[ps[0], ps[3]], any_i.clone(), sp)?;
-    let (_, c20) = b.emit_const(r, ConstVal::Int(Int::from(20i64)), any_i.clone(), sp)?;
     let (_, c3) = b.emit_const(r, ConstVal::Int(Int::from(3i64)), any_i.clone(), sp)?;
     let (_, c4) = b.emit_const(r, ConstVal::Int(Int::from(4i64)), any_i.clone(), sp)?;
-    let (_, d_bnd) = b.emit_prim(r, PrimOp::Div, &[ps[0], c20], any_i.clone(), sp)?;
-    let (_, m_bnd) = b.emit_prim(r, PrimOp::Mod, &[ps[0], c20], any_i.clone(), sp)?;
-    let (_, d_nn) = b.emit_prim(r, PrimOp::Div, &[ps[0], c3], any_i.clone(), sp)?;
-    let (_, m_nn) = b.emit_prim(r, PrimOp::Mod, &[ps[0], c3], any_i.clone(), sp)?;
+    let (_, d_bnd) = b.emit_prim(r, PrimOp::Div, &[ps[0], ps[6]], any_i.clone(), sp)?;
+    let (_, m_bnd) = b.emit_prim(r, PrimOp::Mod, &[ps[0], ps[6]], any_i.clone(), sp)?;
+    let (_, d_nn) = b.emit_prim(r, PrimOp::Div, &[ps[0], ps[7]], any_i.clone(), sp)?;
+    let (_, m_nn) = b.emit_prim(r, PrimOp::Mod, &[ps[0], ps[7]], any_i.clone(), sp)?;
     let (_, d_cg) = b.emit_prim(r, PrimOp::Div, &[ps[5], c3], any_i.clone(), sp)?;
     let (_, m_cg) = b.emit_prim(r, PrimOp::Mod, &[ps[5], c3], any_i.clone(), sp)?;
     let (_, d_ncg) = b.emit_prim(r, PrimOp::Div, &[ps[5], c4], any_i.clone(), sp)?;
@@ -144,6 +155,8 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
                 &OwnedWord::int(1),
                 &OwnedWord::int(1),
                 &OwnedWord::int(-12),
+                &OwnedWord::int(20),
+                &OwnedWord::int(3),
             ],
         )?;
         assert_eq!(out.as_int(), Some(23));
