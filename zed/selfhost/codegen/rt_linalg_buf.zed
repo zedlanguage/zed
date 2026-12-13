@@ -14,7 +14,7 @@ import rt.heap_raw.{RtHeap, heap_ptr_of, heap_slot_get};
 
 import rt.heap_tags.{obj_tag_array, obj_tag_flat_f64, obj_tag_flat_i64, obj_tag_pvec_root, obj_tag_record};
 
-/// Returns `true` iff heap tag [t] represents a flat or persistent sequence (`PVec`/`Array`/`FlatI64`/`FlatF64`).
+/// Returns `true` iff heap tag [t] is a flat or persistent sequence (`PVec`/`Array`/`Flat*`).
 local is_seq_tag(t: int) -> bool = t == obj_tag_pvec_root()
   || t == obj_tag_array()
   || t == obj_tag_flat_i64()

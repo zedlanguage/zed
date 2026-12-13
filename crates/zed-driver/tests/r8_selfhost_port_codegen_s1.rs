@@ -187,6 +187,7 @@ fn all_67_shard1_rust_files_are_mirrored_and_transitively_reached() -> TestRes {
         "codegen.shard3",
         "codegen.delta_sync",
         "codegen.low_float_emit",
+        "codegen.low_float_emit.encoders",
         "codegen.tests_s1.probe_abi",
         "codegen.tests_s1.probe_approx_gpu_intr",
         "codegen.tests_s1.probe_c_abi_dwarf",
