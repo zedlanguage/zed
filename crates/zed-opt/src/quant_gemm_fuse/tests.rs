@@ -493,7 +493,7 @@ fn ml_view_edge_queries_are_total() {
     assert_eq!(super::split_mul(&vmul, mv, |_| false), None);
     assert_eq!(super::strip_offset(&vmul, av, rmul), av);
     assert!(super::code_codec(&vmul, bv, rmul, false).is_none());
-    let bad_c = QuantCodec {
+    let bad_c = zed_zir::ml_kernel::QuantCodec {
         codes_per_word: 16,
         mask: 3,
         zero_point: 0,
