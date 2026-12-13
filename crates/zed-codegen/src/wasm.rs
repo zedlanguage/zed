@@ -99,8 +99,8 @@ pub fn lower_wat(
         if let NodeKind::PortCall { port, op } = node.kind {
             let is_stdio = op == PortOp::Push
                 && [atoms.stdout_port, atoms.stderr_port, atoms.stdio_port].contains(&port.0);
-            let is_wasi_read = is_wasi_fs_read(zir, names, host, id, port, op);
-            if !is_stdio && !is_wasi_read {
+            let is_wasi_fs = is_wasi_fs_sync(zir, names, host, id, port, op);
+            if !is_stdio && !is_wasi_fs {
                 return Err(WasmLowerError::Port {
                     node: id,
                     port: port.0,
@@ -126,7 +126,7 @@ pub fn lower_wat(
     module::emit(zir, &plan, names, atoms, host, entry)
 }
 
-fn is_wasi_fs_read(
+fn is_wasi_fs_sync(
     zir: &ZirModule,
     names: &Interner,
     host: WasmHost,
@@ -151,10 +151,11 @@ fn is_wasi_fs_read(
     let NodeKind::Const(cid) = zir.nodes.as_slice()[op_node.0 as usize].kind else {
         return false;
     };
-    matches!(
-        zir.const_val(cid),
-        Some(ConstVal::Int(n)) if n.to_i64() == Some(i64::from(OP_FS_READ))
-    ) && inputs.len() == 3
+    match zir.const_val(cid) {
+        Some(ConstVal::Int(n)) if n.to_i64() == Some(0) => inputs.len() == 2,
+        Some(ConstVal::Int(n)) if n.to_i64() == Some(i64::from(OP_FS_READ)) => inputs.len() == 3,
+        _ => false,
+    }
 }
 
 /// Executes a compiled WASI command with inherited stdout and stderr and the

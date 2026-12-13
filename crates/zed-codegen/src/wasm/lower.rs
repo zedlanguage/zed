@@ -262,11 +262,17 @@ impl<'a> Function<'a> {
             }
             NodeKind::PortCall { port, op } => {
                 if op == zed_zir::PortOp::Sync {
-                    let path = *a.get(2).ok_or(Error::Invalid("fs.read missing path"))?;
-                    self.ins("i64.const 4");
-                    if out.len() > 1 {
-                        self.get(path);
-                        self.ins("call $wasi_read_file");
+                    if a.len() == 2 {
+                        for _ in out {
+                            self.ins("i64.const 4");
+                        }
+                    } else {
+                        let path = *a.get(2).ok_or(Error::Invalid("fs.read missing path"))?;
+                        self.ins("i64.const 4");
+                        if out.len() > 1 {
+                            self.get(path);
+                            self.ins("call $wasi_read_file");
+                        }
                     }
                 } else {
                     let fd = if port.0 == self.atoms.stderr_port {
