@@ -45,7 +45,7 @@ fn build_stratified_surface_source(n: usize) -> String {
              \tbase = x + {i};\n\
              \tchosen = if flag {{ base + 1 }} else {{ base + 2 }};\n\
              \tw = loop t {{\n\
-             \t\tinitial acc = chosen;\n\
+             \t\tinitial .acc = chosen;\n\
              \t\twhile t < 4;\n\
              \t\tacc' = acc + t;\n\
              \t}};\n\

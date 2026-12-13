@@ -282,7 +282,7 @@ main() -> bool = check_is(42);
     let show_src = "\
 build_arr(n: int) -> [int] = {
     xs = loop t {
-        initial acc: [int] = [];
+        initial .acc: [int] = [];
         while t < n;
         acc' = acc.push(1000 + t);
     };

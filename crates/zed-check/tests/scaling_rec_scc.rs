@@ -172,9 +172,9 @@ fn rec_scc_hardware_pmu_scaling_suite() -> TestRes {
                 let _ = writeln!(
                     src,
                     "fl_{i}(x: int, k: int, v: int) {{\n\
-                       local a = loop {{ initial hi = 0; hi' = max(hi, x); until hi' == hi; }};\n\
-                       local b = loop {{ initial m = Map((0, 0)); m' = if k in m {{ m }} else {{ m.patch({{ k -> #set(v) }}) }}; until m' == m; }};\n\
-                       local c = loop {{ initial y = 0; y' = y + 1; until y' > 5; }};\n\
+                       a = loop {{ initial .hi = 0; hi' = max(hi, x); until hi' == hi; }};\n\
+                       b = loop {{ initial .m = Map((0, 0)); m' = if k in m {{ m }} else {{ m.patch({{ k -> #set(v) }}) }}; until m' == m; }};\n\
+                       c = loop {{ initial .y = 0; y' = y + 1; until y' > 5; }};\n\
                        (a, b, c)\n\
                      }}"
                 );
@@ -204,7 +204,8 @@ fn rec_scc_hardware_pmu_scaling_suite() -> TestRes {
     assert_linear_pmu(&fix_cls_rep)?;
 
     // 4. `#1077` quadratic-repair regression: N = 64 -> 512 functions EACH triggering
-    //    `E_UNMASKED_BLOCK_BINDING` with verified repairs against `Some(&prep.source)`.
+    //    `E_BLOCK_BARE_WITH_EXPOSED` (the `DotAssign` successor of the legacy
+    //    `E_UNMASKED_BLOCK_BINDING`) with verified repairs against `Some(&prep.source)`.
     //    Proves `crate::repairs::verify_repair` stays linear `<= 9.0x` work & heap bytes
     //    (reverting to `RepairOption::apply` clones full source per diag -> ~30x blowup!).
     let repairs_rep = check_scaling_fresh(
@@ -216,7 +217,7 @@ fn rec_scc_hardware_pmu_scaling_suite() -> TestRes {
             for i in 0..n {
                 let _ = writeln!(
                     src,
-                    "bad_{i}(x: int) -> int {{\n  tmp = x + {i};\n  tmp * 2\n}}"
+                    "bad_{i}(x: int) -> int {{\n  .tmp = x + {i};\n  tmp * 2\n}}"
                 );
             }
             prepare(src)
@@ -230,13 +231,11 @@ fn rec_scc_hardware_pmu_scaling_suite() -> TestRes {
                 Some(&prep.source),
             );
             assert_eq!(typed.diags.len(), prep.parsed.top_decls.len());
-            assert!(
-                typed
-                    .diags
-                    .as_slice()
-                    .iter()
-                    .all(|d| d.code.as_str() == "E_UNMASKED_BLOCK_BINDING" && d.repairs.len() >= 2)
-            );
+            let all_verified =
+                typed.diags.as_slice().iter().all(|d| {
+                    d.code.as_str() == "E_BLOCK_BARE_WITH_EXPOSED" && d.repairs.len() >= 2
+                });
+            assert!(all_verified, "{:?}", typed.diags.as_slice());
             black_box(typed)
         },
     )?;

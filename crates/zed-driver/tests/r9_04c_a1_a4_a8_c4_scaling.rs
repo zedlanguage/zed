@@ -239,10 +239,10 @@ fn build_a8_default_calls_source(n: usize) -> String {
         "g(a: int = 1, b: int = a + 10, c: int = b * 2, d: int) -> int = a + b + c + d;\n",
     );
     src.push_str("main() -> int = {\n");
-    src.push_str("    local s0 = 0;\n");
+    src.push_str("    s0 = 0;\n");
     for i in 0..n {
         let next = i + 1;
-        let _ = writeln!(src, "    local s{next} = s{i} + g(d: {i}, a: {next});");
+        let _ = writeln!(src, "    s{next} = s{i} + g(d: {i}, a: {next});");
     }
     let _ = writeln!(src, "    s{n}\n}};");
     src
@@ -261,7 +261,7 @@ step_len(t: int) -> int = {
 };
 main(n: int) -> int = {
     r = loop t {
-        initial acc = 0;
+        initial .acc = 0;
         while t < n;
         acc' = acc + step_len(t);
     };

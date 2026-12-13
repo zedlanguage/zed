@@ -186,7 +186,7 @@ main(n: int) -> int {
     _b = policyBreakerCall(br, true, i) else _ -> #ok;
     _r = policyRateAllow(rl, i) else _ -> #ok;
     acc' = acc + v;
-    acc
+    acc'
   }
 }
 "#,
@@ -250,7 +250,7 @@ main(n: int) -> int {
     _p = storePut(s, tx, "k", "val");
     v = storeGet(s, tx, "k") else _ -> "";
     acc' = acc + len(v);
-    acc
+    acc'
   };
   g = storeCommit(s, tx) else _ -> -1;
   hits + g

@@ -129,9 +129,9 @@ fn build_multi_unit_workspace(n: usize) -> Option<LoadedWorkspace> {
     let _ = writeln!(main_src, "main() -> int = {{");
     for i in 0..n {
         if i == 0 {
-            let _ = writeln!(main_src, "    local a0 = f0(0);");
+            let _ = writeln!(main_src, "    a0 = f0(0);");
         } else {
-            let _ = writeln!(main_src, "    local _a{i} = f{i}({i});");
+            let _ = writeln!(main_src, "    _a{i} = f{i}({i});");
         }
     }
     let _ = writeln!(main_src, "    a0\n}};");
@@ -439,12 +439,12 @@ use_ov{i}(x: int) -> int = ov(#a0, x) + ov(#a{i}, x) + ov(#b{i}, x) + ov(true);
     let _ = writeln!(main_src, "main() -> int = {{");
     let _ = writeln!(
         main_src,
-        "    local acc0 = ov(#a0, 1) + ov(#entry, 2) + u0.use_ov0(3);"
+        "    acc0 = ov(#a0, 1) + ov(#entry, 2) + u0.use_ov0(3);"
     );
     for i in 1..n {
         let _ = writeln!(
             main_src,
-            "    local _acc{i} = u{i}.use_ov{i}({i}) + u{i}.ov(#a{i}, {i});"
+            "    _acc{i} = u{i}.use_ov{i}({i}) + u{i}.ov(#a{i}, {i});"
         );
     }
     let _ = writeln!(main_src, "    acc0\n}};");

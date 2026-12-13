@@ -71,11 +71,24 @@ uf_find(parent: [int], x: int) -> ([int], int) {
     while (p[cur] else #outOfBounds -> cur) != cur;
     par = p[cur] else #outOfBounds -> cur;
     gp = p[par] else #outOfBounds -> par;
-    p' = set_uf_int(p, cur, gp);
+    p' = if gp != par then set_uf_int(p, cur, gp) else p;
     cur' = gp;
   };
   (st.p, st.cur)
 }
+
+/// Looks up [target]'s canonical index in [nodes] via `O(1)` `ValId.raw` index cache [id_map], falling back
+/// to `bsearch_node_idx` for structurally equal distinct `ValId`s.
+local lookup_node_idx(
+  va: ValArena,
+  nodes: [ValId],
+  id_map: Map(int, int),
+  target: ValId,
+  interner: OptInterner,
+) -> int = match id_map.get(target.raw) {
+  #notFound -> bsearch_node_idx(va, nodes, target, interner),
+  idx -> idx,
+};
 
 /// Builds `Map(min_key, Set(members))` connected components in `O((V + E) log V)` (`build_min_key_classes`).
 ///
@@ -94,16 +107,18 @@ build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner
   n = nodes.len;
   init_p = loop i {
     initial .p: [int] = [];
+    initial .m: Map(int, int) = Map();
     while i < n;
     p' = p.push(i);
-  }.p;
+    m' = m.set((nodes[i] else #outOfBounds -> ValId(raw: 0)).raw, i);
+  };
   d_edge = ClassEdge(a: ValId(raw: 0), b: ValId(raw: 0));
   parent = loop i {
-    initial .p = init_p;
+    initial .p = init_p.p;
     while i < edges.len;
     e = edges[i] else #outOfBounds -> d_edge;
-    ia = bsearch_node_idx(va, nodes, e.a, interner);
-    ib = bsearch_node_idx(va, nodes, e.b, interner);
+    ia = lookup_node_idx(va, nodes, init_p.m, e.a, interner);
+    ib = lookup_node_idx(va, nodes, init_p.m, e.b, interner);
     p' = if ia >= 0 && ib >= 0 {
       (p1, ra) = uf_find(p, ia);
       (p2, rb) = uf_find(p1, ib);

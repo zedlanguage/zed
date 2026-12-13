@@ -21,9 +21,9 @@ fn reuse_pool_skips_live_inputs_preserves_lifo_and_handles_stamp_wrap() {
         layout: ReuseLayout::Array(1),
         source: DropSource::Post(NodeId(0), 0),
     };
-    pool.push(c0);
-    pool.push(c1);
-    pool.push(c2);
+    pool.push(c0, true);
+    pool.push(c1, true);
+    pool.push(c2, true);
 
     // Force u32::MAX stamp wrap-around while skipping c1 (live input) on exact Tuple(1) lookup.
     pool.cur_stamp = u32::MAX;
@@ -51,4 +51,75 @@ fn remove_indices_compacts_unsorted_and_duplicate_positions_in_one_pass() {
     ];
     remove_indices(&mut ops, &mut [2, 0, 2]);
     assert_eq!(ops, vec![RcOp::Drop(ValueId(1)), RcOp::Drop(ValueId(3))]);
+}
+
+#[test]
+fn cow_mutator_evicts_child_holders_while_preserving_empty_dismantled_shells() {
+    use crate::prim_meta::prim_is_cow_mutator;
+
+    for op in [
+        PrimOp::ArrayPush,
+        PrimOp::ArrayPop,
+        PrimOp::ArraySet,
+        PrimOp::ArrayConcat,
+        PrimOp::MapSet,
+        PrimOp::MapRemove,
+        PrimOp::SetInsert,
+        PrimOp::SetRemove,
+        PrimOp::SetUnion,
+        PrimOp::SetInter,
+        PrimOp::SetDiff,
+        PrimOp::BytesConcat,
+        PrimOp::SeqConcat,
+        PrimOp::CollPatch,
+        PrimOp::RecordWith(zed_intern::SymId(1)),
+    ] {
+        assert!(prim_is_cow_mutator(op), "{op:?} must be a CoW mutator");
+    }
+    assert!(!prim_is_cow_mutator(PrimOp::ArrayMake));
+    assert!(!prim_is_cow_mutator(PrimOp::Add));
+
+    assert_eq!(
+        drop_candidate_info(RcOp::Drop(ValueId(1))),
+        Some((ValueId(1), true))
+    );
+    assert_eq!(
+        drop_candidate_info(RcOp::DropResidual {
+            agg: ValueId(2),
+            remaining_mask: 0,
+        }),
+        Some((ValueId(2), false))
+    );
+    assert_eq!(
+        drop_candidate_info(RcOp::DropResidual {
+            agg: ValueId(3),
+            remaining_mask: 2,
+        }),
+        Some((ValueId(3), true))
+    );
+    assert_eq!(drop_candidate_info(RcOp::Dup(ValueId(4))), None);
+
+    let mut pool = ReusePool::new(4);
+    pool.push(
+        ReuseCandidate {
+            from: ValueId(0),
+            layout: ReuseLayout::Tuple(2),
+            source: DropSource::Post(NodeId(0), 0),
+        },
+        false,
+    );
+    pool.push(
+        ReuseCandidate {
+            from: ValueId(1),
+            layout: ReuseLayout::Array(2),
+            source: DropSource::Post(NodeId(1), 0),
+        },
+        true,
+    );
+    pool.evict_child_holders();
+    assert_eq!(
+        pool.take(ReuseLayout::Tuple(2), &[]).map(|c| c.from),
+        Some(ValueId(0))
+    );
+    assert!(pool.take(ReuseLayout::Array(2), &[]).is_none());
 }

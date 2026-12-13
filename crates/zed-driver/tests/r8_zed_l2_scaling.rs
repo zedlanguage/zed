@@ -41,7 +41,12 @@ fn read_l2_module(name: &str) -> Result<String, Box<dyn Error>> {
 fn compile_zed_jit(tag: &str, src: &str) -> Result<(JitModule, FuncId), Box<dyn Error>> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zed-r8-l2-scale-{}-{seq}", std::process::id()));
+    // `resolve.zed` imports domain-qualified `libzed.*` units, which the workspace loader
+    // discovers as a `libzed/` sibling of an ancestor directory. Stage the bench package under
+    // Cargo's per-workspace integration-test scratch dir (never the system temp dir) so the
+    // ancestor walk reaches the `libzed/` checkout beside this workspace.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("zed-r8-l2-scale-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("types"))?;
     fs::create_dir_all(dir.join("check"))?;

@@ -52,11 +52,17 @@ local push_mapped_value(
     sdef -> {
       dvid = dst.values.len;
       ef = src.edge_facts[svid] else #outOfBounds -> edge_fact_unknown();
-      dst1 = dst with {
-        values = dst.values.push(ValueDef(region: drid, origin:, name: sdef.name)),
-        edge_facts = dst.edge_facts.push(ef),
+      vs0 = dst.values;
+      ef0 = dst.edge_facts;
+      dst0 = dst with { values = [], edge_facts = [] };
+      dst1 = dst0 with {
+        values = vs0.push(ValueDef(region: drid, origin:, name: sdef.name)),
+        edge_facts = ef0.push(ef),
       };
-      maps1 = maps with { values = maps.values.set(svid, dvid), dst_vids = maps.dst_vids.push(dvid) };
+      mv0 = maps.values;
+      dv0 = maps.dst_vids;
+      maps0 = maps with { values = Map(), dst_vids = [] };
+      maps1 = maps0 with { values = mv0.set(svid, dvid), dst_vids = dv0.push(dvid) };
       #ok((dst1, maps1))
     },
   }
@@ -79,13 +85,18 @@ local prealloc_region_nodes(
     snid = get_int(nodes, ni, -1);
     dnid = d.nodes.len;
     sp = src.node_spans[snid] else #outOfBounds -> span_synthetic();
-    d_n = d with {
-      nodes = d.nodes.push(
+    ns0 = d.nodes;
+    sp0 = d.node_spans;
+    d_clr = d with { nodes = [], node_spans = [] };
+    d_n = d_clr with {
+      nodes = ns0.push(
         Node(region: drid, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty()),
       ),
-      node_spans = d.node_spans.push(sp),
+      node_spans = sp0.push(sp),
     };
-    mp_n = mp with { nodes = mp.nodes.set(snid, dnid) };
+    mn0 = mp.nodes;
+    mp_clr = mp with { nodes = Map() };
+    mp_n = mp_clr with { nodes = mn0.set(snid, dnid) };
     outs: [ValueId] = match zir_node_outputs(src, snid) { #none -> [], #some(xs) -> xs };
     o_st = loop slot {
       initial .do = d_n;
@@ -147,10 +158,12 @@ prealloc_entities(src: ZirModule, dst0: ZirModule, live_regions: [RegionId], map
         },
         sreg -> {
           drid = d.regions.len;
-          d1 = d with {
-            regions = d.regions.push(Region(kind: sreg.kind, params: [], nodes: [], results: [])),
-          };
-          mp1 = mp with { regions = mp.regions.set(srid, drid) };
+          rs0 = d.regions;
+          d_clr = d with { regions = [] };
+          d1 = d_clr with { regions = rs0.push(Region(kind: sreg.kind, params: [], nodes: [], results: [])) };
+          mr0 = mp.regions;
+          mp_clr = mp with { regions = Map() };
+          mp1 = mp_clr with { regions = mr0.set(srid, drid) };
           p_st = loop idx {
             initial .dp = d1;
             initial .mpp = mp1;

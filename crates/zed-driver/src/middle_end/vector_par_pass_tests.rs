@@ -264,6 +264,14 @@ fn analyze_and_run_vector_par_cover_ddg_certs_errors_and_promotion() {
     assert!(!run_vector_par_passes(&mut m_with_ddg, &interner, &mut rep).expect("run cached"));
     assert_eq!(m_with_ddg.ddg_ranks.len(), ddg_len);
 
+    // Pre-populated DDG containing Tier3Hyperplane/Tier2DisjointWrite triggers TraceOrderCert re-emission.
+    let mut m_witness = m_with_ddg.clone();
+    if let Some(first) = m_witness.ddg_ranks.first_mut() {
+        first.edge_rank = zed_zir::DdgEdgeRank::Tier3Hyperplane { schedule_id: 0 };
+    }
+    assert!(analyze_module_vector_par(&m_witness, &interner, &VectorParConfig::default()).is_ok());
+    assert!(!run_vector_par_passes(&mut m_witness, &interner, &mut rep).expect("run witness"));
+
     // 7. run_vector_par_passes promotes heavy ParBool (Or) into ParFork when DDG is pre-populated.
     let mut m_pb = build_heavy_par_bool_module(&mut interner, ParBoolOp::Or);
     let _ = crate::ddg_emit::emit_module_ddg_ranks(&mut m_pb, &interner).expect("ddg pb");

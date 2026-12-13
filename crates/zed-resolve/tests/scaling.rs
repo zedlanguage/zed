@@ -473,7 +473,7 @@ fn bench_interleaved_local_overloads() -> Result<(), BenchError> {
         }
         src.push_str("main(s: S0) -> int {\n");
         for i in 0..k {
-            let _ = writeln!(src, "  local f(a: S{i}) -> int = f(a);");
+            let _ = writeln!(src, "  f(a: S{i}) -> int = f(a);");
         }
         src.push_str("  f(s)\n}\n");
         src
@@ -602,7 +602,7 @@ fn bench_interleaved_local_ufcs_calls() -> Result<(), BenchError> {
         }
         src.push_str("S0.f() -> int = this.x;\nmain(s: S0) -> int {\n");
         for i in 0..k {
-            let _ = writeln!(src, "  local f(a: S{i}) -> int = a.f();");
+            let _ = writeln!(src, "  f(a: S{i}) -> int = a.f();");
         }
         src.push_str("  s.f()\n}\n");
         src
@@ -620,7 +620,7 @@ fn bench_sibling_nested_scope_overloads() -> Result<(), BenchError> {
         for i in 0..k {
             let _ = writeln!(
                 src,
-                "  r{i} = {{ local f(a: S{i}) -> int = a.x; f(S{i}(x: {i})) }};"
+                "  r{i} = {{ f(a: S{i}) -> int = a.x; f(S{i}(x: {i})) }};"
             );
         }
         src.push_str("  f(s)");
@@ -642,7 +642,7 @@ fn bench_methods_sibling_blocks_ufcs() -> Result<(), BenchError> {
         }
         src.push_str("main(s: S0) -> int {\n");
         for i in 0..k {
-            let _ = writeln!(src, "  r{i} = {{ local f(a: T) -> int = a.v; s.f() }};");
+            let _ = writeln!(src, "  r{i} = {{ f(a: T) -> int = a.v; s.f() }};");
         }
         src.push_str("  r0");
         for i in 1..k {
@@ -663,10 +663,7 @@ fn bench_alternating_block_and_outer_ufcs() -> Result<(), BenchError> {
         }
         src.push_str("main(t: T) -> int {\n");
         for i in 0..k {
-            let _ = writeln!(
-                src,
-                "  r{i} = {{ local f(a: T) -> int = a.v; t.f() }} + t.f();"
-            );
+            let _ = writeln!(src, "  r{i} = {{ f(a: T) -> int = a.v; t.f() }} + t.f();");
         }
         src.push_str("  r0");
         for i in 1..k {

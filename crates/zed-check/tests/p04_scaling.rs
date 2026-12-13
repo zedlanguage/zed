@@ -97,7 +97,7 @@ fn gen_loop_rollback_src(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "lp_{i}() -> int {{ _ = loop {{ initial x = 0; while x < 2; local _ = if x > 0 {{ 1 }} else {{ 0 }}; x' = x + 1; }}; 0 }}"
+            "lp_{i}() -> int {{ _ = loop {{ initial .x = 0; while x < 2; _ = if x > 0 {{ 1 }} else {{ 0 }}; x' = x + 1; }}; 0 }}"
         );
     }
     src
@@ -115,10 +115,10 @@ fn gen_global_readers_src(n: usize) -> String {
 fn gen_primed_locals_src(n: usize) -> String {
     let mut src = String::with_capacity(n * 72 + 160);
     src.push_str(
-        "many_primed(u: Utf8String with taint(#untrusted)) -> Utf8String {\n  local r = loop {\n",
+        "many_primed(u: Utf8String with taint(#untrusted)) -> Utf8String {\n  r = loop {\n",
     );
     for i in 0..n {
-        let _ = writeln!(src, "    initial v{i}: Utf8String = \"ok\";");
+        let _ = writeln!(src, "    initial .v{i}: Utf8String = \"ok\";");
     }
     src.push_str("    initial k: int = 0;\n    while k < 2;\n");
     for i in 0..n {
@@ -132,7 +132,7 @@ fn gen_param_fn_calls_src(n: usize) -> String {
     let mut src = String::with_capacity(n * 48 + 128);
     src.push_str("many_calls(cb: Utf8String -> Utf8String, x: Utf8String) -> Utf8String {\n");
     for i in 0..n {
-        let _ = writeln!(src, "  local _c{i} = cb(x);");
+        let _ = writeln!(src, "  _c{i} = cb(x);");
     }
     src.push_str("  x\n}\n");
     src
@@ -143,7 +143,7 @@ fn gen_two_owner_captures_src(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "cap_{i}(a: Utf8String, b: Utf8String) -> Utf8String {{ local g = (x: Utf8String) -> {{ local h = () -> a ++ x; h() }}; g(b) }}"
+            "cap_{i}(a: Utf8String, b: Utf8String) -> Utf8String {{ g = (x: Utf8String) -> {{ h = () -> a ++ x; h() }}; g(b) }}"
         );
     }
     src
@@ -165,7 +165,7 @@ fn gen_nested_erased_structs_src(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "  @erased(g)\n  struct S_{i} {{ g: int = {i}, v: int = {i} }}\n  local s_{i}: S_{i} = S_{i}(g: 1, v: 2);"
+            "  @erased(g)\n  struct S_{i} {{ g: int = {i}, v: int = {i} }}\n  s_{i}: S_{i} = S_{i}(g: 1, v: 2);"
         );
     }
     src.push_str("  0\n}\n");

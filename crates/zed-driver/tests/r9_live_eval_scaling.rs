@@ -95,7 +95,7 @@ fn build_populated_table(
 fn bench_interpret_zir_linear(eval_cap: &EvalCap) -> BenchRes {
     let loop_zir = compile_source_to_zir(
         eval_cap,
-        "sum_sq(n: int) -> int = loop i { while i < n; initial s = 0; s' = s + i * 3 + 1; }.s;",
+        "sum_sq(n: int) -> int = loop i { while i < n; initial .s = 0; s' = s + i * 3 + 1; }.s;",
     )?;
     let rep = check_scaling(
         "r9_live_eval_interpret_zir_linear_512_to_4096",
@@ -301,7 +301,7 @@ fn bench_p0_4_long_loop_4096_to_32768() -> BenchRes {
     });
     let loop_zir = compile_source_to_zir(
         &cap,
-        "sum_n(n: int) -> int = loop i { while i < n; initial s = 0; s' = s + i; }.s;",
+        "sum_n(n: int) -> int = loop i { while i < n; initial .s = 0; s' = s + i; }.s;",
     )?;
     let rep = check_scaling(
         "r9_live_eval_p0_4_long_loop_4096_to_32768",

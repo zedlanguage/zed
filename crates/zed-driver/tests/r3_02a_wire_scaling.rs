@@ -104,7 +104,7 @@ fn build_nested_map_input(ctx: &mut RtContext, n: usize) -> Result<OwnedWord, Bo
 mk_inner(k0: int) -> Map(int, int) = Map((k0 * 2, k0 + 1), (k0 * 2 + 1, k0 + 2));
 mk_outer(n: int) -> Map(int, Map(int, int)) = {
     m = loop i {
-        initial acc = Map();
+        initial .acc = Map();
         while i < n;
         acc' = acc.set(i, mk_inner(i));
     };
@@ -122,7 +122,7 @@ fn build_flat_map_input(ctx: &mut RtContext, n: usize) -> Result<OwnedWord, Box<
     let src = r#"
 mk_flat(n: int) -> Map(int, int) = {
     r = loop i {
-        initial acc = Map();
+        initial .acc = Map();
         while i < n;
         acc' = acc.set(i, i * 3 + 1);
     };

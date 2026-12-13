@@ -157,7 +157,7 @@ fn r6_ad_wire_runtime_grad_theta_and_sym_zero_alloc() -> TestRes {
     let grad_src = r#"
 step_fn(x: f64, n: int) -> f64 = loop k {
     while k < n;
-    initial s = x;
+    initial .s = x;
     s' = s * 0.75 + 0.05 * s * s + 0.1;
 }.s;
 

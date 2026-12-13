@@ -32,7 +32,18 @@ import syntax.error_payload.{
 
 import syntax.parser.core.{Parser, is_dot_assign};
 
-import syntax.parser.core_cursor.{at, at_kw, bump, current, peek, peek_at, prev_span, push_error};
+import syntax.parser.core_cursor.{
+  at,
+  at_kw,
+  bump,
+  current,
+  enter_depth,
+  leave_depth,
+  peek,
+  peek_at,
+  prev_span,
+  push_error,
+};
 
 import syntax.parser.core_ops.{bp_or};
 
@@ -143,6 +154,28 @@ block_chain_step(p: Parser, h: ParseHooks, err_before: int) -> (
   }
 }
 
+/// Parses a single brace-less `if` arm under a single parser-depth guard (`enter_depth`/`leave_depth`).
+///
+/// Mirrors `Parser::parse_guarded_pratt_or`.
+///
+/// ## Params
+/// - [p]: Parser state at the arm start.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The updated parser and parsed arm expression (or `#error` on depth overflow).
+local parse_guarded_pratt_or(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  (p0, ok) = enter_depth(p);
+  if !ok {
+    (a, id) = arena_alloc_expr(p0.arena, #error, current(p0).span);
+    (p0 with { arena = a }, id)
+  } else {
+    parse_pratt = h.expr.parse_pratt;
+    (p1, id) = parse_pratt(p0, h, bp_or(), false);
+    (leave_depth(p1), id)
+  }
+}
+
 /// Parses the then-branch of a braced arm.
 ///
 /// Mirrors the `then_branch` computation in `Parser::parse_block_if_chain`. A `then` records the mixed-form
@@ -165,8 +198,7 @@ block_then_branch(p: Parser, h: ParseHooks, err_before: int) -> (Parser, ExprId)
       MixedIfRepairSwitchThenToBlock(then_delete_span: keyword_delete_span(p2, h, tk)),
     );
     p3 = push_error(p2, #mixedIfBranchForm(SyntaxErrorMixedIfBranchForm(span: tk, repair:)));
-    parse_pratt = h.expr.parse_pratt;
-    parse_pratt(p3, h, bp_or(), false)
+    parse_guarded_pratt_or(p3, h)
   } else {
     p2 = recover_before_block(p, err_before);
     if !at(p2, #lBrace) && p2.errors.len > err_before {
@@ -212,8 +244,7 @@ dot_assign_else_arm(p: Parser, h: ParseHooks) -> (Parser, ExprId | #none) {
     && match else_pattern_arrow_end_at(p, h, p.pos + 1) { #none -> false, _end -> true };
   if !is_dot_assign(p) || is_tail { (p, #none) } else {
     (p2, _else_tok) = bump(p);
-    parse_pratt = h.expr.parse_pratt;
-    (p3, arm) = parse_pratt(p2, h, bp_or(), false);
+    (p3, arm) = parse_guarded_pratt_or(p2, h);
     prev = prev_span(p3);
     arm_span = match arena_expr_span(p3.arena, arm) { #none -> prev, sp -> sp };
     arm_start = span_new(arm_span.file, arm_span.start, arm_span.start);

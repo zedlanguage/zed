@@ -83,7 +83,7 @@ fn gen_uniform_blocks_source(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "blk_{i}(c1: bool, c2: bool, v: int) -> int {{\n  local rec = if c1 {{\n    if c2 {{ local t = v + 1; a = t; b = t + 2; }} else {{ a = v; b = v + 3; }}\n  }} else {{\n    a = v + 4; b = v + 5;\n  }};\n  if c2 {{ log_val(rec.a); }};\n  rec.a + rec.b\n}}"
+            "blk_{i}(c1: bool, c2: bool, v: int) -> int {{\n  rec = if c1 {{\n    if c2 {{ t = v + 1; .a = t; .b = t + 2; }} else {{ .a = v; .b = v + 3; }}\n  }} else {{\n    .a = v + 4; .b = v + 5;\n  }};\n  if c2 {{ log_val(rec.a); }};\n  rec.a + rec.b\n}}"
         );
     }
     src
@@ -93,7 +93,7 @@ fn gen_single_form2_many_bindings_source(n: usize) -> String {
     let mut src = String::with_capacity(n.saturating_mul(24).saturating_add(64));
     let _ = writeln!(src, "big_form2(x: int) {{");
     for i in 0..n {
-        let _ = writeln!(src, "  f_{i} = x + {i};");
+        let _ = writeln!(src, "  .f_{i} = x + {i};");
     }
     let _ = writeln!(src, "}}");
     src
@@ -105,9 +105,9 @@ fn gen_deep_else_if_chain_source(n: usize) -> String {
     src.push_str("deep_chain(v: int) -> int =\n");
     for i in 0..n {
         if i == 0 {
-            let _ = write!(src, "  if pred({i}) {{ local t = v + {i}; t }}");
+            let _ = write!(src, "  if pred({i}) {{ t = v + {i}; t }}");
         } else {
-            let _ = write!(src, "\n  else if pred({i}) {{ local t = v + {i}; t }}");
+            let _ = write!(src, "\n  else if pred({i}) {{ t = v + {i}; t }}");
         }
     }
     let _ = writeln!(src, "\n  else {{ v + {n} }};");

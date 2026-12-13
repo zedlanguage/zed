@@ -154,21 +154,31 @@ local ler_apply_root_update(
   if d.next_rc < 0 || next_lr < 0 || next_objs < 0 || next_h < 0 {
     ler_reconcile_err(tbl, ler_err_bad_dims())
   } else {
-    next_vh = if d.d_rec != 0 then ler_set(
-      tbl.val_content_hash,
-      rid,
-      ler_get(tbl.next_content_hash, rid, 0),
-    ) else tbl.val_content_hash;
-    next_sc = if d.d_mig != 0 then ler_set(tbl.schema_compat, rid, 0) else tbl.schema_compat;
-    next_tbl = tbl with {
+    emp_i: [int] = [];
+    vh0 = tbl.val_content_hash;
+    sc0 = tbl.schema_compat;
+    rc0 = tbl.rc_live;
+    st0 = tbl.state_tag;
+    re0 = tbl.reconciled_epoch;
+    next_h_val = if d.d_rec != 0 then ler_get(tbl.next_content_hash, rid, 0) else 0;
+    tbl0 = tbl with {
+      val_content_hash = emp_i,
+      schema_compat = emp_i,
+      rc_live = emp_i,
+      state_tag = emp_i,
+      reconciled_epoch = emp_i,
+    };
+    next_vh = if d.d_rec != 0 then ler_set(vh0, rid, next_h_val) else vh0;
+    next_sc = if d.d_mig != 0 then ler_set(sc0, rid, 0) else sc0;
+    next_tbl = tbl0 with {
       live_root_count = next_lr,
       live_objects_total = next_objs,
       live_handles_total = next_h,
       val_content_hash = next_vh,
       schema_compat = next_sc,
-      rc_live = ler_set(tbl.rc_live, rid, d.next_rc),
-      state_tag = ler_set(tbl.state_tag, rid, d.next_st),
-      reconciled_epoch = ler_set(tbl.reconciled_epoch, rid, patch_epoch),
+      rc_live = ler_set(rc0, rid, d.next_rc),
+      state_tag = ler_set(st0, rid, d.next_st),
+      reconciled_epoch = ler_set(re0, rid, patch_epoch),
     };
     res with {
       tbl = next_tbl,
@@ -300,11 +310,24 @@ local ler_reconcile_cone_body(inp: LerConeIn) -> ReconcileResult {
     || inp.patch_epoch <= 0
     || inp.mig_add < 0
     || inp.mig_drop < 0 { ler_reconcile_err(tbl, ler_err_bad_dims()) } else {
+    orig_objs = tbl.live_objects_total;
+    orig_h = tbl.live_handles_total;
+    emp_i: [int] = [];
+    // Detach updated arrays from `inp.tbl` so `t0.res.tbl` holds `RC=1` during reconciliation.
+    inp_ro = inp with {
+      tbl = tbl with {
+        val_content_hash = emp_i,
+        schema_compat = emp_i,
+        rc_live = emp_i,
+        state_tag = emp_i,
+        reconciled_epoch = emp_i,
+      },
+    };
     t0 = LerTrackedRec(res: ler_reconcile_init(tbl), obs_rc: 0, obs_h: 0);
-    t2 = ler_run_extra_roots(ler_run_dirty_slots(t0, inp), inp);
+    t2 = ler_run_extra_roots(ler_run_dirty_slots(t0, inp_ro), inp_ro);
     if !t2.res.ok { t2.res } else {
-      lo = abs(t2.res.tbl.live_objects_total - tbl.live_objects_total - t2.obs_rc);
-      lh = abs(t2.res.tbl.live_handles_total - tbl.live_handles_total - t2.obs_h);
+      lo = abs(t2.res.tbl.live_objects_total - orig_objs - t2.obs_rc);
+      lh = abs(t2.res.tbl.live_handles_total - orig_h - t2.obs_h);
       t2.res with { leaked_objects = lo, leaked_handles = lh }
     }
   }

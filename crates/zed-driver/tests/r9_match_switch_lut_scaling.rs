@@ -135,7 +135,7 @@ fn gen_sparse_bsearch_src(n: usize) -> String {
 
 fn gen_linear_neg_ctrl_src(n: usize) -> String {
     format!(
-        "main(k: int) -> int = loop {{ initial i = 0; initial acc = 0; while i < {n}; i' = i + 1; acc' = acc + (if i == k {{ i * 7 + 3 }} else {{ 0 }}); }}.acc;\n"
+        "main(k: int) -> int = loop {{ initial i = 0; initial .acc = 0; while i < {n}; i' = i + 1; acc' = acc + (if i == k {{ i * 7 + 3 }} else {{ 0 }}); }}.acc;\n"
     )
 }
 

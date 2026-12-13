@@ -305,7 +305,7 @@ fn measure_int_probe(
 
 #[test]
 fn scaling_codegen_s1_dwarf5_and_c_abi_linear_must_allocate() -> BenchRes {
-    let small_n = if cfg!(debug_assertions) { 12 } else { 16 };
+    let small_n = 64;
     let sh = StagedOracle::compile(
         "linear",
         LINEAR_GLUE,

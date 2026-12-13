@@ -160,7 +160,7 @@ fn build_reactive_fixture(n: usize) -> Result<ReactiveBenchFixture, Box<dyn Erro
         let _ = writeln!(
             src,
             "loop_{i}(cnt: int, k: int) -> int = loop {{\n\
-                initial idx = 0; initial acc = 0;\n\
+                initial idx = 0; initial .acc = 0;\n\
                 while idx < cnt;\n\
                 inv = k * k + {i};\n\
                 acc' = acc + inv;\n\
@@ -255,7 +255,7 @@ fn build_float_unit(stages: usize) -> Result<CompiledUnit, Box<dyn Error>> {
     let mut src = String::from("calc(x: f64) -> f64 = {\n  a0 = x + 1.0;\n");
     for i in 1..stages {
         let prev = i - 1;
-        let _ = writeln!(src, "  local a{i} = a{prev} + 0.5;");
+        let _ = writeln!(src, "  a{i} = a{prev} + 0.5;");
     }
     let last = stages - 1;
     let _ = writeln!(src, "  a{last}\n}};\nmain() -> f64 = calc(1.0);");

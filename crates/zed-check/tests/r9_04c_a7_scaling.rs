@@ -160,7 +160,7 @@ fn scaling_o_n_check_a7_mixed_and_indirect_calls_32_to_256() -> BenchRes {
             for i in 0..n {
                 let _ = writeln!(
                     src,
-                    "f{i}(x: int) -> int = {{ local cb = sub; local bx = Box(op: sub); sub(b: x, a: {i}) + cb(b: {i}, a: x) + (bx.op)(b: 1, a: x) + x.sub(b: {i}) }};"
+                    "f{i}(x: int) -> int = {{ cb = sub; bx = Box(op: sub); sub(b: x, a: {i}) + cb(b: {i}, a: x) + (bx.op)(b: 1, a: x) + x.sub(b: {i}) }};"
                 );
             }
             let mut interner = Interner::new();
@@ -194,10 +194,10 @@ fn scaling_o1_indirect_arg_order_lookup_expect_zero() -> BenchRes {
         5,
         |n| {
             let mut src = String::from(
-                "sub(a: int, b: int) -> int = a - b;\nmain() -> int = {\n    local cb = sub;\n    local acc = 0;\n",
+                "sub(a: int, b: int) -> int = a - b;\nmain() -> int = {\n    cb = sub;\n    acc = 0;\n",
             );
             for i in 0..n {
-                let _ = writeln!(src, "    local v{i} = cb(b: {i}, a: 10);");
+                let _ = writeln!(src, "    v{i} = cb(b: {i}, a: 10);");
             }
             src.push_str("    acc\n};\n");
             let mut interner = Interner::new();

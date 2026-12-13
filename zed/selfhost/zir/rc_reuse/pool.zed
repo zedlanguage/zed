@@ -41,7 +41,8 @@ struct ReuseCandidate { from: ValueId, layout: ReuseLayout, source: DropSource }
 ///
 /// ## Fields
 /// - [candidates]: All candidates pushed since the last clear, indexed by id.
-/// - [taken]: `true` for ids already used (Rust `None` slots).
+/// - [taken]: `true` for ids already used or evicted (Rust `None` slots).
+/// - [child_holder_ids]: Candidate ids whose pending drop still holds live child refcounts.
 /// - [by_exact]: Map from [reuse_layout_key](layout.zed) to the stack of candidate ids.
 /// - [by_class]: Map from [reuse_size_class_key](layout.zed) to the stack of candidate ids.
 /// - [input_stamp]: Per-value stamp of the most recent take whose inputs included it.
@@ -49,6 +50,7 @@ struct ReuseCandidate { from: ValueId, layout: ReuseLayout, source: DropSource }
 struct ReusePool {
   candidates: [ReuseCandidate],
   taken: [bool],
+  child_holder_ids: [int],
   by_exact: Map(int, [int]),
   by_class: Map(int, [int]),
   input_stamp: [int],
@@ -65,9 +67,11 @@ struct ReusePool {
 reuse_pool_new(value_count: int) -> ReusePool {
   cands: [ReuseCandidate] = [];
   taken: [bool] = [];
+  holders: [int] = [];
   ReusePool(
     candidates: cands,
     taken:,
+    child_holder_ids: holders,
     by_exact: Map(),
     by_class: Map(),
     input_stamp: fill_ints(value_count, 0),
@@ -85,18 +89,47 @@ reuse_pool_new(value_count: int) -> ReusePool {
 reuse_pool_clear(pool: ReusePool) -> ReusePool {
   cands: [ReuseCandidate] = [];
   taken: [bool] = [];
-  pool with { candidates = cands, taken = taken, by_exact = Map(), by_class = Map() }
+  holders: [int] = [];
+  pool with {
+    candidates = cands,
+    taken = taken,
+    child_holder_ids = holders,
+    by_exact = Map(),
+    by_class = Map(),
+  }
 }
 
-/// Appends [cand] and pushes its id onto its exact-layout and size-class stacks (Rust `ReusePool::push`).
+/// Evicts all child-holding drop candidates from [pool] while preserving empty dismantled shells
+/// (`remaining_mask == 0`, Rust `ReusePool::evict_child_holders`).
+///
+/// ## Params
+/// - [pool]: Pool to update before a CoW mutator primitive.
+///
+/// ## Returns
+/// [pool] with all child-holding candidates marked taken and `child_holder_ids` cleared.
+reuse_pool_evict_child_holders(pool: ReusePool) -> ReusePool {
+  holders = pool.child_holder_ids;
+  taken2 = loop i {
+    initial t = pool.taken;
+    while i < holders.len;
+    cid = get_int(holders, i, -1);
+    t' = if cid >= 0 && cid < t.len then set_bool(t, cid, true) else t;
+    t'
+  };
+  empty_h: [int] = [];
+  pool with { taken = taken2, child_holder_ids = empty_h }
+}
+
+/// Appends [cand] with explicit [holds_children] tracking (Rust `ReusePool::push`).
 ///
 /// ## Params
 /// - [pool]: Target pool.
 /// - [cand]: New candidate.
+/// - [holds_children]: `true` when the pending drop still owns live heap children.
 ///
 /// ## Returns
 /// [pool] with [cand] added; unchanged once the id range of `u32` is exhausted, as in Rust.
-reuse_pool_push(pool: ReusePool, cand: ReuseCandidate) -> ReusePool {
+reuse_pool_push_flagged(pool: ReusePool, cand: ReuseCandidate, holds_children: bool) -> ReusePool {
   id = pool.candidates.len;
   empty: [int] = [];
   ek = reuse_layout_key(cand.layout);
@@ -107,14 +140,30 @@ reuse_pool_push(pool: ReusePool, cand: ReuseCandidate) -> ReusePool {
     // Clear map slots before pushing so `exact` and `class` stay `RC=1`.
     ex0 = pool.by_exact.set(ek, empty);
     cl0 = pool.by_class.set(ck, empty);
+    holders2 = if holds_children then pool.child_holder_ids.push(id) else pool.child_holder_ids;
     pool with {
       candidates = pool.candidates.push(cand),
       taken = pool.taken.push(false),
+      child_holder_ids = holders2,
       by_exact = ex0.set(ek, exact.push(id)),
       by_class = cl0.set(ck, class.push(id)),
     }
   }
 }
+
+/// Appends [cand] (marking it child-holding) onto its exact-layout and size-class stacks.
+///
+/// ## Params
+/// - [pool]: Target pool.
+/// - [cand]: New candidate.
+///
+/// ## Returns
+/// [pool] with [cand] added.
+reuse_pool_push(pool: ReusePool, cand: ReuseCandidate) -> ReusePool = reuse_pool_push_flagged(
+  pool,
+  cand,
+  true,
+);
 
 /// Advances the stamp counter and stamps every value in [inputs] (Rust `ReusePool::stamp_inputs`).
 ///

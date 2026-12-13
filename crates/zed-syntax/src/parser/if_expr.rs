@@ -25,17 +25,21 @@ impl Parser<'_> {
     /// `if cond then expr1 else expr2`, recording [`IfStyle`] on each [`Expr::If`].
     #[inline(never)]
     pub(crate) fn parse_if_expr_unified(&mut self) -> ExprId {
-        if !self.enter_depth() {
-            return self.arena.alloc_expr(Expr::Error, self.current().span);
-        }
         let first_start = self.bump().span; // `if`
         let err_before = self.errors.len();
         let first_cond = self.parse_head_expr();
-        let id = if self.is_ident_word("then") {
+        if self.is_ident_word("then") {
             self.parse_then_else_chain(first_start, first_cond)
         } else {
             self.parse_block_if_chain(first_start, first_cond, err_before)
-        };
+        }
+    }
+
+    fn parse_guarded_pratt_or(&mut self) -> ExprId {
+        if !self.enter_depth() {
+            return self.arena.alloc_expr(Expr::Error, self.current().span);
+        }
+        let id = self.parse_pratt(BP_OR, false);
         self.leave_depth();
         id
     }
@@ -67,7 +71,7 @@ impl Parser<'_> {
                 if self.at(TokenKind::LBrace) {
                     self.parse_body_block(true)
                 } else {
-                    self.parse_pratt(BP_OR, false)
+                    self.parse_guarded_pratt_or()
                 }
             };
             let then_arm_end = self.prev_span();
@@ -122,7 +126,7 @@ impl Parser<'_> {
             });
             return blk;
         }
-        self.parse_pratt(BP_OR, false)
+        self.parse_guarded_pratt_or()
     }
 
     fn parse_block_if_chain(
@@ -146,7 +150,7 @@ impl Parser<'_> {
                         then_delete_span: self.keyword_delete_span(tk),
                     },
                 });
-                self.parse_pratt(BP_OR, false)
+                self.parse_guarded_pratt_or()
             } else {
                 self.recover_before_block(err_before);
                 if !self.at(TokenKind::LBrace) && self.errors.len() > err_before {
@@ -176,7 +180,7 @@ impl Parser<'_> {
             }
             if self.is_dot_assign() && self.else_pattern_arrow_end_at(self.pos + 1).is_none() {
                 self.bump(); // `else`
-                let arm = self.parse_pratt(BP_OR, false);
+                let arm = self.parse_guarded_pratt_or();
                 let prev = self.prev_span();
                 let arm_span = self.arena.expr_span(arm).unwrap_or(prev);
                 self.push_error(SyntaxError::MixedIfBranchForm {

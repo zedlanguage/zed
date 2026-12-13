@@ -8,11 +8,11 @@ Every Rust source file in the workspace is accounted for in **Section 5** below 
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
-| `PARITY_COMPLETE_R8_01` | 2835 | 1020960 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,308 modules, `libzed/src/`). |
+| `PARITY_COMPLETE_R8_01` | 2836 | 1021018 | Ported 1-to-1 and post-audit delta-synced in `R8-01` (`zed/selfhost/` 4,308 modules, `libzed/src/`). |
 | `POST_R8_SEALED_PORT_NOW` | 166 | 60613 | Post-`R8-01` sealed subsystems (formatter, reactive, hoist, live-eval/patch, codecs, VFS, taint, symbolic unit calculus, scope-graph resolver) mirrored 1-to-1 in `zed/selfhost/` & `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 0 | 0 | Zero remaining in-flight Rust files (`R8-01` 6/6 delta sync 100% complete). |
 | `HOST_ONLY_INFRA` | 18 | 6791 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`; even `zedc` is now 100% mirrored in `zed/selfhost/zedc/`). |
-| **Total Rust Source** | **3019** | **1088364** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
+| **Total Rust Source** | **3020** | **1088422** | **22 / 22 workspace crates accounted for (0 omitted, 0 in-flight).** |
 
 Pure-Zed codebase footprint at `c1652dc27`:
 - Repository `zed/**/*.zed`: **4771 files** (**1413351 LOC**) across `zed/{selfhost,compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/` (`0` files `> 500` LOC).
@@ -42,7 +42,7 @@ Pure-Zed codebase footprint at `c1652dc27`:
 | `zed-syntax` | 113 | 40660 | 81 | 32 | 0 | 0 | `zed/selfhost/syntax/` (246 modules), `zed/bootstrap_full/compiler/{format,user_grammar}.zed` |
 | `zed-types` | 67 | 24807 | 67 | 0 | 0 | 0 | `zed/selfhost/types/` (160 modules) |
 | `zed-verify` | 211 | 74471 | 211 | 0 | 0 | 0 | `zed/selfhost/verify/` (420 modules), `zed/verify/self_proofs_full/` |
-| `zed-zir` | 271 | 97592 | 271 | 0 | 0 | 0 | `zed/selfhost/zir/` (551 modules) |
+| `zed-zir` | 272 | 97650 | 272 | 0 | 0 | 0 | `zed/selfhost/zir/` (551 modules) |
 | `zedc` | 68 | 22472 | 68 | 0 | 0 | 0 | `zed/selfhost/zedc/` (78 modules), `zed/selfhost/stage1_driver/` (52 modules) |
 
 ## 2. Post-`R8-01` Subsystems & Invariant Checklists for `R9-03` Porting
@@ -2958,7 +2958,8 @@ All 7 post-`R8-01` parallel feature subtrees are now 100% mirrored in `zed/selfh
 | `zed-zir` | `crates/zed-zir/src/rc_restitute_gamma.rs` | 359 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zir/rc_restitute_gamma.zed`, `zed/selfhost/zir/rc_restitute_gamma_idx.zed` | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_restitute_plan.rs` | 448 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zir/rc_restitute_plan.zed`, `zed/selfhost/zir/rc_restitute_plan/core.zed` | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_restitute_plan/demand.rs` | 218 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zir/rc_restitute_plan/demand.zed` | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/rc_reuse.rs` | 500 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zir/rc_reuse.zed`, `zed/selfhost/zir/rc_reuse/layout.zed` | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/rc_reuse.rs` | 407 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zir/rc_reuse.zed`, `zed/selfhost/zir/rc_reuse/layout.zed` | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/rc_reuse_pool.rs` | 151 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zir/rc_reuse/pool.zed` | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_reuse_tests.rs` | 54 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zir/rc_reuse_tests.zed` | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_verify.rs` | 497 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zir/rc_verify.zed`, `zed/selfhost/zir/rc_verify/ctx.zed` | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_verify/calls.rs` | 447 | `PARITY_COMPLETE_R8_01` | `zed/selfhost/zir/rc_verify/calls.zed`, `zed/selfhost/zir/rc_verify/calls_else.zed` | `R8-01/sealed` |

@@ -279,6 +279,7 @@ fn assert_popcount_theta_has_no_bare_slot(
     let mut regions = vec![pop_fn.body];
     let mut theta_count = 0usize;
     let mut theta_array_sets = 0usize;
+    let mut theta_array_makes = 0usize;
     while let Some(reg) = regions.pop() {
         for (_, node) in zir.nodes.iter_enumerated() {
             if node.region != reg {
@@ -293,10 +294,12 @@ fn assert_popcount_theta_has_no_bare_slot(
                 NodeKind::Theta { body } => {
                     theta_count += 1;
                     for (_, inner) in zir.nodes.iter_enumerated() {
-                        if inner.region == *body
-                            && matches!(inner.kind, NodeKind::Prim(PrimOp::ArraySet))
-                        {
-                            theta_array_sets += 1;
+                        if inner.region == *body {
+                            match inner.kind {
+                                NodeKind::Prim(PrimOp::ArraySet) => theta_array_sets += 1,
+                                NodeKind::Prim(PrimOp::ArrayMake) => theta_array_makes += 1,
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -306,8 +309,12 @@ fn assert_popcount_theta_has_no_bare_slot(
     }
     assert_eq!(theta_count, 1, "expected 1 Theta in popcount_loop8");
     assert_eq!(
-        theta_array_sets, 1,
-        "PostTheta popcount_loop8 must emit only the gen_state ArraySet (zero bare locals slot)"
+        theta_array_sets, 0,
+        "PostTheta popcount_loop8 must emit 0 ArraySet (gen_state uses fresh ArrayMake; zero bare locals slot)"
+    );
+    assert_eq!(
+        theta_array_makes, 1,
+        "PostTheta popcount_loop8 must emit only the gen_state ArrayMake (zero bare locals slot)"
     );
     Ok(())
 }
@@ -1048,12 +1055,14 @@ main() -> int {
     let mut gammas = 0usize;
     let mut applies = 0usize;
     let mut array_makes = 0usize;
+    let mut array_sets = 0usize;
     if let Some(reg) = elab.module.regions.get(tb) {
         for &nid in &reg.nodes {
             match elab.module.nodes.get(nid).map(|n| n.kind) {
                 Some(NodeKind::Gamma { .. }) => gammas += 1,
                 Some(NodeKind::Apply { .. }) => applies += 1,
                 Some(NodeKind::Prim(PrimOp::ArrayMake)) => array_makes += 1,
+                Some(NodeKind::Prim(PrimOp::ArraySet)) => array_sets += 1,
                 _ => {}
             }
         }
@@ -1067,8 +1076,12 @@ main() -> int {
         "expected 1 deduped mk_pair Apply in batch_cond, got {applies}"
     );
     assert_eq!(
-        array_makes, 0,
-        "expected 0 ArrayMake (zero locals_buf) in batch_cond, got {array_makes}"
+        array_sets, 0,
+        "expected 0 ArraySet (zero locals_buf) in batch_cond, got {array_sets}"
+    );
+    assert_eq!(
+        array_makes, 1,
+        "expected 1 ArrayMake (gen_state pack only, zero locals_buf) in batch_cond, got {array_makes}"
     );
     Ok(())
 }

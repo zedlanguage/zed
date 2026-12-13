@@ -66,14 +66,22 @@ local alloc_spliced_funcs(
         #extract(export_fid) -> {
           nf = d.funcs.len;
           f = FuncDef(name: fdef.name, body: 0, exported: export_fid == sfid, span: fdef.span);
-          (d with { funcs = d.funcs.push(f) }, mp with { funcs = mp.funcs.set(sfid, nf) }, sym_cur)
+          fs0 = d.funcs;
+          d0 = d with { funcs = [] };
+          mf0 = mp.funcs;
+          mp0 = mp with { funcs = Map() };
+          (d0 with { funcs = fs0.push(f) }, mp0 with { funcs = mf0.set(sfid, nf) }, sym_cur)
         },
         #splice(src_root, _, _) -> if src_root != sfid {
           nf = d.funcs.len;
           sym = sym_id(sym_cur);
           next_s = if sym_cur < u32_max() then sym_cur + 1 else u32_max();
           f = FuncDef(name: sym, body: 0, exported: false, span: fdef.span);
-          (d with { funcs = d.funcs.push(f) }, mp with { funcs = mp.funcs.set(sfid, nf) }, next_s)
+          fs0 = d.funcs;
+          d0 = d with { funcs = [] };
+          mf0 = mp.funcs;
+          mp0 = mp with { funcs = Map() };
+          (d0 with { funcs = fs0.push(f) }, mp0 with { funcs = mf0.set(sfid, nf) }, next_s)
         } else { (d, mp, sym_cur) },
       },
     };
@@ -164,17 +172,26 @@ extract_func_subgraph(src: ZirModule, root: FuncId, extra_roots: [FuncId]) -> (Z
     match collect_src_subgraph(src, [root], empty_ext) {
       #err(e) -> #err(e),
       #ok((lf0, lr0)) -> {
-        // Index `extra_roots` in a map so checking membership across `lf0` runs in `O((|lf0| + M) log M)`.
+        // Index `extra_roots` in a flat `[bool]` bitmap over `0..<src.funcs.len` (`O(|src| + M)`).
         hit_extra = if extra_roots.len == 0 { false } else {
-          extra_set = loop i {
-            initial .m: Map(int, bool) = Map();
+          n_fn = src.funcs.len;
+          bm0 = loop i {
+            initial .b: [bool] = [];
+            while i < n_fn;
+            b' = b.push(false);
+          }.b;
+          empty_b: [bool] = [];
+          extra_bm = loop i {
+            initial .b = bm0;
             while i < extra_roots.len;
-            m' = m.set(get_int(extra_roots, i, -1), true);
-          }.m;
+            fid = get_int(extra_roots, i, -1);
+            b' = if fid >= 0 && fid < n_fn then (b.set(fid, true) else #outOfBounds -> empty_b) else b;
+          }.b;
           loop i {
             initial .found = false;
             while i < lf0.len && !found;
-            found' = extra_set.contains(get_int(lf0, i, -1));
+            fid = get_int(lf0, i, -1);
+            found' = extra_bm[fid] else #outOfBounds -> false;
           }.found
         };
         sub_res = if hit_extra {

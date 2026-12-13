@@ -446,7 +446,7 @@ import check.{Ty, infer, ty_score};
 build_decls(n: int) -> [Decl] = {
     sim = loop t {
         while t < n;
-        initial acc: [Decl] = [];
+        initial .acc: [Decl] = [];
         acc' = acc.push(make_decl(t));
     };
     sim.acc
@@ -455,7 +455,7 @@ build_decls(n: int) -> [Decl] = {
 step_ty(ds: [Decl]) -> Map(int, Ty) = {
     sim = loop t {
         while t < ds.len;
-        initial acc: Map(int, Ty) = Map();
+        initial .acc: Map(int, Ty) = Map();
         d = ds[t] else #outOfBounds -> Decl(line: 0, key: -1, expr: #bad);
         acc' = acc.set(d.key, infer(d.expr));
     };
@@ -464,7 +464,7 @@ step_ty(ds: [Decl]) -> Map(int, Ty) = {
 
 fix_ty(ds: [Decl], init: Map(int, Ty)) -> Map(int, Ty) =
     loop {
-        initial cur = init;
+        initial .cur = init;
         next = step_ty(ds);
         cur' = next;
         until cur' == cur;
@@ -473,7 +473,7 @@ fix_ty(ds: [Decl], init: Map(int, Ty)) -> Map(int, Ty) =
 score_all(n: int, ty: Map(int, Ty)) -> int = {
     sim = loop t {
         while t < n;
-        initial total = 0;
+        initial .total = 0;
         v = ty[t] else #notFound -> #error;
         total' = total + ty_score(v);
     };
@@ -484,7 +484,7 @@ main(n: int) -> int = {
     ds = build_decls(n);
     init = loop t {
         while t < n;
-        initial m: Map(int, Ty) = Map();
+        initial .m: Map(int, Ty) = Map();
         m' = m.set(t, #unknown);
     }.m;
     ty = fix_ty(ds, init);

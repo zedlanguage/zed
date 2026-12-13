@@ -345,11 +345,7 @@ impl Parser<'_> {
 
     pub(crate) fn parse_block_expr(&mut self) -> ExprId {
         let start = self.current().span;
-        if !self.enter_depth() {
-            return self.arena.alloc_expr(Expr::Error, start);
-        }
         if self.expect(TokenKind::LBrace).is_none() {
-            self.leave_depth();
             return self.arena.alloc_expr(Expr::Error, start);
         }
         let mut stmts = Vec::new();
@@ -370,7 +366,6 @@ impl Parser<'_> {
         }
         self.in_block_depth = self.in_block_depth.saturating_sub(1);
         self.expect_close("{", start, TokenKind::RBrace);
-        self.leave_depth();
         let span = start.merge(self.prev_span());
         self.arena.alloc_expr(Expr::Block { stmts, tail }, span)
     }

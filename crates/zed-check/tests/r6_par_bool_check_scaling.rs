@@ -57,10 +57,10 @@ fn gen_chained_after_source(n: usize) -> String {
     let mut src = String::with_capacity(n.saturating_mul(96).saturating_add(256));
     src.push_str("@foreign(readsExternal: true)\nreadPort: () -> int;\n");
     src.push_str("chained() -> bool {\n");
-    src.push_str("    local b_0 = readPort();\n");
+    src.push_str("    b_0 = readPort();\n");
     for i in 1..n {
         let prev = i - 1;
-        let _ = writeln!(src, "    local b_{i} = @after(b_{prev}) readPort();");
+        let _ = writeln!(src, "    b_{i} = @after(b_{prev}) readPort();");
     }
     let last = n - 1;
     let _ = write!(src, "    @after(b_{last}) (");

@@ -58,11 +58,11 @@ fn build_audit_fixture(n: usize) -> UnitAuditFixture {
 
 fn build_block_structs_fixture(n: usize) -> UnitAuditFixture {
     let mut src = String::with_capacity(n * 64 + 128);
-    src.push_str("f() -> int = {\n    local _r = {\n");
+    src.push_str("f() -> int = {\n    _r = {\n");
     for i in 0..n {
         let _ = writeln!(
             src,
-            "        struct S_{i} {{ v: int = 0 }}\n        local a_{i} = S_{i}().v;"
+            "        struct S_{i} {{ v: int = 0 }}\n        a_{i} = S_{i}().v;"
         );
     }
     src.push_str("        a_0\n    };\n    0\n};\n");

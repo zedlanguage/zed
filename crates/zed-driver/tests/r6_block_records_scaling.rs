@@ -79,7 +79,7 @@ fn assert_linear(
 fn gen_nested_form2_collapse_src(leaves: usize) -> String {
     fn write_tree(out: &mut String, lo: usize, hi: usize) {
         if hi - lo <= 1 {
-            let _ = write!(out, "local h = y + {lo}; a = h; b = h * 3;");
+            let _ = write!(out, "h = y + {lo}; .a = h; .b = h * 3;");
             return;
         }
         let mid = lo + (hi - lo) / 2;
@@ -210,8 +210,8 @@ fn scaling_form2_exposed_loop_jit_linear_zero_leak() -> TestRes {
 main() -> int {{
   r = loop t {{
     while t < {iters};
-    initial a = 0;
-    initial b = 1;
+    initial .a = 0;
+    initial .b = 1;
     step = t + 1;
     a' = a + step;
     b' = b + 2;

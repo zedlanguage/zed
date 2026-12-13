@@ -389,3 +389,29 @@ pub(crate) const fn prim_produces_unique(op: PrimOp) -> bool {
             | PrimOp::BoxAllocZeroed
     )
 }
+
+/// Returns `true` for copy-on-write mutating primitives that update their
+/// container in place when `rc == 1`; pending `Drop`s must execute before
+/// these ops rather than being deferred into a later `TryReuse`.
+#[inline]
+#[must_use]
+pub(crate) const fn prim_is_cow_mutator(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::ArrayPush
+            | PrimOp::ArrayPop
+            | PrimOp::ArraySet
+            | PrimOp::ArrayConcat
+            | PrimOp::MapSet
+            | PrimOp::MapRemove
+            | PrimOp::SetInsert
+            | PrimOp::SetRemove
+            | PrimOp::SetUnion
+            | PrimOp::SetInter
+            | PrimOp::SetDiff
+            | PrimOp::BytesConcat
+            | PrimOp::SeqConcat
+            | PrimOp::CollPatch
+            | PrimOp::RecordWith(_)
+    )
+}

@@ -11,7 +11,11 @@
 
 use std::collections::BTreeMap;
 
-use zed_ds::{DenseMap, Id};
+use zed_ds::DenseMap;
+
+#[path = "rc_reuse_pool.rs"]
+mod pool;
+use pool::{DropSource, ReuseCandidate, ReusePool};
 
 use crate::facts::{AliasClass, ZirType};
 use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
@@ -134,16 +138,11 @@ fn direct_value_layout(
     {
         return Some(layout);
     }
-    if let Some(fact) = module.edge_fact(vid) {
-        match &fact.ty {
-            ZirType::Tuple(elems) => {
-                return u32::try_from(elems.len()).ok().map(ReuseLayout::Tuple);
-            }
-            ZirType::Range(_) => return crate::prim_meta::range_fact_layout(module, origin),
-            _ => {}
-        }
+    match module.edge_fact(vid).map(|f| &f.ty) {
+        Some(ZirType::Tuple(elems)) => u32::try_from(elems.len()).ok().map(ReuseLayout::Tuple),
+        Some(ZirType::Range(_)) => crate::prim_meta::range_fact_layout(module, origin),
+        _ => None,
     }
-    None
 }
 
 fn propagate_child_param_layouts(
@@ -151,39 +150,39 @@ fn propagate_child_param_layouts(
     nid: NodeId,
     layouts: &mut DenseMap<ValueId, Option<ReuseLayout>>,
 ) {
-    if let Some(node) = module.nodes.get(nid) {
-        let inputs = module.node_inputs(nid).unwrap_or(&[]);
-        match node.kind {
-            NodeKind::Gamma { branches } => {
-                let brs = module.gamma_branches(branches).unwrap_or(&[]);
-                for (slot, &fwd) in inputs.iter().skip(1).enumerate() {
-                    if let Some(layout) = layouts.get(fwd).copied().flatten() {
-                        for &br in brs {
-                            if let Some(&p) =
-                                module.regions.get(br).and_then(|r| r.params.get(slot))
-                            {
-                                fill_if_unknown(module, layouts, p, layout);
-                            }
-                        }
+    let Some(node) = module.nodes.get(nid) else {
+        return;
+    };
+    let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    match node.kind {
+        NodeKind::Gamma { branches } => {
+            let brs = module.gamma_branches(branches).unwrap_or(&[]);
+            for (slot, &fwd) in inputs.iter().skip(1).enumerate() {
+                let Some(layout) = layouts.get(fwd).copied().flatten() else {
+                    continue;
+                };
+                for &br in brs {
+                    if let Some(&p) = module.regions.get(br).and_then(|r| r.params.get(slot)) {
+                        fill_if_unknown(module, layouts, p, layout);
                     }
                 }
             }
-            NodeKind::Theta { body } => {
-                if let Some(body_reg) = module.regions.get(body) {
-                    for (slot, &init) in inputs.iter().enumerate() {
-                        if let Some(init_layout) = layouts.get(init).copied().flatten()
-                            && let (Some(&param), Some(&next)) =
-                                (body_reg.params.get(slot), body_reg.results.get(slot + 1))
-                            && (next == param
-                                || layouts.get(next).copied().flatten() == Some(init_layout))
-                        {
-                            fill_if_unknown(module, layouts, param, init_layout);
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
+        NodeKind::Theta { body } => {
+            if let Some(body_reg) = module.regions.get(body) {
+                for (slot, &init) in inputs.iter().enumerate() {
+                    if let Some(init_layout) = layouts.get(init).copied().flatten()
+                        && let (Some(&param), Some(&next)) =
+                            (body_reg.params.get(slot), body_reg.results.get(slot + 1))
+                        && (next == param
+                            || layouts.get(next).copied().flatten() == Some(init_layout))
+                    {
+                        fill_if_unknown(module, layouts, param, init_layout);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -202,19 +201,6 @@ fn fill_if_unknown(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum DropSource {
-    Entry(usize),
-    Post(NodeId, usize),
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ReuseCandidate {
-    from: ValueId,
-    layout: ReuseLayout,
-    source: DropSource,
-}
-
 #[inline]
 const fn is_reuse_barrier(kind: NodeKind) -> bool {
     matches!(
@@ -230,116 +216,16 @@ const fn is_reuse_barrier(kind: NodeKind) -> bool {
     )
 }
 
-/// Reusable `O(V + E)` Perceus candidate pool with exact-layout and size-class
-/// LIFO stacks, lazy deletion, and `O(1)` input-overlap stamping.
-pub(crate) struct ReusePool {
-    candidates: Vec<Option<ReuseCandidate>>,
-    by_exact: BTreeMap<ReuseLayout, Vec<u32>>,
-    by_class: BTreeMap<ReuseSizeClass, Vec<u32>>,
-    skipped: Vec<u32>,
-    input_stamp: Vec<u32>,
-    cur_stamp: u32,
-}
-
-impl ReusePool {
-    pub(crate) fn new(value_count: usize) -> Self {
-        Self {
-            candidates: Vec::new(),
-            by_exact: BTreeMap::new(),
-            by_class: BTreeMap::new(),
-            skipped: Vec::new(),
-            input_stamp: vec![0u32; value_count],
-            cur_stamp: 0,
-        }
+#[inline]
+const fn drop_candidate_info(op: RcOp) -> Option<(ValueId, bool)> {
+    match op {
+        RcOp::Drop(v) => Some((v, true)),
+        RcOp::DropResidual {
+            agg,
+            remaining_mask,
+        } => Some((agg, remaining_mask != 0)),
+        _ => None,
     }
-
-    fn clear(&mut self) {
-        self.candidates.clear();
-        self.by_exact.clear();
-        self.by_class.clear();
-        self.skipped.clear();
-    }
-
-    fn push(&mut self, cand: ReuseCandidate) {
-        let Ok(id) = u32::try_from(self.candidates.len()) else {
-            return;
-        };
-        self.candidates.push(Some(cand));
-        self.by_exact.entry(cand.layout).or_default().push(id);
-        self.by_class
-            .entry(cand.layout.size_class())
-            .or_default()
-            .push(id);
-    }
-
-    fn stamp_inputs(&mut self, inputs: &[ValueId]) -> u32 {
-        if self.cur_stamp == u32::MAX {
-            self.input_stamp.fill(0);
-            self.cur_stamp = 1;
-        } else {
-            self.cur_stamp += 1;
-        }
-        let stamp = self.cur_stamp;
-        for &inp in inputs {
-            if let Some(slot) = self.input_stamp.get_mut(inp.index()) {
-                *slot = stamp;
-            }
-        }
-        stamp
-    }
-
-    fn take(&mut self, target_layout: ReuseLayout, inputs: &[ValueId]) -> Option<ReuseCandidate> {
-        let stamp = self.stamp_inputs(inputs);
-        if let Some(stack) = self.by_exact.get_mut(&target_layout)
-            && let Some(cand) = pop_non_input(
-                stack,
-                &mut self.candidates,
-                &self.input_stamp,
-                stamp,
-                &mut self.skipped,
-            )
-        {
-            return Some(cand);
-        }
-        let stack = self.by_class.get_mut(&target_layout.size_class())?;
-        pop_non_input(
-            stack,
-            &mut self.candidates,
-            &self.input_stamp,
-            stamp,
-            &mut self.skipped,
-        )
-    }
-}
-
-fn pop_non_input(
-    stack: &mut Vec<u32>,
-    candidates: &mut [Option<ReuseCandidate>],
-    input_stamp: &[u32],
-    stamp: u32,
-    skipped: &mut Vec<u32>,
-) -> Option<ReuseCandidate> {
-    skipped.clear();
-    let mut chosen = None;
-    while let Some(id) = stack.pop() {
-        let Some(slot) = candidates.get_mut(id as usize) else {
-            continue;
-        };
-        let Some(cand) = *slot else {
-            continue;
-        };
-        if input_stamp.get(cand.from.index()).copied() == Some(stamp) {
-            skipped.push(id);
-            continue;
-        }
-        *slot = None;
-        chosen = Some(cand);
-        break;
-    }
-    while let Some(id) = skipped.pop() {
-        stack.push(id);
-    }
-    chosen
 }
 
 /// Pairs eligible last-use [`RcOp::Drop`]s in `region` with subsequent
@@ -366,10 +252,17 @@ pub(crate) fn pair_region_reuse(
     let mut removed_post: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
 
     for (idx, &op) in entry_ops.iter().enumerate() {
-        if let RcOp::Drop(v) | RcOp::DropResidual { agg: v, .. } = op
+        if let Some((v, holds_children)) = drop_candidate_info(op)
             && !callee_restitute.is_restitutable_value(rid, v)
         {
-            push_candidate(v, DropSource::Entry(idx), layouts, aliases, pool);
+            push_candidate(
+                v,
+                DropSource::Entry(idx),
+                holds_children,
+                layouts,
+                aliases,
+                pool,
+            );
         }
     }
 
@@ -393,13 +286,16 @@ pub(crate) fn pair_region_reuse(
             match cand.source {
                 DropSource::Entry(idx) => removed_entry.push(idx),
                 DropSource::Post(src_nid, idx) => {
-                    removed_post.entry(src_nid).or_default().push(idx);
+                    removed_post.entry(src_nid).or_default().push(idx)
                 }
             }
         }
 
         if is_reuse_barrier(node.kind) {
             pool.clear();
+        } else if matches!(node.kind, NodeKind::Prim(op) if crate::prim_meta::prim_is_cow_mutator(op))
+        {
+            pool.evict_child_holders();
         }
 
         for (idx, &op) in post_ops
@@ -408,10 +304,17 @@ pub(crate) fn pair_region_reuse(
             .iter()
             .enumerate()
         {
-            if let RcOp::Drop(v) | RcOp::DropResidual { agg: v, .. } = op
+            if let Some((v, holds_children)) = drop_candidate_info(op)
                 && !callee_restitute.is_restitutable_value(rid, v)
             {
-                push_candidate(v, DropSource::Post(nid, idx), layouts, aliases, pool);
+                push_candidate(
+                    v,
+                    DropSource::Post(nid, idx),
+                    holds_children,
+                    layouts,
+                    aliases,
+                    pool,
+                );
             }
         }
     }
@@ -427,6 +330,7 @@ pub(crate) fn pair_region_reuse(
 fn push_candidate(
     v: ValueId,
     source: DropSource,
+    holds_children: bool,
     layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
     aliases: &DenseMap<ValueId, AliasClass>,
     pool: &mut ReusePool,
@@ -438,11 +342,14 @@ fn push_candidate(
     let Some(layout) = layouts.get(v).copied().flatten() else {
         return;
     };
-    pool.push(ReuseCandidate {
-        from: v,
-        layout,
-        source,
-    });
+    pool.push(
+        ReuseCandidate {
+            from: v,
+            layout,
+            source,
+        },
+        holds_children,
+    );
 }
 
 fn remove_indices(ops: &mut Vec<RcOp>, indices: &mut [usize]) {

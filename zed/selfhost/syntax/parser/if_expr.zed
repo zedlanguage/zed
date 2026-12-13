@@ -47,22 +47,37 @@ import syntax.parser.if_expr_block.{build_if_chain, is_ident_word, parse_block_i
 /// ## Returns
 /// The parser and the outermost `If` node.
 parse_if_expr_unified(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
+  (p1, if_tok) = bump(p);
+  err_before = p1.errors.len;
+  parse_head_expr = h.expr.parse_head_expr;
+  (p2, first_cond) = parse_head_expr(p1, h);
+  if is_ident_word(p2, "then") then parse_then_else_chain(
+    p2,
+    h,
+    if_tok.span,
+    first_cond,
+  ) else parse_block_if_chain(p2, h, if_tok.span, first_cond, err_before)
+}
+
+/// Parses a single brace-less `if` arm under a single parser-depth guard (`enter_depth`/`leave_depth`).
+///
+/// Mirrors `Parser::parse_guarded_pratt_or`.
+///
+/// ## Params
+/// - [p]: Parser state at the arm start.
+/// - [h]: Hook record.
+///
+/// ## Returns
+/// The updated parser and parsed arm expression (or `#error` on depth overflow).
+local parse_guarded_pratt_or(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
   (p0, ok) = enter_depth(p);
   if !ok {
     (a, id) = arena_alloc_expr(p0.arena, #error, current(p0).span);
     (p0 with { arena = a }, id)
   } else {
-    (p1, if_tok) = bump(p0);
-    err_before = p1.errors.len;
-    parse_head_expr = h.expr.parse_head_expr;
-    (p2, first_cond) = parse_head_expr(p1, h);
-    (p3, id) = if is_ident_word(p2, "then") then parse_then_else_chain(
-      p2,
-      h,
-      if_tok.span,
-      first_cond,
-    ) else parse_block_if_chain(p2, h, if_tok.span, first_cond, err_before);
-    (leave_depth(p3), id)
+    parse_pratt = h.expr.parse_pratt;
+    (p1, id) = parse_pratt(p0, h, bp_or(), false);
+    (leave_depth(p1), id)
   }
 }
 
@@ -164,8 +179,7 @@ parse_mixed_then_arm(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
   repair: MixedIfRepair = #insertThenBeforeBlock(MixedIfRepairInsertThenBeforeBlock(block_start: insert_pos));
   p2 = push_error(p, #mixedIfBranchForm(SyntaxErrorMixedIfBranchForm(span: blk_start, repair:)));
   parse_body_block = h.expr.parse_body_block;
-  parse_pratt = h.expr.parse_pratt;
-  if at(p2, #lBrace) then parse_body_block(p2, h, true) else parse_pratt(p2, h, bp_or(), false)
+  if at(p2, #lBrace) then parse_body_block(p2, h, true) else parse_guarded_pratt_or(p2, h)
 }
 
 /// Records `#ifThenMissingElse` for a brace-less arm with no `else` after it.
@@ -238,8 +252,5 @@ parse_then_expr_arm(p: Parser, h: ParseHooks, then_kw: Span | #none) -> (Parser,
       },
     };
     (push_error(p2, #mixedIfBranchForm(SyntaxErrorMixedIfBranchForm(span: blk_span, repair:))), blk)
-  } else {
-    parse_pratt = h.expr.parse_pratt;
-    parse_pratt(p, h, bp_or(), false)
-  }
+  } else { parse_guarded_pratt_or(p, h) }
 }

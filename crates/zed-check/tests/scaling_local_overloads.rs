@@ -24,7 +24,7 @@ fn make_distinct_local_fns_src(k: usize) -> String {
     let mut src = String::with_capacity(k * 44 + 64);
     src.push_str("main() -> int = {\n");
     for i in 0..k {
-        let _ = writeln!(src, "    local f{i}(x: int) -> int = x + 1;");
+        let _ = writeln!(src, "    f{i}(x: int) -> int = x + 1;");
     }
     src.push_str("    f0(0)");
     for i in 1..k {
@@ -44,7 +44,7 @@ fn make_two_chain_sibling_ufcs_src(k: usize) -> String {
     for i in 0..k {
         let _ = writeln!(
             src,
-            "    _ = {{ local m(flag: bool) -> int = if flag {{ {i} }} else {{ 0 }}; (#t{i}).m() + m(true) }};"
+            "    _ = {{ m(flag: bool) -> int = if flag {{ {i} }} else {{ 0 }}; (#t{i}).m() + m(true) }};"
         );
     }
     src.push_str("    0\n};\n");
@@ -53,10 +53,10 @@ fn make_two_chain_sibling_ufcs_src(k: usize) -> String {
 
 fn make_forward_local_pairs_src(k: usize) -> String {
     let mut src = String::with_capacity(k * 110 + 96);
-    src.push_str("main() -> int = {\n    local k = 1;\n");
+    src.push_str("main() -> int = {\n    k = 1;\n");
     for i in 0..k {
-        let _ = writeln!(src, "    local a{i}(x: int) -> int = b{i}(x) + k;");
-        let _ = writeln!(src, "    local b{i}(x: int) -> int = x + k;");
+        let _ = writeln!(src, "    a{i}(x: int) -> int = b{i}(x) + k;");
+        let _ = writeln!(src, "    b{i}(x: int) -> int = x + k;");
         let _ = writeln!(src, "    _ = a{i}({i});");
     }
     src.push_str("    a0(0)\n};\n");

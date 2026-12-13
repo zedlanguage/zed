@@ -19,6 +19,8 @@ import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
 
 import zir.ir_ops.{NodeKind};
 
+import zir.prim_meta.{prim_is_cow_mutator};
+
 import zir.rc_borrow.{value_needs_rc};
 
 import zir.rc_liveness.{ModuleLiveness};
@@ -38,8 +40,9 @@ import zir.rc_reuse.pool.{
   ReuseCandidate,
   ReusePool,
   reuse_pool_clear,
+  reuse_pool_evict_child_holders,
   reuse_pool_new,
-  reuse_pool_push,
+  reuse_pool_push_flagged,
   reuse_pool_take,
 };
 
@@ -88,14 +91,30 @@ local is_reuse_barrier(kind: NodeKind) -> bool = match kind {
   _ -> false,
 };
 
-/// Returns the value released by a `Drop` or `DropResidual` op.
+/// Returns `true` when [kind] is a CoW mutator primitive whose target benefits from immediate child drops.
+///
+/// ## Params
+/// - [kind]: Node kind.
+///
+/// ## Returns
+/// `true` iff [kind] is `#prim(op)` with `prim_is_cow_mutator(op)`.
+local is_cow_mutator_node(kind: NodeKind) -> bool = match kind {
+  #prim(op) -> prim_is_cow_mutator(op),
+  _ -> false,
+};
+
+/// Returns `(value_id, holds_children)` for a `Drop` or `DropResidual` op (`(-1, false)` otherwise).
 ///
 /// ## Params
 /// - [op]: RC op.
 ///
 /// ## Returns
-/// The dropped value, or `-1` for any other op.
-local drop_target(op: RcOp) -> int = match op { #drop(v) -> v, #dropResidual(agg, _) -> agg, _ -> -1 };
+/// Dropped value id and whether its pending drop still retains live child refcounts.
+local drop_candidate_info(op: RcOp) -> (int, bool) = match op {
+  #drop(v) -> (v, true),
+  #dropResidual(agg, mask) -> (agg, mask != 0),
+  _ -> (-1, false),
+};
 
 /// Adds [v] to [pool] unless it may be shared or borrowed or has no known layout (Rust `push_candidate`).
 ///
@@ -103,18 +122,25 @@ local drop_target(op: RcOp) -> int = match op { #drop(v) -> v, #dropResidual(agg
 /// - [t]: Layout and alias tables.
 /// - [v]: Dropped value.
 /// - [source]: Location of the drop op.
+/// - [holds_children]: `true` when the pending drop still retains live heap children.
 /// - [pool]: Target pool.
 ///
 /// ## Returns
 /// [pool], possibly with a new candidate.
-local push_candidate(t: ReuseTables, v: ValueId, source: DropSource, pool: ReusePool) -> ReusePool {
+local push_candidate(
+  t: ReuseTables,
+  v: ValueId,
+  source: DropSource,
+  holds_children: bool,
+  pool: ReusePool,
+) -> ReusePool {
   alias = t.aliases.get(v) else #notFound -> #unknown;
   // A shared or borrowed value still has other owners, so its memory cannot be reused.
   shared = match alias { #shared -> true, #borrowed -> true, _ -> false };
   if shared { pool } else {
     match t.layouts.get(v) {
       #notFound -> pool,
-      layout -> reuse_pool_push(pool, ReuseCandidate(from: v, layout:, source:)),
+      layout -> reuse_pool_push_flagged(pool, ReuseCandidate(from: v, layout:, source:), holds_children),
     }
   }
 }
@@ -139,11 +165,12 @@ local push_drops(
 ) -> ReusePool = loop idx {
   initial p = pool;
   while idx < ops.len;
-  v = drop_target(ops[idx] else #outOfBounds -> #dup(-1));
+  info = drop_candidate_info(ops[idx] else #outOfBounds -> #dup(-1));
+  (v, holds_children) = info;
   // Values a callee may restitute on failure must keep their drop.
   eligible = v >= 0 && !callee_restitute_is_restitutable_value(t.callee_restitute, rid, v);
   src = if nid < 0 then #entry(idx) else #post(nid, idx);
-  p' = if eligible then push_candidate(t, v, src, p) else p;
+  p' = if eligible then push_candidate(t, v, src, holds_children, p) else p;
   p'
 };
 
@@ -228,7 +255,9 @@ local pair_node(
       #none -> acc with { pool = pool1 },
       #some(cand) -> record_pick(acc with { pool = pool1 }, nid, cand),
     };
-    pool2 = if is_reuse_barrier(nd.kind) then reuse_pool_clear(a1.pool) else a1.pool;
+    pool2 = if is_reuse_barrier(nd.kind) { reuse_pool_clear(a1.pool) } else if is_cow_mutator_node(nd.kind) {
+      reuse_pool_evict_child_holders(a1.pool)
+    } else { a1.pool };
     empty_o: [RcOp] = [];
     posts = post.get(nid) else #notFound -> empty_o;
     a1 with { pool = push_drops(t, rid, posts, nid, pool2) }

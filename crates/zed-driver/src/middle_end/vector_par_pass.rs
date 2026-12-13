@@ -194,6 +194,17 @@ pub fn remarks_from_vector_par_stats(
     out
 }
 
+fn needs_trace_order_cert(module: &ZirModule) -> bool {
+    module.ddg_ranks.is_empty()
+        || module.ddg_ranks.iter().any(|r| {
+            matches!(
+                r.edge_rank,
+                zed_zir::DdgEdgeRank::Tier2DisjointWrite { .. }
+                    | zed_zir::DdgEdgeRank::Tier3Hyperplane { .. }
+            )
+        })
+}
+
 /// Runs all 5 `zed-opt` passes (`vectorize`, `intrinsic_vec`, `bilinear_lower`,
 /// `par_fork_plan`, `placement`) over `module` under `cfg` with independent
 /// verification (`verify_bilinear_cert`, `verify_placement_plan`).
@@ -203,7 +214,7 @@ pub fn analyze_module_vector_par(
     cfg: &VectorParConfig,
 ) -> Result<VectorParPlanBundle, DriverError> {
     let mut work_mod = module.clone();
-    let cert = if work_mod.ddg_ranks.is_empty() {
+    let cert = if needs_trace_order_cert(&work_mod) {
         Some(crate::ddg_emit::emit_module_ddg_ranks(
             &mut work_mod,
             interner,
@@ -286,7 +297,7 @@ pub(crate) fn run_vector_par_passes(
     let cfg = VectorParConfig::default();
     let promoted = promote_admitted_par_forks(module, &cfg.fork_config)?;
     let had_ddg = !module.ddg_ranks.is_empty();
-    let cert = if !had_ddg {
+    let cert = if needs_trace_order_cert(module) {
         Some(crate::ddg_emit::emit_module_ddg_ranks(module, interner)?)
     } else {
         None

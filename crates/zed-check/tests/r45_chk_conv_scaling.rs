@@ -180,7 +180,7 @@ fn build_piecewise_1d_block_fixture(w: usize) -> PreparedUnit {
     for i in 0..w {
         let lo = i * 2;
         let hi = lo + 1;
-        let _ = writeln!(src, "\tlocal a[k in {lo}..={hi}] = k;");
+        let _ = writeln!(src, "\ta[k in {lo}..={hi}] = k;");
     }
     src.push_str("\ta\n};\n");
     prepare_unit(src)
@@ -193,7 +193,7 @@ fn build_piecewise_2d_block_fixture(w: usize) -> PreparedUnit {
     for i in 0..w {
         let r = (i / cols) * 2;
         let c = (i % cols) * 2;
-        let _ = writeln!(src, "\tlocal g[x in {r}..={r}][y in {c}..={c}] = x + y;");
+        let _ = writeln!(src, "\tg[x in {r}..={r}][y in {c}..={c}] = x + y;");
     }
     src.push_str("\tg\n};\n");
     prepare_unit(src)
@@ -201,9 +201,9 @@ fn build_piecewise_2d_block_fixture(w: usize) -> PreparedUnit {
 
 fn build_carrier_chain_fixture(n: usize, reverse: bool) -> PreparedUnit {
     let mut src = String::with_capacity(n * 38 + 128);
-    src.push_str("chain() = {\n\tlocal sim = loop t {\n\t\twhile t < 4;\n");
+    src.push_str("chain() = {\n\tsim = loop t {\n\t\twhile t < 4;\n");
     for i in 0..n {
-        let _ = writeln!(src, "\t\tinitial v{i} = 0;");
+        let _ = writeln!(src, "\t\tinitial .v{i} = 0;");
     }
     if reverse {
         for i in (1..n).rev() {
@@ -225,9 +225,9 @@ fn build_carrier_chain_fixture(n: usize, reverse: bool) -> PreparedUnit {
 
 fn build_carrier_ring_fixture(n: usize) -> PreparedUnit {
     let mut src = String::with_capacity(n * 42 + 160);
-    src.push_str("ring() = {\n\tlocal sim = loop t {\n\t\twhile t < 4;\n");
+    src.push_str("ring() = {\n\tsim = loop t {\n\t\twhile t < 4;\n");
     for i in 0..n {
-        let _ = writeln!(src, "\t\tinitial v{i} = 0;");
+        let _ = writeln!(src, "\t\tinitial .v{i} = 0;");
     }
     let last = n - 1;
     let _ = writeln!(src, "\t\tv0' = if t == 0 {{ true }} else {{ v{last} }};");
@@ -254,7 +254,7 @@ fn build_reverse_monotone_chain_fixture(n: usize) -> PreparedUnit {
         "@monotone m{last}(x: Set(bool)) -> Set(bool) = x.union({{ true }});"
     );
     src.push_str(
-        "run() = loop {\n\tinitial s: Set(bool) = Set();\n\ts' = s.union(m0(s));\n\tuntil s' == s;\n};\n",
+        "run() = loop {\n\tinitial .s: Set(bool) = Set();\n\ts' = s.union(m0(s));\n\tuntil s' == s;\n};\n",
     );
     prepare_unit(src)
 }
@@ -266,7 +266,7 @@ fn build_user_fn_loop_calls_fixture(n: usize) -> PreparedUnit {
     }
     src.push_str("run() = loop {\n");
     for i in 0..n {
-        let _ = writeln!(src, "\tinitial x{i}: int[0..=15] = 0;");
+        let _ = writeln!(src, "\tinitial .x{i}: int[0..=15] = 0;");
     }
     for i in 0..n {
         let _ = writeln!(src, "\tx{i}' = bitOr(x{i}, u{i}(x{i}));");
@@ -484,9 +484,9 @@ fn loop_carrier_chain_and_ring_pmu_scaling() -> TestRes {
 
 fn build_independent_cyclic_carriers_fixture(n: usize) -> PreparedUnit {
     let mut src = String::with_capacity(n * 42 + 128);
-    src.push_str("indep_cyc() = {\n\tlocal sim = loop t {\n\t\twhile t < 4;\n");
+    src.push_str("indep_cyc() = {\n\tsim = loop t {\n\t\twhile t < 4;\n");
     for i in 0..n {
-        let _ = writeln!(src, "\t\tinitial v{i} = 1;");
+        let _ = writeln!(src, "\t\tinitial .v{i} = 1;");
     }
     for i in 0..n {
         let _ = writeln!(src, "\t\tv{i}' = v{i} * 2;");
@@ -498,13 +498,13 @@ fn build_independent_cyclic_carriers_fixture(n: usize) -> PreparedUnit {
 
 fn build_frames_lookback_fixture(n: usize, whole_frame: bool) -> PreparedUnit {
     let mut src = String::with_capacity(n * 64 + 160);
-    src.push_str("lb_frames() = {\n\tlocal sim = loop t {\n\t\twhile t < 4;\n");
+    src.push_str("lb_frames() = {\n\tsim = loop t {\n\t\twhile t < 4;\n");
     for i in 0..n {
-        let _ = writeln!(src, "\t\tinitial v{i} = 1;");
+        let _ = writeln!(src, "\t\tinitial .v{i} = 1;");
     }
     for i in 0..n {
         if whole_frame {
-            let _ = writeln!(src, "\t\tlocal f{i} = sim::frames[t - 1];");
+            let _ = writeln!(src, "\t\tf{i} = sim::frames[t - 1];");
             let _ = writeln!(src, "\t\tv{i}' = v{i} + f{i}.v{i};");
         } else {
             let _ = writeln!(src, "\t\tv{i}' = v{i} + sim::frames[t - 1].v{i};");

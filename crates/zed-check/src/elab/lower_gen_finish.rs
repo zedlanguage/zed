@@ -20,7 +20,7 @@ pub(crate) use crate::elab::lower_gen::finish_ops::{
 };
 use crate::elab::lower_gen::loop_guards::insert_and_trim_frame_map_raw;
 use crate::elab::lower_gen_body::{BarrierGammaFrame, LoopLowerState};
-use crate::elab::lower_gen_loop_ops::{emit_array_get, emit_array_set};
+use crate::elab::lower_gen_loop_ops::emit_array_get;
 
 /// Emits an `O(1)` checkpoint `Gamma` barrier forwarding only the 5 scalar/buffer
 /// handles `[t, gen_state, locals_buf, frames_map, hist_state]`.
@@ -92,21 +92,25 @@ pub(crate) fn open_checkpoint_barrier(
 /// retained objects), advances `next_t = cur_t + 1`, and inserts step `cur_t`'s
 /// frame record at exact absolute key `cur_t` when `track_frames` is enabled.
 pub(crate) fn finish_all_primed_updates(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) {
-    let mut cur_gs = st.cur_gen_state;
-    for (idx, &nv) in st.next_gen_vals.iter().enumerate() {
-        if st.old_gen_vals.get(idx).copied() != Some(nv) {
-            cur_gs = emit_array_set(
-                ctx,
-                st.cur_reg,
-                cur_gs,
-                idx,
-                nv,
-                &st.gen_state_fact,
-                st.span,
-            );
-        }
-    }
-    st.next_gen_state = cur_gs;
+    let any_updated = st
+        .next_gen_vals
+        .iter()
+        .enumerate()
+        .any(|(idx, &nv)| st.old_gen_vals.get(idx).copied() != Some(nv));
+    // Pack updated gen vars into a fresh `ArrayMake` instead of chaining `ArraySet`
+    // on `cur_gen_state` so `cur_gen_state` dies right after body unpack, dropping
+    // loop-carried collection refcounts to 1 for Perceus in-place mutation.
+    st.next_gen_state = if any_updated {
+        ctx.emit_prim(
+            st.cur_reg,
+            PrimOp::ArrayMake,
+            &st.next_gen_vals,
+            st.gen_state_fact.clone(),
+            st.span,
+        )
+    } else {
+        st.cur_gen_state
+    };
     st.next_hist_state = update_hist_rings(ctx, st);
     let one = ctx.emit_const(
         st.cur_reg,

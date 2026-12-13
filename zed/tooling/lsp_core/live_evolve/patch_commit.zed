@@ -63,31 +63,79 @@ local le_sync_dirty_cone(
     sw: 0,
   );
   st = le_cone_step(base, sid, ep, new_sig, if bo then new_sig else new_sig + 1);
+  emp_q: [int] = [];
   cs0 = st with {
-    q = if bo || cb <= 1 then [] else st.q,
+    q = if bo || cb <= 1 then emp_q else st.q,
     pep = if bo then sl.pe_spec_epoch else st.pep,
     aep = p_img.atom_epoch,
   };
   if bo || cb <= 1 { cs0 } else {
-    loop qh {
-      initial .cs = cs0;
-      while qh < cs.q.len && qh < cb + 2;
-      u = ler_get(cs.q, qh, -1);
+    fin = loop qh {
+      initial .q: [int] = cs0.q;
+      initial .dep = cs0.dep;
+      initial .sc = cs0.sc;
+      initial .ns = cs0.ns;
+      initial .ver = cs0.ver;
+      initial .cep = cs0.cep;
+      initial .pep = cs0.pep;
+      initial .aep = cs0.aep;
+      initial .sw = cs0.sw;
+      while qh < q.len && qh < cb + 2;
+      u = ler_get(q, qh, -1);
       s0 = dag_get(nd.succ_off, u, 0);
-      cs' = loop off {
-        while off < dag_get(nd.succ_off, u + 1, 0) - s0;
-        initial .cur = cs;
+      n_off = dag_get(nd.succ_off, u + 1, 0) - s0;
+      step = loop off {
+        while off < n_off;
+        initial .iq: [int] = q;
+        initial .idep = dep;
+        initial .isc = sc;
+        initial .ins = ns;
+        initial .iver = ver;
+        initial .icep = cep;
+        initial .ipep = pep;
+        initial .iaep = aep;
+        initial .isw = sw;
         v = dag_get(nd.succ_dst, s0 + off, -1);
         tk = v >= 0
           && v < sl.count
           && dag_lookup_dirty_flag(nd, v) == 1
-          && ler_get(cur.dep, v, 0) != ep
+          && ler_get(idep, v, 0) != ep
           && ler_get(sl.tombstoned, v, 0) == 0;
         if tk {
-          cur' = le_cone_step(cur, v, ep, dag_get(nd.iface_hash, v, 0), dag_get(sess.dag.iface_hash, v, 0));
+          n_if = dag_get(nd.iface_hash, v, 0);
+          o_if = dag_get(sess.dag.iface_hash, v, 0);
+          iq' = iq.push(v);
+          idep' = ler_set(idep, v, ep);
+          isc' = ler_set(isc, v, if n_if != o_if then 1 else 0);
+          ins' = ler_set(ins, v, n_if);
+          iver' = ler_set(iver, v, ler_get(iver, v, 0) + 1);
+          icep' = ler_set(icep, v, ep);
+          ipep' = ler_set(ipep, v, ep);
+          iaep' = uimg_set(iaep, v, ep);
+          isw' = isw + 1;
         };
-      }.cur;
-    }.cs
+      };
+      q' = step.iq;
+      dep' = step.idep;
+      sc' = step.isc;
+      ns' = step.ins;
+      ver' = step.iver;
+      cep' = step.icep;
+      pep' = step.ipep;
+      aep' = step.iaep;
+      sw' = step.isw;
+    };
+    LeCone(
+      q: fin.q,
+      dep: fin.dep,
+      sc: fin.sc,
+      ns: fin.ns,
+      ver: fin.ver,
+      cep: fin.cep,
+      pep: fin.pep,
+      aep: fin.aep,
+      sw: fin.sw,
+    )
   }
 }
 
@@ -163,24 +211,36 @@ local le_finalize_patch(inp: LeFinIn) -> LiveEvolveResult {
         };
       }.out
     };
+    rep = le_build_report(inp, ver, tier, ret_fin.len);
     h_chg = r.retained_handles_patched + r.retained_handles_released > 0;
-    sl1 = sl with {
+    emp_i: [int] = [];
+    ah0 = sl.alpha_hash;
+    zh0 = sl.zir_hash;
+    ti0 = sl.tier;
+    lr0 = sl.last_recovery_tier;
+    rb0 = sl.reuse_bps;
+    rp0 = sl.retained_port_epoch;
+    sl0 = sl with {
+      alpha_hash = emp_i,
+      zir_hash = emp_i,
+      tier = emp_i,
+      last_recovery_tier = emp_i,
+      reuse_bps = emp_i,
+      retained_port_epoch = emp_i,
+    };
+    sl1 = sl0 with {
       version = cs.ver,
       sig_hash = cs.ns,
-      alpha_hash = ler_set(sl.alpha_hash, sid, req.new_alpha_hash),
-      zir_hash = ler_set(sl.zir_hash, sid, req.zir.alpha_hash),
-      tier = ler_set(sl.tier, sid, tier),
+      alpha_hash = ler_set(ah0, sid, req.new_alpha_hash),
+      zir_hash = ler_set(zh0, sid, req.zir.alpha_hash),
+      tier = ler_set(ti0, sid, tier),
       code_epoch = cs.cep,
       dirty_epoch = cs.dep,
       sig_changed = cs.sc,
-      last_recovery_tier = ler_set(sl.last_recovery_tier, sid, st.recovery_tier),
-      reuse_bps = ler_set(sl.reuse_bps, sid, bps),
+      last_recovery_tier = ler_set(lr0, sid, st.recovery_tier),
+      reuse_bps = ler_set(rb0, sid, bps),
       pe_spec_epoch = cs.pep,
-      retained_port_epoch = if h_chg then ler_set(
-        sl.retained_port_epoch,
-        sid,
-        inp.ep,
-      ) else sl.retained_port_epoch,
+      retained_port_epoch = if h_chg then ler_set(rp0, sid, inp.ep) else rp0,
     };
     ep1 = LiveEpochState(
       live_epoch: inp.ep,
@@ -197,12 +257,7 @@ local le_finalize_patch(inp: LeFinIn) -> LiveEvolveResult {
       slots = sl1,
       ep = ep1,
     };
-    LiveEvolveResult(
-      ok: true,
-      err_code: jsonrpc_ok(),
-      sess: s_fin,
-      report: le_build_report(inp, ver, tier, ret_fin.len),
-    )
+    LiveEvolveResult(ok: true, err_code: jsonrpc_ok(), sess: s_fin, report: rep)
   }
 }
 

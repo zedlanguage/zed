@@ -255,25 +255,43 @@ local cd_inflate_match(
   dt: ArcCdHuff,
   out: Vec(int),
   li: int,
-  lb: Vec(int),
-  lx: Vec(int),
-  db: Vec(int),
-  dx: Vec(int),
+  tbls: ArcCdTbls,
   in_len: int,
   max_out: int,
   max_ratio: int,
 ) -> ArcCdBlkOut {
-  r_le = cd_read_bits(data, end_pos, ds, cd_get(lx, li, 0));
-  mlen = cd_get(lb, li, 0) + r_le.val;
+  r_le = cd_read_bits(data, end_pos, ds, cd_get(tbls.lx, li, 0));
+  mlen = cd_get(tbls.lb, li, 0) + r_le.val;
   r_ds = cd_huff_decode(data, end_pos, r_le, dt);
   di = r_ds.val;
   bad_d = r_ds.err != 0 || di is not int[0..<30];
-  r_de = if !bad_d then cd_read_bits(data, end_pos, r_ds, cd_get(dx, di, 0)) else r_ds;
-  dist = cd_get(db, di, 0) + r_de.val;
+  r_de = if !bad_d then cd_read_bits(data, end_pos, r_ds, cd_get(tbls.dx, di, 0)) else r_ds;
+  dist = cd_get(tbls.db, di, 0) + r_de.val;
   ce = if r_de.err != 0 then r_de.err else if bad_d
     || dist <= 0
     || dist > out.len then arc_cd_err_corrupt() else cd_check_out(in_len, out.len + mlen, max_out, max_ratio);
   ArcCdBlkOut(err: ce, br: r_de, out: if ce == 0 then cd_lz77_copy(out, dist, mlen) else out)
+}
+
+/// Precomputed constant RFC 1951 length/distance base and extra-bit tables (`O(1)` per stream).
+struct ArcCdTbls { lx: Vec(int), dx: Vec(int), lb: Vec(int), db: Vec(int) }
+
+/// Builds a prefix-summed RFC 1951 base table of length [n] from extra-bit counts [ex] and [base0].
+local cd_prefix_bases(ex: Vec(int), base0: int, n: int, tail_val: int) -> Vec(int) {
+  emp: Vec(int) = [];
+  loop i {
+    while i < n;
+    initial .v, .cur = (emp, base0);
+    v' = v.push(cur);
+    cur' = if i + 1 == n - 1 && tail_val > 0 { tail_val } else { cur + cd_pow2(cd_get(ex, i, 0)) };
+  }.v
+}
+
+/// Returns the standard RFC 1951 length and distance lookup tables (`ArcCdTbls`).
+local cd_std_tbls() -> ArcCdTbls {
+  lx = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+  dx = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+  ArcCdTbls(lx:, dx:, lb: cd_prefix_bases(lx, 3, 29, 258), db: cd_prefix_bases(dx, 1, 30, 0))
 }
 
 local cd_inflate_huff_block(
@@ -282,26 +300,12 @@ local cd_inflate_huff_block(
   br0: ArcCdBits,
   ll: ArcCdHuff,
   dt: ArcCdHuff,
+  tbls: ArcCdTbls,
   out0: Vec(int),
   in_len: int,
   max_out: int,
   max_ratio: int,
 ) -> ArcCdBlkOut {
-  lx = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-  dx = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
-  ev: Vec(int) = [];
-  lb = loop i {
-    while i < 29;
-    initial .o, b = (ev, 3);
-    o' = o.push(if i == 28 then 258 else b);
-    b' = b + cd_pow2(cd_get(lx, i, 0));
-  }.o;
-  db = loop i {
-    while i < 30;
-    initial .o, b = (ev, 1);
-    o' = o.push(b);
-    b' = b + cd_pow2(cd_get(dx, i, 0));
-  }.o;
   lp = loop {
     initial .cur, .out, .done, .err = (br0, out0, false, 0);
     while !done && err == 0;
@@ -325,7 +329,7 @@ local cd_inflate_huff_block(
       done' = true;
       err' = arc_cd_err_corrupt();
     } else {
-      m = cd_inflate_match(data, end_pos, ds, dt, out, sym - 257, lb, lx, db, dx, in_len, max_out, max_ratio);
+      m = cd_inflate_match(data, end_pos, ds, dt, out, sym - 257, tbls, in_len, max_out, max_ratio);
       cur' = m.br;
       out' = m.out;
       done' = m.err != 0;
@@ -361,6 +365,7 @@ arc_cd_inflate_slice(
   empty: Vec(int) = [];
   fix_ll = cd_fixed_ll();
   fix_dt = cd_fixed_dist();
+  tbls = cd_std_tbls();
   lp = loop {
     initial .cur, .out, .done, .err = (br0, empty, false, 0);
     while !done && err == 0;
@@ -371,6 +376,10 @@ arc_cd_inflate_slice(
       cur' = hdr;
       done' = true;
       err' = hdr.err;
+    } else if btype == 1 && hdr.cnt >= 7 && bitAnd(hdr.buf, 127) == 0 {
+      // Fast path for empty fixed Huffman block (7-bit EOB code 256 = 0b0000000).
+      cur' = ArcCdBits(pos: hdr.pos, buf: hdr.buf div 128, cnt: hdr.cnt - 7, err: 0, val: 0);
+      done' = bfinal == 1;
     } else {
       res = match btype {
         0 -> {
@@ -387,11 +396,22 @@ arc_cd_inflate_slice(
             ArcCdBlkOut(err: ce, br: r_nlen, out:)
           }
         },
-        1 -> cd_inflate_huff_block(data, end_pos, hdr, fix_ll, fix_dt, out, in_len, max_out, max_ratio),
+        1 -> cd_inflate_huff_block(data, end_pos, hdr, fix_ll, fix_dt, tbls, out, in_len, max_out, max_ratio),
         2 -> {
           dyn = cd_decode_dynamic(data, end_pos, hdr);
           if dyn.err != 0 { ArcCdBlkOut(err: dyn.err, br: dyn.br, out:) } else {
-            cd_inflate_huff_block(data, end_pos, dyn.br, dyn.ll, dyn.dt, out, in_len, max_out, max_ratio)
+            cd_inflate_huff_block(
+              data,
+              end_pos,
+              dyn.br,
+              dyn.ll,
+              dyn.dt,
+              tbls,
+              out,
+              in_len,
+              max_out,
+              max_ratio,
+            )
           }
         },
         _ -> ArcCdBlkOut(err: arc_cd_err_corrupt(), br: hdr, out:),

@@ -93,7 +93,7 @@ fn build_linalg_program(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "    local c_{i} = matmul(a, b);\n    local t_{i} = transpose(c_{i});\n    local x_{i} = solve(q, r);\n    local y_{i} = inv(s);\n    local w_{i} = cross7(u, v);\n    local e_{i} = einsum(\"ij,jk->ik\", a, b);"
+            "    c_{i} = matmul(a, b);\n    t_{i} = transpose(c_{i});\n    x_{i} = solve(q, r);\n    y_{i} = inv(s);\n    w_{i} = cross7(u, v);\n    e_{i} = einsum(\"ij,jk->ik\", a, b);"
         );
     }
     let last = n.saturating_sub(1);

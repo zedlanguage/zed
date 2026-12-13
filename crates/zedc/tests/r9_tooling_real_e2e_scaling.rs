@@ -31,10 +31,7 @@ static ALLOC: CountingAllocator = CountingAllocator;
 fn gen_unformatted_source(fn_count: usize) -> String {
     let mut src = String::with_capacity(fn_count * 72);
     for i in 0..fn_count {
-        let _ = writeln!(
-            src,
-            "f{i}(x:int)->int={{local v=if x>{i}{{x+1}}else{{x-1}};v}};"
-        );
+        let _ = writeln!(src, "f{i}(x:int)->int={{v=if x>{i}{{x+1}}else{{x-1}};v}};");
     }
     src
 }

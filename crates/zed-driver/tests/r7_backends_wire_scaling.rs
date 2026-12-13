@@ -64,9 +64,9 @@ fn generate_backend_program(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "loop_{i}(k: int) -> int = loop {{ \
-                initial j = 0; initial acc = {i}; \
-                while j < k; acc' = acc + j * 3 + 1; j' = j + 1; \
+            "loop_{i}(k: int) -> int = loop j {{ \
+                initial .acc = {i}; \
+                while j < k; acc' = acc + j * 3 + 1; \
             }}.acc;\n\
             cmul_{i}(a0: int, a1: int, b0: int, b1: int) -> (int, int) = \
                 (a0 * b0 - a1 * b1 + {i}, a0 * b1 + a1 * b0);"

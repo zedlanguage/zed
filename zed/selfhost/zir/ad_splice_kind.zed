@@ -4,7 +4,7 @@
 
 import span.types.{u32_max};
 
-import zir.arr.{concat_ints, get_int, sort_ints};
+import zir.arr.{concat_ints, get_int};
 
 import zir.error.{ZirError};
 
@@ -229,15 +229,35 @@ local push_src_child_regions(src: ZirModule, kind: NodeKind, stack: [RegionId]) 
   _ -> #ok(stack),
 };
 
+/// Bounds-checked `RC=1` in-place setter on `[bool]`.
+local set_seen_bit(bs: [bool], idx: int, val: bool) -> [bool] {
+  emp: [bool] = [];
+  if idx >= 0 && idx < bs.len then (bs.set(idx, val) else #outOfBounds -> emp) else bs
+}
+
+/// Allocates a `false`-filled `[bool]` bitmap of length [n].
+local mk_seen_bits(n: int) -> [bool] = loop i {
+  initial .b: [bool] = [];
+  while i < n;
+  b' = b.push(false);
+}.b;
+
+/// Collects sorted indices `i` in `0..<bs.len` where `bs[i]` is `true` in strict `O(N)`.
+local collect_true_indices(bs: [bool]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < bs.len;
+  out' = if bs[i] else #outOfBounds -> false then out.push(i) else out;
+}.out;
+
 /// Scans nodes of one source region, collecting direct callees and child regions.
 local scan_src_region_nodes(
   src: ZirModule,
   nodes: [int],
   extern_map: Map(int, int),
-  sf0: Map(int, bool),
+  sf0: [bool],
   fq0: [FuncId],
   rs0: [RegionId],
-) -> #ok((Map(int, bool), [FuncId], [RegionId])) | #err(ZirError) {
+) -> #ok(([bool], [FuncId], [RegionId])) | #err(ZirError) {
   st = loop i {
     initial .sf_i = sf0;
     initial .fq_i = fq0;
@@ -257,8 +277,9 @@ local scan_src_region_nodes(
         },
         nd -> {
           (sf1, fq1) = match nd.kind {
-            #apply(#direct(callee)) -> if !extern_map.contains(callee) && !sf_i.contains(callee) {
-              (sf_i.set(callee, true), fq_i.push(callee))
+            #apply(#direct(callee)) -> if !extern_map.contains(callee)
+              && !(sf_i[callee] else #outOfBounds -> false) {
+              (set_seen_bit(sf_i, callee, true), fq_i.push(callee))
             } else { (sf_i, fq_i) },
             _ -> (sf_i, fq_i),
           };
@@ -285,15 +306,13 @@ local drain_src_regions(
   src: ZirModule,
   init_rid: RegionId,
   extern_map: Map(int, int),
-  seen_funcs0: Map(int, bool),
-  seen_regs0: Map(int, bool),
-  live_regs0: [RegionId],
+  seen_funcs0: [bool],
+  seen_regs0: [bool],
   fqueue0: [FuncId],
-) -> #ok((Map(int, bool), Map(int, bool), [RegionId], [FuncId])) | #err(ZirError) {
+) -> #ok(([bool], [bool], [FuncId])) | #err(ZirError) {
   st = loop {
     initial .sf = seen_funcs0;
     initial .sr = seen_regs0;
-    initial .lr = live_regs0;
     initial .fq = fqueue0;
     initial rstack: [RegionId] = [init_rid];
     initial .failed = false;
@@ -304,7 +323,7 @@ local drain_src_regions(
     if rid < 0 || rid >= src.regions.len {
       failed' = true;
       err' = #regionOutOfBounds(rid, src.regions.len);
-    } else if sr.contains(rid) {
+    } else if sr[rid] else #outOfBounds -> false {
       rstack' = r_rest;
     } else {
       match src.regions[rid] {
@@ -318,8 +337,7 @@ local drain_src_regions(
             err' = e;
           },
           #ok((sf1, fq1, rs1)) -> {
-            sr' = sr.set(rid, true);
-            lr' = lr.push(rid);
+            sr' = set_seen_bit(sr, rid, true);
             sf' = sf1;
             fq' = fq1;
             rstack' = rs1;
@@ -328,10 +346,10 @@ local drain_src_regions(
       };
     };
   };
-  if st.failed then #err(st.err) else #ok((st.sf, st.sr, st.lr, st.fq))
+  if st.failed then #err(st.err) else #ok((st.sf, st.sr, st.fq))
 }
 
-/// Collects sorted live `(funcs, regions)` reachable from [seeds] in [src].
+/// Collects sorted live `(funcs, regions)` reachable from [seeds] in [src] in strict `O(V + E)`.
 ///
 /// ## Params
 /// - [src]: Source module.
@@ -344,21 +362,23 @@ collect_src_subgraph(src: ZirModule, seeds: [FuncId], extern_map: Map(int, int))
   ([FuncId], [RegionId]),
 )
   | #err(ZirError) {
+  sf_init = mk_seen_bits(src.funcs.len);
   init = loop i {
-    initial .sf: Map(int, bool) = Map();
+    initial .sf = sf_init;
     initial .fq: [FuncId] = [];
     while i < seeds.len;
     f = get_int(seeds, i, -1);
-    if !sf.contains(f) {
-      sf' = sf.set(f, true);
+    if f < 0 || f >= src.funcs.len {
+      fq' = fq.push(f);
+    } else if !(sf[f] else #outOfBounds -> false) {
+      sf' = set_seen_bit(sf, f, true);
       fq' = fq.push(f);
     };
   };
   st = loop {
     initial .sf = init.sf;
-    initial .sr: Map(int, bool) = Map();
-    initial .lf: [FuncId] = [];
-    initial .lr: [RegionId] = [];
+    initial .sr = mk_seen_bits(src.regions.len);
+    initial .lf = mk_seen_bits(src.funcs.len);
     initial fq = init.fq;
     initial .failed = false;
     initial .err: ZirError = #emptyGraph;
@@ -372,21 +392,20 @@ collect_src_subgraph(src: ZirModule, seeds: [FuncId], extern_map: Map(int, int))
       },
       #ok -> {
         body = match src.funcs[fid] { #outOfBounds -> 0, f -> f.body };
-        match drain_src_regions(src, body, extern_map, sf, sr, lr, q_rest) {
+        match drain_src_regions(src, body, extern_map, sf, sr, q_rest) {
           #err(e) -> {
             failed' = true;
             err' = e;
           },
-          #ok((sf1, sr1, lr1, fq1)) -> {
+          #ok((sf1, sr1, fq1)) -> {
             sf' = sf1;
             sr' = sr1;
-            lf' = lf.push(fid);
-            lr' = lr1;
+            lf' = set_seen_bit(lf, fid, true);
             fq' = fq1;
           },
         };
       },
     };
   };
-  if st.failed then #err(st.err) else #ok((sort_ints(st.lf), sort_ints(st.lr)))
+  if st.failed then #err(st.err) else #ok((collect_true_indices(st.lf), collect_true_indices(st.sr)))
 }

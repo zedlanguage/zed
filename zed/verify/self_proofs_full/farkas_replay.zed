@@ -334,14 +334,6 @@ verify_farkas_cert(problem: LinearProblem, steps: [CertStep]) -> ReplayOutcome {
   }
 }
 
-/// Accumulates `weight * terms` into uniquely-owned [acc] in `O(|terms|)` with `RC=1` in-place reuse.
-local add_weighted_terms(acc: [int], terms: [SparseTerm], weight: int) -> [int] = loop k {
-  initial .a = acc;
-  while k < terms.len;
-  t = terms[k] else #outOfBounds -> SparseTerm(var: 0, coeff: 0);
-  a' = a.set(t.var, (a[t.var] else #outOfBounds -> 0) + weight * t.coeff) else #outOfBounds -> [];
-}.a;
-
 /// Evaluates one [FarkasMultiplier] entry against [problem] and precomputed [neg_goal].
 local resolve_direct_row(i: int, m: FarkasMultiplier, problem: LinearProblem, neg_goal: RowRes) -> RowRes {
   if m.weight <= 0 { #err(#nonPositiveMultiplier(i)) } else if m.row_idx >= 0
@@ -386,7 +378,14 @@ verify_farkas_direct(problem: LinearProblem, mults: [FarkasMultiplier]) -> Repla
             err' = #err(e);
           },
           #ok(row) -> {
-            acc' = add_weighted_terms(acc, row.terms, m.weight);
+            // Inline term accumulation so `acc` stays `RC=1` in-place without crossing a borrowed call edge.
+            acc' = loop k {
+              initial .a = acc;
+              while k < row.terms.len;
+              t = row.terms[k] else #outOfBounds -> SparseTerm(var: 0, coeff: 0);
+              nv = (a[t.var] else #outOfBounds -> 0) + m.weight * t.coeff;
+              a' = a.set(t.var, nv) else #outOfBounds -> [];
+            }.a;
             rhs' = rhs + m.weight * row.bound;
             if m.row_idx == -1 {
               cited_goal' = true;

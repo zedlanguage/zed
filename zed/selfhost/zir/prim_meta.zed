@@ -246,6 +246,35 @@ prim_consumes_slot(op: PrimOp, slot: int) -> bool {
   }
 }
 
+/// Returns `true` for copy-on-write mutating primitives that update their container in place when `rc == 1`;
+/// pending drops must execute before these ops rather than being deferred into a later `TryReuse`.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// `true` iff [op] is a CoW mutator acting as a reuse barrier.
+prim_is_cow_mutator(op: PrimOp) -> bool {
+  match op {
+    #arrayPush -> true,
+    #arrayPop -> true,
+    #arraySet -> true,
+    #arrayConcat -> true,
+    #mapSet -> true,
+    #mapRemove -> true,
+    #setInsert -> true,
+    #setRemove -> true,
+    #setUnion -> true,
+    #setInter -> true,
+    #setDiff -> true,
+    #bytesConcat -> true,
+    #seqConcat -> true,
+    #collPatch -> true,
+    #recordWith(_) -> true,
+    _ -> false,
+  }
+}
+
 /// Strict allowlist of `(op, slot)` pairs whose runtime execution never retains a heap reference to operand
 /// [slot] in its result (`rc(slot)` unchanged).
 ///
