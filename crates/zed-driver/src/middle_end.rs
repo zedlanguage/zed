@@ -400,16 +400,6 @@ fn run_unsupported_table_path(
         report.strategy_digest = fast.strategy_digest;
         report.codegen_strategy_digest = fast.codegen_strategy_digest;
         report.proof_unlocks = fast.catalog_unlocks;
-        if level == MiddleEndLevel::Release {
-            let mut opt = early_opt.take().unwrap_or_else(|| module.clone());
-            let inl =
-                zed_opt::inline_small_helpers(&mut opt, &zed_opt::InlineSmallConfig::default());
-            report.inlined_small_helpers += inl.inlined_calls;
-            report.folded_small_projections += inl.folded_tuple_gets + inl.folded_record_gets;
-            if inl.inlined_calls > 0 {
-                early_opt = Some(opt);
-            }
-        }
     } else if level == MiddleEndLevel::Release {
         let mut opt = module.clone();
         let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;

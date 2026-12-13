@@ -473,4 +473,28 @@ fn compact_ddg_ranks_transitively_prunes_invalidated_entries() {
     let mut batch2 = EditBatch::new(&m2);
     let (out2, _) = compact_module_with_node_map(&mut m2, &mut batch2);
     assert_eq!(out2.ddg_ranks.len(), 1);
+
+    // Cover remap_dag_schedule_plan missing plan, map_live None source, and for_each_child_region.
+    let mut dummy_out = ZirModule::new();
+    assert_eq!(
+        super::remap_dag_schedule_plan(&m2, NodeId(0), 999, &[], &[], &mut dummy_out),
+        0
+    );
+    let mut visited = 0usize;
+    super::for_each_child_region(&m, NodeId(99_999), |_| visited += 1);
+    for (nid, _) in m.nodes.iter_enumerated() {
+        super::for_each_child_region(&m, nid, |_| visited += 1);
+    }
+    assert!(visited >= 4);
+    let mut m3 = m2.clone();
+    m3.ddg_ranks.clear();
+    m3.ddg_ranks.push(ValueDdgRank::new(
+        a2,
+        Some(ValueId(99_999)),
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 4),
+    ));
+    let mut batch3 = EditBatch::new(&m3);
+    let (out3, _) = compact_module_with_node_map(&mut m3, &mut batch3);
+    assert!(out3.ddg_ranks.is_empty());
 }
