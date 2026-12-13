@@ -1,0 +1,170 @@
+//! Union-typed failure values (`#notFound`, `#overflow`, `#invalidInput(int)`), `else` arm recovery,
+//! propagation, and re-wrapping, refined integer subtype constraints (`int[0..=255]`, `int[1..]`), and
+//! property-based invariant table checks.
+//!
+//! Covers:
+//! - Payload-carrying and bare failure atoms (`#notFound`, `#overflow`, `#invalidInput(int)`)
+//! - `else` recovery, early-return propagation, and error re-wrapping across call layers
+//! - Refined integer subtype narrowing (`int[0..=255]`, `int[1..]`) and checked widening/clamping
+//! - Deterministic property-based table checks over algebraic and domain invariants
+
+/// Domain error union combining bare and payload-carrying failure atoms.
+type DomainErr = #notFound | #overflow | #invalidInput(int);
+
+/// Validates a raw byte [v] into refined subtype `int[0..=255]`, failing with `#invalidInput(v)`.
+///
+/// ## Params
+/// - [v]: Unchecked signed integer.
+///
+/// ## Returns
+/// Refined byte `int[0..=255]` or `#invalidInput(v)`.
+check_byte(v: int) -> int[0..=255] | #invalidInput(int) = if v >= 0 && v <= 255 { v } else {
+  #invalidInput(v)
+} test { 0 -> 0, 255 -> 255, -1 -> #invalidInput(-1), 256 -> #invalidInput(256) }
+
+/// Adds two refined bytes [a] and [b] with checked 8-bit overflow detection.
+///
+/// ## Params
+/// - [a]: First refined byte (`int[0..=255]`).
+/// - [b]: Second refined byte (`int[0..=255]`).
+///
+/// ## Returns
+/// Checked byte sum `int[0..=255]` or `#overflow`.
+checked_add_u8(a: int[0..=255], b: int[0..=255]) -> int[0..=255] | #overflow {
+  s = a + b;
+  if s <= 255 then s else #overflow
+} test { (100, 155) -> 255, (200, 56) -> #overflow }
+
+/// Computes exact ceiling division `ceil(n / d)` for positive denominator `d: int[1..]`.
+///
+/// ## Params
+/// - [n]: Non-negative numerator.
+/// - [d]: Strictly positive denominator (`int[1..]`, statically prevents `#divByZero`).
+///
+/// ## Returns
+/// Exact ceiling quotient.
+ceil_div(n: int[0..], d: int[1..]) -> int[0..] = (n + d - 1) div d test {
+  (0, 5) -> 0,
+  (1, 5) -> 1,
+  (10, 5) -> 2,
+  (11, 5) -> 3,
+}
+
+/// Looks up [key] in [store], validates it as a byte, and adds [delta] with full `else` bubbling and
+/// re-wrapping into `DomainErr`.
+///
+/// ## Params
+/// - [store]: Map from string key to raw integer.
+/// - [key]: Key to fetch.
+/// - [delta]: Refined byte delta (`int[0..=255]`).
+///
+/// ## Returns
+/// Checked byte sum or `DomainErr` (`#notFound`, `#invalidInput(int)`, `#overflow`).
+lookup_and_add_byte(store: Map(Utf8String, int), key: Utf8String, delta: int[0..=255]) -> int[0..=255]
+  | DomainErr = match store[key] {
+  #notFound -> #notFound,
+  raw -> match check_byte(raw) { #invalidInput(bad) -> #invalidInput(bad), b -> checked_add_u8(b, delta) },
+};
+
+/// Recovers from any `DomainErr` produced by `lookup_and_add_byte`, mapping each failure arm to a distinct
+/// sentinel code (`-1`, `-2`, `-1000 - bad`).
+///
+/// ## Params
+/// - [store]: Map from string key to raw integer.
+/// - [key]: Key to fetch.
+/// - [delta]: Refined byte delta.
+///
+/// ## Returns
+/// Byte sum (`0..=255`) or error sentinel.
+recover_domain_err(
+  store: Map(Utf8String, int),
+  key: Utf8String,
+  delta: int[0..=255],
+) -> int = match lookup_and_add_byte(store, key, delta) {
+  #notFound -> -1,
+  #overflow -> -2,
+  #invalidInput(bad) -> -1000 - bad,
+  v -> v,
+};
+
+/// Re-wraps an `#outOfBounds` array lookup into `#invalidInput(idx)` for uniform contract reporting.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [idx]: Index to read.
+///
+/// ## Returns
+/// Element value or `#invalidInput(idx)`.
+rewrap_index(xs: [int], idx: int) -> int | #invalidInput(int) = xs[idx]
+  else #outOfBounds -> #invalidInput(idx) test {
+  ([10, 20, 30], 1) -> 20,
+  ([10, 20, 30], 9) -> #invalidInput(9),
+  ([10, 20, 30], -1) -> #invalidInput(-1),
+}
+
+/// Verifies multi-arm `else` propagation, recovery, and payload preservation across all `DomainErr` arms.
+test_error_propagation_and_recovery() -> bool {
+  store = Map(("ok", 120), ("high", 240), ("neg", -7), ("big", 300));
+  r_ok = recover_domain_err(store, "ok", 30);
+  r_nf = recover_domain_err(store, "absent", 10);
+  r_ov = recover_domain_err(store, "high", 20);
+  r_neg = recover_domain_err(store, "neg", 5);
+  r_big = recover_domain_err(store, "big", 5);
+  r_ok == 150 && r_nf == -1 && r_ov == -2 && r_neg == -993 && r_big == -1300
+}
+
+/// Property-based invariant table check for `ceil_div`: `(q - 1) * d < n <= q * d` for all `n > 0`, and
+/// `q == 0` when `n == 0`.
+test_ceil_div_property_table() -> bool {
+  ns = [0, 1, 2, 3, 7, 12, 25, 99, 100];
+  ds = [1, 2, 3, 4, 5, 7, 10];
+  bad = loop i {
+    initial errs = 0;
+    while i < ns.len;
+    n = ns[i] else #outOfBounds -> 0;
+    row_errs = loop j {
+      initial c = 0;
+      while j < ds.len;
+      d = ds[j] else #outOfBounds -> 1;
+      ok = if n >= 0 && d >= 1 {
+        q = ceil_div(n, d);
+        if n == 0 then q == 0 else (q - 1) * d < n && n <= q * d
+      } else { false };
+      c' = if ok then c else c + 1;
+      c'
+    };
+    errs' = errs + row_errs;
+    errs'
+  };
+  bad == 0
+}
+
+/// Property-based check of refined byte round-trip: `checked_add_u8` succeeds iff `a + b <= 255`.
+test_checked_byte_contract_table() -> bool {
+  pts = [0, 1, 127, 128, 200, 254, 255];
+  bad = loop i {
+    initial errs = 0;
+    while i < pts.len;
+    a = pts[i] else #outOfBounds -> 0;
+    row_errs = loop j {
+      initial c = 0;
+      while j < pts.len;
+      b = pts[j] else #outOfBounds -> 0;
+      ok = if a >= 0 && a <= 255 && b >= 0 && b <= 255 {
+        match checked_add_u8(a, b) { #overflow -> a + b > 255, v -> a + b <= 255 && v == a + b }
+      } else { false };
+      c' = if ok then c else c + 1;
+      c'
+    };
+    errs' = errs + row_errs;
+    errs'
+  };
+  bad == 0
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_error_propagation_and_recovery(),
+  test_ceil_div_property_table(),
+  test_checked_byte_contract_table(),
+].where(b -> b).len;

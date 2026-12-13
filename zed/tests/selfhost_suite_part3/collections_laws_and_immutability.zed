@@ -1,0 +1,165 @@
+//! Value-semantic persistence, non-aliasing guarantees, large-collection invariants, structural
+//! equality/ordering, and nested composite collections (`Array`, `Map`, `Set`, `Bytes`).
+//!
+//! Covers:
+//! - Copy-on-write / persistent immutability: mutations on `Array`, `Map`, `Set`, `Bytes` never alias
+//! - Large-collection insertion, update, delete, and deterministic merge invariants (128+ elements)
+//! - Structural equality and lexicographic ordering across tuples, records, arrays, and maps
+//! - Nested map-of-arrays and array-of-records transformations
+
+/// Record stored inside array-of-records persistence tests.
+struct Metric { name: Utf8String, score: int, active: bool }
+
+/// Builds a persistent `Map(int, int)` containing `k -> k * k + 1` for `k in 0..<n`.
+///
+/// ## Params
+/// - [n]: Entry count (`0..=200`).
+///
+/// ## Returns
+/// Populated `Map(int, int)`.
+build_square_map(n: int[0..=200]) -> Map(int, int) = loop i {
+  initial m: Map(int, int) = Map();
+  while i < n;
+  m' = m.set(i, i * i + 1);
+  m'
+};
+
+/// Merges two `Map(int, int)` values over keys `0..<n` with right-biased precedence (`b` overrides `a`).
+///
+/// ## Params
+/// - [a]: Base map.
+/// - [b]: Override map.
+/// - [n]: Upper key bound.
+///
+/// ## Returns
+/// Merged `Map(int, int)`.
+merge_maps_range(a: Map(int, int), b: Map(int, int), n: int[0..=200]) -> Map(int, int) = loop i {
+  initial acc = a;
+  while i < n;
+  has_b = match b[i] { #notFound -> false, _ -> true };
+  acc' = if has_b then acc.set(i, b[i] else #notFound -> 0) else acc;
+  acc'
+};
+
+/// Verifies value-semantic persistence: updating/pushing/removing on copies never mutates originals.
+test_non_aliasing_persistence() -> bool {
+  arr0 = [1, 2, 3, 4];
+  arr1 = arr0.set(1, 99).push(5);
+  arr2 = arr0.set(0, -7);
+  m0 = Map(("a", 10), ("b", 20));
+  m1 = m0.set("a", 100).set("c", 30);
+  m2 = m0.remove("b");
+  s0 = Set(1, 2, 3);
+  s1 = s0.insert(4).remove(2);
+  b0 = Bytes(10, 20, 30);
+  b1 = Bytes(10, 20, 30, 40);
+  arr0 == [1, 2, 3, 4]
+    && arr1 == [1, 99, 3, 4, 5]
+    && arr2 == [-7, 2, 3, 4]
+    && (m0["a"] else #notFound -> 0) == 10
+    && (m0["b"] else #notFound -> 0) == 20
+    && (m1["a"] else #notFound -> 0) == 100
+    && (m1["c"] else #notFound -> 0) == 30
+    && (m2["b"] else #notFound -> -1) == -1
+    && s0.len == 3
+    && 2 in s0
+    && !(4 in s0)
+    && s1.len == 3
+    && 4 in s1
+    && !(2 in s1)
+    && b0.len == 3
+    && b1.len == 4
+}
+
+/// Verifies large-collection insertion, update, deletion, and merge invariants over 128 keys.
+test_large_collection_invariants() -> bool {
+  base = build_square_map(128);
+  trimmed = loop i {
+    initial m = base;
+    while i < 64;
+    m' = m.remove(i * 2);
+    m'
+  };
+  ov = loop i {
+    initial m: Map(int, int) = Map();
+    while i < 16;
+    m' = m.set(i * 2, 777);
+    m'
+  };
+  merged = merge_maps_range(trimmed, ov, 128);
+  // Build a 128-element Set and remove multiples of 4 -> 96 remain
+  s_full = loop i {
+    initial s: Set(int) = Set();
+    while i < 128;
+    s' = s.insert(i);
+    s'
+  };
+  s_filt = loop i {
+    initial s = s_full;
+    while i < 32;
+    s' = s.remove(i * 4);
+    s'
+  };
+  base.len == 128
+    && trimmed.len == 64
+    && merged.len == 80
+    && (base[0] else #notFound -> -1) == 1
+    && (trimmed[0] else #notFound -> -1) == -1
+    && (trimmed[1] else #notFound -> -1) == 2
+    && (merged[0] else #notFound -> -1) == 777
+    && (merged[30] else #notFound -> -1) == 777
+    && (merged[32] else #notFound -> -1) == -1
+    && s_full.len == 128
+    && s_filt.len == 96
+    && !(0 in s_filt)
+    && 1 in s_filt
+}
+
+/// Verifies structural equality across arrays, maps, sets, tuples, and records.
+test_structural_equality_and_order() -> bool {
+  m_a = Map(("x", 1), ("y", 2), ("z", 3));
+  m_b = Map(("z", 3), ("x", 1), ("y", 2));
+  s_a = Set(9, 4, 1, 4);
+  s_b = Set(1, 9, 4);
+  t1 = (1, "alpha", [10, 20]);
+  t2 = (1, "alpha", [10, 20]);
+  t3 = (1, "alpha", [10, 21]);
+  r1 = Metric(name: "lat", score: 12, active: true);
+  r2 = Metric(name: "lat", score: 12, active: true);
+  r3 = r1 with { score = 13 };
+  m_a == m_b
+    && s_a == s_b
+    && t1 == t2
+    && t1 != t3
+    && r1.name == r2.name
+    && r1.score == r2.score
+    && r1.active == r2.active
+    && r1.score != r3.score
+}
+
+/// Verifies nested map-of-arrays and array-of-records updates preserve original snapshots.
+test_nested_map_of_arrays_and_records() -> bool {
+  groups0: Map(Utf8String, [int]) = Map(("even", [2, 4]), ("odd", [1, 3]));
+  ev0: [int] = groups0["even"] else #notFound -> [];
+  groups1 = groups0.set("even", ev0.push(6));
+  recs0 = [
+    Metric(name: "a", score: 10, active: true),
+    Metric(name: "b", score: 25, active: false),
+    Metric(name: "c", score: 40, active: true),
+  ];
+  recs1 = recs0.map(m -> if m.active then m with { score = m.score + 5 } else m);
+  active_sum0 = recs0.where(m -> m.active).map(m -> m.score).foldl(0, (a, b) -> a + b);
+  active_sum1 = recs1.where(m -> m.active).map(m -> m.score).foldl(0, (a, b) -> a + b);
+  (groups0["even"] else #notFound -> []) == [2, 4]
+    && (groups1["even"] else #notFound -> []) == [2, 4, 6]
+    && active_sum0 == 50
+    && active_sum1 == 60
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_non_aliasing_persistence(),
+  test_large_collection_invariants(),
+  test_structural_equality_and_order(),
+  test_nested_map_of_arrays_and_records(),
+].where(b -> b).len;

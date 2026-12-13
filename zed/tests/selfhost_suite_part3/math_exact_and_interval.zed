@@ -1,0 +1,151 @@
+//! Arbitrary-precision `int`, exact `rat` arithmetic/reduction/ordering, `IntervalSet` Boolean algebra laws,
+//! bit manipulation, and IEEE-754 `f64` special values (`-0.0`, `NaN`, `Inf`).
+//!
+//! Covers:
+//! - Arbitrary-precision `int` arithmetic well beyond 64-bit (`2^200`, factorial `30!`, GCD)
+//! - Exact `rat` reduction, ordering, associativity, distributivity, and mediant inequality
+//! - `IntervalSet` algebraic laws: De Morgan, distributivity, associativity, absorption, idempotence
+//! - Bit manipulation (`bitAnd`, `bitOr`, `bitXor`, `shl`, `shr`) algebraic identities
+//! - IEEE-754 `f64` special values (`-0.0`, `+Inf`, `-Inf`, `NaN`)
+
+/// Computes exact factorial `n!` in arbitrary-precision `int`.
+///
+/// ## Params
+/// - [n]: Non-negative integer (`0..=40`).
+///
+/// ## Returns
+/// Exact `n!`.
+fact_exact(n: int[0..=40]) -> int = loop i {
+  initial acc = 1;
+  while i < n;
+  acc' = acc * (i + 1);
+  acc'
+} test { 0 -> 1, 1 -> 1, 10 -> 3628800, 20 -> 2432902008176640000 }
+
+/// Computes `2^k` via exact left-shift without 64-bit wraparound.
+///
+/// ## Params
+/// - [k]: Non-negative exponent (`0..=256`).
+///
+/// ## Returns
+/// Exact integer `2^k`.
+pow2_exact(k: int[0..=256]) -> int = shl(1, k) test { 0 -> 1, 10 -> 1024, 64 -> 18446744073709551616 }
+
+/// Checks whether two `IntervalSet` values [a] and [b] are extensionally equal.
+///
+/// ## Params
+/// - [a]: First `IntervalSet`.
+/// - [b]: Second `IntervalSet`.
+///
+/// ## Returns
+/// `true` iff symmetric difference `(a \ b) U (b \ a)` is empty.
+local iset_eq(a: IntervalSet, b: IntervalSet) -> bool = a.diff(b).is_empty && b.diff(a).is_empty;
+
+/// Verifies arbitrary-precision `int` arithmetic far beyond signed/unsigned 64-bit limits.
+test_bigint_beyond_64bit() -> bool {
+  p128 = pow2_exact(128);
+  p200 = pow2_exact(200);
+  f30 = fact_exact(30);
+  f29 = fact_exact(29);
+  prod = (p128 + 1) * (p128 - 1);
+  p128 == 340282366920938463463374607431768211456
+    && shr(p200, 72) == p128
+    && prod == pow2_exact(256) - 1
+    && f30 == f29 * 30
+    && f30 div f29 == 30
+    && f30 mod f29 == 0
+}
+
+/// Verifies exact `rat` arithmetic, canonical reduction, ordering, and Stern-Brocot mediants.
+test_exact_rat_laws() -> bool {
+  a = 2r / 6r else #divByZero -> 0r;
+  b = 3r / 9r else #divByZero -> 0r;
+  c = 5r / 7r else #divByZero -> 0r;
+  d = 11r / 13r else #divByZero -> 0r;
+  one_third = 1r / 3r else #divByZero -> 0r;
+  one_sixth = 1r / 6r else #divByZero -> 0r;
+  one_half = 1r / 2r else #divByZero -> 0r;
+  two_fifths = 2r / 5r else #divByZero -> 0r;
+  lhs_assoc = a + c + d;
+  rhs_assoc = a + (c + d);
+  lhs_dist = a * (c + d);
+  rhs_dist = a * c + a * d;
+  mediant = (1r + 2r) / (3r + 5r) else #divByZero -> 0r;
+  cancel = one_third + one_sixth + one_half;
+  a == b
+    && a == one_third
+    && a < c
+    && c < d
+    && lhs_assoc == rhs_assoc
+    && lhs_dist == rhs_dist
+    && one_third < mediant
+    && mediant < two_fifths
+    && cancel == 1r
+    && 0.1r + 0.2r == 0.3r
+}
+
+/// Verifies `IntervalSet` Boolean algebra laws: associativity, distributivity, absorption, De Morgan.
+test_interval_set_boolean_laws() -> bool {
+  u = IntervalSet([0..=99]);
+  a = IntervalSet([0..=19, 40..=59, 80..=89]);
+  b = IntervalSet([10..=49, 70..=84]);
+  c = IntervalSet([5..=25, 45..=75]);
+  // Associativity
+  assoc_u = iset_eq(a.union(b).union(c), a.union(b.union(c)));
+  assoc_i = iset_eq(a.intersect(b).intersect(c), a.intersect(b.intersect(c)));
+  // Distributivity
+  dist_iu = iset_eq(a.intersect(b.union(c)), a.intersect(b).union(a.intersect(c)));
+  dist_ui = iset_eq(a.union(b.intersect(c)), a.union(b).intersect(a.union(c)));
+  // Absorption & Idempotence
+  abs_1 = iset_eq(a.union(a.intersect(b)), a);
+  abs_2 = iset_eq(a.intersect(a.union(b)), a);
+  idem = iset_eq(a.union(a), a) && iset_eq(a.intersect(a), a);
+  // De Morgan relative to universe U: U \ (A U B) == (U \ A) n (U \ B)
+  dm_1 = iset_eq(u.diff(a.union(b)), u.diff(a).intersect(u.diff(b)));
+  dm_2 = iset_eq(u.diff(a.intersect(b)), u.diff(a).union(u.diff(b)));
+  assoc_u && assoc_i && dist_iu && dist_ui && abs_1 && abs_2 && idem && dm_1 && dm_2
+}
+
+/// Verifies bit-manipulation algebraic identities (`bitAnd`, `bitOr`, `bitXor`, `shl`, `shr`).
+test_bit_manipulation_identities() -> bool {
+  xs = [0, 1, 42, 255, 65535, 305419896];
+  bad = xs.where(
+    x -> {
+      y = 2863311530;
+      xor_inv = bitXor(bitXor(x, y), y) == x;
+      add_id = bitAnd(x, y) + bitOr(x, y) == x + y;
+      shift_rt = shr(shl(x, 7), 7) == x;
+      dist = bitAnd(x, bitOr(y, 15)) == bitOr(bitAnd(x, y), bitAnd(x, 15));
+      !(xor_inv && add_id && shift_rt && dist)
+    },
+  );
+  bad.len == 0
+}
+
+/// Verifies IEEE-754 `f64` special values: `+0.0 == -0.0`, `+Inf`, `-Inf`, and `NaN` propagation.
+test_ieee754_special_values() -> bool {
+  pos_z: f64 = 0.0;
+  neg_z: f64 = -0.0;
+  pos_inf: f64 = 1.0 / 0.0;
+  neg_inf: f64 = -1.0 / 0.0;
+  nan_v: f64 = 0.0 / 0.0;
+  inf_minus_inf = pos_inf - pos_inf;
+  pos_z == neg_z
+    && pos_inf > 1.0e308
+    && neg_inf < -1.0e308
+    && pos_inf == pos_inf + 1.0
+    && neg_inf == -pos_inf
+    && nan_v != nan_v
+    && !(nan_v < 0.0)
+    && !(nan_v > 0.0)
+    && inf_minus_inf != inf_minus_inf
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_bigint_beyond_64bit(),
+  test_exact_rat_laws(),
+  test_interval_set_boolean_laws(),
+  test_bit_manipulation_identities(),
+  test_ieee754_special_values(),
+].where(b -> b).len;

@@ -1,0 +1,231 @@
+//! UTF-8 multi-byte Unicode strings, code-point slicing/indexing, concatenation, Rope operations, escaping,
+//! integer formatting/parsing edge cases, and empty/boundary strings.
+//!
+//! Covers:
+//! - Multi-byte UTF-8 code-point count (`.len`) vs UTF-8 byte length (`.byte_len`)
+//! - `sliceCodePoints`, `::codepoints`, `++`, `.concat(sep)`, `.lower`, and string interpolation
+//! - Pure-Zed Rope concatenation, split-like prefix/suffix slicing, and indexed code-point access
+//! - JSON-style string escaping/unescaping and signed decimal integer formatting/parsing edge cases
+
+/// Pure-Zed Rope storing an ordered sequence of `Utf8String` chunks.
+struct TextRope { chunks: [Utf8String] }
+
+/// Computes total Unicode code-point length across all chunks of [r].
+///
+/// ## Params
+/// - [r]: Input `TextRope`.
+///
+/// ## Returns
+/// Total code-point count.
+rope_cp_len(r: TextRope) -> int = loop i {
+  initial total = 0;
+  while i < r.chunks.len;
+  ch = r.chunks[i] else #outOfBounds -> "";
+  total' = total + ch.len;
+  total'
+};
+
+/// Computes total UTF-8 byte length across all chunks of [r].
+///
+/// ## Params
+/// - [r]: Input `TextRope`.
+///
+/// ## Returns
+/// Total UTF-8 byte count.
+rope_byte_len(r: TextRope) -> int = loop i {
+  initial total = 0;
+  while i < r.chunks.len;
+  ch = r.chunks[i] else #outOfBounds -> "";
+  total' = total + ch.byte_len;
+  total'
+};
+
+/// Materializes a `TextRope` into a single `Utf8String`.
+///
+/// ## Params
+/// - [r]: Input `TextRope`.
+///
+/// ## Returns
+/// Concatenated `Utf8String`.
+rope_flatten(r: TextRope) -> Utf8String = r.chunks.concat("");
+
+/// Looks up the Unicode code point at 0-based index [idx] inside [r], or `-1` if out of bounds.
+///
+/// ## Params
+/// - [r]: Input `TextRope`.
+/// - [idx]: Zero-based code-point index.
+///
+/// ## Returns
+/// Scalar code-point integer or `-1`.
+rope_cp_at(r: TextRope, idx: int) -> int {
+  st = loop i {
+    initial .rem = idx;
+    initial .val = -1;
+    initial .found = false;
+    while !found && i < r.chunks.len;
+    ch = r.chunks[i] else #outOfBounds -> "";
+    cps = ch::codepoints;
+    hit = rem >= 0 && rem < cps::len;
+    val' = if hit then (cps[rem] else #outOfBounds -> -1) else val;
+    rem' = if hit then rem else rem - cps::len;
+    found' = hit;
+  };
+  st.val
+}
+
+/// Escapes ASCII control/quote/backslash code points in [s] into JSON-escaped text.
+///
+/// ## Params
+/// - [s]: Raw input string.
+///
+/// ## Returns
+/// Escaped `Utf8String`.
+escape_json_str(s: Utf8String) -> Utf8String {
+  cps = s::codepoints;
+  loop i {
+    initial out = "";
+    while i < cps::len;
+    cp = cps[i] else #outOfBounds -> 0;
+    piece = match cp {
+      34 -> "\\\"",
+      92 -> "\\\\",
+      10 -> "\\n",
+      13 -> "\\r",
+      9 -> "\\t",
+      _ -> s.sliceCodePoints(i..=i),
+    };
+    out' = out ++ piece;
+    out'
+  }
+} test { "" -> "", "plain" -> "plain", "a\"b\\c" -> "a\\\"b\\\\c", "hi\n\t!" -> "hi\\n\\t!" }
+
+/// Parses an ASCII signed decimal integer string [s] with strict validation (no trailing junk).
+///
+/// ## Params
+/// - [s]: Decimal string (optional leading `-` or `+`, at least one digit).
+///
+/// ## Returns
+/// Exact `int` value or `#badInt`.
+parse_decimal_int(s: Utf8String) -> int | #badInt {
+  cps = s::codepoints;
+  n = cps::len;
+  if n == 0 { #badInt } else {
+    c0 = cps[0] else #outOfBounds -> 0;
+    neg = c0 == 45;
+    start = if c0 == 45 || c0 == 43 then 1 else 0;
+    if start >= n { #badInt } else {
+      st = loop i {
+        initial .acc = 0;
+        initial .ok = true;
+        while ok && start + i < n;
+        c = cps[start + i] else #outOfBounds -> 0;
+        is_d = c >= 48 && c <= 57;
+        acc' = if is_d then acc * 10 + (c - 48) else acc;
+        ok' = is_d;
+      };
+      if !st.ok { #badInt } else if neg { -st.acc } else { st.acc }
+    }
+  }
+} test {
+  "0" -> 0,
+  "-0" -> 0,
+  "42" -> 42,
+  "+12345" -> 12345,
+  "-98765432109876543210" -> -98765432109876543210,
+  "" -> #badInt,
+  "-" -> #badInt,
+  "12a3" -> #badInt,
+}
+
+/// Formats an arbitrary-precision `int` [v] into its canonical base-10 string representation.
+///
+/// ## Params
+/// - [v]: Arbitrary-precision integer.
+///
+/// ## Returns
+/// Canonical decimal string.
+format_decimal_int(v: int) -> Utf8String {
+  if v == 0 { "0" } else {
+    neg = v < 0;
+    mag = if neg then -v else v;
+    digits = loop {
+      initial .x = mag;
+      initial .out = "";
+      while x > 0;
+      d = x mod 10;
+      ch = match d {
+        0 -> "0",
+        1 -> "1",
+        2 -> "2",
+        3 -> "3",
+        4 -> "4",
+        5 -> "5",
+        6 -> "6",
+        7 -> "7",
+        8 -> "8",
+        _ -> "9",
+      };
+      out' = ch ++ out;
+      x' = x div 10;
+    }.out;
+    if neg then "-" ++ digits else digits
+  }
+} test { 0 -> "0", -1 -> "-1", 1024 -> "1024", -98765432109876543210 -> "-98765432109876543210" }
+
+/// Verifies multi-byte UTF-8 Unicode code-point counts, byte lengths, slicing, and case lowering.
+test_utf8_multibyte_and_slicing() -> bool {
+  s = "Aé中🚀";
+  cps = s::codepoints;
+  mid = s.sliceCodePoints(1..<3);
+  empty_slice = "".sliceCodePoints(0..<0);
+  clamped = s.sliceCodePoints(0..<10) == s;
+  s.len == 4
+    && s.byte_len == 10
+    && cps::len == 4
+    && (cps[0] else #outOfBounds -> 0) == 65
+    && (cps[1] else #outOfBounds -> 0) == 233
+    && (cps[2] else #outOfBounds -> 0) == 20013
+    && (cps[3] else #outOfBounds -> 0) == 128640
+    && mid == "é中"
+    && empty_slice == ""
+    && clamped
+    && "HeLLo".lower == "hello"
+}
+
+/// Verifies `TextRope` length, byte-length, flattening, and cross-chunk Unicode indexing.
+test_text_rope_unicode_ops() -> bool {
+  r = TextRope(chunks: ["", "Hi ", "é中", "", "🚀!"]);
+  flat = rope_flatten(r);
+  rope_cp_len(r) == 7
+    && rope_byte_len(r) == 13
+    && flat == "Hi é中🚀!"
+    && rope_cp_at(r, 0) == 72
+    && rope_cp_at(r, 3) == 233
+    && rope_cp_at(r, 4) == 20013
+    && rope_cp_at(r, 5) == 128640
+    && rope_cp_at(r, 6) == 33
+    && rope_cp_at(r, 7) == -1
+    && rope_cp_at(r, -1) == -1
+}
+
+/// Verifies integer format/parse round-trip across boundary and >64-bit values plus interpolation.
+test_format_parse_roundtrip_and_interp() -> bool {
+  probes = [0, 1, -1, 127, -128, 2147483647, -2147483648, 123456789012345678901234567890];
+  bad = probes.where(
+    x -> {
+      txt = format_decimal_int(x);
+      parsed = parse_decimal_int(txt) else #badInt -> x + 1;
+      parsed != x
+    },
+  );
+  joined = ["alpha", "é", "🚀"].concat("|");
+  interp = "n=${42},s=${joined}";
+  bad.len == 0 && joined == "alpha|é|🚀" && interp == "n=42,s=alpha|é|🚀"
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [
+  test_utf8_multibyte_and_slicing(),
+  test_text_rope_unicode_ops(),
+  test_format_parse_roundtrip_and_interp(),
+].where(b -> b).len;

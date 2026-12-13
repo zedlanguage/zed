@@ -1,0 +1,177 @@
+//! Control flow, Form 1/2/3 loops, multi-carry primed DAGs, `until` exits, `else` bubbling chains, match
+//! guards, and exhaustive nested tagged unions.
+//!
+//! Covers:
+//! - Multi-carry primed DAG loops (`initial .a`, `.b`, simultaneous primed updates `a'`, `b'`)
+//! - Form 1 (bare tail, `#outOfBounds` on zero steps), Form 2 (exposed record), Form 3 (private state)
+//! - Nested loops with `until`, zero-iteration loop boundary invariants, and early-exit returns
+//! - `else` failure-bubbling chains, match guards, and exhaustiveness over nested tagged unions
+
+/// Closed nested tagged union representing arithmetic expression trees.
+type Expr = #lit(int) | #neg(Expr) | #add(Expr, Expr) | #safeDiv(Expr, Expr);
+
+/// Form 1 bare-tail loop returning the last emitted `i * 7 + 1`; zero iterations yield `#outOfBounds`.
+///
+/// ## Params
+/// - [n]: Iteration count (`0..=200`).
+///
+/// ## Returns
+/// Final emitted value or `#outOfBounds` when [n] is `0`.
+form1_last_step(n: int[0..=200]) -> int | #outOfBounds = loop i {
+  while i < n;
+  i * 7 + 1
+} test { 0 -> #outOfBounds, 1 -> 1, 5 -> 29, 10 -> 64 }
+
+/// Form 2 multi-carry primed DAG loop computing `(fib(n), lucas(n), sum_fib(n))` simultaneously.
+///
+/// ## Params
+/// - [n]: Non-negative step count (`0..=40`).
+///
+/// ## Returns
+/// Record `{ .f0, .f1, .sum }` holding Fibonacci and prefix sum carries.
+form2_multi_carry_dag(n: int[0..=40]) = loop i {
+  initial .f0 = 0;
+  initial .f1 = 1;
+  initial .sum = 0;
+  while i < n;
+  f0' = f1;
+  f1' = f0 + f1;
+  sum' = sum + f0;
+};
+
+/// Form 3 loop comparing final committed state (`acc'`) vs penultimate state (`acc`) across zero and positive
+/// iteration counts.
+///
+/// ## Params
+/// - [n]: Non-negative iteration count (`0..=100`).
+///
+/// ## Returns
+/// Final triangular sum `0 + 1 + ... + (n - 1)`.
+form3_final_sum(n: int[0..=100]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  acc' = acc + i;
+  acc'
+} test { 0 -> 0, 1 -> 0, 5 -> 10, 10 -> 45 }
+
+/// Form 3 loop returning penultimate pre-update `acc` (`0` for `n <= 1`).
+///
+/// ## Params
+/// - [n]: Non-negative iteration count (`0..=100`).
+///
+/// ## Returns
+/// Penultimate accumulator value before the final step.
+form3_penultimate_sum(n: int[0..=100]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  acc' = acc + i;
+  acc
+} test { 0 -> 0, 1 -> 0, 2 -> 0, 5 -> 6, 10 -> 36 }
+
+/// Nested loop using `until` to find the first pair `(r, c)` in `0..<rows x 0..<cols` whose product reaches
+/// or exceeds [target], returning `-1` if none exists.
+///
+/// ## Params
+/// - [rows]: Number of outer rows.
+/// - [cols]: Number of inner columns.
+/// - [target]: Product threshold to reach.
+///
+/// ## Returns
+/// Encoded `r * 100 + c` for the first matching cell, or `-1`.
+nested_until_first_pair(rows: int[0..=50], cols: int[0..=50], target: int) -> int {
+  st = loop r {
+    initial .found = false;
+    initial .code = -1;
+    while !found && r < rows;
+    inner = loop c {
+      initial .hit = false;
+      initial .col = -1;
+      while c < cols;
+      ok = r * c >= target;
+      hit' = ok;
+      col' = if ok then c else col;
+      until hit';
+    };
+    found' = inner.hit;
+    code' = if inner.hit then r * 100 + inner.col else code;
+    until found';
+  };
+  st.code
+} test { (0, 5, 1) -> -1, (5, 0, 1) -> -1, (6, 6, 12) -> 304, (4, 4, 50) -> -1 }
+
+/// Classifies a signed integer [x] using `match` guards over disjoint ordered regions.
+///
+/// ## Params
+/// - [x]: Signed integer input.
+///
+/// ## Returns
+/// Region tag `#negLarge`, `#negSmall`, `#zero`, `#posSmall`, or `#posLarge`.
+classify_guarded(x: int) -> #negLarge | #negSmall | #zero | #posSmall | #posLarge = match x {
+  0 -> #zero,
+  n -> if n <= -100 { #negLarge } else if n < 0 { #negSmall } else if n < 100 { #posSmall } else {
+    #posLarge
+  },
+} test { -250 -> #negLarge, -1 -> #negSmall, 0 -> #zero, 42 -> #posSmall, 100 -> #posLarge }
+
+/// Evaluates a nested `Expr` tree exhaustively, bubbling `#divByZero` via `else` chains.
+///
+/// ## Params
+/// - [e]: Expression tree node.
+///
+/// ## Returns
+/// Exact integer result or `#divByZero`.
+eval_expr(e: Expr) -> int | #divByZero = match e {
+  #lit(v) -> v,
+  #neg(inner) -> match eval_expr(inner) { #divByZero -> #divByZero, v -> -v },
+  #add(lhs, rhs) -> match eval_expr(lhs) {
+    #divByZero -> #divByZero,
+    a -> match eval_expr(rhs) { #divByZero -> #divByZero, b -> a + b },
+  },
+  #safeDiv(lhs, rhs) -> match eval_expr(lhs) {
+    #divByZero -> #divByZero,
+    a -> match eval_expr(rhs) { #divByZero -> #divByZero, b -> if b == 0 then #divByZero else a div b },
+  },
+};
+
+/// Demonstrates multi-stage `else` failure-bubbling chain over array lookup and checked division.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [i]: Numerator index.
+/// - [j]: Denominator index.
+///
+/// ## Returns
+/// Quotient `xs[i] div xs[j]`, or `#missing` / `#zeroDenom`.
+chain_lookup_div(xs: [int], i: int, j: int) -> int | #missing | #zeroDenom = match xs[i]
+  else #outOfBounds -> #missing {
+  #missing -> #missing,
+  a -> match xs[j] else #outOfBounds -> #missing {
+    #missing -> #missing,
+    b -> if b == 0 then #zeroDenom else a div b,
+  },
+} test {
+  ([20, 4, 0], 0, 1) -> 5,
+  ([20, 4, 0], 0, 2) -> #zeroDenom,
+  ([20, 4, 0], 5, 1) -> #missing,
+  ([], 0, 0) -> #missing,
+}
+
+/// Verifies Form 2 multi-carry DAG and zero-iteration loop invariants.
+test_multi_carry_and_zero_iter() -> bool {
+  z = form2_multi_carry_dag(0);
+  t10 = form2_multi_carry_dag(10);
+  oob_ok = match form1_last_step(0) { #outOfBounds -> true, _ -> false };
+  z.f0 == 0 && z.f1 == 1 && z.sum == 0 && t10.f0 == 55 && t10.f1 == 89 && t10.sum == 88 && oob_ok
+}
+
+/// Verifies exhaustive nested tagged-union evaluation and failure propagation.
+test_nested_union_and_bubbling() -> bool {
+  ok_tree = #add(#neg(#lit(5)), #safeDiv(#lit(42), #add(#lit(4), #lit(3))));
+  bad_tree = #add(#lit(10), #safeDiv(#lit(9), #add(#lit(3), #neg(#lit(3)))));
+  v_ok = eval_expr(ok_tree) else #divByZero -> -999;
+  v_bad = match eval_expr(bad_tree) { #divByZero -> true, _ -> false };
+  v_ok == 1 && v_bad
+}
+
+/// Counts passing predicate tests in this module.
+main() -> int = [test_multi_carry_and_zero_iter(), test_nested_union_and_bubbling()].where(b -> b).len;
