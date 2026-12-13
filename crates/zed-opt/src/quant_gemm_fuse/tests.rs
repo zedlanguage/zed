@@ -472,24 +472,25 @@ fn ml_view_edge_queries_are_total() {
         name: None,
     });
     let ev = MlView::new(&e);
-    assert!(ev.read(v_eh).is_none());
-    assert_eq!(ev.inductions(r_ind), vec![v_p]);
-    assert!(ev.accumulators(r_short).is_empty());
-    assert!(ev.accumulators(r_oob_slot).is_empty());
-    assert!(ev.loop_of(v_g_oob).is_none());
-    assert!(ev.loop_of(v_tg_empty).is_none());
-    assert!(ev.loop_of(v_rm_const).is_none());
-    assert!(ev.accumulators(RegionId(99_999)).is_empty());
-    assert!(ev.loop_of(v_p).is_none());
-    assert!(ev.free_uses(RegionId(99_999)).is_empty());
-    // Cover split_mul pred(l) branch and both-false None branch.
+    assert!(ev.read(v_eh).is_none() && ev.inductions(r_ind) == vec![v_p]);
+    assert!(ev.accumulators(r_short).is_empty() && ev.accumulators(r_oob_slot).is_empty());
+    assert!(ev.loop_of(v_g_oob).is_none() && ev.loop_of(v_tg_empty).is_none());
+    assert!(ev.loop_of(v_rm_const).is_none() && ev.accumulators(RegionId(99_999)).is_empty());
+    assert!(ev.loop_of(v_p).is_none() && ev.free_uses(RegionId(99_999)).is_empty());
+    // Cover split_mul + strip_offset (both non-invariant) + code_codec BitAnd non-const.
     let mut bmul = ModuleBuilder::new();
     let ifact = EdgeFact::typed(ZirType::Int);
     let ps = [ParamSpec::new(ifact.clone()), ParamSpec::new(ifact.clone())];
     let (_, rmul, pmul) = bmul.begin_function(SymId(77), &ps, true, sp).expect("rmul");
     let (_, mv) = bmul
-        .emit_prim(rmul, PrimOp::Mul, &[pmul[0], pmul[1]], ifact, sp)
+        .emit_prim(rmul, PrimOp::Mul, &[pmul[0], pmul[1]], ifact.clone(), sp)
         .expect("mv");
+    let (_, av) = bmul
+        .emit_prim(rmul, PrimOp::Add, &[pmul[0], pmul[1]], ifact.clone(), sp)
+        .expect("av");
+    let (_, bv) = bmul
+        .emit_prim(rmul, PrimOp::BitAnd, &[pmul[0], pmul[1]], ifact, sp)
+        .expect("bv");
     bmul.set_region_results(rmul, &[mv]).expect("rmr");
     let mmul = bmul.finish();
     let vmul = MlView::new(&mmul);
@@ -498,4 +499,6 @@ fn ml_view_edge_queries_are_total() {
         Some((pmul[1], pmul[0]))
     );
     assert_eq!(super::split_mul(&vmul, mv, |_| false), None);
+    assert_eq!(super::strip_offset(&vmul, av, rmul), av);
+    assert!(super::code_codec(&vmul, bv, rmul, false).is_none());
 }

@@ -393,4 +393,16 @@ fn builder_of_and_ml_view_cover_direct_apply_const_acc_and_forwarded_gamma() {
     let v_exp = MlView::new(&m_exp);
     assert!(uses_exp(&v_exp, Some(&it), &[th_e], &[1]));
     assert!(!uses_exp(&v_exp, Some(&it), &[th_e], &[0]));
+    assert!(body_of(&v_exp, NodeId(99_999)).is_none());
+    assert_eq!(levels(&v_exp, &[NodeId(99_999)]), vec![0]);
+    assert_eq!(
+        classify(&v_exp, &[NodeId(99_999)], &[1]),
+        ReduceChainKind::EpilogueNorm
+    );
+    assert!(!uses_exp(&v_exp, None, &[], &[]));
+    assert!(!is_max_select(&v_exp, ValueId(0), ValueId(99_999)));
+    assert!(!is_max_select(&v_exp, ValueId(0), eo2[0]));
+    assert!(v_exp.loops_feeding(eo2[0], 0).is_empty());
+    assert!(v_exp.loop_of(eo2[0]).is_none());
+    assert!(v_exp.loop_of(ValueId(99_999)).is_none());
 }

@@ -287,4 +287,5 @@ fn strides_covers_shl_mul_commuted_and_non_unit_rejection() {
     assert_eq!(enclosing_theta(&view, out_nid), None);
     assert_eq!(enclosing_theta(&view, in_nid), Some((out_nid, ob)));
     assert_eq!(strides(&view, c1, ob, ib, 0), Some((0, 0)));
+    assert_eq!(strides(&view, shl_v, ob, ib, 32), None);
 }
