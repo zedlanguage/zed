@@ -394,7 +394,7 @@ tuple_fn(a: (int, int)) -> _ = a;
             Decl::Signature {
                 name: interner.intern("sig_sym"),
                 ty: t_atom,
-                span: Span::synthetic(),
+                local: false,
             },
             Span::synthetic(),
         );
@@ -409,6 +409,7 @@ tuple_fn(a: (int, int)) -> _ = a;
         let empty_annot = Annot {
             name: interner.intern("foreign"),
             args: Vec::new(),
+            has_parens: false,
             span: Span::synthetic(),
         };
         let def_sig = build_foreign_sig(&arena, sig_decl, &empty_annot, "fallback_fn", &interner);
@@ -425,7 +426,7 @@ tuple_fn(a: (int, int)) -> _ = a;
             Span::synthetic(),
         );
         let mut defs: Arena<DefId, DefInfo> = Arena::new();
-        let kept_def = defs.alloc(DefInfo {
+        let kept_def = defs.push(DefInfo {
             name: interner.intern("fallback_fn"),
             kind: crate::model::DefKind::Func,
             visibility: crate::model::Visibility::Public,
