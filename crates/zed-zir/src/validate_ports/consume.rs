@@ -138,14 +138,16 @@ pub fn validate_must_consume(
     if specs.is_empty() {
         return Ok(());
     }
+    if !crate::port_ops::module_ids_in_bounds(module) {
+        return Err(vec![super::consume_graph::malformed_module_violation(
+            &specs[0],
+        )]);
+    }
     let mut spec_by_tag = FastHashMap::default();
     let mut consumer_sets = Vec::with_capacity(specs.len());
     let mut violations = Vec::new();
     for (idx, spec) in specs.iter().enumerate() {
-        let mut set = FastHashSet::default();
-        for &c in &spec.consumers {
-            set.insert(c);
-        }
+        let set: FastHashSet<_> = spec.consumers.iter().copied().collect();
         if set.is_empty() {
             violations.push(ConsumeViolation {
                 kind: ConsumeViolationKind::EmptyConsumerSet,
@@ -168,11 +170,7 @@ pub fn validate_must_consume(
 
     let val_spec = propagate_must_consume_tags(module, &spec_by_tag, specs, &consumer_sets);
     if !val_spec.iter().any(Option::is_some) {
-        return if violations.is_empty() {
-            Ok(())
-        } else {
-            Err(violations)
-        };
+        return violations.is_empty().then_some(()).ok_or(violations);
     }
 
     let func_roots = order_func_roots_callees_first(module);

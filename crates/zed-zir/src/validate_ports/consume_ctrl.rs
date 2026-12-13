@@ -338,6 +338,18 @@ pub(super) fn check_theta(
                 );
             }
         }
+        if let Some(&cond_v) = breg.results.first()
+            && let Some(spec_idx) = ctx.spec_of(cond_v)
+        {
+            ctx.record(
+                violations,
+                spec_idx,
+                ConsumeViolationKind::LeakedInLoop,
+                site.rid,
+                site.nid,
+                cond_v,
+            );
+        }
         let sub = &summaries[body.index()];
         for (i, &fv) in fwd.iter().enumerate() {
             let in_spec = ctx.spec_of(fv);

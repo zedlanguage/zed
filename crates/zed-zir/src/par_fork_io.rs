@@ -72,7 +72,7 @@ fn visit_par_fork_directed(
             JoinMode::All => outputs.get(br_idx).copied(),
             JoinMode::CancelOnFalse | JoinMode::CancelOnTrue => outputs.first().copied(),
             JoinMode::SpeculativeSelect => {
-                (br_idx >= 1).then(|| outputs.first().copied()).flatten()
+                crate::par_fork_validate::spec_select_target_out(module, br_idx, breg, outputs)
             }
         };
         if let (Some(&bres), Some(out)) = (breg.results.first(), target_out)
@@ -424,41 +424,47 @@ pub(crate) fn check_dag_version_rank_order(
     if rank_by_val.is_empty() {
         return Ok(());
     }
+    let outer = crate::par_fork_validate::dag_outer_inputs(module, plan.node);
     for meta in &plan.chunks {
         let Some(dst_reg) = module.regions.get(meta.region) else {
             continue;
         };
         for (&src, &dst_param) in meta.input_sources.iter().zip(&dst_reg.params) {
-            if let DagInputSource::ChunkOutput { chunk, result_idx } = src
-                && let Some(&dr) = rank_by_val.get(dst_param)
-            {
-                let Some(src_chunk) = plan.chunks.get(chunk as usize) else {
-                    return Err(plan_err(
-                        "dag_schedule",
-                        chunk as usize,
-                        "DagSchedule chunk input references out-of-bounds chunk index",
-                    ));
-                };
-                let Some(src_val) = module
-                    .regions
-                    .get(src_chunk.region)
-                    .and_then(|r| r.results.get(result_idx as usize))
-                    .copied()
-                else {
-                    continue;
-                };
-                let Some(&sr) = rank_by_val.get(src_val) else {
-                    return Err(ZirError::InvalidDdgRank {
-                        value: dst_param,
-                        reason: "ranked DagSchedule chunk input requires ranked producer output",
-                    });
-                };
-                if !sr.strictly_precedes(dr) {
-                    return Err(ZirError::InvalidDdgRank {
-                        value: dst_param,
-                        reason: "DagSchedule chunk input version_rank must exceed producer rank",
-                    });
+            let Some(&dr) = rank_by_val.get(dst_param) else {
+                continue;
+            };
+            let src_val = match src {
+                DagInputSource::ChunkOutput { chunk, result_idx } => {
+                    let Some(sc) = plan.chunks.get(chunk as usize) else {
+                        return Err(plan_err(
+                            "dag_schedule",
+                            chunk as usize,
+                            "DagSchedule chunk input references out-of-bounds chunk index",
+                        ));
+                    };
+                    module
+                        .regions
+                        .get(sc.region)
+                        .and_then(|r| r.results.get(result_idx as usize))
+                        .copied()
                 }
+                DagInputSource::OuterInput(oi) => outer.get(oi as usize).copied(),
+            };
+            let Some(src_val) = src_val else { continue };
+            let reason = match rank_by_val.get(src_val) {
+                Some(&sr) if !sr.strictly_precedes(dr) => {
+                    Some("DagSchedule chunk input version_rank must exceed producer rank")
+                }
+                None if matches!(src, DagInputSource::ChunkOutput { .. }) => {
+                    Some("ranked DagSchedule chunk input requires ranked producer output")
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                return Err(ZirError::InvalidDdgRank {
+                    value: dst_param,
+                    reason,
+                });
             }
         }
     }

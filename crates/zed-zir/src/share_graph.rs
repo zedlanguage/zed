@@ -232,7 +232,7 @@ fn collect_node_child_regions(
         }
     };
     match kind {
-        NodeKind::Lambda { body, .. } => add(body, Some(nid), None, None, false),
+        NodeKind::Lambda { body, .. } => add(body, Some(nid), None, None, par_node),
         NodeKind::Gamma { branches } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                 add(br, None, None, None, par_node);

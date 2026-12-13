@@ -361,6 +361,17 @@ fn validate_par_fork_plan(
                 count: module.values.len(),
             });
         }
+        if module
+            .node_inputs(plan.node)
+            .and_then(|ins| ins.first().copied())
+            != Some(g)
+        {
+            return Err(plan_err(
+                "par_fork_plan",
+                index,
+                "ParFork guard does not match node input[0]",
+            ));
+        }
         if plan.cryptosafe {
             return Err(plan_err(
                 "par_fork_plan",
@@ -463,4 +474,27 @@ fn validate_dag_schedule_plan(
         }
     }
     Ok(())
+}
+
+pub(crate) fn spec_select_target_out(
+    module: &ZirModule,
+    br_idx: usize,
+    breg: &crate::ir::Region,
+    outputs: &[ValueId],
+) -> Option<ValueId> {
+    let flows = br_idx >= 1
+        || breg.results.first().is_some_and(|&rv| {
+            matches!(
+                module.edge_fact(rv).map(|f| &f.ty),
+                Some(crate::facts::ZirType::Unknown | crate::facts::ZirType::Atom(_))
+            )
+        });
+    flows.then(|| outputs.first().copied()).flatten()
+}
+
+pub(crate) fn dag_outer_inputs(module: &ZirModule, node: NodeId) -> &[ValueId] {
+    let ins = module.node_inputs(node).unwrap_or(&[]);
+    module.nodes.get(node).map_or(ins, |n| {
+        crate::par_fork_io::par_node_fwd_inputs(n.kind, ins)
+    })
 }

@@ -120,11 +120,19 @@ impl EvalSession<'_, '_> {
         let (Some(val), Some(pred), None) = (iter.next(), iter.next(), iter.next()) else {
             return Err(KernelError::TypeMismatch { prim: Prim::Refine });
         };
-        if val.is_atom() {
-            return Ok(FrameResult::Next(StepTarget::Apply(val)));
-        }
-        if pred.is_atom() {
-            return Ok(FrameResult::Next(StepTarget::Apply(pred)));
+        if val.is_atom() || pred.is_atom() {
+            let mut found = Vec::new();
+            if val.is_atom() {
+                found.push(val);
+            }
+            if pred.is_atom() {
+                found.push(pred);
+            } else if !matches!(pred, Value::Closure(_)) {
+                return Err(KernelError::TypeMismatch { prim: Prim::Refine });
+            }
+            return Ok(FrameResult::Next(StepTarget::Apply(
+                crate::value::merge_failure_atoms(found, self.atoms),
+            )));
         }
         frames.push(Frame::RefineWait(val.clone()));
         self.invoke_closure_frame(pred, vec![val], frames)

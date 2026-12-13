@@ -112,6 +112,14 @@ fn sync_op_predicates_and_atom_bubble_guarded_val_paths() -> Result<(), Box<dyn 
 
     let (g_good, _) = b.emit_gamma(
         root,
+        or_v,
+        &[],
+        &[ok_br, err_br],
+        &[EdgeFact::unknown()],
+        Span::synthetic(),
+    )?;
+    let (g_neg, _) = b.emit_gamma(
+        root,
         not_v,
         &[],
         &[ok_br, err_br],
@@ -162,6 +170,7 @@ fn sync_op_predicates_and_atom_bubble_guarded_val_paths() -> Result<(), Box<dyn 
         atom_bubble_guarded_val(&m, g_good, &[ok_br, err_br]),
         Some(p0)
     );
+    assert_eq!(atom_bubble_guarded_val(&m, g_neg, &[ok_br, err_br]), None);
     assert_eq!(atom_bubble_guarded_val(&m, g_deep, &[ok_br, err_br]), None);
     assert_eq!(atom_bubble_guarded_val(&m, g_good, &[ok_br]), None);
     assert_eq!(

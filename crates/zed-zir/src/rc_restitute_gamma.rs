@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zed_hash::FastHashMap;
 
-use crate::ir::{NodeId, RegionId, ValueId, ZirModule};
+use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::rc_borrow::BorrowPlan;
 use crate::rc_liveness::{LastUseSite, ModuleLiveness, collect_child_regions};
 use crate::rc_outcomes::{GammaTagGuard, ModuleOutcomes};
@@ -38,6 +38,17 @@ impl RegionUseIndex {
                 }
             }
             if let Some(node) = module.nodes.get(nid) {
+                if let NodeKind::LoadParam { index } = node.kind
+                    && let Some(&pv) = module
+                        .regions
+                        .get(node.region)
+                        .and_then(|r| r.params.get(index as usize))
+                {
+                    let list = direct_uses.entry(pv).or_default();
+                    if list.last() != Some(&pos) {
+                        list.push(pos);
+                    }
+                }
                 children.clear();
                 let _ = collect_child_regions(module, node.kind, &mut children);
                 for &c in &children {

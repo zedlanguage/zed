@@ -258,7 +258,21 @@ fn check_else_body_consumer(
         let ins = module.node_inputs(nid).unwrap_or(&[]);
         let modes = borrows.node_inputs(nid);
         if p > call_pos {
-            if ins.contains(&v_body) || node_children_mention(module, liveness, nid, v_body) {
+            let lp_uses = module.nodes.get(nid).is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    crate::ir::NodeKind::LoadParam { index }
+                        if module
+                            .regions
+                            .get(n.region)
+                            .and_then(|r| r.params.get(index as usize))
+                            == Some(&v_body)
+                )
+            });
+            if ins.contains(&v_body)
+                || lp_uses
+                || node_children_mention(module, liveness, nid, v_body)
+            {
                 return None;
             }
         } else {

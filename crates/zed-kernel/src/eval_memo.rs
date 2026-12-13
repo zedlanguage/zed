@@ -248,6 +248,60 @@ fn hash_memo_args(
     hash_memo_call_key(fn_id, &BTreeMap::new(), args, families, interner)
 }
 
+fn write_sym_for_memo(h: &mut Hasher, sym: SymId, interner: Option<&Interner>) {
+    if let Some(i) = interner {
+        h.write_str(i.resolve_or_empty(sym));
+    } else {
+        h.write_u32(sym.0);
+    }
+}
+
+fn push_sorted_captures<'a>(
+    stack: &mut Vec<(SymId, &'a Value)>,
+    caps: &'a BTreeMap<SymId, Value>,
+    interner: Option<&Interner>,
+) {
+    let mut entries: Vec<(Option<&str>, SymId, &'a Value)> = caps
+        .iter()
+        .map(|(&k, v)| (interner.map(|i| i.resolve_or_empty(k)), k, v))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    for (_, sym, val) in entries.into_iter().rev() {
+        stack.push((sym, val));
+    }
+}
+
+fn hash_captures_for_memo(
+    h: &mut Hasher,
+    root_captures: &BTreeMap<SymId, Value>,
+    families: &FamilyArena,
+    interner: Option<&Interner>,
+) -> Option<()> {
+    let mut stack: Vec<(SymId, &Value)> = Vec::new();
+    h.write_tag(0x5C);
+    h.write_u64(root_captures.len() as u64);
+    push_sorted_captures(&mut stack, root_captures, interner);
+    while let Some((sym, val)) = stack.pop() {
+        write_sym_for_memo(h, sym, interner);
+        if let Value::Closure(clo) = val {
+            h.write_tag(0x5D);
+            h.write_u32(clo.body.0);
+            h.write_u64(clo.params.len() as u64);
+            for &param in &clo.params {
+                write_sym_for_memo(h, param, interner);
+            }
+            h.write_u64(clo.captures.len() as u64);
+            push_sorted_captures(&mut stack, &clo.captures, interner);
+        } else {
+            h.write_tag(0x5E);
+            let resolved = resolve_for_memo_hash(val, families)?;
+            let digest = try_value_digest(&resolved, interner).ok()?;
+            h.write_digest(digest);
+        }
+    }
+    Some(())
+}
+
 fn hash_memo_call_key(
     fn_id: u32,
     captures: &BTreeMap<SymId, Value>,
@@ -258,25 +312,8 @@ fn hash_memo_call_key(
     let mut h = Hasher::new(Domain::Value);
     h.write_tag(0x5B);
     h.write_u32(fn_id);
-    if captures.values().any(|v| !matches!(v, Value::Closure(_))) {
-        let mut non_clo: Vec<(Option<&str>, SymId, &Value)> = captures
-            .iter()
-            .filter(|(_, v)| !matches!(v, Value::Closure(_)))
-            .map(|(&k, v)| (interner.map(|i| i.resolve_or_empty(k)), k, v))
-            .collect();
-        non_clo.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        h.write_tag(0x5C);
-        h.write_u64(non_clo.len() as u64);
-        for (name, sym, val) in non_clo {
-            if let Some(s) = name {
-                h.write_str(s);
-            } else {
-                h.write_u32(sym.0);
-            }
-            let resolved = resolve_for_memo_hash(val, families)?;
-            let digest = try_value_digest(&resolved, interner).ok()?;
-            h.write_digest(digest);
-        }
+    if !captures.is_empty() {
+        hash_captures_for_memo(&mut h, captures, families, interner)?;
     }
     h.write_u64(args.len() as u64);
     for arg in args {

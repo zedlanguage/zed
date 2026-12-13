@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::Id;
+
 use crate::ir::{ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 /// Read UTF-8 file contents (`fs.read`).
@@ -140,7 +142,7 @@ pub fn atom_bubble_guarded_val(
         return None;
     }
     let err_reg = module.regions.get(brs[1])?;
-    if !err_reg.nodes.is_empty() || err_reg.results.is_empty() {
+    if !err_reg.nodes.is_empty() || err_reg.results.len() != 1 {
         return None;
     }
     let err_val = err_reg.results[0];
@@ -149,42 +151,56 @@ pub fn atom_bubble_guarded_val(
 }
 
 fn is_atom_predicate_on(module: &ZirModule, cond: ValueId, target: ValueId) -> bool {
-    let mut stack = vec![cond];
-    let mut saw_atom_check = false;
-    let mut steps = 0usize;
-    while let Some(v) = stack.pop() {
-        steps += 1;
-        if steps > 64 {
-            return false;
-        }
-        let Some(vdef) = module.values.get(v) else {
-            return false;
-        };
-        let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
-            return false;
-        };
-        let Some(ndef) = module.nodes.get(node) else {
-            return false;
-        };
-        let ins = module.node_inputs(node).unwrap_or(&[]);
-        match ndef.kind {
-            NodeKind::Prim(PrimOp::AtomIs(_) | PrimOp::IsAnyAtom) => {
-                if ins != [target] {
-                    return false;
-                }
-                saw_atom_check = true;
-            }
-            NodeKind::Prim(PrimOp::Or | PrimOp::And) if ins.len() == 2 => {
-                stack.push(ins[0]);
-                stack.push(ins[1]);
-            }
-            NodeKind::Prim(PrimOp::Not) if ins.len() == 1 => {
-                stack.push(ins[0]);
-            }
-            _ => return false,
-        }
+    let mut budget = 64usize;
+    prove_atom_predicate_on(module, cond, target, &mut budget)
+}
+
+fn prove_atom_predicate_on(
+    module: &ZirModule,
+    cond: ValueId,
+    target: ValueId,
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        return false;
     }
-    saw_atom_check
+    *budget -= 1;
+    let Some(vdef) = module.values.get(cond) else {
+        return false;
+    };
+    let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
+        return false;
+    };
+    let Some(ndef) = module.nodes.get(node) else {
+        return false;
+    };
+    let ins = module.node_inputs(node).unwrap_or(&[]);
+    match ndef.kind {
+        NodeKind::Prim(PrimOp::AtomIs(_) | PrimOp::IsAnyAtom) => ins == [target],
+        NodeKind::Prim(PrimOp::And) if ins.len() == 2 => {
+            prove_atom_predicate_on(module, ins[0], target, budget)
+                || prove_atom_predicate_on(module, ins[1], target, budget)
+        }
+        NodeKind::Prim(PrimOp::Or) if ins.len() == 2 => {
+            prove_atom_predicate_on(module, ins[0], target, budget)
+                && prove_atom_predicate_on(module, ins[1], target, budget)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn module_ids_in_bounds(m: &ZirModule) -> bool {
+    let (nr, nn, nv) = (m.regions.len(), m.nodes.len(), m.values.len());
+    if m.funcs.as_slice().iter().any(|f| f.body.index() >= nr) {
+        return false;
+    }
+    m.regions.iter_enumerated().all(|(_, reg)| {
+        reg.params
+            .iter()
+            .chain(&reg.results)
+            .all(|v| v.index() < nv)
+            && reg.nodes.iter().all(|n| n.index() < nn)
+    })
 }
 
 #[cfg(test)]

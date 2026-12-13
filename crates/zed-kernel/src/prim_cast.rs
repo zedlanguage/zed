@@ -13,7 +13,7 @@ use zed_num::{
 use crate::coll_prims::take_n;
 use crate::error::{BuiltinAtoms, KernelError};
 use crate::term::Prim;
-use crate::value::Value;
+use crate::value::{Value, merge_failure_atoms};
 
 /// Evaluates a standalone cast primitive (`CastToInt`, `CastToF64`, `CastToF32`,
 /// `CastToStr`, `CastF32ToStr`) over materialized [`Value`] arguments.
@@ -49,11 +49,20 @@ pub(crate) fn eval_cast_prim(
 
 fn eval_cast_float_format(args: Vec<Value>, atoms: BuiltinAtoms) -> Result<Value, KernelError> {
     let [val, fmt_val] = take_n::<2>(args, Prim::CastFloatFormat)?;
-    if val.is_atom() {
-        return Ok(val);
-    }
-    if fmt_val.is_atom() {
-        return Ok(fmt_val);
+    if val.is_atom() || fmt_val.is_atom() {
+        let mut found = Vec::new();
+        let val_ok = matches!(val, Value::F64(_) | Value::Int(_) | Value::Rat(_));
+        let fmt_ok = matches!(fmt_val, Value::Int(_));
+        for (ok, v) in [(val_ok, val), (fmt_ok, fmt_val)] {
+            if v.is_atom() {
+                found.push(v);
+            } else if !ok {
+                return Err(KernelError::TypeMismatch {
+                    prim: Prim::CastFloatFormat,
+                });
+            }
+        }
+        return Ok(merge_failure_atoms(found, atoms));
     }
     let Value::Int(tag_int) = &fmt_val else {
         return Err(KernelError::TypeMismatch {

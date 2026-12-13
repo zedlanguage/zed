@@ -8,6 +8,7 @@ use zed_num::Int;
 use crate::codec_bin_dec_reader::BinReader;
 use crate::codec_bin_nodes::{write_int, write_len, write_u64};
 use crate::codec_text_lex::{TextLexer, parse_int_str};
+use crate::codec_text_ops::write_int_text;
 use crate::error::CodecError;
 use crate::remap::{ZirEdgeInvertibility, ZirProofGrade, ZirWitnessDetail};
 
@@ -29,7 +30,11 @@ pub(crate) fn write_bit_swizzle_text(
     match outer_affine {
         None => out.push_str(") (outer none)"),
         Some((stride, offset)) => {
-            let _ = write!(out, ") (outer {stride} {offset})");
+            out.push_str(") (outer ");
+            write_int_text(out, stride);
+            out.push(' ');
+            write_int_text(out, offset);
+            out.push(')');
         }
     }
 }

@@ -438,6 +438,7 @@ fn verify_trmc_funcs(
             tf.theta_node,
             tb1,
             tf.constructor_layout,
+            tf.hole_field_index,
         ) {
             return Err(bad(
                 "TRMC lowered body does not match single-pass BoxAllocZeroed and WriteHoleSlot layout",

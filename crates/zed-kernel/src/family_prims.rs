@@ -395,8 +395,11 @@ impl EvalSession<'_, '_> {
 }
 
 fn int_to_nonneg_usize(n: &Int, prim: Prim) -> Result<usize, KernelError> {
+    if n.is_negative() {
+        return Ok(0);
+    }
     n.to_i64()
-        .map(|x| usize::try_from(x.max(0)).unwrap_or(0))
+        .map(|x| usize::try_from(x).unwrap_or(0))
         .ok_or(KernelError::TypeMismatch { prim })
 }
 

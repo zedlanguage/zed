@@ -480,3 +480,16 @@ pub(super) fn check_port_sync_consume(
         );
     }
 }
+
+pub(super) fn malformed_module_violation(spec: &MustConsumeSpec) -> ConsumeViolation {
+    ConsumeViolation {
+        kind: ConsumeViolationKind::UnconsumedAtExit,
+        resource_tag: spec.resource_tag,
+        region: RegionId(0),
+        node: NodeId(0),
+        value: ValueId(0),
+        else_msg: format!("malformed ZIR module: {}", spec.else_msg),
+        consumers: spec.consumers.clone(),
+        has_on_abort: spec.on_abort.is_some(),
+    }
+}

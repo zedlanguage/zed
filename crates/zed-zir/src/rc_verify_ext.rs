@@ -34,6 +34,7 @@ pub(crate) struct VerifyExt {
     pub(crate) region_moved_outer: BTreeMap<RegionId, Vec<ValueId>>,
     pub(crate) dead_on_entry: BTreeMap<RegionId, BTreeSet<ValueId>>,
     pub(crate) gamma_consumed_by_source: BTreeMap<NodeId, BTreeSet<ValueId>>,
+    pub(crate) gamma_restituted_sources: BTreeSet<(NodeId, ValueId, SymId)>,
     pub(crate) else_shells: BTreeMap<NodeId, BTreeMap<ValueId, ElseShellInfo>>,
     pub(crate) region_else_shells: BTreeMap<RegionId, (BTreeMap<ValueId, ElseShellInfo>, bool)>,
     pub(crate) else_owned_fwd: BTreeMap<NodeId, BTreeSet<usize>>,
@@ -99,6 +100,7 @@ pub(crate) fn build_verify_ext(
         region_moved_outer: BTreeMap::new(),
         dead_on_entry: BTreeMap::new(),
         gamma_consumed_by_source: BTreeMap::new(),
+        gamma_restituted_sources: BTreeSet::new(),
         else_shells: BTreeMap::new(),
         region_else_shells: BTreeMap::new(),
         else_owned_fwd: BTreeMap::new(),
@@ -396,6 +398,17 @@ pub(crate) fn value_used_after_node_in_region(
         module
             .node_inputs(nid)
             .is_some_and(|ins| ins.contains(&val))
+            || module.nodes.get(nid).is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    NodeKind::LoadParam { index }
+                        if module
+                            .regions
+                            .get(n.region)
+                            .and_then(|r| r.params.get(index as usize))
+                            == Some(&val)
+                )
+            })
             || node_children_mention(module, liveness, nid, val)
     })
 }

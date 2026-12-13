@@ -290,6 +290,9 @@ impl EvalSession<'_, '_> {
         {
             let outcome = match prim {
                 Prim::At => {
+                    if !self.families.is_family_value(&Value::Lazy(fid)) {
+                        return Err(KernelError::TypeMismatch { prim: Prim::At });
+                    }
                     break_to_outcome(self.demand_lookup(fid, &idx_val).map(EvalOutcome::Value))?
                 }
                 _ => self.eval_coll_prim(Prim::MapGet, vec![Value::Lazy(fid), idx_val])?,

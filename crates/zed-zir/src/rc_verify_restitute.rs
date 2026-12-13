@@ -134,6 +134,17 @@ fn verify_single_gamma_restitute(
             "source_node outcome summary does not prove sole untouched tag for Gamma Restitute",
         ));
     }
+    if !ext
+        .gamma_restituted_sources
+        .insert((source_node, v_parent, tag))
+    {
+        return Err(rest_err(
+            br_rid,
+            Some(gamma_nid),
+            value,
+            "duplicate Gamma Restitute for the same (source_node, value, tag)",
+        ));
+    }
     check_gamma_schedule_and_non_interference(
         liveness,
         parent_rid,
@@ -213,10 +224,12 @@ fn record_gamma_dead_on_entry(
     ext: &mut VerifyExt,
 ) -> Result<(), RcPlanError> {
     if let Some(fslot) = fwd_slot {
+        let dup_slot = gamma_inputs[1..].iter().filter(|&&v| v == v_parent).count() != 1;
         let other_used = liveness
             .region(other_br)
             .is_some_and(|r| r.live_in_params.contains(fslot));
-        if other_used
+        if dup_slot
+            || other_used
             || outer_live_contains(liveness, br_rid, v_parent)
             || outer_live_contains(liveness, other_br, v_parent)
         {

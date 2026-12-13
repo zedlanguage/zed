@@ -10,6 +10,7 @@ use zed_num::Rat;
 use crate::codec_bin_dec_reader::MAX_TYPE_DEPTH;
 use crate::codec_text_lex::{TextLexer, parse_int_str};
 use crate::codec_text_ops::write_escaped_str;
+use crate::codec_text_ops::write_int_text;
 use crate::error::CodecError;
 use crate::ir::{NodeId, ZirModule};
 use crate::keypath_text::{parse_transform_text, write_transform_text};
@@ -135,7 +136,10 @@ fn write_detail_text(out: &mut String, detail: &ZirWitnessDetail, interner: &Int
             let _ = write!(out, "residue {output_arity}");
         }
         ZirWitnessDetail::MonotoneIntAffine { slope, offset } => {
-            let _ = write!(out, "int-affine {slope} {offset}");
+            out.push_str("int-affine ");
+            write_int_text(out, slope);
+            out.push(' ');
+            write_int_text(out, offset);
         }
         ZirWitnessDetail::MonotoneRatAffine { slope, offset } => {
             write_rat_affine_text(out, slope, offset);
@@ -147,13 +151,16 @@ fn write_detail_text(out: &mut String, detail: &ZirWitnessDetail, interner: &Int
             let _ = write!(out, "piecewise {branch_count}");
         }
         ZirWitnessDetail::ContiguousMod { modulus } => {
-            let _ = write!(out, "mod {modulus}");
+            out.push_str("mod ");
+            write_int_text(out, modulus);
         }
         ZirWitnessDetail::EuclideanStride { stride } => {
-            let _ = write!(out, "stride {stride}");
+            out.push_str("stride ");
+            write_int_text(out, stride);
         }
         ZirWitnessDetail::EuclideanUnpack { divisor } => {
-            let _ = write!(out, "unpack {divisor}");
+            out.push_str("unpack ");
+            write_int_text(out, divisor);
         }
         ZirWitnessDetail::AffineRank { rank, rows } => {
             let _ = write!(out, "affine-rank {rank} {rows}");
@@ -190,14 +197,14 @@ fn write_detail_text(out: &mut String, detail: &ZirWitnessDetail, interner: &Int
 }
 
 fn write_rat_affine_text(out: &mut String, slope: &Rat, offset: &Rat) {
-    let _ = write!(
-        out,
-        "rat-affine {} {} {} {}",
-        slope.num_ref(),
-        slope.den_ref(),
-        offset.num_ref(),
-        offset.den_ref()
-    );
+    out.push_str("rat-affine ");
+    write_int_text(out, slope.num_ref());
+    out.push(' ');
+    write_int_text(out, slope.den_ref());
+    out.push(' ');
+    write_int_text(out, offset.num_ref());
+    out.push(' ');
+    write_int_text(out, offset.den_ref());
 }
 
 /// Parses the body of a `(remaps ...)` section (after `(remaps` has been consumed).

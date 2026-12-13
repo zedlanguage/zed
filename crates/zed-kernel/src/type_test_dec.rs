@@ -61,7 +61,7 @@ pub(crate) fn decode_spec(bytes: &[u8]) -> Option<KTypeSpec> {
     let negated = (bytes[8] & 1) != 0;
     let root = u32::from_le_bytes(bytes[9..13].try_into().ok()?) as usize;
     let count = u32::from_le_bytes(bytes[13..17].try_into().ok()?) as usize;
-    if count == 0 || root >= count {
+    if count == 0 || root >= count || bytes.len().saturating_sub(17) < count.checked_mul(2)? {
         return None;
     }
     let mut cur = 17usize;
@@ -249,8 +249,12 @@ fn decode_record(b: &[u8], c: &mut usize, count: usize) -> Option<KTypeNode> {
         return None;
     }
     let mut fields = Vec::with_capacity(len);
+    let mut seen = std::collections::BTreeSet::new();
     for _ in 0..len {
         let k = read_u32(b, c)?;
+        if !seen.insert(k) {
+            return None;
+        }
         let p = read_idx(b, c, count)?;
         fields.push((k, p));
     }

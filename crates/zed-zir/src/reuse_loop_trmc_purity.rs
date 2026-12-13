@@ -262,13 +262,15 @@ pub(crate) fn verify_trmc_single_pass_structure(
     theta_node: NodeId,
     theta_body: RegionId,
     expected_layout: ReuseLayout,
+    hole_field_index: u32,
 ) -> bool {
     let Some(freg) = module.regions.get(func_body) else {
         return false;
     };
-    let Some(&ret_val) = freg.results.first() else {
+    if freg.results.len() != 1 {
         return false;
-    };
+    }
+    let ret_val = freg.results[0];
     let ret_from_theta = matches!(
         module.values.get(ret_val).map(|v| v.origin),
         Some(ValueOrigin::NodeOutput { node, .. }) if node == theta_node
@@ -289,8 +291,8 @@ pub(crate) fn verify_trmc_single_pass_structure(
     if theta_count != 1 {
         return false;
     }
-    region_contains_box_alloc_layout(module, theta_body, expected_layout)
-        && region_contains_prim(module, theta_body, |op| op == PrimOp::WriteHoleSlot)
+    region_box_allocs_valid(module, theta_body, expected_layout, hole_field_index)
+        && region_write_holes_valid(module, theta_body, hole_field_index)
         && region_contains_prim(module, theta_body, |op| op == PrimOp::IsAnyAtom)
 }
 
@@ -313,25 +315,89 @@ fn region_contains_prim(module: &ZirModule, root: RegionId, pred: impl Fn(PrimOp
     false
 }
 
-fn region_contains_box_alloc_layout(
+fn region_box_allocs_valid(
     module: &ZirModule,
     root: RegionId,
     expected_layout: ReuseLayout,
+    hole_field_index: u32,
 ) -> bool {
+    let hole_slot = 1 + hole_field_index as usize;
+    let mut found_matching = false;
     let mut stack = vec![root];
     let mut child_buf = Vec::new();
     while let Some(rid) = stack.pop() {
         for &nid in &module.regions.as_slice()[rid.index()].nodes {
             let kind = module.nodes.as_slice()[nid.index()].kind;
-            if kind == NodeKind::Prim(PrimOp::BoxAllocZeroed)
-                && alloc_layout(module, nid) == Some(expected_layout)
-            {
-                return true;
+            if kind == NodeKind::Prim(PrimOp::BoxAllocZeroed) {
+                let Some(ins) = module.node_inputs(nid) else {
+                    return false;
+                };
+                if !ins
+                    .get(hole_slot)
+                    .is_some_and(|&v| is_unit_const(module, v))
+                {
+                    return false;
+                }
+                if alloc_layout(module, nid) == Some(expected_layout) {
+                    found_matching = true;
+                }
             }
             child_buf.clear();
             let _ = collect_child_regions(module, kind, &mut child_buf);
             stack.extend_from_slice(&child_buf);
         }
     }
-    false
+    found_matching
+}
+
+fn region_write_holes_valid(module: &ZirModule, root: RegionId, hole_field_index: u32) -> bool {
+    let expected_idx = zed_num::Int::from(i64::from(hole_field_index));
+    let mut found = false;
+    let mut stack = vec![root];
+    let mut child_buf = Vec::new();
+    while let Some(rid) = stack.pop() {
+        for &nid in &module.regions.as_slice()[rid.index()].nodes {
+            let kind = module.nodes.as_slice()[nid.index()].kind;
+            if kind == NodeKind::Prim(PrimOp::WriteHoleSlot) {
+                let Some(ins) = module.node_inputs(nid) else {
+                    return false;
+                };
+                if ins.len() != 3
+                    || ins[0] == ins[2]
+                    || !is_int_const(module, ins[1], &expected_idx)
+                {
+                    return false;
+                }
+                found = true;
+            }
+            child_buf.clear();
+            let _ = collect_child_regions(module, kind, &mut child_buf);
+            stack.extend_from_slice(&child_buf);
+        }
+    }
+    found
+}
+
+fn is_unit_const(module: &ZirModule, val: crate::ir::ValueId) -> bool {
+    let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(val).map(|v| v.origin)
+    else {
+        return false;
+    };
+    matches!(
+        module.nodes.get(node).map(|n| n.kind),
+        Some(NodeKind::Const(cid))
+            if matches!(module.consts.get(cid), Some(crate::ir::ConstVal::Unit))
+    )
+}
+
+fn is_int_const(module: &ZirModule, val: crate::ir::ValueId, expected: &zed_num::Int) -> bool {
+    let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(val).map(|v| v.origin)
+    else {
+        return false;
+    };
+    matches!(
+        module.nodes.get(node).map(|n| n.kind),
+        Some(NodeKind::Const(cid))
+            if matches!(module.consts.get(cid), Some(crate::ir::ConstVal::Int(n)) if n == expected)
+    )
 }
