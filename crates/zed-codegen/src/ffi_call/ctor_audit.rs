@@ -236,12 +236,12 @@ fn scan_single_binary(
     ))
 }
 
-pub(super) fn slice_at(
-    bytes: &[u8],
+pub(super) fn slice_at<'a>(
+    bytes: &'a [u8],
     off: usize,
     len: usize,
     msg: &str,
-) -> Result<&[u8], FfiCallError> {
+) -> Result<&'a [u8], FfiCallError> {
     let end = off
         .checked_add(len)
         .ok_or_else(|| FfiCallError::StaticCtorAuditError(msg.to_owned()))?;
