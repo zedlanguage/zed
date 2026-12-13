@@ -248,10 +248,13 @@ context). There is no implicit fast-math flag or silent reassociation.
 
 | Type | IEEE Format | Width | Exponent Bits | Significand Precision `p` | Narrow-Eval Guarantee (`P >= 2p + 2`) |
 |---|---|---|---|---|---|
+| `f128` | binary128 | 128-bit | 15 | 113 | Hardware `f128` or bit-exact IEEE quad software lowering |
 | `f64` | binary64 | 64-bit | 11 | 53 | Native hardware `f64` |
 | `f32` | binary32 | 32-bit | 8 | 24 | Native hardware `f32` (`f64` intermediate `P=53 >= 50` exact for `+,-,*`; exact for `/,sqrt` by Figueroa's theorem; `fma` native or Dekker-exact) |
 | `f16` | binary16 | 16-bit | 5 | 11 | Hardware `f16` or exact single-rounding via `f32` (`P=24 >= 24`) |
 | `bf16` | bfloat16 | 16-bit | 8 | 8 | Hardware `bf16` or exact single-rounding via `f32` (`P=24 >= 18`) |
+
+For the complete 15-format modern CPU/GPU floating-point spectrum (`f128` down to `f4e2m1` plus `e8m0` block scales) and sub-byte/fixed-width integer quantization carriers (`i1..=i128`, `u1..=u128`, `t1_58`), see [Numerics, Precision, and Quantization §6](../04-type-system-and-verification/05-numerics-and-approx.md#6-explicit-quantization-storage-and-compute-descriptors-quant).
 
 **Rationale (Figueroa Double-Rounding Theorem).** On targets lacking native
 `f16` or `bf16` arithmetic instructions, promoting operands to `f32`, performing

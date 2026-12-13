@@ -141,9 +141,9 @@ The following settled corner cases are normative across all implementations:
 total(xs: [int]) -> int {
   s = xs.sum;
   t = xs.map(x -> x * 2).sum;
-  return s + t;
-  // Replacing the return above with:
-  // return s; // ✗ Block binding that nothing reads: t is unused
+  s + t
+  // Replacing the bare tail expression above with:
+  // s  // ✗ Block binding that nothing reads: t is unused
 }
 ```
 

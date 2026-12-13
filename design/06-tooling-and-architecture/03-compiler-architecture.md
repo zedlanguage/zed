@@ -121,7 +121,7 @@ flowchart TB
 | **Layer 0** | `zed-span` | Compact `Copy` byte spans, source file IDs, and line/column offset tables. | `forbid` |
 | **Layer 0** | `zed-intern` | Deterministic symbol interner (`SymId`: 4-byte `Copy` handle) for identifiers and atoms. | `forbid` |
 | **Layer 0** | `zed-hash` | BLAKE3 content addressing, α-invariant structural hashing, and `FastHashMap` lookup tables. | `forbid` |
-| **Layer 0** | `zed-num` | Exact arbitrary-precision `Int`, exact `Rat`, and strict IEEE 754 `f16`/`bf16`/`f32`/`f64` total-order arithmetic. | `forbid` |
+| **Layer 0** | `zed-num` | Exact arbitrary-precision `Int`, exact `Rat`, complete 15-format CPU/GPU floating-point spectrum (`f128`..`f4e2m1` + `e8m0`), and fixed-width/sub-byte integer family (`i1..=i128`, `u1..=u128`, `t1_58`). | `forbid` |
 | **Layer 0** | `zed-diag` | Typed diagnostic structures, provenance span chains, and closed repair-menu representations. | `forbid` |
 | **Layer 0** | `zed-ds` | Shared reusable data structures: typed `Arena<Id, T>`, `BitSet`, `UnionFind`, iterative Tarjan SCC, Bourdoncle WTO, Cooper-Harvey-Kennedy dominators, radix sort, persistent trees. | `forbid` |
 | **Layer 1** | `zed-syntax` | `O(n)` modular lexer, recursive-descent/PEG parser, and minimal-parenthesis canonical formatter. | `forbid` |
@@ -149,7 +149,7 @@ The Zed toolchain spans three coordinated repositories under the `ZedPL` organiz
   - `design/` — Authoritative 7-part language specification and [`ZED_AUTHORING_PROMPT.md`](../ZED_AUTHORING_PROMPT.md).
   - `RUST_STANDARDS.md` — Mandatory ownership, complexity, coverage, and lint standards for the bootstrap host.
   - `verify/lean/` — Machine-checked Lean 4 (`--trust=0`) soundness proofs for `zed-verify`.
-  - `zed/` — PEG grammars (`grammar/`), embedded prelude (`prelude/`), 31-program falsification corpus (`corpus/`), pure-Zed self-hosting compiler (`selfhost/`), pure-Zed native/multi-target backends (`backend/`), ecosystem libraries (`lib/`), and tooling (`tooling/`).
+  - `zed/` — PEG grammars (`grammar/`), embedded prelude (`prelude/`), 31-program falsification corpus (`corpus/`), pure-Zed self-hosting compiler (`selfhost/`), pure-Zed native/multi-target backends and 7-target zero-external-SDK linkers (`backend/`, `backend/link/`), ecosystem & pure-Zed flagship ML libraries (`lib/`, including deterministic `PortCaps = []` `lib/ml/llama/`, `lib/ml/torch/`, and `lib/ml/jax/`), and tooling (`tooling/`).
   - `docs/site/` — Interactive breadth-first documentation site with live Wasm-backed reactive playgrounds and visualizers.
   - `editors/textmate/` — TextMate grammar (`zed.tmLanguage.json`).
 - **[`ZedPL/libzed`](https://github.com/ZedPL/libzed)** — 8-domain pure-Zed standard library (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`) with full unit and hardware-PMU scaling benchmark suites.

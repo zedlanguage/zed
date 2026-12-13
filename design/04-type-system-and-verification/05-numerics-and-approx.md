@@ -183,33 +183,41 @@ quantizeWeights(w: [f32; m, n], seed: u64) -> [BlockNvFp4; m, n] = w.quantize(
 );
 ```
 
-### 6.1 Sub-Byte and Integer Quantization Formats
+### 6.1 Fixed-Width, Sub-Byte, and Ternary Integer Family (`IntWidth`)
 
-| Format | Alphabet | Bits/Elem | Memory vs `f32` | Primary Hardware Kernels |
+Zed unifies the complete fixed-width and sub-byte integer spectrum (`crates/zed-num/src/packed_int.rs`, `IntWidth`) directly with its `int[lo..=hi]` refinement lattice: two's-complement signed `i1..=i128` (`int[-2^{N-1}..=2^{N-1}-1]`), unsigned `u1..=u128` (`int[0..=2^N-1]`), and BitNet balanced ternary `t1_58` (`int[-1..=1]`). Exact packed-bit codecs (`pack_i1_bipolar`, `pack_t1_58_2bit`/`pack_t1_58_base3`, `pack_i4_slice`, `pack_sub_byte_signed`/`unsigned`, `xnor_popcount_dot_i1`, `dot_t1_58_2bit`) and lowering metadata (`IntSimdKind`, `TensorCoreMma`, `IntLoweringMode` in `crates/zed-codegen/src/low_float_emit.rs`) select hardware kernels or bit-exact software fallbacks per target:
+
+| Format | Alphabet | Bits/Elem | Memory vs `f32` | Primary Hardware Kernels (`IntSimdKind` / `TensorCoreMma`) |
 |---|---|---:|---:|---|
-| `#i1` (Binary) | $\lbrace -1, +1 \rbrace$ | 1.0 | 32× | `XOR` + `POPCNT` (Tensor Core `bmma`, AVX-512 `VPOPCNTD`) |
-| `#t1_58` (BitNet ternary) | $\lbrace -1, 0, +1 \rbrace$ | $\log_2 3 \approx 1.585$ (packed 1.6 or 2.0) | 16–20× | Multiplier-free conditional add/sub or SIMD LUT (`PSHUFB`/`VPERMB`/`TBL`, `T-MAC`) |
-| `#i2` (2-bit integer) | $[-2, 1]$ or $[0, 3]$ | 2.0 (+ scale) | ~13–16× | LUT / super-block unpack (`PSHUFB`/`TBL`) |
-| `#i4` / `#u4` (4-bit integer) | $[-8, 7]$ or $[0, 15]$ | 4.0 (+ scale) | ~7–8× | `W4A16` register dequant (Marlin/CUTLASS), `PSHUFB`/`TBL`/`LUTI4` |
-| `#i8` / `#u8` (8-bit integer) | $[-128, 127]$ or $[0, 255]$ | 8.0 (+ scale) | 4× | `dp4a`, `IMMA` (`INT8->INT32`), `VPDPBUSD`, AMX-INT8, `SDOT`/`SMMLA`, Wasm `i32x4.dot` |
+| `i1` / `u1` (`#i1`, Binary) | $\lbrace -1, +1 \rbrace$ / $\lbrace 0, 1 \rbrace$ | 1.0 | 32× | `XnorPopcnt` / `Bmma1Bit`: `XOR`/`XNOR` + `POPCNT` (`bmma`, AVX-512 `VPOPCNTD`) |
+| `t1_58` (`#t1_58`, BitNet ternary) | $\lbrace -1, 0, +1 \rbrace$ | $\log_2 3 \approx 1.585$ (packed 1.6 or 2.0) | 16–20× | `TernaryLut`: multiplier-free add/sub or SIMD LUT (`PSHUFB`/`VPERMB`/`TBL`, `T-MAC`) |
+| `i2..i7` / `u2..u7` (Sub-byte, e.g. `i2`, `i4`/`u4`) | $[-2^{N-1}, 2^{N-1}-1]$ or $[0, 2^N-1]$ | $2.0$–$7.0$ (+ scale) | ~5–16× | `NibbleLut` / `ImmaInt4`: `W4A16` register dequant (Marlin/CUTLASS), `PSHUFB`/`TBL`/`LUTI4`, `mma.sync .s4/.u4` |
+| `i8` / `u8` (8-bit integer) | $[-128, 127]$ or $[0, 255]$ | 8.0 (+ scale) | 4× | `Int8Dot` / `ImmaInt8`: `dp4a`, `IMMA`/`wgmma`/`tcgen05`, `VPDPBUSD`, AMX-INT8, `SDOT`/`UDOT`, Wasm `i32x4.dot` |
+| `i9..i64` / `u9..u64` & `i65..i128` / `u65..u128` | Exact two's-complement range | 9–128 | 0.25–3.5× | `NativeScalar` (register-width scalar & SIMD lanes) / `WidePair128` (128-bit register pairs) |
 
-### 6.2 Low-Precision and Microscaling Floating-Point Formats
+### 6.2 Complete 15-Format Floating-Point and Microscaling Spectrum (`FloatFormat`)
 
-To avoid ambiguous informal naming (`"bf8"`), Zed names every sub-16-bit floating-point format explicitly by `(expBits, mantBits)` (with `bf8` permitted only as a documented library alias for `#fp8_e5m2`):
+To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point carrier explicitly by bit layout (`crates/zed-num/src/low_float/spec.rs`, `FloatFormat`, 15 authoritative formats; `bf8` is permitted solely as a documented surface alias for `f8e5m2`). Each format specifies exact `NanPolicy` (`IeeeExpAllOnes`, `AllOnesPayload`, `NegativeZero0x80`, `ScaleAllOnes0xFF`, `None`), `OverflowMode` (`NonSaturate` vs. OCP MX `Saturate`/`satfinite`), and Universal PE lowering mode (`FloatLoweringMode`: `NativeHardware`, `NarrowestHardwareWithRound`, or `SoftwareExactEmulation` in `crates/zed-codegen/src/low_float_emit.rs`):
 
-| Format | Sign / Exp / Mant | Block ($k$) & Scale | Effective Bits | Normal Range | Mantissa Step ($\varepsilon = 2^{-M}$) | Notes |
-|---|---|---|---:|---|---:|---|
-| `#fp4_e2m1` (`MXFP4`) | 1 / 2 / 1 | $k=32$, `E8M0` | 4.25 | $[-6, 6]\times 2^{\pm 127}$ | $2^{-1}$ | OCP MX v1.0; Blackwell (`sm_100`+) & CDNA4 |
-| `#fp4_e2m1` (`NVFP4`) | 1 / 2 / 1 | $k=16$, `E4M3` + `f32` outer | 4.50 | $[-6, 6]\times [-448, 448]\times\text{f32}$ | $2^{-1}$ | Blackwell native; finer scale curbs outlier clipping |
-| `#fp6_e2m3` / `#fp6_e3m2` (`MXFP6`) | 1/2/3 or 1/3/2 | $k=32$, `E8M0` | 6.25 | $[-7.5, 7.5]$ / $[-28, 28]$ ($\times 2^{\pm 127}$) | $2^{-3}$ / $2^{-2}$ | OCP MX v1.0; `E2M3` matches `E4M3` on Ozaki II for $K > 3236$ |
-| `#fp8_e4m3` / `#fp8_e5m2` (`MXFP8`) | 1/4/3 or 1/5/2 | Scalar or $k=32$, `E8M0` | 8.0 / 8.25 | `E4M3fn`: $\pm 448$; `E5M2`: $\pm 57344$ | $2^{-3}$ / $2^{-2}$ | IEEE P3109 / OCP MX; `E4M3fn` has no infinities (bias 7 / 15) |
-| `#fp8_e4m3fnuz` / `#fp8_e5m2fnuz` | 1/4/3 or 1/5/2 | Scalar | 8.0 | `E4M3fnuz`: $\pm 240$; `E5M2fnuz`: $\pm 57344$ | $2^{-3}$ / $2^{-2}$ | AMD CDNA3 (`MI300`) unsigned-zero formats (bias **8** / **16**; `0x80` = NaN; no infinities, no `-0.0`); never silently aliased to `#fp8_e4m3`/`#fp8_e5m2` |
-| `#fp8_e3m4` | 1/3/4 | Scalar | 8.0 | $\pm 15.5$ | $2^{-4}$ | High-mantissa 8-bit carrier (bias 3); explicit cast/MMA carrier |
-| `f16` (IEEE binary16) | 1 / 5 / 10 | None | 16.0 | $\pm 6.55\times 10^4$ | $2^{-10}$ | Core IEEE carrier (`zed-num::CanonF16`) |
-| `bf16` (bfloat16) | 1 / 8 / 7 | None | 16.0 | $\pm 3.39\times 10^{38}$ | $2^{-7}$ | Core carrier (`zed-num::CanonBf16`); AVX10.2 DAZ/FTZ guarded (§8.3) |
-| `#tf32` (TensorFloat-32) | 1 / 8 / 10 | Compute-only (`f32` storage) | 32 / 19 | Same as `f32` | $2^{-10}$ | Strictly opt-in via `@approx(..., strategy: #tf32)`; never silently enabled on `f32` `matmul` |
+| Canonical Format | Sign / Exp / Mant | Storage Bits | Bias | Normal Range / Max Finite | NaN / Inf Policy | Notes |
+|---|---|---:|---:|---|---|---|
+| `f128` (IEEE binary128) | 1 / 15 / 112 | 128 | 16383 | $\pm 1.19 \times 10^{4932}$ | IEEE Inf & qNaN | High-precision IEEE quad carrier |
+| `f64` (IEEE binary64) | 1 / 11 / 52 | 64 | 1023 | $\pm 1.80 \times 10^{308}$ | IEEE Inf & qNaN | Unconditional default float (`zed-num`) |
+| `f32` (IEEE binary32) | 1 / 8 / 23 | 32 | 127 | $\pm 3.40 \times 10^{38}$ | IEEE Inf & qNaN | Core single-precision carrier |
+| `tf32` (`#tf32`, TensorFloat-32) | 1 / 8 / 10 | 32 (19 active) | 127 | Same as `f32` | IEEE Inf & qNaN (`0x3_fe00`) | Opt-in via `@approx(..., strategy: #tf32)`; never silently enabled on `f32` `matmul` |
+| `f16` (IEEE binary16) | 1 / 5 / 10 | 16 | 15 | $\pm 6.55 \times 10^4$ | IEEE Inf & qNaN | Core IEEE carrier (`zed-num::CanonF16`) |
+| `bf16` (bfloat16) | 1 / 8 / 7 | 16 | 127 | $\pm 3.39 \times 10^{38}$ | IEEE Inf & qNaN | Core carrier (`zed-num::CanonBf16`); AVX10.2 DAZ/FTZ guarded (§8.3) |
+| `f8e4m3` (`#fp8_e4m3`, IEEE binary8) | 1 / 4 / 3 | 8 | 7 | $\pm 240$ | IEEE Inf & qNaN (`0x7c`) | IEEE binary8 E4M3 **with infinities**; distinct from `f8e4m3fn` |
+| `f8e4m3fn` (OCP MX / Hopper-Blackwell) | 1 / 4 / 3 | 8 | 7 | $\pm 448$ | No Inf; `0x7f`/`0xff` = NaN | OCP MX v1.0 / NVIDIA E4M3FN (`AllOnesPayload`) |
+| `f8e4m3fnuz` (AMD CDNA3) | 1 / 4 / 3 | 8 | 8 | $\pm 240$ | No Inf, no `-0.0`; `0x80` = NaN | AMD CDNA3 (`MI300`) unsigned-zero carrier; never silently aliased to `f8e4m3`/`f8e4m3fn` |
+| `f8e5m2` (alias `bf8`, IEEE / OCP MX) | 1 / 5 / 2 | 8 | 15 | $\pm 57344$ | IEEE Inf & qNaN (`0x7e`) | IEEE / OCP MX v1.0 E5M2 (`MXFP8` with $k=32$, `e8m0`) |
+| `f8e5m2fnuz` (AMD CDNA3) | 1 / 5 / 2 | 8 | 16 | $\pm 57344$ | No Inf, no `-0.0`; `0x80` = NaN | AMD CDNA3 (`MI300`) unsigned-zero carrier; never silently aliased to `f8e5m2` |
+| `f6e2m3` (`MXFP6`) | 1 / 2 / 3 | 6 | 1 | $\pm 7.5$ ($\times 2^{\pm 127}$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($k=32$, `e8m0`, 6.25 eff. bits); packed via `pack_fp6_slice` |
+| `f6e3m2` (`MXFP6`) | 1 / 3 / 2 | 6 | 3 | $\pm 28$ ($\times 2^{\pm 127}$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($k=32$, `e8m0`, 6.25 eff. bits); wider exponent than `f6e2m3` |
+| `f4e2m1` (`MXFP4` / `NVFP4`) | 1 / 2 / 1 | 4 | 1 | $\pm 6$ (scaled w/ `e8m0` or `f8e4m3fn`+`f32`) | No Inf, no NaN (`None`) | OCP MX v1.0 ($k=32$, 4.25 bits) & Blackwell `NVFP4` ($k=16$, 4.50 bits); packed via `pack_fp4_slice` |
+| `e8m0` (OCP MX block scale) | 0 / 8 / 0 | 8 | 127 | $2^{-127}$ to $2^{127}$ | No Inf; `0xff` = NaN (`ScaleAllOnes0xFF`) | Pure-exponent unsigned shared block-scale carrier for `MXFP4`/`MXFP6`/`MXFP8` |
 
-**Static `storageOnly` carrier guard (normative):** Every quantized carrier in `Quant(...)` is classified statically as either **compute-capable** or **`storageOnly`**. Sub-byte and scale-only carriers (`#fp4_e2m1`, `#fp6_e2m3`, `#fp6_e3m2`, `#e8m0`, `#i1`, `#t1_58`, `#i2`, `#i4`) carry `storageOnly = true`: direct scalar/elementwise arithmetic (`+`, `-`, `*`, `/`) on `storageOnly` values is a static compile-time rejection offering explicit dequantization (`f32(x)`, `f16(x)`) or fused quantized `matmul`/dot lowering as repairs — preventing accidental slow scalar emulation or silent precision loss.
+**Static `storageOnly` carrier guard (normative):** Every quantized carrier in `Quant(...)` is classified statically as either **compute-capable** or **`storageOnly`**. Sub-byte and scale-only carriers (`f4e2m1`, `f6e2m3`, `f6e3m2`, `e8m0`, `i1`, `t1_58`, `i2`..`i7`, `u1`..`u7`) carry `storageOnly = true`: direct scalar/elementwise arithmetic (`+`, `-`, `*`, `/`) on `storageOnly` values is a static compile-time rejection offering explicit dequantization (`f32(x)`, `f16(x)`) or fused quantized `matmul`/dot lowering as repairs — preventing accidental slow scalar emulation or silent precision loss.
 
 **Non-core exotic formats:** Posits (Unum III) and Logarithmic Number Systems (LNS) lack mainstream CPU/GPU silicon and remain cleanly outside the core compiler carrier set as library / `#hdl` types.
 
@@ -381,6 +389,8 @@ h = hvp(loss);  // (w: [f64], v: [f64]) -> v.map(y -> y + y)
 ```
 
 **Non-differentiable kinks and ties (normative):** Comparisons and piecewise operations (`abs`, `min`, `max`, `floor`, integer casts) differentiate along the taken branch on every open neighborhood where that branch is invariant. Exactly at a kink or tie of differentiated values, the derivative returns `#notDifferentiable(at: site)` rather than silently picking an arbitrary one-sided subgradient.
+
+**Pure-Zed flagship ML reference libraries (`zed/lib/ml/`):** End-to-end pure, deterministic (`PortCaps = []`) reference libraries exercise Zed's tensor, quantization, autograd, and functional-transform semantics in `zed/lib/ml/llama/` (GGUF parsing, quantized weights, transformer inference, sampling), `zed/lib/ml/torch/` (tensors, reverse-mode autograd, neural layers, optimizers; `cprefix = "zedtorch"`), and `zed/lib/ml/jax/` (`vmap`, `scan`, `grad`, `value_and_grad`, RK4 ODE integrators, batched linear algebra; `cprefix = "zedjax"`).
 
 ### 9.4 Unified Functorial Dimensional-Unit Propagation
 

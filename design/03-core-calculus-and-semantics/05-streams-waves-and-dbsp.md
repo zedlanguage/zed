@@ -290,10 +290,19 @@ and accepts one signed batch per input port per call (empty batches allowed).
   committed state stays bit-identical to the last commit and the call can be
   retried.
 - **Shared arrangements and recursion:** a node consumed by several joins keeps
-  one shared arrangement. Mutable-edge `nested_fix` is a plan operator, so a
-  single atomic step can update seeds, edges, witnesses, and answers together.
-  Reachability carries a payload along each edge so derivation witnesses keep
-  data-level identity through cycles.
+  one shared arrangement. Mutable-edge `nested_fix` (`STREAM_NESTED_FIX`) is a
+  first-class plan operator, so a single atomic step can update seeds, edges,
+  witnesses, and answers together. Reachability carries a payload along each
+  edge so derivation witnesses keep data-level identity through cycles.
+- **Runtime handles and C-ABI entrypoints (`crates/zed-rt/`):** Long-lived
+  multi-output plans are instantiated as `DbspPlanHandle` values from compiled
+  `CompiledDbspPlan` specs (`dbsp_plan.rs`, `dbsp_plan_exec.rs`,
+  `dbsp_plan_ops.rs`, `dbsp_plan_spec.rs`) and exposed across the C-ABI in
+  `abi_dbsp_plan.rs` via `zed_rt_dbsp_plan_new`, `zed_rt_dbsp_plan_stage`,
+  `zed_rt_dbsp_plan_prepare`, `zed_rt_dbsp_plan_commit`,
+  `zed_rt_dbsp_plan_rollback`, `zed_rt_dbsp_plan_output`, and
+  `zed_rt_dbsp_plan_epoch`, alongside `zed_rt_dbsp_fix_step_reach_edges` for
+  simultaneous seed-and-edge 2D bilinear `nested_fix` waves.
 
 ### Incremental Bit-Identical Canonical-Tree Float Reductions
 
@@ -369,7 +378,7 @@ five crates cleanly:
 | `zed-zir` | First-class `Arrangement`, `Diff`, `Integrate`, `Delay(k)`, `EnterScope`, `LeaveScope`, `StreamJoin`, `StreamSemijoin`, and `AltNeu` multi-way delta join nodes with scope-alignment and positive-delay cycle validation |
 | `zed-opt` | Static `distinct` elision via injectivity witnesses, `Arrangement` CSE sharing, `Q -> Q^Δ` incremental circuit lifting, and builder fusion |
 | `zed-verify` | Independent tiny-TCB verification of `StreamFuseCert` and `TraceOrderCert` (Naiad `Δ(C) > 0` cycle acyclicity and balanced `EnterScope`/`LeaveScope` path summaries) |
-| `zed-rt` | Persistent PAM-tree `ZBatch<K, V>`, `i64` weights, augmented canonical-tree float accumulators, Naiad frontier/watermark tracker with scoped path summaries, version-pinned `StoreTxn` snapshots, and `@memoized` fact-address dirty-cone cache |
+| `zed-rt` | Persistent PAM-tree `ZBatch<K, V>`, `i64` weights, long-lived multi-output `DbspPlanHandle` with two-phase `prepare`/`commit`/`rollback` (`dbsp_plan*.rs`, `abi_dbsp_plan.rs`), 2D bilinear mutable-edge `nested_fix` (`dbsp_fix_reach.rs`, `dbsp_fix_runner.rs`), augmented canonical-tree float accumulators, Naiad frontier/watermark tracker with scoped path summaries, version-pinned `StoreTxn` snapshots, and `@memoized` fact-address dirty-cone cache |
 | `zed-driver` | Wave-stamped event recording, `zedc replay`, and permanent differential verification (`incremental == batch == kernel`) |
 
 ---

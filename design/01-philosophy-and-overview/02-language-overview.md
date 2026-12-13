@@ -266,9 +266,8 @@ s = v.serializeText;  // parseText(serializeText(v)) == v
 // 12 — Demand-pruned multi-output computation: unreferenced fields never execute.
 stats(data: [f64]) {
   n = f64(data::len);
-  mean = data.sum / n;
-  sd = (data.map(x -> (x - mean)^2).sum / n).sqrt;
-  return { mean:, sd: };
+  .mean = data.sum / n;
+  .sd = (data.map(x -> (x - mean)^2).sum / n).sqrt;
 }
 
 m = stats(xs).mean;  // sd subgraph is pruned statically
