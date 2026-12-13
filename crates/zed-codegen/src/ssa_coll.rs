@@ -11,8 +11,7 @@ use crate::abi_map::{
 };
 use crate::closure_gen::pack_words_to_slot;
 use crate::ssa_flat_vec::{
-    FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, emit_array_get_fast,
-    emit_array_len_fast, guard_step,
+    FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, emit_array_get_fast, emit_array_len_fast, guard_step,
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_prim_euclid::emit_atom_is_inline_word;
@@ -122,7 +121,7 @@ pub(crate) fn emit_tuple_get<M: Module>(
         .ok()
         .and_then(|i| i.checked_mul(16))
         .and_then(|o| o.checked_add(FLAT_DATA_OFF));
-    let Some(off) = byte_off else {
+    let Some(off) = byte_off.filter(|_| !dismantle_take) else {
         let (rt, rp) = emit_tuple_get_slow(fl, tt, tp, idx, dismantle_take);
         return unbox_owned_word(fl, out_repr, rt, rp);
     };
@@ -153,27 +152,13 @@ pub(crate) fn emit_tuple_get<M: Module>(
         .icmp_imm_u(IntCC::UnsignedGreaterThan, len, i64::from(idx));
     guard_step(&mut fl.builder, in_b, slow_blk);
 
-    if dismantle_take {
-        let rc = fl.builder.ins().load(types::I64, mf, tp, FLAT_RC_OFF);
-        let is_uniq = fl.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
-        guard_step(&mut fl.builder, is_uniq, slow_blk);
-        let et = fl.builder.ins().load(types::I64, mf, tp, off);
-        let ep = fl.builder.ins().load(types::I64, mf, tp, off + 8);
-        let zero = fl.builder.ins().iconst(types::I64, tag::UNIT as i64);
-        fl.builder.ins().store(mf, zero, tp, off);
-        fl.builder.ins().store(mf, zero, tp, off + 8);
-        fl.builder
-            .ins()
-            .jump(merge_blk, &[BlockArg::Value(et), BlockArg::Value(ep)]);
-    } else {
-        let et = fl.builder.ins().load(types::I64, mf, tp, off);
-        let ep = fl.builder.ins().load(types::I64, mf, tp, off + 8);
-        crate::ssa_stack_fast::emit_tuple_elem_inc_rc(fl, mf, et, ep, merge_blk);
-    }
+    let et = fl.builder.ins().load(types::I64, mf, tp, off);
+    let ep = fl.builder.ins().load(types::I64, mf, tp, off + 8);
+    crate::ssa_stack_fast::emit_tuple_elem_inc_rc(fl, mf, et, ep, merge_blk);
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (st, sp) = emit_tuple_get_slow(fl, tt, tp, idx, dismantle_take);
+    let (st, sp) = emit_tuple_get_slow(fl, tt, tp, idx, false);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
@@ -406,25 +391,13 @@ pub(crate) fn emit_record_make<M: Module>(
     SsaVal::Word(res[0], res[1])
 }
 
-pub(crate) fn emit_record_get<M: Module>(
+pub(crate) fn emit_record_get_slow<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    inputs: &[ValueId],
+    rt: Value,
+    rp: Value,
     field_id: u32,
-    out_repr: ValRepr,
     dismantle_take: bool,
-) -> SsaVal {
-    let rec_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
-    let (rt, rp) = box_to_word(&mut fl.builder, rec_val);
-    if let Some(fast) = crate::ssa_str_fast::try_emit_record_get_fast(
-        fl,
-        rt,
-        rp,
-        field_id,
-        out_repr,
-        dismantle_take,
-    ) {
-        return fast;
-    }
+) -> (Value, Value) {
     let fid = fl.builder.ins().iconst(types::I32, i64::from(field_id));
     let atoms_ptr = fl.atoms_ptr_val();
     let sym = if dismantle_take {
@@ -437,23 +410,28 @@ pub(crate) fn emit_record_get<M: Module>(
         .builder
         .ins()
         .call(callee, &[fl.ctx_val, atoms_ptr, rt, rp, fid]);
-    let (ot, op) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
-    unbox_owned_word(fl, out_repr, ot, op)
+    let r = fl.builder.inst_results(call);
+    (r[0], r[1])
 }
 
-pub(crate) fn emit_record_with<M: Module>(
+pub(crate) fn emit_record_get<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
     field_id: u32,
     out_repr: ValRepr,
+    dismantle_take: bool,
 ) -> SsaVal {
-    let base_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
-    let new_val = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
-    let (bt, bp) = box_to_word(&mut fl.builder, base_val);
-    let (vt, vp) = box_to_word(&mut fl.builder, new_val);
+    crate::ssa_flat_mut::emit_record_get_fast(fl, inputs, field_id, out_repr, dismantle_take)
+}
+
+pub(crate) fn emit_record_with_slow<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    bt: Value,
+    bp: Value,
+    field_id: u32,
+    vt: Value,
+    vp: Value,
+) -> (Value, Value) {
     let fid = fl.builder.ins().iconst(types::I32, i64::from(field_id));
     let atoms_ptr = fl.atoms_ptr_val();
     let callee = fl
@@ -464,9 +442,15 @@ pub(crate) fn emit_record_with<M: Module>(
         .builder
         .ins()
         .call(callee, &[fl.ctx_val, atoms_ptr, bt, bp, fid, vt, vp]);
-    let (ot, op) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
-    unbox_owned_word(fl, out_repr, ot, op)
+    let r = fl.builder.inst_results(call);
+    (r[0], r[1])
+}
+
+pub(crate) fn emit_record_with<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    field_id: u32,
+    out_repr: ValRepr,
+) -> SsaVal {
+    crate::ssa_flat_mut::emit_record_with_fast(fl, inputs, field_id, out_repr)
 }

@@ -204,12 +204,7 @@ pub(crate) fn emit_rc_ops<M: Module>(
     for &op in ops {
         match op {
             _ if crate::scalar_ret_lower::is_scalar_pair_rc_op(fl, op) => {}
-            RcOp::Dup(vid) => {
-                let val = fl.val(vid);
-                let (wt, wp) = box_to_word(&mut fl.builder, val);
-                let sym = fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, vid);
-                crate::ssa_prim_euclid::emit_heap_guarded_rc_call(fl, sym, wt, wp);
-            }
+            RcOp::Dup(vid) => crate::ssa_flat_mut::emit_inline_rc_inc(fl, vid),
             RcOp::Drop(vid) => emit_guarded_drop(fl, rid, vid),
             RcOp::DropResidual { agg, .. } => emit_unconditional_dec_rc(fl, agg),
             RcOp::TryReuse { from, .. } if active_reuse != Some(from) => {

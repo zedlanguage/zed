@@ -124,6 +124,7 @@ mod ssa_entry;
 mod ssa_fast_div;
 mod ssa_flat_else;
 mod ssa_flat_licm;
+mod ssa_flat_mut;
 mod ssa_flat_vec;
 pub mod ssa_gen;
 mod ssa_loop_prealloc;

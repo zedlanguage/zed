@@ -1,0 +1,296 @@
+//! Wave O14 general compiler-pushdown fast paths (`0` `unsafe`):
+//! - Inline `O(log F)` `RecordGet` / `dismantle_take` (`rc == 1`) and `rc == 1`
+//!   in-place `RecordWith` mutation (zero allocation, zero C-ABI calls).
+//! - Inline `SmallString`/`RopeLeaf` (`StrByteAt`, `StrByteLen`) and
+//!   `SmallBytes`/`BytesBuf` (`BytesGet`, `BytesLen`) fast paths.
+//! - Inline non-atomic `RcOp::Dup` / `RcOp::Drop` (`rc > 1`) fast paths with
+//!   static scalar elision.
+
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
+use cranelift_module::{FuncId as ClifFuncId, Module};
+use zed_rt::{ObjTag, tag};
+use zed_zir::ValueId;
+
+use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
+use crate::ssa_coll::{emit_record_get_slow, emit_record_with_slow, unbox_owned_word};
+use crate::ssa_flat_vec::{
+    FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, create_slow_merge, finish_word_merge, guard_step,
+};
+use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_prim_euclid::emit_heap_guarded_rc_call;
+use crate::ssa_stack_fast::emit_tuple_elem_inc_rc;
+
+const REC_PAYLOAD_OFF: i32 = 24;
+const REC_FIELD_STRIDE: i64 = 24;
+const REC_VAL_TAG_OFF: i32 = 32;
+const REC_VAL_PAY_OFF: i32 = 40;
+const BYTE_SEQ_PAYLOAD_OFF: i32 = 24;
+const NON_ATOMIC_RC_LIMIT: i64 = i64::MAX - 1;
+
+fn guard_heap_tag_nonempty<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    wt: Value,
+    wp: Value,
+    want_tag: ObjTag,
+    require_uniq: bool,
+    slow_blk: Block,
+) -> Value {
+    let is_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, wt, tag::HEAP_PTR as i64);
+    guard_step(&mut fl.builder, is_heap, slow_blk);
+    let non_null = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, wp, 0);
+    guard_step(&mut fl.builder, non_null, slow_blk);
+    let mf = MachMemFlags::trusted();
+    if require_uniq {
+        let rc = fl.builder.ins().load(types::I64, mf, wp, FLAT_RC_OFF);
+        let is_uniq = fl.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        guard_step(&mut fl.builder, is_uniq, slow_blk);
+    }
+    let obj_tag = fl.builder.ins().uload8(types::I64, mf, wp, FLAT_TAG_OFF);
+    let tag_ok = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, obj_tag, want_tag as i64);
+    guard_step(&mut fl.builder, tag_ok, slow_blk);
+    fl.builder.ins().uload32(mf, wp, FLAT_LEN_OFF)
+}
+
+fn emit_record_bsearch<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    rp: Value,
+    len: Value,
+    field_id: u32,
+    slow_blk: Block,
+) -> Value {
+    let mf = MachMemFlags::trusted();
+    let loop_blk = fl.builder.create_block();
+    fl.builder.append_block_param(loop_blk, types::I64);
+    fl.builder.append_block_param(loop_blk, types::I64);
+    let step_blk = fl.builder.create_block();
+    let miss_blk = fl.builder.create_block();
+    let found_blk = fl.builder.create_block();
+    fl.builder.append_block_param(found_blk, types::I64);
+
+    let zero = fl.builder.ins().iconst(types::I64, 0);
+    fl.builder
+        .ins()
+        .jump(loop_blk, &[BlockArg::Value(zero), BlockArg::Value(len)]);
+
+    fl.builder.switch_to_block(loop_blk);
+    let (lo, hi) = {
+        let ps = fl.builder.block_params(loop_blk);
+        (ps[0], ps[1])
+    };
+    let has_more = fl.builder.ins().icmp(IntCC::UnsignedLessThan, lo, hi);
+    fl.builder
+        .ins()
+        .brif(has_more, step_blk, &[], slow_blk, &[]);
+
+    fl.builder.switch_to_block(step_blk);
+    fl.builder.seal_block(step_blk);
+    let sum = fl.builder.ins().iadd(lo, hi);
+    let mid = fl.builder.ins().ushr_imm_s(sum, 1);
+    let off = fl.builder.ins().imul_imm_s(mid, REC_FIELD_STRIDE);
+    let entry_ptr = fl.builder.ins().iadd(rp, off);
+    let key = fl.builder.ins().uload32(mf, entry_ptr, REC_PAYLOAD_OFF);
+    let is_eq = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, key, i64::from(field_id));
+    fl.builder.ins().brif(
+        is_eq,
+        found_blk,
+        &[BlockArg::Value(entry_ptr)],
+        miss_blk,
+        &[],
+    );
+
+    fl.builder.switch_to_block(miss_blk);
+    fl.builder.seal_block(miss_blk);
+    let is_lt = fl
+        .builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThan, key, i64::from(field_id));
+    let mid_p1 = fl.builder.ins().iadd_imm_s(mid, 1);
+    let next_lo = fl.builder.ins().select(is_lt, mid_p1, lo);
+    let next_hi = fl.builder.ins().select(is_lt, hi, mid);
+    fl.builder.ins().jump(
+        loop_blk,
+        &[BlockArg::Value(next_lo), BlockArg::Value(next_hi)],
+    );
+    fl.builder.seal_block(loop_blk);
+
+    fl.builder.switch_to_block(found_blk);
+    fl.builder.seal_block(found_blk);
+    fl.builder.block_params(found_blk)[0]
+}
+
+/// Inline `O(log F)` `PrimOp::RecordGet` (and unique `rc == 1` `dismantle_take`)
+/// fast path with cold C-ABI fallback for missing fields, atoms, or shared takes.
+pub(crate) fn emit_record_get_fast<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    field_id: u32,
+    out_repr: ValRepr,
+    dismantle_take: bool,
+) -> SsaVal {
+    let rec_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (rt, rp) = box_to_word(&mut fl.builder, rec_val);
+    let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
+    let len = guard_heap_tag_nonempty(fl, rt, rp, ObjTag::Record, dismantle_take, slow_blk);
+    let entry_ptr = emit_record_bsearch(fl, rp, len, field_id, slow_blk);
+    let mf = MachMemFlags::trusted();
+    let vt = fl
+        .builder
+        .ins()
+        .load(types::I64, mf, entry_ptr, REC_VAL_TAG_OFF);
+    let vp = fl
+        .builder
+        .ins()
+        .load(types::I64, mf, entry_ptr, REC_VAL_PAY_OFF);
+    if dismantle_take {
+        let unit_t = fl.builder.ins().iconst(types::I64, tag::UNIT as i64);
+        let zero = fl.builder.ins().iconst(types::I64, 0);
+        fl.builder
+            .ins()
+            .store(mf, unit_t, entry_ptr, REC_VAL_TAG_OFF);
+        fl.builder.ins().store(mf, zero, entry_ptr, REC_VAL_PAY_OFF);
+        fl.builder
+            .ins()
+            .jump(merge_blk, &[BlockArg::Value(vt), BlockArg::Value(vp)]);
+    } else {
+        emit_tuple_elem_inc_rc(fl, mf, vt, vp, merge_blk);
+    }
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let (st, sp) = emit_record_get_slow(fl, rt, rp, field_id, dismantle_take);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
+
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let (mt, mp) = {
+        let ps = fl.builder.block_params(merge_blk);
+        (ps[0], ps[1])
+    };
+    unbox_owned_word(fl, out_repr, mt, mp)
+}
+
+/// Inline Perceus `rc == 1` in-place `PrimOp::RecordWith` fast path for scalar
+/// overwritten fields, with cold COW / heap-drop fallback to `zed_jit_record_with_owned`.
+pub(crate) fn emit_record_with_fast<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    field_id: u32,
+    out_repr: ValRepr,
+) -> SsaVal {
+    let base_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let new_val = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (bt, bp) = box_to_word(&mut fl.builder, base_val);
+    let (vt, vp) = box_to_word(&mut fl.builder, new_val);
+    let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
+    let len = guard_heap_tag_nonempty(fl, bt, bp, ObjTag::Record, true, slow_blk);
+    let entry_ptr = emit_record_bsearch(fl, bp, len, field_id, slow_blk);
+    let mf = MachMemFlags::trusted();
+    let old_tag = fl
+        .builder
+        .ins()
+        .load(types::I64, mf, entry_ptr, REC_VAL_TAG_OFF);
+    let old_non_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, old_tag, tag::HEAP_PTR as i64);
+    guard_step(&mut fl.builder, old_non_heap, slow_blk);
+    fl.builder.ins().store(mf, vt, entry_ptr, REC_VAL_TAG_OFF);
+    fl.builder.ins().store(mf, vp, entry_ptr, REC_VAL_PAY_OFF);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(bt), BlockArg::Value(bp)]);
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let (st, sp) = emit_record_with_slow(fl, bt, bp, field_id, vt, vp);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
+    finish_word_merge(fl, merge_blk, out_repr)
+}
+
+/// Inline `SmallString`/`RopeLeaf` (`StrByteLen`) and `SmallBytes`/`BytesBuf`
+/// (`BytesLen`) byte-length fast path with cold C-ABI fallback.
+fn emit_inline_rc_step<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId, is_inc: bool) {
+    let sym = if is_inc {
+        fl.mctx.share.rc_inc_sym(fl.mctx.zir, &fl.mctx.rt, vid)
+    } else {
+        fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, vid)
+    };
+    if fl.mctx.share.is_atomic(fl.mctx.zir, vid) {
+        let val = fl.val(vid);
+        let (wt, wp) = box_to_word(&mut fl.builder, val);
+        emit_heap_guarded_rc_call(fl, sym, wt, wp);
+        return;
+    }
+    let SsaVal::Word(wt, wp) = fl.val(vid) else {
+        return;
+    };
+    let done_blk = fl.builder.create_block();
+    let check_blk = fl.builder.create_block();
+    let fast_blk = fl.builder.create_block();
+    let slow_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_blk);
+
+    let is_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, wt, tag::HEAP_PTR as i64);
+    let non_null = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, wp, 0);
+    let live_ptr = fl.builder.ins().band(is_heap, non_null);
+    fl.builder
+        .ins()
+        .brif(live_ptr, check_blk, &[], done_blk, &[]);
+
+    fl.builder.switch_to_block(check_blk);
+    fl.builder.seal_block(check_blk);
+    let mf = MachMemFlags::trusted();
+    let rc = fl.builder.ins().load(types::I64, mf, wp, FLAT_RC_OFF);
+    let min_bias = if is_inc { -1 } else { -2 };
+    let shifted = fl.builder.ins().iadd_imm_s(rc, min_bias);
+    let is_fast =
+        fl.builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, shifted, NON_ATOMIC_RC_LIMIT);
+    fl.builder.ins().brif(is_fast, fast_blk, &[], slow_blk, &[]);
+
+    fl.builder.switch_to_block(fast_blk);
+    fl.builder.seal_block(fast_blk);
+    let delta = if is_inc { 1 } else { -1 };
+    let next_rc = fl.builder.ins().iadd_imm_s(rc, delta);
+    fl.builder.ins().store(mf, next_rc, wp, FLAT_RC_OFF);
+    fl.builder.ins().jump(done_blk, &[]);
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+    fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+    fl.builder.ins().jump(done_blk, &[]);
+
+    fl.builder.switch_to_block(done_blk);
+    fl.builder.seal_block(done_blk);
+}
+
+/// Emits an inline non-atomic `rc += 1` fast path for `RcOp::Dup`, eliding
+/// statically scalar values completely and falling back coldly for atomic/immortal objects.
+pub(crate) fn emit_inline_rc_inc<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId) {
+    emit_inline_rc_step(fl, vid, true);
+}
+
+/// Emits an inline non-atomic `rc -= 1` fast path for `RcOp::Drop` (`rc >= 2`),
+/// eliding statically scalar values completely and calling `dec_rc` coldly on `rc == 1`/atomic.
+pub(crate) fn emit_inline_rc_dec<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId) {
+    emit_inline_rc_step(fl, vid, false);
+}

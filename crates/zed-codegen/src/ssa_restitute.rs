@@ -13,7 +13,7 @@ use zed_intern::SymId;
 use zed_zir::{ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word};
+use crate::abi_map::{SsaVal, ValRepr};
 use crate::intrinsics::define_func_with_tier_isa;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_entry::{
@@ -492,8 +492,5 @@ pub(crate) fn emit_maybe_masked_dec_rc<M: Module>(
 
 /// Emits an RC decrement on `vid` guarded by `wt == tag::HEAP_PTR` (atomic or non-atomic per `SharePlan`).
 pub(crate) fn emit_unconditional_dec_rc<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId) {
-    let val = fl.val(vid);
-    let (wt, wp) = box_to_word(&mut fl.builder, val);
-    let sym = fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, vid);
-    crate::ssa_prim_euclid::emit_heap_guarded_rc_call(fl, sym, wt, wp);
+    crate::ssa_flat_mut::emit_inline_rc_dec(fl, vid);
 }

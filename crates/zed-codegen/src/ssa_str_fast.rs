@@ -1,5 +1,4 @@
 //! Inline Cranelift SSA fast paths for `Utf8String` byte inspection (`StrByteLen`,
-//! `StrByteAt`), `AtomIs`, and flat `ObjTag::Record` 2-slot field reads (`Wave O6`).
 
 #![forbid(unsafe_code)]
 
@@ -13,18 +12,11 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::ssa_coll::unbox_owned_word;
 use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_prim_small_int::SMALL_INT_NONLOOP_MAX_FUNCS;
-
-const RECORD_SLOT_BYTES: i32 = 24;
-const RECORD_VAL_TAG_OFF: i32 = 8;
-const RECORD_VAL_PAY_OFF: i32 = 16;
 
 const _: () = {
     assert!(ObjTag::RopeLeaf as u64 == 2);
-    assert!(ObjTag::Record as u64 == 8);
     assert!(tag::SMALL_STR == 6);
     assert!(SMALL_INLINE_CAP == 14);
-    assert!(std::mem::size_of::<zed_rt::RecordField>() == RECORD_SLOT_BYTES as usize);
 };
 
 /// Emits `PrimOp::StrByteLen` with inline zero-call fast paths for `SmallString`
@@ -209,134 +201,6 @@ fn finish_str_byte_at_slow<M: Module>(
     finish_word_merge_owned(fl, merge_blk, out_repr)
 }
 
-/// Returns `true` when `(in_loop, func_count, dismantle_take)` qualifies for inline
-/// 2-slot `ObjTag::Record` field-load lowering.
-#[must_use]
-pub(crate) const fn record_get_fast_eligible(
-    in_loop: bool,
-    func_count: usize,
-    dismantle_take: bool,
-) -> bool {
-    !dismantle_take && (in_loop || func_count <= SMALL_INT_NONLOOP_MAX_FUNCS)
-}
-
-/// Emits an inline 2-slot `ObjTag::Record` field read fast path when inside a loop
-/// (or in small modules `<= 32` functions), falling back to `zed_jit_record_get`.
-pub(crate) fn try_emit_record_get_fast<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    rt: Value,
-    rp: Value,
-    field_id: u32,
-    out_repr: ValRepr,
-    dismantle_take: bool,
-) -> Option<SsaVal> {
-    let in_loop = fl.mctx.ext.theta_depth > 0;
-    if !record_get_fast_eligible(in_loop, fl.mctx.zir.funcs.len(), dismantle_take) {
-        return None;
-    }
-    let (slow_blk, merge_blk) = create_word_slow_merge(fl);
-    let is_heap = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, rt, tag::HEAP_PTR as i64);
-    guard_step(&mut fl.builder, is_heap, slow_blk);
-    let mf = MachMemFlags::trusted();
-    let otag = fl.builder.ins().uload8(types::I64, mf, rp, FLAT_TAG_OFF);
-    let is_rec = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, otag, ObjTag::Record as i64);
-    guard_step(&mut fl.builder, is_rec, slow_blk);
-    let rlen = fl.builder.ins().uload32(mf, rp, FLAT_LEN_OFF);
-
-    // Probe sorted slot 0 and slot 1 (covers 1-2 field structs like ByteSpan/HttpHeaderSpan).
-    let slot0_ok = fl
-        .builder
-        .ins()
-        .icmp_imm_u(IntCC::UnsignedGreaterThan, rlen, 0);
-    guard_step(&mut fl.builder, slot0_ok, slow_blk);
-    let k0 = fl.builder.ins().uload32(mf, rp, FLAT_DATA_OFF);
-    let hit0 = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, k0, i64::from(field_id));
-    let hit0_blk = fl.builder.create_block();
-    let try1_blk = fl.builder.create_block();
-    fl.builder.ins().brif(hit0, hit0_blk, &[], try1_blk, &[]);
-
-    fl.builder.switch_to_block(hit0_blk);
-    fl.builder.seal_block(hit0_blk);
-    emit_record_slot_load(fl, mf, rp, FLAT_DATA_OFF, merge_blk);
-
-    fl.builder.switch_to_block(try1_blk);
-    fl.builder.seal_block(try1_blk);
-    let slot1_ok = fl
-        .builder
-        .ins()
-        .icmp_imm_u(IntCC::UnsignedGreaterThan, rlen, 1);
-    guard_step(&mut fl.builder, slot1_ok, slow_blk);
-    let k1 = fl
-        .builder
-        .ins()
-        .uload32(mf, rp, FLAT_DATA_OFF + RECORD_SLOT_BYTES);
-    let hit1 = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, k1, i64::from(field_id));
-    guard_step(&mut fl.builder, hit1, slow_blk);
-    emit_record_slot_load(fl, mf, rp, FLAT_DATA_OFF + RECORD_SLOT_BYTES, merge_blk);
-
-    emit_record_get_slow(fl, rt, rp, field_id, slow_blk, merge_blk);
-    Some(finish_word_merge_owned(fl, merge_blk, out_repr))
-}
-
-fn emit_record_slot_load<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    mf: MachMemFlags,
-    rp: Value,
-    slot_off: i32,
-    merge_blk: Block,
-) {
-    let et = fl
-        .builder
-        .ins()
-        .load(types::I64, mf, rp, slot_off + RECORD_VAL_TAG_OFF);
-    let ep = fl
-        .builder
-        .ins()
-        .load(types::I64, mf, rp, slot_off + RECORD_VAL_PAY_OFF);
-    crate::ssa_stack_fast::emit_tuple_elem_inc_rc(fl, mf, et, ep, merge_blk);
-}
-
-fn emit_record_get_slow<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    rt: Value,
-    rp: Value,
-    field_id: u32,
-    slow_blk: Block,
-    merge_blk: Block,
-) {
-    fl.builder.switch_to_block(slow_blk);
-    fl.builder.seal_block(slow_blk);
-    let fid = fl.builder.ins().iconst(types::I32, i64::from(field_id));
-    let atoms_ptr = fl.atoms_ptr_val();
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.record_get, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(callee, &[fl.ctx_val, atoms_ptr, rt, rp, fid]);
-    let (ot, op) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(ot), BlockArg::Value(op)]);
-}
-
 fn create_word_slow_merge<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>) -> (Block, Block) {
     let slow_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
@@ -388,27 +252,4 @@ fn emit_small_str_byte_at<M: Module>(
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(it1), BlockArg::Value(sbyte)]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn record_get_eligibility_matches_loop_and_size_budget() {
-        assert!(record_get_fast_eligible(true, 1000, false));
-        assert!(record_get_fast_eligible(false, 1, false));
-        assert!(record_get_fast_eligible(
-            false,
-            SMALL_INT_NONLOOP_MAX_FUNCS,
-            false
-        ));
-        assert!(!record_get_fast_eligible(
-            false,
-            SMALL_INT_NONLOOP_MAX_FUNCS + 1,
-            false
-        ));
-        assert!(!record_get_fast_eligible(true, 1, true));
-        assert!(!record_get_fast_eligible(false, 1, true));
-    }
 }

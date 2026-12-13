@@ -158,7 +158,10 @@ pub(crate) fn jump_ssa(b: &mut FunctionBuilder<'_>, dst: Block, val: SsaVal) {
     b.ins().jump(dst, &args);
 }
 
-fn create_slow_merge<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, repr: ValRepr) -> (Block, Block) {
+pub(crate) fn create_slow_merge<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    repr: ValRepr,
+) -> (Block, Block) {
     let slow_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
@@ -185,7 +188,7 @@ fn finish_merge_val<M: Module>(
     }
 }
 
-fn finish_word_merge<M: Module>(
+pub(crate) fn finish_word_merge<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     merge_blk: Block,
     out_repr: ValRepr,

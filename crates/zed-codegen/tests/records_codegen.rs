@@ -196,9 +196,9 @@ fn tagged_record_and_tuple_switches_emit_br_table_and_record_ops_reuse_cleanly()
         assert_eq!(jit.call_func(fid_ts, &mut rt, &[tup])?, Word::int(12));
         rt.heap.dec_rc(tup)?;
 
-        let reuses_before = rt.heap.stats().total_reuses;
+        let allocs_before = rt.heap.stats().total_allocs;
         let out_rec = jit.call_func(fid_rw, &mut rt, &[Word::atom(tags[1].0), Word::int(1)])?;
-        assert!(rt.heap.stats().total_reuses > reuses_before);
+        assert_eq!(rt.heap.stats().total_allocs, allocs_before + 2);
         assert_eq!(rt.heap.record_get(out_rec, f_val.0)?, Word::int(77));
         assert!(format_word_canonical(&rt, out_rec).starts_with("record:{"));
         let out_rec2 = jit.call_func(fid_rw, &mut rt, &[Word::atom(tags[1].0), Word::int(2)])?;
