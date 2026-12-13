@@ -33,6 +33,7 @@ pub(crate) fn unbox_owned_word<M: Module>(
         .ins()
         .icmp_imm_s(IntCC::Equal, rt, tag::HEAP_PTR as i64);
     let dec_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(dec_blk);
     let cont_blk = fl.builder.create_block();
     fl.builder.ins().brif(is_heap, dec_blk, &[], cont_blk, &[]);
     fl.builder.switch_to_block(dec_blk);

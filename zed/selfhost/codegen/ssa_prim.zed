@@ -31,6 +31,15 @@ import codegen.ssa_coll.{
   emit_word_seq_alloc,
 };
 
+import codegen.ssa_fast_div.{
+  emit_const_euclid_div_ir,
+  emit_const_euclid_mod_ir,
+  emit_i64_mul_const_ir,
+  emit_inline_euclid_div_ir,
+  emit_inline_euclid_mod_ir,
+  find_ir_const_i64,
+};
+
 import codegen.ssa_restitute_ops.{has_dismantle_take};
 
 import intern.interner.{sym_id};
@@ -189,46 +198,6 @@ emit_const(f: IrFunc, zir: ZirModule, ctx_reg: int, atoms_reg: int, cid: ConstId
   }
 }
 
-/// Emits branchless inline Euclidean `i64` division (`sdiv` + shift-mask Euclidean adjustment).
-///
-/// Mirrors `crates/zed-codegen/src/ssa_prim_euclid.rs::emit_inline_euclid_div` 1-to-1.
-///
-/// ## Params
-/// - [f]: Function builder.
-/// - [a_reg]: Dividend `i64` register.
-/// - [b_reg]: Proven non-zero, non-overflowing divisor `i64` register.
-///
-/// ## Returns
-/// Pair `(updated_func, quotient_reg)`.
-local emit_inline_euclid_div_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, int) {
-  (f1, q) = ir_emit1(f, "sdiv", #i64, [a_reg, b_reg], 0, "");
-  (f1b, qb) = ir_emit1(f1, "imul", #i64, [q, b_reg], 0, "");
-  (f2, r) = ir_emit1(f1b, "isub", #i64, [a_reg, qb], 0, "");
-  (f3, r_mask) = ir_emit1(f2, "sshr_imm", #i64, [r], 63, "");
-  (f4, b_sign) = ir_emit1(f3, "sshr_imm", #i64, [b_reg], 63, "");
-  (f5, x) = ir_emit1(f4, "bxor", #i64, [r_mask, b_sign], 0, "");
-  (f6, adj) = ir_emit1(f5, "isub", #i64, [x, b_sign], 0, "");
-  ir_emit1(f6, "iadd", #i64, [q, adj], 0, "")
-}
-
-/// Emits branchless inline positive Euclidean `i64` modulo (`srem` + shift-mask positive adjustment).
-///
-/// Mirrors `crates/zed-codegen/src/ssa_prim_euclid.rs::emit_inline_euclid_mod_pos` 1-to-1.
-///
-/// ## Params
-/// - [f]: Function builder.
-/// - [a_reg]: Dividend `i64` register.
-/// - [b_reg]: Proven positive divisor `i64` register (`b >= 1`).
-///
-/// ## Returns
-/// Pair `(updated_func, remainder_reg)`.
-local emit_inline_euclid_mod_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, int) {
-  (f1, r) = ir_emit1(f, "srem", #i64, [a_reg, b_reg], 0, "");
-  (f2, r_mask) = ir_emit1(f1, "sshr_imm", #i64, [r], 63, "");
-  (f3, adj) = ir_emit1(f2, "band", #i64, [r_mask, b_reg], 0, "");
-  ir_emit1(f3, "iadd", #i64, [r, adj], 0, "")
-}
-
 /// Emits unboxed signed `i64` arithmetic/comparison when overflow/div-by-zero checks are proved safe.
 ///
 /// ## Params
@@ -248,32 +217,71 @@ local try_unboxed_i64_bin(
   b_reg: int,
   nopt: NodeOptInfo,
   out_repr: ValRepr,
-) -> #none | #some((IrFunc, SsaVal)) = match op {
-  (#add | #sub | #mul) -> if nopt.elide_overflow {
-    mnem = match op { #add -> "iadd", #sub -> "isub", #mul -> "imul" };
-    (f1, r) = ir_emit1(f, mnem, #i64, [a_reg, b_reg], 0, "");
-    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
-  } else { #none },
-  #div -> if nopt.elide_div_zero && nopt.elide_overflow {
-    (f1, r) = emit_inline_euclid_div_ir(f, a_reg, b_reg);
-    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
-  } else { #none },
-  #mod -> if nopt.elide_div_zero {
-    (f1, r) = emit_inline_euclid_mod_ir(f, a_reg, b_reg);
-    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
-  } else { #none },
-  (#eq | #ne | #lt | #le | #gt | #ge) -> {
-    cc = match op { #eq -> "eq", #ne -> "ne", #lt -> "slt", #le -> "sle", #gt -> "sgt", #ge -> "sge" };
-    (f1, b) = ir_emit1(f, "icmp", #i8, [a_reg, b_reg], 0, cc);
-    #some(convert_repr_ir(f1, #boolReg(b), out_repr))
-  },
-  (#bitAnd | #bitOr | #bitXor) -> {
-    mnem = match op { #bitAnd -> "band", #bitOr -> "bor", #bitXor -> "bxor" };
-    (f1, r) = ir_emit1(f, mnem, #i64, [a_reg, b_reg], 0, "");
-    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
-  },
-  _ -> #none,
-};
+) -> #none | #some((IrFunc, SsaVal)) {
+  ca = find_ir_const_i64(f, a_reg);
+  cb = find_ir_const_i64(f, b_reg);
+  match op {
+    #add -> if nopt.elide_overflow {
+      (f1, r) = if cb == #some(0) { (f, a_reg) } else if ca == #some(0) { (f, b_reg) } else {
+        ir_emit1(f, "iadd", #i64, [a_reg, b_reg], 0, "")
+      };
+      #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+    } else { #none },
+    #sub -> if nopt.elide_overflow {
+      (f1, r) = if cb == #some(0) { (f, a_reg) } else { ir_emit1(f, "isub", #i64, [a_reg, b_reg], 0, "") };
+      #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+    } else { #none },
+    #mul -> if nopt.elide_overflow {
+      (f1, r) = match cb {
+        #some(c) -> emit_i64_mul_const_ir(f, a_reg, c),
+        #none -> match ca {
+          #some(c) -> emit_i64_mul_const_ir(f, b_reg, c),
+          #none -> ir_emit1(f, "imul", #i64, [a_reg, b_reg], 0, ""),
+        },
+      };
+      #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+    } else { #none },
+    #div -> {
+      fast_d = match cb {
+        #some(d) -> if d > 0 || d == -1 && nopt.elide_overflow {
+          emit_const_euclid_div_ir(f, a_reg, d)
+        } else { #none },
+        #none -> #none,
+      };
+      match fast_d {
+        #some((f1, r)) -> #some(convert_repr_ir(f1, #i64Reg(r), out_repr)),
+        #none -> if nopt.elide_div_zero && nopt.elide_overflow {
+          (f1, r) = emit_inline_euclid_div_ir(f, a_reg, b_reg);
+          #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+        } else { #none },
+      }
+    },
+    #mod -> {
+      fast_m = match cb {
+        #some(d) -> if d > 0 { emit_const_euclid_mod_ir(f, a_reg, d) } else { #none },
+        #none -> #none,
+      };
+      match fast_m {
+        #some((f1, r)) -> #some(convert_repr_ir(f1, #i64Reg(r), out_repr)),
+        #none -> if nopt.elide_div_zero {
+          (f1, r) = emit_inline_euclid_mod_ir(f, a_reg, b_reg);
+          #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+        } else { #none },
+      }
+    },
+    (#eq | #ne | #lt | #le | #gt | #ge) -> {
+      cc = match op { #eq -> "eq", #ne -> "ne", #lt -> "slt", #le -> "sle", #gt -> "sgt", #ge -> "sge" };
+      (f1, b) = ir_emit1(f, "icmp", #i8, [a_reg, b_reg], 0, cc);
+      #some(convert_repr_ir(f1, #boolReg(b), out_repr))
+    },
+    (#bitAnd | #bitOr | #bitXor) -> {
+      mnem = match op { #bitAnd -> "band", #bitOr -> "bor", #bitXor -> "bxor" };
+      (f1, r) = ir_emit1(f, mnem, #i64, [a_reg, b_reg], 0, "");
+      #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+    },
+    _ -> #none,
+  }
+}
 
 /// Emits unboxed IEEE `f32`/`f64` binary arithmetic/comparison (boundary-only NaN canonicalization).
 local try_unboxed_float_bin(

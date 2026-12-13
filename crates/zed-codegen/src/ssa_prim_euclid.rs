@@ -8,6 +8,8 @@ use zed_rt::{ObjTag, Word, tag};
 use zed_zir::{ConstVal, NodeKind, PrimOp, ValueId, ValueOrigin};
 
 use crate::abi_map::SsaVal;
+use crate::proof_opts::NodeOptInfo;
+use crate::ssa_fast_div::{emit_const_euclid_div, emit_const_euclid_mod_pos};
 use crate::ssa_flat_vec::{FLAT_LEN_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
 
@@ -82,6 +84,8 @@ pub(crate) fn emit_guarded_euclid_div<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     a: Value,
     b: Value,
+    const_b: Option<i64>,
+    a_nonneg: bool,
     elide_div_zero: bool,
     elide_overflow: bool,
 ) -> SsaVal {
@@ -92,6 +96,7 @@ pub(crate) fn emit_guarded_euclid_div<M: Module>(
 
     if !elide_div_zero {
         let err_blk = fl.builder.create_block();
+        fl.builder.set_cold_block(err_blk);
         let next_blk = if elide_overflow {
             ok_blk
         } else {
@@ -117,6 +122,7 @@ pub(crate) fn emit_guarded_euclid_div<M: Module>(
 
     if !elide_overflow {
         let ovf_blk = fl.builder.create_block();
+        fl.builder.set_cold_block(ovf_blk);
         let is_min = fl.builder.ins().icmp_imm_s(IntCC::Equal, a, i64::MIN);
         let is_neg1 = fl.builder.ins().icmp_imm_s(IntCC::Equal, b, -1);
         let is_ovf = fl.builder.ins().band(is_min, is_neg1);
@@ -143,7 +149,9 @@ pub(crate) fn emit_guarded_euclid_div<M: Module>(
 
     fl.builder.switch_to_block(ok_blk);
     fl.builder.seal_block(ok_blk);
-    let q = emit_inline_euclid_div(fl, a, b);
+    let q = const_b
+        .and_then(|d| emit_const_euclid_div(fl, a, d, a_nonneg))
+        .unwrap_or_else(|| emit_inline_euclid_div(fl, a, b));
     let it = fl.builder.ins().iconst(types::I64, tag::INT as i64);
     fl.builder
         .ins()
@@ -178,6 +186,7 @@ pub(crate) fn emit_guarded_euclid_mod<M: Module>(
     b: Value,
 ) -> SsaVal {
     let err_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(err_blk);
     let ok_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
     fl.builder.append_block_param(merge_blk, types::I64);
@@ -248,49 +257,60 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
     op: PrimOp,
     a: Value,
     b: Value,
-    const_divisor: Option<i64>,
-    elide_div_zero: bool,
-    elide_overflow: bool,
+    const_b: Option<i64>,
+    a_nonneg: bool,
+    opt: NodeOptInfo,
 ) -> Option<SsaVal> {
-    if let Some(d) = const_divisor
-        && d > 0
-        && (d & (d - 1)) == 0
-    {
-        return match op {
-            PrimOp::Div => {
-                let shift = i64::from(d.trailing_zeros());
-                let q = if shift == 0 {
-                    a
-                } else {
-                    fl.builder.ins().sshr_imm_s(a, shift)
-                };
-                Some(SsaVal::I64(q))
-            }
-            PrimOp::Mod => {
-                let mask = d - 1;
-                let r = if mask == 0 {
-                    fl.builder.ins().iconst(types::I64, 0)
-                } else {
-                    fl.builder.ins().band_imm_s(a, mask)
-                };
-                Some(SsaVal::I64(r))
-            }
-            _ => None,
-        };
-    }
     match op {
-        PrimOp::Div if elide_div_zero && elide_overflow => {
-            Some(SsaVal::I64(emit_inline_euclid_div(fl, a, b)))
+        PrimOp::Div => {
+            if let Some(d) = const_b {
+                if d > 0
+                    && let Some(q) = emit_const_euclid_div(fl, a, d, a_nonneg)
+                {
+                    return Some(SsaVal::I64(q));
+                }
+                if d == -1 {
+                    if opt.elide_overflow {
+                        return Some(SsaVal::I64(fl.builder.ins().ineg(a)));
+                    }
+                    return Some(emit_guarded_euclid_div(
+                        fl,
+                        a,
+                        b,
+                        Some(-1),
+                        a_nonneg,
+                        true,
+                        false,
+                    ));
+                }
+            }
+            if opt.elide_div_zero && opt.elide_overflow {
+                Some(SsaVal::I64(emit_inline_euclid_div(fl, a, b)))
+            } else {
+                Some(emit_guarded_euclid_div(
+                    fl,
+                    a,
+                    b,
+                    const_b,
+                    a_nonneg,
+                    opt.elide_div_zero,
+                    opt.elide_overflow,
+                ))
+            }
         }
-        PrimOp::Div => Some(emit_guarded_euclid_div(
-            fl,
-            a,
-            b,
-            elide_div_zero,
-            elide_overflow,
-        )),
-        PrimOp::Mod if elide_div_zero => Some(SsaVal::I64(emit_inline_euclid_mod_pos(fl, a, b))),
-        PrimOp::Mod => Some(emit_guarded_euclid_mod(fl, a, b)),
+        PrimOp::Mod => {
+            if let Some(d) = const_b
+                && d > 0
+                && let Some(r) = emit_const_euclid_mod_pos(fl, a, d, a_nonneg)
+            {
+                return Some(SsaVal::I64(r));
+            }
+            if opt.elide_div_zero {
+                Some(SsaVal::I64(emit_inline_euclid_mod_pos(fl, a, b)))
+            } else {
+                Some(emit_guarded_euclid_mod(fl, a, b))
+            }
+        }
         _ => None,
     }
 }
@@ -335,6 +355,7 @@ pub(crate) fn try_emit_small_word_eq<M: Module>(
 
     let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_blk);
     let merge_blk = fl.builder.create_block();
     fl.builder.append_block_param(merge_blk, types::I8);
     fl.builder.ins().brif(fast, fast_blk, &[], slow_blk, &[]);

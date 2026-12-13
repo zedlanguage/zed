@@ -117,6 +117,7 @@ pub mod ssa_ctrl;
 mod ssa_ctrl_branch;
 pub mod ssa_dbsp;
 mod ssa_entry;
+mod ssa_fast_div;
 mod ssa_flat_else;
 mod ssa_flat_vec;
 pub mod ssa_gen;
