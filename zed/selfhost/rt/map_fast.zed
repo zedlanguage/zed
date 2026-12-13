@@ -73,18 +73,18 @@ local stream_bytes_hash(seed: int, bytes: [int]) -> int = loop i {
 flat_map_hash_scalar(w: Word) -> int = match word_as_int(w) {
   #none -> if word_is_small_str(w) {
     bs = word_unpack_small_bytes(w);
-    mix64_nonzero(bitXor(stream_bytes_hash(13714700968914390124, bs), bs.len))
+    mix64_nonzero(bitXor(stream_bytes_hash(13714699805381954668, bs), bs.len))
   } else if word_is_small_bytes(w) {
     bs = word_unpack_small_bytes(w);
-    mix64_nonzero(bitXor(stream_bytes_hash(13883516395628228829, bs), bs.len))
+    mix64_nonzero(bitXor(stream_bytes_hash(13883517620612518109, bs), bs.len))
   } else if w.tag == tag_unit() { mix64_nonzero(2611923443488327891) } else if w.tag == tag_bool() {
-    mix64_nonzero(bitXor(1376283091369222980, w.payload))
-  } else if w.tag == tag_f64() { mix64_nonzero(bitXor(589684664245021833, w.payload)) } else if w.tag
-    == tag_atom() { mix64_nonzero(bitXor(4983271122026369911, w.payload)) } else {
+    mix64_nonzero(bitXor(1376283091369227076, w.payload))
+  } else if w.tag == tag_f64() { mix64_nonzero(bitXor(589684135938649225, w.payload)) } else if w.tag
+    == tag_atom() { mix64_nonzero(bitXor(4983270260364809079, w.payload)) } else {
     mix64_nonzero(bitXor(w.tag, w.payload))
   },
   n -> {
-    h_int = 11820042282791285200;
+    h_int = 11820040416388919760;
     h_mul = 11400714819323198485;
     if n == 0 { mix64_nonzero(h_int) } else {
       sign = if n > 0 then 1 else 2;

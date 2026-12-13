@@ -180,7 +180,9 @@ impl TileGridLayout {
         }
         let ti_count = m.div_ceil(spec.tile_r);
         let tj_count = n.div_ceil(spec.tile_c);
-        let diagonals = ti_count + tj_count - 1;
+        let Some(diagonals) = ti_count.checked_add(tj_count - 1) else {
+            return Err(WavefrontError::InvalidGridDims { rows: m, cols: n });
+        };
         Ok(Self {
             m,
             n,
@@ -234,6 +236,9 @@ impl TileGridLayout {
     #[inline]
     #[must_use]
     pub const fn diag_tile_row_range(self, diag: usize) -> (usize, usize) {
+        if self.ti_count == 0 || self.tj_count == 0 {
+            return (1, 0);
+        }
         let ti_lo = diag.saturating_sub(self.tj_count - 1);
         let ti_hi = if diag < self.ti_count - 1 {
             diag

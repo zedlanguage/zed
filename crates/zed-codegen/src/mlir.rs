@@ -263,14 +263,28 @@ pub fn compile_mlir_with_config(
     cfg: &MlirCompileConfig,
     path: &Path,
 ) -> Result<(), MlirLowerError> {
-    if let MlirPgoMode::Use(ref profdata) = cfg.pgo
-        && !profdata.is_file()
-    {
-        return Err(MlirLowerError::Tool(format!(
-            "PGO profile data file not found: `{}`",
-            profdata.display()
-        )));
+    let mut resolved_cfg = cfg.clone();
+    match &cfg.pgo {
+        MlirPgoMode::Use(profdata) => {
+            if !profdata.is_file() {
+                return Err(MlirLowerError::Tool(format!(
+                    "PGO profile data file not found: `{}`",
+                    profdata.display()
+                )));
+            }
+            if profdata.is_relative() {
+                let abs = std::fs::canonicalize(profdata)
+                    .map_err(|e| MlirLowerError::Tool(e.to_string()))?;
+                resolved_cfg.pgo = MlirPgoMode::Use(abs);
+            }
+        }
+        MlirPgoMode::Generate(Some(dir)) if dir.is_relative() => {
+            let cwd = std::env::current_dir().map_err(|e| MlirLowerError::Tool(e.to_string()))?;
+            resolved_cfg.pgo = MlirPgoMode::Generate(Some(cwd.join(dir)));
+        }
+        _ => {}
     }
+    let cfg = &resolved_cfg;
     let p = graph::program_host(z, cfg.debug_nan_origin)?;
     let tmp = tools::Scratch::for_output(path)?;
     tmp.write("module.mlir", &emit::module(&p))?;

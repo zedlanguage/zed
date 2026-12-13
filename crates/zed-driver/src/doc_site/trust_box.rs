@@ -125,7 +125,9 @@ pub(super) fn extract_item_trust_boundary(
             );
         }
         Some(Decl::Struct { name, .. }) => {
-            if let Some(lbl) = foreign_index.get(name) {
+            if foreigns.is_empty()
+                && let Some(lbl) = foreign_index.get(name)
+            {
                 foreigns.insert(lbl.clone());
             }
         }

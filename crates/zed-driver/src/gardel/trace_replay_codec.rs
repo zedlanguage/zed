@@ -111,22 +111,41 @@ pub fn decode_and_verify_trace_jsonl(
             log.events().len()
         )));
     }
+    let hdr_ec = hdr
+        .get("event_count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| DriverError::Runtime("corrupt header event_count".to_owned()))?;
+    let ftr_ec = ftr
+        .get("event_count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| DriverError::Runtime("corrupt footer event_count".to_owned()))?;
+    if hdr_ec != declared || ftr_ec != declared {
+        return Err(DriverError::Runtime(format!(
+            "trace event_count mismatch: header={hdr_ec}, footer={ftr_ec}, actual={declared}"
+        )));
+    }
+    let initial_monotonic_ns = match hdr.get("initial_monotonic_ns") {
+        None => None,
+        Some(raw) => Some(
+            raw.parse::<u64>()
+                .map_err(|_| DriverError::Runtime("corrupt initial_monotonic_ns".to_owned()))?,
+        ),
+    };
+    let live_objects = hdr
+        .get("live_objects")
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| DriverError::Runtime("corrupt live_objects".to_owned()))?;
     let events = verify_event_lines(&lines[1..lines.len() - 1], &log, &chain)?;
     let trace = CanonicalTrace {
         source_hash: hdr.get("source_hash").cloned().unwrap_or_default(),
-        initial_monotonic_ns: hdr
-            .get("initial_monotonic_ns")
-            .and_then(|s| s.parse::<u64>().ok()),
+        initial_monotonic_ns,
         return_surface: hdr.get("return_surface").cloned().unwrap_or_default(),
         return_canonical: hdr.get("return_canonical").cloned().unwrap_or_default(),
         stdout: hex_to_bytes(hdr.get("stdout_hex").map_or("", String::as_str))
             .ok_or_else(|| DriverError::Runtime("corrupt stdout_hex".to_owned()))?,
         stderr: hex_to_bytes(hdr.get("stderr_hex").map_or("", String::as_str))
             .ok_or_else(|| DriverError::Runtime("corrupt stderr_hex".to_owned()))?,
-        live_objects: hdr
-            .get("live_objects")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0),
+        live_objects,
         merkle_root: computed_root,
         chain_tip: hdr.get("chain_tip").cloned().unwrap_or_default(),
         events,
@@ -151,6 +170,16 @@ fn verify_event_lines(
     let mut events = Vec::with_capacity(lines.len());
     for (idx, line) in lines.iter().enumerate() {
         let ev = parse_flat_json_obj(line, "event")?;
+        if ev.get("kind").map(String::as_str) != Some("event") {
+            return Err(DriverError::Runtime(format!(
+                "trace event #{idx} has invalid kind"
+            )));
+        }
+        if ev.get("seq").and_then(|s| s.parse::<usize>().ok()) != Some(idx) {
+            return Err(DriverError::Runtime(format!(
+                "trace event #{idx} seq mismatch"
+            )));
+        }
         let step_hash = ev.get("step_hash").cloned().unwrap_or_default();
         let want = chain
             .entries
@@ -162,6 +191,13 @@ fn verify_event_lines(
             )));
         }
         let (port, op, _) = describe_replay_event(&log.events()[idx]);
+        if ev.get("port").map(String::as_str) != Some(port)
+            || ev.get("op").map(String::as_str) != Some(op)
+        {
+            return Err(DriverError::Runtime(format!(
+                "trace event #{idx} port/op mismatch"
+            )));
+        }
         events.push(TraceEventRecord {
             seq: idx,
             port,
@@ -333,10 +369,33 @@ fn parse_json_str(bytes: &[u8], i: &mut usize, kind: &str) -> Result<String, Dri
                 match esc {
                     b'"' => out.push(b'"'),
                     b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
                     b'n' => out.push(b'\n'),
                     b'r' => out.push(b'\r'),
                     b't' => out.push(b'\t'),
-                    _ => out.push(esc),
+                    b'u' => {
+                        let hex = bytes
+                            .get(*i..*i + 4)
+                            .and_then(|h| std::str::from_utf8(h).ok());
+                        let Some(cp) = hex.and_then(|h| u32::from_str_radix(h, 16).ok()) else {
+                            return Err(DriverError::Runtime(format!(
+                                "invalid \\u escape in {kind}"
+                            )));
+                        };
+                        *i += 4;
+                        let ch = char::from_u32(cp).ok_or_else(|| {
+                            DriverError::Runtime(format!("invalid unicode scalar in {kind}"))
+                        })?;
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    _ => {
+                        return Err(DriverError::Runtime(format!(
+                            "unknown escape in JSONL {kind}"
+                        )));
+                    }
                 }
             }
             other => out.push(other),

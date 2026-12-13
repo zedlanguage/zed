@@ -112,9 +112,9 @@ decide_wavefront_2d_dispatch(
   || min_wave_step < 1 { #inlineSerialRing2(#nonUnitAntiDiagNormal) } else {
   match tile_spec_new(policy.tile_r, policy.tile_c) {
     #err(_) -> #inlineSerialRing2(#invalidTileSpec),
-    #ok(_) -> if m * n < policy.min_work_quantum { #inlineSerialRing2(#subQuantumDomain) } else {
-      #parallelTiledAntiDiag(policy.tile_r, policy.tile_c)
-    },
+    #ok(_) -> if m <= 0 || n <= 0 || m * n < policy.min_work_quantum {
+      #inlineSerialRing2(#subQuantumDomain)
+    } else { #parallelTiledAntiDiag(policy.tile_r, policy.tile_c) },
   }
 };
 
@@ -272,7 +272,7 @@ struct WavefrontTiled2DPlan {
 /// `true` when multi-core tiled dispatch is enabled and above the work quantum.
 wavefront_plan_should_emit_parallel(plan: WavefrontTiled2DPlan) -> bool {
   m = if plan.static_m >= 0 then plan.static_m else plan.policy.min_work_quantum;
-  n = if plan.static_n >= 0 then plan.static_n else 1;
+  n = if plan.static_n >= 0 then plan.static_n else plan.policy.min_work_quantum;
   match decide_wavefront_2d_dispatch(plan.normal, plan.min_wave_step, m, n, plan.policy) {
     #parallelTiledAntiDiag(_, _) -> true,
     #inlineSerialRing2(_) -> false,

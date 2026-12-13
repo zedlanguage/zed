@@ -4,6 +4,8 @@
 
 import diag.text_util.{diag_int_dec};
 
+import zedc.core.text.{str_to_ascii_lower};
+
 /// Target language supported by `zedc abi bindings`.
 type BindingsLang = #langC | #langPython;
 
@@ -14,11 +16,12 @@ type BindingsLang = #langC | #langPython;
 ///
 /// ## Returns
 /// Parsed [BindingsLang] or `#err(reason)`.
-parse_bindings_lang(raw: Utf8String) -> BindingsLang | #err(Utf8String) = if raw == "c" || raw == "c11" {
-  #langC
-} else if raw == "python" || raw == "py" { #langPython } else {
-  #err("unsupported `--lang` `" ++ raw ++ "`; expected `c` or `python`")
-};
+parse_bindings_lang(raw: Utf8String) -> BindingsLang | #err(Utf8String) {
+  low = str_to_ascii_lower(raw);
+  if low == "c" || low == "c11" { #langC } else if low == "python" || low == "py" { #langPython } else {
+    #err("unsupported `--lang` `" ++ raw ++ "`; expected `c` or `python`")
+  }
+}
 
 /// Maps a Zed C-ABI scalar name to its Python `ctypes` type spelling.
 ///
@@ -33,9 +36,12 @@ cprim_to_ctypes_str(c_prim: Utf8String) -> Utf8String = if c_prim == "void" { "N
 } else if c_prim == "i16" { "ctypes.c_int16" } else if c_prim == "u16" { "ctypes.c_uint16" } else if c_prim
   == "i32" { "ctypes.c_int32" } else if c_prim == "u32" { "ctypes.c_uint32" } else if c_prim == "u64" {
   "ctypes.c_uint64"
-} else if c_prim == "f32" { "ctypes.c_float" } else if c_prim == "f64" { "ctypes.c_double" } else {
-  "ctypes.c_int64"
-};
+} else if c_prim == "size_t" || c_prim == "usize" { "ctypes.c_size_t" } else if c_prim == "ssize_t"
+  || c_prim == "isize"
+  || c_prim == "ptrdiff_t" { "ctypes.c_ssize_t" } else if c_prim == "long" { "ctypes.c_long" } else if c_prim
+  == "ulong" { "ctypes.c_ulong" } else if c_prim == "f32" { "ctypes.c_float" } else if c_prim == "f64" {
+  "ctypes.c_double"
+} else if c_prim == "long_double" { "ctypes.c_longdouble" } else { "ctypes.c_int64" };
 
 /// Emits a C11 `static_assert` size check line for exported struct [name] of byte size [size].
 ///

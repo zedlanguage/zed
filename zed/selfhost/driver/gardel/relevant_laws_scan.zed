@@ -112,4 +112,24 @@ laws_for_binop(op: Utf8String) -> [RelevantLaw] = if op == "+" {
       source: "body",
     ),
   ]
+} else if op == "&&" || op == "||" {
+  [
+    RelevantLaw(
+      category: #algebraic,
+      id: "algebraic.de_morgan",
+      name: "DeMorgan",
+      formula: "!(a && b) == (!a || !b)",
+      source: "body",
+    ),
+  ]
+} else if op == "==" || op == "!=" {
+  [
+    RelevantLaw(
+      category: #algebraic,
+      id: "algebraic.eq_refl",
+      name: "EqReflexive",
+      formula: "a == a",
+      source: "body",
+    ),
+  ]
 } else { [] };

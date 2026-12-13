@@ -17,6 +17,7 @@ use zed_driver::{CompiledUnit, JsonWriter, OptLevel, PackageConfig, compile_work
 use zed_syntax::ast::AstArena;
 mod artifact;
 pub(crate) mod bindings;
+mod bindings_py;
 mod bundle;
 pub(crate) mod c_spec;
 mod c_spec_types;

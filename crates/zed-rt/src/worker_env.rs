@@ -27,8 +27,18 @@ pub const ZED_RT_WORKERS_ENV: &str = "ZED_RT_WORKERS";
 /// and returning `None` for empty, `"0"`, or malformed inputs.
 #[must_use]
 pub fn parse_worker_count_str(raw: &str) -> Option<usize> {
-    let n = raw.trim().parse::<usize>().ok()?;
-    (n > 0).then(|| n.clamp(1, MAX_HEARTBEAT_WORKERS))
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut acc = 0usize;
+    for b in s.bytes() {
+        acc = acc.saturating_mul(10).saturating_add(usize::from(b - b'0'));
+        if acc > MAX_HEARTBEAT_WORKERS {
+            acc = MAX_HEARTBEAT_WORKERS + 1;
+        }
+    }
+    (acc > 0).then(|| acc.clamp(1, MAX_HEARTBEAT_WORKERS))
 }
 
 /// Resolves worker concurrency from `(zed_threads, zed_rt_workers)` raw values:

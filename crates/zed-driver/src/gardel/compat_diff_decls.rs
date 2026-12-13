@@ -109,25 +109,37 @@ fn diff_struct_fields(
                 format!("public field `{fname}` removed from struct `{name}`"),
                 sigs,
             ),
-            Some(nf) if nf.ty != of.ty => {
-                let verdict = if compat_is_subtype(&nf.ty, &of.ty) {
-                    (CompatClass::Compatible, "struct-field-narrowed")
-                } else {
-                    (CompatClass::Breaking, "struct-field-changed")
-                };
-                push_change(
-                    out,
-                    (unit, qn, "struct"),
-                    verdict,
-                    format!(
-                        "field `{name}.{fname}` changed: `{}` -> `{}`",
-                        of.ty.display_str(),
-                        nf.ty.display_str()
-                    ),
-                    sigs,
-                );
+            Some(nf) => {
+                if of.has_default && !nf.has_default {
+                    push_change(
+                        out,
+                        (unit, qn.clone(), "struct"),
+                        (CompatClass::Breaking, "struct-field-default-removed"),
+                        format!("default value removed from field `{name}.{fname}`"),
+                        sigs,
+                    );
+                }
+                if nf.ty != of.ty {
+                    let equiv =
+                        compat_is_subtype(&nf.ty, &of.ty) && compat_is_subtype(&of.ty, &nf.ty);
+                    let verdict = if equiv {
+                        (CompatClass::Compatible, "struct-field-equivalent")
+                    } else {
+                        (CompatClass::Breaking, "struct-field-changed")
+                    };
+                    push_change(
+                        out,
+                        (unit, qn, "struct"),
+                        verdict,
+                        format!(
+                            "field `{name}.{fname}` changed: `{}` -> `{}`",
+                            of.ty.display_str(),
+                            nf.ty.display_str()
+                        ),
+                        sigs,
+                    );
+                }
             }
-            Some(_) => {}
         }
     }
     for (fname, nf) in &new_map {

@@ -3,6 +3,8 @@
 
 import diag.text_util.{diag_int_dec};
 
+import zedc.core.text.{str_to_ascii_lower};
+
 /// Target bindings language (`#c11` or `#python`).
 type BindingLang = #c11 | #python;
 
@@ -49,11 +51,12 @@ struct BindingFunc {
 ///
 /// ## Returns
 /// Parsed [BindingLang], or `#err(reason)`.
-parse_binding_lang(raw: Utf8String) -> BindingLang | #err(Utf8String) = if raw == "c" || raw == "c11" {
-  #c11
-} else if raw == "python" || raw == "py" { #python } else {
-  #err("unsupported `--lang` `" ++ raw ++ "`; expected `c` or `python`")
-};
+parse_binding_lang(raw: Utf8String) -> BindingLang | #err(Utf8String) {
+  low = str_to_ascii_lower(raw);
+  if low == "c" || low == "c11" { #c11 } else if low == "python" || low == "py" { #python } else {
+    #err("unsupported `--lang` `" ++ raw ++ "`; expected `c` or `python`")
+  }
+}
 
 /// Maps a Zed primitive type name to `(c_type, ctypes_type, py_hint)` encoded in [BindingParam].
 ///
@@ -184,13 +187,15 @@ local emit_c_funcs_step(funcs: [BindingFunc], idx: int, rem: int, acc: Utf8Strin
       alist = join_param_names(fn_b.params, 0, fn_b.params.len, "");
       ps = if plist == "" { "void" } else { plist };
       decl = fn_b.ret_c_type ++ " " ++ fn_b.c_symbol ++ "(" ++ ps ++ ");\n";
+      ret_pfx = if fn_b.ret_c_type == "void" { "" } else { "return " };
       wrap = "static inline "
         ++ fn_b.ret_c_type
         ++ " "
         ++ fn_b.c_symbol
         ++ "_call("
         ++ ps
-        ++ ") { return "
+        ++ ") { "
+        ++ ret_pfx
         ++ fn_b.c_symbol
         ++ "("
         ++ alist

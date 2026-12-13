@@ -333,7 +333,7 @@ gardel_zedc_mirrors_ok() -> bool {
     && match const_mutation_repl("0") { "1" -> true, _ -> false };
   g = guard_negation_site(0, 5, "x > 0");
   capped = cap_mutation_sites([g, g], 1);
-  tr = render_trace_summary_json("a.zed", "a.jsonl", 1, "int:42", 0, "m", "d");
+  tr = render_trace_summary_json("a.zed", "a.jsonl", 1, "42", "int:42", 0, "m", "d");
   c_ok
     && py_ok
     && m_ok

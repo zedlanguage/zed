@@ -50,7 +50,7 @@ pub struct BlackBoxReport {
 
 struct PrivateIndex {
     private_defs: BTreeMap<DefId, String>,
-    local_struct_fields: BTreeSet<String>,
+    local_struct_fields: BTreeSet<(String, String)>,
 }
 
 /// Audits all inline `test { ... }` rows, `test_*`, and `prop_*` declarations in
@@ -204,14 +204,27 @@ fn build_private_index(
     }
     let mut local_struct_fields = BTreeSet::new();
     for &raw_id in top_decls {
+        if ast
+            .decl_span(raw_id)
+            .is_none_or(|sp| sp.is_synthetic() || (sp.start.0 as usize) >= source_len)
+        {
+            continue;
+        }
         let inner = unwrap_annotated(ast, raw_id);
-        if let Some(Decl::Struct { fields, .. }) = ast.decl(inner) {
+        if let Some(Decl::Struct {
+            name: sname,
+            fields,
+            ..
+        }) = ast.decl(inner)
+        {
+            let st_str = interner.resolve_or_empty(*sname).to_owned();
             for f in fields {
                 if let StructField::Typed {
                     name, local: true, ..
                 } = f
                 {
-                    local_struct_fields.insert(interner.resolve_or_empty(*name).to_owned());
+                    local_struct_fields
+                        .insert((st_str.clone(), interner.resolve_or_empty(*name).to_owned()));
                 }
             }
         }
@@ -239,21 +252,39 @@ fn scan_expr_for_private(
         match item {
             WalkItem::Expr(eid) => {
                 let mut hit: Option<String> = None;
-                if let Some(sel) = typed.selected_call(eid)
-                    && let Some(sym) = priv_idx.private_defs.get(&sel)
-                {
-                    hit = Some(sym.clone());
-                }
-                if hit.is_none()
-                    && let Some(res) = resolved.expr_resolution(eid)
-                {
+                if let Some(sel) = typed.selected_call(eid) {
+                    hit = priv_idx.private_defs.get(&sel).cloned();
+                } else if let Some(res) = resolved.expr_resolution(eid) {
                     hit = resolution_private_hit(res, resolved, &priv_idx.private_defs);
                 }
                 if hit.is_none()
-                    && let Some(Expr::Field { field, .. }) = ast.expr(eid)
+                    && let Some(Expr::Field { receiver, field }) = ast.expr(eid)
                 {
                     let fname = interner.resolve_or_empty(*field);
-                    if priv_idx.local_struct_fields.contains(fname) {
+                    let recv_struct = typed
+                        .expr_type(*receiver)
+                        .and_then(|tid| match typed.arena.get(tid) {
+                            Some(zed_types::TypeNode::AtomPayload { tag, .. }) => {
+                                Some(interner.resolve_or_empty(*tag).to_owned())
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| match ast.expr(*receiver) {
+                            Some(Expr::Call { callee, .. }) => match ast.expr(*callee) {
+                                Some(Expr::Name(s)) => {
+                                    Some(interner.resolve_or_empty(*s).to_owned())
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        });
+                    let matched = match recv_struct {
+                        Some(st) => priv_idx
+                            .local_struct_fields
+                            .contains(&(st, fname.to_owned())),
+                        None => false,
+                    };
+                    if matched {
                         hit = Some(format!(".{fname}"));
                     }
                 }
@@ -270,7 +301,17 @@ fn scan_expr_for_private(
                         ),
                     });
                 }
-                push_expr_children(ast, eid, &mut stack);
+                if typed.selected_call(eid).is_some()
+                    && let Some(Expr::Call { args, .. }) = ast.expr(eid)
+                {
+                    for a in args {
+                        if let Some(v) = a.value {
+                            stack.push(WalkItem::Expr(v));
+                        }
+                    }
+                } else {
+                    push_expr_children(ast, eid, &mut stack);
+                }
             }
             WalkItem::Stmt(sid) => push_stmt_children(ast, sid, &mut stack),
             WalkItem::Decl(_) => {}
@@ -341,8 +382,9 @@ pub fn render_black_box_report(rep: &BlackBoxReport, json: bool) -> String {
         w.end_obj();
         return w.finish();
     }
+    let status = if rep.passed { "passed" } else { "failed" };
     let mut out = format!(
-        "black-box test isolation failed: {} private `local` access violation(s)",
+        "black-box test isolation {status}: {} private `local` access violation(s)",
         rep.violations.len()
     );
     for v in &rep.violations {

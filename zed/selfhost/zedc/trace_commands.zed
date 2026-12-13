@@ -20,6 +20,7 @@ struct TraceArgs { file: Utf8String, out: Utf8String, json: bool, dot_assign: bo
 /// - [file]: Source file path.
 /// - [trace_file]: Written JSONL trace path.
 /// - [event_count]: Number of recorded port events.
+/// - [return_surface]: Surface return value string.
 /// - [return_canonical]: Canonical return value string.
 /// - [live_objects]: Live heap objects after run (must be `0`).
 /// - [merkle_root]: 64-hex `ZEDRLOG3` Merkle root.
@@ -31,6 +32,7 @@ render_trace_summary_json(
   file: Utf8String,
   trace_file: Utf8String,
   event_count: int,
+  return_surface: Utf8String,
   return_canonical: Utf8String,
   live_objects: int,
   merkle_root: Utf8String,
@@ -41,6 +43,8 @@ render_trace_summary_json(
   ++ json_quote_str(trace_file)
   ++ ",\"event_count\":"
   ++ diag_int_dec(event_count)
+  ++ ",\"return_surface\":"
+  ++ json_quote_str(return_surface)
   ++ ",\"return_canonical\":"
   ++ json_quote_str(return_canonical)
   ++ ",\"live_objects\":"

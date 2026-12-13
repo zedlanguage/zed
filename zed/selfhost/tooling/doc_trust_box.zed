@@ -67,14 +67,23 @@ local join_csv_step(xs: [Utf8String], idx: int, rem: int, acc: Utf8String) -> Ut
 /// - [tb]: Trust-boundary metadata.
 ///
 /// ## Returns
-/// HTML markup for the Trust-Boundary Summary Box.
+/// HTML markup for the Trust-Boundary Summary Box. Escapes HTML special characters in [s] for safe
+/// Trust-Boundary Box rendering.
+local html_escape_trust(s: Utf8String) -> Utf8String = loop i {
+  initial .out = "";
+  while i < s.len;
+  ch = s.slice(i, i + 1) else #outOfBounds -> "";
+  seg = match ch { "&" -> "&amp;", "<" -> "&lt;", ">" -> "&gt;", "\"" -> "&quot;", "'" -> "&#39;", _ -> ch };
+  out' = out ++ seg;
+}.out;
+
 render_trust_box_html(scope: Utf8String, tb: TrustBoundaryBox) -> Utf8String {
-  ports = join_or_empty(tb.required_ports, "none (pure)");
-  foreign = join_or_empty(tb.foreign_boundaries, "none");
+  ports = html_escape_trust(join_or_empty(tb.required_ports, "none (pure)"));
+  foreign = html_escape_trust(join_or_empty(tb.foreign_boundaries, "none"));
   crypto = if tb.cryptosafe { "yes (@cryptosafe)" } else { "no" };
-  atoms = join_or_empty(tb.unhandled_failure_atoms, "none (total)");
+  atoms = html_escape_trust(join_or_empty(tb.unhandled_failure_atoms, "none (total)"));
   "<aside class=\"trust-boundary-box\">\n<div class=\"trust-boundary-title\">Trust-Boundary Summary ("
-    ++ scope
+    ++ html_escape_trust(scope)
     ++ ")</div>\n<dl class=\"trust-boundary-grid\"><dt>Required Ports</dt><dd><code>"
     ++ ports
     ++ "</code></dd><dt>@foreign Boundaries</dt><dd><code>"

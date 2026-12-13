@@ -185,7 +185,7 @@ impl CompatType {
                 let (sz, al) = elem.c_abi_layout(struct_layouts)?;
                 Some((sz.checked_mul(*n)?, al))
             }
-            Self::Union { values, .. } if values.len() == 1 => {
+            Self::Union { values, atoms } if values.len() == 1 && atoms.is_empty() => {
                 values[0].c_abi_layout(struct_layouts)
             }
             Self::Union { values, atoms } if values.is_empty() && !atoms.is_empty() => Some((4, 4)),
@@ -324,7 +324,7 @@ pub fn lower_ast_compat_type(ast: &AstArena, tid: TypeId, interner: &Interner) -
             low,
             kind,
             high,
-        }) => lower_range_compat(ast, *base, *low, *kind, *high, interner),
+        }) => lower_range_compat(ast, tid, *base, *low, *kind, *high, interner),
         Some(AstType::Atom(sym)) => CompatType::Union {
             values: Vec::new(),
             atoms: BTreeSet::from([interner.resolve_or_empty(*sym).to_owned()]),
@@ -399,6 +399,7 @@ fn lower_apply_compat(
 
 fn lower_range_compat(
     ast: &AstArena,
+    tid: TypeId,
     base: TypeId,
     low: Option<ExprId>,
     kind: RangeKind,
@@ -410,15 +411,26 @@ fn lower_range_compat(
         CompatType::IntRange { lo, hi, c_width } => (lo, hi, c_width),
         other => return other,
     };
-    let lo = low
-        .and_then(|e| eval_ast_i128(ast, e, interner))
-        .or(base_lo);
-    let hi = high
-        .and_then(|e| {
-            let v = eval_ast_i128(ast, e, interner)?;
-            Some(if kind == RangeKind::Below { v - 1 } else { v })
-        })
-        .or(base_hi);
+    let lo = match low {
+        None => base_lo,
+        Some(e) => match eval_ast_i128(ast, e, interner) {
+            Some(v) => Some(base_lo.map_or(v, |b| b.max(v))),
+            None => return CompatType::Named(zed_syntax::format_type(ast, interner, tid)),
+        },
+    };
+    let hi = match high {
+        None => base_hi,
+        Some(e) => match eval_ast_i128(ast, e, interner).and_then(|v| {
+            if kind == RangeKind::Below {
+                v.checked_sub(1)
+            } else {
+                Some(v)
+            }
+        }) {
+            Some(v) => Some(base_hi.map_or(v, |b| b.min(v))),
+            None => return CompatType::Named(zed_syntax::format_type(ast, interner, tid)),
+        },
+    };
     CompatType::IntRange { lo, hi, c_width }
 }
 

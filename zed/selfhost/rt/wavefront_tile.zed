@@ -152,9 +152,11 @@ tile_grid_should_parallelize(lay: TileGridLayout, workers: int) -> bool = worker
 /// ## Returns
 /// Pair `(ti_lo, ti_hi)`.
 tile_grid_diag_row_range(lay: TileGridLayout, diag: int) -> (int, int) {
-  lo = max(0, diag - (lay.tj_count - 1));
-  hi = min(diag, lay.ti_count - 1);
-  (lo, hi)
+  if lay.ti_count <= 0 || lay.tj_count <= 0 { (1, 0) } else {
+    lo = max(0, diag - (lay.tj_count - 1));
+    hi = min(diag, lay.ti_count - 1);
+    (lo, hi)
+  }
 }
 
 /// Builds `[0, 1, ..., n]` as an initial DP boundary vector.

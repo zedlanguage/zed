@@ -104,7 +104,16 @@ fn body_has_port_push(ast: &AstArena, root: ExprId) -> bool {
         match node {
             WalkNode::Expr(eid) => push_expr_kids(ast, eid, &mut stack),
             WalkNode::Stmt(sid) => {
-                if matches!(ast.stmt(sid), Some(Stmt::Push { .. })) {
+                if matches!(
+                    ast.stmt(sid),
+                    Some(
+                        Stmt::Push { .. }
+                            | Stmt::Emit {
+                                target: Some(_),
+                                ..
+                            }
+                    )
+                ) {
                     return true;
                 }
                 push_stmt_kids(ast, sid, &mut stack);
@@ -145,7 +154,10 @@ fn emit_expr_site(
             if let Some((rule, tok, repl)) = binary_mutation(*op) {
                 let lo = ast.expr_span(*lhs).map_or(0, |s| s.end.as_usize());
                 let hi = ast.expr_span(*rhs).map_or(0, |s| s.start.as_usize());
-                if let Some(rel) = source.get(lo..hi).and_then(|s| s.find(tok)) {
+                if let Some(rel) = source
+                    .get(lo..hi)
+                    .and_then(|g| find_binop_outside_comments(g, tok))
+                {
                     sites.push(MutationSite {
                         rule,
                         start: lo + rel,
@@ -197,6 +209,42 @@ fn emit_expr_site(
         }
         _ => {}
     }
+}
+
+fn find_binop_outside_comments(gap: &str, tok: &str) -> Option<usize> {
+    let b = gap.as_bytes();
+    let tb = tok.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < b.len() && depth > 0 {
+                if b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b[i..].starts_with(tb) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn push_guard_negation(ast: &AstArena, source: &str, guard: ExprId, sites: &mut Vec<MutationSite>) {
@@ -275,9 +323,49 @@ fn push_expr_kids(ast: &AstArena, eid: ExprId, stack: &mut Vec<WalkNode>) {
             stack.extend(updates.iter().rev().map(|u| WalkNode::Expr(u.value)));
             stack.push(WalkNode::Expr(*base));
         }
-        Expr::Index { receiver, index } => {
+        Expr::Index { receiver, index }
+        | Expr::InfixCall {
+            lhs: receiver,
+            rhs: index,
+            ..
+        } => {
             stack.push(WalkNode::Expr(*index));
             stack.push(WalkNode::Expr(*receiver));
+        }
+        Expr::MutMethodCall { receiver, args, .. } => {
+            stack.extend(
+                args.iter()
+                    .rev()
+                    .filter_map(|a| a.value)
+                    .map(WalkNode::Expr),
+            );
+            stack.push(WalkNode::Expr(*receiver));
+        }
+        Expr::Loop { body, .. }
+        | Expr::Is { expr: body, .. }
+        | Expr::ReadFacet { receiver: body, .. }
+        | Expr::Without { base: body, .. }
+        | Expr::Annotated { expr: body, .. } => stack.push(WalkNode::Expr(*body)),
+        Expr::For { gens, guard, body } => {
+            stack.push(WalkNode::Expr(*body));
+            stack.extend(guard.iter().copied().map(WalkNode::Expr));
+            stack.extend(gens.iter().rev().map(|g| WalkNode::Expr(g.iter)));
+        }
+        Expr::Range { start, end, .. } => {
+            stack.extend(end.iter().copied().map(WalkNode::Expr));
+            stack.push(WalkNode::Expr(*start));
+        }
+        Expr::ParBool { operands, .. } => {
+            stack.extend(operands.iter().rev().copied().map(WalkNode::Expr));
+        }
+        Expr::Record(fields) => {
+            stack.extend(
+                fields
+                    .iter()
+                    .rev()
+                    .filter_map(|f| f.value)
+                    .map(WalkNode::Expr),
+            );
         }
         _ => {}
     }
@@ -285,7 +373,22 @@ fn push_expr_kids(ast: &AstArena, eid: ExprId, stack: &mut Vec<WalkNode>) {
 
 fn push_stmt_kids(ast: &AstArena, sid: StmtId, stack: &mut Vec<WalkNode>) {
     match ast.stmt(sid) {
-        Some(Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Push { value, .. }) => {
+        Some(
+            Stmt::Bind { value, .. }
+            | Stmt::Initial { value, .. }
+            | Stmt::While(value)
+            | Stmt::Until(value)
+            | Stmt::Expr(value)
+            | Stmt::Push { value, .. }
+            | Stmt::Emit { value, .. },
+        ) => stack.push(WalkNode::Expr(*value)),
+        Some(Stmt::Return(exprs)) => {
+            stack.extend(exprs.iter().rev().copied().map(WalkNode::Expr));
+        }
+        Some(Stmt::IndexedDef {
+            value, boundaries, ..
+        }) => {
+            stack.extend(boundaries.iter().rev().map(|b| WalkNode::Expr(b.value)));
             stack.push(WalkNode::Expr(*value));
         }
         Some(Stmt::Decl(did)) => {

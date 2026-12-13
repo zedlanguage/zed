@@ -49,7 +49,7 @@ render_black_box_report(rep: BlackBoxReport, as_json: bool) -> Utf8String = if a
     ++ items
     ++ "]}"
 } else {
-  "black-box test isolation failed: "
+  if rep.passed { "black-box test isolation passed: " } else { "black-box test isolation failed: " }
     ++ diag_int_dec(rep.violations.len)
     ++ " private `local` access violation(s)"
 };

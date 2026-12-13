@@ -271,10 +271,14 @@ impl RtHeap {
         key: Word,
         val: Word,
     ) -> Result<Word, RtError> {
-        let new_cap = if old_cap == 0 {
-            8u32
+        let Some(new_cap) = (if old_cap == 0 {
+            Some(8u32)
         } else {
-            old_cap.saturating_mul(2)
+            old_cap.checked_mul(2)
+        }) else {
+            self.release_live(key);
+            self.release_live(val);
+            return Err(RtError::OutOfMemory { bytes: usize::MAX });
         };
         let new_word = match self.alloc_flat_map_with_cap(new_cap) {
             Ok(w) => w,

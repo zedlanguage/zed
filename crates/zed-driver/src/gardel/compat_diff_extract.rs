@@ -349,12 +349,22 @@ fn extract_struct(
 }
 
 fn compute_struct_layouts(surf: &mut CompatSurface) {
-    for (name, st) in &mut surf.structs {
-        let layout = compute_one_struct_layout(st, &surf.struct_layouts);
-        if let Some(pair) = layout {
-            surf.struct_layouts.insert(name.clone(), pair);
+    let max_passes = surf.structs.len().max(1);
+    for _ in 0..max_passes {
+        let mut progress = false;
+        for (name, st) in &mut surf.structs {
+            if st.layout.is_some() {
+                continue;
+            }
+            if let Some(pair) = compute_one_struct_layout(st, &surf.struct_layouts) {
+                surf.struct_layouts.insert(name.clone(), pair);
+                st.layout = Some(pair);
+                progress = true;
+            }
         }
-        st.layout = layout;
+        if !progress {
+            break;
+        }
     }
 }
 
@@ -368,15 +378,10 @@ fn compute_one_struct_layout(
     for f in &st.fields {
         let (fsz, fal) = f.ty.c_abi_layout(known)?;
         let eff = pack.map_or(fal, |p| fal.min(p)).max(1);
-        offset = align_up(offset, eff).checked_add(fsz)?;
+        offset = offset.checked_next_multiple_of(eff)?.checked_add(fsz)?;
         max_align = max_align.max(eff);
     }
-    Some((align_up(offset, max_align), max_align))
-}
-
-const fn align_up(offset: u64, align: u64) -> u64 {
-    let mask = align.saturating_sub(1);
-    offset.saturating_add(mask) & !mask
+    Some((offset.checked_next_multiple_of(max_align)?, max_align))
 }
 
 fn extract_foreign_target(

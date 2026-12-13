@@ -151,6 +151,14 @@ fn diff_func_params(ctx: &FnDiffCtx<'_>, out: &mut Vec<CompatChange>) {
         );
     }
     for (op, np) in ctx.ofn.params.iter().zip(ctx.nfn.params.iter()) {
+        if op.has_default && !np.has_default {
+            ctx.push(
+                out,
+                CompatClass::Breaking,
+                "param-default-removed",
+                format!("default value removed from parameter `{}`", op.name),
+            );
+        }
         if op.ty == np.ty {
             continue;
         }

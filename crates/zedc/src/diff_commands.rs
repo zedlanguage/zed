@@ -161,11 +161,14 @@ fn resolve_diff_specs(old: &str, new: Option<&Path>) -> Result<(String, String)>
     if let Some(n) = new {
         return Ok((old.to_owned(), n.display().to_string()));
     }
-    if let Some((a, b)) = old.split_once("..")
-        && !a.is_empty()
-        && !b.is_empty()
-    {
-        return Ok((a.to_owned(), b.to_owned()));
+    let b = old.as_bytes();
+    for i in 1..b.len().saturating_sub(2) {
+        if b[i] == b'.'
+            && b[i + 1] == b'.'
+            && !(matches!(b[i - 1], b'/' | b'\\') && matches!(b.get(i + 2), Some(b'/' | b'\\')))
+        {
+            return Ok((old[..i].to_owned(), old[i + 2..].to_owned()));
+        }
     }
     bail!("expected `<old> <new>` or `<old>..<new>` for `zedc diff`")
 }
