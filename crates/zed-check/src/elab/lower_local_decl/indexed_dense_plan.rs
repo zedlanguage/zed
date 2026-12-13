@@ -137,6 +137,7 @@ fn extract_axis_plan(
     };
     let (main_lo, hi_expr, hi_below) = parse_closed_range(ctx.ast, ctx.interner, iter)?;
     let mut lo = main_lo;
+    let mut min_req_hi = i64::MIN;
     let (hi_spec, hi_max) = extract_hi_spec(
         ctx.ast,
         ctx.resolved,
@@ -151,6 +152,7 @@ fn extract_axis_plan(
             IndexKey::Expr { expr, .. } => {
                 let c = extract_const_i64(ctx.ast, ctx.interner, expr)?;
                 lo = lo.min(c);
+                min_req_hi = min_req_hi.max(c);
                 if c > hi_max {
                     return None;
                 }
@@ -172,7 +174,8 @@ fn extract_axis_plan(
             }
         }
     }
-    if !hi_proven_ge(ctx.typed, hi_spec, lo)
+    let req_hi = lo.max(min_req_hi);
+    if !hi_proven_ge(ctx.typed, hi_spec, req_hi)
         || hi_max.checked_sub(lo).is_none_or(|d| d > i64::MAX - 4)
     {
         return None;

@@ -91,3 +91,7 @@ dense_2d_total_max(axis0: DenseAxisPlan, axis1: DenseAxisPlan) -> OptDenseMax {
   c = axis1.hi_max - axis1.lo + 1;
   if r <= 0 || c <= 0 then #noBound else #maxBound(r * c)
 }
+
+/// Returns `true` iff every constant boundary index up to [max_const_boundary] is guaranteed `<= [min_hi]`.
+axis_boundaries_fit_min_hi(lo: int, max_const_boundary: int, min_hi: int) -> bool = min_hi
+  >= (if max_const_boundary > lo then max_const_boundary else lo);

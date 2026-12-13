@@ -802,3 +802,18 @@ main() -> int = step_poly(6, 4) * 1000 + step_poly(6, 10) + step_poly(0, 0);
     let _ = verify_four_way("w1_loop_indexed_deps_break", src)?;
     Ok(())
 }
+
+#[test]
+fn t05_w5_const_boundary_exceeding_min_hi_falls_back_soundly() -> TestRes {
+    let src = r#"
+local fib_family(n: int[0..=90]) -> int {
+  f[i in 2..=n] = f[i - 1] + f[i - 2] with f[0] = 0, f[1] = 1;
+  f[n] else #notFound -> -1
+}
+
+main() -> (int, int, int, int) = (fib_family(0), fib_family(1), fib_family(2), fib_family(10));
+"#;
+    let out = verify_four_way("w5_const_boundary_min_hi", src)?;
+    assert_eq!(out.canonical, "tuple:(int:0,int:1,int:1,int:55)");
+    Ok(())
+}
