@@ -98,17 +98,13 @@ struct ResHedgeOutcome {
 
 // --- 3. Constructors & Safe Array Helpers ---
 
-local res_empty_ints() -> [int] = [];
-
-local res_empty_nodes() -> [ResNode] = [];
-
 local res_get_int(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
 local res_si(xs: [int], i: int, x: int) -> [int] = if i >= 0 && i < xs.len then (xs.set(i, x)
   else #outOfBounds -> []) else xs;
 
 local res_sn(ns: [ResNode], i: int, x: ResNode) -> [ResNode] = if i >= 0 && i < ns.len then (ns.set(i, x)
-  else #outOfBounds -> res_empty_nodes()) else ns;
+  else #outOfBounds -> []) else ns;
 
 local res_dummy_node() -> ResNode = ResNode(
   id: -1,
@@ -142,8 +138,8 @@ res_closing_error_spec(type_id: int) -> ResSpec = ResSpec(
 
 /// Executes `pool new` in the linear resource and retry/hedge policy runtime returning [ResPool].
 res_pool_new() -> ResPool = ResPool(
-  nodes: res_empty_nodes(),
-  deps_flat: res_empty_ints(),
+  nodes: [],
+  deps_flat: [],
   tracker: ResTracker(
     init_count: 0,
     open_resources: 0,
@@ -154,7 +150,7 @@ res_pool_new() -> ResPool = ResPool(
     drained_count: 0,
     max_queue_depth: 0,
   ),
-  close_order: res_empty_ints(),
+  close_order: [],
 );
 
 /// Executes `is conserved` on [p] in the linear resource and retry/hedge policy runtime returning `bool`.
@@ -202,7 +198,7 @@ res_acquire(p: ResPool, spec: ResSpec, payload: int) -> (ResPool, int) = res_acq
   p,
   spec,
   payload,
-  res_empty_ints(),
+  [],
 );
 
 /// Executes `clone` in the linear resource and retry/hedge policy runtime returning `(ResPool, bool)`.
@@ -390,7 +386,7 @@ local res_backoff_delay(
 ) -> int = if base_ns <= 0 { 0 } else {
   raw = match kind {
     0 -> base_ns,
-    1 -> base_ns + retry_idx * step_ns,
+    1 -> base_ns + (if retry_idx < 0 then 0 else retry_idx) * step_ns,
     _ -> shl(base_ns, if retry_idx < 0 then 0 else if retry_idx > 30 then 30 else retry_idx),
   };
   if kind != 0 && cap_ns > 0 && raw > cap_ns then cap_ns else raw
@@ -465,7 +461,9 @@ res_hedge_checked(
   res_hr(false, res_err_non_idempotent_hedge(), 0, 0, false, false, 0, 0)
 } else if p_dur_ns <= hedge_after_ns && (p_ok || !p_retryable) {
   e = if p_ok then res_ok() else res_err_non_retryable();
-  res_hr(p_ok, e, p_val, res_winner_primary(), false, false, p_dur_ns, deadline_ns)
+  v = if p_ok then p_val else 0;
+  w = if p_ok then res_winner_primary() else 0;
+  res_hr(p_ok, e, v, w, false, false, p_dur_ns, deadline_ns)
 } else {
   sec_off = if p_dur_ns <= hedge_after_ns then p_dur_ns else hedge_after_ns;
   sec_fin = sec_off + s_dur_ns;
@@ -485,3 +483,12 @@ res_hedge_checked(
     res_hr(false, res_err_exhausted(), 0, 0, true, false, el, dl)
   }
 };
+
+/// Verifies linear backoff clamps negative retry indices to zero.
+test_res_backoff_linear_negative_idx_clamps() -> bool = res_backoff_delay(1, 10, 50, 1000, -3) == 10;
+
+/// Verifies non-retryable primary failure reports zero winner and zero value.
+test_res_hedge_non_retryable_primary_no_winner() -> bool {
+  h = res_hedge_checked(res_policy_pure(), 100, 500, false, false, 20, 99, true, 10, 77);
+  !h.ok && h.err == res_err_non_retryable() && h.winner == 0 && h.val == 0
+}

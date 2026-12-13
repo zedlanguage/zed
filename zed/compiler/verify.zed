@@ -402,6 +402,45 @@ verify_farkas_cert(
 }
 
 // --- 5. O(N) synthetic verifier benchmark driver ---
+local verify_bench_egraph(n: int, zeros: Vec(int)) -> EgraphCheckResult {
+  eg = loop i {
+    while i < n;
+    initial .c1: Vec(int) = [-1, -1];
+    initial .sl: Vec(int) = [];
+    initial .sr: Vec(int) = [];
+    c1' = c1.push(i + 1);
+    sl' = sl.push(i + 2);
+    sr' = sr.push(i + 1);
+  };
+  egt = loop i {
+    while i < n - 1;
+    initial .sl = eg.sl;
+    initial .sr = eg.sr;
+    initial .sa = lds.fill_ints(n, -1);
+    initial .sb = lds.fill_ints(n, -1);
+    sl' = sl.push(n + 1);
+    sr' = sr.push(n - 1 - i);
+    sa' = sa.push(if i == 0 { n - 1 } else { n + i - 1 });
+    sb' = sb.push(n - 2 - i);
+  };
+  r_tail = lds.fill_ints(if n > 1 { n - 1 } else { 0 }, 9);
+  verify_egraph_cert(
+    3,
+    7,
+    [0, 1] ++ lds.fill_ints(n, 2),
+    eg.c1,
+    [-1, -1] ++ zeros,
+    [0, 7] ++ zeros,
+    n + 1,
+    1,
+    egt.sl,
+    egt.sr,
+    lds.fill_ints(n, 1) ++ r_tail,
+    egt.sa,
+    egt.sb,
+  )
+}
+
 /// Runs an `O(N)` synthetic verifier pipeline exercising `TraceOrderCert`, Farkas, and e-graph checkers.
 verify_bench_pipeline(n: int) -> int {
   zeros = lds.fill_ints(n, 0);
@@ -445,42 +484,7 @@ verify_bench_pipeline(n: int) -> int {
     fk_z,
     fk_z,
   );
-  eg = loop i {
-    while i < n;
-    initial .c1: Vec(int) = [-1, -1];
-    initial .sl: Vec(int) = [];
-    initial .sr: Vec(int) = [];
-    c1' = c1.push(i + 1);
-    sl' = sl.push(i + 2);
-    sr' = sr.push(i + 1);
-  };
-  egt = loop i {
-    while i < n - 1;
-    initial .sl = eg.sl;
-    initial .sr = eg.sr;
-    initial .sa = lds.fill_ints(n, -1);
-    initial .sb = lds.fill_ints(n, -1);
-    sl' = sl.push(n + 1);
-    sr' = sr.push(n - 1 - i);
-    sa' = sa.push(if i == 0 { n - 1 } else { n + i - 1 });
-    sb' = sb.push(n - 2 - i);
-  };
-  r_tail = lds.fill_ints(if n > 1 { n - 1 } else { 0 }, 9);
-  eg_res = verify_egraph_cert(
-    3,
-    7,
-    [0, 1] ++ lds.fill_ints(n, 2),
-    eg.c1,
-    [-1, -1] ++ zeros,
-    [0, 7] ++ zeros,
-    n + 1,
-    1,
-    egt.sl,
-    egt.sr,
-    lds.fill_ints(n, 1) ++ r_tail,
-    egt.sa,
-    egt.sb,
-  );
+  eg_res = verify_bench_egraph(n, zeros);
   tc.status
     + tc.tier1_count
     + tc.tier2_count

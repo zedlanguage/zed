@@ -79,8 +79,6 @@ struct LpRecoveryOut {
 
 // --- 2. Safe Helpers ---
 
-local lp_empty_cells() -> [LpMemoCell] = [];
-
 local lp_dummy_cell() -> LpMemoCell = LpMemoCell(
   val_id: -1,
   producer_slot: -1,
@@ -92,7 +90,7 @@ local lp_get_cell(cells: [LpMemoCell], idx: int) -> LpMemoCell = cells[idx]
   else #outOfBounds -> lp_dummy_cell();
 
 local lp_set_cell(cells: [LpMemoCell], idx: int, x: LpMemoCell) -> [LpMemoCell] = if idx >= 0
-  && idx < cells.len then (cells.set(idx, x) else #outOfBounds -> lp_empty_cells()) else cells;
+  && idx < cells.len then (cells.set(idx, x) else #outOfBounds -> []) else cells;
 
 local lp_dummy_frame() -> LpLiveFrame = LpLiveFrame(
   fn_slot: -1,

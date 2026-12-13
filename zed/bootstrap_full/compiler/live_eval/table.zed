@@ -47,8 +47,6 @@ struct LeHandle { slot_id: int, page_id: int, sig_hash: int, alpha_hash: int }
 /// Data record for the live-eval carrying le table out (`ok`, `err`, `table`, `handle`).
 struct LeTableOut { ok: bool, err: int, table: LeLiveCodeTable, handle: LeHandle, reclaimed: int }
 
-local le_empty_slots() -> [LeSlot] = [];
-
 local le_empty_retired() -> [LeRetiredPage] = [];
 
 local le_empty_slot() -> LeSlot = LeSlot(
@@ -66,7 +64,7 @@ local le_empty_slot() -> LeSlot = LeSlot(
 local le_get_slot(slots: [LeSlot], idx: int) -> LeSlot = slots[idx] else #outOfBounds -> le_empty_slot();
 
 local le_set_slot(slots: [LeSlot], idx: int, x: LeSlot) -> [LeSlot] = if idx >= 0
-  && idx < slots.len then (slots.set(idx, x) else #outOfBounds -> le_empty_slots()) else slots;
+  && idx < slots.len then (slots.set(idx, x) else #outOfBounds -> []) else slots;
 
 /// Implements `le_table_new` for the live-eval bytecode/ZIR interpreter and code table.
 le_table_new(profile: int, jit_threshold_override: int) -> LeLiveCodeTable = LeLiveCodeTable(

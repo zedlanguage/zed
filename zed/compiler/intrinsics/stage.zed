@@ -70,17 +70,16 @@ local st_empty_func() -> TiStageFunc = TiStageFunc(
   node_len: 0,
 );
 
-/// Sentinel baseline tier returned on `#outOfBounds`.
-local st_empty_tier() -> tic.TiCpuTier = tic.ti_tier_baseline(0);
-
-/// Fetches stage node [i] from [ns], or [`st_empty_node`] on `#outOfBounds`.
+/// Sentinel baseline tier returned on `#outOfBounds`. Fetches stage node [i] from [ns], or [`st_empty_node`]
+/// on `#outOfBounds`.
 local st_gn(ns: [TiStageNode], i: int) -> TiStageNode = ns[i] else #outOfBounds -> st_empty_node();
 
 /// Fetches stage function [i] from [fs], or [`st_empty_func`] on `#outOfBounds`.
 local st_gf(fs: [TiStageFunc], i: int) -> TiStageFunc = fs[i] else #outOfBounds -> st_empty_func();
 
 /// Fetches target tier [i] from [ts], or [`st_empty_tier`] on `#outOfBounds`.
-local st_gt(ts: [tic.TiCpuTier], i: int) -> tic.TiCpuTier = ts[i] else #outOfBounds -> st_empty_tier();
+local st_gt(ts: [tic.TiCpuTier], i: int) -> tic.TiCpuTier = ts[i]
+  else #outOfBounds -> tic.ti_tier_baseline(0);
 
 /// Builds an `O(1)` lookup table mapping `func_idx -> intrinsic_id` (`-1` if non-intrinsic).
 local st_build_intrinsic_map(funcs: [TiStageFunc]) -> [int] = loop i {

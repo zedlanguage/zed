@@ -170,8 +170,6 @@ local lp_mix(a: int, b: int) -> int = bitAnd(
 
 local lp_empty_ints() -> [int] = [];
 
-local lp_empty_slots() -> [LpFnSlot] = [];
-
 local lp_empty_retired() -> [LpRetiredPage] = [];
 
 local lp_get_int(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
@@ -206,7 +204,7 @@ local lp_dummy_slot() -> LpFnSlot = LpFnSlot(
 local lp_get_slot(slots: [LpFnSlot], sid: int) -> LpFnSlot = slots[sid] else #outOfBounds -> lp_dummy_slot();
 
 local lp_set_slot(slots: [LpFnSlot], sid: int, x: LpFnSlot) -> [LpFnSlot] = if sid >= 0
-  && sid < slots.len then (slots.set(sid, x) else #outOfBounds -> lp_empty_slots()) else slots;
+  && sid < slots.len then (slots.set(sid, x) else #outOfBounds -> []) else slots;
 
 /// Executes `cap contains` in the live-patch transactional reconciler and diff engine returning `bool`.
 lp_cap_contains(cap: LpCap, req_mask: int) -> bool = cap.allow_splice

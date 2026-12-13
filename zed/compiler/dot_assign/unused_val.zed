@@ -69,23 +69,20 @@ local uv_is_effect_only_expr(ast: DaAst, nid: int) -> bool {
     || tg == da_nd_block()
 }
 
-/// Writes node id [v] into worklist slot [idx] of [s] with `RC=1` in-place mutation.
-local uv_set(s: [int], idx: int, v: int) -> [int] = da_si(s, idx, v);
-
 /// Pushes [callee] and its argument subexpressions onto worklist [stk], marking punned labels as used.
 local uv_push_call_args(ast: DaAst, callee: int, ist: int, cnt: int, stk: [int], t0: int, acc: UvAcc) -> {
   a: UvAcc,
   s: [int],
   tp: int,
 } = loop i {
-  initial .s = uv_set(stk, t0, callee);
+  initial .s = da_si(stk, t0, callee);
   initial .tp = t0 + 1;
   initial .a = acc;
   while i < cnt;
   lsym = da_gi(ast.items, ist + i * 3, -1);
   vn = da_gi(ast.items, ist + i * 3 + 1, -1);
   if vn >= 0 {
-    s' = uv_set(s, tp, vn);
+    s' = da_si(s, tp, vn);
     tp' = tp + 1;
   } else {
     a' = uv_mark(a, lsym);
@@ -100,7 +97,7 @@ local uv_push_items(ast: DaAst, ist: int, cnt: int, stride: int, off: int, stk: 
   initial .s = stk;
   initial .tp = t0;
   while i < cnt;
-  s' = uv_set(s, tp, da_gi(ast.items, ist + i * stride + off, -1));
+  s' = da_si(s, tp, da_gi(ast.items, ist + i * stride + off, -1));
   tp' = tp + 1;
 };
 
@@ -121,7 +118,7 @@ local uv_scan_block_stmts(ast: DaAst, ist: int, cnt: int, tail: int, stk: [int],
     spos = da_gi(ast.starts, sid, 0);
     if stg == da_nd_stmt_bind() || stg == da_nd_stmt_init() {
       a' = uv_record_defs(ast, sid, a);
-      s' = uv_set(s, tp, da_gi(ast.c, sid, -1));
+      s' = da_si(s, tp, da_gi(ast.c, sid, -1));
       tp' = tp + 1;
     } else if stg == da_nd_stmt_idx() {
       sym = da_gi(ast.a, sid, -1);
@@ -129,7 +126,7 @@ local uv_scan_block_stmts(ast: DaAst, ist: int, cnt: int, tail: int, stk: [int],
       if !is_exp && sym >= 0 && !da_gb(ast.syms.is_under, sym, false) {
         a' = a with { def_syms = a.def_syms.push(sym), def_pos = a.def_pos.push(spos) };
       };
-      s' = uv_set(s, tp, da_gi(ast.c, sid, -1));
+      s' = da_si(s, tp, da_gi(ast.c, sid, -1));
       tp' = tp + 1;
     } else if stg == da_nd_stmt_push() {
       tsym = da_gi(ast.a, sid, -1);
@@ -140,13 +137,13 @@ local uv_scan_block_stmts(ast: DaAst, ist: int, cnt: int, tail: int, stk: [int],
         a0 with { def_syms = a0.def_syms.push(ack), def_pos = a0.def_pos.push(spos) }
       } else { a0 };
       ke = da_gi(ast.d, sid, -1);
-      s1 = uv_set(s, tp, da_gi(ast.c, sid, -1));
-      s' = if ke >= 0 { uv_set(s1, tp + 1, ke) } else { s1 };
+      s1 = da_si(s, tp, da_gi(ast.c, sid, -1));
+      s' = if ke >= 0 { da_si(s1, tp + 1, ke) } else { s1 };
       tp' = if ke >= 0 { tp + 2 } else { tp + 1 };
     } else if stg == da_nd_stmt_while() || stg == da_nd_stmt_until() || stg == da_nd_stmt_return() {
       e0 = da_gi(ast.a, sid, -1);
       if e0 >= 0 {
-        s' = uv_set(s, tp, e0);
+        s' = da_si(s, tp, e0);
         tp' = tp + 1;
       };
     } else if stg == da_nd_stmt_expr() {
@@ -154,13 +151,13 @@ local uv_scan_block_stmts(ast: DaAst, ist: int, cnt: int, tail: int, stk: [int],
       if !uv_is_effect_only_expr(ast, ex) {
         a' = a with { diags = a.diags.push(da_diag_unused_value()), diag_pos = a.diag_pos.push(spos) };
       };
-      s' = uv_set(s, tp, ex);
+      s' = da_si(s, tp, ex);
       tp' = tp + 1;
     };
   };
   {
     .a = lp.a;
-    .s = if tail >= 0 { uv_set(lp.s, lp.tp, tail) } else { lp.s };
+    .s = if tail >= 0 { da_si(lp.s, lp.tp, tail) } else { lp.s };
     .tp = if tail >= 0 { lp.tp + 1 } else { lp.tp };
   }
 }
@@ -168,7 +165,7 @@ local uv_scan_block_stmts(ast: DaAst, ist: int, cnt: int, tail: int, stk: [int],
 /// Iterative worklist collecting reachable consumers in `O(V + E)` (excluding dead branches).
 local uv_scan_expr(ast: DaAst, root: int, acc0: UvAcc) -> UvAcc {
   cap = ast.tags.len + 16;
-  stk0 = uv_set(lds.fill_ints(cap, -1), 0, root);
+  stk0 = da_si(lds.fill_ints(cap, -1), 0, root);
   loop step {
     initial .stk: [int] = stk0;
     initial .top = if root >= 0 { 1 } else { 0 };
@@ -183,28 +180,28 @@ local uv_scan_expr(ast: DaAst, root: int, acc0: UvAcc) -> UvAcc {
       acc' = uv_mark(uv_mark(acc, sym), da_gi(ast.syms.base_syms, sym, sym));
     } else if tg == da_nd_unary() || tg == da_nd_field() {
       c0 = da_gi(ast.a, u, -1);
-      stk' = if c0 >= 0 { uv_set(stk, t0, c0) } else { stk };
+      stk' = if c0 >= 0 { da_si(stk, t0, c0) } else { stk };
       top' = if c0 >= 0 { t0 + 1 } else { t0 };
     } else if tg == da_nd_bin() || tg == da_nd_range() || tg == da_nd_index() {
       c0 = da_gi(ast.a, u, -1);
       c1 = da_gi(ast.b, u, -1);
-      s1 = if c0 >= 0 { uv_set(stk, t0, c0) } else { stk };
+      s1 = if c0 >= 0 { da_si(stk, t0, c0) } else { stk };
       t1 = if c0 >= 0 { t0 + 1 } else { t0 };
-      stk' = if c1 >= 0 { uv_set(s1, t1, c1) } else { s1 };
+      stk' = if c1 >= 0 { da_si(s1, t1, c1) } else { s1 };
       top' = if c1 >= 0 { t1 + 1 } else { t1 };
     } else if tg == da_nd_if() {
       cid = da_gi(ast.a, u, -1);
       sb = da_static_bool(ast, cid);
       tn = da_gi(ast.b, u, -1);
       en = da_gi(ast.c, u, -1);
-      s1 = uv_set(stk, t0, cid);
-      s2 = if sb != 0 && tn >= 0 { uv_set(s1, t0 + 1, tn) } else { s1 };
+      s1 = da_si(stk, t0, cid);
+      s2 = if sb != 0 && tn >= 0 { da_si(s1, t0 + 1, tn) } else { s1 };
       t2 = if sb != 0 && tn >= 0 { t0 + 2 } else { t0 + 1 };
-      stk' = if sb != 1 && en >= 0 { uv_set(s2, t2, en) } else { s2 };
+      stk' = if sb != 1 && en >= 0 { da_si(s2, t2, en) } else { s2 };
       top' = if sb != 1 && en >= 0 { t2 + 1 } else { t2 };
     } else if tg == da_nd_else_fail() || tg == da_nd_for() {
       c0 = if tg == da_nd_for() { da_gi(ast.b, u, -1) } else { da_gi(ast.a, u, -1) };
-      stk' = uv_set(uv_set(stk, t0, c0), t0 + 1, da_gi(ast.c, u, -1));
+      stk' = da_si(da_si(stk, t0, c0), t0 + 1, da_gi(ast.c, u, -1));
       top' = t0 + 2;
     } else if tg == da_nd_call() || tg == da_nd_mut_call() {
       ist = if tg == da_nd_call() { da_gi(ast.b, u, 0) } else { da_gi(ast.c, u, 0) };
@@ -219,12 +216,12 @@ local uv_scan_expr(ast: DaAst, root: int, acc0: UvAcc) -> UvAcc {
       stk' = lp.s;
       top' = lp.tp;
     } else if tg == da_nd_match() {
-      s0 = uv_set(stk, t0, da_gi(ast.a, u, -1));
+      s0 = da_si(stk, t0, da_gi(ast.a, u, -1));
       lp = uv_push_items(ast, da_gi(ast.b, u, 0), da_gi(ast.c, u, 0), 2, 1, s0, t0 + 1);
       stk' = lp.s;
       top' = lp.tp;
     } else if tg == da_nd_loop() {
-      stk' = uv_set(stk, t0, da_gi(ast.b, u, -1));
+      stk' = da_si(stk, t0, da_gi(ast.b, u, -1));
       top' = t0 + 1;
     } else if tg == da_nd_block() {
       lp = uv_scan_block_stmts(

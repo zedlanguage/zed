@@ -121,10 +121,10 @@ pp_clock_new(start_ns: int) -> PpClock = PpClock(wall_ns: start_ns, monotonic_ns
 ///
 /// ## Returns
 /// Advanced [PpClock].
-pp_clock_advance(clk: PpClock, delta_ns: int) -> PpClock = PpClock(
-  wall_ns: clk.wall_ns + delta_ns,
-  monotonic_ns: clk.monotonic_ns + delta_ns,
-);
+pp_clock_advance(clk: PpClock, delta_ns: int) -> PpClock {
+  d = if delta_ns < 0 then 0 else delta_ns;
+  PpClock(wall_ns: clk.wall_ns + d, monotonic_ns: clk.monotonic_ns + d)
+}
 
 /// Checks whether [now_ns] is still strictly before [dl].
 ///
@@ -162,7 +162,8 @@ pp_deadline_remaining(dl: PpDeadline, now_ns: int) -> int = pp_sat_sub(dl.deadli
 pp_backoff_delay(kind: int, base_ns: int, step_ns: int, max_ns: int, retry_idx: int) -> int = if kind == 0 {
   base_ns
 } else if kind == 1 {
-  raw = base_ns + retry_idx * step_ns;
+  idx = if retry_idx < 0 then 0 else retry_idx;
+  raw = base_ns + idx * step_ns;
   if max_ns > 0 && raw > max_ns then max_ns else raw
 } else {
   sh = if retry_idx < 0 then 0 else if retry_idx > 30 then 30 else retry_idx;
@@ -246,15 +247,19 @@ pp_limiter_new(capacity: int, refill_per_sec: int, start_ns: int) -> (int, PpRat
 ///
 /// ## Returns
 /// `(status, updated_limiter)` where `status == 0` on admission else `pp_err_rate_limited()`.
-pp_limiter_acquire(rl: PpRateLimiter, now_ns: int, cost: int) -> (int, PpRateLimiter) {
+pp_limiter_acquire(rl: PpRateLimiter, now_ns: int, cost: int) -> (int, PpRateLimiter) = if cost < 0 {
+  (pp_err_invalid_config(), rl)
+} else {
   elapsed = pp_sat_sub(now_ns, rl.last_ns);
   added = elapsed * rl.refill_per_sec div 1000000000;
-  refilled = if rl.tokens + added > rl.capacity then rl.capacity else rl.tokens + added;
-  nlast = if added > 0 then now_ns else rl.last_ns;
+  full = rl.tokens + added >= rl.capacity;
+  refilled = if full then rl.capacity else rl.tokens + added;
+  nlast = if full then now_ns else if added > 0 then rl.last_ns
+    + (added * 1000000000 div rl.refill_per_sec else #divByZero -> 0) else rl.last_ns;
   if cost <= refilled { (pp_ok(), rl with { tokens = refilled - cost, last_ns = nlast }) } else {
     (pp_err_rate_limited(), rl with { tokens = refilled, last_ns = nlast })
   }
-}
+};
 
 /// Allocates a fixed-capacity `O(1)` [PpRing] with [capacity] slots (`1..=1048576`) and overflow [policy].
 ///
@@ -357,3 +362,29 @@ pp_self_check() -> int {
     && pp_allows_retry_o1(true, false, false) == pp_err_non_idempotent();
   if ok then 42 else 0
 }
+
+/// Verifies sub-token refill remainder is preserved across consecutive acquires.
+test_pp_limiter_preserves_subtoken_time() -> bool {
+  (_, rl0) = pp_limiter_new(5, 1, 0);
+  (_, rl1) = pp_limiter_acquire(rl0, 0, 5);
+  (st1, rl2) = pp_limiter_acquire(rl1, 1500000000, 1);
+  (st2, rl3) = pp_limiter_acquire(rl2, 2000000000, 1);
+  st1 == pp_ok() && st2 == pp_ok() && rl3.tokens == 0
+}
+
+/// Verifies negative acquire cost is rejected without minting tokens.
+test_pp_limiter_rejects_negative_cost() -> bool {
+  (_, rl0) = pp_limiter_new(5, 1, 0);
+  (st, rl1) = pp_limiter_acquire(rl0, 0, -3);
+  st == pp_err_invalid_config() && rl1.tokens == 5
+}
+
+/// Verifies monotonic clock advance clamps negative deltas to zero.
+test_pp_clock_advance_monotonic_non_negative() -> bool {
+  c0 = pp_clock_new(100);
+  c1 = pp_clock_advance(c0, -50);
+  c1.monotonic_ns == 100 && c1.wall_ns == 100
+}
+
+/// Verifies linear backoff clamps negative retry indices to zero.
+test_pp_backoff_linear_negative_idx_clamps() -> bool = pp_backoff_delay(1, 10, 50, 1000, -3) == 10;
