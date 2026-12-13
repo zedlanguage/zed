@@ -6,7 +6,9 @@
 use zed_ds::{BitSet, DiGraphBuilder, Id, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::FastHashSet;
 use zed_verify::ContifySccKind;
-use zed_zir::{ApplyTarget, EdgeFact, FuncId, NodeId, NodeKind, RegionId, ValueOrigin, ZirModule};
+use zed_zir::{
+    ApplyTarget, EdgeFact, FuncId, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule,
+};
 
 use crate::contify_scc::ContifySccConfig;
 use crate::contify_scc_slots::{
@@ -301,13 +303,44 @@ pub(crate) fn find_strict_tail_node(module: &ZirModule, rid: RegionId) -> Option
         if matches!(other.kind, NodeKind::Return) {
             continue;
         }
-        for &inp in module.node_inputs(other_nid).unwrap_or(&[]) {
-            if outs.contains(&inp) {
-                return None;
-            }
+        if node_or_children_use_any(module, other_nid, outs) {
+            return None;
         }
     }
     Some(node)
+}
+
+fn node_or_children_use_any(module: &ZirModule, root_nid: NodeId, targets: &[ValueId]) -> bool {
+    if module
+        .node_inputs(root_nid)
+        .is_some_and(|ins| ins.iter().any(|iv| targets.contains(iv)))
+    {
+        return true;
+    }
+    let mut work = Vec::new();
+    if let Some(n) = module.nodes.get(root_nid) {
+        crate::slp_vec::push_child_regions(module, n.kind, &mut work);
+    }
+    while let Some(crid) = work.pop() {
+        let Some(creg) = module.regions.get(crid) else {
+            continue;
+        };
+        if creg.results.iter().any(|rv| targets.contains(rv)) {
+            return true;
+        }
+        for &cnid in &creg.nodes {
+            if module
+                .node_inputs(cnid)
+                .is_some_and(|ins| ins.iter().any(|iv| targets.contains(iv)))
+            {
+                return true;
+            }
+            if let Some(cn) = module.nodes.get(cnid) {
+                crate::slp_vec::push_child_regions(module, cn.kind, &mut work);
+            }
+        }
+    }
+    false
 }
 
 fn evaluate_scc(
@@ -410,3 +443,7 @@ fn validate_scc_members(
     }
     result_count
 }
+
+#[cfg(test)]
+#[path = "contify_scc_analyze_tests.rs"]
+mod tests;

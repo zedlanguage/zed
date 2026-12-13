@@ -63,7 +63,11 @@ fn visit_node_uses(zir: &ZirModule, nid: NodeId, mut f: impl FnMut(ValueId)) {
     }
     let mut stack = Vec::new();
     if let Some(node) = zir.nodes.get(nid) {
-        crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
+        if let NodeKind::Lambda { body, .. } = node.kind {
+            stack.push(body);
+        } else {
+            crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
+        }
     }
     while let Some(child_rid) = stack.pop() {
         if let Some(reg) = zir.regions.get(child_rid) {
@@ -75,7 +79,11 @@ fn visit_node_uses(zir: &ZirModule, nid: NodeId, mut f: impl FnMut(ValueId)) {
                     f(iv);
                 }
                 if let Some(cnode) = zir.nodes.get(cnid) {
-                    crate::ssa_lower_frame::push_child_regions(zir, cnode.kind, &mut stack);
+                    if let NodeKind::Lambda { body, .. } = cnode.kind {
+                        stack.push(body);
+                    } else {
+                        crate::ssa_lower_frame::push_child_regions(zir, cnode.kind, &mut stack);
+                    }
                 }
             }
         }

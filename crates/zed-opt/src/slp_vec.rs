@@ -315,7 +315,7 @@ fn collect_cryptosafe_regions(module: &ZirModule) -> FastHashSet<RegionId> {
     out
 }
 
-fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
+pub(crate) fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
     match kind {
         NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => out.push(body),
         NodeKind::Gamma { branches }

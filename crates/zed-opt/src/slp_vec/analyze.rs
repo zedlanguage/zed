@@ -49,10 +49,18 @@ fn propagate_secret(
     let Some(reg) = module.regions.get(rid) else {
         return tainted;
     };
+    let mut work = Vec::new();
     for &nid in &reg.nodes {
-        let secret_in = module
+        let mut secret_in = module
             .node_inputs(nid)
             .is_some_and(|ins| ins.iter().any(|iv| tainted.contains(iv)));
+        if !secret_in {
+            visit_nested_uses(module, nid, &mut work, |iv| {
+                if tainted.contains(&iv) {
+                    secret_in = true;
+                }
+            });
+        }
         if secret_in && let Some(outs) = module.node_outputs(nid) {
             tainted.extend(outs.iter().copied());
         }
@@ -324,9 +332,13 @@ fn score_and_emit(
     let mut scalar_uses = FastHashSet::default();
     if let Some(reg) = module.regions.get(rid) {
         scalar_uses.extend(reg.results.iter().copied());
+        let mut work = Vec::new();
         for &nid in &reg.nodes {
             if !packed_set.contains(&nid) {
                 scalar_uses.extend(module.node_inputs(nid).unwrap_or(&[]).iter().copied());
+                visit_nested_uses(module, nid, &mut work, |iv| {
+                    scalar_uses.insert(iv);
+                });
             }
         }
     }
@@ -440,6 +452,34 @@ fn emit_profitable_trees(
         } else {
             acc.rejected_unprofitable += 1;
             acc.skipped_nodes += cp.lanes;
+        }
+    }
+}
+
+fn visit_nested_uses(
+    module: &ZirModule,
+    nid: NodeId,
+    work: &mut Vec<RegionId>,
+    mut on_use: impl FnMut(ValueId),
+) {
+    work.clear();
+    if let Some(node) = module.nodes.get(nid) {
+        super::push_child_regions(module, node.kind, work);
+    }
+    while let Some(crid) = work.pop() {
+        let Some(creg) = module.regions.get(crid) else {
+            continue;
+        };
+        for &rv in &creg.results {
+            on_use(rv);
+        }
+        for &cnid in &creg.nodes {
+            for &iv in module.node_inputs(cnid).unwrap_or(&[]) {
+                on_use(iv);
+            }
+            if let Some(cnode) = module.nodes.get(cnid) {
+                super::push_child_regions(module, cnode.kind, work);
+            }
         }
     }
 }

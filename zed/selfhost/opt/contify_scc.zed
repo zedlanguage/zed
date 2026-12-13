@@ -6,10 +6,7 @@
 //!
 //! Mirrors: crates/zed-opt/src/contify_scc_lower_sm.rs, crates/zed-opt/src/contify_scc_slots.rs
 //!
-//! Runs strictly `O(V + E)` iterative Tarjan SCC discovery over direct tail-position `Apply` edges,
-//! identifies eligible mutually tail-recursive SCCs (`k >= 2`), classifies deterministic-chain cycles vs.
-//! general state machines, enforces `@cryptosafe`, `@memoized`, escaping-closure, and `max_scc_nodes` guards,
-//! and emits a verifiable [ContifySccCert] checked by `verify.contify_scc_check`.
+//! Mirrors: crates/zed-opt/src/contify_scc_analyze_tests.rs
 
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
 
@@ -55,10 +52,7 @@ default_max_scc_nodes() -> int = 2048;
 struct ContifySccConfig { max_scc_nodes: int, verify_after: bool }
 
 /// Default Release-mode configuration (`max_scc_nodes = 2048`, `verify_after = true`).
-contify_scc_config_release() -> ContifySccConfig = ContifySccConfig(
-  max_scc_nodes: default_max_scc_nodes(),
-  verify_after: true,
-);
+contify_scc_config_release() -> ContifySccConfig = ContifySccConfig(max_scc_nodes: 2048, verify_after: true);
 
 /// Summary counters returned by [contify_scc_module] (`zed_opt::ContifySccStats`).
 struct ContifySccStats {
@@ -107,13 +101,11 @@ struct FuncTailInfo {
 }
 
 /// Returns `true` iff `xs` contains `target`.
-local int_list_contains(xs: [int], target: int) -> bool {
-  loop i {
-    initial .found = false;
-    while i < xs.len && !found;
-    found' = match xs[i] { #outOfBounds -> false, x -> x == target };
-  }.found
-}
+local int_list_contains(xs: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  found' = match xs[i] { #outOfBounds -> false, x -> x == target };
+}.found;
 
 /// Returns `true` iff two `[ValueId]` slices are element-wise equal.
 local val_slices_eq(a: [ValueId], b: [ValueId]) -> bool = if a.len != b.len { false } else {
@@ -151,6 +143,28 @@ local is_protected_func(m: ZirModule, fid: FuncId) -> bool {
   }
 }
 
+/// Pushes child regions of [nid] onto [st].
+local push_child_regs(m: ZirModule, nid: NodeId, st: [RegionId]) -> [RegionId] = match m.nodes[nid] {
+  #outOfBounds -> st,
+  nd -> match nd.kind {
+    #theta(b) -> st.push(b),
+    #lambda(b, _, _) -> st.push(b),
+    #gamma(brs) -> match zir_region_pool_slice(m, brs) { #none -> st, #some(bs) -> st.concat(bs) },
+    #elseHandle(b, arms, def_arm) -> {
+      s1 = match def_arm { #none -> st.push(b), #some(d) -> st.push(b).push(d) };
+      match zir_else_arms(m, arms) {
+        #none -> s1,
+        #some(al) -> loop k {
+          initial .a = s1;
+          while k < al.len;
+          a' = match al[k] { #outOfBounds -> a, x -> a.push(x.handler) };
+        }.a,
+      }
+    },
+    _ -> st,
+  },
+};
+
 /// Collects all `FuncId`s called from inside any `Lambda` region (closure-escape guard).
 local collect_lambda_called_funcs(m: ZirModule) -> [FuncId] {
   init_stack = loop i {
@@ -180,19 +194,15 @@ local collect_lambda_called_funcs(m: ZirModule) -> [FuncId] {
                   #apply(#direct(c)) -> if in_lam && !int_list_contains(esc, c) { (st, esc.push(c)) } else {
                     (st, esc)
                   },
-                  #gamma(brs) -> match zir_region_pool_slice(m, brs) {
-                    #none -> (st, esc),
-                    #some(bs) -> {
-                      st2 = loop k {
-                        initial .s = st;
-                        while k < bs.len;
-                        s' = match bs[k] { #outOfBounds -> s, br -> s.push((br, in_lam)) };
-                      }.s;
-                      (st2, esc)
-                    },
+                  _ -> {
+                    cs = push_child_regs(m, nid, []);
+                    st2 = loop k {
+                      initial .a = st;
+                      while k < cs.len;
+                      a' = match cs[k] { #outOfBounds -> a, r -> a.push((r, in_lam)) };
+                    }.a;
+                    (st2, esc)
                   },
-                  #theta(body) -> (st.push((body, in_lam)), esc),
-                  _ -> (st, esc),
                 },
               },
             };
@@ -202,6 +212,46 @@ local collect_lambda_called_funcs(m: ZirModule) -> [FuncId] {
       },
     };
   }.escaped
+}
+
+/// Returns `true` iff any value in [vs] appears in [targets].
+local any_in(vs: [ValueId], targets: [ValueId]) -> bool = loop j {
+  initial .hit = false;
+  while j < vs.len && !hit;
+  hit' = match vs[j] { #outOfBounds -> false, v -> int_list_contains(targets, v) };
+}.hit;
+
+/// Returns `true` iff [root] or any nested child region consumes a value in [targets].
+local node_or_children_use_any(m: ZirModule, root: NodeId, targets: [ValueId]) -> bool {
+  direct = match zir_node_inputs(m, root) { #none -> false, #some(ins) -> any_in(ins, targets) };
+  if direct { true } else {
+    loop {
+      initial st = push_child_regs(m, root, []);
+      initial .found = false;
+      while st.len > 0 && !found;
+      (st', found') = match st.pop() {
+        #empty -> (st, found),
+        (rest, rid) -> match m.regions[rid] {
+          #outOfBounds -> (rest, false),
+          reg -> if any_in(reg.results, targets) { (rest, true) } else {
+            inner = loop i {
+              initial .s = rest;
+              initial .hit = false;
+              while i < reg.nodes.len && !hit;
+              (s', hit') = match reg.nodes[i] {
+                #outOfBounds -> (s, false),
+                cn -> {
+                  used = match zir_node_inputs(m, cn) { #none -> false, #some(ins) -> any_in(ins, targets) };
+                  if used { (s, true) } else { (push_child_regs(m, cn, s), false) }
+                },
+              };
+            };
+            (inner.s, inner.hit)
+          },
+        },
+      };
+    }.found
+  }
 }
 
 /// Returns the producing `NodeId` if `rid.results` are exclusively the outputs of a single `Apply(Direct)` or
@@ -233,17 +283,7 @@ local find_strict_tail_node(m: ZirModule, rid: RegionId) -> #none | #some(NodeId
                             #outOfBounds -> false,
                             ond -> match ond.kind {
                               #returnNode -> false,
-                              _ -> match zir_node_inputs(m, other) {
-                                #none -> false,
-                                #some(ins) -> loop j {
-                                  initial .hit = false;
-                                  while j < ins.len && !hit;
-                                  hit' = match ins[j] {
-                                    #outOfBounds -> false,
-                                    iv -> int_list_contains(outs, iv),
-                                  };
-                                }.hit,
-                              },
+                              _ -> node_or_children_use_any(m, other, outs),
                             },
                           }
                         },
@@ -323,24 +363,9 @@ local analyze_func(m: ZirModule, fid: FuncId) -> FuncTailInfo = match m.funcs[fi
                   #outOfBounds -> (st, cs, un),
                   nd -> match nd.kind {
                     #apply(#direct(c)) -> (st, cs.push(c), un),
-                    #gamma(brs) -> match zir_region_pool_slice(m, brs) {
-                      #none -> (st, cs, un),
-                      #some(bs) -> (st.concat(bs), cs, un),
-                    },
-                    #theta(body) -> (st.push(body), cs, un),
-                    #elseHandle(body, arms, def_arm) -> {
-                      s1 = st.push(body);
-                      s2 = match zir_else_arms(m, arms) {
-                        #none -> s1,
-                        #some(al) -> loop k {
-                          initial .sa = s1;
-                          while k < al.len;
-                          sa' = match al[k] { #outOfBounds -> sa, a -> sa.push(a.handler) };
-                        }.sa,
-                      };
-                      s3 = match def_arm { #none -> s2, #some(d) -> s2.push(d) };
-                      (s3, cs, un)
-                    },
+                    #gamma(_) -> (push_child_regs(m, nid, st), cs, un),
+                    #theta(_) -> (push_child_regs(m, nid, st), cs, un),
+                    #elseHandle(_, _, _) -> (push_child_regs(m, nid, st), cs, un),
                     #portCall(_, _) -> (st, cs, true),
                     #lambda(_, _, _) -> (st, cs, true),
                     #parFork(_, _, _, _) -> (st, cs, true),

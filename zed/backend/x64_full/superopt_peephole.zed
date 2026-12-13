@@ -242,18 +242,22 @@ local match_bitnot_src(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int = if gi(f
   if is_c(ana, v1) && cv(ana, v1) == -1 then v0 else if is_c(ana, v0) && cv(ana, v0) == -1 then v1 else -1
 };
 
+local is_bzhi_idx_in_range(fn: IrFunc, ana: X64SuperoptAna, n: int) -> bool = if is_c(ana, n) {
+  c = cv(ana, n);
+  c >= 0 && c <= 63
+} else if gi(fn.ops, n, -1) == IR_AND {
+  a = gi(fn.a0, n, -1);
+  b = gi(fn.a1, n, -1);
+  is_c(ana, b) && cv(ana, b) >= 0 && cv(ana, b) <= 63 || is_c(ana, a) && cv(ana, a) >= 0 && cv(ana, a) <= 63
+} else { false };
 local match_bzhi_mask_idx(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int {
   if gi(fn.ops, v, -1) != IR_SUB { -1 } else {
     s = gi(fn.a0, v, -1);
     one = gi(fn.a1, v, -1);
     if !is_c(ana, one) || cv(ana, one) != 1 || gi(fn.ops, s, -1) != IR_SHL { -1 } else {
       lhs = gi(fn.a0, s, -1);
-      n = gi(fn.a1, s, -1);
-      if is_c(ana, lhs)
-        && cv(ana, lhs) == 1
-        && is_c(ana, n)
-        && cv(ana, n) >= 0
-        && cv(ana, n) < 64 then n else -1
+      idx = gi(fn.a1, s, -1);
+      if is_c(ana, lhs) && cv(ana, lhs) == 1 && is_bzhi_idx_in_range(fn, ana, idx) then idx else -1
     }
   }
 }
