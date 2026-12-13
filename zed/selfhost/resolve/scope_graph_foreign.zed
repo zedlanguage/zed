@@ -1,0 +1,326 @@
+//! Cross-language `@foreign` FFI Scope Graph interface (EVCS 2023 Scope Graphs, EVCS 2023).
+//!
+//! Models imported `@foreign` C/Wasm/GPU ABI declarations as read-only external scope nodes carrying pinned
+//! ABI signatures ([ForeignAbiSig]) so name resolution, capture-avoiding rename, hover/go-to-definition, and
+//! `zedc abi` share one unified cross-language interface.
+//!
+//! Mirrors: crates/zed-resolve/src/scope_graph_foreign.rs
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_expr, ast_ty};
+
+import resolve.deps.ast_ops.{AstAnnot, AstParam};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
+
+import resolve.deps.text.{str_byte, str_join, str_slice_bytes, str_trim};
+
+import resolve.model.{DefId, DefInfo};
+
+import resolve.scope_graph.{ForeignAbiKind, ForeignAbiSig, ForeignScopeNode, foreign_abi_kind_as_str};
+
+/// Converts ASCII uppercase bytes in [s] to lowercase.
+local ascii_to_lower(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  loop i {
+    initial .out = "";
+    while i < n;
+    b = str_byte(s, i);
+    ch = if b >= 65 && b <= 90 { str_slice_bytes("abcdefghijklmnopqrstuvwxyz", b - 65, b - 64) } else {
+      str_slice_bytes(s, i, i + 1)
+    };
+    out' = out ++ ch;
+  }.out
+}
+
+/// Returns `true` iff [s] starts with [prefix].
+local str_has_prefix(s: Utf8String, prefix: Utf8String) -> bool = if prefix.byte_len > s.byte_len {
+  false
+} else { str_slice_bytes(s, 0, prefix.byte_len) == prefix };
+
+/// Returns `true` iff [needle] occurs anywhere inside [haystack].
+local str_contains_sub(haystack: Utf8String, needle: Utf8String) -> bool {
+  hn = haystack.byte_len;
+  nn = needle.byte_len;
+  if nn == 0 {
+    return true;
+  };
+  if nn > hn {
+    return false;
+  };
+  loop i {
+    initial .hit = false;
+    while i + nn <= hn && !hit;
+    hit' = str_slice_bytes(haystack, i, i + nn) == needle;
+  }.hit
+}
+
+/// Trims leading and trailing double quotes (`"`) from [s].
+local trim_quotes(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  lo = loop i {
+    initial .k = 0;
+    while i < n && str_byte(s, i) == 34;
+    k' = i + 1;
+  }.k;
+  hi = loop {
+    initial .k = n;
+    while k > lo && str_byte(s, k - 1) == 34;
+    k' = k - 1;
+  }.k;
+  str_slice_bytes(s, lo, hi)
+}
+
+/// Parses an explicit ABI label (`"c"`, `"wasm"`, `"wasi"`, `"gpu"`, `"cuda"`, `"spirv"`, `"metal"`).
+///
+/// Mirrors `ForeignAbiKind::from_label`.
+///
+/// ## Params
+/// - [raw]: Raw ABI label string or atom text.
+///
+/// ## Returns
+/// Matching [ForeignAbiKind], or `#none` when unrecognized.
+foreign_abi_kind_from_label(raw: Utf8String) -> #none | #some(ForeignAbiKind) {
+  lbl = ascii_to_lower(str_trim(raw));
+  if lbl == "c" || lbl == "cabi" || lbl == "sysv" || lbl == "win64" { #some(#abiC) } else if lbl == "wasm"
+    || lbl == "wasi" { #some(#abiWasm) } else if lbl == "gpu"
+    || lbl == "cuda"
+    || lbl == "spirv"
+    || lbl == "metal"
+    || lbl == "wgsl" { #some(#abiGpu) } else { #none }
+}
+
+/// Infers [ForeignAbiKind] from a logical library name when no explicit `abi:` argument is provided.
+///
+/// Mirrors `ForeignAbiKind::infer_from_library`.
+///
+/// ## Params
+/// - [library]: Logical library name string.
+///
+/// ## Returns
+/// Inferred [ForeignAbiKind] (defaults to `#abiC`).
+foreign_abi_kind_infer_from_library(library: Utf8String) -> ForeignAbiKind {
+  lower = ascii_to_lower(library);
+  if str_has_prefix(lower, "wasi") || str_has_prefix(lower, "wasm") || str_contains_sub(lower, "wasm") {
+    #abiWasm
+  } else if str_has_prefix(lower, "cuda")
+    || str_has_prefix(lower, "spirv")
+    || str_has_prefix(lower, "metal")
+    || str_has_prefix(lower, "gpu") { #abiGpu } else { #abiC }
+}
+
+/// Formats a compact human-readable ABI signature for hover cards and `zedc abi`.
+///
+/// Mirrors `ForeignAbiSig::format_signature`.
+///
+/// ## Params
+/// - [sig]: Pinned [ForeignAbiSig].
+///
+/// ## Returns
+/// Formatted signature string.
+foreign_abi_sig_format(sig: ForeignAbiSig) -> Utf8String {
+  iso = if sig.isolated { ", isolate" } else { "" };
+  ro = if sig.read_only { ", read-only" } else { "" };
+  "@foreign(\""
+    ++ sig.library
+    ++ "\", \""
+    ++ sig.symbol
+    ++ "\") ["
+    ++ foreign_abi_kind_as_str(sig.abi)
+    ++ iso
+    ++ ro
+    ++ "] ("
+    ++ str_join(sig.params, ", ")
+    ++ ") -> "
+    ++ sig.ret
+}
+
+/// Extracts string, atom, or identifier text from an annotation argument expression.
+local expr_string_or_atom(arena: AstArena, eid: int, interner: StringInterner) -> #none
+  | #some(Utf8String) = match ast_expr(arena, eid) {
+  #exprString(sym) -> match interner_resolve(interner, sym) { #none -> #none, s -> #some(trim_quotes(s)) },
+  #exprAtom(sym) -> match interner_resolve(interner, sym) { #none -> #none, s -> #some(s) },
+  #exprName(sym) -> match interner_resolve(interner, sym) { #none -> #none, s -> #some(s) },
+  _ -> #none,
+};
+
+/// Joins a dotted [SymId] path with `.`.
+local join_sym_path(path: [SymId], interner: StringInterner) -> Utf8String {
+  parts = loop i {
+    initial .out: [Utf8String] = [];
+    while i < path.len;
+    out' = match path[i] {
+      #outOfBounds -> out,
+      sym -> match interner_resolve(interner, sym) { #none -> out, s -> out.push(s) },
+    };
+  }.out;
+  str_join(parts, ".")
+}
+
+/// Renders an AST type node into a compact ABI signature string.
+local render_type(arena: AstArena, tid: int, interner: StringInterner) -> Utf8String = match ast_ty(
+  arena,
+  tid,
+) {
+  #none -> "_",
+  #tyName(path) -> join_sym_path(path, interner),
+  #tyApply(ap) -> join_sym_path(ap.path, interner) ++ "(...)",
+  #tyAtom(sym) -> "#" ++ interner_resolve_or_empty(interner, sym),
+  #tyInfer -> "_",
+  _ -> "abi_type",
+};
+
+/// Renders a single [AstParam] as `name: ty`.
+local render_param(arena: AstArena, param: AstParam, interner: StringInterner) -> Utf8String {
+  name = match interner_resolve(interner, param.name) { #none -> "_", s -> s };
+  if param.ty < 0 { name ++ ": _" } else { name ++ ": " ++ render_type(arena, param.ty, interner) }
+}
+
+/// Extracts `(params, ret)` signature strings from an unpeeled declaration.
+local extract_decl_sig_types(arena: AstArena, inner_id: int, interner: StringInterner) -> (
+  [Utf8String],
+  Utf8String,
+) = match ast_decl(arena, inner_id) {
+  #declFunction(f) -> {
+    ps = loop i {
+      initial .out: [Utf8String] = [];
+      while i < f.params.len;
+      out' = match f.params[i] { #outOfBounds -> out, p -> out.push(render_param(arena, p, interner)) };
+    }.out;
+    ret = if f.ret_ty < 0 { "()" } else { render_type(arena, f.ret_ty, interner) };
+    (ps, ret)
+  },
+  #declSignature(s) -> ([], render_type(arena, s.ty, interner)),
+  #declStruct(st) -> {
+    nm = match interner_resolve(interner, st.name) { #none -> "_", s -> s };
+    ([], "struct " ++ nm)
+  },
+  _ -> ([], "()"),
+};
+
+/// Iteratively peels nested `#declAnnotated` wrappers, returning `(annots, inner_decl_id)`.
+local peel_annotations(arena: AstArena, decl_id: int) -> ([AstAnnot], int) {
+  r = loop {
+    initial .annots: [AstAnnot] = [];
+    initial .cur = decl_id;
+    initial done = false;
+    while !done;
+    match ast_decl(arena, cur) {
+      #declAnnotated(an) -> {
+        annots' = loop j {
+          initial .out = annots;
+          while j < an.annots.len;
+          out' = match an.annots[j] { #outOfBounds -> out, a -> out.push(a) };
+        }.out;
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (r.annots, r.cur)
+}
+
+/// Builds a [ForeignAbiSig] from a `@foreign(...)` annotation and its inner declaration.
+local build_foreign_sig(
+  arena: AstArena,
+  inner_id: int,
+  annot: AstAnnot,
+  local_name: Utf8String,
+  interner: StringInterner,
+) -> ForeignAbiSig {
+  st = loop i {
+    initial .pos: [Utf8String] = [];
+    initial .lib: #none | #some(Utf8String) = #none;
+    initial .sym: #none | #some(Utf8String) = #none;
+    initial .abi: #none | #some(ForeignAbiKind) = #none;
+    initial .iso = false;
+    while i < annot.args.len;
+    (pos', lib', sym', abi', iso') = match annot.args[i] {
+      #outOfBounds -> (pos, lib, sym, abi, iso),
+      arg -> {
+        val_str = if arg.value < 0 { #none } else { expr_string_or_atom(arena, arg.value, interner) };
+        match arg.label {
+          #none -> match val_str {
+            #none -> (pos, lib, sym, abi, iso),
+            #some(s) -> (pos.push(s), lib, sym, abi, iso),
+          },
+          lsym -> {
+            key = interner_resolve_or_empty(interner, lsym);
+            if key == "library" || key == "lib" {
+              match val_str { #none -> (pos, lib, sym, abi, iso), #some(s) -> (pos, #some(s), sym, abi, iso) }
+            } else if key == "symbol" {
+              match val_str { #none -> (pos, lib, sym, abi, iso), #some(s) -> (pos, lib, #some(s), abi, iso) }
+            } else if key == "abi" {
+              match val_str {
+                #none -> (pos, lib, sym, abi, iso),
+                #some(s) -> (pos, lib, sym, foreign_abi_kind_from_label(s), iso),
+              }
+            } else if key == "isolate" {
+              iso_next = if arg.value >= 0 {
+                match ast_expr(arena, arg.value) { #exprBool(b) -> iso || b, _ -> iso }
+              } else { iso };
+              (pos, lib, sym, abi, iso_next)
+            } else { (pos, lib, sym, abi, iso) }
+          },
+        }
+      },
+    };
+  };
+  library = match st.lib { #some(s) -> s, #none -> st.pos[0] else #outOfBounds -> "c" };
+  symbol = match st.sym { #some(s) -> s, #none -> st.pos[1] else #outOfBounds -> local_name };
+  abi = match st.abi { #some(k) -> k, #none -> foreign_abi_kind_infer_from_library(library) };
+  (params, ret) = extract_decl_sig_types(arena, inner_id, interner);
+  ForeignAbiSig(library:, symbol:, abi:, params:, ret:, isolated: st.iso, read_only: true)
+}
+
+/// Scans declarations paired with their resolved [DefId]s (`decl_defs[decl_id]`) and extracts read-only
+/// [ForeignScopeNode] entries for [ScopeGraph].
+///
+/// Mirrors `scope_graph_foreign::extract_foreign_scope_nodes`.
+///
+/// ## Params
+/// - [arena]: Parsed [AstArena].
+/// - [decl_defs]: Dense map from `decl_id` to `DefId | #none`.
+/// - [defs]: Resolver definition arena.
+/// - [interner]: Shared [StringInterner].
+///
+/// ## Returns
+/// Extracted read-only [ForeignScopeNode] list.
+extract_foreign_scope_nodes(
+  arena: AstArena,
+  decl_defs: [DefId | #none],
+  defs: [DefInfo],
+  interner: StringInterner,
+) -> [ForeignScopeNode] = loop i {
+  initial .nodes: [ForeignScopeNode] = [];
+  while i < decl_defs.len;
+  nodes' = match decl_defs[i] {
+    #outOfBounds -> nodes,
+    #none -> nodes,
+    def_id -> {
+      (annots, inner_id) = peel_annotations(arena, i);
+      hit = loop j {
+        initial .found: #none | #some(AstAnnot) = #none;
+        while j < annots.len && match found { #none -> true, #some(_) -> false };
+        found' = match annots[j] {
+          #outOfBounds -> found,
+          a -> if interner_resolve_or_empty(interner, a.name) == "foreign" { #some(a) } else { found },
+        };
+      }.found;
+      match hit {
+        #none -> nodes,
+        #some(fa) -> match defs[def_id.raw] {
+          #outOfBounds -> nodes,
+          info -> {
+            local_name = interner_resolve_or_empty(interner, info.name);
+            sig = build_foreign_sig(arena, inner_id, fa, local_name, interner);
+            nodes.push(
+              ForeignScopeNode(def_id:, scope: info.scope, local_name: info.name, sig:, span: info.span),
+            )
+          },
+        },
+      }
+    },
+  };
+}.nodes;

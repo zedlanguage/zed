@@ -6,6 +6,10 @@ import resolve.deps.intern.{SymId};
 
 import resolve.model.{DefId, DefInfo, DefKind, Namespace, ScopeId};
 
+import resolve.deps.ast.{AstArena};
+
+import resolve.deps.intern.{StringInterner};
+
 import resolve.scope_graph.{
   ScopeDeclEdge,
   ScopeEdgeKind,
@@ -16,6 +20,8 @@ import resolve.scope_graph.{
 };
 
 import resolve.scope_graph_capture.{def_kind_namespace};
+
+import resolve.scope_graph_foreign.{extract_foreign_scope_nodes};
 
 import span.types.{Span};
 
@@ -146,4 +152,38 @@ scope_edges_has_name(edges: [ScopeDeclEdge], name: SymId, ns: Namespace) -> bool
     };
   };
   st.found
+}
+
+/// Builds an immutable [ScopeGraph] and attaches read-only external `@foreign` scope nodes extracted from
+/// [arena] (EVCS 2023 read-only foreign scope nodes).
+///
+/// Mirrors `scope_graph_build::build_scope_graph` + `scope_graph_foreign::extract_foreign_scope_nodes`.
+///
+/// ## Params
+/// - [root_scope]: Root unit scope handle.
+/// - [parents]: Parent link table indexed by `ScopeId.raw`.
+/// - [spans]: Source span table indexed by `ScopeId.raw`.
+/// - [defs]: Resolver definition arena.
+/// - [log]: Recorded import/wildcard edges.
+/// - [refs]: Recorded reference records.
+/// - [arena]: Parsed [AstArena].
+/// - [decl_defs]: Dense map from `decl_id` to `DefId | #none`.
+/// - [interner]: Shared [StringInterner].
+///
+/// ## Returns
+/// Immutable [ScopeGraph] populated with read-only `@foreign` scope nodes.
+build_scope_graph_with_foreign(
+  root_scope: ScopeId,
+  parents: [#none | #some(ScopeId)],
+  spans: [Span],
+  defs: [DefInfo],
+  log: ScopeGraphLog,
+  refs: [ScopeRefRecord],
+  arena: AstArena,
+  decl_defs: [DefId | #none],
+  interner: StringInterner,
+) -> ScopeGraph {
+  base = build_scope_graph(root_scope, parents, spans, defs, log, refs);
+  foreign_nodes = extract_foreign_scope_nodes(arena, decl_defs, defs, interner);
+  base with { foreign_nodes = foreign_nodes }
 }

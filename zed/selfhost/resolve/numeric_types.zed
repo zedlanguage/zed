@@ -1,0 +1,134 @@
+//! On-demand prelude type resolution for the full fixed-width / sub-byte integer (`i1`..`i128`, `u1`..`u128`,
+//! `t1_58`) and extended GPU/CPU float (`f128`, `tf32`, `f8e4m3*`, `f8e5m2*`, `bf8`, `f6*`, `f4e2m1`, `e8m0`)
+//! family.
+//!
+//! Mirrors: crates/zed-resolve/src/numeric_types.rs
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve, sym_set_insert};
+
+import resolve.deps.text.{is_ascii_digit, str_byte};
+
+import resolve.model.{DefId, DefInfo, ScopeId, UnitId};
+
+import resolve.scopes_core.{env_alloc_def};
+
+import resolve.scopes_types.{LexicalEnv, TyEntry};
+
+import resolve.suggest_tier.{CheckedTyLookup, env_lookup_type_checked};
+
+import span.types.{span_synthetic};
+
+/// Result of [lookup_or_builtin_type] pairing the updated [LexicalEnv] with [CheckedTyLookup].
+///
+/// ## Fields
+/// - [env]: Updated lexical environment (lazily populated on built-in numeric hit).
+/// - [lookup]: Resolved [CheckedTyLookup] outcome.
+struct BuiltinTyLookupOut { env: LexicalEnv, lookup: CheckedTyLookup }
+
+/// Parses a positive ASCII decimal width in `1..=128` starting at byte index `1` of [name].
+local parse_bit_width(name: Utf8String) -> int {
+  n = name.byte_len;
+  if n < 2 || n > 4 {
+    return 0;
+  };
+  first = str_byte(name, 1);
+  if first == 48 {
+    return 0;
+  };
+  r = loop i {
+    initial .acc = 0;
+    initial .ok = true;
+    while i + 1 < n && ok;
+    b = str_byte(name, i + 1);
+    if is_ascii_digit(b) {
+      acc' = acc * 10 + (b - 48);
+    } else {
+      ok' = false;
+    };
+  };
+  if r.ok && r.acc >= 1 && r.acc <= 128 { r.acc } else { 0 }
+}
+
+/// Returns `true` iff [name] is a built-in extended numeric type (`i1`..`i128`, `u1`..`u128`, `t1_58`, or
+/// extended GPU/CPU float formats).
+///
+/// Mirrors `numeric_types::is_builtin_numeric_type_name`.
+///
+/// ## Params
+/// - [name]: Candidate type identifier text.
+///
+/// ## Returns
+/// `true` iff [name] names an on-demand built-in numeric type.
+is_builtin_numeric_type_name(name: Utf8String) -> bool {
+  if name == "t1_58"
+    || name == "f128"
+    || name == "tf32"
+    || name == "f8e4m3"
+    || name == "f8e4m3fn"
+    || name == "f8e4m3fnuz"
+    || name == "f8e5m2"
+    || name == "bf8"
+    || name == "f8e5m2fnuz"
+    || name == "f6e2m3"
+    || name == "f6e3m2"
+    || name == "f4e2m1"
+    || name == "e8m0" {
+    return true;
+  };
+  b0 = str_byte(name, 0);
+  if b0 != 105 && b0 != 117 {
+    return false;
+  };
+  parse_bit_width(name) > 0
+}
+
+/// Lazily registers [sym] as a root prelude numeric type in [env] when [sym] names a valid built-in numeric
+/// type.
+local try_resolve_builtin_numeric_type(
+  env: LexicalEnv,
+  interner: StringInterner,
+  sym: SymId,
+) -> BuiltinTyLookupOut = match interner_resolve(interner, sym) {
+  #none -> BuiltinTyLookupOut(env:, lookup: #checkedTyNone),
+  name -> if !is_builtin_numeric_type_name(name) { BuiltinTyLookupOut(env:, lookup: #checkedTyNone) } else {
+    info = DefInfo(
+      name: sym,
+      kind: #dkPrelude(false),
+      visibility: #visPublic,
+      unit: UnitId(raw: 0),
+      scope: ScopeId(raw: 0),
+      span: span_synthetic(),
+      is_top: true,
+    );
+    (e1, def_id) = env_alloc_def(env, info);
+    prev: [TyEntry] = match e1.ty_stacks.get(sym.raw) { #notFound -> [], xs -> xs };
+    entry = TyEntry(scope: ScopeId(raw: 0), def: def_id, ambiguous_defs: []);
+    e2 = e1 with {
+      ty_stacks = e1.ty_stacks.set(sym.raw, prev.push(entry)),
+      visible_ty_syms = sym_set_insert(e1.visible_ty_syms, sym),
+    };
+    BuiltinTyLookupOut(env: e2, lookup: #checkedTyFound(def_id))
+  },
+};
+
+/// Looks up [sym] in [env] or lazily registers a built-in numeric type (`i1..i128`, `u1..u128`, `t1_58`,
+/// extended GPU/CPU floats) when unshadowed.
+///
+/// Mirrors `numeric_types::lookup_or_builtin_type`.
+///
+/// ## Params
+/// - [env]: Active [LexicalEnv].
+/// - [interner]: Shared [StringInterner].
+/// - [sym]: Type name symbol to resolve.
+///
+/// ## Returns
+/// [BuiltinTyLookupOut] carrying updated [LexicalEnv] and [CheckedTyLookup].
+lookup_or_builtin_type(
+  env: LexicalEnv,
+  interner: StringInterner,
+  sym: SymId,
+) -> BuiltinTyLookupOut = match env_lookup_type_checked(env, sym) {
+  #checkedTyFound(def_id) -> BuiltinTyLookupOut(env:, lookup: #checkedTyFound(def_id)),
+  #checkedTyAmbig(cands) -> BuiltinTyLookupOut(env:, lookup: #checkedTyAmbig(cands)),
+  #checkedTyNone -> try_resolve_builtin_numeric_type(env, interner, sym),
+};

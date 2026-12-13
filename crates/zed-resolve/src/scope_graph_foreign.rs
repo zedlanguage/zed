@@ -176,6 +176,8 @@ fn build_foreign_sig(
     interner: &StringInterner,
 ) -> ForeignAbiSig {
     let mut pos_strings = Vec::new();
+    let mut explicit_lib = None;
+    let mut explicit_sym = None;
     let mut explicit_abi = None;
     let mut isolated = false;
     for arg in &annot.args {
@@ -184,6 +186,16 @@ fn build_foreign_sig(
             .value
             .and_then(|eid| expr_string_or_atom(arena, eid, interner));
         match key {
+            Some("library" | "lib") => {
+                if let Some(s) = val_str {
+                    explicit_lib = Some(s);
+                }
+            }
+            Some("symbol") => {
+                if let Some(s) = val_str {
+                    explicit_sym = Some(s);
+                }
+            }
             Some("abi") => {
                 if let Some(lbl) = val_str.as_deref() {
                     explicit_abi = ForeignAbiKind::from_label(lbl);
@@ -204,13 +216,11 @@ fn build_foreign_sig(
             _ => {}
         }
     }
-    let library = pos_strings
-        .first()
-        .cloned()
+    let library = explicit_lib
+        .or_else(|| pos_strings.first().cloned())
         .unwrap_or_else(|| "c".to_owned());
-    let symbol = pos_strings
-        .get(1)
-        .cloned()
+    let symbol = explicit_sym
+        .or_else(|| pos_strings.get(1).cloned())
         .unwrap_or_else(|| local_name.to_owned());
     let abi = explicit_abi.unwrap_or_else(|| ForeignAbiKind::infer_from_library(&library));
     let (params, ret) = extract_decl_sig_types(arena, inner_id, interner);
@@ -358,6 +368,12 @@ sig_only: #ok;
 
 @foreign("libm")
 tuple_fn(a: (int, int)) -> _ = a;
+
+@foreign(lib: "libssl", symbol: "SHA256_Init")
+sha_init(ctx: int) -> int = ctx;
+
+@foreign(library: "wasi_preview1", symbol: "fd_read", abi: "wasi")
+wasi_read(fd: int) -> int = fd;
 "#;
         let mut interner = StringInterner::new();
         let parsed = parse_module(FileId(0), src, &mut interner);
@@ -365,7 +381,15 @@ tuple_fn(a: (int, int)) -> _ = a;
         let prel = PreludeConfig::standard(&mut interner);
         let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prel);
         let foreign = resolved.scope_graph().foreign_nodes();
-        assert!(foreign.len() >= 3, "foreign nodes: {foreign:?}");
+        assert!(foreign.len() >= 5, "foreign nodes: {foreign:?}");
+        assert!(
+            foreign
+                .iter()
+                .any(|n| n.sig.library == "libssl" && n.sig.symbol == "SHA256_Init")
+        );
+        assert!(foreign.iter().any(|n| n.sig.library == "wasi_preview1"
+            && n.sig.symbol == "fd_read"
+            && n.sig.abi == ForeignAbiKind::Wasm));
         assert!(foreign.iter().any(|n| n.sig.abi == ForeignAbiKind::Gpu
             && n.sig.isolated
             && n.sig.params.iter().any(|p| p.contains("Vec(...)"))

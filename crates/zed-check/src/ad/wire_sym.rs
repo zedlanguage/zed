@@ -5,11 +5,12 @@
 #![forbid(unsafe_code)]
 
 use zed_diag::DiagDoc;
+use zed_hash::FastHashSet;
 use zed_intern::Interner;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, CallArg, Expr, ExprId};
-use zed_types::{TypeId, TypeNode, without_atoms};
+use zed_types::{TypeArena, TypeId, TypeNode, without_atoms};
 
 use crate::calls::ResolvedCallArg;
 use crate::env::TypeEnv;
@@ -40,6 +41,49 @@ pub(crate) fn record_local_fn_binding(
     }
 }
 
+/// Iteratively checks whether `root` or any nested component (union, tuple,
+/// record, array, set, morphism, range, function, payload atom, intersection,
+/// negation, difference, or recursive `mu` body) carries a floating-point type.
+pub(crate) fn type_contains_float(arena: &TypeArena, root: TypeId) -> bool {
+    let mut visited = FastHashSet::default();
+    let mut stack = vec![root];
+    while let Some(tid) = stack.pop() {
+        if !visited.insert(tid) {
+            continue;
+        }
+        match arena.get(tid) {
+            Some(TypeNode::Float(_)) => return true,
+            Some(
+                TypeNode::AtomPayload { payload: child, .. }
+                | TypeNode::Array { elem: child, .. }
+                | TypeNode::Set(child)
+                | TypeNode::Range { elem: child, .. }
+                | TypeNode::Neg(child)
+                | TypeNode::Mu { body: child, .. },
+            ) => stack.push(*child),
+            Some(TypeNode::Diff(lhs, rhs)) => stack.extend([*lhs, *rhs]),
+            Some(TypeNode::Morphism {
+                guarantee,
+                permission,
+                val,
+                ..
+            }) => stack.extend([*guarantee, *permission, *val]),
+            Some(TypeNode::Fn { params, ret }) => {
+                stack.push(*ret);
+                stack.extend(params.iter().copied());
+            }
+            Some(TypeNode::Tuple(elems) | TypeNode::Union(elems) | TypeNode::Inter(elems)) => {
+                stack.extend(elems.iter().copied());
+            }
+            Some(TypeNode::Record(rec)) => {
+                stack.extend(rec.fields.iter().map(|f| f.ty));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(super) fn check_sym_surface(
     env: &mut TypeEnv,
     kind: AdSurfaceKind,
@@ -49,9 +93,10 @@ pub(super) fn check_sym_surface(
     opts: &AdOptions,
     span: Span,
 ) -> Option<(AdInvokeMode, TypeId)> {
-    let base_ret = without_atoms(&mut env.arena, ret_ty);
-    let is_float = |t: TypeId| matches!(env.arena.get(t), Some(TypeNode::Float(_)));
-    let has_float = is_float(base_ret) || param_tys.iter().any(|&t| is_float(t));
+    let has_float = type_contains_float(&env.arena, ret_ty)
+        || param_tys
+            .iter()
+            .any(|&t| type_contains_float(&env.arena, t));
     if matches!(kind, AdSurfaceKind::SymSimplify | AdSurfaceKind::SymExpand)
         && has_float
         && !opts.use_reals
@@ -266,4 +311,120 @@ fn parse_nonneg_int_lit(ast: &AstArena, interner: &Interner, eid: ExprId) -> Opt
             .ok();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::StringInterner;
+    use zed_types::{TypeArena, TypeNode};
+
+    #[test]
+    fn type_contains_float_covers_all_composite_variants_and_cycles() {
+        let mut arena = TypeArena::new();
+        let mut interner = StringInterner::new();
+        let f64_ty = arena.f64_ty;
+        let int_ty = arena.int_ty;
+        let tag = interner.intern("ok");
+        let fld = interner.intern("x");
+        assert!(type_contains_float(&arena, f64_ty));
+        assert!(!type_contains_float(&arena, int_ty));
+        let payload = arena.atom_payload(tag, f64_ty);
+        assert!(type_contains_float(&arena, payload));
+        let arr = arena.array(f64_ty);
+        assert!(type_contains_float(&arena, arr));
+        let set_ty = arena.set(f64_ty);
+        assert!(type_contains_float(&arena, set_ty));
+        let rng = arena.range(f64_ty);
+        assert!(type_contains_float(&arena, rng));
+        let neg = arena.neg(f64_ty);
+        assert!(type_contains_float(&arena, neg));
+        let diff = arena.intern(TypeNode::Diff(int_ty, f64_ty));
+        assert!(type_contains_float(&arena, diff));
+        let morph = arena.morphism(int_ty, f64_ty, true);
+        assert!(type_contains_float(&arena, morph));
+        let func = arena.func([int_ty], f64_ty);
+        assert!(type_contains_float(&arena, func));
+        let tup = arena.tuple([int_ty, f64_ty]);
+        assert!(type_contains_float(&arena, tup));
+        let uni = arena.union([int_ty, f64_ty]);
+        assert!(type_contains_float(&arena, uni));
+        let inter = arena.intern(TypeNode::Inter(vec![int_ty, f64_ty].into_boxed_slice()));
+        assert!(type_contains_float(&arena, inter));
+        let rec = arena.closed_record([(fld, f64_ty)]);
+        assert!(type_contains_float(&arena, rec));
+        let mv = arena.mu_var(0);
+        let mu_body = arena.tuple([f64_ty, mv]);
+        let mu_ty = arena.mu(None, mu_body);
+        assert!(matches!(mu_ty, Ok(id) if type_contains_float(&arena, id)));
+        // DAG with shared non-float nodes exercises visited deduplication.
+        let shared = arena.tuple([int_ty, int_ty]);
+        let pair = arena.tuple([shared, shared]);
+        assert!(!type_contains_float(&arena, pair));
+    }
+
+    #[test]
+    fn wire_sym_surface_operators_and_options_coverage() {
+        let check = |src: &str| {
+            let mut interner = StringInterner::new();
+            let (_, _, typed) = crate::check_module_source_with_config(
+                zed_span::FileId(0),
+                src,
+                &mut interner,
+                crate::CheckConfig::default(),
+            );
+            typed
+                .diags
+                .as_slice()
+                .iter()
+                .map(|d| d.code)
+                .collect::<Vec<_>>()
+        };
+        // integral: curried, applied, wrong param arity, non-numeric, wrong value arity
+        assert!(
+            check("f(x: int) -> int = x; main() -> int { g = integral(f); g(2, 1) }").is_empty()
+        );
+        assert!(check("f(x: int) -> int = x; main() -> int = integral(f, 2, 1);").is_empty());
+        assert!(
+            check("f(a: int, b: int) -> int = a + b; main() -> int = integral(f, 1, 2);")
+                .iter()
+                .any(|c| *c == E_AD_ARITY_MISMATCH)
+        );
+        assert!(
+            check("f(x: bool) -> bool = x; main() -> bool = integral(f, true, false);")
+                .iter()
+                .any(|c| *c == E_AD_NON_DIFFERENTIABLE_TYPE)
+        );
+        assert!(
+            check("f(x: int) -> int = x; main() -> int = integral(f, 1);")
+                .iter()
+                .any(|c| *c == E_AD_ARITY_MISMATCH)
+        );
+        // bool symbolic (nnf/cnf): curried, applied, non-bool, wrong value arity
+        assert!(check("f(a: bool, b: bool) -> bool = a && b; main() -> bool { g = nnf(f); g(true, false) }").is_empty());
+        assert!(check("f(a: bool) -> bool = !a; main() -> bool = cnf(f, true);").is_empty());
+        assert!(
+            check(r#"f(x: Utf8String) -> Utf8String = x; main() -> Utf8String = dnf(f, "a");"#)
+                .iter()
+                .any(|c| *c == E_AD_NON_DIFFERENTIABLE_TYPE)
+        );
+        assert!(
+            check("f(a: bool, b: bool) -> bool = a || b; main() -> bool = anf(f, true);")
+                .iter()
+                .any(|c| *c == E_AD_ARITY_MISMATCH)
+        );
+        // simplify/expand param float check + options (laws, kinks, axis, checkpoints: 0, steps, unknown label)
+        assert!(
+            check("f(p: (f64, int)) -> int = 1; main() -> int { s = simplify(f); s((1.0, 2)) }")
+                .iter()
+                .any(|c| *c == E_SYM_FLOAT_LAWS)
+        );
+        assert!(check("f(x: f64) -> f64 = x; main() -> f64 = derivative(f, 1.0, kinks: #zero, axis: 0, steps: 2);").is_empty());
+        assert!(
+            check("f(x: f64) -> f64 = x; main() -> f64 = derivative(f, 1.0, checkpoints: 0);")
+                .iter()
+                .any(|c| *c == E_AD_ARITY_MISMATCH)
+        );
+        assert!(check("f(x: int) -> int = x; main() -> int = simplify(f, extra: 1);").is_empty());
+    }
 }

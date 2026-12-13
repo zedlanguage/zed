@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-check/src/ad/wire_sym.rs
 
+import types.arena_node.{TypeArena, TypeId};
+
 /// Surface symbolic algebra operator kind recognized by the checker.
 type SymSurfaceOp = #symDiff
   | #symIntegral
@@ -33,8 +35,102 @@ sym_surface_op_name(op: SymSurfaceOp) -> Utf8String = match op {
   #symCollect -> "collect",
 };
 
-/// Arity & carrier check verdict for a surface `integral` or Boolean normal-form call.
+/// Arity & carrier check verdict for a surface `integral`, `simplify`/`expand`, or Boolean normal-form call.
 type SymCheckVerdict = #curried | #applied | #errArity | #errCarrier | #errFloatLaws;
+
+/// Pushes all elements of [items] onto [stack].
+local push_type_ids(stack: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
+  initial .out = stack;
+  while i < items.len;
+  out' = match items[i] { #outOfBounds -> out, tid -> out.push(tid) };
+}.out;
+
+/// Iteratively checks whether [root] or any nested component (union, tuple, record, array, set, morphism,
+/// range, function, payload atom, intersection, negation, difference, or recursive `mu` body) carries a
+/// floating-point type.
+///
+/// Mirrors `wire_sym::type_contains_float`.
+///
+/// ## Params
+/// - [arena]: Owning [TypeArena].
+/// - [root]: Starting [TypeId].
+///
+/// ## Returns
+/// `true` iff any reachable node under [root] is `#float(_)`.
+type_contains_float(arena: TypeArena, root: TypeId) -> bool {
+  loop {
+    initial .found = false;
+    initial head = 0;
+    initial queue: [TypeId] = [root];
+    initial visited: Set(int) = Set();
+    while !found && head < queue.len;
+    tid = queue[head] else #outOfBounds -> root;
+    head' = head + 1;
+    if !visited.contains(tid.raw) {
+      visited' = visited.insert(tid.raw);
+      (found', queue') = match if tid.raw < 0 { #none } else {
+        arena.nodes[tid.raw] else #outOfBounds -> #none
+      } {
+        #float(_) -> (true, queue),
+        #atomPayload(_, child) -> (false, queue.push(child)),
+        #array(child, _) -> (false, queue.push(child)),
+        #set(child) -> (false, queue.push(child)),
+        #range(child, _) -> (false, queue.push(child)),
+        #neg(child) -> (false, queue.push(child)),
+        #mu(_, child) -> (false, queue.push(child)),
+        #diff(lhs, rhs) -> (false, queue.push(lhs).push(rhs)),
+        #morphism(g, p, v, _) -> (false, queue.push(g).push(p).push(v)),
+        #fnTy(params, ret) -> (false, push_type_ids(queue.push(ret), params)),
+        #tuple(elems) -> (false, push_type_ids(queue, elems)),
+        #union(elems) -> (false, push_type_ids(queue, elems)),
+        #inter(elems) -> (false, push_type_ids(queue, elems)),
+        #record(rec) -> (
+          false,
+          loop j {
+            initial .s = queue;
+            while j < rec.fields.len;
+            s' = match rec.fields[j] { #outOfBounds -> s, f -> s.push(f.ty) };
+          }.s,
+        ),
+        _ -> (false, queue),
+      };
+    };
+  }.found
+}
+
+/// Validates arity, axis bounds, and floating-point `laws: #reals` opt-in for surface `diff`, `simplify`, and
+/// `expand` calls (`design/04-05 §9.1`).
+///
+/// Mirrors `wire_sym::check_sym_surface`.
+///
+/// ## Params
+/// - [op]: Surface symbolic operator.
+/// - [param_count]: Number of parameters on the target callable.
+/// - [pos_arg_count]: Number of extra positional value arguments supplied at the call site.
+/// - [axis]: Differentiation axis index (checked for `#symDiff`).
+/// - [has_float]: `true` when any parameter or return type transitively contains a float carrier.
+/// - [use_reals]: `true` when `laws: #reals` opt-in was provided.
+///
+/// ## Returns
+/// [SymCheckVerdict] indicating `#curried`, `#applied`, `#errArity`, or `#errFloatLaws`.
+check_sym_arity_and_carrier(
+  op: SymSurfaceOp,
+  param_count: int,
+  pos_arg_count: int,
+  axis: int,
+  has_float: bool,
+  use_reals: bool,
+) -> SymCheckVerdict {
+  is_alg = match op { #symSimplify -> true, #symExpand -> true, _ -> false };
+  if is_alg && has_float && !use_reals {
+    return #errFloatLaws;
+  };
+  is_diff = match op { #symDiff -> true, _ -> false };
+  if is_diff && param_count > 0 && (axis < 0 || axis >= param_count) {
+    return #errArity;
+  };
+  if pos_arg_count == 0 { #curried } else if pos_arg_count == param_count { #applied } else { #errArity }
+}
 
 /// Validates arity and carrier rules for surface `integral(f)` / `integral(f, x, c)`.
 ///
