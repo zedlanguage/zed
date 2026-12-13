@@ -230,7 +230,16 @@ local array_or_pvec_items(heap: RtHeap, arr: Word) -> #none | #some([Word]) = ma
   arr,
 ) {
   #rtErr(_) -> match heap_array_items(heap, arr) {
-    #rtErr(_) -> match heap_pvec_to_vec(heap, arr) { #rtErr(_) -> #none, xs -> #some(xs) },
+    #rtErr(_) -> match heap_pvec_to_vec(heap, arr) {
+      #rtErr(_) -> match heap_ptr_of(arr) {
+        #rtErr(_) -> #none,
+        addr -> match heap_slot_get(heap, addr) {
+          #rtErr(_) -> #none,
+          slot -> if slot.hdr.tag == obj_tag_tuple() then #some(slot.words) else #none,
+        },
+      },
+      xs -> #some(xs),
+    },
     xs -> #some(xs),
   },
   xs -> #some(xs),

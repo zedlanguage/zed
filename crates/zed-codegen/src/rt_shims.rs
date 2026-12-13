@@ -413,6 +413,7 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_unchecked_owned(
             Ok(ObjTag::PVecRoot) => c.heap.pvec_get(arr, idx as u64),
             Ok(ObjTag::PamSeq) => c.heap.pam_seq_get(arr, idx as u64),
             Ok(ObjTag::Array) => c.heap.array_get(arr, idx as usize),
+            Ok(ObjTag::Tuple) => c.heap.tuple_get(arr, idx as usize),
             _ => return Word::atom(builtin_atom::OUT_OF_BOUNDS),
         };
         let Ok(w) = elem else {

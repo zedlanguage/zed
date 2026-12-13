@@ -670,6 +670,15 @@ fn rt_flat_vec_shims_and_oom_paths() {
             zed_jit_array_get_unchecked_owned(c, fi.tag(), fi.payload_bits(), 1),
             Word::int(20)
         );
+        let tup = (*c)
+            .heap
+            .alloc_tuple(&[Word::int(77), Word::int(88)])
+            .unwrap_or(Word::unit());
+        assert_eq!(
+            zed_jit_array_get_unchecked_owned(c, tup.tag(), tup.payload_bits(), 1),
+            Word::int(88)
+        );
+        let _ = (*c).heap.dec_rc(tup);
         assert_eq!(zed_jit_array_get_unchecked_owned(c, 0, 0, 0), oob);
         assert_eq!(
             c3(
