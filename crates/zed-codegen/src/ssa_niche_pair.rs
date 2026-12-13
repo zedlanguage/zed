@@ -414,7 +414,7 @@ pub(crate) fn emit_tuple_get_or_niched<M: Module>(
     {
         return emit_niched_pair_get(fl, raw, idx, sentinel);
     }
-    crate::ssa_coll::emit_tuple_get(fl, inputs, idx, out_repr, is_take)
+    crate::scalar_ret_lower::tuple_get_or_scalar(fl, inputs, idx, out_repr, is_take)
 }
 
 /// Increments RC for `vid`, taking the niched-pair fast path or inline/boxed Word RC path.

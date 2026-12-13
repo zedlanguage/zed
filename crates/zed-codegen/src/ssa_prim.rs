@@ -26,6 +26,7 @@ use crate::ssa_fast_div::{
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
+use crate::ssa_niche_pair::{emit_tuple_get_or_niched, emit_tuple_make_or_niched};
 use crate::ssa_par_fold::try_emit_par_fold;
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
@@ -195,10 +196,10 @@ pub fn emit_prim<M: Module>(
     opt: NodeOptInfo,
 ) -> Result<SsaVal, CodegenError> {
     Ok(match op {
-        PrimOp::TupleMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, true),
+        PrimOp::TupleMake => emit_tuple_make_or_niched(fl, inputs, opt.reuse_from, out_repr),
         PrimOp::ArrayMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, false),
         PrimOp::TupleGet(idx) => {
-            sr::tuple_get_or_scalar(fl, inputs, idx, out_repr, has_dismantle_take(fl, nid))
+            emit_tuple_get_or_niched(fl, inputs, idx, out_repr, has_dismantle_take(fl, nid))
         }
         PrimOp::ArrayGet => emit_array_get(fl, inputs, out_repr, opt.elide_bounds),
         PrimOp::ArrayLen => emit_array_len(fl, inputs, out_repr),
