@@ -882,4 +882,17 @@ fn guard_ad_opt_and_cryptosafe_edge_coverage() {
     assert!(!rep.to_string().is_empty());
     rep.skipped = Some("test");
     assert!(rep.to_string().contains("skipped=test"));
+    struct FailAfter(usize);
+    impl std::fmt::Write for FailAfter {
+        fn write_str(&mut self, _s: &str) -> std::fmt::Result {
+            if self.0 == 0 {
+                return Err(std::fmt::Error);
+            }
+            self.0 -= 1;
+            Ok(())
+        }
+    }
+    for n in 0..16 {
+        let _ = std::fmt::write(&mut FailAfter(n), format_args!("{rep}"));
+    }
 }
