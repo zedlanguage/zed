@@ -387,10 +387,12 @@ mod tests {
         obj.extend_from_slice(&shstr);
         let eh_off = obj.len();
         obj.extend_from_slice(&[0x11; 16]);
+        let tiny_off = obj.len();
+        obj.push(0x90); // 1-byte .text section -> write_trap_body returns false
         let shoff2 = obj.len();
         obj[40..48].copy_from_slice(&(shoff2 as u64).to_le_bytes());
         obj[58..60].copy_from_slice(&(SHDR64_MIN_SIZE as u16).to_le_bytes());
-        obj[60..62].copy_from_slice(&(names.len() as u16).to_le_bytes());
+        obj[60..62].copy_from_slice(&((names.len() + 2) as u16).to_le_bytes());
         obj[62..64].copy_from_slice(&1u16.to_le_bytes());
         let mut add_h = |noff: u32, off: usize, sz: usize| {
             let mut h = [0u8; SHDR64_MIN_SIZE];
@@ -404,6 +406,12 @@ mod tests {
         add_h(noffs[2], eh_off, 16);
         add_h(noffs[3], eh_off, 16);
         add_h(noffs[4], 999_999, 8);
+        add_h(noffs[4], tiny_off, 1);
+        add_h(999_999, eh_off, 4); // OOB sh_name -> cstr_at None
         assert_eq!(prune_elf64_rel_panic_roots(&mut obj), 2);
+        assert!(cstr_at(b"no_nul", 0).is_none());
+        assert!(read_u16_le(&[0], 0).is_none());
+        assert!(read_u32_le(&[0; 2], 0).is_none());
+        assert!(read_u64_le(&[0; 4], 0).is_none());
     }
 }
