@@ -1,0 +1,164 @@
+//! Tests and negative controls for hint-driven SSA move coalescing (`regalloc_coalesce.zed`). Pure test
+//! module (`PortCaps = []`).
+
+import reg_model.{ArchRegModel, OP_CLASS_ALU, arch_reg_model_from_abi};
+
+import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc};
+
+import regalloc_coalesce.{RaMoveHints, count_emitted_moves, wimmer_franz_alloc_coalesced};
+
+import spec.{
+  TARGET_AARCH64_LINUX,
+  TARGET_AARCH64_MACOS,
+  TARGET_AARCH64_WINDOWS,
+  TARGET_X86_64_LINUX,
+  TARGET_X86_64_WINDOWS,
+  abi_spec_for_target,
+};
+
+import util.{fill_i, gi};
+
+/// Builds a loop + 4-arg call + return workload for [target_id].
+local loop_call_workload(target_id: int) -> (ArchRegModel, RaProgram, RaMoveHints) | #invalidTarget {
+  match abi_spec_for_target(target_id) {
+    #invalidTarget -> #invalidTarget,
+    sp -> {
+      m = arch_reg_model_from_abi(sp);
+      a0 = gi(sp.gpr_arg_regs, 0, 0);
+      a1 = gi(sp.gpr_arg_regs, 1, 1);
+      a2 = gi(sp.gpr_arg_regs, 2, 2);
+      a3 = gi(sp.gpr_arg_regs, 3, 3);
+      r0 = gi(sp.gpr_ret_regs, 0, 0);
+      prog = RaProgram(
+        num_vregs: 10,
+        start_pos: [0, 1, 2, 3, 6, 7, 8, 9, 14, 18],
+        end_pos: [5, 6, 7, 8, 11, 11, 11, 11, 17, 22],
+        is_vec: fill_i(10, 0),
+        fixed_reg: fill_i(10, -1),
+        op_class: fill_i(10, OP_CLASS_ALU),
+        src0_vreg: fill_i(10, -1),
+        src1_vreg: fill_i(10, -1),
+        call_positions: [12],
+        clobber_pos: [],
+        clobber_mask: [],
+        out_arg_bytes: 0,
+      );
+      hints = RaMoveHints(
+        copy_dst: [4, 5, 6, 7, 9],
+        copy_src: [0, 1, 2, 3, 8],
+        pref_reg: [-1, -1, -1, -1, a3, a2, a1, a0, -1, r0],
+      );
+      (m, prog, hints)
+    },
+  }
+}
+
+/// Returns `(total_moves, baseline_emitted, coalesced_emitted)` on [target_id] (`(-1,-1,-1)` on error).
+coalesce_savings_probe(target_id: int) -> (int, int, int) = match loop_call_workload(target_id) {
+  #invalidTarget -> (-1, -1, -1),
+  (m, prog, hints) -> match wimmer_franz_alloc(m, prog) {
+    #reservedRegViolation -> (-1, -1, -1),
+    base_ra -> match wimmer_franz_alloc_coalesced(m, prog, hints) {
+      #reservedRegViolation -> (-1, -1, -1),
+      coal -> {
+        (tot, _, base_emit) = count_emitted_moves(base_ra, hints);
+        (tot, base_emit, coal.emitted_moves)
+      },
+    },
+  },
+};
+
+/// Verifies move coalescing reduces emitted moves across SysV, Win64, and AAPCS64.
+test_regalloc_move_coalescing_reduces_moves() -> bool {
+  targets = [
+    TARGET_X86_64_LINUX,
+    TARGET_X86_64_WINDOWS,
+    TARGET_AARCH64_LINUX,
+    TARGET_AARCH64_MACOS,
+    TARGET_AARCH64_WINDOWS,
+  ];
+  loop i {
+    initial .all_ok = true;
+    while i < targets.len && all_ok;
+    tid = gi(targets, i, 0);
+    all_ok' = match loop_call_workload(tid) {
+      #invalidTarget -> false,
+      (m, prog, hints) -> match wimmer_franz_alloc(m, prog) {
+        #reservedRegViolation -> false,
+        base_ra -> match wimmer_franz_alloc_coalesced(m, prog, hints) {
+          #reservedRegViolation -> false,
+          coal -> {
+            (_, _, base_emit) = count_emitted_moves(base_ra, hints);
+            verify_ra_result(m, prog, coal.res) && coal.emitted_moves < base_emit && coal.emitted_moves == 0
+          },
+        },
+      },
+    };
+  }.all_ok
+}
+
+/// Verifies reserved x18, call-clobber, and idiv-clobber hints are safely rejected.
+test_regalloc_coalescing_negative_controls() -> bool {
+  ts = [TARGET_AARCH64_MACOS, TARGET_AARCH64_WINDOWS];
+  x18_ok = loop i {
+    initial .ok = true;
+    while i < ts.len && ok;
+    ok' = match abi_spec_for_target(gi(ts, i, 4)) {
+      #invalidTarget -> false,
+      sp -> {
+        m = arch_reg_model_from_abi(sp);
+        prog = RaProgram(
+          num_vregs: 2,
+          start_pos: [0, 2],
+          end_pos: [4, 6],
+          is_vec: [0, 0],
+          fixed_reg: [-1, -1],
+          op_class: [OP_CLASS_ALU, OP_CLASS_ALU],
+          src0_vreg: [-1, -1],
+          src1_vreg: [-1, -1],
+          call_positions: [],
+          clobber_pos: [],
+          clobber_mask: [],
+          out_arg_bytes: 0,
+        );
+        hints = RaMoveHints(copy_dst: [], copy_src: [], pref_reg: [18, 18]);
+        match wimmer_franz_alloc_coalesced(m, prog, hints) {
+          #reservedRegViolation -> false,
+          c -> verify_ra_result(m, prog, c.res)
+            && gi(c.res.vreg_phys, 0, 18) != 18
+            && gi(c.res.vreg_phys, 1, 18) != 18,
+        }
+      },
+    };
+  }.ok;
+  clob_ok = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+    #invalidTarget -> false,
+    sp -> {
+      m = arch_reg_model_from_abi(sp);
+      prog = RaProgram(
+        num_vregs: 2,
+        start_pos: [0, 10],
+        end_pos: [8, 16],
+        is_vec: [0, 0],
+        fixed_reg: [-1, -1],
+        op_class: [OP_CLASS_ALU, OP_CLASS_ALU],
+        src0_vreg: [-1, -1],
+        src1_vreg: [-1, -1],
+        call_positions: [4],
+        clobber_pos: [12],
+        clobber_mask: [5],
+        out_arg_bytes: 0,
+      );
+      hints = RaMoveHints(copy_dst: [], copy_src: [], pref_reg: [7, 0]);
+      match wimmer_franz_alloc_coalesced(m, prog, hints) {
+        #reservedRegViolation -> false,
+        c -> {
+          p0 = gi(c.res.vreg_phys, 0, -1);
+          p1 = gi(c.res.vreg_phys, 1, -1);
+          verify_ra_result(m, prog, c.res) && p0 != 7 && p1 != 0 && p1 != 2
+        },
+      }
+    },
+  };
+  x18_ok && clob_ok
+}

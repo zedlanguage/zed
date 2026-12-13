@@ -10,6 +10,8 @@ import abi_spec.{TargetTriple, abi_spec_for, target_all, target_from_index};
 
 import elf64_link.{elf64_link};
 
+import icf.{IcfResult, ui_safe_icf};
+
 import link_bytes.{digest31};
 
 import link_demos.{demo_a64_linux, demo_a64_macos, demo_x64_linux, demo_x64_macos};
@@ -43,6 +45,26 @@ link_for_target(target: TargetTriple, img: UnitImage, ident: Utf8String) -> [int
       #wasm -> wasm32_wasi_link(img),
     }
   }
+}
+
+/// Runs deterministic Safe Identical Code Folding ([ui_safe_icf]) on [img] while preserving distinct
+/// addresses for [addr_taken], then links the folded image for [target].
+///
+/// ## Params
+/// - [target]: Destination [TargetTriple].
+/// - [img]: Relocatable `UnitImage`.
+/// - [addr_taken]: Atom ids whose runtime addresses must stay unique (never folded).
+/// - [ident]: Code-signature identifier used by Mach-O targets.
+///
+/// ## Returns
+/// `(linked_bytes, icf_result)` on success, or `#linkError`.
+link_for_target_icf(target: TargetTriple, img: UnitImage, addr_taken: [int], ident: Utf8String) -> (
+  [int],
+  IcfResult,
+)
+  | #linkError {
+  icf = ui_safe_icf(img, addr_taken);
+  match link_for_target(target, icf.image, ident) { #linkError -> #linkError, bytes -> (bytes, icf) }
 }
 
 /// Returns the canonical demonstration `UnitImage` for [target].
