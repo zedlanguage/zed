@@ -4,6 +4,8 @@
 
 import codegen.c_abi.layout.{layout_cache_new};
 
+import codegen.c_abi.target.{CAbiTarget};
+
 import codegen.c_abi.types.{
   CFnPtrSig,
   CTypeArena,
@@ -24,7 +26,7 @@ import codegen.ffi_call.plan_types.{
   OwnedHandleReturn,
 };
 
-import codegen.s1_core.bytes_util.{push_u16_le, push_u32_le};
+import codegen.s1_core.bytes_util.{push_i64_le, push_u16_le, push_u32_le};
 
 import codegen.s1_core.clif_ir.{CodegenError};
 
@@ -53,7 +55,8 @@ encode_ffi_desc(imp: ZirForeignImport) -> #ok([int]) | #err(CodegenError) {
   } else {
     f0 = if imp.isolated then 1 else 0;
     f1 = if imp.ret_must_consume then bitOr(f0, 2) else f0;
-    flags = if imp.commutes_all then bitOr(f1, 4) else f1;
+    f2 = if imp.commutes_all then bitOr(f1, 4) else f1;
+    flags = match imp.ret_refinement { #some(_) -> bitOr(f2, 8), #none -> f2 };
     // "ZFFI" = [90, 70, 70, 73]
     h0 = [90, 70, 70, 73, flags, zir_ffi_prim_tag(imp.ret), imp.params.len, 0];
     h1 = push_u32_le(
@@ -75,7 +78,24 @@ encode_ffi_desc(imp: ZirForeignImport) -> #ok([int]) | #err(CodegenError) {
     rel = match imp.release_symbol { #some(r) -> r, #none -> "" };
     match push_u16_str(h3, imp.library) {
       #err(e) -> #err(e),
-      #ok(h4) -> match push_u16_str(h4, imp.symbol) { #err(e) -> #err(e), #ok(h5) -> push_u16_str(h5, rel) },
+      #ok(h4) -> match push_u16_str(h4, imp.symbol) {
+        #err(e) -> #err(e),
+        #ok(h5) -> match push_u16_str(h5, rel) {
+          #err(e) -> #err(e),
+          #ok(h6) -> match imp.ret_refinement {
+            #none -> #ok(h6),
+            #some(rr) -> {
+              rf0 = match rr.min { #some(_) -> 1, #none -> 0 };
+              rf1 = match rr.max { #some(_) -> bitOr(rf0, 2), #none -> rf0 };
+              rflags = if rr.non_empty then bitOr(rf1, 4) else rf1;
+              lo_v = match rr.min { #some(v) -> v, #none -> 0 };
+              hi_v = match rr.max { #some(v) -> v, #none -> 0 };
+              h7 = push_u32_le(push_i64_le(push_i64_le(h6.push(rflags), lo_v), hi_v), rr.fail_atom);
+              #ok(h7)
+            },
+          },
+        },
+      },
     }
   }
 }
@@ -132,8 +152,19 @@ sanitize_logical_lib_name(raw: Utf8String) -> Utf8String {
   }
 }
 
+/// Maps host `(os, arch)` names to their canonical `CAbiTarget` (`lower_ssa.rs::c_abi_target_for_host`).
+c_abi_target_for_host(os: Utf8String, arch: Utf8String) -> CAbiTarget = if os == "windows"
+  && arch == "x86_64" { #win64 } else if arch == "aarch64" { #aarch64Aapcs64 } else if arch == "wasm32" {
+  #wasm32
+} else { #sysVAmd64 };
+
 /// Validates and lowers `ZirForeignImport` [imp] into a certified psABI `ForeignCallLoweringPlan`.
-plan_foreign_import(imp: ZirForeignImport) -> #ok(ForeignCallLoweringPlan) | #err(CodegenError) {
+plan_foreign_import(imp: ZirForeignImport) -> #ok(ForeignCallLoweringPlan)
+  | #err(CodegenError) = plan_foreign_import_for_target(imp, #sysVAmd64);
+
+/// Validates and lowers `ZirForeignImport` [imp] for explicit [target] into a certified psABI plan.
+plan_foreign_import_for_target(imp: ZirForeignImport, target: CAbiTarget) -> #ok(ForeignCallLoweringPlan)
+  | #err(CodegenError) {
   a0 = c_type_arena_new();
   a1, opaque_h = c_arena_opaque(a0, "ZedOpaqueHandle");
   a2, void_t = c_arena_prim(a1, #void);
@@ -191,7 +222,7 @@ plan_foreign_import(imp: ZirForeignImport) -> #ok(ForeignCallLoweringPlan) | #er
     includes_lost_atom: imp.lost_atom != u32_max(),
     requires_fp_isolation: true,
   );
-  cache = layout_cache_new(#sysVAmd64, #c11);
+  cache = layout_cache_new(target, #c11);
   match lower_foreign_call(a3, cache, decl) {
     #ok((_, plan)) -> #ok(plan),
     #err(_) -> #err(#backend("@foreign call planning failed for `" ++ imp.symbol ++ "`")),

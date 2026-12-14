@@ -41,9 +41,6 @@ ct_sat_add_u8(a: int[0..=255] with taint(#secret), b: int[0..=255] with taint(#s
 /// Capability lattice subset predicate: `true` iff every bit in [required] is present in [granted].
 caps_allows(granted: int, required: int) -> bool = bitAnd(required, bitXor(granted, -1)) == 0;
 
-/// Attenuates [parent_caps] with [child_mask] via lattice meet (`bitAnd`).
-caps_attenuate(parent_caps: int, child_mask: int) -> int = bitAnd(parent_caps, child_mask);
-
 /// Computes a deterministic 48-bit FNV-style chain MAC for a port replay step.
 local step_chain_mac(prev_mac: int, seq: int, port_id: int, payload_tag: int) -> int {
   h1 = bitAnd(bitXor(prev_mac, seq + 17) * 16777619, 281474976710655);
@@ -87,7 +84,7 @@ test_capability_lattice_and_fail_closed_escalation() -> bool {
   cap_fs = 4;
   cap_net = 8;
   pkg_granted = bitOr(cap_clock, bitOr(cap_log, cap_fs));
-  sandbox = caps_attenuate(pkg_granted, bitOr(cap_clock, cap_log));
+  sandbox = bitAnd(pkg_granted, bitOr(cap_clock, cap_log));
   ok_pos = caps_allows(pkg_granted, 0)
     && caps_allows(pkg_granted, cap_clock)
     && caps_allows(sandbox, bitOr(cap_clock, cap_log));

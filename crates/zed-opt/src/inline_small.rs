@@ -7,6 +7,9 @@ use zed_ds::Id;
 use zed_hash::FastHashMap;
 use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, RegionKind, ValueId, ZirModule};
 
+use crate::inline_leaf::inline_restitute_guard::{
+    breaks_call_restitution_with_subst, collect_region_gamma_guard_sources,
+};
 use crate::inline_small_clone::{
     apply_subst_in_region_tree, clone_region_nodes, commit_inlined_module,
     fold_projections_and_dce_in_func, push_child_regions, resolve_subst,
@@ -360,6 +363,7 @@ fn inline_calls_in_region(
         .get(rid)
         .map(|r| r.nodes.clone())
         .unwrap_or_default();
+    let gamma_sources = collect_region_gamma_guard_sources(module, rid, &orig_nodes);
     let mut new_nodes = Vec::with_capacity(orig_nodes.len());
     let mut subst: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let mut changed = false;
@@ -378,6 +382,11 @@ fn inline_calls_in_region(
             new_nodes.push(nid);
             continue;
         };
+        if breaks_call_restitution_with_subst(module, rid, nid, callee_fid, &gamma_sources, &subst)
+        {
+            new_nodes.push(nid);
+            continue;
+        }
         let Some((cloned, call_out, results)) =
             try_clone_direct_call(module, rid, nid, callee_fid, &subst)
         else {

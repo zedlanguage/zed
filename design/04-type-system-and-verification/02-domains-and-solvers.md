@@ -74,7 +74,7 @@ A predicate enters either as a **checked coercion** `x.refine(p) : T | #invalid`
 
 ### 2.3 Euclidean `div`/`mod`, `floatMod`, and Bit Operations (Normative)
 
-1. **Euclidean `div` / `mod`:** `a div b` accepts any `b != 0` (`floor(a / b)` for `b > 0`, `-floor(a / -b)` for `b < 0`). `x mod m` requires `m : int[1..]` (rejecting non-positive moduli statically, so `mod` has no `#divByZero`), guaranteeing `x == m * (x div m) + (x mod m)` and `0 <= x mod m < m`.
+1. **Euclidean `div` / `mod`:** `a div b` accepts any `b != 0` (`floor(a / b)` for `b > 0`, `-floor(a / -b)` for `b < 0`). `x mod m` requires a strictly positive modulus (`m : int[1..]`, producing `#divByZero` when `m <= 0` is not statically ruled out, and zero failure atoms once `m >= 1` is proved), guaranteeing `x == m * (x div m) + (x mod m)` and `0 <= x mod m < m`.
 2. **`floatMod(x, m)`:** For finite `x` and finite `m > 0.0` of one float format (`f16`/`bf16`/`f32`/`f64`), returns the format value in `[0.0, m)` nearest the exact residue `ρ = x - m * floor(x / m)` (ties to even; `floatMod(-0.0, m) == 0.0`), computed monotonically without directed rounding via exact `f = fmod(x, m)`, `f + 0.0` for `f >= 0.0`, and `s = f + m` clamped to `nextDown(m)` when `s == m`. `mod` on floats is a type error suggesting `floatMod`.
 3. **Bit operations:** `shl(x, k)` requires `k : int[0..]` (`x * 2^k`). `bitAnd`, `bitOr`, `bitXor`, `bitNot(x)` (`-1 - x`), and `shr(x, k)` (`x div 2^k`) operate over infinite two's-complement integers, agreeing with signed/unsigned fixed widths. Width-explicit `rotl`, `rotr`, `bitNot(x, width: w)`, and `popCount` on negative values read `w`-bit two's complement.
 

@@ -1,0 +1,110 @@
+//! Pure-Zed `1x -> 8x` scaling benchmarks porting the classic `bddicken` suite (`hello_world`, `fibonacci`,
+//! `loops`/`loops_u`, and banded wavefront `levenshtein_dp`).
+//!
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/bddicken_hello_world
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/bddicken_fibonacci
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/bddicken_loops
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/loops_u
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/bddicken_levenshtein
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/levenshtein_dp
+
+/// O(1) canonical `"Hello, World!"` ASCII digest verification (zero allocs).
+bench_o1_bddicken_hello_world(n: int) -> int {
+  msg = "Hello, World!";
+  b0 = msg.byte_at(0) else #outOfBounds -> 0;
+  b7 = msg.byte_at(7) else #outOfBounds -> 0;
+  b12 = msg.byte_at(12) else #outOfBounds -> 0;
+  salt = bitAnd(n, 0);
+  msg.byte_len * 1000 + b0 + b7 + b12 + salt
+} test { 0 -> 13192, 64 -> 13192 }
+
+/// Iterative O(n) Fibonacci step modulo `1000000007` (zero allocs).
+local fib_iter_rec(i: int, lim: int, a: int, b: int) -> int = if i >= lim { a } else {
+  fib_iter_rec(i + 1, lim, b, (a + b) mod 1000000007)
+};
+
+/// O(n) zero-allocation iterative Fibonacci benchmark over `n * 8` steps.
+bench_zero_bddicken_fibonacci(n: int) -> int {
+  steps = if n < 0 then 0 else n * 8;
+  fib_iter_rec(0, steps, 0, 1)
+} test { 0 -> 0, 1 -> 21, 2 -> 987 }
+
+/// Small recursive Fibonacci used strictly for exact `bddicken_fibonacci` parity verification.
+local fib_rec_small(k: int) -> int = if k <= 1 then k else fib_rec_small(k - 1) + fib_rec_small(k - 2);
+
+/// Inner modular accumulation loop matching `bddicken_loops` / `loops_u` arithmetic (zero allocs).
+local loops_u_rec(i: int, lim: int, u: int, acc: int) -> int = if i >= lim { acc } else {
+  v = (i * 31 + u) mod 997;
+  loops_u_rec(i + 1, lim, u, acc + v)
+};
+
+/// O(n) zero-allocation `bddicken_loops` / `loops_u` modular inner-loop benchmark.
+bench_zero_bddicken_loops(n: int) -> int {
+  count = if n < 0 then 0 else n * 16;
+  u = (if n < 0 then 0 else n) mod 97 + 1;
+  loops_u_rec(0, count, u, 0)
+} test { 0 -> 0, 1 -> 3752 }
+
+/// Deterministic synthetic byte at index [idx] for string [seed] (`a..z`).
+local synth_char(seed: int, idx: int) -> int = 97 + (idx * seed + seed * 3) mod 26;
+
+/// O(n) banded wavefront Levenshtein edit-distance DP with `O(1)` live band width (`W = 4`).
+bench_alloc_levenshtein_wavefront_dp(n: int) -> int {
+  len = if n < 1 then 1 else n;
+  half = 4;
+  width = half * 2 + 1;
+  big = len * 2 + 16;
+  init_row = for k in 0..<width { if k < half then big else k - half };
+  st = loop i {
+    initial .prev = init_row;
+    while i < len;
+    ca = synth_char(7, i);
+    cur = loop k {
+      initial .row: [int] = [];
+      while k < width;
+      j = i + k - half;
+      cell = if j < 0 || j >= len { big } else {
+        cb = synth_char(11, j);
+        cost = if ca == cb then 0 else 1;
+        sub_c = (prev[k] else #outOfBounds -> big) + cost;
+        del_c = (prev[k + 1] else #outOfBounds -> big) + 1;
+        ins_c = if k == 0 then big else (row[k - 1] else #outOfBounds -> big) + 1;
+        min(sub_c, min(del_c, ins_c))
+      };
+      row' = row.push(cell);
+    }.row;
+    prev' = cur;
+  };
+  st.prev[half] else #outOfBounds -> -1
+} test { 1 -> 1, 8 -> 8 }
+
+/// Verifies O(1) `bddicken_hello_world` canonical digest.
+test_bddicken_hello_world() -> bool = bench_o1_bddicken_hello_world(0) == 13192
+  && bench_o1_bddicken_hello_world(512) == 13192;
+
+/// Verifies iterative Fibonacci matches exact recursive `bddicken_fibonacci`.
+test_bddicken_fibonacci_parity() -> bool = fib_rec_small(10) == 55
+  && fib_rec_small(16) == 987
+  && bench_zero_bddicken_fibonacci(2) == fib_rec_small(16);
+
+/// Verifies `bddicken_loops` / `loops_u` deterministic modular accumulation.
+test_bddicken_loops_checksum() -> bool = bench_zero_bddicken_loops(0) == 0
+  && bench_zero_bddicken_loops(1) == 3752
+  && bench_zero_bddicken_loops(8) > bench_zero_bddicken_loops(1);
+
+/// Verifies banded wavefront Levenshtein edit distance bounds and determinism.
+test_levenshtein_wavefront_dp() -> bool {
+  d1 = bench_alloc_levenshtein_wavefront_dp(1);
+  d8 = bench_alloc_levenshtein_wavefront_dp(8);
+  d16 = bench_alloc_levenshtein_wavefront_dp(16);
+  d1 == 1 && d8 == 8 && d16 >= d8 && d16 <= 16
+}
+
+/// Returns the count of verified classic `bddicken` benchmark invariants (`4`).
+main() -> int {
+  c1 = if test_bddicken_hello_world() then 1 else 0;
+  c2 = if test_bddicken_fibonacci_parity() then 1 else 0;
+  c3 = if test_bddicken_loops_checksum() then 1 else 0;
+  c4 = if test_levenshtein_wavefront_dp() then 1 else 0;
+  c1 + c2 + c3 + c4
+}

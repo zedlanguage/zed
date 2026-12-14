@@ -149,18 +149,20 @@ fn propagate_region(
                 arms,
                 default_arm,
             } => {
+                if !in_crypto[body.index()] {
+                    changed |= forward_params_at(module, body, 0, inputs, bounds);
+                }
                 let mut regs: Vec<RegionId> = vec![body];
-                regs.extend(
-                    module
-                        .else_arms(arms)
-                        .unwrap_or(&[])
-                        .iter()
-                        .map(|a| a.handler),
-                );
-                regs.extend(default_arm);
-                for &r in &regs {
-                    if !in_crypto[r.index()] {
-                        changed |= forward_params(module, r, inputs, bounds);
+                for arm in module.else_arms(arms).unwrap_or(&[]) {
+                    regs.push(arm.handler);
+                    if !in_crypto[arm.handler.index()] {
+                        changed |= forward_params_at(module, arm.handler, 1, inputs, bounds);
+                    }
+                }
+                if let Some(def_r) = default_arm {
+                    regs.push(def_r);
+                    if !in_crypto[def_r.index()] {
+                        changed |= forward_params_at(module, def_r, 1, inputs, bounds);
                     }
                 }
                 changed |= join_branch_outputs(module, &regs, outputs, bounds);
@@ -183,11 +185,26 @@ fn forward_params(
     outer_inputs: &[ValueId],
     bounds: &mut [Option<(i128, i128)>],
 ) -> bool {
+    forward_params_at(module, rid, 0, outer_inputs, bounds)
+}
+
+fn forward_params_at(
+    module: &ZirModule,
+    rid: RegionId,
+    param_offset: usize,
+    outer_inputs: &[ValueId],
+    bounds: &mut [Option<(i128, i128)>],
+) -> bool {
     let mut changed = false;
     let Some(reg) = module.regions.get(rid) else {
         return false;
     };
-    for (&pvid, &outer) in reg.params.iter().zip(outer_inputs.iter()) {
+    for (&pvid, &outer) in reg
+        .params
+        .iter()
+        .skip(param_offset)
+        .zip(outer_inputs.iter())
+    {
         if is_pure_int(module, pvid)
             && let Some(b) = bounds[outer.index()]
         {

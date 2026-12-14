@@ -5,25 +5,29 @@
 
 import check.env.tx_ops.{type_env_rollback_branch_narrowings, type_env_set_expr_type};
 
-import check.failure.{apply_else_arm_pat};
+import check.failure.{apply_else_arm_pat, classify_else_pat};
+
+import check.s5a_core.arr.{s5a_contains_int};
 
 import check.diag.{invalid_op_diag};
 
 import check.s5a_core.types.{CheckInputs, TxMark, TypeEnv};
 
+import syntax.ast.{AstArena, arena_expr_span};
+
 import syntax.ast.expr_ops.{BinOp, ElseArm, bin_op_as_str};
 
 import span.types.{span_synthetic};
 
-import syntax.ast.{arena_expr_span};
+import syntax.ast.ids.{ExprId, PatId};
 
-import syntax.ast.ids.{ExprId};
+import types.arena_ctors.{arena_atom};
 
 import types.arena_node.{TypeArena, TypeId, arena_carriers, type_id_eq};
 
 import types.arena_ops.{ty_union};
 
-import types.atoms.{extract_atoms, without_atoms};
+import types.atoms.{atom_tags, extract_atoms, without_atoms};
 
 import types.carrier.{carrier_mask_contains};
 
@@ -157,15 +161,43 @@ finish_short_circuit_expr(
   }
 }
 
+/// Evaluates whether an `else` arm pattern is statically disjoint from [remaining_atoms].
+is_else_arm_dead(env: TypeEnv, ast: AstArena, remaining_atoms: TypeId, pat: PatId | #none) -> (
+  TypeEnv,
+  bool,
+) = match classify_else_pat(ast, pat) {
+  #catchAll(_) -> (env, type_id_eq(remaining_atoms, env.arena.never)),
+  #invalid(_) -> (env, false),
+  #tags(tags, _) -> if type_id_eq(remaining_atoms, env.arena.never) { (env, true) } else if type_id_eq(
+    remaining_atoms,
+    env.arena.any_atom,
+  ) { (env, false) } else {
+    present = atom_tags(env.arena, remaining_atoms);
+    res = loop i {
+      initial .ar = env.arena;
+      initial .live = false;
+      while i < tags.len && !live;
+      (ar', live') = match tags[i] {
+        #outOfBounds -> (ar, false),
+        tag -> if s5a_contains_int(present, tag.raw) { (ar, true) } else {
+          at = arena_atom(ar, tag.raw);
+          (at.arena, arena_is_subtype(at.arena, at.id.raw, remaining_atoms.raw))
+        },
+      };
+    };
+    (env with { arena = res.ar }, !res.live)
+  },
+};
+
 /// Applies one `else` arm pattern on [env] and returns `(updated_env, next_remaining_atoms, is_dead)`.
 enter_else_arm_step(env: TypeEnv, inputs: CheckInputs, remaining_atoms: TypeId, arm: ElseArm) -> (
   TypeEnv,
   TypeId,
   bool,
 ) {
-  is_dead = type_id_eq(remaining_atoms, env.arena.never);
+  (env0, is_dead) = is_else_arm_dead(env, inputs.ast, remaining_atoms, arm.pat);
   (env1, next_rem) = apply_else_arm_pat(
-    env,
+    env0,
     inputs.ast,
     inputs.resolved,
     inputs.interner,

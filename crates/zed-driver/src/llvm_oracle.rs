@@ -226,10 +226,8 @@ pub(crate) fn audit_and_exec_elf(
             ),
         });
     }
-    let stdout = String::from_utf8(out.stdout)
-        .map_err(io_err)?
-        .trim()
-        .to_owned();
+    let raw = String::from_utf8(out.stdout).map_err(io_err)?;
+    let stdout = strip_single_trailing_newline(&raw).to_owned();
     Ok((stdout, size_bytes))
 }
 
@@ -399,6 +397,12 @@ pub fn verify_llvm_differential_and_self_proof(
         verified_subjects,
         bundle,
     })
+}
+
+pub(crate) fn strip_single_trailing_newline(raw: &str) -> &str {
+    raw.strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw)
 }
 
 #[cfg(test)]

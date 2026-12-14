@@ -8,7 +8,11 @@ import zedc.core.text.{parse_uint_dec};
 
 import zedc.gpu_commands.{DeviceArgs, DeviceKind, device_kind_parse};
 
+import zedc.bench_cmd.{TestBenchOptions, test_bench_options_default};
+
 import zedc.info_and_test.{TestArgs};
+
+import zedc.info_and_test.hardening.{HardeningOptions, hardening_options_default};
 
 import zedc.zedc_lib_parse_agent.{parse_agent_subcommand};
 
@@ -25,99 +29,110 @@ local is_flag_tok(tok: Utf8String) -> bool = if tok.byte_len < 2 then false else
   else #outOfBounds -> 0)
   == 45;
 
-/// Returns `true` iff [tok] is an auxiliary boolean flag accepted by `zedc test`.
-local is_aux_test_flag(tok: Utf8String) -> bool = match tok {
-  ("--no-cache"
-  | "--bench"
-  | "--require-pmu"
-  | "--distrust"
-  | "--hostile"
-  | "--fault-all"
-  | "--black-box") -> true,
+/// Applies a boolean flag to [ta], returning `#some(updated)` or `#none` if unrecognized.
+local apply_test_bool_flag(ta: TestArgs, tok: Utf8String) -> TestArgs | #none = match tok {
+  "--replay-only" -> ta with { replay_only = true },
+  "--mutate" -> ta with { mutate = true },
+  "--json" -> ta with { json = true },
+  "--dot-assign" -> ta with { dot_assign = true },
+  "--no-cache" -> ta with { no_cache = true },
+  "--black-box" -> ta with { black_box = true },
+  "--bench" -> ta with { bench = ta.bench with { bench = true } },
+  "--require-pmu" -> ta with { bench = ta.bench with { require_pmu = true } },
+  "--distrust" -> ta with { hardening = ta.hardening with { distrust = true } },
+  "--hostile" -> ta with { hardening = ta.hardening with { hostile = true } },
+  "--fault-all" -> ta with { hardening = ta.hardening with { fault_all = true } },
+  _ -> #none,
+};
+
+/// Applies a value-taking option `(tok, val)` to [ta].
+local apply_test_kv_flag(ta: TestArgs, tok: Utf8String, val: Utf8String) -> #ok(TestArgs)
+  | #err(Utf8String) = match tok {
+  "--only" -> #ok(ta with { only = val }),
+  "--skip" -> #ok(ta with { skip = val }),
+  "--cache-dir" -> #ok(ta with { cache_dir = val }),
+  _ -> match parse_uint_dec(val) {
+    #none -> #err("invalid `" ++ tok ++ "`"),
+    n -> match tok {
+      "--stack-limit" -> #ok(ta with { stack_limit = n }),
+      "--seed" -> #ok(ta with { seed = n }),
+      "--trials" -> #ok(ta with { trials = n }),
+      "--max-mutants" -> #ok(ta with { max_mutants = n }),
+      "--fault-budget" -> #ok(ta with { hardening = ta.hardening with { fault_budget = n } }),
+      "--size" -> #ok(ta with { bench = ta.bench with { bench_size = n } }),
+      "--runs" -> #ok(ta with { bench = ta.bench with { bench_runs = n } }),
+      _ -> #err("unknown flag `" ++ tok ++ "` for `zedc test`"),
+    },
+  },
+};
+
+/// Returns `true` iff [tok] is a value-taking option accepted by `zedc test`.
+local is_test_kv_flag(tok: Utf8String) -> bool = match tok {
+  ("--only"
+  | "--skip"
+  | "--stack-limit"
+  | "--cache-dir"
+  | "--seed"
+  | "--trials"
+  | "--fault-budget"
+  | "--size"
+  | "--runs"
+  | "--max-mutants") -> true,
   _ -> false,
 };
 
-/// Returns `true` iff [tok] is an auxiliary value-taking option accepted by `zedc test`.
-local is_aux_test_kv(tok: Utf8String) -> bool = match tok {
-  ("--cache-dir" | "--seed" | "--trials" | "--fault-budget" | "--size" | "--runs" | "--max-mutants") -> true,
-  _ -> false,
-};
-
-/// Parses `zedc test` flags in `O(n)` time.
+/// Parses `zedc test` flags in `O(n)` time, preserving all hardening, bench, and cache options.
 local parse_test_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
+  base = TestArgs(
+    file: "",
+    stack_limit: default_stack_limit(),
+    only: #none,
+    skip: #none,
+    replay_only: false,
+    mutate: false,
+    json: false,
+    dot_assign: false,
+    bench: test_bench_options_default(),
+    hardening: hardening_options_default(),
+  );
   st = loop {
     initial i = 0;
-    initial .file: Utf8String | #none = #none;
-    initial .sl = default_stack_limit();
-    initial .only: Utf8String | #none = #none;
-    initial .skip: Utf8String | #none = #none;
-    initial .rep_only = false;
-    initial .mut_flag = false;
-    initial .json = false;
-    initial .dot = false;
+    initial .has_file = false;
+    initial .ta = base;
     initial .err: Utf8String | #none = #none;
     while i < args.len && match err { #none -> true, _ -> false };
     tok = args[i] else #outOfBounds -> "";
-    if tok == "--replay-only" {
-      rep_only' = true;
-      i' = i + 1;
-    } else if tok == "--mutate" {
-      mut_flag' = true;
-      i' = i + 1;
-    } else if tok == "--json" {
-      json' = true;
-      i' = i + 1;
-    } else if tok == "--dot-assign" {
-      dot' = true;
-      i' = i + 1;
-    } else if is_aux_test_flag(tok) {
-      i' = i + 1;
-    } else if is_aux_test_kv(tok) {
-      match cli_need_val(args, i + 1, tok) {
-        #err(e) -> {
-          err' = e;
-        },
-        #ok(_) -> {
-          i' = i + 2;
-        },
-      };
-    } else if tok == "--only" || tok == "--skip" || tok == "--stack-limit" {
-      (only', skip', sl', i', err') = match cli_need_val(args, i + 1, tok) {
-        #err(e) -> (only, skip, sl, i, e),
-        #ok(v) -> if tok == "--only" { (v, skip, sl, i + 2, err) } else if tok == "--skip" {
-          (only, v, sl, i + 2, err)
-        } else {
-          match parse_uint_dec(v) {
-            #none -> (only, skip, sl, i, "invalid `--stack-limit`"),
-            n -> (only, skip, n, i + 2, err),
-          }
-        },
-      };
-    } else if is_flag_tok(tok) {
-      err' = "unknown flag `" ++ tok ++ "` for `zedc test`";
-    } else {
-      file' = tok;
-      i' = i + 1;
+    match apply_test_bool_flag(ta, tok) {
+      #none -> if is_test_kv_flag(tok) {
+        match cli_need_val(args, i + 1, tok) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok(v) -> match apply_test_kv_flag(ta, tok, v) {
+            #err(e) -> {
+              err' = e;
+            },
+            #ok(nt) -> {
+              ta' = nt;
+              i' = i + 2;
+            },
+          },
+        };
+      } else if is_flag_tok(tok) {
+        err' = "unknown flag `" ++ tok ++ "` for `zedc test`";
+      } else {
+        ta' = ta with { file = tok };
+        has_file' = true;
+        i' = i + 1;
+      },
+      nt -> {
+        ta' = nt;
+        i' = i + 1;
+      },
     };
   };
   match st.err {
-    #none -> match st.file {
-      #none -> #err("`zedc test` requires `<FILE>`"),
-      f -> #ok(
-        #testCmd(
-          TestArgs(
-            file: f,
-            stack_limit: st.sl,
-            only: st.only,
-            skip: st.skip,
-            replay_only: st.rep_only,
-            mutate: st.mut_flag,
-            json: st.json,
-            dot_assign: st.dot,
-          ),
-        ),
-      ),
-    },
+    #none -> if !st.has_file { #err("`zedc test` requires `<FILE>`") } else { #ok(#testCmd(st.ta)) },
     e -> #err(e),
   }
 }

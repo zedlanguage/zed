@@ -228,7 +228,7 @@ test_analytic_vjps_vs_fd() -> bool {
   ce_t = [0, 2];
   ce_fd = fd_grad_vec(
     (lv: [f64]) -> cross_entropy_loss(unwrap_t(tensor_from_data([2, 3], lv)), ce_t)
-      else #shapeMismatch -> 0.0, #outOfBounds -> 0.0
+      else #shapeMismatch -> 0.0, #outOfBounds -> 0.0,
     ce_logits,
     1.0e-6,
   );

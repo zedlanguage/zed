@@ -102,7 +102,11 @@ test_arch_seven_targets_and_abi_lowering() -> bool {
     && !c_wasi.needs_chkstk
     && lower_ffi_symbol(#macosAarch64, "mmap") == "_mmap"
     && linux_syscall_nr(#x86_64, "openat2") == 437
+    && linux_syscall_nr(#x86_64, "epoll_wait") == 232
+    && linux_syscall_nr(#x86_64, "epoll_pwait") == 281
     && linux_syscall_nr(#aarch64, "mmap") == 222
+    && linux_syscall_nr(#aarch64, "epoll_pwait") == 22
+    && linux_syscall_nr(#aarch64, "epoll_wait") == -1
     && MACOS_MAP_JIT == 2048
     && WIN_CP_UTF8 == 65001
     && linux_doit_desc(#aarch64).enable_mnemonic == "msr DIT, #1"

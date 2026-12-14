@@ -1,0 +1,127 @@
+//! Pure-Zed benchmark port: `matmul`/BLAS, `spectral_norm`/FFT butterfly, symplectic `nbody`, and
+//! `mandelbrot` escape-time sweep.
+//!
+//! Zero-allocation tail-recursive numerical kernels (`bench_zero_*`) verifying deterministic fixed-point /
+//! floating-point checksums and physical energy conservation invariants.
+
+/// Deterministic pseudo-matrix entry `A[r, c]` in `[-1.0, 1.0]` for tiled BLAS matmul.
+local mat_a(r: int, c: int) -> f64 = f64((r * 7 + c * 3 + 1) mod 13 - 6) * 0.125;
+
+/// Deterministic pseudo-matrix entry `B[r, c]` in `[-1.0, 1.0]` for tiled BLAS matmul.
+local mat_b(r: int, c: int) -> f64 = f64((r * 5 + c * 11 + 2) mod 13 - 6) * 0.125;
+
+/// Computes one 4x4 tiled BLAS dot-product block at tile index [t] (zero allocs).
+local matmul_tile_k(t: int, k: int, acc: f64) -> f64 = if k >= 16 { acc } else {
+  r = (t + k div 4) mod 16;
+  c = (t * 3 + k mod 4) mod 16;
+  p = mat_a(r, k mod 4) * mat_b(k mod 4, c) + mat_a(r, k mod 4 + 4) * mat_b(k mod 4 + 4, c);
+  matmul_tile_k(t, k + 1, acc + p)
+};
+
+/// Accumulates [lim] tiled matmul blocks (zero allocs).
+local matmul_tiles_rec(t: int, lim: int, acc: f64) -> f64 = if t >= lim { acc } else {
+  matmul_tiles_rec(t + 1, lim, acc + fabs(matmul_tile_k(t, 0, 0.0)))
+};
+
+/// O(n) zero-allocation tiled `matmul`/BLAS benchmark over [n] 4x4 tiles.
+bench_zero_matmul_blas_tile(n: int) -> int {
+  tiles = if n < 0 then 0 else n;
+  total = matmul_tiles_rec(0, tiles, 0.0);
+  int(total * 1000.0) else #notFinite -> -1
+} test { 0 -> 0, 1 -> 1000 }
+
+/// Spectral-norm matrix element `1 / ((i + j) * (i + j + 1) / 2 + i + 1)` (zero allocs).
+local spectral_a(i: int, j: int) -> f64 = 1.0 / f64((i + j) * (i + j + 1) div 2 + i + 1);
+
+/// Combined `spectral_norm` power-iteration row + radix-2 FFT butterfly step (zero allocs).
+local spectral_fft_rec(i: int, lim: int, re: f64, im: f64, acc: f64) -> f64 = if i >= lim { acc } else {
+  a0 = spectral_a(i mod 16, (i + 1) mod 16);
+  a1 = spectral_a((i + 1) mod 16, i mod 16);
+  tw_r = if i mod 2 == 0 then 1.0 else 0.7071067811865476;
+  tw_i = if i mod 2 == 0 then 0.0 else -0.7071067811865476;
+  nr = re * tw_r - im * tw_i + a0;
+  ni = re * tw_i + im * tw_r + a1;
+  norm = 1.0 / (1.0 + fabs(nr) + fabs(ni));
+  spectral_fft_rec(i + 1, lim, nr * norm, ni * norm, acc + a0 + a1)
+};
+
+/// O(n) zero-allocation `spectral_norm` + FFT butterfly benchmark over `n * 4` stages.
+bench_zero_spectral_norm_fft(n: int) -> int {
+  stages = if n < 0 then 0 else n * 4;
+  total = spectral_fft_rec(0, stages, 1.0, 0.0, 0.0);
+  int(total * 1000.0) else #notFinite -> -1
+} test { 0 -> 0, 1 -> 1239 }
+
+/// Symplectic leapfrog 2-body orbital integrator conserving energy `0.5*v^2 - 1/r` (zero allocs).
+local nbody_step_rec(i: int, lim: int, x: f64, y: f64, vx: f64, vy: f64) -> f64 = if i >= lim {
+  r = sqrt(x * x + y * y);
+  0.5 * (vx * vx + vy * vy) - 1.0 / r
+} else {
+  dt = 0.01;
+  r2 = x * x + y * y;
+  inv_r3 = 1.0 / (r2 * sqrt(r2));
+  nvx = vx - dt * x * inv_r3;
+  nvy = vy - dt * y * inv_r3;
+  nbody_step_rec(i + 1, lim, x + dt * nvx, y + dt * nvy, nvx, nvy)
+};
+
+/// O(n) zero-allocation symplectic `nbody` integrator returning scaled orbital energy.
+bench_zero_nbody_symplectic(n: int) -> int {
+  steps = if n < 0 then 0 else n * 4;
+  energy = nbody_step_rec(0, steps, 1.0, 0.0, 0.0, 1.0);
+  int((energy + 2.0) * 10000.0) else #notFinite -> -1
+} test { 0 -> 15000, 1 -> 15000 }
+
+/// Escape-time iteration for one complex point `(cr, ci)` with cap `24` (zero allocs).
+local mandel_iter(cr: f64, ci: f64, zr: f64, zi: f64, k: int) -> int = if k >= 24 { 1 } else {
+  zr2 = zr * zr;
+  zi2 = zi * zi;
+  if zr2 + zi2 > 4.0 then 0 else mandel_iter(cr, ci, zr2 - zi2 + cr, 2.0 * zr * zi + ci, k + 1)
+};
+
+/// Scans [lim] Mandelbrot sample points over a periodic 16x16 lattice (zero allocs).
+local mandel_scan_rec(i: int, lim: int, inside: int) -> int = if i >= lim { inside } else {
+  gx = i mod 16;
+  gy = i div 16 mod 16;
+  cr = -2.0 + f64(gx) * 0.1875;
+  ci = -1.2 + f64(gy) * 0.15;
+  mandel_scan_rec(i + 1, lim, inside + mandel_iter(cr, ci, 0.0, 0.0, 0))
+};
+
+/// O(n) zero-allocation `mandelbrot` escape-time scan over `n * 4` complex sample points.
+bench_zero_mandelbrot_escape(n: int) -> int {
+  pts = if n < 0 then 0 else n * 4;
+  mandel_scan_rec(0, pts, 0)
+} test { 0 -> 0, 64 -> 65 }
+
+/// Verifies tiled BLAS matmul deterministic scaling checksum.
+test_matmul_blas_tile() -> bool = bench_zero_matmul_blas_tile(0) == 0
+  && bench_zero_matmul_blas_tile(1) == 1000
+  && bench_zero_matmul_blas_tile(4) > bench_zero_matmul_blas_tile(1);
+
+/// Verifies spectral-norm + FFT butterfly checksum positivity and determinism.
+test_spectral_norm_fft() -> bool = bench_zero_spectral_norm_fft(0) == 0
+  && bench_zero_spectral_norm_fft(1) == 1239
+  && bench_zero_spectral_norm_fft(16) > bench_zero_spectral_norm_fft(1);
+
+/// Verifies symplectic n-body circular-orbit energy conservation (`E ~ -0.5 -> 15000`).
+test_nbody_energy_conservation() -> bool {
+  e0 = bench_zero_nbody_symplectic(0);
+  e64 = bench_zero_nbody_symplectic(64);
+  e0 == 15000 && abs(e64 - e0) <= 25
+}
+
+/// Verifies Mandelbrot escape-time scan finds interior points on a 256-point lattice tile.
+test_mandelbrot_escape() -> bool {
+  c64 = bench_zero_mandelbrot_escape(64);
+  c64 == 65 && bench_zero_mandelbrot_escape(128) == 130
+}
+
+/// Returns the count of verified numerical & scientific benchmark invariants (`4`).
+main() -> int {
+  c1 = if test_matmul_blas_tile() then 1 else 0;
+  c2 = if test_spectral_norm_fft() then 1 else 0;
+  c3 = if test_nbody_energy_conservation() then 1 else 0;
+  c4 = if test_mandelbrot_escape() then 1 else 0;
+  c1 + c2 + c3 + c4
+}

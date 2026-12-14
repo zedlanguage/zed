@@ -14,7 +14,7 @@ use super::hoist_range::{
     elem_type_cannot_trigger_else, equal_init_vals, match_consumer_pre_guard,
     verify_mid_inside_cons_body,
 };
-use super::hoist_slice::{SliceCtx, build_region_slice_plan};
+use super::hoist_slice::{SliceCtx, slice_with_internal_state_closure};
 
 struct ConsumerGuardHeader<'a> {
     cand_nid: NodeId,
@@ -33,6 +33,8 @@ struct InvariantSlotSummary {
     mid_aliases: FastHashSet<ValueId>,
     len_aliases: FastHashSet<ValueId>,
     invariant_param_map: Vec<(ValueId, ValueId)>,
+    mutated_internal: FastHashMap<usize, ValueId>,
+    disallowed_mutated: Vec<ValueId>,
 }
 
 pub(super) fn match_counted_stream_consumer(
@@ -129,7 +131,7 @@ fn extract_consumer_from_theta(
             init_val: init_z,
             body_param: breg.params[t_slot],
             body_next: breg.results[1 + t_slot],
-            caller_out: g_out,
+            caller_out: Some(g_out),
             fact: sanitize_cloned_fact(module.edge_fact(breg.params[t_slot])),
         });
     }
@@ -139,18 +141,68 @@ fn extract_consumer_from_theta(
     build_consumer_body_plan(module, mid, hdr, rreg, &live_t_slots, acc_slots)
 }
 
+fn slot_is_loop_invariant(
+    module: &ZirModule,
+    rid: RegionId,
+    param_v: ValueId,
+    next_v: ValueId,
+    depth: usize,
+) -> bool {
+    if param_v == next_v {
+        return true;
+    }
+    if depth >= 4 {
+        return false;
+    }
+    let Some(ValueOrigin::NodeOutput { node: gn, index }) =
+        module.values.get(next_v).map(|d| d.origin)
+    else {
+        return false;
+    };
+    let Some(NodeKind::Gamma { branches }) = module
+        .nodes
+        .get(gn)
+        .filter(|n| n.region == rid)
+        .map(|n| n.kind)
+    else {
+        return false;
+    };
+    let (Some(brs), Some(gins)) = (module.gamma_branches(branches), module.node_inputs(gn)) else {
+        return false;
+    };
+    let Some(fi) = gins
+        .get(1..)
+        .and_then(|f| f.iter().position(|&v| v == param_v))
+    else {
+        return false;
+    };
+    !brs.is_empty()
+        && brs.iter().all(|&br| {
+            module.regions.get(br).is_some_and(|r| {
+                r.params
+                    .get(fi)
+                    .zip(r.results.get(index as usize))
+                    .is_some_and(|(&bp, &res)| {
+                        slot_is_loop_invariant(module, br, bp, res, depth + 1)
+                    })
+            })
+        })
+}
+
 fn classify_theta_invariant_slots(
     module: &ZirModule,
     mid: ValueId,
     hdr: &ConsumerGuardHeader<'_>,
     rreg: &zed_zir::Region,
-    body_params: &[ValueId],
+    breg: &zed_zir::Region,
     live_t_slots: &FastHashSet<usize>,
 ) -> Option<InvariantSlotSummary> {
     let t_ins = module.node_inputs(hdr.cons_theta)?;
     let mut mid_aliases: FastHashSet<ValueId> = [mid].into_iter().collect();
     let mut len_aliases: FastHashSet<ValueId> = [hdr.len_pre].into_iter().collect();
     let mut invariant_param_map = Vec::new();
+    let mut mutated_internal: FastHashMap<usize, ValueId> = FastHashMap::default();
+    let mut disallowed_mutated = Vec::new();
     for s in 1..t_ins.len() {
         if live_t_slots.contains(&s) {
             continue;
@@ -161,18 +213,34 @@ fn classify_theta_invariant_slots(
             .position(|&p| p == t_ins[s])
             .and_then(|fi| hdr.g_fwd.get(fi).copied())
             .unwrap_or(t_ins[s]);
+        let body_param = breg.params[s];
+        let is_invariant =
+            slot_is_loop_invariant(module, hdr.cons_body, body_param, breg.results[1 + s], 0);
         if outer_v == mid {
-            mid_aliases.insert(body_params[s]);
+            if !is_invariant {
+                return None;
+            }
+            mid_aliases.insert(body_param);
         } else if outer_v == hdr.len_pre {
-            len_aliases.insert(body_params[s]);
+            if !is_invariant {
+                return None;
+            }
+            len_aliases.insert(body_param);
+        } else if matches!(module.values.get(outer_v)?.region, r if r == hdr.br_run || r == hdr.br_zero)
+        {
+            disallowed_mutated.push(body_param);
+        } else if is_invariant {
+            invariant_param_map.push((body_param, outer_v));
         } else {
-            invariant_param_map.push((body_params[s], outer_v));
+            mutated_internal.insert(s, outer_v);
         }
     }
     Some(InvariantSlotSummary {
         mid_aliases,
         len_aliases,
         invariant_param_map,
+        mutated_internal,
+        disallowed_mutated,
     })
 }
 
@@ -182,11 +250,11 @@ fn build_consumer_body_plan(
     hdr: &ConsumerGuardHeader<'_>,
     rreg: &zed_zir::Region,
     live_t_slots: &FastHashSet<usize>,
-    acc_slots: Vec<ConsumerAccSlot>,
+    mut acc_slots: Vec<ConsumerAccSlot>,
 ) -> Option<CountedStreamConsumer> {
     let breg = module.regions.get(hdr.cons_body)?;
     let j_param = breg.params[0];
-    let inv = classify_theta_invariant_slots(module, mid, hdr, rreg, &breg.params, live_t_slots)?;
+    let inv = classify_theta_invariant_slots(module, mid, hdr, rreg, breg, live_t_slots)?;
     if !verify_step_one_lt_len(
         module,
         hdr.cons_body,
@@ -208,22 +276,19 @@ fn build_consumer_body_plan(
         .collect();
     let mut disallowed = inv.mid_aliases;
     disallowed.extend(inv.len_aliases);
-    let targets: Vec<ValueId> = acc_slots.iter().map(|s| s.body_next).collect();
-    let (mut uses_idx, mut captured_outer_vals, mut parent_caps) = (false, Vec::new(), Vec::new());
-    let slice_plan = build_region_slice_plan(
+    disallowed.extend(inv.disallowed_mutated);
+    let (slice_plan, uses_idx, captured_outer_vals) = slice_with_internal_state_closure(
         module,
         hdr.cons_body,
-        &targets,
+        breg,
+        &inv.mutated_internal,
         SliceCtx {
             elem_vals: &elem_vals,
             j_param,
             disallowed: &disallowed,
             cons_subtree: &cons_subtree,
         },
-        0,
-        &mut uses_idx,
-        &mut captured_outer_vals,
-        &mut parent_caps,
+        &mut acc_slots,
     )?;
     Some(CountedStreamConsumer {
         outer_node: hdr.cand_nid,

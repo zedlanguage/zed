@@ -194,7 +194,8 @@ jobs:
             zed/tests/ad_calculus/*.zed \
             zed/tests/effects_caps/*.zed \
             zed/tests/bench_pmu/*.zed \
-            zed/tests/diagnostics/repaired_*.zed; do
+            zed/tests/diagnostics/repaired_*.zed \
+            zed/tests/pure_zed_gap_closure/*.zed; do
             [ -f "$suite" ] || continue
             "$BIN" check --deny-warnings --dot-assign "$suite"
             "$BIN" test --no-cache --dot-assign "$suite"
@@ -236,27 +237,27 @@ jobs:
             bench_matched=$((bench_matched + 1))
           done
           test "$bench_matched" -eq 8 || { echo "expected 8 pure-Zed bench modules, ran $bench_matched"; exit 1; }
-          "$BIN" check --deny-warnings --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
-          "$BIN" test --no-cache --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
-          ran_suites=$((ran_suites + 1))
-          "$BIN" check --deny-warnings --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
-          "$BIN" test --no-cache --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
-          ran_suites=$((ran_suites + 1))
-          "$BIN" check --deny-warnings --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
-          "$BIN" test --no-cache --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
-          ran_suites=$((ran_suites + 1))
-          "$BIN" check --deny-warnings --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
-          "$BIN" test --no-cache --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
-          ran_suites=$((ran_suites + 1))
-          "$BIN" check --deny-warnings --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
-          "$BIN" test --no-cache --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
-          ran_suites=$((ran_suites + 1))
-          "$BIN" check --deny-warnings --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
-          "$BIN" test --no-cache --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
-          ran_suites=$((ran_suites + 1))
-          "$BIN" check --deny-warnings --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
-          "$BIN" test --no-cache --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
-          ran_suites=$((ran_suites + 1))
+          bench_port_matched=0
+          for suite in zed/tests/selfhost_bench_suite/b1[0-5]_*.zed; do
+            [ -f "$suite" ] || continue
+            "$BIN" bench --dot-assign --size 64 "$suite"
+            bench_port_matched=$((bench_port_matched + 1))
+          done
+          test "$bench_port_matched" -eq 6 || { echo "expected 6 ported pure-Zed bench modules, ran $bench_port_matched"; exit 1; }
+          for suite in \
+            zed/tests/part16_waves_o8_o17_audit_test.zed \
+            zed/tests/part17_pre_retirement_closure_test.zed \
+            zed/tests/part18_cli_flags_and_reject_parity_test.zed \
+            zed/tests/part19_backend_adversarial_audit_test.zed \
+            zed/tests/part19_wave_opts_and_runtime_parity_test.zed \
+            zed/tests/part20_cross_target_and_intrinsics_test.zed \
+            zed/tests/part20_lib_prelude_adversarial_audit_test.zed \
+            zed/tests/part20_selfhost_fe_audit_test.zed \
+            zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed; do
+            "$BIN" check --deny-warnings --dot-assign "$suite"
+            "$BIN" test --no-cache --dot-assign "$suite"
+            ran_suites=$((ran_suites + 1))
+          done
           test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"
 
@@ -306,7 +307,8 @@ jobs:
             zed/tests/ad_calculus/*.zed \
             zed/tests/effects_caps/*.zed \
             zed/tests/bench_pmu/*.zed \
-            zed/tests/diagnostics/repaired_*.zed; do
+            zed/tests/diagnostics/repaired_*.zed \
+            zed/tests/pure_zed_gap_closure/*.zed; do
             [ -f "$suite" ] || continue
             "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
             "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
@@ -328,7 +330,8 @@ jobs:
             zed/tests/selfhost_suite_part13 \
             zed/tests/selfhost_suite_part14 \
             zed/tests/selfhost_suite_part15 \
-            zed/tests/selfhost_bench_suite; do
+            zed/tests/selfhost_bench_suite \
+            zed/tests/pure_zed_pre_retire_parity; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do
               [ -f "$suite" ] || continue
@@ -339,27 +342,20 @@ jobs:
             done
             test "$dir_matched" -gt 0 || { echo "no pure-Zed test files ran in $selfhost_dir"; exit 1; }
           done
-          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
-          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
-          wasi_suites=$((wasi_suites + 1))
-          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
-          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
-          wasi_suites=$((wasi_suites + 1))
-          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
-          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
-          wasi_suites=$((wasi_suites + 1))
-          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
-          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
-          wasi_suites=$((wasi_suites + 1))
-          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
-          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
-          wasi_suites=$((wasi_suites + 1))
-          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
-          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
-          wasi_suites=$((wasi_suites + 1))
-          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
-          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
-          wasi_suites=$((wasi_suites + 1))
+          for suite in \
+            zed/tests/part16_waves_o8_o17_audit_test.zed \
+            zed/tests/part17_pre_retirement_closure_test.zed \
+            zed/tests/part18_cli_flags_and_reject_parity_test.zed \
+            zed/tests/part19_backend_adversarial_audit_test.zed \
+            zed/tests/part19_wave_opts_and_runtime_parity_test.zed \
+            zed/tests/part20_cross_target_and_intrinsics_test.zed \
+            zed/tests/part20_lib_prelude_adversarial_audit_test.zed \
+            zed/tests/part20_selfhost_fe_audit_test.zed \
+            zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed; do
+            "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
+            "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
+            wasi_suites=$((wasi_suites + 1))
+          done
           wasi_bench_matched=0
           for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed; do
             [ -f "$suite" ] || continue
@@ -367,6 +363,13 @@ jobs:
             wasi_bench_matched=$((wasi_bench_matched + 1))
           done
           test "$wasi_bench_matched" -eq 8 || { echo "expected 8 pure-Zed bench modules in WASI job, ran $wasi_bench_matched"; exit 1; }
+          wasi_bench_port_matched=0
+          for suite in zed/tests/selfhost_bench_suite/b1[0-5]_*.zed; do
+            [ -f "$suite" ] || continue
+            "$HOST_ZEDC" bench --dot-assign --size 64 "$suite"
+            wasi_bench_port_matched=$((wasi_bench_port_matched + 1))
+          done
+          test "$wasi_bench_port_matched" -eq 6 || { echo "expected 6 ported pure-Zed bench modules in WASI job, ran $wasi_bench_port_matched"; exit 1; }
           test "$wasi_suites" -gt 0 || { echo "no selfhost test suites ran in WASI job"; exit 1; }
           cargo test --profile bench-test --all-features -p zed-driver \
             --test r10_wasi_compiler_parity -- --test-threads=1 --nocapture

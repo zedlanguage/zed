@@ -1,0 +1,194 @@
+//! Pure-Zed `1x -> 8x` scaling benchmarks for classic algorithms: Sieve of Eratosthenes (`primes`), bottom-up
+//! `mergesort` + `quicksort` parity, `graph_dijkstra`, `fannkuch_redux`, and `binary_trees`.
+//!
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/graph_dijkstra
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/fannkuch_redux
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/binary_trees
+
+/// Marks multiples of prime [p] starting at `p * p` in sieve table [flags] up to [limit].
+local sieve_mark(flags: [int], p: int, limit: int) -> [int] = loop {
+  initial .arr = flags;
+  initial .m = p * p;
+  while m <= limit;
+  arr' = arr.set(m, 0) else #outOfBounds -> arr;
+  m' = m + p;
+}.arr;
+
+/// O(n log log n) Sieve of Eratosthenes prime count over `[0..=n*4]`.
+bench_alloc_primes_sieve(n: int) -> int {
+  limit = if n < 1 then 4 else n * 4;
+  init_flags = for i in 0..=limit { if i < 2 then 0 else 1 };
+  sieved = loop p {
+    initial .arr = init_flags;
+    while p * p <= limit;
+    is_p = arr[p] else #outOfBounds -> 0;
+    arr' = if is_p == 1 then sieve_mark(arr, p, limit) else arr;
+  }.arr;
+  loop i {
+    initial .cnt = 0;
+    while i <= limit;
+    cnt' = cnt + (sieved[i] else #outOfBounds -> 0);
+  }.cnt
+} test { 1 -> 2, 10 -> 12, 25 -> 25 }
+
+/// Merges two adjacent sorted runs `[lo..mid)` and `[mid..hi)` from [src] into [out].
+local merge_runs(src: [int], lo: int, mid: int, hi: int, out: [int]) -> [int] = loop {
+  initial .l = lo;
+  initial .r = mid;
+  initial .acc = out;
+  while l < mid || r < hi;
+  lv = src[l] else #outOfBounds -> 0;
+  rv = src[r] else #outOfBounds -> 0;
+  take_l = l < mid && (r >= hi || lv <= rv);
+  acc' = acc.push(if take_l then lv else rv);
+  l' = if take_l then l + 1 else l;
+  r' = if take_l then r else r + 1;
+}.acc;
+
+/// Bottom-up iterative `mergesort` over [xs] (`O(n log n)`).
+local mergesort_ints(xs: [int]) -> [int] {
+  len = xs.len;
+  loop {
+    initial .cur = xs;
+    initial .w = 1;
+    while w < len;
+    next = loop {
+      initial .lo = 0;
+      initial .out: [int] = [];
+      while lo < len;
+      mid = min(lo + w, len);
+      hi = min(lo + w * 2, len);
+      out' = merge_runs(cur, lo, mid, hi, out);
+      lo' = lo + w * 2;
+    }.out;
+    cur' = next;
+    w' = w * 2;
+  }.cur
+}
+
+/// 3-way partition `quicksort` over small integer arrays for sorting-algorithm parity verification.
+local append_ints(a: [int], b: [int]) -> [int] = loop i {
+  initial .out = a;
+  while i < b.len;
+  out' = out.push(b[i] else #outOfBounds -> 0);
+}.out;
+
+/// 3-way partition `quicksort` over small integer arrays for sorting-algorithm parity verification.
+local qsort_small(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
+  piv = xs[xs.len div 2] else #outOfBounds -> 0;
+  parts = loop i {
+    initial .lt: [int] = [];
+    initial .eq: [int] = [];
+    initial .gt: [int] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    lt' = if v < piv then lt.push(v) else lt;
+    eq' = if v == piv then eq.push(v) else eq;
+    gt' = if v > piv then gt.push(v) else gt;
+  };
+  append_ints(append_ints(qsort_small(parts.lt), parts.eq), qsort_small(parts.gt))
+};
+
+/// O(n log n) bottom-up `mergesort` benchmark returning sorted-order verification checksum.
+bench_alloc_mergesort_quicksort(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  raw = for i in 0..<count { (i * 37 + 13) mod 1009 };
+  sorted = mergesort_ints(raw);
+  st = loop i {
+    initial .ok = 1;
+    initial .csum = 0;
+    while i < count;
+    v = sorted[i] else #outOfBounds -> 0;
+    prev = if i == 0 then v else (sorted[i - 1] else #outOfBounds -> v);
+    ok' = if prev <= v then ok else 0;
+    csum' = bitAnd(csum + v, 65535);
+  };
+  if st.ok == 1 then st.csum else -1
+} test { 1 -> 13, 8 -> 1140 }
+
+/// O(n) layered CSR `graph_dijkstra` shortest-path relaxation over [n] vertices.
+bench_alloc_graph_dijkstra(n: int) -> int {
+  nv = if n < 2 then 2 else n;
+  inf = 1000000000;
+  init_d = for i in 0..<nv { if i == 0 then 0 else inf };
+  dist = loop u {
+    initial .d = init_d;
+    while u < nv;
+    du = d[u] else #outOfBounds -> inf;
+    w1 = u mod 7 + 1;
+    w2 = u * 3 mod 11 + 2;
+    d1 = if u + 1 < nv {
+      cur1 = d[u + 1] else #outOfBounds -> inf;
+      if du + w1 < cur1 then (d.set(u + 1, du + w1) else #outOfBounds -> d) else d
+    } else { d };
+    d' = if u + 2 < nv {
+      cur2 = d1[u + 2] else #outOfBounds -> inf;
+      if du + w2 < cur2 then (d1.set(u + 2, du + w2) else #outOfBounds -> d1) else d1
+    } else { d1 };
+  }.d;
+  dist[nv - 1] else #outOfBounds -> -1
+} test { 2 -> 1, 8 -> 19 }
+
+/// Reverses prefix `0..=k` of 6-element permutation [p] for `fannkuch_redux` flip step.
+local flip_prefix(p: [int], k: int) -> [int] = for i in 0..<p.len {
+  if i <= k then (p[k - i] else #outOfBounds -> 0) else (p[i] else #outOfBounds -> 0)
+};
+
+/// Counts `fannkuch_redux` pancake flips until `p[0] == 0`.
+local count_flips(p: [int]) -> int = loop {
+  initial .cur = p;
+  initial .flips = 0;
+  while (cur[0] else #outOfBounds -> 0) > 0 && flips < 32;
+  k = cur[0] else #outOfBounds -> 0;
+  cur' = flip_prefix(cur, k);
+  flips' = flips + 1;
+}.flips;
+
+/// O(n) combined `fannkuch_redux` prefix-flip + `binary_trees` node-array checksum over [n] items.
+bench_alloc_fannkuch_binary_trees(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  st = loop i {
+    initial .flips_sum = 0;
+    initial .tree_vals: [int] = [];
+    while i < count;
+    rot = i mod 6;
+    perm = for j in 0..<6 { (j + rot) mod 6 };
+    flips_sum' = flips_sum + count_flips(perm);
+    tree_vals' = tree_vals.push(if i mod 2 == 0 then i + 1 else -(i + 1));
+  };
+  tcheck = loop i {
+    initial .acc = 0;
+    while i < st.tree_vals.len;
+    acc' = acc + (st.tree_vals[i] else #outOfBounds -> 0);
+  }.acc;
+  st.flips_sum + abs(tcheck)
+} test { 1 -> 1, 6 -> 15 }
+
+/// Verifies Sieve of Eratosthenes exact prime counts (`pi(100) == 25`, `pi(256) == 54`).
+test_primes_sieve() -> bool = bench_alloc_primes_sieve(25) == 25 && bench_alloc_primes_sieve(64) == 54;
+
+/// Verifies bottom-up `mergesort` matches 3-way `quicksort` element-for-element.
+test_mergesort_quicksort_parity() -> bool {
+  sample = [42, 7, 19, 7, 100, -3, 19, 0, 55, 12];
+  ms = mergesort_ints(sample);
+  qs = qsort_small(sample);
+  ms == qs && bench_alloc_mergesort_quicksort(8) == 1140
+}
+
+/// Verifies `graph_dijkstra` shortest-path relaxation matches exact DP distances.
+test_graph_dijkstra() -> bool = bench_alloc_graph_dijkstra(2) == 1
+  && bench_alloc_graph_dijkstra(8) == 19
+  && bench_alloc_graph_dijkstra(16) > bench_alloc_graph_dijkstra(8);
+
+/// Verifies `fannkuch_redux` flip count and `binary_trees` checksum.
+test_fannkuch_binary_trees() -> bool = bench_alloc_fannkuch_binary_trees(1) == 1
+  && bench_alloc_fannkuch_binary_trees(6) == 15;
+
+/// Returns the count of verified algorithm/sorting/graph benchmark invariants (`4`).
+main() -> int {
+  c1 = if test_primes_sieve() then 1 else 0;
+  c2 = if test_mergesort_quicksort_parity() then 1 else 0;
+  c3 = if test_graph_dijkstra() then 1 else 0;
+  c4 = if test_fannkuch_binary_trees() then 1 else 0;
+  c1 + c2 + c3 + c4
+}

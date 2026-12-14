@@ -123,15 +123,14 @@ def normalized_bucket(xs: list[int], idx: int, scale: int) -> int:
 type PositiveScale = int[1..=1000];
 
 // Caller with a statically bounded divisor: Domain PE proves `scale != 0` at S0.
-// `#divByZero` is pruned from the return union and zero runtime zero-check is emitted.
-scale_item(xs: [int], idx: int, scale: PositiveScale) -> int | #outOfBounds = match xs[idx] {
-  #outOfBounds -> #outOfBounds,
-  v -> v div scale,
-};
+// `#divByZero` is pruned from the return union (`#outOfBounds` bubbles automatically).
+scale_item(xs: [int], idx: int, scale: PositiveScale) -> int | #outOfBounds =
+  xs[idx] div scale;
 
-// Caller with an unrefined runtime divisor: the exact same `div` keeps `#divByZero`
-// residual in the return type and forces explicit handling.
-safe_div(a: int, b: int) -> int = a div b else #divByZero -> 0;
+// Caller with an unrefined runtime divisor: `#divByZero` stays residual alongside
+// `#outOfBounds`, handled cleanly in a single comma-separated multi-arm `else` clause.
+safe_bucket(xs: [int], idx: int, scale: int) -> int =
+  (xs[idx] div scale) else #outOfBounds -> -1, #divByZero -> 0;
 ```
 
 One semantics covers both ends of the scripting-to-systems spectrum: refine the domain and the check disappears statically; leave the input dynamic and the failure atom remains explicit and checked.
@@ -185,27 +184,33 @@ When `a` and `b` have small `S0`-known lengths (or literal arrays), `mix` specia
 
 ---
 
-### 3.4 External Parser Generators & Macros vs. Futamura 1st-Projection Codecs
+### 3.4 External Parser Generators, Macros & Runtime JITs vs. Futamura Staging (`mix` & `compile`)
 
-In **C/C++**, **Rust**, **Java**, and **Haskell**, zero-overhead binary parsers, serialization codecs, and static lookup tables usually require external code generators (`protoc`, `yacc`), fragile procedural macros, or complex type-level programming (`Template Haskell`, type families).
+In **C/C++**, **Rust**, **Java**, and **Haskell**, zero-overhead binary parsers, serialization codecs, and static lookup tables usually require external code generators (`protoc`, `yacc`), fragile procedural macros, or complex type-level programming (`Template Haskell`, type families), while runtime specialization of user queries or rules requires embedding a separate bytecode interpreter or JIT engine.
 
-**Before (External code generator or Rust `proc-macro` token-stream expansion):**
+**Before (External code generator, Rust `proc-macro` token-stream expansion, or hand-rolled runtime JIT):**
 
 ```text
 schema.proto  -->  protoc / #[derive(Decode)] proc-macro  -->  generated parser/serializer code
+runtime rule  -->  separate custom bytecode VM or ad-hoc JIT engine
 ```
 
-**After (Zed — declarative bijective `struct ... grammar`, specialized via `mix` into straight-line native code):**
+**After (Zed — one pure interpreter specialized at `S0` via `mix` or at runtime via `compile`):**
 
 ```zed
-// Ordinary pure-Zed declarative grammar: both parser and serializer are derived
-// and specialized by PE at S0 into zero-allocation native byte loads/stores.
+// 1. Build-time Futamura 1st projection: declarative pure-Zed grammar derives both
+//    parser and serializer, specialized at S0 into zero-allocation native byte loads/stores.
 struct GgufHeader grammar {
   bytes(0x47, 0x47, 0x55, 0x46)
   version: u32 with endian(#little)
   tensor_count: u64 with endian(#little)
   kv_count: u64 with endian(#little)
 }
+
+// 2. Runtime specialization: `compile(...)` invokes the exact same verified `mix` pipeline
+//    on a late-arriving `I1` rule or threshold, emitting content-hashed W^X native code.
+make_threshold_filter(cutoff: int) -> (int -> bool) =
+  compile((x: int) -> x >= cutoff);
 ```
 
 ---

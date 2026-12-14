@@ -41,7 +41,7 @@ This page argues two things. The sufficiently smart compiler can be built if a l
 Goals 1, 2, 4 and 5 were the goals of Flow in 2010, and the 2010 article also described the idea behind goal 3. Goals 6 and 7 came later. As the sections below show, they follow from the same design decision. You can use Zed without knowing any of this theory. Goal 2, for example, means that where an index may fall outside an array, the code must say what to do:
 
 ```zed
-x = a[i] else #outOfBounds -> 0;   // a[i] may be #outOfBounds, and the program must handle it; here it becomes 0
+x = a[i] else #outOfBounds -> 0;   // a[i] may be #outOfBounds and must be handled; here it becomes 0
 ```
 
 ## Why functional programs are easier to parallelize than imperative ones

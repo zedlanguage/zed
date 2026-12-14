@@ -231,10 +231,10 @@ Null pointers and unchecked exceptions fail at run time when a caller forgets a 
 
 If the checker proves the divisor excludes `0`, `a div b` has type `int`. If `0` remains possible, `#divByZero` stays in the result type. Array indexing `a[i]` works identically: `#outOfBounds` disappears when `i` is proved in bounds, and stays otherwise.
 
-Unhandled failure atoms bubble automatically into the enclosing function's result type, and callers handle them explicitly in a single `else` clause (`expr else #a -> x, #b -> y, #_ -> z` or `else (#a | #b) -> x`) or exhaustive `match` (bare `else` without naming a pattern and chained `else ... else ...` are rejected at parse so failure modes can never be silently swallowed or ambiguously nested):
+Unhandled failure atoms bubble automatically into the enclosing function's result type, and callers handle them explicitly in a single `else` clause (`expr else #a -> x, #b -> y, _ -> z` or `else (#a | #b) -> x`) or exhaustive `match` (bare `else` without naming a pattern and chained `else ... else ...` are rejected at parse so failure modes can never be silently swallowed or ambiguously nested):
 
 ```zed
-port = parse(text)?.server?.port else #parseError -> 8080, #notFound -> 8000, #_ -> 0;
+port = parse(text)?.server?.port else #parseError -> 8080, #notFound -> 8000, _ -> 0;
 ```
 
 An expression proved to fail for every input (such as dividing by a value proved equal to `0`) is a compile-time error. A programmer-written `#bug("...")` invariant marker is deleted wherever the checker proves the branch unreachable; any surviving `#bug` draws a warning in default builds and fails `zedc build --strict`.
@@ -503,7 +503,7 @@ Lightweight unit tests sit right beside functions as typed input-output tables (
 
 Category theory and abstract algebra govern Zed's optimizer while staying completely out of the surface syntax. Reductions are unique homomorphisms out of lists or bags; recursive `.fold` satisfies its unique fold equation (proving `size(mirror(t)) == size(t)` without manual induction); joins followed by reductions form semiring matrix products; and reverse-mode automatic differentiation is the transpose of the graph's edges.
 
-Because algebraically equal programs can have very different costs, Zed's optimizer (`zed-opt`) applies proved algebraic laws, Weld-style loop/builder fusion, and congruence-closure e-graph equality saturation, selecting the lowest-cost plan according to the cost model. Critically, **the optimizer is untrusted**: every rewrite and fusion emits a compact certificate independently checked by the sealed **`zed-verify`** crate (which shares zero rewrite or solver code with `zed-opt` and whose core verification theorems are formally mechanized in Lean 4).
+Because algebraically equal programs can have very different costs, Zed's optimizer (`zed-opt`) applies proved algebraic laws, Weld-style loop/builder fusion, cross-function producer-consumer register streaming, and congruence-closure e-graph equality saturation, selecting the lowest-cost plan according to the cost model. Critically, **the optimizer is untrusted**: every rewrite and fusion emits a compact certificate independently checked by the sealed **`zed-verify`** crate (which shares zero rewrite or solver code with `zed-opt` and whose core verification theorems — `374` kernel theorems with `186` `#print axioms` guards and `0` `sorry`/`admit` — are formally mechanized in Lean 4 under `--trust=0`).
 
 ### Verification-hardening, hardware-PMU scaling, and human + AI-agent ergonomics
 
@@ -544,7 +544,7 @@ Calling C never silently breaks Zed's safety guarantees. Pointer reads check ali
 
 ### Target-overridable `@intrinsic` dispatch and multi-tier backends
 
-Because ZIR preserves the dependency graph, static domains, algebraic laws, and cost expressions, one source program compiles cleanly across hardware targets—cross-compiling all **7 zero-external-SDK release targets** (6 native OS/ISA platforms `{linux, macos, windows} x {x86_64, aarch64}` plus `wasm32-wasi`) and producing **standalone stripped AOT executables under `1 MB`** (down to **`536 B`** for Tier-0 static-syscall Linux ELF64 programs) with zero compiler symbols and exact `live_objects() == 0` teardown:
+Because ZIR preserves the dependency graph, static domains, algebraic laws, and cost expressions, one source program compiles cleanly across hardware targets—cross-compiling all **7 zero-external-SDK release targets** (6 native OS/ISA platforms `{linux, macos, windows} x {x86_64, aarch64}` plus `wasm32-wasip1` / `wasm32-wasi`) and producing **standalone stripped AOT executables under `1 MB`** (down to **`536 B`** for Tier-0 static-syscall Linux ELF64 programs) with zero compiler symbols and exact `live_objects() == 0` teardown:
 
 - **Target-overridable `@intrinsic` & post-specialization tree-shaking:** Prelude and standard-library (`libzed`) primitives carry pure-Zed bodies that serve as both normative executable specifications and universal fallbacks, while `@intrinsic(...)` lets each backend substitute bit-identical native hardware instructions per CPU feature tier (e.g., x86-64 baseline / `v2+` / `v3+` / `v4+` avoiding wide-vector downclock hazards, ARM64 NEON/SVE2/crypto, Wasm SIMD128, and GPU SPIR-V/PTX). Post-specialization tree-shaking strips every unused fallback body cleanly from the final binary.
 - **Adaptive lowering for ranges and switches:** Multi-interval `is` / `IntervalSet` tests and dense `match` switches lower through a six-tier adaptive strategy—bitmasks, `.rodata` bitsets, zero-relocation jump/value LUTs, and `O(log K)` binary search—automatically switching to branchless lowering inside `@cryptosafe`.
@@ -552,7 +552,7 @@ Because ZIR preserves the dependency graph, static domains, algebraic laws, and 
 
 ### Modular self-hosting (`Zed₀`) and ecosystem
 
-Zed's self-hosting compiler is structured as strictly acyclic, pure value-to-value passes over flat owning arenas with compact `Copy` handles, guarded by a **4-way differential parity oracle** (`zed-kernel` definitional interpreter == Pre-PE JIT == Post-PE JIT == stripped AOT ELF) alongside Lean 4 `--trust=0` proofs, `>= 95%` per-file coverage, and pinned hardware-PMU `O(n log n)` scaling suites. Alongside the compiler stand **`libzed`** (an 8-domain pure-Zed standard library covering core collections, I/O, codecs, crypto, EOP workflows, and math) and **`zed-benchmarks`** (a cross-language benchmark suite verifying native performance and bit-exact outputs). Hermetic self-compilation compiles `stage1 -> stage2 -> stage3` with bit-identical `stage2 == stage3` binaries and Diverse Double-Compiling (DDC) verification.
+Zed's self-hosting compiler is structured as strictly acyclic, pure value-to-value passes over flat owning arenas with compact `Copy` handles, guarded by a **4-way differential parity oracle** (`zed-kernel` definitional interpreter == Pre-PE JIT == Post-PE JIT == stripped AOT ELF) alongside `374` Lean 4 `--trust=0` kernel proofs (`186` `#print axioms` guards, `0` `sorry`/`admit`), `>= 95%` per-file coverage, and pinned hardware-PMU `O(n log n)` scaling suites. Alongside the compiler stand **`libzed`** (an 8-domain pure-Zed standard library covering core collections, I/O, codecs, crypto, EOP workflows, and math) and **`zed-benchmarks`** (a cross-language benchmark suite verifying native performance and bit-exact outputs). Hermetic self-compilation compiles `stage1 -> stage2 -> stage3` with bit-identical `stage2 == stage3` binaries and Diverse Double-Compiling (DDC) verification.
 
 ---
 

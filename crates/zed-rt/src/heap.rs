@@ -303,10 +303,7 @@ impl RtHeap {
         Ok(rc_count_of(raw))
     }
 
-    /// Increments the reference count of an already-validated live heap word or scalar.
-    ///
-    /// If `refcount` is already saturated at `u64::MAX`, it remains `u64::MAX` (immortal
-    /// sentinel) so matching `release_live` calls never prematurely free the object.
+    /// Retains a live heap word or scalar (`RC_FRAME_IMMORTAL` is a no-op; `RC_COUNT_MASK` fails closed).
     pub(crate) fn retain_live(&mut self, word: Word) {
         let _ = self.inc_rc_inner(word);
     }
@@ -419,9 +416,10 @@ impl RtHeap {
             // SAFETY: `old_ptr` is a live allocation owned by `&mut self`.
             let (can_reuse, old_tag, old_flags) = unsafe {
                 let r = old_ptr.as_ref();
-                let ok_flags = r.flags == 0 || r.flags == crate::pair_slab::TUPLE2_SLAB_FLAG;
+                let slab_ok = r.flags == crate::pair_slab::TUPLE2_SLAB_FLAG
+                    && (new_hdr.tag, new_hdr.cap, new_hdr.flags) == (ObjTag::Tuple, 2, 0);
                 let same = r.refcount.load(Ordering::Relaxed) == 1
-                    && ok_flags
+                    && (r.flags == 0 || slab_ok)
                     && object_layout(r.tag, r.cap).ok() == Some(target_layout);
                 (same, r.tag, r.flags)
             };
@@ -429,7 +427,9 @@ impl RtHeap {
                 let mut queue = IntrusiveDropQueue::new();
                 self.release_children_for_reuse(old_ptr, old_tag, &mut queue)?;
                 let mut hdr = new_hdr;
-                hdr.flags = old_flags;
+                if old_flags != 0 {
+                    hdr.flags = old_flags;
+                }
                 hdr.refcount.store(1, Ordering::Relaxed);
                 #[expect(unsafe_code, reason = "Perceus reuse header write")]
                 // SAFETY: `old_ptr` has refcount 1 and identical Layout to `hdr`.

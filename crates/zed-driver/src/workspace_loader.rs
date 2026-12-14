@@ -351,8 +351,9 @@ fn discover_transitive_units(
                 }
                 continue;
             };
-            let _ = register_and_load_unit(&dep_segs, &dep_file, is_prelude, st)?;
-            queue.push_back((dep_segs, is_prelude));
+            let dep_is_prelude = is_prelude && dep_segs.first().is_some_and(|s| s == "prelude");
+            let _ = register_and_load_unit(&dep_segs, &dep_file, dep_is_prelude, st)?;
+            queue.push_back((dep_segs, dep_is_prelude));
         }
     }
     Ok(missing_reported.len())
