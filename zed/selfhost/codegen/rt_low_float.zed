@@ -3,7 +3,7 @@
 //!
 //! Mirrors: crates/zed-codegen/src/rt_low_float.rs
 
-/// Total number of floating-point formats supported by the `zed_rt_cast_float_format` C-ABI shim.
+/// Total number of floating-point formats supported by the `zed_jit_cast_float_format` C-ABI shim.
 ///
 /// ## Returns
 /// Constant `15`.
@@ -12,8 +12,8 @@ rt_low_float_format_count() -> int = 15;
 /// Canonical C-ABI symbol name for the low-precision float cast runtime shim.
 ///
 /// ## Returns
-/// Symbol name `"zed_rt_cast_float_format"`.
-rt_low_float_cast_symbol() -> Utf8String = "zed_rt_cast_float_format";
+/// Symbol name `"zed_jit_cast_float_format"`.
+rt_low_float_cast_symbol() -> Utf8String = "zed_jit_cast_float_format";
 
 /// Validates that a float format code [fmt_code] is within the 15-format C-ABI range `0..15`.
 ///

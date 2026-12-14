@@ -227,6 +227,25 @@ local emit_narrow_encoders_and_pack(lang: GpuShaderLang) -> Utf8String {
     ++ "(c + 16) & 0xFu) << ((lane & 7u) * 4u); }\n"
     ++ q
     ++ u
+    ++ " zed_pack_u1(int v, "
+    ++ u
+    ++ " lane) { return ((v > 0) ? 1u : 0u) << (lane & 31u); }\n"
+    ++ q
+    ++ u
+    ++ " zed_pack_u2(int v, "
+    ++ u
+    ++ " lane) { int c = (v < 0) ? 0 : ((v > 3) ? 3 : v); return ("
+    ++ u
+    ++ "(c) & 3u) << ((lane & 15u) * 2u); }\n"
+    ++ q
+    ++ u
+    ++ " zed_pack_u4(int v, "
+    ++ u
+    ++ " lane) { int c = (v < 0) ? 0 : ((v > 15) ? 15 : v); return ("
+    ++ u
+    ++ "(c) & 0xFu) << ((lane & 7u) * 4u); }\n"
+    ++ q
+    ++ u
     ++ " zed_pack_t1_58(int v, "
     ++ u
     ++ " lane) { "

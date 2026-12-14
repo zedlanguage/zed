@@ -132,6 +132,17 @@ fn push_int_packers(out: &mut String, lang: ShaderLang) {
   int c = (v < -8) ? -8 : ((v > 7) ? 7 : v);\n\
   return ({u}(c + 16) & 0xFu) << ((lane & 7u) * 4u);\n\
 }}\n\
+{q}{u} zed_pack_u1(int v, {u} lane) {{\n\
+  return ((v > 0) ? 1u : 0u) << (lane & 31u);\n\
+}}\n\
+{q}{u} zed_pack_u2(int v, {u} lane) {{\n\
+  int c = (v < 0) ? 0 : ((v > 3) ? 3 : v);\n\
+  return ({u}(c) & 3u) << ((lane & 15u) * 2u);\n\
+}}\n\
+{q}{u} zed_pack_u4(int v, {u} lane) {{\n\
+  int c = (v < 0) ? 0 : ((v > 15) ? 15 : v);\n\
+  return ({u}(c) & 0xFu) << ((lane & 7u) * 4u);\n\
+}}\n\
 {q}{u} zed_pack_t1_58(int v, {u} lane) {{\n\
   {u} code = (v > 0) ? 1u : ((v < 0) ? 2u : 0u);\n\
   return code << ((lane & 15u) * 2u);\n\
@@ -403,6 +414,27 @@ pub const fn eval_gpu_sw_pack_sub_byte(width: IntWidth, val: i32, lane: u32) -> 
                 val
             };
             Some((((c + 16) as u32) & 0xf) << ((lane & 7) * 4))
+        }
+        IntWidth::Unsigned(1) => Some((if val > 0 { 1u32 } else { 0u32 }) << (lane & 31)),
+        IntWidth::Unsigned(2) => {
+            let c = if val < 0 {
+                0
+            } else if val > 3 {
+                3
+            } else {
+                val
+            };
+            Some(((c as u32) & 3) << ((lane & 15) * 2))
+        }
+        IntWidth::Unsigned(4) => {
+            let c = if val < 0 {
+                0
+            } else if val > 15 {
+                15
+            } else {
+                val
+            };
+            Some(((c as u32) & 0xf) << ((lane & 7) * 4))
         }
         IntWidth::TernaryT158 => {
             let code = if val > 0 {
