@@ -162,7 +162,7 @@ fn lower_entrypoints_debug_clif_inspect_and_errors() -> Res<()> {
         ..LowerOpts::default()
     };
     let r4 = lower_module_inner(&z, &rc, &opt, &mut o4, rt4, atoms, o);
-    assert!(matches!(r4, Err(CodegenError::Backend(_))));
+    assert!(matches!(r4, Err(CodegenError::Target(_))));
     Ok(())
 }
 
