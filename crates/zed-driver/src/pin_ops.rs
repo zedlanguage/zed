@@ -45,12 +45,15 @@ pub struct PinReport {
 
 /// Summary of one loaded unit needed by pin verification and rewriting.
 pub(crate) struct UnitPinMeta<'a> {
+    #[cfg(test)]
     pub(crate) dotted: &'a str,
     pub(crate) file_id: FileId,
     pub(crate) source: &'a str,
     pub(crate) arena: &'a AstArena,
     pub(crate) top_decls: &'a [DeclId],
+    #[cfg(test)]
     pub(crate) export_address: Digest,
+    #[cfg(test)]
     pub(crate) is_prelude: bool,
 }
 
@@ -178,6 +181,7 @@ pub(crate) fn find_hash_literal_span(
 
 /// Verifies dependency byte pins, `zed.pins` entries, and inline `@hash("...")`
 /// import annotations across all loaded units.
+#[cfg(test)]
 pub(crate) fn verify_workspace_pins(
     package_root: Option<&Path>,
     units: &[UnitPinMeta<'_>],
@@ -243,6 +247,7 @@ pub(crate) fn verify_workspace_pins(
     Ok((mismatches, diags))
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "lockfile verifier loads zed.pins, validates entries, and records parse or mismatch diagnostics"

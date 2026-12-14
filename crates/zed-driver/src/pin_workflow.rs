@@ -287,6 +287,7 @@ fn find_first_root_zed_file(root: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) struct PreloadedPins {
+    pub(crate) has_package_root: bool,
     pub(crate) file_present: bool,
     pub(crate) parsed: Option<PinFile>,
 }
@@ -298,6 +299,7 @@ pub(crate) fn preload_root_pins(
 ) -> Result<PreloadedPins, DriverError> {
     let Some(root) = package_root else {
         return Ok(PreloadedPins {
+            has_package_root: false,
             file_present: false,
             parsed: None,
         });
@@ -305,6 +307,7 @@ pub(crate) fn preload_root_pins(
     let pins_path = root.join("zed.pins");
     if !pins_path.is_file() {
         return Ok(PreloadedPins {
+            has_package_root: true,
             file_present: false,
             parsed: None,
         });
@@ -315,6 +318,7 @@ pub(crate) fn preload_root_pins(
         .map_err(io_err)?;
     match PinFile::parse(pins_fid, &text) {
         Ok(pf) => Ok(PreloadedPins {
+            has_package_root: true,
             file_present: true,
             parsed: Some(pf),
         }),
@@ -323,6 +327,7 @@ pub(crate) fn preload_root_pins(
                 diagnostics.push(pin_parse_error_to_doc(err));
             }
             Ok(PreloadedPins {
+                has_package_root: true,
                 file_present: true,
                 parsed: None,
             })
@@ -362,13 +367,13 @@ pub(crate) fn precheck_dep_bytes_before_lex(
     Ok(tampered.contains(dep_key))
 }
 
-fn build_unit_pin_metas<'a>(
-    units: &'a [LoadedUnit],
-) -> (
+type PinClosureMaps<'a> = (
     BTreeMap<String, Digest>,
     Option<(String, Digest)>,
     Vec<UnitPinMeta<'a>>,
-) {
+);
+
+fn build_unit_pin_metas<'a>(units: &'a [LoadedUnit]) -> PinClosureMaps<'a> {
     let mut hash_by_unit = BTreeMap::new();
     let mut prelude_unit: Option<(String, Digest)> = None;
     let mut metas = Vec::with_capacity(units.len());
@@ -378,12 +383,15 @@ fn build_unit_pin_metas<'a>(
             prelude_unit = Some((u.dotted.clone(), u.export_address));
         }
         metas.push(UnitPinMeta {
+            #[cfg(test)]
             dotted: &u.dotted,
             file_id: u.file_id,
             source: &u.source,
             arena: &u.parsed.arena,
             top_decls: &u.parsed.top_decls,
+            #[cfg(test)]
             export_address: u.export_address,
+            #[cfg(test)]
             is_prelude: u.is_prelude,
         });
     }
@@ -403,7 +411,7 @@ pub(crate) fn verify_preloaded_workspace_pins(
     let (hash_by_unit, prelude_unit, metas) = build_unit_pin_metas(units);
     let mut tampered_deps = BTreeSet::new();
     if !preloaded.file_present {
-        if verify_pins {
+        if verify_pins && preloaded.has_package_root {
             record_missing_lockfile_pins(
                 &hash_by_unit,
                 prelude_unit.as_ref(),

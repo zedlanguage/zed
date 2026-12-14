@@ -52,6 +52,7 @@ pub(crate) fn discover_pure_zed_root_with_env(
     discover_pure_zed_root_ordered(env_override, &trusted_seeds, cwd.as_deref(), allow_cwd)
 }
 
+#[cfg(test)]
 pub(crate) fn discover_pure_zed_root_in_seeds(
     env_override: Option<&OsStr>,
     seeds: &[PathBuf],
@@ -405,6 +406,7 @@ pub(crate) fn build_and_install_stage1(
     install_verified_cached_binary_io(&linked.path, final_bin).map_err(be_io)
 }
 
+#[cfg(test)]
 pub(crate) fn stage1_port_caps(roots: &[&str]) -> PortCaps {
     let paths: Vec<&Path> = roots.iter().map(Path::new).collect();
     stage1_port_caps_scoped(&paths, &paths)

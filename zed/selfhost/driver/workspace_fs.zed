@@ -318,9 +318,7 @@ resolve_user_lock_dir(
   strip_trailing_slash(xdg_runtime_dir) ++ "/zedc-locks"
 } else if is_abs_dir_opt(xdg_cache_home) {
   strip_trailing_slash(xdg_cache_home) ++ "/zed/locks"
-} else if is_abs_dir_opt(home_dir) {
-  strip_trailing_slash(home_dir) ++ "/.cache/zed/locks"
-} else {
+} else if is_abs_dir_opt(home_dir) { strip_trailing_slash(home_dir) ++ "/.cache/zed/locks" } else {
   base = if temp_base.byte_len == 0 then "/tmp" else strip_trailing_slash(temp_base);
   tag = if uid_tag.byte_len == 0 then "0" else uid_tag;
   base ++ "/zedc-locks-" ++ tag

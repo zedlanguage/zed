@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zed_hash::Hasher;
 
 static EUID_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
 static SIDECAR_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the current process effective UID on Unix without `unsafe` FFI, or `None` elsewhere.
@@ -464,6 +465,7 @@ pub(crate) fn install_verified_cached_binary_io(
 }
 
 /// Copies `src_exe` into `final_bin` with `0700` permissions and a verified `.blake3` sidecar.
+#[cfg(test)]
 pub(crate) fn seed_verified_cached_binary_io(src_exe: &Path, final_bin: &Path) -> io::Result<()> {
     let parent = final_bin
         .parent()
