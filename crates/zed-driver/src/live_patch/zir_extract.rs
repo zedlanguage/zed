@@ -35,6 +35,7 @@ pub(crate) struct ExtractedFnEntry {
 /// Real compiled Zed source unit with extracted per-function reactive specs and
 /// lazy [`VerifiedZirArtifact`] construction (only for functions that actually change).
 pub(crate) struct ExtractedSourceModule {
+    pub(crate) unit_name: String,
     pub(crate) unit: CompiledUnit,
     pub(crate) entries: Vec<ExtractedFnEntry>,
 }
@@ -95,7 +96,11 @@ impl ExtractedSourceModule {
                 func_id,
             })
             .collect();
-        Ok(Self { unit, entries })
+        Ok(Self {
+            unit_name: unit_name.to_owned(),
+            unit,
+            entries,
+        })
     }
 
     /// Lazily verifies & materializes a [`VerifiedZirArtifact`] for one changed `func_id`.

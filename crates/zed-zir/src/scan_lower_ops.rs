@@ -193,8 +193,18 @@ pub(crate) fn emit_atomic_lift(
         }
         AtomicCombiner::FiniteStateMap { states } => {
             let int_f = EdgeFact::typed(ZirType::Int);
+            let st_c = e.emit_const(
+                region,
+                ConstVal::Int(Int::from(states.max(1))),
+                int_f.clone(),
+                span,
+            );
             let entries: Vec<ValueId> = (0..states)
-                .map(|s| e.emit_const(region, ConstVal::Int(Int::from(s)), int_f.clone(), span))
+                .map(|s| {
+                    let sc = e.emit_const(region, ConstVal::Int(Int::from(s)), int_f.clone(), span);
+                    let sum = e.emit_prim(region, PrimOp::Add, &[sc, elem], int_f.clone(), span);
+                    e.emit_prim(region, PrimOp::Mod, &[sum, st_c], int_f.clone(), span)
+                })
                 .collect();
             let fact = EdgeFact::typed(atomic_lifted_type(atom));
             e.emit_prim(region, PrimOp::ArrayMake, &entries, fact, span)
