@@ -413,13 +413,8 @@ fn wave_o17_middle_end_cryptosafe_and_error_paths() -> Res {
         && let Some(entry) = res.residual_module.entry
     {
         res.residual_module.cryptosafe_funcs.push(entry);
-        let dead_v = res
-            .residual_module
-            .values
-            .iter_enumerated()
-            .next()
-            .map(|(v, _)| v);
-        if let Some(v) = dead_v {
+        res.residual_module.ddg_ranks.clear();
+        if let Some((v, _)) = res.residual_module.values.iter_enumerated().next() {
             res.residual_module.ddg_ranks.push(zed_zir::ValueDdgRank {
                 value: v,
                 version_rank: zed_zir::VersionRank::new(0, 1),

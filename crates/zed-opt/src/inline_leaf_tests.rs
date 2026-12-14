@@ -319,11 +319,24 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
     assert!(leaf_inline_cost(&m3, FuncId(0)).is_none());
     m3.funcs.get_mut(FuncId(1)).unwrap().body = RegionId(999);
     assert_eq!(inline_small_leaf_calls(&mut m3).calls_inlined, 0);
-    // Cover per-caller MAX_INLINED_NODES_PER_FUNC budget cap + arity mismatch skip in collect_inline_sites.
+    // Cover per-caller MAX_INLINED_NODES_PER_FUNC budget cap + cryptosafe caller + ddg_ranks early return.
     let (mut m_cap, _, _) = build_leaf(false, false)?;
     let caller_reg = m_cap.funcs.get(FuncId(1)).unwrap().body;
-    let call_nid0 = m_cap.regions.get(caller_reg).unwrap().nodes[0];
-    for _ in 0..180 {
+    let call_nid0 = m_cap
+        .regions
+        .get(caller_reg)
+        .unwrap()
+        .nodes
+        .iter()
+        .copied()
+        .find(|&n| {
+            matches!(
+                m_cap.nodes.get(n).map(|x| x.kind),
+                Some(NodeKind::Apply { .. })
+            )
+        })
+        .expect("apply node in caller");
+    for _ in 0..300 {
         m_cap
             .regions
             .get_mut(caller_reg)
@@ -332,5 +345,19 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
             .push(call_nid0);
     }
     let _ = inline_small_leaf_calls(&mut m_cap);
+    let (mut m_cs, _, _) = build_leaf(false, false)?;
+    m_cs.cryptosafe_funcs.push(FuncId(1));
+    assert_eq!(inline_small_leaf_calls(&mut m_cs).calls_inlined, 0);
+    let (mut m_ddg, _, _) = build_leaf(false, false)?;
+    m_ddg.ddg_ranks.push(zed_zir::ValueDdgRank {
+        value: ValueId(0),
+        version_rank: zed_zir::VersionRank::new(0, 1),
+        edge_rank: zed_zir::DdgEdgeRank::Tier1Static,
+        source: None,
+    });
+    assert_eq!(inline_small_leaf_calls(&mut m_ddg).calls_inlined, 0);
+    // Cover callee_fid == caller_fid skip inside collect_inline_sites directly.
+    let self_costs = vec![Some(1usize); m2.funcs.len()];
+    let _ = collect_inline_sites(&m2, &self_costs);
     Ok(())
 }
