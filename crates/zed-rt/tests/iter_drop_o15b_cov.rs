@@ -3,7 +3,8 @@
 use zed_rt::{OwnedWord, RtError, RtHeap, Word};
 
 #[test]
-fn shallow_tuple2_fast_drop_covers_scalar_shared_same_and_unique_children() -> Result<(), RtError> {
+fn shallow_tuple2_fast_drop_covers_scalar_shared_same_and_unique_children()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut h = RtHeap::new();
     let t_sc = h.alloc_tuple_owned(&[&OwnedWord::int(1), &OwnedWord::int(2)])?;
     h.release(t_sc)?;
