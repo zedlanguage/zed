@@ -299,7 +299,8 @@ local emit_numeric(
       while i < a.len;
       xs' = xs.push(a[i] else #outOfBounds -> 0);
     }.xs;
-    is_str_add = p == #add
+    is_add = match p { #add -> true, _ -> false };
+    is_str_add = is_add
       && loop i {
         initial .hit = false;
         while i < all_v.len && !hit;
@@ -323,8 +324,7 @@ local emit_numeric(
             while i < a.len && ok;
             ok' = match wf_val_ty(zir, a[i] else #outOfBounds -> 0) { #int -> true, _ -> false };
           }.ok;
-          out_int = match wf_val_ty(zir, out) { #int -> true, _ -> false };
-          if p == #add && a.len == 2 && !out_int && !all_int {
+          if is_add && a.len == 2 && !all_int && match wf_val_ty(zir, out) { #int -> false, _ -> true } {
             #ok(wf_ins(wf_gets(st, a), "call $add_dyn"))
           } else {
             op_opt: #none | #some(Utf8String) = match p {
