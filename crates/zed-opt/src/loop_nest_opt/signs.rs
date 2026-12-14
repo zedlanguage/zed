@@ -442,3 +442,53 @@ pub(super) fn propagate_aliases(
         _ => {}
     }
 }
+
+/// Returns `true` iff outer-`Gamma` selector `sel` (running the inner `Theta` on `run_on_true`)
+/// is sound as a 0-trip pre-header guard: either `sel` is invariant across outer iterations, or
+/// `sel` is a monotonic upper-bound check against a unit-increment outer IV (`iv < bound` /
+/// `iv <= bound` when `run_on_true`, or `iv >= bound` / `iv > bound` when `!run_on_true`), so
+/// being non-taken on iteration 0 guarantees the inner `Theta` executes 0 times overall.
+pub(super) fn outer_guard_is_zero_trip_sound(
+    module: &ZirModule,
+    outer_body: RegionId,
+    sel: ValueId,
+    run_on_true: bool,
+    is_inv: impl Fn(ValueId) -> bool,
+) -> bool {
+    if is_inv(sel) {
+        return true;
+    }
+    let Some((op, lhs, rhs)) = module.values.get(sel).and_then(|v| match v.origin {
+        ValueOrigin::NodeOutput { node, .. } => match (
+            module.nodes.get(node).map(|n| n.kind),
+            module.node_inputs(node),
+        ) {
+            (Some(NodeKind::Prim(op)), Some(&[lhs, rhs])) => Some((op, lhs, rhs)),
+            _ => None,
+        },
+        _ => None,
+    }) else {
+        return false;
+    };
+    let is_pos_iv = |v: ValueId| {
+        let p = peel_load_param(module, v);
+        module.regions.get(outer_body).is_some_and(|reg| {
+            reg.params.iter().enumerate().any(|(slot, &rp)| {
+                rp == p
+                    && reg
+                        .results
+                        .get(1 + slot)
+                        .is_some_and(|&next| is_unit_increment_of(module, outer_body, rp, next))
+            })
+        })
+    };
+    match (op, run_on_true) {
+        (PrimOp::Lt | PrimOp::Le, true) | (PrimOp::Ge | PrimOp::Gt, false) => {
+            is_pos_iv(lhs) && is_inv(rhs)
+        }
+        (PrimOp::Gt | PrimOp::Ge, true) | (PrimOp::Le | PrimOp::Lt, false) => {
+            is_inv(lhs) && is_pos_iv(rhs)
+        }
+        _ => false,
+    }
+}

@@ -62,6 +62,7 @@ type PrimOpHi = #mapValues
   | #castToF32
   | #castToStr
   | #castF32ToStr
+  | #castFloatFormat
   | #strCodepoints
   | #strSplit
   | #strLower
@@ -208,6 +209,7 @@ local prim_op_key_hi(op: PrimOpHi) -> (int, int) = match op {
   #castToF32 -> (100, 0),
   #castToStr -> (101, 0),
   #castF32ToStr -> (102, 0),
+  #castFloatFormat -> (123, 0),
   #strCodepoints -> (103, 0),
   #strSplit -> (104, 0),
   #strLower -> (105, 0),

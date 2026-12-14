@@ -101,12 +101,24 @@ run_rung4(
     match build_validated_induction_subgoals(ctx, h) {
       #isgNone -> #roOpen,
       #isgSome(sub) -> {
-        base_ok = match discharge_subgoal(binders, sub.base_premises, sub.base_goal, rewrite_laws, config) {
+        base_ok = match discharge_subgoal(
+          sub.base_binders,
+          sub.base_premises,
+          sub.base_goal,
+          rewrite_laws,
+          config,
+        ) {
           #roProved(_) -> true,
           _ -> false,
         };
         if !base_ok { #roOpen } else {
-          step_ok = match discharge_subgoal(binders, sub.step_premises, sub.step_goal, rewrite_laws, config) {
+          step_ok = match discharge_subgoal(
+            sub.step_binders,
+            sub.step_premises,
+            sub.step_goal,
+            rewrite_laws,
+            config,
+          ) {
             #roProved(_) -> true,
             _ -> false,
           };

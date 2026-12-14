@@ -291,7 +291,17 @@ pub(super) fn parse_ad_options(
                 }
             }
             Some("steps") => {
+                const MAX_AD_REVOLVE_STEPS: usize = 1_000_000;
                 opts.steps = parse_nonneg_int_lit(inputs.ast, inputs.interner, val_eid);
+                if matches!(opts.steps, Some(0))
+                    || opts.steps.is_some_and(|n| n > MAX_AD_REVOLVE_STEPS)
+                {
+                    env.push_diag(DiagDoc::error(
+                        E_AD_ARITY_MISMATCH,
+                        resolved.span,
+                        "Revolve `steps` must be between 1 and 1_000_000",
+                    ));
+                }
             }
             _ => {
                 pos_exprs.push(val_eid);
@@ -426,5 +436,37 @@ mod tests {
                 .any(|c| *c == E_AD_ARITY_MISMATCH)
         );
         assert!(check("f(x: int) -> int = x; main() -> int = simplify(f, extra: 1);").is_empty());
+        assert!(
+            check("f(x: int) -> int = x; main() -> int = diff(f, 1, axis: 2);")
+                .iter()
+                .any(|c| *c == E_AD_ARITY_MISMATCH)
+        );
+        assert!(
+            check("f(x: int) -> int = x; main() -> int = simplify(f, 1, 2);")
+                .iter()
+                .any(|c| *c == E_AD_ARITY_MISMATCH)
+        );
+        assert!(
+            check("f(x: f64) -> f64 = x; main() -> f64 = simplify(f, 1.0, laws: #reals);")
+                .is_empty()
+        );
+        assert!(
+            check("f(x: int) -> int = x; main() -> (int, int) -> int = integral(f);").is_empty()
+        );
+        assert!(
+            check("f(x: f64) -> f64 = x; main() -> f64 = derivative(f, 1.0, steps: true);")
+                .is_empty()
+        );
+        // OPT-B-4: reject steps == 0 and steps > 1_000_000 (DoS bound matching MAX_REVOLVE_STEPS).
+        assert!(
+            check("f(x: f64) -> f64 = x; main() -> f64 = derivative(f, 1.0, steps: 0);")
+                .iter()
+                .any(|c| *c == E_AD_ARITY_MISMATCH)
+        );
+        assert!(
+            check("f(x: f64) -> f64 = x; main() -> f64 = derivative(f, 1.0, steps: 1000001);")
+                .iter()
+                .any(|c| *c == E_AD_ARITY_MISMATCH)
+        );
     }
 }
