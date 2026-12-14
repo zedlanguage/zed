@@ -406,8 +406,14 @@ fn guard_ctx_parses_flipped_comparisons_bool_gammas_and_depth_caps() -> TestRes 
     let (br1, br1_p) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(i_f.clone())])?;
     let (_, in_cmp) = b.emit_prim(br1, PrimOp::Le, &[c2, br1_p[0]], b_f.clone(), sp)?;
     b.set_region_results(br1, &[in_cmp])?;
-    let (gnid, g_outs) =
-        b.emit_gamma(body, cmp_vals[4], &[ps[0]], &[br0, br1], &[b_f.clone()], sp)?;
+    let (gnid, g_outs) = b.emit_gamma(
+        body,
+        cmp_vals[4],
+        &[ps[0]],
+        &[br0, br1],
+        std::slice::from_ref(&b_f),
+        sp,
+    )?;
 
     let (_, conj) = b.emit_prim(body, PrimOp::And, &[g_outs[0], bt], b_f.clone(), sp)?;
     let (_, disj) = b.emit_prim(body, PrimOp::Or, &[conj, cmp_vals[0]], b_f.clone(), sp)?;

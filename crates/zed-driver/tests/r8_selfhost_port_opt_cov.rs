@@ -89,3 +89,20 @@ main() -> bool = verify_theta_unpack_state();
     );
     Ok(())
 }
+
+#[test]
+fn ported_rec_dp_and_affine_passes_under_jit() -> TestRes {
+    let glue = r#"
+//! Runtime parity entry exercising `opt.rec_dp` and `opt.rec_dp_affine`.
+import opt.rec_dp.{max_rec_dims, max_rec_lag};
+import opt.rec_dp_affine.{gcd_int, solve_affine_wavefront};
+
+/// Runs a lightweight Wave O22A recursive-DP / affine-wavefront parity probe.
+main() -> bool = match solve_affine_wavefront(2, [[1, 0], [0, 1], [1, 1]]) {
+  #ok(sh) -> sh.dims == 2 && sh.min_wave_step == 1 && gcd_int(max_rec_dims(), max_rec_lag()) == 2,
+  #err(_) -> false,
+};
+"#;
+    assert_eq!(helpers::run_staged_jit("rec_dp_affine_cov", glue)?, "true");
+    Ok(())
+}

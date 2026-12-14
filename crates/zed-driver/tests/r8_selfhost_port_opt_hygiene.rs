@@ -55,7 +55,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
     &["par_fork_plan", "placement"],
     &["proof_catalog", "rpc_cut"],
     &["r3_cov_opt"],
-    &["rec_fuse", "reuse"],
+    &["rec_dp", "rec_dp_affine", "rec_fuse", "reuse"],
     &["slp_vec", "stream_fuse", "vectorize"],
     &["symbolic"],
 ];

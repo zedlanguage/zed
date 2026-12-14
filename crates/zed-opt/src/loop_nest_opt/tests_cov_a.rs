@@ -461,7 +461,7 @@ fn iv_mod_sr_external_pos_divisor_lhs_iv_and_refusals() -> Res {
         let em2 = t.pi(eb, PrimOp::Mod, &[iv, eu])?;
         let es = t.pi(eb, PrimOp::Add, &[em1, em2])?;
         t.b.set_region_results(eb, &[es])?;
-        let (eh, _) = t.reg(RegionKind::ElseHandler, &[dz_f.clone()])?;
+        let (eh, _) = t.reg(RegionKind::ElseHandler, std::slice::from_ref(&dz_f))?;
         let ez = t.ci(eh, 0)?;
         t.b.set_region_results(eh, &[ez])?;
         let m5 = t.eh1(b, eb, "divByZero", eh, &[], f_int())?;

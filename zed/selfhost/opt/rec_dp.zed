@@ -1,12 +1,12 @@
 //! Naive recursion -> bottom-up affine-wavefront DP lowering (`Wave O22A`) in pure `DotAssign` Zed.
 //!
-//! Mirrors: crates/zed-opt/src/rec_dp/mod.rs, crates/zed-opt/src/rec_dp/analyze.rs
-//!
-//! Mirrors: crates/zed-opt/src/rec_dp/analyze_domain.rs, crates/zed-opt/src/rec_dp/guard.rs
-//!
-//! Mirrors: crates/zed-opt/src/rec_dp/emit.rs, crates/zed-opt/src/rec_dp/lower_1d.rs
-//!
-//! Mirrors: crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
+//! Mirrors: crates/zed-opt/src/rec_dp/mod.rs, crates/zed-opt/src/rec_dp/analyze.rs Mirrors:
+//! crates/zed-opt/src/rec_dp/cov_a_tests.rs, crates/zed-opt/src/rec_dp/cov_b_tests.rs Mirrors:
+//! crates/zed-opt/src/rec_dp/analyze_domain.rs, crates/zed-opt/src/rec_dp/guard.rs Mirrors:
+//! crates/zed-opt/src/rec_dp/cov_c_tests.rs, crates/zed-opt/src/rec_dp/cov_d_tests.rs Mirrors:
+//! crates/zed-opt/src/rec_dp/emit.rs, crates/zed-opt/src/rec_dp/lower_1d.rs Mirrors:
+//! crates/zed-opt/src/rec_dp/lower_tests.rs, crates/zed-opt/src/rec_dp/reject_tests.rs Mirrors:
+//! crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
 
 import opt.rec_dp_affine.{AffineWavefrontShape, solve_affine_wavefront};
 

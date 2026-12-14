@@ -64,7 +64,7 @@ fn eh_arr<F: FnOnce(&mut Tb, R) -> ZRes<V>>(t: &mut Tb, par: R, oob: &EF, fb: V,
     let (eb, _) = t.reg(RegionKind::ElseBody, &[])?;
     let es = f(t, eb)?;
     t.b.set_region_results(eb, &[es])?;
-    let eh = reg_res(t, RegionKind::ElseHandler, &[oob.clone()], &[fb])?;
+    let eh = reg_res(t, RegionKind::ElseHandler, std::slice::from_ref(oob), &[fb])?;
     t.eh1(par, eb, "oob", eh, &[], f_arr_i())
 }
 
@@ -328,8 +328,10 @@ fn par_vec_plan_load_param_aliases_avx2_and_scalar_dp() -> Res {
 }
 
 fn verify_dp_configs_and_get_guards(m: &mut ZirModule, gnid: NodeId) {
-    let mut cfg = LoopNestOptConfig::default();
-    cfg.target = SimdTargetSpec::avx2();
+    let mut cfg = LoopNestOptConfig {
+        target: SimdTargetSpec::avx2(),
+        ..LoopNestOptConfig::default()
+    };
     let dp4 = LoopParVecPlan::DataParallel {
         lanes: 4,
         parallel_chunks: 4,
@@ -477,7 +479,7 @@ fn add_unsupported_simd_step_loops(t: &mut Tb, root: R, zv: [V; 2], oob_f: &EF) 
     })?;
     t.loop1(root, 0, n_v, z0, f_int(), |t, b, iv, acc| {
         let eb = reg_res(t, RegionKind::ElseBody, &[], &[iv])?;
-        let (eh, _) = t.reg(RegionKind::ElseHandler, &[oob_f.clone()])?;
+        let (eh, _) = t.reg(RegionKind::ElseHandler, std::slice::from_ref(oob_f))?;
         let c3 = t.ci(eh, 3)?;
         let q = t.pi(eh, PrimOp::Div, &[iv, c3])?;
         t.b.set_region_results(eh, &[q])?;
