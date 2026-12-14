@@ -77,18 +77,63 @@ uf_find(parent: [int], x: int) -> ([int], int) {
   (st.p, st.cur)
 }
 
-/// Looks up [target]'s canonical index in [nodes] via `O(1)` `ValId.raw` index cache [id_map], falling back
-/// to `bsearch_node_idx` for structurally equal distinct `ValId`s.
+/// Looks up [target]'s canonical index in [nodes] via `O(1)` dense `ValId.raw` table [id_tbl] (or sparse
+/// `Map` fallback [id_map]), falling back to `bsearch_node_idx` for structurally equal distinct `ValId`s.
 local lookup_node_idx(
   va: ValArena,
   nodes: [ValId],
+  id_tbl: [int],
   id_map: Map(int, int),
   target: ValId,
   interner: OptInterner,
-) -> int = match id_map.get(target.raw) {
-  #notFound -> bsearch_node_idx(va, nodes, target, interner),
-  idx -> idx,
-};
+) -> int {
+  if id_tbl.len > 0 {
+    idx = id_tbl[target.raw] else #outOfBounds -> -1;
+    if idx >= 0 then idx else bsearch_node_idx(va, nodes, target, interner)
+  } else {
+    match id_map.get(target.raw) {
+      #notFound -> bsearch_node_idx(va, nodes, target, interner),
+      idx -> idx,
+    }
+  }
+}
+
+/// Builds `([0..n], dense_id_tbl, sparse_id_map)` for [build_min_key_classes] without HAMT allocations on
+/// dense arena indices.
+local build_uf_and_node_index(nodes: [ValId]) -> ([int], [int], Map(int, int)) {
+  n = nodes.len;
+  scan = loop i {
+    initial .p: [int] = [];
+    initial .mx = -1;
+    while i < n;
+    r = (nodes[i] else #outOfBounds -> ValId(raw: -1)).raw;
+    p' = p.push(i);
+    if r > mx {
+      mx' = r;
+    };
+  };
+  if scan.mx >= 0 && scan.mx <= n * 8 + 64 {
+    tbl0 = loop _k {
+      initial .xs: [int] = [];
+      while _k <= scan.mx;
+      xs' = xs.push(-1);
+    }.xs;
+    tbl = loop i {
+      initial .xs = tbl0;
+      while i < n;
+      r = (nodes[i] else #outOfBounds -> ValId(raw: -1)).raw;
+      xs' = set_uf_int(xs, r, i);
+    }.xs;
+    (scan.p, tbl, Map())
+  } else {
+    mp = loop i {
+      initial .m: Map(int, int) = Map();
+      while i < n;
+      m' = m.set((nodes[i] else #outOfBounds -> ValId(raw: 0)).raw, i);
+    }.m;
+    (scan.p, [], mp)
+  }
+}
 
 /// Builds `Map(min_key, Set(members))` connected components in `O((V + E) log V)` (`build_min_key_classes`).
 ///
@@ -105,20 +150,14 @@ build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner
   ValId,
 ) {
   n = nodes.len;
-  init_p = loop i {
-    initial .p: [int] = [];
-    initial .m: Map(int, int) = Map();
-    while i < n;
-    p' = p.push(i);
-    m' = m.set((nodes[i] else #outOfBounds -> ValId(raw: 0)).raw, i);
-  };
+  (p0, id_tbl, id_map) = build_uf_and_node_index(nodes);
   d_edge = ClassEdge(a: ValId(raw: 0), b: ValId(raw: 0));
   parent = loop i {
-    initial .p = init_p.p;
+    initial .p = p0;
     while i < edges.len;
     e = edges[i] else #outOfBounds -> d_edge;
-    ia = lookup_node_idx(va, nodes, init_p.m, e.a, interner);
-    ib = lookup_node_idx(va, nodes, init_p.m, e.b, interner);
+    ia = lookup_node_idx(va, nodes, id_tbl, id_map, e.a, interner);
+    ib = lookup_node_idx(va, nodes, id_tbl, id_map, e.b, interner);
     p' = if ia >= 0 && ib >= 0 {
       (p1, ra) = uf_find(p, ia);
       (p2, rb) = uf_find(p1, ib);

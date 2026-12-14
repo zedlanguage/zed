@@ -7,7 +7,7 @@ import ds.id.{fill_bools, fill_ints, set_bool, set_int};
 
 import stage.core_arr.{get_bool_or, get_int_or};
 
-import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice, spec_sym_str};
+import syntax.user_grammar.ir.{GExprId, UserGrammarSpec, spec_child_slice};
 
 import syntax.user_grammar.verify.{GrammarVerifyReport};
 
@@ -161,18 +161,20 @@ local scc_remove_vertex(
   }
 }
 
-/// Walks the nullable-prefix leading rule references of member [u] starting at [body] using `O(1)` `pop`.
+/// Walks the nullable-prefix leading rule references of member [u] starting at [body] using `O(1)` `pop`
+/// and a dense generation-stamped `seen` array (`0` `Map` allocations).
 local walk_member_leading_edges(
   spec: UserGrammarSpec,
   report: GrammarVerifyReport,
-  idx_map: Map(Utf8String, int),
+  sym_to_idx: [int],
   u: int,
   body: GExprId,
   rev0: [[int]],
-) -> ([int], [[int]], int) {
+  seen0: [int],
+) -> ([int], [[int]], int, [int]) {
   walk = loop {
     initial stk: [GExprId] = [body];
-    initial seen: Map(int, bool) = Map();
+    initial .seen = seen0;
     initial .outs: [int] = [];
     initial .rv = rev0;
     initial .self_b = 0;
@@ -208,9 +210,9 @@ local walk_member_leading_edges(
         },
         #ruleRef(sym) -> {
           stk' = rest;
-          v_hit = idx_map.get(spec_sym_str(spec, sym)) else #notFound -> -1;
-          if v_hit >= 0 && !seen.contains(v_hit) {
-            seen' = seen.set(v_hit, true);
+          v_hit = get_int_or(sym_to_idx, sym.raw, -1);
+          if v_hit >= 0 && get_int_or(seen, v_hit, -1) != u {
+            seen' = set_int(seen, v_hit, u);
             outs' = outs.push(v_hit);
             empty_e: [int] = [];
             cur_rv = rv[v_hit] else #outOfBounds -> empty_e;
@@ -227,7 +229,7 @@ local walk_member_leading_edges(
       },
     };
   };
-  (walk.outs, walk.rv, walk.self_b)
+  (walk.outs, walk.rv, walk.self_b, walk.seen)
 }
 
 /// Builds deduplicated left-corner sparse adjacency lists `(adj, rev, has_self)` for SCC [members].
@@ -237,12 +239,12 @@ local build_scc_sparse_adj(spec: UserGrammarSpec, report: GrammarVerifyReport, m
   [int],
 ) {
   m = members.len;
-  idx_map = loop j {
-    initial .mp: Map(Utf8String, int) = Map();
+  sym_to_idx = loop j {
+    initial .tbl = fill_ints(spec.interner.strings.len, -1);
     while j < m;
     ri = members[j] else #outOfBounds -> 0;
-    mp' = match spec.rules[ri] { #outOfBounds -> mp, r -> mp.set(spec_sym_str(spec, r.name), j) };
-  }.mp;
+    tbl' = match spec.rules[ri] { #outOfBounds -> tbl, r -> set_int(tbl, r.name.raw, j) };
+  }.tbl;
   empty_rows: [[int]] = loop _i {
     initial .rs: [[int]] = [];
     while _i < m;
@@ -253,13 +255,15 @@ local build_scc_sparse_adj(spec: UserGrammarSpec, report: GrammarVerifyReport, m
     initial .adj: [[int]] = [];
     initial .rev = empty_rows;
     initial .hs = fill_ints(m, 0);
+    initial .seen = fill_ints(m, -1);
     while u < m;
     ri = members[u] else #outOfBounds -> 0;
     body = match spec.rules[ri] { #outOfBounds -> 0, r -> r.body };
-    (outs, rv1, sb) = walk_member_leading_edges(spec, report, idx_map, u, body, rev);
+    (outs, rv1, sb, seen1) = walk_member_leading_edges(spec, report, sym_to_idx, u, body, rev, seen);
     adj' = adj.push(outs);
     rev' = rv1;
     hs' = set_int(hs, u, sb);
+    seen' = seen1;
   };
   (res.adj, res.rev, res.hs)
 }
