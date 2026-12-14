@@ -109,7 +109,7 @@ match_wild_atom(x: int | #ping | #pong | #wrap(#innerA | #innerB)) -> int = matc
 
 delim_in_match(sel: int, k: int) -> int = match sel {
   0 -> (both_ab(k) else #a -> 7, #b -> 8),
-  _ -> ([both_ab(k) else #a -> 9, #b -> 12][0] else #outOfBounds -> 0),
+  _ -> [both_ab(k) else #a -> 9, #b -> 12][0],
 };
 
 main() -> (int, int, int, int, int, int, int, int) = (

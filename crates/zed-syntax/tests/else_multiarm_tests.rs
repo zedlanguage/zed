@@ -9,12 +9,11 @@ use std::error::Error;
 
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::{
-    AstArena, Expr, ExprId, Pat, SyntaxError, SyntaxMode, Type,
-    check_modules_structurally_equal_with_mode, format_module_with_mode, format_pat,
-    format_source_canonical_with_mode, parse_expr_with_mode, parse_module_with_mode, parse_pat,
-    syntax_errors_to_diags,
-};
+use zed_syntax::ast::{AstArena, Expr, ExprId, Pat, PatId, Type};
+use zed_syntax::ast_eq::check_modules_structurally_equal_with_mode;
+use zed_syntax::format::{format_module_with_mode, format_pat, format_source_canonical_with_mode};
+use zed_syntax::parser::{parse_expr_with_mode, parse_module_with_mode, parse_pat};
+use zed_syntax::{SyntaxError, SyntaxMode, syntax_errors_to_diags};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -28,7 +27,7 @@ fn parse_clean_expr(src: &str, mode: SyntaxMode) -> Result<(AstArena, ExprId), B
     Ok((arena, root))
 }
 
-fn assert_is_wild_atom_pat(arena: &AstArena, pat_id: zed_syntax::PatId) -> TestRes {
+fn assert_is_wild_atom_pat(arena: &AstArena, pat_id: PatId) -> TestRes {
     let Some(Pat::Is { binder: None, ty }) = arena.pat(pat_id) else {
         return Err(format!(
             "expected Pat::Is(None, AnyAtom), got {:?}",
