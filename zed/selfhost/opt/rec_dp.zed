@@ -30,7 +30,7 @@ import zir.ir.{
 
 import zir.validate.{validate_module};
 
-/// Maximum recursion dimensions (`6`).
+/// Maximum recursion dimensions (`6`), lag (`8`), and matrix lag (`4`).
 max_rec_dims() -> int = 6;
 
 /// Maximum recursion lag (`8`).
@@ -203,23 +203,9 @@ is_special_rec_dp_func(m: ZirModule, fid: FuncId) -> bool = zir_is_cryptosafe_fu
 
 /// Pure, effect-free primitives admitted in a lowered body (`prim_allowed`).
 rec_dp_prim_allowed(op: PrimOp) -> bool = match op {
-  #pow -> false,
-  #shl -> false,
-  #arrayPush -> false,
-  #arrayPop -> false,
-  #arraySet -> false,
-  #arrayConcat -> false,
-  #mapMake -> false,
-  #mapSet -> false,
-  #mapRemove -> false,
-  #setMake -> false,
-  #setInsert -> false,
-  #setRemove -> false,
-  #bytesMake -> false,
-  #bytesConcat -> false,
-  #rangeSlice -> false,
-  #boxAllocZeroed -> false,
-  #writeHoleSlot -> false,
+  (#pow | #shl | #arrayPush | #arrayPop | #arraySet | #arrayConcat) -> false,
+  (#mapMake | #mapSet | #mapRemove | #setMake | #setInsert | #setRemove) -> false,
+  (#bytesMake | #bytesConcat | #rangeSlice | #boxAllocZeroed | #writeHoleSlot) -> false,
   _ -> true,
 };
 
