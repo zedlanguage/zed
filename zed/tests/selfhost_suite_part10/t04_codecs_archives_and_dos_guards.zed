@@ -150,13 +150,12 @@ test_varint_zigzag_and_overflow_guards() -> bool {
     v = (i - 6) * 137;
     z = zigzag_encode(v);
     enc = leb128_encode(z);
-    dec = leb128_decode(enc) else #truncated -> -1 else #varintOverflow -> -2;
+    dec = leb128_decode(enc) else #truncated -> -1, #varintOverflow -> -2;
     ok' = zigzag_decode(dec) == v;
   }.ok;
-  trunc = leb128_decode([128, 129, 130]) else #truncated -> -10 else #varintOverflow -> -20;
+  trunc = leb128_decode([128, 129, 130]) else #truncated -> -10, #varintOverflow -> -20;
   ovf = leb128_decode([128, 128, 128, 128, 128, 128, 128, 128, 128, 2])
-    else #truncated -> -10
-    else #varintOverflow -> -20;
+    else #truncated -> -10, #varintOverflow -> -20;
   rt_ok && trunc == -10 && ovf == -20
 }
 

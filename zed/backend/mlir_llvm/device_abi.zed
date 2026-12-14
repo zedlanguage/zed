@@ -64,7 +64,7 @@ device_field_size(target_id: int, field_kind: int) -> int | #abiRejected | #targ
 
 /// Return target-device alignment in bytes of `field_kind` (captures cross-target divergence).
 device_field_align(target_id: int, field_kind: int) -> int | #abiRejected | #targetBlocker {
-  sz = device_field_size(target_id, field_kind) else #abiRejected -> -1 else #targetBlocker -> -2;
+  sz = device_field_size(target_id, field_kind) else #abiRejected -> -1, #targetBlocker -> -2;
   if sz == -1 { #abiRejected } else if sz == -2 { #targetBlocker } else if field_kind == 7 {
     // Key cross-architecture divergence (`design/05-04 §4.3`): CUDA `float3` & host packed = 4 B align;
     // ROCm/Metal/Vulkan std430 `vec3` = 16 B align!
@@ -87,8 +87,8 @@ device_encode_struct(target_id: int, field_kinds: Vec(int)) -> DeviceStructLayou
       initial .offs: Vec(int) = [];
       initial .err = 0;
       fk = abi_get(field_kinds, i, -1);
-      sz = device_field_size(target_id, fk) else #abiRejected -> -1 else #targetBlocker -> -2;
-      al = device_field_align(target_id, fk) else #abiRejected -> -1 else #targetBlocker -> -2;
+      sz = device_field_size(target_id, fk) else #abiRejected -> -1, #targetBlocker -> -2;
+      al = device_field_align(target_id, fk) else #abiRejected -> -1, #targetBlocker -> -2;
       step_err = if err != 0 then err else if sz < 0 then sz else if al < 0 then al else 0;
       aligned = if step_err == 0 then abi_align_up(off, al) else off;
       off' = if step_err == 0 then aligned + sz else off;
@@ -239,8 +239,8 @@ device_abi_bench_o1_lookup(n: int) -> int {
   base = if n < 0 then -n else n;
   tid = 10 + base mod 4;
   fk = if tid == 12 then 7 else 1 + base mod 8;
-  sz = device_field_size(tid, fk) else #abiRejected -> 0 else #targetBlocker -> 0;
-  al = device_field_align(tid, fk) else #abiRejected -> 0 else #targetBlocker -> 0;
+  sz = device_field_size(tid, fk) else #abiRejected -> 0, #targetBlocker -> 0;
+  al = device_field_align(tid, fk) else #abiRejected -> 0, #targetBlocker -> 0;
   dty = dlpack_device_type_for_target(tid) else #targetBlocker -> 0;
   ib = dlpack_item_bytes(2, 32, 1) else #invalidDlPack -> 0;
   sz + al + dty + ib

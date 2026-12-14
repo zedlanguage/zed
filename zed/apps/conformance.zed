@@ -134,17 +134,17 @@ ec_self_check() -> int {
   b5 = ec_signoff_all(6, 0, 2, 0, 31, 0, 22, -53, 8, 540000);
   b6 = ec_signoff_all(6, 0, 2, 0, 31, 0, 22, 0, 8, 1048576);
   a_ok = ec_report_to_atom(ok.status)
-    else #pillarFailed -> -1
-    else #diamondPinFailed -> -2
-    else #corpusRegression -> -3
-    else #pushdownAuditFailed -> -4
-    else #backendSignoffFailed -> -5;
+    else #pillarFailed -> -1,
+      #diamondPinFailed -> -2,
+      #corpusRegression -> -3,
+      #pushdownAuditFailed -> -4,
+      #backendSignoffFailed -> -5;
   a_b2 = ec_report_to_atom(b2.status)
-    else #pillarFailed -> -1
-    else #diamondPinFailed -> 22
-    else #corpusRegression -> -3
-    else #pushdownAuditFailed -> -4
-    else #backendSignoffFailed -> -5;
+    else #pillarFailed -> -1,
+      #diamondPinFailed -> 22,
+      #corpusRegression -> -3,
+      #pushdownAuditFailed -> -4,
+      #backendSignoffFailed -> -5;
   if ok.status == 0
     && ok.dimensions_passed == 5
     && ok.commitment > 0

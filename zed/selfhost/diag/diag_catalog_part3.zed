@@ -345,7 +345,7 @@ local rules_part3_c7() -> [RuleExplain] = [
 /// Builds catalog rules `E_PARAM_NAME_OVERLAP_MISMATCH` through `E_UNKNOWN_ARG`.
 ///
 /// ## Returns
-/// 3-element array of [RuleExplain] entries.
+/// 4-element array of [RuleExplain] entries.
 local rules_part3_c8() -> [RuleExplain] = [
   // Permanent rule `E_PARAM_NAME_OVERLAP_MISMATCH`.
   rule_explain_new(
@@ -369,6 +369,19 @@ local rules_part3_c8() -> [RuleExplain] = [
     "design/01-philosophy-and-overview/02-language-overview.md \u{00a7}5",
     "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, 2);",
     "sub(a: int, b: int) -> int = a - b; main() -> int = sub(1, b: 2);",
+    #formatOnly,
+  ),
+  // Permanent rule `E_SYNTAX_CHAINED_ELSE`.
+  rule_explain_new(
+    "E_SYNTAX_CHAINED_ELSE",
+    "Chained `else ... else ...` failure clauses on a single expression",
+    #error,
+    "Only one `else` clause is allowed per expression; combine multiple failure-atom arms into a "
+      ++ "single `else` separated by commas (`else #a -> ..., #b -> ...`) or enclosed in braces (`else"
+      ++ " { #a -> ..., #b -> ... }`).",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}3",
+    "f(x: int) -> int = g(x) else #a -> 1 " ++ "else #b -> 2;",
+    "f(x: int) -> int = g(x) else #a -> 1, #b -> 2;",
     #formatOnly,
   ),
   // Permanent rule `E_UNKNOWN_ARG`.

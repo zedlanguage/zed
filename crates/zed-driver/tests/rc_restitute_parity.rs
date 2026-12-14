@@ -121,7 +121,7 @@ loop_map(n: int, m: Map(int, int)) -> Map(int, int) =
         m
     } else {
         k = n mod 6;
-        m2 = wrap_update(m, k, n * 3) else #notFound -> m else #badKey -> m;
+        m2 = wrap_update(m, k, n * 3) else #notFound -> m, #badKey -> m;
         loop_map(n - 1, m2)
     };
 

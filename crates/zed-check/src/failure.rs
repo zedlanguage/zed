@@ -69,6 +69,11 @@ pub fn classify_else_pat(ast: &AstArena, pat: Option<PatId>) -> ElsePatKind {
         let span = ast.pat_span(pid).unwrap_or_else(Span::synthetic);
         match node {
             Pat::Wild if !saw_or => return ElsePatKind::CatchAll { binder: None },
+            Pat::Is { binder: None, ty }
+                if !saw_or && matches!(ast.ty(*ty), Some(zed_syntax::ast::Type::AnyAtom)) =>
+            {
+                return ElsePatKind::CatchAll { binder: None };
+            }
             Pat::Name(sym) if !saw_or => {
                 return ElsePatKind::CatchAll {
                     binder: Some((pid, *sym)),

@@ -298,9 +298,9 @@ main() -> int = {
 main() -> int = {
     pol = vfs_cache_policy_default();
     p0 = vfs_decide_materialization(pol, true, 100, VFS_HINT_SINGLE_SEQ(), 1)
-        else #missingTempDirCap -> -1 else #limitExceeded -> -2;
+        else #missingTempDirCap -> -1, #limitExceeded -> -2;
     p1 = vfs_decide_materialization(pol, false, 100, VFS_HINT_SINGLE_SEQ(), 1)
-        else #missingTempDirCap -> -1 else #limitExceeded -> -2;
+        else #missingTempDirCap -> -1, #limitExceeded -> -2;
     al = vfs_allowance_new(vfs_budget_default());
     ok_sm = vfs_allowance_check_ratio(al, 2048, 1) else #limitExceeded -> false;
     rej_lg = vfs_allowance_check_ratio(al, 8192, 1) else #limitExceeded -> false;

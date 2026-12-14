@@ -49,7 +49,13 @@ struct BuildDrainIfElse { then_end: int, else_start: int }
 struct BuildDrainBetween { prev_end: int, before_pos: int }
 
 /// Payload of `#expr` in [BuildTask].
-struct BuildTaskExpr { id: ExprId, min_prec: int, in_head: bool, force_multiline_block: bool }
+struct BuildTaskExpr {
+  id: ExprId,
+  min_prec: int,
+  in_head: bool,
+  force_multiline_block: bool,
+  in_match_arm: bool,
+}
 
 /// Payload of `#ty` in [BuildTask].
 struct BuildTaskType { id: TypeId, min_prec: int }
@@ -207,14 +213,39 @@ canon_push_decl(c: CanonFmt, id: DeclId) -> CanonFmt = c with { pending = c.pend
 canon_push_stmt(c: CanonFmt, id: StmtId) -> CanonFmt = c with { pending = c.pending.push(#stmt(id)) };
 
 /// Pushes an expression task onto `c.pending`.
-canon_push_expr(c: CanonFmt, id: ExprId, min_prec: int, in_head: bool) -> CanonFmt = c with {
-  pending = c.pending.push(#expr(BuildTaskExpr(id:, min_prec:, in_head:, force_multiline_block: false))),
+canon_push_expr(c: CanonFmt, id: ExprId, min_prec: int, in_head: bool) -> CanonFmt = canon_push_expr_ctx(
+  c,
+  id,
+  min_prec,
+  in_head,
+  false,
+);
+
+/// Pushes an expression task with explicit [in_match_arm] context onto `c.pending`.
+local canon_push_expr_ctx(
+  c: CanonFmt,
+  id: ExprId,
+  min_prec: int,
+  in_head: bool,
+  in_match_arm: bool,
+) -> CanonFmt = c with {
+  pending = c.pending.push(
+    #expr(BuildTaskExpr(id:, min_prec:, in_head:, force_multiline_block: false, in_match_arm:)),
+  ),
 };
 
 /// Pushes a block-body expression task with `force_multiline_block = true`.
 canon_push_block_body(c: CanonFmt, id: ExprId) -> CanonFmt = c with {
   pending = c.pending.push(
-    #expr(BuildTaskExpr(id:, min_prec: prec_lambda(), in_head: false, force_multiline_block: true)),
+    #expr(
+      BuildTaskExpr(
+        id:,
+        min_prec: prec_lambda(),
+        in_head: false,
+        force_multiline_block: true,
+        in_match_arm: false,
+      ),
+    ),
   ),
 };
 
@@ -291,11 +322,11 @@ canon_push_drain_between(c: CanonFmt, prev_end: int, before_pos: int) -> CanonFm
 canon_push_drain_remaining(c: CanonFmt) -> CanonFmt = c with { pending = c.pending.push(#drainRemaining) };
 
 /// Pushes a lambda or match-arm body, parenthesizing brace-starting non-blocks.
-canon_push_arrow_body(c: CanonFmt, body: ExprId, min_prec: int) -> CanonFmt {
+canon_push_arrow_body(c: CanonFmt, body: ExprId, min_prec: int, in_match_arm: bool) -> CanonFmt {
   wrap = expr_prec_of(c.arena, body) >= min_prec && needs_brace_body_parens_of(c.arena, body);
   if wrap {
     canon_push_text(canon_push_expr(canon_push_text(c, "("), body, prec_lambda(), false), ")")
-  } else { canon_push_expr(c, body, min_prec, false) }
+  } else { canon_push_expr_ctx(c, body, min_prec, false, in_match_arm) }
 }
 
 /// Pushes a push target `path[::port][keys...] <- value;`.

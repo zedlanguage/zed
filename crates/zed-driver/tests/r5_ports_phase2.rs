@@ -145,11 +145,11 @@ main() -> (bool, Utf8String, Utf8String, int, bool, bool) {{
     let deny_legacy = format!(
         r#"
 main() -> (bool, bool, bool, bool, bool) = {{
-  local r1 = readFile("{secret_str}") else #permissionDenied -> "denied" else _ -> "other";
-  local r2 = writeFile("{secret_str}", "no") else #permissionDenied -> () else _ -> ();
-  local r3 = fileExists("{secret_str}") else #permissionDenied -> false else _ -> true;
-  local r4 = now() else #permissionDenied -> -99 else _ -> 0;
-  local r5 = logWrite("nope") else #permissionDenied -> #permissionDenied else _ -> #ok;
+  local r1 = readFile("{secret_str}") else #permissionDenied -> "denied", _ -> "other";
+  local r2 = writeFile("{secret_str}", "no") else #permissionDenied -> (), _ -> ();
+  local r3 = fileExists("{secret_str}") else #permissionDenied -> false, _ -> true;
+  local r4 = now() else #permissionDenied -> -99, _ -> 0;
+  local r5 = logWrite("nope") else #permissionDenied -> #permissionDenied, _ -> #ok;
   (r1 == "denied", r2 == (), !r3, r4 == -99, r5 == #permissionDenied)
 }};
 "#
@@ -256,8 +256,8 @@ main() -> (Utf8String, int) {
     // Denied stdin returns #permissionDenied across all 4 tiers!
     let deny_src = r#"
 main() -> (bool, bool, bool) = {
-  local a = readLine() else #permissionDenied -> "denied" else _ -> "other";
-  local b = readStdinBytes(4) else #permissionDenied -> Bytes(1) else _ -> Bytes();
+  local a = readLine() else #permissionDenied -> "denied", _ -> "other";
+  local b = readStdinBytes(4) else #permissionDenied -> Bytes(1), _ -> Bytes();
   local r = { v: a };
   (
     match a { () -> false, s -> s == "denied" },
@@ -390,10 +390,10 @@ main() -> (int, Utf8String, int, Utf8String, int, Utf8String) {
     // Denied net & proc MUST fail closed with #permissionDenied across all 4 tiers!
     let deny_src = r#"
 main() -> (bool, bool, bool, bool) = {
-  local a = netTcpListen("127.0.0.1:0") else #permissionDenied -> -9 else _ -> 0;
-  local b = netTcpConnect("127.0.0.1:80") else #permissionDenied -> -9 else _ -> 0;
-  local c = netUdpBind("127.0.0.1:0") else #permissionDenied -> -9 else _ -> 0;
-  local (d_code, _d_out, _d_err) = runProc("/bin/echo", ["no"]) else #permissionDenied -> (-9, "", "") else _ -> (0, "", "");
+  local a = netTcpListen("127.0.0.1:0") else #permissionDenied -> -9, _ -> 0;
+  local b = netTcpConnect("127.0.0.1:80") else #permissionDenied -> -9, _ -> 0;
+  local c = netUdpBind("127.0.0.1:0") else #permissionDenied -> -9, _ -> 0;
+  local (d_code, _d_out, _d_err) = runProc("/bin/echo", ["no"]) else #permissionDenied -> (-9, "", ""), _ -> (0, "", "");
   (a == -9, b == -9, c == -9, d_code == -9)
 };
 "#;
@@ -427,9 +427,9 @@ main() -> (int, Utf8String, bool, bool, int, bool, bool) = {
   local g2 = storeCommit(s, tx2) else _ -> -1;
 
   local v1 = storeGet(s, tx1, "k1") else _ -> "missing";
-  local v2_missing = storeGet(s, tx1, "k2") else #notFound -> "isolated" else _ -> "bad";
+  local v2_missing = storeGet(s, tx1, "k2") else #notFound -> "isolated", _ -> "bad";
   local _p1 = storePut(s, tx1, "k2", "conflict");
-  local coll = storeCommit(s, tx1) else #collision -> -7 else _ -> 0;
+  local coll = storeCommit(s, tx1) else #collision -> -7, _ -> 0;
 
   local tx3 = storeBegin(s);
   local _p3 = storePut(s, tx3, "k1", "rolled-back");
@@ -440,7 +440,7 @@ main() -> (int, Utf8String, bool, bool, int, bool, bool) = {
   local smax = storeNewGen(-1) else _ -> 0;
   local tmax = storeBegin(smax);
   local _pm = storePut(smax, tmax, "a", "b");
-  local ovf = storeCommit(smax, tmax) else #intOverflow -> -8 else _ -> 0;
+  local ovf = storeCommit(smax, tmax) else #intOverflow -> -8, _ -> 0;
 
   (g1 + g2, v1, v2_missing == "isolated", coll == -7, g_after, ovf == -8, g2 == 2)
 };
@@ -458,9 +458,9 @@ main() -> (int, Utf8String, bool, bool, int, bool, bool) {
   g2 = storeCommit(s, tx2) else _ -> -1;
 
   v1 = storeGet(s, tx1, "k1") else _ -> "missing";
-  v2_missing = storeGet(s, tx1, "k2") else #notFound -> "isolated" else _ -> "bad";
+  v2_missing = storeGet(s, tx1, "k2") else #notFound -> "isolated", _ -> "bad";
   _p1 = storePut(s, tx1, "k2", "conflict");
-  coll = storeCommit(s, tx1) else #collision -> -7 else _ -> 0;
+  coll = storeCommit(s, tx1) else #collision -> -7, _ -> 0;
 
   tx3 = storeBegin(s);
   _p3 = storePut(s, tx3, "k1", "rolled-back");
@@ -471,7 +471,7 @@ main() -> (int, Utf8String, bool, bool, int, bool, bool) {
   smax = storeNewGen(-1) else _ -> 0;
   tmax = storeBegin(smax);
   _pm = storePut(smax, tmax, "a", "b");
-  ovf = storeCommit(smax, tmax) else #intOverflow -> -8 else _ -> 0;
+  ovf = storeCommit(smax, tmax) else #intOverflow -> -8, _ -> 0;
 
   (g1 + g2, v1, v2_missing == "isolated", coll == -7, g_after, ovf == -8, g2 == 2)
 }
@@ -566,29 +566,29 @@ fn r5_phase2_resilience_policies_and_main_limits_four_way_parity() -> TestRes {
     let legacy_src = r#"
 main() -> (bool, bool, int, int, bool, int, bool, bool, bool, int, bool) = {
   local t_ok = match policyTimeout(100, 50) { #ok -> #ok, _ -> #timeout };
-  local t_exp = policyTimeout(100, 200) else #timeout -> #timeout else _ -> #ok;
+  local t_exp = policyTimeout(100, 200) else #timeout -> #timeout, _ -> #ok;
   local (r_ok0, r_ok1) = policyRetry(3, 10, 1, true) else _ -> (-1, -1);
-  local (r_raw0, _r_raw1) = policyRetry(3, 10, 1, false) else #contractMismatch -> (-7, -7) else _ -> (0, 0);
+  local (r_raw0, _r_raw1) = policyRetry(3, 10, 1, false) else #contractMismatch -> (-7, -7), _ -> (0, 0);
   local (h_ok0, h_ok1) = policyHedge(10, 50, 15, true) else _ -> (-1, -1);
 
   local br = policyBreakerNew(2, 100) else _ -> 0;
   local _b1 = policyBreakerCall(br, false, 10) else _ -> #ok;
   local _b2 = policyBreakerCall(br, false, 20) else _ -> #ok;
-  local b_open = policyBreakerCall(br, true, 50) else #breakerOpen -> #breakerOpen else _ -> #ok;
+  local b_open = policyBreakerCall(br, true, 50) else #breakerOpen -> #breakerOpen, _ -> #ok;
   local b_rec = match policyBreakerCall(br, true, 130) { #ok -> #ok, _ -> #breakerOpen };
 
   local rl = policyRateNew(2, 10, 1000) else _ -> 0;
   local _rl1 = policyRateAllow(rl, 1000) else _ -> #rateLimited;
   local _rl2 = policyRateAllow(rl, 1000) else _ -> #rateLimited;
-  local rl_den = policyRateAllow(rl, 1000) else #rateLimited -> #rateLimited else _ -> #ok;
+  local rl_den = policyRateAllow(rl, 1000) else #rateLimited -> #rateLimited, _ -> #ok;
 
   local q = policyBoundNew(2, 0) else _ -> 0;
   local _q1 = policyBoundPush(q, 11) else _ -> #full;
   local _q2 = policyBoundPush(q, 22) else _ -> #full;
-  local q_full = policyBoundPush(q, 33) else #full -> #full else _ -> #ok;
+  local q_full = policyBoundPush(q, 33) else #full -> #full, _ -> #ok;
   local p1 = policyBoundPop(q) else _ -> -1;
   local p2 = policyBoundPop(q) else _ -> -1;
-  local q_emp = policyBoundPop(q) else #empty -> -9 else _ -> 0;
+  local q_emp = policyBoundPop(q) else #empty -> -9, _ -> 0;
 
   (
     t_ok == #ok,
@@ -608,29 +608,29 @@ main() -> (bool, bool, int, int, bool, int, bool, bool, bool, int, bool) = {
     let dot_src = r#"
 main() -> (bool, bool, int, int, bool, int, bool, bool, bool, int, bool) {
   t_ok = match policyTimeout(100, 50) { #ok -> #ok, _ -> #timeout };
-  t_exp = policyTimeout(100, 200) else #timeout -> #timeout else _ -> #ok;
+  t_exp = policyTimeout(100, 200) else #timeout -> #timeout, _ -> #ok;
   (r_ok0, r_ok1) = policyRetry(3, 10, 1, true) else _ -> (-1, -1);
-  (r_raw0, _r_raw1) = policyRetry(3, 10, 1, false) else #contractMismatch -> (-7, -7) else _ -> (0, 0);
+  (r_raw0, _r_raw1) = policyRetry(3, 10, 1, false) else #contractMismatch -> (-7, -7), _ -> (0, 0);
   (h_ok0, h_ok1) = policyHedge(10, 50, 15, true) else _ -> (-1, -1);
 
   br = policyBreakerNew(2, 100) else _ -> 0;
   _b1 = policyBreakerCall(br, false, 10) else _ -> #ok;
   _b2 = policyBreakerCall(br, false, 20) else _ -> #ok;
-  b_open = policyBreakerCall(br, true, 50) else #breakerOpen -> #breakerOpen else _ -> #ok;
+  b_open = policyBreakerCall(br, true, 50) else #breakerOpen -> #breakerOpen, _ -> #ok;
   b_rec = match policyBreakerCall(br, true, 130) { #ok -> #ok, _ -> #breakerOpen };
 
   rl = policyRateNew(2, 10, 1000) else _ -> 0;
   _rl1 = policyRateAllow(rl, 1000) else _ -> #rateLimited;
   _rl2 = policyRateAllow(rl, 1000) else _ -> #rateLimited;
-  rl_den = policyRateAllow(rl, 1000) else #rateLimited -> #rateLimited else _ -> #ok;
+  rl_den = policyRateAllow(rl, 1000) else #rateLimited -> #rateLimited, _ -> #ok;
 
   q = policyBoundNew(2, 0) else _ -> 0;
   _q1 = policyBoundPush(q, 11) else _ -> #full;
   _q2 = policyBoundPush(q, 22) else _ -> #full;
-  q_full = policyBoundPush(q, 33) else #full -> #full else _ -> #ok;
+  q_full = policyBoundPush(q, 33) else #full -> #full, _ -> #ok;
   p1 = policyBoundPop(q) else _ -> -1;
   p2 = policyBoundPop(q) else _ -> -1;
-  q_emp = policyBoundPop(q) else #empty -> -9 else _ -> 0;
+  q_emp = policyBoundPop(q) else #empty -> -9, _ -> 0;
 
   (
     t_ok == #ok,
@@ -670,7 +670,7 @@ main() -> (bool, bool, int, int, bool, int, bool, bool, bool, int, bool) {
 main() -> int = {
   local _a = now() else _ -> 0;
   local _b = now() else _ -> 0;
-  now() else #timeout -> -42 else _ -> 0
+  now() else #timeout -> -42, _ -> 0
 };
 "#;
     let limit_cfg = OracleConfig {

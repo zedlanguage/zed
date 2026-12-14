@@ -85,7 +85,7 @@ fn r5_cli_manifest_cap_grants_and_main_limits_run_and_build() -> TestRes {
             r#"
 main() -> (Utf8String, Utf8String, bool, int, Utf8String) = {{
   ok_f = readFile("{allowed_s}") else _ -> "denied";
-  bad_f = readFile("{secret_s}") else #permissionDenied -> "sandbox-blocked" else _ -> "other";
+  bad_f = readFile("{secret_s}") else #permissionDenied -> "sandbox-blocked", _ -> "other";
   clk = now() else _ -> -1;
   (pr_code, pr_out, _pr_err) = runProc("/bin/echo", ["manifest-ok"]) else _ -> (-1, "denied", "");
   _lg = logWrite("manifest-log") else _ -> #ok;

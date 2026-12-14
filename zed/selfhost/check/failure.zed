@@ -46,7 +46,7 @@ import intern.interner.{StringInterner, SymId, interner_resolve};
 
 import span.types.{Span, span_new, span_synthetic};
 
-import syntax.ast.{AstArena, arena_pat, arena_pat_span};
+import syntax.ast.{AstArena, arena_pat, arena_pat_span, arena_ty};
 
 import syntax.ast.ids.{ExprId, PatId};
 
@@ -95,6 +95,13 @@ classify_else_pat(ast: AstArena, pat: PatId | #none) -> ElsePatKind = match pat 
           stk' = srest;
         },
         #wild -> if !saw_or {
+          result' = #catchAll(#none);
+          stk' = srest;
+        } else {
+          result' = #invalid(sp);
+          stk' = srest;
+        },
+        #is(pi) -> if !saw_or && pi.binder is #none && arena_ty(ast, pi.ty) is #anyAtom {
           result' = #catchAll(#none);
           stk' = srest;
         } else {

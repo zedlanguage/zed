@@ -309,9 +309,9 @@ comp_callee(flag: bool, c: bool, x: int) -> int =
 
 // Non-disjoint `else` arms (`#a | #b` & `#ok(n)`) do NOT prune live `#err` handler.
 else_or(v: int | #a | #b | #err, x: int) -> int =
-    v else (#a | #b) -> x + 1 else #err -> { log <- Utf8String(x); x + 2 };
+    v else (#a | #b) -> x + 1, #err -> { log <- Utf8String(x); x + 2 };
 else_payload(v: int | #ok(int) | #err, x: int) -> int =
-    v else #ok(n) -> n + x else #err -> { log <- Utf8String(x); x + 2 };
+    v else #ok(n) -> n + x, #err -> { log <- Utf8String(x); x + 2 };
 
 // @cryptosafe secret parameter MUST NOT leak its constant to a helper.
 cs_helper(flag: bool, x: int) -> int = if flag { log <- Utf8String(x); x } else { x + 6 };

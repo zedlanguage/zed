@@ -147,11 +147,18 @@ impl CanonFmt<'_> {
                 self.push_drain_leading(arg.span.start.0, false, prev_end, true);
                 let idx = u32::try_from(i).unwrap_or(u32::MAX);
                 let sort_dir = dir_at(self.arena, idx);
+                let next_plain = args
+                    .get(i + 1)
+                    .filter(|na| {
+                        na.label.is_none() && dir_at(self.arena, idx.saturating_add(1)).is_none()
+                    })
+                    .and_then(|na| na.value);
                 if let Some(dir) = sort_dir {
                     self.push_static(dir.as_str());
                     if let Some(val) = arg.value {
+                        let vp = super::prec::comma_item_min_prec_of(self.arena, val, next_plain);
                         self.push_char(' ');
-                        self.push_expr(val, PREC_LAMBDA, false);
+                        self.push_expr(val, vp, false);
                     }
                 } else if let Some(label) = arg.label {
                     self.push_sym(label);
@@ -165,12 +172,15 @@ impl CanonFmt<'_> {
                                 self.punned_val_starts.push(sp.start.0);
                             }
                         } else {
+                            let vp =
+                                super::prec::comma_item_min_prec_of(self.arena, val, next_plain);
                             self.push_char(' ');
-                            self.push_expr(val, PREC_LAMBDA, false);
+                            self.push_expr(val, vp, false);
                         }
                     }
                 } else if let Some(val) = arg.value {
-                    self.push_expr(val, PREC_LAMBDA, false);
+                    let vp = super::prec::comma_item_min_prec_of(self.arena, val, next_plain);
+                    self.push_expr(val, vp, false);
                 } else if arg.is_rest() {
                     self.push_static("...");
                 }

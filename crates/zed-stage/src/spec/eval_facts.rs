@@ -434,6 +434,15 @@ pub(super) fn match_pat_const(
     while let Some(pat) = stack.pop() {
         let hit = match ast.pat(pat) {
             Some(Pat::Wild | Pat::Name(_)) => PatMatch::Match,
+            Some(Pat::Is { binder: None, ty })
+                if matches!(ast.ty(*ty), Some(zed_syntax::ast::Type::AnyAtom)) =>
+            {
+                match val {
+                    Some(ConstVal::Atom(_)) => PatMatch::Match,
+                    Some(_) => PatMatch::NoMatch,
+                    None => PatMatch::Unknown,
+                }
+            }
             Some(Pat::Or(alts)) => {
                 stack.extend(alts.iter().copied());
                 continue;

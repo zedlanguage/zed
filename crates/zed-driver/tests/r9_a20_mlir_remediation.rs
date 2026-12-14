@@ -354,7 +354,7 @@ fn mlir_and_llvm_structural_ir_and_negative_controls() -> TestRes {
         let m_ir = unquote_zed_str(&eval_jit_string(
             &format!("mlir_{}", c.tag),
             &format!(
-                "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text({}, {}, {}, {}, {}, {}, {}) else #loweringRejected -> \"ERR\" else #cryptosafeViolation -> \"ERR\" else #targetBlocker -> \"ERR\";\n",
+                "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text({}, {}, {}, {}, {}, {}, {}) else #loweringRejected -> \"ERR\", #cryptosafeViolation -> \"ERR\", #targetBlocker -> \"ERR\";\n",
                 c.tid, c.approx, c.cs, c.ops, c.a0, c.a1, c.aux
             ),
         )?);
@@ -364,7 +364,7 @@ fn mlir_and_llvm_structural_ir_and_negative_controls() -> TestRes {
         let l_ir = unquote_zed_str(&eval_jit_string(
             &format!("llvm_{}", c.tag),
             &format!(
-                "{mlir_src}\n{llvm_src}\nmain() -> Utf8String = llvm_emit_module_text({}, {}, {}, {}, {}, {}, {}) else #loweringRejected -> \"ERR\" else #cryptosafeViolation -> \"ERR\" else #targetBlocker -> \"ERR\";\n",
+                "{mlir_src}\n{llvm_src}\nmain() -> Utf8String = llvm_emit_module_text({}, {}, {}, {}, {}, {}, {}) else #loweringRejected -> \"ERR\", #cryptosafeViolation -> \"ERR\", #targetBlocker -> \"ERR\";\n",
                 c.tid, c.approx, c.cs, c.ops, c.a0, c.a1, c.aux
             ),
         )?);
@@ -389,7 +389,7 @@ fn mlir_and_llvm_exact_semantics_and_target_rejections() -> TestRes {
     let div_ir = unquote_zed_str(&eval_jit_string(
         "llvm_div",
         &format!(
-            "{mlir_src}\n{llvm_src}\nmain() -> Utf8String = llvm_emit_module_text(2, false, false, [1,1,6], [0,0,0], [0,0,1], [-7,2,0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+            "{mlir_src}\n{llvm_src}\nmain() -> Utf8String = llvm_emit_module_text(2, false, false, [1,1,6], [0,0,0], [0,0,1], [-7,2,0]) else #loweringRejected -> \"E1\", #cryptosafeViolation -> \"E2\", #targetBlocker -> \"E3\";\n"
         ),
     )?);
     assert!(div_ir.contains("srem i64 %t0, %t1"));
@@ -401,7 +401,7 @@ fn mlir_and_llvm_exact_semantics_and_target_rejections() -> TestRes {
     let m_strict = eval_jit_string(
         "metal_strict",
         &format!(
-            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(12, false, false, [2,2,7], [0,0,0], [0,0,1], [3,4,0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"BLK\";\n"
+            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(12, false, false, [2,2,7], [0,0,0], [0,0,1], [3,4,0]) else #loweringRejected -> \"E1\", #cryptosafeViolation -> \"E2\", #targetBlocker -> \"BLK\";\n"
         ),
     )?;
     assert_eq!(m_strict, "\"BLK\"");
@@ -409,7 +409,7 @@ fn mlir_and_llvm_exact_semantics_and_target_rejections() -> TestRes {
     let m_approx = unquote_zed_str(&eval_jit_string(
         "metal_approx",
         &format!(
-            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(12, true, false, [2,2,7], [0,0,0], [0,0,1], [3,4,0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"BLK\";\n"
+            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(12, true, false, [2,2,7], [0,0,0], [0,0,1], [3,4,0]) else #loweringRejected -> \"E1\", #cryptosafeViolation -> \"E2\", #targetBlocker -> \"BLK\";\n"
         ),
     )?);
     assert!(m_approx.contains("@zed.ozaki2.add_f64"));
@@ -418,7 +418,7 @@ fn mlir_and_llvm_exact_semantics_and_target_rejections() -> TestRes {
     let fma_ir = unquote_zed_str(&eval_jit_string(
         "mlir_fma3",
         &format!(
-            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(2, false, false, [2,2,2,9], [0,0,0,0], [0,0,0,1], [2,3,10,2]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+            "{mlir_src}\nmain() -> Utf8String = mlir_emit_module_text(2, false, false, [2,2,2,9], [0,0,0,0], [0,0,0,1], [2,3,10,2]) else #loweringRejected -> \"E1\", #cryptosafeViolation -> \"E2\", #targetBlocker -> \"E3\";\n"
         ),
     )?);
     assert!(fma_ir.contains("math.fma %v0, %v1, %v2"));
@@ -427,7 +427,7 @@ fn mlir_and_llvm_exact_semantics_and_target_rejections() -> TestRes {
     let ct_ir = unquote_zed_str(&eval_jit_string(
         "llvm_ct3",
         &format!(
-            "{mlir_src}\n{llvm_src}\nmain() -> Utf8String = llvm_emit_module_text(2, false, true, [1,1,1,11], [0,0,0,1], [0,0,0,2], [5,6,7,0]) else #loweringRejected -> \"E1\" else #cryptosafeViolation -> \"E2\" else #targetBlocker -> \"E3\";\n"
+            "{mlir_src}\n{llvm_src}\nmain() -> Utf8String = llvm_emit_module_text(2, false, true, [1,1,1,11], [0,0,0,1], [0,0,0,2], [5,6,7,0]) else #loweringRejected -> \"E1\", #cryptosafeViolation -> \"E2\", #targetBlocker -> \"E3\";\n"
         ),
     )?);
     assert!(ct_ir.contains("@zed.ct.select.spectre_guard(i64 %t0, i64 %t1, i64 %t2)"));
@@ -438,9 +438,9 @@ fn mlir_and_llvm_exact_semantics_and_target_rejections() -> TestRes {
         "mlir_llvm_rejs",
         &format!(
             "{mlir_src}\n{llvm_src}\nmain() -> int = {{\n\
-            r_i64 = mlir_validate_zir_ops(2, false, false, [1], [0], [0], [shl(1, 63)]) else #loweringRejected -> 1 else #cryptosafeViolation -> -1 else #targetBlocker -> -2;\n\
-            r_self = mlir_validate_zir_ops(2, false, true, [1,1,1,11], [0,0,0,1], [0,0,0,2], [5,6,7,3]) else #loweringRejected -> 1 else #cryptosafeViolation -> -1 else #targetBlocker -> -2;\n\
-            r_gpu_cs = mlir_validate_zir_ops(10, false, true, [1], [0], [0], [1]) else #loweringRejected -> -1 else #cryptosafeViolation -> 1 else #targetBlocker -> -2;\n\
+            r_i64 = mlir_validate_zir_ops(2, false, false, [1], [0], [0], [shl(1, 63)]) else #loweringRejected -> 1, #cryptosafeViolation -> -1, #targetBlocker -> -2;\n\
+            r_self = mlir_validate_zir_ops(2, false, true, [1,1,1,11], [0,0,0,1], [0,0,0,2], [5,6,7,3]) else #loweringRejected -> 1, #cryptosafeViolation -> -1, #targetBlocker -> -2;\n\
+            r_gpu_cs = mlir_validate_zir_ops(10, false, true, [1], [0], [0], [1]) else #loweringRejected -> -1, #cryptosafeViolation -> 1, #targetBlocker -> -2;\n\
             r_hdl_llvm = match llvm_emit_module_text(9, false, false, [1], [0], [0], [1]) {{ #targetBlocker -> 1, _ -> 0 }};\n\
             dl_arm = mlir_target_datalayout_str(3) == \"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128\";\n\
             dl_wasm = mlir_target_datalayout_str(5) == \"e-m:e-p:32:32-i64:64-n32:64-S128\";\n\

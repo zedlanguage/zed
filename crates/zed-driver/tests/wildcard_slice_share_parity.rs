@@ -90,7 +90,7 @@ main() -> int = {
     r2 = discard_partial() else #divByZero -> 99;
     r3 = discard_bare() else #divByZero -> 55;
     r4 = discard_ok() else #divByZero -> 1;
-    r5 = discard_ltr() else #divByZero -> 1000 else #outOfBounds -> 2000;
+    r5 = discard_ltr() else #divByZero -> 1000, #outOfBounds -> 2000;
     r6 = ({ _ = 1 div 0; 3 }) else #divByZero -> 4;
     r1 + r2 + r3 + r4 + r5 + r6
 };
@@ -314,7 +314,7 @@ main() -> int | #outOfBounds | #errs(Set(#e)) = [10, 20][#errs({ #e })];
     let dup_collapse = r#"
 dup_atoms(a: int | #e, b: int | #e) -> int = (a + b) else #e -> 42;
 dup_errs(a: int | #errs(Set(#e)), b: int | #errs(Set(#e))) -> int =
-    (a + b) else #e -> 77 else #errs(_) -> 99;
+    (a + b) else #e -> 77, #errs(_) -> 99;
 main() -> (int, int) = (dup_atoms(#e, #e), dup_errs(#errs({ #e }), #errs({ #e })));
 "#;
     assert_4way(

@@ -10,7 +10,7 @@ import intern.interner.{StringInterner, SymId, interner_resolve};
 
 import span.types.{Span, span_synthetic};
 
-import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat};
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat, arena_ty};
 
 import syntax.ast.expr_ops.{BinOp, CallArg};
 
@@ -100,6 +100,12 @@ local collect_handled_pat_atoms(
         #wild -> {
           stk' = rest;
           ca' = true;
+        },
+        #is(pi) -> {
+          stk' = rest;
+          if pi.binder is #none && arena_ty(ast, pi.ty) is #anyAtom {
+            ca' = true;
+          };
         },
         #atom(ap) -> {
           stk' = rest;

@@ -4,12 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::ast::{
-    DisplayExpr, ElseArm, Expr, ExprId, FieldUpdate, MatchArm, Param, RecordField, StmtId,
-};
+use crate::ast::{DisplayExpr, Expr, ExprId, FieldUpdate, MatchArm, Param, RecordField, StmtId};
 
 use super::canon::CanonFmt;
-use super::prec::{ends_with_open_if_of, expr_prec_of, needs_brace_body_parens_of};
+use super::prec::comma_item_min_prec_of;
 use super::{PREC_ELSE, PREC_LAMBDA, PREC_OR, PREC_REDUCE};
 
 impl CanonFmt<'_> {
@@ -18,6 +16,7 @@ impl CanonFmt<'_> {
         id: ExprId,
         expr: &Expr,
         force_multiline_block: bool,
+        in_match_arm: bool,
     ) {
         let span_end = self.expr_end(id);
         match expr {
@@ -28,13 +27,15 @@ impl CanonFmt<'_> {
             Expr::Block { stmts, tail } => {
                 self.expand_block(id, stmts, *tail, force_multiline_block);
             }
-            Expr::Lambda { params, body } => self.expand_lambda(id, params, *body),
+            Expr::Lambda { params, body } => self.expand_lambda(id, params, *body, in_match_arm),
             Expr::If {
                 cond,
                 then_branch,
                 else_branch,
             } => self.expand_if_with_style(id, *cond, *then_branch, *else_branch),
-            Expr::Else { expr: base, arms } => self.expand_else(*base, arms),
+            Expr::Else { expr: base, arms } => {
+                self.expand_else(*base, arms, span_end, in_match_arm);
+            }
             Expr::Match { scrutinee, arms } => self.expand_match(*scrutinee, arms, span_end),
             Expr::With { base, updates } => self.expand_with(*base, updates, span_end),
             Expr::WithFacet { base, facet, args } => {
@@ -82,7 +83,8 @@ impl CanonFmt<'_> {
                     self.push_line();
                 }
                 self.push_drain_leading(istart, false, prev_end, true);
-                self.push_expr(item, PREC_LAMBDA, false);
+                let mp = comma_item_min_prec_of(self.arena, item, items.get(i + 1).copied());
+                self.push_expr(item, mp, false);
                 if items.len() == 1 || i + 1 < items.len() {
                     self.push_char(',');
                 } else {
@@ -218,7 +220,12 @@ impl CanonFmt<'_> {
                     self.push_drain_leading(kstart, false, prev_end, true);
                     self.push_expr(k, PREC_ELSE, false);
                     self.push_static(" -> ");
-                    self.push_expr(v, PREC_ELSE, false);
+                    let vp = if i + 1 < entries.len() {
+                        PREC_OR
+                    } else {
+                        PREC_ELSE
+                    };
+                    self.push_expr(v, vp, false);
                     if i + 1 < entries.len() {
                         self.push_char(',');
                     } else {
@@ -258,7 +265,7 @@ impl CanonFmt<'_> {
             && let Some(t) = tail
             && !matches!(self.arena.expr(t), Some(Expr::Block { .. }))
         {
-            self.expand_inline_tail_block(t);
+            self.expand_single_tail_block(t);
             return;
         }
 
@@ -313,7 +320,7 @@ impl CanonFmt<'_> {
         self.push_char('}');
     }
 
-    fn expand_inline_tail_block(&mut self, tail: ExprId) {
+    fn expand_single_tail_block(&mut self, tail: ExprId) {
         let wrap_lambda = matches!(self.arena.expr(tail), Some(Expr::Lambda { .. }));
         self.begin_frame();
         self.push_char('{');
@@ -332,7 +339,7 @@ impl CanonFmt<'_> {
         self.end_group();
     }
 
-    fn expand_lambda(&mut self, id: ExprId, params: &[Param], body: ExprId) {
+    fn expand_lambda(&mut self, id: ExprId, params: &[Param], body: ExprId, in_match_arm: bool) {
         if let [p] = params
             && p.ty.is_none()
             && p.default.is_none()
@@ -344,42 +351,7 @@ impl CanonFmt<'_> {
             self.push_expr_params(id, params);
         }
         self.push_static(" -> ");
-        self.push_arrow_body(body, PREC_LAMBDA);
-    }
-
-    fn expand_else(&mut self, base: ExprId, arms: &[ElseArm]) {
-        self.begin_frame();
-        let wrap_base =
-            expr_prec_of(self.arena, base) >= PREC_OR && ends_with_open_if_of(self.arena, base);
-        if wrap_base {
-            self.push_char('(');
-        }
-        self.push_expr(base, PREC_OR, false);
-        if wrap_base {
-            self.push_char(')');
-        }
-        self.begin_frame();
-        for (i, arm) in arms.iter().enumerate() {
-            self.push_line();
-            self.push_static("else ");
-            if let Some(pat) = arm.pat {
-                self.push_pat(pat);
-                self.push_static(" -> ");
-            }
-            let prec_ok = expr_prec_of(self.arena, arm.body) >= PREC_OR;
-            let wrap_arm = prec_ok
-                && ((i + 1 < arms.len() && ends_with_open_if_of(self.arena, arm.body))
-                    || needs_brace_body_parens_of(self.arena, arm.body));
-            if wrap_arm {
-                self.push_char('(');
-                self.push_expr(arm.body, PREC_LAMBDA, false);
-                self.push_char(')');
-            } else {
-                self.push_expr(arm.body, PREC_OR, false);
-            }
-        }
-        self.end_nest();
-        self.end_group();
+        self.push_arrow_body(body, PREC_LAMBDA, in_match_arm);
     }
 
     fn expand_match(&mut self, scrutinee: ExprId, arms: &[MatchArm], end_pos: u32) {
@@ -409,7 +381,7 @@ impl CanonFmt<'_> {
                 self.push_expr(g, PREC_OR, false);
             }
             self.push_static(" -> ");
-            self.push_arrow_body(arm.body, PREC_LAMBDA);
+            self.push_arrow_body(arm.body, PREC_LAMBDA, true);
             if i + 1 < arms.len() {
                 self.push_char(',');
             } else {

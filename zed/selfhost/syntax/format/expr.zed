@@ -10,7 +10,6 @@ import syntax.ast.expr.{Expr, ForGen};
 
 import syntax.ast.expr_ops.{
   DisplayExpr,
-  ElseArm,
   FieldUpdate,
   MatchArm,
   Param,
@@ -30,11 +29,14 @@ import syntax.format.decl_spec.{fmt_expand_without};
 
 import syntax.format.dot_assign.{fmt_expand_if_with_style};
 
+import syntax.format.else_fmt.{fmt_expand_else};
+
 import syntax.format.fmt_core.{
   Fmt,
   fmt_push_call_args_with,
   fmt_push_expr,
   fmt_push_expr_call_args,
+  fmt_push_expr_ctx,
   fmt_push_expr_params,
   fmt_push_indent,
   fmt_push_pat,
@@ -55,7 +57,7 @@ import syntax.format.gen.{
 
 import syntax.format.prec.{
   binary_lhs_min_prec_of,
-  ends_with_open_if_of,
+  comma_item_min_prec_of,
   expr_prec_of,
   head_unsafe_of,
   infix_operand_needs_parens,
@@ -91,10 +93,10 @@ local fmt_push_infix_operand(f: Fmt, id: ExprId, min_prec: int, is_lhs: bool, in
 }
 
 /// Pushes a lambda or match-arm body, parenthesizing brace-starting non-blocks.
-local fmt_push_arrow_body(f: Fmt, body: ExprId, min_prec: int, ind: int) -> Fmt {
+local fmt_push_arrow_body(f: Fmt, body: ExprId, min_prec: int, ind: int, in_match_arm: bool) -> Fmt {
   wrap = expr_prec_of(f.arena, body) >= min_prec && needs_brace_body_parens_of(f.arena, body);
   if wrap { fmt_push_str(fmt_push_expr(fmt_push_str(f, "("), body, prec_lambda(), ind, false), ")") } else {
-    fmt_push_expr(f, body, min_prec, ind, false)
+    fmt_push_expr_ctx(f, body, min_prec, ind, false, in_match_arm)
   }
 }
 
@@ -177,7 +179,9 @@ local fmt_expand_tuple(f: Fmt, items: [ExprId], ind: int) -> Fmt {
     initial .cur = fmt_push_str(f, "(");
     while i < items.len;
     c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
-    cur' = fmt_push_expr(c1, items[i] else #outOfBounds -> -1, prec_lambda(), ind, false);
+    it = items[i] else #outOfBounds -> -1;
+    next_it: ExprId | #none = items[i + 1] else #outOfBounds -> #none;
+    cur' = fmt_push_expr(c1, it, comma_item_min_prec_of(c1.arena, it, next_it), ind, false);
   }.cur;
   f2 = if items.len == 1 then fmt_push_str(f1, ",") else f1;
   fmt_push_str(f2, ")")
@@ -236,7 +240,8 @@ local fmt_expand_display(f: Fmt, display: DisplayExpr, ind: int) -> Fmt = match 
       pair = entries[i] else #outOfBounds -> (-1, -1);
       (k, v) = pair;
       c2 = fmt_push_str(fmt_push_expr(c1, k, prec_else(), ind, false), " -> ");
-      cur' = fmt_push_expr(c2, v, prec_else(), ind, false);
+      vp = if i + 1 < entries.len then prec_or() else prec_else();
+      cur' = fmt_push_expr(c2, v, vp, ind, false);
     }.cur;
     fmt_push_str(f1, " }")
   },
@@ -259,7 +264,14 @@ local fmt_expand_block(f: Fmt, stmts: [StmtId], tail: ExprId | #none, ind: int) 
 };
 
 /// Formats a lambda `x -> body` or `(a, b) -> body`.
-local fmt_expand_lambda(f: Fmt, id: ExprId, params: [Param], body: ExprId, ind: int) -> Fmt {
+local fmt_expand_lambda(
+  f: Fmt,
+  id: ExprId,
+  params: [Param],
+  body: ExprId,
+  ind: int,
+  in_match_arm: bool,
+) -> Fmt {
   bare_single = if params.len == 1 {
     match params[0] else #outOfBounds -> #none {
       #none -> false,
@@ -274,33 +286,7 @@ local fmt_expand_lambda(f: Fmt, id: ExprId, params: [Param], body: ExprId, ind: 
   f1 = if bare_single {
     match params[0] else #outOfBounds -> #none { #none -> f, p -> fmt_push_sym(f, p.name) }
   } else { fmt_push_expr_params(f, id, params, ind) };
-  fmt_push_arrow_body(fmt_push_str(f1, " -> "), body, prec_lambda(), ind)
-}
-
-/// Formats an `else` failure-handling chain.
-local fmt_expand_else(f: Fmt, base: ExprId, arms: [ElseArm], ind: int) -> Fmt {
-  wrap_base = expr_prec_of(f.arena, base) >= prec_or() && ends_with_open_if_of(f.arena, base);
-  f0 = if wrap_base then fmt_push_str(f, "(") else f;
-  f1 = fmt_push_expr(f0, base, prec_or(), ind, false);
-  f2 = if wrap_base then fmt_push_str(f1, ")") else f1;
-  loop i {
-    initial .cur = f2;
-    while i < arms.len;
-    cur' = match arms[i] else #outOfBounds -> #none {
-      #none -> cur,
-      arm -> {
-        c1 = fmt_push_str(cur, " else ");
-        c2 = match arm.pat { #none -> c1, pat -> fmt_push_str(fmt_push_pat(c1, pat), " -> ") };
-        prec_ok = expr_prec_of(c2.arena, arm.body) >= prec_or();
-        wrap_arm = prec_ok
-          && (i + 1 < arms.len && ends_with_open_if_of(c2.arena, arm.body)
-            || needs_brace_body_parens_of(c2.arena, arm.body));
-        if wrap_arm {
-          fmt_push_str(fmt_push_expr(fmt_push_str(c2, "("), arm.body, prec_lambda(), ind, false), ")")
-        } else { fmt_push_expr(c2, arm.body, prec_or(), ind, false) }
-      },
-    };
-  }.cur
+  fmt_push_arrow_body(fmt_push_str(f1, " -> "), body, prec_lambda(), ind, in_match_arm)
 }
 
 /// Formats a `match` expression.
@@ -320,7 +306,7 @@ local fmt_expand_match(f: Fmt, scrutinee: ExprId, arms: [MatchArm], ind: int) ->
           #none -> c2,
           g -> fmt_push_expr(fmt_push_str(c2, " where "), g, prec_or(), ind, false),
         };
-        cur' = fmt_push_arrow_body(fmt_push_str(c3, " -> "), arm.body, prec_lambda(), ind);
+        cur' = fmt_push_arrow_body(fmt_push_str(c3, " -> "), arm.body, prec_lambda(), ind, true);
       },
     };
   }.cur;
@@ -425,7 +411,7 @@ local fmt_expand_string_interp(f: Fmt, parts: [StringPart], ind: int) -> Fmt {
 }
 
 /// Dispatches expression [id] to its variant expander.
-local fmt_expand_expr_body(f: Fmt, id: ExprId, expr: Expr, ind: int) -> Fmt = match expr {
+local fmt_expand_expr_body(f: Fmt, id: ExprId, expr: Expr, ind: int, in_match_arm: bool) -> Fmt = match expr {
   #int(s) -> fmt_push_sym(f, s),
   #rat(s) -> fmt_push_sym(f, s),
   #float(s) -> fmt_push_sym(f, s),
@@ -456,9 +442,9 @@ local fmt_expand_expr_body(f: Fmt, id: ExprId, expr: Expr, ind: int) -> Fmt = ma
   #record(fields) -> fmt_expand_record(f, fields, ind),
   #display(d) -> fmt_expand_display(f, d, ind),
   #block(blk) -> fmt_expand_block(f, blk.stmts, blk.tail, ind),
-  #lambda(lam) -> fmt_expand_lambda(f, id, lam.params, lam.body, ind),
+  #lambda(lam) -> fmt_expand_lambda(f, id, lam.params, lam.body, ind, in_match_arm),
   #if(ife) -> fmt_expand_if_with_style(f, id, ife.cond, ife.then_branch, ife.else_branch, ind),
-  #else(el) -> fmt_expand_else(f, el.expr, el.arms, ind),
+  #else(el) -> fmt_expand_else(f, el.expr, el.arms, ind, in_match_arm),
   #match(m) -> fmt_expand_match(f, m.scrutinee, m.arms, ind),
   #with(w) -> fmt_expand_with(f, w.base, w.updates, ind),
   #withFacet(wf) -> fmt_expand_with_facet(f, id, wf.base, wf.facet, wf.args, ind),
@@ -476,16 +462,21 @@ local fmt_expand_expr_body(f: Fmt, id: ExprId, expr: Expr, ind: int) -> Fmt = ma
 /// Expands one expression task on [f] with minimal parentheses.
 ///
 /// Mirrors `Fmt::expand_expr`.
-fmt_expand_expr(f: Fmt, id: ExprId, min_prec: int, ind: int, in_head: bool) -> Fmt = match arena_expr(
-  f.arena,
-  id,
-) {
+fmt_expand_expr(
+  f: Fmt,
+  id: ExprId,
+  min_prec: int,
+  ind: int,
+  in_head: bool,
+  in_match_arm: bool,
+) -> Fmt = match arena_expr(f.arena, id) {
   #none -> f,
   expr -> {
     prec = expr_prec_of(f.arena, id);
     needs_parens = prec < min_prec || in_head && head_unsafe_of(f.arena, id);
+    inner_match_arm = in_match_arm && !needs_parens;
     f1 = if needs_parens then fmt_push_str(f, "(") else f;
-    f2 = fmt_expand_expr_body(f1, id, expr, ind);
+    f2 = fmt_expand_expr_body(f1, id, expr, ind, inner_match_arm);
     if needs_parens then fmt_push_str(f2, ")") else f2
   },
 };

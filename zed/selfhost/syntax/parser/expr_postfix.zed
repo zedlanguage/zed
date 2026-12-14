@@ -99,9 +99,10 @@ parse_with_tail(p: Parser, h: ParseHooks, start: Span, base: ExprId) -> (Parser,
   (p2, _with_tok) = bump(p);
   (p3, open_tok) = bump(p2);
   open_span = open_tok.span;
+  prev_match = p3.in_match_arm;
   // Each round parses one update; `go` turns false when the list ends early.
   r = loop {
-    initial .q: Parser = p3;
+    initial .q: Parser = p3 with { in_match_arm = false };
     initial .updates: [FieldUpdate] = [];
     initial .go: bool = true;
     while go && !at(q, #rBrace) && !at_eof(q);
@@ -112,7 +113,7 @@ parse_with_tail(p: Parser, h: ParseHooks, start: Span, base: ExprId) -> (Parser,
     updates' = match up { #none -> updates, u -> updates.push(u) };
     go' = more;
   };
-  (p4, _close) = expect_close(r.q, "{", open_span, #rBrace);
+  (p4, _close) = expect_close(r.q with { in_match_arm = prev_match }, "{", open_span, #rBrace);
   span = start.merge(prev_span(p4));
   (p5, with_expr) = alloc_expr(p4, #with(ExprWith(base:, updates: r.updates)), span);
   // Suffixes may follow the update, as in `r with { x = 1 }.x`.
@@ -179,9 +180,10 @@ postfix_step(p: Parser, h: ParseHooks, start: Span, cur: ExprId) -> (Parser, Exp
   #lBracket -> {
     // Index: `[expr]`; a missing `]` is reported and the node is still built.
     (p2, _open) = bump(p);
+    prev_match = p2.in_match_arm;
     parse_expr = h.expr.parse_expr;
-    (p3, index) = parse_expr(p2, h);
-    (p4, _close) = expect(p3, #rBracket);
+    (p3, index) = parse_expr(p2 with { in_match_arm = false }, h);
+    (p4, _close) = expect(p3 with { in_match_arm = prev_match }, #rBracket);
     span = start.merge(prev_span(p4));
     (p5, id) = alloc_expr(p4, #index(ExprIndex(receiver: cur, index:)), span);
     (p5, id, true)

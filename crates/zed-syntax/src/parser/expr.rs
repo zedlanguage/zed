@@ -4,7 +4,7 @@
 
 use zed_span::Span;
 
-use crate::ast::{BinOp, ElseArm, Expr, ExprId, ParBoolOp, Param, RangeKind, UnaryOp};
+use crate::ast::{BinOp, Expr, ExprId, ParBoolOp, Param, RangeKind, UnaryOp};
 use crate::parser::Parser;
 use crate::token::{Keyword, SyntaxError, TokenKind};
 
@@ -61,7 +61,7 @@ impl Parser<'_> {
         id
     }
 
-    /// Parses `Expr12` (`Or` with zero or more chained `else` failure tails).
+    /// Parses `Expr12` (`Or` with at most one `else` failure clause).
     pub(crate) fn parse_expr12(&mut self, in_head: bool) -> ExprId {
         let start = self.current().span;
         let base = self.parse_pratt(BP_OR, in_head);
@@ -69,91 +69,6 @@ impl Parser<'_> {
             return base;
         }
         self.parse_else_tails(start, base, in_head)
-    }
-
-    #[inline(never)]
-    fn parse_else_tails(&mut self, start: Span, base: ExprId, in_head: bool) -> ExprId {
-        let mut arms = Vec::new();
-        while self.at_kw(Keyword::Else) {
-            if in_head && self.peek_at(1) == TokenKind::LBrace {
-                break;
-            }
-            let arm_start = self.bump().span; // `else`
-            let (pat, body) = if self.else_pattern_arrow_end_at(self.pos).is_some() {
-                let pat = self.parse_pat();
-                self.expect(TokenKind::Arrow);
-                let body = self.parse_else_body(in_head);
-                (Some(pat), body)
-            } else if matches!(
-                self.peek(),
-                TokenKind::Eof
-                    | TokenKind::Semi
-                    | TokenKind::Comma
-                    | TokenKind::RParen
-                    | TokenKind::RBracket
-                    | TokenKind::RBrace
-            ) {
-                let tok = self.current();
-                self.error_unexpected("failure pattern (`#atom ->` or `_ ->`)", tok);
-                break;
-            } else {
-                let body_start = self.current().span;
-                let insert_pat_at =
-                    zed_span::Span::new(body_start.file, body_start.start, body_start.start);
-                let body = self.parse_else_body(in_head);
-                let err_span = arm_start.merge(self.prev_span());
-                self.push_error(crate::token::SyntaxError::BareElse {
-                    else_span: arm_start,
-                    insert_pat_at,
-                    span: err_span,
-                });
-                (None, body)
-            };
-            let span = arm_start.merge(self.prev_span());
-            arms.push(ElseArm { pat, body, span });
-        }
-        if arms.is_empty() {
-            return base;
-        }
-        let span = start.merge(self.prev_span());
-        self.arena.alloc_expr(Expr::Else { expr: base, arms }, span)
-    }
-
-    fn parse_else_body(&mut self, in_head: bool) -> ExprId {
-        if !in_head && self.at(TokenKind::LBrace) {
-            self.parse_body_block(false)
-        } else {
-            self.parse_pratt(BP_OR, in_head)
-        }
-    }
-
-    /// If `tokens[pos..]` starts a valid `else` failure-arm pattern followed by `->`
-    /// (`_ ->`, `#tag ->`, `#tag(...) ->`, or `(...) ->`), returns the token index
-    /// immediately after `->`.
-    pub(crate) fn else_pattern_arrow_end_at(&self, pos: usize) -> Option<usize> {
-        match self.tokens.get(pos).map(|t| t.kind)? {
-            TokenKind::Underscore => (self.tokens.get(pos + 1).map(|t| t.kind)
-                == Some(TokenKind::Arrow))
-            .then_some(pos + 2),
-            TokenKind::Atom(_) => {
-                if self.tokens.get(pos + 1).map(|t| t.kind) == Some(TokenKind::Arrow) {
-                    return Some(pos + 2);
-                }
-                if self.tokens.get(pos + 1).map(|t| t.kind) == Some(TokenKind::LParen)
-                    && let Some(close) = self.find_matching_paren(pos + 1)
-                    && self.tokens.get(close + 1).map(|t| t.kind) == Some(TokenKind::Arrow)
-                {
-                    return Some(close + 2);
-                }
-                None
-            }
-            TokenKind::LParen => {
-                let close = self.find_matching_paren(pos)?;
-                (self.tokens.get(close + 1).map(|t| t.kind) == Some(TokenKind::Arrow))
-                    .then_some(close + 2)
-            }
-            _ => None,
-        }
     }
 
     fn try_parse_lambda(&mut self) -> Option<ExprId> {

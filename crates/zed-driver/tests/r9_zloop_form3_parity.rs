@@ -497,7 +497,7 @@ per_step_break_and_until() -> int {
         acc' = acc + 3;
         acc' + i
     };
-    b_val = rb else #skippedByBreak -> 77 else #outOfBounds -> 0;
+    b_val = rb else #skippedByBreak -> 77, #outOfBounds -> 0;
     bf1 = rb::frames[1] else #outOfBounds -> 0;
     ru = loop i {
         initial acc = 1;
@@ -1653,9 +1653,9 @@ skipped(n: int) -> int | #outOfBounds | #skippedByBreak = loop i {
 main() -> int {
     z0 = zero_or_last(0) else #outOfBounds -> 70;
     z3 = zero_or_last(3) else #outOfBounds -> 70;
-    s0 = skipped(0) else #outOfBounds -> 100 else #skippedByBreak -> 200;
-    s1 = skipped(1) else #outOfBounds -> 100 else #skippedByBreak -> 200;
-    s3 = skipped(3) else #outOfBounds -> 100 else #skippedByBreak -> 200;
+    s0 = skipped(0) else #outOfBounds -> 100, #skippedByBreak -> 200;
+    s1 = skipped(1) else #outOfBounds -> 100, #skippedByBreak -> 200;
+    s3 = skipped(3) else #outOfBounds -> 100, #skippedByBreak -> 200;
     z0 * 10000 + z3 * 1000 + s0 + s1 + s3
 }
 "#;

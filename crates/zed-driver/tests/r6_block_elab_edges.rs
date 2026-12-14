@@ -270,7 +270,7 @@ main() -> int {
     if t == 1 { break; };
     t * 5
   };
-  local brk_v = r_brk else #skippedByBreak -> 42 else #outOfBounds -> 0;
+  local brk_v = r_brk else #skippedByBreak -> 42, #outOfBounds -> 0;
   r_semi + f_semi.len() + z_val + r_until + r_loc_gv.s + brk_v
 }
 ";
@@ -295,8 +295,8 @@ run_f3(fail: bool) -> int | #stop | #outOfBounds {
   }
 }
 main() -> int {
-  local a = run_f3(true) else #stop -> 50 else #outOfBounds -> 0;
-  local b = run_f3(false) else #stop -> 0 else #outOfBounds -> 0;
+  local a = run_f3(true) else #stop -> 50, #outOfBounds -> 0;
+  local b = run_f3(false) else #stop -> 0, #outOfBounds -> 0;
   local c = loop t {
     while t < 2;
     initial s = 0;

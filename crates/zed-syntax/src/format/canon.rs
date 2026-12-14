@@ -169,6 +169,7 @@ pub(super) enum BuildTask {
         min_prec: u8,
         in_head: bool,
         force_multiline_block: bool,
+        in_match_arm: bool,
     },
     Type {
         id: TypeId,
@@ -287,11 +288,12 @@ impl<'a> CanonFmt<'a> {
                 min_prec,
                 in_head,
                 force_multiline_block,
+                in_match_arm,
             } => {
                 if let Some(sp) = self.arena.expr_span(id) {
                     self.drain_before_expr(sp.start.0);
                 }
-                self.expand_expr(id, min_prec, in_head, force_multiline_block);
+                self.expand_expr(id, min_prec, in_head, force_multiline_block, in_match_arm);
             }
             BuildTask::Type { id, min_prec } => self.expand_ty(id, min_prec),
             BuildTask::Pat(id) => self.expand_pat(id),
@@ -396,6 +398,17 @@ impl<'a> CanonFmt<'a> {
             min_prec,
             in_head,
             force_multiline_block: false,
+            in_match_arm: false,
+        });
+    }
+
+    pub(super) fn push_expr_match(&mut self, id: ExprId, min_prec: u8, in_match_arm: bool) {
+        self.tasks.push(BuildTask::Expr {
+            id,
+            min_prec,
+            in_head: false,
+            force_multiline_block: false,
+            in_match_arm,
         });
     }
 
@@ -405,6 +418,7 @@ impl<'a> CanonFmt<'a> {
             min_prec: super::PREC_LAMBDA,
             in_head: false,
             force_multiline_block: true,
+            in_match_arm: false,
         });
     }
 

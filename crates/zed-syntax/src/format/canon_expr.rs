@@ -23,12 +23,14 @@ impl<'a> CanonFmt<'a> {
         min_prec: u8,
         in_head: bool,
         force_multiline_block: bool,
+        in_match_arm: bool,
     ) {
         let Some(expr) = self.arena.expr(id) else {
             return;
         };
         let prec = expr_prec_of(self.arena, id);
         let needs_parens = prec < min_prec || (in_head && head_unsafe_of(self.arena, id));
+        let inner_match = in_match_arm && !needs_parens;
         if needs_parens {
             self.push_char('(');
         }
@@ -63,7 +65,7 @@ impl<'a> CanonFmt<'a> {
             | Expr::SafeField { .. }
             | Expr::ReadFacet { .. }
             | Expr::Index { .. } => self.expand_postfix(id, expr),
-            _ => self.expand_expr_compound(id, expr, force_multiline_block),
+            _ => self.expand_expr_compound(id, expr, force_multiline_block, inner_match),
         }
         if needs_parens {
             self.push_char(')');
@@ -220,7 +222,7 @@ impl<'a> CanonFmt<'a> {
         }
     }
 
-    pub(super) fn push_arrow_body(&mut self, body: ExprId, min_prec: u8) {
+    pub(super) fn push_arrow_body(&mut self, body: ExprId, min_prec: u8, in_match_arm: bool) {
         let wrap = expr_prec_of(self.arena, body) >= min_prec
             && needs_brace_body_parens_of(self.arena, body);
         if wrap {
@@ -228,7 +230,7 @@ impl<'a> CanonFmt<'a> {
             self.push_expr(body, PREC_LAMBDA, false);
             self.push_char(')');
         } else {
-            self.push_expr(body, min_prec, false);
+            self.push_expr_match(body, min_prec, in_match_arm);
         }
     }
 

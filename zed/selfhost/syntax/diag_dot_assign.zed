@@ -10,6 +10,7 @@ import syntax.diag.{
   SyntaxEdit,
   SyntaxRepair,
   syntax_label_primary,
+  syntax_label_secondary,
   syntax_repair_multi,
   syntax_repair_single,
   syntax_repair_with_safety,
@@ -120,6 +121,7 @@ dot_assign_error_to_diag(err: SyntaxError) -> SyntaxDiag | #none = match err {
   ),
   #bareElse(p) -> bare_else_diag(err, p.else_span, p.insert_pat_at, p.span),
   #halfNamedArrow(p) -> half_named_arrow_diag(err, p.span),
+  #chainedElse(p) -> chained_else_diag(err, p.else_span, p.span),
   _ -> dot_assign_error_to_diag_rest(err),
 };
 
@@ -141,6 +143,34 @@ local half_named_arrow_diag(err: SyntaxError, span: Span) -> SyntaxDiag = dot_er
   "name every parameter `(a: T, b: U) -> R` or leave every parameter unnamed `(T, U) -> R`",
   [],
 );
+
+/// Builds the diagnostic for chained `else` failure clauses on a single expression.
+///
+/// Mirrors `chained_else_diag`.
+///
+/// ## Params
+/// - [err]: Source error.
+/// - [else_span]: Span of the extra `else` keyword.
+/// - [span]: Primary span.
+///
+/// ## Returns
+/// The diagnostic, with a secondary label on [else_span] when distinct from [span].
+local chained_else_diag(err: SyntaxError, else_span: Span, span: Span) -> SyntaxDiag {
+  base = dot_err(
+    "E_SYNTAX_CHAINED_ELSE",
+    err,
+    span,
+    "extra `else` clause on the same expression; combine failure arms into one `else`",
+    "write `e else #a -> ..., #b -> ...` (or `e else { #a -> ..., #b -> ... }` inside a `match` arm)",
+    [],
+  );
+  same = else_span.file.raw == span.file.raw
+    && else_span.start.raw == span.start.raw
+    && else_span.end.raw == span.end.raw;
+  if same then base else base with {
+    labels = base.labels.push(syntax_label_secondary(else_span, "chained `else` keyword here")),
+  }
+}
 
 /// Converts the remaining dot-assign and `if..then..else` errors.
 ///

@@ -167,9 +167,9 @@ test_all_15_fp_format_descriptors() -> bool {
 
 /// Verifies software-emulated `f8e4m3fn` and `f4e2m1` decoding, max finite values, and NaN negative controls.
 test_low_float_software_emulation_parity() -> bool {
-  d_max = decode_f8e4m3fn(126) else #isNan -> -1.0 else #badBits -> -2.0;
-  d_one = decode_f8e4m3fn(56) else #isNan -> -1.0 else #badBits -> -2.0;
-  d_neg_one = decode_f8e4m3fn(184) else #isNan -> -1.0 else #badBits -> -2.0;
+  d_max = decode_f8e4m3fn(126) else #isNan -> -1.0, #badBits -> -2.0;
+  d_one = decode_f8e4m3fn(56) else #isNan -> -1.0, #badBits -> -2.0;
+  d_neg_one = decode_f8e4m3fn(184) else #isNan -> -1.0, #badBits -> -2.0;
   nan_pos = decode_f8e4m3fn(127) == #isNan;
   nan_neg = decode_f8e4m3fn(255) == #isNan;
   f4_max = decode_f4e2m1(7) else #badBits -> -1.0;

@@ -253,8 +253,7 @@ toml_self_check() -> int {
   );
   s = tcfg_parse_toml(tml) else (#tomlSyntaxError | #tomlDuplicateKey) -> TomlStats();
   bad = tcfg_parse_toml([97, 32, 61, 32, 103, 97, 114, 98, 97, 103, 101, 10])
-    else #tomlSyntaxError -> TomlStats(records: 99)
-    else #tomlDuplicateKey -> TomlStats();
+    else #tomlSyntaxError -> TomlStats(records: 99), #tomlDuplicateKey -> TomlStats();
   if s.sections == 1 && s.entries == 2 && s.last_val == [120, 10] && bad.records == 99 then 42 else 0
 }
 

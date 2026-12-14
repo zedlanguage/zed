@@ -92,8 +92,9 @@ parse_remap_out_clause(p: Parser, h: ParseHooks, in_head: bool) -> (
   ParsedRemapOut | #none,
 ) = if is_wrapped_into_paren(p, p.pos) {
   (p1, open_tok) = bump(p);
-  (p2, res) = parse_remap_out_pattern(p1, h, in_head);
-  (p3, _close) = expect_close(p2, "(", open_tok.span, #rParen);
+  prev_match = p1.in_match_arm;
+  (p2, res) = parse_remap_out_pattern(p1 with { in_match_arm = false }, h, in_head);
+  (p3, _close) = expect_close(p2 with { in_match_arm = prev_match }, "(", open_tok.span, #rParen);
   match res { #none -> (p3, #none), out -> (p3, out with { into_paren = true }) }
 } else { parse_remap_out_pattern(p, h, in_head) };
 
@@ -171,9 +172,10 @@ local eat_remap_label(p: Parser) -> (Parser, SymId | #none) = match peek(p) {
 /// Parses a labeled tuple output key list `(a: e1, b: e2)`.
 local parse_labeled_tuple_keys(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, [RemapOutLevel] | #none) {
   (p1, open_tok) = bump(p);
+  prev_match = p1.in_match_arm;
   f_pratt = h.expr.parse_pratt;
   r = loop {
-    initial .q = p1;
+    initial .q = p1 with { in_match_arm = false };
     initial .keys: [RemapOutLevel] = [];
     initial .go = true;
     while go && !at(q, #rParen) && !at_eof(q);
@@ -189,7 +191,7 @@ local parse_labeled_tuple_keys(p: Parser, h: ParseHooks, in_head: bool) -> (Pars
     keys' = keys.push(RemapOutLevel(label:, expr:, span:));
     go' = match comma { #none -> false, _ -> true };
   };
-  (p2, _close) = expect_close(r.q, "(", open_tok.span, #rParen);
+  (p2, _close) = expect_close(r.q with { in_match_arm = prev_match }, "(", open_tok.span, #rParen);
   if r.keys.len >= 2 then (p2, r.keys) else (p2, #none)
 }
 

@@ -160,8 +160,8 @@ may_fail(flag: bool) -> int | #err(Utf8String) | #empty =
 
 handle_payload(flag: bool) -> int | Utf8String =
     may_fail(flag)
-    else #err(msg) -> msg
-    else #empty -> 0;
+    else #err(msg) -> msg,
+      #empty -> 0;
 
 handle_or(flag: bool) -> int =
     may_fail(flag)

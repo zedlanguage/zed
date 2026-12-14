@@ -124,7 +124,7 @@ local canon_step_task(c: CanonFmt, task: BuildTask) -> CanonFmt = match task {
   #stmt(id) -> canon_expand_stmt(c, id),
   #expr(e) -> {
     c1 = match arena_expr_span(c.arena, e.id) { #none -> c, sp -> canon_drain_before_expr(c, sp.start.raw) };
-    canon_expand_expr(c1, e.id, e.min_prec, e.in_head, e.force_multiline_block)
+    canon_expand_expr(c1, e.id, e.min_prec, e.in_head, e.force_multiline_block, e.in_match_arm)
   },
   #ty(t) -> canon_expand_ty(c, t.id, t.min_prec),
   #pat(pid) -> canon_expand_pat(c, pid),

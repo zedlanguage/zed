@@ -62,7 +62,7 @@ impl Parser<'_> {
                     None
                 };
                 let default = if self.eat(TokenKind::Eq).is_some() {
-                    Some(self.parse_expr())
+                    Some(self.with_delim_match_arm(|this| this.parse_expr()))
                 } else {
                     None
                 };
@@ -151,60 +151,63 @@ impl Parser<'_> {
     /// `asc` / `desc` `SortArg` modifiers.
     pub(crate) fn parse_call_args(&mut self) -> (Vec<CallArg>, Vec<(u32, SortDir)>) {
         let open_span = self.bump().span; // `(`
-        let mut args = Vec::new();
-        let mut sort_dirs = Vec::new();
-        while !self.at(TokenKind::RParen) && !self.at_eof() {
-            let err_before = self.errors.len();
-            let arg_start = self.current().span;
-            if self.peek() == TokenKind::DotDotDot {
-                let tok = self.bump();
-                if !args.is_empty() && self.at(TokenKind::RParen) {
-                    args.push(CallArg {
-                        label: None,
-                        value: None,
-                        span: tok.span,
-                    });
+        let (args, sort_dirs) = self.with_delim_match_arm(|this| {
+            let mut args = Vec::new();
+            let mut sort_dirs = Vec::new();
+            while !this.at(TokenKind::RParen) && !this.at_eof() {
+                let err_before = this.errors.len();
+                let arg_start = this.current().span;
+                if this.peek() == TokenKind::DotDotDot {
+                    let tok = this.bump();
+                    if !args.is_empty() && this.at(TokenKind::RParen) {
+                        args.push(CallArg {
+                            label: None,
+                            value: None,
+                            span: tok.span,
+                        });
+                        break;
+                    }
+                    this.error_unexpected("argument", tok);
+                    if !this.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
+                        break;
+                    }
+                    continue;
+                }
+                let (label, value, dir) = if let Some(sym) = this.take_call_arg_label() {
+                    this.bump(); // `:`
+                    let val = if matches!(this.peek(), TokenKind::Comma | TokenKind::RParen) {
+                        None
+                    } else {
+                        Some(this.parse_expr())
+                    };
+                    (Some(sym), val, None)
+                } else if let Some(dir) = match this.peek() {
+                    TokenKind::Kw(Keyword::Asc) => Some(SortDir::Asc),
+                    TokenKind::Kw(Keyword::Desc) => Some(SortDir::Desc),
+                    _ => None,
+                } {
+                    this.bump(); // `asc` | `desc`
+                    let val = if matches!(this.peek(), TokenKind::Comma | TokenKind::RParen) {
+                        None
+                    } else {
+                        Some(this.parse_expr())
+                    };
+                    (None, val, Some(dir))
+                } else {
+                    (None, Some(this.parse_expr()), None)
+                };
+                let span = arg_start.merge(this.prev_span());
+                if let Some(d) = dir {
+                    let idx = u32::try_from(args.len()).unwrap_or(u32::MAX);
+                    sort_dirs.push((idx, d));
+                }
+                args.push(CallArg { label, value, span });
+                if !this.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
                     break;
                 }
-                self.error_unexpected("argument", tok);
-                if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
-                    break;
-                }
-                continue;
             }
-            let (label, value, dir) = if let Some(sym) = self.take_call_arg_label() {
-                self.bump(); // `:`
-                let val = if matches!(self.peek(), TokenKind::Comma | TokenKind::RParen) {
-                    None
-                } else {
-                    Some(self.parse_expr())
-                };
-                (Some(sym), val, None)
-            } else if let Some(dir) = match self.peek() {
-                TokenKind::Kw(Keyword::Asc) => Some(SortDir::Asc),
-                TokenKind::Kw(Keyword::Desc) => Some(SortDir::Desc),
-                _ => None,
-            } {
-                self.bump(); // `asc` | `desc`
-                let val = if matches!(self.peek(), TokenKind::Comma | TokenKind::RParen) {
-                    None
-                } else {
-                    Some(self.parse_expr())
-                };
-                (None, val, Some(dir))
-            } else {
-                (None, Some(self.parse_expr()), None)
-            };
-            let span = arg_start.merge(self.prev_span());
-            if let Some(d) = dir {
-                let idx = u32::try_from(args.len()).unwrap_or(u32::MAX);
-                sort_dirs.push((idx, d));
-            }
-            args.push(CallArg { label, value, span });
-            if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
-                break;
-            }
-        }
+            (args, sort_dirs)
+        });
         self.expect_close("(", open_span, TokenKind::RParen);
         (args, sort_dirs)
     }

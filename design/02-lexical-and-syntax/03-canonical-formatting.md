@@ -88,7 +88,7 @@ When formatting an expression inside a head context (`in_head = true`: `if` cond
 - `operand` of `Expr::Unary`,
 - base/receiver of `Expr::Is`, `Expr::With`, and all postfix chains,
 - `start` and optional `end` of `Expr::Range`, and
-- `expr` and every arm `body` of `Expr::Else`.
+- `expr` and every arm `body` of `Expr::Else` (and any multi-arm `Expr::Else` with `arms.len() >= 2` is itself head-unsafe so `,` never collides with `for` generators).
 
 Once wrapped in `(...)`, `child_head` becomes `false` inside the parentheses.
 
@@ -114,6 +114,7 @@ Every canonical printer (formatter, type printer, diagnostic renderer) obeys the
 | **Tuples** | `()`, `(a,)`, `(a, b)` | One-tuples always retain the trailing comma across expressions, types, and patterns. |
 | **Arrays & Displays** | `[a, b, c]`, `{ x: 1, y: 2 }`, `{}` | Non-empty inline braces carry one space inside `{ ... }`; empty block/display is `{}`; empty open record type is `{..}`. |
 | **Conditionals (`if`)** | Block form: `if cond { ... } else { ... }`; expression form: `if cond then e1 else e2` | Preserves the author's chosen valid form (`Block` vs `ThenElse`); wraps long expression-`if` cleanly across lines. |
+| **Failure recovery (`else`)** | Single arm: `e else P -> d`; multi-arm: `e else P1 -> d1, P2 -> d2` (or braced `e else { P1 -> d1, P2 -> d2 }` directly inside an unparenthesized `match` arm) | Strictly one `else` keyword per expression; `#_` atom wildcard prints `#_` (and `#tag(#_)` retains payload parens). |
 | **Lambdas** | Single simple param: `x -> x + 1`; otherwise: `(x: int) -> x + 1`, `(a, b) -> a + b`, `() -> 0` | Single parameter omits parens iff `ty.is_none() && default.is_none()`. |
 | **Function / Method bodies** | Block body: `f(x) {\n  ...\n}` (no `=`, no `;`); expr body: `f(x) = x + 1;` | If a `test { a -> b, ... }` trailer follows an expr body, the `;` before `test` is omitted. |
 | **Method with 0 extra params** | `T.m = e;` or `T.m { ... }` | Empty `()` parameter list omitted on zero-extra-argument methods. |

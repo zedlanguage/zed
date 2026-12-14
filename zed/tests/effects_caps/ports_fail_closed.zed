@@ -40,46 +40,46 @@ seeded_stream(seed: int[1..=2147483646], n: int[0..=64]) -> [int] = loop i {
 
 /// Verifies `Fs` port operations (`readFile`, `writeFile`, `fileExists`, `readDir`) fail closed.
 test_fs_port_denied() -> bool {
-  r_read = readFile("/nonexistent/sandbox.txt") else #permissionDenied -> "denied" else _ -> "other";
-  r_write = writeFile("/nonexistent/out.txt", "no") else #permissionDenied -> () else _ -> ();
-  r_exists = fileExists("/nonexistent/sandbox.txt") else #permissionDenied -> false else _ -> true;
-  r_dir = readDir("/nonexistent") else #permissionDenied -> ["denied"] else _ -> [];
+  r_read = readFile("/nonexistent/sandbox.txt") else #permissionDenied -> "denied", _ -> "other";
+  r_write = writeFile("/nonexistent/out.txt", "no") else #permissionDenied -> (), _ -> ();
+  r_exists = fileExists("/nonexistent/sandbox.txt") else #permissionDenied -> false, _ -> true;
+  r_dir = readDir("/nonexistent") else #permissionDenied -> ["denied"], _ -> [];
   r_read == "denied" && r_write == () && !r_exists && r_dir == ["denied"]
 }
 
 /// Verifies `Clock` port operations (`now`, `wallTime`, `clockNow`) fail closed and compose with `@after`.
 test_clock_port_denied() -> bool {
-  mono = now() else #permissionDenied -> -99 else _ -> 0;
-  wall = @after(mono) wallTime() else #permissionDenied -> -98 else _ -> 0;
-  (cw, cm) = @after(wall) clockNow() else #permissionDenied -> (-1, -2) else _ -> (0, 0);
+  mono = now() else #permissionDenied -> -99, _ -> 0;
+  wall = @after(mono) wallTime() else #permissionDenied -> -98, _ -> 0;
+  (cw, cm) = @after(wall) clockNow() else #permissionDenied -> (-1, -2), _ -> (0, 0);
   mono == -99 && wall == -98 && cw == -1 && cm == -2
 }
 
 /// Verifies `Log` port (`logWrite`) fails closed with `#permissionDenied` when ungranted.
 test_log_port_denied() -> bool {
-  lg = logWrite("denied-log") else #permissionDenied -> #denied else (#ioError | #timeout) -> #other;
+  lg = logWrite("denied-log") else #permissionDenied -> #denied, (#ioError | #timeout) -> #other;
   lg == #denied
 }
 
 /// Verifies `Stdio` (`readLine`, `readStdinBytes`) fails closed when stdin is ungranted.
 test_stdio_port_denied() -> bool {
-  line = readLine() else #permissionDenied -> "denied" else _ -> "other";
-  raw = readStdinBytes(4) else #permissionDenied -> Bytes(1) else _ -> Bytes();
+  line = readLine() else #permissionDenied -> "denied", _ -> "other";
+  raw = readStdinBytes(4) else #permissionDenied -> Bytes(1), _ -> Bytes();
   line_ok = match line { () -> false, s -> s == "denied" };
   line_ok && raw.len == 1
 }
 
 /// Verifies `Net` (TCP/UDP) port operations fail closed when ungranted.
 test_net_port_denied() -> bool {
-  lis = netTcpListen("127.0.0.1:0") else #permissionDenied -> -9 else _ -> 0;
-  conn = netTcpConnect("127.0.0.1:80") else #permissionDenied -> -9 else _ -> 0;
-  udp = netUdpBind("127.0.0.1:0") else #permissionDenied -> -9 else _ -> 0;
+  lis = netTcpListen("127.0.0.1:0") else #permissionDenied -> -9, _ -> 0;
+  conn = netTcpConnect("127.0.0.1:80") else #permissionDenied -> -9, _ -> 0;
+  udp = netUdpBind("127.0.0.1:0") else #permissionDenied -> -9, _ -> 0;
   lis == -9 && conn == -9 && udp == -9
 }
 
 /// Verifies `Proc` (`runProc`) fails closed when process spawning is ungranted.
 test_proc_port_denied() -> bool {
-  (pcode, _, _) = runProc("/bin/echo", ["no"]) else #permissionDenied -> (-9, "", "") else _ -> (0, "", "");
+  (pcode, _, _) = runProc("/bin/echo", ["no"]) else #permissionDenied -> (-9, "", ""), _ -> (0, "", "");
   pcode == -9
 }
 
@@ -87,7 +87,7 @@ test_proc_port_denied() -> bool {
 test_pmu_port_denied() -> bool {
   r0 = pmu_open() else #pmuUnavailable -> 1;
   r1 = pmu_start(1) else #pmuUnavailable -> 1;
-  r2 = pmu_stop_read(1) else #pmuUnavailable -> 1 else #pmuMultiplexed -> 99;
+  r2 = pmu_stop_read(1) else #pmuUnavailable -> 1, #pmuMultiplexed -> 99;
   r3 = pmu_close(1) else #pmuUnavailable -> 1;
   r4 = heap_alloc_bytes() else #pmuUnavailable -> 1;
   r5 = heap_live_objects() else #pmuUnavailable -> 1;
@@ -106,10 +106,10 @@ test_seeded_rng_deterministic() -> bool {
 
 /// Multi-port fail-closed entry verifying always-denied ports (`Fs`, `Log`, `Net`, `Proc`) plus RNG.
 main() -> int {
-  r_fs = readFile("/nonexistent/sandbox.txt") else #permissionDenied -> "denied" else _ -> "other";
-  r_log = logWrite("denied-log") else #permissionDenied -> #denied else (#ioError | #timeout) -> #other;
-  r_net = netTcpListen("127.0.0.1:0") else #permissionDenied -> -9 else _ -> 0;
-  (r_proc, _, _) = runProc("/bin/echo", ["no"]) else #permissionDenied -> (-9, "", "") else _ -> (0, "", "");
+  r_fs = readFile("/nonexistent/sandbox.txt") else #permissionDenied -> "denied", _ -> "other";
+  r_log = logWrite("denied-log") else #permissionDenied -> #denied, (#ioError | #timeout) -> #other;
+  r_net = netTcpListen("127.0.0.1:0") else #permissionDenied -> -9, _ -> 0;
+  (r_proc, _, _) = runProc("/bin/echo", ["no"]) else #permissionDenied -> (-9, "", ""), _ -> (0, "", "");
   [r_fs == "denied", r_log == #denied, r_net == -9, r_proc == -9, test_seeded_rng_deterministic()].where(
     b -> b,
   ).len

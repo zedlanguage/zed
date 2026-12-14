@@ -250,7 +250,7 @@ match_pruned(x: int) -> int = match x {
 };
 
 else_pruned(x: int, y: int) -> int =
-    (x / y) else #other -> log_dead(0) else #divByZero -> 99;
+    (x / y) else #other -> log_dead(0), #divByZero -> 99;
 
 sc_pruned(b: bool) -> int {
     local p = false && (log_dead(1) > 0);

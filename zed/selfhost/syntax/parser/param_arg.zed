@@ -216,9 +216,10 @@ param_default(p: Parser, h: ParseHooks) -> (Parser, ExprId | #none) {
   match eq {
     #none -> (p1, #none),
     _tok -> {
+      prev_match = p1.in_match_arm;
       parse_expr = h.expr.parse_expr;
-      (p2, e) = parse_expr(p1, h);
-      (p2, e)
+      (p2, e) = parse_expr(p1 with { in_match_arm = false }, h);
+      (p2 with { in_match_arm = prev_match }, e)
     },
   }
 }

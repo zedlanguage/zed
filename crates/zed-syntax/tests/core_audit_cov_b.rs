@@ -199,6 +199,14 @@ fn ast_gen_mut_root_and_init_targets() {
 fn diag_dot_assign_all_variants_and_repairs() {
     let cases = vec![
         SyntaxError::HalfNamedArrow { span: sp(0, 10) },
+        SyntaxError::ChainedElse {
+            else_span: sp(0, 4),
+            span: sp(0, 12),
+        },
+        SyntaxError::ChainedElse {
+            else_span: sp(0, 4),
+            span: sp(0, 4),
+        },
         SyntaxError::BareElse {
             else_span: sp(0, 4),
             insert_pat_at: sp(4, 4),

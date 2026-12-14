@@ -411,8 +411,8 @@ bson_self_check() -> int {
     | #bsonTrailingBytes) -> BsonStats();
   val_ok = if st.elem_count == 15 && st.doc_count == 3 && st.max_depth_seen == 2 { 1 } else { 0 };
   bb_st = bson_validate_doc([9, 0, 0, 0, 8, 98, 0, 2, 0], 8, 64)
-    else #bsonBadBool -> bs_sentinel_stats(99)
-    else (#bsonTruncated
+    else #bsonBadBool -> bs_sentinel_stats(99),
+      (#bsonTruncated
     | #bsonInvalidType
     | #bsonBadLength
     | #bsonDepthExceeded

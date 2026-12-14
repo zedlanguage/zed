@@ -333,10 +333,10 @@ local eval_ratio(xs: [int], num_idx: int, den_idx: int) -> int
 /// 6. Fail-closed error-atom propagation (`else #... -> ...`) across chained fallible helpers.
 test_fail_closed_error_atom_propagation() -> bool {
   tbl = [100, 5, 0, 25];
-  ok_v = eval_ratio(tbl, 0, 1) else #divByZero -> -1 else #outOfBounds -> -2 else #pmuUnavailable -> -3;
-  e_div = eval_ratio(tbl, 0, 2) else #divByZero -> -1 else #outOfBounds -> -2 else #pmuUnavailable -> -3;
-  e_oob = eval_ratio(tbl, 0, 9) else #divByZero -> -1 else #outOfBounds -> -2 else #pmuUnavailable -> -3;
-  e_pmu = eval_ratio(tbl, -1, 1) else #divByZero -> -1 else #outOfBounds -> -2 else #pmuUnavailable -> -3;
+  ok_v = eval_ratio(tbl, 0, 1) else #divByZero -> -1, #outOfBounds -> -2, #pmuUnavailable -> -3;
+  e_div = eval_ratio(tbl, 0, 2) else #divByZero -> -1, #outOfBounds -> -2, #pmuUnavailable -> -3;
+  e_oob = eval_ratio(tbl, 0, 9) else #divByZero -> -1, #outOfBounds -> -2, #pmuUnavailable -> -3;
+  e_pmu = eval_ratio(tbl, -1, 1) else #divByZero -> -1, #outOfBounds -> -2, #pmuUnavailable -> -3;
   ok_v == 20 && e_div == -1 && e_oob == -2 && e_pmu == -3
 }
 

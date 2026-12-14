@@ -6,7 +6,7 @@
 
 1. **Acyclic value-dependency DAG:** Zero mutable places; bindings write once and execution follows data dependency (auto-parallelization, Perceus in-place reuse, bit-identical parallel reductions).
 2. **Pure by default:** Zero ambient I/O. Capability ports enter only at `main(m)` / `main(m: MainArgs)` (`m.args`, `m.stdin`, `m.stdout`, `m.stderr`, `m.env`, `main::files`, binary `readBytes`/`writeBytes`/`readStdinBytes`), passed explicitly and governed by `zed.manifest` grants (`fs`/`port(Files)`, `pmu`/`bench`/`port(Pmu)`, etc.).
-3. **Failure as data:** Fallible ops return `#atom` unions (`int | #divByZero`, `T | #outOfBounds`, `#ok(V) | #err(E)`). Handle with `else #atom -> fallback` or exhaustive `match`; never invent `-1` sentinels.
+3. **Failure as data:** Fallible ops return `#atom` unions (`int | #divByZero`, `T | #outOfBounds`, `#ok(V) | #err(E)`). Handle in a single `else` clause (`else #atom -> fallback`, `else #a -> d1, #b -> d2`, `else { #a -> d1, #_ -> d2 }`) or exhaustive `match`; never invent `-1` sentinels or chain `else ... else ...`.
 4. **Tight set-theoretic & bounded domains:** Constrain numeric params/fields (`int[0..=15]`, `int[0..=255]`, `int[0..<n]`, `int[0..]`, `int[0..=0xD7FF, 0xE000..=0x10FFFF]`, `f64[finite]`). Never accept unbounded `int` with silent `_ ->` catch-alls or hand-written character ladders.
 5. **Default-local blocks (`DotAssign`):** Inside `{ ... }`, bare `x = e;` is ALWAYS local; leading `.x = e;` exposes a Form 2 block/record field. `local` is retired inside blocks (valid ONLY on unit top-level decls and private `struct` fields).
 6. **`<= O(n log n)` & Perceus `RC=1` discipline:** Use iterative loops over flat `[T]` arenas + integer IDs, never unbounded recursion or `O(n^2)` scans, and never alias an array in its own `.set` error arm.
@@ -407,7 +407,7 @@ main() -> int {
    - `x' = x;` in loop branches → omit (auto carry-forward avoids `W_REDUNDANT_SELF_NEXT_ASSIGN`).
    - Dead bare local `t = compute();` or bare non-`Empty` expr stmt → use it or bind `_ = compute();` (avoids `W_UNUSED_VALUE`).
    - `xs.set(i, v) else #outOfBounds -> xs` → bounds-check first + `else #outOfBounds -> []` (`RC=1`).
-   - `e else fallback` or `e else _ -> fallback` → explicit atom `e else #outOfBounds -> fallback` (`E_SYN_BARE_ELSE`; `else _ ->` is banned in `zed/selfhost/` hygiene).
+   - `e else fallback`, `e else #a -> 1 else #b -> 2`, or `e else _ -> fallback` → single-`else` explicit atom(s) `e else #a -> 1, #b -> 2` or `e else { #a -> 1, #b -> 2 }` (`E_SYN_BARE_ELSE` / `E_SYNTAX_CHAINED_ELSE`; `else _ ->` is banned in `zed/selfhost/` hygiene).
    - `S(x: x, y: y)` → `S(x:, y:)` (`CanonFmt` punning).
    - **No trivial 1-line constructor/method-forwarding wrappers:** Never define tiny boilerplate passthroughs such as `interval_set_empty() = IntervalSet.empty()`, `interval_set_union(a, b) = a.union(b)`, or `foo_new(x) = Foo(x:)` — call `IntervalSet.empty()`, `a.union(b)`, and `Foo(x:)` directly inline at the use site!
    - `import libzed.foo;` → domain-qualified `import libzed.<domain>.<mod>;` (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`).
@@ -424,7 +424,7 @@ main() -> int {
   - Doc fences: ```` ```zed ```` is compiled and run by `zedc doc --test`; tag compile-only snippets ```` ```zed no-run ```` and illustrative sketches ```` ```zed pseudo ````.
 - **Essential `zedc` verification & agent-review commands ([`06-01 §1.1`](./06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes)):**
   - `zedc skill --full` — prints this exact embedded authoring prompt (`--json`, `zedc.skill.v1`).
-  - `zedc explain --json <CODE>` — offline `O(1)` lookup across all **`385`** cataloged diagnostic codes (`crates/zed-diag/src/diag_catalog*.rs`).
+  - `zedc explain --json <CODE>` — offline `O(1)` lookup across all **`386`** cataloged diagnostic codes (`crates/zed-diag/src/diag_catalog*.rs`).
   - `zedc spec <file> --dot-assign --json` / `zedc context <file> --budget <N> --dot-assign --json` — compiler-verified signature/effect/capability/contract extraction (`zedc.spec.v1`) and `O(V + E)` BFS token-budgeted digests (`zedc.context.v1`).
   - `zedc diff <old> <new> --json --dry-run --dot-assign` — α-invariant semantic diff with **`capability_escalation`** authority auditing and deterministic external effect-plan preview.
   - `zedc query <file> --holes --json --dot-assign` — enumerates every typed `?` hole (`E_TYPED_HOLE`) with expected types, sorted subtype-compatible candidates, and verified repairs.

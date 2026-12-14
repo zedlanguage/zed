@@ -10,6 +10,7 @@ mod display;
 mod display_lookahead;
 mod dot_bind;
 mod dot_destruct;
+mod else_expr;
 mod expr;
 mod expr_postfix;
 mod expr_primary;
@@ -180,8 +181,9 @@ pub(crate) struct Parser<'a> {
     pub(crate) interp_cursor: usize,
     pub(crate) mode: SyntaxMode,
     pub(crate) in_block_depth: u32,
+    pub(crate) in_match_arm: bool,
     pub(crate) loop_frames: Vec<dot_bind::LoopFrame>,
-    last_error_pos: Option<usize>,
+    pub(crate) last_error_pos: Option<usize>,
     depth: u32,
 }
 
@@ -240,6 +242,7 @@ impl<'a> Parser<'a> {
             interp_cursor: 0,
             mode,
             in_block_depth: 0,
+            in_match_arm: false,
             loop_frames: Vec::new(),
             last_error_pos: None,
             depth,
@@ -293,6 +296,14 @@ impl<'a> Parser<'a> {
     /// Decrements the nesting depth counter on exit from a guarded rule.
     pub(crate) fn leave_depth(&mut self) {
         self.depth = self.depth.saturating_sub(1);
+    }
+
+    pub(crate) fn with_delim_match_arm<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.in_match_arm;
+        self.in_match_arm = false;
+        let out = f(self);
+        self.in_match_arm = prev;
+        out
     }
 
     /// Returns the index of the matching `)`, `]`, or `}` for `open` in `O(1)`.

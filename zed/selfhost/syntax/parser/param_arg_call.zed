@@ -50,9 +50,10 @@ import syntax.parser.param_arg.{clamp_index};
 /// The parser, the arguments, and the sort-direction entries.
 parse_call_args(p: Parser, h: ParseHooks) -> (Parser, [CallArg], [(int, SortDir)]) {
   (p1, open_tok) = bump(p);
+  prev_match = p1.in_match_arm;
   // One step per argument; `go` becomes false where Rust breaks out.
   r = loop {
-    initial .q: Parser = p1;
+    initial .q: Parser = p1 with { in_match_arm = false };
     initial .args: [CallArg] = [];
     initial .dirs: [(int, SortDir)] = [];
     initial .go: bool = true;
@@ -65,7 +66,7 @@ parse_call_args(p: Parser, h: ParseHooks) -> (Parser, [CallArg], [(int, SortDir)
     dirs' = dirs2;
     go' = go2;
   };
-  (p2, _close) = expect_close(r.q, "(", open_tok.span, #rParen);
+  (p2, _close) = expect_close(r.q with { in_match_arm = prev_match }, "(", open_tok.span, #rParen);
   (p2, r.args, r.dirs)
 }
 

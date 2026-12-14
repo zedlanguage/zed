@@ -279,8 +279,8 @@ probe(x: int) -> int | #a | #b = if x == 0 { #a } else { #b };
         initial .hi = n;
         while lo < hi;
         mid = (lo + hi) div 2;
-        lo' = if (probe(mid) else #a -> 0 else #b -> 1) == 0 { mid + 1 } else { lo };
-        hi' = if (probe(mid) else #b -> 0 else #a -> 1) == 0 { hi } else { mid };
+        lo' = if (probe(mid) else #a -> 0, #b -> 1) == 0 { mid + 1 } else { lo };
+        hi' = if (probe(mid) else #b -> 0, #a -> 1) == 0 { hi } else { mid };
     };
     r.lo
 }

@@ -120,16 +120,17 @@ step_eval_loop(ro: LowerRo, m: Machine, lp: ExprLoop, in_tail: bool) -> Machine
 
 /// Schedules `#else` lowering, intercepting `a div b else #divByZero -> fb` before `IR_DIV` traps.
 step_eval_else(ro: LowerRo, m: Machine, ee: ExprElse, in_tail: bool) -> Machine {
-  is_div_zero = match ee.arms[0] {
-    #outOfBounds -> false,
-    a0 -> match a0.pat {
-      #none -> false,
-      pid -> match arena_pat(ro.arena, pid) {
-        #atom(pa) -> interner_resolve_or_empty(ro.it, pa.name) == "divByZero",
-        _ -> false,
+  is_div_zero = ee.arms.len == 1
+    && match ee.arms[0] {
+      #outOfBounds -> false,
+      a0 -> match a0.pat {
+        #none -> false,
+        pid -> match arena_pat(ro.arena, pid) {
+          #atom(pa) -> interner_resolve_or_empty(ro.it, pa.name) == "divByZero",
+          _ -> false,
+        },
       },
-    },
-  };
+    };
   if is_div_zero {
     fb_e = match ee.arms[0] { #outOfBounds -> -1, a0 -> a0.body };
     match arena_expr(ro.arena, ee.expr) {

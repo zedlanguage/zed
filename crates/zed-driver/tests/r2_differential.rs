@@ -209,10 +209,10 @@ fail_op(n: int) -> int | #e0 | #e1 | #e2 | #e3 = match n {
 };
 
 recover(n: int) -> int = fail_op(n)
-    else #e0 -> 100
-    else #e1 -> 200
-    else #e2 -> 300
-    else #e3 -> 400;
+    else #e0 -> 100,
+      #e1 -> 200,
+      #e2 -> 300,
+      #e3 -> 400;
 
 main() -> (int, int, int, int, int, int, int, int, int, int) = {
     a1 = area({ kind: #circle, r: 4 });

@@ -6,7 +6,7 @@ import check.obligations.surface_poly.{SurfaceEvalOutcome, parse_int_sym};
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
 
-import syntax.ast.{AstArena, arena_expr, arena_pat};
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_ty};
 
 import syntax.ast.expr_ops.{BinOp, Param, UnaryOp};
 
@@ -111,6 +111,7 @@ local step_else_arm(ast: AstArena, else_id: ExprId, asym: SymId, rest: [EvalStep
             #none -> true,
             pid -> match arena_pat(ast, pid) {
               #wild -> true,
+              #is(pi) -> pi.binder is #none && arena_ty(ast, pi.ty) is #anyAtom,
               #atom(ap) -> ap.name.raw == asym.raw,
               _ -> false,
             },

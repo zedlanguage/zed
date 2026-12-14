@@ -91,7 +91,7 @@ fn pure_cryptosafe_and_ungranted_pmu_fail_closed_at_compile_and_runtime() -> Tes
         ),
         (
             "pure_transitive_read",
-            "helper(h: int) -> int = pmu_stop_read(h) else #pmuUnavailable -> 0 else #pmuMultiplexed -> 0;\n\
+            "helper(h: int) -> int = pmu_stop_read(h) else #pmuUnavailable -> 0, #pmuMultiplexed -> 0;\n\
              @pure\nbad() -> int = helper(1);\nmain() -> int = bad();\n",
         ),
         (

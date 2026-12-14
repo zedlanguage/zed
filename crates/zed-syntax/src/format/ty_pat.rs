@@ -385,6 +385,11 @@ impl Fmt<'_> {
                 }
                 self.push_char(')');
             }
+            Pat::Is { binder: None, ty }
+                if matches!(self.arena.ty(*ty), Some(crate::ast::Type::AnyAtom)) =>
+            {
+                self.push_str("#_");
+            }
             Pat::Is { binder, ty } => {
                 self.push_char('(');
                 if let Some(b) = binder {
@@ -414,6 +419,7 @@ impl Fmt<'_> {
         // Canonical `#p(0..=9)`, `#some(n is T)`, `#x(a | b)` without double parens.
         if fields.is_empty()
             && let [single] = positional
+            && !super::canon_pat::is_wild_atom_pat(self.arena, *single)
             && matches!(
                 self.arena.pat(*single),
                 Some(Pat::Or(_) | Pat::Is { .. } | Pat::Range { .. })

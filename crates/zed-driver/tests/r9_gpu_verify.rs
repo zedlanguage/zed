@@ -844,11 +844,11 @@ main() -> int = {{
     va = [1000003, -2000009, 3000017, 4000031];
     vb = [5000011, 6000023, -7000027, 8000039];
     dot_i8 = ozaki_dot_int8_exact(va, vb, mods, invs)
-        else #invalidOzakiTable -> -1
-        else #ozakiInputOutOfRange -> -3;
+        else #invalidOzakiTable -> -1,
+          #ozakiInputOutOfRange -> -3;
     dot_fp8 = ozaki_dot_fp8_karatsuba_exact(va, vb, mods, invs)
-        else #invalidOzakiTable -> -2
-        else #ozakiInputOutOfRange -> -4;
+        else #invalidOzakiTable -> -2,
+          #ozakiInputOutOfRange -> -4;
     expected_dot = 1000003 * 5000011 + (-2000009) * 6000023 + 3000017 * (-7000027) + 4000031 * 8000039;
     oz_exact = dot_i8 == expected_dot && dot_fp8 == expected_dot;
 

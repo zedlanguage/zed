@@ -481,8 +481,8 @@ fn transitive_else_theta_lambda_callback_and_impure_args_deduplicate_soundly() -
     let src = r#"
 leaf(mode: int, x: int) -> int = if mode > 0 { x + 2 } else { log <- Utf8String(x); x };
 hop(mode: int, x: int) -> int = leaf(mode, x * 2);
-else_pick(v: int | #a | #b | #err, x: int) -> int = v else #a -> x + 1 else #b -> x + 1 else #err -> { log <- Utf8String(x); x + 9 };
-else_dyn(flag: bool, v: int | #a | #err, x: int) -> int = if flag { v else #a -> x + 1 else #err -> x + 2 } else { log <- Utf8String(x); x };
+else_pick(v: int | #a | #b | #err, x: int) -> int = v else #a -> x + 1, #b -> x + 1, #err -> { log <- Utf8String(x); x + 9 };
+else_dyn(flag: bool, v: int | #a | #err, x: int) -> int = if flag { v else #a -> x + 1, #err -> x + 2 } else { log <- Utf8String(x); x };
 loop_pick(mode: int, n: int) -> int { if mode > 0 { s = loop { initial a = n; initial .acc = 0; while a > 0; a' = a - 1; acc' = acc + a; }; s.acc } else { log <- Utf8String(n); 0 } }
 lam_pick(mode: int, x: int) -> int { if mode > 0 { f = (y: int) -> y + x; f(3) } else { log <- Utf8String(x); x } }
 apply_cb(cb: int -> int, x: int) -> int = cb(x);

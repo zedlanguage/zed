@@ -1,0 +1,9 @@
+//! expect-reject: E_SYNTAX_CHAINED_ELSE
+//!
+//! Only one `else` clause is allowed per expression; combine multiple failure arms into one `else`.
+//!
+//! - Ports: crates/zed-syntax/tests/else_multiarm_tests.rs
+//! - Ports: crates/zed-driver/tests/r10_else_multiarm_wildatom.rs
+
+/// Chains two `else` clauses on a single expression instead of `else #a -> 1, #b -> 2`.
+handle_two(x: int | #a | #b) -> int = x else #a -> 1 else #b -> 2;

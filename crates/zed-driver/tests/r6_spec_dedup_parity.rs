@@ -351,7 +351,7 @@ main() -> int = countdown(1, 5) + countdown(2, 6) + even_m(1, 4) + even_m(2, 6);
 fn dead_param_elimination_else_and_heap_strings_match_four_way_parity() -> TestRes {
     let src = r#"
 else_pick(v: int | #a | #b | #err, x: int) -> int =
-    v else #a -> x + 3 else #b -> x + 3 else #err -> { log <- Utf8String(x); x + 99 };
+    v else #a -> x + 3, #b -> x + 3, #err -> { log <- Utf8String(x); x + 99 };
 
 tag_pick(tag: Utf8String, x: int) -> int =
     if tag == "io" { log <- Utf8String(x); x } else { x * 2 + 1 };

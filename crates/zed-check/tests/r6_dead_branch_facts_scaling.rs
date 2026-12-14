@@ -73,7 +73,7 @@ fn gen_dead_branch_unit_source(n: usize) -> String {
             2 => {
                 let _ = writeln!(
                     src,
-                    "f_{i}(x: int, y: int) -> int = ((x / y) else #other -> sink_write(0) else #divByZero -> {i});"
+                    "f_{i}(x: int, y: int) -> int = ((x / y) else #other -> sink_write(0), #divByZero -> {i});"
                 );
             }
             _ => {

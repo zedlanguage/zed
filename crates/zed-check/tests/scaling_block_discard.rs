@@ -142,7 +142,7 @@ fn range_summary_errs_and_index_dependent_sort_slice_by_key_soundness() -> TestR
     // 1. `.rangeSummary` over multi-atom elements must require `#errs` handling.
     let mut interner = Interner::new();
     let bad_summary = "\
-f() -> int = Seq(#a, #b).rangeSummary(0, 2) else #a -> 1 else #b -> 2;
+f() -> int = Seq(#a, #b).rangeSummary(0, 2) else #a -> 1, #b -> 2;
 ";
     let (_, r_bad, t_bad) = check_module_source(FileId(0), bad_summary, &mut interner);
     assert!(r_bad.errors.is_empty());
@@ -157,7 +157,7 @@ f() -> int = Seq(#a, #b).rangeSummary(0, 2) else #a -> 1 else #b -> 2;
     );
 
     let ok_summary = "\
-f() -> int = Seq(#a, #b).rangeSummary(0, 2) else #a -> 1 else #b -> 2 else #errs(_) -> 3;
+f() -> int = Seq(#a, #b).rangeSummary(0, 2) else #a -> 1, #b -> 2, #errs(_) -> 3;
 ";
     let (_, r_ok, t_ok) = check_module_source(FileId(0), ok_summary, &mut interner);
     assert!(r_ok.errors.is_empty());

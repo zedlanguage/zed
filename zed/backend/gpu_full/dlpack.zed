@@ -348,7 +348,7 @@ dlp_build_managed(
 ) -> DlManagedTensor | DlError {
   dev_ok = dlp_validate_device(device) else #invalidDevice -> -1;
   if dev_ok < 0 { #invalidDevice } else {
-    dt_chk = dlp_validate_dtype(device, dtype) else #invalidDtype -> -1 else #unsupportedDeviceDtype -> -2;
+    dt_chk = dlp_validate_dtype(device, dtype) else #invalidDtype -> -1, #unsupportedDeviceDtype -> -2;
     if dt_chk == -1 { #invalidDtype } else if dt_chk == -2 { #unsupportedDeviceDtype } else if flags < 0
       || flags > 7
       || backing_bytes < 0 { #invalidDlPackHeader } else {

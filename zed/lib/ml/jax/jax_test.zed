@@ -172,16 +172,15 @@ test_batched_linalg() -> bool {
   trs = btrace(batch_a) else #dimensionMismatch -> [];
   bt = btranspose(batch_a) else #dimensionMismatch -> [];
   dots = bdot([[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]) else #dimensionMismatch -> [];
-  chols: [[[f64]]] = bcholesky(batch_a) else #dimensionMismatch -> [] else #notPositiveDefinite -> [];
+  chols: [[[f64]]] = bcholesky(batch_a) else #dimensionMismatch -> [], #notPositiveDefinite -> [];
   l0 = chols[0] else #outOfBounds -> [];
   l0t = mat_transpose(l0) else #dimensionMismatch -> [];
   recon0 = mat_mul(l0, l0t) else #dimensionMismatch -> [];
-  sols = bsolve_spd(batch_a, rhs) else #dimensionMismatch -> [] else #notPositiveDefinite -> [];
+  sols = bsolve_spd(batch_a, rhs) else #dimensionMismatch -> [], #notPositiveDefinite -> [];
   check_rhs = bmatvec(batch_a, sols) else #dimensionMismatch -> [];
   prods = bmatmul(batch_a, bt) else #dimensionMismatch -> [];
   qrs: [QrResult] = bqr_mgs([[[1.0, 1.0], [1.0, -1.0], [0.0, 1.0]], [[2.0, 1.0], [0.0, 3.0]]])
-    else #dimensionMismatch -> []
-    else #singularMatrix -> [];
+    else #dimensionMismatch -> [], #singularMatrix -> [];
   qr0 = qrs[0] else #outOfBounds -> QrResult(q: [], r: []);
   qt0 = mat_transpose(qr0.q) else #dimensionMismatch -> [];
   qtq0 = mat_mul(qt0, qr0.q) else #dimensionMismatch -> [];

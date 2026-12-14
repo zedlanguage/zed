@@ -204,8 +204,8 @@ probe(n: int, acc: int) -> int | #retry(Utf8String) | #skip =
 
 retry_tail(n: int, acc: int) -> int =
     probe(n, acc)
-        else #retry(msg) -> retry_tail(n - 1, acc + len(msg))
-        else #skip -> retry_tail(n - 1, acc + 1);
+        else #retry(msg) -> retry_tail(n - 1, acc + len(msg)),
+          #skip -> retry_tail(n - 1, acc + 1);
 
 rec_loop(n: int, c: Counter) -> int =
     if n <= 0 { c.total + len(c.label) } else { rec_loop(n - 1, c with { total = c.total + 1 }) };

@@ -184,7 +184,7 @@ short_or(flag: bool, d: int) -> bool = flag || ((10 div d) else #divByZero -> 0)
 
 handle_all(x: int, d: int) -> int = {
     q = (x div d) else #divByZero -> -1;
-    p = (if x < 0 { #bad(x) } else { x }) else #bad(v) -> -v else _ -> 0;
+    p = (if x < 0 { #bad(x) } else { x }) else #bad(v) -> -v, _ -> 0;
     q + p + top_k + top_a
 };
 

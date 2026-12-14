@@ -61,9 +61,17 @@ type BodyBraceKind = #block | #display | #bareLambda;
 /// - [j]: Index of the next token to inspect.
 /// - [saw_lambda_arrow]: Whether a top-level lambda `->` was seen.
 /// - [in_remap]: Whether a top-level `as` remap clause was seen outside a `for` head.
+/// - [in_else]: Whether a top-level `else` failure arm was seen outside a `for` head.
 /// - [in_for_head]: Whether the scan is inside a `for` head.
 /// - [head_ctrl_braces]: Number of control-form bodies still open inside the `for` head.
-struct BraceScan { j: int, saw_lambda_arrow: bool, in_remap: bool, in_for_head: bool, head_ctrl_braces: int }
+struct BraceScan {
+  j: int,
+  saw_lambda_arrow: bool,
+  in_remap: bool,
+  in_else: bool,
+  in_for_head: bool,
+  head_ctrl_braces: int,
+}
 
 /// Parses a `{ ... }` expression in ordinary expression or head position.
 ///
@@ -260,6 +268,7 @@ classify_non_record_body_brace(p: Parser, h: ParseHooks) -> BodyBraceKind = if t
       j: p.pos + 1,
       saw_lambda_arrow: false,
       in_remap: false,
+      in_else: false,
       in_for_head: false,
       head_ctrl_braces: 0,
     );
@@ -301,7 +310,13 @@ classify_step(p: Parser, h: ParseHooks, st: BraceScan) -> (BraceScan, BodyBraceK
   #lParen -> classify_group(p, st, false),
   #lBracket -> classify_group(p, st, false),
   #lBrace -> classify_group(p, st, true),
-  #comma -> if !st.in_for_head then (st, #display) else (st with { j = st.j + 1 }, #none),
+  #comma -> if st.in_for_head { (st with { j = st.j + 1 }, #none) } else if st.in_else {
+    f_arrow = h.expr.else_pattern_arrow_end_at;
+    match f_arrow(p, h, st.j + 1) {
+      #none -> (st, #display),
+      end -> (st with { j = end }, #none),
+    }
+  } else { (st, #display) },
   #arrow -> classify_arrow(p, st),
   #rBrace -> (st, if st.saw_lambda_arrow then #bareLambda else #block),
   #eof -> (st, if st.saw_lambda_arrow then #bareLambda else #block),
@@ -338,8 +353,13 @@ classify_kw(p: Parser, h: ParseHooks, st: BraceScan, kw: Keyword) -> (BraceScan,
   } else if kw == #else {
     // Resume after the arm's `->`, or right after `else` when no pattern follows.
     f_arrow = h.expr.else_pattern_arrow_end_at;
-    after = match f_arrow(p, h, next) { #none -> next, end -> end };
-    (st with { j = after }, #none)
+    match f_arrow(p, h, next) {
+      #none -> (st with { j = next }, #none),
+      end -> (
+        st with { in_else = if !st.in_for_head then true else st.in_else, j = end },
+        #none,
+      ),
+    }
   } else { (st with { j = next }, #none) }
 }
 

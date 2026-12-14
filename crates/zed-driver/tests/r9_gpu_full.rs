@@ -445,7 +445,7 @@ main() -> int {
   oz_blk = match oz_verify_builtin(5, 2) { #targetBlocker -> true, _ -> false } && match oz_verify_builtin(2, 2) { #targetBlocker -> true, _ -> false };
   m16 = oz_moduli_for(1); g16 = oz_garner_invs(m16);
   oz_tamp = match oz_verify_table_cert(5, 1, m16.slice(0, 4), oz_garner_invs(m16.slice(0, 4)), 65536, 53, 1, 1, 1, [1], [1], [1]) { #insufficientLimbs -> true, _ -> false };
-  dot_oz = oze_certified_fp64_dot([1.5, -2.25, 4.0], [2.0, 4.0, 0.5], m16, g16, false, true, true) else #silentPrecisionDowngrade -> 0.0 else #unverifiedOzakiCert -> 0.0 else #invalidTableShape -> 0.0;
+  dot_oz = oze_certified_fp64_dot([1.5, -2.25, 4.0], [2.0, 4.0, 0.5], m16, g16, false, true, true) else #silentPrecisionDowngrade -> 0.0, #unverifiedOzakiCert -> 0.0, #invalidTableShape -> 0.0;
   dot_rej = match oze_certified_fp64_dot([1.0], [1.0], m16, g16, false, false, true) { #unverifiedOzakiCert -> true, _ -> false };
   g0 = if qf_float_encode(9, 1.0 / 0.0) == 127 && qf_float_encode(9, -1.0 / 0.0) == 255 then 1 else 0;
   z32 = loop j { initial out: [int] = []; while j < 32; out' = out.push(128); out' };
@@ -546,9 +546,9 @@ emit_live_cuda_bundle(enable_nan: int) -> Utf8String {
     tile_m: 16, tile_n: 16, tile_k: 16, pad_a: 1, pad_b: 1,
     cert_verified: verified, moduli: m16, garner_invs: g16,
   );
-  core = cu_emit_core_module(core_spec) else #invalidTileSpec -> "" else #smemLimitExceeded -> "";
+  core = cu_emit_core_module(core_spec) else #invalidTileSpec -> "", #smemLimitExceeded -> "";
   oz = cu_oz_emit_crt_gemm_f64(oz_spec)
-    else #invalidTileSpec -> "" else #unverifiedOzakiCert -> "" else #invalidOzakiTable -> "";
+    else #invalidTileSpec -> "", #unverifiedOzakiCert -> "", #invalidOzakiTable -> "";
   core ++ oz
 }
 

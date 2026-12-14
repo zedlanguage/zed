@@ -415,11 +415,11 @@
           "summary": "Chain steps that might fail without nested `if` ladders or hidden exceptions. Each failure is a named value: handle it, translate it, or pass it on — and the compiler checks that nothing slips through.",
           "highlights": [
             "A return type like `int | #outOfBounds | #divByZero` lists every way the function can fail.",
-            "Chained `else` clauses handle each failure separately — here they translate low-level failures into program-specific ones.",
+            "Multi-arm `else` clauses handle each failure separately — here they translate low-level failures into program-specific ones.",
             "Add a new failure to a function and every caller that must decide what to do is highlighted."
           ],
           "example": {
-            "code": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\nmain() -> int | #noSuchSlot | #emptySlot = {\n  divisors = [6, 0, 12];\n  slot = 0;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> #noSuchSlot\n    else #divByZero -> #emptySlot\n};",
+            "code": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\nmain() -> int | #noSuchSlot | #emptySlot = {\n  divisors = [6, 0, 12];\n  slot = 0;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> #noSuchSlot,\n         #divByZero -> #emptySlot\n};",
             "expectedOutput": "int:20",
             "expectedTypes": [
               "main: () -> int | #emptySlot | #noSuchSlot"
@@ -429,7 +429,7 @@
           "experiment": {
             "prompt": "Set `slot` to 4 (past the end of the 3-element list) and watch `#outOfBounds` turn into `#noSuchSlot`.",
             "hint": "Try `slot = 1` too — that slot holds 0, so you get `#emptySlot` instead.",
-            "tryCode": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\nmain() -> int | #noSuchSlot | #emptySlot = {\n  divisors = [6, 0, 12];\n  slot = 4;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> #noSuchSlot\n    else #divByZero -> #emptySlot\n};",
+            "tryCode": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\nmain() -> int | #noSuchSlot | #emptySlot = {\n  divisors = [6, 0, 12];\n  slot = 4;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> #noSuchSlot,\n         #divByZero -> #emptySlot\n};",
             "mode": "executable",
             "expectedOutput": "atom:#noSuchSlot"
           }

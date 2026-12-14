@@ -430,8 +430,7 @@ tls_self_check() -> int {
   ok1 = tls_self_check_framing(cap);
   s0 = TlsSession();
   bad_neg = tls_handshake_step(s0 with { phase = -1 }, 0, [1], [])
-    else #tlsUnexpectedMessage -> s0 with { phase = 99 }
-    else #tlsBadRecordMac -> s0;
+    else #tlsUnexpectedMessage -> s0 with { phase = 99 }, #tlsBadRecordMac -> s0;
   s1 = tls_step_ok(s0, 1, [1, 2, 3], [], s0);
   s2 = tls_step_ok(s1, 2, [4, 5, 6], [], s0);
   s3 = tls_step_ok(s2, 3, [], for i in 0..<32 { i + 1 }, s0);
@@ -439,8 +438,7 @@ tls_self_check() -> int {
   bmv = if fin.len() > 0 then (fin.set(0, bitXor(fin[0] else #outOfBounds -> 0, 1))
     else #outOfBounds -> []) else fin;
   bad_mac = tls_handshake_step(s3, 4, [20, 0, 0, 32], bmv)
-    else #tlsBadRecordMac -> s0 with { phase = 88 }
-    else #tlsUnexpectedMessage -> s0;
+    else #tlsBadRecordMac -> s0 with { phase = 88 }, #tlsUnexpectedMessage -> s0;
   s4 = tls_step_ok(s3, 4, [20, 0, 0, 32].concat(fin), fin, s0);
   cf = tls_finished_verify_data(s4.c_hs_secret, s4.transcript);
   s5 = tls_step_ok(s4, 5, [20, 0, 0, 32].concat(cf), cf, s0);

@@ -198,7 +198,7 @@ main() -> (int, int, int, int, bool, bool) {{
   elf2 = Bytes(127, 69, 76, 70, 0, 255, 254, 42);
   _w2 = writeFileBytes("{out2_str}", elf2) else _ -> ();
   rd2 = readBytes("{out2_str}") else _ -> Bytes();
-  miss = readBytes("{miss_str}") else #notFound -> Bytes(9) else _ -> Bytes();
+  miss = readBytes("{miss_str}") else #notFound -> Bytes(9), _ -> Bytes();
   (
     len(rd1),
     rd1[0] else _ -> -1,
@@ -219,7 +219,7 @@ main() -> (int, int, int, int, bool, bool) = {{
   local elf2 = Bytes(127, 69, 76, 70, 0, 255, 254, 42);
   local _w2 = writeFileBytes("{out2_str}", elf2) else _ -> ();
   local rd2 = readBytes("{out2_str}") else _ -> Bytes();
-  local miss = readBytes("{miss_str}") else #notFound -> Bytes(9) else _ -> Bytes();
+  local miss = readBytes("{miss_str}") else #notFound -> Bytes(9), _ -> Bytes();
   (
     len(rd1),
     rd1[0] else _ -> -1,

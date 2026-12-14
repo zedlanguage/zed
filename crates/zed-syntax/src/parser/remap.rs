@@ -151,7 +151,11 @@ impl Parser<'_> {
     fn parse_remap_out_clause(&mut self, in_head: bool) -> Option<ParsedRemapOut> {
         let wrapped = self.is_wrapped_into_paren(self.pos);
         let open_span = wrapped.then(|| self.bump().span);
-        let res = self.parse_remap_out_pattern(in_head);
+        let res = if wrapped {
+            self.with_delim_match_arm(|this| this.parse_remap_out_pattern(in_head))
+        } else {
+            self.parse_remap_out_pattern(in_head)
+        };
         if let Some(os) = open_span {
             self.expect_close("(", os, TokenKind::RParen);
         }
@@ -229,25 +233,28 @@ impl Parser<'_> {
 
     fn parse_labeled_tuple_keys(&mut self, in_head: bool) -> Option<Vec<RemapOutLevel>> {
         let open_span = self.bump().span;
-        let mut keys = Vec::new();
-        while !self.at(TokenKind::RParen) && !self.at_eof() {
-            let start = self.current().span;
-            let label = if let TokenKind::Ident(lbl) = self.peek()
-                && self.peek_at(1) == TokenKind::Colon
-            {
-                self.bump();
-                self.bump();
-                Some(lbl)
-            } else {
-                None
-            };
-            let expr = self.parse_pratt(BP_REDUCE + 1, in_head);
-            let span = start.merge(self.prev_span());
-            keys.push(RemapOutLevel { label, expr, span });
-            if self.eat(TokenKind::Comma).is_none() {
-                break;
+        let keys = self.with_delim_match_arm(|this| {
+            let mut keys = Vec::new();
+            while !this.at(TokenKind::RParen) && !this.at_eof() {
+                let start = this.current().span;
+                let label = if let TokenKind::Ident(lbl) = this.peek()
+                    && this.peek_at(1) == TokenKind::Colon
+                {
+                    this.bump();
+                    this.bump();
+                    Some(lbl)
+                } else {
+                    None
+                };
+                let expr = this.parse_pratt(BP_REDUCE + 1, in_head);
+                let span = start.merge(this.prev_span());
+                keys.push(RemapOutLevel { label, expr, span });
+                if this.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
             }
-        }
+            keys
+        });
         self.expect_close("(", open_span, TokenKind::RParen);
         (keys.len() >= 2).then_some(keys)
     }

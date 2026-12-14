@@ -182,6 +182,16 @@ pub(crate) const RULES_PART3: &[RuleExplain] = &[
         typical_safety: PRES,
     },
     RuleExplain {
+        code: "E_SYNTAX_CHAINED_ELSE",
+        title: "Chained `else ... else ...` failure clauses on a single expression",
+        severity: ERR,
+        summary: "Only one `else` clause is allowed per expression; combine multiple failure-atom arms into a single `else` separated by commas (`else #a -> ..., #b -> ...`) or enclosed in braces (`else { #a -> ..., #b -> ... }`).",
+        spec_ref: SPEC_GRAMMAR_3,
+        bad_example: "f(x: int) -> int = g(x) else #a -> 1 else #b -> 2;",
+        good_example: "f(x: int) -> int = g(x) else #a -> 1, #b -> 2;",
+        typical_safety: FMT,
+    },
+    RuleExplain {
         code: "E_SYN_BARE_ELSE",
         title: "Bare `else` failure handler without explicit pattern",
         severity: ERR,

@@ -61,7 +61,9 @@ local fmt_run(f_init: Fmt) -> Utf8String {
           #indent(level) -> if level > 0 then f1 with {
             chunks = f1.chunks.push(repeat_spaces(level * 2)),
           } else f1,
-          #expr(e) -> fmt_flush_pending(fmt_expand_expr(f1, e.id, e.min_prec, e.ind, e.in_head)),
+          #expr(e) -> fmt_flush_pending(
+            fmt_expand_expr(f1, e.id, e.min_prec, e.ind, e.in_head, e.in_match_arm),
+          ),
           #ty(t) -> fmt_flush_pending(fmt_expand_ty(f1, t.id, t.min_prec)),
           #pat(pid) -> fmt_flush_pending(fmt_expand_pat(f1, pid)),
           #stmt(st) -> fmt_flush_pending(fmt_expand_stmt(f1, st.id, st.ind)),

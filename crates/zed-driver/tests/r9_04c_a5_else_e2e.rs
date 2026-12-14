@@ -27,7 +27,7 @@ may_pay(k: int) -> int | #err(Utf8String) | #arr([int]) | #other =
     else { k * 10 };
 
 catch_chain(k: int) -> int =
-    may_pay(k) else #other -> 77 else _ -> 99;
+    may_pay(k) else #other -> 77, _ -> 99;
 
 catch_if_fail(flag: bool, d: int) -> int =
     if flag { 20 div d } else { 5 } else _ -> -1;
@@ -50,7 +50,7 @@ may_pay(k: int) -> int | #err(Utf8String) | #arr([int]) | #other =
     else { k * 10 };
 
 catch_chain(k: int) -> int =
-    may_pay(k) else #other -> 77 else _ -> 99;
+    may_pay(k) else #other -> 77, _ -> 99;
 
 catch_if_fail(flag: bool, d: int) -> int =
     if flag { 20 div d } else { 5 } else _ -> -1;

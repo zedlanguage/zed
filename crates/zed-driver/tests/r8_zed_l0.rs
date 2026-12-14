@@ -378,7 +378,7 @@ main() -> int = {
     no_inv = match mod_inv(6, 9) { #noInverse -> true, _ -> false };
     c_ok = crt(2, 3, 3, 5) else #incompatibleModuli -> CrtResult(rem: -1, modulus: 0);
     c_bad = match crt(1, 6, 2, 9) { #incompatibleModuli -> true, _ -> false };
-    pm = pow_mod(3, 13, 1000) else #divByZero -> -1 else #negativeExponent -> -2;
+    pm = pow_mod(3, 13, 1000) else #divByZero -> -1, #negativeExponent -> -2;
     pm_neg = match pow_mod(3, -1, 7) { #negativeExponent -> true, _ -> false };
 
     // 3. Exact canonical Rat arithmetic + #divByZero

@@ -111,8 +111,8 @@ fn defect_3_flat_multi_arm_else_and_exact_match_guards_and_patterns() -> TestRes
 may_a(flag: bool) -> int | #a = if flag { #a } else { 1 };
 handle_chain(flag: bool) -> int | #b =
     may_a(flag)
-        else #a -> #b
-        else #b -> 99;
+        else #a -> #b,
+          #b -> 99;
 
 classify_guard(n: int) -> int = match n {
     x where x > 10 -> x * 2,
@@ -377,7 +377,7 @@ edge_host(cap: int) -> int = {
     p_len = len(x);
     t1 = add_pair_k(top_k:, n: 1);
     t2 = add_pair_k(top_k:, n: 2);
-    dup = may_pair(false) else #a -> 10 else #pair(p) -> 0;
+    dup = may_pair(false) else #a -> 10, #pair(p) -> 0;
     f = (n: int) -> match n {
         (0 | 1) -> cap,
         v where v > cap -> v + cap,

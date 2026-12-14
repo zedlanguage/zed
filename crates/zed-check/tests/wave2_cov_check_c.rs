@@ -583,7 +583,7 @@ main(x: Any) -> bool {
     // - duplicate `else` tag (`L45`), bare `else ->` (`L389`), invalid `else` pat (`L65`),
     // - nested unsupported range patterns inside `else #err(...)` (`L51,L111,L344,L353,L365-366,L380`)!
     let kpat_else_cases = [
-        "fail_fn() -> int | #a | #b = #a; main() -> int = fail_fn() else #a -> 1 else #a -> 2 else -> 0;",
+        "fail_fn() -> int | #a | #b = #a; main() -> int = fail_fn() else #a -> 1, #a -> 2 else -> 0;",
         "fail_fn() -> int | #err(int) = #err(1); main() -> int = fail_fn() else #err((0..=2)) -> 1;",
         "fail_fn() -> int | #err((int, int)) = #err((1, 2)); main() -> int = fail_fn() else #err(((0..=2), 1)) -> 1;",
         "fail_fn() -> int | #err(int) = #err(1); main() -> int = fail_fn() else #err(((0..=2) | 9)) -> 1;",
