@@ -135,6 +135,13 @@ fn scalar_kind_and_bits(c: &LutConst) -> Option<(ScalarLutKind, u64)> {
     }
 }
 
+fn remap_env_vid(env_aliases: &[(ValueId, ValueId)], v: ValueId) -> ValueId {
+    env_aliases
+        .iter()
+        .find_map(|&(p, outer)| (p == v).then_some(outer))
+        .unwrap_or(v)
+}
+
 fn extract_region_const<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
@@ -155,25 +162,19 @@ fn extract_region_const<M: Module>(
     else {
         return None;
     };
-    let remap_vid = |v: ValueId| -> ValueId {
-        env_aliases
-            .iter()
-            .find_map(|&(p, outer)| (p == v).then_some(outer))
-            .unwrap_or(v)
-    };
     let (mut pre, mut post) = (Vec::new(), Vec::new());
     let push_outer = |ops: &[RcOp], dst: &mut Vec<RcOp>| -> bool {
         ops.iter().all(|&op| match op {
             RcOp::Dup(v)
                 if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid) =>
             {
-                dst.push(RcOp::Dup(remap_vid(v)));
+                dst.push(RcOp::Dup(remap_env_vid(env_aliases, v)));
                 true
             }
             RcOp::Drop(v)
                 if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid) =>
             {
-                dst.push(RcOp::Drop(remap_vid(v)));
+                dst.push(RcOp::Drop(remap_env_vid(env_aliases, v)));
                 true
             }
             _ => false,
@@ -417,12 +418,20 @@ pub(super) fn try_emit_rodata_lut<M: Module>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ConstScalar, LutConst, ScalarLutKind, const_scalar_to_lut, lut_const_to_word,
-        scalar_kind_and_bits,
+        ConstScalar, LutConst, ScalarLutKind, ValueId, const_scalar_to_lut, lut_const_to_word,
+        remap_env_vid, scalar_kind_and_bits,
     };
 
     #[test]
     fn lut_scalar_and_word_conversions_cover_all_variants() {
+        assert_eq!(
+            remap_env_vid(&[(ValueId(3), ValueId(9))], ValueId(3)),
+            ValueId(9)
+        );
+        assert_eq!(
+            remap_env_vid(&[(ValueId(3), ValueId(9))], ValueId(4)),
+            ValueId(4)
+        );
         assert_eq!(const_scalar_to_lut(ConstScalar::Unit), None);
         assert_eq!(const_scalar_to_lut(ConstScalar::F64Bits(0)), None);
         assert_eq!(
