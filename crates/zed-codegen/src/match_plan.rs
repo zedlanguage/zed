@@ -53,6 +53,7 @@ pub(crate) struct SwitchArm {
     pub keys: Vec<i64>,
     pub then_rid: RegionId,
     pub fwd_vids: Vec<ValueId>,
+    pub env_aliases: Vec<(ValueId, ValueId)>,
     pub prefix_rc: Vec<RcOp>,
     pub suffix_rc: Vec<RcOp>,
 }
@@ -63,6 +64,7 @@ pub(crate) struct SwitchPlan {
     pub arms: Vec<SwitchArm>,
     pub default_rid: RegionId,
     pub default_fwd_vids: Vec<ValueId>,
+    pub default_env_aliases: Vec<(ValueId, ValueId)>,
     pub default_prefix_rc: Vec<RcOp>,
     pub default_suffix_rc: Vec<RcOp>,
     pub root_pred_nodes: FastHashSet<NodeId>,
@@ -129,10 +131,12 @@ pub(super) fn collect_switch_chain_with(
     }
     let mut total_keys = first.keys.len();
     let mut cur_fwd: Vec<ValueId> = root_fwd.to_vec();
+    let mut accum_aliases: Vec<(ValueId, ValueId)> = Vec::new();
     let mut arms = vec![SwitchArm {
         keys: first.keys,
         then_rid: then0,
         fwd_vids: cur_fwd.clone(),
+        env_aliases: Vec::new(),
         prefix_rc: Vec::new(),
         suffix_rc: Vec::new(),
     }];
@@ -150,6 +154,7 @@ pub(super) fn collect_switch_chain_with(
         {
             break;
         }
+        skip::append_else_alias_pairs(ctx.zir, cur_else, &aliases, &mut accum_aliases);
         total_keys = total_keys.saturating_add(step.keys.len());
         accum_pre.extend_from_slice(&step.pre_rc);
         let mut next_suf = step.suf_rc;
@@ -160,6 +165,7 @@ pub(super) fn collect_switch_chain_with(
             keys: step.keys,
             then_rid: step.then_rid,
             fwd_vids: cur_fwd.clone(),
+            env_aliases: accum_aliases.clone(),
             prefix_rc: accum_pre.clone(),
             suffix_rc: accum_suf.clone(),
         });
@@ -175,6 +181,7 @@ pub(super) fn collect_switch_chain_with(
         arms,
         default_rid: cur_else,
         default_fwd_vids: cur_fwd,
+        default_env_aliases: accum_aliases,
         default_prefix_rc: accum_pre,
         default_suffix_rc: accum_suf,
         root_pred_nodes: first.pred_nodes,
@@ -322,6 +329,31 @@ fn analyze_switch_pred(
     })
 }
 
+fn peel_close_guards<'a>(
+    ctx: &'a SwitchAnalysisCtx<'_>,
+    region: RegionId,
+    nid: NodeId,
+    kind: NodeKind,
+    inputs: &'a [ValueId],
+) -> Option<(NodeKind, &'a [ValueId], Vec<NodeId>)> {
+    let zir = ctx.zir;
+    let (mut cur_kind, mut cur_inputs, mut nodes) = (kind, inputs, vec![nid]);
+    while let NodeKind::Gamma { branches } = cur_kind
+        && cur_inputs.len() == 1
+    {
+        let tag_p = range::unwrap_close_guard(ctx, branches, cur_inputs[0])?;
+        let next_nid = zir
+            .values
+            .get(tag_p)
+            .filter(|val| val.region == region)
+            .and_then(def_node_of)?;
+        cur_kind = zir.nodes.get(next_nid).map_or(NodeKind::Return, |n| n.kind);
+        cur_inputs = zir.node_inputs(next_nid).unwrap_or(&[]);
+        nodes.push(next_nid);
+    }
+    Some((cur_kind, cur_inputs, nodes))
+}
+
 fn analyze_leaf_pred(
     ctx: &SwitchAnalysisCtx<'_>,
     region: RegionId,
@@ -332,35 +364,14 @@ fn analyze_leaf_pred(
     aliases: &FastHashMap<ValueId, ValueId>,
 ) -> Option<(ScrutineeSource, SwitchKind, Vec<i64>, Vec<NodeId>)> {
     let zir = ctx.zir;
-    let mut cur_nid = nid;
-    let mut cur_kind = kind;
-    let mut cur_inputs = inputs;
-    let mut nodes = vec![cur_nid];
-    while let NodeKind::Gamma { branches } = cur_kind
-        && cur_inputs.len() == 1
-    {
-        let tag_p = range::unwrap_close_guard(ctx, branches, cur_inputs[0])?;
-        cur_nid = zir
-            .values
-            .get(tag_p)
-            .filter(|val| val.region == region)
-            .and_then(def_node_of)?;
-        cur_kind = zir.nodes.get(cur_nid).map_or(NodeKind::Return, |n| n.kind);
-        cur_inputs = zir.node_inputs(cur_nid).unwrap_or(&[]);
-        nodes.push(cur_nid);
-    }
+    let (cur_kind, cur_inputs, mut nodes) = peel_close_guards(ctx, region, nid, kind, inputs)?;
     match cur_kind {
         NodeKind::Prim(PrimOp::AtomIs(sym)) if cur_inputs.len() == 1 => {
-            let scrut = resolve_scrutinee(
-                zir,
-                region,
-                aliases
-                    .get(&cur_inputs[0])
-                    .copied()
-                    .unwrap_or(cur_inputs[0]),
-                is_root,
-                &mut nodes,
-            )?;
+            let s0 = aliases
+                .get(&cur_inputs[0])
+                .copied()
+                .unwrap_or(cur_inputs[0]);
+            let scrut = resolve_scrutinee(zir, region, s0, is_root, &mut nodes)?;
             Some((scrut, SwitchKind::Atom, vec![i64::from(sym.0)], nodes))
         }
         NodeKind::Prim(PrimOp::Eq) if cur_inputs.len() == 2 => {
@@ -372,16 +383,9 @@ fn analyze_leaf_pred(
                 (None, Some((cn, k))) => (cur_inputs[1], cn, k),
                 (None, None) => return None,
             };
-            if let Some(cn) = c_vid {
-                nodes.push(cn);
-            }
-            let scrut = resolve_scrutinee(
-                zir,
-                region,
-                aliases.get(&scrut_vid).copied().unwrap_or(scrut_vid),
-                is_root,
-                &mut nodes,
-            )?;
+            nodes.extend(c_vid);
+            let s0 = aliases.get(&scrut_vid).copied().unwrap_or(scrut_vid);
+            let scrut = resolve_scrutinee(zir, region, s0, is_root, &mut nodes)?;
             Some((scrut, SwitchKind::Int, vec![k], nodes))
         }
         NodeKind::Prim(PrimOp::And) if cur_inputs.len() == 2 => {
@@ -391,6 +395,7 @@ fn analyze_leaf_pred(
                 cur_inputs[0],
                 cur_inputs[1],
                 is_root,
+                aliases,
                 &mut nodes,
             )?;
             Some((scrut, SwitchKind::Int, keys, nodes))
@@ -402,6 +407,7 @@ fn analyze_leaf_pred(
                 cur_inputs[0],
                 cur_inputs[1],
                 is_root,
+                aliases,
                 &mut nodes,
             )?;
             Some((scrut, SwitchKind::Int, keys, nodes))

@@ -116,6 +116,21 @@ pub(super) fn bind_else_aliases(
     true
 }
 
+pub(super) fn append_else_alias_pairs(
+    zir: &ZirModule,
+    rid: RegionId,
+    aliases: &FastHashMap<ValueId, ValueId>,
+    out: &mut Vec<(ValueId, ValueId)>,
+) {
+    if let Some(reg) = zir.regions.get(rid) {
+        for &p in &reg.params {
+            if let Some(&outer) = aliases.get(&p) {
+                out.push((p, outer));
+            }
+        }
+    }
+}
+
 pub(super) fn resolve_forwarded_inputs(
     zir: &ZirModule,
     rid: RegionId,

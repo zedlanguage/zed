@@ -10,7 +10,7 @@ use cranelift_module::Module;
 use zed_hash::FastHashMap;
 use zed_num::CANON_F32_NAN_BITS;
 use zed_rt::{CANON_NAN_BITS, tag};
-use zed_zir::{ConstVal, NodeKind, RcOp, RegionId, ValueOrigin};
+use zed_zir::{ConstVal, NodeKind, RcOp, RegionId, ValueId, ValueOrigin};
 
 use crate::abi_map::ValRepr;
 use crate::match_plan::SwitchPlan;
@@ -138,6 +138,7 @@ fn scalar_kind_and_bits(c: &LutConst) -> Option<(ScalarLutKind, u64)> {
 fn extract_region_const<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
+    env_aliases: &[(ValueId, ValueId)],
     arm_pre: &[RcOp],
     arm_post: &[RcOp],
 ) -> Option<(LutConst, Vec<RcOp>, Vec<RcOp>)> {
@@ -154,18 +155,28 @@ fn extract_region_const<M: Module>(
     else {
         return None;
     };
+    let remap_vid = |v: ValueId| -> ValueId {
+        env_aliases
+            .iter()
+            .find_map(|&(p, outer)| (p == v).then_some(outer))
+            .unwrap_or(v)
+    };
     let (mut pre, mut post) = (Vec::new(), Vec::new());
     let push_outer = |ops: &[RcOp], dst: &mut Vec<RcOp>| -> bool {
-        ops.iter().all(|&op| {
-            let ok = matches!(
-                op,
-                RcOp::Dup(v) | RcOp::Drop(v)
-                    if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid)
-            );
-            if ok {
-                dst.push(op);
+        ops.iter().all(|&op| match op {
+            RcOp::Dup(v)
+                if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid) =>
+            {
+                dst.push(RcOp::Dup(remap_vid(v)));
+                true
             }
-            ok
+            RcOp::Drop(v)
+                if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid) =>
+            {
+                dst.push(RcOp::Drop(remap_vid(v)));
+                true
+            }
+            _ => false,
         })
     };
     if !push_outer(arm_pre, &mut pre)
@@ -357,6 +368,7 @@ pub(super) fn prepare_lut<M: Module>(
     let (def_c, def_pre, def_post) = extract_region_const(
         fl,
         plan.default_rid,
+        &plan.default_env_aliases,
         &plan.default_prefix_rc,
         &plan.default_suffix_rc,
     )?;
@@ -369,8 +381,13 @@ pub(super) fn prepare_lut<M: Module>(
             continue;
         }
         let arm = &plan.arms[idx];
-        let (c, pre, post) =
-            extract_region_const(fl, arm.then_rid, &arm.prefix_rc, &arm.suffix_rc)?;
+        let (c, pre, post) = extract_region_const(
+            fl,
+            arm.then_rid,
+            &arm.env_aliases,
+            &arm.prefix_rc,
+            &arm.suffix_rc,
+        )?;
         if pre != def_pre || post != def_post {
             return None;
         }

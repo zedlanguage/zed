@@ -17,7 +17,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use zed_rt::tag;
 use zed_zir::{ModuleRcPlan, RegionId, ValueId, ZirModule};
 
-use crate::abi_map::{AtomTable, SsaVal, ValRepr};
+use crate::abi_map::{AtomTable, SsaVal, ValRepr, convert_repr};
 use crate::match_plan::{
     ScrutineeSource, SwitchAnalysisCtx, SwitchArm, SwitchKind, collect_switch_chain,
 };
@@ -199,6 +199,7 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
             blk,
             arm.then_rid,
             &arm.fwd_vids,
+            &arm.env_aliases,
             &arm.prefix_rc,
             &arm.suffix_rc,
             &mut merge_blk,
@@ -212,6 +213,7 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
         default_blk,
         plan.default_rid,
         &plan.default_fwd_vids,
+        &plan.default_env_aliases,
         &plan.default_prefix_rc,
         &plan.default_suffix_rc,
         &mut merge_blk,
@@ -226,6 +228,17 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
     )?))
 }
 
+fn bind_peeled_env_aliases<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    env_aliases: &[(ValueId, ValueId)],
+) {
+    for &(param_vid, outer_vid) in env_aliases {
+        let ov = fl.val(outer_vid);
+        let cv = convert_repr(&mut fl.builder, ov, fl.mctx.opt.repr(param_vid));
+        fl.set_val(param_vid, cv);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "lowers one collapsed switch arm with prefix/suffix RC ops and optional tail-jump cleanup"
@@ -235,6 +248,7 @@ fn emit_switch_arm_block<M: Module>(
     blk: Block,
     rid: RegionId,
     fwd_vids: &[ValueId],
+    env_aliases: &[(ValueId, ValueId)],
     prefix_rc: &[zed_zir::RcOp],
     suffix_rc: &[zed_zir::RcOp],
     merge_blk: &mut Option<Block>,
@@ -246,6 +260,7 @@ fn emit_switch_arm_block<M: Module>(
     fl.rc_ledger.push_scope();
     fl.rc_ledger.apply_rc_ops(fl.mctx.rc, rid, prefix_rc);
     emit_rc_ops(fl, rid, prefix_rc, None);
+    bind_peeled_env_aliases(fl, env_aliases);
     let fwd_vals = fl.vals(fwd_vids);
     bind_region_params(fl, rid, &fwd_vals);
     if in_tail {
