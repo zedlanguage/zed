@@ -150,8 +150,9 @@ fn find_flat_body_tail_node(
     body: RegionId,
     outputs: &[ValueId],
 ) -> Option<(Vec<NodeId>, NodeId, FusedKind)> {
-    let reg = ctx.zir.regions.get(body)?;
-    let rplan = ctx.rc.region(body)?;
+    let (Some(reg), Some(rplan)) = (ctx.zir.regions.get(body), ctx.rc.region(body)) else {
+        return None;
+    };
     if outputs.len() != 1
         || reg.results.len() != 1
         || !ctx.rc.region_refills(body).is_empty()
@@ -374,7 +375,9 @@ fn emit_fused_set<M: Module>(
 }
 
 fn trivial_select_branch_result(ctx: AnalysisCtx<'_>, rid: RegionId) -> Option<ValueId> {
-    let (reg, rplan) = (ctx.zir.regions.get(rid)?, ctx.rc.region(rid)?);
+    let (Some(reg), Some(rplan)) = (ctx.zir.regions.get(rid), ctx.rc.region(rid)) else {
+        return None;
+    };
     if reg.results.len() != 1
         || !rplan.entry_ops.is_empty()
         || !rplan.exit_ops.is_empty()
