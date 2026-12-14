@@ -163,9 +163,9 @@ fn propagate_region(
             NodeKind::Gamma { branches } => {
                 let brs = module.gamma_branches(branches).unwrap_or(&[]);
                 let fwd = &inputs[1.min(inputs.len())..];
-                changed |=
-                    propagate_branch_set(module, brs, fwd, outputs, in_crypto, bounds, arr_bounds)
-                        | refine_min_gamma_output(module, node.kind, inputs, outputs, bounds);
+                changed |= propagate_branch_set(
+                    module, brs, fwd, outputs, in_crypto, bounds, arr_bounds, false,
+                ) | refine_min_gamma_output(module, node.kind, inputs, outputs, bounds);
             }
             NodeKind::ElseHandle {
                 body,
@@ -173,21 +173,17 @@ fn propagate_region(
                 default_arm,
             } => {
                 let mut regs: Vec<RegionId> = vec![body];
-                for arm in module.else_arms(arms).unwrap_or(&[]) {
-                    regs.push(arm.handler);
-                }
+                regs.extend(
+                    module
+                        .else_arms(arms)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|a| a.handler),
+                );
                 regs.extend(default_arm);
-                for (idx, &r) in regs.iter().enumerate() {
-                    if !in_crypto[r.index()] {
-                        let off = usize::from(idx > 0);
-                        changed |= forward_params_at(module, r, off, inputs, bounds);
-                        if off == 0 {
-                            changed |= forward_arr_params(module, r, inputs, arr_bounds);
-                        }
-                    }
-                }
-                changed |= join_branch_outputs(module, &regs, outputs, bounds);
-                changed |= join_arr_branch_outputs(module, &regs, outputs, arr_bounds);
+                changed |= propagate_branch_set(
+                    module, &regs, inputs, outputs, in_crypto, bounds, arr_bounds, true,
+                );
             }
             NodeKind::Theta { body } if !in_crypto[body.index()] => {
                 if count_thetas {
@@ -203,6 +199,10 @@ fn propagate_region(
     changed
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "branch-set propagation threads module, regions, inputs/outputs, crypto mask, and interval tables"
+)]
 fn propagate_branch_set(
     module: &ZirModule,
     regs: &[RegionId],
@@ -211,12 +211,16 @@ fn propagate_branch_set(
     in_crypto: &[bool],
     bounds: &mut [Option<(i128, i128)>],
     arr_bounds: &mut [Option<ArrElemIv>],
+    else_handlers_shift: bool,
 ) -> bool {
     let mut changed = false;
-    for &r in regs {
+    for (idx, &r) in regs.iter().enumerate() {
         if !in_crypto[r.index()] {
-            changed |= forward_params_at(module, r, 0, fwd, bounds);
-            changed |= forward_arr_params(module, r, fwd, arr_bounds);
+            let off = usize::from(else_handlers_shift && idx > 0);
+            changed |= forward_params_at(module, r, off, fwd, bounds);
+            if off == 0 {
+                changed |= forward_arr_params(module, r, fwd, arr_bounds);
+            }
         }
     }
     changed |= join_branch_outputs(module, regs, outputs, bounds);
