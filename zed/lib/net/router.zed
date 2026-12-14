@@ -156,55 +156,82 @@ router_add(r: Router, method: int[0..=7], pattern: Utf8String, handler_id: int) 
   Router(nodes: rt_set_node(walk.nodes, walk.cur, leaf with { handlers = nh }))
 }
 
-/// Matches [method] and URL [path] in router [r], capturing `:param` and `*wildcard` segments.
-router_match(r: Router, method: int[0..=7], path: [int]) -> RouteMatch | #notFound | #methodNotAllowed {
-  segs = rt_split_path(path);
-  walk = loop i {
-    initial .cur = 0;
-    initial .params: [RouteParam] = [];
-    initial .wild: [int] = [];
-    initial .done = false;
-    initial .missed = false;
-    while i < segs.len && !done && !missed;
+/// Resolves handler at [leaf] for [method], returning `#methodNotAllowed` if only another method matches.
+local rt_leaf_match(leaf: RouteNode, method: int[0..=7], params: [RouteParam], wild: [int]) -> RouteMatch
+  | #notFound
+  | #methodNotAllowed {
+  h_exact = leaf.handlers[method] else #outOfBounds -> -1;
+  h_any = leaf.handlers[7] else #outOfBounds -> -1;
+  hid = if h_exact >= 0 then h_exact else h_any;
+  if hid >= 0 { RouteMatch(handler_id: hid, params:, wildcard: wild) } else {
+    has_other = loop k {
+      initial .any = false;
+      while k < leaf.handlers.len && !any;
+      any' = (leaf.handlers[k] else #outOfBounds -> -1) >= 0;
+    }.any;
+    if has_other then #methodNotAllowed else #notFound
+  }
+}
+
+/// Recursively matches [segs] from index [i] with backtracking from static -> `:param` -> `*wildcard`.
+local rt_match_from(
+  nodes: [RouteNode],
+  cur: int,
+  segs: [[int]],
+  i: int,
+  params: [RouteParam],
+  method: int[0..=7],
+) -> RouteMatch | #notFound | #methodNotAllowed {
+  nd = nodes[cur] else #outOfBounds -> RouteNode();
+  if i >= segs.len { rt_leaf_match(nd, method, params, []) } else {
     seg: [int] = segs[i] else #outOfBounds -> [];
-    hit = rt_find_child(r.nodes, cur, seg);
-    nd = r.nodes[cur] else #outOfBounds -> RouteNode();
-    if hit >= 0 {
-      cur' = hit;
-    } else if nd.param_child >= 0 {
-      pc = r.nodes[nd.param_child] else #outOfBounds -> RouteNode();
-      params' = params.push(RouteParam(name: pc.param_name, value: seg));
-      cur' = nd.param_child;
-    } else if nd.wild_child >= 0 {
-      rest = loop j {
-        initial .acc: [int] = [];
-        while i + j < segs.len;
-        s: [int] = segs[i + j] else #outOfBounds -> [];
-        a1 = if j > 0 then acc.push(47) else acc;
-        acc' = http_append_bytes(a1, s);
-      }.acc;
-      wild' = rest;
-      cur' = nd.wild_child;
-      done' = true;
-    } else {
-      missed' = true;
-    };
-  };
-  if walk.missed { #notFound } else {
-    leaf = r.nodes[walk.cur] else #outOfBounds -> RouteNode();
-    h_exact = leaf.handlers[method] else #outOfBounds -> -1;
-    h_any = leaf.handlers[7] else #outOfBounds -> -1;
-    hid = if h_exact >= 0 then h_exact else h_any;
-    if hid >= 0 { RouteMatch(handler_id: hid, params: walk.params, wildcard: walk.wild) } else {
-      has_other = loop k {
-        initial .any = false;
-        while k < leaf.handlers.len && !any;
-        any' = (leaf.handlers[k] else #outOfBounds -> -1) >= 0;
-      }.any;
-      if has_other then #methodNotAllowed else #notFound
+    hit = rt_find_child(nodes, cur, seg);
+    res_static = if hit >= 0 then rt_match_from(nodes, hit, segs, i + 1, params, method) else #notFound;
+    match res_static {
+      (#notFound | #methodNotAllowed) -> {
+        res_param = if nd.param_child >= 0 {
+          pc = nodes[nd.param_child] else #outOfBounds -> RouteNode();
+          rt_match_from(
+            nodes,
+            nd.param_child,
+            segs,
+            i + 1,
+            params.push(RouteParam(name: pc.param_name, value: seg)),
+            method,
+          )
+        } else { #notFound };
+        match res_param {
+          (#notFound | #methodNotAllowed) -> {
+            res_wild = if nd.wild_child >= 0 {
+              rest = loop j {
+                initial .acc: [int] = [];
+                while i + j < segs.len;
+                s: [int] = segs[i + j] else #outOfBounds -> [];
+                a1 = if j > 0 then acc.push(47) else acc;
+                acc' = http_append_bytes(a1, s);
+              }.acc;
+              wn = nodes[nd.wild_child] else #outOfBounds -> RouteNode();
+              rt_leaf_match(wn, method, params, rest)
+            } else { #notFound };
+            match res_wild {
+              (#notFound | #methodNotAllowed) -> if res_static is #methodNotAllowed
+                || res_param is #methodNotAllowed
+                || res_wild is #methodNotAllowed then #methodNotAllowed else #notFound,
+              m -> m,
+            }
+          },
+          m -> m,
+        }
+      },
+      m -> m,
     }
   }
 }
+
+/// Matches [method] and URL [path] in router [r], capturing `:param` and `*wildcard` segments.
+router_match(r: Router, method: int[0..=7], path: [int]) -> RouteMatch
+  | #notFound
+  | #methodNotAllowed = rt_match_from(r.nodes, 0, rt_split_path(path), 0, [], method);
 
 /// Normalizes and confines static relative path [raw_rel], rejecting traversal (`..`, `\`, NUL, `:`).
 static_confine_path(raw_rel: [int]) -> [int] | #forbidden {
