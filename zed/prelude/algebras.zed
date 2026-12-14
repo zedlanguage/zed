@@ -77,9 +77,9 @@ local alg_tau_r(ax: f64, s: f64, t: f64) -> f64 {
 }
 
 local alg_wrap_pi(x: f64) -> f64 {
-  if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 { 0.0 / 0.0 } else {
+  if x != x || fabs(x) == 1.0 / 0.0 { 0.0 / 0.0 } else if fabs(x) <= 3.141592653589793 { x } else {
     t = 6.283185307179586;
-    rem = if fabs(x) <= 3.141592653589793 then fabs(x) else alg_tau_r(fabs(x), alg_tau_s(fabs(x), t), t);
+    rem = alg_tau_r(fabs(x), alg_tau_s(fabs(x), t), t);
     r = if rem > 3.141592653589793 then rem - t else rem;
     if x < 0.0 then -r else r
   }

@@ -97,26 +97,25 @@ fn alg_wrap_pi(x: f64) -> f64 {
         return f64::NAN;
     }
     let ax = x.abs();
-    let rem = if ax <= PI {
-        ax
-    } else {
-        let mut s = TAU;
-        while s <= ax * 0.5 {
-            s *= 2.0;
+    if ax <= PI {
+        return x;
+    }
+    let mut s = TAU;
+    while s <= ax * 0.5 {
+        s *= 2.0;
+    }
+    let mut cur = ax;
+    let rem = loop {
+        if cur < TAU {
+            break cur;
         }
-        let mut cur = ax;
-        loop {
-            if cur < TAU {
-                break cur;
-            }
-            if s < TAU || (cur >= s && cur - s == cur) {
-                break 0.0;
-            }
-            if cur >= s {
-                cur -= s;
-            }
-            s *= 0.5;
+        if s < TAU || (cur >= s && cur - s == cur) {
+            break 0.0;
         }
+        if cur >= s {
+            cur -= s;
+        }
+        s *= 0.5;
     };
     let r = if rem > PI { rem - TAU } else { rem };
     if x < 0.0 { -r } else { r }
@@ -268,6 +267,8 @@ mod tests {
             let c = zed_rt_math_cos_f64(ang);
             assert!(s.is_finite() && c.is_finite());
         }
+        assert_eq!(zed_rt_math_sin_f64(-0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(zed_rt_math_sin_f64(0.0).to_bits(), 0.0_f64.to_bits());
         assert!(zed_rt_math_sin_f64(f64::NAN).is_nan());
         assert!(zed_rt_math_sin_f64(f64::INFINITY).is_nan());
         assert!(zed_rt_math_cos_f64(f64::NEG_INFINITY).is_nan());

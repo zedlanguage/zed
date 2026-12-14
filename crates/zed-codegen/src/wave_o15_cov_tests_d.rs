@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 
 use zed_intern::{Interner, SymId};
-use zed_num::CanonF64;
+use zed_num::{CanonF64, Int};
 use zed_rt::{DEFAULT_STACK_LIMIT, ObjTag, OwnedWord, RtContext};
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, ElseArm, EmptyLevelPolicy, FuncId, IdSpan, KeyPath,
-    LineageTransform, ModuleBuilder, ModuleRcPlan, NodeId, NodeKind, NodeRemapInfo,
-    OriginDescriptor, ParBoolOp, ParamSpec, PrimOp, RegionId, RegionKind, ValueKeyPath, ZirModule,
-    ZirRemapOp, ZirType, plan_module_rc,
+    ApplyTarget, ConstVal, DomainSummary, EdgeFact, ElseArm, EmptyLevelPolicy, FuncId, IdSpan,
+    IntInterval, KeyPath, LineageTransform, ModuleBuilder, ModuleRcPlan, NodeId, NodeKind,
+    NodeRemapInfo, OriginDescriptor, ParBoolOp, ParamSpec, PrimOp, RegionId, RegionKind,
+    ValueKeyPath, ZirModule, ZirRemapOp, ZirType, plan_module_rc,
 };
 
 use crate::leaf_inline::{has_eligible_leaf_calls, inline_small_leaf_calls};
@@ -26,6 +26,13 @@ fn ef(k: u8) -> EdgeFact {
         5 => EdgeFact::typed(ZirType::Array(Box::new(ZirType::F64))),
         6 => EdgeFact::typed(ZirType::Array(Box::new(ZirType::Bool))),
         7 => EdgeFact::typed(ZirType::Atom(None)),
+        8 => EdgeFact {
+            domain: Some(DomainSummary {
+                interval: Some(IntInterval::closed(Int::from(0i64), Int::from(100i64))),
+                ..DomainSummary::default()
+            }),
+            ..EdgeFact::typed(ZirType::Int)
+        },
         _ => EdgeFact::default(),
     }
 }
@@ -389,9 +396,9 @@ fn compile_push_induction_rejections() -> TestRes {
     let mut mb = ModuleBuilder::new();
     let (fid, r, ps) = mb.begin_function(it.intern("push_rejects"), &pspecs(&[3, 3]), true, sp)?;
     mb.set_entry(fid);
-    let (_, c0) = mb.emit_const(r, ConstVal::Int(0.into()), ef(0), sp)?;
-    let (_, c1) = mb.emit_const(r, ConstVal::Int(1.into()), ef(0), sp)?;
-    let (_, c2) = mb.emit_const(r, ConstVal::Int(2.into()), ef(0), sp)?;
+    let (_, c0) = mb.emit_const(r, ConstVal::Int(0.into()), ef(8), sp)?;
+    let (_, c1) = mb.emit_const(r, ConstVal::Int(1.into()), ef(8), sp)?;
+    let (_, c2) = mb.emit_const(r, ConstVal::Int(2.into()), ef(8), sp)?;
     for (k, step, bnd, iv0) in [(3, c1, c2, ps[0]), (0, c1, ps[1], c0), (0, c2, c2, c0)] {
         let (tb, t) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[k]))?;
         let (_, nxt) = mb.emit_prim(tb, PrimOp::Add, &[t[0], step], ef(k), sp)?;
@@ -399,11 +406,11 @@ fn compile_push_induction_rejections() -> TestRes {
         mb.set_region_results(tb, &[cd, nxt])?;
         let _ = mb.emit_theta(r, tb, &[iv0], &[ef(k)], sp)?;
     }
-    let (tb2, t2) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[0, 3]))?;
-    let (_, n2) = mb.emit_prim(tb2, PrimOp::Add, &[t2[0], c1], ef(0), sp)?;
+    let (tb2, t2) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[8, 3]))?;
+    let (_, n2) = mb.emit_prim(tb2, PrimOp::Add, &[t2[0], c1], ef(8), sp)?;
     let (_, cd2) = mb.emit_prim(tb2, PrimOp::Lt, &[n2, t2[1]], ef(2), sp)?;
     mb.set_region_results(tb2, &[cd2, n2, t2[1]])?;
-    let _ = mb.emit_theta(r, tb2, &[c0, ps[1]], &[ef(0), ef(3)], sp)?;
+    let _ = mb.emit_theta(r, tb2, &[c0, ps[1]], &[ef(8), ef(3)], sp)?;
     let (tb3, t3) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[0]))?;
     let (_, n3) = mb.emit_prim(tb3, PrimOp::Sub, &[t3[0], c1], ef(0), sp)?;
     let (_, cd3) = mb.emit_prim(tb3, PrimOp::Gt, &[n3, c0], ef(2), sp)?;
@@ -432,6 +439,23 @@ fn compile_push_induction_rejections() -> TestRes {
     let (_, cd7) = mb.emit_prim(tb7, PrimOp::Lt, &[n7, c2], ef(2), sp)?;
     mb.set_region_results(tb7, &[cd7, n7, t7[1]])?;
     let _ = mb.emit_theta(r, tb7, &[c0, c1], &[ef(0), ef(0)], sp)?;
+    let (tb8, t8) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[8, 8]))?;
+    let (_, n8) = mb.emit_prim(tb8, PrimOp::Add, &[t8[0], c1], ef(8), sp)?;
+    let (_, b8) = mb.emit_prim(tb8, PrimOp::Add, &[t8[1], c1], ef(8), sp)?;
+    let (_, cd8) = mb.emit_prim(tb8, PrimOp::Lt, &[n8, t8[1]], ef(2), sp)?;
+    mb.set_region_results(tb8, &[cd8, n8, b8])?;
+    let _ = mb.emit_theta(r, tb8, &[c0, c2], &[ef(8), ef(8)], sp)?;
+    let (tb9, t9) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[8, 8]))?;
+    let (_, n9) = mb.emit_prim(tb9, PrimOp::Add, &[t9[0], c1], ef(8), sp)?;
+    let (_, cd9) = mb.emit_prim(tb9, PrimOp::Lt, &[n9, t9[1]], ef(2), sp)?;
+    mb.set_region_results(tb9, &[cd9, n9, t9[1]])?;
+    let _ = mb.emit_theta(r, tb9, &[c0, c2], &[ef(8), ef(8)], sp)?;
+    let (tb10, t10) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[8]))?;
+    let (_, n10) = mb.emit_prim(tb10, PrimOp::Add, &[t10[0], c1], ef(8), sp)?;
+    let (_, b10) = mb.emit_prim(tb10, PrimOp::Add, &[t10[0], c2], ef(8), sp)?;
+    let (_, cd10) = mb.emit_prim(tb10, PrimOp::Lt, &[n10, b10], ef(2), sp)?;
+    mb.set_region_results(tb10, &[cd10, n10])?;
+    let _ = mb.emit_theta(r, tb10, &[c0], &[ef(8)], sp)?;
     mb.set_region_results(r, &[c0])?;
     let _ = compile_jit(&mb.finish(), OptLevel::Speed, true)?;
     Ok(())

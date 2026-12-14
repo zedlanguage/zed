@@ -17,7 +17,7 @@ use zed_zir::{
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::proof_opts::ModuleOptPlan;
-use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF};
+use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, FlatElemSsa};
 use crate::ssa_lower::FuncLowerCtx;
 
 const MAX_SEED_ARRAY_LEN: usize = 4;
@@ -46,9 +46,7 @@ pub(crate) fn restore_fast_pushes<M: Module>(
     }
 }
 
-/// Preallocates small non-empty seed `ArrayMake([e0..ek])` (`1 <= k <= 4`)
-/// `Theta` loop builders and installs preheader-verified `FastPushGuard`s for
-/// single-use preallocated `FlatI64`/`FlatF64` loop builders.
+/// Preallocates small seeded `ArrayMake` `Theta` builders and installs `FastPushGuard`s.
 pub(crate) fn setup_prealloc_fast_pushes<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -69,7 +67,8 @@ pub(crate) fn setup_prealloc_fast_pushes<M: Module>(
     let Some(SsaVal::I64(iv0)) = init_vals.get(iv_idx).copied() else {
         return FastPushScope { saved: Vec::new() };
     };
-    let Some(bound_v) = resolve_bound_i64(fl, body_params, init_vals, bound_vid) else {
+    let Some(bound_v) = resolve_bound_i64(fl, body, body_params, &next_vids, init_vals, bound_vid)
+    else {
         return FastPushScope { saved: Vec::new() };
     };
     let trips = compute_trip_count(fl, iv0, bound_v, inclusive);
@@ -141,7 +140,7 @@ fn prealloc_seeded_array<M: Module>(
     for &ev in seed_elems {
         let ev_val = fl.val(ev);
         let (vt, vp) = box_to_word(&mut fl.builder, ev_val);
-        retain_seed_word(fl, vt, vp);
+        call_rc_if_heap(fl, vt, vp, fl.mctx.rt.inc_rc);
         let pc = fl
             .builder
             .ins()
@@ -150,46 +149,28 @@ fn prealloc_seeded_array<M: Module>(
         at = r[0];
         ap = r[1];
     }
-    release_old_word(fl, init_vals[slot_idx]);
+    let (ot, op) = box_to_word(&mut fl.builder, init_vals[slot_idx]);
+    call_rc_if_heap(fl, ot, op, fl.mctx.rt.dec_rc);
     init_vals[slot_idx] = SsaVal::Word(at, ap);
 }
 
-fn retain_seed_word<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vt: Value, vp: Value) {
+fn call_rc_if_heap<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    wt: Value,
+    wp: Value,
+    rc_fn_id: cranelift_module::FuncId,
+) {
     let is_heap = fl
         .builder
         .ins()
-        .icmp_imm_s(IntCC::Equal, vt, tag::HEAP_PTR as i64);
-    let inc_blk = fl.builder.create_block();
+        .icmp_imm_s(IntCC::Equal, wt, tag::HEAP_PTR as i64);
+    let rc_blk = fl.builder.create_block();
     let cont_blk = fl.builder.create_block();
-    fl.builder.ins().brif(is_heap, inc_blk, &[], cont_blk, &[]);
-    fl.builder.switch_to_block(inc_blk);
-    fl.builder.seal_block(inc_blk);
-    let inc = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.inc_rc, fl.builder.func);
-    fl.builder.ins().call(inc, &[fl.ctx_val, vt, vp]);
-    fl.builder.ins().jump(cont_blk, &[]);
-    fl.builder.switch_to_block(cont_blk);
-    fl.builder.seal_block(cont_blk);
-}
-
-fn release_old_word<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, old_val: SsaVal) {
-    let (ot, op) = box_to_word(&mut fl.builder, old_val);
-    let is_heap = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, ot, tag::HEAP_PTR as i64);
-    let drop_blk = fl.builder.create_block();
-    let cont_blk = fl.builder.create_block();
-    fl.builder.ins().brif(is_heap, drop_blk, &[], cont_blk, &[]);
-    fl.builder.switch_to_block(drop_blk);
-    fl.builder.seal_block(drop_blk);
-    let dec = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
-    fl.builder.ins().call(dec, &[fl.ctx_val, ot, op]);
+    fl.builder.ins().brif(is_heap, rc_blk, &[], cont_blk, &[]);
+    fl.builder.switch_to_block(rc_blk);
+    fl.builder.seal_block(rc_blk);
+    let callee = fl.mctx.clif.declare_func_in_func(rc_fn_id, fl.builder.func);
+    fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
     fl.builder.ins().jump(cont_blk, &[]);
     fl.builder.switch_to_block(cont_blk);
     fl.builder.seal_block(cont_blk);
@@ -203,50 +184,44 @@ fn emit_fast_push_preheader_guard<M: Module>(
     trips: Value,
     iv0: Value,
 ) -> (Value, Value) {
-    let false_v = fl.builder.ins().iconst(types::I8, 0);
-    let zero_v = fl.builder.ins().iconst(types::I64, 0);
-    let is_heap = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, pt, tag::HEAP_PTR as i64);
-    let chk_blk = fl.builder.create_block();
-    let done_blk = fl.builder.create_block();
-    fl.builder.append_block_param(done_blk, types::I8);
-    fl.builder.append_block_param(done_blk, types::I64);
-    fl.builder.ins().brif(
+    let b = &mut fl.builder;
+    let false_v = b.ins().iconst(types::I8, 0);
+    let zero_v = b.ins().iconst(types::I64, 0);
+    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, pt, tag::HEAP_PTR as i64);
+    let (chk_blk, done_blk) = (b.create_block(), b.create_block());
+    b.append_block_param(done_blk, types::I8);
+    b.append_block_param(done_blk, types::I64);
+    b.ins().brif(
         is_heap,
         chk_blk,
         &[],
         done_blk,
         &[BlockArg::Value(false_v), BlockArg::Value(zero_v)],
     );
-
-    fl.builder.switch_to_block(chk_blk);
-    fl.builder.seal_block(chk_blk);
+    b.switch_to_block(chk_blk);
+    b.seal_block(chk_blk);
     let mf = MachMemFlags::trusted();
-    let rc = fl.builder.ins().load(types::I64, mf, pp, FLAT_RC_OFF);
-    let obj_tag = fl.builder.ins().uload8(types::I64, mf, pp, FLAT_TAG_OFF);
-    let rc_diff = fl.builder.ins().bxor_imm_s(rc, 1);
-    let tag_diff = fl.builder.ins().bxor_imm_s(obj_tag, want_tag as i64);
-    let hdr_diff = fl.builder.ins().bor(rc_diff, tag_diff);
-    let hdr_ok = fl.builder.ins().icmp_imm_s(IntCC::Equal, hdr_diff, 0);
-    let len = fl.builder.ins().uload32(mf, pp, FLAT_LEN_OFF);
-    let cap = fl.builder.ins().uload32(mf, pp, FLAT_CAP_OFF);
-    let need = fl.builder.ins().iadd(len, trips);
-    let cap_ok = fl
-        .builder
-        .ins()
-        .icmp(IntCC::UnsignedLessThanOrEqual, need, cap);
-    let both = fl.builder.ins().band(hdr_ok, cap_ok);
-    let base_off = fl.builder.ins().isub(len, iv0);
-    fl.builder.ins().jump(
+    let rc = b.ins().load(types::I64, mf, pp, FLAT_RC_OFF);
+    let obj_tag = b.ins().uload8(types::I64, mf, pp, FLAT_TAG_OFF);
+    let rc_diff = b.ins().bxor_imm_s(rc, 1);
+    let tag_diff = b.ins().bxor_imm_s(obj_tag, want_tag as i64);
+    let hdr_diff = b.ins().bor(rc_diff, tag_diff);
+    let hdr_ok = b.ins().icmp_imm_s(IntCC::Equal, hdr_diff, 0);
+    let len = b.ins().uload32(mf, pp, FLAT_LEN_OFF);
+    let cap = b.ins().uload32(mf, pp, FLAT_CAP_OFF);
+    let len_le_cap = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, len, cap);
+    let avail = b.ins().isub(cap, len);
+    let trips_ok = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, trips, avail);
+    let cap_ok = b.ins().band(len_le_cap, trips_ok);
+    let both = b.ins().band(hdr_ok, cap_ok);
+    let base_off = b.ins().isub(len, iv0);
+    b.ins().jump(
         done_blk,
         &[BlockArg::Value(both), BlockArg::Value(base_off)],
     );
-
-    fl.builder.switch_to_block(done_blk);
-    fl.builder.seal_block(done_blk);
-    let params = fl.builder.block_params(done_blk);
+    b.switch_to_block(done_blk);
+    b.seal_block(done_blk);
+    let params = b.block_params(done_blk);
     (params[0], params[1])
 }
 
@@ -256,20 +231,24 @@ fn compute_trip_count<M: Module>(
     bound_v: Value,
     inclusive: bool,
 ) -> Value {
-    let zero = fl.builder.ins().iconst(types::I64, 0);
-    let diff = fl.builder.ins().isub(bound_v, iv0);
+    let b = &mut fl.builder;
+    let one = b.ins().iconst(types::I64, 1);
+    let ovf = b.ins().iconst(types::I64, i64::MAX - 8);
+    let diff = b.ins().isub(bound_v, iv0);
     let raw = if inclusive {
-        fl.builder.ins().iadd_imm_s(diff, 1)
+        b.ins().iadd_imm_s(diff, 1)
     } else {
         diff
     };
+    let no_ovf = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, raw, 0);
+    let safe_raw = b.ins().select(no_ovf, raw, ovf);
     let cc = if inclusive {
         IntCC::SignedLessThanOrEqual
     } else {
         IntCC::SignedLessThan
     };
-    let ok = fl.builder.ins().icmp(cc, iv0, bound_v);
-    fl.builder.ins().select(ok, raw, zero)
+    let ok = b.ins().icmp(cc, iv0, bound_v);
+    b.ins().select(ok, safe_raw, one)
 }
 
 fn unwrap_gamma_param(zir: &ZirModule, mut vid: ValueId) -> ValueId {
@@ -428,15 +407,31 @@ fn is_add_one(zir: &ZirModule, p: ValueId, next: ValueId) -> bool {
 
 fn resolve_bound_i64<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
     body_params: &[ValueId],
+    next_vids: &[ValueId],
     init_vals: &[SsaVal],
     bound_vid: ValueId,
 ) -> Option<Value> {
     if let Some(pos) = body_params.iter().position(|&p| p == bound_vid) {
+        if next_vids.get(pos).copied() != Some(bound_vid) {
+            return None;
+        }
         return match init_vals.get(pos).copied() {
             Some(SsaVal::I64(v)) => Some(v),
             _ => None,
         };
+    }
+    if let Some(ValueOrigin::NodeOutput { node, .. }) =
+        fl.mctx.zir.values.get(bound_vid).map(|v| v.origin)
+        && fl
+            .mctx
+            .zir
+            .nodes
+            .get(node)
+            .is_some_and(|n| n.region == body)
+    {
+        return None;
     }
     match fl.val(bound_vid) {
         SsaVal::I64(v) => Some(v),
@@ -448,7 +443,7 @@ fn resolve_bound_i64<M: Module>(
 pub(crate) fn try_fast_push_len<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
-    elem: crate::ssa_flat_vec::FlatElemSsa,
+    elem: FlatElemSsa,
     _ap: Value,
     slow_blk: cranelift_codegen::ir::Block,
 ) -> Option<Value> {
@@ -458,9 +453,9 @@ pub(crate) fn try_fast_push_len<M: Module>(
         .filter(|g| {
             g.want_tag
                 == match elem {
-                    crate::ssa_flat_vec::FlatElemSsa::I64(_) => ObjTag::FlatI64,
-                    crate::ssa_flat_vec::FlatElemSsa::F64(_) => ObjTag::FlatF64,
-                    crate::ssa_flat_vec::FlatElemSsa::Word(_, _) => ObjTag::Array,
+                    FlatElemSsa::I64(_) => ObjTag::FlatI64,
+                    FlatElemSsa::F64(_) => ObjTag::FlatF64,
+                    FlatElemSsa::Word(_, _) => ObjTag::Array,
                 }
         })?;
     let SsaVal::I64(iv) = fl.val(g.iv_pvid) else {
