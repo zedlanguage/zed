@@ -94,6 +94,34 @@ local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8Str
 /// Worklist item for canonical expression fingerprinting.
 local type FpItem = #node(ExprId) | #tok(Utf8String);
 
+/// Fingerprints `#else(ee)` arms and pushes branch bodies onto [rest].
+local step_fp_else(ast: AstArena, it: StringInterner, ee: ElseExpr, rest: [FpItem], out: Utf8String) -> (
+  [FpItem],
+  Utf8String,
+) {
+  pstr = loop i {
+    initial .p = "EL(";
+    while i < ee.arms.len;
+    match ee.arms[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> {
+        pt = match a.pat { #none -> "*", pid -> pat_fingerprint(ast, it, pid) };
+        p' = p ++ pt ++ ",";
+      },
+    };
+  }.p;
+  s1 = loop {
+    initial i = ee.arms.len - 1;
+    initial .s = rest.push(#tok(")"));
+    while i >= 0;
+    s' = match ee.arms[i] { #outOfBounds -> s, a -> s.push(#node(a.body)).push(#tok("->")) };
+    i' = i - 1;
+  }.s;
+  (s1.push(#node(ee.expr)), out ++ pstr ++ "|")
+}
+
 /// Steps one `#node(eid)` fingerprint item, returning `(next_stack, next_out)`.
 local step_fp_node(ast: AstArena, it: StringInterner, eid: ExprId, rest: [FpItem], out: Utf8String) -> (
   [FpItem],
@@ -148,29 +176,7 @@ local step_fp_node(ast: AstArena, it: StringInterner, eid: ExprId, rest: [FpItem
     mn = match interner_resolve(it, mc.method) { #none -> "", t -> t };
     (s1.push(#node(mc.receiver)), out ++ "MC(" ++ mn ++ ":")
   },
-  #else(ee) -> {
-    pstr = loop i {
-      initial .p = "EL(";
-      while i < ee.arms.len;
-      match ee.arms[i] {
-        #outOfBounds -> {
-          break;
-        },
-        a -> {
-          pt = match a.pat { #none -> "*", pid -> pat_fingerprint(ast, it, pid) };
-          p' = p ++ pt ++ ",";
-        },
-      };
-    }.p;
-    s1 = loop {
-      initial i = ee.arms.len - 1;
-      initial .s = rest.push(#tok(")"));
-      while i >= 0;
-      s' = match ee.arms[i] { #outOfBounds -> s, a -> s.push(#node(a.body)).push(#tok("->")) };
-      i' = i - 1;
-    }.s;
-    (s1.push(#node(ee.expr)), out ++ pstr ++ "|")
-  },
+  #else(ee) -> step_fp_else(ast, it, ee, rest, out),
   #block(bl) -> if bl.stmts.len == 0 {
     match bl.tail {
       #none -> (rest, out ++ "E" ++ fmt_nat(if eid >= 0 then eid else 0) ++ ";"),

@@ -175,14 +175,19 @@ main() -> int = len(mk(3));
         let ro_dir = dir.join("ro_out");
         fs::create_dir_all(&ro_dir)?;
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555))?;
+        let probe = ro_dir.join(".perm_probe");
+        let ro_enforced = fs::write(&probe, b"x").is_err();
+        let _ = fs::remove_file(&probe);
         let mut ro_cfg = BuildConfig::new(ro_dir.join("out_bin"));
         ro_cfg.strip = true;
         let ro_err = build_aot(&unit, &ro_cfg);
         let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
-        assert!(
-            ro_err.is_err(),
-            "write into read-only dir must fail cleanly"
-        );
+        if ro_enforced {
+            assert!(
+                ro_err.is_err(),
+                "write into read-only dir must fail cleanly"
+            );
+        }
     }
 
     // Parent path is a regular file -> create_dir_all error path in try_build_minimal_static_elf.
