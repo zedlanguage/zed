@@ -293,7 +293,7 @@ mod dag_hash_defensive_tests {
         let leaf = heap.alloc_rope_str_owned("0123456789abcdef").expect("rope");
         let arr = heap.alloc_array_owned(&[&leaf]).expect("arr");
         assert!(
-            heap.try_hash_shallow_compound_fast(arr.word(), ObjTag::Array)
+            heap.try_hash_shallow_compound_fast(arr.word, ObjTag::Array)
                 .is_some()
         );
     }
