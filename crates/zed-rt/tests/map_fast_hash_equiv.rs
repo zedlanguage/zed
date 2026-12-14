@@ -188,5 +188,63 @@ fn flat_map_hashes_all_canonical_key_equivalence_classes_and_rejects_closures() 
                 actual: ObjTag::Closure,
             }
         );
+
+        // 8. Nested compound DAG hashing covers shallow fallbacks, all compound tags, and shared leaves.
+        let leaf = heap
+            .alloc_rope_str("shared_leaf_rope_string_over_24_bytes")
+            .expect("leaf");
+        let inner = heap.alloc_tuple(&[leaf, leaf]).expect("inner");
+        let rec_nested = heap
+            .alloc_record(&[(1, inner), (2, Word::int(9))])
+            .expect("rec_nested");
+        let rec_nested2 = heap
+            .alloc_record(&[(1, inner), (2, Word::int(9))])
+            .expect("rec_nested2");
+        let ap_nested = heap.alloc_atom_payload(5, inner).expect("ap_nested");
+        let ap_nested2 = heap.alloc_atom_payload(5, inner).expect("ap_nested2");
+        let arr_nested = heap
+            .alloc_array(&[inner, Word::int(3)])
+            .expect("arr_nested");
+        let pvec_nested = heap
+            .alloc_pvec(&[inner, Word::int(3)])
+            .expect("pvec_nested");
+        let pam_nested = heap
+            .alloc_pam_seq(&[inner, Word::int(3)])
+            .expect("pam_nested");
+        let deep_tuple = heap
+            .alloc_tuple(&[rec_nested, ap_nested, arr_nested, pmap_k, pset])
+            .expect("deep_tuple");
+        let deep_tuple2 = heap
+            .alloc_tuple(&[rec_nested2, ap_nested2, pvec_nested, fmap_k, pset2])
+            .expect("deep_tuple2");
+        let deep_tuple3 = heap
+            .alloc_tuple(&[rec_nested2, ap_nested2, pam_nested, fmap_k, pset2])
+            .expect("deep_tuple3");
+        let mut mn = heap.alloc_flat_map_empty().expect("mn");
+        mn = heap
+            .pmap_insert(mn, rec_nested, Word::int(10))
+            .expect("ins rec_nested");
+        mn = heap
+            .pmap_insert(mn, ap_nested, Word::int(11))
+            .expect("ins ap_nested");
+        mn = heap
+            .pmap_insert(mn, deep_tuple, Word::int(12))
+            .expect("ins deep_tuple");
+        assert_eq!(
+            heap.pmap_get(mn, rec_nested2).expect("get rec_nested2"),
+            Some(Word::int(10))
+        );
+        assert_eq!(
+            heap.pmap_get(mn, ap_nested2).expect("get ap_nested2"),
+            Some(Word::int(11))
+        );
+        assert_eq!(
+            heap.pmap_get(mn, deep_tuple2).expect("get deep_tuple2"),
+            Some(Word::int(12))
+        );
+        assert_eq!(
+            heap.pmap_get(mn, deep_tuple3).expect("get deep_tuple3"),
+            Some(Word::int(12))
+        );
     }
 }

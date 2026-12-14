@@ -4,8 +4,7 @@ use zed_intern::StringInterner;
 use zed_span::Span;
 
 use super::canonical_import_cycles;
-use crate::unit_exports::{ImportSpec, ImportTarget};
-use crate::units::UnitGraph;
+use crate::units::{ImportSpec, ImportTarget, UnitGraph};
 
 #[test]
 fn canonical_import_cycles_compares_path_segments_when_segment_has_trailing_prime() {

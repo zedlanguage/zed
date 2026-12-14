@@ -270,10 +270,9 @@ fn audit_foreign_params(
         if ast_type_has_secret_iter(st.ast, p.ty, st.interner) && !is_declassified {
             st.violations.push(FfiViolation::SecretLeak {
                 span: pspan,
-                detail: format!(concat!(
-                    "`#secret` parameter `{pname}` cannot cross `@foreign` boundary ",
-                    "`{fn_name}` without `@declassify`"
-                )),
+                detail: format!(
+                    "`#secret` parameter `{pname}` cannot cross `@foreign` boundary `{fn_name}` without `@declassify`"
+                ),
                 repair_snippet: Some(format!("@declassify({pname})")),
             });
         }
@@ -401,10 +400,9 @@ fn audit_export_params(
         let Some(tid) = p.ty else {
             st.violations.push(FfiViolation::InvalidAttr {
                 span: p.span,
-                detail: format!(concat!(
-                    "parameter `{pname}` of `@export(\"c\")` `{fn_name}` requires ",
-                    "an explicit C ABI type annotation"
-                )),
+                detail: format!(
+                    "parameter `{pname}` of `@export(\"c\")` `{fn_name}` requires an explicit C ABI type annotation"
+                ),
             });
             continue;
         };
