@@ -1,0 +1,198 @@
+//! Part 20 pure-Zed adversarial audit suite for `zed/prelude/` (`PortCaps = []`).
+//!
+//! Covers IEEE-754 signed-zero preservation, C99 complex branch cuts (`csqrt`, `clog`, `alg_atan2`),
+//! arbitrary-precision `i64::MIN` boundary math, linear algebra error unions (`#dimensionMismatch`,
+//! `#singularMatrix`, `#notPositiveDefinite`), prelude text/HTML sanitization & hex helpers, and binary/text
+//! codec boundary invariants.
+
+/// Returns `true` iff [x] is IEEE-754 negative zero (`-0.0`).
+local is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// Returns `true` iff [x] is IEEE-754 positive zero (`+0.0`).
+local is_pos_zero(x: f64) -> bool = x == 0.0 && 1.0 / x > 0.0;
+
+/// Returns `true` iff [x] is IEEE-754 NaN.
+local is_nan_f64(x: f64) -> bool = x != x;
+
+/// Safe matrix cell lookup returning `0.0` on out-of-bounds.
+local mat_at(m: [[f64]], r: int, c: int) -> f64 {
+  row: [f64] = m[r] else #outOfBounds -> [];
+  row[c] else #outOfBounds -> 0.0
+}
+
+/// Audit 1: `abs_diff` on `f64` must canonicalize all signed-zero pairs to `+0.0` and propagate `NaN`.
+test_prelude_abs_diff_signed_zero_and_nan() -> bool {
+  nan = 0.0 / 0.0;
+  inf = 1.0 / 0.0;
+  ok_nz = is_pos_zero(abs_diff(-0.0, 0.0))
+    && is_pos_zero(abs_diff(0.0, -0.0))
+    && is_pos_zero(abs_diff(-0.0, -0.0))
+    && is_pos_zero(abs_diff(0.0, 0.0));
+  ok_nan = is_nan_f64(abs_diff(nan, 1.0)) && is_nan_f64(abs_diff(1.0, nan)) && is_nan_f64(abs_diff(inf, inf));
+  ok_mag = abs_diff(-3.5, 1.5) == 5.0 && abs_diff(1.5, -3.5) == 5.0;
+  ok_nz && ok_nan && ok_mag
+}
+
+/// Audit 2: `sin`, `tan`, `cos`, `expm1`, `log1p`, and `sqrt` must preserve IEEE-754 signed zero and NaN.
+test_prelude_trig_and_elem_signed_zero() -> bool {
+  nan = 0.0 / 0.0;
+  inf = 1.0 / 0.0;
+  ok_sin = sin(-0.0) == 0.0 && is_pos_zero(sin(0.0)) && is_nan_f64(sin(nan)) && is_nan_f64(sin(inf));
+  ok_tan = tan(-0.0) == 0.0 && is_pos_zero(tan(0.0)) && is_nan_f64(tan(nan));
+  ok_cos = cos(-0.0) == 1.0 && cos(0.0) == 1.0 && is_nan_f64(cos(inf));
+  ok_elem = is_neg_zero(expm1(-0.0))
+    && is_neg_zero(log1p(-0.0))
+    && is_neg_zero(sqrt(-0.0))
+    && is_pos_zero(sqrt(0.0))
+    && is_nan_f64(sqrt(-1.0));
+  ok_sin && ok_tan && ok_cos && ok_elem
+}
+
+/// Audit 3: C99 principal branch cuts for `csqrt` along the negative real axis, zero, and `-Inf`.
+test_prelude_csqrt_c99_branch_cuts() -> bool {
+  inf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  z_neg = csqrt(complex(-1.0, -0.0));
+  z_pos = csqrt(complex(-1.0, 0.0));
+  z_zero_neg = csqrt(complex(0.0, -0.0));
+  z_zero_pos = csqrt(complex(-0.0, 0.0));
+  z_ninf_neg = csqrt(complex(ninf, -0.0));
+  z_ninf_pos = csqrt(complex(ninf, 0.0));
+  z_pinf_neg = csqrt(complex(inf, -0.0));
+  ok_axis = is_pos_zero(z_neg.c_re)
+    && fabs(z_neg.c_im + 1.0) < 1.0e-12
+    && is_pos_zero(z_pos.c_re)
+    && fabs(z_pos.c_im - 1.0) < 1.0e-12;
+  ok_zero = is_pos_zero(z_zero_neg.c_re)
+    && is_neg_zero(z_zero_neg.c_im)
+    && is_pos_zero(z_zero_pos.c_re)
+    && is_pos_zero(z_zero_pos.c_im);
+  ok_inf = is_pos_zero(z_ninf_neg.c_re)
+    && z_ninf_neg.c_im == ninf
+    && is_pos_zero(z_ninf_pos.c_re)
+    && z_ninf_pos.c_im == inf
+    && z_pinf_neg.c_re == inf
+    && is_neg_zero(z_pinf_neg.c_im);
+  ok_axis && ok_zero && ok_inf
+}
+
+/// Audit 4: C99 principal branch cuts for `clog` (`alg_atan2`) on negative real axis, signed zeros, and
+/// `+-Inf`.
+test_prelude_clog_c99_branch_cuts() -> bool {
+  pi = 3.141592653589793;
+  inf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  l_neg = clog(complex(-1.0, -0.0));
+  l_pos = clog(complex(-1.0, 0.0));
+  l_zz_nn = clog(complex(-0.0, -0.0));
+  l_zz_np = clog(complex(-0.0, 0.0));
+  l_zz_pn = clog(complex(0.0, -0.0));
+  l_zz_pp = clog(complex(0.0, 0.0));
+  l_ninf_n = clog(complex(ninf, -0.0));
+  l_pinf_n = clog(complex(inf, -0.0));
+  ok_axis = fabs(l_neg.c_re) < 1.0e-12
+    && fabs(l_neg.c_im + pi) < 1.0e-12
+    && fabs(l_pos.c_re) < 1.0e-12
+    && fabs(l_pos.c_im - pi) < 1.0e-12;
+  ok_zeros = l_zz_nn.c_re == ninf
+    && fabs(l_zz_nn.c_im + pi) < 1.0e-12
+    && l_zz_np.c_re == ninf
+    && fabs(l_zz_np.c_im - pi) < 1.0e-12
+    && l_zz_pn.c_re == ninf
+    && is_neg_zero(l_zz_pn.c_im)
+    && l_zz_pp.c_re == ninf
+    && is_pos_zero(l_zz_pp.c_im);
+  ok_inf = l_ninf_n.c_re == inf
+    && fabs(l_ninf_n.c_im + pi) < 1.0e-12
+    && l_pinf_n.c_re == inf
+    && is_neg_zero(l_pinf_n.c_im);
+  ok_axis && ok_zeros && ok_inf
+}
+
+/// Audit 5: Arbitrary-precision `i64::MIN` boundary arithmetic and IEEE-754 rounding/min/max/copysign.
+test_prelude_int_boundaries_and_ieee_ops() -> bool {
+  mn = -9223372036854775808;
+  mx = 9223372036854775807;
+  ok_int = gcd(mn, mn) == 9223372036854775808
+    && gcd(mn, 0) == 9223372036854775808
+    && lcm(mn, 0) == 0
+    && abs_diff(mn, mx) == 18446744073709551615
+    && midpoint(mn, mn) == mn
+    && midpoint(mx, mx) == mx
+    && sign(mn) == -1
+    && is_even(mn)
+    && is_odd(mx);
+  ok_ieee = is_neg_zero(ceil_f64(-0.5))
+    && is_neg_zero(floor_f64(-0.0))
+    && is_neg_zero(trunc_f64(-0.5))
+    && is_neg_zero(round_even(-0.5))
+    && is_neg_zero(min_ieee(-0.0, 0.0))
+    && is_pos_zero(max_ieee(-0.0, 0.0))
+    && copysign(1.0, -0.0) == -1.0
+    && is_pos_zero(fabs(-0.0));
+  ok_int && ok_ieee
+}
+
+/// Audit 6: `linalg.zed` norms, Cholesky, and linear solver positive & negative-control error unions.
+test_prelude_linalg_and_negative_controls() -> bool {
+  ok_norms = fabs(norm2([3.0, 4.0]) - 5.0) < 1.0e-12
+    && norm2([]) == 0.0
+    && fabs(frobeniusNorm([[3.0, 0.0], [0.0, 4.0]]) - 5.0) < 1.0e-12;
+  ok_chol_pos = match cholesky([[4.0, 2.0], [2.0, 5.0]]) {
+    #notPositiveDefinite -> false,
+    #dimensionMismatch -> false,
+    l -> fabs(mat_at(l, 0, 0) - 2.0) < 1.0e-12
+      && fabs(mat_at(l, 1, 0) - 1.0) < 1.0e-12
+      && fabs(mat_at(l, 1, 1) - 2.0) < 1.0e-12,
+  };
+  ok_chol_neg = match cholesky([[1.0, 2.0], [2.0, 1.0]]) { #notPositiveDefinite -> true, _ -> false };
+  ok_sing_neg = match solve([[1.0, 2.0], [2.0, 4.0]], [3.0, 6.0]) { #singularMatrix -> true, _ -> false };
+  ok_dim_neg = match dot([1.0, 2.0], [1.0]) { #dimensionMismatch -> true, _ -> false };
+  ok_norms && ok_chol_pos && ok_chol_neg && ok_sing_neg && ok_dim_neg
+}
+
+/// Audit 7: `text.zed` empty-input, `i64::MIN` decimal formatting, hex encoding, and HTML sanitization.
+test_prelude_text_and_sanitize_edges() -> bool {
+  mn = -9223372036854775808;
+  ok_dec = int_to_dec(0) == "0" && int_to_dec(mn) == "-9223372036854775808";
+  ok_hex = bytes_to_hex(Bytes()) == "" && byte_to_hex(0) == "00" && byte_to_hex(255) == "ff";
+  ok_san = sanitize("") == ""
+    && sanitize("<a href=\"x\">a&b'c</a>") == "&lt;a href=&quot;x&quot;&gt;a&amp;b&#39;c&lt;/a&gt;";
+  ok_dec && ok_hex && ok_san
+}
+
+/// Audit 8: `codec_bin.zed` and `codec_text.zed` zigzag, ULEB128, and escape boundary checks.
+test_prelude_codec_boundaries() -> bool {
+  mn = -9223372036854775808;
+  ok_zz = bin_zigzag_decode(bin_zigzag_encode(0)) == 0
+    && bin_zigzag_decode(bin_zigzag_encode(-1)) == -1
+    && bin_zigzag_decode(bin_zigzag_encode(mn)) == mn;
+  ok_uleb = bin_uleb128_size(0) == 1
+    && bin_uleb128_size(127) == 1
+    && bin_uleb128_size(128) == 2
+    && bin_uleb128_size(-5) == 1;
+  ok_esc = !text_escape_needed(-1)
+    && text_escape_needed(0)
+    && text_escape_needed(10)
+    && !text_escape_needed(34)
+    && text_escape_needed(127)
+    && text_escape_needed(92)
+    && !text_escape_needed(65)
+    && text_csv_needs_quote(44, 44, 34)
+    && text_tsv_forbidden_strict(9)
+    && text_tsv_needs_escape(92);
+  ok_zz && ok_uleb && ok_esc
+}
+
+/// Runs all pure-Zed adversarial audit checks and returns `0` iff every check passes.
+main() -> int {
+  b0 = if test_prelude_abs_diff_signed_zero_and_nan() then 0 else 1;
+  b1 = if test_prelude_trig_and_elem_signed_zero() then 0 else 2;
+  b2 = if test_prelude_csqrt_c99_branch_cuts() then 0 else 4;
+  b3 = if test_prelude_clog_c99_branch_cuts() then 0 else 8;
+  b4 = if test_prelude_int_boundaries_and_ieee_ops() then 0 else 16;
+  b5 = if test_prelude_linalg_and_negative_controls() then 0 else 32;
+  b6 = if test_prelude_text_and_sanitize_edges() then 0 else 64;
+  b7 = if test_prelude_codec_boundaries() then 0 else 128;
+  b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+}

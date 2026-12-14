@@ -187,7 +187,7 @@ pow_f64(base: f64, exp: f64) -> f64 = if exp == 0.0 then 1.0 else exp_f64(exp * 
 
 /// Full-range deterministic IEEE-754 `sin(x)` with `O(log |x|)` modulo-`2*pi` quadrant reduction.
 sin_f64(x: f64) -> f64 {
-  if !is_finite_f64(x) { 0.0 / 0.0 } else {
+  if !is_finite_f64(x) { 0.0 / 0.0 } else if x == 0.0 { x } else {
     two_pi = 6.2831853071795865;
     pi = 3.141592653589793;
     half_pi = 1.5707963267948966;
@@ -326,7 +326,7 @@ f16_bits_to_f64(bits: int[0..=65535]) -> f64 {
 
 /// Encodes finite `f64` [x] into IEEE-754 binary16 bit pattern (`0..=65535`).
 f64_to_f16_bits(x: f64) -> int[0..=65535] {
-  raw = if !(x == x) { 0x7E00 } else if x == 0.0 { 0 } else {
+  raw = if !(x == x) { 0x7E00 } else if x == 0.0 { if 1.0 / x < 0.0 then 0x8000 else 0 } else {
     sign = if x < 0.0 then 0x8000 else 0;
     mag = fabs(x);
     if !is_finite_f64(mag) { bitOr(sign, 0x7C00) } else if mag >= 65504.0 { bitOr(sign, 0x7BFF) } else if mag
@@ -357,7 +357,7 @@ f32_bits_to_f64(bits: int) -> f64 {
 
 /// Encodes finite `f64` [x] into IEEE-754 binary32 bit pattern (`0..=0xFFFFFFFF`).
 f64_to_f32_bits(x: f64) -> int {
-  if !(x == x) { 0x7FC00000 } else if x == 0.0 { 0 } else {
+  if !(x == x) { 0x7FC00000 } else if x == 0.0 { if 1.0 / x < 0.0 then 0x80000000 else 0 } else {
     sign = if x < 0.0 then 0x80000000 else 0;
     mag = fabs(x);
     if !is_finite_f64(mag) { bitOr(sign, 0x7F800000) } else if mag >= 3.4028234663852886e38 {
@@ -391,7 +391,9 @@ f64_bits_to_f64(bits: int) -> f64 {
 
 /// Encodes `f64` [x] into IEEE-754 binary64 bit pattern (`0..=0xFFFFFFFFFFFFFFFF`).
 f64_to_f64_bits(x: f64) -> int {
-  if !(x == x) { 0x7FF8_0000_0000_0000 } else if x == 0.0 { 0 } else {
+  if !(x == x) { 0x7FF8_0000_0000_0000 } else if x == 0.0 {
+    if 1.0 / x < 0.0 then 0x8000_0000_0000_0000 else 0
+  } else {
     sign = if x < 0.0 then 0x8000_0000_0000_0000 else 0;
     mag = fabs(x);
     if !is_finite_f64(mag) { bitOr(sign, 0x7FF0_0000_0000_0000) } else if mag < pow2_f64(-1022) {

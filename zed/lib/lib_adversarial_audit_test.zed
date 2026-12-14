@@ -2,7 +2,7 @@
 
 import dataframe.io_tensor.{IotMatrix, iot_cov_or_corr, iot_ols_fit, iot_zscore};
 
-import math.{abs_f64};
+import math.{abs_f64, sin_det_f64, sqrt_newton_f64};
 
 /// Audit: `iot_zscore`, `iot_cov_or_corr`, and `iot_ols_fit` must fail closed on `NaN` and `+Inf` inputs.
 test_audit_io_tensor_nan_and_inf_fail_closed() -> bool {
@@ -23,4 +23,29 @@ test_audit_math_abs_f64_neg_zero() -> bool {
   pinf = 1.0 / 0.0;
   pos_zero = abs_f64(-0.0);
   pos_zero == 0.0 && 1.0 / pos_zero == pinf && abs_f64(nan) != abs_f64(nan) && abs_f64(-3.5) == 3.5
+}
+
+/// Audit: `sqrt_newton_f64(-0.0)` and `sin_det_f64(-0.0)` must preserve IEEE-754 `-0.0` and reject invalid
+/// inputs.
+test_audit_math_sqrt_and_sin_signed_zero() -> bool {
+  nan = 0.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  sq_nz = sqrt_newton_f64(-0.0) else #domainError -> 99.0;
+  sq_pz = sqrt_newton_f64(0.0) else #domainError -> 99.0;
+  sq_neg_err = match sqrt_newton_f64(-1.0) { #domainError -> true, _ -> false };
+  sq_nan_err = match sqrt_newton_f64(nan) { #domainError -> true, _ -> false };
+  sn_nz = sin_det_f64(-0.0);
+  sn_pz = sin_det_f64(0.0);
+  sn_nan = sin_det_f64(nan);
+  sq_nz == 0.0
+    && 1.0 / sq_nz == ninf
+    && sq_pz == 0.0
+    && 1.0 / sq_pz > 0.0
+    && sq_neg_err
+    && sq_nan_err
+    && sn_nz == 0.0
+    && 1.0 / sn_nz == ninf
+    && sn_pz == 0.0
+    && 1.0 / sn_pz > 0.0
+    && sn_nan != sn_nan
 }

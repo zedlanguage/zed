@@ -91,7 +91,7 @@ q16_sin_quadrant(x: int) -> int {
 
 /// Full-range deterministic IEEE-754 `sqrt` of [x]; rejects negative or NaN inputs with [#domainError].
 sqrt_newton_f64(x: f64) -> f64 | #domainError {
-  if !(x >= 0.0) { #domainError } else if x == 0.0 { 0.0 } else if x - x != 0.0 { x } else {
+  if !(x >= 0.0) { #domainError } else if x == 0.0 { x } else if x - x != 0.0 { x } else {
     hi = loop {
       initial .m = x;
       initial .sc = 1.0;
@@ -182,7 +182,7 @@ exp_det_f64(x: f64) -> f64 {
 
 /// Full-range deterministic IEEE-754 `sin` of [x] with O(log `|x|`) modulo-`2*pi` quadrant reduction.
 sin_det_f64(x: f64) -> f64 {
-  if x - x != 0.0 { 0.0 / 0.0 } else {
+  if x - x != 0.0 { 0.0 / 0.0 } else if x == 0.0 { x } else {
     two_pi = 6.2831853071795865;
     pi = 3.141592653589793;
     half_pi = 1.5707963267948966;

@@ -35,7 +35,7 @@ in_range(x: f64, lo: f64, hi: f64) -> bool = x >= lo && x <= hi;
 abs_diff(a: int, b: int) -> int = if a >= b then a - b else b - a;
 
 /// Returns the absolute difference `|a - b|` for `f64` values [a] and [b].
-abs_diff(a: f64, b: f64) -> f64 = if a >= b then a - b else b - a;
+abs_diff(a: f64, b: f64) -> f64 = if a == 0.0 && b == 0.0 then 0.0 else if a >= b then a - b else b - a;
 
 /// Returns `x * x` for integer [x].
 square(x: int) -> int = x * x;

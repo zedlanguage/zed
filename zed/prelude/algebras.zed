@@ -21,8 +21,6 @@ struct OctInt { alg_tag: #octInt = #octInt, o_lo: QuatInt, o_hi: QuatInt }
 
 struct OctF64 { alg_tag: #octF64 = #octF64, o_lo: QuatF64, o_hi: QuatF64 }
 
-local alg_f_sqrt(x: f64) -> f64 = sqrt(x);
-
 local alg_qi(lo: ComplexInt, hi: ComplexInt) -> QuatInt = QuatInt(q_lo: lo, q_hi: hi);
 
 local alg_qf(lo: ComplexF64, hi: ComplexF64) -> QuatF64 = QuatF64(q_lo: lo, q_hi: hi);
@@ -102,28 +100,29 @@ local alg_cos_p(x: f64) -> f64 {
 }
 
 local alg_atan_u(u: f64) -> f64 {
-  v = u / (1.0 + alg_f_sqrt(1.0 + u * u));
+  v = u / (1.0 + sqrt(1.0 + u * u));
   q = v * v;
   h = 0.1111111111111111 + q * (-0.09090909090909091 + q * (0.07692307692307693 + q * -0.06666666666666667));
   2.0 * v * (1.0 + q * (-0.3333333333333333 + q * (0.2 + q * (-0.14285714285714285 + q * h))))
 }
 
-local alg_atan(x: f64) -> f64 {
-  r = if fabs(x) > 1.0 then 1.5707963267948966 - alg_atan_u(1.0 / fabs(x)) else alg_atan_u(fabs(x));
-  if x < 0.0 then -r else r
-}
+local alg_atan(x: f64) -> f64 = if fabs(x) > 1.0 {
+  (if x < 0.0 then -1.5707963267948966 else 1.5707963267948966) - alg_atan_u(1.0 / x)
+} else { alg_atan_u(x) };
 
 local alg_atan2(y: f64, x: f64) -> f64 {
   pi = 3.141592653589793;
-  hp = 1.5707963267948966;
   inf = 1.0 / 0.0;
+  ny = y < 0.0 || y == 0.0 && 1.0 / y < 0.0;
   if x != x || y != y { 0.0 / 0.0 } else if y == inf || y == -inf {
-    s = if y > 0.0 then 1.0 else -1.0;
-    s * (if x == inf then 0.7853981633974483 else if x == -inf then 2.356194490192345 else hp)
-  } else if x == inf { 0.0 } else if x == -inf { if y < 0.0 then -pi else pi } else if x > 0.0 {
-    alg_atan(y / x)
-  } else if x < 0.0 { alg_atan(y / x) + (if y >= 0.0 then pi else -pi) } else if y > 0.0 { hp } else if y
-    < 0.0 { -hp } else { 0.0 }
+    (if y > 0.0 then 1.0 else -1.0)
+      * (if x == inf then 0.7853981633974483 else if x == -inf then 2.356194490192345 else 1.5707963267948966)
+  } else if x == inf { if ny then -0.0 else 0.0 } else if x == -inf { if ny then -pi else pi } else if x
+    > 0.0 { alg_atan(y / x) } else if x < 0.0 { alg_atan(y / x) + (if ny then -pi else pi) } else if y > 0.0 {
+    1.5707963267948966
+  } else if y < 0.0 { -1.5707963267948966 } else if x == 0.0 && 1.0 / x < 0.0 {
+    if ny then -pi else pi
+  } else { if ny then -0.0 else 0.0 }
 }
 
 local alg_i(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
@@ -416,7 +415,7 @@ hypot(x: f64, y: f64) -> f64 {
   inf = 1.0 / 0.0;
   if x == inf || x == -inf || y == inf || y == -inf { inf } else if x != x || y != y { 0.0 / 0.0 } else {
     m = if fabs(x) >= fabs(y) then fabs(x) else fabs(y);
-    if m == 0.0 then 0.0 else m * alg_f_sqrt(x / m * (x / m) + y / m * (y / m))
+    if m == 0.0 then 0.0 else m * sqrt(x / m * (x / m) + y / m * (y / m))
   }
 }
 
@@ -461,13 +460,13 @@ csqrt(z: ComplexF64) -> ComplexF64 {
   inf = 1.0 / 0.0;
   if b == inf || b == -inf { complex(inf, b) } else if a != a || b != b {
     complex(0.0 / 0.0, 0.0 / 0.0)
-  } else if a == inf { complex(inf, 0.0) } else if a == -inf {
-    complex(0.0, if b < 0.0 then -inf else inf)
+  } else if a == inf { complex(inf, if b == 0.0 then b else 0.0) } else if a == -inf {
+    complex(0.0, if b < 0.0 || b == 0.0 && 1.0 / b < 0.0 then -inf else inf)
   } else {
     r = hypot(a, b);
-    u = alg_f_sqrt(r * 0.5 + fabs(a) * 0.5);
-    if r == 0.0 { complex(0.0, 0.0) } else if a >= 0.0 { complex(u, b * 0.5 / u) } else {
-      complex(fabs(b) * 0.5 / u, if b < 0.0 then -u else u)
+    u = sqrt(r * 0.5 + fabs(a) * 0.5);
+    if r == 0.0 { complex(0.0, b) } else if a >= 0.0 { complex(u, b * 0.5 / u) } else {
+      complex(fabs(b) * 0.5 / u, if b < 0.0 || b == 0.0 && 1.0 / b < 0.0 then -u else u)
     }
   }
 }

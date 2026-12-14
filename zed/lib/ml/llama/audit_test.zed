@@ -19,9 +19,12 @@ import num.{
   f32_bits_to_f64,
   f64_to_e8m0,
   f64_to_f16_bits,
+  f64_bits_to_f64,
   f64_to_f32_bits,
+  f64_to_f64_bits,
   get_f64,
   pow2_f64,
+  sin_f64,
   softmax_f64,
 };
 
@@ -270,4 +273,30 @@ test_audit_rms_norm_and_sampler_edge_cases() -> bool {
   (t_inf, _) = sample_top_p(logits, pinf, 0.9, rng);
   (t_top_nan, _) = sample_top_p(logits, 1.0, nan, rng);
   ok_zero && ok_nan && t_nan == g && t_inf == g && t_top_nan == g
+}
+
+/// Audit: `sin_f64(-0.0)` and `f64_to_f{16,32,64}_bits(-0.0)` must preserve IEEE-754 negative zero sign bit.
+test_audit_signed_zero_sin_and_float_codecs() -> bool {
+  ninf = -1.0 / 0.0;
+  sn_nz = sin_f64(-0.0);
+  sn_pz = sin_f64(0.0);
+  h_nz = f64_to_f16_bits(-0.0);
+  f_nz = f64_to_f32_bits(-0.0);
+  d_nz = f64_to_f64_bits(-0.0);
+  h_rt = f16_bits_to_f64(h_nz);
+  f_rt = f32_bits_to_f64(f_nz);
+  d_rt = f64_bits_to_f64(d_nz);
+  sn_nz == 0.0
+    && 1.0 / sn_nz == ninf
+    && sn_pz == 0.0
+    && 1.0 / sn_pz > 0.0
+    && h_nz == 0x8000
+    && f_nz == 0x80000000
+    && d_nz == 0x8000_0000_0000_0000
+    && h_rt == 0.0
+    && 1.0 / h_rt == ninf
+    && f_rt == 0.0
+    && 1.0 / f_rt == ninf
+    && d_rt == 0.0
+    && 1.0 / d_rt == ninf
 }

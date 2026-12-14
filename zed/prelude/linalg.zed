@@ -29,8 +29,6 @@ local type LaVec = [f64];
 
 local type LaMat = [[f64]];
 
-local la_sqrt(x: f64) -> f64 = sqrt(x);
-
 local la_g(v: LaVec, i: int) -> f64 = v[i] else #outOfBounds -> 0.0;
 
 local la_r(m: LaMat, i: int) -> LaVec = m[i] else #outOfBounds -> [];
@@ -206,7 +204,7 @@ local la_sym_ok(a: LaMat, i: int, j: int, tol: f64) -> bool {
 local la_cr(a: LaMat, lp: LaMat, i: int, j: int, t: f64, r: LaVec) -> LaVec | #notPositiveDefinite {
   if j >= a.len { r } else if j > i { la_cr(a, lp, i, j + 1, t, r.push(0.0)) } else if j == i {
     ds = la_at(a, i, i) - la_dot(r, r, 0, i, 0.0);
-    if ds <= t || ds != ds { #notPositiveDefinite } else { la_cr(a, lp, i, j + 1, t, r.push(la_sqrt(ds))) }
+    if ds <= t || ds != ds { #notPositiveDefinite } else { la_cr(a, lp, i, j + 1, t, r.push(sqrt(ds))) }
   } else {
     lj = la_r(lp, j);
     la_cr(a, lp, i, j + 1, t, r.push((la_at(a, i, j) - la_dot(r, lj, 0, j, 0.0)) / la_g(lj, j)))
@@ -290,12 +288,12 @@ outer(a: [f64], b: [f64]) -> [[f64]] = la_dm(a, [b], 2, 0, []);
 
 norm2(v: [f64]) -> f64 {
   s = la_nv(v, 0.0, 0, 0.0);
-  if s == 0.0 then 0.0 else if s != s || s == 1.0 / 0.0 then s else s * la_sqrt(la_nv(v, s, 0, 0.0))
+  if s == 0.0 then 0.0 else if s != s || s == 1.0 / 0.0 then s else s * sqrt(la_nv(v, s, 0, 0.0))
 }
 
 frobeniusNorm(a: [[f64]]) -> f64 {
   s = la_nm(a, 0.0, 0, 0.0);
-  if s == 0.0 then 0.0 else if s != s || s == 1.0 / 0.0 then s else s * la_sqrt(la_nm(a, s, 0, 0.0))
+  if s == 0.0 then 0.0 else if s != s || s == 1.0 / 0.0 then s else s * sqrt(la_nm(a, s, 0, 0.0))
 }
 
 cross3(u: [f64], v: [f64]) -> [f64] | #dimensionMismatch {
