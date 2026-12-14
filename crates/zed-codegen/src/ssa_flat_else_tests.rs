@@ -31,9 +31,17 @@ fn compile_speed(b: ModuleBuilder, atoms: AtomTable) {
     let cfg = JitConfig {
         opt_level: OptLevel::Speed,
         enable_proof_opts: true,
-        atoms,
+        atoms: atoms.clone(),
     };
     let _jit = JitModule::compile(&m, &rc, cfg).expect("compile");
+    let aot_cfg = crate::AotConfig {
+        opt_level: OptLevel::Speed,
+        enable_proof_opts: true,
+        atoms,
+        emit_main: false,
+        ..crate::AotConfig::default()
+    };
+    let _obj = crate::emit_module_object(&m, &rc, None, None, &aot_cfg).expect("aot");
 }
 
 fn emit_else_prim(
