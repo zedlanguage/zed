@@ -91,7 +91,12 @@ fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
 
     let (c_fid, c_reg, c_p) = b.begin_function(
         intern.intern("caller"),
-        &[ParamSpec::new(f32_f.clone()), ParamSpec::new(u_f)],
+        &[
+            ParamSpec::new(f32_f.clone()),
+            ParamSpec::new(u_f),
+            ParamSpec::new(f64_f.clone()),
+            ParamSpec::new(EdgeFact::unknown()),
+        ],
         true,
         sp,
     )?;
@@ -107,6 +112,20 @@ fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
         c_reg,
         ApplyTarget::Direct(e_fid),
         &[c_p[1]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    let _ = b.emit_apply(
+        c_reg,
+        ApplyTarget::Direct(e_fid),
+        &[c_p[2]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    let _ = b.emit_apply(
+        c_reg,
+        ApplyTarget::Direct(e_fid),
+        &[c_p[3]],
         std::slice::from_ref(&f64_f),
         sp,
     )?;
@@ -128,7 +147,7 @@ fn build_syn_exp_module() -> Result<SynExpMod, Box<dyn std::error::Error>> {
     let _ = b.emit_apply(
         cs_reg,
         ApplyTarget::Direct(c_fid),
-        &[cs_p[0], cs_p[0]],
+        &[cs_p[0], cs_p[0], cs_p[0], cs_p[0]],
         std::slice::from_ref(&f64_f),
         sp,
     )?;

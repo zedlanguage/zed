@@ -426,11 +426,32 @@ fn part4_unboxed_f32_rounding_and_math_intrinsics_lower_to_native_clif() -> Test
         &[EdgeFact::typed(ZirType::F64)],
         sp,
     )?;
+    let (f_cs_skip, r_cs_skip, p_cs_skip) = mb.begin_function(
+        interner.intern("cs_skip"),
+        &[ParamSpec::new(EdgeFact::typed(ZirType::F64))],
+        true,
+        sp,
+    )?;
+    let (_, cs_exp) = mb.emit_apply(
+        r_cs_skip,
+        ApplyTarget::Direct(f_exp),
+        &[p_cs_skip[0]],
+        &[EdgeFact::typed(ZirType::F64)],
+        sp,
+    )?;
+    mb.set_region_results(r_cs_skip, &[cs_exp[0]])?;
     mb.set_region_results(r_main, &[e[0]])?;
     mb.set_entry(f_main);
-    let zir = mb.finish();
+    let mut zir = mb.finish();
+    zir.cryptosafe_funcs.push(f_cs_skip);
     let rc = zed_zir::plan_module_rc(&zir)?;
     let clif = dump_module_clif(&zir, &rc, AtomTable::default(), OptLevel::Speed, false)?;
+    let clif_opt = dump_module_clif(&zir, &rc, AtomTable::default(), OptLevel::Speed, true)?;
+    assert!(
+        clif_opt.contains("fpromote"),
+        "expected f32 fpromote fast-math in CLIF:\n{clif_opt}"
+    );
+    let _ = JitModule::compile(&zir, &rc, JitConfig::default())?;
     assert!(
         clif.contains("floor"),
         "expected native f32 floor in CLIF:\n{clif}"
