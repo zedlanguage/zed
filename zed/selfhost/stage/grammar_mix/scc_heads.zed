@@ -178,8 +178,8 @@ local scc_remove_vertex(
   }
 }
 
-/// Walks the nullable-prefix leading rule references of member [u] starting at [body] using `O(1)` `pop`
-/// and a dense generation-stamped `seen` array (`0` `Map` allocations).
+/// Walks the nullable-prefix leading rule references of member [u] starting at [body] using `O(1)` `pop` and
+/// a dense generation-stamped `seen` array (`0` `Map` allocations).
 local walk_member_leading_edges(
   spec: UserGrammarSpec,
   report: GrammarVerifyReport,
