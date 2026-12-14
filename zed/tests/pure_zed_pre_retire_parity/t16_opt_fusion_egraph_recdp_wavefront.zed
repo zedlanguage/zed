@@ -1,0 +1,162 @@
+//! Pre-retirement parity suite 16: cross-fn stateful producer-consumer fusion
+//! (`stream_diff(stream_integrate)`), naive recursive `fib` & 2D `levenshtein` DP equivalence, and loop
+//! vectorization/parallelization parity.
+
+/// Prefix-sum integrator producing `[x0, x0 + x1, ...]`.
+stream_integrate(xs: [int]) -> [int] {
+  st = loop i {
+    initial .acc = 0;
+    initial .out: [int] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    out' = out.push(acc');
+  };
+  st.out
+}
+
+/// First-order difference stream producing `[x0, x1 - x0, x2 - x1, ...]` (exact inverse of
+/// `stream_integrate`).
+stream_diff(xs: [int]) -> [int] {
+  st = loop i {
+    initial .prev = 0;
+    initial .out: [int] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    out' = out.push(v - prev);
+    prev' = v;
+  };
+  st.out
+}
+
+/// Sums all elements of an integer stream.
+sum_all(xs: [int]) -> int {
+  st = loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+  };
+  st.acc
+}
+
+/// Filters positive entries before taking first-order differences.
+stream_pos_diff(xs: [int]) -> [int] {
+  st = loop i {
+    initial .prev = 0;
+    initial .out: [int] = [];
+    while i < xs.len;
+    x = xs[i] else #outOfBounds -> 0;
+    if x > 0 {
+      out' = out.push(x - prev);
+      prev' = x;
+    };
+  };
+  st.out
+}
+
+/// Naive recursive Fibonacci (`O(2^n)` before rec-DP lowering) for equivalence verification.
+fib_naive(n: int[0..=24]) -> int {
+  if n <= 1 then n else fib_naive(n - 1) + fib_naive(n - 2)
+} test { 0 -> 0, 1 -> 1, 10 -> 55, 16 -> 987 }
+
+/// Indexed 1D recurrence Fibonacci ground truth.
+fib_wavefront(n: int[0..=40]) -> int {
+  f[i in 2..=n] = f[i - 1] + f[i - 2] with f[0] = 0, f[1] = 1;
+  f[n] else #notFound -> -1
+} test { 0 -> 0, 1 -> 1, 10 -> 55, 20 -> 6765 }
+
+/// Minimum of three integers.
+local min3(a: int, b: int, c: int) -> int {
+  ab = if a < b then a else b;
+  if ab < c then ab else c
+}
+
+/// 2D Levenshtein edit distance via iterative rolling-row DP over byte-code arrays.
+levenshtein_dp(a: [int], b: [int]) -> int {
+  m = a.len;
+  n = b.len;
+  row0 = loop j {
+    initial .r: [int] = [];
+    while j <= n;
+    r' = r.push(j);
+  }.r;
+  final_row = loop i {
+    initial .prev = row0;
+    while i < m;
+    ai = a[i] else #outOfBounds -> -1;
+    next_row = loop j {
+      initial .cur: [int] = [i + 1];
+      while j < n;
+      bj = b[j] else #outOfBounds -> -2;
+      cost = if ai == bj then 0 else 1;
+      up = prev[j + 1] else #outOfBounds -> 0;
+      left = cur[j] else #outOfBounds -> 0;
+      diag = prev[j] else #outOfBounds -> 0;
+      cur' = cur.push(min3(up + 1, left + 1, diag + cost));
+    }.cur;
+    prev' = next_row;
+  }.prev;
+  final_row[n] else #outOfBounds -> -1
+}
+
+/// Naive recursive Levenshtein edit distance on small prefixes for differential equivalence.
+levenshtein_rec(a: [int], b: [int], i: int[0..=8], j: int[0..=8]) -> int {
+  if i == 0 { j } else if j == 0 { i } else {
+    ai = a[i - 1] else #outOfBounds -> -1;
+    bj = b[j - 1] else #outOfBounds -> -2;
+    cost = if ai == bj then 0 else 1;
+    min3(
+      levenshtein_rec(a, b, i - 1, j) + 1,
+      levenshtein_rec(a, b, i, j - 1) + 1,
+      levenshtein_rec(a, b, i - 1, j - 1) + cost,
+    )
+  }
+}
+
+/// Verifies stateful cross-fn fusion inverse identities (`stream_diff(stream_integrate(xs)) == xs`).
+test_stateful_cross_fn_fusion_invariance() -> bool {
+  xs = [3, -1, 4, 0, -5, 2, 7];
+  rt1 = stream_diff(stream_integrate(xs));
+  rt2 = stream_integrate(stream_diff(xs));
+  s3 = sum_all(stream_diff(stream_integrate(xs)));
+  empty_ok = stream_diff(stream_integrate([])).len == 0;
+  single_ok = stream_diff(stream_integrate([42])) == [42];
+  filt_ok = stream_pos_diff(stream_integrate([3, -1, 4, 0, -5, 2, 7])) == [3, -1, 4, 0, -5, 2, 7];
+  rt1 == xs && rt2 == xs && s3 == 10 && empty_ok && single_ok && filt_ok
+}
+
+/// Verifies naive recursive `fib` and 2D `levenshtein` agree exactly with DP/wavefront references.
+test_recdp_fib_and_levenshtein_parity() -> bool {
+  fib_ok = fib_naive(0) == fib_wavefront(0)
+    && fib_naive(1) == fib_wavefront(1)
+    && fib_naive(12) == fib_wavefront(12)
+    && fib_naive(15) == fib_wavefront(15);
+  // "kitten" vs "sitting" -> distance 3
+  a = [107, 105, 116, 116, 101, 110];
+  b = [115, 105, 116, 116, 105, 110, 103];
+  d_dp = levenshtein_dp(a, b);
+  d_rec = levenshtein_rec(a, b, 6, 7);
+  // Identical & empty boundary controls
+  d_same = levenshtein_dp(a, a);
+  d_empty = levenshtein_dp([], b);
+  fib_ok && d_dp == 3 && d_rec == 3 && d_same == 0 && d_empty == 7
+}
+
+/// Verifies vectorizable map-filter-reduce loop agrees with explicit scalar accumulation.
+test_loop_vectorize_map_reduce_parity() -> bool {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < 64;
+    out' = out.push(i * 3 - 20);
+  }.out;
+  dot_a = loop i {
+    initial .s = 0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    s' = s + v * v + 2 * v;
+  }.s;
+  mapped = for x in xs { x * (x + 2) };
+  dot_b = mapped.foldl(0, (a, b) -> a + b);
+  dot_a == dot_b && dot_a > 0
+}
