@@ -34,13 +34,13 @@ fn foreign_library_spec_rejects_relative_slashes_traversal_and_backslashes() {
 
     let bad_src = r#"
 @foreign("./evil.so", "pwn")
-pwn_rel: (int) -> int;
+pwn_rel: (i64) -> i64;
 
 @foreign("../evil.so", "pwn2")
-pwn_trav: (int) -> int;
+pwn_trav: (i64) -> i64;
 
 @foreign("/usr/lib/libm.so.6", "labs")
-ok_abs: (int) -> int;
+ok_abs: (i64) -> i64;
 "#;
     let mut syms = Interner::new();
     let parsed = parse_module_with_mode(FileId(0), bad_src, &mut syms, SyntaxMode::DotAssign);
