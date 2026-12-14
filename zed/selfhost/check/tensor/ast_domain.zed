@@ -24,6 +24,9 @@ import syntax.ast.ty_pat.{Type};
 /// Local alias for AST `TypeId`.
 local type AstTypeId = ast_ids.TypeId;
 
+/// Upper cardinality limit matching Rust `i64::MAX` / fail-closed overflow guard.
+local MAX_FINITE_DOMAIN_PROD: int = 9223372036854775807;
+
 /// Classification of the host domain of a `with units([...])` facet.
 ///
 /// ## Variants
@@ -72,21 +75,27 @@ local classify_range(
   high: ExprId | #none,
   ast: AstArena,
   interner: StringInterner,
-) -> #ok(int) | #err(Utf8String) = match low {
-  #none -> #err("open or unbounded range is not compile-time-finite for per-level unit map"),
-  lo_id -> match high {
+) -> #ok(int) | #err(Utf8String) = if kind is #open {
+  #err("open or unbounded range is not compile-time-finite for per-level unit map")
+} else {
+  match low {
     #none -> #err("open or unbounded range is not compile-time-finite for per-level unit map"),
-    hi_id -> match eval_const_small_int(ast, interner, lo_id) {
-      #none -> #err("symbolic range bound is not compile-time-finite for per-level unit map"),
-      lo -> match eval_const_small_int(ast, interner, hi_id) {
+    lo_id -> match high {
+      #none -> #err("open or unbounded range is not compile-time-finite for per-level unit map"),
+      hi_id -> match eval_const_small_int(ast, interner, lo_id) {
         #none -> #err("symbolic range bound is not compile-time-finite for per-level unit map"),
-        hi -> {
-          len = match kind { #through -> hi - lo + 1, #below -> hi - lo, #open -> hi - lo };
-          if len <= 0 { #err("empty or negative range cannot carry a per-level unit map") } else { #ok(len) }
+        lo -> match eval_const_small_int(ast, interner, hi_id) {
+          #none -> #err("symbolic range bound is not compile-time-finite for per-level unit map"),
+          hi -> {
+            len = match kind { #through -> hi - lo + 1, _ -> hi - lo };
+            if len <= 0 { #err("empty or negative range cannot carry a per-level unit map") } else {
+              #ok(len)
+            }
+          },
         },
       },
     },
-  },
+  }
 };
 
 /// Returns `true` iff [name] is an infinite or non-finite built-in type name.
@@ -99,13 +108,26 @@ local classify_range(
 local is_nonfinite_builtin(name: Utf8String) -> bool = match name {
   "int" -> true,
   "rat" -> true,
+  "f128" -> true,
   "f64" -> true,
   "f32" -> true,
   "f16" -> true,
   "bf16" -> true,
+  "tf32" -> true,
+  "f8e4m3" -> true,
+  "f8e4m3fn" -> true,
+  "f8e4m3fnuz" -> true,
+  "f8e5m2" -> true,
+  "f8e5m2fnuz" -> true,
+  "f6e2m3" -> true,
+  "f6e3m2" -> true,
+  "f4e2m1" -> true,
+  "e8m0" -> true,
   "String" -> true,
+  "string" -> true,
   "Utf8String" -> true,
   "Bytes" -> true,
+  "bytes" -> true,
   "str" -> true,
   "never" -> true,
   "Never" -> true,
@@ -120,6 +142,21 @@ local is_nonfinite_builtin(name: Utf8String) -> bool = match name {
 /// - [saw_nom]: `true` when any user nominal domain was encountered.
 /// - [err]: First invalidity message, or `#none`.
 local struct DomainScanState { stack: [AstTypeId], prod: int, saw_nom: bool, err: Utf8String | #none }
+
+/// Multiplies [st.prod] by [factor] and fails closed if the product exceeds [MAX_FINITE_DOMAIN_PROD].
+///
+/// ## Params
+/// - [st]: Current scan state.
+/// - [factor]: Positive finite dimension cardinality.
+///
+/// ## Returns
+/// Updated [DomainScanState].
+local mul_prod_checked(st: DomainScanState, factor: int) -> DomainScanState {
+  next = st.prod * factor;
+  if next > MAX_FINITE_DOMAIN_PROD {
+    st with { err = "domain cardinality overflows supported finite limit" }
+  } else { st with { prod = next } }
+}
 
 /// Steps one popped [tid] in [classify_level_domain].
 ///
@@ -149,7 +186,7 @@ local step_level_domain(
     st with { stack = s2 }
   },
   #range(r) -> match classify_range(r.low, r.kind, r.high, ast, interner) {
-    #ok(k) -> st with { prod = st.prod * k },
+    #ok(k) -> mul_prod_checked(st, k),
     #err(msg) -> st with { err = msg },
   },
   #name(segs) -> {
@@ -157,7 +194,7 @@ local step_level_domain(
       sym = segs[0] else #outOfBounds -> SymId(raw: 0);
       match interner_resolve(interner, sym) { #none -> "", t -> t }
     } else { "" };
-    if single == "bool" { st with { prod = st.prod * 2 } } else if is_nonfinite_builtin(single) {
+    if single == "bool" { mul_prod_checked(st, 2) } else if is_nonfinite_builtin(single) {
       st with { err = "infinite or non-finite built-in domain cannot attach per-level unit map" }
     } else { st with { saw_nom = true } }
   },
@@ -169,7 +206,7 @@ local step_level_domain(
         ok' = is_singleton_type(arena_ty(ast, alts[i] else #outOfBounds -> 0));
       }.ok;
     if !all_sing { st with { err = "non-finite union domain cannot attach per-level unit map" } } else {
-      st with { prod = st.prod * alts.len }
+      mul_prod_checked(st, alts.len)
     }
   },
   #atom(_) -> st,

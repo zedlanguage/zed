@@ -31,6 +31,39 @@ pub(super) enum UnitsFacetArg {
     Invalid(&'static str),
 }
 
+const ERR_OVERFLOW: &str = "domain cardinality overflows supported finite limit";
+
+fn is_nonfinite_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "int"
+            | "rat"
+            | "f128"
+            | "f64"
+            | "f32"
+            | "f16"
+            | "bf16"
+            | "tf32"
+            | "f8e4m3"
+            | "f8e4m3fn"
+            | "f8e4m3fnuz"
+            | "f8e5m2"
+            | "f8e5m2fnuz"
+            | "f6e2m3"
+            | "f6e3m2"
+            | "f4e2m1"
+            | "e8m0"
+            | "String"
+            | "string"
+            | "Utf8String"
+            | "Bytes"
+            | "bytes"
+            | "str"
+            | "never"
+            | "Never"
+    )
+}
+
 /// Iteratively classifies whether `tid` is a compile-time-finite key domain
 /// suitable for attaching a per-level unit map `with units([...])` (`§8.4`).
 pub(super) fn classify_level_domain(
@@ -55,7 +88,10 @@ pub(super) fn classify_level_domain(
             Type::Range {
                 low, kind, high, ..
             } => match classify_range(*low, *kind, *high, ast, interner) {
-                Ok(k) => exact_prod = exact_prod.saturating_mul(k),
+                Ok(k) => match exact_prod.checked_mul(k) {
+                    Some(next) => exact_prod = next,
+                    None => return DomainFiniteness::Invalid(ERR_OVERFLOW),
+                },
                 Err(msg) => return DomainFiniteness::Invalid(msg),
             },
             Type::Name(segs) => {
@@ -63,17 +99,17 @@ pub(super) fn classify_level_domain(
                     [sym] => interner.resolve(*sym).unwrap_or(""),
                     _ => "",
                 };
-                match single {
-                    "bool" => {
-                        exact_prod = exact_prod.saturating_mul(2);
+                if single == "bool" {
+                    match exact_prod.checked_mul(2) {
+                        Some(next) => exact_prod = next,
+                        None => return DomainFiniteness::Invalid(ERR_OVERFLOW),
                     }
-                    "int" | "rat" | "f64" | "f32" | "f16" | "bf16" | "String" | "Utf8String"
-                    | "Bytes" | "str" | "never" | "Never" => {
-                        return DomainFiniteness::Invalid(
-                            "infinite or non-finite built-in domain cannot attach per-level unit map",
-                        );
-                    }
-                    _ => saw_nominal = true,
+                } else if is_nonfinite_builtin(single) {
+                    return DomainFiniteness::Invalid(
+                        "infinite or non-finite built-in domain cannot attach per-level unit map",
+                    );
+                } else {
+                    saw_nominal = true;
                 }
             }
             Type::Or(alts) => {
@@ -82,7 +118,10 @@ pub(super) fn classify_level_domain(
                         "non-finite union domain cannot attach per-level unit map",
                     );
                 }
-                exact_prod = exact_prod.saturating_mul(alts.len());
+                match exact_prod.checked_mul(alts.len()) {
+                    Some(next) => exact_prod = next,
+                    None => return DomainFiniteness::Invalid(ERR_OVERFLOW),
+                }
             }
             Type::Atom(_) | Type::LitInt { .. } | Type::LitBool(_) | Type::LitString(_) => {}
             _ => {
@@ -113,6 +152,9 @@ fn classify_range(
     ast: &AstArena,
     interner: &Interner,
 ) -> Result<usize, &'static str> {
+    if kind == RangeKind::Open {
+        return Err("open or unbounded range is not compile-time-finite for per-level unit map");
+    }
     let (Some(lo_id), Some(hi_id)) = (low, high) else {
         return Err("open or unbounded range is not compile-time-finite for per-level unit map");
     };
@@ -124,7 +166,8 @@ fn classify_range(
     };
     let len_int = match kind {
         RangeKind::Through => hi.sub(&lo).add(&Int::one()),
-        RangeKind::Below | RangeKind::Open => hi.sub(&lo),
+        RangeKind::Below => hi.sub(&lo),
+        RangeKind::Open => unreachable!("open range rejected above"),
     };
     let Some(len) = len_int.to_i64().and_then(|v| usize::try_from(v).ok()) else {
         return Err("empty or negative range cannot carry a per-level unit map");
@@ -194,4 +237,181 @@ pub(super) fn extract_units_facet_arg(
         out.push(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
     }
     UnitsFacetArg::List(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_span::Span;
+    use zed_syntax::ast::{AstArena, CallArg, Expr, RangeKind, Type, TypeId as AstTypeId};
+
+    fn sp() -> Span {
+        Span::synthetic()
+    }
+
+    fn mk_range(
+        ast: &mut AstArena,
+        base: AstTypeId,
+        low: Option<ExprId>,
+        kind: RangeKind,
+        high: Option<ExprId>,
+    ) -> AstTypeId {
+        let ty = Type::Range {
+            base,
+            low,
+            kind,
+            high,
+        };
+        ast.alloc_type(ty, sp())
+    }
+
+    #[test]
+    fn classify_range_and_exact_product_branches() {
+        let mut ast = AstArena::new();
+        let mut it = Interner::new();
+        let z0 = ast.alloc_expr(Expr::Int(it.intern("0")), sp());
+        let z3 = ast.alloc_expr(Expr::Int(it.intern("3")), sp());
+        let one = ast.alloc_expr(Expr::Int(it.intern("1")), sp());
+        let neg1 = ast.alloc_expr(
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                operand: one,
+            },
+            sp(),
+        );
+        let sym_x = ast.alloc_expr(Expr::Name(it.intern("x")), sp());
+        let t_int = ast.alloc_type(Type::Name(vec![it.intern("int")]), sp());
+
+        // Bug 1: RangeKind::Open must fail closed even if high is Some.
+        for bad in [
+            mk_range(&mut ast, t_int, Some(z0), RangeKind::Open, Some(z3)),
+            mk_range(&mut ast, t_int, None, RangeKind::Below, Some(z3)),
+            mk_range(&mut ast, t_int, Some(z0), RangeKind::Below, Some(sym_x)),
+            mk_range(&mut ast, t_int, Some(z3), RangeKind::Below, Some(z3)),
+            mk_range(&mut ast, t_int, Some(z3), RangeKind::Through, Some(neg1)),
+        ] {
+            assert!(matches!(
+                classify_level_domain(bad, &ast, &it),
+                DomainFiniteness::Invalid(_)
+            ));
+        }
+
+        let r_ok = mk_range(&mut ast, t_int, Some(neg1), RangeKind::Through, Some(z3));
+        let t_bool = ast.alloc_type(Type::Name(vec![it.intern("bool")]), sp());
+        let t_atom = ast.alloc_type(Type::Atom(it.intern("a")), sp());
+        let t_li = ast.alloc_type(
+            Type::LitInt {
+                neg: false,
+                text: it.intern("1"),
+            },
+            sp(),
+        );
+        let t_lb = ast.alloc_type(Type::LitBool(true), sp());
+        let t_ls = ast.alloc_type(Type::LitString(it.intern("\"x\"")), sp());
+        let t_or = ast.alloc_type(Type::Or(vec![t_atom, t_li, t_lb, t_ls]), sp());
+        let t_tup = ast.alloc_type(Type::Tuple(vec![r_ok, t_bool, t_or, t_atom]), sp());
+        assert!(matches!(
+            classify_level_domain(t_tup, &ast, &it),
+            DomainFiniteness::Exact(40)
+        ));
+    }
+
+    #[test]
+    fn classify_nonfinite_nominal_and_overflow_branches() {
+        let mut ast = AstArena::new();
+        let mut it = Interner::new();
+        let z0 = ast.alloc_expr(Expr::Int(it.intern("0")), sp());
+        let big = ast.alloc_expr(Expr::Int(it.intern("10000000000")), sp());
+        let t_int = ast.alloc_type(Type::Name(vec![it.intern("int")]), sp());
+        let t_bool = ast.alloc_type(Type::Name(vec![it.intern("bool")]), sp());
+        let t_atom = ast.alloc_type(Type::Atom(it.intern("a")), sp());
+        let t_or = ast.alloc_type(Type::Or(vec![t_atom, t_atom]), sp());
+
+        // Bug 2: extended non-finite builtins rejected.
+        for bad in ["bytes", "string", "f128", "tf32", "f8e4m3fn", "e8m0", "int"] {
+            let tid = ast.alloc_type(Type::Name(vec![it.intern(bad)]), sp());
+            assert!(matches!(
+                classify_level_domain(tid, &ast, &it),
+                DomainFiniteness::Invalid(_)
+            ));
+        }
+        let t_nom = ast.alloc_type(Type::Name(vec![it.intern("Body")]), sp());
+        let t_q = ast.alloc_type(Type::Name(vec![it.intern("m"), it.intern("Body")]), sp());
+        assert!(matches!(
+            classify_level_domain(t_nom, &ast, &it),
+            DomainFiniteness::FiniteNominal
+        ));
+        assert!(matches!(
+            classify_level_domain(t_q, &ast, &it),
+            DomainFiniteness::FiniteNominal
+        ));
+        for bad in [
+            AstTypeId(9999),
+            ast.alloc_type(Type::Or(vec![t_int]), sp()),
+            ast.alloc_type(Type::Array(t_int), sp()),
+        ] {
+            assert!(matches!(
+                classify_level_domain(bad, &ast, &it),
+                DomainFiniteness::Invalid(_)
+            ));
+        }
+
+        // Bug 3: checked_mul overflow must fail closed (never saturate).
+        let r_big = mk_range(&mut ast, t_int, Some(z0), RangeKind::Below, Some(big));
+        for ov in [
+            ast.alloc_type(Type::Tuple(vec![r_big, r_big, r_big]), sp()),
+            ast.alloc_type(Type::Tuple(vec![r_big, r_big, t_bool]), sp()),
+            ast.alloc_type(Type::Tuple(vec![r_big, r_big, t_or]), sp()),
+        ] {
+            assert!(matches!(
+                classify_level_domain(ov, &ast, &it),
+                DomainFiniteness::Invalid(ERR_OVERFLOW)
+            ));
+        }
+    }
+
+    #[test]
+    fn extract_units_facet_arg_all_forms() {
+        let mut ast = AstArena::new();
+        let mut it = Interner::new();
+        let s_m = ast.alloc_expr(Expr::String(it.intern("\"m\"")), sp());
+        let s_esc = ast.alloc_expr(Expr::String(it.intern("\"m/s\"")), sp());
+        let n_1 = ast.alloc_expr(Expr::Int(it.intern("1")), sp());
+        let arr_ok = ast.alloc_expr(Expr::Array(vec![s_m, s_esc]), sp());
+        let arr_bad = ast.alloc_expr(Expr::Array(vec![s_m, n_1]), sp());
+        let mk = |v| CallArg {
+            label: None,
+            value: v,
+            span: sp(),
+        };
+
+        assert!(matches!(
+            extract_units_facet_arg(&ast, &[], &it),
+            UnitsFacetArg::Invalid(_)
+        ));
+        assert!(matches!(
+            extract_units_facet_arg(&ast, &[mk(Some(s_m)), mk(Some(arr_ok))], &it),
+            UnitsFacetArg::Invalid(_)
+        ));
+        assert!(matches!(
+            extract_units_facet_arg(&ast, &[mk(Some(s_m)), mk(Some(s_esc))], &it),
+            UnitsFacetArg::ScalarOrOther
+        ));
+        assert!(matches!(
+            extract_units_facet_arg(&ast, &[mk(None)], &it),
+            UnitsFacetArg::ScalarOrOther
+        ));
+        assert!(matches!(
+            extract_units_facet_arg(&ast, &[mk(Some(s_m))], &it),
+            UnitsFacetArg::ScalarOrOther
+        ));
+        assert!(matches!(
+            extract_units_facet_arg(&ast, &[mk(Some(arr_bad))], &it),
+            UnitsFacetArg::Invalid(_)
+        ));
+        assert!(matches!(
+            extract_units_facet_arg(&ast, &[mk(Some(arr_ok))], &it),
+            UnitsFacetArg::List(v) if v == ["m", "m/s"]
+        ));
+    }
 }

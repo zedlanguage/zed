@@ -241,27 +241,18 @@ pub(crate) fn schedule_next_while_or_finish(
     if !st.parsed.until_conds.is_empty() {
         let parent = st.cur_reg;
         let (br_stop, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-        let fv = ctx.emit_const(
-            br_stop,
-            ConstVal::Bool(false),
-            EdgeFact::typed(ZirType::Bool),
-            st.span,
-        );
+        let bool_f = EdgeFact::typed(ZirType::Bool);
+        let fv = ctx.emit_const(br_stop, ConstVal::Bool(false), bool_f, st.span);
         ctx.set_region_results(br_stop, &[fv, st.step_fail_atom]);
         let (br_check, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
         ctx.cur_region = br_check;
         let mark = ctx.mark_scope();
-        st.cur_t = st.next_t;
-        st.cur_frames_map = st.next_frames_map;
-        st.cur_hist_state = st.next_hist_state;
-        bind_loop_scope_vars(ctx, st, st.next_t, &st.next_gen_vals);
         st.next_while_gamma = Some((parent, br_stop, br_check, mark));
-    } else {
-        st.cur_t = st.next_t;
-        st.cur_frames_map = st.next_frames_map;
-        st.cur_hist_state = st.next_hist_state;
-        bind_loop_scope_vars(ctx, st, st.next_t, &st.next_gen_vals);
     }
+    st.cur_t = st.next_t;
+    st.cur_frames_map = st.next_frames_map;
+    st.cur_hist_state = st.next_hist_state;
+    bind_loop_scope_vars(ctx, st, st.next_t, &st.next_gen_vals);
     let first = st.parsed.while_conds[0];
     st.guard_chain = Some(GuardChainState::new(
         ctx.cur_region,
@@ -379,6 +370,11 @@ pub(crate) fn emit_filled_locals_buf(
     )
 }
 
+fn emit_idx_const(ctx: &mut ZirLowerer<'_>, reg: RegionId, idx: usize, span: Span) -> ValueId {
+    let c = ConstVal::Int(Int::from(i64::try_from(idx).unwrap_or(0)));
+    ctx.emit_const(reg, c, EdgeFact::typed(ZirType::Int), span)
+}
+
 pub(crate) fn emit_array_get(
     ctx: &mut ZirLowerer<'_>,
     reg: RegionId,
@@ -387,12 +383,7 @@ pub(crate) fn emit_array_get(
     fact: &EdgeFact,
     span: Span,
 ) -> ValueId {
-    let idx_v = ctx.emit_const(
-        reg,
-        ConstVal::Int(Int::from(i64::try_from(idx).unwrap_or(0))),
-        EdgeFact::typed(ZirType::Int),
-        span,
-    );
+    let idx_v = emit_idx_const(ctx, reg, idx, span);
     ctx.emit_prim(reg, PrimOp::ArrayGet, &[arr, idx_v], fact.clone(), span)
 }
 
@@ -405,12 +396,7 @@ pub(crate) fn emit_array_set(
     arr_fact: &EdgeFact,
     span: Span,
 ) -> ValueId {
-    let idx_v = ctx.emit_const(
-        reg,
-        ConstVal::Int(Int::from(i64::try_from(idx).unwrap_or(0))),
-        EdgeFact::typed(ZirType::Int),
-        span,
-    );
+    let idx_v = emit_idx_const(ctx, reg, idx, span);
     ctx.emit_prim(
         reg,
         PrimOp::ArraySet,
