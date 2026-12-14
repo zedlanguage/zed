@@ -114,6 +114,11 @@ uimg_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } el
   xs.set(i, v) else #outOfBounds -> xs
 };
 
+local uimg_make_persistent(xs: [int]) -> [int] = if xs.len < 16 { xs } else {
+  ys = uimg_set(xs, 0, uimg_get(xs, 0, 0));
+  if xs.len == ys.len then ys else xs
+};
+
 uimg_mix(a: int, b: int) -> int {
   m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
   abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
@@ -466,13 +471,13 @@ unit_image_build_table(n_atoms: int) -> UnitImage {
     atom_count: n,
     reloc_count: n * 2,
     atom_offset: lp.off,
-    atom_size: lp.sz,
+    atom_size: uimg_make_persistent(lp.sz),
     atom_cap: lp.cap,
     atom_kind: lp.kind,
-    atom_hash: lp.hash,
-    atom_epoch: lp.ep,
-    loc_line: lp.line,
-    loc_col: lp.col,
+    atom_hash: uimg_make_persistent(lp.hash),
+    atom_epoch: uimg_make_persistent(lp.ep),
+    loc_line: uimg_make_persistent(lp.line),
+    loc_col: uimg_make_persistent(lp.col),
     atom_reloc_off: lp.roff_csr,
     reloc_offset: lp.roff,
     reloc_kind: lp.rkind,

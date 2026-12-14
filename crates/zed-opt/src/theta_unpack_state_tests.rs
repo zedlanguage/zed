@@ -439,3 +439,32 @@ fn covers_edge_guards_for_keys_outer_next_mismatched_init_and_multi_use() {
         0
     );
 }
+
+#[test]
+fn unchanged_projected_field_backedge_rewrites_to_unpacked_param() {
+    let mut m = build_tuple_theta_module(true, false);
+    // Replace field 1's back-edge input to TupleMake with its own TupleGet projection
+    // output (unchanged loop-carried HeapRc field across iterations).
+    let get1_out = m
+        .nodes
+        .iter_enumerated()
+        .find(|(_, n)| n.region == RegionId(1) && n.kind == NodeKind::Prim(PrimOp::TupleGet(1)))
+        .map(|(nid, _)| m.node_outputs(nid).unwrap()[0])
+        .unwrap();
+    let make_nid = m
+        .nodes
+        .iter_enumerated()
+        .find(|(_, n)| n.region == RegionId(1) && n.kind == NodeKind::Prim(PrimOp::TupleMake))
+        .unwrap()
+        .0;
+    let in_span = m.nodes.get(make_nid).unwrap().inputs;
+    m.value_pool[(in_span.start + 1) as usize] = get1_out;
+
+    let rep = unpack_theta_aggregate_state(&mut m).expect("valid ZIR after unpack");
+    assert_eq!(rep.slots_unpacked, 1);
+    assert_eq!(rep.fields_unpacked, 2);
+    let body = m.regions.get(RegionId(1)).unwrap();
+    // Unchanged field 1 back-edge must refer to its unpacked RegionParam, not neutralized Unit!
+    assert_eq!(body.results[3], body.params[2]);
+    assert_ne!(body.results[3], get1_out);
+}

@@ -187,6 +187,27 @@ record_unpacked_slot(
   aggregates_eliminated: report.aggregates_eliminated + if eliminated_make { 1 } else { 0 },
 );
 
+/// Remaps a neutralized projection value ID [val_id] in rebuilt `Theta` back-edge results.
+///
+/// ## Params
+/// - [val_id]: Candidate back-edge result value ID.
+/// - [proj_from]: Folded `TupleGet`/`RecordGet` output value IDs.
+/// - [param_to]: Replacement unpacked `RegionParam` value IDs.
+///
+/// ## Returns
+/// Replacement `RegionParam` value ID when [val_id] matches a folded projection, else [val_id].
+remap_backedge_result(val_id: int, proj_from: [int], param_to: [int]) -> int {
+  n = proj_from.len;
+  loop i {
+    initial cur: int = val_id;
+    while i < n && i < param_to.len;
+    src = proj_from[i] else #outOfBounds -> -1;
+    dst = param_to[i] else #outOfBounds -> cur;
+    cur' = if cur == src { dst } else { cur };
+    cur'
+  }
+}
+
 /// Self-test covering tuple/record eligibility, escape rejection, and report accounting.
 ///
 /// ## Returns
@@ -214,5 +235,7 @@ verify_theta_unpack_state() -> bool {
     && r1.fields_unpacked == 3
     && r1.projections_folded == 3
     && r1.aggregates_eliminated == 1;
-  c1 && c2 && c3 && c4 && c5 && c6
+  c7 = remap_backedge_result(42, [42, 43], [100, 101]) == 100
+    && remap_backedge_result(77, [42, 43], [100, 101]) == 77;
+  c1 && c2 && c3 && c4 && c5 && c6 && c7
 }

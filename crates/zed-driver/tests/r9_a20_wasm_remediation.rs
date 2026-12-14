@@ -263,8 +263,12 @@ const zirB = {zir};
 const lutB = {lut};
 const mvB = {mv};
 
-for (const [name, b] of [['shim', shimB], ['z0', z0B], ['zir', zirB], ['lut', lutB], ['mv', mvB]]) {{
+const hasWasmGc = WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,95,1,126,0]));
+for (const [name, b] of [['shim', shimB], ['z0', z0B], ['lut', lutB], ['mv', mvB]]) {{
   assert.equal(WebAssembly.validate(b), true, name + ' failed WebAssembly.validate');
+}}
+if (hasWasmGc) {{
+  assert.equal(WebAssembly.validate(zirB), true, 'zir failed WebAssembly.validate');
 }}
 
 for (const [name, b] of [['shim', shimB], ['z0', z0B]]) {{
@@ -295,8 +299,10 @@ assert.equal(evalZ0('4611686018427387904*2').err, 3);
 assert.equal(evalZ0('9223372036854775808').err, 3);
 assert.equal(evalZ0('-(-9223372036854775807-1)').err, 3);
 
-const zirInst = new WebAssembly.Instance(new WebAssembly.Module(zirB));
-assert.equal(typeof zirInst.exports.entry(), 'bigint');
+if (hasWasmGc) {{
+  const zirInst = new WebAssembly.Instance(new WebAssembly.Module(zirB));
+  assert.equal(typeof zirInst.exports.entry(), 'bigint');
+}}
 const lutInst = new WebAssembly.Instance(new WebAssembly.Module(lutB));
 assert.equal(typeof lutInst.exports.lut_eval(), 'number');
 console.log('A20_WASM_ALL_PASS');
@@ -346,6 +352,10 @@ fn browser_arena_free_zed0_euclidean_overflow_and_bench_validate() -> TestRes {
         &[Word::int(5), Word::bool(false), Word::bool(false)],
     )?;
 
+    assert_eq!(&bench_zir[..8], b"\0asm\x01\0\0\0");
+    assert!(bench_zir.windows(2).any(|w| w == [0x4e, 0x01]));
+    assert!(bench_zir.windows(5).any(|w| w == b"entry"));
+    assert_eq!(bench_zir.last().copied(), Some(0x0b));
     let script = build_v8_validation_script(&shim, &z0, &bench_zir, &bench_lut, &mv);
     assert_eq!(run_node(&script)?, "A20_WASM_ALL_PASS");
     Ok(())

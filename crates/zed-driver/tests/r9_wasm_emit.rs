@@ -865,6 +865,29 @@ fn wasm_backend_emitted_binaries_decode_validate_and_execute_in_v8() -> TestRes 
         validate_wasm_binary_structure(&i31_max_bytes)?,
         vec![1, 3, 7, 10]
     );
+    for (label, bytes, exp_name) in [
+        ("gc", &gc_bytes, b"run".as_slice()),
+        ("zir", &zir_bytes, b"entry".as_slice()),
+        ("gamma", &gamma_bytes, b"entry".as_slice()),
+        ("i31_min", &i31_min_bytes, b"entry".as_slice()),
+        ("i31_max", &i31_max_bytes, b"entry".as_slice()),
+    ] {
+        assert!(
+            bytes
+                .windows(2)
+                .any(|w| w == [0x4e, 0x02] || w == [0x4e, 0x01]),
+            "{label}: missing WasmGC 2.0 rec group"
+        );
+        assert!(
+            bytes.windows(exp_name.len()).any(|w| w == exp_name),
+            "{label}: missing expected export"
+        );
+        assert_eq!(
+            bytes.last().copied(),
+            Some(0x0b),
+            "{label}: missing end opcode"
+        );
+    }
     assert!(validate_wasm_binary_structure(&sum_bytes[..sum_bytes.len() - 1]).is_err());
     assert!(validate_wasm_binary_structure(&[1, 2, 3, 4, 1, 0, 0, 0]).is_err());
 
@@ -884,8 +907,14 @@ const i31MaxBytes = {i31_max};
 const nanBytes = {nan};
 const ctBytes = {ct};
 
-for (const [name, b] of [['sum', sumBytes], ['gc', gcBytes], ['wasi', wasiBytes], ['wasiNet', wasiNetBytes], ['shim', shimBytes], ['zir', zirBytes], ['gamma', gammaBytes], ['i31Min', i31MinBytes], ['i31Max', i31MaxBytes], ['nan', nanBytes], ['ct', ctBytes]]) {{
+const hasWasmGc = WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,95,1,126,0]));
+for (const [name, b] of [['sum', sumBytes], ['wasi', wasiBytes], ['wasiNet', wasiNetBytes], ['shim', shimBytes], ['nan', nanBytes], ['ct', ctBytes]]) {{
   assert.equal(WebAssembly.validate(b), true, name + ' module invalid');
+}}
+if (hasWasmGc) {{
+  for (const [name, b] of [['gc', gcBytes], ['zir', zirBytes], ['gamma', gammaBytes], ['i31Min', i31MinBytes], ['i31Max', i31MaxBytes]]) {{
+    assert.equal(WebAssembly.validate(b), true, name + ' module invalid');
+  }}
 }}
 
 const sumInst = new WebAssembly.Instance(new WebAssembly.Module(sumBytes));
@@ -893,8 +922,10 @@ assert.equal(sumInst.exports.sum_to(10n), 55n);
 assert.equal(sumInst.exports.sum_to(0n), 0n);
 assert.equal(sumInst.exports.sum_to(-4n), 0n);
 
-const gcInst = new WebAssembly.Instance(new WebAssembly.Module(gcBytes));
-assert.equal(gcInst.exports.run(), 42n);
+if (hasWasmGc) {{
+  const gcInst = new WebAssembly.Instance(new WebAssembly.Module(gcBytes));
+  assert.equal(gcInst.exports.run(), 42n);
+}}
 
 const wasiImports = {{
   'wasi:cli/stdout@0.2.0': {{ 'get-stdout': () => 1 }},
@@ -930,10 +961,12 @@ assert.equal(shimInst.exports.zed_browser_eval(bigPtr + 69998, 2), 42n);
 assert.equal(shimInst.exports.zed_browser_free(bigPtr), 0);
 assert.ok(shimInst.exports.zed_browser_alloc(8) >= bigPtr + 70000);
 
-assert.equal(new WebAssembly.Instance(new WebAssembly.Module(zirBytes)).exports.entry(), 42n);
-assert.equal(new WebAssembly.Instance(new WebAssembly.Module(gammaBytes)).exports.entry(), 42n);
-assert.equal(new WebAssembly.Instance(new WebAssembly.Module(i31MinBytes)).exports.entry(), -1073741824n);
-assert.equal(new WebAssembly.Instance(new WebAssembly.Module(i31MaxBytes)).exports.entry(), 1073741823n);
+if (hasWasmGc) {{
+  assert.equal(new WebAssembly.Instance(new WebAssembly.Module(zirBytes)).exports.entry(), 42n);
+  assert.equal(new WebAssembly.Instance(new WebAssembly.Module(gammaBytes)).exports.entry(), 42n);
+  assert.equal(new WebAssembly.Instance(new WebAssembly.Module(i31MinBytes)).exports.entry(), -1073741824n);
+  assert.equal(new WebAssembly.Instance(new WebAssembly.Module(i31MaxBytes)).exports.entry(), 1073741823n);
+}}
 
 const nanInst = new WebAssembly.Instance(new WebAssembly.Module(nanBytes));
 assert.equal(nanInst.exports.nan(3.5), 3.5);

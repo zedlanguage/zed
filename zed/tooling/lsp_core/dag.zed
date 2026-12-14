@@ -76,6 +76,11 @@ dag_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } els
   xs.set(i, v) else #outOfBounds -> xs
 };
 
+local dag_make_persistent(xs: [int]) -> [int] = if xs.len < 16 { xs } else {
+  ys = dag_set(xs, 0, dag_get(xs, 0, 0));
+  if xs.len == ys.len then ys else xs
+};
+
 dag_mix(a: int, b: int) -> int {
   m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
   abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
@@ -449,6 +454,8 @@ dag_build_workspace_linear(n_units: int) -> LspDag {
     zeros' = zeros.push(0).push(0).push(0).push(0);
     ones' = ones.push(1).push(1).push(1).push(1);
   };
+  zeros_p = dag_make_persistent(lp.zeros);
+  ones_p = dag_make_persistent(lp.ones);
   LspDag(
     node_count: total,
     edge_count: groups * 4,
@@ -458,15 +465,15 @@ dag_build_workspace_linear(n_units: int) -> LspDag {
     succ_dst: lp.succ_dst,
     succ_dom_mask: lp.succ_dom,
     export_mask: lp.exp_mask,
-    body_hash: lp.body_h,
-    iface_hash: lp.iface_h,
-    val_hash: lp.val_h,
-    dirty_stamp: lp.zeros,
-    queued_stamp: lp.zeros,
-    pending_stamp: lp.zeros,
-    pending_xor: lp.zeros,
-    eval_count: lp.zeros,
-    memo_refcount: lp.ones,
-    memo_live: lp.ones,
+    body_hash: dag_make_persistent(lp.body_h),
+    iface_hash: dag_make_persistent(lp.iface_h),
+    val_hash: dag_make_persistent(lp.val_h),
+    dirty_stamp: zeros_p,
+    queued_stamp: zeros_p,
+    pending_stamp: zeros_p,
+    pending_xor: zeros_p,
+    eval_count: zeros_p,
+    memo_refcount: ones_p,
+    memo_live: ones_p,
   )
 }

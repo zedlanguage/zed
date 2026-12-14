@@ -36,6 +36,7 @@ struct ThetaRebuild {
     post_nodes: Vec<NodeId>,
     dead_nodes: Vec<NodeId>,
     dead_makes: Vec<(NodeId, ValueId)>,
+    proj_substs: Vec<(ValueId, ValueId)>,
 }
 
 fn count_uses_in_region_tree(module: &ZirModule, root: RegionId, needle: ValueId) -> usize {
@@ -323,6 +324,7 @@ fn apply_slot_unpack(
     rb.new_results.extend_from_slice(&plan.next_fields);
     for (proj_rid, proj_nid, proj_out, f_idx) in plan.proj_nodes {
         rewrite_uses_in_region_tree(module, proj_rid, proj_out, slot_params[f_idx]);
+        rb.proj_substs.push((proj_out, slot_params[f_idx]));
         rb.dead_nodes.push(proj_nid);
         report.projections_folded += 1;
     }
@@ -444,7 +446,15 @@ fn commit_theta_unpack(
     }
     if let Some(body_reg) = module.regions.get_mut(body_rid) {
         body_reg.params = rb.new_params.clone();
-        body_reg.results = rb.new_results.clone();
+        let mut new_results = rb.new_results.clone();
+        for &(from, to) in &rb.proj_substs {
+            for res in &mut new_results {
+                if *res == from {
+                    *res = to;
+                }
+            }
+        }
+        body_reg.results = new_results;
     }
     let unit_cid = module.consts.push(ConstVal::Unit);
     for &nid in &rb.dead_nodes {
