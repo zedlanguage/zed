@@ -258,7 +258,7 @@ impl<'a> TaintBuilder<'a> {
                 self.finish_without_expr(eid, *base, args, expr_vals, closure_envs, call_chains)
             }
             Expr::Remap(r) => {
-                let r_cloned = (**r).clone();
+                let r_cloned = (*r).clone();
                 self.finish_remap_expr(
                     eid,
                     &r_cloned,

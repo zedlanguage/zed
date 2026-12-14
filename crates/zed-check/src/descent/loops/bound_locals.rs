@@ -79,7 +79,9 @@ fn record_unprimed_targets(
 fn push_index_key_exprs(keys: &[IndexKey], out: &mut FastHashSet<SymId>, exprs: &mut Vec<ExprId>) {
     for k in keys {
         match *k {
-            IndexKey::Bound { var, iter } => {
+            IndexKey::Bound {
+                name: var, iter, ..
+            } => {
                 out.insert(var);
                 exprs.push(iter);
             }

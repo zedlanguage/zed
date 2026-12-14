@@ -17,11 +17,9 @@ mod leak;
 mod width;
 
 use self::callee::{or_secret_def_raw, propagate_secret_defs};
+pub(super) use self::leak::check_cryptosafe_secret_leaks;
 pub use self::leak::{E_CRYPTOSAFE_SECRET_INDEX, E_CRYPTOSAFE_SECRET_LOOP};
-pub(super) use self::leak::{
-    check_cryptosafe_secret_leaks, expr_secret_mask, push_crypto_expr_children,
-    record_expr_crypto_sites,
-};
+use self::leak::{expr_secret_mask, push_crypto_expr_children, record_expr_crypto_sites};
 pub use self::width::E_CRYPTOSAFE_UNBOUNDED_INT;
 pub(super) use self::width::check_cryptosafe_int_width;
 

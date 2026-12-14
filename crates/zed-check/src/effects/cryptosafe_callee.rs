@@ -13,7 +13,7 @@ use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
-use zed_syntax::ast::{CallArg, Decl, Expr, ExprId, Stmt};
+use zed_syntax::ast::{CallArg, Decl, DeclId, Expr, ExprId, Stmt};
 
 use super::super::DeadBranchTable;
 use super::super::walk::{push_non_block_children, push_stmt_body_exprs};
