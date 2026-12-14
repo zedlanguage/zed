@@ -359,6 +359,23 @@ mod security_tests {
         let err = verify_linked_elf_no_rpaths(&bin).unwrap_err();
         assert!(err.to_string().contains("DT_RPATH/DT_RUNPATH"), "{err}");
 
+        let clean_bin = dir.join("m_clean");
+        let st2 = Command::new("cc")
+            .arg(&src)
+            .args(["-o"])
+            .arg(&clean_bin)
+            .status()
+            .unwrap();
+        assert!(st2.success());
+        let ok_bin = LinkedBinary {
+            path: clean_bin,
+            size_bytes: 1,
+            linker_used: LinkerKind::SystemDriver,
+            stripped: false,
+            archive_cache_hit: false,
+        };
+        assert!(verify_and_keep_linked_elf(ok_bin).is_ok());
+
         let bad_obj = AotObject {
             bytes: b"not-an-object".to_vec(),
             opt_stats: crate::OptStats::default(),
@@ -368,6 +385,7 @@ mod security_tests {
         let cfg = LinkConfig::new(dir.join("out_bad"));
         let mut cache = RuntimeArchiveCache::default();
         assert!(link_executable_with_cache(&bad_obj, &cfg, &mut cache).is_err());
+        assert!(link_executable_with_native_libs(&bad_obj, &cfg, &[]).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

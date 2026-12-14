@@ -335,7 +335,24 @@ fn port_caps_path_and_proc_intersection_match_exact_semantics() -> TestRes {
     let mut empty_grant = PortCaps::deny_all();
     empty_grant.read_paths.insert(String::new());
     assert!(empty_grant.check_read_path("/any/path").is_err());
+    assert!(empty_grant.check_read_path("/").is_err());
     assert!(empty_grant.check_read_path("").is_err());
+    assert!(empty_grant.check_read_path("rel/file.txt").is_err());
+
+    let mut root_grant = PortCaps::deny_all();
+    root_grant.read_paths.insert("/".to_owned());
+    assert!(root_grant.check_read_path("/etc/passwd").is_ok());
+    assert!(root_grant.check_read_path("rel/file.txt").is_err());
+
+    let pmu_caps = PortCaps::deny_all().with_pmu(true);
+    assert!(pmu_caps.check_pmu().is_ok());
+    assert!(PortCaps::deny_all().check_pmu().is_err());
+
+    let ga = ProcGrant::new("/bin/a")?;
+    let gb = ProcGrant::new("/bin/b")?;
+    let ca = PortCaps::deny_all().allow_proc_spawn(ga);
+    let cb = PortCaps::deny_all().allow_proc_spawn(gb);
+    assert!(ca.intersect(&cb).proc_spawn.is_empty());
 
     // ProcGrant intersection merges equal-executable runs without dropping multi-grant envs.
     let mut expected_procs = BTreeSet::new();
