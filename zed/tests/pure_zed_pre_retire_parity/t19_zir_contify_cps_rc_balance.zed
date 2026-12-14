@@ -1,0 +1,98 @@
+//! Pre-retirement parity suite 19: tail-call contification, mutually recursive state machines, join-point
+//! capture preservation, zero-leak Perceus RC across nested closures/tuples/arrays, and multi-arm
+//! failure-atom propagation.
+
+/// Captured environment record threaded across contified tail-call state transitions.
+struct EnvFrame { bias: int, scale: int, tag: Utf8String }
+
+/// Tail-recursive accumulator loop eligible for contification with captured [frame].
+tail_accum(n: int[0..=200], acc: int, frame: EnvFrame) -> int {
+  if n == 0 { acc + frame.bias } else { tail_accum(n - 1, acc + n * frame.scale, frame) }
+}
+
+/// First state of a mutually recursive tail-call state machine (`ping_pong_a` <-> `ping_pong_b`).
+ping_pong_a(n: int[0..=150], acc: int, bias: int) -> int {
+  if n == 0 { acc } else { ping_pong_b(n - 1, acc + bias + n, bias) }
+}
+
+/// Second state of a mutually recursive tail-call state machine (`ping_pong_b` <-> `ping_pong_a`).
+ping_pong_b(n: int[0..=150], acc: int, bias: int) -> int {
+  if n == 0 { acc + 1 } else { ping_pong_a(n - 1, acc - bias + 2 * n, bias) }
+}
+
+/// Join-point capture preservation: both branches build closures capturing distinct locals.
+join_capture_dispatch(sel: bool, k: int, xs: [int]) -> int {
+  f = if sel { ((x: int) -> x * k + xs.len) } else { ((x: int) -> x + k * 2 + xs.len) };
+  f(10) + f(20)
+}
+
+/// Builds and drops nested tuples/arrays/closures in a loop to verify balanced Perceus RC.
+nested_rc_churn(iters: int[0..=64], seed: int) -> int {
+  st = loop i {
+    initial .total = 0;
+    while i < iters;
+    pair = ([seed + i, seed + i * 2], (i, "frame"));
+    vals, meta = pair;
+    v0 = vals[0];
+    v1 = vals[1];
+    idx, _lbl = meta;
+    fn_step = (z: int) -> z + v0 + v1 - idx;
+    total' = total + fn_step(1);
+  };
+  st.total
+}
+
+/// Fallible tail-recursive search propagating `#outOfBounds` and `#divByZero` cleanly.
+fallible_tail_scan(xs: [int], i: int, denom: int, acc: int) -> int | #outOfBounds | #divByZero {
+  if i >= xs.len { acc } else {
+    v = xs[i];
+    q = v div denom;
+    fallible_tail_scan(xs, i + 1, denom, acc + q)
+  }
+}
+
+/// Verifies tail-call contification and mutual recursion state-machine exactness.
+test_tail_contify_and_mutual_recursion() -> bool {
+  frame = EnvFrame(bias: 7, scale: 3, tag: "contify");
+  // sum(1..=100) * 3 + 7 = 5050 * 3 + 7 = 15157
+  r_tail = tail_accum(100, 0, frame);
+  // Compare mutually recursive ping_pong_a against direct iterative reference
+  r_mut = ping_pong_a(40, 0, 5);
+  ref_mut = loop k {
+    initial .acc = 0;
+    initial .state_a = true;
+    while k < 40;
+    rem = 40 - k;
+    if state_a {
+      acc' = acc + 5 + rem;
+      state_a' = false;
+    } else {
+      acc' = acc - 5 + 2 * rem;
+      state_a' = true;
+    };
+  }.acc;
+  r_tail == 15157 && r_mut == ref_mut
+}
+
+/// Verifies join-point closure captures preserve distinct branch environments.
+test_join_point_capture_preservation() -> bool {
+  xs = [1, 2, 3, 4];
+  // sel=true: (10*5+4) + (20*5+4) = 54 + 104 = 158 sel=false: (10+10+4) + (20+10+4) = 24 + 34 = 58
+  join_capture_dispatch(true, 5, xs) == 158 && join_capture_dispatch(false, 5, xs) == 58
+}
+
+/// Verifies nested closure/tuple/array RC balance across repeated iterations.
+test_nested_closure_tuple_array_rc_balance() -> bool {
+  // Each iter: 1 + (seed + i) + (seed + 2i) - i = 2*seed + 1 + 2*i For iters=20, seed=3: sum_{i=0..19} (7 +
+  // 2i) = 20*7 + 2*(19*20/2) = 140 + 380 = 520
+  nested_rc_churn(20, 3) == 520 && nested_rc_churn(0, 99) == 0
+}
+
+/// Negative controls: failure-atom propagation across tail-recursive calls (`#divByZero` & `#outOfBounds`).
+test_contify_failure_atom_propagation() -> bool {
+  xs = [10, 20, 30];
+  ok_v = fallible_tail_scan(xs, 0, 5, 0) else #outOfBounds -> -1, #divByZero -> -2;
+  div0_v = fallible_tail_scan(xs, 0, 0, 0) else #outOfBounds -> -1, #divByZero -> -2;
+  oob_v = fallible_tail_scan(xs, -1, 5, 0) else #outOfBounds -> -1, #divByZero -> -2;
+  ok_v == 12 && div0_v == -2 && oob_v == -1
+}
