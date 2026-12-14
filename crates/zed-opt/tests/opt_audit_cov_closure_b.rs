@@ -13,8 +13,9 @@ use zed_num::Int;
 use zed_opt::fold_plan::Determinism;
 use zed_opt::fold_plan_lower::apply_fold_plans;
 use zed_opt::rec_fuse::{RecFuseConfig, optimize_rec_fuse};
-use zed_opt::vmap_batch_lift::{BatchLiftConfig, LiftDecision, plan_batch_lifts};
+use zed_opt::vmap_batch_lift::{BatchLiftConfig, plan_batch_lifts};
 use zed_span::Span;
+use zed_zir::ml_kernel::LiftDecision;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType,
 };
@@ -168,10 +169,16 @@ fn build_vmap_nest(mode: u8) -> zed_zir::ZirModule {
         .expect("ea");
 
     let (ob, op) = b
-        .create_region(RegionKind::ThetaBody, &[int_f(), arr_i_f()])
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(int_f()), ParamSpec::new(arr_i_f())],
+        )
         .expect("ob");
     let (ib, ip) = b
-        .create_region(RegionKind::ThetaBody, &[int_f(), int_f()])
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(int_f()), ParamSpec::new(int_f())],
+        )
         .expect("ib");
     let idx = match mode {
         0 => {
