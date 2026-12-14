@@ -113,11 +113,12 @@ fn reference(
     Ok(grid)
 }
 
-fn back(c: &[usize], d: &[i32]) -> Option<Vec<usize>> {
-    c.iter()
-        .zip(d)
-        .map(|(&x, &dk)| usize::try_from(x as i64 - i64::from(dk)).ok())
-        .collect()
+fn back(c: &[usize], d: &[i32], out: &mut [usize; 4]) -> Option<usize> {
+    let n = c.len();
+    for i in 0..n {
+        out[i] = usize::try_from(c[i] as i64 - i64::from(d[i])).ok()?;
+    }
+    Some(n)
 }
 
 /// `f(p) = 1 + mix_k f(p - d_k)` (wrapping; out-of-domain reads `0`).
@@ -125,8 +126,9 @@ fn mix_cell<'a>(
     deps: &'a [&'a [i32]],
 ) -> impl Fn(&[usize], &dyn Fn(&[usize]) -> i64) -> i64 + Sync + 'a {
     move |c, read| {
+        let mut buf = [0usize; 4];
         deps.iter().enumerate().fold(1i64, |acc, (k, d)| {
-            let v = back(c, d).map_or(0, |q| read(&q));
+            let v = back(c, d, &mut buf).map_or(0, |n| read(&buf[..n]));
             acc.wrapping_mul(31 + k as i64)
                 .wrapping_add(v ^ (k as i64 + 1))
         })
