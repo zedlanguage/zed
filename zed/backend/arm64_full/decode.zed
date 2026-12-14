@@ -234,7 +234,7 @@ local dec_neon_intrinsics(w: int) -> ArmInst {
     mk_inst(60, rd, rn, 0, 0, 0, 0, 0)
   } else if ubits(w, 10, 22) == 229455 { mk_inst(61, rd, rn, 0, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 624
     && ubits(w, 10, 6) == 0 { mk_inst(62, rd, rn, rm, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 628
-    && ubits(w, 10, 6) == 37 { mk_inst(63, rd, rn, rm, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 113
+    && ubits(w, 10, 6) == 37 { mk_inst(63, rd, rn, rm, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 119
     && ubits(w, 10, 6) == 56 { mk_inst(64, rd, rn, rm, 0, 0, 0, 0) } else { invalid_inst() }
 }
 

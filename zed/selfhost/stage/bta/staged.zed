@@ -207,7 +207,10 @@ local scan_decl_seeds(
       #none -> seeds0,
       _ -> if imp.path.len > 0 {
         last = imp.path[imp.path.len - 1] else #outOfBounds -> sym_id(0);
-        seeds0 with { pinned_ports = seeds0.pinned_ports.set(last.raw, true) }
+        last_name = match interner_resolve(interner, last) { #none -> "", s -> s };
+        if is_ambient_impure_port(last_name) { seeds0 } else {
+          seeds0 with { pinned_ports = seeds0.pinned_ports.set(last.raw, true) }
+        }
       } else { seeds0 },
     },
     _ -> seeds0,
@@ -411,4 +414,24 @@ local strip_outer_quotes(raw: Utf8String) -> Utf8String {
   if n >= 2
     && (raw.byte_at(0) else #outOfBounds -> 0) == 34
     && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { raw.slice(1, raw.len - 1) } else { raw }
+}
+
+local is_ambient_impure_port(name: Utf8String) -> bool {
+  name == "clock"
+    || name == "now"
+    || name == "wallTime"
+    || name == "systemZone"
+    || name == "rand"
+    || name == "random"
+    || name == "randomBytes"
+    || name == "rng"
+    || name == "entropy"
+    || name == "stdin"
+    || name == "stdout"
+    || name == "stderr"
+    || name == "fs"
+    || name == "net"
+    || name == "env"
+    || name == "io"
+    || name == "sys"
 }
