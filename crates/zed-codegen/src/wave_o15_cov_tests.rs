@@ -470,13 +470,17 @@ fn o15b_fast_borrowed_tuple_get_result_and_dangling_guards() {
     // Construct a minimal rc_plan dropping `tg` once inside `body` so `tg` enters `candidates`
     // and then hits `candidates.contains_key(&r) => bad.insert(r)` + dangling RegionId/NodeId guards.
     let mut rc = zed_zir::ModuleRcPlan::default();
-    let rp = zed_zir::RegionRcPlan {
-        region: body,
-        node_order: vec![zed_zir::NodeRcOps {
-            node: NodeId(0),
+    rc.node_ops.insert(
+        NodeId(0),
+        zed_zir::NodeRcOps {
+            input_modes: Vec::new(),
             pre: vec![zed_zir::RcOp::Dup(p0)],
             post: vec![zed_zir::RcOp::Drop(p0)],
-        }],
+        },
+    );
+    let rp = zed_zir::RegionRcPlan {
+        region: body,
+        node_order: vec![NodeId(0)],
         param_modes: Vec::new(),
         entry_ops: Vec::new(),
         exit_ops: vec![zed_zir::RcOp::Drop(tg)],
