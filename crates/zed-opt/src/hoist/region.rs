@@ -381,7 +381,7 @@ mod tests {
             .expect("c");
         b.set_region_results(r_pb, &[pb_t]).expect("res");
         let (n_pb, v_pb) = b
-            .emit_par_bool(r_fn, ParBoolOp::All, true, &[], &[r_pb], fb.clone(), sp)
+            .emit_par_bool(r_fn, ParBoolOp::And, true, &[], &[r_pb], fb.clone(), sp)
             .expect("par_bool");
         let (r_eb, _) = b.create_region(RegionKind::ElseBody, &[]).expect("eb");
         b.set_region_results(r_eb, &[v_pb]).expect("res");
