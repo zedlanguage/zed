@@ -133,7 +133,7 @@ fn rt_pair_cabi_shims_null_oom_and_happy_paths() {
 fn tree_union_ty(sentinel: SymId) -> ZirType {
     ZirType::Union(vec![
         ZirType::Atom(Some(sentinel)),
-        ZirType::Tuple(vec![ZirType::Dynamic, ZirType::Dynamic]),
+        ZirType::Tuple(vec![ZirType::Unknown, ZirType::Unknown]),
     ])
 }
 
@@ -175,7 +175,7 @@ fn proof_niche_pair_covers_disqualification_and_edge_branches() {
     // Non-sentinel union (3 variants) exercises `niched_pair_sentinel` None.
     let bad_u = ZirType::Union(vec![
         ZirType::Atom(Some(leaf)),
-        ZirType::Tuple(vec![ZirType::Dynamic]),
+        ZirType::Tuple(vec![ZirType::Unknown]),
     ]);
     let (_, bad_c) = b
         .emit_const(

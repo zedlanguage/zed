@@ -313,9 +313,11 @@ fn pair_slab_codec_sentinels_errors_and_oom_rollbacks() {
             chain2 = deep_heap
                 .alloc_tuple_pair_owned(chain2, Word::atom(leaf))
                 .unwrap_or(Word::unit());
-            chain3 = deep_heap
+            let next3 = deep_heap
                 .alloc_tuple(&[chain3, Word::atom(leaf), Word::atom(leaf)])
                 .unwrap_or(Word::unit());
+            assert!(deep_heap.dec_rc(chain3).is_ok());
+            chain3 = next3;
         }
         assert!(deep_heap.dec_rc(chain2).is_ok());
         assert!(deep_heap.dec_rc(chain3).is_ok());
