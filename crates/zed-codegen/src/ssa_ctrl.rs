@@ -3,6 +3,8 @@
 
 #[path = "ssa_lower_par_bool.rs"]
 pub(crate) mod ssa_lower_par_bool;
+#[path = "ssa_theta_fast_loop.rs"]
+pub(crate) mod ssa_theta_fast_loop;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, Value, types};
@@ -89,6 +91,11 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
         return Ok(res);
     }
 
+    if let Some(sel_res) = ssa_theta_fast_loop::ssa_min_reassoc::try_emit_reassoc_min_gamma(
+        fl, sel_vid, &br_ids, fwd_vids, &out_reprs,
+    ) {
+        return Ok(RegionOutcome::Value(vec![sel_res]));
+    }
     if let Some(sel_res) = crate::ssa_flat_else::try_emit_select_gamma(
         fl, sel_vid, &br_ids, fwd_vids, &fwd_vals, &out_reprs,
     )? {
@@ -149,38 +156,28 @@ pub fn emit_theta<M: Module>(
     {
         return Ok(res);
     }
-    let body_params = fl
-        .mctx
-        .zir
+    let z = fl.mctx.zir;
+    let bp = z
         .regions
         .get(body)
         .map_or_else(Vec::new, |r| r.params.clone());
-    let param_reprs: Vec<ValRepr> = body_params.iter().map(|&p| fl.mctx.opt.repr(p)).collect();
-    let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
-    let mut init_vals = fl.vals(inputs);
-    let fp_scope =
-        crate::ssa_o15b_push::setup_theta_prealloc(fl, body, inputs, &body_params, &mut init_vals);
+    let preprs: Vec<ValRepr> = bp.iter().map(|&p| fl.mctx.opt.repr(p)).collect();
+    let oreprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
+    let mut iv = fl.vals(inputs);
+    let fp_scope = crate::ssa_o15b_push::setup_theta_prealloc(fl, body, inputs, &bp, &mut iv);
     let licm_arr = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
-    let mut_licm =
-        crate::ssa_flat_mut_licm::hoist_theta_mut_flat_headers(fl, body, &body_params, &init_vals);
-    let mut licm = hoist_theta_flat_headers(fl, body, &body_params, inputs, &init_vals);
-    let header_blk = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, header_blk, &param_reprs);
-    let exit_blk = fl.builder.create_block();
-    append_merge_params(&mut fl.builder, exit_blk, &out_reprs);
-    crate::wavefront_tiled::emit_theta_entry_or_wf_fast_path(
-        fl,
-        nid,
-        &init_vals,
-        &param_reprs,
-        &out_reprs,
-        header_blk,
-        exit_blk,
+    let mut_licm = crate::ssa_flat_mut_licm::hoist_theta_mut_flat_headers(fl, body, &bp, &iv);
+    let mut licm = hoist_theta_flat_headers(fl, body, &bp, inputs, &iv);
+    let (header_blk, exit_blk) = (fl.builder.create_block(), fl.builder.create_block());
+    append_merge_params(&mut fl.builder, header_blk, &preprs);
+    append_merge_params(&mut fl.builder, exit_blk, &oreprs);
+    ssa_theta_fast_loop::emit_theta_entry_or_fast_path(
+        fl, nid, body, &bp, &iv, &preprs, &oreprs, header_blk, exit_blk,
     )?;
     fl.builder.switch_to_block(header_blk);
-    let carried = unpack_block_results(&fl.builder, header_blk, &param_reprs)?;
+    let carried = unpack_block_results(&fl.builder, header_blk, &preprs)?;
     licm.bind_carried(fl, &carried);
-    for (&pvid, val) in body_params.iter().zip(carried) {
+    for (&pvid, val) in bp.iter().zip(carried) {
         fl.set_val(pvid, val);
     }
     fl.mctx
@@ -188,7 +185,7 @@ pub fn emit_theta<M: Module>(
         .active_frame_slots
         .init_scope_slots(&mut fl.builder, body);
     fl.mctx.ext.theta_depth += 1;
-    let body_res = crate::ssa_gen::try_lower_theta_gen(fl, body, &body_params)
+    let body_res = crate::ssa_gen::try_lower_theta_gen(fl, body, &bp)
         .map_or_else(|| lower_region(fl, body), Ok);
     fl.mctx.ext.theta_depth -= 1;
     mut_licm.restore(fl);
@@ -203,9 +200,9 @@ pub fn emit_theta<M: Module>(
         body,
         cond_val,
         next_carried,
-        &body_params,
-        &param_reprs,
-        &out_reprs,
+        &bp,
+        &preprs,
+        &oreprs,
         header_blk,
         exit_blk,
     )?;
@@ -213,7 +210,7 @@ pub fn emit_theta<M: Module>(
 
     fl.builder.switch_to_block(exit_blk);
     fl.builder.seal_block(exit_blk);
-    unpack_block_results(&fl.builder, exit_blk, &out_reprs)
+    unpack_block_results(&fl.builder, exit_blk, &oreprs)
 }
 
 /// Lowers `NodeKind::ElseHandle` with atom-tag dispatch to handler arms or `default_arm`.
