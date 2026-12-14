@@ -394,10 +394,9 @@ pub(crate) fn verify_unit_inline_pins(
                     diags.push(DiagDoc::error(
                         "E_PIN_DIGEST",
                         lit_span,
-                        format!(concat!(
-                            "malformed `@hash` digest {raw} on `import {key}` ",
-                            "(expected 64 lowercase hex digits)"
-                        )),
+                        format!(
+                            "malformed `@hash` digest {raw} on `import {key}` (expected 64 lowercase hex digits)"
+                        ),
                     ));
                 }
                 Some(expected) if expected != actual => {

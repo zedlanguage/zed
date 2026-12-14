@@ -164,10 +164,9 @@ fn validate_foreign_attr_args(
     } else if !is_valid_foreign_library_spec(lib_s) {
         st.violations.push(FfiViolation::InvalidAttr {
             span: annot.span,
-            detail: format!(concat!(
-                "`@foreign` library `{lib_s}` on `{fn_name}` must be a bare library name ",
-                "or normalized absolute path without relative `/` or `..` traversal"
-            )),
+            detail: format!(
+                "`@foreign` library `{lib_s}` on `{fn_name}` must be a bare library name or normalized absolute path without relative `/` or `..` traversal"
+            ),
         });
     }
     if is_cryptosafe {

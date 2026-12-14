@@ -29,7 +29,7 @@ fn canonical_import_cycles_compares_path_segments_when_segment_has_trailing_prim
             u_primed,
             ImportSpec {
                 path: p_plain.clone(),
-                target: ImportTarget::Whole,
+                target: ImportTarget::Unit { alias: None },
                 pin: None,
                 span: Span::synthetic(),
             },
@@ -38,7 +38,7 @@ fn canonical_import_cycles_compares_path_segments_when_segment_has_trailing_prim
             u_plain,
             ImportSpec {
                 path: p_primed,
-                target: ImportTarget::Whole,
+                target: ImportTarget::Unit { alias: None },
                 pin: None,
                 span: Span::synthetic(),
             },
