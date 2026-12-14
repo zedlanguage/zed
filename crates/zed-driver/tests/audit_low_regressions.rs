@@ -143,7 +143,7 @@ fn workspace_loader_missing_prelude_cycles_grants_and_test_harness() -> TestResu
     let ok_test = gp.join("ok_test.zed");
     fs::write(
         &ok_test,
-        "import sub.dep.{pure_inc};\nf(x: int) -> int = pure_inc(x) test { 4 -> 5; };\n",
+        "import sub.dep.{pure_inc};\nf(x: int) -> int = pure_inc(x) test { 4 -> 5 }\n",
     )?;
     let report = run_tests_file(&ok_test, &RunConfig::default())?;
     assert_eq!(report.failed, 0);
