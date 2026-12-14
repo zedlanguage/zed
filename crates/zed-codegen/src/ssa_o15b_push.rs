@@ -141,6 +141,7 @@ fn prealloc_seeded_array<M: Module>(
     for &ev in seed_elems {
         let ev_val = fl.val(ev);
         let (vt, vp) = box_to_word(&mut fl.builder, ev_val);
+        retain_seed_word(fl, vt, vp);
         let pc = fl
             .builder
             .ins()
@@ -151,6 +152,26 @@ fn prealloc_seeded_array<M: Module>(
     }
     release_old_word(fl, init_vals[slot_idx]);
     init_vals[slot_idx] = SsaVal::Word(at, ap);
+}
+
+fn retain_seed_word<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vt: Value, vp: Value) {
+    let is_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, vt, tag::HEAP_PTR as i64);
+    let inc_blk = fl.builder.create_block();
+    let cont_blk = fl.builder.create_block();
+    fl.builder.ins().brif(is_heap, inc_blk, &[], cont_blk, &[]);
+    fl.builder.switch_to_block(inc_blk);
+    fl.builder.seal_block(inc_blk);
+    let inc = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.inc_rc, fl.builder.func);
+    fl.builder.ins().call(inc, &[fl.ctx_val, vt, vp]);
+    fl.builder.ins().jump(cont_blk, &[]);
+    fl.builder.switch_to_block(cont_blk);
+    fl.builder.seal_block(cont_blk);
 }
 
 fn release_old_word<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, old_val: SsaVal) {

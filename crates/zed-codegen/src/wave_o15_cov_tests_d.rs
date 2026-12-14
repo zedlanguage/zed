@@ -436,3 +436,36 @@ fn compile_push_induction_rejections() -> TestRes {
     let _ = compile_jit(&mb.finish(), OptLevel::Speed, true)?;
     Ok(())
 }
+
+#[test]
+fn o15b_seeded_heap_element_push_retains_without_uaf_or_leak() -> TestRes {
+    let sp = Span::synthetic();
+    let mut it = Interner::new();
+    let fn_sym = it.intern("heap_seed_push");
+    let mut mb = ModuleBuilder::new();
+    let (fid, r, ps) = mb.begin_function(fn_sym, &pspecs(&[0]), true, sp)?;
+    mb.set_entry(fid);
+    let (_, c0) = mb.emit_const(r, ConstVal::Int(0.into()), ef(0), sp)?;
+    let (_, c1) = mb.emit_const(r, ConstVal::Int(1.into()), ef(0), sp)?;
+    let (_, tup) = mb.emit_prim(r, PrimOp::TupleMake, &[c0, c1], ef(3), sp)?;
+    let (_, seed) = mb.emit_prim(r, PrimOp::ArrayMake, &[tup], ef(3), sp)?;
+    let (tb, tps) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[0, 3]))?;
+    let (_, niv) = mb.emit_prim(tb, PrimOp::Add, &[tps[0], c1], ef(0), sp)?;
+    let (_, cond) = mb.emit_prim(tb, PrimOp::Lt, &[niv, ps[0]], ef(2), sp)?;
+    let (_, pushed) = mb.emit_prim(tb, PrimOp::ArrayPush, &[tps[1], tup], ef(3), sp)?;
+    mb.set_region_results(tb, &[cond, niv, pushed])?;
+    let (_, tout) = mb.emit_theta(r, tb, &[c0, seed], &[ef(0), ef(3)], sp)?;
+    let (_, len) = mb.emit_prim(r, PrimOp::ArrayLen, &[tout[1]], ef(0), sp)?;
+    mb.set_region_results(r, &[len])?;
+    let zir = mb.finish();
+    for (opt_level, proof) in [(OptLevel::Speed, true), (OptLevel::Fast, false)] {
+        let jit = compile_jit(&zir, opt_level, proof)?;
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let n = OwnedWord::int(8);
+        let out = jit.call_by_name_owned(fn_sym, &mut ctx, &[&n])?;
+        assert_eq!(out.as_int(), Some(9));
+        ctx.heap.release(out)?;
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
+    Ok(())
+}
