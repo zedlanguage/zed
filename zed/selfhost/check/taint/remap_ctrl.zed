@@ -111,25 +111,27 @@ local push_else_enter_children(b: TaintBuilder, ex: ExprElse, stack: [EvalWork])
 local push_remap_enter_children(b: TaintBuilder, r: RemapClause, stack: [EvalWork]) -> [EvalWork] {
   def_lv = RemapOutLevel(label: #none, expr: 0, span: span_synthetic());
   def_kb = RemapBinder(name: #none, span: span_synthetic());
-  s0 = match r.reducer {
+  s0: [EvalWork] = match r.reducer {
     #none -> stack,
     red -> if !effect_table_is_branch_dead(b.effects, red) then stack.push(#enter(red)) else stack,
   };
-  s1 = if !effect_table_is_branch_dead(b.effects, r.out_val) then s0.push(#enter(r.out_val)) else s0;
-  s2 = loop i {
-    initial .st = s1;
+  s1: [EvalWork] = if !effect_table_is_branch_dead(b.effects, r.out_val) then s0.push(
+    #enter(r.out_val),
+  ) else s0;
+  s2: [EvalWork] = loop i {
+    initial .st: [EvalWork] = s1;
     while i < r.out_keys.len;
     lv = r.out_keys[r.out_keys.len - 1 - i] else #outOfBounds -> def_lv;
     if !effect_table_is_branch_dead(b.effects, lv.expr) {
       st' = st.push(#enter(lv.expr));
     };
   }.st;
-  s3 = match r.val_binder.name {
+  s3: [EvalWork] = match r.val_binder.name {
     #none -> s2,
     sym -> s2.push(#bindForGen([#name(sym)], r.source, r.val_binder.span)),
   };
-  s4 = loop i {
-    initial .st = s3;
+  s4: [EvalWork] = loop i {
+    initial .st: [EvalWork] = s3;
     while i < r.key_binders.len;
     kb = r.key_binders[r.key_binders.len - 1 - i] else #outOfBounds -> def_kb;
     st' = match kb.name { #none -> st, sym -> st.push(#bindForGen([#name(sym)], r.source, kb.span)) };
@@ -215,48 +217,24 @@ local scan_block_stmts_effect(b: TaintBuilder, stmts: [StmtId], m0: bool, br0: b
   res = loop i {
     initial .m = m0;
     initial .br = br0;
-    initial .stk = stack0;
+    initial .stk: [ExprId] = stack0;
     while i < stmts.len;
     sid = stmts[i] else #outOfBounds -> 0;
-    match arena_stmt(b.ast, sid) {
-      #break -> {
-        br' = true;
+    step: (bool, bool, [ExprId]) = match arena_stmt(b.ast, sid) {
+      #break -> (m, true, stk),
+      #return(_) -> (true, br, stk),
+      #bind(bd) -> (m || targets_have_prime(b, bd.targets), br, stk.push(bd.value)),
+      #push(p) -> (m || path_has_prime(b, p.target.path), br, stk),
+      #expr(e) -> (m, br, stk.push(e)),
+      #decl(did) -> match arena_decl(b.ast, unwrap_decl_id(b.ast, did)) {
+        #bind(bd) -> (m || targets_have_prime(b, bd.targets), br, stk.push(bd.value)),
+        #push(p) -> (m || path_has_prime(b, p.target.path), br, stk),
+        #expr(e) -> (m, br, stk.push(e)),
+        _ -> (m, br, stk),
       },
-      #return(_) -> {
-        m' = true;
-      },
-      #bind(bd) -> {
-        if targets_have_prime(b, bd.targets) {
-          m' = true;
-        };
-        stk' = stk.push(bd.value);
-      },
-      #push(p) -> if path_has_prime(b, p.target.path) {
-        m' = true;
-      },
-      #expr(e) -> {
-        stk' = stk.push(e);
-      },
-      #decl(did) -> {
-        inner = unwrap_decl_id(b.ast, did);
-        match arena_decl(b.ast, inner) {
-          #bind(bd) -> {
-            if targets_have_prime(b, bd.targets) {
-              m' = true;
-            };
-            stk' = stk.push(bd.value);
-          },
-          #push(p) -> if path_has_prime(b, p.target.path) {
-            m' = true;
-          },
-          #expr(e) -> {
-            stk' = stk.push(e);
-          },
-          _ -> {},
-        };
-      },
-      _ -> {},
+      _ -> (m, br, stk),
     };
+    (m', br', stk') = step;
   };
   (res.m, res.br, res.stk)
 }
@@ -264,24 +242,25 @@ local scan_block_stmts_effect(b: TaintBuilder, stmts: [StmtId], m0: bool, br0: b
 /// Classifies whether an expression statement (`#expr`) contains a live primed state mutation / `return`
 /// (`out[0]`) or an unenclosed `break` (`out[1]`).
 expr_block_stmt_effect(b: TaintBuilder, root: ExprId) -> (bool, bool) {
+  ee: [ExprId] = [];
   run = loop {
     initial .m = false;
     initial .br = false;
     initial stack: [ExprId] = [root];
     while stack.len > 0;
-    (rest, eid) = stack.pop() else #empty -> ([], 0);
+    (rest, eid) = stack.pop() else #empty -> (ee, 0);
     if effect_table_is_branch_dead(b.effects, eid) {
       stack' = rest;
     } else {
       match arena_expr(b.ast, eid) {
         #if(ix) -> {
-          s1 = rest.push(ix.then_branch);
+          s1: [ExprId] = rest.push(ix.then_branch);
           stack' = match ix.else_branch { #none -> s1, eb -> s1.push(eb) };
         },
         #match(mx) -> {
           def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
           stack' = loop i {
-            initial .acc = rest;
+            initial .acc: [ExprId] = rest;
             while i < mx.arms.len;
             acc' = acc.push((mx.arms[i] else #outOfBounds -> def_ma).body);
           }.acc;
@@ -289,7 +268,7 @@ expr_block_stmt_effect(b: TaintBuilder, root: ExprId) -> (bool, bool) {
         #else(ex) -> {
           def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
           stack' = loop i {
-            initial .acc = rest.push(ex.expr);
+            initial .acc: [ExprId] = rest.push(ex.expr);
             while i < ex.arms.len;
             acc' = acc.push((ex.arms[i] else #outOfBounds -> def_ea).body);
           }.acc;
@@ -304,7 +283,7 @@ expr_block_stmt_effect(b: TaintBuilder, root: ExprId) -> (bool, bool) {
           stack' = rest.push(wo.base);
         },
         #block(blk) -> {
-          s1 = match blk.tail { #none -> rest, t -> rest.push(t) };
+          s1: [ExprId] = match blk.tail { #none -> rest, t -> rest.push(t) };
           (m2, br2, s2) = scan_block_stmts_effect(b, blk.stmts, m, br, s1);
           m' = m2;
           br' = br2;

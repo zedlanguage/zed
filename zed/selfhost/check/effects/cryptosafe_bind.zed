@@ -112,9 +112,10 @@ intern_crypto_label(scan: CryptoScan, raw_name: Utf8String) -> (CryptoScan, int)
   || raw_name == "clean" { (scan, 0) } else {
   match scan.label_bits.get(raw_name) {
     #notFound -> {
-      sh = if scan.next_label_bit < 61 then scan.next_label_bit else 61;
+      raw_sh = scan.next_label_bit;
+      sh = if raw_sh < 0 { 0 } else if raw_sh < 61 { raw_sh } else { 61 };
       bit = shl(1, sh);
-      nb = if scan.next_label_bit < 61 then scan.next_label_bit + 1 else 61;
+      nb = if sh < 61 then sh + 1 else 61;
       (scan with { label_bits = scan.label_bits.set(raw_name, bit), next_label_bit = nb }, bit)
     },
     bit -> (scan, bit),
@@ -169,13 +170,12 @@ annots_cryptosafe_mask(ast: AstArena, annots: [Annot], interner: StringInterner,
     initial .sc = scan;
     initial .mask = 0;
     while i < annots.len;
-    match annots[i] {
-      #outOfBounds -> {},
+    (sc', mask') = match annots[i] {
+      #outOfBounds -> (sc, mask),
       a -> if match interner_resolve(interner, a.name) { #none -> false, s -> s == "cryptosafe" } {
         (sc1, m1) = cryptosafe_call_mask(ast, a.args, interner, sc);
-        sc' = sc1;
-        mask' = bitOr(mask, m1);
-      },
+        (sc1, bitOr(mask, m1))
+      } else { (sc, mask) },
     };
   };
   (res.sc, res.mask)
@@ -204,12 +204,11 @@ annots_secret_mask(ast: AstArena, annots: [Annot], interner: StringInterner, sca
     initial .sc = scan;
     initial .mask = 0;
     while i < annots.len;
-    match annots[i] {
-      #outOfBounds -> {},
+    (sc', mask') = match annots[i] {
+      #outOfBounds -> (sc, mask),
       a -> {
         (sc1, m1) = facet_call_secret_mask(ast, a.name, a.args, interner, sc);
-        sc' = sc1;
-        mask' = bitOr(mask, m1);
+        (sc1, bitOr(mask, m1))
       },
     };
   };
@@ -234,12 +233,11 @@ ast_type_secret_mask(ast: AstArena, root: TypeId, interner: StringInterner, scan
       initial .sc0 = sc;
       initial .m0 = mask;
       while i < facets.len;
-      match facets[i] {
-        #outOfBounds -> {},
+      (sc0', m0') = match facets[i] {
+        #outOfBounds -> (sc0, m0),
         f -> {
           (sc1, m1) = facet_call_secret_mask(ast, f.facet, f.args, interner, sc0);
-          sc0' = sc1;
-          m0' = bitOr(m0, m1);
+          (sc1, bitOr(m0, m1))
         },
       };
     };
@@ -266,11 +264,11 @@ scan_params_crypto(
   eg: [ExprId] = [];
   st = loop i {
     initial .sc = scan;
-    initial .ew = expr_work;
+    initial .ew: [(ExprId, int, [ExprId])] = expr_work;
     initial .slots: [CryptoParamSlot] = [];
     while i < params.len;
-    match params[i] {
-      #outOfBounds -> {},
+    step: (CryptoScan, [(ExprId, int, [ExprId])], [CryptoParamSlot]) = match params[i] {
+      #outOfBounds -> (sc, ew, slots),
       p -> {
         pdef = check_env_binder_def(ctx.env, p.name, p.span);
         sc0 = match pdef {
@@ -284,11 +282,11 @@ scan_params_crypto(
             if sm != 0 { match pdef { #none -> sc_t, d -> or_secret_def(sc_t, d.raw, sm) } } else { sc_t }
           },
         };
-        ew' = match p.default { #none -> ew, d -> ew.push((d, cs_mask, eg)) };
-        sc' = sc1;
-        slots' = slots.push(CryptoParamSlot(name: p.name, def_id: pdef));
+        ew1: [(ExprId, int, [ExprId])] = match p.default { #none -> ew, d -> ew.push((d, cs_mask, eg)) };
+        (sc1, ew1, slots.push(CryptoParamSlot(name: p.name, def_id: pdef)))
       },
     };
+    (sc', ew', slots') = step;
   };
   (st.sc, st.ew, st.slots)
 }

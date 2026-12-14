@@ -44,20 +44,18 @@ local propagate_intrinsic_fn_captures(ctx: CryptoCtx, scan: CryptoScan) -> Crypt
     initial .sd = scan.secret_defs;
     initial .seeds: [(DefId, int)] = [];
     while raw_d < ctx.resolved.defs.len;
-    match scan.fn_infos.get(raw_d) {
-      #notFound -> {},
+    next: (Map(int, int), Map(int, int), [(DefId, int)]) = match scan.fn_infos.get(raw_d) {
+      #notFound -> (mm, sd, seeds),
       info -> {
         dep = expr_secret_mask(ctx.ast, ctx.resolved, scan, info.body, mm);
-        mm' = dep.memo;
         if dep.mask != 0 {
           (sd2, chg) = or_int_map(sd, raw_d, dep.mask);
-          sd' = sd2;
-          if chg {
-            seeds' = seeds.push((DefId(raw: raw_d), dep.mask));
-          };
-        };
+          sds2: [(DefId, int)] = if chg then seeds.push((DefId(raw: raw_d), dep.mask)) else seeds;
+          (dep.memo, sd2, sds2)
+        } else { (dep.memo, sd, seeds) }
       },
     };
+    (mm', sd', seeds') = next;
   };
   if step.seeds.len == 0 { scan } else {
     scan with { secret_defs = flush_rev_dep_queue(scan.def_rev_deps, step.sd, step.seeds) }
@@ -138,8 +136,8 @@ local eval_arg_slice(
     initial .ms: [int] = [];
     initial .ls: [SymId | #none] = [];
     while pos < args.len;
-    match args[pos] {
-      #outOfBounds -> {},
+    next: (Map(int, int), [int], [SymId | #none]) = match args[pos] {
+      #outOfBounds -> (mm, ms, ls),
       arg -> {
         (raw_m, mm2) = match arg.value {
           #none -> match ctx.resolved.call_arg_pun_res.get((call_eid, pos)) {
@@ -154,11 +152,10 @@ local eval_arg_slice(
             (dep.mask, dep.memo)
           },
         };
-        mm' = mm2;
-        ms' = ms.push(bitAnd(raw_m, cs_mask));
-        ls' = ls.push(arg.label);
+        (mm2, ms.push(bitAnd(raw_m, cs_mask)), ls.push(arg.label))
       },
     };
+    (mm', ms', ls') = next;
   };
   (res.ms, res.ls, res.mm)
 }
@@ -335,7 +332,7 @@ local propagate_one_callee_target(
   };
   if !has_info { (sc, false, seeds) } else {
     poff = if !info.is_method && has_recv then 1 else 0;
-    (sc_r, c_r, seeds_r) = if has_recv && recv_mask != 0 {
+    recv_res: (CryptoScan, bool, [(DefId, int)]) = if has_recv && recv_mask != 0 {
       if info.is_method {
         (s2, ch2) = mark_callee_body(ctx, dead, sc, info.body, union_passed, recv_mask);
         (s2, ch2, seeds)
@@ -345,11 +342,13 @@ local propagate_one_callee_target(
           #none -> (sc, false, seeds),
           pd -> {
             (sd2, ch2) = or_int_map(sc.secret_defs, pd.raw, recv_mask);
-            (sc with { secret_defs = sd2 }, false, if ch2 then seeds.push((pd, recv_mask)) else seeds)
+            sds_next: [(DefId, int)] = if ch2 then seeds.push((pd, recv_mask)) else seeds;
+            (sc with { secret_defs = sd2 }, false, sds_next)
           },
         }
       } else { (sc, false, seeds) }
     } else { (sc, false, seeds) };
+    (sc_r, c_r, seeds_r) = recv_res;
     nxt_act = bitOr(info.active_cs_mask, union_passed);
     (sc_b, c_b) = if nxt_act != info.active_cs_mask {
       upd = info with { active_cs_mask = nxt_act };
@@ -361,7 +360,7 @@ local propagate_one_callee_target(
     } else { (sc_r, false) };
     astep = loop pos {
       initial .sd = sc_b.secret_defs;
-      initial .sds = seeds_r;
+      initial .sds: [(DefId, int)] = seeds_r;
       while pos < arg_masks.len;
       am = arg_masks[pos] else #outOfBounds -> 0;
       if am != 0 {
@@ -369,16 +368,15 @@ local propagate_one_callee_target(
         pidx = map_arg_to_param(info.params, poff, pos, lbl);
         if pidx >= 0 && pidx < info.params.len {
           pslot = info.params[pidx] else #outOfBounds -> CryptoParamSlot(name: SymId(raw: 0), def_id: #none);
-          match pslot.def_id {
-            #none -> {},
+          next_sd: (Map(int, int), [(DefId, int)]) = match pslot.def_id {
+            #none -> (sd, sds),
             pd -> {
               (sd2, ch2) = or_int_map(sd, pd.raw, am);
-              sd' = sd2;
-              if ch2 {
-                sds' = sds.push((pd, am));
-              };
+              sds2: [(DefId, int)] = if ch2 then sds.push((pd, am)) else sds;
+              (sd2, sds2)
             },
           };
+          (sd', sds') = next_sd;
         };
       };
     };
