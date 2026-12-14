@@ -431,3 +431,66 @@ fn vmap_stride_cases_and_scan_units_coverage() -> TestRes {
     assert!(plan_scan_checkpoints(m, &BatchLiftConfig::default(), &bad).is_err());
     Ok(())
 }
+
+#[test]
+fn invalid_module_and_edge_cases_reject_cleanly() -> TestRes {
+    let mut bad = zed_zir::ZirModule::new();
+    bad.node_spans.push(zed_span::Span::synthetic());
+    assert!(plan_quant_kernels(&bad, &QuantFuseConfig::default()).is_err());
+    assert!(plan_reduce_fusion(&bad, None, &ReduceFuseConfig::default()).is_err());
+    assert!(plan_batch_lifts(&bad, &BatchLiftConfig::default()).is_err());
+    assert!(plan_scan_checkpoints(&bad, &BatchLiftConfig::default(), &[]).is_err());
+    let edge_src = r"
+/// Plain sum + non-quantized mul + non-unit shift/add strides.
+edge_misc(a: [f64], b: [f64], n: int, m: int, sh: int[0..]) -> f64 {
+  s1 = loop i {
+    initial acc = 0.0;
+    while i < n;
+    acc' = acc + (a[i] else #outOfBounds -> 0.0);
+    acc'
+  };
+  s2 = loop i {
+    initial acc = 0.0;
+    while i < n;
+    acc' = acc + (a[i] else #outOfBounds -> 0.0) * (b[i] else #outOfBounds -> 0.0);
+    acc'
+  };
+  s3 = for r in 0..<m {
+    loop j {
+      initial acc = 0.0;
+      while j < n;
+      idx = shl(r, sh) + j * 2;
+      acc' = acc + (a[idx] else #outOfBounds -> 0.0);
+      acc'
+    }
+  };
+  s4 = loop i {
+    initial acc = 0.0;
+    initial .arr = a;
+    while i < n;
+    acc' = acc + (arr[i] else #outOfBounds -> 0.0);
+    arr' = arr;
+  }.arr;
+  r1 = loop i { initial acc = 0.0; while i < n; acc' = acc + (s4[i] else #outOfBounds -> 0.0); acc' };
+  r2 = loop i { initial acc = 0.0; while i < n; acc' = acc + (s4[i] else #outOfBounds -> 0.0) * 2.0; acc' };
+  s1 + s2 + (s3[0] else #outOfBounds -> 0.0) + r1 + r2
+}
+";
+    let prog = Program::compile("r10_ml_edges.zed", edge_src)?;
+    assert!(
+        plan_quant_kernels(prog.module()?, &QuantFuseConfig::default())?
+            .kernels
+            .is_empty()
+    );
+    let _ = plan_reduce_fusion(
+        prog.module()?,
+        Some(&prog.unit.interner),
+        &ReduceFuseConfig::default(),
+    )?;
+    assert!(
+        plan_batch_lifts(prog.module()?, &BatchLiftConfig::default())?
+            .plans
+            .is_empty()
+    );
+    Ok(())
+}
