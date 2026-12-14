@@ -1,6 +1,6 @@
 # 5.4 Code Generation, Linking, Targets, Constant-Time Lowering, and 7-Target Cross-Compilation
 
-This chapter specifies Zed's **code generation backends** (`zed-codegen` and pure-Zed `zed/backend/`), **content-addressed linking architecture**, **7 compilation targets**, **target port-kind capability matrix**, **`@cryptosafe` constant-time lowering guarantees**, and **zero-external-SDK 7-target cross-compilation architecture**.
+This chapter specifies Zed's **code generation backends** (`zed-codegen` and pure-Zed `zed/backend/`), **content-addressed linking architecture**, **$`\mathbf{S}_0`$ partial-evaluation runtime specialization** (`< 1 MB` standalone binaries and `536 B` Tier-0 static-syscall Linux ELF64 executables), **15-float and sub-byte integer lowering family** (`low_float_emit`), **7 compilation targets**, **target port-kind capability matrix**, **`@cryptosafe` constant-time lowering guarantees**, and **zero-external-SDK 6-target native + `wasm32-wasip1` cross-compilation architecture**.
 
 ---
 
@@ -34,7 +34,7 @@ AOT objects emit standard **DWARF 5** line-number programs (`.debug_line`), sour
 1. The standalone native runtime crate (`zed-rt`) has **zero dependencies** on compiler, type-checker, solver, kernel, or Cranelift crates.
 2. **Sealed Object Boundary:** Before linking foreign code — for both standalone executables and `--c-library` static/shared archives — the linker pipeline localizes **every** compiler-owned, runtime (`zed_rt_*`), and compiler-rt symbol to local ELF/Mach-O/COFF symbol binding (stronger than `STV_HIDDEN`) inside a single relocatable object verified against an **exact symbol allowlist** (`defined_global == @export("c")`, `undefined_global == @foreign ∪ fixed_os_abi`). This prevents symbol collisions with host C/C++ code or across multiple concurrently loaded Zed shared libraries and guarantees deterministic dead-section stripping (`--gc-sections`).
 3. Every AOT build is additionally checked by `check_standalone_elf` against `COMPILER_SYMBOL_DENYLIST` (`find_disallowed_symbols`) to verify that zero compiler or Cranelift symbols leak into the emitted ELF/Mach-O/PE binary.
-4. Minimal standalone Zed executables link to **well under 1 MB** stripped (typically tens to low hundreds of kilobytes).
+4. **$`\mathbf{S}_0`$ Runtime Specialization (`< 1 MB` Standalone Binaries & `536 B` Static-Syscall ELF64 Fast Path):** Minimal standalone Zed executables link to **well under 1 MB** stripped (typically tens to low hundreds of kilobytes), with unused runtime subsystems collapsed to `0 B` by $`\mathbf{S}_0`$ `TargetSpec` partial evaluation (§1.6). When $`\mathbf{S}_0`$ partial evaluation folds `main(m: MainArgs)` completely to constant `stdout`/`stderr` writes and a constant exit status (such as `Hello, World!`), Tier-0 static-syscall Linux ELF64 emission (`x86_64` and `aarch64`) elides `PT_INTERP`, `DT_NEEDED`, `libc`, and `zed-rt` altogether to emit a **`536 B` zero-dependency static executable** backed directly by raw `SYS_write` (with `EINTR` and short-write retry) and `SYS_exit_group` syscalls.
 
 ### 1.5 Dual-Strategy Lowering (Layout-Polymorphic Fast Path vs. Specialized Speed Path)
 
@@ -52,7 +52,7 @@ AOT objects emit standard **DWARF 5** line-number programs (`.debug_line`), sour
 **Normative:** Before JIT (`JitModule`) or AOT (`AotObject`) SSA lowering in any backend (`cranelift`, `wami`, `mlir-llvm`, `pure-zed`), every `ResidualZir` module **must** pass interprocedural IR tree-shaking ([01-zir-and-memory.md §1.11](./01-zir-and-memory.md#111-post-specialization-ir-tree-shaking-zed-zirtree_shake)) against its active root set:
 
 1. **Zero unreachable functions in lowered IR and binaries:** Standalone executables and libraries shake from `TreeShakeRoots::EntryAndExported` (`entry` plus `@export` definitions); targeted JIT invocations and single-entrypoint lowering shake from `TreeShakeRoots::Explicit(roots)`. Superseded unspecialized originals after `mix`/`spec_dedup` specialization and callees reachable exclusively along statically pruned `GuardSelect` or constant-folded `Gamma` arms **must** be absent (`0` dead functions) prior to register allocation and object emission.
-2. **Dense handle and RC consistency (Universal PE Slim Runtime):** Implemented in `crates/zed-codegen/src/tree_shake_cg.rs` and `ffi_export/c_lib_build.rs` (with metrics exposed via `tree_shake_stats` in `crates/zed-driver/src/intrinsics_driver.rs`), native lowering consumes densely compacted `FuncId` (`0..funcs_after`) indices, remapped `ParForkPlan`/`DagSchedulePlan` tables, and a post-shake verified `ModuleRcPlan` (`tree_shake_with_rc`). Combined with `S0` `TargetSpec` folding (e.g., `SchedulerModel::SerialCooperative` lowering forks inline with zero thread-pool references), unused runtime subsystems are eliminated before instruction selection, DWARF emission, and linker `--gc-sections`, keeping stripped standalone binaries strictly `< 1 MB`.
+2. **$`\mathbf{S}_0`$ Partial Evaluation Collapsing Runtime Components into Binaries (Universal PE Slim Runtime):** Implemented in `crates/zed-codegen/src/tree_shake_cg.rs` and `ffi_export/c_lib_build.rs` (with metrics exposed via `tree_shake_stats` in `crates/zed-driver/src/intrinsics_driver.rs`), native lowering consumes densely compacted `FuncId` (`0..funcs_after`) indices, remapped `ParForkPlan`/`DagSchedulePlan` tables, and a post-shake verified `ModuleRcPlan` (`tree_shake_with_rc`). Because Zed's runtime (`zed-rt` / `zed/selfhost/rt/` + `libzed.sys.arch`) is parameterized by an $`\mathbf{S}_0`$ `TargetSpec` record (`os`, `arch`, `cores`, `threads_allowed`, `freestanding`, `has_fpu`, `has_pmu`), passing `--single-core`, `--no-threads` (`#noThreads`), `--freestanding`, or targeting `wasm32-wasip1` (`wasm32-wasi`) folds `threads_allowed = false` at $`\mathbf{S}_0`$ — collapsing `SchedulerModel::SerialCooperative` forks inline with zero thread-pool references, downgrading Perceus reference-count updates from atomic (`lock xadd` / `ldaddal`) to plain non-atomic increments/decrements without maintaining a separate `no_std` fork, and pruning unused runtime subsystems (`pthreads`, work-stealing, `BigInt`, DBSP stream deltas, hardware PMU counters, FFI isolation) to **`0 B`** before instruction selection, DWARF emission, and linker `--gc-sections`.
 
 ---
 
@@ -95,10 +95,10 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 
 ### 3.1 Bootstrap Rust `zedc` vs. Self-Hosted Pure-Zed `zed/backend/` Split
 
-**Normative Implementation Architecture:** The four backend paths above are partitioned cleanly between the Rust bootstrap compiler (`crates/`) and the self-hosted pure-Zed backend modules (`zed/backend/`, `201` `.zed` files):
+**Normative Implementation Architecture:** The four backend paths above are partitioned cleanly between the Rust bootstrap compiler (`crates/`) and the self-hosted pure-Zed backend modules (`zed/backend/`, `203` `.zed` files):
 
 1. **Bootstrap Rust `zedc` (`crates/zed-codegen/src/`, `crates/zed-driver/src/`, `crates/zedc/src/`):**
-   - **Active native multicore CPU (`cpu` / `pthreads`) Cranelift JIT & AOT ELF backend:** Compiles verified Low ZIR end-to-end on the host x86-64 platform via `crates/zed-codegen/src/jit.rs` (`JitModule`), `obj_emit.rs` (`AotObject`, `emit_module_object`, `check_standalone_elf`), `lld_link.rs` (`link_executable`, `LinkerKind`), `rt_archive.rs` (`ensure_runtime_archive`), `dwarf5.rs` (`inspect_dwarf5_lines`), `code_inspect.rs` (`inspect_function_codegen`), `intrinsics.rs` (`TargetIntrinsicLowering`, `--cpu-tiers` multi-versioning), `match_gen/interval_set.rs` (5-tier `IntervalSet` lowering), and `tree_shake_cg.rs`, backed by `zed-rt`'s `pthreads` heartbeat work-stealing scheduler (`heartbeat_pool`, `dag_exec`).
+   - **Active native multicore CPU (`cpu` / `pthreads`) Cranelift JIT & AOT ELF backend:** Compiles verified Low ZIR end-to-end on the host platform via `crates/zed-codegen/src/jit.rs` (`JitModule`), `obj_emit.rs` (`AotObject`, `emit_module_object`, `check_standalone_elf`), `lld_link.rs` (`link_executable`, `LinkerKind`), `rt_archive.rs` (`ensure_runtime_archive`), `dwarf5.rs` (`inspect_dwarf5_lines`), `code_inspect.rs` (`inspect_function_codegen`), `low_float_emit.rs` (`FloatTargetPlan`, `IntTargetPlan`, 15-float + sub-byte integer lowering), `intrinsics.rs` (`TargetIntrinsicLowering`, `--cpu-tiers` multi-versioning), `match_gen/interval_set.rs` (5-tier `IntervalSet` lowering), and `tree_shake_cg.rs`, backed by `zed-rt`'s `pthreads` heartbeat work-stealing scheduler (`heartbeat_pool`, `dag_exec`).
    - **Active WebAssembly (`wasm`), MLIR/LLVM (`mlir-llvm`), GPU (`gpu`: CUDA PTX + Vulkan SPIR-V), and C-library (`c-library`) paths:**
      - `--target wasm [--wasi|--standalone]` lowers directly via `wami` (`crates/zed-codegen/src/wasm/`).
      - `--backend mlir-llvm` lowers via MLIR/LLVM (`crates/zed-codegen/src/mlir/`), and `--target gpu [--gpu-backend cuda|spirv]` lowers to CUDA PTX or validated Vulkan SPIR-V (`crates/zed-codegen/src/gpu/`, including `vulkan_exec::{compile_spirv_with_launcher, compile_zir_vulkan_runner}`).
@@ -107,17 +107,17 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
      - `crates/zed-driver/src/agent_targets.rs` (`SEVEN_TARGETS`, `BACKEND_SPECS`, `validate_target_request`, `validate_target_with_toolchain`, `render_targets_report`) and `crates/zedc/src/{commands,gpu_commands,pkg_commands,inspect_commands,pure_zed_cmd}.rs` enforce fail-closed target/backend selection: active `release` targets are `cpu` (`cranelift` + `pthreads` and zero-Cranelift `--backend pure-zed` native x86-64/ARM64 ELF64/Mach-O 64), `wasm` (`wami`), `gpu` (`mlir-llvm` — CUDA + Vulkan SPIR-V), and `c-library` (`cranelift`), and active `release` backends are `cranelift`, `pure-zed`, `mlir-llvm`, and `wami`; planned/deferred targets (`cluster`, `hdl`, `mcu`) fail closed with a structured `zed_diag::TargetBlocker` across `TargetBlockerStage::{BackendSelection, TargetSelection, Lower, Buildability, Toolchain, Emit}` (`crates/zed-diag/src/target_blocker.rs`).
      - `crates/zed-codegen/src/strategy/targets.rs` and `profiles.rs` define the exhaustive, wildcard-free 12-variant `TargetKind` (`ALL_TARGETS`: `X86_64Avx2`, `X86_64Avx512`, `Arm64Neon`, `Arm64Sve`, `WasmSimd128`, `WasmScalar`, `McuCortexM`, `McuRv32im`, `HdlVerilog`, `GpuCuda`, `GpuRocm`, `GpuMetal`), 4-variant `BackendKind` (`Cranelift`, `MlirLlvm`, `Wami`, `PureZed`), 6-carrier `TargetHooks` (`NumericCarrier::{I64, F64, F32, Fp8, FixedPoint, QuantI4}` mapped to `LowerSupport::{Native, VerifiedEmulation, TargetBlocker}`), `TargetProfile` (`target_profile`, `manifest_digest`), and `CANONICAL_COMPLEXITY_FLOOR`. Lowering schedules and carrier admissibility are validated fail-closed by `crates/zed-codegen/src/strategy/validate.rs` (`validate_lowering_plan`, `validate_carrier_on_target`) and `pure_zed.rs` (`PureZedPassId`, `validate_pure_zed_plan`).
 
-2. **Self-Hosted Pure-Zed Target Emitters & Linkers (`zed/backend/`, `201` `.zed` modules):**
+2. **Self-Hosted Pure-Zed Target Emitters & Linkers (`zed/backend/`, `203` `.zed` modules):**
    Self-hosted native, WASI, and multi-target emitters, register allocators, schedulers, `MOp` verifiers, and zero-external-SDK linkers implemented in pure Zed under `zed/backend/`:
 
-| Target / Subsystem | Pure-Zed Modules (`zed/backend/`, `201` `.zed` files) | Responsibilities |
+| Target / Subsystem | Pure-Zed Modules (`zed/backend/`, `203` `.zed` files) | Responsibilities |
 |---|---|---|
 | **Shared Low-ZIR & bridge (`3`)** | `zed/backend/lowzir_common.zed`, `zed/backend/edge_tests.zed`, `zed/backend/edge_tests/cross_bridge.zed` | Shared Low-ZIR definitions and cross-target bridge tests |
 | **Shared ABI, regalloc & scheduler (`17`)** | `zed/backend/abi/` (`17`) | Cross-target calling conventions, `O(N log N)` linear-scan regalloc, coalescing, and basic-block list scheduler |
 | **Zero-external-SDK 7-target linkers (`20`)** | `zed/backend/link/` (`20`) | Direct ELF64, Mach-O 64 (chained fixups + ad-hoc `LC_CODE_SIGNATURE`), PE32+/COFF (`IAT`/SEH), and Wasm32 linkers |
 | **Machine-Op (`MOp`) verification (`9`)** | `zed/backend/mop_verify/` (`9`) | Z3-verified ISA superoptimization rules and post-emit canonical decode verification |
-| **Native x86-64 (`33`)** | `zed/backend/native_x64.zed`, `zed/backend/x64/` (`4`), `zed/backend/x64_full/` (`28`) | Direct x86-64 emission, full SSA/regalloc/reloc lowering, superopt peepholes, `IntervalSet`, intrinsics, switch LUTs |
-| **Native AArch64 (`34`)** | `zed/backend/native_arm64.zed`, `zed/backend/arm64/` (`4`), `zed/backend/arm64_full/` (`29`) | Direct AArch64 emission, full SSA/regalloc lowering, superopt peepholes, `IntervalSet`, intrinsics, switch LUTs |
+| **Native x86-64 (`34`)** | `zed/backend/native_x64.zed`, `zed/backend/x64/` (`4`), `zed/backend/x64_full/` (`29`) | Direct x86-64 emission, full SSA/regalloc/reloc lowering, superopt peepholes, `IntervalSet`, intrinsics, switch LUTs |
+| **Native AArch64 (`35`)** | `zed/backend/native_arm64.zed`, `zed/backend/arm64/` (`4`), `zed/backend/arm64_full/` (`30`) | Direct AArch64 emission, full SSA/regalloc lowering, superopt peepholes, `IntervalSet`, intrinsics, switch LUTs |
 | **WebAssembly & Wasm-SIMD128 (`37`)** | `zed/backend/wasm.zed`, `zed/backend/wasm/` (`6`), `zed/backend/wasm_full/` (`26`), `zed/backend/wasm_simd.zed`, `zed/backend/wasm_simd/` (`3`) | Direct structured Wasm/WasmGC/WASI emission, `br_table`, superopt peepholes, full Wasm pipeline, SIMD128 `i4`/`t1_58` LUTs |
 | **MLIR / LLVM & GPU (`23`)** | `zed/backend/mlir_llvm.zed`, `zed/backend/mlir_llvm/` (`6`), `zed/backend/gpu_full/` (`11`), `zed/backend/gpu_verify.zed`, `zed/backend/gpu_verify/` (`4`) | MLIR/LLVM text lowering, `DeviceTypeEncoder`, CUDA PTX + Vulkan SPIR-V pipelines, GPU error/NaN/Ozaki-II verification |
 | **Approx & Quantized (`5`)** | `zed/backend/approx_quant.zed`, `zed/backend/approx_quant/` (`4`) | `@approx`/`@exactEmulate` Ozaki II, microscaled and quantized formats |
@@ -176,6 +176,19 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 - **Architectures:** ARM Cortex-M, RISC-V RV32IMAC, Xtensa/ESP32.
 - **No-heap / bounded-stack guarantee:** Compiled in `--total` + `preallocated` mode with static stack-depth proofs (`@stack(bytes: b)`).
 - **FPU-less auto-integerization and CORDIC:** On targets lacking hardware floating-point units, `Fixed(m, n)` types and bounded `@approx` transcendental functions (`sin`, `cos`, `atan2`, `exp`, `log`, `sqrt`) automatically lower to pure integer arithmetic and shift-add **CORDIC** pipelines with statically proved error bounds.
+
+### 4.8 Unified 15-Float and Sub-Byte Integer Lowering Architecture (`low_float_emit`)
+
+**Normative:** Across CPU, Wasm, and GPU targets, `crates/zed-codegen/src/low_float_emit.rs` and `zed/backend/{approx_quant,gpu_full}/` lower the complete numeric carrier spectrum specified in [05-numerics-and-approx.md §6–§7](../04-type-system-and-verification/05-numerics-and-approx.md#6-explicit-quantization-storage-and-compute-descriptors-quant) through $`\mathbf{S}_0`$ `TargetSpec` / `GpuArchProfile` dispatch with bit-identical cross-target semantics:
+
+1. **Complete 15-Format Floating-Point Spectrum (`FloatFormat`):**
+   - **IEEE & Standard Compute Carriers (`6`):** `f128` (binary128), `f64` (binary64 default), `f32` (binary32), `tf32` (19-bit TensorFloat-32, strictly opt-in via `@approx(..., strategy: #tf32)`), `f16` (binary16), and `bf16` (bfloat16, with AVX10.2 / PTX `.ftz` DAZ/FTZ instructions gated on `zed-domains` non-subnormal proofs).
+   - **8-Bit, Sub-Byte & Microscaling Carriers (`9`):** `f8e4m3` (IEEE binary8 with Inf), `f8e4m3fn` (OCP MX / Hopper–Blackwell, no Inf), `f8e4m3fnuz` (AMD CDNA3 unsigned-zero), `f8e5m2` (alias `bf8`, IEEE / OCP MX), `f8e5m2fnuz` (AMD CDNA3 unsigned-zero), `f6e2m3` (`MXFP6`), `f6e3m2` (`MXFP6`), `f4e2m1` (`MXFP4` / `NVFP4`), and `e8m0` (alias `f8e8m0`, pure-exponent unsigned OCP MX shared block scale).
+   - **Per-Target `FloatLoweringMode`:** `FloatTargetPlan` selects `NativeHardware` where the active ISA/GPU profile provides exact native instructions, or automatically falls back to `NarrowestHardwareWithRound` / `SoftwareExactEmulation` (enforcing exact per-format `NanPolicy` and `OverflowMode::{NonSaturate, Saturate}`, machine-checked in Lean 4 `Float15Overflow`).
+2. **Complete Fixed-Width, Sub-Byte, and Balanced-Ternary Integer Family (`IntWidth`):**
+   - **Unified `int[lo..=hi]` Widths:** Signed two's-complement `i1..=i128`, unsigned `u1..=u128`, and BitNet balanced ternary `t1_58` (`int[-1..=1]`), backed by exact packed-bit codecs (`zed-num::packed_int`).
+   - **Static `storageOnly` Carrier Guard:** Sub-byte and scale-only carriers (`f4e2m1`, `f6e2m3`, `f6e3m2`, `e8m0`, `i1..i7`, `u1..u7`, `t1_58`) carry `storageOnly = true`; direct scalar arithmetic (`+`, `-`, `*`, `/`) is rejected at compile time in favor of explicit dequantization (`f32(x)`, `f16(x)`) or fused quantized `matmul`/dot kernels.
+   - **Per-Target `IntLoweringMode` & Ozaki II `fp64` Emulation:** `IntTargetPlan` selects `NativeHardware` (`VPDPBUSD`, `SDOT`, `dp4a`, `IMMA`/`tcgen05`), `PackedSimdLut` (`XNOR`+`POPCNT` / `bmma` for `i1`; `PSHUFB`/`VPERMB`/`TBL`/`i8x16.swizzle` LUTs for `t1_58` and `i2..i7`), or `SoftwareBitPacked` over native registers. On GPUs lacking full-rate `fp64`, opt-in `@approx(..., strategy: #ozaki2)` and bounded-span `@exactEmulate(#ozaki2)` lower through `BilinearCert`-verified CRT GEMMs while blocking reduced-accumulator FP8 units (such as `sm_90` `wgmma`) fail-closed.
 
 ---
 
@@ -345,21 +358,21 @@ Compiler optimization passes can accidentally convert branchless IR back into co
 
 ## 7. Zero-External-SDK 7-Target Cross-Compilation Architecture
 
-**Normative:** Every self-hosted `zedc` binary running on **any host** — Linux (`x86_64`/`aarch64`), macOS (`x86_64`/`aarch64`), Windows (`x86_64`/`aarch64`), or running portably as **`zedc.wasm`** inside a WASI Preview 1 runtime — **MUST** cross-compile pure-Zed programs to all **7 release targets** with **ZERO external C compiler, ZERO external OS SDK/sysroot, and ZERO external linker** (`ld`, `lld`, `link.exe`, Apple `ld64`, or `codesign`).
+**Normative:** Every self-hosted `zedc` binary running on **any host** — across all **6 native OS/ISA platforms** (`{linux, macos, windows} x {x86_64, aarch64}`) or running portably as **`zedc-wasm32-wasi.wasm`** (`wasm32-wasip1` / `wasm32-wasi`) inside a WASI Preview 1 runtime — **MUST** cross-compile pure-Zed programs to all **7 release targets** (6 native OS/ISA binaries + `wasm32-wasip1`) with **ZERO external C compiler, ZERO external OS SDK/sysroot, and ZERO external linker** (`ld`, `lld`, `link.exe`, Apple `ld64`, `codesign`, or `wasm-ld`).
 
-### 7.1 The Seven Release Targets and Host-Independent Determinism
+### 7.1 The Seven Release Targets (6 Native + `wasm32-wasip1`) and Host-Independent Determinism
 
-| # | Target Triple | OS / Runtime Substrate | ISA | Output Binary Format | External SDK / Linker Required |
-|---|---|---|---|---|---|
-| 1 | `x86_64-linux` | Linux syscalls (static default; optional dynamic glibc/musl) | `x86_64` | ELF64 (`ET_EXEC` / static `ET_DYN` PIE) | **None** |
-| 2 | `aarch64-linux` | Linux syscalls (static default; optional dynamic glibc/musl) | `aarch64` | ELF64 (`ET_EXEC` / static `ET_DYN` PIE) | **None** |
-| 3 | `x86_64-macos` | System `/usr/lib/libSystem.B.dylib` (stable macOS ABI) | `x86_64` | Mach-O 64 + `LC_DYLD_CHAINED_FIXUPS` + ad-hoc `LC_CODE_SIGNATURE` | **None** |
-| 4 | `aarch64-macos` | System `/usr/lib/libSystem.B.dylib` (Apple Silicon) | `aarch64` | Mach-O 64 + `LC_DYLD_CHAINED_FIXUPS` + mandatory ad-hoc SHA-256 `LC_CODE_SIGNATURE` | **None** |
-| 5 | `x86_64-windows` | `kernel32.dll`, `ws2_32.dll`, `bcrypt.dll`, `ntdll.dll` | `x86_64` | PE32+ / COFF + IAT + SEH `.pdata`/`.xdata` + `.reloc` | **None** |
-| 6 | `aarch64-windows` | `kernel32.dll`, `ws2_32.dll`, `bcrypt.dll`, `ntdll.dll` | `aarch64` | PE32+ / COFF ARM64 + IAT + SEH `.pdata`/`.xdata` + `.reloc` | **None** |
-| 7 | `wasm32-wasip1` (`wasm32-wasi`) | `wasi_snapshot_preview1` capability imports | `wasm32` | Wasm32 binary (optional `--simd128`) | **None** |
+| # | Target Triple | Published `v0.0.1` Artifact | OS / Runtime Substrate | ISA | Output Binary Format | External SDK |
+|---|---|---|---|---|---|---|
+| 1 | `x86_64-linux` | `zedc-x86_64-linux` | Linux syscalls (static default; optional dynamic glibc/musl) | `x86_64` | ELF64 (`ET_EXEC` / static `ET_DYN` PIE, `536 B` Tier-0 fast path) | **None** |
+| 2 | `aarch64-linux` | `zedc-aarch64-linux` | Linux syscalls (static default; optional dynamic glibc/musl) | `aarch64` | ELF64 (`ET_EXEC` / static `ET_DYN` PIE, `536 B` Tier-0 fast path) | **None** |
+| 3 | `x86_64-macos` | `zedc-x86_64-macos` | System `/usr/lib/libSystem.B.dylib` (stable macOS ABI) | `x86_64` | Mach-O 64 + `LC_DYLD_CHAINED_FIXUPS` + ad-hoc `LC_CODE_SIGNATURE` | **None** |
+| 4 | `aarch64-macos` | `zedc-aarch64-macos` | System `/usr/lib/libSystem.B.dylib` (Apple Silicon) | `aarch64` | Mach-O 64 + `LC_DYLD_CHAINED_FIXUPS` + ad-hoc SHA-256 `LC_CODE_SIGNATURE` | **None** |
+| 5 | `x86_64-windows` | `zedc-x86_64-windows.exe` | `kernel32.dll`, `ws2_32.dll`, `bcrypt.dll`, `ntdll.dll` | `x86_64` | PE32+ / COFF + IAT + SEH `.pdata`/`.xdata` + `.reloc` | **None** |
+| 6 | `aarch64-windows` | `zedc-aarch64-windows.exe` | `kernel32.dll`, `ws2_32.dll`, `bcrypt.dll`, `ntdll.dll` | `aarch64` | PE32+ / COFF ARM64 + IAT + SEH `.pdata`/`.xdata` + `.reloc` | **None** |
+| 7 | `wasm32-wasip1` (`wasm32-wasi`) | `zedc-wasm32-wasi.wasm` | `wasi_snapshot_preview1` capability imports | `wasm32` | Wasm32 binary (optional `--simd128`) | **None** |
 
-**Cross-Host Bit-Identity Invariant:** Selecting `--target <triple>` constructs an immutable `S0` `TargetSpec` / `BuildEnv` record containing zero host-environment paths, host timestamps, or host endianness leakage. Compiling the same pure-Zed workspace for `--target aarch64-macos` (or any other triple) on Linux `x86_64`, macOS `aarch64`, Windows `x86_64`, or `zedc.wasm` **MUST** produce a **bit-for-bit identical** BLAKE3 digest.
+**Cross-Host Bit-Identity Invariant:** Selecting `--target <triple>` constructs an immutable `S0` `TargetSpec` / `BuildEnv` record containing zero host-environment paths, host timestamps, or host endianness leakage. Compiling the same pure-Zed workspace for `--target aarch64-macos` (or any other triple) on Linux `x86_64`, macOS `aarch64`, Windows `x86_64`, or `zedc-wasm32-wasi.wasm` **MUST** produce a **bit-for-bit identical** SHA-256 and BLAKE3 digest.
 
 ### 7.2 `libzed.sys.arch` Modular Directory Layout and `S0` Target Selection
 
@@ -367,56 +380,56 @@ All OS-specific and ISA-specific runtime primitives live in **`libzed.sys.arch`*
 
 ```text
 libzed/src/sys/arch/
-├── spec.zed                      # S0 TargetSpec, BuildEnv, OsKind, IsaKind, AbiKind
-├── os/                           # Uniform capability-gated OS substrate
+├── spec.zed                  # S0 TargetSpec, BuildEnv, OsKind, IsaKind, AbiKind
+├── os/                       # Uniform capability-gated OS substrate
 │   ├── linux/
-│   │   ├── vm.zed                # mmap/munmap/mprotect/madvise/mlock, guard pages
-│   │   ├── fs.zed                # openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) / O_NOFOLLOW|O_DIRECTORY
-│   │   ├── proc.zed              # clone3/fork+execve/pidfd, pipe2(O_CLOEXEC), seccomp-bpf + Landlock
-│   │   ├── net.zed               # non-blocking sockets, epoll_create1/epoll_ctl/epoll_wait (+ io_uring)
-│   │   ├── time_sync.zed         # clock_gettime(MONOTONIC/REALTIME), getrandom, clone/futex threads
-│   │   ├── console_args.zed      # raw UTF-8 argv/envp, stdin/stdout/stderr FD I/O
-│   │   └── pmu.zed               # perf_event_open(PERF_COUNT_HW_INSTRUCTIONS), fail-closed multiplex check
+│   │   ├── vm.zed            # mmap/munmap/mprotect/madvise/mlock, guard pages
+│   │   ├── fs.zed            # openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) / O_NOFOLLOW
+│   │   ├── proc.zed          # clone3/fork+execve/pidfd, pipe2(O_CLOEXEC), seccomp + Landlock
+│   │   ├── net.zed           # non-blocking sockets, epoll_create1/ctl/wait (+ io_uring)
+│   │   ├── time_sync.zed     # clock_gettime, getrandom, clone/futex threads
+│   │   ├── console_args.zed  # raw UTF-8 argv/envp, stdin/stdout/stderr FD I/O
+│   │   └── pmu.zed           # perf_event_open(HW_INSTRUCTIONS), fail-closed multiplex check
 │   ├── macos/
-│   │   ├── vm.zed                # mmap/mprotect/mlock, MAP_JIT + pthread_jit_write_protect_np + sys_icache_invalidate
-│   │   ├── fs.zed                # openat(O_NOFOLLOW|O_DIRECTORY), ELOOP/ENOTDIR normalization, F_GETPATH check
-│   │   ├── proc.zed              # posix_spawn, pipe + F_SETFD(FD_CLOEXEC), Seatbelt sandbox profiles
-│   │   ├── net.zed               # BSD sockets + kqueue/kevent readiness multiplexing
-│   │   ├── time_sync.zed         # clock_gettime/mach_absolute_time, getentropy, pthread + __ulock_wait
-│   │   ├── console_args.zed      # UTF-8 argv/envp, POSIX FD console I/O
-│   │   └── pmu.zed               # kpc/KPERF where permitted, else fail-closed #pmuUnavailable + RtHeap bytes
+│   │   ├── vm.zed            # mmap/mprotect/mlock, MAP_JIT + jit_write_protect + icache flush
+│   │   ├── fs.zed            # openat(O_NOFOLLOW|O_DIRECTORY), ELOOP/ENOTDIR, F_GETPATH check
+│   │   ├── proc.zed          # posix_spawn, pipe + FD_CLOEXEC, Seatbelt sandbox profiles
+│   │   ├── net.zed           # BSD sockets + kqueue/kevent readiness multiplexing
+│   │   ├── time_sync.zed     # clock_gettime/mach_absolute_time, getentropy, __ulock_wait
+│   │   ├── console_args.zed  # UTF-8 argv/envp, POSIX FD console I/O
+│   │   └── pmu.zed           # kpc/KPERF where permitted, else #pmuUnavailable + RtHeap bytes
 │   ├── windows/
-│   │   ├── vm.zed                # VirtualAlloc/VirtualFree/VirtualProtect/VirtualLock, 4 KiB guard commits
-│   │   ├── fs.zed                # CreateFileW/NtCreateFile with FILE_FLAG_OPEN_REPARSE_POINT symlink ban + \\?\ UTF-16
-│   │   ├── proc.zed              # CreateProcessW (PATH-only, no implicit CWD, .bat/.cmd dot ban, cmd.exe escape, AppContainer)
-│   │   ├── net.zed               # Winsock2 WSAStartup/WSASocketW/WSAPoll + IOCP readiness loop
-│   │   ├── time_sync.zed         # QueryPerformanceCounter/GetSystemTimePreciseAsFileTime, BCryptGenRandom, CreateThread/WaitOnAddress
-│   │   ├── console_args.zed      # GetCommandLineW/GetEnvironmentStringsW (UTF-16->UTF-8), WriteConsoleW/ReadConsoleW vs pipe handles
-│   │   └── pmu.zed               # QueryThreadCycleTime/ETW PMC or fail-closed #pmuUnavailable + RtHeap bytes
+│   │   ├── vm.zed            # VirtualAlloc/Free/Protect/Lock, 4 KiB guard commits
+│   │   ├── fs.zed            # CreateFileW/NtCreateFile reparse-point ban + \\?\ UTF-16 paths
+│   │   ├── proc.zed          # CreateProcessW (PATH-only, .bat/.cmd dot ban, AppContainer)
+│   │   ├── net.zed           # Winsock2 WSAStartup/WSASocketW/WSAPoll + IOCP readiness loop
+│   │   ├── time_sync.zed     # QPC/PreciseFileTime, BCryptGenRandom, WaitOnAddress
+│   │   ├── console_args.zed  # GetCommandLineW/EnvironmentStringsW, ConsoleW vs pipe handles
+│   │   └── pmu.zed           # QueryThreadCycleTime/ETW PMC or #pmuUnavailable + RtHeap bytes
 │   └── wasi/
-│       ├── vm.zed                # Wasm linear memory.grow bump/slab allocator
-│       ├── fs.zed                # wasi_snapshot_preview1 path_open over preopened capability directories (no symlinks)
-│       ├── proc.zed              # fail-closed #unsupported for process spawn; proc_exit for clean exit codes
-│       ├── net.zed               # WASI sock_accept/sock_recv/sock_send + poll_oneoff
-│       ├── time_sync.zed         # clock_time_get(MONOTONIC/REALTIME), random_get, single-thread SerialScheduler
-│       ├── console_args.zed      # args_sizes_get/args_get, environ_sizes_get/environ_get, fd_read/fd_write
-│       └── pmu.zed               # deterministic #pmuUnavailable + exact RtHeap allocation counters
-└── isa/                          # Uniform ISA-specific hardware substrate
+│       ├── vm.zed            # Wasm linear memory.grow bump/slab allocator
+│       ├── fs.zed            # wasi_snapshot_preview1 path_open over preopened dirs (no symlinks)
+│       ├── proc.zed          # fail-closed #unsupported for spawn; proc_exit for exit codes
+│       ├── net.zed           # WASI sock_accept/sock_recv/sock_send + poll_oneoff
+│       ├── time_sync.zed     # clock_time_get, random_get, single-thread SerialScheduler
+│       ├── console_args.zed  # args_get, environ_get, fd_read/fd_write
+│       └── pmu.zed           # deterministic #pmuUnavailable + exact RtHeap byte counters
+└── isa/                      # Uniform ISA-specific hardware substrate
     ├── x86_64/
-    │   ├── cryptosafe.zed        # Intel DOIT opcode whitelist, cmovcc/select_spectre_guard, stack/XMM wipe
-    │   ├── simd.zed              # baseline SSE2, v2+, v3 AVX2/FMA, v3+, crypto, v4, v4+ AVX-512/GFNI/VAES/VPCLMULQDQ
-    │   ├── atomics.zed           # lock xadd/cmpxchg, mfence, pause (S0-specialized to non-atomic when single-threaded)
-    │   └── stack_probe.zed       # zed_rt_stack_enter + 4 KiB descending guard-page probe / Win64 __chkstk
+    │   ├── cryptosafe.zed    # Intel DOIT whitelist, cmovcc/select_spectre_guard, XMM wipe
+    │   ├── simd.zed          # baseline SSE2, v2+, v3 AVX2/FMA, v3+, crypto, v4, v4+ AVX-512
+    │   ├── atomics.zed       # lock xadd/cmpxchg, mfence (S0 non-atomic when single-threaded)
+    │   └── stack_probe.zed   # zed_rt_stack_enter + 4 KiB guard probe / Win64 __chkstk
     ├── aarch64/
-    │   ├── cryptosafe.zed        # Arm FEAT_DIT (msr dit, #1 trampoline), csel whitelist, stack/NEON wipe
-    │   ├── simd.zed              # ASIMD/NEON baseline, crypto (AES/SHA2/PMULL/CRC32/DOTPROD), SVE2 predication
-    │   ├── atomics.zed           # LSE ldaddal/casal + LL/SC baseline, dmb ish, yield (S0 non-atomic when single-threaded)
-    │   └── stack_probe.zed       # zed_rt_stack_enter + 4 KiB page probe / WinARM64 __chkstk (x15 = bytes / 16)
+    │   ├── cryptosafe.zed    # Arm FEAT_DIT (msr dit, #1 trampoline), csel, stack/NEON wipe
+    │   ├── simd.zed          # ASIMD/NEON baseline, crypto (AES/SHA2/PMULL/DOTPROD), SVE2
+    │   ├── atomics.zed       # LSE ldaddal/casal + LL/SC (S0 non-atomic when single-threaded)
+    │   └── stack_probe.zed   # zed_rt_stack_enter + 4 KiB probe / WinARM64 __chkstk (x15)
     └── wasm32/
-        ├── cryptosafe.zed        # software branchless bitwise masking (no secret br_if/br_table/memory index)
-        ├── simd.zed              # Wasm SIMD128 (i8x16.swizzle, i32x4.dot) with scalar baseline fallback
-        ├── atomics.zed           # S0-erased non-atomic RC default (optional memory.atomic.* when threads enabled)
-        └── stack_probe.zed       # linear-memory $__stack_pointer bounds check against stack guard limit
+        ├── cryptosafe.zed    # software branchless masking (no secret br_if/br_table/index)
+        ├── simd.zed          # Wasm SIMD128 (i8x16.swizzle, i32x4.dot) + scalar fallback
+        ├── atomics.zed       # S0-erased non-atomic RC default (optional memory.atomic.*)
+        └── stack_probe.zed   # linear-memory $__stack_pointer bounds check vs guard limit
 ```
 
 **Capability-Confined Filesystem Invariant (All 4 OS Adapters):** Every `arch/os/*/fs.zed` implementation enforces symlink-free directory confinement with normalized `IoReason` error atoms (`#notFound`, `#notADirectory`, `#denied`, `#badName`, `#unsupported`):
@@ -483,33 +496,33 @@ Implemented as the pure-Zed package **`zed/backend/link/`** (`PortCaps = []`, 20
 4. **Wasm32 / WASI Preview 1 Emitter (`wasm32-wasip1` / `wasm32-wasi`):**
    - Emits validated Wasm32 binaries directly from structured RVSDG `Gamma`/`Theta` regions (Type, Import `wasi_snapshot_preview1`, Function, Table, Memory, Global `$__stack_pointer`, Export `memory`/`_start`, Element, Code, and Data sections) with optional `--simd128` vector lowering and zero external `wasm-ld` invocation.
 
-### 7.6 Native vs. WASI (`zedc.wasm`) PMU Benchmark Methodology and 7-Artifact CI Release Pipeline (`v0.0.1`)
+### 7.6 Native vs. WASI (`zedc-wasm32-wasi.wasm`) PMU Benchmark Methodology and 7-Artifact CI Release Pipeline (`v0.0.1`)
 
-#### Empirical Native vs. WASI (`zedc.wasm`) Compile-Speed PMU Decision Benchmark
+#### Empirical Native vs. WASI (`zedc-wasm32-wasi.wasm`) Compile-Speed PMU Decision Benchmark
 
-Because self-hosted `zedc` compiles to `wasm32-wasi` (`zedc.wasm`) as well as all 6 native OS/ISA binaries, compiler distribution policy is grounded in reproducible hardware-PMU measurements comparing native host `zedc` against `zedc.wasm` (executed under `wasmtime` and V8/Node):
+Because self-hosted `zedc` compiles to `wasm32-wasip1` (`wasm32-wasi`, published as `zedc-wasm32-wasi.wasm`) as well as all 6 native OS/ISA binaries, compiler distribution policy is grounded in reproducible hardware-PMU measurements comparing native host `zedc` against `zedc-wasm32-wasi.wasm` (executed under `wasmtime` and V8/Node):
 
 1. **Benchmark Workloads:**
    - **Workload A (Full Self-Compilation):** Compiling the entire self-hosted `zedc` compiler (`zed/selfhost/` + `zed/backend/`) from scratch to native `stage3`.
-   - **Workload B (Corpus & Full Test Suite):** Compiling and checking all 31 falsification corpus programs plus the pure-Zed unit/integration test suite.
+   - **Workload B (Corpus & Pure-Zed Verification Suites):** Compiling and checking all 31 falsification corpus programs plus the 15-part pure-Zed selfhost verification suite (94 modules), 9-module `selfhost_bench_suite` (103 modules total), and 11-module `pure_zed_gap_closure` suite.
    - **Workload C (Incremental Edit Latency):** Single-module dirty-cone re-check and `UnitImage` relink (modeling LSP / `zedc dev` turnaround).
 2. **Pinned Hardware-PMU & Scaling Protocol:**
    - Executed on a quiet, CPU-pinned host with `ZED_BENCH_REQUIRE_PMU=1` (failing closed on counter multiplexing), recording wall-clock time, hardware `RetiredInstructions`, peak RSS, cold startup latency, and **multi-core scaling at `1, 2, 4, 8, 12, 16` cores** (`Speedup(p)` and parallel efficiency vs. single-threaded WASI Preview 1).
-   - **Distribution policy:** Native hosts receive full multi-core work-stealing speed and zero external runtime dependency via the 6 native release binaries, while **`zedc.wasm`** ships alongside them as the universal zero-install portable compiler, interactive browser playground compiler, and independent Diverse Double-Compiling (DDC) cross-check host.
+   - **Distribution policy:** Native hosts receive minimal peak RSS (`~2.4 MiB` vs. `~21 MiB` for Wasm runtimes), full 1-to-16 core work-stealing speed, and zero external runtime dependency via the 6 native release binaries, while **`zedc-wasm32-wasi.wasm`** ships alongside them as the universal zero-install portable compiler, interactive browser playground compiler, and independent Diverse Double-Compiling (DDC) cross-check host.
 
 #### Seven-Artifact CI Release Pipeline (`v0.0.1`)
 
-Every tagged release (`v0.0.1` onward) executes a deterministic, hermetic 5-stage release pipeline:
+Every tagged release (`v0.0.1` onward) executes a deterministic, self-tested 5-stage release pipeline:
 
-1. **Hermetic Fixpoint & DDC Gate:** Build `stage1 -> stage2 == stage3` on Linux `x86_64` under `env PATH=/nonexistent`, assert bit-for-bit BLAKE3 equality (`stage2 == stage3`), and verify Wheeler DDC (`stage2 == alt-stage2` via an independent host / `zedc.wasm` path).
-2. **Single-Host 7-Target Cross-Build:** Invoke `stage3` under `PATH=/nonexistent` (zero external SDK or linker!) to cross-compile all **7 release artifacts**:
-   - `zedc-<ver>-x86_64-linux.tar.gz`
-   - `zedc-<ver>-aarch64-linux.tar.gz`
-   - `zedc-<ver>-x86_64-macos.tar.gz`
-   - `zedc-<ver>-aarch64-macos.tar.gz`
-   - `zedc-<ver>-x86_64-windows.zip`
-   - `zedc-<ver>-aarch64-windows.zip`
-   - `zedc-<ver>-wasm32-wasi.wasm`
-3. **Cross-Host Bit-Identity Attestation:** Run the freshly produced `aarch64-macos` binary (on macOS Apple Silicon runner) and `zedc-<ver>-wasm32-wasi.wasm` (under `wasmtime`) to cross-compile the same 7 release targets and assert **identical BLAKE3 digests across all 7 outputs** regardless of host OS or ISA.
-4. **Native Execution Smoke & Corpus Matrix:** Execute every artifact natively on its platform runner (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15` Apple Silicon, `macos-15-intel` x86-64, `windows-latest` x64, `windows-11-arm`, and `wasmtime` for `wasm32-wasip1` / `wasm32-wasi`), verifying `zedc --version`, corpus compilation & execution, capability-confined FS/net/process tests, and `live_objects() == 0`.
-5. **Signed Checksums & Bootstrap Chain Attestation:** Publish all 7 release assets alongside `SHA256SUMS`, `BLAKE3SUMS`, and a machine-verifiable `zed.bootstrap.zed0.v1` manifest appended to [`BOOTSTRAP.md`](../../BOOTSTRAP.md).
+1. **Hermetic Fixpoint & Wheeler DDC Verification:** Build `stage1 -> stage2 == stage3` on Linux `x86_64` under `env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0` across distinct directories (`dir_a` vs. `dir_b`), assert bit-for-bit SHA-256 and BLAKE3 equality (`stage2.o == stage3.o` and `stage2 == stage3`), and verify Wheeler DDC (`stage2_A == stage2_B` via diverse host compilation and `zedc-wasm32-wasi.wasm`).
+2. **Seven-Target Build & Zero-SDK Cross-Compilation (`6 Native + wasm32-wasip1`):** Produce and validate all **7 release binaries** with zero external platform SDKs:
+   - `zedc-x86_64-linux` (ELF64, SysV AMD64)
+   - `zedc-aarch64-linux` (ELF64, AAPCS64 Linux)
+   - `zedc-x86_64-macos` (Mach-O 64 + chained fixups + ad-hoc SHA-256 `LC_CODE_SIGNATURE`, SysV AMD64)
+   - `zedc-aarch64-macos` (Mach-O 64 + chained fixups + ad-hoc SHA-256 `LC_CODE_SIGNATURE`, Apple ARM64)
+   - `zedc-x86_64-windows.exe` (PE32+ / COFF + IAT + SEH `.pdata`/`.xdata` + `.reloc`, Win64 x64)
+   - `zedc-aarch64-windows.exe` (PE32+ / COFF ARM64 + IAT + SEH `.pdata`/`.xdata` + `.reloc`, Windows ARM64)
+   - `zedc-wasm32-wasi.wasm` (`--target wasm32-wasip1 --wasi`, Wasm32 WASI Preview 1)
+3. **Cross-Host Bit-Identity Attestation:** Cross-compile identical pure-Zed target workspaces across Linux, macOS, Windows, and `zedc-wasm32-wasi.wasm` (`wasmtime`) and assert **identical SHA-256 and BLAKE3 digests across all 7 outputs** regardless of host OS or ISA.
+4. **Native Self-Test & Pure-Zed Suite Matrix:** Execute every artifact natively on its platform runner (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15-intel`, `macos-15` Apple Silicon, `windows-latest` x64, `windows-11-arm`, and `wasm-validate` + live `wasmtime` for `zedc-wasm32-wasi.wasm`), running `zedc --version`, `zedc info --json`, `zedc targets`, `zed/lib/arch/arch_test.zed`, and all 103 pure-Zed selfhost verification and benchmark modules (`zedc check --deny-warnings --dot-assign` + `zedc test --no-cache --dot-assign` + `zedc bench --dot-assign --size 64`) with `live_objects() == 0`.
+5. **Checksums & Bootstrap Chain Attestation:** Publish all 7 release binaries alongside deterministic `SHA256SUMS.txt` and machine-verifiable `zed.bootstrap.zed0.v1` bootstrap chain records ([`BOOTSTRAP.md`](../../BOOTSTRAP.md), [`docs/BOOTSTRAPPING.md`](../../docs/BOOTSTRAPPING.md)).

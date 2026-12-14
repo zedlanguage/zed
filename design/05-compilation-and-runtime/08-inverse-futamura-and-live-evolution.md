@@ -35,7 +35,7 @@ For every well-typed source program $S$, canonical $`Z = \text{compile\_zir}(S)`
 \text{interpret\_source}(S, x) \equiv \text{interpret\_zir}(Z, x) \equiv \text{run\_native}(\text{compile\_zir\_to\_native}(Z), x) \equiv \text{run\_native}(\text{compile\_source\_to\_native}(S), x)
 ```
 
-with bit-exact IEEE 754 `totalOrder` floats, identical canonical failure atoms, identical trace order under `TraceOrderCert`, and exact Perceus zero-leak balance (`live_objects() == 0` on teardown).
+with bit-exact IEEE 754 `totalOrder` floats across all 15 floating-point formats (`f128`..`f4e2m1` + `e8m0`) and fixed-width/sub-byte integer domains (`i1..=i128`, `u1..=u128`, `t1_58`), identical canonical failure atoms under single-`else` multi-arm dispatch, identical trace order under `TraceOrderCert`, and exact Perceus zero-leak balance (`live_objects() == 0` on teardown).
 
 ### Normative Rule 2 — Adaptive Tiering & Break-Even Admission
 
@@ -92,7 +92,7 @@ When a live edit modifies a single function $f$ in a running program of $N$ func
 1. **Checkpoint 1 — Alpha-Equivalent Edit Cutoff (`alpha_hash(ZIR_f') == alpha_hash(ZIR_f)`):**
    Whitespace, comments, formatting, or alpha-renaming of local binders produce the identical α-invariant ZIR digest. Propagation stops before optimization and codegen: **0 functions recompiled, 0 slot swaps, 0 pause.**
 2. **Checkpoint 2 — Body-Only Edit Cutoff (`sig_hash(f') == sig_hash(f)`, `alpha_hash` changed):**
-   Only $f$'s body changed; its parameter types, return type, record layouts, effects (`readsExternal`/`writesExternal`), capabilities, and facets are unchanged. Early cutoff fires at $`\text{Interface}_f`$: **0 callers are re-checked or re-compiled.** Exactly ONE function ($`f`$) runs through `OptZIR -> codegen -> WxCodePage`, atomically replaces `FnSlotId(f)`, and schedules the old code version of $f$ for epoch reclamation. Work is **$O(|f|)$, independent of total program size $N$ ($`O(1)`$ scaling in $`N`$)!**
+   Only $f$'s body changed; its parameter types, return type, record layouts, effects (`readsExternal`/`writesExternal`), capabilities, and facets are unchanged. Early cutoff fires at $`\text{Interface}_f`$: **0 callers are re-checked or re-compiled.** Exactly ONE function ($`f`$) runs through `OptZIR -> codegen -> WxCodePage`, atomically replaces `FnSlotId(f)`, and schedules the old code version of $f$ for epoch reclamation. Work is **$`O(\vert f \vert)`$, independent of total program size $N$ ($`O(1)`$ scaling in $`N`$)!**
 3. **Checkpoint 3 — Interface / Layout / Effect Edit Propagation (`sig_hash(f') != sig_hash(f)`):**
    Only direct callers in the reverse-dependency graph of $f$ enter the dirty cone, propagating forward along the call/type graph and cutting off at the first caller $g$ whose resulting `alpha_hash(ZIR_g')` is unchanged. Any `PeSpecialize`, `MixResidual`, or `RetainedPort` instance whose provenance cone included `alpha_hash(f)` is invalidated and lazily rebuilt (with its own residual-hash early cutoff).
 
@@ -213,7 +213,7 @@ The self-hosted LSP server integrates directly with `LiveCodeTable` and `LivePat
 1. **Incremental Edit-to-Patch Dispatch (`textDocument/didChange` -> `zed/livePatch`):**
    - When an attached live process session is active (`LivePatchCap` granted), every `didChange` edit feeds directly through the reactive 3-checkpoint pipeline (Section 2.2):
      - *Alpha-equivalent edit:* early cutoff (`0` recompiles, `0` slot swaps, `0` runtime pause).
-     - *Body-only edit:* compiles and swaps **only** the edited function into a fresh W^X `UnitImage` atom / `FnSlotId` in $O(|f|)$ (independent of workspace size $`N`$), schedules epoch reclamation of the superseded code page, runs `ReconcileState` (preserving `Clean` values in $`O(1)`$), and executes the deterministic 4-tier stack patch ladder (`Tier 0..3`).
+     - *Body-only edit:* compiles and swaps **only** the edited function into a fresh W^X `UnitImage` atom / `FnSlotId` in $`O(\vert f \vert)`$ (independent of workspace size $`N`$), schedules epoch reclamation of the superseded code page, runs `ReconcileState` (preserving `Clean` values in $`O(1)`$), and executes the deterministic 4-tier stack patch ladder (`Tier 0..3`).
      - *Interface/layout edit:* computes the minimal reverse-dependency dirty cone, invalidates dependent `PeSpecialize`/`RetainedPort` entries, applies `MigratePlan` for schema-compatible records, and fails closed to clean rewind on incompatible layout changes.
 2. **Dynamic Live-Evolution JSON-RPC Methods:**
    - `zed/livePatch`: explicitly trigger or dry-run a live patch against an attached runtime, returning a structured RFC-8259 JSON `zed/livePatchReport` notification (recompiled vs. early-cutoff counts, chosen recovery tier per thread, reused vs. Perceus-dropped values, retired code pages, `duplicated_external_writes == 0`).
@@ -242,7 +242,7 @@ The self-hosted REPL and single-file script runner executes directly atop the fo
 ## 6. Summary of Formal Guarantees
 
 1. **Zero Semantic Drift:** `interpret_source == interpret_zir == compile_zir_to_native == compile_source_to_native == AOT ELF` across all values, floats, failure atoms, and traces.
-2. **Minimal Reactive Recompilation:** Editing one function's body recompiles and swaps **only that 1 function** ($`O(|f|)`$, $O(1)$ in total program size $`N`$) and drops its superseded code page once its epoch drains.
+2. **Minimal Reactive Recompilation:** Editing one function's body recompiles and swaps **only that 1 function** ($`O(\vert f \vert)`$, $O(1)$ in total program size $`N`$) and drops its superseded code page once its epoch drains.
 3. **Zero-Leak Runtime Evolution:** Unchanged values stay pinned in place in $O(1)$; changed values cut off on content equality; obsolete values, closures, handles, and code pages are deterministically released via Perceus `DropQueue` and epoch reclamation (`live_objects() == reachable_new`).
 4. **Sound Stack Recovery:** Cooperative Perceus safepoints + the 4-tier heuristic ladder guarantee either safe in-place OSR (`Tier 1`), leak-free pure rewind-and-replay with $O(1)$ memo reuse (`Tier 2`), or zero-duplication deferred/checkpointed transition across irreversible I/O (`Tier 3`).
 5. **First-Class Tooling Integration:** The LSP server live-evolves running binaries on every edit with zero LLD relinks, and the REPL exposes all four inverse-Futamura modes with adaptive zero-latency interpretation and hot native promotion.
