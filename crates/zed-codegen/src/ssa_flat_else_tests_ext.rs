@@ -260,3 +260,135 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
     b.set_region_results(r6, &[g6[0]]).expect("r6 res");
     compile_speed(b, atoms);
 }
+
+#[test]
+fn select_and_else_reject_and_float_prefix_paths() {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let sp = Span::synthetic();
+    let oob = interner.intern("outOfBounds");
+    let idx_f = bounded(0, 10);
+    let f64_f = EdgeFact::typed(ZirType::F64);
+    let f32_f = EdgeFact::typed(ZirType::F32);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let dyn_f = EdgeFact::typed(ZirType::Unknown);
+    let mut b = ModuleBuilder::new();
+
+    // 1. Float (F64 & F32) Add inside select_gamma branches (hits UnboxedF64/F32 prefix branch).
+    for (name, ff) in [("sel_f64_add", f64_f), ("sel_f32_add", f32_f)] {
+        let sn = interner.intern(name);
+        let (_, rn, pn) = b
+            .begin_function(
+                sn,
+                &[
+                    ParamSpec::new(idx_f.clone()),
+                    ParamSpec::new(ff.clone()),
+                    ParamSpec::new(ff.clone()),
+                ],
+                false,
+                sp,
+            )
+            .expect("fn");
+        let (_, k5) = b
+            .emit_const(rn, ConstVal::Int(Int::from(5)), bounded(5, 5), sp)
+            .expect("k5");
+        let (_, cmp) = b
+            .emit_prim(rn, PrimOp::Lt, &[pn[0], k5], bool_f.clone(), sp)
+            .expect("cmp");
+        let (bf, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bf");
+        let (_, s1) = b
+            .emit_prim(bf, PrimOp::Add, &[pn[1], pn[2]], ff.clone(), sp)
+            .expect("s1");
+        b.set_region_results(bf, &[s1]).expect("bf res");
+        let (bt, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bt");
+        let (_, s2) = b
+            .emit_prim(bt, PrimOp::Sub, &[pn[1], pn[2]], ff.clone(), sp)
+            .expect("s2");
+        b.set_region_results(bt, &[s2]).expect("bt res");
+        let (_, gv) = b
+            .emit_gamma(rn, cmp, &[], &[bf, bt], &[ff], sp)
+            .expect("gv");
+        b.set_region_results(rn, &[gv[0]]).expect("rn res");
+    }
+
+    // 2. Reject branches: non_load > 3, PrimOp::Div (_ => false), and boxed input (!inputs_unboxed).
+    let sn_rej = interner.intern("sel_reject_paths");
+    let (_, rr, pr) = b
+        .begin_function(
+            sn_rej,
+            &[
+                ParamSpec::new(idx_f.clone()),
+                ParamSpec::new(idx_f.clone()),
+                ParamSpec::new(dyn_f),
+            ],
+            false,
+            sp,
+        )
+        .expect("rej");
+    let (_, cmp_r) = b
+        .emit_prim(rr, PrimOp::Lt, &[pr[0], pr[1]], bool_f.clone(), sp)
+        .expect("cmpr");
+    let (bf_long, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bfl");
+    let (_, x1) = b
+        .emit_prim(bf_long, PrimOp::Add, &[pr[0], pr[1]], bounded(0, 20), sp)
+        .expect("x1");
+    let (_, x2) = b
+        .emit_prim(bf_long, PrimOp::Add, &[x1, pr[0]], bounded(0, 30), sp)
+        .expect("x2");
+    let (_, x3) = b
+        .emit_prim(bf_long, PrimOp::Add, &[x2, pr[1]], bounded(0, 40), sp)
+        .expect("x3");
+    let (_, x4) = b
+        .emit_prim(bf_long, PrimOp::Add, &[x3, pr[0]], bounded(0, 50), sp)
+        .expect("x4");
+    b.set_region_results(bf_long, &[x4]).expect("bfl res");
+    let (bt_div, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("btd");
+    let (_, dv) = b
+        .emit_prim(bt_div, PrimOp::Div, &[pr[0], pr[1]], idx_f.clone(), sp)
+        .expect("dv");
+    b.set_region_results(bt_div, &[dv]).expect("btd res");
+    let (_, g_rej1) = b
+        .emit_gamma(rr, cmp_r, &[], &[bf_long, bt_div], &[bounded(0, 50)], sp)
+        .expect("grej1");
+    let (bf_box, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bfb");
+    let (_, bx) = b
+        .emit_prim(bf_box, PrimOp::Eq, &[pr[2], pr[2]], bool_f.clone(), sp)
+        .expect("bx");
+    b.set_region_results(bf_box, &[bx]).expect("bfb res");
+    let (bt_ok, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bto");
+    let (_, okb) = b
+        .emit_prim(bt_ok, PrimOp::Lt, &[pr[0], pr[1]], bool_f.clone(), sp)
+        .expect("okb");
+    b.set_region_results(bt_ok, &[okb]).expect("bto res");
+    let (_, _g_rej2) = b
+        .emit_gamma(rr, cmp_r, &[], &[bf_box, bt_ok], &[bool_f.clone()], sp)
+        .expect("grej2");
+    b.set_region_results(rr, &[g_rej1[0]]).expect("rr res");
+
+    // 3. ElseBody ArraySet storing Bool (!val_ok reject path).
+    let arr_bool = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Bool)));
+    let sn_set = interner.intern("else_set_bool_reject");
+    let (_, rs, ps) = b
+        .begin_function(
+            sn_set,
+            &[
+                ParamSpec::new(arr_bool.clone()),
+                ParamSpec::new(idx_f),
+                ParamSpec::new(bool_f),
+            ],
+            false,
+            sp,
+        )
+        .expect("setb");
+    let set_o = emit_else_prim(
+        &mut b,
+        rs,
+        PrimOp::ArraySet,
+        &[ps[0], ps[1], ps[2]],
+        ZirType::Array(Box::new(ZirType::Bool)),
+        oob,
+        arr_bool,
+    );
+    b.set_region_results(rs, &[set_o]).expect("rs res");
+    compile_speed(b, atoms);
+}
