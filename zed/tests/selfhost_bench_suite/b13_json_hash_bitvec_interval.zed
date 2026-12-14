@@ -1,0 +1,144 @@
+//! Pure-Zed `1x -> 8x` scaling benchmarks for `json_parse`/`json_escape_scan`, `word_freq_hash`
+//! + Perceus RC reuse, `bitvec` word operations, and `interval_set` membership/algebra.
+//!
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/json_escape_scan
+//! - Ports: ZedPL/zed-benchmarks/benchmarks/word_freq_hash
+//! - Ports: crates/zed-driver/tests/r9_interval_sets_scaling.rs
+//! - Ports: crates/zed-zir/tests/reuse_loop_scaling.rs
+
+/// O(n) zero-allocation JSON structural & escape-sequence scanner over `n * 8` synthetic bytes.
+local json_escape_rec(i: int, lim: int, in_str: int, esc: int, tokens: int) -> int = if i >= lim {
+  tokens
+} else {
+  slot = i mod 16;
+  b = match slot {
+    0 -> 123,
+    1 -> 34,
+    2 -> 107,
+    3 -> 92,
+    4 -> 34,
+    5 -> 34,
+    6 -> 58,
+    7 -> 91,
+    8 -> 49,
+    9 -> 44,
+    10 -> 50,
+    11 -> 93,
+    12 -> 125,
+    _ -> 32,
+  };
+  if in_str == 1 {
+    if esc == 1 { json_escape_rec(i + 1, lim, 1, 0, tokens + 1) } else if b == 92 {
+      json_escape_rec(i + 1, lim, 1, 1, tokens)
+    } else if b == 34 { json_escape_rec(i + 1, lim, 0, 0, tokens + 1) } else {
+      json_escape_rec(i + 1, lim, 1, 0, tokens)
+    }
+  } else if b == 34 { json_escape_rec(i + 1, lim, 1, 0, tokens) } else {
+    bump = if b is int[44, 58, 91, 93, 123, 125] then 1 else 0;
+    json_escape_rec(i + 1, lim, 0, 0, tokens + bump)
+  }
+};
+
+/// O(n) zero-allocation `json_parse` / `json_escape_scan` benchmark over `n * 8` bytes.
+bench_zero_json_parse_escape_scan(n: int) -> int {
+  bytes = if n < 0 then 0 else n * 8;
+  json_escape_rec(0, bytes, 0, 0, 0)
+} test { 0 -> 0, 2 -> 8 }
+
+/// O(n) `word_freq_hash` `Map(int, int)` frequency tally + unique-ownership Perceus COW array update.
+bench_alloc_word_freq_hash_perceus(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  st = loop i {
+    initial .freq: Map(int, int) = Map();
+    while i < count;
+    word_id = (i * 17 + 3) mod 64;
+    prev = freq[word_id] else #notFound -> 0;
+    freq' = freq.set(word_id, prev + 1);
+  };
+  init_buckets = for k in 0..<64 { st.freq[k] else #notFound -> 0 };
+  updated = loop k {
+    initial .arr = init_buckets;
+    while k < 64;
+    cur = arr[k] else #outOfBounds -> 0;
+    arr' = arr.set(k, cur) else #outOfBounds -> arr;
+  }.arr;
+  loop k {
+    initial .total = 0;
+    while k < 64;
+    total' = total + (updated[k] else #outOfBounds -> 0);
+  }.total
+} test { 1 -> 1, 32 -> 32 }
+
+/// O(1) zero-allocation `bitvec` word operations (mask, clear-lowest-set-bit, 8-bit popcount).
+bench_o1_bitvec_word_ops(n: int) -> int {
+  w = bitOr(bitAnd(n, 255), 0xA5);
+  blsr = bitAnd(w, w - 1);
+  b0 = bitAnd(w, 1) + bitAnd(shr(w, 1), 1) + bitAnd(shr(w, 2), 1) + bitAnd(shr(w, 3), 1);
+  b1 = bitAnd(shr(w, 4), 1) + bitAnd(shr(w, 5), 1) + bitAnd(shr(w, 6), 1) + bitAnd(shr(w, 7), 1);
+  if blsr < w then b0 + b1 else 0
+} test { 0 -> 4, 255 -> 8 }
+
+/// O(log n) binary search over [count] disjoint sorted intervals `[4k, 4k + 2]` (zero allocs).
+local interval_bsearch_rec(lo: int, hi: int, x: int) -> int = if lo > hi { 0 } else {
+  mid = lo + (hi - lo) div 2;
+  iv_lo = mid * 4;
+  iv_hi = iv_lo + 2;
+  if x < iv_lo { interval_bsearch_rec(lo, mid - 1, x) } else if x > iv_hi {
+    interval_bsearch_rec(mid + 1, hi, x)
+  } else { 1 }
+};
+
+/// O(log n) zero-allocation `interval_set` membership binary-search benchmark.
+bench_ologn_zero_interval_set_bsearch(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  target = count div 2 * 4 + 1;
+  interval_bsearch_rec(0, count - 1, target)
+} test { 1 -> 1, 64 -> 1 }
+
+/// O(n) native `IntervalSet` construction and union/intersection/difference algebra over [n] spans.
+bench_alloc_interval_set_algebra(n: int) -> int {
+  count = if n < 1 then 1 else n;
+  st = loop i {
+    initial .acc = 0;
+    while i < count;
+    base = i mod 16 * 8;
+    a = IntervalSet([base..=base + 2, base + 5..=base + 6]);
+    b = IntervalSet([base + 1..=base + 5]);
+    u = a.union(b);
+    inter = a.intersect(b);
+    diff = u.diff(inter);
+    ok_mem = if base + 1 in inter && base in diff && !(base + 7 in u) then 1 else 0;
+    acc' = acc + inter.len + diff.len + ok_mem;
+  };
+  st.acc
+} test { 1 -> 8, 4 -> 32 }
+
+/// Verifies `json_parse` / `json_escape_scan` exact token counts.
+test_json_escape_scan() -> bool = bench_zero_json_parse_escape_scan(0) == 0
+  && bench_zero_json_parse_escape_scan(2) == 8
+  && bench_zero_json_parse_escape_scan(8) == 32;
+
+/// Verifies `word_freq_hash` + Perceus COW preserves exact total token count.
+test_word_freq_hash_perceus() -> bool = bench_alloc_word_freq_hash_perceus(1) == 1
+  && bench_alloc_word_freq_hash_perceus(64) == 64;
+
+/// Verifies O(1) `bitvec` word popcount & BLSR invariants.
+test_bitvec_word_ops() -> bool = bench_o1_bitvec_word_ops(0) == 4 && bench_o1_bitvec_word_ops(255) == 8;
+
+/// Verifies O(log n) `interval_set` membership search.
+test_interval_set_bsearch() -> bool = bench_ologn_zero_interval_set_bsearch(64) == 1
+  && bench_ologn_zero_interval_set_bsearch(512) == 1;
+
+/// Verifies O(n) native `IntervalSet` union/intersection/difference cardinality laws.
+test_interval_set_algebra() -> bool = bench_alloc_interval_set_algebra(1) == 8
+  && bench_alloc_interval_set_algebra(4) == 32;
+
+/// Returns the count of verified JSON/hash/bitvec/interval-set benchmark invariants (`5`).
+main() -> int {
+  c1 = if test_json_escape_scan() then 1 else 0;
+  c2 = if test_word_freq_hash_perceus() then 1 else 0;
+  c3 = if test_bitvec_word_ops() then 1 else 0;
+  c4 = if test_interval_set_bsearch() then 1 else 0;
+  c5 = if test_interval_set_algebra() then 1 else 0;
+  c1 + c2 + c3 + c4 + c5
+}
