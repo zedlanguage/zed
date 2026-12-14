@@ -128,8 +128,9 @@ fn scalar_intrinsic_specs_and_fact_predicates_cover_all_arms() {
     assert!(is_unboxable_scalar(&bnd_i));
 }
 
-fn build_intrinsic_fixture()
--> Result<(ZirModule, [FuncId; 2], [NodeId; 6]), Box<dyn std::error::Error>> {
+type IntrinsicFixture = (ZirModule, [FuncId; 2], [NodeId; 6]);
+
+fn build_intrinsic_fixture() -> Result<IntrinsicFixture, Box<dyn std::error::Error>> {
     let mut intr = Interner::new();
     let mut b = ModuleBuilder::new();
     let (int_f, f64_f) = (i64_f(0, 100), EdgeFact::typed(ZirType::F64));
