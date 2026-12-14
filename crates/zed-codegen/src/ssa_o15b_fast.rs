@@ -266,7 +266,7 @@ pub(crate) fn collect_borrowed_tuple_gets(
         }
     }
     let candidates =
-        collect_tuple_get_candidates(zir, &regions, &inc_vals, &dec_region, &dec_count);
+        collect_tuple_get_candidates(zir, rc_plan, &regions, &inc_vals, &dec_region, &dec_count);
     if candidates.is_empty() {
         return FastHashSet::default();
     }
@@ -289,7 +289,7 @@ pub(crate) fn collect_borrowed_tuple_gets(
                 NodeKind::Prim(PrimOp::AtomIs(_) | PrimOp::IsAnyAtom)
             );
             for &inp in zir.node_inputs(nid).unwrap_or(&[]) {
-                if let Some(&def_rid) = candidates.get(&inp)
+                if let Some(&(def_rid, _)) = candidates.get(&inp)
                     && (!pure_pred || def_rid != rid)
                 {
                     bad.insert(inp);
@@ -298,8 +298,9 @@ pub(crate) fn collect_borrowed_tuple_gets(
         }
     }
     candidates
-        .into_keys()
-        .filter(|v| !bad.contains(v))
+        .into_iter()
+        .filter(|(v, &(_, tup))| !bad.contains(v) && !tup_dropped_in_node(rc_plan, &regions, tup))
+        .map(|(v, _)| v)
         .collect()
 }
 
@@ -320,27 +321,68 @@ fn collect_body_regions(zir: &ZirModule, body: RegionId) -> Vec<RegionId> {
     regions
 }
 
+fn is_safe_borrowed_tuple_subject(ty: &zed_zir::ZirType, idx: usize) -> bool {
+    match ty {
+        zed_zir::ZirType::Tuple(elems) => idx < elems.len(),
+        zed_zir::ZirType::Union(arms) => {
+            !arms.is_empty()
+                && arms.iter().all(|a| match a {
+                    zed_zir::ZirType::Atom(_) => true,
+                    zed_zir::ZirType::Tuple(elems) => idx < elems.len(),
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+fn tup_dropped_in_node(rc_plan: &ModuleRcPlan, regions: &[RegionId], tup: ValueId) -> bool {
+    regions.iter().any(|&rid| {
+        rc_plan.region(rid).is_some_and(|rp| {
+            rp.node_order.iter().any(|&nid| {
+                rc_plan.node(nid).is_some_and(|nops| {
+                    nops.pre
+                        .iter()
+                        .chain(&nops.post)
+                        .any(|op| matches!(op, RcOp::Drop(v) if *v == tup))
+                })
+            })
+        })
+    })
+}
+
 fn collect_tuple_get_candidates(
     zir: &ZirModule,
+    rc_plan: &ModuleRcPlan,
     regions: &[RegionId],
     inc_vals: &FastHashSet<ValueId>,
     dec_region: &FastHashMap<ValueId, RegionId>,
     dec_count: &FastHashMap<ValueId, usize>,
-) -> FastHashMap<ValueId, RegionId> {
-    let mut candidates: FastHashMap<ValueId, RegionId> = FastHashMap::default();
+) -> FastHashMap<ValueId, (RegionId, ValueId)> {
+    let mut candidates: FastHashMap<ValueId, (RegionId, ValueId)> = FastHashMap::default();
     for &rid in regions {
         let Some(reg) = zir.regions.get(rid) else {
             continue;
         };
         for &nid in &reg.nodes {
             if let Some(node) = zir.nodes.get(nid)
-                && matches!(node.kind, NodeKind::Prim(PrimOp::TupleGet(_)))
+                && let NodeKind::Prim(PrimOp::TupleGet(idx)) = node.kind
+                && let Some(&tup) = zir.node_inputs(nid).and_then(|s| s.first())
+                && zir
+                    .edge_fact(tup)
+                    .is_some_and(|f| is_safe_borrowed_tuple_subject(&f.ty, idx as usize))
+                && !rc_plan.node(nid).is_some_and(|nops| {
+                    nops.pre
+                        .iter()
+                        .chain(&nops.post)
+                        .any(|op| matches!(op, RcOp::DismantleTake { .. }))
+                })
                 && let Some(&out) = zir.node_outputs(nid).and_then(|s| s.first())
                 && !inc_vals.contains(&out)
                 && dec_count.get(&out).copied() == Some(1)
                 && dec_region.get(&out).copied() == Some(rid)
             {
-                candidates.insert(out, rid);
+                candidates.insert(out, (rid, tup));
             }
         }
     }

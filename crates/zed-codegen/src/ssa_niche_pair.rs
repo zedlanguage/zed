@@ -90,7 +90,9 @@ pub(crate) fn emit_niched_pair_get<M: Module>(
         .builder
         .ins()
         .load(types::I64, MachMemFlags::trusted(), raw, off);
-    emit_niched_pair_inc_rc(fl, child);
+    if !fl.mctx.ext.o15b.active_borrowed_tuple_get {
+        emit_niched_pair_inc_rc(fl, child);
+    }
     fl.builder.ins().jump(join_blk, &[BlockArg::Value(child)]);
 
     fl.builder.switch_to_block(join_blk);
