@@ -361,12 +361,12 @@ main() -> int = match ir_validate(ir_fact()) {
         "",
     )?;
     verify_four_way_target(
-        "x64_full_lower_parcopy",
+        "x64_full_lower_cfg",
         r#"
 import inst.{CC_G};
 import ir.{
-  IR_ADD, IR_BLOCK_PARAM, IR_BR_IF, IR_CMP, IR_CONST_I64, IR_JMP, IR_PARAM, IR_RET, IR_SELECT,
-  IR_WIPE, IrFunc, RegAllocPlan, TY_I64,
+  IR_ADD, IR_BLOCK_PARAM, IR_BR_IF, IR_CMP, IR_CONST_I64, IR_JMP, IR_PARAM, IR_RET,
+  IrFunc, RegAllocPlan, TY_I64,
 };
 import isa_tiers.{TIER_V3_PLUS_MASK};
 import lower.{lower_plan};
@@ -385,6 +385,21 @@ main() -> int {
     vreg_spill: [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
     callee_regs: [3, 12, 13, 14, 15], callee_count: 5, spill_slots: 0, max_out_stack: 0, sub_rsp: 8,
   );
+  match lower_plan(f_cfg, [0, 0, 0, 0, 1, 1, 2, 2, 3, 3], ra_cfg) {
+    #invalidIr -> -1,
+    u0 -> 10000 + u0.code.len,
+  }
+}
+"#,
+        "",
+    )?;
+    verify_four_way_target(
+        "x64_full_lower_ct",
+        r#"
+import ir.{IR_PARAM, IR_RET, IR_SELECT, IR_WIPE, IrFunc, RegAllocPlan, TY_I64};
+import isa_tiers.{TIER_V3_PLUS_MASK};
+import lower.{lower_plan};
+main() -> int {
   f_ct = IrFunc(
     cryptosafe: true, host_features: TIER_V3_PLUS_MASK, num_blocks: 1,
     block_start: [0], block_len: [6],
@@ -397,12 +412,9 @@ main() -> int {
     vreg_reg: [3, -1, -1, 3, -1, -1], vreg_spill: [-1, 0, 1, -1, -1, -1],
     callee_regs: [3], callee_count: 1, spill_slots: 2, max_out_stack: 0, sub_rsp: 24,
   );
-  match lower_plan(f_cfg, [0, 0, 0, 0, 1, 1, 2, 2, 3, 3], ra_cfg) {
-    #invalidIr -> -1,
-    u0 -> match lower_plan(f_ct, [0, 0, 0, 0, 0, 0], ra_ct) {
-      #invalidIr -> -2,
-      u1 -> 10000 + u0.code.len + u1.code.len,
-    },
+  match lower_plan(f_ct, [0, 0, 0, 0, 0, 0], ra_ct) {
+    #invalidIr -> -2,
+    u1 -> 10000 + u1.code.len,
   }
 }
 "#,
