@@ -374,12 +374,39 @@ mod tests {
             let st = stop_pgroup_and_reap(
                 pid,
                 KillPolicy::Term {
-                    grace_ns: 5_000_000,
+                    grace_ns: 200_000_000,
                     warn_after_ns: None,
                 },
             );
             assert!(!matches!(st, ProcStatus::Ok));
             let _ = std::mem::ManuallyDrop::new(child);
+        }
+        let mut fast = Command::new("/bin/true");
+        configure_isolated_pgroup(&mut fast);
+        if let Ok(child) = fast.spawn() {
+            let pid = child.id() as c_int;
+            let start = read_linux_monotonic_ns().unwrap_or(0);
+            assert_eq!(
+                wait_pid_with_deadline(pid, start, 500_000_000).ok(),
+                Some(Some(ProcStatus::Ok))
+            );
+            let _ = std::mem::ManuallyDrop::new(child);
+        }
+        let mut quick = Command::new("/bin/sleep");
+        quick.arg("5");
+        configure_isolated_pgroup(&mut quick);
+        if let Ok(child) = quick.spawn() {
+            let pid = child.id() as c_int;
+            let st = stop_pgroup_and_reap(pid, KillPolicy::Kill);
+            assert!(!matches!(st, ProcStatus::Ok));
+            let _ = std::mem::ManuallyDrop::new(child);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let self_stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+            if let Some((_, pgrp)) = parse_proc_stat_pgrp(&self_stat) {
+                wait_pgroup_gone(pgrp);
+            }
         }
     }
 }
