@@ -195,6 +195,16 @@ Full normative engineering specification: [`design/05-compilation-and-runtime/04
   - **Immutable compiler IR API (`libzed.meta`):** Expose versioned read-only views of the parsed/resolved AST (`AstModule`, spans, attributes, `struct ... grammar`), `ScopeGraph` (including FFI scopes), and typed ZIR + `EdgeFact` domains (intervals, congruences, known-bits, shapes, units, Perceus ownership, `PortCaps`, `@cryptosafe` taint, `ThetaWavefrontSpec`).
   - **Safe structured outputs:** Analyzers return ONLY (1) typed diagnostics (`Diagnostic` with machine-applicable `RepairEdit` menus surfaced uniformly across CLI, `zedc lsp`, VS Code, and `zedc mcp`) and/or (2) compact Rung-8 proof certificates (`Presburger`/`Farkas`, `LRAT`/`Alethe`, `RelSim`/`MOp`) independently verified in deterministic $O(|C|)$ time by the tiny trusted kernel `zed-verify` — allowing third-party `libzed.smt`-powered analyzers to discharge hard proof obligations without ever entering the TCB.
 
+### 10.4 Post-Retirement Compiler-Pushdown Survey & Lightweight Solver Parity Benchmark (Private Repository)
+*(Strictly scheduled **after** pre-`v0.0.1` quiescence, full Rust/spec/Zed/test/benchmark alignment, and full retirement of the Rust compiler, Rust tests, and Rust benchmarks — alongside §10.3.)*
+
+- [ ] **Optimizer, Lowerer & Auto-Vectorizer Gap Survey (Compiler-Pushdown Pass):**
+  - Survey the hand-optimized private Rust Frobenius solver for every target-specific optimization, bit-parallel / SIMD vectorization pattern, branchless lowering idiom, memory-layout / cache-blocking trick, and hot-loop specialization it relies on, cataloging every gap in `zedc`'s optimizer, lowerer, register allocator, and vectorizer that would prevent a **simple, lightweight, hardware-agnostic pure-Zed implementation** from matching hand-tuned Rust performance.
+  - Push every general optimization down into `zedc`'s middle-end and native backends (`--cpu-tiers`, SIMD/EVL/bit-manipulation lowering, in-place Perceus mutation, branchless `select`/predicate lowering, loop/prefetch/layout lowering) so *all* Zed programs benefit automatically without manual target-specific tuning.
+- [ ] **Lightweight Pure-Zed Port & Head-to-Head Parity Benchmarking (Private `Frobenius-Zed` Repo):**
+  - Implement a clean, idiomatic, hardware-agnostic pure-Zed port in the private `Frobenius-Zed` repository (zero proprietary details published in public `ZedPL/*` repos).
+  - Benchmark `Frobenius-Zed` directly against `Frobenius-Rust` using Core-0 hardware-PMU counters and multi-core runs, iteratively closing compiler/backend gaps in `zedc` until `Frobenius-Zed` achieves parity (~1.0×) with hand-tuned `Frobenius-Rust`.
+
 ---
 
 ## 11. Reference Software to Consult & Flagship Porting Targets
