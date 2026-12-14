@@ -421,7 +421,8 @@ reverse table on demand:
   `S0`, Universal PE compiles both forward `m[k]` and inverse `m.inv[v]` into
   zero-heap `.rodata` perfect hashes or dense lookup tables (`0 B` heap). Dynamic
   bijective maps use a co-indexed Perceus-managed structure with `rc == 1`
-  in-place reuse.
+  in-place reuse: co-indexed mutations (insert, update, delete) update both the
+  forward index `m[k]` and cached inverse `m.inv[v]` atomically in lockstep.
 - **Unused-inverse lint:** If a bijective map's `.inv` projection is never read
   by any reachable consumer, the compiler emits a warning suggesting a downgrade
   to a one-way map (`K ->? V`) so no reverse index is maintained unnecessarily.

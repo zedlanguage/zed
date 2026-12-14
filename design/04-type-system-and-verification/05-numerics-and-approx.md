@@ -191,9 +191,9 @@ Zed unifies the complete fixed-width and sub-byte integer spectrum (`crates/zed-
 |---|---|---:|---:|---|
 | `i1` / `u1` (`#i1`, Binary) | $\lbrace -1, +1 \rbrace$ / $\lbrace 0, 1 \rbrace$ | 1.0 | 32× | `XnorPopcnt` / `Bmma1Bit`: `XOR`/`XNOR` + `POPCNT` (`bmma`, AVX-512 `VPOPCNTD`) |
 | `t1_58` (`#t1_58`, BitNet ternary) | $\lbrace -1, 0, +1 \rbrace$ | $\log_2 3 \approx 1.585$ (packed 1.6 or 2.0) | 16–20× | `TernaryLut`: multiplier-free add/sub or SIMD LUT (`PSHUFB`/`VPERMB`/`TBL`, `T-MAC`) |
-| `i2..i7` / `u2..u7` (Sub-byte, e.g. `i2`, `i4`/`u4`) | $[-2^{N-1}, 2^{N-1}-1]$ or $[0, 2^N-1]$ | $2.0$–$7.0$ (+ scale) | ~5–16× | `NibbleLut` / `ImmaInt4`: `W4A16` register dequant (Marlin/CUTLASS), `PSHUFB`/`TBL`/`LUTI4`, `mma.sync .s4/.u4` |
+| `i2..i7` / `u2..u7` (Sub-byte, e.g. `i2`, `i4`/`u4`, `i7`/`u7`) | $[-2^{N-1}, 2^{N-1}-1]$ or $[0, 2^N-1]$ | $2.0$–$7.0$ (+ scale) | ~5–16× | `NibbleLut` / `ImmaInt4`: `W4A16` register dequant (Marlin/CUTLASS), `PSHUFB`/`TBL`/`LUTI4`, `mma.sync .s4/.u4` |
 | `i8` / `u8` (8-bit integer) | $[-128, 127]$ or $[0, 255]$ | 8.0 (+ scale) | 4× | `Int8Dot` / `ImmaInt8`: `dp4a`, `IMMA`/`wgmma`/`tcgen05`, `VPDPBUSD`, AMX-INT8, `SDOT`/`UDOT`, Wasm `i32x4.dot` |
-| `i9..i64` / `u9..u64` & `i65..i128` / `u65..u128` | Exact two's-complement range | 9–128 | 0.25–3.5× | `NativeScalar` (register-width scalar & SIMD lanes) / `WidePair128` (128-bit register pairs) |
+| `i9..i64` / `u9..u64` (e.g. `i12`, `u24`) & `i65..i128` / `u65..u128` | Exact two's-complement range | 9–128 | 0.25–3.5× | `NativeScalar` (register-width scalar & SIMD lanes) / `WidePair128` (128-bit register pairs) |
 
 ### 6.2 Complete 15-Format Floating-Point and Microscaling Spectrum (`FloatFormat`)
 
@@ -215,11 +215,11 @@ To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point car
 | `f6e2m3` (`MXFP6`) | 1 / 2 / 3 | 6 | 1 | $\pm 7.5$ ($\times 2^{\pm 127}$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($k=32$, `e8m0`, 6.25 eff. bits); packed via `pack_fp6_slice` |
 | `f6e3m2` (`MXFP6`) | 1 / 3 / 2 | 6 | 3 | $\pm 28$ ($\times 2^{\pm 127}$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($k=32$, `e8m0`, 6.25 eff. bits); wider exponent than `f6e2m3` |
 | `f4e2m1` (`MXFP4` / `NVFP4`) | 1 / 2 / 1 | 4 | 1 | $\pm 6$ (scaled w/ `e8m0` or `f8e4m3fn`+`f32`) | No Inf, no NaN (`None`) | OCP MX v1.0 ($k=32$, 4.25 bits) & Blackwell `NVFP4` ($k=16$, 4.50 bits); packed via `pack_fp4_slice` |
-| `e8m0` (OCP MX block scale) | 0 / 8 / 0 | 8 | 127 | $2^{-127}$ to $2^{127}$ | No Inf; `0xff` = NaN (`ScaleAllOnes0xFF`) | Pure-exponent unsigned shared block-scale carrier for `MXFP4`/`MXFP6`/`MXFP8` |
+| `e8m0` (alias `f8e8m0`, OCP MX block scale) | 0 / 8 / 0 | 8 | 127 | $2^{-127}$ to $2^{127}$ | No Inf; `0xff` = NaN (`ScaleAllOnes0xFF`) | Pure-exponent unsigned shared block-scale carrier for `MXFP4`/`MXFP6`/`MXFP8` |
 
 **Static `storageOnly` carrier guard (normative):** Every quantized carrier in `Quant(...)` is classified statically as either **compute-capable** or **`storageOnly`**. Sub-byte and scale-only carriers (`f4e2m1`, `f6e2m3`, `f6e3m2`, `e8m0`, `i1`, `t1_58`, `i2`..`i7`, `u1`..`u7`) carry `storageOnly = true`: direct scalar/elementwise arithmetic (`+`, `-`, `*`, `/`) on `storageOnly` values is a static compile-time rejection offering explicit dequantization (`f32(x)`, `f16(x)`) or fused quantized `matmul`/dot lowering as repairs — preventing accidental slow scalar emulation or silent precision loss.
 
-**Non-core exotic formats:** Posits (Unum III) and Logarithmic Number Systems (LNS) lack mainstream CPU/GPU silicon and remain cleanly outside the core compiler carrier set as library / `#hdl` types.
+**Non-core exotic & legacy formats:** Posits (Unum III), Logarithmic Number Systems (LNS), and non-portable x87 80-bit extended (`f80`, superseded by IEEE `f128` for portable high precision) remain outside the 15 canonical portable `FloatFormat` carriers (available only as library / `#hdl` or legacy FFI types).
 
 **Software emulation fallback and cross-target bit-identity (normative):** When a target lacks native hardware instructions for any of the 15 `FloatFormat` carriers (`f128`, `f16`, `bf16`, `tf32`, `fp8`, `fp6`, `fp4`, `e8m0`) or sub-byte integer widths (`i1..i7`, `u1..u7`, `t1_58`), Universal PE (`TargetSpec`) automatically lowers via `NarrowestHardwareWithRound` or `SoftwareExactEmulation` (`crates/zed-codegen/src/low_float_emit.rs`) with exact IEEE / OCP-MX rounding and mixed-precision accumulator promotion (`f32`/`bf16`), guaranteeing bit-identical results across CPU, Wasm, and GPU targets.
 
