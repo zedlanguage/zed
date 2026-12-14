@@ -100,10 +100,7 @@ local lookup_node_idx(
     idx = id_tbl[target.raw] else #outOfBounds -> -1;
     if idx >= 0 then idx else bsearch_node_idx(va, nodes, target, interner)
   } else {
-    match id_map.get(target.raw) {
-      #notFound -> bsearch_node_idx(va, nodes, target, interner),
-      idx -> idx,
-    }
+    match id_map.get(target.raw) { #notFound -> bsearch_node_idx(va, nodes, target, interner), idx -> idx }
   }
 }
 
