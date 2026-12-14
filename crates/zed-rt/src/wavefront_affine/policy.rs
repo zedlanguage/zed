@@ -54,9 +54,9 @@ impl AffineSimdTarget {
 /// Intra-tile cell evaluation mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AffineExecMode {
-    /// One [`AffineCellKernel::eval_cell`] call per cell.
+    /// One [`super::AffineCellKernel::eval_cell`] call per cell.
     Scalar,
-    /// `W`-wide [`AffineCellKernel::eval_strip`] batches plus scalar tails.
+    /// `W`-wide [`super::AffineCellKernel::eval_strip`] batches plus scalar tails.
     SimdStrip,
 }
 

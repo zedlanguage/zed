@@ -178,7 +178,12 @@ fn failure_ordering_matches_point_level_engine() -> TestResult {
     Ok(())
 }
 
-fn hyperplane_reference(dims: &[usize], normal: &[i64], deps: &[&[i32]], f: &AffineFn) -> Vec<i64> {
+fn hyperplane_reference(
+    dims: &[usize],
+    normal: &[i64],
+    deps: &[&[i32]],
+    f: &AffineFn<'_>,
+) -> Vec<i64> {
     let schedule = HyperplaneSchedule::plan(normal, deps).expect("schedule");
     let hp = crate::wavefront::HyperplanePlan::build(dims, &schedule).expect("plan");
     let spec = AffineWavefrontSpec::new(dims, normal, deps).expect("spec");
@@ -195,7 +200,7 @@ fn hyperplane_reference(dims: &[usize], normal: &[i64], deps: &[&[i32]], f: &Aff
     grid
 }
 
-type AffineFn = dyn Fn(&[usize], usize, &dyn Fn(&[usize]) -> i64) -> i64 + Sync;
+type AffineFn<'a> = dyn Fn(&[usize], usize, &dyn Fn(&[usize]) -> i64) -> i64 + Sync + 'a;
 
 struct RefView<'a> {
     spec: &'a AffineWavefrontSpec,
