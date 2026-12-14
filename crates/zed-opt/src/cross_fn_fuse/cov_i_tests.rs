@@ -78,7 +78,7 @@ fn hoist_consumer_headers_gamma_steps_and_slice_clone_guards() -> TestRes {
         (mid, oth_arr, mlen, mgt, scale, c0),
     )?;
     assert_gamma_step_and_slice_negatives(
-        &mut b,
+        b,
         rb,
         (mid, scale, pred, c0, c1, c2),
         (g1_n, g_noth_n, g_1slot_n, unfwd_n),
@@ -144,7 +144,7 @@ fn emit_unforwarded_consumer_with_call(
 }
 
 fn assert_gamma_step_and_slice_negatives(
-    b: &mut ModuleBuilder,
+    mut b: ModuleBuilder,
     rb: RegionId,
     (mid, scale, pred, c0, c1, c2): (ValueId, ValueId, ValueId, ValueId, ValueId, ValueId),
     (g1_n, g_noth_n, g_1slot_n, unfwd_n): (NodeId, NodeId, NodeId, NodeId),
@@ -192,7 +192,8 @@ fn assert_gamma_step_and_slice_negatives(
         sp(),
     )?;
 
-    let (rich_n, rich_tb, _, rich_res) = add_rich_nested_consumer(b, rb, mid, scale, c1, (c0, c0))?;
+    let (rich_n, rich_tb, _, rich_res) =
+        add_rich_nested_consumer(&mut b, rb, mid, scale, c1, (c0, c0))?;
     b.set_region_results(rb, &[rich_res])?;
     let m = b.finish();
     validate_module(&m)?;
