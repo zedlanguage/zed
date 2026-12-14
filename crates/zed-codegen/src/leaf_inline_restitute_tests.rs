@@ -162,11 +162,17 @@ fn codegen_restitute_guard_covers_all_type_passthrough_and_criteria_branches() -
         ZirType::Tuple(vec![arr_ty(), ZirType::Int]),
         ZirType::Atom(Some(emp)),
     ]));
-    let (_, r_apop, app) = b.begin_function(it.intern("wrap_apop"), &[a_ps.clone()], false, sp)?;
+    let (_, r_apop, app) = b.begin_function(
+        it.intern("wrap_apop"),
+        std::slice::from_ref(&a_ps),
+        false,
+        sp,
+    )?;
     let apo = prim1(&mut b, r_apop, PrimOp::ArrayPop, &app, pop_out)?;
     b.set_region_results(r_apop, &[apo])?;
 
-    let (_, r_id, idp) = b.begin_function(it.intern("id_arr"), &[a_ps.clone()], false, sp)?;
+    let (_, r_id, idp) =
+        b.begin_function(it.intern("id_arr"), std::slice::from_ref(&a_ps), false, sp)?;
     b.set_region_results(r_id, &idp)?;
     let (_, r_two, twp) = b.begin_function(
         it.intern("two_res"),
@@ -424,6 +430,40 @@ fn codegen_restitute_guard_covers_all_type_passthrough_and_criteria_branches() -
         &non_atom_out,
         &main_srcs
     ));
+
+    assert!(!breaks_call_restitution_with_subst(
+        &m,
+        r_main,
+        n_g_non_atom,
+        r_chk,
+        &eb_srcs,
+        &subst
+    ));
+    let mut cyc = FastHashMap::default();
+    cyc.insert(mp[0], mp[0]);
+    assert_eq!(resolve_subst(&cyc, mp[0]), mp[0]);
+    let mut chain = FastHashMap::default();
+    chain.insert(mp[0], mp[1]);
+    chain.insert(mp[1], mp[2]);
+    assert_eq!(resolve_subst(&chain, mp[0]), mp[2]);
+    let mut m_sub = m.clone();
+    apply_subst_in_regions(&mut m_sub, &[RegionId(999)], &chain);
+    assert!(!zir_type_may_carry_atom(&ZirType::Union(vec![
+        ZirType::Int,
+        ZirType::Union(vec![ZirType::Bool]),
+    ])));
+    assert!(!is_shape1_else_body_root(&m, r_two, n_eb_chk));
+    let mut m_bad = m.clone();
+    if let Some(reg) = m_bad.regions.get_mut(eb_chk) {
+        reg.results.clear();
+    }
+    assert!(!is_shape1_else_body_root(&m_bad, eb_chk, n_eb_chk));
+    assert!(!is_restitutable_passthrough_callee(&m_bad, eb_chk));
+    if let Some(reg) = m_bad.regions.get_mut(eb_chk) {
+        reg.results.push(ValueId(9999));
+    }
+    assert!(!is_restitutable_passthrough_callee(&m_bad, eb_chk));
+    assert!(!is_shape1_else_body_root(&m_bad, eb_chk, n_eb_chk));
 
     // Pre-codegen `inline_small_leaf_calls` + `maybe_inline_leaf_calls` preserve Shape 1 & Shape 2.
     let mut inlined = m.clone();

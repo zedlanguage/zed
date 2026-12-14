@@ -416,6 +416,23 @@ fn shape1_shape2_and_all_four_criteria_positive_and_negative_branches() -> TRes 
         &empty_subst
     ));
 
+    assert!(!zir_type_may_carry_atom(&ZirType::Union(vec![
+        ZirType::Int,
+        ZirType::Union(vec![ZirType::Bool]),
+    ])));
+    assert!(!is_restitutable_passthrough_callee(&m, RegionId(999)));
+    let mut m_bad = m.clone();
+    if let Some(reg) = m_bad.regions.get_mut(eb1) {
+        reg.results.clear();
+    }
+    assert!(!is_shape1_else_body_root(&m_bad, eb1, n_eb_root));
+    assert!(!is_restitutable_passthrough_callee(&m_bad, eb1));
+    if let Some(reg) = m_bad.regions.get_mut(eb1) {
+        reg.results.push(ValueId(9999));
+    }
+    assert!(!is_restitutable_passthrough_callee(&m_bad, eb1));
+    assert!(!is_shape1_else_body_root(&m_bad, eb1, n_eb_root));
+
     // Exercise both `true` (skip) and `false` (inline) guard branches in `inline_small` and `inline_leaf`.
     let mut m_small = m.clone();
     let st = inline_small_helpers(&mut m_small, &InlineSmallConfig::default());
