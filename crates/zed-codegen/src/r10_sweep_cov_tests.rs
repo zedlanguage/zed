@@ -375,3 +375,93 @@ fn match_plan_lhs_const_dup_or_tuple_scrut_and_restitute_edges() -> TestRes {
     assert!(analyze_module_switch_plans(&m, &rc, &opt).is_empty());
     Ok(())
 }
+
+#[test]
+fn ssa_flat_mut_else_handle_handler_and_tuple_escape_disqualify() -> TestRes {
+    let fi = EdgeFact::typed(ZirType::Int);
+    let fb = EdgeFact::typed(ZirType::Bool);
+    let fa = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let ft = EdgeFact::typed(ZirType::Tuple(vec![
+        ZirType::Array(Box::new(ZirType::Int)),
+        ZirType::Int,
+    ]));
+    let fa_err = EdgeFact::typed(ZirType::Union(vec![
+        ZirType::Array(Box::new(ZirType::Int)),
+        ZirType::Atom(Some(SymId(7))),
+    ]));
+    let mut b = ModuleBuilder::new();
+    let (_fid, root, ps) = b.begin_function(
+        SymId(88),
+        &[
+            ParamSpec::named(SymId(1), fa.clone()),
+            ParamSpec::named(SymId(2), fi.clone()),
+        ],
+        true,
+        SP,
+    )?;
+    let c0 = ci(&mut b, root, 0, &fi)?;
+    let (tb, tps) = b.create_region(
+        ThetaBody,
+        &[ParamSpec::new(fa.clone()), ParamSpec::new(fi.clone())],
+    )?;
+    let (eb, eps) = b.create_region(
+        ElseBody,
+        &[ParamSpec::new(fa.clone()), ParamSpec::new(fi.clone())],
+    )?;
+    let (_, aset) = b.emit_prim(
+        eb,
+        PrimOp::ArraySet,
+        &[eps[0], eps[1], eps[1]],
+        fa_err.clone(),
+        SP,
+    )?;
+    b.set_region_results(eb, &[aset])?;
+    let (eh, hps) = b.create_region(
+        ElseHandler,
+        &[
+            ParamSpec::new(af(SymId(7))),
+            ParamSpec::new(fa.clone()),
+            ParamSpec::new(fi.clone()),
+        ],
+    )?;
+    let (_, tup) = b.emit_prim(eh, PrimOp::TupleMake, &[hps[1], hps[2]], ft.clone(), SP)?;
+    let (_, t0) = b.emit_prim(eh, PrimOp::TupleGet(0), &[tup], fa.clone(), SP)?;
+    b.set_region_results(eh, &[t0])?;
+    let (dh, dps) = b.create_region(
+        ElseHandler,
+        &[
+            ParamSpec::new(af(SymId(8))),
+            ParamSpec::new(fa.clone()),
+            ParamSpec::new(fi.clone()),
+        ],
+    )?;
+    b.set_region_results(dh, &[dps[1]])?;
+    let (_, eh_outs) = b.emit_else_handle(
+        tb,
+        eb,
+        &[ElseArm {
+            atom: SymId(7),
+            handler: eh,
+        }],
+        Some(dh),
+        &[tps[0], tps[1]],
+        from_ref(&fa),
+        SP,
+    )?;
+    let tc1 = ci(&mut b, tb, 1, &fi)?;
+    let (_, ni) = b.emit_prim(tb, PrimOp::Add, &[tps[1], tc1], fi.clone(), SP)?;
+    let (_, cont) = b.emit_prim(tb, PrimOp::Lt, &[ni, ps[1]], fb, SP)?;
+    b.set_region_results(tb, &[cont, eh_outs[0], ni])?;
+    let (_, th_outs) = b.emit_node(
+        root,
+        Theta { body: tb },
+        &[ps[0], c0],
+        &[fa.clone(), fi.clone()],
+        SP,
+    )?;
+    b.set_region_results(root, &[th_outs[0]])?;
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    lower_obj(&m, &rc, true)?;
+    Ok(())
+}

@@ -1,0 +1,111 @@
+//! Pre-`v0.0.1` soundness & miscompilation regression tests for `rec_dp`, `loop_nest_opt`, and codegen
+//! flat-vec/string/bytes/select/range fast-paths.
+
+local count_true(bs: [bool]) -> int {
+  st = loop i {
+    initial .acc = 0;
+    while i < bs.len;
+    if bs[i] else #outOfBounds -> false {
+      acc' = acc + 1;
+    };
+  };
+  st.acc
+}
+
+fib_post_add(n: int) -> int {
+  r = if n <= 1 { n } else { fib_post_add(n - 1) + fib_post_add(n - 2) };
+  r + 10
+}
+
+fib_post_mul(n: int) -> int {
+  r = if n <= 1 { n + 1 } else { fib_post_mul(n - 1) + fib_post_mul(n - 2) };
+  r * 2
+}
+
+grid_paths(r: int, c: int) -> int = if r <= 0 || c <= 0 { 1 } else {
+  grid_paths(r - 1, c) + grid_paths(r, c - 1)
+};
+
+fib_plain(n: int) -> int = if n <= 1 { n } else { fib_plain(n - 1) + fib_plain(n - 2) };
+
+sum_mod_pos(n: int, u: int) -> int | #divByZero = if n <= 0 { 0 } else if u <= 0 { #divByZero } else {
+  loop j {
+    initial .acc: int = 0;
+    while j < n;
+    acc' = acc + j mod u;
+  }.acc
+};
+
+cow_handler_alias(xs: [int]) -> int {
+  res = loop i {
+    initial .a: [int] = xs;
+    initial .saved: [int] = [];
+    while i < 4;
+    (na, ns) = if i == 1 { #outOfBounds } else {
+      a2 = a.set(0, 100 + i) else #outOfBounds -> a;
+      (a2, saved)
+    }
+      else #outOfBounds -> (a, a);
+    a' = na;
+    saved' = ns;
+  };
+  s0 = res.saved[0] else #outOfBounds -> -1;
+  a0 = res.a[0] else #outOfBounds -> -1;
+  s0 * 1000 + a0
+}
+
+make_seq(n: int) -> [int] = loop i {
+  initial .a: [int] = [];
+  while i < n;
+  a' = a.push(10 + i);
+}.a;
+
+test_rec_dp_post_processing_and_bigint() -> bool {
+  ok_add = fib_post_add(-1) == 9
+    && fib_post_add(0) == 10
+    && fib_post_add(1) == 11
+    && fib_post_add(2) == 31
+    && fib_post_add(3) == 52
+    && fib_post_add(4) == 93
+    && fib_post_add(5) == 155;
+  ok_mul = fib_post_mul(0) == 2
+    && fib_post_mul(1) == 4
+    && fib_post_mul(2) == 12
+    && fib_post_mul(3) == 32
+    && fib_post_mul(4) == 88;
+  ok_2d = grid_paths(3, 3) == 20 && grid_paths(-2, 4) == 1;
+  ok_big = fib_plain(93) == 12200160415121876738;
+  ok_add && ok_mul && ok_2d && ok_big
+}
+
+test_loop_nest_opt_mod_sr_edges() -> bool {
+  z0 = (sum_mod_pos(0, 0) else #divByZero -> -99) == 0;
+  z1 = (sum_mod_pos(0, -3) else #divByZero -> -99) == 0;
+  e0 = (sum_mod_pos(5, 0) else #divByZero -> -99) == -99;
+  e1 = (sum_mod_pos(5, -3) else #divByZero -> -99) == -99;
+  p0 = (sum_mod_pos(7, 3) else #divByZero -> -99) == 6;
+  z0 && z1 && e0 && e1 && p0
+}
+
+test_codegen_flat_vec_str_f64_edges() -> bool {
+  xs = make_seq(4);
+  cow_ok = cow_handler_alias(xs) == 100103;
+  oob_ok = (xs[-1] else #outOfBounds -> -42) == -42 && (xs[99] else #outOfBounds -> -42) == -42;
+  empty: [int] = [];
+  empty_ok = (empty[0] else #outOfBounds -> -7) == -7;
+  neg_zero: f64 = -0.0;
+  pos_zero: f64 = 0.0;
+  fs: [f64] = [neg_zero, 1.5];
+  f0 = fs[0] else #outOfBounds -> 9.0;
+  f64_ok = neg_zero == pos_zero && f0 == 0.0;
+  str_ok = "hello".byte_len == 5 && "héllo".byte_len == 6 && "".byte_len == 0;
+  cow_ok && oob_ok && empty_ok && f64_ok && str_ok
+}
+
+main() -> int = count_true(
+  [
+    test_rec_dp_post_processing_and_bigint(),
+    test_loop_nest_opt_mod_sr_edges(),
+    test_codegen_flat_vec_str_f64_edges(),
+  ],
+);

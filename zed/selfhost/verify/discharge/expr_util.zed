@@ -4,7 +4,7 @@
 //! Mirrors: crates/zed-verify/src/discharge/expr_util.rs 1-to-1; finite-domain membership and materialization
 //! helpers live in `verify.discharge.expr_domain` and `verify.discharge.expr_mat`.
 
-import intern.interner.{SymId};
+import intern.interner.{SymId, sym_id};
 
 import verify.discharge.expr_ops.{
   ExprEnv,
@@ -29,7 +29,7 @@ import verify.proof_kernel.expr.{BinOp, ProofExpr, UnOp};
 
 import verify.proof_kernel.hash.{collect_free_vars};
 
-import zir.arr.{sort_ints};
+import zir.arr.{contains_int, sort_ints};
 
 /// Payload for `#roProved` carrying the achieved grade and optional witness term.
 ///
@@ -62,7 +62,7 @@ local struct CallRebuild { func: SymId, arity: int }
 /// ## Fields
 /// - [name]: bound `SymId`.
 /// - [prev]: prior binding of [name] to restore after leaving the let body.
-local struct LetRebuild { name: SymId, prev: OptProofExpr }
+local struct LetRebuild { orig_name: SymId, bound_name: SymId, prev: OptProofExpr }
 
 /// Task frame for strictly iterative [subst_expr].
 ///
@@ -82,15 +82,17 @@ local type SubstTask = #stVisit(ProofExpr)
   | #stRebuildTuple(int)
   | #stRebuildCall(CallRebuild)
   | #stShadowVar(SymId)
+  | #stBindVar(SymId, ProofExpr)
   | #stRebuildLet(LetRebuild);
 
 /// Mutable state threaded through one iteration of [subst_expr].
 ///
 /// ## Fields
 /// - [active]: currently visible substitution bindings.
+/// - [next_fresh]: monotonically increasing fresh symbol ID counter.
 /// - [tasks]: explicit task stack.
 /// - [out]: rebuilt expression operand stack.
-local struct SubstState { active: ExprEnv, tasks: [SubstTask], out: [ProofExpr] }
+local struct SubstState { active: ExprEnv, next_fresh: int, tasks: [SubstTask], out: [ProofExpr] }
 
 /// Builds the full curried implication `p0 => (p1 => ... => goal)`.
 ///
@@ -165,26 +167,74 @@ local split_expr_tail(stk: [ProofExpr], count: int) {
 ///
 /// ## Returns
 /// Updated [SubstState].
+local max_sym_in_expr(root: ProofExpr) -> int {
+  loop {
+    initial stk: [ProofExpr] = [root];
+    initial .mx = 0;
+    while stk.len > 0;
+    node: ProofExpr = stk[stk.len - 1] else #outOfBounds -> default_proof_expr();
+    rest = pop_expr_arr(stk);
+    (mx', stk') = match node {
+      #val(_) -> (mx, rest),
+      #var(s) -> (max(mx, s.raw), rest),
+      #unary(u) -> (mx, rest.push(u.arg)),
+      #binary(b) -> (mx, rest.push(b.lhs).push(b.rhs)),
+      #ifExpr(c) -> (mx, rest.push(c.cond).push(c.then_branch).push(c.else_branch)),
+      #tuple(es) -> (
+        mx,
+        loop i {
+          initial .s = rest;
+          while i < es.len;
+          el: ProofExpr = es[i] else #outOfBounds -> default_proof_expr();
+          s' = s.push(el);
+        }.s,
+      ),
+      #call(c) -> (
+        max(mx, c.func.raw),
+        loop i {
+          initial .s = rest;
+          while i < c.args.len;
+          el: ProofExpr = c.args[i] else #outOfBounds -> default_proof_expr();
+          s' = s.push(el);
+        }.s,
+      ),
+      #letExpr(l) -> (max(mx, l.name.raw), rest.push(l.value).push(l.body)),
+    };
+  }.mx
+}
+
+local would_capture(name: SymId, active: ExprEnv) -> bool {
+  ks = active.keys();
+  loop i {
+    initial .cap = false;
+    while !cap && i < ks.len;
+    k = ks[i] else #outOfBounds -> -1;
+    cap' = if k != name.raw {
+      match active.get(k) { #notFound -> cap, v -> contains_int(collect_vars(v), name.raw) }
+    } else { cap };
+  }.cap
+}
+
 local push_subst_visit(node: ProofExpr, st: SubstState) -> SubstState = match node {
-  #val(v) -> SubstState(active: st.active, tasks: st.tasks, out: st.out.push(#val(v))),
+  #val(v) -> st with { out = st.out.push(#val(v)) },
   #var(s) -> {
     repl = match expr_env_get(st.active, s) { #peSome(e) -> e, #peNone -> #var(s) };
-    SubstState(active: st.active, tasks: st.tasks, out: st.out.push(repl))
+    st with { out = st.out.push(repl) }
   },
   #unary(u) -> {
     t1 = st.tasks.push(#stRebuildUnary(u.op));
-    SubstState(active: st.active, tasks: t1.push(#stVisit(u.arg)), out: st.out)
+    st with { tasks = t1.push(#stVisit(u.arg)) }
   },
   #binary(b) -> {
     t1 = st.tasks.push(#stRebuildBinary(b.op));
     t2 = t1.push(#stVisit(b.rhs));
-    SubstState(active: st.active, tasks: t2.push(#stVisit(b.lhs)), out: st.out)
+    st with { tasks = t2.push(#stVisit(b.lhs)) }
   },
   #ifExpr(c) -> {
     t1 = st.tasks.push(#stRebuildIf);
     t2 = t1.push(#stVisit(c.else_branch));
     t3 = t2.push(#stVisit(c.then_branch));
-    SubstState(active: st.active, tasks: t3.push(#stVisit(c.cond)), out: st.out)
+    st with { tasks = t3.push(#stVisit(c.cond)) }
   },
   #tuple(es) -> {
     t0 = st.tasks.push(#stRebuildTuple(es.len));
@@ -194,7 +244,7 @@ local push_subst_visit(node: ProofExpr, st: SubstState) -> SubstState = match no
       el: ProofExpr = es[es.len - 1 - i] else #outOfBounds -> default_proof_expr();
       ts' = ts.push(#stVisit(el));
     }.ts;
-    SubstState(active: st.active, tasks: t1, out: st.out)
+    st with { tasks = t1 }
   },
   #call(c) -> {
     t0 = st.tasks.push(#stRebuildCall(CallRebuild(func: c.func, arity: c.args.len)));
@@ -204,14 +254,19 @@ local push_subst_visit(node: ProofExpr, st: SubstState) -> SubstState = match no
       el: ProofExpr = c.args[c.args.len - 1 - i] else #outOfBounds -> default_proof_expr();
       ts' = ts.push(#stVisit(el));
     }.ts;
-    SubstState(active: st.active, tasks: t1, out: st.out)
+    st with { tasks = t1 }
   },
   #letExpr(l) -> {
     prev = expr_env_get(st.active, l.name);
-    t1 = st.tasks.push(#stRebuildLet(LetRebuild(name: l.name, prev:)));
+    (bound_name, nf1) = if would_capture(l.name, st.active) {
+      (sym_id(st.next_fresh), st.next_fresh + 1)
+    } else { (l.name, st.next_fresh) };
+    t1 = st.tasks.push(#stRebuildLet(LetRebuild(orig_name: l.name, bound_name:, prev:)));
     t2 = t1.push(#stVisit(l.body));
-    t3 = t2.push(#stShadowVar(l.name));
-    SubstState(active: st.active, tasks: t3.push(#stVisit(l.value)), out: st.out)
+    t3: [SubstTask] = if bound_name.raw != l.name.raw { t2.push(#stBindVar(l.name, #var(bound_name))) } else {
+      t2.push(#stShadowVar(l.name))
+    };
+    st with { next_fresh = nf1, tasks = t3.push(#stVisit(l.value)) }
   },
 };
 
@@ -225,18 +280,19 @@ local push_subst_visit(node: ProofExpr, st: SubstState) -> SubstState = match no
 /// Updated [SubstState].
 local step_subst_task(task: SubstTask, st: SubstState) -> SubstState = match task {
   #stVisit(node) -> push_subst_visit(node, st),
-  #stShadowVar(sym) -> SubstState(active: expr_env_remove(st.active, sym), tasks: st.tasks, out: st.out),
+  #stShadowVar(sym) -> st with { active = expr_env_remove(st.active, sym) },
+  #stBindVar(sym, expr) -> st with { active = expr_env_set(st.active, sym, expr) },
   #stRebuildUnary(op) -> if st.out.len == 0 { st } else {
     a: ProofExpr = st.out[st.out.len - 1] else #outOfBounds -> default_proof_expr();
     rest = pop_expr_arr(st.out);
-    SubstState(active: st.active, tasks: st.tasks, out: rest.push(pe_unary(op, a)))
+    st with { out = rest.push(pe_unary(op, a)) }
   },
   #stRebuildBinary(op) -> if st.out.len < 2 { st } else {
     r: ProofExpr = st.out[st.out.len - 1] else #outOfBounds -> default_proof_expr();
     o1 = pop_expr_arr(st.out);
     l: ProofExpr = o1[o1.len - 1] else #outOfBounds -> default_proof_expr();
     o2 = pop_expr_arr(o1);
-    SubstState(active: st.active, tasks: st.tasks, out: o2.push(pe_binary(op, l, r)))
+    st with { out = o2.push(pe_binary(op, l, r)) }
   },
   #stRebuildIf -> if st.out.len < 3 { st } else {
     eb: ProofExpr = st.out[st.out.len - 1] else #outOfBounds -> default_proof_expr();
@@ -245,27 +301,27 @@ local step_subst_task(task: SubstTask, st: SubstState) -> SubstState = match tas
     o2 = pop_expr_arr(o1);
     cond: ProofExpr = o2[o2.len - 1] else #outOfBounds -> default_proof_expr();
     o3 = pop_expr_arr(o2);
-    SubstState(active: st.active, tasks: st.tasks, out: o3.push(pe_if(cond, tb, eb)))
+    st with { out = o3.push(pe_if(cond, tb, eb)) }
   },
   #stRebuildTuple(n) -> {
     sp = split_expr_tail(st.out, n);
-    SubstState(active: st.active, tasks: st.tasks, out: sp.prefix.push(#tuple(sp.tail)))
+    st with { out = sp.prefix.push(#tuple(sp.tail)) }
   },
   #stRebuildCall(cr) -> {
     sp = split_expr_tail(st.out, cr.arity);
-    SubstState(active: st.active, tasks: st.tasks, out: sp.prefix.push(pe_call(cr.func, sp.tail)))
+    st with { out = sp.prefix.push(pe_call(cr.func, sp.tail)) }
   },
   #stRebuildLet(lr) -> {
     next_act = match lr.prev {
-      #peSome(p) -> expr_env_set(st.active, lr.name, p),
-      #peNone -> expr_env_remove(st.active, lr.name),
+      #peSome(p) -> expr_env_set(st.active, lr.orig_name, p),
+      #peNone -> expr_env_remove(st.active, lr.orig_name),
     };
-    if st.out.len < 2 { SubstState(active: next_act, tasks: st.tasks, out: st.out) } else {
+    if st.out.len < 2 { st with { active = next_act } } else {
       body: ProofExpr = st.out[st.out.len - 1] else #outOfBounds -> default_proof_expr();
       o1 = pop_expr_arr(st.out);
       val: ProofExpr = o1[o1.len - 1] else #outOfBounds -> default_proof_expr();
       o2 = pop_expr_arr(o1);
-      SubstState(active: next_act, tasks: st.tasks, out: o2.push(pe_let(lr.name, val, body)))
+      st with { active = next_act, out = o2.push(pe_let(lr.bound_name, val, body)) }
     }
   },
 };
@@ -282,12 +338,20 @@ local step_subst_task(task: SubstTask, st: SubstState) -> SubstState = match tas
 /// Substituted [ProofExpr].
 subst_expr(root: ProofExpr, bindings: ExprEnv) -> ProofExpr {
   if bindings.len == 0 { root } else {
+    ks = bindings.keys();
+    max_s = loop i {
+      initial .mx = max_sym_in_expr(root);
+      while i < ks.len;
+      k = ks[i] else #outOfBounds -> 0;
+      mx1 = max(mx, k);
+      mx' = match bindings.get(k) { #notFound -> mx1, v -> max(mx1, max_sym_in_expr(v)) };
+    }.mx;
     def_t: SubstTask = #stRebuildIf;
     fin = loop {
-      initial .st = SubstState(active: bindings, tasks: [#stVisit(root)], out: []);
+      initial .st = SubstState(active: bindings, next_fresh: max_s + 1, tasks: [#stVisit(root)], out: []);
       while st.tasks.len > 0;
       top: SubstTask = st.tasks[st.tasks.len - 1] else #outOfBounds -> def_t;
-      rest = SubstState(active: st.active, tasks: pop_subst_task(st.tasks), out: st.out);
+      rest = st with { tasks = pop_subst_task(st.tasks) };
       st' = step_subst_task(top, rest);
     }.st;
     if fin.out.len == 0 { root } else { fin.out[fin.out.len - 1] else #outOfBounds -> root }

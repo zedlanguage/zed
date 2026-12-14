@@ -25,6 +25,7 @@ import verify.discharge.rung4_util.{
   single_subst,
   split_premises,
   subst_all,
+  widen_int_range_lo,
 };
 
 import verify.discharge.types.{InductionHint, ObligationBinder};
@@ -78,6 +79,7 @@ local build_structural_subgoals(
     }.ok;
     domain_ok = range_ok || rung2_proves(ctx.binders, ctx.premises, lower_expr, ctx.config);
     if !domain_ok { #isgNone } else {
+      step_binders = widen_int_range_lo(ctx.binders, var, b0);
       parts = split_premises(ctx.premises, var);
       sb = single_subst(var, #val(base_val));
       ss = single_subst(var, step_expr);
@@ -88,13 +90,15 @@ local build_structural_subgoals(
         p: ProofExpr = parts.dep[i] else #outOfBounds -> default_proof_expr();
         acc' = acc.push(subst_expr(p, ss));
       }.acc;
-      ih = if parts.dep.len == 0 || proves_all(ctx.binders, sp1, parts.dep, ctx.config) { ctx.goal } else {
+      ih = if parts.dep.len == 0 || proves_all(step_binders, sp1, parts.dep, ctx.config) { ctx.goal } else {
         combine_premises_goal(parts.dep, ctx.goal)
       };
       #isgSome(
         IndSubgoals(
+          base_binders: ctx.binders,
           base_premises: subst_all(ctx.premises, sb),
           base_goal: subst_expr(ctx.goal, sb),
+          step_binders:,
           step_premises: sp1.push(ih),
           step_goal: subst_expr(ctx.goal, ss),
         ),
@@ -154,8 +158,10 @@ local build_reach_subgoals(
     };
     #isgSome(
       IndSubgoals(
+        base_binders: ctx.binders,
         base_premises: subst_all(ctx.premises, sb),
         base_goal: subst_expr(ctx.goal, sb),
+        step_binders: ctx.binders,
         step_premises: sp2.push(ih),
         step_goal: subst_expr(ctx.goal, ss),
       ),
@@ -182,42 +188,42 @@ local build_functional_subgoals(
   rec_arg: ProofExpr,
 ) -> OptIndSubgoals {
   if !is_int_binder(ctx.binders, var) || !contains_int(collect_vars(base_cond), var.raw) { #isgNone } else {
-    not_base = negate_cond(base_cond);
-    strict_dec = pe_binary(#lt, rec_arg, pe_var(var));
-    wf_assump = ctx.premises.push(not_base);
-    if !rung2_proves(ctx.binders, wf_assump, strict_dec, ctx.config) { #isgNone } else {
-      bounded_below = match extract_lower_bound_from_base(var, base_cond) {
-        #lbNone -> false,
-        #lbSome(lb) -> rung2_proves(
-          ctx.binders,
-          wf_assump,
-          pe_binary(#ge, pe_var(var), pe_int(lb)),
-          ctx.config,
-        ),
-      };
-      if !bounded_below { #isgNone } else {
-        parts = split_premises(ctx.premises, var);
-        sr = single_subst(var, rec_arg);
-        dep_rec = subst_all(parts.dep, sr);
-        sp0 = loop i {
-          initial .acc = parts.global;
-          while i < parts.dep.len;
-          p: ProofExpr = parts.dep[i] else #outOfBounds -> default_proof_expr();
-          acc' = acc.push(p);
-        }.acc;
-        sp1 = sp0.push(not_base);
-        ih = if dep_rec.len == 0 || proves_all(ctx.binders, sp1, dep_rec, ctx.config) {
-          subst_expr(ctx.goal, sr)
-        } else { subst_expr(combine_premises_goal(parts.dep, ctx.goal), sr) };
-        #isgSome(
-          IndSubgoals(
-            base_premises: ctx.premises.push(base_cond),
-            base_goal: ctx.goal,
-            step_premises: sp1.push(ih),
-            step_goal: ctx.goal,
-          ),
-        )
-      }
+    match extract_lower_bound_from_base(var, base_cond) {
+      #lbNone -> #isgNone,
+      #lbSome(lb) -> {
+        wf_binders = widen_int_range_lo(ctx.binders, var, lb);
+        not_base = negate_cond(base_cond);
+        strict_dec = pe_binary(#lt, rec_arg, pe_var(var));
+        wf_assump = ctx.premises.push(not_base);
+        if !rung2_proves(wf_binders, wf_assump, strict_dec, ctx.config)
+          || !rung2_proves(wf_binders, wf_assump, pe_binary(#ge, pe_var(var), pe_int(lb)), ctx.config) {
+          #isgNone
+        } else {
+          parts = split_premises(ctx.premises, var);
+          sr = single_subst(var, rec_arg);
+          dep_rec = subst_all(parts.dep, sr);
+          sp0 = loop i {
+            initial .acc = parts.global;
+            while i < parts.dep.len;
+            p: ProofExpr = parts.dep[i] else #outOfBounds -> default_proof_expr();
+            acc' = acc.push(p);
+          }.acc;
+          sp1 = sp0.push(not_base);
+          ih = if dep_rec.len == 0 || proves_all(wf_binders, sp1, dep_rec, ctx.config) {
+            subst_expr(ctx.goal, sr)
+          } else { subst_expr(combine_premises_goal(parts.dep, ctx.goal), sr) };
+          #isgSome(
+            IndSubgoals(
+              base_binders: wf_binders,
+              base_premises: ctx.premises.push(base_cond),
+              base_goal: ctx.goal,
+              step_binders: wf_binders,
+              step_premises: sp1.push(ih),
+              step_goal: ctx.goal,
+            ),
+          )
+        }
+      },
     }
   }
 }

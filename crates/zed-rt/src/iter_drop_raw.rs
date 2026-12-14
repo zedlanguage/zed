@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{Ordering, fence};
 
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap};
-use crate::heap_atomic::{check_rc_live, rc_count_of, rc_is_atomic};
+use crate::heap_atomic::{RC_FRAME_IMMORTAL, check_rc_live, rc_count_of, rc_is_atomic};
 use crate::heap_coll::{BytesSliceBody, PMapNodeBody, PVecRootBody, PamSeqNodeBody};
 use crate::heap_raw::{CLOSURE_WORDS_OFFSET, HEADER_ALIGN, HEADER_SIZE, object_layout};
 use crate::record::RecordField;
@@ -444,9 +444,7 @@ pub(crate) fn try_drop_shallow_tuple2_raw(ptr: NonNull<RcHeader>) -> bool {
 
 #[inline]
 const fn is_shared_nonatomic_heap_rc(raw: u64, min_rc: u64) -> bool {
-    raw >= min_rc
-        && raw != crate::heap_atomic::RC_FRAME_IMMORTAL
-        && !crate::heap_atomic::rc_is_atomic(raw)
+    raw >= min_rc && raw != RC_FRAME_IMMORTAL && !rc_is_atomic(raw)
 }
 
 #[inline]
