@@ -46,7 +46,7 @@ impl Default for InlineSmallConfig {
             max_callee_nodes: DEFAULT_MAX_INLINE_NODES,
             max_gamma_nodes: DEFAULT_MAX_GAMMA_PER_CALLEE,
             max_module_growth: 0,
-            max_caller_growth: 128,
+            max_caller_growth: 512,
             fold_projections: true,
         }
     }
@@ -218,11 +218,9 @@ fn classify_callee(
                     NodeKind::Apply {
                         target: ApplyTarget::Direct(_),
                     } => has_direct_calls = true,
-                    NodeKind::Gamma { branches } => {
+                    NodeKind::Gamma { .. } => {
                         gamma_count += 1;
-                        if let Some(brs) = module.gamma_branches(branches) {
-                            work.extend_from_slice(brs);
-                        }
+                        push_child_regions(module, node.kind, &mut work);
                     }
                     NodeKind::ElseHandle {
                         body,

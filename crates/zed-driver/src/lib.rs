@@ -57,6 +57,7 @@ pub mod llvm_oracle;
 pub mod lsp_session;
 pub mod manifest_caps;
 pub mod middle_end;
+mod ml_pass;
 pub mod oracle;
 pub mod oracle_cli;
 pub mod oracle_opt;

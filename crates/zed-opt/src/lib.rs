@@ -110,6 +110,8 @@ pub mod stream_fuse;
 /// Canonical symbolic expression algebra, graded-lex polynomial normalization, differentiation, and Boolean normal forms (`R6-02b/sym-expr`).
 pub mod symbolic;
 /// General pure `Theta` Loop-Invariant Code Motion (`Wave O8`).
+pub(crate) mod theta_iv_eval;
+pub mod theta_iv_refine;
 pub mod theta_licm;
 /// Multi-state `Theta` aggregate-state unpacking pass (`Wave O19`).
 mod theta_unpack_rewrite;
@@ -263,6 +265,7 @@ pub use symbolic::{
     dnf, domain_excludes_zero, domain_proves_nonzero, expand, from_zir_region, nnf, simplify,
     to_zir_region,
 };
+pub use theta_iv_refine::{ThetaIvRefineReport, refine_theta_iv_domains};
 pub use theta_licm::{ThetaLicmReport, hoist_pure_theta_invariants};
 pub use theta_unpack_state::{
     MAX_UNPACK_ARITY, ThetaUnpackReport, unpack_theta_aggregate_state,

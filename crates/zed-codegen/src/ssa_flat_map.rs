@@ -383,6 +383,99 @@ pub(crate) fn emit_flat_map_get_fast<M: Module>(
     unbox_from_word(&mut fl.builder, out_repr, rt, rp)
 }
 
+/// Inline `MapSet` in-place update fast path for uniquely-owned (`rc == 1`)
+/// [`ObjTag::FlatMap`] with `Int`/`SmallString` key and non-heap old/new values,
+/// falling back coldly to `zed_jit_pmap_set_owned` on miss, collision, `rc > 1`, or heap values.
+pub(crate) fn emit_flat_map_set_fast<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    slow_sym: ClifFuncId,
+    out_repr: ValRepr,
+) -> SsaVal {
+    let map_val = fl.val(inputs[0]);
+    let key_val = fl.val(inputs[1]);
+    let val_val = fl.val(inputs[2]);
+    let (mt, mp) = box_to_word(&mut fl.builder, map_val);
+    let (kt, kp) = box_to_word(&mut fl.builder, key_val);
+    let (vt, vp) = box_to_word(&mut fl.builder, val_val);
+    let b = &mut fl.builder;
+    let slow_blk = b.create_block();
+    let merge_blk = b.create_block();
+    b.set_cold_block(slow_blk);
+    b.append_block_param(merge_blk, types::I64);
+    b.append_block_param(merge_blk, types::I64);
+    let mf = MachMemFlags::trusted();
+
+    let val_scalar = b
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, vt, tag::HEAP_PTR as i64);
+    guard_step(b, val_scalar, slow_blk);
+    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, mt, tag::HEAP_PTR as i64);
+    guard_step(b, is_heap, slow_blk);
+    let non_null = b.ins().icmp_imm_s(IntCC::NotEqual, mp, 0);
+    guard_step(b, non_null, slow_blk);
+    let obj_tag = b.ins().uload8(types::I64, mf, mp, FLAT_TAG_OFF);
+    let is_flat = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, obj_tag, ObjTag::FlatMap as i64);
+    guard_step(b, is_flat, slow_blk);
+    let rc_val = b.ins().load(types::I64, mf, mp, FLAT_RC_OFF);
+    let is_uniq = b.ins().icmp_imm_s(IntCC::Equal, rc_val, 1);
+    guard_step(b, is_uniq, slow_blk);
+    let cap = b.ins().uload32(mf, mp, FLAT_CAP_OFF);
+    let has_cap = b.ins().icmp_imm_s(IntCC::NotEqual, cap, 0);
+    guard_step(b, has_cap, slow_blk);
+
+    let hash = emit_key_hash_dispatch(b, kt, kp, slow_blk);
+    let mask = b.ins().iadd_imm_s(cap, -1);
+    let slot_idx = b.ins().band(hash, mask);
+    let slot_off = b.ins().imul_imm_u(slot_idx, SLOT_SIZE_I64);
+    let slots_base = b.ins().iadd_imm_s(mp, i64::from(FLAT_DATA_OFF));
+    let slot_ptr = b.ins().iadd(slots_base, slot_off);
+    let s_hash = b.ins().load(types::I64, mf, slot_ptr, SLOT_HASH_OFF);
+    let h_eq = b.ins().icmp(IntCC::Equal, s_hash, hash);
+    guard_step(b, h_eq, slow_blk);
+    let s_kt = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_TAG_OFF);
+    let kt_eq = b.ins().icmp(IntCC::Equal, s_kt, kt);
+    guard_step(b, kt_eq, slow_blk);
+    let s_kp = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_PAY_OFF);
+    let kp_eq = b.ins().icmp(IntCC::Equal, s_kp, kp);
+    guard_step(b, kp_eq, slow_blk);
+    let old_vt = b.ins().load(types::I64, mf, slot_ptr, SLOT_VAL_TAG_OFF);
+    let old_scalar = b
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, old_vt, tag::HEAP_PTR as i64);
+    guard_step(b, old_scalar, slow_blk);
+    b.ins().store(mf, vt, slot_ptr, SLOT_VAL_TAG_OFF);
+    b.ins().store(mf, vp, slot_ptr, SLOT_VAL_PAY_OFF);
+    b.ins()
+        .jump(merge_blk, &[BlockArg::Value(mt), BlockArg::Value(mp)]);
+
+    b.switch_to_block(slow_blk);
+    b.seal_block(slow_blk);
+    let atoms_ptr = fl.atoms_ptr_val();
+    let callee = fl.mctx.clif.declare_func_in_func(slow_sym, fl.builder.func);
+    let call = fl
+        .builder
+        .ins()
+        .call(callee, &[fl.ctx_val, atoms_ptr, mt, mp, kt, kp, vt, vp]);
+    let (st, sp) = {
+        let r = fl.builder.inst_results(call);
+        (r[0], r[1])
+    };
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
+
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let (p0, p1) = {
+        let ps = fl.builder.block_params(merge_blk);
+        (ps[0], ps[1])
+    };
+    unbox_from_word(&mut fl.builder, out_repr, p0, p1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

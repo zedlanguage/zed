@@ -131,6 +131,7 @@ mod keypath_shard;
 pub mod limits;
 pub mod map_fast;
 mod map_fast_hash;
+mod map_fast_inc;
 pub mod math_fast;
 pub mod memo;
 pub mod objects;

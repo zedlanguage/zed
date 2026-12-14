@@ -173,6 +173,8 @@ pub struct MiddleEndReport {
     /// Unit-stride induction `PrimOp::Mod` sites strength-reduced to wraparound `rem`
     /// counters (`Wave O23`).
     pub iv_mod_strength_reduced: usize,
+    /// Step 9B ML planner counts (`quant_gemm_fuse`, `online_reduce_fuse`, `vmap_batch_lift`).
+    pub ml: crate::ml_pass::MlPlanCounts,
 }
 
 impl MiddleEndReport {
@@ -470,6 +472,7 @@ fn run_egraph_and_fusion_passes(
     let tu = zed_opt::unpack_theta_aggregate_state_validated(opt);
     needs_rc |= tu.slots_unpacked > 0;
     needs_rc |= run_wave_o8_and_loop_nest_passes(opt, report);
+    report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
     if needs_rc {
         if had_ddg || !opt.ddg_ranks.is_empty() {
             crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;

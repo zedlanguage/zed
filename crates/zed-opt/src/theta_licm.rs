@@ -60,7 +60,7 @@ pub(crate) fn hoist_pure_theta_invariants_validated(module: &mut ZirModule) -> T
     let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
     let mut report = ThetaLicmReport::default();
 
-    for &parent_rid in &preorder {
+    for &parent_rid in preorder.iter().rev() {
         let node_ids = module
             .regions
             .get(parent_rid)

@@ -285,10 +285,10 @@ fn emit_scalar_or_boxed_prim<M: Module>(
     if let Some(fast) = try_emit_unboxed_fast_path(fl, op, inputs, &vals, out_repr, opt, f32_flag) {
         return Ok(convert_repr(&mut fl.builder, fast, out_repr));
     }
-    if let Some(fast) =
+    if let Some(f) =
         crate::ssa_prim_small_int::try_emit_word_small_int_binop(fl, op, &vals, out_repr, f32_flag)
     {
-        return Ok(fast);
+        return Ok(f);
     }
     let raw_op = prim_opcode(op)? | f32_flag;
     let atoms_ptr = fl.atoms_ptr_val();
@@ -362,7 +362,12 @@ fn try_emit_unboxed_fast_path<M: Module>(
             let one = fl.builder.ins().iconst(types::I8, 1);
             Some(SsaVal::Bool(fl.builder.ins().bxor(*a, one)))
         }
-        [SsaVal::I64(a), SsaVal::I64(b)] => try_fast_i64_binop(fl, op, inputs, *a, *b, opt),
+        [SsaVal::I64(a), SsaVal::I64(b)] => {
+            try_fast_i64_binop(fl, op, inputs, *a, *b, opt).or_else(|| {
+                allow_boxed_int
+                    .then(|| try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr))?
+            })
+        }
         [SsaVal::Word(_, _)] if f32_flag == 0 => {
             crate::ssa_prim_f64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr)
         }

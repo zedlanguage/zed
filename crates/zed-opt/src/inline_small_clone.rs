@@ -7,7 +7,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, PrimOp, Region, RegionId, RegionKind,
+    ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, PrimOp, Region, RegionId,
     ValueDef, ValueId, ValueOrigin, ZirModule,
 };
 
@@ -37,12 +37,7 @@ pub(crate) fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut V
             }
             out.extend(default_arm);
         }
-        NodeKind::Const(_)
-        | NodeKind::Prim(_)
-        | NodeKind::Apply { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::LoadParam { .. }
-        | NodeKind::Return => {}
+        _ => {}
     }
 }
 
@@ -76,10 +71,10 @@ fn clone_single_node(
     let new_kind = match src_node.kind {
         NodeKind::Gamma { branches } => {
             let brs: Vec<RegionId> = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
-            let mut new_brs = Vec::with_capacity(brs.len());
-            for br_rid in brs {
-                new_brs.push(clone_gamma_branch(module, br_rid, val_map)?);
-            }
+            let new_brs: Vec<RegionId> = brs
+                .into_iter()
+                .map(|r| clone_sub_region(module, r, val_map))
+                .collect::<Option<_>>()?;
             let start = module.region_pool.len() as u32;
             module.region_pool.extend_from_slice(&new_brs);
             NodeKind::Gamma {
@@ -166,14 +161,15 @@ pub(crate) fn clone_region_nodes(
     Some((created, mapped_results))
 }
 
-fn clone_gamma_branch(
+fn clone_sub_region(
     module: &mut ZirModule,
     src_br: RegionId,
     outer_map: &FastHashMap<ValueId, ValueId>,
 ) -> Option<RegionId> {
-    let src_params = module.regions.get(src_br)?.params.clone();
+    let reg = module.regions.get(src_br)?;
+    let (kind, src_params) = (reg.kind, reg.params.clone());
     let new_br = module.regions.push(Region {
-        kind: RegionKind::GammaBranch,
+        kind,
         params: Vec::with_capacity(src_params.len()),
         nodes: Vec::new(),
         results: Vec::new(),
@@ -416,80 +412,62 @@ pub(crate) fn commit_inlined_module(module: &mut ZirModule) {
 mod tests {
     use super::*;
     use zed_span::Span;
-    use zed_zir::EdgeFact;
     use zed_zir::builder::{ModuleBuilder, ParamSpec};
+    use zed_zir::{EdgeFact, RegionKind};
 
     #[test]
     fn clone_handles_load_param_gamma_params_and_const_atom_none() {
-        let sp = Span::synthetic();
+        let (sp, ef) = (Span::synthetic(), EdgeFact::default);
         let mut b = ModuleBuilder::new();
-        let pspec = [ParamSpec {
+        let ps = [ParamSpec {
             name: Some(SymId(2)),
-            fact: EdgeFact::default(),
+            fact: ef(),
         }];
-        let (_, body, _) = b.begin_function(SymId(1), &pspec, false, sp).expect("fn");
-        let (_, lp) = b
-            .emit_load_param(body, 0, EdgeFact::default(), sp)
-            .expect("lp");
-        let (br, br_ps) = b
-            .create_region(RegionKind::GammaBranch, &pspec)
-            .expect("br");
-        b.set_region_results(br, &br_ps).expect("br res");
-        let (_, g_outs) = b
-            .emit_gamma(body, lp, &[lp], &[br], &[EdgeFact::default()], sp)
-            .expect("gamma");
-        let (_, c_int) = b
-            .emit_const(body, ConstVal::Bool(true), EdgeFact::default(), sp)
-            .expect("const");
-        b.set_region_results(body, &g_outs).expect("res");
-        let mut module = b.finish();
-
-        assert_eq!(const_atom_sym(&module, br_ps[0]), None);
-        assert_eq!(const_atom_sym(&module, lp), None);
-        assert_eq!(const_atom_sym(&module, c_int), None);
-
-        let mut cyc = FastHashMap::default();
-        cyc.insert(lp, lp);
-        cyc.insert(c_int, br_ps[0]);
-        cyc.insert(br_ps[0], g_outs[0]);
-        assert_eq!(resolve_subst(&cyc, lp), lp);
-        assert_eq!(resolve_subst(&cyc, c_int), g_outs[0]);
-
-        let dst = module.regions.push(Region {
-            kind: RegionKind::Function,
-            params: Vec::new(),
-            nodes: Vec::new(),
-            results: Vec::new(),
-        });
-        let mut vmap = FastHashMap::default();
-        let (created, res) =
-            clone_region_nodes(&mut module, body, dst, true, &[c_int], &mut vmap).expect("clone");
-        assert!(!created.is_empty());
-        assert_eq!(res.len(), 1);
-        assert!(
-            clone_region_nodes(&mut module, RegionId(999), dst, false, &[], &mut vmap).is_none()
+        let (_, body, _) = b.begin_function(SymId(1), &ps, false, sp).unwrap();
+        let (_, lp) = b.emit_load_param(body, 0, ef(), sp).unwrap();
+        let (br, bps) = b.create_region(RegionKind::GammaBranch, &ps).unwrap();
+        b.set_region_results(br, &bps).unwrap();
+        let (_, go) = b.emit_gamma(body, lp, &[lp], &[br], &[ef()], sp).unwrap();
+        let (_, ci) = b.emit_const(body, ConstVal::Bool(true), ef(), sp).unwrap();
+        b.set_region_results(body, &go).unwrap();
+        let mut m = b.finish();
+        for v in [bps[0], lp, ci] {
+            assert_eq!(const_atom_sym(&m, v), None);
+        }
+        let cyc = FastHashMap::from_iter([(lp, lp), (ci, bps[0]), (bps[0], go[0])]);
+        assert_eq!(
+            (resolve_subst(&cyc, lp), resolve_subst(&cyc, ci)),
+            (lp, go[0])
         );
-        let mut kids = Vec::new();
+        let dst = m.regions.push(Region {
+            kind: RegionKind::Function,
+            params: vec![],
+            nodes: vec![],
+            results: vec![],
+        });
+        let mut vm = FastHashMap::default();
+        let (cr, res) = clone_region_nodes(&mut m, body, dst, true, &[ci], &mut vm).unwrap();
+        assert!(!cr.is_empty() && res.len() == 1);
+        let r9 = RegionId(999);
+        assert!(clone_region_nodes(&mut m, r9, dst, false, &[], &mut vm).is_none());
+        let mut ks = Vec::new();
         push_child_regions(
-            &module,
+            &m,
             NodeKind::ElseHandle {
                 body,
                 arms: IdSpan::EMPTY,
                 default_arm: Some(br),
             },
-            &mut kids,
+            &mut ks,
         );
-        assert_eq!(kids, vec![body, br]);
-        assert!(clone_single_node(&mut module, NodeId(999), dst, &mut vmap).is_none());
-        assert!(clone_gamma_branch(&mut module, RegionId(999), &vmap).is_none());
-        apply_subst_in_region_tree(&mut module, RegionId(999), &cyc);
-        assert_eq!(
-            collect_all_regions(&module, RegionId(999)),
-            vec![RegionId(999)]
-        );
+        assert_eq!(ks, vec![body, br]);
+        assert!(clone_single_node(&mut m, NodeId(999), dst, &mut vm).is_none());
+        assert!(clone_sub_region(&mut m, r9, &vm).is_none());
+        apply_subst_in_region_tree(&mut m, r9, &cyc);
+        assert_eq!(collect_all_regions(&m, r9), vec![r9]);
         prune_dead_tuple_record_nodes(
-            &mut module,
-            &[RegionId(999)],
+            &mut m,
+            &[r9],
             &FastHashSet::default(),
             &mut InlineSmallStats::default(),
         );

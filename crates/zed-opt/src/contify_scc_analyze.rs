@@ -80,19 +80,23 @@ pub(crate) fn analyze_contify_sccs(module: &ZirModule, cfg: &ContifySccConfig) -
         if let Some(plan) =
             evaluate_scc(module, &infos, &escaped_in_lambda, &protected, members, cfg)
         {
-            plans.push(plan);
+            let has_extra_tables = module.has_attached_plans() || !module.cpu_tiers.is_empty();
+            if !has_extra_tables || plan.kind == ContifySccKind::DeterministicChain {
+                plans.push(plan);
+            }
         }
     }
     plans
 }
 
 fn has_blocking_module_tables(m: &ZirModule) -> bool {
-    m.has_attached_plans()
+    !m.patch_plans.is_empty()
+        || !m.splice_plans.is_empty()
+        || !m.stream_plans.is_empty()
         || m.has_par_fork_plans()
         || !m.ddg_ranks.is_empty()
         || !m.keypaths.is_empty()
         || !m.remaps.is_empty()
-        || !m.cpu_tiers.is_empty()
         || !m.tier_variants.is_empty()
 }
 

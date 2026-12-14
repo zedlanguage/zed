@@ -138,6 +138,9 @@ fn copy_module_metadata(src: &ZirModule, dst: &mut ZirModule) {
     dst.c_exports.clone_from(&src.c_exports);
     dst.linalg_tags.clone_from(&src.linalg_tags);
     dst.ad_sites.clone_from(&src.ad_sites);
+    dst.theta_plans.clone_from(&src.theta_plans);
+    dst.frame_plans.clone_from(&src.frame_plans);
+    dst.cpu_tiers.clone_from(&src.cpu_tiers);
 }
 
 fn lower_chain_scc(

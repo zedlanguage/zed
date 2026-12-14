@@ -295,7 +295,9 @@ impl CmpOp {
 pub fn run_wave_o8_passes(
     module: &mut ZirModule,
 ) -> (crate::GammaRefineReport, crate::ThetaLicmReport) {
-    let gr = crate::gamma_refine::refine_gamma_predicates_validated(module);
+    let iv = crate::theta_iv_refine::refine_theta_iv_domains_validated(module);
+    let mut gr = crate::gamma_refine::refine_gamma_predicates_validated(module);
+    gr.facts_refined += iv.facts_refined;
     let tl = crate::theta_licm::hoist_pure_theta_invariants_validated(module);
     (gr, tl)
 }

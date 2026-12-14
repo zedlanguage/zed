@@ -293,7 +293,7 @@ pub fn extract_pure_subdags_in_region(
         let out_vid = module.node_outputs(nid).unwrap_or(&[])[0];
         let tot = scan.total_uses.get(&out_vid).copied().unwrap_or(0);
         let ep = scan.eligible_prim_uses.get(&out_vid).copied().unwrap_or(0);
-        if tot > 0 && tot == ep {
+        if tot == 1 && ep == 1 {
             continue;
         }
         if let Some(sd) = build_subdag_from_root(module, region_id, nid, out_vid, &scan, cfg) {
@@ -328,8 +328,10 @@ fn build_subdag_from_root(
         }
         let ins = module.node_inputs(cur).unwrap_or(&[]);
         for &iv in ins {
+            let single_use = scan.total_uses.get(&iv).copied().unwrap_or(0) <= 1;
             let def_eligible = scan.val_def.get(&iv).copied().filter(|dn| {
-                (scan.eligible_prim.contains(dn) || scan.eligible_const.contains(dn))
+                ((scan.eligible_prim.contains(dn) && single_use)
+                    || scan.eligible_const.contains(dn))
                     && (visited.contains(dn)
                         || visited.len().saturating_add(stack.len()) < cfg.max_subdag_nodes)
             });

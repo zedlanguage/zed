@@ -37,6 +37,10 @@ enum BoxedIntArgs {
         tb: Value,
         pb: Value,
     },
+    BothI64 {
+        pa: Value,
+        pb: Value,
+    },
 }
 
 impl BoxedIntArgs {
@@ -47,6 +51,7 @@ impl BoxedIntArgs {
             (SsaVal::Word(ta, pa), SsaVal::Word(tb, pb)) => {
                 Some(Self::BothWords { ta, pa, tb, pb })
             }
+            (SsaVal::I64(pa), SsaVal::I64(pb)) => Some(Self::BothI64 { pa, pb }),
             _ => None,
         }
     }
@@ -55,7 +60,8 @@ impl BoxedIntArgs {
         match self {
             Self::LeftWord { pa, pb, .. }
             | Self::RightWord { pa, pb, .. }
-            | Self::BothWords { pa, pb, .. } => (pa, pb),
+            | Self::BothWords { pa, pb, .. }
+            | Self::BothI64 { pa, pb } => (pa, pb),
         }
     }
 
@@ -64,21 +70,24 @@ impl BoxedIntArgs {
             Self::LeftWord { ta, .. } => (ta, int_tag),
             Self::RightWord { tb, .. } => (int_tag, tb),
             Self::BothWords { ta, tb, .. } => (ta, tb),
+            Self::BothI64 { .. } => (int_tag, int_tag),
         }
     }
 
-    fn emit_tag_ok<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) -> Value {
+    fn emit_tag_ok<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) -> Option<Value> {
         match self {
+            Self::BothI64 { .. } => None,
             Self::BothWords { ta, tb, .. } => {
                 let da = fl.builder.ins().bxor_imm_s(ta, tag::INT as i64);
                 let db = fl.builder.ins().bxor_imm_s(tb, tag::INT as i64);
                 let both = fl.builder.ins().bor(da, db);
-                fl.builder.ins().icmp_imm_s(IntCC::Equal, both, 0)
+                Some(fl.builder.ins().icmp_imm_s(IntCC::Equal, both, 0))
             }
-            Self::LeftWord { ta: t, .. } | Self::RightWord { tb: t, .. } => fl
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, t, tag::INT as i64),
+            Self::LeftWord { ta: t, .. } | Self::RightWord { tb: t, .. } => Some(
+                fl.builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, t, tag::INT as i64),
+            ),
         }
     }
 }
@@ -149,18 +158,18 @@ fn emit_boxed_int_arith<M: Module>(
 ) -> Option<SsaVal> {
     let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
     let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-    let tag_ok = args.emit_tag_ok(fl);
     let (pa, pb) = args.payloads();
-    let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
     fl.builder.append_block_param(merge_blk, types::I64);
     fl.builder.append_block_param(merge_blk, types::I64);
-    fl.builder.ins().brif(tag_ok, fast_blk, &[], slow_blk, &[]);
-
-    fl.builder.switch_to_block(fast_blk);
-    fl.builder.seal_block(fast_blk);
+    if let Some(tag_ok) = args.emit_tag_ok(fl) {
+        let fast_blk = fl.builder.create_block();
+        fl.builder.ins().brif(tag_ok, fast_blk, &[], slow_blk, &[]);
+        fl.builder.switch_to_block(fast_blk);
+        fl.builder.seal_block(fast_blk);
+    }
     let (res, of) = match op {
         PrimOp::Add => fl.builder.ins().sadd_overflow(pa, pb),
         PrimOp::Sub => fl.builder.ins().ssub_overflow(pa, pb),
@@ -255,7 +264,7 @@ fn emit_boxed_int_cmp<M: Module>(
 ) -> Option<SsaVal> {
     let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
     let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-    let tag_ok = args.emit_tag_ok(fl);
+    let tag_ok = args.emit_tag_ok(fl)?;
     let (pa, pb) = args.payloads();
     let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();

@@ -35,7 +35,7 @@ fn next_flat_cap(min_entries: usize) -> Result<u32, RtError> {
 
 /// Inserts a distinct `(hash, key, val)` into `slots` (guaranteed to have free space)
 /// using Robin-Hood displacement.
-fn robin_hood_place_new(
+pub(crate) fn robin_hood_place_new(
     slots: &mut [FlatMapSlot],
     mut cur_h: u64,
     mut cur_k: Word,
@@ -148,7 +148,7 @@ impl RtHeap {
         Ok(u64::from(len))
     }
 
-    fn flat_map_probe_index(
+    pub(crate) fn flat_map_probe_index(
         &self,
         ptr: NonNull<RcHeader>,
         cap: usize,
@@ -261,7 +261,7 @@ impl RtHeap {
         clippy::too_many_arguments,
         reason = "internal grow helper moves uniquely owned FlatMap slots into doubled table"
     )]
-    fn flat_map_grow_and_insert(
+    pub(crate) fn flat_map_grow_and_insert(
         &mut self,
         old: Word,
         old_ptr: NonNull<RcHeader>,
