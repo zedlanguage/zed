@@ -20,6 +20,8 @@
 //!
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_e_tests.rs
 
+import opt.cross_fn_fuse_ext.{test_cross_fn_fuse_ext};
+
 /// Default maximum node count for a fusible collection producer or consumer callee.
 DEFAULT_MAX_CALLEE_NODES: int = 256;
 
@@ -478,5 +480,5 @@ test_cross_fn_fuse() -> bool {
   hoisted1 = hoist_range_producer_to_fold(prod, c1);
   (h1, h2) = hoist_horizontal_two_consumers(prod, c1, c2);
   parity_ok = hoisted1 == ref1 && h1 == ref1 && h2 == ref2 && dis.cross_fn_collections_fused == 0;
-  ok_a && ok_b && sw_a && sw_b && sw_c && sw_d && parity_ok
+  ok_a && ok_b && sw_a && sw_b && sw_c && sw_d && parity_ok && test_cross_fn_fuse_ext()
 }
