@@ -114,13 +114,15 @@ local collect_func_direct_callees(m: ZirModule, root_body: RegionId) -> [FuncId]
           initial .sk = rest;
           initial .acc = out;
           while i < reg.nodes.len;
-          match m.nodes[reg.nodes[i] else #outOfBounds -> -1] {
-            #outOfBounds -> {},
-            nd -> {
-              sk' = push_child_regions(m, nd.kind, sk);
-              acc' = match nd.kind { #apply(#direct(fid)) -> acc.push(fid), _ -> acc };
-            },
+          (s2, a2) = match m.nodes[reg.nodes[i] else #outOfBounds -> -1] {
+            #outOfBounds -> (sk, acc),
+            nd -> (
+              push_child_regions(m, nd.kind, sk),
+              match nd.kind { #apply(#direct(fid)) -> acc.push(fid), _ -> acc },
+            ),
           };
+          sk' = s2;
+          acc' = a2;
         };
         (st.sk, st.acc)
       },
@@ -250,26 +252,25 @@ local lower_region_body(
       while err is #none && i < reg.nodes.len;
       nid = reg.nodes[i] else #outOfBounds -> -1;
       nsp = ctx.module.node_spans[nid] else #outOfBounds -> span;
-      match c.module.nodes[nid] {
-        #outOfBounds -> {},
+      (c_n, b_n, e_n) = match c.module.nodes[nid] {
+        #outOfBounds -> (c, binds, err),
         nd -> match nd.kind {
-          #returnNode -> {},
+          #returnNode -> (c, binds, err),
           _ -> match lower_node_term(c, nid, nd, reg_terms, nsp) {
-            #err(e) -> {
-              err' = #some(e);
-            },
+            #err(e) -> (c, binds, #some(e)),
             #ok(pair) -> {
               (ca, t) = pair;
               ev: [ValueId] = [];
               outs: [ValueId] = match zir_node_outputs(c.module, nid) { #none -> ev, #some(xs) -> xs };
-              c' = ca;
-              binds' = if outs.len == 0 then binds else binds.push(
-                (val_sym(outs[0] else #outOfBounds -> 0), t),
-              );
+              b1 = if outs.len == 0 then binds else binds.push((val_sym(outs[0] else #outOfBounds -> 0), t));
+              (ca, b1, err)
             },
           },
         },
       };
+      c' = c_n;
+      binds' = b_n;
+      err' = e_n;
     };
     match built.err {
       #some(e) -> #err(e),
@@ -336,15 +337,12 @@ local build_func_call_graph(module: ZirModule) -> DiGraph {
       #outOfBounds -> b,
       fdef -> {
         callees = collect_func_direct_callees(module, fdef.body);
+        u = NodeId(raw: fid);
         loop j {
           initial .bb = b;
           while j < callees.len;
           cal = callees[j] else #outOfBounds -> -1;
-          bb' = if cal >= 0 && cal < fc then digraph_builder_add_edge(
-            bb,
-            NodeId(raw: fid),
-            NodeId(raw: cal),
-          ) else bb;
+          bb' = if cal >= 0 && cal < fc then digraph_builder_add_edge(bb, u, NodeId(raw: cal)) else bb;
         }.bb
       },
     };
@@ -418,11 +416,7 @@ local build_oracle_entry(ctx: ZirKernelCtx, module: ZirModule, pre: [KernelPream
       reg -> if reg.params.len > 0 { (ctx, #none) } else {
         (c1, ev) = zk_var(ctx, func_sym(efid), fdef.span);
         (c2, call_t) = zk_alloc(c1, #app(ev, []), fdef.span);
-        pairs = loop i {
-          initial .acc: [(SymId, TermId)] = [];
-          while i < pre.len;
-          acc' = match pre[i] { #outOfBounds -> acc, pe -> acc.push((pe.sym, pe.value)) };
-        }.acc;
+        pairs = [for pe in pre { (pe.sym, pe.value) }];
         zk_wrap_lets(c2, pairs, call_t, fdef.span)
       },
     },
@@ -454,12 +448,10 @@ zir_module_to_kernel_oracle(module: ZirModule, _interner: StringInterner) -> #ok
         while e is #none && j < comp.len;
         u = comp[j] else #outOfBounds -> NodeId(raw: -1);
         fid = u.raw;
-        match module.funcs[fid] {
-          #outOfBounds -> {},
+        (c1, p1, f1, d1, e1) = match module.funcs[fid] {
+          #outOfBounds -> (c, p, f, d, e),
           fdef -> match lower_func_body(c, fid) {
-            #err(le) -> {
-              e' = #some(le);
-            },
+            #err(le) -> (c, p, f, d, #some(le)),
             #ok(res) -> {
               (ca, ps, body) = res;
               (cb, lam0) = zk_alloc(ca, #lambda(ps, body), fdef.span);
@@ -470,17 +462,23 @@ zir_module_to_kernel_oracle(module: ZirModule, _interner: StringInterner) -> #ok
                 hit' = (succs[k] else #outOfBounds -> NodeId(raw: -1)).raw == fid;
               }.hit;
               fsym = func_sym(fid);
-              (cc, fn_t) = if self_rec then wrap_z_combinator(cb, fsym, lam0, ps.len, fdef.span) else (
-                cb,
-                lam0,
-              );
-              c' = cc;
-              p' = p.push(KernelPreambleEntry(sym: fsym, value: fn_t));
-              f' = f.push(KernelFuncEntry(surface_name: fdef.name, def_id: DefId(raw: fid), synth_sym: fsym));
-              d' = d.set(fid, fn_t);
+              pair = if self_rec then wrap_z_combinator(cb, fsym, lam0, ps.len, fdef.span) else (cb, lam0);
+              (cc, fn_t) = pair;
+              (
+                cc,
+                p.push(KernelPreambleEntry(sym: fsym, value: fn_t)),
+                f.push(KernelFuncEntry(surface_name: fdef.name, def_id: DefId(raw: fid), synth_sym: fsym)),
+                d.set(fid, fn_t),
+                e,
+              )
             },
           },
         };
+        c' = c1;
+        p' = p1;
+        f' = f1;
+        d' = d1;
+        e' = e1;
       };
       ctx' = sub.c;
       pre' = sub.p;

@@ -41,24 +41,24 @@ sibling_scan(xs: [int]) -> [int] = xs.scan(0, (a, x) -> a + x);
 sibling_atom(n: int) -> Utf8String = show(#tag(n));
 
 coll_suite() -> (int, int, int, int, bool, f64, f64, f64, f64, f64, [int], [int], [int], Utf8String) = {
-    local xs = [12, 6, 3, 10];
-    local cancel = [10000000000000000.0, 1.0, -10000000000000000.0, 1.0];
-    local extreme = [1.0e308, 1.0e-308, -1.0e308, 1.0e-308];
-    local empty_f: [f64] = [];
-    local tup_red = [(1, 10), (2, 20), (3, 30)] >< ((a, b) => (a[0] + b[0], a[1] + b[1])) else #empty -> (0, 0);
-    local sc_inc = [1, 2, 3, 4].scan(0, (a, x) -> a + x);
-    local sc_exc = [1, 2, 3, 4].scanExclusive(0, (a, x) -> a + x);
-    local sc_par = [1, 2, 3].scan(0, (a, x) -> 2 * a + x, #parallel);
-    local filt_a = [1, 2, 3, 4].where(x -> x > 2);
-    local filt_m = Map((1, 10), (2, 20)).where((k, v) -> k + v > 15);
-    local m_has = if (1 in Map((1, 10), (2, 20))) && (3 in Set(2, 3, 5)) && (2 in (1..<5)) { 1 } else { 0 };
-    local pb = (true &&& true) && !(true &&& false) && (false ||| true);
-    local folds = sum_i(xs) + sum_i([]) + ((1..=5) >< (+))
+    xs = [12, 6, 3, 10];
+    cancel = [10000000000000000.0, 1.0, -10000000000000000.0, 1.0];
+    extreme = [1.0e308, 1.0e-308, -1.0e308, 1.0e-308];
+    empty_f: [f64] = [];
+    tup_red = [(1, 10), (2, 20), (3, 30)] >< ((a, b) -> (a[0] + b[0], a[1] + b[1])) else #empty -> (0, 0);
+    sc_inc = [1, 2, 3, 4].scan(0, (a, x) -> a + x);
+    sc_exc = [1, 2, 3, 4].scanExclusive(0, (a, x) -> a + x);
+    sc_par = [1, 2, 3].scan(0, (a, x) -> 2 * a + x, #parallel);
+    filt_a = [1, 2, 3, 4].where(x -> x > 2);
+    filt_m = Map((1, 10), (2, 20)).where((k, v) -> k + v > 15);
+    m_has = if (1 in Map((1, 10), (2, 20))) && (3 in Set(2, 3, 5)) && (2 in (1..<5)) then 1 else 0;
+    pb = (true &&& true) && !(true &&& false) && (false ||| true);
+    folds = sum_i(xs) + sum_i([]) + ((1..=5) >< (+))
         + (Set(2, 3, 5) >< (+) else #empty -> 0)
         + (Map((1, 4), (2, 6)) >< (+) else #empty -> 0);
-    local bits = band_i(xs) + bor_i(xs) + bxor_i(xs) + mul_i([2, 3, 4]);
-    local extrema = min_i(xs) + min_i([]) + max_i(xs) + tup_red[0] + tup_red[1];
-    local extras = unwrap_ok(#ok(42)) + unwrap_ok(#none) + m_has + (filt_a[2] else #notFound -> 0) + (filt_m[2] else #notFound -> 0);
+    bits = band_i(xs) + bor_i(xs) + bxor_i(xs) + mul_i([2, 3, 4]);
+    extrema = min_i(xs) + min_i([]) + max_i(xs) + tup_red[0] + tup_red[1];
+    extras = unwrap_ok(#ok(42)) + unwrap_ok(#none) + m_has + (filt_a[2] else #notFound -> 0) + (filt_m[2] else #notFound -> 0);
     (
         folds, bits, extrema, extras,
         pb && all_b([true, true]) && !all_b([true, false]) && any_b([false, true]) && !any_b([false]),
@@ -254,7 +254,7 @@ fn zir_to_kernel_coll_covers_par_fold_identities_remaps_atoms_and_fail_closed() 
     b.set_region_results(r_id, &[id_tup])?;
     b.set_entry(f_id);
 
-    let (f_ex, r_ex, _) = b.begin_function(interner.intern("coll_extras"), &[], true, sp)?;
+    let (_f_ex, r_ex, _) = b.begin_function(interner.intern("coll_extras"), &[], true, sp)?;
     let (s_bare, s_pair) = (interner.intern("bare"), interner.intern("pair"));
     let (_, c1) = b.emit_const(r_ex, ConstVal::Int(Int::from(3)), int_f.clone(), sp)?;
     let (_, c2) = b.emit_const(r_ex, ConstVal::Int(Int::from(4)), int_f.clone(), sp)?;

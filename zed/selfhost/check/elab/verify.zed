@@ -225,7 +225,9 @@ local remap_zir_oracle_defs(kernel: KernelOracle, func_ids: Map(int, FuncId)) ->
     initial .dt: Map(int, TermId) = Map();
     while i < kernel.functions.len;
     match kernel.functions[i] {
-      #outOfBounds -> {},
+      #outOfBounds -> {
+        fns' = fns;
+      },
       entry -> {
         old_raw = entry.def_id.raw;
         target_raw = by_fid.get(old_raw) else #notFound -> old_raw;

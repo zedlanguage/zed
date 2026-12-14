@@ -335,7 +335,7 @@ lower_else_handle(
     c' = cn;
     acc' = an;
   };
-  (c_def, arms_def) = match default_arm {
+  def_res: (ZirKernelCtx, [MatchArm]) = match default_arm {
     #none -> (built.c, built.acc),
     #some(drid) -> {
       (ar1, pa) = pat_alloc(built.c.arena, #anyAtom(#none));
@@ -343,6 +343,8 @@ lower_else_handle(
       (built.c with { arena = ar1 }, built.acc.push(MatchArm(pattern: pa, body: dt)))
     },
   };
+  c_def = def_res[0];
+  arms_def: [MatchArm] = def_res[1];
   (c1, ok_sym) = zk_fresh_sym(c_def);
   (ar2, pb) = pat_alloc(c1.arena, #bind(ok_sym));
   (c2, ok_v) = zk_var(c1 with { arena = ar2 }, ok_sym, span);
