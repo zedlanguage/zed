@@ -7,7 +7,10 @@ use crate::builder::ModuleBuilder;
 use crate::frames::FrameWindowPlan;
 use crate::ir::{ConstVal, FuncId, NodeKind, ValueId, ValueOrigin, ZirModule};
 use crate::patch::{PatchPlan, SplicePlan};
+use zed_intern::Interner;
+
 use crate::patch_dynamic::DynamicPatchSpec;
+use crate::patch_hash::compute_patch_plan_digest;
 use crate::stream_ir::StreamPlan;
 use crate::theta::ThetaLoopPlan;
 
@@ -114,6 +117,7 @@ pub fn copy_attached_plans(
                 if let Some(remapped) = remap_dynamic_spec_opt(spec, &map_val, &map_func) {
                     let mut cloned = plan.clone();
                     cloned.dynamic_delta = Some(remapped);
+                    cloned.digest = compute_patch_plan_digest(&cloned, &Interner::new());
                     dst.patch_plans.push(cloned);
                 }
             }
@@ -126,6 +130,8 @@ pub fn copy_attached_plans(
                 if let Some(remapped) = remap_dynamic_spec_opt(spec, &map_val, &map_func) {
                     let mut cloned = plan.clone();
                     cloned.inner.dynamic_delta = Some(remapped);
+                    cloned.inner.digest =
+                        compute_patch_plan_digest(&cloned.inner, &Interner::new());
                     dst.splice_plans.push(cloned);
                 }
             }

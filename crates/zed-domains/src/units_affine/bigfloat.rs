@@ -50,7 +50,7 @@ impl BigFloat {
     }
 
     fn from_i64(v: i64) -> Self {
-        Self::from_parts(v < 0, Int::from(v.saturating_abs()), 0)
+        Self::from_parts(v < 0, Int::from(v.unsigned_abs()), 0)
     }
 
     pub(crate) fn from_rat(r: &Rat) -> Self {
@@ -325,17 +325,30 @@ impl BigFloat {
         if self.top_exp() >= 63 {
             return if self.neg { i64::MIN } else { i64::MAX };
         }
-        if self.exp >= 0 {
-            let shifted = mul_pow2(&self.mant, self.exp as u32);
-            let v = shifted.as_small().unwrap_or(i64::MAX);
-            return if self.neg { -v } else { v };
+        let mag = if self.exp >= 0 {
+            mul_pow2(&self.mant, self.exp as u32)
+        } else {
+            let s = (-self.exp) as u32;
+            let half = mul_pow2(&Int::one(), s - 1);
+            let div = mul_pow2(&Int::one(), s);
+            self.mant.add(&half).div_euclid(&div).unwrap_or(Int::zero())
+        };
+        match mag.as_small() {
+            Some(v) => {
+                if self.neg {
+                    -v
+                } else {
+                    v
+                }
+            }
+            None => {
+                if self.neg {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }
+            }
         }
-        let s = (-self.exp) as u32;
-        let half = mul_pow2(&Int::one(), s - 1);
-        let div = mul_pow2(&Int::one(), s);
-        let mag = self.mant.add(&half).div_euclid(&div).unwrap_or(Int::zero());
-        let v = mag.as_small().unwrap_or(0);
-        if self.neg { -v } else { v }
     }
 
     fn to_exact_rat(&self) -> Rat {
@@ -458,40 +471,17 @@ mod tests {
 
     #[test]
     fn bigfloat_round_to_i64_handles_non_negative_and_overflow_exponents() {
-        let pos_zero_exp = BigFloat {
-            neg: false,
-            mant: Int::from(5),
-            exp: 0,
-        };
-        assert_eq!(pos_zero_exp.round_to_i64(), 5);
-
-        let neg_pos_exp = BigFloat {
-            neg: true,
-            mant: Int::from(3),
-            exp: 2,
-        };
-        assert_eq!(neg_pos_exp.round_to_i64(), -12);
-
-        let neg_frac = BigFloat {
-            neg: true,
-            mant: Int::from(7),
-            exp: -1,
-        };
-        assert_eq!(neg_frac.round_to_i64(), -4);
-
-        let huge_pos = BigFloat {
-            neg: false,
-            mant: Int::one(),
-            exp: 1000,
-        };
-        assert_eq!(huge_pos.round_to_i64(), i64::MAX);
-
-        let huge_neg = BigFloat {
-            neg: true,
-            mant: Int::one(),
-            exp: 63,
-        };
-        assert_eq!(huge_neg.round_to_i64(), i64::MIN);
+        let bf = |neg, mant, exp| BigFloat { neg, mant, exp };
+        assert_eq!(bf(false, Int::from(5), 0).round_to_i64(), 5);
+        assert_eq!(bf(true, Int::from(3), 2).round_to_i64(), -12);
+        assert_eq!(bf(true, Int::from(7), -1).round_to_i64(), -4);
+        assert_eq!(bf(false, Int::one(), 1000).round_to_i64(), i64::MAX);
+        assert_eq!(bf(true, Int::one(), 63).round_to_i64(), i64::MIN);
         assert_eq!(BigFloat::zero().round_to_i64(), 0);
+        let edge_m = Int::from(u128::from(u64::MAX));
+        assert_eq!(bf(false, edge_m.clone(), -1).round_to_i64(), i64::MAX);
+        assert_eq!(bf(true, edge_m, -1).round_to_i64(), i64::MIN);
+        let bf_min = BigFloat::from_i64(i64::MIN);
+        assert!(bf_min.neg && bf_min.mant == Int::from(1u128 << 63) && bf_min.exp == 0);
     }
 }

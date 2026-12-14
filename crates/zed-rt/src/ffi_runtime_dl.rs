@@ -325,8 +325,11 @@ pub unsafe extern "C" fn zed_rt_export_invoke(
         return 1;
     }
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let raw_args = if args_len == 0 || args_ptr.is_null() {
+    let max_args = (isize::MAX as usize) / std::mem::size_of::<ExportInvokeArg>();
+    let raw_args = if args_len == 0 {
         &[]
+    } else if args_ptr.is_null() || args_len > max_args {
+        return 1;
     } else {
         // SAFETY: Caller passes `args_len` initialized `ExportInvokeArg` records.
         unsafe { std::slice::from_raw_parts(args_ptr, args_len) }
@@ -377,6 +380,17 @@ pub unsafe extern "C" fn zed_rt_export_invoke(
     rc
 }
 
+fn marshal_scalar_arg(t: u64, payload: u64) -> Option<Word> {
+    match t {
+        tag::UNIT if payload == 0 => Some(Word::unit()),
+        tag::BOOL if payload <= 1 => Some(Word::bool(payload != 0)),
+        tag::INT => Some(Word::int(payload as i64)),
+        tag::F64 => Some(Word::f64(f64::from_bits(payload))),
+        tag::ATOM => u32::try_from(payload).ok().map(Word::atom),
+        _ => None,
+    }
+}
+
 #[expect(
     unsafe_code,
     reason = "marshaling validated C-ABI export arguments into scoped RtContext heap"
@@ -385,15 +399,21 @@ fn marshal_export_args(ctx: &mut RtContext, raw_args: &[ExportInvokeArg]) -> Opt
     let mut words = Vec::with_capacity(raw_args.len());
     for arg in raw_args {
         let w = match arg.kind {
-            0 => Word {
-                tag: arg.a,
-                payload: arg.b,
-            },
+            0 => {
+                let Some(sw) = marshal_scalar_arg(arg.a, arg.b) else {
+                    release_temp_words(ctx, &words);
+                    return None;
+                };
+                sw
+            }
             1 => {
-                let bytes = if arg.b == 0 || arg.a == 0 {
+                let bytes = if arg.b == 0 {
                     &[]
+                } else if arg.a == 0 || arg.b > isize::MAX as u64 {
+                    release_temp_words(ctx, &words);
+                    return None;
                 } else {
-                    // SAFETY: C wrapper validated non-null UTF-8 slice of length `arg.b`.
+                    // SAFETY: Non-null pointer and length within `isize::MAX`.
                     unsafe {
                         std::slice::from_raw_parts(arg.a as usize as *const u8, arg.b as usize)
                     }
