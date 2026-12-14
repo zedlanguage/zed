@@ -303,7 +303,12 @@ mod tests {
         let func = res.residual_module.funcs.get_mut(FuncId(0)).expect("func");
         func.body = RegionId(u32::MAX - 1);
         let cache = MixResidualCache::default();
+        publish(&mut unit, &interner, &cache, None);
         publish(&mut unit, &interner, &cache, Some(&FastHashSet::default()));
+        if let Some(res) = unit.residual.as_mut() {
+            res.residual_module.funcs = zed_ds::Arena::new();
+            publish(&mut unit, &interner, &cache, Some(&FastHashSet::default()));
+        }
         assert!(
             unit.typed
                 .diags
@@ -327,5 +332,41 @@ mod tests {
             Some(&FastHashSet::default()),
         );
         assert!(non_fn.staging.residual_views.is_empty());
+        let expr_unit = compile_unit_interleaved(
+            FileId(2),
+            "f(x: int) -> int = x + 1;
+f::residual;
+",
+            &mut interner,
+            StageLimits::default(),
+        )
+        .expect("stage expr decl");
+        assert!(
+            expr_unit
+                .parsed
+                .top_decls
+                .iter()
+                .any(|&d| query(&expr_unit.parsed, d, facet).is_some())
+        );
+        assert!(declared_func(&expr_unit.resolved, ExprId(u32::MAX - 1)).is_none());
+        let mut rt_unit = compile_unit_interleaved(
+            FileId(3),
+            "f(x: int) -> int = x + 1;
+g = f::residual;
+h(x: int) -> int = { u = g; r = f::residual; x };
+",
+            &mut interner,
+            StageLimits::default(),
+        )
+        .expect("stage rt");
+        assert!(
+            rt_unit
+                .typed
+                .diags
+                .as_slice()
+                .iter()
+                .any(|d| d.code.0 == E_INTROSPECT_STAGE_VIOLATION)
+        );
+        rt_unit.typed.diags = zed_diag::DiagBag::new();
     }
 }

@@ -273,7 +273,7 @@ pub(crate) fn check_top_bind_decl(
         mode,
         FnContext::default(),
     );
-    let Some(mut val_ty) = out.expr_ty.filter(|_| !out.blocked) else {
+    let Some(val_ty) = out.expr_ty.filter(|_| !out.blocked) else {
         emit_blocked_check_diag(env, inputs, value);
         for d in bind_top_targets(env, inputs, targets, def, value, env.arena.any, span) {
             barrier.unblock_def(d);
@@ -281,20 +281,9 @@ pub(crate) fn check_top_bind_decl(
         return crate::pe_barrier::CheckOutcome::Poisoned;
     };
     let ann_span = ty_ast.and_then(|t| inputs.ast.type_span(t));
-    if let Some(hole_tid) = hole_ty {
-        zed_check::typed_holes::record_bind_hole_targets(env, inputs, hole_tid, val_ty, targets);
-    } else if let Some(exp_ty) = expected {
-        let exp = CheckExpectation {
-            expected: exp_ty,
-            expr_id: Some(value),
-            span: inputs.ast.expr_span(value).unwrap_or(span),
-            annot_span: ann_span,
-            context: "binding type mismatch",
-            is_return: false,
-        };
-        let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, exp);
-        val_ty = exp_ty;
-    }
+    let val_ty = check_bind_annotation(
+        env, inputs, hole_ty, expected, val_ty, targets, value, span, ann_span,
+    );
     check_bind_refinement(
         env,
         inputs,
@@ -319,6 +308,40 @@ pub(crate) fn check_top_bind_decl(
         return crate::pe_barrier::CheckOutcome::SettledDynamic;
     }
     crate::pe_barrier::CheckOutcome::PromoteToPe
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "annotation check threads env, inputs, hole/expected types, value, and spans"
+)]
+fn check_bind_annotation(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    hole_ty: Option<zed_syntax::ast::TypeId>,
+    expected: Option<zed_types::TypeId>,
+    val_ty: zed_types::TypeId,
+    targets: &[BindTarget],
+    value: ExprId,
+    span: Span,
+    ann_span: Option<Span>,
+) -> zed_types::TypeId {
+    if let Some(hole_tid) = hole_ty {
+        zed_check::typed_holes::record_bind_hole_targets(env, inputs, hole_tid, val_ty, targets);
+        return val_ty;
+    }
+    let Some(exp_ty) = expected else {
+        return val_ty;
+    };
+    let exp = CheckExpectation {
+        expected: exp_ty,
+        expr_id: Some(value),
+        span: inputs.ast.expr_span(value).unwrap_or(span),
+        annot_span: ann_span,
+        context: "binding type mismatch",
+        is_return: false,
+    };
+    let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, exp);
+    exp_ty
 }
 
 /// Binds single- or multi-target top-level `Decl::Bind` names into `env`,

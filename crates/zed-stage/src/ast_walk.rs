@@ -344,4 +344,38 @@ f(w: int, a: int, bound_arg: int) {
             );
         }
     }
+
+    #[test]
+    fn push_expr_children_covers_remap_and_empty_display() {
+        use zed_span::Span;
+        use zed_syntax::ast::{AstArena, DisplayExpr, Expr, RemapClause};
+        let mut arena = AstArena::new();
+        let sp = Span::synthetic();
+        let base = arena.alloc_expr(Expr::Bool(true), sp);
+        let val = arena.alloc_expr(Expr::Bool(false), sp);
+        let remap = arena.alloc_expr(
+            Expr::Remap(RemapClause {
+                source: base,
+                key_binders: Vec::new(),
+                input_tupled: false,
+                val_binder: zed_syntax::ast::RemapBinder {
+                    name: None,
+                    span: sp,
+                },
+                out_keys: Vec::new(),
+                output_tupled: false,
+                val_label: None,
+                out_val: val,
+                reducer: None,
+            }),
+            sp,
+        );
+        let disp = arena.alloc_expr(Expr::Display(DisplayExpr::Empty), sp);
+        let mut stack = Vec::new();
+        push_expr_children(&arena, remap, &mut stack);
+        assert!(stack.contains(&base) && stack.contains(&val));
+        stack.clear();
+        push_expr_children(&arena, disp, &mut stack);
+        assert!(stack.is_empty());
+    }
 }

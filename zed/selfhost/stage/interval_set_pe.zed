@@ -34,6 +34,7 @@ import zir.ir.{
   zir_edge_fact,
   zir_else_arms,
   zir_has_attached_plans,
+  zir_is_cryptosafe_func,
   zir_node_inputs,
   zir_node_outputs,
   zir_region_pool_slice,
@@ -58,8 +59,10 @@ fold_static_interval_sets(m: ZirModule) -> #ok((ZirModule, int)) | #err(ZirError
   st2 = loop fid {
     initial .st = st1;
     while fid < m.funcs.len;
-    body = (m.funcs[fid] else #outOfBounds -> def_f).body;
-    st' = analyze_region_tree(m, st, body);
+    if !zir_is_cryptosafe_func(m, fid) {
+      body = (m.funcs[fid] else #outOfBounds -> def_f).body;
+      st' = analyze_region_tree(m, st, body);
+    };
   }.st;
   if st2.rewrites.len == 0 { #ok((m, 0)) } else {
     count = st2.rewrites.len;
@@ -88,7 +91,7 @@ local compute_static_fn_interval_sets(m: ZirModule, st0: FoldState) -> FoldState
       initial .s = st;
       initial .ch = false;
       while fid < m.funcs.len;
-      if !s.fn_sets.contains(fid) {
+      if !s.fn_sets.contains(fid) && !zir_is_cryptosafe_func(m, fid) {
         body = (m.funcs[fid] else #outOfBounds -> def_f).body;
         if body >= 0 && body < m.regions.len {
           reg = m.regions[body] else #outOfBounds -> def_reg;

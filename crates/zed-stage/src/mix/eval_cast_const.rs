@@ -298,4 +298,79 @@ mod tests {
         assert!(is_pure_non_trapping_cast_or_str_op(PrimOp::StrTrim));
         assert!(!is_pure_non_trapping_cast_or_str_op(PrimOp::CastToInt));
     }
+
+    #[test]
+    fn fold_cast_float_format_covers_carriers_and_edge_cases() {
+        let ev2 = |a, b| try_eval_cast_or_str_ext(PrimOp::CastFloatFormat, &[a, b], 1024);
+        assert!(
+            try_eval_cast_or_str_ext(
+                PrimOp::CastFloatFormat,
+                &[ConstVal::Int(Int::from(1))],
+                1024
+            )
+            .is_none()
+        );
+        let tag_f16 = ConstVal::Int(Int::from(0));
+        assert!(matches!(
+            ev2(ConstVal::F64(CanonF64::new(1.5)), tag_f16.clone()),
+            Some(KernelPrimOutcome::Evaluated {
+                value: ConstVal::F64(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            ev2(ConstVal::F32(CanonF32::new(2.5)), tag_f16.clone()),
+            Some(KernelPrimOutcome::Evaluated {
+                value: ConstVal::F64(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            ev2(ConstVal::Int(Int::from(3)), tag_f16.clone()),
+            Some(KernelPrimOutcome::Evaluated {
+                value: ConstVal::F64(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            ev2(
+                ConstVal::Rat(Rat::new(Int::from(1), Int::from(2)).unwrap()),
+                tag_f16.clone()
+            ),
+            Some(KernelPrimOutcome::Evaluated {
+                value: ConstVal::F64(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            ev2(ConstVal::Bool(true), tag_f16.clone()),
+            Some(KernelPrimOutcome::Residualize)
+        ));
+        assert!(matches!(
+            ev2(ConstVal::Atom(SymId(1)), tag_f16.clone()),
+            Some(KernelPrimOutcome::Residualize)
+        ));
+        assert!(matches!(
+            ev2(ConstVal::F64(CanonF64::new(1.0)), ConstVal::Atom(SymId(1))),
+            Some(KernelPrimOutcome::Residualize)
+        ));
+        assert!(matches!(
+            ev2(ConstVal::F64(CanonF64::new(1.0)), ConstVal::Bool(false)),
+            Some(KernelPrimOutcome::Residualize)
+        ));
+        assert!(matches!(
+            ev2(
+                ConstVal::F64(CanonF64::new(1.0)),
+                ConstVal::Int(Int::from(-1))
+            ),
+            Some(KernelPrimOutcome::Residualize)
+        ));
+        assert!(matches!(
+            ev2(
+                ConstVal::F64(CanonF64::new(1.0)),
+                ConstVal::Int(Int::from(255))
+            ),
+            Some(KernelPrimOutcome::Residualize)
+        ));
+    }
 }

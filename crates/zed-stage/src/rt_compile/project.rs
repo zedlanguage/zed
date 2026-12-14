@@ -413,3 +413,75 @@ const fn has_specialization_progress(stats: &MixStats) -> bool {
         || stats.tricks_applied > 0
         || stats.erased_proof_nodes > 0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_budget_fallback, compute_surviving_params};
+    use crate::SpecArg;
+    use crate::bta::{BtaSeeds, analyze_bta};
+    use crate::mix::MixError;
+    use crate::rt_compile::FallbackPolicy;
+    use crate::spec::SpecMask;
+    use zed_intern::SymId;
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, FuncId, ModuleBuilder, NodeId, ParamSpec, RegionKind, ZirType};
+
+    #[test]
+    fn surviving_params_respects_spec_mask_and_empty_args() {
+        let mut mb = ModuleBuilder::new();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let (rid, params) = mb
+            .create_region(
+                RegionKind::Function,
+                &[
+                    ParamSpec {
+                        name: None,
+                        fact: int_f.clone(),
+                    },
+                    ParamSpec {
+                        name: None,
+                        fact: int_f,
+                    },
+                ],
+            )
+            .unwrap();
+        mb.set_region_results(rid, &[params[0]]).unwrap();
+        let fid = mb
+            .add_function(SymId(1), rid, false, Span::synthetic())
+            .unwrap();
+        let module = mb.finish();
+        let mut seeds = BtaSeeds::default();
+        let mask = SpecMask::from_indices(2, vec![0]);
+        seeds.spec_masks.insert(fid, mask);
+        let bta = analyze_bta(
+            &module,
+            &seeds,
+            &zed_intern::Interner::new(),
+            crate::bta::BtaConfig::default(),
+        )
+        .unwrap();
+        assert!(compute_surviving_params(&module, Some(FuncId(99)), &[], &bta, &seeds).is_empty());
+        assert_eq!(
+            compute_surviving_params(&module, Some(fid), &[], &bta, &seeds),
+            vec![0, 1]
+        );
+        let args = vec![
+            SpecArg::Const(zed_zir::ConstVal::Int(zed_num::Int::from(7))),
+            SpecArg::Const(zed_zir::ConstVal::Int(zed_num::Int::from(9))),
+        ];
+        assert_eq!(
+            compute_surviving_params(&module, Some(fid), &args, &bta, &seeds),
+            vec![1]
+        );
+        assert!(
+            classify_budget_fallback(
+                &MixError::UnresolvedHintGuard {
+                    node: NodeId(0),
+                    func: fid
+                },
+                FallbackPolicy::AllowInterpreterFallback,
+            )
+            .is_none()
+        );
+    }
+}

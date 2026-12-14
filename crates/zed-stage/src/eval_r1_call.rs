@@ -11,8 +11,9 @@ use zed_zir::ConstVal;
 
 use crate::eval_memo::CallMemo;
 use crate::eval_ops::{ScopeFrames, const_val_mem_bytes, match_call_args_partial};
-use crate::eval_r1::{EvalBudget, EvalCtx, EvalStep, ResidualReason, push_val};
-use crate::eval_r1_kernel::eval_prelude_metered;
+use crate::eval_r1::{
+    EvalBudget, EvalCtx, EvalStep, ResidualReason, push_val, try_eval_prelude_call,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AtomParamFit {
@@ -120,22 +121,8 @@ pub(crate) fn finish_eval_call(
     else {
         return Err(ResidualReason::NonStaticOperand);
     };
-    if let Some(info) = ctx.resolved.defs.get(*def_id)
-        && matches!(info.kind, DefKind::Prelude { is_func: true })
-        && let Some(name) = ctx.interner.resolve(info.name)
-    {
-        if ast_args.iter().any(|a| a.label.is_some()) {
-            return Err(ResidualReason::NonStaticOperand);
-        }
-        let out = eval_prelude_metered(
-            name,
-            &args,
-            Some(ctx.interner),
-            ctx.atoms,
-            budget.remaining_kernel_limits(),
-            budget.max_pow_bits(),
-        )?;
-        return push_val(out, vals, budget);
+    if let Some(res) = try_eval_prelude_call(ctx, *def_id, ast_args, &args, vals, budget) {
+        return res;
     }
     let Some((decl_id, param_names, body)) = ctx.pure_fns.funcs.get(def_id) else {
         return Err(ResidualReason::Impure);

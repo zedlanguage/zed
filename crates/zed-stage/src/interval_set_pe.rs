@@ -85,7 +85,10 @@ impl<'a> FoldState<'a> {
 pub fn fold_static_interval_sets(mut module: ZirModule) -> Result<(ZirModule, usize), ZirError> {
     let mut st = FoldState::new(&module);
     compute_static_fn_interval_sets(&mut st);
-    for (_, fdef) in module.funcs.iter_enumerated() {
+    for (fid, fdef) in module.funcs.iter_enumerated() {
+        if module.is_cryptosafe_func(fid) {
+            continue;
+        }
         analyze_region_tree(&mut st, fdef.body);
     }
     if st.rewrites.is_empty() {
@@ -112,7 +115,7 @@ fn compute_static_fn_interval_sets(st: &mut FoldState<'_>) {
     for _ in 0..max_rounds {
         let mut changed = false;
         for (fid, fdef) in module.funcs.iter_enumerated() {
-            if st.fn_sets.contains_key(&fid) {
+            if st.fn_sets.contains_key(&fid) || module.is_cryptosafe_func(fid) {
                 continue;
             }
             let Some(reg) = module.regions.get(fdef.body) else {

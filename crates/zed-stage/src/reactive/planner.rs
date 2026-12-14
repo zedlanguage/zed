@@ -148,11 +148,9 @@ fn decide_rules_1_to_3_or_stage_memo(
     if let Some(ceiling) = check_axis4_ceilings(nid, node.kind, stratum, lat) {
         return ceiling;
     }
-
     let c_eval = lat.node_costs[nid.index()];
     let s_val = estimate_value_bytes(module, nid);
     let s_code = estimate_code_bytes(node.kind);
-
     let is_untrusted = lat.node_untrusted[nid.index()];
     if stratum == ChangeStratum::Static {
         if is_untrusted && profile.max_untrusted_entries == 0 {

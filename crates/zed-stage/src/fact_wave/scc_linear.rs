@@ -217,3 +217,33 @@ pub(crate) fn tick_work(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::solve_scc_facts_linear;
+    use zed_check::effects::FactSummary;
+    use zed_intern::SymId;
+
+    #[test]
+    fn solve_scc_facts_linear_handles_empty_and_mixed_sanitizer_scc() {
+        assert!(solve_scc_facts_linear(&[], &[], &[], &[]).is_empty());
+        let mut f0 = FactSummary::empty();
+        f0.taints.push(SymId(1));
+        let mut f1 = FactSummary::empty();
+        f1.taints.push(SymId(2));
+        let mut f2 = FactSummary::empty();
+        f2.taints.push(SymId(3));
+        let mut ext1 = FactSummary::empty();
+        ext1.taints.push(SymId(4));
+        let locals = vec![f0, f1, f2];
+        let clears = vec![true, false, false];
+        // 0 (sanitizer) -> 1 -> 2 -> 0; plus 1 -> 2 non-sanitizer edge
+        let intra = vec![vec![1], vec![2], vec![0]];
+        let exts = vec![FactSummary::empty(), ext1, FactSummary::empty()];
+        let out = solve_scc_facts_linear(&locals, &clears, &intra, &exts);
+        assert_eq!(out.len(), 3);
+        assert!(out[0].taints.is_empty());
+        assert_eq!(out[1].taints, vec![SymId(2), SymId(3), SymId(4)]);
+        assert_eq!(out[2].taints, vec![SymId(3)]);
+    }
+}
