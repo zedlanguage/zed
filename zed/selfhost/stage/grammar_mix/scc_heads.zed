@@ -61,42 +61,56 @@ local scc_heap_push(heap: [SccHeapEntry], item: SccHeapEntry) -> [SccHeapEntry] 
   }.h
 }
 
-/// Pops the maximum [SccHeapEntry] from binary max-heap [heap] in `O(log V)` with `RC=1` in-place swaps.
-local scc_heap_pop(heap: [SccHeapEntry]) -> ([SccHeapEntry], SccHeapEntry | #none) {
+/// Sifts element at [start] down in binary max-heap [h0] of length [n] (`RC=1` in-place swaps).
+local scc_heap_sift_down(h0: [SccHeapEntry], start: int, n: int) -> [SccHeapEntry] {
   def_e = SccHeapEntry(k0: 0, k1: 0, deg: 0, k3: 0, tie: 0, u: 0);
-  match heap.pop() {
-    #empty -> ([], #none),
-    (rest, last) -> if rest.len == 0 { ([], last) } else {
-      root = rest[0] else #outOfBounds -> def_e;
-      h0 = set_scc_heap(rest, 0, last);
-      n = h0.len;
-      h_fin = loop {
-        initial .h = h0;
-        initial idx = 0;
-        initial done = false;
-        while !done;
-        l = idx * 2 + 1;
-        if l >= n {
-          done' = true;
-        } else {
-          r = l + 1;
-          lv = h[l] else #outOfBounds -> def_e;
-          rv = if r < n then (h[r] else #outOfBounds -> def_e) else lv;
-          big = if r < n && heap_entry_gt(rv, lv) then r else l;
-          bv = h[big] else #outOfBounds -> def_e;
-          cv = h[idx] else #outOfBounds -> def_e;
-          if heap_entry_gt(bv, cv) {
-            h' = set_scc_heap(set_scc_heap(h, idx, bv), big, cv);
-            idx' = big;
-          } else {
-            done' = true;
-          };
-        };
-      }.h;
-      (h_fin, root)
-    },
+  loop {
+    initial .h = h0;
+    initial idx = start;
+    initial done = false;
+    while !done;
+    l = idx * 2 + 1;
+    if l >= n {
+      done' = true;
+    } else {
+      r = l + 1;
+      lv = h[l] else #outOfBounds -> def_e;
+      rv = if r < n then (h[r] else #outOfBounds -> def_e) else lv;
+      big = if r < n && heap_entry_gt(rv, lv) then r else l;
+      bv = h[big] else #outOfBounds -> def_e;
+      cv = h[idx] else #outOfBounds -> def_e;
+      if heap_entry_gt(bv, cv) {
+        h' = set_scc_heap(set_scc_heap(h, idx, bv), big, cv);
+        idx' = big;
+      } else {
+        done' = true;
+      };
+    };
+  }.h
+}
+
+/// Builds a binary max-heap in strictly `O(n)` time via Floyd's bottom-up heapify (`RC=1` in-place).
+local scc_heapify(h0: [SccHeapEntry]) -> [SccHeapEntry] {
+  n = h0.len;
+  if n <= 1 { h0 } else {
+    loop {
+      initial .h = h0;
+      initial idx = n div 2 - 1;
+      while idx >= 0;
+      h' = scc_heap_sift_down(h, idx, n);
+      idx' = idx - 1;
+    }.h
   }
 }
+
+/// Removes the root element from non-empty binary max-heap [heap] in `O(log V)` (`RC=1`, zero tuple wrapper).
+local scc_heap_drop_root(heap: [SccHeapEntry]) -> [SccHeapEntry] = match heap.pop() {
+  #empty -> [],
+  (rest, last) -> if rest.len == 0 { [] } else {
+    h0 = set_scc_heap(rest, 0, last);
+    scc_heap_sift_down(h0, 0, h0.len)
+  },
+};
 
 /// Builds the priority key for vertex [u] using immutable [g] and current degree arrays.
 local scc_make_key(g: SccGraphMeta, out_deg: [int], in_deg: [int], u: int) -> SccHeapEntry = SccHeapEntry(
@@ -135,15 +149,18 @@ local scc_remove_vertex(
         ind' = ind1;
         if get_int_or(g.has_self, v, 0) == 0 && nd == 0 {
           zq' = zq.push(v);
-        } else {
+        } else if get_int_or(g.has_self, v, 0) != 0 || get_int_or(out_deg0, v, 0) > 0 {
           hp' = scc_heap_push(hp, scc_make_key(g, out_deg0, ind1, v));
         };
       };
     };
+    p1_ind = p1.ind;
+    p1_zq = p1.zq;
+    p1_hp = p1.hp;
     p2 = loop i {
       initial .outd = out_deg0;
-      initial .zq = p1.zq;
-      initial .hp = p1.hp;
+      initial .zq = p1_zq;
+      initial .hp = p1_hp;
       while i < ins.len;
       p = ins[i] else #outOfBounds -> -1;
       if get_bool_or(alive1, p, false) {
@@ -152,12 +169,12 @@ local scc_remove_vertex(
         outd' = outd1;
         if get_int_or(g.has_self, p, 0) == 0 && nd == 0 {
           zq' = zq.push(p);
-        } else {
-          hp' = scc_heap_push(hp, scc_make_key(g, outd1, p1.ind, p));
+        } else if get_int_or(g.has_self, p, 0) != 0 || get_int_or(p1_ind, p, 0) > 0 {
+          hp' = scc_heap_push(hp, scc_make_key(g, outd1, p1_ind, p));
         };
       };
     };
-    (alive1, p1.ind, p2.outd, p2.zq, p2.hp)
+    (alive1, p1_ind, p2.outd, p2.zq, p2.hp)
   }
 }
 
@@ -307,10 +324,10 @@ local build_scc_head_init(spec: UserGrammarSpec, report: GrammarVerifyReport, me
       && (get_int_or(meta.od, u, 0) == 0 || get_int_or(meta.id, u, 0) == 0) {
       zq' = zq.push(u);
     } else {
-      hp' = scc_heap_push(hp, scc_make_key(g, meta.od, meta.id, u));
+      hp' = hp.push(scc_make_key(g, meta.od, meta.id, u));
     };
   };
-  (g, fill_bools(m, true), meta.id, meta.od, seeded.zq, seeded.hp)
+  (g, fill_bools(m, true), meta.id, meta.od, seeded.zq, scc_heapify(seeded.hp))
 }
 
 /// Computes minimal feedback-vertex head slots for a left-recursive SCC in `O((V + E) log V)` time via
@@ -328,6 +345,7 @@ compute_scc_heads(spec: UserGrammarSpec, report: GrammarVerifyReport, members: [
     while i < m;
     s' = s.push(#none);
   }.s;
+  def_e = SccHeapEntry(k0: 0, k1: 0, deg: 0, k3: 0, tie: 0, u: 0);
   res = loop {
     initial alive = alive0;
     initial in_deg = in_deg0;
@@ -339,58 +357,33 @@ compute_scc_heads(spec: UserGrammarSpec, report: GrammarVerifyReport, members: [
     initial .hc = 0;
     initial done = false;
     while !done;
-    dr = loop {
-      initial .a = alive;
-      initial .ind = in_deg;
-      initial .outd = out_deg;
-      initial .q = zq;
-      initial .h = hp;
-      initial .zh = zhead;
-      while zh < q.len;
-      u = q[zh] else #outOfBounds -> -1;
-      zh' = zh + 1;
-      (a1, i1, o1, q1, h1) = scc_remove_vertex(g, u, a, ind, outd, q, h);
-      a' = a1;
-      ind' = i1;
-      outd' = o1;
-      q' = q1;
-      h' = h1;
-    };
-    popped = loop {
-      initial .h = dr.h;
-      initial .pick = -1;
-      initial hdone = false;
-      while !hdone;
-      (h1, top_opt) = scc_heap_pop(h);
-      h' = h1;
-      match top_opt {
-        #none -> {
-          hdone' = true;
-        },
-        ent -> if get_bool_or(dr.a, ent.u, false)
-          && ent.deg == get_int_or(dr.outd, ent.u, 0) + get_int_or(dr.ind, ent.u, 0) {
-          pick' = ent.u;
-          hdone' = true;
-        },
-      };
-    };
-    zhead' = dr.zh;
-    if popped.pick < 0 {
-      alive' = dr.a;
-      in_deg' = dr.ind;
-      out_deg' = dr.outd;
-      zq' = dr.q;
-      hp' = popped.h;
+    if zhead < zq.len {
+      u = zq[zhead] else #outOfBounds -> -1;
+      zhead' = zhead + 1;
+      (a1, i1, o1, q1, h1) = scc_remove_vertex(g, u, alive, in_deg, out_deg, zq, hp);
+      alive' = a1;
+      in_deg' = i1;
+      out_deg' = o1;
+      zq' = q1;
+      hp' = h1;
+    } else if hp.len == 0 {
       done' = true;
     } else {
-      slots' = slots.set(popped.pick, hc) else #outOfBounds -> [];
-      hc' = hc + 1;
-      (a2, i2, o2, q2, h2) = scc_remove_vertex(g, popped.pick, dr.a, dr.ind, dr.outd, dr.q, popped.h);
-      alive' = a2;
-      in_deg' = i2;
-      out_deg' = o2;
-      zq' = q2;
-      hp' = h2;
+      ent = hp[0] else #outOfBounds -> def_e;
+      h1 = scc_heap_drop_root(hp);
+      if get_bool_or(alive, ent.u, false)
+        && ent.deg == get_int_or(out_deg, ent.u, 0) + get_int_or(in_deg, ent.u, 0) {
+        slots' = slots.set(ent.u, hc) else #outOfBounds -> [];
+        hc' = hc + 1;
+        (a2, i2, o2, q2, h2) = scc_remove_vertex(g, ent.u, alive, in_deg, out_deg, zq, h1);
+        alive' = a2;
+        in_deg' = i2;
+        out_deg' = o2;
+        zq' = q2;
+        hp' = h2;
+      } else {
+        hp' = h1;
+      };
     };
   };
   (res.slots, res.hc)

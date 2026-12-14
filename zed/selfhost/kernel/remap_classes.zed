@@ -56,7 +56,24 @@ local set_uf_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < 
 local set_fam_bucket(bs: [[FamilyEntry]], idx: int, val: [FamilyEntry]) -> [[FamilyEntry]] = if idx >= 0
   && idx < bs.len { bs.set(idx, val) else #outOfBounds -> [] } else { bs };
 
-/// Finds root of [x] in disjoint-set forest [parent] with path halving.
+/// Finds root of [x] in disjoint-set forest [parent] without mutating [parent] (`O(1)` heap bytes).
+local uf_root(p: [int], x: int) -> int = loop {
+  initial .cur = x;
+  while (p[cur] else #outOfBounds -> cur) != cur;
+  cur' = p[cur] else #outOfBounds -> cur;
+}.cur;
+
+/// Compresses path from [x] to [root] in-place (`RC=1`, zero tuple wrapper around [p]).
+local uf_compress_root(parent: [int], x: int, root: int) -> [int] = loop {
+  initial .p = parent;
+  initial cur = x;
+  while cur != root && (p[cur] else #outOfBounds -> cur) != root;
+  nxt = p[cur] else #outOfBounds -> root;
+  p' = set_uf_int(p, cur, root);
+  cur' = nxt;
+}.p;
+
+/// Finds root of [x] in disjoint-set forest [parent] with path compression.
 ///
 /// ## Params
 /// - [parent]: `[int]`.
@@ -65,16 +82,8 @@ local set_fam_bucket(bs: [[FamilyEntry]], idx: int, val: [FamilyEntry]) -> [[Fam
 /// ## Returns
 /// `([int], int)` result.
 uf_find(parent: [int], x: int) -> ([int], int) {
-  st = loop {
-    initial .p = parent;
-    initial .cur = x;
-    while (p[cur] else #outOfBounds -> cur) != cur;
-    par = p[cur] else #outOfBounds -> cur;
-    gp = p[par] else #outOfBounds -> par;
-    p' = if gp != par then set_uf_int(p, cur, gp) else p;
-    cur' = gp;
-  };
-  (st.p, st.cur)
+  r = uf_root(parent, x);
+  (uf_compress_root(parent, x, r), r)
 }
 
 /// Looks up [target]'s canonical index in [nodes] via `O(1)` dense `ValId.raw` table [id_tbl] (or sparse
@@ -159,9 +168,15 @@ build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner
     ia = lookup_node_idx(va, nodes, id_tbl, id_map, e.a, interner);
     ib = lookup_node_idx(va, nodes, id_tbl, id_map, e.b, interner);
     p' = if ia >= 0 && ib >= 0 {
-      (p1, ra) = uf_find(p, ia);
-      (p2, rb) = uf_find(p1, ib);
-      if ra < rb { set_uf_int(p2, rb, ra) } else if rb < ra { set_uf_int(p2, ra, rb) } else { p2 }
+      ra = uf_root(p, ia);
+      rb = uf_root(p, ib);
+      if ra < rb {
+        p1 = set_uf_int(p, rb, ra);
+        uf_compress_root(uf_compress_root(p1, ia, ra), ib, ra)
+      } else if rb < ra {
+        p1 = set_uf_int(p, ra, rb);
+        uf_compress_root(uf_compress_root(p1, ia, rb), ib, rb)
+      } else { uf_compress_root(uf_compress_root(p, ia, ra), ib, ra) }
     } else { p };
   }.p;
   (va1, unit_v) = val_unit(va);
@@ -172,16 +187,14 @@ build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner
     bs' = bs.push(empty_b);
   }.bs;
   filled = loop i {
-    initial .p = parent;
     initial .bs = init_bs;
     while i < n;
-    (p1, root) = uf_find(p, i);
+    root = uf_root(parent, i);
     cur_b = bs[root] else #outOfBounds -> empty_b;
     // Clear `bs[root]` before pushing so `cur_b` drops to `RC=1` for O(1) in-place push.
     cleared = set_fam_bucket(bs, root, empty_b);
     nv = nodes[i] else #outOfBounds -> ValId(raw: 0);
     bs' = set_fam_bucket(cleared, root, cur_b.push(FamilyEntry(key: nv, val: unit_v)));
-    p' = p1;
   }.bs;
   built = loop i {
     initial .cur_va = va1;
