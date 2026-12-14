@@ -125,9 +125,9 @@ fn legacy_and_dot_assign_watch_probes_bound_infinite_loops_and_reject_foreign_ca
     let hash = Digest::from_bytes([13u8; 32]);
     let src = r#"
 @foreign("c", "labs")
-c_labs: (int) -> int;
+c_labs: (i64) -> i64;
 
-call_foreign(x: int) -> int = c_labs(x);
+call_foreign(x: i64) -> i64 = c_labs(x);
 loop_forever(n: int) -> int = loop_forever(n + 1);
 pure_ok(n: int) -> int = n + 7;
 

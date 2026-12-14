@@ -251,9 +251,7 @@ precheck_tampered_dep_bytes(
 local filter_untampered_units(
   units: [LoadedUnit],
   tampered_deps: Set(Utf8String),
-) -> [LoadedUnit] = if tampered_deps.len == 0 {
-  units
-} else {
+) -> [LoadedUnit] = if tampered_deps.len == 0 { units } else {
   loop i {
     initial .out: [LoadedUnit] = [];
     while i < units.len;
@@ -413,9 +411,7 @@ local check_units_imports_and_reserved(
               match pkg_root {
                 #none -> diag_bag_push(ub, missing_manifest_doc(dep_dotted, imp.span)),
                 root -> if loaded_set.contains(dep_dotted)
-                  || is_under_tampered_dep(dep_dotted, tampered_deps) {
-                  ub
-                } else {
+                  || is_under_tampered_dep(dep_dotted, tampered_deps) { ub } else {
                   match resolve_dep_unit_file_virtual(root, dep_segs, libzed_root, known_files) {
                     #none -> {
                       exp = expected_dep_display(root, dep_segs, libzed_root);
