@@ -65,6 +65,8 @@ fn hoist_range_else_atom_types_and_scalarize_guards() -> TestRes {
     let (_, s1) = b.emit_prim(rb, PrimOp::Add, &[rps[0], c1], f_int(), sp())?;
     let (_, s2) = b.emit_prim(rb, PrimOp::Add, &[rps[0], c1], f_int(), sp())?;
     let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (_, e_len) = b.emit_prim(eb, PrimOp::ArrayLen, &[rps[1]], f_int(), sp())?;
+    let (_, lt_eb) = b.emit_prim(eb, PrimOp::Lt, &[c0a, e_len], f_bool(), sp())?;
     b.set_region_results(eb, &[c0a])?;
     let (hb, _) = b.create_region(RegionKind::ElseHandler, &[pspec(9, EdgeFact::unknown())])?;
     b.set_region_results(hb, &[c0a])?;
@@ -74,7 +76,11 @@ fn hoist_range_else_atom_types_and_scalarize_guards() -> TestRes {
     };
     let (eh_nid, _) = b.emit_else_handle(rb, eb, &[arm], None, &[], &[f_int()], sp())?;
     let (_, eq_v) = b.emit_prim(rb, PrimOp::Eq, &[c0a, c1], f_bool(), sp())?;
+    let (_, not_v) = b.emit_prim(rb, PrimOp::Not, &[eq_v], f_bool(), sp())?;
     let (_, lt_bad) = b.emit_prim(rb, PrimOp::Lt, &[c0a, rps[0]], f_bool(), sp())?;
+    let (_, lt_add) = b.emit_prim(rb, PrimOp::Lt, &[c0a, s1], f_bool(), sp())?;
+    let (_, o_len) = b.emit_prim(rb, PrimOp::ArrayLen, &[rps[2]], f_int(), sp())?;
+    let (_, lt_oth) = b.emit_prim(rb, PrimOp::Lt, &[c0a, o_len], f_bool(), sp())?;
     let r_sum = add_range_scalarize_cases(&mut b, rb, rps[0], c0a, c1)?;
     b.set_region_results(rb, &[r_sum])?;
 
@@ -84,8 +90,8 @@ fn hoist_range_else_atom_types_and_scalarize_guards() -> TestRes {
         &m,
         rb,
         &rps,
-        (c0a, c0b, c1),
-        (s1, s2, eq_v, lt_bad),
+        (c0a, c0b, c1, s1, s2),
+        &[rps[0], eq_v, lt_bad, lt_eb, not_v, lt_add, lt_oth],
         (eh_nid, hb),
     )?;
 
@@ -100,16 +106,16 @@ fn assert_else_atom_and_init_guards(
     m: &ZirModule,
     rb: RegionId,
     rps: &[ValueId],
-    (c0a, c0b, c1): (ValueId, ValueId, ValueId),
-    (s1, s2, eq_v, lt_bad): (ValueId, ValueId, ValueId, ValueId),
+    (c0a, c0b, c1, s1, s2): (ValueId, ValueId, ValueId, ValueId, ValueId),
+    bad_preds: &[ValueId],
     (eh_nid, hb): (NodeId, RegionId),
 ) -> TestRes {
     assert!(equal_init_vals(m, c0a, c0a) && equal_init_vals(m, c0a, c0b));
     assert!(!equal_init_vals(m, c0a, c1) && !equal_init_vals(m, rps[0], c0a));
     assert!(!equal_init_vals(m, s1, s2));
-    assert!(match_consumer_pre_guard(m, rb, rps[1], rps[0]).is_none());
-    assert!(match_consumer_pre_guard(m, rb, rps[1], eq_v).is_none());
-    assert!(match_consumer_pre_guard(m, rb, rps[1], lt_bad).is_none());
+    for &bp in bad_preds {
+        assert!(match_consumer_pre_guard(m, rb, rps[1], bp).is_none());
+    }
 
     let arms_span = match m.nodes.get(eh_nid).ok_or("eh")?.kind {
         NodeKind::ElseHandle { arms, .. } => arms,
@@ -146,11 +152,12 @@ fn add_range_scalarize_cases(
 ) -> Result<ValueId, Box<dyn Error>> {
     let f_rng = EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int)));
     let mut acc = c0;
-    for (inc, lo, leak_in_body) in [
-        (false, c0, false),
-        (true, c0, false),
-        (false, c1, false),
-        (false, c0, true),
+    for (inc, lo, leak_in_body, dup_rng) in [
+        (false, c0, false, false),
+        (true, c0, false, false),
+        (false, c1, false, false),
+        (false, c0, true, false),
+        (false, c0, false, true),
     ] {
         let (_, rng) = b.emit_prim(
             rb,
@@ -160,6 +167,9 @@ fn add_range_scalarize_cases(
             sp(),
         )?;
         let (_, rlen) = b.emit_prim(rb, PrimOp::RangeLen, &[rng], f_int(), sp())?;
+        if dup_rng {
+            let _ = b.emit_prim(rb, PrimOp::RangeLen, &[rng], f_int(), sp())?;
+        }
         let (_, gt0) = b.emit_prim(rb, PrimOp::Lt, &[c0, rlen], f_bool(), sp())?;
         let specs = [
             pspec(10, f_int()),
@@ -193,11 +203,20 @@ fn add_range_scalarize_cases(
         )?;
         b.set_region_results(br, &[touts[3]])?;
         let (_, gouts) =
-            b.emit_gamma(rb, gt0, &[c0, rlen, rng, c0], &[bz, br], &[f_int()], sp())?;
+            b.emit_gamma(rb, gt0, &[c0, rlen, rng, hi], &[bz, br], &[f_int()], sp())?;
         acc = b
             .emit_prim(rb, PrimOp::Add, &[acc, gouts[0]], f_int(), sp())?
             .1;
     }
+    let (g1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(g1, &[c0])?;
+    let _ = b.emit_gamma(rb, c0, &[], &[g1], &[f_int()], sp())?;
+    let (g2a, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(g2a, &[c0])?;
+    let (g2b, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(g2b, &[c1])?;
+    let (_, eq0) = b.emit_prim(rb, PrimOp::Eq, &[c0, c1], f_bool(), sp())?;
+    let _ = b.emit_gamma(rb, eq0, &[], &[g2a, g2b], &[f_int()], sp())?;
     Ok(acc)
 }
 
@@ -260,7 +279,7 @@ fn hoist_consumer_invariants_commuted_step_and_nested_captures() -> TestRes {
     Ok(())
 }
 
-fn add_rich_nested_consumer(
+pub(super) fn add_rich_nested_consumer(
     b: &mut ModuleBuilder,
     rb: RegionId,
     mid: ValueId,
@@ -284,6 +303,7 @@ fn add_rich_nested_consumer(
     let (eb1, _) = b.create_region(RegionKind::ElseBody, &[])?;
     let (_, ag_v) = b.emit_prim(eb1, PrimOp::ArrayGet, &[ctp[1], ctp[0]], f_int(), sp())?;
     b.set_region_results(eb1, &[ag_v])?;
+    let _ = b.emit_return(eb1, &[ag_v], sp())?;
     let (hb1, _) = b.create_region(RegionKind::ElseHandler, &[pspec(12, EdgeFact::unknown())])?;
     b.set_region_results(hb1, &[bias])?;
     let arm1 = ElseArm {
@@ -322,6 +342,7 @@ fn add_rich_nested_consumer(
     let (_, cur_len) = b.emit_prim(ctb, PrimOp::ArrayLen, &[ctp[1]], f_int(), sp())?;
     let (_, cont) = b.emit_prim(ctb, PrimOp::Lt, &[next_j, cur_len], f_bool(), sp())?;
     b.set_region_results(ctb, &[cont, next_j, ctp[1], ctp[2], next_acc[0]])?;
+    let _ = b.emit_return(ctb, &[cont, next_j, ctp[1], ctp[2], next_acc[0]], sp())?;
 
     let (_, ctouts) = b.emit_theta(cr, ctb, &crp, &[f_int(), f_arr(), f_int(), f_int()], sp())?;
     b.set_region_results(cr, &[ctouts[3]])?;

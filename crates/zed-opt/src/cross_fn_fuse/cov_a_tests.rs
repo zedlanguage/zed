@@ -194,14 +194,16 @@ fn role_scan_fresh_collections_aliases_and_keypaths() -> TestRes {
         pspec(7, f_bool()),
     ];
     let (_, r0, ps) = b.begin_function(SymId(120), &specs, true, sp())?;
-    let mut cur = b.emit_prim(r0, PrimOp::Group, &[ps[0]], f_map(), sp())?.1;
+    let c0 = c_int(&mut b, r0, 0)?;
+    let mut cur = b
+        .emit_prim(r0, PrimOp::PrefixScan, &[ps[0], c0, c0], f_map(), sp())?
+        .1;
     let shallow = cur;
     for _ in 0..8 {
         let (_, t) = b.emit_prim(r0, PrimOp::TupleMake, &[cur], f_unk.clone(), sp())?;
         cur = b.emit_prim(r0, PrimOp::TupleGet(0), &[t], f_map(), sp())?.1;
     }
     let (_, bad_tget) = b.emit_prim(r0, PrimOp::TupleGet(3), &[ps[0]], f_arr(), sp())?;
-    let c0 = c_int(&mut b, r0, 0)?;
     let (_, k1) = b.emit_const(r0, ConstVal::Atom(SymId(1)), f_unk.clone(), sp())?;
     let (_, rec) = b.emit_prim(
         r0,

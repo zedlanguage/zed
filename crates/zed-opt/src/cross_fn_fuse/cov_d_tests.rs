@@ -126,7 +126,8 @@ fn add_escape_and_horiz_callers(
     let (_, igl0) = b.emit_prim(ig0, PrimOp::ArrayLen, &[p_cap], f_int(), sp())?;
     b.set_region_results(ig0, &[igl0])?;
     let (ig1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    b.set_region_results(ig1, &[igl0])?;
+    let igz1 = c_int(b, ig1, 0)?;
+    b.set_region_results(ig1, &[igz1])?;
     let (_, igv) = b.emit_gamma(gb0, bt, &[], &[ig0, ig1], &[f_int()], sp())?;
     b.set_region_results(gb0, &[igv[0]])?;
     let (gb1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
@@ -253,7 +254,7 @@ fn assert_clone_consts_and_reorder(
     }
     assert!(clone_func_body_detached(m, gb0).is_none());
     assert!(clone_func_body_detached(m, RegionId(999)).is_none());
-    assert!(clone_sub_region_full(m, pbody, &FastHashMap::default()).is_none());
+    assert!(clone_sub_region_full(&mut m.clone(), pbody, &FastHashMap::default()).is_none());
 
     topo_reorder_region_nodes(m, gb0);
     topo_reorder_region_nodes(m, fbody);

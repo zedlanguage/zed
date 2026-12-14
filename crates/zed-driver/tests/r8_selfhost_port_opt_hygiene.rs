@@ -62,7 +62,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
 ];
 
 /// Non-hygiene runtime differential test suites whose embedded Zed glues root reachability.
-const RUNTIME_TEST_SUITES: [&str; 22] = [
+const RUNTIME_TEST_SUITES: [&str; 23] = [
     "r8_selfhost_port_opt_core.rs",
     "r8_selfhost_port_opt_symbolic.rs",
     "r8_selfhost_port_opt_egraph.rs",

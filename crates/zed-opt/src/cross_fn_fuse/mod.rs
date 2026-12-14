@@ -35,6 +35,9 @@ mod tests_cov_c;
 #[path = "cov_d_tests.rs"]
 mod tests_cov_d;
 #[cfg(test)]
+#[path = "cov_e_tests.rs"]
+mod tests_cov_e;
+#[cfg(test)]
 #[path = "guards_tests.rs"]
 mod tests_guards;
 

@@ -22,9 +22,10 @@ use zed_benchkit::{
     check_scaling,
 };
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
+use zed_driver::middle_end::optimize_residual;
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, MiddleEndLevel,
-    OracleConfig, RunConfig, build_aot, compile_source, inspect_elf64, optimize_residual, run_jit,
+    OracleConfig, RunConfig, build_aot, compile_source, inspect_elf64, run_jit,
     verify_differential,
 };
 use zed_opt::{CrossFnFuseConfig, fuse_cross_function_collections};

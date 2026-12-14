@@ -10,8 +10,9 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_zir::builder::ModuleBuilder;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, EmptyLevelPolicy, LineageTransform, NodeId, NodeRemapInfo,
-    PrimOp, RegionId, RegionKind, ValueId, ZirModule, ZirRemapOp, ZirType, validate_module,
+    ApplyTarget, ConstVal, EdgeFact, EmptyLevelPolicy, FuncId, LineageTransform, NodeId,
+    NodeRemapInfo, PrimOp, RegionId, RegionKind, ValueId, ZirModule, ZirRemapOp, ZirType,
+    validate_module,
 };
 
 use crate::laws::compact::compact_module;
@@ -147,10 +148,23 @@ fn check_rem_caller_exhaustion_and_inliner_errors(
         has_horizontal: false,
     };
     assert!(build_inlined_candidate(m_weld, wb, &[fake_cluster]).is_none());
-    let first_non_call = m_weld.regions.get(wb).ok_or("wb")?.nodes[0];
+    let first_non_call = m_weld.regions.get(wb).ok_or("wb")?.nodes[1];
     let targets: FastHashSet<NodeId> = [first_non_call].into_iter().collect();
     let mut empty_sub = FastHashMap::default();
     assert!(inline_target_calls_in_region(m_weld, wb, &targets, &mut empty_sub).is_none());
+    let call_nid = m_weld.regions.get(wb).ok_or("wb")?.nodes[0];
+    let d1_body = m_weld.funcs.get(FuncId(0)).ok_or("d1")?.body;
+    let call_set: FastHashSet<NodeId> = [call_nid].into_iter().collect();
+    let mut m_in = m_weld.clone();
+    m_in.regions
+        .get_mut(d1_body)
+        .ok_or("d1b")?
+        .params
+        .push(ValueId(0));
+    assert!(inline_target_calls_in_region(&mut m_in, wb, &call_set, &mut empty_sub).is_none());
+    let mut m_out = m_weld.clone();
+    m_out.regions.get_mut(d1_body).ok_or("d1b")?.results.clear();
+    assert!(inline_target_calls_in_region(&mut m_out, wb, &call_set, &mut empty_sub).is_none());
     Ok(())
 }
 
@@ -159,7 +173,12 @@ fn simplify_projections_trivial_gammas_theta_slots_and_dce() -> TestRes {
     let mut b = ModuleBuilder::new();
     let (_, sb, sps) = b.begin_function(
         SymId(200),
-        &[pspec(1, f_int()), pspec(2, f_bool()), pspec(3, f_arr())],
+        &[
+            pspec(1, f_int()),
+            pspec(2, f_bool()),
+            pspec(3, f_arr()),
+            pspec(11, EdgeFact::unknown()),
+        ],
         true,
         sp(),
     )?;
@@ -170,14 +189,10 @@ fn simplify_projections_trivial_gammas_theta_slots_and_dce() -> TestRes {
     );
     let (_, sum_k) = b.emit_prim(sb, PrimOp::Add, &[sps[0], c1], f_int(), sp())?;
     let (_, k_atom) = b.emit_const(sb, ConstVal::Atom(SymId(7)), EdgeFact::unknown(), sp())?;
-    let (_, rec) = b.emit_prim(
-        sb,
-        PrimOp::RecordMake,
-        &[sps[0], c0, sum_k, c0, c0, c0, k_atom, c1],
-        EdgeFact::unknown(),
-        sp(),
-    )?;
+    let rec_ins = [sps[0], c0, sum_k, c0, c0, c0, k_atom, c1];
+    let (_, rec) = b.emit_prim(sb, PrimOp::RecordMake, &rec_ins, EdgeFact::unknown(), sp())?;
     let (_, rget) = b.emit_prim(sb, PrimOp::RecordGet(SymId(7)), &[rec], f_int(), sp())?;
+    let _ = b.emit_prim(sb, PrimOp::RecordGet(SymId(999)), &[rec], f_int(), sp())?;
     let _ = b.emit_prim(sb, PrimOp::TupleGet(0), &[sps[2]], f_int(), sp())?;
 
     let (gb_eq0, gp_eq0) = b.create_region(RegionKind::GammaBranch, &[pspec(4, f_int())])?;
@@ -210,13 +225,16 @@ fn simplify_projections_trivial_gammas_theta_slots_and_dce() -> TestRes {
     let (_, g_wk) = b.emit_gamma(sb, sps[1], &[], &[gb_wk, gb_ne2], &[f_int()], sp())?;
 
     let bare_out = add_bare_theta_and_dead_prunable_ops(&mut b, sb, sps[1], sps[2], (c0, c1, c5))?;
-    let (_, s_a) = b.emit_prim(sb, PrimOp::Add, &[g_1br[0], g_ne[0]], f_int(), sp())?;
-    let (_, s_b) = b.emit_prim(sb, PrimOp::Add, &[s_a, g_wk[0]], f_int(), sp())?;
-    let (_, tot) = b.emit_prim(sb, PrimOp::Add, &[s_b, bare_out], f_int(), sp())?;
+    let grd_out = add_guarded_dead_theta_and_pushes(&mut b, sb, sps[1], sps[3], (c0, c1, c5))?;
+    let mut tot = g_1br[0];
+    for v in [g_ne[0], g_wk[0], grd_out, bare_out] {
+        tot = b.emit_prim(sb, PrimOp::Add, &[tot, v], f_int(), sp())?.1;
+    }
     b.set_region_results(sb, &[tot])?;
 
     let mut m = b.finish();
     validate_module(&m)?;
+    assert_eq!(count_collection_producers(&m, sb), 0);
     let pre_nodes = m.regions.get(sb).ok_or("sb")?.nodes.len();
     simplify_region_tree(&mut m, sb);
     simplify_region_tree(&mut m, sb);
@@ -225,6 +243,54 @@ fn simplify_projections_trivial_gammas_theta_slots_and_dce() -> TestRes {
     let compacted = compact_module(&mut m, &mut batch)?;
     validate_module(&compacted)?;
     Ok(())
+}
+
+fn add_guarded_dead_theta_and_pushes(
+    b: &mut ModuleBuilder,
+    sb: RegionId,
+    pred: ValueId,
+    unk_p: ValueId,
+    (c0, c1, c5): (ValueId, ValueId, ValueId),
+) -> Result<ValueId, Box<dyn Error>> {
+    let (_, tup) = b.emit_prim(sb, PrimOp::TupleMake, &[c5], EdgeFact::unknown(), sp())?;
+    let (_, tget0) = b.emit_prim(sb, PrimOp::TupleGet(0), &[tup], f_int(), sp())?;
+    let _ = b.emit_prim(sb, PrimOp::TupleGet(2), &[tup], f_int(), sp())?;
+    let (_, empty) = b.emit_prim(sb, PrimOp::ArrayMake, &[], f_arr(), sp())?;
+    let (gz, gzp) = b.create_region(RegionKind::GammaBranch, &[pspec(12, f_arr())])?;
+    b.set_region_results(gz, &[c0, gzp[0]])?;
+    let (gr, grp) = b.create_region(RegionKind::GammaBranch, &[pspec(12, f_arr())])?;
+    let (gtb, gtp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[pspec(13, f_int()), pspec(14, f_arr())],
+    )?;
+    let (_, gcf) = b.emit_const(gtb, ConstVal::Bool(false), f_bool(), sp())?;
+    let (glr, glp) = b.create_region(RegionKind::Lambda, &[pspec(15, f_int())])?;
+    b.set_region_results(glr, &[glp[0]])?;
+    let fn_ty = ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Int],
+    };
+    let _ = b.emit_lambda(gtb, glr, 1, 1, &[], EdgeFact::typed(fn_ty), sp())?;
+    b.set_region_results(gtb, &[gcf, gtp[0], empty])?;
+    let (_, gt_o) = b.emit_theta(gr, gtb, &[c1, grp[0]], &[f_int(), f_arr()], sp())?;
+    b.set_region_results(gr, &[gt_o[0], gt_o[1]])?;
+    let (_, gg_o) = b.emit_gamma(sb, pred, &[empty], &[gz, gr], &[f_int(), f_arr()], sp())?;
+
+    let (_, dead_am) = b.emit_prim(sb, PrimOp::ArrayMake, &[c1], f_arr(), sp())?;
+    let _ = b.emit_prim(sb, PrimOp::ArrayPush, &[dead_am, c1], f_arr(), sp())?;
+    let _ = b.emit_prim(
+        sb,
+        PrimOp::ArrayPush,
+        &[unk_p, c1],
+        EdgeFact::unknown(),
+        sp(),
+    )?;
+    let cn1 = c_int(b, sb, -1)?;
+    let _ = b.emit_prim(sb, PrimOp::ArraySet, &[dead_am, cn1, c1], f_arr(), sp())?;
+    Ok(
+        b.emit_prim(sb, PrimOp::Add, &[gg_o[0], tget0], f_int(), sp())?
+            .1,
+    )
 }
 
 fn add_bare_theta_and_dead_prunable_ops(
