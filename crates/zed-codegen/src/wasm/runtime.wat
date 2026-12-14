@@ -2,14 +2,24 @@
 ;; identifies the value type. Vectors have a u32 length followed by 8-byte
 ;; aligned data. Immediates never point into linear memory.
 (func $alloc (param $bytes i64) (result i32)
-  (local $begin i64) (local $end i64) (local $pages i32)
+  (local $begin i64) (local $end i64) (local $pages i32) (local $cur i32) (local $grow i32)
   global.get $heap local.tee $begin local.get $bytes i64.add
   i64.const 15 i64.add i64.const -16 i64.and local.tee $end
   i64.const 4294967280 i64.gt_u if unreachable end
   local.get $end i64.const 65535 i64.add i64.const 16 i64.shr_u
-  i32.wrap_i64 local.tee $pages memory.size i32.gt_u
-  if local.get $pages memory.size i32.sub memory.grow
-     i32.const -1 i32.eq if unreachable end
+  i32.wrap_i64 local.tee $pages memory.size local.tee $cur i32.gt_u
+  if
+    local.get $pages local.get $cur i32.sub local.set $grow
+    local.get $cur local.get $grow i32.gt_u if
+      local.get $cur local.set $grow
+      local.get $cur local.get $grow i32.add i32.const 65536 i32.gt_u if
+        i32.const 65536 local.get $cur i32.sub local.set $grow
+      end
+    end
+    local.get $grow memory.grow i32.const -1 i32.eq if
+      local.get $pages local.get $cur i32.sub memory.grow
+      i32.const -1 i32.eq if unreachable end
+    end
   end
   local.get $end global.set $heap local.get $begin i32.wrap_i64)
 (func $tag (param $v i64) (result i32)
@@ -17,7 +27,9 @@
 (func $ptr (param $v i64) (result i32)
   local.get $v i32.wrap_i64 i32.const -16 i32.and)
 (func $data (param $v i64) (result i32)
-  local.get $v call $ptr i32.const 8 i32.add)
+  (local $p i32) (local $d i32)
+  local.get $v call $ptr local.tee $p i32.load offset=4 local.tee $d
+  local.get $p i32.const 8 i32.add local.get $d select)
 (func $len (param $v i64) (result i32) local.get $v call $ptr i32.load)
 (func $scalar (param $bits i64) (param $kind i64) (result i64)
   (local $p i32)
@@ -52,7 +64,19 @@
   (local $p i32)
   local.get $n i64.extend_i32_u local.get $stride i64.extend_i32_u i64.mul
   i64.const 8 i64.add call $alloc local.tee $p local.get $n i32.store
+  local.get $p i32.const 0 i32.store offset=4
   local.get $p i64.extend_i32_u local.get $kind i64.or)
+(func $seq_hdr (param $n i32) (param $d i32) (param $kind i64) (result i64)
+  (local $p i32)
+  i64.const 16 call $alloc local.tee $p local.get $n i32.store
+  local.get $p local.get $d i32.store offset=4
+  local.get $p i64.extend_i32_u local.get $kind i64.or)
+(func $buf_alloc (param $cap i32) (param $hw i32) (param $stride i32) (result i32)
+  (local $b i32)
+  local.get $cap i64.extend_i32_u local.get $stride i64.extend_i32_u i64.mul
+  i64.const 8 i64.add call $alloc local.tee $b local.get $cap i32.store
+  local.get $b local.get $hw i32.store offset=4
+  local.get $b i32.const 8 i32.add)
 (func $slot (param $v i64) (param $i i32) (result i32)
   local.get $v call $data local.get $i i32.const 3 i32.shl i32.add)
 (func $get (param $v i64) (param $i i64) (param $bytes i32) (result i64)
@@ -70,15 +94,32 @@
   local.get $v call $data local.get $lo i32.wrap_i64 local.get $stride i32.mul i32.add
   local.get $n local.get $stride i32.mul memory.copy local.get $r)
 (func $concat (param $a i64) (param $b i64) (param $stride i32) (result i64)
-  (local $r i64) (local $na i32) (local $nb i32)
+  (local $na i32) (local $nb i32) (local $tot i32) (local $da i32) (local $cap i32) (local $nd i32)
+  local.get $b call $len local.tee $nb i32.eqz if local.get $a return end
   local.get $a call $len local.tee $na i64.extend_i32_u
-  local.get $b call $len local.tee $nb i64.extend_i32_u i64.add
+  local.get $nb i64.extend_i32_u i64.add
   i64.const 4294967295 i64.gt_u if unreachable end
-  local.get $na local.get $nb i32.add local.get $stride
-  local.get $a call $tag i64.extend_i32_u call $seq local.tee $r call $data
+  local.get $na local.get $nb i32.add local.set $tot
+  local.get $a call $ptr i32.load offset=4 local.tee $da
+  if
+    local.get $da i32.const 8 i32.sub i32.load local.set $cap
+    local.get $na local.get $da i32.const 4 i32.sub i32.load i32.eq
+    local.get $tot local.get $cap i32.le_u i32.and if
+      local.get $da local.get $na local.get $stride i32.mul i32.add
+      local.get $b call $data local.get $nb local.get $stride i32.mul memory.copy
+      local.get $da i32.const 4 i32.sub local.get $tot i32.store
+      local.get $tot local.get $da local.get $a call $tag i64.extend_i32_u call $seq_hdr return
+    end
+  end
+  local.get $cap i32.const 0x10000000 i32.lt_u if (result i32)
+    local.get $cap i32.const 1 i32.shl else local.get $tot end local.set $cap
+  local.get $cap local.get $tot i32.lt_u if local.get $tot local.set $cap end
+  local.get $cap i32.const 16 i32.lt_u if i32.const 16 local.set $cap end
+  local.get $cap local.get $tot local.get $stride call $buf_alloc local.tee $nd
   local.get $a call $data local.get $na local.get $stride i32.mul memory.copy
-  local.get $r call $data local.get $na local.get $stride i32.mul i32.add
-  local.get $b call $data local.get $nb local.get $stride i32.mul memory.copy local.get $r)
+  local.get $nd local.get $na local.get $stride i32.mul i32.add
+  local.get $b call $data local.get $nb local.get $stride i32.mul memory.copy
+  local.get $tot local.get $nd local.get $a call $tag i64.extend_i32_u call $seq_hdr)
 (func $field_index (param $r i64) (param $key i64) (result i32)
   (local $i i32)
   loop $find
@@ -132,6 +173,14 @@
   local.get $a local.get $b i64.add local.set $r
   local.get $r local.get $a i64.xor local.get $r local.get $b i64.xor i64.and
   i64.const 0 i64.lt_s if unreachable end local.get $r)
+(func $add_dyn (param $a i64) (param $b i64) (result i64)
+  local.get $a call $tag i32.const 5 i32.eq if
+    local.get $a local.get $b i32.const 1 call $concat return end
+  local.get $a call $tag i32.const 10 i32.eq local.get $b call $tag i32.const 10 i32.eq i32.or if
+    local.get $a call $as64 local.get $b call $as64 f64.add call $f64 return end
+  local.get $a call $tag i32.const 11 i32.eq local.get $b call $tag i32.const 11 i32.eq i32.or if
+    local.get $a call $as32 local.get $b call $as32 f32.add call $f32 return end
+  local.get $a call $integer local.get $b call $integer call $add call $int)
 (func $sub (param $a i64) (param $b i64) (result i64) (local $r i64)
   local.get $a local.get $b i64.sub local.set $r
   local.get $a local.get $b i64.xor local.get $r local.get $a i64.xor i64.and
@@ -220,11 +269,27 @@
   local.get $v i64.const 0 local.get $v call $len i64.extend_i32_u i32.const 8 call $slice
   local.tee $r local.get $i i32.wrap_i64 call $slot local.get $x i64.store local.get $r)
 (func $array_push (param $v i64) (param $x i64) (result i64)
-  (local $n i32) (local $r i64)
-  local.get $v call $len local.tee $n i32.const 1 i32.add i32.const 8 i64.const 7
-  call $seq local.tee $r call $data local.get $v call $data
-  local.get $n i32.const 8 i32.mul memory.copy
-  local.get $r local.get $n call $slot local.get $x i64.store local.get $r)
+  (local $n i32) (local $tot i32) (local $d i32) (local $cap i32) (local $nd i32)
+  local.get $v call $len local.tee $n i32.const -1 i32.eq if unreachable end
+  local.get $n i32.const 1 i32.add local.set $tot
+  local.get $v call $ptr i32.load offset=4 local.tee $d
+  if
+    local.get $d i32.const 8 i32.sub i32.load local.set $cap
+    local.get $n local.get $d i32.const 4 i32.sub i32.load i32.eq
+    local.get $tot local.get $cap i32.le_u i32.and if
+      local.get $d local.get $n i32.const 3 i32.shl i32.add local.get $x i64.store
+      local.get $d i32.const 4 i32.sub local.get $tot i32.store
+      local.get $tot local.get $d i64.const 7 call $seq_hdr return
+    end
+  end
+  local.get $cap i32.const 0x10000000 i32.lt_u if (result i32)
+    local.get $cap i32.const 1 i32.shl else local.get $tot end local.set $cap
+  local.get $cap local.get $tot i32.lt_u if local.get $tot local.set $cap end
+  local.get $cap i32.const 8 i32.lt_u if i32.const 8 local.set $cap end
+  local.get $cap local.get $tot i32.const 8 call $buf_alloc local.tee $nd
+  local.get $v call $data local.get $n i32.const 3 i32.shl memory.copy
+  local.get $nd local.get $n i32.const 3 i32.shl i32.add local.get $x i64.store
+  local.get $tot local.get $nd i64.const 7 call $seq_hdr)
 (func $payload (param $v i64) (result i64)
   local.get $v call $tag i32.const 12 i32.ne if global.get $type_error return end
   local.get $v i32.const 1 call $slot i64.load)
