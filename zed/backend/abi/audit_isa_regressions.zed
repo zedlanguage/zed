@@ -141,6 +141,7 @@ reg_bug5_arm64_dwarf_cfi(_k: int) -> (int, int, int, int, int, int) {
     },
   }
 } test { 0 -> (DW_CFA_DEF_CFA, 160, 1, 5, 72, 3) }
+
 local check_cryptosafe_tid(tid: int) -> (bool, int) = match abi_spec_for_target(tid) {
   #invalidTarget -> (false, -1),
   spec -> {
@@ -197,7 +198,8 @@ reg_bug7_win_arm64_odd_and_single_fp_seh(_k: int) -> (bool, int, int, int, bool,
   }
 } test { 0 -> (true, 220, 208, 135, true, 7) }
 
-/// Regression test for Bug 7b: Windows ARM64 `RegF`, odd saves in reverse order, `save_fplr`, and `out_arg_bytes`.
+/// Regression test for Bug 7b: Windows ARM64 `RegF`, odd saves in reverse order, `save_fplr`, and
+/// `out_arg_bytes`.
 reg_bug7_win_arm64_unwind_and_out_args(_k: int) -> (int, int, bool, int, int, int, int) {
   match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
     #invalidTarget -> (-1, -1, false, -1, -1, -1, -1),

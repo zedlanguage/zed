@@ -181,8 +181,8 @@ local push_arm64_alloc_unwind(codes: [int], frame_bytes: int) -> [int] {
   }
 }
 
-/// Builds full ARM64 `.xdata` unwind codes in reverse prologue order with outgoing stack area [out_base]:
-/// FP saves (`save_fregp`/`save_freg`) -> GPR saves (`save_regp`/`save_reg`) -> `set_fp (0xE1)` /
+/// Builds full ARM64 `.xdata` unwind codes in reverse prologue order with outgoing stack area [out_base]: FP
+/// saves (`save_fregp`/`save_freg`) -> GPR saves (`save_regp`/`save_reg`) -> `set_fp (0xE1)` /
 /// `add_fp (0xE2)` -> `save_fplr #out_z (0x40|z)` + `alloc` (or `save_fplr_x`) -> `end (0xE4)`.
 local build_arm64_xdata_codes(
   frame_bytes: int,

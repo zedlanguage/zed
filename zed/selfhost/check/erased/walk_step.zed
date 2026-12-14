@@ -32,6 +32,7 @@ import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt, arena_stmt
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 import syntax.ast.remap.{RemapClause};
+
 /// Steps one block statement [sid] during the `@erased` walk.
 step_stmt(
   ast: AstArena,

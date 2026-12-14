@@ -315,7 +315,8 @@ local hash_callee_identity(
   if fid < 0 || fid >= m.funcs.len { h.write_tag(0).write_u32(fid) } else {
     def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
     fdef = m.funcs[fid] else #outOfBounds -> def_f;
-    h1 = h.write_tag(1)
+    h1 = h
+      .write_tag(1)
       .write_u32(fid)
       .write_str(interner_resolve_or_empty(interner, fdef.name))
       .write_bool(fdef.exported);

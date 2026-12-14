@@ -73,12 +73,11 @@ local scan_fn_like_crypto(
 }
 
 /// Unwraps declaration `@cryptosafe` / secret annotations.
-local unwrap_decl_crypto(
-  ctx: CryptoCtx,
-  raw_did: DeclId,
-  cs_mask0: int,
-  scan: CryptoScan,
-) -> (DeclId, int, CryptoScan) {
+local unwrap_decl_crypto(ctx: CryptoCtx, raw_did: DeclId, cs_mask0: int, scan: CryptoScan) -> (
+  DeclId,
+  int,
+  CryptoScan,
+) {
   unw = loop {
     initial .did = raw_did;
     initial .csm = cs_mask0;
@@ -273,13 +272,10 @@ local record_expr_ct_and_binds(
 };
 
 /// Computes effective `@cryptosafe` bitmask and records direct secret facets on [eid].
-local scan_expr_crypto_facets(
-  ctx: CryptoCtx,
-  eid: ExprId,
-  expr: Expr,
-  cs_mask0: int,
-  scan: CryptoScan,
-) -> (int, CryptoScan) {
+local scan_expr_crypto_facets(ctx: CryptoCtx, eid: ExprId, expr: Expr, cs_mask0: int, scan: CryptoScan) -> (
+  int,
+  CryptoScan,
+) {
   (cs_mask, sc0) = match expr {
     #withFacet(wf) -> {
       is_cs = match interner_resolve(ctx.interner, wf.facet) { #none -> false, s -> s == "cryptosafe" };

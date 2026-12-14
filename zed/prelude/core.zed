@@ -55,9 +55,9 @@ bool_not(b: bool) -> bool = !b;
 compare(a: int, b: int) -> Ordering = if a < b then #lt else if a > b then #gt else #eq;
 
 /// Three-way total ordering of `f64` values [a] and [b] (`-Inf < finite < -0.0 < +0.0 < +Inf < NaN`).
-compare(a: f64, b: f64) -> Ordering = if a != a {
-  if b != b then #eq else #gt
-} else if b != b { #lt } else if a < b { #lt } else if a > b { #gt } else if a == 0.0 {
+compare(a: f64, b: f64) -> Ordering = if a != a { if b != b then #eq else #gt } else if b != b {
+  #lt
+} else if a < b { #lt } else if a > b { #gt } else if a == 0.0 {
   a_neg = 1.0 / a < 0.0;
   b_neg = 1.0 / b < 0.0;
   if a_neg == b_neg then #eq else if a_neg then #lt else #gt

@@ -1,5 +1,5 @@
-//! Iterative `Expr::Remap` evaluation scheduling, branch selector (`pc`) tracking for
-//! primed state assignments, and statement-expression effect classification (`design/04-04 §6.1`).
+//! Iterative `Expr::Remap` evaluation scheduling, branch selector (`pc`) tracking for primed state
+//! assignments, and statement-expression effect classification (`design/04-04 §6.1`).
 //!
 //! Mirrors: crates/zed-check/src/taint/eval.rs
 
@@ -62,9 +62,9 @@ local push_if_enter_children(b: TaintBuilder, ix: ExprIf, stack: [EvalWork]) -> 
     #none -> s0,
     eb -> if !effect_table_is_branch_dead(b.effects, eb) then s0.push(#enter(eb)) else s0,
   };
-  s2 = if !effect_table_is_branch_dead(b.effects, ix.then_branch) {
-    s1.push(#enter(ix.then_branch))
-  } else { s1 };
+  s2 = if !effect_table_is_branch_dead(b.effects, ix.then_branch) { s1.push(#enter(ix.then_branch)) } else {
+    s1
+  };
   s3 = s2.push(#pushPc(ix.cond));
   if !effect_table_is_branch_dead(b.effects, ix.cond) then s3.push(#enter(ix.cond)) else s3
 }
@@ -77,9 +77,7 @@ local push_match_enter_children(b: TaintBuilder, mx: ExprMatch, stack: [EvalWork
     while i < mx.arms.len;
     arm = mx.arms[mx.arms.len - 1 - i] else #outOfBounds -> def_arm;
     st_arm = match arm.guard {
-      #none -> if !effect_table_is_branch_dead(b.effects, arm.body) {
-        st.push(#enter(arm.body))
-      } else { st },
+      #none -> if !effect_table_is_branch_dead(b.effects, arm.body) { st.push(#enter(arm.body)) } else { st },
       g -> {
         a0 = st.push(#popPc);
         a1 = if !effect_table_is_branch_dead(b.effects, arm.body) then a0.push(#enter(arm.body)) else a0;
@@ -90,9 +88,7 @@ local push_match_enter_children(b: TaintBuilder, mx: ExprMatch, stack: [EvalWork
     st' = st_arm.push(#bindMatchArm(arm.pat, mx.scrutinee));
   }.st;
   s2 = s1.push(#pushPc(mx.scrutinee));
-  if !effect_table_is_branch_dead(b.effects, mx.scrutinee) {
-    s2.push(#enter(mx.scrutinee))
-  } else { s2 }
+  if !effect_table_is_branch_dead(b.effects, mx.scrutinee) { s2.push(#enter(mx.scrutinee)) } else { s2 }
 }
 
 /// Schedules `Expr::Else` children with base selector `pc` push/pop.
@@ -211,13 +207,11 @@ seed_remap_pat_flow_binds(b: TaintBuilder, r: RemapClause, owner_nid: int | #non
 }
 
 /// Scans one block statement list for primed state mutations, `return`, or unenclosed `break`.
-local scan_block_stmts_effect(
-  b: TaintBuilder,
-  stmts: [StmtId],
-  m0: bool,
-  br0: bool,
-  stack0: [ExprId],
-) -> (bool, bool, [ExprId]) {
+local scan_block_stmts_effect(b: TaintBuilder, stmts: [StmtId], m0: bool, br0: bool, stack0: [ExprId]) -> (
+  bool,
+  bool,
+  [ExprId],
+) {
   res = loop i {
     initial .m = m0;
     initial .br = br0;
@@ -261,8 +255,8 @@ local scan_block_stmts_effect(
   (res.m, res.br, res.stk)
 }
 
-/// Classifies whether an expression statement (`#expr`) contains a live primed state
-/// mutation / `return` (`out[0]`) or an unenclosed `break` (`out[1]`).
+/// Classifies whether an expression statement (`#expr`) contains a live primed state mutation / `return`
+/// (`out[0]`) or an unenclosed `break` (`out[1]`).
 expr_block_stmt_effect(b: TaintBuilder, root: ExprId) -> (bool, bool) {
   run = loop {
     initial .m = false;

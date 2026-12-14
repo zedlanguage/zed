@@ -20,11 +20,10 @@ import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 /// Inserts every unprimed `#name(s)` in [targets] into [out].
-local record_unprimed_targets(
-  it: StringInterner,
-  targets: [BindTarget],
-  out: Map(int, bool),
-) -> Map(int, bool) = loop i {
+local record_unprimed_targets(it: StringInterner, targets: [BindTarget], out: Map(int, bool)) -> Map(
+  int,
+  bool,
+) = loop i {
   initial .m = out;
   while i < targets.len;
   m' = match targets[i] {
@@ -35,11 +34,10 @@ local record_unprimed_targets(
 }.m;
 
 /// Records `#bound` index-key variables into [out] and pushes key expressions onto [exprs].
-local push_index_key_exprs(
-  keys: [IndexKey],
-  out: Map(int, bool),
-  exprs: [ExprId],
-) -> (Map(int, bool), [ExprId]) {
+local push_index_key_exprs(keys: [IndexKey], out: Map(int, bool), exprs: [ExprId]) -> (
+  Map(int, bool),
+  [ExprId],
+) {
   st = loop i {
     initial .m = out;
     initial .es = exprs;
@@ -54,11 +52,10 @@ local push_index_key_exprs(
 }
 
 /// Pushes boundary key and value expressions while recording bound index-key variables.
-local push_boundary_exprs(
-  boundaries: [BoundaryItem],
-  out: Map(int, bool),
-  exprs: [ExprId],
-) -> (Map(int, bool), [ExprId]) {
+local push_boundary_exprs(boundaries: [BoundaryItem], out: Map(int, bool), exprs: [ExprId]) -> (
+  Map(int, bool),
+  [ExprId],
+) {
   st = loop i {
     initial .m = out;
     initial .es = exprs;

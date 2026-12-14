@@ -71,9 +71,7 @@ local push_res_targets(
   res: Resolution | #none,
   out: [CalleeTarget],
 ) -> [CalleeTarget] = match res {
-  #resSingle(d) -> if scan.fn_infos.contains(d.raw) {
-    out.push(#fnDef(d))
-  } else {
+  #resSingle(d) -> if scan.fn_infos.contains(d.raw) { out.push(#fnDef(d)) } else {
     match scan.def_lambdas.get(d.raw) {
       #notFound -> out,
       lam_eid -> if scan.lambda_infos.contains(lam_eid) then out.push(#lamTarget(lam_eid)) else out,
@@ -96,9 +94,9 @@ local resolve_crypto_call_targets(ctx: CryptoCtx, scan: CryptoScan, call_eid: Ex
   empty_t: [CalleeTarget] = [];
   match ctx.env.selected_calls.get(call_eid) {
     #notFound -> match arena_expr(ctx.ast, call_eid) {
-      #call(c) -> if scan.lambda_infos.contains(c.callee) {
-        [#lamTarget(c.callee)]
-      } else { push_res_targets(ctx, scan, rv_expr_resolution(ctx.resolved, c.callee), empty_t) },
+      #call(c) -> if scan.lambda_infos.contains(c.callee) { [#lamTarget(c.callee)] } else {
+        push_res_targets(ctx, scan, rv_expr_resolution(ctx.resolved, c.callee), empty_t)
+      },
       #infixCall(_) -> push_res_targets(ctx, scan, rv_expr_resolution(ctx.resolved, call_eid), empty_t),
       #methodCall(mc) -> {
         empty_d: [DefId] = [];
@@ -232,7 +230,7 @@ local step_mark_callee_expr(
   #none -> (sc, false, erest, dstk),
   expr -> {
     (cse2, c1) = or_int_map(sc.cryptosafe_exprs, eid, cs_mask);
-    (dse2, c2) = if this_mask != 0 && (expr is #this) {
+    (dse2, c2) = if this_mask != 0 && expr is #this {
       or_int_map(sc.direct_secret_exprs, eid, this_mask)
     } else { (sc.direct_secret_exprs, false) };
     sc2 = sc with { cryptosafe_exprs = cse2, direct_secret_exprs = dse2 };
@@ -449,8 +447,9 @@ local propagate_transitive_callees(
   ctx: CryptoCtx,
   dead: DeadBranchTable,
   scan: CryptoScan,
-) -> CryptoScan = if scan.call_sites.len == 0
-  || scan.fn_infos.len == 0 && scan.lambda_infos.len == 0 { scan } else {
+) -> CryptoScan = if scan.call_sites.len == 0 || scan.fn_infos.len == 0 && scan.lambda_infos.len == 0 {
+  scan
+} else {
   loop {
     initial .sc = scan;
     initial .mm: Map(int, int) = Map();

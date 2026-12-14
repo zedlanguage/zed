@@ -36,12 +36,7 @@ struct CryptoCtx { env: CheckEnv, ast: AstArena, resolved: ResolvedView, interne
 struct CryptoParamSlot { name: SymId, def_id: DefId | #none }
 
 /// Metadata for a unit function, method, or lambda body used in transitive `@cryptosafe` checking.
-struct CryptoFnInfo {
-  is_method: bool,
-  params: [CryptoParamSlot],
-  body: ExprId,
-  active_cs_mask: int,
-}
+struct CryptoFnInfo { is_method: bool, params: [CryptoParamSlot], body: ExprId, active_cs_mask: int }
 
 /// Accumulated `@cryptosafe` label bitmasks, secret definitions, callables, and CT sites.
 struct CryptoScan {
@@ -127,12 +122,10 @@ intern_crypto_label(scan: CryptoScan, raw_name: Utf8String) -> (CryptoScan, int)
 };
 
 /// Extracts a combined label bitmask from facet/annotation arguments [args].
-local extract_arg_label_mask(
-  ast: AstArena,
-  args: [CallArg],
-  interner: StringInterner,
-  scan: CryptoScan,
-) -> (CryptoScan, int) {
+local extract_arg_label_mask(ast: AstArena, args: [CallArg], interner: StringInterner, scan: CryptoScan) -> (
+  CryptoScan,
+  int,
+) {
   res = loop i {
     initial .sc = scan;
     initial .mask = 0;
@@ -159,30 +152,26 @@ local extract_arg_label_mask(
 }
 
 /// Computes the protected secret-label bitmask for `@cryptosafe(...)` or `with cryptosafe(...)`.
-cryptosafe_call_mask(
-  ast: AstArena,
-  args: [CallArg],
-  interner: StringInterner,
-  scan: CryptoScan,
-) -> (CryptoScan, int) = if args.len == 0 { (scan, 1) } else {
+cryptosafe_call_mask(ast: AstArena, args: [CallArg], interner: StringInterner, scan: CryptoScan) -> (
+  CryptoScan,
+  int,
+) = if args.len == 0 { (scan, 1) } else {
   (sc1, m) = extract_arg_label_mask(ast, args, interner, scan);
   (sc1, if m == 0 then 1 else m)
 };
 
 /// Computes the combined protected secret-label bitmask across all `@cryptosafe` annotations in [annots].
-annots_cryptosafe_mask(
-  ast: AstArena,
-  annots: [Annot],
-  interner: StringInterner,
-  scan: CryptoScan,
-) -> (CryptoScan, int) {
+annots_cryptosafe_mask(ast: AstArena, annots: [Annot], interner: StringInterner, scan: CryptoScan) -> (
+  CryptoScan,
+  int,
+) {
   res = loop i {
     initial .sc = scan;
     initial .mask = 0;
     while i < annots.len;
     match annots[i] {
       #outOfBounds -> {},
-      a -> if (match interner_resolve(interner, a.name) { #none -> false, s -> s == "cryptosafe" }) {
+      a -> if match interner_resolve(interner, a.name) { #none -> false, s -> s == "cryptosafe" } {
         (sc1, m1) = cryptosafe_call_mask(ast, a.args, interner, sc);
         sc' = sc1;
         mask' = bitOr(mask, m1);
@@ -207,12 +196,10 @@ facet_call_secret_mask(
 };
 
 /// Computes the combined secret/taint bitmask across all annotations in [annots].
-annots_secret_mask(
-  ast: AstArena,
-  annots: [Annot],
-  interner: StringInterner,
-  scan: CryptoScan,
-) -> (CryptoScan, int) {
+annots_secret_mask(ast: AstArena, annots: [Annot], interner: StringInterner, scan: CryptoScan) -> (
+  CryptoScan,
+  int,
+) {
   res = loop i {
     initial .sc = scan;
     initial .mask = 0;
@@ -230,12 +217,10 @@ annots_secret_mask(
 }
 
 /// Iteratively computes the combined secret/taint bitmask across AST type [root].
-ast_type_secret_mask(
-  ast: AstArena,
-  root: TypeId,
-  interner: StringInterner,
-  scan: CryptoScan,
-) -> (CryptoScan, int) {
+ast_type_secret_mask(ast: AstArena, root: TypeId, interner: StringInterner, scan: CryptoScan) -> (
+  CryptoScan,
+  int,
+) {
   et: [TypeId] = [];
   ef: [TypeFacet] = [];
   res = loop {
@@ -296,9 +281,7 @@ scan_params_crypto(
           #none -> sc0,
           tid -> {
             (sc_t, sm) = ast_type_secret_mask(ctx.ast, tid, ctx.interner, sc0);
-            if sm != 0 {
-              match pdef { #none -> sc_t, d -> or_secret_def(sc_t, d.raw, sm) }
-            } else { sc_t }
+            if sm != 0 { match pdef { #none -> sc_t, d -> or_secret_def(sc_t, d.raw, sm) } } else { sc_t }
           },
         };
         ew' = match p.default { #none -> ew, d -> ew.push((d, cs_mask, eg)) };
