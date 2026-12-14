@@ -29,10 +29,10 @@ use zed_rt::{
 static ALLOC: CountingAllocator = CountingAllocator;
 
 type TestResult = Result<(), Box<dyn Error>>;
-type CellFn = dyn Fn(&[usize], &dyn Fn(&[usize]) -> i64) -> i64 + Sync;
+type CellFn<'a> = dyn Fn(&[usize], &dyn Fn(&[usize]) -> i64) -> i64 + Sync + 'a;
 
 /// Adapter running a coordinate cell function through the engine (default strips).
-struct FnKernel<'a>(&'a CellFn);
+struct FnKernel<'a>(&'a CellFn<'a>);
 
 impl AffineCellKernel for FnKernel<'_> {
     fn eval_cell(&self, c: &[usize], _flat: usize, view: &AffineGridView<'_>) -> CellOutcome<i64> {
@@ -101,7 +101,7 @@ fn reference(
     dims: &[usize],
     normal: &[i64],
     deps: &[&[i32]],
-    f: &CellFn,
+    f: &CellFn<'_>,
 ) -> Result<Vec<i64>, WavefrontError> {
     let spec = AffineWavefrontSpec::new(dims, normal, deps)?;
     let plan = HyperplanePlan::build(dims, &HyperplaneSchedule::plan(normal, deps)?)?;
@@ -153,7 +153,7 @@ const LCS3D: Shape = ("lcs3d", &[48, 48, 48], &[1, 1, 1], &LCS3, 65_536);
 const SKEW3D: Shape = ("skew3d", &[32, 32, 32], &[2, 1, 1], &SKEW3, 4_096);
 const GRID4D: Shape = ("grid4d", &[10; 4], &[1; 4], &GRID4, 4_096);
 
-fn check_parity(shape: Shape, kernel: &dyn AffineCellKernel, f: &CellFn) -> TestResult {
+fn check_parity(shape: Shape, kernel: &dyn AffineCellKernel, f: &CellFn<'_>) -> TestResult {
     let (name, dims, normal, deps, quantum) = shape;
     let want = reference(dims, normal, deps, f)?;
     for workers in [1usize, 2, 4, 8] {
