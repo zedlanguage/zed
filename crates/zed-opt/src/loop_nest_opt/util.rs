@@ -437,22 +437,26 @@ pub(super) fn check_inner_reduction(
     (!other_uses).then_some(())
 }
 
+pub(super) type GuardedHoistCtx<'a> = (
+    (RegionId, NodeId, RegionId),
+    &'a FastHashSet<RegionId>,
+    &'a FastHashMap<ValueId, ValueId>,
+);
+
+pub(super) type GuardedHoistSpec<'a> = (
+    RegionId,
+    usize,
+    &'a mut [ValueId],
+    &'a [EdgeFact],
+    &'a EdgeFact,
+);
+
 pub(super) fn emit_guarded_hoisted_theta(
     module: &mut ZirModule,
     batch: &mut RewriteBatch,
-    (ctx, subtree, init_map): (
-        (RegionId, NodeId, RegionId),
-        &FastHashSet<RegionId>,
-        &FastHashMap<ValueId, ValueId>,
-    ),
+    (ctx, subtree, init_map): GuardedHoistCtx<'_>,
     (gsel, run_t): (ValueId, bool),
-    (hb, acc_slot, m_ins, t_ofacts, sum_f): (
-        RegionId,
-        usize,
-        &mut [ValueId],
-        &[EdgeFact],
-        &EdgeFact,
-    ),
+    (hb, acc_slot, m_ins, t_ofacts, sum_f): GuardedHoistSpec<'_>,
 ) -> ValueId {
     let (parent_rid, outer_nid, _) = ctx;
     let sp = module.node_span(outer_nid).unwrap_or_else(Span::synthetic);

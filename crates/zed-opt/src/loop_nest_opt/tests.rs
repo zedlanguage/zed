@@ -128,6 +128,7 @@ fn dom_iv(lo: i64, hi: i64) -> EF {
 }
 fn count_in_thetas(m: &ZirModule, pred: impl Fn(NodeKind) -> bool) -> usize {
     m.regions
+        .as_slice()
         .iter()
         .filter(|r| r.kind == RegionKind::ThetaBody)
         .flat_map(|r| r.nodes.iter())
@@ -430,18 +431,36 @@ fn add_nested_float_loops(t: &mut Tb, root: R, n_val: V) -> ZRes<V> {
         EF::typed(ZirType::F32),
         t.ci(root, 0)?,
     );
-    let (_, fz64) =
-        t.b.emit_const(root, ConstVal::F64(0.0), f64_f.clone(), t.sp)?;
-    let (_, fz32) =
-        t.b.emit_const(root, ConstVal::F32(0.0), f32_f.clone(), t.sp)?;
+    let (_, fz64) = t.b.emit_const(
+        root,
+        ConstVal::F64(zed_num::CanonF64::new(0.0)),
+        f64_f.clone(),
+        t.sp,
+    )?;
+    let (_, fz32) = t.b.emit_const(
+        root,
+        ConstVal::F32(zed_num::CanonF32::new(0.0)),
+        f32_f.clone(),
+        t.sp,
+    )?;
     let ofacts = [dom_iv(0, 32), f64_f.clone(), f32_f.clone()];
     let (ob, op) = t.reg(RegionKind::ThetaBody, &ofacts)?;
     let s64 = t.loop1(ob, 0, n_val, op[1], f64_f.clone(), |t, b, _, acc| {
-        let (_, step) = t.b.emit_const(b, ConstVal::F64(1.5), f64_f.clone(), t.sp)?;
+        let (_, step) = t.b.emit_const(
+            b,
+            ConstVal::F64(zed_num::CanonF64::new(1.5)),
+            f64_f.clone(),
+            t.sp,
+        )?;
         t.pf(b, PrimOp::Add, &[acc, step], f64_f)
     })?;
     let s32 = t.loop1(ob, 0, n_val, op[2], f32_f.clone(), |t, b, _, acc| {
-        let (_, step) = t.b.emit_const(b, ConstVal::F32(2.0), f32_f.clone(), t.sp)?;
+        let (_, step) = t.b.emit_const(
+            b,
+            ConstVal::F32(zed_num::CanonF32::new(2.0)),
+            f32_f.clone(),
+            t.sp,
+        )?;
         t.pf(b, PrimOp::Add, &[acc, step], f32_f)
     })?;
     t.close_iv(ob, op[0], 1, n_val, &[s64, s32])?;
