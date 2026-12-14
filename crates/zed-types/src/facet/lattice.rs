@@ -4,7 +4,7 @@
 
 use zed_hash::Hasher;
 
-use super::FacetError;
+use super::error::{FacetError, check_unique_lattice_names};
 
 /// The nine normative algebraic laws of `Lattice(E)` (`design/04-04 §2.2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,6 +65,7 @@ impl FiniteLattice {
                 "finite lattice with {n} elements exceeds u16::MAX elements"
             )));
         }
+        check_unique_lattice_names(&elem_names)?;
         let n_sq = n.saturating_mul(n);
         if usize::from(top) >= n {
             return Err(bad_table(format!("top index {top} out of range 0..{n}")));
@@ -119,6 +120,7 @@ impl FiniteLattice {
         let top = atoms.len() as u16;
         let mut names = atoms;
         names.push(top_name.into());
+        check_unique_lattice_names(&names)?;
         Ok(Self::flat_tables(names, top))
     }
 
@@ -169,6 +171,7 @@ impl FiniteLattice {
                 ascending_names.len()
             )));
         }
+        check_unique_lattice_names(&ascending_names)?;
         Ok(Self::chain_tables(ascending_names))
     }
 

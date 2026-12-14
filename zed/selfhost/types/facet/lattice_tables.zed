@@ -7,6 +7,8 @@ import types.core_rt.fmt_num.{int_to_str};
 
 import types.facet.error.{FacetError};
 
+import types.facet.name_index.{facet_name_index_empty, facet_name_index_get, facet_name_index_push};
+
 /// Single entry in an explicit `meet` table: either `#empty` (no lower bound) or `#elem(d)`.
 ///
 /// Mirrors Rust `Option<u16>` inside `Option<Vec<Option<u16>>>` and Zed's `((E, E) -> E | #empty) | #none`
@@ -75,6 +77,34 @@ lattice_default_narrow(n: int) -> [int] {
     a' = a + 1;
     out' = row;
   }.out
+}
+
+/// Validates that every element name in [elem_names] is distinct in `O(n)` time.
+///
+/// ## Params
+/// - [elem_names]: candidate element names.
+///
+/// ## Returns
+/// `#ok` if all names are distinct, else `#err(#malformedLatticeTable(...))`.
+lattice_check_unique_names(elem_names: [Utf8String]) -> #ok | #err(FacetError) {
+  loop {
+    initial i = 0;
+    initial seen = facet_name_index_empty();
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while i < elem_names.len && !done;
+    name = elem_names[i] else #outOfBounds -> "";
+    match facet_name_index_get(seen, name) {
+      #notFound -> {
+        seen' = facet_name_index_push(seen, name);
+        i' = i + 1;
+      },
+      _ -> {
+        res' = #err(#malformedLatticeTable("duplicate lattice element name `" ++ name ++ "`"));
+        done' = true;
+      },
+    };
+  }.res
 }
 
 /// Validates that every index in [table] lies in `0..n`.

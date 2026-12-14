@@ -258,22 +258,7 @@ impl CanonFmt<'_> {
             && let Some(t) = tail
             && !matches!(self.arena.expr(t), Some(Expr::Block { .. }))
         {
-            let wrap_lambda = matches!(self.arena.expr(t), Some(Expr::Lambda { .. }));
-            self.begin_frame();
-            self.push_char('{');
-            self.begin_frame();
-            self.push_line();
-            if wrap_lambda {
-                self.push_char('(');
-            }
-            self.push_expr(t, PREC_LAMBDA, false);
-            if wrap_lambda {
-                self.push_char(')');
-            }
-            self.end_nest();
-            self.push_line();
-            self.push_char('}');
-            self.end_group();
+            self.expand_inline_tail_block(t);
             return;
         }
 
@@ -326,6 +311,25 @@ impl CanonFmt<'_> {
         self.end_nest();
         self.push_hard_line();
         self.push_char('}');
+    }
+
+    fn expand_inline_tail_block(&mut self, tail: ExprId) {
+        let wrap_lambda = matches!(self.arena.expr(tail), Some(Expr::Lambda { .. }));
+        self.begin_frame();
+        self.push_char('{');
+        self.begin_frame();
+        self.push_line();
+        if wrap_lambda {
+            self.push_char('(');
+        }
+        self.push_expr(tail, PREC_LAMBDA, false);
+        if wrap_lambda {
+            self.push_char(')');
+        }
+        self.end_nest();
+        self.push_line();
+        self.push_char('}');
+        self.end_group();
     }
 
     fn expand_lambda(&mut self, id: ExprId, params: &[Param], body: ExprId) {

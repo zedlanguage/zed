@@ -126,29 +126,9 @@ impl CompiledUserGrammar {
     ) -> Result<(), GrammarExecError> {
         match item {
             BinaryItemPlan::AtOffset { byte_offset, inner } => {
-                if writer.bit_pos() != byte_offset.saturating_mul(8) {
-                    return Err(GrammarExecError::SerializeMismatch {
-                        rule: "at".to_owned(),
-                        detail: format!("expected bit offset {}", byte_offset.saturating_mul(8)),
-                    });
-                }
-                tasks.push(EncTask::Item {
-                    item: inner,
-                    val,
-                    struct_ctx,
-                });
-                Ok(())
+                Self::encode_at_offset(*byte_offset, inner, val, struct_ctx, writer, tasks)
             }
-            BinaryItemPlan::BytesLit { start, len } => {
-                let slice = &self.lit_bytes[*start as usize..(*start + *len) as usize];
-                if !writer.write_bytes(slice) {
-                    return Err(GrammarExecError::SerializeMismatch {
-                        rule: "bytes".to_owned(),
-                        detail: "unaligned byte literal write".to_owned(),
-                    });
-                }
-                Ok(())
-            }
+            BinaryItemPlan::BytesLit { start, len } => self.encode_bytes_lit(*start, *len, writer),
             BinaryItemPlan::Scalar {
                 field,
                 scalar,
@@ -202,6 +182,44 @@ impl CompiledUserGrammar {
                 self.encode_terminated(*field, *sentinel, val, struct_ctx, doc, writer)
             }
         }
+    }
+
+    fn encode_at_offset<'a>(
+        byte_offset: u64,
+        inner: &'a BinaryItemPlan,
+        val: ParsedValueId,
+        struct_ctx: Option<ParsedValueId>,
+        writer: &BitWriter,
+        tasks: &mut Vec<EncTask<'a>>,
+    ) -> Result<(), GrammarExecError> {
+        if writer.bit_pos() != byte_offset.saturating_mul(8) {
+            return Err(GrammarExecError::SerializeMismatch {
+                rule: "at".to_owned(),
+                detail: format!("expected bit offset {}", byte_offset.saturating_mul(8)),
+            });
+        }
+        tasks.push(EncTask::Item {
+            item: inner,
+            val,
+            struct_ctx,
+        });
+        Ok(())
+    }
+
+    fn encode_bytes_lit(
+        &self,
+        start: u32,
+        len: u32,
+        writer: &mut BitWriter,
+    ) -> Result<(), GrammarExecError> {
+        let slice = &self.lit_bytes[start as usize..(start + len) as usize];
+        if !writer.write_bytes(slice) {
+            return Err(GrammarExecError::SerializeMismatch {
+                rule: "bytes".to_owned(),
+                detail: "unaligned byte literal write".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     #[expect(

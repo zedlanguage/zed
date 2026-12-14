@@ -162,6 +162,12 @@ impl LoopWalker<'_> {
                     }
                 }
             }
+            _ => self.push_control_expr_children(expr, in_nested_for),
+        }
+    }
+
+    fn push_control_expr_children(&mut self, expr: &Expr, in_nested_for: bool) {
+        match expr {
             Expr::Record(fields) => {
                 for f in fields {
                     if let Some(v) = f.value {
@@ -175,12 +181,6 @@ impl LoopWalker<'_> {
                     self.push_expr(v, in_nested_for);
                 }
             }
-            _ => self.push_control_expr_children(expr, in_nested_for),
-        }
-    }
-
-    fn push_control_expr_children(&mut self, expr: &Expr, in_nested_for: bool) {
-        match expr {
             Expr::If {
                 cond,
                 then_branch,

@@ -162,15 +162,8 @@ impl Parser<'_> {
                     j += 1;
                 }
                 TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
-                    if tok.kind == TokenKind::LBrace
-                        && in_for_head
-                        && self.prev_ends_head_operand(j)
-                    {
-                        if head_ctrl_braces > 0 {
-                            head_ctrl_braces -= 1;
-                        } else {
-                            in_for_head = false;
-                        }
+                    if tok.kind == TokenKind::LBrace && in_for_head {
+                        self.step_for_head_lbrace(j, &mut in_for_head, &mut head_ctrl_braces);
                     }
                     let Some(close) = self.find_matching_paren(j) else {
                         return BodyBraceKind::Block;
@@ -206,6 +199,21 @@ impl Parser<'_> {
             }
         }
         BodyBraceKind::Block
+    }
+
+    fn step_for_head_lbrace(
+        &self,
+        lbrace_idx: usize,
+        in_for_head: &mut bool,
+        head_ctrl_braces: &mut usize,
+    ) {
+        if self.prev_ends_head_operand(lbrace_idx) {
+            if *head_ctrl_braces > 0 {
+                *head_ctrl_braces -= 1;
+            } else {
+                *in_for_head = false;
+            }
+        }
     }
 
     fn is_body_lambda_head(&self, arrow_idx: usize) -> bool {

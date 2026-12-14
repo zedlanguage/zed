@@ -168,7 +168,12 @@ impl WalkCtx<'_> {
                 Work::PropagateCall { call_id, callee } => {
                     if !matches!(
                         self.arena.expr(callee),
-                        Some(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::InfixCall { .. })
+                        Some(
+                            Expr::Call { .. }
+                                | Expr::MethodCall { .. }
+                                | Expr::MutMethodCall { .. }
+                                | Expr::InfixCall { .. }
+                        )
                     ) && let Some(&res) = self.expr_res.get(callee.0)
                         && matches!(res, Resolution::Single(_) | Resolution::Overload(_))
                     {
