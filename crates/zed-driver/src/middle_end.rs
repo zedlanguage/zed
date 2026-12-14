@@ -483,3 +483,7 @@ fn run_egraph_and_fusion_passes(
 #[cfg(test)]
 #[path = "middle_end_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "middle_end_o17_tests.rs"]
+mod o17_tests;

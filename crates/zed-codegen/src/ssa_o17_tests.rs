@@ -67,7 +67,6 @@ fn lower_both(b: ModuleBuilder, proof_opts: bool) -> Result<String, Box<dyn Erro
         opt_level: OptLevel::Speed,
         enable_proof_opts: proof_opts,
         emit: EmitKind::Clif,
-        ..InspectConfig::default()
     };
     let out = inspect_module_codegen(&zir, &rc, AtomTable::default(), None, cfg)?;
     let jcfg = JitConfig {
@@ -345,7 +344,6 @@ fn ssa_prim_covers_remaining_consts_bool_f32_and_misc_ops() -> TestRes {
             opt_level: OptLevel::Speed,
             enable_proof_opts: proof_opts,
             emit: EmitKind::Clif,
-            ..InspectConfig::default()
         };
         let out = inspect_module_codegen(&zir, &rc, AtomTable::default(), None, cfg)?;
         let jcfg = JitConfig {

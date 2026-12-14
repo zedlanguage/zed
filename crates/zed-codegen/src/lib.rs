@@ -142,6 +142,8 @@ pub mod ssa_memo;
 mod ssa_o10_tests;
 #[cfg(test)]
 mod ssa_o17_tests;
+#[cfg(test)]
+mod ssa_o17_tests_b;
 mod ssa_par_fold;
 pub mod ssa_par_fork;
 mod ssa_persist_store;
