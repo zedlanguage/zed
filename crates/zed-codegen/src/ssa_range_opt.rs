@@ -296,9 +296,6 @@ fn try_emit_bit_superopt<M: Module>(
     b: Value,
 ) -> Option<SsaVal> {
     if op == PrimOp::BitAnd {
-        if lhs == rhs {
-            return Some(SsaVal::I64(a));
-        }
         for (ov, oval, mv) in [(lhs, a, rhs), (rhs, b, lhs)] {
             if let Some(m) = resolve_const_i64(fl, mv) {
                 if m == 0
@@ -316,14 +313,6 @@ fn try_emit_bit_superopt<M: Module>(
         }
         let _ = classify_bit_idiom(fl, lhs, rhs);
         return None;
-    }
-    if lhs == rhs {
-        let res = if op == PrimOp::BitXor {
-            fl.builder.ins().iconst(types::I64, 0)
-        } else {
-            a
-        };
-        return Some(SsaVal::I64(res));
     }
     if op == PrimOp::BitOr
         && (resolve_const_i64(fl, rhs) == Some(-1) || resolve_const_i64(fl, lhs) == Some(-1))
@@ -396,7 +385,6 @@ pub(crate) fn try_emit_i64_superopt<M: Module>(
             }),
         PrimOp::Shl => shl_const_fits_i64(fl, lhs, rhs, opt.elide_overflow)
             .map(|k| SsaVal::I64(fl.builder.ins().ishl_imm_u(a, k))),
-        PrimOp::Sub if lhs == rhs => Some(SsaVal::I64(fl.builder.ins().iconst(types::I64, 0))),
         PrimOp::Add if opt.elide_overflow => {
             if lhs == rhs {
                 return Some(SsaVal::I64(fl.builder.ins().ishl_imm_u(a, 1)));
