@@ -6,12 +6,15 @@
 use std::error::Error;
 use std::hint::black_box;
 
-use zed_benchkit::{BytesExpectation, WorkExpectation, check_scaling};
+use zed_benchkit::{BytesExpectation, CountingAllocator, WorkExpectation, check_scaling};
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{
     CompileConfig, CompiledUnit, MiddleEndLevel, SyntaxMode, compile_source_with_mode,
 };
 use zed_rt::{OwnedWord, RtContext};
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -57,7 +60,7 @@ hot(n: int) -> int = {
     }.acc;
     int(res)
 };
-main() -> int = hot(16);
+main(m: MainArgs) -> int = hot(m.args.len + 16);
 "#;
     let (jit, fid) = compile_jit(src, "hot")?;
     let mut warm_ctx = RtContext::new(256);
@@ -99,7 +102,7 @@ push_n(n: int) -> int = {
     }.arr;
     xs.len
 };
-main() -> int = push_n(16);
+main(m: MainArgs) -> int = push_n(m.args.len + 16);
 "#;
     let (jit, fid) = compile_jit(src, "push_n")?;
     let mut warm_ctx = RtContext::new(256);
@@ -133,7 +136,7 @@ main() -> int = push_n(16);
 
 #[test]
 fn wave_o15b_scaling_negative_controls() -> TestRes {
-    // 1. Quadratic work must fail `WorkExpectation::Linear`.
+    // 1. Quadratic work must fail `check_scaling` (`WorkLimitExceeded`).
     let quad = check_scaling(
         "wave_o15b_neg_quadratic",
         64,
@@ -148,10 +151,10 @@ fn wave_o15b_scaling_negative_controls() -> TestRes {
             }
             black_box(s)
         },
-    )?;
+    );
     assert!(
-        quad.assert_work(WorkExpectation::Linear { min_ratio: 1.5 })
-            .is_err()
+        quad.is_err(),
+        "quadratic work must fail linear scaling check"
     );
 
     // 2. Heap allocation must fail `BytesExpectation::ExpectZero`.
