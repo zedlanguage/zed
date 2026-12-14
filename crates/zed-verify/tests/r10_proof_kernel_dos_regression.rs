@@ -220,7 +220,7 @@ fn int_bit_ceiling_boundary_and_eval_and_proof_step_budgets() -> TestRes {
             max_points: 65_536,
         }),
     };
-    assert!(MAX_EVAL_STEPS < 16_384 * 96);
+    const { assert!(MAX_EVAL_STEPS < 16_384 * 96) };
     assert_eq!(
         ProofKernel::verify(&ctx, &step_goal, &step_proof),
         Err(ProofError::EvalFailed {
