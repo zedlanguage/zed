@@ -223,7 +223,9 @@ fn mix_local_l2_disambiguates_same_named_callees_and_outer_captures() -> TestRes
         .nodes
         .iter()
         .filter_map(|&nid| match res_mod.nodes.get(nid).map(|n| n.kind) {
-            Some(NodeKind::Apply(ApplyTarget::Direct(target))) => Some(target),
+            Some(NodeKind::Apply {
+                target: ApplyTarget::Direct(target),
+            }) => Some(target),
             _ => None,
         })
         .collect();
@@ -242,7 +244,9 @@ fn mix_local_l2_disambiguates_same_named_callees_and_outer_captures() -> TestRes
         reg.nodes
             .iter()
             .find_map(|&nid| match res_mod.nodes.get(nid).map(|n| n.kind) {
-                Some(NodeKind::Apply(ApplyTarget::Direct(t))) => Some(t),
+                Some(NodeKind::Apply {
+                    target: ApplyTarget::Direct(t),
+                }) => Some(t),
                 _ => None,
             })
     };

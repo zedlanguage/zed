@@ -241,18 +241,20 @@ rich_loop_binders(limit: int, xs: [int], mp: Map(int, int), pb: PairBox) -> int 
     while acc < limit;
     @inline
     local helper_fn(v: int) -> int = v + 1;
-    local arr[idx in 0..<2] = idx + 1 with arr[0] = 1;
+    local arr[idx in 1..<2] = idx + 1 with arr[0] = 1;
     local comp = for y in xs where y > 0 { y + 1 };
     local rem = (mp as rk -> rv into rk -> (rv + 1));
     local sub = loop inner_step {
         initial s = 0;
         while s < 1;
-        s' = s + 1 + inner_step - inner_step;
+        local _ = inner_step;
+        s' = s + 1;
     }.s;
-    local pat_v = match (pb, xs, #tag(1, x: 2)) {
-        (PairBox(a:, b: bv), [], #tag(p0, x: px)) -> a + bv + p0 + px,
+    local pat_v = match (pb, xs, #tag(1, 2)) {
+        (PairBox(a:, b: bv), [], #tag(p0, p1)) -> a + bv + p0 + p1,
         ({ a: ra, b: _ }, [h, ..tl], _) -> ra + h + tl.len(),
         (_, [..all_rest], _) -> all_rest.len(),
+        _ -> 0,
     };
     local is_v = match acc {
         (0 | 1) -> 1,
@@ -260,8 +262,8 @@ rich_loop_binders(limit: int, xs: [int], mp: Map(int, int), pb: PairBox) -> int 
     };
     local fallible: int | #oops = acc;
     local recov = fallible else #oops -> 0;
-    local sum_a = helper_fn(arr[0] else #outOfBounds -> 0) + comp.len() + rem.len();
-    local _ = sum_a + sub + pat_v + is_v + recov + outer_step - outer_step;
+    local sum_a = helper_fn(arr[0]) + comp.len() + rem.len();
+    local _ = sum_a + sub + pat_v + is_v + recov + outer_step;
     acc' = acc + 1;
 }.acc;
 "#;
@@ -285,7 +287,7 @@ fn expr_remap_propagates_effects_idempotency_memoized_and_erased_checks() -> Tes
     // 1. Effects, idempotency, and `@memoized` impurity inside `Expr::Remap`.
     let eff_src = r#"
 @idempotent
-@foreign(writesExternal: true)
+@foreign(writesExternal: true, idempotentWrite: true)
 kv_put: (int, int) -> int;
 
 @foreign(writesExternal: true)
