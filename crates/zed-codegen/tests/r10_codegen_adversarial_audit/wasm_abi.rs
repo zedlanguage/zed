@@ -425,5 +425,81 @@ fn t05_wasm_prim_and_module_abi_coverage() -> Res {
         let wm = mb.finish();
         let _ = lower_wat(&wm, &names, atoms, target)?;
     }
+    // Exercise wasm/prim.rs RecordGet (call $field), RecordMake unpaired/non-atom key errors, and Unsupported prim.
+    let mut mb_r = ModuleBuilder::new();
+    let (fr, rr, _) = mb_r.begin_function(names.intern("main"), &[], true, Span::synthetic())?;
+    let k0 = mb_r
+        .emit_const(
+            rr,
+            ConstVal::Atom(tag_sym),
+            EdgeFact::typed(ZirType::Atom(Some(tag_sym))),
+            Span::synthetic(),
+        )?
+        .1;
+    let v0 = mb_r
+        .emit_const(
+            rr,
+            ConstVal::Int(Int::from(7)),
+            EdgeFact::typed(ZirType::Int),
+            Span::synthetic(),
+        )?
+        .1;
+    let rec = mb_r
+        .emit_prim(
+            rr,
+            PrimOp::RecordMake,
+            &[k0, v0],
+            EdgeFact::typed(ZirType::Unknown),
+            Span::synthetic(),
+        )?
+        .1;
+    let got = mb_r
+        .emit_prim(
+            rr,
+            PrimOp::RecordGet(tag_sym),
+            &[rec],
+            EdgeFact::typed(ZirType::Int),
+            Span::synthetic(),
+        )?
+        .1;
+    mb_r.set_region_results(rr, &[got])?;
+    mb_r.set_entry(fr);
+    let wat_rec = lower_wat(&mb_r.finish(), &names, atoms, WasmHost::Wasi)?;
+    assert!(wat_rec.contains("call $field"));
+    for (op, args) in [
+        (PrimOp::RecordMake, vec![ConstVal::Atom(tag_sym)]),
+        (
+            PrimOp::RecordMake,
+            vec![ConstVal::Int(Int::from(1)), ConstVal::Int(Int::from(2))],
+        ),
+        (PrimOp::StoreOp, vec![]),
+    ] {
+        let mut me = ModuleBuilder::new();
+        let (fe, re, _) = me.begin_function(names.intern("main"), &[], true, Span::synthetic())?;
+        let mut ins = Vec::new();
+        for a in args {
+            let t = if matches!(a, ConstVal::Atom(_)) {
+                ZirType::Atom(Some(tag_sym))
+            } else {
+                ZirType::Int
+            };
+            ins.push(
+                me.emit_const(re, a, EdgeFact::typed(t), Span::synthetic())?
+                    .1,
+            );
+        }
+        let out = me
+            .emit_prim(
+                re,
+                op,
+                &ins,
+                EdgeFact::typed(ZirType::Int),
+                Span::synthetic(),
+            )?
+            .1;
+        me.set_region_results(re, &[out])?;
+        me.set_entry(fe);
+        assert!(lower_wat(&me.finish(), &names, atoms, WasmHost::Wasi).is_err());
+    }
     Ok(())
 }
