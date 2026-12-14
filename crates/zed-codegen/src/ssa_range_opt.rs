@@ -77,6 +77,21 @@ pub const fn is_redundant_bitmask(mask: i64, lo: i128, hi: i128) -> bool {
     mask >= 0 && (m & m.wrapping_add(1)) == 0 && lo >= 0 && hi <= (mask as i128)
 }
 
+/// Returns `true` when `x ≡ rem (mod modulus)` guarantees `(x & mask) == 0`
+/// (`rem == 0`, `modulus = 2^p` with `1 <= p <= 63`, and `mask` sets only bits `< p`).
+#[must_use]
+pub const fn is_congruent_zero_bitmask(mask: i64, rem: i128, modulus: i128) -> bool {
+    if rem != 0 || modulus < 2 || modulus > (1i128 << 63) {
+        return false;
+    }
+    let m_u = modulus.cast_unsigned();
+    if !m_u.is_power_of_two() {
+        return false;
+    }
+    let mask_u = mask.cast_unsigned() as u128;
+    (mask_u & (m_u - 1)) == mask_u
+}
+
 /// Returns `(shift, add_self)` for LEA-friendly multiplier `k ∈ {2, 3, 4, 5, 8, 9}`.
 #[must_use]
 pub const fn lea_scale_factor(k: i64) -> Option<(i64, bool)> {
@@ -188,6 +203,15 @@ fn value_bounds<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> Option
         .and_then(|f| f.domain.as_ref().and_then(domain_i128_bounds))
 }
 
+fn value_congruence<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> Option<(i128, i128)> {
+    let dom = fl.mctx.zir.edge_fact(vid)?.domain.as_ref()?;
+    if dom.is_bottom {
+        return None;
+    }
+    let cong = dom.congruence.as_ref()?;
+    Some((cong.rem.to_i128()?, cong.modulus.to_i128()?))
+}
+
 /// Classifies `x & (x - 1)` (`Blsr`) and `x & -x` (`Blsi`) on unboxed `i64` inputs.
 pub(crate) fn classify_bit_idiom<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
@@ -277,7 +301,10 @@ fn try_emit_bit_superopt<M: Module>(
         }
         for (ov, oval, mv) in [(lhs, a, rhs), (rhs, b, lhs)] {
             if let Some(m) = resolve_const_i64(fl, mv) {
-                if m == 0 {
+                if m == 0
+                    || value_congruence(fl, ov)
+                        .is_some_and(|(r, md)| is_congruent_zero_bitmask(m, r, md))
+                {
                     return Some(SsaVal::I64(fl.builder.ins().iconst(types::I64, 0)));
                 }
                 if m == -1
@@ -344,13 +371,29 @@ pub(crate) fn try_emit_i64_superopt<M: Module>(
     opt: NodeOptInfo,
 ) -> Option<SsaVal> {
     let &[lhs, rhs] = inputs else { return None };
+    if lhs == rhs {
+        match op {
+            PrimOp::Sub | PrimOp::BitXor => {
+                return Some(SsaVal::I64(fl.builder.ins().iconst(types::I64, 0)));
+            }
+            PrimOp::BitAnd | PrimOp::BitOr => return Some(SsaVal::I64(a)),
+            _ => {}
+        }
+    }
     match op {
         PrimOp::BitAnd | PrimOp::BitOr | PrimOp::BitXor => {
             try_emit_bit_superopt(fl, op, lhs, rhs, a, b)
         }
         PrimOp::Shr => resolve_const_i64(fl, rhs)
             .filter(|k| (0..64).contains(k))
-            .map(|k| SsaVal::I64(fl.builder.ins().sshr_imm_s(a, k))),
+            .map(|k| {
+                let shifted = if value_bounds(fl, lhs).is_some_and(|(lo, _)| lo >= 0) {
+                    fl.builder.ins().ushr_imm_u(a, k)
+                } else {
+                    fl.builder.ins().sshr_imm_s(a, k)
+                };
+                SsaVal::I64(shifted)
+            }),
         PrimOp::Shl => shl_const_fits_i64(fl, lhs, rhs, opt.elide_overflow)
             .map(|k| SsaVal::I64(fl.builder.ins().ishl_imm_u(a, k))),
         PrimOp::Sub if lhs == rhs => Some(SsaVal::I64(fl.builder.ins().iconst(types::I64, 0))),
@@ -398,8 +441,42 @@ fn extract_region_cmp_bound<M: Module>(
         .and_then(|res| extract_i64_cmp_bound(fl, res))
 }
 
+/// Verifies that `rid` contains only pure constant/comparison nodes with zero
+/// side effects, zero RC operations, and zero atomic promotions so eliding the
+/// branch in [`try_emit_gamma_range_check`] is observationally equivalent.
+fn is_pure_range_region<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) -> bool {
+    let (Some(reg), Some(rplan)) = (fl.mctx.zir.regions.get(rid), fl.mctx.rc.region(rid)) else {
+        return false;
+    };
+    if reg.results.len() != 1
+        || !rplan.entry_ops.is_empty()
+        || !rplan.exit_ops.is_empty()
+        || !fl.mctx.rc.region_refills(rid).is_empty()
+        || fl.mctx.share.has_region_exit_promotions(rid)
+    {
+        return false;
+    }
+    rplan.node_order.iter().all(|&nid| {
+        let has_rc = fl
+            .mctx
+            .rc
+            .node(nid)
+            .is_some_and(|o| !o.pre.is_empty() || !o.post.is_empty());
+        !has_rc
+            && !fl.mctx.share.has_node_promotions(nid)
+            && fl.mctx.zir.nodes.get(nid).is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    NodeKind::Const(_)
+                        | NodeKind::Prim(PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge)
+                )
+            })
+    })
+}
+
 /// Fuses short-circuiting `Gamma` range checks (`if x >= lo then x <= hi else false`
-/// and `if x < lo then true else x > hi`) into a single unsigned compare.
+/// and `if x < lo then true else x > hi`) into a single unsigned compare when both
+/// branch regions are pure, side-effect-free, and RC-op-free.
 pub(crate) fn try_emit_gamma_range_check<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sel_vid: ValueId,
@@ -410,6 +487,9 @@ pub(crate) fn try_emit_gamma_range_check<M: Module>(
     let ([br_false, br_true], &[ValRepr::UnboxedBool]) = (br_ids, out_reprs) else {
         return None;
     };
+    if !is_pure_range_region(fl, *br_false) || !is_pure_range_region(fl, *br_true) {
+        return None;
+    }
     let lhs = extract_i64_cmp_bound(fl, sel_vid)?;
     let (is_and, other_rid) = if region_const_bool(fl, *br_false) == Some(false) {
         (true, *br_true)

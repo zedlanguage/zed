@@ -164,7 +164,10 @@ fn strides(
         return Some((ab.saturating_add(bb), aj.saturating_add(bj)));
     }
     if let Some((a, s)) = view.binary(v, PrimOp::Shl) {
-        let k = 1i64.checked_shl(u32::try_from(view.const_int(s)?).ok()?)?;
+        let sh = u32::try_from(view.const_int(s)?)
+            .ok()
+            .filter(|&sh| sh < 63)?;
+        let k = 1i64.checked_shl(sh)?;
         let (sb, sj) = rec(a)?;
         return Some((sb.saturating_mul(k), sj.saturating_mul(k)));
     }

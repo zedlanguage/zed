@@ -187,6 +187,10 @@ fn wave_o13_unit_classifiers_and_negative_controls() {
         fuse_range_bounds(false, PrimOp::Le, 10, PrimOp::Gt, 10),
         None
     );
+    assert_eq!(
+        fuse_range_bounds(false, PrimOp::Ge, 0, PrimOp::Gt, 10),
+        None
+    );
 
     assert!(is_redundant_bitmask(0, 0, 0));
     assert!(is_redundant_bitmask(255, 0, 200));

@@ -27,6 +27,7 @@ use crate::ssa_fast_div::{
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
 use crate::ssa_niche_pair::{emit_tuple_get_or_niched, emit_tuple_make_or_niched};
+use crate::ssa_prim_boxed::try_emit_boxed_int_fast;
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_restitute::has_dismantle_take;
@@ -251,21 +252,19 @@ fn is_f32_boxed_op<M: Module>(
     ) {
         return false;
     }
-    let out_is_f32 = fl
+    let is_f32 = |v| {
+        fl.mctx
+            .zir
+            .edge_fact(v)
+            .is_some_and(|f| f.ty == ZirType::F32)
+    };
+    let out_f32 = fl
         .mctx
         .zir
         .node_outputs(nid)
         .and_then(|o| o.first())
-        .and_then(|&v| fl.mctx.zir.edge_fact(v))
-        .is_some_and(|f| f.ty == ZirType::F32);
-    let all_in_f32 = !inputs.is_empty()
-        && inputs.iter().all(|&v| {
-            fl.mctx
-                .zir
-                .edge_fact(v)
-                .is_some_and(|f| f.ty == ZirType::F32)
-        });
-    out_is_f32 || all_in_f32
+        .is_some_and(|&v| is_f32(v));
+    out_f32 || (!inputs.is_empty() && inputs.iter().all(|&v| is_f32(v)))
 }
 
 fn emit_scalar_or_boxed_prim<M: Module>(
@@ -340,6 +339,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
     opt: NodeOptInfo,
     f32_flag: u32,
 ) -> Option<SsaVal> {
+    let allow_boxed_int = f32_flag == 0;
     match vals {
         [SsaVal::I64(a)] => match op {
             PrimOp::Neg if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().ineg(*a))),
@@ -379,12 +379,13 @@ fn try_emit_unboxed_fast_path<M: Module>(
         }
         [SsaVal::I64(a), SsaVal::Word(_, _)] => {
             try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow).or_else(|| {
-                crate::ssa_prim_boxed::try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr)
+                allow_boxed_int
+                    .then(|| try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr))?
             })
         }
         [SsaVal::I64(a), _] => try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow),
-        [SsaVal::Word(_, _), SsaVal::I64(_)] => {
-            crate::ssa_prim_boxed::try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr)
+        [SsaVal::Word(_, _), SsaVal::I64(_)] if allow_boxed_int => {
+            try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr)
         }
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F32),
         [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F64),

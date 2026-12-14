@@ -47,13 +47,19 @@ fuse_range_bounds(
         #some(RangeCheckPlan(base:, width: hi_c - base, inclusive: false, outside: false))
       } else { #none },
     }
-  } else if lo_op == #lt && lo_c <= hi_c {
-    if hi_op == #gt {
-      #some(RangeCheckPlan(base: lo_c, width: hi_c - lo_c, inclusive: true, outside: true))
-    } else if hi_op == #ge {
-      #some(RangeCheckPlan(base: lo_c, width: hi_c - lo_c, inclusive: false, outside: true))
-    } else { #none }
-  } else { #none }
+  } else {
+    base_opt: #none | #some(int) = if lo_op == #lt { #some(lo_c) } else if lo_op == #le && lo_c < i64_max {
+      #some(lo_c + 1)
+    } else { #none };
+    match base_opt {
+      #none -> #none,
+      #some(base) -> if base > hi_c { #none } else if hi_op == #gt {
+        #some(RangeCheckPlan(base:, width: hi_c - base, inclusive: true, outside: true))
+      } else if hi_op == #ge {
+        #some(RangeCheckPlan(base:, width: hi_c - base, inclusive: false, outside: true))
+      } else { #none },
+    }
+  }
 }
 
 /// Returns `true` when [mask] >= 0 is `2^k - 1` and `[lo, hi] ⊆ [0, mask]`, proving `(x & mask) == x`.
@@ -61,6 +67,13 @@ is_redundant_bitmask(mask: int, lo: int, hi: int) -> bool = mask >= 0
   && bitAnd(mask, mask + 1) == 0
   && lo >= 0
   && hi <= mask;
+
+/// Returns `true` when `x ≡ rem (mod modulus)` (`rem == 0`, `modulus = 2^p`) guarantees `(x & mask) == 0`.
+is_congruent_zero_bitmask(mask: int, rem: int, modulus: int) -> bool = rem == 0
+  && modulus >= 2
+  && bitAnd(modulus, modulus - 1) == 0
+  && mask >= 0
+  && bitAnd(mask, modulus - 1) == mask;
 
 /// Returns `#some((shift, add_self))` for LEA-friendly multiplier `k ∈ {2, 3, 4, 5, 8, 9}`.
 lea_scale_factor(k: int) -> #none | #some((int, bool)) {
@@ -148,9 +161,15 @@ test_ssa_range_opt_selfhost() -> bool {
     #none -> false,
     #some(p) -> eval_range_plan(p, -6) && eval_range_plan(p, 6) && !eval_range_plan(p, 0),
   };
+  p_out_le = match fuse_range_bounds(false, #le, 0, #ge, 10) {
+    #none -> false,
+    #some(p) -> eval_range_plan(p, 0) && eval_range_plan(p, 10) && !eval_range_plan(p, 5),
+  };
   mask_ok = is_redundant_bitmask(255, 0, 200)
     && !is_redundant_bitmask(5, 0, 5)
-    && !is_redundant_bitmask(255, -1, 10);
+    && !is_redundant_bitmask(255, -1, 10)
+    && is_congruent_zero_bitmask(7, 0, 8)
+    && !is_congruent_zero_bitmask(8, 0, 8);
   lea_ok = match lea_scale_factor(9) { #some((3, true)) -> true, _ -> false }
     && match lea_scale_factor(7) { #none -> true, _ -> false };
   sel_ok = is_pure_select_prim_op(#add, true, #none)
@@ -162,5 +181,5 @@ test_ssa_range_opt_selfhost() -> bool {
     && can_lower_select_gamma(2, 2, 3, false, true)
     && !can_lower_select_gamma(3, 1, 1, false, true)
     && !can_lower_select_gamma(1, 1, 1, true, true);
-  p_inc && p_out && mask_ok && lea_ok && sel_ok
+  p_inc && p_out && p_out_le && mask_ok && lea_ok && sel_ok
 }
