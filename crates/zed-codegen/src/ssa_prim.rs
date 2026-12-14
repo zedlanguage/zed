@@ -384,8 +384,16 @@ fn try_emit_unboxed_fast_path<M: Module>(
             })
         }
         [SsaVal::I64(a), _] => try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow),
-        [SsaVal::Word(_, _), SsaVal::I64(_)] if allow_boxed_int => {
-            try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr)
+        [SsaVal::Word(_, _), SsaVal::I64(b)] => {
+            let comm = matches!(op, PrimOp::Add | PrimOp::Mul)
+                .then(|| {
+                    try_emit_i64_const_rhs(fl, op, &[inputs[1], inputs[0]], *b, opt.elide_overflow)
+                })
+                .flatten();
+            comm.or_else(|| {
+                allow_boxed_int
+                    .then(|| try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr))?
+            })
         }
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F32),
         [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F64),
