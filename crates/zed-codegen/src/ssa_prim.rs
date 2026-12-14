@@ -30,6 +30,7 @@ use crate::ssa_niche_pair::{emit_tuple_get_or_niched, emit_tuple_make_or_niched}
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_restitute::has_dismantle_take;
+use crate::ssa_rt_compile::try_emit_r7_prim;
 
 /// Encodes a scalar/boxed [`PrimOp`] into its C-ABI `u32` opcode (`Backend` error otherwise).
 pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {

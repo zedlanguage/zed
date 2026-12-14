@@ -480,7 +480,11 @@ fn analyze_prim_node(
         return;
     }
     check_arith_traps(op, inputs, out, &mut st.known_bounds, info, st.stats);
-    let unboxed = |&v| st.val_reprs.get(v).is_some_and(|&r| r != ValRepr::BoxedWord);
+    let unboxed = |&v| {
+        st.val_reprs
+            .get(v)
+            .is_some_and(|&r| r != ValRepr::BoxedWord)
+    };
     if rc_free && inputs.iter().all(unboxed) && (1..=2).contains(&inputs.len()) {
         let key = (op, inputs[0], inputs.get(1).copied());
         if let Some(&prev) = lvn.get(&key) {
