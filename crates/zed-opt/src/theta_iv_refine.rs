@@ -24,7 +24,8 @@ mod theta_acc_refine;
 mod theta_arr_refine;
 
 use self::theta_acc_refine::{
-    eval_extra_prim_interval, refine_min_gamma_output, refine_theta_accumulators, theta_max_trips,
+    eval_extra_prim_interval, join_branch_outputs, refine_min_gamma_output,
+    refine_theta_accumulators, theta_max_trips,
 };
 use self::theta_arr_refine::{
     ArrElemIv, collect_subregions_preorder, forward_arr_params, join_arr_branch_outputs,
@@ -249,44 +250,6 @@ fn forward_params_at(
             && let Some(b) = bounds[outer.index()]
         {
             changed |= update_bound(bounds, pvid, b);
-        }
-    }
-    changed
-}
-
-fn join_branch_outputs(
-    module: &ZirModule,
-    branches: &[RegionId],
-    outputs: &[ValueId],
-    bounds: &mut [Option<(i128, i128)>],
-) -> bool {
-    if branches.is_empty() {
-        return false;
-    }
-    let mut changed = false;
-    for (i, &out) in outputs.iter().enumerate() {
-        if !is_pure_int(module, out) {
-            continue;
-        }
-        let mut acc: Option<(i128, i128)> = None;
-        let mut all_ok = true;
-        for &br in branches {
-            let Some(rv) = module
-                .regions
-                .get(br)
-                .and_then(|r| r.results.get(i).copied())
-            else {
-                all_ok = false;
-                break;
-            };
-            let Some((lo, hi)) = bounds[rv.index()] else {
-                all_ok = false;
-                break;
-            };
-            acc = Some(acc.map_or((lo, hi), |(alo, ahi)| (alo.min(lo), ahi.max(hi))));
-        }
-        if all_ok && let Some((lo, hi)) = acc {
-            changed |= update_bound(bounds, out, (lo, hi));
         }
     }
     changed

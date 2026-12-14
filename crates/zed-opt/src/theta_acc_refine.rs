@@ -292,6 +292,45 @@ fn is_nonneg_assuming_slot(
     }
 }
 
+/// Joins pure `Int` output bounds across `Gamma`/`ElseHandle` branch regions.
+pub(crate) fn join_branch_outputs(
+    module: &ZirModule,
+    branches: &[RegionId],
+    outputs: &[ValueId],
+    bounds: &mut [Option<(i128, i128)>],
+) -> bool {
+    if branches.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for (i, &out) in outputs.iter().enumerate() {
+        if !is_pure_int(module, out) {
+            continue;
+        }
+        let mut acc: Option<(i128, i128)> = None;
+        let mut all_ok = true;
+        for &br in branches {
+            let Some(rv) = module
+                .regions
+                .get(br)
+                .and_then(|r| r.results.get(i).copied())
+            else {
+                all_ok = false;
+                break;
+            };
+            let Some((lo, hi)) = bounds[rv.index()] else {
+                all_ok = false;
+                break;
+            };
+            acc = Some(acc.map_or((lo, hi), |(alo, ahi)| (alo.min(lo), ahi.max(hi))));
+        }
+        if all_ok && let Some((lo, hi)) = acc {
+            changed |= update_bound(bounds, out, (lo, hi));
+        }
+    }
+    changed
+}
+
 /// Refines a single-output `min(a, b)` `Gamma` output interval to
 /// `[min(a.lo, b.lo), min(a.hi, b.hi)]` (strictly tighter than branch join).
 pub(crate) fn refine_min_gamma_output(
