@@ -204,6 +204,9 @@ impl SpecEngine<'_> {
                 &mut self.env_closures,
                 &mut self.budget,
             );
+            if let Some(reason) = body_out.limit_hit {
+                self.fallbacks.push((info.def, reason));
+            }
             let escaped = std::mem::take(&mut body_out.escaped_unit_fns);
             let calls = std::mem::take(&mut body_out.live_calls);
             for call in calls.into_iter().rev() {
@@ -242,6 +245,10 @@ impl SpecEngine<'_> {
                 &mut self.env_closures,
                 &mut self.budget,
             );
+            if let Some(reason) = body_out.limit_hit {
+                let def = self.env.resolved.decl_def(inner).unwrap_or(DefId(0));
+                self.fallbacks.push((def, reason));
+            }
             self.record_escaped_fns(body_out.escaped_unit_fns, &mut work);
             for call in body_out.live_calls.into_iter().rev() {
                 work.push(WorkItem::ResolveCall {

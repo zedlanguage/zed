@@ -226,3 +226,87 @@ fn const_eval_metered_unary_and_binary_errors_residualize_cleanly() {
     let b_copy = b;
     assert_eq!(b_copy.work_used, b.work_used);
 }
+
+#[test]
+fn const_eval_pure_calls_blocks_floats_and_limit_edges() {
+    let mut interner = Interner::new();
+    let src = "\
+k = 10;
+add_k(a: int, b: int) -> int = a + b + k;
+imp(x: int) -> int = x;
+c_pure = add_k(b: 3, a: 2);
+c_imp = imp(1);
+c_flt = 1.5 + 2.5;
+c_or_f = false || true;
+c_if_t = if true { { 7 } } else { 0 };
+c_blk_stmt = { y = 1; y };
+c_pow_ovf = 2 ^ 10000000;
+c_un_mem = -1;
+";
+    let mut parsed = zed_syntax::parse_module(FileId(100), src, &mut interner);
+    assert!(
+        parsed.errors.is_empty(),
+        "parse errors: {:?}",
+        parsed.errors
+    );
+    let sp = Span::synthetic();
+    let e_empty_blk = parsed.arena.alloc_expr(
+        Expr::Block {
+            stmts: Vec::new(),
+            tail: None,
+        },
+        sp,
+    );
+    let e_bad_str = parsed
+        .arena
+        .alloc_expr(Expr::String(interner.intern("unquoted")), sp);
+    let prelude = standard_prelude_with_collections(&mut interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    let binders = crate::spec::mask::index_binders(&resolved);
+    let (fns, fbd) =
+        crate::spec::mask::collect_unit_fns(&parsed.arena, &parsed.top_decls, &resolved, &binders);
+    let mut pure_fns = PureFnTable::default();
+    pure_fns.register_decl(&parsed.arena, &resolved, parsed.top_decls[1]);
+    let mut env = FastHashMap::default();
+    if let Some(k_def) = resolved.decl_def(parsed.top_decls[0]) {
+        env.insert(k_def, ConstVal::Int(zed_num::Int::from(10)));
+    }
+    let ctx = ConstEvalCtx {
+        ast: &parsed.arena,
+        resolved: &resolved,
+        interner: &interner,
+        pure_fns: &pure_fns,
+        fns: &fns,
+        fn_by_def: &fbd,
+    };
+    let eval_decl = |idx: usize, lim: StageLimits| -> SpecEval {
+        let Some(Decl::Bind { value, .. }) = parsed.arena.decl(parsed.top_decls[idx]) else {
+            return SpecEval::Dynamic;
+        };
+        let mut b = SpecBudget::new(lim);
+        eval_spec_expr(&ctx, &env, &mut b, *value)
+    };
+    let def_lim = StageLimits::default();
+    assert!(eval_decl(3, def_lim) == SpecEval::Const(ConstVal::Int(zed_num::Int::from(15))));
+    assert!(eval_decl(4, def_lim) == SpecEval::Dynamic);
+    assert!(eval_decl(5, def_lim) == SpecEval::Const(ConstVal::F64(zed_num::CanonF64::new(4.0))));
+    assert!(eval_decl(6, def_lim) == SpecEval::Const(ConstVal::Bool(true)));
+    assert!(eval_decl(7, def_lim) == SpecEval::Const(ConstVal::Int(zed_num::Int::from(7))));
+    assert!(eval_decl(8, def_lim) == SpecEval::Dynamic);
+    assert!(eval_decl(9, def_lim) == SpecEval::Dynamic);
+    let tight_mem = StageLimits {
+        work_limit: 100,
+        mem_limit_bytes: 8,
+    };
+    assert!(
+        eval_decl(3, tight_mem) == SpecEval::LimitExceeded(SpecFallbackReason::MemoryLimitExceeded)
+    );
+    assert!(
+        eval_decl(10, tight_mem)
+            == SpecEval::LimitExceeded(SpecFallbackReason::MemoryLimitExceeded)
+    );
+    let mut b1 = SpecBudget::new(def_lim);
+    assert!(eval_spec_expr(&ctx, &env, &mut b1, e_empty_blk) == SpecEval::Dynamic);
+    let mut b2 = SpecBudget::new(def_lim);
+    assert!(eval_spec_expr(&ctx, &env, &mut b2, e_bad_str) == SpecEval::Dynamic);
+}

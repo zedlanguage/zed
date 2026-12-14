@@ -176,7 +176,7 @@ root_h = heavy(true, 10);
     let pure_fns = PureFnTable::default();
     // Sweep small work limits so we hit both root-scan and mid-spawn_clone fallback paths.
     let mut saw_fallback = false;
-    for lim in [1u64, 3, 5, 8, 12, 16] {
+    for lim in [0u64, 1, 3, 5, 8, 12, 16] {
         let mut dag = CompileDag::new();
         let cfg = SpecConfig {
             limits: StageLimits {
@@ -197,6 +197,16 @@ root_h = heavy(true, 10);
             None,
             cfg,
         );
+        if lim == 0 {
+            assert_eq!(u.spec_nodes_spawned, 0);
+            assert!(
+                u.fallbacks
+                    .iter()
+                    .any(|(_, r)| *r == SpecFallbackReason::WorkLimitExceeded),
+                "work_limit = 0 must still record WorkLimitExceeded fallback; got {:?}",
+                u.fallbacks
+            );
+        }
         if u.fallbacks
             .iter()
             .any(|(_, r)| *r == SpecFallbackReason::WorkLimitExceeded)
