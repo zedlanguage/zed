@@ -18,6 +18,11 @@ import zedc.zedc_lib_parse_tools.{cli_need_val};
 
 import zedc.zedc_lib_types.{BuildCliArgs, CheckCliArgs, Command, RunCliArgs};
 
+/// Returns `true` iff [tok] looks like a CLI flag (`len >= 2` and starts with `'-'`).
+local is_flag_tok(tok: Utf8String) -> bool = if tok.byte_len < 2 then false else (tok.byte_at(0)
+  else #outOfBounds -> 0)
+  == 45;
+
 /// Mutable-by-value state while scanning `zedc run` tokens.
 local struct RunScan {
   file: Utf8String | #none,
@@ -36,6 +41,19 @@ local struct RunScan {
   in_tail: bool,
 }
 
+/// Returns `true` iff [tok] is an auxiliary boolean flag accepted by `zedc run`.
+local is_run_aux_flag(tok: Utf8String) -> bool = tok == "--single-core"
+  || tok == "--no-threads"
+  || tok == "--freestanding"
+  || tok == "--mock-ports";
+
+/// Returns `true` iff [tok] is an auxiliary value-taking port/budget flag accepted by `zedc run`.
+local is_run_aux_kv(tok: Utf8String) -> bool = tok == "--mock-spec"
+  || tok == "--replay-log"
+  || tok == "--max-steps"
+  || tok == "--max-wall-ms"
+  || tok == "--max-heap-bytes";
+
 /// Applies one token at [i] to [s], returning `#ok((next_state, next_i))` or `#err(msg)`.
 local step_run_tok(s: RunScan, args: [Utf8String], i: int) -> #ok((RunScan, int)) | #err(Utf8String) {
   tok = args[i] else #outOfBounds -> "";
@@ -47,15 +65,20 @@ local step_run_tok(s: RunScan, args: [Utf8String], i: int) -> #ok((RunScan, int)
     #ok((s with { dot = true }, i + 1))
   } else if tok == "--interp" { #ok((s with { interp = true }, i + 1)) } else if tok == "--diff-interp" {
     #ok((s with { diff = true }, i + 1))
-  } else if tok == "--debug-nan-origin" { #ok((s with { nan = true }, i + 1)) } else if tok == "--stack-limit"
+  } else if tok == "--debug-nan-origin" { #ok((s with { nan = true }, i + 1)) } else if is_run_aux_flag(tok) {
+    #ok((s, i + 1))
+  } else if is_run_aux_kv(tok) {
+    match cli_need_val(args, i + 1, tok) { #err(e) -> #err(e), #ok(_) -> #ok((s, i + 2)) }
+  } else if tok == "--stack-limit"
     || tok == "--replay-record"
+    || tok == "--record-log"
     || tok == "--opt"
     || tok == "--remarks" {
     match cli_need_val(args, i + 1, tok) {
       #err(e) -> #err(e),
-      #ok(v) -> if tok == "--replay-record" { #ok((s with { rec = v }, i + 2)) } else if tok == "--remarks" {
-        #ok((s with { rem = v }, i + 2))
-      } else if tok == "--stack-limit" {
+      #ok(v) -> if tok == "--replay-record" || tok == "--record-log" {
+        #ok((s with { rec = v }, i + 2))
+      } else if tok == "--remarks" { #ok((s with { rem = v }, i + 2)) } else if tok == "--stack-limit" {
         match parse_uint_dec(v) {
           #none -> #err("invalid `--stack-limit`"),
           n -> #ok((s with { sl = n }, i + 2)),
@@ -67,8 +90,34 @@ local step_run_tok(s: RunScan, args: [Utf8String], i: int) -> #ok((RunScan, int)
         }
       },
     }
-  } else { #ok((s with { file = tok }, i + 1)) }
+  } else if is_flag_tok(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc run`") } else {
+    #ok((s with { file = tok }, i + 1))
+  }
 }
+
+/// Materializes a [RunScan] into `#ok(#run(...))` or `#err`.
+local finish_run_scan(c: RunScan) -> #ok(Command) | #err(Utf8String) = match c.file {
+  #none -> #err("`zedc run` requires `<FILE>`"),
+  f -> #ok(
+    #run(
+      RunCliArgs(
+        file: f,
+        stack_limit: c.sl,
+        replay_record: c.rec,
+        opt: c.opt,
+        no_proof_opts: c.no_p,
+        verify_pins: c.pins,
+        remarks: c.rem,
+        deny_warnings: c.deny,
+        dot_assign: c.dot,
+        interp: c.interp,
+        diff_interp: c.diff,
+        debug_nan_origin: c.nan,
+        args: c.tail,
+      ),
+    ),
+  ),
+};
 
 /// Parses `zedc run` flags and optional trailing `-- args...` in `O(n)` time.
 ///
@@ -111,31 +160,7 @@ parse_run_cmd(args: [Utf8String], debug_nan: bool) -> #ok(Command) | #err(Utf8St
       },
     };
   };
-  match st.err {
-    #none -> match st.cur.file {
-      #none -> #err("`zedc run` requires `<FILE>`"),
-      f -> #ok(
-        #run(
-          RunCliArgs(
-            file: f,
-            stack_limit: st.cur.sl,
-            replay_record: st.cur.rec,
-            opt: st.cur.opt,
-            no_proof_opts: st.cur.no_p,
-            verify_pins: st.cur.pins,
-            remarks: st.cur.rem,
-            deny_warnings: st.cur.deny,
-            dot_assign: st.cur.dot,
-            interp: st.cur.interp,
-            diff_interp: st.cur.diff,
-            debug_nan_origin: st.cur.nan,
-            args: st.cur.tail,
-          ),
-        ),
-      ),
-    },
-    e -> #err(e),
-  }
+  match st.err { #none -> finish_run_scan(st.cur), e -> #err(e) }
 }
 
 /// Mutable-by-value state while scanning `zedc build` tokens.
@@ -159,6 +184,8 @@ local struct BuildScan {
   dbg: bool,
   dbg_info: bool,
   strict: bool,
+  wasi: bool,
+  standalone: bool,
 }
 
 /// Applies one value-bearing option (`-o`, `--target`, `--backend`, `--opt`, etc.) onto [s].
@@ -191,6 +218,11 @@ local is_build_val_flag(tok: Utf8String) -> bool = tok == "-o"
   || tok == "--stack-limit"
   || tok == "--output-mode";
 
+/// Returns `true` iff [tok] is a target-specialization boolean flag accepted by `zedc build`.
+local is_build_spec_flag(tok: Utf8String) -> bool = tok == "--single-core"
+  || tok == "--no-threads"
+  || tok == "--freestanding";
+
 /// Applies one token at [i] to [s] during `zedc build` parsing.
 local step_build_tok(s: BuildScan, args: [Utf8String], i: int) -> #ok((BuildScan, int)) | #err(Utf8String) {
   tok = args[i] else #outOfBounds -> "";
@@ -204,13 +236,51 @@ local step_build_tok(s: BuildScan, args: [Utf8String], i: int) -> #ok((BuildScan
     #ok((s with { dbg = true }, i + 1))
   } else if tok == "--debug-info" { #ok((s with { dbg_info = true }, i + 1)) } else if tok == "--strict" {
     #ok((s with { strict = true }, i + 1))
-  } else if is_build_val_flag(tok) {
+  } else if tok == "--wasi" { #ok((s with { wasi = true }, i + 1)) } else if tok == "--standalone" {
+    #ok((s with { standalone = true }, i + 1))
+  } else if is_build_spec_flag(tok) { #ok((s, i + 1)) } else if is_build_val_flag(tok) {
     match cli_need_val(args, i + 1, tok) {
       #err(e) -> #err(e),
       #ok(v) -> step_build_val_opt(s, tok, v, i + 2),
     }
-  } else { #ok((s with { file = tok }, i + 1)) }
+  } else if is_flag_tok(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc build`") } else {
+    #ok((s with { file = tok }, i + 1))
+  }
 }
+
+/// Materializes a [BuildScan] into `#ok(#build(...))` or `#err`.
+local finish_build_scan(c: BuildScan) -> #ok(Command) | #err(Utf8String) = if c.wasi && c.standalone {
+  #err("conflicting flags: `--wasi` cannot be combined with `--standalone`")
+} else {
+  match c.file {
+    #none -> #err("`zedc build` requires `<FILE>`"),
+    f -> #ok(
+      #build(
+        BuildCliArgs(
+          file: f,
+          output: match c.output { #none -> "", out -> out },
+          strip: c.strip,
+          no_dwarf: c.no_dwarf,
+          opt: c.opt,
+          stack_limit: c.sl,
+          output_mode: c.omode,
+          target: c.target,
+          backend: c.backend,
+          json: c.json,
+          verify_pins: c.pins,
+          remarks: c.rem,
+          deny_warnings: c.deny,
+          cpu_tiers: c.tiers,
+          dot_assign: c.dot,
+          c_library: c.clib,
+          debug: c.dbg,
+          debug_info: c.dbg_info,
+          strict: c.strict,
+        ),
+      ),
+    ),
+  }
+};
 
 /// Parses `zedc build` flags in `O(n)` time.
 ///
@@ -245,6 +315,8 @@ parse_build_cmd(args: [Utf8String], g_target: Utf8String | #none, g_backend: Utf
     dbg: false,
     dbg_info: false,
     strict: false,
+    wasi: false,
+    standalone: false,
   );
   st = loop {
     initial i = 0;
@@ -262,40 +334,7 @@ parse_build_cmd(args: [Utf8String], g_target: Utf8String | #none, g_backend: Utf
       },
     };
   };
-  match st.err {
-    #none -> match st.cur.file {
-      #none -> #err("`zedc build` requires `<FILE>`"),
-      f -> {
-        o = match st.cur.output { #none -> "", out -> out };
-        #ok(
-          #build(
-            BuildCliArgs(
-              file: f,
-              output: o,
-              strip: st.cur.strip,
-              no_dwarf: st.cur.no_dwarf,
-              opt: st.cur.opt,
-              stack_limit: st.cur.sl,
-              output_mode: st.cur.omode,
-              target: st.cur.target,
-              backend: st.cur.backend,
-              json: st.cur.json,
-              verify_pins: st.cur.pins,
-              remarks: st.cur.rem,
-              deny_warnings: st.cur.deny,
-              cpu_tiers: st.cur.tiers,
-              dot_assign: st.cur.dot,
-              c_library: st.cur.clib,
-              debug: st.cur.dbg,
-              debug_info: st.cur.dbg_info,
-              strict: st.cur.strict,
-            ),
-          ),
-        )
-      },
-    },
-    e -> #err(e),
-  }
+  match st.err { #none -> finish_build_scan(st.cur), e -> #err(e) }
 }
 
 /// Mutable-by-value state while scanning `zedc check` tokens.
@@ -322,7 +361,10 @@ local step_check_tok(s: CheckScan, args: [Utf8String], i: int) -> #ok((CheckScan
     #ok((s with { deny = true }, i + 1))
   } else if tok == "--dot-assign" { #ok((s with { dot = true }, i + 1)) } else if tok == "--incremental" {
     #ok((s with { inc = true }, i + 1))
-  } else if tok == "--format" || tok == "--max-safety" || tok == "--opt" || tok == "--remarks" {
+  } else if tok == "--no-cache" { #ok((s, i + 1)) } else if tok == "--format"
+    || tok == "--max-safety"
+    || tok == "--opt"
+    || tok == "--remarks" {
     match cli_need_val(args, i + 1, tok) {
       #err(e) -> #err(e),
       #ok(v) -> if tok == "--max-safety" { #ok((s with { max_s = v }, i + 2)) } else if tok == "--remarks" {
@@ -339,7 +381,9 @@ local step_check_tok(s: CheckScan, args: [Utf8String], i: int) -> #ok((CheckScan
         }
       },
     }
-  } else { #ok((s with { file = tok }, i + 1)) }
+  } else if is_flag_tok(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc check`") } else {
+    #ok((s with { file = tok }, i + 1))
+  }
 }
 
 /// Parses `zedc check` flags in `O(n)` time.

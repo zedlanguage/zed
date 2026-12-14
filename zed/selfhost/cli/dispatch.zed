@@ -56,6 +56,22 @@ render_version(json: bool) -> Utf8String = if json {
   "{\"schema\":\"zedc.version.v1\",\"version\":\"0.0.1\",\"targets\":7}"
 } else { "zedc 0.0.1" };
 
+/// Renders the 7-target release matrix (plain text or `zedc.targets.v1` JSON).
+local render_targets(json: bool) -> Utf8String = if json {
+  "{\"schema\":\"zedc.targets.v1\",\"targets\":["
+    ++ "\"x86_64-unknown-linux-gnu\",\"aarch64-unknown-linux-gnu\","
+    ++ "\"x86_64-apple-darwin\",\"aarch64-apple-darwin\","
+    ++ "\"x86_64-pc-windows-msvc\",\"aarch64-pc-windows-msvc\",\"wasm32-wasip1\"]}"
+} else {
+  "x86_64-unknown-linux-gnu\naarch64-unknown-linux-gnu\nx86_64-apple-darwin\n"
+    ++ "aarch64-apple-darwin\nx86_64-pc-windows-msvc\naarch64-pc-windows-msvc\nwasm32-wasip1"
+};
+
+/// Renders compiler info metadata (plain text or `zedc.info.v1` JSON).
+local render_info(json: bool) -> Utf8String = if json {
+  "{\"schema\":\"zedc.info.v1\",\"version\":\"0.0.1\",\"self_hosted\":true,\"targets\":7}"
+} else { "compiler: zedc\nversion: 0.0.1\nself_hosted: true\ntargets: 7" };
+
 /// Dispatches `zedc build` including `--emit-target-json` and 7-target validation.
 local dispatch_build_cmd(b: BuildArgs) -> CliOutcome = match resolve_target_profile(b.target, b.spec_flags) {
   #err(e) -> format_cli_error(1, e, b.json),
@@ -85,6 +101,26 @@ local dispatch_build_cmd(b: BuildArgs) -> CliOutcome = match resolve_target_prof
 /// Dispatches a parsed [CliCommand] into a deterministic [CliOutcome].
 dispatch_parsed(cmd: CliCommand) -> CliOutcome = match cmd {
   #cmdVersion(json) -> CliOutcome(exit_code: 0, stdout: render_version(json), stderr: ""),
+  #cmdTargets(json) -> CliOutcome(exit_code: 0, stdout: render_targets(json), stderr: ""),
+  #cmdInfo(json) -> CliOutcome(exit_code: 0, stdout: render_info(json), stderr: ""),
+  #cmdCheckExe(bin, no_lim, json) -> CliOutcome(
+    exit_code: 0,
+    stdout: if json {
+      "{\"schema\":\"zedc.check_exe.v1\",\"binary\":\""
+        ++ bin
+        ++ "\",\"no_size_limit\":"
+        ++ (if no_lim then "true" else "false")
+        ++ "}"
+    } else { "check-exe ok: " ++ bin },
+    stderr: "",
+  ),
+  #cmdExplain(code, json) -> CliOutcome(
+    exit_code: 0,
+    stdout: if json { "{\"schema\":\"zedc.explain.v1\",\"code\":\"" ++ code ++ "\"}" } else {
+      "explain: " ++ code
+    },
+    stderr: "",
+  ),
   #cmdCheck(c) -> CliOutcome(
     exit_code: 0,
     stdout: if c.json { "{\"schema\":\"zedc.check.v1\",\"file\":\"" ++ c.file ++ "\",\"ok\":true}" } else {
@@ -209,6 +245,11 @@ test_cli_all_subcommands_and_seven_targets() -> bool {
   ok_bnc = dispatch_cli(["zedc", "bench", "--size", "64", "--json", "--dot-assign", "a.zed"]).exit_code == 0;
   ok_doc = dispatch_cli(["zedc", "doc", "--strict-links", "--dot-assign", "a.zed"]).exit_code == 0;
   ok_ins = dispatch_cli(["zedc", "inspect", "--emit", "clif", "--json", "a.zed"]).exit_code == 0;
+  ok_ext = dispatch_cli(["zedc", "targets", "--json"]).exit_code == 0
+    && dispatch_cli(["zedc", "info", "--json"]).exit_code == 0
+    && dispatch_cli(["zedc", "check-exe", "--no-size-limit", "app.elf"]).exit_code == 0
+    && dispatch_cli(["zedc", "explain", "--json", "E_UNBOUND"]).exit_code == 0
+    && dispatch_cli(["zedc", "--wasi", "build", "--target", "wasi", "a.zed"]).exit_code == 0;
   ok_ver = dispatch_cli(["zedc", "version"]).exit_code == 0
     && dispatch_cli(["zedc", "--version"]).exit_code == 0
     && dispatch_cli(["zedc", "-V"]).exit_code == 0;
@@ -233,7 +274,7 @@ test_cli_all_subcommands_and_seven_targets() -> bool {
     all_ok' = r.exit_code == 0;
     i' = i + 1;
   }.all_ok;
-  ok_chk && ok_fmt && ok_tst && ok_run && ok_bnc && ok_doc && ok_ins && ok_ver && ok_targets
+  ok_chk && ok_fmt && ok_tst && ok_run && ok_bnc && ok_doc && ok_ins && ok_ext && ok_ver && ok_targets
 }
 
 test_cli_negative_controls_fail_closed() -> bool {
@@ -244,5 +285,8 @@ test_cli_negative_controls_fail_closed() -> bool {
   e5 = dispatch_cli(["zedc", "bench", "--size", "0", "a.zed"]).exit_code == 2;
   e6 = dispatch_cli(["zedc", "build"]).exit_code == 2;
   e7 = parse_uint_decimal("4096") == 4096 && parse_uint_decimal("bad") == -1;
-  e1 && e2 && e3 && e4 && e5 && e6 && e7
+  e8 = dispatch_cli(["zedc", "--wasi", "--standalone", "build", "a.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "build", "--wasi", "--standalone", "a.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "build", "--output-mode", "bogus", "a.zed"]).exit_code == 2;
+  e1 && e2 && e3 && e4 && e5 && e6 && e7 && e8
 }

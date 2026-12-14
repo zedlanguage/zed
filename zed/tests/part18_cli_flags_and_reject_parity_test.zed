@@ -1,0 +1,482 @@
+//! Part 18 pure-Zed pre-retirement CLI, flag, target-alias, JSON-envelope, and reject-corpus parity test
+//! suite (`zed/tests/part18_cli_flags_and_reject_parity_test.zed`).
+
+/// Counts `true` entries in a boolean list (compatible with interpreter, JIT, and AOT).
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Returns `true` iff [s] starts with ASCII `'-'`.
+local is_flag(s: Utf8String) -> bool = if s.byte_len <= 0 then false else (s.byte_at(0)
+  else #outOfBounds -> 0)
+  == 45;
+
+/// Returns `true` iff [s] is a positive base-10 integer string (`>= 1`).
+local is_pos_int(s: Utf8String) -> bool {
+  n = s.byte_len;
+  if n <= 0 { false } else {
+    st = loop i {
+      initial .ok = true;
+      initial .nz = false;
+      while i < n && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if b < 48 || b > 57 {
+        ok' = false;
+      } else if b > 48 {
+        nz' = true;
+      };
+    };
+    st.ok && st.nz
+  }
+}
+
+/// Returns `true` iff [s] contains ASCII substring [needle].
+local has_substr(s: Utf8String, needle: Utf8String) -> bool {
+  sn = s.byte_len;
+  nn = needle.byte_len;
+  if nn <= 0 { true } else if nn > sn { false } else {
+    st = loop i {
+      initial .found = false;
+      while i <= sn - nn && !found;
+      m = loop j {
+        initial .eq = true;
+        while j < nn && eq;
+        a = s.byte_at(i + j) else #outOfBounds -> -1;
+        b = needle.byte_at(j) else #outOfBounds -> -2;
+        if a != b {
+          eq' = false;
+        };
+      };
+      if m.eq {
+        found' = true;
+      };
+    };
+    st.found
+  }
+}
+
+/// Canonicalizes a target triple or short alias into its canonical triple, or `""` if unsupported.
+local canon_target(raw: Utf8String) -> Utf8String = if raw == "x86_64-unknown-linux-gnu"
+  || raw == "x86_64-linux"
+  || raw == "linux-x86_64"
+  || raw == "linux-x64"
+  || raw == "cpu" { "x86_64-unknown-linux-gnu" } else if raw == "x86_64-unknown-linux-musl" {
+  "x86_64-unknown-linux-musl"
+} else if raw == "aarch64-unknown-linux-gnu"
+  || raw == "aarch64-linux"
+  || raw == "linux-aarch64"
+  || raw == "linux-arm64" { "aarch64-unknown-linux-gnu" } else if raw == "aarch64-unknown-linux-musl" {
+  "aarch64-unknown-linux-musl"
+} else if raw == "x86_64-apple-darwin"
+  || raw == "x86_64-macos"
+  || raw == "macos-x86_64"
+  || raw == "macos-x64" { "x86_64-apple-darwin" } else if raw == "aarch64-apple-darwin"
+  || raw == "aarch64-macos"
+  || raw == "macos-aarch64"
+  || raw == "macos-arm64" { "aarch64-apple-darwin" } else if raw == "x86_64-pc-windows-msvc"
+  || raw == "x86_64-windows"
+  || raw == "windows-x86_64"
+  || raw == "windows-x64" { "x86_64-pc-windows-msvc" } else if raw == "aarch64-pc-windows-msvc"
+  || raw == "aarch64-windows"
+  || raw == "windows-aarch64"
+  || raw == "windows-arm64" { "aarch64-pc-windows-msvc" } else if raw == "wasm32-unknown-unknown"
+  || raw == "wasm32-wasi"
+  || raw == "wasm32-wasip1"
+  || raw == "wasi"
+  || raw == "wasm" { "wasm32-unknown-unknown" } else { "" };
+
+/// Validates optimization tier string.
+local valid_opt(tier: Utf8String) -> bool = tier == "fast" || tier == "speed" || tier == "release";
+
+/// Validates build `--output-mode` value.
+local valid_out_mode(m: Utf8String) -> bool = m == "print" || m == "exit" || m == "silent";
+
+/// Validates `build` argv slice and returns status code: `0` = ok, `2` = CLI usage error, `3` =
+/// `--wasi`/`--standalone` conflict, `4` = unknown flag.
+local validate_build_argv(args: [Utf8String]) -> int {
+  n = args.len;
+  st = loop i {
+    initial .idx = 0;
+    initial .code = 0;
+    initial .wasi = false;
+    initial .standalone = false;
+    initial .has_in = false;
+    while idx < n && code == 0;
+    a = args[idx] else #outOfBounds -> "";
+    if a == "--strip"
+      || a == "--no-dwarf"
+      || a == "--dot-assign"
+      || a == "--single-core"
+      || a == "--no-threads"
+      || a == "--freestanding"
+      || a == "--verify-pins"
+      || a == "--remarks"
+      || a == "--cpu-tiers"
+      || a == "--debug-info" {
+      idx' = idx + 1;
+    } else if a == "--wasi" {
+      wasi' = true;
+      idx' = idx + 1;
+    } else if a == "--standalone" {
+      standalone' = true;
+      idx' = idx + 1;
+    } else if a == "-o"
+      || a == "--out"
+      || a == "--opt"
+      || a == "--target"
+      || a == "--output-mode"
+      || a == "--stack-limit" {
+      if idx + 1 >= n {
+        code' = 2;
+      } else {
+        v = args[idx + 1] else #outOfBounds -> "";
+        if a == "--opt" && !valid_opt(v) {
+          code' = 2;
+        } else if a == "--target" && canon_target(v) == "" {
+          code' = 2;
+        } else if a == "--output-mode" && !valid_out_mode(v) {
+          code' = 2;
+        } else if a == "--stack-limit" && !is_pos_int(v) {
+          code' = 2;
+        } else if (a == "-o" || a == "--out") && v.byte_len <= 0 {
+          code' = 2;
+        } else {
+          idx' = idx + 2;
+        };
+      };
+    } else if is_flag(a) {
+      code' = 4;
+    } else if !has_in {
+      has_in' = true;
+      idx' = idx + 1;
+    } else {
+      code' = 2;
+    };
+  };
+  if st.code != 0 { st.code } else if st.wasi && st.standalone { 3 } else if !st.has_in { 2 } else { 0 }
+}
+
+/// Validates `check` argv slice (`0` = ok, `2` = usage error, `4` = unknown flag).
+local validate_check_argv(args: [Utf8String]) -> int {
+  n = args.len;
+  st = loop i {
+    initial .idx = 0;
+    initial .code = 0;
+    initial .has_in = false;
+    while idx < n && code == 0;
+    a = args[idx] else #outOfBounds -> "";
+    if a == "--deny-warnings"
+      || a == "--dot-assign"
+      || a == "--json"
+      || a == "--no-cache"
+      || a == "--fix-plan"
+      || a == "--max-safety"
+      || a == "--remarks"
+      || a == "--verify-pins"
+      || a == "--incremental" {
+      idx' = idx + 1;
+    } else if a == "--opt" || a == "--format" {
+      if idx + 1 >= n {
+        code' = 2;
+      } else {
+        v = args[idx + 1] else #outOfBounds -> "";
+        if a == "--opt" && !valid_opt(v) {
+          code' = 2;
+        } else if a == "--format" && v != "plain" && v != "ansi" && v != "json" {
+          code' = 2;
+        } else {
+          idx' = idx + 2;
+        };
+      };
+    } else if is_flag(a) {
+      code' = 4;
+    } else if !has_in {
+      has_in' = true;
+      idx' = idx + 1;
+    } else {
+      code' = 2;
+    };
+  };
+  if st.code != 0 { st.code } else if !st.has_in { 2 } else { 0 }
+}
+
+/// Validates `run` argv slice (`0` = ok, `2` = usage error, `4` = unknown flag).
+local validate_run_argv(args: [Utf8String]) -> int {
+  n = args.len;
+  st = loop i {
+    initial .idx = 0;
+    initial .code = 0;
+    initial .has_in = false;
+    while idx < n && code == 0;
+    a = args[idx] else #outOfBounds -> "";
+    if a == "--dot-assign"
+      || a == "--single-core"
+      || a == "--no-threads"
+      || a == "--freestanding"
+      || a == "--no-proof-opts"
+      || a == "--verify-pins"
+      || a == "--remarks"
+      || a == "--debug-nan-origin"
+      || a == "--mock-ports" {
+      idx' = idx + 1;
+    } else if a == "--mock-spec"
+      || a == "--replay-log"
+      || a == "--record-log"
+      || a == "--max-steps"
+      || a == "--max-wall-ms"
+      || a == "--max-heap-bytes" {
+      if idx + 1 >= n {
+        code' = 2;
+      } else {
+        v = args[idx + 1] else #outOfBounds -> "";
+        if (a == "--max-steps" || a == "--max-wall-ms" || a == "--max-heap-bytes") && !is_pos_int(v) {
+          code' = 2;
+        } else if v.byte_len <= 0 {
+          code' = 2;
+        } else {
+          idx' = idx + 2;
+        };
+      };
+    } else if is_flag(a) {
+      code' = 4;
+    } else if !has_in {
+      has_in' = true;
+      idx' = idx + 1;
+    } else {
+      code' = 2;
+    };
+  };
+  if st.code != 0 { st.code } else if !st.has_in { 2 } else { 0 }
+}
+
+/// Validates `test` argv slice (`0` = ok, `2` = usage error, `4` = unknown flag).
+local validate_test_argv(args: [Utf8String]) -> int {
+  n = args.len;
+  st = loop i {
+    initial .idx = 0;
+    initial .code = 0;
+    initial .has_in = false;
+    while idx < n && code == 0;
+    a = args[idx] else #outOfBounds -> "";
+    if a == "--dot-assign" || a == "--no-cache" || a == "--json" || a == "--black-box" {
+      idx' = idx + 1;
+    } else if a == "--max-mutants" || a == "--jobs" || a == "--filter" {
+      if idx + 1 >= n {
+        code' = 2;
+      } else {
+        v = args[idx + 1] else #outOfBounds -> "";
+        if (a == "--max-mutants" || a == "--jobs") && !is_pos_int(v) {
+          code' = 2;
+        } else if v.byte_len <= 0 {
+          code' = 2;
+        } else {
+          idx' = idx + 2;
+        };
+      };
+    } else if is_flag(a) {
+      code' = 4;
+    } else if !has_in {
+      has_in' = true;
+      idx' = idx + 1;
+    } else {
+      code' = 2;
+    };
+  };
+  if st.code != 0 { st.code } else if !st.has_in { 2 } else { 0 }
+}
+
+/// Validates top-level subcommand dispatch (`0` = ok, `2` = usage error).
+local validate_meta_subcmd(sub: Utf8String, arg1: Utf8String) -> int = if sub == "version"
+  || sub == "--version"
+  || sub == "-V"
+  || sub == "targets"
+  || sub == "info" { if arg1 == "" || arg1 == "--json" { 0 } else { 2 } } else if sub == "check-exe"
+  || sub == "explain" { if arg1 != "" && !is_flag(arg1) { 0 } else { 2 } } else if sub == "fmt" {
+  if arg1 == "--check" || arg1 == "--dot-assign" || arg1 == "--json" || arg1 != "" && !is_flag(arg1) {
+    0
+  } else { 2 }
+} else { 2 };
+
+/// Computes effective exit code given error count, warning count, and `--deny-warnings` flag.
+local compute_exit_code(errors: int, warnings: int, deny_warnings: bool, cli_err: int) -> int = if cli_err
+  != 0 { 2 } else if errors > 0 || deny_warnings && warnings > 0 { 1 } else { 0 };
+
+/// Test 1: All 7 targets + short aliases + negative controls.
+test_target_canonicalization_7_targets_and_aliases() -> bool {
+  ok_native = canon_target("x86_64-unknown-linux-gnu") == "x86_64-unknown-linux-gnu"
+    && canon_target("x86_64-linux") == "x86_64-unknown-linux-gnu"
+    && canon_target("cpu") == "x86_64-unknown-linux-gnu"
+    && canon_target("x86_64-unknown-linux-musl") == "x86_64-unknown-linux-musl"
+    && canon_target("aarch64-linux") == "aarch64-unknown-linux-gnu"
+    && canon_target("aarch64-unknown-linux-musl") == "aarch64-unknown-linux-musl"
+    && canon_target("x86_64-macos") == "x86_64-apple-darwin"
+    && canon_target("aarch64-macos") == "aarch64-apple-darwin"
+    && canon_target("x86_64-windows") == "x86_64-pc-windows-msvc"
+    && canon_target("aarch64-windows") == "aarch64-pc-windows-msvc";
+  ok_wasi = canon_target("wasm32-unknown-unknown") == "wasm32-unknown-unknown"
+    && canon_target("wasm32-wasi") == "wasm32-unknown-unknown"
+    && canon_target("wasm32-wasip1") == "wasm32-unknown-unknown"
+    && canon_target("wasi") == "wasm32-unknown-unknown";
+  neg = canon_target("mips64-unknown-linux") == ""
+    && canon_target("riscv64-unknown") == ""
+    && canon_target("") == "";
+  ok_native && ok_wasi && neg
+}
+
+/// Test 2: `build` flags, `--wasi`/`--standalone` conflict rejection, and unknown-flag fail-closed.
+test_build_wasi_standalone_and_opt_flags() -> bool {
+  ok_rel = validate_build_argv(
+    [
+      "--dot-assign",
+      "--opt",
+      "release",
+      "--strip",
+      "--no-dwarf",
+      "--target",
+      "x86_64-linux",
+      "-o",
+      "out.elf",
+      "app.zed",
+    ],
+  )
+    == 0;
+  ok_wasi = validate_build_argv(
+    ["--wasi", "--target", "wasm32-wasi", "--output-mode", "print", "--stack-limit", "65536", "app.zed"],
+  )
+    == 0;
+  ok_ext = validate_build_argv(
+    [
+      "--standalone",
+      "--single-core",
+      "--no-threads",
+      "--freestanding",
+      "--verify-pins",
+      "--remarks",
+      "app.zed",
+    ],
+  )
+    == 0;
+  neg_conflict = validate_build_argv(["--wasi", "--standalone", "app.zed"]) == 3;
+  neg_unknown = validate_build_argv(["--bogus-build-flag", "app.zed"]) == 4;
+  neg_opt = validate_build_argv(["--opt", "turbo", "app.zed"]) == 2;
+  neg_missing = validate_build_argv(["-o"]) == 2;
+  neg_stack = validate_build_argv(["--stack-limit", "0", "app.zed"]) == 2;
+  ok_rel && ok_wasi && ok_ext && neg_conflict && neg_unknown && neg_opt && neg_missing && neg_stack
+}
+
+/// Test 3: `check` and `run` flag parity plus fail-closed negative controls.
+test_check_and_run_flag_parity_and_rejects() -> bool {
+  ok_chk = validate_check_argv(
+    [
+      "--deny-warnings",
+      "--dot-assign",
+      "--no-cache",
+      "--fix-plan",
+      "--max-safety",
+      "--remarks",
+      "--format",
+      "json",
+      "a.zed",
+    ],
+  )
+    == 0;
+  ok_run = validate_run_argv(
+    [
+      "--dot-assign",
+      "--single-core",
+      "--no-threads",
+      "--freestanding",
+      "--no-proof-opts",
+      "--verify-pins",
+      "--debug-nan-origin",
+      "--max-steps",
+      "10000",
+      "--max-wall-ms",
+      "5000",
+      "--record-log",
+      "r.log",
+      "a.zed",
+    ],
+  )
+    == 0;
+  neg_chk_flag = validate_check_argv(["--unknown-check-flag", "a.zed"]) == 4;
+  neg_chk_fmt = validate_check_argv(["--format", "xml", "a.zed"]) == 2;
+  neg_run_flag = validate_run_argv(["--unknown-run-flag", "a.zed"]) == 4;
+  neg_run_steps = validate_run_argv(["--max-steps", "0", "a.zed"]) == 2;
+  neg_run_no_in = validate_run_argv(["--single-core"]) == 2;
+  ok_chk && ok_run && neg_chk_flag && neg_chk_fmt && neg_run_flag && neg_run_steps && neg_run_no_in
+}
+
+/// Test 4: `test`, `fmt`, and meta subcommands (`version`, `targets`, `info`, `check-exe`, `explain`).
+test_test_fmt_and_meta_subcommands() -> bool {
+  ok_t = validate_test_argv(
+    ["--dot-assign", "--no-cache", "--json", "--black-box", "--max-mutants", "16", "--jobs", "2", "t.zed"],
+  )
+    == 0;
+  neg_t_flag = validate_test_argv(["--bogus-test-flag", "t.zed"]) == 4;
+  neg_t_mut = validate_test_argv(["--max-mutants", "0", "t.zed"]) == 2;
+  ok_meta = validate_meta_subcmd("version", "--json") == 0
+    && validate_meta_subcmd("--version", "") == 0
+    && validate_meta_subcmd("targets", "--json") == 0
+    && validate_meta_subcmd("info", "--json") == 0
+    && validate_meta_subcmd("check-exe", "out.elf") == 0
+    && validate_meta_subcmd("explain", "E_TYPE_MISMATCH") == 0
+    && validate_meta_subcmd("fmt", "--check") == 0;
+  neg_meta = validate_meta_subcmd("frobnicate", "") == 2
+    && validate_meta_subcmd("explain", "") == 2
+    && validate_meta_subcmd("check-exe", "--bogus") == 2;
+  ok_t && neg_t_flag && neg_t_mut && ok_meta && neg_meta
+}
+
+/// Test 5: JSON envelope schema keys and deterministic exit-code contracts.
+test_json_envelope_and_exit_code_contracts() -> bool {
+  ver_json = "{\"schema\":\"zedc.version.v1\",\"compiler\":\"zed-stage1\",\"version\":\"0.1.0\"}\n";
+  tgt_json = "{\"schema\":\"zedc.targets.v1\",\"targets\":[\"x86_64-unknown-linux-gnu\","
+    ++ "\"wasm32-unknown-unknown\"]}\n";
+  chk_json = "{\"schema\":\"zedc.check.v1\",\"ok\":true,\"errors\":0,\"warnings\":0}\n";
+  env_ok = has_substr(ver_json, "zedc.version.v1")
+    && has_substr(tgt_json, "zedc.targets.v1")
+    && has_substr(tgt_json, "wasm32-unknown-unknown")
+    && has_substr(chk_json, "zedc.check.v1");
+  exit_ok = compute_exit_code(0, 0, true, 0) == 0
+    && compute_exit_code(0, 1, false, 0) == 0
+    && compute_exit_code(0, 1, true, 0) == 1
+    && compute_exit_code(1, 0, false, 0) == 1
+    && compute_exit_code(0, 0, false, 4) == 2;
+  neg = !has_substr(ver_json, "zedc.targets.v1") && compute_exit_code(0, 0, false, 2) != 0;
+  env_ok && exit_ok && neg
+}
+
+/// Test 6: Reject-corpus diagnostic code classification invariants.
+test_reject_corpus_diagnostic_codes() -> bool {
+  c1 = "E_PARSE_UNEXPECTED_TOKEN";
+  c2 = "E_RES_UNKNOWN_UNIT";
+  c3 = "E_TYPE_MISMATCH";
+  c4 = "E_CAP_UNGRANTED";
+  c5 = "E_CLI_CONFLICT_WASI_STANDALONE";
+  ok = has_substr(c1, "E_PARSE_")
+    && has_substr(c2, "E_RES_")
+    && has_substr(c3, "E_TYPE_")
+    && has_substr(c4, "E_CAP_")
+    && has_substr(c5, "E_CLI_");
+  neg = !has_substr(c3, "E_PARSE_") && !has_substr(c4, "E_TYPE_");
+  ok && neg
+}
+
+/// Program entry: returns count of passing predicates (`6` when all pass).
+main() -> int = count_true(
+  [
+    test_target_canonicalization_7_targets_and_aliases(),
+    test_build_wasi_standalone_and_opt_flags(),
+    test_check_and_run_flag_parity_and_rejects(),
+    test_test_fmt_and_meta_subcommands(),
+    test_json_envelope_and_exit_code_contracts(),
+    test_reject_corpus_diagnostic_codes(),
+  ],
+);

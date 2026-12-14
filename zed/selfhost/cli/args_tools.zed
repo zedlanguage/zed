@@ -1,5 +1,6 @@
-//! Linear `O(n)` pure-Zed CLI parsers for `bench`, `doc`, `inspect`, `version`, and top-level
-//! `parse_cli_argv` routing with global flag normalization (`--format`, `--version`, `-V`, `--target`).
+//! Linear `O(n)` pure-Zed CLI parsers for `bench`, `doc`, `inspect`, `version`, `targets`, `info`,
+//! `check-exe`, `explain`, and top-level `parse_cli_argv` routing with global flag normalization (`--format`,
+//! `--version`, `-V`, `--target`, `--backend`, `--wasi`, `--standalone`).
 //!
 //! Pure compiler module (`PortCaps = []`).
 
@@ -248,8 +249,8 @@ parse_inspect_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
   }
 }
 
-/// Parses `zedc version` / `--version` / `-V` optional `--json` flag.
-parse_version_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+/// Parses optional `--json` flag for `version`, `targets`, or `info`.
+local parse_json_only_cmd(name: Utf8String, args: [Utf8String]) -> #ok(bool) | #err(Utf8String) {
   st = loop {
     initial i = 0;
     initial .json = false;
@@ -260,11 +261,110 @@ parse_version_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
       json' = true;
       i' = i + 1;
     } else {
-      err' = "unexpected argument `" ++ tok ++ "` for `zedc version`";
+      err' = "unexpected argument `" ++ tok ++ "` for `zedc " ++ name ++ "`";
     };
   };
-  match st.err { #none -> #ok(#cmdVersion(st.json)), e -> #err(e) }
+  match st.err { #none -> #ok(st.json), e -> #err(e) }
 }
+
+/// Parses `zedc version` / `--version` / `-V` optional `--json` flag.
+parse_version_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) = match parse_json_only_cmd(
+  "version",
+  args,
+) {
+  #err(e) -> #err(e),
+  #ok(j) -> #ok(#cmdVersion(j)),
+};
+
+/// Parses `zedc check-exe [--no-size-limit] [--json] <BINARY>`.
+local parse_check_exe_cmd(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .bin = "";
+    initial .no_lim = false;
+    initial .json = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--no-size-limit" {
+      no_lim' = true;
+      i' = i + 1;
+    } else if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if is_flag_token(tok) {
+      err' = "unknown flag `" ++ tok ++ "` for `zedc check-exe`";
+    } else if bin == "" {
+      bin' = tok;
+      i' = i + 1;
+    } else {
+      err' = "unexpected extra argument `" ++ tok ++ "` for `zedc check-exe`";
+    };
+  };
+  match st.err {
+    #none -> if st.bin == "" { #err("`zedc check-exe` requires `<BINARY>`") } else {
+      #ok(#cmdCheckExe(st.bin, st.no_lim, st.json))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Parses `zedc explain [--json] <CODE>`.
+local parse_explain_cmd(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .code = "";
+    initial .json = false;
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    tok = args[i] else #outOfBounds -> "";
+    if tok == "--json" {
+      json' = true;
+      i' = i + 1;
+    } else if is_flag_token(tok) {
+      err' = "unknown flag `" ++ tok ++ "` for `zedc explain`";
+    } else if code == "" {
+      code' = tok;
+      i' = i + 1;
+    } else {
+      err' = "unexpected extra argument `" ++ tok ++ "` for `zedc explain`";
+    };
+  };
+  match st.err {
+    #none -> if st.code == "" { #err("`zedc explain` requires `<CODE>`") } else {
+      #ok(#cmdExplain(st.code, st.json))
+    },
+    e -> #err(e),
+  }
+}
+
+/// Routes a recognized subcommand [sub] with [rest] and inherited global options.
+local route_subcommand(
+  sub: Utf8String,
+  rest: [Utf8String],
+  g_tgt: Utf8String | #none,
+  g_be: Utf8String | #none,
+  g_wasi: bool,
+  g_stand: bool,
+) -> #ok(CliCommand) | #err(Utf8String) = match sub {
+  "check" -> parse_check_args(rest),
+  "fmt" -> parse_fmt_args(rest),
+  "test" -> parse_test_args(rest),
+  "run" -> parse_run_args(rest, g_tgt),
+  "build" -> parse_build_args(rest, g_tgt, g_be, g_wasi, g_stand),
+  "bench" -> parse_bench_args(rest),
+  "doc" -> parse_doc_args(rest),
+  "inspect" -> parse_inspect_args(rest),
+  "version" -> parse_version_args(rest),
+  "targets" -> match parse_json_only_cmd("targets", rest) {
+    #err(e) -> #err(e),
+    #ok(j) -> #ok(#cmdTargets(j)),
+  },
+  "info" -> match parse_json_only_cmd("info", rest) { #err(e) -> #err(e), #ok(j) -> #ok(#cmdInfo(j)) },
+  "check-exe" -> parse_check_exe_cmd(rest),
+  "explain" -> parse_explain_cmd(rest),
+  other -> #err("unknown subcommand `" ++ other ++ "`"),
+};
 
 /// Parses a full `zedc` `argv` (starting at `argv[0] = "zedc"`) into a typed [CliCommand].
 parse_cli_argv(argv: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
@@ -272,27 +372,41 @@ parse_cli_argv(argv: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
     st = loop {
       initial i = 1;
       initial .g_tgt: Utf8String | #none = #none;
+      initial .g_be: Utf8String | #none = #none;
+      initial .g_wasi = false;
+      initial .g_stand = false;
       initial .sub: Utf8String | #none = #none;
       initial .rest: [Utf8String] = [];
       initial .err: Utf8String | #none = #none;
       while i < argv.len && match err { #none -> true, _ -> false };
       tok = argv[i] else #outOfBounds -> "";
       match sub {
-        #none -> if tok == "--target" {
+        #none -> if tok == "--target" || tok == "--backend" {
           match need_flag_val(argv, i + 1, tok) {
             #err(e) -> {
               err' = e;
             },
-            #ok(v) -> match canonicalize_target_triple(v) {
-              #err(e) -> {
-                err' = e;
-              },
-              #ok(t) -> {
-                g_tgt' = t;
-                i' = i + 2;
-              },
+            #ok(v) -> if tok == "--backend" {
+              g_be' = v;
+              i' = i + 2;
+            } else {
+              match canonicalize_target_triple(v) {
+                #err(e) -> {
+                  err' = e;
+                },
+                #ok(t) -> {
+                  g_tgt' = t;
+                  i' = i + 2;
+                },
+              };
             },
           };
+        } else if tok == "--wasi" {
+          g_wasi' = true;
+          i' = i + 1;
+        } else if tok == "--standalone" {
+          g_stand' = true;
+          i' = i + 1;
         } else if tok == "--format" {
           sub' = "fmt";
           i' = i + 1;
@@ -309,21 +423,16 @@ parse_cli_argv(argv: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
         },
       };
     };
-    match st.err {
-      #none -> match st.sub {
-        #none -> #err("missing subcommand"),
-        "check" -> parse_check_args(st.rest),
-        "fmt" -> parse_fmt_args(st.rest),
-        "test" -> parse_test_args(st.rest),
-        "run" -> parse_run_args(st.rest, st.g_tgt),
-        "build" -> parse_build_args(st.rest, st.g_tgt),
-        "bench" -> parse_bench_args(st.rest),
-        "doc" -> parse_doc_args(st.rest),
-        "inspect" -> parse_inspect_args(st.rest),
-        "version" -> parse_version_args(st.rest),
-        other -> #err("unknown subcommand `" ++ other ++ "`"),
-      },
-      e -> #err(e),
+    if st.g_wasi && st.g_stand {
+      #err("conflicting flags: `--wasi` cannot be combined with `--standalone`")
+    } else {
+      match st.err {
+        #none -> match st.sub {
+          #none -> #err("missing subcommand"),
+          s -> route_subcommand(s, st.rest, st.g_tgt, st.g_be, st.g_wasi, st.g_stand),
+        },
+        e -> #err(e),
+      }
     }
   }
 }

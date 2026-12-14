@@ -1,5 +1,5 @@
 //! Pure-Zed CLI argument AST types and shared `O(n)` lexical helpers (`parse_uint_decimal`, `is_flag_token`,
-//! `need_flag_val`, `parse_opt_tier`, `parse_diag_fmt`).
+//! `need_flag_val`, `parse_opt_tier`, `parse_diag_fmt`, `parse_output_mode`).
 //!
 //! Pure compiler module (`PortCaps = []`).
 
@@ -11,6 +11,9 @@ type OptTier = #fast | #speed | #release;
 /// Diagnostic output format for `zedc check --format`.
 type DiagFmt = #plain | #ansi | #json;
 
+/// AOT output mode for `zedc build --output-mode`.
+type OutputMode = #print | #exit | #silent;
+
 /// Codegen inspection tier for `zedc inspect --emit`.
 type InspectEmit = #clif | #vcode;
 
@@ -19,8 +22,12 @@ struct CheckArgs {
   file: Utf8String,
   deny_warnings: bool,
   dot_assign: bool,
+  no_cache: bool,
   json: bool,
   format: DiagFmt,
+  fix_plan: bool,
+  max_safety: Utf8String | #none,
+  remarks: Utf8String | #none,
   verify_pins: bool,
   incremental: bool,
   opt: OptTier,
@@ -52,6 +59,11 @@ struct RunArgs {
   dot_assign: bool,
   interp: bool,
   diff_interp: bool,
+  no_proof_opts: bool,
+  verify_pins: bool,
+  remarks: Utf8String | #none,
+  replay_record: Utf8String | #none,
+  debug_nan_origin: bool,
   target: Utf8String | #none,
   spec_flags: TargetSpecFlags,
   stack_limit: int,
@@ -68,11 +80,19 @@ struct BuildArgs {
   dot_assign: bool,
   json: bool,
   deny_warnings: bool,
+  wasi: bool,
+  standalone: bool,
+  stack_limit: int,
+  output_mode: OutputMode,
+  verify_pins: bool,
+  remarks: Utf8String | #none,
+  cpu_tiers: Utf8String | #none,
   target: Utf8String | #none,
   backend: Utf8String | #none,
   spec_flags: TargetSpecFlags,
   c_library: bool,
   debug: bool,
+  debug_info: bool,
   strict: bool,
 }
 
@@ -123,7 +143,11 @@ type CliCommand = #cmdCheck(CheckArgs)
   | #cmdBench(BenchCliArgs)
   | #cmdDoc(DocCliArgs)
   | #cmdInspect(InspectCliArgs)
-  | #cmdVersion(bool);
+  | #cmdVersion(bool)
+  | #cmdTargets(bool)
+  | #cmdInfo(bool)
+  | #cmdCheckExe(Utf8String, bool, bool)
+  | #cmdExplain(Utf8String, bool);
 
 /// Parses a non-negative ASCII decimal integer in `O(len)` time, returning `-1` on invalid input.
 parse_uint_decimal(s: Utf8String) -> int {
@@ -173,3 +197,11 @@ parse_diag_fmt(raw: Utf8String) -> #ok(DiagFmt) | #err(Utf8String) = match raw {
   "json" -> #ok(#json),
   _ -> #err("invalid `--format` value `" ++ raw ++ "`"),
 };
+
+/// Parses a `zedc build --output-mode` value (`print`, `exit`, `silent`).
+parse_output_mode(raw: Utf8String) -> #ok(OutputMode) | #err(Utf8String) = match raw {
+  "print" -> #ok(#print),
+  "exit" -> #ok(#exit),
+  "silent" -> #ok(#silent),
+  _ -> #err("invalid `--output-mode` value `" ++ raw ++ "` (expected `print`, `exit`, or `silent`)"),
+} test { "print" -> #ok(#print), "exit" -> #ok(#exit), "silent" -> #ok(#silent) }

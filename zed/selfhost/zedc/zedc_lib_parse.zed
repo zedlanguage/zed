@@ -20,15 +20,26 @@ import zedc.zedc_lib_parse_tools.{cli_need_val, parse_tooling_subcommand};
 
 import zedc.zedc_lib_types.{Cli, Command, FmtCliArgs, PinCliArgs, ReplayCliArgs, lookup_subcommand_kind};
 
+/// Returns `true` iff [tok] looks like a CLI flag (`len >= 2` and starts with `'-'`).
+local is_flag_tok(tok: Utf8String) -> bool = if tok.byte_len < 2 then false else (tok.byte_at(0)
+  else #outOfBounds -> 0)
+  == 45;
+
 /// Returns `true` iff [tok] is an auxiliary boolean flag accepted by `zedc test`.
 local is_aux_test_flag(tok: Utf8String) -> bool = match tok {
-  ("--no-cache" | "--bench" | "--require-pmu" | "--distrust" | "--hostile" | "--fault-all") -> true,
+  ("--no-cache"
+  | "--bench"
+  | "--require-pmu"
+  | "--distrust"
+  | "--hostile"
+  | "--fault-all"
+  | "--black-box") -> true,
   _ -> false,
 };
 
 /// Returns `true` iff [tok] is an auxiliary value-taking option accepted by `zedc test`.
 local is_aux_test_kv(tok: Utf8String) -> bool = match tok {
-  ("--cache-dir" | "--seed" | "--trials" | "--fault-budget" | "--size" | "--runs") -> true,
+  ("--cache-dir" | "--seed" | "--trials" | "--fault-budget" | "--size" | "--runs" | "--max-mutants") -> true,
   _ -> false,
 };
 
@@ -62,7 +73,14 @@ local parse_test_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
     } else if is_aux_test_flag(tok) {
       i' = i + 1;
     } else if is_aux_test_kv(tok) {
-      i' = i + 2;
+      match cli_need_val(args, i + 1, tok) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(_) -> {
+          i' = i + 2;
+        },
+      };
     } else if tok == "--only" || tok == "--skip" || tok == "--stack-limit" {
       (only', skip', sl', i', err') = match cli_need_val(args, i + 1, tok) {
         #err(e) -> (only, skip, sl, i, e),
@@ -75,6 +93,8 @@ local parse_test_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
           }
         },
       };
+    } else if is_flag_tok(tok) {
+      err' = "unknown flag `" ++ tok ++ "` for `zedc test`";
     } else {
       file' = tok;
       i' = i + 1;
@@ -119,6 +139,8 @@ local parse_simple_cmd(name: Utf8String, args: [Utf8String]) -> #ok(Command) | #
       i' = i + 1;
     } else if tok == "--repin" {
       repin' = true;
+      i' = i + 1;
+    } else if tok == "--dot-assign" || tok == "--json" {
       i' = i + 1;
     } else if tok == "--stack-limit" {
       match cli_need_val(args, i + 1, tok) {

@@ -5,11 +5,11 @@
 //! and `proc_exit` with zero `@foreign("c")` or Rust dependencies.
 //!
 //! Subcommands (full pure-Zed parity with native `stage1_driver`):
-//! - `zedc-wasi version` / `--version` / `-V`
+//! - `zedc-wasi version [--json]` / `--version` / `-V`
 //! - `zedc-wasi info [--json]`
-//! - `zedc-wasi targets`
-//! - `zedc-wasi check [--deny-warnings] [--dot-assign] [--no-cache] <in.zed>`
-//! - `zedc-wasi fmt [--check] [--dot-assign] <in.zed>`
+//! - `zedc-wasi targets [--json]`
+//! - `zedc-wasi check [--deny-warnings] [--dot-assign] [--no-cache] [--json] <in.zed>`
+//! - `zedc-wasi fmt [--check] [--dot-assign] <in.zed>` (or `zedc-wasi --format [--check] <in.zed>`)
 //! - `zedc-wasi test [--no-cache] [--dot-assign] <in.zed>`
 //! - `zedc-wasi run [--dot-assign] <in.zed>`
 //! - `zedc-wasi bench [--dot-assign] [--size <N>] <in.zed>`
@@ -22,6 +22,7 @@ import stage1_driver.cli_post_retire.{
   parse_fmt_args,
   parse_single_source_args,
   render_info_output,
+  render_targets_json,
   render_targets_list,
 };
 
@@ -36,22 +37,40 @@ import stage1_driver.types.{CheckSummary, compile_err_message};
 /// Outcome returned by WASI CLI subcommand dispatch before `main` writes `stdout`/`stderr`.
 local type WasiCliOutcome = #ok(Utf8String) | #fail(int, Utf8String);
 
-/// Formats a [CheckSummary] into a deterministic single-line `stdout` status report.
-local render_wasi_check_summary(s: CheckSummary) -> Utf8String = "ok: functions="
-  ++ span_int_to_dec(s.fn_count)
-  ++ " structs="
-  ++ span_int_to_dec(s.struct_count)
-  ++ " consts="
-  ++ span_int_to_dec(s.const_count)
-  ++ " blocks="
-  ++ span_int_to_dec(s.total_blocks)
-  ++ " insts="
-  ++ span_int_to_dec(s.total_insts)
-  ++ " cryptosafe="
-  ++ span_int_to_dec(s.cryptosafe_count)
-  ++ " main="
-  ++ (if s.has_main then "true" else "false")
-  ++ "\n";
+/// Formats a [CheckSummary] into a deterministic single-line `stdout` status report (plain or JSON).
+local render_wasi_check_summary(s: CheckSummary, json_mode: bool) -> Utf8String = if json_mode {
+  "{\"ok\":true,\"functions\":"
+    ++ span_int_to_dec(s.fn_count)
+    ++ ",\"structs\":"
+    ++ span_int_to_dec(s.struct_count)
+    ++ ",\"consts\":"
+    ++ span_int_to_dec(s.const_count)
+    ++ ",\"blocks\":"
+    ++ span_int_to_dec(s.total_blocks)
+    ++ ",\"insts\":"
+    ++ span_int_to_dec(s.total_insts)
+    ++ ",\"cryptosafe\":"
+    ++ span_int_to_dec(s.cryptosafe_count)
+    ++ ",\"main\":"
+    ++ (if s.has_main then "true" else "false")
+    ++ "}\n"
+} else {
+  "ok: functions="
+    ++ span_int_to_dec(s.fn_count)
+    ++ " structs="
+    ++ span_int_to_dec(s.struct_count)
+    ++ " consts="
+    ++ span_int_to_dec(s.const_count)
+    ++ " blocks="
+    ++ span_int_to_dec(s.total_blocks)
+    ++ " insts="
+    ++ span_int_to_dec(s.total_insts)
+    ++ " cryptosafe="
+    ++ span_int_to_dec(s.cryptosafe_count)
+    ++ " main="
+    ++ (if s.has_main then "true" else "false")
+    ++ "\n"
+};
 
 /// Reads a UTF-8 `.zed` source file at [path] via WASI Preview 1 `readFile`.
 local read_wasi_source(path: Utf8String) -> Utf8String | #ioErr(Utf8String) = match readFile(path) {
@@ -64,11 +83,13 @@ local read_wasi_source(path: Utf8String) -> Utf8String | #ioErr(Utf8String) = ma
 };
 
 /// Runs `check` against a WASI-readable `.zed` file at [in_path].
-local run_wasi_check(in_path: Utf8String) -> WasiCliOutcome = match read_wasi_source(in_path) {
+local run_wasi_check(in_path: Utf8String, json_mode: bool) -> WasiCliOutcome = match read_wasi_source(
+  in_path,
+) {
   #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
   src -> match check_source(src) {
     #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-    summary -> #ok(render_wasi_check_summary(summary)),
+    summary -> #ok(render_wasi_check_summary(summary, json_mode)),
   },
 };
 
@@ -114,15 +135,24 @@ local run_wasi_emit_summary(in_path: Utf8String) -> WasiCliOutcome = match read_
   },
 };
 
+/// Renders WASI compiler version string (plain or JSON).
+local render_wasi_ver(json_mode: bool) -> Utf8String = if json_mode then "{\"compiler\":\"zed-wasi\","
+  ++ "\"version\":\"0.1.0\"}\n" else "zed-wasi 0.1.0 (pure-zed wasm32-wasip1)\n";
+
 /// Dispatches WASI CLI arguments [args] with full pure-Zed post-retirement CLI parity.
 local dispatch_wasi(args: [Utf8String]) -> WasiCliOutcome {
-  cmd = args[1] else #outOfBounds -> "";
+  raw_cmd = args[1] else #outOfBounds -> "";
+  cmd = if raw_cmd == "--format" then "fmt" else raw_cmd;
   if cmd == "version" || cmd == "--version" || cmd == "-V" {
-    if args.len != 2 then #fail(2, "usage: zedc-wasi version\n") else #ok(
-      "zed-wasi 0.1.0 (pure-zed wasm32-wasip1)\n",
-    )
+    flag = args[2] else #outOfBounds -> "";
+    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+      render_wasi_ver(flag == "--json"),
+    ) else #fail(2, "usage: zedc-wasi version [--json]\n")
   } else if cmd == "targets" {
-    if args.len != 2 then #fail(2, "usage: zedc-wasi targets\n") else #ok(render_targets_list())
+    flag = args[2] else #outOfBounds -> "";
+    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+      if flag == "--json" then render_targets_json() else render_targets_list(),
+    ) else #fail(2, "usage: zedc-wasi targets [--json]\n")
   } else if cmd == "info" {
     flag = args[2] else #outOfBounds -> "";
     if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
@@ -131,9 +161,9 @@ local dispatch_wasi(args: [Utf8String]) -> WasiCliOutcome {
   } else if cmd == "check" {
     match parse_check_args(args) {
       #usageErr(msg) -> #fail(2, msg ++ "\n"),
-      pair -> {
-        (in_path, _) = pair;
-        run_wasi_check(in_path)
+      tri -> {
+        (in_path, _, json_mode) = tri;
+        run_wasi_check(in_path, json_mode)
       },
     }
   } else if cmd == "fmt" || cmd == "test" || cmd == "run" || cmd == "bench" {

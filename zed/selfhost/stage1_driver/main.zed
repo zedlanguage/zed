@@ -2,15 +2,15 @@
 //! (`zed/selfhost/stage1_driver/main.zed`).
 //!
 //! Subcommands (including `v0.0.1` post-retirement CI workflow parity):
-//! - `stage1 version` / `stage1 --version`
+//! - `stage1 version [--json]` / `stage1 --version`
 //! - `stage1 info [--json]`
-//! - `stage1 targets`
-//! - `stage1 check [--deny-warnings] [--dot-assign] [--no-cache] <in.zed>`
-//! - `stage1 fmt [--check] [--dot-assign] <in.zed>`
+//! - `stage1 targets [--json]`
+//! - `stage1 check [--deny-warnings] [--dot-assign] [--no-cache] [--json] <in.zed>`
+//! - `stage1 fmt [--check] [--dot-assign] <in.zed>` (or `stage1 --format [--check] <in.zed>`)
 //! - `stage1 test [--no-cache] [--dot-assign] <in.zed>`
 //! - `stage1 run [--dot-assign] <in.zed>`
 //! - `stage1 build [--dot-assign] [--opt <tier>] [--strip] [--no-dwarf]`
-//!   `[--target <triple>] <in.zed> [-o <out>]`
+//!   `[--target <triple>] [--wasi|--standalone] <in.zed> [-o <out>]`
 //! - `stage1 check-exe [--no-size-limit] <binary>`
 //! - `stage1 bench [--dot-assign] [--size <N>] <in.zed>`
 //! - `stage1 emit-obj <in.zed> <out.o>`
@@ -26,6 +26,7 @@ import stage1_driver.cli_post_retire.{
   parse_fmt_args,
   parse_single_source_args,
   render_info_output,
+  render_targets_json,
   render_targets_list,
   render_version_banner,
 };
@@ -41,36 +42,52 @@ import stage1_driver.test_runner.{run_source_main, run_source_tests};
 import stage1_driver.types.{CheckSummary, compile_err_message};
 
 /// Outcome returned by pure/FS CLI subcommand dispatch before `main` writes `stdout`/`stderr`.
-///
-/// ## Variants
-/// - `#ok`: Success message to emit on `stdout` (exit code `0`).
-/// - `#fail`: Error message to emit on `stderr` with exit status (`1` or `2`).
 local type CliOutcome = #ok(Utf8String) | #fail(int, Utf8String);
 
-/// Formats a [CheckSummary] into a deterministic single-line `stdout` status report.
-local render_check_summary(s: CheckSummary) -> Utf8String = "ok: functions="
-  ++ span_int_to_dec(s.fn_count)
-  ++ " structs="
-  ++ span_int_to_dec(s.struct_count)
-  ++ " consts="
-  ++ span_int_to_dec(s.const_count)
-  ++ " blocks="
-  ++ span_int_to_dec(s.total_blocks)
-  ++ " insts="
-  ++ span_int_to_dec(s.total_insts)
-  ++ " cryptosafe="
-  ++ span_int_to_dec(s.cryptosafe_count)
-  ++ " main="
-  ++ (if s.has_main then "true" else "false")
-  ++ "\n";
+/// Formats a [CheckSummary] into a deterministic single-line `stdout` status report (plain or JSON).
+local render_check_summary(s: CheckSummary, json_mode: bool) -> Utf8String = if json_mode {
+  "{\"ok\":true,\"functions\":"
+    ++ span_int_to_dec(s.fn_count)
+    ++ ",\"structs\":"
+    ++ span_int_to_dec(s.struct_count)
+    ++ ",\"consts\":"
+    ++ span_int_to_dec(s.const_count)
+    ++ ",\"blocks\":"
+    ++ span_int_to_dec(s.total_blocks)
+    ++ ",\"insts\":"
+    ++ span_int_to_dec(s.total_insts)
+    ++ ",\"cryptosafe\":"
+    ++ span_int_to_dec(s.cryptosafe_count)
+    ++ ",\"main\":"
+    ++ (if s.has_main then "true" else "false")
+    ++ "}\n"
+} else {
+  "ok: functions="
+    ++ span_int_to_dec(s.fn_count)
+    ++ " structs="
+    ++ span_int_to_dec(s.struct_count)
+    ++ " consts="
+    ++ span_int_to_dec(s.const_count)
+    ++ " blocks="
+    ++ span_int_to_dec(s.total_blocks)
+    ++ " insts="
+    ++ span_int_to_dec(s.total_insts)
+    ++ " cryptosafe="
+    ++ span_int_to_dec(s.cryptosafe_count)
+    ++ " main="
+    ++ (if s.has_main then "true" else "false")
+    ++ "\n"
+};
 
 /// Runs `check` against a disk entry file [in_path] (including any transitively imported sibling modules).
-local run_check_path(in_path: Utf8String) -> CliOutcome = match load_workspace_from_disk(in_path) {
+local run_check_path(in_path: Utf8String, json_mode: bool) -> CliOutcome = match load_workspace_from_disk(
+  in_path,
+) {
   #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
   #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
   dw -> match check_workspace(dw.sources, dw.entry_name) {
     #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-    summary -> #ok(render_check_summary(summary)),
+    summary -> #ok(render_check_summary(summary, json_mode)),
   },
 };
 
@@ -156,11 +173,19 @@ local run_check_exe_path(bin_path: Utf8String, no_lim: bool) -> CliOutcome = mat
 
 /// Dispatches CLI arguments [args] using `port(Fs)` for file reads and returning a [CliOutcome].
 local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
-  cmd = args[1] else #outOfBounds -> "";
+  raw_cmd = args[1] else #outOfBounds -> "";
+  cmd = if raw_cmd == "--format" then "fmt" else raw_cmd;
   if cmd == "version" || cmd == "--version" || cmd == "-V" {
-    if args.len != 2 then #fail(2, "usage: stage1 version\n") else #ok(render_version_banner())
+    flag = args[2] else #outOfBounds -> "";
+    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+      if flag
+        == "--json" then "{\"compiler\":\"zed-stage1\",\"version\":\"0.1.0\"}\n" else render_version_banner(),
+    ) else #fail(2, "usage: stage1 version [--json]\n")
   } else if cmd == "targets" {
-    if args.len != 2 then #fail(2, "usage: stage1 targets\n") else #ok(render_targets_list())
+    flag = args[2] else #outOfBounds -> "";
+    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+      if flag == "--json" then render_targets_json() else render_targets_list(),
+    ) else #fail(2, "usage: stage1 targets [--json]\n")
   } else if cmd == "info" {
     flag = args[2] else #outOfBounds -> "";
     if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
@@ -169,9 +194,9 @@ local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
   } else if cmd == "check" {
     match parse_check_args(args) {
       #usageErr(msg) -> #fail(2, msg ++ "\n"),
-      pair -> {
-        (in_path, _) = pair;
-        run_check_path(in_path)
+      tri -> {
+        (in_path, _, json_mode) = tri;
+        run_check_path(in_path, json_mode)
       },
     }
   } else if cmd == "fmt" || cmd == "test" || cmd == "run" || cmd == "bench" {
@@ -208,12 +233,6 @@ local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
 }
 
 /// Real OS CLI entrypoint for `stage1` accepting all `v0.0.1` post-retirement CI subcommands.
-///
-/// ## Params
-/// - [m]: Explicit `MainArgs` capability bundle (`args`, `stdout`, `stderr`).
-///
-/// ## Returns
-/// Process exit status (`0` success, `1` compile/test/IO error, `2` usage error).
 main(m: MainArgs) -> int = match dispatch_stage1(m.args) {
   #ok(out) -> {
     m.stdout <- out;
