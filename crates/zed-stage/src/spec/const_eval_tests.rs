@@ -238,7 +238,7 @@ c_pure = add_k(b: 3, a: 2);
 c_imp = imp(1);
 c_flt = 1.5 + 2.5;
 c_or_f = false || true;
-c_if_t = if true { { 7 } } else { 0 };
+c_if_t = if true { 7 } else { 0 };
 c_blk_stmt = { y = 1; y };
 c_pow_ovf = 2 ^ 10000000;
 c_un_mem = -1;

@@ -333,14 +333,10 @@ match_pat_const(ast: AstArena, interner: StringInterner, root_pat: PatId, val: C
         },
         #is(pi) -> if pi.binder is #none && arena_ty(ast, pi.ty) is #anyAtom {
           stk' = rest;
-          match val {
-            #none -> {
-              saw_unk' = true;
-            },
-            #atom(_) -> {
-              hit' = true;
-            },
-            _ -> {},
+          (hit', saw_unk') = match val {
+            #none -> (hit, true),
+            #atom(_) -> (true, saw_unk),
+            _ -> (hit, saw_unk),
           };
         } else {
           stk' = rest;
