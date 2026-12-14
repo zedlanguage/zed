@@ -42,16 +42,6 @@ enum EvalTask<'a> {
     UnbindLet,
 }
 
-/// Strictly iterative exact evaluator with short-circuiting boolean operators.
-#[cfg(test)]
-pub(crate) fn eval_expr(
-    expr: &ProofExpr,
-    initial_env: &FastHashMap<SymId, ProofVal>,
-) -> Result<ProofVal, ProofError> {
-    let mut budget = MAX_EVAL_STEPS;
-    eval_expr_with_budget(expr, initial_env, &mut budget)
-}
-
 fn eval_expr_with_budget(
     expr: &ProofExpr,
     initial_env: &FastHashMap<SymId, ProofVal>,
