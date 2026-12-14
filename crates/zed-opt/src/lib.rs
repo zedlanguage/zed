@@ -89,6 +89,9 @@ mod r3_cov_opt4_tests;
 mod r3_cov_opt5_tests;
 #[cfg(test)]
 mod r3_cov_opt_tests;
+/// Naive recursion -> bottom-up `d`-dimensional affine-wavefront DP, matrix
+/// squaring, and rolling registers (`Wave O22A`).
+pub mod rec_dp;
 /// Recursive deforestation, Value-Hole TRMC stage fusion, and container stage fusion (`R4-02b`).
 pub mod rec_fuse;
 /// Whole-loop/recursive Perceus reuse, Value-Hole TRMC, and `REFCOUNT_FRAME` pass (`R4-02b`).
@@ -201,6 +204,10 @@ pub use proof_catalog::{
     all_strategy_eliminated_and_simplified_covered, analyze_ddg_proof_unlocks,
     analyze_ddg_proof_unlocks_bound, classify_niche_unboxing, has_proof_unlock_for_pass,
     proof_catalog_digest, unlock_entry, unlocks_for_classical_pass,
+};
+pub use rec_dp::{
+    AffineWavefrontError, AffineWavefrontShape, RecDpConfig, RecDpError, RecDpStats, rec_dp_module,
+    solve_affine_wavefront, verify_affine_wavefront_shape,
 };
 pub use rec_fuse::{
     RecFuseChainSpec, RecFuseConfig, RecFuseError, RecFuseEvalResult, RecFuseEvalStats,

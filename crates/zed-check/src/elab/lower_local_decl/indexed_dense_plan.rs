@@ -1,6 +1,6 @@
-//! Bounded-domain extraction, `FixedRing(2)` row retention planning (`W6`), and
-//! family `ThetaLoopPlan` / `ThetaWavefrontSpec` attachment (`W5`) backing
-//! [`super::indexed_dense`].
+//! Bounded-domain extraction, `ScalarRing1D` register-ring dispatch,
+//! `FixedRing(2)` row retention planning (`W6`), and family `ThetaLoopPlan` /
+//! `ThetaWavefrontSpec` attachment (`W5`) backing [`super::indexed_dense`].
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +12,7 @@ use zed_syntax::ast::{AstArena, BoundaryItem, Expr, ExprId, IndexKey, RangeKind}
 pub(crate) use super::indexed_dense_ops::{bounded_int_fact, widen_axis_step_fact};
 
 use super::indexed::derive_indexed_axis_schedule;
+use super::indexed_dense_scalar::{ScalarRing1DPlan, try_plan_scalar_ring_1d};
 use super::indexed_dense_scan::{
     HiSpec, all_expr_refs_full_index, collect_def_index_reads, expr_matches_hi, expr_mentions_def,
     scan_block_family_reads,
@@ -76,6 +77,10 @@ pub(crate) enum DenseFamilyPlan {
         needs_last_col: bool,
         outer_max_lag: u32,
     },
+    /// 1D constant-lag family read only at `f[hi]`: `K` scalar registers in one `Theta`.
+    ScalarRing1D {
+        ring: ScalarRing1DPlan,
+    },
 }
 
 /// Attempts to plan dense flat-array (`W5`) or `FixedRing(2)` (`W6`) lowering for
@@ -101,6 +106,12 @@ pub(crate) fn plan_dense_family(
             .any(|b| !all_expr_refs_full_index(ctx, def_id, name, dims, b.value))
     {
         return None;
+    }
+    if dims == 1
+        && let Some(ring) =
+            try_plan_scalar_ring_1d(ctx, (def_id, name), keys[0], value, boundaries, &post_reads)
+    {
+        return Some(ring);
     }
     let (axis0, i_sym, i_span) = extract_axis_plan(ctx, keys[0], boundaries, 0)?;
     if dims == 1 {
@@ -194,7 +205,7 @@ fn extract_axis_plan(
     ))
 }
 
-fn parse_closed_range(
+pub(super) fn parse_closed_range(
     ast: &AstArena,
     interner: &Interner,
     iter: ExprId,
@@ -212,7 +223,7 @@ fn parse_closed_range(
     Some((lo, *end_e, below))
 }
 
-fn extract_hi_spec(
+pub(super) fn extract_hi_spec(
     ast: &AstArena,
     resolved: &ResolvedUnit,
     interner: &Interner,

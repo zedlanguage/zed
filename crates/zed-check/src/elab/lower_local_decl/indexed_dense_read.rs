@@ -11,6 +11,7 @@ use zed_zir::{EdgeFact, PrimOp, ValueId};
 
 use super::indexed_dense_ops::{emit_checked_1d_get, emit_checked_2d_get};
 pub(super) use super::indexed_dense_ops::{emit_flat_2d_idx, emit_offset_idx};
+use super::indexed_dense_scalar_lower::emit_scalar_ring_post_read;
 use super::indexed_dense_scan::{HiSpec, expr_matches_hi};
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
 use crate::gen_check::boundary_expr::{RelativeOffset, classify_relative_offset};
@@ -64,6 +65,16 @@ pub(crate) enum DenseFamilyEntry {
         final_row: ValueId,
         last_col: Option<ValueId>,
     },
+    /// In-recurrence `ScalarRing1D` registers: `regs[d - 1]` holds `f[i - d]`.
+    RecScalarRing1D { i_sym: SymId, regs: Vec<ValueId> },
+    /// Post-construction `ScalarRing1D` state answering only `f[hi]`.
+    PostScalarRing1D {
+        hi_spec: HiSpec,
+        hi_v: ValueId,
+        main_lo: i64,
+        last: ValueId,
+        bases: Vec<(i64, ValueId)>,
+    },
 }
 
 /// Continuation mode for [`LowerStep::FinishDenseFamilyRead`].
@@ -96,9 +107,14 @@ pub(crate) enum DenseReadMode {
         stride_v: ValueId,
         total_max: Option<i64>,
     },
+    /// Already-materialized value (scalar register or `ScalarRing1D` final read).
+    Value {
+        val: ValueId,
+    },
 }
 
-/// Intercepts `Expr::Index` reads targeting any registered dense or `FixedRing(2)` family.
+/// Intercepts `Expr::Index` reads targeting any registered dense, `ScalarRing1D`,
+/// or `FixedRing(2)` family.
 pub(crate) fn try_enter_dense_family_read(
     ctx: &mut ZirLowerer<'_>,
     expr: &Expr,
@@ -144,6 +160,7 @@ pub(crate) fn finish_dense_family_read(
 ) {
     let reg = ctx.cur_region;
     let out = match mode {
+        DenseReadMode::Value { val } => val,
         DenseReadMode::Direct1D { arr, lo, hi_max } => {
             let k_v = pop_val(vals);
             let idx = emit_offset_idx(ctx, reg, k_v, lo, hi_max, span);
@@ -221,9 +238,50 @@ fn schedule_1d_dense_read(
             hi_v: hi0_v,
             hi_max: hi0_max,
         },
+        DenseFamilyEntry::RecScalarRing1D { i_sym, regs } => {
+            let rel = classify_relative_offset(ctx.ast, ctx.interner, idx_expr, Some(i_sym));
+            let RelativeOffset::NegativeLookback(d) = rel else {
+                return false;
+            };
+            let Some(&val) = usize::try_from(d)
+                .ok()
+                .and_then(|d| d.checked_sub(1))
+                .and_then(|j| regs.get(j))
+            else {
+                return false;
+            };
+            return push_value_read_step(val, fact, span, work);
+        }
+        DenseFamilyEntry::PostScalarRing1D {
+            hi_spec,
+            hi_v,
+            main_lo,
+            last,
+            bases,
+        } => {
+            if !expr_matches_hi(ctx.ast, ctx.resolved, ctx.interner, idx_expr, hi_spec) {
+                return false;
+            }
+            let val = emit_scalar_ring_post_read(ctx, (hi_v, main_lo, last), &bases, fact, span);
+            return push_value_read_step(val, fact, span, work);
+        }
         _ => return false,
     };
     push_1d_read_step(ctx, mode, idx_expr, fact, span, work);
+    true
+}
+
+fn push_value_read_step(
+    val: ValueId,
+    fact: &EdgeFact,
+    span: Span,
+    work: &mut Vec<LowerStep>,
+) -> bool {
+    work.push(LowerStep::FinishDenseFamilyRead {
+        mode: DenseReadMode::Value { val },
+        fact: fact.clone(),
+        span,
+    });
     true
 }
 

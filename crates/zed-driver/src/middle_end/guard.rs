@@ -125,6 +125,32 @@ pub(super) fn run_reactive_and_stream_passes(
     super::vector_par_pass::run_vector_par_passes(opt, interner, report)
 }
 
+pub(super) fn run_rec_dp_pass(
+    opt: &mut ZirModule,
+    rc: &mut zed_zir::ModuleRcPlan,
+    interner: &Interner,
+    allow_rec_transform: bool,
+    report: &mut MiddleEndReport,
+) -> Result<(), DriverError> {
+    if !allow_rec_transform {
+        return Ok(());
+    }
+    let cfg = zed_opt::RecDpConfig::default();
+    let stats = match zed_opt::rec_dp_module(opt, interner, &cfg) {
+        Ok(v) => v,
+        Err(e) => return Err(DriverError::Runtime(format!("rec_dp failed: {e}"))),
+    };
+    if stats.funcs_lowered > 0 {
+        report.rec_dp_lowered += stats.funcs_lowered;
+        report.rec_dp_wavefronts += stats.wavefront_lowered;
+        if !opt.ddg_ranks.is_empty() {
+            crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
+        }
+        *rc = super::validate_and_plan_rc(opt)?;
+    }
+    Ok(())
+}
+
 pub(super) fn run_contify_scc_pass(
     opt: &mut ZirModule,
     rc: &mut zed_zir::ModuleRcPlan,

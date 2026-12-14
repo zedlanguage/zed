@@ -34,12 +34,16 @@ import check.elab.lower_local_decl.indexed_dense_scan.{HiSpec};
 /// - [#postFlat2D]: Post-construction 2D flat row-major array.
 /// - [#recRing2]: Active two-row ping-pong `FixedRing(2)` buffers during row construction.
 /// - [#postRing2]: Post-construction `FixedRing(2)` final row (and optional final column).
+/// - [#recScalarRing1D]: Active `ScalarRing1D` registers `regs[d - 1] = f[i - d]`.
+/// - [#postScalarRing1D]: Post-construction `ScalarRing1D` state answering `f[hi]`.
 type DenseFamilyEntry = #recFlat1D(ValueId, int, int)
   | #postFlat1D(ValueId, int, ValueId, int)
   | #recFlat2D(ValueId, int, int, ValueId, OptDenseMax)
   | #postFlat2D(ValueId, int, ValueId, int, ValueId, ValueId, OptDenseMax)
   | #recRing2(SymId, ValueId, ValueId, int, int)
-  | #postRing2(int, HiSpec, ValueId, int, int, HiSpec, ValueId, int, ValueId, OptDenseMax);
+  | #postRing2(int, HiSpec, ValueId, int, int, HiSpec, ValueId, int, ValueId, OptDenseMax)
+  | #recScalarRing1D(SymId, [ValueId])
+  | #postScalarRing1D(HiSpec, ValueId, int, ValueId, [(int, ValueId)]);
 
 /// Continuation mode for lowering a dense indexed read expression.
 ///
@@ -48,10 +52,12 @@ type DenseFamilyEntry = #recFlat1D(ValueId, int, int)
 /// - [#checked1D]: Bounds-checked 1D `ArrayGet` returning `#notFound` when out of range.
 /// - [#direct2D]: Unchecked in-recurrence 2D flattened `ArrayGet`.
 /// - [#checked2D]: Bounds-checked 2D flattened `ArrayGet` returning `#notFound` when out of range.
+/// - [#value]: Already-materialized scalar register or `ScalarRing1D` post-read value.
 type DenseReadMode = #direct1D(ValueId, int, int)
   | #checked1D(ValueId, int, ValueId, int)
   | #direct2D(ValueId, int, int, ValueId, OptDenseMax)
-  | #checked2D(ValueId, int, ValueId, int, ValueId, ValueId, OptDenseMax);
+  | #checked2D(ValueId, int, ValueId, int, ValueId, ValueId, OptDenseMax)
+  | #value(ValueId);
 
 /// Emits a bounds-checked 1D dense read (`lo <= k && k <= hi_v -> arr[k - lo] else #notFound`).
 emit_checked_1d_get(
@@ -98,6 +104,7 @@ finish_dense_family_read(
   fact: EdgeFact,
   span: Span,
 ) -> (ZirLowerer, ValueId) = match mode {
+  #value(v) -> (ctx, v),
   #direct1D(arr, lo, hi_max) -> {
     (c1, off) = emit_offset_idx(ctx, reg, k0, lo, hi_max, span);
     zir_emit_prim(c1, reg, #arrayGet, [arr, off], fact, span)

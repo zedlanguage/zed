@@ -29,7 +29,7 @@ pub use strategy_driver::{
 pub use guard::unsupported_table;
 use guard::{
     optimize_and_check, run_ad_opt_pass, run_contify_scc_pass, run_reactive_and_stream_passes,
-    validate_cryptosafe_entries,
+    run_rec_dp_pass, validate_cryptosafe_entries,
 };
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
@@ -164,6 +164,10 @@ pub struct MiddleEndReport {
     pub inlined_small_helpers: usize,
     /// `TupleGet(TupleMake)` and `RecordGet(RecordMake)` projections folded after inlining (`Wave O12`).
     pub folded_small_projections: usize,
+    /// Naive recursive functions rewritten into bottom-up DP loops by `zed_opt::rec_dp` (`Wave O22A`).
+    pub rec_dp_lowered: usize,
+    /// `d >= 2` affine-wavefront DP rewrites carrying a certified `ThetaWavefrontSpec` (`Wave O22A`).
+    pub rec_dp_wavefronts: usize,
 }
 
 impl MiddleEndReport {
@@ -428,6 +432,7 @@ fn run_egraph_and_fusion_passes(
     report.inlined_small_helpers += inl.inlined_calls;
     report.folded_small_projections += inl.folded_tuple_gets + inl.folded_record_gets;
     let mut needs_rc = inl.inlined_calls > 0;
+    run_rec_dp_pass(opt, rc, interner, allow_rec_transform, report)?;
     run_contify_scc_pass(opt, rc, interner, allow_rec_transform, report)?;
     let fp = apply_fold_plans(opt, Determinism::BitIdentical)?;
     report.fold_plans = fp.total_plans;

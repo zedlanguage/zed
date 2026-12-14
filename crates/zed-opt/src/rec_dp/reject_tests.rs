@@ -1,0 +1,283 @@
+//! Fail-closed negative-control unit tests for `rec_dp` eligibility,
+//! parameter domain parsing, and unanchored-axis progress checks (`Wave O22A`).
+
+use std::error::Error;
+
+use zed_intern::Interner;
+use zed_num::Int;
+use zed_zir::{
+    Congruence, ConstVal, DomainSummary, FuncId, ModuleBuilder, ParamSpec, PrimOp, Purity,
+};
+
+use super::analyze_domain::ParamDomain;
+use super::lower_tests::{
+    Res, b_f, build_skew_2d, call_self, emit_if, i_f, int_c, iv_fact, shift, sp,
+};
+use super::{RecDpConfig, RecDpStats, rec_dp_module};
+
+fn add_basic_reject_funcs(
+    b: &mut ModuleBuilder,
+    it: &mut Interner,
+) -> Result<FuncId, Box<dyn Error>> {
+    let ps1 = [ParamSpec::named(it.intern("n"), i_f())];
+    let (f_sp, r_sp, p_sp) = b.begin_function(it.intern("sp"), &ps1, false, sp())?;
+    b.set_region_results(r_sp, &[p_sp[0]])?;
+    let (_, r_sh, _) = b.begin_function(it.intern("sh"), &ps1, false, sp())?;
+    let bt = b.emit_const(r_sh, ConstVal::Bool(true), b_f(), sp())?.1;
+    b.set_region_results(r_sh, &[bt])?;
+    let (_, r_im, p_im) = b.begin_function(it.intern("im"), &ps1, false, sp())?;
+    let imp_f = i_f().with_purity(Purity::Impure);
+    let imp = b.emit_prim(r_im, PrimOp::Neg, &[p_im[0]], imp_f, sp())?.1;
+    b.set_region_results(r_im, &[imp])?;
+    let (_, r_pw, p_pw) = b.begin_function(it.intern("pw"), &ps1, false, sp())?;
+    let pw = b
+        .emit_prim(r_pw, PrimOp::Pow, &[p_pw[0], p_pw[0]], i_f(), sp())?
+        .1;
+    b.set_region_results(r_pw, &[pw])?;
+    let (f_nr, r_nr, p_nr) = b.begin_function(it.intern("nr"), &ps1, false, sp())?;
+    let n1 = shift(b, r_nr, p_nr[0], PrimOp::Sub, 1)?;
+    let c1 = call_self(b, r_nr, f_nr, &[n1])?;
+    b.set_region_results(r_nr, &[c1])?;
+
+    let (f_pa, r_pa, p_pa) = b.begin_function(it.intern("pa"), &ps1, false, sp())?;
+    let two = int_c(b, r_pa, 2)?;
+    let m2 = b
+        .emit_prim(r_pa, PrimOp::Mul, &[p_pa[0], two], i_f(), sp())?
+        .1;
+    let (ca, cb) = (
+        call_self(b, r_pa, f_pa, &[m2])?,
+        call_self(b, r_pa, f_pa, &[m2])?,
+    );
+    let sp_a = b.emit_prim(r_pa, PrimOp::Add, &[ca, cb], i_f(), sp())?.1;
+    b.set_region_results(r_pa, &[sp_a])?;
+
+    let (f_dp, r_dp, p_dp) = b.begin_function(it.intern("dp"), &ps1, false, sp())?;
+    let dm1 = shift(b, r_dp, p_dp[0], PrimOp::Sub, 1)?;
+    let (d0, d1) = (
+        call_self(b, r_dp, f_dp, &[p_dp[0]])?,
+        call_self(b, r_dp, f_dp, &[dm1])?,
+    );
+    let s_dp = b.emit_prim(r_dp, PrimOp::Add, &[d0, d1], i_f(), sp())?.1;
+    b.set_region_results(r_dp, &[s_dp])?;
+
+    let (f_cy, r_cy, p_cy) = b.begin_function(it.intern("cy"), &ps1, false, sp())?;
+    let (cm, cp) = (
+        shift(b, r_cy, p_cy[0], PrimOp::Sub, 1)?,
+        shift(b, r_cy, p_cy[0], PrimOp::Add, 1)?,
+    );
+    let (y0, y1) = (
+        call_self(b, r_cy, f_cy, &[cm])?,
+        call_self(b, r_cy, f_cy, &[cp])?,
+    );
+    let s_cy = b.emit_prim(r_cy, PrimOp::Add, &[y0, y1], i_f(), sp())?.1;
+    b.set_region_results(r_cy, &[s_cy])?;
+    Ok(f_sp)
+}
+
+fn add_domain_reject_funcs(b: &mut ModuleBuilder, it: &mut Interner) -> Res {
+    let ps1 = [ParamSpec::named(it.intern("n"), i_f())];
+    let ps2 = [
+        ParamSpec::named(it.intern("i"), i_f()),
+        ParamSpec::named(it.intern("j"), iv_fact(Some(0), Some(10))),
+    ];
+    let ps2_u = [
+        ParamSpec::named(it.intern("i"), i_f()),
+        ParamSpec::named(it.intern("j"), i_f()),
+    ];
+
+    // 1. Wrong-sided 1D guard `if n >= 10 -> 1 else -> f(n - 1) + f(n - 2)`.
+    let (f_dm, r_dm, p_dm) = b.begin_function(it.intern("dm1"), &ps1, false, sp())?;
+    let c10 = int_c(b, r_dm, 10)?;
+    let ge10 = b
+        .emit_prim(r_dm, PrimOp::Ge, &[p_dm[0], c10], b_f(), sp())?
+        .1;
+    let res_dm = emit_if(
+        b,
+        r_dm,
+        ge10,
+        |b, r| int_c(b, r, 1),
+        |b, r| {
+            let (a, d) = (
+                shift(b, r, p_dm[0], PrimOp::Sub, 1)?,
+                shift(b, r, p_dm[0], PrimOp::Sub, 2)?,
+            );
+            let (va, vd) = (call_self(b, r, f_dm, &[a])?, call_self(b, r, f_dm, &[d])?);
+            Ok(b.emit_prim(r, PrimOp::Add, &[va, vd], i_f(), sp())?.1)
+        },
+    )?;
+    b.set_region_results(r_dm, &[res_dm])?;
+
+    // 2. Unanchored `j + 1` crossing `int[0..=10]`, 3. Mixed-sign axis 1, 4. Unanchored without progress.
+    build_skew_2d(
+        b,
+        it.intern("dm2"),
+        &ps2,
+        (PrimOp::Le, 0),
+        (PrimOp::Sub, PrimOp::Add),
+    )?;
+    let (f_mx, r_mx, pmx) = b.begin_function(it.intern("dm3"), &ps2_u, false, sp())?;
+    let z = int_c(b, r_mx, 0)?;
+    let le0 = b.emit_prim(r_mx, PrimOp::Le, &[pmx[0], z], b_f(), sp())?.1;
+    let res_mx = emit_if(
+        b,
+        r_mx,
+        le0,
+        |b, r| int_c(b, r, 1),
+        |b, r| {
+            let im1 = shift(b, r, pmx[0], PrimOp::Sub, 1)?;
+            let (jm1, jp1) = (
+                shift(b, r, pmx[1], PrimOp::Sub, 1)?,
+                shift(b, r, pmx[1], PrimOp::Add, 1)?,
+            );
+            let (va, vd) = (
+                call_self(b, r, f_mx, &[im1, jm1])?,
+                call_self(b, r, f_mx, &[im1, jp1])?,
+            );
+            Ok(b.emit_prim(r, PrimOp::Add, &[va, vd], i_f(), sp())?.1)
+        },
+    )?;
+    b.set_region_results(r_mx, &[res_mx])?;
+    Ok(())
+}
+
+fn add_param_reject_funcs(b: &mut ModuleBuilder, it: &mut Interner) -> Res {
+    let ps1 = [ParamSpec::named(it.intern("n"), i_f())];
+    let ps2_u = [
+        ParamSpec::named(it.intern("i"), i_f()),
+        ParamSpec::named(it.intern("j"), i_f()),
+    ];
+    let (f_np, r_np, pnp) = b.begin_function(it.intern("dm4"), &ps2_u, false, sp())?;
+    let z2 = int_c(b, r_np, 0)?;
+    let le_np = b.emit_prim(r_np, PrimOp::Le, &[pnp[0], z2], b_f(), sp())?.1;
+    let res_np = emit_if(
+        b,
+        r_np,
+        le_np,
+        |b, r| int_c(b, r, 1),
+        |b, r| {
+            let im1 = shift(b, r, pnp[0], PrimOp::Sub, 1)?;
+            let jp1 = shift(b, r, pnp[1], PrimOp::Add, 1)?;
+            let (va, vd) = (
+                call_self(b, r, f_np, &[im1, pnp[1]])?,
+                call_self(b, r, f_np, &[pnp[0], jp1])?,
+            );
+            Ok(b.emit_prim(r, PrimOp::Add, &[va, vd], i_f(), sp())?.1)
+        },
+    )?;
+    b.set_region_results(r_np, &[res_np])?;
+
+    // 5. Permuted recursion parameters `f(j - 1, i)` and 6. Oversized lag `f(n - 9)`.
+    let (f_pm, r_pm, ppm) = b.begin_function(it.intern("perm2"), &ps2_u, false, sp())?;
+    let z3 = int_c(b, r_pm, 0)?;
+    let le_pm = b.emit_prim(r_pm, PrimOp::Le, &[ppm[0], z3], b_f(), sp())?.1;
+    let res_pm = emit_if(
+        b,
+        r_pm,
+        le_pm,
+        |b, r| int_c(b, r, 1),
+        |b, r| {
+            let im1 = shift(b, r, ppm[0], PrimOp::Sub, 1)?;
+            let jm1 = shift(b, r, ppm[1], PrimOp::Sub, 1)?;
+            let (va, vd) = (
+                call_self(b, r, f_pm, &[jm1, im1])?,
+                call_self(b, r, f_pm, &[im1, ppm[1]])?,
+            );
+            Ok(b.emit_prim(r, PrimOp::Add, &[va, vd], i_f(), sp())?.1)
+        },
+    )?;
+    b.set_region_results(r_pm, &[res_pm])?;
+
+    let (f_lg, r_lg, plg) = b.begin_function(it.intern("lag9"), &ps1, false, sp())?;
+    let c9 = int_c(b, r_lg, 9)?;
+    let le9 = b.emit_prim(r_lg, PrimOp::Lt, &[plg[0], c9], b_f(), sp())?.1;
+    let res_lg = emit_if(
+        b,
+        r_lg,
+        le9,
+        |b, r| int_c(b, r, 1),
+        |b, r| {
+            let a = shift(b, r, plg[0], PrimOp::Sub, 1)?;
+            let d = shift(b, r, plg[0], PrimOp::Sub, 9)?;
+            let (va, vd) = (call_self(b, r, f_lg, &[a])?, call_self(b, r, f_lg, &[d])?);
+            Ok(b.emit_prim(r, PrimOp::Add, &[va, vd], i_f(), sp())?.1)
+        },
+    )?;
+    b.set_region_results(r_lg, &[res_lg])?;
+    Ok(())
+}
+
+#[test]
+fn fail_closed_rejections_cover_all_stats_and_domain_guards() -> Res {
+    assert_eq!(ParamDomain::of_fact(None), None);
+    assert_eq!(
+        ParamDomain::of_fact(Some(&i_f().with_domain(DomainSummary::bottom()))),
+        None
+    );
+    assert!(ParamDomain::of_fact(Some(&i_f().with_domain(DomainSummary::default()))).is_some());
+    assert!(ParamDomain::of_fact(Some(&iv_fact(None, None))).is_some());
+    let cong = DomainSummary {
+        congruence: Congruence::new(Int::from(0), Int::from(2)),
+        ..DomainSummary::default()
+    };
+    assert_eq!(ParamDomain::of_fact(Some(&i_f().with_domain(cong))), None);
+
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let f_sp = add_basic_reject_funcs(&mut b, &mut it)?;
+    add_domain_reject_funcs(&mut b, &mut it)?;
+    add_param_reject_funcs(&mut b, &mut it)?;
+
+    let mut m = b.finish();
+    m.cryptosafe_funcs.push(f_sp);
+    let st = rec_dp_module(&mut m, &it, &RecDpConfig::default())?;
+    assert_eq!(
+        st,
+        RecDpStats {
+            funcs_considered: 14,
+            funcs_lowered: 0,
+            rejected_special: 1,
+            rejected_shape: 3,
+            rejected_not_recursive: 1,
+            rejected_params: 3,
+            rejected_deps: 2,
+            rejected_domain: 4,
+            ..RecDpStats::default()
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn nonlinear_product_and_memoized_tag_dispatch_cleanly() -> Res {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let ps1 = [ParamSpec::named(it.intern("n"), i_f())];
+    let (f_nl, r_nl, p_nl) = b.begin_function(it.intern("nl_mul"), &ps1, true, sp())?;
+    let c1 = int_c(&mut b, r_nl, 1)?;
+    let le1 = b
+        .emit_prim(r_nl, PrimOp::Le, &[p_nl[0], c1], b_f(), sp())?
+        .1;
+    let res = emit_if(
+        &mut b,
+        r_nl,
+        le1,
+        |b, r| int_c(b, r, 2),
+        |b, r| {
+            let a = shift(b, r, p_nl[0], PrimOp::Sub, 1)?;
+            let d = shift(b, r, p_nl[0], PrimOp::Sub, 2)?;
+            let (va, vd) = (call_self(b, r, f_nl, &[a])?, call_self(b, r, f_nl, &[d])?);
+            Ok(b.emit_prim(r, PrimOp::Mul, &[va, vd], i_f(), sp())?.1)
+        },
+    )?;
+    b.set_region_results(r_nl, &[res])?;
+    let (f_mm, r_mm, p_mm) = b.begin_function(it.intern("memo_skip"), &ps1, false, sp())?;
+    b.set_region_results(r_mm, &[p_mm[0]])?;
+
+    let mut m = b.finish();
+    m.memoized_funcs.push(f_mm);
+    let st = rec_dp_module(&mut m, &it, &RecDpConfig::default())?;
+    assert_eq!(st.rolling_lowered, 1);
+    assert_eq!(st.matrix_lowered, 0);
+    assert_eq!(st.rejected_special, 1);
+    Ok(())
+}

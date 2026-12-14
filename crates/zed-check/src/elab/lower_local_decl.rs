@@ -8,6 +8,8 @@ mod indexed_dense_ops;
 mod indexed_dense_plan;
 mod indexed_dense_read;
 mod indexed_dense_ring;
+mod indexed_dense_scalar;
+mod indexed_dense_scalar_lower;
 mod indexed_dense_scan;
 mod indexed_kernel;
 mod mutual_kernel;

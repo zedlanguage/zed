@@ -1,5 +1,6 @@
 //! Dense flat contiguous array (`W5`) lowering for bounded non-escaping 1D and
-//! 2D `IndexedDef` families plus `ThetaLoopPlan` / `ThetaWavefrontSpec` attachment.
+//! 2D `IndexedDef` families, `ScalarRing1D` / `FixedRing(2)` dispatch, and
+//! `ThetaLoopPlan` / `ThetaWavefrontSpec` attachment.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +20,8 @@ use super::indexed_dense_plan::{
 };
 use super::indexed_dense_read::{DenseFamilyEntry, emit_flat_2d_idx, emit_offset_idx};
 use super::indexed_dense_ring::{Ring2Build, lower_ring2_family};
+use super::indexed_dense_scalar::peel_map_elem_ty;
+use super::indexed_dense_scalar_lower::lower_scalar_ring_1d;
 use super::indexed_dense_scan::{HiSpec, attach_family_theta_plan};
 use crate::elab::ElabError;
 use crate::elab::lower_expr::lower_expr_iter;
@@ -82,6 +85,10 @@ pub(super) fn try_lower_zir_dense_indexed_def(
             lower_ring2_family(ctx, &build)?;
             Ok(true)
         }
+        DenseFamilyPlan::ScalarRing1D { ring } => {
+            lower_scalar_ring_1d(ctx, (plan_key, def_id, name, value, span), &ring)?;
+            Ok(true)
+        }
         DenseFamilyPlan::Flat1D { axis0 } => {
             lower_flat_1d_family(
                 ctx,
@@ -103,17 +110,6 @@ pub(super) fn try_lower_zir_dense_indexed_def(
             Ok(true)
         }
     }
-}
-
-fn peel_map_elem_ty(ty: &ZirType, dims: usize) -> ZirType {
-    let mut cur = ty;
-    for _ in 0..dims {
-        match cur {
-            ZirType::Map(_, v) => cur = v,
-            _ => return ZirType::Unknown,
-        }
-    }
-    cur.clone()
 }
 
 fn lower_flat_1d_family(

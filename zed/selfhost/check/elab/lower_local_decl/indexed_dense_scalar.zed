@@ -1,0 +1,132 @@
+//! `ScalarRing1D` planning and zero-allocation register-ring post-read lowering for bounded non-escaping 1D
+//! `IndexedDef` families (`Wave O22A`) in pure `DotAssign` Zed.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_scalar.rs
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_scalar_lower.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.unpacked.{int_const_fact};
+
+import check.elab.lower_local_decl.indexed_dense_scan.{HiSpec};
+
+/// Maximum constant lag (and constant base-point count) carried in scalar registers.
+max_scalar_ring_lag() -> int = 8;
+
+/// One constant base clause `f[index] = value` (`ScalarRingBase`).
+struct ScalarRingBase { index: int, value: ExprId }
+
+/// Register-ring plan for a 1D family `f[i in main_lo..=hi] = body with f[c] = v, ...`.
+struct ScalarRing1DPlan {
+  i_sym: SymId,
+  i_span: Span,
+  main_lo: int,
+  hi_spec: HiSpec,
+  hi_expr: ExprId,
+  hi_below: bool,
+  has_hi_min: bool,
+  hi_min: int,
+  hi_max: int,
+  lag: int,
+  elem_ty: ZirType,
+  bases: [ScalarRingBase],
+}
+
+/// Returns `true` iff `ty` is an unboxed-capable scalar carrier (`int`, `bool`, `f64`, `f32`).
+is_scalar_ring_elem_ty(ty: ZirType) -> bool = match ty {
+  #int -> true,
+  #bool -> true,
+  #f64 -> true,
+  #f32 -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff `bases` exactly covers `[main_lo - count, main_lo)` with `lag <= count <= 8`.
+scalar_ring_bases_valid(bases: [ScalarRingBase], main_lo: int, lag: int) -> bool {
+  count = bases.len;
+  if count <= 0 || count > max_scalar_ring_lag() || lag < 1 || lag > count { false } else {
+    first = main_lo - count;
+    seen_init = loop i {
+      initial .bs: [bool] = [];
+      while i < count;
+      bs' = bs.push(false);
+    }.bs;
+    loop i {
+      initial .seen = seen_init;
+      initial .ok = true;
+      while i < count && ok;
+      (s1, ok1) = match bases[i] {
+        #outOfBounds -> (seen, false),
+        b -> if b.index < first || b.index >= main_lo { (seen, false) } else {
+          slot = b.index - first;
+          already = seen[slot] else #outOfBounds -> true;
+          if already { (seen, false) } else { (seen.set(slot, true) else #outOfBounds -> seen, true) }
+        },
+      };
+      seen' = s1;
+      ok' = ok1;
+    }.ok
+  }
+}
+
+/// Emits the post-construction read `f[hi]` for a `ScalarRing1D` family: `hi >= main_lo - 1` yields `last`,
+/// `hi == c` yields base `v`, else `#notFound`.
+emit_scalar_ring_post_read(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  hi_v: ValueId,
+  main_lo: int,
+  last: ValueId,
+  bases: [(int, ValueId)],
+  not_found_sym: SymId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  bool_f = edge_fact_typed(#bool);
+  ring_lo = main_lo - 1;
+  (c1, lo_v) = zir_emit_const(ctx, reg, #int(ring_lo), int_const_fact(ring_lo), span);
+  (c2, ge_lo) = zir_emit_prim(c1, reg, #ge, [hi_v, lo_v], bool_f, span);
+  (c3, br_t, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, br_t, [last]);
+  (c5, br_f, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, nf_v) = zir_emit_const(c5, br_f, #atom(not_found_sym), edge_fact_typed(#atomSym(not_found_sym)), span);
+  st = loop i {
+    initial .cur_c = c6;
+    initial .acc = nf_v;
+    while i < bases.len;
+    (nc, na) = match bases[i] {
+      #outOfBounds -> (cur_c, acc),
+      (c, bv) -> if c >= ring_lo { (cur_c, acc) } else {
+        (c_a, cv) = zir_emit_const(cur_c, br_f, #int(c), int_const_fact(c), span);
+        (c_b, eq_v) = zir_emit_prim(c_a, br_f, #eq, [hi_v, cv], bool_f, span);
+        (c_c, bf_r, _) = zir_create_region(c_b, #gammaBranch, []);
+        c_d = zir_set_region_results(c_c, bf_r, [acc]);
+        (c_e, bt_r, _) = zir_create_region(c_d, #gammaBranch, []);
+        c_f = zir_set_region_results(c_e, bt_r, [bv]);
+        zir_emit_gamma(c_f, br_f, eq_v, [], [bf_r, bt_r], fact, span)
+      },
+    };
+    cur_c' = nc;
+    acc' = na;
+  };
+  c7 = zir_set_region_results(st.cur_c, br_f, [st.acc]);
+  zir_emit_gamma(c7, reg, ge_lo, [], [br_f, br_t], fact, span)
+}

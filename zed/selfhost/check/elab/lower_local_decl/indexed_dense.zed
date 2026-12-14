@@ -25,6 +25,8 @@ import check.elab.lower_local_decl.indexed_dense_read.{DenseFamilyEntry, finish_
 
 import check.elab.lower_local_decl.indexed_dense_ring.{Ring2Build, allocate_ring2_buffers};
 
+import check.elab.lower_local_decl.indexed_dense_scalar.{emit_scalar_ring_post_read};
+
 /// Peels [dims] nested `#map` type layers off [ty] to recover the element `ZirType`.
 peel_map_elem_ty(ty: ZirType, dims: int) -> ZirType = loop i {
   initial .cur = ty;
@@ -80,6 +82,10 @@ allocate_dense_family_storage(
     );
     rb = allocate_ring2_buffers(ctx, reg, b, hi0_v, hi1_v);
     (rb.ctx, rb.row0, rb.entry)
+  },
+  #scalarRing1D(ring) -> {
+    (c1, dummy) = emit_dummy_elem(ctx, reg, ring.elem_ty, span);
+    (c1, dummy, #postScalarRing1D(ring.hi_spec, hi0_v, ring.main_lo, dummy, []))
   },
 };
 
@@ -150,6 +156,21 @@ read_dense_family_entry(
     #checked1D(final_row, lo1, hi1_v, hi1_max),
     k1,
     k1,
+    not_found_sym,
+    fact,
+    span,
+  ),
+  #recScalarRing1D(_, regs) -> {
+    v = regs[0] else #outOfBounds -> k0;
+    finish_dense_family_read(ctx, reg, #value(v), k0, k1, not_found_sym, fact, span)
+  },
+  #postScalarRing1D(_, hi_v, main_lo, last, bases) -> emit_scalar_ring_post_read(
+    ctx,
+    reg,
+    hi_v,
+    main_lo,
+    last,
+    bases,
     not_found_sym,
     fact,
     span,

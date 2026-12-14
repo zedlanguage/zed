@@ -13,6 +13,8 @@ import syntax.ast.ids.{ExprId};
 
 import check.elab.lower_local_decl.indexed_dense_ops.{OptDenseMax};
 
+import check.elab.lower_local_decl.indexed_dense_scalar.{ScalarRing1DPlan};
+
 import check.elab.lower_local_decl.indexed_dense_scan.{HiSpec};
 
 /// Bounded integer axis specification for dense flat-array or ring-buffer lowering.
@@ -50,6 +52,7 @@ struct Ring2ColBoundary { row_sym: SymId, row_span: Span, col_const: int, value:
 /// - [#flat1D]: Contiguous 1D flat array (`W5`).
 /// - [#flat2D]: Contiguous row-major 2D flat array (`W5`).
 /// - [#ring2]: Two-row ping-pong `FixedRing(2)` carrier (`W6`).
+/// - [#scalarRing1D]: Zero-allocation `K`-register scalar ring (`Wave O22A`).
 type DenseFamilyPlan = #flat1D(DenseAxisPlan)
   | #flat2D(DenseAxisPlan, DenseAxisPlan, int)
   | #ring2(
@@ -63,7 +66,8 @@ type DenseFamilyPlan = #flat1D(DenseAxisPlan)
     [Ring2ColBoundary],
     bool,
     int,
-  );
+  )
+  | #scalarRing1D(ScalarRing1DPlan);
 
 /// Selects between `#ring2` and `#flat2D` storage for a bounded 2D family given [outer_max_lag] and
 /// post-construction read locality flags (`W6`).

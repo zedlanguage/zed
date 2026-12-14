@@ -475,6 +475,15 @@ impl ZirModule {
 }
 
 impl crate::builder::ModuleBuilder {
+    /// Resumes appending regions, nodes, and values onto an existing `module`
+    /// (duplicate tracking for newly attached keypaths/remaps starts empty).
+    #[must_use]
+    pub fn from_existing(module: ZirModule) -> Self {
+        let mut b = Self::new();
+        *b.module_mut() = module;
+        b
+    }
+
     /// Marks top-level function `func` as `@memoized` for content-addressed `MemoArena` lowering.
     pub fn record_memoized(&mut self, func: FuncId) {
         let funcs = &mut self.module_mut().memoized_funcs;

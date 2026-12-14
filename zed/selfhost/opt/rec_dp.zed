@@ -1,0 +1,500 @@
+//! Naive recursion -> bottom-up affine-wavefront DP lowering (`Wave O22A`) in pure `DotAssign` Zed.
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/mod.rs, crates/zed-opt/src/rec_dp/analyze.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/analyze_domain.rs, crates/zed-opt/src/rec_dp/guard.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/emit.rs, crates/zed-opt/src/rec_dp/lower_1d.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
+
+import opt.rec_dp_affine.{AffineWavefrontShape, solve_affine_wavefront};
+
+import zir.error.{ZirError};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.ir.{
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_is_cryptosafe_func,
+  zir_is_memoized_func,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.validate.{validate_module};
+
+/// Maximum recursion dimensions (`6`), lag (`8`), and matrix lag (`4`).
+max_rec_dims() -> int = 6;
+
+max_rec_lag() -> int = 8;
+
+max_matrix_lag() -> int = 4;
+
+/// Mode switches for [rec_dp_module] (`zed_opt::RecDpConfig`).
+struct RecDpConfig { enable_matrix: bool, enable_rolling: bool, enable_wavefront: bool }
+
+/// Default configuration enabling all three DP lowering modes.
+rec_dp_config_default() -> RecDpConfig = RecDpConfig(
+  enable_matrix: true,
+  enable_rolling: true,
+  enable_wavefront: true,
+);
+
+/// Counters returned by [rec_dp_module] (`zed_opt::RecDpStats`).
+struct RecDpStats {
+  funcs_considered: int,
+  funcs_lowered: int,
+  matrix_lowered: int,
+  rolling_lowered: int,
+  wavefront_lowered: int,
+  plans_attached: int,
+  fallback_guards: int,
+  rejected_special: int,
+  rejected_shape: int,
+  rejected_not_recursive: int,
+  rejected_params: int,
+  rejected_deps: int,
+  rejected_domain: int,
+  rejected_config: int,
+}
+
+/// Zero-initialized [RecDpStats].
+rec_dp_stats_default() -> RecDpStats = RecDpStats(
+  funcs_considered: 0,
+  funcs_lowered: 0,
+  matrix_lowered: 0,
+  rolling_lowered: 0,
+  wavefront_lowered: 0,
+  plans_attached: 0,
+  fallback_guards: 0,
+  rejected_special: 0,
+  rejected_shape: 0,
+  rejected_not_recursive: 0,
+  rejected_params: 0,
+  rejected_deps: 0,
+  rejected_domain: 0,
+  rejected_config: 0,
+);
+
+/// Errors returned by [rec_dp_module] (`zed_opt::RecDpError`).
+type RecDpError = #invalidZir(ZirError) | #malformed;
+
+/// Threshold comparison operator of a guard atom (`CmpOp`).
+type GuardCmpOp = #lt | #le | #gt | #ge | #eq | #ne;
+
+/// One node of a bottom-up guard formula arena (`GuardNode`).
+type GuardNode = #constBool(bool) | #atom(int, GuardCmpOp, int) | #not(int) | #and(int, int) | #or(int, int);
+
+/// Inclusive integer interval (`has_lo` / `has_hi` mark finite bounds).
+struct DimRange { has_lo: bool, lo: int, has_hi: bool, hi: int }
+
+/// Unbounded integer interval (`has_lo = false, has_hi = false`).
+dim_range_full() -> DimRange = DimRange(has_lo: false, lo: 0, has_hi: false, hi: 0);
+
+/// Returns `true` iff `r` is empty (`lo > hi`).
+dim_range_is_empty(r: DimRange) -> bool = r.has_lo && r.has_hi && r.lo > r.hi;
+
+/// Intersection of two intervals.
+dim_range_meet(a: DimRange, b: DimRange) -> DimRange = DimRange(
+  has_lo: a.has_lo || b.has_lo,
+  lo: if a.has_lo && b.has_lo { if a.lo > b.lo { a.lo } else { b.lo } } else if a.has_lo { a.lo } else {
+    b.lo
+  },
+  has_hi: a.has_hi || b.has_hi,
+  hi: if a.has_hi && b.has_hi { if a.hi < b.hi { a.hi } else { b.hi } } else if a.has_hi { a.hi } else {
+    b.hi
+  },
+);
+
+/// Evaluates `x <op> c`.
+local eval_cmp_op(op: GuardCmpOp, x: int, c: int) -> bool = match op {
+  #lt -> x < c,
+  #le -> x <= c,
+  #gt -> x > c,
+  #ge -> x >= c,
+  #eq -> x == c,
+  #ne -> x != c,
+};
+
+/// Evaluates bottom-up guard arena `nodes` at `root` and integer point `q`.
+eval_guard(nodes: [GuardNode], root: int, q: [int]) -> bool = if nodes.len == 0 || root < 0 { false } else {
+  upto = if root < nodes.len { root } else { nodes.len - 1 };
+  vals = loop i {
+    initial .vs: [bool] = [];
+    while i <= upto;
+    v = match nodes[i] {
+      #outOfBounds -> false,
+      #constBool(b) -> b,
+      #atom(dim, op, c) -> match q[dim] { #outOfBounds -> false, x -> eval_cmp_op(op, x, c) },
+      #not(a) -> !(vs[a] else #outOfBounds -> false),
+      #and(a, b) -> (vs[a] else #outOfBounds -> false) && (vs[b] else #outOfBounds -> false),
+      #or(a, b) -> (vs[a] else #outOfBounds -> false) || (vs[b] else #outOfBounds -> false),
+    };
+    vs' = vs.push(v);
+  }.vs;
+  vals[upto] else #outOfBounds -> false
+};
+
+/// Safe integer list read with fallback `fb`.
+local at_i(xs: [int], i: int, fb: int) -> int = xs[i] else #outOfBounds -> fb;
+
+/// Safe 2D integer row read with fallback `[]`.
+local at_row(m: [[int]], i: int) -> [int] = m[i] else #outOfBounds -> [];
+
+/// One recursion index lowered to a DP loop axis (`DimPlan`).
+struct DimPlan { param: int, sigma: int, has_anchor: bool, anchor: int, max_lag: int }
+
+/// Lowering strategy selected for one eligible function (`DpMode`).
+type DpMode = #matrix([int], int, int) | #rolling | #slab;
+
+/// Complete certified lowering plan for one recursive function (`RecDpPlan`).
+struct RecDpPlan {
+  func: FuncId,
+  body: RegionId,
+  deps: [[int]],
+  dims: [DimPlan],
+  shape: AffineWavefrontShape,
+  mode: DpMode,
+}
+
+/// Result returned by [rec_dp_module].
+struct RecDpResult { module: ZirModule, stats: RecDpStats, plans: [RecDpPlan] }
+
+/// Fail-closed rejection category (`Reject`).
+local type Reject = #special | #shape | #notRecursive | #params | #deps | #domain;
+
+/// Records one rejection in [RecDpStats].
+local record_reject(st: RecDpStats, r: Reject) -> RecDpStats = match r {
+  #special -> st with { rejected_special = st.rejected_special + 1 },
+  #shape -> st with { rejected_shape = st.rejected_shape + 1 },
+  #notRecursive -> st with { rejected_not_recursive = st.rejected_not_recursive + 1 },
+  #params -> st with { rejected_params = st.rejected_params + 1 },
+  #deps -> st with { rejected_deps = st.rejected_deps + 1 },
+  #domain -> st with { rejected_domain = st.rejected_domain + 1 },
+};
+
+/// Returns `true` when `fid` is tagged or a boundary function (`special_func_mask`).
+is_special_rec_dp_func(m: ZirModule, fid: FuncId) -> bool = zir_is_cryptosafe_func(m, fid)
+  || zir_is_memoized_func(m, fid)
+  || loop i {
+    initial .hit = false;
+    while !hit
+      && (i < m.intrinsics.len
+        || i < m.c_exports.len
+        || i < m.foreign_imports.len
+        || i < m.linalg_tags.len
+        || i < m.ad_sites.len
+        || i < m.tier_variants.len);
+    hit' = match m.intrinsics[i] { #outOfBounds -> false, t -> t.func == fid }
+      || match m.c_exports[i] { #outOfBounds -> false, e -> e.func == fid }
+      || match m.foreign_imports[i] { #outOfBounds -> false, f -> f.func == fid }
+      || match m.linalg_tags[i] { #outOfBounds -> false, t -> t.func == fid }
+      || match m.ad_sites[i] { #outOfBounds -> false, s -> s.func == fid }
+      || match m.tier_variants[i] { #outOfBounds -> false, t -> t.base_func == fid || t.variant_func == fid };
+  }.hit;
+
+/// Pure, effect-free primitives admitted in a lowered body (`prim_allowed`).
+rec_dp_prim_allowed(op: PrimOp) -> bool = match op {
+  #pow -> false,
+  #shl -> false,
+  #arrayPush -> false,
+  #arrayPop -> false,
+  #arraySet -> false,
+  #arrayConcat -> false,
+  #mapMake -> false,
+  #mapSet -> false,
+  #mapRemove -> false,
+  #setMake -> false,
+  #setInsert -> false,
+  #setRemove -> false,
+  #bytesMake -> false,
+  #bytesConcat -> false,
+  #rangeSlice -> false,
+  #boxAllocZeroed -> false,
+  #writeHoleSlot -> false,
+  _ -> true,
+};
+
+/// Walks `body` iteratively, collecting direct self-calls or rejecting impure/unsupported nodes.
+local scan_self_calls(m: ZirModule, fid: FuncId, body: RegionId) -> #ok([NodeId]) | #err(Reject) {
+  empty_rids: [RegionId] = [];
+  st = loop {
+    initial .stack: [RegionId] = [body];
+    initial .calls: [NodeId] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (s0, rid) = stack.pop() else #empty -> (empty_rids, -1);
+    (ns_s, ns_c, ns_ok) = match m.regions[rid] {
+      #outOfBounds -> (s0, calls, false),
+      reg -> {
+        rs = loop i {
+          initial .st_s: [RegionId] = s0;
+          initial .st_c: [NodeId] = calls;
+          initial .st_ok = true;
+          while i < reg.nodes.len && st_ok;
+          nid = match reg.nodes[i] { #outOfBounds -> -1, n -> n };
+          (s1, c1, ok1) = match m.nodes[nid] {
+            #outOfBounds -> (st_s, st_c, false),
+            node -> {
+              impure = match zir_node_outputs(m, nid) {
+                #none -> false,
+                #some(outs) -> loop j {
+                  initial .bad = false;
+                  while j < outs.len && !bad;
+                  v = match outs[j] { #outOfBounds -> -1, x -> x };
+                  bad' = match zir_edge_fact(m, v) { #none -> true, #some(f) -> f.purity != #pure };
+                }.bad,
+              };
+              match node.kind {
+                #constVal(_) -> (st_s, st_c, !impure),
+                #loadParam(_) -> (st_s, st_c, !impure),
+                #returnNode -> (st_s, st_c, rid == body && !impure),
+                #prim(op) -> (st_s, st_c, rec_dp_prim_allowed(op) && !impure),
+                #apply(#direct(callee)) -> if callee == fid {
+                  outs_ok = match zir_node_outputs(m, nid) { #some(os) -> os.len == 1, #none -> false };
+                  (st_s, st_c.push(nid), outs_ok)
+                } else { (st_s, st_c, false) },
+                #gamma(brs_span) -> match zir_region_pool_slice(m, brs_span) {
+                  #none -> (st_s, st_c, false),
+                  #some(brs) -> {
+                    ns1 = loop k {
+                      initial .acc = st_s;
+                      while k < brs.len;
+                      acc' = match brs[k] { #outOfBounds -> acc, b -> acc.push(b) };
+                    }.acc;
+                    (ns1, st_c, !impure)
+                  },
+                },
+                #elseHandle(eb, arms_span, def_arm) -> match zir_else_arms(m, arms_span) {
+                  #none -> (st_s, st_c, false),
+                  #some(arms) -> {
+                    ns1 = st_s.push(eb);
+                    ns2 = loop k {
+                      initial .acc = ns1;
+                      while k < arms.len;
+                      acc' = match arms[k] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+                    }.acc;
+                    ns3 = match def_arm { #none -> ns2, #some(d) -> ns2.push(d) };
+                    (ns3, st_c, !impure)
+                  },
+                },
+                _ -> (st_s, st_c, false),
+              }
+            },
+          };
+          st_s' = s1;
+          st_c' = c1;
+          st_ok' = ok1;
+        };
+        (rs.st_s, rs.st_c, rs.st_ok)
+      },
+    };
+    stack' = ns_s;
+    calls' = ns_c;
+    ok' = ns_ok;
+  };
+  if !st.ok { #err(#shape) } else if st.calls.len < 2 { #err(#notRecursive) } else if st.calls.len > 64 {
+    #err(#deps)
+  } else { #ok(st.calls) }
+}
+
+/// Extracts a small integer constant produced by `Const` node `v` (`|c| <= 2^40`).
+local const_int_of(m: ZirModule, v: ValueId) -> #none | #some(int) = match m.values[v] {
+  #outOfBounds -> #none,
+  vd -> match vd.origin {
+    #nodeOutput(nid, _) -> match m.nodes[nid] {
+      #outOfBounds -> #none,
+      n -> match n.kind {
+        #constVal(cid) -> match zir_const_val(m, cid) {
+          #some(#int(c)) -> if c >= -1099511627776 && c <= 1099511627776 { #some(c) } else { #none },
+          _ -> #none,
+        },
+        _ -> #none,
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Finds index of `v` in `params`, or `-1`.
+local param_index(params: [ValueId], v: ValueId) -> int = loop i {
+  initial .found = -1;
+  while i < params.len && found < 0;
+  found' = match params[i] { #outOfBounds -> -1, p -> if p == v { i } else { -1 } };
+}.found;
+
+/// Extracts `(param_idx, lag)` when `v == params[j] - lag` with constant `lag`.
+local affine_arg(m: ZirModule, params: [ValueId], v: ValueId) -> #none | #some((int, int)) {
+  pi = param_index(params, v);
+  if pi >= 0 { #some((pi, 0)) } else {
+    match m.values[v] {
+      #outOfBounds -> #none,
+      vd -> match vd.origin {
+        #nodeOutput(nid, _) -> match m.nodes[nid] {
+          #outOfBounds -> #none,
+          node -> match zir_node_inputs(m, nid) {
+            #none -> #none,
+            #some(ins) -> if ins.len < 2 { #none } else {
+              (a, b) = (at_i(ins, 0, -1), at_i(ins, 1, -1));
+              (pa, pb) = (param_index(params, a), param_index(params, b));
+              match node.kind {
+                #prim(#sub) -> if pa < 0 { #none } else {
+                  match const_int_of(m, b) { #none -> #none, #some(c) -> #some((pa, c)) }
+                },
+                #prim(#add) -> if pa >= 0 && pb < 0 {
+                  match const_int_of(m, b) { #none -> #none, #some(c) -> #some((pa, -c)) }
+                } else if pb >= 0 && pa < 0 {
+                  match const_int_of(m, a) { #none -> #none, #some(c) -> #some((pb, -c)) }
+                } else { #none },
+                _ -> #none,
+              }
+            },
+          },
+        },
+        _ -> #none,
+      },
+    }
+  }
+}
+
+/// Analyzes one function for recursive-to-DP eligibility (fail closed).
+local analyze_rec_dp_func(m: ZirModule, fid: FuncId) -> #ok(RecDpPlan) | #err(Reject) {
+  if is_special_rec_dp_func(m, fid) { #err(#special) } else {
+    match m.funcs[fid] {
+      #outOfBounds -> #err(#shape),
+      fdef -> match m.regions[fdef.body] {
+        #outOfBounds -> #err(#shape),
+        reg -> {
+          res_int = reg.results.len == 1
+            && match reg.results[0] {
+              #outOfBounds -> false,
+              rv -> match zir_edge_fact(m, rv) {
+                #some(ef) -> match ef.ty { #int -> true, _ -> false },
+                #none -> false,
+              },
+            };
+          if !res_int { #err(#shape) } else {
+            match scan_self_calls(m, fid, fdef.body) {
+              #err(r) -> #err(r),
+              #ok(calls) -> {
+                rows_st = loop ci {
+                  initial .rows: [[int]] = [];
+                  initial .ok = true;
+                  while ci < calls.len && ok;
+                  cid = at_i(calls, ci, -1);
+                  (row_v, row_ok) = match zir_node_inputs(m, cid) {
+                    #none -> ([], false),
+                    #some(args) -> if args.len != reg.params.len { ([], false) } else {
+                      rs = loop j {
+                        initial .r: [int] = [];
+                        initial .rok = true;
+                        while j < args.len && rok;
+                        av = at_i(args, j, -1);
+                        (r1, rok1) = match affine_arg(m, reg.params, av) {
+                          #some((pj, d)) -> if pj == j && d >= -max_rec_lag() && d <= max_rec_lag() {
+                            (r.push(d), true)
+                          } else { (r, false) },
+                          #none -> (r, false),
+                        };
+                        r' = r1;
+                        rok' = rok1;
+                      };
+                      (rs.r, rs.rok)
+                    },
+                  };
+                  rows' = rows.push(row_v);
+                  ok' = row_ok;
+                };
+                if !rows_st.ok { #err(#params) } else {
+                  rec_pos = loop j {
+                    initial .ps: [int] = [];
+                    while j < reg.params.len;
+                    changed = loop ci {
+                      initial .hit = false;
+                      while ci < rows_st.rows.len && !hit;
+                      hit' = at_i(at_row(rows_st.rows, ci), j, 0) != 0;
+                    }.hit;
+                    ps' = if changed { ps.push(j) } else { ps };
+                  }.ps;
+                  if rec_pos.len == 0 || rec_pos.len > max_rec_dims() { #err(#params) } else {
+                    deps = loop ci {
+                      initial .ds: [[int]] = [];
+                      while ci < rows_st.rows.len;
+                      dvec = loop ri {
+                        initial .v: [int] = [];
+                        while ri < rec_pos.len;
+                        pj = at_i(rec_pos, ri, 0);
+                        v' = v.push(at_i(at_row(rows_st.rows, ci), pj, 0));
+                      }.v;
+                      ds' = ds.push(dvec);
+                    }.ds;
+                    match solve_affine_wavefront(rec_pos.len, deps) {
+                      #err(_) -> #err(#deps),
+                      #ok(shape) -> {
+                        dims = loop ri {
+                          initial .ds: [DimPlan] = [];
+                          while ri < rec_pos.len;
+                          pj = at_i(rec_pos, ri, 0);
+                          lag = loop ci {
+                            initial .mx = 0;
+                            while ci < deps.len;
+                            x = at_i(at_row(deps, ci), ri, 0);
+                            c = if x < 0 { -x } else { x };
+                            mx' = if c > mx { c } else { mx };
+                          }.mx;
+                          ds' = ds.push(
+                            DimPlan(param: pj, sigma: 1, has_anchor: true, anchor: 0, max_lag: lag),
+                          );
+                        }.ds;
+                        mode: DpMode = if rec_pos.len == 1 { #rolling } else { #slab };
+                        #ok(RecDpPlan(func: fid, body: fdef.body, deps:, dims:, shape:, mode:))
+                      },
+                    }
+                  }
+                }
+              },
+            }
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Returns `true` when `mode` is enabled in `cfg`.
+local mode_enabled(cfg: RecDpConfig, mode: DpMode) -> bool = match mode {
+  #matrix(_, _, _) -> cfg.enable_matrix,
+  #rolling -> cfg.enable_rolling,
+  #slab -> cfg.enable_wavefront,
+};
+
+/// Analyzes and validates `m` for `Wave O22A` recursive-to-DP lowering (`zed_opt::rec_dp_module`).
+rec_dp_module(m: ZirModule, cfg: RecDpConfig) -> #ok(RecDpResult) | #err(RecDpError) = match validate_module(
+  m,
+) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> {
+    st = loop fi {
+      initial .stats = rec_dp_stats_default();
+      initial .plans: [RecDpPlan] = [];
+      while fi < m.funcs.len;
+      s1 = stats with { funcs_considered = stats.funcs_considered + 1 };
+      (s2, p2) = match analyze_rec_dp_func(m, fi) {
+        #err(r) -> (record_reject(s1, r), plans),
+        #ok(plan) -> if mode_enabled(cfg, plan.mode) { (s1, plans.push(plan)) } else {
+          (s1 with { rejected_config = s1.rejected_config + 1 }, plans)
+        },
+      };
+      stats' = s2;
+      plans' = p2;
+    };
+    #ok(RecDpResult(module: m, stats: st.stats, plans: st.plans))
+  },
+};
