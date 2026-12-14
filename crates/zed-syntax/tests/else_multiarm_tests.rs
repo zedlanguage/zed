@@ -9,11 +9,11 @@ use std::error::Error;
 
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::ast::{Expr, Pat, Type};
 use zed_syntax::{
-    AstArena, ExprId, SyntaxError, SyntaxMode, check_modules_structurally_equal_with_mode,
-    format_module_with_mode, format_pat, format_source_canonical_with_mode, parse_expr_with_mode,
-    parse_module_with_mode, parse_pat, syntax_errors_to_diags,
+    AstArena, Expr, ExprId, Pat, SyntaxError, SyntaxMode, Type,
+    check_modules_structurally_equal_with_mode, format_module_with_mode, format_pat,
+    format_source_canonical_with_mode, parse_expr_with_mode, parse_module_with_mode, parse_pat,
+    syntax_errors_to_diags,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -349,10 +349,10 @@ fn chained_else_rejected_with_recovery_and_bare_else_preserved() -> TestRes {
                 .find(|d| d.code == "E_SYNTAX_CHAINED_ELSE")
                 .ok_or_else(|| format!("missing E_SYNTAX_CHAINED_ELSE on `{bad}`"))?;
             assert!(
-                diag.message
+                diag.headline
                     .contains("only one `else` clause is allowed per expression"),
                 "unexpected message: {}",
-                diag.message
+                diag.headline
             );
             let Some(Expr::Else { arms, .. }) = arena.expr(root) else {
                 return Err(format!("expected recovered Expr::Else on `{bad}`").into());
