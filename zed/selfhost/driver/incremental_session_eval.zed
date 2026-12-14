@@ -63,7 +63,7 @@ struct IncrementalUnitInput { name: Utf8String, source: Utf8String, deps: [Utf8S
 /// - `#exportAddress`: Canonical export surface (cuts off on comments, whitespace, reordering, and
 ///   unreferenced `local` helpers while propagating semantic export body edits).
 /// - `#interfaceOnly`: Exported signature/type interface fingerprint (`module_interface_fingerprint`).
-type CutoffGranularity = #exportAddress | #interfaceOnly;
+type CutoffGranularity = #exportAddress | #interfaceOnly | #perSymbolQuery;
 
 /// Parsed and hashed per-unit evaluation record.
 ///
@@ -333,6 +333,7 @@ evaluate_unit_source(
   export_digest = compute_syntax_export_address(parsed.arena, parsed.top_decls, it);
   interface_digest = match cutoff {
     #exportAddress -> export_digest,
+    #perSymbolQuery -> export_digest,
     #interfaceOnly -> {
       iface_str = match source_map_new().add_file_raw(name, source) {
         #fileTooLarge(name:, len:) -> {
@@ -350,7 +351,11 @@ evaluate_unit_source(
       hasher_new(#module).write_tag(0xD2).write_str(iface_str).finish
     },
   };
-  cutoff_digest = match cutoff { #exportAddress -> export_digest, #interfaceOnly -> interface_digest };
+  cutoff_digest = match cutoff {
+    #exportAddress -> export_digest,
+    #interfaceOnly -> interface_digest,
+    #perSymbolQuery -> export_digest,
+  };
   EvaluatedUnit(
     source_digest:,
     export_digest:,

@@ -75,6 +75,7 @@ prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
     #castToF32 -> PrimSimpleMeta(tag: 101, name: "cast-to-f32"),
     #castToStr -> PrimSimpleMeta(tag: 102, name: "cast-to-str"),
     #castF32ToStr -> PrimSimpleMeta(tag: 103, name: "cast-f32-to-str"),
+    #castFloatFormat -> PrimSimpleMeta(tag: 123, name: "cast-float-format"),
     #strCodepoints -> PrimSimpleMeta(tag: 104, name: "str-codepoints"),
     #strSplit -> PrimSimpleMeta(tag: 105, name: "str-split"),
     #strLower -> PrimSimpleMeta(tag: 106, name: "str-lower"),
@@ -177,6 +178,7 @@ local prim_from_ext_tag_hi(tag: int) -> PrimOp | #none = match tag {
   120 -> #grammarSerialize,
   121 -> #grammarParseRecover,
   122 -> #storeOp,
+  123 -> #castFloatFormat,
   _ -> #none,
 };
 
@@ -256,6 +258,7 @@ local ext_name_table() -> [Utf8String] {
     "grammar-serialize",
     "grammar-parse-recover",
     "store-op",
+    "cast-float-format",
   ]
 }
 
@@ -267,7 +270,7 @@ local ext_name_table() -> [Utf8String] {
 /// ## Returns
 /// Decoded [PrimOp], or `#none`.
 prim_from_ext_tag(tag: int) -> PrimOp | #none {
-  if tag < 50 || tag > 122 { #none } else if tag <= 89 { prim_from_ext_tag_lo(tag) } else {
+  if tag < 50 || tag > 123 { #none } else if tag <= 89 { prim_from_ext_tag_lo(tag) } else {
     prim_from_ext_tag_hi(tag)
   }
 }

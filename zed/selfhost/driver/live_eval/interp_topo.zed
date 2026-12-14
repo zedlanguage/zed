@@ -76,6 +76,7 @@ prim_supported_in_m3(op: PrimOp) -> bool = match op {
   #castToF32 -> true,
   #castToStr -> true,
   #castF32ToStr -> true,
+  #castFloatFormat -> true,
   #atomWrap(_) -> true,
   #atomTag -> true,
   #atomPayload -> true,

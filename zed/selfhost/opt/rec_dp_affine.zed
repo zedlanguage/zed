@@ -16,6 +16,7 @@ struct AffineWavefrontShape {
 /// Fail-closed reasons returned by the affine wavefront planner and verifier
 /// (`zed_opt::AffineWavefrontError`).
 type AffineWavefrontError = #zeroDims
+  | #overflow
   | #noDependences
   | #dimMismatch(int)
   | #zeroDependence(int)
