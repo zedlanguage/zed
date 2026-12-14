@@ -1,0 +1,320 @@
+//! Iterative `Expr::Remap` evaluation scheduling, branch selector (`pc`) tracking for
+//! primed state assignments, and statement-expression effect classification (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/eval.rs
+
+import check.shared_s1.effects.{effect_table_is_branch_dead, unwrap_decl_id};
+
+import check.taint.field_flow_a.{live_expr_val};
+
+import check.taint.lattice_a.{taint_set_join};
+
+import check.taint.param_flow_a.{PatFlowBind};
+
+import check.taint.sink_flow.{TaintBuilder};
+
+import check.taint.sink_flow_a.{binder_def_key};
+
+import check.taint.sink_val.{targets_have_prime};
+
+import check.taint.transfer_a.{TaintVal, taint_val_effective, taint_val_join};
+
+import intern.interner.{SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{Expr, ExprElse, ExprIf, ExprMatch, ForGen};
+
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+import syntax.ast.remap.{RemapBinder, RemapClause, RemapOutLevel};
+
+/// Explicit work item for iterative bottom-up expression evaluation.
+///
+/// ## Variants
+/// - [#enter]: Expand children of expression.
+/// - [#finish]: Evaluate expression after children complete.
+/// - [#pushPc]: Push live branch selector taint onto `pc_stack`.
+/// - [#popPc]: Pop top branch selector taint from `pc_stack`.
+/// - [#bindStmt]: Bind local definitions introduced by statement.
+/// - [#bindMatchArm]: Bind `(pat, scrutinee)` pattern locals.
+/// - [#bindForGen]: Bind `(binders, iter, span)` generator locals.
+type EvalWork = #enter(ExprId)
+  | #finish(ExprId)
+  | #pushPc(ExprId)
+  | #popPc
+  | #bindStmt(StmtId)
+  | #bindMatchArm(PatId, ExprId)
+  | #bindForGen([BindTarget], ExprId, Span);
+
+/// Schedules `Expr::If` children with branch selector `pc` push/pop.
+local push_if_enter_children(b: TaintBuilder, ix: ExprIf, stack: [EvalWork]) -> [EvalWork] {
+  s0 = stack.push(#popPc);
+  s1 = match ix.else_branch {
+    #none -> s0,
+    eb -> if !effect_table_is_branch_dead(b.effects, eb) then s0.push(#enter(eb)) else s0,
+  };
+  s2 = if !effect_table_is_branch_dead(b.effects, ix.then_branch) {
+    s1.push(#enter(ix.then_branch))
+  } else { s1 };
+  s3 = s2.push(#pushPc(ix.cond));
+  if !effect_table_is_branch_dead(b.effects, ix.cond) then s3.push(#enter(ix.cond)) else s3
+}
+
+/// Schedules `Expr::Match` children with scrutinee and guard selector `pc` push/pop.
+local push_match_enter_children(b: TaintBuilder, mx: ExprMatch, stack: [EvalWork]) -> [EvalWork] {
+  def_arm = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+  s1 = loop i {
+    initial .st = stack.push(#popPc);
+    while i < mx.arms.len;
+    arm = mx.arms[mx.arms.len - 1 - i] else #outOfBounds -> def_arm;
+    st_arm = match arm.guard {
+      #none -> if !effect_table_is_branch_dead(b.effects, arm.body) {
+        st.push(#enter(arm.body))
+      } else { st },
+      g -> {
+        a0 = st.push(#popPc);
+        a1 = if !effect_table_is_branch_dead(b.effects, arm.body) then a0.push(#enter(arm.body)) else a0;
+        a2 = a1.push(#pushPc(g));
+        if !effect_table_is_branch_dead(b.effects, g) then a2.push(#enter(g)) else a2
+      },
+    };
+    st' = st_arm.push(#bindMatchArm(arm.pat, mx.scrutinee));
+  }.st;
+  s2 = s1.push(#pushPc(mx.scrutinee));
+  if !effect_table_is_branch_dead(b.effects, mx.scrutinee) {
+    s2.push(#enter(mx.scrutinee))
+  } else { s2 }
+}
+
+/// Schedules `Expr::Else` children with base selector `pc` push/pop.
+local push_else_enter_children(b: TaintBuilder, ex: ExprElse, stack: [EvalWork]) -> [EvalWork] {
+  def_arm = ElseArm(pat: #none, body: 0, span: span_synthetic());
+  s1 = loop i {
+    initial .st = stack.push(#popPc);
+    while i < ex.arms.len;
+    arm = ex.arms[ex.arms.len - 1 - i] else #outOfBounds -> def_arm;
+    if !effect_table_is_branch_dead(b.effects, arm.body) {
+      st1 = st.push(#enter(arm.body));
+      st' = match arm.pat { #none -> st1, p -> st1.push(#bindMatchArm(p, ex.expr)) };
+    };
+  }.st;
+  s2 = s1.push(#pushPc(ex.expr));
+  if !effect_table_is_branch_dead(b.effects, ex.expr) then s2.push(#enter(ex.expr)) else s2
+}
+
+/// Schedules `Expr::Remap` children with key and value binder interleaving.
+local push_remap_enter_children(b: TaintBuilder, r: RemapClause, stack: [EvalWork]) -> [EvalWork] {
+  def_lv = RemapOutLevel(label: #none, expr: 0, span: span_synthetic());
+  def_kb = RemapBinder(name: #none, span: span_synthetic());
+  s0 = match r.reducer {
+    #none -> stack,
+    red -> if !effect_table_is_branch_dead(b.effects, red) then stack.push(#enter(red)) else stack,
+  };
+  s1 = if !effect_table_is_branch_dead(b.effects, r.out_val) then s0.push(#enter(r.out_val)) else s0;
+  s2 = loop i {
+    initial .st = s1;
+    while i < r.out_keys.len;
+    lv = r.out_keys[r.out_keys.len - 1 - i] else #outOfBounds -> def_lv;
+    if !effect_table_is_branch_dead(b.effects, lv.expr) {
+      st' = st.push(#enter(lv.expr));
+    };
+  }.st;
+  s3 = match r.val_binder.name {
+    #none -> s2,
+    sym -> s2.push(#bindForGen([#name(sym)], r.source, r.val_binder.span)),
+  };
+  s4 = loop i {
+    initial .st = s3;
+    while i < r.key_binders.len;
+    kb = r.key_binders[r.key_binders.len - 1 - i] else #outOfBounds -> def_kb;
+    st' = match kb.name { #none -> st, sym -> st.push(#bindForGen([#name(sym)], r.source, kb.span)) };
+  }.st;
+  if !effect_table_is_branch_dead(b.effects, r.source) then s4.push(#enter(r.source)) else s4
+}
+
+/// Schedules children of `If`, `Match`, `Else`, `For`, and `Remap` expressions.
+push_binder_expr_children(b: TaintBuilder, expr: Expr, stack: [EvalWork]) -> [EvalWork] = match expr {
+  #if(ix) -> push_if_enter_children(b, ix, stack),
+  #match(mx) -> push_match_enter_children(b, mx, stack),
+  #else(ex) -> push_else_enter_children(b, ex, stack),
+  #remap(r) -> push_remap_enter_children(b, r, stack),
+  #for(fx) -> {
+    s0 = stack.push(#enter(fx.body));
+    s1 = match fx.guard { #none -> s0, g -> s0.push(#enter(g)) };
+    loop i {
+      initial .st = s1;
+      while i < fx.gens.len;
+      g = fx.gens[fx.gens.len - 1 - i]
+        else #outOfBounds -> ForGen(binders: [], iter: 0, span: span_synthetic());
+      st' = st.push(#bindForGen(g.binders, g.iter, g.span)).push(#enter(g.iter));
+    }.st
+  },
+  _ -> stack,
+};
+
+/// Evaluates taint of a `PushTarget` (`m'[k1, k2] <- v`), joining key taints into domain and value.
+eval_push_target_taint(
+  b: TaintBuilder,
+  target: PushTarget,
+  value: ExprId,
+  expr_vals: Map(int, TaintVal),
+) -> TaintVal = loop i {
+  initial .tv = live_expr_val(b, value, expr_vals);
+  while i < target.keys.len;
+  kv = live_expr_val(b, target.keys[i] else #outOfBounds -> 0, expr_vals);
+  tv1 = taint_val_join(tv, kv);
+  tv' = tv1 with { domain = taint_set_join(tv1.domain, taint_val_effective(kv)) };
+}.tv;
+
+/// Returns `true` iff any symbol in [path] ends with `'` (`39`).
+path_has_prime(b: TaintBuilder, path: [SymId]) -> bool = loop i {
+  initial .h = false;
+  while i < path.len && !h;
+  s = path[i] else #outOfBounds -> SymId(raw: 0);
+  h' = match interner_resolve(b.interner, s) {
+    #none -> false,
+    nm -> nm.byte_len > 0 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == 39,
+  };
+}.h;
+
+/// Seeds Phase-1 flow bindings for `Expr::Remap` key and value binders.
+seed_remap_pat_flow_binds(b: TaintBuilder, r: RemapClause, owner_nid: int | #none) -> TaintBuilder {
+  all_binders = r.key_binders.push(r.val_binder);
+  def_rb = RemapBinder(name: #none, span: span_synthetic());
+  loop i {
+    initial .cur = b;
+    while i < all_binders.len;
+    rb = all_binders[i] else #outOfBounds -> def_rb;
+    cur' = match rb.name {
+      #none -> cur,
+      sym -> match cur.binder_defs.get(binder_def_key(sym, rb.span)) {
+        #notFound -> cur,
+        def_id -> cur with {
+          flows = cur.flows with {
+            pat_flow_binds = cur.flows.pat_flow_binds.push(
+              PatFlowBind(def_id:, src: r.source, path: [], owner_nid:),
+            ),
+          },
+        },
+      },
+    };
+  }.cur
+}
+
+/// Scans one block statement list for primed state mutations, `return`, or unenclosed `break`.
+local scan_block_stmts_effect(
+  b: TaintBuilder,
+  stmts: [StmtId],
+  m0: bool,
+  br0: bool,
+  stack0: [ExprId],
+) -> (bool, bool, [ExprId]) {
+  res = loop i {
+    initial .m = m0;
+    initial .br = br0;
+    initial .stk = stack0;
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> 0;
+    match arena_stmt(b.ast, sid) {
+      #break -> {
+        br' = true;
+      },
+      #return(_) -> {
+        m' = true;
+      },
+      #bind(bd) -> if targets_have_prime(b, bd.targets) {
+        m' = true;
+      },
+      #push(p) -> if path_has_prime(b, p.target.path) {
+        m' = true;
+      },
+      #expr(e) -> {
+        stk' = stk.push(e);
+      },
+      #decl(did) -> {
+        inner = unwrap_decl_id(b.ast, did);
+        match arena_decl(b.ast, inner) {
+          #bind(bd) -> if targets_have_prime(b, bd.targets) {
+            m' = true;
+          },
+          #push(p) -> if path_has_prime(b, p.target.path) {
+            m' = true;
+          },
+          #expr(e) -> {
+            stk' = stk.push(e);
+          },
+          _ -> {},
+        };
+      },
+      _ -> {},
+    };
+  };
+  (res.m, res.br, res.stk)
+}
+
+/// Classifies whether an expression statement (`#expr`) contains a live primed state
+/// mutation / `return` (`out[0]`) or an unenclosed `break` (`out[1]`).
+expr_block_stmt_effect(b: TaintBuilder, root: ExprId) -> (bool, bool) {
+  run = loop {
+    initial .m = false;
+    initial .br = false;
+    initial stack: [ExprId] = [root];
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> ([], 0);
+    if effect_table_is_branch_dead(b.effects, eid) {
+      stack' = rest;
+    } else {
+      match arena_expr(b.ast, eid) {
+        #if(ix) -> {
+          s1 = rest.push(ix.then_branch);
+          stack' = match ix.else_branch { #none -> s1, eb -> s1.push(eb) };
+        },
+        #match(mx) -> {
+          def_ma = MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
+          stack' = loop i {
+            initial .acc = rest;
+            while i < mx.arms.len;
+            acc' = acc.push((mx.arms[i] else #outOfBounds -> def_ma).body);
+          }.acc;
+        },
+        #else(ex) -> {
+          def_ea = ElseArm(pat: #none, body: 0, span: span_synthetic());
+          stack' = loop i {
+            initial .acc = rest.push(ex.expr);
+            while i < ex.arms.len;
+            acc' = acc.push((ex.arms[i] else #outOfBounds -> def_ea).body);
+          }.acc;
+        },
+        #annotated(a) -> {
+          stack' = rest.push(a.expr);
+        },
+        #withFacet(wf) -> {
+          stack' = rest.push(wf.base);
+        },
+        #without(wo) -> {
+          stack' = rest.push(wo.base);
+        },
+        #block(blk) -> {
+          s1 = match blk.tail { #none -> rest, t -> rest.push(t) };
+          (m2, br2, s2) = scan_block_stmts_effect(b, blk.stmts, m, br, s1);
+          m' = m2;
+          br' = br2;
+          stack' = s2;
+        },
+        _ -> {
+          stack' = rest;
+        },
+      };
+    };
+  };
+  (run.m, run.br)
+}

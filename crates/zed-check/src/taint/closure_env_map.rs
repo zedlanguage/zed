@@ -4,15 +4,22 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::DefId;
-use zed_syntax::ast::ExprId;
+use zed_span::Span;
+use zed_syntax::ast::{BindTarget, CallArg, ElseArm, Expr, ExprId, MatchArm, RemapClause};
 
+use super::TaintSummary;
 use super::analyze::TaintBuilder;
 use super::env_arena::ClosureBinding;
 pub(super) use super::env_arena::{ClosureEnvArena, EnvId, PathClosureEnv, SlotSetId};
-use super::outer_calls::instantiate_slot_id;
+use super::eval::EvalWork;
+use super::outer_calls::{CallChainMap, instantiate_slot_id};
+use super::param_flow::ParamPathBind;
+use super::sinks::TaintViolation;
+use super::transfer::TaintVal;
 
 /// Per-evaluation field-sensitive capture environment map storing `Copy`
 /// [`EnvId`] handles (`O(1)` copy across expressions and locals, `R6-R9-U4`).
@@ -282,4 +289,205 @@ pub(super) fn merge_one_binding(
     }
     dst.push(src);
     true
+}
+
+impl TaintBuilder<'_> {
+    pub(super) fn push_binder_expr_children(&self, expr: &Expr, stack: &mut Vec<EvalWork>) {
+        match expr {
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => self.push_if_enter_children(*cond, *then_branch, *else_branch, stack),
+            Expr::Match { scrutinee, arms } => {
+                self.push_match_enter_children(*scrutinee, arms, stack);
+            }
+            Expr::Else { expr: base, arms } => {
+                self.push_else_enter_children(*base, arms, stack);
+            }
+            Expr::Remap(r) => self.push_remap_enter_children(r, stack),
+            Expr::For { gens, guard, body } => {
+                stack.push(EvalWork::Enter(*body));
+                if let Some(g) = guard {
+                    stack.push(EvalWork::Enter(*g));
+                }
+                for g in gens.iter().rev() {
+                    stack.push(EvalWork::BindForGen {
+                        binders: g.binders.clone(),
+                        iter: g.iter,
+                        span: g.span,
+                    });
+                    stack.push(EvalWork::Enter(g.iter));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_if_enter_children(
+        &self,
+        cond: ExprId,
+        then_branch: ExprId,
+        else_branch: Option<ExprId>,
+        stack: &mut Vec<EvalWork>,
+    ) {
+        stack.push(EvalWork::PopPc);
+        if let Some(eb) = else_branch
+            && !self.effects.is_branch_dead(eb)
+        {
+            stack.push(EvalWork::Enter(eb));
+        }
+        if !self.effects.is_branch_dead(then_branch) {
+            stack.push(EvalWork::Enter(then_branch));
+        }
+        stack.push(EvalWork::PushPc(cond));
+        if !self.effects.is_branch_dead(cond) {
+            stack.push(EvalWork::Enter(cond));
+        }
+    }
+
+    pub(super) fn push_match_enter_children(
+        &self,
+        scrutinee: ExprId,
+        arms: &[MatchArm],
+        stack: &mut Vec<EvalWork>,
+    ) {
+        stack.push(EvalWork::PopPc);
+        for arm in arms.iter().rev() {
+            if let Some(g) = arm.guard {
+                stack.push(EvalWork::PopPc);
+                if !self.effects.is_branch_dead(arm.body) {
+                    stack.push(EvalWork::Enter(arm.body));
+                }
+                stack.push(EvalWork::PushPc(g));
+                if !self.effects.is_branch_dead(g) {
+                    stack.push(EvalWork::Enter(g));
+                }
+            } else if !self.effects.is_branch_dead(arm.body) {
+                stack.push(EvalWork::Enter(arm.body));
+            }
+            stack.push(EvalWork::BindMatchArm {
+                pat: arm.pat,
+                src: scrutinee,
+            });
+        }
+        stack.push(EvalWork::PushPc(scrutinee));
+        if !self.effects.is_branch_dead(scrutinee) {
+            stack.push(EvalWork::Enter(scrutinee));
+        }
+    }
+
+    pub(super) fn push_else_enter_children(
+        &self,
+        base: ExprId,
+        arms: &[ElseArm],
+        stack: &mut Vec<EvalWork>,
+    ) {
+        stack.push(EvalWork::PopPc);
+        for arm in arms.iter().rev() {
+            if !self.effects.is_branch_dead(arm.body) {
+                stack.push(EvalWork::Enter(arm.body));
+                if let Some(pat) = arm.pat {
+                    stack.push(EvalWork::BindMatchArm { pat, src: base });
+                }
+            }
+        }
+        stack.push(EvalWork::PushPc(base));
+        if !self.effects.is_branch_dead(base) {
+            stack.push(EvalWork::Enter(base));
+        }
+    }
+
+    pub(super) fn push_remap_enter_children(&self, r: &RemapClause, stack: &mut Vec<EvalWork>) {
+        if let Some(red) = r.reducer
+            && !self.effects.is_branch_dead(red)
+        {
+            stack.push(EvalWork::Enter(red));
+        }
+        if !self.effects.is_branch_dead(r.out_val) {
+            stack.push(EvalWork::Enter(r.out_val));
+        }
+        for lv in r.out_keys.iter().rev() {
+            if !self.effects.is_branch_dead(lv.expr) {
+                stack.push(EvalWork::Enter(lv.expr));
+            }
+        }
+        if let Some(sym) = r.val_binder.name {
+            stack.push(EvalWork::BindForGen {
+                binders: vec![BindTarget::Name(sym)],
+                iter: r.source,
+                span: r.val_binder.span,
+            });
+        }
+        for kb in r.key_binders.iter().rev() {
+            if let Some(sym) = kb.name {
+                stack.push(EvalWork::BindForGen {
+                    binders: vec![BindTarget::Name(sym)],
+                    iter: r.source,
+                    span: kb.span,
+                });
+            }
+        }
+        if !self.effects.is_branch_dead(r.source) {
+            stack.push(EvalWork::Enter(r.source));
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "remap completion evaluates key domain, value taint, and collision reducer"
+    )]
+    pub(super) fn finish_remap_expr(
+        &mut self,
+        eid: ExprId,
+        r: &RemapClause,
+        in_cs: bool,
+        summaries: &[TaintSummary],
+        locals: &FastHashMap<DefId, TaintVal>,
+        param_paths: &FastHashMap<DefId, ParamPathBind>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &mut ClosureEnvMap,
+        call_chains: &mut CallChainMap,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) -> TaintVal {
+        closure_envs.copy_expr_to_expr(&mut self.env_arena, r.out_val, eid);
+        call_chains.copy_expr_to_expr(r.out_val, eid);
+        let src_tv = self.live_val(r.source, expr_vals);
+        let mut dom = src_tv.domain;
+        let mut res = self.live_val(r.out_val, expr_vals);
+        for lv in &r.out_keys {
+            let kv = self.live_val(lv.expr, expr_vals);
+            dom = dom.join(kv.effective());
+            res.join_in_place(&kv);
+        }
+        if let Some(red) = r.reducer
+            && !matches!(self.ast.expr(red), Some(Expr::OpFunc(_)))
+        {
+            let sp = self
+                .ast
+                .expr_span(r.out_val)
+                .unwrap_or_else(Span::synthetic);
+            let arg = CallArg {
+                label: None,
+                value: Some(r.out_val),
+                span: sp,
+            };
+            let red_tv = self.eval_call_taint(
+                red,
+                red,
+                &[arg.clone(), arg],
+                in_cs,
+                summaries,
+                locals,
+                param_paths,
+                expr_vals,
+                closure_envs,
+                call_chains,
+                violations,
+            );
+            res.join_in_place(&red_tv);
+        }
+        res.domain = res.domain.join(dom);
+        res
+    }
 }

@@ -181,31 +181,20 @@ local push_arm64_alloc_unwind(codes: [int], frame_bytes: int) -> [int] {
   }
 }
 
-/// Builds Windows ARM64 SEH `.pdata` (`8 B`) and optional `.xdata` (packed 1-word when eligible, else full).
-///
-/// ## Params
-/// - [begin_rva]: Function start RVA.
-/// - [code_bytes]: Total function machine-code byte length (multiple of 4).
-/// - [xdata_rva]: Target `.xdata` RVA when full unwind record is emitted.
-/// - [frame_bytes]: Total 16-byte aligned stack frame size.
-/// - [saved_gpr_cnt]: Count of saved `x19..x28` registers (`0..=10`).
-/// - [saved_fp_cnt]: Count of saved `d8..d15` registers (`0..=8`).
-/// - [has_chkstk]: `true` when frame `>= 4096 B` invokes `__chkstk` (forces full `.xdata`).
-///
-/// ## Returns
-/// Populated [SehUnwindData] with packed 1-word `.pdata` or full `.pdata` + `.xdata`. Builds full ARM64
-/// `.xdata` unwind codes in reverse prologue order: FP saves (`save_fregp`/`save_freg`) -> GPR saves
-/// (`save_regp`/`save_reg`) -> `set_fp (0xE1)` -> `save_fplr #0 (0x40)` + `alloc` (large/`__chkstk`) or
-/// `save_fplr_x` (small) -> `end (0xE4)`.
+/// Builds full ARM64 `.xdata` unwind codes in reverse prologue order with outgoing stack area [out_base]:
+/// FP saves (`save_fregp`/`save_freg`) -> GPR saves (`save_regp`/`save_reg`) -> `set_fp (0xE1)` /
+/// `add_fp (0xE2)` -> `save_fplr #out_z (0x40|z)` + `alloc` (or `save_fplr_x`) -> `end (0xE4)`.
 local build_arm64_xdata_codes(
   frame_bytes: int,
+  out_base: int,
   saved_gpr_cnt: int,
   saved_fp_cnt: int,
   has_chkstk: bool,
 ) -> [int] {
+  out_z = out_base div 8;
   gpr_steps = (saved_gpr_cnt + 1) div 2;
   fp_steps = (saved_fp_cnt + 1) div 2;
-  fp_z0 = 2 + gpr_steps * 2;
+  fp_z0 = out_z + 2 + gpr_steps * 2;
   c_fp = loop i {
     initial .b: [int] = [];
     while i < fp_steps;
@@ -220,36 +209,71 @@ local build_arm64_xdata_codes(
     while i < gpr_steps;
     k = gpr_steps - 1 - i;
     xr = k * 2;
-    z = bitAnd(k * 2 + 2, 63);
+    z = bitAnd(out_z + k * 2 + 2, 63);
     opc = if xr + 1 < saved_gpr_cnt then 200 else 208;
     b' = b.push(bitOr(opc, bitAnd(shr(xr, 2), 3))).push(bitOr(shl(bitAnd(xr, 3), 6), z));
   }.b;
-  c_setfp = c_gpr.push(225);
-  c_alloc = if has_chkstk || frame_bytes > 504 {
-    push_arm64_alloc_unwind(c_setfp.push(64), frame_bytes)
+  c_setfp = if out_z == 0 { c_gpr.push(225) } else { c_gpr.push(226).push(bitAnd(out_z, 255)) };
+  c_alloc = if has_chkstk || out_z > 0 || frame_bytes > 504 {
+    push_arm64_alloc_unwind(c_setfp.push(bitOr(64, bitAnd(out_z, 63))), frame_bytes)
   } else if frame_bytes >= 16 { c_setfp.push(bitOr(128, bitAnd(frame_bytes div 8 - 1, 63))) } else {
     c_setfp
   };
   c_alloc.push(228)
 }
 
-emit_win_arm64_seh(
+/// Emits full Windows ARM64 `.xdata` and `.pdata` records with outgoing stack area [out_base].
+local emit_win_arm64_xdata(
+  begin_rva: int,
+  words: int,
+  xdata_rva: int,
+  frame_bytes: int,
+  out_base: int,
+  saved_gpr_cnt: int,
+  saved_fp_cnt: int,
+  has_chkstk: bool,
+) -> SehUnwindData {
+  c3 = build_arm64_xdata_codes(frame_bytes, out_base, saved_gpr_cnt, saved_fp_cnt, has_chkstk);
+  pad_len = (c3.len + 3) div 4 * 4;
+  padded = loop {
+    initial .b = c3;
+    while b.len < pad_len;
+    b' = b.push(227);
+  }.b;
+  code_words = pad_len div 4;
+  hdr_word = bitOr(bitAnd(words, 262143), bitOr(shl(1, 21), shl(code_words, 27)));
+  xdata = loop i {
+    initial .b = push_u32_le([], hdr_word);
+    while i < padded.len;
+    b' = b.push(gi(padded, i, 227));
+  }.b;
+  pdata = push_u32_le(push_u32_le([], begin_rva), bitAnd(xdata_rva, 4294967292));
+  SehUnwindData(
+    enabled: true,
+    is_packed_arm64: false,
+    prolog_bytes: c3.len,
+    unwind_code_count: c3.len,
+    pdata:,
+    xdata:,
+  )
+}
+
+/// Builds Windows ARM64 SEH `.pdata` (`8 B`) and optional `.xdata` with outgoing stack area [out_base].
+emit_win_arm64_seh_out(
   begin_rva: int,
   code_bytes: int,
   xdata_rva: int,
   frame_bytes: int,
+  out_base: int,
   saved_gpr_cnt: int,
   saved_fp_cnt: int,
   has_chkstk: bool,
 ) -> SehUnwindData {
   words = code_bytes div 4;
   f_units = frame_bytes div 16;
-  can_pack = !has_chkstk
-    && words <= 2047
-    && f_units <= 511
-    && saved_gpr_cnt <= 10
-    && saved_fp_cnt != 1
-    && saved_fp_cnt <= 8;
+  sz_ok = words <= 2047 && f_units <= 511;
+  reg_ok = saved_gpr_cnt <= 10 && saved_fp_cnt != 1 && saved_fp_cnt <= 8;
+  can_pack = !has_chkstk && out_base == 0 && sz_ok && reg_ok;
   if can_pack {
     reg_f = if saved_fp_cnt == 0 then 0 else saved_fp_cnt - 1;
     packed = bitOr(
@@ -269,31 +293,38 @@ emit_win_arm64_seh(
       xdata: [],
     )
   } else {
-    c3 = build_arm64_xdata_codes(frame_bytes, saved_gpr_cnt, saved_fp_cnt, has_chkstk);
-    pad_len = (c3.len + 3) div 4 * 4;
-    padded = loop {
-      initial .b = c3;
-      while b.len < pad_len;
-      b' = b.push(227);
-    }.b;
-    code_words = pad_len div 4;
-    hdr_word = bitOr(bitAnd(words, 262143), bitOr(shl(1, 21), shl(code_words, 27)));
-    xdata = loop i {
-      initial .b = push_u32_le([], hdr_word);
-      while i < padded.len;
-      b' = b.push(gi(padded, i, 227));
-    }.b;
-    pdata = push_u32_le(push_u32_le([], begin_rva), bitAnd(xdata_rva, 4294967292));
-    SehUnwindData(
-      enabled: true,
-      is_packed_arm64: false,
-      prolog_bytes: c3.len,
-      unwind_code_count: c3.len,
-      pdata:,
-      xdata:,
+    emit_win_arm64_xdata(
+      begin_rva,
+      words,
+      xdata_rva,
+      frame_bytes,
+      out_base,
+      saved_gpr_cnt,
+      saved_fp_cnt,
+      has_chkstk,
     )
   }
 }
+
+/// Builds Windows ARM64 SEH `.pdata` (`8 B`) and optional `.xdata` (packed 1-word when eligible, else full).
+emit_win_arm64_seh(
+  begin_rva: int,
+  code_bytes: int,
+  xdata_rva: int,
+  frame_bytes: int,
+  saved_gpr_cnt: int,
+  saved_fp_cnt: int,
+  has_chkstk: bool,
+) -> SehUnwindData = emit_win_arm64_seh_out(
+  begin_rva,
+  code_bytes,
+  xdata_rva,
+  frame_bytes,
+  0,
+  saved_gpr_cnt,
+  saved_fp_cnt,
+  has_chkstk,
+);
 
 /// Returns the 16-bit `UNWIND_CODE` slot count consumed by x64 SEH opcode [op] with [info].
 local x64_unwind_slots(op: int, info: int) -> int = if op == UWOP_ALLOC_LARGE {

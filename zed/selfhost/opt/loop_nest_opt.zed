@@ -110,6 +110,7 @@ struct IvModSiteSummary {
   in_cryptosafe: bool,
   is_unit_stride_iv: bool,
   iv_init_non_neg: bool,
+  base_exact_int: bool,
   base_non_neg_invariant: bool,
   u_is_loop_invariant: bool,
   u_proved_pos: bool,
@@ -121,6 +122,7 @@ classify_iv_mod_site(s: IvModSiteSummary) -> IvModDecision {
   ok = !s.in_cryptosafe
     && s.is_unit_stride_iv
     && s.iv_init_non_neg
+    && s.base_exact_int
     && s.base_non_neg_invariant
     && s.u_is_loop_invariant;
   if !ok { #skip } else {
@@ -269,6 +271,7 @@ local mk_mod_site(crypto: bool, pos: bool, direct: bool) -> IvModSiteSummary {
     in_cryptosafe: crypto,
     is_unit_stride_iv: true,
     iv_init_non_neg: true,
+    base_exact_int: true,
     base_non_neg_invariant: true,
     u_is_loop_invariant: true,
     u_proved_pos: pos,
@@ -296,9 +299,20 @@ local check_iv_mod_and_licm() -> bool {
   v2 = eval_wrap_mod_sum(5, 7, 4) else #divByZero -> -1;
   v0 = eval_wrap_mod_sum(0, 0, 0) else #divByZero -> -1;
   dz = match eval_wrap_mod_sum(0, 4, 0) { #divByZero -> true, _ -> false };
+  fallible_base = IvModSiteSummary(
+    in_cryptosafe: false,
+    is_unit_stride_iv: true,
+    iv_init_non_neg: true,
+    base_exact_int: false,
+    base_non_neg_invariant: true,
+    u_is_loop_invariant: true,
+    u_proved_pos: true,
+    in_direct_body: true,
+  );
   mod_sites = classify_iv_mod_site(mk_mod_site(false, true, true)) == #rewriteProvedPos
     && classify_iv_mod_site(mk_mod_site(false, false, true)) == #rewriteUnswitchedGuard
-    && classify_iv_mod_site(mk_mod_site(true, true, true)) == #skip;
+    && classify_iv_mod_site(mk_mod_site(true, true, true)) == #skip
+    && classify_iv_mod_site(fallible_base) == #skip;
   mod_vals = v1 == 9 && v2 == 12 && v0 == 0 && dz;
   d_trap = classify_nested_reduction_hoist(mk_nest(#i64, false, true, false));
   d_dep = classify_nested_reduction_hoist(mk_nest(#i64, true, false, true));

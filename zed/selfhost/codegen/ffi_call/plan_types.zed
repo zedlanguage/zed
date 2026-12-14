@@ -97,6 +97,8 @@ fp_control_reg_for_target(target: CAbiTarget) -> FpControlReg = match target {
   #sysVAmd64 -> #mxcsr,
   #win64 -> #mxcsr,
   #aarch64Aapcs64 -> #fpcr,
+  #aarch64Apple -> #fpcr,
+  #aarch64Windows -> #fpcr,
   #rv32Im -> #fcsr,
   #cortexM -> #fpscr,
   #wasm32 -> #canonicalNone,

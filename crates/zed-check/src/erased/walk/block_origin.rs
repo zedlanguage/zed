@@ -418,6 +418,7 @@ pub(super) fn step_branch_origin(
             kids.extend(gens.iter().map(|g| g.iter));
             kids.push(*body);
         }
+        Expr::Remap(r) => r.for_each_child_expr(|c| kids.push(c)),
         _ => {}
     }
     CallableOrigin::KnownPure

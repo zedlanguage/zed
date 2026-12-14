@@ -164,7 +164,7 @@ pub fn classify_call_abi(
     let mut params = Vec::with_capacity(sig.params.len());
     for &pid in &sig.params {
         let layout = cache.solve_type(arena, pid)?.clone();
-        let passing = classify_param(arena, cache, pid, &layout, &mut regs)?;
+        let passing = classify_param(arena, cache, pid, &layout, sig.variadic, &mut regs)?;
         params.push(ParamAbiPlan {
             ty: pid,
             size: layout.size,
@@ -217,7 +217,9 @@ fn classify_return(
                 }
             }
         }
-        CAbiTarget::Aarch64Aapcs64 => classify_aapcs64_return(arena.get(ret_id), &layout),
+        CAbiTarget::Aarch64Aapcs64 | CAbiTarget::Aarch64Apple | CAbiTarget::Aarch64Windows => {
+            classify_aapcs64_return(arena.get(ret_id), &layout)
+        }
         CAbiTarget::Win64 => classify_win64_return(arena.get(ret_id), is_agg, &layout),
         CAbiTarget::Wasm32 => {
             if is_agg && !is_wasm_single_scalar_agg(arena, cache, ret_id) {

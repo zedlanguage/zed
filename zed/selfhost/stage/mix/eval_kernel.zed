@@ -36,7 +36,7 @@ import num.float.{canon_f64_new, canon_f64_to_bits, f32_bits_to_f64};
 
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
 
-import num.int.{int_from_zed, int_is_negative, int_to_zed};
+import num.int.{DEFAULT_POW_MAX_BITS, int_from_zed, int_is_negative, int_to_zed};
 
 import num.int.convert.{int_pow_checked};
 
@@ -178,8 +178,10 @@ local try_eval_non_kernel_scalar_prim(op: PrimOp, args: [ConstVal], remaining_me
               (#int(a), #int(b)) -> {
                 bi = int_from_zed(b);
                 if int_is_negative(bi) { #none } else {
-                  max_bits = max_int(sat_mul_u64(remaining_mem, 8), 64);
-                  match int_pow_checked(int_from_zed(a), bi, max_bits) {
+                  ai = int_from_zed(a);
+                  mem_bits = max_int(sat_mul_u64(remaining_mem, 8), 64);
+                  cap_bits = if mem_bits < DEFAULT_POW_MAX_BITS then mem_bits else DEFAULT_POW_MAX_BITS;
+                  match int_pow_checked(ai, bi, cap_bits) {
                     (#divByZero
                     | #nonPositiveModulus
                     | #negativeExponent
@@ -187,7 +189,19 @@ local try_eval_non_kernel_scalar_prim(op: PrimOp, args: [ConstVal], remaining_me
                     | #nonPositiveDegree
                     | #exponentOverflow(_)
                     | #modulusOverflow(_)
-                    | #invalidFloat) -> #memoryLimitExceeded,
+                    | #invalidFloat) -> if cap_bits < DEFAULT_POW_MAX_BITS {
+                      match int_pow_checked(ai, bi, DEFAULT_POW_MAX_BITS) {
+                        (#divByZero
+                        | #nonPositiveModulus
+                        | #negativeExponent
+                        | #negativeRoot
+                        | #nonPositiveDegree
+                        | #exponentOverflow(_)
+                        | #modulusOverflow(_)
+                        | #invalidFloat) -> #residualize,
+                        _ -> #memoryLimitExceeded,
+                      }
+                    } else { #residualize },
                     n -> finish_const_outcome(#int(int_to_zed(n)), remaining_mem),
                   }
                 }

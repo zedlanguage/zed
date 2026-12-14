@@ -354,12 +354,7 @@ impl TaintBuilder<'_> {
                 }
             }
             _ => {
-                if matches!(
-                    expr,
-                    Expr::Match { .. } | Expr::Else { .. } | Expr::For { .. }
-                ) {
-                    self.collect_pat_flow_binds(expr, parent);
-                }
+                self.collect_pat_flow_binds(expr, parent);
                 kids.clear();
                 push_non_block_children(expr, kids);
                 for &k in kids.iter() {

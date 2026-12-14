@@ -456,7 +456,29 @@ fn step_scan_expr_scoped(
             }
             stack.push(ScanTask::EnterScope);
         }
+        Expr::Remap(r) => push_remap_scan_tasks(r, stack),
         _ => return false,
     }
     true
+}
+
+fn push_remap_scan_tasks(r: &zed_syntax::ast::RemapClause, stack: &mut Vec<ScanTask>) {
+    stack.push(ScanTask::PopScope);
+    if let Some(red) = r.reducer {
+        stack.push(ScanTask::Expr(red));
+    }
+    stack.push(ScanTask::Expr(r.out_val));
+    for k in r.out_keys.iter().rev() {
+        stack.push(ScanTask::Expr(k.expr));
+    }
+    if let Some(sym) = r.val_binder.name {
+        stack.push(ScanTask::BindLocal(sym));
+    }
+    for kb in r.key_binders.iter().rev() {
+        if let Some(sym) = kb.name {
+            stack.push(ScanTask::BindLocal(sym));
+        }
+    }
+    stack.push(ScanTask::Expr(r.source));
+    stack.push(ScanTask::EnterScope);
 }

@@ -1,0 +1,487 @@
+//! Two-phase `@cryptosafe` secret-definition and context-sensitive transitive callee propagation
+//! (`design/04-04 §7.1–§7.3`).
+//!
+//! Mirrors: crates/zed-check/src/effects/cryptosafe_callee.rs
+
+import check.effects.cryptosafe_bind.{CryptoCtx, CryptoFnInfo, CryptoParamSlot, CryptoScan, or_int_map};
+
+import check.effects.cryptosafe_prop.{expr_secret_mask, flush_rev_dep_queue, propagate_lexical_bindings};
+
+import check.effects.dead_types.{DeadBranchTable, dead_is_branch_dead};
+
+import check.effects.walk.{push_non_block_children, push_stmt_body_exprs, unwrap_decl_annots};
+
+import check.s3_core.env.{rv_expr_resolution, rv_overload_candidates};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId, Resolution};
+
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Resolved callable target (`#fnDef` or `#lamTarget`) for `@cryptosafe` propagation.
+local type CalleeTarget = #fnDef(DefId) | #lamTarget(ExprId);
+
+/// Empty fallback `CryptoFnInfo` value for missing lookup branches.
+local sentinel_fn_info() -> CryptoFnInfo = CryptoFnInfo(
+  is_method: false,
+  params: [],
+  body: 0,
+  active_cs_mask: 0,
+);
+
+/// Propagates intrinsic captured secrets from unit function/method bodies onto their `DefId`s.
+local propagate_intrinsic_fn_captures(ctx: CryptoCtx, scan: CryptoScan) -> CryptoScan = if scan.fn_infos.len
+  == 0 { scan } else {
+  step = loop raw_d {
+    initial .mm: Map(int, int) = Map();
+    initial .sd = scan.secret_defs;
+    initial .seeds: [(DefId, int)] = [];
+    while raw_d < ctx.resolved.defs.len;
+    match scan.fn_infos.get(raw_d) {
+      #notFound -> {},
+      info -> {
+        dep = expr_secret_mask(ctx.ast, ctx.resolved, scan, info.body, mm);
+        mm' = dep.memo;
+        if dep.mask != 0 {
+          (sd2, chg) = or_int_map(sd, raw_d, dep.mask);
+          sd' = sd2;
+          if chg {
+            seeds' = seeds.push((DefId(raw: raw_d), dep.mask));
+          };
+        };
+      },
+    };
+  };
+  if step.seeds.len == 0 { scan } else {
+    scan with { secret_defs = flush_rev_dep_queue(scan.def_rev_deps, step.sd, step.seeds) }
+  }
+};
+
+/// Appends resolved callable targets for [res] onto [out].
+local push_res_targets(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  res: Resolution | #none,
+  out: [CalleeTarget],
+) -> [CalleeTarget] = match res {
+  #resSingle(d) -> if scan.fn_infos.contains(d.raw) {
+    out.push(#fnDef(d))
+  } else {
+    match scan.def_lambdas.get(d.raw) {
+      #notFound -> out,
+      lam_eid -> if scan.lambda_infos.contains(lam_eid) then out.push(#lamTarget(lam_eid)) else out,
+    }
+  },
+  #resOverload(oid) -> {
+    raws = rv_overload_candidates(ctx.resolved, oid);
+    loop i {
+      initial .acc = out;
+      while i < raws.len;
+      rd = raws[i] else #outOfBounds -> -1;
+      acc' = if scan.fn_infos.contains(rd) then acc.push(#fnDef(DefId(raw: rd))) else acc;
+    }.acc
+  },
+  _ -> out,
+};
+
+/// Resolves callable targets of [call_eid] in `scan.fn_infos` / `scan.lambda_infos`.
+local resolve_crypto_call_targets(ctx: CryptoCtx, scan: CryptoScan, call_eid: ExprId) -> [CalleeTarget] {
+  empty_t: [CalleeTarget] = [];
+  match ctx.env.selected_calls.get(call_eid) {
+    #notFound -> match arena_expr(ctx.ast, call_eid) {
+      #call(c) -> if scan.lambda_infos.contains(c.callee) {
+        [#lamTarget(c.callee)]
+      } else { push_res_targets(ctx, scan, rv_expr_resolution(ctx.resolved, c.callee), empty_t) },
+      #infixCall(_) -> push_res_targets(ctx, scan, rv_expr_resolution(ctx.resolved, call_eid), empty_t),
+      #methodCall(mc) -> {
+        empty_d: [DefId] = [];
+        cands = ctx.env.ufcs_by_name.get(mc.method.raw) else #notFound -> empty_d;
+        loop i {
+          initial .acc = empty_t;
+          while i < cands.len;
+          d = cands[i] else #outOfBounds -> DefId(raw: -1);
+          acc' = if scan.fn_infos.contains(d.raw) then acc.push(#fnDef(d)) else acc;
+        }.acc
+      },
+      #mutMethodCall(mc) -> {
+        empty_d: [DefId] = [];
+        cands = ctx.env.ufcs_by_name.get(mc.method.raw) else #notFound -> empty_d;
+        loop i {
+          initial .acc = empty_t;
+          while i < cands.len;
+          d = cands[i] else #outOfBounds -> DefId(raw: -1);
+          acc' = if scan.fn_infos.contains(d.raw) then acc.push(#fnDef(d)) else acc;
+        }.acc
+      },
+      _ -> empty_t,
+    },
+    sel -> if scan.fn_infos.contains(sel.raw) then [#fnDef(sel)] else empty_t,
+  }
+}
+
+/// Evaluates `(arg_mask & cs_mask)` and labels across [args].
+local eval_arg_slice(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  call_eid: ExprId,
+  args: [CallArg],
+  cs_mask: int,
+  memo0: Map(int, int),
+) -> ([int], [SymId | #none], Map(int, int)) {
+  res = loop pos {
+    initial .mm = memo0;
+    initial .ms: [int] = [];
+    initial .ls: [SymId | #none] = [];
+    while pos < args.len;
+    match args[pos] {
+      #outOfBounds -> {},
+      arg -> {
+        (raw_m, mm2) = match arg.value {
+          #none -> match ctx.resolved.call_arg_pun_res.get((call_eid, pos)) {
+            #notFound -> (0, mm),
+            r -> match r {
+              #resSingle(d) -> (scan.secret_defs.get(d.raw) else #notFound -> 0, mm),
+              _ -> (0, mm),
+            },
+          },
+          v -> {
+            dep = expr_secret_mask(ctx.ast, ctx.resolved, scan, v, mm);
+            (dep.mask, dep.memo)
+          },
+        };
+        mm' = mm2;
+        ms' = ms.push(bitAnd(raw_m, cs_mask));
+        ls' = ls.push(arg.label);
+      },
+    };
+  };
+  (res.ms, res.ls, res.mm)
+}
+
+/// Evaluates receiver and argument protected secret masks for [call_expr].
+local eval_call_arg_masks(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  call_eid: ExprId,
+  call_expr: Expr,
+  cs_mask: int,
+  memo0: Map(int, int),
+) -> (int, [int], [SymId | #none], bool, Map(int, int)) = match call_expr {
+  #call(c) -> {
+    (ms, ls, mm1) = eval_arg_slice(ctx, scan, call_eid, c.args, cs_mask, memo0);
+    (0, ms, ls, false, mm1)
+  },
+  #methodCall(mc) -> {
+    dep = expr_secret_mask(ctx.ast, ctx.resolved, scan, mc.receiver, memo0);
+    (ms, ls, mm2) = eval_arg_slice(ctx, scan, call_eid, mc.args, cs_mask, dep.memo);
+    (bitAnd(dep.mask, cs_mask), ms, ls, true, mm2)
+  },
+  #mutMethodCall(mc) -> {
+    dep = expr_secret_mask(ctx.ast, ctx.resolved, scan, mc.receiver, memo0);
+    (ms, ls, mm2) = eval_arg_slice(ctx, scan, call_eid, mc.args, cs_mask, dep.memo);
+    (bitAnd(dep.mask, cs_mask), ms, ls, true, mm2)
+  },
+  #infixCall(ic) -> {
+    d1 = expr_secret_mask(ctx.ast, ctx.resolved, scan, ic.lhs, memo0);
+    d2 = expr_secret_mask(ctx.ast, ctx.resolved, scan, ic.rhs, d1.memo);
+    (0, [bitAnd(d1.mask, cs_mask), bitAnd(d2.mask, cs_mask)], [#none, #none], false, d2.memo)
+  },
+  _ -> (0, [], [], false, memo0),
+};
+
+/// Maps call argument index [pos] (with optional [label]) onto a formal parameter index.
+local map_arg_to_param(
+  params: [CryptoParamSlot],
+  param_offset: int,
+  pos: int,
+  label: SymId | #none,
+) -> int = match label {
+  #none -> pos + param_offset,
+  lbl -> {
+    found = loop i {
+      initial .idx = -1;
+      while i < params.len && idx < 0;
+      if i >= param_offset {
+        p = params[i] else #outOfBounds -> CryptoParamSlot(name: SymId(raw: -1), def_id: #none);
+        if p.name.raw == lbl.raw {
+          idx' = i;
+        };
+      };
+    }.idx;
+    if found >= 0 then found else pos + param_offset
+  },
+};
+
+/// Pushes live child expressions and nested declarations of [eid] while marking [cs_mask].
+local step_mark_callee_expr(
+  ctx: CryptoCtx,
+  eid: ExprId,
+  cs_mask: int,
+  this_mask: int,
+  erest: [ExprId],
+  dstk: [DeclId],
+  sc: CryptoScan,
+) -> (CryptoScan, bool, [ExprId], [DeclId]) = match arena_expr(ctx.ast, eid) {
+  #none -> (sc, false, erest, dstk),
+  expr -> {
+    (cse2, c1) = or_int_map(sc.cryptosafe_exprs, eid, cs_mask);
+    (dse2, c2) = if this_mask != 0 && (expr is #this) {
+      or_int_map(sc.direct_secret_exprs, eid, this_mask)
+    } else { (sc.direct_secret_exprs, false) };
+    sc2 = sc with { cryptosafe_exprs = cse2, direct_secret_exprs = dse2 };
+    match expr {
+      #lambda(lam) -> {
+        s1 = loop i {
+          initial .acc = erest;
+          while i < lam.params.len;
+          acc' = match lam.params[i] {
+            #outOfBounds -> acc,
+            p -> match p.default { #none -> acc, d -> acc.push(d) },
+          };
+        }.acc;
+        (sc2, c1 || c2, s1.push(lam.body), dstk)
+      },
+      #block(blk) -> {
+        s0 = match blk.tail { #none -> erest, t -> erest.push(t) };
+        sub = loop i {
+          initial .es = s0;
+          initial .ds = dstk;
+          while i < blk.stmts.len;
+          sid = blk.stmts[i] else #outOfBounds -> 0;
+          match arena_stmt(ctx.ast, sid) {
+            #decl(d) -> {
+              ds' = ds.push(d);
+            },
+            _ -> {
+              es' = push_stmt_body_exprs(ctx.ast, sid, es);
+            },
+          };
+        };
+        (sc2, c1 || c2, sub.es, sub.ds)
+      },
+      other -> (sc2, c1 || c2, push_non_block_children(other, erest), dstk),
+    }
+  },
+};
+
+/// Marks live expressions in [body] with [cs_mask] (and `#this` nodes with [this_mask]).
+local mark_callee_body(
+  ctx: CryptoCtx,
+  dead: DeadBranchTable,
+  scan: CryptoScan,
+  body: ExprId,
+  cs_mask: int,
+  this_mask: int,
+) -> (CryptoScan, bool) {
+  ed: [DeclId] = [];
+  ee: [ExprId] = [];
+  run = loop {
+    initial estk: [ExprId] = [body];
+    initial dstk: [DeclId] = [];
+    initial .sc = scan;
+    initial .chg = false;
+    while estk.len > 0 || dstk.len > 0;
+    if dstk.len > 0 {
+      (drest, did0) = dstk.pop() else #empty -> (ed, 0);
+      did = unwrap_decl_annots(ctx.ast, did0);
+      dstk' = drest;
+      estk' = match arena_decl(ctx.ast, did) {
+        #bind(b) -> estk.push(b.value),
+        #expr(e) -> estk.push(e),
+        #indexedDef(ix) -> estk.push(ix.value),
+        #push(p) -> estk.push(p.value) ++ p.target.keys,
+        _ -> estk,
+      };
+    } else {
+      (erest, eid) = estk.pop() else #empty -> (ee, 0);
+      if dead_is_branch_dead(dead, eid) {
+        estk' = erest;
+      } else {
+        (sc2, c_any, es2, ds2) = step_mark_callee_expr(ctx, eid, cs_mask, this_mask, erest, dstk, sc);
+        sc' = sc2;
+        chg' = chg || c_any;
+        estk' = es2;
+        dstk' = ds2;
+      };
+    };
+  };
+  (run.sc, run.chg)
+}
+
+/// Propagates secret receiver and call arguments into one resolved [tgt].
+local propagate_one_callee_target(
+  ctx: CryptoCtx,
+  dead: DeadBranchTable,
+  sc: CryptoScan,
+  tgt: CalleeTarget,
+  has_recv: bool,
+  recv_mask: int,
+  union_passed: int,
+  arg_masks: [int],
+  arg_labels: [SymId | #none],
+  seeds: [(DefId, int)],
+) -> (CryptoScan, bool, [(DefId, int)]) {
+  (has_info, info) = match tgt {
+    #fnDef(d) -> match sc.fn_infos.get(d.raw) { #notFound -> (false, sentinel_fn_info()), i -> (true, i) },
+    #lamTarget(e) -> match sc.lambda_infos.get(e) {
+      #notFound -> (false, sentinel_fn_info()),
+      i -> (true, i),
+    },
+  };
+  if !has_info { (sc, false, seeds) } else {
+    poff = if !info.is_method && has_recv then 1 else 0;
+    (sc_r, c_r, seeds_r) = if has_recv && recv_mask != 0 {
+      if info.is_method {
+        (s2, ch2) = mark_callee_body(ctx, dead, sc, info.body, union_passed, recv_mask);
+        (s2, ch2, seeds)
+      } else if info.params.len > 0 {
+        p0 = info.params[0] else #outOfBounds -> CryptoParamSlot(name: SymId(raw: 0), def_id: #none);
+        match p0.def_id {
+          #none -> (sc, false, seeds),
+          pd -> {
+            (sd2, ch2) = or_int_map(sc.secret_defs, pd.raw, recv_mask);
+            (sc with { secret_defs = sd2 }, false, if ch2 then seeds.push((pd, recv_mask)) else seeds)
+          },
+        }
+      } else { (sc, false, seeds) }
+    } else { (sc, false, seeds) };
+    nxt_act = bitOr(info.active_cs_mask, union_passed);
+    (sc_b, c_b) = if nxt_act != info.active_cs_mask {
+      upd = info with { active_cs_mask = nxt_act };
+      sc_u = match tgt {
+        #fnDef(d) -> sc_r with { fn_infos = sc_r.fn_infos.set(d.raw, upd) },
+        #lamTarget(e) -> sc_r with { lambda_infos = sc_r.lambda_infos.set(e, upd) },
+      };
+      mark_callee_body(ctx, dead, sc_u, info.body, union_passed, 0)
+    } else { (sc_r, false) };
+    astep = loop pos {
+      initial .sd = sc_b.secret_defs;
+      initial .sds = seeds_r;
+      while pos < arg_masks.len;
+      am = arg_masks[pos] else #outOfBounds -> 0;
+      if am != 0 {
+        lbl = arg_labels[pos] else #outOfBounds -> #none;
+        pidx = map_arg_to_param(info.params, poff, pos, lbl);
+        if pidx >= 0 && pidx < info.params.len {
+          pslot = info.params[pidx] else #outOfBounds -> CryptoParamSlot(name: SymId(raw: 0), def_id: #none);
+          match pslot.def_id {
+            #none -> {},
+            pd -> {
+              (sd2, ch2) = or_int_map(sd, pd.raw, am);
+              sd' = sd2;
+              if ch2 {
+                sds' = sds.push((pd, am));
+              };
+            },
+          };
+        };
+      };
+    };
+    (sc_b with { secret_defs = astep.sd }, c_r || c_b, astep.sds)
+  }
+}
+
+/// Propagates secret arguments from one live `@cryptosafe` [call_eid] into [targets].
+local propagate_one_call_site(
+  ctx: CryptoCtx,
+  dead: DeadBranchTable,
+  scan: CryptoScan,
+  call_eid: ExprId,
+  cs_mask: int,
+  targets: [CalleeTarget],
+  memo0: Map(int, int),
+) -> (CryptoScan, bool, bool, Map(int, int)) = match arena_expr(ctx.ast, call_eid) {
+  #none -> (scan, false, false, memo0),
+  call_expr -> {
+    (recv_mask, arg_masks, arg_labels, has_recv, mm1) = eval_call_arg_masks(
+      ctx,
+      scan,
+      call_eid,
+      call_expr,
+      cs_mask,
+      memo0,
+    );
+    union_passed = loop i {
+      initial .u = recv_mask;
+      while i < arg_masks.len;
+      u' = bitOr(u, arg_masks[i] else #outOfBounds -> 0);
+    }.u;
+    if union_passed == 0 { (scan, false, false, mm1) } else {
+      tstep = loop ti {
+        initial .sc = scan;
+        initial .cs_chg = false;
+        initial .seeds: [(DefId, int)] = [];
+        while ti < targets.len;
+        tgt = targets[ti] else #outOfBounds -> #lamTarget(-1);
+        (sc2, c2, sds2) = propagate_one_callee_target(
+          ctx,
+          dead,
+          sc,
+          tgt,
+          has_recv,
+          recv_mask,
+          union_passed,
+          arg_masks,
+          arg_labels,
+          seeds,
+        );
+        sc' = sc2;
+        cs_chg' = cs_chg || c2;
+        seeds' = sds2;
+      };
+      if tstep.seeds.len > 0 {
+        sd_flushed = flush_rev_dep_queue(tstep.sc.def_rev_deps, tstep.sc.secret_defs, tstep.seeds);
+        (tstep.sc with { secret_defs = sd_flushed }, tstep.cs_chg, true, Map())
+      } else { (tstep.sc, tstep.cs_chg, false, mm1) }
+    }
+  },
+};
+
+/// Context-sensitive fixpoint propagating `@cryptosafe` secret arguments into transitive callees.
+local propagate_transitive_callees(
+  ctx: CryptoCtx,
+  dead: DeadBranchTable,
+  scan: CryptoScan,
+) -> CryptoScan = if scan.call_sites.len == 0
+  || scan.fn_infos.len == 0 && scan.lambda_infos.len == 0 { scan } else {
+  loop {
+    initial .sc = scan;
+    initial .mm: Map(int, int) = Map();
+    initial .keep_going = true;
+    while keep_going;
+    pass = loop idx {
+      initial .s = sc;
+      initial .m = mm;
+      initial .chg = false;
+      while idx < s.call_sites.len;
+      call_eid = s.call_sites[idx] else #outOfBounds -> 0;
+      cs_mask = s.cryptosafe_exprs.get(call_eid) else #notFound -> 0;
+      if cs_mask != 0 && !dead_is_branch_dead(dead, call_eid) {
+        targets = resolve_crypto_call_targets(ctx, s, call_eid);
+        if targets.len > 0 {
+          (s2, c_cs, c_sec, m2) = propagate_one_call_site(ctx, dead, s, call_eid, cs_mask, targets, m);
+          s' = s2;
+          m' = m2;
+          chg' = chg || c_cs || c_sec;
+        };
+      };
+    };
+    sc' = pass.s;
+    mm' = pass.m;
+    keep_going' = pass.chg;
+  }.sc
+};
+
+/// Closes `scan.secret_defs` across lexical bindings, intrinsic function captures, and transitive callees.
+propagate_secret_defs(ctx: CryptoCtx, dead: DeadBranchTable, scan: CryptoScan) -> CryptoScan {
+  s1 = propagate_lexical_bindings(ctx.ast, ctx.resolved, scan);
+  s2 = propagate_intrinsic_fn_captures(ctx, s1);
+  propagate_transitive_callees(ctx, dead, s2)
+}

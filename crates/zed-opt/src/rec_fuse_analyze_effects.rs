@@ -37,7 +37,7 @@ fn type_has_state(root: &ZirType) -> bool {
 
 /// Precomputes in strictly `O(V + E)` time whether each function directly or
 /// transitively performs an impure operation (`State`, `PortCall`, `Return`,
-/// or `Apply::Indirect`).
+/// `ParBool`, `ParFork`, `DagSchedule`, or `Apply::Indirect`).
 pub(crate) fn compute_func_impure_mask(module: &ZirModule) -> Vec<bool> {
     let fcount = module.funcs.len();
     let mut impure = vec![false; fcount];
@@ -61,6 +61,9 @@ pub(crate) fn compute_func_impure_mask(module: &ZirModule) -> Vec<bool> {
                 let kind = module.nodes.as_slice()[nid.index()].kind;
                 match kind {
                     NodeKind::Return
+                    | NodeKind::ParBool { .. }
+                    | NodeKind::ParFork { .. }
+                    | NodeKind::DagSchedule { .. }
                     | NodeKind::PortCall { .. }
                     | NodeKind::Apply {
                         target: ApplyTarget::Indirect,

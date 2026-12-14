@@ -1,5 +1,5 @@
-//! Binding, pattern, initializer, annotation, and AST-type secret-taint helpers
-//! for [`super::cryptosafe`] (`design/04-04 §7.2`, `design/05-02 §2.5(4)`).
+//! Binding, pattern, initializer, annotation, label-bitmask, and AST-type
+//! secret-taint helpers for [`super::cryptosafe`] (`design/04-04 §7.1–§7.3`).
 
 #![forbid(unsafe_code)]
 
@@ -8,32 +8,117 @@ use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{
     Annot, AstArena, BindTarget, CallArg, Expr, ExprId, InitTarget, Param, Pat, PatField, PatId,
-    Type as AstType, TypeFacet, TypeId as AstTypeId,
+    PushTarget, RemapClause, Type as AstType, TypeFacet, TypeId as AstTypeId,
 };
 
-use super::cryptosafe::{CryptoCtx, CryptoScan};
+use super::cryptosafe::{CryptoCtx, CryptoScan, or_secret_def};
 use super::facts::push_ast_type_children;
+
+/// Allocates or looks up the bitmask (`1 << k`, `k <= 61`) for a taint/secret label.
+pub(super) fn intern_crypto_label(scan: &mut CryptoScan, raw_name: &str) -> u64 {
+    if raw_name.is_empty() || raw_name == "clean" {
+        return 0;
+    }
+    if let Some(&bit) = scan.label_bits.get(raw_name) {
+        return bit;
+    }
+    let shift = scan.next_label_bit.min(61);
+    let bit = 1u64 << shift;
+    if scan.next_label_bit < 61 {
+        scan.next_label_bit += 1;
+    }
+    scan.label_bits.insert(raw_name.to_owned(), bit);
+    bit
+}
+
+fn extract_arg_label_mask(
+    ast: &AstArena,
+    args: &[CallArg],
+    interner: &Interner,
+    scan: &mut CryptoScan,
+) -> u64 {
+    let mut mask = 0u64;
+    for arg in args {
+        let Some(v) = arg.value else {
+            continue;
+        };
+        let label = match ast.expr(v) {
+            Some(Expr::Atom(s) | Expr::Name(s)) => interner.resolve(*s),
+            Some(Expr::String(s)) => interner.resolve(*s).map(|raw| raw.trim_matches('"')),
+            _ => None,
+        };
+        if let Some(name) = label {
+            mask |= intern_crypto_label(scan, name);
+        }
+    }
+    mask
+}
+
+/// Computes the protected secret-label bitmask for `@cryptosafe(...)` or `with cryptosafe(...)`.
+/// Bare `@cryptosafe` defaults to `#secret` (`1`).
+pub(super) fn cryptosafe_call_mask(
+    ast: &AstArena,
+    args: &[CallArg],
+    interner: &Interner,
+    scan: &mut CryptoScan,
+) -> u64 {
+    if args.is_empty() {
+        return 1;
+    }
+    let mask = extract_arg_label_mask(ast, args, interner, scan);
+    if mask == 0 { 1 } else { mask }
+}
+
+/// Computes the combined protected secret-label bitmask across all `@cryptosafe` annotations.
+pub(super) fn annots_cryptosafe_mask(
+    ast: &AstArena,
+    annots: &[Annot],
+    interner: &Interner,
+    scan: &mut CryptoScan,
+) -> u64 {
+    let mut mask = 0u64;
+    for a in annots {
+        if interner.resolve(a.name) == Some("cryptosafe") {
+            mask |= cryptosafe_call_mask(ast, &a.args, interner, scan);
+        }
+    }
+    mask
+}
 
 pub(super) fn scan_params_crypto(
     ctx: &CryptoCtx<'_>,
     params: &[Param],
-    in_cs: bool,
+    cs_mask: u64,
+    is_lambda: bool,
     scan: &mut CryptoScan,
-    expr_work: &mut Vec<(ExprId, bool)>,
-) {
+    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>)>,
+) -> Vec<(SymId, Option<DefId>)> {
+    let mut out = Vec::with_capacity(params.len());
     for p in params {
-        if let Some(tid) = p.ty
-            && ast_type_has_secret(ctx.ast, tid, ctx.interner)
-            && let Some(pdef) = ctx.env.binder_def(p.name, p.span)
-        {
-            scan.secret_defs.insert(pdef);
+        let pdef = ctx.env.binder_def(p.name, p.span);
+        if is_lambda && let Some(d) = pdef {
+            scan.lambda_param_defs.insert(d);
+        }
+        if let Some(tid) = p.ty {
+            let sm = ast_type_secret_mask(ctx.ast, tid, ctx.interner, scan);
+            if sm != 0
+                && let Some(d) = pdef
+            {
+                or_secret_def(scan, d, sm);
+            }
         }
         if let Some(d) = p.default {
-            expr_work.push((d, in_cs));
+            expr_work.push((d, cs_mask, Vec::new()));
         }
+        out.push((p.name, pdef));
     }
+    out
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binding recorder handles declared types, lambda aliases, and primed loop-state updates"
+)]
 pub(super) fn record_bind_secret(
     ctx: &CryptoCtx<'_>,
     targets: &[BindTarget],
@@ -41,9 +126,13 @@ pub(super) fn record_bind_secret(
     value: ExprId,
     decl_def: Option<DefId>,
     span: Option<Span>,
+    pc_guards: &[ExprId],
     scan: &mut CryptoScan,
 ) {
-    let type_is_secret = ty.is_some_and(|tid| ast_type_has_secret(ctx.ast, tid, ctx.interner));
+    let type_mask = ty.map_or(0, |tid| {
+        ast_type_secret_mask(ctx.ast, tid, ctx.interner, scan)
+    });
+    let peeled_lam = peel_lambda_expr(ctx.ast, value);
     for (idx, target) in targets.iter().enumerate() {
         let BindTarget::Name(sym) = *target else {
             continue;
@@ -54,10 +143,80 @@ pub(super) fn record_bind_secret(
             span.and_then(|sp| ctx.env.binder_def(sym, sp))
         };
         if let Some(def_id) = def_id {
-            if type_is_secret {
-                scan.secret_defs.insert(def_id);
+            if type_mask != 0 {
+                or_secret_def(scan, def_id, type_mask);
+            }
+            if targets.len() == 1
+                && let Some(lam_eid) = peeled_lam
+            {
+                scan.def_lambdas.insert(def_id, lam_eid);
             }
             scan.bind_rhss.push((def_id, value));
+        }
+        link_primed_loop_sym(ctx, sym, &[value], pc_guards, scan);
+    }
+}
+
+pub(super) fn record_push_secret(
+    ctx: &CryptoCtx<'_>,
+    target: &PushTarget,
+    value: ExprId,
+    pc_guards: &[ExprId],
+    scan: &mut CryptoScan,
+) {
+    let Some(&sym) = target.path.first() else {
+        return;
+    };
+    let mut sources = Vec::with_capacity(1 + target.keys.len());
+    sources.push(value);
+    sources.extend(target.keys.iter().copied());
+    link_primed_loop_sym(ctx, sym, &sources, pc_guards, scan);
+}
+
+fn link_primed_loop_sym(
+    ctx: &CryptoCtx<'_>,
+    sym: SymId,
+    sources: &[ExprId],
+    pc_guards: &[ExprId],
+    scan: &mut CryptoScan,
+) {
+    let Some(base) = ctx.interner.resolve(sym).and_then(|r| r.strip_suffix('\'')) else {
+        return;
+    };
+    let Some(defs) = scan.loop_defs_by_name.get(base).cloned() else {
+        return;
+    };
+    for d in defs {
+        for &src in sources {
+            scan.bind_rhss.push((d, src));
+        }
+        for &g in pc_guards {
+            scan.bind_rhss.push((d, g));
+        }
+    }
+}
+
+fn peel_lambda_expr(ast: &AstArena, mut eid: ExprId) -> Option<ExprId> {
+    loop {
+        match ast.expr(eid) {
+            Some(Expr::Lambda { .. }) => return Some(eid),
+            Some(
+                Expr::Annotated { expr: inner, .. }
+                | Expr::WithFacet { base: inner, .. }
+                | Expr::Without { base: inner, .. }
+                | Expr::Block {
+                    tail: Some(inner), ..
+                },
+            ) => eid = *inner,
+            _ => return None,
+        }
+    }
+}
+
+pub(super) fn record_remap_secret(ctx: &CryptoCtx<'_>, r: &RemapClause, scan: &mut CryptoScan) {
+    for b in r.key_binders.iter().chain(std::iter::once(&r.val_binder)) {
+        if let Some(sym) = b.name {
+            push_binder_rhs(ctx, sym, b.span, r.source, scan);
         }
     }
 }
@@ -86,10 +245,11 @@ pub(super) fn record_init_secret(
     };
     let syms: &[SymId] = match target {
         InitTarget::Typed { name, ty } => {
-            if ast_type_has_secret(ctx.ast, *ty, ctx.interner)
+            let sm = ast_type_secret_mask(ctx.ast, *ty, ctx.interner, scan);
+            if sm != 0
                 && let Some(def_id) = ctx.env.binder_def(*name, sp)
             {
-                scan.secret_defs.insert(def_id);
+                or_secret_def(scan, def_id, sm);
             }
             std::slice::from_ref(name)
         }
@@ -165,27 +325,33 @@ fn collect_pat_field_binds(
     }
 }
 
-pub(super) fn annots_have_name(annots: &[Annot], interner: &Interner, target: &str) -> bool {
-    annots
-        .iter()
-        .any(|a| interner.resolve(a.name) == Some(target))
+pub(super) fn annots_secret_mask(
+    ast: &AstArena,
+    annots: &[Annot],
+    interner: &Interner,
+    scan: &mut CryptoScan,
+) -> u64 {
+    let mut mask = 0u64;
+    for a in annots {
+        mask |= facet_call_secret_mask(ast, a.name, &a.args, interner, scan);
+    }
+    mask
 }
 
-pub(super) fn annots_have_secret(ast: &AstArena, annots: &[Annot], interner: &Interner) -> bool {
-    annots
-        .iter()
-        .any(|a| facet_call_is_secret(ast, a.name, &a.args, interner))
-}
-
-pub(super) fn ast_type_has_secret(ast: &AstArena, root: AstTypeId, interner: &Interner) -> bool {
+pub(super) fn ast_type_secret_mask(
+    ast: &AstArena,
+    root: AstTypeId,
+    interner: &Interner,
+    scan: &mut CryptoScan,
+) -> u64 {
+    let mut mask = 0u64;
     let mut stack = vec![root];
     while let Some(tid) = stack.pop() {
-        if let Some(facets) = ast.type_facets(tid)
-            && facets
-                .iter()
-                .any(|f: &TypeFacet| facet_call_is_secret(ast, f.facet, &f.args, interner))
-        {
-            return true;
+        if let Some(facets) = ast.type_facets(tid) {
+            for f in facets {
+                let _: &TypeFacet = f;
+                mask |= facet_call_secret_mask(ast, f.facet, &f.args, interner, scan);
+            }
         }
         let Some(ty) = ast.ty(tid) else {
             continue;
@@ -196,26 +362,57 @@ pub(super) fn ast_type_has_secret(ast: &AstArena, root: AstTypeId, interner: &In
             push_ast_type_children(ty, &mut stack);
         }
     }
-    false
+    mask
 }
 
-pub(super) fn facet_call_is_secret(
+pub(super) fn facet_call_secret_mask(
     ast: &AstArena,
     facet: SymId,
     args: &[CallArg],
     interner: &Interner,
-) -> bool {
+    scan: &mut CryptoScan,
+) -> u64 {
     match interner.resolve(facet) {
-        Some("secret") => true,
-        Some("taint") => args.iter().any(|arg| {
-            arg.value.is_some_and(|v| match ast.expr(v) {
-                Some(Expr::Atom(s) | Expr::Name(s)) => interner.resolve(*s) == Some("secret"),
-                Some(Expr::String(s)) => interner
-                    .resolve(*s)
-                    .is_some_and(|raw| raw.trim_matches('"') == "secret"),
-                _ => false,
-            })
-        }),
-        _ => false,
+        Some("secret") => 1,
+        Some("taint") => extract_arg_label_mask(ast, args, interner, scan),
+        _ => 0,
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "callable scanner records return-type secrets, parameter slots, and body worklist"
+)]
+pub(super) fn scan_callable_decl_crypto(
+    ctx: &CryptoCtx<'_>,
+    did: zed_syntax::ast::DeclId,
+    is_method: bool,
+    params: &[Param],
+    ret_ty: Option<AstTypeId>,
+    body: ExprId,
+    cs_mask: u64,
+    scan: &mut CryptoScan,
+    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>)>,
+) {
+    if let Some(rt) = ret_ty {
+        let sm = ast_type_secret_mask(ctx.ast, rt, ctx.interner, scan);
+        if sm != 0
+            && let Some(def_id) = ctx.resolved.decl_def(did)
+        {
+            or_secret_def(scan, def_id, sm);
+        }
+    }
+    let pslots = scan_params_crypto(ctx, params, cs_mask, false, scan, expr_work);
+    if let Some(def_id) = ctx.resolved.decl_def(did) {
+        scan.fn_infos.insert(
+            def_id,
+            super::cryptosafe::CryptoFnInfo {
+                is_method,
+                params: pslots,
+                body,
+                active_cs_mask: cs_mask,
+            },
+        );
+    }
+    expr_work.push((body, cs_mask, Vec::new()));
 }

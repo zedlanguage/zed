@@ -21,6 +21,9 @@ import syntax.ast.ids.{ExprId};
 /// Key encoding: `"S:<raw>"` for `SymId(raw)` and `"I:<fp>"` for loop-invariant expression atoms.
 struct LinearExpr { const_term: int, terms: Map(Utf8String, int) }
 
+/// Symbol sets distinguishing all loop-variant names from loop-body bound locals.
+struct ParseSyms { variant_syms: Map(int, bool), bound_locals: Map(int, bool) }
+
 /// Step-next value of a variable: exact linear or `floor(num / denom) + offset`.
 type StepVal = #linear(LinearExpr) | #floorDiv(num: LinearExpr, denom: int, offset: LinearExpr);
 
@@ -212,7 +215,7 @@ local type ParseStep = #eval(ExprId) | #neg | #add | #sub | #mul | #intDiv;
 local step_parse_eval(
   ast: AstArena,
   it: StringInterner,
-  variant_syms: Map(int, bool),
+  syms: ParseSyms,
   step_env: Map(int, StepVal),
   allow_primed: bool,
   eid: ExprId,
@@ -234,7 +237,9 @@ local step_parse_eval(
     match b_opt {
       #none -> (rest, vals, false),
       base -> match step_env.get(base.raw) {
-        #notFound -> (rest, vals.push(#linear(lin_var(lin_sym_key(base)))), true),
+        #notFound -> if syms.bound_locals.contains(base.raw) { (rest, vals, false) } else {
+          (rest, vals.push(#linear(lin_var(lin_sym_key(base)))), true)
+        },
         sv -> (rest, vals.push(sv), true),
       },
     }
@@ -254,7 +259,7 @@ local step_parse_eval(
   #block(bl) -> if bl.stmts.len == 0 {
     match bl.tail { #none -> (rest, vals, false), t -> (rest.push(#eval(t)), vals, true) }
   } else { (rest, vals, false) },
-  _ -> if expr_is_loop_invariant(ast, it, eid, variant_syms) {
+  _ -> if expr_is_loop_invariant(ast, it, eid, syms.variant_syms) {
     (rest, vals.push(#linear(lin_var(lin_inv_key(cond_fingerprint(ast, it, eid))))), true)
   } else { (rest, vals, false) },
 };
@@ -264,7 +269,7 @@ parse_step_val_impl(
   ast: AstArena,
   it: StringInterner,
   root: ExprId,
-  variant_syms: Map(int, bool),
+  syms: ParseSyms,
   step_env: Map(int, StepVal),
   allow_primed: bool,
 ) -> StepVal | #none {
@@ -279,7 +284,7 @@ parse_step_val_impl(
       },
       (rest, step) -> match step {
         #eval(eid) -> {
-          r = step_parse_eval(ast, it, variant_syms, step_env, allow_primed, eid, rest, vals);
+          r = step_parse_eval(ast, it, syms, step_env, allow_primed, eid, rest, vals);
           stk' = r[0];
           vals' = r[1];
           ok' = r[2];
@@ -340,18 +345,18 @@ parse_step_val(
   ast: AstArena,
   it: StringInterner,
   root: ExprId,
-  variant_syms: Map(int, bool),
+  syms: ParseSyms,
   step_env: Map(int, StepVal),
-) -> StepVal | #none = parse_step_val_impl(ast, it, root, variant_syms, step_env, false);
+) -> StepVal | #none = parse_step_val_impl(ast, it, root, syms, step_env, false);
 
 /// Parses [root] as a pure [LinearExpr].
 parse_linear(
   ast: AstArena,
   it: StringInterner,
   root: ExprId,
-  variant_syms: Map(int, bool),
+  syms: ParseSyms,
   step_env: Map(int, StepVal),
-) -> LinearExpr | #none = match parse_step_val_impl(ast, it, root, variant_syms, step_env, false) {
+) -> LinearExpr | #none = match parse_step_val_impl(ast, it, root, syms, step_env, false) {
   #linear(l) -> l,
   _ -> #none,
 };
@@ -363,7 +368,7 @@ parse_until_linear_pair(
   it: StringInterner,
   lhs: ExprId,
   rhs: ExprId,
-  variant_syms: Map(int, bool),
+  syms: ParseSyms,
   step_env: Map(int, StepVal),
 ) -> (LinearExpr, LinearExpr) | #none {
   scan = loop {
@@ -418,13 +423,13 @@ parse_until_linear_pair(
       initial .bad = false;
       while i < ukeys.len && !bad;
       u = ukeys[i] else #outOfBounds -> -1;
-      if variant_syms.contains(u) || scan.primed.contains(u) {
+      if syms.variant_syms.contains(u) || scan.primed.contains(u) {
         bad' = true;
       };
     }.bad;
   if conflict { #none } else {
-    match parse_step_val_impl(ast, it, lhs, variant_syms, step_env, has_p) {
-      #linear(la) -> match parse_step_val_impl(ast, it, rhs, variant_syms, step_env, has_p) {
+    match parse_step_val_impl(ast, it, lhs, syms, step_env, has_p) {
+      #linear(la) -> match parse_step_val_impl(ast, it, rhs, syms, step_env, has_p) {
         #linear(ra) -> (la, ra),
         _ -> #none,
       },

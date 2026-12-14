@@ -80,7 +80,10 @@ local hash_region_nodes(
         initial .hi = h1.write_u64(ins.len);
         while j < ins.len;
         iv = ins[j] else #outOfBounds -> -1;
-        hi' = match vo.get(iv) { #notFound -> hi.write_tag(0), ord -> hi.write_tag(1).write_u32(ord) };
+        hi' = match vo.get(iv) {
+          #notFound -> hi.write_tag(0).write_u32(iv),
+          ord -> hi.write_tag(1).write_u32(ord),
+        };
       }.hi;
       outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
       o_st = loop j {
@@ -158,7 +161,10 @@ hash_specialized_body(
         initial .hr = hn.write_u64(reg.results.len);
         while i < reg.results.len;
         rv = reg.results[i] else #outOfBounds -> -1;
-        hr1 = match vo_n.get(rv) { #notFound -> hr.write_tag(0), ord -> hr.write_tag(1).write_u32(ord) };
+        hr1 = match vo_n.get(rv) {
+          #notFound -> hr.write_tag(0).write_u32(rv),
+          ord -> hr.write_tag(1).write_u32(ord),
+        };
         hr' = hash_val_fact(hr1, m, rv, interner, empty_depths);
       }.hr;
       val_ord' = vo_n;
@@ -306,10 +312,13 @@ local hash_callee_identity(
   fid: FuncId,
   interner: StringInterner,
 ) -> FramedHasher {
-  if fid < 0 || fid >= m.funcs.len { h.write_tag(0) } else {
+  if fid < 0 || fid >= m.funcs.len { h.write_tag(0).write_u32(fid) } else {
     def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
     fdef = m.funcs[fid] else #outOfBounds -> def_f;
-    h1 = h.write_tag(1).write_str(interner_resolve_or_empty(interner, fdef.name)).write_bool(fdef.exported);
+    h1 = h.write_tag(1)
+      .write_u32(fid)
+      .write_str(interner_resolve_or_empty(interner, fdef.name))
+      .write_bool(fdef.exported);
     if fdef.body < 0 || fdef.body >= m.regions.len { h1 } else {
       def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
       reg = m.regions[fdef.body] else #outOfBounds -> def_reg;

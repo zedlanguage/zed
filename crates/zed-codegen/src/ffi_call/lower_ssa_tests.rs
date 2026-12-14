@@ -48,9 +48,9 @@ fn six_target_and_wasm_abi_mapping_win64_shadow_space_and_arm64() -> TestRes {
         ("linux", "x86_64", CAbiTarget::SysVAmd64, 0u64),
         ("macos", "x86_64", CAbiTarget::SysVAmd64, 0),
         ("linux", "aarch64", CAbiTarget::Aarch64Aapcs64, 0),
-        ("macos", "aarch64", CAbiTarget::Aarch64Aapcs64, 0),
+        ("macos", "aarch64", CAbiTarget::Aarch64Apple, 0),
         ("windows", "x86_64", CAbiTarget::Win64, 32),
-        ("windows", "aarch64", CAbiTarget::Aarch64Aapcs64, 0),
+        ("windows", "aarch64", CAbiTarget::Aarch64Windows, 0),
         ("wasi", "wasm32", CAbiTarget::Wasm32, 0),
     ];
     let mut imp8 = sample_import("/usr/lib/libmath.so", "eight_arg_kernel");

@@ -106,7 +106,6 @@ lattice_check_unique_names(elem_names: [Utf8String]) -> #ok | #err(FacetError) {
     };
   }.res
 }
-
 /// Validates that every index in [table] lies in `0..n`.
 ///
 /// ## Params

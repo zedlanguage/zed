@@ -7,8 +7,11 @@ use zed_syntax::ast::{
     AstArena, BindTarget, Expr, ExprId, InitTarget, Stmt, StmtId, is_primed_name,
 };
 
-use super::LoopMeta;
-use super::variant_linear::{LinearExpr, StepVal, VarKey, cond_fingerprint, parse_step_val};
+use super::variant_linear::{
+    LinearExpr, ParseSyms, StepVal, VarKey, cond_fingerprint, parse_step_val,
+};
+use super::{LoopMeta, expr_is_int};
+use crate::env::TypeEnv;
 use crate::ports_consume::collect_pat_binders;
 
 pub(super) const MAX_SYNC_PATHS: usize = 32;
@@ -44,13 +47,24 @@ pub(super) fn collect_carry_forward_vars(ast: &AstArena, meta: &LoopMeta) -> Fas
 }
 
 struct UpdateMeta<'a> {
+    env: &'a TypeEnv,
     meta: &'a LoopMeta,
     gen_set: FastHashSet<SymId>,
     total_updates: FastHashMap<SymId, usize>,
     has_non_bind: FastHashSet<SymId>,
 }
 
+impl<'a> UpdateMeta<'a> {
+    fn parse_syms(&self) -> ParseSyms<'a> {
+        ParseSyms {
+            variant_syms: &self.meta.variant_syms,
+            bound_locals: &self.meta.bound_locals,
+        }
+    }
+}
+
 pub(super) fn extract_var_updates(
+    env: &TypeEnv,
     ast: &AstArena,
     interner: &Interner,
     top_stmts: &[StmtId],
@@ -68,6 +82,7 @@ pub(super) fn extract_var_updates(
         }
     }
     let um = UpdateMeta {
+        env,
         meta,
         gen_set: meta.summary.gen_vars.iter().copied().collect(),
         total_updates,
@@ -123,24 +138,21 @@ fn step_top_stmt(
                 }
                 return;
             };
+            let syms = um.parse_syms();
             if let Some(base) = is_primed_name(interner, *sym) {
                 if um.total_updates.get(&base).copied().unwrap_or(0) == 1
                     && !um.has_non_bind.contains(&base)
                     && um.meta.initialized.contains(&base)
-                    && !um.meta.step_locals.contains(&base)
-                    && let Some(branches) = extract_expr_branches(
-                        ast,
-                        interner,
-                        *value,
-                        &um.meta.variant_syms,
-                        step_env,
-                    )
+                    && !um.meta.bound_locals.contains(&base)
+                    && expr_is_int(um.env, *value)
+                    && let Some(branches) =
+                        extract_expr_branches(ast, interner, *value, syms, step_env)
                 {
                     out.insert(base, branches);
                 }
             } else if !um.gen_set.contains(sym) {
-                if let Some(sv) =
-                    parse_step_val(ast, interner, *value, &um.meta.variant_syms, step_env)
+                if expr_is_int(um.env, *value)
+                    && let Some(sv) = parse_step_val(ast, interner, *value, syms, step_env)
                 {
                     step_env.insert(*sym, sv);
                 } else {
@@ -167,7 +179,7 @@ fn extract_stmt_if_updates(
     carry_set: &FastHashSet<SymId>,
     out: &mut FastHashMap<SymId, Vec<GuardedVal>>,
 ) {
-    let Some(paths) = collect_stmt_if_paths(ast, interner, root_if, um.meta, step_env) else {
+    let Some(paths) = collect_stmt_if_paths(ast, interner, root_if, um, step_env) else {
         return;
     };
     let mut vars_touched: FastHashSet<SymId> = FastHashSet::default();
@@ -184,7 +196,7 @@ fn extract_stmt_if_updates(
             || um.total_updates.get(&var).copied().unwrap_or(0)
                 != path_writes.get(&var).copied().unwrap_or(0)
             || !um.meta.initialized.contains(&var)
-            || um.meta.step_locals.contains(&var)
+            || um.meta.bound_locals.contains(&var)
         {
             continue;
         }
@@ -219,7 +231,7 @@ fn collect_stmt_if_paths(
     ast: &AstArena,
     interner: &Interner,
     root_if: ExprId,
-    meta: &LoopMeta,
+    um: &UpdateMeta<'_>,
     step_env: &FastHashMap<SymId, StepVal>,
 ) -> Option<Vec<StmtIfPath>> {
     let mut paths: Vec<StmtIfPath> = Vec::new();
@@ -253,7 +265,7 @@ fn collect_stmt_if_paths(
                 {
                     paths.push((
                         conds,
-                        collect_block_updates(ast, interner, stmts, meta, step_env),
+                        collect_block_updates(ast, interner, stmts, um, step_env),
                     ));
                 }
             }
@@ -267,12 +279,13 @@ fn collect_block_updates(
     ast: &AstArena,
     interner: &Interner,
     stmts: &[StmtId],
-    meta: &LoopMeta,
+    um: &UpdateMeta<'_>,
     step_env: &FastHashMap<SymId, StepVal>,
 ) -> (FastHashMap<SymId, StepVal>, FastHashMap<SymId, usize>) {
     let mut local_env = step_env.clone();
     let mut assigned = FastHashMap::default();
     let mut writes: FastHashMap<SymId, usize> = FastHashMap::default();
+    let syms = um.parse_syms();
     for &sid in stmts {
         let Some(Stmt::Bind { targets, value, .. }) = ast.stmt(sid) else {
             continue;
@@ -290,7 +303,9 @@ fn collect_block_updates(
             }
             continue;
         };
-        let parsed = parse_step_val(ast, interner, *value, &meta.variant_syms, &local_env);
+        let parsed = expr_is_int(um.env, *value)
+            .then(|| parse_step_val(ast, interner, *value, syms, &local_env))
+            .flatten();
         if let Some(base) = is_primed_name(interner, *sym) {
             *writes.entry(base).or_insert(0) += 1;
             if let Some(sv) = parsed {
@@ -311,7 +326,7 @@ fn extract_expr_branches(
     ast: &AstArena,
     interner: &Interner,
     root: ExprId,
-    variant_syms: &FastHashSet<SymId>,
+    syms: ParseSyms<'_>,
     step_env: &FastHashMap<SymId, StepVal>,
 ) -> Option<Vec<GuardedVal>> {
     let mut out = Vec::new();
@@ -349,7 +364,7 @@ fn extract_expr_branches(
                 }
             }
             _ => {
-                let sv = parse_step_val(ast, interner, inner, variant_syms, step_env)?;
+                let sv = parse_step_val(ast, interner, inner, syms, step_env)?;
                 out.push(GuardedVal { conds, val: sv });
             }
         }

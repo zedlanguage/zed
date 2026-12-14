@@ -6,7 +6,15 @@
 
 import call_frame.{synthesize_call_frame};
 
-import inst_arm64.{ARM_LDP_D_OFF, ARM_LDP_OFF, ARM_LDP_POST, ArmInst, arm64_decode_word, arm64_encode_word};
+import inst_arm64.{
+  ARM_LDP_D_OFF,
+  ARM_LDP_OFF,
+  ARM_LDP_POST,
+  ARM_STP_OFF,
+  ArmInst,
+  arm64_decode_word,
+  arm64_encode_word,
+};
 
 import inst_x64.{X64_XORPS_RR, x64_decode_inst};
 
@@ -133,7 +141,6 @@ reg_bug5_arm64_dwarf_cfi(_k: int) -> (int, int, int, int, int, int) {
     },
   }
 } test { 0 -> (DW_CFA_DEF_CFA, 160, 1, 5, 72, 3) }
-
 local check_cryptosafe_tid(tid: int) -> (bool, int) = match abi_spec_for_target(tid) {
   #invalidTarget -> (false, -1),
   spec -> {
@@ -189,3 +196,28 @@ reg_bug7_win_arm64_odd_and_single_fp_seh(_k: int) -> (bool, int, int, int, bool,
     },
   }
 } test { 0 -> (true, 220, 208, 135, true, 7) }
+
+/// Regression test for Bug 7b: Windows ARM64 `RegF`, odd saves in reverse order, `save_fplr`, and `out_arg_bytes`.
+reg_bug7_win_arm64_unwind_and_out_args(_k: int) -> (int, int, bool, int, int, int, int) {
+  match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+    #invalidTarget -> (-1, -1, false, -1, -1, -1, -1),
+    spec -> {
+      f0 = synthesize_call_frame(spec, [19], [], 32, 0, false, false);
+      f8 = synthesize_call_frame(spec, [19], [8, 9, 10, 11, 12, 13, 14, 15], 32, 0, false, false);
+      f1 = synthesize_call_frame(spec, [19], [8], 32, 0, false, false);
+      f_odd = emit_win_arm64_seh(4096, 64, 8192, 4096, 3, 3, true);
+      f_out = synthesize_call_frame(spec, [19], [8, 9], 32, 32, false, false);
+      stp_off = match arm64_decode_word(read_u32_le(f_out.prologue_bytes, 4)) {
+        #decodeError -> -1,
+        ins -> if ins.op == ARM_STP_OFF then ins.imm else -2,
+      };
+      rf0 = bitAnd(shr(read_u32_le(f0.seh.pdata, 4), 13), 7);
+      rf8 = bitAnd(shr(read_u32_le(f8.seh.pdata, 4), 13), 7);
+      no_pack1 = !f1.seh.is_packed_arm64 && f8.seh.is_packed_arm64 && !f_out.seh.is_packed_arm64;
+      g4 = gi(f_odd.xdata, 4, -1);
+      g8 = gi(f_odd.xdata, 8, -1);
+      g13 = gi(f_odd.xdata, 13, -1);
+      (rf0, rf8, no_pack1, g4, g8, g13, stp_off)
+    },
+  }
+} test { 0 -> (0, 7, true, 220, 208, 64, 32) }

@@ -298,6 +298,7 @@ impl TaintBuilder<'_> {
                 }
             }
             Expr::For { body, .. } => stack.push(*body),
+            Expr::Remap(r) => stack.push(r.out_val),
             _ => {}
         }
     }

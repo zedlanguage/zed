@@ -280,6 +280,14 @@ local propagate_compound_env(b: TaintBuilder, cenv: ClosureEnvMap, eid: ExprId, 
   #block(blk) -> propagate_block_env(b, cenv, eid, blk.stmts, blk.tail),
   #tuple(xs) -> propagate_list_env(b, cenv, eid, xs),
   #array(xs) -> propagate_list_env(b, cenv, eid, xs),
+  #for(fx) -> {
+    (c1, a1) = cenv_copy_expr_to_expr(cenv, b.env_arena, fx.body, eid);
+    (b with { env_arena = a1 }, c1)
+  },
+  #remap(r) -> {
+    (c1, a1) = cenv_copy_expr_to_expr(cenv, b.env_arena, r.out_val, eid);
+    (b with { env_arena = a1 }, c1)
+  },
   #record(fs) -> propagate_record_env(b, cenv, eid, fs),
   _ -> (b, cenv),
 };
