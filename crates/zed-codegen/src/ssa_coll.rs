@@ -161,7 +161,13 @@ pub(crate) fn emit_tuple_get<M: Module>(
 
     let et = fl.builder.ins().load(types::I64, mf, tp, off);
     let ep = fl.builder.ins().load(types::I64, mf, tp, off + 8);
-    crate::ssa_stack_fast::emit_tuple_elem_inc_rc(fl, mf, et, ep, merge_blk);
+    if fl.mctx.ext.o15b.active_borrowed_tuple_get {
+        fl.builder
+            .ins()
+            .jump(merge_blk, &[BlockArg::Value(et), BlockArg::Value(ep)]);
+    } else {
+        crate::ssa_stack_fast::emit_tuple_elem_inc_rc(fl, mf, et, ep, merge_blk);
+    }
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);

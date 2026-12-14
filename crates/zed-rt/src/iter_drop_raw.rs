@@ -398,3 +398,111 @@ pub(crate) fn dec_header_mut_raw(
     }
     Ok(Some((tag, layout)))
 }
+
+/// Fast-path drop for a uniquely owned 2-element `ObjTag::Tuple` whose children are
+/// either scalars or non-atomic heap objects with `rc >= 2` (so neither child dies).
+/// Returns `true` when `ptr` has been unlinked from its children and is ready to recycle.
+#[inline]
+pub(crate) fn try_drop_shallow_tuple2_raw(ptr: NonNull<RcHeader>) -> bool {
+    #[expect(
+        unsafe_code,
+        reason = "reading RcHeader and two trailing Word slots of a uniquely owned Tuple(2)"
+    )]
+    // SAFETY: `ptr` is a valid live heap object owned by the caller's `&mut RtHeap`.
+    unsafe {
+        let hdr = ptr.as_ref();
+        if hdr.tag != ObjTag::Tuple || hdr.len != 2 || hdr.cap != 2 {
+            return false;
+        }
+        let rc = hdr.refcount.load(Ordering::Relaxed);
+        if rc != 1 {
+            return false;
+        }
+        let base = ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<Word>();
+        let w0 = base.read();
+        let w1 = base.add(1).read();
+        let p0 = opt_ptr_fast(w0);
+        let p1 = opt_ptr_fast(w1);
+        let rc0 = match p0 {
+            Some(c) => {
+                let r = c.as_ref().refcount.load(Ordering::Relaxed);
+                if r < 2 || crate::heap_atomic::rc_is_atomic(r) {
+                    return false;
+                }
+                r
+            }
+            None => 0,
+        };
+        let rc1 = match p1 {
+            Some(c) => {
+                let r = c.as_ref().refcount.load(Ordering::Relaxed);
+                let min_r = if p0 == p1 { 3 } else { 2 };
+                if r < min_r || crate::heap_atomic::rc_is_atomic(r) {
+                    return false;
+                }
+                r
+            }
+            None => 0,
+        };
+        if let Some(c0) = p0 {
+            c0.as_ref().refcount.store(rc0 - 1, Ordering::Relaxed);
+        }
+        if let Some(c1) = p1 {
+            let cur = if p0 == p1 { rc0 - 1 } else { rc1 };
+            c1.as_ref().refcount.store(cur - 1, Ordering::Relaxed);
+        }
+        true
+    }
+}
+
+#[inline]
+fn opt_ptr_fast(w: Word) -> Option<NonNull<RcHeader>> {
+    if w.tag() != crate::word::tag::HEAP_PTR {
+        return None;
+    }
+    NonNull::new(w.payload() as usize as *mut RcHeader)
+}
+
+impl crate::heap::RtHeap {
+    pub(crate) fn try_drop_shallow_tuple2(
+        &mut self,
+        ptr: NonNull<RcHeader>,
+        telemetry: &mut crate::iter_drop::DropTelemetry,
+    ) -> bool {
+        const TUPLE2_BYTES: usize = crate::heap_raw::HEADER_SIZE + 2 * std::mem::size_of::<Word>();
+        const TUPLE2_FREE_CAP: usize = 524_288;
+        if self.tuple2_free.len() >= TUPLE2_FREE_CAP || !try_drop_shallow_tuple2_raw(ptr) {
+            return false;
+        }
+        self.record_direct_free(TUPLE2_BYTES as u64);
+        self.tuple2_free.push_dead(ptr);
+        telemetry.freed_objects += 1;
+        telemetry.freed_bytes += TUPLE2_BYTES as u64;
+        true
+    }
+}
+
+#[cfg(test)]
+mod o15b_shallow_tuple2_tests {
+    use crate::{OwnedWord, RtHeap};
+
+    #[test]
+    fn shallow_tuple2_fast_drop_covers_scalar_shared_same_and_unique_children() {
+        let mut h = RtHeap::new();
+        let t_sc = h
+            .alloc_tuple_owned(&[&OwnedWord::int(1), &OwnedWord::int(2)])
+            .expect("sc");
+        h.release(t_sc).expect("drop sc");
+        let a = h.alloc_tuple_owned(&[&OwnedWord::int(3)]).expect("a");
+        let b = h.alloc_tuple_owned(&[&OwnedWord::int(4)]).expect("b");
+        let t_sh = h.alloc_tuple_owned(&[&a, &b]).expect("sh");
+        h.release(t_sh).expect("drop sh");
+        let t_same = h.alloc_tuple_owned(&[&a, &a]).expect("same");
+        h.release(t_same).expect("drop same rc>=3");
+        h.release(b).expect("drop b");
+        let t_u = h.alloc_tuple_owned(&[&a, &OwnedWord::int(9)]).expect("u");
+        h.release(a).expect("drop a");
+        h.release(t_u).expect("drop u fallback");
+        assert_eq!(h.live_objects(), 0);
+    }
+}

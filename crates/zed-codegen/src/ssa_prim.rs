@@ -27,10 +27,12 @@ use crate::ssa_fast_div::{
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
-use crate::ssa_niche_pair::{emit_tuple_get_or_niched, emit_tuple_make_or_niched};
+use crate::ssa_niche_pair::emit_tuple_make_or_niched;
+use crate::ssa_o15b_fast as o15b;
 use crate::ssa_prim_boxed::try_emit_boxed_int_fast;
+use crate::ssa_prim_boxed_f64 as pf64;
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
-use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
+use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const};
 use crate::ssa_restitute::has_dismantle_take;
 use crate::ssa_rt_compile::try_emit_r7_prim;
 
@@ -198,9 +200,14 @@ pub fn emit_prim<M: Module>(
     Ok(match op {
         PrimOp::TupleMake => emit_tuple_make_or_niched(fl, inputs, opt.reuse_from, out_repr),
         PrimOp::ArrayMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, false),
-        PrimOp::TupleGet(idx) => {
-            emit_tuple_get_or_niched(fl, inputs, idx, out_repr, has_dismantle_take(fl, nid))
-        }
+        PrimOp::TupleGet(idx) => o15b::emit_tuple_get_borrowed(
+            fl,
+            nid,
+            inputs,
+            idx,
+            out_repr,
+            has_dismantle_take(fl, nid),
+        ),
         PrimOp::ArrayGet => emit_array_get(fl, inputs, out_repr, opt.elide_bounds),
         PrimOp::ArrayLen => emit_array_len(fl, inputs, out_repr),
         PrimOp::ArraySlice => emit_array_slice(fl, inputs, out_repr),
@@ -366,23 +373,33 @@ fn try_emit_unboxed_fast_path<M: Module>(
             let one = fl.builder.ins().iconst(types::I8, 1);
             Some(SsaVal::Bool(fl.builder.ins().bxor(*a, one)))
         }
-        [SsaVal::I64(a), SsaVal::I64(b)] => {
-            try_fast_i64_binop(fl, op, inputs, *a, *b, opt).or_else(|| boxed_int(fl))
-        }
+        [SsaVal::I64(a), SsaVal::I64(b)] => try_fast_i64_binop(fl, op, inputs, *a, *b, opt)
+            .or_else(|| pf64::try_emit_checked_i64_arith(fl, op, *a, *b))
+            .or_else(|| boxed_int(fl)),
         [SsaVal::Word(_, _)] if f32_flag == 0 => {
             crate::ssa_prim_f64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr)
         }
         [SsaVal::Word(ta, pa), SsaVal::Word(tb, pb)] => {
-            try_emit_small_word_eq(fl, op, *ta, *pa, *tb, *pb).or_else(|| {
-                crate::ssa_prim_f64::try_emit_boxed_word_pair(
-                    fl, op, inputs, vals[0], vals[1], out_repr, f32_flag,
-                )
-            })
+            try_emit_small_word_eq(fl, op, *ta, *pa, *tb, *pb)
+                .or_else(|| {
+                    (f32_flag == 0)
+                        .then(|| pf64::try_emit_word_or_f64_binop(fl, op, inputs, vals, out_repr))
+                        .flatten()
+                })
+                .or_else(|| {
+                    crate::ssa_prim_f64::try_emit_boxed_word_pair(
+                        fl, op, inputs, vals[0], vals[1], out_repr, f32_flag,
+                    )
+                })
         }
         [SsaVal::F64(_), SsaVal::Word(_, _)] | [SsaVal::Word(_, _), SsaVal::F64(_)]
             if f32_flag == 0 =>
         {
-            crate::ssa_prim_f64::try_emit_boxed_f64_fast(fl, op, inputs, vals[0], vals[1], out_repr)
+            pf64::try_emit_word_or_f64_binop(fl, op, inputs, vals, out_repr).or_else(|| {
+                crate::ssa_prim_f64::try_emit_boxed_f64_fast(
+                    fl, op, inputs, vals[0], vals[1], out_repr,
+                )
+            })
         }
         [SsaVal::I64(a), SsaVal::Word(_, _)] => {
             try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow).or_else(|| boxed_int(fl))
@@ -394,7 +411,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
         [_, SsaVal::I64(b)] => try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow),
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F32),
         [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F64),
-        [SsaVal::Bool(a), SsaVal::Bool(b)] => try_fast_bool_binop(fl, op, inputs, *a, *b),
+        [SsaVal::Bool(a), SsaVal::Bool(b)] => pf64::try_fast_bool_binop(fl, op, inputs, *a, *b),
         _ => None,
     }
 }
@@ -459,30 +476,4 @@ fn try_fast_float_binop<M: Module>(
         _ => return None,
     };
     Some(SsaVal::Bool(fl.builder.ins().fcmp(cc, a, b)))
-}
-
-fn try_fast_bool_binop<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    op: PrimOp,
-    inputs: &[ValueId],
-    a: Value,
-    b: Value,
-) -> Option<SsaVal> {
-    if let Some(v) = crate::ssa_range_opt::try_emit_range_check_fusion(fl, op, inputs) {
-        return Some(v);
-    }
-    let bdr = &mut fl.builder;
-    let cc = match op {
-        PrimOp::And => return Some(SsaVal::Bool(bdr.ins().band(a, b))),
-        PrimOp::Or => return Some(SsaVal::Bool(bdr.ins().bor(a, b))),
-        PrimOp::Xor => return Some(SsaVal::Bool(bdr.ins().bxor(a, b))),
-        PrimOp::Eq => IntCC::Equal,
-        PrimOp::Ne => IntCC::NotEqual,
-        PrimOp::Lt => IntCC::UnsignedLessThan,
-        PrimOp::Le => IntCC::UnsignedLessThanOrEqual,
-        PrimOp::Gt => IntCC::UnsignedGreaterThan,
-        PrimOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
-        _ => return None,
-    };
-    Some(SsaVal::Bool(bdr.ins().icmp(cc, a, b)))
 }

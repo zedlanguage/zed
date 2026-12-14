@@ -452,10 +452,11 @@ pub(crate) fn run_prepare_module<'a>(
     } else {
         None
     };
-    let (active_zir, active_rc, shake_remap) = match shaken {
+    let (mut active_zir, mut active_rc, shake_remap) = match shaken {
         Some((sz, src, stats)) => (Some(sz), Some(src), Some(stats.func_remap)),
         None => (None, None, None),
     };
+    crate::leaf_inline::maybe_inline_leaf_calls(allow_shake, zir, &mut active_zir, &mut active_rc)?;
     let cur_zir = active_zir.as_ref().unwrap_or(zir);
     let has_lambda = cur_zir
         .nodes

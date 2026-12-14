@@ -23,6 +23,7 @@ pub mod jit;
 mod jit_config;
 pub mod join_ops;
 mod keypath_ops;
+mod leaf_inline;
 #[cfg(test)]
 mod lib_tests;
 pub mod linalg;
@@ -157,6 +158,8 @@ pub mod ssa_memo;
 mod ssa_niche_pair;
 #[cfg(test)]
 mod ssa_o10_tests;
+mod ssa_o15b_fast;
+mod ssa_o15b_push;
 #[cfg(test)]
 mod ssa_o17_tests;
 #[cfg(test)]
@@ -167,6 +170,7 @@ mod ssa_persist_store;
 mod ssa_ports;
 pub mod ssa_prim;
 mod ssa_prim_boxed;
+mod ssa_prim_boxed_f64;
 mod ssa_prim_domain;
 mod ssa_prim_euclid;
 mod ssa_prim_f64;
@@ -489,3 +493,8 @@ pub(crate) fn invoke_simd_jit_6(
         entry(in0, in1, out0, out1, arg0, arg1)
     }
 }
+
+#[cfg(test)]
+mod wave_o15_cov_tests;
+#[cfg(test)]
+mod wave_o15_cov_tests_b;

@@ -15,7 +15,6 @@ use crate::proof_opts::NodeOptInfo;
 use crate::scalar_ret_lower as sr;
 use crate::ssa_ctrl_branch::{find_gamma_node, lower_gamma_selector};
 use crate::ssa_flat_header_licm::hoist_theta_flat_headers;
-use crate::ssa_loop_prealloc::prealloc_theta_builders;
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
 use crate::ssa_lower_ext::{emit_direct_call_or_fueled, emit_theta_branch_with_fuel};
 pub use crate::ssa_ports::emit_port_call;
@@ -156,7 +155,8 @@ pub fn emit_theta<M: Module>(
     let param_reprs: Vec<ValRepr> = body_params.iter().map(|&p| fl.mctx.opt.repr(p)).collect();
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
     let mut init_vals = fl.vals(inputs);
-    prealloc_theta_builders(fl, body, inputs, &body_params, &mut init_vals);
+    let fp_scope =
+        crate::ssa_o15b_push::setup_theta_prealloc(fl, body, inputs, &body_params, &mut init_vals);
     let licm_arr = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
     let mut licm = hoist_theta_flat_headers(fl, body, &body_params, inputs, &init_vals);
     let header_blk = fl.builder.create_block();
@@ -187,7 +187,7 @@ pub fn emit_theta<M: Module>(
         .map_or_else(|| lower_region(fl, body), Ok);
     fl.mctx.ext.theta_depth -= 1;
     licm.restore(fl);
-    fl.mctx.ext.active_frame_slots.flat_licm.restore(licm_arr);
+    crate::ssa_o15b_push::restore_theta_scopes(fl, licm_arr, fp_scope);
     let body_res = body_res?;
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;

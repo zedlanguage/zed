@@ -1,6 +1,5 @@
 //! Zero-allocation iterative teardown, amortized heartbeat retire queue, and
 //! `EXIT-nofree` / DAG-postorder resource finalization (`design/05-01 §2.9`).
-//!
 //! # Architecture
 //! - [`layout_on_cycle`] classifies strictly acyclic leaf tags (`BigInt`, `RopeLeaf`,
 //!   `BytesBuf`, `Range`) so they bypass the intrusive queue completely with zero overhead.
@@ -92,8 +91,7 @@ pub struct DropTelemetry {
     /// Maximum depth of the stack-allocated `DropQueue.outer` kind chain (`<= CYCLIC_TAG_COUNT`).
     pub max_outer_depth: u8,
 }
-
-const TUPLE2_FREE_CAP: usize = 65_536;
+const TUPLE2_FREE_CAP: usize = 524_288;
 const TUPLE2_BYTES: usize = crate::heap_raw::HEADER_SIZE + 2 * std::mem::size_of::<Word>();
 trait DropBackend {
     fn dec_to_dead(&mut self, ptr: NonNull<RcHeader>) -> Result<Option<(ObjTag, Layout)>, RtError>;
@@ -383,6 +381,9 @@ impl RtHeap {
         if self.retire_quantum > 0 && !rc_is_atomic(Self::rc_load_raw(ptr)) {
             return self.retire_drop_word(word, telemetry);
         }
+        if self.try_drop_shallow_tuple2(ptr, telemetry) {
+            return Ok(());
+        }
         let mut backend = MutDropBackend(self);
         drop_root_ptr(&mut backend, ptr, telemetry)
     }
@@ -460,12 +461,10 @@ impl RtHeap {
         Ok(())
     }
 
-    /// Decrements the reference count of `word` via zero-allocation intrusive teardown
-    /// and returns detailed [`DropTelemetry`].
+    /// Decrements `word`'s RC via intrusive teardown and returns [`DropTelemetry`].
     ///
     /// # Safety
-    /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by
-    /// `self` with one owned reference count transferred to this call.
+    /// If `word.is_heap_ptr()`, it must point to a live [`RcHeader`] from `self` with an owned RC.
     #[expect(
         unsafe_code,
         reason = "public unsafe-contract raw-Word drop entrypoint returning DropTelemetry"
@@ -476,8 +475,7 @@ impl RtHeap {
         Ok(telemetry)
     }
 
-    /// Atomically decrements the reference count of `word` via zero-allocation intrusive
-    /// teardown and returns detailed [`DropTelemetry`].
+    /// Atomically decrements `word`'s RC via intrusive teardown and returns [`DropTelemetry`].
     ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by

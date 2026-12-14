@@ -471,13 +471,19 @@ pub(crate) fn emit_array_push_fast<M: Module>(
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     };
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
-    guard_heap_pre(&mut fl.builder, at, None, slow_blk);
-    guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
     let mf = MachMemFlags::trusted();
-    let len = fl.builder.ins().uload32(mf, ap, FLAT_LEN_OFF);
-    let cap = fl.builder.ins().uload32(mf, ap, FLAT_CAP_OFF);
-    let has_cap = fl.builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
-    guard_step(&mut fl.builder, has_cap, slow_blk);
+    let len =
+        if let Some(l) = crate::ssa_o15b_push::try_fast_push_len(fl, inputs, elem, ap, slow_blk) {
+            l
+        } else {
+            guard_heap_pre(&mut fl.builder, at, None, slow_blk);
+            guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
+            let l = fl.builder.ins().uload32(mf, ap, FLAT_LEN_OFF);
+            let cap = fl.builder.ins().uload32(mf, ap, FLAT_CAP_OFF);
+            let has_cap = fl.builder.ins().icmp(IntCC::UnsignedLessThan, l, cap);
+            guard_step(&mut fl.builder, has_cap, slow_blk);
+            l
+        };
     let off = fl.builder.ins().ishl_imm_s(len, 3);
     let ptr = fl.builder.ins().iadd(ap, off);
     emit_flat_elem_store(&mut fl.builder, ptr, elem);

@@ -42,6 +42,15 @@ pub(crate) struct FlatLicmScope {
     saved: Vec<(ValueId, Option<HoistedFlatArray>)>,
 }
 
+impl FlatLicmScope {
+    pub(crate) fn empty() -> Self {
+        Self { saved: Vec::new() }
+    }
+    pub(crate) fn from_saved(saved: Vec<(ValueId, Option<HoistedFlatArray>)>) -> Self {
+        Self { saved }
+    }
+}
+
 impl FlatLicmCache {
     /// Looks up a hoisted descriptor matching `vid` and the requested element `out_repr`.
     #[must_use]
@@ -59,6 +68,14 @@ impl FlatLicmCache {
         self.entries
             .get(&vid)
             .is_some_and(|e| e.want_tag == want_tag)
+    }
+
+    pub(crate) fn insert_entry(
+        &mut self,
+        vid: ValueId,
+        entry: HoistedFlatArray,
+    ) -> Option<HoistedFlatArray> {
+        self.entries.insert(vid, entry)
     }
 
     pub(crate) fn clear(&mut self) {

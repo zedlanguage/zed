@@ -55,6 +55,7 @@ pub(crate) struct LowerExtState {
     pub(crate) theta_depth: u32,
     pub(crate) scalar: sr::ScalarRetState,
     pub(crate) hoisted_flat_vecs: crate::ssa_flat_header_licm::HoistedFlatTable,
+    pub(crate) o15b: crate::ssa_o15b_fast::O15bLowerState,
 }
 
 impl LowerExtState {
@@ -91,6 +92,7 @@ impl LowerExtState {
         (self.active_fuel, self.active_func_id, self.active_memo) = (None, None, None);
         self.active_frame_slots.clear();
         self.scalar.clear();
+        self.o15b.clear();
     }
 
     pub(crate) fn prepare_root(
@@ -383,6 +385,7 @@ pub(crate) fn build_top_func_ir<M: Module>(
         );
     }
     let borrowed_meta = mctx.ext.tail_borrow.borrowed_of(meta.zir_id).to_vec();
+    mctx.ext.o15b.init_borrowed(mctx.zir, meta.body, mctx.rc);
     let tail_loop = enter_tail_loop_header(
         &mut builder,
         mctx.zir,
@@ -394,6 +397,7 @@ pub(crate) fn build_top_func_ir<M: Module>(
         &borrowed_meta,
         tail_borrow_mask,
         needs_stack_guard,
+        &mut mctx.ext.active_frame_slots.flat_licm,
     )?;
     mctx.ext
         .active_frame_slots
@@ -485,15 +489,4 @@ pub(crate) fn extract_compiled_debug(
     })
 }
 
-pub(crate) const fn is_compound_node(kind: zed_zir::NodeKind) -> bool {
-    use zed_zir::NodeKind as K;
-    matches!(
-        kind,
-        K::Gamma { .. }
-            | K::Theta { .. }
-            | K::ElseHandle { .. }
-            | K::ParBool { .. }
-            | K::ParFork { .. }
-            | K::DagSchedule { .. }
-    )
-}
+pub(crate) use crate::ssa_o15b_fast::is_compound_node;

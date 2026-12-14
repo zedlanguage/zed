@@ -151,6 +151,7 @@ pub(crate) fn enter_tail_loop_header(
     borrowed_meta: &[(usize, ValueId)],
     tail_borrow_mask: Option<Value>,
     needs_stack_guard: bool,
+    flat_licm: &mut crate::ssa_flat_licm::FlatLicmCache,
 ) -> Result<Option<TailLoopState>, CodegenError> {
     if tail_plan.is_empty() && tail_borrow_mask.is_none() {
         return Ok(None);
@@ -172,7 +173,6 @@ pub(crate) fn enter_tail_loop_header(
             needs_stack_guard,
         )));
     }
-
     let param_reprs: Vec<ValRepr> = param_vids.iter().map(|&p| opt.repr(p)).collect();
     let carried_indices = crate::ssa_restitute_ops::compute_self_tail_carried_params(
         zir,
@@ -190,6 +190,13 @@ pub(crate) fn enter_tail_loop_header(
         init_vals.push(SsaVal::Bool(flag));
     }
 
+    let _ = crate::ssa_o15b_fast::hoist_self_tail_flat_headers(
+        builder,
+        (zir, opt, body_rid),
+        (param_vids, &carried_indices),
+        val_map,
+        flat_licm,
+    );
     let header_blk = builder.create_block();
     append_merge_params(builder, header_blk, &header_reprs);
     jump_with_results(builder, header_blk, &init_vals, &header_reprs);
@@ -487,12 +494,4 @@ pub(crate) fn define_top_function<M: Module>(
     )?;
     finish_top_func_define(mctx, meta, fuel_worker, tail_count, &mut ctx, fb_ctx)
 }
-
-/// Returns `true` iff `reprs` is a single boxed word (or niched pointer) plus zero or more
-/// trailing zero-register `UnboxedUnit` phantom state tokens.
-pub(crate) fn is_single_boxed_word_return(reprs: &[ValRepr]) -> bool {
-    matches!(
-        reprs.first(),
-        Some(ValRepr::BoxedWord | ValRepr::NichedPtr(_))
-    ) && reprs[1..].iter().all(|&r| r == ValRepr::UnboxedUnit)
-}
+pub(crate) use crate::ssa_o15b_fast::is_single_boxed_word_return;

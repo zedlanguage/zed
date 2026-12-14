@@ -201,7 +201,9 @@ pub(crate) fn emit_rc_ops<M: Module>(
 ) {
     for &op in ops {
         match op {
-            _ if crate::scalar_ret_lower::is_scalar_pair_rc_op(fl, op) => {}
+            _ if crate::scalar_ret_lower::is_scalar_pair_rc_op(fl, op)
+                || matches!(op, RcOp::Drop(v) if fl.mctx.ext.o15b.borrowed_tuple_gets.contains(&v)) =>
+                {}
             RcOp::Dup(vid) => crate::ssa_niche_pair::emit_heap_or_niched_inc_rc(fl, vid),
             RcOp::Drop(vid) => emit_guarded_drop(fl, rid, vid),
             RcOp::DropResidual { agg, .. } => emit_unconditional_dec_rc(fl, agg),
