@@ -461,12 +461,10 @@ pub fn audit_shared_library_bytes(
     let mut fixed_os = BTreeSet::new();
     let mut weak_os = BTreeSet::new();
     for rec in &records {
-        if !rec.is_defined {
-            match rec.binding {
-                SymbolBinding::Global => drop(fixed_os.insert(rec.name.clone())),
-                SymbolBinding::Weak => drop(weak_os.insert(rec.name.clone())),
-                _ => {}
-            }
+        if !rec.is_defined && rec.binding == SymbolBinding::Global {
+            fixed_os.insert(rec.name.clone());
+        } else if !rec.is_defined && rec.binding == SymbolBinding::Weak {
+            weak_os.insert(rec.name.clone());
         }
     }
     let policy = SealedBoundaryPolicy {
