@@ -169,7 +169,7 @@ fn extract_body_covers_all_ops_else_seq_gamma_extras_and_dp_taint() {
             }],
             None,
             &[fps[0], im1_sub],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("en");
@@ -204,7 +204,7 @@ fn extract_body_covers_all_ops_else_seq_gamma_extras_and_dp_taint() {
             &[],
             Some(ed2),
             &[fps[1], jm1],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("ed");
@@ -278,7 +278,14 @@ fn extract_body_covers_all_ops_else_seq_gamma_extras_and_dp_taint() {
         .expect("gt");
     b.set_region_results(gt, &[gtp[0]]).expect("gtr");
     let (_, gam_v) = b
-        .emit_gamma(body, c_true, &[v_up], &[gf, gt], &[int_f.clone()], sp())
+        .emit_gamma(
+            body,
+            c_true,
+            &[v_up],
+            &[gf, gt],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )
         .expect("gam");
 
     b.set_region_results(body, &[c_true, pi, pj, prev_r, cur_r])

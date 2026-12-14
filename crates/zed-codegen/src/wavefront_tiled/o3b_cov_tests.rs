@@ -382,4 +382,38 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
         source: None,
     });
     assert_eq!(detect_certified_wavefront_2d_thetas(&m_hyp2).len(), 1);
+    // Cover `emit_wavefront_tiled_kernels` with `bundle: Some(no_threads=true + explicit plan)` and certified fallback.
+    let isa = crate::host_isa(OptLevel::Speed).expect("isa");
+    let ob = cranelift_object::ObjectBuilder::new(
+        isa,
+        "o3b_bundle_cov",
+        cranelift_module::default_libcall_names(),
+    )
+    .expect("ob");
+    let mut om = cranelift_object::ObjectModule::new(ob);
+    let sched = plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]]).expect("sched");
+    let explicit_plan = WavefrontTiled2DPlan {
+        symbol: "zed_wf_explicit_cov".to_owned(),
+        schedule: sched,
+        body: None,
+        policy: WavefrontDispatchPolicy::SingleCore,
+        static_dims: Some((16, 16)),
+    };
+    let bundle = crate::BackendKernelBundle {
+        no_threads: true,
+        wavefront_tiled_plans: vec![explicit_plan],
+        ..crate::BackendKernelBundle::default()
+    };
+    let opt2 = analyze_module_opts(&m_hyp2, &rc, true);
+    let (cert_n, lowered_n, _) = emit_wavefront_tiled_kernels(
+        &m_hyp2,
+        &opt2,
+        &mut om,
+        None,
+        crate::TargetKind::NativeX86_64,
+        Some(&bundle),
+    )
+    .expect("emit bundle");
+    assert_eq!(cert_n, 1);
+    assert!(lowered_n >= 2);
 }
