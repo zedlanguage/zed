@@ -43,7 +43,7 @@ pwn_trav: (i64) -> i64;
 ok_abs: (i64) -> i64;
 
 @foreign("/usr/lib/libm.so.6", "bounded")
-ok_ref: (i64) -> i64[0..10] | #rangeErr;
+ok_ref: (i64) -> i64[0..10] | #ffiRangeError;
 
 @foreign("c", "bad_sig")
 bad_not_arrow: i64;

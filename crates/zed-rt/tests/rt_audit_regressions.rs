@@ -305,7 +305,7 @@ fn ffi_candidate_library_paths_reject_relative_slashes_traversal_and_untrusted_s
 #[test]
 fn ffi_desc_refinement_and_port_cap_manifest_protection_coverage() -> TestRes {
     use zed_rt::ffi_runtime_desc::{check_ffi_ret_refinement, decode_ffi_desc};
-    use zed_rt::{PortCaps, PortError, PortHost, StdPortHost};
+    use zed_rt::{PortCaps, PortError, RtPortHost, StdPortHost};
 
     // 1. `decode_ffi_desc` with ret_refinement (`flags = 8`), truncated & valid + all prim arms.
     let mut raw = Vec::new();
@@ -348,24 +348,28 @@ fn ffi_desc_refinement_and_port_cap_manifest_protection_coverage() -> TestRes {
     let manifest_p = tmp.join("zed.manifest");
     let manifest_s = manifest_p.to_string_lossy().into_owned();
     let new_file_s = tmp.join("fresh.txt").to_string_lossy().into_owned();
-    let mut dir_caps = PortCaps::deny_all();
-    dir_caps.allow_write(&dir_s);
-    dir_caps.allow_write(&tmp.join("nonexistent_grant.txt").to_string_lossy());
-    dir_caps.allow_write("bare_file_grant.txt");
+    let dir_caps = PortCaps::deny_all()
+        .allow_write(&dir_s)
+        .map_err(|e| format!("{e:?}"))?
+        .allow_write(&tmp.join("nonexistent_grant.txt").to_string_lossy())
+        .map_err(|e| format!("{e:?}"))?
+        .allow_write("bare_file_grant.txt")
+        .map_err(|e| format!("{e:?}"))?;
     assert!(matches!(
-        dir_caps.check_write(&manifest_s),
+        dir_caps.check_write_path(&manifest_s),
         Err(PortError::PermissionDenied { .. })
     ));
     let mut host = StdPortHost::new(dir_caps);
-    assert!(host.fs_write(&new_file_s, b"ok").is_ok());
-    assert!(host.fs_write(&new_file_s, b"ok2").is_ok());
-    assert!(host.fs_write(&manifest_s, b"no").is_err());
+    assert!(host.file_write(&new_file_s, b"ok").is_ok());
+    assert!(host.file_write(&new_file_s, b"ok2").is_ok());
+    assert!(host.file_write(&manifest_s, b"no").is_err());
 
-    let mut exact_caps = PortCaps::deny_all();
-    exact_caps.allow_write(&manifest_s);
+    let exact_caps = PortCaps::deny_all()
+        .allow_write(&manifest_s)
+        .map_err(|e| format!("{e:?}"))?;
     let mut exact_host = StdPortHost::new(exact_caps);
-    assert!(exact_host.fs_write(&manifest_s, b"explicit").is_ok());
-    assert!(exact_host.fs_write(&manifest_s, b"explicit2").is_ok());
+    assert!(exact_host.file_write(&manifest_s, b"explicit").is_ok());
+    assert!(exact_host.file_write(&manifest_s, b"explicit2").is_ok());
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
