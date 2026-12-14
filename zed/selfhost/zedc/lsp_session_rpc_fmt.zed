@@ -69,11 +69,9 @@ local fmt_byte_to_utf16_pos(src: Utf8String, byte_off: int) -> (int, int) {
     if b == 10 {
       ln' = ln + 1;
       u16' = 0;
-    } else if b == 13 {
-      u16' = u16;
     } else if b >= 240 {
       u16' = u16 + 2;
-    } else if b < 128 || b >= 192 {
+    } else if b != 13 && (b < 128 || b >= 192) {
       u16' = u16 + 1;
     };
     i' = i + 1;

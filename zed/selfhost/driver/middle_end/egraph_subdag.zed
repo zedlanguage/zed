@@ -3,7 +3,7 @@
 //!
 //! Mirrors: crates/zed-driver/src/middle_end/egraph_subdag.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
-import zir.ir.{Region, ZirModule, zir_node_at};
+import zir.ir.{Region, ZirModule};
 
 import zir.ir_ids.{FuncId};
 
@@ -88,7 +88,7 @@ region_has_ac_op(module: ZirModule, region: Region) -> bool = loop i {
   nid_opt = region.nodes[i] else #outOfBounds -> #none;
   found' = match nid_opt {
     #none -> false,
-    nid -> match zir_node_at(module, nid) {
+    nid -> match module.nodes[nid] else #outOfBounds -> #none {
       #none -> false,
       node -> match node.kind { #prim(op) -> is_ac_prim_op(op), _ -> false },
     },
