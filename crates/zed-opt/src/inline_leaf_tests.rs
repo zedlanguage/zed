@@ -322,7 +322,7 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
     // Cover per-caller MAX_INLINED_NODES_PER_FUNC budget cap + arity mismatch skip in collect_inline_sites.
     let (mut m_cap, _, _) = build_leaf(false, false)?;
     let caller_reg = m_cap.funcs.get(FuncId(1)).unwrap().body;
-    let call_nid0 = m_cap.regions.get(caller_reg).unwrap().nodes[1];
+    let call_nid0 = m_cap.regions.get(caller_reg).unwrap().nodes[0];
     for _ in 0..180 {
         m_cap
             .regions

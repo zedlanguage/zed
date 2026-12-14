@@ -413,6 +413,31 @@ fn wave_o17_middle_end_cryptosafe_and_error_paths() -> Res {
         && let Some(entry) = res.residual_module.entry
     {
         res.residual_module.cryptosafe_funcs.push(entry);
+        let dead_v = res
+            .residual_module
+            .values
+            .iter_enumerated()
+            .next()
+            .map(|(v, _)| v);
+        if let Some(v) = dead_v {
+            res.residual_module.ddg_ranks.push(zed_zir::ValueDdgRank {
+                value: v,
+                version_rank: zed_zir::VersionRank::new(0, 1),
+                edge_rank: zed_zir::DdgEdgeRank::Tier1Static,
+                source: None,
+            });
+        }
+        res.residual_module.ad_sites.push(zed_zir::ZirAdSite {
+            func: entry,
+            primal_func: entry,
+            kind: zed_zir::ZirAdKind::Jvp,
+            axis: 0,
+            use_reals: false,
+            kinks_zero: false,
+            checkpoints: None,
+            steps: None,
+            lowered: true,
+        });
     }
     let _ = zed_driver::middle_end::run_middle_end_with_certs(
         &mut cu_crypto.staged,

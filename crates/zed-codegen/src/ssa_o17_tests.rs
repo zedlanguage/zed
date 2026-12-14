@@ -486,6 +486,13 @@ fn ssa_prim_covers_invalid_arity_and_boxed_opcodes() -> TestRes {
     let tup = pack_tuple(&mut b, r, &outs)?;
     b.set_region_results(r, &[tup])?;
     assert!(!lower_both(b, true)?.is_empty());
-
+    for bad in [
+        PrimOp::CastToStr,
+        PrimOp::DbspApply,
+        PrimOp::KeypathOriginShow,
+        PrimOp::GrammarSerialize,
+    ] {
+        assert!(crate::ssa_prim::prim_opcode(bad).is_err());
+    }
     Ok(())
 }
