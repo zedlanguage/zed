@@ -15,7 +15,7 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-use zed_codegen::{OptLevel, dump_module_clif};
+use zed_codegen::{EmitKind, InspectConfig, OptLevel, dump_module_clif, inspect_module_codegen};
 use zed_driver::{
     CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source, run_jit,
     verify_differential,
@@ -87,13 +87,40 @@ main() -> int =
         OptLevel::Speed,
         true,
     )?;
+    let inspected = inspect_module_codegen(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        unit.atoms,
+        Some(&unit.interner),
+        InspectConfig {
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+            emit: EmitKind::Clif,
+        },
+    )?;
+    let div_clif = &inspected
+        .iter()
+        .find(|f| f.name == "pow2_div")
+        .ok_or("missing pow2_div CLIF")?
+        .clif;
+    let mod_clif = &inspected
+        .iter()
+        .find(|f| f.name == "pow2_mod")
+        .ok_or("missing pow2_mod CLIF")?
+        .clif;
     assert!(
-        clif.contains("sshr.i64"),
-        "expected sshr_imm for power-of-two Euclidean div in CLIF:\n{clif}"
+        clif.contains("sshr")
+            && div_clif.contains("sshr")
+            && !div_clif.contains("sdiv")
+            && !div_clif.contains("udiv"),
+        "expected sshr_imm (zero sdiv/udiv) for power-of-two Euclidean div in CLIF:\n{clif}"
     );
     assert!(
-        clif.contains("band.i64"),
-        "expected band_imm for power-of-two Euclidean mod in CLIF:\n{clif}"
+        clif.contains("band")
+            && mod_clif.contains("band")
+            && !mod_clif.contains("srem")
+            && !mod_clif.contains("urem"),
+        "expected band_imm (zero srem/urem) for power-of-two Euclidean mod in CLIF:\n{clif}"
     );
     assert_4way("w9_pow2_euclid", src, "int:37184")
 }
