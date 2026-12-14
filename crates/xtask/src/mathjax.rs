@@ -11,11 +11,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Summary returned when all Markdown files pass MathJax validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::mathjax_gfm::{
+    check_gfm_backtick_inline, check_gfm_dollar_display, check_gfm_plain_inline,
+    validate_markdown_tables,
+};
+
+/// Summary returned when all Markdown files pass MathJax and GFM table validation.
+#[derive(Debug)]
 pub(crate) struct MathjaxSummary {
     pub(crate) files_checked: usize,
     pub(crate) expressions_checked: usize,
+    pub(crate) tables_checked: usize,
 }
 
 fn collect_md_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -29,25 +35,6 @@ fn collect_md_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn has_gfm_backslash_escape(expr: &str) -> bool {
-    let bytes = expr.as_bytes();
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\\' {
-            if matches!(
-                bytes[i + 1],
-                b'_' | b'&' | b';' | b'{' | b'}' | b'\\' | b'|' | b'*' | b'[' | b']'
-            ) {
-                return true;
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    false
 }
 
 fn check_text_cmd_arg(label: &str, line: usize, src: &str, pos: usize) -> Result<usize, String> {
@@ -206,73 +193,6 @@ fn parse_env_arg<'a>(
     Ok((env, pos + close + 2))
 }
 
-fn check_gfm_plain_inline(
-    label: &str,
-    ln: usize,
-    line: &str,
-    open_idx: usize,
-    close_idx: usize,
-    is_table: bool,
-) -> Result<(), String> {
-    let expr = &line[open_idx + 1..close_idx];
-    if expr.starts_with(' ') || expr.ends_with(' ') {
-        return Err(format!(
-            "{label}:{ln}: leading/trailing space inside plain `$...$` breaks GitHub MathJax"
-        ));
-    }
-    let prev = line[..open_idx].chars().next_back().unwrap_or(' ');
-    let next = line[close_idx + 1..].chars().next().unwrap_or(' ');
-    if prev.is_alphanumeric() || next.is_alphanumeric() {
-        return Err(format!(
-            "{label}:{ln}: plain `$...$` glued to alphanumeric `{prev}`/`{next}` breaks GitHub"
-        ));
-    }
-    if prev == '(' || next == ')' {
-        return Err(format!(
-            "{label}:{ln}: plain `$...$` inside `(...)` breaks GitHub MathJax (use backtick math)"
-        ));
-    }
-    if expr.contains(['_', '*', '<', '>', '&', '~']) || has_gfm_backslash_escape(expr) {
-        return Err(format!(
-            "{label}:{ln}: GFM-sensitive punctuation/escape in plain `$...$` (use backtick math)"
-        ));
-    }
-    if is_table && expr.contains('|') {
-        return Err(format!(
-            "{label}:{ln}: raw `|` inside table-row inline math splits GFM cell (use `\\vert`)"
-        ));
-    }
-    Ok(())
-}
-
-fn check_gfm_backtick_inline(
-    label: &str,
-    ln: usize,
-    expr: &str,
-    is_table: bool,
-) -> Result<(), String> {
-    if expr.contains(['<', '>', '&']) {
-        return Err(format!(
-            "{label}:{ln}: raw `<`/`>`/`&` in backtick math double-escapes on GitHub (use `\\lt`)"
-        ));
-    }
-    if is_table && expr.contains('|') {
-        return Err(format!(
-            "{label}:{ln}: raw `|` inside table-row inline math splits GFM cell (use `\\vert`)"
-        ));
-    }
-    Ok(())
-}
-
-fn check_gfm_dollar_display(label: &str, ln: usize, expr: &str) -> Result<(), String> {
-    if has_gfm_backslash_escape(expr) || expr.contains(['<', '>', '&']) {
-        return Err(format!(
-            "{label}:{ln}: `$$...$$` with escapes or `<`/`>`/`&` is mangled by GitHub (use ```math)"
-        ));
-    }
-    Ok(())
-}
-
 struct MdMathState {
     count: usize,
     in_code: bool,
@@ -356,8 +276,10 @@ impl MdMathState {
     }
 }
 
-/// Validates all math expressions in a single Markdown document, returning the count checked.
+/// Validates all math expressions and GFM tables in a single Markdown document,
+/// returning the number of math expressions checked.
 pub(crate) fn validate_markdown_mathjax(label: &str, text: &str) -> Result<usize, String> {
+    let _tables = validate_markdown_tables(label, text)?;
     let mut st = MdMathState::new();
     for (idx, line) in text.lines().enumerate() {
         let ln = idx + 1;
@@ -505,12 +427,12 @@ fn find_closing_dollar(bytes: &[u8], start: usize, is_double: bool) -> Option<us
     None
 }
 
-/// Validates MathJax expressions across every Markdown document in `root`.
+/// Validates MathJax expressions and Markdown tables across every `.md` file in `root`.
 pub(crate) fn check_repo_mathjax(root: &Path) -> Result<MathjaxSummary, String> {
     let mut files = Vec::new();
     collect_md_rec(root, &mut files)?;
     files.sort();
-    let mut expressions_checked = 0usize;
+    let (mut expressions_checked, mut tables_checked) = (0usize, 0usize);
     for path in &files {
         let rel = path
             .strip_prefix(root)
@@ -518,10 +440,12 @@ pub(crate) fn check_repo_mathjax(root: &Path) -> Result<MathjaxSummary, String> 
             .display()
             .to_string();
         let text = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", rel))?;
+        tables_checked += validate_markdown_tables(&rel, &text)?;
         expressions_checked += validate_markdown_mathjax(&rel, &text)?;
     }
     Ok(MathjaxSummary {
         files_checked: files.len(),
         expressions_checked,
+        tables_checked,
     })
 }

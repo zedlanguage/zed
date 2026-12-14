@@ -138,10 +138,77 @@ fn check_repo_mathjax_skips_build_dir_and_passes_workspace() {
     let summary = check_repo_mathjax(&dir).unwrap();
     assert_eq!(summary.files_checked, 1);
     assert_eq!(summary.expressions_checked, 1);
+    assert_eq!(summary.tables_checked, 0);
+    assert!(format!("{summary:?}").contains("tables_checked: 0"));
+    assert!(check_repo_mathjax(&dir.join("missing_subdir")).is_err());
+    let bad_dir = temp_dir("unreadable");
+    fs::write(bad_dir.join("bad_utf8.md"), [0xff_u8, 0xfe_u8]).unwrap();
+    assert!(check_repo_mathjax(&bad_dir).is_err());
+    let _ = fs::remove_dir_all(&bad_dir);
 
     let _ = fs::remove_dir_all(&dir);
 
     let ws_summary = check_repo_mathjax(&super::workspace_root()).unwrap();
     assert!(ws_summary.files_checked >= 50);
     assert!(ws_summary.expressions_checked >= 500);
+    assert!(ws_summary.tables_checked >= 20);
+}
+
+#[test]
+fn validates_gfm_tables_and_rejects_unescaped_pipes_and_column_mismatches() {
+    let valid = concat!(
+        "| Col A | Col B | Col C |\n",
+        "| :--- | :---: | ---: |\n",
+        "| `a \\| b` | `x \\|\\| y` | `&&&`/`\\|\\|\\|` |\n",
+        "| plain \\\\ | `ok` | trailing \\| |\n",
+        "\n",
+        "> | Quoted A | Quoted B |\n",
+        "> | --- | --- |\n",
+        "> | `T \\| #err` | ok |\n",
+        "\n",
+        "```zed\n| not | a | table | row |\n| --- |\n```\n",
+        "~~~\n| also | ignored |\n| --- | --- |\n| one |\n~~~\n",
+    );
+    assert_eq!(validate_markdown_mathjax("ok_tbl.md", valid).unwrap(), 0);
+
+    for (md, needle) in [
+        (
+            "| A | B |\n| --- | --- |\n| `T | #atom` | ok |\n",
+            "expected 2",
+        ),
+        (
+            "| A | B |\n| --- | --- |\n| `&&&`/`|||` | ok |\n",
+            "expected 2",
+        ),
+        (
+            "| A | B | C |\n| --- | --- | --- |\n| plain \\\\| split | ok | cell |\n",
+            "has 4 columns, expected 3",
+        ),
+        (
+            "| A | B | C |\n| --- | --- | --- |\n| only | two |\n",
+            "has 2 columns, expected 3",
+        ),
+        (
+            "| A | B | C |\n| --- | --- |\n| 1 | 2 |\n",
+            "header has 3 columns, delimiter has 2",
+        ),
+        (
+            "| `A | B` | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n",
+            "unescaped `|` inside inline code span in markdown table header",
+        ),
+        (
+            "| A | B | C |\n| --- | --- | --- |\n| `x | y` | only_two |\n",
+            "unescaped `|` inside inline code span in markdown table row",
+        ),
+        (
+            "> | A | B |\n> | --- | --- |\n> | bad | pipe | extra |\n",
+            "has 3 columns, expected 2",
+        ),
+    ] {
+        let err = validate_markdown_mathjax("bad_tbl.md", md).unwrap_err();
+        assert!(
+            err.contains(needle),
+            "expected `{needle}` in `{err}` for `{md}`"
+        );
+    }
 }

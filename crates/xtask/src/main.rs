@@ -22,6 +22,7 @@ mod hygiene_prose;
 mod lean_gate;
 mod lean_gate_sha256;
 mod mathjax;
+mod mathjax_gfm;
 mod plan_dag;
 mod plan_dag_validate;
 
@@ -62,8 +63,11 @@ pub(crate) enum Task {
     CheckLeanGate,
     /// Regenerate `verify/lean/baseline.lock` from `verify/lean/ZedVerify.lean` after audited proof updates.
     UpdateLeanBaseline,
-    /// Validate all Markdown inline/display MathJax expressions across the repository.
-    CheckMathjax,
+    /// Validate all Markdown inline/display MathJax expressions and GFM tables.
+    CheckMathjax {
+        /// Optional root directory to scan (defaults to the workspace root).
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -399,11 +403,13 @@ pub(crate) fn run_task_with(
                 b.combined_sha256
             );
         }
-        Task::CheckMathjax => {
-            let summary = mathjax::check_repo_mathjax(root).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Task::CheckMathjax { dir } => {
+            let target = dir.as_deref().unwrap_or(root);
+            let summary =
+                mathjax::check_repo_mathjax(target).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!(
-                "xtask check-mathjax OK (files={}, expressions={})",
-                summary.files_checked, summary.expressions_checked
+                "xtask check-mathjax OK (files={}, expressions={}, tables={})",
+                summary.files_checked, summary.expressions_checked, summary.tables_checked
             );
         }
     }
