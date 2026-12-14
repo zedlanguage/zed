@@ -280,6 +280,10 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
         ret_must_consume: false,
         release_symbol: None,
         lost_atom: u32::MAX,
+        signal_atom: u32::MAX,
+        exit_atom: u32::MAX,
+        none_atom: u32::MAX,
+        ret_refinement: None,
     });
     assert!(leaf_inline_cost(&m3, FuncId(0)).is_some());
     let lbody = m3.funcs.get(FuncId(0)).unwrap().body;

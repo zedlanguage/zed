@@ -392,7 +392,7 @@ fn run_unsupported_table_path(
     interner: &Interner,
     table: &'static str,
     level: MiddleEndLevel,
-    mut early_opt: Option<ZirModule>,
+    early_opt: Option<ZirModule>,
     mut report: MiddleEndReport,
 ) -> Result<MiddleEndOutput, DriverError> {
     if table == "cryptosafe_funcs" {
@@ -401,18 +401,6 @@ fn run_unsupported_table_path(
         report.strategy_digest = fast.strategy_digest;
         report.codegen_strategy_digest = fast.codegen_strategy_digest;
         report.proof_unlocks = fast.catalog_unlocks;
-    } else if level == MiddleEndLevel::Release && module.ddg_ranks.is_empty() {
-        let had_early = early_opt.is_some();
-        let mut opt = early_opt.take().unwrap_or_else(|| module.clone());
-        let fp = apply_fold_plans(&mut opt, Determinism::BitIdentical)?;
-        report.fold_plans = fp.total_plans;
-        let il = zed_opt::inline_small_leaf_calls(&mut opt);
-        let (gr, tl) = zed_opt::run_wave_o8_passes(&mut opt);
-        let (g, t) = (gr.facts_refined, tl.nodes_hoisted);
-        (report.gamma_facts_refined, report.theta_licm_hoisted) = (g, t);
-        if had_early | fp.changed | ((il.calls_inlined | g | t) > 0) {
-            early_opt = Some(opt);
-        }
     }
     report.skipped = Some(table);
     let has_tier_meta = !module.cpu_tiers.is_empty()
