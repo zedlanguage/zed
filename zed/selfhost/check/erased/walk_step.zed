@@ -89,7 +89,7 @@ local push_remap_walk_tasks(
 ) -> [WalkTask] {
   elem_kind = match infer_receiver_kind(ast, idx, st, r.source) { #arrayOf(s) -> #struct(s), _ -> #none };
   w1 = stack.push(#popScope);
-  w2 = match r.reducer { #none -> w1, red -> w1.push(#expr(red, ctx, #none)) };
+  w2: [WalkTask] = match r.reducer { #none -> w1, red -> w1.push(#expr(red, ctx, #none)) };
   w3 = w2.push(#expr(r.out_val, ctx, #none));
   w4 = loop {
     initial i = r.out_keys.len - 1;
@@ -98,7 +98,10 @@ local push_remap_walk_tasks(
     w' = match r.out_keys[i] { #outOfBounds -> w, k -> w.push(#expr(k.expr, ctx, #none)) };
     i' = i - 1;
   }.w;
-  w5 = match r.val_binder.name { #none -> w4, sym -> w4.push(#bindLocal(sym, elem_kind, false, #knownPure)) };
+  w5: [WalkTask] = match r.val_binder.name {
+    #none -> w4,
+    sym -> w4.push(#bindLocal(sym, elem_kind, false, #knownPure)),
+  };
   w6 = loop {
     initial i = r.key_binders.len - 1;
     initial .w = w5;

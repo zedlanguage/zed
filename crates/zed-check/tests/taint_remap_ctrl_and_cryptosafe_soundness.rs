@@ -139,7 +139,7 @@ fn taint_remap_propagates_values_key_domains_reducers_and_closures() -> TestRes 
 sqlQuery(q: Utf8String) -> Utf8String = q;
 
 tainted_val_remap(m: Map(int, Utf8String) with taint(#untrusted)) -> Utf8String {
-    local r = m as k -> v into k -> v;
+    r = m as k -> v into k -> v;
     sqlQuery(r[0] else #notFound -> "SELECT 1")
 }
 
@@ -157,7 +157,7 @@ remap_via_tainted_reducer(m: Map(int, Utf8String)) -> Map(int, Utf8String) =
 clean_only_red(a: Utf8String with taint(#clean), b: Utf8String with taint(#clean)) -> Utf8String = a;
 
 remap_violates_reducer_param(u: Utf8String with taint(#untrusted)) -> Map(int, Utf8String) {
-    local m = { 1 -> u, 2 -> u };
+    m = { 1 -> u, 2 -> u };
     (m as _ -> v into 0 -> v >< clean_only_red) else #empty -> m
 }
 
@@ -204,7 +204,7 @@ fn taint_primed_state_under_tainted_branches_and_push_keys() -> TestRes {
 sqlQuery(q: Utf8String) -> Utf8String = q;
 
 leak_if_primed(sec: bool with taint(#untrusted)) -> Utf8String {
-    local r = loop i {
+    r = loop i {
         initial x = "SELECT 1";
         while i < 2;
         if sec {
@@ -222,7 +222,7 @@ leak_if_primed(sec: bool with taint(#untrusted)) -> Utf8String {
 sqlQuery(q: Utf8String) -> Utf8String = q;
 
 leak_match_guard_primed(tag: int, sec: bool with taint(#untrusted)) -> Utf8String {
-    local q = loop i {
+    q = loop i {
         initial x = "SELECT 1";
         while i < 2;
         match tag {
@@ -245,7 +245,7 @@ fallible_tainted(x: int with taint(#untrusted)) -> int | #fail = if x > 0 { x } 
 else_primed(u: int with taint(#untrusted)) -> int = loop i {
     initial x = 0;
     while i < 2;
-    local _ = fallible_tainted(u) else #fail -> {
+    _ = fallible_tainted(u) else #fail -> {
         x' = 1;
         0
     };
@@ -271,7 +271,7 @@ noop(x: int) -> int = x;
 
 clean_after_discarded_if(sec: bool with taint(#untrusted)) -> int {
     if sec {
-        local _ = noop(1);
+        _ = noop(1);
     };
     if false {
         return 99;
@@ -307,7 +307,7 @@ fn cryptosafe_detects_lambda_closures_custom_labels_primed_state_and_remap() {
     let lam_capture = r#"
 @cryptosafe
 leak_capture(tbl: [int], s: int[0..=7] with taint(#secret)) -> int {
-    local f = (x: int) -> s + x - x;
+    f = (x: int) -> s + x - x;
     tbl[f(0)] else #outOfBounds -> 0
 }
 "#;
@@ -316,8 +316,8 @@ leak_capture(tbl: [int], s: int[0..=7] with taint(#secret)) -> int {
     let lam_param_sink = r#"
 @cryptosafe
 leak_param_lambda(tbl: [int], s: int[0..=7] with taint(#secret)) -> int {
-    local bad = (k: int) -> (tbl[k] else #outOfBounds -> 0);
-    local inline_v = ((j: int) -> (tbl[j] else #outOfBounds -> 0))(0);
+    bad = (k: int) -> (tbl[k] else #outOfBounds -> 0);
+    inline_v = ((j: int) -> (tbl[j] else #outOfBounds -> 0))(0);
     bad(s) + inline_v
 }
 "#;
@@ -327,8 +327,8 @@ leak_param_lambda(tbl: [int], s: int[0..=7] with taint(#secret)) -> int {
     let lam_id_ok = r#"
 @cryptosafe
 reusable_id_ok(tbl: [int], s: int[0..=7] with taint(#secret)) -> int {
-    local id = (x: int[0..=7]) -> x;
-    local _ = id(s);
+    id = (x: int[0..=7]) -> x;
+    _ = id(s);
     tbl[id(0)] else #outOfBounds -> 0
 }
 "#;
@@ -377,7 +377,7 @@ leak_primed_loop_idx(tbl: [int], c: bool with taint(#secret)) -> int = loop i {
     if c {
         x' = 1;
     };
-    local _ = tbl[x] else #outOfBounds -> 0;
+    _ = tbl[x] else #outOfBounds -> 0;
 }.x;
 
 @cryptosafe
@@ -417,11 +417,11 @@ spin_helper(bound: int) -> int = loop i {
 
 @cryptosafe
 entry_all(tbl: [int], pos: int[0..=7] with taint(#secret), big: int with taint(#secret)) -> int {
-    local a = mid_forward(tbl:, pos:);
-    local kb = KeyBox(idx: pos);
-    local b = kb.read_table(tbl);
-    local c = unbounded_helper(big);
-    local d = spin_helper(pos);
+    a = mid_forward(tbl:, pos:);
+    kb = KeyBox(idx: pos);
+    b = kb.read_table(tbl);
+    c = unbounded_helper(big);
+    d = spin_helper(pos);
     a + b + c + d
 }
 "#;
