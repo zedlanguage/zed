@@ -26,7 +26,7 @@ import codegen.ffi_call.plan_types.{
   OwnedHandleReturn,
 };
 
-import codegen.s1_core.bytes_util.{push_u16_le, push_u32_le};
+import codegen.s1_core.bytes_util.{push_i64_le, push_u16_le, push_u32_le};
 
 import codegen.s1_core.clif_ir.{CodegenError};
 
@@ -55,7 +55,8 @@ encode_ffi_desc(imp: ZirForeignImport) -> #ok([int]) | #err(CodegenError) {
   } else {
     f0 = if imp.isolated then 1 else 0;
     f1 = if imp.ret_must_consume then bitOr(f0, 2) else f0;
-    flags = if imp.commutes_all then bitOr(f1, 4) else f1;
+    f2 = if imp.commutes_all then bitOr(f1, 4) else f1;
+    flags = match imp.ret_refinement { #some(_) -> bitOr(f2, 8), #none -> f2 };
     // "ZFFI" = [90, 70, 70, 73]
     h0 = [90, 70, 70, 73, flags, zir_ffi_prim_tag(imp.ret), imp.params.len, 0];
     h1 = push_u32_le(
@@ -77,7 +78,24 @@ encode_ffi_desc(imp: ZirForeignImport) -> #ok([int]) | #err(CodegenError) {
     rel = match imp.release_symbol { #some(r) -> r, #none -> "" };
     match push_u16_str(h3, imp.library) {
       #err(e) -> #err(e),
-      #ok(h4) -> match push_u16_str(h4, imp.symbol) { #err(e) -> #err(e), #ok(h5) -> push_u16_str(h5, rel) },
+      #ok(h4) -> match push_u16_str(h4, imp.symbol) {
+        #err(e) -> #err(e),
+        #ok(h5) -> match push_u16_str(h5, rel) {
+          #err(e) -> #err(e),
+          #ok(h6) -> match imp.ret_refinement {
+            #none -> #ok(h6),
+            #some(rr) -> {
+              rf0 = match rr.min { #some(_) -> 1, #none -> 0 };
+              rf1 = match rr.max { #some(_) -> bitOr(rf0, 2), #none -> rf0 };
+              rflags = if rr.non_empty then bitOr(rf1, 4) else rf1;
+              lo_v = match rr.min { #some(v) -> v, #none -> 0 };
+              hi_v = match rr.max { #some(v) -> v, #none -> 0 };
+              h7 = push_u32_le(push_i64_le(push_i64_le(h6.push(rflags), lo_v), hi_v), rr.fail_atom);
+              #ok(h7)
+            },
+          },
+        },
+      },
     }
   }
 }

@@ -327,6 +327,24 @@ local emit_sub_fp_and_int_unpackers(lang: GpuShaderLang) -> Utf8String {
     ++ u
     ++ " r = (word >> ((lane & 7u) * 4u)) & 0xFu; return (r >= 8u) ? (int(r) - 16) : int(r); }\n"
     ++ q
+    ++ "int zed_unpack_u1("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { return int((word >> (lane & 31u)) & 1u); }\n"
+    ++ q
+    ++ "int zed_unpack_u2("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { return int((word >> ((lane & 15u) * 2u)) & 3u); }\n"
+    ++ q
+    ++ "int zed_unpack_u4("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { return int((word >> ((lane & 7u) * 4u)) & 0xFu); }\n"
+    ++ q
     ++ "int zed_unpack_t1_58("
     ++ u
     ++ " word, "

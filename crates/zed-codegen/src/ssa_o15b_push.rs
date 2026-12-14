@@ -133,21 +133,25 @@ fn prealloc_seeded_array<M: Module>(
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
     };
-    let push_fn = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.coll.pvec_push, fl.builder.func);
-    for &ev in seed_elems {
-        let ev_val = fl.val(ev);
-        let (vt, vp) = box_to_word(&mut fl.builder, ev_val);
-        call_rc_if_heap(fl, vt, vp, fl.mctx.rt.inc_rc);
-        let pc = fl
-            .builder
-            .ins()
-            .call(push_fn, &[fl.ctx_val, atoms_ptr, at, ap, vt, vp]);
-        let r = fl.builder.inst_results(pc);
-        at = r[0];
-        ap = r[1];
+    if !crate::ssa_ctrl::ssa_theta_fast_loop::ssa_min_reassoc::try_emit_inline_flat_seed_stores(
+        fl, kind, at, ap, seed_elems,
+    ) {
+        let push_fn = fl
+            .mctx
+            .clif
+            .declare_func_in_func(fl.mctx.rt.coll.pvec_push, fl.builder.func);
+        for &ev in seed_elems {
+            let ev_val = fl.val(ev);
+            let (vt, vp) = box_to_word(&mut fl.builder, ev_val);
+            call_rc_if_heap(fl, vt, vp, fl.mctx.rt.inc_rc);
+            let pc = fl
+                .builder
+                .ins()
+                .call(push_fn, &[fl.ctx_val, atoms_ptr, at, ap, vt, vp]);
+            let r = fl.builder.inst_results(pc);
+            at = r[0];
+            ap = r[1];
+        }
     }
     let (ot, op) = box_to_word(&mut fl.builder, init_vals[slot_idx]);
     call_rc_if_heap(fl, ot, op, fl.mctx.rt.dec_rc);
@@ -351,7 +355,7 @@ fn classify_flat_kind(
     }
 }
 
-fn detect_simple_induction(
+pub(crate) fn detect_simple_induction(
     zir: &ZirModule,
     body: RegionId,
     body_params: &[ValueId],
@@ -405,7 +409,7 @@ fn is_add_one(zir: &ZirModule, p: ValueId, next: ValueId) -> bool {
     )
 }
 
-fn resolve_bound_i64<M: Module>(
+pub(crate) fn resolve_bound_i64<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     body: RegionId,
     body_params: &[ValueId],

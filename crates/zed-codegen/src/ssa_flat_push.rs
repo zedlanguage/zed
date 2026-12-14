@@ -78,6 +78,23 @@ pub(crate) fn emit_array_push_fast<M: Module>(
         let (rt, rp) = call_array_push_slow_word(fl, at, ap, val_v);
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     };
+    if let Some(pvid) = inputs.first()
+        && fl.mctx.ext.o15b.fast_loop_pushes.contains(pvid)
+        && let Some(g) = fl.mctx.ext.o15b.fast_push_guards.get(pvid).copied()
+        && let SsaVal::I64(iv) = fl.val(g.iv_pvid)
+        && g.want_tag
+            == match elem {
+                FlatElemSsa::I64(_) => zed_rt::ObjTag::FlatI64,
+                FlatElemSsa::F64(_) => zed_rt::ObjTag::FlatF64,
+                FlatElemSsa::Word(_, _) => zed_rt::ObjTag::Array,
+            }
+    {
+        let idx = fl.builder.ins().iadd(g.base_off, iv);
+        let off = fl.builder.ins().ishl_imm_s(idx, 3);
+        let ptr = fl.builder.ins().iadd(ap, off);
+        emit_flat_elem_store(&mut fl.builder, ptr, elem);
+        return unbox_from_word(&mut fl.builder, out_repr, at, ap);
+    }
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
     let mf = MachMemFlags::trusted();
     let len =
@@ -172,5 +189,31 @@ mod tests {
         opt.atom_tainted = vec![false; zir.values.len()];
         assert!(!is_guaranteed_heap_array(&opt, &zir, v_make));
         assert!(is_guaranteed_heap_array(&opt, &zir, v_set));
+    }
+
+    #[test]
+    fn extract_fused_elem_handles_i64_f64_and_boxed_words() {
+        let mut func = cranelift_codegen::ir::Function::new();
+        let mut fb_ctx = cranelift_frontend::FunctionBuilderContext::new();
+        let mut b = cranelift_frontend::FunctionBuilder::new(&mut func, &mut fb_ctx);
+        let blk = b.create_block();
+        b.switch_to_block(blk);
+        b.seal_block(blk);
+        let i_v = b.ins().iconst(types::I64, 7);
+        let f_v = b.ins().f64const(1.5);
+        let b_v = b.ins().iconst(types::I8, 1);
+        assert!(matches!(
+            extract_fused_elem(&mut b, SsaVal::I64(i_v)),
+            FlatElemSsa::I64(_)
+        ));
+        assert!(matches!(
+            extract_fused_elem(&mut b, SsaVal::F64(f_v)),
+            FlatElemSsa::F64(_)
+        ));
+        assert!(matches!(
+            extract_fused_elem(&mut b, SsaVal::Bool(b_v)),
+            FlatElemSsa::Word(_, _)
+        ));
+        b.ins().return_(&[]);
     }
 }

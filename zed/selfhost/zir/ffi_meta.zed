@@ -92,6 +92,23 @@ zir_ffi_prim_from_tag(tag: int) -> #none | #some(ZirFfiPrim) {
 /// Optional UTF-8 finalizer symbol name.
 type OptUtf8String = #none | #some(Utf8String);
 
+/// Optional integer return bound or non-empty refinement attached to `@foreign`.
+///
+/// ## Fields
+/// - [min]: Optional inclusive lower bound (`#some(int)` or `#none`).
+/// - [max]: Optional inclusive upper bound (`#some(int)` or `#none`).
+/// - [non_empty]: `true` when returned collection/string must be non-empty.
+/// - [fail_atom]: Interned atom ID raised when runtime check fails.
+struct ZirFfiRetRefinement {
+  min: #none | #some(int),
+  max: #none | #some(int),
+  non_empty: bool,
+  fail_atom: int,
+}
+
+/// Optional return-refinement descriptor.
+type OptRetRefinement = #none | #some(ZirFfiRetRefinement);
+
 /// Side-table record describing one `@foreign` function import.
 ///
 /// ## Fields
@@ -124,6 +141,7 @@ struct ZirForeignImport {
   signal_atom: int,
   exit_atom: int,
   none_atom: int,
+  ret_refinement: OptRetRefinement = #none,
 }
 
 /// Side-table record describing one `@export("c")` function export.

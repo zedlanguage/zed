@@ -7,10 +7,11 @@ use zed_zir::{ApplyTarget, FuncId, NodeKind, RegionId, ZirModule};
 
 pub(crate) fn operations(atoms: AtomTable) -> String {
     let mut s = format!(
-        "#define BOUNDS {}\n#define ZERO {}\n",
-        atoms.out_of_bounds, atoms.div_by_zero
+        "#define BOUNDS {}\n#define ZERO {}\n#define INVALID {}\n",
+        atoms.out_of_bounds, atoms.div_by_zero, atoms.invalid
     );
     s.push_str(include_str!("word.inc"));
+    s.push_str(include_str!("low_float.inc"));
     push_arith_and_cmp(&mut s, false);
     s
 }
@@ -55,6 +56,7 @@ pub(crate) fn native_operations(atoms: AtomTable, str_pool: &[Vec<u8>]) -> Strin
     s.push_str("};\n");
     s.push_str(include_str!("host_str.inc"));
     s.push_str(include_str!("word.inc"));
+    s.push_str(include_str!("low_float.inc"));
     push_arith_and_cmp(&mut s, true);
     s
 }
@@ -201,4 +203,157 @@ fn region_owners(z: &ZirModule) -> Vec<Option<FuncId>> {
         }
     }
     owners
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ElseArm, IntrinsicId, ModuleBuilder, RegionKind, ZirType};
+
+    #[test]
+    fn native_operations_entry_and_host_cover_all_runtime_builders() {
+        let atoms = AtomTable::default();
+        let ops_empty = native_operations(atoms, &[]);
+        assert!(ops_empty.contains("z_cast_float_fmt"));
+        assert!(ops_empty.contains("lit_data[] = {\"\"}"));
+        let ops_pool = native_operations(atoms, &[b"hi".to_vec(), b"ok".to_vec()]);
+        assert!(ops_pool.contains("LIT_COUNT 2") && ops_pool.contains("lit_len[] = {2,2}"));
+
+        let mut names = Interner::new();
+        let _ = names.intern("args");
+        let _ = names.intern("stdout");
+        let main0 = native_entry(&names, 0, false);
+        assert!(main0.contains("int main()"));
+        let main_cli = native_entry(&names, 0, true);
+        assert!(main_cli.contains("int main(int argc, char** argv)"));
+
+        let sp = Span::synthetic();
+        let mut mb = ModuleBuilder::new();
+        let (sq_r, _) = mb.create_region(RegionKind::Function, &[]).expect("sq_r");
+        let (_, sq_c) = mb
+            .emit_const(
+                sq_r,
+                ConstVal::F64(zed_num::CanonF64::new(2.0)),
+                EdgeFact::typed(ZirType::F64),
+                sp,
+            )
+            .expect("sq_c");
+        mb.set_region_results(sq_r, &[sq_c]).expect("sq_r res");
+        let sqrt_fid = mb
+            .add_function(names.intern("sqrt"), sq_r, false, sp)
+            .expect("sqrt_fid");
+        mb.record_intrinsic(sqrt_fid, IntrinsicId::MathSqrt);
+
+        let (rid, _) = mb.create_region(RegionKind::Function, &[]).expect("region");
+        let (b_r, _) = mb
+            .create_region(RegionKind::GammaBranch, &[])
+            .expect("branch");
+        let (_, c1) = mb
+            .emit_const(
+                b_r,
+                ConstVal::Bool(true),
+                EdgeFact::typed(ZirType::Bool),
+                sp,
+            )
+            .expect("c1");
+        mb.set_region_results(b_r, &[c1]).expect("b_r res");
+        let (t_r, _) = mb.create_region(RegionKind::ThetaBody, &[]).expect("theta");
+        let (_, c2) = mb
+            .emit_const(
+                t_r,
+                ConstVal::Bool(false),
+                EdgeFact::typed(ZirType::Bool),
+                sp,
+            )
+            .expect("c2");
+        mb.set_region_results(t_r, &[c2]).expect("t_r res");
+        let (eb_r, _) = mb
+            .create_region(RegionKind::ElseBody, &[])
+            .expect("else body");
+        let (_, e_in) = mb
+            .emit_const(
+                eb_r,
+                ConstVal::F64(zed_num::CanonF64::new(4.0)),
+                EdgeFact::typed(ZirType::F64),
+                sp,
+            )
+            .expect("e_in");
+        let (_, e_sq) = mb
+            .emit_apply(
+                eb_r,
+                ApplyTarget::Direct(sqrt_fid),
+                &[e_in],
+                &[EdgeFact::typed(ZirType::F64)],
+                sp,
+            )
+            .expect("sqrt");
+        mb.set_region_results(eb_r, &[e_sq[0]]).expect("eb_r res");
+        let (eh_r, _) = mb
+            .create_region(RegionKind::ElseHandler, &[])
+            .expect("handler");
+        let (_, eh_c) = mb
+            .emit_const(
+                eh_r,
+                ConstVal::F64(zed_num::CanonF64::new(0.0)),
+                EdgeFact::typed(ZirType::F64),
+                sp,
+            )
+            .expect("eh_c");
+        mb.set_region_results(eh_r, &[eh_c]).expect("eh_r res");
+        let (ed_r, _) = mb
+            .create_region(RegionKind::ElseHandler, &[])
+            .expect("def handler");
+        let (_, ed_c) = mb
+            .emit_const(
+                ed_r,
+                ConstVal::F64(zed_num::CanonF64::new(1.0)),
+                EdgeFact::typed(ZirType::F64),
+                sp,
+            )
+            .expect("ed_c");
+        mb.set_region_results(ed_r, &[ed_c]).expect("ed_r res");
+        let (_, cond) = mb
+            .emit_const(
+                rid,
+                ConstVal::Bool(true),
+                EdgeFact::typed(ZirType::Bool),
+                sp,
+            )
+            .expect("cond");
+        let _ = mb.emit_gamma(
+            rid,
+            cond,
+            &[],
+            &[b_r, b_r],
+            &[EdgeFact::typed(ZirType::Bool)],
+            sp,
+        );
+        let _ = mb.emit_theta(rid, t_r, &[], &[EdgeFact::typed(ZirType::Bool)], sp);
+        let (_, out) = mb
+            .emit_else_handle(
+                rid,
+                eb_r,
+                &[ElseArm {
+                    atom: names.intern("err"),
+                    handler: eh_r,
+                }],
+                Some(ed_r),
+                &[],
+                &[EdgeFact::typed(ZirType::F64)],
+                sp,
+            )
+            .expect("else");
+        mb.set_region_results(rid, &[out[0]]).expect("rid res");
+        let fid = mb
+            .add_function(names.intern("entry"), rid, true, sp)
+            .expect("fn");
+        mb.set_entry(fid);
+        let z = mb.finish();
+
+        let h0 = host(&z, &names, false);
+        assert!(h0.contains("atom_name") && !h0.contains("nan-origin:"));
+        let h1 = host(&z, &names, true);
+        assert!(h1.contains("nan-origin: %s") && h1.contains("nan-origins=0"));
+    }
 }

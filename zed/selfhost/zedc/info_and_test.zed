@@ -9,7 +9,7 @@ import syntax.ast.expr_ops.{BinOp};
 
 import zedc.abi_and_proof.artifact.{default_proof_path};
 
-import zedc.bench_cmd.{BenchArgs, TestBenchOptions, bench_args_from_test};
+import zedc.bench_cmd.{BenchArgs, TestBenchOptions, bench_args_from_test, test_bench_options_default};
 
 import zedc.commands.{zedc_version};
 
@@ -27,7 +27,7 @@ import zedc.core.json_writer.{
 
 import zedc.core.text.{str_join};
 
-import zedc.info_and_test.hardening.{HardeningOptions, hardening_any_enabled};
+import zedc.info_and_test.hardening.{HardeningOptions, hardening_any_enabled, hardening_options_default};
 
 import zedc.info_and_test.runner.{
   MutationSite,
@@ -66,6 +66,14 @@ struct TestArgs {
   mutate: bool,
   json: bool,
   dot_assign: bool,
+  bench: TestBenchOptions = test_bench_options_default(),
+  hardening: HardeningOptions = hardening_options_default(),
+  no_cache: bool = false,
+  cache_dir: Utf8String | #none = #none,
+  seed: int | #none = #none,
+  trials: int | #none = #none,
+  max_mutants: int | #none = #none,
+  black_box: bool = false,
 }
 
 /// Summary counts for a `zedc test --mutate` run (legacy caller shape preserved alongside [MutantSummary]).

@@ -280,11 +280,14 @@ fn run_stencil_1d_steps(
                 let l = row.get(i - 1).and_then(|x| x.as_int()).unwrap_or(0);
                 let c = row.get(i).and_then(|x| x.as_int()).unwrap_or(0);
                 let r = row.get(i + 1).and_then(|x| x.as_int()).unwrap_or(0);
-                let sum = wl
-                    .wrapping_mul(l)
-                    .wrapping_add(wc.wrapping_mul(c))
-                    .wrapping_add(wr.wrapping_mul(r));
-                CellOutcome::Ok(Word::int(sum.div_euclid(divisor)))
+                let sum = i128::from(wl) * i128::from(l)
+                    + i128::from(wc) * i128::from(c)
+                    + i128::from(wr) * i128::from(r);
+                let q = sum
+                    .div_euclid(i128::from(divisor))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                CellOutcome::Ok(Word::int(q))
             },
         )?;
     }
