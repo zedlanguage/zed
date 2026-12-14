@@ -453,7 +453,7 @@ fn pure_prefix_covers_float_add_cmp_and_div_reject() -> Result<(), Box<dyn std::
     let m = b.finish();
     let rc = plan_module_rc(&m)?;
     let opt = analyze_module_opts(&m, &rc, true);
-    let share = ShareLowerIndex::build(&m, &ShareRoots::default());
+    let share = ShareLowerIndex::build(&m, None, false)?;
     let ctx = AnalysisCtx {
         zir: &m,
         rc: &rc,
