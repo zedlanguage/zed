@@ -258,7 +258,7 @@ mod dag_hash_defensive_tests {
 
     #[test]
     fn mismatched_tags_and_bad_words_fail_closed() {
-        let mut heap = RtHeap::new(1024 * 1024);
+        let mut heap = RtHeap::new();
         let unit = Word::unit();
         let bad = Word {
             tag: 99,
