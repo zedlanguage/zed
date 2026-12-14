@@ -48,7 +48,7 @@ pub(super) struct ConsumerAccSlot {
     pub(super) init_val: ValueId,
     pub(super) body_param: ValueId,
     pub(super) body_next: ValueId,
-    pub(super) caller_out: ValueId,
+    pub(super) caller_out: Option<ValueId>,
     pub(super) fact: EdgeFact,
 }
 

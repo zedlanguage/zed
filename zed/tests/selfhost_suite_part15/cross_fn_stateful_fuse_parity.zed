@@ -1,0 +1,141 @@
+//! Stateful cross-function stream fusion parity (`Wave O24`): verifies `stream_diff(stream_integrate(xs))`,
+//! `stream_integrate(stream_diff(xs))`, 3-stage stateful chains with mixed `out` slot positions, filtering
+//! stateful consumers, empty/singleton/negative edge cases, and `f64` arrays.
+
+/// Integrates a stream of integers (`out[k] = sum_{j<=k} xs[j]`) carrying internal `acc`.
+stream_integrate(xs: [int]) -> [int] {
+  st = loop i {
+    initial .acc = 0;
+    initial .out: [int] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    out' = out.push(acc');
+  };
+  st.out
+}
+
+/// Differentiates a stream of integers (`out[k] = xs[k] - xs[k-1]`) carrying internal `prev`.
+stream_diff(xs: [int]) -> [int] {
+  st = loop i {
+    initial .prev = 0;
+    initial .out: [int] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    out' = out.push(v - prev);
+    prev' = v;
+  };
+  st.out
+}
+
+/// Stateful producer with `out` at slot 0 and internal `prev` at slot 1 (`out[k] = 2 * xs[k] + prev`).
+stream_scale_shift(xs: [int]) -> [int] {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .prev = 1;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    out' = out.push(v * 2 + prev);
+    prev' = v;
+  };
+  st.out
+}
+
+/// Filtering stateful consumer emitting only non-negative differences while advancing `prev`.
+stream_filter_diff(xs: [int]) -> [int] {
+  st = loop i {
+    initial .prev = 0;
+    initial .out: [int] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    d = v - prev;
+    if d >= 0 {
+      out' = out.push(d);
+    };
+    prev' = v;
+  };
+  st.out
+}
+
+/// Integrates a stream of `f64` values carrying internal `acc: f64`.
+stream_integrate_f64(xs: [f64]) -> [f64] {
+  st = loop i {
+    initial .acc = 0.0;
+    initial .out: [f64] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0.0;
+    acc' = acc + v;
+    out' = out.push(acc');
+  };
+  st.out
+}
+
+/// Differentiates a stream of `f64` values carrying internal `prev: f64`.
+stream_diff_f64(xs: [f64]) -> [f64] {
+  st = loop i {
+    initial .prev = 0.0;
+    initial .out: [f64] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0.0;
+    out' = out.push(v - prev);
+    prev' = v;
+  };
+  st.out
+}
+
+/// Sums an integer array.
+sum_all(xs: [int]) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v;
+  acc'
+};
+
+/// Verifies `D(I(xs)) == xs` and `I(D(xs)) == xs` on signed streams.
+test_stateful_diff_integrate_inverses() -> bool {
+  xs = [3, -1, 4, 0, -5, 2, 7];
+  stream_diff(stream_integrate(xs)) == xs
+    && stream_integrate(stream_diff(xs)) == xs
+    && sum_all(stream_diff(stream_integrate(xs))) == 10
+}
+
+/// Verifies 3-stage stateful chain (`out` at slot 0 -> slot 1 -> slot 1) and filtering consumer.
+test_stateful_3stage_and_filter() -> bool {
+  c3 = stream_diff(stream_integrate(stream_scale_shift([2, -3, 5])));
+  cf = stream_filter_diff(stream_integrate([3, -1, 4, 0, -5, 2, 7]));
+  c3 == [5, -4, 7] && cf == [3, 4, 0, 2, 7]
+}
+
+/// Verifies empty, singleton, and negative inputs across stateful chains.
+test_stateful_empty_and_singleton() -> bool {
+  empty: [int] = [];
+  stream_diff(stream_integrate(empty)) == empty
+    && stream_integrate(stream_diff(empty)) == empty
+    && stream_diff(stream_integrate([42])) == [42]
+    && stream_integrate(stream_diff([-17])) == [-17]
+}
+
+/// Verifies `f64` stateful producer-consumer chain precision and parity.
+test_stateful_f64_chain() -> bool {
+  xs = [1.5, -0.5, 2.25, -3.0];
+  out = stream_diff_f64(stream_integrate_f64(xs));
+  o0 = out[0] else #outOfBounds -> 99.0;
+  o1 = out[1] else #outOfBounds -> 99.0;
+  o2 = out[2] else #outOfBounds -> 99.0;
+  o3 = out[3] else #outOfBounds -> 99.0;
+  out.len == 4
+    && fabs(o0 - 1.5) <= 1.0e-9
+    && fabs(o1 - -0.5) <= 1.0e-9
+    && fabs(o2 - 2.25) <= 1.0e-9
+    && fabs(o3 - -3.0) <= 1.0e-9
+}
+
+/// Runs all stateful cross-function fusion parity predicates.
+main() -> int {
+  b0 = if test_stateful_diff_integrate_inverses() then 1 else 0;
+  b1 = if test_stateful_3stage_and_filter() then 1 else 0;
+  b2 = if test_stateful_empty_and_singleton() then 1 else 0;
+  b3 = if test_stateful_f64_chain() then 1 else 0;
+  b0 + b1 + b2 + b3
+}

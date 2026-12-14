@@ -284,7 +284,9 @@ pub(super) fn rewrite_producer_with_consumers(
     for (c, lay) in consumers.iter().zip(layouts.iter()) {
         dead_nodes.insert(c.outer_node);
         for (j, slot) in c.acc_slots.iter().enumerate() {
-            subst.insert(slot.caller_out, final_outs[lay.acc_start + j]);
+            if let Some(caller_out) = slot.caller_out {
+                subst.insert(caller_out, final_outs[lay.acc_start + j]);
+            }
         }
     }
     if let Some(reg) = module.regions.get_mut(prod.region) {
