@@ -166,14 +166,21 @@ mod tests {
         let (g1, _) = mb.create_region(RegionKind::GammaBranch, &[]).expect("g1");
         mb.set_region_results(g1, &[ps[1]]).expect("r1");
         let (_, go) = mb
-            .emit_gamma(root, ps[0], &[], &[g0, g1], &[f_int.clone()], sp)
+            .emit_gamma(
+                root,
+                ps[0],
+                &[],
+                &[g0, g1],
+                std::slice::from_ref(&f_int),
+                sp,
+            )
             .expect("g");
         let (th, tps) = mb
             .create_region(RegionKind::ThetaBody, &[ParamSpec::new(f_int.clone())])
             .expect("th");
         mb.set_region_results(th, &[ps[0], tps[0]]).expect("rth");
         let (_, tho) = mb
-            .emit_theta(root, th, &[go[0]], &[f_int.clone()], sp)
+            .emit_theta(root, th, &[go[0]], std::slice::from_ref(&f_int), sp)
             .expect("theta");
         let (eb, _) = mb.create_region(RegionKind::ElseBody, &[]).expect("eb");
         mb.set_region_results(eb, &[tho[0]]).expect("reb");
@@ -191,7 +198,7 @@ mod tests {
                 }],
                 Some(ed),
                 &[],
-                &[f_int.clone()],
+                std::slice::from_ref(&f_int),
                 sp,
             )
             .expect("else");

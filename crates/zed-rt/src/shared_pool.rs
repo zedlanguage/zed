@@ -52,14 +52,20 @@ pub fn is_nested_parallel_context() -> bool {
             .is_some_and(|n| n.starts_with("zed-hb-"))
 }
 
+fn resolve_shared_workers(env_val: Option<&str>, hw_parallelism: usize) -> usize {
+    if let Some(raw) = env_val
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n > 0
+    {
+        return n.clamp(2, MAX_HEARTBEAT_WORKERS);
+    }
+    hw_parallelism.clamp(2, MAX_HEARTBEAT_WORKERS)
+}
+
 fn default_shared_workers() -> usize {
-    let env_cap = std::env::var("ZED_THREADS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0);
-    env_cap
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, usize::from))
-        .clamp(2, MAX_HEARTBEAT_WORKERS)
+    let env_val = std::env::var("ZED_THREADS").ok();
+    let hw = std::thread::available_parallelism().map_or(2, usize::from);
+    resolve_shared_workers(env_val.as_deref(), hw)
 }
 
 /// Returns a reference to the lazy process-wide [`HeartbeatScheduler`].
@@ -119,5 +125,14 @@ mod tests {
 
         assert_eq!(flags, vec![true; 16]);
         assert!(!is_nested_parallel_context());
+        assert_eq!(resolve_shared_workers(Some("4"), 16), 4);
+        assert_eq!(resolve_shared_workers(Some("1"), 16), 2);
+        assert_eq!(resolve_shared_workers(Some("0"), 8), 8);
+        assert_eq!(resolve_shared_workers(Some("bad"), 8), 8);
+        assert_eq!(resolve_shared_workers(None, 1), 2);
+        assert_eq!(
+            resolve_shared_workers(Some("9999"), 8),
+            MAX_HEARTBEAT_WORKERS
+        );
     }
 }
