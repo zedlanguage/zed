@@ -216,7 +216,9 @@ jobs:
             zed/tests/selfhost_suite_part13 \
             zed/tests/selfhost_suite_part14 \
             zed/tests/selfhost_suite_part15 \
-            zed/tests/selfhost_bench_suite; do
+            zed/tests/selfhost_bench_suite \
+            zed/tests/pure_zed_gap_closure \
+            zed/tests/pure_zed_pre_retire_parity; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do
               [ -f "$suite" ] || continue
