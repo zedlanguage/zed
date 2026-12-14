@@ -50,6 +50,15 @@ mod tests_cov_h;
 #[path = "cov_i_tests.rs"]
 mod tests_cov_i;
 #[cfg(test)]
+#[path = "cov_j_tests.rs"]
+mod tests_cov_j;
+#[cfg(test)]
+#[path = "cov_k_tests.rs"]
+mod tests_cov_k;
+#[cfg(test)]
+#[path = "cov_l_tests.rs"]
+mod tests_cov_l;
+#[cfg(test)]
 #[path = "guards_tests.rs"]
 mod tests_guards;
 
