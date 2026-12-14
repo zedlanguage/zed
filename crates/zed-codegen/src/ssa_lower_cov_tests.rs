@@ -326,6 +326,7 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
         p(f64_f.clone()),
         p(f32_f.clone()),
         p(small_i.clone()),
+        p(bf.clone()),
     ];
     let (fid, r, ps) = b.begin_function(int.intern("sel_edges"), &p_s, true, sp)?;
     b.set_entry(fid);
@@ -383,7 +384,7 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
         add_select_arm(&mut b, PrimOp::BitOr, ps[3], c2, &small_i, sp)?,
     );
     let (nf0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, n_in) = b.emit_gamma(nf0, ps[0], &[], &[in0, in1], &[small_i.clone()], sp)?;
+    let (_, n_in) = b.emit_gamma(nf0, ps[4], &[], &[in0, in1], &[small_i.clone()], sp)?;
     b.set_region_results(nf0, &[n_in[0]])?;
     let nf1 = add_select_arm(&mut b, PrimOp::BitXor, ps[3], c2, &small_i, sp)?;
     let (_, n_out) = b.emit_gamma(r, ps[0], &[], &[nf0, nf1], &[small_i.clone()], sp)?;
