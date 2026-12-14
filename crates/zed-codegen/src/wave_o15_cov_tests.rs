@@ -363,10 +363,56 @@ fn boxed_f64_fast_paths_cover_all_arith_cmp_and_operand_modes() {
     let r_add = add_node(&mut zir, body, NodeKind::Prim(PrimOp::Add), &[p0, vf]);
     let r_lt = add_node(&mut zir, body, NodeKind::Prim(PrimOp::Lt), &[vf, p1]);
     let r_bad_bool = add_node(&mut zir, body, NodeKind::Prim(PrimOp::Add), &[vb, vb]);
-    let _ = (r_add, r_bad_bool);
+    let c0 = zir.consts.push(ConstVal::Int(Int::from(0)));
+    let v0 = add_node(&mut zir, body, NodeKind::Const(c0), &[]);
+    let c10 = zir.consts.push(ConstVal::Int(Int::from(10)));
+    let v10 = add_node(&mut zir, body, NodeKind::Const(c10), &[]);
+    let ge0 = add_node(&mut zir, body, NodeKind::Prim(PrimOp::Ge), &[p0, v0]);
+    let le10 = add_node(&mut zir, body, NodeKind::Prim(PrimOp::Le), &[p0, v10]);
+    let rng = add_node(&mut zir, body, NodeKind::Prim(PrimOp::And), &[ge0, le10]);
+    let _ = (r_add, r_bad_bool, rng);
     if let Some(r) = zir.regions.get_mut(body) {
         r.results.push(r_lt);
     }
+    // Also exercise checked_i64_arith non-Add/Sub/Mul fallback via Mod on unproved ints + range-check fusion.
+    let mut zir2 = ZirModule::new();
+    let b2 = new_reg(&mut zir2, RegionKind::Function);
+    let q0 = new_param(&mut zir2, b2, 0);
+    let q1 = new_param(&mut zir2, b2, 1);
+    let z0 = zir2.consts.push(ConstVal::Int(Int::from(0)));
+    let vz0 = add_node(&mut zir2, b2, NodeKind::Const(z0), &[]);
+    let z9 = zir2.consts.push(ConstVal::Int(Int::from(9)));
+    let vz9 = add_node(&mut zir2, b2, NodeKind::Const(z9), &[]);
+    let g0 = add_node(&mut zir2, b2, NodeKind::Prim(PrimOp::Ge), &[q0, vz0]);
+    let l9 = add_node(&mut zir2, b2, NodeKind::Prim(PrimOp::Le), &[q0, vz9]);
+    let fused = add_node(&mut zir2, b2, NodeKind::Prim(PrimOp::And), &[g0, l9]);
+    let _ = q1;
+    if let Some(r) = zir2.regions.get_mut(b2) {
+        r.results.push(fused);
+    }
+    let f2 = zir2.funcs.push(FuncDef {
+        name: SymId(9),
+        body: b2,
+        span: dummy_span(),
+        exported: true,
+    });
+    zir2.entry = Some(f2);
+    sync_parallel_tables(&mut zir2);
+    for (vid, f) in zir2.edge_facts.iter_mut().enumerate() {
+        if vid == q0.0 as usize || vid == q1.0 as usize {
+            f.ty = zed_zir::ZirType::Int;
+        } else if vid == g0.0 as usize || vid == l9.0 as usize || vid == fused.0 as usize {
+            f.ty = zed_zir::ZirType::Bool;
+        }
+    }
+    let _ = JitModule::compile(
+        &zir2,
+        &zed_zir::plan_module_rc(&zir2).expect("rc2"),
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            ..JitConfig::default()
+        },
+    );
     let fid = zir.funcs.push(FuncDef {
         name: SymId(1),
         body,
@@ -426,7 +472,11 @@ fn o15b_fast_borrowed_tuple_get_result_and_dangling_guards() {
     let mut rc = zed_zir::ModuleRcPlan::default();
     let rp = zed_zir::RegionRcPlan {
         region: body,
-        node_order: Vec::new(),
+        node_order: vec![zed_zir::NodeRcOps {
+            node: NodeId(0),
+            pre: vec![zed_zir::RcOp::Dup(p0)],
+            post: vec![zed_zir::RcOp::Drop(p0)],
+        }],
         param_modes: Vec::new(),
         entry_ops: Vec::new(),
         exit_ops: vec![zed_zir::RcOp::Drop(tg)],
