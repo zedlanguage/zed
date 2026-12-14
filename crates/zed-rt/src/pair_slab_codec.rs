@@ -79,7 +79,7 @@ impl RtHeap {
                 }
             }
         }
-        Ok(vals.pop().unwrap_or(Word::atom(sentinel_atom_id)))
+        Ok(vals.pop().unwrap_or_else(|| Word::atom(sentinel_atom_id)))
     }
 
     /// Converts a canonical [`Word`] tree (`Word::atom(...)` or 2-element `ObjTag::Tuple`)
