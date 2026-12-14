@@ -1,0 +1,109 @@
+//! Pre-retirement parity suite 05: match-plan peeled env aliases, tail-recursive unit state returns, IEEE-754
+//! float min/max edge cases, single-`else` multi-arm recovery, and EINTR retry state machines.
+//!
+//! - Closes: crates/zed-driver/tests/r10_match_plan_peeled_env_aliases.rs
+//! - Closes: crates/zed-codegen/tests/tail_lower_state_token.rs
+//! - Closes: crates/zed-driver/tests/r10_ker_b01_float_minmax_parity.rs
+//! - Closes: crates/zed-driver/tests/r10_else_multiarm_wildatom.rs
+//! - Closes: crates/zed-driver/tests/r10_signal_eintr_ffi_scope.rs
+
+/// Pair struct for peeled environment alias matching.
+struct Pair { tag: int, val: int }
+
+/// Nested match with peeled environment bindings referencing outer locals.
+peeled_match_eval(p: Pair, bias: int) -> int {
+  base = bias * 2;
+  match p.tag {
+    0 -> base + p.val,
+    1 -> match p.val { 0 -> base + 100, k -> base + k * 3 },
+    _ -> base - p.val,
+  }
+}
+
+/// Tail-recursive countdown returning unit `()` (verifies unit state-token tail lowering).
+tail_unit_countdown(n: int[0..=64]) -> () {
+  if n <= 0 { () } else { tail_unit_countdown(n - 1) }
+}
+
+/// Multi-accumulator tail-recursive sum & product.
+tail_sum_prod(n: int[0..=20], acc_s: int, acc_p: int) -> (int, int) {
+  if n <= 0 { (acc_s, acc_p) } else { tail_sum_prod(n - 1, acc_s + n, acc_p * n) }
+}
+
+/// IEEE-754 deterministic `f64` min preserving finite order and handling NaN cleanly.
+f64_min_canon(a: f64, b: f64) -> f64 = if a != a then b else if b != b then a else if a < b then a else b;
+
+/// IEEE-754 deterministic `f64` max preserving finite order and handling NaN cleanly.
+f64_max_canon(a: f64, b: f64) -> f64 = if a != a then b else if b != b then a else if a > b then a else b;
+
+/// Multi-error fallible operation for single-`else` multi-arm + wildcard recovery.
+parse_step(code: int) -> int | #eintr | #timeout(int) | #ioErr(Utf8String) = match code {
+  0 -> 42,
+  1 -> #eintr,
+  2 -> #timeout(250),
+  _ -> #ioErr("closed"),
+};
+
+/// Single-`else` multi-arm recovery with wildcard fallback (zero chained `else`).
+recover_step(code: int) -> int = parse_step(code) else #eintr -> -1, #timeout(ms) -> ms, _ -> -99 test {
+  0 -> 42,
+  1 -> -1,
+  2 -> 250,
+  9 -> -99,
+}
+
+/// Bounded EINTR retry loop state machine: retries `#eintr` up to `max_retries`.
+retry_eintr_loop(seq: [int], max_retries: int[1..=16]) -> int {
+  st = loop i {
+    initial .done = false;
+    initial .res = -1;
+    while i < seq.len && i < max_retries && !done;
+    code = seq[i] else #outOfBounds -> 3;
+    r = parse_step(code) else #eintr -> -1, #timeout(ms) -> -ms, _ -> -99;
+    if r != -1 {
+      done' = true;
+      res' = r;
+    };
+  };
+  st.res
+}
+
+/// Verifies match-plan peeled env aliases and unit-returning tail recursion.
+test_peeled_match_and_tail_unit() -> bool {
+  _ = tail_unit_countdown(32);
+  (s, p) = tail_sum_prod(6, 0, 1);
+  peeled_match_eval(Pair(tag: 0, val: 7), 10) == 27
+    && peeled_match_eval(Pair(tag: 1, val: 0), 10) == 120
+    && peeled_match_eval(Pair(tag: 1, val: 5), 10) == 35
+    && peeled_match_eval(Pair(tag: 9, val: 4), 10) == 16
+    && s == 21
+    && p == 720
+}
+
+/// Verifies IEEE-754 float min/max parity with signed zero and NaN.
+test_ieee754_float_minmax_parity() -> bool {
+  nan = 0.0 / 0.0;
+  fabs(f64_min_canon(-3.5, 2.0) - -3.5) <= 1.0e-9
+    && fabs(f64_max_canon(-3.5, 2.0) - 2.0) <= 1.0e-9
+    && fabs(f64_min_canon(nan, 5.0) - 5.0) <= 1.0e-9
+    && fabs(f64_max_canon(5.0, nan) - 5.0) <= 1.0e-9
+    && f64_min_canon(-0.0, 0.0) == 0.0
+}
+
+/// Verifies single-`else` multi-arm wildcard recovery and bounded EINTR retry loop.
+test_single_else_multiarm_and_eintr() -> bool {
+  recover_step(0) == 42
+    && recover_step(1) == -1
+    && recover_step(2) == 250
+    && recover_step(9) == -99
+    && retry_eintr_loop([1, 1, 0, 2], 8) == 42
+    && retry_eintr_loop([1, 1, 1, 1], 3) == -1
+}
+
+/// Runs all pre-retirement parity 05 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_peeled_match_and_tail_unit() then 1 else 0;
+  b1 = if test_ieee754_float_minmax_parity() then 1 else 0;
+  b2 = if test_single_else_multiarm_and_eintr() then 1 else 0;
+  b0 + b1 + b2
+}

@@ -1,0 +1,148 @@
+//! Pre-retirement parity suite 03: DBSP Z-set algebra, integration/differentiation identities, delay
+//! operator, and bilinear equijoin incremental maintenance (Issues 7 & 8).
+//!
+//! - Closes: crates/zed-driver/tests/r10_dbsp_issues_7_8.rs
+//! - Closes: crates/zed-rt/tests/dbsp_issue7_plan_handle.rs
+//! - Closes: crates/zed-rt/tests/dbsp_issue8_bilinear_fix.rs
+//! - Closes: crates/zed-rt/tests/dbsp_tests.rs
+
+/// Adds two Z-sets (dense integer-keyed multiplicity vectors of length `K`).
+zset_add(a: [int], b: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < a.len;
+  av = a[i] else #outOfBounds -> 0;
+  bv = b[i] else #outOfBounds -> 0;
+  out' = out.push(av + bv);
+  out'
+};
+
+/// Subtracts two Z-sets (`a - b`).
+zset_sub(a: [int], b: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < a.len;
+  av = a[i] else #outOfBounds -> 0;
+  bv = b[i] else #outOfBounds -> 0;
+  out' = out.push(av - bv);
+  out'
+};
+
+/// Bilinear equijoin of two Z-sets on shared key: `out[k] = a[k] * b[k]`.
+zset_equijoin(a: [int], b: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < a.len;
+  av = a[i] else #outOfBounds -> 0;
+  bv = b[i] else #outOfBounds -> 0;
+  out' = out.push(av * bv);
+  out'
+};
+
+/// Exact equality of two Z-sets.
+zset_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial ok = true;
+      while i < a.len && ok;
+      av = a[i] else #outOfBounds -> 0;
+      bv = b[i] else #outOfBounds -> 0;
+      ok' = av == bv;
+      ok'
+    }
+  }
+}
+
+/// Stream integrator `I(s)[t] = sum_{j<=t} s[j]`.
+stream_integrate(xs: [int]) -> [int] {
+  st = loop i {
+    initial .acc = 0;
+    initial .out: [int] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    out' = out.push(acc');
+  };
+  st.out
+}
+
+/// Stream differentiator `D(s)[t] = s[t] - s[t-1]` (with `s[-1] = 0`).
+stream_diff(xs: [int]) -> [int] {
+  st = loop i {
+    initial .prev = 0;
+    initial .out: [int] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    out' = out.push(v - prev);
+    prev' = v;
+  };
+  st.out
+}
+
+/// Incremental bilinear join delta: `d(A * B) = dA * B_prev + A_prev * dB + dA * dB`.
+bilinear_join_delta(a_prev: [int], b_prev: [int], da: [int], db: [int]) -> [int] {
+  t1 = zset_equijoin(da, b_prev);
+  t2 = zset_equijoin(a_prev, db);
+  t3 = zset_equijoin(da, db);
+  s12 = zset_add(t1, t2);
+  if t1.len == t2.len && s12.len == t3.len then zset_add(s12, t3) else []
+}
+
+/// Verifies DBSP stream integration and differentiation inverse identities (`D(I(s)) == I(D(s)) == s`).
+test_dbsp_stream_inverse_identities() -> bool {
+  s = [3, -1, 4, 0, -5, 2, 7];
+  i_s = stream_integrate(s);
+  d_s = stream_diff(s);
+  di_s = stream_diff(i_s);
+  id_s = stream_integrate(d_s);
+  i_s.len == s.len
+    && d_s.len == s.len
+    && zset_eq(i_s, [3, 2, 6, 6, 1, 3, 10])
+    && zset_eq(di_s, s)
+    && zset_eq(id_s, s)
+}
+
+/// Verifies DBSP Z-set abelian group laws (commutativity, associativity, inverse cancellation).
+test_dbsp_zset_abelian_group() -> bool {
+  a = [2, -1, 3, 0];
+  b = [-2, 4, -3, 5];
+  c = [1, 1, 1, 1];
+  zero = zset_sub(a, a);
+  zset_eq(zset_add(a, b), zset_add(b, a))
+    && zset_eq(zset_add(zset_add(a, b), c), zset_add(a, zset_add(b, c)))
+    && zset_eq(zero, [0, 0, 0, 0])
+}
+
+/// Verifies DBSP bilinear join incremental maintenance across inserts and retractions.
+test_dbsp_bilinear_join_incremental() -> bool {
+  da0 = [2, 1, 0, 3];
+  db0 = [1, 2, 4, 0];
+  da1 = [-1, 3, 2, -3];
+  db1 = [2, -1, 1, 2];
+  da2 = [0, -4, -1, 1];
+  db2 = [-3, 1, -5, 1];
+  a0 = da0;
+  b0 = db0;
+  j0_inc = bilinear_join_delta([0, 0, 0, 0], [0, 0, 0, 0], da0, db0);
+  j0_full = zset_equijoin(a0, b0);
+  a1 = zset_add(a0, da1);
+  b1 = zset_add(b0, db1);
+  dj1 = bilinear_join_delta(a0, b0, da1, db1);
+  j1_inc = zset_add(j0_inc, dj1);
+  j1_full = zset_equijoin(a1, b1);
+  a2 = zset_add(a1, da2);
+  b2 = zset_add(b1, db2);
+  dj2 = bilinear_join_delta(a1, b1, da2, db2);
+  j2_inc = zset_add(j1_inc, dj2);
+  j2_full = zset_equijoin(a2, b2);
+  dj1.len == 4
+    && dj2.len == 4
+    && zset_eq(j0_inc, j0_full)
+    && zset_eq(j1_inc, j1_full)
+    && zset_eq(j2_inc, j2_full)
+}
+
+/// Runs all pre-retirement parity 03 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_dbsp_stream_inverse_identities() then 1 else 0;
+  b1 = if test_dbsp_zset_abelian_group() then 1 else 0;
+  b2 = if test_dbsp_bilinear_join_incremental() then 1 else 0;
+  b0 + b1 + b2
+}
