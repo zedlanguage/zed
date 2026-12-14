@@ -246,7 +246,7 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
     match op {
         PrimOp::Div => {
             if let Some(d) = const_b {
-                if d > 0
+                if (d > 0 || d <= -2)
                     && let Some(q) = emit_const_euclid_div(fl, a, d, a_nonneg)
                 {
                     return Some(SsaVal::I64(q));
