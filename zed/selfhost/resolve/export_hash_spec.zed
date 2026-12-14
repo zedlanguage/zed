@@ -6,20 +6,15 @@ import hash.hasher.{FramedHasher};
 
 import resolve.deps.ast_decl.{AstDecl, AstDeclInterface, AstIfaceField, AstInterfaceMember};
 
-import resolve.deps.ast_ops.{AstParam, AstTypeArg};
+import resolve.deps.ast_ops.{AstParam};
 
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
 
 import resolve.export_hash_common.{hash_sym_slice, hash_type_params};
 
-import resolve.export_hash_core.{
-  AlphaScope,
-  HashWork,
-  alpha_push_scope,
-  dummy_param,
-  dummy_type_arg,
-  push_hw,
-};
+import resolve.export_hash_ty.{hash_type_args};
+
+import resolve.export_hash_core.{AlphaScope, HashWork, alpha_push_scope, dummy_param, push_hw};
 
 import span.types.{span_synthetic};
 
@@ -93,13 +88,10 @@ local hash_interface_decl(
         cw' = push_hw(cw, #hwType(f.ty));
       },
       #ifImport(imp) -> {
-        ch' = hash_sym_slice(imp.path, interner, ch.write_tag(0x02));
-        cw' = loop j {
-          initial .aw = cw;
-          while j < imp.args.len;
-          a: AstTypeArg = imp.args[imp.args.len - 1 - j] else #outOfBounds -> dummy_type_arg();
-          aw' = push_hw(aw, #hwType(a.ty));
-        }.aw;
+        ch0 = hash_sym_slice(imp.path, interner, ch.write_tag(0x02));
+        r = hash_type_args(imp.args, interner, ch0, cw);
+        ch' = r[0];
+        cw' = r[1];
       },
       #ifLaw(lw) -> {
         ch1 = ch.write_tag(0x03).write_str(interner_resolve_or_empty(interner, lw.name));

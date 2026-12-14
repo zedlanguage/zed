@@ -14,7 +14,9 @@ use zed_syntax::ast::{
 use crate::export_hash::{HashWork, LocalHashEnv};
 use crate::export_hash_gen::{hash_push, push_ref_push};
 use crate::export_hash_refs::{RefWork, push_call_arg_refs};
-use crate::export_hash_ty::{AlphaScope, hash_call_args, hash_sym_slice, hash_type_params};
+use crate::export_hash_ty::{
+    AlphaScope, hash_call_args, hash_sym_slice, hash_type_args, hash_type_params,
+};
 use crate::model::{DefKind, ScopeKind, Visibility};
 use crate::walk::{WalkCtx, Work};
 
@@ -306,9 +308,7 @@ pub(crate) fn hash_spec_decl(
                     InterfaceMember::Import { path, args, .. } => {
                         h.write_tag(0x02);
                         hash_sym_slice(path, interner, h);
-                        for a in args.iter().rev() {
-                            work.push(HashWork::Type(a.ty));
-                        }
+                        hash_type_args(args, interner, h, work);
                     }
                     InterfaceMember::Law {
                         name: lnm,

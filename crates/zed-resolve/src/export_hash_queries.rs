@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use zed_hash::FastHashMap;
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{
-    AstArena, Decl, DeclId, Expr, ExprId, Pat, PatId, Stmt, StmtId, StructField, Type, TypeId,
+    AstArena, Decl, DeclId, Expr, ExprId, InterfaceMember, Pat, PatId, Stmt, StmtId, StructField,
+    Type, TypeId,
 };
 
 use crate::export_hash_symbol::{
@@ -282,7 +283,14 @@ fn collect_type_pat_stmt_queries(q: &QueryCtx<'_>, keys: &mut BTreeSet<SymbolQue
     }
     for raw in 0..q.arena.stmt_count() {
         let sid = StmtId(u32::try_from(raw).unwrap_or(u32::MAX));
-        if let Some(Stmt::Push { target, .. }) = q.arena.stmt(sid) {
+        if let Some(
+            Stmt::Push { target, .. }
+            | Stmt::Emit {
+                target: Some(target),
+                ..
+            },
+        ) = q.arena.stmt(sid)
+        {
             record_push_target_query(q, &target.path, keys);
         }
     }
@@ -303,6 +311,13 @@ fn collect_decl_queries(q: &QueryCtx<'_>, keys: &mut BTreeSet<SymbolQueryKey>) {
                     if let StructField::Import { path, .. } = field {
                         let res = q.resolved.struct_import_resolution(did, f_idx);
                         record_path_type_query(q, path, res, keys);
+                    }
+                }
+            }
+            Some(Decl::Interface { members, .. }) => {
+                for member in members {
+                    if let InterfaceMember::Import { path, .. } = member {
+                        record_path_type_query(q, path, None, keys);
                     }
                 }
             }

@@ -42,7 +42,7 @@ import span.types.{span_synthetic};
 ///
 /// ## Returns
 /// Pair `(updated_hasher, updated_work)`.
-local hash_type_args(args: [AstTypeArg], interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
+hash_type_args(args: [AstTypeArg], interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
   FramedHasher,
   [HashWork],
 ) {

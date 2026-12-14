@@ -106,7 +106,7 @@ fn hash_signed_lit(tag: u8, neg: bool, text: SymId, interner: &StringInterner, h
     h.write_str(interner.resolve_or_empty(text));
 }
 
-fn hash_type_args(
+pub(crate) fn hash_type_args(
     args: &[TypeArg],
     interner: &StringInterner,
     h: &mut Hasher,
