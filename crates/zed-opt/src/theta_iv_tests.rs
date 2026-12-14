@@ -458,6 +458,7 @@ fn wave_o8_preorder_parbool_and_region_tree_rewrite() -> Res {
     let reg = m.regions.get_mut(root).ok_or("root")?;
     reg.nodes.extend([n_par, n_oob, NodeId(9999)]);
     reg.results.push(fresh);
+    m.cryptosafe_funcs.push(fid);
     let (pre2, cry2) = compute_region_preorder_and_crypto(&m);
     assert!(!pre2.is_empty() && cry2[g0.index()]);
     assert!(value_used_in_region_tree(&m, root, fresh));
