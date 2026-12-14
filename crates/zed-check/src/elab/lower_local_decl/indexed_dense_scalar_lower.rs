@@ -106,10 +106,10 @@ fn lower_scalar_hi(
         return Ok(raw);
     }
     let one = ctx.emit_const(reg, ConstVal::Int(Int::from(1)), int_const_fact(1), span);
-    let f = ring.hi_min.map_or_else(
-        || EdgeFact::typed(ZirType::Int),
-        |lo| bounded_int_fact(lo, ring.hi_max),
-    );
+    let f = match ring.hi_min {
+        Some(lo) => bounded_int_fact(lo, ring.hi_max),
+        None => EdgeFact::typed(ZirType::Int),
+    };
     Ok(ctx.emit_prim(reg, PrimOp::Sub, &[raw, one], f, span))
 }
 
@@ -169,12 +169,8 @@ fn emit_scalar_ring_theta(
     let mut specs = vec![ParamSpec::named(ring.i_sym, i_fact.clone())];
     specs.extend(pr.iter().map(|_| ParamSpec::new(reg_fact.clone())));
     let (tbody, tp) = ctx.create_region(RegionKind::ThetaBody, &specs);
-    let (Some(&p_i), Some(regs)) = (tp.first(), tp.get(1..)) else {
-        return Err(ElabError::UnsupportedExpr {
-            kind: "scalar ring theta parameters",
-            span,
-        });
-    };
+    let p_i = tp.first().copied().unwrap_or(ValueId(0));
+    let regs = tp.get(1..).unwrap_or(&[]);
     ctx.cur_region = tbody;
     let mark = ctx.mark_scope();
     if let Some(&i_def) = ctx.binder_defs.get(&(ring.i_sym, ring.i_span)) {
@@ -213,7 +209,7 @@ fn emit_scalar_ring_theta(
     t_out.extend(pr.iter().map(|_| reg_fact.clone()));
     let th = ctx.builder.emit_theta(br_run, tbody, &t_in, &t_out, span);
     let touts = ctx.try_zir(th, (zed_zir::NodeId(0), Vec::new())).1;
-    Ok(touts.get(1..).map_or_else(|| pr.to_vec(), |s| s.to_vec()))
+    Ok(touts.into_iter().skip(1).collect())
 }
 
 /// Emits the post-construction read `f[hi]` with dense-path semantics:

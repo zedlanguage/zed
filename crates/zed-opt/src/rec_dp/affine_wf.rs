@@ -287,7 +287,10 @@ fn identity(dims: usize) -> Vec<Vec<i64>> {
 /// primitive normal `n`, and adding `c_r >= 0` copies of row `n` to row `r`
 /// (determinant-preserving) lifts every `row_r . d_k` to `>= 0` because
 /// `n . d_k >= 1`.
-fn skew_shear(normal: &[i64], deps: &[Vec<i64>]) -> Result<Vec<Vec<i64>>, AffineWavefrontError> {
+pub(super) fn skew_shear(
+    normal: &[i64],
+    deps: &[Vec<i64>],
+) -> Result<Vec<Vec<i64>>, AffineWavefrontError> {
     let mut u = unimodular_completion(normal)?;
     for row in u.iter_mut().skip(1) {
         let mut lift = 0i128;
@@ -311,17 +314,17 @@ fn skew_shear(normal: &[i64], deps: &[Vec<i64>]) -> Result<Vec<Vec<i64>>, Affine
 
 /// Extended-Euclid column reduction `n W = e_1` tracking `W^{-1}` by the
 /// inverse row operations; the first row of `W^{-1}` is then exactly `n`.
-fn unimodular_completion(normal: &[i64]) -> Result<Vec<Vec<i64>>, AffineWavefrontError> {
+pub(super) fn unimodular_completion(normal: &[i64]) -> Result<Vec<Vec<i64>>, AffineWavefrontError> {
     let dims = normal.len();
     let mut v: Vec<i128> = normal.iter().map(|&c| i128::from(c)).collect();
     let mut winv: Vec<Vec<i128>> = (0..dims)
         .map(|r| (0..dims).map(|c| i128::from(r == c)).collect())
         .collect();
-    while v.iter().filter(|&&c| c != 0).count() > 1 {
-        let piv = (0..dims)
-            .filter(|&i| v[i] != 0)
-            .min_by_key(|&i| v[i].unsigned_abs())
-            .ok_or(AffineWavefrontError::BadNormal)?;
+    while let Some(piv) = (0..dims)
+        .filter(|&i| v[i] != 0)
+        .min_by_key(|&i| v[i].unsigned_abs())
+        .filter(|&p| (0..dims).any(|j| j != p && v[j] != 0))
+    {
         for j in 0..dims {
             if j == piv || v[j] == 0 {
                 continue;
@@ -337,11 +340,8 @@ fn unimodular_completion(normal: &[i64]) -> Result<Vec<Vec<i64>>, AffineWavefron
             }
         }
     }
-    let lead = v
-        .iter()
-        .position(|&c| c != 0)
-        .ok_or(AffineWavefrontError::BadNormal)?;
-    if v[lead].abs() != 1 {
+    let lead = v.iter().position(|&c| c != 0).unwrap_or(0);
+    if v.get(lead).is_none_or(|c| c.abs() != 1) {
         return Err(AffineWavefrontError::BadNormal);
     }
     winv.swap(0, lead);
@@ -361,9 +361,6 @@ fn unimodular_completion(normal: &[i64]) -> Result<Vec<Vec<i64>>, AffineWavefron
 /// pivoting (`O(d^3)` — irreducible for a general dense `d x d` determinant).
 fn determinant(m: &[Vec<i64>]) -> Result<i128, AffineWavefrontError> {
     let n = m.len();
-    if n == 0 {
-        return Ok(1);
-    }
     let mut a: Vec<Vec<i128>> = m
         .iter()
         .map(|row| row.iter().map(|&c| i128::from(c)).collect())

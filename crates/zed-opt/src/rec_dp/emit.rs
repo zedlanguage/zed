@@ -1,28 +1,25 @@
 //! Shared ZIR emission helpers for recursive-to-DP lowering (`Wave O22A`):
-//! a thin builder cursor, integer/boolean primitive shorthands, forwarding
-//! `Gamma` selects, `Theta` plan attachment, and the self-call-intercepting
-//! function-body cloner.
+//! a latching builder cursor, integer/boolean primitive shorthands, forwarding
+//! `Gamma` selects, and the self-call-intercepting function-body cloner.
 
 #![forbid(unsafe_code)]
 
 use std::ops::Range;
 
 use zed_ds::DenseMap;
-use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, DomainSummary, EdgeFact, ElseArm, IdSpan, IntInterval, ModuleBuilder,
-    NodeId, NodeKind, ParamSpec, PrimOp, RegionId, RegionKind, ThetaGenVarSpec, ThetaKeyOnlySplit,
-    ThetaLoopKind, ThetaLoopPlan, ThetaRetentionSpec, ThetaStepCountSpec, ThetaStopKind,
-    ThetaStopSpec, ThetaWavefrontSpec, ValueId, ZirModule, ZirType, validate_theta_plan,
+    NodeId, NodeKind, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
+    ZirType,
 };
 
 use super::RecDpError;
 use super::analyze::RecDpPlan;
 use super::lower_nd::SlabReads;
 use crate::contify_scc_clone::{
-    bind_slice, direct_child_regions, get_node, get_region, region_param_specs, sanitize_fact,
+    bind_slice, direct_child_regions, region_param_specs, sanitize_fact,
 };
 
 /// Unrefined arbitrary-precision integer fact (`Mixed` representation).
@@ -48,21 +45,72 @@ pub(crate) fn slab_fact() -> EdgeFact {
     EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)))
 }
 
-/// Thin emission cursor over a [`ModuleBuilder`].
+/// Latching emission cursor over a [`ModuleBuilder`]: records the first
+/// [`RecDpError`] once and surfaces it from [`Self::finish`].
 pub(crate) struct Em<'b> {
     pub(crate) b: &'b mut ModuleBuilder,
     pub(crate) span: Span,
+    pub(crate) err: Option<RecDpError>,
 }
 
-impl Em<'_> {
-    pub(crate) fn int(&mut self, r: RegionId, c: i64) -> Result<ValueId, RecDpError> {
-        let cv = ConstVal::Int(Int::from(c));
-        Ok(self.b.emit_const(r, cv, int_fact(), self.span)?.1)
+impl<'b> Em<'b> {
+    pub(crate) const fn new(b: &'b mut ModuleBuilder, span: Span) -> Self {
+        Self { b, span, err: None }
     }
 
-    pub(crate) fn exact_int(&mut self, r: RegionId, c: i64) -> Result<ValueId, RecDpError> {
-        let cv = ConstVal::Int(Int::from(c));
-        Ok(self.b.emit_const(r, cv, exact_fact(c), self.span)?.1)
+    pub(crate) fn latch<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
+        match res {
+            Ok(v) => v,
+            Err(e) => {
+                if self.err.is_none() {
+                    self.err = Some(RecDpError::InvalidZir(e));
+                }
+                fallback
+            }
+        }
+    }
+
+    pub(crate) fn fail(&mut self) {
+        if self.err.is_none() {
+            self.err = Some(RecDpError::Malformed);
+        }
+    }
+
+    pub(crate) fn req<T>(&mut self, opt: Option<T>) -> Option<T> {
+        if opt.is_none() {
+            self.fail();
+        }
+        opt
+    }
+
+    pub(crate) fn finish<T>(self, val: T) -> Result<T, RecDpError> {
+        match self.err {
+            Some(e) => Err(e),
+            None => Ok(val),
+        }
+    }
+
+    pub(crate) fn emit_const(
+        &mut self,
+        r: RegionId,
+        cv: ConstVal,
+        f: EdgeFact,
+        sp: Span,
+    ) -> ValueId {
+        let res = self.b.emit_const(r, cv, f, sp);
+        self.latch(res, (NodeId(0), ValueId(0))).1
+    }
+
+    pub(crate) fn int(&mut self, r: RegionId, c: i64) -> ValueId {
+        self.emit_const(r, ConstVal::Int(Int::from(c)), int_fact(), self.span)
+    }
+
+    pub(crate) fn exact_int(&mut self, r: RegionId, c: i64) -> ValueId {
+        self.emit_const(r, ConstVal::Int(Int::from(c)), exact_fact(c), self.span)
+    }
+
+    pub(crate) fn bool_const(&mut self, r: RegionId, v: bool) -> ValueId {
+        self.emit_const(r, ConstVal::Bool(v), bool_fact(), self.span)
     }
 
     pub(crate) fn prim(
@@ -70,75 +118,72 @@ impl Em<'_> {
         r: RegionId,
         op: PrimOp,
         ins: &[ValueId],
-        fact: EdgeFact,
-    ) -> Result<ValueId, RecDpError> {
-        Ok(self.b.emit_prim(r, op, ins, fact, self.span)?.1)
+        f: EdgeFact,
+    ) -> ValueId {
+        let res = self.b.emit_prim(r, op, ins, f, self.span);
+        self.latch(res, (NodeId(0), ValueId(0))).1
     }
 
-    pub(crate) fn add(
-        &mut self,
-        r: RegionId,
-        a: ValueId,
-        b: ValueId,
-    ) -> Result<ValueId, RecDpError> {
+    pub(crate) fn add(&mut self, r: RegionId, a: ValueId, b: ValueId) -> ValueId {
         self.prim(r, PrimOp::Add, &[a, b], int_fact())
     }
 
-    pub(crate) fn sub(
-        &mut self,
-        r: RegionId,
-        a: ValueId,
-        b: ValueId,
-    ) -> Result<ValueId, RecDpError> {
+    pub(crate) fn sub(&mut self, r: RegionId, a: ValueId, b: ValueId) -> ValueId {
         self.prim(r, PrimOp::Sub, &[a, b], int_fact())
     }
 
-    pub(crate) fn mul(
-        &mut self,
-        r: RegionId,
-        a: ValueId,
-        b: ValueId,
-    ) -> Result<ValueId, RecDpError> {
+    pub(crate) fn mul(&mut self, r: RegionId, a: ValueId, b: ValueId) -> ValueId {
         self.prim(r, PrimOp::Mul, &[a, b], int_fact())
     }
 
     /// `a + c` for a small constant step `c`.
-    pub(crate) fn add_const(
-        &mut self,
-        r: RegionId,
-        a: ValueId,
-        c: i64,
-    ) -> Result<ValueId, RecDpError> {
-        let cv = self.int(r, c)?;
+    pub(crate) fn add_const(&mut self, r: RegionId, a: ValueId, c: i64) -> ValueId {
+        let cv = self.int(r, c);
         self.add(r, a, cv)
     }
 
-    pub(crate) fn cmp(
-        &mut self,
-        r: RegionId,
-        op: PrimOp,
-        a: ValueId,
-        b: ValueId,
-    ) -> Result<ValueId, RecDpError> {
+    pub(crate) fn cmp(&mut self, r: RegionId, op: PrimOp, a: ValueId, b: ValueId) -> ValueId {
         self.prim(r, op, &[a, b], bool_fact())
     }
 
-    pub(crate) fn and(
-        &mut self,
-        r: RegionId,
-        a: ValueId,
-        b: ValueId,
-    ) -> Result<ValueId, RecDpError> {
+    pub(crate) fn and(&mut self, r: RegionId, a: ValueId, b: ValueId) -> ValueId {
         self.prim(r, PrimOp::And, &[a, b], bool_fact())
+    }
+
+    pub(crate) fn region_specs(
+        &mut self,
+        kind: RegionKind,
+        specs: &[ParamSpec],
+    ) -> (RegionId, Vec<ValueId>) {
+        let res = self.b.create_region(kind, specs);
+        self.latch(res, (RegionId(0), Vec::new()))
     }
 
     pub(crate) fn region(
         &mut self,
         kind: RegionKind,
         facts: &[EdgeFact],
-    ) -> Result<(RegionId, Vec<ValueId>), RecDpError> {
+    ) -> (RegionId, Vec<ValueId>) {
         let specs: Vec<ParamSpec> = facts.iter().cloned().map(ParamSpec::new).collect();
-        Ok(self.b.create_region(kind, &specs)?)
+        self.region_specs(kind, &specs)
+    }
+
+    pub(crate) fn set_results(&mut self, r: RegionId, results: &[ValueId]) {
+        let res = self.b.set_region_results(r, results);
+        self.latch(res, ());
+    }
+
+    pub(crate) fn gamma(
+        &mut self,
+        r: RegionId,
+        pred: ValueId,
+        fwd: &[ValueId],
+        branches: &[RegionId],
+        outs: &[EdgeFact],
+        sp: Span,
+    ) -> Vec<ValueId> {
+        let res = self.b.emit_gamma(r, pred, fwd, branches, outs, sp);
+        self.latch(res, (NodeId(0), Vec::new())).1
     }
 
     /// Two-way `Gamma(pred)`: the `false` arm forwards `fwd[keep]` unchanged,
@@ -149,26 +194,23 @@ impl Em<'_> {
         pred: ValueId,
         fwd: &[ValueId],
         keep: Range<usize>,
-        then_fn: impl FnOnce(&mut Self, RegionId, &[ValueId]) -> Result<Vec<ValueId>, RecDpError>,
-    ) -> Result<Vec<ValueId>, RecDpError> {
+        then_fn: impl FnOnce(&mut Self, RegionId, &[ValueId]) -> Vec<ValueId>,
+    ) -> Vec<ValueId> {
         let facts = vec![int_fact(); fwd.len()];
-        let (else_r, else_ps) = self.region(RegionKind::GammaBranch, &facts)?;
-        let kept = else_ps
-            .get(keep.clone())
-            .ok_or(RecDpError::Malformed)?
-            .to_vec();
-        self.b.set_region_results(else_r, &kept)?;
-        let (then_r, then_ps) = self.region(RegionKind::GammaBranch, &facts)?;
-        let res = then_fn(self, then_r, &then_ps)?;
+        let (else_r, else_ps) = self.region(RegionKind::GammaBranch, &facts);
+        let Some(kept) = self.req(else_ps.get(keep).map(<[ValueId]>::to_vec)) else {
+            return Vec::new();
+        };
+        self.set_results(else_r, &kept);
+        let (then_r, then_ps) = self.region(RegionKind::GammaBranch, &facts);
+        let res = then_fn(self, then_r, &then_ps);
         if res.len() != kept.len() {
-            return Err(RecDpError::Malformed);
+            self.fail();
+            return vec![ValueId(0); kept.len()];
         }
-        self.b.set_region_results(then_r, &res)?;
+        self.set_results(then_r, &res);
         let outs = vec![int_fact(); kept.len()];
-        Ok(self
-            .b
-            .emit_gamma(r, pred, fwd, &[else_r, then_r], &outs, self.span)?
-            .1)
+        self.gamma(r, pred, fwd, &[else_r, then_r], &outs, self.span)
     }
 
     /// Emits a do-while `Theta` and returns its final carried values.
@@ -178,61 +220,10 @@ impl Em<'_> {
         body: RegionId,
         init: &[ValueId],
         facts: &[EdgeFact],
-    ) -> Result<Vec<ValueId>, RecDpError> {
-        Ok(self.b.emit_theta(r, body, init, facts, self.span)?.1)
+    ) -> Vec<ValueId> {
+        let res = self.b.emit_theta(r, body, init, facts, self.span);
+        self.latch(res, (NodeId(0), Vec::new())).1
     }
-}
-
-/// Attaches a validated `GenLoop` plan with `FixedRing(ring)` retention and an
-/// optional certified `d`-dimensional wavefront.
-pub(crate) fn attach_ring_plan(
-    em: &mut Em<'_>,
-    (name, state_ty): (SymId, ZirType),
-    (ring, lag): (u32, u32),
-    wavefront: Option<ThetaWavefrontSpec>,
-    interner: &Interner,
-) -> bool {
-    let gv = ThetaGenVarSpec {
-        slot: 0,
-        ty: state_ty,
-        local: false,
-        carry_forward: false,
-        max_lookback: lag,
-        retention: ThetaRetentionSpec::FixedRing(ring),
-        may_carry_skipped_sentinel: false,
-        debug_name: Some(name),
-    };
-    let stops = vec![ThetaStopSpec {
-        kind: ThetaStopKind::WhileBefore,
-        is_presburger: true,
-        can_bubble_atom: false,
-        reads_primed: false,
-    }];
-    let mut plan = ThetaLoopPlan::new(
-        ThetaLoopKind::GenLoop,
-        vec![gv],
-        Vec::new(),
-        stops,
-        Vec::new(),
-        ThetaStepCountSpec::PresburgerSymbolic {
-            min_steps: 1,
-            has_upper_bound: true,
-        },
-        None,
-        ThetaKeyOnlySplit::default(),
-        true,
-        Some(name),
-        em.span,
-        interner,
-    );
-    if let Some(wf) = wavefront {
-        plan = plan.with_wavefront(wf, interner);
-    }
-    let ok = validate_theta_plan(&plan).is_ok();
-    if ok {
-        em.b.attach_theta_plan(plan);
-    }
-    ok
 }
 
 /// How a cloned direct self-call is materialized.
@@ -267,7 +258,7 @@ pub(crate) fn clone_body(
     dst: RegionId,
     params: &[ValueId],
     calls: &CallImpl<'_>,
-) -> Result<ValueId, RecDpError> {
+) -> ValueId {
     let mut cl = Cloner {
         src,
         plan,
@@ -276,7 +267,7 @@ pub(crate) fn clone_body(
         vmap: DenseMap::with_capacity(src.values.len()),
         rmap: DenseMap::with_capacity(16),
     };
-    cl.run(em, dst)
+    cl.run(em, dst).unwrap_or(ValueId(0))
 }
 
 struct Cloner<'s, 'c> {
@@ -289,21 +280,26 @@ struct Cloner<'s, 'c> {
 }
 
 impl Cloner<'_, '_> {
-    fn run(&mut self, em: &mut Em<'_>, dst: RegionId) -> Result<ValueId, RecDpError> {
+    fn run(&mut self, em: &mut Em<'_>, dst: RegionId) -> Option<ValueId> {
         let src = self.src;
         let body = self.plan.body;
-        bind_slice(&mut self.vmap, &get_region(src, body)?.params, self.params);
+        let body_reg = em.req(src.regions.get(body))?;
+        bind_slice(&mut self.vmap, &body_reg.params, self.params);
         self.rmap.insert(body, dst);
         let mut stack: Vec<(RegionId, RegionId, usize)> = vec![(body, dst, 0)];
         while let Some((src_r, dst_r, cursor)) = stack.last_mut() {
             let (src_r, dst_r) = (*src_r, *dst_r);
-            let nodes = &get_region(src, src_r)?.nodes;
-            if *cursor < nodes.len() {
-                let nid = nodes[*cursor];
-                if let Some(child) = self.next_uncloned_branch(nid)? {
-                    let c_reg = get_region(src, child)?;
+            let reg = em.req(src.regions.get(src_r))?;
+            if *cursor < reg.nodes.len() {
+                let nid = reg.nodes[*cursor];
+                let node = em.req(src.nodes.get(nid))?;
+                let child = direct_child_regions(src, node.kind)
+                    .into_iter()
+                    .find(|&c| self.rmap.get(c).is_none());
+                if let Some(child) = child {
+                    let c_reg = em.req(src.regions.get(child))?;
                     let specs = region_param_specs(src, &c_reg.params);
-                    let (child_dst, ps) = em.b.create_region(c_reg.kind, &specs)?;
+                    let (child_dst, ps) = em.region_specs(c_reg.kind, &specs);
                     bind_slice(&mut self.vmap, &c_reg.params, &ps);
                     self.rmap.insert(child, child_dst);
                     stack.push((child, child_dst, 0));
@@ -314,31 +310,17 @@ impl Cloner<'_, '_> {
             } else {
                 stack.pop();
                 if src_r != body {
-                    let res: Vec<ValueId> = get_region(src, src_r)?
-                        .results
-                        .iter()
-                        .map(|&v| self.map(v))
-                        .collect();
-                    em.b.set_region_results(dst_r, &res)?;
+                    let res: Vec<ValueId> = reg.results.iter().map(|&v| self.map(v)).collect();
+                    em.set_results(dst_r, &res);
                 }
             }
         }
-        let r0 = *get_region(src, body)?
-            .results
-            .first()
-            .ok_or(RecDpError::Malformed)?;
-        Ok(self.map(r0))
+        let &r0 = em.req(body_reg.results.first())?;
+        Some(self.map(r0))
     }
 
     fn map(&self, v: ValueId) -> ValueId {
         self.vmap.get(v).copied().unwrap_or(v)
-    }
-
-    fn next_uncloned_branch(&self, nid: NodeId) -> Result<Option<RegionId>, RecDpError> {
-        let kind = get_node(self.src, nid)?.kind;
-        Ok(direct_child_regions(self.src, kind)
-            .into_iter()
-            .find(|&c| self.rmap.get(c).is_none()))
     }
 
     fn emit_node(
@@ -347,9 +329,9 @@ impl Cloner<'_, '_> {
         in_root: bool,
         dst: RegionId,
         nid: NodeId,
-    ) -> Result<(), RecDpError> {
+    ) -> Option<()> {
         let src = self.src;
-        let kind = get_node(src, nid)?.kind;
+        let kind = em.req(src.nodes.get(nid))?.kind;
         let outs = src.node_outputs(nid).unwrap_or(&[]);
         let ins: Vec<ValueId> = src
             .node_inputs(nid)
@@ -365,55 +347,49 @@ impl Cloner<'_, '_> {
         let sp = src.node_span(nid).unwrap_or(em.span);
         let new_outs: Vec<ValueId> = match kind {
             NodeKind::Const(cid) => {
-                let cv = src.const_val(cid).cloned().ok_or(RecDpError::Malformed)?;
-                vec![em.b.emit_const(dst, cv, first_fact, sp)?.1]
+                let cv = em.req(src.const_val(cid).cloned())?;
+                vec![em.emit_const(dst, cv, first_fact, sp)]
             }
-            NodeKind::Prim(op) => em.b.emit_node(dst, NodeKind::Prim(op), &ins, &facts, sp)?.1,
+            NodeKind::Prim(op) => {
+                let res = em.b.emit_node(dst, NodeKind::Prim(op), &ins, &facts, sp);
+                em.latch(res, (NodeId(0), Vec::new())).1
+            }
             NodeKind::LoadParam { index } if in_root => {
-                vec![
-                    *self
-                        .params
-                        .get(index as usize)
-                        .ok_or(RecDpError::Malformed)?,
-                ]
+                vec![*em.req(self.params.get(index as usize))?]
             }
             NodeKind::LoadParam { index } => {
-                vec![em.b.emit_load_param(dst, index, first_fact, sp)?.1]
+                let res = em.b.emit_load_param(dst, index, first_fact, sp);
+                vec![em.latch(res, (NodeId(0), ValueId(0))).1]
             }
             NodeKind::Return => Vec::new(),
             NodeKind::Apply {
                 target: ApplyTarget::Direct(_),
             } => {
-                let pos = self
-                    .plan
-                    .calls
-                    .binary_search_by_key(&nid, |&(c, _)| c)
-                    .map_err(|_| RecDpError::Malformed)?;
-                let k = self.plan.calls[pos].1;
-                vec![self.emit_call(em, dst, k, &ins, &first_fact)?]
+                let pos = em.req(self.plan.calls.binary_search_by_key(&nid, |&(c, _)| c).ok())?;
+                vec![self.emit_call(em, dst, self.plan.calls[pos].1, &ins, &first_fact)?]
             }
             NodeKind::Gamma { branches } => {
-                let brs = src
+                let (&pred, fwd) = em.req(ins.split_first())?;
+                let brs: Vec<RegionId> = src
                     .gamma_branches(branches)
                     .unwrap_or(&[])
                     .iter()
-                    .map(|&r| self.rmap.get(r).copied().ok_or(RecDpError::Malformed))
-                    .collect::<Result<Vec<RegionId>, RecDpError>>()?;
-                let (pred, fwd) = ins.split_first().ok_or(RecDpError::Malformed)?;
-                em.b.emit_gamma(dst, *pred, fwd, &brs, &facts, sp)?.1
+                    .map(|&r| self.rmap.get(r).copied().unwrap_or(r))
+                    .collect();
+                em.gamma(dst, pred, fwd, &brs, &facts, sp)
             }
             NodeKind::ElseHandle {
                 body,
                 arms,
                 default_arm,
-            } => self.emit_else(em, dst, (body, arms, default_arm), (&ins, &facts, sp))?,
-            _ => return Err(RecDpError::Malformed),
+            } => self.emit_else(em, dst, (body, arms, default_arm), (&ins, &facts, sp)),
+            _ => {
+                em.fail();
+                return None;
+            }
         };
-        if new_outs.len() != outs.len() && !matches!(kind, NodeKind::Return) {
-            return Err(RecDpError::Malformed);
-        }
         bind_slice(&mut self.vmap, outs, &new_outs);
-        Ok(())
+        Some(())
     }
 
     fn emit_else(
@@ -422,28 +398,22 @@ impl Cloner<'_, '_> {
         dst: RegionId,
         (body, arms, default_arm): (RegionId, IdSpan, Option<RegionId>),
         (ins, facts, sp): (&[ValueId], &[EdgeFact], Span),
-    ) -> Result<Vec<ValueId>, RecDpError> {
-        let nb = *self.rmap.get(body).ok_or(RecDpError::Malformed)?;
-        let new_arms = self
+    ) -> Vec<ValueId> {
+        let nb = self.rmap.get(body).copied().unwrap_or(body);
+        let new_arms: Vec<ElseArm> = self
             .src
             .else_arms(arms)
             .unwrap_or(&[])
             .iter()
-            .map(|a| {
-                Ok(ElseArm {
-                    atom: a.atom,
-                    handler: *self.rmap.get(a.handler).ok_or(RecDpError::Malformed)?,
-                })
+            .map(|a| ElseArm {
+                atom: a.atom,
+                handler: self.rmap.get(a.handler).copied().unwrap_or(a.handler),
             })
-            .collect::<Result<Vec<_>, RecDpError>>()?;
-        let new_def = match default_arm {
-            Some(d) => Some(*self.rmap.get(d).ok_or(RecDpError::Malformed)?),
-            None => None,
-        };
-        Ok(em
-            .b
-            .emit_else_handle(dst, nb, &new_arms, new_def, ins, facts, sp)?
-            .1)
+            .collect();
+        let new_def = default_arm.map(|d| self.rmap.get(d).copied().unwrap_or(d));
+        let res =
+            em.b.emit_else_handle(dst, nb, &new_arms, new_def, ins, facts, sp);
+        em.latch(res, (NodeId(0), Vec::new())).1
     }
 
     fn emit_call(
@@ -453,15 +423,15 @@ impl Cloner<'_, '_> {
         k: usize,
         ins: &[ValueId],
         fact: &EdgeFact,
-    ) -> Result<ValueId, RecDpError> {
+    ) -> Option<ValueId> {
         match self.calls {
-            CallImpl::Dummy(c) => em.int(dst, *c),
+            CallImpl::Dummy(c) => Some(em.int(dst, *c)),
             CallImpl::Recurse => {
                 let target = ApplyTarget::Direct(self.plan.func);
-                let outs =
-                    em.b.emit_apply(dst, target, ins, std::slice::from_ref(fact), em.span)?
-                        .1;
-                outs.first().copied().ok_or(RecDpError::Malformed)
+                let res =
+                    em.b.emit_apply(dst, target, ins, std::slice::from_ref(fact), em.span);
+                let outs = em.latch(res, (NodeId(0), Vec::new())).1;
+                Some(outs.first().copied().unwrap_or(ValueId(0)))
             }
             CallImpl::Registers(regs) => {
                 let lag = self
@@ -470,11 +440,13 @@ impl Cloner<'_, '_> {
                     .get(k)
                     .and_then(|d| d.first())
                     .map_or(0, |c| c.unsigned_abs());
-                let slot = usize::try_from(lag).ok().and_then(|l| l.checked_sub(1));
-                slot.and_then(|s| regs.get(s).copied())
-                    .ok_or(RecDpError::Malformed)
+                let val = usize::try_from(lag)
+                    .ok()
+                    .and_then(|l| l.checked_sub(1))
+                    .and_then(|s| regs.get(s).copied());
+                em.req(val)
             }
-            CallImpl::Slab(reads) => reads.emit_read(em, dst, k),
+            CallImpl::Slab(reads) => Some(reads.emit_read(em, dst, k)),
         }
     }
 }

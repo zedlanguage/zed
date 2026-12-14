@@ -69,7 +69,13 @@ fn eval_jit(
     Ok(out)
 }
 
-fn assert_jit_eq(a: &ZirModule, b: &ZirModule, it: &Interner, sym: SymId, args: &[i64]) -> Res {
+pub(super) fn assert_jit_eq(
+    a: &ZirModule,
+    b: &ZirModule,
+    it: &Interner,
+    sym: SymId,
+    args: &[i64],
+) -> Res {
     assert_eq!(eval_jit(a, it, sym, args)?, eval_jit(b, it, sym, args)?);
     Ok(())
 }

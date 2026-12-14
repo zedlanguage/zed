@@ -25,6 +25,12 @@ pub mod affine_wf;
 mod affine_solve;
 mod analyze;
 mod analyze_domain;
+#[cfg(test)]
+mod cov_a_tests;
+#[cfg(test)]
+mod cov_b_tests;
+#[cfg(test)]
+mod cov_c_tests;
 mod emit;
 mod guard;
 mod lower_1d;
@@ -50,7 +56,7 @@ pub use affine_wf::{
 };
 
 use self::analyze::{DpMode, ElseKind, RecDpPlan, Reject, analyze_func, special_func_mask};
-use self::emit::{CallImpl, Em, bool_fact, clone_body, dummy_value};
+use self::emit::{CallImpl, Em, clone_body, dummy_value};
 use crate::OptError;
 use crate::contify_scc_clone::{get_region, region_param_specs, sanitize_fact};
 use crate::laws::compact::compact_module;
@@ -205,7 +211,7 @@ fn lower_all(
 }
 
 /// Emits the replacement body `Gamma(in_domain(p), [else_path, dp_path])`.
-fn lower_plan(
+pub(super) fn lower_plan(
     src: &ZirModule,
     b: &mut ModuleBuilder,
     plan: &RecDpPlan,
@@ -213,63 +219,69 @@ fn lower_plan(
     stats: &mut RecDpStats,
 ) -> Result<RegionId, RecDpError> {
     let span = src.funcs.get(plan.func).ok_or(RecDpError::Malformed)?.span;
-    let mut em = Em { b, span };
     let specs = region_param_specs(src, &get_region(src, plan.body)?.params);
-    let (body, fparams) = em.b.create_region(RegionKind::Function, &specs)?;
-    let p: Vec<ValueId> = plan
-        .dims
-        .iter()
-        .map(|d| fparams.get(d.param).copied().ok_or(RecDpError::Malformed))
-        .collect::<Result<_, _>>()?;
-    let ok = emit_in_domain(&mut em, body, plan, &p)?;
-    let (else_r, _) = em.region(RegionKind::GammaBranch, &[])?;
+    let mut em = Em::new(b, span);
+    let (body, fparams) = em.region_specs(RegionKind::Function, &specs);
+    let mut p = Vec::with_capacity(plan.dims.len());
+    for d in &plan.dims {
+        let Some(&pv) = fparams.get(d.param) else {
+            em.fail();
+            return em.finish(body);
+        };
+        p.push(pv);
+    }
+    let ok = emit_in_domain(&mut em, body, plan, &p);
+    let (else_r, _) = em.region(RegionKind::GammaBranch, &[]);
     let else_impl = match plan.else_kind {
         ElseKind::BaseDirect => CallImpl::Dummy(dummy_value(plan)),
         ElseKind::Fallback => CallImpl::Recurse,
     };
     stats.fallback_guards += usize::from(plan.else_kind == ElseKind::Fallback);
-    let else_v = clone_body(src, &mut em, plan, else_r, &fparams, &else_impl)?;
-    em.b.set_region_results(else_r, &[else_v])?;
-    let (dp_r, _) = em.region(RegionKind::GammaBranch, &[])?;
+    let else_v = clone_body(src, &mut em, plan, else_r, &fparams, &else_impl);
+    em.set_results(else_r, &[else_v]);
+    let (dp_r, _) = em.region(RegionKind::GammaBranch, &[]);
     let at = (dp_r, fparams.as_slice(), p.as_slice());
     let (dp_v, attached) = match &plan.mode {
         DpMode::Matrix(m) => {
             stats.matrix_lowered += 1;
-            (
-                lower_matrix::lower_matrix(src, &mut em, plan, m, at)?,
-                false,
-            )
+            (lower_matrix::lower_matrix(src, &mut em, plan, m, at), false)
         }
         DpMode::Rolling => {
             stats.rolling_lowered += 1;
-            lower_1d::lower_rolling(src, &mut em, plan, at, interner)?
+            lower_1d::lower_rolling(src, &mut em, plan, at, interner)
         }
         DpMode::Slab => {
             stats.wavefront_lowered += 1;
-            lower_nd::lower_slab(src, &mut em, plan, at, interner)?
+            lower_nd::lower_slab(src, &mut em, plan, at, interner)
         }
     };
+    em.set_results(dp_r, &[dp_v]);
+    let out_fact: EdgeFact = sanitize_fact(Some(&plan.result_fact));
+    let outs = em.gamma(body, ok, &[], &[else_r, dp_r], &[out_fact], span);
+    em.set_results(body, &outs);
+    let body = em.finish(body)?;
     stats.plans_attached += usize::from(attached);
     stats.funcs_lowered += 1;
-    em.b.set_region_results(dp_r, &[dp_v])?;
-    let out_fact: EdgeFact = sanitize_fact(Some(&plan.result_fact));
-    let outs =
-        em.b.emit_gamma(body, ok, &[], &[else_r, dp_r], &[out_fact], span)?
-            .1;
-    em.b.set_region_results(body, &outs)?;
     Ok(body)
 }
 
 /// `p` lies on the anchored side of every axis (matrix mode: `p_0 >= n0`).
-fn emit_in_domain(
+pub(super) fn emit_in_domain(
     em: &mut Em<'_>,
     r: RegionId,
     plan: &RecDpPlan,
     p: &[ValueId],
-) -> Result<ValueId, RecDpError> {
+) -> ValueId {
+    if p.len() < plan.dims.len() {
+        em.fail();
+        return ValueId(0);
+    }
     if let DpMode::Matrix(m) = &plan.mode {
-        let n0 = em.int(r, m.n0)?;
-        let p0 = *p.first().ok_or(RecDpError::Malformed)?;
+        let Some(&p0) = p.first() else {
+            em.fail();
+            return ValueId(0);
+        };
+        let n0 = em.int(r, m.n0);
         return em.cmp(r, PrimOp::Ge, p0, n0);
     }
     let mut acc: Option<ValueId> = None;
@@ -277,19 +289,16 @@ fn emit_in_domain(
         let Some(a) = dp.anchor else {
             continue;
         };
-        let av = em.int(r, a)?;
+        let av = em.int(r, a);
         let op = if dp.sigma > 0 { PrimOp::Ge } else { PrimOp::Le };
-        let test = em.cmp(r, op, p[axis], av)?;
+        let test = em.cmp(r, op, p[axis], av);
         acc = Some(match acc {
-            Some(x) => em.and(r, x, test)?,
+            Some(x) => em.and(r, x, test),
             None => test,
         });
     }
     match acc {
-        Some(v) => Ok(v),
-        None => Ok(em
-            .b
-            .emit_const(r, zed_zir::ConstVal::Bool(true), bool_fact(), em.span)?
-            .1),
+        Some(v) => v,
+        None => em.bool_const(r, true),
     }
 }

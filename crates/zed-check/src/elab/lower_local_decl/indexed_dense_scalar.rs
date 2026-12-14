@@ -106,9 +106,8 @@ pub(super) fn try_plan_scalar_ring_1d(
         hi_expr,
         hi_below,
     )?;
-    let only_final_reads = post_reads.iter().all(|r| match r.as_slice() {
-        [k] => expr_matches_hi(ctx.ast, ctx.resolved, ctx.interner, *k, hi_spec),
-        _ => false,
+    let only_final_reads = post_reads.iter().all(|r| {
+        r.len() == 1 && expr_matches_hi(ctx.ast, ctx.resolved, ctx.interner, r[0], hi_spec)
     });
     if !only_final_reads {
         return None;
@@ -116,7 +115,7 @@ pub(super) fn try_plan_scalar_ring_1d(
     let i_def = *ctx.binder_defs.get(&(i_sym, i_span))?;
     let lag = scalar_ring_max_lag(ctx, def_id, (i_sym, i_def), value)?.max(1);
     let bases = classify_scalar_bases(ctx, (def_id, name), boundaries, main_lo)?;
-    if bases.len() < usize::try_from(lag).ok()? {
+    if bases.len() < lag as usize {
         return None;
     }
     Some(DenseFamilyPlan::ScalarRing1D {
@@ -158,24 +157,21 @@ fn scalar_ring_max_lag(
     collect_def_index_reads(ctx, def_id, 1, value, &mut reads)?;
     let mut max_lag = 0u32;
     for read in &reads {
-        let [idx] = read.as_slice() else {
-            return None;
-        };
+        let idx = read[0];
         let RelativeOffset::NegativeLookback(d) =
-            classify_relative_offset(ctx.ast, ctx.interner, *idx, Some(i_sym))
+            classify_relative_offset(ctx.ast, ctx.interner, idx, Some(i_sym))
         else {
             return None;
         };
-        let Some(Expr::Binary { lhs, .. }) = ctx.ast.expr(*idx) else {
-            return None;
-        };
-        if ctx.resolved.expr_resolution(*lhs) != Some(&Resolution::Single(i_def)) {
+        let lhs_is_i = matches!(
+            ctx.ast.expr(idx),
+            Some(Expr::Binary { lhs, .. })
+                if ctx.resolved.expr_resolution(*lhs) == Some(&Resolution::Single(i_def))
+        );
+        if !lhs_is_i || !(1..=i64::from(MAX_SCALAR_RING_LAG)).contains(&d) {
             return None;
         }
-        let d = u32::try_from(d)
-            .ok()
-            .filter(|d| (1..=MAX_SCALAR_RING_LAG).contains(d))?;
-        max_lag = max_lag.max(d);
+        max_lag = max_lag.max(d as u32);
     }
     Some(max_lag)
 }
@@ -190,10 +186,10 @@ fn classify_scalar_bases(
     main_lo: i64,
 ) -> Option<Vec<ScalarRingBase>> {
     let count = boundaries.len();
-    if count == 0 || count > usize::try_from(MAX_SCALAR_RING_LAG).ok()? {
+    if count == 0 || count > MAX_SCALAR_RING_LAG as usize {
         return None;
     }
-    let first = main_lo.checked_sub(i64::try_from(count).ok()?)?;
+    let first = main_lo.checked_sub(count as i64)?;
     let mut seen = vec![false; count];
     let mut out = Vec::with_capacity(count);
     for b in boundaries {
@@ -207,7 +203,7 @@ fn classify_scalar_bases(
         if c < first || c >= main_lo {
             return None;
         }
-        let slot = seen.get_mut(usize::try_from(c.checked_sub(first)?).ok()?)?;
+        let slot = &mut seen[(c - first) as usize];
         if *slot {
             return None;
         }
@@ -234,6 +230,9 @@ fn hi_spec_min(ctx: &ZirLowerer<'_>, spec: HiSpec) -> Option<i64> {
     }
 }
 
+#[cfg(test)]
+#[path = "indexed_dense_scalar_cov_tests.rs"]
+mod cov_tests;
 #[cfg(test)]
 #[path = "indexed_dense_scalar_tests.rs"]
 mod tests;
