@@ -122,43 +122,51 @@ main() -> int = 0;
 #[test]
 fn legacy_and_dot_assign_watch_probes_bound_infinite_loops_and_reject_foreign_calls() {
     let mut cache = BTreeMap::new();
-    let hash = Digest::from_bytes([13u8; 32]);
-    let src = r#"
+    let hash_loop = Digest::from_bytes([13u8; 32]);
+    let loop_src = r#"
+loop_forever(n: int) -> int = loop_forever(n + 1);
+
+//> loop_forever(0)
+main() -> int = 0;
+"#;
+    let hash_ffi = Digest::from_bytes([14u8; 32]);
+    let ffi_src = r#"
 @foreign("c", "labs")
 c_labs: (i64) -> i64;
 
 call_foreign(x: i64) -> i64 = c_labs(x);
-loop_forever(n: int) -> int = loop_forever(n + 1);
 pure_ok(n: int) -> int = n + 7;
 
-//> loop_forever(0)
 //> c_labs(-5)
 //> call_foreign(-9)
 //> pure_ok(35)
 main() -> int = 0;
 "#;
     for mode in [SyntaxMode::Legacy, SyntaxMode::DotAssign] {
-        let res = eval_pure_watch_probes(src, hash, &mut cache, mode);
-        assert_eq!(res.len(), 4);
+        let loop_res = eval_pure_watch_probes(loop_src, hash_loop, &mut cache, mode);
+        assert_eq!(loop_res.len(), 1);
         assert!(
-            matches!(&res[0].status, WatchProbeStatus::EvalError { .. }),
+            matches!(&loop_res[0].status, WatchProbeStatus::EvalError { .. }),
             "infinite loop in {mode:?} must terminate with EvalError, got {:?}",
+            loop_res[0].status
+        );
+
+        let res = eval_pure_watch_probes(ffi_src, hash_ffi, &mut cache, mode);
+        assert_eq!(res.len(), 3);
+        assert!(
+            matches!(&res[0].status, WatchProbeStatus::RejectedImpure { .. }),
+            "direct @foreign call in {mode:?} must fail closed, got {:?}",
             res[0].status
         );
         assert!(
             matches!(&res[1].status, WatchProbeStatus::RejectedImpure { .. }),
-            "direct @foreign call in {mode:?} must fail closed, got {:?}",
+            "transitive @foreign call in {mode:?} must fail closed, got {:?}",
             res[1].status
         );
         assert!(
-            matches!(&res[2].status, WatchProbeStatus::RejectedImpure { .. }),
-            "transitive @foreign call in {mode:?} must fail closed, got {:?}",
-            res[2].status
-        );
-        assert!(
-            matches!(&res[3].status, WatchProbeStatus::Ok { surface, .. } if surface == "42"),
+            matches!(&res[2].status, WatchProbeStatus::Ok { surface, .. } if surface == "42"),
             "pure probe in unreached @foreign unit must succeed in {mode:?}, got {:?}",
-            res[3].status
+            res[2].status
         );
     }
 }
