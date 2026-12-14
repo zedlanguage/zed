@@ -361,3 +361,35 @@ fn validate_and_lower_affine_matrix_fsm_fallback_and_tupled() -> TestResult {
     assert!(!bad_fn.verify_digest(&interner));
     Ok(())
 }
+
+#[test]
+fn fsm_lift_depends_on_input_elem_modulo_states() -> TestResult {
+    use zed_zir::{NodeKind, PrimOp};
+    let mut interner = Interner::new();
+    let plan = ScanPlan::new(
+        ScanDirection::Inclusive,
+        AssociativeCombiner::Single(AtomicCombiner::FiniteStateMap { states: 4 }),
+        ScanExecutionStrategy::BlellochParallel,
+        ScanIdentity::FsmIdentity { states: 4 },
+        assoc_proof(true),
+    );
+    let lowered = lower_scan_plan_to_zir(&plan, &mut interner)?;
+    validate_module(&lowered.module)?;
+    let has_add = lowered
+        .module
+        .nodes
+        .as_slice()
+        .iter()
+        .any(|n| matches!(n.kind, NodeKind::Prim(PrimOp::Add)));
+    let has_mod = lowered
+        .module
+        .nodes
+        .as_slice()
+        .iter()
+        .any(|n| matches!(n.kind, NodeKind::Prim(PrimOp::Mod)));
+    assert!(
+        has_add && has_mod,
+        "FSM lift must compute (s + elem) mod states"
+    );
+    Ok(())
+}

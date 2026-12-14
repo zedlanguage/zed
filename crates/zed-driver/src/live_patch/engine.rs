@@ -70,6 +70,7 @@ pub struct LivePatchEngine {
     pub values: LiveValueStore,
     /// Cooperative safepoint barrier for pause & speculative lane cancellation.
     pub barrier: SafepointBarrier,
+    pub(crate) unit_slots: BTreeMap<String, BTreeSet<FnSlotId>>,
 }
 
 impl LivePatchEngine {

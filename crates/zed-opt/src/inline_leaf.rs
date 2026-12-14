@@ -19,6 +19,9 @@ use crate::laws::clone::inline_region_into;
 use crate::laws::compact::compact_module;
 use crate::laws::index::{ModuleIndex, RewriteBatch};
 
+#[path = "inline_restitute_guard.rs"]
+pub(crate) mod inline_restitute_guard;
+
 /// Maximum total ZIR nodes (across nested `Gamma`/`ElseHandle` regions) for a
 /// leaf callee to qualify for direct-call inlining.
 pub const MAX_LEAF_INLINE_NODES: usize = 24;
@@ -191,6 +194,8 @@ fn collect_inline_sites(
             let Some(reg) = module.regions.get(rid) else {
                 continue;
             };
+            let gamma_sources =
+                inline_restitute_guard::collect_region_gamma_guard_sources(module, rid, &reg.nodes);
             for &nid in &reg.nodes {
                 let Some(NodeKind::Apply {
                     target: ApplyTarget::Direct(callee_fid),
@@ -217,6 +222,15 @@ fn collect_inline_sites(
                 let outputs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
                 if inputs.len() != callee_reg.params.len()
                     || outputs.len() != callee_reg.results.len()
+                    || inline_restitute_guard::breaks_call_restitution(
+                        module,
+                        rid,
+                        nid,
+                        callee_def.body,
+                        &inputs,
+                        &outputs,
+                        &gamma_sources,
+                    )
                 {
                     continue;
                 }

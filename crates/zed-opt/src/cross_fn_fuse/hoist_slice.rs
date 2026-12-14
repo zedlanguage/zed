@@ -14,7 +14,7 @@ use crate::inline_small_clone::{alloc_value_pub, push_child_regions};
 use super::clone::{
     clone_single_node_full, collect_subtree_regions, push_value_slice, sanitize_cloned_fact,
 };
-use super::hoist::{CountedStreamConsumer, ProjectedGammaPlan, RegionSlicePlan};
+use super::hoist::{ConsumerAccSlot, CountedStreamConsumer, ProjectedGammaPlan, RegionSlicePlan};
 
 #[derive(Clone, Copy)]
 pub(super) struct SliceCtx<'a> {
@@ -420,4 +420,48 @@ pub(super) fn clone_projected_gamma(
         n.outputs = out_span;
     }
     Some(new_nid)
+}
+
+pub(super) fn slice_with_internal_state_closure(
+    module: &ZirModule,
+    cons_body: RegionId,
+    breg: &zed_zir::Region,
+    mutated_internal: &FastHashMap<usize, ValueId>,
+    ctx: SliceCtx<'_>,
+    acc_slots: &mut Vec<ConsumerAccSlot>,
+) -> Option<(RegionSlicePlan, bool, Vec<ValueId>)> {
+    let mut promoted: FastHashSet<usize> = FastHashSet::default();
+    loop {
+        let targets: Vec<ValueId> = acc_slots.iter().map(|s| s.body_next).collect();
+        let (mut uses_idx, mut captured_outer, mut parent_caps) = (false, Vec::new(), Vec::new());
+        let plan = build_region_slice_plan(
+            module,
+            cons_body,
+            &targets,
+            ctx,
+            0,
+            &mut uses_idx,
+            &mut captured_outer,
+            &mut parent_caps,
+        )?;
+        let mut added = false;
+        for &slot_idx in &plan.used_param_indices {
+            if let Some(&init_val) = mutated_internal.get(&slot_idx)
+                && promoted.insert(slot_idx)
+            {
+                let body_param = breg.params[slot_idx];
+                acc_slots.push(ConsumerAccSlot {
+                    init_val,
+                    body_param,
+                    body_next: breg.results[1 + slot_idx],
+                    caller_out: None,
+                    fact: sanitize_cloned_fact(module.edge_fact(body_param)),
+                });
+                added = true;
+            }
+        }
+        if !added {
+            return Some((plan, uses_idx, captured_outer));
+        }
+    }
 }

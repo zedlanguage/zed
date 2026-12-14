@@ -377,7 +377,12 @@ impl Function<'_> {
         let Some(&first) = a.first() else {
             return Err(err);
         };
-        if p == P::Add && matches!(self.ty(first), ZirType::Str) {
+        if p == P::Add
+            && [out]
+                .into_iter()
+                .chain(a.iter().copied())
+                .any(|v| matches!(self.ty(v), ZirType::Str))
+        {
             self.gets(a);
             self.ins("i32.const 1 call $concat");
             return Ok(());
@@ -395,6 +400,15 @@ impl Function<'_> {
             });
         if let Some(ty) = float {
             return self.float(p, a, ty, err);
+        }
+        if p == P::Add
+            && a.len() == 2
+            && !matches!(self.ty(out), ZirType::Int)
+            && !a.iter().all(|&v| matches!(self.ty(v), ZirType::Int))
+        {
+            self.gets(a);
+            self.ins("call $add_dyn");
+            return Ok(());
         }
         let op = match p {
             P::Add => "call $add call $int",

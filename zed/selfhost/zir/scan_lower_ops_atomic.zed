@@ -27,29 +27,37 @@ import span.types.{Span};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-/// Emits `0..states` as integer constants (the identity state map).
+/// Emits lifted modular transition table entries `s -> (s + elem) mod states`.
 ///
 /// ## Params
 /// - [e]: Emitter.
 /// - [region]: Enclosing region.
 /// - [states]: State count.
+/// - [elem]: Input element value.
 /// - [span]: Source span.
 ///
 /// ## Returns
-/// `(emitter, constants)`.
-local emit_identity_entries(e: ScanEmitter, region: RegionId, states: int, span: Span) -> (
+/// `(emitter, entries)`.
+local emit_fsm_lift_entries(e: ScanEmitter, region: RegionId, states: int, elem: ValueId, span: Span) -> (
   ScanEmitter,
   [ValueId],
-) = loop s {
-  initial em = e;
-  initial acc: [ValueId] = [];
-  while s < states;
-  (em', acc') = {
-    (e1, v) = scan_emitter_emit_const(em, region, #int(s), edge_fact_typed(#int), span);
-    (e1, acc.push(v))
-  };
-  (em', acc')
-};
+) {
+  int_f = edge_fact_typed(#int);
+  st_val = if states > 1 then states else 1;
+  (e0, st_c) = scan_emitter_emit_const(e, region, #int(st_val), int_f, span);
+  loop s {
+    initial em = e0;
+    initial acc: [ValueId] = [];
+    while s < states;
+    (em', acc') = {
+      (e1, sc) = scan_emitter_emit_const(em, region, #int(s), int_f, span);
+      (e2, sum) = scan_emitter_emit_prim(e1, region, #add, [sc, elem], int_f, span);
+      (e3, mapped) = scan_emitter_emit_prim(e2, region, #mod, [sum, st_c], int_f, span);
+      (e3, acc.push(mapped))
+    };
+    (em', acc')
+  }
+}
 
 /// Emits the lifted form of one element: the element for direct monoids, `(1̄, elem)` for affine maps, the
 /// augmented `(dim+1)²` matrix for matrix recurrences, and the identity map for state maps.
@@ -100,7 +108,7 @@ emit_atomic_lift(e: ScanEmitter, region: RegionId, atom: AtomicCombiner, elem: V
     scan_emitter_emit_prim(e_n, region, #arrayMake, cells, edge_fact_typed(atomic_lifted_type(atom)), span)
   },
   #finiteStateMap(states) -> {
-    (e1, entries) = emit_identity_entries(e, region, states, span);
+    (e1, entries) = emit_fsm_lift_entries(e, region, states, elem, span);
     scan_emitter_emit_prim(e1, region, #arrayMake, entries, edge_fact_typed(atomic_lifted_type(atom)), span)
   },
 };
