@@ -10,18 +10,16 @@ use zed_rt::{RtContext, Word};
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, FuncId, ModuleBuilder, ModuleRcPlan, NodeRcOps, ParamSpec,
-    PrimOp, RcOp, RegionId, RegionKind, ValueId, ZirType, plan_module_rc,
+    PrimOp, RcOp, RegionId, RegionKind, ValueId, ZirType,
 };
 
 use crate::abi_map::{AtomTable, ValRepr};
-use crate::match_gen::dump_module_clif;
 use crate::proof_niche_pair::promote_niched_pair_components;
 use crate::rt_pair::{
     zed_jit_niched_pair_alloc, zed_jit_niched_pair_drop, zed_jit_niched_pair_reuse,
     zed_jit_niched_pair_to_word, zed_jit_tuple_pair_new_owned, zed_jit_word_to_niched_pair,
 };
 use crate::ssa_niche_pair::niched_atom_const;
-use crate::{OptLevel, analyze_module_opts};
 
 #[test]
 #[expect(
@@ -329,195 +327,4 @@ fn proof_niche_pair_covers_disqualification_and_edge_branches() {
         vr.insert(vid, ValRepr::BoxedWord);
     }
     assert_eq!(promote_niched_pair_components(&zir, &rc, true, &mut vr), 0);
-}
-
-#[test]
-fn ssa_niche_pair_and_coll_pair_edge_lowering_paths() {
-    let mut names = Interner::new();
-    let atoms = AtomTable::from_interner(&mut names);
-    let leaf = names.intern("leaf");
-    let other = names.intern("other");
-    let tree_ty = tree_union_ty(leaf);
-    let sp = Span::synthetic();
-
-    // Build closed NichedPtr module covering: IsAnyAtom, AtomIs(leaf), AtomIs(other),
-    // AtomIs(PAR_BOOL_CANCELLED_ATOM), AtomIs on Int & Atom, TupleMake with TryReuse,
-    // and TupleGet(u32::MAX) slow path.
-    let mut b = ModuleBuilder::new();
-    let (fid, root, params) = b
-        .begin_function(
-            names.intern("main"),
-            &[
-                ParamSpec::typed(None, tree_ty.clone()),
-                ParamSpec::typed(None, ZirType::Int),
-            ],
-            true,
-            sp,
-        )
-        .expect("begin");
-    b.set_entry(fid);
-    let (_, a_leaf) = b
-        .emit_const(
-            root,
-            ConstVal::Atom(leaf),
-            EdgeFact::typed(ZirType::Atom(Some(leaf))),
-            sp,
-        )
-        .expect("leaf");
-    let (_, is_any) = b
-        .emit_prim(
-            root,
-            PrimOp::IsAnyAtom,
-            &[params[0]],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("is_any");
-    let (_, is_other) = b
-        .emit_prim(
-            root,
-            PrimOp::AtomIs(other),
-            &[params[0]],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("is_other");
-    let (_, is_cancel) = b
-        .emit_prim(
-            root,
-            PrimOp::AtomIs(SymId(zed_rt::abi::PAR_BOOL_CANCELLED_ATOM)),
-            &[params[0]],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("is_cancel");
-    let (_, is_int) = b
-        .emit_prim(
-            root,
-            PrimOp::AtomIs(leaf),
-            &[params[1]],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("is_int");
-    let (_, is_bare) = b
-        .emit_prim(
-            root,
-            PrimOp::AtomIs(leaf),
-            &[a_leaf],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("is_bare");
-    let (_, slow_get) = b
-        .emit_prim(
-            root,
-            PrimOp::TupleGet(u32::MAX),
-            &[params[1]],
-            EdgeFact::typed(ZirType::Int),
-            sp,
-        )
-        .expect("slow_get");
-    // Reuse-eligible pair built from `params[0]`.
-    let (_, pair_reused) = b
-        .emit_prim(
-            root,
-            PrimOp::TupleMake,
-            &[a_leaf, a_leaf],
-            EdgeFact::typed(tree_ty),
-            sp,
-        )
-        .expect("pair_reused");
-    let (_, o1) = b
-        .emit_prim(
-            root,
-            PrimOp::Or,
-            &[is_any, is_other],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("o1");
-    let (_, o2) = b
-        .emit_prim(
-            root,
-            PrimOp::Or,
-            &[o1, is_cancel],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("o2");
-    let (_, o3) = b
-        .emit_prim(
-            root,
-            PrimOp::Or,
-            &[o2, is_int],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("o3");
-    let (_, o4) = b
-        .emit_prim(
-            root,
-            PrimOp::Or,
-            &[o3, is_bare],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("o4");
-    let (_, out_tup) = b
-        .emit_prim(
-            root,
-            PrimOp::TupleMake,
-            &[o4, slow_get],
-            EdgeFact::typed(ZirType::Unknown),
-            sp,
-        )
-        .expect("out_tup");
-    b.set_region_results(root, &[out_tup]).expect("res");
-    let (_, r_reuse, p_reuse) = b
-        .begin_function(
-            interner.intern("o3a_pair_reused_fn"),
-            &[ParamSpec {
-                name: None,
-                fact: EdgeFact::typed(tree_ty.clone()),
-            }],
-            true,
-            sp,
-        )
-        .expect("fn_reuse");
-    let (_, a_leaf_r) = b
-        .emit_const(
-            r_reuse,
-            ConstVal::Atom(leaf),
-            EdgeFact::typed(tree_ty.clone()),
-            sp,
-        )
-        .expect("alr");
-    let (_, _keep_p) = b
-        .emit_prim(
-            r_reuse,
-            PrimOp::AtomIs(leaf),
-            &[p_reuse[0]],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )
-        .expect("kp");
-    let (_, pair_reused_only) = b
-        .emit_prim(
-            r_reuse,
-            PrimOp::TupleMake,
-            &[a_leaf_r, a_leaf_r],
-            EdgeFact::typed(tree_ty),
-            sp,
-        )
-        .expect("pair_reused_only");
-    b.set_region_results(r_reuse, &[pair_reused_only])
-        .expect("res_r");
-    let zir = b.finish();
-    let rc = plan_module_rc(&zir).expect("rc");
-    let opt = analyze_module_opts(&zir, &rc, true);
-    assert!(matches!(opt.repr(pair_reused_only), ValRepr::NichedPtr(_)));
-    let clif = dump_module_clif(&zir, &rc, atoms, OptLevel::Speed, true).expect("clif");
-    assert!(clif.contains("function ") && clif.contains("call "));
-    let _ = pair_reused;
 }

@@ -183,6 +183,8 @@ pub mod wasm;
 mod wave1b_cov_tests;
 #[cfg(test)]
 mod wave_o3a_cov_tests;
+#[cfg(test)]
+mod wave_o3a_cov_tests_b;
 pub mod wavefront_tiled;
 mod wavefront_tiled_ir;
 
