@@ -179,7 +179,17 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
     let (bbt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(bbt, &[pred])?;
     let (_, _bo) = b.emit_gamma(r, pred, &[], &[bbf, bbt], &[bool_f()], sp())?;
-    let (_, sum) = b.emit_prim(r, PrimOp::Add, &[lp_out[0], mo[0]], mixed_f(), sp())?;
+    // Arm with extra Drop(third_val) not in [res_f, res_t] -> exercises ops_ok == false.
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (_, extra_arr) = b.emit_prim(r, PrimOp::ArrayMake, &[a, bv], arr_f, sp())?;
+    let (dbf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, len_arr) = b.emit_prim(dbf, PrimOp::ArrayLen, &[extra_arr], mixed_f(), sp())?;
+    b.set_region_results(dbf, &[len_arr])?;
+    let (dbt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(dbt, &[a])?;
+    let (_, d_out) = b.emit_gamma(r, pred, &[], &[dbf, dbt], &[mixed_f()], sp())?;
+    let (_, sum0) = b.emit_prim(r, PrimOp::Add, &[lp_out[0], mo[0]], mixed_f(), sp())?;
+    let (_, sum) = b.emit_prim(r, PrimOp::Add, &[sum0, d_out[0]], mixed_f(), sp())?;
     b.set_region_results(r, &[sum])?;
     let m = b.finish();
     let rc = plan_module_rc(&m)?;
@@ -192,6 +202,7 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
         share: &share,
     };
     assert!(super::passthrough_arm(actx, mbf, [a, bv]).is_none());
+    assert!(super::passthrough_arm(actx, dbt, [len_arr, a]).is_none());
     assert!(super::passthrough_arm(actx, RegionId(99_999), [a, bv]).is_none());
     assert!(super::boxed_int_select_arms(actx, RegionId(99_999), bf).is_none());
     assert!(super::boxed_int_select_arms(actx, bf, RegionId(99_999)).is_none());
@@ -201,7 +212,7 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let (aw, bw) = (OwnedWord::int(4), OwnedWord::int(9));
     let out = jit.call_by_name_owned(it.intern("sel_lp"), &mut ctx, &[&aw, &bw])?;
-    assert_eq!(out.as_int(), Some(18));
+    assert_eq!(out.as_int(), Some(22));
     for w in [out, aw, bw] {
         let _ = ctx.heap.release(w);
     }

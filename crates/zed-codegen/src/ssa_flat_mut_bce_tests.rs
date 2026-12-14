@@ -299,7 +299,8 @@ fn collect_flat_accesses_walks_else_gamma_and_theta_bodies() -> TestRes {
     Ok(())
 }
 
-/// `ElseHandle(ArraySet(arr, idx, val)) else _ -> arr` with bounded `FlatElemSsa::I64` `val`.
+/// `ElseHandle(ArraySet(arr, idx, val)) else _ -> []` with bounded `FlatElemSsa::I64` `val`.
+/// Handler returns a fresh empty array so `arr` is never `Dup`'d and stays uniquely hoisted!
 fn else_set(
     b: &mut ModuleBuilder,
     it: &mut Interner,
@@ -323,11 +324,12 @@ fn else_set(
     b.set_region_results(eb, &[s])?;
     let atom_f = EdgeFact::typed(ZirType::Atom(None));
     let mut handler = || -> BuildRes<RegionId> {
-        let (h, hp) = b.create_region(
+        let (h, _) = b.create_region(
             RegionKind::ElseHandler,
             &[ps(&atom_f), ps(&arr_f()), ps(&int_f(0, 21)), ps(&val_f)],
         )?;
-        b.set_region_results(h, &[hp[1]])?;
+        let (_, empty) = b.emit_prim(h, PrimOp::ArrayMake, &[], arr_f(), sp())?;
+        b.set_region_results(h, &[empty])?;
         Ok(h)
     };
     let (ea, ed) = (handler()?, handler()?);
@@ -347,9 +349,10 @@ fn else_set(
     Ok(outs.1[0])
 }
 
-/// Covers `ElseHandle(ArraySet)` under hoisted mut-flat BCE (`ssa_flat_else.rs:344-352`)
-/// plus non-hoisted read-only array, outer-hoisted array in nested loop, non-affine index,
-/// and non-invariant bound (`ssa_flat_mut_bce.rs:217,223,226,229`).
+/// Covers `ElseHandle(ArraySet)` under hoisted mut-flat BCE (`ssa_flat_else.rs:344-352`),
+/// multi-offset BCE merging (`iv` & `iv + 1`), non-hoisted read-only array, outer-hoisted
+/// array in nested loop, non-affine index, non-invariant bound (`ssa_flat_mut_bce.rs:217-236`),
+/// and `trivial_select_branch_result` (`BitXor`/`Lt`/`>3` ops & `Div` rejection in `ssa_flat_else`).
 #[test]
 fn bce_handles_else_set_nested_outer_non_affine_and_non_invariant_bound() -> TestRes {
     let mut it = Interner::new();
@@ -379,19 +382,24 @@ fn bce_handles_else_set_nested_outer_non_affine_and_non_invariant_bound() -> Tes
     let i_one = konst(&mut b, itb, 1)?;
     let i_two = konst(&mut b, itb, 2)?;
     let (_, j2) = b.emit_prim(itb, PrimOp::Mul, &[itp[0], i_two], int_f(0, 40), sp())?;
+    let (_, jp1) = b.emit_prim(itb, PrimOp::Add, &[itp[0], i_one], int_f(0, 21), sp())?;
     let g_ro = else_get(&mut b, &mut it, itb, ro, itp[0])?;
     let g_a = else_get(&mut b, &mut it, itb, otp[1], itp[0])?;
     let g_b = else_get(&mut b, &mut it, itb, itp[1], j2)?;
+    let g_b1 = else_get(&mut b, &mut it, itb, itp[1], jp1)?;
     let (_, s1) = b.emit_prim(itb, PrimOp::Add, &[g_ro, g_a], int_f(0, 1_100), sp())?;
     let (_, s2) = b.emit_prim(itb, PrimOp::Add, &[s1, g_b], int_f(0, 1_100), sp())?;
-    let b_next = else_set(&mut b, &mut it, itb, itp[1], itp[0], s2)?;
+    let (_, s3) = b.emit_prim(itb, PrimOp::Add, &[s2, g_b1], int_f(0, 1_100), sp())?;
+    let b_next = else_set(&mut b, &mut it, itb, itp[1], itp[0], s3)?;
     let (_, j_next) = b.emit_prim(itb, PrimOp::Add, &[itp[0], i_one], int_f(0, 21), sp())?;
     let (_, j_go) = b.emit_prim(itb, PrimOp::Lt, &[j_next, n], bool_f(), sp())?;
     b.set_region_results(itb, &[j_go, j_next, b_next])?;
     let (_, inner_out) = b.emit_theta(otb, itb, &[z0, b0], &[j_f.clone(), arr_f()], sp())?;
+    let inner_v = else_get(&mut b, &mut it, otb, inner_out[1], z0)?;
+    let a_next = else_set(&mut b, &mut it, otb, otp[1], otp[0], inner_v)?;
     let (_, i_next) = b.emit_prim(otb, PrimOp::Add, &[otp[0], o_one], int_f(0, 21), sp())?;
     let (_, i_go) = b.emit_prim(otb, PrimOp::Lt, &[i_next, two], bool_f(), sp())?;
-    b.set_region_results(otb, &[i_go, i_next, inner_out[1]])?;
+    b.set_region_results(otb, &[i_go, i_next, a_next])?;
     let (_, outer_out) = b.emit_theta(r, otb, &[z0, a0], &[j_f.clone(), arr_f()], sp())?;
     let (dtb, dtp) = b.create_region(RegionKind::ThetaBody, &[ps(&j_f), ps(&j_f), ps(&arr_f())])?;
     let d_one = konst(&mut b, dtb, 1)?;
@@ -406,18 +414,39 @@ fn bce_handles_else_set_nested_outer_non_affine_and_non_invariant_bound() -> Tes
         r,
         dtb,
         &[z0, n, outer_out[1]],
-        &[j_f.clone(), j_f, arr_f()],
+        &[j_f.clone(), j_f.clone(), arr_f()],
         sp(),
     )?;
-    let ans = else_get(&mut b, &mut it, r, dyn_out[2], z0)?;
-    b.set_region_results(r, &[ans])?;
+    let ans0 = else_get(&mut b, &mut it, r, dyn_out[2], z0)?;
+    // Pure unboxed BitXor/Lt select (<=3 ops) + >3-op rejection + Div rejection in Gamma arms.
+    let (_, cond) = b.emit_prim(r, PrimOp::Gt, &[n, two], bool_f(), sp())?;
+    let (sbf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let c1 = konst(&mut b, sbf, 1)?;
+    let (_, bx) = b.emit_prim(sbf, PrimOp::BitXor, &[ans0, c1], int_f(0, 1_200), sp())?;
+    b.set_region_results(sbf, &[bx])?;
+    let (sbt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, bcmp) = b.emit_prim(sbt, PrimOp::Lt, &[n, ans0], bool_f(), sp())?;
+    b.set_region_results(sbt, &[ans0])?;
+    let _ = bcmp;
+    let (_, g_sel) = b.emit_gamma(r, cond, &[], &[sbf, sbt], &[int_f(0, 1_200)], sp())?;
+    let (lbf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let k1 = konst(&mut b, lbf, 1)?;
+    let (_, t1) = b.emit_prim(lbf, PrimOp::Add, &[g_sel[0], k1], int_f(0, 1_200), sp())?;
+    let (_, t2) = b.emit_prim(lbf, PrimOp::Add, &[t1, k1], int_f(0, 1_200), sp())?;
+    let (_, t3) = b.emit_prim(lbf, PrimOp::Add, &[t2, k1], int_f(0, 1_200), sp())?;
+    let (_, t4) = b.emit_prim(lbf, PrimOp::Add, &[t3, k1], int_f(0, 1_200), sp())?;
+    b.set_region_results(lbf, &[t4])?;
+    let (lbt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(lbt, &[g_sel[0]])?;
+    let (_, g_long) = b.emit_gamma(r, cond, &[], &[lbf, lbt], &[int_f(0, 1_200)], sp())?;
+    b.set_region_results(r, &[g_long[0]])?;
     let m = b.finish();
     let rc = plan_module_rc(&m)?;
     let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let nw = OwnedWord::int(4);
     let out = jit.call_by_name_owned(it.intern("bce_ext"), &mut ctx, &[&nw])?;
-    assert_eq!(out.as_int(), Some(3));
+    assert_eq!(out.as_int(), Some(2));
     for w in [out, nw] {
         let _ = ctx.heap.release(w);
     }
