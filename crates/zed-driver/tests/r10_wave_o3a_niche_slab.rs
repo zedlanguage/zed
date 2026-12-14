@@ -200,3 +200,35 @@ main() -> Tree = make_tree(2);
     );
     run_4way_parity("bt_boundary", src, &expected)
 }
+
+#[test]
+fn r10_wave_o3a_stack_guarded_port_unit_token_4way_parity() -> TestRes {
+    let src = r#"
+probe_port(n: int[0..=8]) -> int {
+  if n == 0 {
+    0
+  } else {
+    r = readFile("/nonexistent/sandbox.txt") else #permissionDenied -> "denied" else _ -> "other";
+    step = if r == "denied" { 1 } else { 0 };
+    step + probe_port(n - 1)
+  }
+}
+
+@fuel(16)
+fueled_port(n: int[0..=8]) -> int | #fuelExhausted {
+  if n == 0 {
+    0
+  } else {
+    r = now() else #permissionDenied -> 2 else _ -> 0;
+    r + fueled_port(n - 1)
+  }
+}
+
+main() -> (int, int) {
+  a = probe_port(4);
+  b = fueled_port(3) else #fuelExhausted -> -1;
+  (a, b)
+}
+"#;
+    run_4way_parity("stack_guard_port_unit", src, "tuple:(int:4,int:6)")
+}

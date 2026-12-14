@@ -1020,3 +1020,32 @@ fn ssa_lower_propagates_lambda_and_par_bool_lowering_errors() {
         Err(CodegenError::Backend(_))
     ));
 }
+
+#[test]
+fn is_single_boxed_word_return_accepts_boxed_or_niched_with_trailing_unit_tokens() {
+    use crate::abi_map::ValRepr;
+    use crate::tail_lower::is_single_boxed_word_return;
+
+    assert!(is_single_boxed_word_return(&[ValRepr::BoxedWord]));
+    assert!(is_single_boxed_word_return(&[
+        ValRepr::BoxedWord,
+        ValRepr::UnboxedUnit,
+        ValRepr::UnboxedUnit,
+    ]));
+    assert!(is_single_boxed_word_return(&[ValRepr::NichedPtr(7)]));
+    assert!(is_single_boxed_word_return(&[
+        ValRepr::NichedPtr(7),
+        ValRepr::UnboxedUnit,
+    ]));
+    assert!(!is_single_boxed_word_return(&[]));
+    assert!(!is_single_boxed_word_return(&[ValRepr::UnboxedI64]));
+    assert!(!is_single_boxed_word_return(&[
+        ValRepr::BoxedWord,
+        ValRepr::BoxedWord,
+    ]));
+    assert!(!is_single_boxed_word_return(&[
+        ValRepr::NichedPtr(7),
+        ValRepr::UnboxedUnit,
+        ValRepr::UnboxedI64,
+    ]));
+}
