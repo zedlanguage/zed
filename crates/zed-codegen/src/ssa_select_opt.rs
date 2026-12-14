@@ -13,6 +13,7 @@ use crate::abi_map::{SsaVal, ValRepr, convert_repr};
 use crate::ssa_fast_div::resolve_const_i64;
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_prim::{emit_const, emit_prim};
+use crate::ssa_range_opt::shl_const_fits_i64;
 
 /// Maximum nesting depth for speculative branchless `select` lowering of pure
 /// scalar `Gamma` diamonds (depth 2 covers `clamp(x, lo, hi)` and 3-way `signum`).
@@ -60,11 +61,20 @@ fn is_pure_select_node<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, nid: NodeId, dep
                     && match op {
                         PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Neg | PrimOp::Abs => {
                             opt.elide_overflow
+                                || outs.first().is_some_and(|&v| {
+                                    matches!(
+                                        fl.mctx.opt.repr(v),
+                                        ValRepr::UnboxedF32 | ValRepr::UnboxedF64
+                                    )
+                                })
                         }
                         PrimOp::Shr => ins
                             .get(1)
                             .and_then(|&v| resolve_const_i64(fl, v))
                             .is_some_and(|k| (0..64).contains(&k)),
+                        PrimOp::Shl => ins.first().zip(ins.get(1)).is_some_and(|(&l, &r)| {
+                            shl_const_fits_i64(fl, l, r, opt.elide_overflow).is_some()
+                        }),
                         PrimOp::BitAnd
                         | PrimOp::BitOr
                         | PrimOp::BitXor

@@ -21,7 +21,9 @@ import encode.{encode_inst};
 
 import inst.{
   CC_G,
+  CC_GE,
   CC_L,
+  CC_LE,
   OP_ADD_RI,
   OP_AND_RI,
   OP_NEG_R,
@@ -172,7 +174,6 @@ local neg_vreg(buf: [int], ra: RegAllocPlan, src: int, dst: int) -> [int] = stor
   REG_RAX,
 );
 
-/// Lowers a 1-operand BMI idiom (`BLSI`/`BLSR`/`BLSMSK`/`RORX`) on [x] into [dst_v].
 local emit_bmi1(buf: [int], ra: RegAllocPlan, hf: int, kind: int, dst_v: int, x: int, imm: int) -> [int]
   | #noMatch = match x64_lower_bmi_idiom(hf, kind, REG_RAX, REG_R10, 0, imm) {
   #unsupportedIsa -> #noMatch,
@@ -180,7 +181,6 @@ local emit_bmi1(buf: [int], ra: RegAllocPlan, hf: int, kind: int, dst_v: int, x:
   seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
 };
 
-/// Lowers a 2-operand BMI idiom (`ANDN`/`BZHI`) on ([a], [b]) into [dst_v].
 local emit_bmi2(buf: [int], ra: RegAllocPlan, hf: int, kind: int, dst_v: int, a: int, b: int) -> [int]
   | #noMatch = match x64_lower_bmi_idiom(hf, kind, REG_RAX, REG_R10, REG_R11, 0) {
   #unsupportedIsa -> #noMatch,
@@ -193,7 +193,6 @@ local emit_bmi2(buf: [int], ra: RegAllocPlan, hf: int, kind: int, dst_v: int, a:
   ),
 };
 
-/// Matches `IR_MUL` with constant operand using Z3-proved `LEA` / shift / algebraic rules.
 local try_mul_superopt(
   buf: [int],
   ra: RegAllocPlan,
@@ -226,7 +225,6 @@ local try_mul_superopt(
   }
 }
 
-/// Returns `true` iff vreg [v] computes `x - 1` (`IR_SUB(x, 1)` or `IR_ADD(x, -1)`).
 local is_dec_of(fn: IrFunc, ana: X64SuperoptAna, v: int, x: int) -> bool {
   op = gi(fn.ops, v, -1);
   v0 = gi(fn.a0, v, -1);
@@ -236,7 +234,6 @@ local is_dec_of(fn: IrFunc, ana: X64SuperoptAna, v: int, x: int) -> bool {
       && (v0 == x && is_c(ana, v1) && cv(ana, v1) == -1 || v1 == x && is_c(ana, v0) && cv(ana, v0) == -1)
 }
 
-/// Returns the inner source vreg `a` iff [v] computes `~a` (`IR_XOR(a, -1)`), else `-1`.
 local match_bitnot_src(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int = if gi(fn.ops, v, -1) != IR_XOR {
   -1
 } else {
@@ -245,7 +242,6 @@ local match_bitnot_src(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int = if gi(f
   if is_c(ana, v1) && cv(ana, v1) == -1 then v0 else if is_c(ana, v0) && cv(ana, v0) == -1 then v1 else -1
 };
 
-/// Returns the index vreg `n` iff [v] computes `(1 << n) - 1`, else `-1`.
 local match_bzhi_mask_idx(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int {
   if gi(fn.ops, v, -1) != IR_SUB { -1 } else {
     s = gi(fn.a0, v, -1);
@@ -262,7 +258,6 @@ local match_bzhi_mask_idx(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int {
   }
 }
 
-/// Matches BMI1/BMI2 `AND`/`XOR`/`OR` bit-idioms strictly gated by `fn.host_features`.
 local try_bmi_superopt(
   buf: [int],
   fn: IrFunc,
@@ -305,7 +300,6 @@ local try_bmi_superopt(
   } else if op == IR_OR { try_bmi_rorx(buf, fn, ra, ana, dst_v, u0, u1) } else { #noMatch }
 }
 
-/// Matches BMI2 `RORX` rotate idiom `(x >> k) | (x << (64 - k))` guarded by `is_live_at`.
 local try_bmi_rorx(
   buf: [int],
   fn: IrFunc,
@@ -345,23 +339,29 @@ local try_doit_select_superopt(
   u2: int,
 ) -> [int] | #noMatch {
   if gi(fn.ops, u0, -1) != IR_CMP { #noMatch } else {
-    ca = gi(fn.a0, u0, -1);
-    cb = gi(fn.a1, u0, -1);
-    cc = gi(fn.a2, u0, -1);
-    if cc == CC_L && ca == u1 && cb == u2 {
+    (ca, cb, cc) = (gi(fn.a0, u0, -1), gi(fn.a1, u0, -1), gi(fn.a2, u0, -1));
+    (lt, gt) = (cc == CC_L || cc == CC_LE, cc == CC_G || cc == CC_GE);
+    (s_min, s_max) = (
+      lt && ca == u1 && cb == u2 || gt && ca == u2 && cb == u1,
+      gt && ca == u1 && cb == u2 || lt && ca == u2 && cb == u1,
+    );
+    is_abs = is_c(ana, cb)
+      && cv(ana, cb) == 0
+      && (lt && ca == u2 && gi(fn.ops, u1, -1) == IR_NEG && gi(fn.a0, u1, -1) == u2
+        || gt && ca == u1 && gi(fn.ops, u2, -1) == IR_NEG && gi(fn.a0, u2, -1) == u1);
+    if s_min {
       b1 = load_gpr(load_gpr(buf, ra, u1, REG_R10), ra, u2, REG_R11);
       store_gpr(emit_inst_list(b1, x64_lower_doit_min(REG_RAX, REG_R10, REG_R11)), ra, dst_v, REG_RAX)
-    } else if cc == CC_G && ca == u1 && cb == u2 {
+    } else if s_max {
       b1 = load_gpr(load_gpr(buf, ra, u1, REG_R10), ra, u2, REG_R11);
       store_gpr(emit_inst_list(b1, x64_lower_doit_max(REG_RAX, REG_R10, REG_R11)), ra, dst_v, REG_RAX)
-    } else if cc == CC_L
-      && ca == u2
-      && is_c(ana, cb)
-      && cv(ana, cb) == 0
-      && gi(fn.ops, u1, -1) == IR_NEG
-      && gi(fn.a0, u1, -1) == u2 {
-      b1 = load_gpr(buf, ra, u2, REG_R10);
-      store_gpr(emit_inst_list(b1, x64_lower_doit_abs(REG_RAX, REG_R10)), ra, dst_v, REG_RAX)
+    } else if is_abs {
+      store_gpr(
+        emit_inst_list(load_gpr(buf, ra, ca, REG_R10), x64_lower_doit_abs(REG_RAX, REG_R10)),
+        ra,
+        dst_v,
+        REG_RAX,
+      )
     } else { #noMatch }
   }
 }

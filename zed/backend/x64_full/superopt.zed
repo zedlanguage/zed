@@ -13,10 +13,14 @@ import encode.{encode_inst};
 import encode_simd.{calc_modrm_rr, push_opt_rex, reg_ok};
 
 import inst.{
+  CC_A,
   CC_BE,
+  CC_E,
   CC_G,
   CC_L,
   CC_S,
+  OP_ADD_RR,
+  OP_AND_RR,
   OP_CMOVCC,
   OP_CMP_RI,
   OP_CMP_RR,
@@ -330,6 +334,37 @@ x64_lower_range_check_u64(dst: int, x: int, lo: int, hi: int) -> #noMatch | [X64
   }
 }
 
+/// Lowers Z3-proved outside-range check `(x < lo || x > hi)` into Intel DOIT-safe branchless
+/// `[MOV dst, x; SUB dst, lo; CMP dst, hi - lo; SETA dst; MOVZX dst, dst]`.
+x64_lower_range_outside_u64(dst: int, x: int, lo: int, hi: int) -> #noMatch | [X64Inst] {
+  width = hi - lo;
+  if !reg_ok(dst) || !reg_ok(x) || hi < lo || !fits_i32(lo) || !fits_i32(width) { #noMatch } else {
+    s_set = mk_inst(OP_SETCC, dst, 0, 0, 0, CC_A, 0, 0);
+    s_zxt = inst_rr(OP_MOVZX_R64_R8, dst, dst);
+    if dst == x { [inst_ri(OP_SUB_RI, dst, lo), inst_ri(OP_CMP_RI, dst, width), s_set, s_zxt] } else {
+      [inst_rr(OP_MOV_RR, dst, x), inst_ri(OP_SUB_RI, dst, lo), inst_ri(OP_CMP_RI, dst, width), s_set, s_zxt]
+    }
+  }
+}
+
+/// Lowers Z3-proved `@cryptosafe` DOIT branchless `ct_eq_mask(a, b)` (`-1` iff `a == b`, else `0`).
+x64_lower_doit_ct_eq_mask(dst: int, a: int, b: int) -> [X64Inst] = [
+  inst_rr(OP_CMP_RR, a, b),
+  mk_inst(OP_SETCC, dst, 0, 0, 0, CC_E, 0, 0),
+  inst_rr(OP_MOVZX_R64_R8, dst, dst),
+  mk_inst(OP_NEG_R, dst, 0, 0, 0, 0, 0, 0),
+];
+
+/// Lowers Z3-proved `@cryptosafe` DOIT overflow-free `floor((a + b) / 2) = (a & b) + ((a ^ b) >>s 1)`.
+x64_lower_doit_avg_floor(dst: int, a: int, b: int, tmp: int) -> [X64Inst] = [
+  inst_rr(OP_MOV_RR, tmp, a),
+  inst_rr(OP_AND_RR, tmp, b),
+  inst_rr(OP_MOV_RR, dst, a),
+  inst_rr(OP_XOR_RR, dst, b),
+  inst_ri(OP_SAR_RI, dst, 1),
+  inst_rr(OP_ADD_RR, dst, tmp),
+];
+
 test_x64_part_c_mov_eax_imm32_unsigned_fix() -> bool {
   neg_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -1)) { #invalidInst -> true, _ -> false };
   min_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -2147483648)) { #invalidInst -> true, _ -> false };
@@ -422,6 +457,13 @@ test_x64_bmi_and_doit_superopt() -> bool {
       #noMatch -> false,
       xs -> xs.len == 5 && all_doit_and_encodable(xs),
     }
-    && match x64_lower_range_check_u64(0, 1, 50, 10) { #noMatch -> true, _ -> false };
+    && match x64_lower_range_check_u64(0, 1, 50, 10) { #noMatch -> true, _ -> false }
+    && match x64_lower_range_outside_u64(0, 1, 10, 50) {
+      #noMatch -> false,
+      xs -> xs.len == 5 && all_doit_and_encodable(xs),
+    }
+    && match x64_lower_range_outside_u64(0, 1, 50, 10) { #noMatch -> true, _ -> false }
+    && all_doit_and_encodable(x64_lower_doit_ct_eq_mask(0, 1, 2))
+    && all_doit_and_encodable(x64_lower_doit_avg_floor(0, 1, 2, 3));
   no_bmi1 && no_bmi2 && has_andn && has_blsr && has_rorx && bad_rorx && doit_ok
 }
