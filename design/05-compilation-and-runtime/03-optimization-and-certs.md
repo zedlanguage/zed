@@ -100,6 +100,13 @@ Lazy collection producers and stateful pull-streams (`gen`, ranges, nested compr
 1. **Zero-materialization deforestation:** When a producer morphism's output feeds exclusively into fusible consumers (`Fam`, `Reindex`, `Discard`, `Fold`, or joins), no backing container is allocated for the intermediate keyspace; producer-consumer fusion streams elements directly through loop indices and registers.
 2. **Compiler-chosen bijective dimension remapping and `is_affine` non-affine swizzle guard:** When a morphism is materialized (e.g., reused across multiple consumers or staged for cache locality, SIMD lanes, or GPU memory coalescing), `zed-opt` may wrap the materialized storage in any witness-certified **bijective** remapping `π` (Catalog Entries 2, 7, 8, or 10 — such as row-major `(r, c)` ↔ column-major `(c, r)`, blocked/tiled coordinates, bank-conflict-free GF(2) bit-swizzles, or AoS ↔ SoA) and fuse `π⁻¹` into every consumer's indexing expression. Because `π` is a bijection protected by the Remap Conservation Law, distinct keys never collapse, logical keypaths remain invariant, and `zed-verify` certifies the rewrite directly via `Reindex`-`Reindex` / `Reindex`-`Fam` composition (Laws 2–3). **Normative `is_affine` guard:** Any strength-reduction, linear stride-stepping, or contiguous vector-load pass MUST check `cert.is_affine == true`; whenever a Catalog Entry 10 XOR bit-swizzle layout sets `is_affine == false`, linear stride-stepping is forbidden and address computation MUST preserve the exact two-level affine+XOR mapping.
 
+### 4.4 Cross-Function Producer-Consumer Fusion and Consumer Hoisting
+
+**Normative:** Collection deforestation extends across function boundaries whenever a pure collection producer feeds a consumer without the intermediate collection escaping (`consume(produce(xs))`, `f3(f2(f1(xs)))`):
+
+1. **Inter-procedural producer-consumer hoisting (`cross_fn_fuse`):** When a non-escaping producer function's output flows directly into a counted `Theta` or Weld-fusible consumer callee, `zed-opt` hoists and fuses the consumer body directly inside the producer loop so elements stream in registers with **`0 B` intermediate heap allocation**. If a candidate pair fails structural or purity preconditions (escaping reference, impure port edge, or `@cryptosafe` boundary crossing), the pass rolls back atomically with zero code bloat.
+2. **Recursive, TRMC, and stream deforestation:** Recursive algebraic-tree producers feeding `.fold` consumers (`RecDeforest`), chained Value-Hole TRMC stages (`TrmcStageFuse`), and DBSP push-pull stream chains (`FusedPushPull`) fuse analogously while preserving exact Perceus ownership balance and emitting verifiable `RewriteCertificate` steps.
+
 ---
 
 ## 5. Parallelization and Fixpoint Synthesis Dispatch
@@ -120,6 +127,24 @@ Lazy collection producers and stateful pull-streams (`gen`, ranges, nested compr
 | **Monotone Distributed / Parallel Subgraph** | Proven monotone under **CALM** theorem | **Coordination-Free Parallel Execution** (barriers strictly at non-monotone ops) | `O(work)` | Zero barrier latency inside monotone cones |
 
 > **Note (Complexity & I/O Floor Policy):** Three established complexity floors govern linear-algebra lowering in `zed-opt`: (1) **Semiring closure** obeys Kerr's `Ω(n^3)` lower bound whenever additive inverses are absent, so the cost model reports exact Tarjan SCC block sizes in `::cost`; (2) **Strict IEEE 754 `matmul`** remains `Θ(n^3)` by default because floating-point non-associativity and componentwise accuracy forbid silent Strassen-style rewrites (fast finite bilinear schemes fire automatically only on exact rings via checked-in `BilinearCert` + `@equivalent` crossovers, and on floats strictly under explicit `@approx(...)` + `BilinearCert` + `FPTaylor`); and (3) **Memory traffic** obeys the Hong–Kung `Ω(n^3 / sqrt(M))` I/O lower bound for cache capacity `M`, making hierarchical `ZirLayout` cache/register tiling and memory-coalesced swizzles the primary real-world lever rather than galactic asymptotic matrix-multiplication exponents. Compile-time tensor-rank search (NP-hard), border-rank (`ε -> 0`) degenerations, and galactic asymptotic crossovers exceeding Zed's `2^48` collection bound are explicitly forbidden.
+
+### 5.1 Automatic Recursive-to-DP Lowering (`rec_dp`)
+
+**Normative:** Pure top-level recursive functions whose self-calls shift `d >= 1` integer coordinates by constant affine offsets (while forwarding invariant parameters such as arrays or strings unchanged) are lowered automatically and fail-closed into iterative loops, preserving exact semantics across all inputs (including negative coordinates and arbitrary-precision `BigInt`):
+
+| Recursive Shape | Automatic Lowering | Complexity |
+|---|---|---|
+| **1D constant-coefficient linear (`L <= 4`)** (e.g., `fib(n)`) | Exact companion-matrix binary exponentiation | `O(L^3 log n)` time, `O(1)` space |
+| **1D general bounded-lag (`L <= 8`)** (e.g., nonlinear `f(n - 1) + f(n - 2) + n`) | Rolling `L`-register `Theta` scalar ring (`0 B` heap) | `O(n)` time, `O(1)` registers |
+| **`d`-D bounded-lag (`d >= 2`)** (e.g., recursive Levenshtein `lev(i, j)`, 2D/3D LCS, skewed grid DP) | Certified separating hyperplane + unimodular skew into tiled `d`-D affine wavefront with `O(frontier)` ring buffer | `O(Π N_r)` time, `O(N^{d-1})` frontier memory |
+
+### 5.2 General `d`-D Affine Wavefront Auto-Vectorization, Parallelization, and Nested-Loop Lowering
+
+**Normative:** Array-builder recurrences (`d[i][j] = ...`), lowered `d`-D recursive DP nests (§5.1), and general nested `Theta` loops share one unified affine wavefront and loop-nest lowering engine (`loop_nest_opt`):
+
+1. **Certified separating hyperplane & unimodular skewing:** Given dependence vectors `{d_k}`, the planner computes a minimal integer separating hyperplane normal `n` (`n · d_k >= 1` for all `k`), a verified unimodular integer shear pair `(U, U^-1)` (`U · U^-1 = I_d`, `det U = ±1`, `U d_k >= 0`), and an intra-hyperplane SIMD step vector `v ∈ ker(n) ∩ Z^d \ {0}` minimizing linear memory stride. Because `n · v = 0` while `n · d_k >= 1`, the `W` cells `p, p + v, ..., p + (W - 1)v` along each hyperplane are provably data-race-free and execute as a single SIMD strip.
+2. **Quantum-gated multicore dispatch & `S0` serial collapse:** Above the calibrated work quantum (`65,536` cells) on multicore targets, independent tiles on each hyperplane wave `w = n · t` dispatch in parallel across cores via `HeartbeatScheduler` with an `O(frontier)` ring buffer (`O(min(m, n))` in 2D, `O(N^2)` in 3D), preserving bit-identical `1-core == N-core` outputs. Below the quantum — or whenever `--single-core` / `--no-threads` specializes `TargetSpec` at `S0` — the nest collapses directly to L1-resident serial SIMD with zero thread-pool overhead.
+3. **Nested-loop invariant reduction hoisting & unit-stride modulo strength reduction:** In nested loops whose inner exact-integer reduction is invariant with respect to outer indices (guarded against 0-trip `#divByZero` traps and strictly refusing unannotated floats), `nested_licm` hoists the inner reduction out of the outer loop (`O(N^2) -> O(N)`). For unit-stride `j mod u` / `(i + j) mod u` recurrences with positive loop-invariant `u`, `iv_mod_sr` replaces per-iteration hardware `idiv` with one pre-header remainder plus a branchless wraparound counter, unlocking SIMD vectorization and multicore outer-loop chunking.
 
 ---
 
