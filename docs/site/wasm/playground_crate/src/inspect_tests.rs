@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use zed_diag::{DiagDoc, Label, Severity};
 use zed_intern::Interner;
 use zed_kernel::{Closure, FamilyId, Value};
-use zed_span::{BytePos, FileId, SourceMap, Span};
+use zed_span::{BytePos, SourceMap, Span};
 
 use super::*;
 

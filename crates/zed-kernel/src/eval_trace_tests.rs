@@ -77,7 +77,9 @@ fn default_session_has_no_trace_and_trace_structs_ignore_fix_pending() {
     assert_eq!(clamped.max_stages(), 1);
     clamped.record_bind(x, &int_val(10));
     clamped.record_bind(x, &int_val(20));
-    if let Some(vt) = clamped.get(x) {
+    let vt = clamped.get(x);
+    assert!(vt.is_some());
+    if let Some(vt) = vt {
         assert_eq!(vt.total_stages, 2);
         assert_eq!(vt.last_value, Some(int_val(20)));
         assert_eq!(
@@ -93,8 +95,6 @@ fn default_session_has_no_trace_and_trace_structs_ignore_fix_pending() {
                 },
             ]
         );
-    } else {
-        panic!("expected recorded trace for x");
     }
 }
 
@@ -474,10 +474,21 @@ fn traces_definedness_fixpoint() {
             domain: Some(dom),
         },
     });
-    let (_, tr) = eval_traced(&arena, atoms, def_fix);
+    let fvar = interner.intern("fvar");
+    let vf = arena.alloc(Term::Var(fvar));
+    let root = arena.alloc(Term::Let {
+        name: fvar,
+        value: def_fix,
+        body: vf,
+    });
+    let (_, tr) = eval_traced(&arena, atoms, root);
     assert_eq!(tr.get(def_self).map_or(0, |v| v.total_stages), 3);
     assert_eq!(
         tr.get(def_self).and_then(|v| v.last_value.clone()),
         Some(int_val(5))
     );
+    assert!(matches!(
+        tr.get(fvar).and_then(|v| v.last_value.as_ref()),
+        Some(Value::Family(_))
+    ));
 }

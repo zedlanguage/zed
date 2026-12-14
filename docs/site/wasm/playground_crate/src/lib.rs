@@ -297,7 +297,7 @@ pub fn format_source_json(source: &str) -> String {
     ) {
         Ok(out) => {
             let formatted = if wrapped.was_wrapped {
-                script_wrap::unwrap_formatted_script(&out.formatted)
+                script_wrap::unwrap_formatted_script(&out.formatted).unwrap_or(out.formatted)
             } else {
                 out.formatted
             };

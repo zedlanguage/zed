@@ -298,7 +298,7 @@ impl<'a> InspectorMeta<'a> {
         };
         match self.staged.typed.arena.get(ty) {
             Some(TypeNode::BoolLit(_)) => true,
-            Some(TypeNode::Int(dom)) => dom.interval.as_singleton().is_some(),
+            Some(TypeNode::Int(dom)) => dom.interval().as_singleton().is_some(),
             _ => false,
         }
     }

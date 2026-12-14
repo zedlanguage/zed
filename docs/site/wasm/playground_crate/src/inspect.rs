@@ -168,16 +168,10 @@ fn pinpoint_def_token(
 fn skip_leading_annots(tokens: &[Token], start_byte: u32, end_byte: u32) -> usize {
     let mut i = tokens.partition_point(|t| t.span.end.0 <= start_byte);
     while let Some(tok) = tokens.get(i) {
-        if tok.span.start.0 >= end_byte || tok.kind != TokenKind::At {
+        if tok.span.start.0 >= end_byte || !matches!(tok.kind, TokenKind::Annot(_)) {
             break;
         }
         i += 1;
-        if tokens
-            .get(i)
-            .is_some_and(|t| matches!(t.kind, TokenKind::Ident(_)))
-        {
-            i += 1;
-        }
         if tokens.get(i).is_some_and(|t| t.kind == TokenKind::LParen) {
             let mut depth = 1i32;
             i += 1;

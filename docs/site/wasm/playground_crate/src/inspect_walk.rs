@@ -449,7 +449,8 @@ pub(crate) fn resolve_single_or_first(
             .resolved
             .overload_candidates(*ov)
             .iter()
-            .next(),
+            .next()
+            .copied(),
         _ => None,
     }
 }
