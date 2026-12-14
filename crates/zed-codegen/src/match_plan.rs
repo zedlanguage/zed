@@ -454,10 +454,10 @@ pub(super) fn const_i64_in_region(
 ) -> Option<(Option<NodeId>, i64)> {
     let val = zir.values.get(vid)?;
     let nid = def_node_of(val)?;
-    let NodeKind::Const(cid) = zir.nodes.get(nid).map(|n| n.kind)? else {
+    let Some(NodeKind::Const(cid)) = zir.nodes.get(nid).map(|n| n.kind) else {
         return None;
     };
-    let ConstVal::Int(n) = zir.const_val(cid)? else {
+    let Some(ConstVal::Int(n)) = zir.const_val(cid) else {
         return None;
     };
     let k = n.to_i64()?;

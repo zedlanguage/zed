@@ -44,6 +44,9 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
         )
     };
     let (c0, c1) = (c(&mut b, 0)?, c(&mut b, 1)?);
+    let (_, c_huge) = b.emit_const(r, ConstVal::Int(Int::from(i128::MAX)), i_f.clone(), sp)?;
+    let (empty_reg, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(empty_reg, &[x])?;
     let (_, btrue) = b.emit_const(r, ConstVal::Bool(true), b_f.clone(), sp)?;
     // 17 valid 256-wide ranges OR'd together -> 4352 > MAX_SWITCH_EXPANDED_KEYS (4096).
     let mut pred_opt: Option<ValueId> = None;
@@ -180,6 +183,20 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
     assert!(const_i64_in_region(&m, r, x).is_none());
     assert!(const_i64_in_region(&m, r, eq0).is_none());
     assert!(const_i64_in_region(&m, r, btrue).is_none());
+    assert!(const_i64_in_region(&m, r, c_huge).is_none());
+    assert!(const_i64_in_region(&m, r, ValueId(99_999)).is_none());
+    assert!(super::resolve_scrutinee(&m, r, ValueId(99_999), true, &mut dummy_nodes).is_none());
+    assert!(
+        try_peel_else_region(
+            &ctx_empty,
+            empty_reg,
+            ScrutineeSource::Value(x),
+            SwitchKind::Int,
+            1,
+            &aliases,
+        )
+        .is_none()
+    );
     let clif_v = Value::from_u32(1);
     val_map.insert(x, SsaVal::I64(clif_v));
     let ctx = SwitchAnalysisCtx {
