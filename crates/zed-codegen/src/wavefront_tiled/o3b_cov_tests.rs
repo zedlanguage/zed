@@ -419,4 +419,59 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
     .expect("emit bundle");
     assert_eq!(cert_n, 1);
     assert!(lowered_n >= 2);
+    // Cover parallel ObjectModule import (`emit.rs:170-171`), `body: None` + parallel (`emit.rs:182`),
+    // non-hyperplane ddg_rank (`wavefront_tiled.rs:214`), and bad/duplicate regions (`261,264,268`).
+    let sched2 = plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]]).expect("sched2");
+    let par_plan = WavefrontTiled2DPlan {
+        symbol: "zed_wf_par_obj_cov".to_owned(),
+        schedule: sched2,
+        body: None,
+        policy: WavefrontDispatchPolicy::for_target(
+            crate::wavefront_tiled::TargetKind::X86_64Avx2,
+            false,
+        ),
+        static_dims: Some((512, 512)),
+    };
+    let par_bundle = crate::BackendKernelBundle {
+        no_threads: false,
+        wavefront_tiled_plans: vec![par_plan],
+        ..crate::BackendKernelBundle::default()
+    };
+    let (_, lowered_par, _) = crate::wavefront_tiled::emit_wavefront_tiled_kernels(
+        &m_hyp2,
+        &opt2,
+        &mut om,
+        None,
+        crate::wavefront_tiled::TargetKind::X86_64Avx2,
+        Some(&par_bundle),
+    )
+    .expect("emit par bundle");
+    assert!(lowered_par >= 2);
+    // Cover `emit.rs:351-353` runtime error (`rc < -1`) via zero-dimension run.
+    let plan_zero = WavefrontTiled2DPlan {
+        symbol: "zed_wf_zero_cov".to_owned(),
+        schedule: plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]]).expect("s0"),
+        body: None,
+        policy: WavefrontDispatchPolicy::default(),
+        static_dims: None,
+    };
+    let jit_zero = compile_wavefront_tiled_2d_jit(&plan_zero, OptLevel::Speed).expect("jit0");
+    let mut g0 = [0i64; 1];
+    assert!(
+        jit_zero
+            .run_edit_distance(0, 0, &mut g0, 1, &[], &[])
+            .is_err()
+    );
+    // Cover non-hyperplane ddg_rank + duplicate/invalid region & node IDs in `find_first_nested_theta`.
+    let mut m_edge = m_hyp2;
+    m_edge.ddg_ranks.push(zed_zir::ValueDdgRank {
+        value: inner_outs[0],
+        version_rank: zed_zir::VersionRank::new(0, 3),
+        edge_rank: zed_zir::DdgEdgeRank::Tier1Parallel,
+        source: None,
+    });
+    if let Some(reg) = m_edge.regions.get_mut(zed_zir::RegionId(0)) {
+        reg.nodes.insert(0, zed_zir::NodeId(999));
+    }
+    let _ = detect_certified_wavefront_2d_thetas(&m_edge);
 }

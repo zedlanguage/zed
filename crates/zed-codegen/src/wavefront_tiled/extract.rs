@@ -116,7 +116,7 @@ pub(super) fn is_var_minus_one(zir: &ZirModule, vid: ValueId, target: ValueId) -
     }
 }
 
-fn is_var_plus_one(zir: &ZirModule, vid: ValueId, target: ValueId) -> bool {
+pub(super) fn is_var_plus_one(zir: &ZirModule, vid: ValueId, target: ValueId) -> bool {
     let Some((_, PrimOp::Add, ins)) = prim_node(zir, vid) else {
         return false;
     };
@@ -132,7 +132,7 @@ pub(super) fn is_array_of_int(zir: &ZirModule, vid: ValueId) -> bool {
     matches!(&fact.ty, ZirType::Array(inner) if matches!(inner.as_ref(), ZirType::Int))
 }
 
-fn has_no_conflicting_wavefront_plan(zir: &ZirModule, outer_nid: NodeId) -> bool {
+pub(super) fn has_no_conflicting_wavefront_plan(zir: &ZirModule, outer_nid: NodeId) -> bool {
     let Some(span) = zir.node_span(outer_nid) else {
         return true;
     };
@@ -188,7 +188,7 @@ fn collect_nested_regions(zir: &ZirModule, root: RegionId) -> zed_hash::FastHash
     set
 }
 
-fn unwrap_inner_theta_and_pre(
+pub(super) fn unwrap_inner_theta_and_pre(
     zir: &ZirModule,
     cur_after: ValueId,
 ) -> Option<(NodeId, ValueId, ValueId, Option<ValueId>)> {
@@ -236,7 +236,7 @@ fn unwrap_inner_theta_and_pre(
     }
 }
 
-fn match_inner_j_loop(
+pub(super) fn match_inner_j_loop(
     zir: &ZirModule,
     cur_after: ValueId,
 ) -> Option<(
