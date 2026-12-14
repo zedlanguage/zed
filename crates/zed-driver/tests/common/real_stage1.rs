@@ -105,9 +105,9 @@ impl Stage1Config {
         }
     }
 
-    const fn linker(self) -> LinkerKind {
+    fn linker(self) -> LinkerKind {
         match self {
-            Self::ReleaseLld => LinkerKind::Lld,
+            Self::ReleaseLld => LinkerKind::detect(),
             Self::DiverseOffSysLd => LinkerKind::SystemDriver,
         }
     }

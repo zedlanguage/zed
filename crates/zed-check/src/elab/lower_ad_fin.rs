@@ -6,11 +6,12 @@
 
 use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
+use zed_num::{CanonF32, CanonF64};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, EdgeFact, FuncId, JvpConfig, JvpKinkPolicy, JvpMathCatalog, JvpMathOp, JvpMode,
-    ParamSpec, PrimOp, RegionId, RegionKind, ValueId, VjpConfig, VjpTapePolicy, ZirAdKind,
+    ApplyTarget, ConstVal, EdgeFact, FuncId, JvpConfig, JvpKinkPolicy, JvpMathCatalog, JvpMathOp,
+    JvpMode, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, VjpConfig, VjpTapePolicy, ZirAdKind,
     ZirAdSite, ZirError, ZirModule, ZirType, ad_helper_sym_seed, compact_module_funcs,
     extract_func_subgraph, gradient_function, jvp_function, splice_func_no_compact_seeded,
     vjp_function,
@@ -306,6 +307,9 @@ fn emit_inline_min_max_gamma(
     ret_fact: &EdgeFact,
     span: Span,
 ) -> ValueId {
+    if matches!(ret_fact.ty, ZirType::F64 | ZirType::F32) {
+        return emit_float_min_max_gamma(ctx, r, is_min, a, b, ret_fact, span);
+    }
     let op = if is_min { PrimOp::Lt } else { PrimOp::Gt };
     let pred = ctx.emit_prim(r, op, &[a, b], EdgeFact::typed(ZirType::Bool), span);
     let (br_f, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
@@ -313,6 +317,86 @@ fn emit_inline_min_max_gamma(
     let (br_t, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
     ctx.set_region_results(br_t, &[a]);
     ctx.emit_gamma(r, pred, &[], &[br_f, br_t], ret_fact, span)
+}
+
+/// Emits exact IEEE 754-2019 `minimum`/`maximum` `Gamma` lowering for `f64`/`f32`:
+/// propagates `NaN` from either operand and orders `-0.0 < +0.0`.
+fn emit_float_min_max_gamma(
+    ctx: &mut ZirLowerer<'_>,
+    r: RegionId,
+    is_min: bool,
+    a: ValueId,
+    b: ValueId,
+    ret_fact: &EdgeFact,
+    span: Span,
+) -> ValueId {
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let zero_cv = if ret_fact.ty == ZirType::F32 {
+        ConstVal::F32(CanonF32::new(0.0))
+    } else {
+        ConstVal::F64(CanonF64::new(0.0))
+    };
+    let cmp_op = if is_min { PrimOp::Lt } else { PrimOp::Gt };
+    let a_nan = ctx.emit_prim(r, PrimOp::Ne, &[a, a], bool_f.clone(), span);
+    let (br_not_a_nan, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    let b_nan = ctx.emit_prim(br_not_a_nan, PrimOp::Ne, &[b, b], bool_f.clone(), span);
+    let (br_ord, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    let a_wins = ctx.emit_prim(br_ord, cmp_op, &[a, b], bool_f.clone(), span);
+    let (br_not_a_wins, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    let b_wins = ctx.emit_prim(br_not_a_wins, cmp_op, &[b, a], bool_f.clone(), span);
+    let (br_eq, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    let zero = ctx.emit_const(br_eq, zero_cv, ret_fact.clone(), span);
+    let is_zero = ctx.emit_prim(br_eq, PrimOp::Eq, &[a, zero], bool_f, span);
+    let (br_nonzero, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    ctx.set_region_results(br_nonzero, &[a]);
+    let (br_zero, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    let z_res = if is_min {
+        let na = ctx.emit_prim(br_zero, PrimOp::Neg, &[a], ret_fact.clone(), span);
+        let nb = ctx.emit_prim(br_zero, PrimOp::Neg, &[b], ret_fact.clone(), span);
+        let sum = ctx.emit_prim(br_zero, PrimOp::Add, &[na, nb], ret_fact.clone(), span);
+        ctx.emit_prim(br_zero, PrimOp::Neg, &[sum], ret_fact.clone(), span)
+    } else {
+        ctx.emit_prim(br_zero, PrimOp::Add, &[a, b], ret_fact.clone(), span)
+    };
+    ctx.set_region_results(br_zero, &[z_res]);
+    let eq_res = ctx.emit_gamma(br_eq, is_zero, &[], &[br_nonzero, br_zero], ret_fact, span);
+    ctx.set_region_results(br_eq, &[eq_res]);
+    let (br_b_wins, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    ctx.set_region_results(br_b_wins, &[b]);
+    let not_a_res = ctx.emit_gamma(
+        br_not_a_wins,
+        b_wins,
+        &[],
+        &[br_eq, br_b_wins],
+        ret_fact,
+        span,
+    );
+    ctx.set_region_results(br_not_a_wins, &[not_a_res]);
+    let (br_a_wins, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    ctx.set_region_results(br_a_wins, &[a]);
+    let ord_res = ctx.emit_gamma(
+        br_ord,
+        a_wins,
+        &[],
+        &[br_not_a_wins, br_a_wins],
+        ret_fact,
+        span,
+    );
+    ctx.set_region_results(br_ord, &[ord_res]);
+    let (br_b_nan, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    ctx.set_region_results(br_b_nan, &[b]);
+    let not_a_nan_res = ctx.emit_gamma(
+        br_not_a_nan,
+        b_nan,
+        &[],
+        &[br_ord, br_b_nan],
+        ret_fact,
+        span,
+    );
+    ctx.set_region_results(br_not_a_nan, &[not_a_nan_res]);
+    let (br_a_nan, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    ctx.set_region_results(br_a_nan, &[a]);
+    ctx.emit_gamma(r, a_nan, &[], &[br_not_a_nan, br_a_nan], ret_fact, span)
 }
 
 #[cfg(test)]

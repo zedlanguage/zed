@@ -184,6 +184,7 @@ mod ssa_range_opt_p4_tests;
 pub mod ssa_reactive;
 pub mod ssa_resource;
 mod ssa_restitute;
+mod ssa_restitute_fwd;
 mod ssa_restitute_ops;
 pub mod ssa_rpc_split;
 mod ssa_rt_compile;
