@@ -16,6 +16,7 @@ use corpus::{Oracle, bytes_val, hex, wrap_glue};
 use helpers::{StagedWorkspace, TestRes, assert_4way_and_elf};
 use zed_hash::{Domain, Hasher};
 use zed_intern::Interner;
+use zed_intern::SymId;
 use zed_num::{Int, Rat};
 use zed_verify::{
     BilinearCert, BinOp, CaseArm, CaseDomain, CostBoundsSummary, CostCert, CostClaim,
