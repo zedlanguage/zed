@@ -188,39 +188,6 @@ fn tarjan_recursive_mask(adj: &[Vec<usize>], has_self: &[bool]) -> Vec<bool> {
     recursive
 }
 
-fn build_special_func_mask(module: &ZirModule) -> Vec<bool> {
-    let n = module.funcs.len();
-    let mut special = vec![false; n];
-    let mut mark = |fid: FuncId| {
-        if fid.index() < n {
-            special[fid.index()] = true;
-        }
-    };
-    for &fid in &module.memoized_funcs {
-        mark(fid);
-    }
-    for tag in &module.intrinsics {
-        mark(tag.func);
-    }
-    for exp in &module.c_exports {
-        mark(exp.func);
-    }
-    for imp in &module.foreign_imports {
-        mark(imp.func);
-    }
-    for tag in &module.linalg_tags {
-        mark(tag.func);
-    }
-    for site in &module.ad_sites {
-        mark(site.func);
-    }
-    for tv in &module.tier_variants {
-        mark(tv.base_func);
-        mark(tv.variant_func);
-    }
-    special
-}
-
 fn classify_callee(
     module: &ZirModule,
     fid: FuncId,
@@ -257,6 +224,20 @@ fn classify_callee(
                             work.extend_from_slice(brs);
                         }
                     }
+                    NodeKind::ElseHandle {
+                        body,
+                        arms,
+                        default_arm,
+                    } => {
+                        gamma_count += 1;
+                        crate::inline_small_else::push_else_handle_regions(
+                            module,
+                            body,
+                            arms,
+                            default_arm,
+                            &mut work,
+                        );
+                    }
                     NodeKind::Lambda { .. }
                     | NodeKind::Apply {
                         target: ApplyTarget::Indirect,
@@ -265,7 +246,6 @@ fn classify_callee(
                     | NodeKind::ParFork { .. }
                     | NodeKind::DagSchedule { .. }
                     | NodeKind::Theta { .. }
-                    | NodeKind::ElseHandle { .. }
                     | NodeKind::PortCall { .. }
                     | NodeKind::Return => return CalleeEligibility::ImpureOrSpecial,
                 }
@@ -445,7 +425,7 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
         return stats;
     }
     let recursive = compute_recursive_funcs(module);
-    let special = build_special_func_mask(module);
+    let special = crate::inline_small_else::build_special_func_mask(module);
     let mut cryptosafe = vec![false; func_count];
     for &fid in &module.cryptosafe_funcs {
         if fid.index() < func_count {

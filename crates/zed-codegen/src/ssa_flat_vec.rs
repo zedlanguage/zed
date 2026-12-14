@@ -211,6 +211,17 @@ pub(crate) fn emit_array_get_fast<M: Module>(
     let coll_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (ct, cp) = box_to_word(&mut fl.builder, coll_v);
+    let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
+    let hoisted_arr = inputs
+        .first()
+        .and_then(|&v| fl.mctx.ext.active_frame_slots.flat_licm.lookup(v, out_repr));
+    if hoisted.is_none()
+        && hoisted_arr.is_none()
+        && let Some(v) =
+            crate::ssa_flat_field_load::try_emit_flat_field_get(fl, inputs, out_repr, elide_bounds)
+    {
+        return v;
+    }
     let idx_fast = classify_index(&mut fl.builder, idx_v, elide_bounds);
     if !matches!(
         out_repr,
@@ -221,11 +232,7 @@ pub(crate) fn emit_array_get_fast<M: Module>(
     let Some((idx_ok, idx_reg, elide)) = idx_fast else {
         return emit_array_get_slow(fl, ct, cp, idx_v, out_repr, elide_bounds);
     };
-    let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
     let (slow_blk, merge_blk) = create_slow_merge(fl, out_repr);
-    let hoisted_arr = inputs
-        .first()
-        .and_then(|&v| fl.mctx.ext.active_frame_slots.flat_licm.lookup(v, out_repr));
     let fast_val = if let Some(h) = hoisted_arr {
         crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)
     } else {

@@ -222,7 +222,9 @@ pub(crate) fn try_emit_str_prim<M: Module>(
         PrimOp::StrByteLen => crate::ssa_str_fast::emit_str_byte_len_fast(fl, inputs, out_repr),
         PrimOp::StrBytes => emit_w1(fl, s.bytes, inputs, out_repr),
         PrimOp::StrFromBytes => emit_w1(fl, s.from_bytes, inputs, out_repr),
-        PrimOp::CastToInt => emit_cast_to_int(fl, s.cast_to_int, inputs, out_repr),
+        PrimOp::CastToInt => {
+            crate::ssa_f64_conv::emit_cast_to_int_fast(fl, s.cast_to_int, inputs, out_repr)
+        }
         PrimOp::CastToF64 => emit_cast_to_f64(fl, s.cast_to_f64, inputs, out_repr),
         PrimOp::CastToF32 => emit_cast_to_f32(fl, s.cast_to_f32, inputs, out_repr),
         PrimOp::CastFloatFormat => {
@@ -267,20 +269,6 @@ fn emit_codec_apply<M: Module>(
         &[fl.ctx_val, bad, alloc, invalid, ot, op, pt, pp, vt, vp],
         out_repr,
     )
-}
-
-fn emit_cast_to_int<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    sym: ClifFuncId,
-    inputs: &[ValueId],
-    out_repr: ValRepr,
-) -> SsaVal {
-    if let Some(&vid) = inputs.first()
-        && let SsaVal::I64(n) = fl.val(vid)
-    {
-        return convert_repr(&mut fl.builder, SsaVal::I64(n), out_repr);
-    }
-    emit_w1(fl, sym, inputs, out_repr)
 }
 
 fn emit_cast_to_f64<M: Module>(
@@ -409,3 +397,7 @@ fn emit_w3<M: Module>(
         out_repr,
     )
 }
+
+#[cfg(test)]
+#[path = "str_ops_tests.rs"]
+mod tests;

@@ -51,6 +51,7 @@ pub mod inline_leaf;
 /// Deterministic `O(V + E)` small pure non-recursive helper inlining and tuple/record projection folding (`Wave O12`).
 pub mod inline_small;
 mod inline_small_clone;
+mod inline_small_else;
 pub use inline_small::{
     DEFAULT_MAX_GAMMA_PER_CALLEE, DEFAULT_MAX_INLINE_NODES, InlineSmallConfig, InlineSmallStats,
     inline_small_helpers,

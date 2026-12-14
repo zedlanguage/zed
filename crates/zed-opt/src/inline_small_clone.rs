@@ -46,7 +46,7 @@ pub(crate) fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut V
     }
 }
 
-fn alloc_value(
+pub(crate) fn alloc_value_pub(
     module: &mut ZirModule,
     region: RegionId,
     origin: ValueOrigin,
@@ -86,6 +86,11 @@ fn clone_single_node(
                 branches: IdSpan::new(start, new_brs.len() as u32),
             }
         }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => crate::inline_small_else::clone_else_handle(module, body, arms, default_arm, val_map)?,
         other => other,
     };
 
@@ -109,7 +114,7 @@ fn clone_single_node(
     for (idx, old_out) in src_out.iter().enumerate() {
         let fact = module.edge_fact(*old_out).cloned().unwrap_or_default();
         let name = module.values.get(*old_out).and_then(|d| d.name);
-        let fresh = alloc_value(
+        let fresh = alloc_value_pub(
             module,
             dst_rid,
             ValueOrigin::NodeOutput {
@@ -178,7 +183,7 @@ fn clone_gamma_branch(
     for (idx, old_p) in src_params.into_iter().enumerate() {
         let fact = module.edge_fact(old_p).cloned().unwrap_or_default();
         let name = module.values.get(old_p).and_then(|d| d.name);
-        let fresh = alloc_value(
+        let fresh = alloc_value_pub(
             module,
             new_br,
             ValueOrigin::RegionParam {

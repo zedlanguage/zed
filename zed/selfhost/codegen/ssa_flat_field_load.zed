@@ -1,0 +1,109 @@
+//! Inline unboxed flat-array & byte-buffer element loads for `ArrayGet` on record fields (`w.qs[idx]`,
+//! `x.qs[idx]`), tuple fields, and nested arrays (`[[f64]]`) (`Wave O18`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_field_load.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  box_to_word_ir,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import rt.heap_tags.{obj_tag_bytes_buf, obj_tag_bytes_slice, obj_tag_flat_f64, obj_tag_flat_i64};
+
+import rt.word_atoms.{tag_heap_ptr, tag_int};
+
+/// Byte offset of `BytesSliceBody::buf.tag` (`24`).
+bytes_slice_buf_tag_off() -> int = 24;
+
+/// Byte offset of `BytesSliceBody::buf.ptr` (`32`).
+bytes_slice_buf_ptr_off() -> int = 32;
+
+/// Byte offset of `BytesSliceBody::offset` (`40`).
+bytes_slice_offset_off() -> int = 40;
+
+/// Byte offset of `BytesSliceBody::len` (`48`).
+bytes_slice_len_off() -> int = 48;
+
+/// Returns `true` iff `obj_tag` is a dense flat scalar array or byte buffer (`14`, `15`, `20`, `21`).
+is_dense_flat_or_bytes_tag(obj_tag: int) -> bool = obj_tag == obj_tag_flat_i64()
+  || obj_tag == obj_tag_flat_f64()
+  || obj_tag == obj_tag_bytes_buf()
+  || obj_tag == obj_tag_bytes_slice();
+
+/// Emits an inline tag+bounds-checked `FlatI64`/`FlatF64`/`BytesBuf`/`BytesSlice` load
+/// (`load.i64`/`load.f64`/`uload8`) with cold `zed_jit_array_get_owned` fallback.
+emit_flat_field_array_get(
+  f: IrFunc,
+  ctx_reg: int,
+  atoms_reg: int,
+  coll_sv: SsaVal,
+  idx_sv: SsaVal,
+  out_repr: ValRepr,
+) -> (IrFunc, SsaVal) {
+  (f0, cw) = box_to_word_ir(f, coll_sv);
+  (ct, cp) = cw;
+  (f1, iw) = box_to_word_ir(f0, idx_sv);
+  (it, ip) = iw;
+  (f2, fast_blk) = ir_create_block(f1);
+  (f3, slow_blk) = ir_create_block(f2);
+  (f4, merge_blk) = ir_create_block(f3);
+  (f5, p0) = ir_append_block_param(f4, merge_blk, #i64);
+  (f6, p1) = ir_append_block_param(f5, merge_blk, #i64);
+
+  (f7, is_heap) = ir_emit1(f6, "icmp_imm", #i8, [ct], tag_heap_ptr(), "eq");
+  (f8, is_idx) = ir_emit1(f7, "icmp_imm", #i8, [it], tag_int(), "eq");
+  (f9, non_null) = ir_emit1(f8, "icmp_imm", #i8, [cp], 0, "ne");
+  (f10, g0) = ir_emit1(f9, "band", #i8, [is_heap, is_idx], 0, "");
+  (f11, g1) = ir_emit1(f10, "band", #i8, [g0, non_null], 0, "");
+  f12 = ir_emit0(f11, "brif", #i8, [g1, fast_blk, slow_blk], 0, "");
+
+  f13 = ir_seal_block(ir_switch_to_block(f12, fast_blk), fast_blk);
+  (f14, otag) = ir_emit1(f13, "uload8", #i64, [cp], 8, "");
+  (f15, delta) = ir_emit1(f14, "iadd_imm", #i64, [otag], -obj_tag_flat_i64(), "");
+  (f16, is_flat) = ir_emit1(f15, "icmp_imm", #i8, [delta], 1, "ule");
+  (f17, len_v) = ir_emit1(f16, "uload32", #i64, [cp], 12, "");
+  (f18, in_b) = ir_emit1(f17, "icmp", #i8, [ip, len_v], 0, "ult");
+  (f19, ok_flat) = ir_emit1(f18, "band", #i8, [is_flat, in_b], 0, "");
+  (f20, load_blk) = ir_create_block(f19);
+  f21 = ir_emit0(f20, "brif", #i8, [ok_flat, load_blk, slow_blk], 0, "");
+
+  f22 = ir_seal_block(ir_switch_to_block(f21, load_blk), load_blk);
+  (f23, off) = ir_emit1(f22, "ishl_imm", #i64, [ip], 3, "");
+  (f24, ptr) = ir_emit1(f23, "iadd", #i64, [cp, off], 0, "");
+  (f25, elem) = ir_emit1(f24, "load", #i64, [ptr], 24, "");
+  (f26, wt) = ir_emit1(f25, "iadd_imm", #i64, [otag], tag_int() - obj_tag_flat_i64(), "");
+  f27 = ir_emit0(f26, "jump", #i64, [merge_blk, wt, elem], 0, "");
+
+  f28 = ir_seal_block(ir_switch_to_block(f27, slow_blk), slow_blk);
+  (f29, rs) = ir_emit_inst(
+    f28,
+    "call",
+    #i64,
+    [ctx_reg, atoms_reg, ct, cp, it, ip],
+    0,
+    "zed_jit_array_get_owned",
+    2,
+  );
+  (f30, z) = ir_iconst(f29, #i64, 0);
+  f31 = ir_emit0(
+    f30,
+    "jump",
+    #i64,
+    [merge_blk, rs[0] else #outOfBounds -> z, rs[1] else #outOfBounds -> z],
+    0,
+    "",
+  );
+  f32 = ir_seal_block(ir_switch_to_block(f31, merge_blk), merge_blk);
+  unbox_from_word_ir(f32, p0, p1, out_repr)
+}

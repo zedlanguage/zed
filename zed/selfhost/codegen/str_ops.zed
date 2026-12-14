@@ -4,6 +4,8 @@
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
 
+import codegen.ssa_f64_conv.{emit_cast_to_int_fast};
+
 import codegen.s3_core.clif_ir.{
   FuncValMap,
   IrFunc,
@@ -175,34 +177,43 @@ try_emit_str_prim(
   op: PrimOp,
   inputs: [ValueId],
   out_repr: ValRepr,
-) -> #none | #some((IrFunc, SsaVal)) = match str_prim_symbol(op) {
-  #none -> #none,
-  #some(sym) -> {
-    ar = loop i {
-      initial .cur = f;
-      initial .args: [int] = [ctx_reg, atoms_reg];
-      while i < inputs.len;
-      sv = match func_val_map_get(vmap, inputs[i] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
-      pw = box_to_word_ir(cur, sv);
-      (fa, wp) = pw;
-      (wt, wp_r) = wp;
-      cur' = fa;
-      args' = args.push(wt).push(wp_r);
-    };
-    p_fin = match op {
-      #castToStr -> {
-        (fb, fr) = ir_iconst(ar.cur, #i8, 0);
-        (fb, ar.args.push(fr))
-      },
-      #castF32ToStr -> {
-        (fb, fr) = ir_iconst(ar.cur, #i8, 1);
-        (fb, ar.args.push(fr))
-      },
-      _ -> (ar.cur, ar.args),
-    };
-    (f1, call_args) = p_fin;
-    pc = ir_emit_inst(f1, "call", #i64, call_args, 0, sym, 2);
-    (f2, rs) = pc;
-    #some(unbox_from_word_ir(f2, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr))
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+  #castToInt -> {
+    in_sv = match func_val_map_get(vmap, inputs[0] else #outOfBounds -> -1) { #some(v) -> v, #none -> #unit };
+    #some(emit_cast_to_int_fast(f, ctx_reg, atoms_reg, in_sv, out_repr))
+  },
+  _ -> match str_prim_symbol(op) {
+    #none -> #none,
+    #some(sym) -> {
+      ar = loop i {
+        initial .cur = f;
+        initial .args: [int] = [ctx_reg, atoms_reg];
+        while i < inputs.len;
+        sv = match func_val_map_get(vmap, inputs[i] else #outOfBounds -> -1) {
+          #some(v) -> v,
+          #none -> #unit,
+        };
+        pw = box_to_word_ir(cur, sv);
+        (fa, wp) = pw;
+        (wt, wp_r) = wp;
+        cur' = fa;
+        args' = args.push(wt).push(wp_r);
+      };
+      p_fin = match op {
+        #castToStr -> {
+          (fb, fr) = ir_iconst(ar.cur, #i8, 0);
+          (fb, ar.args.push(fr))
+        },
+        #castF32ToStr -> {
+          (fb, fr) = ir_iconst(ar.cur, #i8, 1);
+          (fb, ar.args.push(fr))
+        },
+        _ -> (ar.cur, ar.args),
+      };
+      (f1, call_args) = p_fin;
+      pc = ir_emit_inst(f1, "call", #i64, call_args, 0, sym, 2);
+      (f2, rs) = pc;
+      #some(unbox_from_word_ir(f2, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr))
+    },
   },
 };

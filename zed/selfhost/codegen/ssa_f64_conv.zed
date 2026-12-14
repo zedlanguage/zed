@@ -1,0 +1,104 @@
+//! Inline hardware float-to-int SSA lowering (`fcvt_to_sint_sat`) for `PrimOp::CastToInt` (`Wave O18`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_f64_conv.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+
+import codegen.s3_core.clif_ir.{
+  IrFunc,
+  box_to_word_ir,
+  convert_repr_ir,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_seal_block,
+  ir_switch_to_block,
+  unbox_from_word_ir,
+};
+
+import rt.word_atoms.{tag_f64, tag_int};
+
+/// Exact IEEE-754 `f64` lower bound `-2^63` (`i64::MIN`, inclusive).
+i64_min_f64() -> f64 = -9223372036854775808.0;
+
+/// Exact IEEE-754 `f64` upper bound `+2^63` (`i64::MAX + 1`, exclusive).
+i64_bound_f64() -> f64 = 9223372036854775808.0;
+
+/// IEEE-754 bit pattern of `-2^63` (`0xc3e0_0000_0000_0000` as signed i64).
+i64_min_f64_bits() -> int = -4332462841530417152;
+
+/// IEEE-754 bit pattern of `+2^63` (`0x43e0_0000_0000_0000`).
+i64_bound_f64_bits() -> int = 4890909195324358656;
+
+/// Returns `true` iff `x` lies strictly inside `[-2^63, +2^63)` so hardware `fcvt_to_sint_sat` matches Zed's
+/// exact `f64_to_int_trunc` without `#notFinite` or `BigInt` fallback.
+f64_fits_i64_trunc(x: f64) -> bool = x >= i64_min_f64() && x < i64_bound_f64();
+
+local emit_cast_slow(f: IrFunc, ctx_reg: int, atoms_reg: int, wt: int, wp: int, out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) {
+  (f1, rs) = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg, wt, wp], 0, "zed_jit_cast_to_int_owned", 2);
+  unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
+}
+
+local emit_f64_checked_fcvt(f: IrFunc, f_reg: int, ctx_reg: int, atoms_reg: int, out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) {
+  (f1, fast_blk) = ir_create_block(f);
+  (f2, slow_blk) = ir_create_block(f1);
+  (f3, merge_blk) = ir_create_block(f2);
+  (f4, p0) = ir_append_block_param(f3, merge_blk, #i64);
+  (f5, p1) = ir_append_block_param(f4, merge_blk, #i64);
+  (f6, lo) = ir_emit1(f5, "f64const", #f64, [], i64_min_f64_bits(), "");
+  (f7, hi) = ir_emit1(f6, "f64const", #f64, [], i64_bound_f64_bits(), "");
+  (f8, ge_lo) = ir_emit1(f7, "fcmp", #i8, [f_reg, lo], 0, "ge");
+  (f9, lt_hi) = ir_emit1(f8, "fcmp", #i8, [f_reg, hi], 0, "lt");
+  (f10, ok) = ir_emit1(f9, "band", #i8, [ge_lo, lt_hi], 0, "");
+  f11 = ir_emit0(f10, "brif", #i8, [ok, fast_blk, slow_blk], 0, "");
+
+  f12 = ir_seal_block(ir_switch_to_block(f11, fast_blk), fast_blk);
+  (f13, iv) = ir_emit1(f12, "fcvt_to_sint_sat", #i64, [f_reg], 0, "");
+  (f14, fw) = box_to_word_ir(f13, #i64Reg(iv));
+  (ft, fp) = fw;
+  f15 = ir_emit0(f14, "jump", #i64, [merge_blk, ft, fp], 0, "");
+
+  f16 = ir_seal_block(ir_switch_to_block(f15, slow_blk), slow_blk);
+  (f17, bw) = box_to_word_ir(f16, #f64Reg(f_reg));
+  (bt, bp) = bw;
+  (f18, sv) = emit_cast_slow(f17, ctx_reg, atoms_reg, bt, bp, #boxedWord);
+  (f19, sw) = box_to_word_ir(f18, sv);
+  (st, sp) = sw;
+  f20 = ir_emit0(f19, "jump", #i64, [merge_blk, st, sp], 0, "");
+
+  f21 = ir_seal_block(ir_switch_to_block(f20, merge_blk), merge_blk);
+  unbox_from_word_ir(f21, p0, p1, out_repr)
+}
+
+/// Lowers `PrimOp::CastToInt` via range-checked hardware `fcvt_to_sint_sat` on `#f64Reg`, `#f32Reg`, and
+/// `#wordReg` (`tag::INT` / `tag::F64`), with cold C-ABI fallback.
+emit_cast_to_int_fast(f: IrFunc, ctx_reg: int, atoms_reg: int, in_sv: SsaVal, out_repr: ValRepr) -> (
+  IrFunc,
+  SsaVal,
+) = match in_sv {
+  #i64Reg(n) -> convert_repr_ir(f, #i64Reg(n), out_repr),
+  #f64Reg(fr) -> emit_f64_checked_fcvt(f, fr, ctx_reg, atoms_reg, out_repr),
+  #f32Reg(fr) -> {
+    (f1, f64_r) = ir_emit1(f, "fpromote", #f64, [fr], 0, "");
+    emit_f64_checked_fcvt(f1, f64_r, ctx_reg, atoms_reg, out_repr)
+  },
+  #wordReg(wt, wp) -> {
+    (f1, is_i) = ir_emit1(f, "icmp_imm", #i8, [wt], tag_int(), "eq");
+    (f2, is_f) = ir_emit1(f1, "icmp_imm", #i8, [wt], tag_f64(), "eq");
+    (f3, _keep) = ir_emit1(f2, "bor", #i8, [is_i, is_f], 0, "");
+    emit_cast_slow(f3, ctx_reg, atoms_reg, wt, wp, out_repr)
+  },
+  _ -> {
+    (f1, bw) = box_to_word_ir(f, in_sv);
+    (wt, wp) = bw;
+    emit_cast_slow(f1, ctx_reg, atoms_reg, wt, wp, out_repr)
+  },
+};
