@@ -265,5 +265,17 @@ fn flat_map_hashes_all_canonical_key_equivalence_classes_and_rejects_closures() 
         assert!(heap.pmap_insert(mn, bad_arr, Word::int(1)).is_err());
         assert!(heap.pmap_insert(mn, bad_rec, Word::int(1)).is_err());
         assert!(heap.pmap_insert(mn, bad_ap, Word::int(1)).is_err());
+        // Shared compound diamond DAG (`rc > 1`) + direct closure TagMismatch arm.
+        heap.inc_rc(inner).expect("inc inner");
+        let shared_cmp_dag = heap.alloc_tuple(&[inner, inner]).expect("shared_cmp_dag");
+        mn = heap
+            .pmap_insert(mn, shared_cmp_dag, Word::int(14))
+            .expect("ins shared_cmp_dag");
+        assert_eq!(
+            heap.pmap_get(mn, shared_cmp_dag)
+                .expect("get shared_cmp_dag"),
+            Some(Word::int(14))
+        );
+        assert!(heap.pmap_insert(mn, clo, Word::int(1)).is_err());
     }
 }

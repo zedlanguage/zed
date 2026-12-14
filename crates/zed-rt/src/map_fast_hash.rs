@@ -305,10 +305,6 @@ impl RtHeap {
         tag_v: ObjTag,
     ) -> Result<Option<u64>, RtError> {
         match tag_v {
-            ObjTag::Closure => Err(RtError::TagMismatch {
-                expected: ObjTag::Tuple,
-                actual: ObjTag::Closure,
-            }),
             ObjTag::BigInt => {
                 let (sign, limbs) = self.bigint_parts_inner(word)?;
                 Ok(Some(hash_int_parts(sign, limbs)))

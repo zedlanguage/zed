@@ -367,9 +367,41 @@ fn ffi_desc_refinement_and_port_cap_manifest_protection_coverage() -> TestRes {
     let exact_caps = PortCaps::deny_all()
         .allow_write(&manifest_s)
         .map_err(|e| format!("{e:?}"))?;
+    assert!(exact_caps.check_signal().is_err());
     let mut exact_host = StdPortHost::new(exact_caps);
     assert!(exact_host.file_write(&manifest_s, b"explicit").is_ok());
     assert!(exact_host.file_write(&manifest_s, b"explicit2").is_ok());
+
+    // 3. Symlink & parent-escape rejection branches in `resolve_write_target`.
+    let outside = std::env::temp_dir().join(format!("zed_rt_cap_out_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside)?;
+    let out_file = outside.join("victim.txt");
+    std::fs::write(&out_file, b"keep")?;
+    let dangling_link = tmp.join("dangling.txt");
+    let escape_link = tmp.join("escape.txt");
+    let escape_dir_link = tmp.join("escape_dir");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("missing.txt"), &dangling_link)?;
+        std::os::unix::fs::symlink(&out_file, &escape_link)?;
+        std::os::unix::fs::symlink(&outside, &escape_dir_link)?;
+        assert!(
+            host.file_write(&dangling_link.to_string_lossy(), b"x")
+                .is_err()
+        );
+        assert!(
+            host.file_write(&escape_link.to_string_lossy(), b"x")
+                .is_err()
+        );
+        assert!(
+            host.file_write(&escape_dir_link.join("new.txt").to_string_lossy(), b"x")
+                .is_err()
+        );
+    }
+    let no_parent = tmp.join("no_such_dir").join("f.txt");
+    assert!(host.file_write(&no_parent.to_string_lossy(), b"x").is_err());
+    let _ = std::fs::remove_dir_all(&outside);
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

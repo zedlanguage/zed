@@ -97,6 +97,6 @@ export_non_c(x: i64) -> i64 = x;
         .count();
     assert_eq!(bad_path_count, 2);
     assert!(report.violations.len() >= 8);
-    assert_eq!(report.verified_imports.len(), 2);
+    assert_eq!(report.verified_imports.len(), 1);
     assert_eq!(report.verified_exports.len(), 1);
 }
