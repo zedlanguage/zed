@@ -23,16 +23,23 @@ local fmt_nat(n: int) -> Utf8String = if n == 0 { "0" } else {
   }.acc
 };
 
+/// Worklist item for canonical pattern fingerprinting.
+local type PatFpItem = #pat(PatId) | #ptok(Utf8String);
+
 /// Iteratively fingerprints a pattern [root] into a canonical string token.
 local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8String = loop {
-  initial stk: [PatId] = [root];
+  initial stk: [PatFpItem] = [#pat(root)];
   initial .out = "";
   while stk.len > 0;
   match stk.pop() {
     #empty -> {
       break;
     },
-    (rest, pid) -> match arena_pat(ast, pid) {
+    (rest, #ptok(tok)) -> {
+      stk' = rest;
+      out' = out ++ tok;
+    },
+    (rest, #pat(pid)) -> match arena_pat(ast, pid) {
       #wild -> {
         stk' = rest;
         out' = out ++ "_";
@@ -43,30 +50,28 @@ local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8Str
       },
       #atom(ap) -> {
         s1 = out ++ "#" ++ match interner_resolve(it, ap.name) { #none -> "", t -> t } ++ "(";
-        st = loop {
-          initial i = ap.fields.len - 1;
-          initial .s = rest;
-          initial .o = s1;
+        s_pos = loop {
+          initial i = ap.ordered.len - 1;
+          initial .s = rest.push(#ptok(")"));
           while i >= 0;
-          match ap.fields[i] {
-            #outOfBounds -> {
-              break;
-            },
+          s' = s.push(#pat(ap.ordered[i] else #outOfBounds -> -1));
+          i' = i - 1;
+        }.s;
+        stk' = loop {
+          initial i = ap.fields.len - 1;
+          initial .s = s_pos;
+          while i >= 0;
+          s' = match ap.fields[i] {
+            #outOfBounds -> s,
             f -> {
-              o' = o ++ match interner_resolve(it, f.name) { #none -> "", t -> t } ++ ":";
-              s' = match f.pat { #none -> s, fp -> s.push(fp) };
+              s0 = match f.pat { #none -> s, fp -> s.push(#pat(fp)) };
+              fnm = match interner_resolve(it, f.name) { #none -> "", t -> t };
+              s0.push(#ptok(":")).push(#ptok(fnm))
             },
           };
           i' = i - 1;
-        };
-        stk' = loop {
-          initial i = ap.ordered.len - 1;
-          initial .s = st.s;
-          while i >= 0;
-          s' = s.push(ap.ordered[i] else #outOfBounds -> -1);
-          i' = i - 1;
         }.s;
-        out' = st.o;
+        out' = s1;
       },
       #or(alts) -> {
         out' = out ++ "|";
@@ -74,7 +79,7 @@ local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8Str
           initial i = alts.len - 1;
           initial .s = rest;
           while i >= 0;
-          s' = s.push(alts[i] else #outOfBounds -> -1);
+          s' = s.push(#pat(alts[i] else #outOfBounds -> -1));
           i' = i - 1;
         }.s;
       },
@@ -126,7 +131,17 @@ local step_fp_node(ast: AstArena, it: StringInterner, eid: ExprId, rest: [FpItem
       while i >= 0;
       s' = match mc.args[i] {
         #outOfBounds -> s,
-        a -> match a.value { #none -> s, v -> s.push(#node(v)).push(#tok(",")) },
+        a -> {
+          s0 = match a.value { #none -> s, v -> s.push(#node(v)) };
+          s_lbl = match a.label {
+            #none -> s0,
+            lbl -> {
+              lnm = match interner_resolve(it, lbl) { #none -> "", t -> t };
+              s0.push(#tok("=")).push(#tok(lnm))
+            },
+          };
+          s_lbl.push(#tok(","))
+        },
       };
       i' = i - 1;
     }.s;

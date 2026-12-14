@@ -1,0 +1,62 @@
+//! Balanced divide-and-conquer byte-slice radix parser (`O(n log n)`).
+
+/// Converts one ASCII byte [b] to a digit value in [radix], or `-1` if invalid.
+local radix_digit_val(b: int, radix: int) -> int {
+  d = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 {
+    b - 87
+  } else { -1 };
+  if d >= 0 && d < radix then d else -1
+}
+
+/// Balanced divide-and-conquer byte-slice radix parser (`O(n log n)`).
+parse_bytes_balanced(bs: [int], start: int, radix: int) -> int | #none = if start >= bs.len { #none } else {
+  ck = if radix == 16 { 15 } else if radix == 10 { 18 } else if radix == 8 { 21 } else { 60 };
+  st = loop {
+    initial end = bs.len;
+    initial .chunks: [int] = [];
+    initial .ok = true;
+    while end > start && ok;
+    lo = if end - start > ck then end - ck else start;
+    ch = loop {
+      initial j = lo;
+      initial .v = 0;
+      initial .cok = true;
+      while j < end && cok;
+      d = radix_digit_val(bs[j] else #outOfBounds -> 0, radix);
+      if d < 0 {
+        cok' = false;
+      } else {
+        v' = v * radix + d;
+      };
+      j' = j + 1;
+    };
+    ok' = ch.cok;
+    chunks' = chunks.push(ch.v);
+    end' = lo;
+  };
+  if !st.ok { #none } else {
+    loop {
+      initial .cs = st.chunks;
+      initial .sc = radix^ck;
+      while cs.len > 1;
+      nxt = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        while i < cs.len;
+        a = cs[i] else #outOfBounds -> 0;
+        if i + 1 < cs.len {
+          out' = out.push((cs[i + 1] else #outOfBounds -> 0) * sc + a);
+          i' = i + 2;
+        } else {
+          out' = out.push(a);
+          i' = i + 1;
+        };
+      }.out;
+      cs' = nxt;
+      if nxt.len > 1 {
+        sc' = sc * sc;
+      };
+    }.cs[0]
+      else #outOfBounds -> 0
+  }
+};

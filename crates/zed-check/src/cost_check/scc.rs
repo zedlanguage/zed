@@ -371,3 +371,136 @@ fn hash_expr_tag(h: &mut Hasher, expr: &Expr, interner: &Interner) {
     };
     h.write_tag(tag);
 }
+
+/// Returns `true` iff `body` has at least one control-flow path that can exit
+/// without invoking `self_def` (sound base-case check for `@cost` recurrences).
+pub(super) fn body_has_non_recursive_base_case(
+    ast: &AstArena,
+    body: ExprId,
+    self_def: DefId,
+    resolved: &ResolvedUnit,
+) -> bool {
+    let mut memo: zed_hash::FastHashMap<ExprId, bool> = zed_hash::FastHashMap::default();
+    let mut stack: Vec<(ExprId, bool)> = vec![(body, false)];
+    while let Some((eid, expanded)) = stack.pop() {
+        if memo.contains_key(&eid) {
+            continue;
+        }
+        if !expanded {
+            stack.push((eid, true));
+            let mut kids = Vec::new();
+            if let Some(ex) = ast.expr(eid) {
+                push_expr_children(ast, ex, &mut kids);
+            }
+            for k in kids {
+                if !memo.contains_key(&k) {
+                    stack.push((k, false));
+                }
+            }
+            continue;
+        }
+        let ok = eval_expr_has_base_case(ast, eid, self_def, resolved, &memo);
+        memo.insert(eid, ok);
+    }
+    memo.get(&body).copied().unwrap_or(false)
+}
+
+fn eval_expr_has_base_case(
+    ast: &AstArena,
+    eid: ExprId,
+    self_def: DefId,
+    resolved: &ResolvedUnit,
+    memo: &zed_hash::FastHashMap<ExprId, bool>,
+) -> bool {
+    let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
+    let Some(expr) = ast.expr(eid) else {
+        return true;
+    };
+    match expr {
+        Expr::Call { callee, args } => {
+            if matches!(resolved.expr_resolution(*callee), Some(Resolution::Single(d)) if *d == self_def)
+            {
+                return false;
+            }
+            get(*callee) && args.iter().filter_map(|a| a.value).all(get)
+        }
+        Expr::Lambda { .. } => true,
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => get(*cond) && (get(*then_branch) || else_branch.is_none_or(get)),
+        Expr::Match { scrutinee, arms } => get(*scrutinee) && arms.iter().any(|a| get(a.body)),
+        Expr::Else { expr: inner, arms } => get(*inner) || arms.iter().any(|a| get(a.body)),
+        Expr::Binary {
+            op: zed_syntax::ast::BinOp::And | zed_syntax::ast::BinOp::Or,
+            lhs,
+            ..
+        } => get(*lhs),
+        Expr::Block { stmts, tail } => {
+            for &sid in stmts {
+                match ast.stmt(sid) {
+                    Some(Stmt::Return(es)) => return es.iter().copied().all(get),
+                    Some(Stmt::Expr(e)) if expr_may_early_return_without_self(ast, *e, memo) => {
+                        return true;
+                    }
+                    Some(_) => {
+                        let mut sk = Vec::new();
+                        push_stmt_children(ast, sid, &mut sk);
+                        if !sk.into_iter().all(get) {
+                            return false;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            tail.is_none_or(get)
+        }
+        _ => {
+            let mut kids = Vec::new();
+            if let Some(ex) = ast.expr(eid) {
+                push_expr_children(ast, ex, &mut kids);
+            }
+            kids.into_iter().all(get)
+        }
+    }
+}
+
+fn expr_may_early_return_without_self(
+    ast: &AstArena,
+    eid: ExprId,
+    memo: &zed_hash::FastHashMap<ExprId, bool>,
+) -> bool {
+    let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
+    match ast.expr(eid) {
+        Some(Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        }) if get(*cond) => {
+            branch_has_early_return(ast, *then_branch, memo)
+                || else_branch.is_some_and(|eb| branch_has_early_return(ast, eb, memo))
+        }
+        Some(Expr::Match { scrutinee, arms }) if get(*scrutinee) => arms
+            .iter()
+            .any(|a| branch_has_early_return(ast, a.body, memo)),
+        _ => false,
+    }
+}
+
+fn branch_has_early_return(
+    ast: &AstArena,
+    eid: ExprId,
+    memo: &zed_hash::FastHashMap<ExprId, bool>,
+) -> bool {
+    let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
+    if !get(eid) {
+        return false;
+    }
+    if let Some(Expr::Block { stmts, .. }) = ast.expr(eid) {
+        return stmts
+            .iter()
+            .any(|&sid| matches!(ast.stmt(sid), Some(Stmt::Return(_))));
+    }
+    false
+}

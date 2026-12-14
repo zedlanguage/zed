@@ -13,6 +13,8 @@ import check.order_facet.capability_a.{
   first_arg_text,
 };
 
+import check.effects.direct_pure.{builtin_call_effect_detail};
+
 import check.order_facet.order_rules_a.{e_capability_denied, e_capability_main_value};
 
 import check.shared_s1.arr.{s1_join_strs};
@@ -44,19 +46,46 @@ import syntax.ast.ids.{ExprId};
 ///
 /// ## Returns
 /// Required `Capability` or `#none`.
-builtin_ambient_capability(name: Utf8String) -> Capability | #none = match name {
+local builtin_ambient_cap_known(name: Utf8String) -> Capability | #none = match name {
   "now" -> #capPort("Clock"),
   "wallTime" -> #capPort("Clock"),
+  "clockNow" -> #capPort("Clock"),
   "systemZone" -> #capPort("Clock"),
   "clock" -> #capPort("Clock"),
+  "monoTime" -> #capPort("Clock"),
+  "instant" -> #capPort("Clock"),
+  "osMonotonicTime" -> #capPort("Clock"),
+  "sleep" -> #capPort("Clock"),
   "randomBytes" -> #capPort("Random"),
+  "rand" -> #capPort("Random"),
+  "random" -> #capPort("Random"),
+  "osEntropy" -> #capPort("Random"),
   "spawn" -> #capPort("Process"),
   "run" -> #capPort("Process"),
+  "runProc" -> #capPort("Process"),
   "osSpawn" -> #capPort("Process"),
   "connect" -> #capPort("Socket"),
   "listen" -> #capPort("Socket"),
+  "netTcpListen" -> #capPort("Socket"),
+  "netTcpConnect" -> #capPort("Socket"),
+  "netTcpAccept" -> #capPort("Socket"),
+  "netTcpRecv" -> #capPort("Socket"),
+  "netTcpRecvBytes" -> #capPort("Socket"),
+  "netTcpSend" -> #capPort("Socket"),
+  "netTcpSendBytes" -> #capPort("Socket"),
+  "netLocalAddr" -> #capPort("Socket"),
+  "netUdpBind" -> #capPort("Socket"),
+  "netUdpRecvFrom" -> #capPort("Socket"),
+  "netUdpSendTo" -> #capPort("Socket"),
+  "netClose" -> #capPort("Socket"),
   "readFile" -> #capPort("Files"),
   "writeFile" -> #capPort("Files"),
+  "readBytes" -> #capPort("Files"),
+  "writeBytes" -> #capPort("Files"),
+  "readFileBytes" -> #capPort("Files"),
+  "writeFileBytes" -> #capPort("Files"),
+  "fileExists" -> #capPort("Files"),
+  "renameFile" -> #capPort("Files"),
   "deleteFile" -> #capPort("Files"),
   "removeFile" -> #capPort("Files"),
   "mkdir" -> #capPort("Files"),
@@ -67,6 +96,12 @@ builtin_ambient_capability(name: Utf8String) -> Capability | #none = match name 
   "eprint" -> #capNamed("stdio"),
   "eprintln" -> #capNamed("stdio"),
   "readLine" -> #capNamed("stdio"),
+  "readStdinBytes" -> #capNamed("stdio"),
+  "logWrite" -> #capNamed("stdio"),
+  "write" -> #capNamed("stdio"),
+  "flush" -> #capNamed("stdio"),
+  "close" -> #capNamed("stdio"),
+  "osWrite" -> #capNamed("stdio"),
   "getEnv" -> #capNamed("env"),
   "envVar" -> #capNamed("env"),
   "pmu_open" -> #capPort("Pmu"),
@@ -75,7 +110,39 @@ builtin_ambient_capability(name: Utf8String) -> Capability | #none = match name 
   "pmu_close" -> #capPort("Pmu"),
   "heap_alloc_bytes" -> #capPort("Pmu"),
   "heap_live_objects" -> #capPort("Pmu"),
+  "storeRead" -> #capStore("default"),
+  "storeGet" -> #capStore("default"),
+  "storeWrite" -> #capStore("default"),
+  "storeDelete" -> #capStore("default"),
+  "storeCommit" -> #capStore("default"),
+  "storeRollback" -> #capStore("default"),
+  "storePut" -> #capStore("default"),
+  "storeGen" -> #capStore("default"),
+  "storeNew" -> #capStore("default"),
+  "storeNewGen" -> #capStore("default"),
+  "storeBegin" -> #capStore("default"),
+  "store_open" -> #capStore("default"),
+  "store_begin" -> #capStore("default"),
+  "store_get" -> #capStore("default"),
+  "store_txn_get" -> #capStore("default"),
+  "store_put" -> #capStore("default"),
+  "store_delete" -> #capStore("default"),
+  "store_commit" -> #capStore("default"),
+  "store_rollback" -> #capStore("default"),
+  "store_checkpoint" -> #capStore("default"),
+  "store_migrate" -> #capStore("default"),
+  "store_close" -> #capStore("default"),
+  "commit" -> #capStore("default"),
+  "rollback" -> #capStore("default"),
   _ -> #none,
+};
+
+builtin_ambient_capability(name: Utf8String) -> Capability | #none = match builtin_ambient_cap_known(name) {
+  #none -> {
+    eff = builtin_call_effect_detail(name).effects;
+    if eff.reads_external || eff.writes_external then #capNamed(name) else #none
+  },
+  c -> c,
 };
 
 /// Returns `true` iff [expr] is bare `Expr::Name(target)`.
@@ -189,7 +256,7 @@ direct_expr_capabilities(
       if is_root_name(ast, rf.receiver, interner, "main") {
         if fname == "args" { out.push((#capPort("MainArgs"), sp)) } else if fname == "files" {
           out.push((#capPort("Files"), sp))
-        } else { out }
+        } else if fname != "" { out.push((#capPort(fname), sp)) } else { out }
       } else if is_root_name(ast, rf.receiver, interner, "fs") && (fname == "dir" || fname == "bytes") {
         out.push((#capPort("Files"), sp))
       } else { out }

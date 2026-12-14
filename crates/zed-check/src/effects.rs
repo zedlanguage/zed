@@ -64,7 +64,7 @@ pub(crate) use self::dead_branch::{
 };
 pub(crate) use self::demand_cone::check_unit_demand_cones;
 pub(crate) use self::direct::{
-    is_builtin_or_unresolved_callee, is_builtin_void_sink_name, is_builtin_write_sink_name,
+    builtin_call_effect_detail, is_builtin_or_unresolved_callee, is_builtin_void_sink_name,
 };
 pub(crate) use self::par_bool_diag::finish_par_bool;
 pub(crate) use self::walk::{push_non_block_children, push_stmt_body_exprs};

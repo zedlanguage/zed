@@ -1,0 +1,93 @@
+//! Argument carrier validators for DBSP / `Stream` / `ZSet` built-in operations.
+
+import check.coll_seq.{expect_arity, split_arg};
+
+import check.diag.{invalid_op_diag};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import check.stream_ops_types.{is_stream_array_receiver, is_zset_entry_tuple, stream_zset_int_ty};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_array};
+
+import types.arena_node.{TypeId};
+
+local emit_arg_err(
+  env0: TypeEnv,
+  it: StringInterner,
+  sp: Span,
+  op: Utf8String,
+  ty: TypeId,
+  msg: Utf8String,
+) -> TypeEnv {
+  d = invalid_op_diag(env0.arena, it, sp, op, [ty], msg);
+  push_constrained_diag(env0, it, d)
+}
+
+/// Validates [args[idx]] is a stream/ZSet array carrier (or `any`/`never`).
+req_arr_at(
+  env0: TypeEnv,
+  it: StringInterner,
+  op: Utf8String,
+  args: [ResolvedCallArg],
+  idx: int,
+  sp: Span,
+  msg: Utf8String,
+) -> TypeEnv {
+  arg = args[idx] else #outOfBounds -> ResolvedCallArg(ty: env0.arena.never, label: #none, span: sp);
+  (e1, _, p) = split_arg(env0, arg.ty);
+  if is_stream_array_receiver(e1.arena, p) then e1 else emit_arg_err(e1, it, arg.span, op, p, msg)
+}
+
+/// Validates arity-1 stream op and returns `Stream(ZSet(int, int))`.
+check_unary_zset_stream(
+  env0: TypeEnv,
+  it: StringInterner,
+  name: Utf8String,
+  args: [ResolvedCallArg],
+  sp: Span,
+) -> (TypeEnv, int | #none, int | #none, TypeId) {
+  (e1, ok) = expect_arity(env0, name, 1, args.len, sp);
+  e2 = if ok then req_arr_at(e1, it, name, args, 0, sp, "expected Stream argument") else e1;
+  (a1, z) = stream_zset_int_ty(e2.arena);
+  ra = arena_array(a1, z);
+  (e2 with { arena = ra.arena }, #none, #none, ra.id)
+}
+
+/// Validates arity-[arity] ZSet op and returns `ZSet(int, int)`.
+check_int_zset_op(
+  env0: TypeEnv,
+  it: StringInterner,
+  name: Utf8String,
+  arity: int,
+  is_ins: bool,
+  args: [ResolvedCallArg],
+  sp: Span,
+) -> (TypeEnv, int | #none, int | #none, TypeId) {
+  (e1, ok) = expect_arity(env0, name, arity, args.len, sp);
+  e2 = if !ok { e1 } else {
+    ea = req_arr_at(e1, it, name, args, 0, sp, "expected ZSet or array argument");
+    if arity < 2 { ea } else if !is_ins {
+      req_arr_at(ea, it, name, args, 1, sp, "expected ZSet argument")
+    } else {
+      a1 = args[1] else #outOfBounds -> ResolvedCallArg(ty: ea.arena.never, label: #none, span: sp);
+      (eb, _, p1) = split_arg(ea, a1.ty);
+      if is_zset_entry_tuple(eb.arena, p1) then eb else emit_arg_err(
+        eb,
+        it,
+        a1.span,
+        name,
+        p1,
+        "expected `(key, value, weight)` 3-tuple entry",
+      )
+    }
+  };
+  (a1, z) = stream_zset_int_ty(e2.arena);
+  (e2 with { arena = a1 }, #none, #none, z)
+}
