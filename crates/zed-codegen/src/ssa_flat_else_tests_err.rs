@@ -60,14 +60,18 @@ fn pure_prefix_covers_float_add_cmp_div_and_error_propagation()
         let if_ = EdgeFact::typed(ZirType::Int);
         let (f, r0, ps0) = mb.begin_function(
             it.intern("err_prop"),
-            &[ParamSpec::new(af), ParamSpec::new(bf)],
+            &[
+                ParamSpec::new(af),
+                ParamSpec::new(bf),
+                ParamSpec::new(if_.clone()),
+            ],
             true,
             sp,
         )?;
         mb.set_entry(f);
-        let out_v = if case == 0 {
+        let (bad_nid, out_v) = if case == 0 {
             let (eb, _) = mb.create_region(RegionKind::ElseBody, &[])?;
-            let (_, bad) = mb.emit_prim(eb, PrimOp::BitAnd, &[], if_.clone(), sp)?;
+            let (bn, bad) = mb.emit_prim(eb, PrimOp::BitAnd, &[ps0[2], ps0[2]], if_.clone(), sp)?;
             let (_, g) = mb.emit_prim(eb, PrimOp::ArrayGet, &[ps0[0], bad], if_.clone(), sp)?;
             mb.set_region_results(eb, &[g])?;
             let oob = it.intern("outOfBounds");
@@ -75,39 +79,43 @@ fn pure_prefix_covers_float_add_cmp_div_and_error_propagation()
             let (eh, _) = mb.create_region(RegionKind::ElseHandler, &ap)?;
             let (_, z) = mb.emit_const(eh, ConstVal::Int(Int::from(0)), if_.clone(), sp)?;
             mb.set_region_results(eh, &[z])?;
-            mb.emit_else_handle(
-                r0,
-                eb,
-                &[ElseArm {
-                    atom: oob,
-                    handler: eh,
-                }],
-                None,
-                &[],
-                &[if_],
-                sp,
-            )?
-            .1[0]
+            let e = mb
+                .emit_else_handle(
+                    r0,
+                    eb,
+                    &[ElseArm {
+                        atom: oob,
+                        handler: eh,
+                    }],
+                    None,
+                    &[],
+                    &[if_],
+                    sp,
+                )?
+                .1[0];
+            (bn, e)
         } else {
             let (bf_r, _) = mb.create_region(RegionKind::GammaBranch, &[])?;
             let (bt_r, _) = mb.create_region(RegionKind::GammaBranch, &[])?;
-            let (_, vf) = if case == 1 {
-                mb.emit_prim(bf_r, PrimOp::BitAnd, &[], if_.clone(), sp)?
+            let (n1, vf) = if case == 1 {
+                mb.emit_prim(bf_r, PrimOp::BitAnd, &[ps0[2], ps0[2]], if_.clone(), sp)?
             } else {
                 mb.emit_const(bf_r, ConstVal::Int(Int::from(1)), if_.clone(), sp)?
             };
-            let (_, vt) = if case == 2 {
-                mb.emit_prim(bt_r, PrimOp::BitAnd, &[], if_.clone(), sp)?
+            let (n2, vt) = if case == 2 {
+                mb.emit_prim(bt_r, PrimOp::BitAnd, &[ps0[2], ps0[2]], if_.clone(), sp)?
             } else {
                 mb.emit_const(bt_r, ConstVal::Int(Int::from(2)), if_.clone(), sp)?
             };
             mb.set_region_results(bf_r, &[vf])?;
             mb.set_region_results(bt_r, &[vt])?;
-            mb.emit_gamma(r0, ps0[1], &[], &[bf_r, bt_r], &[if_], sp)?.1[0]
+            let g = mb.emit_gamma(r0, ps0[1], &[], &[bf_r, bt_r], &[if_], sp)?.1[0];
+            (if case == 1 { n1 } else { n2 }, g)
         };
         mb.set_region_results(r0, &[out_v])?;
-        let zm = mb.finish();
+        let mut zm = mb.finish();
         let zrc = plan_module_rc(&zm)?;
+        zm.nodes[bad_nid].inputs.len = 0;
         assert!(
             JitModule::compile(
                 &zm,
