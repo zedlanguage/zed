@@ -100,8 +100,6 @@ link_for_target_icf(target: TargetTriple, img: UnitImage, addr_taken: [int], ide
 }
 
 /// Returns the canonical demonstration `UnitImage` for [target].
-///
-/// ## Params
 /// - [target]: Destination [TargetTriple].
 demo_for_target(target: TargetTriple) -> UnitImage = match target {
   #x86_64Linux -> demo_x64_linux(),
@@ -114,8 +112,6 @@ demo_for_target(target: TargetTriple) -> UnitImage = match target {
 };
 
 /// Links canonical demo `idx` (`0..=6`) and returns its emitted bytes (or `#linkError`).
-///
-/// ## Params
 /// - [idx]: Target release index `0..=6`.
 link_demo_by_index(idx: int[0..=6]) -> [int] | #linkError {
   t = target_from_index(idx);
@@ -444,8 +440,6 @@ local prog_wasm32_wasi(out_b: [int], err_b: [int], exit_code: int) -> UnitImage 
 
 /// Builds a format-neutral program `UnitImage` for [target] emitting [stdout_bytes], [stderr_bytes], and
 /// [exit_code].
-///
-/// ## Params
 /// - [target]: Destination [TargetTriple].
 /// - [stdout_bytes]: Output bytes written to standard output.
 /// - [stderr_bytes]: Output bytes written to standard error.
@@ -466,8 +460,6 @@ build_program_image(
 };
 
 /// Compiles and links a program image for [target] with zero external SDK or linker.
-///
-/// ## Params
 /// - [target]: Destination [TargetTriple].
 /// - [stdout_bytes]: Output bytes written to standard output.
 /// - [stderr_bytes]: Output bytes written to standard error.
@@ -486,8 +478,6 @@ link_program_for_target(
 );
 
 /// Links a program image for release index `idx` (`0..=6`) directly from `Bytes` payloads.
-///
-/// ## Params
 /// - [idx]: Release target index `0..=6`.
 /// - [stdout_bs]: Standard output payload bytes.
 /// - [stderr_bs]: Standard error payload bytes.

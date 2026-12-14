@@ -378,6 +378,9 @@ fn refine_domain(
     existing: Option<&DomainSummary>,
     constraints: &[PredConstraint],
 ) -> Option<(DomainSummary, bool, bool)> {
+    if existing.is_some_and(|d| d.is_bottom) {
+        return None;
+    }
     let mut lo = existing
         .and_then(|d| d.interval.as_ref())
         .and_then(|iv| iv.lo.as_ref())
@@ -389,6 +392,7 @@ fn refine_domain(
     let mut cong = existing.and_then(|d| d.congruence.clone());
     let mut fset = existing.and_then(|d| d.finite_set.clone());
     let mut non_zero = false;
+    let mut empty_domain = false;
 
     for &c in constraints {
         match c {
@@ -402,10 +406,18 @@ fn refine_domain(
             PredConstraint::Le(k) => hi = Some(hi.map_or(k, |cur| cur.min(k))),
             PredConstraint::Ne(k) => {
                 if lo == Some(k) {
-                    lo = k.checked_add(1);
+                    if let Some(n) = k.checked_add(1) {
+                        lo = Some(n);
+                    } else {
+                        empty_domain = true;
+                    }
                 }
                 if hi == Some(k) {
-                    hi = k.checked_sub(1);
+                    if let Some(n) = k.checked_sub(1) {
+                        hi = Some(n);
+                    } else {
+                        empty_domain = true;
+                    }
                 }
                 if let Some(vals) = &mut fset {
                     let target = Int::from(k);
@@ -415,9 +427,14 @@ fn refine_domain(
             }
         }
     }
-    if let (Some(l), Some(h)) = (lo, hi)
-        && l > h
-    {
+    if let Some(vals) = &mut fset {
+        vals.retain(|v| {
+            v.to_i128()
+                .is_none_or(|n| lo.is_none_or(|l| n >= l) && hi.is_none_or(|h| n <= h))
+        });
+        empty_domain |= vals.is_empty();
+    }
+    if empty_domain || lo.zip(hi).is_some_and(|(l, h)| l > h) {
         return Some((DomainSummary::bottom(), false, false));
     }
     let is_exact = lo.is_some() && lo == hi;

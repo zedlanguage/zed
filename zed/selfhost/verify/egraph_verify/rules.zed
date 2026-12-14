@@ -258,13 +258,38 @@ local verify_builtin_carrier_totality_and_finiteness(
 ///
 /// ## Returns
 /// `true` iff a `Wipe` operand was discarded.
-local discarded_builtin_wipe(terms: [CertNode], has_wipe: [bool], rule_id: int, src: int) -> bool {
+local discarded_builtin_wipe(terms: [CertNode], has_wipe: [bool], rule_id: int, src: int, dst: int) -> bool {
   def_nd: CertNode = #cnConstBool(false);
   sn: CertNode = terms[src] else #outOfBounds -> def_nd;
   match sn {
     #cnCtSelect(s) -> if rule_id == 13 { get_bool(has_wipe, s.cond, false) } else if rule_id == 14 {
       get_bool(has_wipe, s.else_val, false)
     } else if rule_id == 15 { get_bool(has_wipe, s.then_val, false) } else { false },
+    #cnAcMulti(ac) -> if ac.args.len != 2 { false } else {
+      a0 = ac.args[0] else #outOfBounds -> 0;
+      a1 = ac.args[1] else #outOfBounds -> 0;
+      if rule_id == 36 || rule_id == 37 || rule_id == 42 || rule_id == 43 {
+        sub = if a0 == dst then a1 else a0;
+        sub_nd: CertNode = terms[sub] else #outOfBounds -> def_nd;
+        match sub_nd {
+          #cnAcMulti(sac) -> if sac.args.len != 2 { false } else {
+            y0 = sac.args[0] else #outOfBounds -> 0;
+            y1 = sac.args[1] else #outOfBounds -> 0;
+            get_bool(has_wipe, if y0 == dst then y1 else y0, false)
+          },
+          _ -> false,
+        }
+      } else if rule_id == 44 {
+        sub1: CertNode = terms[a1] else #outOfBounds -> def_nd;
+        is_sub1 = match sub1 {
+          #cnAcMulti(sac) -> sac.op == #caoBitXor
+            && sac.args.len == 2
+            && ((sac.args[0] else #outOfBounds -> -1) == dst || (sac.args[1] else #outOfBounds -> -1) == dst),
+          _ -> false,
+        };
+        get_bool(has_wipe, if is_sub1 then a0 else a1, false)
+      } else { false }
+    },
     _ -> false,
   }
 }
@@ -304,7 +329,7 @@ verify_rule_step(
         } else {
           match verify_builtin_carrier_totality_and_finiteness(ctx, args, src) {
             #err(e) -> #err(e),
-            #ok -> if discarded_builtin_wipe(ctx.terms, ctx.ta.has_wipe, args.rule_id, src) {
+            #ok -> if discarded_builtin_wipe(ctx.terms, ctx.ta.has_wipe, args.rule_id, src, dst) {
               #err(#egWipeElisionViolation(pair))
             } else { #ok },
           }

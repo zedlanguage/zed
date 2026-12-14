@@ -198,60 +198,109 @@ local opt_cong_eq(a: OptCongruence, b: OptCongruence) -> bool = match a {
 ///
 /// ## Returns
 /// [RefineOutcome] indicating whether refinement tightened the domain plus exact/non-zero flags.
+local filter_fset_bounds(fset: OptFiniteSet, rlo: OptInt, rhi: OptInt) -> (OptFiniteSet, bool) = match fset {
+  #some(vals) -> {
+    res = loop i {
+      initial .out: [int] = [];
+      while i < vals.len;
+      v = vals[i] else #outOfBounds -> 0;
+      ok_lo = match rlo { #some(l) -> v >= l, #none -> true };
+      ok_hi = match rhi { #some(h) -> v <= h, #none -> true };
+      out' = if ok_lo && ok_hi then out.push(v) else out;
+    };
+    (#some(res.out), res.out.len == 0)
+  },
+  #none -> (#none, false),
+};
+
 refine_domain(existing: OptDomainSummary, constraints: [PredConstraint]) -> RefineOutcome {
-  base_lo: OptInt = match existing { #none -> #none, d -> match d.interval { #none -> #none, iv -> iv.lo } };
-  base_hi: OptInt = match existing { #none -> #none, d -> match d.interval { #none -> #none, iv -> iv.hi } };
-  base_cong: OptCongruence = match existing { #none -> #none, d -> d.congruence };
-  base_fset: OptFiniteSet = match existing { #none -> #none, d -> d.finite_set };
-  st = loop i {
-    initial .lo: OptInt = base_lo;
-    initial .hi: OptInt = base_hi;
-    initial .cong: OptCongruence = base_cong;
-    initial .fset: OptFiniteSet = base_fset;
-    initial .non_zero = false;
-    while i < constraints.len;
-    c = constraints[i] else #outOfBounds -> #ge(0);
-    lo' = match c {
-      #eq(k) -> tighten_lo(lo, k),
-      #ge(k) -> tighten_lo(lo, k),
-      #le(_) -> lo,
-      #ne(k) -> match lo { #some(lv) -> if lv == k then #some(k + 1) else #some(lv), #none -> #none },
-    };
-    hi' = match c {
-      #eq(k) -> tighten_hi(hi, k),
-      #ge(_) -> hi,
-      #le(k) -> tighten_hi(hi, k),
-      #ne(k) -> match hi { #some(hv) -> if hv == k then #some(k - 1) else #some(hv), #none -> #none },
-    };
-    cong' = match c { #eq(k) -> Congruence(rem: k, modulus: 0), _ -> cong };
-    fset' = match c { #ne(k) -> filter_finite_set(fset, k), _ -> fset };
-    non_zero' = match c { #eq(k) -> non_zero || k != 0, #ne(k) -> non_zero || k == 0, _ -> non_zero };
-  };
-  rlo = st.lo;
-  rhi = st.hi;
-  rcong = st.cong;
-  rfset = st.fset;
-  rnz = st.non_zero;
-  is_empty = match rlo { #some(lv) -> match rhi { #some(hv) -> lv > hv, #none -> false }, #none -> false };
-  if is_empty {
-    RefineOutcome(changed: true, domain: domain_summary_bottom(), is_exact: false, is_non_zero: false)
+  already_bot = match existing { #none -> false, d -> d.is_bottom };
+  if already_bot {
+    RefineOutcome(changed: false, domain: domain_summary_bottom(), is_exact: false, is_non_zero: false)
   } else {
-    is_exact = match rlo { #some(lv) -> match rhi { #some(hv) -> lv == hv, #none -> false }, #none -> false };
-    final_cong: OptCongruence = if is_exact {
-      match rlo { #some(lv) -> Congruence(rem: lv, modulus: 0), #none -> rcong }
-    } else { rcong };
-    lo_pos = match rlo { #some(lv) -> lv > 0, #none -> false };
-    hi_neg = match rhi { #some(hv) -> hv < 0, #none -> false };
-    final_nz = rnz || lo_pos || hi_neg;
-    has_iv = match rlo { #some(_) -> true, #none -> match rhi { #some(_) -> true, #none -> false } };
-    next_iv: OptInterval = if has_iv { IntInterval(lo: rlo, hi: rhi) } else { #none };
-    next = DomainSummary(interval: next_iv, congruence: final_cong, finite_set: rfset, is_bottom: false);
-    same = match existing {
-      #none -> false,
-      d -> opt_interval_eq(d.interval, next.interval) && opt_cong_eq(d.congruence, next.congruence),
+    i64_max = 9223372036854775807;
+    i64_min = -9223372036854775807 - 1;
+    base_lo: OptInt = match existing {
+      #none -> #none,
+      d -> match d.interval { #none -> #none, iv -> iv.lo },
     };
-    no_info = !has_iv && match final_cong { #none -> true, _ -> false };
-    RefineOutcome(changed: !same && !no_info, domain: next, is_exact:, is_non_zero: final_nz)
+    base_hi: OptInt = match existing {
+      #none -> #none,
+      d -> match d.interval { #none -> #none, iv -> iv.hi },
+    };
+    base_cong: OptCongruence = match existing { #none -> #none, d -> d.congruence };
+    base_fset: OptFiniteSet = match existing { #none -> #none, d -> d.finite_set };
+    st = loop i {
+      initial .lo: OptInt = base_lo;
+      initial .hi: OptInt = base_hi;
+      initial .cong: OptCongruence = base_cong;
+      initial .fset: OptFiniteSet = base_fset;
+      initial .non_zero = false;
+      initial .empty = false;
+      while i < constraints.len;
+      c = constraints[i] else #outOfBounds -> #ge(0);
+      lo_ov = match c {
+        #ne(k) -> match lo { #some(lv) -> lv == k && k == i64_max, #none -> false },
+        _ -> false,
+      };
+      hi_ov = match c {
+        #ne(k) -> match hi { #some(hv) -> hv == k && k == i64_min, #none -> false },
+        _ -> false,
+      };
+      empty' = empty || lo_ov || hi_ov;
+      lo' = match c {
+        #eq(k) -> tighten_lo(lo, k),
+        #ge(k) -> tighten_lo(lo, k),
+        #le(_) -> lo,
+        #ne(k) -> match lo {
+          #some(lv) -> if lv == k && k < i64_max then #some(k + 1) else #some(lv),
+          #none -> #none,
+        },
+      };
+      hi' = match c {
+        #eq(k) -> tighten_hi(hi, k),
+        #ge(_) -> hi,
+        #le(k) -> tighten_hi(hi, k),
+        #ne(k) -> match hi {
+          #some(hv) -> if hv == k && k > i64_min then #some(k - 1) else #some(hv),
+          #none -> #none,
+        },
+      };
+      cong' = match c { #eq(k) -> Congruence(rem: k, modulus: 0), _ -> cong };
+      fset' = match c { #ne(k) -> filter_finite_set(fset, k), _ -> fset };
+      non_zero' = match c { #eq(k) -> non_zero || k != 0, #ne(k) -> non_zero || k == 0, _ -> non_zero };
+    };
+    rlo = st.lo;
+    rhi = st.hi;
+    rcong = st.cong;
+    (rfset, fset_empty) = filter_fset_bounds(st.fset, rlo, rhi);
+    rnz = st.non_zero;
+    is_empty = st.empty
+      || fset_empty
+      || match rlo { #some(lv) -> match rhi { #some(hv) -> lv > hv, #none -> false }, #none -> false };
+    if is_empty {
+      RefineOutcome(changed: true, domain: domain_summary_bottom(), is_exact: false, is_non_zero: false)
+    } else {
+      is_exact = match rlo {
+        #some(lv) -> match rhi { #some(hv) -> lv == hv, #none -> false },
+        #none -> false,
+      };
+      final_cong: OptCongruence = if is_exact {
+        match rlo { #some(lv) -> Congruence(rem: lv, modulus: 0), #none -> rcong }
+      } else { rcong };
+      lo_pos = match rlo { #some(lv) -> lv > 0, #none -> false };
+      hi_neg = match rhi { #some(hv) -> hv < 0, #none -> false };
+      final_nz = rnz || lo_pos || hi_neg;
+      has_iv = match rlo { #some(_) -> true, #none -> match rhi { #some(_) -> true, #none -> false } };
+      next_iv: OptInterval = if has_iv { IntInterval(lo: rlo, hi: rhi) } else { #none };
+      next = DomainSummary(interval: next_iv, congruence: final_cong, finite_set: rfset, is_bottom: false);
+      same = match existing {
+        #none -> false,
+        d -> opt_interval_eq(d.interval, next.interval) && opt_cong_eq(d.congruence, next.congruence),
+      };
+      no_info = !has_iv && match final_cong { #none -> true, _ -> false };
+      RefineOutcome(changed: !same && !no_info, domain: next, is_exact:, is_non_zero: final_nz)
+    }
   }
 }
 

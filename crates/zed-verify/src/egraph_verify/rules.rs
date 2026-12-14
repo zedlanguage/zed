@@ -63,7 +63,7 @@ pub(crate) fn verify_rule_step(
             });
         }
         verify_builtin_carrier_totality_and_finiteness(ctx, args, src)?;
-        if discarded_builtin_wipe(ctx.terms, &ctx.ta.has_wipe, args.rule_id, src) {
+        if discarded_builtin_wipe(ctx.terms, &ctx.ta.has_wipe, args.rule_id, src, dst) {
             return Err(EGraphVerifyError::WipeElisionViolation {
                 step: args.step_idx,
                 lhs: args.lhs,
@@ -115,11 +115,32 @@ fn discarded_builtin_wipe(
     has_wipe: &[bool],
     rule_id: u32,
     src: CertTermId,
+    dst: CertTermId,
 ) -> bool {
     match (rule_id, &terms[src.0 as usize]) {
         (13, CertNode::CtSelect { cond, .. }) => has_wipe[cond.0 as usize],
         (14, CertNode::CtSelect { else_val, .. }) => has_wipe[else_val.0 as usize],
         (15, CertNode::CtSelect { then_val, .. }) => has_wipe[then_val.0 as usize],
+        (36 | 37 | 42 | 43, CertNode::AcMulti(_, xs)) if xs.len() == 2 => {
+            let sub = if xs[0] == dst { xs[1] } else { xs[0] };
+            matches!(
+                &terms[sub.0 as usize],
+                CertNode::AcMulti(_, ys)
+                    if ys.len() == 2 && has_wipe[if ys[0] == dst { ys[1] } else { ys[0] }.0 as usize]
+            )
+        }
+        (44, CertNode::AcMulti(_, xs)) if xs.len() == 2 => {
+            let x = if matches!(
+                &terms[xs[1].0 as usize],
+                CertNode::AcMulti(CertAcOp::BitXor, ys)
+                    if ys.len() == 2 && (ys[0] == dst || ys[1] == dst)
+            ) {
+                xs[0]
+            } else {
+                xs[1]
+            };
+            has_wipe[x.0 as usize]
+        }
         _ => false,
     }
 }
