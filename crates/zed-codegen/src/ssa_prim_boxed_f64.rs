@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, canonicalize_f64_ssa};
+use crate::abi_map::{SsaVal, ValRepr, canonicalize_f64_ssa};
 use crate::ssa_coll::unbox_owned_word;
 use crate::ssa_lower::FuncLowerCtx;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -277,57 +277,6 @@ fn emit_boxed_f64_cmp<M: Module>(
     } else {
         SsaVal::Word(ps[0], ps[1])
     })
-}
-
-// Dispatches `(Word, Word)` primitives through inline `SmallString`/`SmallBytes`
-// equality, inline `tag::F64`, and inline `tag::INT` fast paths in order.
-/// Emits an inline checked `i64` arithmetic fast path (`Add`/`Sub`/`Mul`) when
-/// overflow proof did not statically elide overflow checks.
-pub(crate) fn try_emit_checked_i64_arith<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    op: PrimOp,
-    a: Value,
-    b: Value,
-) -> Option<SsaVal> {
-    if !matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul) {
-        return None;
-    }
-    let (res, ovf) = match op {
-        PrimOp::Add => fl.builder.ins().sadd_overflow(a, b),
-        PrimOp::Sub => fl.builder.ins().ssub_overflow(a, b),
-        _ => fl.builder.ins().smul_overflow(a, b),
-    };
-    let ok_blk = fl.builder.create_block();
-    let slow_blk = fl.builder.create_block();
-    let merge_blk = fl.builder.create_block();
-    fl.builder.set_cold_block(slow_blk);
-    fl.builder.append_block_param(merge_blk, types::I64);
-    fl.builder.append_block_param(merge_blk, types::I64);
-    fl.builder.ins().brif(ovf, slow_blk, &[], ok_blk, &[]);
-
-    fl.builder.switch_to_block(ok_blk);
-    fl.builder.seal_block(ok_blk);
-    let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(int_tag), BlockArg::Value(res)]);
-
-    fl.builder.switch_to_block(slow_blk);
-    fl.builder.seal_block(slow_blk);
-    let (ta, pa) = box_to_word(&mut fl.builder, SsaVal::I64(a));
-    let (tb, pb) = box_to_word(&mut fl.builder, SsaVal::I64(b));
-    let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
-    let f64_tag = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
-    let (rt, rp) =
-        call_prim_binary_slow(fl, opcode, BoxedF64Args::BothWords(ta, pa, tb, pb), f64_tag);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
-
-    fl.builder.switch_to_block(merge_blk);
-    fl.builder.seal_block(merge_blk);
-    let ps = fl.builder.block_params(merge_blk);
-    Some(SsaVal::Word(ps[0], ps[1]))
 }
 
 /// Dispatches `[Word, Word]` and mixed `[Word, F64]`/`[F64, Word]` binary ops.

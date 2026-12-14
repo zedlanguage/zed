@@ -303,8 +303,11 @@ fn build_o15b_push_variants_module(
     let (_, s_big) = mb.emit_prim(br_t, PrimOp::ArrayMake, &[c0, c0, c0, c0, c0], ef(4), sp)?;
     let (_, s_mul) = mb.emit_prim(br_t, PrimOp::ArrayMake, &[c0], ef(4), sp)?;
     let (_, s_swp) = mb.emit_prim(br_t, PrimOp::ArrayMake, &[c0], ef(4), sp)?;
+    let (_, s_emp) = mb.emit_prim(br_t, PrimOp::ArrayMake, &[], ef(4), sp)?;
+    let (_, s_nop) = mb.emit_prim(br_t, PrimOp::ArrayMake, &[c0], ef(4), sp)?;
+    let (_, s_wrp) = mb.emit_prim(br_t, PrimOp::ArrayMake, &[c0], ef(4), sp)?;
 
-    let kinds = [0, 0, 5, 6, 4, 5, 4, 4, 4];
+    let kinds = [0, 0, 5, 6, 4, 5, 4, 4, 4, 4, 3, 4, 4];
     let (tb, tps) = mb.create_region(RegionKind::ThetaBody, &pspecs(&kinds))?;
     let (_, one) = mb.emit_const(tb, ConstVal::Int(1.into()), ef(0), sp)?;
     let (_, niv) = mb.emit_prim(tb, PrimOp::Add, &[one, tps[0]], ef(0), sp)?;
@@ -331,9 +334,19 @@ fn build_o15b_push_variants_module(
         mb.emit_prim(tb, PrimOp::ArrayPush, &[tps[7], c0], ef(4), sp)?
             .1,
     );
+    res.push(
+        mb.emit_prim(tb, PrimOp::ArrayPush, &[tps[9], c0], ef(4), sp)?
+            .1,
+    );
+    res.push(tps[10]);
+    res.push(tps[11]);
+    res.push(
+        mb.emit_prim(tb, PrimOp::ArrayPush, &[s_emp, c0], ef(4), sp)?
+            .1,
+    );
     mb.set_region_results(tb, &res)?;
     let init = [
-        ps[1], ps[2], bps[0], bps[1], s_bi, s_bf, s_big, s_mul, s_swp,
+        ps[1], ps[2], bps[0], bps[1], s_bi, s_bf, s_big, s_mul, s_swp, s_emp, ps[3], s_nop, s_wrp,
     ];
     let (_, tout) = mb.emit_theta(br_t, tb, &init, &kinds.map(ef), sp)?;
     let (_, lf) = mb.emit_prim(br_t, PrimOp::ArrayLen, &[tout[2]], ef(0), sp)?;

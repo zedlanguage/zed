@@ -373,9 +373,9 @@ fn try_emit_unboxed_fast_path<M: Module>(
             let one = fl.builder.ins().iconst(types::I8, 1);
             Some(SsaVal::Bool(fl.builder.ins().bxor(*a, one)))
         }
-        [SsaVal::I64(a), SsaVal::I64(b)] => try_fast_i64_binop(fl, op, inputs, *a, *b, opt)
-            .or_else(|| pf64::try_emit_checked_i64_arith(fl, op, *a, *b))
-            .or_else(|| boxed_int(fl)),
+        [SsaVal::I64(a), SsaVal::I64(b)] => {
+            try_fast_i64_binop(fl, op, inputs, *a, *b, opt).or_else(|| boxed_int(fl))
+        }
         [SsaVal::Word(_, _)] if f32_flag == 0 => {
             crate::ssa_prim_f64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr)
         }
