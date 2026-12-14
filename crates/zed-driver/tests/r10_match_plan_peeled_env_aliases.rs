@@ -99,7 +99,7 @@ fn peeled_else_if_switch_chain_preserves_env_aliases_across_4way_parity() -> Tes
         return Err(unit.render_diagnostics(DiagFormat::Plain).into());
     }
     let res = unit.residual().ok_or("missing residual ZIR")?;
-    for opt_level in [OptLevel::None, OptLevel::Speed] {
+    for opt_level in [OptLevel::Fast, OptLevel::Speed] {
         let jit = JitModule::compile(
             &res.residual_module,
             &res.residual_rc_plan,
