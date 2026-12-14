@@ -286,6 +286,28 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
         ret_refinement: None,
     });
     assert!(leaf_inline_cost(&m3, FuncId(0)).is_some());
+    // Cover ElseHandle default_arm in both leaf_inline_cost and collect_func_regions + budget cap.
+    let mut m_def = m3.clone();
+    let dreg = m_def
+        .regions
+        .iter_enumerated()
+        .find(|(_, r)| r.kind == RegionKind::ElseHandler)
+        .map(|(rid, _)| rid)
+        .expect("else handler region");
+    let lbody0 = m_def.funcs.get(FuncId(0)).unwrap().body;
+    for &nid in &m_def.regions.get(lbody0).unwrap().nodes.clone() {
+        if let Some(n) = m_def.nodes.get_mut(nid) {
+            if let NodeKind::ElseHandle {
+                ref mut default_arm,
+                ..
+            } = n.kind
+            {
+                *default_arm = Some(dreg);
+            }
+        }
+    }
+    assert!(leaf_inline_cost(&m_def, FuncId(0)).is_some());
+    let _ = inline_small_leaf_calls(&mut m_def);
     let lbody = m3.funcs.get(FuncId(0)).unwrap().body;
     for &nid in &m3.regions.get(lbody).unwrap().nodes.clone() {
         if let Some(n) = m3.nodes.get_mut(nid) {
@@ -297,5 +319,18 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
     assert!(leaf_inline_cost(&m3, FuncId(0)).is_none());
     m3.funcs.get_mut(FuncId(1)).unwrap().body = RegionId(999);
     assert_eq!(inline_small_leaf_calls(&mut m3).calls_inlined, 0);
+    // Cover per-caller MAX_INLINED_NODES_PER_FUNC budget cap + arity mismatch skip in collect_inline_sites.
+    let (mut m_cap, _) = build_leaf(false, false)?;
+    let caller_reg = m_cap.funcs.get(FuncId(1)).unwrap().body;
+    let call_nid0 = m_cap.regions.get(caller_reg).unwrap().nodes[1];
+    for _ in 0..180 {
+        m_cap
+            .regions
+            .get_mut(caller_reg)
+            .unwrap()
+            .nodes
+            .push(call_nid0);
+    }
+    let _ = inline_small_leaf_calls(&mut m_cap);
     Ok(())
 }

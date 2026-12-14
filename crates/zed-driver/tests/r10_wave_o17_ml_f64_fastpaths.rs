@@ -462,7 +462,7 @@ fn wave_o17_middle_end_cryptosafe_and_error_paths() -> Res {
     .unwrap_err();
     assert!(!err.to_string().is_empty());
     // Cover unboxed BitAnd, Ne, Ge, and range-check fusion in ssa_prim across all 4 execution tiers.
-    let src_ok = "leaf(x: int[0..=100], y: int[0..=100]) -> bool = ((x & y) != 0) && (x >= 0 && x <= 50);\n\
+    let src_ok = "leaf(x: int[0..=100], y: int[0..=100]) -> bool = (bitAnd(x, y) != 0) && (x >= 0 && x <= 50);\n\
                   main() -> int = loop i {\n\
                     initial .s = 0;\n\
                     while i < 8;\n\
