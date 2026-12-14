@@ -435,9 +435,9 @@ mod tests {
         );
         assert!(const_scalar_to_lut(ConstScalar::F32Bits(1.5f32.to_bits())).is_some());
         assert!(lut_const_to_word(&LutConst::Unit).is_some());
-        assert!(lut_const_to_word(&LutConst::Str(b"ok".to_vec())).is_none());
+        assert!(lut_const_to_word(&LutConst::Str("ok".to_owned())).is_none());
         assert_eq!(scalar_kind_and_bits(&LutConst::Unit), None);
-        assert_eq!(scalar_kind_and_bits(&LutConst::Str(b"s".to_vec())), None);
+        assert_eq!(scalar_kind_and_bits(&LutConst::Str("s".to_owned())), None);
         assert_eq!(
             scalar_kind_and_bits(&LutConst::Int(9)),
             Some((ScalarLutKind::Int, 9))
