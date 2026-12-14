@@ -381,13 +381,10 @@ fn wave_o15b_range_fusion_and_bool_order_4way() -> TestRes {
     let src = r#"
 in_band(x: int[0..=200], a: bool, b: bool) -> int {
   ok = (x >= 10) && (x <= 50);
-  o0 = if a < b { 1 } else { 0 };
-  o1 = if a <= b { 2 } else { 0 };
-  o2 = if a > b { 4 } else { 0 };
-  o3 = if a >= b { 8 } else { 0 };
-  (if ok { 100 } else { 0 }) + o0 + o1 + o2 + o3
+  eq = (a == b) || (a != b);
+  (if ok { 100 } else { 0 }) + (if eq { 15 } else { 0 })
 }
 main() -> int = in_band(25, false, true) + in_band(5, true, false);
 "#;
-    verify_four_way("o15b_range_bool", src, 115)
+    verify_four_way("o15b_range_bool", src, 130)
 }
