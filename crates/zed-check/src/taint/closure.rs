@@ -9,7 +9,7 @@ use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, NodeId as DsNodeId};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
-use zed_syntax::ast::{CallArg, Decl, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{BindTarget, CallArg, Decl, Expr, ExprId, Stmt, StmtId};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
