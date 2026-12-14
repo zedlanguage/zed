@@ -259,7 +259,7 @@ fn negative_controls() -> TestResult {
     Ok(())
 }
 
-#[allow(clippy::panic)]
+#[expect(clippy::panic, reason = "benchmark setup fails fast on invalid plan")]
 fn skew2_setup(n: usize) -> AffineTilePlan {
     let dims = [n / 256, 256];
     let policy = AffineTilePolicy::single_core();
@@ -267,7 +267,7 @@ fn skew2_setup(n: usize) -> AffineTilePlan {
         .unwrap_or_else(|e| panic!("skew2 plan: {e}"))
 }
 
-#[allow(clippy::panic)]
+#[expect(clippy::panic, reason = "benchmark setup fails fast on invalid plan")]
 fn cube_setup(n: usize) -> AffineTilePlan {
     let side = (1..=n).find(|s| s * s * s >= n).unwrap_or(1);
     let policy = AffineTilePolicy::for_threads(4).with_min_work_quantum(4_096);
