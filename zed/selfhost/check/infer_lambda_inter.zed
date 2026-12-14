@@ -56,11 +56,8 @@ struct LambdaInterBranchOut {
 type LambdaInterFinishOut = #nextBranch(LambdaInterBranchOut) | #done(TypeEnv, TypeId);
 
 /// Collects all equal-arity arrow branches when [exp] is an intersection of arrows, else `#none`.
-local collect_inter_arrow_branches(
-  arena: TypeArena,
-  exp: TypeId,
-  arity: int,
-) -> [([TypeId], TypeId)] | #none {
+local collect_inter_arrow_branches(arena: TypeArena, exp: TypeId, arity: int) -> [([TypeId], TypeId)]
+  | #none {
   head = peel_mu_head(arena, exp);
   is_inter = match arena_get(arena, head) { #inter(_) -> true, _ -> false };
   if !is_inter { #none } else {
