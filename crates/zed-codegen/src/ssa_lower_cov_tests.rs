@@ -378,12 +378,22 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
         add_select_arm(&mut b, PrimOp::Shl, ps[3], c2, &i64_f(), sp)?,
     );
     let (_, sh_out) = b.emit_gamma(r, ps[0], &[], &[sh0, sh1], &[i64_f()], sp)?;
+    let (in0, in1) = (
+        add_select_arm(&mut b, PrimOp::BitAnd, ps[3], c2, &small_i, sp)?,
+        add_select_arm(&mut b, PrimOp::BitOr, ps[3], c2, &small_i, sp)?,
+    );
+    let (nf0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, n_in) = b.emit_gamma(nf0, ps[0], &[], &[in0, in1], &[small_i.clone()], sp)?;
+    b.set_region_results(nf0, &[n_in[0]])?;
+    let nf1 = add_select_arm(&mut b, PrimOp::BitXor, ps[3], c2, &small_i, sp)?;
+    let (_, n_out) = b.emit_gamma(r, ps[0], &[], &[nf0, nf1], &[small_i.clone()], sp)?;
     let (dv0, dv1) = (
         add_select_arm(&mut b, PrimOp::Div, ps[3], c2, &i64_f(), sp)?,
         add_select_arm(&mut b, PrimOp::BitXor, ps[3], c2, &i64_f(), sp)?,
     );
     let (_, dv_out) = b.emit_gamma(r, ps[0], &[], &[dv0, dv1], &[i64_f()], sp)?;
-    let (_, sum) = b.emit_prim(r, PrimOp::Add, &[sh_out[0], dv_out[0]], i64_f(), sp)?;
+    let (_, s0) = b.emit_prim(r, PrimOp::Add, &[sh_out[0], n_out[0]], i64_f(), sp)?;
+    let (_, sum) = b.emit_prim(r, PrimOp::Add, &[s0, dv_out[0]], i64_f(), sp)?;
     let tup_f = EdgeFact::typed(ZirType::Tuple(vec![
         ZirType::Int,
         ZirType::F64,
