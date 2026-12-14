@@ -28,6 +28,9 @@ fn compile_jit(
         CompileConfig::at(MiddleEndLevel::Release),
         SyntaxMode::DotAssign,
     )?;
+    if cu.has_errors() {
+        return Err(cu.render_diagnostics(zed_driver::DiagFormat::Plain).into());
+    }
     let res = cu.staged.residual.as_ref().ok_or("missing residual")?;
     let fid = res
         .residual_module
@@ -54,11 +57,13 @@ fn wave_o15b_leaf_inline_f64_loop_zero_alloc_pmu_scaling() -> TestRes {
 step_f(a: f64, b: f64) -> f64 = a * 0.5 + b * 0.25 + 1.0;
 hot(n: int) -> int = {
     res = loop i {
-        initial .acc = 1.0;
+        initial .acc: f64 = 1.0;
+        initial .step: f64 = 0.25;
         while i < n;
-        acc' = step_f(acc, f64(i));
+        acc' = step_f(acc, step);
+        step' = step * 0.999 + 0.001;
     }.acc;
-    int(res)
+    if res > 0.0 { 1 } else { 0 }
 };
 main(m: MainArgs) -> int = hot(m.args.len + 16);
 "#;
