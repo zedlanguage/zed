@@ -1,0 +1,274 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.wavefront_affine.{
+  AffinePolicy,
+  AffineSpec,
+  affine_spec_new,
+  affine_tile_plan,
+  frontier_ring_width,
+  linear_stride_of,
+  plan_unimodular_skew,
+  side_for_cells,
+  simd_lanes,
+  skew_from_parts,
+  skew_identity,
+  skew_verify,
+  skewed_box,
+  solve_simd_step,
+  verify_step_in_kernel,
+};
+
+/// Builds an `i32x4` policy with [threads] workers, [quantum] work quantum, and [cells] tile cells.
+///
+/// ## Params
+/// - [threads]: Explicit worker count.
+/// - [no_threads]: Forces serial dispatch.
+/// - [quantum]: Minimum parallel volume.
+/// - [cells]: Maximum cells per tile box.
+///
+/// ## Returns
+/// Policy record.
+local policy(threads: int, no_threads: bool, quantum: int, cells: int) -> AffinePolicy {
+  AffinePolicy(
+    threads:,
+    no_threads:,
+    min_work_quantum: quantum,
+    max_tile_cells: cells,
+    vector_bits: 128,
+    elem_bits: 32,
+  )
+}
+
+/// Concatenates observation segments in order.
+///
+/// ## Params
+/// - [parts]: Observation segments.
+///
+/// ## Returns
+/// Flattened observation vector.
+local flatten(parts: [[int]]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < parts.len;
+  part: [int] = parts[i] else #outOfBounds -> [];
+  out' = out.concat(part);
+}.out;
+
+/// Observes the validated shape fields of [spec].
+///
+/// ## Params
+/// - [spec]: Validated shape.
+///
+/// ## Returns
+/// `[volume, min_step, lag, ring, w_min, w_max] ++ strides`.
+local spec_head(spec: AffineSpec) -> [int] {
+  head = [spec.volume, spec.min_step, spec.lag, frontier_ring_width(spec), spec.w_min, spec.w_max];
+  head.concat(spec.strides)
+}
+
+/// Observes the planned skew, its verification, and its skewed box.
+///
+/// ## Params
+/// - [spec]: Validated shape.
+///
+/// ## Returns
+/// `U ++ U^-1 ++ lo ++ ext ++ [verified]`, or `[-code]`.
+local skew_obs(spec: AffineSpec) -> [int] {
+  match plan_unimodular_skew(spec.normal, spec.deps) {
+    #err(e) -> [-e],
+    #ok(s) -> {
+      (lo, ext) = skewed_box(spec, s);
+      ok = if skew_verify(s) then 1 else 0;
+      s.u.concat(s.inv.concat(lo.concat(ext.concat([ok]))))
+    },
+  }
+}
+
+/// Observes the SIMD step solver, kernel verification, and linear stride.
+///
+/// ## Params
+/// - [spec]: Validated shape.
+///
+/// ## Returns
+/// `[1, stride, recomputed_stride, verify_code] ++ step`, `[0]`, or `[-code]`.
+local step_obs(spec: AffineSpec) -> [int] {
+  match solve_simd_step(spec.normal, spec.strides) {
+    #some(v) -> {
+      ls = match linear_stride_of(v.step, spec.strides) { #ok(x) -> x, #err(e) -> -e };
+      [1, v.linear_stride, ls, verify_step_in_kernel(spec.normal, v.step)].concat(v.step)
+    },
+    #none -> [0],
+    #err(e) -> [-e],
+  }
+}
+
+/// Observes the tile plan of [spec] under [pol].
+///
+/// ## Params
+/// - [spec]: Validated shape.
+/// - [pol]: Planning policy.
+///
+/// ## Returns
+/// `[mode, p_max, waves, tiles, workers, lanes, stride] ++ extents ++ counts`, or `[-code]`.
+local tile_obs(spec: AffineSpec, pol: AffinePolicy) -> [int] {
+  match affine_tile_plan(spec, pol) {
+    #err(e) -> [-e],
+    #ok(p) -> {
+      g = p.pick.grid;
+      mode = match p.pick.mode { #serial -> 0, #parallelTiled -> 1 };
+      head = [mode, g.p_max, g.waves, g.tiles, p.workers, p.lanes, p.linear_stride];
+      head.concat(g.extents.concat(g.counts))
+    },
+  }
+}
+
+/// Observes one shape: spec, skew, SIMD step, and one tile plan per policy.
+///
+/// ## Params
+/// - [dims]: Domain extents.
+/// - [normal]: Hyperplane normal.
+/// - [deps]: Dependence vectors.
+/// - [pols]: Planning policies.
+///
+/// ## Returns
+/// Concatenated observations, or `[-code]` when the shape is rejected.
+local shape_obs(dims: [int], normal: [int], deps: [[int]], pols: [AffinePolicy]) -> [int] {
+  match affine_spec_new(dims, normal, deps) {
+    #err(e) -> [-e],
+    #ok(spec) -> {
+      plans = loop i {
+        initial .out: [int] = [];
+        while i < pols.len;
+        out' = out.concat(tile_obs(spec, pols[i] else #outOfBounds -> policy(1, true, 1, 1)));
+      }.out;
+      spec_head(spec).concat(skew_obs(spec).concat(step_obs(spec).concat(plans)))
+    },
+  }
+}
+
+/// Observes a direct skew plan over flat dependences.
+///
+/// ## Params
+/// - [normal]: Hyperplane normal.
+/// - [deps]: Flat row-major dependences.
+///
+/// ## Returns
+/// `U ++ U^-1`, or `[-code]`.
+local skew_plan_obs(normal: [int], deps: [int]) -> [int] {
+  match plan_unimodular_skew(normal, deps) { #ok(s) -> s.u.concat(s.inv), #err(e) -> [-e] }
+}
+
+/// Observes a direct SIMD step solve.
+///
+/// ## Params
+/// - [normal]: Hyperplane normal.
+/// - [strides]: Row-major strides.
+///
+/// ## Returns
+/// `[1, stride] ++ step`, `[0]`, or `[-code]`.
+local solve_obs(normal: [int], strides: [int]) -> [int] {
+  match solve_simd_step(normal, strides) {
+    #some(v) -> [1, v.linear_stride].concat(v.step),
+    #none -> [0],
+    #err(e) -> [-e],
+  }
+}
+
+/// Observes a caller-supplied skew pair.
+///
+/// ## Params
+/// - [dim]: Lattice dimension.
+/// - [u]: Row-major `U`.
+/// - [inv]: Row-major `U^-1`.
+///
+/// ## Returns
+/// `0` when accepted, else `-code`.
+local from_parts_obs(dim: int, u: [int], inv: [int]) -> int = match skew_from_parts(dim, u, inv) {
+  #ok(_) -> 0,
+  #err(e) -> -e,
+};
+
+/// Observes the stencil shapes, the fallback skew, and the shape/policy negative controls.
+///
+/// ## Returns
+/// Concatenated shape observations.
+local shapes_obs() -> [int] {
+  p8 = policy(8, false, 65536, 65536);
+  p1 = policy(1, false, 65536, 65536);
+  pn = policy(8, true, 65536, 65536);
+  q8 = policy(8, false, 1, 65536);
+  unit3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  unit4 = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
+  flatten(
+    [
+      shape_obs([320, 320], [1, 1], [[1, 0], [0, 1], [1, 1]], [p8, p1, pn]),
+      shape_obs([256, 256], [2, 1], [[1, 0], [1, -1]], [p8, p1]),
+      shape_obs([48, 48, 48], [1, 1, 1], unit3, [p8]),
+      shape_obs([32, 32, 32], [2, 1, 1], [[1, 0, -1], [0, 1, 0], [0, 0, 1]], [q8, p8]),
+      shape_obs([10, 10, 10, 10], [1, 1, 1, 1], unit4, [q8, p8]),
+      shape_obs([64, 64], [1, 2], [[-1, 1], [0, 1]], [policy(4, false, 1, 65536)]),
+      shape_obs([100], [1], [[1]], [policy(4, false, 1, 64)]),
+      shape_obs([16, 16], [1, 1], [[1, 0], [0, 1]], [policy(8, false, 1, 0), policy(300, false, 1, 64)]),
+      shape_obs([4, 4], [1, 1], [[1, -1]], [p1]),
+      shape_obs([4], [1, 1], [[1, 0]], [p1]),
+      shape_obs([4, 4], [1, 1], [[1, 0, 0]], [p1]),
+      shape_obs([4, 0], [1, 1], [[1, 0]], [p1]),
+      shape_obs([4, 4], [1, 1], [], [p1]),
+      shape_obs([], [], [[1]], [p1]),
+    ],
+  )
+}
+
+/// Observes the direct planning helpers: lanes, sides, skews, steps, strides, and pair validation.
+///
+/// ## Returns
+/// Concatenated direct observations.
+local direct_obs() -> [int] {
+  lanes = [simd_lanes(128, 64), simd_lanes(128, 32), simd_lanes(256, 32), simd_lanes(64, 64)];
+  odd_lanes = [simd_lanes(256, 0), simd_lanes(512, 32), simd_lanes(256, 64)];
+  sides = [side_for_cells(2, 65536), side_for_cells(3, 65536), side_for_cells(4, 65536)];
+  small_sides = [side_for_cells(1, 64), side_for_cells(3, 1000), side_for_cells(2, 0)];
+  froms = [
+    from_parts_obs(2, [1, 0, 1, 1], [1, 0, -1, 1]),
+    from_parts_obs(2, [2, 0, 0, 1], [1, 0, 0, 1]),
+    from_parts_obs(2, [1, 0, 0], [1, 0, 0, 1]),
+    from_parts_obs(0, [], []),
+  ];
+  checks = [
+    verify_step_in_kernel([1, 1], [1, -1]),
+    verify_step_in_kernel([1, 1], [1, 1]),
+    verify_step_in_kernel([1, 1], [0, 0]),
+    verify_step_in_kernel([1, 1], [1]),
+  ];
+  ls_ok = match linear_stride_of([1, -1], [320, 1]) { #ok(x) -> x, #err(e) -> -e };
+  ls_bad = match linear_stride_of([1], [320, 1]) { #ok(x) -> x, #err(e) -> -e };
+  ident = skew_identity(3);
+  flatten(
+    [
+      lanes,
+      odd_lanes,
+      sides,
+      small_sides,
+      froms,
+      checks,
+      [ls_ok, ls_bad],
+      ident.u.concat(ident.inv),
+      skew_plan_obs([1, 1], [2, -1, 0, 1]),
+      skew_plan_obs([2, 4], [-1, 1]),
+      skew_plan_obs([-1, 3], [-2, 0]),
+      skew_plan_obs([0, 2, 1], [-1, 1, 0]),
+      solve_obs([2, 4, 3], [12, 3, 1]),
+      solve_obs([0, 3], [5, 1]),
+      solve_obs([1], [1]),
+      solve_obs([0], [1]),
+      solve_obs([1, 1], [1]),
+      solve_obs([-1, 2], [7, 1]),
+      solve_obs([3, -2, 0], [20, 4, 1]),
+    ],
+  )
+}
+
+/// Exercises every `wavefront_affine` planning entry point against the Rust `zed-rt` oracle.
+///
+/// ## Returns
+/// Deterministic `[int]` observation vector.
+probe_wavefront_affine() -> [int] = shapes_obs().concat(direct_obs());

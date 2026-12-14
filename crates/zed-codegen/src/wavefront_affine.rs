@@ -1,0 +1,470 @@
+//! Automatic `d`-D tiled integer-affine hyperplane wavefront dispatch policy and native
+//! Cranelift SIMD-across-the-wavefront strip kernels (`Wave O22B`).
+//!
+//! [`decide_affine_wavefront_dispatch`] generalizes the 2D `[1, 1]` anti-diagonal
+//! decision to any `d >= 1` and any integer normal `n in Z^d`, returning the exact
+//! unimodular shear, tile extents, SIMD step `v in ker(n)`, strip width, and frontier
+//! ring width. [`compile_affine_wavefront_simd_strip_jit`] lowers `W` independent cells
+//! of one hyperplane into a single `I64X2` / `I32X4` vector pass that plugs directly
+//! into `zed_rt_wf_affine_nd_run` as its `WavefrontAffineStripCb`.
+
+use cranelift_codegen::ir::types;
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId as ClifFuncId, Linkage, Module, default_libcall_names};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use zed_rt::abi_gen_wave::{
+    WF_AFFINE_FLAG_NO_THREADS, WF_AFFINE_FLAG_SIMD, WavefrontAffineStripCb, zed_rt_wf_affine_nd_run,
+};
+use zed_rt::{
+    AFFINE_MAX_TILE_CELLS, AffineDispatchMode, AffineExecMode, AffineSimdTarget, AffineTilePlan,
+    AffineTilePolicy, AffineWavefrontSpec, CellOutcome, HyperplanePlan, HyperplaneSchedule,
+    HyperplaneWorkspace, WAVEFRONT_MIN_WORK_QUANTUM, WavefrontError, solve_simd_step,
+};
+
+use crate::abi_map::make_sig;
+use crate::strategy::{TargetKind, target_profile};
+use crate::wavefront_affine_ir::{StripKernelGeom, build_affine_strip_ir};
+use crate::{CodegenError, OptLevel, backend_err, host_isa, host_isa_pic};
+
+pub use crate::wavefront_affine_ir::{AffineStripCombine, AffineStripElem};
+
+/// Native SIMD strip shape for `target` (AVX2/AVX-512 `i32x8`, NEON/SVE/Wasm `i32x4`).
+#[must_use]
+pub const fn affine_simd_for_target(target: TargetKind) -> AffineSimdTarget {
+    match target {
+        TargetKind::X86_64Avx2 | TargetKind::X86_64Avx512 => AffineSimdTarget::AVX2_I32X8,
+        TargetKind::Arm64Neon | TargetKind::Arm64Sve | TargetKind::WasmSimd128 => {
+            AffineSimdTarget::I32X4
+        }
+        _ => AffineSimdTarget::SCALAR,
+    }
+}
+
+/// Target and threading policy controlling automatic `d`-D affine wavefront dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AffineWavefrontDispatchPolicy {
+    /// Compilation target checked against its CPU scheduler capability.
+    pub target: TargetKind,
+    /// Explicit `--no-threads` / single-core S0 PE override.
+    pub no_threads: bool,
+    /// Requested workers (`0` resolves `ZED_THREADS` / `ZED_RT_WORKERS` / host cores).
+    pub threads: usize,
+    /// Minimum volume `V` before parallel tiled dispatch (default `65_536`).
+    pub min_work_quantum: usize,
+    /// Maximum cells per tile box (default `65_536`).
+    pub max_tile_cells: usize,
+    /// SIMD strip shape (default [`affine_simd_for_target`]).
+    pub simd: AffineSimdTarget,
+}
+
+impl AffineWavefrontDispatchPolicy {
+    /// Default policy for `target`, `no_threads`, and `threads`.
+    #[must_use]
+    pub const fn for_target(target: TargetKind, no_threads: bool, threads: usize) -> Self {
+        Self {
+            target,
+            no_threads,
+            threads,
+            min_work_quantum: WAVEFRONT_MIN_WORK_QUANTUM,
+            max_tile_cells: AFFINE_MAX_TILE_CELLS,
+            simd: affine_simd_for_target(target),
+        }
+    }
+
+    /// Returns `self` with parallel work quantum `min_work_quantum`.
+    #[must_use]
+    pub const fn with_min_work_quantum(mut self, min_work_quantum: usize) -> Self {
+        self.min_work_quantum = min_work_quantum;
+        self
+    }
+
+    /// Returns `true` iff the target supports CPU threads and `no_threads` is false.
+    #[must_use]
+    pub const fn allows_parallel(self) -> bool {
+        !self.no_threads && target_profile(self.target).scheduler.allows_cpu_threads()
+    }
+}
+
+/// Deterministic reason a `d`-D affine wavefront fell back to serial execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AffineSerialReason {
+    /// Explicit `--no-threads` flag.
+    NoThreadsFlag,
+    /// Target has no multi-core CPU thread pool (`Wasm`, `MCU`, `HDL`, `GPU`).
+    TargetNoThreads,
+    /// Exactly one worker resolved.
+    SingleWorker,
+    /// Volume `V` strictly below `min_work_quantum`.
+    SubQuantumDomain,
+    /// No tile wave holds more than one tile (`P_max <= 1`).
+    SingleTileWave,
+}
+
+/// Exact dispatch plan for one `d`-D integer-affine wavefront.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffineWavefrontDispatchPlan {
+    /// `Serial` or `ParallelTiled`.
+    pub mode: AffineDispatchMode,
+    /// Why serial execution was chosen (`None` when parallel).
+    pub serial_reason: Option<AffineSerialReason>,
+    /// Row-major unimodular shear `U` (`U d_k >= 0`).
+    pub unimodular_shear: Vec<i64>,
+    /// Row-major exact integer inverse `U^{-1}`.
+    pub shear_inverse: Vec<i64>,
+    /// Skewed tile extents `B`.
+    pub tile_extents: Vec<usize>,
+    /// SIMD step `v in ker(n)` (`None` when `d == 1`).
+    pub simd_step_vec: Option<Vec<i64>>,
+    /// Exact linear stride between adjacent lanes (`0` when `d == 1`).
+    pub simd_lane_stride: i64,
+    /// Strip width `W` (`1` when `d == 1`).
+    pub simd_lanes: usize,
+    /// Live frontier ring width `L + 1`.
+    pub frontier_ring_width: usize,
+    /// Maximum tiles on one tile wave.
+    pub p_max: usize,
+    /// Resolved workers.
+    pub workers: usize,
+}
+
+/// Decides `Serial` vs `ParallelTiled` dispatch for `dims` under normal `n` and deps `D`.
+pub fn decide_affine_wavefront_dispatch(
+    dims: &[usize],
+    normal: &[i64],
+    deps: &[&[i32]],
+    policy: &AffineWavefrontDispatchPolicy,
+) -> Result<AffineWavefrontDispatchPlan, WavefrontError> {
+    let spec = AffineWavefrontSpec::new(dims, normal, deps)?;
+    let allowed = policy.allows_parallel();
+    let rt = AffineTilePolicy {
+        threads: if allowed { policy.threads } else { 1 },
+        no_threads: !allowed,
+        min_work_quantum: policy.min_work_quantum,
+        max_tile_cells: policy.max_tile_cells,
+        simd: policy.simd,
+        exec: AffineExecMode::SimdStrip,
+    };
+    let plan = AffineTilePlan::build(&spec, &rt)?;
+    let serial_reason = (plan.mode() == AffineDispatchMode::Serial).then(|| {
+        if policy.no_threads {
+            AffineSerialReason::NoThreadsFlag
+        } else if !allowed {
+            AffineSerialReason::TargetNoThreads
+        } else if plan.workers() <= 1 {
+            AffineSerialReason::SingleWorker
+        } else if spec.volume() < policy.min_work_quantum {
+            AffineSerialReason::SubQuantumDomain
+        } else {
+            AffineSerialReason::SingleTileWave
+        }
+    });
+    let strip = plan.strip_plan();
+    Ok(AffineWavefrontDispatchPlan {
+        mode: plan.mode(),
+        serial_reason,
+        unimodular_shear: plan.skew().matrix().to_vec(),
+        shear_inverse: plan.skew().inverse().to_vec(),
+        tile_extents: plan.tile_extents().to_vec(),
+        simd_step_vec: strip.map(|s| s.step().to_vec()),
+        simd_lane_stride: strip.map_or(0, |s| s.linear_stride()),
+        simd_lanes: plan.lanes(),
+        frontier_ring_width: spec.frontier_ring_width(),
+        p_max: plan.p_max(),
+        workers: plan.workers(),
+    })
+}
+
+/// Static description of one native SIMD wavefront strip kernel.
+///
+/// Cell `p` is `sum_r p_r` when any `p - d_k` leaves the domain, otherwise
+/// `combine_k (D(p - d_k) + w_k [+ cost(p) if k == cost_dep])`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffineSimdStripKernelSpec {
+    /// Exported kernel symbol.
+    pub symbol: String,
+    /// Domain extents (`d >= 2`).
+    pub dims: Vec<usize>,
+    /// Hyperplane normal `n`.
+    pub normal: Vec<i64>,
+    /// Dependence vectors `d_k`.
+    pub deps: Vec<Vec<i32>>,
+    /// Additive weight `w_k` per dependence.
+    pub weights: Vec<i64>,
+    /// Dependence receiving the per-cell `cost(p)` term (read from `env_ptr`).
+    pub cost_dep: Option<usize>,
+    /// Min-plus or wrapping-sum combination.
+    pub combine: AffineStripCombine,
+    /// `I64X2` (`W = 2`) or `I32X4` (`W = 4`, `MinPlus` only).
+    pub elem: AffineStripElem,
+}
+
+impl AffineSimdStripKernelSpec {
+    /// Levenshtein edit distance over `(m + 1) x (n + 1)` (`n = [1, 1]`, `v = [1, -1]`).
+    #[must_use]
+    pub fn levenshtein(m: usize, n: usize, elem: AffineStripElem) -> Self {
+        Self {
+            symbol: "zed_wf_affine_lev".to_owned(),
+            dims: vec![m + 1, n + 1],
+            normal: vec![1, 1],
+            deps: vec![vec![1, 0], vec![0, 1], vec![1, 1]],
+            weights: vec![1, 1, 0],
+            cost_dep: Some(2),
+            combine: AffineStripCombine::MinPlus,
+            elem,
+        }
+    }
+
+    /// Validates the shape and derives the compile-time kernel geometry.
+    pub(crate) fn geometry(&self) -> Result<StripKernelGeom, CodegenError> {
+        let deps: Vec<&[i32]> = self.deps.iter().map(Vec::as_slice).collect();
+        let spec =
+            AffineWavefrontSpec::new(&self.dims, &self.normal, &deps).map_err(backend_err)?;
+        let bad = |why: &str| CodegenError::Backend(format!("affine strip kernel: {why}"));
+        if self.weights.len() != self.deps.len() {
+            return Err(bad("weights.len() must equal deps.len()"));
+        }
+        if self.cost_dep.is_some_and(|k| k >= self.deps.len()) {
+            return Err(bad("cost_dep out of range"));
+        }
+        if self.elem == AffineStripElem::I32X4 && self.combine != AffineStripCombine::MinPlus {
+            return Err(bad(
+                "I32X4 lanes require MinPlus (wrapping sums need I64X2)",
+            ));
+        }
+        let step = solve_simd_step(spec.normal(), spec.strides())
+            .map_err(backend_err)?
+            .ok_or_else(|| bad("SIMD strips need d >= 2"))?;
+        let offsets = self
+            .deps
+            .iter()
+            .map(|dep| dep_offset(&self.dims, dep))
+            .collect();
+        Ok(StripKernelGeom {
+            dims: self.dims.clone(),
+            step: step.step,
+            deps: self.deps.clone(),
+            offsets,
+            weights: self.weights.clone(),
+            cost_dep: self.cost_dep,
+            combine: self.combine,
+            elem: self.elem,
+        })
+    }
+
+    /// Scalar reference cell value (bit-exact contract of the SIMD kernel).
+    #[must_use]
+    pub fn eval_cell_ref(&self, coords: &[usize], flat: usize, grid: &[i64], cost: &[i64]) -> i64 {
+        let boundary = self.deps.iter().any(|dep| {
+            dep.iter()
+                .zip(coords)
+                .zip(&self.dims)
+                .any(|((&dk, &c), &n)| !(0..n as i64).contains(&(c as i64 - i64::from(dk))))
+        });
+        if boundary {
+            return coords.iter().map(|&c| c as i64).sum();
+        }
+        let mut acc: Option<i64> = None;
+        for (k, (dep, &w)) in self.deps.iter().zip(&self.weights).enumerate() {
+            let off = dep_offset(&self.dims, dep);
+            let nb = grid.get((flat as i64 - off) as usize).copied().unwrap_or(0);
+            let extra = match self.cost_dep {
+                Some(ck) if ck == k => cost.get(flat).copied().unwrap_or(0),
+                _ => 0,
+            };
+            let term = nb.wrapping_add(w).wrapping_add(extra);
+            acc = Some(match (acc, self.combine) {
+                (None, _) => term,
+                (Some(a), AffineStripCombine::MinPlus) => a.min(term),
+                (Some(a), AffineStripCombine::SumWrap) => a.wrapping_add(term),
+            });
+        }
+        acc.unwrap_or(0)
+    }
+
+    /// Computes the full grid with the independent point-level hyperplane engine.
+    pub fn reference_grid(&self, cost: &[i64]) -> Result<Vec<i64>, WavefrontError> {
+        let deps: Vec<&[i32]> = self.deps.iter().map(Vec::as_slice).collect();
+        let schedule = HyperplaneSchedule::plan(&self.normal, &deps)?;
+        let plan = HyperplanePlan::build(&self.dims, &schedule)?;
+        let mut grid = vec![0i64; plan.volume()];
+        let mut ws = HyperplaneWorkspace::for_plan(&plan);
+        plan.execute_coords_with_workspace(None, &mut grid, &mut ws, &|c, f, g| {
+            CellOutcome::Ok(self.eval_cell_ref(c, f, g, cost))
+        })?;
+        Ok(grid)
+    }
+}
+
+/// Row-major flat offset `sum_r d_r * stride_r` of dependence `dep` (zero allocation).
+fn dep_offset(dims: &[usize], dep: &[i32]) -> i64 {
+    let (mut off, mut stride) = (0i64, 1i64);
+    for (&n, &x) in dims.iter().zip(dep).rev() {
+        off += i64::from(x) * stride;
+        stride *= n as i64;
+    }
+    off
+}
+
+fn define_strip<M: Module>(
+    module: &mut M,
+    spec: &AffineSimdStripKernelSpec,
+    geom: &StripKernelGeom,
+    clif_out: Option<&mut String>,
+) -> Result<ClifFuncId, CodegenError> {
+    let sig = make_sig(module, &[types::I64; 10], &[types::I64]);
+    let fid = module.declare_function(&spec.symbol, Linkage::Export, &sig)?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    build_affine_strip_ir(&mut ctx.func, module.target_config(), geom);
+    if let Some(out) = clif_out {
+        out.push_str(&format!(
+            "; {} ({:?}, W = {})\n",
+            spec.symbol,
+            spec.elem,
+            spec.elem.lanes()
+        ));
+        out.push_str(&ctx.func.display().to_string());
+    }
+    module.define_function(fid, &mut ctx)?;
+    module.clear_context(&mut ctx);
+    Ok(fid)
+}
+
+fn new_pic_obj(name: &str, opt: OptLevel) -> Result<ObjectModule, CodegenError> {
+    let builder = ObjectBuilder::new(host_isa_pic(opt)?, name, default_libcall_names())?;
+    Ok(ObjectModule::new(builder))
+}
+
+/// Returns the Cranelift CLIF of the SIMD strip kernel (real `i64x2` / `i32x4` ops).
+pub fn dump_affine_wavefront_simd_clif(
+    spec: &AffineSimdStripKernelSpec,
+) -> Result<String, CodegenError> {
+    let geom = spec.geometry()?;
+    let mut obj = new_pic_obj("zed_wf_affine_clif", OptLevel::Speed)?;
+    let mut out = String::new();
+    define_strip(&mut obj, spec, &geom, Some(&mut out))?;
+    Ok(out)
+}
+
+/// Emits a relocatable PIC ELF object containing the SIMD strip kernel.
+pub fn emit_affine_wavefront_simd_object(
+    spec: &AffineSimdStripKernelSpec,
+    opt: OptLevel,
+) -> Result<Vec<u8>, CodegenError> {
+    let geom = spec.geometry()?;
+    let mut obj = new_pic_obj("zed_wf_affine_obj", opt)?;
+    define_strip(&mut obj, spec, &geom, None)?;
+    obj.finish().emit().map_err(backend_err)
+}
+
+/// Finalized native SIMD strip kernel owned alongside its [`JITModule`].
+pub struct CompiledAffineStripKernel {
+    _jit: JITModule,
+    spec: AffineSimdStripKernelSpec,
+    strip_fn: WavefrontAffineStripCb,
+}
+
+/// Compiles the SIMD strip kernel into native host code via Cranelift [`JITModule`].
+pub fn compile_affine_wavefront_simd_strip_jit(
+    spec: &AffineSimdStripKernelSpec,
+    opt: OptLevel,
+) -> Result<CompiledAffineStripKernel, CodegenError> {
+    let geom = spec.geometry()?;
+    let mut jit = JITModule::new(JITBuilder::with_isa(
+        host_isa(opt)?,
+        default_libcall_names(),
+    ));
+    let fid = define_strip(&mut jit, spec, &geom, None)?;
+    jit.finalize_definitions()?;
+    let ptr = jit.get_finalized_function(fid);
+    #[expect(
+        unsafe_code,
+        reason = "transmuting the finalized Cranelift JIT strip kernel matching WavefrontAffineStripCb"
+    )]
+    // SAFETY: `fid` was defined with 10 `I64` params -> `I64` in the host calling
+    // convention (pointer-sized on 64-bit hosts) and finalized above.
+    let strip_fn: WavefrontAffineStripCb = unsafe { std::mem::transmute(ptr) };
+    Ok(CompiledAffineStripKernel {
+        _jit: jit,
+        spec: spec.clone(),
+        strip_fn,
+    })
+}
+
+impl CompiledAffineStripKernel {
+    /// Returns the kernel specification.
+    #[must_use]
+    pub const fn spec(&self) -> &AffineSimdStripKernelSpec {
+        &self.spec
+    }
+
+    /// Returns the C-ABI strip callback (valid while `self` lives).
+    #[must_use]
+    pub const fn strip_fn(&self) -> WavefrontAffineStripCb {
+        self.strip_fn
+    }
+
+    /// Runs the full wavefront through `zed_rt_wf_affine_nd_run` with this kernel as
+    /// the strip callback (`simd = false` forces one-lane scalar calls).
+    pub fn run(
+        &self,
+        workers: usize,
+        simd: bool,
+        no_threads: bool,
+        min_work_quantum: usize,
+        cost: &[i64],
+    ) -> Result<Vec<i64>, WavefrontError> {
+        let volume: usize = self.spec.dims.iter().product();
+        if self.spec.cost_dep.is_some() && cost.len() != volume {
+            return Err(WavefrontError::InvalidGridDims {
+                rows: volume,
+                cols: cost.len(),
+            });
+        }
+        let deps_flat: Vec<i32> = self.spec.deps.iter().flatten().copied().collect();
+        let lanes = self.spec.elem.lanes() as u64;
+        let mut flags = (lanes << 8) | ((min_work_quantum as u64 & 0xFFFF_FFFF) << 16);
+        if simd {
+            flags |= WF_AFFINE_FLAG_SIMD;
+        }
+        if no_threads {
+            flags |= WF_AFFINE_FLAG_NO_THREADS;
+        }
+        let mut grid = vec![0i64; volume];
+        let (mut fail_w, mut fail_c) = (0usize, 0usize);
+        #[expect(
+            unsafe_code,
+            reason = "invoking zed_rt_wf_affine_nd_run with validated slices and the JIT strip kernel"
+        )]
+        // SAFETY: every slice has its exact required length, `cost` outlives the call,
+        // and `self` keeps the JIT module (and thus `strip_fn`) alive.
+        let rc = unsafe {
+            zed_rt_wf_affine_nd_run(
+                self.spec.dims.as_ptr(),
+                self.spec.dims.len(),
+                self.spec.normal.as_ptr(),
+                deps_flat.as_ptr(),
+                self.spec.deps.len(),
+                grid.as_mut_ptr(),
+                volume,
+                workers,
+                flags,
+                self.strip_fn,
+                cost.as_ptr().cast::<u8>(),
+                &raw mut fail_w,
+                &raw mut fail_c,
+            )
+        };
+        match rc {
+            -1 => Ok(grid),
+            atom if atom >= 0 => Err(WavefrontError::FailureAtom {
+                wave: fail_w,
+                cell_idx: fail_c,
+                atom_id: atom as u32,
+            }),
+            _ => Err(WavefrontError::InvalidHyperplane {
+                reason: "zed_rt_wf_affine_nd_run rejected the affine wavefront",
+            }),
+        }
+    }
+}

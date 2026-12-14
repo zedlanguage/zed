@@ -39,7 +39,7 @@ pub use crate::abi_gen::{
     zed_rt_pmap_patch, zed_rt_pvec_patch, zed_rt_pvec_splice, zed_rt_wavefront_edit_distance,
     zed_rt_wavefront_grid_2d_run, zed_rt_wavefront_hyperplane_run, zed_rt_wavefront_stencil_1d_run,
     zed_rt_wavefront_tiled_2d_family_run, zed_rt_wavefront_tiled_2d_run,
-    zed_rt_wavefront_tiled_edit_distance,
+    zed_rt_wavefront_tiled_edit_distance, zed_rt_wf_affine_nd_run,
 };
 pub use crate::abi_keypath::{
     zed_rt_keypath_entries, zed_rt_keypath_origin, zed_rt_keypath_origin_show,

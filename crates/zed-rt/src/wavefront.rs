@@ -18,6 +18,14 @@ use crate::patch::PatchError;
 mod hyperplane;
 mod hyperplane_sort;
 
+pub use crate::wavefront_affine::{
+    AFFINE_MAX_SIMD_LANES, AFFINE_MAX_TILE_CELLS, AffineCellKernel, AffineDispatchMode,
+    AffineExecMode, AffineGridView, AffineRingOutput, AffineRunOutput, AffineSimdTarget,
+    AffineStrip, AffineTilePlan, AffineTilePolicy, AffineWavefrontSpec, SimdStepVec,
+    UnimodularSkew, WavefrontSimdStripPlan, deps_nonnegative, eval_strip_by_cells,
+    linear_stride_of, plan_affine_wavefront, plan_unimodular_skew, solve_simd_step,
+    verify_step_in_kernel,
+};
 pub(crate) use crate::wavefront_grid::geom::{merge_first_fail, par_indexed_slice_mut};
 pub use crate::wavefront_grid::{
     Stencil2DConfig, edit_distance_memo_pull, edit_distance_wavefront, wavefront_grid_step,

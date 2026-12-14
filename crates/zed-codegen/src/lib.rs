@@ -193,6 +193,9 @@ mod wave_o3a_cov_tests_b;
 mod wave_o3a_cov_tests_c;
 #[cfg(test)]
 mod wave_o3a_cov_tests_d;
+/// `d`-D tiled integer-affine wavefront dispatch and Cranelift SIMD strip kernels (`Wave O22B`).
+pub mod wavefront_affine;
+mod wavefront_affine_ir;
 pub mod wavefront_tiled;
 mod wavefront_tiled_ir;
 
@@ -258,6 +261,13 @@ use std::path::Path;
 pub use ssa_vec_backends::{BackendKernelBundle, VecBackendSummary, X86IsaTier};
 pub use tail_call::{FuncTailPlan, analyze_func_tail_calls};
 use thiserror::Error;
+pub use wavefront_affine::{
+    AffineSerialReason, AffineSimdStripKernelSpec, AffineStripCombine, AffineStripElem,
+    AffineWavefrontDispatchPlan, AffineWavefrontDispatchPolicy, CompiledAffineStripKernel,
+    affine_simd_for_target, compile_affine_wavefront_simd_strip_jit,
+    decide_affine_wavefront_dispatch, dump_affine_wavefront_simd_clif,
+    emit_affine_wavefront_simd_object,
+};
 pub use wavefront_tiled::{
     CertifiedWavefront2DTheta, CompiledWavefrontTiled2DKernel, SerialFallbackReason,
     WavefrontDispatchDecision, WavefrontDispatchPolicy, WavefrontEditEnv, WavefrontTiled2DPlan,

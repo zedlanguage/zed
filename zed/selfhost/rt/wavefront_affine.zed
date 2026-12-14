@@ -1,0 +1,447 @@
+//! Mirrors: crates/zed-rt/src/wavefront_affine/mod.rs
+
+/// Reads `xs[i]`, or `0` when [i] is out of bounds.
+local vget(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
+
+/// Euclidean quotient `a div b` (`0` when `b == 0`).
+local idiv(a: int, b: int) -> int = a div b else #divByZero -> 0;
+
+/// Non-negative remainder `a mod b` (`0` when `b == 0`).
+local imod(a: int, b: int) -> int = a mod b else #divByZero -> 0;
+
+/// Absolute value of [x].
+local iabs(x: int) -> int = if x < 0 then -x else x;
+
+/// Returns `1` when [b] holds, else `0`.
+local gate(b: bool) -> int = if b then 1 else 0;
+
+/// Sums [xs] from [init], or takes their maximum with [init] when [take_max].
+local vreduce(xs: [int], init: int, take_max: bool) -> int = loop k {
+  initial .acc = init;
+  while k < xs.len;
+  acc' = if take_max then max(acc, vget(xs, k)) else acc + vget(xs, k);
+}.acc;
+
+/// Product of `xs[from..]` (`1` when empty).
+local suffix_prod(xs: [int], from: int) -> int = loop k {
+  initial .acc = 1;
+  while from + k < xs.len;
+  acc' = acc * vget(xs, from + k);
+}.acc;
+
+/// Exact dot product `sum_k a[ao + k] * b[bo + k]` over `k < n`.
+local vdot(a: [int], ao: int, b: [int], bo: int, n: int) -> int {
+  terms = for k in 0..<n { vget(a, ao + k) * vget(b, bo + k) };
+  vreduce(terms, 0, false)
+}
+
+/// Index of the first entry of [xs] with minimal `|x|` (`0` when empty).
+local first_min_abs(xs: [int]) -> int {
+  negs = for x in xs { -iabs(x) };
+  top = vreduce(negs, vget(negs, 0), true);
+  firsts = for k in 0..<xs.len where -iabs(vget(xs, k)) == top { k };
+  vget(firsts, 0)
+}
+
+/// Sums `min(0, m[mo + c] (N_c - 1))`, or `max` when [upper], over the axes of [dims].
+local row_bound(m: [int], mo: int, dims: [int], upper: bool) -> int {
+  terms = for c in 0..<dims.len { vget(m, mo + c) * (vget(dims, c) - 1) };
+  parts = for t in terms { if upper then max(0, t) else min(0, t) };
+  vreduce(parts, 0, false)
+}
+
+/// Validated `d`-D affine wavefront shape `w(p) = n . p` (`AffineWavefrontSpec`).
+struct AffineSpec {
+  dims: [int],
+  normal: [int],
+  deps: [int],
+  strides: [int],
+  volume: int,
+  min_step: int,
+  lag: int,
+  w_min: int,
+  w_max: int,
+}
+
+/// Reads component [c] of dependence [k].
+local dep_cell(deps: [[int]], k: int, c: int) -> int {
+  row: [int] = deps[k] else #outOfBounds -> [];
+  vget(row, c)
+}
+
+/// Validates and builds an [AffineSpec]; `#err` codes `1` normal/extent, `2` no deps, `3` length, `4` step.
+affine_spec_new(dims: [int], normal: [int], deps: [[int]]) -> #ok(AffineSpec) | #err(int) {
+  d = normal.len;
+  dots = for dep in deps { vdot(normal, 0, dep, 0, d) };
+  lens = for dep in deps { dep.len };
+  codes = for k in 0..<deps.len { if vget(lens, k) != d then 3 else if vget(dots, k) <= 0 then 4 else 0 };
+  fails = for c in codes where c != 0 { c };
+  empty_axes = for x in dims where x < 1 { x };
+  pre = if d == 0 then 1 else if deps.len == 0 then 2 else vget(fails, 0);
+  code = if pre != 0 then pre else if dims.len != d then 3 else if empty_axes.len > 0 then 1 else 0;
+  negs = for x in dots { -x };
+  min_step = -vreduce(negs, vget(negs, 0), true);
+  lag = vreduce(dots, 0, true);
+  if code != 0 { #err(code) } else {
+    flat = for i in 0..<deps.len * d { dep_cell(deps, idiv(i, d), imod(i, d)) };
+    strides = for r in 0..<d { suffix_prod(dims, r + 1) };
+    volume = suffix_prod(dims, 0);
+    w_min = row_bound(normal, 0, dims, false);
+    w_max = row_bound(normal, 0, dims, true);
+    #ok(AffineSpec(dims:, normal:, deps: flat, strides:, volume:, min_step:, lag:, w_min:, w_max:))
+  }
+}
+
+/// Live frontier ring width `L + 1` waves (`frontier_ring_width`).
+frontier_ring_width(spec: AffineSpec) -> int = spec.lag + 1;
+
+/// Exact unimodular skew pair `(U, U^-1)` stored as flat row-major `d x d` matrices.
+struct Skew { dim: int, u: [int], inv: [int] }
+
+/// Identity skew `U = U^-1 = I_d` (`UnimodularSkew::identity`).
+skew_identity(d: int) -> Skew {
+  m = for i in 0..<d * d { gate(imod(i, d + 1) == 0) };
+  Skew(dim: d, u: m, inv: m)
+}
+
+/// Entry `(i div d, i mod d)` of the matrix product `a * b`.
+local mat_entry(a: [int], b: [int], d: int, i: int) -> int {
+  terms = for k in 0..<d { vget(a, idiv(i, d) * d + k) * vget(b, k * d + imod(i, d)) };
+  vreduce(terms, 0, false)
+}
+
+/// Returns `true` iff `a * b == I_d` exactly.
+local mat_is_inverse(a: [int], b: [int], d: int) -> bool {
+  bad = for i in 0..<d * d where mat_entry(a, b, d, i) != gate(imod(i, d + 1) == 0) { i };
+  bad.len == 0
+}
+
+/// Re-verifies `U * U^-1 == I_d` and `U^-1 * U == I_d` (`UnimodularSkew::verify`).
+skew_verify(s: Skew) -> bool = mat_is_inverse(s.u, s.inv, s.dim) && mat_is_inverse(s.inv, s.u, s.dim);
+
+/// Validates a caller pair (`UnimodularSkew::from_parts`): `#err(3)` bad shape, `#err(1)` non-unimodular.
+skew_from_parts(dim: int, u: [int], inv: [int]) -> #ok(Skew) | #err(int) {
+  s = Skew(dim:, u:, inv:);
+  bad_len = dim < 1 || u.len != dim * dim || inv.len != dim * dim;
+  if bad_len { #err(3) } else if skew_verify(s) { #ok(s) } else { #err(1) }
+}
+
+/// Applies `row_r(U) += f row_src(U)` and mirrors `col_src(U^-1) -= f col_r(U^-1)`.
+local skew_add_row(s: Skew, r: int, src: int, f: int) -> Skew {
+  d = s.dim;
+  a = s.u;
+  b = s.inv;
+  u = for i in 0..<d * d { vget(a, i) + gate(idiv(i, d) == r) * f * vget(a, src * d + imod(i, d)) };
+  inv = for i in 0..<d * d { vget(b, i) - gate(imod(i, d) == src) * f * vget(b, idiv(i, d) * d + r) };
+  Skew(dim: d, u:, inv:)
+}
+
+/// Maps index [x] through the transposition `(0 p)`.
+local swap0(x: int, p: int) -> int = if x == 0 then p else if x == p then 0 else x;
+
+/// Sign `-1` for index `0` when [neg], else `1`.
+local sgn0(neg: bool, x: int) -> int = if neg && x == 0 then -1 else 1;
+
+/// Swaps rows `0, p` of `U` and columns `0, p` of `U^-1`, then negates row/column `0` when [neg].
+local skew_swap_negate(s: Skew, p: int, neg: bool) -> Skew {
+  d = s.dim;
+  a = s.u;
+  b = s.inv;
+  u = for i in 0..<d * d { sgn0(neg, idiv(i, d)) * vget(a, swap0(idiv(i, d), p) * d + imod(i, d)) };
+  inv = for i in 0..<d * d { sgn0(neg, imod(i, d)) * vget(b, i - imod(i, d) + swap0(imod(i, d), p)) };
+  Skew(dim: d, u:, inv:)
+}
+
+/// Computes the flat skewed dependences `U d_k` for flat [deps].
+local skew_apply_all(s: Skew, deps: [int]) -> [int] {
+  d = s.dim;
+  for i in 0..<deps.len { vdot(s.u, imod(i, d) * d, deps, i - imod(i, d), d) }
+}
+
+/// Returns `true` iff some entry of [t] at an index `k` with `k mod stride == off` is negative.
+local has_neg(t: [int], stride: int, off: int) -> bool {
+  hits = for k in 0..<t.len where imod(k, stride) == off && vget(t, k) < 0 { k };
+  hits.len > 0
+}
+
+/// Smallest `f >= 0` making `y_r + f y_s >= 0` for every skewed dependence with `y_r < 0 < y_s`.
+local shear_factor(t: [int], d: int, r: int, s: int) -> int {
+  ks = for k in 0..<idiv(t.len, d) where vget(t, k * d + r) < 0 && vget(t, k * d + s) > 0 { k };
+  qs = for k in ks { idiv(vget(t, k * d + s) - vget(t, k * d + r) - 1, vget(t, k * d + s)) };
+  vreduce(qs, 0, true)
+}
+
+/// Applies `row_r += f row_s` with the minimal shear factor for every `s` in `[s_lo, s_hi)`.
+local shear_row(sk: Skew, deps: [int], r: int, s_lo: int, s_hi: int) -> Skew = loop i {
+  initial .cur = sk;
+  while s_lo + i < s_hi;
+  f = shear_factor(skew_apply_all(cur, deps), cur.dim, r, s_lo + i);
+  cur' = if f > 0 then skew_add_row(cur, r, s_lo + i, f) else cur;
+}.cur;
+
+/// Greedy lower-unitriangular shear (`s < r`), or `#none` once a skewed row stays negative.
+local greedy_shear(d: int, deps: [int]) -> #some(Skew) | #none {
+  st = loop r {
+    initial .sk = skew_identity(d);
+    initial .ok = true;
+    while r < d && ok;
+    next = shear_row(sk, deps, r, 0, r);
+    sk' = next;
+    ok' = !has_neg(skew_apply_all(next, deps), d, r);
+  };
+  if st.ok then #some(st.sk) else #none
+}
+
+/// One Euclid pass: `q = div_euclid(y_a, y_piv)`, `y_a -= q y_piv`, `row_piv(U) += q row_a(U)`.
+local euclid_pass(sk: Skew, y: [int], piv: int) -> (Skew, [int]) {
+  yp = vget(y, piv);
+  out = loop a {
+    initial .cur = sk;
+    while a < y.len;
+    cur' = if a != piv && vget(y, a) != 0 then skew_add_row(cur, piv, a, idiv(vget(y, a), yp)) else cur;
+  }.cur;
+  ys = for a in 0..<y.len { if a == piv then yp else vget(y, a) - idiv(vget(y, a), yp) * yp };
+  (out, ys)
+}
+
+/// Completes `n / gcd(n)` to a unimodular first row by Euclid reduction, then shears rows by row `0`.
+local normal_row_skew(normal: [int], deps: [int]) -> #ok(Skew) | #err(int) {
+  d = normal.len;
+  st = loop {
+    initial .sk = skew_identity(d);
+    initial y = normal;
+    initial .g = 0;
+    initial go = true;
+    while go;
+    nzi = for i in 0..<y.len where vget(y, i) != 0 { i };
+    piv = vget(nzi, first_min_abs(for i in nzi { vget(y, i) }));
+    if nzi.len > 1 {
+      (sk2, y2) = euclid_pass(sk, y, piv);
+      sk' = sk2;
+      y' = y2;
+    } else {
+      sk' = if nzi.len == 1 then skew_swap_negate(sk, piv, vget(y, piv) < 0) else sk;
+      g' = iabs(vget(y, piv));
+      go' = false;
+    };
+  };
+  out = loop r {
+    initial .cur = st.sk;
+    while r + 1 < d;
+    cur' = shear_row(cur, deps, r + 1, 0, 1);
+  }.cur;
+  bad = for i in 0..<d where vget(st.sk.u, i) * st.g != vget(normal, i) { i };
+  if st.g != 0 && bad.len == 0 then #ok(out) else #err(1)
+}
+
+/// Unimodular `U` with all `U d_k >= 0`: identity, greedy shear, or normal-row completion; else `#err(1)`.
+plan_unimodular_skew(normal: [int], deps: [int]) -> #ok(Skew) | #err(int) {
+  d = normal.len;
+  greedy = if has_neg(deps, 1, 0) then greedy_shear(d, deps) else #some(skew_identity(d));
+  base = match greedy { #some(s) -> #ok(s), #none -> normal_row_skew(normal, deps) };
+  match base {
+    #err(e) -> #err(e),
+    #ok(s) -> if skew_verify(s) && !has_neg(skew_apply_all(s, deps), 1, 0) then #ok(s) else #err(1),
+  }
+}
+
+/// Certified intra-hyperplane SIMD step (`SimdStepVec`).
+struct SimdStep { step: [int], linear_stride: int }
+
+/// Verifies `n . v == 0` with `v != 0` (`verify_step_in_kernel`): `0` ok, `3` length mismatch, else `1`.
+verify_step_in_kernel(normal: [int], step: [int]) -> int {
+  zero = vdot(step, 0, step, 0, step.len) == 0;
+  if normal.len != step.len then 3 else if zero || vdot(normal, 0, step, 0, step.len) != 0 then 1 else 0
+}
+
+/// Exact signed linear stride `sum_r v_r stride_r` (`linear_stride_of`), or `#err(3)` on a length mismatch.
+linear_stride_of(step: [int], strides: [int]) -> #ok(int) | #err(int) {
+  if step.len != strides.len then #err(3) else #ok(vdot(step, 0, strides, 0, step.len))
+}
+
+/// Greatest common divisor of non-negative [a] and [b].
+local gcd(a: int, b: int) -> int = loop {
+  initial .x = a;
+  initial y = b;
+  while y != 0;
+  x' = y;
+  y' = imod(x, y);
+}.x;
+
+/// Kernel generator `(n_s e_r - n_r e_s) / gcd(n_r, n_s)` for `(r, s) = (i div d, i mod d)`, `v_r > 0`.
+local pair_step(normal: [int], i: int) -> [int] {
+  r = idiv(i, normal.len);
+  s = imod(i, normal.len);
+  g = gcd(iabs(vget(normal, r)), iabs(vget(normal, s)));
+  vr = idiv(vget(normal, s), g);
+  vs = -idiv(vget(normal, r), g);
+  sg = if vr < 0 then -1 else 1;
+  for c in 0..<normal.len { if c == s then sg * vs else if c == r then sg * vr else 0 }
+}
+
+/// Solves the primitive SIMD step `v in ker(n)` of strictly minimal `|linear_stride|` (`solve_simd_step`).
+solve_simd_step(normal: [int], strides: [int]) -> #some(SimdStep) | #none | #err(int) {
+  d = normal.len;
+  units = for r in 0..<d where vget(normal, r) == 0 { for c in 0..<d { gate(c == r) } };
+  ids = for i in 0..<d * d where idiv(i, d) < imod(i, d) { i };
+  pids = for i in ids where vget(normal, idiv(i, d)) * vget(normal, imod(i, d)) != 0 { i };
+  pairs = for i in pids { pair_step(normal, i) };
+  cands = units.concat(pairs);
+  lss = for c in cands { vdot(c, 0, strides, 0, d) };
+  k = first_min_abs(lss);
+  best: [int] = cands[k] else #outOfBounds -> [];
+  found = SimdStep(step: best, linear_stride: vget(lss, k));
+  if strides.len != d { #err(3) } else if cands.len == 0 { #none } else { #some(found) }
+}
+
+/// SIMD strip width `W = vector_bits / elem_bits` in `{2, 4, 8}`, else `1` (`AffineSimdTarget::lanes`).
+simd_lanes(vector_bits: int, elem_bits: int) -> int {
+  q = idiv(vector_bits, elem_bits);
+  if q == 2 || q == 4 || q == 8 then q else 1
+}
+
+/// Integer power `b^e` for `e >= 0` (`pow_le` operand; partial powers grow monotonically for `b >= 2`).
+local ipow(b: int, e: int) -> int {
+  factors = for _ in 0..<e { b };
+  suffix_prod(factors, 0)
+}
+
+/// Largest side `s >= 1` with `s^d <= max_cells` (`side_for_cells`).
+side_for_cells(d: int, max_cells: int) -> int = loop {
+  initial .s = 1;
+  while ipow(s + 1, d) <= max_cells;
+  s' = s + 1;
+}.s;
+
+/// Skewed bounding box `[lo_r, lo_r + E_r)` of `U * domain` (`skewed_box`).
+skewed_box(spec: AffineSpec, sk: Skew) -> ([int], [int]) {
+  d = spec.dims.len;
+  lo = for r in 0..<d { row_bound(sk.u, r * d, spec.dims, false) };
+  ext = for r in 0..<d { row_bound(sk.u, r * d, spec.dims, true) - vget(lo, r) + 1 };
+  (lo, ext)
+}
+
+/// Returns `true` iff `sum_k m[mo + k] q_k` over the box `[q0, q1]` can reach `[0, n - 1]`.
+local row_meets(m: [int], mo: int, q0: [int], q1: [int], n: int) -> bool {
+  xs = for k in 0..<q0.len { vget(m, mo + k) * vget(q0, k) };
+  ys = for k in 0..<q0.len { vget(m, mo + k) * vget(q1, k) };
+  mins = for k in 0..<q0.len { min(vget(xs, k), vget(ys, k)) };
+  maxs = for k in 0..<q0.len { max(vget(xs, k), vget(ys, k)) };
+  vreduce(maxs, 0, false) >= 0 && vreduce(mins, 0, false) <= n - 1
+}
+
+/// Conservative test whether tile [coords] can contain a domain cell.
+local tile_meets_domain(spec: AffineSpec, sk: Skew, lo: [int], tile: [int], coords: [int]) -> bool {
+  d = spec.dims.len;
+  q0 = for k in 0..<d { vget(lo, k) + vget(coords, k) * vget(tile, k) };
+  q1 = for k in 0..<d { vget(q0, k) + vget(tile, k) - 1 };
+  bad = for r in 0..<d where !row_meets(sk.inv, r * d, q0, q1, vget(spec.dims, r)) { r };
+  bad.len == 0
+}
+
+/// Decodes mixed-radix [id] (last axis fastest) over [radix].
+local decode_mixed(id: int, radix: [int]) -> [int] {
+  for r in 0..<radix.len { imod(idiv(id, suffix_prod(radix, r + 1)), vget(radix, r)) }
+}
+
+/// Tiles per skewed axis `ceil(E_r / B_r)`.
+local tile_counts(ext: [int], tile: [int]) -> [int] {
+  for r in 0..<ext.len { idiv(vget(ext, r) + vget(tile, r) - 1, vget(tile, r)) }
+}
+
+/// Returns `true` iff the tile grid exceeds the `2^24`-tile cap.
+local too_many_tiles(ext: [int], tile: [int]) -> bool = suffix_prod(tile_counts(ext, tile), 0) > 16777216;
+
+/// Number of entries of [xs] equal to [v].
+local count_eq(xs: [int], v: int) -> int {
+  hits = for x in xs where x == v { x };
+  hits.len
+}
+
+/// Pruned skewed tile grid bucketed by tile wave `W = sum_r T_r` (`TileGrid`).
+struct TileGrid { extents: [int], counts: [int], p_max: int, waves: int, tiles: int }
+
+/// Counts domain-meeting tiles per tile wave (`TileGrid::build`; empty above the `2^24`-tile cap).
+tile_grid_build(spec: AffineSpec, sk: Skew, lo: [int], ext: [int], tile: [int]) -> TileGrid {
+  counts = tile_counts(ext, tile);
+  n = if too_many_tiles(ext, tile) then 0 else suffix_prod(counts, 0);
+  hits = for id in 0..<n where tile_meets_domain(spec, sk, lo, tile, decode_mixed(id, counts)) { id };
+  waves = for id in hits { vreduce(decode_mixed(id, counts), 0, false) };
+  hist = for w in 0..<vreduce(counts, 1, false) { count_eq(waves, w) };
+  nonempty = for c in hist where c > 0 { c };
+  TileGrid(extents: tile, counts:, p_max: vreduce(hist, 0, true), waves: nonempty.len, tiles: hits.len)
+}
+
+/// Threading, tiling, and SIMD policy (`AffineTilePolicy` without the evaluation mode).
+struct AffinePolicy {
+  threads: int,
+  no_threads: bool,
+  min_work_quantum: int,
+  max_tile_cells: int,
+  vector_bits: int,
+  elem_bits: int,
+}
+
+/// Dispatch strategy (`AffineDispatchMode`).
+type DispatchMode = #serial | #parallelTiled;
+
+/// Selected tile grid and dispatch mode.
+struct TilePick { mode: DispatchMode, grid: TileGrid }
+
+/// Selects tile extents and dispatch mode (`choose_tile_grid`), halving the side until `P_max >= 2 workers`.
+choose_tile_grid(spec: AffineSpec, sk: Skew, workers: int, pol: AffinePolicy) -> #ok(TilePick) | #err(int) {
+  if pol.max_tile_cells < 1 { #err(5) } else {
+    (lo, ext) = skewed_box(spec, sk);
+    par = workers > 1 && spec.volume >= pol.min_work_quantum;
+    side0 = side_for_cells(ext.len, pol.max_tile_cells);
+    tile0 = for e in ext { min(e, side0) };
+    st = loop {
+      initial side = side0;
+      initial .grid = tile_grid_build(spec, sk, lo, ext, tile0);
+      initial .big = too_many_tiles(ext, tile0);
+      while !big && par && grid.p_max < 2 * workers && side > 2;
+      ns = max(side div 2, 2);
+      nt = for e in ext { min(e, ns) };
+      side' = ns;
+      grid' = tile_grid_build(spec, sk, lo, ext, nt);
+      big' = too_many_tiles(ext, nt);
+    };
+    mode = if par && st.grid.p_max > 1 then #parallelTiled else #serial;
+    if st.big then #err(5) else #ok(TilePick(mode:, grid: st.grid))
+  }
+}
+
+/// Fully planned affine wavefront (`AffineTilePlan` planning state).
+struct AffinePlan { skew: Skew, step: [int], linear_stride: int, lanes: int, workers: int, pick: TilePick }
+
+/// Returns the solved SIMD step, or an empty step with stride `0`.
+local simd_step_or_empty(normal: [int], strides: [int]) -> SimdStep {
+  none_step: [int] = [];
+  match solve_simd_step(normal, strides) {
+    #some(v) -> v,
+    #none -> SimdStep(step: none_step, linear_stride: 0),
+    #err(_) -> SimdStep(step: none_step, linear_stride: 0),
+  }
+}
+
+/// Completes planning once the skew is verified.
+local finish_plan(spec: AffineSpec, skew: Skew, pol: AffinePolicy) -> #ok(AffinePlan) | #err(int) {
+  workers = if pol.no_threads then 1 else pol.threads;
+  v = simd_step_or_empty(spec.normal, spec.strides);
+  step = v.step;
+  linear_stride = v.linear_stride;
+  lanes = if step.len == 0 then 1 else simd_lanes(pol.vector_bits, pol.elem_bits);
+  match choose_tile_grid(spec, skew, workers, pol) {
+    #err(e) -> #err(e),
+    #ok(pick) -> #ok(AffinePlan(skew:, step:, linear_stride:, lanes:, workers:, pick:)),
+  }
+}
+
+/// Plans skew, SIMD step, tiles, and dispatch (`AffineTilePlan::build`); `#err(1)` skew or workers `> 256`.
+affine_tile_plan(spec: AffineSpec, pol: AffinePolicy) -> #ok(AffinePlan) | #err(int) {
+  workers = if pol.no_threads then 1 else pol.threads;
+  match plan_unimodular_skew(spec.normal, spec.deps) {
+    #err(e) -> #err(e),
+    #ok(sk) -> if workers > 256 then #err(1) else finish_plan(spec, sk, pol),
+  }
+}

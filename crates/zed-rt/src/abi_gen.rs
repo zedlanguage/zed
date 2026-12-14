@@ -18,7 +18,7 @@ pub use crate::abi_gen_wave::{
     WavefrontTiledDispCb, zed_rt_wavefront_edit_distance, zed_rt_wavefront_grid_2d_run,
     zed_rt_wavefront_hyperplane_run, zed_rt_wavefront_stencil_1d_run,
     zed_rt_wavefront_tiled_2d_family_run, zed_rt_wavefront_tiled_2d_run,
-    zed_rt_wavefront_tiled_edit_distance,
+    zed_rt_wavefront_tiled_edit_distance, zed_rt_wf_affine_nd_run,
 };
 
 fn decode_retention(tag: u8, cap: u32) -> Option<FrameRetention> {

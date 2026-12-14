@@ -12,6 +12,9 @@ use crate::wavefront::{
 };
 use crate::word::Word;
 
+pub use crate::abi_gen_wave_affine::{
+    WF_AFFINE_FLAG_NO_THREADS, WF_AFFINE_FLAG_SIMD, WavefrontAffineStripCb, zed_rt_wf_affine_nd_run,
+};
 pub use crate::abi_gen_wave_family::{
     WF_FAM_A_IS_U8, WF_FAM_B_IS_U8, WF_FAM_HAS_A, WF_FAM_HAS_A_DEFAULT, WF_FAM_HAS_B,
     WF_FAM_HAS_B_DEFAULT, WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontCol0Cb,
@@ -50,7 +53,7 @@ unsafe impl Sync for SyncEnvPtr {}
 // SAFETY: Read-only pointer valid across the scoped synchronous wavefront call.
 unsafe impl Send for SyncEnvPtr {}
 
-fn with_optional_sched<R>(
+pub(crate) fn with_optional_sched<R>(
     workers: usize,
     f: impl FnOnce(Option<&HeartbeatScheduler>) -> R,
 ) -> Result<R, i64> {
