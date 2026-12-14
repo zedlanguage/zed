@@ -331,10 +331,11 @@ fn port_caps_path_and_proc_intersection_match_exact_semantics() -> TestRes {
             .collect()
     );
 
-    // Empty-string public path grant matches absolute paths cleanly without panic.
+    // Empty-string path grant fails closed and never grants root (`/`) access.
     let mut empty_grant = PortCaps::deny_all();
     empty_grant.read_paths.insert(String::new());
-    assert!(empty_grant.check_read_path("/any/path").is_ok());
+    assert!(empty_grant.check_read_path("/any/path").is_err());
+    assert!(empty_grant.check_read_path("").is_err());
 
     // ProcGrant intersection merges equal-executable runs without dropping multi-grant envs.
     let mut expected_procs = BTreeSet::new();
