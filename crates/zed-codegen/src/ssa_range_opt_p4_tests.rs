@@ -275,6 +275,35 @@ fn select_opt_covers_shift_scalar_reprs_and_rejection_guards() -> TestRes {
     b.set_region_results(r_f64, &[ps[3]])?;
     let (r_a, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(r_a, &[ps[4]])?;
+    let (r_a2, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(r_a2, &[ps[4]])?;
+    let _ = b.emit_gamma(root, ps[1], &[], &[r_shl, r_shr], &[i64_f(0, 100)], sp)?;
+    let _ = b.emit_gamma(root, ps[1], &[], &[r_bad, r_b], &[EdgeFact::unknown()], sp)?;
+    let _ = b.emit_gamma(
+        root,
+        ps[1],
+        &[],
+        &[r_f32, r_f64],
+        &[EdgeFact::unknown()],
+        sp,
+    )?;
+    let _ = b.emit_gamma(root, ps[1], &[], &[r_a, r_a2], &[fa], sp)?;
+    // Also exercise `try_emit_rotl32` (both operand orders + masked-left/right + rejection).
+    let fu32 = i64_f(0, 0xFFFF_FFFF);
+    let (_, cmask) = b.emit_const(
+        root,
+        ConstVal::Int(Int::from(0xFFFF_FFFF_i64)),
+        fu32.clone(),
+        sp,
+    )?;
+    let (_, ck7) = b.emit_const(root, ConstVal::Int(Int::from(7)), i64_f(7, 7), sp)?;
+    let (_, ck25) = b.emit_const(root, ConstVal::Int(Int::from(25)), i64_f(25, 25), sp)?;
+    let (_, shl7) = b.emit_prim(root, PrimOp::Shl, &[ps[0], ck7], fu32.clone(), sp)?;
+    let (_, shr25) = b.emit_prim(root, PrimOp::Shr, &[ps[0], ck25], fu32.clone(), sp)?;
+    let (_, m_r) = b.emit_prim(root, PrimOp::BitAnd, &[shl7, cmask], fu32.clone(), sp)?;
+    let (_, m_l) = b.emit_prim(root, PrimOp::BitAnd, &[cmask, shl7], fu32.clone(), sp)?;
+    let (_, m_bad) = b.emit_prim(root, PrimOp::BitAnd, &[shl7, ck7], fu32.clone(), sp)?;
+    let (_, shr7) = b.emit_prim(root, PrimOp::Shr, &[ps[0], ck7], fu32, sp)?;
     b.set_region_results(root, &[ps[0]])?;
     let zir = b.finish();
     let run = |fl: &mut FuncLowerCtx<'_, '_, ObjectModule>| {
@@ -289,6 +318,12 @@ fn select_opt_covers_shift_scalar_reprs_and_rejection_guards() -> TestRes {
         fl.set_val(ps[2], SsaVal::F32(vf32));
         fl.set_val(ps[3], SsaVal::F64(vf64));
         fl.set_val(ps[4], SsaVal::Atom(vi));
+        let no_e = NodeOptInfo::default();
+        assert!(i64_opt(fl, PrimOp::BitOr, &[m_r, shr25], vi, vi, no_e).is_some());
+        assert!(i64_opt(fl, PrimOp::BitOr, &[shr25, m_l], vi, vi, no_e).is_some());
+        assert!(i64_opt(fl, PrimOp::BitOr, &[m_bad, shr25], vi, vi, no_e).is_none());
+        assert!(i64_opt(fl, PrimOp::BitOr, &[m_r, shr7], vi, vi, no_e).is_none());
+        assert!(i64_opt(fl, PrimOp::BitOr, &[m_r, shl7], vi, vi, no_e).is_none());
         assert!(matches!(
             select_opt(fl, cond, r_shl, r_shr, &[], ValRepr::UnboxedI64),
             Ok(Some(SsaVal::I64(_)))
