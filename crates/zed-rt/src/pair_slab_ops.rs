@@ -222,5 +222,25 @@ mod tests {
         }
         assert!(heap.dec_rc_niched_pair(raw).is_ok());
         assert_eq!(heap.live_objects(), 0);
+        // Exercise alloc, reuse (unique/shared/sentinel), get (0/1/oob/sentinel), and iterative teardown.
+        assert!(heap.niched_pair_get(0, 0).is_err());
+        assert!(heap.inc_rc_niched_pair(0).is_ok());
+        assert!(heap.dec_rc_niched_pair(0).is_ok());
+        let l = heap.alloc_niched_pair(0, 0).expect("l");
+        let r = heap.alloc_niched_pair(0, 0).expect("r");
+        let root = heap.alloc_niched_pair(l, r).expect("root");
+        assert_eq!(heap.niched_pair_get(root, 0).expect("g0"), l);
+        assert_eq!(heap.niched_pair_get(root, 1).expect("g1"), r);
+        assert!(heap.niched_pair_get(root, 2).is_err());
+        let reused = heap.reuse_niched_pair(root, 0, 0).expect("reuse uniq");
+        assert_eq!(reused, root);
+        heap.inc_rc_niched_pair(reused).expect("inc");
+        let fresh = heap.reuse_niched_pair(reused, 0, 0).expect("reuse shared");
+        assert_ne!(fresh, reused);
+        let from_sent = heap.reuse_niched_pair(0, 0, 0).expect("reuse sentinel");
+        heap.dec_rc_niched_pair(reused).expect("dec reused");
+        heap.dec_rc_niched_pair(fresh).expect("dec fresh");
+        heap.dec_rc_niched_pair(from_sent).expect("dec sent");
+        assert_eq!(heap.live_objects(), 0);
     }
 }

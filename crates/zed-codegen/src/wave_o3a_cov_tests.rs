@@ -428,8 +428,52 @@ fn ssa_niche_pair_and_coll_pair_edge_lowering_paths() {
             sp,
         )
         .expect("pair_reused");
-    let _ = (is_any, is_other, is_cancel, is_int, is_bare, slow_get);
-    b.set_region_results(root, &[pair_reused]).expect("res");
+    let (_, o1) = b
+        .emit_prim(
+            root,
+            PrimOp::Or,
+            &[is_any, is_other],
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )
+        .expect("o1");
+    let (_, o2) = b
+        .emit_prim(
+            root,
+            PrimOp::Or,
+            &[o1, is_cancel],
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )
+        .expect("o2");
+    let (_, o3) = b
+        .emit_prim(
+            root,
+            PrimOp::Or,
+            &[o2, is_int],
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )
+        .expect("o3");
+    let (_, o4) = b
+        .emit_prim(
+            root,
+            PrimOp::Or,
+            &[o3, is_bare],
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )
+        .expect("o4");
+    let (_, out_tup) = b
+        .emit_prim(
+            root,
+            PrimOp::TupleMake,
+            &[o4, slow_get, pair_reused],
+            EdgeFact::typed(ZirType::Unknown),
+            sp,
+        )
+        .expect("out_tup");
+    b.set_region_results(root, &[out_tup]).expect("res");
     let zir = b.finish();
     let rc = plan_module_rc(&zir).expect("rc");
     let opt = analyze_module_opts(&zir, &rc, true);
