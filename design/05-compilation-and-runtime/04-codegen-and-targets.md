@@ -363,7 +363,7 @@ Compiler optimization passes can accidentally convert branchless IR back into co
 
 ### 7.2 `libzed.sys.arch` Modular Directory Layout and `S0` Target Selection
 
-All OS-specific and ISA-specific runtime primitives live in **`libzed.sys.arch`**, cleanly factored along two orthogonal axes (`arch/os/` and `arch/isa/`) and selected at stratum `S0` via Universal Partial Evaluation over `TargetSpec` / `BuildEnv` ([07-reactivity-and-staging-theory.md §1.1](./07-reactivity-and-staging-theory.md#11-universal-partial-evaluation-across-every-layer-of-zed)). Because every module is ordinary type-checked Zed (zero `#ifdef` / `#[cfg]` token deletion), **every OS and ISA adapter is type-checked on every build** and non-selected target branches are erased cleanly by `S0` PE + interprocedural tree-shaking (`0` dead bytes emitted).
+All OS-specific and ISA-specific runtime primitives live in **`libzed.sys.arch`** (paired with the in-repo compiler-stdlib PE adapter mirror in **`zed/lib/arch/`**: `target.zed`, `linux.zed`, `macos.zed`, `windows.zed`, `wasi.zed`, `ffi_bridge.zed`, and `arch_test.zed`), cleanly factored along two orthogonal axes (`arch/os/` and `arch/isa/`) and selected at stratum `S0` via Universal Partial Evaluation over `TargetSpec` / `BuildEnv` ([07-reactivity-and-staging-theory.md §1.1](./07-reactivity-and-staging-theory.md#11-universal-partial-evaluation-across-every-layer-of-zed)). Because every module is ordinary type-checked Zed (zero `#ifdef` / `#[cfg]` token deletion), **every OS and ISA adapter is type-checked on every build** and non-selected target branches are erased cleanly by `S0` PE + interprocedural tree-shaking (`0` dead bytes emitted).
 
 ```text
 libzed/src/sys/arch/
