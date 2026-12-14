@@ -34,7 +34,7 @@ fn mk_ctx<'a>(
         i_val,
         j_val,
         prev_row,
-        cur_row: None,
+        cur_row: prev_row,
         base_params,
         a_seq: None,
         b_seq: None,
