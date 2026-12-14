@@ -49,6 +49,8 @@ pub(super) struct CryptoScan {
     pub(super) bind_rhss: Vec<(DefId, ExprId)>,
     pub(super) loop_defs: FastHashSet<DefId>,
     pub(super) ct_candidates: Vec<(ExprId, ExprId)>,
+    pub(super) struct_field_tids: FastHashMap<DefId, Vec<zed_syntax::ast::TypeId>>,
+    pub(super) init_defs_by_name: FastHashMap<String, Vec<DefId>>,
 }
 
 impl CryptoScan {
@@ -61,6 +63,8 @@ impl CryptoScan {
             bind_rhss: Vec::new(),
             loop_defs: FastHashSet::default(),
             ct_candidates: Vec::new(),
+            struct_field_tids: FastHashMap::default(),
+            init_defs_by_name: FastHashMap::default(),
         }
     }
 }
@@ -161,6 +165,7 @@ fn collect_cryptosafe_and_secrets(
     top_decls: &[DeclId],
     scan: &mut CryptoScan,
 ) {
+    super::cryptosafe_bind::index_struct_field_types(ctx, top_decls, scan);
     let mut decl_work: Vec<(DeclId, bool)> = top_decls.iter().rev().map(|&d| (d, false)).collect();
     let mut expr_work: Vec<(ExprId, bool)> = Vec::new();
     let mut kids: Vec<ExprId> = Vec::new();
@@ -217,7 +222,7 @@ fn scan_decl_crypto(
             ..
         } => {
             if let Some(rt) = ret_ty
-                && ast_type_has_secret(ctx.ast, *rt, ctx.interner)
+                && ast_type_has_secret(ctx, *rt, scan)
                 && let Some(def_id) = ctx.resolved.decl_def(did)
             {
                 scan.secret_defs.insert(def_id);
@@ -226,7 +231,7 @@ fn scan_decl_crypto(
             expr_work.push((*body, in_cs));
         }
         Decl::Signature { ty, .. } => {
-            if ast_type_has_secret(ctx.ast, *ty, ctx.interner)
+            if ast_type_has_secret(ctx, *ty, scan)
                 && let Some(def_id) = ctx.resolved.decl_def(did)
             {
                 scan.secret_defs.insert(def_id);

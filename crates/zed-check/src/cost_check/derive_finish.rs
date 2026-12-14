@@ -9,7 +9,7 @@ use zed_syntax::ast::{AstArena, BinOp, BindTarget, Decl, ExprId, Stmt, StmtId};
 
 use super::annot::SizeScope;
 use super::derive::{Frame, WalkState};
-use super::derive_call::{finish_call, finish_infix, finish_method};
+use super::derive_call::{finish_call, finish_field_call, finish_infix, finish_method};
 use super::derive_size::{DerivedCost, size_expr_of};
 use super::expr::CostExpr;
 
@@ -349,6 +349,7 @@ pub(super) fn step_compound_finish(ws: &mut WalkState<'_>, frame: Frame) {
         } => finish_for(&mut ws.vals, gen_count, has_guard, trip, exact_const_trip),
         Frame::FinishCall { call_eid } => finish_call(ws, call_eid),
         Frame::FinishInfix { call_eid, lhs, rhs } => finish_infix(ws, call_eid, lhs, rhs),
+        Frame::FinishFieldCall { call_eid, receiver } => finish_field_call(ws, call_eid, receiver),
         Frame::FinishMethod {
             call_eid,
             recv_size,

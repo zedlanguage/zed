@@ -30,9 +30,11 @@ import span.types.{Span, span_synthetic};
 
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
 
-import syntax.ast.expr.{ExprBlock, ExprCall, ExprMatch};
+import syntax.ast.expr.{ExprBlock, ExprCall, ExprMatch, ForGen};
 
 import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.gen_keys.{InitTarget};
 
 import syntax.ast.ids.{DeclId, ExprId};
 
@@ -216,7 +218,11 @@ step_visit_block(
       #expr(e) -> (s.push(#visit(expr: e, in_tail: false)), o),
       #while(e) -> (s.push(#visit(expr: e, in_tail: false)), o),
       #until(e) -> (s.push(#visit(expr: e, in_tail: false)), o),
-      #initial(ini) -> (s.push(#visit(expr: ini.value, in_tail: false)), o),
+      #initial(ini) -> {
+        ns = init_target_names(ini.target);
+        s1 = if ns.len > 0 then s.push(#shadowSyms(ns)) else s;
+        (s1.push(#visit(expr: ini.value, in_tail: false)), o)
+      },
       #push(p) -> (s.push(#visit(expr: p.value, in_tail: false)), o),
       #decl(raw_d) -> {
         unw = unwrap_local_decl_annots(ast, it, raw_d);
@@ -379,29 +385,11 @@ step_visit_other(
         .push(#restore(g_len: gl, l_len: ll, sh_len: shl))
         .push(#exitLoop)
         .push(#visit(expr: lp.body, in_tail: false));
-      s2: [WalkOp] = match lp.step_var { #none -> s1, tv -> s1.push(#shadowSyms([tv])) };
+      lsh = collect_loop_shadow_names(ast, lp.body, lp.step_var);
+      s2: [WalkOp] = if lsh.len > 0 then s1.push(#shadowSyms(lsh)) else s1;
       (s2.push(#enterLoop), o1)
     },
-    #for(fe) -> {
-      o1 = ws.out with {
-        for_exprs = ws.out.for_exprs.push(eid),
-        has_fuel_op_in_closure = ws.out.has_fuel_op_in_closure || ws.lam_depth > 0,
-        has_heap_alloc = true,
-      };
-      s1 = rest
-        .push(#restore(g_len: gl, l_len: ll, sh_len: shl))
-        .push(#exitLoop)
-        .push(#visit(expr: fe.body, in_tail: false));
-      s2 = match fe.guard { #none -> s1, g -> s1.push(#visit(expr: g, in_tail: false)) };
-      s3 = loop {
-        initial i = fe.gens.len - 1;
-        initial .s = s2;
-        while i >= 0;
-        s' = match fe.gens[i] { #outOfBounds -> s, g -> s.push(#visit(expr: g.iter, in_tail: false)) };
-        i' = i - 1;
-      }.s;
-      (s3.push(#enterLoop), o1)
-    },
+    #for(fe) -> step_visit_for(ws, rest, eid, fe.gens, fe.guard, fe.body, gl, ll, shl),
     #lambda(lm) -> (
       rest
         .push(#restore(g_len: gl, l_len: ll, sh_len: shl))
@@ -424,4 +412,67 @@ step_visit_other(
     #remap(r) -> (push_non_tail_rev(rest, remap_child_exprs(r)), ws.out),
     _ -> (rest, ws.out),
   }
+}
+
+/// Collects symbol names bound by an `initial` statement target.
+local init_target_names(target: InitTarget) -> [SymId] = match target {
+  #typed(t) -> [t.name],
+  #names(ns) -> ns,
+  #indexed(ix) -> [ix.name],
+  #frameBoundary(_) -> [],
+};
+
+/// Collects `step_var` and all `initial` target names declared in loop [body].
+local collect_loop_shadow_names(ast: AstArena, body: ExprId, step_var: SymId | #none) -> [SymId] {
+  base: [SymId] = match step_var { #none -> [], tv -> [tv] };
+  match arena_expr(ast, body) {
+    #block(b) -> loop i {
+      initial .acc = base;
+      while i < b.stmts.len;
+      acc' = match arena_stmt(ast, b.stmts[i] else #outOfBounds -> -1) {
+        #initial(ini) -> acc ++ init_target_names(ini.target),
+        _ -> acc,
+      };
+    }.acc,
+    _ -> base,
+  }
+}
+
+/// Steps a `#for` comprehension expression, shadowing generator binders before the guard and body.
+local step_visit_for(
+  ws: WalkState,
+  rest: [WalkOp],
+  eid: ExprId,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  gl: int,
+  ll: int,
+  shl: int,
+) -> ([WalkOp], FnBodyAnalysis) {
+  o1 = ws.out with {
+    for_exprs = ws.out.for_exprs.push(eid),
+    has_fuel_op_in_closure = ws.out.has_fuel_op_in_closure || ws.lam_depth > 0,
+    has_heap_alloc = true,
+  };
+  s1 = rest
+    .push(#restore(g_len: gl, l_len: ll, sh_len: shl))
+    .push(#exitLoop)
+    .push(#visit(expr: body, in_tail: false));
+  s2 = match guard { #none -> s1, g -> s1.push(#visit(expr: g, in_tail: false)) };
+  s3 = loop {
+    initial i = gens.len - 1;
+    initial .s = s2;
+    while i >= 0;
+    s' = match gens[i] {
+      #outOfBounds -> s,
+      g -> {
+        ns = collect_bind_names(g.binders);
+        sb = if ns.len > 0 then s.push(#shadowSyms(ns)) else s;
+        sb.push(#visit(expr: g.iter, in_tail: false))
+      },
+    };
+    i' = i - 1;
+  }.s;
+  (s3.push(#enterLoop), o1)
 }

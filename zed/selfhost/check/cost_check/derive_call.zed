@@ -10,7 +10,7 @@ import check.cost_check.expr.{COST_U64_MAX, CostExpr, SizeVar, cost_constant};
 
 import check.cost_check.expr_ops.{cost_add, cost_substitute, cost_substitute_lower};
 
-import intern.interner.{StringInterner, SymId};
+import intern.interner.{StringInterner, SymId, interner_resolve};
 
 import syntax.ast.{AstArena};
 
@@ -122,10 +122,26 @@ substitute_callee_cost(
   )
 }
 
+/// Closed allowlist of pure `O(1)` prelude builtins.
+local is_o1_prelude_builtin(name: Utf8String) -> bool = name == "abs"
+  || name == "min"
+  || name == "max"
+  || name == "len"
+  || name == "round"
+  || name == "floor"
+  || name == "ceil"
+  || name == "trunc"
+  || name == "int"
+  || name == "f64"
+  || name == "f32"
+  || name == "shr"
+  || name == "shl";
+
 /// Evaluates call-site cost combining evaluated argument costs with callee substitution.
 combine_direct_call(
   ast: AstArena,
   it: StringInterner,
+  callee_sym: SymId,
   callee_opt: CalleeSummary | #none,
   args: [CallArg],
   args_cost: DerivedCost,
@@ -134,7 +150,12 @@ combine_direct_call(
 ) -> DerivedCost {
   if is_self { dc_seq(args_cost, dc_const_one()) } else {
     match callee_opt {
-      #none -> dc_seq(args_cost, dc_const_one()),
+      #none -> {
+        cname = match interner_resolve(it, callee_sym) { #none -> "", n -> n };
+        if is_o1_prelude_builtin(cname) { dc_seq(args_cost, dc_const_one()) } else {
+          dc_seq(args_cost, dc_unbounded())
+        }
+      },
       cal -> dc_seq(args_cost, substitute_callee_cost(ast, it, cal, args, scope)),
     }
   }

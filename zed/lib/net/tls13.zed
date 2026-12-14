@@ -70,6 +70,7 @@ tls_record_nonce(iv12: [int], seq: int) -> [int] | #tlsSeqOverflow {
 }
 
 /// Seals an inner plaintext and authenticates its exact outer header.
+@cryptosafe
 tls_seal_padded(
   st: TlsSession,
   cap: TlsNetCap,
@@ -106,6 +107,7 @@ tls_seal_padded(
 }
 
 /// Seals an unpadded record. The one-byte descriptor selects the inner content type.
+@cryptosafe
 tls_seal(st: TlsSession, cap: TlsNetCap, key: [int], iv12: [int], descr: [int], pt: [int]) -> TlsSealed
   | #capabilityDenied
   | #tlsSeqOverflow
@@ -167,6 +169,7 @@ local record_unpack(inner: [int], kind: int, st: TlsSession) -> TlsOpened
 }
 
 /// Opens ciphertext after checking the capability, header, nonce and Poly1305 tag.
+@cryptosafe
 tls_open(st: TlsSession, cap: TlsNetCap, key: [int], iv12: [int], descr: [int], frame: [int]) -> TlsOpened
   | #capabilityDenied
   | #tlsTruncated
@@ -264,10 +267,12 @@ tls_decode_record(cap: TlsNetCap, frame: [int]) -> TlsRecord
 }
 
 /// Expands an HKDF-SHA256 pseudorandom key.
+@cryptosafe
 tls_hkdf_expand(prk: [int], info: [int], n: int) -> [int] = hkdf_expand(prk, info, n)
   else #invalidLength -> [];
 
 /// Derives one direction's application traffic secret through the server Finished.
+@cryptosafe
 tls_application_secret(hs: [int], transcript: [int], server: bool) -> [int] = tls_derive_secret(
   hkdf_extract(tls_derive_secret(hs, [100, 101, 114, 105, 118, 101, 100], []), for _i in 0..<32 { 0 }),
   [if server then 115 else 99, 32, 97, 112, 32, 116, 114, 97, 102, 102, 105, 99],
@@ -275,12 +280,15 @@ tls_application_secret(hs: [int], transcript: [int], server: bool) -> [int] = tl
 );
 
 /// Derives a ChaCha20 write key.
+@cryptosafe
 tls_write_key(secret: [int]) -> [int] = tls_expand_label(secret, [107, 101, 121], [], 32);
 
 /// Derives the static traffic IV.
+@cryptosafe
 tls_write_iv(secret: [int]) -> [int] = tls_expand_label(secret, [105, 118], [], 12);
 
 /// RFC 8446 §7.1 HKDF-Expand-Label(Secret, Label, Context, Length).
+@cryptosafe
 tls_expand_label(secret: [int], label: [int], context: [int], out_len: int) -> [int] {
   if !(label.len() is int[1..=249]) || context.len() > 255 || !(out_len is int[1..=8160]) { [] } else {
     pre = [bitAnd(shr(out_len, 8), 0xFF), bitAnd(out_len, 0xFF), 6 + label.len(), 116, 108, 115, 49, 51, 32];
@@ -292,6 +300,7 @@ tls_expand_label(secret: [int], label: [int], context: [int], out_len: int) -> [
 }
 
 /// Derives a traffic secret using the hash of the supplied messages.
+@cryptosafe
 tls_derive_secret(s: [int], lbl: [int], msg: [int]) -> [int] = tls_expand_label(
   s,
   lbl,

@@ -27,7 +27,6 @@ enum RecKind {
     Dec,
     Halve,
 }
-
 fn res_contains_def(resolved: &ResolvedUnit, eid: ExprId, target: DefId) -> bool {
     match resolved.expr_resolution(eid) {
         Some(Resolution::Single(d)) => *d == target,
@@ -38,7 +37,6 @@ fn res_contains_def(resolved: &ResolvedUnit, eid: ExprId, target: DefId) -> bool
         _ => false,
     }
 }
-
 fn collect_self_calls<'a>(
     ast: &'a AstArena,
     body: ExprId,
@@ -83,27 +81,29 @@ fn collect_self_calls<'a>(
                 stack.push((*rhs, in_loop));
                 stack.push((*lhs, in_loop));
             }
-            Expr::Name(_) => {
-                if res_contains_def(resolved, eid, self_def) {
+            Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. } => {
+                let uq = matches!(
+                    resolved.expr_resolution(*receiver),
+                    Some(Resolution::UnitQual(_))
+                );
+                if !uq && res_contains_def(resolved, eid, self_def) {
                     return SelfCalls::Unbounded;
                 }
+                stack.push((*receiver, in_loop));
+            }
+            Expr::Name(_) if res_contains_def(resolved, eid, self_def) => {
+                return SelfCalls::Unbounded;
             }
             Expr::For { gens, guard, body } => {
                 stack.push((*body, true));
-                if let Some(g) = guard {
-                    stack.push((*g, true));
-                }
-                for g in gens {
-                    stack.push((g.iter, in_loop));
-                }
+                stack.extend(guard.iter().map(|&g| (g, true)));
+                stack.extend(gens.iter().map(|g| (g.iter, in_loop)));
             }
             Expr::Loop { body, .. } | Expr::Lambda { body, .. } => stack.push((*body, true)),
             other => {
                 scratch.clear();
                 push_expr_children(ast, other, &mut scratch);
-                for c in scratch.drain(..) {
-                    stack.push((c, in_loop));
-                }
+                stack.extend(scratch.drain(..).map(|c| (c, in_loop)));
             }
         }
     }
@@ -113,7 +113,6 @@ fn collect_self_calls<'a>(
         SelfCalls::Direct(direct)
     }
 }
-
 /// Classifies direct self-recursion patterns and lifts single-step body cost into closed form.
 pub(super) fn lift_self_recursion(
     ast: &AstArena,
@@ -173,7 +172,6 @@ const fn size_var_param(sv: SizeVar) -> u16 {
         | SizeVar::FieldSize(p, _) => p,
     }
 }
-
 fn collect_cost_size_vars(expr: &CostExpr, out: &mut Vec<SizeVar>) {
     let CostExpr::Sum(terms) = expr else {
         return;
@@ -193,7 +191,6 @@ enum NonIncArg {
     Const(u64),
     Growing,
 }
-
 fn classify_self_args(
     ast: &AstArena,
     interner: &Interner,
@@ -249,7 +246,6 @@ fn classify_self_args(
     }
     None
 }
-
 fn check_other_referenced_params(
     ast: &AstArena,
     interner: &Interner,
@@ -306,7 +302,6 @@ fn check_other_referenced_params(
         Some(Vec::new())
     }
 }
-
 fn solve_recurrence(
     k: usize,
     classified: Option<(SizeVar, RecKind)>,
@@ -347,7 +342,6 @@ fn solve_recurrence(
         _ => (CostExpr::Unbounded, CostExpr::Unbounded),
     }
 }
-
 fn solve_binary_halve_recurrence(
     sv: SizeVar,
     ts: &[CostTerm],
