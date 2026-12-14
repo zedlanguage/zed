@@ -76,7 +76,8 @@ fn build_select_module(it: &mut Interner) -> BuildRes<ZirModule> {
     let (_, seven) = b.emit_const(r, ConstVal::Int(Int::from(7)), const_f(7), sp())?;
     let (_, nine) = b.emit_const(r, ConstVal::Int(Int::from(9)), const_f(9), sp())?;
     let m4 = pick(&mut b, r, PrimOp::Lt, (a, seven), seven, a, false)?;
-    let m5 = pick(&mut b, r, PrimOp::Lt, (seven, nine), nine, seven, false)?;
+    // Dynamic predicate with two inline-I64 arms -> `emit_both_inline_int` returns `None`.
+    let m5 = pick(&mut b, r, PrimOp::Lt, (a, bv), nine, seven, false)?;
     let mut acc = m1;
     for v in [d, g, m4, m5] {
         acc = b.emit_prim(r, PrimOp::Add, &[acc, v], mixed_f(), sp())?.1;
@@ -88,7 +89,8 @@ fn build_select_module(it: &mut Interner) -> BuildRes<ZirModule> {
 fn expected(a: i64, bv: i64) -> i128 {
     let (a, bv, k) = (i128::from(a), i128::from(bv), 1i128 << K_SHIFT);
     let g = if a > bv { a + 1 } else { bv };
-    a.min(bv) + ((a * k).min(bv * k) - bv * k) + g + a.min(7) + 7
+    let m5 = if a < bv { 7 } else { 9 };
+    a.min(bv) + ((a * k).min(bv * k) - bv * k) + g + a.min(7) + m5
 }
 
 #[test]
@@ -190,6 +192,11 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
         share: &share,
     };
     assert!(super::passthrough_arm(actx, mbf, [a, bv]).is_none());
+    assert!(super::passthrough_arm(actx, RegionId(99_999), [a, bv]).is_none());
+    assert!(super::boxed_int_select_arms(actx, RegionId(99_999), bf).is_none());
+    assert!(super::boxed_int_select_arms(actx, bf, RegionId(99_999)).is_none());
+    assert!(super::boxed_int_select_arms(actx, mbf, bt).is_none());
+    assert!(super::boxed_int_select_arms(actx, bf, mbt).is_none());
     let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let (aw, bw) = (OwnedWord::int(4), OwnedWord::int(9));

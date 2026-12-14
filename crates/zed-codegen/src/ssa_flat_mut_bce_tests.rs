@@ -298,3 +298,129 @@ fn collect_flat_accesses_walks_else_gamma_and_theta_bodies() -> TestRes {
     assert!(collect_flat_accesses(&m, RegionId(99_999)).is_empty());
     Ok(())
 }
+
+/// `ElseHandle(ArraySet(arr, idx, val)) else _ -> arr` with bounded `FlatElemSsa::I64` `val`.
+fn else_set(
+    b: &mut ModuleBuilder,
+    it: &mut Interner,
+    region: RegionId,
+    arr: ValueId,
+    idx: ValueId,
+    val: ValueId,
+) -> BuildRes<ValueId> {
+    let val_f = int_f(0, 1_100);
+    let (eb, ebp) = b.create_region(
+        RegionKind::ElseBody,
+        &[ps(&arr_f()), ps(&int_f(0, 21)), ps(&val_f)],
+    )?;
+    let (_, s) = b.emit_prim(
+        eb,
+        PrimOp::ArraySet,
+        &[ebp[0], ebp[1], ebp[2]],
+        arr_f(),
+        sp(),
+    )?;
+    b.set_region_results(eb, &[s])?;
+    let atom_f = EdgeFact::typed(ZirType::Atom(None));
+    let mut handler = || -> BuildRes<RegionId> {
+        let (h, hp) = b.create_region(
+            RegionKind::ElseHandler,
+            &[ps(&atom_f), ps(&arr_f()), ps(&int_f(0, 21)), ps(&val_f)],
+        )?;
+        b.set_region_results(h, &[hp[1]])?;
+        Ok(h)
+    };
+    let (ea, ed) = (handler()?, handler()?);
+    let arm = ElseArm {
+        atom: it.intern("outOfBounds"),
+        handler: ea,
+    };
+    let outs = b.emit_else_handle(
+        region,
+        eb,
+        &[arm],
+        Some(ed),
+        &[arr, idx, val],
+        &[arr_f()],
+        sp(),
+    )?;
+    Ok(outs.1[0])
+}
+
+/// Covers `ElseHandle(ArraySet)` under hoisted mut-flat BCE (`ssa_flat_else.rs:344-352`)
+/// plus non-hoisted read-only array, outer-hoisted array in nested loop, non-affine index,
+/// and non-invariant bound (`ssa_flat_mut_bce.rs:217,223,226,229`).
+#[test]
+fn bce_handles_else_set_nested_outer_non_affine_and_non_invariant_bound() -> TestRes {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let j_f = int_f(0, 20);
+    let (fid, r, fp) = b.begin_function(it.intern("bce_ext"), &[ps(&j_f)], true, sp())?;
+    b.set_entry(fid);
+    let n = fp[0];
+    let mut ro_elems = Vec::with_capacity(ARR_LEN);
+    let mut a_elems = Vec::with_capacity(ARR_LEN);
+    for k in 0..ARR_LEN {
+        ro_elems.push(konst(&mut b, r, i64::try_from(k)? + 1)?);
+        a_elems.push(konst(&mut b, r, 0)?);
+    }
+    let (_, ro) = b.emit_prim(r, PrimOp::ArrayMake, &ro_elems, arr_f(), sp())?;
+    let (_, a0) = b.emit_prim(r, PrimOp::ArrayMake, &a_elems, arr_f(), sp())?;
+    let z0 = konst(&mut b, r, 0)?;
+    let two = konst(&mut b, r, 2)?;
+    let (otb, otp) = b.create_region(RegionKind::ThetaBody, &[ps(&j_f), ps(&arr_f())])?;
+    let o_one = konst(&mut b, otb, 1)?;
+    let mut b_elems = Vec::with_capacity(ARR_LEN);
+    for _ in 0..ARR_LEN {
+        b_elems.push(konst(&mut b, otb, 0)?);
+    }
+    let (_, b0) = b.emit_prim(otb, PrimOp::ArrayMake, &b_elems, arr_f(), sp())?;
+    let (itb, itp) = b.create_region(RegionKind::ThetaBody, &[ps(&j_f), ps(&arr_f())])?;
+    let i_one = konst(&mut b, itb, 1)?;
+    let i_two = konst(&mut b, itb, 2)?;
+    let (_, j2) = b.emit_prim(itb, PrimOp::Mul, &[itp[0], i_two], int_f(0, 40), sp())?;
+    let g_ro = else_get(&mut b, &mut it, itb, ro, itp[0])?;
+    let g_a = else_get(&mut b, &mut it, itb, otp[1], itp[0])?;
+    let g_b = else_get(&mut b, &mut it, itb, itp[1], j2)?;
+    let (_, s1) = b.emit_prim(itb, PrimOp::Add, &[g_ro, g_a], int_f(0, 1_100), sp())?;
+    let (_, s2) = b.emit_prim(itb, PrimOp::Add, &[s1, g_b], int_f(0, 1_100), sp())?;
+    let b_next = else_set(&mut b, &mut it, itb, itp[1], itp[0], s2)?;
+    let (_, j_next) = b.emit_prim(itb, PrimOp::Add, &[itp[0], i_one], int_f(0, 21), sp())?;
+    let (_, j_go) = b.emit_prim(itb, PrimOp::Lt, &[j_next, n], bool_f(), sp())?;
+    b.set_region_results(itb, &[j_go, j_next, b_next])?;
+    let (_, inner_out) = b.emit_theta(otb, itb, &[z0, b0], &[j_f.clone(), arr_f()], sp())?;
+    let (_, i_next) = b.emit_prim(otb, PrimOp::Add, &[otp[0], o_one], int_f(0, 21), sp())?;
+    let (_, i_go) = b.emit_prim(otb, PrimOp::Lt, &[i_next, two], bool_f(), sp())?;
+    b.set_region_results(otb, &[i_go, i_next, inner_out[1]])?;
+    let (_, outer_out) = b.emit_theta(r, otb, &[z0, a0], &[j_f.clone(), arr_f()], sp())?;
+    let (dtb, dtp) = b.create_region(RegionKind::ThetaBody, &[ps(&j_f), ps(&j_f), ps(&arr_f())])?;
+    let d_one = konst(&mut b, dtb, 1)?;
+    let g_c = else_get(&mut b, &mut it, dtb, dtp[2], dtp[0])?;
+    let (_, g_inc) = b.emit_prim(dtb, PrimOp::Add, &[g_c, d_one], int_f(0, 1_100), sp())?;
+    let c_next = else_set(&mut b, &mut it, dtb, dtp[2], dtp[0], g_inc)?;
+    let (_, k_next) = b.emit_prim(dtb, PrimOp::Add, &[dtp[0], d_one], int_f(0, 21), sp())?;
+    let (_, lim_next) = b.emit_prim(dtb, PrimOp::Sub, &[dtp[1], d_one], int_f(-1, 20), sp())?;
+    let (_, k_go) = b.emit_prim(dtb, PrimOp::Lt, &[k_next, dtp[1]], bool_f(), sp())?;
+    b.set_region_results(dtb, &[k_go, k_next, lim_next, c_next])?;
+    let (_, dyn_out) = b.emit_theta(
+        r,
+        dtb,
+        &[z0, n, outer_out[1]],
+        &[j_f.clone(), j_f, arr_f()],
+        sp(),
+    )?;
+    let ans = else_get(&mut b, &mut it, r, dyn_out[2], z0)?;
+    b.set_region_results(r, &[ans])?;
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let nw = OwnedWord::int(4);
+    let out = jit.call_by_name_owned(it.intern("bce_ext"), &mut ctx, &[&nw])?;
+    assert_eq!(out.as_int(), Some(3));
+    for w in [out, nw] {
+        let _ = ctx.heap.release(w);
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
+}
