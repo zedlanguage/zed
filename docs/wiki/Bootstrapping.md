@@ -218,16 +218,17 @@ On bare-metal Linux hosts with hardware performance monitoring counters exposed,
 
 ## 4. Bootstrapping from Scratch via the Retired Rust Genesis Compiler (`rust-bootstrap-v0.1`)
 
-Compiled executables are **never** committed to Git history. Once the Rust bootstrap host (`crates/`) is retired from `main`, the complete Rust genesis compiler (`stage0`) remains permanently preserved in [`ZedPL/zedc`](https://github.com/ZedPL/zedc) at the immutable tag **`rust-bootstrap-v0.1`**, allowing anyone to audit and reproduce the entire self-hosted `zed0` chain from readable Rust and C99 source code without trusting any prebuilt binary.
+Compiled executables are **never** committed to Git history. Once the Rust bootstrap host (`crates/`) is retired from `main`, the complete Rust genesis compiler (`stage0`) remains permanently preserved in [`ZedPL/zedc`](https://github.com/ZedPL/zedc) at the immutable tag **`rust-bootstrap-v0.1`** (and the initial sealed self-hosted compiler chain at **`zed0-v0.1`**), allowing anyone to audit and reproduce the entire self-hosted `zed0` chain from readable Rust and C99 source code without trusting any prebuilt binary.
 
-> **Bootstrap Tag & Commit Placeholder (`v0.0.1` Cut):**
-> - **Genesis Rust Tag:** `rust-bootstrap-v0.1` — `[PLACEHOLDER: update to exact final rust-bootstrap-v0.1 tag commit SHA once cut for v0.0.1; current pre-cut anchor: 96d04e55267b5d28ba0c5eeb716d9fdf40fb6660]`
-> - **Initial Self-Hosted Seal Tag:** `zed0-v0.1` — `[PLACEHOLDER: update to exact final zed0-v0.1 tag commit SHA once cut for v0.0.1; current pre-cut anchor: 96d04e55267b5d28ba0c5eeb716d9fdf40fb6660]`
+| Anchor Tag | Role |
+| --- | --- |
+| `rust-bootstrap-v0.1` | Retired Rust bootstrap compiler (`stage0` / `zedc-Rust`) — update the single `RUST_BOOTSTRAP_SHA` line below to the final `rust-bootstrap-v0.1` commit hash at retirement |
+| `zed0-v0.1` | Initial sealed self-hosted `stage2 == stage3` Wheeler-DDC compiler chain |
 
-| Anchor Tag | Pinned Commit Hash | Role |
-| --- | --- | --- |
-| `rust-bootstrap-v0.1` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` *(placeholder: update to final `rust-bootstrap-v0.1` commit hash once cut)* | Retired Rust bootstrap compiler (`stage0` / `zedc-Rust`) |
-| `zed0-v0.1` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` *(placeholder: update to final `zed0-v0.1` commit hash once cut)* | Initial sealed self-hosted `stage2 == stage3` Wheeler-DDC compiler chain |
+```bash
+# Single pinned genesis commit line (update this SHA line when cutting final `rust-bootstrap-v0.1`)
+RUST_BOOTSTRAP_SHA=96d04e55267b5d28ba0c5eeb716d9fdf40fb6660
+```
 
 ### 4.1 Prerequisites & Checking Out `rust-bootstrap-v0.1`
 
@@ -240,12 +241,10 @@ git clone https://github.com/ZedPL/zedc.git
 git clone https://github.com/ZedPL/libzed.git
 cd zedc
 
-# Pull and check out the immutable retired Rust bootstrap tag
+# Pull and check out the immutable retired Rust bootstrap tag, then verify its commit SHA
 git fetch --tags origin
 git checkout rust-bootstrap-v0.1
-
-# Verify the exact commit SHA pinned for rust-bootstrap-v0.1 (update SHA once final tag is cut)
-git rev-parse HEAD
+test "$(git rev-parse HEAD)" = "$RUST_BOOTSTRAP_SHA"
 ```
 
 ### 4.2 Build `stage0` (`zedc-Rust`) & Audit Lean 4 Proof Kernel Soundness
@@ -260,7 +259,7 @@ build/cargo/release/zedc --version
 build/cargo/release/zedc info --json
 ```
 
-Verify formatting, strict acyclic crate DAG hygiene, and machine-checked Lean 4 certificate verifier soundness (`320` theorems, `150` `#print axioms` guards, `312` definitions, `0` `sorry`, `--trust=0`):
+Verify formatting, strict acyclic crate DAG hygiene, and machine-checked Lean 4 certificate verifier soundness (`374` verified kernel theorems, `186` `#print axioms` guards, `385` definitions, `0` `sorry`/`admit`, `--trust=0`):
 
 ```bash
 cargo fmt --all -- --check
