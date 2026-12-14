@@ -22,6 +22,8 @@ import stage1_driver.lower_box.{
 
 import stage1_driver.lower_call.{finish_call_emit, finish_field_access_full, finish_method_call_full};
 
+import stage1_driver.lower_closure.{lower_fnref_val};
+
 import stage1_driver.lower_frames.{
   AggVal,
   CallArgsFrame,
@@ -68,7 +70,13 @@ local step_call_args_next(ro: LowerRo, m: Machine, cf: CallArgsFrame) -> Machine
         lsym -> {
           nm = interner_resolve_or_empty(ro.it, lsym);
           match m.st.env.get(nm) {
-            #notFound -> err_check("unresolved punned argument `" ++ nm ++ "`"),
+            #notFound -> match ro.mod_env.fn_by_name.get(nm) {
+              #notFound -> err_check("unresolved punned argument `" ++ nm ++ "`"),
+              fidx -> match lower_fnref_val(ro, m, fidx) {
+                #err(e) -> #err(e),
+                m1 -> m1 with { frames = m1.frames.push(#callPush(cf with { idx = cf.idx + 1 })) },
+              },
+            },
             lv -> m with {
               frames = m.frames.push(
                 #callArgs(cf with { idx = cf.idx + 1, acc_vals = cf.acc_vals.push(lv) }),

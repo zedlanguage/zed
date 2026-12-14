@@ -30,6 +30,8 @@ import stage1_driver.lower_box.{
   val_type_of,
 };
 
+import stage1_driver.lower_surface.{lower_map_index, try_lower_arr_surface_prop, try_lower_str_surface_prop};
+
 import stage1_driver.lower_frames.{AggVal, Emit, LowerRo, LowerVal};
 
 import stage1_driver.lower_util.{expect_int_vreg};
@@ -218,32 +220,31 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
       },
       _ -> err_check("field access `" ++ fnm ++ "` on unsupported boxed value"),
     },
-    #arr(ptr, _, _) -> if fnm == "len" {
+    #arr(ptr, ety, _) -> if fnm == "len" {
       (b1, len_v) = irb_load_i64(em.b, ptr, 0);
       (Emit(b: b1, exts: em.exts), #val(len_v, #int))
-    } else { err_check("unknown array property `" ++ fnm ++ "`") },
+    } else {
+      match try_lower_arr_surface_prop(fn_cnt, em, ptr, ety, fnm) {
+        #notSurfaceProp -> err_check("unknown array property `" ++ fnm ++ "`"),
+        res -> res,
+      }
+    },
     #val(ptr, ty) -> match ty {
-      #str -> if fnm == "byte_len" {
-        (b1, len_v) = irb_load_i64(em.b, ptr, 0);
-        (Emit(b: b1, exts: em.exts), #val(len_v, #int))
-      } else if fnm == "len" || fnm == "count" {
-        (em1, len_v) = emit_rt_call(fn_cnt, em, "s1_str_char_len", [ptr]);
-        (em1, #val(len_v, #int))
-      } else { err_check("unknown string property `" ++ fnm ++ "`") },
+      #str -> try_lower_str_surface_prop(fn_cnt, em, ptr, fnm),
       #bytes -> if fnm == "len" {
         (b1, len_v) = irb_load_i64(em.b, ptr, 0);
         (Emit(b: b1, exts: em.exts), #val(len_v, #int))
       } else { err_check("unknown bytes property `" ++ fnm ++ "`") },
       #map(_, _) -> if fnm == "len" {
-        (em1, lv_n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
-        (em1, #val(lv_n, #int))
+        (em1, n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+        (em1, #val(n, #int))
       } else { err_check("unknown Map property `" ++ fnm ++ "`") },
       #set(_) -> if fnm == "len" {
-        (em1, lv_n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
-        (em1, #val(lv_n, #int))
+        (em1, n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+        (em1, #val(n, #int))
       } else { err_check("unknown Set property `" ++ fnm ++ "`") },
-      #mainArgs -> if fnm == "args" {
-        (em1, ap) = emit_rt_call(fn_cnt, em, "s1_argv_get", []);
+      #mainArgs -> if fnm == "args" || fnm == "stdin" {
+        (em1, ap) = emit_rt_call(fn_cnt, em, if fnm == "args" then "s1_argv_get" else "s1_stdin_lines", []);
         (em1, #arr(ap, #str, -1))
       } else { err_check("unknown MainArgs property `" ++ fnm ++ "`") },
       _ -> err_check("field access `" ++ fnm ++ "` requires struct, record, loop result, or collection"),
@@ -312,6 +313,7 @@ finish_index_access(
       },
     },
     #val(ptr, ty) -> match ty {
+      #map(kty, vty) -> lower_map_index(fn_cnt, em, ptr, kty, vty, idx_val),
       #bytes -> match expect_int_vreg(idx_val, "bytes index") {
         #err(e) -> #err(e),
         iv -> {

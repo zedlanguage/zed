@@ -34,6 +34,7 @@ import stage1_driver.lower_box.{
   emit_rt_call_f64,
   lookup_struct_layout,
   s1_struct_is_scalarized,
+  unbox_word_to_val,
   val_type_of,
 };
 
@@ -51,7 +52,13 @@ import stage1_driver.lower_util.{
   is_pure_bitwise_builtin,
 };
 
-import stage1_driver.s1_types.{S1Type, s1_assignable_env, s1_type_describe, s1_type_is_tagged};
+import stage1_driver.s1_types.{
+  S1Type,
+  s1_assignable_env,
+  s1_type_describe,
+  s1_type_is_tagged,
+  s1_union_members_env,
+};
 
 import stage1_driver.types.{
   CompileErr,
@@ -346,19 +353,47 @@ local call_fn_sig(ro: LowerRo, em: Emit, sig: FnSig, avs: [LowerVal], in_tail: b
 /// Lowered field/method result keeping [Emit] and [LowerVal] structurally separated.
 struct EmitValRes { em: Emit, val: LowerVal }
 
-/// Lowers field access or zero-arg property method call (`FileId.index`, `Span.is_empty`, etc.).
-finish_field_access_full(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> EmitValRes
-  | CompileErr = match finish_field_or_prop(ro, em, lv, field_sym) {
-  #err(e) -> #err(e),
-  #tryPropMethod(sname, fnm) -> match ro.mod_env.methods.get(sname ++ "." ++ fnm) {
-    #notFound -> err_check("unknown field or property `" ++ fnm ++ "` on struct `" ++ sname ++ "`"),
-    fidx -> match call_fn_sig(ro, em, ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig(), [lv], false) {
-      #err(e) -> #err(e),
-      cr -> EmitValRes(em: cr.em, val: cr.val),
-    },
+/// Unwraps a tagged union containing exactly one non-atom member (e.g. `AnchorSig | #none`) to its payload.
+local unwrap_tagged_single_val(ro: LowerRo, em: Emit, lv: LowerVal) -> (Emit, LowerVal) = match lv {
+  #tagged(_, pv, ty) -> {
+    ms = s1_union_members_env(ro.mod_env.aliases, ty);
+    res = loop k {
+      initial .found: S1Type | #none = #none;
+      initial .cnt = 0;
+      while k < ms.len;
+      mt = ms[k] else #outOfBounds -> #any;
+      is_atom = match mt { #atom(_) -> true, #atomVal(_, _) -> true, _ -> false };
+      if !is_atom {
+        found' = mt;
+        cnt' = cnt + 1;
+      };
+    };
+    if res.cnt == 1 then match res.found {
+      #none -> (em, lv),
+      inner -> unbox_word_to_val(ro.mod_env, em, pv, inner),
+    } else (em, lv)
   },
-  (em1, rv) -> EmitValRes(em: em1, val: rv),
+  _ -> (em, lv),
 };
+
+/// Lowers field access or zero-arg property method call (`FileId.index`, `Span.is_empty`, etc.).
+finish_field_access_full(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> EmitValRes | CompileErr {
+  (em0, lv0) = unwrap_tagged_single_val(ro, em, lv);
+  match finish_field_or_prop(ro, em0, lv0, field_sym) {
+    #err(e) -> #err(e),
+    #tryPropMethod(sname, fnm) -> match ro.mod_env.methods.get(sname ++ "." ++ fnm) {
+      #notFound -> err_check("unknown field or property `" ++ fnm ++ "` on struct `" ++ sname ++ "`"),
+      fidx -> {
+        fs = ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig();
+        match call_fn_sig(ro, em0, fs, [lv0], false) {
+          #err(e) -> #err(e),
+          cr -> EmitValRes(em: cr.em, val: cr.val),
+        }
+      },
+    },
+    (em1, rv) -> EmitValRes(em: em1, val: rv),
+  }
+}
 
 /// Lowers builtin collection/string/bytes methods and user-defined `Type.method(args...)` calls.
 finish_method_call_full(
@@ -371,22 +406,23 @@ finish_method_call_full(
   args: [CallArg],
   avs: [LowerVal],
 ) -> EmitValRes | CompileErr {
+  (em0, recv0) = unwrap_tagged_single_val(ro, em, recv);
   idx_total = (method == "char_at" || method == "byte_at")
     && is_const_str_idx_total(ro, consts, recv_eid, method == "char_at", args, avs);
-  match try_lower_builtin_method(ro.mod_env.fns.len, em, recv, method, idx_total, avs) {
+  match try_lower_builtin_method(ro.mod_env.aliases, ro.mod_env.fns.len, em0, recv0, method, idx_total, avs) {
     #err(e) -> #err(e),
-    #notBuiltinMethod -> match val_type_of(recv) {
+    #notBuiltinMethod -> match val_type_of(recv0) {
       #struct(sname) -> match ro.mod_env.methods.get(sname ++ "." ++ method) {
         #notFound -> err_check("unknown method `" ++ method ++ "` on struct `" ++ sname ++ "`"),
         fidx -> {
           full_avs = loop k {
-            initial .out: [LowerVal] = [recv];
+            initial .out: [LowerVal] = [recv0];
             while k < avs.len;
             out' = out.push(avs[k] else #outOfBounds -> #void);
           }.out;
           match call_fn_sig(
             ro,
-            em,
+            em0,
             ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig(),
             full_avs,
             false,

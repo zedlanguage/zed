@@ -1,0 +1,424 @@
+//! Full-surface property, indexing, and operator lowering helpers (`PortCaps = []`) for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Keeps `lower_agg.zed` and `lower_ops.zed` strictly under 500 LOC while
+//! adding `MainArgs.stdin`, `Utf8String.lower`/`upper`, `[T].last`/`first`/`is_empty`, `Map[k]` indexing,
+//! `**` exponentiation, and `in`/`not in` membership checks.
+
+import inst.{CC_E};
+
+import ir.{IR_AND, IR_CMP, IR_SUB, TY_I64};
+
+import bytes_util.{gi};
+
+import syntax.ast.expr.{Expr, ExprParBool};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
+
+import stage1_driver.lower_box.{
+  box_val_to_word,
+  emit_rt_call,
+  emit_rt_call_f64,
+  emit_rt_call_word,
+  promote_to_tagged_box,
+  unbox_word_to_val,
+  val_type_of,
+  s1_map_key_kind,
+};
+
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine};
+
+import stage1_driver.lower_util.{expect_f64_vreg, expect_int_vreg, lower_val_type};
+
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+/// Lowers full-surface array properties (`last`, `first`, `is_empty`) on `#arr(ptr, ety, _)`.
+///
+/// ## Params
+/// - [fn_cnt]: Total module function count for runtime call IDs.
+/// - [em]: Active [Emit] state.
+/// - [ptr]: Array header SSA vreg.
+/// - [ety]: Element [S1Type].
+/// - [fnm]: Property name.
+///
+/// ## Returns
+/// Lowered `(Emit, LowerVal)`, `#notSurfaceProp`, or [CompileErr].
+try_lower_arr_surface_prop(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, fnm: Utf8String) -> (Emit, LowerVal)
+  | #notSurfaceProp
+  | CompileErr = if fnm == "is_empty" {
+  (b1, len_v) = irb_load_i64(em.b, ptr, 0);
+  (b2, z) = irb_const_i64(b1, 0);
+  (b3, eq) = irb_emit(b2, IR_CMP, TY_I64, len_v, z, CC_E, 0, 0);
+  (Emit(b: b3, exts: em.exts), #val(eq, #bool))
+} else if fnm == "first" {
+  (b1, z) = irb_const_i64(em.b, 0);
+  (b2, t_none) = irb_const_i64(b1, atom_tag_id("none"));
+  (em1, tv, pv) = emit_rt_call_word(
+    fn_cnt,
+    Emit(b: b2, exts: em.exts),
+    "s1_arr_get_checked",
+    [ptr, z, t_none],
+  );
+  (em1, #tagged(tv, pv, #union([ety, #atom("none")])))
+} else if fnm == "last" {
+  (b1, len_v) = irb_load_i64(em.b, ptr, 0);
+  (b2, one) = irb_const_i64(b1, 1);
+  (b3, last_i) = irb_emit(b2, IR_SUB, TY_I64, len_v, one, 0, 0, 0);
+  (b4, t_none) = irb_const_i64(b3, atom_tag_id("none"));
+  (em1, tv, pv) = emit_rt_call_word(
+    fn_cnt,
+    Emit(b: b4, exts: em.exts),
+    "s1_arr_get_checked",
+    [ptr, last_i, t_none],
+  );
+  (em1, #tagged(tv, pv, #union([ety, #atom("none")])))
+} else { #notSurfaceProp };
+
+/// Lowers surface `Utf8String` properties (`trim`, `lower`, `upper`).
+///
+/// ## Params
+/// - [fn_cnt]: Total module function count for runtime call IDs.
+/// - [em]: Active [Emit] state.
+/// - [ptr]: String pointer SSA vreg.
+/// - [fnm]: Property name.
+///
+/// ## Returns
+/// Lowered `(Emit, LowerVal)`, or `#notSurfaceProp`.
+try_lower_str_surface_prop(fn_cnt: int, em: Emit, ptr: int, fnm: Utf8String) -> (Emit, LowerVal)
+  | CompileErr = if fnm == "byte_len" {
+  (b1, len_v) = irb_load_i64(em.b, ptr, 0);
+  (Emit(b: b1, exts: em.exts), #val(len_v, #int))
+} else if fnm == "len" || fnm == "count" {
+  (em1, len_v) = emit_rt_call(fn_cnt, em, "s1_str_char_len", [ptr]);
+  (em1, #val(len_v, #int))
+} else if fnm == "trim" || fnm == "lower" || fnm == "upper" {
+  rt = if fnm == "trim" then "s1_str_trim" else if fnm == "lower" then "s1_str_lower" else "s1_str_upper";
+  (em1, sp) = emit_rt_call(fn_cnt, em, rt, [ptr]);
+  (em1, #val(sp, #str))
+} else { err_check("unknown string property `" ++ fnm ++ "`") };
+
+/// Lowers `Map(K, V)[key]` indexing into `V | #notFound`.
+///
+/// ## Params
+/// - [fn_cnt]: Total module function count for runtime call IDs.
+/// - [em]: Active [Emit] state.
+/// - [ptr]: Map root SSA vreg.
+/// - [kty]: Key [S1Type].
+/// - [vty]: Value [S1Type].
+/// - [key_val]: Lowered key [LowerVal].
+///
+/// ## Returns
+/// Lowered `(Emit, LowerVal)` tagged union `V | #notFound`, or [CompileErr].
+lower_map_index(fn_cnt: int, em: Emit, ptr: int, kty: S1Type, vty: S1Type, key_val: LowerVal) -> (
+  Emit,
+  LowerVal,
+)
+  | CompileErr = match box_val_to_word(fn_cnt, em, key_val) {
+  #err(e) -> #err(e),
+  (em1, kw) -> {
+    (b1, kk) = irb_const_i64(em1.b, s1_map_key_kind(kty));
+    (b2, t_nf) = irb_const_i64(b1, atom_tag_id("notFound"));
+    (em2, tv, pv) = emit_rt_call_word(fn_cnt, Emit(b: b2, exts: em1.exts), "s1_map_get", [ptr, kw, kk, t_nf]);
+    (em2, #tagged(tv, pv, #union([vty, #atom("notFound")])))
+  },
+};
+
+/// Lowers binary exponentiation `**` on `int` or `f64`.
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [m]: Active [Machine].
+/// - [vs]: Value stack after popping operands.
+/// - [lhs_lv]: Left operand [LowerVal].
+/// - [rv]: Right operand [LowerVal].
+///
+/// ## Returns
+/// Updated [Machine] or [CompileErr].
+step_bin_pow(ro: LowerRo, m: Machine, vs: [LowerVal], lhs_lv: LowerVal, rv: LowerVal) -> Machine
+  | CompileErr {
+  em0 = Emit(b: m.st.b, exts: m.st.exts);
+  is_f = match lower_val_type(lhs_lv) { #f64 -> true, _ -> false }
+    || match lower_val_type(rv) { #f64 -> true, _ -> false };
+  if is_f {
+    match expect_f64_vreg(lhs_lv, "`**` lhs") {
+      #err(e) -> #err(e),
+      vl -> match expect_f64_vreg(rv, "`**` rhs") {
+        #err(e) -> #err(e),
+        vr -> {
+          (em1, out) = emit_rt_call_f64(ro.mod_env.fns.len, em0, "s1_f64_pow", [vl, vr]);
+          m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(out, #f64)) }
+        },
+      },
+    }
+  } else {
+    match expect_int_vreg(lhs_lv, "`**` lhs") {
+      #err(e) -> #err(e),
+      vl -> match expect_int_vreg(rv, "`**` rhs") {
+        #err(e) -> #err(e),
+        vr -> {
+          (em1, out) = emit_rt_call(ro.mod_env.fns.len, em0, "s1_int_pow", [vl, vr]);
+          m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(out, #int)) }
+        },
+      },
+    }
+  }
+}
+
+/// Negates boolean SSA vreg [hit] when [is_not] is `true`.
+local finish_bool_pred(m: Machine, vs: [LowerVal], em: Emit, hit: int, is_not: bool) -> Machine = if is_not {
+  (b1, z) = irb_const_i64(em.b, 0);
+  (b2, nv) = irb_emit(b1, IR_CMP, TY_I64, hit, z, CC_E, 0, 0);
+  m with { st = m.st with { b = b2, exts = em.exts }, vals = vs.push(#val(nv, #bool)) }
+} else { m with { st = m.st with { b = em.b, exts = em.exts }, vals = vs.push(#val(hit, #bool)) } };
+
+/// Lowers `in` and `not in` membership checks against `Map`, `Set`, and `[T]` arrays.
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [m]: Active [Machine].
+/// - [vs]: Value stack after popping operands.
+/// - [op]: `#in` or `#notIn`.
+/// - [lhs_lv]: Element/key operand.
+/// - [rv]: Collection operand.
+///
+/// ## Returns
+/// Updated [Machine] or [CompileErr].
+step_bin_in(ro: LowerRo, m: Machine, vs: [LowerVal], op: BinOp, lhs_lv: LowerVal, rv: LowerVal) -> Machine
+  | CompileErr {
+  em0 = Emit(b: m.st.b, exts: m.st.exts);
+  is_not = match op { #notIn -> true, _ -> false };
+  match box_val_to_word(ro.mod_env.fns.len, em0, lhs_lv) {
+    #err(e) -> #err(e),
+    (em1, kw) -> match rv {
+      #val(cp, #map(kt, _)) -> {
+        (b1, kk) = irb_const_i64(em1.b, s1_map_key_kind(kt));
+        (em2, hit) = emit_rt_call(
+          ro.mod_env.fns.len,
+          Emit(b: b1, exts: em1.exts),
+          "s1_map_contains",
+          [cp, kw, kk],
+        );
+        finish_bool_pred(m, vs, em2, hit, is_not)
+      },
+      #val(cp, #set(et)) -> {
+        (b1, kk) = irb_const_i64(em1.b, s1_map_key_kind(et));
+        (em2, hit) = emit_rt_call(
+          ro.mod_env.fns.len,
+          Emit(b: b1, exts: em1.exts),
+          "s1_map_contains",
+          [cp, kw, kk],
+        );
+        finish_bool_pred(m, vs, em2, hit, is_not)
+      },
+      #arr(ap, et, _) -> {
+        is_s = match et { #str -> 1, #bytes -> 1, _ -> 0 };
+        (b1, sv) = irb_const_i64(em1.b, is_s);
+        (em2, hit) = emit_rt_call(
+          ro.mod_env.fns.len,
+          Emit(b: b1, exts: em1.exts),
+          "s1_arr_contains",
+          [ap, kw, sv],
+        );
+        finish_bool_pred(m, vs, em2, hit, is_not)
+      },
+      _ -> err_check("`in` rhs must be array, Map, or Set"),
+    },
+  }
+}
+
+/// Lowers `==` / `!=` when either operand is a `#tagged` union value.
+///
+/// ## Params
+/// - [ro]: Read-only [LowerRo].
+/// - [m]: Active [Machine].
+/// - [vs]: Value stack after popping operands.
+/// - [lhs_lv]: Left operand.
+/// - [rv]: Right operand.
+/// - [is_ne]: `true` for `!=`, `false` for `==`.
+///
+/// ## Returns
+/// Updated [Machine] or [CompileErr].
+step_tagged_eq(
+  ro: LowerRo,
+  m: Machine,
+  vs: [LowerVal],
+  lhs_lv: LowerVal,
+  rv: LowerVal,
+  is_ne: bool,
+) -> Machine | CompileErr {
+  em0 = Emit(b: m.st.b, exts: m.st.exts);
+  match promote_to_tagged_box(ro.mod_env.fns.len, em0, lhs_lv) {
+    #err(e) -> #err(e),
+    (em1, tl, pl, _) -> match promote_to_tagged_box(ro.mod_env.fns.len, em1, rv) {
+      #err(e) -> #err(e),
+      (em2, tr, pr, _) -> {
+        (b1, teq) = irb_emit(em2.b, IR_CMP, TY_I64, tl, tr, CC_E, 0, 0);
+        (b2, peq) = irb_emit(b1, IR_CMP, TY_I64, pl, pr, CC_E, 0, 0);
+        (b3, both) = irb_emit(b2, IR_AND, TY_I64, teq, peq, 0, 0, 0);
+        finish_bool_pred(m, vs, Emit(b: b3, exts: em2.exts), both, is_ne)
+      },
+    },
+  }
+}
+
+/// Lowers higher-order `[T]` methods (`map`, `where`, `filter`, `foldl`, `scan`) using `stage1_driver` boxed
+/// closure values (`{code_ptr, env_ptr}`).
+///
+/// ## Params
+/// - [fn_cnt]: Total module function count for runtime call IDs.
+/// - [em]: Active [Emit] state.
+/// - [ptr]: Array header SSA vreg.
+/// - [ety]: Element [S1Type].
+/// - [method]: Method name.
+/// - [avs]: Lowered argument values.
+///
+/// ## Returns
+/// Lowered `(Emit, LowerVal)`, `#notHofMethod`, or [CompileErr].
+try_lower_arr_hof_method(
+  fn_cnt: int,
+  em: Emit,
+  ptr: int,
+  ety: S1Type,
+  method: Utf8String,
+  avs: [LowerVal],
+) -> (Emit, LowerVal) | #notHofMethod | CompileErr = if method == "map" {
+  if avs.len != 1 { err_check("`map` expects 1 closure argument") } else {
+    clo = avs[0] else #outOfBounds -> #void;
+    rty = match val_type_of(clo) { #fn(_, rt) -> rt, _ -> #any };
+    match box_val_to_word(fn_cnt, em, clo) {
+      #err(e) -> #err(e),
+      (em1, cw) -> {
+        (em2, np) = emit_rt_call(fn_cnt, em1, "s1_arr_map", [ptr, cw]);
+        (em2, #arr(np, rty, -1))
+      },
+    }
+  }
+} else if method == "where" || method == "filter" {
+  if avs.len != 1 { err_check("`where` expects 1 predicate argument") } else {
+    clo = avs[0] else #outOfBounds -> #void;
+    match box_val_to_word(fn_cnt, em, clo) {
+      #err(e) -> #err(e),
+      (em1, cw) -> {
+        (em2, np) = emit_rt_call(fn_cnt, em1, "s1_arr_where", [ptr, cw]);
+        (em2, #arr(np, ety, -1))
+      },
+    }
+  }
+} else if method == "foldl" || method == "scan" {
+  if avs.len != 2 { err_check("`" ++ method ++ "` expects 2 arguments (init, fn)") } else {
+    init_v = avs[0] else #outOfBounds -> #void;
+    clo = avs[1] else #outOfBounds -> #void;
+    rty = match val_type_of(clo) { #fn(_, rt) -> rt, _ -> val_type_of(init_v) };
+    match box_val_to_word(fn_cnt, em, init_v) {
+      #err(e) -> #err(e),
+      (em1, iw) -> match box_val_to_word(fn_cnt, em1, clo) {
+        #err(e) -> #err(e),
+        (em2, cw) -> if method == "scan" {
+          (em3, np) = emit_rt_call(fn_cnt, em2, "s1_arr_scan", [ptr, iw, cw]);
+          (em3, #arr(np, rty, -1))
+        } else {
+          (em3, res_w) = emit_rt_call(fn_cnt, em2, "s1_arr_foldl", [ptr, iw, cw]);
+          (em3, #val(res_w, rty))
+        },
+      },
+    }
+  }
+} else { #notHofMethod };
+
+/// Maps a 1-arg `f64 -> f64` math builtin name [cname] to its `rt_shim.c` symbol, or `""`.
+local math_unary_sym(cname: Utf8String) -> Utf8String = if cname == "sin" { "s1_f64_sin" } else if cname
+  == "cos" { "s1_f64_cos" } else if cname == "tan" { "s1_f64_tan" } else if cname == "exp" {
+  "s1_f64_exp"
+} else if cname == "log" { "s1_f64_log" } else if cname == "floor" { "s1_f64_floor" } else if cname
+  == "ceil" { "s1_f64_ceil" } else if cname == "round" { "s1_f64_round" } else if cname == "sinh" {
+  "s1_f64_sinh"
+} else if cname == "cosh" { "s1_f64_cosh" } else if cname == "tanh" { "s1_f64_tanh" } else { "" };
+
+/// Lowers standard `f64` math builtins (`sin`, `cos`, `exp`, `log`, `pow`, `atan2`, ...) and `char32(x)`.
+///
+/// ## Params
+/// - [fn_cnt]: Total module function count for runtime call IDs.
+/// - [em]: Active [Emit] state.
+/// - [cname]: Builtin function name.
+/// - [avs]: Lowered argument values.
+///
+/// ## Returns
+/// Lowered `(Emit, LowerVal)`, `#notMathBuiltin`, or [CompileErr].
+try_lower_math_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+  | #notMathBuiltin
+  | CompileErr {
+  usym = math_unary_sym(cname);
+  if usym != "" {
+    if avs.len != 1 { err_check("`" ++ cname ++ "` expects 1 argument") } else {
+      match expect_f64_vreg(avs[0] else #outOfBounds -> #void, cname) {
+        #err(e) -> #err(e),
+        v -> {
+          (em1, out) = emit_rt_call_f64(fn_cnt, em, usym, [v]);
+          (em1, #val(out, #f64))
+        },
+      }
+    }
+  } else if cname == "pow" || cname == "atan2" {
+    if avs.len != 2 { err_check("`" ++ cname ++ "` expects 2 arguments") } else {
+      match expect_f64_vreg(avs[0] else #outOfBounds -> #void, cname) {
+        #err(e) -> #err(e),
+        a -> match expect_f64_vreg(avs[1] else #outOfBounds -> #void, cname) {
+          #err(e) -> #err(e),
+          b -> {
+            sym = if cname == "pow" then "s1_f64_pow" else "s1_f64_atan2";
+            (em1, out) = emit_rt_call_f64(fn_cnt, em, sym, [a, b]);
+            (em1, #val(out, #f64))
+          },
+        },
+      }
+    }
+  } else if cname == "char32" && avs.len == 1 {
+    match expect_int_vreg(avs[0] else #outOfBounds -> #void, "char32") {
+      #err(e) -> #err(e),
+      v -> (em, #val(v, #int)),
+    }
+  } else { #notMathBuiltin }
+}
+
+/// Lowers parallel boolean expression `a &&& b` / `a ||| b` into sequential `#binRhs` frames.
+///
+/// ## Params
+/// - [m]: Active [Machine].
+/// - [pb]: Parsed `ExprParBool` payload.
+///
+/// ## Returns
+/// Updated [Machine] scheduled to evaluate all operands.
+step_par_bool_expr(m: Machine, pb: ExprParBool) -> Machine = if pb.operands.len == 0 {
+  (b1, v) = irb_const_i64(m.st.b, match pb.op { #and -> 1, #or -> 0 });
+  m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(v, #bool)) }
+} else {
+  bop = match pb.op { #and -> #and, #or -> #or };
+  fs1 = loop k {
+    initial .acc = m.frames;
+    while k < pb.operands.len - 1;
+    rhs_e = gi(pb.operands, pb.operands.len - 1 - k, -1);
+    acc' = acc.push(#binRhs(bop, rhs_e));
+  }.acc;
+  m with { frames = fs1.push(#eval(gi(pb.operands, 0, -1), false)) }
+};
+
+/// Dispatches full-surface compound expression variants (`#withFacet`, `#without`, `#parBool`) for
+/// `lower_expr.step_eval_compound`.
+///
+/// ## Params
+/// - [m]: Active [Machine].
+/// - [expr]: Unmatched surface `Expr`.
+/// - [in_tail]: Whether the expression is in tail position.
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_surface_expr(m: Machine, expr: Expr, in_tail: bool) -> Machine | CompileErr = match expr {
+  #withFacet(wf) -> m with { frames = m.frames.push(#eval(wf.base, in_tail)) },
+  #without(wo) -> m with { frames = m.frames.push(#eval(wo.base, in_tail)) },
+  #parBool(pb) -> step_par_bool_expr(m, pb),
+  _ -> err_lower("unsupported expression form in stage1"),
+};

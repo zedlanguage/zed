@@ -24,18 +24,49 @@ local type RFrame = #res(TypeId)
   | #mkAtomVal(Utf8String, int)
   | #mkUnion(int);
 
-/// Resolves a single named type identifier [nm] against primitive types, structs, and aliases.
+/// Resolves a single named type identifier [nm] against primitive types, structs, and aliases. Returns `true`
+/// iff [nm] is a builtin integer-backed scalar type name.
+local is_builtin_int_ty(nm: Utf8String) -> bool = nm == "int"
+  || nm == "i4"
+  || nm == "i8"
+  || nm == "i16"
+  || nm == "i32"
+  || nm == "i64"
+  || nm == "i128"
+  || nm == "u4"
+  || nm == "u8"
+  || nm == "u16"
+  || nm == "u32"
+  || nm == "u64"
+  || nm == "u128"
+  || nm == "usize"
+  || nm == "isize"
+  || nm == "char32"
+  || nm == "char"
+  || nm == "byte";
+
+/// Returns `true` iff [nm] is a builtin floating-point or rational scalar type name.
+local is_builtin_f64_ty(nm: Utf8String) -> bool = nm == "f64"
+  || nm == "f32"
+  || nm == "f16"
+  || nm == "bf16"
+  || nm == "float"
+  || nm == "float32"
+  || nm == "float64"
+  || nm == "rat"
+  || nm == "dec";
+
 local resolve_named_ty(
   nm: Utf8String,
   struct_names: Set(Utf8String),
   aliases: Map(Utf8String, S1Type),
   alias_names: Set(Utf8String),
-) -> S1Type | #unknownType(Utf8String) = if nm == "int" || nm == "i64" || nm == "i32" || nm == "u8" {
-  #int
-} else if nm == "f64" || nm == "f32" { #f64 } else if nm == "bool" { #bool } else if nm == "Utf8String"
-  || nm == "String" { #str } else if nm == "Bytes" { #bytes } else if nm == "MainArgs" {
-  #mainArgs
-} else if aliases.contains(nm) {
+) -> S1Type | #unknownType(Utf8String) = if is_builtin_int_ty(nm) { #int } else if is_builtin_f64_ty(nm) {
+  #f64
+} else if nm == "bool" { #bool } else if nm == "Utf8String" || nm == "String" { #str } else if nm == "Bytes" {
+  #bytes
+} else if nm == "MainArgs" { #mainArgs } else if nm == "Lines" { #array(#str) } else if nm == "Any"
+  || nm == "Endian" { #any } else if aliases.contains(nm) {
   t = aliases.get(nm) else #notFound -> #any;
   if s1_type_is_tagged(t) then #alias(nm) else t
 } else if alias_names.contains(nm) { #alias(nm) } else if struct_names.contains(nm) { #struct(nm) } else {
@@ -131,6 +162,13 @@ local step_res_tid(
     (push_rev_tids(fs.push(#mkFn(tids.len)).push(#res(ta.ret)), tids), vs)
   },
   #or(ms) -> (push_rev_tids(fs.push(#mkUnion(ms.len)), ms), vs),
+  #and(ms) -> if ms.len > 0 then (fs.push(#res(gi(ms, 0, -1))), vs) else (fs, vs.push(#any)),
+  #diff(d) -> (fs.push(#res(d.base)), vs),
+  #litInt(_) -> (fs, vs.push(#int)),
+  #litFloat(_) -> (fs, vs.push(#f64)),
+  #litRat(_) -> (fs, vs.push(#f64)),
+  #litBool(_) -> (fs, vs.push(#bool)),
+  #litString(_) -> (fs, vs.push(#str)),
   _ -> (fs, vs.push(#any)),
 };
 

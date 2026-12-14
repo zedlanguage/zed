@@ -74,6 +74,44 @@ plan_workspace_closures(ws: WorkspaceEnv) -> ClosurePlan {
             fns_acc' = fns_acc.push(fsig);
             fm' = fm.set(tag, sidx);
             fr' = fr.push(FnRefPlan(orig_fidx: tag, sym_idx: sidx));
+          } else {
+            p2 = match arena_expr(unit.arena, eid) {
+              #call(c) -> loop ai {
+                initial .fa2 = fns_acc;
+                initial .fm2 = fm;
+                initial .fr2 = fr;
+                while ai < c.args.len;
+                fidx = match c.args[ai] {
+                  #outOfBounds -> -1,
+                  arg -> match arg.value {
+                    #none -> match arg.label {
+                      #none -> -1,
+                      lsym -> unit.scope.fn_by_name.get(interner_resolve_or_empty(unit.it, lsym))
+                        else #notFound -> -1,
+                    },
+                    _ -> -1,
+                  },
+                };
+                if fidx >= 0 && !fm2.contains(fidx) {
+                  sidx = fa2.len;
+                  enm = "__s1_fnref_" ++ span_int_to_dec(fidx);
+                  fsig = empty_fn_sig() with { sym_idx = sidx, unit_idx = u, name = enm, export_name = enm };
+                  fa2' = fa2.push(fsig);
+                  fm2' = fm2.set(fidx, sidx);
+                  fr2' = fr2.push(FnRefPlan(orig_fidx: fidx, sym_idx: sidx));
+                };
+              },
+              _ -> {
+                .fa2 = fns_acc;
+                .fm2 = fm;
+                .fr2 = fr;
+              },
+            };
+            if p2.fa2.len != fns_acc.len {
+              fns_acc' = p2.fa2;
+              fm' = p2.fm2;
+              fr' = p2.fr2;
+            };
           };
         };
         all_fns' = pass.fns_acc;

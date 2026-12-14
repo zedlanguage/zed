@@ -318,7 +318,17 @@ local step_bind_task(
   },
   #tuple(ps) -> match task.scrut {
     #tagged(_tv, pv, bty) -> {
-      rem_ty = narrow_union_after_atoms(ro, bty, task.covered);
+      ms = s1_union_members_env(ro.mod_env.aliases, bty);
+      tup_ty = loop k {
+        initial .found: S1Type | #none = #none;
+        while k < ms.len && match found { #none -> true, _ -> false };
+        mt = ms[k] else #outOfBounds -> #any;
+        hit = match mt { #tuple(ts) -> ts.len == ps.len, _ -> false };
+        if hit {
+          found' = mt;
+        };
+      }.found;
+      rem_ty = match tup_ty { #none -> narrow_union_after_atoms(ro, bty, task.covered), t -> t };
       (em1, tup_lv) = unbox_word_to_val(ro.mod_env, em, pv, rem_ty);
       match push_tuple_bind_tasks(ro, em1, rest, tup_lv, ps) {
         #err(er) -> #err(er),

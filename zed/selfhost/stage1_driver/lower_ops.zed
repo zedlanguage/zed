@@ -30,6 +30,8 @@ import stage1_driver.lower_frames.{Emit, LowerFrame, LowerRo, LowerVal, Machine}
 
 import stage1_driver.lower_pat.{emit_euc_div, emit_euc_mod};
 
+import stage1_driver.lower_surface.{step_bin_in, step_bin_pow, step_tagged_eq};
+
 import stage1_driver.lower_util.{
   bin_op_to_arith_ir,
   bin_op_to_cmp_cc,
@@ -249,7 +251,11 @@ local step_bin_cmp(
         },
       },
     }
-  } else if is_str { emit_rt_str_cmp(ro, m, vs, lhs_lv, rv, is_eq, is_ne, cc) } else if is_eq && is_arr {
+  } else if is_str { emit_rt_str_cmp(ro, m, vs, lhs_lv, rv, is_eq, is_ne, cc) } else if is_eq
+    && (match lhs_lv { #tagged(_, _, _) -> true, _ -> false }
+      || match rv { #tagged(_, _, _) -> true, _ -> false }) {
+    step_tagged_eq(ro, m, vs, lhs_lv, rv, is_ne)
+  } else if is_eq && is_arr {
     match lhs_lv {
       #arr(pl, _, _) -> match rv {
         #arr(pr, _, _) -> emit_rt_eq_cmp(ro, m, vs, "s1_arr_eq", pl, pr, is_ne),
@@ -389,6 +395,9 @@ step_ops(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = m
         },
         _ -> err_check("type mismatch in `++` concatenation lhs"),
       },
+      #pow -> step_bin_pow(ro, m, vs, lhs_lv, rv),
+      #in -> step_bin_in(ro, m, vs, op, lhs_lv, rv),
+      #notIn -> step_bin_in(ro, m, vs, op, lhs_lv, rv),
       _ -> {
         ar = bin_op_to_arith_ir(op);
         cc = bin_op_to_cmp_cc(op);

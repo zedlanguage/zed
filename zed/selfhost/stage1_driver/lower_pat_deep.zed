@@ -232,7 +232,7 @@ local emit_nested_atom_test(
 
 /// Tests a tuple pattern `(p0, p1, ...)` against a `#boxed` or `#agg` tuple scrutinee.
 local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, ps: [PatId]) -> PatTestRes
-  | CompileErr = if all_pats_irrefutable(ro, ps) { PatTestRes(em:, rd:, pred: -1, always: true) } else {
+  | CompileErr {
   acc = loop k {
     initial .cur = em;
     initial .crd = rd;
@@ -240,7 +240,7 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
     initial .err: CompileErr | #none = #none;
     while k < ps.len && match err { #none -> true, _ -> false };
     spid = gi(ps, k, -1);
-    if !pat_is_irrefutable(ro, spid) {
+    if match arena_pat(ro.arena, spid) { #wild -> false, #name(_) -> false, _ -> true } {
       elem_res = match scrut {
         #boxed(ptr, ty) -> {
           etys: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
@@ -271,6 +271,14 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
                 pa.ordered,
               ),
               _ -> err_check("type mismatch: atom pattern requires tagged element"),
+            },
+            #tuple(_) -> match sub_lv {
+              #tagged(tv, _pv, _bty) -> {
+                (b1, z) = irb_const_i64(em0.b, 0);
+                (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, z, CC_E, 0, 0);
+                PatTestRes(em: Emit(b: b2, exts: em0.exts), rd: crd, pred: eq, always: false)
+              },
+              _ -> PatTestRes(em: em0, rd: crd, pred: -1, always: true),
             },
             _ -> emit_leaf_pat_test(ro, em0, crd, sub_lv, spid),
           };
@@ -305,7 +313,7 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
       always: true,
     ) else PatTestRes(em: acc.cur, rd: acc.crd, pred: acc.pred, always: false),
   }
-};
+}
 
 /// Emits a boolean predicate vreg (`0` or `1`) testing whether [scrut] matches pattern [pid].
 emit_pat_test_deep(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: PatId) -> PatTestRes

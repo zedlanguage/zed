@@ -1,24 +1,34 @@
-//! Pure canonical formatter facade (`PortCaps = []`) wiring `zed/selfhost/syntax/lexer.zed` +
-//! `parse_stage1_module` into `zed/selfhost/syntax/format.zed` (`format_module_with_mode`).
+//! Pure canonical formatter facade (`PortCaps = []`) wiring `zed/selfhost/syntax/format/canon.zed`
+//! (`format_source_canonical_with_mode`) into `stage1_driver`.
 //!
-//! Pure module (`PortCaps = []`). Formats real `syntax.ast.AstArena` modules losslessly with minimal
-//! parentheses under `SyntaxMode::DotAssign`.
+//! Pure module (`PortCaps = []`). Formats full-surface Zed modules with lossless comment trivia preservation,
+//! 110-column canonical layout, structural AST equality verification, and comment-anchor checks under
+//! `SyntaxMode::DotAssign`.
 
-import syntax.format.{format_module_with_mode};
+import span.types.{file_id_new};
 
-import stage1_driver.parse_decl.{parse_stage1_module};
+import syntax.format.canon.{format_source_canonical_with_mode};
 
-import stage1_driver.types.{CompileErr};
+import syntax.format.canon_error.{canonical_format_error_display};
 
-/// Parses [src] into a real `syntax.ast.AstArena` and formats it canonically under `SyntaxMode::DotAssign`
-/// using `zed/selfhost/syntax/format.zed` (`format_module_with_mode`).
+import stage1_driver.types.{CompileErr, err_parse};
+
+/// Formats [src] canonically under `SyntaxMode::DotAssign` using `syntax.format.canon`, preserving all
+/// comments and verifying re-parse, structural AST equality, and comment-anchor fidelity.
 ///
 /// ## Params
 /// - [src]: Raw UTF-8 Zed source text.
 ///
 /// ## Returns
 /// Formatted canonical UTF-8 source text, or fail-closed [CompileErr].
-format_source_canon(src: Utf8String) -> Utf8String | CompileErr = match parse_stage1_module(src) {
-  #err(e) -> #err(e),
-  (it, arena, top_decls) -> format_module_with_mode(arena, it, top_decls, #dotAssign),
+format_source_canon(src: Utf8String) -> Utf8String | CompileErr = match format_source_canonical_with_mode(
+  file_id_new(0),
+  src,
+  #dotAssign,
+) {
+  #parseFailed(errs) -> err_parse(canonical_format_error_display(#parseFailed(errs))),
+  #reparseFailed(p) -> err_parse(canonical_format_error_display(#reparseFailed(p))),
+  #astMismatch(p) -> err_parse(canonical_format_error_display(#astMismatch(p))),
+  #commentRelocated(p) -> err_parse(canonical_format_error_display(#commentRelocated(p))),
+  out -> out.formatted,
 };

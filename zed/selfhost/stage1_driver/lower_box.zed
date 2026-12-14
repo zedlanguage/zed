@@ -224,9 +224,63 @@ tuple_needs_elem_promo(got_ts: [S1Type], want_ts: [S1Type]) -> bool = got_ts.len
     };
   }.yes;
 
+/// Finds a tuple member in union [wt] matching arity [n], or `[]` when absent.
+local find_union_tuple_target(aliases: Map(Utf8String, S1Type), wt: S1Type, n: int) -> [S1Type] {
+  ms = s1_union_members_env(aliases, wt);
+  loop j {
+    initial .out: [S1Type] = [];
+    while j < ms.len && out.len == 0;
+    out' = match ms[j] else #outOfBounds -> #any { #tuple(ts) -> if ts.len == n then ts else out, _ -> out };
+  }.out
+}
+
+/// Promotes one tuple element word [wk] of type [gt] into target tagged union [wt], including nested tuples.
+local promote_tuple_slot_to_tagged(
+  aliases: Map(Utf8String, S1Type),
+  fn_cnt: int,
+  em: Emit,
+  wk: int,
+  gt: S1Type,
+  wt: S1Type,
+) -> (Emit, int) {
+  (em0, pay_w) = match gt {
+    #tuple(inner_gt) -> {
+      iwt = find_union_tuple_target(aliases, wt, inner_gt.len);
+      if iwt.len > 0 && tuple_needs_elem_promo(inner_gt, iwt) {
+        reb = loop j {
+          initial .cur = em;
+          initial .ws: [int] = [];
+          while j < iwt.len;
+          (b1, sw) = irb_load_i64(cur.b, wk, j * 8);
+          sgt = inner_gt[j] else #outOfBounds -> #any;
+          swt = iwt[j] else #outOfBounds -> #any;
+          if s1_type_is_tagged(swt) && !s1_type_is_tagged(sgt) {
+            (b2, z) = irb_const_i64(b1, 0);
+            (em1, pw) = emit_rt_call(fn_cnt, Emit(b: b2, exts: cur.exts), "s1_box_pair", [z, sw]);
+            cur' = em1;
+            ws' = ws.push(pw);
+          } else {
+            cur' = Emit(b: b1, exts: cur.exts);
+            ws' = ws.push(sw);
+          };
+        };
+        emit_alloc_words(fn_cnt, reb.cur, reb.ws)
+      } else { (em, wk) }
+    },
+    _ -> (em, wk),
+  };
+  (b2, z) = irb_const_i64(em0.b, 0);
+  emit_rt_call(fn_cnt, Emit(b: b2, exts: em0.exts), "s1_box_pair", [z, pay_w])
+}
+
 /// Promotes any non-tagged element slot `k` of tuple [lv] where `want_ts[k]` is tagged (`T | #none`).
-local coerce_tuple_elems(fn_cnt: int, em: Emit, lv: LowerVal, want_ts: [S1Type]) -> (Emit, LowerVal)
-  | CompileErr = match lv {
+local coerce_tuple_elems(
+  aliases: Map(Utf8String, S1Type),
+  fn_cnt: int,
+  em: Emit,
+  lv: LowerVal,
+  want_ts: [S1Type],
+) -> (Emit, LowerVal) | CompileErr = match lv {
   #boxed(ptr, ty) -> {
     got_ts: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
     if !tuple_needs_elem_promo(got_ts, want_ts) { (em, #boxed(ptr, #tuple(want_ts))) } else {
@@ -238,8 +292,7 @@ local coerce_tuple_elems(fn_cnt: int, em: Emit, lv: LowerVal, want_ts: [S1Type])
         gt = got_ts[k] else #outOfBounds -> #any;
         wt = want_ts[k] else #outOfBounds -> #any;
         if s1_type_is_tagged(wt) && !s1_type_is_tagged(gt) {
-          (b2, z) = irb_const_i64(b1, 0);
-          (em1, pw) = emit_rt_call(fn_cnt, Emit(b: b2, exts: cur.exts), "s1_box_pair", [z, wk]);
+          (em1, pw) = promote_tuple_slot_to_tagged(aliases, fn_cnt, Emit(b: b1, exts: cur.exts), wk, gt, wt);
           cur' = em1;
           ws' = ws.push(pw);
         } else {
@@ -260,8 +313,7 @@ local coerce_tuple_elems(fn_cnt: int, em: Emit, lv: LowerVal, want_ts: [S1Type])
       gt = ag.slot_types[k] else #outOfBounds -> #int;
       wt = want_ts[k] else #outOfBounds -> #any;
       if s1_type_is_tagged(wt) && !s1_type_is_tagged(gt) {
-        (b1, z) = irb_const_i64(cur.b, 0);
-        (em1, pw) = emit_rt_call(fn_cnt, Emit(b: b1, exts: cur.exts), "s1_box_pair", [z, wk]);
+        (em1, pw) = promote_tuple_slot_to_tagged(aliases, fn_cnt, cur, wk, gt, wt);
         cur' = em1;
         ws' = ws.push(pw);
       } else {
@@ -283,22 +335,10 @@ local coerce_tuple_before_tag(
   want_ty: S1Type,
 ) -> (Emit, LowerVal) | CompileErr = match val_type_of(lv) {
   #tuple(gt) -> {
-    ms = s1_union_members_env(aliases, want_ty);
-    found = loop k {
-      initial .wt: [S1Type] = [];
-      initial .hit = false;
-      while k < ms.len && !hit;
-      (w2, h2) = match ms[k] {
-        #outOfBounds -> (wt, hit),
-        #tuple(ts) -> if ts.len == gt.len then (ts, true) else (wt, hit),
-        _ -> (wt, hit),
-      };
-      wt' = w2;
-      hit' = h2;
-    };
-    if found.hit && tuple_needs_elem_promo(gt, found.wt) {
-      coerce_tuple_elems(fn_cnt, em, lv, found.wt)
-    } else { (em, lv) }
+    wt = find_union_tuple_target(aliases, want_ty, gt.len);
+    if wt.len > 0 && tuple_needs_elem_promo(gt, wt) { coerce_tuple_elems(aliases, fn_cnt, em, lv, wt) } else {
+      (em, lv)
+    }
   },
   _ -> (em, lv),
 };
@@ -334,7 +374,7 @@ coerce_val_to_type(
       #array(we) -> match lv { #arr(p, _ge, sl) -> (em, #arr(p, we, sl)), _ -> (em, lv) },
       #map(_, _) -> match lv { #val(p, _) -> (em, #val(p, want_ty)), _ -> (em, lv) },
       #set(_) -> match lv { #val(p, _) -> (em, #val(p, want_ty)), _ -> (em, lv) },
-      #tuple(ts) -> coerce_tuple_elems(fn_cnt, em, lv, ts),
+      #tuple(ts) -> coerce_tuple_elems(aliases, fn_cnt, em, lv, ts),
       _ -> (em, lv),
     }
   }
