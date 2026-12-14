@@ -250,6 +250,7 @@ local is_bzhi_idx_in_range(fn: IrFunc, ana: X64SuperoptAna, n: int) -> bool = if
   b = gi(fn.a1, n, -1);
   is_c(ana, b) && cv(ana, b) >= 0 && cv(ana, b) <= 63 || is_c(ana, a) && cv(ana, a) >= 0 && cv(ana, a) <= 63
 } else { false };
+
 local match_bzhi_mask_idx(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int {
   if gi(fn.ops, v, -1) != IR_SUB { -1 } else {
     s = gi(fn.a0, v, -1);
@@ -331,7 +332,6 @@ local try_bmi_rorx(
   }
 }
 
-/// Matches Intel DOIT `@cryptosafe` branchless `min`/`max`/`abs` via `IR_SELECT(IR_CMP(...), ...)`.
 local try_doit_select_superopt(
   buf: [int],
   fn: IrFunc,
@@ -370,7 +370,6 @@ local try_doit_select_superopt(
   }
 }
 
-/// Matches immediate bitwise/shift strength reductions and identity folds.
 local try_bit_shift_imm(
   buf: [int],
   ra: RegAllocPlan,
