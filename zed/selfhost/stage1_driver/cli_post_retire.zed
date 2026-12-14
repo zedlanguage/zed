@@ -30,7 +30,8 @@ canonicalize_target(raw: Utf8String) -> Utf8String = if raw == "x86_64-unknown-l
 } else if raw == "aarch64-unknown-linux-gnu"
   || raw == "aarch64-linux"
   || raw == "linux-aarch64"
-  || raw == "linux-arm64" { "aarch64-unknown-linux-gnu" } else if raw == "aarch64-unknown-linux-musl" {
+  || raw == "linux-arm64"
+  || raw == "arm64-linux" { "aarch64-unknown-linux-gnu" } else if raw == "aarch64-unknown-linux-musl" {
   "aarch64-unknown-linux-musl"
 } else if raw == "x86_64-apple-darwin"
   || raw == "x86_64-macos"
@@ -38,13 +39,17 @@ canonicalize_target(raw: Utf8String) -> Utf8String = if raw == "x86_64-unknown-l
   || raw == "macos-x64" { "x86_64-apple-darwin" } else if raw == "aarch64-apple-darwin"
   || raw == "aarch64-macos"
   || raw == "macos-aarch64"
-  || raw == "macos-arm64" { "aarch64-apple-darwin" } else if raw == "x86_64-pc-windows-msvc"
+  || raw == "macos-arm64"
+  || raw == "arm64-macos"
+  || raw == "arm64-apple-darwin" { "aarch64-apple-darwin" } else if raw == "x86_64-pc-windows-msvc"
+  || raw == "x86_64-pc-windows-gnu"
   || raw == "x86_64-windows"
   || raw == "windows-x86_64"
   || raw == "windows-x64" { "x86_64-pc-windows-msvc" } else if raw == "aarch64-pc-windows-msvc"
   || raw == "aarch64-windows"
   || raw == "windows-aarch64"
-  || raw == "windows-arm64" { "aarch64-pc-windows-msvc" } else if raw == "wasm32-unknown-unknown"
+  || raw == "windows-arm64"
+  || raw == "arm64-windows" { "aarch64-pc-windows-msvc" } else if raw == "wasm32-unknown-unknown"
   || raw == "wasm32-wasi"
   || raw == "wasm32-wasip1"
   || raw == "wasi"
@@ -73,8 +78,9 @@ render_info_output(json_mode: bool) -> Utf8String {
   j = "{\"compiler\":\"zed-stage1\",\"version\":\"0.1.0\",\"self_hosted\":true,"
     ++ "\"host_target\":\"x86_64-unknown-linux-gnu\",\"max_standalone_bytes\":1000000,"
     ++ "\"supported_targets\":[\"x86_64-unknown-linux-gnu\",\"x86_64-unknown-linux-musl\","
-    ++ "\"aarch64-unknown-linux-gnu\",\"aarch64-unknown-linux-musl\",\"aarch64-apple-darwin\","
-    ++ "\"x86_64-pc-windows-msvc\",\"wasm32-unknown-unknown\"]}\n";
+    ++ "\"aarch64-unknown-linux-gnu\",\"aarch64-unknown-linux-musl\",\"x86_64-apple-darwin\","
+    ++ "\"aarch64-apple-darwin\",\"x86_64-pc-windows-msvc\",\"aarch64-pc-windows-msvc\","
+    ++ "\"wasm32-wasip1\",\"wasm32-wasi\",\"wasm32-unknown-unknown\"]}\n";
   t = "compiler: zed-stage1\nversion: 0.1.0\nself_hosted: true\n"
     ++ "host_target: x86_64-unknown-linux-gnu\nmax_standalone_bytes: 1000000\ntargets: 7\n";
   if json_mode { j } else { t }

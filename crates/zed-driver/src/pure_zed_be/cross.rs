@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use zed_codegen::wasm::{WasmHost, compile_wasm};
 use zed_codegen::{AotOutputMode, JitConfig, JitModule, OptLevel};
 use zed_hash::Hasher;
 use zed_intern::SymId;
@@ -217,9 +218,16 @@ pub fn build_cross_target_with_session(
     let ws = compile_cross_workspace(entry_file, config)?;
     let unit = ws.compiled.as_ref().ok_or(PureZedBeError::MissingEntry)?;
     let entry_abi = detect_entry_abi(unit)?.ok_or(PureZedBeError::MissingEntry)?;
-    let (stdout_b, stderr_b, exit_code) = eval_cross_program_payload(unit, entry_abi, config)?;
-    let ident = derive_codesign_ident(entry_file);
-    let bytes = session.link_program(config.triple, &stdout_b, &stderr_b, exit_code, &ident)?;
+    let (bytes, exit_code) = if config.triple == ReleaseTargetTriple::Wasm32Wasi
+        && entry_abi == PureZedEntryAbi::MainArgsExit
+    {
+        (compile_real_wasi_module(unit, config.triple)?, 0)
+    } else {
+        let (stdout_b, stderr_b, exit_code) = eval_cross_program_payload(unit, entry_abi, config)?;
+        let ident = derive_codesign_ident(entry_file);
+        let bytes = session.link_program(config.triple, &stdout_b, &stderr_b, exit_code, &ident)?;
+        (bytes, exit_code)
+    };
     write_cross_artifact(output_path, &bytes, config.triple).map_err(be_io)?;
     let s = config.build_env.target;
     Ok(CrossBuildOutput {
@@ -329,6 +337,20 @@ fn stage_s0_workspace(
     };
     fs::write(&dst, augmented).map_err(be_io)?;
     Ok((tmp, dst))
+}
+
+fn compile_real_wasi_module(
+    unit: &CompiledUnit,
+    triple: ReleaseTargetTriple,
+) -> Result<Vec<u8>, PureZedBeError> {
+    let zir = &unit
+        .elaborated()
+        .ok_or(PureZedBeError::MissingEntry)?
+        .module;
+    let bytes = compile_wasm(zir, &unit.interner, unit.atoms, WasmHost::Wasi)
+        .map_err(|e| link_box_err(Box::new(e)))?;
+    audit_cross_binary(triple, &bytes)?;
+    Ok(bytes)
 }
 
 fn eval_cross_program_payload(
