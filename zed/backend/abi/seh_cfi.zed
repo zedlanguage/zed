@@ -193,7 +193,46 @@ local push_arm64_alloc_unwind(codes: [int], frame_bytes: int) -> [int] {
 /// - [has_chkstk]: `true` when frame `>= 4096 B` invokes `__chkstk` (forces full `.xdata`).
 ///
 /// ## Returns
-/// Populated [SehUnwindData] with packed 1-word `.pdata` or full `.pdata` + `.xdata`.
+/// Populated [SehUnwindData] with packed 1-word `.pdata` or full `.pdata` + `.xdata`. Builds full ARM64
+/// `.xdata` unwind codes in reverse prologue order: FP saves (`save_fregp`/`save_freg`) -> GPR saves
+/// (`save_regp`/`save_reg`) -> `set_fp (0xE1)` -> `save_fplr #0 (0x40)` + `alloc` (large/`__chkstk`) or
+/// `save_fplr_x` (small) -> `end (0xE4)`.
+local build_arm64_xdata_codes(
+  frame_bytes: int,
+  saved_gpr_cnt: int,
+  saved_fp_cnt: int,
+  has_chkstk: bool,
+) -> [int] {
+  gpr_steps = (saved_gpr_cnt + 1) div 2;
+  fp_steps = (saved_fp_cnt + 1) div 2;
+  fp_z0 = 2 + gpr_steps * 2;
+  c_fp = loop i {
+    initial .b: [int] = [];
+    while i < fp_steps;
+    k = fp_steps - 1 - i;
+    xr = k * 2;
+    z = bitAnd(fp_z0 + k * 2, 63);
+    opc = if xr + 1 < saved_fp_cnt then 216 else 220;
+    b' = b.push(bitOr(opc, bitAnd(shr(xr, 2), 1))).push(bitOr(shl(bitAnd(xr, 3), 6), z));
+  }.b;
+  c_gpr = loop i {
+    initial .b = c_fp;
+    while i < gpr_steps;
+    k = gpr_steps - 1 - i;
+    xr = k * 2;
+    z = bitAnd(k * 2 + 2, 63);
+    opc = if xr + 1 < saved_gpr_cnt then 200 else 208;
+    b' = b.push(bitOr(opc, bitAnd(shr(xr, 2), 3))).push(bitOr(shl(bitAnd(xr, 3), 6), z));
+  }.b;
+  c_setfp = c_gpr.push(225);
+  c_alloc = if has_chkstk || frame_bytes > 504 {
+    push_arm64_alloc_unwind(c_setfp.push(64), frame_bytes)
+  } else if frame_bytes >= 16 { c_setfp.push(bitOr(128, bitAnd(frame_bytes div 8 - 1, 63))) } else {
+    c_setfp
+  };
+  c_alloc.push(228)
+}
+
 emit_win_arm64_seh(
   begin_rva: int,
   code_bytes: int,
@@ -205,13 +244,19 @@ emit_win_arm64_seh(
 ) -> SehUnwindData {
   words = code_bytes div 4;
   f_units = frame_bytes div 16;
-  can_pack = !has_chkstk && words <= 2047 && f_units <= 511 && saved_gpr_cnt <= 10 && saved_fp_cnt <= 7;
+  can_pack = !has_chkstk
+    && words <= 2047
+    && f_units <= 511
+    && saved_gpr_cnt <= 10
+    && saved_fp_cnt != 1
+    && saved_fp_cnt <= 8;
   if can_pack {
+    reg_f = if saved_fp_cnt == 0 then 0 else saved_fp_cnt - 1;
     packed = bitOr(
       1,
       bitOr(
         shl(words, 2),
-        bitOr(shl(saved_fp_cnt, 13), bitOr(shl(saved_gpr_cnt, 16), bitOr(shl(3, 21), shl(f_units, 23)))),
+        bitOr(shl(reg_f, 13), bitOr(shl(saved_gpr_cnt, 16), bitOr(shl(3, 21), shl(f_units, 23)))),
       ),
     );
     pdata = push_u32_le(push_u32_le([], begin_rva), packed);
@@ -224,25 +269,7 @@ emit_win_arm64_seh(
       xdata: [],
     )
   } else {
-    // Full ARM64 `.xdata` unwind bytecodes: set_fp (0xE1), save_regp, save_fregp, alloc, save_fplr_x, end
-    // (0xE4).
-    c0 = [225];
-    c1 = loop k {
-      initial .b = c0;
-      while k * 2 < saved_gpr_cnt;
-      xr = k * 2;
-      z = bitAnd(k * 2 + 2, 63);
-      b' = b.push(bitOr(200, bitAnd(shr(xr, 2), 3))).push(bitOr(shl(bitAnd(xr, 3), 6), z));
-    }.b;
-    fp_z0 = 2 + (saved_gpr_cnt + 1) div 2 * 2;
-    c2 = loop k {
-      initial .b = c1;
-      while k * 2 < saved_fp_cnt;
-      xr = k * 2;
-      z = bitAnd(fp_z0 + k * 2, 63);
-      b' = b.push(bitOr(216, bitAnd(shr(xr, 2), 1))).push(bitOr(shl(bitAnd(xr, 3), 6), z));
-    }.b;
-    c3 = push_arm64_alloc_unwind(c2, frame_bytes).push(129).push(228);
+    c3 = build_arm64_xdata_codes(frame_bytes, saved_gpr_cnt, saved_fp_cnt, has_chkstk);
     pad_len = (c3.len + 3) div 4 * 4;
     padded = loop {
       initial .b = c3;

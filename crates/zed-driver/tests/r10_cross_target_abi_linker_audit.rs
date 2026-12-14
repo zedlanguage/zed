@@ -311,7 +311,21 @@ main() -> int {
     _ -> false,
   };
 
-  if x18_ok && w64_ok && mo_ok && pe_reject then 1 else 0
+  // 5. PE unwind validation negative controls: reject fp=2, x64 prolog=0 with fp=1 or frame>0.
+  pe_base = ui_set_entry(
+    ui_add_atom(unit_image_new(#x86_64), "main", SEC_TEXT, [85, 72, 131, 236, 32, 195], 16, 0),
+    0,
+  );
+  pe_bad_fp = ui_add_unwind(pe_base, 0, 4, 32, 2);
+  pe_bad_p0_fp = ui_add_unwind(pe_base, 0, 0, 0, 1);
+  pe_bad_p0_fr = ui_add_unwind(pe_base, 0, 0, 16, 0);
+  pe_ok_leaf = ui_add_unwind(pe_base, 0, 0, 0, 0);
+  pe_unw_ok = match pe_coff_link(pe_bad_fp) { #linkError -> true, _ -> false }
+    && match pe_coff_link(pe_bad_p0_fp) { #linkError -> true, _ -> false }
+    && match pe_coff_link(pe_bad_p0_fr) { #linkError -> true, _ -> false }
+    && match pe_coff_link(pe_ok_leaf) { #linkError -> false, _ -> true };
+
+  if x18_ok && w64_ok && mo_ok && pe_reject && pe_unw_ok then 1 else 0
 }
 "#,
     )?;
@@ -351,5 +365,28 @@ main() -> int {
     assert_eq!(out.as_int(), Some(1));
     ctx.heap.release(out)?;
     assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
+}
+
+#[test]
+fn t05_release_v0_0_1_workflow_covers_all_top_level_part_suites_in_native_and_wasi() -> TestRes {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wf = fs::read_to_string(root.join(".github/workflows/release-v0.0.1.yml"))?;
+    let required = [
+        "zed/tests/part16_waves_o8_o17_audit_test.zed",
+        "zed/tests/part17_pre_retirement_closure_test.zed",
+        "zed/tests/part18_cli_flags_and_reject_parity_test.zed",
+        "zed/tests/part19_backend_adversarial_audit_test.zed",
+        "zed/tests/part19_wave_opts_and_runtime_parity_test.zed",
+        "zed/tests/part20_cross_target_and_intrinsics_test.zed",
+        "zed/tests/part20_lib_prelude_adversarial_audit_test.zed",
+    ];
+    for suite in required {
+        let count = wf.matches(suite).count();
+        assert!(
+            count >= 4,
+            "release-v0.0.1.yml must check+test {suite} in native and WASI jobs (found {count})"
+        );
+    }
     Ok(())
 }

@@ -243,11 +243,17 @@ jobs:
           "$BIN" check --deny-warnings --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
           ran_suites=$((ran_suites + 1))
+          "$BIN" check --deny-warnings --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
+          "$BIN" test --no-cache --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
+          ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
           ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
+          ran_suites=$((ran_suites + 1))
+          "$BIN" check --deny-warnings --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
+          "$BIN" test --no-cache --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
           ran_suites=$((ran_suites + 1))
           test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"
@@ -339,6 +345,18 @@ jobs:
           wasi_suites=$((wasi_suites + 1))
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
+          wasi_suites=$((wasi_suites + 1))
+          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
+          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
+          wasi_suites=$((wasi_suites + 1))
+          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
+          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
+          wasi_suites=$((wasi_suites + 1))
+          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
+          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
+          wasi_suites=$((wasi_suites + 1))
+          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
+          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
           wasi_suites=$((wasi_suites + 1))
           wasi_bench_matched=0
           for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed; do
