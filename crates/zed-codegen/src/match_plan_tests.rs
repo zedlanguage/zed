@@ -14,7 +14,7 @@ use zed_zir::{
 
 use super::{
     ScrutineeSource, SwitchAnalysisCtx, SwitchKind, analyze_switch_pred, collect_switch_chain,
-    extract_int_const, scrut_compatible_for_switch, try_peel_else_region,
+    const_i64_in_region, scrut_compatible_for_switch, try_peel_else_region,
 };
 use crate::abi_map::SsaVal;
 use crate::proof_opts::analyze_module_opts;
@@ -39,17 +39,22 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
                 .1,
         )
     };
-    let (c0, c2048, c4097) = (c(&mut b, 0)?, c(&mut b, 2048)?, c(&mut b, 4097)?);
+    let c0 = c(&mut b, 0)?;
     let (_, btrue) = b.emit_const(r, ConstVal::Bool(true), b_f.clone(), sp)?;
-    // Range 1: x >= 0 && x <= 2048 (2049 keys)
-    let (_, ge0) = b.emit_prim(r, PrimOp::Ge, &[x, c0], b_f.clone(), sp)?;
-    let (_, le2048) = b.emit_prim(r, PrimOp::Le, &[x, c2048], b_f.clone(), sp)?;
-    let (_, r1) = b.emit_prim(r, PrimOp::And, &[ge0, le2048], b_f.clone(), sp)?;
-    // Range 2: x >= 2048 && x <= 4097 (2050 keys, overlapping at 2048 -> total > 4096)
-    let (_, ge2048) = b.emit_prim(r, PrimOp::Ge, &[x, c2048], b_f.clone(), sp)?;
-    let (_, le4097) = b.emit_prim(r, PrimOp::Le, &[x, c4097], b_f.clone(), sp)?;
-    let (_, r2) = b.emit_prim(r, PrimOp::And, &[ge2048, le4097], b_f.clone(), sp)?;
-    let (_, pred) = b.emit_prim(r, PrimOp::Or, &[r1, r2], b_f.clone(), sp)?;
+    // 17 valid 256-wide ranges OR'd together -> 4352 > MAX_SWITCH_EXPANDED_KEYS (4096).
+    let mut pred_opt: Option<ValueId> = None;
+    for chunk in 0..17i64 {
+        let lo = c(&mut b, chunk * 256)?;
+        let hi = c(&mut b, chunk * 256 + 255)?;
+        let (_, ge) = b.emit_prim(r, PrimOp::Ge, &[x, lo], b_f.clone(), sp)?;
+        let (_, le) = b.emit_prim(r, PrimOp::Le, &[x, hi], b_f.clone(), sp)?;
+        let (_, rng) = b.emit_prim(r, PrimOp::And, &[ge, le], b_f.clone(), sp)?;
+        pred_opt = Some(match pred_opt {
+            None => rng,
+            Some(prev) => b.emit_prim(r, PrimOp::Or, &[prev, rng], b_f.clone(), sp)?.1,
+        });
+    }
+    let pred = pred_opt.ok_or("non-empty range chain")?;
     // Single-arm eq check (arms.len() < 2) + non-Gamma region for try_peel_else_region.
     let (_, eq0) = b.emit_prim(r, PrimOp::Eq, &[x, c0], b_f, sp)?;
     let (br_e, _) = b.create_region(RegionKind::GammaBranch, &[])?;
@@ -97,11 +102,11 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
     );
     assert!(collect_switch_chain(&ctx_empty, eq0, &[], br_e, br_t, 1).is_none());
     assert!(analyze_switch_pred(&ctx_empty, r, pred, true, &aliases).is_none());
-    assert!(extract_int_const(&m, r, x).is_none());
-    assert!(extract_int_const(&m, r, eq0).is_none());
-    assert!(extract_int_const(&m, r, btrue).is_none());
+    assert!(const_i64_in_region(&m, r, x).is_none());
+    assert!(const_i64_in_region(&m, r, eq0).is_none());
+    assert!(const_i64_in_region(&m, r, btrue).is_none());
     let clif_v = Value::from_u32(1);
-    val_map.set(x, SsaVal::I64(clif_v));
+    val_map.insert(x, SsaVal::I64(clif_v));
     let ctx = SwitchAnalysisCtx {
         zir: &m,
         rc: &rc,
@@ -111,7 +116,7 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
     };
     assert!(scrut_compatible_for_switch(
         &ctx,
-        ScrutineeSource::RecordField(x, 0),
+        ScrutineeSource::RecordField(x, zed_intern::SymId(0)),
         SwitchKind::Int
     ));
     assert!(scrut_compatible_for_switch(
