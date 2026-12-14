@@ -349,7 +349,7 @@ function renderTopic(index) {
         <h2>Interactive Playground</h2>
         <div class="viz-toolbar">
           <button class="mini-btn" type="button" data-run title="Evaluate code (Ctrl+Enter)">Run</button>
-          <button class="mini-btn${state.showValues ? ' is-active' : ''}" type="button" data-show-values aria-pressed="${state.showValues}" title="Unfold computed values and checker types beneath each line">Show values</button>
+          <button class="mini-btn show-values-btn${state.showValues ? ' is-active' : ''}" type="button" data-show-values aria-pressed="${state.showValues}" title="Unfold computed values and checker types beneath each line">Show values</button>
           <button class="mini-btn" type="button" data-format title="Format Zed code canonically">Format</button>
           <button class="mini-btn" type="button" data-reset title="Reset example to initial code">Reset</button>
         </div>
@@ -548,7 +548,7 @@ function selectByHash() {
 
 async function init() {
   updateRunnerBadge();
-  initLandingShowcase();
+  initLandingShowcase(getPlayground);
   try {
     const resp = await fetch('toc.json');
     if (!resp.ok) {
