@@ -357,5 +357,29 @@ mod tests {
         assert!(wait_pid_with_deadline(-1, 0, 0).is_err());
         wait_for_grace_exit(0, 0);
         assert!(!peek_pid_exited(c_int::MAX));
+        if let Ok(f) = std::fs::File::open("/dev/null") {
+            use std::os::fd::AsRawFd;
+            let _ = set_fd_nonblocking(f.as_raw_fd());
+        }
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("5");
+        configure_isolated_pgroup(&mut cmd);
+        if let Ok(child) = cmd.spawn() {
+            let pid = child.id() as c_int;
+            let start = read_linux_monotonic_ns().unwrap_or(0);
+            assert!(matches!(
+                wait_pid_with_deadline(pid, start, 3_000_000),
+                Ok(None)
+            ));
+            let st = stop_pgroup_and_reap(
+                pid,
+                KillPolicy::Term {
+                    grace_ns: 5_000_000,
+                    warn_after_ns: None,
+                },
+            );
+            assert!(!matches!(st, ProcStatus::Ok));
+            let _ = std::mem::ManuallyDrop::new(child);
+        }
     }
 }
