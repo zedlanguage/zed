@@ -239,7 +239,13 @@ fn build_borrowed_tuple_fixture() -> (ZirModule, RegionId, ModuleRcPlan, ValueId
     let mut z = ZirModule::new();
     let body = reg(&mut z, RegionKind::Function);
     let p0 = param(&mut z, body, 0);
+    let p_bad = param(&mut z, body, 1);
+    let i2 = ZirType::Tuple(vec![ZirType::Int, ZirType::Int]);
+    z.edge_facts.insert(p0, EdgeFact::typed(i2));
+    let bad_u = ZirType::Union(vec![ZirType::Atom(SymId(1)), ZirType::Int]);
+    z.edge_facts.insert(p_bad, EdgeFact::typed(bad_u));
     let (n_ok, tg_ok) = node(&mut z, body, NodeKind::Prim(PrimOp::TupleGet(0)), &[p0]);
+    let _ = prim(&mut z, body, PrimOp::TupleGet(0), &[p_bad]);
     let [tg_imp, tg_xr, tg_dup, tg_ru, tg_res, tg_dbl, tg_oth] =
         [0; 7].map(|_| prim(&mut z, body, PrimOp::TupleGet(0), &[p0]));
     let (n_pred, _) = node(
@@ -278,22 +284,26 @@ fn build_borrowed_tuple_fixture() -> (ZirModule, RegionId, ModuleRcPlan, ValueId
             source_node: n_ok,
             tag: SymId(1),
         },
-        RcOp::DismantleTake {
-            agg: p0,
-            field_index: 0,
-            slot_mask: 1,
-            dst: tg_ok,
-        },
         RcOp::Drop(tg_dbl),
     ];
-    rc.node_ops.insert(
-        n_ok,
-        NodeRcOps {
-            input_modes: Vec::new(),
-            pre,
-            post,
-        },
-    );
+    let ops_ok = NodeRcOps {
+        input_modes: Vec::new(),
+        pre,
+        post,
+    };
+    rc.node_ops.insert(n_ok, ops_ok);
+    let dt = RcOp::DismantleTake {
+        agg: p0,
+        field_index: 0,
+        slot_mask: 1,
+        dst: tg_dup,
+    };
+    let ops_pred = NodeRcOps {
+        input_modes: Vec::new(),
+        pre: Vec::new(),
+        post: vec![dt],
+    };
+    rc.node_ops.insert(n_pred, ops_pred);
     let exits = [tg_ok, tg_imp, tg_xr, tg_dup, tg_ru, tg_res]
         .map(RcOp::Drop)
         .to_vec();
@@ -322,6 +332,9 @@ fn o15b_borrowed_tuple_get_covers_all_predicates_rc_ops_and_jit_exec() -> TestRe
     let mut jz = ZirModule::new();
     let jb = reg(&mut jz, RegionKind::Function);
     let jp = param(&mut jz, jb, 0);
+    let pair_t = ZirType::Tuple(vec![ZirType::Int, ZirType::Int]);
+    let ju = ZirType::Union(vec![ZirType::Atom(SymId(1)), pair_t]);
+    jz.edge_facts.insert(jp, EdgeFact::typed(ju));
     let jtg = prim(&mut jz, jb, PrimOp::TupleGet(0), &[jp]);
     let jchk = prim(&mut jz, jb, PrimOp::AtomIs(SymId(1)), &[jtg]);
     set_res(&mut jz, jb, jchk);
