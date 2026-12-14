@@ -314,11 +314,11 @@ mod tests {
                 eb,
                 zed_zir::ApplyTarget::Direct(callee_fid),
                 &[xs, flag_b],
-                res_f.clone(),
+                std::slice::from_ref(&res_f),
                 sp,
             )
             .expect("call_rest");
-        mb.set_region_results(eb, &[call_rest]).expect("reb");
+        mb.set_region_results(eb, &call_rest).expect("reb");
         let (eh, _) = mb.create_region(RegionKind::ElseHandler, &[]).expect("eh");
         mb.set_region_results(eh, &[xs]).expect("reh");
         let (_, eo) = mb
