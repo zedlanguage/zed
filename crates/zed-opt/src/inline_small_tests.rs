@@ -4,10 +4,12 @@ use zed_ds::Id;
 use zed_intern::Interner;
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, ElseArm, FuncId, IdSpan, ModuleBuilder, NodeKind, ParamSpec,
-    PrimOp, RegionId, RegionKind, ValueId, ZirModule, ZirType, validate_module,
+    ApplyTarget, ConstVal, DomainSummary, EdgeFact, ElseArm, FuncId, IdSpan, IntInterval,
+    ModuleBuilder, NodeKind, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirModule, ZirType,
+    plan_module_rc, validate_module, verify_rc_balance,
 };
 
+use crate::inline_leaf::inline_small_leaf_calls;
 use crate::inline_small::{InlineSmallConfig, inline_small_helpers};
 
 fn i_fact() -> EdgeFact {
@@ -352,4 +354,97 @@ fn inline_small_covers_gamma_too_large_and_defensive_oob_ids() {
     let stats = inline_small_helpers(&mut zir, &cfg);
     assert_eq!(stats.inlined_calls, 0);
     assert!(stats.skipped_too_large >= 1);
+}
+
+fn emit_two_gamma_checked_map(
+    b: &mut ModuleBuilder,
+    it: &mut Interner,
+    nf: zed_intern::SymId,
+    sig: &[ParamSpec; 3],
+    out_f: &EdgeFact,
+) -> Result<FuncId, Box<dyn std::error::Error>> {
+    let (sp, map_f, bool_f, nf_f) = (
+        Span::synthetic(),
+        sig[0].fact.clone(),
+        EdgeFact::typed(ZirType::Bool),
+        EdgeFact::typed(ZirType::Atom(Some(nf))),
+    );
+    let (f_chk, r_chk, ps) = b.begin_function(it.intern("update_checked"), sig, false, sp)?;
+    let (_, z0) = b.emit_const(r_chk, ConstVal::Int(0.into()), sig[1].fact.clone(), sp)?;
+    let (_, neg) = b.emit_prim(r_chk, PrimOp::Lt, &[ps[1], z0], bool_f.clone(), sp)?;
+    let (b_ok, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, has_k) = b.emit_prim(b_ok, PrimOp::MapContains, &ps[..2], bool_f, sp)?;
+    let (b_miss, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, c_nf1) = b.emit_const(b_miss, ConstVal::Atom(nf), nf_f.clone(), sp)?;
+    b.set_region_results(b_miss, &[c_nf1])?;
+    let (b_hit, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, m2) = b.emit_prim(b_hit, PrimOp::MapSet, &ps, map_f, sp)?;
+    b.set_region_results(b_hit, &[m2])?;
+    let out_s = std::slice::from_ref(out_f);
+    let (_, inner_g) = b.emit_gamma(b_ok, has_k, &[], &[b_miss, b_hit], out_s, sp)?;
+    b.set_region_results(b_ok, &inner_g)?;
+    let (b_neg, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, c_nf2) = b.emit_const(b_neg, ConstVal::Atom(nf), nf_f, sp)?;
+    b.set_region_results(b_neg, &[c_nf2])?;
+    let (_, outer_g) = b.emit_gamma(r_chk, neg, &[], &[b_ok, b_neg], out_s, sp)?;
+    b.set_region_results(r_chk, &outer_g)?;
+    Ok(f_chk)
+}
+
+#[test]
+fn inline_small_and_leaf_inline_passthrough_wrapper_and_preserve_restitution()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut it, sp, mut b) = (Interner::new(), Span::synthetic(), ModuleBuilder::new());
+    let nf = it.intern("notFound");
+    let map_ty = ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int));
+    let map_f = EdgeFact::typed(map_ty.clone());
+    let int_f = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed((-8).into(), 64.into()),
+    ));
+    let i_ps = ParamSpec::new(int_f);
+    let sig = [ParamSpec::new(map_f.clone()), i_ps.clone(), i_ps];
+    let out_f = EdgeFact::typed(ZirType::Union(vec![map_ty, ZirType::Atom(Some(nf))]));
+    let f_chk = emit_two_gamma_checked_map(&mut b, &mut it, nf, &sig, &out_f)?;
+    let out_s = std::slice::from_ref(&out_f);
+
+    let (f_wrap, r_wrap, wp) = b.begin_function(it.intern("wrap_update"), &sig, false, sp)?;
+    let (_, wo) = b.emit_apply(r_wrap, ApplyTarget::Direct(f_chk), &wp, out_s, sp)?;
+    b.set_region_results(r_wrap, &wo)?;
+
+    let (_, r_c1, p1) = b.begin_function(it.intern("caller_else"), &sig, true, sp)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (_, ebo) = b.emit_apply(eb, ApplyTarget::Direct(f_wrap), &p1, out_s, sp)?;
+    b.set_region_results(eb, &ebo)?;
+    let nf_ps = [ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(nf))))];
+    let (eh, _) = b.create_region(RegionKind::ElseHandler, &nf_ps)?;
+    b.set_region_results(eh, &[p1[0]])?;
+    let arm = ElseArm {
+        atom: nf,
+        handler: eh,
+    };
+    let map_s = std::slice::from_ref(&map_f);
+    let (_, r1) = b.emit_else_handle(r_c1, eb, &[arm], None, &[], map_s, sp)?;
+    b.set_region_results(r_c1, &r1)?;
+
+    let (f_c2, r_c2, p2) = b.begin_function(it.intern("caller_gamma"), &sig, true, sp)?;
+    let (_, go_call) = b.emit_apply(r_c2, ApplyTarget::Direct(f_wrap), &p2, out_s, sp)?;
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let (_, is_nf) = b.emit_prim(r_c2, PrimOp::AtomIs(nf), &go_call, bool_f, sp)?;
+    let (gb_ok, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(gb_ok, &go_call)?;
+    let (gb_err, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(gb_err, &[p2[0]])?;
+    let (_, r2) = b.emit_gamma(r_c2, is_nf, &[], &[gb_ok, gb_err], map_s, sp)?;
+    b.set_region_results(r_c2, &r2)?;
+    b.set_entry(f_c2);
+
+    let mut zir = b.finish();
+    let cfg = InlineSmallConfig::default();
+    assert_eq!(inline_small_helpers(&mut zir, &cfg).inlined_calls, 2);
+    assert_eq!(inline_small_leaf_calls(&mut zir).calls_inlined, 1);
+    validate_module(&zir)?;
+    let rc = plan_module_rc(&zir)?;
+    verify_rc_balance(&zir, &rc)?;
+    assert_eq!(rc.restitute_count(), 2);
+    Ok(())
 }

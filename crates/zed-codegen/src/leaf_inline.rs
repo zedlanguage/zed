@@ -12,6 +12,13 @@ use zed_zir::{
     RegionId, ValueDef, ValueId, ValueOrigin, ZirModule,
 };
 
+#[path = "leaf_inline_restitute.rs"]
+mod leaf_inline_restitute;
+
+use self::leaf_inline_restitute::{
+    apply_subst_in_regions, breaks_call_restitution_with_subst, collect_region_gamma_guard_sources,
+    resolve_subst,
+};
 const LARGE_MODULE_INLINE_CAP: usize = 64;
 const MAX_INLINE_NODES: usize = 24;
 const MAX_INLINE_REGIONS: usize = 8;
@@ -203,10 +210,13 @@ fn inline_region_calls(
         .regions
         .get(rid)
         .map_or_else(Vec::new, |r| r.nodes.clone());
+    let gamma_sources = collect_region_gamma_guard_sources(zir, rid, &old_nodes);
     let mut new_nodes = Vec::with_capacity(old_nodes.len());
     let mut count = 0usize;
     for nid in old_nodes {
-        let Some(callee_fid) = match_eligible_call(zir, caller_fid, nid, eligible) else {
+        let Some(callee_fid) =
+            match_eligible_call(zir, caller_fid, rid, nid, eligible, &gamma_sources, subst)
+        else {
             new_nodes.push(nid);
             continue;
         };
@@ -232,8 +242,11 @@ fn inline_region_calls(
 fn match_eligible_call(
     zir: &ZirModule,
     caller_fid: FuncId,
+    caller_rid: RegionId,
     nid: NodeId,
     eligible: &FastHashMap<FuncId, usize>,
+    gamma_sources: &FastHashSet<NodeId>,
+    subst: &FastHashMap<ValueId, ValueId>,
 ) -> Option<FuncId> {
     let node = zir.nodes.get(nid)?;
     let NodeKind::Apply {
@@ -245,8 +258,20 @@ fn match_eligible_call(
     if callee_fid == caller_fid || !eligible.contains_key(&callee_fid) {
         return None;
     }
-    let reg = zir.regions.get(zir.funcs.get(callee_fid)?.body)?;
-    if reg.params.len() != node.inputs.len() || reg.results.len() != 1 || node.outputs.len() != 1 {
+    let callee_body = zir.funcs.get(callee_fid)?.body;
+    let reg = zir.regions.get(callee_body)?;
+    if reg.params.len() != node.inputs.len()
+        || reg.results.len() != 1
+        || node.outputs.len() != 1
+        || breaks_call_restitution_with_subst(
+            zir,
+            caller_rid,
+            nid,
+            callee_body,
+            gamma_sources,
+            subst,
+        )
+    {
         return None;
     }
     Some(callee_fid)
@@ -453,45 +478,6 @@ fn clone_value_def(
     });
     zir.edge_facts.push(fact);
     new_vid
-}
-
-fn resolve_subst(subst: &FastHashMap<ValueId, ValueId>, mut vid: ValueId) -> ValueId {
-    let mut steps = 0usize;
-    while let Some(&next) = subst.get(&vid) {
-        if next == vid || steps >= 64 {
-            break;
-        }
-        vid = next;
-        steps += 1;
-    }
-    vid
-}
-
-fn apply_subst_in_regions(
-    zir: &mut ZirModule,
-    regions: &[RegionId],
-    subst: &FastHashMap<ValueId, ValueId>,
-) {
-    for &rid in regions {
-        let nodes = zir
-            .regions
-            .get(rid)
-            .map_or_else(Vec::new, |r| r.nodes.clone());
-        for nid in nodes {
-            if let Some(span) = zir.nodes.get(nid).map(|n| n.inputs)
-                && let Some(range) = span.checked_range(zir.value_pool.len())
-            {
-                for slot in &mut zir.value_pool[range] {
-                    *slot = resolve_subst(subst, *slot);
-                }
-            }
-        }
-        if let Some(reg) = zir.regions.get_mut(rid) {
-            for res in &mut reg.results {
-                *res = resolve_subst(subst, *res);
-            }
-        }
-    }
 }
 
 pub(crate) use crate::ssa_o15b_fast::maybe_inline_leaf_calls;
