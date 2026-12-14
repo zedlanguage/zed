@@ -441,39 +441,44 @@ pub(crate) fn host_isa_pic(opt: OptLevel) -> Result<OwnedTargetIsa, CodegenError
 /// Compiles a pure `i64` [`ZirGraph`] with Cranelift JIT and executes `zed_root`,
 /// returning `Err(CodegenError::Runtime(_))` on signed `i64` arithmetic overflow.
 pub fn eval_i64_jit(graph: &ZirGraph, opt: OptLevel) -> Result<i64, CodegenError> {
-    let isa = host_isa(opt)?;
-    let builder = JITBuilder::with_isa(isa, default_libcall_names());
-    let mut module = JITModule::new(builder);
-    let func_id = root_i64::lower_root_i64(&mut module, graph, true)?;
-    module.finalize_definitions()?;
-    let code_ptr = module.get_finalized_function(func_id);
-    let mut overflowed: u8 = 0;
-    #[expect(
-        unsafe_code,
-        reason = "Cranelift JIT returns a finalized function pointer with ABI `extern \"C\" fn(*mut u8) -> i64`"
-    )]
-    // SAFETY: `zed_root` was compiled with signature `(*mut u8) -> i64` in the default
-    // host calling convention and finalized above; `module` and `overflowed` remain
-    // alive until after the call returns.
-    let result = unsafe {
-        let entry: extern "C" fn(*mut u8) -> i64 = std::mem::transmute(code_ptr);
-        entry(&raw mut overflowed)
-    };
-    if overflowed != 0 {
-        return Err(CodegenError::Runtime(
-            "signed i64 arithmetic overflow in eval_i64_jit".to_owned(),
-        ));
-    }
-    Ok(result)
+    host_isa(opt).and_then(|isa| {
+        let builder = JITBuilder::with_isa(isa, default_libcall_names());
+        let mut module = JITModule::new(builder);
+        let func_id = root_i64::lower_root_i64(&mut module, graph, true)?;
+        module.finalize_definitions().map_err(CodegenError::from)?;
+        let code_ptr = module.get_finalized_function(func_id);
+        let mut overflowed: u8 = 0;
+        #[expect(
+            unsafe_code,
+            reason = "Cranelift JIT returns a finalized function pointer with ABI `extern \"C\" fn(*mut u8) -> i64`"
+        )]
+        // SAFETY: `zed_root` was compiled with signature `(*mut u8) -> i64` in the default
+        // host calling convention and finalized above; `module` and `overflowed` remain
+        // alive until after the call returns.
+        let result = unsafe {
+            let entry: extern "C" fn(*mut u8) -> i64 = std::mem::transmute(code_ptr);
+            entry(&raw mut overflowed)
+        };
+        if overflowed != 0 {
+            return Err(CodegenError::Runtime(
+                "signed i64 arithmetic overflow in eval_i64_jit".to_owned(),
+            ));
+        }
+        Ok(result)
+    })
 }
 
 /// Compiles a pure `i64` [`ZirGraph`] into an AOT relocatable object file (`.o` bytes).
 pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenError> {
-    let isa = host_isa(opt)?;
-    let builder = ObjectBuilder::new(isa, "zed_unit", default_libcall_names())?;
-    let mut module = ObjectModule::new(builder);
-    let _func_id = root_i64::lower_root_i64(&mut module, graph, false)?;
-    module.finish().emit().map_err(backend_err)
+    host_isa(opt)
+        .and_then(|isa| {
+            ObjectBuilder::new(isa, "zed_unit", default_libcall_names()).map_err(CodegenError::from)
+        })
+        .and_then(|builder| {
+            let mut module = ObjectModule::new(builder);
+            let _func_id = root_i64::lower_root_i64(&mut module, graph, false)?;
+            module.finish().emit().map_err(backend_err)
+        })
 }
 #[cfg(test)]
 mod wave_o21_cov_tests_a;
