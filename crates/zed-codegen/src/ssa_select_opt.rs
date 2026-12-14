@@ -33,135 +33,135 @@ const fn is_select_scalar_repr(repr: ValRepr) -> bool {
     )
 }
 
-fn is_pure_select_node<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, nid: NodeId, depth: u8) -> bool {
-    fl.mctx.zir.nodes.get(nid).is_some_and(|node| {
-        let opt = fl.mctx.opt.node(nid);
-        let has_rc = fl
-            .mctx
-            .rc
-            .node(nid)
-            .is_some_and(|o| !o.pre.is_empty() || !o.post.is_empty());
-        if has_rc
-            || fl.mctx.share.has_node_promotions(nid)
-            || opt.is_dead
-            || opt.cse_alias.is_some()
-            || opt.const_fold.is_some()
+enum SelectOp {
+    Const(zed_zir::ConstId),
+    Prim(PrimOp),
+    Gamma(zed_zir::IdSpan),
+}
+
+fn classify_select_node<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    depth: u8,
+) -> Option<SelectOp> {
+    let node = fl.mctx.zir.nodes.get(nid)?;
+    let opt = fl.mctx.opt.node(nid);
+    let has_rc = fl
+        .mctx
+        .rc
+        .node(nid)
+        .is_some_and(|o| !o.pre.is_empty() || !o.post.is_empty());
+    if has_rc
+        || fl.mctx.share.has_node_promotions(nid)
+        || opt.is_dead
+        || opt.cse_alias.is_some()
+        || opt.const_fold.is_some()
+    {
+        return None;
+    }
+    let outs = fl.mctx.zir.node_outputs(nid)?;
+    let unboxed = outs
+        .iter()
+        .all(|&v| fl.mctx.opt.repr(v) != ValRepr::BoxedWord);
+    match node.kind {
+        NodeKind::Const(cid) if unboxed => Some(SelectOp::Const(cid)),
+        NodeKind::Gamma { branches }
+            if depth > 0 && outs.len() == 1 && is_select_scalar_repr(fl.mctx.opt.repr(outs[0])) =>
         {
-            return false;
+            let ins = fl.mctx.zir.node_inputs(nid)?;
+            let brs = fl.mctx.zir.gamma_branches(branches)?;
+            (ins.first()
+                .is_some_and(|&s| fl.mctx.opt.repr(s) == ValRepr::UnboxedBool)
+                && brs.len() == 2
+                && brs
+                    .iter()
+                    .all(|&r| is_pure_select_region(fl, r, depth - 1).is_some()))
+            .then_some(SelectOp::Gamma(branches))
         }
-        let outs = fl.mctx.zir.node_outputs(nid).unwrap_or(&[]);
-        let unboxed = outs
-            .iter()
-            .all(|&v| fl.mctx.opt.repr(v) != ValRepr::BoxedWord);
-        match node.kind {
-            NodeKind::Const(_) => unboxed,
-            NodeKind::Gamma { branches }
-                if depth > 0
-                    && outs.len() == 1
-                    && is_select_scalar_repr(fl.mctx.opt.repr(outs[0])) =>
-            {
-                let ins = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]);
-                let brs = fl.mctx.zir.gamma_branches(branches).unwrap_or(&[]);
-                ins.first()
-                    .is_some_and(|&s| fl.mctx.opt.repr(s) == ValRepr::UnboxedBool)
-                    && brs.len() == 2
-                    && brs
-                        .iter()
-                        .all(|&r| is_pure_select_region(fl, r, depth - 1).is_some())
-            }
-            NodeKind::Prim(op) if unboxed => {
-                let ins = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]);
-                ins.iter()
-                    .all(|&v| fl.mctx.opt.repr(v) != ValRepr::BoxedWord)
-                    && match op {
-                        PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Neg | PrimOp::Abs => {
-                            opt.elide_overflow
-                                || outs.first().is_some_and(|&v| {
-                                    matches!(
-                                        fl.mctx.opt.repr(v),
-                                        ValRepr::UnboxedF32 | ValRepr::UnboxedF64
-                                    )
-                                })
-                        }
-                        PrimOp::Shr => ins
-                            .get(1)
-                            .and_then(|&v| resolve_const_i64(fl, v))
-                            .is_some_and(|k| (0..64).contains(&k)),
-                        PrimOp::Shl => ins.first().zip(ins.get(1)).is_some_and(|(&l, &r)| {
-                            shl_const_fits_i64(fl, l, r, opt.elide_overflow).is_some()
-                        }),
-                        PrimOp::BitAnd
-                        | PrimOp::BitOr
-                        | PrimOp::BitXor
-                        | PrimOp::BitNot
-                        | PrimOp::Eq
-                        | PrimOp::Ne
-                        | PrimOp::Lt
-                        | PrimOp::Le
-                        | PrimOp::Gt
-                        | PrimOp::Ge
-                        | PrimOp::And
-                        | PrimOp::Or
-                        | PrimOp::Not
-                        | PrimOp::Xor => true,
-                        _ => false,
+        NodeKind::Prim(op) if unboxed => {
+            let ins = fl.mctx.zir.node_inputs(nid)?;
+            let ok = ins
+                .iter()
+                .all(|&v| fl.mctx.opt.repr(v) != ValRepr::BoxedWord)
+                && match op {
+                    PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Neg | PrimOp::Abs => {
+                        opt.elide_overflow
+                            || outs.first().is_some_and(|&v| {
+                                matches!(
+                                    fl.mctx.opt.repr(v),
+                                    ValRepr::UnboxedF32 | ValRepr::UnboxedF64
+                                )
+                            })
                     }
-            }
-            _ => false,
+                    PrimOp::Shr => ins
+                        .get(1)
+                        .and_then(|&v| resolve_const_i64(fl, v))
+                        .is_some_and(|k| (0..64).contains(&k)),
+                    PrimOp::Shl => ins.first().zip(ins.get(1)).is_some_and(|(&l, &r)| {
+                        shl_const_fits_i64(fl, l, r, opt.elide_overflow).is_some()
+                    }),
+                    PrimOp::BitAnd
+                    | PrimOp::BitOr
+                    | PrimOp::BitXor
+                    | PrimOp::BitNot
+                    | PrimOp::Eq
+                    | PrimOp::Ne
+                    | PrimOp::Lt
+                    | PrimOp::Le
+                    | PrimOp::Gt
+                    | PrimOp::Ge
+                    | PrimOp::And
+                    | PrimOp::Or
+                    | PrimOp::Not
+                    | PrimOp::Xor => true,
+                    _ => false,
+                };
+            ok.then_some(SelectOp::Prim(op))
         }
-    })
+        _ => None,
+    }
 }
 
 fn is_pure_select_region<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
     depth: u8,
-) -> Option<ValueId> {
-    fl.mctx
-        .zir
-        .regions
-        .get(rid)
-        .zip(fl.mctx.rc.region(rid))
-        .and_then(|(reg, rplan)| {
-            let dirty = reg.results.len() != 1
-                || !reg.params.is_empty()
-                || !rplan.entry_ops.is_empty()
-                || !rplan.exit_ops.is_empty()
-                || !fl.mctx.rc.region_refills(rid).is_empty()
-                || fl.mctx.share.has_region_exit_promotions(rid)
-                || rplan.node_order.len() > MAX_SELECT_ARM_OPS;
-            (!dirty
-                && rplan
-                    .node_order
-                    .iter()
-                    .all(|&n| is_pure_select_node(fl, n, depth)))
-            .then(|| reg.results[0])
-        })
+) -> Option<(ValueId, Vec<(NodeId, SelectOp)>)> {
+    let (reg, rplan) = fl.mctx.zir.regions.get(rid).zip(fl.mctx.rc.region(rid))?;
+    let dirty = reg.results.len() != 1
+        || !reg.params.is_empty()
+        || !rplan.entry_ops.is_empty()
+        || !rplan.exit_ops.is_empty()
+        || !fl.mctx.rc.region_refills(rid).is_empty()
+        || fl.mctx.share.has_region_exit_promotions(rid)
+        || rplan.node_order.len() > MAX_SELECT_ARM_OPS;
+    if dirty {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(rplan.node_order.len());
+    for &nid in &rplan.node_order {
+        ops.push((nid, classify_select_node(fl, nid, depth)?));
+    }
+    Some((reg.results[0], ops))
 }
 
 fn eval_pure_select_region<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    rid: RegionId,
     res_vid: ValueId,
+    ops: Vec<(NodeId, SelectOp)>,
     out_repr: ValRepr,
 ) -> Result<Value, CodegenError> {
-    let nodes = fl
-        .mctx
-        .rc
-        .region(rid)
-        .map_or_else(Vec::new, |rp| rp.node_order.clone());
-    for nid in nodes {
+    for (nid, op) in ops {
         let opt = fl.mctx.opt.node(nid);
         let ovid = fl.mctx.zir.node_outputs(nid).unwrap_or(&[])[0];
-        let kind = fl.mctx.zir.nodes.get(nid).map(|n| n.kind);
         let repr = fl.mctx.opt.repr(ovid);
-        let val = match kind {
-            Some(NodeKind::Const(cid)) => emit_const(fl, cid, Some(ovid), repr)?,
-            Some(NodeKind::Prim(op)) => {
+        let val = match op {
+            SelectOp::Const(cid) => emit_const(fl, cid, Some(ovid), repr)?,
+            SelectOp::Prim(pop) => {
                 let ins = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
-                emit_prim(fl, nid, op, &ins, repr, opt)?
+                emit_prim(fl, nid, pop, &ins, repr, opt)?
             }
-            Some(NodeKind::Gamma { branches }) => {
+            SelectOp::Gamma(branches) => {
                 let ins = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
                 let brs = fl.mctx.zir.gamma_branches(branches).unwrap_or(&[]).to_vec();
                 let mut c_vals = Vec::with_capacity(1);
@@ -169,7 +169,6 @@ fn eval_pure_select_region<M: Module>(
                 try_emit_nested_select_gamma(fl, c_vals[0], brs[0], brs[1], &[], repr)?
                     .unwrap_or(SsaVal::Unit)
             }
-            _ => SsaVal::Unit,
         };
         fl.set_val(ovid, val);
     }
@@ -193,14 +192,14 @@ pub(crate) fn try_emit_nested_select_gamma<M: Module>(
     if !is_select_scalar_repr(out_repr) {
         return Ok(None);
     }
-    let (Some(res_f), Some(res_t)) = (
+    let (Some((res_f, ops_f)), Some((res_t, ops_t))) = (
         is_pure_select_region(fl, br_false, MAX_SELECT_GAMMA_DEPTH - 1),
         is_pure_select_region(fl, br_true, MAX_SELECT_GAMMA_DEPTH - 1),
     ) else {
         return Ok(None);
     };
-    let rf = eval_pure_select_region(fl, br_false, res_f, out_repr)?;
-    let rt = eval_pure_select_region(fl, br_true, res_t, out_repr)?;
+    let rf = eval_pure_select_region(fl, res_f, ops_f, out_repr)?;
+    let rt = eval_pure_select_region(fl, res_t, ops_t, out_repr)?;
     let chosen = fl.builder.ins().select(cond, rt, rf);
     Ok(Some(match out_repr {
         ValRepr::UnboxedBool => SsaVal::Bool(chosen),
