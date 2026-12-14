@@ -1190,13 +1190,13 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
     )?;
     let (n_str_ty, _) = bbad.emit_const(
         rbad,
-        ConstVal::Str(it.intern("s")),
+        ConstVal::Str("s".to_owned()),
         EdgeFact::typed(ZirType::Str),
         sp,
     )?;
     let (n_bad_c, _) = bbad.emit_const(
         rbad,
-        ConstVal::Str(it.intern("c")),
+        ConstVal::Str("c".to_owned()),
         EdgeFact::typed(ZirType::Int),
         sp,
     )?;

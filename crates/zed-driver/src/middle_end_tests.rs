@@ -898,7 +898,7 @@ fn guard_ad_opt_and_cryptosafe_edge_coverage() {
     // Exercise egraph_subdag invalid-limits error propagation (`converge_one_subdag` + caller `?`).
     let loop_u = crate::compile_source(
         "o4b_subdag_err.zed",
-        "f(n: int) -> int = loop i { initial .a = 0; while i < n; a' = (a + 0) + i; }.a;\nmain() -> int = f(4);\n",
+        "main(n: int) -> int = loop i { initial .a = 0; while i < n; a' = (a + 0) + i; }.a;\n",
         CompileConfig::at(MiddleEndLevel::Off),
     )
     .unwrap();

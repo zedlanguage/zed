@@ -137,12 +137,16 @@ fn converge_one_subdag(
 
     let result_is_float = matches!(sd.root_type, ZirType::F64 | ZirType::F32);
     let sat = saturate_and_extract(&mut eg, root, result_is_float, cfg)?;
-    let extracted_ops = sat
+    let extracted_ops: usize = sat
         .extracted
         .nodes
         .iter()
-        .filter(|n| !matches!(n, ExtractedNode::Var(_)))
-        .count();
+        .map(|n| match n {
+            ExtractedNode::Var(_) => 0,
+            ExtractedNode::AcMulti(_, leaves) => leaves.len().saturating_sub(1),
+            _ => 1,
+        })
+        .sum();
     let improved = extracted_ops < sd.node_ids.len();
     if !improved {
         return Ok(None);
