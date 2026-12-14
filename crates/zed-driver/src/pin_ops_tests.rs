@@ -1,7 +1,11 @@
 //! Unit tests covering edge and error-propagation paths in [`super`].
 
 use super::*;
+use crate::pin_ops_diamond::verify_hash_scoped_lockfile_entries;
+use crate::pin_workflow::{check_missing_strict_entries, record_missing_lockfile_pins};
+use crate::workspace_diags::{pin_mismatch_to_doc, pin_parse_error_to_doc};
 use zed_hash::{Domain, Hasher};
+use zed_span::SourceMap;
 
 #[test]
 fn covers_pin_ops_edge_helpers() {
