@@ -116,7 +116,7 @@ local type ConstFrame = #ceEval(ExprId) | #ceUnary(UnaryOp) | #ceBin(BinOp) | #c
 local struct ConstMach { fs: [ConstFrame], vs: [int] }
 
 /// Enforces signed 64-bit integer bounds `[-2^63, 2^63 - 1]` for top-level constant results.
-local check_const_i64(v: int) -> int | CompileErr = if v < -9223372036854775808
+local check_const_i64(v: int) -> int | CompileErr = if v < -9223372036854775807 - 1
   || v > 9223372036854775807 then err_check("signed 64-bit overflow in top-level constant") else v;
 
 /// Evaluates one constant binary operator with fail-closed division-by-zero and signed 64-bit overflow
