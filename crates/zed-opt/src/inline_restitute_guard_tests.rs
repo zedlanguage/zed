@@ -152,11 +152,17 @@ fn type_atom_and_passthrough_classifiers_cover_all_variants() -> TRes {
         ZirType::Tuple(vec![arr_ty(), ZirType::Int]),
         ZirType::Atom(Some(emp)),
     ]));
-    let (_, r_apop, app) = b.begin_function(it.intern("wrap_apop"), &[a_ps.clone()], false, sp)?;
+    let (_, r_apop, app) = b.begin_function(
+        it.intern("wrap_apop"),
+        std::slice::from_ref(&a_ps),
+        false,
+        sp,
+    )?;
     let apo = prim1(&mut b, r_apop, PrimOp::ArrayPop, &app, pop_out)?;
     b.set_region_results(r_apop, &[apo])?;
 
-    let (_, r_id, idp) = b.begin_function(it.intern("id_arr"), &[a_ps.clone()], false, sp)?;
+    let (_, r_id, idp) =
+        b.begin_function(it.intern("id_arr"), std::slice::from_ref(&a_ps), false, sp)?;
     b.set_region_results(r_id, &idp)?;
     let (_, r_two, twp) =
         b.begin_function(it.intern("two_res"), &[a_ps.clone(), a_ps], false, sp)?;
