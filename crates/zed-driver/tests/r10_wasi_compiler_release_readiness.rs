@@ -254,7 +254,7 @@ fn t03_selfhost_cli_post_retire_lockstep_parity() -> TestRes {
              \"--dot-assign\", \"wasi_main.zed\", \"-o\", \"out.wasm\"\n\
            ]) {{\n\
              #usageErr(_) -> false,\n\
-             opts -> opts.target == \"wasm32-wasip1\" && opts.out_path == \"out.wasm\",\n\
+             opts -> opts.target == \"wasm32-unknown-unknown\" && opts.out_path == \"out.wasm\",\n\
            }};\n\
            bad_ok = match parse_build_args([\"zedc\", \"build\", \"--bogus\", \"a.zed\"]) {{\n\
              #usageErr(_) -> true,\n\
