@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::DenseMap;
-use zed_zir::{EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin};
+use zed_zir::{EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use super::analyze::{BodyScan, DimPlan, DpMode, ElseKind, MatrixPlan, Reject};
 use super::guard::{DimRange, GuardArena, GuardCtx, GuardNode, const_int_of};

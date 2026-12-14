@@ -43,6 +43,7 @@ enum EvalTask<'a> {
 }
 
 /// Strictly iterative exact evaluator with short-circuiting boolean operators.
+#[cfg(test)]
 pub(crate) fn eval_expr(
     expr: &ProofExpr,
     initial_env: &FastHashMap<SymId, ProofVal>,

@@ -15,7 +15,6 @@ use zed_zir::{
 use super::affine_wf::{AffineWavefrontShape, solve_affine_wavefront};
 use super::analyze_domain::{DomainInput, ParamDomain, path_conditions, plan_domain};
 use super::guard::{GuardArena, GuardCtx, const_int_of};
-pub(crate) use super::special_func_mask;
 
 /// Maximum number of recursion indices lowered.
 pub(crate) const MAX_REC_DIMS: usize = 6;
