@@ -123,7 +123,9 @@ fn add_escape_and_horiz_callers(
     let p_cap = call1(b, mix_b, prod, mps[0], f_arr())?;
     let (gb0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (ig0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, igl0) = b.emit_prim(ig0, PrimOp::ArrayLen, &[p_cap], f_int(), sp())?;
+    let igz0 = c_int(b, ig0, 0)?;
+    let (_, ig_push) = b.emit_prim(ig0, PrimOp::ArrayPush, &[p_cap, igz0], f_arr(), sp())?;
+    let (_, igl0) = b.emit_prim(ig0, PrimOp::ArrayLen, &[ig_push], f_int(), sp())?;
     b.set_region_results(ig0, &[igl0])?;
     let (ig1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let igz1 = c_int(b, ig1, 0)?;
@@ -131,8 +133,8 @@ fn add_escape_and_horiz_callers(
     let (_, igv) = b.emit_gamma(gb0, bt, &[], &[ig0, ig1], &[f_int()], sp())?;
     b.set_region_results(gb0, &[igv[0]])?;
     let (gb1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, gl1) = b.emit_prim(gb1, PrimOp::ArrayLen, &[p_cap], f_int(), sp())?;
-    b.set_region_results(gb1, &[gl1])?;
+    let gbz1 = c_int(b, gb1, 0)?;
+    b.set_region_results(gb1, &[gbz1])?;
     let (_, gout1) = b.emit_gamma(mix_b, bt, &[], &[gb0, gb1], &[f_int()], sp())?;
 
     let p_res_cap = call1(b, mix_b, prod, mps[0], f_arr())?;

@@ -17,7 +17,7 @@ use super::clone::{
     collect_subtree_regions, compute_subtree_uses, const_bool_of, const_i64_of, push_value_slice,
 };
 
-fn const_atom_of(module: &ZirModule, vid: ValueId) -> Option<SymId> {
+pub(super) fn const_atom_of(module: &ZirModule, vid: ValueId) -> Option<SymId> {
     let ValueOrigin::NodeOutput { node, .. } = module.values.get(vid)?.origin else {
         return None;
     };
@@ -30,7 +30,7 @@ fn const_atom_of(module: &ZirModule, vid: ValueId) -> Option<SymId> {
     }
 }
 
-fn try_fold_trivial_gamma(
+pub(super) fn try_fold_trivial_gamma(
     module: &ZirModule,
     nid: NodeId,
     branches: IdSpan,
@@ -215,7 +215,7 @@ fn neutralize_dead_theta_slots(module: &mut ZirModule, regions: &[RegionId]) {
     }
 }
 
-fn neutralize_guarded_theta_slots(
+pub(super) fn neutralize_guarded_theta_slots(
     module: &mut ZirModule,
     rid: RegionId,
     gamma_nid: NodeId,
@@ -290,7 +290,7 @@ fn neutralize_guarded_theta_slots(
     }
 }
 
-fn neutralize_bare_theta_slots(
+pub(super) fn neutralize_bare_theta_slots(
     module: &mut ZirModule,
     rid: RegionId,
     theta_nid: NodeId,
@@ -352,7 +352,7 @@ fn known_array_make_len(module: &ZirModule, mut v: ValueId) -> Option<usize> {
     None
 }
 
-fn is_dead_prunable_node(module: &ZirModule, nid: NodeId) -> bool {
+pub(super) fn is_dead_prunable_node(module: &ZirModule, nid: NodeId) -> bool {
     let Some(kind) = module.nodes.get(nid).map(|n| n.kind) else {
         return false;
     };

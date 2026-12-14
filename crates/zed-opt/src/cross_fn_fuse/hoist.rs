@@ -153,7 +153,11 @@ fn try_hoist_one_in_tree(
     false
 }
 
-fn match_empty_array_make_in(module: &ZirModule, rid: RegionId, v: ValueId) -> Option<NodeId> {
+pub(super) fn match_empty_array_make_in(
+    module: &ZirModule,
+    rid: RegionId,
+    v: ValueId,
+) -> Option<NodeId> {
     let ValueOrigin::NodeOutput { node, index: 0 } = module.values.get(v)?.origin else {
         return None;
     };
@@ -235,7 +239,7 @@ pub(super) fn subtree_is_pure_no_load_param(
         })
 }
 
-fn match_array_push_producer(
+pub(super) fn match_array_push_producer(
     module: &ZirModule,
     uses: &FastHashMap<ValueId, u32>,
     rid: RegionId,
@@ -395,7 +399,7 @@ fn subtree_has_array_get(module: &ZirModule, root: RegionId) -> bool {
         })
 }
 
-fn validate_producer_body(
+pub(super) fn validate_producer_body(
     module: &ZirModule,
     uses: &FastHashMap<ValueId, u32>,
     prod_body: RegionId,

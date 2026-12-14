@@ -379,7 +379,7 @@ fn verify_gamma_step_lt(
         })
 }
 
-fn collect_body_elem_reads(
+pub(super) fn collect_body_elem_reads(
     module: &ZirModule,
     cons_body: RegionId,
     mid: ValueId,

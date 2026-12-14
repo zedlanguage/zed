@@ -324,7 +324,7 @@ fn find_scalarizable_range_slot(
     None
 }
 
-fn try_scalarize_range_for(
+pub(super) fn try_scalarize_range_for(
     module: &mut ZirModule,
     rid: RegionId,
     gamma_nid: NodeId,
@@ -345,7 +345,7 @@ fn try_scalarize_range_for(
     Some(())
 }
 
-fn collect_exclusive_range_gets(
+pub(super) fn collect_exclusive_range_gets(
     module: &ZirModule,
     tb: RegionId,
     src_p: ValueId,

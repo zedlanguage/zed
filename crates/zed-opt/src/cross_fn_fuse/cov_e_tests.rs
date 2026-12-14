@@ -10,8 +10,8 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_zir::builder::ModuleBuilder;
 use zed_zir::{
-    ConstVal, EdgeFact, IdSpan, KeyPath, KeyStep, NodeId, NodeKind, OriginDescriptor, PrimOp,
-    RegionId, RegionKind, ValueId, ValueKeyPath, ZirModule, validate_module,
+    ConstVal, IdSpan, KeyPath, KeyStep, NodeId, NodeKind, OriginDescriptor, PrimOp, RegionId,
+    RegionKind, ValueId, ValueKeyPath, ZirModule, validate_module,
 };
 
 use super::analyze::{analyze_module_funcs, refresh_func_summary};

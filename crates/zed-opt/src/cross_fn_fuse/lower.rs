@@ -155,7 +155,7 @@ fn process_caller_fusions(
     }
 }
 
-fn try_commit_hoisted_cluster(
+pub(super) fn try_commit_hoisted_cluster(
     work: &mut ZirModule,
     caller_fid: FuncId,
     cluster: &FusionCluster,
