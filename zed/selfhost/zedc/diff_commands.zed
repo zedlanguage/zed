@@ -78,17 +78,7 @@ struct SemanticChange {
   repair_safety: Utf8String,
 }
 
-/// Resolves `<old> <new>` or `<old>..<new>` diff path arguments.
-///
-/// Mirrors `resolve_diff_paths`.
-///
-/// ## Params
-/// - [old]: First argument (`<old>` or `<old>..<new>`).
-/// - [new_opt]: Optional second argument `<new>`.
-///
-/// ## Returns
-/// `#ok((old_path, new_path))` or `#err(reason)`. Finds the first `..` range separator in [s] that is not a
-/// parent-directory `../` or `..\` segment.
+/// Finds the first `..` range separator in [s] that is not a parent-directory `../` or `..\` segment.
 ///
 /// ## Params
 /// - [s]: Input path pair string.
@@ -111,6 +101,7 @@ local find_diff_sep(s: Utf8String, from: int, rem: int) -> int = if rem <= 0 { -
   }
 };
 
+/// Resolves `<old> <new>` or `<old>..<new>` CLI path arguments for `zedc diff`.
 resolve_diff_paths(old: Utf8String, new_opt: Utf8String | #none) -> #ok((Utf8String, Utf8String))
   | #err(Utf8String) = match new_opt {
   #none -> {

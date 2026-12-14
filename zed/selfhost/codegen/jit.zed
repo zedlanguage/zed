@@ -1,6 +1,8 @@
 //! Pure-Zed JIT compilation plan, parameter expectation validation, and entrypoint dispatch model.
 //!
-//! Mirrors: crates/zed-codegen/src/jit.rs, crates/zed-codegen/src/jit_config.rs (`JitConfig`).
+//! Mirrors: crates/zed-codegen/src/jit.rs
+//!
+//! Mirrors: crates/zed-codegen/src/jit_config.rs
 
 import codegen.abi_map.{ConstBlobPool, ValRepr, const_blob_pool_new};
 

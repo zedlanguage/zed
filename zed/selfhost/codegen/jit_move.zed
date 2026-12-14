@@ -1,0 +1,36 @@
+//! Linear-ownership (`JitArg::Move`) JIT invocation and argument validation helpers.
+//!
+//! Mirrors: crates/zed-codegen/src/jit_move.rs
+
+/// Ownership transfer mode for a single JIT call argument.
+type JitArgMode = #borrow | #move;
+
+/// Result of validating a JIT argument's ownership mode against the callee parameter contract.
+type JitMoveCheck = #ok | #errMoveRequired | #errBorrowRequired;
+
+/// Validates that a caller-supplied [arg_mode] matches the callee parameter [expects_move] contract.
+///
+/// ## Params
+/// - [arg_mode]: Caller argument ownership mode.
+/// - [expects_move]: `true` when the callee parameter consumes ownership (`#move`).
+///
+/// ## Returns
+/// [JitMoveCheck] validation verdict.
+validate_jit_arg_mode(arg_mode: JitArgMode, expects_move: bool) -> JitMoveCheck = match arg_mode {
+  #move -> if expects_move { #ok } else { #errBorrowRequired },
+  #borrow -> if expects_move { #errMoveRequired } else { #ok },
+};
+
+/// Counts how many arguments in [modes] require ownership transfer and release on early failure.
+///
+/// ## Params
+/// - [modes]: Argument ownership modes for a pending JIT invocation.
+///
+/// ## Returns
+/// Number of `#move` arguments.
+count_moved_jit_args(modes: [JitArgMode]) -> int = loop i {
+  initial .n = 0;
+  while i < modes.len;
+  m = modes[i] else #outOfBounds -> #borrow;
+  n' = match m { #move -> n + 1, #borrow -> n };
+}.n;

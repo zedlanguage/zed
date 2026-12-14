@@ -855,14 +855,14 @@ fn differential_interval_error_order() -> TestRes {
             let mut h = RtHeap::new();
             let mut other = RtHeap::new();
             let range = h.alloc_range_owned(1, 7, 2, true)?;
-            let data = h.alloc_bytes_owned(&[13])?;
+            let data = h.alloc_bytes_owned(&[13; 16])?;
             let children = if range_first {
                 [&range, &data]
             } else {
                 [&data, &range]
             };
             let arr = h.alloc_array_owned(&children)?;
-            let another = other.alloc_bytes_owned(&[1])?;
+            let another = other.alloc_bytes_owned(&[1; 16])?;
             let mut args = vec![&arr];
             if foreign {
                 args.push(&another);

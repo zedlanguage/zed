@@ -110,5 +110,5 @@ emit_zir_indexed_1d_shell(ctx: ZirLowerer, ab: AxisBound, ascending: bool, fact:
   (c10, get_int_or(outs, 1, init_map))
 }
 
-/// Recovers the element [ZirType] beneath [dims] map layers of an indexed-family carrier.
+/// Recovers the element `ZirType` beneath [dims] map layers of an indexed-family carrier.
 indexed_family_elem_ty(fact: EdgeFact, dims: int) -> ZirType = peel_map_elem_ty(fact.ty, dims);

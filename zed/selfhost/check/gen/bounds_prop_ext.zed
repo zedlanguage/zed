@@ -1,0 +1,39 @@
+//! Extended runtime collection-length bounds and step-variable offset matching (`Wave O2-B`).
+//!
+//! Mirrors: crates/zed-check/src/gen/bounds_prop_ext.rs
+
+/// Sound runtime upper bound (`1 << 60`) for any in-memory collection `.len`/`.count` on 64-bit targets.
+max_runtime_coll_len() -> int = 1152921504606846976;
+
+/// Returns `true` when [op_tag] represents a non-negative runtime collection length operation.
+///
+/// Tag encoding: `0` = ArrayLen, `1` = BytesLen, `2` = StrLen, `3` = StrByteLen, `4` = SetLen, `5` = MapLen,
+/// `6` = IntervalSetLen.
+is_runtime_coll_len_op(op_tag: int) -> bool = op_tag >= 0 && op_tag <= 6;
+
+/// Tightens optional `(lo, hi)` bounds for a runtime collection length expression whose semantic type is
+/// unbounded `int[0..]`.
+tighten_runtime_len_bounds(is_len_op: bool, has_lo: bool, lo: int, has_hi: bool, hi: int) -> (
+  bool,
+  int,
+  bool,
+  int,
+) = if !is_len_op { (has_lo, lo, has_hi, hi) } else {
+  out_lo = if has_lo { lo } else { 0 };
+  out_hi = if has_hi { hi } else { max_runtime_coll_len() };
+  (true, out_lo, true, out_hi)
+};
+
+/// Computes the signed offset of `sv + k`, `k + sv`, or `sv - k` (returning `#none` on overflow).
+step_var_const_offset_val(is_sub: bool, k: int) -> int | #none = if !is_sub { k } else if k
+  == -9223372036854775807 - 1 { #none } else { -k };
+
+/// Tightens pure `Int` closed interval bounds `[lo, hi]` for `Add` (`is_sub == false`) or `Sub`
+/// (`is_sub == true`) when both operands fit within `i64` without overflow.
+tighten_prim_int_interval(is_sub: bool, a_lo: int, a_hi: int, b_lo: int, b_hi: int) -> (int, int) | #none {
+  i64_min = -9223372036854775807 - 1;
+  i64_max = 9223372036854775807;
+  lo = if is_sub { a_lo - b_hi } else { a_lo + b_lo };
+  hi = if is_sub { a_hi - b_lo } else { a_hi + b_hi };
+  if lo >= i64_min && hi <= i64_max { (lo, hi) } else { #none }
+}

@@ -132,8 +132,17 @@ local probe_scope_and_cpu() -> [int] {
 /// Deterministic `[int]` summary vector checked against Rust `zed_rt`.
 probe_pmu() -> [int] {
   h0 = heap_new();
-  (h1, bw) = match rt_heap_alloc_bytes(h0, [1, 2, 3, 4]) { #rtErr(_) -> (h0, word_unit()), pair -> pair };
-  (h2, bw2) = match rt_heap_alloc_bytes(h1, [5, 6]) { #rtErr(_) -> (h1, word_unit()), pair -> pair };
+  (h1, bw) = match rt_heap_alloc_bytes(h0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) {
+    #rtErr(_) -> (h0, word_unit()),
+    pair -> pair,
+  };
+  (h2, bw2) = match rt_heap_alloc_bytes(
+    h1,
+    [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32],
+  ) {
+    #rtErr(_) -> (h1, word_unit()),
+    pair -> pair,
+  };
   alloc_bytes = heap_total_alloc_bytes(h2);
   live_now = rt_heap_live_objects(h2);
   reuse_ok = if heap_can_reuse_slot(h2, bw.payload, obj_tag_bytes_slice(), 0) then 1 else 0;

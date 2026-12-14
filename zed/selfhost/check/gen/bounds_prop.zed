@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-check/src/gen/bounds_prop.rs
 
+import check.gen.bounds_prop_ext.{max_runtime_coll_len};
+
 import check.gen.boundary_expr.{extract_const_i64, extract_index_key_const_interval, push_expr_children};
 
 import check.gen.presburger.{synthesize_loop_step_count};
@@ -301,7 +303,7 @@ local while_cond_step_upper_bound(
   }.best
 }
 
-/// Infers the bounded `[0, max_steps]` [Interval] for a loop step variable [step_var].
+/// Infers the bounded `[0, max_steps]` `Interval` for a loop step variable [step_var].
 infer_loop_step_var_interval(
   env: CheckEnv,
   inputs: CheckInputs,
@@ -383,7 +385,7 @@ infer_loop_step_max_typed(env: CheckEnv, inputs: CheckInputs, plan: GenLoopPlan,
   match best { #none -> #none, u -> if u >= 0 then u else #none }
 }
 
-/// Infers the exact integer [Interval] for an indexed-family axis key [key].
+/// Infers the exact integer `Interval` for an indexed-family axis key [key].
 infer_indexed_key_interval_in_env(env: CheckEnv, inputs: CheckInputs, key: IndexKey) -> Interval {
   match extract_index_key_const_interval(inputs.ast, inputs.interner, key) {
     #none -> {
@@ -430,3 +432,6 @@ infer_2d_family_retention(
 ) -> FamilyRetentionMode = if outer_max_lag <= 1 && reads_only_last_row {
   #fixedRing2(false)
 } else if outer_max_lag <= 1 && reads_only_last_row_or_col { #fixedRing2(true) } else { #fullGrid };
+
+/// Re-exports reachability witness for `check.gen.bounds_prop_ext`.
+bounds_prop_has_ext() -> bool = max_runtime_coll_len() > 0;

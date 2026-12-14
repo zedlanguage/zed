@@ -497,15 +497,15 @@ fn scaling_post_spec_tree_shake_and_guard_feeders_linear() -> BenchRes {
         ],
     )?;
 
-    let m1_raw = br.alloc_bytes(&sparse_dead_funcs_bin(128)?)?;
-    let m8_raw = br.alloc_bytes(&sparse_dead_funcs_bin(1024)?)?;
+    let m1_raw = br.alloc_bytes(&sparse_dead_funcs_bin(512)?)?;
+    let m8_raw = br.alloc_bytes(&sparse_dead_funcs_bin(4096)?)?;
     let m1 = br.call1("bench_decode_mod", &m1_raw)?;
     let m8 = br.call1("bench_decode_mod", &m8_raw)?;
     br.bag.extend([m1_raw, m8_raw]);
     br.linear1(
         "stage_delta_tree_shake_p2",
         "probe_tree_shake_p2",
-        128,
+        512,
         (&m1, &m8),
         PREFERRED,
     )?;

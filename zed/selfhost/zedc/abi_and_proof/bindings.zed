@@ -1,6 +1,6 @@
 //! Deterministic C11 (`--lang c`) and Python `ctypes` (`--lang python`) ABI bindings generator.
 //!
-//! Mirrors: crates/zedc/src/abi_and_proof/bindings.rs 1-to-1 (`PortCaps = []`).
+//! Mirrors: crates/zedc/src/abi_and_proof/bindings.rs, crates/zedc/src/abi_and_proof/bindings_py.rs
 
 import diag.text_util.{diag_int_dec};
 

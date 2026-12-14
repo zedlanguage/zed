@@ -327,7 +327,7 @@ local find_slot_arg(params: [Param], off: int, slot_idx: int, recv: ExprId | #no
   }
 };
 
-/// Checks all candidate function signatures reachable from [expr_id] against [exp].
+/// Checks all candidate function signatures reachable from [expr_id] against `exp`.
 local check_expr_against_ho(
   sh: UnitWalkShared,
   st0: HoState,
@@ -353,7 +353,7 @@ local check_expr_against_ho(
   (st1, r.ds)
 }
 
-/// Collects all higher-order callee slot descriptors reachable from [callee_eid].
+/// Collects all higher-order callee slot descriptors reachable from `callee_eid`.
 local collect_callee_targets(
   sh: UnitWalkShared,
   st: HoState,

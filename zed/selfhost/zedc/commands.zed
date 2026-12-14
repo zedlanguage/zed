@@ -1,6 +1,6 @@
 //! Subcommand helpers for `zedc` (`fmt`, `replay`, CLI enums, arg normalization, and Wasm option guards).
 //!
-//! Mirrors: crates/zedc/src/commands.rs, crates/zedc/src/pure_zed_cmd.rs
+//! Mirrors: crates/zedc/src/commands.rs, crates/zedc/src/commands_wasm.rs, crates/zedc/src/pure_zed_cmd.rs
 
 import diag.text_util.{diag_int_dec, str_trim};
 

@@ -78,8 +78,10 @@ fn hygiene_canon_fmt_and_limits_all_rt_files() -> TestRes {
 
 fn oracle_pmu_vec() -> Res<Vec<i128>> {
     let mut heap = zed_rt::RtHeap::new();
-    let w1 = heap.alloc_bytes_owned(&[1, 2, 3, 4])?;
-    let w2 = heap.alloc_bytes_owned(&[5, 6])?;
+    let w1 = heap.alloc_bytes_owned(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])?;
+    let w2 = heap.alloc_bytes_owned(&[
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    ])?;
     let alloc_bytes = i128::from(heap.total_alloc_bytes());
     let live_count = i128::from(heap.live_objects());
     let live_now = live_count;

@@ -25,7 +25,7 @@ import check.elab.lower_local_decl.indexed_dense_read.{DenseFamilyEntry, finish_
 
 import check.elab.lower_local_decl.indexed_dense_ring.{Ring2Build, allocate_ring2_buffers};
 
-/// Peels [dims] nested `#map` type layers off [ty] to recover the element [ZirType].
+/// Peels [dims] nested `#map` type layers off [ty] to recover the element `ZirType`.
 peel_map_elem_ty(ty: ZirType, dims: int) -> ZirType = loop i {
   initial .cur = ty;
   while i < dims;

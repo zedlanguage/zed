@@ -213,6 +213,43 @@ local filter_fset_bounds(fset: OptFiniteSet, rlo: OptInt, rhi: OptInt) -> (OptFi
   #none -> (#none, false),
 };
 
+/// Builds the final [RefineOutcome] from refined interval, congruence, finite-set, and emptiness state.
+local finalize_refine_domain(
+  existing: OptDomainSummary,
+  rlo: OptInt,
+  rhi: OptInt,
+  rcong: OptCongruence,
+  raw_fset: OptFiniteSet,
+  rnz: bool,
+  empty_flag: bool,
+) -> RefineOutcome {
+  (rfset, fset_empty) = filter_fset_bounds(raw_fset, rlo, rhi);
+  is_empty = empty_flag
+    || fset_empty
+    || match rlo { #some(lv) -> match rhi { #some(hv) -> lv > hv, #none -> false }, #none -> false };
+  if is_empty {
+    RefineOutcome(changed: true, domain: domain_summary_bottom(), is_exact: false, is_non_zero: false)
+  } else {
+    is_exact = match rlo { #some(lv) -> match rhi { #some(hv) -> lv == hv, #none -> false }, #none -> false };
+    final_cong: OptCongruence = if is_exact {
+      match rlo { #some(lv) -> Congruence(rem: lv, modulus: 0), #none -> rcong }
+    } else { rcong };
+    lo_pos = match rlo { #some(lv) -> lv > 0, #none -> false };
+    hi_neg = match rhi { #some(hv) -> hv < 0, #none -> false };
+    final_nz = rnz || lo_pos || hi_neg;
+    has_iv = match rlo { #some(_) -> true, #none -> match rhi { #some(_) -> true, #none -> false } };
+    next_iv: OptInterval = if has_iv { IntInterval(lo: rlo, hi: rhi) } else { #none };
+    next = DomainSummary(interval: next_iv, congruence: final_cong, finite_set: rfset, is_bottom: false);
+    same = match existing {
+      #none -> false,
+      d -> opt_interval_eq(d.interval, next.interval) && opt_cong_eq(d.congruence, next.congruence),
+    };
+    no_info = !has_iv && match final_cong { #none -> true, _ -> false };
+    RefineOutcome(changed: !same && !no_info, domain: next, is_exact:, is_non_zero: final_nz)
+  }
+}
+
+/// Refines an [existing] domain summary with a list of predicate [constraints].
 refine_domain(existing: OptDomainSummary, constraints: [PredConstraint]) -> RefineOutcome {
   already_bot = match existing { #none -> false, d -> d.is_bottom };
   if already_bot {
@@ -270,37 +307,7 @@ refine_domain(existing: OptDomainSummary, constraints: [PredConstraint]) -> Refi
       fset' = match c { #ne(k) -> filter_finite_set(fset, k), _ -> fset };
       non_zero' = match c { #eq(k) -> non_zero || k != 0, #ne(k) -> non_zero || k == 0, _ -> non_zero };
     };
-    rlo = st.lo;
-    rhi = st.hi;
-    rcong = st.cong;
-    (rfset, fset_empty) = filter_fset_bounds(st.fset, rlo, rhi);
-    rnz = st.non_zero;
-    is_empty = st.empty
-      || fset_empty
-      || match rlo { #some(lv) -> match rhi { #some(hv) -> lv > hv, #none -> false }, #none -> false };
-    if is_empty {
-      RefineOutcome(changed: true, domain: domain_summary_bottom(), is_exact: false, is_non_zero: false)
-    } else {
-      is_exact = match rlo {
-        #some(lv) -> match rhi { #some(hv) -> lv == hv, #none -> false },
-        #none -> false,
-      };
-      final_cong: OptCongruence = if is_exact {
-        match rlo { #some(lv) -> Congruence(rem: lv, modulus: 0), #none -> rcong }
-      } else { rcong };
-      lo_pos = match rlo { #some(lv) -> lv > 0, #none -> false };
-      hi_neg = match rhi { #some(hv) -> hv < 0, #none -> false };
-      final_nz = rnz || lo_pos || hi_neg;
-      has_iv = match rlo { #some(_) -> true, #none -> match rhi { #some(_) -> true, #none -> false } };
-      next_iv: OptInterval = if has_iv { IntInterval(lo: rlo, hi: rhi) } else { #none };
-      next = DomainSummary(interval: next_iv, congruence: final_cong, finite_set: rfset, is_bottom: false);
-      same = match existing {
-        #none -> false,
-        d -> opt_interval_eq(d.interval, next.interval) && opt_cong_eq(d.congruence, next.congruence),
-      };
-      no_info = !has_iv && match final_cong { #none -> true, _ -> false };
-      RefineOutcome(changed: !same && !no_info, domain: next, is_exact:, is_non_zero: final_nz)
-    }
+    finalize_refine_domain(existing, st.lo, st.hi, st.cong, st.fset, st.non_zero, st.empty)
   }
 }
 

@@ -253,7 +253,7 @@ fn test_01_hygiene_canon_fmt_zero_warnings_and_strict_doc_links() -> TestRes {
     let (mut syn_files, mut ty_files) = (Vec::new(), Vec::new());
     walk_zed(&root.join("zed/selfhost/syntax"), &mut syn_files)?;
     walk_zed(&root.join("zed/selfhost/types"), &mut ty_files)?;
-    assert_eq!((syn_files.len(), ty_files.len()), (246, 160));
+    assert_eq!((syn_files.len(), ty_files.len()), (246, 161));
     let mut drift = Vec::new();
     for path in syn_files.iter().chain(&ty_files) {
         let rel = path.strip_prefix(root)?.display().to_string();

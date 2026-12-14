@@ -5,6 +5,8 @@
 //!
 //! Mirrors: crates/zed-stage/src/lib.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
+import stage.spec.loop_guard.{is_nontrivial_self_loop, widen_self_varying_static_mask};
+
 import ds.id.{NodeId};
 
 import ds.wto.{WtoElem};
@@ -383,6 +385,10 @@ probe_delta_decides_shake_and_intrinsics() -> [int] {
     chains: [],
     reflect_goals: [],
     models: [],
+  );
+  _ = (
+    is_nontrivial_self_loop(6, 50, true),
+    widen_self_varying_static_mask([true, false], [true, false], 50, true),
   );
   heads_n = probe_delta_grammar_heads();
   [can_rb, removed_fns, pruned_q, intr_ok, dec_fast, taut_ok, err_code_ok, heads_n, shake_fn_ok]

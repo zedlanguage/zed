@@ -1,8 +1,9 @@
 //! `DomainSummary`-guided unboxed `i64` SSA lowering (`Z3OptPass2`).
 //!
-//! Mirrors: `crates/zed-codegen/src/ssa_prim_domain.rs` in pure `SyntaxMode::DotAssign` Zed. Every strength
-//! reduction is backed by a machine-checked Lean 4 theorem in `verify/lean/ZedVerify.lean`
-//! (`ZedVerify.Z3OptPass2`).
+//! Mirrors: crates/zed-codegen/src/ssa_prim_domain.rs
+//!
+//! Pure `SyntaxMode::DotAssign` Zed mirror. Every strength reduction is backed by a machine-checked Lean 4
+//! theorem in `verify/lean/ZedVerify.lean` (`ZedVerify.Z3OptPass2`).
 
 import codegen.s3_core.abi.{SsaVal, ValRepr};
 

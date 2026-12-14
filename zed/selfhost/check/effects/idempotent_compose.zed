@@ -151,41 +151,30 @@ local flat_key_slot(port_id: int, key_id: int, mask: int) -> int {
   bitAnd(bitXor(h, shr(h, 16)), mask)
 }
 
-/// Probes [tab] for `(port_id, key_id)`, returning `(slot, existing_op_idx_or_neg1)`.
-local flat_key_probe(tab: FlatKeyTab, port_id: int, key_id: int) -> (int, int) {
-  start = flat_key_slot(port_id, key_id, tab.mask);
+/// Probes flat arrays `(ports, keys, vals, mask)` for `(port_id, key_id)`.
+local flat_key_probe(ports: [int], keys: [int], vals: [int], mask: int, port_id: int, key_id: int) -> (
+  int,
+  int,
+) {
+  start = flat_key_slot(port_id, key_id, mask);
   st = loop step {
     initial .slot = start;
     initial .found = -1;
     initial done = false;
-    while !done && step <= tab.mask;
-    cur = tab.vals[slot] else #outOfBounds -> -1;
+    while !done && step <= mask;
+    cur = vals[slot] else #outOfBounds -> -1;
     if cur < 0 {
       done' = true;
-    } else if (tab.ports[slot] else #outOfBounds -> 0) == port_id
-      && (tab.keys[slot] else #outOfBounds -> 0) == key_id {
+    } else if (ports[slot] else #outOfBounds -> 0) == port_id
+      && (keys[slot] else #outOfBounds -> 0) == key_id {
       found' = cur;
       done' = true;
     } else {
-      slot' = bitAnd(slot + 1, tab.mask);
+      slot' = bitAnd(slot + 1, mask);
     };
   };
   (st.slot, st.found)
 }
-
-/// Inserts `(port_id, key_id) -> op_idx` at empty [slot] (`RC=1` in-place reuse).
-local flat_key_insert(
-  tab: FlatKeyTab,
-  slot: int,
-  port_id: int,
-  key_id: int,
-  op_idx: int,
-) -> FlatKeyTab = FlatKeyTab(
-  ports: set_int_at(tab.ports, slot, port_id),
-  keys: set_int_at(tab.keys, slot, key_id),
-  vals: set_int_at(tab.vals, slot, op_idx),
-  mask: tab.mask,
-);
 
 /// Empty fallback `EffectOpNode` hoisted outside loops.
 local dummy_effect_op() -> EffectOpNode = EffectOpNode(
@@ -215,9 +204,13 @@ local dummy_effect_op() -> EffectOpNode = EffectOpNode(
 /// Composed [IdempotentWriteSummary].
 check_multi_write_disjointness(ops: [EffectOpNode], write_indices: [int]) -> IdempotentWriteSummary {
   dflt_op = dummy_effect_op();
+  tab0 = flat_key_tab_new(write_indices.len);
+  sk_mask = tab0.mask;
   st = loop i {
     initial port_state: Map(int, PortWriteState) = Map();
-    initial seen_keys = flat_key_tab_new(write_indices.len);
+    initial sk_ports = tab0.ports;
+    initial sk_keys = tab0.keys;
+    initial sk_vals = tab0.vals;
     initial .conflict: IdempotentWriteSummary | #none = #none;
     while i < write_indices.len && conflict is #none;
     wi = write_indices[i] else #outOfBounds -> 0;
@@ -226,12 +219,12 @@ check_multi_write_disjointness(ops: [EffectOpNode], write_indices: [int]) -> Ide
       match port_state.get(w.port_id) {
         #notFound -> {
           dk = w.has_distinct_keys_proof && w.key_expr_id is not #none;
-          seen_keys' = match w.key_expr_id {
-            #none -> seen_keys,
-            k -> if dk {
-              (sl, _) = flat_key_probe(seen_keys, w.port_id, k);
-              flat_key_insert(seen_keys, sl, w.port_id, k, wi)
-            } else { seen_keys },
+          if dk {
+            k = match w.key_expr_id { #none -> 0, kv -> kv };
+            (sl, _) = flat_key_probe(sk_ports, sk_keys, sk_vals, sk_mask, w.port_id, k);
+            sk_ports' = set_int_at(sk_ports, sl, w.port_id);
+            sk_keys' = set_int_at(sk_keys, sl, k);
+            sk_vals' = set_int_at(sk_vals, sl, wi);
           };
           port_state' = port_state.set(
             w.port_id,
@@ -249,9 +242,11 @@ check_multi_write_disjointness(ops: [EffectOpNode], write_indices: [int]) -> Ide
             conflict' = overlapping_conflict(w.port_id);
           },
           k -> if ps.all_distinct_keys && w.has_distinct_keys_proof {
-            (sl, prev_wi) = flat_key_probe(seen_keys, w.port_id, k);
+            (sl, prev_wi) = flat_key_probe(sk_ports, sk_keys, sk_vals, sk_mask, w.port_id, k);
             if prev_wi < 0 {
-              seen_keys' = flat_key_insert(seen_keys, sl, w.port_id, k, wi);
+              sk_ports' = set_int_at(sk_ports, sl, w.port_id);
+              sk_keys' = set_int_at(sk_keys, sl, k);
+              sk_vals' = set_int_at(sk_vals, sl, wi);
               if !ps.multiple_distinct {
                 port_state' = port_state.set(w.port_id, ps with { multiple_distinct = true });
               };

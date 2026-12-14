@@ -52,8 +52,8 @@ local push_type_ids(stack: [TypeId], items: [TypeId]) -> [TypeId] = loop i {
 /// Mirrors `wire_sym::type_contains_float`.
 ///
 /// ## Params
-/// - [arena]: Owning [TypeArena].
-/// - [root]: Starting [TypeId].
+/// - [arena]: Owning `TypeArena`.
+/// - [root]: Starting `TypeId`.
 ///
 /// ## Returns
 /// `true` iff any reachable node under [root] is `#float(_)`.

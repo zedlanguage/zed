@@ -28,7 +28,7 @@ import check.s4_core.plan_types.{GenLoopPlan};
 ///
 /// ## Variants
 /// - [#packed]: Packed `gen_state` array value.
-/// - [#unpacked]: Direct separate `Theta` outputs, one [ValueId] per generation variable (`W2`).
+/// - [#unpacked]: Direct separate `Theta` outputs, one `ValueId` per generation variable (`W2`).
 type LoopGenOutput = #packed(ValueId) | #unpacked([ValueId]);
 
 /// Complete post-`Theta` loop outputs shared by packed and unpacked lowering paths.
@@ -130,7 +130,7 @@ build_loop_carried_facts_unpacked(
   (carried, theta_res)
 }
 
-/// Reads generation variable [idx] via `ArrayGet` in packed mode or returns its direct [ValueId] in unpacked
+/// Reads generation variable [idx] via `ArrayGet` in packed mode or returns its direct `ValueId` in unpacked
 /// mode (`W2`).
 read_loop_gen_val(
   ctx: ZirLowerer,

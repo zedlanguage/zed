@@ -351,8 +351,8 @@ fn pinned_delta_sync_l0_and_domains_scaling() -> TestRes {
         mk("make_rel_guards", 256, &mut rt)?,
     );
     let (sl_s, sl_l) = (
-        mk("make_slash_str", 128, &mut rt)?,
-        mk("make_slash_str", 1024, &mut rt)?,
+        mk("make_slash_str", 256, &mut rt)?,
+        mk("make_slash_str", 2048, &mut rt)?,
     );
     let (lm_s, lm_l) = (
         mk("make_landmarks", 512, &mut rt)?,
@@ -363,11 +363,11 @@ fn pinned_delta_sync_l0_and_domains_scaling() -> TestRes {
     let mut slash_rep = None;
     for &(name, small_n, pair, mode, max_r) in &[
         ("span_clamp_o1", 256usize, [&bs_s, &bs_l], 0u8, 1.5),
-        ("span_clamp_crlf_o1", 256, [&bs_s, &bs_l], 1, 1.5),
-        ("ds_dense_map_sentinel_o1", 64, [&dm_s, &dm_l], 1, 1.5),
+        ("span_clamp_crlf_o1", 256, [&bs_s, &bs_l], 0, 1.5),
+        ("ds_dense_map_sentinel_o1", 64, [&dm_s, &dm_l], 0, 1.5),
         ("diff_scc_eq_chain_linear", 128, [&dg_s, &dg_l], 2, 10.5),
         ("preimage_rel_chain_nlogn", 32, [&rg_s, &rg_l], 2, 10.5),
-        ("collapse_slash_linear", 128, [&sl_s, &sl_l], 2, 9.0),
+        ("collapse_slash_linear", 256, [&sl_s, &sl_l], 2, 9.0),
         ("blake3_xof_linear", 256, [&xof_s, &xof_l], 2, 9.0),
         ("wto_landmarks_nlogn", 512, [&lm_s, &lm_l], 2, 10.5),
     ] {

@@ -16,6 +16,13 @@ import driver.middle_end.egraph_newton.{
 
 import driver.middle_end.egraph_policy as pol;
 
+import driver.middle_end.egraph_subdag.{
+  SubdagSummary,
+  region_has_ac_op,
+  subdag_is_improved,
+  subdag_summary_empty,
+};
+
 import driver.middle_end.guard.{ensure_proved_grade};
 
 import driver.s2_core.types.{DriverError};
@@ -358,3 +365,27 @@ egraph_pass(m: ZirModule, interner: StringInterner, cfg: ZirConvergeConfig) -> #
   interner,
   egraph_pass_config_default() with { converge = cfg },
 );
+
+/// Returns `true` iff [region] inside [m] contains an associative-commutative scalar primitive.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region]: Region to inspect.
+///
+/// ## Returns
+/// `true` when [region] has at least one AC primitive node.
+egraph_region_has_ac_op(m: ZirModule, region: Region) -> bool = region_has_ac_op(m, region);
+
+/// Returns `true` iff a sub-DAG extraction with [extracted_ops] improves on [orig_nodes] for [summary].
+///
+/// ## Params
+/// - [summary]: Current [SubdagSummary].
+/// - [extracted_ops]: Extracted operator count.
+/// - [orig_nodes]: Original node count.
+///
+/// ## Returns
+/// `true` iff [extracted_ops] strictly improves on [orig_nodes] with non-negative [summary] counters.
+egraph_subdag_accepts(summary: SubdagSummary, extracted_ops: int, orig_nodes: int) -> bool {
+  base = subdag_summary_empty();
+  summary.funcs >= base.funcs && subdag_is_improved(extracted_ops, orig_nodes)
+}

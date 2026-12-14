@@ -2,6 +2,8 @@
 //! (`Wave O1-A`).
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_div.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_prim_euclid.rs
 
 import codegen.s3_core.clif_ir.{IrBlock, IrFunc, IrInst, IrType, ir_emit1, ir_iconst};
 

@@ -20,7 +20,7 @@ const PROBES: &str = "interval_errors rope_split casing memo_standard rope_text 
     pmap pool pset pvec queue rope rope_ints scalar_codec stack tier tree_split varint varint_stream
     word_arith zset hex base64 pmu ports replay_merkle eop reactive resource_store dbsp_fold
     keypath_shard keypath_fmt word_cmp_leaf codecs_vfs tls fold_quantum dbsp_issues wavefront_tile
-    w8_fast";
+    w8_fast flat_vec_prealloc";
 
 #[test]
 fn differential_call_graph_reaches_port() -> TestRes {

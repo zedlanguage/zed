@@ -316,6 +316,35 @@ impl Oracle {
         Ok(val)
     }
 
+    pub fn call_str_with_str_array(
+        &self,
+        fn_name: &str,
+        items: &[&str],
+    ) -> Result<String, Box<dyn Error>> {
+        let mut rt = RtContext::default();
+        let mut elems: Vec<OwnedWord> = Vec::with_capacity(items.len());
+        for s in items {
+            elems.push(kernel_to_word(&mut rt, &Value::Str((*s).to_owned()))?);
+        }
+        let elem_refs: Vec<&OwnedWord> = elems.iter().collect();
+        let arr = rt
+            .heap
+            .alloc_array_owned(&elem_refs)
+            .map_err(|e| format!("{e:?}"))?;
+        let out = self.call_owned(&mut rt, fn_name, &[&arr])?;
+        let val = word_to_kernel(&rt, out.as_ref(&rt.heap)?)?;
+        rt.heap.release(out).map_err(|e| format!("{e:?}"))?;
+        rt.heap.release(arr).map_err(|e| format!("{e:?}"))?;
+        for w in elems {
+            rt.heap.release(w).map_err(|e| format!("{e:?}"))?;
+        }
+        assert_eq!(rt.heap.live_objects(), 0, "Perceus RC leak in `{fn_name}`");
+        match val {
+            Value::Str(ref s) => Ok(s.clone()),
+            other => Err(format!("`{fn_name}` expected Str, got {other:?}").into()),
+        }
+    }
+
     pub fn call_str(&self, fn_name: &str, args: &[Value]) -> Result<String, Box<dyn Error>> {
         match self.call(fn_name, args)? {
             Value::Str(ref s) => Ok(s.clone()),

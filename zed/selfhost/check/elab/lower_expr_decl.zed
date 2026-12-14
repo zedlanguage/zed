@@ -344,7 +344,7 @@ local set_to_port_bitmask(interner: StringInterner, seen: Set(int)) -> int = loo
   };
 }.m;
 
-/// Resolves a single-target expression resolution to its [DefId], if present.
+/// Resolves a single-target expression resolution to its `DefId`, if present.
 local resolve_expr_single_def(ctx: ZirLowerer, eid: ExprId) -> DefId | #none = match resolved_expr_res(
   ctx.resolved,
   eid,

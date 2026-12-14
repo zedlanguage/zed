@@ -1,6 +1,6 @@
-//! Budget-clamped loop-builder array preallocation (`FlatI64`, `FlatF64`, or boxed `Array`).
+//! Mirrors: crates/zed-rt/src/flat_vec.rs
 //!
-//! Mirrors: crates/zed-rt/src/flat_vec.rs (Wave O10 preallocation helpers)
+//! Budget-clamped loop-builder array preallocation (`FlatI64`, `FlatF64`, or boxed `Array`).
 
 import rt.heap.{heap_alloc_raw};
 

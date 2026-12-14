@@ -122,8 +122,8 @@ fn pinned_delta_sync_rt_scaling_and_negative_controls() -> TestRes {
         match name {
             "bench_crc32" => {
                 report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
-                report.assert_bytes(BytesExpectation::MustAllocate)?;
-                assert!(report.work_ratio <= 9.0 && report.bytes_ratio.is_some_and(|r| r <= 9.0));
+                report.assert_bytes(BytesExpectation::ExpectZero)?;
+                assert!(report.work_ratio <= 9.0);
             }
             "bench_rpc_csum" => {
                 report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;

@@ -412,6 +412,7 @@ analyze_module_vector_par(m: ZirModule, interner: StringInterner, cfg: VectorPar
   }
 } else { analyze_with_populated_ddg(m, #none, interner, cfg) };
 
+/// Conditionally emits DDG ranks and a trace-order certificate when required by the module.
 local maybe_emit_ddg_cert(m: ZirModule, interner: StringInterner) -> #ok(
   (ZirModule, #none | #some(TraceOrderCert)),
 )

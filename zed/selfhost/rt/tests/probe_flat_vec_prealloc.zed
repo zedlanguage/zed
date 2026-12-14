@@ -1,0 +1,29 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.flat_vec_prealloc.{
+  array_prealloc_boxed,
+  array_prealloc_flat_f64,
+  array_prealloc_flat_i64,
+  heap_alloc_array_with_capacity,
+};
+
+import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
+
+/// Exercises budget-clamped loop-builder preallocation across all three array kinds.
+probe_flat_vec_prealloc(cap: int) -> [int] = match heap_alloc_array_with_capacity(
+  heap_new(),
+  array_prealloc_flat_i64(),
+  cap,
+) {
+  #rtErr(_) -> [-1],
+  (h1, w1) -> match heap_alloc_array_with_capacity(h1, array_prealloc_flat_f64(), cap) {
+    #rtErr(_) -> [-2],
+    (h2, w2) -> match heap_alloc_array_with_capacity(h2, array_prealloc_boxed(), cap) {
+      #rtErr(_) -> [-3],
+      (h3, w3) -> {
+        h4 = heap_release_live(heap_release_live(heap_release_live(h3, w1), w2), w3);
+        [rt_heap_live_objects(h4), cap]
+      },
+    },
+  },
+};

@@ -372,13 +372,17 @@ fn scaling_codegen_s2_lut_linalg_and_quant_linear() -> BenchRes {
         [&[&cs_s, &ns][..], &[&cs_l, &nl][..]],
     )?;
 
-    let fv_s = h.call_owned(&mut rt, "bench_f64_vec", &[&ns])?;
-    let fv_l = h.call_owned(&mut rt, "bench_f64_vec", &[&nl])?;
+    let dot_small = small_n * 8;
+    let dot_large = dot_small * 8;
+    let dns = OwnedWord::int(dot_small as i64);
+    let dnl = OwnedWord::int(dot_large as i64);
+    let fv_s = h.call_owned(&mut rt, "bench_f64_vec", &[&dns])?;
+    let fv_l = h.call_owned(&mut rt, "bench_f64_vec", &[&dnl])?;
     h.check_linear(
         &mut rt,
-        &format!("codegen_s2_linalg_dot_{small_n}_to_{large_n}"),
+        &format!("codegen_s2_linalg_dot_{dot_small}_to_{dot_large}"),
         "probe_linalg_dot",
-        small_n,
+        dot_small,
         [&[&fv_s, &fv_s][..], &[&fv_l, &fv_l][..]],
     )?;
 

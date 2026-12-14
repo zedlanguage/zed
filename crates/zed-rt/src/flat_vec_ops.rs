@@ -20,6 +20,10 @@ use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_raw::len_to_u32;
 use crate::word::Word;
 
+/// Shared flat arrays longer than one PVec leaf (`32`) promote to persistent
+/// `PVec` on copy-on-write mutation so repeated shared updates stay `O(log_32 n)`.
+const FLAT_SHARED_PROMOTE_THRESHOLD: usize = 16;
+
 impl RtHeap {
     /// Allocates a fresh flat array of `src.kind` copying `n` elements starting at
     /// `start` from the live flat array `src`, with capacity `max(cap, n)`.
@@ -124,6 +128,9 @@ impl RtHeap {
             self.bump_reuse_count();
             return Ok(old);
         }
+        if v.len >= FLAT_SHARED_PROMOTE_THRESHOLD {
+            return self.flat_promote_with(old, v, |words| words[i] = val);
+        }
         let fresh = self.flat_clone_range(v, 0, v.len, v.len)?;
         self.flat_bits_mut_raw(fresh, v.len)[i] = bits;
         self.release_live(old);
@@ -144,11 +151,15 @@ impl RtHeap {
             return self.flat_promote_with(old, v, |words| words.push(val));
         };
         let new_len = len_to_u32(v.len.saturating_add(1))?;
-        if Self::flat_is_unique(v.ptr) && v.len < v.cap {
+        let uniq = Self::flat_is_unique(v.ptr);
+        if uniq && v.len < v.cap {
             Self::flat_write_bits_at(v.ptr, v.len, &[bits]);
             Self::flat_store_len_raw(v.ptr, new_len);
             self.bump_reuse_count();
             return Ok(old);
+        }
+        if !uniq && v.len >= FLAT_SHARED_PROMOTE_THRESHOLD {
+            return self.flat_promote_with(old, v, |words| words.push(val));
         }
         let cap = grown_cap(v.len).min(u32::MAX as usize);
         let fresh = self.flat_clone_range(v, 0, v.len, cap)?;
@@ -186,6 +197,12 @@ impl RtHeap {
             Self::flat_store_len_raw(v.ptr, new_len);
             self.bump_reuse_count();
             return Ok((old, last));
+        }
+        if v.len >= FLAT_SHARED_PROMOTE_THRESHOLD {
+            let popped = self.flat_promote_with(old, v, |words| {
+                words.pop();
+            })?;
+            return Ok((popped, last));
         }
         let fresh = self.flat_clone_range(v, 0, last_idx, last_idx)?;
         self.release_live(old);

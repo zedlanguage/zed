@@ -166,7 +166,7 @@ local record_init(
   acc0 with { sec = sec1, bind_rhss = rhs1 }
 }
 
-/// Pushes field sub-patterns onto [stk] and records shorthand field binders against [src].
+/// Pushes field sub-patterns onto [stk0] and records shorthand field binders against [src].
 local push_pat_fields(
   fields: [PatField],
   binders: Map(int, DefId),

@@ -21,7 +21,7 @@ import zir.rc_model.{ModuleRcPlan, rc_plan_node};
 /// Returns `true` iff [nid] is a pure leaf `Prim` or `Const` with zero RC ops.
 ///
 /// ## Params
-/// - [zir]: Target [ZirModule].
+/// - [zir]: Target `ZirModule`.
 /// - [rc]: Verified Perceus RC plan.
 /// - [nid]: Candidate root-predicate node ID.
 ///

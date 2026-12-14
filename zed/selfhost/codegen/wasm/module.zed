@@ -120,6 +120,9 @@ local emit_memory(data: [int], atoms: AtomTable) -> #ok((Utf8String, int)) | #er
       ("type_error", atoms.type_mismatch),
       ("invalid", atoms.invalid),
       ("not_finite", atoms.not_finite),
+      ("not_found", atoms.not_found),
+      ("io_error", atoms.io_error),
+      ("empty", atoms.empty),
     ];
     h0 = "(memory (export \"memory\") "
       ++ int_dec_str(pages)

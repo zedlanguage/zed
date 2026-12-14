@@ -35,7 +35,7 @@ is_boxed_int_fast_op(op: PrimOp) -> bool = match op {
   _ -> false,
 };
 
-/// Maps a comparison [PrimOp] to its Cranelift signed integer condition name.
+/// Maps a comparison `PrimOp` to its Cranelift signed integer condition name.
 local cmp_cc_name(op: PrimOp) -> Utf8String = match op {
   #eq -> "eq",
   #ne -> "ne",
@@ -46,7 +46,7 @@ local cmp_cc_name(op: PrimOp) -> Utf8String = match op {
   _ -> "",
 };
 
-/// Maps an arithmetic [PrimOp] to its fast-path IR op name.
+/// Maps an arithmetic `PrimOp` to its fast-path IR op name.
 local arith_op_name(op: PrimOp) -> Utf8String = match op {
   #add -> "sadd_overflow",
   #sub -> "ssub_overflow",

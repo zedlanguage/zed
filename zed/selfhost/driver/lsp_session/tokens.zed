@@ -53,7 +53,8 @@ struct SemanticTokenEntry { delta_line: int, delta_start: int, length: int, toke
 /// - [end]: Exclusive ending byte offset.
 ///
 /// ## Returns
-/// Number of UTF-8 Unicode scalar values in `[start, end)`.
+/// Number of UTF-8 Unicode scalar values in `[start, end)`. Counts UTF-16 code units in [bs] over
+/// `[start, end)`.
 local count_utf16_units(bs: Bytes, start: int, end: int) -> int {
   if start < 0 || end <= start || end > bs.len { 0 } else {
     loop {
@@ -71,6 +72,7 @@ local count_utf16_units(bs: Bytes, start: int, end: int) -> int {
   }
 }
 
+/// Computes the UTF-16 column preceding [byte_off] on its line in [bs].
 local utf16_col_before(bs: Bytes, byte_off: int) -> int {
   clamped = if byte_off < 0 { 0 } else if byte_off > bs.len { bs.len } else { byte_off };
   line_start = loop {

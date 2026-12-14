@@ -102,7 +102,7 @@ pure_fn_table_finalize(
   interner: StringInterner,
 ) -> PureFnTable {
   raw_keys = tbl.raw_annotated.keys();
-  gated = loop i {
+  checked = loop i {
     initial .fs = tbl.funcs;
     initial .ps = tbl.purity;
     while i < raw_keys.len;
@@ -113,7 +113,7 @@ pure_fn_table_finalize(
       ps' = ps.set(dk, #impure);
     };
   };
-  (funcs2, purity2) = propagate_transitive_impurity(ast, resolved, interner, gated.fs, gated.ps);
+  (funcs2, purity2) = propagate_transitive_impurity(ast, resolved, interner, checked.fs, checked.ps);
   PureFnTable(funcs: funcs2, purity: purity2, raw_annotated: tbl.raw_annotated)
 }
 

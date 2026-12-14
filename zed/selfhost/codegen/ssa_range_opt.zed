@@ -1,7 +1,9 @@
 //! Wave O13 Z3-verified range-check fusion, branchless nested `select`/`cmov`, and bit-manipulation / LEA
 //! address-arithmetic SSA superoptimizations.
 //!
-//! Mirrors: crates/zed-codegen/src/ssa_range_opt.rs Mirrors: crates/zed-codegen/src/ssa_select_opt.rs
+//! Mirrors: crates/zed-codegen/src/ssa_range_opt.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_select_opt.rs
 
 /// Fused single-unsigned-compare range check plan (`(x - base) <cc_u> width`).
 struct RangeCheckPlan {

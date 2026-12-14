@@ -1,7 +1,9 @@
 //! Multi-value unboxed Cranelift return scalarization for internal non-escaping functions returning 2-tuples
 //! or 2-field structs of unboxed scalars.
 //!
-//! Mirrors: crates/zed-codegen/src/scalar_ret.rs, crates/zed-codegen/src/scalar_ret_lower.rs
+//! Mirrors: crates/zed-codegen/src/scalar_ret.rs
+//!
+//! Mirrors: crates/zed-codegen/src/scalar_ret_lower.rs
 
 /// Native SSA register representation class for scalar return analysis.
 type ScalarValRepr = #unboxedUnit

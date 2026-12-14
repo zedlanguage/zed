@@ -26,8 +26,8 @@ pub type TestRes = Result<(), Box<dyn Error>>;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Packages staged for `zed/selfhost/codegen/` Shard 3 compilation.
-pub const PKGS: [&str; 8] = [
-    "codegen", "zir", "rt", "span", "hash", "ds", "intern", "num",
+pub const PKGS: [&str; 10] = [
+    "codegen", "zir", "rt", "span", "hash", "ds", "intern", "num", "domains", "types",
 ];
 
 pub fn selfhost_dir() -> PathBuf {

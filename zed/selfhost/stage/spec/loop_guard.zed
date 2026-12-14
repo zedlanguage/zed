@@ -1,4 +1,4 @@
-//! Mirrors: crates/zed-stage/src/spec/loop_guard.rs
+//! Mirrors: crates/zed-stage/src/spec/loop_guard.rs, crates/zed-stage/src/mix/loop_guard.rs
 
 /// Returns `true` when a self-recursive function meets the non-trivial loop threshold (`arity >= 6` or
 /// `arity >= 4 && body_size >= 40`) so specializing on self-varying parameters would split a single

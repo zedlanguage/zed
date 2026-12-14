@@ -1,7 +1,7 @@
 //! Pure-Zed mirror of zero-external-SDK 7-target cross-compilation config, binary container header
 //! verification, BLAKE3 artifact digesting, and structured `zedc.build.v1` rendering (`design/05-04 §7`).
 //!
-//! Mirrors: crates/zed-driver/src/pure_zed_be/cross.rs
+//! Mirrors: crates/zed-driver/src/pure_zed_be/cross.rs, crates/zed-driver/src/pure_zed_be/audit.rs
 
 import driver.agent_json.{
   json_begin_obj,

@@ -1,0 +1,43 @@
+//! Loop-invariant `FlatI64`/`FlatF64` header hoisting (`LICM`) out of `Theta` loops (`Wave O2-B`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_header_licm.rs
+
+/// Metadata describing a single `FlatI64`/`FlatF64` array whose `(obj_tag, len)` header is hoisted into the
+/// `Theta` preheader.
+struct HoistedFlatHeaderSpec {
+  arr_vid: int,
+  is_captured: bool,
+  is_invariant_param: bool,
+  has_mutating_op: bool,
+}
+
+/// Returns `true` when a `FlatI64`/`FlatF64` array header can be hoisted safely into the `Theta` preheader
+/// without aliasing a mutation inside the loop body.
+///
+/// ## Params
+/// - [spec]: Candidate [HoistedFlatHeaderSpec].
+///
+/// ## Returns
+/// `true` when the array is read-only inside the loop and either captured or loop-invariant.
+can_hoist_flat_header(spec: HoistedFlatHeaderSpec) -> bool = !spec.has_mutating_op
+  && (spec.is_captured || spec.is_invariant_param);
+
+/// Counts how many candidates in [specs] qualify for `Theta` preheader `(obj_tag, len)` hoisting.
+///
+/// ## Params
+/// - [specs]: Candidate array header descriptors in a `Theta` body.
+///
+/// ## Returns
+/// Number of hoistable array headers.
+count_hoistable_flat_headers(specs: [HoistedFlatHeaderSpec]) -> int = loop i {
+  initial .n = 0;
+  while i < specs.len;
+  s = specs[i]
+    else #outOfBounds -> HoistedFlatHeaderSpec(
+      arr_vid: 0,
+      is_captured: false,
+      is_invariant_param: false,
+      has_mutating_op: true,
+    );
+  n' = if can_hoist_flat_header(s) { n + 1 } else { n };
+}.n;

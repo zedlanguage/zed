@@ -16,11 +16,14 @@ probe_interval_errors(range_first: bool, foreign: bool) -> [int] {
   (_, other) = heap_fresh(id);
   match heap_alloc_range_owned(h, 1, 7, 2, true) {
     #rtErr(e) -> [-1, e.kind],
-    (a, r) -> match heap_alloc_bytes_owned(a, [13]) {
+    (a, r) -> match heap_alloc_bytes_owned(
+      a,
+      [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13],
+    ) {
       #rtErr(e) -> [-2, e.kind],
       (b, bytes) -> match heap_alloc_array_owned(b, if range_first then [r, bytes] else [bytes, r]) {
         #rtErr(e) -> [-3, e.kind],
-        (c, arr) -> match heap_alloc_bytes_owned(other, [1]) {
+        (c, arr) -> match heap_alloc_bytes_owned(other, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]) {
           #rtErr(e) -> [-4, e.kind],
           (d, f) -> {
             args = if foreign then [arr, f] else [arr];

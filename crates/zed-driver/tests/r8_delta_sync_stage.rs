@@ -176,8 +176,8 @@ fn stage_delta_sync_145_of_145_mirrors_hygiene_reachability_and_strict_docs() ->
     let rust_prod = collect_rust_stage_prod_files()?;
     assert_eq!(
         rust_prod.len(),
-        145,
-        "expected exact 145 production crates/zed-stage/src/*.rs files"
+        147,
+        "expected exact 147 production crates/zed-stage/src/*.rs files"
     );
 
     let base = stage_dir();

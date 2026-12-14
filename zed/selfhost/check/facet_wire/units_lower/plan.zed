@@ -419,7 +419,7 @@ local synth_block_qty(
   match tail { #none -> (r.st, #none), t -> synth_expr_qty(sh, r.st, t, r.bv, visiting, depth + 1) }
 }
 
-/// Records a local statement binding's synthesized quantity into [bound_vars].
+/// Records a local statement binding's synthesized quantity into `bound_vars`.
 local bind_local_qty(
   sh: UnitWalkShared,
   st0: HoState,

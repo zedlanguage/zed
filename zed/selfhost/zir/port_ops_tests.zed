@@ -68,6 +68,7 @@ struct PortOpsFixture {
   empty_br: RegionId,
   nonempty_br: RegionId,
   g_good: NodeId,
+  g_neg: NodeId,
   g_deep: NodeId,
   g_wrong: NodeId,
   g_non_atom: NodeId,
@@ -123,8 +124,9 @@ local build_port_ops_fixture() -> PortOpsFixture {
   (b17, _, ne_c) = unwrap_nv(builder_emit_const(b16, nonempty_br, #int(1), fi, sp), b16);
   b18 = match builder_set_region_results(b17, nonempty_br, [ne_c]) { #err(_) -> b17, ok -> ok };
   uf = [edge_fact_unknown()];
-  (b19, g_good) = unwrap_nvs(builder_emit_gamma(b18, root, not_v, [], [ok_br, err_br], uf, sp), b18);
-  (b20, g_deep) = unwrap_nvs(builder_emit_gamma(b19, root, deep.cur_v, [], [ok_br, err_br], uf, sp), b19);
+  (b19, g_good) = unwrap_nvs(builder_emit_gamma(b18, root, or_v, [], [ok_br, err_br], uf, sp), b18);
+  (b19b, g_neg) = unwrap_nvs(builder_emit_gamma(b19, root, not_v, [], [ok_br, err_br], uf, sp), b19);
+  (b20, g_deep) = unwrap_nvs(builder_emit_gamma(b19b, root, deep.cur_v, [], [ok_br, err_br], uf, sp), b19b);
   (b21, g_wrong) = unwrap_nvs(builder_emit_gamma(b20, root, wrong_a, [], [ok_br, err_br], uf, sp), b20);
   (b22, g_non_atom) = unwrap_nvs(builder_emit_gamma(b21, root, c_bool, [], [ok_br, err_br], uf, sp), b21);
   (b23, g_param) = unwrap_nvs(builder_emit_gamma(b22, root, p0, [], [ok_br, err_br], uf, sp), b22);
@@ -142,6 +144,7 @@ local build_port_ops_fixture() -> PortOpsFixture {
     empty_br:,
     nonempty_br:,
     g_good:,
+    g_neg:,
     g_deep:,
     g_wrong:,
     g_non_atom:,
@@ -176,6 +179,7 @@ run_port_ops_self_tests() -> bool {
     && opt_none(port_sync_op_code(fx.m, [fx.p0, fx.c_bool]))
     && opt_none(port_sync_op_code(fx.m, [fx.p0, fx.c_neg]));
   guards = opt_is(atom_bubble_guarded_val(fx.m, fx.g_good, [fx.ok_br, fx.err_br]), fx.p0)
+    && opt_none(atom_bubble_guarded_val(fx.m, fx.g_neg, [fx.ok_br, fx.err_br]))
     && opt_none(atom_bubble_guarded_val(fx.m, fx.g_deep, [fx.ok_br, fx.err_br]))
     && opt_none(atom_bubble_guarded_val(fx.m, fx.g_good, [fx.ok_br]))
     && opt_none(atom_bubble_guarded_val(fx.m, fx.g_good, [fx.ok_br, fx.empty_br]))

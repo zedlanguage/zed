@@ -169,5 +169,5 @@ materialize_fresh_facet_val(ctx: ZirLowerer, parent: RegionId, val: ValueId, fac
   zir_emit_gamma(c5, parent, pred, [val], [br_f, br_t], fact, span)
 }
 
-/// Resolves the unit-sentinel fallback [EdgeFact] for uninitialized loop slots.
+/// Resolves the unit-sentinel fallback `EdgeFact` for uninitialized loop slots.
 loop_fallback_sentinel_fact() -> EdgeFact = edge_fact_unknown();

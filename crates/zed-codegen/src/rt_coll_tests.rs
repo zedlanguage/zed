@@ -842,3 +842,60 @@ fn wave_o16_large_record_heap_pairs_and_rope_bytes_len() {
         assert_eq!((*c).heap.live_objects(), 0);
     }
 }
+
+#[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
+fn flat_concat_shared_and_oom_paths() {
+    let mut ctx = RtContext::default();
+    let at = AtomTable::default();
+    let c: *mut RtContext = &mut ctx;
+    let a: *const AtomTable = &at;
+    let af = Word::atom(at.alloc_failed);
+    // SAFETY: Test owns `ctx`, `oom_u`, and `oom_s` exclusively and releases all Words.
+    unsafe {
+        // Shared flat concat (rc == 2 on lhs) takes the `flat_concat` branch.
+        let fl1 = (*c).heap.alloc_flat_i64(&[1, 2], 2).unwrap_or(Word::unit());
+        let fl2 = (*c).heap.alloc_flat_i64(&[3, 4], 2).unwrap_or(Word::unit());
+        let _ = (*c).heap.inc_rc(fl1);
+        let shared_out = c2(zed_jit_pvec_concat_owned, c, a, fl1, fl2);
+        assert_eq!(c1(zed_jit_len, c, a, shared_out), Word::int(4));
+        let _ = (*c).heap.dec_rc(shared_out);
+        let _ = (*c).heap.dec_rc(fl1);
+        assert_eq!((*c).heap.live_objects(), 0);
+
+        // Measure exact bytes for two 2-element flat arrays so the next alloc hits OOM.
+        let m1 = (*c).heap.alloc_flat_i64(&[1, 2], 2).unwrap_or(Word::unit());
+        let m2 = (*c).heap.alloc_flat_i64(&[3, 4], 2).unwrap_or(Word::unit());
+        let pair_bytes = (*c).heap.stats().live_bytes;
+        let _ = (*c).heap.dec_rc(m1);
+        let _ = (*c).heap.dec_rc(m2);
+
+        // Unique flat concat OOM path.
+        let mut oom_u = RtContext::with_limits(64, pair_bytes);
+        let u1 = oom_u
+            .heap
+            .alloc_flat_i64(&[1, 2], 2)
+            .unwrap_or(Word::unit());
+        let u2 = oom_u
+            .heap
+            .alloc_flat_i64(&[3, 4], 2)
+            .unwrap_or(Word::unit());
+        assert_eq!(c2(zed_jit_pvec_concat_owned, &raw mut oom_u, a, u1, u2), af);
+        assert_eq!(oom_u.heap.live_objects(), 0);
+
+        // Shared flat concat OOM path.
+        let mut oom_s = RtContext::with_limits(64, pair_bytes);
+        let s1 = oom_s
+            .heap
+            .alloc_flat_i64(&[1, 2], 2)
+            .unwrap_or(Word::unit());
+        let s2 = oom_s
+            .heap
+            .alloc_flat_i64(&[3, 4], 2)
+            .unwrap_or(Word::unit());
+        let _ = oom_s.heap.inc_rc(s1);
+        assert_eq!(c2(zed_jit_pvec_concat_owned, &raw mut oom_s, a, s1, s2), af);
+        let _ = oom_s.heap.dec_rc(s1);
+        assert_eq!(oom_s.heap.live_objects(), 0);
+    }
+}

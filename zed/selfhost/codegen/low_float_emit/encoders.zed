@@ -2,7 +2,7 @@
 //! integer packers matching `zed_num::FloatFormat` single-step RNE / saturating / FN / FNUZ / OCP-MX
 //! semantics bit-for-bit.
 //!
-//! Mirrors `crates/zed-codegen/src/low_float_emit/encoders.rs`.
+//! Mirrors: crates/zed-codegen/src/low_float_emit/encoders.rs
 
 import codegen.low_float_emit.decoders.{
   GpuShaderLang,

@@ -395,17 +395,36 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_concat_owned(
                 }
             };
         }
-        match c.heap.flat_concat(lhs, rhs) {
-            Ok(Some(flat)) => {
-                let _ = c.heap.dec_rc(lhs);
+        if let Some(lk) = c.heap.flat_kind(lhs)
+            && c.heap.flat_kind(rhs) == Some(lk)
+        {
+            if c.heap.is_unique(lhs) {
+                let mut acc = lhs;
+                for item in seq_items_vec(c, rhs) {
+                    match c.heap.flat_push(acc, item) {
+                        Ok(next) => acc = next,
+                        Err(ref err) => {
+                            let _ = c.heap.dec_rc(acc);
+                            let _ = c.heap.dec_rc(rhs);
+                            return rt_err_atom(tbl, err);
+                        }
+                    }
+                }
                 let _ = c.heap.dec_rc(rhs);
-                return flat;
+                return acc;
             }
-            Ok(None) => {}
-            Err(ref err) => {
-                let _ = c.heap.dec_rc(lhs);
-                let _ = c.heap.dec_rc(rhs);
-                return rt_err_atom(tbl, err);
+            match c.heap.flat_concat(lhs, rhs) {
+                Ok(Some(flat)) => {
+                    let _ = c.heap.dec_rc(lhs);
+                    let _ = c.heap.dec_rc(rhs);
+                    return flat;
+                }
+                Ok(None) => {}
+                Err(ref err) => {
+                    let _ = c.heap.dec_rc(lhs);
+                    let _ = c.heap.dec_rc(rhs);
+                    return rt_err_atom(tbl, err);
+                }
             }
         }
         let lhs_unique_pvec = c.heap.header(lhs).is_ok_and(|h| h.tag == ObjTag::PVecRoot)

@@ -231,6 +231,19 @@ impl BenchCone {
         Ok(kernel_to_word(&mut self.rt, v)?)
     }
 
+    fn alloc_str_array(&mut self, items: &[Value]) -> Result<OwnedWord, Box<dyn Error>> {
+        let mut words = Vec::with_capacity(items.len());
+        for item in items {
+            words.push(kernel_to_word(&mut self.rt, item)?);
+        }
+        let refs: Vec<&OwnedWord> = words.iter().collect();
+        let arr = self.rt.heap.alloc_array_owned(&refs)?;
+        for w in words {
+            self.rt.heap.release(w).map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(arr)
+    }
+
     fn call1(&mut self, name: &str, arg: &OwnedWord) -> Result<OwnedWord, Box<dyn Error>> {
         let s = self.sym(name)?;
         Ok(self.jit.call_by_name_owned(s, &mut self.rt, &[arg])?)
@@ -383,15 +396,15 @@ fn scaling_driver_delta_sync_linear_and_o1_expect_zero() -> BenchRes {
         HARD_CAP,
     )?;
 
-    let ls1_raw = cone.alloc_val(&Value::Str(legacy_local_source(32)))?;
-    let ls8_raw = cone.alloc_val(&Value::Str(legacy_local_source(256)))?;
+    let ls1_raw = cone.alloc_val(&Value::Str(legacy_local_source(64)))?;
+    let ls8_raw = cone.alloc_val(&Value::Str(legacy_local_source(512)))?;
     let lf1 = cone.call1("mk_legacy_bridge_fixture", &ls1_raw)?;
     let lf8 = cone.call1("mk_legacy_bridge_fixture", &ls8_raw)?;
     cone.bag.extend([ls1_raw, ls8_raw]);
     cone.linear1(
         "driver_delta_legacy_bridge",
         "probe_legacy_bridge",
-        32,
+        64,
         (&lf1, &lf8),
         PREFERRED,
     )?;
@@ -426,8 +439,8 @@ fn scaling_zedc_delta_sync_linear_and_o1_expect_zero() -> BenchRes {
         ],
     )?;
 
-    let ml1 = cone.alloc_val(&Value::Tuple(multiline_script_lines(64)))?;
-    let ml8 = cone.alloc_val(&Value::Tuple(multiline_script_lines(512)))?;
+    let ml1 = cone.alloc_str_array(&multiline_script_lines(64))?;
+    let ml8 = cone.alloc_str_array(&multiline_script_lines(512))?;
     cone.linear1(
         "zedc_delta_multiline_scan",
         "probe_multiline_scan",

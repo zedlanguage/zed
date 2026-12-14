@@ -691,3 +691,104 @@ fn flat_vec_fold_serial_and_pooled_parity_and_overflow() {
         assert_eq!(ctx.heap.live_objects(), 0);
     }
 }
+
+#[test]
+#[expect(unsafe_code, reason = "exercises unsafe RtHeap flat_set/push/pop APIs")]
+fn flat_shared_long_set_push_pop_promotes_to_pvec() {
+    let mut ctx = RtContext::default();
+    let vals: Vec<i64> = (0..20).collect();
+    // SAFETY: Test owns `ctx` exclusively and releases every allocated Word before drop.
+    unsafe {
+        let base = ctx.heap.alloc_flat_i64(&vals, 20).unwrap();
+        // Share `base` (rc = 2) so set, push, and pop promote to persistent PVec.
+        ctx.heap.inc_rc(base).unwrap();
+        let after_set = ctx.heap.flat_set(base, 5, Word::int(99)).unwrap();
+        assert_eq!(ctx.heap.header(after_set).unwrap().tag, ObjTag::PVecRoot);
+        assert_eq!(ctx.heap.pvec_get(after_set, 5).unwrap(), Word::int(99));
+        assert_eq!(ctx.heap.flat_get(base, 5).unwrap(), Word::int(5));
+
+        ctx.heap.inc_rc(base).unwrap();
+        let after_push = ctx.heap.flat_push(base, Word::int(20)).unwrap();
+        assert_eq!(ctx.heap.header(after_push).unwrap().tag, ObjTag::PVecRoot);
+        assert_eq!(ctx.heap.pvec_len(after_push).unwrap(), 21);
+
+        ctx.heap.inc_rc(base).unwrap();
+        let (after_pop, popped) = ctx.heap.flat_pop(base).unwrap();
+        assert_eq!(ctx.heap.header(after_pop).unwrap().tag, ObjTag::PVecRoot);
+        assert_eq!(popped, Word::int(19));
+        assert_eq!(ctx.heap.pvec_len(after_pop).unwrap(), 19);
+
+        for w in [base, after_set, after_push, after_pop] {
+            ctx.heap.dec_rc(w).unwrap();
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercises zed_rt_array_new and preallocated Array push paths"
+)]
+fn array_any_new_flat_and_prealloc_boxed_push_paths() {
+    let mut ctx = RtContext::default();
+    let cptr: *mut RtContext = &raw mut ctx;
+    // SAFETY: Test passes valid RtContext pointers and releases every allocated Word.
+    unsafe {
+        // zed_rt_array_new with all ints returns FlatI64.
+        let items = [Word::int(1), Word::int(2)];
+        let fl = zed_rt_array_new(cptr, items.as_ptr(), items.len());
+        assert_eq!((*cptr).heap.header(fl).unwrap().tag, ObjTag::FlatI64);
+        (*cptr).heap.dec_rc(fl).unwrap();
+
+        // Preallocated boxed ObjTag::Array unique in-place push for scalar + heap item.
+        let boxed = (*cptr).heap.alloc_array_with_capacity(2, 4).unwrap();
+        let s = (*cptr).heap.alloc_rope_str("hello boxed array").unwrap();
+        let b1 = zed_rt_array_push(cptr, boxed, Word::int(7));
+        let b2 = zed_rt_array_push(cptr, b1, s);
+        assert_eq!((*cptr).heap.header(b2).unwrap().tag, ObjTag::Array);
+        assert_eq!(zed_rt_array_len(cptr, b2), 2);
+        (*cptr).heap.dec_rc(s).unwrap();
+        (*cptr).heap.dec_rc(b2).unwrap();
+        assert_eq!((*cptr).heap.live_objects(), 0);
+
+        // OOM during promotion of a 32-element full ObjTag::Array: alloc_pvec succeeds, pvec_push hits OOM.
+        let elems32 = [Word::int(1); 32];
+        let pv32 = (*cptr).heap.alloc_pvec(&elems32).unwrap();
+        let pv32_bytes = (*cptr).heap.stats().live_bytes;
+        (*cptr).heap.dec_rc(pv32).unwrap();
+        let f0 = (*cptr).heap.alloc_array_with_capacity(2, 32).unwrap();
+        let f0_bytes = (*cptr).heap.stats().live_bytes;
+        (*cptr).heap.dec_rc(f0).unwrap();
+        let mut oom_arr = RtContext::with_limits(64, f0_bytes + pv32_bytes);
+        let mut full = oom_arr.heap.alloc_array_with_capacity(2, 32).unwrap();
+        for i in 0..32 {
+            full = zed_rt_array_push(&raw mut oom_arr, full, Word::int(i));
+        }
+        let pv_err = zed_rt_array_push(&raw mut oom_arr, full, Word::int(32));
+        assert!(pv_err.is_atom());
+        oom_arr.heap.dec_rc(full).unwrap();
+        assert_eq!(oom_arr.heap.live_objects(), 0);
+        // Null heap pointer on unique prealloc Array push hits line 416 Err branch.
+        let bad_boxed = (*cptr).heap.alloc_array_with_capacity(2, 4).unwrap();
+        let null_heap = Word::from_raw_parts(zed_rt::word::tag::HEAP_PTR, 0);
+        let bad_push = zed_rt_array_push(cptr, bad_boxed, null_heap);
+        assert!(bad_push.is_atom());
+        (*cptr).heap.dec_rc(bad_boxed).unwrap();
+
+        // OOM during shared long FlatI64 set/push/pop promotion.
+        let vals: Vec<i64> = (0..20).collect();
+        let m = (*cptr).heap.alloc_flat_i64(&vals, 20).unwrap();
+        let exact = (*cptr).heap.stats().live_bytes;
+        (*cptr).heap.dec_rc(m).unwrap();
+        let mut oom_fl = RtContext::with_limits(64, exact);
+        let fl_base = oom_fl.heap.alloc_flat_i64(&vals, 20).unwrap();
+        oom_fl.heap.inc_rc(fl_base).unwrap();
+        assert!(oom_fl.heap.flat_set(fl_base, 0, Word::int(1)).is_err());
+        assert!(oom_fl.heap.flat_push(fl_base, Word::int(1)).is_err());
+        assert!(oom_fl.heap.flat_pop(fl_base).is_err());
+        oom_fl.heap.dec_rc(fl_base).unwrap();
+        oom_fl.heap.dec_rc(fl_base).unwrap();
+        assert_eq!(oom_fl.heap.live_objects(), 0);
+    }
+}

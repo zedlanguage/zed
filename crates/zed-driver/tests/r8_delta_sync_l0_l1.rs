@@ -207,7 +207,7 @@ fn hygiene_canon_fmt_and_limits_all_synced_zed_files() -> TestRes {
     for krate in L0_L1_CRATES {
         files.extend(discover_zed_files(&base.join(krate))?);
     }
-    assert_eq!(files.len(), 358);
+    assert_eq!(files.len(), 359);
     let mut violations = Vec::new();
     for (idx, abs) in files.iter().enumerate() {
         let rel = abs.strip_prefix(&base)?.to_string_lossy().into_owned();

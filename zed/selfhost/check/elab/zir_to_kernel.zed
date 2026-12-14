@@ -390,6 +390,7 @@ local scc_is_reachable(comp: [NodeId], reach: [bool]) -> bool = loop i {
   hit' = if uid >= 0 && uid < reach.len then (reach[uid] else #outOfBounds -> false) else false;
 }.hit;
 
+/// Lowers a ZIR [module] into a [KernelOracle] across reachable SCCs.
 zir_module_to_kernel_oracle(module: ZirModule, _interner: StringInterner) -> #ok(KernelOracle)
   | #err(ElabError) {
   graph = build_func_call_graph(module);

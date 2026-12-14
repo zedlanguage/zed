@@ -37,13 +37,13 @@ import check.elab.lower_gen.unpacked.{int_const_fact};
 /// - [#maxBound]: Finite inclusive integer upper bound.
 type OptDenseMax = #noBound | #maxBound(int);
 
-/// Builds an [EdgeFact] for an integer axis with closed bounds `[lo..=hi]` when safe for `i64`.
+/// Builds an `EdgeFact` for an integer axis with closed bounds `[lo..=hi]` when safe for `i64`.
 bounded_int_fact(lo: int, hi: int) -> EdgeFact {
   eff_hi = if hi <= lo then lo + 1 else hi;
   edge_fact_with_domain(edge_fact_typed(#int), domain_summary_from_interval(int_interval_closed(lo, eff_hi)))
 }
 
-/// Widens a bound-key [EdgeFact] by one step in [descending] direction so induction variables remain unboxed
+/// Widens a bound-key `EdgeFact` by one step in [descending] direction so induction variables remain unboxed
 /// without singleton folding (`W3`).
 widen_axis_step_fact(base: EdgeFact, descending: bool) -> EdgeFact = match base.domain.interval {
   #none -> edge_fact_typed(#int),

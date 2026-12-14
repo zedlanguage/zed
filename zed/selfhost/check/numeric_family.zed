@@ -1,7 +1,7 @@
 //! Frontend type-checking rules for the full GPU/CPU floating-point and fixed-width/sub-byte integer numeric
 //! type family.
 //!
-//! Mirrors `crates/zed-check/src/numeric_family.rs`.
+//! Mirrors: crates/zed-check/src/numeric_family.rs
 
 import domains.low_float.{FloatFormat, OverflowMode, float_format_parse, float_format_spec, float_format_tag};
 
@@ -61,7 +61,7 @@ check_mixed_precision_promotion(lhs: FloatFormat, rhs: FloatFormat, explicit_acc
 validate_scalar_float_op(lhs: FloatFormat, rhs: FloatFormat) -> #ok(FloatFormat)
   | #err(NumericFamilyError) = check_direct_float_arith(lhs, rhs);
 
-/// Validates physical-unit compatibility (`with units(...)`) for a [FloatFormat].
+/// Validates physical-unit compatibility (`with units(...)`) for a `FloatFormat`.
 validate_physical_unit_format(fmt: FloatFormat, has_units: bool) -> #ok(())
   | #err(NumericFamilyError) = if has_units && !physical_unit_compatible(fmt) then #err(
   #storageOnlyScalarArith(fmt),

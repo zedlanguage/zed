@@ -1,0 +1,30 @@
+//! Fused `ElseHandle(ArrayGet/Set)` fast-path and branchless `select` lowering planner.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_else.rs
+
+/// Kind of fused flat-array `ElseHandle` operation eligible for inline lowering.
+type FusedFlatElseKind = #get | #set;
+
+/// Summary of an `ElseHandle` region tested for fused flat-array lowering.
+struct FusedFlatElsePlan { kind: FusedFlatElseKind, is_guaranteed_heap_array: bool, prefix_nodes: int }
+
+/// Returns `true` when an `ElseHandle` flat-array operation can be fused without allocating an intermediate
+/// `#outOfBounds` error branch.
+///
+/// ## Params
+/// - [plan]: Candidate [FusedFlatElsePlan].
+///
+/// ## Returns
+/// `true` when the array is guaranteed heap-backed and the prefix stays within the inline budget.
+can_fuse_flat_else(plan: FusedFlatElsePlan) -> bool = plan.is_guaranteed_heap_array && plan.prefix_nodes <= 8;
+
+/// Returns `true` when a two-arm `Gamma` with [arm_a_nodes] and [arm_b_nodes] trivial pure nodes is eligible
+/// for branchless `select`/`cmov` lowering.
+///
+/// ## Params
+/// - [arm_a_nodes]: Pure node count in the false arm.
+/// - [arm_b_nodes]: Pure node count in the true arm.
+///
+/// ## Returns
+/// `true` when both arms are trivial (`<= 1` pure node each).
+can_lower_select_gamma(arm_a_nodes: int, arm_b_nodes: int) -> bool = arm_a_nodes <= 1 && arm_b_nodes <= 1;

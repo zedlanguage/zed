@@ -109,7 +109,7 @@ expr_is_def_ref(ast: AstArena, resolved: ResolvedUnit, expr: ExprId, target: Def
   }
 }
 
-/// Builds a [ThetaWavefrontSpec] carrying a valid hyperplane normal and dependence vectors (`W5`).
+/// Builds a `ThetaWavefrontSpec` carrying a valid hyperplane normal and dependence vectors (`W5`).
 build_family_wavefront_spec(normal: [int], dep_vecs: [[int]]) -> ThetaWavefrontSpec = ThetaWavefrontSpec(
   normal:,
   dependence_vectors: dep_vecs,

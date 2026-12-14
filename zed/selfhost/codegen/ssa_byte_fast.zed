@@ -2,7 +2,9 @@
 //! `StrByteLen`/`StrByteAt` byte inspection, and 2-slot `RecordGet` layout invariants
 //! (`zed/selfhost/codegen/ssa_byte_fast.zed`).
 //!
-//! Mirrors: crates/zed-codegen/src/{ssa_prim_small_int,ssa_str_fast}.rs
+//! Mirrors: crates/zed-codegen/src/ssa_prim_small_int.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_str_fast.rs
 
 /// Maximum function count for non-loop boxed small-int / 2-slot record inline fast paths.
 SMALL_INT_NONLOOP_MAX_FUNCS: int = 32;

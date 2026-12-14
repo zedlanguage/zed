@@ -1,0 +1,96 @@
+//! Pure scalar sub-DAG e-graph saturation helpers and AC-op region classification for
+//! `driver.middle_end.egraph_pass`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/egraph_subdag.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import zir.ir.{Region, ZirModule, zir_node_at};
+
+import zir.ir_ids.{FuncId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Candidate function queued for bounded pure scalar sub-DAG saturation.
+///
+/// Mirrors `(FuncId, bool)` entries passed into `egraph_subdag::run_subdag_pass`.
+///
+/// ## Fields
+/// - [func_id]: Target ZIR function identifier.
+/// - [is_cryptosafe]: `true` when the function carries `@cryptosafe` secrecy constraints.
+struct SubdagCandidate { func_id: FuncId, is_cryptosafe: bool }
+
+/// Summary counters accumulated across a bounded sub-DAG saturation sweep.
+///
+/// Mirrors `egraph_subdag::SubdagAccum`.
+///
+/// ## Fields
+/// - [funcs]: Count of functions with at least one saturated sub-DAG.
+/// - [merges]: Total e-graph rule merges across saturated sub-DAGs.
+/// - [replaced_funcs]: Count of functions spliced with improved sub-DAGs.
+/// - [newton_sccs]: Total Newtonian SCC steps across saturated sub-DAGs.
+struct SubdagSummary { funcs: int, merges: int, replaced_funcs: int, newton_sccs: int }
+
+/// Returns an empty zero-initialized [SubdagSummary].
+///
+/// ## Returns
+/// A [SubdagSummary] with all counters set to `0`.
+subdag_summary_empty() -> SubdagSummary = SubdagSummary(
+  funcs: 0,
+  merges: 0,
+  replaced_funcs: 0,
+  newton_sccs: 0,
+);
+
+/// Returns `true` iff [extracted_ops] strictly improves on [orig_node_count].
+///
+/// Mirrors the strict improvement gate in `egraph_subdag::converge_one_subdag`.
+///
+/// ## Params
+/// - [extracted_ops]: Weighted operator count of the extracted sub-DAG.
+/// - [orig_node_count]: Original node count of the pure scalar sub-DAG.
+///
+/// ## Returns
+/// `true` when [extracted_ops] is strictly smaller than [orig_node_count].
+subdag_is_improved(extracted_ops: int, orig_node_count: int) -> bool = extracted_ops < orig_node_count;
+
+/// Returns `true` iff [op] is an associative-commutative scalar primitive eligible for AC flattening.
+///
+/// Mirrors the `PrimOp` match in `egraph_subdag::region_has_ac_op`.
+///
+/// ## Params
+/// - [op]: Primitive operator to classify.
+///
+/// ## Returns
+/// `true` for `#add`, `#mul`, `#bitAnd`, `#bitOr`, `#bitXor`, `#and`, or `#or`.
+is_ac_prim_op(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #mul -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #and -> true,
+  #or -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff any node inside [region] of [module] applies an associative-commutative primitive.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/egraph_subdag.rs::region_has_ac_op`.
+///
+/// ## Params
+/// - [module]: Owning `ZirModule`.
+/// - [region]: Region whose nodes are inspected.
+///
+/// ## Returns
+/// `true` when at least one node in [region] has an AC primitive operator.
+region_has_ac_op(module: ZirModule, region: Region) -> bool = loop i {
+  initial .found = false;
+  while !found && i < region.nodes.len;
+  nid_opt = region.nodes[i] else #outOfBounds -> #none;
+  found' = match nid_opt {
+    #none -> false,
+    nid -> match zir_node_at(module, nid) {
+      #none -> false,
+      node -> match node.kind { #prim(op) -> is_ac_prim_op(op), _ -> false },
+    },
+  };
+}.found;

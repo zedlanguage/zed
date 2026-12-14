@@ -1,7 +1,9 @@
 //! Universal PE (`TargetSpec` / `GpuCapMask` / `GpuArchProfile`) hardware lowering & bit-exact software
 //! fallback planner for the full GPU/CPU floating-point and fixed-width/sub-byte integer family.
 //!
-//! Mirrors `crates/zed-codegen/src/low_float_emit.rs` and `low_float_emit/caps.rs`.
+//! Mirrors: crates/zed-codegen/src/low_float_emit.rs
+//!
+//! Mirrors: crates/zed-codegen/src/low_float_emit/caps.rs
 
 import codegen.low_float_emit.decoders.{
   int_width_descriptors,

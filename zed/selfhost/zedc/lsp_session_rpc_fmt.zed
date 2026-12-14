@@ -47,14 +47,7 @@ encode_hover_resp(id: RpcId, info: LspHoverInfo) -> Utf8String {
   jw_finish(jw_end_obj(jw_end_obj(w4)))
 }
 
-/// Encodes a `textDocument/definition` response envelope for [loc].
-///
-/// ## Params
-/// - [id]: Request [RpcId].
-/// - [loc]: Target [LspLocation].
-///
-/// ## Returns
-/// JSON-RPC 2.0 response string.
+/// Converts [scalar_col] on [line] of [src] into a UTF-16 column.
 local fmt_scalar_to_utf16(src: Utf8String, line: int, scalar_col: int) -> int = match line_span_at(
   src,
   line,
@@ -63,6 +56,7 @@ local fmt_scalar_to_utf16(src: Utf8String, line: int, scalar_col: int) -> int = 
   sp -> scalar_col_to_utf16_col(sp.text, scalar_col),
 };
 
+/// Converts a byte offset in [src] into a `(line, utf16_col)` pair.
 local fmt_byte_to_utf16_pos(src: Utf8String, byte_off: int) -> (int, int) {
   bs = src.bytes();
   clamped = if byte_off < 0 { 0 } else if byte_off > bs.len { bs.len } else { byte_off };
@@ -87,6 +81,7 @@ local fmt_byte_to_utf16_pos(src: Utf8String, byte_off: int) -> (int, int) {
   (st.ln, st.u16)
 }
 
+/// Encodes a `textDocument/definition` response envelope for [loc] in [src].
 encode_definition_resp(id: RpcId, loc: LspLocation, src: Utf8String) -> Utf8String {
   start_char = fmt_scalar_to_utf16(src, loc.line, loc.col);
   (end_line, end_char) = fmt_byte_to_utf16_pos(src, loc.end_byte);

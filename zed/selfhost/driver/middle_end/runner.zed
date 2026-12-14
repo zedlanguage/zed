@@ -206,10 +206,10 @@ local run_post_reuse_subpasses(
 /// ## Params
 /// - [before]: Pre-contification `ZirModule`.
 /// - [after]: Post-contification `ZirModule`.
-/// - [cert]: Candidate [ContifySccCert].
+/// - [cert]: Candidate `ContifySccCert`.
 /// - [interner]: String interner.
 /// - [allow_rec_transform]: `false` when `@fuel(n)` bounds prohibit recursive reshaping.
-/// - [rep]: Incoming [MiddleEndReport].
+/// - [rep]: Incoming `MiddleEndReport`.
 ///
 /// ## Returns
 /// `#ok(updated_report)` or `#err(DriverError)` (fail-closed on certificate or grade mismatch).

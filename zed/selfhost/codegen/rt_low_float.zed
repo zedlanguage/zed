@@ -1,0 +1,25 @@
+//! C-ABI runtime shim model for `PrimOp::CastFloatFormat` across the full 15-format GPU/CPU floating-point
+//! spectrum (`f128`..`f4e2m1` + `e8m0`).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_low_float.rs
+
+/// Total number of floating-point formats supported by the `zed_rt_cast_float_format` C-ABI shim.
+///
+/// ## Returns
+/// Constant `15`.
+rt_low_float_format_count() -> int = 15;
+
+/// Canonical C-ABI symbol name for the low-precision float cast runtime shim.
+///
+/// ## Returns
+/// Symbol name `"zed_rt_cast_float_format"`.
+rt_low_float_cast_symbol() -> Utf8String = "zed_rt_cast_float_format";
+
+/// Validates that a float format code [fmt_code] is within the 15-format C-ABI range `0..15`.
+///
+/// ## Params
+/// - [fmt_code]: Encoded `FloatFormat` discriminant.
+///
+/// ## Returns
+/// `true` when `0 <= fmt_code < 15`.
+is_valid_rt_float_format_code(fmt_code: int) -> bool = fmt_code >= 0 && fmt_code < 15;

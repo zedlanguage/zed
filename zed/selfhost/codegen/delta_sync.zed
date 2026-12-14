@@ -1,6 +1,44 @@
 //! Unified Delta-Sync umbrella importing all 47 newly synced modules, `proof_taint_intrinsics`, and
 //! `pure_zed_dispatch` inside `zed/selfhost/codegen/` (`PortCaps = []`).
 
+import codegen.ffi_call.ctor_audit.{is_forbidden_ctor_section};
+
+import codegen.jit_move.{count_moved_jit_args};
+
+import codegen.proof_opts_bce.{bce_index_proven_in_bounds};
+
+import codegen.rt_archive_prune.{is_supported_prune_arch};
+
+import codegen.rt_low_float.{is_valid_rt_float_format_code};
+
+import codegen.ssa_flat_else.{can_lower_select_gamma};
+
+import codegen.ssa_flat_header_licm.{HoistedFlatHeaderSpec, can_hoist_flat_header};
+
+import codegen.low_float_emit.{gpu_cap_contains};
+
+import codegen.low_float_emit.decoders.{shader_fn_qual};
+
+import codegen.low_float_emit.encoders.{emit_cuda_low_float_encoders};
+
+import codegen.match_plan.skip.{is_skippable_pred_node};
+
+import codegen.scalar_ret.{is_unboxed_scalar_repr};
+
+import codegen.ssa_bytes_fast.{bytes_tag_off};
+
+import codegen.ssa_flat_licm.{max_hoisted_per_theta};
+
+import codegen.ssa_flat_mut.{rec_payload_off};
+
+import codegen.ssa_loop_prealloc.{compute_prealloc_cap};
+
+import codegen.ssa_prim_domain.{shl_fits_i64};
+
+import codegen.ssa_range_opt.{is_redundant_bitmask};
+
+import codegen.ssa_slp.{slp_carrier_lanes};
+
 import codegen.closure_gen_entry.{emit_direct_word_drops, expected_lambda_word_tag};
 
 import codegen.ffi_call.lower_ssa.{encode_ffi_desc, plan_foreign_import, sanitize_logical_lib_name};
@@ -276,4 +314,27 @@ delta_sync_smoke_checksum() -> int {
     && !record_get_fast_eligible(true, 1, true)
     && small_str_byte_at_inline(6 + 2 * 256 + 65 * 65536 + 66 * 16777216, 0, 1) == 66 { 1 } else { 0 };
   c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + (if c12 > 100 then 1 else 0) + wf_ok + bf_ok
+}
+
+/// Exercises the extended Wave O / low-float codegen modules for reachability and smoke parity.
+///
+/// ## Returns
+/// Positive integer checksum combining one pure query from each extended module.
+delta_sync_extended_score() -> int {
+  ok0 = if gpu_cap_contains(3, 1) && shader_fn_qual(#cuda).byte_len > 0 { 1 } else { 0 };
+  ok1 = if emit_cuda_low_float_encoders().byte_len > 0 && is_unboxed_scalar_repr(#unboxedI64) { 1 } else {
+    0
+  };
+  ok2 = if bytes_tag_off() == 8 && max_hoisted_per_theta() == 16 && rec_payload_off() == 24 { 1 } else { 0 };
+  ok3 = if compute_prealloc_cap(8, true) == 9 && shl_fits_i64(0, 10, 4) { 1 } else { 0 };
+  ok4 = if is_redundant_bitmask(255, 0, 100) && slp_carrier_lanes(#f64x2) == 2 { 1 } else { 0 };
+  _keep_skip = is_skippable_pred_node;
+  ok5 = if is_forbidden_ctor_section(".init_array") && count_moved_jit_args([#move]) == 1 { 1 } else { 0 };
+  ok6 = if bce_index_proven_in_bounds(0, 4, 1) && is_supported_prune_arch(62) { 1 } else { 0 };
+  ok7 = if is_valid_rt_float_format_code(0)
+    && can_lower_select_gamma(1, 1)
+    && can_hoist_flat_header(
+      HoistedFlatHeaderSpec(arr_vid: 1, is_captured: true, is_invariant_param: false, has_mutating_op: false),
+    ) { 1 } else { 0 };
+  ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7
 }

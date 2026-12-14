@@ -142,5 +142,5 @@ emit_small_byte_at_fast(
   }
 }
 
-/// Returns `true` when [tag] identifies a `SmallString` or `SmallBytes` inline kind.
+/// Returns `true` when [kind] identifies a `SmallString` or `SmallBytes` inline kind.
 is_small_inline_kind(kind: int) -> bool = kind == tag_small_str() || kind == tag_small_bytes();

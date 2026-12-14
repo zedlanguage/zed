@@ -1,0 +1,65 @@
+//! Fail-closed binary-level static constructor/destructor auditor for imported `@foreign` libraries (ELF64,
+//! Mach-O 64, PE/COFF, and Unix `ar` archives).
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/ctor_audit.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/ctor_audit_formats.rs
+
+/// Binary container format detected during FFI static constructor auditing.
+type CtorBinaryFormat = #elf64 | #machO64 | #peCoff | #unixArchive | #unknown;
+
+/// Classification of a detected load-time constructor or destructor hook.
+type CtorHookKind = #elfInitArray
+  | #elfFiniArray
+  | #machoModInit
+  | #machoModTerm
+  | #peCrtInit
+  | #peTlsCallback;
+
+/// Audit policy controlling whether load-time constructor hooks are rejected.
+struct CtorAuditPolicy { allow_static_ctors: bool, max_archive_members: int }
+
+/// Default fail-closed constructor audit policy rejecting all load-time hooks.
+///
+/// ## Returns
+/// Strict [CtorAuditPolicy] with `allow_static_ctors = false`.
+ctor_audit_policy_default() -> CtorAuditPolicy = CtorAuditPolicy(
+  allow_static_ctors: false,
+  max_archive_members: 4096,
+);
+
+/// Classifies a binary container header from its leading magic bytes.
+///
+/// ## Params
+/// - [b0]: First byte of the binary buffer.
+/// - [b1]: Second byte of the binary buffer.
+/// - [b2]: Third byte of the binary buffer.
+/// - [b3]: Fourth byte of the binary buffer.
+///
+/// ## Returns
+/// Detected [CtorBinaryFormat].
+classify_binary_magic(b0: int, b1: int, b2: int, b3: int) -> CtorBinaryFormat = if b0 == 127
+  && b1 == 69
+  && b2 == 76
+  && b3 == 70 { #elf64 } else if b0 == 207 && b1 == 250 && b2 == 237 && b3 == 254
+  || b0 == 254 && b1 == 237 && b2 == 250 && b3 == 207 { #machO64 } else if b0 == 77 && b1 == 90 {
+  #peCoff
+} else if b0 == 33 && b1 == 60 && b2 == 97 && b3 == 114 { #unixArchive } else { #unknown };
+
+/// Returns `true` when [sec_name] is a forbidden ELF/Mach-O/PE constructor or destructor section.
+///
+/// ## Params
+/// - [sec_name]: Section name extracted from the binary header.
+///
+/// ## Returns
+/// `true` if the section runs load-time code before `main`.
+is_forbidden_ctor_section(sec_name: Utf8String) -> bool = sec_name == ".init_array"
+  || sec_name == ".preinit_array"
+  || sec_name == ".ctors"
+  || sec_name == ".fini_array"
+  || sec_name == ".dtors"
+  || sec_name == "__mod_init_func"
+  || sec_name == "__mod_term_func"
+  || sec_name == ".CRT$XCU"
+  || sec_name == ".CRT$XCA"
+  || sec_name == ".CRT$XIA";

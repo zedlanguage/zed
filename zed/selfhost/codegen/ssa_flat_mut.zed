@@ -40,7 +40,7 @@ type FlatMutKind = #recordGet
 /// Byte-sequence inline fast-path tag pair (`small_tag`, `heap_obj_tag`).
 struct ByteSeqTags { small_tag: int, heap_tag: int }
 
-/// Classifies a ZIR [PrimOp] into its Wave O14 inline fast-path kind.
+/// Classifies a ZIR `PrimOp` into its Wave O14 inline fast-path kind.
 classify_flat_mut_op(op: PrimOp, dismantle_take: bool) -> FlatMutKind = match op {
   #recordGet(_) -> if dismantle_take then #recordTake else #recordGet,
   #recordWith(_) -> #recordWith,

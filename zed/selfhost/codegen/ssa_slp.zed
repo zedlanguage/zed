@@ -1,6 +1,8 @@
 //! Live Cranelift 128-bit SIMD (`F64X2`, `F32X4`, `I64X2`) Horizontal SLP Lowering Mirror.
 //!
-//! Mirrors: crates/zed-codegen/src/ssa_slp.rs, crates/zed-codegen/src/ssa_slp/plan.rs
+//! Mirrors: crates/zed-codegen/src/ssa_slp.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_slp/plan.rs
 
 /// 128-bit Cranelift SIMD carrier lowered by horizontal SLP (`SlpCarrier`).
 type SlpCarrier = #f64x2 | #f32x4 | #i64x2;

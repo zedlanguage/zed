@@ -1,0 +1,33 @@
+//! Symbolic `0 <= idx < arr.len` bounds-check elision across `Gamma` guards, `ElseHandle` wrappers, and
+//! inductive `Theta` loops (`Wave O2-B`).
+//!
+//! Mirrors: crates/zed-codegen/src/proof_opts_bce.rs
+
+/// Symbolic bounds-check elision fact proving `0 <= idx < arr.len` for an index/array pair.
+struct BceFact { idx_vid: int, arr_vid: int, margin: int }
+
+/// Returns `true` when an index with closed interval `[lo, hi]` and proven upper margin [margin] against
+/// `arr.len` is guaranteed in-bounds without a runtime check.
+///
+/// ## Params
+/// - [lo]: Proven lower bound of the index expression.
+/// - [hi]: Proven upper bound of the index expression (negative when unbounded).
+/// - [margin]: Proven slack `arr.len - idx` (`>= 1` implies `idx < arr.len`).
+///
+/// ## Returns
+/// `true` when `0 <= idx < arr.len` holds statically.
+bce_index_proven_in_bounds(lo: int, hi: int, margin: int) -> bool = lo >= 0
+  && (margin >= 1 || hi < 0 && false);
+
+/// Returns `true` when a [BceFact] matches query pair ([idx_vid], [arr_vid]) with positive margin.
+///
+/// ## Params
+/// - [fact]: Proven bounds-check elision fact.
+/// - [idx_vid]: Candidate index value id.
+/// - [arr_vid]: Candidate array value id.
+///
+/// ## Returns
+/// `true` if the bounds check can be elided.
+bce_fact_matches(fact: BceFact, idx_vid: int, arr_vid: int) -> bool = fact.idx_vid == idx_vid
+  && fact.arr_vid == arr_vid
+  && fact.margin >= 1;

@@ -1,7 +1,7 @@
 //! Bit-exact CUDA C / PTX, Vulkan GLSL 450 / SPIR-V, and Metal MSL software fallback decoders, sub-byte
 //! integer unpackers, and ISA descriptors.
 //!
-//! Mirrors `crates/zed-codegen/src/low_float_emit/decoders.rs`.
+//! Mirrors: crates/zed-codegen/src/low_float_emit/decoders.rs
 
 import domains.low_float.{FloatFormat};
 
