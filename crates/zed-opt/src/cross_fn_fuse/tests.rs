@@ -93,7 +93,7 @@ pub(super) fn add_map_or_filter_fn(
     let (_, scaled) = b.emit_prim(tb, PrimOp::Mul, &[elem, cs], f_int(), sp())?;
     let next_arr = if even_only {
         let (c2, z0) = (c_int(b, tb, 2)?, c_int(b, tb, 0)?);
-        let (_, rem) = b.emit_prim(tb, PrimOp::Rem, &[scaled, c2], f_int(), sp())?;
+        let (_, rem) = b.emit_prim(tb, PrimOp::Mod, &[scaled, c2], f_int(), sp())?;
         let (_, ok) = b.emit_prim(tb, PrimOp::Eq, &[rem, z0], f_bool(), sp())?;
         let (fb0, fp0) = b.create_region(RegionKind::GammaBranch, &[pspec(6, f_arr())])?;
         b.set_region_results(fb0, &[fp0[0]])?;
@@ -333,9 +333,7 @@ fn role_classification_and_2stage_3stage_range_and_horizontal_fusion() -> TestRe
     assert_eq!(out.stats.horizontal_fusions, 1);
     assert_eq!(out.stats.range_stream_hoists, 1);
     assert_eq!(out.stats.rollbacks, 0);
-    assert!(!has_array_push(
-        &out.module,
-        out.module.funcs[main_fid].body
-    ));
+    let main_body = out.module.funcs.get(main_fid).ok_or("missing main")?.body;
+    assert!(!has_array_push(&out.module, main_body));
     Ok(())
 }

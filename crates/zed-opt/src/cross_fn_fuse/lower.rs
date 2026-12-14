@@ -112,7 +112,11 @@ fn process_caller_fusions(
             ..*cfg
         };
         let mut scratch = CrossFnFuseStats::default();
-        let target_stats = if round == 0 { stats } else { &mut scratch };
+        let target_stats = if round == 0 {
+            &mut *stats
+        } else {
+            &mut scratch
+        };
         let clusters = find_caller_fusion_clusters(
             work,
             caller_fid,
@@ -220,10 +224,10 @@ fn queue_remaining_fallback(
         module_budget,
         &mut scratch,
     );
-    let Some(cur_body) = (!clusters.is_empty())
-        .then(|| work.funcs.get(caller_fid).map(|f| f.body))
-        .flatten()
-    else {
+    if clusters.is_empty() {
+        return;
+    }
+    let Some(cur_body) = work.funcs.get(caller_fid).map(|f| f.body) else {
         return;
     };
     let Some((cand_body, pre_builders)) = build_inlined_candidate(work, cur_body, &clusters) else {

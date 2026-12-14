@@ -244,13 +244,21 @@ pub(super) fn scalarize_zero_based_for_ranges(module: &mut ZirModule, root: Regi
     }
 }
 
-fn try_scalarize_range_for(
-    module: &mut ZirModule,
+struct RangeScalarizeMatch {
+    fi: usize,
+    lo_v: ValueId,
+    hi_v: ValueId,
+    len_out: ValueId,
+    rg_pairs: Vec<(ValueId, ValueId)>,
+    carriers: [ValueId; 4],
+}
+
+fn find_scalarizable_range_slot(
+    module: &ZirModule,
     rid: RegionId,
     gamma_nid: NodeId,
     uses: &FastHashMap<ValueId, u32>,
-    subst: &mut FastHashMap<ValueId, ValueId>,
-) -> Option<()> {
+) -> Option<RangeScalarizeMatch> {
     let NodeKind::Gamma { branches } = module.nodes.get(gamma_nid)?.kind else {
         return None;
     };
@@ -268,7 +276,6 @@ fn try_scalarize_range_for(
         module.node_inputs(theta_nid)?,
         module.node_outputs(theta_nid)?,
     );
-
     for (fi, &fv) in g_ins.get(1..)?.iter().enumerate() {
         let ValueOrigin::NodeOutput {
             node: rng_nid,
@@ -293,10 +300,10 @@ fn try_scalarize_range_for(
         let Some(t_slot) = t_ins.iter().position(|&v| v == pr) else {
             continue;
         };
-        let src_p = *tb_reg.params.get(t_slot)?;
+        let (src_p, tout_v) = (*tb_reg.params.get(t_slot)?, *t_outs.get(t_slot)?);
         if uses.get(&pz).copied().unwrap_or(0) != 0
             || uses.get(&pr).copied() != Some(1)
-            || uses.get(&t_outs[t_slot]).copied().unwrap_or(0) != 0
+            || uses.get(&tout_v).copied().unwrap_or(0) != 0
             || tb_reg.results.get(1 + t_slot) != Some(&src_p)
         {
             continue;
@@ -305,20 +312,37 @@ fn try_scalarize_range_for(
             module.nodes.get(n).map(|x| x.kind) == Some(NodeKind::Prim(PrimOp::RangeLen))
                 && module.node_inputs(n) == Some(&[fv])
         })?;
-        let rg_pairs = collect_exclusive_range_gets(module, tb, src_p)?;
-        subst.insert(*module.node_outputs(len_nid)?.first()?, hi_v);
-        for (rg_out, idx_v) in rg_pairs {
-            subst.insert(rg_out, idx_v);
-        }
-        set_node_input_at(module, gamma_nid, 1 + fi, lo_v);
-        for vid in [pz, pr, src_p, t_outs[t_slot]] {
-            if let Some(f) = module.edge_fact_mut(vid) {
-                *f = EdgeFact::typed(ZirType::Int);
-            }
-        }
-        return Some(());
+        return Some(RangeScalarizeMatch {
+            fi,
+            lo_v,
+            hi_v,
+            len_out: *module.node_outputs(len_nid)?.first()?,
+            rg_pairs: collect_exclusive_range_gets(module, tb, src_p)?,
+            carriers: [pz, pr, src_p, tout_v],
+        });
     }
     None
+}
+
+fn try_scalarize_range_for(
+    module: &mut ZirModule,
+    rid: RegionId,
+    gamma_nid: NodeId,
+    uses: &FastHashMap<ValueId, u32>,
+    subst: &mut FastHashMap<ValueId, ValueId>,
+) -> Option<()> {
+    let m = find_scalarizable_range_slot(module, rid, gamma_nid, uses)?;
+    subst.insert(m.len_out, m.hi_v);
+    for (rg_out, idx_v) in m.rg_pairs {
+        subst.insert(rg_out, idx_v);
+    }
+    set_node_input_at(module, gamma_nid, 1 + m.fi, m.lo_v);
+    for vid in m.carriers {
+        if let Some(f) = module.edge_fact_mut(vid) {
+            *f = EdgeFact::typed(ZirType::Int);
+        }
+    }
+    Some(())
 }
 
 fn collect_exclusive_range_gets(

@@ -198,7 +198,8 @@ fn assert_4way_and_zero_intermediate(
     );
     let fid = find_func(&unit, pipeline_fn)?;
     let res_mod = &unit.residual().ok_or("missing residual")?.residual_module;
-    let (makes, pushes) = count_array_alloc_ops_in_func(res_mod, res_mod.funcs[fid].body);
+    let fn_body = res_mod.funcs.get(fid).ok_or("missing pipeline func")?.body;
+    let (makes, pushes) = count_array_alloc_ops_in_func(res_mod, fn_body);
     assert_eq!(
         (makes, pushes),
         (0, 0),

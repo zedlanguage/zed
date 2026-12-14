@@ -19,7 +19,6 @@ pub(super) struct FusionCluster {
     pub(super) region: RegionId,
     pub(super) call_nodes: Vec<NodeId>,
     pub(super) estimated_growth: usize,
-    pub(super) intermediate_count: usize,
     pub(super) has_horizontal: bool,
 }
 
@@ -228,7 +227,7 @@ fn expand_cluster_from(
 ) -> Option<FusionCluster> {
     let mut call_nodes = vec![root_nid];
     let mut estimated_growth = root_cost;
-    let mut intermediate_count = 0usize;
+    let mut has_intermediate = false;
     let mut has_horizontal = false;
     let mut queue = vec![(root_mid, true)];
 
@@ -256,7 +255,7 @@ fn expand_cluster_from(
             }
             continue;
         }
-        intermediate_count += 1;
+        has_intermediate = true;
         has_horizontal |= fan_out >= 2;
         for (cnid, c_fid, cost) in cons_calls {
             if !call_nodes.contains(&cnid) {
@@ -273,11 +272,10 @@ fn expand_cluster_from(
             }
         }
     }
-    (intermediate_count > 0).then_some(FusionCluster {
+    has_intermediate.then_some(FusionCluster {
         region: rid,
         call_nodes,
         estimated_growth,
-        intermediate_count,
         has_horizontal,
     })
 }
@@ -378,18 +376,26 @@ fn inspect_mid_consumers(
         }
         if !classify_mid_use_in_region(
             module,
-            (caller_fid, unid, kind, ins, mid, direct_hits, child_hit),
+            MidUseSite {
+                caller_fid,
+                unid,
+                kind,
+                ins,
+                mid,
+                direct_hits,
+                child_hit,
+                is_root,
+            },
             claimed,
             fa,
             cfg,
-            is_root,
             stats,
-            (
-                &mut cons_calls,
-                &mut len_nodes,
-                &mut loop_nodes,
-                &mut fan_out,
-            ),
+            MidUseAccum {
+                cons_calls: &mut cons_calls,
+                len_nodes: &mut len_nodes,
+                loop_nodes: &mut loop_nodes,
+                fan_out: &mut fan_out,
+            },
         ) {
             return None;
         }
@@ -401,56 +407,56 @@ fn inspect_mid_consumers(
     (fan_out > 0).then_some((cons_calls, fan_out))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "dispatches one direct or child-capturing consumer node of mid in caller region"
-)]
+struct MidUseSite<'a> {
+    caller_fid: FuncId,
+    unid: NodeId,
+    kind: NodeKind,
+    ins: &'a [ValueId],
+    mid: ValueId,
+    direct_hits: usize,
+    child_hit: bool,
+    is_root: bool,
+}
+
+struct MidUseAccum<'a> {
+    cons_calls: &'a mut Vec<(NodeId, FuncId, usize)>,
+    len_nodes: &'a mut Vec<NodeId>,
+    loop_nodes: &'a mut Vec<NodeId>,
+    fan_out: &'a mut usize,
+}
+
 fn classify_mid_use_in_region(
     module: &ZirModule,
-    (caller_fid, unid, kind, ins, mid, direct_hits, child_hit): (
-        FuncId,
-        NodeId,
-        NodeKind,
-        &[ValueId],
-        ValueId,
-        usize,
-        bool,
-    ),
+    s: MidUseSite<'_>,
     claimed: &FastHashSet<NodeId>,
     fa: &FuncAnalysis,
     cfg: &CrossFnFuseConfig,
-    is_root: bool,
     stats: &mut CrossFnFuseStats,
-    (cons_calls, len_nodes, loop_nodes, fan_out): (
-        &mut Vec<(NodeId, FuncId, usize)>,
-        &mut Vec<NodeId>,
-        &mut Vec<NodeId>,
-        &mut usize,
-    ),
+    acc: MidUseAccum<'_>,
 ) -> bool {
-    match kind {
+    match s.kind {
         NodeKind::Apply {
             target: ApplyTarget::Direct(cons_fid),
-        } if !child_hit && direct_hits == 1 && !claimed.contains(&unid) => {
-            let slot = ins.iter().position(|&v| v == mid).unwrap_or(usize::MAX);
+        } if !s.child_hit && s.direct_hits == 1 && !claimed.contains(&s.unid) => {
+            let slot = s.ins.iter().position(|&v| v == s.mid).unwrap_or(usize::MAX);
             let role_param = fa
                 .roles
                 .get(cons_fid.index())
                 .and_then(|r| r.consumed_param());
             if role_param != Some(u32::try_from(slot).unwrap_or(u32::MAX)) {
                 let before = stats.total_skips();
-                let _ = check_callee_for_site(caller_fid, cons_fid, fa, cfg, false, stats);
-                if is_root && stats.total_skips() == before {
+                let _ = check_callee_for_site(s.caller_fid, cons_fid, fa, cfg, false, stats);
+                if s.is_root && stats.total_skips() == before {
                     stats.skipped_escaping += 1;
                 }
                 return false;
             }
-            let Some(cost) = check_callee_for_site(caller_fid, cons_fid, fa, cfg, false, stats)
+            let Some(cost) = check_callee_for_site(s.caller_fid, cons_fid, fa, cfg, false, stats)
             else {
                 return false;
             };
-            cons_calls.push((unid, cons_fid, cost));
-            *fan_out += 1;
+            acc.cons_calls.push((s.unid, cons_fid, cost));
+            *acc.fan_out += 1;
             true
         }
         NodeKind::Prim(
@@ -459,23 +465,23 @@ fn classify_mid_use_in_region(
             | PrimOp::Group
             | PrimOp::PrefixScan
             | PrimOp::ParFold,
-        ) if !child_hit && direct_hits == 1 && ins.first() == Some(&mid) => {
-            *fan_out += 1;
+        ) if !s.child_hit && s.direct_hits == 1 && s.ins.first() == Some(&s.mid) => {
+            *acc.fan_out += 1;
             true
         }
-        NodeKind::Prim(PrimOp::ArrayLen | PrimOp::RangeLen) if !child_hit && ins == [mid] => {
-            len_nodes.push(unid);
+        NodeKind::Prim(PrimOp::ArrayLen | PrimOp::RangeLen) if !s.child_hit && s.ins == [s.mid] => {
+            acc.len_nodes.push(s.unid);
             true
         }
         NodeKind::Gamma { .. } | NodeKind::Theta { .. }
-            if is_local_loop_consumer(module, unid, mid) =>
+            if is_local_loop_consumer(module, s.unid, s.mid) =>
         {
-            loop_nodes.push(unid);
-            *fan_out += 1;
+            acc.loop_nodes.push(s.unid);
+            *acc.fan_out += 1;
             true
         }
         _ => {
-            stats.skipped_escaping += usize::from(is_root);
+            stats.skipped_escaping += usize::from(s.is_root);
             false
         }
     }

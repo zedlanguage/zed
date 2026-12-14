@@ -23,7 +23,6 @@ pub(super) fn is_collection_candidate_param(module: &ZirModule, vid: ValueId) ->
                 | ZirType::Range(_)
                 | ZirType::Map(_, _)
                 | ZirType::Set(_)
-                | ZirType::Seq(_)
                 | ZirType::Unknown
         )
     )
@@ -205,7 +204,7 @@ fn forward_alias_edges(module: &ZirModule, nid: NodeId, cur: ValueId, out: &mut 
     let ins = module.node_inputs(nid).unwrap_or(&[]);
     match module.nodes.get(nid).map(|n| n.kind) {
         Some(NodeKind::Gamma { branches }) => {
-            for (fi, &iv) in ins.iter().skip(1).enumerate().filter(|(_, v)| **v == cur) {
+            for (fi, _) in ins.iter().skip(1).enumerate().filter(|(_, v)| **v == cur) {
                 for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                     if let Some(&bp) = module.regions.get(br).and_then(|r| r.params.get(fi)) {
                         out.push(bp);
@@ -214,7 +213,7 @@ fn forward_alias_edges(module: &ZirModule, nid: NodeId, cur: ValueId, out: &mut 
             }
         }
         Some(NodeKind::Theta { body: tb }) => {
-            for (ti, &iv) in ins.iter().enumerate().filter(|(_, v)| **v == cur) {
+            for (ti, _) in ins.iter().enumerate().filter(|(_, v)| **v == cur) {
                 if let Some(&tp) = module.regions.get(tb).and_then(|r| r.params.get(ti)) {
                     out.push(tp);
                 }
@@ -233,7 +232,10 @@ fn propagate_forwarded_aliases(
     let mut next = Vec::new();
     while let Some(cur) = work.pop() {
         for &rid in regions {
-            for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            let Some(reg) = module.regions.get(rid) else {
+                continue;
+            };
+            for &nid in &reg.nodes {
                 next.clear();
                 forward_alias_edges(module, nid, cur, &mut next);
                 for v in next.drain(..) {
@@ -390,10 +392,10 @@ pub(super) fn verify_local_len_exclusivity(
             return false;
         }
         for &crid in all_regions {
-            let Some(creg) = (!loop_sub_regions.contains(&crid))
-                .then(|| module.regions.get(crid))
-                .flatten()
-            else {
+            if loop_sub_regions.contains(&crid) {
+                continue;
+            }
+            let Some(creg) = module.regions.get(crid) else {
                 continue;
             };
             if creg.results.contains(&len_v) {
@@ -442,11 +444,10 @@ fn is_len_gt_zero_for_loops(
             }
             _ => false,
         };
-    let Some(&pred_v) = ok
-        .then(|| module.node_outputs(cmp_nid))
-        .flatten()
-        .and_then(|o| o.first())
-    else {
+    if !ok {
+        return false;
+    }
+    let Some(&pred_v) = module.node_outputs(cmp_nid).and_then(|o| o.first()) else {
         return false;
     };
     if value_in_keypaths(module, pred_v) {

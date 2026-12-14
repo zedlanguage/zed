@@ -16,6 +16,14 @@ use super::clone::{
 };
 use super::hoist::{CountedStreamConsumer, ProjectedGammaPlan, RegionSlicePlan};
 
+#[derive(Clone, Copy)]
+pub(super) struct SliceCtx<'a> {
+    pub(super) elem_vals: &'a [ValueId],
+    pub(super) j_param: ValueId,
+    pub(super) disallowed: &'a FastHashSet<ValueId>,
+    pub(super) cons_subtree: &'a FastHashSet<RegionId>,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "recursive backward dataflow slicer projects Gamma outputs/params and validates pure step cone"
@@ -24,12 +32,7 @@ pub(super) fn build_region_slice_plan(
     module: &ZirModule,
     rid: RegionId,
     targets: &[ValueId],
-    ctx: (
-        &[ValueId],
-        ValueId,
-        &FastHashSet<ValueId>,
-        &FastHashSet<RegionId>,
-    ),
+    ctx: SliceCtx<'_>,
     depth: usize,
     uses_idx: &mut bool,
     captured_outer: &mut Vec<ValueId>,
@@ -48,7 +51,9 @@ pub(super) fn build_region_slice_plan(
         let keep_outputs: Vec<usize> = outs
             .iter()
             .enumerate()
-            .filter_map(|(oi, ov)| (needed.contains(ov) && !ctx.0.contains(ov)).then_some(oi))
+            .filter_map(|(oi, ov)| {
+                (needed.contains(ov) && !ctx.elem_vals.contains(ov)).then_some(oi)
+            })
             .collect();
         if keep_outputs.is_empty() {
             continue;
@@ -98,32 +103,27 @@ fn classify_needed_slice_values(
     rid: RegionId,
     reg_params: &[ValueId],
     needed: FastHashSet<ValueId>,
-    (elem_vals, j_param, disallowed, cons_subtree): (
-        &[ValueId],
-        ValueId,
-        &FastHashSet<ValueId>,
-        &FastHashSet<RegionId>,
-    ),
+    ctx: SliceCtx<'_>,
     uses_idx: &mut bool,
     captured_outer: &mut Vec<ValueId>,
     parent_captures: &mut Vec<ValueId>,
 ) -> Option<Vec<usize>> {
     let mut used_param_indices = Vec::new();
     for v in needed {
-        if elem_vals.contains(&v) {
+        if ctx.elem_vals.contains(&v) {
             continue;
         }
-        if disallowed.contains(&v) {
+        if ctx.disallowed.contains(&v) {
             return None;
         }
-        if v == j_param {
+        if v == ctx.j_param {
             *uses_idx = true;
         }
         if let Some(pi) = reg_params.iter().position(|&p| p == v) {
             used_param_indices.push(pi);
         }
         let def_r = module.values.get(v)?.region;
-        if !cons_subtree.contains(&def_r) {
+        if !ctx.cons_subtree.contains(&def_r) {
             if !captured_outer.contains(&v) {
                 captured_outer.push(v);
             }
@@ -144,12 +144,7 @@ fn build_projected_gamma_plan(
     nid: NodeId,
     branches: IdSpan,
     keep_outputs: Vec<usize>,
-    ctx: (
-        &[ValueId],
-        ValueId,
-        &FastHashSet<ValueId>,
-        &FastHashSet<RegionId>,
-    ),
+    ctx: SliceCtx<'_>,
     depth: usize,
     uses_idx: &mut bool,
     captured_outer: &mut Vec<ValueId>,
@@ -203,12 +198,7 @@ fn build_projected_gamma_plan(
 fn inspect_nested_node_captures(
     module: &ZirModule,
     nid: NodeId,
-    (elem_vals, j_param, disallowed, cons_subtree): (
-        &[ValueId],
-        ValueId,
-        &FastHashSet<ValueId>,
-        &FastHashSet<RegionId>,
-    ),
+    ctx: SliceCtx<'_>,
     uses_idx: &mut bool,
     captured_outer: &mut Vec<ValueId>,
     needed: &mut FastHashSet<ValueId>,
@@ -229,19 +219,19 @@ fn inspect_nested_node_captures(
                 .iter()
                 .flat_map(|&cn| module.node_inputs(cn).unwrap_or(&[])),
         ) {
-            if elem_vals.contains(&v) {
+            if ctx.elem_vals.contains(&v) {
                 needed.insert(v);
                 continue;
             }
-            if disallowed.contains(&v) {
+            if ctx.disallowed.contains(&v) {
                 return None;
             }
-            if v == j_param {
+            if v == ctx.j_param {
                 *uses_idx = true;
             }
             let def_r = module.values.get(v)?.region;
             if !nested.contains(&def_r) {
-                if cons_subtree.contains(&def_r) {
+                if ctx.cons_subtree.contains(&def_r) {
                     needed.insert(v);
                 } else if !captured_outer.contains(&v) {
                     captured_outer.push(v);

@@ -14,7 +14,26 @@ use super::hoist_range::{
     elem_type_cannot_trigger_else, equal_init_vals, match_consumer_pre_guard,
     verify_mid_inside_cons_body,
 };
-use super::hoist_slice::build_region_slice_plan;
+use super::hoist_slice::{SliceCtx, build_region_slice_plan};
+
+struct ConsumerGuardHeader<'a> {
+    cand_nid: NodeId,
+    pre_len_node: NodeId,
+    pre_cmp_node: NodeId,
+    len_pre: ValueId,
+    g_fwd: &'a [ValueId],
+    g_outs: &'a [ValueId],
+    br_zero: RegionId,
+    br_run: RegionId,
+    cons_theta: NodeId,
+    cons_body: RegionId,
+}
+
+struct InvariantSlotSummary {
+    mid_aliases: FastHashSet<ValueId>,
+    len_aliases: FastHashSet<ValueId>,
+    invariant_param_map: Vec<(ValueId, ValueId)>,
+}
 
 pub(super) fn match_counted_stream_consumer(
     module: &ZirModule,
@@ -47,9 +66,18 @@ pub(super) fn match_counted_stream_consumer(
         module,
         uses,
         mid,
-        (cand_nid, pre_len_node, pre_cmp_node, len_pre),
-        (&g_ins[1..], g_outs, br_zero, br_run),
-        (cons_theta, cons_body),
+        &ConsumerGuardHeader {
+            cand_nid,
+            pre_len_node,
+            pre_cmp_node,
+            len_pre,
+            g_fwd: &g_ins[1..],
+            g_outs,
+            br_zero,
+            br_run,
+            cons_theta,
+            cons_body,
+        },
     )
 }
 
@@ -57,18 +85,16 @@ fn extract_consumer_from_theta(
     module: &ZirModule,
     uses: &FastHashMap<ValueId, u32>,
     mid: ValueId,
-    (cand_nid, pre_len_node, pre_cmp_node, len_pre): (NodeId, NodeId, NodeId, ValueId),
-    (g_fwd, g_outs, br_zero, br_run): (&[ValueId], &[ValueId], RegionId, RegionId),
-    (cons_theta, cons_body): (NodeId, RegionId),
+    hdr: &ConsumerGuardHeader<'_>,
 ) -> Option<CountedStreamConsumer> {
     let (zreg, rreg, breg) = (
-        module.regions.get(br_zero)?,
-        module.regions.get(br_run)?,
-        module.regions.get(cons_body)?,
+        module.regions.get(hdr.br_zero)?,
+        module.regions.get(hdr.br_run)?,
+        module.regions.get(hdr.cons_body)?,
     );
     let (t_ins, t_outs) = (
-        module.node_inputs(cons_theta)?,
-        module.node_outputs(cons_theta)?,
+        module.node_inputs(hdr.cons_theta)?,
+        module.node_outputs(hdr.cons_theta)?,
     );
     if t_ins.len() < 2 || breg.params.len() != t_ins.len() || breg.results.len() != 1 + t_ins.len()
     {
@@ -78,16 +104,15 @@ fn extract_consumer_from_theta(
         reg.params
             .iter()
             .position(|&p| p == v)
-            .and_then(|fi| g_fwd.get(fi).copied())
+            .and_then(|fi| hdr.g_fwd.get(fi).copied())
             .unwrap_or(v)
     };
     if const_i64_of(module, res_br(rreg, t_ins[0])) != Some(0) {
         return None;
     }
-    let j_param = breg.params[0];
     let mut acc_slots = Vec::new();
     let mut live_t_slots: FastHashSet<usize> = FastHashSet::default();
-    for (g_slot, &g_out) in g_outs.iter().enumerate() {
+    for (g_slot, &g_out) in hdr.g_outs.iter().enumerate() {
         if uses.get(&g_out).copied().unwrap_or(0) == 0 {
             continue;
         }
@@ -111,37 +136,22 @@ fn extract_consumer_from_theta(
     if acc_slots.is_empty() {
         return None;
     }
-    build_consumer_body_plan(
-        module,
-        uses,
-        mid,
-        (cand_nid, pre_len_node, pre_cmp_node, len_pre),
-        (g_fwd, g_outs, rreg, t_ins, t_outs, cons_body, j_param),
-        &live_t_slots,
-        acc_slots,
-    )
+    build_consumer_body_plan(module, uses, mid, hdr, rreg, &live_t_slots, acc_slots)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "classifies non-accumulator Theta state slots into mid aliases, len aliases, and invariants"
-)]
 fn classify_theta_invariant_slots(
+    module: &ZirModule,
     uses: &FastHashMap<ValueId, u32>,
     mid: ValueId,
-    len_pre: ValueId,
-    g_fwd: &[ValueId],
-    g_outs: &[ValueId],
+    hdr: &ConsumerGuardHeader<'_>,
     rreg: &zed_zir::Region,
-    (t_ins, t_outs, body_params): (&[ValueId], &[ValueId], &[ValueId]),
+    body_params: &[ValueId],
     live_t_slots: &FastHashSet<usize>,
-) -> Option<(
-    FastHashSet<ValueId>,
-    FastHashSet<ValueId>,
-    Vec<(ValueId, ValueId)>,
-)> {
+) -> Option<InvariantSlotSummary> {
+    let t_ins = module.node_inputs(hdr.cons_theta)?;
+    let t_outs = module.node_outputs(hdr.cons_theta)?;
     let mut mid_aliases: FastHashSet<ValueId> = [mid].into_iter().collect();
-    let mut len_aliases: FastHashSet<ValueId> = [len_pre].into_iter().collect();
+    let mut len_aliases: FastHashSet<ValueId> = [hdr.len_pre].into_iter().collect();
     let mut invariant_param_map = Vec::new();
     for s in 1..t_ins.len() {
         if live_t_slots.contains(&s) {
@@ -149,7 +159,7 @@ fn classify_theta_invariant_slots(
         }
         let tout_live = uses.get(&t_outs[s]).copied().unwrap_or(0) > 0
             && rreg.results.iter().enumerate().any(|(gi, &rv)| {
-                rv == t_outs[s] && uses.get(&g_outs[gi]).copied().unwrap_or(0) > 0
+                rv == t_outs[s] && uses.get(&hdr.g_outs[gi]).copied().unwrap_or(0) > 0
             });
         if tout_live {
             return None;
@@ -158,93 +168,83 @@ fn classify_theta_invariant_slots(
             .params
             .iter()
             .position(|&p| p == t_ins[s])
-            .and_then(|fi| g_fwd.get(fi).copied())
+            .and_then(|fi| hdr.g_fwd.get(fi).copied())
             .unwrap_or(t_ins[s]);
         if outer_v == mid {
             mid_aliases.insert(body_params[s]);
-        } else if outer_v == len_pre {
+        } else if outer_v == hdr.len_pre {
             len_aliases.insert(body_params[s]);
         } else {
             invariant_param_map.push((body_params[s], outer_v));
         }
     }
-    Some((mid_aliases, len_aliases, invariant_param_map))
+    Some(InvariantSlotSummary {
+        mid_aliases,
+        len_aliases,
+        invariant_param_map,
+    })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "consumer body planner classifies invariant params, step bounds, element reads, and slice plan"
-)]
 fn build_consumer_body_plan(
     module: &ZirModule,
     uses: &FastHashMap<ValueId, u32>,
     mid: ValueId,
-    (cand_nid, pre_len_node, pre_cmp_node, len_pre): (NodeId, NodeId, NodeId, ValueId),
-    (g_fwd, g_outs, rreg, t_ins, t_outs, cons_body, j_param): (
-        &[ValueId],
-        &[ValueId],
-        &zed_zir::Region,
-        &[ValueId],
-        &[ValueId],
-        RegionId,
-        ValueId,
-    ),
+    hdr: &ConsumerGuardHeader<'_>,
+    rreg: &zed_zir::Region,
     live_t_slots: &FastHashSet<usize>,
     acc_slots: Vec<ConsumerAccSlot>,
 ) -> Option<CountedStreamConsumer> {
-    let breg = module.regions.get(cons_body)?;
-    let (mid_aliases, len_aliases, invariant_param_map) = classify_theta_invariant_slots(
-        uses,
-        mid,
-        len_pre,
-        g_fwd,
-        g_outs,
-        rreg,
-        (t_ins, t_outs, &breg.params),
-        live_t_slots,
-    )?;
+    let breg = module.regions.get(hdr.cons_body)?;
+    let j_param = breg.params[0];
+    let inv =
+        classify_theta_invariant_slots(module, uses, mid, hdr, rreg, &breg.params, live_t_slots)?;
     if !verify_step_one_lt_len(
         module,
-        cons_body,
+        hdr.cons_body,
         j_param,
-        &mid_aliases,
-        &len_aliases,
+        &inv.mid_aliases,
+        &inv.len_aliases,
         (breg.results[0], breg.results[1]),
         0,
     ) {
         return None;
     }
     let (elem_vals, allowed_mid_nodes) =
-        collect_body_elem_reads(module, cons_body, mid, j_param, &mid_aliases)?;
-    if !verify_mid_inside_cons_body(module, cons_body, &mid_aliases, &allowed_mid_nodes) {
+        collect_body_elem_reads(module, hdr.cons_body, mid, j_param, &inv.mid_aliases)?;
+    if !verify_mid_inside_cons_body(module, hdr.cons_body, &inv.mid_aliases, &allowed_mid_nodes) {
         return None;
     }
-    let cons_subtree: FastHashSet<RegionId> = collect_subtree_regions(module, cons_body)
+    let cons_subtree: FastHashSet<RegionId> = collect_subtree_regions(module, hdr.cons_body)
         .into_iter()
         .collect();
-    let mut disallowed = mid_aliases;
-    disallowed.extend(len_aliases);
+    let mut disallowed = inv.mid_aliases;
+    disallowed.extend(inv.len_aliases);
     let targets: Vec<ValueId> = acc_slots.iter().map(|s| s.body_next).collect();
     let (mut uses_idx, mut captured_outer_vals, mut parent_caps) = (false, Vec::new(), Vec::new());
     let slice_plan = build_region_slice_plan(
         module,
-        cons_body,
+        hdr.cons_body,
         &targets,
-        (&elem_vals, j_param, &disallowed, &cons_subtree),
+        SliceCtx {
+            elem_vals: &elem_vals,
+            j_param,
+            disallowed: &disallowed,
+            cons_subtree: &cons_subtree,
+        },
         0,
         &mut uses_idx,
         &mut captured_outer_vals,
         &mut parent_caps,
     )?;
     Some(CountedStreamConsumer {
-        outer_node: cand_nid,
-        pre_len_node,
-        pre_cmp_node,
-        cons_body,
+        outer_node: hdr.cand_nid,
+        pre_len_node: hdr.pre_len_node,
+        pre_cmp_node: hdr.pre_cmp_node,
+        cons_body: hdr.cons_body,
         j_param,
         uses_idx,
         elem_vals,
-        invariant_param_map,
+        invariant_param_map: inv.invariant_param_map,
         acc_slots,
         slice_plan,
         captured_outer_vals,

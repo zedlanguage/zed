@@ -10,7 +10,8 @@ use zed_intern::{Interner, SymId};
 use zed_zir::builder::ModuleBuilder;
 use zed_zir::{
     ConstVal, EdgeFact, EmptyLevelPolicy, FuncId, KeyPath, KeyStep, LineageTransform, NodeId,
-    NodeRemapInfo, PortOp, PrimOp, RegionKind, ValueKeyPath, ZirRemapOp, ZirType, validate_module,
+    NodeRemapInfo, OriginDescriptor, PortOp, PrimOp, RegionKind, ValueKeyPath, ZirRemapOp, ZirType,
+    validate_module,
 };
 
 use super::lower::count_collection_producers;
@@ -164,23 +165,51 @@ fn downstream_high_zir_weld_fallback_and_atomic_rollback_on_miss() -> TestRes {
             may_collide: false,
         });
     }
-    let orig_miss_nodes = module.regions[miss_body].nodes.len();
+    let orig_miss_nodes = module
+        .regions
+        .get(miss_body)
+        .ok_or("miss_body")?
+        .nodes
+        .len();
     let out = fuse_cross_function_collections(&module, &interner, &CrossFnFuseConfig::release())?;
     validate_module(&out.module)?;
     assert_eq!(out.stats.cross_fn_collections_fused, 2);
     assert!(out.stats.downstream_weld_fusions >= 1);
     assert_eq!(out.stats.rollbacks, 1);
+    let ok_post_body = out.module.funcs.get(ok_caller).ok_or("ok_caller")?.body;
+    assert_eq!(count_collection_producers(&out.module, ok_post_body), 1);
+    let miss_post_body = out.module.funcs.get(miss_caller).ok_or("miss_caller")?.body;
     assert_eq!(
-        count_collection_producers(&out.module, out.module.funcs[ok_caller].body),
-        1
-    );
-    assert_eq!(
-        out.module.regions[out.module.funcs[miss_caller].body]
+        out.module
+            .regions
+            .get(miss_post_body)
+            .ok_or("miss_post_reg")?
             .nodes
             .len(),
         orig_miss_nodes
     );
     Ok(())
+}
+
+fn add_port_impure_fn(b: &mut ModuleBuilder) -> Result<FuncId, Box<dyn Error>> {
+    let (imp_fid, imp_body, imp_ps) =
+        b.begin_function(SymId(45), &[pspec(1, f_arr())], false, sp())?;
+    let (_, st_in) = b.emit_const(
+        imp_body,
+        ConstVal::Unit,
+        EdgeFact::typed(ZirType::Unit),
+        sp(),
+    )?;
+    let (_, p_out) = b.emit_port_call(
+        imp_body,
+        SymId(88),
+        PortOp::Sync,
+        &[st_in, imp_ps[0]],
+        &[EdgeFact::typed(ZirType::State(SymId(88))), f_int()],
+        sp(),
+    )?;
+    b.set_region_results(imp_body, &[p_out[1]])?;
+    Ok(imp_fid)
 }
 
 #[test]
@@ -197,18 +226,7 @@ fn negative_controls_escape_cryptosafe_recursive_special_and_budgets() -> TestRe
         b.begin_function(SymId(44), &[pspec(1, f_arr())], false, sp())?;
     let rc_out = call1(&mut b, rec_body, rec_fid, rec_ps[0], f_int())?;
     b.set_region_results(rec_body, &[rc_out])?;
-
-    let (imp_fid, imp_body, imp_ps) =
-        b.begin_function(SymId(45), &[pspec(1, f_arr())], false, sp())?;
-    let (_, p_out) = b.emit_port_call(
-        imp_body,
-        SymId(88),
-        PortOp::Call(SymId(89)),
-        &[imp_ps[0]],
-        &[f_int()],
-        sp(),
-    )?;
-    b.set_region_results(imp_body, &[p_out[0]])?;
+    let imp_fid = add_port_impure_fn(&mut b)?;
 
     let (_, esc_body, esc_ps) = b.begin_function(SymId(50), &[pspec(1, f_arr())], true, sp())?;
     let ep = call1(&mut b, esc_body, prod, esc_ps[0], f_arr())?;
@@ -223,11 +241,11 @@ fn negative_controls_escape_cryptosafe_recursive_special_and_budgets() -> TestRe
     )?;
     let kp_p = call1(&mut b, esc_body, prod, esc_ps[0], f_arr())?;
     let kp_c = call1(&mut b, esc_body, cons, kp_p, f_int())?;
-    b.attach_keypath(ValueKeyPath {
-        value: kp_p,
-        source: None,
-        keypath: KeyPath::new(vec![KeyStep::Field(SymId(77))]),
-    })?;
+    b.attach_keypath(ValueKeyPath::root(
+        kp_p,
+        KeyPath::from_steps(vec![KeyStep::Field(SymId(77))]),
+        OriginDescriptor::synthetic(),
+    ))?;
     let (_, pair) = b.emit_prim(
         esc_body,
         PrimOp::TupleMake,
