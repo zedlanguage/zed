@@ -14,6 +14,8 @@ use crate::ssa_flat_else::{
 use crate::ssa_share::ShareLowerIndex;
 use crate::{AtomTable, JitConfig, JitModule, OptLevel};
 
+#[path = "ssa_flat_else_tests_err.rs"]
+mod err_tests;
 #[path = "ssa_flat_else_tests_ext.rs"]
 mod ext;
 
@@ -427,45 +429,4 @@ fn theta_hoisted_flat_licm_else_get_and_elided_bounds() {
         .expect("theta");
     b.set_region_results(r, &[tout[3]]).expect("r res");
     compile_speed(b, atoms);
-}
-
-#[test]
-fn pure_prefix_covers_float_add_cmp_and_div_reject() -> Result<(), Box<dyn std::error::Error>> {
-    let sp = Span::synthetic();
-    let (f64_f, i_f, b_f) = (
-        EdgeFact::typed(ZirType::F64),
-        EdgeFact::typed(ZirType::Int),
-        EdgeFact::typed(ZirType::Bool),
-    );
-    let mut it = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let ps_def = [ParamSpec::new(f64_f.clone()), ParamSpec::new(i_f.clone())];
-    let (fid, r, ps) = b.begin_function(it.intern("prefix_mix"), &ps_def, true, sp)?;
-    b.set_entry(fid);
-    let (n_fadd, fsum) = b.emit_prim(r, PrimOp::Add, &[ps[0], ps[0]], f64_f, sp)?;
-    let (n_lt, cmp) = b.emit_prim(r, PrimOp::Lt, &[fsum, ps[0]], b_f, sp)?;
-    let (n_div, q) = b.emit_prim(r, PrimOp::Div, &[ps[1], ps[1]], i_f, sp)?;
-    let (_, tup) = b.emit_prim(
-        r,
-        PrimOp::TupleMake,
-        &[fsum, cmp, q],
-        EdgeFact::default(),
-        sp,
-    )?;
-    b.set_region_results(r, &[tup])?;
-    let m = b.finish();
-    let rc = plan_module_rc(&m)?;
-    let opt = analyze_module_opts(&m, &rc, true);
-    let share = ShareLowerIndex::build(&m, None, false)?;
-    let ctx = AnalysisCtx {
-        zir: &m,
-        rc: &rc,
-        opt: &opt,
-        share: &share,
-    };
-    assert!(!is_pure_unboxed_prefix_node(ctx, NodeId(9999)));
-    assert!(is_pure_unboxed_prefix_node(ctx, n_fadd));
-    assert!(is_pure_unboxed_prefix_node(ctx, n_lt));
-    assert!(!is_pure_unboxed_prefix_node(ctx, n_div));
-    Ok(())
 }

@@ -392,13 +392,19 @@ fn bce_handles_else_set_nested_outer_non_affine_and_non_invariant_bound() -> Tes
     let (_, s1) = b.emit_prim(itb, PrimOp::Add, &[g_ro, g_a], int_f(0, 1_100), sp())?;
     let (_, s2) = b.emit_prim(itb, PrimOp::Add, &[s1, g_b], int_f(0, 1_100), sp())?;
     let (_, s3) = b.emit_prim(itb, PrimOp::Add, &[s2, g_b1], int_f(0, 1_100), sp())?;
-    let b_next = else_set(&mut b, &mut it, itb, itp[1], itp[0], s3)?;
+    let (_, b_next) = b.emit_prim(itb, PrimOp::ArraySet, &[itp[1], itp[0], s3], arr_f(), sp())?;
     let (_, j_next) = b.emit_prim(itb, PrimOp::Add, &[itp[0], i_one], int_f(0, 21), sp())?;
     let (_, j_go) = b.emit_prim(itb, PrimOp::Lt, &[j_next, n], bool_f(), sp())?;
     b.set_region_results(itb, &[j_go, j_next, b_next])?;
     let (_, inner_out) = b.emit_theta(otb, itb, &[z0, b0], &[j_f.clone(), arr_f()], sp())?;
     let inner_v = else_get(&mut b, &mut it, otb, inner_out[1], z0)?;
-    let a_next = else_set(&mut b, &mut it, otb, otp[1], otp[0], inner_v)?;
+    let (_, a_next) = b.emit_prim(
+        otb,
+        PrimOp::ArraySet,
+        &[otp[1], otp[0], inner_v],
+        arr_f(),
+        sp(),
+    )?;
     let (_, i_next) = b.emit_prim(otb, PrimOp::Add, &[otp[0], o_one], int_f(0, 21), sp())?;
     let (_, i_go) = b.emit_prim(otb, PrimOp::Lt, &[i_next, two], bool_f(), sp())?;
     b.set_region_results(otb, &[i_go, i_next, a_next])?;
