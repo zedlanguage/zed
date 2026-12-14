@@ -169,8 +169,18 @@ test_arch_utf8_utf16le_codec_and_negative_controls() -> bool {
   rej_utf8_surr = match utf8_to_utf16le_checked([237, 160, 128]) { #invalidUtf8 -> true, _ -> false };
   rej_nul16 = match utf16le_to_utf8_checked([65, 0, 66]) { #embeddedNul -> true, _ -> false };
   rej_lone_hi = match utf16le_to_utf8_checked([55357, 65]) { #invalidUtf16 -> true, _ -> false };
+  rej_neg8 = match utf8_to_utf16le_checked([-1, 65]) { #invalidUtf8 -> true, _ -> false };
+  rej_neg16 = match utf16le_to_utf8_checked([-1, 65]) { #invalidUtf16 -> true, _ -> false };
   rej_lone_lo = match utf16le_to_utf8_checked([56832]) { #invalidUtf16 -> true, _ -> false };
-  rt_ok && rej_nul8 && rej_overlong && rej_utf8_surr && rej_nul16 && rej_lone_hi && rej_lone_lo
+  rt_ok
+    && rej_nul8
+    && rej_overlong
+    && rej_utf8_surr
+    && rej_neg8
+    && rej_nul16
+    && rej_neg16
+    && rej_lone_hi
+    && rej_lone_lo
 }
 
 /// Verifies PE runtime tree-shaking prunes threads/scheduler for single-core, kernel, and WASI targets.

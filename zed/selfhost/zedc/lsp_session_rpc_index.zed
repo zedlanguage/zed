@@ -184,6 +184,35 @@ local collect_decl_token_kinds(src: Utf8String, mode: SyntaxMode) -> Map(Utf8Str
   }.tbl
 }
 
+/// Counts LSP UTF-16 code units in UTF-8 byte slice `[start, end)` of [bs].
+local lsp_count_utf16_units(bs: Bytes, start: int, end: int) -> int = if start < 0
+  || end <= start
+  || end > bs.len { 0 } else {
+  loop {
+    initial i = start;
+    initial .cnt = 0;
+    while i < end;
+    b = bs[i] else #outOfBounds -> 0;
+    if b >= 240 {
+      cnt' = cnt + 2;
+    } else if b < 128 || b >= 192 {
+      cnt' = cnt + 1;
+    };
+    i' = i + 1;
+  }.cnt
+};
+
+/// Computes 0-based LSP UTF-16 column for UTF-8 byte offset [byte_off] in [bs].
+local lsp_utf16_col_before(bs: Bytes, byte_off: int) -> int {
+  clamped = if byte_off < 0 { 0 } else if byte_off > bs.len { bs.len } else { byte_off };
+  line_start = loop {
+    initial .p = clamped;
+    while p > 0 && (bs[p - 1] else #outOfBounds -> 0) != 10;
+    p' = p - 1;
+  }.p;
+  lsp_count_utf16_units(bs, line_start, clamped)
+}
+
 /// Computes delta-encoded LSP semantic tokens over [src] in `O(T)` time (`collect_semantic_tokens`).
 ///
 /// ## Params
@@ -203,6 +232,7 @@ collect_semantic_tokens_pure(src: Utf8String, mode: SyntaxMode) -> [SemanticToke
         sf -> {
           def_kinds = collect_decl_token_kinds(src, mode);
           (lex_it, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+          bs = src.bytes();
           if lexed.errors.len > 0 { [] } else {
             loop i {
               initial .out: [SemanticTokenEntry] = [];
@@ -218,8 +248,8 @@ collect_semantic_tokens_pure(src: Utf8String, mode: SyntaxMode) -> [SemanticToke
                   if tt < 0 { (out, prev_line, prev_col) } else {
                     lc = sf.line_col(tok.span.start);
                     line = if lc.line > 0 then lc.line - 1 else 0;
-                    col = if lc.col > 0 then lc.col - 1 else 0;
-                    tlen = str_slice_bytes_safe(src, tok.span.start.raw, tok.span.end.raw).len;
+                    col = lsp_utf16_col_before(bs, tok.span.start.raw);
+                    tlen = lsp_count_utf16_units(bs, tok.span.start.raw, tok.span.end.raw);
                     if tlen == 0 { (out, prev_line, prev_col) } else {
                       dl = if line >= prev_line then line - prev_line else 0;
                       ds = if dl == 0 { if col >= prev_col then col - prev_col else 0 } else { col };

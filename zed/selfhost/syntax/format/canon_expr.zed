@@ -269,6 +269,22 @@ local collect_postfix_chain(c: CanonFmt, id: ExprId) -> (ExprId, [ChainStep], bo
   }
 }
 
+/// Drains comments immediately following token end [prev_end] before [step_end].
+local canon_push_drain_after_tok(c: CanonFmt, prev_end: int, step_end: int) -> CanonFmt {
+  cs = c.trivia.comments;
+  bound = loop i {
+    initial .b = prev_end;
+    while i < cs.len;
+    b' = match cs[i] {
+      #outOfBounds -> b,
+      cm -> if cm.start >= prev_end && cm.start < step_end && cm.prev_tok_end == prev_end { cm.end } else {
+        b
+      },
+    };
+  }.b;
+  if bound > prev_end then canon_push_drain_between(c, prev_end, bound) else c
+}
+
 /// Formats a non-fluent postfix chain iteratively without recursive expression tasks.
 ///
 /// Mirrors `CanonFmt::emit_plain_postfix_chain`.
@@ -276,21 +292,32 @@ local emit_plain_postfix_chain(c: CanonFmt, root: ExprId, steps: [ChainStep]) ->
   c0 = canon_push_expr(c, root, prec_postfix(), false);
   loop i {
     initial .cur = c0;
+    initial prev_end = canon_expr_end(c0, root);
     while i < steps.len;
-    cur' = match steps[i] else #outOfBounds -> #none {
-      #none -> cur,
-      #method(m) -> {
-        ca = canon_push_sym(canon_push_text(cur, if m.mutable then "*." else "."), m.method);
-        match method_args(ca, m.id) { #none -> ca, args -> canon_push_expr_call_args(ca, m.id, args) }
+    step_out = match steps[i] else #outOfBounds -> #none {
+      #none -> (cur, prev_end),
+      step -> {
+        step_end = canon_expr_end(cur, chain_step_expr_id(step));
+        cd = canon_push_drain_after_tok(cur, prev_end, step_end);
+        nc = match step {
+          #method(m) -> {
+            ca = canon_push_sym(canon_push_text(cd, if m.mutable then "*." else "."), m.method);
+            match method_args(ca, m.id) { #none -> ca, args -> canon_push_expr_call_args(ca, m.id, args) }
+          },
+          #field(f) -> canon_push_sym(canon_push_text(cd, "."), f.name),
+          #safeField(f) -> canon_push_sym(canon_push_text(cd, "?."), f.name),
+          #readFacet(f) -> canon_push_sym(canon_push_text(cd, "::"), f.name),
+          #index(ix) -> canon_push_text(
+            canon_push_expr(canon_push_text(cd, "["), ix.index, prec_lambda(), false),
+            "]",
+          ),
+        };
+        (nc, step_end)
       },
-      #field(f) -> canon_push_sym(canon_push_text(cur, "."), f.name),
-      #safeField(f) -> canon_push_sym(canon_push_text(cur, "?."), f.name),
-      #readFacet(f) -> canon_push_sym(canon_push_text(cur, "::"), f.name),
-      #index(ix) -> canon_push_text(
-        canon_push_expr(canon_push_text(cur, "["), ix.index, prec_lambda(), false),
-        "]",
-      ),
     };
+    (ncur, nprev) = step_out;
+    cur' = ncur;
+    prev_end' = nprev;
   }.cur
 }
 
@@ -326,11 +353,25 @@ local emit_fluent_chain(c: CanonFmt, root: ExprId, steps: [ChainStep]) -> CanonF
             };
             if i + 1 < steps.len then canon_push_drain_trailing(cc, step_end, next_bound, true) else cc
           },
-          #field(f) -> canon_push_sym(canon_push_text(cur, "."), f.name),
-          #safeField(f) -> canon_push_sym(canon_push_text(cur, "?."), f.name),
-          #readFacet(f) -> canon_push_sym(canon_push_text(cur, "::"), f.name),
+          #field(f) -> canon_push_sym(
+            canon_push_text(canon_push_drain_after_tok(cur, prev_end, step_end), "."),
+            f.name,
+          ),
+          #safeField(f) -> canon_push_sym(
+            canon_push_text(canon_push_drain_after_tok(cur, prev_end, step_end), "?."),
+            f.name,
+          ),
+          #readFacet(f) -> canon_push_sym(
+            canon_push_text(canon_push_drain_after_tok(cur, prev_end, step_end), "::"),
+            f.name,
+          ),
           #index(ix) -> canon_push_text(
-            canon_push_expr(canon_push_text(cur, "["), ix.index, prec_lambda(), false),
+            canon_push_expr(
+              canon_push_text(canon_push_drain_after_tok(cur, prev_end, step_end), "["),
+              ix.index,
+              prec_lambda(),
+              false,
+            ),
             "]",
           ),
         };

@@ -6,7 +6,9 @@
 
 use zed_driver::{JsonWriter, LspWorkspaceSession, SEMANTIC_TOKEN_TYPES, WatchProbeStatus};
 
-use crate::lsp_json::{JsonVal, RpcId, line_span_at, utf16_col_to_scalar_col};
+use crate::lsp_json::{
+    JsonVal, RpcId, line_span_at, scalar_col_to_utf16_col, utf16_col_to_scalar_col,
+};
 
 pub(crate) fn extract_position(val: Option<&JsonVal>) -> Option<(usize, usize)> {
     let pos = val?;
@@ -166,6 +168,24 @@ fn resolve_scalar_pos(
     Ok((line, scalar_col))
 }
 
+fn scalar_col_on_line_to_utf16(src: &str, line: usize, scalar_col: usize) -> usize {
+    line_span_at(src, line).map_or(scalar_col, |sp| {
+        scalar_col_to_utf16_col(sp.text, scalar_col)
+    })
+}
+
+fn byte_offset_to_utf16_pos(src: &str, byte_offset: usize) -> (usize, usize) {
+    let mut clamped = byte_offset.min(src.len());
+    while clamped > 0 && !src.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &src[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count();
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let tail = prefix[line_start..].trim_end_matches('\r');
+    (line, tail.encode_utf16().count())
+}
+
 fn handle_hover(
     session: &mut LspWorkspaceSession,
     docs: &zed_hash::FastHashMap<String, String>,
@@ -217,20 +237,20 @@ fn handle_definition(
     let Some(loc) = session.goto_definition(&uri, line, col) else {
         return json_rpc_null_result(id);
     };
+    let target_src = docs.get(&loc.uri).map_or(src.as_str(), String::as_str);
+    let start_char = scalar_col_on_line_to_utf16(target_src, loc.line, loc.col);
+    let (end_line, end_char) = byte_offset_to_utf16_pos(target_src, loc.end_byte as usize);
     let mut w = begin_rpc_response(220, id);
     w.begin_field_obj("result");
     w.field_str("uri", &loc.uri);
     w.begin_field_obj("range");
     w.begin_field_obj("start");
     w.field_usize("line", loc.line);
-    w.field_usize("character", loc.col);
+    w.field_usize("character", start_char);
     w.end_obj();
     w.begin_field_obj("end");
-    w.field_usize("line", loc.line);
-    w.field_usize(
-        "character",
-        loc.col + (loc.end_byte.saturating_sub(loc.start_byte)) as usize,
-    );
+    w.field_usize("line", end_line);
+    w.field_usize("character", end_char);
     w.end_obj();
     w.end_obj();
     w.end_obj();
@@ -306,7 +326,7 @@ fn handle_inlay_hints(
     id: &RpcId,
     params: Option<&JsonVal>,
 ) -> String {
-    let (uri, _) = match sync_doc_from_params(session, docs, id, params) {
+    let (uri, src) = match sync_doc_from_params(session, docs, id, params) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -317,7 +337,10 @@ fn handle_inlay_hints(
         w.begin_obj();
         w.begin_field_obj("position");
         w.field_usize("line", h.line);
-        w.field_usize("character", h.col);
+        w.field_usize(
+            "character",
+            scalar_col_on_line_to_utf16(&src, h.line, h.col),
+        );
         w.end_obj();
         w.field_str("label", &h.label);
         w.field_str("kind", h.kind.as_str());

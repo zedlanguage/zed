@@ -101,7 +101,9 @@ utf8_to_utf16le_checked(bytes: [int]) -> [int] | #embeddedNul | #invalidUtf8 {
     b0 = gb(bytes, i);
     if b0 == 0 {
       err' = 1;
-    } else if b0 >= 0 && b0 < 128 {
+    } else if b0 < 0 {
+      err' = 2;
+    } else if b0 < 128 {
       out' = out.push(b0);
       i' = i + 1;
     } else if b0 >= 194 && b0 <= 223 && i + 1 < n {

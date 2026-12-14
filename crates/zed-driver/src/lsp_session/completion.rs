@@ -280,11 +280,15 @@ fn check_candidate_compat(
 
 pub(super) fn extract_ident_prefix(source: &str, offset: usize) -> (usize, &str) {
     let bytes = source.as_bytes();
-    let mut start = offset.min(bytes.len());
+    let mut end = offset.min(bytes.len());
+    while end > 0 && !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut start = end;
     while start > 0 && is_ident_byte(bytes[start - 1]) {
         start -= 1;
     }
-    (start, &source[start..offset.min(bytes.len())])
+    (start, &source[start..end])
 }
 
 fn detect_dot_before(source: &str, prefix_start: usize) -> Option<usize> {
@@ -393,5 +397,19 @@ mod tests {
         push_unit_alias_item("io", "ma", &mut items);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, CompletionItemKind::Unit);
+    }
+
+    #[test]
+    fn extract_ident_prefix_clamps_non_char_boundary_utf8() {
+        let src = "let s = \"🚀é\"; foo";
+        // Rocket emoji starts at byte 9 (4 bytes: 9..13), 'é' is 13..15.
+        for mid in [10usize, 11, 12, 14, src.len() + 5] {
+            let pfx = extract_ident_prefix(src, mid);
+            if mid > src.len() {
+                assert_eq!(pfx.1, "foo");
+            } else {
+                assert_eq!(pfx.1, "");
+            }
+        }
     }
 }

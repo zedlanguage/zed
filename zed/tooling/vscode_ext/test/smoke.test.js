@@ -404,16 +404,32 @@ assert.strictEqual(el3.textContent, "hello");
   }
   const grammar = JSON.parse(extGrammarRaw);
   const docRe = new RegExp(grammar.repository["doc-comment"].match);
-  assert.ok(docRe.test("//! module doc") && docRe.test("/// item doc"));
+  assert.ok(docRe.test("/// item doc"), "/// must match doc-comment");
+  assert.ok(docRe.test("//! module doc"), "//! must match doc-comment");
+  assert.strictEqual(docRe.test("//// not doc"), false, "//// must not match doc-comment");
   const opNames = grammar.repository.operators.patterns.map((p) => p.match);
   assert.ok(opNames.indexOf("<->") !== -1 && opNames.indexOf("<->") < opNames.indexOf("<-"));
   const primRe = new RegExp(grammar.repository.types.patterns[0].match);
-  for (const ty of ["f4e2m1", "f6e2m3", "f6e3m2", "f8e4m3", "f8e5m2", "f8e4m3fnuz", "f8e5m2fnuz", "f8e8m0", "f16", "bf16", "tf32", "f32", "f64", "f80", "f128", "i1", "u1", "t1_58", "i4", "u4", "i7", "u7", "i12", "u24"]) {
-    assert.ok(primRe.test(ty), `missing primitive type token: ${ty}`);
+  for (const ty of [
+    "int", "rat", "bool", "char32", "t1_58",
+    "f16", "bf16", "f32", "f64", "f80", "f128", "tf32",
+    "f8e4m3", "f8e4m3fn", "f8e4m3fnuz", "f8e5m2", "bf8", "f8e5m2fnuz",
+    "f6e2m3", "f6e3m2", "f4e2m1", "f8e8m0", "e8m0",
+    "i1", "u1", "i4", "u4", "i7", "u7", "i8", "u8", "i12", "u24", "i64", "u64", "i128", "u128",
+  ]) {
+    assert.ok(primRe.test(ty), `primitive type must match: ${ty}`);
+  }
+  for (const bad of ["i0", "u0", "i129", "u129", "f256"]) {
+    assert.strictEqual(primRe.test(bad), false, `invalid primitive type must not match: ${bad}`);
+  }
+  const floatLitPattern = grammar.repository.numbers.patterns.find((p) => p.name === "constant.numeric.float.zed");
+  assert.ok(floatLitPattern, "float literal pattern must exist");
+  const floatRe = new RegExp(`^${floatLitPattern.match}$`);
+  for (const lit of ["1.5f16", "1.5bf16", "1.5f32", "1.5f64", "1.5f80", "1.5f128", "1.5tf32", "1.5f8e4m3fn", "1.5f8e5m2", "1.5bf8", "1.5f4e2m1", "1.5f8e8m0", "1.5e8m0"]) {
+    assert.ok(floatRe.test(lit), `float literal must match: ${lit}`);
   }
   const primedRe = new RegExp(grammar.repository.identifiers.patterns[0].match);
   assert.ok(primedRe.test("acc'"));
-
   console.log("VSCODE_EXT_SMOKE_OK");
 })().catch((err) => {
   console.error(err);

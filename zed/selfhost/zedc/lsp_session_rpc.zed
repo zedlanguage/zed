@@ -300,7 +300,7 @@ local handle_hover_or_def(
             #none -> (s1, json_rpc_null_result(id)),
             hit -> {
               (info, loc) = hit;
-              resp = if want_def then encode_definition_resp(id, loc) else encode_hover_resp(id, info);
+              resp = if want_def then encode_definition_resp(id, loc, src) else encode_hover_resp(id, info);
               (s1, resp)
             },
           }
@@ -390,7 +390,7 @@ dispatch_session_request(
     #err(resp) -> (session, resp),
     #ok(tr) -> {
       (s1, _u, src) = tr;
-      (s1, encode_inlay_hints_resp(id, collect_inlay_facts_pure(src, s1.syntax_mode)))
+      (s1, encode_inlay_hints_resp(id, collect_inlay_facts_pure(src, s1.syntax_mode), src))
     },
   }
 } else if method == "zed/watchProbes" {

@@ -31,7 +31,7 @@ pub struct SemanticTokenEntry {
     pub delta_line: u32,
     /// Column delta from previous token on same line (or absolute 0-based col on new line).
     pub delta_start: u32,
-    /// Token length in UTF-8 scalars.
+    /// Token length in LSP UTF-16 code units.
     pub length: u32,
     /// Index into [`SEMANTIC_TOKEN_TYPES`].
     pub token_type: u32,
@@ -70,10 +70,14 @@ pub fn collect_semantic_tokens(source: &str, unit: &CompiledUnit) -> Vec<Semanti
             continue;
         };
         let lc = sf.line_col(BytePos(tok.span.start.0));
-        let (line, col) = (lc.line.saturating_sub(1), lc.col.saturating_sub(1));
+        let line = lc.line.saturating_sub(1);
+        let scalar_col = lc.col.saturating_sub(1) as usize;
+        let col = sf.line_text(lc.line).map_or(scalar_col, |lt| {
+            lt.chars().take(scalar_col).map(char::len_utf16).sum()
+        }) as u32;
         let len = source
             .get(tok.span.start.0 as usize..tok.span.end.0 as usize)
-            .map_or(0, |s| s.chars().count()) as u32;
+            .map_or(0, |s| s.encode_utf16().count()) as u32;
         if len == 0 {
             continue;
         }

@@ -254,9 +254,27 @@ impl<'a> CanonFmt<'a> {
         }
     }
 
+    fn push_drain_after_tok(&mut self, prev_end: u32, step_end: u32) {
+        let comments = &self.trivia.comments;
+        let idx = comments.partition_point(|c| c.start < prev_end);
+        let mut bound = prev_end;
+        for c in &comments[idx..] {
+            if c.start >= step_end || c.prev_tok_end != prev_end {
+                break;
+            }
+            bound = c.end;
+        }
+        if bound > prev_end {
+            self.push_drain_between(prev_end, bound);
+        }
+    }
+
     fn emit_plain_postfix_chain(&mut self, root: ExprId, steps: &[ChainStep]) {
         self.push_expr(root, PREC_POSTFIX, false);
+        let mut prev_end = self.expr_end(root);
         for &step in steps {
+            let step_end = self.expr_end(step.expr_id());
+            self.push_drain_after_tok(prev_end, step_end);
             match step {
                 ChainStep::Method {
                     id,
@@ -287,6 +305,7 @@ impl<'a> CanonFmt<'a> {
                     self.push_char(']');
                 }
             }
+            prev_end = step_end;
         }
     }
 
@@ -384,18 +403,22 @@ impl<'a> CanonFmt<'a> {
                     }
                 }
                 ChainStep::Field { field, .. } => {
+                    self.push_drain_after_tok(prev_end, step_end);
                     self.push_char('.');
                     self.push_sym(field);
                 }
                 ChainStep::SafeField { field, .. } => {
+                    self.push_drain_after_tok(prev_end, step_end);
                     self.push_static("?.");
                     self.push_sym(field);
                 }
                 ChainStep::ReadFacet { facet, .. } => {
+                    self.push_drain_after_tok(prev_end, step_end);
                     self.push_static("::");
                     self.push_sym(facet);
                 }
                 ChainStep::Index { index, .. } => {
+                    self.push_drain_after_tok(prev_end, step_end);
                     self.push_char('[');
                     self.push_expr(index, PREC_LAMBDA, false);
                     self.push_char(']');

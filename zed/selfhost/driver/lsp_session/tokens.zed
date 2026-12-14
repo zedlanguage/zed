@@ -40,7 +40,7 @@ semantic_token_types() -> [Utf8String] = [
 /// ## Fields
 /// - [delta_line]: Line delta from the previous token (0-based for first token).
 /// - [delta_start]: Column delta from previous token on same line (or 0-based col on new line).
-/// - [length]: Token length in UTF-8 scalars.
+/// - [length]: Token length in LSP UTF-16 code units.
 /// - [token_type]: Index into [semantic_token_types].
 /// - [modifiers]: Bitmask of LSP semantic token modifiers (`bit 0 = declaration`).
 struct SemanticTokenEntry { delta_line: int, delta_start: int, length: int, token_type: int, modifiers: int }
@@ -54,19 +54,31 @@ struct SemanticTokenEntry { delta_line: int, delta_start: int, length: int, toke
 ///
 /// ## Returns
 /// Number of UTF-8 Unicode scalar values in `[start, end)`.
-local count_utf8_scalars(bs: Bytes, start: int, end: int) -> int {
+local count_utf16_units(bs: Bytes, start: int, end: int) -> int {
   if start < 0 || end <= start || end > bs.len { 0 } else {
     loop {
       initial i = start;
       initial .cnt = 0;
       while i < end;
       b = bs[i] else #outOfBounds -> 0;
-      if b < 128 || b >= 192 {
+      if b >= 240 {
+        cnt' = cnt + 2;
+      } else if b < 128 || b >= 192 {
         cnt' = cnt + 1;
       };
       i' = i + 1;
     }.cnt
   }
+}
+
+local utf16_col_before(bs: Bytes, byte_off: int) -> int {
+  clamped = if byte_off < 0 { 0 } else if byte_off > bs.len { bs.len } else { byte_off };
+  line_start = loop {
+    initial .p = clamped;
+    while p > 0 && (bs[p - 1] else #outOfBounds -> 0) != 10;
+    p' = p - 1;
+  }.p;
+  count_utf16_units(bs, line_start, clamped)
 }
 
 /// Maps a single `TokenKind` to its index in [semantic_token_types], or `#none` for punctuation/EOF.
@@ -170,11 +182,11 @@ collect_semantic_tokens(
           match classify_token_type(tok.kind, lex_it, def_kinds) {
             #none -> (out, prev_line, prev_col),
             tt -> {
-              len = count_utf8_scalars(bs, tok.span.start.raw, tok.span.end.raw);
+              len = count_utf16_units(bs, tok.span.start.raw, tok.span.end.raw);
               if len > 0 {
                 lc = sf.line_col(byte_pos_new(tok.span.start.raw));
                 line = if lc.line > 0 then lc.line - 1 else 0;
-                col = if lc.col > 0 then lc.col - 1 else 0;
+                col = utf16_col_before(bs, tok.span.start.raw);
                 delta_line = if line >= prev_line then line - prev_line else 0;
                 delta_start = if delta_line == 0 { if col >= prev_col then col - prev_col else 0 } else {
                   col
