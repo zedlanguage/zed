@@ -92,7 +92,10 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
     b.set_region_results(empty_eb, &[ps[0]])
         .expect("empty_eb res");
     let (empty_eh, _) = b
-        .create_region(RegionKind::ElseHandler, &[])
+        .create_region(
+            RegionKind::ElseHandler,
+            &[ParamSpec::new(EdgeFact::typed(ZirType::Any))],
+        )
         .expect("empty_eh");
     b.set_region_results(empty_eh, &[ps[0]])
         .expect("empty_eh res");
