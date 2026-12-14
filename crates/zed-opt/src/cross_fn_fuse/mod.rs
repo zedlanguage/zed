@@ -23,6 +23,19 @@ mod sites;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+#[path = "cov_a_tests.rs"]
+mod tests_cov_a;
+#[cfg(test)]
+#[path = "cov_b_tests.rs"]
+mod tests_cov_b;
+#[cfg(test)]
+#[path = "cov_c_tests.rs"]
+mod tests_cov_c;
+#[cfg(test)]
+#[path = "cov_d_tests.rs"]
+mod tests_cov_d;
+#[cfg(test)]
+#[path = "guards_tests.rs"]
 mod tests_guards;
 
 pub use self::analyze::{CollectionRole, classify_module_collection_roles};
@@ -125,7 +138,9 @@ pub struct CrossFnFuseStats {
 }
 
 impl CrossFnFuseStats {
-    pub(super) const fn total_skips(&self) -> usize {
+    /// Total candidate sites skipped across all negative-control and budget categories.
+    #[must_use]
+    pub const fn total_skips(&self) -> usize {
         self.skipped_escaping
             + self.skipped_cryptosafe
             + self.skipped_recursive

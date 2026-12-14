@@ -440,16 +440,15 @@ fn run_egraph_and_fusion_passes(
     allow_rec_transform: bool,
     report: &mut MiddleEndReport,
 ) -> Result<Vec<EGraphCertEntry>, DriverError> {
-    let mut needs_rc = false;
+    let mut needs_rc =
+        cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow_rec_transform, report)?;
     if allow_rec_transform {
         let inl = zed_opt::inline_small_helpers(opt, &zed_opt::InlineSmallConfig::default());
         report.inlined_small_helpers += inl.inlined_calls;
         report.folded_small_projections += inl.folded_tuple_gets + inl.folded_record_gets;
-        needs_rc = inl.inlined_calls > 0;
+        needs_rc |= inl.inlined_calls > 0;
     }
     run_rec_dp_pass(opt, rc, interner, allow_rec_transform, report)?;
-    needs_rc |=
-        cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow_rec_transform, report)?;
     run_contify_scc_pass(opt, rc, interner, allow_rec_transform, report)?;
     let fp = apply_fold_plans(opt, Determinism::BitIdentical)?;
     report.fold_plans = fp.total_plans;

@@ -21,22 +21,27 @@ use super::tests::{
 };
 use super::{CrossFnFuseConfig, fuse_cross_function_collections};
 
+fn f_map() -> EdgeFact {
+    EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)))
+}
+
 fn add_discard_fn(
     b: &mut ModuleBuilder,
     sym: u32,
+    in_fact: EdgeFact,
     thresh: i64,
 ) -> Result<(FuncId, NodeId), Box<dyn Error>> {
     let fn_ty = ZirType::Function {
         params: vec![ZirType::Int, ZirType::Int],
         results: vec![ZirType::Bool],
     };
-    let (fid, body, ps) = b.begin_function(SymId(sym), &[pspec(1, f_arr())], false, sp())?;
+    let (fid, body, ps) = b.begin_function(SymId(sym), &[pspec(1, in_fact)], false, sp())?;
     let (lr, lp) = b.create_region(RegionKind::Lambda, &[pspec(2, f_int()), pspec(3, f_int())])?;
     let ct = c_int(b, lr, thresh)?;
     let (_, cmp) = b.emit_prim(lr, PrimOp::Lt, &[lp[1], ct], f_bool(), sp())?;
     b.set_region_results(lr, &[cmp])?;
     let (_, lam) = b.emit_lambda(body, lr, 2, 1, &[], EdgeFact::typed(fn_ty), sp())?;
-    let (dn, disc) = b.emit_prim(body, PrimOp::Discard, &[ps[0], lam], f_arr(), sp())?;
+    let (dn, disc) = b.emit_prim(body, PrimOp::Discard, &[ps[0], lam], f_map(), sp())?;
     b.set_region_results(body, &[disc])?;
     Ok((fid, dn))
 }
@@ -128,8 +133,8 @@ fn add_where_consumer(b: &mut ModuleBuilder) -> Result<FuncId, Box<dyn Error>> {
 fn downstream_high_zir_weld_fallback_and_atomic_rollback_on_miss() -> TestRes {
     let interner = Interner::new();
     let mut b = ModuleBuilder::new();
-    let (d1, dn1) = add_discard_fn(&mut b, 30, 0)?;
-    let (d2, dn2) = add_discard_fn(&mut b, 31, 10)?;
+    let (d1, dn1) = add_discard_fn(&mut b, 30, f_arr(), 0)?;
+    let (d2, dn2) = add_discard_fn(&mut b, 31, f_map(), 10)?;
     let prod = add_map_or_filter_fn(&mut b, 32, 2, false)?;
     let bad_cons = add_fold_consumer_fn(&mut b, 33, false, false, 2)?;
     let (bare_prod, where_cons) = (add_bare_theta_prod(&mut b)?, add_where_consumer(&mut b)?);
@@ -140,11 +145,11 @@ fn downstream_high_zir_weld_fallback_and_atomic_rollback_on_miss() -> TestRes {
         true,
         sp(),
     )?;
-    let m1 = call1(&mut b, ok_body, d1, ok_ps[0], f_arr())?;
-    let m2 = call1(&mut b, ok_body, d2, m1, f_arr())?;
+    let m1 = call1(&mut b, ok_body, d1, ok_ps[0], f_map())?;
+    let m2 = call1(&mut b, ok_body, d2, m1, f_map())?;
     let bp = call1(&mut b, ok_body, bare_prod, ok_ps[1], f_arr())?;
     let wc = call1(&mut b, ok_body, where_cons, bp, f_int())?;
-    let (_, ml) = b.emit_prim(ok_body, PrimOp::ArrayLen, &[m2], f_int(), sp())?;
+    let (_, ml) = b.emit_prim(ok_body, PrimOp::MapLen, &[m2], f_int(), sp())?;
     let (_, sum) = b.emit_prim(ok_body, PrimOp::Add, &[ml, wc], f_int(), sp())?;
     b.set_region_results(ok_body, &[sum])?;
 

@@ -12,7 +12,11 @@
 //!
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/simplify.rs, crates/zed-opt/src/cross_fn_fuse/sites.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/tests.rs, crates/zed-opt/src/cross_fn_fuse/tests_guards.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/tests.rs, crates/zed-opt/src/cross_fn_fuse/guards_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_a_tests.rs, crates/zed-opt/src/cross_fn_fuse/cov_b_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_c_tests.rs, crates/zed-opt/src/cross_fn_fuse/cov_d_tests.rs
 
 /// Default maximum node count for a fusible collection producer or consumer callee.
 DEFAULT_MAX_CALLEE_NODES: int = 256;

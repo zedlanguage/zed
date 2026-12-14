@@ -124,27 +124,25 @@ fn splice_node_outputs(
 
 fn emit_int_const_node(module: &mut ZirModule, rid: RegionId, val: i64) -> (NodeId, ValueId) {
     let cid = module.consts.push(ConstVal::Int(Int::from(val)));
-    let nid = module.nodes.push(Node {
-        region: rid,
-        kind: NodeKind::Const(cid),
-        inputs: IdSpan::EMPTY,
-        outputs: IdSpan::EMPTY,
-    });
-    module.node_spans.push(Span::synthetic());
+    let next_nid = NodeId(u32::try_from(module.nodes.len()).unwrap_or(u32::MAX));
     let vid = alloc_value_pub(
         module,
         rid,
         ValueOrigin::NodeOutput {
-            node: nid,
+            node: next_nid,
             index: 0,
         },
         None,
         EdgeFact::typed(ZirType::Int),
     );
     let out_span = push_value_slice(module, &[vid]);
-    if let Some(n) = module.nodes.get_mut(nid) {
-        n.outputs = out_span;
-    }
+    let nid = module.nodes.push(Node {
+        region: rid,
+        kind: NodeKind::Const(cid),
+        inputs: IdSpan::EMPTY,
+        outputs: out_span,
+    });
+    module.node_spans.push(Span::synthetic());
     (nid, vid)
 }
 
@@ -155,27 +153,25 @@ fn emit_int_add_node(
     rhs: ValueId,
 ) -> (NodeId, ValueId) {
     let in_span = push_value_slice(module, &[lhs, rhs]);
-    let nid = module.nodes.push(Node {
-        region: rid,
-        kind: NodeKind::Prim(PrimOp::Add),
-        inputs: in_span,
-        outputs: IdSpan::EMPTY,
-    });
-    module.node_spans.push(Span::synthetic());
+    let next_nid = NodeId(u32::try_from(module.nodes.len()).unwrap_or(u32::MAX));
     let vid = alloc_value_pub(
         module,
         rid,
         ValueOrigin::NodeOutput {
-            node: nid,
+            node: next_nid,
             index: 0,
         },
         None,
         EdgeFact::typed(ZirType::Int),
     );
     let out_span = push_value_slice(module, &[vid]);
-    if let Some(n) = module.nodes.get_mut(nid) {
-        n.outputs = out_span;
-    }
+    let nid = module.nodes.push(Node {
+        region: rid,
+        kind: NodeKind::Prim(PrimOp::Add),
+        inputs: in_span,
+        outputs: out_span,
+    });
+    module.node_spans.push(Span::synthetic());
     (nid, vid)
 }
 

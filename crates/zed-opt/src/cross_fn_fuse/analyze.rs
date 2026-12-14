@@ -104,7 +104,9 @@ pub(super) fn analyze_module_funcs(module: &ZirModule, cfg: &CrossFnFuseConfig) 
             cryptosafe[fid.index()] = true;
         }
     }
-    let has_plans = module.has_attached_plans() || module.has_par_fork_plans();
+    let has_plans = !module.patch_plans.is_empty()
+        || !module.splice_plans.is_empty()
+        || module.has_par_fork_plans();
     let mut special_callee = build_special_func_mask(module);
     let mut special_caller = vec![has_plans; n];
     if has_plans {

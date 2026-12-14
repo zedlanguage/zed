@@ -247,7 +247,7 @@ fn queue_remaining_fallback(
     });
 }
 
-fn build_inlined_candidate(
+pub(super) fn build_inlined_candidate(
     module: &mut ZirModule,
     cur_body: RegionId,
     clusters: &[FusionCluster],
@@ -277,7 +277,7 @@ fn build_inlined_candidate(
     Some((cand_body, pre_builders))
 }
 
-fn map_body_clone_ids(
+pub(super) fn map_body_clone_ids(
     module: &ZirModule,
     orig_body: RegionId,
     cand_body: RegionId,
@@ -310,7 +310,7 @@ fn map_body_clone_ids(
     Some((rmap, nmap))
 }
 
-fn inline_target_calls_in_region(
+pub(super) fn inline_target_calls_in_region(
     module: &mut ZirModule,
     rid: RegionId,
     targets: &FastHashSet<NodeId>,

@@ -24,7 +24,7 @@ use zed_benchkit::{
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, MiddleEndLevel,
-    OracleConfig, RunConfig, build_aot, compile_source, inspect_elf64, run_jit,
+    OracleConfig, RunConfig, build_aot, compile_source, inspect_elf64, optimize_residual, run_jit,
     verify_differential,
 };
 use zed_opt::{CrossFnFuseConfig, fuse_cross_function_collections};
@@ -304,6 +304,37 @@ main() -> int = caller_crypto([1, 2, 3]) + caller_rec([1, 2, 3]);
     assert_eq!(pass_out.stats.cross_fn_collections_fused, 0);
     assert!(pass_out.stats.skipped_cryptosafe >= 1);
     assert!(pass_out.stats.skipped_recursive >= 1);
+    verify_driver_cryptosafe_fuel_and_ddg(guard_src)?;
+    Ok(())
+}
+
+fn verify_driver_cryptosafe_fuel_and_ddg(guard_src: &str) -> TestRes {
+    let guard_rel = compile_at("o24_guards_rel", guard_src, MiddleEndLevel::Release)?;
+    assert_eq!(
+        guard_rel
+            .middle_end
+            .ok_or("missing guard_rel")?
+            .cross_fn_collections_fused,
+        0
+    );
+    let fuel_src = concat!(
+        "@fuel(4)\n",
+        "f(n: int) -> int | #fuelExhausted = ",
+        "if n <= 0 then 0 else ((f(n - 1) else #fuelExhausted -> 0) + 1);\n",
+        "main() -> int = f(2) else #fuelExhausted -> 0;\n",
+    );
+    let fuel_rel = compile_at("o24_fuel_rel", fuel_src, MiddleEndLevel::Release)?;
+    assert_eq!(
+        fuel_rel
+            .middle_end
+            .ok_or("missing fuel_rel")?
+            .cross_fn_collections_fused,
+        0
+    );
+    let ddg_raw = compile_at("o24_ddg_raw", SRC_2STAGE, MiddleEndLevel::Off)?;
+    let ddg_mod = &ddg_raw.residual().ok_or("missing ddg_raw")?.residual_module;
+    let (_, ddg_rep) = optimize_residual(ddg_mod, &ddg_raw.interner, MiddleEndLevel::Release)?;
+    assert!(ddg_rep.cross_fn_collections_fused >= 1);
     Ok(())
 }
 

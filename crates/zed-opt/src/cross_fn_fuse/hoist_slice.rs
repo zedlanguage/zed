@@ -357,7 +357,7 @@ fn clone_projected_gamma_branch(
     Some(new_br)
 }
 
-fn clone_projected_gamma(
+pub(super) fn clone_projected_gamma(
     module: &mut ZirModule,
     src_nid: NodeId,
     dst_rid: RegionId,

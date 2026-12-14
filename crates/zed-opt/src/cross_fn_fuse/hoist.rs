@@ -415,7 +415,7 @@ fn validate_producer_body(
     verify_linear_push_tree(module, uses, prod_body, arr_p, arr_out, 0).is_some_and(|c| c >= 1)
 }
 
-fn verify_linear_push_tree(
+pub(super) fn verify_linear_push_tree(
     module: &ZirModule,
     uses: &FastHashMap<ValueId, u32>,
     rid: RegionId,

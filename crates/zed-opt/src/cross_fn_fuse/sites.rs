@@ -15,6 +15,9 @@ use super::clone::collect_subtree_regions;
 use super::role_scan::{is_local_loop_consumer, value_in_keypaths, verify_local_len_exclusivity};
 use super::{CrossFnFuseConfig, CrossFnFuseStats};
 
+type ConsumerCallSite = (NodeId, FuncId, usize);
+type MidConsumers = (Vec<ConsumerCallSite>, usize);
+
 pub(super) struct FusionCluster {
     pub(super) region: RegionId,
     pub(super) call_nodes: Vec<NodeId>,
@@ -352,7 +355,7 @@ fn inspect_mid_consumers(
     cfg: &CrossFnFuseConfig,
     is_root: bool,
     stats: &mut CrossFnFuseStats,
-) -> Option<(Vec<(NodeId, FuncId, usize)>, usize)> {
+) -> Option<MidConsumers> {
     if mid_escapes_outside_rid(module, all_regions, rid, mid) {
         stats.skipped_escaping += usize::from(is_root);
         return None;
@@ -419,7 +422,7 @@ struct MidUseSite<'a> {
 }
 
 struct MidUseAccum<'a> {
-    cons_calls: &'a mut Vec<(NodeId, FuncId, usize)>,
+    cons_calls: &'a mut Vec<ConsumerCallSite>,
     len_nodes: &'a mut Vec<NodeId>,
     loop_nodes: &'a mut Vec<NodeId>,
     fan_out: &'a mut usize,
@@ -438,23 +441,17 @@ fn classify_mid_use_in_region(
         NodeKind::Apply {
             target: ApplyTarget::Direct(cons_fid),
         } if !s.child_hit && s.direct_hits == 1 && !claimed.contains(&s.unid) => {
-            let slot = s.ins.iter().position(|&v| v == s.mid).unwrap_or(usize::MAX);
-            let role_param = fa
-                .roles
-                .get(cons_fid.index())
-                .and_then(|r| r.consumed_param());
-            if role_param != Some(u32::try_from(slot).unwrap_or(u32::MAX)) {
-                let before = stats.total_skips();
-                let _ = check_callee_for_site(s.caller_fid, cons_fid, fa, cfg, false, stats);
-                if s.is_root && stats.total_skips() == before {
-                    stats.skipped_escaping += 1;
-                }
-                return false;
-            }
             let Some(cost) = check_callee_for_site(s.caller_fid, cons_fid, fa, cfg, false, stats)
             else {
                 return false;
             };
+            let slot = s.ins.iter().position(|&v| v == s.mid).unwrap_or(usize::MAX);
+            if fa.roles[cons_fid.index()].consumed_param()
+                != Some(u32::try_from(slot).unwrap_or(u32::MAX))
+            {
+                stats.skipped_escaping += usize::from(s.is_root);
+                return false;
+            }
             acc.cons_calls.push((s.unid, cons_fid, cost));
             *acc.fan_out += 1;
             true

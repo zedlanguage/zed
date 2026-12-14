@@ -136,12 +136,11 @@ fn extract_consumer_from_theta(
     if acc_slots.is_empty() {
         return None;
     }
-    build_consumer_body_plan(module, uses, mid, hdr, rreg, &live_t_slots, acc_slots)
+    build_consumer_body_plan(module, mid, hdr, rreg, &live_t_slots, acc_slots)
 }
 
 fn classify_theta_invariant_slots(
     module: &ZirModule,
-    uses: &FastHashMap<ValueId, u32>,
     mid: ValueId,
     hdr: &ConsumerGuardHeader<'_>,
     rreg: &zed_zir::Region,
@@ -149,20 +148,12 @@ fn classify_theta_invariant_slots(
     live_t_slots: &FastHashSet<usize>,
 ) -> Option<InvariantSlotSummary> {
     let t_ins = module.node_inputs(hdr.cons_theta)?;
-    let t_outs = module.node_outputs(hdr.cons_theta)?;
     let mut mid_aliases: FastHashSet<ValueId> = [mid].into_iter().collect();
     let mut len_aliases: FastHashSet<ValueId> = [hdr.len_pre].into_iter().collect();
     let mut invariant_param_map = Vec::new();
     for s in 1..t_ins.len() {
         if live_t_slots.contains(&s) {
             continue;
-        }
-        let tout_live = uses.get(&t_outs[s]).copied().unwrap_or(0) > 0
-            && rreg.results.iter().enumerate().any(|(gi, &rv)| {
-                rv == t_outs[s] && uses.get(&hdr.g_outs[gi]).copied().unwrap_or(0) > 0
-            });
-        if tout_live {
-            return None;
         }
         let outer_v = rreg
             .params
@@ -187,7 +178,6 @@ fn classify_theta_invariant_slots(
 
 fn build_consumer_body_plan(
     module: &ZirModule,
-    uses: &FastHashMap<ValueId, u32>,
     mid: ValueId,
     hdr: &ConsumerGuardHeader<'_>,
     rreg: &zed_zir::Region,
@@ -196,8 +186,7 @@ fn build_consumer_body_plan(
 ) -> Option<CountedStreamConsumer> {
     let breg = module.regions.get(hdr.cons_body)?;
     let j_param = breg.params[0];
-    let inv =
-        classify_theta_invariant_slots(module, uses, mid, hdr, rreg, &breg.params, live_t_slots)?;
+    let inv = classify_theta_invariant_slots(module, mid, hdr, rreg, &breg.params, live_t_slots)?;
     if !verify_step_one_lt_len(
         module,
         hdr.cons_body,
@@ -251,7 +240,7 @@ fn build_consumer_body_plan(
     })
 }
 
-fn verify_step_one_lt_len(
+pub(super) fn verify_step_one_lt_len(
     module: &ZirModule,
     rid: RegionId,
     j_val: ValueId,
