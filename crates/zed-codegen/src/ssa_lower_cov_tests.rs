@@ -316,10 +316,9 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
     let f64_f = EdgeFact::typed(ZirType::F64);
     let f32_f = EdgeFact::typed(ZirType::F32);
     let atom_f = EdgeFact::typed(ZirType::Atom(None));
-    let small_i = EdgeFact::from_domain(
-        ZirType::Int,
-        DomainSummary::from_int_interval(IntInterval::bounded(Int::from(0), Int::from(15))),
-    );
+    let small_i = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(Int::from(0), Int::from(15)),
+    ));
     let p = ParamSpec::new;
     let mut b = ModuleBuilder::new();
     let p_s = [
