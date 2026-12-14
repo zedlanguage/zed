@@ -472,35 +472,20 @@ fn expr_may_early_return_without_self(
     memo: &zed_hash::FastHashMap<ExprId, bool>,
 ) -> bool {
     let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
+    let has_ret = |id: ExprId| {
+        get(id)
+            && matches!(ast.expr(id), Some(Expr::Block { stmts, .. })
+                if stmts.iter().any(|&s| matches!(ast.stmt(s), Some(Stmt::Return(_)))))
+    };
     match ast.expr(eid) {
         Some(Expr::If {
             cond,
             then_branch,
             else_branch,
-        }) if get(*cond) => {
-            branch_has_early_return(ast, *then_branch, memo)
-                || else_branch.is_some_and(|eb| branch_has_early_return(ast, eb, memo))
+        }) if get(*cond) => has_ret(*then_branch) || else_branch.is_some_and(has_ret),
+        Some(Expr::Match { scrutinee, arms }) if get(*scrutinee) => {
+            arms.iter().any(|a| has_ret(a.body))
         }
-        Some(Expr::Match { scrutinee, arms }) if get(*scrutinee) => arms
-            .iter()
-            .any(|a| branch_has_early_return(ast, a.body, memo)),
         _ => false,
     }
-}
-
-fn branch_has_early_return(
-    ast: &AstArena,
-    eid: ExprId,
-    memo: &zed_hash::FastHashMap<ExprId, bool>,
-) -> bool {
-    let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
-    if !get(eid) {
-        return false;
-    }
-    if let Some(Expr::Block { stmts, .. }) = ast.expr(eid) {
-        return stmts
-            .iter()
-            .any(|&sid| matches!(ast.stmt(sid), Some(Stmt::Return(_))));
-    }
-    false
 }
