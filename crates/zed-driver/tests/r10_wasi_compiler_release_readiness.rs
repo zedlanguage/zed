@@ -476,7 +476,9 @@ fn t05_triples_and_cross_matrix_edge_coverage() -> TestRes {
     let _ = build_cross_target_with_session(&session, &unit_src, &p.join("ue.bin"), &cfg_ec)?;
     assert!(parse_explicit_release_triple("native").is_none());
     let sc = BuildEnv::for_triple(ReleaseTargetTriple::X86_64Linux).with_codegen_spec(
-        CodegenTargetSpec::freestanding_single_core(TargetKind::X86_64Avx2),
+        CodegenTargetSpec::new(TargetKind::X86_64Avx2)
+            .single_core()
+            .freestanding(),
     );
     assert!(!sc.target.has_threads && sc.target.single_core && sc.target.freestanding);
     for (b, ok) in [
@@ -490,13 +492,15 @@ fn t05_triples_and_cross_matrix_edge_coverage() -> TestRes {
             ok
         );
     }
-    assert!(CrossLinkerSession::load_from_root(p).is_err());
     let bad = p.join("bad_root");
     fs::create_dir_all(bad.join("zed/backend/link"))?;
     fs::write(
         bad.join("zed/backend/link/dispatch.zed"),
         "main() -> int = \"bad\";\n",
     )?;
-    assert!(CrossLinkerSession::load_from_root(&bad).is_err());
+    assert!(
+        CrossLinkerSession::load_from_root(p).is_err()
+            && CrossLinkerSession::load_from_root(&bad).is_err()
+    );
     Ok(())
 }
