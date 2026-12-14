@@ -26,7 +26,7 @@ fn affine_wavefront_verifiers_overflows_and_slices_cover_all_arms() {
         .expect("2d cone expansion");
     assert_eq!(sh_cone.normal, vec![2, 1]);
 
-    let sh12 = solve_affine_wavefront(2, &[vec![0, 1], vec![-1, 1]]).expect("2d [1, 2]");
+    let sh12 = solve_affine_wavefront(2, &[vec![1, 0], vec![-1, 1]]).expect("2d [1, 2]");
     assert_eq!(sh12.normal, vec![1, 2]);
     assert_eq!(sh12.slice_points(&[3, 3], 1), vec![vec![1, 0]]);
     assert_eq!(sh12.wave_bounds(&[3]), None);
