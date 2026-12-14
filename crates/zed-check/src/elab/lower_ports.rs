@@ -184,6 +184,15 @@ pub(crate) fn emit_direct_apply_with_ports(
 /// Emits `Return` in `ctx.cur_region`, appending active linear `State(port)` tokens when returning
 /// early from a port-threaded helper function.
 pub(crate) fn emit_return_with_ports(ctx: &mut ZirLowerer<'_>, ret_val: ValueId, span: Span) {
+    let is_fn_body = ctx
+        .builder
+        .module()
+        .regions
+        .get(ctx.cur_region)
+        .is_some_and(|r| r.kind == zed_zir::RegionKind::Function);
+    if !is_fn_body {
+        return;
+    }
     let mut vals = vec![ret_val];
     if !ctx.cur_fn_ports.is_empty() {
         let ps = ctx.cur_fn_ports.clone();
@@ -358,7 +367,7 @@ fn emit_kernel_port_spec(
 /// Lowers any resolved standard prelude builtin call (casts, Phase-2 ports, math, bitops, strings).
 #[expect(
     clippy::too_many_arguments,
-    reason = "prelude emitter threads lowerer, symbol name, string flag, cast kind, arg type, args, return fact, and span"
+    reason = "prelude emitter threads lowerer, name, cast kind, arg type, args, fact, and span"
 )]
 pub(crate) fn emit_prelude_call(
     ctx: &mut ZirLowerer<'_>,

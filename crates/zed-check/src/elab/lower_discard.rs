@@ -267,8 +267,10 @@ fn push_atom_gamma(
         stmt_span,
     );
     let (atom_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    crate::elab::block_elab::stdio_push::inherit_parent_port_states(ctx, owner, atom_rid);
     ctx.set_region_results(atom_rid, &[check_val]);
     let (next_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    crate::elab::block_elab::stdio_push::inherit_parent_port_states(ctx, owner, next_rid);
     pending.push((owner, cond, next_rid, atom_rid));
     next_rid
 }
@@ -293,7 +295,19 @@ fn finish_discard_guard(
     let _ = block_fact;
     let mixed_f = EdgeFact::unknown();
     for (owner, cond, cont_rid, atom_rid) in pending_gammas.into_iter().rev() {
-        cur_val = ctx.emit_gamma(owner, cond, &[], &[cont_rid, atom_rid], &mixed_f, span);
+        for name in crate::elab::block_elab::stdio_push::PORT_STATE_NAMES {
+            if let Some(sym) = ctx.interner.get(name)
+                && ctx.port_states.contains_key(&(cont_rid, sym))
+                && !ctx.port_states.contains_key(&(atom_rid, sym))
+            {
+                let _ = crate::elab::block_elab::stdio_push::ensure_zir_port_state(
+                    ctx, atom_rid, sym, span,
+                );
+            }
+        }
+        cur_val = crate::elab::block_elab::stdio_push::emit_if_gamma_with_ports(
+            ctx, owner, cond, cont_rid, atom_rid, &mixed_f, span,
+        );
         if owner != parent {
             ctx.set_region_results(owner, &[cur_val]);
         }

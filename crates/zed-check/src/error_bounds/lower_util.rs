@@ -28,7 +28,7 @@ pub(super) fn parse_decimal_rat(raw: &str) -> Option<Rat> {
     let (mant_str, exp10) = match body.find(['e', 'E']) {
         Some(idx) => {
             let e: i32 = body[idx + 1..].parse().ok()?;
-            if e.abs() > MAX_DEC_EXP {
+            if e.unsigned_abs() > MAX_DEC_EXP.unsigned_abs() {
                 return None;
             }
             (&body[..idx], e)
@@ -53,7 +53,7 @@ pub(super) fn parse_decimal_rat(raw: &str) -> Option<Rat> {
     }
     let mant = parse_int_lexeme(&digits, neg)?;
     let total_exp = exp10.checked_sub(frac_len)?;
-    if total_exp.abs() > MAX_DEC_EXP {
+    if total_exp.unsigned_abs() > MAX_DEC_EXP.unsigned_abs() {
         return None;
     }
     let scale = pow10_int(total_exp.unsigned_abs());
@@ -294,5 +294,6 @@ mod tests {
         assert!(parse_decimal_rat("bad").is_none());
         assert!(parse_decimal_rat("1e-5000").is_none());
         assert!(parse_decimal_rat("0.0001e-4095").is_none());
+        assert!(parse_decimal_rat("1.0e-2147483648").is_none());
     }
 }

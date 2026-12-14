@@ -243,7 +243,7 @@ pub fn is_pow2_scale_proved_exact(
     } else {
         scale_exp
     };
-    if eff_exp.abs() > 2048 {
+    if eff_exp.unsigned_abs() > 2048 {
         return false;
     }
     let factor = if eff_exp >= 0 {

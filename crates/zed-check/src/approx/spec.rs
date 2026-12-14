@@ -281,7 +281,10 @@ fn parse_vocab<T>(
         } else {
             (
                 E_APPROX_UNKNOWN_STRATEGY,
-                "#auto, #poly, #lut, #newton, #cordic, #strassen, #quantize, #ozaki2, #tf32, #pwl, #schraudolph",
+                concat!(
+                    "#auto, #poly, #lut, #newton, #cordic, #strassen, ",
+                    "#quantize, #ozaki2, #tf32, #pwl, #schraudolph",
+                ),
             )
         };
         diags.push(
@@ -428,7 +431,7 @@ fn parse_decimal_exact(raw: &str) -> Option<ToleranceValue> {
     if m.is_zero() {
         return Some(ToleranceValue::Finite(Rat::zero()));
     }
-    if exp.abs() > MAX_DECIMAL_EXP {
+    if exp.unsigned_abs() > MAX_DECIMAL_EXP.unsigned_abs() {
         return Some(if exp > 0 {
             ToleranceValue::Infinite {
                 negative: m.is_negative(),

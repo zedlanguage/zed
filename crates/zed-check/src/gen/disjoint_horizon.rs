@@ -417,15 +417,15 @@ pub(super) fn first_congruent_in_range(lo: i64, hi: i64, modulus: i64, rem: i64)
     (cand <= i128::from(hi)).then(|| i64::try_from(cand).unwrap_or(hi))
 }
 
-pub(super) fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
-    a = a.abs();
-    b = b.abs();
+pub(super) fn gcd_i64(a: i64, b: i64) -> i64 {
+    let mut a = a.unsigned_abs();
+    let mut b = b.unsigned_abs();
     while b != 0 {
         let r = a % b;
         a = b;
         b = r;
     }
-    a.max(1)
+    i64::try_from(a).unwrap_or(i64::MAX).max(1)
 }
 
 fn extended_gcd(a: i128, b: i128) -> (i128, i128, i128) {
