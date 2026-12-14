@@ -155,7 +155,8 @@ fn source_digest_of(src: &str) -> Digest {
 }
 
 fn derive_wave_digest(src_digest: Digest, wave_epoch: u64) -> u64 {
-    let mut h = Hasher::new(Domain::Custom("zed.live_debug.wave_input.v1"));
+    let mut h = Hasher::new(Domain::Zir);
+    h.write_str("zed.live_debug.wave_input.v1");
     h.write_bytes(src_digest.as_bytes());
     h.write_u64(wave_epoch);
     digest_u56(h.finish())
@@ -177,13 +178,13 @@ fn derive_session_waves(
         };
         if let Ok((_out, log)) = run_jit_recorded(&unit, &run_cfg, MockPortHost::new(caps.clone()))
         {
-            for ev in log.events {
+            for ev in log.events() {
                 match ev {
                     ReplayEvent::StdoutWrite { bytes } => {
-                        wave1_steps.push(WaveScriptStep::Stdout(bytes));
+                        wave1_steps.push(WaveScriptStep::Stdout(bytes.clone()));
                     }
                     ReplayEvent::StderrWrite { bytes } => {
-                        wave1_steps.push(WaveScriptStep::Stderr(bytes));
+                        wave1_steps.push(WaveScriptStep::Stderr(bytes.clone()));
                     }
                     _ => {}
                 }
@@ -214,7 +215,8 @@ fn derive_session_waves(
 pub(crate) fn compute_struct_schema_hash(source: &str, mode: SyntaxMode) -> u64 {
     let mut interner = Interner::new();
     let parsed = parse_module_with_mode(FileId(0), source, &mut interner, mode);
-    let mut h = Hasher::new(Domain::Custom("zed.live_debug.schema.v1"));
+    let mut h = Hasher::new(Domain::Zir);
+    h.write_str("zed.live_debug.schema.v1");
     for &top_id in &parsed.top_decls {
         let mut cur = top_id;
         while let Some(Decl::Annotated { decl, .. }) = parsed.arena.decl(cur) {

@@ -466,18 +466,14 @@ fn dbsp_word_streams_and_windows() {
         Err(DbspFail::Invalid)
     );
     assert!(zed_rt::ZDelay::<i64, i64>::new(zed_rt::MAX_DELAY_DEPTH).is_ok());
-    assert_eq!(
+    assert!(matches!(
         zed_rt::ZDelay::<i64, i64>::new(zed_rt::MAX_DELAY_DEPTH + 1),
-        Err(DbspError::InvalidDelayDepth {
-            depth: zed_rt::MAX_DELAY_DEPTH + 1,
-        })
-    );
-    assert_eq!(
+        Err(DbspError::InvalidDelayDepth { depth }) if depth == zed_rt::MAX_DELAY_DEPTH + 1
+    ));
+    assert!(matches!(
         zed_rt::ZDelay::<i64, i64>::new(usize::MAX / 2),
-        Err(DbspError::InvalidDelayDepth {
-            depth: usize::MAX / 2,
-        })
-    );
+        Err(DbspError::InvalidDelayDepth { depth }) if depth == usize::MAX / 2
+    ));
     assert_eq!(
         eval_dbsp_value(
             dbsp_op::STREAM_DELAY,

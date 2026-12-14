@@ -323,6 +323,20 @@ mod tests {
         ));
     }
 
+    fn cap_item_expr(capture_sym: Option<u32>, primary: u32, repeat: RtRepeatKind) -> RtGExpr {
+        RtGExpr::Item {
+            capture_sym,
+            primary,
+            repeat,
+            sep: None,
+            endian: RtEndian::None,
+            length_field_sym: None,
+            tagged_field_sym: None,
+            tags_start: 0,
+            tags_len: 0,
+        }
+    }
+
     #[test]
     fn nested_precedence_left_recursion_preserves_outer_seed() {
         // Expr (is_lr=true) -> Expr "+" Term | Term
@@ -334,18 +348,18 @@ mod tests {
             RtGExpr::RuleRef(2),                                            // 2: Num
             RtGExpr::Literal("+".to_owned()),                               // 3: "+"
             RtGExpr::Literal("*".to_owned()),                               // 4: "*"
-            item_expr(Some(10), 0, RtRepeatKind::Once),                     // 5: lhs:Expr
-            item_expr(None, 3, RtRepeatKind::Once),                         // 6: "+"
-            item_expr(Some(20), 1, RtRepeatKind::Once),                     // 7: rhs:Term
+            cap_item_expr(Some(10), 0, RtRepeatKind::Once),                 // 5: lhs:Expr
+            cap_item_expr(None, 3, RtRepeatKind::Once),                     // 6: "+"
+            cap_item_expr(Some(20), 1, RtRepeatKind::Once),                 // 7: rhs:Term
             RtGExpr::Seq { start: 0, len: 3 },                              // 8: Expr "+" Term
             RtGExpr::Choice { start: 3, len: 2 },                           // 9: Expr root
-            item_expr(Some(10), 1, RtRepeatKind::Once),                     // 10: lhs:Term
-            item_expr(None, 4, RtRepeatKind::Once),                         // 11: "*"
-            item_expr(Some(20), 2, RtRepeatKind::Once),                     // 12: rhs:Num
+            cap_item_expr(Some(10), 1, RtRepeatKind::Once),                 // 10: lhs:Term
+            cap_item_expr(None, 4, RtRepeatKind::Once),                     // 11: "*"
+            cap_item_expr(Some(20), 2, RtRepeatKind::Once),                 // 12: rhs:Num
             RtGExpr::Seq { start: 5, len: 3 },                              // 13: Term "*" Num
             RtGExpr::Choice { start: 8, len: 2 },                           // 14: Term root
             RtGExpr::CharClass(crate::user_grammar_rt::RtCharClass::Digit), // 15
-            item_expr(None, 15, RtRepeatKind::OneOrMore),                   // 16: Digit+
+            cap_item_expr(None, 15, RtRepeatKind::OneOrMore),               // 16: Digit+
         ];
         let prog = RtGrammarProgram {
             mode: RtGrammarMode::Text,

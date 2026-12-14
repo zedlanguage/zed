@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(OutputPort(2).index(), 2);
 
         let mut b2 = DbspPlanBuilder::new();
-        let (_, src) = b2.input("in0").unwrap_or((InputPort(0), PlanNode(0)));
+        let src = b2.input("in0").unwrap_or(PlanNode(0));
         assert!(
             b2.push(PlanOp::Delay {
                 src,

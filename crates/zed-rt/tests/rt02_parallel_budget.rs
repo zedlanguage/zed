@@ -58,7 +58,7 @@ unsafe extern "C" fn par_bool_hold_bytes_at_barrier(
         (
             &mut *ctx,
             (*env_ptr).as_int().unwrap_or(0),
-            (*env_ptr.add(1)).payload as usize,
+            (*env_ptr.add(1)).payload() as usize,
         )
     };
     let len = usize::try_from(n).unwrap_or(0);
