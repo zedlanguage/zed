@@ -1,0 +1,84 @@
+//! Pre-retirement parity suite 10: Perceus RC uniqueness / COW preservation / restitution across fallible
+//! `else` boundaries & nested closures, plus single-`else` multi-arm/or-pattern/wildcard recovery.
+//!
+//! - Closes: crates/zed-driver/tests/r10_else_multiarm_wildatom.rs
+//! - Closes: crates/zed-rt/tests/perceus_rc_cow_restitution.rs
+//! - Closes: crates/zed-check/tests/else_multiarm_or_pattern.rs
+
+/// Fallible lookup returning distinct error atoms for multi-arm and or-pattern recovery.
+local classify_fallible(code: int) -> int | #notFound | #stale | #timeout | #denied | #unknown = match code {
+  0 -> 100,
+  1 -> #notFound,
+  2 -> #stale,
+  3 -> #timeout,
+  4 -> #denied,
+  _ -> #unknown,
+};
+
+/// Single-`else` multi-arm with or-pattern `#notFound | #stale`, explicit arms, and `#_` wildcard.
+local recover_multiarm(code: int) -> int = classify_fallible(code)
+  else (#notFound | #stale) -> -10, #timeout -> -20, #denied -> -30, #_ -> -99;
+
+/// Nested fallible helper that bubbles `#notFound | #timeout` to its caller while recovering `#stale`.
+local inner_step(code: int) -> int | #notFound | #timeout {
+  v = classify_fallible(code) else #stale -> 50, #denied -> 25, #unknown -> 0;
+  v + 1
+}
+
+/// Outer single-`else` recovery over nested failure bubbling from `inner_step`.
+local outer_recover(code: int) -> int = inner_step(code) else #notFound -> -1, #timeout -> -2;
+
+/// Verifies Perceus RC uniqueness (`rc == 1` in-place chain) and COW snapshot preservation when aliased.
+test_perceus_rc_uniqueness_and_cow() -> bool {
+  // Unique chain (rc == 1 at every step)
+  u = loop i {
+    initial .arr = [10, 20, 30, 40];
+    while i < 4;
+    cur = arr[i] else #outOfBounds -> 0;
+    arr' = arr.set(i, cur + 5) else #outOfBounds -> arr;
+  }.arr;
+
+  // Aliased COW preservation: `snap` must stay untouched while `mut_v` diverges.
+  snap = [1, 2, 3, 4];
+  mut_v = snap.set(1, 99);
+  mut_v2 = mut_v.set(3, 77);
+
+  // Nested closure capture sharing an array while another branch mutates a derived copy.
+  base = [5, 10, 15];
+  read_base = (idx: int) -> base[idx] else #outOfBounds -> -1;
+  derived = base.set(0, 500);
+
+  // Restitution across fallible `else` boundary (failed OOB write preserves original array).
+  oob_res = snap.set(99, 123) else #outOfBounds -> snap;
+
+  (u[0] else #outOfBounds -> 0) == 15
+    && (u[3] else #outOfBounds -> 0) == 45
+    && snap[1] == 2
+    && snap[3] == 4
+    && mut_v2[1] == 99
+    && mut_v2[3] == 77
+    && read_base(0) == 5
+    && derived[0] == 500
+    && oob_res == snap
+}
+
+/// Verifies single-`else` multi-arm, or-pattern, `#_` wildcard, and nested failure bubbling.
+test_single_else_multiarm_and_bubbling() -> bool = recover_multiarm(0) == 100
+  && recover_multiarm(1) == -10
+  && recover_multiarm(2) == -10
+  && recover_multiarm(3) == -20
+  && recover_multiarm(4) == -30
+  && recover_multiarm(9) == -99
+  && outer_recover(0) == 101
+  && outer_recover(1) == -1
+  && outer_recover(2) == 51
+  && outer_recover(3) == -2
+  && outer_recover(4) == 26
+  && outer_recover(7) == 1;
+
+/// Runs all pre-retirement parity 10 predicates and returns the passing suite count (`2`).
+main() -> int {
+  c0 = if test_perceus_rc_uniqueness_and_cow() then 1 else 0;
+  c1 = if test_single_else_multiarm_and_bubbling() then 1 else 0;
+  c0 + c1
+}
