@@ -1,0 +1,255 @@
+//! Pre-retirement parity suite 24: Cross-target ABI, WASI, and determinism — 1-core == N-core tree reduction
+//! & wavefront parity, bit-exact IEEE-754 totalOrder / min / max NaN & signed-zero semantics, and
+//! `TargetSpec` endian / word-size / ABI invariants.
+
+/// Target specification descriptor mirroring compiler backend ABI parameters.
+struct TargetSpec { name_id: int, word_bits: int, little_endian: bool, max_align: int, wasi_sandbox: bool }
+
+/// Struct layout result computed from target alignment rules.
+struct StructLayout { size: int, align: int }
+
+/// Aligns [offset] up to [align] (positive power of two).
+local align_up(offset: int, align: int) -> int {
+  rem = offset mod align else #divByZero -> 0;
+  if rem == 0 then offset else offset + (align - rem)
+}
+
+/// Computes C-ABI struct layout for `(field_sizes, field_aligns)`, clamping to `spec.max_align`.
+compute_struct_layout(spec: TargetSpec, field_sizes: [int], field_aligns: [int]) -> StructLayout {
+  st = loop i {
+    initial .off = 0;
+    initial .max_a = 1;
+    while i < field_sizes.len;
+    fsz = field_sizes[i] else #outOfBounds -> 0;
+    fa_raw = field_aligns[i] else #outOfBounds -> 1;
+    fa = if fa_raw > spec.max_align then spec.max_align else fa_raw;
+    aligned = align_up(off, fa);
+    off' = aligned + fsz;
+    max_a' = if fa > max_a then fa else max_a;
+  };
+  StructLayout(size: align_up(st.off, st.max_a), align: st.max_a)
+}
+
+/// Encodes a 32-bit unsigned integer into 4 bytes under `spec.little_endian`.
+encode_u32_target(spec: TargetSpec, v: int) -> [int] {
+  b0 = v mod 256;
+  b1 = v div 256 mod 256;
+  b2 = v div 65536 mod 256;
+  b3 = v div 16777216 mod 256;
+  if spec.little_endian { [b0, b1, b2, b3] } else { [b3, b2, b1, b0] }
+}
+
+/// Decodes 4 bytes into a 32-bit unsigned integer under `spec.little_endian`.
+decode_u32_target(spec: TargetSpec, bs: [int]) -> int {
+  a = bs[0] else #outOfBounds -> 0;
+  b = bs[1] else #outOfBounds -> 0;
+  c = bs[2] else #outOfBounds -> 0;
+  d = bs[3] else #outOfBounds -> 0;
+  if spec.little_endian { a + b * 256 + c * 65536 + d * 16777216 } else {
+    d + c * 256 + b * 65536 + a * 16777216
+  }
+}
+
+/// Deterministic sequential (1-core) modular sum reduction over [xs].
+reduce_1core(xs: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = (acc + v) mod 1000000007;
+}.acc;
+
+/// Deterministic N-core tree reduction partitioning [xs] into [chunks] workers.
+reduce_ncore(xs: [int], chunks: int[1..=64]) -> int {
+  n = xs.len;
+  chunk_sz = (n + chunks - 1) div chunks;
+  partials = loop c {
+    initial .ps: [int] = [];
+    while c < chunks;
+    lo = c * chunk_sz;
+    hi_raw = lo + chunk_sz;
+    hi = if hi_raw > n then n else hi_raw;
+    sub = loop j {
+      initial .acc = 0;
+      while lo + j < hi;
+      v = xs[lo + j] else #outOfBounds -> 0;
+      acc' = (acc + v) mod 1000000007;
+    }.acc;
+    ps' = ps.push(sub);
+  }.ps;
+  tree = loop {
+    initial .cur = partials;
+    while cur.len > 1;
+    step = loop i {
+      initial .nxt: [int] = [];
+      while i * 2 < cur.len;
+      a = cur[i * 2] else #outOfBounds -> 0;
+      b = cur[i * 2 + 1] else #outOfBounds -> 0;
+      nxt' = nxt.push((a + b) mod 1000000007);
+    }.nxt;
+    cur' = step;
+  }.cur;
+  tree[0] else #outOfBounds -> 0
+}
+
+/// Row-major (1-core) 2D dynamic programming recurrence `dp[r][c] = up + left + w`.
+wavefront_1core(rows: int[1..=32], cols: int[1..=32]) -> [int] = loop r {
+  initial .grid: [int] = [];
+  while r < rows;
+  row_st = loop c {
+    initial .g = grid;
+    while c < cols;
+    w = (r * 7 + c * 13 + 1) mod 17;
+    up = if r == 0 then 0 else (g[(r - 1) * cols + c] else #outOfBounds -> 0);
+    left = if c == 0 then 0 else (g[r * cols + (c - 1)] else #outOfBounds -> 0);
+    g' = g.push(up + left + w);
+  }.g;
+  grid' = row_st;
+}.grid;
+
+/// Anti-diagonal wavefront schedule (`d = r + c`) computing the identical 2D recurrence.
+wavefront_diagonal(rows: int[1..=32], cols: int[1..=32]) -> [int] {
+  total = rows * cols;
+  zeros = loop i {
+    initial .g: [int] = [];
+    while i < total;
+    g' = g.push(0);
+  }.g;
+  max_d = rows + cols - 1;
+  loop d {
+    initial .g = zeros;
+    while d < max_d;
+    diag = loop r {
+      initial .cur = g;
+      while r < rows;
+      c = d - r;
+      if c >= 0 && c < cols {
+        w = (r * 7 + c * 13 + 1) mod 17;
+        up = if r == 0 then 0 else (cur[(r - 1) * cols + c] else #outOfBounds -> 0);
+        left = if c == 0 then 0 else (cur[r * cols + (c - 1)] else #outOfBounds -> 0);
+        cur' = cur.set(r * cols + c, up + left + w) else #outOfBounds -> cur;
+      };
+    }.cur;
+    g' = diag;
+  }.g
+}
+
+/// Detects IEEE-754 negative zero (`-0.0`) via reciprocal sign.
+local is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// Detects IEEE-754 positive zero (`+0.0`) via reciprocal sign.
+local is_pos_zero(x: f64) -> bool = x == 0.0 && 1.0 / x > 0.0;
+
+/// IEEE-754 totalOrder comparison: `-Inf < finite < -0.0 < +0.0 < +Inf < NaN`.
+ieee754_total_cmp(a: f64, b: f64) -> int {
+  a_nan = a != a;
+  b_nan = b != b;
+  if a_nan && b_nan { 0 } else if a_nan { 1 } else if b_nan { -1 } else if a < b { -1 } else if a > b {
+    1
+  } else {
+    a_nz = is_neg_zero(a);
+    b_nz = is_neg_zero(b);
+    if a_nz && !b_nz { -1 } else if !a_nz && b_nz { 1 } else { 0 }
+  }
+}
+
+/// IEEE-754-2019 `minimumNumber`: prefers non-NaN and orders `-0.0 < +0.0`.
+f64_min_num(a: f64, b: f64) -> f64 {
+  if a != a { b } else if b != b { a } else if a < b { a } else if b < a { b } else if is_neg_zero(a) {
+    a
+  } else { b }
+}
+
+/// IEEE-754-2019 `maximumNumber`: prefers non-NaN and orders `+0.0 > -0.0`.
+f64_max_num(a: f64, b: f64) -> f64 {
+  if a != a { b } else if b != b { a } else if a > b { a } else if b > a { b } else if is_pos_zero(a) {
+    a
+  } else { b }
+}
+
+/// Verifies deterministic 1-core == N-core tree reduction and 2D wavefront parity.
+test_deterministic_1core_vs_ncore_and_wavefront_parity() -> bool {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < 127;
+    out' = out.push((i * 9973 + 31337) mod 100003);
+  }.out;
+  ref = reduce_1core(xs);
+  g_seq = wavefront_1core(6, 9);
+  g_wav = wavefront_diagonal(6, 9);
+  reduce_ncore(xs, 1) == ref
+    && reduce_ncore(xs, 2) == ref
+    && reduce_ncore(xs, 4) == ref
+    && reduce_ncore(xs, 7) == ref
+    && reduce_ncore(xs, 16) == ref
+    && g_seq.len == 54
+    && g_seq == g_wav
+}
+
+/// Verifies IEEE-754 totalOrder, signed-zero ordering, and NaN handling in min/max.
+test_ieee754_total_order_nan_and_signed_zero() -> bool {
+  pz = 0.0;
+  nz = 0.0 - 0.0;
+  // Construct -0.0 via multiplication by -1.0 to avoid constant-folding sign erasure.
+  neg_zero = -1.0 * 0.0;
+  nan = 0.0 / 0.0;
+  pos_inf = 1.0 / 0.0;
+  neg_inf = -1.0 / 0.0;
+  m_zero = f64_min_num(pz, neg_zero);
+  x_zero = f64_max_num(neg_zero, pz);
+  is_pos_zero(pz)
+    && is_pos_zero(nz)
+    && is_neg_zero(neg_zero)
+    && ieee754_total_cmp(neg_inf, -1.0) == -1
+    && ieee754_total_cmp(-1.0, neg_zero) == -1
+    && ieee754_total_cmp(neg_zero, pz) == -1
+    && ieee754_total_cmp(pz, neg_zero) == 1
+    && ieee754_total_cmp(pz, pos_inf) == -1
+    && ieee754_total_cmp(pos_inf, nan) == -1
+    && ieee754_total_cmp(nan, nan) == 0
+    && is_neg_zero(m_zero)
+    && is_pos_zero(x_zero)
+    && f64_min_num(nan, 3.5) == 3.5
+    && f64_min_num(3.5, nan) == 3.5
+    && f64_max_num(nan, -2.0) == -2.0
+    && f64_max_num(-2.0, nan) == -2.0
+}
+
+/// Verifies `TargetSpec` ABI struct layout, endian byte order, and WASI vs native invariants.
+test_target_spec_abi_layout_and_endian_invariants() -> bool {
+  x86_64_linux = TargetSpec(
+    name_id: 1,
+    word_bits: 64,
+    little_endian: true,
+    max_align: 16,
+    wasi_sandbox: false,
+  );
+  wasm32_wasi = TargetSpec(name_id: 2, word_bits: 32, little_endian: true, max_align: 8, wasi_sandbox: true);
+  big_endian_64 = TargetSpec(
+    name_id: 3,
+    word_bits: 64,
+    little_endian: false,
+    max_align: 16,
+    wasi_sandbox: false,
+  );
+  lay64 = compute_struct_layout(x86_64_linux, [1, 4, 1, 8], [1, 4, 1, 8]);
+  lay32 = compute_struct_layout(wasm32_wasi, [1, 4, 1, 8], [1, 4, 1, 8]);
+  simd64 = compute_struct_layout(x86_64_linux, [1, 16], [1, 16]);
+  simd32 = compute_struct_layout(wasm32_wasi, [1, 16], [1, 16]);
+  val = 305419896;
+  le = encode_u32_target(x86_64_linux, val);
+  be = encode_u32_target(big_endian_64, val);
+  lay64.size == 24
+    && lay64.align == 8
+    && lay32.size == 24
+    && lay32.align == 8
+    && simd64.size == 32
+    && simd64.align == 16
+    && simd32.size == 24
+    && simd32.align == 8
+    && wasm32_wasi.wasi_sandbox
+    && !x86_64_linux.wasi_sandbox
+    && decode_u32_target(x86_64_linux, le) == val
+    && decode_u32_target(big_endian_64, be) == val
+    && (le[0] else #outOfBounds -> -1) == (be[3] else #outOfBounds -> -2)
+    && (le[3] else #outOfBounds -> -1) == (be[0] else #outOfBounds -> -2)
+}

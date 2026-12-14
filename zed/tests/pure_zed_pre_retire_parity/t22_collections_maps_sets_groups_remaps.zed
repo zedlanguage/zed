@@ -1,0 +1,217 @@
+//! Pre-retirement parity suite 22: Collections — nested maps, sets, `reindex` conservation, `group(f)`
+//! non-empty inner levels, `discard` / `PreserveEmpty`, sorted views & `rev(o)` Law 28 fold parity, and
+//! `#notFound` / `#collision` negative controls.
+
+/// Record representing a ledger entry for map, group, and reindex tests.
+struct LedgerEntry { id: int, dept: int, region: int, amount: int }
+
+/// Builds a canonical sample ledger with duplicate departments and regions.
+local sample_ledger() -> [LedgerEntry] = [
+  LedgerEntry(id: 101, dept: 1, region: 10, amount: 40),
+  LedgerEntry(id: 102, dept: 2, region: 10, amount: 25),
+  LedgerEntry(id: 103, dept: 1, region: 20, amount: 60),
+  LedgerEntry(id: 104, dept: 3, region: 20, amount: 15),
+  LedgerEntry(id: 105, dept: 2, region: 10, amount: 35),
+  LedgerEntry(id: 106, dept: 1, region: 10, amount: 20),
+];
+
+/// Inserts `(k, v)` into [m], returning `#collision` if [k] already exists.
+insert_unique(m: Map(int, int), k: int, v: int) -> Map(int, int) | #collision {
+  if m.contains(k) { #collision } else { m.set(k, v) }
+}
+
+/// Looks up a nested two-level map `Map(int, Map(int, int))`, propagating `#notFound`.
+nested_get(grid: Map(int, Map(int, int)), outer_k: int, inner_k: int) -> int | #notFound {
+  inner = grid[outer_k];
+  inner[inner_k]
+}
+
+/// Upserts into a nested two-level map without leaving empty inner maps.
+nested_set(grid: Map(int, Map(int, int)), outer_k: int, inner_k: int, val: int) -> Map(int, Map(int, int)) {
+  cur = grid[outer_k] else #notFound -> Map();
+  grid.set(outer_k, cur.set(inner_k, val))
+}
+
+/// Removes an inner key with [preserve_empty] controlling discard-empty vs `PreserveEmpty`.
+nested_remove(grid: Map(int, Map(int, int)), outer_k: int, inner_k: int, preserve_empty: bool) -> Map(
+  int,
+  Map(int, int),
+) {
+  cur = grid[outer_k] else #notFound -> Map();
+  if !cur.contains(inner_k) { grid } else {
+    next_inner = cur.remove(inner_k);
+    if next_inner.len == 0 && !preserve_empty { grid.remove(outer_k) } else { grid.set(outer_k, next_inner) }
+  }
+}
+
+/// Reindexes an entry array by `id` with strict collision checking and cardinality conservation.
+reindex_by_id(entries: [LedgerEntry]) -> Map(int, int) | #collision {
+  st = loop i {
+    initial .acc: Map(int, int) = Map();
+    initial .collided = false;
+    while i < entries.len && !collided;
+    e = entries[i] else #outOfBounds -> LedgerEntry(id: 0, dept: 0, region: 0, amount: 0);
+    if acc.contains(e.id) {
+      collided' = true;
+    } else {
+      acc' = acc.set(e.id, e.amount);
+    };
+  };
+  if st.collided { #collision } else { st.acc }
+}
+
+/// Sums all `amount` values across [entries].
+local total_amount(entries: [LedgerEntry]) -> int = loop i {
+  initial .acc = 0;
+  while i < entries.len;
+  e = entries[i] else #outOfBounds -> LedgerEntry(id: 0, dept: 0, region: 0, amount: 0);
+  acc' = acc + e.amount;
+}.acc;
+
+/// Non-commutative left fold `acc = acc * 31 + x` for Law 28 `rev(o)` parity testing.
+local poly_fold_left(xs: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc * 31 + v;
+}.acc;
+
+/// Non-commutative right fold using the same step function.
+local poly_fold_right(xs: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < xs.len;
+  v = xs[xs.len - 1 - i] else #outOfBounds -> 0;
+  acc' = acc * 31 + v;
+}.acc;
+
+/// Reverses an integer slice.
+local rev_ints(xs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  v = xs[xs.len - 1 - i] else #outOfBounds -> 0;
+  out' = out.push(v);
+}.out;
+
+/// Checks whether [xs] is non-decreasing.
+local is_sorted_asc(xs: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i + 1 < xs.len;
+  a = xs[i] else #outOfBounds -> 0;
+  b = xs[i + 1] else #outOfBounds -> 0;
+  ok' = ok && a <= b;
+}.ok;
+
+/// Checks whether [xs] is non-increasing.
+local is_sorted_desc(xs: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i + 1 < xs.len;
+  a = xs[i] else #outOfBounds -> 0;
+  b = xs[i + 1] else #outOfBounds -> 0;
+  ok' = ok && a >= b;
+}.ok;
+
+/// Verifies nested maps, upsert, discard-empty vs `PreserveEmpty`, and `#notFound`.
+test_nested_maps_discard_vs_preserve_empty() -> bool {
+  g0: Map(int, Map(int, int)) = Map();
+  g3 = nested_set(nested_set(nested_set(g0, 1, 10, 40), 1, 20, 60), 2, 10, 25);
+  v10 = nested_get(g3, 1, 10) else #notFound -> -1;
+  v20 = nested_get(g3, 1, 20) else #notFound -> -1;
+  miss_in = nested_get(g3, 1, 99) else #notFound -> -999;
+  miss_out = nested_get(g3, 7, 10) else #notFound -> -888;
+  g_discard = nested_remove(g3, 2, 10, false);
+  g_preserve = nested_remove(g3, 2, 10, true);
+  empty_in = g_preserve[2] else #notFound -> Map((0, 0));
+  v10 == 40
+    && v20 == 60
+    && miss_in == -999
+    && miss_out == -888
+    && !g_discard.contains(2)
+    && g_discard.len == 1
+    && g_preserve.contains(2)
+    && g_preserve.len == 2
+    && empty_in.len == 0
+}
+
+/// Verifies `reindex` cardinality/sum conservation and `#collision` negative controls.
+test_reindex_conservation_and_collision_negative_control() -> bool {
+  entries = sample_ledger();
+  idx = reindex_by_id(entries) else #collision -> Map();
+  sum_reindexed = loop i {
+    initial .acc = 0;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> LedgerEntry(id: 0, dept: 0, region: 0, amount: 0);
+    v = idx[e.id] else #notFound -> 0;
+    acc' = acc + v;
+  }.acc;
+  dup_entries = entries.push(LedgerEntry(id: 103, dept: 1, region: 20, amount: 999));
+  dup_res = reindex_by_id(dup_entries) else #collision -> Map();
+  m0 = Map((10, 100), (20, 200));
+  r_ok = insert_unique(m0, 30, 300) else #collision -> Map();
+  r_dup = insert_unique(r_ok, 20, 999) else #collision -> Map();
+  idx.len == entries.len
+    && sum_reindexed == total_amount(entries)
+    && sum_reindexed == 195
+    && dup_res.len == 0
+    && r_ok.len == 3
+    && r_dup.len == 0
+}
+
+/// Verifies `group(f)` produces non-empty inner levels and conserves element count.
+test_group_non_empty_inner_levels_and_count_conservation() -> bool {
+  entries = sample_ledger();
+  by_dept = entries.group(e -> e.dept);
+  g1 = by_dept[1] else #notFound -> Map();
+  g2 = by_dept[2] else #notFound -> Map();
+  g3 = by_dept[3] else #notFound -> Map();
+  g_miss = by_dept[4] else #notFound -> Map();
+  by_dept.len == 3
+    && g1.len == 3
+    && g2.len == 2
+    && g3.len == 1
+    && g1.len + g2.len + g3.len == entries.len
+    && !by_dept.contains(4)
+    && g_miss.len == 0
+}
+
+/// Verifies `Set` membership, insert idempotence, and removal.
+test_set_membership_idempotence_and_difference() -> bool {
+  s0 = Set(10, 20, 30, 20, 10);
+  s1 = s0.insert(40).insert(20);
+  s2 = s1.remove(20).remove(99);
+  s0.len == 3
+    && 10 in s0
+    && !(40 in s0)
+    && s1.len == 4
+    && 40 in s1
+    && s2.len == 3
+    && !(20 in s2)
+    && 10 in s2
+    && 30 in s2
+    && 40 in s2
+}
+
+/// Verifies sorted views (`sortBy`) and Law 28 `rev(o)` fold parity.
+test_sorted_views_and_rev_law28_fold_parity() -> bool {
+  entries = sample_ledger();
+  sorted_asc = entries.sortBy(e -> e.amount);
+  sorted_desc = entries.sortBy(e -> 0 - e.amount);
+  asc_vals = loop i {
+    initial .out: [int] = [];
+    while i < sorted_asc.len;
+    e = sorted_asc[i] else #outOfBounds -> LedgerEntry(id: 0, dept: 0, region: 0, amount: 0);
+    out' = out.push(e.amount);
+  }.out;
+  desc_vals = loop i {
+    initial .out: [int] = [];
+    while i < sorted_desc.len;
+    e = sorted_desc[i] else #outOfBounds -> LedgerEntry(id: 0, dept: 0, region: 0, amount: 0);
+    out' = out.push(e.amount);
+  }.out;
+  rev_asc = rev_ints(asc_vals);
+  is_sorted_asc(asc_vals)
+    && is_sorted_desc(desc_vals)
+    && rev_asc == desc_vals
+    && poly_fold_left(rev_asc) == poly_fold_right(asc_vals)
+    && poly_fold_left(desc_vals) == poly_fold_right(asc_vals)
+    && poly_fold_left(asc_vals) != poly_fold_left(desc_vals)
+}
