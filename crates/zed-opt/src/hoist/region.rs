@@ -356,3 +356,57 @@ pub(super) fn compute_hoist_digest(
     }
     h.finish()
 }
+
+#[cfg(test)]
+mod tests {
+    use zed_intern::Interner;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParBoolOp, ParForkPlan, RegionKind, ZirType};
+
+    use super::*;
+
+    #[test]
+    fn region_tree_covers_par_bool_else_default_crypto_and_digest_lazy_guarded() {
+        let mut interner = Interner::new();
+        let sp = Span::synthetic();
+        let fb = EdgeFact::typed(ZirType::Bool);
+        let mut b = ModuleBuilder::new();
+        let (fid, r_fn, _) = b
+            .begin_function(interner.intern("f"), &[], true, sp)
+            .expect("fn");
+        b.set_entry(fid);
+        let (r_pb, _) = b.create_region(RegionKind::ParBoolBranch, &[]).expect("pb");
+        let (_, pb_t) = b
+            .emit_const(r_pb, ConstVal::Bool(true), fb.clone(), sp)
+            .expect("c");
+        b.set_region_results(r_pb, &[pb_t]).expect("res");
+        let (n_pb, v_pb) = b
+            .emit_par_bool(r_fn, ParBoolOp::All, true, &[], &[r_pb], fb.clone(), sp)
+            .expect("par_bool");
+        let (r_eb, _) = b.create_region(RegionKind::ElseBody, &[]).expect("eb");
+        b.set_region_results(r_eb, &[v_pb]).expect("res");
+        let (r_ed, _) = b.create_region(RegionKind::ElseHandler, &[]).expect("ed");
+        b.set_region_results(r_ed, &[v_pb]).expect("res");
+        let (_, outs) = b
+            .emit_else_handle(r_fn, r_eb, &[], Some(r_ed), &[], &[fb], sp)
+            .expect("else");
+        b.set_region_results(r_fn, &outs).expect("fn res");
+        let mut module = b.finish();
+        module.par_fork_plans.push(ParForkPlan {
+            node: n_pb,
+            branch_quanta: vec![],
+            guard: None,
+            spec_mem_headroom_pct: 0,
+            cryptosafe: true,
+        });
+        let tree = build_region_tree(&module);
+        assert!(tree.in_crypto[r_pb.index()]);
+        assert!(region_dominates(r_fn, r_ed, &tree));
+        assert!(!region_dominates(r_pb, r_ed, &tree));
+        let d0 = compute_hoist_digest(&[], &[], &[]);
+        let d1 = compute_hoist_digest(&[], &[n_pb], &[]);
+        assert_ne!(d0, d1);
+        assert!(!is_fallible_kind(NodeKind::Const(zed_zir::ConstId(0))));
+        assert!(is_fallible_kind(NodeKind::Return));
+    }
+}
