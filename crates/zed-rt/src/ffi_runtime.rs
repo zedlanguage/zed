@@ -206,10 +206,10 @@ impl RtContext {
         if handle_word.tag != tag::INT || handle_word.payload == 0 {
             return false;
         }
-        let Some(ffi) = self.ffi.as_mut() else {
+        if self.ffi().is_none() {
             return false;
-        };
-        ffi.as_mut().release_handle(handle_word.payload)
+        }
+        self.ffi_mut().release_handle(handle_word.payload)
     }
 }
 

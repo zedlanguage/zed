@@ -24,10 +24,10 @@ use super::{FfiRuntimeState, dispatch_child_ffi_request, register_returned_handl
 pub(super) const ISO_HANDLE_TAG_BIT: u64 = 1u64 << 62;
 
 /// Child IPC opcode for `@foreign` function invocation.
-pub(super) const OPCODE_CALL: u16 = 1;
+pub(super) const OPCODE_CALL: u32 = 1;
 
 /// Child IPC opcode for prompt or teardown foreign handle release (`void rel(void *)`).
-pub(super) const OPCODE_RELEASE: u16 = 2;
+pub(super) const OPCODE_RELEASE: u32 = 2;
 
 pub(super) struct IsolatedHandleMeta {
     pub(super) id: HandleId,
@@ -221,7 +221,7 @@ pub(super) fn encode_release_payload(
 }
 
 pub(super) fn dispatch_child_ffi_op(
-    opcode: u16,
+    opcode: u32,
     libs: &mut BTreeMap<String, DynLibHandle>,
     payload: &[u8],
 ) -> WorkerDispatchResult {

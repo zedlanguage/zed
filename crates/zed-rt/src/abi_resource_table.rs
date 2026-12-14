@@ -244,8 +244,8 @@ impl RtResourceTable {
 
 impl Drop for RtResourceTable {
     fn drop(&mut self) {
-        for slot in &mut self.slots {
-            if !*slot.reclaimed.get_mut() {
+        for slot in &self.slots {
+            if !slot.reclaimed.load(Ordering::Acquire) {
                 let _ = slot.close_once(self);
             }
         }
