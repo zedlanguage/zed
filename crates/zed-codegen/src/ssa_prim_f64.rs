@@ -201,9 +201,10 @@ pub(crate) fn try_emit_boxed_word_pair<M: Module>(
     out_repr: ValRepr,
     f32_flag: u32,
 ) -> Option<SsaVal> {
-    if f32_flag == 0
-        && let Some(res) = try_emit_boxed_f64_fast(fl, op, inputs, lhs, rhs, out_repr)
-    {
+    if f32_flag != 0 {
+        return None;
+    }
+    if let Some(res) = try_emit_boxed_f64_fast(fl, op, inputs, lhs, rhs, out_repr) {
         return Some(res);
     }
     try_emit_boxed_int_fast(fl, op, lhs, rhs, out_repr)

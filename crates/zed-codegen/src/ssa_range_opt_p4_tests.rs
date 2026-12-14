@@ -131,9 +131,14 @@ fn gamma_purity_and_region_guards() -> TestRes {
     let (r_two, _) = b.create_region(gb, &[])?;
     b.set_region_results(r_two, &[bp, bp])?;
     b.emit_gamma(root, bp, &[], &[r_two], &[fb.clone(), fb], sp)?;
-    let (r_ep, _) = b.create_region(RegionKind::Lambda, &[])?;
-    b.set_region_results(r_ep, &[arr])?;
-    let (_, lam) = b.emit_lambda(root, r_ep, 0, 1, &[], EdgeFact::typed(fn_t), sp)?;
+    let (r_ep, ep) = b.create_region(
+        RegionKind::Lambda,
+        &[ParamSpec::new(EdgeFact::typed(ZirType::Array(Box::new(
+            ZirType::Int,
+        ))))],
+    )?;
+    b.set_region_results(r_ep, &[ep[0]])?;
+    let (_, lam) = b.emit_lambda(root, r_ep, 0, 1, &[arr], EdgeFact::typed(fn_t), sp)?;
     b.set_region_results(root, &[lam])?;
     let zir = b.finish();
     let roots = ShareRoots::new()
