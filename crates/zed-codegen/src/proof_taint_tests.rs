@@ -436,3 +436,6 @@ fn lambda_port_and_prim_taint_propagation() -> TestRes {
     assert!(!ta.forced_boxed[ne_v.index()] && ta.forced_boxed[ind_o[0].index()]);
     Ok(())
 }
+
+#[path = "proof_taint_cov_tests.rs"]
+mod cov_tests;
