@@ -361,16 +361,18 @@ fn analyze_evaluate_scc_unify_and_slot_cap_guards() {
     // linalg_tags, ad_sites) + ElseHandle with Some(default_arm) in collect_lambda_called_funcs
     // and analyze_func.
     let mut b5 = ModuleBuilder::new();
-    let (f_cal, r_cal, p_cal) = b5
-        .begin_function(i.intern("cal"), &[ps.clone()], false, sp)
+    let (r_cal, p_cal) = b5
+        .create_region(RegionKind::Function, &[ParamSpec::new(it.clone())])
         .unwrap();
+    let f_cal = b5.add_function(i.intern("cal"), r_cal, false, sp).unwrap();
     b5.set_region_results(r_cal, &[p_cal[0]]).unwrap();
-    let (f_ent, r_ent, p_ent) = b5
-        .begin_function(i.intern("ent"), &[ps], false, sp)
+    let (r_ent, p_ent) = b5
+        .create_region(RegionKind::Function, &[ParamSpec::new(it.clone())])
         .unwrap();
-    let (eb, _) = b5.begin_region(RegionKind::ElseBody, &[], sp).unwrap();
+    let f_ent = b5.add_function(i.intern("ent"), r_ent, false, sp).unwrap();
+    let (eb, _) = b5.create_region(RegionKind::ElseBody, &[]).unwrap();
     b5.set_region_results(eb, &[p_ent[0]]).unwrap();
-    let (ed, _) = b5.begin_region(RegionKind::ElseHandler, &[], sp).unwrap();
+    let (ed, _) = b5.create_region(RegionKind::ElseHandler, &[]).unwrap();
     let (_, ed_call) = b5
         .emit_apply(
             ed,
@@ -392,24 +394,35 @@ fn analyze_evaluate_scc_unify_and_slot_cap_guards() {
         func: f_cal,
         id: zed_zir::IntrinsicId::BitPopcount,
     });
-    m5.c_exports.push(zed_zir::CExportDecl {
+    m5.c_exports.push(zed_zir::ZirCExport {
         func: f_cal,
-        symbol: i.intern("c_cal"),
-        header_only: false,
-        abi_sig: None,
+        c_symbol: "c_cal".to_owned(),
+        zed_name: "cal".to_owned(),
+        arena_mode: false,
     });
-    m5.linalg_tags.push(zed_zir::LinalgTag {
+    m5.linalg_tags.push(zed_zir::ZirLinalgTag {
         func: f_cal,
-        op: zed_zir::LinalgOpKind::MatMul,
+        op: zed_zir::ZirLinalgOp::MatmulDense {
+            m: None,
+            k: None,
+            n: None,
+            swizzle: None,
+        },
+        layout: None,
+        dim_mismatch_atom: i.intern("dimensionMismatch"),
+        singular_atom: i.intern("singularMatrix"),
     });
-    m5.ad_sites.push(zed_zir::AdSite {
+    m5.ad_sites.push(zed_zir::ZirAdSite {
         func: f_cal,
         primal_func: f_ent,
-        mode: zed_zir::AdMode::ForwardJvp,
-        param_index: 0,
-        order: 1,
-        checkpoint_steps: None,
+        kind: zed_zir::ZirAdKind::Jvp,
+        axis: 0,
+        use_reals: false,
+        kinks_zero: false,
+        checkpoints: None,
+        steps: None,
+        lowered: true,
     });
-    let plan5 = analyze_contify_sccs(&m5);
-    assert!(plan5.groups.is_empty());
+    let plan5 = analyze_contify_sccs(&m5, &ContifySccConfig::default());
+    assert!(plan5.is_empty());
 }
