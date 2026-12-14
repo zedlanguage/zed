@@ -85,5 +85,27 @@ fn subdag_pass_handles_empty_missing_and_cryptosafe_candidates()
     bf.set_region_results(rf, &[fm2])?;
     let mf = bf.finish();
     let _ = run_subdag_pass(&mf, &[(fidf, false)], &cfg, &it, &mut acc)?;
+    // Cover ExtractedNode::AcMulti op counting + validate_module error `?` on spliced module.
+    let mut bac = ModuleBuilder::new();
+    let fi_ac = EdgeFact::typed(ZirType::Int);
+    let (fid_ac, r_ac, p_ac) = bac.begin_function(
+        it.intern("ac_sub"),
+        &[
+            ParamSpec::new(fi_ac.clone()),
+            ParamSpec::new(fi_ac.clone()),
+            ParamSpec::new(fi_ac.clone()),
+        ],
+        true,
+        sp,
+    )?;
+    bac.set_entry(fid_ac);
+    let (_, a1) = bac.emit_prim(r_ac, PrimOp::Add, &[p_ac[0], p_ac[1]], fi_ac.clone(), sp)?;
+    let (_, a2) = bac.emit_prim(r_ac, PrimOp::Add, &[a1, p_ac[2]], fi_ac, sp)?;
+    bac.set_region_results(r_ac, &[a2])?;
+    let mac = bac.finish();
+    assert!(run_subdag_pass(&mac, &[(fid_ac, false)], &cfg, &it, &mut acc)?.is_none());
+    let mut m_bad = m.clone();
+    m_bad.node_spans.push(sp);
+    assert!(run_subdag_pass(&m_bad, &[(fid, false)], &cfg, &it, &mut acc).is_err());
     Ok(())
 }

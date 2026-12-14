@@ -1167,8 +1167,10 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
     let mut bad_var = rsds[0].clone();
     bad_var.var_values = vec![ValueId(99_999)];
     assert!(lower_pure_subdag_to_egraph(&mr, &bad_var, &mut EGraph::new(), false).is_err());
-    let mut lim = zed_opt::EGraphLimits::default();
-    lim.max_nodes = 1;
+    let mut lim = zed_opt::EGraphLimits {
+        max_nodes: 1,
+        ..zed_opt::EGraphLimits::default()
+    };
     let mut eg_lim1 = EGraph::with_capacity(4, lim)?;
     assert!(lower_pure_subdag_to_egraph(&mr, &rsds[0], &mut eg_lim1, false).is_err());
     lim.max_nodes = 3;
@@ -1177,8 +1179,10 @@ fn subdag_extraction_lowering_and_splicing_cover_edge_and_error_paths() -> TestR
     lim.max_nodes = 2;
     let mut eg_lim2 = EGraph::with_capacity(4, lim)?;
     assert!(lower_pure_subdag_to_egraph(&msub, &ssds[0], &mut eg_lim2, false).is_err());
-    let mut lim_ac = zed_opt::EGraphLimits::default();
-    lim_ac.max_ac_arity = 2;
+    let lim_ac = zed_opt::EGraphLimits {
+        max_ac_arity: 2,
+        ..zed_opt::EGraphLimits::default()
+    };
     let mut eg_ac = EGraph::with_capacity(8, lim_ac)?;
     assert!(lower_pure_subdag_to_egraph(&mr, &rsds[0], &mut eg_ac, false).is_err());
     let mut bbad = ModuleBuilder::new();
