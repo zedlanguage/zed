@@ -217,11 +217,13 @@ local step_const_frame(
     #empty -> err_check("internal const eval underflow"),
     (v1, b) -> match v1.pop() {
       #empty -> err_check("internal const eval underflow"),
-      (v2, a) -> if (nm == "shl" || nm == "shr") && (b < 0 || b >= 64) {
-        err_check("shift width out of 0..64 range in top-level constant")
+      (v2, a) -> if nm == "shl" || nm == "shr" {
+        if b < 0 || b >= 64 { err_check("shift width out of 0..64 range in top-level constant") } else {
+          res = if nm == "shl" then shl(a, b) else shr(a, b);
+          m with { vs = v2.push(res) }
+        }
       } else {
-        res = if nm == "bitOr" then bitOr(a, b) else if nm == "bitAnd" then bitAnd(a, b) else if nm
-          == "bitXor" then bitXor(a, b) else if nm == "shl" then shl(a, b) else shr(a, b);
+        res = if nm == "bitOr" then bitOr(a, b) else if nm == "bitAnd" then bitAnd(a, b) else bitXor(a, b);
         m with { vs = v2.push(res) }
       },
     },

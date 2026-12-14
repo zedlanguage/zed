@@ -21,7 +21,7 @@ Compiled executables are **never** committed to Git history. The trust chain is 
 ### Prerequisites
 
 - **Rust toolchain:** The exact channel pinned in `rust-toolchain.toml` (`nightly-2026-11-18` with `rustfmt`, `clippy`, and `llvm-tools`).
-- **Linux linker tools (Linux hosts):** `lld` and a C99 compiler (`cc`) for linking the minimal 945-line pure-C99 bootstrap runtime shim (`zed/selfhost/stage1_driver/rt_shim.c`).
+- **Linux linker tools (Linux hosts):** `lld` and a C99 compiler (`cc`) for linking the minimal pure-C99 bootstrap runtime shim (`zed/selfhost/stage1_driver/rt_shim.c`).
 - **WASI validation tools (for `wasm32-wasi` verification):** `wabt` (`wasm-validate`) and `wasmtime`.
 - **Optional formal-proof & digest tools:** `lean` (Lean 4 for `--trust=0` proof kernel verification) and `b3sum` (BLAKE3-256).
 
@@ -152,7 +152,54 @@ cargo test --profile bench-test --all-features -p zed-driver \
 
 ---
 
-## 5. Cross-Compile and Verify All 7 Distribution Targets
+## 5. Rebuilding `zedc` from Source Post-Rust-Retirement (Zero Rust Toolchain)
+
+Once the Rust genesis host crate (`crates/`) is retired from `main`, contributors and packagers rebuild `zedc` directly from pure-Zed source with **zero Rust toolchain** using either an existing native `zedc` binary or the portable `wasm32-wasi` release artifact:
+
+### Path A: Self-Rebuild from an Existing Native `zedc` Binary
+
+```bash
+git clone https://github.com/ZedPL/zedc.git
+cd zedc
+mkdir -p build/rebuild
+
+# 1. Compile the pure-Zed compiler from source using your installed `zedc`
+env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 \
+  zedc emit-obj zed/selfhost/stage1_driver/main.zed build/rebuild/zedc_next.o
+
+cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
+  build/rebuild/zedc_next.o zed/selfhost/stage1_driver/rt_shim.c \
+  -lm -o build/rebuild/zedc_next
+
+# 2. Verify bit-identical self-compilation fixpoint (`zedc_next == zedc_verify`)
+env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 \
+  ./build/rebuild/zedc_next emit-obj zed/selfhost/stage1_driver/main.zed build/rebuild/zedc_verify.o
+
+cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
+  build/rebuild/zedc_verify.o zed/selfhost/stage1_driver/rt_shim.c \
+  -lm -o build/rebuild/zedc_verify
+
+cmp -s build/rebuild/zedc_next.o build/rebuild/zedc_verify.o
+cmp -s build/rebuild/zedc_next   build/rebuild/zedc_verify
+sha256sum build/rebuild/zedc_next build/rebuild/zedc_verify
+```
+
+### Path B: Architecture-Independent Bootstrap via `zedc-wasm32-wasi.wasm`
+
+On a new OS or CPU architecture without a native `zedc` binary, verify `zedc-wasm32-wasi.wasm` against `SHA256SUMS.txt` and run it under `wasmtime` to emit the first native object file, then complete the native fixpoint step above:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+wasm-validate zedc-wasm32-wasi.wasm
+wasmtime run --dir=. zedc-wasm32-wasi.wasm emit-obj \
+  zed/selfhost/stage1_driver/main.zed build/rebuild/zedc_from_wasi.o
+```
+
+For an independent from-scratch audit back to Rust source, check out the immutable `rust-bootstrap-v0.1` tag (`96d04e55267b5d28ba0c5eeb716d9fdf40fb6660`) and follow §§1–4 above.
+
+---
+
+## 6. Cross-Compile and Verify All 7 Distribution Targets
 
 Zed builds **7 distribution targets** — 6 native OS/architecture platforms plus portable `wasm32-wasi` — with built-in pure-Zed linkers (`zed/backend/link/`) requiring zero external platform SDKs (no Xcode SDK, no Windows SDK, no `link.exe`, no `wasm-ld`):
 
@@ -205,7 +252,7 @@ Because `--target <target_id>` constructs a pure `S0` `TargetSpec` containing ze
 
 ---
 
-## 6. Run the Pure-Zed Selfhost Verification Suite
+## 7. Run the Pure-Zed Selfhost Verification Suite
 
 Zed ships a **15-part, 94-module pure-Zed verification suite** plus a **9-module selfhost benchmark suite** (103 modules total, `PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
 
@@ -268,7 +315,7 @@ echo "Passed all $ran pure-Zed selfhost verification and benchmark modules."
 
 ---
 
-## 7. Hardware-PMU WASI vs. Native Verification (Optional)
+## 8. Hardware-PMU WASI vs. Native Verification (Optional)
 
 To reproduce the pinned single-core bare-metal `RetiredInstructions` benchmark comparing native stripped AOT ELF against WASI Preview 1 (`wasmtime`):
 

@@ -71,7 +71,7 @@
       "prompt": "Set `celsius` to 20 and `warming` to 80 to reach the boiling point of water.",
       "hint": "20 °C + 80 K = 100 °C, which is exactly 373.15 K.",
       "mode": "executable",
-      "tryCode": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 80;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 25 °C is 298.15 K.\n  warmed.to(\"K\")\n};",
+      "tryCode": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 80;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 100 °C is 373.15 K.\n  warmed.to(\"K\")\n};",
       "expectedOutput": "f64:0x4077526666666666"
     },
     {
