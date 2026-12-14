@@ -28,8 +28,11 @@ pub(super) fn push_rule_call<'a>(
         };
         return;
     }
-    p.memo
-        .insert(rule_idx, eff_start, rule.is_lr, MemoEntry::Active);
+    if rule.is_lr {
+        p.memo.insert_active(rule_idx, eff_start, MemoEntry::Active);
+    } else {
+        p.memo.insert(rule_idx, eff_start, false, MemoEntry::Active);
+    }
     let next_phrase = match rule.kind {
         RtRuleKind::StructPhrase => true,
         RtRuleKind::Token | RtRuleKind::StructBinary => false,
@@ -301,7 +304,7 @@ fn resume_rule<'a>(
         {
             p.memo.bump_lr_gen(start);
             p.memo
-                .insert(rule_idx, start, true, MemoEntry::Done(Some(m)));
+                .insert_active(rule_idx, start, MemoEntry::Done(Some(m)));
             let next_phrase = match rule.kind {
                 RtRuleKind::StructPhrase => true,
                 RtRuleKind::Token | RtRuleKind::StructBinary => false,
@@ -319,6 +322,7 @@ fn resume_rule<'a>(
             return;
         }
         let final_res = if lr_seeded { lr_best } else { None };
+        p.memo.bump_lr_gen(start);
         p.memo
             .insert(rule_idx, start, true, MemoEntry::Done(final_res));
         *phrase = prev_phrase;

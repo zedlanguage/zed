@@ -139,6 +139,7 @@ impl ValArena {
 }
 
 const IMMORTAL_GEN: u32 = u32::MAX;
+const ACTIVE_GEN: u32 = u32::MAX - 1;
 
 #[derive(Clone, Copy)]
 struct MemoSlot {
@@ -191,7 +192,7 @@ impl RtMemoTable {
     pub(super) fn bump_lr_gen(&mut self, pos: usize) {
         if let Some(g) = self.lr_gen.get_mut(pos) {
             let next = g.wrapping_add(1);
-            *g = if next == IMMORTAL_GEN { 0 } else { next };
+            *g = if next >= ACTIVE_GEN { 0 } else { next };
         }
     }
 
@@ -205,13 +206,23 @@ impl RtMemoTable {
                 return None;
             }
             if slot.rule_plus1 == rp1 && slot.pos == pos {
-                if slot.gen_tag == IMMORTAL_GEN || slot.gen_tag == cur_gen {
+                if slot.gen_tag == IMMORTAL_GEN
+                    || slot.gen_tag == ACTIVE_GEN
+                    || slot.gen_tag == cur_gen
+                {
                     return Some(slot.entry);
                 }
                 return None;
             }
             idx = (idx + 1) & self.mask;
         }
+    }
+
+    pub(super) fn insert_active(&mut self, rule_idx: u32, pos: usize, entry: MemoEntry) {
+        if (self.occupied + 1) * 10 >= self.slots.len() * 7 {
+            self.grow();
+        }
+        self.insert_raw(rule_idx.saturating_add(1), pos, ACTIVE_GEN, entry);
     }
 
     pub(super) fn insert(&mut self, rule_idx: u32, pos: usize, is_lr: bool, entry: MemoEntry) {
@@ -257,6 +268,7 @@ impl RtMemoTable {
         for slot in old_slots {
             if slot.rule_plus1 != 0 {
                 let valid = slot.gen_tag == IMMORTAL_GEN
+                    || slot.gen_tag == ACTIVE_GEN
                     || self.lr_gen.get(slot.pos).copied() == Some(slot.gen_tag);
                 if valid {
                     self.insert_raw(slot.rule_plus1, slot.pos, slot.gen_tag, slot.entry);

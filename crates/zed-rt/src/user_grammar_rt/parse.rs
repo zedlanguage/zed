@@ -322,4 +322,67 @@ mod tests {
             RtGrammarOutcome::SyntaxError(_)
         ));
     }
+
+    #[test]
+    fn nested_precedence_left_recursion_preserves_outer_seed() {
+        // Expr (is_lr=true) -> Expr "+" Term | Term
+        // Term (is_lr=true) -> Term "*" Num  | Num
+        // Num  (is_lr=false) -> Digit+
+        let exprs = vec![
+            RtGExpr::RuleRef(0),                                            // 0: Expr
+            RtGExpr::RuleRef(1),                                            // 1: Term
+            RtGExpr::RuleRef(2),                                            // 2: Num
+            RtGExpr::Literal("+".to_owned()),                               // 3: "+"
+            RtGExpr::Literal("*".to_owned()),                               // 4: "*"
+            item_expr(Some(10), 0, RtRepeatKind::Once),                     // 5: lhs:Expr
+            item_expr(None, 3, RtRepeatKind::Once),                         // 6: "+"
+            item_expr(Some(20), 1, RtRepeatKind::Once),                     // 7: rhs:Term
+            RtGExpr::Seq { start: 0, len: 3 },                              // 8: Expr "+" Term
+            RtGExpr::Choice { start: 3, len: 2 },                           // 9: Expr root
+            item_expr(Some(10), 1, RtRepeatKind::Once),                     // 10: lhs:Term
+            item_expr(None, 4, RtRepeatKind::Once),                         // 11: "*"
+            item_expr(Some(20), 2, RtRepeatKind::Once),                     // 12: rhs:Num
+            RtGExpr::Seq { start: 5, len: 3 },                              // 13: Term "*" Num
+            RtGExpr::Choice { start: 8, len: 2 },                           // 14: Term root
+            RtGExpr::CharClass(crate::user_grammar_rt::RtCharClass::Digit), // 15
+            item_expr(None, 15, RtRepeatKind::OneOrMore),                   // 16: Digit+
+        ];
+        let prog = RtGrammarProgram {
+            mode: RtGrammarMode::Text,
+            syntax_error_sym: 1,
+            pos_sym: 2,
+            expected_sym: 3,
+            none_sym: 4,
+            rules: vec![
+                RtGrammarRule {
+                    name: "Expr".to_owned(),
+                    kind: RtRuleKind::StructPhrase,
+                    is_lr: true,
+                    root_expr: 9,
+                    field_syms: vec![10, 20],
+                },
+                RtGrammarRule {
+                    name: "Term".to_owned(),
+                    kind: RtRuleKind::StructPhrase,
+                    is_lr: true,
+                    root_expr: 14,
+                    field_syms: vec![10, 20],
+                },
+                RtGrammarRule {
+                    name: "Num".to_owned(),
+                    kind: RtRuleKind::Token,
+                    is_lr: false,
+                    root_expr: 16,
+                    field_syms: Vec::new(),
+                },
+            ],
+            exprs,
+            children: vec![5, 6, 7, 8, 1, 10, 11, 12, 13, 2],
+            tags: Vec::new(),
+        };
+        assert!(matches!(
+            parse_text_impl(&prog, 0, "1 * 2 * 3 + 4 * 5 + 6"),
+            RtGrammarOutcome::Ok(_)
+        ));
+    }
 }
