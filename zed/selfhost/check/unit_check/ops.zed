@@ -34,7 +34,7 @@ import domains.units.expand.{expand_vec_to_base};
 
 import domains.units.ext_intern.{StringInterner};
 
-import domains.units.ext_rat.{rat_is_one};
+import domains.units.ext_rat.{rat_is_one, rat_neg};
 
 import domains.units.ops.{check_unit_op};
 
@@ -52,7 +52,7 @@ import domains.units_affine.log_ops.{LogUnitOp, check_log_op};
 
 import domains.units_affine.point_ops.{AffinePointOp, check_point_op};
 
-import domains.units_affine.types.{NumericKind, opt_unit_none};
+import domains.units_affine.types.{cval_from_f32_bits, cval_from_f64_bits, NumericKind, opt_unit_none};
 
 import span.types.{Span};
 
@@ -133,6 +133,9 @@ local check_unitless_unary(env: UnitCheckEnv, op: UnaryUnitOp, arg: QuantityType
   | #err(DiagDoc) = match op {
   #neg -> match arg.const_val {
     #int(n) -> #ok(qty_unitless_const(#int(0 - n))),
+    #rat(r) -> #ok(qty_unitless_const(#rat(rat_neg(r)))),
+    #f64(f) -> #ok(qty_unitless_const(cval_from_f64_bits(bitXor(f.bits, 9223372036854775808)))),
+    #f32(f) -> #ok(qty_unitless_const(cval_from_f32_bits(bitXor(f.bits, 2147483648)))),
     _ -> #ok(qty_unitless(arg.numeric)),
   },
   #invTrig -> #ok(qty_strict(arg.numeric, unit_axis(env.prelude.radian, #none), #derived)),

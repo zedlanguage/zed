@@ -355,6 +355,7 @@ fn push_control_and_call_children(expr: &Expr, out: &mut Vec<ExprId>) {
             }
             out.push(*body);
         }
+        Expr::Remap(r) => r.for_each_child_expr(|c| out.push(c)),
         _ => {}
     }
 }

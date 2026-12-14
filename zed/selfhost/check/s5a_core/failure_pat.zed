@@ -15,11 +15,13 @@ import syntax.ast.{AstArena, arena_pat};
 
 import syntax.ast.ids.{PatId};
 
+import syntax.ast.ty_pat.{PatField};
+
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
 import types.arena_ops.{ty_union};
 
-import types.union_project.{project_tuple_elem};
+import types.union_project.{project_record_field, project_tuple_elem};
 
 /// Extracts the union of all payload types carried by `#target(...)` inside [ty].
 failure_extract_payload_for_tag(arena: TypeArena, ty: TypeId, target: SymId) -> (TypeArena, TypeId) {
@@ -118,7 +120,7 @@ local step_bind_pat(
       };
       (sub.a, sub.w)
     };
-    (env with { arena = ar2 }, w1)
+    bind_atom_fields(env with { arena = ar2 }, pay_ty, ap.fields, w1)
   },
   #or(items) -> (
     env,
@@ -137,6 +139,39 @@ local step_bind_pat(
   ),
   _ -> (env, srest),
 };
+
+/// Binds named fields (including punned fields) of an atom pattern against [pay_ty].
+local bind_atom_fields(env: TypeEnv, pay_ty: TypeId, fields: [PatField], work: [(PatId, TypeId)]) -> (
+  TypeEnv,
+  [(PatId, TypeId)],
+) {
+  fsub = loop i {
+    initial .e = env;
+    initial .w = work;
+    while i < fields.len;
+    idx = fields.len - 1 - i;
+    (e', w') = match fields[idx] {
+      #outOfBounds -> (e, w),
+      f -> {
+        proj = project_record_field(e.arena, pay_ty.raw, f.name.raw);
+        e1 = e with { arena = proj.arena };
+        fty = TypeId(raw: proj.id);
+        match f.pat {
+          #none -> {
+            bk = (f.name.raw, f.span.file.raw, f.span.start.raw, f.span.end.raw);
+            e2 = match e1.binder_defs.get(bk) {
+              #notFound -> e1,
+              def_id -> type_env_bind_scope_sym(type_env_set_def_type(e1, def_id, fty), f.name, def_id),
+            };
+            (e2, w)
+          },
+          sub_pid -> (e1, w.push((sub_pid, fty))),
+        }
+      },
+    };
+  };
+  (fsub.e, fsub.w)
+}
 
 /// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
 local push_fp_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {

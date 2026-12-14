@@ -21,7 +21,11 @@ import check.elab.lower_local_decl.indexed_dense_ops.{emit_axis_len, emit_dummy_
 
 import check.elab.lower_local_decl.indexed_dense_plan.{DenseAxisPlan, DenseFamilyPlan, dense_2d_total_max};
 
-import check.elab.lower_local_decl.indexed_dense_read.{DenseFamilyEntry, finish_dense_family_read};
+import check.elab.lower_local_decl.indexed_dense_read.{
+  DenseFamilyEntry,
+  DenseReadMode,
+  finish_dense_family_read,
+};
 
 import check.elab.lower_local_decl.indexed_dense_ring.{Ring2Build, allocate_ring2_buffers};
 
@@ -89,6 +93,27 @@ allocate_dense_family_storage(
   },
 };
 
+/// Selects the [DenseReadMode] and primary index key for a non-post-scalar [DenseFamilyEntry].
+local select_dense_read_mode(entry: DenseFamilyEntry, k0: ValueId, k1: ValueId) -> (
+  DenseReadMode,
+  ValueId,
+) = match entry {
+  #recFlat1D(buf, lo0, hi0_max) -> (#direct1D(buf, lo0, hi0_max), k0),
+  #postFlat1D(buf, lo0, hi0_v, hi0_max) -> (#checked1D(buf, lo0, hi0_v, hi0_max), k0),
+  #recFlat2D(buf, lo0, lo1, stride_v, total_max) -> (#direct2D(buf, lo0, lo1, stride_v, total_max), k0),
+  #postFlat2D(buf, lo0, hi0_v, lo1, hi1_v, stride_v, total_max) -> (
+    #checked2D(buf, lo0, hi0_v, lo1, hi1_v, stride_v, total_max),
+    k0,
+  ),
+  #recRing2(_, prev_row, _, lo1, hi1_max) -> (#direct1D(prev_row, lo1, hi1_max), k1),
+  #postRing2(_, _, _, _, lo1, _, hi1_v, hi1_max, final_row, _) -> (
+    #checked1D(final_row, lo1, hi1_v, hi1_max),
+    k1,
+  ),
+  #recScalarRing1D(_, regs) -> (#value(regs[0] else #outOfBounds -> k0), k0),
+  #postScalarRing1D(_, _, _, last, _) -> (#value(last), k0),
+};
+
 /// Reads element `(k0, k1)` from a materialized [DenseFamilyEntry] in [reg].
 read_dense_family_entry(
   ctx: ZirLowerer,
@@ -100,70 +125,6 @@ read_dense_family_entry(
   fact: EdgeFact,
   span: Span,
 ) -> (ZirLowerer, ValueId) = match entry {
-  #recFlat1D(buf, lo0, hi0_max) -> finish_dense_family_read(
-    ctx,
-    reg,
-    #direct1D(buf, lo0, hi0_max),
-    k0,
-    k1,
-    not_found_sym,
-    fact,
-    span,
-  ),
-  #postFlat1D(buf, lo0, hi0_v, hi0_max) -> finish_dense_family_read(
-    ctx,
-    reg,
-    #checked1D(buf, lo0, hi0_v, hi0_max),
-    k0,
-    k1,
-    not_found_sym,
-    fact,
-    span,
-  ),
-  #recFlat2D(buf, lo0, lo1, stride_v, total_max) -> finish_dense_family_read(
-    ctx,
-    reg,
-    #direct2D(buf, lo0, lo1, stride_v, total_max),
-    k0,
-    k1,
-    not_found_sym,
-    fact,
-    span,
-  ),
-  #postFlat2D(buf, lo0, hi0_v, lo1, hi1_v, stride_v, total_max) -> finish_dense_family_read(
-    ctx,
-    reg,
-    #checked2D(buf, lo0, hi0_v, lo1, hi1_v, stride_v, total_max),
-    k0,
-    k1,
-    not_found_sym,
-    fact,
-    span,
-  ),
-  #recRing2(_, prev_row, _, lo1, hi1_max) -> finish_dense_family_read(
-    ctx,
-    reg,
-    #direct1D(prev_row, lo1, hi1_max),
-    k1,
-    k1,
-    not_found_sym,
-    fact,
-    span,
-  ),
-  #postRing2(_, _, _, _, lo1, _, hi1_v, hi1_max, final_row, _) -> finish_dense_family_read(
-    ctx,
-    reg,
-    #checked1D(final_row, lo1, hi1_v, hi1_max),
-    k1,
-    k1,
-    not_found_sym,
-    fact,
-    span,
-  ),
-  #recScalarRing1D(_, regs) -> {
-    v = regs[0] else #outOfBounds -> k0;
-    finish_dense_family_read(ctx, reg, #value(v), k0, k1, not_found_sym, fact, span)
-  },
   #postScalarRing1D(_, hi_v, main_lo, last, bases) -> emit_scalar_ring_post_read(
     ctx,
     reg,
@@ -175,4 +136,8 @@ read_dense_family_entry(
     fact,
     span,
   ),
+  _ -> {
+    (mode, key0) = select_dense_read_mode(entry, k0, k1);
+    finish_dense_family_read(ctx, reg, mode, key0, k1, not_found_sym, fact, span)
+  },
 };

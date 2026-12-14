@@ -136,9 +136,15 @@ fn check_unitless_unary(
 ) -> Result<QuantityType, Box<DiagDoc>> {
     let numeric = arg.numeric;
     if matches!(op, UnaryUnitOp::Neg)
-        && let Some(ConstNumericVal::Int(n)) = &arg.const_val
+        && let Some(cval) = &arg.const_val
     {
-        return Ok(QuantityType::unitless_const(ConstNumericVal::Int(n.neg())));
+        let neg = match cval {
+            ConstNumericVal::Int(n) => ConstNumericVal::Int(n.neg()),
+            ConstNumericVal::Rat(r) => ConstNumericVal::Rat(r.neg()),
+            ConstNumericVal::F64(f) => ConstNumericVal::from_f64(-f.get()),
+            ConstNumericVal::F32(f) => ConstNumericVal::from_f32(-f.get()),
+        };
+        return Ok(QuantityType::unitless_const(neg));
     }
     if matches!(op, UnaryUnitOp::InvTrig) {
         let rad = Unit::axis(env.prelude_ids().radian, None);

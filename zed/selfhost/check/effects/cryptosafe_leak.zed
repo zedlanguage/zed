@@ -67,8 +67,10 @@ local collect_leaks(
             initial .oo = out;
             while j < blk.stmts.len;
             sid = blk.stmts[j] else #outOfBounds -> 0;
-            (mm', oo') = match arena_stmt(ast, sid) {
-              #while(cond) -> if !dead_is_branch_dead(dead, cond) {
+            cond_opt = match arena_stmt(ast, sid) { #while(c) -> c, #until(c) -> c, _ -> #none };
+            (mm', oo') = match cond_opt {
+              #none -> (mm, oo),
+              cond -> if !dead_is_branch_dead(dead, cond) {
                 dep = expr_depends_on_secret(ast, resolved, scan, cond, mm);
                 oo1 = if dep.depends {
                   sp = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), s -> s };
@@ -83,7 +85,6 @@ local collect_leaks(
                 } else { oo };
                 (dep.memo, oo1)
               } else { (mm, oo) },
-              _ -> (mm, oo),
             };
           };
           (sub.mm, sub.oo)

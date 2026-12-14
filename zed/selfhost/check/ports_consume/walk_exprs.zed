@@ -12,6 +12,8 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{DeclId, ExprId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 /// Returns the first named symbol in [targets], or `#none`.
 first_bind_sym(targets: [BindTarget]) -> SymId | #none = loop i {
   initial .found: SymId | #none = #none;
@@ -185,6 +187,7 @@ local push_ctrl_subexprs(ast: AstArena, eid: ExprId, out: [(ExprId, SymId | #non
       i' = i - 1;
     }.acc
   },
+  #remap(r) -> push_id_list_rev(remap_child_exprs(r), out),
   _ -> out,
 };
 
