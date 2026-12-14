@@ -225,8 +225,11 @@ local scan_block_stmts_effect(b: TaintBuilder, stmts: [StmtId], m0: bool, br0: b
       #return(_) -> {
         m' = true;
       },
-      #bind(bd) -> if targets_have_prime(b, bd.targets) {
-        m' = true;
+      #bind(bd) -> {
+        if targets_have_prime(b, bd.targets) {
+          m' = true;
+        };
+        stk' = stk.push(bd.value);
       },
       #push(p) -> if path_has_prime(b, p.target.path) {
         m' = true;
@@ -237,8 +240,11 @@ local scan_block_stmts_effect(b: TaintBuilder, stmts: [StmtId], m0: bool, br0: b
       #decl(did) -> {
         inner = unwrap_decl_id(b.ast, did);
         match arena_decl(b.ast, inner) {
-          #bind(bd) -> if targets_have_prime(b, bd.targets) {
-            m' = true;
+          #bind(bd) -> {
+            if targets_have_prime(b, bd.targets) {
+              m' = true;
+            };
+            stk' = stk.push(bd.value);
           },
           #push(p) -> if path_has_prime(b, p.target.path) {
             m' = true;

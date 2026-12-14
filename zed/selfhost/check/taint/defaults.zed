@@ -222,7 +222,7 @@ stmt_block_taint(
   #initial(ini) -> if no_tail then live_expr_val(b, ini.value, expr_vals) else taint_val_clean(),
   #bind(bd) -> if !bd.is_local && no_tail || targets_have_prime(b, bd.targets) {
     live_expr_val(b, bd.value, expr_vals)
-  } else { taint_val_clean() },
+  } else { eval_expr_stmt_block_taint(b, bd.value, expr_vals) },
   #push(p) -> if path_has_prime(b, p.target.path) {
     eval_push_target_taint(b, p.target, p.value, expr_vals)
   } else { taint_val_clean() },
@@ -232,7 +232,7 @@ stmt_block_taint(
     match arena_decl(b.ast, inner) {
       #bind(bd) -> if !bd.is_local && no_tail || targets_have_prime(b, bd.targets) {
         live_expr_val(b, bd.value, expr_vals)
-      } else { taint_val_clean() },
+      } else { eval_expr_stmt_block_taint(b, bd.value, expr_vals) },
       #push(p) -> if path_has_prime(b, p.target.path) {
         eval_push_target_taint(b, p.target, p.value, expr_vals)
       } else { taint_val_clean() },

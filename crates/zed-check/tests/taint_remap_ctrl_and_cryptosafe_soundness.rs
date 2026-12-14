@@ -149,7 +149,8 @@ tainted_key_domain_remap(tk: int with taint(#untrusted)) -> Map(int, Utf8String)
 tainted_display_map_domain(tk: int with taint(#untrusted)) -> Map(int, Utf8String) =
     { tk -> "SELECT 1" };
 
-tainted_reducer(a: Utf8String, b: Utf8String) -> Utf8String with taint(#untrusted) = a;
+@taint(#untrusted)
+tainted_reducer(a: Utf8String, b: Utf8String) -> Utf8String = a;
 
 remap_via_tainted_reducer(m: Map(int, Utf8String)) -> Map(int, Utf8String) =
     (m as k -> v into (k mod 2) -> v >< tainted_reducer) else #empty -> m;

@@ -451,7 +451,7 @@ impl<'a> TaintBuilder<'a> {
                 targets,
                 value,
                 ..
-            }) if (!*local && no_tail) || self.targets_have_prime(targets) => get(*value),
+            }) => self.bind_stmt_block_taint(*local, no_tail, targets, *value, expr_vals),
             Some(Stmt::Push { target, value }) if self.path_has_prime(&target.path) => {
                 self.eval_push_target_taint(target, *value, expr_vals)
             }
@@ -466,7 +466,7 @@ impl<'a> TaintBuilder<'a> {
                         targets,
                         value,
                         ..
-                    }) if (!*local && no_tail) || self.targets_have_prime(targets) => get(*value),
+                    }) => self.bind_stmt_block_taint(*local, no_tail, targets, *value, expr_vals),
                     Some(Decl::Push { target, value }) if self.path_has_prime(&target.path) => {
                         self.eval_push_target_taint(target, *value, expr_vals)
                     }
@@ -478,20 +478,18 @@ impl<'a> TaintBuilder<'a> {
         }
     }
 
-    fn eval_expr_stmt_block_taint(
+    fn bind_stmt_block_taint(
         &self,
-        e: ExprId,
+        local: bool,
+        no_tail: bool,
+        targets: &[BindTarget],
+        value: ExprId,
         expr_vals: &DenseMap<u32, TaintVal>,
     ) -> TaintVal {
-        let (mutates_or_returns, breaks_loop) = self.expr_block_stmt_effect(e);
-        if breaks_loop {
-            let mut ev = self.live_val(e, expr_vals);
-            ev.domain = ev.domain.join(ev.val);
-            ev
-        } else if mutates_or_returns {
-            self.live_val(e, expr_vals)
+        if (!local && no_tail) || self.targets_have_prime(targets) {
+            self.live_val(value, expr_vals)
         } else {
-            TaintVal::CLEAN
+            self.eval_expr_stmt_block_taint(value, expr_vals)
         }
     }
 }

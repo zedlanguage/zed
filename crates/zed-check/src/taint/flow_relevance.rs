@@ -354,6 +354,23 @@ impl<'a> TaintBuilder<'a> {
         (mutates_or_returns, breaks_loop)
     }
 
+    pub(super) fn eval_expr_stmt_block_taint(
+        &self,
+        e: ExprId,
+        expr_vals: &DenseMap<u32, TaintVal>,
+    ) -> TaintVal {
+        let (mutates_or_returns, breaks_loop) = self.expr_block_stmt_effect(e);
+        if breaks_loop {
+            let mut ev = self.live_val(e, expr_vals);
+            ev.domain = ev.domain.join(ev.val);
+            ev
+        } else if mutates_or_returns {
+            self.live_val(e, expr_vals)
+        } else {
+            TaintVal::CLEAN
+        }
+    }
+
     fn scan_block_stmts_effect(
         &self,
         stmts: &[StmtId],
@@ -365,8 +382,11 @@ impl<'a> TaintBuilder<'a> {
             match self.ast.stmt(sid) {
                 Some(Stmt::Break) => *breaks_loop = true,
                 Some(Stmt::Return(_)) => *mutates_or_returns = true,
-                Some(Stmt::Bind { targets, .. }) if self.targets_have_prime(targets) => {
-                    *mutates_or_returns = true;
+                Some(Stmt::Bind { targets, value, .. }) => {
+                    if self.targets_have_prime(targets) {
+                        *mutates_or_returns = true;
+                    }
+                    stack.push(*value);
                 }
                 Some(Stmt::Push { target, .. }) if self.path_has_prime(&target.path) => {
                     *mutates_or_returns = true;
@@ -377,8 +397,11 @@ impl<'a> TaintBuilder<'a> {
                         did = *decl;
                     }
                     match self.ast.decl(did) {
-                        Some(Decl::Bind { targets, .. }) if self.targets_have_prime(targets) => {
-                            *mutates_or_returns = true;
+                        Some(Decl::Bind { targets, value, .. }) => {
+                            if self.targets_have_prime(targets) {
+                                *mutates_or_returns = true;
+                            }
+                            stack.push(*value);
                         }
                         Some(Decl::Push { target, .. }) if self.path_has_prime(&target.path) => {
                             *mutates_or_returns = true;
