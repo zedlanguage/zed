@@ -77,8 +77,9 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
         )
         .expect("theta");
     b.set_region_results(r2, &[tout[1]]).expect("r2 res");
-    // Exercise live select_gamma (F32/F64/Unit/Atom), rejected Get/StrByteAt out_reprs,
-    // and hoisted mut-flat ArraySet inside ElseHandle.
+    // Exercise live select_gamma (F32/F64/Unit/Atom) with non-exported internal functions
+    // so params/results stay unboxed (SsaVal::Bool cond + UnboxedAtom/F32/F64/Unit outputs).
+    let other_atom = interner.intern("otherAtom");
     let reprs = [
         ("sel_f32", EdgeFact::typed(ZirType::F32)),
         ("sel_f64", EdgeFact::typed(ZirType::F64)),
@@ -91,20 +92,38 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
             .begin_function(
                 sn,
                 &[
-                    ParamSpec::new(bool_f.clone()),
+                    ParamSpec::new(idx_f.clone()),
                     ParamSpec::new(ff.clone()),
                     ParamSpec::new(ff.clone()),
                 ],
-                true,
+                false,
                 sp,
             )
             .expect("sel fn");
+        let (_, k5) = b
+            .emit_const(rn, ConstVal::Int(Int::from(5)), bounded(5, 5), sp)
+            .expect("k5");
+        let (_, cmp) = b
+            .emit_prim(rn, PrimOp::Lt, &[pn[0], k5], bool_f.clone(), sp)
+            .expect("cmp");
         let (bf, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bf");
-        b.set_region_results(bf, &[pn[1]]).expect("bf res");
         let (bt, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bt");
-        b.set_region_results(bt, &[pn[2]]).expect("bt res");
+        if name == "sel_atom" {
+            let af = EdgeFact::typed(ZirType::Atom(Some(oob)));
+            let (_, a1) = b
+                .emit_const(bf, ConstVal::Atom(oob), af.clone(), sp)
+                .expect("a1");
+            let (_, a2) = b
+                .emit_const(bt, ConstVal::Atom(other_atom), af, sp)
+                .expect("a2");
+            b.set_region_results(bf, &[a1]).expect("bf res");
+            b.set_region_results(bt, &[a2]).expect("bt res");
+        } else {
+            b.set_region_results(bf, &[pn[1]]).expect("bf res");
+            b.set_region_results(bt, &[pn[2]]).expect("bt res");
+        }
         let (_, gv) = b
-            .emit_gamma(rn, pn[0], &[], &[bf, bt], &[ff], sp)
+            .emit_gamma(rn, cmp, &[], &[bf, bt], &[ff], sp)
             .expect("sel_g");
         b.set_region_results(rn, &[gv[0]]).expect("rn res");
     }
@@ -201,11 +220,14 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
     let (_, r6, p6) = b
         .begin_function(
             s6,
-            &[ParamSpec::new(bool_f), ParamSpec::new(idx_f.clone())],
-            true,
+            &[ParamSpec::new(idx_f.clone()), ParamSpec::new(idx_f.clone())],
+            false,
             sp,
         )
         .expect("fn6");
+    let (_, cmp6) = b
+        .emit_prim(r6, PrimOp::Lt, &[p6[0], p6[1]], bool_f, sp)
+        .expect("cmp6");
     let (bf6, _) = b
         .create_region(RegionKind::GammaBranch, &[ParamSpec::new(idx_f.clone())])
         .expect("bf6");
@@ -233,7 +255,7 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
     let _ = cse1;
     b.set_region_results(bt6, &[cse2]).expect("bt6 res");
     let (_, g6) = b
-        .emit_gamma(r6, p6[0], &[p6[1]], &[bf6, bt6], &[bounded(0, 50)], sp)
+        .emit_gamma(r6, cmp6, &[p6[1]], &[bf6, bt6], &[bounded(0, 50)], sp)
         .expect("g6");
     b.set_region_results(r6, &[g6[0]]).expect("r6 res");
     compile_speed(b, atoms);
