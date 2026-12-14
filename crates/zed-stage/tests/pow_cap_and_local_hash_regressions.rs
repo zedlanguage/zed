@@ -15,7 +15,7 @@ use zed_intern::Interner;
 use zed_num::{DEFAULT_POW_MAX_BITS, Int};
 use zed_span::Span;
 use zed_stage::{
-    BtaSeeds, EquivConfig, EquivStatus, MixBudgetPolicy, MixConfig, MixResidualCache, StageError,
+    BtaSeeds, EquivConfig, MixBudgetPolicy, MixConfig, MixError, MixResidualCache, StageError,
     StageLimits, mix_module, verify_mix_equivalence,
 };
 use zed_zir::{
@@ -69,7 +69,7 @@ fn mix_pow_respects_default_pow_max_bits_and_preserves_tight_mem_refusal() -> Te
     // 2. `2 ** 16` (<= DEFAULT_POW_MAX_BITS) still folds cleanly to `65536`.
     let mut b_ok = ModuleBuilder::new();
     let fn_ok = interner.intern("pow_in_cap");
-    let (fid_ok, r_ok, _) = b_ok.begin_function(fn_ok, &[], true, sp)?;
+    let (_, r_ok, _) = b_ok.begin_function(fn_ok, &[], true, sp)?;
     let (_, b2) = b_ok.emit_const(r_ok, ConstVal::Int(Int::from(2)), int_fact(), sp)?;
     let (_, e16) = b_ok.emit_const(r_ok, ConstVal::Int(Int::from(16)), int_fact(), sp)?;
     let (_, pok) = b_ok.emit_prim(r_ok, PrimOp::Pow, &[b2, e16], int_fact(), sp)?;
@@ -87,13 +87,11 @@ fn mix_pow_respects_default_pow_max_bits_and_preserves_tight_mem_refusal() -> Te
     let eq = verify_mix_equivalence(
         &mod_ok,
         &out_ok.residual.residual_module,
-        fid_ok,
-        fid_ok,
-        &[[]],
+        Some("pow_in_cap"),
         &mut interner,
         EquivConfig::default(),
-    );
-    assert_eq!(eq, EquivStatus::Equivalent { checked_inputs: 1 });
+    )?;
+    assert!(!eq.func_proofs.is_empty());
 
     // 3. `2 ** 50_000` (<= DEFAULT_POW_MAX_BITS) under a tight 256-byte memory limit
     //    with `AbortOnLimit` still reports `MemoryLimitExceeded`.
@@ -110,7 +108,7 @@ fn mix_pow_respects_default_pow_max_bits_and_preserves_tight_mem_refusal() -> Te
             work_limit: 10_000,
             mem_limit_bytes: 256,
         },
-        policy: MixBudgetPolicy::AbortOnLimit,
+        budget_policy: MixBudgetPolicy::AbortOnLimit,
         ..MixConfig::default()
     };
     let res_mem = mix_module(
@@ -122,7 +120,7 @@ fn mix_pow_respects_default_pow_max_bits_and_preserves_tight_mem_refusal() -> Te
     );
     assert!(matches!(
         res_mem,
-        Err(StageError::MemoryLimitExceeded { .. })
+        Err(MixError::Stage(StageError::MemoryLimitExceeded { .. }))
     ));
     Ok(())
 }
@@ -176,8 +174,7 @@ fn mix_local_l2_disambiguates_same_named_callees_and_outer_captures() -> TestRes
     // Before fixing `hash_callee_identity`, `wrap_b__mix_0` collided in `local_l2` with `wrap_a__mix_0`
     // and miscompiled to `2*x + 22`!
     let entry_n = interner.intern("entry");
-    let (entry_fid, erid, _) =
-        b.begin_function(entry_n, &[ParamSpec::new(int_fact())], true, sp)?;
+    let (_, erid, _) = b.begin_function(entry_n, &[ParamSpec::new(int_fact())], true, sp)?;
     let (_, ex) = b.emit_load_param(erid, 0, int_fact(), sp)?;
     let (_, c1) = b.emit_const(erid, ConstVal::Int(Int::from(1)), int_fact(), sp)?;
     let (_, ra) = b.emit_apply(
@@ -212,27 +209,15 @@ fn mix_local_l2_disambiguates_same_named_callees_and_outer_captures() -> TestRes
     )?;
     validate_module(&out.residual.residual_module)?;
 
-    let res_entry = out
-        .residual
-        .base_func_map
-        .get(&entry_fid)
-        .copied()
-        .unwrap_or(entry_fid);
     let eq = verify_mix_equivalence(
         &src_mod,
         &out.residual.residual_module,
-        entry_fid,
-        res_entry,
-        &[
-            [ConstVal::Int(Int::from(5))],
-            [ConstVal::Int(Int::from(20))],
-        ],
+        Some("entry"),
         &mut interner,
         EquivConfig::default(),
-    );
-    assert_eq!(
-        eq,
-        EquivStatus::Equivalent { checked_inputs: 2 },
+    )?;
+    assert!(
+        !eq.func_proofs.is_empty(),
         "specialized wrappers calling distinct same-named callees must not collide in L2 dedup"
     );
 
@@ -254,7 +239,7 @@ fn mix_local_l2_disambiguates_same_named_callees_and_outer_captures() -> TestRes
         let (_, lp) = b_cap.emit_load_param(lrid, 0, int_fact(), sp)?;
         let (_, s) = b_cap.emit_prim(lrid, PrimOp::Add, &[lp, captured], int_fact(), sp)?;
         b_cap.set_region_results(lrid, &[s])?;
-        let (_, lv) = b_cap.emit_lambda(crid, lrid, 1, 1, int_fact(), sp)?;
+        let (_, lv) = b_cap.emit_lambda(crid, lrid, 1, 1, &[captured], int_fact(), sp)?;
         Ok((lrid, lv))
     };
     let (lr_a, lv_a) = make_lam(&mut b_cap, oa)?;

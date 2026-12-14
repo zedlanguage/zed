@@ -323,7 +323,6 @@ fn scan_expr_crypto(
                 },
             );
             expr_work.push((*body, cs_mask, Vec::new()));
-            return;
         }
         Expr::Block { stmts, tail } => {
             if let Some(t) = tail {
@@ -334,7 +333,6 @@ fn scan_expr_crypto(
                     ctx, sid, cs_mask, pc_guards, scan, decl_work, expr_work, kids,
                 );
             }
-            return;
         }
         Expr::If {
             cond,
@@ -348,11 +346,9 @@ fn scan_expr_crypto(
             if let Some(eb) = else_branch {
                 expr_work.push((*eb, cs_mask, next_g));
             }
-            return;
         }
         Expr::Loop { body, .. } => {
             expr_work.push((*body, cs_mask, Vec::new()));
-            return;
         }
         _ => {
             record_expr_crypto_sites(ctx, eid, expr, scan);

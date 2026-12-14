@@ -128,7 +128,7 @@ fn crypto_codes(src: &str) -> Vec<String> {
         .diags
         .as_slice()
         .iter()
-        .map(|d| d.code.clone())
+        .map(|d| d.code.as_str().to_owned())
         .collect()
 }
 

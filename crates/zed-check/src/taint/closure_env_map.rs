@@ -475,7 +475,7 @@ impl TaintBuilder<'_> {
             let red_tv = self.eval_call_taint(
                 red,
                 red,
-                &[arg.clone(), arg],
+                &[arg, arg],
                 in_cs,
                 summaries,
                 locals,

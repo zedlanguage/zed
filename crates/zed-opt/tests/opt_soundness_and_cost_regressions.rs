@@ -130,6 +130,7 @@ enum HelperKind {
 fn add_map_and_sum(
     b: &mut ModuleBuilder,
     interner: &mut Interner,
+    hfid: FuncId,
 ) -> Result<(FuncId, FuncId), Box<dyn Error>> {
     let nil = interner.intern("nil");
     let (mfid, mrid, mps) = b.begin_function(
@@ -142,8 +143,8 @@ fn add_map_and_sum(
     let (br_r, rp) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(f_unk())])?;
     let (_, hd) = b.emit_prim(br_r, PrimOp::TupleGet(0), &[rp[0]], f_int(), sp())?;
     let (_, tl) = b.emit_prim(br_r, PrimOp::TupleGet(1), &[rp[0]], f_unk(), sp())?;
-    let (_, c2) = b.emit_const(br_r, ConstVal::Int(Int::from(2)), f_int(), sp())?;
-    let (_, mhd) = b.emit_prim(br_r, PrimOp::Mul, &[hd, c2], f_int(), sp())?;
+    let (_, hv) = b.emit_apply(br_r, ApplyTarget::Direct(hfid), &[], &[f_int()], sp())?;
+    let (_, mhd) = b.emit_prim(br_r, PrimOp::Add, &[hd, hv[0]], f_int(), sp())?;
     let (_, rec) = b.emit_apply(br_r, ApplyTarget::Direct(mfid), &[tl], &[f_unk()], sp())?;
     let (_, cons) = b.emit_prim(br_r, PrimOp::TupleMake, &[mhd, rec[0]], f_unk(), sp())?;
     b.set_region_results(br_r, &[cons])?;
@@ -290,8 +291,8 @@ fn rec_fuse_marks_par_bool_par_fork_and_dag_schedule_helpers_impure() -> TestRes
     ] {
         let mut interner = Interner::new();
         let mut b = ModuleBuilder::new();
-        let (mfid, sfid) = add_map_and_sum(&mut b, &mut interner)?;
         let hfid = add_intervening_helper(&mut b, &mut interner, kind)?;
+        let (mfid, sfid) = add_map_and_sum(&mut b, &mut interner, hfid)?;
         let (efid, erid, eps) = b.begin_function(
             interner.intern("entry"),
             &[ParamSpec::new(f_unk())],
@@ -299,13 +300,13 @@ fn rec_fuse_marks_par_bool_par_fork_and_dag_schedule_helpers_impure() -> TestRes
             sp(),
         )?;
         b.set_entry(efid);
+        let (_, z) = b.emit_const(erid, ConstVal::Int(Int::zero()), f_int(), sp())?;
         let (_, mapped) =
             b.emit_apply(erid, ApplyTarget::Direct(mfid), &[eps[0]], &[f_unk()], sp())?;
-        let (_, hv) = b.emit_apply(erid, ApplyTarget::Direct(hfid), &[], &[f_int()], sp())?;
         let (_, summed) = b.emit_apply(
             erid,
             ApplyTarget::Direct(sfid),
-            &[mapped[0], hv[0]],
+            &[mapped[0], z],
             &[f_int()],
             sp(),
         )?;
