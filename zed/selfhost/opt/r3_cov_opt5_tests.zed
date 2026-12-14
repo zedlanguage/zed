@@ -1,6 +1,14 @@
 //! Targeted coverage tests for `PrefixScan` sequentialization guards and Group D1/D2/D3 edge branches.
 //!
 //! Mirrors: crates/zed-opt/src/r3_cov_opt5_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/cov_a_tests.rs, crates/zed-opt/src/rec_dp/cov_b_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/cov_c_tests.rs, crates/zed-opt/src/rec_dp/cov_d_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/lower_tests.rs, crates/zed-opt/src/rec_dp/reject_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/tests.rs
 
 import opt.fuse.guards.{prefix_scan_sound_to_sequentialize};
 

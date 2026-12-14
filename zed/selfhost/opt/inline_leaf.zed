@@ -3,6 +3,8 @@
 //! Mirrors: crates/zed-opt/src/inline_leaf.rs
 //!
 //! Mirrors: crates/zed-opt/src/inline_leaf_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/o15c_cov_topoff_tests.rs, crates/zed-opt/src/wave_o15c_cov_tests.rs
 
 import zir.ir_ops.{PrimOp};
 

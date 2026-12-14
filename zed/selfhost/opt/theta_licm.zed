@@ -2,6 +2,10 @@
 //!
 //! Mirrors: crates/zed-opt/src/theta_licm.rs
 //!
+//! Mirrors: crates/zed-opt/src/theta_iv_eval.rs, crates/zed-opt/src/theta_iv_refine.rs
+//!
+//! Mirrors: crates/zed-opt/src/theta_iv_tests.rs
+//!
 //! ## Invariants
 //! - Only pure, non-failing, non-allocating `PrimOp` nodes whose inputs are all loop-invariant (defined
 //!   outside the `Theta` body or forwarded unchanged `results[k + 1] == params[k]`) are admitted for

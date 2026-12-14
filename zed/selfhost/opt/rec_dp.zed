@@ -1,12 +1,12 @@
 //! Naive recursion -> bottom-up affine-wavefront DP lowering (`Wave O22A`) in pure `DotAssign` Zed.
 //!
-//! Mirrors: crates/zed-opt/src/rec_dp/mod.rs, crates/zed-opt/src/rec_dp/analyze.rs Mirrors:
-//! crates/zed-opt/src/rec_dp/cov_a_tests.rs, crates/zed-opt/src/rec_dp/cov_b_tests.rs Mirrors:
-//! crates/zed-opt/src/rec_dp/analyze_domain.rs, crates/zed-opt/src/rec_dp/guard.rs Mirrors:
-//! crates/zed-opt/src/rec_dp/cov_c_tests.rs, crates/zed-opt/src/rec_dp/cov_d_tests.rs Mirrors:
-//! crates/zed-opt/src/rec_dp/emit.rs, crates/zed-opt/src/rec_dp/lower_1d.rs Mirrors:
-//! crates/zed-opt/src/rec_dp/lower_tests.rs, crates/zed-opt/src/rec_dp/reject_tests.rs Mirrors:
-//! crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
+//! Mirrors: crates/zed-opt/src/rec_dp/mod.rs, crates/zed-opt/src/rec_dp/analyze.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/analyze_domain.rs, crates/zed-opt/src/rec_dp/guard.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/emit.rs, crates/zed-opt/src/rec_dp/lower_1d.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
 
 import opt.rec_dp_affine.{AffineWavefrontShape, solve_affine_wavefront};
 
@@ -30,11 +30,13 @@ import zir.ir.{
 
 import zir.validate.{validate_module};
 
-/// Maximum recursion dimensions (`6`), lag (`8`), and matrix lag (`4`).
+/// Maximum recursion dimensions (`6`).
 max_rec_dims() -> int = 6;
 
+/// Maximum recursion lag (`8`).
 max_rec_lag() -> int = 8;
 
+/// Maximum matrix lag (`4`).
 max_matrix_lag() -> int = 4;
 
 /// Mode switches for [rec_dp_module] (`zed_opt::RecDpConfig`).
@@ -476,25 +478,25 @@ local mode_enabled(cfg: RecDpConfig, mode: DpMode) -> bool = match mode {
 };
 
 /// Analyzes and validates `m` for `Wave O22A` recursive-to-DP lowering (`zed_opt::rec_dp_module`).
-rec_dp_module(m: ZirModule, cfg: RecDpConfig) -> #ok(RecDpResult) | #err(RecDpError) = match validate_module(
-  m,
-) {
-  #err(e) -> #err(#invalidZir(e)),
-  #ok -> {
-    st = loop fi {
-      initial .stats = rec_dp_stats_default();
-      initial .plans: [RecDpPlan] = [];
-      while fi < m.funcs.len;
-      s1 = stats with { funcs_considered = stats.funcs_considered + 1 };
-      (s2, p2) = match analyze_rec_dp_func(m, fi) {
-        #err(r) -> (record_reject(s1, r), plans),
-        #ok(plan) -> if mode_enabled(cfg, plan.mode) { (s1, plans.push(plan)) } else {
-          (s1 with { rejected_config = s1.rejected_config + 1 }, plans)
-        },
+rec_dp_module(m: ZirModule, cfg: RecDpConfig) -> #ok(RecDpResult) | #err(RecDpError) {
+  match validate_module(m) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok -> {
+      st = loop fi {
+        initial .stats = rec_dp_stats_default();
+        initial .plans: [RecDpPlan] = [];
+        while fi < m.funcs.len;
+        s1 = stats with { funcs_considered = stats.funcs_considered + 1 };
+        (s2, p2) = match analyze_rec_dp_func(m, fi) {
+          #err(r) -> (record_reject(s1, r), plans),
+          #ok(plan) -> if mode_enabled(cfg, plan.mode) { (s1, plans.push(plan)) } else {
+            (s1 with { rejected_config = s1.rejected_config + 1 }, plans)
+          },
+        };
+        stats' = s2;
+        plans' = p2;
       };
-      stats' = s2;
-      plans' = p2;
-    };
-    #ok(RecDpResult(module: m, stats: st.stats, plans: st.plans))
-  },
-};
+      #ok(RecDpResult(module: m, stats: st.stats, plans: st.plans))
+    },
+  }
+}

@@ -243,11 +243,13 @@ fn emit_big_gamma_callee(b: &mut ModuleBuilder, name: SymId) -> Result<FuncId, B
     Ok(f_big)
 }
 
+type GuardCallees = (FuncId, Vec<FuncId>, Vec<FuncId>);
+
 fn emit_guard_callees(
     b: &mut ModuleBuilder,
     it: &mut Interner,
     sym: SymId,
-) -> Result<(FuncId, Vec<FuncId>, Vec<FuncId>), Box<dyn Error>> {
+) -> Result<GuardCallees, Box<dyn Error>> {
     let ps = [p(fi())];
     let (f_leaf, rl, pl) = b.begin_function(it.intern("leaf"), &ps, false, sp())?;
     let (_, c1) = b.emit_const(rl, ConstVal::Int(Int::from(1)), fi(), sp())?;
