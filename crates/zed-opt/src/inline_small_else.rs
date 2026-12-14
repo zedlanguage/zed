@@ -145,7 +145,7 @@ mod tests {
     use zed_span::Span;
     use zed_zir::{
         ConstVal, EdgeFact, FuncId, ModuleBuilder, TierVariantEntry, ZirAdKind, ZirAdSite,
-        ZirCExport, ZirFfiPrim, ZirForeignImport, ZirType,
+        ZirCExport, ZirFfiPrim, ZirForeignImport, ZirLinalgOp, ZirLinalgTag, ZirType,
     };
 
     fn build_two_fn_module() -> (Interner, ZirModule, FuncId, FuncId, RegionId, RegionId) {
@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn special_func_mask_marks_memo_c_export_ffi_ad_and_tier() {
-        let (_, mut zir, f0, f1, _, _) = build_two_fn_module();
+        let (mut interner, mut zir, f0, f1, _, _) = build_two_fn_module();
         zir.memoized_funcs.push(f0);
         zir.memoized_funcs
             .push(<zed_zir::FuncId as zed_ds::Id>::from_u32(99));
@@ -227,6 +227,18 @@ mod tests {
             steps: None,
             lowered: false,
         });
+        zir.linalg_tags.push(ZirLinalgTag {
+            func: f1,
+            op: ZirLinalgOp::MatmulDense {
+                m: None,
+                k: None,
+                n: None,
+                swizzle: None,
+            },
+            layout: None,
+            dim_mismatch_atom: interner.intern("dimensionMismatch"),
+            singular_atom: interner.intern("singularMatrix"),
+        });
         zir.tier_variants.push(TierVariantEntry {
             base_func: f0,
             tier_idx: 0,
@@ -254,5 +266,20 @@ mod tests {
                 ..
             })
         ));
+        let cloned_none = clone_else_handle(&mut zir, r0, arm_span, None, &FastHashMap::default());
+        assert!(matches!(
+            cloned_none,
+            Some(NodeKind::ElseHandle {
+                default_arm: None,
+                ..
+            })
+        ));
+        let bad = RegionId(999);
+        assert!(
+            clone_else_handle(&mut zir, bad, arm_span, None, &FastHashMap::default()).is_none()
+        );
+        assert!(
+            clone_else_handle(&mut zir, r0, arm_span, Some(bad), &FastHashMap::default()).is_none()
+        );
     }
 }

@@ -136,6 +136,8 @@ mod ssa_flat_licm;
 mod ssa_flat_map;
 mod ssa_flat_mut;
 mod ssa_flat_vec;
+#[cfg(test)]
+mod ssa_flat_vec_tests;
 pub mod ssa_gen;
 mod ssa_loop_prealloc;
 pub mod ssa_lower;

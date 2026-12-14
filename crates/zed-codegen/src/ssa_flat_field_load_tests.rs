@@ -156,3 +156,171 @@ fn flat_field_load_executes_unboxed_tuple_get_i64_and_f64() {
     ctx.heap.release(res).expect("release");
     assert_eq!(ctx.heap.live_objects(), 0);
 }
+
+#[test]
+fn flat_field_load_predicates_cover_defensive_oob_and_cycle_paths() {
+    use zed_zir::{Node, NodeId, RegionId, ValueDef, ValueOrigin, ZirModule};
+
+    let mut zir = ZirModule::default();
+    // 1. OOB ValueId -> line 48
+    assert!(!is_flat_field_or_nested_source(&zir, ValueId(999)));
+
+    // 2. NodeOutput pointing to OOB NodeId -> line 53
+    let v_bad_node = zir.values.push(ValueDef {
+        origin: ValueOrigin::NodeOutput {
+            node: NodeId(999),
+            index: 0,
+        },
+        region: RegionId(0),
+        name: None,
+    });
+    assert!(!is_flat_field_or_nested_source(&zir, v_bad_node));
+
+    // 3. LoadParam pointing to OOB RegionId -> line 63
+    let n_bad_reg = zir.nodes.push(Node {
+        kind: NodeKind::LoadParam { index: 0 },
+        inputs: zed_zir::IdSpan::EMPTY,
+        outputs: zed_zir::IdSpan::EMPTY,
+        region: RegionId(999),
+    });
+    let v_bad_reg = zir.values.push(ValueDef {
+        origin: ValueOrigin::NodeOutput {
+            node: n_bad_reg,
+            index: 0,
+        },
+        region: RegionId(999),
+        name: None,
+    });
+    assert!(!is_flat_field_or_nested_source(&zir, v_bad_reg));
+
+    // 4. LoadParam pointing to OOB param index -> line 66
+    let r0 = zir.regions.push(zed_zir::Region {
+        kind: zed_zir::RegionKind::Function,
+        params: Vec::new(),
+        nodes: Vec::new(),
+        results: Vec::new(),
+    });
+    let n_bad_idx = zir.nodes.push(Node {
+        kind: NodeKind::LoadParam { index: 5 },
+        inputs: zed_zir::IdSpan::EMPTY,
+        outputs: zed_zir::IdSpan::EMPTY,
+        region: r0,
+    });
+    let v_bad_idx = zir.values.push(ValueDef {
+        origin: ValueOrigin::NodeOutput {
+            node: n_bad_idx,
+            index: 0,
+        },
+        region: r0,
+        name: None,
+    });
+    assert!(!is_flat_field_or_nested_source(&zir, v_bad_idx));
+
+    // 5. Self-cycle LoadParam exceeding 8 hops -> line 76
+    let n_cyc = zir.nodes.push(Node {
+        kind: NodeKind::LoadParam { index: 0 },
+        inputs: zed_zir::IdSpan::EMPTY,
+        outputs: zed_zir::IdSpan::EMPTY,
+        region: r0,
+    });
+    let v_cyc = zir.values.push(ValueDef {
+        origin: ValueOrigin::NodeOutput {
+            node: n_cyc,
+            index: 0,
+        },
+        region: r0,
+        name: None,
+    });
+    zir.regions.get_mut(r0).expect("r0").params.push(v_cyc);
+    assert!(!is_flat_field_or_nested_source(&zir, v_cyc));
+}
+
+fn build_bytes_and_f32_module(interner: &mut Interner) -> ZirModule {
+    let sp = Span::synthetic();
+    let mut mb = ModuleBuilder::new();
+    let i_f = EdgeFact::typed(ZirType::Int);
+    let f64_f = EdgeFact::typed(ZirType::F64);
+    let f32_f = EdgeFact::typed(ZirType::F32);
+    let b_f = EdgeFact::typed(ZirType::Bool);
+    let bytes_f = EdgeFact::typed(ZirType::Bytes);
+    let af_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::F64)));
+    let (_, r, ps) = mb
+        .begin_function(
+            interner.intern("bytes_and_f32"),
+            &[ParamSpec::new(bytes_f), ParamSpec::new(b_f)],
+            false,
+            sp,
+        )
+        .expect("fn");
+    let (_, idx0) = mb
+        .emit_const(r, ConstVal::Int(0.into()), i_f.clone(), sp)
+        .expect("idx0");
+    let (_, c3) = mb
+        .emit_const(r, ConstVal::F64(zed_num::CanonF64::new(3.0)), f64_f, sp)
+        .expect("c3");
+    let (_, af) = mb
+        .emit_prim(r, PrimOp::ArrayMake, &[c3], af_f, sp)
+        .expect("af");
+    let (_, b0) = mb
+        .emit_prim(r, PrimOp::ArrayGet, &[ps[0], idx0], i_f.clone(), sp)
+        .expect("b0");
+    let (_, f32_v) = mb
+        .emit_prim(r, PrimOp::ArrayGet, &[af, idx0], f32_f, sp)
+        .expect("f32_v");
+    let (_, f64_v) = mb
+        .emit_prim(
+            r,
+            PrimOp::CastToF64,
+            &[f32_v],
+            EdgeFact::typed(ZirType::F64),
+            sp,
+        )
+        .expect("f64_v");
+    let (_, f32_i) = mb
+        .emit_prim(r, PrimOp::CastToInt, &[f64_v], i_f.clone(), sp)
+        .expect("f32_i");
+    let _ = mb
+        .emit_prim(
+            r,
+            PrimOp::ArrayGet,
+            &[ps[0], idx0],
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )
+        .expect("slow_b");
+    let (_, sum) = mb
+        .emit_prim(r, PrimOp::Add, &[b0, f32_i], i_f, sp)
+        .expect("sum");
+    mb.set_region_results(r, &[sum]).expect("res");
+    mb.finish()
+}
+
+#[test]
+fn flat_field_load_executes_unboxed_bytes_i64_f32_and_non_int_fallback() {
+    let mut interner = Interner::new();
+    let zir = build_bytes_and_f32_module(&mut interner);
+    let rc = plan_module_rc(&zir).expect("rc");
+    let jit = JitModule::compile(
+        &zir,
+        &rc,
+        JitConfig {
+            atoms: AtomTable::default(),
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+        },
+    )
+    .expect("jit");
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let buf = ctx
+        .heap
+        .alloc_bytes_owned(b"ABCDEFGHIJKLMNOPQRST")
+        .expect("alloc_bytes");
+    let flag = OwnedWord::bool(false);
+    let res = jit
+        .call_by_name_owned(interner.intern("bytes_and_f32"), &mut ctx, &[&buf, &flag])
+        .expect("call");
+    assert_eq!(res.as_int(), Some(68), "got res={res:?}");
+    ctx.heap.release(res).expect("rel_res");
+    ctx.heap.release(buf).expect("rel_buf");
+    assert_eq!(ctx.heap.live_objects(), 0);
+}

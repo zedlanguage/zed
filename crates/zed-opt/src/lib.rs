@@ -52,6 +52,8 @@ pub mod inline_leaf;
 pub mod inline_small;
 mod inline_small_clone;
 mod inline_small_else;
+#[cfg(test)]
+mod inline_small_tests;
 pub use inline_small::{
     DEFAULT_MAX_GAMMA_PER_CALLEE, DEFAULT_MAX_INLINE_NODES, InlineSmallConfig, InlineSmallStats,
     inline_small_helpers,
