@@ -370,61 +370,23 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
     ];
     let (fid, r, ps) = b.begin_function(int.intern("sel_edges"), &p_s, true, sp)?;
     b.set_entry(fid);
-    let (c2, sels) = (c_int(&mut b, r, 2, sp)?, [ps[0], ps[4]]);
-    let g_f64 = emit_nested_select_ops(
-        &mut b,
-        r,
-        sels,
-        [PrimOp::Add, PrimOp::Sub, PrimOp::Mul],
-        [ps[1], ps[1]],
-        &f64_f,
-        sp,
-    )?;
-    let g_f32 = emit_nested_select_ops(
-        &mut b,
-        r,
-        sels,
-        [PrimOp::Add, PrimOp::Mul, PrimOp::Sub],
-        [ps[2], ps[2]],
-        &f32_f,
-        sp,
-    )?;
-    let g_bool = emit_nested_select_ops(
-        &mut b,
-        r,
-        sels,
-        [PrimOp::And, PrimOp::Or, PrimOp::Xor],
-        [ps[0], ps[4]],
-        &bf,
-        sp,
-    )?;
-    let n_out = emit_nested_select_ops(
-        &mut b,
-        r,
-        sels,
-        [PrimOp::BitAnd, PrimOp::BitOr, PrimOp::BitXor],
-        [ps[3], c2],
-        &small_i,
-        sp,
-    )?;
-    let (at0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, av0) = b.emit_const(at0, ConstVal::Atom(a_ok), atom_f.clone(), sp)?;
-    b.set_region_results(at0, &[av0])?;
-    let (at1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, av1) = b.emit_const(at1, ConstVal::Atom(a_no), atom_f.clone(), sp)?;
-    b.set_region_results(at1, &[av1])?;
+    let (c2, s) = (c_int(&mut b, r, 2, sp)?, [ps[0], ps[4]]);
+    let (a, d, m) = (PrimOp::Add, PrimOp::Sub, PrimOp::Mul);
+    let g_f64 = emit_nested_select_ops(&mut b, r, s, [a, d, m], [ps[1], ps[1]], &f64_f, sp)?;
+    let g_f32 = emit_nested_select_ops(&mut b, r, s, [a, m, d], [ps[2], ps[2]], &f32_f, sp)?;
+    let (ba, bo, bx) = (PrimOp::And, PrimOp::Or, PrimOp::Xor);
+    let g_bool = emit_nested_select_ops(&mut b, r, s, [ba, bo, bx], s, &bf, sp)?;
+    let (ia, io, ix) = (PrimOp::BitAnd, PrimOp::BitOr, PrimOp::BitXor);
+    let n_out = emit_nested_select_ops(&mut b, r, s, [ia, io, ix], [ps[3], c2], &small_i, sp)?;
+    let mut atom_arm = |sym| -> Res<RegionId> {
+        let (rg, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, av) = b.emit_const(rg, ConstVal::Atom(sym), atom_f.clone(), sp)?;
+        b.set_region_results(rg, &[av])?;
+        Ok(rg)
+    };
+    let (at0, at1, at2) = (atom_arm(a_ok)?, atom_arm(a_no)?, atom_arm(a_ok)?);
     let at_in = nest_select_br(&mut b, ps[4], at0, at1, &atom_f, sp)?;
-    let (at2, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, av2) = b.emit_const(at2, ConstVal::Atom(a_ok), atom_f.clone(), sp)?;
-    b.set_region_results(at2, &[av2])?;
-    let (_, g_atom) = b.emit_gamma(
-        r,
-        ps[0],
-        &[],
-        &[at_in, at2],
-        std::slice::from_ref(&atom_f),
-        sp,
-    )?;
+    let (_, g_atom) = b.emit_gamma(r, ps[0], &[], &[at_in, at2], &[atom_f], sp)?;
     let sh0 = add_select_arm(&mut b, PrimOp::Shr, ps[3], c2, &small_i, sp)?;
     let sh1 = add_select_arm(&mut b, PrimOp::Shl, ps[3], c2, &i64_f(), sp)?;
     let (_, sh_out) = b.emit_gamma(r, ps[0], &[], &[sh0, sh1], &[i64_f()], sp)?;
