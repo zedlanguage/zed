@@ -455,16 +455,18 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
     )
     .expect("emit par bundle");
     assert!(lowered_par >= 2);
-    // Cover `emit.rs:351-353` runtime error (`rc < -1`) via zero-dimension run.
+    // Cover `emit.rs:351-353` runtime error (`rc < -1`) via invalid worker count on parallel path.
+    let mut pol_err = WavefrontDispatchPolicy::default();
+    pol_err.min_work_quantum = 1;
     let plan_zero = WavefrontTiled2DPlan {
         symbol: "zed_wf_zero_cov".to_owned(),
         schedule: plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]]).expect("s0"),
         body: None,
-        policy: WavefrontDispatchPolicy::default(),
-        static_dims: None,
+        policy: pol_err,
+        static_dims: Some((64, 64)),
     };
     let jit_zero = compile_wavefront_tiled_2d_jit(&plan_zero, OptLevel::Speed).expect("jit0");
-    assert!(exec_wavefront_tiled_edit_jit(&jit_zero, &[], &[], 0).is_err());
+    assert!(exec_wavefront_tiled_edit_jit(&jit_zero, b"ab", b"cd", 10_000).is_err());
     // Cover non-hyperplane ddg_rank + duplicate/invalid region & node IDs in `find_first_nested_theta`.
     let mut m_edge = m_hyp2;
     m_edge.ddg_ranks.push(zed_zir::ValueDdgRank {
