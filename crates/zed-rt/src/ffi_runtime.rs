@@ -34,6 +34,7 @@ struct TrackedHandleMeta {
 }
 
 /// Per-[`RtContext`] FFI state owning handles, direct libs, and isolated workers.
+#[derive(Default)]
 pub struct FfiRuntimeState {
     /// Generational FFI handle registry (`design/05-06 §§3-5`).
     pub handles: FfiHandleRegistry,
@@ -43,23 +44,11 @@ pub struct FfiRuntimeState {
     allowed_libs: Option<BTreeSet<String>>,
 }
 
-impl Default for FfiRuntimeState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl FfiRuntimeState {
     /// Creates empty FFI runtime state with zero allocations until first FFI call.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            handles: FfiHandleRegistry::new(),
-            ptr_handles: BTreeMap::new(),
-            dl_libs: BTreeMap::new(),
-            workers: BTreeMap::new(),
-            allowed_libs: None,
-        }
+        Self::default()
     }
 
     /// Restricts runtime `@foreign` loading to the specified libraries/tokens.
