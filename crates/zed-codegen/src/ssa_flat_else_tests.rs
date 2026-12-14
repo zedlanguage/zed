@@ -14,11 +14,64 @@ use crate::ssa_flat_else::{
 use crate::ssa_share::ShareLowerIndex;
 use crate::{AtomTable, JitConfig, JitModule, OptLevel};
 
+#[path = "ssa_flat_else_tests_ext.rs"]
+mod ext;
+
 fn bounded(lo: i64, hi: i64) -> EdgeFact {
     EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(IntInterval::closed(
         Int::from(lo),
         Int::from(hi),
     )))
+}
+
+fn compile_speed(b: ModuleBuilder, atoms: AtomTable) {
+    let m = b.finish();
+    let rc = plan_module_rc(&m).expect("rc");
+    verify_rc_balance(&m, &rc).expect("verify");
+    let cfg = JitConfig {
+        opt_level: OptLevel::Speed,
+        enable_proof_opts: true,
+        atoms,
+    };
+    let _jit = JitModule::compile(&m, &rc, cfg).expect("compile");
+}
+
+fn emit_else_prim(
+    b: &mut ModuleBuilder,
+    parent: RegionId,
+    op: PrimOp,
+    ins: &[ValueId],
+    body_res_ty: ZirType,
+    oob: SymId,
+    out_fact: EdgeFact,
+    sp: Span,
+) -> ValueId {
+    let u = EdgeFact::typed(ZirType::Union(vec![body_res_ty, ZirType::Atom(Some(oob))]));
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[]).expect("eb");
+    let (_, gv) = b.emit_prim(eb, op, ins, u, sp).expect("prim");
+    b.set_region_results(eb, &[gv]).expect("eb res");
+    let (ha, _) = b
+        .create_region(
+            RegionKind::ElseHandler,
+            &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(oob))))],
+        )
+        .expect("ha");
+    let (_, fb) = if matches!(op, PrimOp::ArraySet) {
+        b.emit_prim(ha, PrimOp::ArrayMake, &[], out_fact.clone(), sp)
+            .expect("fb_arr")
+    } else {
+        b.emit_const(ha, ConstVal::Int(Int::from(0)), bounded(0, 0), sp)
+            .expect("z")
+    };
+    b.set_region_results(ha, &[fb]).expect("ha res");
+    let arm = ElseArm {
+        atom: oob,
+        handler: ha,
+    };
+    let (_, mv) = b
+        .emit_else_handle(parent, eb, &[arm], None, &[], &[out_fact], sp)
+        .expect("else");
+    mv[0]
 }
 
 fn emit_else_arr_get(
@@ -30,37 +83,16 @@ fn emit_else_arr_get(
     out_fact: EdgeFact,
     sp: Span,
 ) -> ValueId {
-    let get_u = EdgeFact::typed(ZirType::Union(vec![ZirType::Int, ZirType::Atom(Some(oob))]));
-    let (eb, _) = b.create_region(RegionKind::ElseBody, &[]).expect("eb");
-    let (_, gv) = b
-        .emit_prim(eb, PrimOp::ArrayGet, &[arr, idx], get_u, sp)
-        .expect("get");
-    b.set_region_results(eb, &[gv]).expect("eb res");
-    let (ha, _) = b
-        .create_region(
-            RegionKind::ElseHandler,
-            &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(oob))))],
-        )
-        .expect("ha");
-    let (_, z) = b
-        .emit_const(ha, ConstVal::Int(Int::from(0)), bounded(0, 0), sp)
-        .expect("z");
-    b.set_region_results(ha, &[z]).expect("ha res");
-    let (_, mv) = b
-        .emit_else_handle(
-            parent,
-            eb,
-            &[ElseArm {
-                atom: oob,
-                handler: ha,
-            }],
-            None,
-            &[],
-            &[out_fact],
-            sp,
-        )
-        .expect("else");
-    mv[0]
+    emit_else_prim(
+        b,
+        parent,
+        PrimOp::ArrayGet,
+        &[arr, idx],
+        ZirType::Int,
+        oob,
+        out_fact,
+        sp,
+    )
 }
 
 #[test]
@@ -363,144 +395,5 @@ fn theta_hoisted_flat_licm_else_get_and_elided_bounds() {
         )
         .expect("theta");
     b.set_region_results(r, &[tout[3]]).expect("r res");
-
-    let m = b.finish();
-    let rc = plan_module_rc(&m).expect("rc");
-    verify_rc_balance(&m, &rc).expect("verify");
-    let _jit = JitModule::compile(
-        &m,
-        &rc,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms,
-        },
-    )
-    .expect("compile");
-}
-
-#[test]
-fn else_get_elide_bounds_and_hoisted_boxed_idx() {
-    let mut interner = Interner::new();
-    let atoms = AtomTable::from_interner(&mut interner);
-    let sp = Span::synthetic();
-    let oob = interner.intern("outOfBounds");
-    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
-    let idx_f = bounded(0, 10);
-    let dyn_f = EdgeFact::typed(ZirType::Unknown);
-    let bool_f = EdgeFact::typed(ZirType::Bool);
-    let mut b = ModuleBuilder::new();
-    let s1 = interner.intern("elide_else_get");
-    let (_, r1, _) = b.begin_function(s1, &[], true, sp).expect("fn1");
-    let (_, k10) = b
-        .emit_const(r1, ConstVal::Int(Int::from(10)), bounded(10, 10), sp)
-        .expect("k10");
-    let (_, k20) = b
-        .emit_const(r1, ConstVal::Int(Int::from(20)), bounded(20, 20), sp)
-        .expect("k20");
-    let (_, k0) = b
-        .emit_const(r1, ConstVal::Int(Int::from(0)), bounded(0, 0), sp)
-        .expect("k0");
-    let (_, mk) = b
-        .emit_prim(r1, PrimOp::ArrayMake, &[k10, k20], arr_f.clone(), sp)
-        .expect("mk");
-    let m1 = emit_else_arr_get(&mut b, r1, mk, k0, oob, bounded(0, 100), sp);
-    b.set_region_results(r1, &[m1]).expect("r1 res");
-    let s2 = interner.intern("hoisted_boxed_idx");
-    let (_, r2, p2) = b
-        .begin_function(
-            s2,
-            &[ParamSpec::new(arr_f.clone()), ParamSpec::new(dyn_f.clone())],
-            true,
-            sp,
-        )
-        .expect("fn2");
-    let (_, c0) = b
-        .emit_const(r2, ConstVal::Int(Int::from(0)), bounded(0, 0), sp)
-        .expect("c0");
-    let (tb, tps) = b
-        .create_region(
-            RegionKind::ThetaBody,
-            &[
-                ParamSpec::new(arr_f.clone()),
-                ParamSpec::new(idx_f.clone()),
-                ParamSpec::new(dyn_f.clone()),
-            ],
-        )
-        .expect("tb");
-    let _m2 = emit_else_arr_get(&mut b, tb, tps[0], tps[2], oob, idx_f.clone(), sp);
-    let (_, c1) = b
-        .emit_const(tb, ConstVal::Int(Int::from(1)), bounded(1, 1), sp)
-        .expect("c1");
-    let (_, ni) = b
-        .emit_prim(tb, PrimOp::Add, &[tps[1], c1], idx_f.clone(), sp)
-        .expect("ni");
-    let (_, cond) = b
-        .emit_prim(tb, PrimOp::Lt, &[ni, c1], bool_f, sp)
-        .expect("cond");
-    b.set_region_results(tb, &[cond, tps[0], ni, tps[2]])
-        .expect("tb res");
-    let (_, tout) = b
-        .emit_theta(r2, tb, &[p2[0], c0, p2[1]], &[arr_f, idx_f, dyn_f], sp)
-        .expect("theta");
-    b.set_region_results(r2, &[tout[1]]).expect("r2 res");
-    // Exercise select_gamma for Unit, F32, F64, Atom(None) + ElseHandle(ArrayGet) with non-scalar Bool out_repr.
-    let s3 = interner.intern("select_all_reprs");
-    let f32_f = EdgeFact::typed(ZirType::F32);
-    let f64_f = EdgeFact::typed(ZirType::F64);
-    let unit_f = EdgeFact::typed(ZirType::Unit);
-    let atom_f = EdgeFact::typed(ZirType::Atom(None));
-    let (_, r3, p3) = b
-        .begin_function(
-            s3,
-            &[
-                ParamSpec::new(EdgeFact::typed(ZirType::Bool)),
-                ParamSpec::new(f32_f.clone()),
-                ParamSpec::new(f64_f.clone()),
-                ParamSpec::new(unit_f.clone()),
-                ParamSpec::new(atom_f.clone()),
-                ParamSpec::new(EdgeFact::typed(ZirType::Array(Box::new(ZirType::Bool)))),
-                ParamSpec::new(bounded(0, 10)),
-            ],
-            true,
-            sp,
-        )
-        .expect("fn3");
-    for (pv, ff) in [
-        (p3[1], f32_f),
-        (p3[2], f64_f),
-        (p3[3], unit_f),
-        (p3[4], atom_f),
-    ] {
-        let (bf, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bf");
-        b.set_region_results(bf, &[pv]).expect("bf res");
-        let (bt, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bt");
-        b.set_region_results(bt, &[pv]).expect("bt res");
-        let _ = b
-            .emit_gamma(r3, p3[0], &[], &[bf, bt], &[ff], sp)
-            .expect("sel_g");
-    }
-    let b_out = emit_else_arr_get(
-        &mut b,
-        r3,
-        p3[5],
-        p3[6],
-        oob,
-        EdgeFact::typed(ZirType::Bool),
-        sp,
-    );
-    b.set_region_results(r3, &[b_out]).expect("r3 res");
-    let m = b.finish();
-    let rc = plan_module_rc(&m).expect("rc");
-    verify_rc_balance(&m, &rc).expect("verify");
-    let _jit = JitModule::compile(
-        &m,
-        &rc,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms,
-        },
-    )
-    .expect("compile");
+    compile_speed(b, atoms);
 }
