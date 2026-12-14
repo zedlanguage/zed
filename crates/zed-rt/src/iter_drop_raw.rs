@@ -471,7 +471,7 @@ impl crate::heap::RtHeap {
     ) -> bool {
         const TUPLE2_BYTES: usize = crate::heap_raw::HEADER_SIZE + 2 * std::mem::size_of::<Word>();
         const TUPLE2_FREE_CAP: usize = 524_288;
-        let is_slab = self.pair_slab.as_ref().is_some_and(|s| s.owns_tuple2(ptr));
+        let is_slab = Self::header_flags_raw(ptr) != 0;
         if (!is_slab && self.tuple2_free.len() >= TUPLE2_FREE_CAP)
             || !try_drop_shallow_tuple2_raw(ptr)
         {
