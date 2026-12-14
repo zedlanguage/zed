@@ -16,6 +16,7 @@ import lower_ir.{
   ZIR_I64_EQZ,
   ZIR_I64_GT_S,
   ZIR_I64_LT_S,
+  ZIR_I64_OR,
   ZIR_I64_ROTL,
   ZIR_I64_SHL,
   ZIR_I64_SHR_S,
@@ -174,6 +175,46 @@ wasm_emit_ct_rotl_i64(b: ZirBuilder, local_x: int, k: int) -> #noMatch | ZirBuil
   }
 }
 
+/// Emits Z3-proved `@cryptosafe` pure-ALU `ct_eq_mask(a, b) = ~(((a ^ b) | -(a ^ b)) >>s 63)`.
+wasm_emit_ct_eq_mask_i64(b: ZirBuilder, local_a: int, local_b: int, local_d: int) -> ZirBuilder {
+  b0 = zb_op1(
+    zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_XOR),
+    ZIR_LOCAL_TEE,
+    local_d,
+  );
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_I64_CONST, 0), ZIR_LOCAL_GET, local_d), ZIR_I64_SUB);
+  b2 = zb_op(zb_op1(zb_op(b1, ZIR_I64_OR), ZIR_I64_CONST, 63), ZIR_I64_SHR_S);
+  zb_op(zb_op1(b2, ZIR_I64_CONST, -1), ZIR_I64_XOR)
+}
+
+/// Emits Z3-proved `@cryptosafe` overflow-free signed `<` mask
+/// `((a - b) ^ ((a ^ b) & ((a - b) ^ a))) >>s 63`.
+wasm_emit_ct_lt_s_mask_i64(b: ZirBuilder, local_a: int, local_b: int, local_d: int) -> ZirBuilder {
+  b0 = zb_op1(
+    zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_SUB),
+    ZIR_LOCAL_TEE,
+    local_d,
+  );
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_XOR);
+  b2 = zb_op(zb_op1(zb_op1(b1, ZIR_LOCAL_GET, local_d), ZIR_LOCAL_GET, local_a), ZIR_I64_XOR);
+  b3 = zb_op(zb_op(b2, ZIR_I64_AND), ZIR_I64_XOR);
+  zb_op(zb_op1(b3, ZIR_I64_CONST, 63), ZIR_I64_SHR_S)
+}
+
+/// Emits Z3-proved `@cryptosafe` overflow-free `floor((a + b) / 2) = (a & b) + ((a ^ b) >>s 1)`.
+wasm_emit_ct_avg_floor_i64(b: ZirBuilder, local_a: int, local_b: int) -> ZirBuilder {
+  b0 = zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_AND);
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_XOR);
+  zb_op(zb_op(zb_op1(b1, ZIR_I64_CONST, 1), ZIR_I64_SHR_S), ZIR_I64_ADD)
+}
+
+/// Emits Z3-proved `@cryptosafe` overflow-free `ceil((a + b) / 2) = (a | b) - ((a ^ b) >>s 1)`.
+wasm_emit_ct_avg_ceil_i64(b: ZirBuilder, local_a: int, local_b: int) -> ZirBuilder {
+  b0 = zb_op(zb_op1(zb_op1(b, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_OR);
+  b1 = zb_op(zb_op1(zb_op1(b0, ZIR_LOCAL_GET, local_a), ZIR_LOCAL_GET, local_b), ZIR_I64_XOR);
+  zb_op(zb_op(zb_op1(b1, ZIR_I64_CONST, 1), ZIR_I64_SHR_S), ZIR_I64_SUB)
+}
+
 /// Checks that [bytes] starts with the exact Wasm binary magic header `\0asm\x01\0\0\0`.
 local has_wasm_magic(bytes: [int]) -> bool = bytes.len >= 8
   && (bytes[0] else #outOfBounds -> -1) == 0
@@ -195,8 +236,12 @@ test_wasm_cryptosafe_superopt_lowering() -> bool {
   f_m15 = zb_finish("mul15", [126], 126, [], b_m15);
   b_rot = match wasm_emit_ct_rotl_i64(zb_new(), 0, 13) { #noMatch -> zb_new(), b -> b };
   f_rot = zb_finish("rotl13", [126], 126, [], b_rot);
+  f_eq = zb_finish("ct_eq_mask", [126, 126], 126, [126], wasm_emit_ct_eq_mask_i64(zb_new(), 0, 1, 2));
+  f_lt = zb_finish("ct_lt_mask", [126, 126], 126, [126], wasm_emit_ct_lt_s_mask_i64(zb_new(), 0, 1, 2));
+  f_avgf = zb_finish("ct_avg_floor", [126, 126], 126, [], wasm_emit_ct_avg_floor_i64(zb_new(), 0, 1));
+  f_avgc = zb_finish("ct_avg_ceil", [126, 126], 126, [], wasm_emit_ct_avg_ceil_i64(zb_new(), 0, 1));
   m = ZirModule(
-    funcs: [f_abs, f_min, f_max, f_clamp, f_sel, f_pow2, f_m15, f_rot],
+    funcs: [f_abs, f_min, f_max, f_clamp, f_sel, f_pow2, f_m15, f_rot, f_eq, f_lt, f_avgf, f_avgc],
     use_gc: false,
     mem_pages: 0,
     data_bytes: [],

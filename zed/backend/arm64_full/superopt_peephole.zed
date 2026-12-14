@@ -350,8 +350,8 @@ local try_arm64_select(
   cop = gi(fn.ops, c, -1);
   ca = gi(fn.a0, c, -1);
   cb = gi(fn.a1, c, -1);
-  // `SELECT(LT(x, 0), NEG(x), x)` or `SELECT(GT(x, 0), x, NEG(x))` -> `arm64_lower_dit_abs`
-  is_abs_lt = cop == 18
+  // `SELECT(LT/LE(x, 0), NEG(x), x)` or `SELECT(GT(x, 0), x, NEG(x))` -> `arm64_lower_dit_abs`
+  is_abs_lt = (cop == 18 || cop == 19)
     && has_c(an, cb)
     && get_c(an, cb) == 0
     && fv == ca
@@ -363,6 +363,8 @@ local try_arm64_select(
     && tv == ca
     && gi(fn.ops, fv, -1) == 15
     && gi(fn.a0, fv, -1) == ca;
+  is_min = (cop == 18 || cop == 19) && tv == ca && fv == cb || cop == 20 && tv == cb && fv == ca;
+  is_max = cop == 20 && tv == ca && fv == cb || (cop == 18 || cop == 19) && tv == cb && fv == ca;
   // `SELECT(c, ADD(x, 1), x)` -> `arm64_lower_dit_cond_inc`
   is_inc = gi(fn.ops, tv, -1) == 5
     && (gi(fn.a0, tv, -1) == fv && has_c(an, gi(fn.a1, tv, -1)) && get_c(an, gi(fn.a1, tv, -1)) == 1
@@ -370,10 +372,10 @@ local try_arm64_select(
   if is_abs_lt || is_abs_gt {
     w0 = emit_load_vreg(ws, ra, ca, 16);
     (emit_store_vreg(append_i(w0, arm64_lower_dit_abs(16, 16)), ra, vid, 16), true)
-  } else if cop == 18 && tv == ca && fv == cb {
+  } else if is_min {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, ca, 16), ra, cb, 17);
     (emit_store_vreg(append_i(w0, arm64_lower_dit_min(16, 16, 17)), ra, vid, 16), true)
-  } else if cop == 20 && tv == ca && fv == cb {
+  } else if is_max {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, ca, 16), ra, cb, 17);
     (emit_store_vreg(append_i(w0, arm64_lower_dit_max(16, 16, 17)), ra, vid, 16), true)
   } else if is_inc {

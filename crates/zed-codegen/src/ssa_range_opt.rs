@@ -57,6 +57,8 @@ pub fn fuse_range_bounds(
         (true, PrimOp::Gt, PrimOp::Lt) => (lo_c.checked_add(1)?, hi_c, false, false),
         (false, PrimOp::Lt, PrimOp::Gt) => (lo_c, hi_c, true, true),
         (false, PrimOp::Lt, PrimOp::Ge) => (lo_c, hi_c, false, true),
+        (false, PrimOp::Le, PrimOp::Gt) => (lo_c.checked_add(1)?, hi_c, true, true),
+        (false, PrimOp::Le, PrimOp::Ge) => (lo_c.checked_add(1)?, hi_c, false, true),
         _ => return None,
     };
     (base <= hi).then(|| RangeCheckPlan {
@@ -261,6 +263,75 @@ fn try_emit_rotl32<M: Module>(
     Some(SsaVal::I64(fl.builder.ins().uextend(types::I64, r32)))
 }
 
+fn try_emit_bit_superopt<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    lhs: ValueId,
+    rhs: ValueId,
+    a: Value,
+    b: Value,
+) -> Option<SsaVal> {
+    if op == PrimOp::BitAnd {
+        if lhs == rhs {
+            return Some(SsaVal::I64(a));
+        }
+        for (ov, oval, mv) in [(lhs, a, rhs), (rhs, b, lhs)] {
+            if let Some(m) = resolve_const_i64(fl, mv) {
+                if m == 0 {
+                    return Some(SsaVal::I64(fl.builder.ins().iconst(types::I64, 0)));
+                }
+                if m == -1
+                    || value_bounds(fl, ov).is_some_and(|(lo, hi)| is_redundant_bitmask(m, lo, hi))
+                {
+                    return Some(SsaVal::I64(oval));
+                }
+            }
+        }
+        let _ = classify_bit_idiom(fl, lhs, rhs);
+        return None;
+    }
+    if lhs == rhs {
+        let res = if op == PrimOp::BitXor {
+            fl.builder.ins().iconst(types::I64, 0)
+        } else {
+            a
+        };
+        return Some(SsaVal::I64(res));
+    }
+    if op == PrimOp::BitOr
+        && (resolve_const_i64(fl, rhs) == Some(-1) || resolve_const_i64(fl, lhs) == Some(-1))
+    {
+        return Some(SsaVal::I64(fl.builder.ins().iconst(types::I64, -1)));
+    }
+    if resolve_const_i64(fl, rhs) == Some(0) {
+        return Some(SsaVal::I64(a));
+    }
+    if resolve_const_i64(fl, lhs) == Some(0) {
+        return Some(SsaVal::I64(b));
+    }
+    (op == PrimOp::BitOr)
+        .then(|| try_emit_rotl32(fl, lhs, rhs))
+        .flatten()
+}
+
+/// Returns `Some(k)` when `shl(lhs, rhs)` has constant shift `k in 0..64` and is
+/// proven not to overflow signed `i64`.
+pub(crate) fn shl_const_fits_i64<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    lhs: ValueId,
+    rhs: ValueId,
+    elide_overflow: bool,
+) -> Option<i64> {
+    let k = resolve_const_i64(fl, rhs).filter(|k| (0..64).contains(k))?;
+    let fits = elide_overflow
+        || value_bounds(fl, lhs).is_some_and(|(lo, hi)| {
+            let s = 1i128 << (k as u32);
+            lo.checked_mul(s).is_some_and(|l| l >= i128::from(i64::MIN))
+                && hi.checked_mul(s).is_some_and(|h| h <= i128::from(i64::MAX))
+        });
+    fits.then_some(k)
+}
+
 /// Applies Wave O13 Z3-verified `i64` bit-manipulation and LEA address-arithmetic
 /// superoptimizations (`BitAnd` redundant mask, `Shr`/`Shl` unboxed fast paths,
 /// 32-bit `rotl`, and `x * k + y` shift-add).
@@ -274,48 +345,19 @@ pub(crate) fn try_emit_i64_superopt<M: Module>(
 ) -> Option<SsaVal> {
     let &[lhs, rhs] = inputs else { return None };
     match op {
-        PrimOp::BitAnd => {
-            for (ov, oval, mv) in [(lhs, a, rhs), (rhs, b, lhs)] {
-                if let Some(m) = resolve_const_i64(fl, mv) {
-                    if m == 0 {
-                        return Some(SsaVal::I64(fl.builder.ins().iconst(types::I64, 0)));
-                    }
-                    if m == -1
-                        || value_bounds(fl, ov)
-                            .is_some_and(|(lo, hi)| is_redundant_bitmask(m, lo, hi))
-                    {
-                        return Some(SsaVal::I64(oval));
-                    }
-                }
-            }
-            let _ = classify_bit_idiom(fl, lhs, rhs);
-            None
-        }
-        PrimOp::BitOr | PrimOp::BitXor => {
-            if resolve_const_i64(fl, rhs) == Some(0) {
-                return Some(SsaVal::I64(a));
-            }
-            if resolve_const_i64(fl, lhs) == Some(0) {
-                return Some(SsaVal::I64(b));
-            }
-            (op == PrimOp::BitOr)
-                .then(|| try_emit_rotl32(fl, lhs, rhs))
-                .flatten()
+        PrimOp::BitAnd | PrimOp::BitOr | PrimOp::BitXor => {
+            try_emit_bit_superopt(fl, op, lhs, rhs, a, b)
         }
         PrimOp::Shr => resolve_const_i64(fl, rhs)
             .filter(|k| (0..64).contains(k))
             .map(|k| SsaVal::I64(fl.builder.ins().sshr_imm_s(a, k))),
-        PrimOp::Shl => {
-            let k = resolve_const_i64(fl, rhs).filter(|k| (0..64).contains(k))?;
-            let fits = opt.elide_overflow
-                || value_bounds(fl, lhs).is_some_and(|(lo, hi)| {
-                    let s = 1i128 << (k as u32);
-                    lo.checked_mul(s).is_some_and(|l| l >= i128::from(i64::MIN))
-                        && hi.checked_mul(s).is_some_and(|h| h <= i128::from(i64::MAX))
-                });
-            fits.then(|| SsaVal::I64(fl.builder.ins().ishl_imm_u(a, k)))
-        }
+        PrimOp::Shl => shl_const_fits_i64(fl, lhs, rhs, opt.elide_overflow)
+            .map(|k| SsaVal::I64(fl.builder.ins().ishl_imm_u(a, k))),
+        PrimOp::Sub if lhs == rhs => Some(SsaVal::I64(fl.builder.ins().iconst(types::I64, 0))),
         PrimOp::Add if opt.elide_overflow => {
+            if lhs == rhs {
+                return Some(SsaVal::I64(fl.builder.ins().ishl_imm_u(a, 1)));
+            }
             try_emit_lea_add(fl, lhs, b).or_else(|| try_emit_lea_add(fl, rhs, a))
         }
         _ => None,

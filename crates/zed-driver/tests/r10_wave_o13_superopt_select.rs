@@ -157,23 +157,21 @@ fn wave_o13_unit_classifiers_and_negative_controls() {
             outside: false,
         })
     );
+    let plan = |base, width, inclusive, outside| {
+        Some(RangeCheckPlan {
+            base,
+            width,
+            inclusive,
+            outside,
+        })
+    };
     assert_eq!(
         fuse_range_bounds(false, PrimOp::Lt, -10, PrimOp::Gt, 10),
-        Some(RangeCheckPlan {
-            base: -10,
-            width: 20,
-            inclusive: true,
-            outside: true,
-        })
+        plan(-10, 20, true, true)
     );
     assert_eq!(
         fuse_range_bounds(false, PrimOp::Lt, 0, PrimOp::Ge, 8),
-        Some(RangeCheckPlan {
-            base: 0,
-            width: 8,
-            inclusive: false,
-            outside: true,
-        })
+        plan(0, 8, false, true)
     );
     assert!(fuse_range_bounds(true, PrimOp::Ge, 20, PrimOp::Le, 10).is_none());
     assert_eq!(
@@ -183,6 +181,10 @@ fn wave_o13_unit_classifiers_and_negative_controls() {
     assert_eq!(fuse_range_bounds(true, PrimOp::Eq, 0, PrimOp::Le, 10), None);
     assert_eq!(
         fuse_range_bounds(false, PrimOp::Le, 0, PrimOp::Gt, 10),
+        plan(1, 9, true, true)
+    );
+    assert_eq!(
+        fuse_range_bounds(false, PrimOp::Le, 10, PrimOp::Gt, 10),
         None
     );
 

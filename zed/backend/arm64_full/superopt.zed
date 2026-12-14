@@ -10,7 +10,7 @@ import encode.{encode_inst, mk_inst};
 
 import encode_ext.{bf, ok_r30};
 
-import isa_tiers.{cond_eq, cond_ge, cond_gt, cond_ls, cond_lt};
+import isa_tiers.{cond_eq, cond_ge, cond_gt, cond_hi, cond_ls, cond_lt};
 
 /// Logical inverted-operand kind: `BIC` (`a & ~b`).
 A64_LOGIC_BIC = 0;
@@ -307,6 +307,31 @@ arm64_lower_dit_range_select(rd: int, rx: int, rlo: int, rwidth: int, rt: int, r
   encode_inst(mk_inst(21, rd, rt, rf, 0, 0, cond_ls(), 0)),
 ];
 
+/// Lowers Z3-proved outside-range select `if x < lo || x > hi then vt else vf` into 3 ARMv8.4-DIT
+/// instructions (`SUB rd, rx, rlo; CMP rd, rwidth; CSEL rd, rt, rf, HI`).
+arm64_lower_dit_range_outside_select(rd: int, rx: int, rlo: int, rwidth: int, rt: int, rf: int) -> [int] = [
+  encode_inst(mk_inst(6, rd, rx, rlo, 0, 0, 0, 0)),
+  encode_inst(mk_inst(9, 31, rd, rwidth, 0, 0, 0, 0)),
+  encode_inst(mk_inst(21, rd, rt, rf, 0, 0, cond_hi(), 0)),
+];
+
+/// Lowers Z3-proved ARMv8.4-DIT `@cryptosafe` `ct_eq_mask(ra, rb)` (`-1` iff `ra == rb`, else `0`) into 3
+/// instructions (`CMP ra, rb; CSET rd, EQ; NEG rd, rd`).
+arm64_lower_dit_ct_eq_mask(rd: int, ra: int, rb: int) -> [int] = [
+  encode_inst(mk_inst(9, 31, ra, rb, 0, 0, 0, 0)),
+  encode_inst(mk_inst(22, rd, 0, 0, 0, 0, cond_eq(), 0)),
+  encode_inst(mk_inst(10, rd, 31, rd, 0, 0, 0, 0)),
+];
+
+/// Lowers Z3-proved ARMv8.4-DIT `@cryptosafe` overflow-free
+/// `floor((ra + rb) / 2) = (ra & rb) + ((ra ^ rb) >>s 1)`.
+arm64_lower_dit_avg_floor(rd: int, ra: int, rb: int, tmp: int) -> [int] = [
+  encode_inst(mk_inst(15, tmp, ra, rb, 0, 0, 0, 0)),
+  encode_inst(mk_inst(17, rd, ra, rb, 0, 0, 0, 0)),
+  arm64_encode_sbfx(rd, rd, 1, 63),
+  encode_inst(mk_inst(5, rd, tmp, rd, 0, 0, 0, 0)),
+];
+
 /// Tests ARM64 shifted-register `ADD`/`SUB`/`BIC`/`ORN`/`EON` and 1-to-2 instruction `ADD LSL` multiply.
 test_arm64_shifted_alu_and_mul_superopt() -> bool {
   // ADD x0, x1, x2, LSL #3 == 0x8B020C20 == 2332167200
@@ -336,6 +361,9 @@ test_arm64_dit_and_bitfield_superopt() -> bool {
   clamp_ws = arm64_lower_dit_clamp(0, 1, 2, 3);
   inc_ws = arm64_lower_dit_cond_inc(0, 1, 2);
   rng_ws = arm64_lower_dit_range_select(0, 1, 2, 3, 4, 5);
+  out_ws = arm64_lower_dit_range_outside_select(0, 1, 2, 3, 4, 5);
+  eq_ws = arm64_lower_dit_ct_eq_mask(0, 1, 2);
+  avg_ws = arm64_lower_dit_avg_floor(0, 1, 2, 3);
   dit_ok = abs_ws.len == 2
     && all_valid_words(abs_ws)
     && min_ws.len == 2
@@ -347,7 +375,13 @@ test_arm64_dit_and_bitfield_superopt() -> bool {
     && inc_ws.len == 2
     && all_valid_words(inc_ws)
     && rng_ws.len == 3
-    && all_valid_words(rng_ws);
+    && all_valid_words(rng_ws)
+    && out_ws.len == 3
+    && all_valid_words(out_ws)
+    && eq_ws.len == 3
+    && all_valid_words(eq_ws)
+    && avg_ws.len == 4
+    && all_valid_words(avg_ws);
   // Negative control: cond=15 is invalid for CSNEG/CSINC
   bad_cond = arm64_encode_csneg(0, 1, 1, 15) == -1 && arm64_encode_csinc(0, 1, 1, 14) == -1;
   // Bitfields: UBFX x0, x1, #8, #8; SBFX x0, x1, #8, #8; EXTR x0, x1, x1, #16
