@@ -6664,4 +6664,243 @@ info: 'ZedVerify.Z3OptPass4.superopt_mul_neg9' depends on axioms: [propext, Quot
 
 end Z3OptPass4
 
+/-! ## Offline Z3 Superoptimization Pass 4 & Pass 5 Bitvector Proofs (`Z3OptPass5`)
+
+Machine-checked Lean 4 kernel proofs (zero `sorry`, zero `Lean.ofReduceBool` /
+`Lean.trustCompiler`) for:
+- Signed outside-range fusion (`range_or_le_gt`, `range_or_le_ge`).
+- `@cryptosafe` constant-time branchless masks, select, and overflow-free signed
+  floor/ceil averages (`ct_eq_mask_exact`, `ct_lt_s_mask_exact`,
+  `ct_select_mask_exact`, `ct_avg_floor_s_exact`, `ct_avg_ceil_s_exact`).
+- 64-bit algebraic folds, non-negative arithmetic-to-logical shift lowering,
+  and positive shift-stride bounds (`algebraic_folds_i64`, `nonneg_ashr_eq_ushr`,
+  `stride_shl_positive`).
+-/
+namespace Z3OptPass5
+
+/-- Signed outside-range fusion (`x ≤s lo || hi <s x`):
+    for all 64-bit `lo <s intMax 64` and `lo + 1 ≤s hi`,
+    `(x ≤s lo || hi <s x) = ((hi - (lo + 1)) <u (x - (lo + 1)))`. -/
+theorem range_or_le_gt (x lo hi : BitVec 64)
+    (hlo : lo.slt (BitVec.intMax 64) = true)
+    (hhi : (lo + 1#64).sle hi = true) :
+    (x.sle lo || hi.slt x) = (hi - (lo + 1#64)).ult (x - (lo + 1#64)) := by
+  have hlt : lo.toInt < (2 : Int) ^ 63 - 1 := by
+    simpa [BitVec.slt, BitVec.toInt_intMax] using hlo
+  have hge := lo.le_toInt
+  have h1 : (1#64 : BitVec 64).toInt = 1 := by decide
+  have hadd : (lo + 1#64).toInt = lo.toInt + 1 := by
+    rw [BitVec.toInt_add, h1, Int.bmod_eq_of_le (by omega) (by omega)]
+  have heq : x.sle lo = x.slt (lo + 1#64) := by
+    apply Bool.eq_iff_iff.mpr
+    simp only [BitVec.sle, BitVec.slt, decide_eq_true_eq, hadd]
+    omega
+  rw [heq]
+  exact Z3OptPass3.range_check_signed_outside_or x (lo + 1#64) hi hhi
+
+/-- Signed outside-range fusion (`x ≤s lo || hi ≤s x`):
+    for all 64-bit `lo <s intMax 64` and `lo + 1 ≤s hi`,
+    `(x ≤s lo || hi ≤s x) = ((hi - (lo + 1)) ≤u (x - (lo + 1)))`. -/
+theorem range_or_le_ge (x lo hi : BitVec 64)
+    (hlo : lo.slt (BitVec.intMax 64) = true)
+    (hhi : (lo + 1#64).sle hi = true) :
+    (x.sle lo || hi.sle x) = (hi - (lo + 1#64)).ule (x - (lo + 1#64)) := by
+  have hlt : lo.toInt < (2 : Int) ^ 63 - 1 := by
+    simpa [BitVec.slt, BitVec.toInt_intMax] using hlo
+  have hge := lo.le_toInt
+  have h1 : (1#64 : BitVec 64).toInt = 1 := by decide
+  have hadd : (lo + 1#64).toInt = lo.toInt + 1 := by
+    rw [BitVec.toInt_add, h1, Int.bmod_eq_of_le (by omega) (by omega)]
+  have hcomp : (x.sle lo || hi.sle x) = !((lo + 1#64).sle x && x.slt hi) := by
+    apply Bool.eq_iff_iff.mpr
+    simp only [Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff,
+      BitVec.sle, BitVec.slt, decide_eq_true_eq, decide_eq_false_iff_not, hadd]
+    omega
+  rw [hcomp, Z3OptPass3.range_check_signed_half_open x (lo + 1#64) hi hhi]
+  apply Bool.eq_iff_iff.mpr
+  simp only [Bool.not_eq_true', BitVec.ult, BitVec.ule, decide_eq_false_iff_not, decide_eq_true_eq]
+  omega
+
+/-- Constant-time branchless equality mask:
+    `~(((a ^ b) | -(a ^ b)) >>s 63) = if a == b then -1 else 0`. -/
+theorem ct_eq_mask_exact (a b : BitVec 64) :
+    ~~~(BitVec.sshiftRight ((a ^^^ b) ||| (-(a ^^^ b))) 63) =
+      if a == b then (-1#64) else 0#64 := by
+  rw [peep_ct_ne_zero_mask (a ^^^ b)]
+  by_cases hab : a = b
+  · subst hab
+    have hxor : a ^^^ a = 0#64 := BitVec.xor_self
+    simp only [hxor, ↓reduceIte, beq_self_eq_true]
+    decide
+  · have hne : a ^^^ b ≠ 0#64 := fun h => hab (BitVec.xor_eq_zero_iff.mp h)
+    have hbeq : (a == b) = false := beq_false_of_ne hab
+    simp only [hne, ↓reduceIte, hbeq, Bool.false_eq_true]
+    decide
+
+/-- Constant-time branchless signed `<` mask:
+    `(((a - b) ^ ((a ^ b) & ((a - b) ^ a))) >>s 63) = if a <s b then -1 else 0`. -/
+theorem ct_lt_s_mask_exact (a b : BitVec 64) :
+    BitVec.sshiftRight (((a - b) ^^^ ((a ^^^ b) &&& ((a - b) ^^^ a)))) 63 =
+      if BitVec.slt a b then (-1#64) else 0#64 := by
+  have h := ctSignedLtMask_eq a b
+  unfold ctSignedLtMask at h
+  rw [h]
+  cases BitVec.slt a b
+  · decide
+  · decide
+
+/-- Constant-time branchless select mask:
+    for `m ∈ {0, -1}`, `b ^ ((a ^ b) & m) = if m == -1 then a else b`. -/
+theorem ct_select_mask_exact (m a b : BitVec 64) (hm : m = 0#64 ∨ m = (-1#64)) :
+    (b ^^^ ((a ^^^ b) &&& m)) = if m == (-1#64) then a else b := by
+  rcases hm with rfl | rfl
+  · have hbeq : (0#64 == (-1#64 : BitVec 64)) = false := by decide
+    simp only [hbeq, Bool.false_eq_true, ↓reduceIte, BitVec.and_zero, BitVec.xor_zero]
+  · have hall : (-1#64 : BitVec 64) = BitVec.allOnes 64 := by decide
+    simp only [beq_self_eq_true, ↓reduceIte, hall, BitVec.and_allOnes]
+    ext i hi
+    simp only [BitVec.getElem_xor]
+    cases a[i] <;> cases b[i] <;> rfl
+
+/-- Constant-time overflow-free signed floor average exactness in 65-bit signed arithmetic:
+    `signExtend 65 ((a & b) + ((a ^ b) >>s 1)) = (signExtend 65 a + signExtend 65 b) >>s 1`. -/
+theorem ct_avg_floor_s_exact (a b : BitVec 64) :
+    BitVec.signExtend 65 ((a &&& b) + BitVec.sshiftRight (a ^^^ b) 1) =
+      BitVec.sshiftRight (BitVec.signExtend 65 a + BitVec.signExtend 65 b) 1 := by
+  apply BitVec.toInt_inj.mp
+  have hse : ∀ x : BitVec 64, (BitVec.signExtend 65 x).toInt = x.toInt := by
+    intro x
+    have hxlo := x.le_toInt; have hxhi := x.toInt_lt
+    have hmin : min 65 64 = 64 := by decide
+    rw [BitVec.toInt_signExtend, hmin]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+  have hal := a.le_toInt; have hah := a.toInt_lt
+  have hbl := b.le_toInt; have hbh := b.toInt_lt
+  rw [hse, peep_ct_avg_floor_branchless, BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow,
+    BitVec.toInt_add, hse, hse, Int.bmod_eq_of_le (by omega) (by omega)]
+  simp
+
+/-- Constant-time overflow-free signed ceil average exactness in 65-bit signed arithmetic:
+    `signExtend 65 ((a | b) - ((a ^ b) >>s 1)) = (signExtend 65 a + signExtend 65 b + 1) >>s 1`. -/
+theorem ct_avg_ceil_s_exact (a b : BitVec 64) :
+    BitVec.signExtend 65 ((a ||| b) - BitVec.sshiftRight (a ^^^ b) 1) =
+      BitVec.sshiftRight (BitVec.signExtend 65 a + BitVec.signExtend 65 b + 1#65) 1 := by
+  apply BitVec.toInt_inj.mp
+  have hse : ∀ x : BitVec 64, (BitVec.signExtend 65 x).toInt = x.toInt := by
+    intro x
+    have hxlo := x.le_toInt; have hxhi := x.toInt_lt
+    have hmin : min 65 64 = 64 := by decide
+    rw [BitVec.toInt_signExtend, hmin]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+  have h1 : (1#65 : BitVec 65).toInt = 1 := by decide
+  have hal := a.le_toInt; have hah := a.toInt_lt
+  have hbl := b.le_toInt; have hbh := b.toInt_lt
+  have hsum : (BitVec.signExtend 65 a + BitVec.signExtend 65 b).toInt = a.toInt + b.toInt := by
+    rw [BitVec.toInt_add, hse, hse, Int.bmod_eq_of_le (by omega) (by omega)]
+  rw [hse, peep_ct_avg_ceil_branchless, BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow,
+    BitVec.toInt_add, hsum, h1, Int.bmod_eq_of_le (by omega) (by omega)]
+  simp
+
+/-- 64-bit algebraic fold identities bundle. -/
+theorem algebraic_folds_i64 (x : BitVec 64) :
+    (x &&& x = x) ∧ (x ||| x = x) ∧ (x ||| (-1#64) = (-1#64)) ∧
+      (x ^^^ x = 0#64) ∧ (x - x = 0#64) ∧ (x + x = x <<< 1) := by
+  refine ⟨BitVec.and_self, BitVec.or_self, ?_, BitVec.xor_self, BitVec.sub_self x,
+    Z3OptPass4.superopt_add_self_shl1 x⟩
+  rw [BitVec.or_comm]
+  exact Z3OptPass4.cong_bit_or_neg_one_annihilate x
+
+/-- For non-negative 64-bit signed integers (`0 ≤s x`), arithmetic shift right
+    equals logical shift right for every shift count `s.toNat % 64`. -/
+theorem nonneg_ashr_eq_ushr (x s : BitVec 64) (hx : (0#64).sle x = true) :
+    BitVec.sshiftRight x (s.toNat % 64) = x >>> (s.toNat % 64) := by
+  have hnonneg : (0 : Int) ≤ x.toInt := by simpa [BitVec.sle] using hx
+  have hmsb : x.msb = false := by
+    cases hm : x.msb
+    · rfl
+    · have := BitVec.toInt_neg_of_msb_true hm
+      omega
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_sshiftRight, BitVec.getLsbD_ushiftRight, hmsb]
+  have hnotle : ¬ (64 ≤ i) := by omega
+  simp only [hnotle, decide_false, Bool.not_false, Bool.true_and]
+  split
+  · rfl
+  · exact (BitVec.getLsbD_of_ge x (s.toNat % 64 + i) (by omega)).symm
+
+/-- For every shift amount `sh < 63`, `(1#64) <<< sh` is strictly positive in signed i64. -/
+theorem stride_shl_positive (sh : Nat) (hsh : sh < 63) :
+    (0#64).slt ((1#64) <<< sh) = true := by
+  have hpow_lt : 2 ^ sh < 2 ^ 63 := Nat.pow_lt_pow_right (by omega) hsh
+  have hpow_pos : 0 < 2 ^ sh := Nat.pow_pos (by omega)
+  have htoNat : ((1#64) <<< sh).toNat = 2 ^ sh := by
+    simp only [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, Nat.shiftLeft_eq]
+    rw [Nat.mod_eq_of_lt (by omega : 1 < 2 ^ 64), Nat.one_mul, Nat.mod_eq_of_lt (by omega)]
+  have h0 : (0#64 : BitVec 64).toNat = 0 := by decide
+  simp only [BitVec.slt, BitVec.toInt_eq_toNat_cond, decide_eq_true_eq, htoNat, h0]
+  split <;> split <;> omega
+
+/--
+info: 'ZedVerify.Z3OptPass5.range_or_le_gt' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms range_or_le_gt
+
+/--
+info: 'ZedVerify.Z3OptPass5.range_or_le_ge' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms range_or_le_ge
+
+/--
+info: 'ZedVerify.Z3OptPass5.ct_eq_mask_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ct_eq_mask_exact
+
+/--
+info: 'ZedVerify.Z3OptPass5.ct_lt_s_mask_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ct_lt_s_mask_exact
+
+/--
+info: 'ZedVerify.Z3OptPass5.ct_select_mask_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ct_select_mask_exact
+
+/--
+info: 'ZedVerify.Z3OptPass5.ct_avg_floor_s_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ct_avg_floor_s_exact
+
+/--
+info: 'ZedVerify.Z3OptPass5.ct_avg_ceil_s_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ct_avg_ceil_s_exact
+
+/--
+info: 'ZedVerify.Z3OptPass5.algebraic_folds_i64' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms algebraic_folds_i64
+
+/--
+info: 'ZedVerify.Z3OptPass5.nonneg_ashr_eq_ushr' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms nonneg_ashr_eq_ushr
+
+/--
+info: 'ZedVerify.Z3OptPass5.stride_shl_positive' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms stride_shl_positive
+
+end Z3OptPass5
+
 end ZedVerify
