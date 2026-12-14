@@ -486,12 +486,12 @@ fn wave_o17_middle_end_cryptosafe_and_error_paths() -> Res {
         zed_driver::MiddleEndLevel::Release,
     )?;
     assert!(rep_ok.applied);
-    let jit_ok = zed_driver::compile_and_run_with_mode(
+    let diff_ok = verify_differential_with_mode(
         "o17_prim_cov.zed",
         src_ok,
-        CompileConfig::at(zed_driver::MiddleEndLevel::Release),
+        &OracleConfig::default(),
         SyntaxMode::DotAssign,
     )?;
-    assert_eq!(jit_ok.value.to_string(), "1");
+    assert_eq!(diff_ok.jit_post_pe_canonical, "1");
     Ok(())
 }

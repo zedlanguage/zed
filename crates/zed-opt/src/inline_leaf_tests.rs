@@ -268,12 +268,18 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
     // Invalid nested Gamma branch inside leaf -> leaf_inline_cost hits `module.regions.get(rid)?` None.
     let mut m3 = build_leaf(true, false)?.0;
     // Non-matching foreign_imports entry covers the false branch of `fi.func == fid`.
-    m3.foreign_imports.push(zed_zir::ForeignImportDecl {
+    m3.foreign_imports.push(ZirForeignImport {
         func: FuncId(99),
-        symbol: intr2.intern("ext_fn"),
-        abi: zed_zir::ForeignAbi::C,
-        capability: None,
-        signature: None,
+        library: "m".into(),
+        symbol: "sin".into(),
+        isolated: false,
+        commutes_all: false,
+        params: vec![],
+        param_consumes: vec![],
+        ret: ZirFfiPrim::I64,
+        ret_must_consume: false,
+        release_symbol: None,
+        lost_atom: u32::MAX,
     });
     assert!(leaf_inline_cost(&m3, FuncId(0)).is_some());
     let lbody = m3.funcs.get(FuncId(0)).unwrap().body;
