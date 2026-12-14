@@ -342,7 +342,7 @@ fn hash_pre_spec_structural_distinguishes_entry_and_region_alias() -> TestRes {
 
     m_no_entry.edge_facts[ps[0].0 as usize].alias = AliasClass::Region(body);
     let (alpha_alias, struct_alias) = hash_pre_spec_structural(&m_no_entry, &interner)?;
-    assert_eq!(alpha_a, alpha_alias);
+    assert_ne!(alpha_a, alpha_alias);
     assert_ne!(struct_a, struct_alias);
     Ok(())
 }

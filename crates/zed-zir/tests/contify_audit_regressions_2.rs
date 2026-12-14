@@ -294,7 +294,7 @@ fn contify_preserves_remap_metadata_keypaths_and_static_patch_splice_plans() -> 
         lp[0],
         lp[2],
         false,
-        EmptyLevelPolicy::DropEmpty,
+        EmptyLevelPolicy::DropExplicit,
         None,
         map_f.clone(),
         syn,

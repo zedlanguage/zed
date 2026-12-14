@@ -365,12 +365,17 @@ fn contify_hierarchy_lca_dynamic_patches_tail_node_and_orphan_calls() -> TestRes
         )
         .with_dynamic_delta(spec_no_ver, &interner),
     );
+    let splice_prune = PatchDomainPrune {
+        may_emit_exists: false,
+        may_emit_missing: false,
+        may_emit_oob: true,
+    };
     b.attach_splice_plan(SplicePlan::new(
         PatchTargetKind::RankArray,
         ZirType::Int,
         ZirType::Int,
         Some(2),
-        prune,
+        splice_prune,
         vec![],
         None,
         syn,
@@ -382,7 +387,7 @@ fn contify_hierarchy_lca_dynamic_patches_tail_node_and_orphan_calls() -> TestRes
             ZirType::Int,
             ZirType::Int,
             Some(2),
-            prune,
+            splice_prune,
             vec![],
             None,
             syn,
