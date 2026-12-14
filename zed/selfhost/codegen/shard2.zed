@@ -85,6 +85,8 @@ import codegen.scalar_ret.{is_unboxed_scalar_repr};
 
 import codegen.ssa_bytes_fast.{bytes_tag_off};
 
+import codegen.ssa_flat_field_load.{bytes_slice_buf_tag_off};
+
 import codegen.ssa_flat_licm.{max_hoisted_per_theta};
 
 import codegen.ssa_flat_mut.{rec_payload_off};
@@ -96,6 +98,8 @@ import codegen.ssa_prim_domain.{congruence_divisible_by};
 import codegen.ssa_range_opt.{is_redundant_bitmask};
 
 import codegen.ssa_slp.{slp_carrier_lanes};
+
+import codegen.ssa_theta_dispatch.{mut_flat_licm_max_params};
 
 /// Verifies Shard 2 umbrella smoke checks across linalg and quant_simd subsystems.
 shard2_smoke_count() -> int {
