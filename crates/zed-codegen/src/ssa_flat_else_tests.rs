@@ -97,7 +97,15 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
     b.set_region_results(empty_eh, &[ps[0]])
         .expect("empty_eh res");
     let _ = b
-        .emit_else(r, &[], empty_eb, empty_eh, &[arr_f], sp)
+        .emit_else_handle(
+            r,
+            empty_eb,
+            &[],
+            Some(empty_eh),
+            &[],
+            std::slice::from_ref(&arr_f),
+            sp,
+        )
         .expect("empty_else");
     b.set_region_results(r, &[ps[0]]).expect("results");
 
