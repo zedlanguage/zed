@@ -464,16 +464,22 @@ edge_misc(a: [f64], b: [f64], n: int, m: int, sh: int[0..]) -> f64 {
       acc'
     }
   };
-  s4 = loop i {
-    initial acc = 0.0;
+  s4_rec = loop i {
+    initial .acc = 0.0;
     initial .arr = a;
     while i < n;
     acc' = acc + (arr[i] else #outOfBounds -> 0.0);
-    arr' = arr;
-  }.arr;
-  r1 = loop i { initial acc = 0.0; while i < n; acc' = acc + (s4[i] else #outOfBounds -> 0.0); acc' };
+  };
+  s4 = s4_rec.arr;
+  r1 = loop i {
+    initial acc = 0.0;
+    while i < n;
+    q = (i / (if i == 0 then 0 else i)) else #divByZero -> 0;
+    acc' = acc + (s4[i] else #outOfBounds -> 0.0) + f64(q);
+    acc'
+  };
   r2 = loop i { initial acc = 0.0; while i < n; acc' = acc + (s4[i] else #outOfBounds -> 0.0) * 2.0; acc' };
-  s1 + s2 + (s3[0] else #outOfBounds -> 0.0) + r1 + r2
+  s1 + s2 + (s3[0] else #outOfBounds -> 0.0) + r1 + r2 + s4_rec.acc
 }
 ";
     let prog = Program::compile("r10_ml_edges.zed", edge_src)?;
