@@ -24,7 +24,7 @@ mod theta_acc_refine;
 mod theta_arr_refine;
 
 use self::theta_acc_refine::{
-    eval_extra_prim_interval, refine_theta_accumulators, theta_max_trips,
+    eval_extra_prim_interval, refine_min_gamma_output, refine_theta_accumulators, theta_max_trips,
 };
 use self::theta_arr_refine::{
     ArrElemIv, collect_subregions_preorder, forward_arr_params, join_arr_branch_outputs,
@@ -164,7 +164,8 @@ fn propagate_region(
                 let brs = module.gamma_branches(branches).unwrap_or(&[]);
                 let fwd = &inputs[1.min(inputs.len())..];
                 changed |=
-                    propagate_branch_set(module, brs, fwd, outputs, in_crypto, bounds, arr_bounds);
+                    propagate_branch_set(module, brs, fwd, outputs, in_crypto, bounds, arr_bounds)
+                        | refine_min_gamma_output(module, node.kind, inputs, outputs, bounds);
             }
             NodeKind::ElseHandle {
                 body,

@@ -292,6 +292,32 @@ fn is_nonneg_assuming_slot(
     }
 }
 
+/// Refines a single-output `min(a, b)` `Gamma` output interval to
+/// `[min(a.lo, b.lo), min(a.hi, b.hi)]` (strictly tighter than branch join).
+pub(crate) fn refine_min_gamma_output(
+    module: &ZirModule,
+    kind: NodeKind,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+    bounds: &mut [Option<(i128, i128)>],
+) -> bool {
+    let [out] = outputs else {
+        return false;
+    };
+    if !is_pure_int(module, *out) {
+        return false;
+    }
+    let Some((a, b)) = match_gamma_min(module, kind, inputs) else {
+        return false;
+    };
+    match (bounds[a.index()], bounds[b.index()]) {
+        (Some((alo, ahi)), Some((blo, bhi))) => {
+            update_bound(bounds, *out, (alo.min(blo), ahi.min(bhi)))
+        }
+        _ => false,
+    }
+}
+
 fn match_gamma_min(
     module: &ZirModule,
     kind: NodeKind,
