@@ -191,7 +191,7 @@ fn pair_slab_atomic_recycle_drain_and_retire_paths() {
                 .alloc_tuple_pair_owned(chain2, Word::int(i))
                 .unwrap_or(Word::unit());
             chain3 = heap
-                .alloc_tuple(&[chain3, Word::int(i), Word::int(i + 1)])
+                .alloc_tuple_moving(&[chain3, Word::int(i), Word::int(i + 1)])
                 .unwrap_or(Word::unit());
         }
         assert!(heap.dec_rc(chain2).is_ok());
@@ -252,6 +252,7 @@ fn pair_slab_codec_sentinels_errors_and_oom_rollbacks() {
     assert_eq!(heap.live_objects(), 0);
 
     // `word_to_niched_pair` hitting len != 2 AFTER building a valid left subtree (rollback `vals`).
+    // SAFETY: All tuples are allocated on `heap` and owned by `root`.
     unsafe {
         let good_left = heap
             .alloc_tuple_pair_owned(Word::atom(leaf), Word::atom(leaf))
@@ -278,6 +279,7 @@ fn pair_slab_codec_sentinels_errors_and_oom_rollbacks() {
 
     // `word_to_niched_pair` budget OOM mid-tree triggers rollback cleanup with zero leaks.
     let mut lim_b = RtHeap::with_memory_limit(200);
+    // SAFETY: All tuples are allocated on `lim_b` and owned by `wt`.
     unsafe {
         let wl = lim_b
             .alloc_tuple_pair_owned(Word::atom(leaf), Word::atom(leaf))
