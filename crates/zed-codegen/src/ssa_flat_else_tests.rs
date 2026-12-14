@@ -444,6 +444,52 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
         .emit_theta(r2, tb, &[p2[0], c0, p2[1]], &[arr_f, idx_f, dyn_f], sp)
         .expect("theta");
     b.set_region_results(r2, &[tout[1]]).expect("r2 res");
+    // Exercise select_gamma for Unit, F32, F64, Atom(None) + ElseHandle(ArrayGet) with non-scalar Bool out_repr.
+    let s3 = interner.intern("select_all_reprs");
+    let f32_f = EdgeFact::typed(ZirType::F32);
+    let f64_f = EdgeFact::typed(ZirType::F64);
+    let unit_f = EdgeFact::typed(ZirType::Unit);
+    let atom_f = EdgeFact::typed(ZirType::Atom(None));
+    let (_, r3, p3) = b
+        .begin_function(
+            s3,
+            &[
+                ParamSpec::new(EdgeFact::typed(ZirType::Bool)),
+                ParamSpec::new(f32_f.clone()),
+                ParamSpec::new(f64_f.clone()),
+                ParamSpec::new(unit_f.clone()),
+                ParamSpec::new(atom_f.clone()),
+                ParamSpec::new(EdgeFact::typed(ZirType::Array(Box::new(ZirType::Bool)))),
+                ParamSpec::new(bounded(0, 10)),
+            ],
+            true,
+            sp,
+        )
+        .expect("fn3");
+    for (pv, ff) in [
+        (p3[1], f32_f),
+        (p3[2], f64_f),
+        (p3[3], unit_f),
+        (p3[4], atom_f),
+    ] {
+        let (bf, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bf");
+        b.set_region_results(bf, &[pv]).expect("bf res");
+        let (bt, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bt");
+        b.set_region_results(bt, &[pv]).expect("bt res");
+        let _ = b
+            .emit_gamma(r3, p3[0], &[], &[bf, bt], &[ff], sp)
+            .expect("sel_g");
+    }
+    let b_out = emit_else_arr_get(
+        &mut b,
+        r3,
+        p3[5],
+        p3[6],
+        oob,
+        EdgeFact::typed(ZirType::Bool),
+        sp,
+    );
+    b.set_region_results(r3, &[b_out]).expect("r3 res");
     let m = b.finish();
     let rc = plan_module_rc(&m).expect("rc");
     verify_rc_balance(&m, &rc).expect("verify");
