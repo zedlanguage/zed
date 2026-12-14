@@ -192,6 +192,9 @@ jobs:
             zed/tests/parallel_rc/*.zed \
             zed/tests/stage_pe/*.zed \
             zed/tests/ad_calculus/*.zed \
+            zed/tests/effects_caps/cryptosafe_secret.zed \
+            zed/tests/effects_caps/purity_and_taint.zed \
+            zed/tests/bench_pmu/*.zed \
             zed/tests/diagnostics/repaired_*.zed; do
             [ -f "$suite" ] || continue
             "$BIN" check --deny-warnings --dot-assign "$suite"
@@ -278,6 +281,22 @@ jobs:
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/lib/arch/arch_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/lib/arch/arch_test.zed
           wasi_suites=0
+          for suite in \
+            zed/tests/syntax/*.zed \
+            zed/tests/types_domains/*.zed \
+            zed/tests/loops_gen/*.zed \
+            zed/tests/parallel_rc/*.zed \
+            zed/tests/stage_pe/*.zed \
+            zed/tests/ad_calculus/*.zed \
+            zed/tests/effects_caps/cryptosafe_secret.zed \
+            zed/tests/effects_caps/purity_and_taint.zed \
+            zed/tests/bench_pmu/*.zed \
+            zed/tests/diagnostics/repaired_*.zed; do
+            [ -f "$suite" ] || continue
+            "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
+            "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
+            wasi_suites=$((wasi_suites + 1))
+          done
           for selfhost_dir in \
             zed/tests/selfhost_suite \
             zed/tests/selfhost_suite_part2 \
