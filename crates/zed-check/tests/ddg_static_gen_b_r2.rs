@@ -881,8 +881,8 @@ probe(x: int) -> int | #a(val: int) | #b = if x == 0 { #b } else { #a(val: x) };
         initial .hi = n;
         while lo < hi;
         mid = (lo + hi) div 2;
-        lo' = if (probe(mid) else #a(val: v) -> v else #b -> 0) == 0 { mid + 1 } else { lo };
-        hi' = if (probe(mid) else (#a | #b) -> 0 else _ -> 1) == 0 { hi } else { mid };
+        lo' = if (probe(mid) else #a(val: v) -> v, #b -> 0) == 0 { mid + 1 } else { lo };
+        hi' = if (probe(mid) else (#a | #b) -> 0, _ -> 1) == 0 { hi } else { mid };
     };
     r.lo
 }
@@ -893,7 +893,7 @@ probe(x: int) -> int | #a(val: int) | #b = if x == 0 { #b } else { #a(val: x) };
         while lo < hi;
         mid = (lo + hi) div 2;
         lo' = if (xs[mid] else _ -> 0) < 5 { mid + 1 } else { lo };
-        hi' = if (probe(mid) else #a(val: 1) -> 0 else #a(val: _) -> 1 else #b -> 2) < 5 { hi } else { mid };
+        hi' = if (probe(mid) else #a(val: 1) -> 0, #a(val: _) -> 1, #b -> 2) < 5 { hi } else { mid };
     };
     r.lo
 }

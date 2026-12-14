@@ -150,22 +150,24 @@ main() -> (int, int, int, int, int) = (
 );
 "#;
 
-const BENCH_MULTIARM_SRC: &str = r#"step_probe(i: int) -> int | #outOfBounds | #divByZero | #other {
-  r = i mod 4;
-  if r == 0 { #outOfBounds }
-  else if r == 1 { #divByZero }
-  else if r == 2 { #other }
-  else { i }
-}
+const BENCH_MULTIARM_SRC: &str = r#"local add_acc(a: int, b: int) -> int = a + b;
 
-bench_multiarm_loop(n: int) -> int = loop i {
-  initial .acc = 0;
-  while i < n;
-  v = step_probe(i) else #outOfBounds -> 1, #divByZero -> 2, #_ -> 3;
-  acc' = acc + v;
-}.acc;
+bench_multiarm_loop(n: int) -> int = {
+  res = loop i {
+    initial .acc = 0;
+    while i < n;
+    r = i mod 4;
+    raw = if r == 0 { #outOfBounds }
+      else if r == 1 { #divByZero }
+      else if r == 2 { #other }
+      else { i };
+    v = raw else #outOfBounds -> 1, #divByZero -> 2, #_ -> 3;
+    acc' = add_acc(acc, v);
+  }.acc;
+  res
+};
 
-main() -> int = bench_multiarm_loop(16);
+main(m: MainArgs) -> int = bench_multiarm_loop(m.args.len + 16);
 "#;
 
 fn verify_4way_and_stripped_elf(tag: &str, src: &str, mode: SyntaxMode, expected: &str) -> TestRes {

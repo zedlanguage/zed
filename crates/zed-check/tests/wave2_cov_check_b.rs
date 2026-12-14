@@ -344,7 +344,7 @@ main(s: int, flag: bool) -> int {
     };
     t_br = store_begin(s);
     _ = if flag { store_commit(t_br); 1 } else { 2 };
-    _ = (store_begin(s) else #a -> 1 else #b -> 2);
+    _ = (store_begin(s) else #a -> 1, #b -> 2);
     tx2 = store_begin(s);
     f = () -> { z = match 1 { _ -> tx2 }; _ = { 1 -> z }; _ = z.x; z };
     _ = f();
