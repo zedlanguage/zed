@@ -10,9 +10,10 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_rt::{ObjTag, tag};
-use zed_zir::ValueId;
+use zed_zir::{ConstVal, NodeKind, PrimOp, ValueId, ZirModule};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
+use crate::match_plan::is_cryptosafe_switch_scope;
 use crate::ssa_coll::{emit_record_get_slow, emit_record_with_slow, unbox_owned_word};
 use crate::ssa_flat_vec::{
     FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, create_slow_merge, finish_word_merge, guard_step,
@@ -233,6 +234,34 @@ pub(crate) fn emit_record_with_fast<M: Module>(
     finish_word_merge(fl, merge_blk, out_repr)
 }
 
+fn is_ct_rc_scope(zir: &ZirModule, vid: ValueId) -> bool {
+    let Some(rid) = zir.values.get(vid).map(|v| v.region) else {
+        return false;
+    };
+    if is_cryptosafe_switch_scope(zir, rid) {
+        return true;
+    }
+    zir.region_nodes(rid).unwrap_or(&[]).iter().any(|&nid| {
+        matches!(
+            zir.nodes.get(nid).map(|n| n.kind),
+            Some(NodeKind::Prim(PrimOp::RangeContains))
+        ) && zir
+            .node_inputs(nid)
+            .and_then(|ins| ins.first().copied())
+            .and_then(|sv| zir.values.get(sv))
+            .and_then(|vd| match vd.origin {
+                zed_zir::ValueOrigin::NodeOutput { node, .. } => zir.nodes.get(node),
+                _ => None,
+            })
+            .and_then(|cn| match cn.kind {
+                NodeKind::Const(ConstVal::Bytes(span)) => zir.bytes_pool.get(span.as_range()),
+                _ => None,
+            })
+            .and_then(zed_zir::decode_interval_set_spec)
+            .is_some_and(|spec| spec.constant_time)
+    })
+}
+
 /// Inline `SmallString`/`RopeLeaf` (`StrByteLen`) and `SmallBytes`/`BytesBuf`
 /// (`BytesLen`) byte-length fast path with cold C-ABI fallback.
 fn emit_inline_rc_step<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId, is_inc: bool) {
@@ -241,6 +270,13 @@ fn emit_inline_rc_step<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId
     } else {
         fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, vid)
     };
+    if is_ct_rc_scope(fl.mctx.zir, vid) {
+        let val = fl.val(vid);
+        let (wt, wp) = box_to_word(&mut fl.builder, val);
+        let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+        fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+        return;
+    }
     if fl.mctx.share.is_atomic(fl.mctx.zir, vid) {
         let val = fl.val(vid);
         let (wt, wp) = box_to_word(&mut fl.builder, val);
