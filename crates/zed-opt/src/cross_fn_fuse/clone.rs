@@ -409,3 +409,45 @@ fn collect_node_local_producers(
         }
     }
 }
+
+/// Returns `true` when `handler` and its child regions neither execute `LoadParam`
+/// nor reference `handler`'s own region parameters.
+pub(super) fn handler_is_param_free(module: &ZirModule, handler: RegionId) -> bool {
+    let Some(hreg) = module.regions.get(handler) else {
+        return false;
+    };
+    collect_subtree_regions(module, handler)
+        .into_iter()
+        .all(|r| {
+            module.regions.get(r).is_some_and(|reg| {
+                !reg.results.iter().any(|v| hreg.params.contains(v))
+                    && reg.nodes.iter().all(|&n| {
+                        !matches!(
+                            module.nodes.get(n).map(|nd| nd.kind),
+                            Some(NodeKind::LoadParam { .. })
+                        ) && !module
+                            .node_inputs(n)
+                            .unwrap_or(&[])
+                            .iter()
+                            .any(|v| hreg.params.contains(v))
+                    })
+            })
+        })
+}
+
+/// Inserts `nodes` directly before `target` in `rid`'s node list.
+pub(super) fn insert_nodes_before(
+    module: &mut ZirModule,
+    rid: RegionId,
+    target: NodeId,
+    nodes: &[NodeId],
+) {
+    if let Some(reg) = module.regions.get_mut(rid) {
+        let pos = reg
+            .nodes
+            .iter()
+            .position(|&n| n == target)
+            .unwrap_or(reg.nodes.len());
+        reg.nodes.splice(pos..pos, nodes.iter().copied());
+    }
+}

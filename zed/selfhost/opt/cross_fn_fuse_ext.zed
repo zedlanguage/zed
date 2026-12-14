@@ -1,0 +1,135 @@
+//! Extended cross-function collection fusion lockstep mirror:
+//! - Associative `ParFold` + `Discard`/`Reindex` chain hoisting (with `f64` reassociation guard),
+//! - Multi-parameter consumer sibling-producer clustering,
+//! - Unconditional `0..<hi` indexable-producer deforestation for 2-input zipped pipelines.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_parfold.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_parfold_emit.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_zip.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_m_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_n_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_o_tests.rs
+
+/// Exact associative reduction operator kind eligible for stream-hoisted `ParFold` fusion.
+type ParFoldBinOp = #intAdd
+  | #intMul
+  | #intMin
+  | #intMax
+  | #intBitAnd
+  | #intBitOr
+  | #intBitXor
+  | #boolAnd
+  | #boolOr
+  | #f64Add;
+
+/// High-ZIR stream combinator stage hoisted ahead of a `ParFold` consumer.
+type StreamCombinatorStage = #discardEven | #reindexScaleBias(int, int);
+
+/// Unconditional `0..<limit` indexable producer descriptor `i * scale + bias`.
+struct IndexableRangeSpec { limit: int, scale: int, bias: int }
+
+/// Returns `true` when [op] is bit-exact associative and safe to reassociate left-to-right. Rejects `#f64Add`
+/// to preserve `CanonicalTreeReducer` 4-way bit-identity on floating-point folds.
+parfold_op_is_hoistable(op: ParFoldBinOp) -> bool = match op { #f64Add -> false, _ -> true };
+
+/// Combines accumulator [acc] with element [elem] under exact integer operator [op].
+local eval_int_parfold_step(op: ParFoldBinOp, acc: int, elem: int) -> int = match op {
+  #intAdd -> acc + elem,
+  #intMul -> acc * elem,
+  #intMin -> if elem < acc then elem else acc,
+  #intMax -> if elem > acc then elem else acc,
+  _ -> acc + elem,
+};
+
+/// Hoists a `0..<limit` producer through `Discard`/`Reindex` [stages] directly into a `ParFold`.
+hoist_parfold_combinator_chain(
+  prod: IndexableRangeSpec,
+  stages: [StreamCombinatorStage],
+  op: ParFoldBinOp,
+  empty_val: int,
+) -> int {
+  res = loop i {
+    initial .acc: int = empty_val;
+    initial .has_elem: bool = false;
+    while i < prod.limit;
+    v0 = i * prod.scale + prod.bias;
+    step = loop j {
+      initial .cur: int = v0;
+      initial .alive: bool = true;
+      while j < stages.len && alive;
+      st = stages[j] else #outOfBounds -> #discardEven;
+      (cur', alive') = match st {
+        #discardEven -> (cur, cur mod 2 == 0),
+        #reindexScaleBias(a, b) -> (cur * a + b, true),
+      };
+    };
+    if step.alive {
+      acc' = if has_elem then eval_int_parfold_step(op, acc, step.cur) else step.cur;
+      has_elem' = true;
+    };
+  };
+  if res.has_elem then res.acc else empty_val
+}
+
+/// Evaluates a materialized 2-input zipped dot product over [a] and [b].
+eval_materialized_zip_dot(a: IndexableRangeSpec, b: IndexableRangeSpec) -> int {
+  xs = loop i {
+    initial .arr: [int] = [];
+    while i < a.limit;
+    arr' = arr.push(i * a.scale + a.bias);
+  }.arr;
+  ys = loop i {
+    initial .arr: [int] = [];
+    while i < b.limit;
+    arr' = arr.push(i * b.scale + b.bias);
+  }.arr;
+  lim = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .acc: int = 0;
+    while i < lim;
+    va = xs[i] else #outOfBounds -> 0;
+    vb = ys[i] else #outOfBounds -> 0;
+    acc' = acc + va * vb;
+  }.acc
+}
+
+/// Deforested zero-RAM 2-input zipped dot product computing elements inline with bounds guards.
+deforest_indexable_zip_dot(a: IndexableRangeSpec, b: IndexableRangeSpec) -> int {
+  len_a = if a.limit > 0 then a.limit else 0;
+  len_b = if b.limit > 0 then b.limit else 0;
+  lim = if len_a < len_b then len_a else len_b;
+  loop i {
+    initial .acc: int = 0;
+    while i < lim;
+    va = if i >= 0 && i < len_a then i * a.scale + a.bias else 0;
+    vb = if i >= 0 && i < len_b then i * b.scale + b.bias else 0;
+    acc' = acc + va * vb;
+  }.acc
+}
+
+/// Self-test verifying `ParFold` associativity guard, combinator hoisting, and zip deforestation.
+test_cross_fn_fuse_ext() -> bool {
+  ok_guard = parfold_op_is_hoistable(#intAdd)
+    && parfold_op_is_hoistable(#intMin)
+    && !parfold_op_is_hoistable(#f64Add);
+  p_a = IndexableRangeSpec(limit: 10, scale: 3, bias: 1);
+  r_a = hoist_parfold_combinator_chain(p_a, [#reindexScaleBias(2, 5)], #intAdd, 0);
+  p_b = IndexableRangeSpec(limit: 10, scale: 1, bias: 1);
+  r_b = hoist_parfold_combinator_chain(p_b, [#discardEven, #reindexScaleBias(3, 0)], #intAdd, 0);
+  r_empty = hoist_parfold_combinator_chain(
+    IndexableRangeSpec(limit: 0, scale: 1, bias: 0),
+    [#discardEven],
+    #intAdd,
+    -7,
+  );
+  za = IndexableRangeSpec(limit: 10, scale: 2, bias: 1);
+  zb = IndexableRangeSpec(limit: 10, scale: 3, bias: 2);
+  ref_zip = eval_materialized_zip_dot(za, zb);
+  def_zip = deforest_indexable_zip_dot(za, zb);
+  ok_guard && r_a == 340 && r_b == 90 && r_empty == -7 && ref_zip == 2045 && def_zip == ref_zip
+}
