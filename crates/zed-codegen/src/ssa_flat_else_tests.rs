@@ -31,7 +31,7 @@ fn compile_speed(b: ModuleBuilder, atoms: AtomTable) {
     let cfg = JitConfig {
         opt_level: OptLevel::Speed,
         enable_proof_opts: true,
-        atoms: atoms.clone(),
+        atoms,
     };
     let _jit = JitModule::compile(&m, &rc, cfg).expect("compile");
     let aot_cfg = crate::AotConfig {
