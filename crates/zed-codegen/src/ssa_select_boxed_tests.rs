@@ -181,9 +181,11 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
     let (_, _bo) = b.emit_gamma(r, pred, &[], &[bbf, bbt], &[bool_f()], sp())?;
     // Arm with extra Drop(third_val) not in [res_f, res_t] -> exercises ops_ok == false.
     let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
-    let (_, extra_arr) = b.emit_prim(r, PrimOp::ArrayMake, &[a, bv], arr_f, sp())?;
+    let (_, extra_arr) = b.emit_prim(r, PrimOp::ArrayMake, &[a, bv], arr_f.clone(), sp())?;
+    let (_, z0) = b.emit_const(r, ConstVal::Int(Int::from(0)), const_f(0), sp())?;
     let (dbf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, len_arr) = b.emit_prim(dbf, PrimOp::ArrayLen, &[extra_arr], mixed_f(), sp())?;
+    let (_, mutated) = b.emit_prim(dbf, PrimOp::ArraySet, &[extra_arr, z0, a], arr_f, sp())?;
+    let (_, len_arr) = b.emit_prim(dbf, PrimOp::ArrayLen, &[mutated], mixed_f(), sp())?;
     b.set_region_results(dbf, &[len_arr])?;
     let (dbt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(dbt, &[a])?;

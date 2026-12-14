@@ -300,7 +300,8 @@ fn collect_flat_accesses_walks_else_gamma_and_theta_bodies() -> TestRes {
 }
 
 /// `ElseHandle(ArraySet(arr, idx, val)) else _ -> []` with bounded `FlatElemSsa::I64` `val`.
-/// Handler returns a fresh empty array so `arr` is never `Dup`'d and stays uniquely hoisted!
+/// `arr` is captured directly by `ElseBody` (not forwarded to `ElseHandler`) so `arr` is
+/// never `Dup`'d and stays uniquely hoisted in `hoisted_mut_flat_vecs`.
 fn else_set(
     b: &mut ModuleBuilder,
     it: &mut Interner,
@@ -310,23 +311,14 @@ fn else_set(
     val: ValueId,
 ) -> BuildRes<ValueId> {
     let val_f = int_f(0, 1_100);
-    let (eb, ebp) = b.create_region(
-        RegionKind::ElseBody,
-        &[ps(&arr_f()), ps(&int_f(0, 21)), ps(&val_f)],
-    )?;
-    let (_, s) = b.emit_prim(
-        eb,
-        PrimOp::ArraySet,
-        &[ebp[0], ebp[1], ebp[2]],
-        arr_f(),
-        sp(),
-    )?;
+    let (eb, ebp) = b.create_region(RegionKind::ElseBody, &[ps(&int_f(0, 21)), ps(&val_f)])?;
+    let (_, s) = b.emit_prim(eb, PrimOp::ArraySet, &[arr, ebp[0], ebp[1]], arr_f(), sp())?;
     b.set_region_results(eb, &[s])?;
     let atom_f = EdgeFact::typed(ZirType::Atom(None));
     let mut handler = || -> BuildRes<RegionId> {
         let (h, _) = b.create_region(
             RegionKind::ElseHandler,
-            &[ps(&atom_f), ps(&arr_f()), ps(&int_f(0, 21)), ps(&val_f)],
+            &[ps(&atom_f), ps(&int_f(0, 21)), ps(&val_f)],
         )?;
         let (_, empty) = b.emit_prim(h, PrimOp::ArrayMake, &[], arr_f(), sp())?;
         b.set_region_results(h, &[empty])?;
@@ -337,15 +329,7 @@ fn else_set(
         atom: it.intern("outOfBounds"),
         handler: ea,
     };
-    let outs = b.emit_else_handle(
-        region,
-        eb,
-        &[arm],
-        Some(ed),
-        &[arr, idx, val],
-        &[arr_f()],
-        sp(),
-    )?;
+    let outs = b.emit_else_handle(region, eb, &[arm], Some(ed), &[idx, val], &[arr_f()], sp())?;
     Ok(outs.1[0])
 }
 
