@@ -343,8 +343,8 @@ pub fn linear_stride_of(step: &[i64], strides: &[usize]) -> Result<i64, Wavefron
     }
     let mut acc = 0i128;
     for (&v, &s) in step.iter().zip(strides) {
-        let s = i128::try_from(s).map_err(|_| OVERFLOW)?;
-        acc = acc.checked_add(i128::from(v) * s).ok_or(OVERFLOW)?;
+        let term = i128::from(v) * (s as i128);
+        acc = acc.checked_add(term).ok_or(OVERFLOW)?;
     }
     to_i64(acc)
 }
@@ -360,8 +360,7 @@ const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 
 fn pair_step(normal: &[i64], r: usize, s: usize) -> Result<Vec<i64>, WavefrontError> {
     let (nr, ns) = (i128::from(normal[r]), i128::from(normal[s]));
-    let g = gcd_u128(nr.unsigned_abs(), ns.unsigned_abs());
-    let g = i128::try_from(g).map_err(|_| OVERFLOW)?;
+    let g = gcd_u128(nr.unsigned_abs(), ns.unsigned_abs()) as i128;
     let (mut vr, mut vs) = (ns / g, -(nr / g));
     if vr < 0 {
         vr = -vr;

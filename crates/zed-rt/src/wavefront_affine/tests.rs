@@ -248,5 +248,13 @@ fn skew_error_and_overflow_edges() -> TestResult {
     assert_eq!(st.step, vec![3, 2]);
     let zero_step = skew::solve_simd_step(&[1, 0], &[8, 1])?.ok_or("unit axis")?;
     assert_eq!(zero_step.step, vec![0, 1]);
+    assert!(UnimodularSkew::from_parts(2, &[2, 0, 0, 1], &[1, 0, 0, 1]).is_err());
+    assert!(
+        skew::plan_unimodular_skew(&[0, -1], &[vec![0, -1]])?
+            .verify()
+            .is_ok()
+    );
+    assert!(skew::plan_unimodular_skew(&[1, 1], &[vec![-1, 0]]).is_err());
+    assert!(skew::verify_step_in_kernel(&[1, 1], &[1, 1]).is_err());
     Ok(())
 }
