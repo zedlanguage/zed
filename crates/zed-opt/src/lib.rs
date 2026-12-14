@@ -72,6 +72,8 @@ pub mod loop_nest_opt;
 mod ml_view;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
 pub mod newton_fix;
+#[cfg(test)]
+mod o15c_cov_topoff_tests;
 /// Pass 2: leveled producer-consumer and multi-pass reduction fusion (online softmax, FlashAttention, matmul epilogues + normalization; `docs/TODO.md` §6.1).
 pub mod online_reduce_fuse;
 /// Static work-stealing fork planner, cheap-first `ParBool` filter, `SpeculativeSelect` admission, and bottom-up HEFT/LPT DAG coarsening (`R7-02b/par-fork-plan`).
