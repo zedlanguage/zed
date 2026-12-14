@@ -468,16 +468,56 @@ fn ssa_niche_pair_and_coll_pair_edge_lowering_paths() {
         .emit_prim(
             root,
             PrimOp::TupleMake,
-            &[o4, slow_get, pair_reused],
+            &[o4, slow_get],
             EdgeFact::typed(ZirType::Unknown),
             sp,
         )
         .expect("out_tup");
     b.set_region_results(root, &[out_tup]).expect("res");
+    let (_, r_reuse, p_reuse) = b
+        .begin_function(
+            interner.intern("o3a_pair_reused_fn"),
+            &[ParamSpec {
+                name: None,
+                fact: EdgeFact::typed(tree_ty.clone()),
+            }],
+            true,
+            sp,
+        )
+        .expect("fn_reuse");
+    let (_, a_leaf_r) = b
+        .emit_const(
+            r_reuse,
+            ConstVal::Atom(leaf),
+            EdgeFact::typed(tree_ty.clone()),
+            sp,
+        )
+        .expect("alr");
+    let (_, _keep_p) = b
+        .emit_prim(
+            r_reuse,
+            PrimOp::AtomIs(leaf),
+            &[p_reuse[0]],
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )
+        .expect("kp");
+    let (_, pair_reused_only) = b
+        .emit_prim(
+            r_reuse,
+            PrimOp::TupleMake,
+            &[a_leaf_r, a_leaf_r],
+            EdgeFact::typed(tree_ty),
+            sp,
+        )
+        .expect("pair_reused_only");
+    b.set_region_results(r_reuse, &[pair_reused_only])
+        .expect("res_r");
     let zir = b.finish();
     let rc = plan_module_rc(&zir).expect("rc");
     let opt = analyze_module_opts(&zir, &rc, true);
-    assert!(matches!(opt.repr(pair_reused), ValRepr::NichedPtr(_)));
+    assert!(matches!(opt.repr(pair_reused_only), ValRepr::NichedPtr(_)));
     let clif = dump_module_clif(&zir, &rc, atoms, OptLevel::Speed, true).expect("clif");
     assert!(clif.contains("function ") && clif.contains("call "));
+    let _ = pair_reused;
 }
