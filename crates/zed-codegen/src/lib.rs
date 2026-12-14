@@ -142,6 +142,10 @@ mod ssa_flat_vec;
 mod ssa_flat_vec_tests;
 pub mod ssa_gen;
 mod ssa_loop_prealloc;
+/// Native Cranelift SIMD (`I64X2` / `I32X4`) and `HeartbeatScheduler` parallel
+/// nested-loop codegen (`Wave O23`).
+pub mod ssa_loop_vec_par;
+mod ssa_loop_vec_par_ir;
 pub mod ssa_lower;
 mod ssa_lower_ext;
 mod ssa_lower_frame;
@@ -480,6 +484,36 @@ pub(crate) fn invoke_simd_jit_6(
     unsafe {
         let entry: extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64 =
             std::mem::transmute(kernel.entry_ptr());
+        entry(in0, in1, out0, out1, arg0, arg1)
+    }
+}
+
+/// Lifetime-bound finalized 6-register JIT kernel entrypoint address (`Send + Sync`).
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedJitAddr6<'a> {
+    pub(crate) addr: usize,
+    pub(crate) _life: std::marker::PhantomData<&'a ()>,
+}
+
+/// Invokes a borrow-checked finalized 6-register JIT kernel across worker threads.
+pub(crate) fn invoke_simd_jit_6_addr(
+    token: ValidatedJitAddr6<'_>,
+    in0: *const u8,
+    in1: *const u8,
+    out0: *mut u8,
+    out1: *mut u8,
+    arg0: i64,
+    arg1: i64,
+) -> i64 {
+    #[expect(
+        unsafe_code,
+        reason = "ValidatedJitAddr6 borrows a finalized JITModule lowered via init_simd_sig"
+    )]
+    // SAFETY: `token` is bound to a live finalized `JITModule` with 6-register C-ABI signature
+    // and caller-validated disjoint slice bounds.
+    unsafe {
+        let entry: extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64 =
+            std::mem::transmute(token.addr);
         entry(in0, in1, out0, out1, arg0, arg1)
     }
 }

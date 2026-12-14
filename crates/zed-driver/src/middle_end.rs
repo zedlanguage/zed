@@ -29,7 +29,7 @@ pub use strategy_driver::{
 pub use guard::unsupported_table;
 use guard::{
     optimize_and_check, run_ad_opt_pass, run_contify_scc_pass, run_reactive_and_stream_passes,
-    run_rec_dp_pass, validate_cryptosafe_entries,
+    run_rec_dp_pass, run_wave_o8_and_loop_nest_passes, validate_cryptosafe_entries,
 };
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
@@ -168,6 +168,11 @@ pub struct MiddleEndReport {
     pub rec_dp_lowered: usize,
     /// `d >= 2` affine-wavefront DP rewrites carrying a certified `ThetaWavefrontSpec` (`Wave O22A`).
     pub rec_dp_wavefronts: usize,
+    /// Invariant inner `Theta` reductions hoisted out of outer `Theta` loops (`Wave O23`).
+    pub nested_reductions_hoisted: usize,
+    /// Unit-stride induction `PrimOp::Mod` sites strength-reduced to wraparound `rem`
+    /// counters (`Wave O23`).
+    pub iv_mod_strength_reduced: usize,
 }
 
 impl MiddleEndReport {
@@ -464,9 +469,7 @@ fn run_egraph_and_fusion_passes(
     let had_ddg = !opt.ddg_ranks.is_empty();
     let tu = zed_opt::unpack_theta_aggregate_state_validated(opt);
     needs_rc |= tu.slots_unpacked > 0;
-    let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
-    (report.gamma_facts_refined, report.theta_licm_hoisted) = (gr.facts_refined, tl.nodes_hoisted);
-    needs_rc |= (gr.facts_refined > 0) | (tl.nodes_hoisted > 0);
+    needs_rc |= run_wave_o8_and_loop_nest_passes(opt, report);
     if needs_rc {
         if had_ddg || !opt.ddg_ranks.is_empty() {
             crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;

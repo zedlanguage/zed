@@ -66,6 +66,9 @@ pub use intrinsic_vec::{
 };
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
 pub mod laws;
+/// General nested-loop invariant reduction hoisting, unit-stride modulo strength
+/// reduction, and SIMD/parallel planning (`Wave O23`).
+pub mod loop_nest_opt;
 mod ml_view;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
 pub mod newton_fix;
@@ -182,6 +185,12 @@ pub use inline_leaf::{InlineLeafReport, inline_small_leaf_calls};
 pub use laws::{
     LawConfig, LawPassResult, LawStats, LawWitness, LawWitnessDetail, OptLevel, PortCommutativity,
     apply_law, optimize_laws,
+};
+pub use loop_nest_opt::{
+    DEFAULT_MIN_WORK_QUANTUM, LoopNestOptConfig, LoopNestOptReport, LoopNestOptResult,
+    LoopParVecPlan, ParVecRejectReason, ThetaLoopPlanEntry, hoist_nested_invariant_reductions,
+    optimize_loop_nests, optimize_loop_nests_with_config, plan_loop_nest_par_vec,
+    strength_reduce_unit_stride_mods,
 };
 pub use newton_fix::{
     BitsetSemiring, BoolSemiring, IdempotentSemiring, MinMaxBottleneck, NewtonConfig, NewtonError,

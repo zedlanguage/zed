@@ -151,6 +151,22 @@ pub(super) fn run_rec_dp_pass(
     Ok(())
 }
 
+pub(super) fn run_wave_o8_and_loop_nest_passes(
+    opt: &mut ZirModule,
+    report: &mut MiddleEndReport,
+) -> bool {
+    let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
+    report.gamma_facts_refined = gr.facts_refined;
+    report.theta_licm_hoisted = tl.nodes_hoisted;
+    let ln = zed_opt::optimize_loop_nests(opt, zed_opt::OptLevel::Release);
+    report.nested_reductions_hoisted = ln.report.nested_reductions_hoisted;
+    report.iv_mod_strength_reduced = ln.report.iv_mod_strength_reduced;
+    report.vectorized_loops += ln.report.data_parallel_loops + ln.report.simd_reduction_loops;
+    if ln.report.changed {
+        *opt = ln.module;
+    }
+    (gr.facts_refined > 0) | (tl.nodes_hoisted > 0) | ln.report.changed
+}
 pub(super) fn run_contify_scc_pass(
     opt: &mut ZirModule,
     rc: &mut zed_zir::ModuleRcPlan,

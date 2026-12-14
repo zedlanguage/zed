@@ -1,0 +1,363 @@
+//! General nested-loop vectorization, parallelization, invariant reduction hoisting, and mod SR.
+//!
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/mod.rs, crates/zed-opt/src/loop_nest_opt/iv_mod_sr.rs
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/nested_licm.rs
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/par_vec_plan.rs
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/signs.rs, crates/zed-opt/src/loop_nest_opt/util.rs
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/tests.rs
+//!
+//! ## Invariants
+//! - Unit-stride `Mod(base + j, u)` requires `j_0 >= 0`, `j' = j + 1`, `base >= 0`, and invariant `u`.
+//! - Unproved divisor signs unswitch under `u > 0` so `u <= 0` preserves `#divByZero` semantics.
+//! - Nested `Theta` reduction hoisting requires pure outer-invariant steps and 0-trip outer guards.
+//! - Strict IEEE float reductions are never reassociated unless `approx_float` is explicitly enabled.
+//! - `@cryptosafe` regions fail closed; `no_threads` strips `parallel_chunks` to `1`.
+
+import opt.vectorize.types.{
+  SimdElemKind,
+  SimdTargetSpec,
+  simd_elem_is_float,
+  simd_target_lanes_for,
+  simd_target_neon,
+  simd_target_scalar_only,
+};
+
+import zir.facts.{Purity};
+
+import zir.ir_ops.{PrimOp};
+
+/// Default minimum work quantum (`65_536`) before dispatching multi-core parallel loop chunks.
+default_min_work_quantum() -> int = 65536;
+
+/// Configuration governing nested-loop optimization and parallel/SIMD planning (`LoopNestOptConfig`).
+///
+/// ## Fields
+/// - [target]: Target hardware [SimdTargetSpec] (`128`-bit baseline by default).
+/// - [no_threads]: `true` when `--no-threads` or single-core S0 PE strips multi-core dispatch.
+/// - [parallel_workers]: Available parallel worker count (`>= 1`).
+/// - [min_work_quantum]: Minimum iteration work before spawning multi-core chunks.
+/// - [approx_float]: `true` when `@approx` allows floating-point reduction reassociation.
+struct LoopNestOptConfig {
+  target: SimdTargetSpec,
+  no_threads: bool,
+  parallel_workers: int,
+  min_work_quantum: int,
+  approx_float: bool,
+}
+
+/// Constructs the default 128-bit 4-worker [LoopNestOptConfig].
+loop_nest_opt_config_default() -> LoopNestOptConfig = LoopNestOptConfig(
+  target: simd_target_neon(),
+  no_threads: false,
+  parallel_workers: 4,
+  min_work_quantum: default_min_work_quantum(),
+  approx_float: false,
+);
+
+/// Computes effective parallel chunk count (`1` when `no_threads` or `parallel_workers <= 1`).
+effective_parallel_chunks(cfg: LoopNestOptConfig) -> int {
+  if cfg.no_threads || cfg.parallel_workers <= 1 then 1 else cfg.parallel_workers
+}
+
+/// Summary counters emitted by `optimize_loop_nests` (`LoopNestOptReport`).
+///
+/// ## Fields
+/// - [thetas_inspected]: Total non-`@cryptosafe` `Theta` loops inspected.
+/// - [cryptosafe_skipped]: `Theta` loops skipped due to `@cryptosafe` isolation.
+/// - [iv_mod_strength_reduced]: Unit-stride `Mod` sites replaced by wraparound counters.
+/// - [iv_mod_guarded_unswitched]: `Mod` loops unswitched under a runtime `u > 0` branch.
+/// - [nested_reductions_hoisted]: Invariant inner `Theta` reductions hoisted to outer pre-headers.
+/// - [nested_zero_trip_guarded]: Hoisted inner reductions wrapped in an `outer_trips > 0` guard.
+/// - [data_parallel_loops]: Loops classified as `#dataParallel`.
+/// - [simd_reduction_loops]: Loops classified as `#simdReduction`.
+/// - [changed]: `true` iff at least one IR rewrite fired.
+struct LoopNestOptReport {
+  thetas_inspected: int,
+  cryptosafe_skipped: int,
+  iv_mod_strength_reduced: int,
+  iv_mod_guarded_unswitched: int,
+  nested_reductions_hoisted: int,
+  nested_zero_trip_guarded: int,
+  data_parallel_loops: int,
+  simd_reduction_loops: int,
+  changed: bool,
+}
+
+/// Constructs a zero-initialized [LoopNestOptReport].
+loop_nest_opt_report_empty() -> LoopNestOptReport = LoopNestOptReport(
+  thetas_inspected: 0,
+  cryptosafe_skipped: 0,
+  iv_mod_strength_reduced: 0,
+  iv_mod_guarded_unswitched: 0,
+  nested_reductions_hoisted: 0,
+  nested_zero_trip_guarded: 0,
+  data_parallel_loops: 0,
+  simd_reduction_loops: 0,
+  changed: false,
+);
+
+/// Admission outcome for unit-stride induction modulo strength reduction (`iv_mod_sr`).
+type IvModDecision = #skip | #rewriteProvedPos | #rewriteUnswitchedGuard;
+
+/// Candidate `PrimOp::Mod(base + j, u)` site summary inside a `Theta` loop.
+struct IvModSiteSummary {
+  in_cryptosafe: bool,
+  is_unit_stride_iv: bool,
+  iv_init_non_neg: bool,
+  base_non_neg_invariant: bool,
+  u_is_loop_invariant: bool,
+  u_proved_pos: bool,
+  in_direct_body: bool,
+}
+
+/// Classifies a unit-stride induction `Mod` site for strength reduction (`iv_mod_sr`).
+classify_iv_mod_site(s: IvModSiteSummary) -> IvModDecision {
+  ok = !s.in_cryptosafe
+    && s.is_unit_stride_iv
+    && s.iv_init_non_neg
+    && s.base_non_neg_invariant
+    && s.u_is_loop_invariant;
+  if !ok { #skip } else {
+    if s.u_proved_pos { #rewriteProvedPos } else {
+      if s.in_direct_body then #rewriteUnswitchedGuard else #skip
+    }
+  }
+}
+
+/// Advances the strength-reduced remainder register by 1 without division (`wrap_mod_step`).
+wrap_mod_step(rem: int, u: int) -> int {
+  next_r = rem + 1;
+  if next_r == u then 0 else next_r
+}
+
+/// Evaluates `sum_{j=0}^{n-1} ((base + j) mod u)` via one pre-header `mod` and wraparound steps.
+eval_wrap_mod_sum(base: int, n: int, u: int) -> int | #divByZero {
+  if n <= 0 { 0 } else {
+    if u <= 0 { #divByZero } else {
+      rem0 = base mod u else #divByZero -> 0;
+      res = loop j {
+        initial .acc: int = 0;
+        initial .rem: int = rem0;
+        while j < n;
+        acc' = acc + rem;
+        rem' = wrap_mod_step(rem, u);
+      };
+      res.acc
+    }
+  }
+}
+
+/// Admission outcome for nested-`Theta` loop-invariant reduction hoisting (`nested_licm`).
+type NestedHoistDecision = #refuse | #hoistDirect | #hoistZeroTripGuarded;
+
+/// Candidate inner `Theta` reduction summary inside an outer `Theta` body.
+struct NestedReductionSummary {
+  in_cryptosafe: bool,
+  is_pure: bool,
+  is_additive_acc: bool,
+  elem: SimdElemKind,
+  approx_float: bool,
+  depends_on_outer_var: bool,
+  may_trap: bool,
+  outer_guaranteed_nonempty: bool,
+}
+
+/// Classifies an inner `Theta` reduction for outer pre-header hoisting (`nested_licm`).
+classify_nested_reduction_hoist(s: NestedReductionSummary) -> NestedHoistDecision {
+  carrier_ok = !simd_elem_is_float(s.elem) || s.approx_float;
+  pure_acc = !s.in_cryptosafe && s.is_pure && s.is_additive_acc;
+  ok = pure_acc && carrier_ok && !s.depends_on_outer_var;
+  if !ok { #refuse } else {
+    if s.may_trap && !s.outer_guaranteed_nonempty then #hoistZeroTripGuarded else #hoistDirect
+  }
+}
+
+/// Exhaustive rejection taxonomy for `LoopParVecPlan` (`ParVecRejectReason`).
+type ParVecRejectReason = #cryptosafeRegion
+  | #impureOrUnsupportedControl
+  | #missingUnitStrideIv
+  | #crossIterationDependence
+  | #strictIeeeFloatReduction
+  | #unsupportedSimdStepOp
+  | #scalarOnlyTarget;
+
+/// Vectorization and multi-core parallelization plan for a `Theta` loop (`LoopParVecPlan`).
+type LoopParVecPlan = #dataParallel(int, int, int)
+  | #simdReduction(int, bool, int)
+  | #rejected(ParVecRejectReason);
+
+/// Returns `true` iff [op] is lowerable inside a SIMD reduction step (`body_is_simd_lowerable`).
+is_simd_step_prim(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #neg -> true,
+  #abs -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #shl -> true,
+  #shr -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #arrayGet -> true,
+  #arrayLen -> true,
+  _ -> false,
+};
+
+/// Structural summary of a `Theta` loop inspected by `plan_loop_nest_par_vec`.
+struct LoopPlanInput {
+  in_cryptosafe: bool,
+  purity: Purity,
+  has_unit_stride_iv: bool,
+  elem: SimdElemKind,
+  is_disjoint_array_write: bool,
+  reads_only_current_iv: bool,
+  is_additive_reduction: bool,
+  has_wrap_rem: bool,
+  all_ops_simd_lowerable: bool,
+}
+
+/// Classifies a `Theta` loop into `#dataParallel`, `#simdReduction`, or `#rejected`.
+classify_theta_par_vec(inp: LoopPlanInput, cfg: LoopNestOptConfig) -> LoopParVecPlan {
+  is_pure = match inp.purity { #pure -> true, _ -> false };
+  if inp.in_cryptosafe { #rejected(#cryptosafeRegion) } else {
+    if !is_pure { #rejected(#impureOrUnsupportedControl) } else {
+      if !inp.has_unit_stride_iv { #rejected(#missingUnitStrideIv) } else {
+        lanes = simd_target_lanes_for(cfg.target, inp.elem);
+        chunks = effective_parallel_chunks(cfg);
+        if inp.is_disjoint_array_write {
+          if !inp.reads_only_current_iv { #rejected(#crossIterationDependence) } else {
+            #dataParallel(lanes, chunks, cfg.min_work_quantum)
+          }
+        } else {
+          if !inp.is_additive_reduction { #rejected(#crossIterationDependence) } else {
+            is_flt = simd_elem_is_float(inp.elem);
+            if is_flt && !cfg.approx_float { #rejected(#strictIeeeFloatReduction) } else {
+              if !inp.all_ops_simd_lowerable { #rejected(#unsupportedSimdStepOp) } else {
+                if lanes <= 1 { #rejected(#scalarOnlyTarget) } else {
+                  red_chunks = if is_flt then 1 else chunks;
+                  #simdReduction(lanes, inp.has_wrap_rem, red_chunks)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Helper building an [IvModSiteSummary] for lockstep self-checks.
+local mk_mod_site(crypto: bool, pos: bool, direct: bool) -> IvModSiteSummary {
+  IvModSiteSummary(
+    in_cryptosafe: crypto,
+    is_unit_stride_iv: true,
+    iv_init_non_neg: true,
+    base_non_neg_invariant: true,
+    u_is_loop_invariant: true,
+    u_proved_pos: pos,
+    in_direct_body: direct,
+  )
+}
+
+/// Helper building a [NestedReductionSummary] for lockstep self-checks.
+local mk_nest(el: SimdElemKind, dep: bool, trap: bool, ne: bool) -> NestedReductionSummary {
+  NestedReductionSummary(
+    in_cryptosafe: false,
+    is_pure: true,
+    is_additive_acc: true,
+    elem: el,
+    approx_float: false,
+    depends_on_outer_var: dep,
+    may_trap: trap,
+    outer_guaranteed_nonempty: ne,
+  )
+}
+
+/// Verifies unit-stride `iv_mod_sr` and `nested_licm` positive and fail-closed laws.
+local check_iv_mod_and_licm() -> bool {
+  v1 = eval_wrap_mod_sum(0, 10, 3) else #divByZero -> -1;
+  v2 = eval_wrap_mod_sum(5, 7, 4) else #divByZero -> -1;
+  v0 = eval_wrap_mod_sum(0, 0, 0) else #divByZero -> -1;
+  dz = match eval_wrap_mod_sum(0, 4, 0) { #divByZero -> true, _ -> false };
+  mod_sites = classify_iv_mod_site(mk_mod_site(false, true, true)) == #rewriteProvedPos
+    && classify_iv_mod_site(mk_mod_site(false, false, true)) == #rewriteUnswitchedGuard
+    && classify_iv_mod_site(mk_mod_site(true, true, true)) == #skip;
+  mod_vals = v1 == 9 && v2 == 12 && v0 == 0 && dz;
+  d_trap = classify_nested_reduction_hoist(mk_nest(#i64, false, true, false));
+  d_dep = classify_nested_reduction_hoist(mk_nest(#i64, true, false, true));
+  d_flt = classify_nested_reduction_hoist(mk_nest(#f64, false, false, true));
+  d_dir = classify_nested_reduction_hoist(mk_nest(#i64, false, false, false));
+  licm_1 = d_trap == #hoistZeroTripGuarded && d_dir == #hoistDirect;
+  licm_2 = d_dep == #refuse && d_flt == #refuse;
+  mod_sites && mod_vals && licm_1 && licm_2
+}
+
+/// Self-check verifying `iv_mod_sr`, `nested_licm`, and `par_vec_plan` positive and negative laws.
+test_loop_nest_opt() -> bool {
+  cfg = loop_nest_opt_config_default();
+  rep0 = loop_nest_opt_report_empty();
+  dp_in = LoopPlanInput(
+    in_cryptosafe: false,
+    purity: #pure,
+    has_unit_stride_iv: true,
+    elem: #i64,
+    is_disjoint_array_write: true,
+    reads_only_current_iv: true,
+    is_additive_reduction: false,
+    has_wrap_rem: false,
+    all_ops_simd_lowerable: true,
+  );
+  dep_arr = LoopPlanInput(
+    in_cryptosafe: false,
+    purity: #pure,
+    has_unit_stride_iv: true,
+    elem: #i64,
+    is_disjoint_array_write: true,
+    reads_only_current_iv: false,
+    is_additive_reduction: false,
+    has_wrap_rem: false,
+    all_ops_simd_lowerable: true,
+  );
+  sr_in = LoopPlanInput(
+    in_cryptosafe: false,
+    purity: #pure,
+    has_unit_stride_iv: true,
+    elem: #i32,
+    is_disjoint_array_write: false,
+    reads_only_current_iv: false,
+    is_additive_reduction: true,
+    has_wrap_rem: true,
+    all_ops_simd_lowerable: is_simd_step_prim(#add) && !is_simd_step_prim(#mod),
+  );
+  no_thr_cfg = LoopNestOptConfig(
+    target: cfg.target,
+    no_threads: true,
+    parallel_workers: 8,
+    min_work_quantum: cfg.min_work_quantum,
+    approx_float: false,
+  );
+  sc_cfg = LoopNestOptConfig(
+    target: simd_target_scalar_only(),
+    no_threads: false,
+    parallel_workers: 1,
+    min_work_quantum: cfg.min_work_quantum,
+    approx_float: false,
+  );
+  plan_ok = classify_theta_par_vec(dp_in, cfg) == #dataParallel(2, 4, 65536)
+    && classify_theta_par_vec(dp_in, no_thr_cfg) == #dataParallel(2, 1, 65536)
+    && classify_theta_par_vec(dep_arr, cfg) == #rejected(#crossIterationDependence)
+    && classify_theta_par_vec(sr_in, cfg) == #simdReduction(4, true, 4)
+    && classify_theta_par_vec(sr_in, sc_cfg) == #rejected(#scalarOnlyTarget);
+  !rep0.changed && check_iv_mod_and_licm() && plan_ok
+}
