@@ -272,13 +272,16 @@ fn affine_bce_loops_match_reference_on_proven_and_failing_preheaders() -> TestRe
         let mut it = Interner::new();
         let m = build_bce_module(&mut it, cont)?;
         let rc = plan_module_rc(&m)?;
-        let aot_cfg = crate::AotConfig {
-            opt_level: crate::OptLevel::Speed,
-            enable_proof_opts: true,
-            emit_main: false,
-            ..crate::AotConfig::default()
-        };
-        let _ = crate::emit_module_object(&m, &rc, None, None, &aot_cfg)?;
+        for emit_dwarf in [true, false] {
+            let aot_cfg = crate::AotConfig {
+                opt_level: crate::OptLevel::Speed,
+                enable_proof_opts: true,
+                emit_main: false,
+                emit_dwarf,
+                ..crate::AotConfig::default()
+            };
+            let _ = crate::emit_module_object(&m, &rc, None, None, &aot_cfg)?;
+        }
         for enable_proof_opts in [true, false] {
             let cfg = JitConfig {
                 enable_proof_opts,
