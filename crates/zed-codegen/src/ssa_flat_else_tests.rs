@@ -86,6 +86,11 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
     let (_, get_v) = b
         .emit_prim(r, PrimOp::ArrayGet, &[ps[0], ps[1]], arr_f, sp)
         .expect("ArrayGet");
+    let (empty_eb, _) = b
+        .create_region(RegionKind::ElseBody, &[])
+        .expect("empty_eb");
+    b.set_region_results(empty_eb, &[ps[0]])
+        .expect("empty_eb res");
     b.set_region_results(r, &[ps[0]]).expect("results");
 
     let m = b.finish();
@@ -105,6 +110,8 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
     assert!(is_guaranteed_heap_array(&opt, &m, get_v));
     assert!(!is_pure_unboxed_prefix_node(actx, NodeId(9999)));
     assert!(find_flat_body_tail_node(actx, RegionId(9999), &[]).is_none());
+    assert!(find_flat_body_tail_node(actx, empty_eb, &[ps[0]]).is_none());
+    assert!(find_flat_body_tail_node(actx, r, &[ps[0], ps[1]]).is_none());
     assert!(trivial_select_branch_result(actx, RegionId(9999)).is_none());
 }
 

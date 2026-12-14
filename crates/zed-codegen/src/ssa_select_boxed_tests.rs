@@ -167,7 +167,8 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
     let (_, lt) = b.emit_load_param(bt, 1, mixed_f(), sp())?;
     b.set_region_results(bt, &[lt])?;
     let (_, lp_out) = b.emit_gamma(r, pred, &[a, bv], &[bf, bt], &[mixed_f()], sp())?;
-    // Two-result Gamma (exercises passthrough_arm rejecting != 1 results).
+    // Two-result Gamma (exercises passthrough_arm rejecting != 1 results) + empty-result region.
+    let (empty_r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (mbf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(mbf, &[a, bv])?;
     let (mbt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
@@ -210,6 +211,8 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
     assert!(super::boxed_int_select_arms(actx, bf, RegionId(99_999)).is_none());
     assert!(super::boxed_int_select_arms(actx, mbf, bt).is_none());
     assert!(super::boxed_int_select_arms(actx, bf, mbt).is_none());
+    assert!(super::boxed_int_select_arms(actx, empty_r, bt).is_none());
+    assert!(super::boxed_int_select_arms(actx, bf, empty_r).is_none());
     let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let (aw, bw) = (OwnedWord::int(4), OwnedWord::int(9));

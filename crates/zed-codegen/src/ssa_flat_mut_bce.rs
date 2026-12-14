@@ -83,7 +83,7 @@ fn const_int_of(zir: &ZirModule, vid: ValueId) -> Option<i64> {
     let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(vid).map(|v| v.origin) else {
         return None;
     };
-    let NodeKind::Const(cid) = zir.nodes.get(node)?.kind else {
+    let Some(NodeKind::Const(cid)) = zir.nodes.get(node).map(|n| n.kind) else {
         return None;
     };
     match zir.const_val(cid) {
@@ -95,10 +95,15 @@ fn const_int_of(zir: &ZirModule, vid: ValueId) -> Option<i64> {
 /// Maps a nested `ElseHandle`/`Gamma` region parameter to the outer value bound to it.
 fn outer_of_region_param(zir: &ZirModule, region: RegionId, index: usize) -> Option<ValueId> {
     zir.nodes.iter_enumerated().find_map(|(nid, node)| {
-        let ins = zir.node_inputs(nid)?;
+        let ins = zir.node_inputs(nid).unwrap_or(&[]);
         match node.kind {
             NodeKind::ElseHandle { body, .. } if body == region => ins.get(index).copied(),
-            NodeKind::Gamma { branches } if zir.gamma_branches(branches)?.contains(&region) => {
+            NodeKind::Gamma { branches }
+                if zir
+                    .gamma_branches(branches)
+                    .unwrap_or(&[])
+                    .contains(&region) =>
+            {
                 ins.get(1 + index).copied()
             }
             _ => None,
@@ -119,9 +124,10 @@ pub(crate) fn affine_offset(zir: &ZirModule, vid: ValueId, iv: ValueId) -> Optio
             }
             ValueOrigin::NodeOutput { node, .. } => {
                 let ins = zir.node_inputs(node).unwrap_or(&[]);
-                let (next, delta) = match (zir.nodes.get(node)?.kind, ins) {
+                let node_def = zir.nodes.get(node)?;
+                let (next, delta) = match (node_def.kind, ins) {
                     (NodeKind::LoadParam { index }, _) => {
-                        let reg = zir.regions.get(zir.nodes.get(node)?.region)?;
+                        let reg = zir.regions.get(node_def.region)?;
                         (*reg.params.get(index as usize)?, 0)
                     }
                     (NodeKind::Prim(PrimOp::Add), &[x, y]) => match const_int_of(zir, y) {

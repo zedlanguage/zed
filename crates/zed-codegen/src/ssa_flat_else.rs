@@ -162,11 +162,11 @@ fn find_flat_body_tail_node(
         return None;
     }
     let (&last_nid, prefix) = rplan.node_order.split_last()?;
-    let kind = match ctx.zir.nodes.get(last_nid)?.kind {
-        NodeKind::Prim(PrimOp::ArrayGet) => FusedKind::Get,
-        NodeKind::Prim(PrimOp::ArraySet) => FusedKind::Set,
-        NodeKind::Prim(PrimOp::BytesGet) => FusedKind::BytesGet,
-        NodeKind::Prim(PrimOp::StrByteAt) => FusedKind::StrByteAt,
+    let kind = match ctx.zir.nodes.get(last_nid).map(|n| n.kind) {
+        Some(NodeKind::Prim(PrimOp::ArrayGet)) => FusedKind::Get,
+        Some(NodeKind::Prim(PrimOp::ArraySet)) => FusedKind::Set,
+        Some(NodeKind::Prim(PrimOp::BytesGet)) => FusedKind::BytesGet,
+        Some(NodeKind::Prim(PrimOp::StrByteAt)) => FusedKind::StrByteAt,
         _ => return None,
     };
     let nins = ctx.zir.node_inputs(last_nid).unwrap_or(&[]);
@@ -181,7 +181,7 @@ fn find_flat_body_tail_node(
             )
         });
     let opt = ctx.opt.node(last_nid);
-    let nouts = ctx.zir.node_outputs(last_nid)?;
+    let nouts = ctx.zir.node_outputs(last_nid).unwrap_or(&[]);
     let bad = !idx_ok
         || !val_ok
         || ctx

@@ -112,6 +112,12 @@ fn affine_offset_resolves_nested_params_and_rejects_non_affine() -> TestRes {
             .emit_prim(r, PrimOp::Add, &[deep, one], i_f.clone(), sp())?
             .1;
     }
+    // Overflowing affine negation (`iv - i64::MIN`) and addition (`(iv + i64::MAX) + 1`).
+    let min_i64 = konst(&mut b, r, i64::MIN)?;
+    let max_i64 = konst(&mut b, r, i64::MAX)?;
+    let (_, sub_min) = b.emit_prim(r, PrimOp::Sub, &[iv, min_i64], i_f.clone(), sp())?;
+    let (_, add_max) = b.emit_prim(r, PrimOp::Add, &[iv, max_i64], i_f.clone(), sp())?;
+    let (_, add_ovf) = b.emit_prim(r, PrimOp::Add, &[add_max, one], i_f.clone(), sp())?;
     // Add with non-Int const (Bool) exercises const_int_of non-Int branch -> None.
     let (_, bad_const) = b.emit_prim(r, PrimOp::Add, &[iv, pred], i_f.clone(), sp())?;
     // Add with non-Const NodeOutput operand exercises const_int_of non-Const -> None.
@@ -141,6 +147,8 @@ fn affine_offset_resolves_nested_params_and_rejects_non_affine() -> TestRes {
         other,
         one,
         deep,
+        sub_min,
+        add_ovf,
         bad_const,
         non_const_add,
     ] {
