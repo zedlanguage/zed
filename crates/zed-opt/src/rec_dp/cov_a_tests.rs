@@ -292,10 +292,13 @@ fn special_tags_cover_all_mask_closures() -> Res {
     });
     let mask = special_func_mask(&m);
     assert_eq!(mask, vec![true; 7]);
-    assert_eq!(analyze_func(&m, FuncId(99), &mask), Err(Reject::Special));
     assert_eq!(
-        analyze_func(&m, FuncId(99), &[false; 105]),
-        Err(Reject::Shape)
+        analyze_func(&m, FuncId(99), &mask).err(),
+        Some(Reject::Special)
+    );
+    assert_eq!(
+        analyze_func(&m, FuncId(99), &[false; 105]).err(),
+        Some(Reject::Shape)
     );
     Ok(())
 }

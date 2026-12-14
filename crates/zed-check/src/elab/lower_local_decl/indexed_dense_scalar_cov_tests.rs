@@ -62,7 +62,7 @@ main() -> int = open_lo_below(6) + open_lo_below(-2);
     let (_, u) = elaborate(src);
     assert!(has_fixed_ring_ty(&u, 1, &ZirType::F32));
     assert!(has_fixed_ring_ty(&u, 2, &ZirType::Int));
-    let array_or_map = u.module.nodes.iter().any(|n| {
+    let array_or_map = u.module.nodes.values().any(|n| {
         matches!(
             n.kind,
             NodeKind::Prim(
