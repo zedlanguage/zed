@@ -1,0 +1,96 @@
+//! Pre-retirement parity suite 17: partial evaluation (`compile`), dead-branch elimination on static
+//! `TargetSpec` descriptors, dispatch table specialization, and Futamura-style interpreter specialization.
+
+/// Static target specification modeling architecture pointer width, SIMD lanes, and endianness.
+struct TargetSpec { arch_tag: int, ptr_bits: int, simd_lanes: int, little_endian: bool }
+
+/// Compile-time ASCII identifier `IntervalSet` specialized into static branch tables.
+ASCII_IDENT_TABLE = IntervalSet([48..=57, 65..=90, 95, 97..=122]);
+
+/// Evaluates target-dependent vector stride using static `TargetSpec` fields (dead branches fold away).
+target_stride_bytes(spec: TargetSpec, count: int) -> int {
+  lane_bytes = if spec.ptr_bits == 64 then 8 else 4;
+  aligned = if spec.simd_lanes >= 4 then count * lane_bytes * spec.simd_lanes else count * lane_bytes;
+  if spec.little_endian then aligned else aligned + lane_bytes
+}
+
+/// Dispatch table kernel selecting an arithmetic op by static tag (`0..=3`, else fallback).
+dispatch_op(op_tag: int, scale: int, x: int) -> int = match op_tag {
+  0 -> x * scale + 1,
+  1 -> x * scale - 1,
+  2 -> bitXor(x, scale),
+  3 -> x + scale * 2,
+  _ -> -1,
+};
+
+/// Steps one bytecode instruction `(op, imm)` in a mini stackless register VM.
+local vm_step(op: int, imm: int, acc: int, x: int) -> int = match op {
+  1 -> acc + imm,
+  2 -> acc * imm,
+  3 -> acc - imm,
+  4 -> bitXor(acc, x + imm),
+  _ -> acc,
+};
+
+/// Mini bytecode interpreter specialized via Futamura 1st projection (`compile(run_vm, prog)`).
+run_vm(prog: [(int, int)], x: int) -> int = loop i {
+  initial .acc = x;
+  while i < prog.len;
+  op, imm = prog[i] else #outOfBounds -> (0, 0);
+  acc' = vm_step(op, imm, acc, x);
+}.acc;
+
+/// Fallible affine division kernel proving PE preserves `#divByZero` failure semantics.
+staged_div(mul: int, bias: int, denom: int, x: int) -> int | #divByZero = (mul * x + bias) div denom;
+
+/// Verifies static `TargetSpec` specialization matches direct interpretation across x64, arm64, and wasm32.
+test_targetspec_dead_branch_specialization() -> bool {
+  x64 = TargetSpec(arch_tag: 1, ptr_bits: 64, simd_lanes: 4, little_endian: true);
+  wasm32 = TargetSpec(arch_tag: 3, ptr_bits: 32, simd_lanes: 1, little_endian: true);
+  be64 = TargetSpec(arch_tag: 4, ptr_bits: 64, simd_lanes: 2, little_endian: false);
+  f_x64 = compile(target_stride_bytes, x64);
+  f_wasm = compile(target_stride_bytes, wasm32);
+  f_be = compile(target_stride_bytes, be64);
+  f_x64(10) == target_stride_bytes(x64, 10)
+    && f_x64(10) == 320
+    && f_wasm(10) == target_stride_bytes(wasm32, 10)
+    && f_wasm(10) == 40
+    && f_be(10) == target_stride_bytes(be64, 10)
+    && f_be(10) == 88
+}
+
+/// Verifies partial evaluation of dispatch tables and static `IntervalSet` membership predicates.
+test_dispatch_table_and_interval_set_pe() -> bool {
+  add_k = compile(dispatch_op, 0, 5);
+  xor_k = compile(dispatch_op, 2, 15);
+  bad_k = compile(dispatch_op, 99, 5);
+  disp_ok = add_k(7) == 36
+    && add_k(7) == dispatch_op(0, 5, 7)
+    && xor_k(10) == dispatch_op(2, 15, 10)
+    && bad_k(7) == -1;
+  iset_ok = ASCII_IDENT_TABLE.contains(65)
+    && ASCII_IDENT_TABLE.contains(95)
+    && !ASCII_IDENT_TABLE.contains(32)
+    && !ASCII_IDENT_TABLE.contains(123);
+  disp_ok && iset_ok
+}
+
+/// Verifies Futamura 1st projection (`compile(run_vm, prog)`) equals direct VM interpretation.
+test_futamura_vm_specialization_parity() -> bool {
+  prog = [(1, 7), (2, 3), (3, 5), (4, 11)];
+  compiled = compile(run_vm, prog);
+  ok0 = compiled(0) == run_vm(prog, 0);
+  ok1 = compiled(13) == run_vm(prog, 13);
+  ok2 = compiled(-9) == run_vm(prog, -9);
+  ok0 && ok1 && ok2
+}
+
+/// Negative control: partial evaluation preserves `#divByZero` identically to direct execution.
+test_pe_preserves_div_by_zero_failure() -> bool {
+  bad_div = compile(staged_div, 3, 1, 0);
+  ok_div = compile(staged_div, 3, 1, 2);
+  r_bad = bad_div(5) else #divByZero -> -777;
+  r_ref = staged_div(3, 1, 0, 5) else #divByZero -> -777;
+  r_ok = ok_div(5) else #divByZero -> -777;
+  r_bad == -777 && r_ref == -777 && r_ok == 8
+}

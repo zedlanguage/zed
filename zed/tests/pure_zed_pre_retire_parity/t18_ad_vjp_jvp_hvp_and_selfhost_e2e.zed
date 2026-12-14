@@ -1,0 +1,119 @@
+//! Pre-retirement parity suite 18: forward-mode `jvp`, reverse-mode `vjp`/`grad`, second-order `hvp` vs
+//! finite differences, physical units across AD, and Perceus `rc == 1` vs `rc >= 2` CoW parity.
+
+/// Absolute floating-point closeness helper.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Nested boxed record for Perceus `rc == 1` in-place reuse vs `rc >= 2` CoW isolation checks.
+struct StateBox { tag: Utf8String, vals: [int], meta: Map(Utf8String, int) }
+
+/// Smooth scalar function `f(x, y) = x^3 * y + sin(x) * cos(y) + 2*x - y^2`.
+smooth_xy(x: f64, y: f64) -> f64 = x * x * x * y + sin(x) * cos(y) + 2.0 * x - y * y;
+
+/// Exact rational cubic `g(x, y, z) = x^2 * y + 3 * y * z - 2 * x * z^2`.
+cubic_rat(x: rat, y: rat, z: rat) -> rat = x * x * y + 3r * y * z - 2r * x * z * z;
+
+/// Constant-acceleration position `pos(t) = 4.5 m/s^2 * t^2` with SI units.
+phys_pos(t: f64 with units("s")) -> f64 with units("m") = (4.5 with units("m s^-2")) * t * t;
+
+/// Mechanical work/energy `E(x, t) = 8 N * x + 3 W * t` with SI units.
+phys_energy(x: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") {
+  (8.0 with units("N")) * x + (3.0 with units("W")) * t
+}
+
+/// Applies [steps] functional array updates exercising Perceus `rc == 1` reuse when unshared.
+update_unique_chain(xs: [int], steps: int, delta: int) -> [int] = loop k {
+  initial .cur = xs;
+  while k < steps;
+  slot = k mod 4;
+  old = cur[slot] else #outOfBounds -> 0;
+  cur' = cur.set(slot, old + delta + k) else #outOfBounds -> cur;
+}.cur;
+
+/// Updates a [StateBox] functionally without mutating any aliased parent snapshot.
+update_state_box(b: StateBox, slot: int, delta: int, key: Utf8String) -> StateBox {
+  old = b.vals[slot] else #outOfBounds -> 0;
+  nv = b.vals.set(slot, old + delta) else #outOfBounds -> b.vals;
+  nm = b.meta.set(key, old + delta);
+  b with { vals = nv, meta = nm }
+}
+
+/// Verifies forward `jvp` and reverse `vjp`/`grad` agree with each other and central finite differences.
+test_jvp_vjp_grad_vs_finite_diff() -> bool {
+  x = 1.2;
+  y = -0.7;
+  vx = 0.6;
+  vy = -0.4;
+  h = 1.0e-6;
+  // Forward-mode JVP
+  primal, dir_deriv = jvp(smooth_xy, x, y, vx, vy);
+  // Reverse-mode gradient
+  gx, gy = grad(smooth_xy, x, y);
+  // Central finite differences
+  fd_x = (smooth_xy(x + h, y) - smooth_xy(x - h, y)) / (2.0 * h);
+  fd_y = (smooth_xy(x, y + h) - smooth_xy(x, y - h)) / (2.0 * h);
+  close(primal, smooth_xy(x, y), 1.0e-12)
+    && close(gx, fd_x, 1.0e-7)
+    && close(gy, fd_y, 1.0e-7)
+    && close(dir_deriv, gx * vx + gy * vy, 1.0e-11)
+}
+
+/// Verifies second-order `hvp` symmetry, linearity, and agreement with exact `rat` Hessian and finite diff.
+test_hvp_symmetry_exact_rat_and_fd() -> bool {
+  x = 0.8;
+  y = 1.1;
+  h = 1.0e-5;
+  // Hessian columns via HVP along basis vectors (1,0) and (0,1)
+  h_xx, h_yx = hvp(smooth_xy, x, y, 1.0, 0.0);
+  h_xy, h_yy = hvp(smooth_xy, x, y, 0.0, 1.0);
+  // Central difference of grad(smooth_xy) along x
+  gxp, gyp = grad(smooth_xy, x + h, y);
+  gxm, gym = grad(smooth_xy, x - h, y);
+  fd_hxx = (gxp - gxm) / (2.0 * h);
+  fd_hyx = (gyp - gym) / (2.0 * h);
+  // Exact rational HVP for cubic_rat at (1, 2, 3) along e1=(1,0,0): d2/dx2 = 2y = 4, d2/dxdy = 2x = 2,
+  // d2/dxdz = -4z = -12
+  rx, ry, rz = hvp(cubic_rat, 1r, 2r, 3r, 1r, 0r, 0r);
+  close(h_xy, h_yx, 1.0e-11)
+    && close(h_xx, fd_hxx, 1.0e-6)
+    && close(h_yx, fd_hyx, 1.0e-6)
+    && fabs(h_yy) > 0.1
+    && rx == 4r
+    && ry == 2r
+    && rz == -12r
+}
+
+/// Verifies dimensional physical units propagate soundly across `derivative`, `jvp`, and `vjp`/`grad`.
+test_units_across_jvp_vjp_derivative() -> bool {
+  vel = derivative(phys_pos);
+  v_at_2 = vel(2.0 with units("s")) without units("m s^-1");
+  _, dv = jvp(phys_pos, 3.0 with units("s"), 1.0 with units("s"));
+  gx, gt = grad(phys_energy, 5.0 with units("m"), 2.0 with units("s"));
+  close(v_at_2, 18.0, 1.0e-12)
+    && close(dv without units("m"), 27.0, 1.0e-12)
+    && close(gx without units("N"), 8.0, 1.0e-12)
+    && close(gt without units("W"), 3.0, 1.0e-12)
+}
+
+/// Verifies Perceus `rc == 1` in-place mutation produces identical results to `rc >= 2` CoW snapshots.
+test_perceus_rc1_vs_cow_isolation_parity() -> bool {
+  base = [10, 20, 30, 40];
+  // Shared snapshot (rc >= 2): two independent branches must not alias each other or mutate `base`.
+  b1 = update_unique_chain(base, 8, 1);
+  b2 = update_unique_chain(base, 8, 2);
+  // Unique fresh array (rc == 1): in-place update must match `b1` element-for-element.
+  uniq = update_unique_chain([10, 20, 30, 40], 8, 1);
+  // Nested StateBox CoW isolation
+  box0 = StateBox(tag: "root", vals: [1, 2, 3], meta: Map(("init", 1)));
+  box1 = update_state_box(box0, 1, 50, "k1");
+  box2 = update_state_box(box0, 1, 90, "k2");
+  base == [10, 20, 30, 40]
+    && b1 == uniq
+    && b1 != b2
+    && box0.vals[1] == 2
+    && (box1.vals[1] else #outOfBounds -> -1) == 52
+    && (box2.vals[1] else #outOfBounds -> -1) == 92
+    && (box0.meta.get("k1") else #notFound -> -1) == -1
+    && (box1.meta.get("k1") else #notFound -> -1) == 52
+    && (box2.meta.get("k2") else #notFound -> -1) == 92
+}

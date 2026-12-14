@@ -1,0 +1,133 @@
+//! Pre-retirement parity suite 15: algebraic morphism laws, `#secret`/`@cryptosafe` taint propagation,
+//! capability lattice confinement, and single-`else` multi-arm failure-as-data exhaustiveness.
+
+/// Exact `2x2` integer matrix forming a non-commutative monoid under multiplication.
+struct Mat2 { a00: int, a01: int, a10: int, a11: int }
+
+/// Exact integer quaternion `w + x i + y j + z k` for Hurwitz norm-multiplicativity.
+struct Quat { w: int, x: int, y: int, z: int }
+
+/// Multiplies two `2x2` integer matrices.
+mat2_mul(p: Mat2, q: Mat2) -> Mat2 = Mat2(
+  a00: p.a00 * q.a00 + p.a01 * q.a10,
+  a01: p.a00 * q.a01 + p.a01 * q.a11,
+  a10: p.a10 * q.a00 + p.a11 * q.a10,
+  a11: p.a10 * q.a01 + p.a11 * q.a11,
+);
+
+/// Structural equality for `2x2` integer matrices.
+local mat2_eq(a: Mat2, b: Mat2) -> bool = a.a00 == b.a00
+  && a.a01 == b.a01
+  && a.a10 == b.a10
+  && a.a11 == b.a11;
+
+/// Determinant of a `2x2` integer matrix (multiplicative homomorphism `det(AB) == det(A)*det(B)`).
+mat2_det(m: Mat2) -> int = m.a00 * m.a11 - m.a01 * m.a10;
+
+/// Hamilton product of two exact integer quaternions.
+quat_mul(p: Quat, q: Quat) -> Quat = Quat(
+  w: p.w * q.w - p.x * q.x - p.y * q.y - p.z * q.z,
+  x: p.w * q.x + p.x * q.w + p.y * q.z - p.z * q.y,
+  y: p.w * q.y - p.x * q.z + p.y * q.w + p.z * q.x,
+  z: p.w * q.z + p.x * q.y - p.y * q.x + p.z * q.w,
+);
+
+/// Squared Euclidean norm of a quaternion (`N(pq) == N(p) * N(q)`).
+quat_norm2(q: Quat) -> int = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
+
+/// Branchless `@cryptosafe` constant-time 16-bit equality (`1` iff `x == y`, else `0`).
+@cryptosafe
+ct_eq_u16(x: int[0..=65535] with taint(#secret), y: int[0..=65535] with taint(#secret)) -> int {
+  d = bitXor(x, y);
+  d1 = bitOr(d, shr(d, 8));
+  d2 = bitOr(d1, shr(d1, 4));
+  d3 = bitOr(d2, shr(d2, 2));
+  d4 = bitOr(d3, shr(d3, 1));
+  bitXor(bitAnd(d4, 1), 1)
+} test { (0, 0) -> 1, (65535, 65535) -> 1, (100, 101) -> 0 }
+
+/// Branchless `@cryptosafe` constant-time select (`sel == 1 ? a : b`) over `#secret` operands.
+@cryptosafe
+ct_select_u8(
+  sel: int[0..=1] with taint(#secret),
+  a: int[0..=255] with taint(#secret),
+  b: int[0..=255] with taint(#secret),
+) -> int[0..=255] {
+  mask = 0 - sel;
+  bitOr(bitAnd(a, mask), bitAnd(b, bitXor(mask, -1)))
+} test { (1, 173, 42) -> 173, (0, 173, 42) -> 42 }
+
+/// Capability lattice subset check: `true` iff every bit in [required] is granted by [held].
+caps_allow(held: int, required: int) -> bool = bitAnd(required, bitXor(held, -1)) == 0;
+
+/// Attenuates capability mask [parent] by [mask] (monotonic: child <= parent).
+caps_attenuate(parent: int, mask: int) -> int = bitAnd(parent, mask);
+
+/// Fallible lookup-and-divide helper exercising multi-atom failure union (`#outOfBounds | #divByZero`).
+lookup_and_div(xs: [int], idx: int, denom: int) -> int | #outOfBounds | #divByZero {
+  v = xs[idx];
+  v div denom
+}
+
+/// Exhaustive single-`else` multi-arm handler dispatching each failure atom cleanly.
+handle_lookup_div(xs: [int], idx: int, denom: int) -> int {
+  lookup_and_div(xs, idx, denom) else #outOfBounds -> -100, #divByZero -> -200
+} test { ([10, 20, 30], 1, 5) -> 4, ([10, 20, 30], 9, 5) -> -100, ([10, 20, 30], 1, 0) -> -200 }
+
+/// Verifies monoid associativity, identity, determinant homomorphism, and Hurwitz norm-multiplicativity.
+test_algebraic_morphism_laws() -> bool {
+  id = Mat2(a00: 1, a01: 0, a10: 0, a11: 1);
+  a = Mat2(a00: 2, a01: 1, a10: -1, a11: 3);
+  b = Mat2(a00: 4, a01: -2, a10: 5, a11: 1);
+  c = Mat2(a00: 1, a01: 3, a10: 2, a11: -1);
+  assoc = mat2_eq(mat2_mul(mat2_mul(a, b), c), mat2_mul(a, mat2_mul(b, c)));
+  ident = mat2_eq(mat2_mul(id, a), a) && mat2_eq(mat2_mul(a, id), a);
+  det_hom = mat2_det(mat2_mul(a, b)) == mat2_det(a) * mat2_det(b);
+  p = Quat(w: 1, x: 2, y: -3, z: 4);
+  q = Quat(w: -2, x: 5, y: 1, z: -1);
+  hurwitz = quat_norm2(quat_mul(p, q)) == quat_norm2(p) * quat_norm2(q);
+  assoc && ident && det_hom && hurwitz
+}
+
+/// Verifies `#secret` taint propagation through `@cryptosafe` constant-time primitives.
+test_cryptosafe_taint_propagation() -> bool {
+  s1 = 12345 with taint(#secret);
+  s2 = 12345 with taint(#secret);
+  s3 = 54321 with taint(#secret);
+  eq_hi = ct_eq_u16(s1, s2);
+  eq_lo = ct_eq_u16(s1, s3);
+  chosen = ct_select_u8(1 with taint(#secret), 200 with taint(#secret), 50 with taint(#secret));
+  eq_hi == 1 && eq_lo == 0 && chosen == 200
+}
+
+/// Verifies capability lattice confinement: monotonic attenuation and negative control on ungranted cap.
+test_capability_lattice_confinement() -> bool {
+  cap_read = 1;
+  cap_write = 2;
+  cap_net = 4;
+  root = bitOr(cap_read, cap_write);
+  child = caps_attenuate(root, cap_read);
+  // Child has read, loses write, and neither root nor child can escalate to net.
+  caps_allow(root, cap_read)
+    && caps_allow(root, cap_write)
+    && !caps_allow(root, cap_net)
+    && caps_allow(child, cap_read)
+    && !caps_allow(child, cap_write)
+    && !caps_allow(child, cap_net)
+}
+
+/// Dispatches a `match` arm containing a multi-arm single-`else` handler with `#_` wildcard fallback.
+match_else_dispatch(xs: [int], k: int, idx: int, denom: int) -> int = match k {
+  0 -> lookup_and_div(xs, idx, denom) else { #outOfBounds -> -1, #_ -> -2 },
+  _ -> -9,
+};
+
+/// Verifies single-`else` multi-arm exhaustiveness inside `match` arms with `#_` wildcard fallback.
+test_single_else_multiarm_inside_match() -> bool {
+  xs = [12, 24, 36];
+  r0 = match_else_dispatch(xs, 0, 0, 3);
+  r1 = match_else_dispatch(xs, 0, 9, 3);
+  r2 = match_else_dispatch(xs, 0, 1, 0);
+  r3 = match_else_dispatch(xs, 1, 0, 3);
+  r0 == 4 && r1 == -1 && r2 == -2 && r3 == -9
+}
