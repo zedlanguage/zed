@@ -150,6 +150,8 @@ mod ssa_loop_prealloc;
 pub mod ssa_loop_vec_par;
 mod ssa_loop_vec_par_ir;
 pub mod ssa_lower;
+#[cfg(test)]
+mod ssa_lower_cov_tests;
 mod ssa_lower_ext;
 mod ssa_lower_frame;
 mod ssa_lower_fuel;
