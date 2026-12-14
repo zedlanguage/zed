@@ -9,7 +9,7 @@
   "highlights": [
     "`i32` is literally the range `int[-2147483648..=2147483647]`, so it maps straight onto C's `int32_t`.",
     "Declarative binary grammars define a wire layout once and derive both `.parseBytes` and `.serializeBytes` with lossless round-trip guarantees.",
-    "Widening `a + b` to `i64` lets Zed prove the sum always fits — for every possible `i32` input."
+    "Widening `a + b` to `i64` lets Zed prove the sum always fits \u2014 for every possible `i32` input."
   ],
   "prerequisites": [
     "showcase-ad-proofs-ffi",
@@ -22,7 +22,7 @@
   "sections": [
     {
       "heading": "Safe Fixed-Width Math Across Language Boundaries",
-      "body": "In C, signed integer overflow is undefined behavior — a common source of security bugs. In Zed, `i32` and `i64` are simply ranges of the mathematical integers, and every operation is checked against them. Adding two `i32` values gives a result that needs 33 bits, so it fits in `i64` but not in `i32` — and the compiler knows it.",
+      "body": "In C, signed integer overflow is undefined behavior \u2014 a common source of security bugs. In Zed, `i32` and `i64` are simply ranges of the mathematical integers, and every operation is checked against them. Adding two `i32` values gives a result that needs 33 bits, so it fits in `i64` but not in `i32` \u2014 and the compiler knows it.",
       "keyPoints": [
         "Use the sliders to add two values; the `i64` result can never overflow.",
         "Open the error example below to see Zed refuse an unchecked `i32 + i32 -> i32`.",
@@ -31,7 +31,7 @@
     },
     {
       "heading": "Lossless Bidirectional Binary Grammars (TCP/IP Framing)",
-      "body": "Writing matching packet encoders and decoders by hand is a classic source of bit-shift bugs. In Zed, a declarative `grammar` struct specifies big-endian (`BE`) or little-endian (`LE`) fields and bit widths once, and the compiler generates both the parser and serializer automatically — guaranteeing that parsing and re-serializing preserve every bit. Try the second tab to pack and decode TCP ports and SYN/ACK flags live.",
+      "body": "Writing matching packet encoders and decoders by hand is a classic source of bit-shift bugs. In Zed, a declarative `grammar` struct specifies big-endian (`BE`) or little-endian (`LE`) fields and bit widths once, and the compiler generates both the parser and serializer automatically \u2014 guaranteeing that parsing and re-serializing preserve every bit. Try the second tab to pack and decode TCP ports and SYN/ACK flags live.",
       "keyPoints": [
         "In the second tab, adjust `srcPort`, `dstPort`, `syn`, and `ack` to watch the packed 40-bit wire word round-trip losslessly.",
         "In full `zedc`, `struct TcpHdr grammar { ... }` derives `TcpHdr.parseBytes(buf)` and `hdr.serializeBytes()` from one declaration, failing closed on truncated or corrupt input.",
@@ -43,7 +43,7 @@
   "examples": [
     {
       "mode": "executable",
-      "parityCheck": false,
+      "parityCheck": true,
       "id": "ffi-export-and-foreign-contract",
       "title": "Overflow-checked C-exportable addition",
       "description": "Adds two range-bounded values whose sum is statically guaranteed to fit in a 64-bit C integer.",
@@ -70,7 +70,7 @@
     {
       "id": "c-ffi-dlpack-change-input",
       "title": "Add negative and positive bounded values",
-      "prompt": "Set `left = -40` and `right = 90` — widening to `i64` handles every `i32` pair cleanly, producing `50`.",
+      "prompt": "Set `left = -40` and `right = 90` \u2014 widening to `i64` handles every `i32` pair cleanly, producing `50`.",
       "hint": "Because every `i32 + i32` fits strictly inside `i64`, Zed proves zero overflow at compile time.",
       "mode": "executable",
       "tryCode": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = -40;\n  right = 90;\n  addSafe(a: left, b: right)\n};",

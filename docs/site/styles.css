@@ -1148,6 +1148,7 @@ html[data-theme="light"] .tok-op { color: #475569; }
 }
 
 .ctrl-number,
+.ctrl-text,
 .ctrl-select {
   padding: 0.4rem 0.6rem;
   background: var(--code-bg);
@@ -1344,6 +1345,38 @@ html[data-theme="light"] .tok-op { color: #475569; }
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.out-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+}
+
+.out-table th,
+.out-table td {
+  padding: 0.28rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.out-table th {
+  color: var(--muted);
+  font-weight: 600;
+  width: 42%;
+}
+
+.out-table tr:last-child th,
+.out-table tr:last-child td {
+  border-bottom: none;
+}
+
+.out-sparkline {
+  width: 100%;
+  height: 2.75rem;
+  display: block;
+  color: var(--accent);
 }
 
 .diag-list {

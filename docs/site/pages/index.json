@@ -10,7 +10,8 @@
       "anchor": "#showcase-overview",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "file": "showcase-overview.json"
+      "file": "showcase-overview.json",
+      "path": "pages/showcase-overview.json"
     },
     {
       "id": "showcase-blocks-records",
@@ -18,7 +19,8 @@
       "anchor": "#showcase-blocks-records",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "file": "showcase-blocks-records.json"
+      "file": "showcase-blocks-records.json",
+      "path": "pages/showcase-blocks-records.json"
     },
     {
       "id": "showcase-types-failures",
@@ -26,15 +28,19 @@
       "anchor": "#showcase-types-failures",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "file": "showcase-types-failures.json"
+      "file": "showcase-types-failures.json",
+      "path": "pages/showcase-types-failures.json",
+      "visualizerKind": "type_lattice"
     },
     {
       "id": "showcase-units-security",
-      "title": "Physical Units & Constant-Time Security",
+      "title": "Physical Units, Capability Ports & Constant-Time Security",
       "anchor": "#showcase-units-security",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "file": "showcase-units-security.json"
+      "file": "showcase-units-security.json",
+      "path": "pages/showcase-units-security.json",
+      "visualizerKind": "units"
     },
     {
       "id": "showcase-parallel-memory",
@@ -42,7 +48,9 @@
       "anchor": "#showcase-parallel-memory",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "file": "showcase-parallel-memory.json"
+      "file": "showcase-parallel-memory.json",
+      "path": "pages/showcase-parallel-memory.json",
+      "visualizerKind": "dag"
     },
     {
       "id": "showcase-ad-proofs-ffi",
@@ -50,15 +58,17 @@
       "anchor": "#showcase-ad-proofs-ffi",
       "tierId": "showcase",
       "bfsLevel": 0,
-      "file": "showcase-ad-proofs-ffi.json"
+      "file": "showcase-ad-proofs-ffi.json",
+      "path": "pages/showcase-ad-proofs-ffi.json"
     },
     {
       "id": "hello-ports",
-      "title": "Programs & Capability Ports",
+      "title": "Programs, Capability Ports & Deterministic Replay",
       "anchor": "#hello-ports",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "file": "hello-ports.json"
+      "file": "hello-ports.json",
+      "path": "pages/hello-ports.json"
     },
     {
       "id": "bindings-blocks",
@@ -66,15 +76,17 @@
       "anchor": "#bindings-blocks",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "file": "bindings-blocks.json"
+      "file": "bindings-blocks.json",
+      "path": "pages/bindings-blocks.json"
     },
     {
       "id": "numbers-strings",
-      "title": "Exact Integers, Fractions, Floats & Text",
+      "title": "Exact Integers, GPU/CPU Floats, Fractions & Text",
       "anchor": "#numbers-strings",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "file": "numbers-strings.json"
+      "file": "numbers-strings.json",
+      "path": "pages/numbers-strings.json"
     },
     {
       "id": "functions-ufcs",
@@ -82,7 +94,8 @@
       "anchor": "#functions-ufcs",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "file": "functions-ufcs.json"
+      "file": "functions-ufcs.json",
+      "path": "pages/functions-ufcs.json"
     },
     {
       "id": "structs-unions-match",
@@ -90,7 +103,8 @@
       "anchor": "#structs-unions-match",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "file": "structs-unions-match.json"
+      "file": "structs-unions-match.json",
+      "path": "pages/structs-unions-match.json"
     },
     {
       "id": "failure-as-data",
@@ -98,7 +112,8 @@
       "anchor": "#failure-as-data",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "file": "failure-as-data.json"
+      "file": "failure-as-data.json",
+      "path": "pages/failure-as-data.json"
     },
     {
       "id": "type-lattice-domains",
@@ -106,7 +121,9 @@
       "anchor": "#type-lattice-domains",
       "tierId": "essentials",
       "bfsLevel": 1,
-      "file": "type-lattice-domains.json"
+      "file": "type-lattice-domains.json",
+      "path": "pages/type-lattice-domains.json",
+      "visualizerKind": "type_lattice"
     },
     {
       "id": "units-affine",
@@ -114,7 +131,9 @@
       "anchor": "#units-affine",
       "tierId": "collections",
       "bfsLevel": 2,
-      "file": "units-affine.json"
+      "file": "units-affine.json",
+      "path": "pages/units-affine.json",
+      "visualizerKind": "units"
     },
     {
       "id": "morphisms-maps",
@@ -122,7 +141,8 @@
       "anchor": "#morphisms-maps",
       "tierId": "collections",
       "bfsLevel": 2,
-      "file": "morphisms-maps.json"
+      "file": "morphisms-maps.json",
+      "path": "pages/morphisms-maps.json"
     },
     {
       "id": "remapping-grouping",
@@ -130,7 +150,8 @@
       "anchor": "#remapping-grouping",
       "tierId": "collections",
       "bfsLevel": 2,
-      "file": "remapping-grouping.json"
+      "file": "remapping-grouping.json",
+      "path": "pages/remapping-grouping.json"
     },
     {
       "id": "hierarchical-maps",
@@ -138,7 +159,9 @@
       "anchor": "#hierarchical-maps",
       "tierId": "collections",
       "bfsLevel": 2,
-      "file": "hierarchical-maps.json"
+      "file": "hierarchical-maps.json",
+      "path": "pages/hierarchical-maps.json",
+      "visualizerKind": "map_table"
     },
     {
       "id": "indexed-families",
@@ -146,7 +169,9 @@
       "anchor": "#indexed-families",
       "tierId": "collections",
       "bfsLevel": 2,
-      "file": "indexed-families.json"
+      "file": "indexed-families.json",
+      "path": "pages/indexed-families.json",
+      "visualizerKind": "wavefront"
     },
     {
       "id": "ddg-parallelism",
@@ -154,7 +179,9 @@
       "anchor": "#ddg-parallelism",
       "tierId": "domains",
       "bfsLevel": 3,
-      "file": "ddg-parallelism.json"
+      "file": "ddg-parallelism.json",
+      "path": "pages/ddg-parallelism.json",
+      "visualizerKind": "dag"
     },
     {
       "id": "frames-dbsp",
@@ -162,7 +189,9 @@
       "anchor": "#frames-dbsp",
       "tierId": "domains",
       "bfsLevel": 3,
-      "file": "frames-dbsp.json"
+      "file": "frames-dbsp.json",
+      "path": "pages/frames-dbsp.json",
+      "visualizerKind": "frame_ring"
     },
     {
       "id": "tensors-ad",
@@ -170,7 +199,9 @@
       "anchor": "#tensors-ad",
       "tierId": "domains",
       "bfsLevel": 3,
-      "file": "tensors-ad.json"
+      "file": "tensors-ad.json",
+      "path": "pages/tensors-ad.json",
+      "visualizerKind": "tensor_layout"
     },
     {
       "id": "perceus-persistent",
@@ -178,7 +209,9 @@
       "anchor": "#perceus-persistent",
       "tierId": "systems",
       "bfsLevel": 4,
-      "file": "perceus-persistent.json"
+      "file": "perceus-persistent.json",
+      "path": "pages/perceus-persistent.json",
+      "visualizerKind": "persistent_tree"
     },
     {
       "id": "contracts-erased",
@@ -186,15 +219,18 @@
       "anchor": "#contracts-erased",
       "tierId": "systems",
       "bfsLevel": 4,
-      "file": "contracts-erased.json"
+      "file": "contracts-erased.json",
+      "path": "pages/contracts-erased.json"
     },
     {
       "id": "c-ffi-dlpack",
-      "title": "Clean C Interop, Headers & Overflow Safety",
+      "title": "Lossless Binary Grammars, C Interop & Overflow Safety",
       "anchor": "#c-ffi-dlpack",
       "tierId": "systems",
       "bfsLevel": 4,
-      "file": "c-ffi-dlpack.json"
+      "file": "c-ffi-dlpack.json",
+      "path": "pages/c-ffi-dlpack.json",
+      "visualizerKind": "type_lattice"
     },
     {
       "id": "interleaved-pe",
@@ -202,7 +238,8 @@
       "anchor": "#interleaved-pe",
       "tierId": "internals",
       "bfsLevel": 5,
-      "file": "interleaved-pe.json"
+      "file": "interleaved-pe.json",
+      "path": "pages/interleaved-pe.json"
     },
     {
       "id": "egraph-certs-zir",
@@ -210,7 +247,8 @@
       "anchor": "#egraph-certs-zir",
       "tierId": "internals",
       "bfsLevel": 5,
-      "file": "egraph-certs-zir.json"
+      "file": "egraph-certs-zir.json",
+      "path": "pages/egraph-certs-zir.json"
     }
   ]
 }

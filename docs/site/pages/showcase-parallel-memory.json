@@ -5,9 +5,9 @@
   "bfsLevel": 0,
   "anchor": "#showcase-parallel-memory",
   "title": "Automatic Parallelism & Deterministic Memory",
-  "summary": "Because Zed values never change after they are created, the compiler can see exactly which work is independent — and runs it on several CPU cores at once, with no locks and no data races. Memory is recycled the moment it is no longer needed.",
+  "summary": "Because Zed values never change after they are created, the compiler can see exactly which work is independent \u2014 and runs it on several CPU cores at once, with no locks and no data races. Memory is recycled the moment it is no longer needed.",
   "highlights": [
-    "Independent calculations run in parallel automatically — no threads, locks, or `async` to manage.",
+    "Independent calculations run in parallel automatically \u2014 no threads, locks, or `async` to manage.",
     "The parallel `&&&` checks both conditions at the same time and stops the other side as soon as one is false.",
     "Every run gives exactly the same answer, whether it uses 1 core or 32."
   ],
@@ -21,18 +21,18 @@
   "sections": [
     {
       "heading": "How \"Values Never Change\" Makes Parallelism Effortless",
-      "body": "In most languages, running two lines at the same time is risky because one might change memory the other is reading. In Zed nothing is ever changed in place, so when two values like `scaledItems` and `handlingFee` do not use each other, the compiler knows they can safely be computed side by side. The compiler checks this for the whole program — it is a proof, not a guess.",
+      "body": "In most languages, running two lines at the same time is risky because one might change memory the other is reading. In Zed nothing is ever changed in place, so when two values like `scaledItems` and `handlingFee` do not use each other, the compiler knows they can safely be computed side by side. The compiler checks this for the whole program \u2014 it is a proof, not a guess.",
       "keyPoints": [
         "Move the order slider: inside the valid range (`1..=100`), both cost parts are computed independently and added up.",
         "Push it above 100 (or down to 0) and `inValidRange` fails fast through `&&&`, returning 0.",
-        "Values are freed as soon as their last use finishes — no stop-the-world garbage collector, ever."
+        "Values are freed as soon as their last use finishes \u2014 no stop-the-world garbage collector, ever."
       ]
     }
   ],
   "examples": [
     {
       "mode": "executable",
-      "parityCheck": false,
+      "parityCheck": true,
       "id": "parallel-and-branches",
       "title": "Independent cost branches with parallel `&&&` guard",
       "description": "Validates an order amount with parallel `&&&` and computes two independent cost components cleanly.",

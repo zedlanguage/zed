@@ -5,7 +5,7 @@
   "bfsLevel": 4,
   "anchor": "#contracts-erased",
   "title": "Contracts That Are Proved, Then Erased",
-  "summary": "State facts about your functions with `@ensure`, and the compiler must prove them for every possible call. Proved contracts — and `@erased` specification-only declarations — cost nothing at runtime.",
+  "summary": "State facts about your functions with `@ensure`, and the compiler must prove them for every possible call. Proved contracts \u2014 and `@erased` specification-only declarations \u2014 cost nothing at runtime.",
   "highlights": [
     "`@ensure(...)` is checked by the compiler for every possible input, not just the ones your tests try.",
     "A contract that cannot be proved stops the build, with a clear explanation.",
@@ -22,7 +22,7 @@
   "sections": [
     {
       "heading": "Promises the Compiler Holds You To",
-      "body": "Comments like \"lo is always at most hi\" go stale. In Zed you write `@ensure(lo <= hi)` instead, and the compiler proves it. Here the proof is easy — `lo` can be at most 50 and `hi` at least 50 — so the contract is discharged while compiling and no runtime check is emitted. Try the error example below: `lo < hi` is false when both are 50, so the compiler refuses.",
+      "body": "Comments like \"lo is always at most hi\" go stale. In Zed you write `@ensure(lo <= hi)` instead, and the compiler proves it. Here the proof is easy \u2014 `lo` can be at most 50 and `hi` at least 50 \u2014 so the contract is discharged while compiling and no runtime check is emitted. Try the error example below: `lo < hi` is false when both are 50, so the compiler refuses.",
       "keyPoints": [
         "Move the sliders: `clampTo` always keeps the value between the two bounds.",
         "Change the contract to `@ensure(lo < hi)` and watch the build stop with `E_OBLIGATION_UNPROVED`.",
@@ -33,7 +33,7 @@
   "examples": [
     {
       "mode": "executable",
-      "parityCheck": false,
+      "parityCheck": true,
       "id": "contracts-proved-clamp",
       "title": "A proved contract on a clamp function",
       "description": "The compiler proves `lo <= hi` for every call, then removes the check entirely.",
