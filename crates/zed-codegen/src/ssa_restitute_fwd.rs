@@ -222,8 +222,8 @@ mod tests {
             crate::LinkerKind::SystemDriver
         );
         let empty_g = zed_zir::ZirGraph { regions: vec![] };
-        assert!(crate::eval_i64_jit(&empty_g, crate::OptLevel::None).is_err());
-        assert!(crate::emit_object(&empty_g, crate::OptLevel::None).is_err());
+        assert!(crate::eval_i64_jit(&empty_g, crate::OptLevel::Fast).is_err());
+        assert!(crate::emit_object(&empty_g, crate::OptLevel::Fast).is_err());
     }
 
     #[test]
