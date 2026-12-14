@@ -279,6 +279,31 @@ pub unsafe extern "C" fn zed_rt_ffi_call_isolated(
     crate::ffi_runtime::execute_ffi_call_isolated(rt, desc_bytes, args)
 }
 
+/// C-ABI entrypoint promptly releasing a live direct or isolated `@foreign` handle
+/// without waiting for [`RtContext`] teardown.
+///
+/// # Safety
+/// `ctx` must be null or a valid exclusive `*mut RtContext`.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI runtime entrypoint for prompt @foreign handle release"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_ffi_handle_release(
+    ctx: *mut RtContext,
+    handle_tag: u64,
+    handle_payload: u64,
+) -> Word {
+    // SAFETY: Caller guarantees `ctx` is null or exclusively borrowed.
+    let Some(rt) = (unsafe { ctx.as_mut() }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    Word::bool(rt.release_ffi_handle(Word {
+        tag: handle_tag,
+        payload: handle_payload,
+    }))
+}
+
 /// Marshaling argument record passed by `--c-library` C bridge wrappers to
 /// [`zed_rt_export_invoke`].
 #[repr(C)]

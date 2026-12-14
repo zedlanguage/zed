@@ -4,8 +4,9 @@
 //! Enforces strict canonical ASN.1 DER decoding, explicit [`TrustStore`] root
 //! trust-anchor pinning, intermediate CA signature verification (`RSA-PSS-SHA256`
 //! and `RSA-PKCS#1-v1.5-SHA256`), `BasicConstraints` (`cA: true`, `pathLenConstraint`),
-//! `KeyUsage` (`keyCertSign`, `digitalSignature`), UTC validity windows, and
-//! RFC 6125 DNS/IP SAN + single-label wildcard hostname matching.
+//! `BasicConstraints` (`cA: true`, `pathLenConstraint`), `KeyUsage` (`keyCertSign`,
+//! `digitalSignature`), `ExtendedKeyUsage` (`id-kp-serverAuth`), UTC validity windows,
+//! and RFC 6125 DNS/IP SAN + single-label wildcard hostname matching.
 
 #![forbid(unsafe_code)]
 
@@ -25,8 +26,9 @@ use crate::tls_chain::hostname::verify_cert_hostname;
 use crate::tls_chain::parse::parse_x509_der;
 use crate::tls_chain::sig::verify_x509_signature;
 
-pub use builder::{X509BuildParams, build_signed_x509_v3_der};
+pub use builder::{X509BuildParams, build_signed_x509_v3_der, build_signed_x509_v3_der_with_eku};
 pub use der::MAX_CERT_DER_BYTES;
+pub use ext::{OID_ANY_EXT_KEY_USAGE, OID_KP_CLIENT_AUTH, OID_KP_SERVER_AUTH};
 pub use hostname::{is_valid_dns_hostname, match_dns_pattern};
 pub use sig::{
     MAX_RSA_MODULUS_BYTES, MIN_RSA_MODULUS_BYTES, RsaPrivateKey, RsaPublicKey, X509SigAlg,
@@ -88,6 +90,9 @@ pub enum TlsChainError {
     /// Leaf certificate's `KeyUsage` extension omits `digitalSignature`.
     #[error("leaf certificate KeyUsage omits digitalSignature")]
     MissingLeafDigitalSignature,
+    /// Certificate's `ExtendedKeyUsage` extension does not permit TLS server authentication.
+    #[error("certificate ExtendedKeyUsage does not permit TLS server authentication")]
+    InvalidExtendedKeyUsage,
     /// Issuing CA certificate lacks `BasicConstraints` with `cA: true`.
     #[error("issuer certificate missing BasicConstraints cA=true")]
     MissingBasicConstraintsCa,
@@ -168,6 +173,19 @@ impl KeyUsage {
     }
 }
 
+/// Decoded X.509 `ExtendedKeyUsage` extension (`2.5.29.37`, RFC 5280 §4.2.1.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExtKeyUsage {
+    /// `true` iff the `ExtendedKeyUsage` extension was marked `critical`.
+    pub critical: bool,
+    /// `true` iff `id-kp-serverAuth` (`1.3.6.1.5.5.7.3.1`) is present.
+    pub server_auth: bool,
+    /// `true` iff `id-kp-clientAuth` (`1.3.6.1.5.5.7.3.2`) is present.
+    pub client_auth: bool,
+    /// `true` iff `anyExtendedKeyUsage` (`2.5.29.37.0`) is present.
+    pub any_extended_key_usage: bool,
+}
+
 /// Parsed, canonical DER-validated X.509 certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct X509Certificate {
@@ -197,6 +215,8 @@ pub struct X509Certificate {
     pub basic_constraints: Option<BasicConstraints>,
     /// Decoded `KeyUsage` extension, if present.
     pub key_usage: Option<KeyUsage>,
+    /// Decoded `ExtendedKeyUsage` extension, if present.
+    pub ext_key_usage: Option<ExtKeyUsage>,
     /// Decoded DNS `SubjectAltName` entries.
     pub dns_sans: Vec<String>,
     /// Decoded IP `SubjectAltName` entries.
@@ -324,6 +344,11 @@ fn check_ca_constraints(
             intermediates_below,
         });
     }
+    if let Some(eku) = ca.ext_key_usage
+        && !(eku.server_auth || (!eku.critical && eku.any_extended_key_usage))
+    {
+        return Err(TlsChainError::InvalidExtendedKeyUsage);
+    }
     Ok(())
 }
 
@@ -379,6 +404,11 @@ pub fn verify_certificate_chain(
         && !ku.digital_signature()
     {
         return Err(TlsChainError::MissingLeafDigitalSignature);
+    }
+    if let Some(eku) = leaf.ext_key_usage
+        && !eku.server_auth
+    {
+        return Err(TlsChainError::InvalidExtendedKeyUsage);
     }
     verify_cert_hostname(
         &leaf.dns_sans,

@@ -28,9 +28,12 @@ import driver.live_eval.table.promote.{
   LiveCodeTable,
   LiveFnSlot,
   RetiredCodePage,
+  commit_replaced_slot,
   min_stage_limits,
   resolve_effective_tier,
+  revoked_grant_err,
   table_alloc_page_id,
+  table_revoke_slots_for_grant,
   table_try_promote_slot,
 };
 
@@ -71,12 +74,14 @@ live_table_new(config: LiveTableConfig) -> LiveCodeTable = LiveCodeTable(
   force_promote_fail: false,
 );
 
-/// Revokes [grant_id] inside [table] so cloned capability copies fail closed.
+/// Revokes [grant_id] inside [table] so cloned capability copies and all slots authorized by
+/// [grant_id] fail closed immediately.
 ///
 /// Mirrors `LiveCodeTable::revoke_grant`.
-live_table_revoke_grant(table: LiveCodeTable, grant_id: int) -> LiveCodeTable = table with {
-  revoked_grants = table.revoked_grants.insert(grant_id),
-};
+live_table_revoke_grant(table: LiveCodeTable, grant_id: int) -> LiveCodeTable = table_revoke_slots_for_grant(
+  table,
+  grant_id,
+);
 
 /// Verifies [cap] has not been revoked inside [table].
 local check_cap_not_revoked(table: LiveCodeTable, cap: LivePatchCap) -> #ok | #err(LiveEvalError) {
@@ -190,6 +195,9 @@ local add_slot_inner(
               invocations: 0,
               jit_threshold: live_table_config_effective_threshold(t1.config),
               allow_native_promotion: cap.allow_native_codegen,
+              patch_grant_id: cap.grant_id,
+              eval_grant_id: cap.eval_cap.grant_id,
+              revoked_by_grant: #none,
               removed: false,
             );
             #ok((t1 with { slots = t1.slots.push(new_slot) }, slot_id, pid_opt))
@@ -224,51 +232,9 @@ live_replace_fn(
               req_t = match target_tier { #none -> cur_entry.tier, #some(t) -> t };
               match resolve_effective_tier(artifact, req_t, cap) {
                 #err(e) -> #err(e),
-                #ok(next_tier) -> {
-                  next_ep = table.current_epoch + 1;
-                  (t1, next_page) = match next_tier {
-                    #interpretedZir -> (table, #none),
-                    #nativeCodePage -> {
-                      (ta, pid) = table_alloc_page_id(table);
-                      pg = wx_page_compile_from_artifact(
-                        pid,
-                        artifact,
-                        ta.config.opt_level,
-                        ta.config.enable_proof_opts,
-                        ta.config.stack_limit,
-                        next_ep,
-                      );
-                      tb = ta with { resident_pages = ta.resident_pages.insert(pid.raw) };
-                      (tb, #some(pg))
-                    },
-                  };
-                  new_ver = cur_entry.version + 1;
-                  upd_slot = LiveFnSlot(
-                    version: new_ver,
-                    sig_hash: artifact.sig_hash,
-                    alpha_hash: artifact.alpha_hash,
-                    tier: next_tier,
-                    zir_handle: artifact,
-                    topo: compute_module_topo_orders(artifact.module),
-                    limits: min_stage_limits(t1.config.eval_limits, cap.eval_cap.max_limits),
-                    code_page: next_page,
-                    epoch: next_ep,
-                    invocations: 0,
-                    jit_threshold: cur_entry.jit_threshold,
-                    allow_native_promotion: cap.allow_native_codegen,
-                    removed: false,
-                  );
-                  slots1 = t1.slots.set(slot.raw, upd_slot) else #outOfBounds -> [];
-                  ret_inc = match cur_entry.code_page { #none -> 0, #some(_) -> 1 };
-                  ret_item = RetiredCodePage(retire_epoch: next_ep, page: cur_entry.code_page);
-                  t2 = t1 with {
-                    slots = slots1,
-                    current_epoch = next_ep,
-                    retired_page_count = t1.retired_page_count + ret_inc,
-                    retired_pages = t1.retired_pages.push(ret_item),
-                  };
-                  #ok((t2, new_ver))
-                },
+                #ok(next_tier) -> #ok(
+                  commit_replaced_slot(table, cap, slot.raw, cur_entry, artifact, next_tier),
+                ),
               }
             },
           }
@@ -297,7 +263,15 @@ live_remove_fn(table: LiveCodeTable, cap: LivePatchCap, slot: FnSlotId) -> #ok(L
             #none -> (table.retired_page_count, table.retired_pages),
             #some(_) -> (
               table.retired_page_count + 1,
-              table.retired_pages.push(RetiredCodePage(retire_epoch: next_ep, page: entry.code_page)),
+              table.retired_pages.push(
+                RetiredCodePage(
+                  retire_epoch: next_ep,
+                  page: entry.code_page,
+                  patch_grant_id: entry.patch_grant_id,
+                  eval_grant_id: entry.eval_grant_id,
+                  revoked_by_grant: entry.revoked_by_grant,
+                ),
+              ),
             ),
           };
           #ok(
@@ -324,26 +298,30 @@ live_invoke(table: LiveCodeTable, slot: FnSlotId, args: [LiveVal]) -> #ok((LiveC
   if idx < 0 || idx >= table.slots.len { #err(#slotNotFound(slot)) } else {
     match table.slots[idx] {
       #outOfBounds -> #err(#slotNotFound(slot)),
-      entry0 -> if entry0.removed { #err(#fnRemoved(slot)) } else if args.len
-        != entry0.zir_handle.param_count {
-        #err(#arityMismatch(LiveArityErr(expected: entry0.zir_handle.param_count, got: args.len)))
-      } else {
-        inv = entry0.invocations + 1;
-        entry1 = entry0 with { invocations = inv };
-        empty_slots: [LiveFnSlot] = [];
-        next_slots: [LiveFnSlot] = table.slots.set(idx, entry1) else #outOfBounds -> empty_slots;
-        t1 = table with { slots = next_slots };
-        needs_prom = entry1.allow_native_promotion
-          && entry1.tier == #interpretedZir
-          && inv >= entry1.jit_threshold;
-        (t2, _) = if needs_prom then table_try_promote_slot(t1, idx) else (t1, false);
-        match t2.slots[idx] {
-          #outOfBounds -> #err(#slotNotFound(slot)),
-          entry -> match entry.code_page {
-            #some(pg) -> if entry.tier == #nativeCodePage {
-              match wx_page_invoke_values(pg, args) { #err(e) -> #err(e), #ok(v) -> #ok((t2, v)) }
-            } else { invoke_slot_interp(t2, entry, args) },
-            #none -> invoke_slot_interp(t2, entry, args),
+      entry0 -> if entry0.removed { #err(#fnRemoved(slot)) } else {
+        match entry0.revoked_by_grant {
+          #some(gid) -> #err(revoked_grant_err(gid)),
+          #none -> if args.len != entry0.zir_handle.param_count {
+            #err(#arityMismatch(LiveArityErr(expected: entry0.zir_handle.param_count, got: args.len)))
+          } else {
+            inv = entry0.invocations + 1;
+            entry1 = entry0 with { invocations = inv };
+            empty_slots: [LiveFnSlot] = [];
+            next_slots: [LiveFnSlot] = table.slots.set(idx, entry1) else #outOfBounds -> empty_slots;
+            t1 = table with { slots = next_slots };
+            needs_prom = entry1.allow_native_promotion
+              && entry1.tier == #interpretedZir
+              && inv >= entry1.jit_threshold;
+            (t2, _) = if needs_prom then table_try_promote_slot(t1, idx) else (t1, false);
+            match t2.slots[idx] {
+              #outOfBounds -> #err(#slotNotFound(slot)),
+              entry -> match entry.code_page {
+                #some(pg) -> if entry.tier == #nativeCodePage {
+                  match wx_page_invoke_values(pg, args) { #err(e) -> #err(e), #ok(v) -> #ok((t2, v)) }
+                } else { invoke_slot_interp(t2, entry, args) },
+                #none -> invoke_slot_interp(t2, entry, args),
+              },
+            }
           },
         }
       },
@@ -377,20 +355,25 @@ local require_handle_page(table: LiveCodeTable, handle: LiveFnHandle) -> #ok(WxC
   if idx < 0 || idx >= table.slots.len { #err(#slotNotFound(handle.slot)) } else {
     match table.slots[idx] {
       #outOfBounds -> #err(#slotNotFound(handle.slot)),
-      entry -> if entry.removed { #err(#fnRemoved(handle.slot)) } else if !digest_eq(
-        handle.sig_hash,
-        entry.sig_hash,
-      )
-        || handle.version != entry.version {
-        #err(
-          #staleHandle(
-            LiveStaleErr(slot: handle.slot, handle_version: handle.version, current_version: entry.version),
-          ),
-        )
-      } else {
-        match entry.code_page {
-          #none -> #err(#runtimeError("slot is not compiled to NativeCodePage")),
-          #some(pg) -> #ok(pg),
+      entry -> if entry.removed { #err(#fnRemoved(handle.slot)) } else {
+        match entry.revoked_by_grant {
+          #some(gid) -> #err(revoked_grant_err(gid)),
+          #none -> if !digest_eq(handle.sig_hash, entry.sig_hash) || handle.version != entry.version {
+            #err(
+              #staleHandle(
+                LiveStaleErr(
+                  slot: handle.slot,
+                  handle_version: handle.version,
+                  current_version: entry.version,
+                ),
+              ),
+            )
+          } else {
+            match entry.code_page {
+              #none -> #err(#runtimeError("slot is not compiled to NativeCodePage")),
+              #some(pg) -> #ok(pg),
+            }
+          },
         }
       },
     }

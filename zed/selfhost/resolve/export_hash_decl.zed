@@ -7,11 +7,13 @@ import hash.digest.{Digest};
 
 import hash.hasher.{FramedHasher, hasher_new};
 
-import resolve.deps.ast.{AstArena, ast_decl};
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_is_erased_param};
 
 import resolve.deps.ast_decl.{AstDecl, AstDeclIndexedDef};
 
-import resolve.deps.ast_ops.{AstParam, BindTarget};
+import resolve.deps.ast_ops.{AstParam};
 
 import resolve.deps.intern.{StringInterner, interner_resolve_or_empty};
 
@@ -31,6 +33,8 @@ import resolve.export_hash_core.{
 };
 
 import resolve.export_hash_expr.{hash_step_expr};
+
+import resolve.export_hash_expr_data.{hash_decl_bind, hash_decl_dot_meta};
 
 import resolve.export_hash_gen.{hash_indexed_def, hash_push};
 
@@ -58,12 +62,15 @@ local struct DeclHashState {
   is_root: bool,
 }
 
-/// Schedules parameter signature framing, return type, and body hashing for a callable.
+/// Schedules parameter signature framing, `@erased` markers, return type, proof trailers, and body hashing
+/// for a callable.
 ///
 /// ## Params
+/// - [arena]: Source `AstArena`.
 /// - [params]: Parameter declarations.
 /// - [ret_ty]: Optional return type ID (`-1` when absent).
 /// - [body]: Body expression ID.
+/// - [proofs]: Trailing `proof { ... }` expression IDs.
 /// - [public_interface]: `true` when hashing a public exported callable.
 /// - [h]: Active `FramedHasher`.
 /// - [alpha]: Active value `AlphaScope`.
@@ -72,25 +79,33 @@ local struct DeclHashState {
 /// ## Returns
 /// Triple `(updated_alpha, updated_hasher, updated_work)`.
 local schedule_callable_hash(
+  arena: AstArena,
   params: [AstParam],
   ret_ty: int,
   body: int,
+  proofs: [int],
   public_interface: bool,
   h: FramedHasher,
   alpha: AlphaScope,
   work: [HashWork],
 ) -> (AlphaScope, FramedHasher, [HashWork]) {
   a1 = alpha_push_scope(alpha);
-  w0 = push_hw(push_hw(work, #hwPopScope), #hwExpr(body));
+  wp = loop i {
+    initial .cw = push_hw(work, #hwPopScope);
+    while i < proofs.len;
+    cw' = push_hw(cw, #hwExpr(get_int(proofs, proofs.len - 1 - i, -1)));
+  }.cw;
+  w0 = push_hw(wp, #hwExpr(body));
   h0 = h.write_bool(ret_ty >= 0);
   w1: [HashWork] = if ret_ty >= 0 then push_hw(w0, #hwType(ret_ty)) else w0;
-  h1 = h0.write_u64(params.len);
-  // Write parameter framing booleans in forward order.
+  h1 = h0.write_u64(proofs.len).write_u64(params.len);
+  // Write parameter framing booleans (`@erased`, has_ty, has_default) in forward order.
   h2 = loop i {
     initial .ch = h1;
     while i < params.len;
     p: AstParam = params[i] else #outOfBounds -> dummy_param();
-    ch' = ch.write_bool(p.ty >= 0).write_bool(p.default_expr >= 0);
+    c0 = ch.write_bool(ast_is_erased_param(arena, p));
+    ch' = c0.write_bool(p.ty >= 0).write_bool(p.default_expr >= 0);
   }.ch;
   // Schedule each param's type and default BEFORE introducing its own alpha slot.
   w2 = loop i {
@@ -108,6 +123,8 @@ local schedule_callable_hash(
 /// Hashes `Decl::Function` (`0x02`) and `Decl::Method` (`0x03`).
 ///
 /// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Declaration ID.
 /// - [decl]: Callable declaration node.
 /// - [interner]: String interner.
 /// - [local_env]: Active `LocalHashEnv`.
@@ -120,6 +137,8 @@ local schedule_callable_hash(
 /// ## Returns
 /// Triple `(updated_alpha, updated_hasher, updated_work)`.
 local hash_callable_decl(
+  arena: AstArena,
+  id: int,
   decl: AstDecl,
   interner: StringInterner,
   local_env: LocalHashEnv,
@@ -128,31 +147,37 @@ local hash_callable_decl(
   h: FramedHasher,
   alpha: AlphaScope,
   work: [HashWork],
-) -> (AlphaScope, FramedHasher, [HashWork]) = match decl {
-  #declFunction(d) -> {
-    h0 = h.write_tag(0x02);
-    ah = if include_name {
-      (alpha, h0.write_str(interner_resolve_or_empty(interner, d.name)))
-    } else if bind_in_alpha {
-      b = alpha_bind(alpha, d.name);
-      (b[0], h0.write_u32(b[1]))
-    } else { (alpha, h0) };
-    schedule_callable_hash(d.params, d.ret_ty, d.body, include_name, ah[1], ah[0], work)
-  },
-  #declMethod(d) -> {
-    h0 = hash_local_ref(d.receiver, interner, local_env, h.write_tag(0x03));
-    h1 = if include_name { h0.write_str(interner_resolve_or_empty(interner, d.name)) } else { h0 };
-    schedule_callable_hash(d.params, d.ret_ty, d.body, include_name, h1, alpha, work)
-  },
-  _ -> (alpha, h, work),
-};
+) -> (AlphaScope, FramedHasher, [HashWork]) {
+  proofs = arena.decl_proofs_map.get(id) else #notFound -> [];
+  match decl {
+    #declFunction(d) -> {
+      h0 = h.write_tag(0x02);
+      ah = if include_name {
+        (alpha, h0.write_str(interner_resolve_or_empty(interner, d.name)))
+      } else if bind_in_alpha {
+        b = alpha_bind(alpha, d.name);
+        (b[0], h0.write_u32(b[1]))
+      } else { (alpha, h0) };
+      schedule_callable_hash(arena, d.params, d.ret_ty, d.body, proofs, include_name, ah[1], ah[0], work)
+    },
+    #declMethod(d) -> {
+      h0 = hash_local_ref(d.receiver, interner, local_env, h.write_tag(0x03));
+      h1 = if include_name { h0.write_str(interner_resolve_or_empty(interner, d.name)) } else { h0 };
+      schedule_callable_hash(arena, d.params, d.ret_ty, d.body, proofs, include_name, h1, alpha, work)
+    },
+    _ -> (alpha, h, work),
+  }
+}
 
 /// Hashes `Decl::TypeAlias` (`0x05`), `Decl::Bind` (`0x06`), `Decl::Signature` (`0x07`), and specification
 /// declarations.
 ///
 /// ## Params
+/// - [arena]: Source `AstArena`.
 /// - [decl]: Non-callable declaration node.
+/// - [has_dot_meta]: `true` when `DotBindMeta` was emitted for this declaration.
 /// - [include_name]: `true` to hash public names verbatim.
+/// - [bind_in_alpha]: `true` for block-nested declarations.
 /// - [interner]: String interner.
 /// - [ty_alpha]: Active type-parameter `AlphaScope`.
 /// - [h]: Active `FramedHasher`.
@@ -161,8 +186,11 @@ local hash_callable_decl(
 /// ## Returns
 /// Triple `(updated_ty_alpha, updated_hasher, updated_work)`.
 local hash_step_non_callable_decl(
+  arena: AstArena,
   decl: AstDecl,
+  has_dot_meta: bool,
   include_name: bool,
+  bind_in_alpha: bool,
   interner: StringInterner,
   ty_alpha: AlphaScope,
   h: FramedHasher,
@@ -177,29 +205,15 @@ local hash_step_non_callable_decl(
     (tp[0], tp[1], push_hw(w0, #hwType(d.ty)))
   },
   #declBind(d) -> {
-    h0 = h.write_tag(0x06).write_u64(d.targets.len).write_bool(d.ty >= 0);
-    h1 = loop i {
-      initial .ch = h0;
-      while i < d.targets.len;
-      t: BindTarget = d.targets[i] else #outOfBounds -> #bindWild;
-      ch' = match t {
-        #bindName(sym) -> {
-          c0 = ch.write_tag(0x0A);
-          if include_name { c0.write_str(interner_resolve_or_empty(interner, sym)) } else { c0 }
-        },
-        #bindWild -> ch.write_tag(0x0B),
-      };
-    }.ch;
-    w0 = push_hw(work, #hwExpr(d.value));
-    w1: [HashWork] = if d.ty >= 0 then push_hw(w0, #hwType(d.ty)) else w0;
-    (ty_alpha, h1, w1)
+    r = hash_decl_bind(d, has_dot_meta, include_name, bind_in_alpha, interner, h, work);
+    (ty_alpha, r[0], r[1])
   },
   #declSignature(d) -> {
     h0 = h.write_tag(0x07);
     h1 = if include_name { h0.write_str(interner_resolve_or_empty(interner, d.name)) } else { h0 };
     (ty_alpha, h1, push_hw(work, #hwType(d.ty)))
   },
-  other -> hash_spec_decl(other, include_name, interner, ty_alpha, h, work),
+  other -> hash_spec_decl(arena, other, include_name, interner, ty_alpha, h, work),
 };
 
 /// Hashes a `Decl::IndexedDef` payload under tag `0x08`.
@@ -267,63 +281,68 @@ local hash_step_decl(
   work: [HashWork],
 ) -> (FramedHasher, AlphaScope, AlphaScope, [HashWork]) = match ast_decl(arena, id) {
   #none -> (h, alpha, ty_alpha, work),
-  decl -> match decl {
-    #declAnnotated(ad) -> {
-      res = hash_annots(ad.annots, interner, h.write_tag(0x01), work);
-      (res[0], alpha, ty_alpha, push_hw(res[1], #hwDecl(ad.decl)))
-    },
-    #declFunction(d) -> {
-      r = hash_callable_decl(
-        #declFunction(d),
-        interner,
-        local_env,
-        include_name,
-        bind_in_alpha,
-        h,
-        alpha,
-        work,
-      );
-      (r[1], r[0], ty_alpha, r[2])
-    },
-    #declMethod(d) -> {
-      r = hash_callable_decl(
-        #declMethod(d),
-        interner,
-        local_env,
-        include_name,
-        bind_in_alpha,
-        h,
-        alpha,
-        work,
-      );
-      (r[1], r[0], ty_alpha, r[2])
-    },
-    #declStruct(d) -> {
-      r = hash_struct_decl(
-        d.name,
-        include_name,
-        d.type_params,
-        d.fields,
-        interner,
-        local_env,
-        ty_alpha,
-        h,
-        work,
-      );
-      (r[1], alpha, r[0], r[2])
-    },
-    #declIndexedDef(d) -> {
-      r = hash_indexed_def_decl(d, include_name, bind_in_alpha, interner, h, work);
-      (r[0], alpha, ty_alpha, r[1])
-    },
-    #declPush(d) -> {
-      r = hash_push(0x09, d.target, d.value, interner, local_env, alpha, h, work);
-      (r[0], alpha, ty_alpha, r[1])
-    },
-    other -> {
-      r = hash_step_non_callable_decl(other, include_name, interner, ty_alpha, h, work);
-      (r[1], alpha, r[0], r[2])
-    },
+  decl -> {
+    (h0, has_dm) = hash_decl_dot_meta(arena, id, decl, interner, h);
+    match decl {
+      #declAnnotated(ad) -> {
+        res = hash_annots(ad.annots, interner, h0.write_tag(0x01), work);
+        (res[0], alpha, ty_alpha, push_hw(res[1], #hwDecl(ad.decl)))
+      },
+      (#declFunction(_) | #declMethod(_)) -> {
+        r = hash_callable_decl(
+          arena,
+          id,
+          decl,
+          interner,
+          local_env,
+          include_name,
+          bind_in_alpha,
+          h0,
+          alpha,
+          work,
+        );
+        (r[1], r[0], ty_alpha, r[2])
+      },
+      #declStruct(d) -> {
+        laws = arena.struct_laws_map.get(id) else #notFound -> [];
+        r = hash_struct_decl(
+          arena,
+          d.name,
+          include_name,
+          d.type_params,
+          d.fields,
+          laws,
+          interner,
+          local_env,
+          ty_alpha,
+          h0,
+          work,
+        );
+        (r[1], alpha, r[0], r[2])
+      },
+      #declIndexedDef(d) -> {
+        r = hash_indexed_def_decl(d, include_name, bind_in_alpha, interner, h0, work);
+        (r[0], alpha, ty_alpha, r[1])
+      },
+      #declPush(d) -> {
+        r = hash_push(0x09, d.target, d.value, interner, local_env, alpha, h0, work);
+        (r[0], alpha, ty_alpha, r[1])
+      },
+      other -> {
+        r = hash_step_non_callable_decl(
+          arena,
+          other,
+          has_dm,
+          include_name,
+          bind_in_alpha,
+          interner,
+          ty_alpha,
+          h0,
+          work,
+        );
+        (r[1], alpha, r[0], r[2])
+      },
+    }
   },
 };
 

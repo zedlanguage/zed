@@ -1,0 +1,84 @@
+//! Backend, target ISA, optimization policy, and `zed-rt` `Word`/atom ABI fingerprint folded into
+//! cached test and mutation verdict keys (`design/06-01 §1.1`).
+//!
+//! Mirrors: crates/zedc/src/info_and_test/verdict.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+/// Execution backend, target profile, codegen flags, and runtime ABI digest folded into verdict keys.
+///
+/// Mirrors `VerdictEnvFingerprint` in `crates/zedc/src/info_and_test/verdict.rs`.
+///
+/// ## Fields
+/// - [backend]: Execution backend identifier (e.g., `"cranelift-jit"`).
+/// - [target_arch]: Target CPU architecture string.
+/// - [target_os]: Target OS string.
+/// - [host_isa_mask]: Host SIMD/ISA feature bitmask.
+/// - [opt_level]: Codegen optimization level byte (`2` = `OptLevel::Fast`).
+/// - [enable_proof_opts]: Proof-guided specialization flag.
+/// - [debug_assertions]: Compiler build debug-assertions mode.
+/// - [rt_abi_hash]: Framed BLAKE3 digest of `zed-rt` `Word` layout tags and builtin failure atom IDs.
+struct VerdictEnvFingerprint {
+  backend: Utf8String,
+  target_arch: Utf8String,
+  target_os: Utf8String,
+  host_isa_mask: int,
+  opt_level: int,
+  enable_proof_opts: bool,
+  debug_assertions: bool,
+  rt_abi_hash: Digest,
+}
+
+/// Computes the canonical `zed-rt` `Word` layout and builtin-atom ABI digest.
+///
+/// ## Returns
+/// 32-byte `Digest` covering `Word` size/align, inline small-string cap, quiet-NaN bits, tags, and atoms.
+verdict_env_rt_abi_hash() -> Digest {
+  h0 = hasher_new(#cert).write_str("zed-rt.abi.v1");
+  h1 = h0.write_u64(16).write_u64(8).write_u64(8).write_bool(true).write_u64(14);
+  h2 = h1.write_u64(9221120237041090560);
+  tags = [0, 1, 2, 3, 4, 5, 6, 7];
+  ht = loop i {
+    initial .ch = h2;
+    while i < tags.len;
+    ch' = ch.write_u64(tags[i] else #outOfBounds -> 0);
+  }.ch;
+  atoms = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+  ha = loop i {
+    initial .ch = ht;
+    while i < atoms.len;
+    ch' = ch.write_u32(atoms[i] else #outOfBounds -> 0);
+  }.ch;
+  ha.finish
+}
+
+/// Returns the default pure-Zed host JIT [VerdictEnvFingerprint].
+///
+/// ## Returns
+/// Default `x86_64-linux` Cranelift-JIT [VerdictEnvFingerprint].
+verdict_env_fingerprint_default() -> VerdictEnvFingerprint = VerdictEnvFingerprint(
+  backend: "cranelift-jit",
+  target_arch: "x86_64",
+  target_os: "linux",
+  host_isa_mask: 0,
+  opt_level: 2,
+  enable_proof_opts: true,
+  debug_assertions: false,
+  rt_abi_hash: verdict_env_rt_abi_hash(),
+);
+
+/// Folds [env] into an active certificate `Hasher`.
+///
+/// ## Params
+/// - [h]: Active `Hasher`.
+/// - [env]: Active [VerdictEnvFingerprint].
+///
+/// ## Returns
+/// Updated `Hasher`.
+write_verdict_env_fingerprint(h: Hasher, env: VerdictEnvFingerprint) -> Hasher {
+  h0 = h.write_str(env.backend).write_str(env.target_arch).write_str(env.target_os);
+  h1 = h0.write_u64(env.host_isa_mask).write_u8(env.opt_level);
+  h1.write_bool(env.enable_proof_opts).write_bool(env.debug_assertions).write_digest(env.rt_abi_hash)
+}

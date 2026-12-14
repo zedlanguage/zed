@@ -129,7 +129,8 @@ unsafe fn run_par_bool_serial_fueled(
 ) -> Word {
     for &lane_fn in lanes {
         let (cancelled, tripped, flag_ptr) = {
-            // SAFETY: `ctx` was validated non-null by `zed_rt_par_bool_run` and no alias is held across `lane_fn`.
+            // SAFETY: `ctx` was validated non-null by `zed_rt_par_bool_run` and no alias
+            // is held across `lane_fn`.
             let c = unsafe { &*ctx };
             (
                 c.is_cancelled(),
@@ -174,7 +175,7 @@ fn run_par_bool_multi(
     };
     let _depth = crate::shared_pool::enter_depth_guard();
     let stack_limit = parent.stack.limit();
-    let mem_budget = parent.heap.remaining_budget().map(|b| b as u64);
+    let shared_budget = crate::heap::budget::SharedMemBudget::from_heap(&parent.heap);
     let group = match parent.cancel_token() {
         Some(parent_tok) => {
             let prios = vec![TaskPriority::Mandatory; lanes.len()];
@@ -188,11 +189,8 @@ fn run_par_bool_multi(
         if tok.is_cancelled() {
             return ParBoolLaneResult::Cancelled;
         }
-        let mut lane_ctx = match mem_budget {
-            Some(cap) => RtContext::with_limits(stack_limit, cap),
-            None => RtContext::new(stack_limit),
-        };
-        let _ = lane_ctx.set_cancel_token(Some(tok.clone()));
+        let mut lane_ctx =
+            crate::dag_exec_abi::make_lane_ctx_shared(stack_limit, shared_budget.as_ref(), tok);
         let flag_ptr = lane_ctx.cancel_flag_ptr();
         #[expect(
             unsafe_code,

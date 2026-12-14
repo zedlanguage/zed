@@ -60,6 +60,14 @@ impl RtHeap {
             .map_or_else(RtResourceStats::default, RtResourceTable::stats)
     }
 
+    /// Returns the number of physical resource table slots currently allocated on this heap.
+    #[must_use]
+    pub fn allocated_resource_slots(&self) -> usize {
+        self.resources
+            .as_deref()
+            .map_or(0, RtResourceTable::allocated_slots)
+    }
+
     /// Allocates a Perceus-counted resource `Word` with optional parent dependency.
     pub(crate) fn alloc_perceus_resource_inner(
         &mut self,

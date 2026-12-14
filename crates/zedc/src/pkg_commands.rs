@@ -14,6 +14,7 @@ use zed_driver::{
     verify_cli_differential_with_mode, verify_differential_with_mode,
 };
 use zed_rt::RtContext;
+use zed_zir::CpuTierSpec;
 
 use crate::commands::{BuildArgs, RunArgs, read_source};
 use crate::port_cli::{resolve_build_policy, resolve_run_policy, run_with_port_mode};
@@ -313,6 +314,10 @@ pub(crate) fn cmd_build_pkg(
     if args.output.as_os_str().is_empty() {
         bail!("missing required `-o <output>` path");
     }
+    if args.cpu_tiers.is_some() && eff_target == Some("c-library") {
+        bail!("conflicting flags: `--cpu-tiers` cannot be combined with `--c-library`");
+    }
+    let cpu_tiers = args.cpu_tiers.map(parse_cpu_tiers_flag).transpose()?;
     let mut bcfg = make_build_config(args);
     let deny_warns = args.deny_warnings || args.strict;
     let diag_fmt = if json {
@@ -320,33 +325,25 @@ pub(crate) fn cmd_build_pkg(
     } else {
         DiagFormat::Plain
     };
-    let (built, remarks) = if let Some(tier_spec) = args.cpu_tiers {
-        if eff_target == Some("c-library") {
-            bail!("conflicting flags: `--cpu-tiers` cannot be combined with `--c-library`");
-        }
-        build_cpu_tiers_pkg(args, tier_spec, &bcfg, remark_filter, deny_warns, diag_fmt)?
+    let ws = load_build_workspace(
+        args,
+        verify_pins,
+        cpu_tiers.is_some(),
+        deny_warns,
+        diag_fmt,
+        json,
+    )?;
+    let policy = resolve_build_policy(&ws, args.stack_limit);
+    bcfg.port_caps = policy.port_caps;
+    bcfg.main_limits = policy.main_limits;
+    bcfg.stack_limit = policy
+        .main_limits
+        .max_stack_depth
+        .unwrap_or(args.stack_limit);
+    let unit = ws.require_compiled()?;
+    let (built, remarks) = if let Some(tiers) = cpu_tiers.as_deref() {
+        build_cpu_tiers_pkg(args, &ws, tiers, &bcfg, remark_filter, deny_warns, diag_fmt)?
     } else {
-        let cfg = PackageConfig {
-            verify_pins,
-            syntax_mode: args.syntax_mode,
-            middle_end: args.middle_end,
-            ..PackageConfig::default()
-        };
-        let ws = compile_workspace_file(args.file, cfg)?;
-        if ws.has_errors() && json {
-            bail!("{}", ws.render_diagnostics(DiagFormat::Json));
-        }
-        if deny_warns && ws.diagnostics.warning_count() > 0 {
-            bail!("{}", ws.render_diagnostics(diag_fmt));
-        }
-        let policy = resolve_build_policy(&ws, args.stack_limit);
-        bcfg.port_caps = policy.port_caps;
-        bcfg.main_limits = policy.main_limits;
-        bcfg.stack_limit = policy
-            .main_limits
-            .max_stack_depth
-            .unwrap_or(args.stack_limit);
-        let unit = ws.require_compiled()?;
         let remarks = build_remarks(unit, bcfg.opt_level, bcfg.enable_proof_opts, remark_filter)?;
         if eff_target == Some("c-library") {
             let out = crate::abi_and_proof::cmd_build_c_library(unit, args, json)?;
@@ -372,6 +369,34 @@ pub(crate) fn cmd_build_pkg(
     }
 }
 
+fn load_build_workspace(
+    args: &BuildArgs<'_>,
+    verify_pins: bool,
+    has_cpu_tiers: bool,
+    deny_warns: bool,
+    diag_fmt: DiagFormat,
+    json: bool,
+) -> Result<zed_driver::CompiledWorkspace> {
+    let cfg = PackageConfig {
+        verify_pins,
+        syntax_mode: args.syntax_mode,
+        middle_end: if has_cpu_tiers {
+            MiddleEndLevel::Off
+        } else {
+            args.middle_end
+        },
+        ..PackageConfig::default()
+    };
+    let ws = compile_workspace_file(args.file, cfg)?;
+    if ws.has_errors() && json {
+        bail!("{}", ws.render_diagnostics(DiagFormat::Json));
+    }
+    if deny_warns && ws.diagnostics.warning_count() > 0 {
+        bail!("{}", ws.render_diagnostics(diag_fmt));
+    }
+    Ok(ws)
+}
+
 fn make_build_config(args: &BuildArgs<'_>) -> BuildConfig {
     let mut bcfg = BuildConfig::new(args.output);
     bcfg.strip = if args.debug { false } else { args.strip };
@@ -387,21 +412,37 @@ fn make_build_config(args: &BuildArgs<'_>) -> BuildConfig {
 
 fn build_cpu_tiers_pkg(
     args: &BuildArgs<'_>,
-    tier_spec: &str,
+    ws: &zed_driver::CompiledWorkspace,
+    tiers: &[CpuTierSpec],
     bcfg: &BuildConfig,
     remark_filter: RemarkFilter,
     deny_warns: bool,
     diag_fmt: DiagFormat,
 ) -> Result<(zed_driver::BuildOutput, String)> {
-    let tiers = parse_cpu_tiers_flag(tier_spec)?;
-    let (fname, src) = read_source(args.file)?;
-    let compiled = compile_source_with_cpu_tiers_with_mode(
-        &fname,
-        &src,
-        &tiers,
-        CompileConfig::at(args.middle_end),
-        args.syntax_mode,
-    )?;
+    let fname = args.file.display().to_string();
+    let fallback;
+    let src = match ws.linked_source.as_deref() {
+        Some(linked) => linked,
+        None => {
+            let (_lbl, raw) = read_source(args.file)?;
+            fallback = raw;
+            &fallback
+        }
+    };
+    let (eff_mode, use_prelude) = match ws.workspace.as_ref() {
+        Some(loaded) => (
+            loaded.syntax_mode,
+            loaded
+                .manifest
+                .as_ref()
+                .and_then(|m| m.prelude.as_ref())
+                .is_none(),
+        ),
+        None => (args.syntax_mode, true),
+    };
+    let mut ccfg = CompileConfig::at(args.middle_end);
+    ccfg.use_prelude = use_prelude;
+    let compiled = compile_source_with_cpu_tiers_with_mode(&fname, src, tiers, ccfg, eff_mode)?;
     if compiled.unit.has_errors() || (deny_warns && compiled.unit.diagnostics.warning_count() > 0) {
         bail!("{}", compiled.unit.render_diagnostics(diag_fmt));
     }

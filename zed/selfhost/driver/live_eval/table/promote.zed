@@ -14,11 +14,13 @@ import driver.live_eval.cap.{
   wx_page_id,
 };
 
-import driver.live_eval.interp_topo.{interp_supports_module};
+import driver.live_eval.interp_topo.{compute_module_topo_orders, interp_supports_module};
 
 import driver.live_eval.types.{LiveTableStats, VerifiedZirArtifact};
 
 import driver.live_eval.wx_page.{WxCodePage, wx_page_compile_from_artifact};
+
+import driver.s1_core.text.{dec_str};
 
 import driver.s1_core.types.{StageLimits};
 
@@ -40,11 +42,20 @@ struct LiveFnSlot {
   invocations: int,
   jit_threshold: int,
   allow_native_promotion: bool,
+  patch_grant_id: int,
+  eval_grant_id: int,
+  revoked_by_grant: #none | #some(int),
   removed: bool,
 }
 
 /// One superseded W^X code page awaiting safe QSBR epoch reclamation.
-struct RetiredCodePage { retire_epoch: int, page: #none | #some(WxCodePage) }
+struct RetiredCodePage {
+  retire_epoch: int,
+  page: #none | #some(WxCodePage),
+  patch_grant_id: int,
+  eval_grant_id: int,
+  revoked_by_grant: #none | #some(int),
+}
 
 /// Indirect `FnSlotId` function table owning immutable W^X [WxCodePage]s with strict QSBR epoch reclamation,
 /// dynamic add/replace/remove, and adaptive `InterpretedZir -> NativeCodePage` tier promotion
@@ -103,6 +114,81 @@ table_alloc_page_id(table: LiveCodeTable) -> (LiveCodeTable, WxPageId) {
   (table with { next_page_id = table.next_page_id + 1 }, pid)
 }
 
+/// Formats the canonical capability-revoked [LiveEvalError] for [grant_id].
+revoked_grant_err(grant_id: int) -> LiveEvalError = #capDenied(
+  "capability grant #" ++ dec_str(grant_id) ++ " was revoked in table",
+);
+
+/// Marks [grant_id] revoked and immediately invalidates/retires all live and retired slots
+/// authorized by [grant_id].
+///
+/// Mirrors `LiveCodeTable::revoke_slots_for_grant`.
+table_revoke_slots_for_grant(table: LiveCodeTable, grant_id: int) -> LiveCodeTable {
+  rev_set = table.revoked_grants.insert(grant_id);
+  st = loop i {
+    initial .slots: [LiveFnSlot] = [];
+    initial .ret_q = table.retired_pages;
+    initial .ret_cnt = table.retired_page_count;
+    initial .cur_ep = table.current_epoch;
+    initial .bumped = false;
+    while i < table.slots.len;
+    (slots', ret_q', ret_cnt', cur_ep', bumped') = match table.slots[i] {
+      #outOfBounds -> (slots, ret_q, ret_cnt, cur_ep, bumped),
+      sl -> if sl.removed || sl.patch_grant_id != grant_id && sl.eval_grant_id != grant_id {
+        (slots.push(sl), ret_q, ret_cnt, cur_ep, bumped)
+      } else {
+        rev_tag = match sl.revoked_by_grant { #none -> #some(grant_id), cur -> cur };
+        match sl.code_page {
+          #none -> {
+            sl1 = sl with {
+              revoked_by_grant = rev_tag,
+              allow_native_promotion = false,
+              tier = #interpretedZir,
+            };
+            (slots.push(sl1), ret_q, ret_cnt, cur_ep, bumped)
+          },
+          #some(_) -> {
+            ep = if bumped then cur_ep else cur_ep + 1;
+            sl1 = sl with {
+              revoked_by_grant = rev_tag,
+              allow_native_promotion = false,
+              tier = #interpretedZir,
+              code_page = #none,
+              epoch = ep,
+            };
+            rp = RetiredCodePage(
+              retire_epoch: ep,
+              page: sl.code_page,
+              patch_grant_id: sl.patch_grant_id,
+              eval_grant_id: sl.eval_grant_id,
+              revoked_by_grant: rev_tag,
+            );
+            (slots.push(sl1), ret_q.push(rp), ret_cnt + 1, ep, true)
+          },
+        }
+      },
+    };
+  };
+  ret_marked = loop j {
+    initial .acc: [RetiredCodePage] = [];
+    while j < st.ret_q.len;
+    acc' = match st.ret_q[j] {
+      #outOfBounds -> acc,
+      rp -> if rp.patch_grant_id == grant_id || rp.eval_grant_id == grant_id {
+        rev_tag = match rp.revoked_by_grant { #none -> #some(grant_id), cur -> cur };
+        acc.push(rp with { revoked_by_grant = rev_tag })
+      } else { acc.push(rp) },
+    };
+  }.acc;
+  table with {
+    revoked_grants = rev_set,
+    slots = st.slots,
+    retired_pages = ret_marked,
+    retired_page_count = st.ret_cnt,
+    current_epoch = st.cur_ep,
+  }
+}
+
 /// Attempts to promote slot [idx] from `#interpretedZir` to `#nativeCodePage`.
 ///
 /// Mirrors `LiveCodeTable::try_promote_slot`.
@@ -110,28 +196,37 @@ table_try_promote_slot(table: LiveCodeTable, idx: int) -> (LiveCodeTable, bool) 
   if idx < 0 || idx >= table.slots.len { (table, false) } else {
     match table.slots[idx] {
       #outOfBounds -> (table, false),
-      slot -> if table.force_promote_fail {
-        s1 = slot with { allow_native_promotion = false };
-        slots1 = table.slots.set(idx, s1) else #outOfBounds -> [];
-        (table with { slots = slots1, promotion_failures = table.promotion_failures + 1 }, false)
-      } else {
-        (t1, pid) = table_alloc_page_id(table);
-        page = wx_page_compile_from_artifact(
-          pid,
-          slot.zir_handle,
-          t1.config.opt_level,
-          t1.config.enable_proof_opts,
-          t1.config.stack_limit,
-          t1.current_epoch,
-        );
-        s1 = slot with { code_page = #some(page), tier = #nativeCodePage };
-        slots1 = t1.slots.set(idx, s1) else #outOfBounds -> [];
-        t2 = t1 with {
-          slots = slots1,
-          resident_pages = t1.resident_pages.insert(pid.raw),
-          promotions = t1.promotions + 1,
-        };
-        (t2, true)
+      slot -> {
+        is_rev = match slot.revoked_by_grant { #none -> false, #some(_) -> true }
+          || table.revoked_grants.contains(slot.patch_grant_id)
+          || table.revoked_grants.contains(slot.eval_grant_id);
+        if is_rev {
+          s1 = slot with { allow_native_promotion = false };
+          slots1 = table.slots.set(idx, s1) else #outOfBounds -> [];
+          (table with { slots = slots1 }, false)
+        } else if table.force_promote_fail {
+          s1 = slot with { allow_native_promotion = false };
+          slots1 = table.slots.set(idx, s1) else #outOfBounds -> [];
+          (table with { slots = slots1, promotion_failures = table.promotion_failures + 1 }, false)
+        } else {
+          (t1, pid) = table_alloc_page_id(table);
+          page = wx_page_compile_from_artifact(
+            pid,
+            slot.zir_handle,
+            t1.config.opt_level,
+            t1.config.enable_proof_opts,
+            t1.config.stack_limit,
+            t1.current_epoch,
+          );
+          s1 = slot with { code_page = #some(page), tier = #nativeCodePage };
+          slots1 = t1.slots.set(idx, s1) else #outOfBounds -> [];
+          t2 = t1 with {
+            slots = slots1,
+            resident_pages = t1.resident_pages.insert(pid.raw),
+            promotions = t1.promotions + 1,
+          };
+          (t2, true)
+        }
       },
     }
   }
@@ -271,4 +366,67 @@ table_stats(table: LiveCodeTable) -> LiveTableStats {
     current_epoch: table.current_epoch,
     active_epoch_pins: pins,
   )
+}
+
+/// Builds and commits a replaced [LiveFnSlot] at [slot_idx] and retires the superseded code page.
+commit_replaced_slot(
+  table: LiveCodeTable,
+  cap: LivePatchCap,
+  slot_idx: int,
+  cur_entry: LiveFnSlot,
+  artifact: VerifiedZirArtifact,
+  next_tier: ExecutionTier,
+) -> (LiveCodeTable, int) {
+  next_ep = table.current_epoch + 1;
+  (t1, next_page) = match next_tier {
+    #interpretedZir -> (table, #none),
+    #nativeCodePage -> {
+      (ta, pid) = table_alloc_page_id(table);
+      pg = wx_page_compile_from_artifact(
+        pid,
+        artifact,
+        ta.config.opt_level,
+        ta.config.enable_proof_opts,
+        ta.config.stack_limit,
+        next_ep,
+      );
+      tb = ta with { resident_pages = ta.resident_pages.insert(pid.raw) };
+      (tb, #some(pg))
+    },
+  };
+  new_ver = cur_entry.version + 1;
+  upd_slot = LiveFnSlot(
+    version: new_ver,
+    sig_hash: artifact.sig_hash,
+    alpha_hash: artifact.alpha_hash,
+    tier: next_tier,
+    zir_handle: artifact,
+    topo: compute_module_topo_orders(artifact.module),
+    limits: min_stage_limits(t1.config.eval_limits, cap.eval_cap.max_limits),
+    code_page: next_page,
+    epoch: next_ep,
+    invocations: 0,
+    jit_threshold: cur_entry.jit_threshold,
+    allow_native_promotion: cap.allow_native_codegen,
+    patch_grant_id: cap.grant_id,
+    eval_grant_id: cap.eval_cap.grant_id,
+    revoked_by_grant: #none,
+    removed: false,
+  );
+  slots1 = t1.slots.set(slot_idx, upd_slot) else #outOfBounds -> [];
+  ret_inc = match cur_entry.code_page { #none -> 0, #some(_) -> 1 };
+  ret_item = RetiredCodePage(
+    retire_epoch: next_ep,
+    page: cur_entry.code_page,
+    patch_grant_id: cur_entry.patch_grant_id,
+    eval_grant_id: cur_entry.eval_grant_id,
+    revoked_by_grant: cur_entry.revoked_by_grant,
+  );
+  t2 = t1 with {
+    slots = slots1,
+    current_epoch = next_ep,
+    retired_page_count = t1.retired_page_count + ret_inc,
+    retired_pages = t1.retired_pages.push(ret_item),
+  };
+  (t2, new_ver)
 }

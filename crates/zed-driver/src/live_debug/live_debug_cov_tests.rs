@@ -453,5 +453,36 @@ fn nan_origin_and_live_debug_session_error_edges() -> TestRes {
         )
         .is_err()
     );
+
+    // Sandboxed stdio + pre-execution atomic schema migration rejection (`None` and `Some(false)`).
+    let mut sb_sess = LiveDebugSession::new(LiveDebugConfig::default());
+    let w_io = WaveBatch {
+        stamp: ReplayWaveStamp::new(1, 0),
+        input_digest: 11,
+        steps: Vec::new(),
+    };
+    let _ = sb_sess.record_run(
+        "io.zed",
+        "main(m: Main) {\n  m.stdout <- \"sandboxed\\n\";\n}\n",
+        10,
+        std::slice::from_ref(&w_io),
+        MockPortHost::new(PortCaps::stdio()),
+    )?;
+    for mig in [None, Some(false)] {
+        assert!(matches!(
+            sb_sess.apply_live_edit_and_resume(
+                "io.zed",
+                "main(m: Main) {\n  m.stdout <- \"never_executed\\n\";\n}\n",
+                ReplayContinueMode::Continue {
+                    checkpoint_wave: 1,
+                    new_schema_hash: 99,
+                    migration_ok: mig,
+                },
+                std::slice::from_ref(&w_io),
+                None,
+            ),
+            Err(LiveDebugError::MigrationRejected { .. })
+        ));
+    }
     Ok(())
 }

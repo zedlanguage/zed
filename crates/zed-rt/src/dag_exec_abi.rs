@@ -2,14 +2,17 @@
 //! lowering with [`crate::HeartbeatScheduler`] and [`crate::CancelGroup`]
 //! (`R7-02b/par-fork-plan`).
 
+use std::sync::Arc;
+
 use crate::abi::{ctx_mut, ctx_ref, slice_from_raw, slice_from_raw_mut};
-use crate::cancel_group::CancelToken;
+use crate::cancel_group::{CancelToken, TaskPriority};
 use crate::cancel_group_abi::{PAR_BOOL_CANCELLED_ATOM, ParBoolLaneFn};
 use crate::cancel_group_clone::{ClonedWord, materialize_word, snapshot_word};
 use crate::dag_exec::{
     ParForkOutcome, SpecBranchResult, SpecPolicyRuntime, eval_par_fork_all, eval_speculative_select,
 };
 use crate::heap::RtHeap;
+use crate::heap::budget::{BudgetHold, SharedMemBudget};
 use crate::heartbeat::resolve_executor_workers;
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom, tag};
@@ -174,12 +177,12 @@ fn run_all_parallel(
     };
     let _depth = crate::shared_pool::enter_depth_guard();
     let stack_limit = parent.stack.limit();
-    let mem_budget = parent.heap.remaining_budget().map(|b| b as u64);
+    let shared_budget = SharedMemBudget::from_heap(&parent.heap);
     let env_addr = env.as_ptr().expose_provenance();
     let parent_tok = parent.cancel_token().cloned();
 
     let outcome = eval_par_fork_all(lanes.len(), sched, parent_tok.as_ref(), |idx, tok, _| {
-        let mut lane_ctx = make_lane_ctx(stack_limit, mem_budget, tok);
+        let mut lane_ctx = make_lane_ctx_shared(stack_limit, shared_budget.as_ref(), tok);
         let flag = lane_ctx.cancel_flag_ptr();
         #[expect(
             unsafe_code,
@@ -190,22 +193,23 @@ fn run_all_parallel(
             let env_raw = std::ptr::with_exposed_provenance::<Word>(env_addr);
             (lanes[idx])(&raw mut lane_ctx, env_raw, flag)
         };
-        snapshot_and_release_lane(&mut lane_ctx, tok, res)
+        snapshot_and_hold_lane(&mut lane_ctx, tok, res)
     });
     match outcome {
-        ParForkOutcome::Values(vals) => {
+        ParForkOutcome::Values(held_vals) => {
+            let mut vals = Vec::with_capacity(held_vals.len());
+            for (cw, hold) in held_vals {
+                drop(hold);
+                vals.push(cw);
+            }
             materialize_outputs_atomic(&mut parent.heap, vals, out_slice)
         }
         ParForkOutcome::Failure(cw) => {
-            for dst in out_slice.iter_mut() {
-                *dst = Word::unit();
-            }
+            out_slice.fill(Word::unit());
             materialize_word(&mut parent.heap, cw)
         }
         ParForkOutcome::Cancelled | ParForkOutcome::Selected { .. } => {
-            for dst in out_slice.iter_mut() {
-                *dst = Word::unit();
-            }
+            out_slice.fill(Word::unit());
             Word::atom(PAR_BOOL_CANCELLED_ATOM)
         }
     }
@@ -273,11 +277,20 @@ fn run_spec_select_parallel(
     };
     let _depth = crate::shared_pool::enter_depth_guard();
     let stack_limit = parent.stack.limit();
-    let mem_budget = parent.heap.remaining_budget().map(|b| b as u64);
+    let shared_budget = SharedMemBudget::from_heap(&parent.heap);
+    let mem_budget = shared_budget.as_ref().map(|sb| sb.limit());
+    let spec_shared = shared_budget.as_ref().map(|root| {
+        let cap = root
+            .limit()
+            .saturating_mul(u64::from(headroom_pct.min(100)))
+            / 100;
+        SharedMemBudget::with_parent(cap, Arc::clone(root))
+    });
+    let no_spec = spec_shared.as_ref().is_some_and(|s| s.limit() == 0);
     let env_addr = env.as_ptr().expose_provenance();
     let parent_tok = parent.cancel_token().cloned();
     let policy = SpecPolicyRuntime {
-        no_speculate: false,
+        no_speculate: no_spec,
         spec_mem_headroom_pct: headroom_pct,
         spec_arm_mask,
         remaining_mem_bytes: mem_budget,
@@ -289,16 +302,36 @@ fn run_spec_select_parallel(
         policy,
         sched,
         parent_tok.as_ref(),
-        |tok| run_spec_cond_lane(lanes[0], arm_count, stack_limit, mem_budget, env_addr, tok),
+        |tok| {
+            run_spec_cond_lane(
+                lanes[0],
+                arm_count,
+                stack_limit,
+                shared_budget.as_ref(),
+                env_addr,
+                tok,
+            )
+        },
         |arm_idx, tok, _tx| {
-            run_spec_arm_lane(lanes[1 + arm_idx], stack_limit, mem_budget, env_addr, tok)
+            run_spec_arm_lane(
+                lanes[1 + arm_idx],
+                stack_limit,
+                shared_budget.as_ref(),
+                spec_shared.as_ref(),
+                env_addr,
+                tok,
+            )
         },
         &mut dummy_sink,
     );
     match outcome {
-        ParForkOutcome::Selected { value, .. } | ParForkOutcome::Failure(value) => {
-            materialize_word(&mut parent.heap, value)
+        ParForkOutcome::Selected {
+            value: (cw, hold), ..
+        } => {
+            drop(hold);
+            materialize_word(&mut parent.heap, cw)
         }
+        ParForkOutcome::Failure(value) => materialize_word(&mut parent.heap, value),
         ParForkOutcome::Cancelled | ParForkOutcome::Values(_) => {
             Word::atom(PAR_BOOL_CANCELLED_ATOM)
         }
@@ -309,11 +342,11 @@ fn run_spec_cond_lane(
     cond_fn: ParBoolLaneFn,
     arm_count: usize,
     stack_limit: u32,
-    mem_budget: Option<u64>,
+    shared_budget: Option<&Arc<SharedMemBudget>>,
     env_addr: usize,
     tok: &CancelToken,
 ) -> SpecBranchResult<usize, ClonedWord> {
-    let mut lane_ctx = make_lane_ctx(stack_limit, mem_budget, tok);
+    let mut lane_ctx = make_lane_ctx_shared(stack_limit, shared_budget, tok);
     let flag = lane_ctx.cancel_flag_ptr();
     #[expect(
         unsafe_code,
@@ -348,11 +381,23 @@ fn run_spec_cond_lane(
 fn run_spec_arm_lane(
     arm_fn: ParBoolLaneFn,
     stack_limit: u32,
-    mem_budget: Option<u64>,
+    shared_budget: Option<&Arc<SharedMemBudget>>,
+    spec_shared: Option<&Arc<SharedMemBudget>>,
     env_addr: usize,
     tok: &CancelToken,
-) -> SpecBranchResult<ClonedWord, ClonedWord> {
-    let mut lane_ctx = make_lane_ctx(stack_limit, mem_budget, tok);
+) -> SpecBranchResult<(ClonedWord, BudgetHold), ClonedWord> {
+    let is_spec = tok.priority() == TaskPriority::Speculative;
+    let arm_spec = if is_spec {
+        spec_shared.map(|sp| SharedMemBudget::with_parent(sp.limit(), Arc::clone(sp)))
+    } else {
+        None
+    };
+    let active_pool = if is_spec {
+        arm_spec.as_ref().or(shared_budget)
+    } else {
+        shared_budget
+    };
+    let mut lane_ctx = make_lane_ctx_shared(stack_limit, active_pool, tok);
     let flag = lane_ctx.cancel_flag_ptr();
     #[expect(
         unsafe_code,
@@ -363,38 +408,50 @@ fn run_spec_arm_lane(
         let env_raw = std::ptr::with_exposed_provenance::<Word>(env_addr);
         arm_fn(&raw mut lane_ctx, env_raw, flag)
     };
-    snapshot_and_release_lane(&mut lane_ctx, tok, w)
+    if is_spec
+        && arm_spec.as_ref().is_some_and(|ab| ab.tripped())
+        && w == Word::atom(builtin_atom::ALLOC_FAILED)
+    {
+        let _ = lane_ctx.heap.dec_rc_atomic_inner(w);
+        return SpecBranchResult::Cancelled;
+    }
+    snapshot_and_hold_lane(&mut lane_ctx, tok, w)
 }
 
-pub(crate) fn make_lane_ctx(
+pub(crate) fn make_lane_ctx_shared(
     stack_limit: u32,
-    mem_budget: Option<u64>,
+    shared_budget: Option<&Arc<SharedMemBudget>>,
     tok: &CancelToken,
 ) -> RtContext {
-    let mut lane_ctx = match mem_budget {
-        Some(cap) => RtContext::with_limits(stack_limit, cap),
+    let mut lane_ctx = match shared_budget {
+        Some(sb) => {
+            let mut ctx = RtContext::with_limits(stack_limit, sb.limit());
+            ctx.heap.set_shared_budget(Arc::clone(sb));
+            ctx
+        }
         None => RtContext::new(stack_limit),
     };
     let _ = lane_ctx.set_cancel_token(Some(tok.clone()));
     lane_ctx
 }
 
-fn snapshot_and_release_lane(
+fn snapshot_and_hold_lane(
     lane_ctx: &mut RtContext,
     tok: &CancelToken,
     res: Word,
-) -> SpecBranchResult<ClonedWord, ClonedWord> {
+) -> SpecBranchResult<(ClonedWord, BudgetHold), ClonedWord> {
     if tok.is_cancelled() || res == Word::atom(PAR_BOOL_CANCELLED_ATOM) {
         let _ = lane_ctx.heap.dec_rc_atomic_inner(res);
         return SpecBranchResult::Cancelled;
     }
     let fail = is_failure_word(&lane_ctx.heap, res);
     let cw = snapshot_word(&lane_ctx.heap, res);
-    let _ = lane_ctx.heap.dec_rc_atomic_inner(res);
     if fail {
+        let _ = lane_ctx.heap.dec_rc_atomic_inner(res);
         SpecBranchResult::Err(cw)
     } else {
-        SpecBranchResult::Ok(cw)
+        let hold = lane_ctx.heap.hold_and_release_word(res);
+        SpecBranchResult::Ok((cw, hold))
     }
 }
 

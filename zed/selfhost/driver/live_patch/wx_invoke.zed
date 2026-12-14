@@ -77,11 +77,16 @@ local require_resident_native_page(tbl: WxCodeTable, slot: FnSlotId) -> #ok((Eva
           match tbl.eval_table.slots[es.raw] {
             #outOfBounds -> #err(#lpUnknownSlot(slot)),
             ef -> if ef.removed { #err(#lpFunctionRemoved(slot)) } else {
-              match ef.code_page {
-                #none -> #err(#lpIntegrityViolation("slot `" ++ entry.name ++ "` lacks native W^X page")),
-                #some(pg) -> if !live_is_page_resident(tbl.eval_table, pg.page_id) {
-                  #err(#lpIntegrityViolation("slot `" ++ entry.name ++ "` W^X page is no longer resident"))
-                } else { #ok((pg, entry.name)) },
+              match ef.revoked_by_grant {
+                #some(gid) -> #err(
+                  #lpCapDenied("capability grant #" ++ dec_str(gid) ++ " was revoked in table"),
+                ),
+                #none -> match ef.code_page {
+                  #none -> #err(#lpIntegrityViolation("slot `" ++ entry.name ++ "` lacks native W^X page")),
+                  #some(pg) -> if !live_is_page_resident(tbl.eval_table, pg.page_id) {
+                    #err(#lpIntegrityViolation("slot `" ++ entry.name ++ "` W^X page is no longer resident"))
+                  } else { #ok((pg, entry.name)) },
+                },
               }
             },
           }
@@ -164,9 +169,12 @@ local find_resident_page(eval_table: EvalCodeTable, page_id: WxPageId) -> #none 
     while i < eval_table.slots.len && hit is #none;
     hit' = match eval_table.slots[i] {
       #outOfBounds -> hit,
-      ef -> match ef.code_page {
-        #none -> hit,
-        #some(pg) -> if pg.page_id.raw == page_id.raw then #some(pg) else hit,
+      ef -> match ef.revoked_by_grant {
+        #some(_) -> hit,
+        #none -> match ef.code_page {
+          #none -> hit,
+          #some(pg) -> if pg.page_id.raw == page_id.raw then #some(pg) else hit,
+        },
       },
     };
   }.hit;
@@ -178,9 +186,12 @@ local find_resident_page(eval_table: EvalCodeTable, page_id: WxPageId) -> #none 
       while i < eval_table.retired_pages.len && hit is #none;
       hit' = match eval_table.retired_pages[i] {
         #outOfBounds -> hit,
-        rp -> match rp.page {
-          #none -> hit,
-          #some(pg) -> if pg.page_id.raw == page_id.raw then #some(pg) else hit,
+        rp -> match rp.revoked_by_grant {
+          #some(_) -> hit,
+          #none -> match rp.page {
+            #none -> hit,
+            #some(pg) -> if pg.page_id.raw == page_id.raw then #some(pg) else hit,
+          },
         },
       };
       i' = i + 1;

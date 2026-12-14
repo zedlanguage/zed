@@ -32,6 +32,10 @@ import syntax.ast.dot_assign.{SyntaxMode};
 
 import syntax.format.canon.{format_source_canonical_with_mode};
 
+import syntax.format.text_util.{str_starts_with};
+
+import syntax.lexer.scanner.{bytes_text};
+
 import syntax.parser.{parse_module_with_mode};
 
 import zedc.core.json_writer.{
@@ -45,7 +49,7 @@ import zedc.core.json_writer.{
   jw_new,
 };
 
-import zedc.core.text.{str_to_ascii_lower};
+import zedc.core.text.{str_join, str_to_ascii_lower};
 
 import zedc.mcp_patch_rpc_types.{
   McpPatchSession,
@@ -63,7 +67,94 @@ mcp_patch_session_new() -> McpPatchSession = McpPatchSession(
   dag_edges: 0,
   has_last_root: false,
   revisions_applied: 0,
+  workspace_root: #none,
 );
+
+/// Creates an [McpPatchSession] confined strictly beneath [root] (`McpPatchSession::with_root`).
+///
+/// ## Params
+/// - [root]: Workspace root directory path.
+///
+/// ## Returns
+/// Confined [McpPatchSession].
+mcp_patch_session_with_root(root: Utf8String) -> McpPatchSession = McpPatchSession(
+  dag_nodes: 0,
+  dag_edges: 0,
+  has_last_root: false,
+  revisions_applied: 0,
+  workspace_root: root,
+);
+
+/// Lexically normalizes `/` segments of [raw], rejecting `..` escapes above root.
+local normalize_virtual_path(raw: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+  if raw.byte_len == 0 { #err("MCP target path must not be empty") } else {
+    bs = raw.bytes();
+    n = bs.len;
+    is_abs = (bs[0] else #outOfBounds -> 0) == 47;
+    st = loop {
+      initial pos = 0;
+      initial .seg_start = 0;
+      initial .segs: [Utf8String] = [];
+      initial .escaped = false;
+      while pos <= n && !escaped;
+      is_sep = pos == n || (bs[pos] else #outOfBounds -> 0) == 47;
+      if is_sep {
+        seg = if pos > seg_start then bytes_text(bs, seg_start, pos) else "";
+        if seg == ".." {
+          if segs.len == 0 {
+            escaped' = true;
+          } else {
+            segs' = (segs.pop() else #empty -> ([], ""))[0];
+          };
+        } else if seg.byte_len > 0 && seg != "." {
+          segs' = segs.push(seg);
+        };
+        seg_start' = pos + 1;
+      };
+      pos' = pos + 1;
+    };
+    if st.escaped { #err("MCP path `" ++ raw ++ "` escapes workspace root") } else {
+      joined = str_join(st.segs, "/");
+      #ok(if is_abs then "/" ++ joined else joined)
+    }
+  }
+}
+
+/// Confines virtual file path [raw_path] strictly inside optional [root] (`resolve_confined_mcp_path`).
+///
+/// ## Params
+/// - [root]: Optional workspace root directory.
+/// - [raw_path]: Requested target file path.
+///
+/// ## Returns
+/// `#ok(confined_path)` or `#err(reason)` when [raw_path] is empty or escapes [root].
+confine_mcp_virtual_path(
+  root: Utf8String | #none,
+  raw_path: Utf8String,
+) -> #ok(Utf8String) | #err(Utf8String) = if raw_path.byte_len == 0 {
+  #err("MCP target path must not be empty")
+} else {
+  match root {
+    #none -> #ok(raw_path),
+    r -> match normalize_virtual_path(r) {
+      #err(e) -> #err(e),
+      #ok(nr) -> if nr.byte_len == 0 { #err("MCP `--root` must not be empty") } else {
+        comb = if str_starts_with(raw_path, "/") { raw_path } else if nr == "/" {
+          "/" ++ raw_path
+        } else { nr ++ "/" ++ raw_path };
+        match normalize_virtual_path(comb) {
+          #err(_) -> #err("MCP path `" ++ raw_path ++ "` escapes workspace root `" ++ r ++ "`"),
+          #ok(nt) -> {
+            pref = if nr == "/" then "/" else nr ++ "/";
+            if nt != nr && str_starts_with(nt, pref) { #ok(nt) } else {
+              #err("MCP path `" ++ raw_path ++ "` escapes workspace root `" ++ r ++ "`")
+            }
+          },
+        }
+      },
+    },
+  }
+};
 
 /// Computes the lowercase 64-char BLAKE3 hex digest of [source] matching `zed_driver::hash_source_hex`.
 ///
@@ -205,6 +296,7 @@ local finalize_verified_patch(
       dag_edges: next_edges,
       has_last_root: true,
       revisions_applied: sess.revisions_applied + 1,
+      workspace_root: sess.workspace_root,
     );
     (written, next_files) = if !req.dry_run {
       match req.file { #none -> (false, files), path -> (true, files.set(path, patched)) }
@@ -247,47 +339,57 @@ apply_verified_patch(
   files: Map(Utf8String, Utf8String),
   before_diags: [DiagDoc],
 ) -> #ok((McpPatchSession, PatchApplyOutcome, Map(Utf8String, Utf8String))) | #err(Utf8String) {
-  match load_patch_source(req, files) {
+  confined_req: #ok(PatchApplyRequest) | #err(Utf8String) = match req.file {
+    #none -> #ok(req),
+    p -> match confine_mcp_virtual_path(sess.workspace_root, p) {
+      #err(e) -> #err(e),
+      #ok(cp) -> #ok(req with { file = cp }),
+    },
+  };
+  match confined_req {
     #err(e) -> #err(e),
-    #ok(src_pair) -> {
-      (label, source) = src_pair;
-      old_hash = mcp_hash_source_hex(source);
-      hash_err = match req.expect_hash {
-        #none -> #none,
-        exp -> {
-          norm = str_to_ascii_lower(str_trim(exp));
-          if norm != old_hash {
-            "stale buffer hash for `" ++ label ++ "`: expected " ++ norm ++ ", actual " ++ old_hash
-          } else { #none }
-        },
-      };
-      match hash_err {
-        #none -> {
-          (_it0, p0) = parse_module_with_mode(file_id_new(0), source, interner_new(), req.syntax_mode);
-          before_errors = p0.errors.len + before_diags.len;
-          match select_verified_repair(req, before_diags) {
-            #err(e) -> #err(e),
-            #ok(rs) -> {
-              (repair, safety) = rs;
-              match apply_and_format_repair(repair, source, req.syntax_mode) {
-                #err(e) -> #err(e),
-                #ok(patched) -> finalize_verified_patch(
-                  sess,
-                  req,
-                  files,
-                  label,
-                  old_hash,
-                  before_errors,
-                  repair.edits.len,
-                  safety,
-                  patched,
-                ),
-              }
-            },
-          }
-        },
-        msg -> #err(msg),
-      }
+    #ok(creq) -> match load_patch_source(creq, files) {
+      #err(e) -> #err(e),
+      #ok(src_pair) -> {
+        (label, source) = src_pair;
+        old_hash = mcp_hash_source_hex(source);
+        hash_err = match creq.expect_hash {
+          #none -> #none,
+          exp -> {
+            norm = str_to_ascii_lower(str_trim(exp));
+            if norm != old_hash {
+              "stale buffer hash for `" ++ label ++ "`: expected " ++ norm ++ ", actual " ++ old_hash
+            } else { #none }
+          },
+        };
+        match hash_err {
+          #none -> {
+            (_it0, p0) = parse_module_with_mode(file_id_new(0), source, interner_new(), creq.syntax_mode);
+            before_errors = p0.errors.len + before_diags.len;
+            match select_verified_repair(creq, before_diags) {
+              #err(e) -> #err(e),
+              #ok(rs) -> {
+                (repair, safety) = rs;
+                match apply_and_format_repair(repair, source, creq.syntax_mode) {
+                  #err(e) -> #err(e),
+                  #ok(patched) -> finalize_verified_patch(
+                    sess,
+                    creq,
+                    files,
+                    label,
+                    old_hash,
+                    before_errors,
+                    repair.edits.len,
+                    safety,
+                    patched,
+                  ),
+                }
+              },
+            }
+          },
+          msg -> #err(msg),
+        }
+      },
     },
   }
 }

@@ -98,25 +98,38 @@ impl RtHeap {
         })
     }
 
-    /// Verifies `max_live_bytes` headroom for an incoming allocation of `bytes`,
-    /// draining pending retired dead nodes under backpressure down to `limit - bytes`
-    /// before failing with [`RtError::OutOfMemory`]. Returns current live bytes.
+    /// Verifies `max_live_bytes` and any attached [`crate::heap::budget::SharedMemBudget`]
+    /// headroom for an incoming allocation of `bytes`, draining pending retired dead nodes
+    /// under backpressure before failing with [`RtError::OutOfMemory`]. Returns current live bytes.
     pub(crate) fn budget_check_with_retire_relief(&mut self, bytes: usize) -> Result<u64, RtError> {
         let size_u64 = bytes as u64;
         let mut cur_live = self.current_live_bytes();
-        let Some(limit) = self.max_live_bytes else {
-            return Ok(cur_live);
-        };
-        if cur_live.saturating_add(size_u64) <= limit {
-            return Ok(cur_live);
+        if let Some(limit) = self.max_live_bytes
+            && cur_live.saturating_add(size_u64) > limit
+        {
+            if !self.retire.is_empty() {
+                let target = limit.saturating_sub(size_u64);
+                self.with_retire(|heap, rq| rq.drain_until_under_budget(heap, target))?;
+                cur_live = self.current_live_bytes();
+            }
+            if cur_live.saturating_add(size_u64) > limit {
+                return Err(RtError::OutOfMemory { bytes });
+            }
         }
-        if !self.retire.is_empty() {
-            let target = limit.saturating_sub(size_u64);
-            self.with_retire(|heap, rq| rq.drain_until_under_budget(heap, target))?;
-            cur_live = self.current_live_bytes();
-        }
-        if cur_live.saturating_add(size_u64) > limit {
-            return Err(RtError::OutOfMemory { bytes });
+        if let Some(sb) = &self.shared_budget
+            && !sb.try_debit(size_u64)
+        {
+            if !self.retire.is_empty() {
+                self.with_retire(|heap, rq| rq.drain_all(heap))?;
+                cur_live = self.current_live_bytes();
+            }
+            let retry_ok = self
+                .shared_budget
+                .as_ref()
+                .is_none_or(|pool| pool.try_debit(size_u64));
+            if !retry_ok {
+                return Err(RtError::OutOfMemory { bytes });
+            }
         }
         Ok(cur_live)
     }

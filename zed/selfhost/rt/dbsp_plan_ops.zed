@@ -4,7 +4,7 @@
 //! incremental distinct, epoch rings, nested reachability), plus the linear map/filter kernels
 //! (`eval_zset_map` / `eval_zset_filter`).
 
-import rt.dbsp.{DbspError, dbsp_from_zset};
+import rt.dbsp.{DbspError, MAX_DELAY_DEPTH, dbsp_from_zset};
 
 import rt.dbsp_fix.{FixConfig};
 
@@ -125,15 +125,17 @@ node_init(op: PlanOp) -> NodeState | DbspError = match op {
   _other -> #stateless,
 };
 
-/// Fresh ring of [n] empty slots.
+/// Fresh ring of [n] empty slots (`1 <= n <= MAX_DELAY_DEPTH`).
 ///
 /// ## Params
-/// - [n]: Depth (`>= 1`).
+/// - [n]: Depth (`1..=65536`).
 /// - [window]: Window flag.
 ///
 /// ## Returns
 /// `#ringNode` or `#invalidDelayDepth`.
-local ring_init(n: int, window: bool) -> NodeState | DbspError = if n < 1 { #invalidDelayDepth } else {
+local ring_init(n: int, window: bool) -> NodeState | DbspError = if n < 1 || n > MAX_DELAY_DEPTH {
+  #invalidDelayDepth
+} else {
   ring = loop i {
     initial .acc: [ZBatch] = [];
     while i < n;

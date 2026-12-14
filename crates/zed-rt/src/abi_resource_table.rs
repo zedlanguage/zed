@@ -34,6 +34,20 @@ impl RtResourceStats {
     }
 }
 
+const IDX_BITS: u32 = 20;
+const IDX_MASK: u32 = (1 << IDX_BITS) - 1;
+const GEN_MASK: u32 = 0x0FFF;
+
+#[inline]
+const fn pack_slot_token(generation: u32, idx: u32) -> u32 {
+    ((generation & GEN_MASK) << IDX_BITS) | (idx & IDX_MASK)
+}
+
+#[inline]
+const fn unpack_slot_token(token: u32) -> (u32, usize) {
+    ((token >> IDX_BITS) & GEN_MASK, (token & IDX_MASK) as usize)
+}
+
 pub(crate) type CloseCallback = Box<dyn FnOnce(u64) + Send>;
 
 pub(crate) struct RtResourceSlot {
@@ -41,6 +55,8 @@ pub(crate) struct RtResourceSlot {
     user_payload: u64,
     on_error_closes: bool,
     closed: AtomicBool,
+    reclaimed: AtomicBool,
+    generation: AtomicU32,
     on_error_count: AtomicU64,
     last_error_code: AtomicU32,
     finalizer: Mutex<Option<CloseCallback>>,
@@ -71,6 +87,8 @@ impl RtResourceSlot {
             user_payload,
             on_error_closes,
             closed: AtomicBool::new(false),
+            reclaimed: AtomicBool::new(false),
+            generation: AtomicU32::new(0),
             on_error_count: AtomicU64::new(0),
             last_error_code: AtomicU32::new(0),
             finalizer: Mutex::new(finalizer),
@@ -133,6 +151,7 @@ impl RtResourceSlot {
 #[derive(Debug, Default)]
 pub struct RtResourceTable {
     slots: Vec<RtResourceSlot>,
+    free_list: Mutex<Vec<u32>>,
     init_count: AtomicU64,
     open_resources: AtomicU64,
     physical_close_count: AtomicU64,
@@ -142,16 +161,37 @@ pub struct RtResourceTable {
 }
 
 impl RtResourceTable {
-    pub(crate) fn push_slot(&mut self, slot: RtResourceSlot) -> Result<u32, RtError> {
-        let Ok(idx) = u32::try_from(self.slots.len()) else {
-            return Err(RtError::OutOfMemory {
-                bytes: self.slots.len(),
-            });
+    pub(crate) fn push_slot(&mut self, mut slot: RtResourceSlot) -> Result<u32, RtError> {
+        let reused = self
+            .free_list
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let token = if let Some(idx_u32) = reused {
+            let slot_gen = *self.slots[idx_u32 as usize].generation.get_mut();
+            *slot.generation.get_mut() = slot_gen;
+            self.slots[idx_u32 as usize] = slot;
+            pack_slot_token(slot_gen, idx_u32)
+        } else {
+            if self.slots.len() > IDX_MASK as usize {
+                return Err(RtError::OutOfMemory {
+                    bytes: self.slots.len(),
+                });
+            }
+            let idx_u32 = self.slots.len() as u32;
+            self.slots.push(slot);
+            pack_slot_token(0, idx_u32)
         };
-        self.slots.push(slot);
         self.init_count.fetch_add(1, Ordering::AcqRel);
         self.open_resources.fetch_add(1, Ordering::AcqRel);
-        Ok(idx)
+        Ok(token)
+    }
+
+    /// Returns the high-water slot capacity allocated inside this table.
+    #[inline]
+    #[must_use]
+    pub fn allocated_slots(&self) -> usize {
+        self.slots.len()
     }
 
     /// Snapshots lock-free conservation counters in `O(1)`.
@@ -166,26 +206,48 @@ impl RtResourceTable {
         }
     }
 
-    pub(crate) fn slot(&self, slot_idx: u32) -> Result<&RtResourceSlot, RtError> {
-        self.slots
-            .get(slot_idx as usize)
-            .ok_or(RtError::OutOfBounds {
-                index: slot_idx as usize,
-                len: self.slots.len(),
-            })
+    pub(crate) fn slot(&self, slot_token: u32) -> Result<&RtResourceSlot, RtError> {
+        let (tok_gen, idx) = unpack_slot_token(slot_token);
+        let slot = self.slots.get(idx).ok_or(RtError::OutOfBounds {
+            index: idx,
+            len: self.slots.len(),
+        })?;
+        if slot.reclaimed.load(Ordering::Acquire)
+            || slot.generation.load(Ordering::Acquire) != tok_gen
+        {
+            return Err(RtError::RefCount {
+                reason: "stale or reclaimed resource slot token",
+            });
+        }
+        Ok(slot)
     }
 
-    pub(crate) fn close_slot_on_drop(&self, slot_idx: u32) {
-        if let Some(slot) = self.slots.get(slot_idx as usize) {
-            let _ = slot.close_once(self);
+    pub(crate) fn close_slot_on_drop(&self, slot_token: u32) {
+        let (tok_gen, idx) = unpack_slot_token(slot_token);
+        let Some(slot) = self.slots.get(idx) else {
+            return;
+        };
+        if slot.generation.load(Ordering::Acquire) != tok_gen {
+            return;
+        }
+        let _ = slot.close_once(self);
+        if !slot.reclaimed.swap(true, Ordering::AcqRel) {
+            let next_gen = (tok_gen + 1) & GEN_MASK;
+            slot.generation.store(next_gen, Ordering::Release);
+            self.free_list
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(idx as u32);
         }
     }
 }
 
 impl Drop for RtResourceTable {
     fn drop(&mut self) {
-        for slot in &self.slots {
-            let _ = slot.close_once(self);
+        for slot in &mut self.slots {
+            if !*slot.reclaimed.get_mut() {
+                let _ = slot.close_once(self);
+            }
         }
     }
 }

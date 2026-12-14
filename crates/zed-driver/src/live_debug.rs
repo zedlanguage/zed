@@ -253,7 +253,8 @@ impl LiveDebugSession {
         waves: &[WaveBatch],
         host: MockPortHost,
     ) -> Result<&LiveDebugTimeline, LiveDebugError> {
-        let (unit, run_out) = self.compile_and_run_jit(file_name, source)?;
+        let unit = self.compile_checked(file_name, source)?;
+        let run_out = self.run_sandboxed(&unit, host.clone())?;
         let nan_report = inspect_nan_origin_unit(&unit, self.config.nan_origin)?;
         let (_host, log, recorded_outcomes) =
             record_waves(host.restrict_to(&self.config.port_caps), waves)?;
@@ -288,9 +289,13 @@ impl LiveDebugSession {
         let Some(prev) = self.timeline.as_ref() else {
             return Err(LiveDebugError::EmptyTimeline);
         };
-        let (unit, run_out) = self.compile_and_run_jit(file_name, edited_source)?;
+        let unit = self.compile_checked(file_name, edited_source)?;
         let edited_digest = hash_source(edited_source);
         let plan = resolve_resume_plan(prev, edited_digest, mode, waves)?;
+        let sandbox = live_host
+            .clone()
+            .unwrap_or_else(|| MockPortHost::new(self.config.port_caps.clone()));
+        let run_out = self.run_sandboxed(&unit, sandbox)?;
 
         let replay_report = replay_waves(
             self.config.port_caps.clone(),
@@ -336,11 +341,11 @@ impl LiveDebugSession {
         })
     }
 
-    fn compile_and_run_jit(
+    fn compile_checked(
         &self,
         file_name: &str,
         source: &str,
-    ) -> Result<(crate::CompiledUnit, crate::RunOutput), LiveDebugError> {
+    ) -> Result<crate::CompiledUnit, LiveDebugError> {
         let unit = compile_source_with_mode(
             file_name,
             source,
@@ -352,12 +357,20 @@ impl LiveDebugSession {
                 rendered: unit.render_diagnostics(crate::DiagFormat::Plain),
             });
         }
+        Ok(unit)
+    }
+
+    fn run_sandboxed(
+        &self,
+        unit: &crate::CompiledUnit,
+        host: MockPortHost,
+    ) -> Result<crate::RunOutput, LiveDebugError> {
         let run_cfg = RunConfig {
             port_caps: self.config.port_caps.clone(),
             ..RunConfig::default()
         };
-        let run_out = run_jit(&unit, &run_cfg, None)?;
-        Ok((unit, run_out))
+        let boxed_host = Box::new(host.restrict_to(&self.config.port_caps));
+        Ok(run_jit(unit, &run_cfg, Some(boxed_host))?)
     }
 }
 
