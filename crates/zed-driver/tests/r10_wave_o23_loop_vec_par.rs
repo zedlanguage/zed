@@ -176,8 +176,11 @@ vec_map_dot_prog(n: int) -> int {
 fn wave_o23_four_way_parity_stripped_aot_and_selfhost_lockstep() -> Res {
     let (us, rs) = ([1i64, 2, 3, 7, 40, 997, 100_000], [0i64, 3, 11, 19]);
     let mut expected = 1i64;
-    let mut src = String::from("//! Wave O23 4-way differential parity + selfhost lockstep.\n");
-    src.push_str("import opt.loop_nest_opt.{test_loop_nest_opt};\n");
+    let mut src = String::from(
+        r#"//! Wave O23 4-way differential parity + selfhost lockstep.
+import opt.loop_nest_opt.{test_loop_nest_opt};
+"#,
+    );
     src.push_str(LOOPS_ZED_LIBRARY);
     src.push_str("\n/// Combined oracle entry point.\nmain() -> int {\n");
     src.push_str("  base = if test_loop_nest_opt() then 1 else 0;\n  v = base");
