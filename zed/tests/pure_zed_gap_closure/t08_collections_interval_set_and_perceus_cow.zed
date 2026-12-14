@@ -1,0 +1,116 @@
+//! Gap-closure suite 08: collections, `IntervalSet` Boolean algebra, and Perceus CoW mutation isolation.
+//!
+//! - Closes: crates/zed-rt/tests/scaling_coll.rs
+//! - Closes: crates/zed-codegen/tests/rc_restitute_scaling.rs
+//! - Closes: crates/zed-check/tests/interval_set_cov.rs
+//! - Closes: crates/zed-kernel/tests/audit_mv_fold_ord_lineage.rs
+
+/// Boxed composite state used to exercise nested Perceus CoW updates and dying-value dismantling.
+struct LedgerNode { owner: Utf8String, balances: [int], index: Map(Utf8String, int) }
+
+/// Extensionally compares two `IntervalSet` values via symmetric difference emptiness.
+local iset_equal(a: IntervalSet, b: IntervalSet) -> bool = a.diff(b).is_empty && b.diff(a).is_empty;
+
+/// Builds a repeated ASCII string of [n] bytes crossing inline `SmallString` (`<= 14 B`) into heap `Rope`.
+build_repeated_str(ch: Utf8String, n: int) -> Utf8String = loop i {
+  initial .s = "";
+  while i < n;
+  s' = s ++ ch;
+}.s;
+
+/// Builds a `Bytes` buffer of length [n] crossing inline `SmallBytes` (`<= 14 B`) into heap `BytesBuf`.
+build_ramp_bytes(n: int) -> Bytes {
+  s = loop i {
+    initial .acc = "";
+    while i < n;
+    acc' = acc ++ from_codepoint(65 + i mod 26);
+  }.acc;
+  s.bytes()
+}
+
+/// Applies mixed valid and out-of-bounds updates to [xs], testing `rc == 1` reuse and `rc >= 2` CoW safety.
+mutate_vec_branch(xs: [int], steps: int, bias: int) -> [int] = loop k {
+  initial .cur = xs;
+  while k < steps;
+  slot = k mod 6;
+  old = cur[slot] else #outOfBounds -> 0;
+  cur' = cur.set(slot, old + bias + k) else #outOfBounds -> cur;
+}.cur;
+
+/// Updates a `LedgerNode` functionally without mutating any shared parent snapshot.
+apply_ledger_tx(node: LedgerNode, slot: int, delta: int, tag: Utf8String) -> LedgerNode {
+  old_b = node.balances[slot] else #outOfBounds -> 0;
+  next_b = node.balances.set(slot, old_b + delta) else #outOfBounds -> node.balances;
+  next_idx = node.index.set(tag, old_b + delta);
+  node with { balances = next_b, index = next_idx }
+}
+
+/// Verifies diamond-aliased Perceus CoW isolation across `[int]`, `Map`, `Set`, and nested `LedgerNode`.
+test_perceus_diamond_cow_and_fallible_restitution() -> bool {
+  root_vec = [10, 20, 30, 40];
+  left_vec = mutate_vec_branch(root_vec, 9, 100);
+  right_vec = mutate_vec_branch(root_vec, 9, 500);
+  empty_xs: [int] = [];
+  empty_pop = match empty_xs.pop() { #empty -> 1, _ -> 0 };
+  l0 = left_vec[0] else #outOfBounds -> 0;
+  ok_vec = root_vec == [10, 20, 30, 40] && left_vec != right_vec && l0 > 100;
+  base_node = LedgerNode(owner: "core", balances: [100, 200, 300], index: Map(("init", 100)));
+  n1 = apply_ledger_tx(base_node, 1, 50, "tx1");
+  n2 = apply_ledger_tx(base_node, 1, -30, "tx2");
+  n_oob = apply_ledger_tx(base_node, 99, 777, "oob");
+  b_orig = base_node.balances[1];
+  b_n1 = n1.balances[1] else #outOfBounds -> -1;
+  b_n2 = n2.balances[1] else #outOfBounds -> -1;
+  ok_map = !base_node.index.contains("tx1")
+    && (n1.index["tx1"] else #notFound -> 0) == 250
+    && (n2.index["tx2"] else #notFound -> 0) == 170
+    && n_oob.balances == [100, 200, 300];
+  s0 = Set(10, 20, 30);
+  s_a = s0.insert(40).remove(10);
+  s_b = s0.insert(50);
+  ok_set = s0.len == 3 && 10 in s0 && !(10 in s_a) && 40 in s_a && 50 in s_b && !(40 in s_b);
+  ok_vec && empty_pop == 1 && b_orig == 200 && b_n1 == 250 && b_n2 == 170 && ok_map && ok_set
+}
+
+/// Verifies `SmallString`/`Rope` and `SmallBytes`/`Bytes` across `0`, `14`, `15`, `64`, and `130` bytes.
+test_small_string_and_bytes_inline_heap_transitions() -> bool {
+  s0 = build_repeated_str("x", 0);
+  s14 = build_repeated_str("x", 14);
+  s15 = build_repeated_str("x", 15);
+  s130 = build_repeated_str("z", 130);
+  ok_str = s0.len == 0 && s14.len == 14 && s15.len == 15 && s130.len == 130 && s130.slice(10, 25).len == 15;
+  b0 = build_ramp_bytes(0);
+  b14 = build_ramp_bytes(14);
+  b15 = build_ramp_bytes(15);
+  b64 = build_ramp_bytes(64);
+  ok_bytes = b0.len == 0
+    && b14.len == 14
+    && b15.len == 15
+    && b64.len == 64
+    && (b64[0] else #outOfBounds -> -1) == 65
+    && (b64[64] else #outOfBounds -> -1) == -1
+    && b64.slice(4, 20).len == 16;
+  ok_str && ok_bytes
+}
+
+/// Verifies `IntervalSet` Boolean algebra: De Morgan, distributivity, absorption, and partition laws.
+test_interval_set_boolean_algebra_laws() -> bool {
+  univ = IntervalSet([0..=199]);
+  a = IntervalSet([0..=29, 60..=99, 150..=179]);
+  b = IntervalSet([20..=79, 140..=160]);
+  c = IntervalSet([10..=40, 90..=155]);
+  dm1 = iset_equal(univ.diff(a.union(b)), univ.diff(a).intersect(univ.diff(b)));
+  dm2 = iset_equal(univ.diff(a.intersect(b)), univ.diff(a).union(univ.diff(b)));
+  dist = iset_equal(a.intersect(b.union(c)), a.intersect(b).union(a.intersect(c)));
+  abs_law = iset_equal(a.union(a.intersect(b)), a) && iset_equal(a.intersect(a.union(b)), a);
+  part = iset_equal(a.diff(b).union(a.intersect(b)), a) && a.diff(b).intersect(a.intersect(b)).is_empty;
+  dm1 && dm2 && dist && abs_law && part
+}
+
+/// Runs all gap-closure 08 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_perceus_diamond_cow_and_fallible_restitution() then 1 else 0;
+  b1 = if test_small_string_and_bytes_inline_heap_transitions() then 1 else 0;
+  b2 = if test_interval_set_boolean_algebra_laws() then 1 else 0;
+  b0 + b1 + b2
+}

@@ -1,0 +1,109 @@
+//! Gap-closure suite 01: single-`else` multi-arm handlers, `#_` atom wildcard, and `match` scoping.
+//!
+//! - Closes: crates/zed-syntax/tests/else_multiarm_tests.rs
+//! - Closes: crates/zed-syntax/tests/else_multiarm_cov_tests.rs
+//! - Closes: crates/zed-syntax/tests/r9_04c_a5_else_wildcard.rs
+//! - Closes: crates/zed-driver/tests/r10_else_multiarm_wildatom.rs
+
+/// Computes `120 div divisors[slot]` or returns `#noSuchSlot` / `#emptySlot`.
+compute_slot_rate(divisors: [int], slot: int) -> int | #noSuchSlot | #emptySlot {
+  d = divisors[slot] else #outOfBounds -> -999;
+  if d == -999 then #noSuchSlot else (120 div d else #divByZero -> #emptySlot)
+} test { ([6, 0], 0) -> 20, ([6, 0], 1) -> #emptySlot, ([6, 0], 9) -> #noSuchSlot }
+
+/// Recovers multiple failure atoms plus `#mystery` using single-`else` comma arms and `#_` wildcard.
+recover_slot_rate(divisors: [int], slot: int, mystery: bool) -> int {
+  raw = if mystery then #mystery else compute_slot_rate(divisors, slot);
+  raw else #noSuchSlot -> -1, #emptySlot -> -2, #_ -> -3
+} test { ([6, 0], 0, false) -> 20, ([6, 0], 5, false) -> -1, ([6, 0], 1, false) -> -2 }
+
+/// Produces bare atoms, payload atoms, or scaled integers for multi-arm `else` dispatch.
+varied_outcome(k: int) -> int | #alpha | #beta | #err(Utf8String) | #tag(int) | #tail = match k {
+  0 -> #alpha,
+  1 -> #beta,
+  2 -> #err("bad_payload"),
+  3 -> #tag(45),
+  4 -> #tail,
+  _ -> k * 10,
+};
+
+/// Handles grouped `(#alpha | #beta)`, payload `#err(msg)` / `#tag(v)`, and `#_` wildcard in one `else`.
+handle_varied(k: int) -> int {
+  varied_outcome(k) else (#alpha | #beta) -> 11, #err(msg) -> msg.len, #tag(v) -> v, #_ -> 77
+} test { 0 -> 11, 1 -> 11, 2 -> 11, 3 -> 45, 4 -> 77, 6 -> 60 }
+
+/// Helper returning `int | #a` for `match`-arm disambiguation checks.
+local only_a(c: int) -> int | #a = if c == 0 then #a else c;
+
+/// Helper returning `int | #a | #b` for braced and parenthesized `else` inside `match` arms.
+local both_ab(c: int) -> int | #a | #b = if c == 0 then #a else if c == 1 then #b else c;
+
+/// Verifies comma disambiguation inside `match` arms (`else { ... }` vs outer `match` arm commas).
+disambig_in_match(sel: int | #b, c: int) -> int = match sel {
+  0 -> only_a(c) else #a -> 10,
+  #b -> 200,
+  1 -> both_ab(c) else { #a -> 30, #b -> 40 },
+  2 -> both_ab(c) else { #a -> 7, #_ -> 8 },
+  _ -> -1,
+};
+
+/// Emits `#a` or `#b` to verify simultaneous non-recatching multi-arm `else` semantics.
+local emit_ab(flag: bool) -> int | #a | #b = if flag then #a else #b;
+
+/// An arm returning `#b` for `#a` must NOT be re-caught by a sibling `#b -> 99` arm in the same `else`.
+non_recatch_score(flag: bool) -> int {
+  r1 = emit_ab(flag) else #a -> #b, #b -> 99;
+  r2 = emit_ab(flag) else #a -> #forwarded, #_ -> 88;
+  s1 = match r1 { #b -> 500, n -> n };
+  s2 = match r2 { #forwarded -> 600, n -> n };
+  s1 + s2
+} test { true -> 1100, false -> 187 }
+
+/// Matches nested `#wrap(#_)` and top-level `#_` atom wildcards while passing `int` payloads through.
+classify_wild_atom(x: int | #ping | #pong | #wrap(#innerA | #innerB)) -> int {
+  match x { #wrap(#_) -> 300, #_ -> 400, n -> n }
+}
+
+/// Helper exercising `#_` wildcard `else` on dynamic division without constant-folded unreachable handlers.
+local div_wild_atom(d: int) -> int = 10 div d else #_ -> -9;
+
+/// Helper exercising `_` wildcard `else` on dynamic division without constant-folded unreachable handlers.
+local div_wild_any(d: int) -> int = 10 div d else _ -> -7;
+
+/// Verifies comma-form multi-arm `else`, `#_` wildcard, `_` wildcard, and payload arms.
+test_comma_multiarm_and_wildcards() -> bool {
+  ok_rate = recover_slot_rate([6, 0], 0, false) == 20 && recover_slot_rate([6, 0], 0, true) == -3;
+  ok_var = handle_varied(0) == 11 && handle_varied(2) == 11 && handle_varied(3) == 45;
+  ok_var2 = handle_varied(4) == 77 && handle_varied(5) == 50;
+  w_atom = div_wild_atom(0) == -9 && div_wild_atom(2) == 5;
+  w_any = div_wild_any(0) == -7 && div_wild_any(5) == 2;
+  ok_rate && ok_var && ok_var2 && w_atom && w_any
+}
+
+/// Verifies `match` arm comma disambiguation, braced `else { ... }`, and parenthesized multi-arm `else`.
+test_match_arm_else_disambiguation() -> bool {
+  ok0 = disambig_in_match(0, 0) == 10 && disambig_in_match(0, 9) == 9 && disambig_in_match(#b, 9) == 200;
+  ok1 = disambig_in_match(1, 0) == 30 && disambig_in_match(1, 1) == 40 && disambig_in_match(1, 5) == 5;
+  ok2 = disambig_in_match(2, 0) == 7 && disambig_in_match(2, 1) == 8 && disambig_in_match(9, 0) == -1;
+  ok0 && ok1 && ok2
+}
+
+/// Verifies simultaneous non-recatch semantics, `#wrap(#_)` / `#_` in `match`, and `is #_` predicates.
+test_non_recatch_and_nested_wild_atom() -> bool {
+  ok_nr = non_recatch_score(true) == 1100 && non_recatch_score(false) == 187;
+  ok_nested = classify_wild_atom(#wrap(#innerA)) == 300 && classify_wild_atom(#wrap(#innerB)) == 300;
+  ok_top = classify_wild_atom(#ping) == 400 && classify_wild_atom(#pong) == 400;
+  ok_int = classify_wild_atom(42) == 42;
+  v1: int | #a = #a;
+  v2: int | #a = 19;
+  ok_is = v1 is #_ && v2 is not #_;
+  ok_nr && ok_nested && ok_top && ok_int && ok_is
+}
+
+/// Runs all gap-closure 01 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_comma_multiarm_and_wildcards() then 1 else 0;
+  b1 = if test_match_arm_else_disambiguation() then 1 else 0;
+  b2 = if test_non_recatch_and_nested_wild_atom() then 1 else 0;
+  b0 + b1 + b2
+}

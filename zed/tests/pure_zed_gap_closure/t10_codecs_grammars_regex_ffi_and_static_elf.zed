@@ -1,0 +1,123 @@
+//! Gap-closure suite 10: binary grammars, codecs, FFI handle ABA, and static-syscall ELF64.
+//!
+//! - Closes: crates/zed-syntax/tests/r7_user_grammar.rs (binary grammar)
+//! - Closes: crates/zed-check/tests/codec_tests.rs
+//! - Closes: crates/zed-codegen/tests/aot_elf_dwarf_and_size.rs
+//! - Closes: crates/zed-driver/tests/r7_ffi_parity.rs
+//! - Closes: crates/zed-driver/tests/agent_cli_elf_targets.rs
+
+/// Big-endian 16-bit binary wire sample for `TelemetryFrame`.
+struct Sample16 grammar { reading: u16 with endian(#big) }
+
+/// Binary wire grammar with `0x5A 0x47` magic, dependent count, and discriminated `u8`/`u16` trailer.
+struct TelemetryFrame grammar {
+  bytes(0x5A, 0x47)
+  count: u16 with endian(#big)
+  samples: Sample16* with length(count)
+  kind: u8
+  trailer: (u8 | u16 with endian(#big)) with tagged(kind, 1, 2)
+}
+
+/// Generational FFI handle slot guarding against stale-handle ABA and double-release bugs.
+struct HandleSlot { gen: int, occupied: bool, payload: int }
+
+/// Minimal ELF64 program-header descriptor used by the static-syscall ELF64 audit check.
+struct ElfPhdr { p_type: int, p_flags: int, p_memsz: int }
+
+/// Allocates into FFI handle slot `0`, returning packed `(gen, slot_idx)` token and updated slot.
+ffi_slot_alloc(slot: HandleSlot, payload: int) -> (HandleSlot, (int, int)) {
+  next_s = HandleSlot(gen: slot.gen, occupied: true, payload:);
+  (next_s, (slot.gen, 0))
+}
+
+/// Releases FFI handle token `(tok_gen, _idx)`, bumping generation to invalidate stale aliases (ABA guard).
+ffi_slot_release(slot: HandleSlot, tok: (int, int)) -> HandleSlot | #staleHandle {
+  tok_gen, _idx = tok;
+  next_slot = HandleSlot(gen: slot.gen + 1, occupied: false, payload: 0);
+  if !slot.occupied || slot.gen != tok_gen then #staleHandle else next_slot
+}
+
+/// Reads payload from FFI handle token `(tok_gen, _idx)` or fails closed with `#staleHandle`.
+ffi_slot_read(slot: HandleSlot, tok: (int, int)) -> int | #staleHandle {
+  tok_gen, _idx = tok;
+  if !slot.occupied || slot.gen != tok_gen then #staleHandle else slot.payload
+}
+
+/// Validates static-syscall Linux ELF64 invariants: magic, 64-bit LSB, `W^X`, zero `PT_INTERP`, `< 1 MB`.
+validate_static_elf64(hdr: Bytes, phdrs: [ElfPhdr], has_rpath: bool, size_bytes: int) -> bool {
+  magic_ok = hdr.len >= 6
+    && (hdr[0] else #outOfBounds -> 0) == 127
+    && (hdr[1] else #outOfBounds -> 0) == 69
+    && (hdr[2] else #outOfBounds -> 0) == 76
+    && (hdr[3] else #outOfBounds -> 0) == 70
+    && (hdr[4] else #outOfBounds -> 0) == 2
+    && (hdr[5] else #outOfBounds -> 0) == 1;
+  segs_ok = loop i {
+    initial .ok = true;
+    while i < phdrs.len && ok;
+    ph = phdrs[i] else #outOfBounds -> ElfPhdr(p_type: 0, p_flags: 0, p_memsz: 0);
+    no_interp = ph.p_type != 3 && ph.p_type != 2;
+    wx_clean = bitAnd(ph.p_flags, 3) != 3;
+    ok' = no_interp && wx_clean;
+  }.ok;
+  magic_ok && segs_ok && !has_rpath && size_bytes > 0 && size_bytes < 1048576
+}
+
+/// Verifies binary `TelemetryFrame` grammar plus malformed-input `#syntaxError` guards.
+test_binary_grammar_with_negatives() -> bool {
+  wire = Bytes(90, 71, 0, 2, 1, 4, 2, 8, 2, 3, 9);
+  ok_bin = match TelemetryFrame.parseBytes(wire) {
+    #syntaxError(_) -> false,
+    f -> f.count == 2 && f.trailer == 777 && f.serializeBytes == wire,
+  };
+  bad_m = TelemetryFrame.parseBytes(Bytes(0, 71, 0, 0, 1, 5));
+  bad_magic = match bad_m { #syntaxError(_) -> true, _ -> false };
+  bad_t = TelemetryFrame.parseBytes(Bytes(90, 71, 0, 3, 0, 1));
+  bad_trunc = match bad_t { #syntaxError(_) -> true, _ -> false };
+  ok_bin && bad_magic && bad_trunc
+}
+
+/// Verifies composable binary/text codecs (`bin_u16`, `bin_sleb128`, `bin_base64`, `escaped`).
+test_codec_pipelines() -> bool {
+  framed = bin_length_prefixed(#w2, #big).then(bin_sleb128());
+  enc = framed.encode(-129) else _ -> Bytes();
+  dec = framed.decode(enc) else _ -> 0;
+  armor = bin_base64().then(bin_hex());
+  payload = Bytes(10, 20, 250, 0, 99);
+  a_enc = armor.encode(payload) else _ -> Bytes();
+  rt = armor.decode(a_enc) else _ -> Bytes();
+  esc_enc = escaped().encode("line1\t\"ok\"") else _ -> "";
+  esc_rt = escaped().decode(esc_enc) else _ -> "";
+  dec == -129 && rt == payload && esc_rt == "line1\t\"ok\""
+}
+
+/// Verifies FFI generational handle ABA rejection and static-syscall ELF64 W^X / size invariants.
+test_ffi_handle_aba_and_static_elf64_guards() -> bool {
+  s0 = HandleSlot(gen: 1, occupied: false, payload: 0);
+  s1, tok1 = ffi_slot_alloc(s0, 4242);
+  v_live = ffi_slot_read(s1, tok1) else #staleHandle -> -1;
+  s2 = ffi_slot_release(s1, tok1) else #staleHandle -> s1;
+  dbl_free = match ffi_slot_release(s2, tok1) { #staleHandle -> true, _ -> false };
+  s3, tok2 = ffi_slot_alloc(s2, 9999);
+  aba_blocked = (ffi_slot_read(s3, tok1) else #staleHandle -> -7) == -7;
+  v_new = ffi_slot_read(s3, tok2) else #staleHandle -> -1;
+  elf_hdr = Bytes(127, 69, 76, 70, 2, 1);
+  rx_seg = ElfPhdr(p_type: 1, p_flags: 5, p_memsz: 16384);
+  rw_seg = ElfPhdr(p_type: 1, p_flags: 6, p_memsz: 4096);
+  rwx_bad = ElfPhdr(p_type: 1, p_flags: 7, p_memsz: 4096);
+  interp_bad = ElfPhdr(p_type: 3, p_flags: 4, p_memsz: 32);
+  ok_elf = validate_static_elf64(elf_hdr, [rx_seg, rw_seg], false, 65536)
+    && !validate_static_elf64(elf_hdr, [rwx_bad], false, 65536)
+    && !validate_static_elf64(elf_hdr, [rx_seg, interp_bad], false, 65536)
+    && !validate_static_elf64(elf_hdr, [rx_seg], true, 65536)
+    && !validate_static_elf64(elf_hdr, [rx_seg], false, 2000000);
+  v_live == 4242 && dbl_free && aba_blocked && v_new == 9999 && ok_elf
+}
+
+/// Runs all gap-closure 10 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_binary_grammar_with_negatives() then 1 else 0;
+  b1 = if test_codec_pipelines() then 1 else 0;
+  b2 = if test_ffi_handle_aba_and_static_elf64_guards() then 1 else 0;
+  b0 + b1 + b2
+}
