@@ -321,8 +321,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
     assert!(match_inner_j_loop(&m, t2_outs[1]).is_none());
 
     let opt = analyze_module_opts(&m, &ModuleRcPlan::default(), false);
-    let mut ob_set = FastHashSet::default();
-    ob_set.insert(root);
+    let ob_set = FastHashSet::default();
     let mut extras = Vec::new();
     let mut ctx = BodyLowerCtx {
         zir: &m,
