@@ -2,7 +2,7 @@ use std::error::Error;
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
-use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType};
+use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, PrimOp, ZirType};
 
 type Res<T = ()> = Result<T, Box<dyn Error>>;
 

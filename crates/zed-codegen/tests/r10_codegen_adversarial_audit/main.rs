@@ -5,18 +5,14 @@ mod wasm_abi;
 mod wasm_runtime;
 
 use std::error::Error;
-use std::process::Command;
-use zed_codegen::{
-    AtomTable, JitConfig, JitModule, OptLevel, analyze_module_opts,
-    wasm::{WasmHost, compile_wasm},
-};
+use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel, analyze_module_opts};
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_rt::RtContext;
 use zed_span::Span;
 use zed_zir::{
     ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, PrimOp, RegionKind,
-    ValueId, ZirType, plan_module_rc,
+    ZirType, plan_module_rc,
 };
 
 type Res<T = ()> = Result<T, Box<dyn Error>>;
