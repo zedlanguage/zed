@@ -335,3 +335,139 @@ fn persist_store_sandboxed_lifecycle_new_grant_root_and_io_edges() -> TestRes {
 
     Ok(())
 }
+
+#[test]
+fn persist_store_sandboxed_pinned_roots_artifacts_and_runtime_io_edges() -> TestRes {
+    let sb = TempSandbox::new("pinned_io_edges")?;
+    let syms = make_syms()?;
+    let schema_s = "v1:edge:file:transactional:id=i64!pk,val=i64";
+    let schema = parse_versioned_schema_spec(schema_s)?;
+
+    let grant_a = sb.path().join("grant_a");
+    let grant_a_sub = grant_a.join("sub");
+    let grant_a_sib = sb.path().join("grant_a_sib");
+    let grant_b = sb.path().join("grant_b");
+    fs::create_dir_all(&grant_a_sub)?;
+    fs::create_dir_all(&grant_a_sib)?;
+    fs::create_dir_all(&grant_b)?;
+
+    let ga_s = grant_a.to_string_lossy().into_owned();
+    let ga_sub_s = grant_a_sub.to_string_lossy().into_owned();
+    let ga_sib_s = grant_a_sib.to_string_lossy().into_owned();
+    let caps_a = PortCaps::deny_all()
+        .allow_write(&ga_s)?
+        .allow_write(&ga_sub_s)?;
+
+    let cfg = PersistConfig::default();
+    let pin_a = std::slice::from_ref(&grant_a);
+    let pin_b = std::slice::from_ref(&grant_b);
+
+    // Overlapping grants + sibling prefix non-match + pinned roots mismatch.
+    let s_ok = PersistStore::open_file_sandboxed(&ga_sub_s, &caps_a, pin_a, schema.clone(), cfg)
+        .map_err(|e| format!("{e:?}"))?;
+    let _ = s_ok.close()?;
+
+    for (dir, caps, pin) in [(&ga_sib_s, &caps_a, pin_a), (&ga_s, &caps_a, pin_b)] {
+        assert!(matches!(
+            PersistStore::open_file_sandboxed(dir, caps, pin, schema.clone(), cfg),
+            Err(StoreOpenCapError::PermissionDenied)
+        ));
+    }
+
+    // Unpinned missing grant -> `PermissionDenied`; 2-level missing grant -> `Persist`.
+    let unpinned_new = format!("{}/unpinned_new", sb.path().display());
+    let unpinned_caps = PortCaps::deny_all().allow_write(&unpinned_new)?;
+    assert!(matches!(
+        PersistStore::open_file_sandboxed(
+            &unpinned_new,
+            &unpinned_caps,
+            pin_b,
+            schema.clone(),
+            cfg
+        ),
+        Err(StoreOpenCapError::PermissionDenied)
+    ));
+    let deep_new = format!("{}/missing_l1/missing_l2", grant_b.display());
+    let deep_caps = PortCaps::deny_all().allow_write(&deep_new)?;
+    assert!(matches!(
+        PersistStore::open_file_sandboxed(&deep_new, &deep_caps, pin_b, schema.clone(), cfg),
+        Err(StoreOpenCapError::Persist(_))
+    ));
+
+    // Mid-session WAL commit symlink detection, `write_tmp` & `atomic_rename` dir failures,
+    // and `close()` stale-temp directory failure.
+    let db_dir = grant_a.join("live_db");
+    let db_s = db_dir.to_string_lossy().into_owned();
+    let mut reg = PersistStoreRegistry::new();
+    let RtStoreVal::Int(sid) = reg.execute_with_caps(
+        PersistOpCode::Open,
+        &syms,
+        &[RtStoreVal::Str(schema_s.into()), RtStoreVal::Str(db_s)],
+        Some(&caps_a),
+    ) else {
+        return Err("expected open store".into());
+    };
+    fs::create_dir(db_dir.join("snapshot.zdb.tmp"))?;
+    assert_eq!(
+        reg.execute_with_caps(
+            PersistOpCode::Checkpoint,
+            &syms,
+            &[RtStoreVal::Int(sid)],
+            None
+        ),
+        RtStoreVal::Atom(StoreAtomKind::IoError)
+    );
+    fs::remove_dir(db_dir.join("snapshot.zdb.tmp"))?;
+    assert_eq!(
+        reg.execute_with_caps(PersistOpCode::Close, &syms, &[RtStoreVal::Int(sid)], None),
+        RtStoreVal::Int(0)
+    );
+
+    let rename_dir = grant_a.join("rename_fail_db");
+    let mut s_ren = PersistStore::open_file_sandboxed(
+        &rename_dir.to_string_lossy(),
+        &caps_a,
+        &[],
+        schema.clone(),
+        PersistConfig::default(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    fs::create_dir_all(rename_dir.join("snapshot.zdb/sub"))?;
+    assert!(s_ren.checkpoint().is_err());
+    fs::remove_dir_all(rename_dir.join("snapshot.zdb"))?;
+    fs::create_dir(rename_dir.join("wal.zdb.tmp"))?;
+    assert!(s_ren.close().is_err());
+    fs::remove_dir(rename_dir.join("wal.zdb.tmp"))?;
+
+    #[cfg(unix)]
+    {
+        let victim = sb.path().join("victim2.bin");
+        fs::write(&victim, b"ok")?;
+        for art in ["snapshot.zdb", "snapshot.zdb.tmp", "wal.zdb.tmp"] {
+            let d = grant_a.join(format!("art_{art}"));
+            fs::create_dir_all(&d)?;
+            std::os::unix::fs::symlink(&victim, d.join(art))?;
+            assert!(matches!(
+                PersistStore::open_file_sandboxed(
+                    &d.to_string_lossy(),
+                    &caps_a,
+                    &[],
+                    schema.clone(),
+                    PersistConfig::default(),
+                ),
+                Err(StoreOpenCapError::PermissionDenied)
+            ));
+        }
+        let mut s_rm = PersistStore::open_file_sandboxed(
+            &grant_a.join("removed_db").to_string_lossy(),
+            &caps_a,
+            &[],
+            schema,
+            PersistConfig::default(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        fs::remove_dir_all(grant_a.join("removed_db"))?;
+        assert!(s_rm.checkpoint().is_err());
+    }
+    Ok(())
+}

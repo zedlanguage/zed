@@ -9,6 +9,9 @@
 
 mod cleanup;
 mod cleanup_pred;
+#[cfg(test)]
+#[path = "../tests/ad_opt_unit_cov/cleanup_pred_tests.rs"]
+mod cleanup_pred_tests;
 mod rebuild;
 mod rebuild_par;
 mod revolve;

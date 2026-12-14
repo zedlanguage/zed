@@ -9,6 +9,8 @@
 mod accessors;
 mod backend;
 mod backend_sandbox;
+#[cfg(test)]
+mod backend_sandbox_tests;
 mod error;
 mod format;
 mod format_codec;
