@@ -30,9 +30,9 @@ import span.types.{Span, span_synthetic};
 
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt};
 
-import syntax.ast.expr.{ExprBlock, ExprCall, ExprMatch};
+import syntax.ast.expr.{ExprBlock, ExprCall, ExprMatch, ForGen};
 
-import syntax.ast.expr_ops.{CallArg, ForGen};
+import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.gen_keys.{InitTarget};
 
