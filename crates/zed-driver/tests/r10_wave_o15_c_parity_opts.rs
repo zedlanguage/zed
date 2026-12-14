@@ -388,3 +388,21 @@ main() -> int = in_band(25, false, true) + in_band(5, true, false);
 "#;
     verify_four_way("o15b_range_bool", src, 130)
 }
+
+#[test]
+fn wave_o15b_seeded_non_push_accumulator_4way() -> TestRes {
+    let src = r#"
+keep_seeded_no_push(n: int[1..=100]) -> int {
+  r = loop i {
+    initial .a: [int] = [10, 20];
+    initial .b: [int] = [3, 4];
+    while i < n;
+    a' = a.push(i);
+    b' = b;
+  };
+  len(r.a) + len(r.b)
+}
+main() -> int = keep_seeded_no_push(8);
+"#;
+    verify_four_way("o15b_seeded_no_push", src, 12)
+}
