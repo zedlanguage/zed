@@ -363,8 +363,10 @@ fn r6_div_alg_prelude_privacy_shadowing_builtin_abs_and_negative_controls() -> T
             .source
             .starts_with("main() -> f64 = hypot(3.0, 4.0);\n")
     );
+    let prepared_sin = prepare_source_with_prelude("main() -> f64 = sin(1.0);\n", true);
+    assert!(prepared_sin.prelude_used);
     assert!(
-        prepared.source.contains("__zed_prel_alg_trig_cw"),
+        prepared_sin.source.contains("__zed_prel_alg_trig_cw"),
         "expected private local prelude helper to be mangled"
     );
 
