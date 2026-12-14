@@ -473,7 +473,7 @@ fn o15b_self_tail_licm_else_handle_and_all_carried_paths() {
         enable_proof_opts: true,
         ..JitConfig::default()
     };
-    let _ = JitModule::compile(&zir, &rc, cfg.clone()).expect("compile else_handle self-tail");
+    let _ = JitModule::compile(&zir, &rc, cfg).expect("compile else_handle self-tail");
     let mut z2 = zir;
     let v_str = add_node(
         &mut z2,
