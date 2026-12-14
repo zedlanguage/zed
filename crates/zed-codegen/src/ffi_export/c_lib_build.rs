@@ -463,12 +463,8 @@ pub fn audit_shared_library_bytes(
     for rec in &records {
         if !rec.is_defined {
             match rec.binding {
-                SymbolBinding::Global => {
-                    fixed_os.insert(rec.name.clone());
-                }
-                SymbolBinding::Weak => {
-                    weak_os.insert(rec.name.clone());
-                }
+                SymbolBinding::Global => drop(fixed_os.insert(rec.name.clone())),
+                SymbolBinding::Weak => drop(weak_os.insert(rec.name.clone())),
                 _ => {}
             }
         }
