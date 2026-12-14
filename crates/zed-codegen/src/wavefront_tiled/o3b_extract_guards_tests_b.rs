@@ -244,26 +244,27 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
             sp(),
         )
         .expect("t2");
+    let (c_reg, _) = b.create_region(RegionKind::ThetaBody, &[]).expect("creg");
     let (_, jm1) = b
-        .emit_prim(root, PrimOp::Sub, &[c2, c1], int_f.clone(), sp())
+        .emit_prim(c_reg, PrimOp::Sub, &[c2, c1], int_f.clone(), sp())
         .expect("jm1");
     let (_, f64_get) = b
-        .emit_prim(root, PrimOp::ArrayGet, &[ps[3], jm1], int_f.clone(), sp())
+        .emit_prim(c_reg, PrimOp::ArrayGet, &[ps[3], jm1], int_f.clone(), sp())
         .expect("fg");
     let (_, b1_get) = b
-        .emit_prim(root, PrimOp::ArrayGet, &[ps[1], jm1], int_f.clone(), sp())
+        .emit_prim(c_reg, PrimOp::ArrayGet, &[ps[1], jm1], int_f.clone(), sp())
         .expect("b1g");
     let (_, b2_get) = b
-        .emit_prim(root, PrimOp::ArrayGet, &[ps[2], jm1], int_f.clone(), sp())
+        .emit_prim(c_reg, PrimOp::ArrayGet, &[ps[2], jm1], int_f.clone(), sp())
         .expect("b2g");
     let (_, odd_get) = b
-        .emit_prim(root, PrimOp::ArrayGet, &[ps[1], c2], int_f.clone(), sp())
+        .emit_prim(c_reg, PrimOp::ArrayGet, &[ps[1], c2], int_f.clone(), sp())
         .expect("og");
     let (eb_empty, _) = b.create_region(RegionKind::ElseBody, &[]).expect("ebe");
     let (ef_empty, _) = b.create_region(RegionKind::ElseHandler, &[]).expect("efe");
     let (_, eh_eb_empty) = b
         .emit_else_handle(
-            root,
+            c_reg,
             eb_empty,
             &[],
             Some(ef_empty),
@@ -275,8 +276,9 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
     let (eb_get, _) = b.create_region(RegionKind::ElseBody, &[]).expect("ebg");
     b.set_region_results(eb_get, &[b1_get]).expect("ebgr");
     let (_, eh_ef_empty) = b
-        .emit_else_handle(root, eb_get, &[], Some(ef_empty), &[], &[int_f], sp())
+        .emit_else_handle(c_reg, eb_get, &[], Some(ef_empty), &[], &[int_f], sp())
         .expect("ehf");
+    b.set_region_results(c_reg, &[b1_get]).expect("cregr");
     b.set_region_results(root, &[g_non_le[0]]).expect("rr");
     let m = b.finish();
 
@@ -321,7 +323,8 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
     assert!(match_inner_j_loop(&m, t2_outs[1]).is_none());
 
     let opt = analyze_module_opts(&m, &ModuleRcPlan::default(), false);
-    let ob_set = FastHashSet::default();
+    let mut ob_set = FastHashSet::default();
+    ob_set.insert(c_reg);
     let mut extras = Vec::new();
     let mut ctx = BodyLowerCtx {
         zir: &m,
