@@ -417,7 +417,8 @@ fn extract_valid_family_and_guard_mutations() {
 
     // Systematically mutate each structural guard in extract.rs lines 260-350.
     let (ip0, op0, op1) = (ips[0], ops[0], ops[1]);
-    let mutations: Vec<Box<dyn Fn(&mut zed_zir::ZirModule)>> = vec![
+    type ZirMut = Box<dyn Fn(&mut zed_zir::ZirModule)>;
+    let mutations: Vec<ZirMut> = vec![
         Box::new(move |m| {
             m.regions.get_mut(ib).unwrap().params.pop();
         }),

@@ -164,7 +164,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
             lt_v,
             &[ps[0]],
             &[bz_ok, br_idx0],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("gnl");
@@ -174,7 +174,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
             le2_v,
             &[ps[0]],
             &[bz_ok, br_idx0],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("gl2");
@@ -184,7 +184,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
             le1_v,
             &[ps[0]],
             &[bz_bad, br_idx0],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("gbz");
@@ -194,7 +194,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
             le1_v,
             &[ps[0]],
             &[bz_ok, br_empty],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("ger");
@@ -204,7 +204,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
             le1_v,
             &[ps[0]],
             &[bz_ok, br_idx0],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("gi0");
@@ -214,7 +214,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
             le1_v,
             &[ps[0]],
             &[bz_ok, br_non_theta_idx1],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("gnt");
@@ -269,7 +269,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
             &[],
             Some(ef_empty),
             &[],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("ehe");
@@ -289,13 +289,13 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
     if let Some(reg) = m_dup.regions.get_mut(root) {
         reg.nodes.insert(0, zed_zir::NodeId(999));
         for &nid in &reg.nodes.clone() {
-            if let Some(n) = m_dup.nodes.get_mut(nid) {
-                if matches!(n.kind, zed_zir::NodeKind::Gamma { .. }) {
-                    n.kind = zed_zir::NodeKind::Gamma {
-                        branches: zed_zir::IdSpan { start, len: 2 },
-                    };
-                    break;
-                }
+            if let Some(n) = m_dup.nodes.get_mut(nid)
+                && matches!(n.kind, zed_zir::NodeKind::Gamma { .. })
+            {
+                n.kind = zed_zir::NodeKind::Gamma {
+                    branches: zed_zir::IdSpan { start, len: 2 },
+                };
+                break;
             }
         }
     }

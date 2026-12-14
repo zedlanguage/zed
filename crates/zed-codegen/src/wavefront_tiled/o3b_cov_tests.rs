@@ -318,7 +318,7 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
         )
         .expect("ob");
     let (_, inner_outs) = b
-        .emit_theta(ob, ib, &[ops[0]], &[int_f.clone()], sp)
+        .emit_theta(ob, ib, &[ops[0]], std::slice::from_ref(&int_f), sp)
         .expect("it");
     let (_, ocf) = b
         .emit_const(
@@ -330,7 +330,7 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
         .expect("ocf");
     b.set_region_results(ob, &[ocf, inner_outs[0]]).expect("or");
     let (_, o_outs) = b
-        .emit_theta(rid, ob, &[ps[0]], &[int_f.clone()], sp)
+        .emit_theta(rid, ob, &[ps[0]], std::slice::from_ref(&int_f), sp)
         .expect("ot");
     b.set_region_results(rid, &[o_outs[0]]).expect("rr");
     let mut m = b.finish();
@@ -465,8 +465,10 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
     .expect("emit par bundle");
     assert!(lowered_par >= 2);
     // Cover `emit.rs:351-353` runtime error (`rc < -1`) via invalid worker count on parallel path.
-    let mut pol_err = WavefrontDispatchPolicy::default();
-    pol_err.min_work_quantum = 1;
+    let pol_err = WavefrontDispatchPolicy {
+        min_work_quantum: 1,
+        ..WavefrontDispatchPolicy::default()
+    };
     let plan_zero = WavefrontTiled2DPlan {
         symbol: "zed_wf_zero_cov".to_owned(),
         schedule: plan_wavefront_hyperplane(&[1, 1], &[&[1, 0], &[0, 1], &[1, 1]]).expect("s0"),
