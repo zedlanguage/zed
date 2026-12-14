@@ -341,29 +341,18 @@ pub(super) fn check_theta(
         let sub = &mut summaries[body.index()];
         let leaked_c = std::mem::take(&mut sub.consumed_outer);
         let leaked_r = std::mem::take(&mut sub.returned_outer);
+        let mut rec = |spec_idx, kind, tok| {
+            ctx.record(violations, spec_idx, kind, site.rid, site.nid, tok);
+        };
         for tok in leaked_c.into_iter().chain(leaked_r) {
             if let Some(spec_idx) = ctx.spec_of(tok) {
-                ctx.record(
-                    violations,
-                    spec_idx,
-                    ConsumeViolationKind::LeakedInLoop,
-                    site.rid,
-                    site.nid,
-                    tok,
-                );
+                rec(spec_idx, ConsumeViolationKind::LeakedInLoop, tok);
             }
         }
         if let Some(&cond_v) = breg.results.first()
             && let Some(spec_idx) = ctx.spec_of(cond_v)
         {
-            ctx.record(
-                violations,
-                spec_idx,
-                ConsumeViolationKind::LeakedInLoop,
-                site.rid,
-                site.nid,
-                cond_v,
-            );
+            rec(spec_idx, ConsumeViolationKind::LeakedInLoop, cond_v);
         }
         let sub = &summaries[body.index()];
         for (i, &fv) in fwd.iter().enumerate() {
@@ -371,40 +360,23 @@ pub(super) fn check_theta(
             let back_val = breg.results.get(1 + i).copied();
             let back_spec = back_val.and_then(|rv| ctx.spec_of(rv));
             if in_spec != back_spec {
-                if let Some(spec_idx) = in_spec {
-                    ctx.record(
-                        violations,
-                        spec_idx,
-                        ConsumeViolationKind::LeakedInLoop,
-                        site.rid,
-                        site.nid,
-                        fv,
-                    );
+                if let Some(s) = in_spec {
+                    rec(s, ConsumeViolationKind::LeakedInLoop, fv);
                 }
-                if let Some(spec_idx) = back_spec {
-                    ctx.record(
-                        violations,
-                        spec_idx,
+                if let Some(s) = back_spec {
+                    rec(
+                        s,
                         ConsumeViolationKind::LeakedInLoop,
-                        site.rid,
-                        site.nid,
                         back_val.unwrap_or(fv),
                     );
                 }
             }
-            if let Some(spec_idx) = in_spec
+            if let Some(s) = in_spec
                 && ((!sub.consumed_params.contains(&i) && !sub.returned_params.contains(&i))
-                    || (back_spec == Some(spec_idx)
-                        && outs.get(i).and_then(|&ov| ctx.spec_of(ov)) != Some(spec_idx)))
+                    || (back_spec == Some(s)
+                        && outs.get(i).and_then(|&ov| ctx.spec_of(ov)) != Some(s)))
             {
-                ctx.record(
-                    violations,
-                    spec_idx,
-                    ConsumeViolationKind::UnconsumedAtExit,
-                    site.rid,
-                    site.nid,
-                    fv,
-                );
+                rec(s, ConsumeViolationKind::UnconsumedAtExit, fv);
             }
         }
     }

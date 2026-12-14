@@ -458,17 +458,15 @@ fn build_theta_cmp_pred(
         }
         return BoolPred::Unknown;
     }
-    let (lm_v, rm_v) = (
-        ensure_var_for_value(frame, lhs),
-        ensure_var_for_value(frame, rhs),
-    );
-    build_theta_order_ineqs(op, lm_v, rm_v, arena).map_or(
-        BoolPred::Unknown,
-        |(true_ineq, false_ineq)| BoolPred::Cmp {
+    let lm_v = ensure_var_for_value(frame, lhs);
+    let rm_v = ensure_var_for_value(frame, rhs);
+    match build_theta_order_ineqs(op, lm_v, rm_v, arena) {
+        Some((true_ineq, false_ineq)) => BoolPred::Cmp {
             true_ineq,
             false_ineq,
         },
-    )
+        None => BoolPred::Unknown,
+    }
 }
 
 fn expand_theta_gamma(

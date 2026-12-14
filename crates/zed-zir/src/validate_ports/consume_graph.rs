@@ -449,11 +449,10 @@ pub(super) fn check_port_sync_consume(
 ) {
     let sync_op = crate::port_ops::port_sync_op_code(ctx.m, ins);
     for (arg_idx, &v) in ins.iter().enumerate() {
-        let Some(s) = ctx.spec_of(v) else {
-            continue;
-        };
+        let Some(s) = ctx.spec_of(v) else { continue };
+        let cv = canon_val(ctx.m, v);
         if arg_idx == 3 && sync_op.is_some_and(crate::port_ops::is_store_txn_consumer) {
-            if !consumed.insert(canon_val(ctx.m, v)) {
+            if !consumed.insert(cv) {
                 ctx.record(
                     violations,
                     s,
@@ -463,10 +462,8 @@ pub(super) fn check_port_sync_consume(
                     v,
                 );
             }
-            continue;
-        }
-        if arg_idx == 3 && sync_op.is_some_and(crate::port_ops::is_store_txn_borrower) {
-            if consumed.contains(&canon_val(ctx.m, v)) {
+        } else if arg_idx == 3 && sync_op.is_some_and(crate::port_ops::is_store_txn_borrower) {
+            if consumed.contains(&cv) {
                 ctx.record(
                     violations,
                     s,
@@ -476,16 +473,16 @@ pub(super) fn check_port_sync_consume(
                     v,
                 );
             }
-            continue;
+        } else {
+            ctx.record(
+                violations,
+                s,
+                ConsumeViolationKind::PackedIntoPrimitive,
+                rid,
+                nid,
+                v,
+            );
         }
-        ctx.record(
-            violations,
-            s,
-            ConsumeViolationKind::PackedIntoPrimitive,
-            rid,
-            nid,
-            v,
-        );
     }
 }
 
