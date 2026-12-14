@@ -116,10 +116,7 @@ fn collect_theta_mod_sites(
         return Vec::new();
     };
     let (mut inv_map, mut iv_map) = (FastHashMap::default(), FastHashMap::default());
-    for (slot, &bp) in params.iter().enumerate() {
-        let (Some(&init_v), Some(&next_v)) = (t_ins.get(slot), results.get(1 + slot)) else {
-            continue;
-        };
+    for ((&bp, &init_v), &next_v) in params.iter().zip(&t_ins).zip(results.iter().skip(1)) {
         if peel_load_param(module, next_v) == bp {
             inv_map.insert(bp, init_v);
         } else if module

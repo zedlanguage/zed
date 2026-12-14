@@ -303,7 +303,10 @@ fn wave_o23_negative_controls_traps_deps_crypto_and_float() -> Res {
     assert_eq!(exec_wrap_mod_sum(&k_mod, 0, 0, 0), Ok(0));
     let trap_src = format!(
         "{LOOPS_ZED_LIBRARY}\n\
-         main() -> (int, int) = (loops_prog(4, 0, 0) else #divByZero -> -77, loops_prog(0, 0, 0) else #divByZero -> -88);\n"
+         main() -> (int, int) = (\
+           loops_prog(4, 0, 0) else #divByZero -> -77, \
+           loops_prog(0, 0, 0) else #divByZero -> -88\
+         );\n"
     );
     let oc = OracleConfig::default();
     let rep = verify_differential_with_mode("o23_trap", &trap_src, &oc, SyntaxMode::DotAssign)?;

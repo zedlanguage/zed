@@ -20,6 +20,10 @@ mod util;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cov_a;
+#[cfg(test)]
+mod tests_cov_b;
 
 use zed_num::Int;
 use zed_span::Span;

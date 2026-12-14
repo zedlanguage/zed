@@ -24,9 +24,9 @@ use crate::wave_o8_util::compute_region_preorder_and_crypto;
 
 use super::signs::peel_load_param;
 use super::util::{
-    can_materialize_outer, check_inner_reduction, collect_external_values, collect_subtree_regions,
-    emit_guarded_hoisted_theta, emit_zero_const, materialize_outer_val, region_subtree_is_pure,
-    region_subtree_may_trap, sole_used_slot,
+    MatScope, can_materialize_outer, check_inner_reduction, collect_external_values,
+    collect_subtree_regions, emit_guarded_hoisted_theta, emit_zero_const, materialize_outer_val,
+    region_subtree_is_pure, region_subtree_may_trap, sole_used_slot,
 };
 use super::{
     LoopEmit, LoopNestOptConfig, LoopNestOptReport, finish_reassociated_slot, node_output_facts,
@@ -66,17 +66,32 @@ struct OuterScope<'a> {
     subtree: &'a FastHashSet<RegionId>,
     inv_map: &'a FastHashMap<ValueId, ValueId>,
     init_map: &'a FastHashMap<ValueId, ValueId>,
+    empty_fwd: FastHashMap<ValueId, ValueId>,
 }
 
 impl OuterScope<'_> {
-    fn mat_inv(
-        &self,
-        m: &mut ZirModule,
-        b: &mut RewriteBatch,
-        memo: &mut FastHashMap<ValueId, ValueId>,
-        v: ValueId,
-    ) -> ValueId {
-        materialize_outer_val(m, b, (self.ctx, self.subtree), self.inv_map, memo, v)
+    fn inv_mat<'s>(
+        &'s self,
+        site_region: RegionId,
+        fwd_map: &'s FastHashMap<ValueId, ValueId>,
+    ) -> MatScope<'s> {
+        MatScope {
+            ctx: self.ctx,
+            site_region,
+            subtree: self.subtree,
+            fwd_map,
+            map: self.inv_map,
+        }
+    }
+
+    fn init_mat(&self) -> MatScope<'_> {
+        MatScope {
+            ctx: self.ctx,
+            site_region: self.ctx.2,
+            subtree: self.subtree,
+            fwd_map: &self.empty_fwd,
+            map: self.init_map,
+        }
     }
 }
 
@@ -154,15 +169,13 @@ fn hoist_in_outer(
         return;
     };
     let (mut inv_map, mut init_map) = (FastHashMap::default(), FastHashMap::default());
-    for (slot, &bp) in params.iter().enumerate() {
-        if let Some(&iv) = outer_ins.get(slot) {
-            init_map.insert(bp, iv);
-            if results
-                .get(1 + slot)
-                .is_some_and(|&nv| peel_load_param(module, nv) == bp)
-            {
-                inv_map.insert(bp, iv);
-            }
+    for (slot, (&bp, &iv)) in params.iter().zip(&outer_ins).enumerate() {
+        init_map.insert(bp, iv);
+        if results
+            .get(1 + slot)
+            .is_some_and(|&nv| peel_load_param(module, nv) == bp)
+        {
+            inv_map.insert(bp, iv);
         }
     }
     let subtree = collect_subtree_regions(module, outer_body);
@@ -171,6 +184,7 @@ fn hoist_in_outer(
         subtree: &subtree,
         inv_map: &inv_map,
         init_map: &init_map,
+        empty_fwd: FastHashMap::default(),
     };
     let cands: Vec<HoistKind> = body_nodes
         .into_iter()
@@ -203,10 +217,15 @@ fn match_candidate(
     approx: bool,
 ) -> Option<HoistKind> {
     match module.nodes.get(nid)?.kind {
-        NodeKind::Theta { body } => {
-            let empty = FastHashMap::default();
-            match_direct(module, idx, sc, (sc.ctx.2, nid, body), &empty, None, approx)
-        }
+        NodeKind::Theta { body } => match_direct(
+            module,
+            idx,
+            sc,
+            (sc.ctx.2, nid, body),
+            &sc.empty_fwd,
+            None,
+            approx,
+        ),
         NodeKind::Gamma { branches } => match_while(module, idx, sc, nid, branches, approx)
             .or_else(|| match_guarded_outer(module, idx, sc, nid, branches, approx)),
         _ => None,
@@ -228,12 +247,8 @@ fn match_direct(
     );
     let acc_slot = sole_used_slot(idx, t_outs)?;
     check_inner_reduction(module, inner_body, acc_slot, approx)?;
-    let map_f = |v: ValueId| {
-        let pv = peel_load_param(module, v);
-        fwd_map.get(&pv).copied().unwrap_or(pv)
-    };
-    let chk =
-        |v: ValueId| can_materialize_outer(module, (sc.ctx.2, sc.subtree), sc.inv_map, map_f(v));
+    let ms = sc.inv_mat(site_region, fwd_map);
+    let chk = |v: ValueId| can_materialize_outer(module, &ms, v);
     let ins_ok = t_ins
         .iter()
         .enumerate()
@@ -298,7 +313,8 @@ fn match_while(
         return None;
     }
     check_inner_reduction(module, inner_body, acc_slot, approx)?;
-    let chk = |v: ValueId| can_materialize_outer(module, (sc.ctx.2, sc.subtree), sc.inv_map, v);
+    let ms = sc.inv_mat(sc.ctx.2, &sc.empty_fwd);
+    let chk = |v: ValueId| can_materialize_outer(module, &ms, v);
     let ext_ok = [br_zero, br_run]
         .into_iter()
         .all(|r| collect_external_values(module, r).into_iter().all(chk));
@@ -336,7 +352,8 @@ fn match_guarded_outer(
         return None;
     };
     let (&sel, fwd) = module.node_inputs(gamma_nid)?.split_first()?;
-    if !can_materialize_outer(module, (sc.ctx.2, sc.subtree), sc.init_map, sel) {
+    let init_ms = sc.init_mat();
+    if !can_materialize_outer(module, &init_ms, sel) {
         return None;
     }
     for (br, run_on_true) in [(br_t, true), (br_f, false)] {
@@ -373,14 +390,10 @@ fn emit_direct_hoist(
     let (parent_rid, outer_nid, _) = sc.ctx;
     let sp = module.node_span(outer_nid).unwrap_or_else(Span::synthetic);
     let sum_f = module.edge_fact(d.acc_out).cloned().unwrap_or_default();
-    let map_f = |m: &ZirModule, v: ValueId| {
-        let pv = peel_load_param(m, v);
-        d.fwd_map.get(&pv).copied().unwrap_or(pv)
-    };
+    let ms = sc.inv_mat(d.site_region, &d.fwd_map);
     let mut ext_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     for ext in collect_external_values(module, d.inner_body) {
-        let mapped = map_f(module, ext);
-        ext_map.insert(ext, sc.mat_inv(module, batch, memo, mapped));
+        ext_map.insert(ext, materialize_outer_val(module, batch, &ms, memo, ext));
     }
     let t_ins = module.node_inputs(d.theta_nid).unwrap_or(&[]).to_vec();
     let t_ofacts = node_output_facts(module, d.theta_nid);
@@ -391,8 +404,7 @@ fn emit_direct_hoist(
             if k == d.acc_slot {
                 v
             } else {
-                let mv = map_f(module, v);
-                sc.mat_inv(module, batch, memo, mv)
+                materialize_outer_val(module, batch, &ms, memo, v)
             }
         })
         .collect();
@@ -409,10 +421,11 @@ fn emit_direct_hoist(
             RegionKind::ThetaBody,
             &ext_map,
         );
+        let init_ms = sc.init_mat();
         emit_guarded_hoisted_theta(
             module,
             batch,
-            (sc.ctx, sc.subtree, sc.init_map),
+            &init_ms,
             g,
             (hb, d.acc_slot, &mut m_ins, &t_ofacts, &sum_f),
         )
@@ -447,20 +460,27 @@ fn emit_while_hoist(
         .edge_fact(w.acc_out)
         .map(|f| f.ty.clone())
         .unwrap_or_default();
+    let ms = sc.inv_mat(outer_body, &sc.empty_fwd);
     let mut ext_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     for root in [w.br_zero, w.br_run] {
         for ext in collect_external_values(module, root) {
-            ext_map.insert(ext, sc.mat_inv(module, batch, memo, ext));
+            ext_map.insert(ext, materialize_outer_val(module, batch, &ms, memo, ext));
         }
     }
     let z_init = emit_zero_const(module, batch, (parent_rid, Some(outer_nid)), &sum_ty, sp);
     let mut g_ins = Vec::with_capacity(1 + w.fwd.len());
-    g_ins.push(sc.mat_inv(module, batch, memo, w.enter_pred));
+    g_ins.push(materialize_outer_val(
+        module,
+        batch,
+        &ms,
+        memo,
+        w.enter_pred,
+    ));
     for (k, &fv) in w.fwd.iter().enumerate() {
         g_ins.push(if k == w.fwd_acc_idx {
             z_init
         } else {
-            sc.mat_inv(module, batch, memo, fv)
+            materialize_outer_val(module, batch, &ms, memo, fv)
         });
     }
     let g_ofacts = node_output_facts(module, w.gamma_nid);

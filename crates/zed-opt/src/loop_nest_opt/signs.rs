@@ -169,34 +169,37 @@ fn propagate_node_signs(
     non_neg: &mut [bool],
     pos: &mut [bool],
 ) {
-    let Some(node) = module.nodes.get(nid) else {
-        return;
-    };
-    let ins = module.node_inputs(nid).unwrap_or(&[]);
-    let outs = module.node_outputs(nid).unwrap_or(&[]);
-    match node.kind {
-        NodeKind::Const(cid) => {
-            if let (Some(&o), Some(ConstVal::Int(n))) = (outs.first(), module.const_val(cid)) {
-                non_neg[o.index()] |= !n.is_negative();
-                pos[o.index()] |= n.is_positive();
+    for node in module.nodes.get(nid).as_slice() {
+        let ins = module.node_inputs(nid).unwrap_or(&[]);
+        let outs = module.node_outputs(nid).unwrap_or(&[]);
+        match node.kind {
+            NodeKind::Const(cid) => {
+                if let (Some(&o), Some(ConstVal::Int(n))) = (outs.first(), module.const_val(cid)) {
+                    non_neg[o.index()] |= !n.is_negative();
+                    pos[o.index()] |= n.is_positive();
+                }
             }
-        }
-        NodeKind::LoadParam { index } => {
-            if let (Some(&o), Some(&p)) = (
-                outs.first(),
-                module
-                    .regions
-                    .get(rid)
-                    .and_then(|r| r.params.get(index as usize)),
-            ) {
-                non_neg[o.index()] |= non_neg[p.index()];
-                pos[o.index()] |= pos[p.index()];
+            NodeKind::LoadParam { index } => {
+                if let (Some(&o), Some(&p)) = (
+                    outs.first(),
+                    module
+                        .regions
+                        .get(rid)
+                        .and_then(|r| r.params.get(index as usize)),
+                ) {
+                    non_neg[o.index()] |= non_neg[p.index()];
+                    pos[o.index()] |= pos[p.index()];
+                }
             }
+            NodeKind::Prim(op) => propagate_prim_signs(module, op, ins, outs, non_neg, pos),
+            NodeKind::Gamma { branches } => {
+                propagate_gamma_signs(module, branches, ins, non_neg, pos);
+            }
+            NodeKind::Theta { body } => {
+                propagate_theta_signs(module, body, ins, outs, non_neg, pos);
+            }
+            _ => {}
         }
-        NodeKind::Prim(op) => propagate_prim_signs(module, op, ins, outs, non_neg, pos),
-        NodeKind::Gamma { branches } => propagate_gamma_signs(module, branches, ins, non_neg, pos),
-        NodeKind::Theta { body } => propagate_theta_signs(module, body, ins, outs, non_neg, pos),
-        _ => {}
     }
 }
 
@@ -301,23 +304,27 @@ fn propagate_theta_signs(
     non_neg: &mut [bool],
     pos: &mut [bool],
 ) {
-    let Some(breg) = module.regions.get(body) else {
-        return;
-    };
-    for (slot, &bp) in breg.params.iter().enumerate() {
-        let (Some(&init_v), Some(&next_v)) = (ins.get(slot), breg.results.get(1 + slot)) else {
-            continue;
-        };
-        let next_peeled = peel_load_param(module, next_v);
-        if next_peeled == bp {
-            non_neg[bp.index()] |= non_neg[init_v.index()];
-            pos[bp.index()] |= pos[init_v.index()];
-        } else if non_neg[init_v.index()] && is_non_neg_step_of(module, body, bp, next_v, non_neg) {
-            non_neg[bp.index()] = true;
-        }
-        if let Some(&out_v) = outs.get(slot) {
-            non_neg[out_v.index()] |= non_neg[bp.index()] && (next_peeled == bp);
-            pos[out_v.index()] |= pos[bp.index()] && (next_peeled == bp);
+    for breg in module.regions.get(body).as_slice() {
+        for (slot, ((&bp, &init_v), &next_v)) in breg
+            .params
+            .iter()
+            .zip(ins)
+            .zip(breg.results.iter().skip(1))
+            .enumerate()
+        {
+            let next_peeled = peel_load_param(module, next_v);
+            if next_peeled == bp {
+                non_neg[bp.index()] |= non_neg[init_v.index()];
+                pos[bp.index()] |= pos[init_v.index()];
+            } else if non_neg[init_v.index()]
+                && is_non_neg_step_of(module, body, bp, next_v, non_neg)
+            {
+                non_neg[bp.index()] = true;
+            }
+            if let Some(&out_v) = outs.get(slot) {
+                non_neg[out_v.index()] |= non_neg[bp.index()] && (next_peeled == bp);
+                pos[out_v.index()] |= pos[bp.index()] && (next_peeled == bp);
+            }
         }
     }
 }

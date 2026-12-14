@@ -487,33 +487,3 @@ pub(crate) fn invoke_simd_jit_6(
         entry(in0, in1, out0, out1, arg0, arg1)
     }
 }
-
-/// Lifetime-bound finalized 6-register JIT kernel entrypoint address (`Send + Sync`).
-#[derive(Clone, Copy)]
-pub(crate) struct ValidatedJitAddr6<'a> {
-    pub(crate) addr: usize,
-    pub(crate) _life: std::marker::PhantomData<&'a ()>,
-}
-
-/// Invokes a borrow-checked finalized 6-register JIT kernel across worker threads.
-pub(crate) fn invoke_simd_jit_6_addr(
-    token: ValidatedJitAddr6<'_>,
-    in0: *const u8,
-    in1: *const u8,
-    out0: *mut u8,
-    out1: *mut u8,
-    arg0: i64,
-    arg1: i64,
-) -> i64 {
-    #[expect(
-        unsafe_code,
-        reason = "ValidatedJitAddr6 borrows a finalized JITModule lowered via init_simd_sig"
-    )]
-    // SAFETY: `token` is bound to a live finalized `JITModule` with 6-register C-ABI signature
-    // and caller-validated disjoint slice bounds.
-    unsafe {
-        let entry: extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64 =
-            std::mem::transmute(token.addr);
-        entry(in0, in1, out0, out1, arg0, arg1)
-    }
-}

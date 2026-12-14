@@ -1,6 +1,8 @@
 //! Exhaustive unit tests for [`super`] (`iv_mod_sr`, `nested_licm`, `par_vec_plan`,
 //! `signs`, `util`).
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 
 use zed_intern::Interner;
@@ -21,27 +23,27 @@ use super::{
     optimize_loop_nests_with_config, plan_loop_nest_par_vec, strength_reduce_unit_stride_mods,
 };
 
-type Res = Result<(), Box<dyn Error>>;
-type ZRes<T> = Result<T, ZirError>;
-type R = RegionId;
-type V = ValueId;
-type EF = EdgeFact;
+pub(super) type Res = Result<(), Box<dyn Error>>;
+pub(super) type ZRes<T> = Result<T, ZirError>;
+pub(super) type R = RegionId;
+pub(super) type V = ValueId;
+pub(super) type EF = EdgeFact;
 
-struct Tb {
-    b: ModuleBuilder,
-    i: Interner,
-    sp: Span,
+pub(super) struct Tb {
+    pub(super) b: ModuleBuilder,
+    pub(super) i: Interner,
+    pub(super) sp: Span,
 }
 
 impl Tb {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             b: ModuleBuilder::new(),
             i: Interner::new(),
             sp: Span::synthetic(),
         }
     }
-    fn entry(&mut self, nm: &str, fs: &[EF]) -> ZRes<(R, Vec<V>)> {
+    pub(super) fn entry(&mut self, nm: &str, fs: &[EF]) -> ZRes<(R, Vec<V>)> {
         let specs: Vec<ParamSpec> = fs.iter().cloned().map(ps).collect();
         let (fid, r, pv) = self
             .b
@@ -49,32 +51,32 @@ impl Tb {
         self.b.set_entry(fid);
         Ok((r, pv))
     }
-    fn ci(&mut self, r: R, v: i64) -> ZRes<V> {
+    pub(super) fn ci(&mut self, r: R, v: i64) -> ZRes<V> {
         Ok(self
             .b
             .emit_const(r, ConstVal::Int(Int::from(v)), dom_iv(v, v), self.sp)?
             .1)
     }
-    fn pi(&mut self, r: R, op: PrimOp, ins: &[V]) -> ZRes<V> {
+    pub(super) fn pi(&mut self, r: R, op: PrimOp, ins: &[V]) -> ZRes<V> {
         Ok(self.b.emit_prim(r, op, ins, f_int(), self.sp)?.1)
     }
-    fn pb(&mut self, r: R, op: PrimOp, ins: &[V]) -> ZRes<V> {
+    pub(super) fn pb(&mut self, r: R, op: PrimOp, ins: &[V]) -> ZRes<V> {
         Ok(self.b.emit_prim(r, op, ins, f_bool(), self.sp)?.1)
     }
-    fn pf(&mut self, r: R, op: PrimOp, ins: &[V], f: EF) -> ZRes<V> {
+    pub(super) fn pf(&mut self, r: R, op: PrimOp, ins: &[V], f: EF) -> ZRes<V> {
         Ok(self.b.emit_prim(r, op, ins, f, self.sp)?.1)
     }
-    fn reg(&mut self, k: RegionKind, fs: &[EF]) -> ZRes<(R, Vec<V>)> {
+    pub(super) fn reg(&mut self, k: RegionKind, fs: &[EF]) -> ZRes<(R, Vec<V>)> {
         let specs: Vec<ParamSpec> = fs.iter().cloned().map(ps).collect();
         self.b.create_region(k, &specs)
     }
-    fn th(&mut self, r: R, b: R, ins: &[V], f: &[EF]) -> ZRes<Vec<V>> {
+    pub(super) fn th(&mut self, r: R, b: R, ins: &[V], f: &[EF]) -> ZRes<Vec<V>> {
         Ok(self.b.emit_theta(r, b, ins, f, self.sp)?.1)
     }
-    fn gm(&mut self, r: R, s: V, fw: &[V], br: &[R], f: &[EF]) -> ZRes<Vec<V>> {
+    pub(super) fn gm(&mut self, r: R, s: V, fw: &[V], br: &[R], f: &[EF]) -> ZRes<Vec<V>> {
         Ok(self.b.emit_gamma(r, s, fw, br, f, self.sp)?.1)
     }
-    fn eh1(&mut self, r: R, eb: R, at: &str, eh: R, ins: &[V], f: EF) -> ZRes<V> {
+    pub(super) fn eh1(&mut self, r: R, eb: R, at: &str, eh: R, ins: &[V], f: EF) -> ZRes<V> {
         let arms = [ElseArm {
             atom: self.i.intern(at),
             handler: eh,
@@ -84,7 +86,7 @@ impl Tb {
             .emit_else_handle(r, eb, &arms, None, ins, &[f], self.sp)?
             .1[0])
     }
-    fn close_iv(&mut self, b: R, iv: V, st: i64, lim: V, tail: &[V]) -> ZRes<()> {
+    pub(super) fn close_iv(&mut self, b: R, iv: V, st: i64, lim: V, tail: &[V]) -> ZRes<()> {
         let s = self.ci(b, st)?;
         let iv_n = self.pi(b, PrimOp::Add, &[iv, s])?;
         let cont = self.pb(b, PrimOp::Lt, &[iv_n, lim])?;
@@ -92,7 +94,7 @@ impl Tb {
         res.extend_from_slice(tail);
         self.b.set_region_results(b, &res)
     }
-    fn loop1<F>(&mut self, par: R, iv0: i64, lim: V, init: V, sf: EF, f: F) -> ZRes<V>
+    pub(super) fn loop1<F>(&mut self, par: R, iv0: i64, lim: V, init: V, sf: EF, f: F) -> ZRes<V>
     where
         F: FnOnce(&mut Self, R, V, V) -> ZRes<V>,
     {
@@ -105,28 +107,28 @@ impl Tb {
     }
 }
 
-fn f_int() -> EF {
+pub(super) fn f_int() -> EF {
     EF::typed(ZirType::Int)
 }
-fn f_bool() -> EF {
+pub(super) fn f_bool() -> EF {
     EF::typed(ZirType::Bool)
 }
-fn f_unit() -> EF {
+pub(super) fn f_unit() -> EF {
     EF::typed(ZirType::Unit)
 }
-fn f_arr_i() -> EF {
+pub(super) fn f_arr_i() -> EF {
     EF::typed(ZirType::Array(Box::new(ZirType::Int)))
 }
-fn ps(fact: EF) -> ParamSpec {
+pub(super) fn ps(fact: EF) -> ParamSpec {
     ParamSpec { name: None, fact }
 }
-fn dom_iv(lo: i64, hi: i64) -> EF {
+pub(super) fn dom_iv(lo: i64, hi: i64) -> EF {
     EF::typed(ZirType::Int).with_domain(DomainSummary::from_interval(IntInterval::closed(
         Int::from(lo),
         Int::from(hi),
     )))
 }
-fn count_in_thetas(m: &ZirModule, pred: impl Fn(NodeKind) -> bool) -> usize {
+pub(super) fn count_in_thetas(m: &ZirModule, pred: impl Fn(NodeKind) -> bool) -> usize {
     m.regions
         .as_slice()
         .iter()
@@ -135,20 +137,20 @@ fn count_in_thetas(m: &ZirModule, pred: impl Fn(NodeKind) -> bool) -> usize {
         .filter(|&&n| m.nodes.get(n).is_some_and(|nd| pred(nd.kind)))
         .count()
 }
-fn n_nested_thetas(m: &ZirModule) -> usize {
+pub(super) fn n_nested_thetas(m: &ZirModule) -> usize {
     count_in_thetas(m, |k| matches!(k, NodeKind::Theta { .. }))
 }
-fn n_inner_mods(m: &ZirModule) -> usize {
+pub(super) fn n_inner_mods(m: &ZirModule) -> usize {
     count_in_thetas(m, |k| k == NodeKind::Prim(PrimOp::Mod))
 }
-fn has_plan(ps: &[ThetaLoopPlanEntry], p: LoopParVecPlan) -> bool {
+pub(super) fn has_plan(ps: &[ThetaLoopPlanEntry], p: LoopParVecPlan) -> bool {
     ps.iter().any(|e| e.plan == p)
 }
-fn has_rej(ps: &[ThetaLoopPlanEntry], reason: ParVecRejectReason) -> bool {
+pub(super) fn has_rej(ps: &[ThetaLoopPlanEntry], reason: ParVecRejectReason) -> bool {
     has_plan(ps, LoopParVecPlan::Rejected { reason })
 }
 
-fn add_mod_loop(t: &mut Tb, par: R, args: [V; 3], base: Option<V>, mf: EF) -> ZRes<V> {
+pub(super) fn add_mod_loop(t: &mut Tb, par: R, args: [V; 3], base: Option<V>, mf: EF) -> ZRes<V> {
     let [init_acc, n_val, u_val] = args;
     let pfacts = [dom_iv(0, 10_000), mf.clone(), f_int()];
     let (ib, ip) = t.reg(RegionKind::ThetaBody, &pfacts)?;

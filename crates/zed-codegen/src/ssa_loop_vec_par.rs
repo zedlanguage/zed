@@ -21,9 +21,7 @@ use zed_rt::{HeartbeatScheduler, SplitResult, WAVEFRONT_MIN_WORK_QUANTUM};
 
 use crate::simd::ir_vec::init_simd_sig;
 use crate::ssa_loop_vec_par_ir::build_kernel_ir;
-use crate::{
-    CodegenError, OptLevel, ValidatedJitAddr6, host_isa, host_isa_pic, invoke_simd_jit_6_addr,
-};
+use crate::{CodegenError, JitEntry6, OptLevel, host_isa, host_isa_pic, invoke_simd_jit_6};
 
 /// Exact integer SIMD lane width family (`I64X2` or `I32X4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,6 +112,18 @@ impl fmt::Display for LoopDivByZero {
 
 impl std::error::Error for LoopDivByZero {}
 
+#[derive(Clone, Copy)]
+struct ValidatedJitAddr6<'a> {
+    addr: usize,
+    _life: PhantomData<&'a ()>,
+}
+
+impl JitEntry6 for ValidatedJitAddr6<'_> {
+    fn entry_ptr(&self) -> *const u8 {
+        self.addr as *const u8
+    }
+}
+
 /// Finalized native Cranelift JIT SIMD loop kernel.
 pub struct CompiledLoopVecParKernel {
     _jit: JITModule,
@@ -192,15 +202,10 @@ fn eval_wrap_mod_token(
     n: i64,
     u: i64,
 ) -> Result<i64, LoopDivByZero> {
-    if n <= 0 {
-        return Ok(0);
-    }
-    if u <= 0 {
-        return Err(LoopDivByZero);
-    }
-    let mut state = [base.rem_euclid(u), 0i64];
-    let sum = invoke_simd_jit_6_addr(
-        tok,
+    let rem0 = if u > 0 { base.rem_euclid(u) } else { 0 };
+    let mut state = [rem0, 0i64];
+    let sum = invoke_simd_jit_6(
+        &tok,
         std::ptr::null(),
         std::ptr::null(),
         state.as_mut_ptr().cast::<u8>(),
@@ -311,8 +316,8 @@ pub fn exec_data_parallel_mul_add_i64(
     }
     let tok = kernel.token();
     let run_leaf = |(bs, cs, ds, os): (&[i64], &[i64], &[i64], &mut [i64])| {
-        let _ = invoke_simd_jit_6_addr(
-            tok,
+        let _ = invoke_simd_jit_6(
+            &tok,
             bs.as_ptr().cast::<u8>(),
             cs.as_ptr().cast::<u8>(),
             ds.as_ptr().cast_mut().cast::<u8>(),
@@ -366,8 +371,8 @@ pub fn exec_array_add_scalar_i64(
     }
     let tok = kernel.token();
     let run_leaf = |chunk: &mut [i64]| {
-        let _ = invoke_simd_jit_6_addr(
-            tok,
+        let _ = invoke_simd_jit_6(
+            &tok,
             std::ptr::null(),
             std::ptr::null(),
             chunk.as_mut_ptr().cast::<u8>(),
@@ -413,8 +418,8 @@ pub fn exec_dot_product_i64(kernel: &CompiledLoopVecParKernel, b: &[i64], c: &[i
     if len == 0 {
         return 0;
     }
-    invoke_simd_jit_6_addr(
-        kernel.token(),
+    invoke_simd_jit_6(
+        &kernel.token(),
         b.as_ptr().cast::<u8>(),
         c.as_ptr().cast::<u8>(),
         std::ptr::null_mut(),
@@ -423,3 +428,7 @@ pub fn exec_dot_product_i64(kernel: &CompiledLoopVecParKernel, b: &[i64], c: &[i
         0,
     )
 }
+
+#[cfg(test)]
+#[path = "ssa_loop_vec_par_tests.rs"]
+mod tests;

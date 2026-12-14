@@ -151,10 +151,7 @@ fn classify_theta(
         );
     };
     let (mut iv_params, mut mutated_slots) = (FastHashSet::default(), Vec::new());
-    for (slot, &bp) in breg.params.iter().enumerate() {
-        let Some(&next_v) = breg.results.get(1 + slot) else {
-            continue;
-        };
+    for (&bp, &next_v) in breg.params.iter().zip(breg.results.iter().skip(1)) {
         if peel_load_param(module, next_v) == bp {
             continue;
         }
@@ -165,7 +162,7 @@ fn classify_theta(
         {
             iv_params.insert(bp);
         } else if !is_trivial_slot(module, bp, next_v) {
-            mutated_slots.push(slot);
+            mutated_slots.push((bp, next_v));
         }
     }
     if iv_params.is_empty() {
@@ -177,8 +174,8 @@ fn classify_theta(
             ParVecRejectReason::ImpureOrUnsupportedControl,
         );
     }
-    if mutated_slots.len() == 1
-        && let Some(res) = try_data_parallel(module, body_rid, &iv_params, mutated_slots[0], cfg)
+    if let &[(arr_p, arr_next)] = mutated_slots.as_slice()
+        && let Some(res) = try_data_parallel(module, body_rid, &iv_params, (arr_p, arr_next), cfg)
     {
         return res;
     }
@@ -189,14 +186,9 @@ fn try_data_parallel(
     module: &ZirModule,
     body_rid: RegionId,
     iv_params: &FastHashSet<ValueId>,
-    arr_slot: usize,
+    (arr_p, arr_next): (ValueId, ValueId),
     cfg: &LoopNestOptConfig,
 ) -> Option<(SimdElemKind, LoopParVecPlan)> {
-    let breg = module.regions.get(body_rid)?;
-    let (arr_p, arr_next) = (
-        *breg.params.get(arr_slot)?,
-        *breg.results.get(1 + arr_slot)?,
-    );
     let elem = elem_kind_of_type(array_elem_type(&module.edge_fact(arr_p)?.ty)?);
     let Some(upd) = match_disjoint_update(module, body_rid, arr_p, arr_next, iv_params) else {
         return Some(rej(elem, ParVecRejectReason::CrossIterationDependence));
@@ -288,48 +280,46 @@ fn reads_are_local(
     iv_set.insert(iv_param);
     let mut stack = vec![body_rid];
     while let Some(rid) = stack.pop() {
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        for &nid in &reg.nodes {
-            let Some(node) = module.nodes.get(nid) else {
-                continue;
-            };
-            if let NodeKind::LoadParam { index } = node.kind {
-                if let (Some(&p), Some(&out)) = (
-                    reg.params.get(index as usize),
-                    module.node_outputs(nid).and_then(|o| o.first()),
-                ) {
-                    if arr_set.contains(&p) {
-                        arr_set.insert(out);
+        for reg in module.regions.get(rid).as_slice() {
+            for &nid in &reg.nodes {
+                for node in module.nodes.get(nid).as_slice() {
+                    if let NodeKind::LoadParam { index } = node.kind {
+                        if let (Some(&p), Some(&out)) = (
+                            reg.params.get(index as usize),
+                            module.node_outputs(nid).and_then(|o| o.first()),
+                        ) {
+                            if arr_set.contains(&p) {
+                                arr_set.insert(out);
+                            }
+                            if iv_set.contains(&p) {
+                                iv_set.insert(out);
+                            }
+                        }
+                        continue;
                     }
-                    if iv_set.contains(&p) {
-                        iv_set.insert(out);
+                    propagate_aliases(module, nid, node.kind, &mut arr_set, &mut iv_set);
+                    push_owned_child_regions(module, node.kind, &mut stack);
+                    if nid == write_nid || node.kind == NodeKind::Return {
+                        continue;
+                    }
+                    let ins = module.node_inputs(nid).unwrap_or(&[]);
+                    if !ins.iter().any(|v| arr_set.contains(v)) {
+                        continue;
+                    }
+                    match node.kind {
+                        NodeKind::ElseHandle { .. } | NodeKind::Gamma { .. } => {}
+                        NodeKind::Prim(PrimOp::ArrayLen) if !is_push => {}
+                        NodeKind::Prim(PrimOp::ArrayGet) if !is_push => {
+                            let Some(&[a, idx]) = module.node_inputs(nid) else {
+                                return false;
+                            };
+                            if !arr_set.contains(&a) || !iv_set.contains(&idx) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
                     }
                 }
-                continue;
-            }
-            propagate_aliases(module, nid, node.kind, &mut arr_set, &mut iv_set);
-            push_owned_child_regions(module, node.kind, &mut stack);
-            if nid == write_nid || node.kind == NodeKind::Return {
-                continue;
-            }
-            let ins = module.node_inputs(nid).unwrap_or(&[]);
-            if !ins.iter().any(|v| arr_set.contains(v)) {
-                continue;
-            }
-            match node.kind {
-                NodeKind::ElseHandle { .. } | NodeKind::Gamma { .. } => {}
-                NodeKind::Prim(PrimOp::ArrayLen) if !is_push => {}
-                NodeKind::Prim(PrimOp::ArrayGet) if !is_push => {
-                    let Some(&[a, idx]) = module.node_inputs(nid) else {
-                        return false;
-                    };
-                    if !arr_set.contains(&a) || !iv_set.contains(&idx) {
-                        return false;
-                    }
-                }
-                _ => return false,
             }
         }
     }
@@ -339,20 +329,11 @@ fn reads_are_local(
 fn classify_simd_reduction(
     module: &ZirModule,
     body_rid: RegionId,
-    mutated_slots: &[usize],
+    mutated_slots: &[(ValueId, ValueId)],
     cfg: &LoopNestOptConfig,
 ) -> (SimdElemKind, LoopParVecPlan) {
-    let Some(breg) = module.regions.get(body_rid) else {
-        return rej(
-            SimdElemKind::I64,
-            ParVecRejectReason::ImpureOrUnsupportedControl,
-        );
-    };
     let (mut acc_cand, mut has_wrap_rem) = (None, false);
-    for &slot in mutated_slots {
-        let (Some(&bp), Some(&next_v)) = (breg.params.get(slot), breg.results.get(1 + slot)) else {
-            continue;
-        };
+    for &(bp, next_v) in mutated_slots {
         if is_wrap_rem_slot(module, body_rid, bp, next_v) {
             has_wrap_rem = true;
             continue;

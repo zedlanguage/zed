@@ -4,7 +4,8 @@
 //! Mirrors: crates/zed-opt/src/loop_nest_opt/nested_licm.rs
 //! Mirrors: crates/zed-opt/src/loop_nest_opt/par_vec_plan.rs
 //! Mirrors: crates/zed-opt/src/loop_nest_opt/signs.rs, crates/zed-opt/src/loop_nest_opt/util.rs
-//! Mirrors: crates/zed-opt/src/loop_nest_opt/tests.rs
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/tests.rs, crates/zed-opt/src/loop_nest_opt/tests_cov_a.rs
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/tests_cov_b.rs
 //!
 //! ## Invariants
 //! - Unit-stride `Mod(base + j, u)` requires `j_0 >= 0`, `j' = j + 1`, `base >= 0`, and invariant `u`.

@@ -92,33 +92,38 @@ pub(super) fn region_subtree_is_pure(module: &ZirModule, root: RegionId) -> bool
     true
 }
 
+fn type_has_atom(ty: &ZirType) -> bool {
+    match ty {
+        ZirType::Atom(_) => true,
+        ZirType::Union(arms) => arms.iter().any(|a| matches!(a, ZirType::Atom(_))),
+        _ => false,
+    }
+}
+
 pub(super) fn region_subtree_may_trap(module: &ZirModule, root: RegionId) -> bool {
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        for &nid in &reg.nodes {
-            let Some(node) = module.nodes.get(nid) else {
-                continue;
-            };
-            if matches!(
-                node.kind,
-                NodeKind::Prim(PrimOp::Div | PrimOp::Mod | PrimOp::ArrayGet | PrimOp::MapGet)
-            ) {
-                return true;
+        for reg in module.regions.get(rid).as_slice() {
+            for &nid in &reg.nodes {
+                for node in module.nodes.get(nid).as_slice() {
+                    if matches!(
+                        node.kind,
+                        NodeKind::Prim(
+                            PrimOp::Div | PrimOp::Mod | PrimOp::ArrayGet | PrimOp::MapGet
+                        )
+                    ) {
+                        return true;
+                    }
+                    let outs = module.node_outputs(nid).unwrap_or(&[]);
+                    if outs
+                        .iter()
+                        .any(|&ov| module.edge_fact(ov).is_some_and(|f| type_has_atom(&f.ty)))
+                    {
+                        return true;
+                    }
+                    push_owned_child_regions(module, node.kind, &mut stack);
+                }
             }
-            let has_atom = module.node_outputs(nid).unwrap_or(&[]).iter().any(|&ov| {
-                module.edge_fact(ov).is_some_and(|f| match &f.ty {
-                    ZirType::Atom(_) => true,
-                    ZirType::Union(arms) => arms.iter().any(|a| matches!(a, ZirType::Atom(_))),
-                    _ => false,
-                })
-            });
-            if has_atom {
-                return true;
-            }
-            push_owned_child_regions(module, node.kind, &mut stack);
         }
     }
     false
@@ -144,22 +149,21 @@ pub(super) fn collect_external_values(module: &ZirModule, root: RegionId) -> Vec
     let sub = collect_subtree_regions(module, root);
     let (mut seen, mut out) = (FastHashSet::default(), Vec::new());
     for &rid in &sub {
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        let vals = reg
-            .nodes
-            .iter()
-            .flat_map(|&n| module.node_inputs(n).unwrap_or(&[]).iter().copied())
-            .chain(reg.results.iter().copied());
-        for v in vals {
-            if module
-                .values
-                .get(v)
-                .is_some_and(|d| !sub.contains(&d.region))
-                && seen.insert(v)
-            {
-                out.push(v);
+        for reg in module.regions.get(rid).as_slice() {
+            let vals = reg
+                .nodes
+                .iter()
+                .flat_map(|&n| module.node_inputs(n).unwrap_or(&[]).iter().copied())
+                .chain(reg.results.iter().copied());
+            for v in vals {
+                if module
+                    .values
+                    .get(v)
+                    .is_some_and(|d| !sub.contains(&d.region))
+                    && seen.insert(v)
+                {
+                    out.push(v);
+                }
             }
         }
     }
@@ -214,30 +218,43 @@ const fn is_pure_hoist_prim(op: PrimOp) -> bool {
     )
 }
 
-pub(super) fn can_materialize_outer(
-    module: &ZirModule,
-    (outer_body, subtree): (RegionId, &FastHashSet<RegionId>),
-    map: &FastHashMap<ValueId, ValueId>,
-    root: ValueId,
-) -> bool {
+pub(super) struct MatScope<'a> {
+    pub(super) ctx: (RegionId, NodeId, RegionId),
+    pub(super) site_region: RegionId,
+    pub(super) subtree: &'a FastHashSet<RegionId>,
+    pub(super) fwd_map: &'a FastHashMap<ValueId, ValueId>,
+    pub(super) map: &'a FastHashMap<ValueId, ValueId>,
+}
+
+fn peel_site(module: &ZirModule, fwd_map: &FastHashMap<ValueId, ValueId>, v: ValueId) -> ValueId {
+    let pv = peel_load_param(module, v);
+    fwd_map
+        .get(&pv)
+        .map_or(pv, |&fv| peel_load_param(module, fv))
+}
+
+pub(super) fn can_materialize_outer(module: &ZirModule, sc: &MatScope<'_>, root: ValueId) -> bool {
     let (mut stack, mut seen) = (vec![root], FastHashSet::default());
     while let Some(v) = stack.pop() {
-        let pv = peel_load_param(module, v);
-        if !seen.insert(pv) || map.contains_key(&pv) {
+        let pv = peel_site(module, sc.fwd_map, v);
+        if !seen.insert(pv) || sc.map.contains_key(&pv) {
             continue;
         }
         let Some(def) = module.values.get(pv) else {
             return false;
         };
-        if !subtree.contains(&def.region) {
+        if !sc.subtree.contains(&def.region) {
             continue;
         }
-        if def.region != outer_body {
+        if def.region != sc.ctx.2 && def.region != sc.site_region {
             return false;
         }
         let ValueOrigin::NodeOutput { node, index: 0 } = def.origin else {
             return false;
         };
+        if module.edge_fact(pv).is_some_and(|f| type_has_atom(&f.ty)) {
+            return false;
+        }
         match module.nodes.get(node).map(|n| n.kind) {
             Some(NodeKind::Const(_)) => {}
             Some(NodeKind::Prim(op)) if is_pure_hoist_prim(op) => {
@@ -252,30 +269,31 @@ pub(super) fn can_materialize_outer(
 pub(super) fn materialize_outer_val(
     module: &mut ZirModule,
     batch: &mut RewriteBatch,
-    (ctx, subtree): ((RegionId, NodeId, RegionId), &FastHashSet<RegionId>),
-    map: &FastHashMap<ValueId, ValueId>,
+    sc: &MatScope<'_>,
     memo: &mut FastHashMap<ValueId, ValueId>,
     vid: ValueId,
 ) -> ValueId {
-    let pv = peel_load_param(module, vid);
-    if let Some(&v) = memo.get(&pv).or_else(|| map.get(&pv)) {
+    let pv = peel_site(module, sc.fwd_map, vid);
+    if let Some(&v) = memo.get(&pv).or_else(|| sc.map.get(&pv)) {
         return v;
     }
-    let Some(def) = module.values.get(pv).copied() else {
-        return pv;
-    };
-    if !subtree.contains(&def.region) || def.region != ctx.2 {
-        return pv;
-    }
-    let ValueOrigin::NodeOutput { node, .. } = def.origin else {
+    let Some(node) = module.values.get(pv).and_then(|def| {
+        let ok = sc.subtree.contains(&def.region)
+            && (def.region == sc.ctx.2 || def.region == sc.site_region);
+        match (ok, def.origin) {
+            (true, ValueOrigin::NodeOutput { node, .. }) => Some(node),
+            _ => None,
+        }
+    }) else {
         return pv;
     };
     let sp = module.node_span(node).unwrap_or_else(Span::synthetic);
     let fact = module.edge_fact(pv).cloned().unwrap_or_default();
+    let (pr, anc) = (sc.ctx.0, Some(sc.ctx.1));
     let out = match module.nodes.get(node).map(|n| n.kind) {
         Some(NodeKind::Const(cid)) => {
             let cv = module.const_val(cid).cloned().unwrap_or(ConstVal::Unit);
-            batch.emit_const(module, ctx.0, Some(ctx.1), cv, fact, sp).1
+            batch.emit_const(module, pr, anc, cv, fact, sp).1
         }
         Some(NodeKind::Prim(op)) => {
             let ins: Vec<ValueId> = module
@@ -283,11 +301,9 @@ pub(super) fn materialize_outer_val(
                 .unwrap_or(&[])
                 .to_vec()
                 .into_iter()
-                .map(|iv| materialize_outer_val(module, batch, (ctx, subtree), map, memo, iv))
+                .map(|iv| materialize_outer_val(module, batch, sc, memo, iv))
                 .collect();
-            batch
-                .emit_prim(module, ctx.0, Some(ctx.1), op, &ins, fact, sp)
-                .1
+            batch.emit_prim(module, pr, anc, op, &ins, fact, sp).1
         }
         _ => pv,
     };
@@ -437,12 +453,6 @@ pub(super) fn check_inner_reduction(
     (!other_uses).then_some(())
 }
 
-pub(super) type GuardedHoistCtx<'a> = (
-    (RegionId, NodeId, RegionId),
-    &'a FastHashSet<RegionId>,
-    &'a FastHashMap<ValueId, ValueId>,
-);
-
 pub(super) type GuardedHoistSpec<'a> = (
     RegionId,
     usize,
@@ -454,14 +464,14 @@ pub(super) type GuardedHoistSpec<'a> = (
 pub(super) fn emit_guarded_hoisted_theta(
     module: &mut ZirModule,
     batch: &mut RewriteBatch,
-    (ctx, subtree, init_map): GuardedHoistCtx<'_>,
+    init_sc: &MatScope<'_>,
     (gsel, run_t): (ValueId, bool),
     (hb, acc_slot, m_ins, t_ofacts, sum_f): GuardedHoistSpec<'_>,
 ) -> ValueId {
-    let (parent_rid, outer_nid, _) = ctx;
+    let (parent_rid, outer_nid, _) = init_sc.ctx;
     let sp = module.node_span(outer_nid).unwrap_or_else(Span::synthetic);
     let mut im = FastHashMap::default();
-    let p0 = materialize_outer_val(module, batch, (ctx, subtree), init_map, &mut im, gsel);
+    let p0 = materialize_outer_val(module, batch, init_sc, &mut im, gsel);
     let (br_skip, _) = batch.create_region(module, zed_zir::RegionKind::GammaBranch, &[]);
     let z_skip = emit_zero_const(module, batch, (br_skip, None), &sum_f.ty, sp);
     set_region_results(module, br_skip, vec![z_skip]);
