@@ -397,7 +397,7 @@ mod tests {
         configure_isolated_pgroup(&mut quick);
         if let Ok(child) = quick.spawn() {
             let pid = child.id() as c_int;
-            let st = stop_pgroup_and_reap(pid, KillPolicy::Kill);
+            let st = stop_pgroup_and_reap(pid, KillPolicy::ImmediateKill);
             assert!(!matches!(st, ProcStatus::Ok));
             let _ = std::mem::ManuallyDrop::new(child);
         }
