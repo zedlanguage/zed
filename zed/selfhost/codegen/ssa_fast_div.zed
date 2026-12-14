@@ -113,10 +113,18 @@ emit_i64_mul_const_ir(f: IrFunc, x: int, c: int) -> (IrFunc, int) = if c == 0 {
   }
 } else { ir_emit1(f, "imul_imm", #i64, [x], c, "") };
 
-/// Emits division-free Euclidean `a div d` for compile-time constant `d` (`d > 0` or `d == -1`).
+/// Emits division-free Euclidean `a div d` for compile-time constant `d` (`d > 0`, `d <= -2` including
+/// `i64::MIN`, or `d == -1` when `i64::MIN / -1` is already guarded or elided).
 emit_const_euclid_div_ir(f: IrFunc, a: int, d: int) -> #none | #some((IrFunc, int)) = if d == 1 {
   #some((f, a))
-} else if d == -1 { #some(ir_emit1(f, "ineg", #i64, [a], 0, "")) } else if d < 2 { #none } else {
+} else if d == -1 { #some(ir_emit1(f, "ineg", #i64, [a], 0, "")) } else if d == -9223372036854775807 - 1 {
+  #some(ir_emit1(f, "ushr_imm", #i64, [a], 63, ""))
+} else if d <= -2 {
+  match emit_const_euclid_div_ir(f, a, -d) {
+    #none -> #none,
+    #some((f1, q_pos)) -> #some(ir_emit1(f1, "ineg", #i64, [q_pos], 0, "")),
+  }
+} else if d < 2 { #none } else {
   match pow2_exp(d) {
     #some(k) -> #some(ir_emit1(f, "sshr_imm", #i64, [a], k, "")),
     #none -> match compute_euclid_magic(d) {

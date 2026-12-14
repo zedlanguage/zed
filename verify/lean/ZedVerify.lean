@@ -6901,6 +6901,79 @@ info: 'ZedVerify.Z3OptPass5.stride_shl_positive' depends on axioms: [propext, Cl
 #guard_msgs in
 #print axioms stride_shl_positive
 
+/-- Exact 1-instruction Euclidean division by `i64::MIN` (`-2^63`). -/
+theorem zed_euclid_div_i64_min (a : Int)
+    (hlo : -(2 ^ 63 : Int) ≤ a) (hhi : a < 2 ^ 63) :
+    Int.ediv a (-(2 ^ 63 : Int)) = if a < 0 then 1 else 0 := by
+  have hneg : Int.ediv a (-(2 ^ 63 : Int)) = -(Int.ediv a (2 ^ 63 : Int)) :=
+    Int.ediv_neg a (2 ^ 63 : Int)
+  have hdm : Int.emod a (2 ^ 63 : Int) + (2 ^ 63 : Int) * Int.ediv a (2 ^ 63 : Int) = a :=
+    Int.emod_add_mul_ediv a (2 ^ 63 : Int)
+  have hmod0 : 0 ≤ Int.emod a (2 ^ 63 : Int) := Int.emod_nonneg a (by omega)
+  have hmod1 : Int.emod a (2 ^ 63 : Int) < (2 ^ 63 : Int) :=
+    Int.emod_lt_of_pos a (by omega)
+  rw [hneg]
+  by_cases ha : a < 0
+  · simp only [ha, ↓reduceIte]
+    omega
+  · simp only [ha, ↓reduceIte]
+    omega
+
+/-- Exact negation law for Euclidean division by negative divisors `d ≤ -2` (`d ≠ i64::MIN`). -/
+theorem zed_euclid_div_neg_const (a d : Int)
+    (_hd : 2 ≤ d) :
+    Int.ediv a (-d) = -(Int.ediv a d) := by
+  exact Int.ediv_neg a d
+
+/-- Overflow-freedom of `-Int.ediv a d` within signed 64-bit bounds for `d ≥ 2`. -/
+theorem zed_euclid_div_neg_const_in_i64 (a d : Int)
+    (hlo : -(2 ^ 63 : Int) ≤ a) (hhi : a < 2 ^ 63) (hd : 2 ≤ d) :
+    -(2 ^ 63 : Int) ≤ -(Int.ediv a d) ∧ -(Int.ediv a d) < 2 ^ 63 := by
+  have hd_pos : 0 < d := by omega
+  have hdm : Int.emod a d + d * Int.ediv a d = a := Int.emod_add_mul_ediv a d
+  have hmod0 : 0 ≤ Int.emod a d := Int.emod_nonneg a (by omega)
+  have hmod1 : Int.emod a d < d := Int.emod_lt_of_pos a hd_pos
+  have hhi_q : Int.ediv a d < 2 ^ 62 := by
+    by_cases hlt : Int.ediv a d < 2 ^ 62
+    · exact hlt
+    · have hq : (2 ^ 62 : Int) ≤ Int.ediv a d := by omega
+      have h1 : d * (2 ^ 62 : Int) ≤ d * Int.ediv a d :=
+        Int.mul_le_mul_of_nonneg_left hq (by omega)
+      have h2 : (2 : Int) * (2 ^ 62 : Int) ≤ d * (2 ^ 62 : Int) :=
+        Int.mul_le_mul_of_nonneg_right hd (by omega)
+      omega
+  have hlo_q : -(2 ^ 62 : Int) ≤ Int.ediv a d := by
+    by_cases hge : -(2 ^ 62 : Int) ≤ Int.ediv a d
+    · exact hge
+    · have hq : Int.ediv a d + 1 ≤ -(2 ^ 62 : Int) := by omega
+      have h1 : d * (Int.ediv a d + 1) ≤ d * (-(2 ^ 62 : Int)) :=
+        Int.mul_le_mul_of_nonneg_left hq (by omega)
+      have h2 : (2 : Int) * (2 ^ 62 : Int) ≤ d * (2 ^ 62 : Int) :=
+        Int.mul_le_mul_of_nonneg_right hd (by omega)
+      have hneg : d * (-(2 ^ 62 : Int)) = -(d * (2 ^ 62 : Int)) := Int.mul_neg _ _
+      have hdist : d * (Int.ediv a d + 1) = d * Int.ediv a d + d := by
+        rw [Int.mul_add, Int.mul_one]
+      omega
+  omega
+
+/--
+info: 'ZedVerify.Z3OptPass5.zed_euclid_div_i64_min' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms zed_euclid_div_i64_min
+
+/--
+info: 'ZedVerify.Z3OptPass5.zed_euclid_div_neg_const' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms zed_euclid_div_neg_const
+
+/--
+info: 'ZedVerify.Z3OptPass5.zed_euclid_div_neg_const_in_i64' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms zed_euclid_div_neg_const_in_i64
+
 end Z3OptPass5
 
 end ZedVerify

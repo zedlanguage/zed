@@ -132,7 +132,12 @@ pub(crate) fn emit_i64_mul_const<M: Module>(
 }
 
 /// Emits division-free Euclidean `a div d` for compile-time constant `d`
-/// (`d > 0`, or `d == -1` when `i64::MIN / -1` is already guarded or elided).
+/// (`d > 0`, `d <= -2` including `i64::MIN`, or `d == -1` when `i64::MIN / -1`
+/// is already guarded or elided).
+///
+/// Z3-proved Pass 5 identities across all `a ∈ [i64::MIN, i64::MAX]`:
+/// - `d == i64::MIN` (`-2^63`): `a.div_euclid(i64::MIN) == (a >>>_u 63)` (1 instruction).
+/// - `d <= -2` (`d != i64::MIN`): `a.div_euclid(d) == -a.div_euclid(-d)` (zero overflow).
 pub(crate) fn emit_const_euclid_div<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     a: Value,
@@ -144,6 +149,13 @@ pub(crate) fn emit_const_euclid_div<M: Module>(
     }
     if d == -1 {
         return Some(fl.builder.ins().ineg(a));
+    }
+    if d == i64::MIN {
+        return Some(fl.builder.ins().ushr_imm_u(a, 63));
+    }
+    if d <= -2 {
+        let q_pos = emit_const_euclid_div(fl, a, d.wrapping_neg(), a_nonneg)?;
+        return Some(fl.builder.ins().ineg(q_pos));
     }
     if d < 2 {
         return None;
@@ -236,7 +248,9 @@ pub(crate) fn try_emit_i64_const_rhs<M: Module>(
     let c = resolve_const_i64(fl, rhs_vid)?;
     let a_nonneg = inputs.first().is_some_and(|&v| resolve_nonneg_i64(fl, v));
     match op {
-        PrimOp::Div if c > 0 => emit_const_euclid_div(fl, a, c, a_nonneg).map(SsaVal::I64),
+        PrimOp::Div if c > 0 || c <= -2 => {
+            emit_const_euclid_div(fl, a, c, a_nonneg).map(SsaVal::I64)
+        }
         PrimOp::Mod if c > 0 => emit_const_euclid_mod_pos(fl, a, c, a_nonneg).map(SsaVal::I64),
         PrimOp::Add | PrimOp::Sub | PrimOp::Mul if elide_overflow => {
             let b = fl.builder.ins().iconst(types::I64, c);
@@ -321,5 +335,163 @@ mod tests {
         assert!(compute_euclid_magic(2).is_none());
         assert!(compute_euclid_magic(256).is_none());
         assert!(compute_euclid_magic(-3).is_none());
+    }
+
+    #[test]
+    fn fast_div_negative_const_divisors_exact_across_all_boundaries() {
+        let candidates: &[i64] = &[
+            i64::MIN,
+            i64::MIN + 1,
+            i64::MIN + 2,
+            -1024,
+            -15,
+            -8,
+            -7,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            7,
+            8,
+            15,
+            1024,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        // d == i64::MIN -> ushr(a, 63)
+        for &a in candidates {
+            let q = (a.cast_unsigned() >> 63).cast_signed();
+            assert_eq!(q, a.div_euclid(i64::MIN), "i64::MIN mismatch for a={a}");
+        }
+        // d == -(2^k) -> -(a >>_s k)
+        for k in [1u32, 2, 3, 7, 16, 62] {
+            let d = -(1i64 << k);
+            for &a in candidates {
+                let q = (a >> k).wrapping_neg();
+                assert_eq!(q, a.div_euclid(d), "neg pow2 mismatch for a={a}, d={d}");
+            }
+        }
+        // d <= -3 non-pow2 -> -eval_magic_div(a, m, s)
+        for &d in &[-3i64, -5, -7, -10, -255, -((1i64 << 62) - 1), -i64::MAX] {
+            let (m, s) = compute_euclid_magic(-d).expect("pos magic");
+            for &a in candidates {
+                let q = eval_magic_div(a, m, s).wrapping_neg();
+                assert_eq!(q, a.div_euclid(d), "neg magic mismatch for a={a}, d={d}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_div_and_arith_lowering_covers_nonneg_mul_and_sub_paths() {
+        use crate::{AtomTable, JitConfig, JitModule, OptLevel};
+        use zed_intern::Interner;
+        use zed_num::Int;
+        use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+        use zed_span::Span;
+        use zed_zir::{
+            ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, PrimOp,
+            ZirType, plan_module_rc,
+        };
+
+        let mut interner = Interner::new();
+        let sp = Span::synthetic();
+        let mut mb = ModuleBuilder::new();
+        let int_range = |lo: i64, hi: i64| {
+            EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+                IntInterval::closed(Int::from(lo), Int::from(hi)),
+            ))
+        };
+        let u_fact = int_range(0, 100_000);
+        let s_fact = int_range(-1_000, 1_000);
+        let wide_fact = int_range(-100_000_000, 100_000_000);
+        let fname = interner.intern("cov_fast_div_arith");
+        let (_, r, params) = mb
+            .begin_function(
+                fname,
+                &[
+                    ParamSpec {
+                        name: Some(interner.intern("u")),
+                        fact: u_fact,
+                    },
+                    ParamSpec {
+                        name: Some(interner.intern("x")),
+                        fact: s_fact.clone(),
+                    },
+                    ParamSpec {
+                        name: Some(interner.intern("y")),
+                        fact: s_fact,
+                    },
+                    ParamSpec {
+                        name: Some(interner.intern("b")),
+                        fact: int_range(0, 1),
+                    },
+                ],
+                true,
+                sp,
+            )
+            .expect("begin_function");
+        let (u, x, y, b) = (params[0], params[1], params[2], params[3]);
+        let c = |mb: &mut ModuleBuilder, v: i64| {
+            mb.emit_const(r, ConstVal::Int(v.into()), int_range(v, v), sp)
+                .expect("const")
+                .1
+        };
+        let [c0, c1, cm1, c3, cm7, c11, cmin] =
+            [0, 1, -1, 3, -7, 11, i64::MIN].map(|v| c(&mut mb, v));
+        let c5 = mb
+            .emit_const(r, ConstVal::Int(5.into()), EdgeFact::default(), sp)
+            .expect("c5")
+            .1;
+        let mut p_op = |op: PrimOp, a, b| {
+            mb.emit_prim(r, op, &[a, b], wide_fact.clone(), sp)
+                .expect("prim")
+                .1
+        };
+        let terms = [
+            p_op(PrimOp::Div, u, c3),
+            p_op(PrimOp::Div, u, cm7),
+            p_op(PrimOp::Sub, x, y),
+            p_op(PrimOp::Mul, x, y),
+            p_op(PrimOp::Mul, x, c0),
+            p_op(PrimOp::Mul, x, c1),
+            p_op(PrimOp::Mul, x, cm1),
+            p_op(PrimOp::Mul, x, c11),
+            p_op(PrimOp::Mul, b, cmin),
+            p_op(PrimOp::Add, x, c5),
+            p_op(PrimOp::Sub, x, c5),
+        ];
+        let acc = terms
+            .into_iter()
+            .reduce(|a, v| p_op(PrimOp::Add, a, v))
+            .expect("acc");
+        mb.set_region_results(r, &[acc]).expect("results");
+        let module = mb.finish();
+        let rc_plan = plan_module_rc(&module).expect("rc");
+        let jit = JitModule::compile(
+            &module,
+            &rc_plan,
+            JitConfig {
+                atoms: AtomTable::default(),
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+            },
+        )
+        .expect("jit compile");
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let (au, ax, ay, ab) = (
+            OwnedWord::int(700),
+            OwnedWord::int(17),
+            OwnedWord::int(-9),
+            OwnedWord::int(0),
+        );
+        let out = jit
+            .call_by_name_owned(fname, &mut ctx, &[&au, &ax, &ay, &ab])
+            .expect("jit call");
+        // 700/3=233, 700.div_euclid(-7)=-100, (17-(-9))=26, 17*(-9)=-153,
+        // 0 + 17 + (-17) + 187 + 22 + 12 = 221 => 233 - 100 + 26 - 153 + 221 = 227.
+        assert_eq!(out.as_int(), Some(227));
+        ctx.heap.release(out).expect("release");
+        assert_eq!(ctx.heap.live_objects(), 0);
     }
 }
