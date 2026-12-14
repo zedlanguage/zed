@@ -356,8 +356,76 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
         source: None,
     });
     assert_eq!(inline_small_leaf_calls(&mut m_ddg).calls_inlined, 0);
-    // Cover callee_fid == caller_fid skip inside collect_inline_sites directly.
+    // Cover callee_fid == caller_fid skip, non-matching special-func loops, Gamma in leaf,
+    // MAX_LEAF_INLINE_NODES overflow, and invalid callee_def/callee_reg guards.
     let self_costs = vec![Some(1usize); m2.funcs.len()];
     let _ = collect_inline_sites(&m2, &self_costs);
+    let (mut m_sp, lf_sp, mf_sp) = build_leaf(false, false)?;
+    m_sp.tier_variants.push(TierVariantEntry {
+        base_func: FuncId(99),
+        tier_idx: 0,
+        variant_func: FuncId(98),
+    });
+    m_sp.linalg_tags.push(ZirLinalgTag {
+        func: FuncId(99),
+        op: ZirLinalgOp::MatmulDense {
+            m: None,
+            k: None,
+            n: None,
+            swizzle: None,
+        },
+        layout: None,
+        dim_mismatch_atom: Interner::new().intern("e"),
+        singular_atom: Interner::new().intern("e"),
+    });
+    m_sp.ad_sites.push(ZirAdSite {
+        func: FuncId(99),
+        primal_func: FuncId(98),
+        kind: ZirAdKind::Jvp,
+        axis: 0,
+        use_reals: false,
+        kinks_zero: false,
+        checkpoints: None,
+        steps: None,
+        lowered: true,
+    });
+    assert!(leaf_inline_cost(&m_sp, lf_sp).is_some());
+    // Cover total_nodes > MAX_LEAF_INLINE_NODES return None.
+    let lb_sp = m_sp.funcs.get(lf_sp).unwrap().body;
+    let n0 = m_sp.regions.get(lb_sp).unwrap().nodes[0];
+    for _ in 0..30 {
+        m_sp.regions.get_mut(lb_sp).unwrap().nodes.push(n0);
+    }
+    assert!(leaf_inline_cost(&m_sp, lf_sp).is_none());
+    // Cover Gamma inside leaf_inline_cost + variant_func match (base_func != fid).
+    let (mut m_gm, lf_gm, mf_gm) = build_leaf(false, false)?;
+    m_gm.tier_variants.push(TierVariantEntry {
+        base_func: mf_gm,
+        tier_idx: 1,
+        variant_func: lf_gm,
+    });
+    assert!(leaf_inline_cost(&m_gm, lf_gm).is_none());
+    m_gm.tier_variants.clear();
+    let lb_gm = m_gm.funcs.get(lf_gm).unwrap().body;
+    let br_start = m_gm.region_pool.len() as u32;
+    m_gm.region_pool.push(lb_gm);
+    let gnid = m_gm.nodes.push(zed_zir::ZirNode {
+        kind: NodeKind::Gamma {
+            branches: zed_zir::IdSpan {
+                start: br_start,
+                len: 1,
+            },
+        },
+        inputs: zed_zir::IdSpan { start: 0, len: 0 },
+        outputs: zed_zir::IdSpan { start: 0, len: 0 },
+        span: sp(),
+    });
+    m_gm.regions.get_mut(lb_gm).unwrap().nodes.push(gnid);
+    // Cyclic Gamma hits MAX_LEAF_INLINE_NODES after traversing NodeKind::Gamma branch!
+    assert!(leaf_inline_cost(&m_gm, lf_gm).is_none());
+    // Cover collect_inline_sites callee_reg None guard directly.
+    m_gm.funcs.get_mut(lf_gm).unwrap().body = RegionId(999);
+    let _ = collect_inline_sites(&m_gm, &[Some(1), Some(1)]);
+    let _ = mf_sp;
     Ok(())
 }
