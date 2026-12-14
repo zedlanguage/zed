@@ -144,7 +144,11 @@ pub(crate) fn emit_record_get_fast<M: Module>(
 ) -> SsaVal {
     let rec_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (rt, rp) = box_to_word(&mut fl.builder, rec_val);
-    if !prefer_inline_fast_path(fl) {
+    if !prefer_inline_fast_path(fl)
+        || inputs
+            .first()
+            .is_some_and(|&v| is_ct_rc_scope(fl.mctx.zir, v))
+    {
         let (st, sp) = emit_record_get_slow(fl, rt, rp, field_id, dismantle_take);
         return unbox_owned_word(fl, out_repr, st, sp);
     }
@@ -202,7 +206,11 @@ pub(crate) fn emit_record_with_fast<M: Module>(
     let new_val = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (bt, bp) = box_to_word(&mut fl.builder, base_val);
     let (vt, vp) = box_to_word(&mut fl.builder, new_val);
-    if !prefer_inline_fast_path(fl) {
+    if !prefer_inline_fast_path(fl)
+        || inputs
+            .first()
+            .is_some_and(|&v| is_ct_rc_scope(fl.mctx.zir, v))
+    {
         let (st, sp) = emit_record_with_slow(fl, bt, bp, field_id, vt, vp);
         return unbox_owned_word(fl, out_repr, st, sp);
     }
@@ -250,10 +258,10 @@ fn is_ct_rc_scope(zir: &ZirModule, vid: ValueId) -> bool {
                 .node_inputs(nid)
                 .and_then(|ins| ins.first().copied())
                 .is_some_and(|sv| {
-                    zed_zir::decode_test_interval_set_value(zir, sv)
-                        .map_or(zed_zir::type_test_spec_bytes(zir, sv).is_none(), |spec| {
-                            spec.constant_time
-                        })
+                    zed_zir::decode_test_interval_set_value(zir, sv).map_or_else(
+                        || zed_zir::type_test_spec_bytes(zir, sv).is_none(),
+                        |spec| spec.constant_time,
+                    )
                 })
         })
     })
