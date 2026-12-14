@@ -8,11 +8,16 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use zed_rt::abi::zed_rt_export_invoke;
+use zed_rt::pair_slab::{NICHED_PAIR_NODE_BYTES, NichedPairNode};
 use zed_rt::word::{CANON_NAN_BITS, tag};
-use zed_rt::{ExportInvokeArg, RcHeader, RtContext, RtHeap, Word, rc_is_atomic};
+use zed_rt::{
+    ExportInvokeArg, RC_ATOMIC_BIT, RC_COUNT_MASK, RcHeader, RtContext, RtError, RtHeap, Word,
+    rc_count_of, rc_is_atomic,
+};
 
 const RC_FRAME_IMMORTAL: u64 = u64::MAX;
 
@@ -351,4 +356,135 @@ fn bug2_export_invoke_canonicalizes_nan_and_accepts_valid_scalars_and_empty_str(
     };
     assert_eq!(rc_ok, 0);
     assert_eq!(out_word, Word::int(valid_args.len() as i64));
+}
+
+#[test]
+fn bug3_niched_pair_atomic_rc_saturation_cas_contention_and_guards() {
+    let mut heap = RtHeap::new();
+    for sent in [0u64, 1, 3, 7] {
+        assert_eq!(heap.inc_rc_niched_pair(sent), Ok(()));
+        assert_eq!(heap.dec_rc_niched_pair(sent), Ok(()));
+        assert_eq!(
+            heap.niched_pair_get(sent, 0),
+            Err(RtError::NotHeapPtr { tag: 0 })
+        );
+    }
+
+    let raw = heap.alloc_niched_pair(0, 0).expect("alloc niched pair");
+    let ptr = ptr::with_exposed_provenance_mut::<NichedPairNode>(raw as usize);
+    // SAFETY: `ptr` points to a live `NichedPairNode` owned by `heap`.
+    unsafe {
+        let rc_ref = &(*ptr).refcount;
+        let below_limit = RC_ATOMIC_BIT | (RC_COUNT_MASK - 2);
+        let at_limit = RC_ATOMIC_BIT | (RC_COUNT_MASK - 1);
+        rc_ref.store(below_limit, Ordering::Relaxed);
+        assert_eq!(heap.inc_rc_niched_pair(raw), Ok(()));
+        assert_eq!(rc_ref.load(Ordering::Relaxed), at_limit);
+        // Repeated increments at `RC_COUNT_MASK - 1` must fail closed without entering
+        // `RC_FRAME_IMMORTAL` (`u64::MAX`) or wrapping `refcount` to zero (`BUG-3`).
+        assert_eq!(
+            heap.inc_rc_niched_pair(raw),
+            Err(RtError::RefCount {
+                reason: "niched pair refcount overflowed",
+            })
+        );
+        assert_eq!(rc_ref.load(Ordering::Relaxed), at_limit);
+
+        rc_ref.store(RC_COUNT_MASK, Ordering::Relaxed);
+        assert!(heap.inc_rc_niched_pair(raw).is_err());
+        rc_ref.store(RC_FRAME_IMMORTAL, Ordering::Relaxed);
+        assert!(heap.inc_rc_niched_pair(raw).is_err());
+        rc_ref.store(RC_ATOMIC_BIT | 1, Ordering::Relaxed);
+    }
+
+    // Exercise `compare_exchange_weak` CAS retry loop under multi-threaded contention.
+    // SAFETY: `ptr` remains live across the scoped workers and only `AtomicU64` `refcount` is shared.
+    let rc_atomic = unsafe { &(*ptr).refcount };
+    let start = Barrier::new(3);
+    let done = AtomicBool::new(false);
+    let worker_adds = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                start.wait();
+                let mut local = 0u64;
+                while !done.load(Ordering::Relaxed) {
+                    rc_atomic.fetch_add(1, Ordering::Relaxed);
+                    local += 1;
+                }
+                worker_adds.fetch_add(local, Ordering::Relaxed);
+            });
+        }
+        start.wait();
+        for _ in 0..8_192u64 {
+            assert_eq!(heap.inc_rc_niched_pair(raw), Ok(()));
+        }
+        done.store(true, Ordering::Release);
+    });
+    let observed = rc_atomic.load(Ordering::Acquire);
+    assert!(rc_is_atomic(observed));
+    assert_eq!(
+        rc_count_of(observed),
+        1 + 8_192 + worker_adds.load(Ordering::Relaxed)
+    );
+
+    // Atomic `rc == 1` (`RC_ATOMIC_BIT | 1`) disables Perceus in-place reuse and drops `raw`.
+    rc_atomic.store(RC_ATOMIC_BIT | 1, Ordering::Relaxed);
+    let fresh = heap.reuse_niched_pair(raw, 1, 3).expect("atomic reuse");
+    assert_eq!(heap.niched_pair_get(fresh, 0), Ok(1));
+    assert_eq!(heap.niched_pair_get(fresh, 1), Ok(3));
+    assert_eq!(
+        heap.niched_pair_get(fresh, 2),
+        Err(RtError::OutOfBounds { index: 2, len: 2 })
+    );
+    assert_eq!(heap.dec_rc_niched_pair(fresh), Ok(()));
+    assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+fn bug3_niched_pair_teardown_reuse_and_oom_error_propagation() {
+    let mut oom = RtHeap::with_memory_limit(0);
+    assert_eq!(
+        oom.alloc_niched_pair(0, 0),
+        Err(RtError::OutOfMemory {
+            bytes: NICHED_PAIR_NODE_BYTES,
+        })
+    );
+    let mut tight = RtHeap::with_memory_limit(NICHED_PAIR_NODE_BYTES as u64);
+    let shared = tight.alloc_niched_pair(0, 0).expect("tight alloc");
+    assert_eq!(tight.inc_rc_niched_pair(shared), Ok(()));
+    assert!(tight.reuse_niched_pair(shared, 0, 0).is_err());
+    assert_eq!(tight.dec_rc_niched_pair(shared), Ok(()));
+    assert_eq!(tight.dec_rc_niched_pair(shared), Ok(()));
+
+    // Dead `old` (`rc == 0`) on `reuse_niched_pair` propagates double-free error on `dec_rc_niched_pair(old)`.
+    {
+        let mut dead_heap = RtHeap::new();
+        let dead_old = dead_heap.alloc_niched_pair(0, 0).expect("dead_old");
+        let dead_ptr = ptr::with_exposed_provenance_mut::<NichedPairNode>(dead_old as usize);
+        // SAFETY: `dead_ptr` is a live `NichedPairNode` on `dead_heap`.
+        unsafe { (*dead_ptr).refcount.store(0, Ordering::Relaxed) };
+        assert!(dead_heap.inc_rc_niched_pair(dead_old).is_err());
+        assert!(dead_heap.dec_rc_niched_pair(dead_old).is_err());
+        assert!(dead_heap.niched_pair_get(dead_old, 0).is_err());
+        assert!(dead_heap.reuse_niched_pair(dead_old, 0, 0).is_err());
+        // SAFETY: Restore `refcount` to 1 for clean reclamation.
+        unsafe { (*dead_ptr).refcount.store(1, Ordering::Relaxed) };
+        assert_eq!(dead_heap.dec_rc_niched_pair(dead_old), Ok(()));
+    }
+
+    let mut heap = RtHeap::new();
+    let sl = heap.alloc_niched_pair(0, 0).expect("sl");
+    let sr = heap.alloc_niched_pair(0, 0).expect("sr");
+    assert_eq!(heap.inc_rc_niched_pair(sl), Ok(()));
+    assert_eq!(heap.inc_rc_niched_pair(sr), Ok(()));
+    let ul = heap.alloc_niched_pair(sl, 0).expect("ul");
+    let ur = heap.alloc_niched_pair(0, sr).expect("ur");
+    let root = heap.alloc_niched_pair(ul, ur).expect("root");
+    let reused = heap.reuse_niched_pair(root, 0, 0).expect("unique reuse");
+    assert_eq!(reused, root);
+    assert_eq!(heap.dec_rc_niched_pair(reused), Ok(()));
+    assert_eq!(heap.dec_rc_niched_pair(sl), Ok(()));
+    assert_eq!(heap.dec_rc_niched_pair(sr), Ok(()));
+    assert_eq!(heap.live_objects(), 0);
 }

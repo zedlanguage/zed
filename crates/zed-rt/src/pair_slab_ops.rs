@@ -256,3 +256,7 @@ mod tests {
         assert_eq!(heap.live_objects(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "pair_slab_ops_tests.rs"]
+mod cov_tests;
