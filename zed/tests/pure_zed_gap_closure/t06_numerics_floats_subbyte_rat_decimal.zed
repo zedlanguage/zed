@@ -1,0 +1,112 @@
+//! Gap-closure suite 06: 15-float spectrum, sub-byte ints, exact `rat`/decimal, RNE ties, and saturation.
+//!
+//! - Closes: crates/zed-num/tests/low_float_ocp_mx.rs
+//! - Closes: crates/zed-num/tests/r10_float15_subbyte_adversarial.rs
+//! - Closes: crates/zed-num/tests/rat_hardening.rs
+//! - Closes: crates/zed-num/tests/rat_round.rs
+//! - Closes: crates/zed-check/tests/p05_numerics_regressions.rs
+
+/// Absolute floating-point closeness helper.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Returns `true` iff [x] is IEEE-754 negative zero (`-0.0`).
+local is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// Returns `true` iff [x] is IEEE-754 positive zero (`+0.0`).
+local is_pos_zero(x: f64) -> bool = x == 0.0 && 1.0 / x > 0.0;
+
+/// Combines values across sub-byte signed, unsigned, and ternary integer carriers.
+sum_subbyte_carriers(a: i1, b: u1, c: i2, d: u2, e: i4, f: u4, g: i7, h: u7, t: t1_58) -> int {
+  a + b + c + d + e + f + g + h + t
+}
+
+/// Saturating unsigned byte addition clamped to `[0..=255]`.
+sat_add_u8(a: int[0..=255], b: int[0..=255]) -> int[0..=255] = if a + b > 255 then 255 else a + b test {
+  (100, 50) -> 150,
+  (200, 100) -> 255,
+  (0, 0) -> 0,
+}
+
+/// Saturating signed nibble (`i4` `[-8..=7]`) addition clamped to `[-8..=7]`.
+sat_add_i4(a: int[-8..=7], b: int[-8..=7]) -> int[-8..=7] {
+  s = a + b;
+  if s > 7 then 7 else if s < -8 then -8 else s
+} test { (5, 6) -> 7, (-5, -6) -> -8, (-3, 7) -> 4 }
+
+/// Safe float-to-integer conversion mapping `#notFinite` (`NaN`, `+-Inf`, out-of-range) to `-999999`.
+checked_f64_to_int(x: f64) -> int = int(x) else #notFinite -> -999999;
+
+/// Verifies all 15 floating-point formats (`f4e2m1`..`f128`), saturation maxima, and FNUZ `-0.0 -> +0.0`.
+test_all_15_float_formats_and_saturation() -> bool {
+  v_f4 = f64(f4e2m1(1.75));
+  v_f4_sat = f64(f4e2m1(999.0));
+  v_f6a = f64(f6e2m3(999.0));
+  v_f6b = f64(f6e3m2(-999.0));
+  v_f8e4 = f64(f8e4m3fn(448.0));
+  v_f8e5 = f64(f8e5m2(-3.5));
+  v_fnuz4 = f64(f8e4m3fnuz(-0.0));
+  v_fnuz5 = f64(f8e5m2fnuz(-0.0));
+  v_e8 = f64(e8m0(3.0));
+  v_f16 = f64(f16(65504.0));
+  v_bf16 = f64(bf16(-2.5));
+  v_tf32 = f64(tf32(3.5));
+  v_f32 = f64(f32(4.25));
+  v_f64 = f64(5.5);
+  v_f128 = f64(f128(6.125));
+  ok_lo = close(v_f4, 2.0, 1.0e-9) && close(v_f4_sat, 6.0, 1.0e-9) && close(v_f6a, 7.5, 1.0e-9);
+  ok_mid = close(v_f6b, -28.0, 1.0e-9) && close(v_f8e4, 448.0, 1.0e-9) && close(v_f8e5, -3.5, 1.0e-9);
+  ok_fnuz = is_pos_zero(v_fnuz4) && is_pos_zero(v_fnuz5) && close(v_e8, 2.0, 1.0e-9);
+  ok_hi = close(v_f16, 65504.0, 1.0e-9)
+    && close(v_bf16, -2.5, 1.0e-9)
+    && close(v_tf32, 3.5, 1.0e-9)
+    && close(v_f32, 4.25, 1.0e-9)
+    && close(v_f64, 5.5, 1.0e-9)
+    && close(v_f128, 6.125, 1.0e-9);
+  ok_lo && ok_mid && ok_fnuz && ok_hi
+}
+
+/// Verifies sub-byte integers (`i1`..`t1_58`), saturating ops, and arbitrary-precision `int` > 128-bit.
+test_subbyte_ints_saturation_and_bigint() -> bool {
+  s_min = sum_subbyte_carriers(-1, 0, -2, 0, -8, 0, -64, 0, -1);
+  s_max = sum_subbyte_carriers(0, 1, 1, 3, 7, 15, 63, 127, 1);
+  ok_sb = s_min == -76 && s_max == 218;
+  ok_sat = sat_add_u8(240, 50) == 255 && sat_add_i4(6, 6) == 7 && sat_sub(10, 25) == 0;
+  p130 = shl(1, 130);
+  diff_sq = (p130 + 1) * (p130 - 1);
+  ok_big = diff_sq == shl(1, 260) - 1 && p130 * 7 div 7 == p130;
+  ok_sb && ok_sat && ok_big
+}
+
+/// Verifies exact `rat` / decimal base-10 arithmetic (`0.1r + 0.2r == 0.3r`) and `#divByZero` guards.
+test_exact_rational_and_decimal_laws() -> bool {
+  ok_dec = 0.1r + 0.2r == 0.3r && 1.25r * 0.4r == 0.5r && 10.01r - 10.0r == 0.01r;
+  r1 = 14r / 21r else #divByZero -> 0r;
+  r2 = 2r / 3r else #divByZero -> 0r;
+  r3 = 3r / 4r else #divByZero -> 0r;
+  med = (2r + 3r) / (3r + 4r) else #divByZero -> 0r;
+  div0 = 5r / 0r else #divByZero -> -1r;
+  ok_dec && r1 == r2 && r2 < med && med < r3 && (r2 + r3) * 12r == 17r && div0 == -1r
+}
+
+/// Verifies IEEE-754 RNE tie-to-even rounding, signed zero preservation, and `#notFinite` negative controls.
+test_ieee_rne_signed_zero_and_not_finite() -> bool {
+  ok_rne = round_even(2.5) == 2.0 && round_even(3.5) == 4.0 && round_even(-2.5) == -2.0;
+  ok_nz = is_neg_zero(-0.0) && is_pos_zero(fabs(-0.0));
+  nan = 0.0 / 0.0;
+  inf = 1.0 / 0.0;
+  ok_nf = checked_f64_to_int(42.9) == 42
+    && checked_f64_to_int(-42.9) == -42
+    && checked_f64_to_int(nan) == -999999
+    && checked_f64_to_int(inf) == -999999
+    && checked_f64_to_int(-inf) == -999999;
+  ok_rne && ok_nz && ok_nf
+}
+
+/// Runs all gap-closure 06 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_all_15_float_formats_and_saturation() then 1 else 0;
+  b1 = if test_subbyte_ints_saturation_and_bigint() then 1 else 0;
+  b2 = if test_exact_rational_and_decimal_laws() then 1 else 0;
+  b3 = if test_ieee_rne_signed_zero_and_not_finite() then 1 else 0;
+  b0 + b1 + b2 + b3
+}

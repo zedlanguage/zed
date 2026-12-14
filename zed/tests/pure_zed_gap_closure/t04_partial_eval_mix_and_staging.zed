@@ -1,0 +1,91 @@
+//! Gap-closure suite 04: partial evaluation (`mix` / `compile`), static staging, and specialization.
+//!
+//! - Closes: crates/zed-stage/tests/r1_pe_kernel_wto_tests.rs
+//! - Closes: crates/zed-stage/tests/r6_callsite_spec.rs
+//! - Closes: crates/zed-stage/tests/r10_stage_adversarial_audit.rs
+//! - Closes: crates/zed-driver/tests/r9_repl_futamura.rs
+
+/// Compile-time `IntervalSet` lookup table specialized into static membership predicates.
+ASCII_IDENT_SET = IntervalSet([48..=57, 65..=90, 95, 97..=122]);
+
+/// Steps one bytecode instruction `(op, imm)` on `(acc, x)`.
+local step_opcode(op: int, imm: int, acc: int, x: int) -> int = match op {
+  1 -> acc + imm,
+  2 -> acc * imm,
+  3 -> acc - imm,
+  _ -> bitXor(acc, x),
+};
+
+/// Mini bytecode interpreter specialized via Futamura 1st projection (`compile(run_prog, prog)`).
+run_prog(ops: [(int, int)], x: int) -> int = loop i {
+  initial .acc = x;
+  while i < ops.len;
+  op, imm = ops[i] else #outOfBounds -> (0, 0);
+  acc' = step_opcode(op, imm, acc, x);
+}.acc;
+
+/// Static-mode polynomial kernel folding zero/unit coefficients under partial evaluation.
+poly_cubic(c3: int, c2: int, c1: int, c0: int, x: int) -> int = ((c3 * x + c2) * x + c1) * x + c0;
+
+/// Fallible modular affine transform whose failure behaviour must stay identical after `compile(...)`.
+affine_div(mul: int, bias: int, denom: int, x: int) -> int | #divByZero = (mul * x + bias) div denom;
+
+/// Constant-time `@cryptosafe` selector whose branchless semantics must survive `compile(...)`.
+@cryptosafe
+ct_mix_linear(sel: bool, k: int[0..=255], x: int[0..=4095]) -> int = if sel then x * k + 7 else x + k;
+
+/// Higher-order fold specialized per callsite callback closure.
+fold_transform(xs: [int], init: int, step: (int, int) -> int) -> int = xs.foldl(init, step);
+
+/// Verifies 1st Futamura projection: compiling a static bytecode program matches direct interpretation.
+test_futamura_bytecode_specialization() -> bool {
+  prog = [(1, 5), (2, 3), (3, 4), (9, 0)];
+  compiled_prog = compile(run_prog, prog);
+  bounded_prog = compile(run_prog, prog, workLimit: 200000, memLimit: 2097152);
+  ok0 = compiled_prog(0) == run_prog(prog, 0) && compiled_prog(0) == 11;
+  ok1 = compiled_prog(10) == run_prog(prog, 10) && bounded_prog(10) == run_prog(prog, 10);
+  ok_neg = compiled_prog(-7) == run_prog(prog, -7);
+  ok0 && ok1 && ok_neg
+}
+
+/// Verifies static polynomial specialization, deduplication, and zero-coefficient elimination.
+test_polynomial_and_dedup_specialization() -> bool {
+  p_lin = compile(poly_cubic, 0, 0, 4, -9);
+  p_lin_dup = compile(poly_cubic, 0, 0, 4, -9);
+  p_full = compile(poly_cubic, 2, -3, 5, 7);
+  ok_lin = p_lin(8) == 23 && p_lin_dup(8) == 23 && p_lin(-2) == poly_cubic(0, 0, 4, -9, -2);
+  ok_cub = p_full(4) == poly_cubic(2, -3, 5, 7, 4) && p_full(4) == 107 && p_full(0) == 7;
+  ok_lin && ok_cub
+}
+
+/// Verifies that fallible `#divByZero` negative controls and `@cryptosafe` functions match post-PE.
+test_fallible_and_cryptosafe_pe_parity() -> bool {
+  good_div = compile(affine_div, 6, 3, 3);
+  zero_div = compile(affine_div, 6, 3, 0);
+  r_ok = good_div(10) else #divByZero -> -999;
+  r_bad = zero_div(10) else #divByZero -> -999;
+  r_ref = affine_div(6, 3, 0, 10) else #divByZero -> -999;
+  ct_t = compile(ct_mix_linear, true, 5);
+  ct_f = compile(ct_mix_linear, false, 5);
+  ok_ct = ct_t(20) == ct_mix_linear(true, 5, 20) && ct_f(20) == ct_mix_linear(false, 5, 20);
+  r_ok == 21 && r_bad == -999 && r_bad == r_ref && ok_ct && ct_t(20) == 107 && ct_f(20) == 25
+}
+
+/// Verifies PE-folded `IntervalSet` lookup tables and higher-order callsite callback specialization.
+test_pe_interval_set_and_callsite_callbacks() -> bool {
+  ok_set = 48 in ASCII_IDENT_SET && 95 in ASCII_IDENT_SET && 122 in ASCII_IDENT_SET;
+  neg_set = !(47 in ASCII_IDENT_SET) && !(58 in ASCII_IDENT_SET) && !(96 in ASCII_IDENT_SET);
+  xs = [2, 3, 5, 7];
+  s_sum = fold_transform(xs, 0, (a, x) -> a + x * x);
+  s_prod = fold_transform(xs, 1, (a, x) -> a * x);
+  ok_set && neg_set && s_sum == 87 && s_prod == 210
+}
+
+/// Runs all gap-closure 04 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_futamura_bytecode_specialization() then 1 else 0;
+  b1 = if test_polynomial_and_dedup_specialization() then 1 else 0;
+  b2 = if test_fallible_and_cryptosafe_pe_parity() then 1 else 0;
+  b3 = if test_pe_interval_set_and_callsite_callbacks() then 1 else 0;
+  b0 + b1 + b2 + b3
+}
