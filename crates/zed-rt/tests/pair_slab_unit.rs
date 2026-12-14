@@ -295,9 +295,15 @@ fn pair_slab_codec_sentinels_errors_and_oom_rollbacks() {
 
     // Cover `decode_niched_sentinel` fallback arm + direct `encode_niched_atom` + deep
     // iterative-retire `free_dead_node_mut` for both slab Tuple2 and non-slab Tuple3 nodes.
-    assert_eq!(zed_rt::decode_niched_sentinel(8, leaf), Word::atom(leaf));
-    assert_eq!(zed_rt::encode_niched_atom(leaf, leaf), 0);
-    assert_eq!(zed_rt::encode_niched_atom(ovf, leaf), tagged);
+    assert_eq!(
+        zed_rt::pair_slab_codec::decode_niched_sentinel(8, leaf),
+        Word::atom(leaf)
+    );
+    assert_eq!(zed_rt::pair_slab_codec::encode_niched_atom(leaf, leaf), 0);
+    assert_eq!(
+        zed_rt::pair_slab_codec::encode_niched_atom(ovf, leaf),
+        tagged
+    );
     let mut deep_heap = RtHeap::new();
     // SAFETY: Each allocated tuple exclusively owns its child; dropping root drains retire queue.
     unsafe {

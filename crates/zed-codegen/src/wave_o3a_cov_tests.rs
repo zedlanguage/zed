@@ -61,15 +61,15 @@ fn rt_pair_cabi_shims_null_oom_and_happy_paths() {
         let pair_w = zed_jit_tuple_pair_new_owned(
             &raw mut ctx,
             &raw const atoms,
-            a0.tag_bits(),
+            a0.tag(),
             a0.payload_bits(),
-            a0.tag_bits(),
+            a0.tag(),
             a0.payload_bits(),
         );
         let niched = zed_jit_word_to_niched_pair(
             &raw mut ctx,
             &raw const atoms,
-            pair_w.tag_bits(),
+            pair_w.tag(),
             pair_w.payload_bits(),
             leaf,
         );
@@ -96,9 +96,9 @@ fn rt_pair_cabi_shims_null_oom_and_happy_paths() {
         let w_oom = zed_jit_tuple_pair_new_owned(
             &raw mut oom,
             &raw const atoms,
-            a0.tag_bits(),
+            a0.tag(),
             a0.payload_bits(),
-            a0.tag_bits(),
+            a0.tag(),
             a0.payload_bits(),
         );
         assert_eq!(w_oom, Word::atom(atoms.alloc_failed));
@@ -110,7 +110,7 @@ fn rt_pair_cabi_shims_null_oom_and_happy_paths() {
             zed_jit_word_to_niched_pair(
                 &raw mut oom,
                 &raw const atoms,
-                iv.tag_bits(),
+                iv.tag(),
                 iv.payload_bits(),
                 leaf,
             ),
@@ -133,7 +133,7 @@ fn rt_pair_cabi_shims_null_oom_and_happy_paths() {
 fn tree_union_ty(sentinel: SymId) -> ZirType {
     ZirType::Union(vec![
         ZirType::Atom(Some(sentinel)),
-        ZirType::Tuple(vec![ZirType::Any, ZirType::Any]),
+        ZirType::Tuple(vec![ZirType::Dynamic, ZirType::Dynamic]),
     ])
 }
 
@@ -175,7 +175,7 @@ fn proof_niche_pair_covers_disqualification_and_edge_branches() {
     // Non-sentinel union (3 variants) exercises `niched_pair_sentinel` None.
     let bad_u = ZirType::Union(vec![
         ZirType::Atom(Some(leaf)),
-        ZirType::Tuple(vec![ZirType::Any]),
+        ZirType::Tuple(vec![ZirType::Dynamic]),
     ]);
     let (_, bad_c) = b
         .emit_const(
@@ -307,9 +307,10 @@ fn proof_niche_pair_covers_disqualification_and_edge_branches() {
 
     let zir = b.finish();
     let mut rc = ModuleRcPlan::default();
-    rc.nodes.insert(
+    rc.node_ops.insert(
         tg_nid,
         NodeRcOps {
+            input_modes: Vec::new(),
             pre: vec![RcOp::DismantleTake {
                 agg: conflict_p,
                 field_index: 0,
