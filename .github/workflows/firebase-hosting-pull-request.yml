@@ -25,7 +25,19 @@ jobs:
       - name: Verify docs site
         working-directory: docs/site
         run: npm test
-      - uses: FirebaseExtended/action-hosting-deploy@v0
+      - name: Check Firebase deploy credentials
+        id: fb_auth
+        env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_ZED_LIVE_DOCS }}
+        run: |
+          if [ -n "$FIREBASE_SA" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Secret FIREBASE_SERVICE_ACCOUNT_ZED_LIVE_DOCS is not configured yet; docs tests passed, skipping PR preview deploy."
+          fi
+      - if: steps.fb_auth.outputs.configured == 'true'
+        uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
           firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_ZED_LIVE_DOCS }}

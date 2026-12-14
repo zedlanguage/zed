@@ -160,6 +160,8 @@ jobs:
           "$BIN" targets
           "$BIN" check --deny-warnings --dot-assign zed/backend/abi/spec.zed
           "$BIN" check --deny-warnings --dot-assign zed/selfhost/span/types.zed
+          "$BIN" check --deny-warnings --dot-assign zed/lib/arch/arch_test.zed
+          "$BIN" test --no-cache --dot-assign zed/lib/arch/arch_test.zed
           SELF_TEST="dist/native_self_test.zed"
           cat > "$SELF_TEST" <<'EOF'
           type Nibble = int[0..=15];
@@ -210,6 +212,8 @@ jobs:
             zed/tests/selfhost_suite_part11 \
             zed/tests/selfhost_suite_part12 \
             zed/tests/selfhost_suite_part13 \
+            zed/tests/selfhost_suite_part14 \
+            zed/tests/selfhost_suite_part15 \
             zed/tests/selfhost_bench_suite; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do
@@ -265,6 +269,8 @@ jobs:
           echo "$WASI_VER" | grep -q "zed-wasi 0.1.0"
           wasmtime run --dir=. "dist/${{ matrix.artifact_name }}" fmt zed/selfhost/stage1_driver/fmt.zed > /dev/null
           rm -rf "$WASI_WS"
+          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/lib/arch/arch_test.zed
+          "$HOST_ZEDC" test --no-cache --dot-assign zed/lib/arch/arch_test.zed
           wasi_suites=0
           for selfhost_dir in \
             zed/tests/selfhost_suite \
@@ -280,6 +286,8 @@ jobs:
             zed/tests/selfhost_suite_part11 \
             zed/tests/selfhost_suite_part12 \
             zed/tests/selfhost_suite_part13 \
+            zed/tests/selfhost_suite_part14 \
+            zed/tests/selfhost_suite_part15 \
             zed/tests/selfhost_bench_suite; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do

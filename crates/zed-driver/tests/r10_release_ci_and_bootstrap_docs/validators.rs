@@ -38,6 +38,10 @@ pub const EXPECTED_SELFHOST_SUITES: &[&str] = &[
     "zed/tests/selfhost_suite_part9",
     "zed/tests/selfhost_suite_part10",
     "zed/tests/selfhost_suite_part11",
+    "zed/tests/selfhost_suite_part12",
+    "zed/tests/selfhost_suite_part13",
+    "zed/tests/selfhost_suite_part14",
+    "zed/tests/selfhost_suite_part15",
     "zed/tests/selfhost_bench_suite",
 ];
 
@@ -449,6 +453,10 @@ fn validate_selfhost_suites_in_jobs(yaml: &str) -> CheckRes {
         return Err(
             "both native and WASI jobs must run `selfhost_bench_suite` bench modules".into(),
         );
+    }
+    let arch_test = "zed/lib/arch/arch_test.zed";
+    if !native_part.contains(arch_test) || !wasi_part.contains(arch_test) {
+        return Err("both native and WASI jobs must run `zed/lib/arch/arch_test.zed`".into());
     }
     Ok(())
 }
