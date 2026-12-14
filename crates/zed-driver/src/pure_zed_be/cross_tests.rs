@@ -190,7 +190,7 @@ fn workspace_and_s0_staging_edge_paths() -> TestRes {
 fn wasi_real_module_success_and_error_paths() -> TestRes {
     let c = |name: &str, src: &str| compile_source(name, src, CompileConfig::default());
     let bad_u = c("bad.zed", "main() -> int = undef_v;\n")?;
-    let u_lib = c("lib.zed", "helper() -> int = 1;\n")?;
+    let u_lib = c("lib.zed", "type OnlyType = int;\n")?;
     let u_wasi = c("ok.zed", "main(m: MainArgs) -> int = m.args.len;\n")?;
     assert!(matches!(
         compile_real_wasi_module(&bad_u, ReleaseTargetTriple::Wasm32Wasi),
@@ -226,7 +226,7 @@ fn eval_payload_rejected_and_supported_matrix() -> TestRes {
     let u_str = c("s.zed", "main() -> Utf8String = \"hi\";\n")?;
     let u_unit = c("u.zed", "main() -> () = ();\n")?;
     let u_op = c("op.zed", "main() -> (int, int) = (1, 2);\n")?;
-    let u_lib = c("lib.zed", "helper() -> int = 1;\n")?;
+    let u_lib = c("lib.zed", "type OnlyType = int;\n")?;
     let ev = |u: &CompiledUnit, a: PureZedEntryAbi, m: AotOutputMode| {
         let mut cfg = CrossBuildConfig::for_triple(ReleaseTargetTriple::X86_64Linux);
         cfg.output_mode = m;
