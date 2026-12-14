@@ -8,10 +8,13 @@
 use std::error::Error;
 
 use zed_intern::Interner;
-use zed_span::FileId;
-use zed_syntax::ast::{AstArena, Expr, ExprId, Pat, PatId, Type};
+use zed_span::{BytePos, FileId, Span};
+use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, Pat, PatId, Type};
 use zed_syntax::ast_eq::check_modules_structurally_equal_with_mode;
-use zed_syntax::format::{format_module_with_mode, format_pat, format_source_canonical_with_mode};
+use zed_syntax::format::{
+    format_module_canonical_with_mode, format_module_with_mode, format_pat,
+    format_source_canonical_with_mode,
+};
 use zed_syntax::parser::{parse_expr_with_mode, parse_module_with_mode, parse_pat};
 use zed_syntax::{SyntaxError, SyntaxMode, syntax_errors_to_diags};
 
@@ -389,5 +392,76 @@ fn chained_else_rejected_with_recovery_and_bare_else_preserved() -> TestRes {
     assert_roundtrip_and_idempotent(
         "f(c: bool | #err) -> int = if (c else #err -> false) { 1 } else { 2 };\n",
     )?;
+    Ok(())
+}
+
+#[test]
+fn canon_else_and_else_fmt_empty_bare_and_brace_guard_arms() -> TestRes {
+    // 1. Synthetic `Expr::Else` with empty `arms` exercises `arms.first() == None` / `arms.is_empty()`.
+    let mut interner = Interner::new();
+    let mut arena = AstArena::new();
+    let sp = Span::new(FileId(0), BytePos(0), BytePos(1));
+    let sym_x = interner.intern("x");
+    let base = arena.alloc_expr(Expr::Name(sym_x), sp);
+    let empty_else = arena.alloc_expr(
+        Expr::Else {
+            expr: base,
+            arms: Vec::new(),
+        },
+        sp,
+    );
+    let decl = arena.alloc_decl(Decl::Expr(empty_else), sp);
+    for mode in [SyntaxMode::Legacy, SyntaxMode::DotAssign] {
+        assert_eq!(
+            format_module_with_mode(&arena, &interner, &[decl], mode),
+            "x;\n"
+        );
+        assert_eq!(
+            format_module_canonical_with_mode(&arena, &interner, &[decl], mode),
+            "x;\n"
+        );
+    }
+
+    // 2. Recovered bare `else` (`ElseArm { pat: None, .. }`) exercises `else_arm_inner_start`
+    //    fallback closure `|| self.expr_start(arm.body)` and `arm.pat == None` in both single
+    //    and braced multi-arm paths.
+    for mode in [SyntaxMode::Legacy, SyntaxMode::DotAssign] {
+        let mut i1 = Interner::new();
+        let p1 = parse_module_with_mode(FileId(0), "f() = g() else 0;\n", &mut i1, mode);
+        assert!(!p1.errors.is_empty());
+        assert!(
+            format_module_with_mode(&p1.arena, &i1, &p1.top_decls, mode).contains("g() else 0")
+        );
+        assert!(
+            format_module_canonical_with_mode(&p1.arena, &i1, &p1.top_decls, mode)
+                .contains("g() else 0")
+        );
+
+        let mut i2 = Interner::new();
+        let p2 = parse_module_with_mode(
+            FileId(1),
+            "f(x: int) = match x { 0 -> g() else 1 else 2, _ -> 3 };\n",
+            &mut i2,
+            mode,
+        );
+        assert!(!p2.errors.is_empty());
+        assert!(
+            format_module_with_mode(&p2.arena, &i2, &p2.top_decls, mode).contains("else { 1, 2 }")
+        );
+        assert!(
+            format_module_canonical_with_mode(&p2.arena, &i2, &p2.top_decls, mode)
+                .contains("else { 1, 2 }")
+        );
+    }
+
+    // 3. Open-`if` base wrapping, brace-starting non-block arm bodies, single-arm dangling
+    //    comment, and comments between base, `else`, and pattern.
+    for src in [
+        "f(c: bool) = (if c { g() }) else #a -> ({ k: 1 }), #b -> ({ 1, 2 });\n",
+        "f(x: int) = g(x) /* before else */ else /* before pat */ #a -> ({ k: 1 });\n",
+        "f(x: int) -> int = g(x) else {\n  #a -> 1,\n  // dangling single arm\n};\n",
+    ] {
+        assert_roundtrip_and_idempotent(src)?;
+    }
     Ok(())
 }

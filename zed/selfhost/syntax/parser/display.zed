@@ -312,10 +312,7 @@ classify_step(p: Parser, h: ParseHooks, st: BraceScan) -> (BraceScan, BodyBraceK
   #lBrace -> classify_group(p, st, true),
   #comma -> if st.in_for_head { (st with { j = st.j + 1 }, #none) } else if st.in_else {
     f_arrow = h.expr.else_pattern_arrow_end_at;
-    match f_arrow(p, h, st.j + 1) {
-      #none -> (st, #display),
-      end -> (st with { j = end }, #none),
-    }
+    match f_arrow(p, h, st.j + 1) { #none -> (st, #display), end -> (st with { j = end }, #none) }
   } else { (st, #display) },
   #arrow -> classify_arrow(p, st),
   #rBrace -> (st, if st.saw_lambda_arrow then #bareLambda else #block),
@@ -355,10 +352,7 @@ classify_kw(p: Parser, h: ParseHooks, st: BraceScan, kw: Keyword) -> (BraceScan,
     f_arrow = h.expr.else_pattern_arrow_end_at;
     match f_arrow(p, h, next) {
       #none -> (st with { j = next }, #none),
-      end -> (
-        st with { in_else = if !st.in_for_head then true else st.in_else, j = end },
-        #none,
-      ),
+      end -> (st with { in_else = if !st.in_for_head then true else st.in_else, j = end }, #none),
     }
   } else { (st with { j = next }, #none) }
 }

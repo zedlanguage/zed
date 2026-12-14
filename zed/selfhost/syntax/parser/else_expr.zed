@@ -133,9 +133,7 @@ local parse_one_else_clause(
     (r.q, r.acc)
   } else if is_else_arm_end(peek(p)) {
     (error_unexpected(p, "failure pattern (`#atom ->` or `_ ->`)", current(p)), arms)
-  } else {
-    parse_bare_else_arm(p, h, in_head, else_span, arms)
-  }
+  } else { parse_bare_else_arm(p, h, in_head, else_span, arms) }
 }
 
 /// Parses `{ pat -> body, ... }` arms of a braced `else` clause.
