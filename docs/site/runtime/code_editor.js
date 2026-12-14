@@ -50,6 +50,7 @@ export function mountCodeEditor(
     onChange(nextCode) {
       textarea.value = nextCode;
       currentSymbols = [];
+      currentLines = [];
       onChange?.(nextCode);
     },
     onRun,
@@ -92,6 +93,7 @@ export function mountCodeEditor(
 
   textarea.addEventListener('input', () => {
     currentSymbols = [];
+    currentLines = [];
     hover.hide();
     syncEditVisuals();
     onChange?.(textarea.value);
@@ -110,6 +112,7 @@ export function mountCodeEditor(
       textarea.value = textarea.value.slice(0, start) + '  ' + textarea.value.slice(end);
       textarea.selectionStart = textarea.selectionEnd = start + 2;
       currentSymbols = [];
+      currentLines = [];
       hover.hide();
       syncEditVisuals();
       onChange?.(textarea.value);
@@ -123,6 +126,7 @@ export function mountCodeEditor(
     setValue(next, { silent = false } = {}) {
       textarea.value = next;
       currentSymbols = [];
+      currentLines = [];
       hover.hide();
       textarea.scrollTop = 0;
       textarea.scrollLeft = 0;

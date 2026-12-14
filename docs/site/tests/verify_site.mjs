@@ -254,17 +254,57 @@ function verifyTocPagesAndAnchors() {
     appSrc.includes('data-show-values') && appSrc.includes('Show values') && appSrc.includes('aria-pressed='),
     'app.js must wire the Show values toolbar toggle button with aria-pressed',
   );
-  // Verify all 26 curriculum pages, toc.json, and landing showcase examples are unwrapped (no main() boilerplate).
+  // Verify all 26 curriculum pages, toc.json, and landing showcase examples are unwrapped (no main() boilerplate)
+  // and use current single-`else` multi-arm failure handler syntax (`else #atom -> ...`, never chained `else #a -> ... else #b -> ...` or bare `else <val>`).
+  const checkFailureElseSyntax = (snippet, label) => {
+    const codeLines = snippet
+      .split('\n')
+      .map((ln) => ln.replace(/\/\/.*$/, '').trim())
+      .filter(Boolean);
+    const joined = codeLines.join(' ');
+    assert.ok(
+      !/\belse\s+#[A-Za-z0-9_]+\s*->[^;{}()\n]*\belse\s+#/.test(joined),
+      `${label}: chained failure else handlers are retired; use single-else multi-arm syntax`,
+    );
+    for (const ln of codeLines) {
+      if (/\bif\b/.test(ln) || /^\}\s*else\b/.test(ln)) continue;
+      for (const m of ln.matchAll(/\belse\s+([^\s,;]+)/g)) {
+        assert.ok(
+          m[1].startsWith('#') || m[1].startsWith('('),
+          `${label}: bare non-atom failure fallback 'else ${m[1]}' found`,
+        );
+      }
+    }
+  };
   for (const page of pageRecords) {
     for (const ex of page.examples) {
       assert.ok(!/\bmain\s*\(/.test(ex.code), `${page.id}/${ex.id}: example still contains main(...) boilerplate`);
+      checkFailureElseSyntax(ex.code, `${page.id}/${ex.id}`);
     }
     for (const exp of page.experiments) {
       assert.ok(!/\bmain\s*\(/.test(exp.tryCode), `${page.id}/${exp.id}: experiment still contains main(...) boilerplate`);
+      checkFailureElseSyntax(exp.tryCode, `${page.id}/${exp.id}`);
     }
   }
   for (const ex of SHOWCASE_EXAMPLES) {
     assert.ok(!/\bmain\s*\(/.test(ex.code), `landing/${ex.id}: showcase still contains main(...) boilerplate`);
+    checkFailureElseSyntax(ex.code, `landing/${ex.id}`);
+  }
+  // Verify flagship v0.0.1 features are showcased across the landing page and interactive curriculum.
+  const allSiteCopy = userFacingFiles.map((rel) => fs.readFileSync(path.join(siteDir, rel), 'utf8')).join('\n');
+  for (const [feature, pattern] of [
+    ['unified PE / mix / Futamura', /\bmix\b[\s\S]*Futamura|Futamura[\s\S]*\bmix\b/],
+    ['536 B static-syscall ELF', /536\s*B[\s\S]*static-syscall/i],
+    ['15-float + sub-byte ints', /\bf4e2m1\b[\s\S]*\bf128\b/],
+    ['SI & affine units', /units\(\\?"degC\\?"\)/],
+    ['algebraic morphisms >< & scan', /\.scan\(\s*0\s*,\s*\(\+\)\s*\)/],
+    ['recursive & loop wavefront DP', /families-recursive-vs-loop-dp/],
+    ['Perceus zero-RAM fusion', /perceus-zero-ram-fusion/],
+    ['built-in AD grad/jvp/vjp/hvp', /\bgrad\(loss\)[\s\S]*\bjvp\(loss\)[\s\S]*\bvjp\(loss\)[\s\S]*\bhvp\(loss\)/],
+    ['@cryptosafe constant-time security', /@cryptosafe/],
+    ['6 native targets + WASI', /6\s+native\s+targets\s*\+\s*WASI/i],
+  ]) {
+    assert.ok(pattern.test(allSiteCopy), `Missing flagship showcase coverage for ${feature}`);
   }
   assert.ok(pageRecords.some((p) => p.examples.length === 1), 'Expected single-example pages');
   assert.ok(pageRecords.some((p) => p.examples.length > 1), 'Expected multi-example pages');
@@ -875,9 +915,10 @@ function verifyInspectorUi() {
   assert.equal(hover.isVisible(), false, 'tooltip must remain suppressed while Show values is ON');
   hover.destroy();
 
-  // 4. renderUnfoldedLinesView renders per-line unfolded `.line-values-box` drawers.
+  // 4. renderUnfoldedLinesView renders per-line unfolded `.line-values-box` drawers
+  //    and clears stale drawers immediately when setSource loads a different snippet.
   const unfoldedHost = createMockElement('div', doc);
-  renderUnfoldedLinesView(unfoldedHost, {
+  const unfoldedView = renderUnfoldedLinesView(unfoldedHost, {
     source: src,
     symbols: syms,
     lines: [{ line: 2, entries: [syms[0]] }],
@@ -886,6 +927,8 @@ function verifyInspectorUi() {
   assert.ok(unfoldedHost.innerHTML.includes('data-line-num="2"'));
   assert.ok(unfoldedHost.innerHTML.includes('class="line-values-box"'));
   assert.ok(unfoldedHost.innerHTML.includes('10.438'));
+  unfoldedView.setSource('x = 1;\nx + 2');
+  assert.ok(!unfoldedHost.innerHTML.includes('class="line-values-box"'), 'setSource must clear stale line value drawers');
 }
 
 async function main() {

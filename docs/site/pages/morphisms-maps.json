@@ -5,10 +5,10 @@
   "bfsLevel": 2,
   "anchor": "#morphisms-maps",
   "title": "Lists & Maps with Readable Pipelines",
-  "summary": "Filter, transform, and add up collections with short left-to-right pipelines like `.where(...).map(...)`, and look values up in maps — with every possible miss handled explicitly.",
+  "summary": "Filter, transform, scan, and reduce collections with short left-to-right pipelines (`.where(...)`, `.map(...)`, `.scan(...)`, and algebraic `><`), and look values up in maps with every possible miss handled explicitly.",
   "highlights": [
-    "A list `[10, 20, 30]` is simply a mapping from positions `0, 1, 2` to values, so lists and maps share one set of tools.",
-    "Pipelines read top to bottom: keep some items, transform them, then add them up.",
+    "A list `[10, 20, 30]` is simply a mapping from positions `0, 1, 2` to values, so lists and maps share one algebraic morphism model.",
+    "Algebraic morphisms like prefix `.scan(0, (+))` and balanced-tree reduction `>< (+)` combine in deterministic parallel trees.",
     "Looking up a missing key returns `#notFound` — never a crash or a silent `null`."
   ],
   "prerequisites": [
@@ -22,12 +22,12 @@
   ],
   "sections": [
     {
-      "heading": "One Mental Model for Lists and Maps",
-      "body": "Instead of memorizing separate APIs for arrays and dictionaries, Zed treats every collection as \"keys mapped to values\". `.where(p -> ...)` keeps the entries you want, `.map(p -> ...)` transforms each value, `.orderedValues` lines the results back up into a list, and `.foldl(0, ...)` adds them together. Each step is pure, so the compiler is free to fuse the whole pipeline into one tight loop.",
+      "heading": "One Algebraic Model for Lists, Maps, Scans & Reductions",
+      "body": "Instead of memorizing separate APIs for arrays and dictionaries, Zed treats every collection as \"keys mapped to values\". `.where(p -> ...)` keeps the entries you want, `.map(p -> ...)` transforms each value, `.scan(0, (+))` computes running prefix totals, and `>< (+)` reduces a collection in a deterministic balanced tree. Each step is pure, so the compiler fuses multi-step pipelines into registers with zero intermediate heap allocation.",
       "keyPoints": [
-        "Move the minimum-price slider to choose which prices qualify, and tick the tax box to add 10% to each.",
-        "In the second tab, pick an item that is not stocked: the lookup returns `#notFound`, which the code turns into `#notStocked`.",
-        "Try adding `.where(p -> p < 50)` as another step in the pipeline."
+        "Move the minimum-price slider in the first tab to filter and sum a cart.",
+        "In the second tab, watch prefix `.scan(0, (+))` and tree reductions `>< (+)` / `>< max` update together.",
+        "In the third tab, pick an item that is not stocked: the lookup returns `#notFound`, which `else #notFound -> #notStocked` handles cleanly."
       ]
     }
   ],
@@ -42,6 +42,18 @@
       "expectedOutput": "int:140",
       "expectedTypes": [
         "result: int"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "morphisms-scan-reduce",
+      "title": "Prefix scan & >< reductions",
+      "description": "Compute running prefix totals with `.scan(0, (+))` alongside deterministic balanced-tree reductions `>< (+)` and `>< max`.",
+      "code": "//@control scale slider min=1 max=5 step=1 label=\"Scale each step\"\n//@output running table label=\"Running prefix totals (.scan)\"\n//@output total number label=\"Balanced-tree sum (>< (+))\"\n//@output peak number label=\"Peak step (>< max)\"\nsteps = [3, 5, 2, 8];\nscale = 2;\nscaled = for x in steps { x * scale };\n.running = scaled.scan(0, (+));\n.total = scaled >< (+) else #empty -> 0;\n.peak = scaled >< max else #empty -> 0;",
+      "expectedOutput": "record:{running=tuple:(int:6,int:16,int:20,int:36),total=int:36,peak=int:16}",
+      "expectedTypes": [
+        "result: {| peak: int, running: [int], total: int |}"
       ]
     },
     {

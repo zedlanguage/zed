@@ -1614,6 +1614,10 @@ html[data-theme="light"] .tok-op { color: #475569; }
   border-radius: 0.2rem;
 }
 
+.zed-unfolded-wrap .sym-inspectable {
+  text-decoration: none;
+}
+
 .sym-inspectable.sym-hovered {
   background: color-mix(in srgb, var(--accent) 24%, transparent);
   text-decoration: underline solid var(--accent);
