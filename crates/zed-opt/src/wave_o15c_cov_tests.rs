@@ -213,7 +213,11 @@ fn inline_small_else_handle_gamma_theta_and_projection_folding() -> Res {
 
     let mut m = b.finish();
     validate_module(&m)?;
-    let st = inline_small_helpers(&mut m, &InlineSmallConfig::default());
+    let cfg = InlineSmallConfig {
+        max_gammas: 2,
+        ..InlineSmallConfig::default()
+    };
+    let st = inline_small_helpers(&mut m, &cfg);
     assert_eq!((st.inlined_calls, st.inlined_in_theta), (4, 2));
     assert_eq!((st.folded_tuple_gets, st.folded_record_gets), (1, 1));
     assert!(st.dce_removed >= 4, "got {st:?}");
