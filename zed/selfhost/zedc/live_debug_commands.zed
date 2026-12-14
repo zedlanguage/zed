@@ -148,12 +148,12 @@ local digest_u56(d: Digest) -> int {
 
 /// Computes the source `Digest` of [src] under `#source`.
 local source_digest_of(src: Utf8String) -> Digest {
-  hasher_new(#source).write_bytes(src.bytes()).finish
+  hasher_new(#source).write_raw_bytes(src.bytes()).finish
 }
 
 /// Derives the wave input digest for [src_digest] at [wave_epoch] bit-identically to Rust.
 local derive_wave_digest(src_digest: Digest, wave_epoch: int) -> int {
-  h0 = hasher_new(#custom("zed.live_debug.wave_input.v1"));
+  h0 = hasher_new(#zir).write_str("zed.live_debug.wave_input.v1");
   d = h0.write_bytes(src_digest.as_bytes).write_u64(wave_epoch).finish;
   digest_u56(d)
 }
@@ -238,7 +238,7 @@ local hash_decl_struct(h: Hasher, arena: AstArena, it: StringInterner, st: DeclS
 struct_schema_hash_pure(src: Utf8String, mode: SyntaxMode) -> int {
   (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
   h_out = loop i {
-    initial .h = hasher_new(#custom("zed.live_debug.schema.v1"));
+    initial .h = hasher_new(#zir).write_str("zed.live_debug.schema.v1");
     while i < parsed.top_decls.len;
     h' = match parsed.top_decls[i] {
       #outOfBounds -> h,

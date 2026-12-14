@@ -15,7 +15,8 @@ use zed_syntax::SyntaxMode;
 
 use crate::DriverError;
 use crate::agent_json::{JsonWriter, hash_source};
-use crate::pipeline::{CompileConfig, RunConfig, compile_source_with_mode, run_jit};
+use crate::oracle_cli::run_jit_with_cli_args;
+use crate::pipeline::{CompileConfig, RunConfig, compile_source_with_mode};
 use crate::port_replay::{
     ContinueTier, ReplayBoundaryMode, WaveBatch, WaveOutcome, WaveReplayReport,
     classify_continue_tier, record_waves, replay_waves,
@@ -370,7 +371,7 @@ impl LiveDebugSession {
             ..RunConfig::default()
         };
         let boxed_host = Box::new(host.restrict_to(&self.config.port_caps));
-        Ok(run_jit(unit, &run_cfg, Some(boxed_host))?)
+        Ok(run_jit_with_cli_args(unit, &run_cfg, &["zed"], Some(boxed_host))?.run)
     }
 }
 

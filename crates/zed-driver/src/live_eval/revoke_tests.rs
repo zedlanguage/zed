@@ -10,7 +10,9 @@ use zed_kernel::Value;
 use zed_num::Int;
 use zed_rt::{OwnedWord, RtContext};
 
-use super::cap::{ExecutionTier, LivePatchCap, LiveTableConfig};
+use super::cap::{
+    EpochPin, EvalCap, ExecutionTier, FnSlotId, LivePatchCap, LiveTableConfig, WxPageId,
+};
 use super::table::LiveCodeTable;
 use super::types::LiveEvalError;
 use super::{compile_source_to_zir_named, run_native_handle};
@@ -172,6 +174,147 @@ fn revoke_grant_blocks_auto_promoted_slots_pinned_retired_pages_and_supports_rea
         Err(LiveEvalError::CapDenied { .. })
     ));
     assert!(table.unpin_epoch(pin));
+    let _ = table.drain_epochs();
+    Ok(())
+}
+
+#[test]
+fn revoke_grant_covers_split_eval_grants_removed_rollbacks_and_edge_paths() -> TestRes {
+    let mut table = LiveCodeTable::new(LiveTableConfig::default());
+    assert!(matches!(
+        table.slot_snapshot(FnSlotId(999)),
+        Err(LiveEvalError::SlotNotFound { .. })
+    ));
+    assert!(
+        table
+            .invoke_pinned_page(WxPageId(999), &[Value::Int(Int::from(1))])
+            .is_err()
+    );
+    assert!(!table.unpin_epoch(EpochPin(999)));
+    table.rollback_last_replace(FnSlotId(0), 0, 0);
+
+    // 1. Multiple native slots + removed slot + interpreted slot sharing grant `77`.
+    let cap77 = LivePatchCap::new(77, "multi-77");
+    let src = "f(x: int) -> int = x + 2;\nmain() -> int = f(1);\n";
+    let s_rem = table.live_add_fn(
+        &cap77,
+        compile_source_to_zir_named(cap77.eval_cap(), src, "f")?,
+        ExecutionTier::InterpretedZir,
+    )?;
+    table.live_remove_fn(&cap77, s_rem)?;
+    let _h1 = table.add_native_with_handle(
+        &cap77,
+        compile_source_to_zir_named(cap77.eval_cap(), src, "f")?,
+    )?;
+    let _h2 = table.add_native_with_handle(
+        &cap77,
+        compile_source_to_zir_named(cap77.eval_cap(), src, "f")?,
+    )?;
+    let s_int = table.live_add_fn(
+        &cap77,
+        compile_source_to_zir_named(cap77.eval_cap(), src, "f")?,
+        ExecutionTier::InterpretedZir,
+    )?;
+    table.revoke_grant(77);
+    assert!(!table.try_promote_slot(s_int.0 as usize));
+
+    // 2. Split `(patch_grant_id, eval_grant_id)` on both live and pinned retired pages.
+    let cap_split = LivePatchCap::new(500, "p500").with_eval_cap(EvalCap::pure(501, "e501"));
+    let h_sp = table.add_native_with_handle(
+        &cap_split,
+        compile_source_to_zir_named(cap_split.eval_cap(), src, "f")?,
+    )?;
+    let pin1 = table.pin_epoch();
+    let pin2 = table.pin_epoch();
+    let cap_other = LivePatchCap::new(700, "p700");
+    let _ = table.live_replace_fn(
+        &cap_other,
+        h_sp.slot,
+        compile_source_to_zir_named(cap_other.eval_cap(), src, "f")?,
+        Some(ExecutionTier::NativeCodePage),
+    )?;
+    let mut rt = RtContext::default();
+    let arg_w = OwnedWord::int(8);
+    let out_w = table.invoke_pinned_page_owned(h_sp.page_id, &mut rt, &[&arg_w])?;
+    assert_eq!(out_w.as_int(), Some(10));
+    let _ = rt.heap.release(out_w);
+    table.revoke_grant(501);
+    assert!(matches!(
+        table.invoke_pinned_page_owned(h_sp.page_id, &mut rt, &[&arg_w]),
+        Err(LiveEvalError::CapDenied { .. })
+    ));
+    table.revoke_grant(500);
+    let _ = rt.heap.release(arg_w);
+    assert!(table.unpin_epoch(pin1));
+    assert!(table.unpin_epoch(pin2));
+
+    let cap_sp2 = LivePatchCap::new(502, "p502").with_eval_cap(EvalCap::pure(503, "e503"));
+    let s_sp2 = table.live_add_fn(
+        &cap_sp2,
+        compile_source_to_zir_named(cap_sp2.eval_cap(), src, "f")?,
+        ExecutionTier::InterpretedZir,
+    )?;
+    table.revoke_grant(503);
+    table.revoke_grant(502);
+    assert!(
+        table
+            .live_invoke(s_sp2, &[Value::Int(Int::from(1))])
+            .is_err()
+    );
+
+    // 3. Remove -> revoke -> rollback_last_remove for native page + patch/eval grant promotion guards.
+    let cap_rn = LivePatchCap::new(810, "rn");
+    let h_rn = table.add_native_with_handle(
+        &cap_rn,
+        compile_source_to_zir_named(cap_rn.eval_cap(), src, "f")?,
+    )?;
+    let ep_t = table.stats().current_epoch;
+    let ep_s = table.slot_snapshot(h_rn.slot)?.epoch;
+    table.live_remove_fn(&cap_rn, h_rn.slot)?;
+    table.revoke_grant(810);
+    table.rollback_last_remove(h_rn.slot, ep_t, ep_s, true);
+    assert!(matches!(
+        table.invoke_pinned_page(h_rn.page_id, &[Value::Int(Int::from(1))]),
+        Err(LiveEvalError::CapDenied { .. })
+    ));
+
+    for (pg, eg, rev) in [(820, 821, 820), (822, 823, 823)] {
+        let c = LivePatchCap::new(pg, "p").with_eval_cap(EvalCap::pure(eg, "e"));
+        let s = table.live_add_fn(
+            &c,
+            compile_source_to_zir_named(c.eval_cap(), src, "f")?,
+            ExecutionTier::InterpretedZir,
+        )?;
+        let (et, es) = (table.stats().current_epoch, table.slot_snapshot(s)?.epoch);
+        table.live_remove_fn(&c, s)?;
+        table.revoke_grant(rev);
+        table.rollback_last_remove(s, et, es, false);
+        assert!(!table.try_promote_slot(s.0 as usize));
+    }
+
+    // 4. Unpinned retired page rejection + rollback_last_add cleanup.
+    let cap_up = LivePatchCap::new(900, "up");
+    let h_up = table.add_native_with_handle(
+        &cap_up,
+        compile_source_to_zir_named(cap_up.eval_cap(), src, "f")?,
+    )?;
+    let _ = table.live_replace_fn(
+        &cap_up,
+        h_up.slot,
+        compile_source_to_zir_named(cap_up.eval_cap(), src, "f")?,
+        Some(ExecutionTier::NativeCodePage),
+    )?;
+    assert!(
+        table
+            .invoke_pinned_page(h_up.page_id, &[Value::Int(Int::from(1))])
+            .is_err()
+    );
+    let h_add = table.add_native_with_handle(
+        &cap_up,
+        compile_source_to_zir_named(cap_up.eval_cap(), src, "f")?,
+    )?;
+    table.rollback_last_add(h_add.slot);
+    assert!(!table.is_page_resident(h_add.page_id));
     let _ = table.drain_epochs();
     Ok(())
 }

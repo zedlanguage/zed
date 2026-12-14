@@ -111,7 +111,7 @@ impl LiveCodeTable {
     /// Attempts to promote slot `idx` from `InterpretedZir` to `NativeCodePage`.
     /// On failure, disables future promotion on the slot, increments `promotion_failures`,
     /// and returns `false` so the caller falls through cleanly to M3.
-    pub(super) fn try_promote_slot(&mut self, idx: usize) -> bool {
+    pub(crate) fn try_promote_slot(&mut self, idx: usize) -> bool {
         if self.slots[idx].revoked_by_grant.is_some()
             || self
                 .revoked_grants
@@ -334,16 +334,23 @@ impl LiveCodeTable {
         had_page: bool,
     ) {
         let idx = slot.0 as usize;
-        let restored_page = if had_page {
+        let (restored_page, retired_rev) = if had_page {
             self.retired_page_count = self.retired_page_count.saturating_sub(1);
-            self.retired_pages.pop_back().and_then(|r| r.page)
+            match self.retired_pages.pop_back() {
+                Some(r) => (r.page, r.revoked_by_grant),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         if let Some(entry) = self.slots.get_mut(idx) {
             entry.removed = false;
             entry.code_page = restored_page;
             entry.epoch = prev_slot_epoch;
+            if let Some(gid) = retired_rev {
+                entry.revoked_by_grant = Some(gid);
+                entry.allow_native_promotion = false;
+            }
         }
         self.current_epoch = prev_table_epoch;
     }

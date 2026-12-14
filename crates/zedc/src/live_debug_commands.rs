@@ -12,11 +12,11 @@ use clap::Args;
 use zed_driver::{
     CompileConfig, LiveDebugConfig, LiveDebugSession, NanOriginConfig, ReplayContinueMode,
     RunConfig, SyntaxMode, WaveBatch, WaveScriptStep, compile_source_with_mode,
-    inspect_nan_origin_source, run_jit_recorded,
+    inspect_nan_origin_source, record_trace_unit,
 };
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
-use zed_rt::{MockPortHost, PortCaps, ReplayEvent, ReplayWaveStamp};
+use zed_rt::{MockPortHost, PortCaps, ReplayEvent, ReplayLog, ReplayWaveStamp};
 use zed_span::FileId;
 use zed_syntax::ast::{Decl, StructField};
 use zed_syntax::{format_type, parse_module_with_mode};
@@ -176,7 +176,8 @@ fn derive_session_waves(
             port_caps: caps.clone(),
             ..RunConfig::default()
         };
-        if let Ok((_out, log)) = run_jit_recorded(&unit, &run_cfg, MockPortHost::new(caps.clone()))
+        if let Ok(trace) = record_trace_unit(&unit, src, &run_cfg, MockPortHost::new(caps.clone()))
+            && let Ok(log) = ReplayLog::decode(&trace.replay_log_v3)
         {
             for ev in log.events() {
                 match ev {

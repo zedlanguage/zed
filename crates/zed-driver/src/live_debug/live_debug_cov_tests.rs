@@ -15,7 +15,7 @@ use zed_zir::{
     ZirModule, ZirType,
 };
 
-use crate::port_replay::{ContinueTier, WaveBatch};
+use crate::port_replay::{ContinueTier, WaveBatch, WaveScriptStep};
 use crate::{CompileConfig, compile_source_with_mode};
 
 use super::nan_ops::{TraceVal, canon_f64_bits, eval_trace_prim, prim_op_label, topo_sort_region};
@@ -98,41 +98,23 @@ fn nan_trace_covers_consts_gamma_theta_else_params_and_errors() -> TestRes {
     let main_sym = syms.intern("main");
     let helper_sym = syms.intern("helper");
     let sp = Span::synthetic();
+    let f64_t = || EdgeFact::typed(ZirType::F64);
+    let int_t = || EdgeFact::typed(ZirType::Int);
+    let bool_t = || EdgeFact::typed(ZirType::Bool);
     let mut b = ModuleBuilder::new();
 
     // Helper function with LoadParam + F32 const + Subnormal anomaly
-    let (h_fid, h_reg, h_ps) = b.begin_function(
-        helper_sym,
-        &[ParamSpec::new(EdgeFact::typed(ZirType::F64))],
-        false,
-        sp,
-    )?;
-    let (_, lp) = b.emit_node(
-        h_reg,
-        NodeKind::LoadParam { index: 0 },
-        &[],
-        &[EdgeFact::typed(ZirType::F64)],
-        sp,
-    )?;
+    let (h_fid, h_reg, h_ps) =
+        b.begin_function(helper_sym, &[ParamSpec::new(f64_t())], false, sp)?;
+    let (_, lp) = b.emit_node(h_reg, NodeKind::LoadParam { index: 0 }, &[], &[f64_t()], sp)?;
     let (_, cf32) = b.emit_const(
         h_reg,
         ConstVal::F32(CanonF32::new(1.0)),
         EdgeFact::typed(ZirType::F32),
         sp,
     )?;
-    let (_, csub) = b.emit_const(
-        h_reg,
-        ConstVal::F64(CanonF64::new(5e-324)),
-        EdgeFact::typed(ZirType::F64),
-        sp,
-    )?;
-    let (_, sum_h) = b.emit_prim(
-        h_reg,
-        PrimOp::Add,
-        &[lp[0], cf32],
-        EdgeFact::typed(ZirType::F64),
-        sp,
-    )?;
+    let (_, csub) = b.emit_const(h_reg, ConstVal::F64(CanonF64::new(5e-324)), f64_t(), sp)?;
+    let (_, sum_h) = b.emit_prim(h_reg, PrimOp::Add, &[lp[0], cf32], f64_t(), sp)?;
     let _ = (h_ps, csub);
     b.set_region_results(h_reg, &[sum_h])?;
 
@@ -140,151 +122,56 @@ fn nan_trace_covers_consts_gamma_theta_else_params_and_errors() -> TestRes {
     let (m_fid, body, _) = b.begin_function(main_sym, &[], true, sp)?;
     b.set_entry(m_fid);
     let (_, _cu) = b.emit_const(body, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
-    let (_, cb) = b.emit_const(
-        body,
-        ConstVal::Bool(true),
-        EdgeFact::typed(ZirType::Bool),
-        sp,
-    )?;
-    let (_, ci0) = b.emit_const(
-        body,
-        ConstVal::Int(Int::from(0)),
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
-    let (_, cf0) = b.emit_const(
-        body,
-        ConstVal::F64(CanonF64::new(0.0)),
-        EdgeFact::typed(ZirType::F64),
-        sp,
-    )?;
+    let (_, cb) = b.emit_const(body, ConstVal::Bool(true), bool_t(), sp)?;
+    let (_, ci0) = b.emit_const(body, ConstVal::Int(Int::from(0)), int_t(), sp)?;
+    let (_, cf0) = b.emit_const(body, ConstVal::F64(CanonF64::new(0.0)), f64_t(), sp)?;
 
     // Bool Gamma
     let (gf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, vgf) = b.emit_const(
-        gf,
-        ConstVal::F64(CanonF64::new(1.0)),
-        EdgeFact::typed(ZirType::F64),
-        sp,
-    )?;
+    let (_, vgf) = b.emit_const(gf, ConstVal::F64(CanonF64::new(1.0)), f64_t(), sp)?;
     b.set_region_results(gf, &[vgf])?;
     let (gt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, vgt) = b.emit_const(
-        gt,
-        ConstVal::F64(CanonF64::new(2.0)),
-        EdgeFact::typed(ZirType::F64),
-        sp,
-    )?;
+    let (_, vgt) = b.emit_const(gt, ConstVal::F64(CanonF64::new(2.0)), f64_t(), sp)?;
     b.set_region_results(gt, &[vgt])?;
-    let (_, g_outs) = b.emit_gamma(
-        body,
-        cb,
-        &[],
-        &[gf, gt],
-        &[EdgeFact::typed(ZirType::F64)],
-        sp,
-    )?;
+    let (_, g_outs) = b.emit_gamma(body, cb, &[], &[gf, gt], &[f64_t()], sp)?;
 
     // Int Gamma (3 branches, selects index 0)
     let (gi0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, vgi0) = b.emit_const(
-        gi0,
-        ConstVal::F64(CanonF64::new(3.0)),
-        EdgeFact::typed(ZirType::F64),
-        sp,
-    )?;
+    let (_, vgi0) = b.emit_const(gi0, ConstVal::F64(CanonF64::new(3.0)), f64_t(), sp)?;
     b.set_region_results(gi0, &[vgi0])?;
     let (gi1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(gi1, &[vgi0])?;
     let (gi2, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(gi2, &[vgi0])?;
-    let (_, gi_outs) = b.emit_gamma(
-        body,
-        ci0,
-        &[],
-        &[gi0, gi1, gi2],
-        &[EdgeFact::typed(ZirType::F64)],
-        sp,
-    )?;
+    let (_, gi_outs) = b.emit_gamma(body, ci0, &[], &[gi0, gi1, gi2], &[f64_t()], sp)?;
 
     // Theta loop: runs 2 iterations (i = 0 -> 1 -> stop)
-    let (th_body, th_ps) = b.create_region(
-        RegionKind::ThetaBody,
-        &[ParamSpec::new(EdgeFact::typed(ZirType::Int))],
-    )?;
-    let (_, c1) = b.emit_const(
-        th_body,
-        ConstVal::Int(Int::from(1)),
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
-    let (_, c2) = b.emit_const(
-        th_body,
-        ConstVal::Int(Int::from(2)),
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
-    let (_, next_i) = b.emit_prim(
-        th_body,
-        PrimOp::Add,
-        &[th_ps[0], c1],
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
-    let (_, _anc_add) = b.emit_prim(
-        th_body,
-        PrimOp::Add,
-        &[cf0, cf0],
-        EdgeFact::typed(ZirType::F64),
-        sp,
-    )?;
-    let (_, cond) = b.emit_prim(
-        th_body,
-        PrimOp::Lt,
-        &[next_i, c2],
-        EdgeFact::typed(ZirType::Bool),
-        sp,
-    )?;
+    let (th_body, th_ps) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_t())])?;
+    let (_, c1) = b.emit_const(th_body, ConstVal::Int(Int::from(1)), int_t(), sp)?;
+    let (_, c2) = b.emit_const(th_body, ConstVal::Int(Int::from(2)), int_t(), sp)?;
+    let (_, next_i) = b.emit_prim(th_body, PrimOp::Add, &[th_ps[0], c1], int_t(), sp)?;
+    let (_, _anc_add) = b.emit_prim(th_body, PrimOp::Add, &[cf0, cf0], f64_t(), sp)?;
+    let (_, cond) = b.emit_prim(th_body, PrimOp::Lt, &[next_i, c2], bool_t(), sp)?;
     b.set_region_results(th_body, &[cond, next_i])?;
-    let (_, _th_outs) =
-        b.emit_theta(body, th_body, &[ci0], &[EdgeFact::typed(ZirType::Int)], sp)?;
+    let (_, _th_outs) = b.emit_theta(body, th_body, &[ci0], &[int_t()], sp)?;
 
     // ElseHandle wrapping body region
     let (eh_body, _) = b.create_region(RegionKind::ElseBody, &[])?;
-    let (_, veh) = b.emit_const(
-        eh_body,
-        ConstVal::F64(CanonF64::new(4.0)),
-        EdgeFact::typed(ZirType::F64),
-        sp,
-    )?;
+    let (_, veh) = b.emit_const(eh_body, ConstVal::F64(CanonF64::new(4.0)), f64_t(), sp)?;
     b.set_region_results(eh_body, &[veh])?;
     let (eh_arm, _) = b.create_region(RegionKind::ElseHandler, &[])?;
     b.set_region_results(eh_arm, &[veh])?;
-    let (_, eh_outs) = b.emit_else_handle(
-        body,
-        eh_body,
-        &[],
-        Some(eh_arm),
-        &[],
-        &[EdgeFact::typed(ZirType::F64)],
-        sp,
-    )?;
+    let (_, eh_outs) = b.emit_else_handle(body, eh_body, &[], Some(eh_arm), &[], &[f64_t()], sp)?;
 
     // Direct Apply to helper + 0.0 / 0.0 -> NaN
     let (_, h_outs) = b.emit_apply(
         body,
         zed_zir::ApplyTarget::Direct(h_fid),
         &[g_outs[0]],
-        &[EdgeFact::typed(ZirType::F64)],
+        &[f64_t()],
         sp,
     )?;
-    let (_, nan_v) = b.emit_prim(
-        body,
-        PrimOp::Div,
-        &[cf0, cf0],
-        EdgeFact::typed(ZirType::F64),
-        sp,
-    )?;
+    let (_, nan_v) = b.emit_prim(body, PrimOp::Div, &[cf0, cf0], f64_t(), sp)?;
     let _ = (gi_outs, eh_outs, h_outs);
     b.set_region_results(body, &[nan_v])?;
     let module = b.finish();
@@ -443,46 +330,80 @@ fn nan_origin_and_live_debug_session_error_edges() -> TestRes {
         Some(MockPortHost::new(PortCaps::stdio())),
     )?;
     assert!(cont_ok.render_json().contains("continue_tier"));
+    let rep_ok = sess.apply_live_edit_and_resume(
+        "ok.zed",
+        "main() -> int = 2;",
+        ReplayContinueMode::Replay,
+        std::slice::from_ref(&w0),
+        None,
+    )?;
+    assert!(rep_ok.render_json().contains("\"continue_tier\":null"));
     assert!(
         sess.apply_live_edit_and_resume(
             "ok.zed",
             "main( -> broken",
             ReplayContinueMode::Replay,
             &[w0],
-            None,
+            None
         )
         .is_err()
     );
 
-    // Sandboxed stdio + pre-execution atomic schema migration rejection (`None` and `Some(false)`).
+    // Sandboxed stdio + pre-execution atomic schema migration (`None`, `Some(false)`, `Some(true)`) + tamper.
     let mut sb_sess = LiveDebugSession::new(LiveDebugConfig::default());
     let w_io = WaveBatch {
         stamp: ReplayWaveStamp::new(1, 0),
         input_digest: 11,
         steps: Vec::new(),
     };
+    let io_src = "main(m: MainArgs) {\n  m.stdout <- \"sandboxed\\n\";\n}\n";
     let _ = sb_sess.record_run(
         "io.zed",
-        "main(m: MainArgs) {\n  m.stdout <- \"sandboxed\\n\";\n}\n",
+        io_src,
         10,
         std::slice::from_ref(&w_io),
         MockPortHost::new(PortCaps::stdio()),
     )?;
     for mig in [None, Some(false)] {
+        let mode = ReplayContinueMode::Continue {
+            checkpoint_wave: 1,
+            new_schema_hash: 99,
+            migration_ok: mig,
+        };
         assert!(matches!(
             sb_sess.apply_live_edit_and_resume(
                 "io.zed",
-                "main(m: MainArgs) {\n  m.stdout <- \"never_executed\\n\";\n}\n",
-                ReplayContinueMode::Continue {
-                    checkpoint_wave: 1,
-                    new_schema_hash: 99,
-                    migration_ok: mig,
-                },
+                io_src,
+                mode,
                 std::slice::from_ref(&w_io),
-                None,
+                None
             ),
             Err(LiveDebugError::MigrationRejected { .. })
         ));
     }
+    let mig_ok = ReplayContinueMode::Continue {
+        checkpoint_wave: 1,
+        new_schema_hash: 99,
+        migration_ok: Some(true),
+    };
+    assert!(
+        sb_sess
+            .apply_live_edit_and_resume("io.zed", io_src, mig_ok, std::slice::from_ref(&w_io), None)
+            .is_ok()
+    );
+    let mut w_bad = w_io;
+    w_bad
+        .steps
+        .push(WaveScriptStep::Stdout(b"tampered".to_vec()));
+    assert!(matches!(
+        sb_sess.apply_live_edit_and_resume(
+            "io.zed",
+            io_src,
+            ReplayContinueMode::Replay,
+            &[w_bad],
+            None
+        ),
+        Err(LiveDebugError::NonDeterministicReplay { .. })
+    ));
     Ok(())
 }
