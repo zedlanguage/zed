@@ -100,12 +100,8 @@ fn gamma_purity_and_region_guards() -> TestRes {
     let sp = zed_span::Span::synthetic();
     let (mut it, mut b) = (zed_intern::Interner::new(), ModuleBuilder::new());
     let (fb, gb) = (EdgeFact::typed(ZirType::Bool), RegionKind::GammaBranch);
-    let at = ZirType::Array(Box::new(ZirType::Int));
-    let fn_t = ZirType::Function {
-        params: vec![],
-        results: vec![at.clone()],
-    };
-    let ps_f = [i64_f(-100, 100), EdgeFact::typed(at), fb.clone()];
+    let at_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let ps_f = [i64_f(-100, 100), at_f.clone(), fb.clone()];
     let (_, root, ps) = b.begin_function(it.intern("g"), &ps_f.map(ParamSpec::new), true, sp)?;
     let (x, arr, bp) = (ps[0], ps[1], ps[2]);
     let (_, c10) = b.emit_const(root, ConstVal::Int(Int::from(10)), i64_f(10, 10), sp)?;
@@ -131,18 +127,13 @@ fn gamma_purity_and_region_guards() -> TestRes {
     let (r_two, _) = b.create_region(gb, &[])?;
     b.set_region_results(r_two, &[bp, bp])?;
     b.emit_gamma(root, bp, &[], &[r_two], &[fb.clone(), fb], sp)?;
-    let (r_ep, ep) = b.create_region(
-        RegionKind::Lambda,
-        &[ParamSpec::new(EdgeFact::typed(ZirType::Array(Box::new(
-            ZirType::Int,
-        ))))],
-    )?;
-    b.set_region_results(r_ep, &[ep[0]])?;
-    let (_, lam) = b.emit_lambda(root, r_ep, 0, 1, &[arr], EdgeFact::typed(fn_t), sp)?;
-    b.set_region_results(root, &[lam])?;
+    let (r_ep, _) = b.create_region(gb, &[])?;
+    b.set_region_results(r_ep, &[arr])?;
+    let (_, g_ep) = b.emit_gamma(root, bp, &[], &[r_ep], &[at_f], sp)?;
+    b.set_region_results(root, &[g_ep[0]])?;
     let zir = b.finish();
     let roots = ShareRoots::new()
-        .with_shared_value(lam)
+        .with_parallel_region(r_ep)
         .with_parallel_node(n_pr);
     let mutate = |m: &mut ModuleRcPlan| -> TestRes {
         let (rs, nm, bad_n) = (&mut m.regions, &mut m.node_ops, NodeId(u32::MAX));
