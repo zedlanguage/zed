@@ -19,11 +19,8 @@ use crate::proof_fold::domain_fits_signed_i64;
 use crate::tail_call::tail_borrow::TailBorrowPlan;
 use crate::tail_call::tree_shake_cg::compute_func_stack_guards_and_leaves;
 
-/// Taint bit reserved for untracked runtime atoms (guarded calls, ports,
-/// indirect calls, non-inlined parallel lanes, anonymous/`Unknown` atoms, or
-/// overflow past `MAX_TRACKED_ATOMS`). Never stripped by a default-free `else`.
+/// Taint bit reserved for untracked runtime atoms (never stripped by `else`).
 pub(super) const UNTRACKED_BIT: u64 = 1u64 << 0;
-
 const MAX_TRACKED_ATOMS: usize = 63;
 
 /// Maps up to 63 named failure atoms to distinct `u64` taint bits `1..=63`,
@@ -108,17 +105,16 @@ fn compute_region_direct_func_owner(module: &ZirModule) -> Vec<Option<FuncId>> {
         stack.push((fdef.body, fid));
     }
     while let Some((rid, fid)) = stack.pop() {
-        if let Some(slot) = owners.get_mut(rid.index()) {
-            *slot = Some(fid);
-        }
-        if let Some(reg) = module.regions.get(rid) {
-            for &nid in &reg.nodes {
-                if let Some(node) = module.nodes.get(nid) {
-                    tmp.clear();
-                    crate::ssa_lower_frame::push_child_regions(module, node.kind, &mut tmp);
-                    for &child in &tmp {
-                        stack.push((child, fid));
-                    }
+        let Some(slot @ None) = owners.get_mut(rid.index()) else {
+            continue;
+        };
+        *slot = Some(fid);
+        for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            if let Some(node) = module.nodes.get(nid) {
+                tmp.clear();
+                crate::ssa_lower_frame::push_child_regions(module, node.kind, &mut tmp);
+                for &child in &tmp {
+                    stack.push((child, fid));
                 }
             }
         }
@@ -494,3 +490,7 @@ pub(super) fn is_phantom_state_value(module: &ZirModule, vid: ValueId) -> bool {
             _ => true,
         }
 }
+
+#[cfg(test)]
+#[path = "proof_taint_refine_tests.rs"]
+mod tests;

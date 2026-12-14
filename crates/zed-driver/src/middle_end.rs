@@ -13,7 +13,7 @@ pub mod reactive_remarks;
 pub mod reuse_fuse_pass;
 pub mod strategy_driver;
 pub mod stream_fuse_pass;
-/// Vectorization, `intrinsic_vec`, `BilinearCert`, `ParFork`, and placement middle-end pass (`R7-02b` + `R9-04b`).
+/// Vectorization, `intrinsic_vec`, `BilinearCert`, `ParFork`, and placement pass (`R7-02b` + `R9-04b`).
 pub mod vector_par_pass;
 
 pub use egraph_pass::{

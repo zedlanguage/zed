@@ -51,10 +51,7 @@ pub(crate) fn region_has_non_tail_calls_with_leaves(
     region_has_non_tail_calls_inner(zir, Some(ctx), root, tail_plan, Some(leaf_funcs))
 }
 
-/// Computes `(needs_stack_guard, is_true_leaf)` per [`FuncId`].
-/// A true leaf has zero non-tail calls (only self/mutual tail loops) and is not
-/// restituted; a caller whose non-tail calls exclusively target true leaves uses
-/// strictly `O(1)` stack frames (`<= 2`) and requires no `#stackOverflow` guard.
+/// Computes `(needs_stack_guard, is_true_leaf)` per [`FuncId`] (`O(1)`-frame leaf exemption).
 pub(crate) fn compute_func_stack_guards_and_leaves(
     zir: &ZirModule,
     rc_plan: &ModuleRcPlan,
@@ -116,8 +113,14 @@ fn region_has_non_tail_calls_inner(
     leaf_funcs: Option<&[bool]>,
 ) -> bool {
     let opt = ctx.map(|c| c.0);
-    let mut stack = vec![root];
+    let (mut stack, mut seen) = (vec![root], vec![false; zir.regions.len()]);
     while let Some(rid) = stack.pop() {
+        if seen
+            .get_mut(rid.index())
+            .is_none_or(|s| std::mem::replace(s, true))
+        {
+            continue;
+        }
         for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
             let nopt = opt.map(|o| o.node(nid)).unwrap_or_default();
             if nopt.is_dead || tail_plan.is_any_tail_apply(nid) {
@@ -321,9 +324,7 @@ pub(crate) fn remap_jit_overrides(
     (remapped_fuel, remapped_share)
 }
 
-/// Remaps [`crate::ssa_vec_backends::BackendKernelBundle::polymorphic_funcs`]
-/// through `shake_remap` when defensive tree-shaking compacted `FuncId`s,
-/// avoiding cloning when no polymorphic handles need remapping.
+/// Remaps `BackendKernelBundle::polymorphic_funcs` through `shake_remap` when non-empty.
 #[must_use]
 pub(crate) fn remap_backend_bundle_opt(
     shake_remap: Option<&[Option<FuncId>]>,
@@ -372,9 +373,7 @@ impl<'a> PreparedCodegen<'a> {
     }
 }
 
-/// Prepares `(zir, rc_plan)` for lowering while honoring raw-ID `ShareRoots`
-/// guards, remapping `fuel_limits` / `share_roots` across defensive
-/// tree-shaking, and widening ZIR for fuel budgets.
+/// Prepares `(zir, rc_plan)` for lowering, remapping overrides and widening ZIR for fuel.
 pub(crate) fn prepare_module_with_overrides<'a>(
     zir: &'a ZirModule,
     rc_plan: &'a ModuleRcPlan,

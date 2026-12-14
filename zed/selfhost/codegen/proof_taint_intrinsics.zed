@@ -70,14 +70,18 @@ local compute_region_direct_func_owner(zir: ZirModule) -> [int] {
       initial .stk: [RegionId] = [fdef.body];
       while stk.len > 0;
       rest, rid = stk.pop() else #empty -> (empty_r, -1);
-      cur' = set_int(cur, rid, fid);
-      reg = s3_region_at(zir, rid);
-      stk' = loop j {
-        initial .s = rest;
-        while j < reg.nodes.len;
-        nid = reg.nodes[j] else #outOfBounds -> -1;
-        s' = s3_push_child_regions(zir, s3_node_at(zir, nid).kind, s);
-      }.s;
+      if rid < 0 || rid >= cur.len || (cur[rid] else #outOfBounds -> 0) >= 0 {
+        stk' = rest;
+      } else {
+        cur' = set_int(cur, rid, fid);
+        reg = s3_region_at(zir, rid);
+        stk' = loop j {
+          initial .s = rest;
+          while j < reg.nodes.len;
+          nid = reg.nodes[j] else #outOfBounds -> -1;
+          s' = s3_push_child_regions(zir, s3_node_at(zir, nid).kind, s);
+        }.s;
+      };
     }.cur;
   }.owners
 }

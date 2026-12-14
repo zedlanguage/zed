@@ -1,5 +1,7 @@
 //! Proof-driven lowering optimization analysis (`R1-08a` `proof-opts`, `O(V + E)`).
 
+#![forbid(unsafe_code)]
+
 use zed_ds::{DenseMap, Id};
 use zed_hash::FastHashMap;
 use zed_zir::{
@@ -138,10 +140,8 @@ pub fn analyze_module_opts(
     let mut node_opts = DenseMap::with_capacity(module.nodes.len());
     let mut stats = OptStats::default();
     let order = region_preorder(module);
-
     let taint = analyze_taint_and_calls(module, rc_plan, &order);
     let (forced_boxed, region_calls) = (taint.forced_boxed, taint.region_has_calls);
-
     let aliases = if enabled {
         build_param_aliases(module)
     } else {
@@ -356,7 +356,6 @@ fn analyze_region(st: &mut RegionOptState<'_>, rid: RegionId) {
         let outputs = st.module.node_outputs(nid).unwrap_or(&[]);
         let nops = st.rc_plan.node(nid);
         let mut info = NodeOptInfo::default();
-
         if let Some(ops) = nops {
             for &op in &ops.pre {
                 if let RcOp::TryReuse { from, target_node } = op
@@ -367,9 +366,7 @@ fn analyze_region(st: &mut RegionOptState<'_>, rid: RegionId) {
                 }
             }
         }
-
         let rc_free = is_rc_free_node(st.module, nops, outputs);
-
         match node.kind {
             NodeKind::Const(cid) => {
                 if let (Some(cv), Some(&out)) = (st.module.const_val(cid), outputs.first())
@@ -496,3 +493,7 @@ fn analyze_prim_node(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "proof_opts_tests.rs"]
+mod tests;

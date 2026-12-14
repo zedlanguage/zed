@@ -1,6 +1,8 @@
 //! Bottom-up call detection and `O(V + E)` forward `BoxedWord` taint analysis
 //! for runtime failure-atom propagation across ZIR regions and functions.
 
+#![forbid(unsafe_code)]
+
 #[path = "proof_taint_refine.rs"]
 mod refine;
 
@@ -487,3 +489,7 @@ pub(crate) fn analyze_taint_and_calls(
         region_has_calls,
     }
 }
+
+#[cfg(test)]
+#[path = "proof_taint_tests.rs"]
+mod tests;

@@ -15,6 +15,8 @@ import codegen.s3_core.zir_nav.{
 
 import codegen.tail_call.{FuncTailPlan, func_tail_plan_is_self_tail};
 
+import ds.id.{fill_bools, set_bool};
+
 import intern.interner.{sym_id};
 
 import zir.contify_types.{ContifyPlan, contify_decision_is_contified};
@@ -181,13 +183,17 @@ region_has_non_tail_calls_with_leaves(
 ) -> bool {
   loop {
     initial stk: [RegionId] = [root];
+    initial vis = fill_bools(zir.regions.len, false);
     initial .found = false;
     while stk.len > 0 && !found;
     match stk.pop() {
       #empty -> {
         stk' = [];
       },
-      (rest, rid) -> {
+      (rest, rid) -> if rid < 0 || rid >= vis.len || (vis[rid] else #outOfBounds -> true) {
+        stk' = rest;
+      } else {
+        vis' = set_bool(vis, rid, true);
         reg = s3_region_at(zir, rid);
         st = loop i {
           initial .wk = rest;
