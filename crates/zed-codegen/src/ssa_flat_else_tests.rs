@@ -434,59 +434,35 @@ fn pure_prefix_covers_float_add_cmp_and_div_reject() -> Result<(), Box<dyn std::
         EdgeFact::typed(ZirType::Int),
         EdgeFact::typed(ZirType::Bool),
     );
-    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
     let mut it = Interner::new();
-    let atoms = AtomTable::from_interner(&mut it);
-    let oob = it.intern("outOfBounds");
     let mut b = ModuleBuilder::new();
-    let ps_def = [
-        ParamSpec::new(arr_f),
-        ParamSpec::new(f64_f.clone()),
-        ParamSpec::new(i_f.clone()),
-    ];
+    let ps_def = [ParamSpec::new(f64_f.clone()), ParamSpec::new(i_f.clone())];
     let (fid, r, ps) = b.begin_function(it.intern("prefix_mix"), &ps_def, true, sp)?;
     b.set_entry(fid);
-    let (eb1, _) = b.create_region(RegionKind::ElseBody, &[])?;
-    let (_, fsum) = b.emit_prim(eb1, PrimOp::Add, &[ps[1], ps[1]], f64_f, sp)?;
-    let _ = b.emit_prim(eb1, PrimOp::Lt, &[fsum, ps[1]], b_f, sp)?;
-    let (_, g1) = b.emit_prim(eb1, PrimOp::ArrayGet, &[ps[0], ps[2]], i_f.clone(), sp)?;
-    b.set_region_results(eb1, &[g1])?;
-    let ap = [ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(oob))))];
-    let (eh1, _) = b.create_region(RegionKind::ElseHandler, &ap)?;
-    let (_, z1) = b.emit_const(eh1, ConstVal::Int(Int::from(0)), i_f.clone(), sp)?;
-    b.set_region_results(eh1, &[z1])?;
-    let (_, e1) = b.emit_else_handle(
+    let (n_fadd, fsum) = b.emit_prim(r, PrimOp::Add, &[ps[0], ps[0]], f64_f, sp)?;
+    let (n_lt, cmp) = b.emit_prim(r, PrimOp::Lt, &[fsum, ps[0]], b_f, sp)?;
+    let (n_div, q) = b.emit_prim(r, PrimOp::Div, &[ps[1], ps[1]], i_f, sp)?;
+    let (_, tup) = b.emit_prim(
         r,
-        eb1,
-        &[zed_zir::ElseArm {
-            atom: oob,
-            handler: eh1,
-        }],
-        None,
-        &[],
-        std::slice::from_ref(&i_f),
+        PrimOp::TupleMake,
+        &[fsum, cmp, q],
+        EdgeFact::default(),
         sp,
     )?;
-    let (eb2, _) = b.create_region(RegionKind::ElseBody, &[])?;
-    let (_, q) = b.emit_prim(eb2, PrimOp::Div, &[e1[0], ps[2]], i_f.clone(), sp)?;
-    let (_, g2) = b.emit_prim(eb2, PrimOp::ArrayGet, &[ps[0], q], i_f.clone(), sp)?;
-    b.set_region_results(eb2, &[g2])?;
-    let (eh2, _) = b.create_region(RegionKind::ElseHandler, &ap)?;
-    let (_, z2) = b.emit_const(eh2, ConstVal::Int(Int::from(7)), i_f.clone(), sp)?;
-    b.set_region_results(eh2, &[z2])?;
-    let (_, e2) = b.emit_else_handle(
-        r,
-        eb2,
-        &[zed_zir::ElseArm {
-            atom: oob,
-            handler: eh2,
-        }],
-        None,
-        &[],
-        &[i_f],
-        sp,
-    )?;
-    b.set_region_results(r, &e2)?;
-    compile_speed(b, atoms);
+    b.set_region_results(r, &[tup])?;
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    let opt = analyze_module_opts(&m, &rc, true);
+    let share = ShareLowerIndex::build(&m, &ShareRoots::default());
+    let ctx = AnalysisCtx {
+        zir: &m,
+        rc: &rc,
+        opt: &opt,
+        share: &share,
+    };
+    assert!(!is_pure_unboxed_prefix_node(ctx, NodeId(9999)));
+    assert!(is_pure_unboxed_prefix_node(ctx, n_fadd));
+    assert!(is_pure_unboxed_prefix_node(ctx, n_lt));
+    assert!(!is_pure_unboxed_prefix_node(ctx, n_div));
     Ok(())
 }
