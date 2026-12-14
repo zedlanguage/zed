@@ -481,7 +481,6 @@ fn decode_affine_run_rc(
 #[cfg(test)]
 mod rc_tests {
     use super::*;
-
     #[test]
     fn decode_affine_run_rc_covers_ok_atom_and_invalid_hyperplane() {
         assert_eq!(decode_affine_run_rc(-1, vec![9], 0, 0).unwrap(), vec![9]);
