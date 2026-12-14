@@ -70,7 +70,14 @@ local step_ct_call_sig(st: CtBodySt, ti: int, is_tail: bool, m: WasmModMeta) -> 
   nv = spop.cur.tver + (if sec_flow && !spop.cur.mem_sec then 1 else 0);
   s0 = spop.cur with { mem_sec = sec_flow, tver = nv };
   s1 = if sec_flow then taint_mut_globals(s0, m) else s0;
-  if is_tail { ct_unr(s1) } else if rl != 0 { ct_push(s1, if sec_flow then 1 else 0) } else { s1 }
+  if is_tail { ct_unr(s1) } else {
+    rt = if sec_flow then 1 else 0;
+    loop r {
+      initial .cur = s1;
+      while r < rl && cur.ok;
+      cur' = ct_push(cur, rt);
+    }.cur
+  }
 }
 
 local step_ct_br(bytes: [int], op: int, p: int, st: CtBodySt) -> CtBodySt = match decode_uleb32(bytes, p) {
@@ -197,7 +204,7 @@ local verify_one_body_ct(
       initial .out: [int] = [];
       while k < tot_loc;
       sec = if k < pl
-        && (secret_param_mask < 0 || k < 31 && bitAnd(shr(secret_param_mask, k), 1) != 0) then 1 else 0;
+        && (secret_param_mask < 0 || k < 63 && bitAnd(shr(secret_param_mask, k), 1) != 0) then 1 else 0;
       out' = out.push(sec);
     }.out;
     st0 = CtBodySt(

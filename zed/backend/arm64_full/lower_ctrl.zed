@@ -7,7 +7,7 @@ import ir.{IrFunc, ir_op_is_fp_dst, vty_word_pair};
 
 import isa_tiers.{gi, push_u64, set_i};
 
-import lower_ops.{emit_epilogue, emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
+import lower_ops.{emit_epilogue_ex, emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
 
 import regalloc.{RegAllocResult};
 
@@ -90,14 +90,15 @@ emit_simple_op(ws: [int], ra: RegAllocResult, i: int, op: int, u0: int, u1: int,
 emit_ret_inst(ws: [int], fn: IrFunc, ra: RegAllocResult, u0: int, u1: int) -> [int] {
   u0_op = gi(fn.ops, u0, 0);
   u0_vt = gi(fn.vty, u0, -1);
-  w1 = if u0_op == 45 || u0_vt == vty_word_pair() {
+  is_pair = u0_op == 45 || u0_vt == vty_word_pair();
+  w1 = if is_pair {
     tag_v = if u0_op == 45 then gi(fn.a0, u0, u0) else u0;
     pay_v = if u0_op == 45 then gi(fn.a1, u0, u0) else if u1 >= 0 then u1 else u0;
     emit_load_vreg(emit_load_vreg(ws, ra, tag_v, 0), ra, pay_v, 1)
   } else if ir_op_is_fp_dst(u0_op, u0_vt) { emit_load_vreg(ws, ra, u0, 0) } else {
     emit_load_vreg(ws, ra, u0, 0)
   };
-  emit_epilogue(w1, ra, fn.cryptosafe, true)
+  emit_epilogue_ex(w1, ra, fn.cryptosafe, true, if is_pair then 2 else 1, true)
 }
 
 /// Patches all recorded branch, `.rodata` `ADRP+ADD`, and jump-table `ADR` fixups in `$O(F)`.

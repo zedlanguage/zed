@@ -130,18 +130,41 @@ local layout_offsets(buf: X64BranchBuf, is_long: [int]) -> ([int], [int]) {
 
 local validate_buf(buf: X64BranchBuf) -> bool {
   n = buf.kinds.len;
-  loop i {
-    initial .ok = buf.num_labels >= 0 && buf.arg0.len == n && buf.arg1.len == n;
-    while i < n && ok;
-    k = gb(buf.kinds, i);
-    a0 = gb(buf.arg0, i);
-    a1 = gb(buf.arg1, i);
-    ok' = if k == X64_ITEM_BYTES { a0 >= 0 && a1 >= 0 && a1 + a0 <= buf.raw_bytes.len } else if k
-      == X64_ITEM_LABEL
-      || k == X64_ITEM_JMP { a0 >= 0 && a0 < buf.num_labels } else if k == X64_ITEM_JCC {
-      a0 >= 0 && a0 < buf.num_labels && a1 >= 0 && a1 <= 15
-    } else { false };
-  }.ok
+  if buf.num_labels < 0 || buf.arg0.len != n || buf.arg1.len != n { false } else {
+    st = loop i {
+      initial .ok = true;
+      initial .defs = fill_zero(buf.num_labels);
+      initial .refs = fill_zero(buf.num_labels);
+      while i < n && ok;
+      k = gb(buf.kinds, i);
+      a0 = gb(buf.arg0, i);
+      a1 = gb(buf.arg1, i);
+      if k == X64_ITEM_BYTES {
+        ok' = a0 >= 0 && a1 >= 0 && a1 + a0 <= buf.raw_bytes.len;
+      } else if k == X64_ITEM_LABEL {
+        if a0 >= 0 && a0 < buf.num_labels && gb(defs, a0) == 0 {
+          defs' = sb(defs, a0, 1);
+        } else {
+          ok' = false;
+        };
+      } else if k == X64_ITEM_JMP || k == X64_ITEM_JCC && a1 >= 0 && a1 <= 15 {
+        if a0 >= 0 && a0 < buf.num_labels {
+          refs' = sb(refs, a0, 1);
+        } else {
+          ok' = false;
+        };
+      } else {
+        ok' = false;
+      };
+    };
+    loop l {
+      initial .ok = st.ok;
+      while l < buf.num_labels && ok;
+      if gb(st.refs, l) != 0 && gb(st.defs, l) == 0 {
+        ok' = false;
+      };
+    }.ok
+  }
 }
 
 local emit_relaxed(

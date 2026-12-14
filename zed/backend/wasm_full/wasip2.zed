@@ -176,7 +176,7 @@ local build_wasip2_probe_core_module() -> [int] {
     0,
     66,
     0,
-    86,
+    90,
     16,
     1,
     34,

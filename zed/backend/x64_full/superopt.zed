@@ -21,6 +21,7 @@ import inst.{
   OP_CMP_RI,
   OP_CMP_RR,
   OP_MOV_EAX_IMM32,
+  OP_MOVZX_R64_R8,
   OP_MOV_RR,
   OP_NEG_R,
   OP_SAR_RI,
@@ -322,8 +323,9 @@ x64_lower_range_check_u64(dst: int, x: int, lo: int, hi: int) -> #noMatch | [X64
   width = hi - lo;
   if !reg_ok(dst) || !reg_ok(x) || hi < lo || !fits_i32(lo) || !fits_i32(width) { #noMatch } else {
     s_set = mk_inst(OP_SETCC, dst, 0, 0, 0, CC_BE, 0, 0);
-    if dst == x { [inst_ri(OP_SUB_RI, dst, lo), inst_ri(OP_CMP_RI, dst, width), s_set] } else {
-      [inst_rr(OP_MOV_RR, dst, x), inst_ri(OP_SUB_RI, dst, lo), inst_ri(OP_CMP_RI, dst, width), s_set]
+    s_zxt = inst_rr(OP_MOVZX_R64_R8, dst, dst);
+    if dst == x { [inst_ri(OP_SUB_RI, dst, lo), inst_ri(OP_CMP_RI, dst, width), s_set, s_zxt] } else {
+      [inst_rr(OP_MOV_RR, dst, x), inst_ri(OP_SUB_RI, dst, lo), inst_ri(OP_CMP_RI, dst, width), s_set, s_zxt]
     }
   }
 }
@@ -418,7 +420,7 @@ test_x64_bmi_and_doit_superopt() -> bool {
     && all_doit_and_encodable(x64_lower_doit_clamp(0, 1, 2))
     && match x64_lower_range_check_u64(0, 1, 10, 50) {
       #noMatch -> false,
-      xs -> xs.len == 4 && all_doit_and_encodable(xs),
+      xs -> xs.len == 5 && all_doit_and_encodable(xs),
     }
     && match x64_lower_range_check_u64(0, 1, 50, 10) { #noMatch -> true, _ -> false };
   no_bmi1 && no_bmi2 && has_andn && has_blsr && has_rorx && bad_rorx && doit_ok

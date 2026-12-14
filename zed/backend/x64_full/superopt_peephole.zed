@@ -54,6 +54,7 @@ import ir.{
   IR_SHL,
   IR_SHR,
   IR_SUB,
+  IR_WIPE,
   IR_XOR,
   IrFunc,
   RegAllocPlan,
@@ -101,7 +102,6 @@ analyze_x64_superopt(fn: IrFunc, vblk: [int]) -> X64SuperoptAna {
   X64SuperoptAna(const_ok: st.ok, const_val: st.val, live_end: live.end_pos, vblk:)
 }
 
-/// Returns `true` iff SSA vreg [v]'s register/spill home in [ra] is guaranteed unclobbered at [pos].
 local is_val_avail(fn: IrFunc, ra: RegAllocPlan, ana: X64SuperoptAna, v: int, pos: int) -> bool {
   if v < 0 { false } else if gi(ana.live_end, v, -1) >= pos { true } else if v >= pos
     || gi(ana.vblk, v, -1) != gi(ana.vblk, pos, -2) { false } else {
@@ -112,7 +112,9 @@ local is_val_avail(fn: IrFunc, ra: RegAllocPlan, ana: X64SuperoptAna, v: int, po
         initial .ok = true;
         while v + 1 + i < pos && ok;
         k = v + 1 + i;
-        if ir_is_call(gi(fn.ops, k, -1))
+        opk = gi(fn.ops, k, -1);
+        if ir_is_call(opk)
+          || opk == IR_WIPE && gi(fn.a0, k, -1) == v
           || r >= 0 && gi(ra.vreg_reg, k, -1) == r
           || sp >= 0 && gi(ra.vreg_spill, k, -1) == sp {
           ok' = false;
@@ -122,20 +124,16 @@ local is_val_avail(fn: IrFunc, ra: RegAllocPlan, ana: X64SuperoptAna, v: int, po
   }
 }
 
-/// Appends byte slice [tail] onto [buf] in `O(tail.len)`.
 local append_bytes(buf: [int], tail: [int]) -> [int] = loop k {
   initial .out = buf;
   while k < tail.len;
   out' = out.push(gi(tail, k, 0));
 }.out;
 
-/// Returns `true` iff SSA vreg [v] is an `IR_CONST_I64`.
 local is_c(ana: X64SuperoptAna, v: int) -> bool = gi(ana.const_ok, v, 0) != 0;
 
-/// Returns the constant value of SSA vreg [v] (requires `is_c(ana, v)`).
 local cv(ana: X64SuperoptAna, v: int) -> int = gi(ana.const_val, v, 0);
 
-/// Returns `k` (`1..=62`) if [c] is an exact positive power of two `2^k`, else `-1`.
 local exact_pow2_shift(c: int) -> int = if c <= 1 || bitAnd(c, c - 1) != 0 { -1 } else {
   loop k {
     initial .v = c;
@@ -146,7 +144,6 @@ local exact_pow2_shift(c: int) -> int = if c <= 1 || bitAnd(c, c - 1) != 0 { -1 
   }.sh
 };
 
-/// Appends a list of `X64Inst`s onto [buf] via `emit1`.
 local emit_inst_list(buf: [int], insts: [X64Inst]) -> [int] = loop k {
   initial .b = buf;
   while k < insts.len;
@@ -154,7 +151,6 @@ local emit_inst_list(buf: [int], insts: [X64Inst]) -> [int] = loop k {
   b' = emit1(b, inst);
 }.b;
 
-/// Emits `xor eax, eax` and stores `0` into [dst].
 local zero_vreg(buf: [int], ra: RegAllocPlan, dst: int) -> [int] = store_gpr(
   emit1(buf, inst_rr(OP_XOR_RR, REG_RAX, REG_RAX)),
   ra,
@@ -162,7 +158,6 @@ local zero_vreg(buf: [int], ra: RegAllocPlan, dst: int) -> [int] = store_gpr(
   REG_RAX,
 );
 
-/// Copies [src] into [dst] via `RAX`.
 local mov_vreg(buf: [int], ra: RegAllocPlan, src: int, dst: int) -> [int] = store_gpr(
   load_gpr(buf, ra, src, REG_RAX),
   ra,
@@ -170,7 +165,6 @@ local mov_vreg(buf: [int], ra: RegAllocPlan, src: int, dst: int) -> [int] = stor
   REG_RAX,
 );
 
-/// Negates [src] into [dst] via `RAX`.
 local neg_vreg(buf: [int], ra: RegAllocPlan, src: int, dst: int) -> [int] = store_gpr(
   emit1(load_gpr(buf, ra, src, REG_RAX), mk_inst(OP_NEG_R, REG_RAX, 0, 0, 0, 0, 0, 0)),
   ra,
@@ -258,7 +252,12 @@ local match_bzhi_mask_idx(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int {
     one = gi(fn.a1, v, -1);
     if !is_c(ana, one) || cv(ana, one) != 1 || gi(fn.ops, s, -1) != IR_SHL { -1 } else {
       lhs = gi(fn.a0, s, -1);
-      if is_c(ana, lhs) && cv(ana, lhs) == 1 then gi(fn.a1, s, -1) else -1
+      n = gi(fn.a1, s, -1);
+      if is_c(ana, lhs)
+        && cv(ana, lhs) == 1
+        && is_c(ana, n)
+        && cv(ana, n) >= 0
+        && cv(ana, n) < 64 then n else -1
     }
   }
 }

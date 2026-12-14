@@ -26,6 +26,9 @@ import inst.{
   OP_STORE_ZERO_MEM,
   OP_SUB_RI,
   OP_UD2,
+  OP_VGF2P8AFFINEQB,
+  OP_VPDPBUSD_ZMM,
+  OP_VPERMB,
   OP_XORPD,
   OP_XOR_RR,
   REG_RBP,
@@ -33,7 +36,7 @@ import inst.{
   X64Inst,
 };
 
-import isa_tiers.{isa_has_features, isa_inst_req_features};
+import isa_tiers.{isa_allows_evex_inst, isa_has_features, isa_inst_req_features};
 
 import mop_checks.{
   InstFlags,
@@ -330,7 +333,11 @@ local step_verify_inst(
   cryptosafe: bool,
 ) -> VerifySt {
   op = inst.op;
-  isa_ok = isa_has_features(host_features, isa_inst_req_features(op));
+  is_evex = op == OP_VGF2P8AFFINEQB || op == OP_VPERMB || op == OP_VPDPBUSD_ZMM;
+  isa_ok = if is_evex then isa_allows_evex_inst(host_features, inst) else isa_has_features(
+    host_features,
+    isa_inst_req_features(op),
+  );
   mops = isa_lower_x64_to_mops(inst, pc, next_pc);
   has_rel = (rel_set.get(next_pc - 4) else #notFound -> 0) != 0;
   is_rel_jmp = op == OP_JMP_REL32 && has_rel;

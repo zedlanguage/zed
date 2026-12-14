@@ -269,14 +269,14 @@ local step_ct_inst(
           || s0.in_epilogue
           || s0.fp_saved != 3
           || s0.mem_sec
-          || bitAnd(s0.reg_taint, 524287) != 0;
+          || bitAnd(s0.reg_taint, 262143) != 0;
         if bad_bl { s0 with { err = 5 } } else {
           s0 with {
-            reg_taint = bitOr(s0.reg_taint, 524287),
+            reg_taint = bitOr(s0.reg_taint, 262143),
             flag_taint = true,
             flag_dirty = true,
             dit_on = false,
-            mem_sec = true,
+            mem_sec = s0.mem_sec,
             next_pc = pc + 1,
           }
         }

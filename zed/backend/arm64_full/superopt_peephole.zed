@@ -12,6 +12,8 @@ import encode.{encode_inst, mk_inst};
 
 import ir.{IrFunc};
 
+import phi_moves.{ir_op_uses_mask};
+
 import isa_tiers.{append_i, cond_eq, cond_ge, fill_i, gi, set_i};
 
 import lower_ops.{emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
@@ -62,9 +64,10 @@ analyze_arm64_superopt(fn: IrFunc) -> Arm64SuperoptInfo {
       ic' = set_i(ic, i, 1);
       cv' = set_i(cv, i, gi(fn.imm, i, 0));
     };
-    u0 = gi(fn.a0, i, -1);
-    u1 = gi(fn.a1, i, -1);
-    u2 = gi(fn.a2, i, -1);
+    (n0, n1, n2) = ir_op_uses_mask(gi(fn.ops, i, -1), gi(fn.imm, i, 0));
+    u0 = if n0 then gi(fn.a0, i, -1) else -1;
+    u1 = if n1 then gi(fn.a1, i, -1) else -1;
+    u2 = if n2 then gi(fn.a2, i, -1) else -1;
     lu1 = if u0 >= 0 && u0 < n && i > gi(lu, u0, -1) then set_i(lu, u0, i) else lu;
     lu2 = if u1 >= 0 && u1 < n && i > gi(lu1, u1, -1) then set_i(lu1, u1, i) else lu1;
     lu' = if u2 >= 0 && u2 < n && i > gi(lu2, u2, -1) then set_i(lu2, u2, i) else lu2;
@@ -83,11 +86,11 @@ local is_val_avail_a64(fn: IrFunc, ra: RegAllocResult, an: Arm64SuperoptInfo, v:
         while v + 1 + i < pos && ok;
         k = v + 1 + i;
         op = gi(fn.ops, k, -1);
-        if op == 15
-          || op == 16
-          || op == 17
-          || op == 18
-          || op == 19
+        if op == 40
+          || op == 41
+          || op == 44
+          || op == 46 && gi(fn.a0, k, -1) == v
+          || op >= 47 && op <= 49
           || r >= 0 && gi(ra.vreg_phys, k, -1) == r
           || sp >= 0 && gi(ra.vreg_spill, k, -1) == sp {
           ok' = false;

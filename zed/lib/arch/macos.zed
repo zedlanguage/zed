@@ -58,7 +58,8 @@ macos_check_confined_path(root_bytes: [int], resolved_bytes: [int], saw_eloop: b
         while i < rn && ok;
         ok' = (root_bytes[i] else #outOfBounds -> 0) == (resolved_bytes[i] else #outOfBounds -> 0);
       }.ok;
-      boundary_ok = pn == rn || (resolved_bytes[rn] else #outOfBounds -> 0) == 47;
+      last_r = root_bytes[rn - 1] else #outOfBounds -> 0;
+      boundary_ok = pn == rn || last_r == 47 || (resolved_bytes[rn] else #outOfBounds -> 0) == 47;
       if pref_ok && boundary_ok then #ok else #pathTraversal
     }
   }

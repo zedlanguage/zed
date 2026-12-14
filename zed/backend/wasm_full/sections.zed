@@ -207,9 +207,11 @@ emit_memory_section(min_pages: int[0..], max_pages: int) -> [int] {
 }
 
 /// Encodes one `i32` global entry (`mut`/`const`) initialized to [init_val].
+local wrap_s32(v: int) -> int = if v >= 2147483648 && v <= 4294967295 then v - 4294967296 else v;
+
 encode_i32_global(is_mut: bool, init_val: int) -> [int] {
   m_byte = if is_mut then 1 else 0;
-  push_sleb_unchecked([VAL_I32(), m_byte, 65], init_val).push(11)
+  push_sleb_unchecked([VAL_I32(), m_byte, 65], wrap_s32(init_val)).push(11)
 }
 
 /// Frames a Global section (`6`) from [count] concatenated global entries.
@@ -230,7 +232,7 @@ emit_export_section(count: int[0..], entries_bytes: [int]) -> [int] = if count =
 
 /// Frames an active Element section (`9`) populating table `0` at [offset] with [func_idxs].
 emit_element_section(offset: int[0..], func_idxs: [int]) -> [int] {
-  p0 = push_sleb_unchecked([1, 0, 65], offset).push(11);
+  p0 = push_sleb_unchecked([1, 0, 65], wrap_s32(offset)).push(11);
   p1 = push_uleb_unchecked(p0, func_idxs.len);
   pl = loop i {
     initial .out = p1;
@@ -255,7 +257,7 @@ emit_code_section(count: int[0..], bodies_bytes: [int]) -> [int] = frame_section
 
 /// Frames an active Data section (`11`) loading [data_bytes] into memory `0` at [offset].
 emit_data_section(offset: int[0..], data_bytes: [int]) -> [int] = if data_bytes.len == 0 { [] } else {
-  p0 = push_sleb_unchecked([1, 0, 65], offset).push(11);
+  p0 = push_sleb_unchecked([1, 0, 65], wrap_s32(offset)).push(11);
   p1 = append_bytes(push_uleb_unchecked(p0, data_bytes.len), data_bytes);
   frame_section(11, p1) else #wasmSectionBounds -> []
 };

@@ -216,12 +216,18 @@ local step_zv_val(st: ZvSt, op: int, a0: int, locs: [int], cs: bool) -> ZvSt {
   if op == ZIR_I32_CONST { zv_push(st, VAL_I32(), 0) } else if op == ZIR_I64_CONST {
     zv_push(st, VAL_I64(), 0)
   } else if op == ZIR_F64_CONST { zv_push(st, VAL_F64(), 0) } else if op == ZIR_LOCAL_GET {
-    zv_push(st, get_byte(locs, a0, 0), get_byte(st.loc_s, a0, 0))
+    if a0 < 0 || a0 >= locs.len then st with { err = 4 } else zv_push(
+      st,
+      get_byte(locs, a0, 0),
+      get_byte(st.loc_s, a0, 0),
+    )
   } else if op == ZIR_LOCAL_SET || op == ZIR_LOCAL_TEE {
-    lt = get_byte(locs, a0, 0);
-    (s1, _, ts) = zv_pop(st, lt);
-    s2 = s1 with { loc_s = set_byte(s1.loc_s, a0, bitOr(get_byte(s1.loc_s, a0, 0), ts)) };
-    if op == ZIR_LOCAL_TEE then zv_push(s2, lt, get_byte(s2.loc_s, a0, 0)) else s2
+    if a0 < 0 || a0 >= locs.len { st with { err = 4 } } else {
+      lt = get_byte(locs, a0, 0);
+      (s1, _, ts) = zv_pop(st, lt);
+      s2 = s1 with { loc_s = set_byte(s1.loc_s, a0, bitOr(get_byte(s1.loc_s, a0, 0), ts)) };
+      if op == ZIR_LOCAL_TEE then zv_push(s2, lt, get_byte(s2.loc_s, a0, 0)) else s2
+    }
   } else if op == ZIR_DROP { zv_pop(st, 0)[0] } else if op == ZIR_SELECT {
     (s1, _, tc) = zv_pop(st, VAL_I32());
     (s2, t2, ts2) = zv_pop(s1, 0);

@@ -60,8 +60,9 @@ windows_check_confined_path(root_u16: [int], resolved_u16: [int], is_reparse_poi
         while i < rn && ok;
         ok' = (root_u16[i] else #outOfBounds -> 0) == (resolved_u16[i] else #outOfBounds -> 0);
       }.ok;
+      last_r = root_u16[rn - 1] else #outOfBounds -> 0;
       next_c = resolved_u16[rn] else #outOfBounds -> 0;
-      boundary_ok = pn == rn || next_c == 92 || next_c == 47;
+      boundary_ok = pn == rn || last_r == 92 || last_r == 47 || next_c == 92 || next_c == 47;
       if pref_ok && boundary_ok then #ok else #pathTraversal
     }
   }

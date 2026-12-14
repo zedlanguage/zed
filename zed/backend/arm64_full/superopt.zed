@@ -178,12 +178,28 @@ arm64_lower_dit_max(rd: int, ra: int, rb: int) -> [int] = [
 ];
 
 /// Lowers ARMv8.4-DIT branchless signed `clamp(rx, rlo, rhi)` (`lo <= hi`) into 4 words.
-arm64_lower_dit_clamp(rd: int, rx: int, rlo: int, rhi: int) -> [int] = [
-  encode_inst(mk_inst(9, 31, rx, rlo, 0, 0, 0, 0)),
-  encode_inst(mk_inst(21, rd, rlo, rx, 0, 0, cond_lt(), 0)),
-  encode_inst(mk_inst(9, 31, rd, rhi, 0, 0, 0, 0)),
-  encode_inst(mk_inst(21, rd, rhi, rd, 0, 0, cond_gt(), 0)),
-];
+arm64_lower_dit_clamp(rd: int, rx: int, rlo: int, rhi: int) -> [int] = if rd == rhi && rd != rlo {
+  [
+    encode_inst(mk_inst(9, 31, rx, rhi, 0, 0, 0, 0)),
+    encode_inst(mk_inst(21, rd, rhi, rx, 0, 0, cond_gt(), 0)),
+    encode_inst(mk_inst(9, 31, rd, rlo, 0, 0, 0, 0)),
+    encode_inst(mk_inst(21, rd, rlo, rd, 0, 0, cond_lt(), 0)),
+  ]
+} else if rd == rhi {
+  [
+    encode_inst(mk_inst(9, 31, rx, rlo, 0, 0, 0, 0)),
+    encode_inst(mk_inst(21, 16, rlo, rx, 0, 0, cond_lt(), 0)),
+    encode_inst(mk_inst(9, 31, 16, rhi, 0, 0, 0, 0)),
+    encode_inst(mk_inst(21, rd, rhi, 16, 0, 0, cond_gt(), 0)),
+  ]
+} else {
+  [
+    encode_inst(mk_inst(9, 31, rx, rlo, 0, 0, 0, 0)),
+    encode_inst(mk_inst(21, rd, rlo, rx, 0, 0, cond_lt(), 0)),
+    encode_inst(mk_inst(9, 31, rd, rhi, 0, 0, 0, 0)),
+    encode_inst(mk_inst(21, rd, rhi, rd, 0, 0, cond_gt(), 0)),
+  ]
+};
 
 /// Lowers ARMv8.4-DIT branchless `cond != 0 ? rx + 1 : rx` into 2 words (`CMP Xc, #0; CSINC Xd, Xx, Xx, EQ`).
 arm64_lower_dit_cond_inc(rd: int, rc: int, rx: int) -> [int] = [
