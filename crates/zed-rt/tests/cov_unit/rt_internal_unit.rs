@@ -197,3 +197,69 @@ fn port_host_ext_error_mappers_and_resource_table_oob_unit_edges() {
         Err(RtRpcError::Transport { .. })
     ));
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "white-box coverage of shallow 2-tuple fast drop and atomic-child fallbacks"
+)]
+fn shallow_tuple2_fast_drop_covers_all_fallback_and_recycling_branches() -> Result<(), RtError> {
+    use crate::heap::ObjTag;
+    use crate::iter_drop::layout_on_cycle;
+
+    for tag in [ObjTag::IntervalSet, ObjTag::FlatI64, ObjTag::FlatF64] {
+        assert!(!layout_on_cycle(tag));
+    }
+
+    let mut heap = RtHeap::new();
+    // SAFETY: All Words belong to `heap` and every reference is balanced.
+    unsafe {
+        // 1. Non-Tuple (Array) and wrong-len Tuple (1-tuple, 3-tuple) -> fast drop false.
+        let arr = heap.alloc_array(&[Word::int(1), Word::int(2)])?;
+        let t1 = heap.alloc_tuple(&[Word::int(1)])?;
+        let t3 = heap.alloc_tuple(&[Word::int(1), Word::int(2), Word::int(3)])?;
+        heap.dec_rc(arr)?;
+        heap.dec_rc(t1)?;
+        heap.dec_rc(t3)?;
+
+        // 2. Cloned 2-tuple (`rc == 2 != 1`) -> fast drop false on first dec, true on second.
+        let t_shared = heap.alloc_tuple(&[Word::int(10), Word::int(20)])?;
+        heap.inc_rc(t_shared)?;
+        heap.dec_rc(t_shared)?;
+        heap.dec_rc(t_shared)?;
+
+        // 3. Slot 0 shared + slot 1 scalar; slot 0 scalar + slot 1 shared; slot 1 unique.
+        let a = heap.alloc_tuple(&[Word::int(3)])?;
+        let b = heap.alloc_tuple(&[Word::int(4)])?;
+        let t_l = heap.alloc_tuple(&[a, Word::int(0)])?;
+        let t_r = heap.alloc_tuple(&[Word::int(0), b])?;
+        heap.dec_rc(t_l)?;
+        heap.dec_rc(t_r)?;
+        let u1 = heap.alloc_tuple(&[Word::int(5)])?;
+        let t_u1 = heap.alloc_tuple(&[Word::int(0), u1])?;
+        heap.dec_rc(u1)?;
+        heap.dec_rc(t_u1)?;
+
+        // 4. Same child `p0 == p1` with `rc == 2` (`< 3`) -> fallback!
+        let dup_c = heap.alloc_tuple(&[Word::int(6)])?;
+        let t_same2 = heap.alloc_tuple(&[dup_c, dup_c])?;
+        heap.dec_rc(dup_c)?;
+        heap.dec_rc(t_same2)?;
+
+        // 5. Atomic child in slot 0 and in slot 1 -> fallback on `rc_is_atomic`.
+        let at0 = heap.alloc_tuple(&[Word::int(7)])?;
+        let at1 = heap.alloc_tuple(&[Word::int(8)])?;
+        heap.promote_rc_atomic(at0)?;
+        heap.promote_rc_atomic(at1)?;
+        let t_at0 = heap.alloc_tuple(&[at0, Word::int(0)])?;
+        let t_at1 = heap.alloc_tuple(&[Word::int(0), at1])?;
+        heap.dec_rc(t_at0)?;
+        heap.dec_rc(t_at1)?;
+        heap.dec_rc(at0)?;
+        heap.dec_rc(at1)?;
+        heap.dec_rc(a)?;
+        heap.dec_rc(b)?;
+        assert_eq!(heap.live_objects(), 0);
+    }
+    Ok(())
+}
