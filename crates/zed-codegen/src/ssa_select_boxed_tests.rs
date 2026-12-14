@@ -167,8 +167,10 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
     let (_, lt) = b.emit_load_param(bt, 1, mixed_f(), sp())?;
     b.set_region_results(bt, &[lt])?;
     let (_, lp_out) = b.emit_gamma(r, pred, &[a, bv], &[bf, bt], &[mixed_f()], sp())?;
-    // Two-result Gamma (exercises passthrough_arm rejecting != 1 results) + empty-result region.
+    // Two-result Gamma (exercises passthrough_arm rejecting != 1 results) + 0-result Gamma.
     let (empty_r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (empty_r2, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let _ = b.emit_gamma(r, pred, &[], &[empty_r, empty_r2], &[], sp())?;
     let (mbf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(mbf, &[a, bv])?;
     let (mbt, _) = b.create_region(RegionKind::GammaBranch, &[])?;

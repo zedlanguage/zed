@@ -84,13 +84,21 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
         .emit_prim(r, PrimOp::ArrayMake, &[], arr_f.clone(), sp)
         .expect("ArrayMake");
     let (_, get_v) = b
-        .emit_prim(r, PrimOp::ArrayGet, &[ps[0], ps[1]], arr_f, sp)
+        .emit_prim(r, PrimOp::ArrayGet, &[ps[0], ps[1]], arr_f.clone(), sp)
         .expect("ArrayGet");
     let (empty_eb, _) = b
         .create_region(RegionKind::ElseBody, &[])
         .expect("empty_eb");
     b.set_region_results(empty_eb, &[ps[0]])
         .expect("empty_eb res");
+    let (empty_eh, _) = b
+        .create_region(RegionKind::ElseHandler, &[])
+        .expect("empty_eh");
+    b.set_region_results(empty_eh, &[ps[0]])
+        .expect("empty_eh res");
+    let _ = b
+        .emit_else(r, &[], empty_eb, empty_eh, &[arr_f], sp)
+        .expect("empty_else");
     b.set_region_results(r, &[ps[0]]).expect("results");
 
     let m = b.finish();
