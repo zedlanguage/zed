@@ -396,7 +396,10 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
         symbol: "zed_wf_explicit_cov".to_owned(),
         schedule: sched,
         body: None,
-        policy: WavefrontDispatchPolicy::SingleCore,
+        policy: WavefrontDispatchPolicy::for_target(
+            crate::wavefront_tiled::TargetKind::X86_64Avx2,
+            true,
+        ),
         static_dims: Some((16, 16)),
     };
     let bundle = crate::BackendKernelBundle {
@@ -405,12 +408,12 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
         ..crate::BackendKernelBundle::default()
     };
     let opt2 = analyze_module_opts(&m_hyp2, &rc, true);
-    let (cert_n, lowered_n, _) = emit_wavefront_tiled_kernels(
+    let (cert_n, lowered_n, _) = crate::wavefront_tiled::emit_wavefront_tiled_kernels(
         &m_hyp2,
         &opt2,
         &mut om,
         None,
-        crate::TargetKind::NativeX86_64,
+        crate::wavefront_tiled::TargetKind::X86_64Avx2,
         Some(&bundle),
     )
     .expect("emit bundle");
