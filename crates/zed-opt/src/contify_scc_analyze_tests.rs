@@ -276,4 +276,84 @@ fn analyze_evaluate_scc_unify_and_slot_cap_guards() {
         vec![f3a, f3b],
         &ContifySccConfig::default(),
     );
+
+    // Cover `node_or_children_use_any`: direct input, child result capture, child node capture,
+    // missing child region (`continue`), and clean miss (`false`).
+    let mut b4 = ModuleBuilder::new();
+    let (r4, p4) = b4
+        .create_region(RegionKind::Function, &[ParamSpec::new(it.clone())])
+        .unwrap();
+    let (_, c_t) = b4
+        .emit_const(
+            r4,
+            zed_zir::ConstVal::Bool(true),
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        )
+        .unwrap();
+    let (gb_res, _) = b4.create_region(RegionKind::GammaBranch, &[]).unwrap();
+    b4.set_region_results(gb_res, &[p4[0]]).unwrap();
+    let (gb_nod, _) = b4.create_region(RegionKind::GammaBranch, &[]).unwrap();
+    let (_, add_c) = b4
+        .emit_prim(
+            gb_nod,
+            zed_zir::PrimOp::Add,
+            &[p4[0], p4[0]],
+            it.clone(),
+            sp,
+        )
+        .unwrap();
+    b4.set_region_results(gb_nod, &[add_c]).unwrap();
+    let (gb_miss, _) = b4.create_region(RegionKind::GammaBranch, &[]).unwrap();
+    let (_, c0) = b4
+        .emit_const(gb_miss, zed_zir::ConstVal::Int(0.into()), it.clone(), sp)
+        .unwrap();
+    b4.set_region_results(gb_miss, &[c0]).unwrap();
+    let (g_res, _) = b4
+        .emit_gamma(
+            r4,
+            c_t,
+            &[],
+            &[gb_miss, gb_res],
+            std::slice::from_ref(&it),
+            sp,
+        )
+        .unwrap();
+    let (g_nod, _) = b4
+        .emit_gamma(
+            r4,
+            c_t,
+            &[],
+            &[gb_miss, gb_nod],
+            std::slice::from_ref(&it),
+            sp,
+        )
+        .unwrap();
+    let (g_miss, _) = b4
+        .emit_gamma(
+            r4,
+            c_t,
+            &[],
+            &[gb_miss, gb_miss],
+            std::slice::from_ref(&it),
+            sp,
+        )
+        .unwrap();
+    b4.set_region_results(r4, &[p4[0]]).unwrap();
+    let mut m4 = b4.finish();
+    assert!(node_or_children_use_any(&m4, g_res, &[p4[0]]));
+    assert!(node_or_children_use_any(&m4, g_nod, &[p4[0]]));
+    assert!(!node_or_children_use_any(&m4, g_miss, &[p4[0]]));
+    // Corrupt one branch in g_miss to OOB RegionId(999) to hit `continue`.
+    m4.region_pool.push(RegionId::from_u32(999));
+    let oob_idx = (m4.region_pool.len() - 1) as u32;
+    if let Some(n) = m4.nodes.get_mut(g_miss) {
+        n.kind = zed_zir::NodeKind::Gamma {
+            branches: zed_zir::IdSpan {
+                start: oob_idx,
+                len: 1,
+            },
+        };
+    }
+    assert!(!node_or_children_use_any(&m4, g_miss, &[p4[0]]));
 }
