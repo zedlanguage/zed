@@ -368,3 +368,7 @@ fn apply_gamma_split(
     report.tuple_makes_eliminated += plan.branches.len();
     report.tuple_gets_folded += plan.projs.len();
 }
+
+#[cfg(test)]
+#[path = "gamma_tuple_split_tests.rs"]
+mod tests;

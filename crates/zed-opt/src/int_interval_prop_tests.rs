@@ -452,10 +452,13 @@ fn covers_non_i64_const_and_else_handle_default_arm_hull() {
     let mut m = b.finish();
     let changed = propagate_int_intervals_validated(&mut m);
     assert!(changed >= 1);
-    assert!(hull_child_results(&m, &[zed_zir::RegionId(999)], 0).is_none());
-    assert!(hull_child_results(&m, &[eb], 9).is_none());
-    assert!(hull_child_results(&m, &[rid], 0).is_some());
+    assert_eq!(
+        hull_child_results(&m, &[zed_zir::RegionId(999)], 0, None),
+        None
+    );
+    assert_eq!(hull_child_results(&m, &[eb], 9, None), None);
+    assert!(hull_child_results(&m, &[rid], 0, None).is_some());
     // Also cover non-closed branch result in hull_child_results.
     m.regions.get_mut(eb).expect("eb").results = vec![ps[0]];
-    assert!(hull_child_results(&m, &[eb], 0).is_none());
+    assert_eq!(hull_child_results(&m, &[eb], 0, None), None);
 }

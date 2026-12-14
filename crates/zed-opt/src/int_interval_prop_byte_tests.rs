@@ -62,11 +62,11 @@ fn else_handle_byte_body_is_bounded_but_gamma_and_arm_bytes_are_not() -> Res {
     b.set_region_results(br1, &[g1])?;
     let (_, gouts) = b.emit_gamma(root, cond, &[], &[br0, br1], &[int_fact()], sp())?;
 
-    b.set_region_results(root, &[ok])?;
+    b.set_region_results(root, &[ok[0]])?;
     let mut m = b.finish();
     let _ = propagate_int_intervals_validated(&mut m);
-    assert_eq!(zir_int_closed_i128(&m, ok), Some((0, 255)));
-    assert_eq!(zir_int_closed_i128(&m, arm_out), None);
+    assert_eq!(zir_int_closed_i128(&m, ok[0]), Some((0, 255)));
+    assert_eq!(zir_int_closed_i128(&m, arm_out[0]), None);
     assert_eq!(zir_int_closed_i128(&m, gouts[0]), None);
     assert_eq!(else_body_byte_bounds(&m, eb, i, Some(eb)), None);
     assert_eq!(else_body_byte_bounds(&m, eb, one, Some(eb)), None);

@@ -113,7 +113,7 @@ fn else_byte_at(
     let mut handler = || -> Result<RegionId, Box<dyn Error>> {
         let (h, _) = b.create_region(
             RegionKind::ElseHandler,
-            &[ps(&str_f()), ps(idx_f), ps(&atom_f)],
+            &[ps(&atom_f), ps(&str_f()), ps(idx_f)],
         )?;
         let (_, z) = b.emit_const(h, ConstVal::Int(Int::from(0)), int_f(0), sp())?;
         b.set_region_results(h, &[z])?;

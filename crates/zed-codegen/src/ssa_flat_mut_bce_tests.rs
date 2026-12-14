@@ -140,7 +140,7 @@ fn else_get(
     let mut handler = || -> BuildRes<RegionId> {
         let (h, _) = b.create_region(
             RegionKind::ElseHandler,
-            &[ps(&arr_f()), ps(&int_f(0, 21)), ps(&atom_f)],
+            &[ps(&atom_f), ps(&arr_f()), ps(&int_f(0, 21))],
         )?;
         let z = konst(b, h, 0)?;
         b.set_region_results(h, &[z])?;

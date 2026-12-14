@@ -50,8 +50,6 @@ pub mod fuse;
 pub mod gamma_refine;
 /// Tuple-returning `Gamma` scalarization into multi-output `Gamma` joins (`Wave O25`).
 pub mod gamma_tuple_split;
-#[cfg(test)]
-mod gamma_tuple_split_tests;
 /// Soft-reactive trap-safe RVSDG hoisting pass lifting `InitOnce` and `LoopInvariant` subgraphs (`R9-01c/reactive-engine`).
 pub mod hoist;
 /// Deterministic `O(V + E)` small pure non-recursive leaf-function inlining (`Wave O17`).

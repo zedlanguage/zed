@@ -2,14 +2,9 @@
 
 use std::error::Error;
 
-use zed_domains::{DomainSummary, IntInterval};
 use zed_intern::Interner;
-use zed_num::Int;
 use zed_span::Span;
-use zed_zir::{
-    ConstVal, EdgeFact, ModuleBuilder, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
-    ZirModule, ZirType,
-};
+use zed_zir::{ModuleBuilder, ParamSpec, RegionKind};
 
 use super::*;
 
@@ -262,10 +257,9 @@ fn splits_tuple_gamma_into_multi_output_gamma_with_interval_facts() -> Res {
         return Err("sum origin".into());
     };
     assert_eq!(m.node_inputs(sum_nid).ok_or("sum ins")?[0], outs[2]);
-    let inner_t = m
-        .regions
-        .iter()
-        .filter(|(_, r)| r.results.contains(&outs[3]))
+    let inner_t = (0..m.regions.len())
+        .filter_map(|i| m.regions.get(RegionId(i as u32)))
+        .filter(|r| r.results.contains(&outs[3]))
         .count();
     assert_eq!(inner_t, 1);
 
