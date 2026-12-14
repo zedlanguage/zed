@@ -132,8 +132,10 @@ fn jump_gamma_short_circuit<M: Module>(
 ) {
     drop_gamma_aborted_inputs(fl, g.nid, g.fwd_vals);
     if retain_per_out {
-        for _ in 0..g.out_reprs.len() {
-            inc_word(fl, ret_word.0, ret_word.1, g.sel_atomic);
+        for &repr in g.out_reprs {
+            if matches!(repr, ValRepr::BoxedWord) {
+                inc_word(fl, ret_word.0, ret_word.1, g.sel_atomic);
+            }
         }
     }
     let res = vec![SsaVal::Word(ret_word.0, ret_word.1); g.out_reprs.len()];

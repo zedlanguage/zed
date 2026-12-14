@@ -152,7 +152,7 @@ fn run_kernel_prim(
     let res = outcome_to_result(eval_kernel_term_metered_with_atoms(
         &arena, root, atoms, limits,
     ))?;
-    if matches!(res, ConstVal::Atom(sym) if sym.0 >= SYNTH_ATOM_BASE) {
+    if matches!(res, ConstVal::Atom(sym) if is_runtime_failure_atom(sym, atoms)) {
         return Err(ResidualReason::RuntimeFailure);
     }
     if wrap_f32 {
@@ -163,6 +163,15 @@ fn run_kernel_prim(
     } else {
         Ok(res)
     }
+}
+
+fn is_runtime_failure_atom(sym: SymId, atoms: BuiltinAtoms) -> bool {
+    sym.0 >= SYNTH_ATOM_BASE
+        || sym == atoms.div_by_zero
+        || sym == atoms.out_of_bounds
+        || sym == atoms.invalid
+        || sym == atoms.bad_encoding
+        || sym == atoms.not_finite
 }
 
 /// Evaluates surface equality via `zed-kernel`'s [`Prim::Eq`].
@@ -278,7 +287,8 @@ fn classify_binary_kernel_prim(
         }
         BinOp::Div if int_pair => Ok((Prim::Div, false, true)),
         BinOp::IntDiv if int_pair => Ok((Prim::Div, false, true)),
-        BinOp::Div if rat_pair || f64_pair || f32_pair => Ok((Prim::FDiv, f32_pair, false)),
+        BinOp::Div if rat_pair => Ok((Prim::FDiv, false, true)),
+        BinOp::Div if f64_pair || f32_pair => Ok((Prim::FDiv, f32_pair, false)),
         BinOp::Mod if int_pair => Ok((Prim::Mod, false, true)),
         BinOp::Lt if int_pair || rat_pair || f64_pair || f32_pair => Ok((Prim::Lt, false, false)),
         BinOp::Le if int_pair || rat_pair || f64_pair || f32_pair => Ok((Prim::Le, false, false)),

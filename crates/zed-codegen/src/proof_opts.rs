@@ -416,6 +416,7 @@ fn is_rc_free_node(m: &ZirModule, nops: Option<&zed_zir::NodeRcOps>, outs: &[Val
 
 fn is_pure_dce_eligible(m: &ZirModule, kind: NodeKind, outs: &[ValueId], uses: &[u32]) -> bool {
     !outs.is_empty()
+        && !matches!(kind, NodeKind::Prim(PrimOp::WriteHoleSlot))
         && matches!(
             kind,
             NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. }

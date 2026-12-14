@@ -52,11 +52,13 @@
     local.get $cp i32.const 1 i32.add local.set $cp br $lp
   end end local.get $i)
 (func $str_slice (param $s i64) (param $lo i64) (param $hi i64) (result i64)
-  (local $d i32) (local $n i32) (local $b0 i32) (local $b1 i32)
+  (local $d i32) (local $n i32) (local $n64 i64) (local $b0 i32) (local $b1 i32)
   local.get $lo i64.const 0 i64.lt_s if i64.const 0 local.set $lo end
   local.get $hi local.get $lo i64.le_s if i32.const 0 i32.const 1 i64.const 5 call $seq return end
   local.get $s call $data local.set $d
-  local.get $s call $len local.set $n
+  local.get $s call $len local.tee $n i64.extend_i32_u local.set $n64
+  local.get $lo local.get $n64 i64.ge_u if i32.const 0 i32.const 1 i64.const 5 call $seq return end
+  local.get $hi local.get $n64 i64.gt_u if local.get $n64 local.set $hi end
   local.get $d local.get $n local.get $lo i32.wrap_i64 call $utf8_cp_off local.set $b0
   local.get $d local.get $n local.get $hi i32.wrap_i64 call $utf8_cp_off local.set $b1
   local.get $s local.get $b0 i64.extend_i32_u local.get $b1 i64.extend_i32_u i32.const 1 call $slice)
@@ -65,6 +67,7 @@
   local.get $idx i64.const 0 i64.lt_s if global.get $bounds return end
   local.get $s call $data local.set $d
   local.get $s call $len local.set $n
+  local.get $idx local.get $n i64.extend_i32_u i64.ge_u if global.get $bounds return end
   local.get $d local.get $n local.get $idx i32.wrap_i64 call $utf8_cp_off local.tee $b0
   local.get $n i32.ge_u if global.get $bounds return end
   local.get $d local.get $n local.get $idx i32.wrap_i64 i32.const 1 i32.add call $utf8_cp_off local.set $b1
@@ -73,6 +76,61 @@
   (local $n i32) (local $r i64)
   local.get $v call $len local.tee $n i32.const 1 local.get $kind call $seq local.tee $r call $data
   local.get $v call $data local.get $n memory.copy local.get $r)
+(func $is_utf8_cont (param $b i32) (result i32)
+  local.get $b i32.const 0xC0 i32.and i32.const 0x80 i32.eq)
+(func $str_from_bytes (param $v i64) (result i64)
+  (local $d i32) (local $n i32) (local $i i32) (local $b0 i32) (local $b1 i32)
+  local.get $v call $data local.set $d
+  local.get $v call $len local.set $n
+  block $ok loop $lp
+    local.get $i local.get $n i32.ge_u br_if $ok
+    local.get $d local.get $i i32.add i32.load8_u local.set $b0
+    local.get $b0 i32.const 0x80 i32.lt_u if
+      local.get $i i32.const 1 i32.add local.set $i br $lp
+    end
+    local.get $b0 i32.const 0xC2 i32.ge_u local.get $b0 i32.const 0xDF i32.le_u i32.and if
+      local.get $i i32.const 2 i32.add local.get $n i32.gt_u if global.get $bad_encoding return end
+      local.get $d local.get $i i32.const 1 i32.add i32.add i32.load8_u call $is_utf8_cont
+      i32.eqz if global.get $bad_encoding return end
+      local.get $i i32.const 2 i32.add local.set $i br $lp
+    end
+    local.get $b0 i32.const 0xE0 i32.ge_u local.get $b0 i32.const 0xEF i32.le_u i32.and if
+      local.get $i i32.const 3 i32.add local.get $n i32.gt_u if global.get $bad_encoding return end
+      local.get $d local.get $i i32.const 1 i32.add i32.add i32.load8_u local.set $b1
+      local.get $b0 i32.const 0xE0 i32.eq if
+        local.get $b1 i32.const 0xA0 i32.lt_u local.get $b1 i32.const 0xBF i32.gt_u i32.or
+        if global.get $bad_encoding return end
+      else local.get $b0 i32.const 0xED i32.eq if
+        local.get $b1 i32.const 0x80 i32.lt_u local.get $b1 i32.const 0x9F i32.gt_u i32.or
+        if global.get $bad_encoding return end
+      else
+        local.get $b1 call $is_utf8_cont i32.eqz if global.get $bad_encoding return end
+      end end
+      local.get $d local.get $i i32.const 2 i32.add i32.add i32.load8_u call $is_utf8_cont
+      i32.eqz if global.get $bad_encoding return end
+      local.get $i i32.const 3 i32.add local.set $i br $lp
+    end
+    local.get $b0 i32.const 0xF0 i32.ge_u local.get $b0 i32.const 0xF4 i32.le_u i32.and if
+      local.get $i i32.const 4 i32.add local.get $n i32.gt_u if global.get $bad_encoding return end
+      local.get $d local.get $i i32.const 1 i32.add i32.add i32.load8_u local.set $b1
+      local.get $b0 i32.const 0xF0 i32.eq if
+        local.get $b1 i32.const 0x90 i32.lt_u local.get $b1 i32.const 0xBF i32.gt_u i32.or
+        if global.get $bad_encoding return end
+      else local.get $b0 i32.const 0xF4 i32.eq if
+        local.get $b1 i32.const 0x80 i32.lt_u local.get $b1 i32.const 0x8F i32.gt_u i32.or
+        if global.get $bad_encoding return end
+      else
+        local.get $b1 call $is_utf8_cont i32.eqz if global.get $bad_encoding return end
+      end end
+      local.get $d local.get $i i32.const 2 i32.add i32.add i32.load8_u call $is_utf8_cont
+      i32.eqz if global.get $bad_encoding return end
+      local.get $d local.get $i i32.const 3 i32.add i32.add i32.load8_u call $is_utf8_cont
+      i32.eqz if global.get $bad_encoding return end
+      local.get $i i32.const 4 i32.add local.set $i br $lp
+    end
+    global.get $bad_encoding return
+  end end
+  local.get $v i64.const 5 call $str_retag)
 (func $cast_to_str (param $v i64) (result i64)
   (local $k i32) (local $n i64) (local $raw i64) (local $p i32) (local $r i64) (local $len i32)
   local.get $v call $tag local.tee $k i32.const 5 i32.eq if local.get $v return end
@@ -98,15 +156,6 @@
     local.get $p i32.const 1 i32.sub local.tee $p i32.const 45 i32.store8 end
   i32.const 64 local.get $p i32.sub local.tee $len i32.const 1 i64.const 5 call $seq local.tee $r call $data
   local.get $p local.get $len memory.copy local.get $r)
-(func $map_find (param $m i64) (param $k i64) (result i32)
-  (local $i i32) (local $n i32)
-  local.get $m call $len local.set $n
-  loop $lp
-    local.get $i local.get $n i32.ge_u if i32.const -1 return end
-    local.get $m local.get $i call $slot i64.load local.get $k call $eq
-    if local.get $i i32.const 1 i32.add return end
-    local.get $i i32.const 2 i32.add local.set $i br $lp
-  end unreachable)
 (func $map_get (param $m i64) (param $k i64) (result i64) (local $i i32)
   local.get $m local.get $k call $map_find local.tee $i i32.const -1 i32.eq
   if global.get $not_found return end local.get $m local.get $i call $slot i64.load)
@@ -137,14 +186,6 @@
     local.get $m local.get $i i32.const 1 i32.shl local.get $off i32.add call $slot i64.load i64.store
     local.get $i i32.const 1 i32.add local.set $i br $lp
   end end local.get $r)
-(func $set_find (param $s i64) (param $x i64) (result i32)
-  (local $i i32) (local $n i32)
-  local.get $s call $len local.set $n
-  loop $lp
-    local.get $i local.get $n i32.ge_u if i32.const -1 return end
-    local.get $s local.get $i call $slot i64.load local.get $x call $eq if local.get $i return end
-    local.get $i i32.const 1 i32.add local.set $i br $lp
-  end unreachable)
 (func $set_insert (param $s i64) (param $x i64) (result i64)
   (local $n i32) (local $r i64)
   local.get $s local.get $x call $set_find i32.const -1 i32.ne if local.get $s return end

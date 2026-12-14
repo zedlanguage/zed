@@ -162,8 +162,8 @@ local run_kernel_prim(
       #ok(va_fin, vid_fin) -> match kernel_value_to_const(va_fin, vid_fin) {
         #none -> #err(#runtimeFailure),
         res -> if const_val_mem_bytes(res) > limits.mem_limit_bytes { #err(#memoryLimitExceeded) } else {
-          is_synth_atom = match res { #atom(sym) -> sym.raw >= synth_atom_base(), _ -> false };
-          if is_synth_atom { #err(#runtimeFailure) } else if wrap_f32 {
+          is_fail_atom = match res { #atom(sym) -> is_runtime_failure_atom(sym, atoms), _ -> false };
+          if is_fail_atom { #err(#runtimeFailure) } else if wrap_f32 {
             match res {
               #f64(f) -> #ok(#f32(canon_f32_from_bits(f64_bits_to_f32_bits(canon_f64_to_bits(f))))),
               other -> #ok(other),
@@ -173,6 +173,17 @@ local run_kernel_prim(
       },
     }
   }
+}
+
+/// Returns `true` when [sym] is a synthetic or built-in runtime-failure atom.
+local is_runtime_failure_atom(sym: SymId, atoms: BuiltinAtoms) -> bool {
+  r = sym.raw;
+  r >= synth_atom_base()
+    || r == atoms.div_by_zero.raw
+    || r == atoms.out_of_bounds.raw
+    || r == atoms.invalid.raw
+    || r == atoms.bad_encoding.raw
+    || r == atoms.not_finite.raw
 }
 
 /// Evaluates surface equality via `zed-kernel`'s `Prim::Eq` (`-0.0 == +0.0`, `NaN != NaN`).
@@ -258,9 +269,8 @@ local classify_binary_kernel_prim(op: BinOp, lhs: ConstVal, rhs: ConstVal) -> #o
     #concat -> if str_p then #ok((#concat, false, false)) else #err(#runtimeFailure),
     #sub -> if num_p then #ok((#sub, f32_p, false)) else #err(#runtimeFailure),
     #mul -> if num_p then #ok((#mul, f32_p, false)) else #err(#runtimeFailure),
-    #div -> if int_p then #ok((#div, false, true)) else if rat_p || f64_p || f32_p then #ok(
-      (#fDiv, f32_p, false),
-    ) else #err(#runtimeFailure),
+    #div -> if int_p then #ok((#div, false, true)) else if rat_p then #ok((#fDiv, false, true)) else if f64_p
+      || f32_p then #ok((#fDiv, f32_p, false)) else #err(#runtimeFailure),
     #intDiv -> if int_p then #ok((#div, false, true)) else #err(#runtimeFailure),
     #mod -> if int_p then #ok((#mod, false, true)) else #err(#runtimeFailure),
     #lt -> if num_p then #ok((#lt, false, false)) else #err(#runtimeFailure),

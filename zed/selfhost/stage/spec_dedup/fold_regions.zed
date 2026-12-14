@@ -183,7 +183,7 @@ cf_step_gamma(
     #notFound -> #none,
     lc -> match lc.val { #bool(b) -> #some((b, lc.from_param)), _ -> #none },
   };
-  if br_ids.len == 2 && match const_pred { #some(_) -> true, #none -> false } {
+  if br_ids.len == 2 && !f0.cur_func_cryptosafe && match const_pred { #some(_) -> true, #none -> false } {
     (b, from_p) = match const_pred { #some(p) -> p, #none -> (false, false) };
     taken_rid = get_int(br_ids, if b then 1 else 0, 0);
     f1 = if from_p then f0 with { active_clone_simplified = true } else f0;

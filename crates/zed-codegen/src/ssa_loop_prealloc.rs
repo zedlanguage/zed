@@ -24,6 +24,7 @@ struct InductionInfo {
     iv_idx: usize,
     bound_vid: ValueId,
     inclusive: bool,
+    checks_next: bool,
 }
 
 fn unwrap_gamma_param(zir: &ZirModule, mut vid: ValueId) -> ValueId {
@@ -123,6 +124,7 @@ fn detect_theta_induction<'a>(
                     iv_idx: idx,
                     bound_vid: rhs,
                     inclusive,
+                    checks_next: lhs == nvid,
                 },
                 next_vids,
             ));
@@ -351,7 +353,7 @@ fn find_guarded_theta_seq(
 ) -> Option<(ValueId, Option<ValueId>, ValueId)> {
     let reg = zir.regions.get(body)?;
     let (ind, _) = detect_theta_induction(zir, body, &reg.params)?;
-    if ind.inclusive {
+    if ind.inclusive || !ind.checks_next {
         return None;
     }
     let iv_param = reg.params[ind.iv_idx];

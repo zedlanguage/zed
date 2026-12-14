@@ -246,9 +246,19 @@ local seed_impure_funcs(module: ZirModule, extra_impure: [FuncId]) -> ([bool], [
       q' = q.push(f);
     };
   };
-  seed1 = loop k {
+  seed_cs = loop k {
     initial .pure = seed0.pure;
     initial .q = seed0.q;
+    while k < module.cryptosafe_funcs.len;
+    f = get_int(module.cryptosafe_funcs, k, -1);
+    if f >= 0 && f < n && get_bool(pure, f, false) {
+      pure' = dsid.set_bool(pure, f, false);
+      q' = q.push(f);
+    };
+  };
+  seed1 = loop k {
+    initial .pure = seed_cs.pure;
+    initial .q = seed_cs.q;
     while k < module.foreign_imports.len;
     f = match module.foreign_imports[k] { #outOfBounds -> -1, imp -> imp.func };
     if f >= 0 && f < n && get_bool(pure, f, false) {

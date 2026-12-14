@@ -33,11 +33,23 @@ import kernel.term_prim.{Prim};
 
 import kernel.value_ord.{canonical_sorted_entries};
 
-import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get, val_i64, val_is_atom, val_str, val_tuple};
+import kernel.value_types.{
+  FamilyEntry,
+  ValArena,
+  ValId,
+  val_get,
+  val_i64,
+  val_int,
+  val_is_atom,
+  val_str,
+  val_tuple,
+};
 
 import num.error.{int_dec_str};
 
 import num.int.convert.{int_to_i64};
+
+import num.int.{int_from_zed, int_to_zed};
 
 /// Keypath step-kind tags matching `keypath_prims.rs::STEP_*`.
 local STEP_KEY: int = 0;
@@ -252,12 +264,12 @@ local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBre
   } else if val_is_atom(s.store.vals, shard_v) { #ok(s, shard_v) } else {
     match (val_get(s.store.vals, prefix_v), val_get(s.store.vals, shard_v)) {
       (#int(plen_i), #int(sc_i)) -> {
-        sc = int_to_i64(sc_i) else #none -> 0;
+        sc = int_to_zed(sc_i);
         if sc <= 0 {
           (va1, zv) = val_i64(s.store.vals, 0);
           #ok(session_with_va(s, va1), zv)
         } else {
-          plen_raw = int_to_i64(plen_i) else #none -> 0;
+          plen_raw = int_to_zed(plen_i);
           plen = if plen_raw < 0 then 0 else plen_raw;
           match materialize_value(s, h, kp_raw) {
             #brk(s1, b) -> #brk(s1, b),
@@ -283,7 +295,7 @@ local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBre
                 acc' = bitOr(acc, shl(bitAnd(bs[i] else #outOfBounds -> 0, 0xFF), i * 8));
               }.acc;
               idx = raw mod sc;
-              (va1, iv) = val_i64(s1.store.vals, idx);
+              (va1, iv) = val_int(s1.store.vals, int_from_zed(idx));
               #ok(session_with_va(s1, va1), iv)
             },
           }

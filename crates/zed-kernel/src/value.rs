@@ -252,30 +252,43 @@ pub enum SurfaceOrdering {
     },
 }
 
+fn contains_closure(root: &Value) -> bool {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Closure(_) => return true,
+            Value::Atom { payload, .. } | Value::Tuple(payload) | Value::KeyPath(payload) => {
+                stack.extend(payload);
+            }
+            Value::Record(xs) => stack.extend(xs.values()),
+            Value::Family(xs) => stack.extend(xs.iter().flat_map(|(k, v)| [k, v])),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Surface equality (`==`) using IEEE 754 semantics on floats (`-0.0 == 0.0`,
 /// `NaN != NaN`), canonical key equality on family domains (`{NaN -> 1} ==
 /// {NaN -> 1}` is `true`, `{-0.0 -> 1} == {0.0 -> 1}` is `false`), and `None`
 /// when comparing closures (rejected per `design/03-02 §2.3`), iteratively.
 #[must_use]
 pub fn try_surface_eq(lhs: &Value, rhs: &Value) -> Option<bool> {
+    let mut equal = true;
     let mut stack: Vec<(&Value, &Value)> = vec![(lhs, rhs)];
     while let Some((a, b)) = stack.pop() {
         match (a, b) {
             (Value::Closure(_), _) | (_, Value::Closure(_)) => return None,
             (Value::Unit, Value::Unit) | (Value::UnboundKey, Value::UnboundKey) => {}
-            (Value::Bool(x), Value::Bool(y)) if x == y => {}
-            (Value::Int(x), Value::Int(y)) if x == y => {}
-            (Value::Rat(x), Value::Rat(y)) if x == y => {}
-            (Value::F64(x), Value::F64(y)) => {
-                if x.get() != y.get() {
-                    return Some(false);
-                }
-            }
-            (Value::Str(x), Value::Str(y)) if x == y => {}
-            (Value::Bytes(x), Value::Bytes(y)) if x == y => {}
-            (Value::Range(x), Value::Range(y)) if x == y => {}
-            (Value::IntervalSet(x), Value::IntervalSet(y)) if x == y => {}
-            (Value::Lazy(x), Value::Lazy(y)) if x == y => {}
+            (Value::Bool(x), Value::Bool(y)) => equal &= x == y,
+            (Value::Int(x), Value::Int(y)) => equal &= x == y,
+            (Value::Rat(x), Value::Rat(y)) => equal &= x == y,
+            (Value::F64(x), Value::F64(y)) => equal &= x.get() == y.get(),
+            (Value::Str(x), Value::Str(y)) => equal &= x == y,
+            (Value::Bytes(x), Value::Bytes(y)) => equal &= x == y,
+            (Value::Range(x), Value::Range(y)) => equal &= x == y,
+            (Value::IntervalSet(x), Value::IntervalSet(y)) => equal &= x == y,
+            (Value::Lazy(x), Value::Lazy(y)) => equal &= x == y,
             (
                 Value::Atom {
                     name: nx,
@@ -285,48 +298,34 @@ pub fn try_surface_eq(lhs: &Value, rhs: &Value) -> Option<bool> {
                     name: ny,
                     payload: py,
                 },
-            ) => {
-                if nx != ny || px.len() != py.len() {
-                    return Some(false);
-                }
-                for (vx, vy) in px.iter().zip(py.iter()) {
-                    stack.push((vx, vy));
-                }
+            ) if nx == ny && px.len() == py.len() => stack.extend(px.iter().zip(py.iter())),
+            (Value::Tuple(xs), Value::Tuple(ys)) | (Value::KeyPath(xs), Value::KeyPath(ys))
+                if xs.len() == ys.len() =>
+            {
+                stack.extend(xs.iter().zip(ys.iter()));
             }
-            (Value::Tuple(xs), Value::Tuple(ys)) | (Value::KeyPath(xs), Value::KeyPath(ys)) => {
-                if xs.len() != ys.len() {
-                    return Some(false);
-                }
-                for (vx, vy) in xs.iter().zip(ys.iter()) {
-                    stack.push((vx, vy));
-                }
+            (Value::Record(xs), Value::Record(ys))
+                if xs.len() == ys.len() && xs.keys().eq(ys.keys()) =>
+            {
+                stack.extend(xs.values().zip(ys.values()));
             }
-            (Value::Record(xs), Value::Record(ys)) => {
-                if xs.len() != ys.len() {
-                    return Some(false);
+            (Value::Family(xs), Value::Family(ys))
+                if xs.len() == ys.len() && xs.keys().eq(ys.keys()) =>
+            {
+                if xs.keys().any(contains_closure) {
+                    return None;
                 }
-                for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
-                    if kx != ky {
-                        return Some(false);
-                    }
-                    stack.push((vx, vy));
-                }
+                stack.extend(xs.values().zip(ys.values()));
             }
-            (Value::Family(xs), Value::Family(ys)) => {
-                if xs.len() != ys.len() {
-                    return Some(false);
+            _ => {
+                if contains_closure(a) || contains_closure(b) {
+                    return None;
                 }
-                for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
-                    if kx != ky {
-                        return Some(false);
-                    }
-                    stack.push((vx, vy));
-                }
+                equal = false;
             }
-            _ => return Some(false),
         }
     }
-    Some(true)
+    Some(equal)
 }
 
 /// Convenience wrapper around [`try_surface_eq`], returning `false` on closure comparisons.
@@ -363,6 +362,7 @@ fn cmp_step(ord: Ordering) -> Option<SurfaceOrdering> {
 }
 
 fn compare_values(lhs: &Value, rhs: &Value, signed_zero_distinct: bool) -> Option<SurfaceOrdering> {
+    let mut first_ord: Option<SurfaceOrdering> = None;
     let mut stack: Vec<(&Value, &Value)> = vec![(lhs, rhs)];
     while let Some((a, b)) = stack.pop() {
         let ord = match (a, b) {
@@ -375,34 +375,33 @@ fn compare_values(lhs: &Value, rhs: &Value, signed_zero_distinct: bool) -> Optio
                 let x_nan = x.get().is_nan();
                 let y_nan = y.get().is_nan();
                 if x_nan || y_nan {
-                    return Some(SurfaceOrdering::UnorderedNan {
+                    Some(SurfaceOrdering::UnorderedNan {
                         left_nan: x_nan,
                         right_nan: y_nan,
-                    });
-                }
-                let o = if signed_zero_distinct {
-                    x.cmp(y)
+                    })
                 } else {
-                    x.get().partial_cmp(&y.get()).unwrap_or(Ordering::Equal)
-                };
-                cmp_step(o)
+                    let o = if signed_zero_distinct {
+                        x.cmp(y)
+                    } else {
+                        x.get().partial_cmp(&y.get()).unwrap_or(Ordering::Equal)
+                    };
+                    cmp_step(o)
+                }
             }
             (Value::Tuple(xs), Value::Tuple(ys)) => {
                 if xs.len() != ys.len() {
                     return None;
                 }
-                for (vx, vy) in xs.iter().zip(ys.iter()).rev() {
-                    stack.push((vx, vy));
-                }
+                stack.extend(xs.iter().zip(ys.iter()).rev());
                 None
             }
             _ => return None,
         };
-        if let Some(res) = ord {
-            return Some(res);
+        if first_ord.is_none() {
+            first_ord = ord;
         }
     }
-    Some(SurfaceOrdering::Equal)
+    Some(first_ord.unwrap_or(SurfaceOrdering::Equal))
 }
 
 /// IEEE 754-2019 `minimum` on numbers and lexicographic numeric tuples.
@@ -451,11 +450,7 @@ fn is_min_max_carrier(val: &Value) -> bool {
     while let Some(v) = stack.pop() {
         match v {
             Value::Int(_) | Value::Rat(_) | Value::F64(_) => {}
-            Value::Tuple(items) => {
-                for item in items {
-                    stack.push(item);
-                }
-            }
+            Value::Tuple(items) => stack.extend(items),
             _ => return false,
         }
     }

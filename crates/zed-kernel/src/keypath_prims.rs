@@ -115,12 +115,17 @@ impl EvalSession<'_, '_> {
             }
             .into());
         };
-        let sc = sc_i.to_i64().unwrap_or(0);
-        if sc <= 0 {
+        if sc_i.is_negative() || sc_i.is_zero() {
             return Ok(Value::Int(Int::zero()));
         }
-        let plen_raw = plen_i.to_i64().unwrap_or(0);
-        let plen = usize::try_from(plen_raw.max(0)).unwrap_or(usize::MAX);
+        let plen = if plen_i.is_negative() {
+            0
+        } else {
+            plen_i
+                .to_u64()
+                .and_then(|u| usize::try_from(u).ok())
+                .unwrap_or(usize::MAX)
+        };
         let mut kp = self.materialize_value(kp_raw)?;
         let steps: Vec<Value> = match &mut kp {
             Value::Tuple(elems) | Value::KeyPath(elems) => std::mem::take(elems),
@@ -137,8 +142,11 @@ impl EvalSession<'_, '_> {
         let digest = h.finish();
         let b = digest.as_bytes();
         let raw = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let idx = raw % (sc as u64);
-        Ok(Value::Int(Int::from(idx as i64)))
+        let idx = match sc_i.to_u64() {
+            Some(sc_u64) => raw % sc_u64,
+            None => raw,
+        };
+        Ok(Value::Int(Int::from(idx)))
     }
 
     fn eval_keypath_entries(&mut self, args: Vec<Value>) -> Result<Value, EvalBreak> {

@@ -16,7 +16,7 @@ import resolve.overload_slice.{candidate_view_to_vec};
 
 import span.types.{span_synthetic};
 
-import stage.ast_walk.{push_expr_children, unwrap_decl_id};
+import stage.ast_walk.{decl_has_pe_barrier_annot, push_expr_children, unwrap_decl_id};
 
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
 
@@ -41,10 +41,10 @@ struct PureFnEntry { decl: DeclId, params: [SymId], body: ExprId }
 /// ## Fields
 /// - [funcs]: Pure callable entries keyed by `DefId.raw`.
 /// - [purity]: Settled `Purity` classification keyed by `DefId.raw`.
-struct PureFnTable { funcs: Map(int, PureFnEntry), purity: Map(int, Purity) }
+struct PureFnTable { funcs: Map(int, PureFnEntry), purity: Map(int, Purity), raw_annotated: Map(int, DeclId) }
 
 /// Creates an empty [PureFnTable].
-pure_fn_table_new() -> PureFnTable = PureFnTable(funcs: Map(), purity: Map());
+pure_fn_table_new() -> PureFnTable = PureFnTable(funcs: Map(), purity: Map(), raw_annotated: Map());
 
 /// Registers top-level callable declaration [raw_decl] into [tbl] when syntactically pure.
 pure_fn_table_register_decl(
@@ -57,6 +57,7 @@ pure_fn_table_register_decl(
   match lookup_decl_def(resolved.tables, inner) {
     #none -> tbl,
     def_id -> {
+      raw_map = if raw_decl != inner then tbl.raw_annotated.set(def_id.raw, raw_decl) else tbl.raw_annotated;
       def_p = Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
       match arena_decl(ast, inner) {
         #function(f) -> {
@@ -69,8 +70,9 @@ pure_fn_table_register_decl(
             PureFnTable(
               funcs: tbl.funcs.set(def_id.raw, PureFnEntry(decl: inner, params: pnames, body: f.body)),
               purity: tbl.purity.set(def_id.raw, #pure),
+              raw_annotated: raw_map,
             )
-          } else { tbl with { purity = tbl.purity.set(def_id.raw, #impure) } }
+          } else { tbl with { purity = tbl.purity.set(def_id.raw, #impure), raw_annotated = raw_map } }
         },
         #method(m) -> {
           pnames = loop i {
@@ -82,8 +84,9 @@ pure_fn_table_register_decl(
             PureFnTable(
               funcs: tbl.funcs.set(def_id.raw, PureFnEntry(decl: inner, params: pnames, body: m.body)),
               purity: tbl.purity.set(def_id.raw, #pure),
+              raw_annotated: raw_map,
             )
-          } else { tbl with { purity = tbl.purity.set(def_id.raw, #impure) } }
+          } else { tbl with { purity = tbl.purity.set(def_id.raw, #impure), raw_annotated = raw_map } }
         },
         _ -> tbl,
       }
@@ -98,8 +101,20 @@ pure_fn_table_finalize(
   resolved: ResolvedUnit,
   interner: StringInterner,
 ) -> PureFnTable {
-  (funcs2, purity2) = propagate_transitive_impurity(ast, resolved, interner, tbl.funcs, tbl.purity);
-  PureFnTable(funcs: funcs2, purity: purity2)
+  raw_keys = tbl.raw_annotated.keys();
+  gated = loop i {
+    initial .fs = tbl.funcs;
+    initial .ps = tbl.purity;
+    while i < raw_keys.len;
+    dk = raw_keys[i] else #outOfBounds -> -1;
+    raw_did = tbl.raw_annotated.get(dk) else #notFound -> -1;
+    if raw_did >= 0 && decl_has_pe_barrier_annot(ast, interner, raw_did) {
+      fs' = fs.remove(dk);
+      ps' = ps.set(dk, #impure);
+    };
+  };
+  (funcs2, purity2) = propagate_transitive_impurity(ast, resolved, interner, gated.fs, gated.ps);
+  PureFnTable(funcs: funcs2, purity: purity2, raw_annotated: tbl.raw_annotated)
 }
 
 /// Pushes children of a pure block expression onto [rest], returning `(next_stack, is_pure)`.

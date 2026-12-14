@@ -13,7 +13,7 @@ import zir.builder.{ParamSpec, builder_begin_function, builder_push_remap_unchec
 
 import zir.facts.{edge_fact_unknown};
 
-import zir.ir.{zir_edge_fact};
+import zir.ir.{zir_edge_fact, zir_is_cryptosafe_func};
 
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
@@ -290,6 +290,7 @@ cf_lower_base_funcs(f0: CandidateFolder, protected_fids: Map(int, bool)) -> Cand
           has_param_remap = false,
           active_param_remap = [],
           suppress_callsite_rewrite = protected_fids.contains(fid),
+          cur_func_cryptosafe = zir_is_cryptosafe_func(f.src, fid),
         };
         nb = get_int(fa.base_new_bodies, fid, 0);
         new_ps = match fa.builder.module.regions[nb] { #outOfBounds -> [], r -> r.params };
@@ -337,7 +338,7 @@ cf_lower_clone_funcs(f0: CandidateFolder) -> CandidateFolder {
           match f.src.funcs[bfid] {
             #outOfBounds -> f,
             base_fn -> lower_one_clone(
-              f,
+              f with { cur_func_cryptosafe = zir_is_cryptosafe_func(f.src, bfid) },
               ci,
               nb,
               outcome.projected_args,

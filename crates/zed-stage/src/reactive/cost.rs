@@ -41,11 +41,11 @@ pub(super) fn compute_region_meta(module: &ZirModule) -> RegionMeta {
     let mut parent_region = vec![None; r_len];
 
     let mut stack: Vec<MetaFrame> = Vec::new();
-    for (_, func) in module.funcs.iter_enumerated() {
+    for (fid, func) in module.funcs.iter_enumerated() {
         stack.push(MetaFrame {
             rid: func.body,
             depth: 0,
-            crypto: false,
+            crypto: module.cryptosafe_funcs.contains(&fid),
             theta: None,
             parent: None,
         });
@@ -117,12 +117,18 @@ fn push_child_meta(
         NodeKind::Theta { body } => push(body, depth, crypto, Some(nid)),
         NodeKind::Lambda { body, .. } => push(body, 0, crypto, None),
         NodeKind::Gamma { branches }
-        | NodeKind::ParFork { branches, .. }
         | NodeKind::DagSchedule {
             chunks: branches, ..
         } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                 push(br, depth, crypto, theta);
+            }
+        }
+        NodeKind::ParFork { branches, .. } => {
+            let child_crypto =
+                crypto || module.par_fork_plan_for(nid).is_some_and(|p| p.cryptosafe);
+            for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                push(br, depth, child_crypto, theta);
             }
         }
         NodeKind::ParBool {

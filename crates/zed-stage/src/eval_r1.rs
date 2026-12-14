@@ -108,7 +108,7 @@ impl PureFnTable {
         interner: &Interner,
     ) {
         for (&def_id, &raw_did) in &self.raw_annotated_decls {
-            if decl_has_fuel_annot(ast, interner, raw_did) {
+            if decl_has_pe_barrier_annot(ast, interner, raw_did) {
                 self.funcs.remove(&def_id);
                 self.purity.insert(def_id, Purity::Impure);
             }
@@ -117,11 +117,11 @@ impl PureFnTable {
     }
 }
 
-fn decl_has_fuel_annot(ast: &AstArena, interner: &Interner, mut decl_id: DeclId) -> bool {
+fn decl_has_pe_barrier_annot(ast: &AstArena, interner: &Interner, mut decl_id: DeclId) -> bool {
     while let Some(Decl::Annotated { annots, decl }) = ast.decl(decl_id) {
         if annots
             .iter()
-            .any(|a| interner.resolve(a.name) == Some("fuel"))
+            .any(|a| matches!(interner.resolve(a.name), Some("fuel" | "cryptosafe")))
         {
             return true;
         }
