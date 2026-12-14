@@ -128,20 +128,16 @@ local normalize_virtual_path(raw: Utf8String) -> #ok(Utf8String) | #err(Utf8Stri
 ///
 /// ## Returns
 /// `#ok(confined_path)` or `#err(reason)` when [raw_path] is empty or escapes [root].
-confine_mcp_virtual_path(
-  root: Utf8String | #none,
-  raw_path: Utf8String,
-) -> #ok(Utf8String) | #err(Utf8String) = if raw_path.byte_len == 0 {
-  #err("MCP target path must not be empty")
-} else {
+confine_mcp_virtual_path(root: Utf8String | #none, raw_path: Utf8String) -> #ok(Utf8String)
+  | #err(Utf8String) = if raw_path.byte_len == 0 { #err("MCP target path must not be empty") } else {
   match root {
     #none -> #ok(raw_path),
     r -> match normalize_virtual_path(r) {
       #err(e) -> #err(e),
       #ok(nr) -> if nr.byte_len == 0 { #err("MCP `--root` must not be empty") } else {
-        comb = if str_starts_with(raw_path, "/") { raw_path } else if nr == "/" {
-          "/" ++ raw_path
-        } else { nr ++ "/" ++ raw_path };
+        comb = if str_starts_with(raw_path, "/") { raw_path } else if nr == "/" { "/" ++ raw_path } else {
+          nr ++ "/" ++ raw_path
+        };
         match normalize_virtual_path(comb) {
           #err(_) -> #err("MCP path `" ++ raw_path ++ "` escapes workspace root `" ++ r ++ "`"),
           #ok(nt) -> {

@@ -119,8 +119,8 @@ revoked_grant_err(grant_id: int) -> LiveEvalError = #capDenied(
   "capability grant #" ++ dec_str(grant_id) ++ " was revoked in table",
 );
 
-/// Marks [grant_id] revoked and immediately invalidates/retires all live and retired slots
-/// authorized by [grant_id].
+/// Marks [grant_id] revoked and immediately invalidates/retires all live and retired slots authorized by
+/// [grant_id].
 ///
 /// Mirrors `LiveCodeTable::revoke_slots_for_grant`.
 table_revoke_slots_for_grant(table: LiveCodeTable, grant_id: int) -> LiveCodeTable {

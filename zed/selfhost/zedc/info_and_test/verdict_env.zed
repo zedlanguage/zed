@@ -1,5 +1,5 @@
-//! Backend, target ISA, optimization policy, and `zed-rt` `Word`/atom ABI fingerprint folded into
-//! cached test and mutation verdict keys (`design/06-01 §1.1`).
+//! Backend, target ISA, optimization policy, and `zed-rt` `Word`/atom ABI fingerprint folded into cached test
+//! and mutation verdict keys (`design/06-01 §1.1`).
 //!
 //! Mirrors: crates/zedc/src/info_and_test/verdict.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 

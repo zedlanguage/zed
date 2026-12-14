@@ -164,10 +164,7 @@ local unwrap_annotated_decl(arena: AstArena, id: DeclId) -> DeclId {
     initial .cur = id;
     initial .done = false;
     while !done;
-    (cur', done') = match arena_decl(arena, cur) {
-      #annotated(an) -> (an.decl, false),
-      _ -> (cur, true),
-    };
+    (cur', done') = match arena_decl(arena, cur) { #annotated(an) -> (an.decl, false), _ -> (cur, true) };
   }.cur
 }
 
@@ -224,10 +221,7 @@ local hash_decl_struct(h: Hasher, arena: AstArena, it: StringInterner, st: DeclS
   loop j {
     initial .acc = h1.write_u64(st.fields.len);
     while j < st.fields.len;
-    acc' = match st.fields[j] {
-      #outOfBounds -> acc,
-      f -> hash_struct_field(acc, arena, it, f),
-    };
+    acc' = match st.fields[j] { #outOfBounds -> acc, f -> hash_struct_field(acc, arena, it, f) };
   }.acc
 }
 

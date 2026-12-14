@@ -74,8 +74,8 @@ live_table_new(config: LiveTableConfig) -> LiveCodeTable = LiveCodeTable(
   force_promote_fail: false,
 );
 
-/// Revokes [grant_id] inside [table] so cloned capability copies and all slots authorized by
-/// [grant_id] fail closed immediately.
+/// Revokes [grant_id] inside [table] so cloned capability copies and all slots authorized by [grant_id] fail
+/// closed immediately.
 ///
 /// Mirrors `LiveCodeTable::revoke_grant`.
 live_table_revoke_grant(table: LiveCodeTable, grant_id: int) -> LiveCodeTable = table_revoke_slots_for_grant(

@@ -346,10 +346,7 @@ plan_cpu_tiers_build_with_policy(
   verify_pins: bool,
   has_manifest: bool,
   pins_verified: bool,
-) -> #ok(BuildPlanConfig) | #err(Utf8String) = match validate_cpu_tiers_target(
-  args.cpu_tiers,
-  eff_target,
-) {
+) -> #ok(BuildPlanConfig) | #err(Utf8String) = match validate_cpu_tiers_target(args.cpu_tiers, eff_target) {
   #err(e) -> #err(e),
   #ok(_) -> if args.output == "" { #err("missing required `-o <output>` path") } else if verify_pins
     && !has_manifest { #err("pin verification requires a package entry") } else if verify_pins

@@ -334,13 +334,10 @@ hash_dot_bind_meta(
 ///
 /// ## Returns
 /// Pair `(updated_hasher, has_dot_meta)`.
-hash_decl_dot_meta(
-  arena: AstArena,
-  id: int,
-  decl: AstDecl,
-  interner: StringInterner,
-  h: FramedHasher,
-) -> (FramedHasher, bool) = match arena.syntax_mode {
+hash_decl_dot_meta(arena: AstArena, id: int, decl: AstDecl, interner: StringInterner, h: FramedHasher) -> (
+  FramedHasher,
+  bool,
+) = match arena.syntax_mode {
   #legacy -> (h, false),
   #dotAssign -> match arena.decl_dot_metas.get(id) {
     #notFound -> (h, false),
