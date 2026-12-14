@@ -54,6 +54,8 @@ mod proof_opts_bce;
 mod proof_taint;
 /// Native Cranelift CPU SIMD lowering for `i1` XNOR-popcnt, `t1_58`/`i2`/`i4` dynamic shuffle LUTs, `i8` VNNI/SDOT, and `Fixed(m, n)`.
 pub mod quant_simd;
+#[cfg(test)]
+mod r10_sweep_cov_tests;
 mod root_i64;
 pub mod rt_archive;
 mod rt_archive_abi;

@@ -1,0 +1,279 @@
+//! Targeted coverage sweep unit tests for `match_gen.rs` and `ssa_ctrl.rs`.
+
+#![forbid(unsafe_code)]
+
+use crate::abi_map::{AtomTable, declare_rt_symbols, make_sig};
+use crate::match_gen::{
+    analyze_module_switch_plans, dump_module_clif, dump_module_clif_with_share_roots,
+    emit_switch_dispatch,
+};
+use crate::{
+    CodegenError, OptLevel, host_isa, proof_opts::analyze_module_opts, ssa_lower::lower_module,
+};
+use cranelift_codegen::ir::{InstBuilder, types::I64};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{Module, default_libcall_names};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::{error::Error, slice::from_ref};
+use zed_intern::SymId;
+use zed_num::Int;
+use zed_span::Span;
+use zed_zir::NodeKind::{Apply, Gamma, Theta};
+use zed_zir::RegionKind::{ElseBody, ElseHandler, GammaBranch, ThetaBody};
+use zed_zir::{
+    ApplyTarget::Direct, ConstVal, DomainSummary, EdgeFact, ElseArm, FuncId, IdSpan, IntInterval,
+    ModuleBuilder, ModuleRcPlan, NodeId, ParamSpec, PrimOp, RegionId, ShareRoots, ValueId,
+    ZirError, ZirModule, ZirType, plan_module_rc,
+};
+
+type TestRes = Result<(), Box<dyn Error>>;
+type ModRc = Result<(ZirModule, ModuleRcPlan), Box<dyn Error>>;
+type GammaOut = Result<(ZirModule, ModuleRcPlan, NodeId, Option<NodeId>), Box<dyn Error>>;
+const SP: Span = Span::synthetic();
+
+fn dup<T: Clone>(v: &T) -> T {
+    v.clone()
+}
+fn bint(lo: i64, hi: i64) -> EdgeFact {
+    let iv = IntInterval::closed(Int::from(lo), Int::from(hi));
+    EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(iv))
+}
+fn af(s: SymId) -> EdgeFact {
+    EdgeFact::typed(ZirType::Atom(Some(s)))
+}
+fn ci(b: &mut ModuleBuilder, r: RegionId, k: i64, f: &EdgeFact) -> Result<ValueId, ZirError> {
+    Ok(b.emit_const(r, ConstVal::Int(Int::from(k)), f.clone(), SP)?
+        .1)
+}
+fn bad(b: &mut ModuleBuilder, r: RegionId, v: ValueId, f: &EdgeFact) -> Result<ValueId, ZirError> {
+    let (_, o) = b.emit_prim(r, PrimOp::BoxAllocZeroed, &[v, v], f.clone(), SP)?;
+    Ok(o)
+}
+fn lower_obj(zir: &ZirModule, rc: &ModuleRcPlan, opt_on: bool) -> Result<(), CodegenError> {
+    let opt = analyze_module_opts(zir, rc, opt_on);
+    let isa = host_isa(OptLevel::Fast)?;
+    let mut obj = ObjectModule::new(ObjectBuilder::new(isa, "r10", default_libcall_names())?);
+    let rt = declare_rt_symbols(&mut obj)?;
+    lower_module(zir, rc, &opt, &mut obj, rt, AtomTable::default(), 0).map(|_| ())
+}
+fn chk(r: Result<(), CodegenError>, s: &str) {
+    assert!(matches!(r, Err(CodegenError::Backend(ref m)) if m.contains(s)));
+}
+
+fn build_switch(keys: &[i64], mode: u8) -> ModRc {
+    let (mut b, inf) = (ModuleBuilder::new(), bint(i64::MIN, i64::MAX));
+    let bf = EdgeFact::typed(ZirType::Bool);
+    let mut pf = inf.clone();
+    if mode == 4 {
+        pf = af(SymId(keys[0] as u32));
+    }
+    let (fid, root, ps) = b.begin_function(SymId(1), &[ParamSpec::new(pf)], true, SP)?;
+    b.set_entry(fid);
+    let (n, mut cur, mut pend) = (ps[0], root, Vec::with_capacity(keys.len()));
+    for (idx, &k) in keys.iter().enumerate() {
+        let pr = if mode == 4 {
+            let op = PrimOp::AtomIs(SymId(k as u32));
+            b.emit_prim(cur, op, &[n], bf.clone(), SP)?.1
+        } else {
+            let ck = ci(&mut b, cur, k, &bint(k, k))?;
+            b.emit_prim(cur, PrimOp::Eq, &[n, ck], bf.clone(), SP)?.1
+        };
+        let (th, _) = b.create_region(GammaBranch, &[])?;
+        let (el, _) = b.create_region(GammaBranch, &[])?;
+        let rv = match (mode, idx) {
+            (1, 0) => bad(&mut b, th, n, &inf)?,
+            _ => ci(&mut b, th, idx as i64 + 1, &inf)?,
+        };
+        b.set_region_results(th, &[rv])?;
+        pend.push((cur, pr, el, th));
+        cur = el;
+    }
+    let dv = match mode {
+        2 => bad(&mut b, cur, n, &inf)?,
+        3 => b.emit_apply(cur, Direct(fid), &[n], from_ref(&inf), SP)?.1[0],
+        _ => ci(&mut b, cur, 0, &inf)?,
+    };
+    let mut cv = dv;
+    while let Some((ow, pr, el, th)) = pend.pop() {
+        b.set_region_results(el, &[cv])?;
+        cv = b.emit_gamma(ow, pr, &[], &[el, th], from_ref(&inf), SP)?.1[0];
+    }
+    b.set_region_results(root, &[cv])?;
+    let m = b.finish();
+    Ok((m.clone(), plan_module_rc(&m)?))
+}
+
+fn build_else(tags: &[SymId], mode: u8) -> ModRc {
+    let (mut b, unk) = (ModuleBuilder::new(), EdgeFact::unknown());
+    let (fid, root, ps) = b.begin_function(SymId(2), &[ParamSpec::new(unk.clone())], true, SP)?;
+    b.set_entry(fid);
+    let (eb, _) = b.create_region(ElseBody, &[])?;
+    let mut bv = ps[0];
+    if mode == 0 {
+        bv = bad(&mut b, eb, ps[0], &unk)?;
+    }
+    b.set_region_results(eb, &[bv])?;
+    let mut arms = Vec::with_capacity(tags.len());
+    for (idx, &atom) in tags.iter().enumerate() {
+        let mut pf = unk.clone();
+        if idx == 0 {
+            pf = af(atom);
+        }
+        let (hr, _) = b.create_region(ElseHandler, &[ParamSpec::new(pf)])?;
+        let hv = match (mode, idx) {
+            (1, 0) | (2, 2) => bad(&mut b, hr, ps[0], &unk)?,
+            (4, 0) => {
+                let c0 = ci(&mut b, hr, 0, &unk)?;
+                b.emit_apply(hr, Direct(fid), &[c0], from_ref(&unk), SP)?.1[0]
+            }
+            _ => ci(&mut b, hr, idx as i64, &unk)?,
+        };
+        b.set_region_results(hr, &[hv])?;
+        arms.push(ElseArm { atom, handler: hr });
+    }
+    let mut def = None;
+    if mode == 3 {
+        let (dr, _) = b.create_region(ElseHandler, &[ParamSpec::new(unk.clone())])?;
+        let dv = bad(&mut b, dr, ps[0], &unk)?;
+        b.set_region_results(dr, &[dv])?;
+        def = Some(dr);
+    }
+    let (_, out) = b.emit_else_handle(root, eb, &arms, def, &[], from_ref(&unk), SP)?;
+    b.set_region_results(root, &[out[0]])?;
+    let m = b.finish();
+    Ok((m.clone(), plan_module_rc(&m)?))
+}
+
+fn build_gamma(static_sel: bool, bad_b1: bool) -> GammaOut {
+    let (mut b, inf) = (ModuleBuilder::new(), bint(0, 100));
+    let bf = EdgeFact::typed(ZirType::Bool);
+    let ps_in = [ParamSpec::new(bf.clone()), ParamSpec::new(inf.clone())];
+    let (fid, r, ps) = b.begin_function(SymId(4), &ps_in, true, SP)?;
+    b.set_entry(fid);
+    let mut sel = ps[0];
+    if static_sel {
+        sel = b.emit_const(r, ConstVal::Bool(true), bf, SP)?.1;
+    }
+    let (b0, _) = b.create_region(GammaBranch, &[])?;
+    let (b1, _) = b.create_region(GammaBranch, &[])?;
+    let z0 = ci(&mut b, b0, 0, &inf)?;
+    b.set_region_results(b0, &[z0])?;
+    let (anid, v1) = if bad_b1 {
+        (None, bad(&mut b, b1, ps[1], &inf)?)
+    } else {
+        let (nid, o) = b.emit_apply(b1, Direct(fid), &ps, from_ref(&inf), SP)?;
+        (Some(nid), o[0])
+    };
+    b.set_region_results(b1, &[v1])?;
+    let (gnid, g) = b.emit_gamma(r, sel, &[], &[b0, b1], from_ref(&inf), SP)?;
+    b.set_region_results(r, &g)?;
+    let m = b.finish();
+    Ok((m.clone(), plan_module_rc(&m)?, gnid, anid))
+}
+
+#[test]
+fn match_gen_dispatch_share_roots_and_error_edges() -> TestRes {
+    let isa = host_isa(OptLevel::Fast)?;
+    let mut cm = ObjectModule::new(ObjectBuilder::new(isa, "sw", default_libcall_names())?);
+    let (mut fctx, mut fbc) = (cm.make_context(), FunctionBuilderContext::new());
+    let sig = make_sig(&cm, &[I64], &[I64]);
+    let s1: [&[i64]; 3] = [&[], &[1, 2], &[0, 7, 14]];
+    let s2: [&[i64]; 3] = [&[5, 6, 7], &[10, 100, 200], &[0, 5000, 10_000]];
+    for keys in s1.into_iter().chain(s2) {
+        cm.clear_context(&mut fctx);
+        fctx.func.signature = sig.clone();
+        let mut b = FunctionBuilder::new(&mut fctx.func, &mut fbc);
+        let en = b.create_block();
+        b.append_block_params_for_function_params(en);
+        b.switch_to_block(en);
+        b.seal_block(en);
+        let (k0, def) = (b.block_params(en)[0], b.create_block());
+        let cases: Vec<_> = keys.iter().map(|&k| (k, b.create_block())).collect();
+        emit_switch_dispatch(&mut b, k0, &cases, def);
+        for blk in cases.into_iter().map(|(_, blk)| blk).chain([def]) {
+            b.switch_to_block(blk);
+            b.seal_block(blk);
+            b.ins().return_(&[k0]);
+        }
+        b.finalize(cm.target_config());
+    }
+    let (mut m, rc) = build_switch(&[1, 1, 2], 0)?;
+    let opt = analyze_module_opts(&m, &rc, true);
+    assert!(analyze_module_switch_plans(&m, &ModuleRcPlan::default(), &opt).is_empty());
+    let ps = analyze_module_switch_plans(&m, &rc, &opt);
+    let p = ps[0];
+    assert_eq!((ps.len(), p.arm_count, p.key_count, dup(&p)), (1, 3, 3, p));
+    assert!(format!("{p:?}").contains("arm_count"));
+    let (at, sr_in) = (AtomTable::default, ShareRoots::new());
+    let sr = dump_module_clif_with_share_roots(&m, &rc, at(), OptLevel::Fast, true, &sr_in)?;
+    assert!(sr.contains("function"));
+    let c1: [(&[i64], u8, bool); 2] = [(&[0, 1], 3, true), (&[10, 11], 4, true)];
+    let c2: [(&[i64], u8, bool); 2] = [(&[1, 2], 1, false), (&[1, 2], 2, false)];
+    for (k, md, ok) in c1.into_iter().chain(c2) {
+        let (z, r) = build_switch(k, md)?;
+        let res = dump_module_clif(&z, &r, at(), OptLevel::Fast, true);
+        assert_eq!(res.is_ok(), ok);
+    }
+    if let Some(f) = m.funcs.get_mut(FuncId(0)) {
+        f.body = RegionId(99);
+    }
+    assert!(dump_module_clif(&m, &rc, at(), OptLevel::Fast, true).is_err());
+    Ok(())
+}
+
+#[test]
+fn ssa_ctrl_gamma_theta_apply_and_else_handle_edges() -> TestRes {
+    let (mut m_sf, rc_sf, _, anid) = build_gamma(true, false)?;
+    lower_obj(&m_sf, &rc_sf, true)?;
+    if let Some(n) = anid.and_then(|id| m_sf.nodes.get_mut(id)) {
+        n.kind = Apply {
+            target: Direct(FuncId(999)),
+        };
+    }
+    chk(lower_obj(&m_sf, &rc_sf, false), "missing func meta");
+    let (m_sfb, rc_sfb, _, _) = build_gamma(true, true)?;
+    chk(lower_obj(&m_sfb, &rc_sfb, true), "BoxAllocZeroed");
+    let (mut mg, rcg, gnid, _) = build_gamma(false, true)?;
+    mg.region_pool[0] = RegionId(999);
+    chk(lower_obj(&mg, &rcg, false), "BoxAllocZeroed");
+    if let Some(n) = mg.nodes.get_mut(gnid) {
+        n.kind = Gamma {
+            branches: IdSpan::EMPTY,
+        };
+    }
+    chk(lower_obj(&mg, &rcg, false), "empty gamma branches");
+    if let Some(n) = mg.nodes.get_mut(gnid) {
+        n.inputs = IdSpan::EMPTY;
+    }
+    chk(lower_obj(&mg, &rcg, false), "gamma missing selector");
+    let (mut bt, inf) = (ModuleBuilder::new(), bint(0, 100));
+    let bf = EdgeFact::typed(ZirType::Bool);
+    let (ft, rt, pt) = bt.begin_function(SymId(6), &[ParamSpec::new(inf.clone())], true, SP)?;
+    bt.set_entry(ft);
+    let (tb, tps) = bt.create_region(ThetaBody, &[ParamSpec::new(inf.clone())])?;
+    let (_, cond) = bt.emit_const(tb, ConstVal::Bool(false), bf, SP)?;
+    let bad_t = bad(&mut bt, tb, tps[0], &inf)?;
+    bt.set_region_results(tb, &[cond, bad_t])?;
+    let (tnid, to) = bt.emit_theta(rt, tb, &[pt[0]], &[inf], SP)?;
+    bt.set_region_results(rt, &to)?;
+    let mut mt = bt.finish();
+    let rct = plan_module_rc(&mt)?;
+    chk(lower_obj(&mt, &rct, false), "BoxAllocZeroed");
+    if let Some(n) = mt.nodes.get_mut(tnid) {
+        n.kind = Theta {
+            body: RegionId(999),
+        };
+    }
+    chk(lower_obj(&mt, &rct, false), "theta missing continue pred");
+    let (t0, t1, t2) = (SymId(20), SymId(21), SymId(22));
+    for (tags, mode) in [(&[t0][..], 0), (&[t0][..], 1), (&[][..], 3)] {
+        let (m, rc) = build_else(tags, mode)?;
+        chk(lower_obj(&m, &rc, false), "BoxAllocZeroed");
+    }
+    let (mut m_es, rc_es) = build_else(&[t0, t1, t2], 2)?;
+    m_es.else_arm_pool[1].atom = t0;
+    chk(lower_obj(&m_es, &rc_es, false), "BoxAllocZeroed");
+    let (m_et, rc_et) = build_else(&[t0], 4)?;
+    lower_obj(&m_et, &rc_et, true)?;
+    Ok(())
+}
