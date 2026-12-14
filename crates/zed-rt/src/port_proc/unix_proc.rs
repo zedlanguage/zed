@@ -353,5 +353,9 @@ mod tests {
             ProcStatus::Exit(ExitCode::from_u8(1))
         );
         assert_eq!(decode_wait_status(15), ProcStatus::Signal(15));
+        assert_eq!(wait_pid_blocking(-1), ProcStatus::Signal(SIGKILL));
+        assert!(wait_pid_with_deadline(-1, 0, 0).is_err());
+        wait_for_grace_exit(0, 0);
+        assert!(!peek_pid_exited(c_int::MAX));
     }
 }
