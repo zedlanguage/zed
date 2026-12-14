@@ -10,7 +10,7 @@ pub mod emit;
 mod exec;
 mod ir_fastdiv_bounds;
 mod ir_reduce_evl;
-mod ir_vec;
+pub(crate) mod ir_vec;
 /// Content-addressed target-validated SIMD kernel plans and inspection reports.
 pub mod plan;
 /// Bit-exact scalar reference oracles for differential verification.
