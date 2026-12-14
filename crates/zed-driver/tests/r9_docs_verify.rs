@@ -283,7 +283,7 @@ fn docs_verify_all_26_pages_59_snippets_and_live_node_v8_suite() -> TestRes {
             js_rep.get("directivesChecked")?.i64()?,
             js_rep.get("wasmModules")?.i64()?,
         ),
-        (26, 28, 32, 60, 12, 12, 130, 1)
+        (26, 45, 41, 86, 12, 12, 130, 1)
     );
     assert!(js_rep.get("wasmBytes")?.i64()? > 50_000);
     assert!(
@@ -365,7 +365,7 @@ fn docs_verify_all_26_pages_59_snippets_and_live_node_v8_suite() -> TestRes {
             file_idx += 1;
         }
     }
-    assert_eq!((exec_ok, err_ok, parity_ok), (54, 6, 6));
+    assert_eq!((exec_ok, err_ok, parity_ok), (71, 15, 8));
     Ok(())
 }
 

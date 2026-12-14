@@ -583,6 +583,9 @@ async function verifyLandingAndControls(siteInfo) {
       } else if (ctrl.kind === 'checkbox') {
         assert.ok(ctrl.initialValue === 'true' || ctrl.initialValue === 'false', `${origin}/${id}: checkbox ${ctrl.name} must bind a bool`);
         values = ['true', 'false'];
+      } else if (ctrl.kind === 'text') {
+        assert.ok(ctrl.initialValue.startsWith('"') && ctrl.initialValue.endsWith('"'), `${origin}/${id}: text ${ctrl.name} must bind a string literal`);
+        values = [ctrl.initialValue, '"Zed"'];
       } else {
         throw new Error(`${origin}/${id}: unknown control kind ${ctrl.kind}`);
       }

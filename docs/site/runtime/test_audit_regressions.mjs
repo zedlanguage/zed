@@ -6,6 +6,14 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { loadPlaygroundCompiler } from './playground_wasm.js';
+import {
+  decodeZedStringLiteral,
+  encodeZedStringLiteral,
+  parseDirectives,
+  snapNumericLiteral,
+  writeBindingValue,
+} from './directives.js';
+import { renderSingleOutputWidget } from './controls_ui.js';
 import { parseProgram } from './reactive_parser.js';
 
 // 1. Deeply nested parenthesized and unary expressions must return a clean
@@ -81,6 +89,48 @@ import { parseProgram } from './reactive_parser.js';
   } finally {
     await fs.rm(tmpPath, { force: true });
   }
+}
+
+// 3. Text control directives & bar/table/sparkline output widgets must parse,
+//    round-trip, snap integer sliders cleanly, and escape HTML safely.
+{
+  const src = [
+    '//@control greeting text label="Greeting"',
+    '//@control count slider min=1 max=10 step=1 label="Count"',
+    '//@output score bar min=0 max=100 label="Score" unit="%"',
+    '//@output summary table label="Summary"',
+    '//@output series sparkline label="Trend"',
+    'main() -> int = { greeting = "Hello"; count = 3; count };',
+  ].join('\n');
+  const parsed = parseDirectives(src);
+  assert.equal(parsed.controls.length, 2);
+  assert.equal(parsed.controls[0].kind, 'text');
+  assert.equal(decodeZedStringLiteral(parsed.controls[0].initialValue), 'Hello');
+  const encoded = encodeZedStringLiteral('Hi "Zed"\\ok');
+  assert.equal(encoded, '"Hi \\"Zed\\"\\\\ok"');
+  assert.equal(decodeZedStringLiteral(encoded), 'Hi "Zed"\\ok');
+  const updated = writeBindingValue(parsed.visibleCode, 'greeting', encoded);
+  assert.ok(updated.includes(`greeting = ${encoded};`));
+  assert.equal(snapNumericLiteral(4.6, parsed.controls[1]), '5');
+
+  const barHtml = renderSingleOutputWidget(parsed.outputs[0], { surface: '75', number: 75 }, '');
+  assert.ok(barHtml.includes('role="meter"') && barHtml.includes('width:75.0%'));
+
+  const tableHtml = renderSingleOutputWidget(
+    parsed.outputs[1],
+    { surface: '{ user = "<script>", score = 95 }' },
+    '',
+  );
+  assert.ok(tableHtml.includes('<table class="out-table">'));
+  assert.ok(!tableHtml.includes('<script>'));
+  assert.ok(tableHtml.includes('&lt;script&gt;'));
+
+  const sparkHtml = renderSingleOutputWidget(
+    parsed.outputs[2],
+    { surface: '[2, 5, 3, 9, 7]' },
+    '',
+  );
+  assert.ok(sparkHtml.includes('<svg class="out-sparkline"') && sparkHtml.includes('<polyline'));
 }
 
 console.log('AUDIT_JS_REGRESSIONS_OK');

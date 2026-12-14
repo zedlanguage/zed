@@ -3,7 +3,12 @@
 
 import { highlightZed } from '../highlight.js';
 import { escapeHtml } from '../visualizers/map_table.js';
-import { readBindingValue, snapNumericLiteral } from './directives.js';
+import {
+  decodeZedStringLiteral,
+  encodeZedStringLiteral,
+  readBindingValue,
+  snapNumericLiteral,
+} from './directives.js';
 
 export function renderControlsBar(container, controls, { onControlChange } = {}) {
   container.innerHTML = '';
@@ -64,6 +69,22 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
         const cur = readBindingValue(code, ctrl.name);
         if (cur !== null && Number.isFinite(Number(cur)) && document.activeElement !== input) {
           input.value = snapNumericLiteral(cur, ctrl);
+        }
+      });
+    } else if (ctrl.kind === 'text') {
+      const initial = decodeZedStringLiteral(ctrl.initialValue);
+      field.innerHTML = `
+        <label class="ctrl-label" for="${id}">${escapeHtml(ctrl.label)}</label>
+        <input id="${id}" class="ctrl-text" type="text" value="${escapeHtml(initial)}">
+      `;
+      const input = field.querySelector('input');
+      input.addEventListener('input', () => {
+        onControlChange?.(ctrl.name, encodeZedStringLiteral(input.value));
+      });
+      syncers.push((code) => {
+        const cur = readBindingValue(code, ctrl.name);
+        if (cur !== null && document.activeElement !== input) {
+          input.value = decodeZedStringLiteral(cur);
         }
       });
     } else if (ctrl.kind === 'checkbox') {
@@ -152,6 +173,119 @@ function isFailureAtom(surface) {
   return typeof surface === 'string' && surface.startsWith('#') && surface !== '#ok';
 }
 
+function splitTopLevelItems(inner) {
+  const items = [];
+  let cur = '';
+  let depth = 0;
+  let inStr = false;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (inStr) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < inner.length) {
+        cur += inner[i + 1];
+        i += 1;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      cur += ch;
+    } else if (ch === '{' || ch === '[' || ch === '(') {
+      depth += 1;
+      cur += ch;
+    } else if (ch === '}' || ch === ']' || ch === ')') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+    } else if (ch === ',' && depth === 0) {
+      if (cur.trim()) items.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) items.push(cur.trim());
+  return items;
+}
+
+function renderTableWidget(label, surface, unit) {
+  const trimmed = surface.trim();
+  let rows = [];
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const inner = trimmed.slice(1, -1).trim();
+    for (const part of splitTopLevelItems(inner)) {
+      const sep = part.includes('->') ? '->' : '=';
+      const idx = part.indexOf(sep);
+      if (idx !== -1) {
+        rows.push([part.slice(0, idx).trim(), part.slice(idx + sep.length).trim()]);
+      } else {
+        rows.push(['item', part]);
+      }
+    }
+  } else if (
+    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+    (trimmed.startsWith('(') && trimmed.endsWith(')'))
+  ) {
+    const inner = trimmed.slice(1, -1).trim();
+    rows = splitTopLevelItems(inner).map((val, idx) => [`#${idx}`, val]);
+  } else {
+    rows = [['value', trimmed]];
+  }
+  return `
+    <div class="out-card out-card-table">
+      <div class="out-card-label">${label}</div>
+      <table class="out-table">
+        <tbody>
+          ${rows
+            .map(
+              ([k, v]) =>
+                `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}${unit}</td></tr>`,
+            )
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderSparklineWidget(label, surface, unit) {
+  const nums = (surface.match(/-?\d+(?:\.\d+)?/g) || [])
+    .map(Number)
+    .filter((n) => Number.isFinite(n));
+  if (nums.length < 2) {
+    return `
+      <div class="out-card out-card-number">
+        <div class="out-card-label">${label}</div>
+        <div class="out-card-big">${escapeHtml(surface)}${unit}</div>
+      </div>
+    `;
+  }
+  const min = Math.min(...nums);
+  const max = Math.max(...nums);
+  const span = max - min || 1;
+  const w = 180;
+  const h = 44;
+  const pad = 4;
+  const pts = nums.map((n, idx) => {
+    const x = pad + (idx / (nums.length - 1)) * (w - pad * 2);
+    const y = h - pad - ((n - min) / span) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  return `
+    <div class="out-card out-card-sparkline">
+      <div class="out-card-row">
+        <span class="out-card-label">${label}</span>
+        <span class="out-card-num">${escapeHtml(String(min))}..${escapeHtml(String(max))}${unit}</span>
+      </div>
+      <svg class="out-sparkline" viewBox="0 0 ${w} ${h}" role="img" aria-label="${label} sparkline">
+        <polyline fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${pts.join(' ')}" />
+      </svg>
+    </div>
+  `;
+}
+
 /**
  * Display surface for one output entry. Floats keep their exact surface unless the
  * `//@output ... digits=N` directive asks for at most N decimal places.
@@ -164,7 +298,7 @@ export function formatOutputSurface(spec, entry) {
   return Number.isInteger(rounded) ? rounded.toFixed(1) : String(rounded);
 }
 
-function renderSingleOutputWidget(spec, entry, stdout) {
+export function renderSingleOutputWidget(spec, entry, stdout) {
   const label = escapeHtml(spec.label);
   const unit = spec.unit ? ` <span class="out-unit">${escapeHtml(spec.unit)}</span>` : '';
 
@@ -187,7 +321,7 @@ function renderSingleOutputWidget(spec, entry, stdout) {
   }
 
   const surface = formatOutputSurface(spec, entry);
-  if (spec.display === 'meter') {
+  if (spec.display === 'meter' || spec.display === 'bar') {
     const num = typeof entry.number === 'number' ? entry.number : Number(surface);
     const span = spec.max - spec.min || 1;
     const pct = Number.isFinite(num)
@@ -204,6 +338,14 @@ function renderSingleOutputWidget(spec, entry, stdout) {
         </div>
       </div>
     `;
+  }
+
+  if (spec.display === 'table') {
+    return renderTableWidget(label, surface, unit);
+  }
+
+  if (spec.display === 'sparkline') {
+    return renderSparklineWidget(label, surface, unit);
   }
 
   if (spec.display === 'badge' || spec.display === 'status') {

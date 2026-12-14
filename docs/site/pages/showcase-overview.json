@@ -5,11 +5,11 @@
   "bfsLevel": 0,
   "anchor": "#showcase-overview",
   "title": "Why Zed? Friendly Syntax, Native Speed",
-  "summary": "Write clean, readable code like a modern scripting language and get tiny, fast native programs — with no null pointers, no surprise exceptions, and no garbage-collector pauses.",
+  "summary": "Write clean, readable code like a modern scripting language and get tiny, fast native programs \u2014 with no null pointers, no surprise exceptions, and no garbage-collector pauses.",
   "highlights": [
     "Clean, expression-oriented syntax with explicit loop generations (`acc'` for a single value, `.total'` for a named record).",
     "Division by zero, out-of-range indexes, and unit mix-ups are caught before your program ever runs.",
-    "Compiles to standalone native programs under 1 MB across 7 targets — or runs right here in your browser."
+    "Compiles to standalone native programs under 1 MB across 7 targets \u2014 or runs right here in your browser."
   ],
   "prerequisites": [],
   "seeAlso": [
@@ -20,18 +20,18 @@
   "sections": [
     {
       "heading": "Two Big Ideas Power Everything",
-      "body": "Idea one: in Zed, a value never changes after it is created. So every program is really a map of \"this value is computed from those values\" — a dependency graph with no hidden updates and no loops back on itself, and the compiler proves that for every program. Idea two: because nothing is hidden, the compiler can safely run any part of your code early, while it compiles, whenever the inputs are already known. Almost every feature you will meet in this guide grows out of these two ideas.",
+      "body": "Idea one: in Zed, a value never changes after it is created. So every program is really a map of \"this value is computed from those values\" \u2014 a dependency graph with no hidden updates and no loops back on itself, and the compiler proves that for every program. Idea two: because nothing is hidden, the compiler can safely run any part of your code early, while it compiles, whenever the inputs are already known. Almost every feature you will meet in this guide grows out of these two ideas.",
       "keyPoints": [
         "From idea one: independent work runs on all your CPU cores with no locks, memory is recycled the moment it is no longer needed (no garbage collector), and you get the same answer on 1 core or 64.",
         "From idea two: checks the compiler can prove simply disappear, lookup tables are built while compiling, and units, types, and proofs cost nothing when your program runs.",
-        "You never have to ask for any of this — you just write ordinary, readable functions."
+        "You never have to ask for any of this \u2014 you just write ordinary, readable functions."
       ]
     },
     {
       "heading": "How Loop Generations Work (`acc'` vs `.total'`)",
-      "body": "Because values are immutable, loops never overwrite an existing variable. Instead, `acc` is the current generation and `acc'` is the next generation. Use a trailing `acc'` when a loop returns one scalar value, or dot-expose `.total'` and `.count'` when a loop returns a record of several fields — see the second tab to compare both side by side.",
+      "body": "Because values are immutable, loops never overwrite an existing variable. Instead, `acc` is the current generation and `acc'` is the next generation. Use a trailing `acc'` when a loop returns one scalar value, or dot-expose `.total'` and `.count'` when a loop returns a record of several fields \u2014 see the second tab to compare both side by side.",
       "keyPoints": [
-        "In the first tab, `.total = 0` sets the starting value and `total' = ...` computes the next step — move the cutoff slider or toggle the bonus to see it recompile live.",
+        "In the first tab, `.total = 0` sets the starting value and `total' = ...` computes the next step \u2014 move the cutoff slider or toggle the bonus to see it recompile live.",
         "In the second tab, both forms compute the same sum: trailing `acc'` yields a single `int`, while `.total'` and `.count'` yield a `{ total, count }` record.",
         "Reading `readings[i]` could go past the end of the list, so Zed asks you to say what happens then (`else #outOfBounds -> 0`). Crashes from bad indexes simply cannot happen."
       ]
@@ -40,7 +40,7 @@
   "examples": [
     {
       "mode": "executable",
-      "parityCheck": false,
+      "parityCheck": true,
       "id": "overview-score-pipeline",
       "title": "Weighted sensor score",
       "description": "Scores a list of readings against an adjustable cutoff, with an optional bonus.",
@@ -80,7 +80,7 @@
       "id": "showcase-overview-change-input",
       "title": "Raise the cutoff and disable the bonus",
       "prompt": "Raise the cutoff to 6 and turn off the bonus, so only readings strictly above 6 count.",
-      "hint": "Only 9 and 10 are greater than 6, so the total is 9 × 2 + 10 × 2 = 38.",
+      "hint": "Only 9 and 10 are greater than 6, so the total is 9 \u00d7 2 + 10 \u00d7 2 = 38.",
       "mode": "executable",
       "tryCode": "//@control cutoff slider min=0 max=10 step=1 label=\"Score cutoff\"\n//@control bonus checkbox label=\"Add +3 bonus per match\"\n//@output result meter label=\"Total score\" min=0 max=60 unit=\"pts\"\nscoreReading(reading: int, cutoff: int, bonus: bool) -> int = {\n  extra = if bonus then 3 else 0;\n  if reading > cutoff then reading * 2 + extra else 0\n};\n\nmain() -> int = {\n  readings = [2, 4, 6, 9, 10];\n  cutoff = 6;\n  bonus = false;\n  r = loop i {\n    initial .total = 0;\n    while i < readings.len;\n    val = readings[i] else #outOfBounds -> 0;\n    total' = total + scoreReading(reading: val, cutoff:, bonus:);\n  };\n  r.total\n};",
       "expectedOutput": "int:38"

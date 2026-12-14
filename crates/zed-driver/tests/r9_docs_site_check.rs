@@ -18,6 +18,7 @@ enum JsonVal {
     Null,
     Bool(bool),
     Num(i64),
+    Float,
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(BTreeMap<String, JsonVal>),
@@ -133,18 +134,25 @@ impl<'a> JsonParser<'a> {
 
     fn parse_int(&mut self) -> Result<JsonVal, String> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
+        while matches!(
+            self.peek(),
+            Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+        ) {
             self.pos += 1;
         }
         let slice = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|e| format!("UTF-8 number error: {e}"))?;
-        slice
-            .parse::<i64>()
-            .map(JsonVal::Num)
-            .map_err(|e| format!("Invalid integer `{slice}`: {e}"))
+        if slice.contains(['.', 'e', 'E']) {
+            slice
+                .parse::<f64>()
+                .map(|_| JsonVal::Float)
+                .map_err(|e| format!("Invalid float `{slice}`: {e}"))
+        } else {
+            slice
+                .parse::<i64>()
+                .map(JsonVal::Num)
+                .map_err(|e| format!("Invalid integer `{slice}`: {e}"))
+        }
     }
 
     fn parse_escape(&mut self) -> Result<char, String> {
@@ -289,6 +297,7 @@ fn docs_site_files_exist_and_satisfy_hygiene_and_loc_budgets() -> Result<(), Str
         "https://github.com/ZedPL/zedc",
         "https://github.com/ZedPL/libzed",
         "https://github.com/ZedPL/zed-benchmarks",
+        "https://zedlang.org/",
         "https://marketplace.visualstudio.com/items?itemName=zedlang.zed",
     ];
 

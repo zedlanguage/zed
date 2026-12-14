@@ -32,6 +32,37 @@ function toFinite(val, fallback) {
 }
 
 /**
+ * Encodes plain text as a valid double-quoted Zed string literal.
+ */
+export function encodeZedStringLiteral(text) {
+  const escaped = String(text ?? '')
+    .replaceAll('\\', '\\\\')
+    .replaceAll('"', '\\"')
+    .replaceAll('\n', '\\n')
+    .replaceAll('\r', '\\r')
+    .replaceAll('\t', '\\t');
+  return `"${escaped}"`;
+}
+
+/**
+ * Decodes a double-quoted Zed string literal into plain text for a text input control.
+ */
+export function decodeZedStringLiteral(expr) {
+  const trimmed = String(expr ?? '').trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\([\\nrt"])/g, (_, ch) => {
+        if (ch === 'n') return '\n';
+        if (ch === 'r') return '\r';
+        if (ch === 't') return '\t';
+        return ch;
+      });
+  }
+  return trimmed;
+}
+
+/**
  * Extracts the current Zed literal expression assigned to `varName`
  * (`varName = <expr>;` or `.varName = <expr>;`).
  */
@@ -117,6 +148,8 @@ export function parseDirectives(rawSource) {
       ctrl.initialValue = ctrl.defaultValue;
     } else if (ctrl.kind === 'checkbox') {
       ctrl.initialValue = 'false';
+    } else if (ctrl.kind === 'text') {
+      ctrl.initialValue = '""';
     } else if (ctrl.options.length > 0) {
       ctrl.initialValue = ctrl.options[0].value;
     } else {
