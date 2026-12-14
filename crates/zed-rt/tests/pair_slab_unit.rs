@@ -292,4 +292,27 @@ fn pair_slab_codec_sentinels_errors_and_oom_rollbacks() {
         assert!(lim_b.dec_rc(wt).is_ok());
         assert_eq!(lim_b.live_objects(), 0);
     }
+
+    // Cover `decode_niched_sentinel` fallback arm + direct `encode_niched_atom` + deep
+    // iterative-retire `free_dead_node_mut` for both slab Tuple2 and non-slab Tuple3 nodes.
+    assert_eq!(zed_rt::decode_niched_sentinel(8, leaf), Word::atom(leaf));
+    assert_eq!(zed_rt::encode_niched_atom(leaf, leaf), 0);
+    assert_eq!(zed_rt::encode_niched_atom(ovf, leaf), tagged);
+    let mut deep_heap = RtHeap::new();
+    // SAFETY: Each allocated tuple exclusively owns its child; dropping root drains retire queue.
+    unsafe {
+        let mut chain2 = Word::atom(leaf);
+        let mut chain3 = Word::atom(leaf);
+        for _ in 0..96 {
+            chain2 = deep_heap
+                .alloc_tuple_pair_owned(chain2, Word::atom(leaf))
+                .unwrap_or(Word::unit());
+            chain3 = deep_heap
+                .alloc_tuple(&[chain3, Word::atom(leaf), Word::atom(leaf)])
+                .unwrap_or(Word::unit());
+        }
+        assert!(deep_heap.dec_rc(chain2).is_ok());
+        assert!(deep_heap.dec_rc(chain3).is_ok());
+        assert_eq!(deep_heap.live_objects(), 0);
+    }
 }
