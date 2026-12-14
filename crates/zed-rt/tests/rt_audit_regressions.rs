@@ -401,6 +401,51 @@ fn ffi_desc_refinement_and_port_cap_manifest_protection_coverage() -> TestRes {
     }
     let no_parent = tmp.join("no_such_dir").join("f.txt");
     assert!(host.file_write(&no_parent.to_string_lossy(), b"x").is_err());
+    let under_file = std::path::Path::new(&new_file_s).join("child.txt");
+    assert!(
+        host.file_write(&under_file.to_string_lossy(), b"x")
+            .is_err()
+    );
+    let caps_all = PortCaps::stdio()
+        .with_stdin(true)
+        .with_stdout(true)
+        .with_stderr(true)
+        .with_clock(true);
+    assert!(caps_all.check_stdin().is_ok());
+    assert!(caps_all.check_stdout().is_ok());
+    assert!(caps_all.check_stderr().is_ok());
+    assert!(caps_all.check_clock().is_ok());
+    assert_eq!(zed_rt::normalize_port_path("/").ok().as_deref(), Some("/"));
+    assert_eq!(zed_rt::normalize_port_path(".").ok().as_deref(), Some("."));
+    assert!(zed_rt::normalize_port_path("a\\b").is_err());
+    assert!(zed_rt::normalize_port_path("a/../b").is_err());
+    for err in [
+        PortError::PermissionDenied {
+            capability: "fs.write",
+            target: "x".to_owned(),
+        },
+        PortError::InvalidPath {
+            path: "..".to_owned(),
+        },
+        PortError::NotFound {
+            path: "missing".to_owned(),
+        },
+        PortError::Io {
+            op: "fs.write",
+            detail: "e".to_owned(),
+        },
+        PortError::ReplayMismatch {
+            index: 0,
+            detail: "d".to_owned(),
+        },
+        PortError::CorruptReplayLog {
+            offset: 0,
+            detail: "c",
+        },
+        PortError::BudgetExceeded { bytes: 8, limit: 4 },
+    ] {
+        assert!(err.to_atom().is_atom());
+    }
     let _ = std::fs::remove_dir_all(&outside);
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())

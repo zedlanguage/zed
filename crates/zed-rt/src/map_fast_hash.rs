@@ -292,7 +292,7 @@ impl RtHeap {
         if let Some(leaf) = self.try_hash_leaf_fast(word, ptr, tag_v)? {
             return Ok(leaf);
         }
-        if let Some(shallow) = self.try_hash_shallow_compound_fast(word, tag_v)? {
+        if let Some(shallow) = self.try_hash_shallow_compound_fast(word, tag_v) {
             return Ok(shallow);
         }
         self.hash_compound_dag_fast(word)

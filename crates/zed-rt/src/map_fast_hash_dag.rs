@@ -27,58 +27,50 @@ use super::{H_ATOM_PAYLOAD, H_MAP, H_RECORD, H_SEQ, H_TUPLE, mix_step, mix64};
 
 impl RtHeap {
     #[inline]
-    fn try_hash_inline_or_leaf_fast(&self, word: Word) -> Result<Option<u64>, RtError> {
+    fn try_hash_inline_or_leaf_fast(&self, word: Word) -> Option<u64> {
         if word.is_scalar() {
-            return Ok(Some(self.hash_scalar_fast(word)));
+            return Some(self.hash_scalar_fast(word));
         }
-        let ptr = Self::ptr_of(word)?;
+        let ptr = Self::ptr_of(word).ok()?;
         let tag_v = self.header_ref(ptr).tag;
-        self.try_hash_leaf_fast(word, ptr, tag_v)
+        self.try_hash_leaf_fast(word, ptr, tag_v).ok().flatten()
     }
 
-    fn try_hash_shallow_seq_fast(&self, seed: u64, items: &[Word]) -> Result<Option<u64>, RtError> {
+    fn try_hash_shallow_seq_fast(&self, seed: u64, items: &[Word]) -> Option<u64> {
         let mut acc = mix_step(seed, items.len() as u64);
         for &item in items {
-            let Some(h) = self.try_hash_inline_or_leaf_fast(item)? else {
-                return Ok(None);
-            };
-            acc = mix_step(acc, h);
+            acc = mix_step(acc, self.try_hash_inline_or_leaf_fast(item)?);
         }
-        Ok(Some(mix64(acc)))
+        Some(mix64(acc))
     }
 
     /// Zero-allocation fast path for flat `Tuple`, `Array`, `Record`, and
     /// `AtomPayload` keys whose elements are scalars (including `SmallString` and
-    /// `SmallBytes`) or leaf heap values. Returns `Ok(None)` when nested compound
-    /// children require the general iterative DAG traversal.
-    pub(crate) fn try_hash_shallow_compound_fast(
-        &self,
-        word: Word,
-        tag_v: ObjTag,
-    ) -> Result<Option<u64>, RtError> {
+    /// `SmallBytes`) or leaf heap values. Returns `None` when nested compound
+    /// children or errors require the general checked iterative DAG traversal.
+    pub(crate) fn try_hash_shallow_compound_fast(&self, word: Word, tag_v: ObjTag) -> Option<u64> {
         match tag_v {
-            ObjTag::Tuple => self.try_hash_shallow_seq_fast(H_TUPLE, self.tuple_items_inner(word)?),
-            ObjTag::Array => self.try_hash_shallow_seq_fast(H_SEQ, self.array_items_inner(word)?),
+            ObjTag::Tuple => {
+                self.try_hash_shallow_seq_fast(H_TUPLE, self.tuple_items_inner(word).ok()?)
+            }
+            ObjTag::Array => {
+                self.try_hash_shallow_seq_fast(H_SEQ, self.array_items_inner(word).ok()?)
+            }
             ObjTag::Record => {
-                let fields = self.record_fields_inner(word)?;
+                let fields = self.record_fields_inner(word).ok()?;
                 let mut acc = mix_step(H_RECORD, fields.len() as u64);
                 for f in fields {
-                    let Some(vh) = self.try_hash_inline_or_leaf_fast(f.value)? else {
-                        return Ok(None);
-                    };
+                    let vh = self.try_hash_inline_or_leaf_fast(f.value)?;
                     acc = mix_step(mix_step(acc, u64::from(f.key)), vh);
                 }
-                Ok(Some(mix64(acc)))
+                Some(mix64(acc))
             }
             ObjTag::AtomPayload => {
-                let (id, payload) = self.atom_payload_parts_inner(word)?;
-                let Some(ph) = self.try_hash_inline_or_leaf_fast(payload)? else {
-                    return Ok(None);
-                };
-                let acc = mix_step(mix_step(H_ATOM_PAYLOAD, u64::from(id)), ph);
-                Ok(Some(mix64(acc)))
+                let (id, payload) = self.atom_payload_parts_inner(word).ok()?;
+                let ph = self.try_hash_inline_or_leaf_fast(payload)?;
+                Some(mix64(mix_step(mix_step(H_ATOM_PAYLOAD, u64::from(id)), ph)))
             }
-            _ => Ok(None),
+            _ => None,
         }
     }
 
@@ -113,7 +105,7 @@ impl RtHeap {
                 FastHashFrame::Finish(fin) => finish_fast_hash_frame(fin, &mut memo, &mut results),
             }
         }
-        Ok(results.pop().map_or(1, |h| if h == 0 { 1 } else { h }))
+        Ok(results.pop().unwrap_or(1))
     }
 
     fn push_compound_fast_hash(
