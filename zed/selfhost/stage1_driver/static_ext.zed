@@ -1,0 +1,137 @@
+//! Extended static diagnostic checks (`PortCaps = []`) for `static_check.zed`: AD callee/unit checks, `@pure`
+//! capability enforcement, `compile(...)` secret refusal, and `.to(u)` unit conversion checks.
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import stage1_driver.static_facets.{FnFacetInfo, extract_facet_arg_name, units_commensurable};
+
+import stage1_driver.types.{CompileErr, err_check};
+
+/// Returns `true` if [u] starts with `"log"` (logarithmic unit forbidden under differentiation).
+local is_log_unit(u: Utf8String) -> bool = u.len >= 3
+  && (u.byte_at(0) else #outOfBounds -> 0) == 108
+  && (u.byte_at(1) else #outOfBounds -> 0) == 111
+  && (u.byte_at(2) else #outOfBounds -> 0) == 103;
+
+/// Returns `true` if adding or subtracting units [lu] and [ru] is a valid affine temperature shift (`degC`
+/// +/- `K` or `degF` +/- `K`).
+is_affine_unit_shift(lu: Utf8String, ru: Utf8String) -> bool = (lu == "degC" || lu == "degF") && ru == "K"
+  || lu == "K" && (ru == "degC" || ru == "degF");
+
+/// Validates `.to(u)` unit conversion from base unit [bu] to target unit [tu].
+///
+/// ## Params
+/// - [bu]: Inferred base unit of the receiver expression.
+/// - [tu]: Target unit string passed to `.to(...)`.
+///
+/// ## Returns
+/// `#ok` if commensurable or untyped, or `E_UNIT_CONVERSION_REJECTED` [CompileErr].
+check_unit_to_conversion(bu: Utf8String, tu: Utf8String) -> #ok | CompileErr = if bu != ""
+  && tu != ""
+  && !units_commensurable(bu, tu) {
+  err_check("E_UNIT_CONVERSION_REJECTED: cannot convert unit `" ++ bu ++ "` to `" ++ tu ++ "`")
+} else { #ok };
+
+/// Validates special builtin calls (`grad`/`jvp`/`vjp`/`hvp`/`derivative`/`diff`, `compile`, and `@pure`
+/// capability-bearing calls like `pmu_open`/`writeFile`).
+///
+/// ## Params
+/// - [arena]: Parsed module `AstArena`.
+/// - [it]: Module `StringInterner`.
+/// - [fn_map]: Map of top-level function [FnFacetInfo]s.
+/// - [is_pure_ctx]: `true` when checking inside a `@pure` function body.
+/// - [cname]: Called function name.
+/// - [args]: Call argument list.
+///
+/// ## Returns
+/// `#ok` or fail-closed [CompileErr].
+check_special_call_static(
+  arena: AstArena,
+  it: StringInterner,
+  fn_map: Map(Utf8String, FnFacetInfo),
+  is_pure_ctx: bool,
+  cname: Utf8String,
+  args: [CallArg],
+) -> #ok | CompileErr {
+  if is_pure_ctx
+    && (cname == "pmu_open" || cname == "pmu_read" || cname == "writeFile" || cname == "readFile") {
+    err_check("E_CAPABILITY_DENIED: `@pure` function cannot call `" ++ cname ++ "`")
+  } else if cname == "grad"
+    || cname == "jvp"
+    || cname == "vjp"
+    || cname == "hvp"
+    || cname == "derivative"
+    || cname == "diff" {
+    match args[0] {
+      #outOfBounds -> #ok,
+      ca -> match ca.value {
+        #none -> #ok,
+        ev -> match arena_expr(arena, ev) {
+          #int(_) -> err_check("E_AD_NON_DIFFERENTIABLE_CALLEE: literal is not differentiable"),
+          #float(_) -> err_check("E_AD_NON_DIFFERENTIABLE_CALLEE: literal is not differentiable"),
+          #string(_) -> err_check("E_AD_NON_DIFFERENTIABLE_CALLEE: literal is not differentiable"),
+          #bool(_) -> err_check("E_AD_NON_DIFFERENTIABLE_CALLEE: literal is not differentiable"),
+          #name(sym) -> match fn_map.get(interner_resolve_or_empty(it, sym)) {
+            #notFound -> #ok,
+            fi -> if is_log_unit(fi.ret_meta.unit) {
+              err_check(
+                "E_AD_UNIT_MISMATCH: cannot differentiate logarithmic unit `" ++ fi.ret_meta.unit ++ "`",
+              )
+            } else { #ok },
+          },
+          _ -> #ok,
+        },
+      },
+    }
+  } else { #ok }
+}
+
+/// Checks whether a `compile(...)` call receives a `#secret`-tainted argument.
+check_compile_secret_arg(cname: Utf8String, arg_taint: Utf8String) -> #ok | CompileErr = if cname == "compile"
+  && arg_taint == "secret" {
+  err_check("E_RT_COMPILE_REFUSED: cannot specialize `compile` on `#secret` argument")
+} else { #ok };
+
+/// Extracts target unit string from the first argument of a `.to(...)` method call.
+extract_to_unit_arg(arena: AstArena, it: StringInterner, args: [CallArg]) -> Utf8String = match args[0] {
+  #outOfBounds -> "",
+  ca -> match ca.value { #none -> "", ev -> extract_facet_arg_name(arena, it, ev) },
+};
+
+/// Checks call arguments [args] for positional-after-named and positional struct constructor calls.
+check_call_args_static(struct_names: Map(Utf8String, bool), cname: Utf8String, args: [CallArg]) -> #ok
+  | CompileErr {
+  is_struct = struct_names.contains(cname);
+  st = loop i {
+    initial .seen_named = false;
+    initial .err: CompileErr | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    (nsn, nerr) = match args[i] {
+      #outOfBounds -> (seen_named, err),
+      ca -> match ca.label {
+        #none -> if seen_named
+          && cname != "diff"
+          && cname != "derivative"
+          && cname != "integral"
+          && cname != "gradient" {
+          (seen_named, err_check("E_POSITIONAL_AFTER_NAMED: positional argument after named argument"))
+        } else if is_struct && args.len >= 2 {
+          (
+            seen_named,
+            err_check("E_POSITIONAL_CTOR: struct constructor `" ++ cname ++ "` requires named fields"),
+          )
+        } else { (seen_named, err) },
+        _ -> (true, err),
+      },
+    };
+    seen_named' = nsn;
+    err' = nerr;
+  };
+  match st.err { #none -> #ok, e -> e }
+}

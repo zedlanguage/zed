@@ -258,7 +258,17 @@ local lower_arr_method(
     (em1, #tagged(tv, pp, #union([#tuple([#array(ety), ety]), #atom("empty")])))
   }
 } else if method == "slice" {
-  if avs.len != 2 { err_check("`slice` expects 2 arguments") } else {
+  if avs.len == 1 {
+    match avs[0] else #outOfBounds -> #void {
+      #boxed(rp, _) -> {
+        (b1, lo) = irb_load_i64(em.b, rp, 0);
+        (b2, hi) = irb_load_i64(b1, rp, 8);
+        (em1, np) = emit_rt_call(fn_cnt, Emit(b: b2, exts: em.exts), "s1_arr_slice", [ptr, lo, hi]);
+        (em1, #arr(np, ety, -1))
+      },
+      _ -> (em, #arr(ptr, ety, -1)),
+    }
+  } else if avs.len != 2 { err_check("`slice` expects 2 arguments") } else {
     match expect_int_vreg(avs[0] else #outOfBounds -> #void, "slice lo") {
       #err(e) -> #err(e),
       lo -> match expect_int_vreg(avs[1] else #outOfBounds -> #void, "slice hi") {

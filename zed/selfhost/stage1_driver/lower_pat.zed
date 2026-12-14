@@ -298,23 +298,48 @@ local step_bind_task(
       other -> BindStepRes(em:, env: e.set(nm, other), tasks: rest),
     }
   },
-  #atom(pa) -> if pa.ordered.len == 0 { BindStepRes(em:, env: e, tasks: rest) } else {
+  #atom(pa) -> if pa.ordered.len == 0 && pa.fields.len == 0 { BindStepRes(em:, env: e, tasks: rest) } else {
     anm = interner_resolve_or_empty(ro.it, pa.name);
     pty = lookup_atom_payload_ty(ro, val_type_of(task.scrut), anm);
-    match task.scrut {
-      #tagged(_tv, pv, _bty) -> if pa.ordered.len == 1 {
+    pv_opt = match task.scrut { #tagged(_tv, pv, _bty) -> pv, #val(pv, #any) -> pv, _ -> -1 };
+    if pv_opt < 0 { BindStepRes(em:, env: e, tasks: rest) } else if pa.ordered.len > 0 {
+      if pa.ordered.len == 1 {
         sp0 = gi(pa.ordered, 0, -1);
         if match arena_pat(ro.arena, sp0) { #wild -> false, _ -> true } {
-          (em1, sub_lv) = unbox_word_to_val(ro.mod_env, em, pv, pty);
+          (em1, sub_lv) = unbox_word_to_val(ro.mod_env, em, pv_opt, pty);
           BindStepRes(em: em1, env: e, tasks: rest.push(BindTask(scrut: sub_lv, pid: sp0, covered: Set())))
         } else { BindStepRes(em:, env: e, tasks: rest) }
       } else {
-        match push_tuple_bind_tasks(ro, em, rest, #boxed(pv, pty), pa.ordered) {
+        match push_tuple_bind_tasks(ro, em, rest, #boxed(pv_opt, pty), pa.ordered) {
           #err(er) -> #err(er),
           (em1, stk2) -> BindStepRes(em: em1, env: e, tasks: stk2),
         }
-      },
-      _ -> BindStepRes(em:, env: e, tasks: rest),
+      }
+    } else {
+      // Named / shorthand atom fields: `#char(c:)`, `#deposit(id:, amt:)`.
+      fres = loop k {
+        initial .cur = em;
+        initial .env2 = e;
+        initial .stk = rest;
+        while k < pa.fields.len;
+        (ncur, nenv, nstk) = match pa.fields[k] {
+          #outOfBounds -> (cur, env2, stk),
+          pf -> {
+            (em1, sub_lv) = if pa.fields.len == 1 { unbox_word_to_val(ro.mod_env, cur, pv_opt, pty) } else {
+              (b1, wk) = irb_load_i64(cur.b, pv_opt, k * 8);
+              (Emit(b: b1, exts: cur.exts), #val(wk, #any))
+            };
+            match pf.pat {
+              #none -> (em1, env2.set(interner_resolve_or_empty(ro.it, pf.name), sub_lv), stk),
+              spid -> (em1, env2, stk.push(BindTask(scrut: sub_lv, pid: spid, covered: Set()))),
+            }
+          },
+        };
+        cur' = ncur;
+        env2' = nenv;
+        stk' = nstk;
+      };
+      BindStepRes(em: fres.cur, env: fres.env2, tasks: fres.stk)
     }
   },
   #tuple(ps) -> match task.scrut {

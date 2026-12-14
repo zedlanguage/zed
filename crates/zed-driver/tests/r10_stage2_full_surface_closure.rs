@@ -86,6 +86,13 @@ const TOUCHED_ZED_FILES: &[&str] = &[
     "zed/selfhost/stage1_driver/s1_type_res.zed",
     "zed/selfhost/stage1_driver/static_check.zed",
     "zed/selfhost/stage1_driver/static_facets.zed",
+    "zed/selfhost/stage1_driver/const_eval.zed",
+    "zed/selfhost/stage1_driver/lower_builtins_ext.zed",
+    "zed/selfhost/stage1_driver/lower_rt_str.zed",
+    "zed/selfhost/stage1_driver/lower_steps.zed",
+    "zed/selfhost/stage1_driver/lower_util.zed",
+    "zed/selfhost/stage1_driver/s1_types.zed",
+    "zed/selfhost/stage1_driver/static_ext.zed",
     "zed/selfhost/stage1_driver/types.zed",
 ];
 

@@ -83,14 +83,16 @@ eval_static_int_expr(arena: AstArena, it: StringInterner, eid: ExprId) -> (bool,
 };
 
 /// Extracts a facet label argument string (e.g. `taint(sql)` -> `"sql"`, `unit(m)` -> `"m"`).
-local extract_facet_arg_name(
-  arena: AstArena,
-  it: StringInterner,
-  eid: ExprId,
-) -> Utf8String = match arena_expr(arena, eid) {
+extract_facet_arg_name(arena: AstArena, it: StringInterner, eid: ExprId) -> Utf8String = match arena_expr(
+  arena,
+  eid,
+) {
   #name(sym) -> interner_resolve_or_empty(it, sym),
   #atom(sym) -> interner_resolve_or_empty(it, sym),
-  #string(sym) -> interner_resolve_or_empty(it, sym),
+  #string(sym) -> {
+    raw = interner_resolve_or_empty(it, sym);
+    if raw.len >= 2 && (raw.byte_at(0) else #outOfBounds -> 0) == 34 then raw.slice(1, raw.len - 1) else raw
+  },
   #binary(b) -> {
     ls = extract_facet_arg_name(arena, it, b.lhs);
     rs = extract_facet_arg_name(arena, it, b.rhs);
@@ -311,24 +313,40 @@ check_decl_annots_static(arena: AstArena, it: StringInterner, did: DeclId) -> #o
   _ -> #ok,
 };
 
-/// Unwraps `#annotated` layers on [did], returning `(inner_decl_id, is_cryptosafe)`.
-unwrap_decl_annots_static(arena: AstArena, it: StringInterner, did: DeclId) -> (DeclId, bool) {
+/// Unwraps `#annotated` layers on [did], returning `(inner_decl_id, is_cryptosafe, is_sanitizer, is_pure)`.
+unwrap_decl_annots_static(arena: AstArena, it: StringInterner, did: DeclId) -> (DeclId, bool, bool, bool) {
   st = loop {
     initial .cur = did;
     initial .cs = false;
+    initial .san = false;
+    initial .pure = false;
     initial .done = false;
     while !done;
     match arena_decl(arena, cur) {
       #annotated(da) -> {
-        has_cs = loop k {
-          initial .found = cs;
+        ast = loop k {
+          initial .f_cs = cs;
+          initial .f_san = san;
+          initial .f_pure = pure;
           while k < da.annots.len;
-          found' = match da.annots[k] {
-            #outOfBounds -> found,
-            an -> if interner_resolve_or_empty(it, an.name) == "cryptosafe" then true else found,
+          (ncs, nsan, npure) = match da.annots[k] {
+            #outOfBounds -> (f_cs, f_san, f_pure),
+            an -> {
+              nm = interner_resolve_or_empty(it, an.name);
+              (
+                if nm == "cryptosafe" then true else f_cs,
+                if nm == "sanitizer" then true else f_san,
+                if nm == "pure" then true else f_pure,
+              )
+            },
           };
-        }.found;
-        cs' = has_cs;
+          f_cs' = ncs;
+          f_san' = nsan;
+          f_pure' = npure;
+        };
+        cs' = ast.f_cs;
+        san' = ast.f_san;
+        pure' = ast.f_pure;
         cur' = da.decl;
       },
       _ -> {
@@ -336,7 +354,7 @@ unwrap_decl_annots_static(arena: AstArena, it: StringInterner, did: DeclId) -> (
       },
     };
   };
-  (st.cur, st.cs)
+  (st.cur, st.cs, st.san, st.pure)
 }
 
 /// Validates struct `matching` PEG grammar for nullable star repetitions (e.g. `("a"?)*`, `("")*`).
@@ -386,11 +404,22 @@ check_struct_grammar_static(arena: AstArena, it: StringInterner, did: DeclId) ->
 };
 
 /// Static summary of parameter and return facets/ranges for a top-level function.
-struct FnFacetInfo { param_metas: [StaticTypeMeta], ret_meta: StaticTypeMeta, dummy: int }
+struct FnFacetInfo {
+  param_metas: [StaticTypeMeta],
+  ret_meta: StaticTypeMeta,
+  is_sanitizer: bool,
+  is_pure: bool,
+}
 
 /// Collects [FnFacetInfo] for function [f] and checks `@cryptosafe` unbounded `int` and range bounds.
-collect_fn_facet_info(arena: AstArena, it: StringInterner, f: DeclFunction, is_cs: bool) -> FnFacetInfo
-  | CompileErr {
+collect_fn_facet_info(
+  arena: AstArena,
+  it: StringInterner,
+  f: DeclFunction,
+  is_cs: bool,
+  is_san: bool,
+  is_pure: bool,
+) -> FnFacetInfo | CompileErr {
   pst = loop i {
     initial .metas: [StaticTypeMeta] = [];
     initial .err: CompileErr | #none = #none;
@@ -416,10 +445,12 @@ collect_fn_facet_info(arena: AstArena, it: StringInterner, f: DeclFunction, is_c
     #err(e) -> #err(e),
     #none -> {
       rtid = f.ret_ty else #none -> -1;
-      if rtid < 0 { FnFacetInfo(param_metas: pst.metas, ret_meta: empty_type_meta(), dummy: 0) } else {
+      if rtid < 0 {
+        FnFacetInfo(param_metas: pst.metas, ret_meta: empty_type_meta(), is_sanitizer: is_san, is_pure:)
+      } else {
         match extract_type_meta(arena, it, rtid) {
           #err(e) -> #err(e),
-          rm -> FnFacetInfo(param_metas: pst.metas, ret_meta: rm, dummy: 0),
+          rm -> FnFacetInfo(param_metas: pst.metas, ret_meta: rm, is_sanitizer: is_san, is_pure:),
         }
       }
     },
@@ -450,3 +481,15 @@ is_ctrl_flow_expr(arena: AstArena, eid: ExprId) -> bool = match arena_expr(arena
   #block(_) -> true,
   _ -> false,
 };
+
+/// Returns the canonical dimension group name for unit [u] (for commensurable call-site rescaling).
+local unit_dim_group(u: Utf8String) -> Utf8String = if u == "m" || u == "km" || u == "cm" || u == "mm" {
+  "len"
+} else if u == "s" || u == "ms" || u == "min" || u == "h" { "time" } else if u == "g" || u == "kg" {
+  "mass"
+} else if u == "K" || u == "degC" || u == "degF" { "temp" } else if u == "B" || u == "bit" {
+  "data"
+} else if u == "m/s" || u == "km/h" { "speed" } else { u };
+
+/// Returns `true` if physical units [a] and [b] are commensurable (same dimension, rescalable at call sites).
+units_commensurable(a: Utf8String, b: Utf8String) -> bool = a == b || unit_dim_group(a) == unit_dim_group(b);

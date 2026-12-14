@@ -373,13 +373,19 @@ try_lower_arr_hof_ext(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf8
 ///
 /// ## Returns
 /// Lowered `(Emit, LowerVal)` or [CompileErr].
-lower_char32_tagged(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal)
-  | CompileErr = match expect_int_vreg(avs[0] else #outOfBounds -> #void, "char32") {
-  #err(e) -> #err(e),
-  v -> {
-    (b1, inv_t) = irb_const_i64(em.b, atom_tag_id("invalid"));
-    (em1, tv, pv) = emit_rt_call_word(fn_cnt, Emit(b: b1, exts: em.exts), "s1_char32_checked", [v, inv_t]);
-    (em1, #tagged(tv, pv, #union([#int, #atom("invalid")])))
+lower_char32_tagged(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr = match avs[0]
+  else #outOfBounds -> #void {
+  #val(sv, #str) -> {
+    (em1, cp) = emit_rt_call(fn_cnt, em, "s1_str_first_cp", [sv]);
+    (em1, #val(cp, #int))
+  },
+  av0 -> match expect_int_vreg(av0, "char32") {
+    #err(e) -> #err(e),
+    v -> {
+      (b1, inv_t) = irb_const_i64(em.b, atom_tag_id("invalid"));
+      (em1, tv, pv) = emit_rt_call_word(fn_cnt, Emit(b: b1, exts: em.exts), "s1_char32_checked", [v, inv_t]);
+      (em1, #tagged(tv, pv, #union([#int, #atom("invalid")])))
+    },
   },
 };
 

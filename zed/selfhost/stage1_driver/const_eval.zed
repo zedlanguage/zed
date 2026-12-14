@@ -174,7 +174,11 @@ local step_ce_eval(
         e0 = match c.args[0] { #outOfBounds -> -1, a -> match a.value { #none -> -1, e -> e } };
         e1 = match c.args[1] { #outOfBounds -> -1, a -> match a.value { #none -> -1, e -> e } };
         m with { fs = m.fs.push(#ceCall(nm)).push(#ceEval(e1)).push(#ceEval(e0)) }
-      } else { err_check("unsupported call `" ++ nm ++ "` in top-level constant") }
+      } else if nm.byte_len > 0
+        && (nm.byte_at(0) else #outOfBounds -> 0) >= 65
+        && (nm.byte_at(0) else #outOfBounds -> 0) <= 90 { m with { vs = m.vs.push(0) } } else {
+        err_check("unsupported call `" ++ nm ++ "` in top-level constant")
+      }
     },
     _ -> err_check("unsupported call in top-level constant"),
   },

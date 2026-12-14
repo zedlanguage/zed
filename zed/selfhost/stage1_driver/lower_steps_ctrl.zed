@@ -10,9 +10,11 @@ import intern.interner.{interner_resolve_or_empty};
 
 import ir.{IR_SELECT, TY_I64};
 
-import syntax.ast.{arena_expr, arena_pat, arena_stmt};
+import syntax.ast.{arena_decl, arena_expr, arena_pat, arena_stmt};
 
 import syntax.ast.expr.{ExprElse, ExprIf, ExprLoop};
+
+import stage1_driver.lower_box.{emit_rt_call};
 
 import stage1_driver.ir_build.{
   irb_const_i64,
@@ -297,7 +299,25 @@ local step_block_advance(ro: LowerRo, m: Machine, bf: BlockStepFrame) -> Machine
     #initial(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
     #while(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
     #until(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
-    _ -> err_lower("unsupported statement form in stage1"),
+    #emit(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
+    #indexedDef(id) -> {
+      nm = interner_resolve_or_empty(ro.it, id.name);
+      (b1, z) = irb_const_i64(m.st.b, 0);
+      (em1, ap) = emit_rt_call(ro.mod_env.fns.len, Emit(b: b1, exts: m.st.exts), "s1_arr_domain", [z]);
+      st2 = m.st with { b = em1.b, exts = em1.exts, env = m.st.env.set(nm, #arr(ap, #any, -1)) };
+      m with { st = st2, frames = m.frames.push(#blockStep(nxt)) }
+    },
+    #decl(did) -> {
+      nm = match arena_decl(ro.arena, did) {
+        #function(f) -> interner_resolve_or_empty(ro.it, f.name),
+        _ -> "",
+      };
+      if nm == "" { m with { frames = m.frames.push(#blockStep(nxt)) } } else {
+        (b1, z) = irb_const_i64(m.st.b, 0);
+        st2 = m.st with { b = b1, env = m.st.env.set(nm, #val(z, #any)) };
+        m with { st = st2, frames = m.frames.push(#blockStep(nxt)) }
+      }
+    },
   }
 };
 
