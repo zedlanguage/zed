@@ -362,7 +362,7 @@ fn synth_audit_elf(include_loos: bool) -> Result<Vec<u8>, Box<dyn Error>> {
     );
     if include_loos {
         let loos = SymbolFlags::Elf {
-            st_info: elf::SymbolInfo::new(elf::STB_LOOS, elf::STT_FUNC),
+            st_info: elf::SymbolInfo::new(elf::SymbolBind(elf::STB_LOOS), elf::STT_FUNC),
             st_other: elf::SymbolOther(0),
         };
         push(
