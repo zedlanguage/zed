@@ -47,20 +47,22 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 
 ---
 
-## 5. Production Web Server Stack & HttpArena Benchmarks
+## 5. Event Loop Reactor, Production Web Server Stack & HttpArena Benchmarks
 
-Reference: **HttpArena** — <https://http-arena.com/>
+Reference: **HttpArena** — <https://http-arena.com/> · Normative Event Loop Spec: [`design/03-core-calculus-and-semantics/07-event-loops-and-multiplexed-io.md`](../design/03-core-calculus-and-semantics/07-event-loops-and-multiplexed-io.md)
 
-Build the complete production web-server stack in pure Zed + `libzed.sys.net` / `libzed.proto` to implement, execute, and publish reproducible results across **every** category in the [HttpArena](https://http-arena.com/) benchmark matrix:
+Build Zed's first-class multiplexed `EventLoop` reactor **first** (§5.1), then assemble the complete live production web-server engine directly on top of it (§5.2) to execute and publish reproducible results across **every** category in the [HttpArena](https://http-arena.com/) benchmark matrix (§5.3):
 
-- [ ] **Core I/O & concurrency runtime (`libzed.sys.arch` + `libzed.sys.net`):** High-concurrency non-blocking socket multiplexing (`epoll` / `io_uring` on Linux, `kqueue` on macOS, Winsock2/IOCP on Windows) integrated with Zed's capability-gated `Net` port, `CancelGroup` structured cancellation, and Perceus `rc == 1` zero-copy in-place receive/response buffer reuse.
-- [x] **Full multi-protocol pure-Zed server stack & HttpArena suite (`zed/lib/net/` & `libzed.proto`):** *(Landed in `zed/lib/net/{http1,http1_multipart,http2,hpack,hpack_huffman,http3,qpack_static,quic_frame,grpc,protobuf,router,http_arena,http_arena_endpoints}.zed`, `PortCaps = []`)*
+- [ ] **§5.1 First-Class Multiplexed `EventLoop` Reactor (`libzed.sys.arch` + `libzed.sys.event_loop`, prerequisite to §5.2):**
+  - **OS multiplexing & watchers (`libzed.sys.arch`):** Non-blocking `io_uring`/`epoll` + `inotify`/`fanotify` (Linux), `kqueue`/`FSEvents` (macOS), IOCP/Winsock2 + `ReadDirectoryChangesW` (Windows), WASI `poll_oneoff`/poll-watcher fallback, `SO_REUSEPORT` thread-per-core sharding, and transport `SO_KEEPALIVE` options.
+  - **Multi-port/stream chronological reactor (`libzed.sys.event_loop`):** Unified `SourceSpec` over ports and Zed `Stream(T)` with per-port `WaitMode` (`#registered(#level | #edge)`, `#poll(interval:, jitter:)`, `#blocking(workers:, readTimeout:)`), dynamic `#attach`/`#detach`, strict chronological `(at, seq)` $O(\log S)$ merge with priority tie-breaking and `ZEDRLOG3` replay, `KeepAlivePolicy` (`#transport`, idempotent `#protocol`, `#emit`), `ClosePolicy` / `ReopenPolicy` (`#terminateLoop`, `#removePort`, `#reopen` with `#fixed`/`#linear`/`#exponential` + jitter + `frequencyCap` + `resetAfter` + `#forever`), opt-in `PortState` liveness events (`#portAvailable`, `#portUnavailable`, `#portStateChanged`, `#portBackpressured`, `#portResumed`), `#serial`/`#concurrent`/`#keyed` static race-free dispatch (`S0` stripping unused pool/liveness code to `0 B`), and two-tier hysteresis backpressure (`highWater`/`lowWater`, `maxBytes`, priority-tiered global pause, `maxOpenPorts`, `MockPortHost` + `TestClockRt` tests, and Core-0 PMU scaling).
+- [x] **§5.2 Protocol Codecs & Multi-Protocol Pure-Zed Stack (`zed/lib/net/` & `libzed.proto`):** *(Landed in `zed/lib/net/{http1,http1_multipart,http2,hpack,hpack_huffman,http3,qpack_static,quic_frame,grpc,protobuf,router,http_arena,http_arena_endpoints}.zed`, `PortCaps = []`)*
   - **HTTP/1.1:** pipelining, keep-alive, chunked transfer encoding, streaming multipart file uploads, strict header parsing, and DoS/slowloris bounds.
   - **HTTP/2:** binary framing, HPACK header compression, stream multiplexing, flow-control windows, and ALPN over TLS 1.3.
   - **HTTP/3 (QUIC):** UDP transport, QUIC connection/stream state machine, TLS 1.3 key schedule integration, and QPACK header compression.
   - **gRPC:** HTTP/2 length-prefixed framing + Protobuf wire codec (`libzed.proto`), supporting unary and streaming RPCs.
   - **WebSockets (RFC 6455):** HTTP Upgrade handshake, masked frame parsing/emission, ping/pong/close control frames, and concurrent broadcast fan-out.
-- [ ] **Workload primitives & full HttpArena execution:** Fast JSON codecs (Futamura-specialized `struct ... grammar`), streaming on-the-fly response compression (`gzip`/`deflate`/brotli/zstd), static/upload file serving, database-backed endpoints (SQLite via `@foreign` and Zed `store(...)` under concurrent load), and mixed-traffic / resilience stress workloads. Package containerized, CPU-pinned Zed server entries (Production & Tuned categories) and capture throughput, p50/p99/p99.9 latency, memory/RSS, and hardware-PMU profiles.
+- [ ] **§5.3 Live Web Server Engine (`zed/lib/net/server.zed`) & Full HttpArena Execution (built directly on §5.1 `EventLoop` + §5.2):** Bind `zed/lib/net/` onto `EventLoop` (`shards: #perCore`, `#keyed(conn_id)` per-connection pipelining, `rc == 1` zero-copy buffer reuse, TCP/HTTP keep-alive, `highWater`/`maxBytes` DoS backpressure), wire fast JSON codecs (Futamura-specialized `struct ... grammar`), streaming on-the-fly response compression (`gzip`/`deflate`/brotli/zstd), static/upload file serving, database-backed endpoints (SQLite via `@foreign` and Zed `store(...)` under concurrent load), and mixed-traffic / resilience stress workloads. Package containerized, CPU-pinned Zed server entries (Production & Tuned categories) and capture throughput, p50/p99/p99.9 latency, memory/RSS, and hardware-PMU profiles.
 
 ---
 
