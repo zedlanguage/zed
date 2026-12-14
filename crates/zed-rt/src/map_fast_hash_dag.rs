@@ -251,3 +251,50 @@ fn finish_fast_hash_frame(
     }
     results.push(digest);
 }
+
+#[cfg(test)]
+mod dag_hash_defensive_tests {
+    use super::*;
+
+    #[test]
+    fn mismatched_tags_and_bad_words_fail_closed() {
+        let mut heap = RtHeap::new(1024 * 1024);
+        let unit = Word::unit();
+        let bad = Word {
+            tag: 99,
+            payload: 0,
+        };
+        assert_eq!(heap.try_hash_inline_or_leaf_fast(bad), None);
+        assert!(heap.hash_compound_dag_fast(bad).is_err());
+        for tag in [
+            ObjTag::Tuple,
+            ObjTag::Array,
+            ObjTag::Record,
+            ObjTag::AtomPayload,
+        ] {
+            assert_eq!(heap.try_hash_shallow_compound_fast(unit, tag), None);
+        }
+        let mut stack = Vec::new();
+        for tag in [
+            ObjTag::AtomPayload,
+            ObjTag::Tuple,
+            ObjTag::Array,
+            ObjTag::PVecRoot,
+            ObjTag::PamSeq,
+            ObjTag::Record,
+            ObjTag::PMap,
+            ObjTag::PSet,
+        ] {
+            assert!(
+                heap.push_compound_fast_hash(unit, 0, tag, &mut stack)
+                    .is_err()
+            );
+        }
+        let leaf = heap.alloc_rope_str("0123456789abcdef").expect("rope");
+        let arr = heap.alloc_array(&[Word::int(1), leaf]).expect("arr");
+        assert!(
+            heap.try_hash_shallow_compound_fast(arr, ObjTag::Array)
+                .is_some()
+        );
+    }
+}

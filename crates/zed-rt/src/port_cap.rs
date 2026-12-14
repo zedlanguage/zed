@@ -472,3 +472,7 @@ pub(crate) fn read_linux_boottime_ns() -> Option<u64> {
 pub(crate) fn read_linux_monotonic_ns() -> Option<u64> {
     read_linux_clock_ns(CLOCK_MONOTONIC)
 }
+
+#[cfg(test)]
+#[path = "port_cap_unit_tests.rs"]
+mod unit_tests;
