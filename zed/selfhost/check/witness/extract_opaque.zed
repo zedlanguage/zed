@@ -337,6 +337,7 @@ local expr_contains_return(ast: AstArena, root: ExprId) -> bool {
   }.found
 }
 
+/// Dispatches a statement block and optional tail expression onto the witness extraction work stack.
 dispatch_block(
   ctx: WitnessContext,
   stmts: [StmtId],

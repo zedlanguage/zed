@@ -1,5 +1,5 @@
 //! Pure-Zed self-host port verification for `zed/selfhost/codegen/` Shard 3 (`rt_coll .. wasm/simd`):
-//! per-file hygiene, `CanonFmt(DotAssign)` stability, 100% 67-file `Mirrors:` coverage, 100%
+//! per-file hygiene, `CanonFmt(DotAssign)` stability, 100% 68-file `Mirrors:` coverage, 100%
 //! transitive reachability, zero-diagnostic typechecks, Rust-vs-Zed differential parity against
 //! `zed_codegen::*`, live `.zed` mutation negative control, and 4-way `< 1 MB` stripped AOT ELF audit.
 
@@ -23,6 +23,9 @@ use zed_codegen::simd::{
     FastDivParams, SimdElem, SimdKernelOp, SimdKernelPlan, SimdTailMode, SimdVecBinOp,
     eval_canonical_tree_reduce_ref_i64, eval_map_affine_ref_i64, eval_slp_ref_i64,
     eval_stencil_1d_ref_i64, inspect_simd_kernel_codegen,
+};
+use zed_codegen::static_syscall_elf::{
+    MinimalStaticPlan, StaticElfArch, StaticWrite, emit_minimal_static_elf,
 };
 use zed_codegen::strategy::{
     NumericCarrier, SpeculativeSelectCandidate, TargetKind, catalog_digest,
@@ -53,8 +56,8 @@ use zed_zir::{
     ZirModule, ZirType, encode_binary, plan_module_rc,
 };
 
-/// Exact 67 non-test Rust production files belonging to `zed-codegen` Shard 3.
-const SHARD3_RUST_FILES: [&str; 67] = [
+/// Exact 68 non-test Rust production files belonging to `zed-codegen` Shard 3.
+const SHARD3_RUST_FILES: [&str; 68] = [
     "rt_coll.rs",
     "rt_coll_map.rs",
     "rt_coll_seq.rs",
@@ -102,6 +105,7 @@ const SHARD3_RUST_FILES: [&str; 67] = [
     "ssa_restitute.rs",
     "ssa_restitute_ops.rs",
     "ssa_share.rs",
+    "static_syscall_elf.rs",
     "str_ops.rs",
     "strategy.rs",
     "strategy/catalog.rs",
@@ -719,6 +723,10 @@ probe_trmc_validate(bs: [int]) -> Utf8String = pw.probe_trmc_validate(bs);
 /// Forwarding wrapper for tree-shake and SSA lowering.
 probe_tree_shake_and_ssa(bs: [int]) -> Utf8String = pw.probe_tree_shake_and_ssa(bs);
 
+/// Forwarding wrapper for static-syscall ELF64 emission.
+probe_static_syscall_elf(is_aarch64: bool, exit_code: int, payload: [int]) -> Utf8String =
+  pw.probe_static_syscall_elf(is_aarch64, exit_code, payload);
+
 /// Forwarding wrapper for runtime helper smoke check.
 probe_rt_helpers_smoke() -> int = pr.probe_rt_helpers_smoke();
 
@@ -736,6 +744,7 @@ main() -> int {
             "probe_fuel_scc",
             "probe_trmc_validate",
             "probe_tree_shake_and_ssa",
+            "probe_static_syscall_elf",
             "probe_rt_helpers_smoke",
         ],
     )?;
@@ -806,6 +815,35 @@ main() -> int {
         ssa_out.starts_with("3:6:"),
         "expected defensive tree-shake 4->3 funcs & 6 lowered IR defs, got `{ssa_out}`"
     );
+    let static_plan = MinimalStaticPlan {
+        writes: vec![StaticWrite {
+            fd: 1,
+            bytes: b"Hi\n".to_vec(),
+        }],
+        exit_code: 0,
+    };
+    for (is_a64, arch) in [
+        (false, StaticElfArch::X86_64),
+        (true, StaticElfArch::Aarch64),
+    ] {
+        let rust_elf: Vec<String> = emit_minimal_static_elf(&static_plan, arch)
+            .into_iter()
+            .map(|b| b.to_string())
+            .collect();
+        let zed_elf = sh.call_str(
+            "probe_static_syscall_elf",
+            &[
+                Value::Bool(is_a64),
+                Value::Int(Int::from(0)),
+                bytes_val(b"Hi"),
+            ],
+        )?;
+        assert_eq!(
+            zed_elf,
+            rust_elf.join(","),
+            "static_syscall_elf mismatch for {arch:?}"
+        );
+    }
     assert_eq!(sh.call_int("probe_rt_helpers_smoke", &[])?, 399);
     Ok(())
 }
