@@ -77,6 +77,13 @@ fn int_interval_prop_covers_all_primops_const_and_edge_cases() -> Res {
         prim_int_bounds(&m, PrimOp::ArrayLen, &[p_pos]),
         Some((0, MAX_RUNTIME_COLL_LEN))
     );
+    for len_op in [PrimOp::StrByteLen, PrimOp::BytesLen] {
+        assert_eq!(
+            prim_int_bounds(&m, len_op, &[p_bool]),
+            Some((0, MAX_RUNTIME_COLL_LEN))
+        );
+    }
+    assert_eq!(prim_int_bounds(&m, PrimOp::StrLen, &[p_bool]), None);
     assert_eq!(prim_int_bounds(&m, PrimOp::Neg, &[p_pos]), Some((-10, -2)));
     assert_eq!(prim_int_bounds(&m, PrimOp::Abs, &[p_pos]), Some((2, 10)));
     assert_eq!(prim_int_bounds(&m, PrimOp::Abs, &[p_neg]), Some((1, 5)));
