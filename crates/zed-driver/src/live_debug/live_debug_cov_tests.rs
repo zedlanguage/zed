@@ -388,7 +388,13 @@ fn nan_origin_and_live_debug_session_error_edges() -> TestRes {
     };
     assert!(
         sb_sess
-            .apply_live_edit_and_resume("io.zed", io_src, mig_ok, std::slice::from_ref(&w_io), None)
+            .apply_live_edit_and_resume(
+                "io.zed",
+                io_src,
+                mig_ok,
+                std::slice::from_ref(&w_io),
+                Some(MockPortHost::new(PortCaps::stdio())),
+            )
             .is_ok()
     );
     let mut w_bad = w_io;

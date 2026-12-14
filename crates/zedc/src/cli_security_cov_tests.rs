@@ -196,7 +196,7 @@ fn mcp_root_confinement_blocks_parent_absolute_and_symlink_escapes() -> TestRes 
 
 #[test]
 fn verdict_keys_and_cache_incorporate_backend_target_abi_and_exe_salt() -> TestRes {
-    let src = "add(x: int) -> int = x + 1 test { 1 -> 2; };\nmain() -> int = add(2);\n";
+    let src = "add(x: int) -> int = x + 1;\ntest \"add_ok\" { assert(add(1) == 2); };\nmain() -> int = add(2);\n";
     let unit_rel = compile_source_with_mode(
         "v.zed",
         src,
@@ -355,6 +355,10 @@ fn live_debug_cli_sandboxes_stdio_and_enforces_struct_schema_compatibility() -> 
 #[test]
 fn build_cpu_tiers_enforces_verify_pins_and_manifest_capabilities() -> TestRes {
     let dir = ScopedTempDir::new("cpu_tiers_pkg")?;
+    fs::write(
+        dir.path().join("zed.manifest"),
+        "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n",
+    )?;
     fs::write(
         dir.path().join("zed.toml"),
         concat!(

@@ -173,7 +173,7 @@ impl RtHeap {
     }
 
     /// Returns remaining byte headroom under `max_live_bytes` and any attached
-    /// [`SharedMemBudget`], or `None` when unbounded.
+    /// `SharedMemBudget`, or `None` when unbounded.
     #[must_use]
     pub fn remaining_budget(&self) -> Option<usize> {
         let live = self.current_live_bytes();
