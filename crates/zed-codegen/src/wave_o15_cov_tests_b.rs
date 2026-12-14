@@ -36,6 +36,10 @@ fn new_param(zir: &mut ZirModule, region: RegionId, index: u32) -> ValueId {
     v
 }
 
+fn set_res(zir: &mut ZirModule, r: RegionId, v: ValueId) {
+    zir.regions.get_mut(r).expect("r").results.push(v);
+}
+
 fn dummy_span() -> Span {
     Span::new(FileId(0), BytePos(0), BytePos(0))
 }
@@ -427,46 +431,34 @@ fn o15b_self_tail_licm_else_handle_and_all_carried_paths() {
         NodeKind::Prim(PrimOp::ArrayGet),
         &[e_arr, e_i],
     );
-    zir.regions.get_mut(eb).expect("r").results.push(e_i);
+    set_res(&mut zir, eb, e_i);
     let dr = new_reg(&mut zir, RegionKind::ElseHandler);
     for k in 0..3 {
         let _ = new_param(&mut zir, dr, k);
     }
     let d_z = add_node(&mut zir, dr, NodeKind::Const(c_zero), &[]);
-    zir.regions.get_mut(dr).expect("r").results.push(d_z);
-    let v_eh = add_node(
-        &mut zir,
-        b_rec,
-        NodeKind::ElseHandle {
-            body: eb,
-            arms: IdSpan::EMPTY,
-            default_arm: Some(dr),
-        },
-        &[r_arr, r_i],
-    );
+    set_res(&mut zir, dr, d_z);
+    let eh_k = NodeKind::ElseHandle {
+        body: eb,
+        arms: IdSpan::EMPTY,
+        default_arm: Some(dr),
+    };
+    let v_eh = add_node(&mut zir, b_rec, eh_k, &[r_arr, r_i]);
     let v_one = add_node(&mut zir, b_rec, NodeKind::Const(c_one), &[]);
     let v_ni = add_node(&mut zir, b_rec, NodeKind::Prim(PrimOp::Sub), &[v_eh, v_one]);
     let fid = FuncId(0);
-    let v_tail = add_node(
-        &mut zir,
-        b_rec,
-        NodeKind::Apply {
-            target: ApplyTarget::Direct(fid),
-        },
-        &[r_arr, v_ni],
-    );
-    zir.regions.get_mut(b_rec).expect("r").results.push(v_tail);
+    let tk = NodeKind::Apply {
+        target: ApplyTarget::Direct(fid),
+    };
+    let v_tail = add_node(&mut zir, b_rec, tk, &[r_arr, v_ni]);
+    set_res(&mut zir, b_rec, v_tail);
     let b_start = zir.region_pool.len() as u32;
     zir.region_pool.extend_from_slice(&[b_base, b_rec]);
-    let v_out = add_node(
-        &mut zir,
-        body,
-        NodeKind::Gamma {
-            branches: IdSpan::new(b_start, 2),
-        },
-        &[v_cond, p_arr, p_i],
-    );
-    zir.regions.get_mut(body).expect("r").results.push(v_out);
+    let gk = NodeKind::Gamma {
+        branches: IdSpan::new(b_start, 2),
+    };
+    let v_out = add_node(&mut zir, body, gk, &[v_cond, p_arr, p_i]);
+    set_res(&mut zir, body, v_out);
     zir.funcs.push(FuncDef {
         name: SymId(1),
         body,
@@ -494,14 +486,10 @@ fn o15b_self_tail_licm_else_handle_and_all_carried_paths() {
     }
     let br_oob = z2.region_pool.len() as u32;
     z2.region_pool.push(RegionId(999));
-    let _ = add_node(
-        &mut z2,
-        b_rec,
-        NodeKind::Gamma {
-            branches: IdSpan::new(br_oob, 1),
-        },
-        &[v_cond],
-    );
+    let gk2 = NodeKind::Gamma {
+        branches: IdSpan::new(br_oob, 1),
+    };
+    let _ = add_node(&mut z2, b_rec, gk2, &[v_cond]);
     sync_parallel_tables(&mut z2);
     z2.edge_facts[v_str.0 as usize].ty = zed_zir::ZirType::Bool;
     let _ = JitModule::compile(&z2, &zed_zir::ModuleRcPlan::default(), cfg);
