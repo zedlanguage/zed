@@ -121,7 +121,7 @@ fn prim_producer<'a, M: Module>(
     })
 }
 
-fn extract_i64_cmp_bound<M: Module>(
+pub(crate) fn extract_i64_cmp_bound<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     vid: ValueId,
 ) -> Option<(ValueId, PrimOp, i64)> {
@@ -145,7 +145,7 @@ fn extract_i64_cmp_bound<M: Module>(
         .map(|c| (b, flipped, c))
 }
 
-fn emit_fused_range<M: Module>(
+pub(crate) fn emit_fused_range<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     is_and: bool,
     lhs: (ValueId, PrimOp, i64),
@@ -434,7 +434,10 @@ fn is_pure_range_branch<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) 
     })
 }
 
-fn region_const_bool<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) -> Option<bool> {
+pub(crate) fn region_const_bool<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
+) -> Option<bool> {
     if !is_pure_range_branch(fl, rid) {
         return None;
     }
@@ -458,73 +461,4 @@ fn region_const_bool<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) -> 
         })
 }
 
-/// Verifies that `rid` contains only pure constant/comparison nodes with zero
-/// side effects, zero RC operations, and zero atomic promotions so eliding the
-/// branch in [`try_emit_gamma_range_check`] is observationally equivalent.
-fn is_pure_range_region<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) -> bool {
-    let (Some(reg), Some(rplan)) = (fl.mctx.zir.regions.get(rid), fl.mctx.rc.region(rid)) else {
-        return false;
-    };
-    if reg.results.len() != 1
-        || !rplan.entry_ops.is_empty()
-        || !rplan.exit_ops.is_empty()
-        || !fl.mctx.rc.region_refills(rid).is_empty()
-        || fl.mctx.share.has_region_exit_promotions(rid)
-    {
-        return false;
-    }
-    rplan.node_order.iter().all(|&nid| {
-        let has_rc = fl
-            .mctx
-            .rc
-            .node(nid)
-            .is_some_and(|o| !o.pre.is_empty() || !o.post.is_empty());
-        !has_rc
-            && !fl.mctx.share.has_node_promotions(nid)
-            && fl.mctx.zir.nodes.get(nid).is_some_and(|n| {
-                matches!(
-                    n.kind,
-                    NodeKind::Const(_)
-                        | NodeKind::Prim(PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge)
-                )
-            })
-    })
-}
-
-/// Fuses short-circuiting `Gamma` range checks (`if x >= lo then x <= hi else false`
-/// and `if x < lo then true else x > hi`) into a single unsigned compare when both
-/// branch regions are pure, side-effect-free, and RC-op-free.
-pub(crate) fn try_emit_gamma_range_check<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    sel_vid: ValueId,
-    br_ids: &[RegionId],
-    _fwd_vids: &[ValueId],
-    out_reprs: &[ValRepr],
-) -> Option<SsaVal> {
-    let ([br_false, br_true], &[ValRepr::UnboxedBool]) = (br_ids, out_reprs) else {
-        return None;
-    };
-    if !is_pure_range_region(fl, *br_false) || !is_pure_range_region(fl, *br_true) {
-        return None;
-    }
-    let lhs = extract_i64_cmp_bound(fl, sel_vid)?;
-    let (is_and, other_rid) = if region_const_bool(fl, *br_false) == Some(false) {
-        (true, *br_true)
-    } else if region_const_bool(fl, *br_true) == Some(true) {
-        (false, *br_false)
-    } else {
-        return None;
-    };
-    let res = fl
-        .mctx
-        .zir
-        .regions
-        .get(other_rid)?
-        .results
-        .first()
-        .copied()?;
-    let rhs = extract_i64_cmp_bound(fl, res)?;
-    emit_fused_range(fl, is_and, lhs, rhs)
-}
-
-pub(crate) use crate::ssa_select_opt::try_emit_nested_select_gamma;
+pub(crate) use crate::ssa_select_opt::{try_emit_gamma_range_check, try_emit_nested_select_gamma};
