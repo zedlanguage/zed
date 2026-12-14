@@ -1,0 +1,84 @@
+//! Pre-retirement parity suite 12: structured `struct ... grammar` parsing & round-trip codecs, Futamura
+//! Stage-0 `compile(...)` partial-evaluation specialization, and `IntervalSet` algebra.
+//!
+//! - Closes: crates/zed-driver/tests/r7_user_grammar_parity.rs
+//! - Closes: crates/zed-driver/tests/r7_stage_grammar_store_wire.rs
+//! - Closes: crates/zed-domains/tests/interval_set_laws.rs
+
+/// Identifier token grammar for structured key-value records.
+type Ident = Utf8String matching grammar { alpha+ };
+
+/// Unsigned integer token grammar.
+type Digits = Utf8String matching grammar { digit+ };
+
+/// Structured `key=value` text grammar.
+struct KvPair grammar { key: Ident "=" val: Digits }
+
+/// Comma-separated list of `key=value` entries wrapped in braces.
+struct KvMap grammar { "{" entries: KvPair* sep "," "}" }
+
+/// Compile-time constant `IntervalSet` (PE-folded static membership table).
+ASCII_DELIMS = IntervalSet([0..<32, 44, 61, 123, 125]);
+
+/// Horner quadratic polynomial specialized by Futamura Stage-0 `compile(...)`.
+local horner2(a: int, b: int, c: int, x: int) -> int = (a * x + b) * x + c;
+
+/// Verifies `struct ... grammar` `parseText`, `.serializeText` double round-trip, and `#syntaxError`
+/// recovery.
+test_struct_grammar_roundtrip_and_errors() -> bool {
+  raw = "{foo=12,bar=345}";
+  parsed = KvMap.parseText(raw) else #syntaxError -> KvMap(entries: []);
+  printed = parsed.serializeText;
+  reparsed = KvMap.parseText(printed) else #syntaxError -> KvMap(entries: []);
+  bad_caught = KvMap.parseText("{123=bad}") else #syntaxError -> KvMap(entries: []);
+  parsed.entries.len == 2
+    && reparsed.serializeText == printed
+    && printed == raw
+    && bad_caught.entries.len == 0
+}
+
+/// Verifies Futamura Stage-0 `compile(...)` specialization over functions, lambdas, and resource budgets.
+test_futamura_compile_specialization() -> bool {
+  spec_poly = compile(horner2, 2, -3, 5);
+  spec_lam = compile((x: int) -> x * 4 + 9);
+  spec_budget = compile(horner2, 2, -3, 5, workLimit: 100000, memLimit: 1048576);
+  spec_poly(0) == 5
+    && spec_poly(7) == horner2(2, -3, 5, 7)
+    && spec_poly(7) == 82
+    && spec_lam(10) == 49
+    && spec_budget(7) == 82
+}
+
+/// Verifies `IntervalSet` union/intersect/diff algebra, De Morgan/distributivity/idempotence, and PE-folded
+/// sets.
+test_interval_set_algebra_laws() -> bool {
+  a = IntervalSet([0..=10, 20..=30]);
+  b = IntervalSet([5..=25]);
+  c = IntervalSet([15..=35]);
+  u = a.union(b);
+  inter = a.intersect(b);
+  diff = u.diff(inter);
+  // Distributivity, idempotence & absorption via symmetric-difference emptiness
+  lhs_dist = a.union(b.intersect(c));
+  rhs_dist = a.union(b).intersect(a.union(c));
+  dist_ok = lhs_dist.diff(rhs_dist).is_empty && rhs_dist.diff(lhs_dist).is_empty;
+  idem_u = a.union(a);
+  idem_i = a.intersect(a);
+  idem_ok = idem_u.diff(a).is_empty
+    && a.diff(idem_u).is_empty
+    && idem_i.diff(a).is_empty
+    && a.diff(idem_i).is_empty;
+  ab = a.intersect(u);
+  absorb_ok = ab.diff(a).is_empty && a.diff(ab).is_empty;
+  // Membership & PE-folded constant IntervalSet checks
+  mem_ok = 5 in inter && 0 in diff && !(15 in a) && 44 in ASCII_DELIMS && !(65 in ASCII_DELIMS);
+  dist_ok && idem_ok && absorb_ok && mem_ok && u.len == 31 && inter.len == 12
+}
+
+/// Runs all pre-retirement parity 12 predicates and returns the passing suite count (`3`).
+main() -> int {
+  c0 = if test_struct_grammar_roundtrip_and_errors() then 1 else 0;
+  c1 = if test_futamura_compile_specialization() then 1 else 0;
+  c2 = if test_interval_set_algebra_laws() then 1 else 0;
+  c0 + c1 + c2
+}

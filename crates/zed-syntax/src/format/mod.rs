@@ -197,8 +197,8 @@ impl<'a> Fmt<'a> {
                 FmtTask::Char(c) => self.out.push(c),
                 FmtTask::Sym(s) => self.out.push_str(self.sym(s)),
                 FmtTask::Indent(level) => {
-                    for _ in 0..level {
-                        self.out.push_str("  ");
+                    for _ in 0..level.saturating_mul(CANON_INDENT_WIDTH) {
+                        self.out.push(' ');
                     }
                 }
                 FmtTask::Expr {

@@ -109,7 +109,13 @@ pub(super) fn region_subtree_may_trap(module: &ZirModule, root: RegionId) -> boo
                     if matches!(
                         node.kind,
                         NodeKind::Prim(
-                            PrimOp::Div | PrimOp::Mod | PrimOp::ArrayGet | PrimOp::MapGet
+                            PrimOp::Div
+                                | PrimOp::Mod
+                                | PrimOp::Pow
+                                | PrimOp::ArrayGet
+                                | PrimOp::ArraySet
+                                | PrimOp::ArraySlice
+                                | PrimOp::MapGet
                         )
                     ) {
                         return true;

@@ -236,7 +236,7 @@ diag_model_self_check() -> int {
   if ok then 1 else 0
 }
 
-/// Self-check verifying the complete 383-rule `O(1)` catalog, `repair_hint`, fail-closed `#notFound`, and
+/// Self-check verifying the complete 387-rule `O(1)` catalog, `repair_hint`, fail-closed `#notFound`, and
 /// Unicode 17.0.0 display widths.
 ///
 /// ## Returns

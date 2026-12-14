@@ -1,0 +1,38 @@
+//! Deep pre-`v0.0.1` regression tests for confirmed `zed/lib/formats/` bug fixes
+//! (`zed/lib/formats/protobuf_wire_audit_test.zed`, `PortCaps = []`).
+
+import formats.json5.{json5_self_check};
+
+import formats.protobuf_wire.{PbwFieldList, pbw_encode_canonical};
+
+/// Verifies [pbw_encode_canonical] preserves `#pbwVarintOverflow` separately from `#pbwInvalidTag`.
+test_pbw_encode_canonical_preserves_varint_overflow() -> bool {
+  fl_ov = PbwFieldList(
+    count: 1,
+    fnums: [1],
+    wtypes: [0],
+    ivals: [-1],
+    raw_offs: [0],
+    raw_lens: [0],
+    raw_buf: [],
+  );
+  ov_ok = match pbw_encode_canonical(fl_ov) { #pbwVarintOverflow -> true, _ -> false };
+  fl_tag = PbwFieldList(
+    count: 1,
+    fnums: [0],
+    wtypes: [0],
+    ivals: [42],
+    raw_offs: [0],
+    raw_lens: [0],
+    raw_buf: [],
+  );
+  tag_ok = match pbw_encode_canonical(fl_tag) { #pbwInvalidTag -> true, _ -> false };
+  ov_ok && tag_ok
+}
+
+/// Verifies [json5_self_check] passes after LOC hygiene tightening.
+test_json5_self_check_passes() -> bool = json5_self_check() == 42;
+
+/// Runs all `formats` deep audit regression checks and returns `0` on full pass.
+main() -> int = if test_pbw_encode_canonical_preserves_varint_overflow()
+  && test_json5_self_check_passes() then 0 else 1;

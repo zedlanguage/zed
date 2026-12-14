@@ -259,6 +259,7 @@ type PrimOp = #add
   | #castToInt
   | #castToF64
   | #castToF32
+  | #castFloatFormat
   | #castToStr
   | #castF32ToStr
   | #castFloatFormat

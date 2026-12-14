@@ -1,0 +1,149 @@
+//! Deep pre-`v0.0.1` regression tests for confirmed `zed/lib/net/` bug fixes
+//! (`zed/lib/net_deep_audit_test.zed`, `PortCaps = []`).
+
+import net.grpc.{grpc_validate_headers};
+
+import net.http1.{http1_parse_request};
+
+import net.http_types.{
+  ByteSpan,
+  HttpHeader,
+  HttpLimits,
+  http_bytes_eq_str,
+  http_span_eq_bytes,
+  http_span_eq_str,
+  http_str_bytes,
+};
+
+import net.router.{RouteParam, Router, router_add, router_match};
+
+import net.websocket.{ws_handshake_response};
+
+/// Builds a minimal gRPC HTTP/2 request header list with the given `content-type`.
+local mk_grpc_headers(ct: Utf8String) -> [HttpHeader] = [
+  HttpHeader(name: http_str_bytes(":method"), value: http_str_bytes("POST")),
+  HttpHeader(name: http_str_bytes(":path"), value: http_str_bytes("/pkg.Svc/Call")),
+  HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes(ct)),
+];
+
+/// Parses one raw HTTP/1.1 WebSocket upgrade request and runs [ws_handshake_response].
+local ws_handshake_raw(raw: [int]) -> [int] | #badRequest {
+  match http1_parse_request(raw, 0, HttpLimits()) {
+    #incomplete -> #badRequest,
+    #badRequest -> #badRequest,
+    #payloadTooLarge -> #badRequest,
+    #headersTooLarge -> #badRequest,
+    req -> ws_handshake_response(raw, req),
+  }
+}
+
+/// Verifies symmetric case-insensitive comparison in [http_span_eq_str] and [http_span_eq_bytes].
+test_http_span_eq_case_insensitive_uppercase() -> bool {
+  buf = http_str_bytes("content-length");
+  sp = ByteSpan(off: 0, len: buf.len);
+  s_ci = http_span_eq_str(buf, sp, "Content-Length", true);
+  s_cs = !http_span_eq_str(buf, sp, "Content-Length", false);
+  upper = [67, 79, 78, 84, 69, 78, 84, 45, 76, 69, 78, 71, 84, 72];
+  b_ci = http_span_eq_bytes(buf, sp, upper, true);
+  b_cs = !http_span_eq_bytes(buf, sp, upper, false);
+  s_ci && s_cs && b_ci && b_cs
+}
+
+/// Verifies [ws_handshake_response] enforces RFC 9110 `Connection` token boundaries and RFC 6455 key Base64.
+test_ws_handshake_strict_connection_and_key() -> bool {
+  good_raw = http_str_bytes(
+    "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n"
+      ++ "Connection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      ++ "Sec-WebSocket-Version: 13\r\n\r\n",
+  );
+  good_ok = match ws_handshake_raw(good_raw) {
+    #badRequest -> false,
+    resp -> http_bytes_eq_str(
+      resp,
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+        ++ "Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+      false,
+    ),
+  };
+  bad_conn_raw = http_str_bytes(
+    "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n"
+      ++ "Connection: not-upgradeable\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      ++ "Sec-WebSocket-Version: 13\r\n\r\n",
+  );
+  bad_conn_rej = match ws_handshake_raw(bad_conn_raw) { #badRequest -> true, _ -> false };
+  bad_key_raw = http_str_bytes(
+    "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n"
+      ++ "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZR==\r\n"
+      ++ "Sec-WebSocket-Version: 13\r\n\r\n",
+  );
+  bad_key_rej = match ws_handshake_raw(bad_key_raw) { #badRequest -> true, _ -> false };
+  good_ok && bad_conn_rej && bad_key_rej
+}
+
+/// Verifies [grpc_validate_headers] requires `application/grpc` delimiter (`end`, `+`, or `;`).
+test_grpc_validate_headers_content_type_boundary() -> bool {
+  ok_exact = match grpc_validate_headers(mk_grpc_headers("application/grpc")) {
+    #grpcInvalidArgument -> false,
+    #grpcUnimplemented -> false,
+    r -> http_bytes_eq_str(r.service, "pkg.Svc", false) && http_bytes_eq_str(r.method, "Call", false),
+  };
+  ok_plus = match grpc_validate_headers(mk_grpc_headers("application/grpc+proto")) {
+    #grpcInvalidArgument -> false,
+    #grpcUnimplemented -> false,
+    _ -> true,
+  };
+  ok_semi = match grpc_validate_headers(mk_grpc_headers("application/grpc;charset=utf-8")) {
+    #grpcInvalidArgument -> false,
+    #grpcUnimplemented -> false,
+    _ -> true,
+  };
+  rej_evil = match grpc_validate_headers(mk_grpc_headers("application/grpc-evil")) {
+    #grpcInvalidArgument -> true,
+    _ -> false,
+  };
+  rej_foo = match grpc_validate_headers(mk_grpc_headers("application/grpcfoo")) {
+    #grpcInvalidArgument -> true,
+    _ -> false,
+  };
+  ok_exact && ok_plus && ok_semi && rej_evil && rej_foo
+}
+
+/// Verifies [router_match] backtracks from static dead-ends to `:param` and `*wildcard` siblings.
+test_router_match_backtracks_static_to_param_and_wildcard() -> bool {
+  r0 = Router();
+  r1 = router_add(r0, 0, "/users/profile/settings", 1);
+  r2 = router_add(r1, 0, "/users/:id/posts", 2);
+  r3 = router_add(r2, 0, "/files/readme.txt", 3);
+  r4 = router_add(r3, 0, "/files/*rest", 4);
+  m_static = match router_match(r4, 0, http_str_bytes("/users/profile/settings")) {
+    #notFound -> false,
+    #methodNotAllowed -> false,
+    m -> m.handler_id == 1,
+  };
+  m_param = match router_match(r4, 0, http_str_bytes("/users/profile/posts")) {
+    #notFound -> false,
+    #methodNotAllowed -> false,
+    m -> {
+      p0 = m.params[0] else #outOfBounds -> RouteParam();
+      m.handler_id == 2
+        && http_bytes_eq_str(p0.name, "id", false)
+        && http_bytes_eq_str(p0.value, "profile", false)
+    },
+  };
+  m_wild = match router_match(r4, 0, http_str_bytes("/files/readme.txt/extra")) {
+    #notFound -> false,
+    #methodNotAllowed -> false,
+    m -> m.handler_id == 4 && http_bytes_eq_str(m.wildcard, "readme.txt/extra", false),
+  };
+  m_405 = match router_match(r4, 1, http_str_bytes("/users/profile/settings")) {
+    #methodNotAllowed -> true,
+    _ -> false,
+  };
+  m_static && m_param && m_wild && m_405
+}
+
+/// Runs all `net` deep audit regression checks and returns `0` on full pass.
+main() -> int = if test_http_span_eq_case_insensitive_uppercase()
+  && test_ws_handshake_strict_connection_and_key()
+  && test_grpc_validate_headers_content_type_boundary()
+  && test_router_match_backtracks_static_to_param_and_wildcard() then 0 else 1;
