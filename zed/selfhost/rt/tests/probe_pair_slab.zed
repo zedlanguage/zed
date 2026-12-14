@@ -1,0 +1,32 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.pair_slab.{
+  decode_niched_sentinel,
+  encode_niched_atom,
+  niched_raw_is_sentinel,
+  pair_slab_alloc,
+  pair_slab_dec_rc,
+  pair_slab_get,
+  pair_slab_inc_rc,
+  pair_slab_new,
+};
+
+/// Exercises niched sentinel encoding, slab allocation, RC retention, child reads, and cascade drop.
+probe_pair_slab(sentinel: int, atom_id: int) -> [int] {
+  enc_sent = encode_niched_atom(sentinel, sentinel);
+  enc_atom = encode_niched_atom(atom_id, sentinel);
+  dec_sent = decode_niched_sentinel(enc_sent, sentinel);
+  dec_atom = decode_niched_sentinel(enc_atom, sentinel);
+  is_sent_zero = if niched_raw_is_sentinel(enc_sent) then 1 else 0;
+  is_sent_atom = if niched_raw_is_sentinel(enc_atom) then 1 else 0;
+  (s1, h1) = pair_slab_alloc(pair_slab_new(), enc_sent, enc_atom);
+  (s2, h2) = pair_slab_alloc(s1, h1, enc_sent);
+  s3 = pair_slab_inc_rc(s2, h1);
+  l1 = pair_slab_get(s3, h1, 0);
+  r1 = pair_slab_get(s3, h1, 1);
+  l2 = pair_slab_get(s3, h2, 0);
+  s4 = pair_slab_dec_rc(s3, h2);
+  live_mid = s4.live_nodes;
+  s5 = pair_slab_dec_rc(s4, h1);
+  [dec_sent, dec_atom, is_sent_zero, is_sent_atom, l1, r1, l2, live_mid, s5.live_nodes]
+}

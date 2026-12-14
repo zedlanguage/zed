@@ -20,7 +20,7 @@ const PROBES: &str = "interval_errors rope_split casing memo_standard rope_text 
     pmap pool pset pvec queue rope rope_ints scalar_codec stack tier tree_split varint varint_stream
     word_arith zset hex base64 pmu ports replay_merkle eop reactive resource_store dbsp_fold
     keypath_shard keypath_fmt word_cmp_leaf codecs_vfs tls fold_quantum dbsp_issues wavefront_tile
-    w8_fast flat_vec_prealloc";
+    w8_fast flat_vec_prealloc pair_slab wavefront_affine";
 
 #[test]
 fn differential_call_graph_reaches_port() -> TestRes {
@@ -368,4 +368,21 @@ main() -> [int] = match heap_alloc_bytes_owned(heap_new(), [17]) {
         .collect::<Res<Vec<_>>>()?;
     assert_eq!(items, [1, 3, 3, 1, 0]);
     Ok(())
+}
+
+#[test]
+fn four_way_pair_slab() -> TestRes {
+    support::four_way(
+        "pair_slab",
+        &[
+            support::case(
+                "probe_pair_slab(7, 42)".to_string(),
+                vec![7, 42, 1, 1, 0, 337, 8, 1, 0],
+            ),
+            support::case(
+                "probe_pair_slab(0, 0)".to_string(),
+                vec![0, 0, 1, 1, 0, 0, 8, 1, 0],
+            ),
+        ],
+    )
 }

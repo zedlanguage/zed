@@ -2,7 +2,7 @@
 //!
 //! Budget-clamped loop-builder array preallocation (`FlatI64`, `FlatF64`, or boxed `Array`).
 
-import rt.heap.{heap_alloc_raw};
+import rt.heap.{heap_alloc_raw, heap_current_live_bytes};
 
 import rt.heap_raw.{RtHeap, heap_word_from_ptr, rc_header_new};
 

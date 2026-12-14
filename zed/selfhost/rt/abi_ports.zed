@@ -97,6 +97,7 @@ local budgeted_rope_str(heap: RtHeap, w: Word) -> Utf8String | #errWord(Word) = 
   },
 };
 
+/// Checks host budget for [extra] + rope byte length and extracts UTF-8 bytes from [w].
 local budgeted_rope_bytes(heap: RtHeap, w: Word, extra: int) -> [int]
   | #errWord(Word) = match heap_rope_byte_len(heap, w) {
   #rtErr(e) -> #errWord(rt_err_to_word(e)),

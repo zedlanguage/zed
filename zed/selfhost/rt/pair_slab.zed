@@ -1,7 +1,7 @@
+//! Mirrors: crates/zed-rt/src/pair_slab.rs
+//!
 //! Compact 24-byte `NichedPairNode` slab allocator and 56-byte `Tuple2Slab` constants/model (`Wave O3-A` /
 //! `P0-5`).
-//!
-//! Mirrors: crates/zed-rt/src/pair_slab.rs, pair_slab_ops.rs, pair_slab_codec.rs
 
 /// Exact byte size of a `#[repr(C)] NichedPairNode { refcount, left, right }`.
 NICHED_PAIR_NODE_BYTES: int = 24;
