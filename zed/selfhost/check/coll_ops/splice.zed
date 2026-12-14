@@ -89,7 +89,7 @@ check_array_splice(
       shape -> {
         env4 = check_rank_int_keys(env3, interner, "splice", shape.key_ty, a0.span);
         (env5, summary) = analyze_edit_type(env4, interner, shape.edit_ty, a0.span, "splice");
-        (env6, out_elems) = collect_edit_out_vals(env5, interner, elem, summary, a0.span);
+        (env6, out_elems) = collect_edit_out_vals(env5, interner, elem, summary, true, a0.span);
         eu = ty_union(env6.arena, out_elems);
         ar_r = arena_array(eu.arena, eu.id);
         env7 = env6 with { arena = ar_r.arena };
@@ -352,6 +352,7 @@ collect_edit_out_vals(
   interner: StringInterner,
   base_val: TypeId,
   summary: EditSummary,
+  sequential: bool,
   span: Span,
 ) -> (TypeEnv, [TypeId]) {
   out0 = loop i {
@@ -359,12 +360,25 @@ collect_edit_out_vals(
     while i < summary.inserted_vals.len;
     acc' = match summary.inserted_vals[i] { #outOfBounds -> acc, v -> acc.push(v) };
   }.acc;
+  (env1, update_in) = if sequential || summary.update_fns.len > 1 {
+    pool = loop i {
+      initial .acc = out0;
+      while i < summary.update_fns.len;
+      fn_ty = summary.update_fns[i] else #outOfBounds -> env0.arena.never;
+      acc' = match arena_get(env0.arena, fn_ty) {
+        #fnTy(params, ret) -> if params.len == 1 then acc.push(ret) else acc,
+        _ -> acc,
+      };
+    }.acc;
+    u = ty_union(env0.arena, pool);
+    (env0 with { arena = u.arena }, u.id)
+  } else { (env0, base_val) };
   st = loop i {
-    initial .env = env0;
+    initial .env = env1;
     initial .out = out0;
     while i < summary.update_fns.len;
     fn_ty = summary.update_fns[i] else #outOfBounds -> env.arena.never;
-    (e1, rty) = check_update_fn(env, interner, fn_ty, base_val, span);
+    (e1, rty) = check_update_fn(env, interner, fn_ty, update_in, span);
     env' = e1;
     out' = out.push(rty);
   };

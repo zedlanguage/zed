@@ -66,15 +66,19 @@ fn check_single_model(
     else {
         return;
     };
-    let carrier_sym = find_named_arg(&annot.args, interner, "carrier")
-        .and_then(|e| extract_sym_or_string_sym(ast, e, interner))
-        .or_else(|| interner.get("int"))
-        .unwrap_or(theory_sym);
-    let carrier_name = interner.resolve(carrier_sym).unwrap_or("int");
     let Some((model_name, ops, op_bodies, impl_digest)) =
         extract_model_ops(ast, &typed.arena, inner_id, zero_arity_ops, interner)
     else {
         return;
+    };
+    let explicit_carrier = find_named_arg(&annot.args, interner, "carrier")
+        .and_then(|e| extract_sym_or_string_sym(ast, e, interner));
+    let inferred_carrier = infer_model_carrier_sym(ast, inner_id, interner);
+    let carrier_sym = explicit_carrier.or(inferred_carrier).unwrap_or(theory_sym);
+    let carrier_name = if explicit_carrier.is_some() || inferred_carrier.is_some() {
+        interner.resolve(carrier_sym).unwrap_or("unknown")
+    } else {
+        "unknown"
     };
     let model_decl = ModelDecl {
         name: model_name,
@@ -191,7 +195,7 @@ fn check_carrier_status(
     carrier_name: &str,
     laws: &[crate::theories::TheoryLaw],
 ) -> Vec<CarrierAxiomStatus> {
-    if matches!(carrier_name, "f64" | "f32")
+    if matches!(carrier_name, "f64" | "f32" | "f16" | "bf16")
         && laws.iter().any(|l| {
             matches!(
                 l.kind,
@@ -213,11 +217,84 @@ fn check_carrier_status(
 fn resolve_carrier_type(arena: &TypeArena, name: &str) -> TypeId {
     match name {
         "int" | "i64" | "i32" | "u64" | "u32" => arena.int_ty,
-        "f64" | "f32" => arena.f64_ty,
+        "f64" | "f32" | "f16" | "bf16" | "reals" => arena.f64_ty,
         "bool" => arena.bool_ty,
         "rat" => arena.rat_ty,
         _ => arena.any,
     }
+}
+
+fn infer_model_carrier_sym(ast: &AstArena, decl_id: DeclId, interner: &Interner) -> Option<SymId> {
+    match ast.decl(decl_id)? {
+        Decl::Struct { fields, .. } => fields.iter().find_map(|f| match f {
+            StructField::Typed { ty, .. } => first_carrier_sym_in_ty(ast, *ty, interner),
+            _ => None,
+        }),
+        Decl::Bind { value, .. } => {
+            let Expr::Record(fields) = ast.expr(*value)? else {
+                return None;
+            };
+            fields.iter().find_map(|f| {
+                let Expr::Lambda { params, .. } = ast.expr(f.value?)? else {
+                    return None;
+                };
+                params
+                    .iter()
+                    .find_map(|p| first_carrier_sym_in_ty(ast, p.ty?, interner))
+            })
+        }
+        _ => None,
+    }
+}
+
+fn first_carrier_sym_in_ty(
+    ast: &AstArena,
+    ty_id: zed_syntax::ast::TypeId,
+    interner: &Interner,
+) -> Option<SymId> {
+    let mut stack = vec![ty_id];
+    while let Some(id) = stack.pop() {
+        let Some(ty) = ast.ty(id) else { continue };
+        match ty {
+            zed_syntax::ast::Type::Name(path) => {
+                if let Some(&name) = path.last()
+                    && matches!(
+                        interner.resolve(name),
+                        Some(
+                            "f64"
+                                | "f32"
+                                | "f16"
+                                | "bf16"
+                                | "int"
+                                | "i64"
+                                | "i32"
+                                | "u64"
+                                | "u32"
+                                | "rat"
+                                | "bool"
+                                | "reals"
+                        )
+                    )
+                {
+                    return Some(name);
+                }
+            }
+            zed_syntax::ast::Type::Range { base, .. } | zed_syntax::ast::Type::Array(base) => {
+                stack.push(*base);
+            }
+            zed_syntax::ast::Type::Arrow { params, ret, .. } => {
+                stack.push(*ret);
+                stack.extend(params.iter().rev().map(|p| p.ty));
+            }
+            zed_syntax::ast::Type::Tuple(elems)
+            | zed_syntax::ast::Type::Or(elems)
+            | zed_syntax::ast::Type::And(elems) => {
+                stack.extend(elems.iter().rev().copied());
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 type ExtractedModelOps = (

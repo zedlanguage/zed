@@ -235,7 +235,8 @@ fn dispatch_opaque_eval(
         Expr::With { base, updates } => dispatch_with(*base, updates, work),
         Expr::For { gens, guard, body } => dispatch_for(gens, *guard, *body, work),
         Expr::Lambda { params, body } => dispatch_nested_lambda(params, *body, locals, work),
-        _ => {}
+        Expr::Annotated { expr, .. } => work.push(Frame::Eval(*expr)),
+        _ => push_opaque_children(work, &[]),
     }
 }
 
@@ -466,6 +467,7 @@ fn parse_rat_lexeme(raw: &str) -> Option<Rat> {
 }
 
 fn pop_n(vals: &mut Vec<KeyExpr>, n: usize) -> Vec<KeyExpr> {
+    debug_assert!(vals.len() >= n, "witness extractor value stack underflow");
     let start = vals.len().saturating_sub(n);
     vals.split_off(start)
 }

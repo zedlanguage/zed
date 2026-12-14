@@ -422,12 +422,9 @@ fn eval_const_bin(
     rhs: Option<ConstRangeVal>,
 ) -> Option<ConstRangeVal> {
     match (lhs?, rhs?) {
-        (ConstRangeVal::Int(a), ConstRangeVal::Int(b)) => match op {
-            BinOp::Add => Some(ConstRangeVal::Int(a.add(&b))),
-            BinOp::Sub => Some(ConstRangeVal::Int(a.sub(&b))),
-            BinOp::Mul => Some(ConstRangeVal::Int(a.mul(&b))),
-            _ => None,
-        },
+        (ConstRangeVal::Int(a), ConstRangeVal::Int(b)) => {
+            crate::ops_num::eval_const_int_bin(op, &a, &b).map(ConstRangeVal::Int)
+        }
         (a, b) => {
             let kind = match (&a, &b) {
                 (ConstRangeVal::Float(_, k1), ConstRangeVal::Float(_, k2)) if k1 == k2 => *k1,

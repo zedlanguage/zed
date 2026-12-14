@@ -144,11 +144,12 @@ fn finish_short_circuit(
     };
     let pure_rhs = without_atoms(&mut env.arena, rhs_ty);
     let bubbled = env.arena.union([lhs_atoms, rhs_atoms]);
-    if pure_lhs == env.arena.never || (!rhs_unreachable && pure_rhs == env.arena.never) {
-        record(env, id, bubbled, vals);
+    if pure_lhs == env.arena.never {
+        record(env, id, lhs_atoms, vals);
         return;
     }
-    let eff_rhs = if rhs_unreachable {
+    let rhs_never = !rhs_unreachable && pure_rhs == env.arena.never;
+    let eff_rhs = if rhs_unreachable || rhs_never {
         env.arena.bool_ty
     } else {
         pure_rhs
@@ -157,7 +158,11 @@ fn finish_short_circuit(
     if is_subtype(&env.arena, pure_lhs, env.arena.bool_ty).unwrap_or(false)
         && is_subtype(&env.arena, eff_rhs, env.arena.bool_ty).unwrap_or(false)
     {
-        core = refine_logical_singleton(&env.arena, op, pure_lhs, pure_rhs, rhs_unreachable, core);
+        core = if rhs_never {
+            short_circuit_only_ty(&env.arena, op, pure_lhs)
+        } else {
+            refine_logical_singleton(&env.arena, op, pure_lhs, pure_rhs, rhs_unreachable, core)
+        };
     }
     let res = if bubbled == env.arena.never {
         core
@@ -165,6 +170,26 @@ fn finish_short_circuit(
         env.arena.union([core, bubbled])
     };
     record(env, id, res, vals);
+}
+
+fn short_circuit_only_ty(arena: &TypeArena, op: BinOp, pure_lhs: TypeId) -> TypeId {
+    match op {
+        BinOp::And => {
+            if is_subtype(arena, pure_lhs, arena.bool_true).unwrap_or(false) {
+                arena.never
+            } else {
+                arena.bool_false
+            }
+        }
+        BinOp::Or => {
+            if is_subtype(arena, pure_lhs, arena.bool_false).unwrap_or(false) {
+                arena.never
+            } else {
+                arena.bool_true
+            }
+        }
+        _ => arena.never,
+    }
 }
 
 fn step_else(

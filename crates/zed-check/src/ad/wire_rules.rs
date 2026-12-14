@@ -320,18 +320,32 @@ pub(super) fn target_calls_kink_prim(inputs: &CheckInputs<'_>, target: AdTarget)
         let Some(expr) = inputs.ast.expr(eid) else {
             continue;
         };
-        if let Expr::Call { callee, .. } = expr {
-            if let Some(Expr::Name(sym)) = inputs.ast.expr(*callee)
-                && matches!(inputs.interner.resolve(*sym), Some("abs" | "min" | "max"))
-            {
-                return true;
+        match expr {
+            Expr::Call { callee, .. } => {
+                if let Some(Expr::Name(sym)) = inputs.ast.expr(*callee)
+                    && is_ad_kink_prim_name(inputs.interner.resolve(*sym))
+                {
+                    return true;
+                }
+                if let Some(Resolution::Single(d)) = inputs.resolved.expr_resolution(*callee)
+                    && seen_defs.insert(*d)
+                    && let Some(b) = find_top_func_body(inputs, *d)
+                {
+                    stack.push(b);
+                }
             }
-            if let Some(Resolution::Single(d)) = inputs.resolved.expr_resolution(*callee)
-                && seen_defs.insert(*d)
-                && let Some(b) = find_top_func_body(inputs, *d)
-            {
-                stack.push(b);
+            Expr::MethodCall { method, .. } | Expr::MutMethodCall { method, .. } => {
+                if is_ad_kink_prim_name(inputs.interner.resolve(*method)) {
+                    return true;
+                }
+                if let Some(Resolution::Single(d)) = inputs.resolved.expr_resolution(eid)
+                    && seen_defs.insert(*d)
+                    && let Some(b) = find_top_func_body(inputs, *d)
+                {
+                    stack.push(b);
+                }
             }
+            _ => {}
         }
         match expr {
             Expr::Block { stmts, tail } => {
@@ -353,6 +367,24 @@ pub(super) fn target_calls_kink_prim(inputs: &CheckInputs<'_>, target: AdTarget)
         }
     }
     false
+}
+
+fn is_ad_kink_prim_name(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some(
+            "abs"
+                | "min"
+                | "max"
+                | "floor"
+                | "ceil"
+                | "trunc"
+                | "round"
+                | "sign"
+                | "clamp"
+                | "relu"
+        )
+    )
 }
 
 fn find_top_func_body(inputs: &CheckInputs<'_>, def_id: DefId) -> Option<ExprId> {

@@ -7,9 +7,15 @@ import check.env.tx_ops.{type_env_rollback_branch_narrowings, type_env_set_expr_
 
 import check.failure.{apply_else_arm_pat};
 
+import check.diag.{invalid_op_diag};
+
 import check.s5a_core.types.{CheckInputs, TxMark, TypeEnv};
 
-import syntax.ast.expr_ops.{BinOp, ElseArm};
+import syntax.ast.expr_ops.{BinOp, ElseArm, bin_op_as_str};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr_span};
 
 import syntax.ast.ids.{ExprId};
 
@@ -91,8 +97,19 @@ refine_logical_singleton(
 ///
 /// ## Returns
 /// Pair `(updated_env, result_ty)`.
+local short_circuit_only_ty(arena: TypeArena, op: BinOp, pure_lhs: TypeId) -> TypeId = match op {
+  #and -> if arena_is_subtype(
+    arena,
+    pure_lhs.raw,
+    arena.bool_true.raw,
+  ) then arena.never else arena.bool_false,
+  #or -> if arena_is_subtype(arena, pure_lhs.raw, arena.bool_false.raw) then arena.never else arena.bool_true,
+  _ -> arena.never,
+};
+
 finish_short_circuit_expr(
   env0: TypeEnv,
+  inputs: CheckInputs,
   id: ExprId,
   op: BinOp,
   lhs_atoms: TypeId,
@@ -109,20 +126,34 @@ finish_short_circuit_expr(
   pr = without_atoms(ar1, rhs_ty);
   bub = ty_union(pr.arena, [lhs_atoms, rhs_atoms]);
   env2 = env1 with { arena = bub.arena };
-  if type_id_eq(pure_lhs, env2.arena.never) || !rhs_unreach && type_id_eq(pr.id, env2.arena.never) {
-    (type_env_set_expr_type(env2, id, bub.id), bub.id)
-  } else {
-    eff_rhs = if rhs_unreach then env2.arena.bool_ty else pr.id;
-    core0 = env2.arena.bool_ty;
-    core = if arena_is_subtype(env2.arena, pure_lhs.raw, env2.arena.bool_ty.raw)
-      && arena_is_subtype(env2.arena, eff_rhs.raw, env2.arena.bool_ty.raw) {
-      refine_logical_singleton(env2.arena, op, pure_lhs, pr.id, rhs_unreach, core0)
+  if type_id_eq(pure_lhs, env2.arena.never) { (type_env_set_expr_type(env2, id, bub.id), bub.id) } else {
+    rhs_never = !rhs_unreach && type_id_eq(pr.id, env2.arena.never);
+    eff_rhs = if rhs_unreach || rhs_never then env2.arena.bool_ty else pr.id;
+    lhs_ok = arena_is_subtype(env2.arena, pure_lhs.raw, env2.arena.bool_ty.raw);
+    rhs_ok = arena_is_subtype(env2.arena, eff_rhs.raw, env2.arena.bool_ty.raw);
+    env3 = if lhs_ok && rhs_ok { env2 } else {
+      sp = match arena_expr_span(inputs.ast, id) { #none -> span_synthetic(), s -> s };
+      d = invalid_op_diag(
+        env2.arena,
+        inputs.interner,
+        sp,
+        bin_op_as_str(op),
+        [pure_lhs, eff_rhs],
+        "logical operator requires `bool` operands",
+      );
+      env2 with { diags = env2.diags.push(d) }
+    };
+    core0 = env3.arena.bool_ty;
+    core = if rhs_never {
+      if lhs_ok then short_circuit_only_ty(env3.arena, op, pure_lhs) else core0
+    } else if lhs_ok && rhs_ok {
+      refine_logical_singleton(env3.arena, op, pure_lhs, pr.id, rhs_unreach, core0)
     } else { core0 };
-    (ar_f, res) = if type_id_eq(bub.id, env2.arena.never) { (env2.arena, core) } else {
-      u = ty_union(env2.arena, [core, bub.id]);
+    (ar_f, res) = if type_id_eq(bub.id, env3.arena.never) { (env3.arena, core) } else {
+      u = ty_union(env3.arena, [core, bub.id]);
       (u.arena, u.id)
     };
-    (type_env_set_expr_type(env2 with { arena = ar_f }, id, res), res)
+    (type_env_set_expr_type(env3 with { arena = ar_f }, id, res), res)
   }
 }
 

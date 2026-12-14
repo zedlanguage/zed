@@ -17,7 +17,7 @@ use crate::coll_ops::{CollectionOp, check_eq_finiteness, check_in_op};
 use crate::diag::invalid_op_diag;
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
-use crate::ops_num::{synth_float_arith, synth_int_pow};
+use crate::ops_num::synth_float_arith;
 use crate::repairs::DivZeroOrigin;
 
 pub use crate::ops_num::{extract_float_domain, extract_int_domain};
@@ -456,9 +456,15 @@ fn synth_int_arith(env: &mut TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeI
     let dl = extract_int_domain(&env.arena, lhs).unwrap_or_else(IntDomain::top);
     let dr = extract_int_domain(&env.arena, rhs).unwrap_or_else(IntDomain::top);
     match input.op {
-        BinOp::Add => env.arena.int_domain(dl.add(&dr)),
-        BinOp::Sub => env.arena.int_domain(dl.sub(&dr)),
-        BinOp::Mul => env.arena.int_domain(dl.mul(&dr)),
+        BinOp::Add => env
+            .arena
+            .int_domain(crate::ops_num::capped_int_add(&dl, &dr)),
+        BinOp::Sub => env
+            .arena
+            .int_domain(crate::ops_num::capped_int_sub(&dl, &dr)),
+        BinOp::Mul => env
+            .arena
+            .int_domain(crate::ops_num::capped_int_mul(&dl, &dr)),
         BinOp::Div | BinOp::IntDiv => {
             let zero_ty = env.arena.int_singleton(Int::zero());
             let proved_nonzero = is_disjoint(&env.arena, rhs, zero_ty).unwrap_or(false);
@@ -481,18 +487,7 @@ fn synth_int_arith(env: &mut TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeI
             };
             record_div_or_base(env, input, base, proved_pos)
         }
-        BinOp::Pow => {
-            if let Some(exp) = dr
-                .interval()
-                .as_singleton()
-                .and_then(Int::as_small)
-                .and_then(|v| u32::try_from(v).ok())
-            {
-                env.arena.int_domain(dl.pow(exp))
-            } else {
-                synth_int_pow(env, dl.interval(), dr.interval())
-            }
-        }
+        BinOp::Pow => crate::ops_num::synth_int_pow_checked(env, &dl, &dr, rhs),
         _ => env.arena.int_ty,
     }
 }

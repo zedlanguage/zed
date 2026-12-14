@@ -127,7 +127,7 @@ local dispatch_step(
     (v1, rhs_ty) = infer_pop_one(vals, env.arena.never);
     (v2, pure_lhs) = infer_pop_one(v1, env.arena.never);
     (v3, lhs_atoms) = infer_pop_one(v2, env.arena.never);
-    (e1, res) = finish_short_circuit_expr(env, id, op, lhs_atoms, pure_lhs, rhs_ty, mark, unreach);
+    (e1, res) = finish_short_circuit_expr(env, inputs, id, op, lhs_atoms, pure_lhs, rhs_ty, mark, unreach);
     (e1, work, v3.push(res), frames)
   },
   #finishIs(id, neg, ast_ty) -> {
