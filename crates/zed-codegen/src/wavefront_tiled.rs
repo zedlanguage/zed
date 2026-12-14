@@ -14,6 +14,8 @@ mod o3b_extract_cov_tests;
 mod o3b_extract_guards_tests;
 #[cfg(test)]
 mod o3b_extract_guards_tests_b;
+#[cfg(test)]
+mod o3b_extract_guards_tests_c;
 pub mod unswitch;
 
 use cranelift_module::{FuncId as ClifFuncId, Module};
