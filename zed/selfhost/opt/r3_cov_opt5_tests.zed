@@ -22,6 +22,8 @@ import opt.fuse.guards.{prefix_scan_sound_to_sequentialize};
 
 import opt.fuse.types.{fuse_config_default};
 
+import opt.int_interval_prop.{IntInterval, interval_join, prim_binary_interval};
+
 import opt.laws.index.{module_index_build};
 
 import opt.laws.types.{law_config_release};
@@ -72,6 +74,8 @@ local check_laws_d1_d2_d3_edges(fx: Opt5Fixture) -> int {
 /// Sets bits `0..=12` (expected `8191`).
 cov_opt_fuse_guards_scan_and_laws_d1_d2_d3_edge_branches() -> int {
   fx = build_opt5_fixture();
+  iv = interval_join(IntInterval(lo: 0, hi: 4), IntInterval(lo: 2, hi: 9));
+  _ = prim_binary_interval(#add, iv, iv);
   bitOr(check_prefix_scan_guards(fx), check_laws_d1_d2_d3_edges(fx))
 }
 

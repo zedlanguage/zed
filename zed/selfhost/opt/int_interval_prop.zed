@@ -1,7 +1,9 @@
 //! Closed `i64` integer interval propagation across ZIR `Const`, `Prim`, `Gamma`, and `ElseHandle` nodes
 //! (`Wave O21`).
 //!
-//! Mirrors: `crates/zed-opt/src/int_interval_prop.rs` in pure `SyntaxMode::DotAssign` Zed.
+//! Mirrors: crates/zed-opt/src/int_interval_prop.rs, crates/zed-opt/src/int_interval_prop_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_cov_tests.rs
 
 import zir.ir_ops.{PrimOp};
 
@@ -9,7 +11,7 @@ import zir.ir_ops.{PrimOp};
 struct IntInterval { lo: int, hi: int }
 
 /// Signed `i64` minimum (`-2^63`).
-i64_min_bound() -> int = -9223372036854775808;
+i64_min_bound() -> int = -9223372036854775807 - 1;
 
 /// Signed `i64` maximum (`2^63 - 1`).
 i64_max_bound() -> int = 9223372036854775807;

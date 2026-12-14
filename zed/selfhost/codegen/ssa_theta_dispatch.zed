@@ -1,8 +1,11 @@
 //! State-machine `Theta` direct CFG jump threading, 1-register static-array `HeapPtr` carrying,
 //! same-condition adjacent `Gamma` fusion, and preheader mutable flat-vector guard descriptors (`Wave O21`).
 //!
-//! Mirrors: `crates/zed-codegen/src/ssa_theta_dispatch.rs`, `ssa_theta_thread.rs`, `ssa_gamma_fuse.rs`,
-//! `ssa_flat_mut_licm.rs`, and `ssa_flat_push.rs`.
+//! Mirrors: crates/zed-codegen/src/ssa_theta_dispatch.rs, crates/zed-codegen/src/ssa_theta_thread.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_gamma_fuse.rs, crates/zed-codegen/src/ssa_flat_mut_licm.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_push.rs
 
 import codegen.abi_map.{ValRepr};
 

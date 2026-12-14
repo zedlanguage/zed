@@ -30,6 +30,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
         "bv_peephole",
         "hoist",
         "inline_small",
+        "int_interval_prop",
         "lib",
     ],
     &[
