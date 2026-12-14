@@ -218,13 +218,13 @@ fn extract_and_body_negative_guard_branches() {
     m_nft.region_pool.push(root);
     m_nft.region_pool.push(zed_zir::RegionId(999));
     let gs = (m_nft.region_pool.len() - 2) as u32;
-    let gn = m_nft.nodes.push(zed_zir::ZirNode {
+    let gn = m_nft.nodes.push(zed_zir::Node {
+        region: root,
         kind: zed_zir::NodeKind::Gamma {
             branches: zed_zir::IdSpan { start: gs, len: 2 },
         },
         inputs: zed_zir::IdSpan { start: 0, len: 0 },
         outputs: zed_zir::IdSpan { start: 0, len: 0 },
-        span: sp(),
     });
     if let Some(r) = m_nft.regions.get_mut(root) {
         r.nodes.clear();
@@ -416,39 +416,40 @@ fn extract_valid_family_and_guard_mutations() {
     }
 
     // Systematically mutate each structural guard in extract.rs lines 260-350.
+    let (ip0, op0, op1) = (ips[0], ops[0], ops[1]);
     let mutations: Vec<Box<dyn Fn(&mut zed_zir::ZirModule)>> = vec![
         Box::new(move |m| {
             m.regions.get_mut(ib).unwrap().params.pop();
         }),
         Box::new(move |m| {
-            m.regions.get_mut(ib).unwrap().results[1] = ips[0];
+            m.regions.get_mut(ib).unwrap().results[1] = ip0;
         }),
         Box::new(move |m| {
             m.nodes.get_mut(cj_nid).unwrap().kind = zed_zir::NodeKind::Prim(PrimOp::Add);
         }),
         Box::new(move |m| {
             let s = m.nodes.get(cj_nid).unwrap().inputs.start as usize;
-            m.value_pool[s] = ips[0];
+            m.value_pool[s] = ip0;
         }),
         Box::new(move |m| {
             m.nodes.get_mut(set_nid).unwrap().kind = zed_zir::NodeKind::Prim(PrimOp::Add);
         }),
         Box::new(move |m| {
             let s = m.nodes.get(set_nid).unwrap().inputs.start as usize;
-            m.value_pool[s] = ips[0];
+            m.value_pool[s] = ip0;
         }),
         Box::new(move |m| {
             m.regions.get_mut(ob).unwrap().params.pop();
         }),
         Box::new(move |m| {
-            m.regions.get_mut(ob).unwrap().results[1] = ops[0];
+            m.regions.get_mut(ob).unwrap().results[1] = op0;
         }),
         Box::new(move |m| {
             m.nodes.get_mut(ci_nid).unwrap().kind = zed_zir::NodeKind::Prim(PrimOp::Add);
         }),
         Box::new(move |m| {
             let s = m.nodes.get(ci_nid).unwrap().inputs.start as usize;
-            m.value_pool[s] = ops[0];
+            m.value_pool[s] = op0;
         }),
         Box::new(move |m| {
             m.nodes.get_mut(c0_nid).unwrap().kind = zed_zir::NodeKind::Prim(PrimOp::Add);
@@ -462,14 +463,14 @@ fn extract_valid_family_and_guard_mutations() {
         }),
         Box::new(move |m| {
             let s = m.nodes.get(p_nid).unwrap().inputs.start as usize;
-            m.value_pool[s] = ops[1];
+            m.value_pool[s] = op1;
         }),
         Box::new(move |m| {
             m.nodes.get_mut(g_nid).unwrap().kind = zed_zir::NodeKind::Prim(PrimOp::Add);
         }),
         Box::new(move |m| {
             let s = m.nodes.get(g_nid).unwrap().inputs.start as usize;
-            m.value_pool[s] = ops[1];
+            m.value_pool[s] = op1;
         }),
     ];
     for mutate in mutations {
