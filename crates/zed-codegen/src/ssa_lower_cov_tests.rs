@@ -334,7 +334,7 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
         add_select_arm(&mut b, PrimOp::Add, ps[1], ps[1], &f64_f, sp)?,
         add_select_arm(&mut b, PrimOp::Sub, ps[1], ps[1], &f64_f, sp)?,
     );
-    let _ = b.emit_gamma(
+    let (_, g_f64) = b.emit_gamma(
         r,
         ps[0],
         &[],
@@ -346,7 +346,7 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
         add_select_arm(&mut b, PrimOp::Add, ps[2], ps[2], &f32_f, sp)?,
         add_select_arm(&mut b, PrimOp::Mul, ps[2], ps[2], &f32_f, sp)?,
     );
-    let _ = b.emit_gamma(
+    let (_, g_f32) = b.emit_gamma(
         r,
         ps[0],
         &[],
@@ -358,14 +358,14 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
         add_select_arm(&mut b, PrimOp::And, ps[0], ps[0], &bf, sp)?,
         add_select_arm(&mut b, PrimOp::Or, ps[0], ps[0], &bf, sp)?,
     );
-    let _ = b.emit_gamma(r, ps[0], &[], &[b0, b1], std::slice::from_ref(&bf), sp)?;
+    let (_, g_bool) = b.emit_gamma(r, ps[0], &[], &[b0, b1], std::slice::from_ref(&bf), sp)?;
     let (at0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, av0) = b.emit_const(at0, ConstVal::Atom(a_ok), atom_f.clone(), sp)?;
     b.set_region_results(at0, &[av0])?;
     let (at1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, av1) = b.emit_const(at1, ConstVal::Atom(a_no), atom_f.clone(), sp)?;
     b.set_region_results(at1, &[av1])?;
-    let _ = b.emit_gamma(
+    let (_, g_atom) = b.emit_gamma(
         r,
         ps[0],
         &[],
@@ -384,7 +384,21 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
     );
     let (_, dv_out) = b.emit_gamma(r, ps[0], &[], &[dv0, dv1], &[i64_f()], sp)?;
     let (_, sum) = b.emit_prim(r, PrimOp::Add, &[sh_out[0], dv_out[0]], i64_f(), sp)?;
-    b.set_region_results(r, &[sum])?;
+    let tup_f = EdgeFact::typed(ZirType::Tuple(vec![
+        ZirType::Int,
+        ZirType::F64,
+        ZirType::F32,
+        ZirType::Bool,
+        ZirType::Atom(None),
+    ]));
+    let (_, packed) = b.emit_prim(
+        r,
+        PrimOp::TupleMake,
+        &[sum, g_f64[0], g_f32[0], g_bool[0], g_atom[0]],
+        tup_f,
+        sp,
+    )?;
+    b.set_region_results(r, &[packed])?;
     let z = b.finish();
     let rc = plan_module_rc(&z)?;
     let opt = analyze_module_opts(&z, &rc, true);
@@ -429,7 +443,7 @@ fn range_opt_covers_gamma_and_or_nonpure_and_non_bool_fallback_guards() -> Res<(
     let (nt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, nf_c) = b.emit_const(nt, ConstVal::Bool(false), bf.clone(), sp)?;
     b.set_region_results(nt, &[nf_c])?;
-    let _ = b.emit_gamma(r, ge0, &[], &[nf, nt], std::slice::from_ref(&bf), sp)?;
+    let (_, g_not) = b.emit_gamma(r, ge0, &[], &[nf, nt], std::slice::from_ref(&bf), sp)?;
     let (imp0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, imp_add) = b.emit_prim(imp0, PrimOp::Add, &[ps[0], c10], i64_f(), sp)?;
     let (_, imp_cmp) = b.emit_prim(imp0, PrimOp::Gt, &[imp_add, c0], bf.clone(), sp)?;
@@ -437,8 +451,10 @@ fn range_opt_covers_gamma_and_or_nonpure_and_non_bool_fallback_guards() -> Res<(
     let (imp1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, imp_f) = b.emit_const(imp1, ConstVal::Bool(false), bf.clone(), sp)?;
     b.set_region_results(imp1, &[imp_f])?;
-    let _ = b.emit_gamma(r, ge0, &[], &[imp1, imp0], std::slice::from_ref(&bf), sp)?;
-    let (_, res) = b.emit_prim(r, PrimOp::Or, &[g_and[0], g_or[0]], bf, sp)?;
+    let (_, g_imp) = b.emit_gamma(r, ge0, &[], &[imp1, imp0], std::slice::from_ref(&bf), sp)?;
+    let (_, r1) = b.emit_prim(r, PrimOp::Or, &[g_and[0], g_or[0]], bf.clone(), sp)?;
+    let (_, r2) = b.emit_prim(r, PrimOp::Or, &[r1, g_not[0]], bf.clone(), sp)?;
+    let (_, res) = b.emit_prim(r, PrimOp::Or, &[r2, g_imp[0]], bf, sp)?;
     b.set_region_results(r, &[res])?;
     let z = b.finish();
     let rc = plan_module_rc(&z)?;
