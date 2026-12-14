@@ -16,7 +16,7 @@ import codegen.match_plan.range.{
   unwrap_close_guard,
 };
 
-import zir.ir.{Node, ValueDef, ZirModule, zir_node_inputs};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_node_inputs};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
@@ -76,6 +76,7 @@ local struct PredWalk {
   has_exp: bool,
   exp_scrut: ScrutineeSource,
   exp_kind: SwitchKind,
+  aliases: int ->? int,
   failed: bool,
 }
 
@@ -104,7 +105,7 @@ local step_pred_walk(
           wk2 = w1.work.push(ins[1] else #outOfBounds -> -1).push(ins[0] else #outOfBounds -> -1);
           w1 with { work = wk2, pnodes = ns.set_m, pcount = ns.cnt }
         } else {
-          match analyze_leaf_pred(ctx, region, nid, nd.kind, ins, is_root) {
+          match analyze_leaf_pred(ctx, region, nid, nd.kind, ins, is_root, w1.aliases) {
             #none -> w1 with { failed = true },
             #some(leaf) -> {
               (scrut, sk, lkeys, lnodes) = leaf;
@@ -133,9 +134,14 @@ local step_pred_walk(
   }
 }
 
-/// Analyzes a boolean predicate tree (`Or` of leaf equality/atom/range/interval-set checks).
-analyze_switch_pred(ctx: SwitchAnalysisCtx, region: RegionId, root_pred: ValueId, is_root: bool) -> #none
-  | #some(PredMatch) {
+/// Analyzes a boolean predicate tree resolving peeled `else`-region parameter [aliases].
+analyze_switch_pred_aliased(
+  ctx: SwitchAnalysisCtx,
+  region: RegionId,
+  root_pred: ValueId,
+  is_root: bool,
+  aliases: int ->? int,
+) -> #none | #some(PredMatch) {
   empty_b: int ->? bool = Map();
   empty_v: [ValueId] = [];
   w0: PredWalk = PredWalk(
@@ -148,6 +154,7 @@ analyze_switch_pred(ctx: SwitchAnalysisCtx, region: RegionId, root_pred: ValueId
     has_exp: false,
     exp_scrut: #value(0),
     exp_kind: #intSwitch,
+    aliases:,
     failed: false,
   );
   fin = loop {
@@ -167,6 +174,13 @@ analyze_switch_pred(ctx: SwitchAnalysisCtx, region: RegionId, root_pred: ValueId
       ),
     )
   }
+}
+
+/// Analyzes a boolean predicate tree (`Or` of leaf equality/atom/range/interval-set checks).
+analyze_switch_pred(ctx: SwitchAnalysisCtx, region: RegionId, root_pred: ValueId, is_root: bool) -> #none
+  | #some(PredMatch) {
+  empty_a: int ->? int = Map();
+  analyze_switch_pred_aliased(ctx, region, root_pred, is_root, empty_a)
 }
 
 /// Peels any enclosing unconditional `CloseGuard` `Gamma` wrappers off a leaf predicate.
@@ -230,6 +244,7 @@ local analyze_leaf_pred(
   kind: NodeKind,
   inputs: [ValueId],
   is_root: bool,
+  aliases: int ->? int,
 ) -> #none | #some((ScrutineeSource, SwitchKind, [int], [NodeId])) {
   zir = ctx.zir;
   uw = unwrap_leaf_guards(ctx, region, nid, kind, inputs);
@@ -238,7 +253,8 @@ local analyze_leaf_pred(
       #prim(op) -> match op {
         #atomIs(sym) -> if uw.cur_ins.len == 1 {
           i0 = uw.cur_ins[0] else #outOfBounds -> -1;
-          match resolve_scrutinee(zir, region, i0, is_root, uw.nodes) {
+          s0 = aliases.get(i0) else #notFound -> i0;
+          match resolve_scrutinee(zir, region, s0, is_root, uw.nodes) {
             #none -> #none,
             #some(r) -> {
               (scrut, n2) = r;
@@ -246,9 +262,9 @@ local analyze_leaf_pred(
             },
           }
         } else { #none },
-        #eq -> if uw.cur_ins.len == 2 { analyze_eq_leaf(zir, region, uw.cur_ins, is_root, uw.nodes) } else {
-          #none
-        },
+        #eq -> if uw.cur_ins.len == 2 {
+          analyze_eq_leaf(zir, region, uw.cur_ins, is_root, aliases, uw.nodes)
+        } else { #none },
         #and -> if uw.cur_ins.len == 2 {
           i0 = uw.cur_ins[0] else #outOfBounds -> -1;
           i1 = uw.cur_ins[1] else #outOfBounds -> -1;
@@ -284,6 +300,7 @@ local analyze_eq_leaf(
   region: RegionId,
   ins: [ValueId],
   is_root: bool,
+  aliases: int ->? int,
   nodes: [NodeId],
 ) -> #none | #some((ScrutineeSource, SwitchKind, [int], [NodeId])) {
   i0 = ins[0] else #outOfBounds -> -1;
@@ -308,7 +325,8 @@ local analyze_eq_leaf(
     #some(pk) -> {
       (sv, cn, k) = pk;
       n1 = match cn { #some(c) -> nodes.push(c), #none -> nodes };
-      match resolve_scrutinee(zir, region, sv, is_root, n1) {
+      s0 = aliases.get(sv) else #notFound -> sv;
+      match resolve_scrutinee(zir, region, s0, is_root, n1) {
         #none -> #none,
         #some(r) -> {
           (scrut, n2) = r;
@@ -317,4 +335,73 @@ local analyze_eq_leaf(
       }
     },
   }
+}
+
+/// Binds formal parameters of [else_rid] to [fwd_inputs] inside [aliases_in].
+bind_else_aliases(
+  zir_mod: ZirModule,
+  else_rid: RegionId,
+  fwd_inputs: [ValueId],
+  aliases_in: int ->? int,
+) -> #none | #some(int ->? int) {
+  if else_rid < 0 || else_rid >= zir_mod.regions.len { #none } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = zir_mod.regions[else_rid] else #outOfBounds -> def_reg;
+    if reg.params.len != fwd_inputs.len { #none } else {
+      out = loop i {
+        initial .m = aliases_in;
+        while i < reg.params.len;
+        p = reg.params[i] else #outOfBounds -> -1;
+        f = fwd_inputs[i] else #outOfBounds -> -1;
+        outer = m.get(f) else #notFound -> f;
+        m' = m.set(p, outer);
+      }.m;
+      #some(out)
+    }
+  }
+}
+
+/// Appends `(param_vid, outer_vid)` bindings for peeled [else_rid] onto [pairs_in].
+append_else_alias_pairs(
+  zir_mod: ZirModule,
+  else_rid: RegionId,
+  aliases_in: int ->? int,
+  pairs_in: [(ValueId, ValueId)],
+) -> [(ValueId, ValueId)] {
+  if else_rid < 0 || else_rid >= zir_mod.regions.len { pairs_in } else {
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = zir_mod.regions[else_rid] else #outOfBounds -> def_reg;
+    loop i {
+      initial .acc = pairs_in;
+      while i < reg.params.len;
+      p = reg.params[i] else #outOfBounds -> -1;
+      if aliases_in.contains(p) {
+        acc' = acc.push((p, aliases_in.get(p) else #notFound -> p));
+      };
+    }.acc
+  }
+}
+
+/// Resolves forwarded inputs [fwd_inputs] of a nested `Gamma` inside [else_rid] to outer `ValueId`s.
+resolve_forwarded_inputs(
+  zir_mod: ZirModule,
+  else_rid: RegionId,
+  fwd_inputs: [ValueId],
+  aliases_in: int ->? int,
+) -> #none | #some([ValueId]) {
+  def_v = ValueDef(region: else_rid, origin: #regionParam(0, 0), name: #none);
+  st = loop i {
+    initial .ok = true;
+    initial .out: [ValueId] = [];
+    while i < fwd_inputs.len && ok;
+    f = fwd_inputs[i] else #outOfBounds -> -1;
+    if aliases_in.contains(f) {
+      out' = out.push(aliases_in.get(f) else #notFound -> f);
+    } else if (zir_mod.values[f] else #outOfBounds -> def_v).region != else_rid {
+      out' = out.push(f);
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok then #some(st.out) else #none
 }

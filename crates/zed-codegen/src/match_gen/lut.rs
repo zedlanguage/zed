@@ -10,7 +10,7 @@ use cranelift_module::Module;
 use zed_hash::FastHashMap;
 use zed_num::CANON_F32_NAN_BITS;
 use zed_rt::{CANON_NAN_BITS, tag};
-use zed_zir::{ConstVal, NodeKind, RcOp, RegionId, ValueOrigin};
+use zed_zir::{ConstVal, NodeKind, RcOp, RegionId, ValueId, ValueOrigin};
 
 use crate::abi_map::ValRepr;
 use crate::match_plan::SwitchPlan;
@@ -135,9 +135,17 @@ fn scalar_kind_and_bits(c: &LutConst) -> Option<(ScalarLutKind, u64)> {
     }
 }
 
+fn remap_env_vid(env_aliases: &[(ValueId, ValueId)], v: ValueId) -> ValueId {
+    env_aliases
+        .iter()
+        .find_map(|&(p, outer)| (p == v).then_some(outer))
+        .unwrap_or(v)
+}
+
 fn extract_region_const<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
+    env_aliases: &[(ValueId, ValueId)],
     arm_pre: &[RcOp],
     arm_post: &[RcOp],
 ) -> Option<(LutConst, Vec<RcOp>, Vec<RcOp>)> {
@@ -156,16 +164,20 @@ fn extract_region_const<M: Module>(
     };
     let (mut pre, mut post) = (Vec::new(), Vec::new());
     let push_outer = |ops: &[RcOp], dst: &mut Vec<RcOp>| -> bool {
-        ops.iter().all(|&op| {
-            let ok = matches!(
-                op,
-                RcOp::Dup(v) | RcOp::Drop(v)
-                    if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid)
-            );
-            if ok {
-                dst.push(op);
+        ops.iter().all(|&op| match op {
+            RcOp::Dup(v)
+                if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid) =>
+            {
+                dst.push(RcOp::Dup(remap_env_vid(env_aliases, v)));
+                true
             }
-            ok
+            RcOp::Drop(v)
+                if v != res_vid && zir.values.get(v).is_some_and(|vd| vd.region != rid) =>
+            {
+                dst.push(RcOp::Drop(remap_env_vid(env_aliases, v)));
+                true
+            }
+            _ => false,
         })
     };
     if !push_outer(arm_pre, &mut pre)
@@ -357,6 +369,7 @@ pub(super) fn prepare_lut<M: Module>(
     let (def_c, def_pre, def_post) = extract_region_const(
         fl,
         plan.default_rid,
+        &plan.default_env_aliases,
         &plan.default_prefix_rc,
         &plan.default_suffix_rc,
     )?;
@@ -369,8 +382,13 @@ pub(super) fn prepare_lut<M: Module>(
             continue;
         }
         let arm = &plan.arms[idx];
-        let (c, pre, post) =
-            extract_region_const(fl, arm.then_rid, &arm.prefix_rc, &arm.suffix_rc)?;
+        let (c, pre, post) = extract_region_const(
+            fl,
+            arm.then_rid,
+            &arm.env_aliases,
+            &arm.prefix_rc,
+            &arm.suffix_rc,
+        )?;
         if pre != def_pre || post != def_post {
             return None;
         }
@@ -395,4 +413,43 @@ pub(super) fn try_emit_rodata_lut<M: Module>(
         return Ok(None);
     };
     super::lut_emit::emit_prepared_lut(fl, plan, prep, out_reprs[0]).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConstScalar, LutConst, ScalarLutKind, ValueId, const_scalar_to_lut, lut_const_to_word,
+        remap_env_vid, scalar_kind_and_bits,
+    };
+
+    #[test]
+    fn lut_scalar_and_word_conversions_cover_all_variants() {
+        assert_eq!(
+            remap_env_vid(&[(ValueId(3), ValueId(9))], ValueId(3)),
+            ValueId(9)
+        );
+        assert_eq!(
+            remap_env_vid(&[(ValueId(3), ValueId(9))], ValueId(4)),
+            ValueId(4)
+        );
+        assert_eq!(const_scalar_to_lut(ConstScalar::Unit), None);
+        assert_eq!(const_scalar_to_lut(ConstScalar::F64Bits(0)), None);
+        assert_eq!(
+            const_scalar_to_lut(ConstScalar::Bool(true)),
+            Some(LutConst::Bool(true))
+        );
+        assert_eq!(
+            const_scalar_to_lut(ConstScalar::Int(7)),
+            Some(LutConst::Int(7))
+        );
+        assert!(const_scalar_to_lut(ConstScalar::F32Bits(1.5f32.to_bits())).is_some());
+        assert!(lut_const_to_word(&LutConst::Unit).is_some());
+        assert!(lut_const_to_word(&LutConst::Str("ok".to_owned())).is_none());
+        assert_eq!(scalar_kind_and_bits(&LutConst::Unit), None);
+        assert_eq!(scalar_kind_and_bits(&LutConst::Str("s".to_owned())), None);
+        assert_eq!(
+            scalar_kind_and_bits(&LutConst::Int(9)),
+            Some((ScalarLutKind::Int, 9))
+        );
+    }
 }
