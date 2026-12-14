@@ -323,20 +323,7 @@ impl RtHeap {
         byte_idx: u64,
     ) -> Result<(Word, Word), RtError> {
         if word.is_small_str() {
-            let (buf, len) = word.unpack_small_bytes();
-            let split_at = usize::try_from(byte_idx).unwrap_or(usize::MAX);
-            if split_at > len {
-                return Err(RtError::OutOfBounds {
-                    index: split_at,
-                    len,
-                });
-            }
-            if split_at < len && (buf[split_at] & 0xC0) == 0x80 {
-                return Err(RtError::InvalidUtf8 { offset: split_at });
-            }
-            let l = Word::small_str_from_utf8(&buf[..split_at]).unwrap_or_else(Word::unit);
-            let r = Word::small_str_from_utf8(&buf[split_at..len]).unwrap_or_else(Word::unit);
-            return Ok((l, r));
+            return split_small_str_byte(word, byte_idx);
         }
         let total = self.rope_byte_len_inner(word)?;
         if byte_idx > total {
@@ -490,4 +477,21 @@ impl RtHeap {
         Self::write_bytes_at(dst, &src_bytes[offset..offset + len]);
         Ok(Self::word_from_ptr(dst))
     }
+}
+
+fn split_small_str_byte(word: Word, byte_idx: u64) -> Result<(Word, Word), RtError> {
+    let (buf, len) = word.unpack_small_bytes();
+    let split_at = usize::try_from(byte_idx).unwrap_or(usize::MAX);
+    if split_at > len {
+        return Err(RtError::OutOfBounds {
+            index: split_at,
+            len,
+        });
+    }
+    if split_at < len && (buf[split_at] & 0xC0) == 0x80 {
+        return Err(RtError::InvalidUtf8 { offset: split_at });
+    }
+    let l = Word::small_str_from_utf8(&buf[..split_at]).unwrap_or_else(Word::unit);
+    let r = Word::small_str_from_utf8(&buf[split_at..len]).unwrap_or_else(Word::unit);
+    Ok((l, r))
 }
