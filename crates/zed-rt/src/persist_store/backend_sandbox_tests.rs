@@ -143,7 +143,7 @@ fn sandboxed_store_dir_prefix_grants_pinned_roots_and_artifact_guards() -> TestR
 
     // Non-existent grant root:
     // (a) unpinned parent -> `resolve_write_target` fails -> `PermissionDenied`
-    // (b) 2-level missing path under pinned root -> `fs::create_dir` fails -> `Persist(Io)`
+    // (b) 2-level missing path under pinned root -> parent cannot be canonicalized -> `PermissionDenied`
     let missing_one = tmp.path().join("fresh_one");
     let m1_s = missing_one.to_string_lossy().into_owned();
     let m1_caps = PortCaps::deny_all().allow_write(&m1_s)?;
@@ -157,7 +157,7 @@ fn sandboxed_store_dir_prefix_grants_pinned_roots_and_artifact_guards() -> TestR
     let dm_caps = PortCaps::deny_all().allow_write(&dm_s)?;
     assert!(matches!(
         SandboxedStoreDir::open(&dm_s, &dm_caps, &pinned_b),
-        Err(StoreOpenCapError::Persist(_))
+        Err(StoreOpenCapError::PermissionDenied)
     ));
 
     // Regular file blocking child creation inside granted directory -> `map_fs_open_err` `Persist`.

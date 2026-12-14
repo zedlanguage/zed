@@ -97,7 +97,7 @@ fn contify_meta_preserves_remaps_and_keypaths_and_drops_unmapped_deps() -> TestR
         jp_p[0],
         jp_p[1],
         false,
-        EmptyLevelPolicy::DropEmpty,
+        EmptyLevelPolicy::DropExplicit,
         None,
         map_f.clone(),
         syn,

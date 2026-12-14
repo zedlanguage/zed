@@ -374,7 +374,7 @@ fn persist_store_sandboxed_pinned_roots_artifacts_and_runtime_io_edges() -> Test
         ));
     }
 
-    // Unpinned missing grant -> `PermissionDenied`; 2-level missing grant -> `Persist`.
+    // Unpinned missing grant and 2-level missing grant both fail closed as `PermissionDenied`.
     let unpinned_new = format!("{}/unpinned_new", sb.path().display());
     let unpinned_caps = PortCaps::deny_all().allow_write(&unpinned_new)?;
     assert!(matches!(
@@ -391,7 +391,7 @@ fn persist_store_sandboxed_pinned_roots_artifacts_and_runtime_io_edges() -> Test
     let deep_caps = PortCaps::deny_all().allow_write(&deep_new)?;
     assert!(matches!(
         PersistStore::open_file_sandboxed(&deep_new, &deep_caps, pin_b, schema.clone(), cfg),
-        Err(StoreOpenCapError::Persist(_))
+        Err(StoreOpenCapError::PermissionDenied)
     ));
 
     // Mid-session WAL commit symlink detection, `write_tmp` & `atomic_rename` dir failures,

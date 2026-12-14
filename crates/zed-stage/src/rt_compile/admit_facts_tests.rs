@@ -337,11 +337,12 @@ fn hash_pre_spec_structural_distinguishes_entry_and_region_alias() -> TestRes {
     let mut m_with_entry = m_no_entry.clone();
     m_with_entry.entry = Some(fid);
     let (alpha_b, struct_b) = hash_pre_spec_structural(&m_with_entry, &interner)?;
-    assert_eq!(alpha_a, alpha_b);
+    assert_ne!(alpha_a, alpha_b);
     assert_ne!(struct_a, struct_b);
 
     m_no_entry.edge_facts[ps[0].0 as usize].alias = AliasClass::Region(body);
-    let (_, struct_alias) = hash_pre_spec_structural(&m_no_entry, &interner)?;
+    let (alpha_alias, struct_alias) = hash_pre_spec_structural(&m_no_entry, &interner)?;
+    assert_eq!(alpha_a, alpha_alias);
     assert_ne!(struct_a, struct_alias);
     Ok(())
 }

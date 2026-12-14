@@ -112,10 +112,8 @@ fn cabi_persist_store_roundtrips_heap_bytes_slice_and_rope_concat() -> TestRes {
 
     let commit_args = [Word::int(6), sym_w.as_raw_word(), tok];
     // SAFETY: `ctx_ptr` and `commit_args` are valid and live in `ctx`.
-    assert_eq!(
-        unsafe { invoke_cabi_store(ctx_ptr, &commit_args) }.as_int(),
-        Some(1)
-    );
+    let commit_res = unsafe { invoke_cabi_store(ctx_ptr, &commit_args) };
+    assert_eq!(commit_res.as_int(), Some(1));
 
     let get_args = [Word::int(8), sym_w.as_raw_word(), sid, key_w.as_raw_word()];
     // SAFETY: `ctx_ptr` and `get_args` are valid and live in `ctx`.
@@ -134,17 +132,13 @@ fn cabi_persist_store_roundtrips_heap_bytes_slice_and_rope_concat() -> TestRes {
         deny_path.as_raw_word(),
     ];
     // SAFETY: `ctx_ptr` and `deny_args` are valid and live in `ctx`.
-    assert_eq!(
-        unsafe { invoke_cabi_store(ctx_ptr, &deny_args) }.as_atom(),
-        Some(CUSTOM_PERM_DENIED)
-    );
+    let deny_res = unsafe { invoke_cabi_store(ctx_ptr, &deny_args) };
+    assert_eq!(deny_res.as_atom(), Some(CUSTOM_PERM_DENIED));
 
     let close_args = [Word::int(11), sym_w.as_raw_word(), sid];
     // SAFETY: `ctx_ptr` and `close_args` are valid and live in `ctx`.
-    assert_eq!(
-        unsafe { invoke_cabi_store(ctx_ptr, &close_args) }.as_int(),
-        Some(1)
-    );
+    let close_res = unsafe { invoke_cabi_store(ctx_ptr, &close_args) };
+    assert_eq!(close_res.as_int(), Some(1));
 
     ctx.heap.release(deny_path)?;
     ctx.heap.release(key_w)?;

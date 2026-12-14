@@ -62,7 +62,6 @@ check_val_bits(val: ProofVal) -> #ok | #err(ProofError) {
   res = loop {
     initial stack: [ProofVal] = [val];
     initial .ok = true;
-    initial .err: ProofError = eval_err("integer bit length exceeds proof kernel ceiling");
     while stack.len > 0 && ok;
     match stack.pop() {
       #empty -> {
@@ -84,7 +83,7 @@ check_val_bits(val: ProofVal) -> #ok | #err(ProofError) {
       },
     };
   };
-  if res.ok then #ok else #err(res.err)
+  if res.ok then #ok else #err(eval_err("integer bit length exceeds proof kernel ceiling"))
 }
 
 /// Returns `true` when either integer operand exceeds `max_proof_int_bits()`.
