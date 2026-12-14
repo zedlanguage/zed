@@ -113,8 +113,14 @@ fn push_u16_str(out: &mut Vec<u8>, s: &str) -> Result<(), CodegenError> {
 pub fn plan_foreign_import(
     imp: &ZirForeignImport,
 ) -> Result<ForeignCallLoweringPlan, CodegenError> {
+    plan_foreign_import_for_target(imp, host_c_abi_target())
+}
+
+pub(crate) fn plan_foreign_import_for_target(
+    imp: &ZirForeignImport,
+    target: CAbiTarget,
+) -> Result<ForeignCallLoweringPlan, CodegenError> {
     let mut arena = CTypeArena::new();
-    let target = host_c_abi_target();
     let mut cache = LayoutCache::new(target, crate::c_abi::AbiStandard::C11);
     let opaque_h = arena.opaque("ZedOpaqueHandle");
     let void_t = arena.prim(CPrim::Void);
@@ -420,80 +426,5 @@ fn spill_boxed_args(
 }
 
 #[cfg(test)]
-mod host_abi_tests {
-    use super::*;
-
-    #[test]
-    fn maps_all_seven_targets_including_windows_aarch64() {
-        assert_eq!(
-            c_abi_target_for_host("linux", "x86_64"),
-            CAbiTarget::SysVAmd64
-        );
-        assert_eq!(
-            c_abi_target_for_host("macos", "x86_64"),
-            CAbiTarget::SysVAmd64
-        );
-        assert_eq!(
-            c_abi_target_for_host("linux", "aarch64"),
-            CAbiTarget::Aarch64Aapcs64
-        );
-        assert_eq!(
-            c_abi_target_for_host("macos", "aarch64"),
-            CAbiTarget::Aarch64Aapcs64
-        );
-        assert_eq!(
-            c_abi_target_for_host("windows", "x86_64"),
-            CAbiTarget::Win64
-        );
-        assert_eq!(
-            c_abi_target_for_host("windows", "aarch64"),
-            CAbiTarget::Aarch64Aapcs64
-        );
-        assert_eq!(c_abi_target_for_host("wasi", "wasm32"), CAbiTarget::Wasm32);
-    }
-
-    #[test]
-    fn encode_ffi_desc_serializes_return_range_bounds() {
-        let imp = ZirForeignImport {
-            func: zed_zir::FuncId(0),
-            library: "libm".to_owned(),
-            symbol: "ranged".to_owned(),
-            isolated: false,
-            commutes_all: false,
-            params: vec![ZirFfiPrim::I64],
-            param_consumes: vec![false],
-            ret: ZirFfiPrim::I64,
-            ret_must_consume: false,
-            release_symbol: None,
-            lost_atom: u32::MAX,
-            signal_atom: u32::MAX,
-            exit_atom: u32::MAX,
-            none_atom: u32::MAX,
-            ret_refinement: Some(zed_zir::ZirFfiRetRefinement {
-                min: Some(0),
-                max: Some(100),
-                non_empty: true,
-                fail_atom: 7,
-            }),
-        };
-        let bytes = encode_ffi_desc(&imp).expect("encode ranged desc");
-        assert!(bytes.len() > 24);
-        let mut imp_none = imp;
-        imp_none.ret_refinement = Some(zed_zir::ZirFfiRetRefinement {
-            min: None,
-            max: None,
-            non_empty: false,
-            fail_atom: 7,
-        });
-        let bytes2 = encode_ffi_desc(&imp_none).expect("encode empty range desc");
-        assert_eq!(bytes2.len(), bytes.len());
-        imp_none.isolated = true;
-        imp_none.commutes_all = true;
-        imp_none.ret_must_consume = true;
-        imp_none.param_consumes = vec![true];
-        imp_none.release_symbol = Some("free_handle".to_owned());
-        imp_none.ret_refinement = None;
-        let bytes3 = encode_ffi_desc(&imp_none).expect("encode flags desc");
-        assert!(bytes3.len() > 20);
-    }
-}
+#[path = "lower_ssa_tests.rs"]
+mod tests;

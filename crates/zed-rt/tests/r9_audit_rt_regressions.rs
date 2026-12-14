@@ -17,6 +17,7 @@ use zed_rt::cancel_group_abi::ParBoolLaneFn;
 use zed_rt::ffi_runtime::{
     FfiRuntimeState, dispatch_ffi_isolate_batch, dispatch_ffi_isolate_payload,
 };
+use zed_rt::port_net::{HostPattern, NetGrant, PortRange};
 use zed_rt::port_proc::ProcGrant;
 use zed_rt::{
     PortCaps, RtContext, RtDagScheduleDesc, Word, builtin_atom, zed_rt_dag_schedule_run,
@@ -359,6 +360,64 @@ fn port_caps_path_and_proc_intersection_match_exact_semantics() -> TestRes {
     expected_procs.insert(ProcGrant::new("/usr/bin/echo")?.allow_env("B")?);
     expected_procs.insert(ProcGrant::new("/usr/bin/echo")?.allow_env("C")?);
     assert_eq!(narrow.proc_spawn, expected_procs);
+    Ok(())
+}
+
+#[test]
+fn port_caps_narrow_builders_checks_and_short_circuits() -> TestRes {
+    let t = PortCaps::stdio()
+        .with_clock(true)
+        .with_log(true)
+        .with_pmu(true)
+        .with_signal(true);
+    let f = PortCaps::deny_all();
+    assert!(t.check_log().is_ok() && t.check_pmu().is_ok() && t.check_signal().is_ok());
+    assert!(f.check_log().is_err() && f.check_pmu().is_err() && f.check_signal().is_err());
+    assert!(t.intersect(&t).signal && !t.intersect(&f).signal && !f.intersect(&t).signal);
+
+    let mut raw_e = PortCaps::deny_all();
+    raw_e.read_paths.insert(String::new());
+    assert!(raw_e.intersect(&raw_e).read_paths.is_empty());
+    assert!(
+        PortCaps::deny_all()
+            .allow_read("/a")?
+            .check_read_path("/x/y")
+            .is_err()
+    );
+    assert!(
+        PortCaps::deny_all()
+            .allow_read("a")?
+            .check_read_path("x/y")
+            .is_err()
+    );
+
+    assert!(PortCaps::deny_all().allow_env("").is_err());
+    let g_lo = NetGrant::loopback_v4(PortRange::single(8080));
+    let g_h = NetGrant::new(
+        HostPattern::exact_host("api.zed.dev")?,
+        PortRange::single(443),
+    );
+    let c = PortCaps::deny_all()
+        .allow_env("OK_ENV")?
+        .allow_net_connect(g_lo.clone())
+        .allow_net_connect(g_h)
+        .allow_net_listen(g_lo)
+        .allow_proc_spawn(ProcGrant::new("/bin/sh")?.allow_env("OK_ENV")?);
+    assert!(
+        c.check_env("OK_ENV").is_ok() && c.check_env("NO").is_err() && c.check_env("").is_err()
+    );
+    let a_ok: std::net::SocketAddr = "127.0.0.1:8080".parse()?;
+    let a_no: std::net::SocketAddr = "127.0.0.1:9090".parse()?;
+    assert!(c.check_net_connect(a_ok).is_ok() && c.check_net_connect(a_no).is_err());
+    assert!(c.check_net_connect_host("api.zed.dev", 443).is_ok());
+    assert!(c.check_net_connect_host("api.zed.dev", 80).is_err());
+    assert!(c.check_net_listen(a_ok).is_ok() && c.check_net_listen(a_no).is_err());
+    let nc = c.intersect(&c);
+    assert!(nc.check_proc_spawn("/bin/sh", &["OK_ENV"]).is_ok());
+    assert!(nc.check_proc_spawn("/bin/sh", &["NO"]).is_err());
+    assert!(nc.check_proc_spawn("/bin/sh", &["BAD=1"]).is_err());
+    assert!(nc.check_proc_spawn("/bin/other", &[]).is_err());
+    assert!(nc.check_proc_spawn("/", &[]).is_err() && nc.check_proc_spawn("", &[]).is_err());
     Ok(())
 }
 

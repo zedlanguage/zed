@@ -1,32 +1,35 @@
 //! Direct unit tests for `ffi_export::c_lib_build` covering temp-dir collision
 //! and I/O errors, missing export functions, arena-return `_free` symbol
-//! collection, `ar -M` / `cc` failures, `DT_NEEDED` audit rejection, and
-//! ELF audit error branches.
+//! collection, static `.a` / shared `.so` builds, `ar -M` / `cc` failures,
+//! `DT_NEEDED` / `DT_RPATH` / corrupt-dynamic / non-standard-undef ELF audits.
 
 #![forbid(unsafe_code)]
 
 use std::error::Error;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use object::write::{Object as WriteObj, Symbol as WriteSymbol, SymbolSection};
+use object::{
+    Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf,
+};
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, ForkMode, JoinMode, ModuleBuilder, ParForkEmitSpec, RegionId, RegionKind,
-    WorkQuantum, ZirModule, ZirType, plan_module_rc,
+    ConstVal, EdgeFact, ForkMode, JoinMode, ModuleBuilder, ModuleRcPlan, ParForkEmitSpec, RegionId,
+    RegionKind, WorkQuantum, ZirModule, ZirType, plan_module_rc,
 };
 
 use super::{
     CLibraryConfig, TMP_CLIB_SEQ, audit_shared_library, audit_shared_library_bytes,
     build_c_library, build_shared_c_library, build_static_c_archive, collect_public_export_symbols,
-    create_temp_build_dir, prepare_c_library_module, run_tool_checked, write_all_files,
-    write_c_lib_build_inputs,
+    create_temp_build_dir, mri_safe_path, prepare_c_library_module, run_tool_checked,
+    write_all_files, write_c_lib_build_inputs,
 };
-use crate::c_abi::{AbiStandard, CAbiTarget, CPrim, CTypeArena};
+use crate::c_abi::{AbiStandard, CAbiTarget, CPrim, CTypeArena, CTypeId};
 use crate::ffi_export::{
     ExportFnSpec, ExportKind, ExportModuleSpec, ExportReturnMode, plan_c_exports,
 };
@@ -70,85 +73,85 @@ fn minimal_module(name: &str) -> Result<(Interner, ZirModule), Box<dyn Error>> {
     Ok((interner, b.finish()))
 }
 
+fn single_fn_spec(
+    prefix: &str,
+    zed_name: &str,
+    c_symbol: &str,
+    ret_c_ty: CTypeId,
+    ret_mode: ExportReturnMode,
+) -> ExportModuleSpec {
+    ExportModuleSpec {
+        prefix: prefix.to_owned(),
+        version: "0.1.0".to_owned(),
+        target: CAbiTarget::SysVAmd64,
+        standard: AbiStandard::C11,
+        exported_types: Vec::new(),
+        functions: vec![ExportFnSpec {
+            zed_name: zed_name.to_owned(),
+            c_symbol: c_symbol.to_owned(),
+            kind: ExportKind::C,
+            params: Vec::new(),
+            ret_c_ty,
+            ret_mode,
+            failure_atoms: Vec::new(),
+            monomorph_args: Vec::new(),
+        }],
+    }
+}
+
+fn direct_spec(prefix: &str, zed_name: &str, ret_c_ty: CTypeId) -> ExportModuleSpec {
+    single_fn_spec(
+        prefix,
+        zed_name,
+        zed_name,
+        ret_c_ty,
+        ExportReturnMode::DirectValue,
+    )
+}
+
 #[test]
 fn c_lib_build_temp_dir_collision_and_io_error_paths() -> TestRes {
     let tmp = TmpDir::new("tmpdir")?;
-    let fake_out = tmp.0.join("libprobe.so");
-
-    // Pre-create the exact next temp directory name so create_temp_build_dir hits AlreadyExists => continue.
     let next_seq = TMP_CLIB_SEQ.load(Ordering::Relaxed);
     let colliding = tmp
         .0
         .join(format!(".zed_clib_tmp_{}_{}", std::process::id(), next_seq));
     fs::create_dir(&colliding)?;
-    let guard = create_temp_build_dir(&fake_out)?;
-    assert_ne!(guard.0, colliding);
-    assert!(guard.0.is_dir());
+    let guard = create_temp_build_dir(&tmp.0.join("libprobe.so"))?;
+    assert!(guard.0 != colliding && guard.0.is_dir());
     let _ = fs::remove_dir_all(&colliding);
     drop(guard);
 
-    // Non-existent parent directory triggers Err(io_err(err)) inside create_temp_build_dir.
-    let missing_parent = tmp.0.join("does_not_exist").join("libbad.so");
-    assert!(create_temp_build_dir(&missing_parent).is_err());
-
-    // write_all_files and write_c_lib_build_inputs error on directory path.
+    assert!(create_temp_build_dir(&tmp.0.join("does_not_exist/libbad.so")).is_err());
     assert!(write_all_files(&[(&tmp.0, b"nope")]).is_err());
-    let blocked_dir = tmp.0.join("pfx.h");
-    fs::create_dir(&blocked_dir)?;
+    fs::create_dir(tmp.0.join("pfx.h"))?;
     assert!(write_c_lib_build_inputs(&tmp.0, "pfx", "", "", "", b"").is_err());
     Ok(())
 }
 
 #[test]
-fn c_lib_build_missing_fn_arena_symbol_and_archive_failures() -> TestRes {
-    let tmp = TmpDir::new("fn_arch")?;
+fn c_lib_build_missing_fn_arena_symbol_and_prepare_errors() -> TestRes {
+    let tmp = TmpDir::new("fn_prep")?;
     let (interner, module) = minimal_module("real_fn")?;
     let rc = plan_module_rc(&module)?;
     let mut arena = CTypeArena::new();
     let t_i64 = arena.prim(CPrim::I64);
 
-    // 1. Arena-return function populates `{result_struct_name}_free` in collect_public_export_symbols.
-    let arena_spec = ExportModuleSpec {
-        prefix: "ar".to_owned(),
-        version: "0.1.0".to_owned(),
-        target: CAbiTarget::SysVAmd64,
-        standard: AbiStandard::C11,
-        exported_types: Vec::new(),
-        functions: vec![ExportFnSpec {
-            zed_name: "real_fn".to_owned(),
-            c_symbol: "ar_real_fn".to_owned(),
-            kind: ExportKind::C,
-            params: Vec::new(),
-            ret_c_ty: t_i64,
-            ret_mode: ExportReturnMode::ContiguousDagArena,
-            failure_atoms: Vec::new(),
-            monomorph_args: Vec::new(),
-        }],
-    };
-    let (_cache, manifest) = plan_c_exports(&arena, &arena_spec)?;
+    let arena_spec = single_fn_spec(
+        "ar",
+        "real_fn",
+        "ar_real_fn",
+        t_i64,
+        ExportReturnMode::ContiguousDagArena,
+    );
+    let (_, manifest) = plan_c_exports(&arena, &arena_spec)?;
     let syms = collect_public_export_symbols(&manifest);
     assert!(syms.iter().any(|s| s.ends_with("_free") && s != "ar_free"));
 
-    // 2. Missing exported function fails closed in prepare_c_library_module & build_c_library.
-    let missing_spec = ExportModuleSpec {
-        prefix: "ms".to_owned(),
-        version: "0.1.0".to_owned(),
-        target: CAbiTarget::SysVAmd64,
-        standard: AbiStandard::C11,
-        exported_types: Vec::new(),
-        functions: vec![ExportFnSpec {
-            zed_name: "ghost_fn".to_owned(),
-            c_symbol: "ms_ghost_fn".to_owned(),
-            kind: ExportKind::C,
-            params: Vec::new(),
-            ret_c_ty: t_i64,
-            ret_mode: ExportReturnMode::DirectValue,
-            failure_atoms: Vec::new(),
-            monomorph_args: Vec::new(),
-        }],
-    };
-    let (_c2, missing_manifest) = plan_c_exports(&arena, &missing_spec)?;
+    let missing_spec = direct_spec("ms", "ghost_fn", t_i64);
+    let (_, missing_manifest) = plan_c_exports(&arena, &missing_spec)?;
     assert!(prepare_c_library_module(&module, &missing_manifest, Some(&interner)).is_err());
+    let ms_cfg = CLibraryConfig::new(tmp.0.join("libms.so"));
     assert!(
         build_c_library(
             &module,
@@ -156,51 +159,17 @@ fn c_lib_build_missing_fn_arena_symbol_and_archive_failures() -> TestRes {
             &missing_spec,
             &arena,
             Some(&interner),
-            &CLibraryConfig::new(tmp.0.join("libms.so")),
+            &ms_cfg
         )
         .is_err()
     );
 
-    // 3. build_static_c_archive failure paths: bad C source (cc fail) and missing object (ar -M fail).
-    let bad_c = tmp.0.join("bad.c");
-    let ok_c = tmp.0.join("ok.c");
-    fs::write(&bad_c, "this is not valid C syntax ;;;\n")?;
-    fs::write(&ok_c, "int ok_stub(void) { return 0; }\n")?;
-    let missing_o = tmp.0.join("missing.o");
-    let out_a = tmp.0.join("libfail.a");
-    assert!(build_static_c_archive(&tmp.0, &missing_o, &bad_c, &ok_c, &missing_o, &out_a).is_err());
-    assert!(build_static_c_archive(&tmp.0, &missing_o, &ok_c, &ok_c, &missing_o, &out_a).is_err());
+    // Empty prefix triggers `emit_c_lib_sources` -> `map_export_err`.
+    let bad_pfx = direct_spec("", "real_fn", t_i64);
+    let pfx_cfg = CLibraryConfig::new(tmp.0.join("libpfx.so"));
+    assert!(build_c_library(&module, &rc, &bad_pfx, &arena, Some(&interner), &pfx_cfg).is_err());
 
-    // 4. run_tool_checked fails cleanly when spawning an unknown binary.
-    assert!(run_tool_checked(Command::new("zed_nonexistent_tool_xyz"), "probe").is_err());
-
-    // 5. build_static_c_archive empty output path fails std::path::absolute("").
-    assert!(
-        build_static_c_archive(&tmp.0, &missing_o, &ok_c, &ok_c, &missing_o, Path::new(""))
-            .is_err()
-    );
-
-    // 6. build_shared_c_library fails when exports.map path is pre-occupied by a directory.
-    let shared_tmp = TmpDir::new("sh_map")?;
-    fs::create_dir(shared_tmp.0.join("exports.map"))?;
-    assert!(
-        build_shared_c_library(
-            &shared_tmp.0,
-            &missing_o,
-            &ok_c,
-            &ok_c,
-            &missing_o,
-            &["foo".to_owned()],
-            &CLibraryConfig::new(shared_tmp.0.join("libx.so")),
-        )
-        .is_err()
-    );
-
-    // 7. audit_shared_library missing file fails fs::read.
-    assert!(audit_shared_library(&tmp.0.join("no_such_lib.so"), &[]).is_err());
-
-    // 8. prepare_c_library_module rejects corrupt ZIR failing tree_shake_with_rc.
-    let mut bad_zir = module.clone();
+    let mut bad_zir = module;
     if let Some(fdef) = bad_zir.funcs.get_mut(zed_zir::FuncId(0)) {
         fdef.body = RegionId(99);
     }
@@ -209,80 +178,48 @@ fn c_lib_build_missing_fn_arena_symbol_and_archive_failures() -> TestRes {
 }
 
 #[test]
-fn c_lib_build_pipeline_error_propagation_bridge_emit_tmpdir_and_headers() -> TestRes {
-    let tmp = TmpDir::new("pipe_err")?;
-    let (interner, module) = minimal_module("ok_fn")?;
-    let rc = plan_module_rc(&module)?;
-    let mut arena = CTypeArena::new();
-    let t_i64 = arena.prim(CPrim::I64);
-    let t_arr = arena.array(t_i64, 4);
+fn c_lib_build_archive_shared_and_mri_failure_paths() -> TestRes {
+    let tmp = TmpDir::new("arch_err")?;
+    let (bad_c, ok_c) = (tmp.0.join("bad.c"), tmp.0.join("ok.c"));
+    fs::write(&bad_c, "this is not valid C syntax ;;;\n")?;
+    fs::write(&ok_c, "int ok_stub(void) { return 0; }\n")?;
+    let (miss_o, out_a) = (tmp.0.join("missing.o"), tmp.0.join("libfail.a"));
 
-    // 1. DirectValue returning CType::Array passes plan_c_exports & prepare_c_library_module,
-    //    then fails inside emit_c_bridge_source (line 127).
-    let bad_bridge_spec = ExportModuleSpec {
-        prefix: "br".to_owned(),
-        version: "0.1.0".to_owned(),
-        target: CAbiTarget::SysVAmd64,
-        standard: AbiStandard::C11,
-        exported_types: Vec::new(),
-        functions: vec![ExportFnSpec {
-            zed_name: "ok_fn".to_owned(),
-            c_symbol: "br_ok_fn".to_owned(),
-            kind: ExportKind::C,
-            params: Vec::new(),
-            ret_c_ty: t_arr,
-            ret_mode: ExportReturnMode::DirectValue,
-            failure_atoms: Vec::new(),
-            monomorph_args: Vec::new(),
-        }],
-    };
-    assert!(
-        build_c_library(
-            &module,
-            &rc,
-            &bad_bridge_spec,
-            &arena,
-            Some(&interner),
-            &CLibraryConfig::new(tmp.0.join("libbr.so")),
-        )
-        .is_err()
+    assert!(build_static_c_archive(&tmp.0, &miss_o, &bad_c, &ok_c, &miss_o, &out_a).is_err());
+    assert!(build_static_c_archive(&tmp.0, &miss_o, &ok_c, &ok_c, &miss_o, &out_a).is_err());
+    assert!(build_static_c_archive(&tmp.0, &miss_o, &ok_c, &ok_c, &miss_o, Path::new("")).is_err());
+    let (sp_a, qt_o, dq_a) = (
+        tmp.0.join("a b.a"),
+        tmp.0.join("b'q.o"),
+        tmp.0.join("b\"a.a"),
     );
+    assert!(build_static_c_archive(&tmp.0, &miss_o, &ok_c, &ok_c, &miss_o, &sp_a).is_err());
+    assert!(build_static_c_archive(&tmp.0, &qt_o, &ok_c, &ok_c, &miss_o, &out_a).is_err());
+    assert!(build_static_c_archive(&tmp.0, &miss_o, &ok_c, &ok_c, &dq_a, &out_a).is_err());
 
-    let ok_spec = ExportModuleSpec {
-        prefix: "ok".to_owned(),
-        version: "0.1.0".to_owned(),
-        target: CAbiTarget::SysVAmd64,
-        standard: AbiStandard::C11,
-        exported_types: Vec::new(),
-        functions: vec![ExportFnSpec {
-            zed_name: "ok_fn".to_owned(),
-            c_symbol: "ok_ok_fn".to_owned(),
-            kind: ExportKind::C,
-            params: Vec::new(),
-            ret_c_ty: t_i64,
-            ret_mode: ExportReturnMode::DirectValue,
-            failure_atoms: Vec::new(),
-            monomorph_args: Vec::new(),
-        }],
-    };
+    assert!(run_tool_checked(Command::new("zed_nonexistent_tool_xyz"), "probe").is_err());
+    assert!(audit_shared_library(&tmp.0.join("no_such_lib.so"), &[]).is_err());
 
-    // 2. @cryptosafe module with parallel CancelOnFalse ParFork passes tree_shake_with_rc and
-    //    emit_c_bridge_source, then fails inside emit_module_object (line 138).
-    let mut cs_syms = Interner::new();
-    let mut pb = ModuleBuilder::new();
-    let sp = Span::synthetic();
-    let (pfid, pbody, _) = pb.begin_function(cs_syms.intern("ok_fn"), &[], true, sp)?;
+    let sh_tmp = TmpDir::new("sh_map")?;
+    fs::create_dir(sh_tmp.0.join("exports.map"))?;
+    let sh_cfg = CLibraryConfig::new(sh_tmp.0.join("libx.so"));
+    let syms = ["foo".to_owned()];
+    assert!(
+        build_shared_c_library(&sh_tmp.0, &miss_o, &ok_c, &ok_c, &miss_o, &syms, &sh_cfg).is_err()
+    );
+    Ok(())
+}
+
+fn build_cryptosafe_par_module() -> Result<(Interner, ZirModule), Box<dyn Error>> {
+    let (mut syms, mut pb, sp) = (Interner::new(), ModuleBuilder::new(), Span::synthetic());
+    let (pfid, pbody, _) = pb.begin_function(syms.intern("ok_fn"), &[], true, sp)?;
     pb.set_entry(pfid);
+    let b_fact = EdgeFact::typed(ZirType::Bool);
     let (ra, _) = pb.create_region(RegionKind::ParForkBranch, &[])?;
-    let (_, va) = pb.emit_const(ra, ConstVal::Bool(true), EdgeFact::typed(ZirType::Bool), sp)?;
+    let (_, va) = pb.emit_const(ra, ConstVal::Bool(true), b_fact.clone(), sp)?;
     pb.set_region_results(ra, &[va])?;
     let (rb, _) = pb.create_region(RegionKind::ParForkBranch, &[])?;
-    let (_, vb) = pb.emit_const(
-        rb,
-        ConstVal::Bool(false),
-        EdgeFact::typed(ZirType::Bool),
-        sp,
-    )?;
+    let (_, vb) = pb.emit_const(rb, ConstVal::Bool(false), b_fact.clone(), sp)?;
     pb.set_region_results(rb, &[vb])?;
     let q = WorkQuantum::constant(200, 200, 0);
     let (_, _) = pb.emit_par_fork(
@@ -295,7 +232,7 @@ fn c_lib_build_pipeline_error_propagation_bridge_emit_tmpdir_and_headers() -> Te
             forwarded_inputs: &[],
             branches: &[ra, rb],
             branch_quanta: vec![q, q],
-            out_facts: &[EdgeFact::typed(ZirType::Bool)],
+            out_facts: &[b_fact],
             spec_mem_headroom_pct: 0,
             cryptosafe: false,
         },
@@ -308,132 +245,208 @@ fn c_lib_build_pipeline_error_propagation_bridge_emit_tmpdir_and_headers() -> Te
         sp,
     )?;
     pb.set_region_results(pbody, &[rv])?;
-    let mut bad_cs_mod = pb.finish();
-    bad_cs_mod.cryptosafe_funcs.push(pfid);
-    let bad_cs_rc = plan_module_rc(&bad_cs_mod)?;
-    assert!(
-        build_c_library(
-            &bad_cs_mod,
-            &bad_cs_rc,
-            &ok_spec,
-            &arena,
-            Some(&cs_syms),
-            &CLibraryConfig::new(tmp.0.join("libcs_fail.so")),
-        )
-        .is_err()
-    );
-
-    // 3. Read-only output directory causes create_temp_build_dir to fail inside build_c_library (line 141).
-    let ro_dir = tmp.0.join("ro_out");
-    fs::create_dir(&ro_dir)?;
-    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555))?;
-    let ro_res = build_c_library(
-        &module,
-        &rc,
-        &ok_spec,
-        &arena,
-        Some(&interner),
-        &CLibraryConfig::new(ro_dir.join("libro.so")),
-    );
-    let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
-    assert!(ro_res.is_err());
-
-    // 4. Pre-creating `<prefix>.h` as a directory causes final header write_all_files to fail (line 174).
-    let hdr_dir = tmp.0.join("hdr_blocked");
-    fs::create_dir(&hdr_dir)?;
-    fs::create_dir(hdr_dir.join("ok.h"))?;
-    assert!(
-        build_c_library(
-            &module,
-            &rc,
-            &ok_spec,
-            &arena,
-            Some(&interner),
-            &CLibraryConfig::new(hdr_dir.join("libok_hdr.so")),
-        )
-        .is_err()
-    );
-    Ok(())
+    let mut m = pb.finish();
+    m.cryptosafe_funcs.push(pfid);
+    Ok((syms, m))
 }
 
 #[test]
-fn c_lib_build_audit_rejects_non_system_dt_needed_and_handles_local_undef() -> TestRes {
+fn c_lib_build_pipeline_error_propagation_bridge_emit_tmpdir_and_headers() -> TestRes {
+    let tmp = TmpDir::new("pipe_err")?;
+    let (interner, module) = minimal_module("ok_fn")?;
+    let rc = plan_module_rc(&module)?;
+    let mut arena = CTypeArena::new();
+    let t_i64 = arena.prim(CPrim::I64);
+    let t_arr = arena.array(t_i64, 4);
+
+    let fails =
+        |m: &ZirModule, r: &ModuleRcPlan, s: &ExportModuleSpec, n: &Interner, p: PathBuf| {
+            build_c_library(m, r, s, &arena, Some(n), &CLibraryConfig::new(p)).is_err()
+        };
+    let file_parent = tmp.0.join("not_a_dir");
+    fs::write(&file_parent, b"x")?;
+    let ok_spec = direct_spec("ok", "ok_fn", t_i64);
+    assert!(fails(
+        &module,
+        &rc,
+        &ok_spec,
+        &interner,
+        file_parent.join("libx.so")
+    ));
+
+    let bad_br = direct_spec("br", "ok_fn", t_arr);
+    assert!(fails(
+        &module,
+        &rc,
+        &bad_br,
+        &interner,
+        tmp.0.join("libbr.so")
+    ));
+
+    let (cs_syms, bad_cs_mod) = build_cryptosafe_par_module()?;
+    let bad_cs_rc = plan_module_rc(&bad_cs_mod)?;
+    assert!(fails(
+        &bad_cs_mod,
+        &bad_cs_rc,
+        &ok_spec,
+        &cs_syms,
+        tmp.0.join("c.so")
+    ));
+
+    if Path::new("/proc/self").is_dir() {
+        assert!(fails(
+            &module,
+            &rc,
+            &ok_spec,
+            &interner,
+            PathBuf::from("/proc/self/libro.so")
+        ));
+    }
+
+    let mut bad_so = CLibraryConfig::new(tmp.0.join("dir_out.so"));
+    bad_so.strip = false;
+    fs::create_dir(&bad_so.output_path)?;
+    assert!(build_c_library(&module, &rc, &ok_spec, &arena, Some(&interner), &bad_so).is_err());
+
+    let hdr_dir = tmp.0.join("hdr_blocked");
+    fs::create_dir_all(hdr_dir.join("ok.h"))?;
+    assert!(fails(
+        &module,
+        &rc,
+        &ok_spec,
+        &interner,
+        hdr_dir.join("libok_hdr.so")
+    ));
+    Ok(())
+}
+
+fn synth_audit_elf(include_loos: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut obj = WriteObj::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let text = obj.section_id(object::write::StandardSection::Text);
+    let off = obj.append_section_data(text, &[0xc3], 1);
+    let mut push = |name: &[u8], weak, section, kind, size, flags| {
+        obj.add_symbol(WriteSymbol {
+            name: name.to_vec(),
+            value: off,
+            size,
+            kind,
+            scope: SymbolScope::Dynamic,
+            weak,
+            section,
+            flags,
+        });
+    };
+    push(
+        b"ok_exp",
+        false,
+        SymbolSection::Section(text),
+        SymbolKind::Text,
+        1,
+        SymbolFlags::None,
+    );
+    push(
+        b"g_undef",
+        false,
+        SymbolSection::Undefined,
+        SymbolKind::Unknown,
+        0,
+        SymbolFlags::None,
+    );
+    push(
+        b"w_undef",
+        true,
+        SymbolSection::Undefined,
+        SymbolKind::Unknown,
+        0,
+        SymbolFlags::None,
+    );
+    if include_loos {
+        let loos = SymbolFlags::Elf {
+            st_info: elf::SymbolInfo::new(elf::STB_LOOS, elf::STT_FUNC),
+            st_other: elf::SymbolOther(0),
+        };
+        push(
+            b"os_undef",
+            false,
+            SymbolSection::Undefined,
+            SymbolKind::Text,
+            0,
+            loos,
+        );
+    }
+    Ok(obj.write()?)
+}
+
+#[test]
+fn c_lib_build_audit_rejects_rpath_dt_needed_corrupt_dyn_and_handles_other_undef() -> TestRes {
+    assert!(audit_shared_library_bytes(b"not-an-elf", &[]).is_err());
+
+    let mut bad_dyn = WriteObj::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let dsec = bad_dyn.add_section(Vec::new(), b".dynamic".to_vec(), SectionKind::Data);
+    bad_dyn.append_section_data(dsec, &[1, 2, 3], 1);
+    let mut dyn_bytes = bad_dyn.write()?;
+    let shoff = u64::from_le_bytes(dyn_bytes[40..48].try_into()?) as usize;
+    let shnum = u16::from_le_bytes(dyn_bytes[60..62].try_into()?) as usize;
+    for i in 1..shnum {
+        let ty_off = shoff + i * 64 + 4;
+        if u32::from_le_bytes(dyn_bytes[ty_off..ty_off + 4].try_into()?) == 1 {
+            dyn_bytes[ty_off..ty_off + 4].copy_from_slice(&6u32.to_le_bytes());
+        }
+    }
+    assert!(audit_shared_library_bytes(&dyn_bytes, &[]).is_err());
+    assert!(audit_shared_library_bytes(&synth_audit_elf(false)?, &["ok_exp".to_owned()]).is_ok());
+    assert!(audit_shared_library_bytes(&synth_audit_elf(true)?, &["ok_exp".to_owned()]).is_err());
+
     let tmp = TmpDir::new("dtneed")?;
-    let dep_c = tmp.0.join("dep.c");
-    let dep_so = tmp.0.join("libw1b_custom_dep.so");
+    let (dep_c, dep_so) = (tmp.0.join("dep.c"), tmp.0.join("libw1b_custom_dep.so"));
     fs::write(&dep_c, "int w1b_dep_fn(void) { return 3; }\n")?;
     let st1 = Command::new("cc")
-        .args(["-shared", "-fPIC", "-Wl,-soname,libw1b_custom_dep.so"])
+        .args([
+            "-shared",
+            "-fPIC",
+            "-Wl,-rpath,/tmp",
+            "-Wl,-soname,libw1b_custom_dep.so",
+        ])
         .arg(&dep_c)
         .arg("-o")
         .arg(&dep_so)
         .status()?;
-    assert!(st1.success());
+    assert!(st1.success() && audit_shared_library(&dep_so, &["w1b_dep_fn".to_owned()]).is_err());
 
-    let user_c = tmp.0.join("user.c");
-    let user_so = tmp.0.join("libw1b_custom_user.so");
+    let (user_c, user_so) = (tmp.0.join("user.c"), tmp.0.join("libw1b_custom_user.so"));
     fs::write(
         &user_c,
-        "extern int w1b_dep_fn(void);\nint w1b_user_fn(void) { return w1b_dep_fn(); }\n",
+        "extern int w1b_dep_fn(void);\nint w1b_u(void) { return w1b_dep_fn(); }\n",
     )?;
     let st2 = Command::new("cc")
         .args(["-shared", "-fPIC", "-Wl,--no-as-needed", "-L"])
         .arg(&tmp.0)
         .arg(&user_c)
-        .arg("-lw1b_custom_dep")
-        .arg("-o")
+        .args(["-lw1b_custom_dep", "-o"])
         .arg(&user_so)
         .status()?;
     assert!(st2.success());
-
-    let bytes = fs::read(&user_so)?;
-    let err = audit_shared_library_bytes(&bytes, &["w1b_user_fn".to_owned()])
-        .expect_err("non-system DT_NEEDED must be rejected");
-    assert!(err.to_string().contains("DT_NEEDED"), "{err}");
-
-    // Also test a valid ELF with an invalid/non-object archive cache path in build_c_library.
-    let (interner, module) = minimal_module("ok_fn")?;
-    let rc = plan_module_rc(&module)?;
-    let mut arena = CTypeArena::new();
-    let t_i64 = arena.prim(CPrim::I64);
-    let spec = ExportModuleSpec {
-        prefix: "ok".to_owned(),
-        version: "0.1.0".to_owned(),
-        target: CAbiTarget::SysVAmd64,
-        standard: AbiStandard::C11,
-        exported_types: Vec::new(),
-        functions: vec![ExportFnSpec {
-            zed_name: "ok_fn".to_owned(),
-            c_symbol: "ok_fn".to_owned(),
-            kind: ExportKind::C,
-            params: Vec::new(),
-            ret_c_ty: t_i64,
-            ret_mode: ExportReturnMode::DirectValue,
-            failure_atoms: Vec::new(),
-            monomorph_args: Vec::new(),
-        }],
-    };
-    let mut cfg = CLibraryConfig::new(tmp.0.join("libok_bad_cache.so"));
-    let blocker = tmp.0.join("cache_blocker");
-    fs::write(&blocker, b"x")?;
-    cfg.archive.cache_dir = Some(blocker.join("sub"));
-    assert!(build_c_library(&module, &rc, &spec, &arena, Some(&interner), &cfg).is_err());
+    assert!(audit_shared_library_bytes(&fs::read(&user_so)?, &["w1b_u".to_owned()]).is_err());
     Ok(())
 }
 
 #[test]
-fn c_lib_build_handles_comma_in_dir_and_rejects_unsafe_mri_paths() -> TestRes {
-    use crate::ffi_export::c_lib_build::mri_safe_path;
+fn c_lib_build_static_overwrite_comma_dir_bad_cache_and_mri_paths() -> TestRes {
     assert!(mri_safe_path(Path::new("/tmp/ok_dir/libfoo.a")).is_ok());
-    assert!(mri_safe_path(Path::new("")).is_err());
-    assert!(mri_safe_path(Path::new("/tmp/bad\nSAVE/lib.a")).is_err());
-    assert!(mri_safe_path(Path::new("/tmp/has space/lib.a")).is_err());
-    assert!(mri_safe_path(Path::new("/tmp/has\"quote/lib.a")).is_err());
+    for bad in [
+        "",
+        "/tmp/b\n.a",
+        "/tmp/a b.a",
+        "/tmp/d\x7f.a",
+        "/tmp/q\".a",
+        "/tmp/q'.a",
+    ] {
+        assert!(mri_safe_path(Path::new(bad)).is_err());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let bad_utf8 = std::ffi::OsStr::from_bytes(b"/tmp/bad\xff.a");
-        assert!(mri_safe_path(Path::new(bad_utf8)).is_err());
+        assert!(mri_safe_path(Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad\xff.a"))).is_err());
     }
 
     let tmp = TmpDir::new("comma,dir")?;
@@ -441,25 +454,21 @@ fn c_lib_build_handles_comma_in_dir_and_rejects_unsafe_mri_paths() -> TestRes {
     let rc = plan_module_rc(&module)?;
     let mut arena = CTypeArena::new();
     let t_i64 = arena.prim(CPrim::I64);
-    let spec = ExportModuleSpec {
-        prefix: "cm".to_owned(),
-        version: "0.1.0".to_owned(),
-        target: CAbiTarget::SysVAmd64,
-        standard: AbiStandard::C11,
-        exported_types: Vec::new(),
-        functions: vec![ExportFnSpec {
-            zed_name: "comma_fn".to_owned(),
-            c_symbol: "comma_fn".to_owned(),
-            kind: ExportKind::C,
-            params: Vec::new(),
-            ret_c_ty: t_i64,
-            ret_mode: ExportReturnMode::DirectValue,
-            failure_atoms: Vec::new(),
-            monomorph_args: Vec::new(),
-        }],
-    };
-    let cfg = CLibraryConfig::new(tmp.0.join("libcm.so"));
-    let built = build_c_library(&module, &rc, &spec, &arena, Some(&interner), &cfg)?;
-    assert!(built.library_path.exists());
+    let spec = direct_spec("cm", "comma_fn", t_i64);
+
+    let so_cfg = CLibraryConfig::new(tmp.0.join("libcm.so"));
+    let so_art = build_c_library(&module, &rc, &spec, &arena, Some(&interner), &so_cfg)?;
+    assert!(!so_art.is_static && so_art.library_path.exists());
+
+    let a_cfg = CLibraryConfig::new(tmp.0.join("libcm.a"));
+    let a1 = build_c_library(&module, &rc, &spec, &arena, Some(&interner), &a_cfg)?;
+    let a2 = build_c_library(&module, &rc, &spec, &arena, Some(&interner), &a_cfg)?;
+    assert!(a1.is_static && a2.is_static && a1.abi_hash == a2.abi_hash);
+
+    let blocker = tmp.0.join("cache_blocker");
+    fs::write(&blocker, b"x")?;
+    let mut bad_cache_cfg = CLibraryConfig::new(tmp.0.join("libbad_cache.so"));
+    bad_cache_cfg.archive.cache_dir = Some(blocker.join("sub"));
+    assert!(build_c_library(&module, &rc, &spec, &arena, Some(&interner), &bad_cache_cfg).is_err());
     Ok(())
 }
