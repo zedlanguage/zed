@@ -105,7 +105,7 @@ fn subdag_pass_handles_empty_missing_and_cryptosafe_candidates()
     let mac = bac.finish();
     assert!(run_subdag_pass(&mac, &[(fid_ac, false)], &cfg, &it, &mut acc)?.is_none());
     let mut m_bad = m.clone();
-    m_bad.node_spans.push(sp);
+    m_bad.entry = Some(FuncId(999));
     assert!(run_subdag_pass(&m_bad, &[(fid, false)], &cfg, &it, &mut acc).is_err());
     Ok(())
 }
