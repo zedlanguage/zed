@@ -483,3 +483,7 @@ fn scrut_compatible_for_switch(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "match_plan_tests.rs"]
+mod tests;

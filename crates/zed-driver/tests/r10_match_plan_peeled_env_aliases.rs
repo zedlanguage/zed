@@ -155,3 +155,38 @@ fn peeled_else_if_switch_chain_preserves_env_aliases_across_4way_parity() -> Tes
     assert_eq!(num_str, "15");
     Ok(())
 }
+
+#[test]
+fn peeled_lut_match_with_outer_string_env_alias_preserves_rc_and_4way_parity() -> TestRes {
+    let src = r#"
+classify(k: int, tag: Utf8String) -> int = {
+  s = tag ++ "_held";
+  if k == 0 {
+    10
+  } else if k == 1 {
+    20
+  } else if k == 2 {
+    30
+  } else if k == 3 {
+    40
+  } else if k == 4 {
+    50
+  } else {
+    s.len
+  }
+};
+
+main() -> int = classify(0, "a") + classify(2, "bb") + classify(4, "ccc") + classify(9, "dddd");
+"#;
+    let rep = verify_differential_with_mode(
+        "r10_match_lut_env_alias.zed",
+        src,
+        &OracleConfig::default(),
+        DotAssign,
+    )?;
+    assert_eq!(rep.kernel_canonical, "int:99");
+    assert_eq!(rep.jit_pre_pe_canonical, "int:99");
+    assert_eq!(rep.jit_post_pe_canonical, "int:99");
+    assert_eq!(rep.aot_canonical, "int:99");
+    Ok(())
+}

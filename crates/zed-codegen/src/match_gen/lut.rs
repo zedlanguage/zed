@@ -413,3 +413,34 @@ pub(super) fn try_emit_rodata_lut<M: Module>(
     };
     super::lut_emit::emit_prepared_lut(fl, plan, prep, out_reprs[0]).map(Some)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ConstScalar, LutConst, ScalarLutKind, const_scalar_to_lut, lut_const_to_word,
+        scalar_kind_and_bits,
+    };
+
+    #[test]
+    fn lut_scalar_and_word_conversions_cover_all_variants() {
+        assert_eq!(const_scalar_to_lut(ConstScalar::Unit), None);
+        assert_eq!(const_scalar_to_lut(ConstScalar::F64Bits(0)), None);
+        assert_eq!(
+            const_scalar_to_lut(ConstScalar::Bool(true)),
+            Some(LutConst::Bool(true))
+        );
+        assert_eq!(
+            const_scalar_to_lut(ConstScalar::Int(7)),
+            Some(LutConst::Int(7))
+        );
+        assert!(const_scalar_to_lut(ConstScalar::F32Bits(1.5f32.to_bits())).is_some());
+        assert!(lut_const_to_word(&LutConst::Unit).is_some());
+        assert!(lut_const_to_word(&LutConst::Str(b"ok".to_vec())).is_none());
+        assert_eq!(scalar_kind_and_bits(&LutConst::Unit), None);
+        assert_eq!(scalar_kind_and_bits(&LutConst::Str(b"s".to_vec())), None);
+        assert_eq!(
+            scalar_kind_and_bits(&LutConst::Int(9)),
+            Some((ScalarLutKind::Int, 9))
+        );
+    }
+}
