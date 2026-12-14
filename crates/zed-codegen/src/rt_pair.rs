@@ -1,4 +1,4 @@
-//! Pure C-ABI runtime shims for compact 24-byte [`zed_rt::NichedPairNode`] trees and
+//! Pure C-ABI runtime shims for compact 24-byte `zed_rt::NichedPairNode` trees and
 //! 56-byte slab-backed 2-tuples (`Wave O3-A` / `P0-5`). Zero Cranelift dependencies so
 //! `libzed_aot_rt.a` embeds this module directly.
 
