@@ -235,7 +235,7 @@ impl FileJournal {
 #[derive(Clone, Debug)]
 pub(crate) enum StorageBackend {
     Memory(MemoryJournal),
-    File(FileJournal),
+    File(Box<FileJournal>),
 }
 
 impl StorageBackend {

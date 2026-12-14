@@ -147,11 +147,11 @@ impl PersistStore {
         config: PersistConfig,
     ) -> Result<Self, PersistError> {
         let journal = FileJournal::open_dir(dir)?;
-        Self::open_with_backend(StorageBackend::File(journal), schema, config)
+        Self::open_with_backend(StorageBackend::File(Box::new(journal)), schema, config)
     }
 
     /// Opens or recovers a file-backed persistent store confined strictly to
-    /// [`crate::PortCaps::write_paths`] via anti-TOCTOU [`crate::SandboxedFs`]
+    /// [`crate::PortCaps::write_paths`] via anti-TOCTOU [`crate::port_fs::SandboxedFs`]
     /// `openat`/`O_NOFOLLOW` traversal and startup-pinned canonical grant roots.
     pub fn open_file_sandboxed(
         raw_dir: &str,
@@ -162,7 +162,7 @@ impl PersistStore {
     ) -> Result<Self, StoreOpenCapError> {
         let sb = SandboxedStoreDir::open(raw_dir, caps, pinned_write_roots)?;
         let journal = FileJournal::from_sandbox(sb);
-        Self::open_with_backend(StorageBackend::File(journal), schema, config)
+        Self::open_with_backend(StorageBackend::File(Box::new(journal)), schema, config)
             .map_err(StoreOpenCapError::Persist)
     }
 

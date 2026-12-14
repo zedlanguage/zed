@@ -281,12 +281,7 @@ local rewriter_schedule_par_children(
     initial .cur = rw;
     initial .out: [RegionId] = [];
     while i < old_chs.len;
-    (cur1, nr) = rewriter_create_mapped_region(
-      cur,
-      old_chs[i] else #outOfBounds -> 0,
-      kind,
-      rf.dst_region,
-    );
+    (cur1, nr) = rewriter_create_mapped_region(cur, old_chs[i] else #outOfBounds -> 0, kind, rf.dst_region);
     cur' = cur1;
     out' = out.push(nr);
   };
