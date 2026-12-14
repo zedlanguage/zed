@@ -202,9 +202,9 @@ fn certificates() -> TestResult {
 
 fn parity() -> TestResult {
     let lev = Lev(bytes(319, 1), bytes(319, 2));
-    let lev_f = |c: &[usize], read: &dyn Fn(&[usize]) -> i64| lev.value(c[0], c[1], read);
+    let lev_f = |c: &[usize], read: &ReadFn<'_>| lev.value(c[0], c[1], read);
     check_parity(LEV2D, &lev, &lev_f)?;
-    let skew2 = |c: &[usize], read: &dyn Fn(&[usize]) -> i64| {
+    let skew2 = |c: &[usize], read: &ReadFn<'_>| {
         if c[0] == 0 {
             return c[1] as i64 + 1;
         }
@@ -212,7 +212,7 @@ fn parity() -> TestResult {
     };
     check_parity(SKEW2D, &FnKernel(&skew2), &skew2)?;
     let (x, y, z) = (bytes(47, 3), bytes(47, 4), bytes(47, 5));
-    let lcs = |c: &[usize], read: &dyn Fn(&[usize]) -> i64| {
+    let lcs = |c: &[usize], read: &ReadFn<'_>| {
         let [i, j, k] = [c[0], c[1], c[2]];
         if i == 0 || j == 0 || k == 0 {
             0
@@ -299,7 +299,7 @@ fn report(r: &zed_benchkit::ScalingReport, bytes: BytesExpectation) -> TestResul
 }
 
 fn pmu_scaling() -> TestResult {
-    let skew2 = |c: &[usize], read: &dyn Fn(&[usize]) -> i64| {
+    let skew2 = |c: &[usize], read: &ReadFn<'_>| {
         if c[0] == 0 {
             return c[1] as i64;
         }

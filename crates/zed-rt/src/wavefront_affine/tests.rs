@@ -220,3 +220,26 @@ fn tile_planning_modes_and_accessors() -> TestResult {
     assert_eq!(tiles::side_for_cells(3, 65_536), 40);
     Ok(())
 }
+
+#[test]
+fn skew_error_and_overflow_edges() -> TestResult {
+    assert!(UnimodularSkew::from_parts(usize::MAX, &[], &[]).is_err());
+    let sk = UnimodularSkew::from_parts(2, &[1, 1, 0, 1], &[1, -1, 0, 1])?;
+    let mut out = [0i64; 2];
+    assert!(sk.apply(&[1], &mut out).is_err());
+    assert!(sk.apply(&[i64::MAX, i64::MAX], &mut out).is_err());
+    assert!(sk.apply_inverse(&[1, 2], &mut [0]).is_err());
+    assert!(skew::plan_unimodular_skew(&[0, 0], &[vec![-1, 0]]).is_err());
+    assert!(skew::plan_unimodular_skew(&[1, 0], &[vec![-1, 0]]).is_err());
+    let neg_sk = skew::plan_unimodular_skew(&[-2, -3], &[vec![-1, 0], vec![0, -1]])?;
+    neg_sk.verify()?;
+    assert!(skew::verify_step_in_kernel(&[1], &[1, 2]).is_err());
+    assert!(skew::linear_stride_of(&[1], &[1, 2]).is_err());
+    assert!(skew::linear_stride_of(&[i64::MAX, 1], &[2, 1]).is_err());
+    assert!(skew::solve_simd_step(&[1], &[1, 2]).is_err());
+    let st = skew::solve_simd_step(&[2, -3], &[10, 1])?.ok_or("expected step")?;
+    assert_eq!(st.step, vec![3, 2]);
+    let zero_step = skew::solve_simd_step(&[1, 0], &[8, 1])?.ok_or("unit axis")?;
+    assert_eq!(zero_step.step, vec![0, 1]);
+    Ok(())
+}
