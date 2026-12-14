@@ -271,6 +271,31 @@ fn wave_o25_four_way_parity_row_distance_push_dp_and_cow() -> TestRes {
         ELSE_SET_AND_BCE_EDGES_SRC,
         "int:431",
     )?;
+    // Also JIT-compile & invoke public `bce_edges(n)` directly (unspecialized by PE)
+    // so dynamic runtime `n` exercises ElseHandle(ArraySet) + mut-flat BCE guards.
+    let compiled = compile_source(
+        "wave_o25_else_set_bce_dyn.zed",
+        ELSE_SET_AND_BCE_EDGES_SRC,
+        CompileConfig::default(),
+    )?;
+    let res = compiled.residual().ok_or("missing residual")?;
+    let jit = zed_codegen::JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        zed_codegen::JitConfig {
+            atoms: compiled.atoms,
+            opt_level: OptLevel::Speed,
+            ..zed_codegen::JitConfig::default()
+        },
+    )?;
+    let mut rt = zed_rt::RtContext::new(zed_rt::DEFAULT_STACK_LIMIT);
+    let n_arg = zed_rt::OwnedWord::int(6);
+    let sym = compiled.interner.get("bce_edges").ok_or("missing sym")?;
+    let out = jit.call_by_name_owned(sym, &mut rt, &[&n_arg])?;
+    assert_eq!(out.as_int(), Some(431));
+    rt.heap.release(out)?;
+    rt.heap.release(n_arg)?;
+    assert_eq!(rt.heap.live_objects(), 0);
     Ok(())
 }
 

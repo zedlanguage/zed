@@ -309,6 +309,12 @@ fn analyze_gamma_tuple(
     })
 }
 
+fn set_edge_fact(module: &mut ZirModule, vid: ValueId, fact: EdgeFact) {
+    if let Some(ef) = module.edge_facts.get_mut(vid.index()) {
+        *ef = fact;
+    }
+}
+
 fn neutralize_dead_node(module: &mut ZirModule, nid: NodeId, unit_cid: ConstId) {
     let outs: Vec<ValueId> = module.node_outputs(nid).unwrap_or(&[]).to_vec();
     if let Some(node) = module.nodes.get_mut(nid) {
@@ -316,9 +322,7 @@ fn neutralize_dead_node(module: &mut ZirModule, nid: NodeId, unit_cid: ConstId) 
         node.inputs = IdSpan::new(0, 0);
     }
     for vid in outs {
-        if let Some(ef) = module.edge_facts.get_mut(vid.index()) {
-            *ef = EdgeFact::typed(ZirType::Unit);
-        }
+        set_edge_fact(module, vid, EdgeFact::typed(ZirType::Unit));
     }
 }
 
@@ -333,9 +337,7 @@ fn apply_gamma_split(
     let mut new_outs = Vec::with_capacity(arity);
     for (k, fact) in plan.elem_facts.into_iter().enumerate() {
         if k == 0 {
-            if let Some(ef) = module.edge_facts.get_mut(plan.tup_out.index()) {
-                *ef = fact;
-            }
+            set_edge_fact(module, plan.tup_out, fact);
             new_outs.push(plan.tup_out);
         } else {
             let vid = alloc_value(

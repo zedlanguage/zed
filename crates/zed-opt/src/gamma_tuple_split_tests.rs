@@ -405,6 +405,7 @@ fn rejects_crypto_child_consumer_and_non_tuple_make_branch() -> Res {
     let mut m_copy = m;
     let ucid = m_copy.consts.push(ConstVal::Unit);
     neutralize_dead_node(&mut m_copy, NodeId(99_999), ucid);
+    set_edge_fact(&mut m_copy, ValueId(99_999), EdgeFact::typed(ZirType::Unit));
     // Branch returning a non-TupleMake node (e.g. Const) must reject cleanly.
     let mut it = Interner::new();
     let mut b = ModuleBuilder::new();

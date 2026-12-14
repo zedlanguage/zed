@@ -44,13 +44,15 @@ fn passthrough_arm(
         .chain(&rplan.exit_ops)
         .all(|op| matches!(*op, RcOp::Dup(v) | RcOp::Drop(v) if allowed.contains(&v)));
     let nodes_ok = rplan.node_order.iter().all(|&nid| {
-        matches!(
-            ctx.zir.nodes.get(nid).map(|n| n.kind),
-            Some(NodeKind::LoadParam { .. })
-        ) && ctx
+        let no_rc = ctx
             .rc
             .node(nid)
-            .is_none_or(|o| o.pre.is_empty() && o.post.is_empty())
+            .is_none_or(|o| o.pre.is_empty() && o.post.is_empty());
+        no_rc
+            && matches!(
+                ctx.zir.nodes.get(nid).map(|n| n.kind),
+                Some(NodeKind::LoadParam { .. })
+            )
             && !ctx.share.has_node_promotions(nid)
     });
     let clean = ctx.rc.region_refills(rid).is_empty() && !ctx.share.has_region_exit_promotions(rid);
