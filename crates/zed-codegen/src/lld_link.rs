@@ -126,18 +126,7 @@ pub fn link_executable_with_native_libs_policy(
     }
     let archive = ensure_runtime_archive(&config.archive)?;
     let linked = link_with_archive(obj, config, &archive, native_libs)?;
-    let elf_bytes = fs::read(&linked.path).map_err(io_err)?;
-    let rpaths = match crate::ffi_call::extract_elf_rpaths(&elf_bytes) {
-        Ok(v) => v,
-        Err(e) => return Err(link_err(format!("failed auditing linked ELF rpaths: {e}"))),
-    };
-    if !rpaths.is_empty() {
-        return Err(link_err(format!(
-            "linked executable leaked host DT_RPATH/DT_RUNPATH entries: {}",
-            rpaths.join(", ")
-        )));
-    }
-    Ok(linked)
+    verify_and_keep_linked_elf(linked)
 }
 
 #[cfg(test)]
@@ -214,8 +203,30 @@ fn link_with_archive(
     })
 }
 
+fn verify_and_keep_linked_elf(linked: LinkedBinary) -> Result<LinkedBinary, CodegenError> {
+    if let Err(err) = verify_linked_elf_no_rpaths(&linked.path) {
+        let _ = fs::remove_file(&linked.path);
+        return Err(err);
+    }
+    Ok(linked)
+}
+
+fn verify_linked_elf_no_rpaths(path: &Path) -> Result<(), CodegenError> {
+    let elf_bytes = fs::read(path).map_err(io_err)?;
+    let rpaths = crate::ffi_call::extract_elf_rpaths(&elf_bytes)
+        .map_err(|e| link_err(format!("failed auditing linked ELF rpaths: {e}")))?;
+    if !rpaths.is_empty() {
+        return Err(link_err(format!(
+            "linked executable leaked host DT_RPATH/DT_RUNPATH entries: {}",
+            rpaths.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn safe_cc_path(path: &Path) -> PathBuf {
-    if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if path.is_relative() && (bytes.starts_with(b"-") || bytes.starts_with(b"@")) {
         Path::new(".").join(path)
     } else {
         path.to_path_buf()
@@ -251,5 +262,112 @@ pub(crate) fn create_temp_object(
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(io_err(err)),
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn safe_cc_path_guards_leading_dash_and_response_file_at() {
+        assert_eq!(
+            safe_cc_path(Path::new("-evil.o")),
+            PathBuf::from("./-evil.o")
+        );
+        assert_eq!(
+            safe_cc_path(Path::new("@evil.rsp")),
+            PathBuf::from("./@evil.rsp")
+        );
+        assert_eq!(safe_cc_path(Path::new("ok.o")), PathBuf::from("ok.o"));
+        assert_eq!(
+            safe_cc_path(Path::new("/abs/@ok.o")),
+            PathBuf::from("/abs/@ok.o")
+        );
+    }
+
+    #[test]
+    fn verify_linked_elf_no_rpaths_rejects_malformed_file() {
+        let dir = std::env::temp_dir().join(format!("zed_lld_sec_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let bad = dir.join("not_elf.bin");
+        fs::write(&bad, b"not-an-elf").unwrap();
+        assert!(verify_linked_elf_no_rpaths(&bad).is_err());
+        let tainted = LinkedBinary {
+            path: bad.clone(),
+            size_bytes: 10,
+            linker_used: LinkerKind::SystemDriver,
+            stripped: false,
+            archive_cache_hit: false,
+        };
+        assert!(verify_and_keep_linked_elf(tainted).is_err());
+        assert!(
+            !bad.exists(),
+            "tainted binary must be removed on rpath audit failure"
+        );
+        assert_eq!(temp_parent_dir(Path::new("bare.bin")), Path::new("."));
+        let mut cfg = LinkConfig::new(dir.join("unstripped"));
+        cfg.strip = false;
+        cfg.linker = LinkerKind::SystemDriver;
+        let args = build_link_args(&cfg, Path::new("a.o"), Path::new("rt.a"));
+        assert!(!args.iter().any(|a| a == "-Wl,--strip-all"));
+        assert!(ensure_parent_dir(Path::new("bare.bin")).is_ok());
+        let args_lib = build_link_args_with_libs(
+            &cfg,
+            Path::new("a.o"),
+            Path::new("rt.a"),
+            &[PathBuf::from("@libfoo.a")],
+        );
+        assert!(args_lib.iter().any(|a| a == "./@libfoo.a"));
+        let bad_obj = AotObject {
+            bytes: Vec::new(),
+            opt_stats: crate::OptStats::default(),
+            debug_summary: crate::dwarf5::DwarfSummary::default(),
+            share_stats: zed_zir::ShareStats::default(),
+        };
+        assert!(
+            link_executable_with_native_libs(&bad_obj, &cfg, &[PathBuf::from("bad\nlib.a")])
+                .is_err()
+        );
+        assert!(link_executable_with_native_libs(&bad_obj, &cfg, &[PathBuf::from("")]).is_err());
+        let seq = TMP_OBJ_SEQ.load(Ordering::Relaxed);
+        let pre = dir.join(format!("zed_link_tmp_{}_{seq}.o", std::process::id()));
+        fs::write(&pre, b"taken").unwrap();
+        let guard = create_temp_object(&dir.join("out"), b"obj").unwrap();
+        assert!(guard.0.exists() && guard.0 != pre);
+        drop(guard);
+        assert!(create_temp_object(&dir.join("missing_dir/out"), b"obj").is_err());
+        let missing_lib = dir.join("missing.a");
+        assert!(link_executable_with_native_libs(&bad_obj, &cfg, &[missing_lib]).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_linked_elf_rejects_rpath_and_cache_link_reports_bad_obj() {
+        let dir = std::env::temp_dir().join(format!("zed_lld_rpath_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let src = dir.join("m.c");
+        let bin = dir.join("m_rpath");
+        fs::write(&src, "int main(void) { return 0; }\n").unwrap();
+        let st = Command::new("cc")
+            .arg(&src)
+            .args(["-Wl,-rpath,/tmp", "-o"])
+            .arg(&bin)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let err = verify_linked_elf_no_rpaths(&bin).unwrap_err();
+        assert!(err.to_string().contains("DT_RPATH/DT_RUNPATH"), "{err}");
+
+        let bad_obj = AotObject {
+            bytes: b"not-an-object".to_vec(),
+            opt_stats: crate::OptStats::default(),
+            debug_summary: crate::dwarf5::DwarfSummary::default(),
+            share_stats: zed_zir::ShareStats::default(),
+        };
+        let cfg = LinkConfig::new(dir.join("out_bad"));
+        let mut cache = RuntimeArchiveCache::default();
+        assert!(link_executable_with_cache(&bad_obj, &cfg, &mut cache).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

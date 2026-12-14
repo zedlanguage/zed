@@ -420,3 +420,46 @@ fn c_lib_build_audit_rejects_non_system_dt_needed_and_handles_local_undef() -> T
     assert!(build_c_library(&module, &rc, &spec, &arena, Some(&interner), &cfg).is_err());
     Ok(())
 }
+
+#[test]
+fn c_lib_build_handles_comma_in_dir_and_rejects_unsafe_mri_paths() -> TestRes {
+    use crate::ffi_export::c_lib_build::mri_safe_path;
+    assert!(mri_safe_path(Path::new("/tmp/ok_dir/libfoo.a")).is_ok());
+    assert!(mri_safe_path(Path::new("")).is_err());
+    assert!(mri_safe_path(Path::new("/tmp/bad\nSAVE/lib.a")).is_err());
+    assert!(mri_safe_path(Path::new("/tmp/has space/lib.a")).is_err());
+    assert!(mri_safe_path(Path::new("/tmp/has\"quote/lib.a")).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad_utf8 = std::ffi::OsStr::from_bytes(b"/tmp/bad\xff.a");
+        assert!(mri_safe_path(Path::new(bad_utf8)).is_err());
+    }
+
+    let tmp = TmpDir::new("comma,dir")?;
+    let (interner, module) = minimal_module("comma_fn")?;
+    let rc = plan_module_rc(&module)?;
+    let mut arena = CTypeArena::new();
+    let t_i64 = arena.prim(CPrim::I64);
+    let spec = ExportModuleSpec {
+        prefix: "cm".to_owned(),
+        version: "0.1.0".to_owned(),
+        target: CAbiTarget::SysVAmd64,
+        standard: AbiStandard::C11,
+        exported_types: Vec::new(),
+        functions: vec![ExportFnSpec {
+            zed_name: "comma_fn".to_owned(),
+            c_symbol: "comma_fn".to_owned(),
+            kind: ExportKind::C,
+            params: Vec::new(),
+            ret_c_ty: t_i64,
+            ret_mode: ExportReturnMode::DirectValue,
+            failure_atoms: Vec::new(),
+            monomorph_args: Vec::new(),
+        }],
+    };
+    let cfg = CLibraryConfig::new(tmp.0.join("libcm.so"));
+    let built = build_c_library(&module, &rc, &spec, &arena, Some(&interner), &cfg)?;
+    assert!(built.library_path.exists());
+    Ok(())
+}

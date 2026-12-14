@@ -10,11 +10,14 @@ use super::grants::{NetGrant, ProcGrant, validate_env_name};
 use super::{PortCaps, PortError, check_flag, normalize_port_path};
 
 pub(super) fn path_covered_by_set(target: &str, grants: &BTreeSet<String>) -> bool {
+    if target.is_empty() {
+        return false;
+    }
     if grants.contains(target) {
         return true;
     }
     if target.starts_with('/') {
-        if grants.contains("/") || grants.contains("") {
+        if grants.contains("/") {
             return true;
         }
     } else if grants.contains(".") {
@@ -276,5 +279,33 @@ impl PortCaps {
             pmu: self.pmu && other.pmu,
             signal: self.signal && other.signal,
         }
+    }
+}
+
+#[cfg(test)]
+mod narrow_tests {
+    use super::*;
+
+    #[test]
+    fn empty_grant_string_never_grants_root_access() {
+        let empty_grant = BTreeSet::from([String::new()]);
+        assert!(!path_covered_by_set("/etc/passwd", &empty_grant));
+        assert!(!path_covered_by_set("/", &empty_grant));
+        assert!(!path_covered_by_set("", &empty_grant));
+        assert!(!path_covered_by_set("rel/file.txt", &empty_grant));
+
+        let root_grant = BTreeSet::from(["/".to_owned()]);
+        assert!(path_covered_by_set("/etc/passwd", &root_grant));
+        assert!(!path_covered_by_set("rel/file.txt", &root_grant));
+
+        let pmu_caps = PortCaps::deny_all().with_pmu(true);
+        assert!(pmu_caps.check_pmu().is_ok());
+        assert!(PortCaps::deny_all().check_pmu().is_err());
+
+        let ga = ProcGrant::new("/bin/a").unwrap();
+        let gb = ProcGrant::new("/bin/b").unwrap();
+        let ca = PortCaps::deny_all().allow_proc_spawn(ga);
+        let cb = PortCaps::deny_all().allow_proc_spawn(gb);
+        assert!(ca.intersect(&cb).proc_spawn.is_empty());
     }
 }

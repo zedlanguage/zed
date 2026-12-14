@@ -343,8 +343,9 @@ fn build_shared_c_library(
     .arg(safe_cc_path(wrap_c))
     .arg(safe_cc_path(bridge_c))
     .arg(safe_cc_path(archive_path))
+    .arg("-Xlinker")
     .arg(format!(
-        "-Wl,--version-script={}",
+        "--version-script={}",
         safe_cc_path(&map_path).display()
     ))
     .args([
@@ -387,11 +388,11 @@ fn build_static_c_archive(
     let abs_out = std::path::absolute(output_path).map_err(io_err)?;
     let mri = format!(
         "CREATE {}\nADDMOD {}\nADDMOD {}\nADDMOD {}\nADDLIB {}\nSAVE\nEND\n",
-        abs_out.display(),
-        zed_o.display(),
-        wrap_o.display(),
-        bridge_o.display(),
-        archive_path.display(),
+        mri_safe_path(&abs_out)?,
+        mri_safe_path(zed_o)?,
+        mri_safe_path(&wrap_o)?,
+        mri_safe_path(&bridge_o)?,
+        mri_safe_path(archive_path)?,
     );
     let mut child = Command::new("ar")
         .arg("-M")
@@ -412,6 +413,19 @@ fn build_static_c_archive(
         )));
     }
     Ok(())
+}
+
+pub(crate) fn mri_safe_path(path: &Path) -> Result<&str, CodegenError> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| link_err("non-UTF8 path in static archive MRI script"))?;
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'"' || b == b'\'')
+    {
+        return Err(link_err(format!("unsafe path for ar -M script: `{s}`")));
+    }
+    Ok(s)
 }
 
 fn audit_shared_library(so_path: &Path, exported_symbols: &[String]) -> Result<(), CodegenError> {

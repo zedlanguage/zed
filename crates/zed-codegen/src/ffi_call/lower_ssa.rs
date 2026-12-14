@@ -250,27 +250,17 @@ fn map_zir_prim_to_c(
     }
 }
 
-const fn host_c_abi_target() -> CAbiTarget {
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        CAbiTarget::Win64
+pub(crate) fn c_abi_target_for_host(os: &str, arch: &str) -> CAbiTarget {
+    match (os, arch) {
+        ("windows", "x86_64") => CAbiTarget::Win64,
+        (_, "aarch64") => CAbiTarget::Aarch64Aapcs64,
+        (_, "wasm32") => CAbiTarget::Wasm32,
+        _ => CAbiTarget::SysVAmd64,
     }
-    #[cfg(all(not(target_os = "windows"), target_arch = "aarch64"))]
-    {
-        CAbiTarget::Aarch64Aapcs64
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        CAbiTarget::Wasm32
-    }
-    #[cfg(not(any(
-        all(target_os = "windows", target_arch = "x86_64"),
-        all(not(target_os = "windows"), target_arch = "aarch64"),
-        target_arch = "wasm32"
-    )))]
-    {
-        CAbiTarget::SysVAmd64
-    }
+}
+
+fn host_c_abi_target() -> CAbiTarget {
+    c_abi_target_for_host(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Lowers `meta` as a native Cranelift `@foreign` call stub when `meta.zir_id`
@@ -427,4 +417,83 @@ fn spill_boxed_args(
         base,
         builder.ins().iconst(types::I64, boxed_args.len() as i64),
     )
+}
+
+#[cfg(test)]
+mod host_abi_tests {
+    use super::*;
+
+    #[test]
+    fn maps_all_seven_targets_including_windows_aarch64() {
+        assert_eq!(
+            c_abi_target_for_host("linux", "x86_64"),
+            CAbiTarget::SysVAmd64
+        );
+        assert_eq!(
+            c_abi_target_for_host("macos", "x86_64"),
+            CAbiTarget::SysVAmd64
+        );
+        assert_eq!(
+            c_abi_target_for_host("linux", "aarch64"),
+            CAbiTarget::Aarch64Aapcs64
+        );
+        assert_eq!(
+            c_abi_target_for_host("macos", "aarch64"),
+            CAbiTarget::Aarch64Aapcs64
+        );
+        assert_eq!(
+            c_abi_target_for_host("windows", "x86_64"),
+            CAbiTarget::Win64
+        );
+        assert_eq!(
+            c_abi_target_for_host("windows", "aarch64"),
+            CAbiTarget::Aarch64Aapcs64
+        );
+        assert_eq!(c_abi_target_for_host("wasi", "wasm32"), CAbiTarget::Wasm32);
+    }
+
+    #[test]
+    fn encode_ffi_desc_serializes_return_range_bounds() {
+        let imp = ZirForeignImport {
+            func: zed_zir::FuncId(0),
+            library: "libm".to_owned(),
+            symbol: "ranged".to_owned(),
+            isolated: false,
+            commutes_all: false,
+            params: vec![ZirFfiPrim::I64],
+            param_consumes: vec![false],
+            ret: ZirFfiPrim::I64,
+            ret_must_consume: false,
+            release_symbol: None,
+            lost_atom: u32::MAX,
+            signal_atom: u32::MAX,
+            exit_atom: u32::MAX,
+            none_atom: u32::MAX,
+            ret_refinement: Some(zed_zir::ZirFfiRetRefinement {
+                min: Some(0),
+                max: Some(100),
+                non_empty: true,
+                fail_atom: 7,
+            }),
+        };
+        let bytes = encode_ffi_desc(&imp).expect("encode ranged desc");
+        assert!(bytes.len() > 24);
+        let mut imp_none = imp;
+        imp_none.ret_refinement = Some(zed_zir::ZirFfiRetRefinement {
+            min: None,
+            max: None,
+            non_empty: false,
+            fail_atom: 7,
+        });
+        let bytes2 = encode_ffi_desc(&imp_none).expect("encode empty range desc");
+        assert_eq!(bytes2.len(), bytes.len());
+        imp_none.isolated = true;
+        imp_none.commutes_all = true;
+        imp_none.ret_must_consume = true;
+        imp_none.param_consumes = vec![true];
+        imp_none.release_symbol = Some("free_handle".to_owned());
+        imp_none.ret_refinement = None;
+        let bytes3 = encode_ffi_desc(&imp_none).expect("encode flags desc");
+        assert!(bytes3.len() > 20);
+    }
 }

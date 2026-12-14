@@ -397,3 +397,71 @@ fn covers_macho_pe32_raw_coff_long_names_and_truncations() {
     let pe_trunc = &pe_unk[..pe_unk.len() - 36];
     assert!(audit_ffi_library_bytes("trunc.dll", pe_trunc, &CtorAuditPolicy::strict()).is_err());
 }
+
+#[test]
+fn catches_pe_term_tls_macho_dirty_fat_and_bsd_ar_names() {
+    // PE/COFF: .CRT$XPA, .CRT$XTA, .CRT$XLA, .tls$ZZZ, .ctors.100, .dtors.100
+    for sec in [
+        ".CRT$XPA", ".CRT$XTA", ".CRT$XLA", ".tls$ZZZ", ".ctors.1", ".dtors.1",
+    ] {
+        let pe = synth_pe64(&[(".text", 16), (sec, 8)], None);
+        let err = audit_ffi_library_bytes("t.dll", &pe, &CtorAuditPolicy::strict()).unwrap_err();
+        assert!(err.to_string().contains(sec), "expected {sec} in {err}");
+    }
+    // Mach-O: S_THREAD_LOCAL_INIT_FUNCTION_POINTERS (0x15) & __DATA_DIRTY,__mod_init_func
+    let m_tls = synth_macho64(&[("__DATA", "__thread_init", 8, 0x15)], None);
+    assert!(audit_ffi_library_bytes("tls.dylib", &m_tls, &CtorAuditPolicy::strict()).is_err());
+    let m_dirty = synth_macho64(&[("__DATA_DIRTY", "__mod_init_func", 8, 0x0)], None);
+    assert!(audit_ffi_library_bytes("dirty.dylib", &m_dirty, &CtorAuditPolicy::strict()).is_err());
+
+    // Mach-O Universal Fat 32-bit & 64-bit (clean, dirty, and empty error)
+    let clean_m = synth_macho64(&[("__TEXT", "__text", 16, 0x0)], None);
+    let mut fat32 = Vec::new();
+    fat32.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+    fat32.extend_from_slice(&2u32.to_be_bytes());
+    let off1 = 8u32 + 40;
+    let off2 = off1 + clean_m.len() as u32;
+    for (off, len) in [(off1, clean_m.len() as u32), (off2, m_dirty.len() as u32)] {
+        fat32.extend_from_slice(&[0u8; 8]);
+        fat32.extend_from_slice(&off.to_be_bytes());
+        fat32.extend_from_slice(&len.to_be_bytes());
+        fat32.extend_from_slice(&0u32.to_be_bytes());
+    }
+    fat32.extend_from_slice(&clean_m);
+    fat32.extend_from_slice(&m_dirty);
+    let err_fat =
+        audit_ffi_library_bytes("uni.dylib", &fat32, &CtorAuditPolicy::strict()).unwrap_err();
+    assert!(err_fat.to_string().contains("__DATA_DIRTY"));
+
+    let mut fat64 = Vec::new();
+    fat64.extend_from_slice(&[0xCA, 0xFE, 0xBA, 0xBF]);
+    fat64.extend_from_slice(&1u32.to_be_bytes());
+    fat64.extend_from_slice(&[0u8; 8]);
+    fat64.extend_from_slice(&40u64.to_be_bytes());
+    fat64.extend_from_slice(&(clean_m.len() as u64).to_be_bytes());
+    fat64.extend_from_slice(&[0u8; 8]);
+    fat64.extend_from_slice(&clean_m);
+    assert!(audit_ffi_library_bytes("u64.dylib", &fat64, &CtorAuditPolicy::strict()).is_ok());
+
+    let mut fat_empty = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 0];
+    assert!(audit_ffi_library_bytes("e.dylib", &fat_empty, &CtorAuditPolicy::strict()).is_err());
+    fat_empty[7] = 1; // nfat=1 but truncated
+    assert!(audit_ffi_library_bytes("e2.dylib", &fat_empty, &CtorAuditPolicy::strict()).is_err());
+
+    // BSD/macOS extended ar member names (#1/<len>)
+    let mut bsd_sym = b"__.SYMDEF SORTED\0\0\0\0".to_vec();
+    bsd_sym.extend_from_slice(&[0u8; 8]);
+    let mut bsd_obj = b"long_macos_member_name.o\0\0\0\0".to_vec();
+    bsd_obj.extend_from_slice(&m_dirty);
+    let bsd_ar = synth_ar(&[("#1/20", &bsd_sym), ("#1/28", &bsd_obj)]);
+    let err_bsd =
+        audit_ffi_library_bytes("mac.a", &bsd_ar, &CtorAuditPolicy::strict()).unwrap_err();
+    assert!(err_bsd.to_string().contains("long_macos_member_name.o"));
+    let bad_bsd = synth_ar(&[("#1/xyz", b"abc")]);
+    assert!(audit_ffi_library_bytes("bad.a", &bad_bsd, &CtorAuditPolicy::strict()).is_err());
+
+    // Overflowing ELF shdr offset fails closed without panic
+    let mut ovf = synth_elf64(&[(".text", 1, &[0xC3])], &[]);
+    ovf[40..48].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+    assert!(audit_ffi_library_bytes("ovf.so", &ovf, &CtorAuditPolicy::strict()).is_err());
+}

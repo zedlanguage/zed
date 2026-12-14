@@ -4,7 +4,9 @@
 
 use crate::ffi_call::FfiCallError;
 
-use super::{CtorFinding, CtorHookKind, read_cstr, slice_at, u16_at, u32_at, u64_at};
+use super::{
+    CtorFinding, CtorHookKind, checked_table_off, read_cstr, slice_at, u16_at, u32_at, u64_at,
+};
 
 pub(super) fn scan_macho64(
     bytes: &[u8],
@@ -38,11 +40,11 @@ pub(super) fn scan_macho64(
                 let seg = read_cstr(&sec[16..32], 0);
                 let size = u64_at(sec, 40, le);
                 let stype = u32_at(sec, 64, le) & 0xFF;
-                let is_init = matches!(stype, 0x09 | 0x0A | 0x16 | 0x17)
+                let is_init = matches!(stype, 0x09 | 0x0A | 0x15 | 0x16 | 0x17)
                     || matches!(
                         (seg, sect),
                         (
-                            "__DATA" | "__DATA_CONST",
+                            "__DATA" | "__DATA_CONST" | "__DATA_DIRTY",
                             "__mod_init_func" | "__mod_term_func"
                         )
                     );
@@ -72,10 +74,56 @@ pub(super) fn scan_macho64(
     Ok(())
 }
 
+pub(super) fn is_macho_fat(bytes: &[u8]) -> bool {
+    bytes.len() >= 8
+        && matches!(
+            &bytes[0..4],
+            [0xCA, 0xFE, 0xBA, 0xBE]
+                | [0xBE, 0xBA, 0xFE, 0xCA]
+                | [0xCA, 0xFE, 0xBA, 0xBF]
+                | [0xBF, 0xBA, 0xFE, 0xCA]
+        )
+}
+
+pub(super) fn scan_macho_fat(
+    bytes: &[u8],
+    member: Option<&str>,
+    out: &mut Vec<CtorFinding>,
+) -> Result<(), FfiCallError> {
+    let hdr = slice_at(bytes, 0, 8, "truncated Mach-O fat header")?;
+    let le = matches!(
+        &hdr[0..4],
+        [0xBE, 0xBA, 0xFE, 0xCA] | [0xBF, 0xBA, 0xFE, 0xCA]
+    );
+    let is64 = matches!(
+        &hdr[0..4],
+        [0xCA, 0xFE, 0xBA, 0xBF] | [0xBF, 0xBA, 0xFE, 0xCA]
+    );
+    let nfat = u32_at(hdr, 4, le) as usize;
+    if nfat == 0 {
+        return Err(FfiCallError::StaticCtorAuditError(
+            "empty Mach-O universal binary".to_owned(),
+        ));
+    }
+    let stride = if is64 { 32usize } else { 20usize };
+    for idx in 0..nfat {
+        let entry_off = checked_table_off(8, idx, stride, "Mach-O fat entry overflow")?;
+        let ent = slice_at(bytes, entry_off, stride, "truncated Mach-O fat arch entry")?;
+        let (off, sz) = if is64 {
+            (u64_at(ent, 8, le) as usize, u64_at(ent, 16, le) as usize)
+        } else {
+            (u32_at(ent, 8, le) as usize, u32_at(ent, 12, le) as usize)
+        };
+        let slice = slice_at(bytes, off, sz, "truncated Mach-O fat arch slice")?;
+        scan_macho64(slice, member, out)?;
+    }
+    Ok(())
+}
+
 pub(super) fn is_pe_or_coff(bytes: &[u8]) -> bool {
     if bytes.len() >= 64 && &bytes[0..2] == b"MZ" {
         let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
-        if bytes.get(pe_off..pe_off + 4) == Some(b"PE\0\0") {
+        if pe_off.checked_add(4).and_then(|end| bytes.get(pe_off..end)) == Some(b"PE\0\0") {
             return true;
         }
     }
@@ -95,7 +143,12 @@ pub(super) fn scan_pe_coff(
     out: &mut Vec<CtorFinding>,
 ) -> Result<(), FfiCallError> {
     let coff_off = if bytes.len() >= 64 && &bytes[0..2] == b"MZ" {
-        u32_at(bytes, 60, true) as usize + 4
+        checked_table_off(
+            u32_at(bytes, 60, true) as usize,
+            1,
+            4,
+            "PE header offset overflow",
+        )?
     } else {
         0
     };
@@ -137,21 +190,25 @@ pub(super) fn scan_pe_coff(
     } else {
         None
     };
-    let sec_base = opt_off + opt_sz;
+    let sec_base = checked_table_off(opt_off, 1, opt_sz, "PE/COFF section table overflow")?;
     for i in 0..nsects {
-        let sec = slice_at(
-            bytes,
-            sec_base + i * 40,
-            40,
-            "truncated PE/COFF section header",
-        )?;
+        let sec_off = checked_table_off(sec_base, i, 40, "PE/COFF section offset overflow")?;
+        let sec = slice_at(bytes, sec_off, 40, "truncated PE/COFF section header")?;
         let name = pe_section_name(bytes, &sec[0..8], strtab_off);
         let vsz = u32_at(sec, 8, true);
         let rsz = u32_at(sec, 16, true);
         let eff_sz = u64::from(vsz.max(rsz));
         let is_ctor = name.starts_with(".CRT$XC")
             || name.starts_with(".CRT$XI")
-            || matches!(name, ".ctors" | ".dtors" | ".tls");
+            || name.starts_with(".CRT$XP")
+            || name.starts_with(".CRT$XT")
+            || name.starts_with(".CRT$XL")
+            || name == ".ctors"
+            || name.starts_with(".ctors.")
+            || name == ".dtors"
+            || name.starts_with(".dtors.")
+            || name == ".tls"
+            || name.starts_with(".tls$");
         if eff_sz > 0 && is_ctor {
             out.push(CtorFinding {
                 member: member.map(str::to_owned),

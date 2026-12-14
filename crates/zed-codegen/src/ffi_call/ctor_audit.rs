@@ -16,7 +16,7 @@ use crate::ffi_call::FfiCallError;
 
 #[path = "ctor_audit_formats.rs"]
 mod formats;
-use formats::{is_pe_or_coff, scan_macho64, scan_pe_coff};
+use formats::{is_macho_fat, is_pe_or_coff, scan_macho_fat, scan_macho64, scan_pe_coff};
 
 /// Detected binary container format of an audited native library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,18 +198,43 @@ fn scan_unix_archive(bytes: &[u8], out: &mut Vec<CtorFinding>) -> Result<usize, 
         let payload = bytes.get(data_start..data_end).ok_or_else(|| {
             FfiCallError::StaticCtorAuditError("truncated ar member payload".to_owned())
         })?;
-        let is_meta = raw_name == "/"
-            || raw_name == "//"
-            || raw_name == "/SYM64/"
-            || raw_name.starts_with("__.SYMDEF");
-        if !is_meta && !payload.is_empty() {
-            let member = raw_name.trim_end_matches('/').to_owned();
-            let _ = scan_single_binary(payload, Some(&member), out)?;
+        let (member_name, member_bytes) = decode_ar_member(raw_name, payload)?;
+        let is_meta =
+            matches!(member_name, "/" | "//" | "/SYM64/") || member_name.starts_with("__.SYMDEF");
+        if !is_meta && !member_bytes.is_empty() {
+            let member = member_name.trim_end_matches('/').to_owned();
+            let _ = scan_single_binary(member_bytes, Some(&member), out)?;
             members += 1;
         }
-        off = data_end + (size & 1);
+        off = data_end.saturating_add(size & 1);
     }
     Ok(members)
+}
+
+fn decode_ar_member<'a>(
+    raw_name: &'a str,
+    payload: &'a [u8],
+) -> Result<(&'a str, &'a [u8]), FfiCallError> {
+    if let Some(len_str) = raw_name.strip_prefix("#1/") {
+        let name_len = len_str.trim().parse::<usize>().map_err(|_| {
+            FfiCallError::StaticCtorAuditError(format!("invalid BSD ar name length `{raw_name}`"))
+        })?;
+        let name_bytes = slice_at(payload, 0, name_len, "truncated BSD ar extended name")?;
+        let name = read_cstr(name_bytes, 0);
+        return Ok((name, &payload[name_len..]));
+    }
+    Ok((raw_name, payload))
+}
+
+pub(super) fn checked_table_off(
+    base: usize,
+    idx: usize,
+    stride: usize,
+    msg: &str,
+) -> Result<usize, FfiCallError> {
+    idx.checked_mul(stride)
+        .and_then(|delta| base.checked_add(delta))
+        .ok_or_else(|| FfiCallError::StaticCtorAuditError(msg.to_owned()))
 }
 
 fn scan_single_binary(
@@ -225,6 +250,10 @@ fn scan_single_binary(
         && (bytes[0..4] == [0xCF, 0xFA, 0xED, 0xFE] || bytes[0..4] == [0xFE, 0xED, 0xFA, 0xCF])
     {
         scan_macho64(bytes, member, out)?;
+        return Ok(BinaryFormat::MachO64);
+    }
+    if is_macho_fat(bytes) {
+        scan_macho_fat(bytes, member, out)?;
         return Ok(BinaryFormat::MachO64);
     }
     if is_pe_or_coff(bytes) {
@@ -344,7 +373,7 @@ fn scan_elf64(
         for idx in 0..e_shnum {
             let sh = slice_at(
                 bytes,
-                e_shoff + idx * e_shentsize,
+                checked_table_off(e_shoff, idx, e_shentsize, "ELF64 shdr offset overflow")?,
                 64,
                 "truncated ELF64 shdr",
             )?;
@@ -376,7 +405,7 @@ fn scan_elf64(
         for idx in 0..e_phnum {
             let ph = slice_at(
                 bytes,
-                e_phoff + idx * e_phentsize,
+                checked_table_off(e_phoff, idx, e_phentsize, "ELF64 phdr offset overflow")?,
                 56,
                 "truncated ELF64 phdr",
             )?;
@@ -403,7 +432,7 @@ fn elf64_shstrtab(
     }
     let sh = slice_at(
         bytes,
-        shoff + shstrndx * shentsize,
+        checked_table_off(shoff, shstrndx, shentsize, "ELF64 shstrtab offset overflow")?,
         64,
         "truncated ELF64 shstrtab shdr",
     )?;

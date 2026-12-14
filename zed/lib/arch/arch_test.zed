@@ -131,14 +131,19 @@ test_arch_fs_confinement_and_symlink_rejection() -> bool {
     && macos_fs_confinement().resolve_flags == MACOS_F_GETPATH
     && macos_check_confined_path(mac_root, [47, 97, 112, 112, 47, 120], false) == #ok
     && macos_check_confined_path(mac_root, [47, 97, 112, 112, 47, 120], true) == #symlinkEscape
-    && macos_check_confined_path(mac_root, [47, 97, 112, 112, 50, 47, 120], false) == #pathTraversal;
+    && macos_check_confined_path(mac_root, [47, 97, 112, 112, 50, 47, 120], false) == #pathTraversal
+    && macos_check_confined_path(mac_root, [47, 97, 112, 112, 47, 46, 46, 47, 120], false) == #pathTraversal
+    && macos_check_confined_path(mac_root, [47, 97, 112, 112, 47, 97, 46, 46, 98], false) == #ok;
   // Windows UTF-16: root "C:\app" ([67,58,92,97,112,112])
   win_root = [67, 58, 92, 97, 112, 112];
   win_ok = windows_fs_confinement().open_flags == WIN_FILE_FLAG_OPEN_REPARSE_POINT
     && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 92, 120], false) == #ok
     && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 92, 120], true) == #symlinkEscape
-    && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 50, 92, 120], false)
-      == #pathTraversal;
+    && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 50, 92, 120], false) == #pathTraversal
+    && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 92, 46, 46, 92, 120], false)
+      == #pathTraversal
+    && windows_check_confined_path(win_root, [67, 58, 92, 97, 112, 112, 92, 120, 58, 97], false)
+      == #invalidPath;
   wasi_ok = wasi_fs_confinement().reject_symlinks
     && wasi_check_preopen_path(3, ok_rel, false) == #ok
     && wasi_check_preopen_path(2, ok_rel, false) == #invalidPath
