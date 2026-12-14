@@ -3,10 +3,11 @@
 //! and C-ABI export invocation helpers (`R7-03a/foreign-call`, `R7-03a/dag-export`).
 
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::os::fd::AsRawFd;
 use std::ptr;
 
 use crate::ffi_arena::{FfiArenaLimits, encode_dag_arena};
-use crate::ffi_runtime_audit::{open_audit_and_pin_fd, unpin_audited_fd};
+use crate::ffi_runtime_audit::open_and_audit_library;
 use crate::ffi_runtime_desc::candidate_library_paths;
 use crate::owned::OwnedWord;
 use crate::stack::{DEFAULT_STACK_LIMIT, RtContext};
@@ -37,15 +38,17 @@ unsafe extern "C" {
 /// Safe wrapper around an OS dynamic library handle closed cleanly on drop.
 pub(crate) struct DynLibHandle {
     raw: *mut c_void,
-    pinned_key: Option<(u64, u64)>,
 }
 
 impl DynLibHandle {
     pub(crate) fn open_checked(library: &str, enforce_ctor_ban: bool) -> Option<Self> {
         for cand in candidate_library_paths(library) {
-            let (pinned_key, target) = if cand.contains('/') {
-                let (key, fd_path) = open_audit_and_pin_fd(&cand, enforce_ctor_ban)?;
-                (Some(key), fd_path)
+            let (_guarded_file, target) = if cand.contains('/') {
+                let Some(file) = open_and_audit_library(&cand, enforce_ctor_ban) else {
+                    continue;
+                };
+                let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+                (Some(file), fd_path)
             } else {
                 (None, cand)
             };
@@ -56,13 +59,11 @@ impl DynLibHandle {
                 unsafe_code,
                 reason = "loading audited shared library via POSIX dlopen"
             )]
-            // SAFETY: `cstr` is a valid NUL-terminated audited fd path or system soname.
+            // SAFETY: `cstr` is a valid NUL-terminated audited fd path (kept alive by
+            // `_guarded_file` across `dlopen`) or a system soname.
             let raw = unsafe { dlopen(cstr.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
             if !raw.is_null() {
-                return Some(Self { raw, pinned_key });
-            }
-            if let Some(key) = pinned_key {
-                unpin_audited_fd(key);
+                return Some(Self { raw });
             }
         }
         None
@@ -87,9 +88,6 @@ impl Drop for DynLibHandle {
             // SAFETY: `self.raw` is uniquely owned by this handle and opened via `dlopen`.
             let _ = unsafe { dlclose(self.raw) };
             self.raw = ptr::null_mut();
-        }
-        if let Some(key) = self.pinned_key.take() {
-            unpin_audited_fd(key);
         }
     }
 }

@@ -3,14 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 
 use crate::ffi_isolate::SandboxEnforcement;
 use crate::ffi_isolate::{IsolateConfig, LauncherMode};
@@ -220,35 +216,4 @@ fn populate_dlopen_read_paths(cfg: &mut IsolateConfig, library: &str) {
     paths.sort();
     paths.dedup();
     cfg.restrict.read_paths = paths;
-}
-
-type PinnedFdMap = BTreeMap<(u64, u64), (File, usize)>;
-
-fn pinned_fds() -> &'static Mutex<PinnedFdMap> {
-    static MAP: OnceLock<Mutex<PinnedFdMap>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-pub(crate) fn open_audit_and_pin_fd(
-    path: &str,
-    enforce_ctor_ban: bool,
-) -> Option<((u64, u64), String)> {
-    let file = open_and_audit_library(path, enforce_ctor_ban)?;
-    let meta = file.metadata().ok()?;
-    let key = (meta.dev(), meta.ino());
-    let mut map = pinned_fds().lock().ok()?;
-    let entry = map.entry(key).or_insert((file, 0));
-    entry.1 += 1;
-    Some((key, format!("/proc/self/fd/{}", entry.0.as_raw_fd())))
-}
-
-pub(crate) fn unpin_audited_fd(key: (u64, u64)) {
-    if let Ok(mut map) = pinned_fds().lock()
-        && let Some((_, count)) = map.get_mut(&key)
-    {
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            map.remove(&key);
-        }
-    }
 }

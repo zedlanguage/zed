@@ -234,9 +234,13 @@ pub(crate) fn execute_ffi_call_isolated(
 /// Entrypoint invoked by an AOT executable or `zedc` when `argv[1] == "--zed-isolate-worker"`.
 /// Enforces the parent sandbox and serves framed `@foreign` C calls until `Shutdown` or EOF.
 pub fn run_ffi_isolate_child_worker() -> i32 {
-    let fd3_ok = std::fs::symlink_metadata("/proc/self/fd/3").is_ok();
-    let fd4_ok = std::fs::symlink_metadata("/proc/self/fd/4").is_ok();
-    if std::fs::symlink_metadata("/proc/self/fd").is_ok() && !(fd3_ok && fd4_ok) {
+    use std::os::unix::fs::FileTypeExt as _;
+    let is_ipc_fd = |p: &str| {
+        std::fs::metadata(p).is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket())
+    };
+    if std::fs::symlink_metadata("/proc/self/fd").is_ok()
+        && !(is_ipc_fd("/proc/self/fd/3") && is_ipc_fd("/proc/self/fd/4"))
+    {
         return 1;
     }
     let mut libs: BTreeMap<String, DynLibHandle> = BTreeMap::new();
