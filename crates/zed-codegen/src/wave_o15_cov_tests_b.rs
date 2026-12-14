@@ -482,4 +482,36 @@ fn o15b_self_tail_licm_else_handle_and_all_carried_paths() {
         ..JitConfig::default()
     };
     let _ = JitModule::compile(&zir, &rc, cfg).expect("compile else_handle self-tail");
+    // Cover collect_invariant_array_gets dangling region/node & non-Int/F64 ArrayGet.
+    let mut z2 = zir.clone();
+    let v_str = add_node(
+        &mut z2,
+        b_rec,
+        NodeKind::Prim(PrimOp::ArrayGet),
+        &[r_arr, r_i],
+    );
+    if let Some(r) = z2.regions.get_mut(b_rec) {
+        r.nodes.push(NodeId(999));
+    }
+    let br_oob = z2.region_pool.len() as u32;
+    z2.region_pool.push(RegionId(999));
+    let _ = add_node(
+        &mut z2,
+        b_rec,
+        NodeKind::Gamma {
+            branches: IdSpan::new(br_oob, 1),
+        },
+        &[v_cond],
+    );
+    sync_parallel_tables(&mut z2);
+    z2.edge_facts[v_str.0 as usize].ty = zed_zir::ZirType::Bool;
+    let _ = JitModule::compile(
+        &z2,
+        &zed_zir::ModuleRcPlan::default(),
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+            ..JitConfig::default()
+        },
+    );
 }
