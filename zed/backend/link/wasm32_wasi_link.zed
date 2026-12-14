@@ -92,12 +92,15 @@ local intern_type_key(keys: [int], key: int) -> ([int], int) {
   if pos >= 0 { (keys, pos) } else { (keys.push(key), keys.len) }
 }
 
-/// Verifies every live import targets `LIB_WASI`.
+/// Verifies every live import targets `LIB_WASI` with a non-empty symbol name.
 local all_live_imports_wasi(img: UnitImage, imp_live: [int]) -> bool = loop i {
   initial .ok = true;
   while i < img.imp_lib.len && ok;
-  if gb(imp_live, i) != 0 && gb(img.imp_lib, i) != LIB_WASI {
-    ok' = false;
+  if gb(imp_live, i) != 0 {
+    nm = img.imp_name[i] else #outOfBounds -> "";
+    if gb(img.imp_lib, i) != LIB_WASI || nm.byte_len <= 0 {
+      ok' = false;
+    };
   };
 }.ok;
 
