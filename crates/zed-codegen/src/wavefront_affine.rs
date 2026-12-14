@@ -455,16 +455,47 @@ impl CompiledAffineStripKernel {
                 &raw mut fail_c,
             )
         };
-        match rc {
-            -1 => Ok(grid),
-            atom if atom >= 0 => Err(WavefrontError::FailureAtom {
-                wave: fail_w,
-                cell_idx: fail_c,
-                atom_id: atom as u32,
-            }),
-            _ => Err(WavefrontError::InvalidHyperplane {
-                reason: "zed_rt_wf_affine_nd_run rejected the affine wavefront",
-            }),
-        }
+        decode_affine_run_rc(rc, grid, fail_w, fail_c)
+    }
+}
+
+fn decode_affine_run_rc(
+    rc: i64,
+    grid: Vec<i64>,
+    fail_w: usize,
+    fail_c: usize,
+) -> Result<Vec<i64>, WavefrontError> {
+    match rc {
+        -1 => Ok(grid),
+        atom if atom >= 0 => Err(WavefrontError::FailureAtom {
+            wave: fail_w,
+            cell_idx: fail_c,
+            atom_id: atom as u32,
+        }),
+        _ => Err(WavefrontError::InvalidHyperplane {
+            reason: "zed_rt_wf_affine_nd_run rejected the affine wavefront",
+        }),
+    }
+}
+
+#[cfg(test)]
+mod rc_tests {
+    use super::*;
+
+    #[test]
+    fn decode_affine_run_rc_covers_ok_atom_and_invalid_hyperplane() {
+        assert_eq!(decode_affine_run_rc(-1, vec![9], 0, 0).unwrap(), vec![9]);
+        assert!(matches!(
+            decode_affine_run_rc(7, Vec::new(), 2, 5),
+            Err(WavefrontError::FailureAtom {
+                wave: 2,
+                cell_idx: 5,
+                atom_id: 7
+            })
+        ));
+        assert!(matches!(
+            decode_affine_run_rc(-2, Vec::new(), 0, 0),
+            Err(WavefrontError::InvalidHyperplane { .. })
+        ));
     }
 }

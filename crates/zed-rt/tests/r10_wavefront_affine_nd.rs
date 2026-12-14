@@ -29,7 +29,8 @@ use zed_rt::{
 static ALLOC: CountingAllocator = CountingAllocator;
 
 type TestResult = Result<(), Box<dyn Error>>;
-type CellFn<'a> = dyn Fn(&[usize], &dyn Fn(&[usize]) -> i64) -> i64 + Sync + 'a;
+type ReadFn<'a> = dyn Fn(&[usize]) -> i64 + 'a;
+type CellFn<'a> = dyn Fn(&[usize], &ReadFn<'_>) -> i64 + Sync + 'a;
 
 /// Adapter running a coordinate cell function through the engine (default strips).
 struct FnKernel<'a>(&'a CellFn<'a>);
@@ -122,9 +123,7 @@ fn back(c: &[usize], d: &[i32], out: &mut [usize; 4]) -> Option<usize> {
 }
 
 /// `f(p) = 1 + mix_k f(p - d_k)` (wrapping; out-of-domain reads `0`).
-fn mix_cell<'a>(
-    deps: &'a [&'a [i32]],
-) -> impl Fn(&[usize], &dyn Fn(&[usize]) -> i64) -> i64 + Sync + 'a {
+fn mix_cell<'a>(deps: &'a [&'a [i32]]) -> impl Fn(&[usize], &ReadFn<'_>) -> i64 + Sync + 'a {
     move |c, read| {
         let mut buf = [0usize; 4];
         deps.iter().enumerate().fold(1i64, |acc, (k, d)| {
@@ -263,13 +262,15 @@ fn negative_controls() -> TestResult {
 fn skew2_setup(n: usize) -> AffineTilePlan {
     let dims = [n / 256, 256];
     let policy = AffineTilePolicy::single_core();
-    plan_affine_wavefront(&dims, &[2, 1], &SKEW2, &policy).expect("skew2 plan")
+    plan_affine_wavefront(&dims, &[2, 1], &SKEW2, &policy)
+        .unwrap_or_else(|e| panic!("skew2 plan: {e}"))
 }
 
 fn cube_setup(n: usize) -> AffineTilePlan {
     let side = (1..=n).find(|s| s * s * s >= n).unwrap_or(1);
     let policy = AffineTilePolicy::for_threads(4).with_min_work_quantum(4_096);
-    plan_affine_wavefront(&[side; 3], &[1, 1, 1], &LCS3, &policy).expect("3D plan")
+    plan_affine_wavefront(&[side; 3], &[1, 1, 1], &LCS3, &policy)
+        .unwrap_or_else(|e| panic!("3D plan: {e}"))
 }
 
 fn last(out: Result<AffineRunOutput, WavefrontError>) -> i64 {

@@ -146,6 +146,10 @@ fn unimodular_skews_and_verification() -> TestResult {
         UnimodularSkew::from_parts(4, &min, &min),
         Err(WavefrontError::HyperplaneOverflow)
     );
+    assert!(plan_unimodular_skew(&[0, 0], &[vec![-1, 1]]).is_err());
+    assert!(plan_unimodular_skew(&[0, -1], &[vec![1, -1]]).is_ok());
+    assert!(plan_unimodular_skew(&[1, 1], &[vec![-1, 0], vec![1, -1]]).is_err());
+    assert!(plan_unimodular_skew(&[-2, -1], &[vec![-1, 1]]).is_ok());
     Ok(())
 }
 
