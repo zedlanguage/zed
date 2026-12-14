@@ -252,6 +252,7 @@ local register_const_decl(arena: AstArena, it: StringInterner, acc: EnvAccum, db
     #wild -> acc,
     #name(sym) -> {
       nm = interner_resolve_or_empty(it, sym);
+      ln = if db.is_local then acc.local_names.insert(nm) else acc.local_names;
       if acc.consts.contains(nm)
         || acc.str_consts.contains(nm)
         || acc.f64_consts.contains(nm)
@@ -262,7 +263,6 @@ local register_const_decl(arena: AstArena, it: StringInterner, acc: EnvAccum, db
         match eval_f64_const_expr(arena, it, acc.f64_consts, db.value) {
           #err(e) -> #err(e),
           bits -> {
-            ln = if db.is_local then acc.local_names.insert(nm) else acc.local_names;
             pub_f = if db.is_local then acc.pub_f64_consts else acc.pub_f64_consts.set(nm, bits);
             acc with { f64_consts = acc.f64_consts.set(nm, bits), pub_f64_consts = pub_f, local_names = ln }
           },
@@ -271,19 +271,16 @@ local register_const_decl(arena: AstArena, it: StringInterner, acc: EnvAccum, db
         match eval_str_const_expr(arena, it, acc.str_consts, db.value) {
           #err(e) -> #err(e),
           sv -> {
-            ln = if db.is_local then acc.local_names.insert(nm) else acc.local_names;
             pub_s = if db.is_local then acc.pub_str_consts else acc.pub_str_consts.set(nm, sv);
             acc with { str_consts = acc.str_consts.set(nm, sv), pub_str_consts = pub_s, local_names = ln }
           },
         }
       } else if is_ctor_const_expr(arena, it, db.value) {
-        ln = if db.is_local then acc.local_names.insert(nm) else acc.local_names;
         acc with { aliases = acc.aliases.set(nm, #any), local_names = ln }
       } else {
         match eval_const_expr(arena, it, acc.consts, db.value) {
           #err(e) -> #err(e),
           v -> {
-            ln = if db.is_local then acc.local_names.insert(nm) else acc.local_names;
             pub_c = if db.is_local then acc.pub_consts else acc.pub_consts.set(nm, v);
             acc with { consts = acc.consts.set(nm, v), pub_consts = pub_c, local_names = ln }
           },
