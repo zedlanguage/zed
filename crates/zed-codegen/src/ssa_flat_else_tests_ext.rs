@@ -1,7 +1,7 @@
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
-use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType};
+use zed_zir::{ConstVal, EdgeFact, ElseArm, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType};
 
 use super::{bounded, compile_speed, emit_else_arr_get, emit_else_prim};
 use crate::AtomTable;
@@ -31,13 +31,47 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
     let (_, mk) = b
         .emit_prim(r1, PrimOp::ArrayMake, &[k10, k20], arr_f.clone(), sp)
         .expect("mk");
-    let m1 = emit_else_arr_get(&mut b, r1, mk, k0, oob, bounded(0, 100));
-    b.set_region_results(r1, &[m1]).expect("r1 res");
+    let u_int_oob = EdgeFact::typed(ZirType::Union(vec![ZirType::Int, ZirType::Atom(Some(oob))]));
+    let (eb1, _) = b.create_region(RegionKind::ElseBody, &[]).expect("eb1");
+    let (_, k_eb) = b
+        .emit_const(eb1, ConstVal::Int(Int::from(0)), bounded(0, 0), sp)
+        .expect("k_eb");
+    let (_, gv1) = b
+        .emit_prim(eb1, PrimOp::ArrayGet, &[mk, k_eb], u_int_oob, sp)
+        .expect("gv1");
+    b.set_region_results(eb1, &[gv1]).expect("eb1 res");
+    let (ha1, _) = b
+        .create_region(
+            RegionKind::ElseHandler,
+            &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(oob))))],
+        )
+        .expect("ha1");
+    b.set_region_results(ha1, &[k0]).expect("ha1 res");
+    let (_, m1) = b
+        .emit_else_handle(
+            r1,
+            eb1,
+            &[ElseArm {
+                atom: oob,
+                handler: ha1,
+            }],
+            None,
+            &[],
+            &[bounded(0, 100)],
+            sp,
+        )
+        .expect("m1");
+    b.set_region_results(r1, &[m1[0]]).expect("r1 res");
     let s2 = interner.intern("hoisted_boxed_idx");
+    let box_int_f = EdgeFact::typed(ZirType::Int);
     let (_, r2, p2) = b
         .begin_function(
             s2,
-            &[ParamSpec::new(arr_f.clone()), ParamSpec::new(dyn_f.clone())],
+            &[
+                ParamSpec::new(arr_f.clone()),
+                ParamSpec::new(dyn_f.clone()),
+                ParamSpec::new(box_int_f.clone()),
+            ],
             true,
             sp,
         )
@@ -52,10 +86,13 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
                 ParamSpec::new(arr_f.clone()),
                 ParamSpec::new(idx_f.clone()),
                 ParamSpec::new(dyn_f.clone()),
+                ParamSpec::new(box_int_f.clone()),
             ],
         )
         .expect("tb");
     let _m2 = emit_else_arr_get(&mut b, tb, tps[0], tps[2], oob, idx_f.clone());
+    let _m2_bi = emit_else_arr_get(&mut b, tb, tps[0], tps[3], oob, idx_f.clone());
+    let _m2_i64 = emit_else_arr_get(&mut b, tb, tps[0], tps[1], oob, idx_f.clone());
     let (_, c1) = b
         .emit_const(tb, ConstVal::Int(Int::from(1)), bounded(1, 1), sp)
         .expect("c1");
@@ -65,21 +102,20 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
     let (_, cond) = b
         .emit_prim(tb, PrimOp::Lt, &[ni, c1], bool_f.clone(), sp)
         .expect("cond");
-    b.set_region_results(tb, &[cond, tps[0], ni, tps[2]])
+    b.set_region_results(tb, &[cond, tps[0], ni, tps[2], tps[3]])
         .expect("tb res");
     let (_, tout) = b
         .emit_theta(
             r2,
             tb,
-            &[p2[0], c0, p2[1]],
-            &[arr_f.clone(), idx_f.clone(), dyn_f],
+            &[p2[0], c0, p2[1], p2[2]],
+            &[arr_f.clone(), idx_f.clone(), dyn_f, box_int_f],
             sp,
         )
         .expect("theta");
     b.set_region_results(r2, &[tout[1]]).expect("r2 res");
-    // Exercise live select_gamma (F32/F64/Unit/Atom) with non-exported internal functions
-    // so params/results stay unboxed (SsaVal::Bool cond + UnboxedAtom/F32/F64/Unit outputs).
-    let other_atom = interner.intern("otherAtom");
+    // Exercise live select_gamma (F32/F64/Unit/Atom) on exported leaf functions
+    // (preventing defensive tree-shaking while keeping params/results unboxed).
     let reprs = [
         ("sel_f32", EdgeFact::typed(ZirType::F32)),
         ("sel_f64", EdgeFact::typed(ZirType::F64)),
@@ -96,7 +132,7 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
                     ParamSpec::new(ff.clone()),
                     ParamSpec::new(ff.clone()),
                 ],
-                false,
+                true,
                 sp,
             )
             .expect("sel fn");
@@ -108,20 +144,8 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
             .expect("cmp");
         let (bf, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bf");
         let (bt, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bt");
-        if name == "sel_atom" {
-            let af = EdgeFact::typed(ZirType::Atom(Some(oob)));
-            let (_, a1) = b
-                .emit_const(bf, ConstVal::Atom(oob), af.clone(), sp)
-                .expect("a1");
-            let (_, a2) = b
-                .emit_const(bt, ConstVal::Atom(other_atom), af, sp)
-                .expect("a2");
-            b.set_region_results(bf, &[a1]).expect("bf res");
-            b.set_region_results(bt, &[a2]).expect("bt res");
-        } else {
-            b.set_region_results(bf, &[pn[1]]).expect("bf res");
-            b.set_region_results(bt, &[pn[2]]).expect("bt res");
-        }
+        b.set_region_results(bf, &[pn[1]]).expect("bf res");
+        b.set_region_results(bt, &[pn[2]]).expect("bt res");
         let (_, gv) = b
             .emit_gamma(rn, cmp, &[], &[bf, bt], &[ff], sp)
             .expect("sel_g");
@@ -163,6 +187,28 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
         bool_f.clone(),
     );
     b.set_region_results(r4, &[sb_out]).expect("r4 res");
+    let s4b = interner.intern("else_str_byte_i64_ok");
+    let (_, r4b, p4b) = b
+        .begin_function(
+            s4b,
+            &[
+                ParamSpec::new(EdgeFact::typed(ZirType::Str)),
+                ParamSpec::new(bounded(0, 10)),
+            ],
+            true,
+            sp,
+        )
+        .expect("fn4b");
+    let sb_ok = emit_else_prim(
+        &mut b,
+        r4b,
+        PrimOp::StrByteAt,
+        &[p4b[0], p4b[1]],
+        ZirType::Int,
+        oob,
+        idx_f.clone(),
+    );
+    b.set_region_results(r4b, &[sb_ok]).expect("r4b res");
     let s5 = interner.intern("theta_hoisted_mut_else_set");
     let (_, r5, p5) = b
         .begin_function(
@@ -185,11 +231,12 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
             ],
         )
         .expect("tb5");
+    let cur5 = emit_else_arr_get(&mut b, tb5, tp5[0], tp5[1], oob, idx_f.clone());
     let s_out = emit_else_prim(
         &mut b,
         tb5,
         PrimOp::ArraySet,
-        &[tp5[0], tp5[1], tp5[1]],
+        &[tp5[0], tp5[1], cur5],
         ZirType::Array(Box::new(ZirType::Int)),
         oob,
         arr_f.clone(),
@@ -221,7 +268,7 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
         .begin_function(
             s6,
             &[ParamSpec::new(idx_f.clone()), ParamSpec::new(idx_f.clone())],
-            false,
+            true,
             sp,
         )
         .expect("fn6");
@@ -371,6 +418,33 @@ fn select_and_else_reject_and_float_prefix_paths() {
         )
         .expect("grej2");
     b.set_region_results(rr, &[g_rej1[0]]).expect("rr res");
+    let sn_bi = interner.intern("sel_boxed_int_gamma");
+    let (_, rbi, pbi) = b
+        .begin_function(
+            sn_bi,
+            &[ParamSpec::new(idx_f.clone()), ParamSpec::new(idx_f.clone())],
+            false,
+            sp,
+        )
+        .expect("bi");
+    let (_, cmp_bi) = b
+        .emit_prim(rbi, PrimOp::Lt, &[pbi[0], pbi[1]], bool_f.clone(), sp)
+        .expect("cmpbi");
+    let boxed_int_f = EdgeFact::typed(ZirType::Int);
+    let (bf_bi, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bfbi");
+    let (_, bi1) = b
+        .emit_const(bf_bi, ConstVal::Int(Int::from(1)), boxed_int_f.clone(), sp)
+        .expect("bi1");
+    b.set_region_results(bf_bi, &[bi1]).expect("bfbi res");
+    let (bt_bi, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("btbi");
+    let (_, bi2) = b
+        .emit_const(bt_bi, ConstVal::Int(Int::from(2)), boxed_int_f.clone(), sp)
+        .expect("bi2");
+    b.set_region_results(bt_bi, &[bi2]).expect("btbi res");
+    let (_, g_bi) = b
+        .emit_gamma(rbi, cmp_bi, &[], &[bf_bi, bt_bi], &[boxed_int_f], sp)
+        .expect("gbi");
+    b.set_region_results(rbi, &[g_bi[0]]).expect("rbi res");
 
     // 3. ElseBody ArraySet storing Bool (!val_ok reject path).
     let arr_bool = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Bool)));

@@ -3,7 +3,7 @@ use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
     ConstVal, DomainSummary, EdgeFact, ElseArm, IntInterval, ModuleBuilder, NodeId, ParamSpec,
-    PrimOp, RegionId, RegionKind, ValueId, ZirType, plan_module_rc, verify_rc_balance,
+    PrimOp, RegionId, RegionKind, ShareRoots, ValueId, ZirType, plan_module_rc, verify_rc_balance,
 };
 
 use crate::proof_opts::analyze_module_opts;
@@ -127,7 +127,13 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
     let (mk_nid, mk_v) = b
         .emit_prim(r, PrimOp::ArrayMake, &[], arr_f.clone(), sp)
         .expect("ArrayMake");
-    let (_, get_v) = b
+    let (drop_mk_nid, _) = b
+        .emit_prim(r, PrimOp::ArrayMake, &[ps[2]], arr_f.clone(), sp)
+        .expect("UnusedArrayMake");
+    let (push_rc_nid, _) = b
+        .emit_prim(r, PrimOp::ArrayPush, &[ps[0], ps[2]], arr_f.clone(), sp)
+        .expect("ArrayPushRc");
+    let (get_nid, get_v) = b
         .emit_prim(r, PrimOp::ArrayGet, &[ps[0], ps[1]], arr_f.clone(), sp)
         .expect("ArrayGet");
     let b_f = EdgeFact::typed(ZirType::Bool);
@@ -316,13 +322,28 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
         opt: &opt,
         share: &share,
     };
+    let par_roots = ShareRoots::new().with_parallel_node(get_nid);
+    let par_share = ShareLowerIndex::build(&m, Some(&par_roots), false).expect("par_share");
+    let par_actx = AnalysisCtx {
+        share: &par_share,
+        ..actx
+    };
 
+    assert!(rc.node(push_rc_nid).is_some_and(|o| !o.pre.is_empty()));
+    assert!(
+        rc.node(drop_mk_nid)
+            .is_some_and(|o| o.pre.is_empty() && !o.post.is_empty())
+    );
+    assert!(par_share.has_node_promotions(get_nid));
     assert!(is_guaranteed_heap_array(&opt, &m, ps[0]));
     assert!(!is_guaranteed_heap_array(&opt, &m, ps[1]));
     assert!(!is_guaranteed_heap_array(&opt, &m, mk_v));
     assert!(is_guaranteed_heap_array(&opt, &m, get_v));
     assert!(!is_pure_unboxed_prefix_node(actx, NodeId(9999)));
     assert!(!is_pure_unboxed_prefix_node(actx, mk_nid));
+    assert!(!is_pure_unboxed_prefix_node(actx, push_rc_nid));
+    assert!(!is_pure_unboxed_prefix_node(actx, drop_mk_nid));
+    assert!(!is_pure_unboxed_prefix_node(par_actx, get_nid));
     assert!(is_pure_unboxed_prefix_node(actx, bit_nid));
     assert!(is_pure_unboxed_prefix_node(actx, lt_nid));
     assert!(is_pure_unboxed_prefix_node(actx, fadd_nid));
@@ -338,6 +359,7 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
     assert!(find_flat_body_tail_node(actx, empty_eb, &[ps[0]]).is_none());
     assert!(find_flat_body_tail_node(actx, bad_tail_eb, &[bt_v]).is_none());
     assert!(find_flat_body_tail_node(actx, impure_pref_eb, &[ip_get]).is_none());
+    assert!(find_flat_body_tail_node(actx, r, &[ps[0]]).is_none());
     assert!(find_flat_body_tail_node(actx, r, &[ps[0], ps[1]]).is_none());
     assert!(trivial_select_branch_result(actx, RegionId(9999)).is_none());
 }
