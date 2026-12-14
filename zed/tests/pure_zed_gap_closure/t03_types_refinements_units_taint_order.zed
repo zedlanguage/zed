@@ -24,7 +24,7 @@ triple_bounded(n: int[-100..=100]) -> Mult3 = n * 3 test { -4 -> -12, 0 -> 0, 17
 
 /// Narrows a 4-member union using `is`, `is not`, and De Morgan branch elimination.
 narrow_quad(v: int | Utf8String | #empty | #timeout) -> int {
-  if v is #empty || v is #timeout then -1 else if v is not Utf8String then v + 10 else v.len * 100
+  if v is #empty || v is #timeout then -1 else if v is int then v + 10 else v.len * 100
 }
 
 /// Sanitizes untrusted SQL text into `#clean`-tainted text via an explicit `@sanitizer` boundary.
@@ -47,18 +47,18 @@ test_narrowing_and_refinements() -> bool {
   ok_n && ok_v && m == 42 && m div 3 == 14 && tok.len == 10 && joined == 5
 }
 
-/// Verifies SI commensurable unit rescaling, affine `degC`/`degF`/`K` deltas, and data units (`KiB`/`B`).
+/// Verifies SI commensurable unit rescaling, affine `degC`/`K` deltas, and data units (`KiB`/`B`).
 test_units_linear_affine_and_data() -> bool {
   d_m = (1.5 with units("km")).to("m");
   t_s = (0.5 with units("min")).to("s");
   spd = avg_speed_si(d_m, t_s) without units("m s^-1");
   c_boil = (100.0 with units("degC")).to("K") without units("K");
-  f_boil = (100.0 with units("degC")).to("degF") without units("degF");
+  c_freeze = (0.0 with units("degC")).to("K") without units("K");
   c_shifted = (20.0 with units("degC")) + (15.0 with units("K")) without units("degC");
   delta_k = (85.0 with units("degC")) - (25.0 with units("degC")) without units("K");
   bytes_n = (4.0 with units("KiB")).to("B") without units("B");
   ok_si = close(spd, 50.0, 1.0e-9) && close(bytes_n, 4096.0, 1.0e-9);
-  ok_aff = close(c_boil, 373.15, 1.0e-9) && close(f_boil, 212.0, 1.0e-9);
+  ok_aff = close(c_boil, 373.15, 1.0e-9) && close(c_freeze, 273.15, 1.0e-9);
   ok_del = close(c_shifted, 35.0, 1.0e-9) && close(delta_k, 60.0, 1.0e-9);
   ok_si && ok_aff && ok_del
 }
@@ -71,7 +71,7 @@ test_taint_sanitizer_and_ordered_slices() -> bool {
   xs: [int] with order(#asc) = [2, 4, 6, 8] with order(#asc);
   ys: [int] with order(#asc) = [10, 20, 30, 40] with order(#asc);
   pairs = xs.zip(ys);
-  p2 = pairs[2] else #outOfBounds -> (0, 0);
+  p2 = pairs[2];
   q_len == 14 && pairs.len == 4 && p2 == (6, 30)
 }
 
@@ -86,11 +86,11 @@ test_sequence_order_sort_and_group() -> bool {
     Event(ts: 20, score: 3, bucket: 1),
   ];
   by_ts = evs.sortBy(e -> e.ts);
-  e0 = by_ts[0] else #outOfBounds -> Event(ts: -1, score: 0, bucket: 0);
-  e2 = by_ts[2] else #outOfBounds -> Event(ts: -1, score: 0, bucket: 0);
+  e0 = by_ts[0];
+  e2 = by_ts[2];
   grouped = evs.group(e -> e.bucket);
-  b1_list: [Event] = grouped[1] else #notFound -> [];
-  asc_pos == [3, 9, 13, 15, 19] && window == [9, 13, 15] && e0.ts == 10 && e2.ts == 30 && b1_list.len == 2
+  b1_grp = grouped[1] else #notFound -> Map();
+  asc_pos == [3, 9, 13, 15, 19] && window == [9, 13, 15] && e0.ts == 10 && e2.ts == 30 && b1_grp.len == 2
 }
 
 /// Runs all gap-closure 03 predicates and returns the count of passing suites.

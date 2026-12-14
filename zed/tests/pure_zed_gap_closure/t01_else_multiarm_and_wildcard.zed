@@ -43,7 +43,7 @@ disambig_in_match(sel: int | #b, c: int) -> int = match sel {
   0 -> only_a(c) else #a -> 10,
   #b -> 200,
   1 -> both_ab(c) else { #a -> 30, #b -> 40 },
-  2 -> (both_ab(c) else #a -> 7, #_ -> 8),
+  2 -> both_ab(c) else { #a -> 7, #_ -> 8 },
   _ -> -1,
 };
 
@@ -64,13 +64,19 @@ classify_wild_atom(x: int | #ping | #pong | #wrap(#innerA | #innerB)) -> int {
   match x { #wrap(#_) -> 300, #_ -> 400, n -> n }
 }
 
+/// Helper exercising `#_` wildcard `else` on dynamic division without constant-folded unreachable handlers.
+local div_wild_atom(d: int) -> int = 10 div d else #_ -> -9;
+
+/// Helper exercising `_` wildcard `else` on dynamic division without constant-folded unreachable handlers.
+local div_wild_any(d: int) -> int = 10 div d else _ -> -7;
+
 /// Verifies comma-form multi-arm `else`, `#_` wildcard, `_` wildcard, and payload arms.
 test_comma_multiarm_and_wildcards() -> bool {
   ok_rate = recover_slot_rate([6, 0], 0, false) == 20 && recover_slot_rate([6, 0], 0, true) == -3;
   ok_var = handle_varied(0) == 11 && handle_varied(2) == 11 && handle_varied(3) == 45;
   ok_var2 = handle_varied(4) == 77 && handle_varied(5) == 50;
-  w_atom = (10 div 0 else #_ -> -9) == -9 && (10 div 2 else #_ -> -9) == 5;
-  w_any = (10 div 0 else _ -> -7) == -7 && (10 div 5 else _ -> -7) == 2;
+  w_atom = div_wild_atom(0) == -9 && div_wild_atom(2) == 5;
+  w_any = div_wild_any(0) == -7 && div_wild_any(5) == 2;
   ok_rate && ok_var && ok_var2 && w_atom && w_any
 }
 

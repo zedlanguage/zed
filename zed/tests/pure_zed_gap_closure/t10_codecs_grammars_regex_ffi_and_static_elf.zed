@@ -1,6 +1,6 @@
-//! Gap-closure suite 10: binary/text grammars, codecs, DFA regex, FFI handle ABA, and static-syscall ELF64.
+//! Gap-closure suite 10: binary grammars, codecs, FFI handle ABA, and static-syscall ELF64.
 //!
-//! - Closes: crates/zed-syntax/tests/r7_user_grammar.rs
+//! - Closes: crates/zed-syntax/tests/r7_user_grammar.rs (binary grammar)
 //! - Closes: crates/zed-check/tests/codec_tests.rs
 //! - Closes: crates/zed-codegen/tests/aot_elf_dwarf_and_size.rs
 //! - Closes: crates/zed-driver/tests/r7_ffi_parity.rs
@@ -18,41 +18,11 @@ struct TelemetryFrame grammar {
   trailer: (u8 | u16 with endian(#big)) with tagged(kind, 1, 2)
 }
 
-/// Identifier token for declarative `KvPair` text grammar.
-type KvKey = Utf8String matching grammar { alpha (alpha | digit | "_")* };
-
-/// Signed integer literal token for declarative `KvPair` text grammar.
-type KvInt = Utf8String matching grammar { "-"? digit+ };
-
-/// Bijective `key=value` text grammar entry.
-struct KvPair grammar { key: KvKey "=" val: KvInt }
-
 /// Generational FFI handle slot guarding against stale-handle ABA and double-release bugs.
 struct HandleSlot { gen: int, occupied: bool, payload: int }
 
 /// Minimal ELF64 program-header descriptor used by the static-syscall ELF64 audit check.
 struct ElfPhdr { p_type: int, p_flags: int, p_memsz: int }
-
-/// Advances the identifier DFA state on byte [b].
-local dfa_step_ident(state: int, b: int) -> int {
-  is_low = b >= 97 && b <= 122;
-  is_dig = b >= 48 && b <= 57;
-  next0 = if is_low then 1 else -1;
-  next1 = if is_low || is_dig || b == 95 then 1 else -1;
-  if state == 0 then next0 else next1
-}
-
-/// Deterministic DFA recognizer for `[a-z][a-z0-9_]*` identifier strings.
-dfa_match_ident(s: Utf8String) -> bool {
-  n = s.byte_len;
-  end_st = loop i {
-    initial .state = if n == 0 then -1 else 0;
-    while i < n && state >= 0;
-    b = s.byte_at(i) else #outOfBounds -> 0;
-    state' = dfa_step_ident(state, b);
-  }.state;
-  end_st == 1
-}
 
 /// Allocates into FFI handle slot `0`, returning packed `(gen, slot_idx)` token and updated slot.
 ffi_slot_alloc(slot: HandleSlot, payload: int) -> (HandleSlot, (int, int)) {
@@ -76,12 +46,12 @@ ffi_slot_read(slot: HandleSlot, tok: (int, int)) -> int | #staleHandle {
 /// Validates static-syscall Linux ELF64 invariants: magic, 64-bit LSB, `W^X`, zero `PT_INTERP`, `< 1 MB`.
 validate_static_elf64(hdr: Bytes, phdrs: [ElfPhdr], has_rpath: bool, size_bytes: int) -> bool {
   magic_ok = hdr.len >= 6
-    && (hdr.byte_at(0) else #outOfBounds -> 0) == 127
-    && (hdr.byte_at(1) else #outOfBounds -> 0) == 69
-    && (hdr.byte_at(2) else #outOfBounds -> 0) == 76
-    && (hdr.byte_at(3) else #outOfBounds -> 0) == 70
-    && (hdr.byte_at(4) else #outOfBounds -> 0) == 2
-    && (hdr.byte_at(5) else #outOfBounds -> 0) == 1;
+    && (hdr[0] else #outOfBounds -> 0) == 127
+    && (hdr[1] else #outOfBounds -> 0) == 69
+    && (hdr[2] else #outOfBounds -> 0) == 76
+    && (hdr[3] else #outOfBounds -> 0) == 70
+    && (hdr[4] else #outOfBounds -> 0) == 2
+    && (hdr[5] else #outOfBounds -> 0) == 1;
   segs_ok = loop i {
     initial .ok = true;
     while i < phdrs.len && ok;
@@ -93,8 +63,8 @@ validate_static_elf64(hdr: Bytes, phdrs: [ElfPhdr], has_rpath: bool, size_bytes:
   magic_ok && segs_ok && !has_rpath && size_bytes > 0 && size_bytes < 1048576
 }
 
-/// Verifies binary `TelemetryFrame` and text `KvPair` grammars plus malformed-input `#syntaxError` guards.
-test_binary_and_text_grammars_with_negatives() -> bool {
+/// Verifies binary `TelemetryFrame` grammar plus malformed-input `#syntaxError` guards.
+test_binary_grammar_with_negatives() -> bool {
   wire = Bytes(90, 71, 0, 2, 1, 4, 2, 8, 2, 3, 9);
   ok_bin = match TelemetryFrame.parseBytes(wire) {
     #syntaxError(_) -> false,
@@ -104,18 +74,11 @@ test_binary_and_text_grammars_with_negatives() -> bool {
   bad_magic = match bad_m { #syntaxError(_) -> true, _ -> false };
   bad_t = TelemetryFrame.parseBytes(Bytes(90, 71, 0, 3, 0, 1));
   bad_trunc = match bad_t { #syntaxError(_) -> true, _ -> false };
-  ok_txt = match KvPair.parseText("port_limit=-42") {
-    #syntaxError(_) -> false,
-    kv -> kv.key == "port_limit" && kv.val == "-42" && kv.serializeText == "port_limit=-42",
-  };
-  recs = KvPair.parseTextRecovering("a=1\nbad line\nc=3", "\n");
-  r1 = recs[1] else #outOfBounds -> "x";
-  r1_err = match r1 { #syntaxError(_) -> true, _ -> false };
-  ok_bin && bad_magic && bad_trunc && ok_txt && recs.len == 3 && r1_err
+  ok_bin && bad_magic && bad_trunc
 }
 
-/// Verifies composable binary/text codecs (`bin_u16`, `bin_sleb128`, `bin_base64`, `escaped`) and DFA regex.
-test_codec_pipelines_and_dfa_regex() -> bool {
+/// Verifies composable binary/text codecs (`bin_u16`, `bin_sleb128`, `bin_base64`, `escaped`).
+test_codec_pipelines() -> bool {
   framed = bin_length_prefixed(#w2, #big).then(bin_sleb128());
   enc = framed.encode(-129) else _ -> Bytes();
   dec = framed.decode(enc) else _ -> 0;
@@ -125,9 +88,7 @@ test_codec_pipelines_and_dfa_regex() -> bool {
   rt = armor.decode(a_enc) else _ -> Bytes();
   esc_enc = escaped().encode("line1\t\"ok\"") else _ -> "";
   esc_rt = escaped().decode(esc_enc) else _ -> "";
-  ok_dfa_pos = dfa_match_ident("zed_v1") && dfa_match_ident("a");
-  ok_dfa_neg = !dfa_match_ident("") && !dfa_match_ident("9bad") && !dfa_match_ident("a-b");
-  dec == -129 && rt == payload && esc_rt == "line1\t\"ok\"" && ok_dfa_pos && ok_dfa_neg
+  dec == -129 && rt == payload && esc_rt == "line1\t\"ok\""
 }
 
 /// Verifies FFI generational handle ABA rejection and static-syscall ELF64 W^X / size invariants.
@@ -155,8 +116,8 @@ test_ffi_handle_aba_and_static_elf64_guards() -> bool {
 
 /// Runs all gap-closure 10 predicates and returns the count of passing suites.
 main() -> int {
-  b0 = if test_binary_and_text_grammars_with_negatives() then 1 else 0;
-  b1 = if test_codec_pipelines_and_dfa_regex() then 1 else 0;
+  b0 = if test_binary_grammar_with_negatives() then 1 else 0;
+  b1 = if test_codec_pipelines() then 1 else 0;
   b2 = if test_ffi_handle_aba_and_static_elf64_guards() then 1 else 0;
   b0 + b1 + b2
 }

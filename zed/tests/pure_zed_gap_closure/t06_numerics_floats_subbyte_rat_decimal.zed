@@ -21,7 +21,10 @@ sum_subbyte_carriers(a: i1, b: u1, c: i2, d: u2, e: i4, f: u4, g: i7, h: u7, t: 
 }
 
 /// Saturating unsigned byte addition clamped to `[0..=255]`.
-sat_add_u8(a: int[0..=255], b: int[0..=255]) -> int[0..=255] = if a + b > 255 then 255 else a + b test {
+sat_add_u8(a: int[0..=255], b: int[0..=255]) -> int[0..=255] {
+  s = a + b;
+  if s > 255 then 255 else s
+} test {
   (100, 50) -> 150,
   (200, 100) -> 255,
   (0, 0) -> 0,

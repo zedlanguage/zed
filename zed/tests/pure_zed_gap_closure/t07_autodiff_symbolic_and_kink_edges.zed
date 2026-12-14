@@ -20,6 +20,9 @@ loop_contraction(x: f64, n: int) -> f64 = loop k {
   s'
 };
 
+/// Fixed-trip specialization of `loop_contraction` for forward/reverse AD parity.
+loop_contraction_6(x: f64) -> f64 = loop_contraction(x, 6);
+
 /// Exact rational polynomial `p(x, y) = x^3 y - 2 x y^2 + 5 x` for zero-rounding `rat` AD.
 exact_poly_rat(x: rat, y: rat) -> rat = x * x * x * y - 2r * x * y * y + 5r * x;
 
@@ -49,7 +52,7 @@ test_jvp_vjp_adjoint_and_loop_parity() -> bool {
   vy = -0.7;
   u = 2.5;
   p_j, dj = jvp(smooth_bivar, x, y, vx, vy);
-  p_v, gx_u, gy_u = vjp(smooth_bivar, x, y, u);
+  p_v, (gx_u, gy_u) = vjp(smooth_bivar, x, y, u);
   gx, gy = grad(smooth_bivar, x, y);
   lhs_adj = dj * u;
   rhs_adj = vx * gx_u + vy * gy_u;
@@ -57,8 +60,8 @@ test_jvp_vjp_adjoint_and_loop_parity() -> bool {
     && close(lhs_adj, rhs_adj, 1.0e-11)
     && close(gx_u, u * gx, 1.0e-11)
     && close(gy_u, u * gy, 1.0e-11);
-  pl_j, d_loop = jvp(x0 -> loop_contraction(x0, 6), 0.5, 1.0);
-  pl_v, g_loop = vjp(x0 -> loop_contraction(x0, 6), 0.5, 1.0);
+  pl_j, d_loop = jvp(loop_contraction_6, 0.5, 1.0);
+  pl_v, g_loop = vjp(loop_contraction_6, 0.5, 1.0);
   ok_loop = close(pl_j, pl_v, 1.0e-12) && close(d_loop, g_loop, 1.0e-12);
   ok_bivar && ok_loop
 }

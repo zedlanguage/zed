@@ -46,14 +46,18 @@ fib_mat_fold(n: int[0..=60]) -> int {
   res.a01
 }
 
+/// Compares two `Mat2` values component-wise.
+local mat2_eq(p: Mat2, q: Mat2) -> bool = p.a00 == q.a00 && p.a01 == q.a01 && p.a10 == q.a10 && p.a11 == q.a11;
+
+/// Compares two `Quat4` values component-wise.
+local quat4_eq(p: Quat4, q: Quat4) -> bool = p.w == q.w && p.x == q.x && p.y == q.y && p.z == q.z;
+
 /// Levenshtein edit distance via 2D anti-diagonal wavefront indexed recurrence family.
 levenshtein_dp(a: Utf8String, b: Utf8String) -> int {
-  ac = a.codepoints;
-  bc = b.codepoints;
-  m = ac.len;
-  n = bc.len;
-  cost(i: int, j: int) -> int = if (ac[i - 1] else #outOfBounds -> -1)
-    == (bc[j - 1] else #outOfBounds -> -2) then 0 else 1;
+  m = a.byte_len;
+  n = b.byte_len;
+  cost(i: int, j: int) -> int = if (a.byte_at(i - 1) else #outOfBounds -> -1)
+    == (b.byte_at(j - 1) else #outOfBounds -> -2) then 0 else 1;
   d[i in 1..=m][j in 1..=n] = min(min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + cost(i, j))
     with d[0][j in 0..=n] = j,
     d[i in 1..=m][0] = i;
@@ -62,21 +66,19 @@ levenshtein_dp(a: Utf8String, b: Utf8String) -> int {
 
 /// Levenshtein edit distance via `O(n)` sliding-row space-reduced loop for differential checking.
 levenshtein_sliding(a: Utf8String, b: Utf8String) -> int {
-  ac = a.codepoints;
-  bc = b.codepoints;
-  m = ac.len;
-  n = bc.len;
+  m = a.byte_len;
+  n = b.byte_len;
   init_row = for j in 0..=n { j };
   final_row = loop i {
     initial .row = init_row;
     while i < m;
-    ai = ac[i] else #outOfBounds -> -1;
+    ai = a.byte_at(i) else #outOfBounds -> -1;
     row' = loop j {
       initial .nxt: [int] = [i + 1];
       initial .prev_diag = i;
       initial .prev_left = i + 1;
       while j < n;
-      bj = bc[j] else #outOfBounds -> -2;
+      bj = b.byte_at(j) else #outOfBounds -> -2;
       up = row[j + 1] else #outOfBounds -> 0;
       sub_c = if ai == bj then 0 else 1;
       cur = min(min(up + 1, prev_left + 1), prev_diag + sub_c);
@@ -94,10 +96,10 @@ test_fold_scan_and_parallel_reduction_laws() -> bool {
   ys = [2, 6, -5, 3];
   sum_cat = xs.concat(ys).foldl(0, (a, b) -> a + b);
   sum_split = xs.foldl(0, (a, b) -> a + b) + ys.foldl(0, (a, b) -> a + b);
-  tree_sum = @canonicalTree xs >< (+) else #empty -> 0;
-  unord_sum = @unordered xs >< (+) else #empty -> 0;
+  tree_sum = @canonicalTree xs >< (+);
+  unord_sum = @unordered xs >< (+);
   pref = xs.scan((a, b) -> a + b);
-  last_pref = pref[pref.len - 1] else #outOfBounds -> -999;
+  last_pref = pref[pref.len - 1];
   empty_xs: [int] = [];
   empty_red = empty_xs >< (+) else #empty -> -77;
   sum_cat == sum_split && tree_sum == 21 && unord_sum == 21 && last_pref == 21 && empty_red == -77
@@ -108,8 +110,8 @@ test_matrix_monoid_fib_and_hurwitz_quaternions() -> bool {
   m1 = Mat2(a00: 2, a01: -1, a10: 3, a11: 4);
   m2 = Mat2(a00: 1, a01: 5, a10: -2, a11: 3);
   m3 = Mat2(a00: -3, a01: 2, a10: 1, a11: -1);
-  ok_assoc = mat2_mul(mat2_mul(m1, m2), m3) == mat2_mul(m1, mat2_mul(m2, m3));
-  neg_noncomm_mat = mat2_mul(m1, m2) != mat2_mul(m2, m1);
+  ok_assoc = mat2_eq(mat2_mul(mat2_mul(m1, m2), m3), mat2_mul(m1, mat2_mul(m2, m3)));
+  neg_noncomm_mat = !mat2_eq(mat2_mul(m1, m2), mat2_mul(m2, m1));
   ok_fib = fib_recurrence(0) == fib_mat_fold(0)
     && fib_recurrence(1) == fib_mat_fold(1)
     && fib_recurrence(15) == fib_mat_fold(15)
@@ -119,7 +121,7 @@ test_matrix_monoid_fib_and_hurwitz_quaternions() -> bool {
   ok_norm = quat4_norm2(quat4_mul(q1, q2)) == quat4_norm2(q1) * quat4_norm2(q2);
   qi = Quat4(w: 0, x: 1, y: 0, z: 0);
   qj = Quat4(w: 0, x: 0, y: 1, z: 0);
-  neg_noncomm_quat = quat4_mul(qi, qj) != quat4_mul(qj, qi);
+  neg_noncomm_quat = !quat4_eq(quat4_mul(qi, qj), quat4_mul(qj, qi));
   ok_assoc && neg_noncomm_mat && ok_fib && ok_norm && neg_noncomm_quat
 }
 

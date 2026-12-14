@@ -58,7 +58,7 @@ test_perceus_diamond_cow_and_fallible_restitution() -> bool {
   n1 = apply_ledger_tx(base_node, 1, 50, "tx1");
   n2 = apply_ledger_tx(base_node, 1, -30, "tx2");
   n_oob = apply_ledger_tx(base_node, 99, 777, "oob");
-  b_orig = base_node.balances[1] else #outOfBounds -> -1;
+  b_orig = base_node.balances[1];
   b_n1 = n1.balances[1] else #outOfBounds -> -1;
   b_n2 = n2.balances[1] else #outOfBounds -> -1;
   ok_map = !base_node.index.contains("tx1")
@@ -87,8 +87,8 @@ test_small_string_and_bytes_inline_heap_transitions() -> bool {
     && b14.len == 14
     && b15.len == 15
     && b64.len == 64
-    && (b64.byte_at(0) else #outOfBounds -> -1) == 65
-    && (b64.byte_at(64) else #outOfBounds -> -1) == -1
+    && (b64[0] else #outOfBounds -> -1) == 65
+    && (b64[64] else #outOfBounds -> -1) == -1
     && b64.slice(4, 20).len == 16;
   ok_str && ok_bytes
 }

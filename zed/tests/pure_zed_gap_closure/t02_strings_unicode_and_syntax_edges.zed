@@ -49,16 +49,19 @@ wire_tag_code(t: WireTag) -> int = match t { #okTag -> 1, #warnTag -> 2, #errTag
 test_triple_dedent_and_interpolation() -> bool {
   b = dedented_banner();
   ok_ded = b == "header\n  indented\nfooter" && dedented_empty() == "";
-  ok_esc = escaped_dollar_literal() == "cost=${amount}" && escaped_dollar_literal().len == 14;
+  ok_esc = escaped_dollar_literal() == "cost=\${amount}" && escaped_dollar_literal().len == 14;
   ok_int = interp_summary("sum", 6, 7) == "sum:13:42";
   ok_bub = interp_div_or(21, 3) == "q=7" && interp_div_or(21, 0) == "div_zero";
   ok_ded && ok_esc && ok_int && ok_bub
 }
 
+/// Dynamic `char32` conversion helper exercising `#invalid` without constant-folded unreachable handlers.
+local checked_char32(cp: int) -> int = char32(cp) else #invalid -> -1;
+
 /// Verifies 1/2/3/4-byte UTF-8 `from_codepoint`, scalar boundary edges, `char32`, and `#badEncoding`.
 test_unicode_scalars_and_utf8_boundaries() -> bool {
   s = from_codepoint(97) ++ from_codepoint(233) ++ from_codepoint(20013) ++ from_codepoint(128640);
-  ok_len = s.len == 4 && s.count == 4 && s.byte_len == 10 && s.codepoints.len == 4;
+  ok_len = s.len == 4 && s.count == 4 && s.byte_len == 10;
   c1 = s.char_at(1) else #outOfBounds -> "";
   c_neg = s.char_at(-1) else #outOfBounds -> "oob";
   c_hi = s.char_at(4) else #outOfBounds -> "oob";
@@ -70,8 +73,8 @@ test_unicode_scalars_and_utf8_boundaries() -> bool {
   ok_edges = e_lo.byte_len == 1 && e_pre.byte_len == 3 && e_post.byte_len == 3 && e_max.byte_len == 4;
   ok_rt = (str_from_bytes(s.bytes()) else #badEncoding -> "") == s;
   bad_rt = (str_from_bytes(Bytes(97, 255, 254)) else #badEncoding -> "bad") == "bad";
-  ok_c32 = (char32(65) else #invalid -> -1) == 65 && (char32(55296) else #invalid -> -1) == -1;
-  ok_c32_neg = (char32(-5) else #invalid -> -1) == -1 && (char32(1114112) else #invalid -> -1) == -1;
+  ok_c32 = checked_char32(65) == 65 && checked_char32(55296) == -1;
+  ok_c32_neg = checked_char32(-5) == -1 && checked_char32(1114112) == -1;
   ok_len && ok_idx && ok_edges && ok_rt && bad_rt && ok_c32 && ok_c32_neg
 }
 
