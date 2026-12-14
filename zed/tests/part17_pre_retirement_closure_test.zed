@@ -1,0 +1,337 @@
+//! Part 17 pure-Zed pre-retirement closure suite closing remaining coverage gaps ported from
+//! `crates/*/tests/`:
+//! 1. Primed loop `DotAssign` (`.acc'`, reversed DAG, `until acc'`, `break` rollback, nested, 0-iter).
+//! 2. Higher-order SI physical-unit calculus (`derivative`, `gradient`, `integral`, `expand`, `simplify`).
+//! 3. Native 15-float casts (`f4e2m1`..`f128`) and native sub-byte integer types (`i1`..`t1_58`).
+//! 4. Offline Z3 Pass 4 algebraic, bitwise, absorption, and two's-complement identities.
+//! 5. Offline Z3 Pass 5 range-check fusion (all 8 `&&`/`||` forms + reversed + negative controls).
+//! 6. `@cryptosafe` constant-time masks, select, branchless averages, clamp, and signum.
+//! 7. Pass 6 e-graph AC-flattening factoring and domain-refined gamma branching.
+
+/// Absolute floating-point closeness helper with explicit tolerance.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts `true` entries in a boolean list (compatible with kernel, JIT, and AOT).
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Form 2 `.acc'` extraction over a list.
+local sum_form2(xs: [int]) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  .acc' = acc + v;
+}.acc';
+
+/// Reversed DAG primed update (`b'` reads `a'` defined lexically later).
+local dag_rev(n: int) -> int = loop i {
+  initial .a = 0;
+  initial .b = 0;
+  while i < n;
+  b' = a' * 10;
+  a' = a + 1;
+}.b;
+
+/// `until` guard reading primed `acc'` before the body statement.
+local until_before_update() -> int = loop {
+  initial .acc = 1;
+  until acc' >= 10;
+  acc' = acc + 3;
+}.acc;
+
+/// Early `break` rollback preserving the last committed `acc`.
+local break_rollback() -> int = loop {
+  initial .i = 0;
+  initial .acc = 0;
+  while i < 10;
+  i' = i + 1;
+  acc' = acc + i;
+  if acc' >= 6 {
+    break;
+  }
+}.acc;
+
+/// Nested primed loops accumulating triangular sums.
+local nested_sum() -> int = loop i {
+  initial .total = 0;
+  while i < 3;
+  inner = loop j {
+    initial .acc = 0;
+    while j <= i;
+    acc' = acc + j + 1;
+  }.acc;
+  total' = total + inner;
+}.total;
+
+/// 0-iteration Form 2 `.acc'` returns the initial value unchanged.
+local zero_iter_form2() -> int = loop i {
+  initial acc = 77;
+  while i < 0;
+  .acc' = acc + i;
+}.acc';
+
+/// 1. Primed loop `DotAssign`, reversed DAG, `until acc'`, `break` rollback, nested, and 0-iter.
+test_primed_loop_dot_assign_and_dag_semantics() -> bool {
+  s_ok = sum_form2([10, 20, 30, 40]) == 100 && sum_form2([]) == 0;
+  d_ok = dag_rev(5) == 50 && dag_rev(0) == 0;
+  u_ok = until_before_update() == 10;
+  b_ok = break_rollback() == 3;
+  n_ok = nested_sum() == 10;
+  z_ok = zero_iter_form2() == 77;
+  neg_ok = dag_rev(5) != 40 && break_rollback() != 6;
+  s_ok && d_ok && u_ok && b_ok && n_ok && z_ok && neg_ok
+}
+
+/// Cubic position trajectory `x(t) = 2 t^3` in meters.
+local pos_si(t: f64 with units("s")) -> f64 with units("m") = (2.0 with units("m s^-3")) * t * t * t;
+
+/// Scalar field `f(x, t) = x^2 / (1 m) + (2 m/s) * t` in meters.
+local field_si(x: f64 with units("m"), t: f64 with units("s")) -> f64 with units("m") = x
+  * x
+  / (1.0 with units("m"))
+  + (2.0 with units("m s^-1")) * t;
+
+/// Velocity `v(t) = (2 m/s^2) * t` in meters per second.
+local vel_si(t: f64 with units("s")) -> f64 with units("m s^-1") = (2.0 with units("m s^-2")) * t;
+
+/// Factored quadratic area `(x + 2 m)(x + 3 m)` in square meters.
+local quad_si(x: f64 with units("m")) -> f64 with units("m^2") = (x + (2.0 with units("m")))
+  * (x + (3.0 with units("m")));
+
+/// 2. Higher-order `derivative`, `gradient`, `integral`, `expand`, and `simplify` with SI units.
+test_physical_units_higher_order_calculus() -> bool {
+  v = derivative(pos_si);
+  a = derivative(v);
+  j = derivative(a);
+  g = gradient(field_si);
+  (gx, gt) = g(3.0 with units("m"), 4.0 with units("s"));
+  p = integral(vel_si, 3.0 with units("s"), 1.0 with units("m"));
+  e = expand(quad_si, laws: #reals);
+  s = simplify(quad_si, laws: #reals);
+  v_val = v(2.0 with units("s")) without units("m s^-1");
+  a_val = a(2.0 with units("s")) without units("m s^-2");
+  j_val = j(2.0 with units("s")) without units("m s^-3");
+  gx_val = gx without units("");
+  gt_val = gt without units("m s^-1");
+  p_val = p without units("m");
+  e_val = e(4.0 with units("m")) without units("m^2");
+  s_val = s(4.0 with units("m")) without units("m^2");
+  close(v_val, 24.0, 1.0e-9)
+    && close(a_val, 24.0, 1.0e-9)
+    && close(j_val, 12.0, 1.0e-9)
+    && close(gx_val, 6.0, 1.0e-9)
+    && close(gt_val, 2.0, 1.0e-9)
+    && close(p_val, 10.0, 1.0e-9)
+    && close(e_val, 42.0, 1.0e-9)
+    && close(s_val, 42.0, 1.0e-9)
+}
+
+/// Sums values across all 7 native sub-byte integer types.
+local sum_subbyte(a: i1, b: u1, c: i4, d: u4, e: i7, f: u7, t: t1_58) -> int = a + b + c + d + e + f + t;
+
+/// 3. Native 15-float casts (`f4e2m1`..`f128`) and native sub-byte integer types (`i1`..`t1_58`).
+test_native_15float_and_subbyte_int_casts() -> bool {
+  x_f4 = f4e2m1(1.75);
+  x_f4_hi = f4e2m1(999.0);
+  x_f6a = f6e2m3(999.0);
+  x_f6b = f6e3m2(-999.0);
+  x_f8fn = f8e4m3fn(448.0);
+  x_f8e5 = f8e5m2(1.5);
+  x_fnuz4 = f8e4m3fnuz(-0.0);
+  x_fnuz5 = f8e5m2fnuz(-0.0);
+  x_e8_odd = e8m0(1.5);
+  x_e8_even = e8m0(3.0);
+  x_f16 = f16(1.5);
+  x_bf16 = bf16(2.5);
+  x_tf32 = tf32(3.5);
+  x_f32 = f32(4.25);
+  x_f64 = f64(5.5);
+  x_f128 = f128(6.5);
+  f_lo_ok = close(f64(x_f4), 2.0, 1.0e-9)
+    && close(f64(x_f4_hi), 6.0, 1.0e-9)
+    && close(f64(x_f6a), 7.5, 1.0e-9)
+    && close(f64(x_f6b), -28.0, 1.0e-9)
+    && close(f64(x_f8fn), 448.0, 1.0e-9)
+    && close(f64(x_f8e5), 1.5, 1.0e-9);
+  f_hi_ok = close(f64(x_fnuz4), 0.0, 1.0e-12)
+    && close(f64(x_fnuz5), 0.0, 1.0e-12)
+    && close(f64(x_e8_odd), 2.0, 1.0e-9)
+    && close(f64(x_e8_even), 2.0, 1.0e-9)
+    && close(f64(x_f16), 1.5, 1.0e-9)
+    && close(f64(x_bf16), 2.5, 1.0e-9)
+    && close(f64(x_tf32), 3.5, 1.0e-9)
+    && close(f64(x_f32), 4.25, 1.0e-9)
+    && close(x_f64, 5.5, 1.0e-9)
+    && close(f64(x_f128), 6.5, 1.0e-9);
+  sb_ok = sum_subbyte(-1, 1, -8, 15, -64, 127, -1) == 69 && sum_subbyte(0, 1, 7, 0, 63, 0, 1) == 72;
+  f_lo_ok && f_hi_ok && sb_ok
+}
+
+/// Checks all Pass 4 algebraic, bitwise, absorption, and two's-complement identities at `(x, y)`.
+local check_pass4_point(x: int, y: int) -> bool {
+  alg_ok = x + -x == 0
+    && 0 - x == -x
+    && x - -y == x + y
+    && abs(-x) == abs(x)
+    && x + x == x * 2
+    && x * -1 == -x
+    && x * -3 == -(x * 3)
+    && x * -5 == -(x * 5)
+    && x * -9 == -(x * 9);
+  bit_ok = bitAnd(x, bitXor(x, -1)) == 0
+    && bitOr(x, bitXor(x, -1)) == -1
+    && bitXor(x, bitXor(x, -1)) == -1
+    && bitAnd(x, bitOr(x, y)) == x
+    && bitOr(x, bitAnd(x, y)) == x
+    && bitXor(x, bitXor(x, y)) == y;
+  tc_ok = bitXor(x, -1) + 1 == -x
+    && -bitXor(x, -1) == x + 1
+    && bitXor(-x, -1) == x - 1
+    && min(x, max(x, y)) == x
+    && max(x, min(x, y)) == x;
+  alg_ok && bit_ok && tc_ok
+}
+
+/// 4. Offline Z3 Pass 4 algebraic, bitwise, absorption, and two's-complement identities.
+test_z3_pass4_algebraic_bitwise_twos_comp() -> bool {
+  p0 = check_pass4_point(0, 0);
+  p1 = check_pass4_point(1, -1);
+  p2 = check_pass4_point(-42, 137);
+  p3 = check_pass4_point(987654321, -123456789);
+  big = 1000000000000;
+  p4 = check_pass4_point(big, -big);
+  neg_ok = bitXor(7, -1) != 7 && 7 * -3 != 21;
+  p0 && p1 && p2 && p3 && p4 && neg_ok
+}
+
+/// Evaluates all 8 Pass 5 range-check fusion forms at `(x, lo, hi)`.
+local range_mask_8(x: int, lo: int, hi: int) -> int {
+  b0 = if x >= lo && x <= hi { 1 } else { 0 };
+  b1 = if x >= lo && x < hi { 2 } else { 0 };
+  b2 = if x > lo && x <= hi { 4 } else { 0 };
+  b3 = if x > lo && x < hi { 8 } else { 0 };
+  b4 = if x < lo || x > hi { 16 } else { 0 };
+  b5 = if x < lo || x >= hi { 32 } else { 0 };
+  b6 = if x <= lo || x > hi { 64 } else { 0 };
+  b7 = if x <= lo || x >= hi { 128 } else { 0 };
+  b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+}
+
+/// Reversed-operand range check (`lo <= x && hi >= x`).
+local range_reversed(x: int, lo: int, hi: int) -> bool = lo <= x && hi >= x;
+
+/// 5. Offline Z3 Pass 5 range-check fusion across all 8 `&&`/`||` forms and boundary cases.
+test_z3_pass5_range_check_fusion_all_8_forms() -> bool {
+  // Normal interval [10, 20]: x=9: outside all 4 (16+32+64+128=240); x=10: b0+b1+b6+b7=195; x=15: inside all
+  // 4 (1+2+4+8=15); x=20: b0+b2+b5+b7=165; x=21: 240.
+  norm_ok = range_mask_8(9, 10, 20) == 240
+    && range_mask_8(10, 10, 20) == 195
+    && range_mask_8(15, 10, 20) == 15
+    && range_mask_8(20, 10, 20) == 165
+    && range_mask_8(21, 10, 20) == 240;
+  // Singleton interval [5, 5]: x=5 -> b0=1, b5=32, b6=64, b7=128 => 225.
+  sing_ok = range_mask_8(5, 5, 5) == 225 && range_mask_8(4, 5, 5) == 240;
+  // Adjacent interval [5, 6]: x=5 -> b0+b1+b6+b7=195; x=6 -> b0+b2+b5+b7=165.
+  adj_ok = range_mask_8(5, 5, 6) == 195 && range_mask_8(6, 5, 6) == 165;
+  // Negative-control inverted interval [20, 10]: no x is inside, every x is outside => 240.
+  inv_ok = range_mask_8(15, 20, 10) == 240 && range_mask_8(10, 20, 10) == 240;
+  // Reversed operand form:
+  rev_ok = range_reversed(10, 10, 20)
+    && range_reversed(20, 10, 20)
+    && !range_reversed(9, 10, 20)
+    && !range_reversed(21, 10, 20);
+  norm_ok && sing_ok && adj_ok && inv_ok && rev_ok
+}
+
+/// Constant-time equality mask: returns `-1` if `a == b`, else `0`.
+@cryptosafe
+local ct_eq_mask(a: int, b: int) -> int = if a == b { -1 } else { 0 };
+
+/// Constant-time signed less-than mask: returns `-1` if `a < b`, else `0`.
+@cryptosafe
+local ct_lt_s_mask(a: int, b: int) -> int = if a < b { -1 } else { 0 };
+
+/// Constant-time bitwise select using all-1s (`-1`) or `0` mask.
+@cryptosafe
+local ct_select(mask: int, a: int, b: int) -> int = bitOr(bitAnd(mask, a), bitAnd(bitXor(mask, -1), b));
+
+/// Overflow-free SWAR floor average: `(a & b) + ((a ^ b) >> 1)`.
+@cryptosafe
+local ct_avg_floor(a: int, b: int) -> int = bitAnd(a, b) + shr(bitXor(a, b), 1);
+
+/// Overflow-free SWAR ceil average: `(a | b) - ((a ^ b) >> 1)`.
+@cryptosafe
+local ct_avg_ceil(a: int, b: int) -> int = bitOr(a, b) - shr(bitXor(a, b), 1);
+
+/// Branchless integer clamp to `[lo, hi]`.
+@cryptosafe
+local clamp_i(x: int, lo: int, hi: int) -> int = if x < lo { lo } else if x > hi { hi } else { x };
+
+/// Branchless integer signum in `{-1, 0, 1}`.
+@cryptosafe
+local signum_i(x: int) -> int = if x < 0 { -1 } else if x > 0 { 1 } else { 0 };
+
+/// 6. `@cryptosafe` constant-time masks, select, SWAR averages, clamp, and signum.
+test_cryptosafe_ct_masks_select_and_branchless() -> bool {
+  eq_ok = ct_eq_mask(42, 42) == -1 && ct_eq_mask(42, 41) == 0 && ct_eq_mask(-7, -7) == -1;
+  lt_ok = ct_lt_s_mask(-5, 3) == -1 && ct_lt_s_mask(3, -5) == 0 && ct_lt_s_mask(9, 9) == 0;
+  sel_ok = ct_select(ct_eq_mask(5, 5), 111, 222) == 111
+    && ct_select(ct_eq_mask(5, 6), 111, 222) == 222
+    && ct_select(ct_lt_s_mask(-1, 0), -99, 88) == -99;
+  avg_ok = ct_avg_floor(10, 21) == 15
+    && ct_avg_ceil(10, 21) == 16
+    && ct_avg_floor(-10, -21) == -16
+    && ct_avg_ceil(-10, -21) == -15
+    && ct_avg_floor(1000000000000, 1000000000002) == 1000000000001;
+  cs_ok = clamp_i(-50, -10, 10) == -10
+    && clamp_i(50, -10, 10) == 10
+    && clamp_i(3, -10, 10) == 3
+    && signum_i(-99) == -1
+    && signum_i(0) == 0
+    && signum_i(99) == 1;
+  eq_ok && lt_ok && sel_ok && avg_ok && cs_ok
+}
+
+/// Nested AC factoring target `(a * (x + y)) + (a * z)` (Pass 6 AC-flattening witness bridge).
+local factor_nested(a: int, x: int, y: int, z: int) -> int = a * (x + y) + a * z;
+
+/// Domain-refined redundant bitmask helper (`x` in `[0, 200]` => `bitAnd(x, 255) == x`).
+local masked_byte(x: int[0..=200]) -> int = bitAnd(x, 255);
+
+/// Domain-refined singleton guard exercising `gamma_refine` branch pruning.
+local singleton_guard(x: int[10..=10]) -> int = if x != 10 { -999 } else { x * 3 + 1 };
+
+/// 7. Pass 6 e-graph AC-flattening factoring and `gamma_refine` domain-refined branching.
+test_egraph_ac_factoring_and_gamma_domain_refinement() -> bool {
+  ac_ok = factor_nested(7, 3, 4, 5) == 84
+    && factor_nested(11, 2, 8, 1) == 121
+    && factor_nested(-3, 5, -2, 7) == -30
+    && factor_nested(0, 99, 88, 77) == 0
+    && factor_nested(7, 3, 4, 5) + factor_nested(11, 2, 8, 1) == 205;
+  dom_ok = masked_byte(0) == 0
+    && masked_byte(127) == 127
+    && masked_byte(200) == 200
+    && singleton_guard(10) == 31;
+  neg_ok = factor_nested(7, 3, 4, 5) != 83 && singleton_guard(10) != -999;
+  ac_ok && dom_ok && neg_ok
+}
+
+/// Program entry: returns count of passing predicates (`7` when all pass).
+main() -> int = count_true(
+  [
+    test_primed_loop_dot_assign_and_dag_semantics(),
+    test_physical_units_higher_order_calculus(),
+    test_native_15float_and_subbyte_int_casts(),
+    test_z3_pass4_algebraic_bitwise_twos_comp(),
+    test_z3_pass5_range_check_fusion_all_8_forms(),
+    test_cryptosafe_ct_masks_select_and_branchless(),
+    test_egraph_ac_factoring_and_gamma_domain_refinement(),
+  ],
+);
