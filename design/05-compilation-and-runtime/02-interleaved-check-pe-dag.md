@@ -100,7 +100,7 @@ When a compile-time conditional, `match`, `else #atom -> d` handler, short-circu
 
 ### 2.8 Five-Layer Workspace Placement
 
-The interleaved pipeline obeys Zed's strict acyclic 5-layer crate DAG ([RUST_STANDARDS.md](../../RUST_STANDARDS.md)):
+The interleaved pipeline obeys Zed's strict acyclic 6-layer crate DAG ([RUST_STANDARDS.md](../../RUST_STANDARDS.md)):
 
 - **Layer 2 (`zed-check`):** Exposes barrier-aware per-node check entry points (`CheckOutcome`) and elaborates checked expressions into `PreSpecZir`. Does **not** depend on `zed-stage`.
 - **Layer 3 (`zed-stage`):** Owns `CompileDag`, `PeBarrierScheduler`, metered compile-time evaluation (`mix`), `StageLimits`, and `ResidualZir` builder. Calls into `zed-check` through the `DagExecutor` trait.

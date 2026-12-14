@@ -223,8 +223,8 @@ Zed ships a **15-part, 94-module pure-Zed verification suite** plus a **9-module
 | `zed/tests/selfhost_suite_part10/` | 6 | End-to-end selfhost lowering, codegen/ABI parity, optimizer & verification regressions, stdlib/runtime invariants |
 | `zed/tests/selfhost_suite_part11/` | 6 | Constant-divisor Euclidean fastdiv & bitvector peepholes, horizontal SLP vectorization & `@cryptosafe`, 7-target CLI triples, low-float CPU emulation, Z3 domains, oracle & `libzed` rebind |
 | `zed/tests/selfhost_suite_part12/` | 8 | Flat-vector tag completeness, SCC contification, byte-fast & LICM lowering, wavefront edges, symbolic unit calculus, low-float/sub-byte ints, 7-target CLI triples & negative controls |
-| `zed/tests/selfhost_suite_part13/` | 7 | Z3 Pass 2 domain-guided arithmetic/congruence/e-graph laws, Wave O8 `Gamma` refinement & `Theta` LICM, Wave O11 boxed-int/match-skip & stack-fast workloads, Batch 2 archive/range regressions & fail-closed negative controls |
-| `zed/tests/selfhost_suite_part14/` | 6 | Wave O10 `FlatF64`/`Bytes` fast paths & `Theta` loop-builder preallocation, Wave O12 small-helper inlining & scalar tuple/record returns, e-graph rules 20..=30 replay, arch/PE selfhost closure |
+| `zed/tests/selfhost_suite_part13/` | 7 | Domain-guided arithmetic/congruence/e-graph laws, `Gamma` branch refinement & `Theta` LICM, boxed-int/match-skip & stack-fast workloads, archive/range regressions & fail-closed negative controls |
+| `zed/tests/selfhost_suite_part14/` | 6 | `FlatF64`/`Bytes` fast paths & `Theta` loop-builder preallocation, small-helper inlining & scalar tuple/record returns, algebraic/bitwise e-graph rule replay, arch/PE selfhost closure |
 | `zed/tests/selfhost_suite_part15/` | 6 | LSP JSON-RPC/hover/completion, `CanonFmt` & ZedDoc parity, agent query/edit & dirty-cone, package manifest & capability lattice, diagnostic spans & error recovery, design/wiki nomenclature audit |
 | `zed/tests/selfhost_bench_suite/` | 9 | Scaling & performance benchmarks (`b01`–`b08`, `zedc bench --dot-assign --size 64`) plus `b09_negative_controls.zed` (148 tests) |
 

@@ -2,7 +2,7 @@
 
 # 3. Compiler Architecture and Verification
 
-This chapter specifies the end-to-end compilation pipeline and trust boundaries, the 5-layer acyclic workspace and ecosystem architecture, the conceptual language strata, the 31-program falsification corpus, the compositional `O(n log n)` hardware-PMU scaling and engineering discipline, and the permanent differential-oracle and independent-audit verification model.
+This chapter specifies the end-to-end compilation pipeline and trust boundaries, the 6-layer acyclic workspace and ecosystem architecture, the conceptual language strata, the 31-program falsification corpus, the compositional `O(n log n)` hardware-PMU scaling and engineering discipline, and the permanent differential-oracle and independent-audit verification model.
 
 ---
 
@@ -138,8 +138,8 @@ flowchart TB
 | **Layer 4** | `zed-codegen` | Single SSA Cranelift JIT + AOT backend consuming verified typed ZIR, DWARF 5 emission, and LLD object linking. | `deny` (audited) |
 | **Layer 4** | `zed-driver` | End-to-end compilation pipeline, caching, multi-unit orchestration, and 4-way differential oracle harness. | `forbid` |
 | **Layer 4** | `zedc` | Command-line interface binary exposing all `zedc` subcommands. | `forbid` |
-| **Tooling** | `zed-benchkit` | Hardware `perf_event` retired-instruction and heap-allocation `1x` vs. `8x` scaling harness. | `deny` (audited) |
-| **Tooling** | `xtask` | Automated workspace verification: 5-layer crate DAG check, lint hygiene, format/clippy/test/doc orchestration. | `forbid` |
+| **Layer 5 (Tooling)** | `zed-benchkit` | Hardware `perf_event` retired-instruction and heap-allocation `1x` vs. `8x` scaling harness. | `deny` (audited) |
+| **Layer 5 (Tooling)** | `xtask` | Automated workspace verification: 6-layer crate DAG check, lint hygiene, format/clippy/test/doc orchestration. | `forbid` |
 
 ### Repository & Companion Ecosystem Layout
 
@@ -325,7 +325,7 @@ flowchart LR
 
 Before any change lands on the main branch, all of the following MUST pass cleanly offline:
 
-1. **Static & formal checks:** `cargo fmt --all -- --check`, `cargo run -p xtask -- check-dag` (5-layer acyclicity, zero `dylib`s, zero interior-mutability exemptions), `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`, and `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`.
+1. **Static & formal checks:** `cargo fmt --all -- --check`, `cargo run -p xtask -- check-dag` (6-layer acyclicity, zero `dylib`s, zero interior-mutability exemptions), `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`, and `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`.
 2. **Tests, coverage & executable docs:** `cargo test --workspace` with `0` failed and `0` `#[ignore]`d tests, `zedc doc --test --document-private --strict-links --dot-assign`, and `>= 95.0%` unrounded per-file `llvm-cov` coverage (regions, functions, lines) on modified production files.
 3. **Hardware-PMU `1x -> 8x` dual-metric scaling:** Pinned `zed-benchkit` and `zedc bench --require-pmu` suites under `--profile bench-test -- --test-threads=1` (`<= 9.0x` preferred, `< 10.5x` hard limit; `<= 2.0x` for `O(log n)`; `<= 1.5x` + `0 -> 0 B` for `O(1)`).
 4. **Monotonicity, 4-way oracle & binary hygiene:** Core pre-optimization canonical ZIR snapshot byte-identity, permanent 4-way (and multi-target) differential oracle parity, and standalone stripped AOT binary verification (`< 1 MB`, `0` compiler symbols, `0` RPATHs, `live_objects() == 0`).

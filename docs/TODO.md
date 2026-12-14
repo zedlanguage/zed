@@ -21,7 +21,7 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 
 ---
 
-## 2. Track 2 — C-Parity, Wavefront DP, 1–16 Core PMU Scaling & Universal PE Slim Runtime
+## 2. C-Parity, Wavefront DP, 1–16 Core PMU Scaling & Universal PE Slim Runtime
 
 - [ ] **C-parity optimization (`ZedPL/zed-benchmarks`):** Close remaining throughput and latency gaps versus GCC/Clang `-O3` C across all 8 multi-domain workloads (`fannkuch_redux`, `nbody`, `spectral_norm`, `binary_trees`, `mandelbrot`, `word_freq_hash`, `json_escape_scan`, `graph_dijkstra`) while maintaining `< 1 MB` stripped binaries, `live_objects() == 0`, and bit-identical outputs.
 - [ ] **Staged Levenshtein DP & wavefront schedules:** Lower declarative 2D DP recurrences through `S0` schedule specialization (anti-diagonal wavefront skewing, `O(min(m, n))` ring-buffer storage reuse, cache tiling, and SIMD inner lanes) to match hand-tuned C performance with 4-way differential parity.
@@ -38,7 +38,7 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 
 ---
 
-## 4. Track 3 — First-Class Bijective Maps (`K <-> V`) & Enum/Wrapper Sweeps
+## 4. First-Class Bijective Maps (`K <-> V`) & Enum/Wrapper Sweeps
 
 - [ ] **First-class bijective maps (`K <-> V` with `.inv`):**
   - Surface syntax, type checking, and static/dynamic collision safety (`#collision` or injectivity witness) for two-way maps supporting forward `m[k]` and inverse `m.inv[v]`.
@@ -47,7 +47,7 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 
 ---
 
-## 5. Track 4 — Production Web Server Stack & HttpArena Benchmarks
+## 5. Production Web Server Stack & HttpArena Benchmarks
 
 Reference: **HttpArena** — <https://http-arena.com/>
 
@@ -64,7 +64,7 @@ Build the complete production web-server stack in pure Zed + `libzed.sys.net` / 
 
 ---
 
-## 6. Track 5 — Novel Optimizer/Lowerer & Formal Machine-Code Verification
+## 6. Novel Optimizer/Lowerer & Formal Machine-Code Verification
 
 References:
 - **NoCompiler:** <https://github.com/h5i-dev/NoCompiler> (see §11.3 below)

@@ -310,7 +310,7 @@ Zed's partial evaluator obeys five strict invariants verified continuously in CI
 2. **Deterministic resource termination:** Specialization never uses wall-clock timeouts. Exceeding `StageLimits(W, M)` or the per-function clone cap (`K_spec`) deterministically residualizes the subgraph at a later stratum with identical semantics.
 3. **Hard `@cryptosafe` / `#secret` barrier ($\mathbf{H}_\infty$):** Secret-tainted values are statically forbidden from driving branches, specialization keys, code clones, `.rodata` LUT lookups, or reactive memo tables — preserving hardware constant-time execution (Intel DOIT, Arm DIT, RISC-V `Zkt`).
 4. **Trap and effect purity:** Impure capability-port operations never reorder or duplicate across stages, and fallible expressions never hoist out of potentially zero-trip loops unless proved total or guarded behind a one-shot lazy slot.
-5. **Full inspectability:** Developers and tooling can inspect pre-PE IR (`f::zir`), post-PE specialized IR (`f::residual`), and specialization decisions (`zedc explain --pe`) deterministically.
+5. **Full inspectability:** Developers and tooling can inspect pre-PE IR (`f::zir`), post-PE specialized IR (`f::residual`), lowered IR and native code (`zedc inspect --emit clif|vcode`), and active laws (`zedc inspect --relevant-laws <TARGET>`) deterministically.
 
 ---
 

@@ -98,7 +98,7 @@ Developer and agent tooling, 3-stage bootstrap, compiler workspace architecture,
 |---|---|---|
 | [VI.1](06-tooling-and-architecture/01-tooling-and-ide.md) | Tooling, CLI, LSP & Debugging | `zedc` CLI, LSP server with `↑ #atom` inlays, structured JSON Agent API, mutation testing, doc-fence checks, DWARF5 debugging |
 | [VI.2](06-tooling-and-architecture/02-self-hosting-and-bootstrap.md) | Self-Hosting & Bootstrap Architecture | 3-stage `Zed_0` bootstrap (`stage1 -> stage2 -> stage3` byte identity), diverse double-compiling (DDC), pure-Zed migration path |
-| [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) | Compiler Architecture & Verification | 5-layer 22-crate acyclic DAG, conceptual language strata, 31-program falsification corpus, 4-way differential oracle, hardware-PMU `O(n log n)` scaling discipline |
+| [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) | Compiler Architecture & Verification | 6-layer 22-crate acyclic DAG (Layers 0–4 compiler/runtime + Layer 5 tooling), conceptual language strata, 31-program falsification corpus, 4-way differential oracle, hardware-PMU `O(n log n)` scaling discipline |
 | [VI.4](06-tooling-and-architecture/04-consistency-and-invariants.md) | Cross-Cutting Consistency & Invariants | End-to-end language invariants, corner-case resolutions, cross-chapter coherence rules |
 
 ### [Part VII — References](07-references/README.md)
@@ -125,4 +125,4 @@ Developer and agent tooling, 3-stage bootstrap, compiler workspace architecture,
 3. **Explicit Failure Handling:** Loose failure atoms propagate through expressions and **MUST** be handled by explicit atom patterns (`else #atom -> fallback`, `else (#a | #b) -> fallback`, `else _ -> fallback`, or `match`). Bare `else` without a pattern + `->` is rejected (`E_SYN_BARE_ELSE`).
 4. **Strict IEEE Default, Opt-In Approximation:** Floating-point arithmetic uses strict IEEE 754 `f64`/`f32` and bit-identical canonical tree reductions by default; `@approx`, `Fixed(m, n)`, and `Quant(...)` are strictly opt-in and statically error-bound tracked.
 5. **Tractable Polynomial Verification Core:** Core domain analysis runs in deterministic polynomial time (`O(n log n)` relational core) with deterministic structural refusal instead of wall-clock timeouts.
-6. **Strictly Acyclic 5-Layer Architecture & Conservative Layering:** Every compiler dependency points strictly downward across 5 acyclic layers, and every optional verification, staging, or target stratum strictly extends the core language without reinterpreting valid core programs.
+6. **Strictly Acyclic 6-Layer Architecture & Conservative Layering:** Every workspace dependency points strictly downward across 6 acyclic layers (Layers 0–4 compiler/runtime + Layer 5 tooling), and every optional verification, staging, or target stratum strictly extends the core language without reinterpreting valid core programs.
