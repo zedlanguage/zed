@@ -155,16 +155,6 @@ pub(crate) fn try_emit_domain_div_mod<M: Module>(
             a
         }));
     }
-    if bounded_only {
-        return None;
-    }
-    if a_lo.is_some_and(|al| al >= 0) && b_lo.is_some_and(|bl| bl > 0) {
-        return Some(SsaVal::I64(if is_div {
-            fl.builder.ins().sdiv(a, b)
-        } else {
-            fl.builder.ins().srem(a, b)
-        }));
-    }
     if let Some(d) = const_i64_value(fl, b_vid)
         && let Some(cg) = fl
             .mctx
@@ -178,6 +168,16 @@ pub(crate) fn try_emit_domain_div_mod<M: Module>(
             fl.builder.ins().sdiv(a, b)
         } else {
             fl.builder.ins().iconst(types::I64, 0)
+        }));
+    }
+    if bounded_only {
+        return None;
+    }
+    if a_lo.is_some_and(|al| al >= 0) && b_lo.is_some_and(|bl| bl > 0) {
+        return Some(SsaVal::I64(if is_div {
+            fl.builder.ins().sdiv(a, b)
+        } else {
+            fl.builder.ins().srem(a, b)
         }));
     }
     None

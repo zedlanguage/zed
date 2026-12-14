@@ -237,7 +237,7 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
     if let Some(res) = crate::ssa_prim_domain::try_emit_domain_div_mod(fl, op, inputs, a, b, true) {
         return Some(res);
     }
-    if const_b.is_none_or(|d| d <= 0 || (d & (d - 1)) != 0)
+    if const_b.is_none_or(|d| d <= 0)
         && let Some(res) =
             crate::ssa_prim_domain::try_emit_domain_div_mod(fl, op, inputs, a, b, false)
     {
