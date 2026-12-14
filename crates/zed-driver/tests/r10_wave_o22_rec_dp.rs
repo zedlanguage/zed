@@ -25,14 +25,14 @@ const LOG_RATIO: f64 = 2.0;
 const RING_BYTES_RATIO: f64 = 1.5;
 
 const PARITY_1D_SRC: &str = r#"
-local fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };
-local trib(n: int) -> int =
+fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };
+trib(n: int) -> int =
     if n <= 0 { 0 } else if n <= 2 { 1 } else { trib(n - 1) + trib(n - 2) + trib(n - 3) };
-local aff(n: int) -> int =
+aff(n: int) -> int =
     if n <= 1 { n + 1 } else { 2 * aff(n - 1) + aff(n - 2) + 3 };
-local nl1d(n: int) -> int =
+nl1d(n: int) -> int =
     if n <= 1 { n + 1 } else { bitAnd(nl1d(n - 1) + nl1d(n - 2) + n, 1048575) };
-local ring1d(n: int[0..=64]) -> int {
+ring1d(n: int[0..=64]) -> int {
     f[i in 2..=n] = bitAnd(f[i - 1] + f[i - 2] + i, 1048575) with f[0] = 1, f[1] = 2;
     f[n] else #notFound -> -1
 }
@@ -40,12 +40,12 @@ main() -> int = fib(-3) + fib(0) + fib(1) + fib(2) + fib(10) + trib(9) + aff(8) 
 "#;
 
 const FIB_BIGINT_SRC: &str = r#"
-local fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };
+fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };
 main() -> int = fib(45) + fib(80) + fib(120);
 "#;
 
 const PARITY_2D_SRC: &str = r#"
-local lev_eager(i: int, j: int, a: [int], b: [int]) -> int =
+lev_eager(i: int, j: int, a: [int], b: [int]) -> int =
     if i <= 0 { j } else if j <= 0 { i } else {
         ca = a[i - 1] else #outOfBounds -> -1;
         cb = b[j - 1] else #outOfBounds -> -2;
@@ -56,7 +56,7 @@ local lev_eager(i: int, j: int, a: [int], b: [int]) -> int =
         m = if d1 < d2 { d1 } else { d2 };
         if m < d3 { m } else { d3 }
     };
-local lev_early(i: int, j: int, a: [int], b: [int]) -> int =
+lev_early(i: int, j: int, a: [int], b: [int]) -> int =
     if i <= 0 { j } else if j <= 0 { i } else {
         ca = a[i - 1] else #outOfBounds -> -1;
         cb = b[j - 1] else #outOfBounds -> -2;
@@ -68,7 +68,7 @@ local lev_early(i: int, j: int, a: [int], b: [int]) -> int =
             1 + (if m < d3 { m } else { d3 })
         }
     };
-local lcs2(i: int, j: int, a: [int], b: [int]) -> int =
+lcs2(i: int, j: int, a: [int], b: [int]) -> int =
     if i <= 0 || j <= 0 { 0 } else {
         ca = a[i - 1] else #outOfBounds -> -1;
         cb = b[j - 1] else #outOfBounds -> -2;
@@ -78,9 +78,9 @@ local lcs2(i: int, j: int, a: [int], b: [int]) -> int =
             if l1 > l2 { l1 } else { l2 }
         }
     };
-local paths2(i: int, j: int) -> int =
+paths2(i: int, j: int) -> int =
     if i <= 0 || j <= 0 { 1 } else { paths2(i - 1, j) + paths2(i, j - 1) };
-local skew2(i: int, j: int) -> int =
+skew2(i: int, j: int) -> int =
     if i <= 0 { j + 3 } else { skew2(i - 1, j) + skew2(i - 1, j + 1) };
 main() -> int = {
     a = [1, 2, 3, 2, 4, 1];
@@ -91,7 +91,7 @@ main() -> int = {
 "#;
 
 const PARITY_3D_SRC: &str = r#"
-local lcs3(i: int, j: int, k: int, a: [int], b: [int], c: [int]) -> int =
+lcs3(i: int, j: int, k: int, a: [int], b: [int], c: [int]) -> int =
     if i <= 0 || j <= 0 || k <= 0 { 0 }
     else {
         ca = a[i - 1] else #outOfBounds -> -1;
@@ -108,7 +108,7 @@ local lcs3(i: int, j: int, k: int, a: [int], b: [int], c: [int]) -> int =
         }
     };
 
-local paths3(i: int, j: int, k: int) -> int =
+paths3(i: int, j: int, k: int) -> int =
     if i <= 0 || j <= 0 || k <= 0 { 1 }
     else {
         paths3(i - 1, j, k) + paths3(i, j - 1, k) + paths3(i, j, k - 1)
