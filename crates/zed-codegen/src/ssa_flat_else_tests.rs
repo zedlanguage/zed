@@ -77,14 +77,16 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
             sym,
             &[
                 ParamSpec::new(arr_f.clone()),
-                ParamSpec::new(idx_f),
+                ParamSpec::new(idx_f.clone()),
                 ParamSpec::new(bounded(0, 10)),
+                ParamSpec::new(bounded(0, 10)),
+                ParamSpec::new(EdgeFact::typed(ZirType::Float64)),
             ],
             true,
             sp,
         )
         .expect("begin_function");
-    let (_, mk_v) = b
+    let (mk_nid, mk_v) = b
         .emit_prim(r, PrimOp::ArrayMake, &[], arr_f.clone(), sp)
         .expect("ArrayMake");
     let (_, get_v) = b
@@ -92,49 +94,56 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
         .expect("ArrayGet");
     let b_f = EdgeFact::typed(ZirType::Bool);
     let u_f = bounded(0, 100);
-    let (bit_nid, _) = b
-        .emit_prim(r, PrimOp::BitAnd, &[ps[2], ps[2]], u_f.clone(), sp)
+    let f_f = EdgeFact::typed(ZirType::Float64);
+    let (bit_nid, bit_v) = b
+        .emit_prim(r, PrimOp::BitAnd, &[ps[2], ps[3]], u_f.clone(), sp)
         .expect("BitAnd");
-    let (lt_nid, _) = b
-        .emit_prim(r, PrimOp::Lt, &[ps[2], ps[2]], b_f.clone(), sp)
+    let (lt_nid, lt_v) = b
+        .emit_prim(r, PrimOp::Lt, &[ps[2], ps[3]], b_f.clone(), sp)
         .expect("Lt");
-    let (div_nid, _) = b
-        .emit_prim(r, PrimOp::Div, &[ps[2], ps[2]], u_f.clone(), sp)
+    let (fadd_nid, fadd_v) = b
+        .emit_prim(r, PrimOp::Add, &[ps[4], ps[4]], f_f, sp)
+        .expect("FAdd");
+    let (div_nid, div_v) = b
+        .emit_prim(r, PrimOp::Div, &[ps[2], ps[3]], u_f.clone(), sp)
         .expect("Div");
-    let (box_in_nid, _) = b
+    let (box_in_nid, box_in_v) = b
         .emit_prim(r, PrimOp::Lt, &[ps[1], ps[1]], b_f.clone(), sp)
         .expect("BoxedLt");
+    let (box_const_nid, box_const_v) = b
+        .emit_const(r, ConstVal::Int(Int::from(7)), idx_f, sp)
+        .expect("BoxConst");
     let (long_br, _) = b
         .create_region(RegionKind::GammaBranch, &[ParamSpec::new(u_f.clone())])
         .expect("long_br");
     let (lp_nid, lp_v) = b.emit_load_param(long_br, 0, u_f.clone(), sp).expect("lp");
     let (_, s1) = b
-        .emit_prim(long_br, PrimOp::BitAnd, &[lp_v, lp_v], u_f.clone(), sp)
+        .emit_prim(long_br, PrimOp::BitAnd, &[lp_v, ps[3]], u_f.clone(), sp)
         .expect("s1");
     let (_, s2) = b
-        .emit_prim(long_br, PrimOp::BitOr, &[s1, lp_v], u_f.clone(), sp)
+        .emit_prim(long_br, PrimOp::BitOr, &[s1, ps[2]], u_f.clone(), sp)
         .expect("s2");
     let (_, s3) = b
-        .emit_prim(long_br, PrimOp::BitXor, &[s2, lp_v], u_f.clone(), sp)
+        .emit_prim(long_br, PrimOp::BitXor, &[s2, ps[3]], u_f.clone(), sp)
         .expect("s3");
     let (_, s4) = b
         .emit_prim(long_br, PrimOp::BitAnd, &[s3, lp_v], u_f.clone(), sp)
         .expect("s4");
     b.set_region_results(long_br, &[s4]).expect("long_br res");
-    let (short_br, _) = b
+    let (impure_br, _) = b
         .create_region(RegionKind::GammaBranch, &[ParamSpec::new(u_f.clone())])
-        .expect("short_br");
-    b.set_region_results(short_br, &[ps[2]])
-        .expect("short_br res");
-    let (_, btrue) = b
-        .emit_const(r, ConstVal::Bool(true), b_f, sp)
-        .expect("btrue");
-    let _ = b
+        .expect("impure_br");
+    let (_, bad_br_v) = b
+        .emit_prim(impure_br, PrimOp::Div, &[ps[2], ps[3]], u_f.clone(), sp)
+        .expect("bad_br");
+    b.set_region_results(impure_br, &[bad_br_v])
+        .expect("impure_br res");
+    let (gamma_nid, gamma_vs) = b
         .emit_gamma(
             r,
-            btrue,
+            lt_v,
             &[ps[2]],
-            &[long_br, short_br],
+            &[long_br, impure_br],
             std::slice::from_ref(&u_f),
             sp,
         )
@@ -153,7 +162,7 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
         .expect("empty_eh");
     b.set_region_results(empty_eh, &[ps[0]])
         .expect("empty_eh res");
-    let _ = b
+    let (_, empty_else_vs) = b
         .emit_else_handle(
             r,
             empty_eb,
@@ -164,7 +173,100 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
             sp,
         )
         .expect("empty_else");
-    b.set_region_results(r, &[ps[0]]).expect("results");
+    let (bad_tail_eb, _) = b
+        .create_region(RegionKind::ElseBody, &[])
+        .expect("bad_tail_eb");
+    let (_, bt_v) = b
+        .emit_prim(
+            bad_tail_eb,
+            PrimOp::BitAnd,
+            &[ps[2], ps[3]],
+            u_f.clone(),
+            sp,
+        )
+        .expect("bt_v");
+    b.set_region_results(bad_tail_eb, &[bt_v])
+        .expect("bad_tail_eb res");
+    let (bad_tail_eh, _) = b
+        .create_region(
+            RegionKind::ElseHandler,
+            &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(None)))],
+        )
+        .expect("bad_tail_eh");
+    b.set_region_results(bad_tail_eh, &[ps[2]])
+        .expect("bad_tail_eh res");
+    let (_, bt_else_vs) = b
+        .emit_else_handle(
+            r,
+            bad_tail_eb,
+            &[],
+            Some(bad_tail_eh),
+            &[],
+            std::slice::from_ref(&u_f),
+            sp,
+        )
+        .expect("bt_else");
+    let (impure_pref_eb, _) = b
+        .create_region(RegionKind::ElseBody, &[])
+        .expect("impure_pref_eb");
+    let (_, ip_div) = b
+        .emit_prim(
+            impure_pref_eb,
+            PrimOp::Div,
+            &[ps[2], ps[3]],
+            u_f.clone(),
+            sp,
+        )
+        .expect("ip_div");
+    let (_, ip_get) = b
+        .emit_prim(
+            impure_pref_eb,
+            PrimOp::ArrayGet,
+            &[ps[0], ip_div],
+            u_f.clone(),
+            sp,
+        )
+        .expect("ip_get");
+    b.set_region_results(impure_pref_eb, &[ip_get])
+        .expect("impure_pref_eb res");
+    let (impure_pref_eh, _) = b
+        .create_region(
+            RegionKind::ElseHandler,
+            &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(None)))],
+        )
+        .expect("impure_pref_eh");
+    b.set_region_results(impure_pref_eh, &[ps[2]])
+        .expect("impure_pref_eh res");
+    let (_, ip_else_vs) = b
+        .emit_else_handle(
+            r,
+            impure_pref_eb,
+            &[],
+            Some(impure_pref_eh),
+            &[],
+            std::slice::from_ref(&u_f),
+            sp,
+        )
+        .expect("ip_else");
+    b.set_region_results(
+        r,
+        &[
+            ps[0],
+            mk_v,
+            get_v,
+            bit_v,
+            lt_v,
+            fadd_v,
+            div_v,
+            box_in_v,
+            box_const_v,
+            gamma_vs[0],
+            empty_else_vs[0],
+            bt_else_vs[0],
+            ip_else_vs[0],
+        ],
+    )
+    .expect("results");
 
     let m = b.finish();
     let rc = plan_module_rc(&m).expect("rc");
@@ -182,14 +284,22 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
     assert!(!is_guaranteed_heap_array(&opt, &m, mk_v));
     assert!(is_guaranteed_heap_array(&opt, &m, get_v));
     assert!(!is_pure_unboxed_prefix_node(actx, NodeId(9999)));
+    assert!(!is_pure_unboxed_prefix_node(actx, mk_nid));
     assert!(is_pure_unboxed_prefix_node(actx, bit_nid));
     assert!(is_pure_unboxed_prefix_node(actx, lt_nid));
+    assert!(is_pure_unboxed_prefix_node(actx, fadd_nid));
     assert!(!is_pure_unboxed_prefix_node(actx, div_nid));
     assert!(!is_pure_unboxed_prefix_node(actx, box_in_nid));
+    assert!(!is_pure_unboxed_prefix_node(actx, box_const_nid));
+    assert!(!is_pure_unboxed_prefix_node(actx, gamma_nid));
     assert!(is_pure_unboxed_prefix_node(actx, lp_nid));
     assert!(trivial_select_branch_result(actx, long_br).is_none());
+    assert!(trivial_select_branch_result(actx, impure_br).is_none());
+    assert!(trivial_select_branch_result(actx, r).is_none());
     assert!(find_flat_body_tail_node(actx, RegionId(9999), &[]).is_none());
     assert!(find_flat_body_tail_node(actx, empty_eb, &[ps[0]]).is_none());
+    assert!(find_flat_body_tail_node(actx, bad_tail_eb, &[bt_v]).is_none());
+    assert!(find_flat_body_tail_node(actx, impure_pref_eb, &[ip_get]).is_none());
     assert!(find_flat_body_tail_node(actx, r, &[ps[0], ps[1]]).is_none());
     assert!(trivial_select_branch_result(actx, RegionId(9999)).is_none());
 }
