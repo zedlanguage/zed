@@ -296,24 +296,23 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
         .expect("else handler region");
     let lbody0 = m_def.funcs.get(FuncId(0)).unwrap().body;
     for &nid in &m_def.regions.get(lbody0).unwrap().nodes.clone() {
-        if let Some(n) = m_def.nodes.get_mut(nid) {
-            if let NodeKind::ElseHandle {
+        if let Some(n) = m_def.nodes.get_mut(nid)
+            && let NodeKind::ElseHandle {
                 ref mut default_arm,
                 ..
             } = n.kind
-            {
-                *default_arm = Some(dreg);
-            }
+        {
+            *default_arm = Some(dreg);
         }
     }
     assert!(leaf_inline_cost(&m_def, FuncId(0)).is_some());
     let _ = inline_small_leaf_calls(&mut m_def);
     let lbody = m3.funcs.get(FuncId(0)).unwrap().body;
     for &nid in &m3.regions.get(lbody).unwrap().nodes.clone() {
-        if let Some(n) = m3.nodes.get_mut(nid) {
-            if let NodeKind::ElseHandle { ref mut body, .. } = n.kind {
-                *body = RegionId(999);
-            }
+        if let Some(n) = m3.nodes.get_mut(nid)
+            && let NodeKind::ElseHandle { ref mut body, .. } = n.kind
+        {
+            *body = RegionId(999);
         }
     }
     assert!(leaf_inline_cost(&m3, FuncId(0)).is_none());
