@@ -21,39 +21,39 @@ struct BuildOpts {
 render_version_banner() -> Utf8String = "zed-stage1 0.1.0 (pure-zed x86_64-linux-elf64)\n";
 
 /// Canonicalizes a target triple or short alias into a supported canonical triple, or `""` if unsupported.
-canonicalize_target(raw: Utf8String) -> Utf8String = if raw == "x86_64-unknown-linux-gnu"
-  || raw == "x86_64-linux"
-  || raw == "linux-x86_64"
-  || raw == "linux-x64"
-  || raw == "cpu" { "x86_64-unknown-linux-gnu" } else if raw == "x86_64-unknown-linux-musl" {
-  "x86_64-unknown-linux-musl"
-} else if raw == "aarch64-unknown-linux-gnu"
-  || raw == "aarch64-linux"
-  || raw == "linux-aarch64"
-  || raw == "linux-arm64"
-  || raw == "arm64-linux" { "aarch64-unknown-linux-gnu" } else if raw == "aarch64-unknown-linux-musl" {
-  "aarch64-unknown-linux-musl"
-} else if raw == "x86_64-apple-darwin"
-  || raw == "x86_64-macos"
-  || raw == "macos-x86_64"
-  || raw == "macos-x64" { "x86_64-apple-darwin" } else if raw == "aarch64-apple-darwin"
-  || raw == "aarch64-macos"
-  || raw == "macos-aarch64"
-  || raw == "macos-arm64"
-  || raw == "arm64-macos"
-  || raw == "arm64-apple-darwin" { "aarch64-apple-darwin" } else if raw == "x86_64-pc-windows-msvc"
-  || raw == "x86_64-pc-windows-gnu"
-  || raw == "x86_64-windows"
-  || raw == "windows-x86_64"
-  || raw == "windows-x64" { "x86_64-pc-windows-msvc" } else if raw == "aarch64-pc-windows-msvc"
-  || raw == "aarch64-windows"
-  || raw == "windows-aarch64"
-  || raw == "windows-arm64"
-  || raw == "arm64-windows" { "aarch64-pc-windows-msvc" } else if raw == "wasm32-unknown-unknown"
-  || raw == "wasm32-wasi"
-  || raw == "wasm32-wasip1"
-  || raw == "wasi"
-  || raw == "wasm" { "wasm32-unknown-unknown" } else { "" };
+canonicalize_target(raw: Utf8String) -> Utf8String = match raw {
+  ("x86_64-unknown-linux-gnu"
+  | "x86_64-linux"
+  | "linux-x86_64"
+  | "linux-x64"
+  | "cpu") -> "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl" -> "x86_64-unknown-linux-musl",
+  ("aarch64-unknown-linux-gnu"
+  | "aarch64-linux"
+  | "linux-aarch64"
+  | "linux-arm64"
+  | "arm64-linux") -> "aarch64-unknown-linux-gnu",
+  "aarch64-unknown-linux-musl" -> "aarch64-unknown-linux-musl",
+  ("x86_64-apple-darwin" | "x86_64-macos" | "macos-x86_64" | "macos-x64") -> "x86_64-apple-darwin",
+  ("aarch64-apple-darwin"
+  | "aarch64-macos"
+  | "macos-aarch64"
+  | "macos-arm64"
+  | "arm64-macos"
+  | "arm64-apple-darwin") -> "aarch64-apple-darwin",
+  ("x86_64-pc-windows-msvc"
+  | "x86_64-pc-windows-gnu"
+  | "x86_64-windows"
+  | "windows-x86_64"
+  | "windows-x64") -> "x86_64-pc-windows-msvc",
+  ("aarch64-pc-windows-msvc"
+  | "aarch64-windows"
+  | "windows-aarch64"
+  | "windows-arm64"
+  | "arm64-windows") -> "aarch64-pc-windows-msvc",
+  ("wasm32-unknown-unknown" | "wasm32-wasi" | "wasm32-wasip1" | "wasi" | "wasm") -> "wasm32-unknown-unknown",
+  _ -> "",
+};
 
 /// Returns `true` iff [triple] is a supported `v0.0.1` target triple or documented alias.
 is_supported_target(triple: Utf8String) -> bool = canonicalize_target(triple) != "";
@@ -181,10 +181,10 @@ parse_fmt_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String)
     initial .err = "";
     while i < args.len && err == "";
     tok = args[i] else #outOfBounds -> "";
-    if tok == "--check" {
-      chk' = true;
-      i' = i + 1;
-    } else if tok == "--dot-assign" {
+    if tok == "--check" || tok == "--dot-assign" {
+      if tok == "--check" {
+        chk' = true;
+      };
       i' = i + 1;
     } else if is_flag(tok) {
       err' = "unknown fmt flag: " ++ tok;
@@ -201,21 +201,20 @@ parse_fmt_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String)
 }
 
 /// Returns `true` iff [tok] is a boolean flag accepted by `test`, `run`, or `bench`.
-local is_single_src_bool_flag(cmd: Utf8String, tok: Utf8String) -> bool = tok == "--no-cache"
-  || tok == "--dot-assign"
-  || tok == "--deny-warnings"
-  || tok == "--json"
-  || cmd == "test" && (tok == "--replay-only" || tok == "--mutate" || tok == "--black-box")
-  || cmd == "bench" && tok == "--require-pmu"
-  || cmd == "run"
-    && (tok == "--single-core"
-      || tok == "--no-threads"
-      || tok == "--freestanding"
-      || tok == "--interp"
-      || tok == "--diff-interp"
-      || tok == "--no-proof-opts"
-      || tok == "--verify-pins"
-      || tok == "--debug-nan-origin");
+local is_single_src_bool_flag(cmd: Utf8String, tok: Utf8String) -> bool = match tok {
+  ("--no-cache" | "--dot-assign" | "--deny-warnings" | "--json") -> true,
+  ("--replay-only" | "--mutate" | "--black-box") -> cmd == "test",
+  "--require-pmu" -> cmd == "bench",
+  ("--single-core"
+  | "--no-threads"
+  | "--freestanding"
+  | "--interp"
+  | "--diff-interp"
+  | "--no-proof-opts"
+  | "--verify-pins"
+  | "--debug-nan-origin") -> cmd == "run",
+  _ -> false,
+};
 
 /// Parses `test`, `run`, or `bench` arguments returning the single input `.zed` path.
 parse_single_source_args(args: [Utf8String], cmd: Utf8String) -> Utf8String | #usageErr(Utf8String) {
@@ -444,18 +443,11 @@ local bytes_contain_ascii(hay: [int[0..=255]], needle: Utf8String) -> bool {
       while i < limit && !found;
       hb = hay[i] else #outOfBounds -> -1;
       if hb == first {
-        matched = loop j {
+        found' = loop j {
           initial .ok = true;
           while j < nlen && ok;
-          h2 = hay[i + j] else #outOfBounds -> -1;
-          n2 = needle.byte_at(j) else #outOfBounds -> -2;
-          if h2 != n2 {
-            ok' = false;
-          };
+          ok' = (hay[i + j] else #outOfBounds -> -1) == (needle.byte_at(j) else #outOfBounds -> -2);
         }.ok;
-        if matched {
-          found' = true;
-        };
       };
     }.found
   }
