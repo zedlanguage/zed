@@ -261,7 +261,7 @@ mod dag_hash_defensive_tests {
         let mut heap = RtHeap::new();
         let unit = Word::unit();
         let bad = Word {
-            tag: 99,
+            tag: crate::word::tag::HEAP_PTR,
             payload: 0,
         };
         assert_eq!(heap.try_hash_inline_or_leaf_fast(bad), None);
