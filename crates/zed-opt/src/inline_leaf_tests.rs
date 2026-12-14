@@ -409,7 +409,8 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
     let lb_gm = m_gm.funcs.get(lf_gm).unwrap().body;
     let br_start = m_gm.region_pool.len() as u32;
     m_gm.region_pool.push(lb_gm);
-    let gnid = m_gm.nodes.push(zed_zir::ZirNode {
+    let gnid = m_gm.nodes.push(zed_zir::Node {
+        region: lb_gm,
         kind: NodeKind::Gamma {
             branches: zed_zir::IdSpan {
                 start: br_start,
@@ -418,7 +419,6 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
         },
         inputs: zed_zir::IdSpan { start: 0, len: 0 },
         outputs: zed_zir::IdSpan { start: 0, len: 0 },
-        span: sp(),
     });
     m_gm.regions.get_mut(lb_gm).unwrap().nodes.push(gnid);
     // Cyclic Gamma hits MAX_LEAF_INLINE_NODES after traversing NodeKind::Gamma branch!
