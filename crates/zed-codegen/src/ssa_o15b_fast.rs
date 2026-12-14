@@ -54,8 +54,7 @@ pub(crate) fn emit_tuple_get_borrowed<M: cranelift_module::Module>(
         .node_outputs(nid)
         .and_then(|o| o.first())
         .is_some_and(|v| fl.mctx.ext.o15b.borrowed_tuple_gets.contains(v));
-    let res =
-        crate::ssa_niche_pair::emit_tuple_get_or_niched(fl, inputs, idx, out_repr, dismantle);
+    let res = crate::ssa_niche_pair::emit_tuple_get_or_niched(fl, inputs, idx, out_repr, dismantle);
     fl.mctx.ext.o15b.active_borrowed_tuple_get = false;
     res
 }
@@ -372,8 +371,10 @@ fn record_rc_ops(
 /// Returns `true` iff `reprs` is a single boxed word plus zero or more trailing zero-register
 /// `UnboxedUnit` phantom state tokens.
 pub(crate) fn is_single_boxed_word_return(reprs: &[ValRepr]) -> bool {
-    reprs.first() == Some(&ValRepr::BoxedWord)
-        && reprs[1..].iter().all(|&r| r == ValRepr::UnboxedUnit)
+    matches!(
+        reprs.first(),
+        Some(ValRepr::BoxedWord | ValRepr::NichedPtr(_))
+    ) && reprs[1..].iter().all(|&r| r == ValRepr::UnboxedUnit)
 }
 
 pub(crate) const fn is_compound_node(kind: zed_zir::NodeKind) -> bool {

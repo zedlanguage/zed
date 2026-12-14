@@ -1,6 +1,8 @@
 //! Integration coverage tests for Wave O15-B shallow 2-tuple fast drop and recycling.
 
-use zed_rt::{OwnedWord, RtError, RtHeap, Word};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zed_rt::{ObjTag, OwnedWord, RcHeader, RtError, RtHeap, Word, tag};
 
 #[test]
 fn shallow_tuple2_fast_drop_covers_scalar_shared_same_and_unique_children()
@@ -71,6 +73,37 @@ fn shallow_tuple2_fast_drop_covers_all_fallback_and_atomic_branches() -> Result<
         heap.dec_rc(at1)?;
         heap.dec_rc(a)?;
         heap.dec_rc(b)?;
+
+        // Cover `release_reused_child` shared-child skip (`rc > 1`) & acyclic-leaf free (`Bytes`).
+        let shared_c = heap.alloc_tuple(&[Word::int(42)])?;
+        let t_re1 = heap.alloc_tuple(&[shared_c])?;
+        let ap1 = heap.atom_payload_or_reuse(t_re1, 7, Word::int(1))?;
+        heap.dec_rc(ap1)?;
+        heap.dec_rc(shared_c)?;
+
+        let leaf_bytes = heap.alloc_bytes(&[9u8; 32])?;
+        let t_re2 = heap.alloc_tuple(&[leaf_bytes])?;
+        heap.dec_rc(leaf_bytes)?;
+        let ap2 = heap.atom_payload_or_reuse(t_re2, 8, Word::int(2))?;
+        heap.dec_rc(ap2)?;
+
+        // Cover `drain_local_dead_links` when an error occurs after a same-kind dead child is queued.
+        let bad_hdr = Box::new(RcHeader {
+            refcount: AtomicU64::new(1),
+            tag: ObjTag::Tuple,
+            aux: 0,
+            flags: 0,
+            len: 0,
+            cap: 0,
+            reserved: 0,
+        });
+        let bad_w = Word::from_raw_parts(tag::HEAP_PTR, (&*bad_hdr as *const RcHeader) as u64);
+        let live_child = heap.alloc_tuple(&[Word::int(11)])?;
+        let outer = heap.alloc_tuple(&[live_child, bad_w])?;
+        heap.dec_rc(live_child)?;
+        bad_hdr.refcount.store(0, Ordering::Relaxed);
+        assert!(matches!(heap.dec_rc(outer), Err(RtError::RefCount { .. })));
+
         assert_eq!(heap.live_objects(), 0);
     }
     Ok(())
