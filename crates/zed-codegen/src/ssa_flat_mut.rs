@@ -28,7 +28,7 @@ const REC_VAL_PAY_OFF: i32 = 40;
 const NON_ATOMIC_RC_LIMIT: i64 = i64::MAX - 1;
 const LARGE_MODULE_INLINE_CAP: usize = 64;
 
-fn prefer_inline_fast_path<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
+pub(crate) fn prefer_inline_fast_path<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
     fl.mctx.zir.funcs.len() <= LARGE_MODULE_INLINE_CAP
 }
 

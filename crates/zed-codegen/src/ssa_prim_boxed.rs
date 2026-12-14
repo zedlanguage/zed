@@ -94,6 +94,9 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
     rhs: SsaVal,
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
+    if !crate::ssa_flat_mut::prefer_inline_fast_path(fl) {
+        return None;
+    }
     let args = BoxedIntArgs::from_ssa(lhs, rhs)?;
     if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul) {
         return emit_boxed_int_arith(fl, op, args);

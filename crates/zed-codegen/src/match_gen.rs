@@ -143,9 +143,14 @@ fn emit_br_table(
 
 /// Attempts to collapse a right-nested 2-way `Gamma` decision chain into a
 /// single multi-way `br_table` / balanced binary-split switch preserving RC.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lowers collapsed Gamma switch chains with forwarded region parameters and tail context"
+)]
 pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sel_vid: ValueId,
+    fwd_vids: &[ValueId],
     else0: RegionId,
     then0: RegionId,
     outputs: &[ValueId],
@@ -159,7 +164,8 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
         val_uses: &fl.mctx.val_uses,
         val_map: &fl.val_map,
     };
-    let Some(plan) = collect_switch_chain(&actx, sel_vid, else0, then0, outputs.len()) else {
+    let Some(plan) = collect_switch_chain(&actx, sel_vid, fwd_vids, else0, then0, outputs.len())
+    else {
         return Ok(None);
     };
     if let Some(lut_out) = lut::try_emit_rodata_lut(fl, &plan, out_reprs)? {
@@ -192,6 +198,7 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
             fl,
             blk,
             arm.then_rid,
+            &arm.fwd_vids,
             &arm.prefix_rc,
             &arm.suffix_rc,
             &mut merge_blk,
@@ -204,6 +211,7 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
         fl,
         default_blk,
         plan.default_rid,
+        &plan.default_fwd_vids,
         &plan.default_prefix_rc,
         &plan.default_suffix_rc,
         &mut merge_blk,
@@ -226,6 +234,7 @@ fn emit_switch_arm_block<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     blk: Block,
     rid: RegionId,
+    fwd_vids: &[ValueId],
     prefix_rc: &[zed_zir::RcOp],
     suffix_rc: &[zed_zir::RcOp],
     merge_blk: &mut Option<Block>,
@@ -237,7 +246,8 @@ fn emit_switch_arm_block<M: Module>(
     fl.rc_ledger.push_scope();
     fl.rc_ledger.apply_rc_ops(fl.mctx.rc, rid, prefix_rc);
     emit_rc_ops(fl, rid, prefix_rc, None);
-    bind_region_params(fl, rid, &[]);
+    let fwd_vals = fl.vals(fwd_vids);
+    bind_region_params(fl, rid, &fwd_vals);
     if in_tail {
         push_tail_cleanup(fl, suffix_rc, &[]);
     }
@@ -378,8 +388,9 @@ pub fn analyze_module_switch_plans(
             let ins = zir.node_inputs(nid).unwrap_or(&[]);
             let outs = zir.node_outputs(nid).unwrap_or(&[]);
             if brs.len() == 2
-                && ins.len() == 1
-                && let Some(plan) = collect_switch_chain(&ctx, ins[0], brs[0], brs[1], outs.len())
+                && !ins.is_empty()
+                && let Some(plan) =
+                    collect_switch_chain(&ctx, ins[0], &ins[1..], brs[0], brs[1], outs.len())
             {
                 out.push(SwitchPlanSummary {
                     arm_count: plan.arms.len(),

@@ -324,10 +324,12 @@ fn flat_vec_header_licm_hoists_tag_and_len_out_of_theta_loop() -> TestRes {
     // Pre-while guard `0 + 1 < xs.len`, Wave O8 theta_licm hoisted `xs.len`, and preheader LICM
     // load `xs` header at most 3 times total in the preheader, with ZERO header loads inside the loop!
     let xs_tag_loads = dot.clif.matches("uload8.i64 notrap aligned v2+8").count();
-    let xs_len_loads = dot.clif.matches("uload32.i64").count();
+    let xs_len_loads = dot.clif.matches("uload32.i64 notrap aligned v2+12").count();
     let loop_body = dot.clif.split("block20(").nth(1).unwrap_or(&dot.clif);
     let loop_tag_loads = loop_body.matches("uload8.i64 notrap aligned v2+8").count();
-    let loop_len_loads = loop_body.matches("uload32.i64").count();
+    let loop_len_loads = loop_body
+        .matches("uload32.i64 notrap aligned v2+12")
+        .count();
     assert!(
         loop_tag_loads == 0 && loop_len_loads == 0 && xs_tag_loads <= 3 && xs_len_loads <= 3,
         "expected 0 in-loop and <=3 preheader FlatI64 loads, got loop=({loop_tag_loads},{loop_len_loads}) total=({xs_tag_loads},{xs_len_loads})\n{}",

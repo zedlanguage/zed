@@ -260,6 +260,24 @@ pub(crate) fn try_emit_i64_const_rhs<M: Module>(
     }
 }
 
+/// Fast path when `rhs` is unboxed `I64` and `lhs` is a compile-time `i64`
+/// constant (even if `lhs` itself was lowered as a boxed `Word`).
+pub(crate) fn try_emit_i64_const_lhs<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    inputs: &[ValueId],
+    b: Value,
+    elide_overflow: bool,
+) -> Option<SsaVal> {
+    if !elide_overflow || !matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul) {
+        return None;
+    }
+    let lhs_vid = *inputs.first()?;
+    let c = resolve_const_i64(fl, lhs_vid)?;
+    let a = fl.builder.ins().iconst(types::I64, c);
+    emit_fast_i64_arith(fl, op, inputs, a, b).map(SsaVal::I64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::compute_euclid_magic;

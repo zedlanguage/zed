@@ -22,7 +22,8 @@ use crate::ssa_coll::{
     unbox_owned_word,
 };
 use crate::ssa_fast_div::{
-    emit_fast_i64_arith, resolve_const_i64, resolve_nonneg_i64, try_emit_i64_const_rhs,
+    emit_fast_i64_arith, resolve_const_i64, resolve_nonneg_i64, try_emit_i64_const_lhs,
+    try_emit_i64_const_rhs,
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
@@ -385,16 +386,12 @@ fn try_emit_unboxed_fast_path<M: Module>(
         }
         [SsaVal::I64(a), _] => try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow),
         [SsaVal::Word(_, _), SsaVal::I64(b)] => {
-            let comm = matches!(op, PrimOp::Add | PrimOp::Mul)
-                .then(|| {
-                    try_emit_i64_const_rhs(fl, op, &[inputs[1], inputs[0]], *b, opt.elide_overflow)
-                })
-                .flatten();
-            comm.or_else(|| {
+            try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow).or_else(|| {
                 allow_boxed_int
                     .then(|| try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr))?
             })
         }
+        [_, SsaVal::I64(b)] => try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow),
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F32),
         [SsaVal::F64(a), SsaVal::F64(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F64),
         [SsaVal::Bool(a), SsaVal::Bool(b)] => try_fast_bool_binop(fl, op, inputs, *a, *b),
@@ -441,18 +438,6 @@ fn try_fast_i64_binop<M: Module>(
     }
 }
 
-fn float_cmp_cc(op: PrimOp) -> Option<FloatCC> {
-    match op {
-        PrimOp::Eq => Some(FloatCC::Equal),
-        PrimOp::Ne => Some(FloatCC::NotEqual),
-        PrimOp::Lt => Some(FloatCC::LessThan),
-        PrimOp::Le => Some(FloatCC::LessThanOrEqual),
-        PrimOp::Gt => Some(FloatCC::GreaterThan),
-        PrimOp::Ge => Some(FloatCC::GreaterThanOrEqual),
-        _ => None,
-    }
-}
-
 fn try_fast_float_binop<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -460,15 +445,20 @@ fn try_fast_float_binop<M: Module>(
     b: Value,
     wrap: fn(Value) -> SsaVal,
 ) -> Option<SsaVal> {
-    let ins = fl.builder.ins();
-    let raw = match op {
-        PrimOp::Add => ins.fadd(a, b),
-        PrimOp::Sub => ins.fsub(a, b),
-        PrimOp::Mul => ins.fmul(a, b),
-        PrimOp::Div => ins.fdiv(a, b),
-        _ => return Some(SsaVal::Bool(ins.fcmp(float_cmp_cc(op)?, a, b))),
+    let cc = match op {
+        PrimOp::Add => return Some(wrap(fl.builder.ins().fadd(a, b))),
+        PrimOp::Sub => return Some(wrap(fl.builder.ins().fsub(a, b))),
+        PrimOp::Mul => return Some(wrap(fl.builder.ins().fmul(a, b))),
+        PrimOp::Div => return Some(wrap(fl.builder.ins().fdiv(a, b))),
+        PrimOp::Eq => FloatCC::Equal,
+        PrimOp::Ne => FloatCC::NotEqual,
+        PrimOp::Lt => FloatCC::LessThan,
+        PrimOp::Le => FloatCC::LessThanOrEqual,
+        PrimOp::Gt => FloatCC::GreaterThan,
+        PrimOp::Ge => FloatCC::GreaterThanOrEqual,
+        _ => return None,
     };
-    Some(wrap(raw))
+    Some(SsaVal::Bool(fl.builder.ins().fcmp(cc, a, b)))
 }
 
 fn try_fast_bool_binop<M: Module>(

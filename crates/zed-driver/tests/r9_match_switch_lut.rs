@@ -359,7 +359,7 @@ fn build_fuel_lut_rc_zir() -> Result<(ZirModule, ModuleRcPlan, FuncId), Box<dyn 
         sp,
     )?;
     mb.set_entry(fid);
-    let (_, owned_b) = mb.emit_const(root, ConstVal::Bytes(vec![1, 2, 3, 4]), byf, sp)?;
+    let (_, owned_b) = mb.emit_const(root, ConstVal::Bytes(vec![1; 32]), byf, sp)?;
     let (mut cur, mut pend, mut leaves) = (root, Vec::new(), Vec::new());
     for k in 0..4_i64 {
         let (_, ck) = mb.emit_const(cur, ConstVal::Int(Int::from(k)), sf.clone(), sp)?;

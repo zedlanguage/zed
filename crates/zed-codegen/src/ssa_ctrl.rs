@@ -85,9 +85,8 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
     }
 
     if br_ids.len() == 2
-        && fwd_vids.is_empty()
         && let Some(res) = crate::match_gen::try_emit_gamma_switch_chain(
-            fl, sel_vid, br_ids[0], br_ids[1], outputs, &out_reprs, in_tail,
+            fl, sel_vid, fwd_vids, br_ids[0], br_ids[1], outputs, &out_reprs, in_tail,
         )?
     {
         return Ok(res);
