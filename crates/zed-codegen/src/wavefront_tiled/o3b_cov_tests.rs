@@ -456,18 +456,13 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
         static_dims: None,
     };
     let jit_zero = compile_wavefront_tiled_2d_jit(&plan_zero, OptLevel::Speed).expect("jit0");
-    let mut g0 = [0i64; 1];
-    assert!(
-        jit_zero
-            .run_edit_distance(0, 0, &mut g0, 1, &[], &[])
-            .is_err()
-    );
+    assert!(exec_wavefront_tiled_edit_jit(&jit_zero, &[], &[], 0).is_err());
     // Cover non-hyperplane ddg_rank + duplicate/invalid region & node IDs in `find_first_nested_theta`.
     let mut m_edge = m_hyp2;
     m_edge.ddg_ranks.push(zed_zir::ValueDdgRank {
         value: inner_outs[0],
         version_rank: zed_zir::VersionRank::new(0, 3),
-        edge_rank: zed_zir::DdgEdgeRank::Tier1Parallel,
+        edge_rank: zed_zir::DdgEdgeRank::Tier1Static,
         source: None,
     });
     if let Some(reg) = m_edge.regions.get_mut(zed_zir::RegionId(0)) {
