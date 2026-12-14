@@ -35,7 +35,7 @@ Every rounding operation in Zed — float casts (`f32(x)`), decimal literal pars
 | `-2.5` | `-2` | `-3` | `-3` | `-2` | `-2` | `-3` |
 | `2.4` | `2` | `2` | `2` | `3` | `2` | `3` |
 
-On a float carrier whose domain does not exclude NaN or infinities, converting to `int` returns `int | #NaN | #overflow`.
+On a float carrier whose domain does not exclude NaN or infinities, converting to `int` returns `int | #notFinite`.
 
 ### 2.3 Decimal-Place Rounding (`places: k`)
 

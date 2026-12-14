@@ -162,7 +162,7 @@ Type expressions follow their own precedence ladder (`syntax.peg:334-411`), tigh
 | Tier | PEG Rule | Forms | Assoc / Rules |
 |---:|---|---|---|
 | **1** | `TypePrimary` | `Path`, `Path(args)`, `#a`, `#a(args)`, `#a(..)`, `#_`, `[T]`, `[T; dims]`, `()`, `(T, U)`, `(..)`, `{ f: T }`, `{..}`, `(x: T)`, `(T)`, literal/product types (`2^32`, `-1`), `_`, `?` | `TypeApply` uses parentheses (`Set(T)`, `Stream(T)`), never angle brackets. `SetType` (`{1, 2}`) is retired; write `1 \| 2` or `Set(T)`. |
-| **2** | `TypePostfix` | `T[lo..<hi]`, `T[lo..=hi]`, `T[lo..]`, `T[r1, r2, ...]`, `T matching grammar { ... }` | Left. Bounds may be `_` (open) or `Additive` expressions; multi-interval sets such as `int[0..<32, 92, 127, 128..=159]` work in both type position and `is` / `is not` tests. |
+| **2** | `TypePostfix` | `T[lo..<hi]`, `T[lo..=hi]`, `T[lo..]`, `T[r1, r2, ...]`, `T matching grammar { ... }` | Left. Bounds may be `_` (open) or `Additive` expressions; singleton literals (`42`, `"a"`, `true`) parse at `TypePrimary` (with `int[42..=42]` as the normalized singleton interval), while bracketed single-point/multi-interval refinements (`int[0..<32, 92, 127, 128..=159]`, `f64[finite]`) parse at `TypePostfix` and work in both type position and `is` / `is not` tests. |
 | **3** | `TypeNot` | `!T` | Right (prefix complement). |
 | **4** | `TypeAnd` | `T & U` | Left (intersection). |
 | **5** | `TypeOr` / `TypeDiff` | `T \| U`, `T \ U` | Left. Difference `\` takes only `TypeNot`-level operands and **MUST NOT** mix unparenthesized with `\|` or `&` (write `(A \| B) \ C`). |

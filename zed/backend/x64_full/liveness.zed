@@ -5,9 +5,12 @@
 
 import bytes_util.{fill_ints, gi, si};
 
+import isa_tiers.{FEAT_AVX, FEAT_FMA, isa_has_features};
+
 import ir.{
   IR_BLOCK_PARAM,
   IR_BR_IF,
+  IR_FMA,
   IR_JMP,
   IR_PARAM,
   IrFunc,
@@ -213,7 +216,8 @@ compute_liveness(fn: IrFunc, vblk: [int]) -> LiveInfo {
     e3 = if ir_uses_a2(op) && i > gi(e2, u2, u2) then si(e2, u2, i) else e2;
     e4, stk = if ir_uses_call_args(op) { scan_call_uses(fn, e3, i, u1, u2) } else { (e3, 0) };
     ep' = if op == IR_JMP { scan_phi_uses(fn, e4, i, u1, u2) } else { e4 };
-    if ir_is_call(op) {
+    fma_call = op == IR_FMA && !isa_has_features(fn.host_features, bitOr(FEAT_AVX, FEAT_FMA));
+    if ir_is_call(op) || fma_call {
       calls' = calls.push(i);
     };
     if ir_is_call(op) && stk > max_stk {

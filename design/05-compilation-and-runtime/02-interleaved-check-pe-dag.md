@@ -280,7 +280,7 @@ Because `mix` is itself an ordinary deterministic pure transformation from `(Zir
 
 ### 4.2 Closed 6-Entry Termination Catalog
 
-The termination checker (`zed-check` / `zed-verify`) admits recursion and iteration **exclusively** through a closed, decidable 6-entry catalog—never heuristic fuel guessing:
+Under `--total` / `@total`, the termination checker (`zed-check` / `zed-verify`) admits recursion and iteration **exclusively** through a closed, decidable 6-entry catalog—never heuristic fuel guessing (in default build mode, unproved recursion/loops are accepted with an explicit termination warning):
 
 | Entry | Admitted Form | Verification Rule |
 |---|---|---|

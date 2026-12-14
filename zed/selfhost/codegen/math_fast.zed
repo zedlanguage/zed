@@ -150,6 +150,19 @@ classify_prelude_math_func(zir: ZirModule, fid: FuncId) -> FastMathOp | #none = 
               && has_int(scan.consts, b(-745.1332191019412))
               && any_callee_has_all(zir, scan.callees, fid, [b(11.090354888959125), b(0.34657359027997264)]) {
               #fastExp
+            } else if scan.callees.len == 1
+              && !has_int(scan.callees, fid)
+              && any_callee_has_all(
+                zir,
+                scan.callees,
+                fid,
+                [b(1.5707963109016418), b(1.5893254712295857e-8), b(6.123233932053594e-17)],
+              ) {
+              if has_int(scan.consts, b(0.0)) && !has_int(scan.consts, b(1.0)) { #fastSin } else if has_int(
+                scan.consts,
+                b(1.0),
+              )
+                && !has_int(scan.consts, b(0.0)) { #fastCos } else { #none }
             } else if has_int(scan.consts, b(1.5707963267948966))
               && has_int(scan.consts, b(3.141592653589793))
               && has_int(scan.consts, b(0.7853981633974483))

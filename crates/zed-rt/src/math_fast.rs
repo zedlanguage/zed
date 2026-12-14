@@ -2,10 +2,13 @@
 //! matching `zed/prelude/algebras.zed` bit-for-bit across all 4 execution tiers
 //! (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`) with zero host `libm` divergence.
 
-const PI: f64 = core::f64::consts::PI;
-const HALF_PI: f64 = core::f64::consts::FRAC_PI_2;
-const QUARTER_PI: f64 = core::f64::consts::FRAC_PI_4;
 const TAU: f64 = core::f64::consts::TAU;
+const INV_PIO2: f64 = core::f64::consts::FRAC_2_PI;
+const ROUND_MAGIC: f64 = 6_755_399_441_055_744.0;
+const PIO2_1: f64 = 1.570_796_310_901_641_8;
+const PIO2_2: f64 = 1.589_325_471_229_585_7e-8;
+const PIO2_3: f64 = 6.123_233_932_053_594e-17;
+const PIO2_4: f64 = 6.368_317_163_510_95e-25;
 const LN2: f64 = core::f64::consts::LN_2;
 const HALF_LN2: f64 = 0.346_573_590_279_972_64;
 const SIXTEEN_LN2: f64 = 11.090_354_888_959_125;
@@ -64,21 +67,22 @@ fn alg_exp_p(x: f64) -> f64 {
 }
 
 #[inline]
-fn alg_sin_p(x: f64) -> f64 {
-    let q = x * x;
-    let h = -1.984_126_984_126_984e-4
-        + q * (2.755_731_922_398_589_3e-6
-            + q * (-2.505_210_838_544_172e-8 + q * 1.605_904_383_682_161_3e-10));
-    x * (1.0 + q * (-0.166_666_666_666_666_66 + q * (8.333_333_333_333_333e-3 + q * h)))
+fn alg_sin_p(r: f64) -> f64 {
+    let q = r * r;
+    let h = -1.984_126_982_985_795e-4
+        + q * (2.755_731_370_707_006_8e-6
+            + q * (-2.505_076_025_340_686_3e-8 + q * 1.589_690_995_211_55e-10));
+    r + r * q * (-0.166_666_666_666_666_32 + q * (8.333_333_333_322_49e-3 + q * h))
 }
 
 #[inline]
-fn alg_cos_p(x: f64) -> f64 {
-    let q = x * x;
-    let h = -1.388_888_888_888_889e-3
-        + q * (2.480_158_730_158_73e-5
-            + q * (-2.755_731_922_398_589e-7 + q * 2.087_675_698_786_81e-9));
-    1.0 + q * (-0.5 + q * (0.041_666_666_666_666_664 + q * h))
+fn alg_cos_p(r: f64) -> f64 {
+    let q = r * r;
+    let h = -1.388_888_888_887_411e-3
+        + q * (2.480_158_728_947_673e-5
+            + q * (-2.755_731_435_139_066_3e-7
+                + q * (2.087_572_321_298_175e-9 + q * -1.135_964_755_778_819_5e-11)));
+    1.0 - 0.5 * q + q * q * (0.041_666_666_666_666_6 + q * h)
 }
 
 #[inline]
@@ -92,33 +96,51 @@ fn alg_atanh_p(u: f64) -> f64 {
                 + q * (0.2 + q * (1.0 / 7.0 + q * (1.0 / 9.0 + q * (1.0 / 11.0 + q * h))))))
 }
 
-fn alg_wrap_pi(x: f64) -> f64 {
+fn alg_trig_cw(x: f64, q_off: f64) -> f64 {
     if x.is_nan() || x.is_infinite() {
-        return f64::NAN;
+        return f64::from_bits(CANON_NAN_BITS);
     }
-    let ax = x.abs();
-    if ax <= PI {
-        return x;
+    if x == 0.0 {
+        return if q_off == 0.0 { x } else { 1.0 };
     }
-    let mut s = TAU;
-    while s <= ax * 0.5 {
-        s *= 2.0;
-    }
-    let mut cur = ax;
-    let rem = loop {
-        if cur < TAU {
-            break cur;
+    let y = if x.abs() <= 5.0e8 {
+        x
+    } else {
+        let ax = x.abs();
+        let mut s = TAU;
+        while s <= ax * 0.5 {
+            s *= 2.0;
         }
-        if s < TAU || (cur >= s && cur - s == cur) {
-            break 0.0;
-        }
-        if cur >= s {
-            cur -= s;
-        }
-        s *= 0.5;
+        let mut cur = ax;
+        let rem = loop {
+            if cur < TAU {
+                break cur;
+            }
+            if s < TAU || (cur >= s && cur - s == cur) {
+                break 0.0;
+            }
+            if cur >= s {
+                cur -= s;
+            }
+            s *= 0.5;
+        };
+        if x < 0.0 { -rem } else { rem }
     };
-    let r = if rem > PI { rem - TAU } else { rem };
-    if x < 0.0 { -r } else { r }
+    let n = y * INV_PIO2 + ROUND_MAGIC - ROUND_MAGIC;
+    let n4 = (n + q_off) * 0.25 + ROUND_MAGIC - ROUND_MAGIC;
+    let q0 = n + q_off - 4.0 * n4;
+    let q = if q0 < 0.0 { q0 + 4.0 } else { q0 };
+    let r = y - n * PIO2_1 - n * PIO2_2 - n * PIO2_3 - n * PIO2_4;
+    let res = if q == 0.0 {
+        alg_sin_p(r)
+    } else if q == 1.0 {
+        alg_cos_p(r)
+    } else if q == 2.0 {
+        -alg_sin_p(r)
+    } else {
+        -alg_cos_p(r)
+    };
+    canon(res)
 }
 
 /// Deterministic `exp(x)` matching `zed/prelude/algebras.zed::exp` bit-for-bit.
@@ -159,49 +181,21 @@ pub extern "C" fn zed_rt_math_exp_f64(x: f64) -> f64 {
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI fast math sin")]
 #[unsafe(no_mangle)]
 pub extern "C" fn zed_rt_math_sin_f64(x: f64) -> f64 {
-    let w = alg_wrap_pi(x);
-    let res = if w > HALF_PI {
-        let u = PI - w;
-        if u > QUARTER_PI {
-            alg_cos_p(HALF_PI - u)
-        } else {
-            alg_sin_p(u)
-        }
-    } else if w < -HALF_PI {
-        let u = PI + w;
-        if u > QUARTER_PI {
-            -alg_cos_p(HALF_PI - u)
-        } else {
-            -alg_sin_p(u)
-        }
-    } else if w > QUARTER_PI {
-        alg_cos_p(HALF_PI - w)
-    } else if w < -QUARTER_PI {
-        -alg_cos_p(HALF_PI + w)
-    } else {
-        alg_sin_p(w)
-    };
-    canon(res)
+    alg_trig_cw(x, 0.0)
 }
 
 /// Deterministic `cos(x)` matching `zed/prelude/algebras.zed::cos` bit-for-bit.
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI fast math cos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn zed_rt_math_cos_f64(x: f64) -> f64 {
-    let w = alg_wrap_pi(x).abs();
-    let res = if w > HALF_PI {
-        let u = PI - w;
-        if u > QUARTER_PI {
-            -alg_sin_p(HALF_PI - u)
-        } else {
-            -alg_cos_p(u)
-        }
-    } else if w > QUARTER_PI {
-        alg_sin_p(HALF_PI - w)
-    } else {
-        alg_cos_p(w)
-    };
-    canon(res)
+    alg_trig_cw(x, 1.0)
+}
+
+/// IEEE-754 exact single-rounding `fma(a, b, c)` with canonical quiet `NaN`.
+#[expect(unsafe_code, reason = "exporting unmangled C-ABI exact fma helper")]
+#[unsafe(no_mangle)]
+pub extern "C" fn zed_rt_fma_f64(a: f64, b: f64, c: f64) -> f64 {
+    canon(a.mul_add(b, c))
 }
 
 /// Deterministic `ln(x)` matching `zed/prelude/algebras.zed::log` bit-for-bit.
@@ -284,5 +278,45 @@ mod tests {
         assert!((zed_rt_math_ln_f64(5e-324) - 5e-324_f64.ln()).abs() < 1e-11);
         assert!((zed_rt_math_ln_f64(0.5) - 0.5_f64.ln()).abs() < 1e-15);
         assert!((zed_rt_math_ln_f64(2.0) - 2.0_f64.ln()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn fast_math_cody_waite_precision_signed_zero_and_exact_fma() {
+        // Signed zero preservation
+        assert_eq!(zed_rt_math_sin_f64(-0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(zed_rt_math_sin_f64(0.0).to_bits(), (0.0_f64).to_bits());
+        assert_eq!(zed_rt_math_cos_f64(-0.0), 1.0);
+        assert_eq!(zed_rt_math_cos_f64(0.0), 1.0);
+
+        // Cody-Waite exactness at pi, pi/2, and large arguments up to 1e8 (<= 1 ULP)
+        let s_pi = zed_rt_math_sin_f64(core::f64::consts::PI);
+        assert!(
+            (s_pi - 1.224_646_799_147_353_2e-16).abs() < 1e-30,
+            "sin(pi) = {s_pi:e}"
+        );
+        let c_pio2 = zed_rt_math_cos_f64(core::f64::consts::FRAC_PI_2);
+        assert!(
+            (c_pio2 - 6.123_233_995_736_766e-17).abs() < 1e-30,
+            "cos(pi/2) = {c_pio2:e}"
+        );
+        for &x in &[1e-12, 0.5, 1.0, 10.0, -10.0, 1e5, 1e6, 1e8, -1e8] {
+            let ds = (zed_rt_math_sin_f64(x) - x.sin()).abs();
+            let dc = (zed_rt_math_cos_f64(x) - x.cos()).abs();
+            assert!(ds <= 2e-15, "sin({x}) err={ds:e}");
+            assert!(dc <= 2e-15, "cos({x}) err={dc:e}");
+        }
+        // Huge-argument reduction path (|x| > 5e8, both signs + ULP-loss stop)
+        assert!(zed_rt_math_sin_f64(1.0e9).is_finite());
+        assert!(zed_rt_math_sin_f64(-1.0e9).is_finite());
+        assert!(zed_rt_math_cos_f64(-1.0e9).is_finite());
+        assert!(zed_rt_math_sin_f64(1.0e25).is_finite());
+
+        // Exact single-rounding FMA: (1 + 2^-52)^2 - (1 + 2^-51) == 2^-104 (double rounding gives 0.0!)
+        let a = 1.0 + f64::EPSILON;
+        let c = -(1.0 + 2.0 * f64::EPSILON);
+        let fma_exact = zed_rt_fma_f64(a, a, c);
+        assert_eq!(fma_exact, f64::EPSILON * f64::EPSILON);
+        assert_ne!(fma_exact, a * a + c);
+        assert_eq!(zed_rt_fma_f64(f64::NAN, 1.0, 2.0).to_bits(), CANON_NAN_BITS);
     }
 }

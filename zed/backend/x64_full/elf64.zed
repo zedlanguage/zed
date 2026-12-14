@@ -18,7 +18,7 @@ import bytes_util.{
   push_zeros,
 };
 
-import lower.{RELOC_ABS64, RELOC_PC32, RELOC_PLT32, RELOC_SYM_RODATA, UnitImage};
+import lower.{RELOC_ABS64, RELOC_PC32, RELOC_PLT32, RELOC_SYM_FMA_F64, RELOC_SYM_RODATA, UnitImage};
 
 // --- 1. String Table & Patchable `UnitImage` Helpers ---
 
@@ -309,9 +309,9 @@ local validate_elf_input(inp: Elf64Input) -> bool {
       while i < rc_cnt && ok;
       ro = gi(inp.reloc_offs, i, -1);
       rk = gi(inp.reloc_kinds, i, -1);
-      rs = gi(inp.reloc_syms, i, -2);
+      rs = gi(inp.reloc_syms, i, -3);
       w = if rk == RELOC_ABS64 then 8 else if rk == RELOC_PC32 || rk == RELOC_PLT32 then 4 else 0;
-      sym_ok = rs == RELOC_SYM_RODATA || rs >= 0 && rs < tot_g;
+      sym_ok = rs == RELOC_SYM_RODATA || rs == RELOC_SYM_FMA_F64 || rs >= 0 && rs < tot_g;
       if w == 0 || ro < 0 || ro + w > inp.code.len || !sym_ok {
         ok' = false;
       };
@@ -371,9 +371,31 @@ local emit_rela_and_syms(
 /// - [inp]: Validated [Elf64Input] containing `.text`, `.rodata`, symbols, and relocations.
 ///
 /// ## Returns
-/// Complete ELF64 `.o` byte vector, or `#elfError` fail-closed on malformed inputs.
-elf64_emit_object(inp: Elf64Input) -> [int] | #elfError {
-  if !validate_elf_input(inp) { #elfError } else {
+/// Complete ELF64 `.o` byte vector, or `#elfError` fail-closed on malformed inputs. Rewrites any
+/// `RELOC_SYM_FMA_F64` relocations in [inp] to an explicit `"zed_rt_fma_f64"` external symbol.
+local materialize_fma_helper_sym(inp: Elf64Input) -> Elf64Input {
+  needs_fma = loop i {
+    initial .hit = false;
+    while i < inp.reloc_syms.len && !hit;
+    if gi(inp.reloc_syms, i, 0) == RELOC_SYM_FMA_F64 {
+      hit' = true;
+    };
+  }.hit;
+  if !needs_fma { inp } else {
+    fma_sym = inp.fn_offs.len + inp.ext_names.len;
+    rs2 = loop i {
+      initial .out: [int] = [];
+      while i < inp.reloc_syms.len;
+      rs = gi(inp.reloc_syms, i, 0);
+      out' = out.push(if rs == RELOC_SYM_FMA_F64 then fma_sym else rs);
+    }.out;
+    inp with { ext_names = inp.ext_names.push("zed_rt_fma_f64"), reloc_syms = rs2 }
+  }
+}
+
+elf64_emit_object(inp_raw: Elf64Input) -> [int] | #elfError {
+  if !validate_elf_input(inp_raw) { #elfError } else {
+    inp = materialize_fma_helper_sym(inp_raw);
     shstr, sh_noffs = strtab_add_all(
       [0],
       [".text", ".rodata", ".rela.text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"],

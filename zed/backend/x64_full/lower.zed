@@ -6,6 +6,8 @@
 
 import bytes_util.{fill_ints, fits_i32, gi, patch_i32, si};
 
+import isa_tiers.{FEAT_AVX, FEAT_FMA, isa_has_features};
+
 import inst.{
   CC_NE,
   OP_CALL_REG,
@@ -95,6 +97,9 @@ RELOC_PLT32 = 4;
 
 /// Sentinel relocation symbol ID targeting the `.rodata` section symbol (`-1`).
 RELOC_SYM_RODATA = -1;
+
+/// Sentinel relocation symbol ID targeting the exact single-rounding `zed_rt_fma_f64` runtime helper (`-2`).
+RELOC_SYM_FMA_F64 = -2;
 
 /// Patchable format-neutral per-function native code artifact (`design/05-04 §2.2`).
 ///
@@ -387,6 +392,20 @@ local lower_one_inst(
       opt_buf -> opt_buf,
     };
     st with { buf = nb }
+  } else if op == IR_FMA && !isa_has_features(fn.host_features, bitOr(FEAT_AVX, FEAT_FMA)) {
+    u0 = gi(fn.a0, i, 0);
+    u1 = gi(fn.a1, i, 0);
+    u2 = gi(fn.a2, i, 0);
+    b0 = emit_par_copy(
+      st.buf,
+      ra,
+      [0, 1, 2],
+      [vreg_loc_id(ra, u0), vreg_loc_id(ra, u1), vreg_loc_id(ra, u2)],
+      true,
+    );
+    b1 = emit1(b0, mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0));
+    st1 = add_reloc(st, b1.len - 4, RELOC_PLT32, RELOC_SYM_FMA_F64, -4);
+    st1 with { buf = store_xmm(b1, ra, i, 0) }
   } else if op >= IR_FADD && op <= IR_FMA {
     u0 = gi(fn.a0, i, 0);
     u1 = gi(fn.a1, i, 0);

@@ -37,8 +37,12 @@ test_prelude_abs_diff_signed_zero_and_nan() -> bool {
 test_prelude_trig_and_elem_signed_zero() -> bool {
   nan = 0.0 / 0.0;
   inf = 1.0 / 0.0;
-  ok_sin = sin(-0.0) == 0.0 && is_pos_zero(sin(0.0)) && is_nan_f64(sin(nan)) && is_nan_f64(sin(inf));
-  ok_tan = tan(-0.0) == 0.0 && is_pos_zero(tan(0.0)) && is_nan_f64(tan(nan));
+  ok_sin = is_neg_zero(sin(-0.0))
+    && is_pos_zero(sin(0.0))
+    && is_nan_f64(sin(nan))
+    && is_nan_f64(sin(inf))
+    && fabs(sin(3.141592653589793) - 1.2246467991473532e-16) < 1.0e-30;
+  ok_tan = is_neg_zero(tan(-0.0)) && is_pos_zero(tan(0.0)) && is_nan_f64(tan(nan));
   ok_cos = cos(-0.0) == 1.0 && cos(0.0) == 1.0 && is_nan_f64(cos(inf));
   ok_elem = is_neg_zero(expm1(-0.0))
     && is_neg_zero(log1p(-0.0))

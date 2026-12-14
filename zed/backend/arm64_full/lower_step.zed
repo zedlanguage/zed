@@ -72,8 +72,18 @@ struct RelocBuf { off: [int], knd: [int], sym: [int], add: [int], poff: [int], p
 /// - [a]: Auxiliary condition codes or register numbers.
 /// - [jt_s]: Jump-table start indices in `fn.switch_targets`.
 /// - [jt_l]: Jump-table entry counts.
+/// - [jt_a]: Anchor word indices (`ADR x17, #0`) per jump table for position-independent offsets.
 /// - [jt_bytes]: Next `.rodata` byte offset for appended jump tables.
-struct FixupBuf { w: [int], k: [int], t: [int], a: [int], jt_s: [int], jt_l: [int], jt_bytes: int }
+struct FixupBuf {
+  w: [int],
+  k: [int],
+  t: [int],
+  a: [int],
+  jt_s: [int],
+  jt_l: [int],
+  jt_a: [int],
+  jt_bytes: int,
+}
 
 /// Compact lowering telemetry counters.
 ///
@@ -104,7 +114,7 @@ local step_rodata(
     emit_store_vreg(emit_w(w2, mk_inst(52, 29, 16, 0, 0, 0, 0, 0)), ra, i, 29)
   } else { emit_store_vreg(emit_w(w2, mk_inst(28, 16, 16, 0, 0, 0, 0, 0)), ra, i, 16) };
   { off, knd, sym, add, poff, pbl } = rb;
-  { w, k, t, a, jt_s, jt_l, jt_bytes } = fb;
+  { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
   rb2 = RelocBuf(
     off: off.push(w_adrp * 4).push(w_add * 4),
     knd: knd.push(reloc_page21()).push(reloc_pageoff12()),
@@ -120,6 +130,7 @@ local step_rodata(
     a: a.push(0).push(0),
     jt_s:,
     jt_l:,
+    jt_a:,
     jt_bytes:,
   );
   (w3, rb2, fb2, es)
@@ -269,7 +280,7 @@ local step_br_if(
   w4f = set_i(w4, cbz_site, encode_inst(mk_inst(68, 16, 0, 0, 0, (else_tramp - cbz_site) * 4, 0, 0)));
   w5 = emit_edge_moves(w4f, fn, ra, el_eid);
   b_else = w5.len;
-  { w, k, t, a, jt_s, jt_l, jt_bytes } = fb;
+  { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
   fb2 = FixupBuf(
     w: w.push(b_then).push(b_else),
     k: k.push(0).push(0),
@@ -277,12 +288,14 @@ local step_br_if(
     a: a.push(0).push(0),
     jt_s:,
     jt_l:,
+    jt_a:,
     jt_bytes:,
   );
   (emit_w(w5, mk_inst(65, 0, 0, 0, 0, 0, 0, 0)), rb, fb2, es with { brs = es.brs + 1 })
 }
 
-/// Lowers `IR_SWITCH` (`op == 49`) into bounds check + `ADR` + `LDR [x17, x16, LSL #3]` + `ADD` + `BR`.
+/// Lowers `IR_SWITCH` (`op == 49`) into bounds check + relocated `ADRP+ADD` + `LDR [x17, x16, LSL #3]` +
+/// position-independent `ADR x17, #0` anchor + `ADD` + `BR`.
 local step_switch(
   ws: [int],
   rb: RelocBuf,
@@ -300,21 +313,35 @@ local step_switch(
   w2 = emit_w(w1, mk_inst(9, 31, 16, 17, 0, 0, 0, 0));
   bcs_site = w2.len;
   w3 = emit_w(w2, mk_inst(67, 0, 0, 0, 0, 0, cond_cs(), 0));
-  adr_site = w3.len;
-  w4 = emit_w(w3, mk_inst(26, 17, 0, 0, 0, 0, 0, 0));
-  w5 = emit_w(w4, mk_inst(30, 8, 17, 16, 0, 0, 0, 0));
-  w6 = emit_w(w5, mk_inst(5, 16, 17, 8, 0, 0, 0, 0));
-  { w, k, t, a, jt_s, jt_l, jt_bytes } = fb;
+  adrp_site = w3.len;
+  w4 = emit_w(w3, mk_inst(27, 17, 0, 0, 0, 0, 0, 0));
+  add_site = w4.len;
+  w5 = emit_w(w4, mk_inst(0, 17, 17, 0, 0, 0, 0, 0));
+  w6 = emit_w(w5, mk_inst(30, 8, 17, 16, 0, 0, 0, 0));
+  anchor_site = w6.len;
+  w7 = emit_w(w6, mk_inst(26, 17, 0, 0, 0, 0, 0, 0));
+  w8 = emit_w(w7, mk_inst(5, 16, 17, 8, 0, 0, 0, 0));
+  { off, knd, sym, add, poff, pbl } = rb;
+  rb2 = RelocBuf(
+    off: off.push(adrp_site * 4).push(add_site * 4),
+    knd: knd.push(reloc_page21()).push(reloc_pageoff12()),
+    sym: sym.push(sym_rodata()).push(sym_rodata()),
+    add: add.push(fb.jt_bytes).push(fb.jt_bytes),
+    poff:,
+    pbl:,
+  );
+  { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
   fb2 = FixupBuf(
-    w: w.push(bcs_site).push(adr_site),
-    k: k.push(1).push(6),
-    t: t.push(u1).push(jt_bytes),
-    a: a.push(cond_cs()).push(0),
+    w: w.push(bcs_site).push(adrp_site).push(add_site),
+    k: k.push(1).push(4).push(5),
+    t: t.push(u1).push(jt_bytes).push(jt_bytes),
+    a: a.push(cond_cs()).push(17).push(17),
     jt_s: jt_s.push(u2),
     jt_l: jt_l.push(im),
+    jt_a: jt_a.push(anchor_site),
     jt_bytes: jt_bytes + im * 8,
   );
-  (emit_w(w6, mk_inst(70, 0, 16, 0, 0, 0, 0, 0)), rb, fb2, es with { brs = es.brs + 1 })
+  (emit_w(w8, mk_inst(70, 0, 16, 0, 0, 0, 0, 0)), rb2, fb2, es with { brs = es.brs + 1 })
 }
 
 /// Lowers `IR_WIPE`, `IR_JMP`, `IR_BR_IF`, `IR_SWITCH`, and `IR_RET` (`ops 46..=50`).
@@ -347,8 +374,17 @@ step_ctrl(ws: [int], rb: RelocBuf, fb: FixupBuf, es: EmitStats, fn: IrFunc, ra: 
       == 47 {
       w1 = emit_edge_moves(ws, fn, ra, im);
       site = w1.len;
-      { w, k, t, a, jt_s, jt_l, jt_bytes } = fb;
-      fb2 = FixupBuf(w: w.push(site), k: k.push(0), t: t.push(u0), a: a.push(0), jt_s:, jt_l:, jt_bytes:);
+      { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
+      fb2 = FixupBuf(
+        w: w.push(site),
+        k: k.push(0),
+        t: t.push(u0),
+        a: a.push(0),
+        jt_s:,
+        jt_l:,
+        jt_a:,
+        jt_bytes:,
+      );
       (emit_w(w1, mk_inst(65, 0, 0, 0, 0, 0, 0, 0)), rb, fb2, es)
     } else {
       es2 = if fn.cryptosafe then es with { dits = es.dits + 1 } else es;

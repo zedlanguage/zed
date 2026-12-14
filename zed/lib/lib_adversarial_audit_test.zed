@@ -37,6 +37,7 @@ test_audit_math_sqrt_and_sin_signed_zero() -> bool {
   sn_nz = sin_det_f64(-0.0);
   sn_pz = sin_det_f64(0.0);
   sn_nan = sin_det_f64(nan);
+  sn_pi = sin_det_f64(3.141592653589793);
   sq_nz == 0.0
     && 1.0 / sq_nz == ninf
     && sq_pz == 0.0
@@ -48,4 +49,5 @@ test_audit_math_sqrt_and_sin_signed_zero() -> bool {
     && sn_pz == 0.0
     && 1.0 / sn_pz > 0.0
     && sn_nan != sn_nan
+    && abs_f64(sn_pi - 1.2246467991473532e-16) < 1.0e-30
 }

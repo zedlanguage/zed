@@ -106,8 +106,6 @@ import ir.{
   RegAllocPlan,
 };
 
-import isa_tiers.{FEAT_AVX, FEAT_FMA, isa_has_features};
-
 import par_copy.{emit1, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm};
 
 /// Emits signed `idiv` trap guard (`r10 == 0` -> `eax=101; ud2`, `i64::MIN / -1` -> `eax=102; ud2`).
@@ -252,10 +250,9 @@ lower_f64_op(
     b1 = emit1(load_xmm(buf, ra, u0, 14), inst_rr(OP_CVTTSD2SI, REG_RAX, 14));
     store_gpr(b1, ra, i, REG_RAX)
   } else if op == IR_FCMP { lower_fcmp(buf, ra, i, u0, u1, u2) } else if op == IR_FMA {
+    // Non-FMA targets lower `IR_FMA` in `lower.zed` to `zed_rt_fma_f64` (exact single rounding).
     b1 = load_xmm(load_xmm(load_xmm(buf, ra, u0, 13), ra, u1, 14), ra, u2, 15);
-    b2 = if isa_has_features(host_features, bitOr(FEAT_AVX, FEAT_FMA)) {
-      emit1(b1, mk_inst(OP_VFMADD213SD, 13, 14, 15, 0, 0, 0, 0))
-    } else { emit1(emit1(b1, inst_rr(OP_MULSD, 13, 14)), inst_rr(OP_ADDSD, 13, 15)) };
+    b2 = emit1(b1, mk_inst(OP_VFMADD213SD, 13, 14, 15, 0, 0, 0, 0));
     store_xmm(b2, ra, i, 13)
   } else {
     b1 = load_xmm(load_xmm(buf, ra, u0, 14), ra, u1, 15);

@@ -64,20 +64,10 @@ meets_epilogue_ok(inst: ArmInst, sp_d: int, fp_s: int) -> bool {
 
 local is_valid_switch_adr(words: [int], pc: int, inst: ArmInst) -> bool {
   n = words.len;
-  if inst.rd != 17 || inst.imm < (n - pc) * 4 || pc + 3 >= n { false } else {
+  if inst.rd != 17 || inst.imm != 0 || pc + 2 >= n { false } else {
     i1 = decode_word(gi(words, pc + 1, -1));
     i2 = decode_word(gi(words, pc + 2, -1));
-    i3 = decode_word(gi(words, pc + 3, -1));
-    i1.op == 30
-      && i1.rd == 8
-      && i1.rn == 17
-      && i1.rm == 16
-      && i2.op == 5
-      && i2.rd == 16
-      && i2.rn == 17
-      && i2.rm == 8
-      && i3.op == 70
-      && i3.rn == 16
+    i1.op == 5 && i1.rd == 16 && i1.rn == 17 && i1.rm == 8 && i2.op == 70 && i2.rn == 16
   }
 }
 

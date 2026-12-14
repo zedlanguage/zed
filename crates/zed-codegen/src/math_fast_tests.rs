@@ -352,3 +352,148 @@ fn math_fast_classifies_trig_by_self_call_count_and_rejects_pe_ln_spec()
     assert_eq!(classify_prelude_math_func(&zir, pe_fid), None);
     Ok(())
 }
+
+#[test]
+fn math_fast_classifies_cody_waite_trig_and_lowers_all_arg_reprs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut intern = Interner::new();
+    let sp = Span::synthetic();
+    let (f64_f, f32_f, u_f) = (
+        EdgeFact::typed(ZirType::F64),
+        EdgeFact::typed(ZirType::F32),
+        EdgeFact::typed(ZirType::Unit),
+    );
+    let mut b = ModuleBuilder::new();
+    let (cw_h, cw_reg, cw_p) = b.begin_function(
+        intern.intern("alg_trig_cw"),
+        &[ParamSpec::new(f64_f.clone()), ParamSpec::new(f64_f.clone())],
+        true,
+        sp,
+    )?;
+    for c in [
+        1.570_796_310_901_641_8,
+        1.589_325_471_229_585_7e-8,
+        6.123_233_932_053_594e-17,
+    ] {
+        let _ = b.emit_const(cw_reg, ConstVal::F64(CanonF64::new(c)), f64_f.clone(), sp)?;
+    }
+    let (_, rec) = b.emit_apply(
+        cw_reg,
+        ApplyTarget::Direct(cw_h),
+        &[cw_p[0], cw_p[1]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    b.set_region_results(cw_reg, &[rec[0]])?;
+
+    let (sin_fid, sin_reg, sin_p) = b.begin_function(
+        intern.intern("cw_sin"),
+        &[ParamSpec::new(f64_f.clone())],
+        true,
+        sp,
+    )?;
+    let (_, z0) = b.emit_const(
+        sin_reg,
+        ConstVal::F64(CanonF64::new(0.0)),
+        f64_f.clone(),
+        sp,
+    )?;
+    let (_, sr) = b.emit_apply(
+        sin_reg,
+        ApplyTarget::Direct(cw_h),
+        &[sin_p[0], z0],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    b.set_region_results(sin_reg, &[sr[0]])?;
+
+    let (cos_fid, cos_reg, cos_p) = b.begin_function(
+        intern.intern("cw_cos"),
+        &[ParamSpec::new(f64_f.clone())],
+        true,
+        sp,
+    )?;
+    let (_, z1) = b.emit_const(
+        cos_reg,
+        ConstVal::F64(CanonF64::new(1.0)),
+        f64_f.clone(),
+        sp,
+    )?;
+    let (_, cr) = b.emit_apply(
+        cos_reg,
+        ApplyTarget::Direct(cw_h),
+        &[cos_p[0], z1],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    b.set_region_results(cos_reg, &[cr[0]])?;
+
+    let (caller_fid, caller_reg, caller_p) = b.begin_function(
+        intern.intern("cw_caller"),
+        &[
+            ParamSpec::new(f64_f.clone()),
+            ParamSpec::new(f32_f.clone()),
+            ParamSpec::new(u_f),
+            ParamSpec::new(EdgeFact::unknown()),
+        ],
+        true,
+        sp,
+    )?;
+    let (_, f32_c) = b.emit_const(caller_reg, ConstVal::F32(CanonF32::new(1.5)), f32_f, sp)?;
+    let (_, r1) = b.emit_apply(
+        caller_reg,
+        ApplyTarget::Direct(sin_fid),
+        &[caller_p[0]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    let (_, r2) = b.emit_apply(
+        caller_reg,
+        ApplyTarget::Direct(cos_fid),
+        &[f32_c],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    let (_, r3) = b.emit_apply(
+        caller_reg,
+        ApplyTarget::Direct(sin_fid),
+        &[caller_p[2]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    let (_, r4) = b.emit_apply(
+        caller_reg,
+        ApplyTarget::Direct(cos_fid),
+        &[caller_p[3]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    b.set_region_results(caller_reg, &[r1[0], r2[0], r3[0], r4[0]])?;
+
+    let zir = b.finish();
+    assert_eq!(
+        classify_prelude_math_func(&zir, sin_fid),
+        Some(FastMathOp::Sin)
+    );
+    assert_eq!(
+        classify_prelude_math_func(&zir, cos_fid),
+        Some(FastMathOp::Cos)
+    );
+    assert_eq!(classify_prelude_math_func(&zir, caller_fid), None);
+
+    let rc = plan_module_rc(&zir)?;
+    let clifs = inspect_module_codegen(
+        &zir,
+        &rc,
+        AtomTable::default(),
+        None,
+        InspectConfig {
+            opt_level: OptLevel::Speed,
+            emit: EmitKind::Clif,
+            enable_proof_opts: true,
+        },
+    )?;
+    assert!(clifs.iter().any(|c| c.clif.contains("fpromote")));
+    let _ = crate::JitModule::compile(&zir, &rc, crate::JitConfig::default())?;
+    Ok(())
+}
