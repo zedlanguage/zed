@@ -4,7 +4,7 @@
 
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_num::Int;
+use zed_num::{CanonF32, CanonF64, Int};
 use zed_span::Span;
 use zed_zir::{
     ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin,
@@ -307,9 +307,15 @@ pub(super) fn emit_zero_const(
     let is_f32 = matches!(ty, ZirType::F32)
         || matches!(ty, ZirType::Union(a) if a.iter().any(|x| matches!(x, ZirType::F32)));
     let (cv, f) = if is_f64 {
-        (ConstVal::F64(0.0), EdgeFact::typed(ZirType::F64))
+        (
+            ConstVal::F64(CanonF64::new(0.0)),
+            EdgeFact::typed(ZirType::F64),
+        )
     } else if is_f32 {
-        (ConstVal::F32(0.0), EdgeFact::typed(ZirType::F32))
+        (
+            ConstVal::F32(CanonF32::new(0.0)),
+            EdgeFact::typed(ZirType::F32),
+        )
     } else {
         (ConstVal::Int(Int::from(0)), int_interval_fact(0, Some(0)))
     };

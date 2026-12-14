@@ -14,8 +14,7 @@ use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet, FxHashMap};
 use zed_span::Span;
 use zed_zir::{
-    EdgeFact, IdSpan, NodeId, NodeKind, RegionId, RegionKind, ValueId, ZirError, ZirModule,
-    validate_module,
+    IdSpan, NodeId, NodeKind, RegionId, RegionKind, ValueId, ZirError, ZirModule, validate_module,
 };
 
 use crate::laws::clone::clone_region_tree;
@@ -288,9 +287,8 @@ fn match_while(
     }
     let (th_nid, inner_body) = inner_th?;
     let (th_ins, th_outs) = (module.node_inputs(th_nid)?, module.node_outputs(th_nid)?);
-    let acc_slot = th_outs
-        .iter()
-        .position(|&o| o == *rr.results.get(g_slot)?)?;
+    let rr_res = *rr.results.get(g_slot)?;
+    let acc_slot = th_outs.iter().position(|&o| o == rr_res)?;
     let bad_acc = peel_load_param(module, *th_ins.get(acc_slot)?) != pr_acc
         || th_ins
             .iter()

@@ -10,7 +10,7 @@
 
 use zed_ds::Id;
 use zed_hash::FastHashSet;
-use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType};
+use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use crate::vectorize::SimdElemKind;
 use crate::wave_o8_util::compute_region_preorder_and_crypto;
