@@ -1,6 +1,8 @@
 //! Runtime-shim calls, residual-shell refills, unhandled `ElseHandle` cleanup,
 //! and partial-tag extra callee cleanup drops for §2.4.1 & §2.4.2 lowering.
 
+#![forbid(unsafe_code)]
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::{FuncId as ClifFuncId, Module};
@@ -195,9 +197,33 @@ pub(crate) fn try_emit_pvec_pop_restitute<M: Module>(
 
 pub(crate) use crate::ssa_flat_vec::{emit_array_push_fast, emit_array_set_fast};
 
+fn emit_user_atom_id_branch<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    bt: Value,
+    bp: Value,
+    ok_blk: Block,
+    dispatch_blk: Block,
+) {
+    let check_fn = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
+    let id_call = fl.builder.ins().call(check_fn, &[fl.ctx_val, bt, bp]);
+    let atom_id = fl.builder.inst_results(id_call)[0];
+    let is_user = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, atom_id, -1);
+    fl.builder.ins().brif(
+        is_user,
+        dispatch_blk,
+        &[BlockArg::Value(atom_id)],
+        ok_blk,
+        &[],
+    );
+}
+
 /// Inline non-atom fast check for `ElseHandle`, bypassing `zed_jit_user_atom_id`
 /// for scalars, non-`AtomPayload` heap objects (`FlatI64`/`FlatF64`/`PVec`/etc.),
-/// and bare user atoms.
+/// and bare user atoms in hot loops and small modules while using a compact
+/// 1-block `zed_jit_user_atom_id` check on cold/non-loop paths.
 pub(crate) fn emit_else_fast_atom_check<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     bt: Value,
@@ -206,6 +232,13 @@ pub(crate) fn emit_else_fast_atom_check<M: Module>(
     dispatch_blk: Block,
     all_cold: bool,
 ) {
+    if all_cold || !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        if all_cold {
+            fl.builder.set_cold_block(ok_blk);
+        }
+        emit_user_atom_id_branch(fl, bt, bp, ok_blk, dispatch_blk);
+        return;
+    }
     let non_scalar = fl.builder.create_block();
     let heap_blk = fl.builder.create_block();
     let heap_tag_blk = fl.builder.create_block();
@@ -213,12 +246,6 @@ pub(crate) fn emit_else_fast_atom_check<M: Module>(
     let atom_blk = fl.builder.create_block();
     fl.builder.set_cold_block(payload_blk);
     fl.builder.set_cold_block(atom_blk);
-    if all_cold {
-        fl.builder.set_cold_block(ok_blk);
-        fl.builder.set_cold_block(non_scalar);
-        fl.builder.set_cold_block(heap_blk);
-        fl.builder.set_cold_block(heap_tag_blk);
-    }
 
     let is_scalar = fl
         .builder
@@ -257,20 +284,7 @@ pub(crate) fn emit_else_fast_atom_check<M: Module>(
 
     fl.builder.switch_to_block(payload_blk);
     fl.builder.seal_block(payload_blk);
-    let check_fn = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.user_atom_id, fl.builder.func);
-    let id_call = fl.builder.ins().call(check_fn, &[fl.ctx_val, bt, bp]);
-    let pay_id = fl.builder.inst_results(id_call)[0];
-    let is_user = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, pay_id, -1);
-    fl.builder.ins().brif(
-        is_user,
-        dispatch_blk,
-        &[BlockArg::Value(pay_id)],
-        ok_blk,
-        &[],
-    );
+    emit_user_atom_id_branch(fl, bt, bp, ok_blk, dispatch_blk);
 
     emit_else_bare_atom_blk(&mut fl.builder, atom_blk, bt, bp, ok_blk, dispatch_blk);
 }

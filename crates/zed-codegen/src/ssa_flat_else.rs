@@ -1,5 +1,7 @@
 //! Fused `ElseHandle(ArrayGet/Set)` fast-path and branchless `select` lowering.
 
+#![forbid(unsafe_code)]
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value};
 use cranelift_module::Module;
@@ -211,6 +213,9 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
     outputs: &[ValueId],
     out_reprs: &[ValRepr],
 ) -> Result<Option<(Block, Value, Value)>, CodegenError> {
+    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        return Ok(None);
+    }
     let actx = AnalysisCtx {
         zir: fl.mctx.zir,
         rc: fl.mctx.rc,
