@@ -30,7 +30,7 @@
           "highlights": [
             "Clean, expression-oriented syntax with explicit loop generations (`acc'` for a single value, `.total'` for a named record).",
             "Division by zero, out-of-range indexes, and unit mix-ups are caught before your program ever runs.",
-            "Compiles to standalone native programs under 1 MB across 7 targets — or runs right here in your browser."
+            "Compiles to standalone native binaries — from a 536 B static-syscall Linux ELF up to < 1 MB with the full multicore runtime — across 6 native targets + WASI, or runs right here in your browser."
           ],
           "example": {
             "code": "//@control cutoff slider min=0 max=10 step=1 label=\"Score cutoff\"\n//@control bonus checkbox label=\"Add +3 bonus per match\"\n//@output result meter label=\"Total score\" min=0 max=60 unit=\"pts\"\nscoreReading(reading: int, cutoff: int, bonus: bool) -> int = {\n  extra = if bonus then 3 else 0;\n  if reading > cutoff then reading * 2 + extra else 0\n};\n\nreadings = [2, 4, 6, 9, 10];\ncutoff = 4;\nbonus = true;\nr = loop i {\n  initial .total = 0;\n  while i < readings.len;\n  val = readings[i] else #outOfBounds -> 0;\n  total' = total + scoreReading(reading: val, cutoff:, bonus:);\n};\nr.total",
@@ -331,11 +331,11 @@
           "anchor": "#numbers-strings",
           "title": "Exact Integers, GPU/CPU Floats, Fractions & Text",
           "bfsLevel": 1,
-          "summary": "Zed spans exact whole numbers (`int`), exact fractions (`rat`), sub-byte integer domains (`u1`, `i4`, `u4`), all 15 GPU/CPU floating-point formats (`f4e2m1` through `f128`), and UTF-8 text — compiling cleanly across 7 native & WASI targets with no external SDK.",
+          "summary": "Zed spans exact whole numbers (`int`), exact fractions (`rat`), sub-byte integer domains (`u1`, `t1_58`, `i4`, `u4`), all 15 GPU/CPU floating-point formats (`f4e2m1` through `f128`), and UTF-8 text — compiling cleanly across 6 native targets + WASI with no external SDK.",
           "highlights": [
             "`int` arithmetic never silently wraps around or loses precision, and exact `rat` fractions make `1/10 + 2/10 == 3/10` true.",
             "Euclidean `mod` always gives a non-negative remainder, so clock and ring-buffer math just works.",
-            "Native support for 15 GPU/CPU float formats (`f4e2m1`..`f128`), sub-byte ints, and zero-SDK cross-compilation to 7 targets."
+            "Native support for 15 GPU/CPU float formats (`f4e2m1`..`f128`), sub-byte ints, and zero-SDK cross-compilation to 6 native targets + WASI."
           ],
           "example": {
             "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nstartHour = 2;\nshiftHours = -5;\nwrapHour(hour: startHour, delta: shiftHours)",
@@ -560,10 +560,10 @@
           "anchor": "#morphisms-maps",
           "title": "Lists & Maps with Readable Pipelines",
           "bfsLevel": 2,
-          "summary": "Filter, transform, and add up collections with short left-to-right pipelines like `.where(...).map(...)`, and look values up in maps — with every possible miss handled explicitly.",
+          "summary": "Filter, transform, scan, and reduce collections with short left-to-right pipelines (`.where(...)`, `.map(...)`, `.scan(...)`, and algebraic `><`), and look values up in maps with every possible miss handled explicitly.",
           "highlights": [
-            "A list `[10, 20, 30]` is simply a mapping from positions `0, 1, 2` to values, so lists and maps share one set of tools.",
-            "Pipelines read top to bottom: keep some items, transform them, then add them up.",
+            "A list `[10, 20, 30]` is simply a mapping from positions `0, 1, 2` to values, so lists and maps share one algebraic morphism model.",
+            "Algebraic morphisms like prefix `.scan(0, (+))` and balanced-tree reduction `>< (+)` combine in deterministic parallel trees.",
             "Looking up a missing key returns `#notFound` — never a crash or a silent `null`."
           ],
           "example": {
@@ -697,11 +697,11 @@
           "anchor": "#indexed-families",
           "title": "Tables from One Equation (Dynamic Programming)",
           "bfsLevel": 2,
-          "summary": "Define a whole table with a single equation — like `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]` — and let Zed fill it in the right order, computing independent cells in parallel.",
+          "summary": "Write dynamic programming as a declarative table equation (`paths[r][c] = ...`), a naive recursive function, or a nested loop — Zed lowers and auto-parallelizes independent anti-diagonal wavefronts across cores with bit-identical results.",
           "highlights": [
-            "Write the recurrence exactly as it appears in a textbook; Zed works out a safe order to compute the cells.",
-            "Starting values go in a `with` clause, right next to the equation they belong to.",
-            "Cells on the same diagonal do not depend on each other, so they can be computed at the same time."
+            "Write the recurrence as a table equation, a recursive function, or a loop; Zed derives a safe parallel wavefront order automatically.",
+            "1D bounded-lag recursions like `fib(n)` lower to `O(log n)` matrix squaring or `O(1)` register rings with zero exponential blowup.",
+            "2D/3D cells on the same anti-diagonal do not depend on each other, so Zed vectorizes and dispatches wavefront tiles in parallel."
           ],
           "example": {
             "code": "//@control rows slider min=1 max=8 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=8 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\n// A 2D \"indexed family\": one equation defines every cell of the table.\ncountPaths(rows: int[1..=8], cols: int[1..=8]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nrows = 3;\ncols = 3;\ncountPaths(rows:, cols:)",
@@ -883,10 +883,10 @@
           "anchor": "#tensors-ad",
           "title": "Exact Calculus & Automatic Differentiation",
           "bfsLevel": 3,
-          "summary": "Differentiate ordinary Zed functions with the built-in `derivative`, or carry slopes by hand with dual numbers — both give exact slopes with zero approximation error.",
+          "summary": "Differentiate ordinary Zed functions symbolically with `derivative` or use built-in first- and second-order automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`) — exact slopes and curvature with zero approximation error.",
           "highlights": [
-            "`derivative(f)` produces the exact derivative function — no step size to tune, no rounding from finite differences.",
-            "Dual numbers carry a value and its slope together through every operation — the idea behind automatic differentiation.",
+            "`derivative(f)` differentiates symbolically at compile time, while `grad`, `jvp`, `vjp`, and `hvp` provide forward-, reverse-, and second-order automatic differentiation.",
+            "Zero step-size tuning and zero finite-difference rounding: forward tangents (`jvp`), reverse adjoints (`vjp` / `grad`), and Hessian-vector products (`hvp`) agree bit for bit.",
             "Explore the memory-layout visualizer below to see how Zed arranges tensors to avoid GPU memory-bank conflicts."
           ],
           "example": {
@@ -957,11 +957,11 @@
           "anchor": "#perceus-persistent",
           "title": "Memory Reuse Without a Garbage Collector",
           "bfsLevel": 4,
-          "summary": "Keep old versions of your data safely, without paying for full copies: Zed shares unchanged parts between versions, and reuses memory in place the moment the old version is no longer needed.",
+          "summary": "Stream multi-stage pipelines directly in CPU registers with Perceus zero-RAM producer-consumer fusion — and whenever data is stored, share unchanged structure across versions and reuse unique (`rc == 1`) memory in place with no garbage collector.",
           "highlights": [
-            "Keep an old snapshot while building a new version — no accidental sharing bugs, ever.",
-            "When nothing else refers to a value, Zed updates it in place automatically.",
-            "Memory is freed the instant its last use finishes: no garbage collector and no pauses."
+            "Perceus zero-RAM fusion: chained `produce -> filter -> reduce` pipelines stream elements in registers without allocating intermediate arrays in RAM.",
+            "When a value has no other readers (`rc == 1`), Perceus updates and recycles its memory in place at C speed.",
+            "Memory is freed the instant its last use finishes: no garbage collector, no lifetime annotations, and no pauses."
           ],
           "example": {
             "code": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nbase = [10, 20, 30];\nnewItem = 15;\nkeepSnapshot = true;\nnext = base ++ [newItem];\nif keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)",
@@ -1093,11 +1093,11 @@
           "anchor": "#interleaved-pe",
           "title": "Universal Partial Evaluation",
           "bfsLevel": 5,
-          "summary": "One ordinary pure function can run while compiling, once at startup, or every time at runtime — Zed picks the earliest moment its inputs are known. Checks vanish, tables get precomputed, and flags like `--single-core`, `--no-threads`, and `--freestanding` prune away unused runtime code.",
+          "summary": "One universal partial evaluator (`mix`) runs pure Zed code at the earliest moment its inputs are known — folding constants, specializing interpreters via Futamura's first projection, baking `.rodata` tables, and pruning unused runtime code (`--single-core`, `--no-threads`, `--freestanding`) all the way down to a 536 B static-syscall Linux ELF.",
           "highlights": [
-            "No separate compile-time dialect: the same `brighten` function folds to a constant, fills a lookup table, or runs live.",
-            "A 256-entry table is computed by the compiler and stored in the binary's read-only data — zero heap, zero startup cost.",
-            "Dead-runtime pruning via partial evaluation: `--single-core`, `--no-threads`, and `--freestanding` strip threads, schedulers, and OS hooks completely."
+            "No separate compile-time dialect: `mix(p, s)` folds constants, precomputes 256-entry `.rodata` tables, and specializes pure interpreters (Futamura's 1st projection).",
+            "536 B static-syscall Linux ELF: when PE folds a program to constant `stdout`/`stderr` writes, `zedc` emits a zero-`libc`, zero-linker 536-byte executable.",
+            "Dead-runtime pruning: `--single-core`, `--no-threads`, and `--freestanding` strip threads, schedulers, and OS hooks to 0 B while full multicore binaries stay `< 1 MB`."
           ],
           "example": {
             "code": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nreading = 200;\n.folded = KNOWN;\n.fromTable = TABLE[reading] else #outOfBounds -> 0;\n.direct = brighten(reading);\n.agree = fromTable == direct;",

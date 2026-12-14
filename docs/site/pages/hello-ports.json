@@ -22,7 +22,7 @@
   "sections": [
     {
       "heading": "Explicit Capabilities & Deterministic Replay",
-      "body": "If a function signature has no port parameter, you know immediately that calling it cannot change files, read environment variables, or talk to the network. Only the entry point `main(m: MainArgs)` receives the system ports, and you pass on just the ones each helper really needs. Because every external input arrives through a port, capturing that port log lets you replay any production run deterministically bit-for-bit.",
+      "body": "If a function signature has no port parameter, you know immediately that calling it cannot change files, read environment variables, or talk to the network. In a standalone `.zed` file, only the entry point `main(m: MainArgs)` receives the system ports (and here in the playground, `m` is available directly at the top level without boilerplate), so you pass on just the ports each helper really needs. Because every external input arrives through a port, capturing that port log lets you replay any production run deterministically bit-for-bit.",
       "keyPoints": [
         "Use `m.stdout <- text;` to write UTF-8 text to standard output. Writes happen in exactly the order you wrote them.",
         "Pure helpers (like `estimateBytes` in the second tab) do not take `MainArgs` at all.",

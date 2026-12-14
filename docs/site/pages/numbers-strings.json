@@ -5,11 +5,11 @@
   "bfsLevel": 1,
   "anchor": "#numbers-strings",
   "title": "Exact Integers, GPU/CPU Floats, Fractions & Text",
-  "summary": "Zed spans exact whole numbers (`int`), exact fractions (`rat`), sub-byte integer domains (`u1`, `i4`, `u4`), all 15 GPU/CPU floating-point formats (`f4e2m1` through `f128`), and UTF-8 text — compiling cleanly across 7 native & WASI targets with no external SDK.",
+  "summary": "Zed spans exact whole numbers (`int`), exact fractions (`rat`), sub-byte integer domains (`u1`, `t1_58`, `i4`, `u4`), all 15 GPU/CPU floating-point formats (`f4e2m1` through `f128`), and UTF-8 text — compiling cleanly across 6 native targets + WASI with no external SDK.",
   "highlights": [
     "`int` arithmetic never silently wraps around or loses precision, and exact `rat` fractions make `1/10 + 2/10 == 3/10` true.",
     "Euclidean `mod` always gives a non-negative remainder, so clock and ring-buffer math just works.",
-    "Native support for 15 GPU/CPU float formats (`f4e2m1`..`f128`), sub-byte ints, and zero-SDK cross-compilation to 7 targets."
+    "Native support for 15 GPU/CPU float formats (`f4e2m1`..`f128`), sub-byte ints, and zero-SDK cross-compilation to 6 native targets + WASI."
   ],
   "prerequisites": [
     "bindings-blocks"
@@ -30,14 +30,14 @@
       ]
     },
     {
-      "heading": "15-Float GPU/CPU Family, Sub-Byte Ints & 7 Native Targets",
-      "body": "Modern AI, signal processing, and embedded workloads need far more than `f32` and `f64`. Zed's numeric type family includes all 15 standard GPU/CPU float formats — from 4-bit MXFP4 (`f4e2m1`), 6-bit (`f6e2m3`, `f6e3m2`), and 8-bit (`f8e4m3`, `f8e5m2`, `f8e4m3fnuz`, `f8e5m2fnuz`, `f8e8m0`) up through `f16`, `bf16`, `tf32`, `f32`, `f64`, `f80`, and quad-precision `f128` — plus sub-byte integers (`u1`, `i1`, `t1_58`, `i4`, `u4`, `i7`, `u7`, `i12`, `u24`). Try the fourth tab to experiment with 4-bit nibbles, ternary weights, and target-specialized dispatch.",
+      "heading": "15-Float GPU/CPU Family, Sub-Byte Ints & 6 Native Targets + WASI",
+      "body": "Modern machine learning, signal processing, and embedded workloads need far more than `f32` and `f64`. Zed's numeric type family includes all 15 standard GPU/CPU float formats — from 4-bit MXFP4 (`f4e2m1`), 6-bit (`f6e2m3`, `f6e3m2`), and 8-bit (`f8e4m3`, `f8e5m2`, `f8e4m3fnuz`, `f8e5m2fnuz`, `f8e8m0`) up through `f16`, `bf16`, `tf32`, `f32`, `f64`, `f80`, and quad-precision `f128` — plus sub-byte integers (`u1`, `i1`, `t1_58`, `i4`, `u4`, `i7`, `u7`, `i12`, `u24`). Try the fourth tab to experiment with 4-bit nibbles, ternary weights, and target-specialized dispatch.",
       "keyPoints": [
         "Every sub-byte integer is a range of `int` (for example `u4 = int[0..=15]`, ternary `t1_58 = int[-1..=1]`), so overflow is caught statically.",
-        "`zedc` ships built-in native backends and linkers for all 7 targets: Linux, macOS, and Windows on both `x86_64` and `aarch64`, plus `wasm32-wasi` — no external toolchain or SDK required.",
+        "`zedc` ships built-in native backends and linkers for all 6 native targets — Linux, macOS, and Windows on both `x86_64` and `aarch64` — plus `wasm32-wasi`, with no external toolchain or SDK required.",
         "Use `@equivalent if target::has_intrinsic(...)` so fast hardware paths and portable fallbacks stay provably identical."
       ],
-      "surfaceCode": "// Full 15-float GPU/CPU family + sub-byte integers in zedc:\n//   Floats: f4e2m1, f6e2m3, f6e3m2, f8e4m3, f8e5m2, f8e4m3fnuz, f8e5m2fnuz,\n//           f8e8m0, f16, bf16, tf32, f32, f64, f80, f128\n//   Sub-byte ints: u1, i1, t1_58, i4, u4, i7, u7, i12, u24\nquantizedDot(w: f8e4m3, x: bf16, bias: f32) -> f32 = f32(w) * f32(x) + bias;\n\n// Cross-compile from any host to all 7 targets with zero external SDK:\n//   zedc build --release --target linux-x86_64   app.zed -o app-linux-x64\n//   zedc build --release --target macos-aarch64  app.zed -o app-macos-arm64\n//   zedc build --release --target windows-x86_64 app.zed -o app-win-x64.exe\n//   zedc build --release --target wasm32-wasi    app.zed -o app.wasm"
+      "surfaceCode": "// Full 15-float GPU/CPU family + sub-byte integers in zedc:\n//   Floats: f4e2m1, f6e2m3, f6e3m2, f8e4m3, f8e5m2, f8e4m3fnuz, f8e5m2fnuz,\n//           f8e8m0, f16, bf16, tf32, f32, f64, f80, f128\n//   Sub-byte ints: u1, i1, t1_58, i4, u4, i7, u7, i12, u24\nquantizedDot(w: f8e4m3, x: bf16, bias: f32) -> f32 = f32(w) * f32(x) + bias;\n\n// Cross-compile from any host to all 6 native targets + WASI with zero external SDK:\n//   zedc build --opt release --target x86_64-linux   app.zed -o app-linux-x64\n//   zedc build --opt release --target aarch64-macos  app.zed -o app-macos-arm64\n//   zedc build --opt release --target x86_64-windows app.zed -o app-win-x64.exe\n//   zedc build --opt release --target wasm32-wasi    app.zed -o app.wasm"
     }
   ],
   "examples": [

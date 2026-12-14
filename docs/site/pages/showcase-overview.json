@@ -9,7 +9,7 @@
   "highlights": [
     "Clean, expression-oriented syntax with explicit loop generations (`acc'` for a single value, `.total'` for a named record).",
     "Division by zero, out-of-range indexes, and unit mix-ups are caught before your program ever runs.",
-    "Compiles to standalone native programs under 1 MB across 7 targets — or runs right here in your browser."
+    "Compiles to standalone native binaries — from a 536 B static-syscall Linux ELF up to < 1 MB with the full multicore runtime — across 6 native targets + WASI, or runs right here in your browser."
   ],
   "prerequisites": [],
   "seeAlso": [

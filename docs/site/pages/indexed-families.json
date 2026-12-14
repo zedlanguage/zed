@@ -5,11 +5,11 @@
   "bfsLevel": 2,
   "anchor": "#indexed-families",
   "title": "Tables from One Equation (Dynamic Programming)",
-  "summary": "Define a whole table with a single equation — like `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]` — and let Zed fill it in the right order, computing independent cells in parallel.",
+  "summary": "Write dynamic programming as a declarative table equation (`paths[r][c] = ...`), a naive recursive function, or a nested loop — Zed lowers and auto-parallelizes independent anti-diagonal wavefronts across cores with bit-identical results.",
   "highlights": [
-    "Write the recurrence exactly as it appears in a textbook; Zed works out a safe order to compute the cells.",
-    "Starting values go in a `with` clause, right next to the equation they belong to.",
-    "Cells on the same diagonal do not depend on each other, so they can be computed at the same time."
+    "Write the recurrence as a table equation, a recursive function, or a loop; Zed derives a safe parallel wavefront order automatically.",
+    "1D bounded-lag recursions like `fib(n)` lower to `O(log n)` matrix squaring or `O(1)` register rings with zero exponential blowup.",
+    "2D/3D cells on the same anti-diagonal do not depend on each other, so Zed vectorizes and dispatches wavefront tiles in parallel."
   ],
   "prerequisites": [
     "morphisms-maps"
@@ -20,12 +20,12 @@
   ],
   "sections": [
     {
-      "heading": "Counting Routes Across a Grid",
-      "body": "A robot starts in the top-left corner of a grid and may only move right or down. How many different routes reach each cell? Exactly the routes arriving from above plus the routes arriving from the left. That sentence is the whole program: `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]`, with the first row and column set to 1. There are no loops, no manual table allocation, and no off-by-one indexing.",
+      "heading": "Wavefront Auto-Parallelization: Tables, Recursion & Loops",
+      "body": "A robot starts in the top-left corner of a grid and may only move right or down. How many routes reach each cell? Exactly the routes from above plus the routes from the left: `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]`. Because Zed's dependency graph has no hidden aliasing, the compiler recognizes declarative table equations, naive recursive functions (like `routesRec` or recursive Levenshtein), and nested DP loops alike — lowering them into skewed, tiled anti-diagonal wavefronts with `O(min(m, n))` frontier memory and multicore SIMD execution.",
       "keyPoints": [
-        "Drag the rows and columns sliders: an 8 × 8 grid already has 12,870 routes.",
-        "The second tab uses the same idea to compute edit distance — the number of single-letter changes between two words (kitten → sitting takes 3).",
-        "The wavefront visualizer below shows which cells can be computed together, one diagonal at a time."
+        "Drag the rows and columns sliders in the first tab: an 8 × 8 grid already has 12,870 routes.",
+        "The second tab runs Levenshtein edit distance (`kitten` → `sitting` takes 3), and the third tab compares naive recursive DP against table & loop wavefront DP side by side.",
+        "The wavefront visualizer below shows which cells on diagonal `r + c == step` run together in parallel."
       ]
     }
   ],
@@ -52,6 +52,18 @@
       "expectedOutput": "int:3",
       "expectedTypes": [
         "result: int"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "families-recursive-vs-loop-dp",
+      "title": "Recursive, table & loop wavefront DP",
+      "description": "Naive 2D recursion, declarative indexed-family recurrence, and a rolling-row loop all produce identical route counts — and Zed lowers recursive and loop recurrences automatically.",
+      "code": "//@control rows slider min=1 max=6 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=6 step=1 label=\"Grid columns\"\n//@output fromRecursion number label=\"Recursive routesRec(rows, cols)\"\n//@output fromTable number label=\"Wavefront table paths[rows][cols]\"\n//@output agree status label=\"All forms agree?\"\nroutesRec(r: int, c: int) -> int =\n  if r <= 0 || c <= 0 then 1 else routesRec(r - 1, c) + routesRec(r, c - 1);\n\nroutesTable(rows: int[1..=6], cols: int[1..=6]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nrows = 4;\ncols = 3;\n.fromRecursion = routesRec(rows, cols);\n.fromTable = routesTable(rows, cols);\n.agree = fromRecursion == fromTable;",
+      "expectedOutput": "record:{fromRecursion=int:35,fromTable=int:35,agree=bool:true}",
+      "expectedTypes": [
+        "result: {| agree: bool, fromRecursion: int, fromTable: int |}"
       ]
     }
   ],

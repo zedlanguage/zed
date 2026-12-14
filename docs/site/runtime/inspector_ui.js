@@ -73,16 +73,21 @@ function renderMultiVarStageTable(stageEntries) {
   const headCols = stageEntries.map((e) => `<th><code>${esc(e.name)}</code></th>`).join('');
 
   let rowsHtml = '';
+  let anyGap = false;
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
     if (i > 0 && step > steps[i - 1] + 1) {
-      const gap = maxHidden > 0 ? maxHidden : step - steps[i - 1] - 1;
+      anyGap = true;
+      const gap = step - steps[i - 1] - 1;
       rowsHtml += `<tr class="insp-stage-gap"><td colspan="${colCount}">&hellip; (${gap} more)</td></tr>`;
     }
     const cells = maps
       .map((m) => `<td class="insp-stage-val"><code>${m.has(step) ? esc(m.get(step)) : '&mdash;'}</code></td>`)
       .join('');
     rowsHtml += `<tr><td class="insp-stage-step">${esc(step)}</td>${cells}</tr>`;
+  }
+  if (maxHidden > 0 && !anyGap) {
+    rowsHtml += `<tr class="insp-stage-gap"><td colspan="${colCount}">&hellip; (${maxHidden} more)</td></tr>`;
   }
   return `
     <div class="insp-stages-wrap">
@@ -192,6 +197,7 @@ export function attachHoverInspector(container, { preEl, getSymbols, isShowValue
   }
 
   function findHitSpan(ev) {
+    if (ev.target?.closest?.('.zed-editor-gutter')) return null;
     const direct = ev.target?.closest?.('.sym-inspectable[data-sym-idx]');
     if (direct && (preEl || container).contains(direct)) return direct;
     const root = preEl || container;
@@ -413,6 +419,9 @@ export function renderUnfoldedLinesView(
         nextLines.splice(lineNo - 1, 1, before, indent + after);
         curSource = nextLines.join('\n');
         curSymbols = [];
+        curLines = curLines
+          .filter((item) => item.line !== lineNo)
+          .map((item) => (item.line > lineNo ? { ...item, line: item.line + 1 } : item));
         rebuildAll(lineNo + 1, indent.length);
         onChange?.(curSource);
         return;
@@ -424,6 +433,9 @@ export function renderUnfoldedLinesView(
         nextLines.splice(lineNo - 2, 2, nextLines[lineNo - 2] + input.value);
         curSource = nextLines.join('\n');
         curSymbols = [];
+        curLines = curLines
+          .filter((item) => item.line !== lineNo && item.line !== lineNo - 1)
+          .map((item) => (item.line > lineNo ? { ...item, line: item.line - 1 } : item));
         rebuildAll(lineNo - 1, prevLen);
         onChange?.(curSource);
         return;
@@ -467,6 +479,7 @@ export function renderUnfoldedLinesView(
       if (nextSource === curSource) return;
       curSource = nextSource;
       curSymbols = [];
+      curLines = [];
       rebuildAll();
     },
     setInspection(nextSymbols = [], nextLines = []) {

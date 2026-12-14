@@ -5,10 +5,10 @@
   "bfsLevel": 3,
   "anchor": "#tensors-ad",
   "title": "Exact Calculus & Automatic Differentiation",
-  "summary": "Differentiate ordinary Zed functions with the built-in `derivative`, or carry slopes by hand with dual numbers — both give exact slopes with zero approximation error.",
+  "summary": "Differentiate ordinary Zed functions symbolically with `derivative` or use built-in first- and second-order automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`) — exact slopes and curvature with zero approximation error.",
   "highlights": [
-    "`derivative(f)` produces the exact derivative function — no step size to tune, no rounding from finite differences.",
-    "Dual numbers carry a value and its slope together through every operation — the idea behind automatic differentiation.",
+    "`derivative(f)` differentiates symbolically at compile time, while `grad`, `jvp`, `vjp`, and `hvp` provide forward-, reverse-, and second-order automatic differentiation.",
+    "Zero step-size tuning and zero finite-difference rounding: forward tangents (`jvp`), reverse adjoints (`vjp` / `grad`), and Hessian-vector products (`hvp`) agree bit for bit.",
     "Explore the memory-layout visualizer below to see how Zed arranges tensors to avoid GPU memory-bank conflicts."
   ],
   "prerequisites": [
@@ -21,12 +21,12 @@
   ],
   "sections": [
     {
-      "heading": "Two Ways to Get an Exact Slope",
-      "body": "For `f(x) = 3x² + 2x + 1`, the derivative is `6x + 2`. The first tab uses Zed's built-in `derivative(f)`, which differentiates the function symbolically while compiling, and shows the hand-derived `6x + 2` next to it. The second tab carries a \"tangent\" next to every value and applies the product rule (`d(u × v) = u × dv + v × du`) step by step — that is how automatic differentiation works inside. All three always agree, exactly.",
+      "heading": "Symbolic Calculus plus Built-In `grad`, `jvp`, `vjp` & `hvp`",
+      "body": "For `f(x) = 3x² + 2x + 1`, the derivative is `6x + 2`. The first tab uses Zed's built-in symbolic `derivative(f)`. The second tab exercises Zed's built-in automatic differentiation operators directly on a two-parameter loss `L(w, b) = 3w² + b²`: reverse-mode `grad` and `vjp`, forward-mode `jvp` (Jacobian-vector product), and second-order `hvp` (Hessian-vector curvature). The third tab opens the hood to show forward-mode dual numbers written by hand.",
       "keyPoints": [
-        "Slide `x` and compare the slope outputs: they never differ.",
-        "Finite differences like `(f(x + h) - f(x)) / h` are only approximations; both methods here are exact.",
-        "Change `f` in the editor (for example, add `+ x * x * x`) and watch `derivative(f)` keep up — the hand-written dual version would need rewriting!"
+        "Slide `w` and `b` in the second tab: `grad` and `vjp` produce identical partial derivatives (`6w, 2b`), while `hvp` gives exact curvature (`6`) along `(1, 0)`.",
+        "Finite differences like `(f(x + h) - f(x)) / h` suffer from cancellation error; `derivative`, `grad`, `jvp`, `vjp`, and `hvp` are exact.",
+        "Change `f` or `loss` in the editor and watch every derivative and Hessian-vector product update live!"
       ]
     }
   ],
@@ -41,6 +41,18 @@
       "expectedOutput": "record:{value=f64:0x4041000000000000,slope=f64:0x4034000000000000,byHand=int:20}",
       "expectedTypes": [
         "result: {| byHand: 20, slope: f64, value: f64 |}"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "ad-grad-jvp-vjp-hvp",
+      "title": "Built-in grad, jvp, vjp & hvp",
+      "description": "First- and second-order automatic differentiation on `loss(w, b) = 3w² + b²`: reverse gradient (`grad`, `vjp`), forward tangent (`jvp`), and Hessian-vector curvature (`hvp`).",
+      "code": "//@control w slider min=-5 max=5 step=1 label=\"Weight w\"\n//@control b slider min=-5 max=5 step=1 label=\"Bias b\"\n//@output lossVal number label=\"loss(w, b) = 3w² + b²\" digits=2\n//@output gradW number label=\"grad(loss) ∂L/∂w\" digits=2\n//@output jvpSlope number label=\"jvp tangent along (1, 1)\" digits=2\n//@output vjpW number label=\"vjp adjoint ∂L/∂w\" digits=2\n//@output hvpCurv number label=\"hvp curvature along (1, 0)\" digits=2\nloss(w: f64, b: f64) -> f64 = 3.0 * w * w + b * b;\n\nw = 2;\nb = 5;\nwf = f64(w);\nbf = f64(b);\ng = grad(loss)(wf, bf);\nfwd = jvp(loss)(wf, bf, 1.0, 1.0);\nrev = vjp(loss)(wf, bf, 1.0);\nhess = hvp(loss)(wf, bf, 1.0, 0.0);\n.lossVal = fwd[0];\n.gradW = g[0];\n.jvpSlope = fwd[1];\n.vjpW = rev[1][0];\n.hvpCurv = hess[0];",
+      "expectedOutput": "record:{lossVal=f64:0x4042800000000000,gradW=f64:0x4028000000000000,jvpSlope=f64:0x4036000000000000,vjpW=f64:0x4028000000000000,hvpCurv=f64:0x4018000000000000}",
+      "expectedTypes": [
+        "result: {| gradW: f64, hvpCurv: f64, jvpSlope: f64, lossVal: f64, vjpW: f64 |}"
       ]
     },
     {

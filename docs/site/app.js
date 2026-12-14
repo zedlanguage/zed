@@ -348,10 +348,10 @@ function renderTopic(index) {
       <div class="card-head">
         <h2>Interactive Playground</h2>
         <div class="viz-toolbar">
-          <button class="mini-btn" type="button" data-run>Run</button>
-          <button class="mini-btn${state.showValues ? ' is-active' : ''}" type="button" data-show-values aria-pressed="${state.showValues}">Show values</button>
-          <button class="mini-btn" type="button" data-format>Format</button>
-          <button class="mini-btn" type="button" data-reset>Reset</button>
+          <button class="mini-btn" type="button" data-run title="Evaluate code (Ctrl+Enter)">Run</button>
+          <button class="mini-btn${state.showValues ? ' is-active' : ''}" type="button" data-show-values aria-pressed="${state.showValues}" title="Unfold computed values and checker types beneath each line">Show values</button>
+          <button class="mini-btn" type="button" data-format title="Format Zed code canonically">Format</button>
+          <button class="mini-btn" type="button" data-reset title="Reset example to initial code">Reset</button>
         </div>
       </div>
       ${hasMultipleExamples ? `<div class="example-tabs" role="tablist" aria-label="Examples" data-example-tabs>${examples.map((e, i) => `<button type="button" role="tab" class="example-tab${i === 0 ? ' is-active' : ''}" aria-selected="${i === 0}" data-example-idx="${i}">${escapeHtml(e.title)}</button>`).join('')}</div>` : ''}
@@ -408,11 +408,19 @@ function renderTopic(index) {
   async function runEval(sourceCode = editor.getValue()) {
     const ticket = ++requestSeq;
     try {
-      const res = await getPlayground().evaluate(sourceCode);
+      const playground = getPlayground();
+      const res = await playground.evaluate(sourceCode);
       if (ticket !== requestSeq) return;
       renderOutputPanel(outputPanel, res, activeSpec.outputs);
       if (res.ok) {
         editor.setInspection(res.symbols || [], res.lines || []);
+      } else if (
+        (!Array.isArray(res.diagnostics) || res.diagnostics.length === 0) &&
+        typeof playground.check === 'function'
+      ) {
+        const chk = await playground.check(sourceCode);
+        if (ticket !== requestSeq) return;
+        editor.setInspection(chk.ok ? chk.symbols || [] : [], chk.ok ? chk.lines || [] : []);
       } else {
         editor.setInspection([], []);
       }
@@ -514,6 +522,7 @@ function renderTopic(index) {
 
 function setViewMode(mode) {
   const isHome = mode === 'home';
+  for (const tip of document.querySelectorAll('.zed-hover-tooltip')) tip.hidden = true;
   const landing = document.getElementById('landing-view');
   const layout = document.getElementById('docs-layout');
   const sidebarToggle = document.getElementById('sidebar-toggle');

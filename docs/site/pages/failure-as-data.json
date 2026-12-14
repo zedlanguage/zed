@@ -22,7 +22,7 @@
   "sections": [
     {
       "heading": "Readable Happy Paths With Guaranteed Error Handling",
-      "body": "`computeRate` looks up a divisor by position and divides 120 by it. Two things can go wrong: the slot might not exist (`#outOfBounds`), or it might hold 0 (`#divByZero`). Zed collects both into the return type automatically. In `main`, each one is translated into a message that makes sense for this program — and because `main` declares exactly which failures it can return, the result badge shows them as values, not crashes.",
+      "body": "`computeRate` looks up a divisor by position and divides 120 by it. Two things can go wrong: the slot might not exist (`#outOfBounds`), or it might hold 0 (`#divByZero`). Zed collects both into the return type automatically. At the call site, a single multi-arm `else` clause translates each failure into a message that makes sense for this program — and the result badge shows those named atoms as values, not crashes.",
       "keyPoints": [
         "Drag `slot` to 3 or 4 to see `#noSuchSlot`, or to 1 (which holds 0) to see `#emptySlot`.",
         "No `-1` or `null` placeholders: every outcome has its own clear name.",
