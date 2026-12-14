@@ -222,7 +222,7 @@ fn o15b_hoist_self_tail_direct_covers_all_guards_aliases_and_else_arms() {
     assert!(licm.has_matching(params[1], ObjTag::FlatF64));
     assert!(licm.has_matching(g_a2, ObjTag::FlatF64));
     bdr.ins().return_(&[]);
-    bdr.finalize();
+    bdr.finalize(crate::host_isa(OptLevel::Fast).unwrap().frontend_config());
 }
 
 fn reg_rc(region: RegionId, order: Vec<NodeId>, entry: Vec<RcOp>, exit: Vec<RcOp>) -> RegionRcPlan {
