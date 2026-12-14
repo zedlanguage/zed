@@ -9,7 +9,7 @@ import verify.law_replay.group_util.{fact_at, kind_is_prim, node_opt};
 
 import verify.law_replay.guards.{is_identity_lambda, is_pure_total_lambda_val};
 
-import verify.law_replay.guards_core.{cert_is_identity, compose_certs};
+import verify.law_replay.guards_core.{cert_is_identity, compose_certs, lambda_arity};
 
 import verify.law_replay.index_batch.{
   BatchModOut,
@@ -281,12 +281,16 @@ local match_reindex_inner(
     in2_0 = in2[0] else #outOfBounds -> -1;
     in2_1 = in2[1] else #outOfBounds -> -1;
     out2_0 = out2[0] else #outOfBounds -> -1;
-    // Both nodes must fire, share a region, be plain reindexes, and carry pure-total key functions.
+    r1_unary = match lambda_arity(m, idx, in1_1) { #some((1, 1)) -> true, _ -> false };
+    r2_unary = match lambda_arity(m, idx, in2_1) { #some((1, 1)) -> true, _ -> false };
+    // Both nodes must fire, share a region, be plain reindexes, and carry unary pure-total key functions.
     ok = replay_batch_can_fire_pair(b, n2, n1)
       && node1.region == rid
       && kind_is_prim(node1.kind, #reindex)
       && is_plain_reindex(info1)
       && in1.len == 2
+      && r1_unary
+      && r2_unary
       && is_pure_total_lambda_val(m, idx, in1_1)
       && is_pure_total_lambda_val(m, idx, in2_1);
     if ok then #some(

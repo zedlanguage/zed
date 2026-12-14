@@ -8,6 +8,7 @@
 
 mod accessors;
 mod backend;
+mod backend_sandbox;
 mod error;
 mod format;
 mod format_codec;
@@ -33,6 +34,7 @@ use crate::store_schema::{StoreAccessMode, StoreError, StoreRow, StoreSchema};
 use crate::store_txn::{TxnLifecycleState, UnconsumedTxnViolation};
 
 pub use backend::{MemoryJournal, RecoveryMode};
+pub use backend_sandbox::StoreOpenCapError;
 pub use error::PersistError;
 pub use migrate::{
     RuntimeMigrationPlan, RuntimeMigrationReport, RuntimeMigrationStep, ValueTransform,
@@ -41,6 +43,7 @@ pub use schema::{UniqueIndexDef, VersionedSchema};
 pub use txn::PersistTxn;
 
 use backend::{FileJournal, StorageBackend};
+use backend_sandbox::SandboxedStoreDir;
 use format::{WalOp, encode_snapshot, encode_wal_commit_frame, encode_wal_header};
 use migrate::execute_migration;
 use recover::recover_backend_state;
@@ -145,6 +148,22 @@ impl PersistStore {
     ) -> Result<Self, PersistError> {
         let journal = FileJournal::open_dir(dir)?;
         Self::open_with_backend(StorageBackend::File(journal), schema, config)
+    }
+
+    /// Opens or recovers a file-backed persistent store confined strictly to
+    /// [`crate::PortCaps::write_paths`] via anti-TOCTOU [`crate::SandboxedFs`]
+    /// `openat`/`O_NOFOLLOW` traversal and startup-pinned canonical grant roots.
+    pub fn open_file_sandboxed(
+        raw_dir: &str,
+        caps: &crate::PortCaps,
+        pinned_write_roots: &[std::path::PathBuf],
+        schema: VersionedSchema,
+        config: PersistConfig,
+    ) -> Result<Self, StoreOpenCapError> {
+        let sb = SandboxedStoreDir::open(raw_dir, caps, pinned_write_roots)?;
+        let journal = FileJournal::from_sandbox(sb);
+        Self::open_with_backend(StorageBackend::File(journal), schema, config)
+            .map_err(StoreOpenCapError::Persist)
     }
 
     /// Opens a persistent store only after passing the startup bidirectional

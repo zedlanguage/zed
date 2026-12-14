@@ -53,6 +53,7 @@ impl ParamDomain {
 /// Inputs shared by the domain planner.
 pub(crate) struct DomainInput<'a> {
     pub(crate) body: RegionId,
+    pub(crate) parent: &'a DenseMap<RegionId, (NodeId, usize)>,
     pub(crate) pcs: &'a [PathCond],
     pub(crate) calls: &'a [(NodeId, usize)],
     pub(crate) deps: &'a [Vec<i64>],
@@ -320,7 +321,7 @@ fn plan_matrix(
         })
         .collect::<Option<Vec<(ValueId, usize)>>>()?;
     let lag = usize::try_from(dim.max_lag).ok()?;
-    let leaf_val = *module.regions.get(leaf)?.results.first()?;
+    let leaf_val = leaf_return_value(module, inp, leaf)?;
     let form = linear_form(ctx, &lag_of, lag, leaf_val, 0)?;
     let n0 = lo.checked_add(dim.max_lag)?;
     let ranges = [inp.doms[0].0.meet(DimRange {
@@ -335,6 +336,29 @@ fn plan_matrix(
         constant: form[lag],
         n0,
     })
+}
+
+/// Returns the result value of `leaf` iff it flows directly through enclosing
+/// `Gamma` outputs to `inp.body`'s sole result with zero outer post-processing.
+fn leaf_return_value(module: &ZirModule, inp: &DomainInput<'_>, leaf: RegionId) -> Option<ValueId> {
+    let mut chain = Vec::new();
+    let mut r = leaf;
+    while r != inp.body {
+        let &(g, _) = inp.parent.get(r)?;
+        chain.push((g, r));
+        r = module.nodes.get(g)?.region;
+    }
+    let mut cur = *module.regions.get(inp.body)?.results.first()?;
+    for &(g, next_br) in chain.iter().rev() {
+        let ValueOrigin::NodeOutput { node, index } = module.values.get(cur)?.origin else {
+            return None;
+        };
+        if node != g {
+            return None;
+        }
+        cur = *module.regions.get(next_br)?.results.get(index as usize)?;
+    }
+    Some(cur)
 }
 
 /// `[a_1, ..., a_L, c]` with `v == sum a_l f(n - l) + c`, or `None`.

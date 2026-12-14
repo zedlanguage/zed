@@ -5,12 +5,12 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_num::Int;
 
-use crate::proof_kernel::MAX_EVAL_POINTS;
 use crate::proof_kernel::error::ProofError;
 use crate::proof_kernel::expr::{BinOp, ProofExpr, ProofVal, UnOp};
 use crate::proof_kernel::hash::collect_free_vars;
 use crate::proof_kernel::linear_bind::{hyps_justify_finite_vals, hyps_justify_int_range};
 use crate::proof_kernel::term::{EvalBinding, EvalDomain};
+use crate::proof_kernel::{MAX_EVAL_POINTS, MAX_EVAL_STEPS, MAX_PROOF_INT_BITS};
 
 enum IntBinOp {
     Add,
@@ -47,12 +47,25 @@ pub(crate) fn eval_expr(
     expr: &ProofExpr,
     initial_env: &FastHashMap<SymId, ProofVal>,
 ) -> Result<ProofVal, ProofError> {
+    let mut budget = MAX_EVAL_STEPS;
+    eval_expr_with_budget(expr, initial_env, &mut budget)
+}
+
+fn eval_expr_with_budget(
+    expr: &ProofExpr,
+    initial_env: &FastHashMap<SymId, ProofVal>,
+    budget: &mut u64,
+) -> Result<ProofVal, ProofError> {
     let mut env = initial_env.clone();
     let mut shadow_undo: Vec<(SymId, Option<ProofVal>)> = Vec::new();
     let mut tasks = vec![EvalTask::Eval(expr)];
     let mut vals: Vec<ProofVal> = Vec::new();
 
     while let Some(task) = tasks.pop() {
+        if *budget == 0 {
+            return Err(eval_err("evaluation step budget exceeded"));
+        }
+        *budget -= 1;
         match task {
             EvalTask::Eval(node) => dispatch_eval(node, &env, &mut tasks, &mut vals)?,
             EvalTask::ApplyUnary(op) => {
@@ -116,7 +129,10 @@ fn dispatch_eval<'a>(
     vals: &mut Vec<ProofVal>,
 ) -> Result<(), ProofError> {
     match node {
-        ProofExpr::Val(v) => vals.push(v.clone()),
+        ProofExpr::Val(v) => {
+            check_val_bits(v)?;
+            vals.push(v.clone());
+        }
         ProofExpr::Var(sym) => {
             let v = env
                 .get(sym)
@@ -218,10 +234,33 @@ fn handle_bin_lhs<'a>(
     Ok(())
 }
 
+fn check_int_bits(n: &Int) -> Result<(), ProofError> {
+    if n.bit_len() > MAX_PROOF_INT_BITS {
+        return Err(eval_err("integer bit length exceeds proof kernel ceiling"));
+    }
+    Ok(())
+}
+
+fn checked_int_val(n: Int) -> Result<ProofVal, ProofError> {
+    check_int_bits(&n).map(|()| ProofVal::Int(n))
+}
+
+fn check_val_bits(val: &ProofVal) -> Result<(), ProofError> {
+    let mut stack = vec![val];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ProofVal::Int(n) => check_int_bits(n)?,
+            ProofVal::Tuple(elems) => stack.extend(elems.iter()),
+            ProofVal::Bool(_) | ProofVal::Atom(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn apply_unary(op: UnOp, arg: &ProofVal) -> Result<ProofVal, ProofError> {
     match (op, arg) {
-        (UnOp::Neg, ProofVal::Int(n)) => Ok(ProofVal::Int(n.neg())),
-        (UnOp::Abs, ProofVal::Int(n)) => Ok(ProofVal::Int(n.abs())),
+        (UnOp::Neg, ProofVal::Int(n)) => checked_int_val(n.neg()),
+        (UnOp::Abs, ProofVal::Int(n)) => checked_int_val(n.abs()),
         (UnOp::Not, ProofVal::Bool(b)) => Ok(ProofVal::Bool(!*b)),
         _ => Err(eval_err("unary operator type mismatch")),
     }
@@ -239,18 +278,28 @@ fn apply_int_binary(op: IntBinOp, lhs: &ProofVal, rhs: &ProofVal) -> Result<Proo
     let (ProofVal::Int(a), ProofVal::Int(b)) = (lhs, rhs) else {
         return Err(eval_err("integer operator type mismatch"));
     };
+    check_int_bits(a)?;
+    check_int_bits(b)?;
     match op {
-        IntBinOp::Add => Ok(ProofVal::Int(a.add(b))),
-        IntBinOp::Sub => Ok(ProofVal::Int(a.sub(b))),
-        IntBinOp::Mul => Ok(ProofVal::Int(a.mul(b))),
+        IntBinOp::Add => checked_int_val(a.add(b)),
+        IntBinOp::Sub => checked_int_val(a.sub(b)),
+        IntBinOp::Mul => {
+            if !a.is_zero()
+                && !b.is_zero()
+                && a.bit_len().saturating_add(b.bit_len()).saturating_sub(1) > MAX_PROOF_INT_BITS
+            {
+                return Err(eval_err("integer bit length exceeds proof kernel ceiling"));
+            }
+            checked_int_val(a.mul(b))
+        }
         IntBinOp::DivEuclid => a
             .div_euclid(b)
-            .map(ProofVal::Int)
-            .map_err(|_| eval_err("division by zero")),
+            .map_err(|_| eval_err("division by zero"))
+            .and_then(checked_int_val),
         IntBinOp::ModEuclid => a
             .rem_euclid(b)
-            .map(ProofVal::Int)
-            .map_err(|_| eval_err("modulo by zero")),
+            .map_err(|_| eval_err("modulo by zero"))
+            .and_then(checked_int_val),
         IntBinOp::Lt => Ok(ProofVal::Bool(a < b)),
         IntBinOp::Le => Ok(ProofVal::Bool(a <= b)),
         IntBinOp::Gt => Ok(ProofVal::Bool(a > b)),
@@ -259,10 +308,7 @@ fn apply_int_binary(op: IntBinOp, lhs: &ProofVal, rhs: &ProofVal) -> Result<Proo
 }
 
 fn pop_val(vals: &mut Vec<ProofVal>) -> ProofVal {
-    match vals.pop() {
-        Some(v) => v,
-        None => ProofVal::Bool(false),
-    }
+    vals.pop().unwrap_or(ProofVal::Bool(false))
 }
 
 const fn eval_err(reason: &'static str) -> ProofError {
@@ -309,12 +355,13 @@ pub(crate) fn eval_exhaustive(
     let mut indices = vec![0usize; domain_vals.len()];
     let mut env: FastHashMap<SymId, ProofVal> =
         FastHashMap::with_capacity_and_hasher(domain_vals.len(), Default::default());
+    let mut step_budget = MAX_EVAL_STEPS;
     loop {
         env.clear();
         for (slot, (var, vals)) in domain_vals.iter().enumerate() {
             env.insert(*var, vals[indices[slot]].clone());
         }
-        check_point(&domain_vals, &indices, &env, hyps, goal)?;
+        check_point(&domain_vals, &indices, &env, hyps, goal, &mut step_budget)?;
         if !advance_mixed_radix(&mut indices, &domain_vals) {
             break;
         }
@@ -329,6 +376,8 @@ fn materialize_domain(binding: &EvalBinding, limit: u32) -> Result<Vec<ProofVal>
             if lo > hi {
                 return Err(ProofError::EmptyEvalDomain { var: binding.var });
             }
+            check_int_bits(lo)?;
+            check_int_bits(hi)?;
             let span = hi.sub(lo).add(&Int::one());
             let Some(count_i64) = span.as_small() else {
                 return Err(ProofError::EvalDomainTooLarge {
@@ -355,6 +404,9 @@ fn materialize_domain(binding: &EvalBinding, limit: u32) -> Result<Vec<ProofVal>
         EvalDomain::FiniteVals(vals) => {
             if vals.is_empty() {
                 return Err(ProofError::EmptyEvalDomain { var: binding.var });
+            }
+            for v in vals {
+                check_val_bits(v)?;
             }
             Ok(vals.clone())
         }
@@ -408,15 +460,16 @@ fn check_point(
     env: &FastHashMap<SymId, ProofVal>,
     hyps: &[ProofExpr],
     goal: &ProofExpr,
+    step_budget: &mut u64,
 ) -> Result<(), ProofError> {
     for h in hyps {
-        match eval_expr(h, env)? {
+        match eval_expr_with_budget(h, env, step_budget)? {
             ProofVal::Bool(true) => {}
             ProofVal::Bool(false) => return Ok(()),
             _ => return Err(eval_err("hypothesis did not evaluate to bool")),
         }
     }
-    match eval_expr(goal, env)? {
+    match eval_expr_with_budget(goal, env, step_budget)? {
         ProofVal::Bool(true) => Ok(()),
         ProofVal::Bool(false) => {
             let bindings = domain_vals

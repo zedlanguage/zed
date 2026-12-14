@@ -380,6 +380,43 @@ fn proof_kernel_tactics_omega_and_discharge_differential_parity() -> TestRes {
     let bad_case_wire = encode_proof_term(&bad_case_term);
     assert!(ProofKernel::verify(&ctx, &ProofExpr::bool_lit(true), &bad_case_term).is_err());
 
+    // Repeated-squaring bigint DoS negative control: MUST fail closed in both Rust and selfhost Zed.
+    let mut sq_goal = ProofExpr::eq(ProofExpr::var(SymId(120)), ProofExpr::var(SymId(120)));
+    for k in (1..=20u32).rev() {
+        let prev = ProofExpr::var(SymId(100 + k - 1));
+        sq_goal = ProofExpr::Let {
+            name: SymId(100 + k),
+            value: Box::new(ProofExpr::binary(BinOp::Mul, prev.clone(), prev)),
+            body: Box::new(sq_goal),
+        };
+    }
+    sq_goal = ProofExpr::Let {
+        name: SymId(100),
+        value: Box::new(ProofExpr::int_lit(2)),
+        body: Box::new(sq_goal),
+    };
+    let sq_chain = ProofTerm::Chain {
+        kind: zed_verify::ChainKind::Equality,
+        claims: vec![
+            ProofExpr::bool_lit(true),
+            sq_goal,
+            ProofExpr::bool_lit(true),
+        ],
+        steps: vec![
+            ProofTerm::Eval {
+                domains: vec![],
+                max_points: 1,
+            },
+            ProofTerm::Eval {
+                domains: vec![],
+                max_points: 1,
+            },
+        ],
+    };
+    let sq_wire = encode_proof_term(&sq_chain);
+    let t_eq_t = ProofExpr::eq(ProofExpr::bool_lit(true), ProofExpr::bool_lit(true));
+    assert!(ProofKernel::verify(&ctx, &t_eq_t, &sq_chain).is_err());
+
     // Discharge Rung-2 Omega + Stirling second kind parity.
     let mut req = DischargeRequest::soundness(
         "omega_test",
@@ -421,7 +458,7 @@ bhex(bs: [int]) -> Utf8String = loop i {
 }.out;
 
 /// Runs Omega + ProofKernel + term_clone/term_eq + bilinear catalog + Discharge Rung-2 Omega.
-probe_omega_discharge(bad_case_wire: [int]) -> Utf8String = {
+probe_omega_discharge(bad_case_wire: [int], sq_wire: [int]) -> Utf8String = {
   x = sym_id(0);
   hyps = [expr_le(expr_int(3), expr_binary(#mul, expr_int(2), expr_var(x)))];
   goal = expr_le(expr_int(2), expr_var(x));
@@ -438,6 +475,13 @@ probe_omega_discharge(bad_case_wire: [int]) -> Utf8String = {
     #err(_) -> "dec_err",
     #ok(t) -> match kernel_verify(ctx, expr_bool(true), t) { #err(_) -> "rej", #ok(_) -> "bad_acc" },
   };
+  dos1 = match kernel_decode_proof_term(sq_wire) {
+    #err(_) -> "dec_err",
+    #ok(t) -> match kernel_verify(ctx, expr_binary(#eq, expr_bool(true), expr_bool(true)), t) {
+      #err(_) -> "rej",
+      #ok(_) -> "bad_acc",
+    },
+  };
   cat = match tactics_verify_catalog() { #ok(xs) -> int_dec_str(xs.len), #err(_) -> "cat_err" };
   req0 = discharge_request_soundness("omega_test", [obligation_binder_new(x, #bdInt)], goal) with {
     premises = hyps,
@@ -452,14 +496,17 @@ probe_omega_discharge(bad_case_wire: [int]) -> Utf8String = {
     _ -> "not_proved",
   };
   st = int_dec_str(discharge_stirling_second_kind(5, 2));
-  om ++ "|" ++ rpr1 ++ "|" ++ cat ++ "|" ++ dis ++ "|" ++ st
+  om ++ "|" ++ rpr1 ++ "|" ++ dos1 ++ "|" ++ cat ++ "|" ++ dis ++ "|" ++ st
 };
 "#,
     );
     let oracle = Oracle::compile("proofs_omega", &glue, &["probe_omega_discharge"])?;
     assert_eq!(
-        oracle.call_str("probe_omega_discharge", &[bytes_val(&bad_case_wire)])?,
-        format!("{rust_term_hex}|{rust_thm_hex}|rej|5|{rust_art_hex}|{s52}")
+        oracle.call_str(
+            "probe_omega_discharge",
+            &[bytes_val(&bad_case_wire), bytes_val(&sq_wire)],
+        )?,
+        format!("{rust_term_hex}|{rust_thm_hex}|rej|rej|5|{rust_art_hex}|{s52}")
     );
     Ok(())
 }

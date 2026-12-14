@@ -35,6 +35,7 @@ mod contify_flow;
 mod contify_hierarchy;
 mod contify_lower;
 mod contify_meta;
+mod contify_par;
 mod contify_plan;
 mod contify_region_ops;
 mod contify_rewrite;

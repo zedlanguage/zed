@@ -8,13 +8,14 @@
 
 use zed_ds::{DenseMap, Id};
 use zed_zir::{
-    ApplyTarget, EdgeFact, FuncId, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId,
+    ApplyTarget, EdgeFact, FuncId, IdSpan, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId,
     ValueOrigin, ZirModule, ZirType,
 };
 
 use super::affine_wf::{AffineWavefrontShape, solve_affine_wavefront};
 use super::analyze_domain::{DomainInput, ParamDomain, path_conditions, plan_domain};
 use super::guard::{GuardArena, GuardCtx, const_int_of};
+pub(crate) use super::special_func_mask;
 
 /// Maximum number of recursion indices lowered.
 pub(crate) const MAX_REC_DIMS: usize = 6;
@@ -116,6 +117,8 @@ pub(crate) struct BodyScan {
     pub(crate) else_parent: DenseMap<RegionId, NodeId>,
     /// Direct self-call nodes.
     pub(crate) calls: Vec<NodeId>,
+    /// Maximum simultaneously live direct self-calls along any single execution path.
+    pub(crate) max_path_calls: usize,
 }
 
 /// Analyzes `fid`, returning a certified plan or a fail-closed rejection.
@@ -144,7 +147,7 @@ pub(crate) fn analyze_func(
         return Err(Reject::Shape);
     }
     let scan = scan_body(module, fid, body)?;
-    if scan.calls.len() < 2 {
+    if scan.max_path_calls < 2 {
         return Err(Reject::NotRecursive);
     }
     if scan.calls.len() > MAX_SELF_CALLS {
@@ -169,6 +172,7 @@ pub(crate) fn analyze_func(
     let pcs = path_conditions(&ctx, &mut arena, &scan, body, &calls);
     let input = DomainInput {
         body,
+        parent: &scan.parent,
         pcs: &pcs,
         calls: &calls,
         deps: &deps,
@@ -189,6 +193,11 @@ pub(crate) fn analyze_func(
     })
 }
 
+enum ChildGroup {
+    Gamma(IdSpan),
+    Else(RegionId, IdSpan, Option<RegionId>),
+}
+
 /// Walks the body region tree, admitting only pure scalar/collection-query
 /// primitives, constants, parameter loads, `Gamma`, and direct self-calls.
 pub(crate) fn scan_body(
@@ -200,10 +209,13 @@ pub(crate) fn scan_body(
         parent: DenseMap::with_capacity(module.regions.len()),
         else_parent: DenseMap::with_capacity(module.regions.len()),
         calls: Vec::new(),
+        max_path_calls: 0,
     };
+    let mut order: Vec<(RegionId, usize, Vec<ChildGroup>)> = Vec::new();
     let mut stack = vec![body];
     while let Some(rid) = stack.pop() {
         let reg = module.regions.get(rid).ok_or(Reject::Shape)?;
+        let (mut local_calls, mut groups) = (0usize, Vec::new());
         for &nid in &reg.nodes {
             let node = module.nodes.get(nid).ok_or(Reject::Shape)?;
             match node.kind {
@@ -213,11 +225,11 @@ pub(crate) fn scan_body(
                 NodeKind::Apply {
                     target: ApplyTarget::Direct(callee),
                 } if callee == fid => {
-                    let outs = module.node_outputs(nid).unwrap_or(&[]);
-                    if outs.len() != 1 {
+                    if module.node_outputs(nid).unwrap_or(&[]).len() != 1 {
                         return Err(Reject::Shape);
                     }
                     scan.calls.push(nid);
+                    local_calls += 1;
                     continue;
                 }
                 NodeKind::Gamma { branches } => {
@@ -226,6 +238,7 @@ pub(crate) fn scan_body(
                         scan.parent.insert(br, (nid, b));
                         stack.push(br);
                     }
+                    groups.push(ChildGroup::Gamma(branches));
                 }
                 NodeKind::ElseHandle {
                     body: eb,
@@ -243,6 +256,7 @@ pub(crate) fn scan_body(
                         scan.else_parent.insert(d, nid);
                         stack.push(d);
                     }
+                    groups.push(ChildGroup::Else(eb, arms, default_arm));
                 }
                 _ => return Err(Reject::Impure),
             }
@@ -255,9 +269,47 @@ pub(crate) fn scan_body(
                 return Err(Reject::Impure);
             }
         }
+        order.push((rid, local_calls, groups));
     }
     scan.calls.sort_unstable();
+    scan.max_path_calls = max_path_self_calls(module, body, order);
     Ok(scan)
+}
+
+/// Maximum direct self-calls executed along any single path through `body`.
+fn max_path_self_calls(
+    module: &ZirModule,
+    body: RegionId,
+    order: Vec<(RegionId, usize, Vec<ChildGroup>)>,
+) -> usize {
+    let mut live: DenseMap<RegionId, usize> = DenseMap::with_capacity(module.regions.len());
+    for (rid, mut count, groups) in order.into_iter().rev() {
+        for g in groups {
+            count += match g {
+                ChildGroup::Gamma(brs) => module
+                    .gamma_branches(brs)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|&r| live.get(r).copied())
+                    .max()
+                    .unwrap_or(0),
+                ChildGroup::Else(eb, arms, def) => {
+                    let arm_max = module
+                        .else_arms(arms)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|a| a.handler)
+                        .chain(def)
+                        .filter_map(|r| live.get(r).copied())
+                        .max()
+                        .unwrap_or(0);
+                    live.get(eb).copied().unwrap_or(0) + arm_max
+                }
+            };
+        }
+        live.insert(rid, count);
+    }
+    live.get(body).copied().unwrap_or(0)
 }
 
 /// Pure, effect-free primitives admitted in a lowered body (no closures,
@@ -438,27 +490,4 @@ fn dedup_deps(calls: &[NodeId], raw: Vec<Vec<i64>>) -> (Vec<Vec<i64>>, Vec<(Node
         .map(|(&c, d)| (c, uniq.binary_search(d).unwrap_or(0)))
         .collect();
     (uniq, mapped)
-}
-
-/// Marks functions whose bodies must never be rewritten (tags and boundaries).
-pub(crate) fn special_func_mask(module: &ZirModule) -> Vec<bool> {
-    let n = module.funcs.len();
-    let mut special = vec![false; n];
-    let mut mark = |fid: FuncId| {
-        if let Some(slot) = special.get_mut(fid.index()) {
-            *slot = true;
-        }
-    };
-    module.cryptosafe_funcs.iter().for_each(|&f| mark(f));
-    module.memoized_funcs.iter().for_each(|&f| mark(f));
-    module.intrinsics.iter().for_each(|t| mark(t.func));
-    module.c_exports.iter().for_each(|e| mark(e.func));
-    module.foreign_imports.iter().for_each(|i| mark(i.func));
-    module.linalg_tags.iter().for_each(|t| mark(t.func));
-    module.ad_sites.iter().for_each(|s| mark(s.func));
-    for tv in &module.tier_variants {
-        mark(tv.base_func);
-        mark(tv.variant_func);
-    }
-    special
 }

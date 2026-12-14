@@ -1,9 +1,12 @@
 //! Naive recursion -> bottom-up affine-wavefront DP lowering (`Wave O22A`) in pure `DotAssign` Zed.
 //!
-//! Mirrors:
-//! crates/zed-opt/src/rec_dp/{mod,analyze,analyze_domain,guard,emit,lower_1d,lower_matrix,lower_nd}.rs
+//! Mirrors: crates/zed-opt/src/rec_dp/mod.rs, crates/zed-opt/src/rec_dp/analyze.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/emit.rs, crates/zed-opt/src/rec_dp/lower_1d.rs
 
 import opt.rec_dp_affine.{AffineWavefrontShape, solve_affine_wavefront};
+
+import opt.rec_dp_dom.{max_path_self_calls};
 
 import zir.error.{ZirError};
 
@@ -279,7 +282,8 @@ local scan_self_calls(m: ZirModule, fid: FuncId, body: RegionId) -> #ok([NodeId]
     calls' = ns_c;
     ok' = ns_ok;
   };
-  if !st.ok { #err(#shape) } else if st.calls.len < 2 { #err(#notRecursive) } else if st.calls.len > 64 {
+  path_calls = max_path_self_calls(m, fid, body);
+  if !st.ok { #err(#shape) } else if path_calls < 2 { #err(#notRecursive) } else if st.calls.len > 64 {
     #err(#deps)
   } else { #ok(st.calls) }
 }

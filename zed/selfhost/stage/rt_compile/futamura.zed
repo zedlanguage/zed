@@ -21,7 +21,7 @@ import stage.memo.{MixResidualCache};
 
 import stage.rt_compile.admit.{check_taint, collect_target_param_taints, hash_bta_seeds, validate_admission};
 
-import stage.rt_compile.admit_facts.{has_transitive_secret_or_cryptosafe};
+import stage.rt_compile.admit_facts.{has_transitive_secret_or_cryptosafe, hash_pre_spec_structural};
 
 import stage.rt_compile.cache.{RtCompileCache};
 
@@ -40,8 +40,6 @@ import stage.rt_compile.policy.{
 };
 
 import stage.rt_compile.project.{RtCompileOutcome, RtCompileRequest, project_rt_compile};
-
-import zir.hash.{alpha_hash_module};
 
 import zir.ir.{ZirModule};
 
@@ -196,9 +194,9 @@ rt_compile_second_projection(req: SecondProjectionRequest, interner: StringInter
         #err(e) -> #err(e),
         #ok(_) -> match validate_second_proj_mask(req, param_taints) {
           #err(e) -> #err(e),
-          #ok(canon_mask) -> match alpha_hash_module(req.interp_zir, interner) {
+          #ok(canon_mask) -> match hash_pre_spec_structural(req.interp_zir, interner) {
             #err(ze) -> #err(#stageErr(#invalidZir(ze))),
-            interp_alpha_digest -> match analyze_bta(
+            #ok((interp_alpha_digest, interp_structural_digest)) -> match analyze_bta(
               req.interp_zir,
               req.seeds,
               interner,
@@ -208,7 +206,7 @@ rt_compile_second_projection(req: SecondProjectionRequest, interner: StringInter
               #ok(bta) -> {
                 seeds_digest = hash_bta_seeds(req.seeds, interner);
                 compiler_digest = compute_compiler_digest(
-                  interp_alpha_digest,
+                  interp_structural_digest,
                   bta.digest,
                   seeds_digest,
                   req.interp_func,

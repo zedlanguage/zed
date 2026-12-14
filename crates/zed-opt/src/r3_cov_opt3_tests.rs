@@ -4,14 +4,17 @@
 
 use std::error::Error;
 
-use zed_intern::Interner;
-use zed_num::Int;
+use zed_hash::Digest;
+use zed_intern::{Interner, SymId};
+use zed_num::{CanonF64, Int};
 use zed_span::Span;
 use zed_verify::AlgebraLawId;
 use zed_zir::{
-    AliasClass, ConstVal, EdgeFact, EmptyLevelPolicy, KeyPath, KeyStep, LineageTransform,
-    ModuleBuilder, NodeRemapInfo, OriginDescriptor, ParamSpec, PortOp, PrimOp, RegionKind, ValueId,
-    ValueKeyPath, ZirRemapOp, ZirType,
+    AliasClass, ApplyTarget, ConstVal, EdgeFact, EmptyLevelPolicy, KeyPath, KeyStep,
+    LineageTransform, ModuleBuilder, NodeKind, NodeRemapInfo, OriginDescriptor, ParamSpec, PortOp,
+    PrimOp, RegionKind, ReindexEmitSpec, RemapMoveKind, ValueId, ValueKeyPath,
+    ZIR_INJECTIVITY_CATALOG_VERSION, ZirAdKind, ZirAdSite, ZirCatalogEntry, ZirEdgeInvertibility,
+    ZirInjectivityCert, ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_cert,
 };
 
 use crate::fuse::guards::prefix_scan_sound_to_sequentialize;
@@ -19,7 +22,10 @@ use crate::fuse::prune::downgrade_shared_container_aliases;
 use crate::laws::guards::{lambda_arity, lambda_body_of, proved_nonzero_int, static_failure_atom};
 use crate::laws::index::ModuleIndex;
 use crate::laws::linear::port_const_int_key;
-use crate::{FuseConfig, LawConfig, PortCommutativity, apply_law, fuse_module};
+use crate::{
+    AdOptConfig, FuseConfig, LawConfig, PortCommutativity, apply_law, fuse_module,
+    optimize_ad_module,
+};
 
 type Res = Result<(), Box<dyn Error>>;
 
@@ -360,5 +366,123 @@ fn cov_opt_fuse_analyze_loop_load_param_guards_and_prune_edges() -> Res {
     ));
     downgrade_shared_container_aliases(&mut m);
     let _ = fuse_module(&m, &interner, &FuseConfig::default())?;
+    Ok(())
+}
+
+fn affine_reindex_spec(interner: &Interner) -> ReindexEmitSpec {
+    let mut cert = ZirInjectivityCert {
+        catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+        entry: ZirCatalogEntry::StrictMonotone,
+        invertibility: ZirEdgeInvertibility::Bijective,
+        requires_collision_atom: false,
+        digest: Digest::ZERO,
+        detail: ZirWitnessDetail::MonotoneIntAffine {
+            slope: Int::from(2),
+            offset: Int::one(),
+        },
+        sub_witnesses: Vec::new(),
+    };
+    cert.digest = alpha_hash_cert(&cert, interner);
+    ReindexEmitSpec {
+        move_kind: RemapMoveKind::Repack,
+        cert,
+        lineage: LineageTransform::Preserve,
+        empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+        may_collide: false,
+        keypath: None,
+    }
+}
+
+#[test]
+fn reindex_fusion_rejects_arity2_key_lambdas_and_ad_opt_scopes_reals() -> Res {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let p_map = [ParamSpec::new(f_map_int())];
+    let (fid, rid, ps) = b.begin_function(it.intern("law2_a2"), &p_map, true, sp())?;
+    b.set_entry(fid);
+    let (l1, lp1) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
+    b.set_region_results(l1, &[lp1[0]])?;
+    let fn1 = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Int],
+    });
+    let (_, u_lam) = b.emit_lambda(rid, l1, 1, 1, &[], fn1, sp())?;
+    let p_int2 = [ParamSpec::new(f_int()), ParamSpec::new(f_int())];
+    let (l2, lp2) = b.create_region(RegionKind::Lambda, &p_int2)?;
+    b.set_region_results(l2, &[lp2[0]])?;
+    let fn2 = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int, ZirType::Int],
+        results: vec![ZirType::Int],
+    });
+    let (_, b_lam) = b.emit_lambda(rid, l2, 2, 1, &[], fn2, sp())?;
+    let spec = affine_reindex_spec(&it);
+    let mut cur = ps[0];
+    for lam in [b_lam, u_lam, u_lam, b_lam] {
+        (_, cur) = b.emit_reindex(rid, cur, lam, None, spec.clone(), f_map_int(), sp())?;
+    }
+    b.set_region_results(rid, &[cur])?;
+    let res = apply_law(
+        &b.finish(),
+        &it,
+        AlgebraLawId::ReindexFusion,
+        &LawConfig::default(),
+    )?;
+    assert_eq!(res.stats.rewrites_applied, 0);
+
+    // Scoped `#reals` AD cleanup: non-AD and strict-IEEE AD functions keep `x * 0.0`.
+    let f_f64 = EdgeFact::typed(ZirType::F64);
+    let fp1 = [ParamSpec::new(f_f64.clone())];
+    let mut ba = ModuleBuilder::new();
+    let mut add_mul_zero = |sym, exp| -> Result<zed_zir::FuncId, zed_zir::ZirError> {
+        let (f, r, p) = ba.begin_function(sym, &fp1, exp, sp())?;
+        let (_, z) = ba.emit_const(r, ConstVal::F64(CanonF64::new(0.0)), f_f64.clone(), sp())?;
+        let (_, m) = ba.emit_prim(r, PrimOp::Mul, &[p[0], z], f_f64.clone(), sp())?;
+        ba.set_region_results(r, &[m])?;
+        Ok(f)
+    };
+    let f_user = add_mul_zero(it.intern("user_ieee"), true)?;
+    let f_strict = add_mul_zero(it.intern("ad_strict"), true)?;
+    let f_hlp = add_mul_zero(SymId(0x7800_0001), false)?;
+    let (f_reals, rr, pr) = ba.begin_function(it.intern("ad_reals"), &fp1, true, sp())?;
+    let (_, bt) = ba.emit_const(rr, ConstVal::Bool(true), f_bool(), sp())?;
+    let (br0, _) = ba.create_region(RegionKind::GammaBranch, &[])?;
+    let f64s = std::slice::from_ref(&f_f64);
+    let (_, cu) = ba.emit_apply(br0, ApplyTarget::Direct(f_user), &[pr[0]], f64s, sp())?;
+    ba.set_region_results(br0, &cu)?;
+    let (br1, _) = ba.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, ch) = ba.emit_apply(br1, ApplyTarget::Direct(f_hlp), &[pr[0]], f64s, sp())?;
+    let (_, z_r) = ba.emit_const(br1, ConstVal::F64(CanonF64::new(0.0)), f_f64.clone(), sp())?;
+    let (_, ar) = ba.emit_prim(br1, PrimOp::Add, &[ch[0], z_r], f_f64.clone(), sp())?;
+    ba.set_region_results(br1, &[ar])?;
+    let (_, gr) = ba.emit_gamma(rr, bt, &[], &[br0, br1], f64s, sp())?;
+    ba.set_region_results(rr, &gr)?;
+    let mut ma = ba.finish();
+    let mk_site = |func, use_reals| ZirAdSite {
+        func,
+        primal_func: f_user,
+        kind: ZirAdKind::Grad,
+        axis: 0,
+        use_reals,
+        kinks_zero: false,
+        checkpoints: None,
+        steps: None,
+        lowered: true,
+    };
+    ma.ad_sites = vec![mk_site(f_strict, false), mk_site(f_reals, true)];
+    let strict_out = optimize_ad_module(&ma, &AdOptConfig::strict_ieee())?;
+    assert_eq!(strict_out.stats.identities_folded, 0);
+    let out = optimize_ad_module(&ma, &AdOptConfig::reals())?;
+    assert_eq!(out.stats.identities_folded, 2);
+    for fid in [f_user, f_strict] {
+        let body = out.module.funcs.get(fid).ok_or("missing func")?.body;
+        let reg = out.module.regions.get(body).ok_or("missing reg")?;
+        let has_mul = reg.nodes.iter().any(|&n| {
+            out.module
+                .nodes
+                .get(n)
+                .is_some_and(|nd| matches!(nd.kind, NodeKind::Prim(PrimOp::Mul)))
+        });
+        assert!(has_mul);
+    }
     Ok(())
 }

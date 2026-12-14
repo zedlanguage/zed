@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod cleanup;
+mod cleanup_pred;
 mod rebuild;
 mod rebuild_par;
 mod revolve;
