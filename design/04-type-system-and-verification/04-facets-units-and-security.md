@@ -24,7 +24,7 @@ Every facet declares one of three kinds, and the type checker enforces the power
 
 | Kind | Algebraic Structure | Typing & Value Equality | Proof Requirement | Examples |
 |---|---|---|---|---|
-| `#semantic` | Finite lattice, prelude lattice, or finite-dimensional vector space over $\mathbb{Q}$ | Participates in typing; participates in equality except `order`, which participates in typing only ([Values and Equality](../03-core-calculus-and-semantics/02-values-and-equality.md)) | Total monotone transfer (or decidable linear algebra over $\mathbb{Q}$); rejects invalid combinations, never licenses optimizations | `units`, `taint`, `order`, `inexact`, `precision` |
+| `#semantic` | Finite lattice, prelude lattice, or finite-dimensional vector space over $\mathbb{Q}$ | Participates in typing; participates in equality except `order`, which participates in typing only ([Values and Equality](../03-core-calculus-and-semantics/02-values-and-equality.md)) | Total monotone transfer (or decidable linear algebra over $`\mathbb{Q}`$); rejects invalid combinations, never licenses optimizations | `units`, `taint`, `order`, `inexact`, `precision` |
 | `#evidence` | Finite or prelude lattice with concretization predicate `holds: (E, V) -> bool` | Never enters value equality; `::` reads are compile-time-stage only | Every transfer, projection, meet, and constant-sharing law must reach proof grade (`Proved` or `CheckedExhaustive`) where the facet is built | `associative`, `commutative`, `idempotent`, `injective`, user `parity` |
 | `#hint` | Finite or prelude lattice (no `holds` predicate) | Never changes program meaning or equality; may steer compilation and placement plans | Total monotone transfer | `layout`, `names`, `cost`, `dist`, `latency`, `staleness` |
 
@@ -182,7 +182,7 @@ seven = 7 with parity(#odd);  // Obligation holds(#odd, 7) discharged at rung 1
 2. **Compile-time stage:** No port operation is reachable from it.
 3. **Definite verdict:** Its partial evaluation (`mix`) over the checked program produces a concrete verdict without leaving residual dynamic branches.
 
-User checker tables are specialized once per content-addressed declaration via `mix(checker, tables)` ([Interleaved Check and Partial Evaluation](../05-compilation-and-runtime/02-interleaved-check-pe-dag.md)). Core checking uses **zero heuristic precision budgets or wall-clock timeouts**: every built-in checker domain is exact and polynomial ($O(n \log n)$ target), issuing a deterministic structural refusal whenever an obligation leaves its fragment ([Domains and Solvers](./02-domains-and-solvers.md)).
+User checker tables are specialized once per content-addressed declaration via `mix(checker, tables)` ([Interleaved Check and Partial Evaluation](../05-compilation-and-runtime/02-interleaved-check-pe-dag.md)). Core checking uses **zero heuristic precision budgets or wall-clock timeouts**: every built-in checker domain is exact and polynomial ($`O(n \log n)`$ target), issuing a deterministic structural refusal whenever an obligation leaves its fragment ([Domains and Solvers](./02-domains-and-solvers.md)).
 
 ### 2.3 Surface Spellings, Attachment, Repeatability, and Removal
 
@@ -301,9 +301,9 @@ A physical unit grades any numeric carrier (`int`, fixed-width integers, `rat`, 
 | `asin`, `acos`, `atan` | `1` (no kind) | `rad` |
 | `atan2(y, x)` | Equal non-point, non-log units and kinds | `rad` |
 | `exp`, `sinh`, `cosh`, `tanh`, `log1p`, `expm1` | `1` (no kind) (or `log(u)` for `exp`, §4.12) | `1` (or `u` for `exp(log(u))`) |
-| `log`, `log2`, `log10` | Non-point unit $u$ with no kind | `log(u)`, `log2(u)`, `log10(u)` (§4.12; `1` when $u = 1$) |
+| `log`, `log2`, `log10` | Non-point unit $u$ with no kind | `log(u)`, `log2(u)`, `log10(u)` (§4.12; `1` when $`u = 1`$) |
 | Reduction `>< (+)` | Elements of uniform unit $u$ | $u$ |
-| Reduction `>< (*)` | Elements in `1` unless level length is a compile-time constant $k$ | `1` (or $u^k$ for constant length $k$) |
+| Reduction `>< (*)` | Elements in `1` unless level length is a compile-time constant $k$ | `1` (or $u^k$ for constant length $`k`$) |
 
 Unannotated numeric literals and unitless values carry no unit fact; they act as `1` (no kind) everywhere except when meeting a value carrying `assumedUnits(u)` (§4.6). On a value that already has a unit fact (including `1`), `with units(t)` checks equality rather than assigning (`(d / d) with units("%")` is rejected, offering `(d / d).to("%")`).
 
@@ -396,7 +396,7 @@ struct UnitSpelling { spelling: UnitName, means: UnitText }
    - Prefix symbol attached to every symbol (`name`, `symbols`) and `ascii` spelling (with micro accepted as U+03BC `μ`, U+00B5 `µ`, and ASCII `u`).
    - Lowercase prefix name attached without space/hyphen to each entry of `words`, once as written and once with the word's first letter capitalized (e.g., `micrometre`, `microMetre`, `micrometer`, `microMeter`, `kiloohm`, `kiloOhm`, `kibibyte`, `kibiByte`).
    - Prefix symbols never attach to words; prefix names never attach to symbols; prefixed names never take a second prefix; plurals (`metres`, `bytes`, `bits`, `codepoints`) are rejected with the singular in the repair menu.
-3. **Whole-name lookup:** Every unit name is looked up whole in one prebuilt hash table ($O(\text{length})$ lookup; total table size linear in $(1+q)(s+2w)$). Names are never split heuristically into prefix + stem (so `min` is never milli-inch). Any spelling mapped to two distinct meanings is rejected, naming both declarations. The prelude table contains **948 collision-free entries** (877 physical + 71 information/text), verified by folding lookalike Unicode code points (`U+00B5`→`U+03BC`, `U+212B`→`U+00C5`, `U+2126`→`U+03A9`, `U+2103`→`°C`, `U+212A`/`U+039A`→`K`) and sorting in $O(t \log t)$.
+3. **Whole-name lookup:** Every unit name is looked up whole in one prebuilt hash table ($`O(\text{length})`$ lookup; total table size linear in $`(1+q)(s+2w)`$). Names are never split heuristically into prefix + stem (so `min` is never milli-inch). Any spelling mapped to two distinct meanings is rejected, naming both declarations. The prelude table contains **948 collision-free entries** (877 physical + 71 information/text), verified by folding lookalike Unicode code points (`U+00B5`→`U+03BC`, `U+212B`→`U+00C5`, `U+2126`→`U+03A9`, `U+2103`→`°C`, `U+212A`/`U+039A`→`K`) and sorting in $O(t \log t)$.
 4. **Unicode & ASCII parity:** Every non-ASCII unit symbol has an exact ASCII spelling (`u` for `μ` prefix, `Ang` for `Å`, `Ohm` for `Ω`, `deg` for `°`, `degC` for `°C`, `degK` for `°K`, `arcmin` / `'` for `′`, `arcsec` / `"` for `″`). Because Zed source is NFC-normalized ([Lexical Structure](../02-lexical-and-syntax/01-lexical-structure.md)), U+2126, U+212B, and U+212A normalize before lexing; U+2103 (`℃`) and U+2113 (`ℓ`) are declared in `symbols`. Greek capital Kappa (`Κ`, U+039A) is rejected with `K` in its repair menu. Eponymous units accept capitalized and accented spellings (`ampere`/`Ampere`/`ampère`/`Ampère`, all 8 writings of `angstrom`–`Ångström`, `röntgen`/`Röntgen`/`Roentgen`, `ørsted`/`Ørsted`/`Oersted`).
 
 ### 4.5 Complete Prelude Units Reference
@@ -490,7 +490,7 @@ Measured physical constants (dalton, solar mass, Planck units, hartree, Bohr rad
 - Text defines three incompatible count units: `B` for UTF-8 bytes (`s::u8`, `s::char8`, `U8String`), `char16` for UTF-16 code units (`s::chars`), and `codepoint` for Unicode scalar values (`s::codepoints`, default `s::len` on `Utf8String`/`Utf16String`/`Utf32String`). `char` and `chars` are rejected with `char16` and `codepoint` in the menu. Ordinary arrays remain keyed in `1`.
 - Prelude `Bytes` is `(int[0..<len] with assumedUnits("B")) -> u8`, so `fs::bytes[path]::len`, `utf8(s)::len`, and `randomBytes(n)::len` carry `B`.
 
-**`assumedUnits(u)` (normative):** `assumedUnits(u)` is a spelling of `units(u)` with a one-bit assumption flag ($O(1)$ per operand) permitting unitless numbers to be read in `u`. Writing both `units(u)` and `assumedUnits(u)` on one declaration is rejected. `assumedUnits(u)` is legal in **exactly three positions** and rejected everywhere else:
+**`assumedUnits(u)` (normative):** `assumedUnits(u)` is a spelling of `units(u)` with a one-bit assumption flag ($`O(1)`$ per operand) permitting unitless numbers to be read in `u`. Writing both `units(u)` and `assumedUnits(u)` on one declaration is rejected. `assumedUnits(u)` is legal in **exactly three positions** and rejected everywhere else:
 1. **Parameter or struct field:** `b: int with assumedUnits("B")`. Inside the body, `b` has unit `B`; unitless arguments bind as `B`; arguments with another unit rescale losslessly (§4.7).
 2. **Morphism key type (parenthesized):** `(int[0..<len] with assumedUnits("B")) -> u8`. Bare integer keys (`s::u8[0]`) read in `B`; keys with convertible units rescale losslessly.
 3. **Result type:** `f(...) -> int with assumedUnits("B")` (including `::len` of unit-keyed views). A unitless number meeting the result as the other operand of `+`, `-`, `min`, `max`, `==`, `<`/`<=`/`>`/`>=`, `clamp` bounds, range bounds, or a `len` domain refinement is read in `u` (`s::len > 3`, `0..<s::u8::len`, `Utf8String[len 1..=80]`). The assumption bit persists through `+`, `-`, `min`, `max`, `clamp`, unary `-`, `abs`, range keys, `*`/`div` by a unitless number, and name bindings; all other operations drop the assumption bit while keeping the unit.
@@ -522,14 +522,14 @@ This exact lossless argument rescaling is the **sole implicit rescaling** in Zed
 
 ### 4.9 Explicit Conversions (`.to(t)`)
 
-`x.to(t)` requires `t` to be a compile-time `UnitText` whose full base-expanded exponent vector equals `x`'s expanded vector (otherwise rejected with the missing ratio). The exact factor is computed symbolically as $r \cdot \pi^k \cdot \prod p_i^{q_i}$ ($r \in \mathbb{Q}_{>0}$, $k \in \mathbb{Z}$, $q_i \in \mathbb{Q}$):
-- On `rat`: the exact factor must be rational ($k = 0$ and all $q_i \in \mathbb{Z}$); `(1r with units("pc")).to("m")` and `km^(1/2)`→`m^(1/2)` are rejected, naming the irrational factor.
-- On `int`: the exact factor must also be an integer (except `bit`→`B`, which yields $\lceil n/8 \rceil$); `m`→`km` is rejected, offering conversion to `rat` first.
+`x.to(t)` requires `t` to be a compile-time `UnitText` whose full base-expanded exponent vector equals `x`'s expanded vector (otherwise rejected with the missing ratio). The exact factor is computed symbolically as $`r \cdot \pi^k \cdot \prod p_i^{q_i}`$ ($`r \in \mathbb{Q}_{\gt 0}`$, $k \in \mathbb{Z}$, $`q_i \in \mathbb{Q}`$):
+- On `rat`: the exact factor must be rational ($`k = 0`$ and all $`q_i \in \mathbb{Z}`$); `(1r with units("pc")).to("m")` and `km^(1/2)`→`m^(1/2)` are rejected, naming the irrational factor.
+- On `int`: the exact factor must also be an integer (except `bit`→`B`, which yields $`\lceil n/8 \rceil`$); `m`→`km` is rejected, offering conversion to `rat` first.
 - On floats: the exact composite ratio is computed symbolically and rounded **once** to the target format before multiplying.
 
 ### 4.10 Affine Point Units
 
-A unit with `offset != 0r` (`°C`, offset `273.15 K`) represents an affine reading rather than a linear magnitude. Four normative rules apply ($O(1)$ per operation):
+A unit with `offset != 0r` (`°C`, offset `273.15 K`) represents an affine reading rather than a linear magnitude. Four normative rules apply ($`O(1)`$ per operation):
 1. **Reading − Reading:** Subtracting two readings in the same point unit yields a difference in the underlying linear unit (`°C - °C` → `K`), canceling offsets exactly.
 2. **Reading ± Difference (and Difference + Reading):** Adding or subtracting a difference in the underlying linear unit (after alias expansion, e.g., `K`, `degK`, `°K`) yields a reading in the point unit, dividing by the point unit's scale factor if non-unit. Scaled names (`mK`) do not convert implicitly.
 3. **Forbidden linear operations:** `reading + reading`, `-reading`, `abs(reading)`, and any product, quotient, power, or `sqrt` involving a point unit are rejected (offering `t.to("K")`). Unit variables cannot instantiate to a point unit inside a product.
@@ -545,19 +545,19 @@ A unit with `offset != 0r` (`°C`, offset `273.15 K`) represents an affine readi
 
 ### 4.12 Logarithmic Units
 
-`log(x)`, `log2(x)`, and `log10(x)` on a non-point unit `u` with no kind produce logarithmic units `log(u)`, `log2(u)`, and `log10(u)` (base $b \in \lbrace e, 2, 10 \rbrace$ paired with exponent vector $u$; `log_b(1)` normalizes to `1`). Six normative rules enforce invariance under unit rescaling ($\log_b(k x) = \log_b(x) + \log_b(k)$):
+`log(x)`, `log2(x)`, and `log10(x)` on a non-point unit `u` with no kind produce logarithmic units `log(u)`, `log2(u)`, and `log10(u)` (base $b \in \lbrace e, 2, 10 \rbrace$ paired with exponent vector $u$; `log_b(1)` normalizes to `1`). Six normative rules enforce invariance under unit rescaling ($`\log_b(k x) = \log_b(x) + \log_b(k)`$):
 1. `log_b(u) + log_b(w)` → `log_b(u w)`; `log_b(u) - log_b(w)` → `log_b(u/w)`; `± 1` keeps `log_b(u)`; unary `-` yields `log_b(1/u)`.
 2. Multiplication by a compile-time `int`, `rat`, or decimal literal `k` gives `log_b(u^k)`; division by `k` gives `log_b(u^(1/k))`. Scaling by a runtime value is rejected.
 3. Comparisons (`==`..`>=`), `min`, `max` require matching logarithmic units; rounding functions preserve the logarithmic unit. Comparing `log(m)` with bare `0.0` is rejected (write `y > log(1.0 with units("m"))`).
 4. `exp(y)` maps `log(u)`→`u`; `2.0^y` maps `log2(u)`→`u`; `10.0^y` maps `log10(u)`→`u`. Base mismatches are rejected with matching base or `.to(...)` in the menu.
 5. Products/quotients of two logarithmic units, powers, `abs`, `sqrt`, nested logs, and unit-variable instantiation to a logarithmic unit are rejected.
-6. `.to` converts between logarithmic units of the same base-expanded dimension by adding $\log_b(\text{ratio})$ and scaling by $\log_{b_2}(b_1)$ (exact single rounding on floats; irrational terms rejected on `rat`).
+6. `.to` converts between logarithmic units of the same base-expanded dimension by adding $`\log_b(\text{ratio})`$ and scaling by $`\log_{b_2}(b_1)`$ (exact single rounding on floats; irrational terms rejected on `rat`).
 
 ### 4.13 Canonical Printing, $O(d \log d)$ Shortest Form, and String Formatting
 
 - **Written preservation:** Values retain their written unit expression through `*`/`/` cancellation for diagnostic derivations.
-- **Canonical base form:** Aliases expanded, scaled names and kind preserved; positive-exponent names in Unicode code-point order (or `1`), then `/` and negative-exponent names (parenthesized if $>1$), bare integer powers, parenthesized rational powers, trailing `#kind`. Single scaled names carrying their own declaration's kind print bare (`%`, `kBq`).
-- **$O(d \log d)$ single-alias shortest form:** Diagnostics print base form followed in parentheses by the shortest form if distinct (`kg m^2/s^2 (J)`). Because general minimum-factor alias decomposition is NP-hard, Zed searches exactly over the base form, $A^p$, and $A^p b^q$ (one alias $A$ of the same kind, one base/scaled coordinate $b$, nonzero $p, q \in \mathbb{Q}$). Ties break by: base form first, then prelude priority (`N`, `J`, `W`, `Pa`, `Hz`, `C`, `V`, `Ω`, `F`, `S`, `Wb`, `T`, `H`, `kat`), then program aliases in code-point order, then `b` in code-point order. Normalized direction vectors and 1-coordinate-deleted directions are indexed once in a hash-consed unique-representation treap per kind ($O(\sum s \log s)$ build, $O(d \log d)$ query per unit of support $d$).
+- **Canonical base form:** Aliases expanded, scaled names and kind preserved; positive-exponent names in Unicode code-point order (or `1`), then `/` and negative-exponent names (parenthesized if $`\gt 1`$), bare integer powers, parenthesized rational powers, trailing `#kind`. Single scaled names carrying their own declaration's kind print bare (`%`, `kBq`).
+- **$O(d \log d)$ single-alias shortest form:** Diagnostics print base form followed in parentheses by the shortest form if distinct (`kg m^2/s^2 (J)`). Because general minimum-factor alias decomposition is NP-hard, Zed searches exactly over the base form, $A^p$, and $A^p b^q$ (one alias $A$ of the same kind, one base/scaled coordinate $b$, nonzero $`p, q \in \mathbb{Q}`$). Ties break by: base form first, then prelude priority (`N`, `J`, `W`, `Pa`, `Hz`, `C`, `V`, `Ω`, `F`, `S`, `Wb`, `T`, `H`, `kat`), then program aliases in code-point order, then `b` in code-point order. Normalized direction vectors and 1-coordinate-deleted directions are indexed once in a hash-consed unique-representation treap per kind ($`O(\sum s \log s)`$ build, $O(d \log d)$ query per unit of support $`d`$).
 - **Byte printing:** Diagnostic byte counts print in `B` followed in parentheses by the unique decimal or binary prefixed byte unit giving the smallest integer $\ge 1$ when exact (`8388608 B (8 MiB)`, `125000000 B (125 MB)`, `1536 B`). No tie is possible because $1000^a \neq 1024^b$ for all $a, b \ge 1$.
 - **String interpolation (`"${x}"`):** Formats the number, one space, and its unit (`"3 m"`, `"25 %"`, `"23 B"`), omitting the space before angular `°`, `′`, and `″` per SI Brochure §5.4.3. Unitless values and `1` with no kind print bare; `"${x without units("m")}"` strips the unit explicitly.
 
@@ -633,7 +633,7 @@ Each automatic rewrite emits an informational build note identifying the site:
 3. **Padded loops with secret stops.** A loop with a **public bound** whose `break;` or `until` condition reads a secret (no port I/O, no recursion/stop, public-sized allocations only) is rewritten into a **padded loop** executing every iteration up to the public bound (`::frames` is rejected inside `@cryptosafe`; secret stops are never turned into loop counts):
    - Secret `break;` must stand at top level of the loop body as `if c { break; };` and secret `until` as `until c;`; nested secret `break;` forms are rejected with the top-level statement form as repair.
    - Branch-free flags track checkpoint reachability (`checkpoint_1 = active`, `checkpoint_{k+1} = checkpoint_k && !fired_k`, `stepCompleted = active && !anyBreak`).
-   - Primed state updates commit via `ctselect(stepCompleted, x', x)` (preserving prior state on `break;`). Step-local bindings commit via `ctselect(reached_y, y, #skippedByBreak)` where `reached_y` holds if active and either `stepCompleted` holds or `y` belongs to the upstream decision closure $U_k$ of a reached checkpoint ([Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md)). Inactive iterations leave held results unchanged; `::len` counts active iterations.
+   - Primed state updates commit via `ctselect(stepCompleted, x', x)` (preserving prior state on `break;`). Step-local bindings commit via `ctselect(reached_y, y, #skippedByBreak)` where `reached_y` holds if active and either `stepCompleted` holds or `y` belongs to the upstream decision closure $`U_k`$ of a reached checkpoint ([Generations and Recursion](../03-core-calculus-and-semantics/04-generations-and-recursion.md)). Inactive iterations leave held results unchanged; `::len` counts active iterations.
    - Every result field (and `::len`) becomes secret and must have statically fixed size.
 
 ### 7.3 Rejected Secret Operations and Fixed-Layout Binary Exception

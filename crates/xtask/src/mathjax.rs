@@ -1,10 +1,12 @@
-//! Pure-Rust Markdown MathJax validator (`cargo run -q -p xtask -- check-mathjax`).
+//! Pure-Rust Markdown MathJax & GitHub-GFM validator (`cargo run -q -p xtask -- check-mathjax`).
 //!
-//! Validates every inline (`$...$`), display (`$$...$$`), and fenced ` ```math `
-//! expression across all Markdown documents in the repository:
-//! - Balanced fenced code blocks, `$$` display blocks, and inline `$` delimiters.
+//! Validates every inline (`$...$`), GitHub backtick-inline (`` $`...`$ ``), display (`$$...$$`),
+//! and fenced ` ```math ` expression across all Markdown documents in the repository:
+//! - Balanced fenced code blocks, `$$` display blocks, `` $`...`$ ``, and inline `$` delimiters.
 //! - Balanced TeX braces (`{` / `}`), `\begin{env}` / `\end{env}`, and `\left` / `\right`.
-//! - Zero raw non-ASCII Unicode characters inside TeX math spans.
+//! - Zero raw non-ASCII Unicode, `\textunderscore`, or unescaped `_` inside `\text{...}`.
+//! - Zero GitHub GFM-vs-MathJax hazards (emphasis `_`/`*`, backslash unescaping in `$`/`$$`,
+//!   `($...$)` paren conflicts, alphanumeric-glued `$`, table `|`, or double-escaped `<`/`>`/`&`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,7 +31,98 @@ fn collect_md_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a single TeX math expression for brace, environment, `\left`/`\right`, and ASCII hygiene.
+fn has_gfm_backslash_escape(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            if matches!(
+                bytes[i + 1],
+                b'_' | b'&' | b';' | b'{' | b'}' | b'\\' | b'|' | b'*' | b'[' | b']'
+            ) {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn check_text_cmd_arg(label: &str, line: usize, src: &str, pos: usize) -> Result<usize, String> {
+    let bytes = src.as_bytes();
+    if bytes.get(pos) != Some(&b'{') {
+        return Ok(pos);
+    }
+    let (mut i, mut depth) = (pos + 1, 1i32);
+    while i < bytes.len() && depth > 0 {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'_' => {
+                return Err(format!(
+                    "{label}:{line}: unescaped `_` inside `\\text{{...}}` (use `\\_`)"
+                ));
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(pos)
+}
+
+fn handle_tex_command<'a>(
+    label: &str,
+    line: usize,
+    trimmed: &'a str,
+    cmd: &str,
+    pos: usize,
+    left_depth: &mut i32,
+    env_stack: &mut Vec<&'a str>,
+) -> Result<usize, String> {
+    match cmd {
+        "textunderscore" => Err(format!(
+            "{label}:{line}: `\\textunderscore` fails in MathJax text mode (use `\\_`)"
+        )),
+        "text" | "texttt" | "textrm" | "textbf" => check_text_cmd_arg(label, line, trimmed, pos),
+        "left" => {
+            *left_depth += 1;
+            Ok(pos)
+        }
+        "right" => {
+            *left_depth -= 1;
+            if *left_depth < 0 {
+                return Err(format!("{label}:{line}: unmatched `\\right`"));
+            }
+            Ok(pos)
+        }
+        "begin" => {
+            let (env, next_i) = parse_env_arg(label, line, trimmed, pos)?;
+            env_stack.push(env);
+            Ok(next_i)
+        }
+        "end" => {
+            let (env, next_i) = parse_env_arg(label, line, trimmed, pos)?;
+            match env_stack.pop() {
+                Some(open) if open == env => Ok(next_i),
+                Some(o) => Err(format!(
+                    "{label}:{line}: mismatched `\\end{{{env}}}` for `\\begin{{{o}}}`"
+                )),
+                None => Err(format!("{label}:{line}: unmatched `\\end{{{env}}}`")),
+            }
+        }
+        _ => Ok(pos),
+    }
+}
+
+/// Validates a single TeX math expression for brace, environment, `\left`/`\right`, and hygiene.
 pub(crate) fn validate_tex_expr(label: &str, line: usize, expr: &str) -> Result<(), String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
@@ -57,35 +150,15 @@ pub(crate) fn validate_tex_expr(label: &str, line: usize, expr: &str) -> Result<
                     i += 1;
                 }
                 let cmd = &trimmed[start..i];
-                match cmd {
-                    "left" => left_depth += 1,
-                    "right" => {
-                        left_depth -= 1;
-                        if left_depth < 0 {
-                            return Err(format!("{label}:{line}: unmatched `\\right`"));
-                        }
-                    }
-                    "begin" => {
-                        let (env, next_i) = parse_env_arg(label, line, trimmed, i)?;
-                        env_stack.push(env);
-                        i = next_i;
-                    }
-                    "end" => {
-                        let (env, next_i) = parse_env_arg(label, line, trimmed, i)?;
-                        match env_stack.pop() {
-                            Some(open) if open == env => i = next_i,
-                            Some(o) => {
-                                return Err(format!(
-                                    "{label}:{line}: mismatched `\\end{{{env}}}` for `\\begin{{{o}}}`"
-                                ));
-                            }
-                            None => {
-                                return Err(format!("{label}:{line}: unmatched `\\end{{{env}}}`"));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                i = handle_tex_command(
+                    label,
+                    line,
+                    trimmed,
+                    cmd,
+                    i,
+                    &mut left_depth,
+                    &mut env_stack,
+                )?;
             }
             b'{' => {
                 brace_depth += 1;
@@ -133,85 +206,224 @@ fn parse_env_arg<'a>(
     Ok((env, pos + close + 2))
 }
 
+fn check_gfm_plain_inline(
+    label: &str,
+    ln: usize,
+    line: &str,
+    open_idx: usize,
+    close_idx: usize,
+    is_table: bool,
+) -> Result<(), String> {
+    let expr = &line[open_idx + 1..close_idx];
+    if expr.starts_with(' ') || expr.ends_with(' ') {
+        return Err(format!(
+            "{label}:{ln}: leading/trailing space inside plain `$...$` breaks GitHub MathJax"
+        ));
+    }
+    let prev = line[..open_idx].chars().next_back().unwrap_or(' ');
+    let next = line[close_idx + 1..].chars().next().unwrap_or(' ');
+    if prev.is_alphanumeric() || next.is_alphanumeric() {
+        return Err(format!(
+            "{label}:{ln}: plain `$...$` glued to alphanumeric `{prev}`/`{next}` breaks GitHub"
+        ));
+    }
+    if prev == '(' || next == ')' {
+        return Err(format!(
+            "{label}:{ln}: plain `$...$` inside `(...)` breaks GitHub MathJax (use backtick math)"
+        ));
+    }
+    if expr.contains(['_', '*', '<', '>', '&', '~']) || has_gfm_backslash_escape(expr) {
+        return Err(format!(
+            "{label}:{ln}: GFM-sensitive punctuation/escape in plain `$...$` (use backtick math)"
+        ));
+    }
+    if is_table && expr.contains('|') {
+        return Err(format!(
+            "{label}:{ln}: raw `|` inside table-row inline math splits GFM cell (use `\\vert`)"
+        ));
+    }
+    Ok(())
+}
+
+fn check_gfm_backtick_inline(
+    label: &str,
+    ln: usize,
+    expr: &str,
+    is_table: bool,
+) -> Result<(), String> {
+    if expr.contains(['<', '>', '&']) {
+        return Err(format!(
+            "{label}:{ln}: raw `<`/`>`/`&` in backtick math double-escapes on GitHub (use `\\lt`)"
+        ));
+    }
+    if is_table && expr.contains('|') {
+        return Err(format!(
+            "{label}:{ln}: raw `|` inside table-row inline math splits GFM cell (use `\\vert`)"
+        ));
+    }
+    Ok(())
+}
+
+fn check_gfm_dollar_display(label: &str, ln: usize, expr: &str) -> Result<(), String> {
+    if has_gfm_backslash_escape(expr) || expr.contains(['<', '>', '&']) {
+        return Err(format!(
+            "{label}:{ln}: `$$...$$` with escapes or `<`/`>`/`&` is mangled by GitHub (use ```math)"
+        ));
+    }
+    Ok(())
+}
+
+struct MdMathState {
+    count: usize,
+    in_code: bool,
+    in_math_fence: bool,
+    in_display: bool,
+    fence_line: usize,
+    display_line: usize,
+    code_ticks: usize,
+    code_line: usize,
+    prev_blank: bool,
+    buf: String,
+}
+
+impl MdMathState {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            in_code: false,
+            in_math_fence: false,
+            in_display: false,
+            fence_line: 0,
+            display_line: 0,
+            code_ticks: 0,
+            code_line: 0,
+            prev_blank: true,
+            buf: String::new(),
+        }
+    }
+
+    fn step_fence(&mut self, label: &str, ln: usize, trimmed: &str) -> Result<(), String> {
+        let lang = trimmed.trim_start_matches('`').trim();
+        if self.in_math_fence {
+            validate_tex_expr(label, self.fence_line, &self.buf)?;
+            self.buf.clear();
+            self.count += 1;
+            self.in_math_fence = false;
+        } else if self.in_code {
+            self.in_code = false;
+        } else if lang == "math" {
+            self.in_math_fence = true;
+            self.fence_line = ln;
+            self.buf.clear();
+        } else {
+            self.in_code = true;
+            self.fence_line = ln;
+        }
+        self.prev_blank = false;
+        Ok(())
+    }
+
+    fn step_display(
+        &mut self,
+        label: &str,
+        ln: usize,
+        line: &str,
+        trimmed: &str,
+    ) -> Result<(), String> {
+        if self.in_display {
+            check_gfm_dollar_display(label, self.display_line, &self.buf)?;
+            validate_tex_expr(label, self.display_line, &self.buf)?;
+            self.buf.clear();
+            self.count += 1;
+            self.in_display = false;
+        } else {
+            if line.len() != trimmed.len() {
+                return Err(format!(
+                    "{label}:{ln}: indented `$$` breaks GitHub display math (use ```math)"
+                ));
+            }
+            if !self.prev_blank {
+                return Err(format!(
+                    "{label}:{ln}: `$$` without preceding blank line breaks GitHub GFM"
+                ));
+            }
+            self.in_display = true;
+            self.display_line = ln;
+            self.buf.clear();
+        }
+        self.prev_blank = false;
+        Ok(())
+    }
+}
+
 /// Validates all math expressions in a single Markdown document, returning the count checked.
 pub(crate) fn validate_markdown_mathjax(label: &str, text: &str) -> Result<usize, String> {
-    let (mut count, mut in_code, mut in_math_fence, mut in_display) = (0usize, false, false, false);
-    let (mut fence_line, mut display_line, mut code_ticks, mut code_line) =
-        (0usize, 0usize, 0usize, 0usize);
-    let mut buf = String::new();
+    let mut st = MdMathState::new();
     for (idx, line) in text.lines().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") && code_ticks == 0 {
-            let lang = trimmed.trim_start_matches('`').trim();
-            if in_math_fence {
-                validate_tex_expr(label, fence_line, &buf)?;
-                buf.clear();
-                count += 1;
-                in_math_fence = false;
-            } else if in_code {
-                in_code = false;
-            } else if lang == "math" {
-                in_math_fence = true;
-                fence_line = ln;
-                buf.clear();
+        if trimmed.starts_with("```") && st.code_ticks == 0 {
+            st.step_fence(label, ln, trimmed)?;
+            continue;
+        }
+        if st.in_math_fence || st.in_display {
+            if st.in_display && trimmed == "$$" && st.code_ticks == 0 {
+                st.step_display(label, ln, line, trimmed)?;
             } else {
-                in_code = true;
-                fence_line = ln;
+                st.buf.push_str(line);
+                st.buf.push('\n');
             }
             continue;
         }
-        if in_math_fence {
-            buf.push_str(line);
-            buf.push('\n');
+        if st.in_code {
             continue;
         }
-        if in_code {
+        if trimmed == "$$" && st.code_ticks == 0 {
+            st.step_display(label, ln, line, trimmed)?;
             continue;
         }
-        if trimmed == "$$" && code_ticks == 0 {
-            if in_display {
-                validate_tex_expr(label, display_line, &buf)?;
-                buf.clear();
-                count += 1;
-                in_display = false;
-            } else {
-                in_display = true;
-                display_line = ln;
-                buf.clear();
-            }
-            continue;
-        }
-        if in_display {
-            buf.push_str(line);
-            buf.push('\n');
-            continue;
-        }
-        if trimmed.is_empty() && code_ticks > 0 {
+        if trimmed.is_empty() && st.code_ticks > 0 {
             return Err(format!(
-                "{label}:{code_line}: unclosed inline backtick span"
+                "{label}:{}: unclosed inline backtick span",
+                st.code_line
             ));
         }
-        count += scan_line_math(label, ln, line, &mut code_ticks, &mut code_line)?;
+        st.count += scan_line_math(
+            label,
+            ln,
+            line,
+            trimmed.starts_with('|'),
+            &mut st.code_ticks,
+            &mut st.code_line,
+        )?;
+        st.prev_blank = trimmed.is_empty();
     }
-    if in_code || in_math_fence {
-        return Err(format!("{label}:{fence_line}: unclosed fenced code block"));
-    }
-    if in_display {
-        return Err(format!("{label}:{display_line}: unclosed `$$` math block"));
-    }
-    if code_ticks > 0 {
+    if st.in_code || st.in_math_fence {
         return Err(format!(
-            "{label}:{code_line}: unclosed inline backtick span"
+            "{label}:{}: unclosed fenced code block",
+            st.fence_line
         ));
     }
-    Ok(count)
+    if st.in_display {
+        return Err(format!(
+            "{label}:{}: unclosed `$$` math block",
+            st.display_line
+        ));
+    }
+    if st.code_ticks > 0 {
+        return Err(format!(
+            "{label}:{}: unclosed inline backtick span",
+            st.code_line
+        ));
+    }
+    Ok(st.count)
 }
 
 fn scan_line_math(
     label: &str,
     ln: usize,
     line: &str,
+    is_table: bool,
     code_ticks: &mut usize,
     code_line: &mut usize,
 ) -> Result<usize, String> {
@@ -238,13 +450,31 @@ fn scan_line_math(
                 i += run;
             }
             b'\\' => i += 2,
+            b'$' if bytes.get(i + 1) == Some(&b'`') => {
+                let start = i + 2;
+                let rel = line[start..]
+                    .find("`$")
+                    .ok_or_else(|| format!("{label}:{ln}: unclosed backtick math delimiter"))?;
+                let end = start + rel;
+                let expr = &line[start..end];
+                check_gfm_backtick_inline(label, ln, expr, is_table)?;
+                validate_tex_expr(label, ln, expr)?;
+                count += 1;
+                i = end + 2;
+            }
             b'$' => {
                 let is_double = bytes.get(i + 1) == Some(&b'$');
                 let delim_len = if is_double { 2 } else { 1 };
                 let start = i + delim_len;
                 let end = find_closing_dollar(bytes, start, is_double)
                     .ok_or_else(|| format!("{label}:{ln}: unclosed math delimiter"))?;
-                validate_tex_expr(label, ln, &line[start..end])?;
+                let expr = &line[start..end];
+                if is_double {
+                    check_gfm_dollar_display(label, ln, expr)?;
+                } else {
+                    check_gfm_plain_inline(label, ln, line, i, end, is_table)?;
+                }
+                validate_tex_expr(label, ln, expr)?;
                 count += 1;
                 i = end + delim_len;
             }

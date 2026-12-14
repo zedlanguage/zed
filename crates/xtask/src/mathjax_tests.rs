@@ -19,17 +19,18 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn valid_inline_display_and_fenced_math_pass() {
+fn valid_inline_backtick_display_and_fenced_math_pass() {
     let md = concat!(
         "# Sample\n",
-        "Inline $x + y = z$ and display $$\\frac{a}{b}$$ and escaped \\$100.\n",
+        "Inline $x + y = z$, backtick $`\\mathbf{x}_i = A_i \\mathbf{x}_{i-1}`$, display $$\\frac{a}{b}$$, escaped \\$100.\n",
         "Code span `$not math` and `` $also not$ `` ignored.\n",
-        "```rust\nlet cost = \"$10\";\n```\n",
-        "$$\n\\begin{aligned}\n\\left(a + b\\right) &= c \\\\\n\\{x\\} &= y\n\\end{aligned}\n$$\n",
+        "```rust\nlet cost = \"$10\";\n```\n\n",
+        "$$\na + b = c\n$$\n",
+        "```math\n\\begin{aligned}\n\\left(a + b\\right) &= c \\\\\n\\{\\text{is\\_empty}(x)\\} &= y\n\\end{aligned}\n```\n",
         "```math\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n```\n",
     );
     let count = validate_markdown_mathjax("sample.md", md).unwrap();
-    assert_eq!(count, 4);
+    assert_eq!(count, 6);
 }
 
 #[test]
@@ -48,9 +49,42 @@ fn rejects_all_malformed_tex_constructs() {
         ("\\begin{}x\\end{}", "empty environment"),
         ("x}", "unmatched `}`"),
         ("{x", "unclosed `{`"),
+        ("\\text{a\\textunderscore{}b}", "\\textunderscore"),
+        ("\\text{is_empty}", "unescaped `_`"),
+        ("\\texttt{bad_id}", "unescaped `_`"),
     ] {
         let err = validate_tex_expr("bad.md", 1, expr).unwrap_err();
         assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+    }
+    assert!(validate_tex_expr("ok.md", 1, "\\text{ok\\_id} + \\text x").is_ok());
+}
+
+#[test]
+fn rejects_github_gfm_vs_mathjax_hazards() {
+    for (md, needle) in [
+        ("Bad $ x + y $ space\n", "leading/trailing space"),
+        ("AoS$\\leftrightarrow$SoA\n", "glued to alphanumeric"),
+        ("Targeting ($O(n \\log n)$)\n", "inside `(...)`"),
+        (
+            "Sub $\\mathbf{x}_i = A_i \\mathbf{x}_{i-1}$\n",
+            "GFM-sensitive",
+        ),
+        ("Star $a * b$\n", "GFM-sensitive"),
+        ("Esc $\\{\\mathbf{d}\\}$\n", "GFM-sensitive"),
+        ("| A | $O(|x|)$ |\n", "splits GFM cell"),
+        ("Raw $`a < b`$\n", "double-escapes"),
+        ("| A | $`O(|x|)`$ |\n", "splits GFM cell"),
+        ("Unclosed $`x + y\n", "unclosed backtick math"),
+        ("No blank\n$$\nx = 1\n$$\n", "without preceding blank line"),
+        ("\n   $$\nx = 1\n   $$\n", "indented `$$`"),
+        ("\n$$\n\\{x\\}\n$$\n", "mangled by GitHub"),
+        ("Inline $$S <: T$$ bad\n", "mangled by GitHub"),
+    ] {
+        let err = validate_markdown_mathjax("gfm.md", md).unwrap_err();
+        assert!(
+            err.contains(needle),
+            "expected `{needle}` in `{err}` for `{md}`"
+        );
     }
 }
 
@@ -67,7 +101,7 @@ fn rejects_unclosed_delimiters_fences_and_backticks() {
             .contains("unclosed math")
     );
     assert!(
-        validate_markdown_mathjax("c.md", "$$\nx + y\n")
+        validate_markdown_mathjax("c.md", "\n$$\nx + y\n")
             .unwrap_err()
             .contains("unclosed `$$`")
     );

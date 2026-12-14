@@ -96,9 +96,9 @@ Types denote sets of runtime values partitioned into disjoint **carriers** (`Car
 
 Subtyping is defined strictly semantically:
 
-$$
+```math
 S <: T \iff \text{is\_empty}(S \mathbin{\&} !T)
-$$
+```
 
 Runtime testing `x is T` evaluates to `true` iff value `x` inhabits `T`'s set; consequently, `S <: T` holds iff `x is T` is `true` for every value `x` of `S`.
 
@@ -143,7 +143,9 @@ Surface forms fix `L` and `U` unambiguously:
 
 **Unified variance law (Normative):**
 
-$$(L_1 .. U_1 \to V_1) <: (L_2 .. U_2 \to V_2) \iff L_2 <: L_1 \;\land\; U_1 <: U_2 \;\land\; V_1 <: V_2$$
+```math
+(L_1 .. U_1 \to V_1) <: (L_2 .. U_2 \to V_2) \iff L_2 <: L_1 \;\land\; U_1 <: U_2 \;\land\; V_1 <: V_2
+```
 
 Records, maps, arrays, sets, and callable functions obey this single variance law: contravariant in `L`, covariant in `U` and `V`. Three immediate consequences follow:
 
@@ -342,7 +344,9 @@ Built-in operator axioms include exact `int`/`rat` ring laws, IEEE 754-2019 `min
 
 Every obligation carries a proof term with a trust grade:
 
-$$\text{Axiom} \;>\; \text{CheckedExhaustive} \mid \text{Proved}(\text{cert}) \;>\; \text{Bounded} \;>\; \text{Obligated} \;>\; \text{Unknown}$$
+```math
+\text{Axiom} \;>\; \text{CheckedExhaustive} \mid \text{Proved}(\text{cert}) \;>\; \text{Bounded} \;>\; \text{Obligated} \;>\; \text{Unknown}
+```
 
 `Derived(rule, premises)` takes the **meet** of its premises' grades. An explicit waiver `@assume(...)` attaches `Assumed(site)` beside the achieved grade without elevating the grade itself.
 

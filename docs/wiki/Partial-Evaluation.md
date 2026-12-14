@@ -4,7 +4,9 @@ Most programming languages accumulate a dozen separate, mutually incompatible su
 
 Beneath the surface, every one of those mechanisms is a restricted fragment of a single mathematical idea: **Partial Evaluation (PE)** — specializing a program $p$ with respect to its early-known inputs $s$ to produce a residual program $\text{mix}(p, s)$ such that for all late-arriving inputs $d$:
 
-$$\text{eval}\big(\text{mix}(p, s),\, d\big) \;=\; \text{eval}(p,\, s,\, d)$$
+```math
+\text{eval}\big(\text{mix}(p, s),\, d\big) \;=\; \text{eval}(p,\, s,\, d)
+```
 
 Because every pure Zed subgraph is referentially transparent and every runtime execution trace is statically proved to be an acyclic data-dependency graph (DDG), Zed elevates Partial Evaluation into one **universal, composable mechanism** across the entire compiler, standard library, and runtime.
 
@@ -17,15 +19,17 @@ Textbook partial evaluation splits inputs into just two buckets — concrete com
 1. **Abstract values as early inputs (Domain PE):** The early input $s$ does not have to be a single literal number. It can be an abstract set of values tracked by `zed-domains`: an exact integer interval (`int[1..=65535]`), a congruence (`x mod 4 == 0`), a structural union, a physical dimension (`units("m s^-2")`), or a taint label (`#untrusted`). Partially evaluating a safety predicate against abstract inputs *is* static typechecking and proof discharge.
 2. **A five-tier variability spectrum (`ChangeStratum`):** Inputs do not arrive only at compile time or per call. Every value-producing node in Zed's RVSDG IR (`ZirModule`) sits on a totally ordered variability lattice:
 
-$$\mathbf{S}_0 \;<\; \mathbf{I}_1 \;<\; \mathbf{L}_1 \;<\; \dots \;<\; \mathbf{L}_{D-1} \;<\; \mathbf{W}_D \;<\; \mathbf{H}_\infty$$
+```math
+\mathbf{S}_0 \;<\; \mathbf{I}_1 \;<\; \mathbf{L}_1 \;<\; \dots \;<\; \mathbf{L}_{D-1} \;<\; \mathbf{W}_D \;<\; \mathbf{H}_\infty
+```
 
 | Stratum | Name | When It Stabilizes | Compiler Action |
 | --- | --- | --- | --- |
-| **$\mathbf{S}_0$** | `Static` | Build time (literals, pinned `@hash` files, `TargetSpec`, types, shapes, units) | Constant folding, `mix` specialization, `.rodata` LUTs, dead-arm erasure |
-| **$\mathbf{I}_1$** | `InitOnce` | Once at startup/session boundary (CLI flags, loaded config, schema) | One-shot hoisting into a direct slot — zero per-wave tracking overhead |
-| **$\mathbf{L}_d$** | `LoopInvariant(d)` | Invariant across inner loop levels $d+1 \dots D$ | Trap-safe loop-invariant code motion (LICM) |
-| **$\mathbf{W}_D$** | `WaveReactive(D)` | Changes across reactive waves, stream ticks, or live edits | Selective `@reactive` / DBSP incremental memoization with early cutoff |
-| **$\mathbf{H}_\infty$** | `HotTransient` | Impure ports, `@cryptosafe` / `#secret` values, trivial transients | Inline recomputation; **never** cached, specialized, or LUT-indexed |
+| **$`\mathbf{S}_0`$** | `Static` | Build time (literals, pinned `@hash` files, `TargetSpec`, types, shapes, units) | Constant folding, `mix` specialization, `.rodata` LUTs, dead-arm erasure |
+| **$`\mathbf{I}_1`$** | `InitOnce` | Once at startup/session boundary (CLI flags, loaded config, schema) | One-shot hoisting into a direct slot — zero per-wave tracking overhead |
+| **$`\mathbf{L}_d`$** | `LoopInvariant(d)` | Invariant across inner loop levels $d+1 \dots D$ | Trap-safe loop-invariant code motion (LICM) |
+| **$`\mathbf{W}_D`$** | `WaveReactive(D)` | Changes across reactive waves, stream ticks, or live edits | Selective `@reactive` / DBSP incremental memoization with early cutoff |
+| **$`\mathbf{H}_\infty`$** | `HotTransient` | Impure ports, `@cryptosafe` / `#secret` values, trivial transients | Inline recomputation; **never** cached, specialized, or LUT-indexed |
 
 Because type checking and partial evaluation depend on each other (types can depend on compile-time values, and PE requires resolved, type-checked pure expressions), `zed-stage` schedules fine-grained facts in a single **interleaved Check–PE `CompileDag`** governed by a zero-duplication PE-blocker barrier.
 
@@ -34,11 +38,11 @@ Because type checking and partial evaluation depend on each other (types can dep
 ## 2. How PE Powers Every Layer of Zed
 
 - **Unified static and dynamic checking (Domain PE):** Every partial operation (division, array indexing, narrowed contracts) obeys one pure `T | #failureAtom` semantics. Partially evaluating the check against `zed-domains` either proves it statically (pruning the failure atom and emitting zero runtime guard), refutes it statically (producing a concrete counterexample witness), or leaves it residual as an explicit runtime check.
-- **Constant folding and `S0` / `S1` staging (`mix`):** Any pure Zed function runs at compile time under explicit, deterministic resource caps (`StageLimits(W, M)`, defaulting to $W = 10^8$ abstract steps and $M = 64\text{ MiB}$). Call-site polyvariant specialization projects arguments onto a relevance mask (`SpecMask`) so irrelevant constants never cause code bloat, deduplicates folded clones by content hash (`CanonicalSpecHash`), and applies **Jones's "The Trick"** to turn small finite-domain dynamic lookups into `.rodata` tables.
+- **Constant folding and `S0` / `S1` staging (`mix`):** Any pure Zed function runs at compile time under explicit, deterministic resource caps (`StageLimits(W, M)`, defaulting to $W = 10^8$ abstract steps and $`M = 64\text{ MiB}`$). Call-site polyvariant specialization projects arguments onto a relevance mask (`SpecMask`) so irrelevant constants never cause code bloat, deduplicates folded clones by content hash (`CanonicalSpecHash`), and applies **Jones's "The Trick"** to turn small finite-domain dynamic lookups into `.rodata` tables.
 - **Runtime tree-shaking (`< 1 MB` standalone binaries):** Zed's pure-Zed runtime is ordinary library code parameterized by an `S0` `TargetSpec` record (`os`, `arch`, `cores`, `threads_allowed`, `freestanding`, `has_fpu`, `has_pmu`). Passing `--single-core`, `--no-threads`, or `--freestanding` specializes over `TargetSpec` and prunes unreachable arms, dropping unused subsystems (`pthreads`, work-stealing, `BigInt`, DBSP, hardware PMU) to `0 B`, downgrading single-core and WASI reference counting from atomic to non-atomic without maintaining a separate `no_std` fork, and keeping stripped standalone executables strictly under `1 MB`.
 - **Target, ISA, and OS specialization (`BuildEnv` / `TargetSpec`):** Platform configuration is an ordinary typed `S0` record. Every OS and ISA branch is parsed and type-checked on every build; `GuardSelect` evaluates the `S0` condition and erases non-matching target branches completely — eliminating `#ifdef` / `#[cfg]` bit-rot.
-- **Physical unit, taint, and contract erasure:** Physical units (`units("m s^-2")`), taint labels, `@erased` ghost proof fields, and symbolic/AD unit metadata sit at $\mathbf{S}_0$. Once verified and unit conversions are folded (`km -> m` folds to `* 1000.0`), projecting away $\mathbf{S}_0$ leaves raw unboxed registers with zero runtime overhead.
-- **Dual-strategy lowering and Futamura 1st-projection libraries:** One generic or shape-polymorphic function specializes via `mix` when type descriptors or matrix dimensions are $\mathbf{S}_0$, and lowers cleanly through witness/stride descriptors when dynamic. Likewise, declarative `struct ... grammar` codecs, format strings, regex matchers, HTTP/gRPC routers, and static bijective maps (`K <-> V`) are pure Zed interpreters that `mix` specializes into straight-line native loops and zero-heap `.rodata` tables.
+- **Physical unit, taint, and contract erasure:** Physical units (`units("m s^-2")`), taint labels, `@erased` ghost proof fields, and symbolic/AD unit metadata sit at $`\mathbf{S}_0`$. Once verified and unit conversions are folded (`km -> m` folds to `* 1000.0`), projecting away $`\mathbf{S}_0`$ leaves raw unboxed registers with zero runtime overhead.
+- **Dual-strategy lowering and Futamura 1st-projection libraries:** One generic or shape-polymorphic function specializes via `mix` when type descriptors or matrix dimensions are $`\mathbf{S}_0`$, and lowers cleanly through witness/stride descriptors when dynamic. Likewise, declarative `struct ... grammar` codecs, format strings, regex matchers, HTTP/gRPC routers, and static bijective maps (`K <-> V`) are pure Zed interpreters that `mix` specializes into straight-line native loops and zero-heap `.rodata` tables.
 
 ---
 
@@ -210,16 +214,16 @@ struct GgufHeader grammar {
 
 Traditional languages either link a large monolithic runtime archive (GC, thread pool, reflection, formatting tables) into every binary or force the ecosystem to maintain a parallel `no_std` / embedded fork.
 
-In Zed, the runtime is parameterized by `TargetSpec` at $\mathbf{S}_0$:
+In Zed, the runtime is parameterized by `TargetSpec` at $`\mathbf{S}_0`$:
 
 - A `--single-core`, `--no-threads` (`#noThreads` single-core specialization), `--freestanding`, or `wasm32-wasip1` / `wasm32-wasi` build specializes with `threads_allowed = false`, pruning the work-stealing thread pool (`0 B`) and lowering reference-count updates to plain non-atomic increments/decrements.
 - A program that never uses `BigInt`, DBSP streams, or hardware PMU counters prunes those runtime modules completely (`0 B`), producing stripped standalone native executables strictly below `1 MB` with zero leaked compiler symbols.
 
 ---
 
-### 3.6 Symbolic Algebra & Physical Units at $\mathbf{S}_0$
+### 3.6 Symbolic Algebra & Physical Units at $`\mathbf{S}_0`$
 
-In traditional ecosystems, symbolic differentiation, algebraic simplification, and dimensional analysis live in separate external libraries (SymPy, CasADi, Boost.Units) that either incur runtime AST overhead or rely on brittle C++ template metaprogramming. In Zed, `derivative`, `gradient`, `simplify`, and `integral` run directly at $\mathbf{S}_0$ alongside SI dimensional checking, then erase all unit metadata before machine code emission:
+In traditional ecosystems, symbolic differentiation, algebraic simplification, and dimensional analysis live in separate external libraries (SymPy, CasADi, Boost.Units) that either incur runtime AST overhead or rely on brittle C++ template metaprogramming. In Zed, `derivative`, `gradient`, `simplify`, and `integral` run directly at $`\mathbf{S}_0`$ alongside SI dimensional checking, then erase all unit metadata before machine code emission:
 
 ```zed
 fall(t: f64 with units("s")) -> f64 with units("m") =
@@ -245,7 +249,7 @@ w_fp = q_weights.float() * scale   # temporary O(N) tensor allocation
 out = (w_fp * x).sum()
 ```
 
-**After (Zed — pure-Zed fused quantized dot, online softmax, and `vmap` specialized at $\mathbf{S}_0$):**
+**After (Zed — pure-Zed fused quantized dot, online softmax, and `vmap` specialized at $`\mathbf{S}_0`$):**
 
 ```zed
 // Pure-Zed fused Q8 dequantize-dot + online softmax + vmap batching.
@@ -308,7 +312,7 @@ Zed's partial evaluator obeys five strict invariants verified continuously in CI
 
 1. **Bit-exact 4-way semantic parity:** `zed-kernel == Pre-PE JIT == Post-PE JIT == Stripped AOT` across integers, canonical IEEE-754 floats, balanced-tree parallel reductions, and failure atoms.
 2. **Deterministic resource termination:** Specialization never uses wall-clock timeouts. Exceeding `StageLimits(W, M)` or the per-function clone cap (`K_spec`) deterministically residualizes the subgraph at a later stratum with identical semantics.
-3. **Hard `@cryptosafe` / `#secret` barrier ($\mathbf{H}_\infty$):** Secret-tainted values are statically forbidden from driving branches, specialization keys, code clones, `.rodata` LUT lookups, or reactive memo tables — preserving hardware constant-time execution (Intel DOIT, Arm DIT, RISC-V `Zkt`).
+3. **Hard `@cryptosafe` / `#secret` barrier ($`\mathbf{H}_\infty`$):** Secret-tainted values are statically forbidden from driving branches, specialization keys, code clones, `.rodata` LUT lookups, or reactive memo tables — preserving hardware constant-time execution (Intel DOIT, Arm DIT, RISC-V `Zkt`).
 4. **Trap and effect purity:** Impure capability-port operations never reorder or duplicate across stages, and fallible expressions never hoist out of potentially zero-trip loops unless proved total or guarded behind a one-shot lazy slot.
 5. **Full inspectability:** Developers and tooling can inspect pre-PE IR (`f::zir`), post-PE specialized IR (`f::residual`), lowered IR and native code (`zedc inspect --emit clif|vcode`), and active laws (`zedc inspect --relevant-laws <TARGET>`) deterministically.
 

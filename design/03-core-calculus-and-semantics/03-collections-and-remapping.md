@@ -126,12 +126,12 @@ spec-versioned catalog of syntactic and algebraic witnesses (in addition to
    unique constraint carrying `| #collision`; see
    [Section 6.8](./06-ports-capabilities-and-units.md#68-stored-collections-and-schema-agreement)).
 10. **GF(2)-linear bit-swizzle and two-level affine+XOR bijections:** Bit-level
-    linear permutations `y -> x0 ^ Lambda(y)` over $\mathbb{F}_2^W$ (`1 <= W <= 64`,
+    linear permutations `y -> x0 ^ Lambda(y)` over $`\mathbb{F}_2^W`$ (`1 <= W <= 64`,
     including bank-conflict-free shared-memory swizzles `swizzle(bits, base, shift)`)
     and two-level compositions `Outer(o) + (x0 ^ Lambda(y))` pairing an integer-affine
-    outer tiling with an $\mathbb{F}_2$-linear inner bit layout:
+    outer tiling with an $`\mathbb{F}_2`$-linear inner bit layout:
     - **Polynomial exact solver (`O(W^2)`, stack-only):** `zed-domains` decides
-      injectivity/bijectivity via exact $\mathbb{F}_2$ Gaussian elimination over
+      injectivity/bijectivity via exact $`\mathbb{F}_2`$ Gaussian elimination over
       `[u64; 64]` with zero heap allocation, emitting exact inverse bit-basis masks
       when full rank, a concrete 2-point `CollisionCounterexample` `(0, v)` with
       verified `f(0) == f(v)` when rank-deficient, and a deterministic

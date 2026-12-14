@@ -8,13 +8,15 @@ This chapter specifies how the post-bootstrap Zed compiler doubles as a zero-dri
 
 Classical partial evaluation derives a compiler from an interpreter via the first Futamura projection:
 
-$$\text{compile}(p) = \text{mix}(\text{interp}, p), \qquad \text{run}(\text{compile}(p), x) \equiv \text{interp}(p, x).$$
+```math
+\text{compile}(p) = \text{mix}(\text{interp}, p), \qquad \text{run}(\text{compile}(p), x) \equiv \text{interp}(p, x).
+```
 
 Zed starts from a verified, deterministic, self-hosted compiler whose front-end elaborates surface syntax into canonical, typed, RC-planned RVSDG ZIR (`zed-zir`) and whose back-end lowers ZIR into native machine code. Viewing that compiler through the **inverse-Futamura lens** means recognizing that the compiler's lowering pass is already the specialization of the canonical ZIR/kernel evaluator:
 
-$$
+```math
 \text{compile\_zir} : \text{Source} \to \text{ZirModule}, \qquad \text{codegen} : \text{ZirModule} \to \text{NativeImage}, \qquad \text{eval\_zir} : \text{ZirModule} \times \text{Input} \to \text{Output}.
-$$
+```
 
 Because `compile_zir` is the single shared semantic front-end (parsing, unit resolution, set-theoretic type checking, effect/capability inference, Perceus borrow/RC planning, and `TraceOrderCert` verification), **all four runtime execution modes** execute from one canonical semantics with zero duplicate checker or elaborator logic:
 
@@ -22,16 +24,16 @@ Because `compile_zir` is the single shared semantic front-end (parsing, unit res
 |---|---|---|---|
 | **M1 — Interpret Source** | `interpret_source(cap, src, input)` | `src -> compile_zir -> eval_zir(_, input)` | One-shot REPL probes, watch expressions (`//> expr`), interactive playgrounds, IDE quick-evals where codegen latency exceeds interpretation cost. |
 | **M2 — Compile Source** | `compile_source_to_zir(cap, src)` / `compile_source_to_native(cap, src)` | `src -> compile_zir` (or `+ codegen -> W^X splice`) | Producing inspectable/hashable/shippable `ZirModule` artifacts, or splicing newly compiled native code directly into executable pages of a running binary. |
-| **M3 — Interpret ZIR** | `interpret_zir(cap, zir, input)` | `verify(zir) -> eval_zir(zir, input)` | Directly running runtime-generated, deserialized, or partially-evaluated `ZirModule` graphs below the native-compilation break-even call count $N_{\text{jit}}^*$. |
+| **M3 — Interpret ZIR** | `interpret_zir(cap, zir, input)` | `verify(zir) -> eval_zir(zir, input)` | Directly running runtime-generated, deserialized, or partially-evaluated `ZirModule` graphs below the native-compilation break-even call count $`N_{\text{jit}}^*`$. |
 | **M4 — Compile ZIR to Native** | `compile_zir_to_native(cap, zir)` | `verify(zir) -> codegen -> W^X splice -> run` | Lowering runtime ZIR (e.g. from `mix`, `f::residual`, remote ZIR shipping, or hot-promoted interpreted functions) straight into native executable pages and running it. |
 
 ### Normative Rule 1 — Four-Mode Exact Semantic Equivalence
 
-For every well-typed source program $S$, canonical $Z = \text{compile\textunderscore{}zir}(S)$, and valid input $x$ under identical deterministic port streams:
+For every well-typed source program $S$, canonical $`Z = \text{compile\_zir}(S)`$, and valid input $x$ under identical deterministic port streams:
 
-$$
+```math
 \text{interpret\_source}(S, x) \equiv \text{interpret\_zir}(Z, x) \equiv \text{run\_native}(\text{compile\_zir\_to\_native}(Z), x) \equiv \text{run\_native}(\text{compile\_source\_to\_native}(S), x)
-$$
+```
 
 with bit-exact IEEE 754 `totalOrder` floats, identical canonical failure atoms, identical trace order under `TraceOrderCert`, and exact Perceus zero-leak balance (`live_objects() == 0` on teardown).
 
@@ -39,9 +41,11 @@ with bit-exact IEEE 754 `totalOrder` floats, identical canonical failure atoms, 
 
 Connecting directly to the multi-axis cost model of [07-reactivity-and-staging-theory.md](./07-reactivity-and-staging-theory.md), a live runtime holding a `ZirModule` function $f$ starts in `InterpretedZir` (`M3`) when its expected invocation count $N(f)$ is below the native break-even threshold:
 
-$$N_{\text{jit}}^*(f) = \left\lceil \frac{C_{\text{codegen}}(f)}{t_{\text{interp}}(f) - t_{\text{native}}(f)} \right\rceil$$
+```math
+N_{\text{jit}}^*(f) = \left\lceil \frac{C_{\text{codegen}}(f)}{t_{\text{interp}}(f) - t_{\text{native}}(f)} \right\rceil
+```
 
-and promotes $f$ to `NativeCodePage` (`M4`) once observed invocations reach $N_{\text{jit}}^*(f)$ (or immediately when requested by `@staged`, `compile_source_to_native`, or `compile_zir_to_native`). Under `#tiny` profiles, $N_{\text{jit}}^*$ is weighted upward to avoid code-page growth; under `#throughput` profiles, hot loops promote immediately.
+and promotes $f$ to `NativeCodePage` (`M4`) once observed invocations reach $`N_{\text{jit}}^*(f)`$ (or immediately when requested by `@staged`, `compile_source_to_native`, or `compile_zir_to_native`). Under `#tiny` profiles, $`N_{\text{jit}}^*`$ is weighted upward to avoid code-page growth; under `#throughput` profiles, hot loops promote immediately.
 
 ### Normative Rule 3 — Capability Isolation & Pre-Splice Verification
 
@@ -79,14 +83,16 @@ FnSlotId(f) ──▶ LiveFnSlot {
 
 The compilation pipeline itself is an instance of Zed's reactive DAG ([07-reactivity-and-staging-theory.md](./07-reactivity-and-staging-theory.md)):
 
-$$\text{Source}_f \xrightarrow{\text{parse}} \text{AST}_f \xrightarrow{\text{resolve+check}} \text{Interface}_f \xrightarrow{\text{elab}} \text{ZIR}_f \xrightarrow{\text{opt}} \text{OptZIR}_f \xrightarrow{\text{codegen}} \text{WxCodePage}_f \xrightarrow{\text{splice}} \text{FnSlotId}(f).$$
+```math
+\text{Source}_f \xrightarrow{\text{parse}} \text{AST}_f \xrightarrow{\text{resolve+check}} \text{Interface}_f \xrightarrow{\text{elab}} \text{ZIR}_f \xrightarrow{\text{opt}} \text{OptZIR}_f \xrightarrow{\text{codegen}} \text{WxCodePage}_f \xrightarrow{\text{splice}} \text{FnSlotId}(f).
+```
 
-When a live edit modifies a single function $f$ in a running program of $N$ functions, **only the hot-path transitive dirty cone from $\text{Source}_f$ executes**, governed by three early-cutoff checkpoints:
+When a live edit modifies a single function $f$ in a running program of $N$ functions, **only the hot-path transitive dirty cone from $`\text{Source}_f`$ executes**, governed by three early-cutoff checkpoints:
 
 1. **Checkpoint 1 — Alpha-Equivalent Edit Cutoff (`alpha_hash(ZIR_f') == alpha_hash(ZIR_f)`):**
    Whitespace, comments, formatting, or alpha-renaming of local binders produce the identical α-invariant ZIR digest. Propagation stops before optimization and codegen: **0 functions recompiled, 0 slot swaps, 0 pause.**
 2. **Checkpoint 2 — Body-Only Edit Cutoff (`sig_hash(f') == sig_hash(f)`, `alpha_hash` changed):**
-   Only $f$'s body changed; its parameter types, return type, record layouts, effects (`readsExternal`/`writesExternal`), capabilities, and facets are unchanged. Early cutoff fires at $\text{Interface}_f$: **0 callers are re-checked or re-compiled.** Exactly ONE function ($f$) runs through `OptZIR -> codegen -> WxCodePage`, atomically replaces `FnSlotId(f)`, and schedules the old code version of $f$ for epoch reclamation. Work is **$O(|f|)$, independent of total program size $N$ ($O(1)$ scaling in $N$)!**
+   Only $f$'s body changed; its parameter types, return type, record layouts, effects (`readsExternal`/`writesExternal`), capabilities, and facets are unchanged. Early cutoff fires at $`\text{Interface}_f`$: **0 callers are re-checked or re-compiled.** Exactly ONE function ($`f`$) runs through `OptZIR -> codegen -> WxCodePage`, atomically replaces `FnSlotId(f)`, and schedules the old code version of $f$ for epoch reclamation. Work is **$O(|f|)$, independent of total program size $N$ ($`O(1)`$ scaling in $`N`$)!**
 3. **Checkpoint 3 — Interface / Layout / Effect Edit Propagation (`sig_hash(f') != sig_hash(f)`):**
    Only direct callers in the reverse-dependency graph of $f$ enter the dirty cone, propagating forward along the call/type graph and cutting off at the first caller $g$ whose resulting `alpha_hash(ZIR_g')` is unchanged. Any `PeSpecialize`, `MixResidual`, or `RetainedPort` instance whose provenance cone included `alpha_hash(f)` is invalidated and lazily rebuilt (with its own residual-hash early cutoff).
 
@@ -104,12 +110,12 @@ Every retained runtime value belongs to one of four explicit roots:
 3. **Closures** (`(FnSlotId, sig_hash, captured_env_words)`), and
 4. **Linear capability & retained-port handles** (`mustConsume` / `RetainedHandle`, Chapter 5.7 §8).
 
-Given the set of changed function slots $\Delta F$ (and changed type-layout digests $\Delta T$), `ReconcileState` classifies every live cached/root value in $O(\vert\text{dirty\textunderscore{}cone}\vert)$ time without scanning the entire heap:
+Given the set of changed function slots $\Delta F$ (and changed type-layout digests $`\Delta T`$), `ReconcileState` classifies every live cached/root value in $`O(\vert\text{dirty\_cone}\vert)`$ time without scanning the entire heap:
 
 | Partition | Condition | Action | Cost & RC Effect |
 |---|---|---|---|
 | **Clean (Reuse In Place)** | Transitive producer cone is disjoint from $\Delta F \cup \Delta T$. | Keep exact `Word` / memo entry / `RetainedHandle` untouched. | **$O(1)$** (not visited); **0 RC churn, 0 recomputation**. |
-| **Verify (Early-Cutoff Re-Check)** | Producer $f \in \Delta F$ (or downstream of $\Delta F$), still live in the new program. | Mark cell `PendingVerify`. On demand (or eagerly for active roots), re-evaluate under $f'$ and compare `content_hash(v') == content_hash(v)`. If equal, **early cutoff** upgrades dependents back to `Clean` and Perceus-drops duplicate $v'$. If different, replace cell with $v'$ and Perceus-drop old $v$. | Optimal minimal recomputation; preserves all downstream values whose inputs stabilized. |
+| **Verify (Early-Cutoff Re-Check)** | Producer $f \in \Delta F$ (or downstream of $`\Delta F`$), still live in the new program. | Mark cell `PendingVerify`. On demand (or eagerly for active roots), re-evaluate under $f'$ and compare `content_hash(v') == content_hash(v)`. If equal, **early cutoff** upgrades dependents back to `Clean` and Perceus-drops duplicate $v'$. If different, replace cell with $v'$ and Perceus-drop old $v$. | Optimal minimal recomputation; preserves all downstream values whose inputs stabilized. |
 | **Migrate (Schema-Compatible Value)** | Value's structural record/ADT type changed in $\Delta T$, with a deterministic field-name mapping. | Apply `MigratePlan` (Section 3.2): move/retain surviving compatible fields by `(field_name, subtype_ok)`, initialize newly added defaulted/pure fields, and Perceus-drop removed fields immediately. | Linear in migrated shell size; reuses nested persistent sub-DAGs in $O(1)$. |
 | **Stale / Orphan (Reclaim)** | Producer function deleted, obsolete `alpha_hash` unreferenced by any active epoch, incompatible type change, or unreferenced reactive cell. | Unlink from memo/root table, invoke `RetainedPort::release` on any owned external handles, and feed unlinked heap roots to Zed's constant-stack iterative Perceus `DropQueue`. | **Zero leaks:** post-reconciliation `live_objects()` equals exact reachable objects of the new version. |
 
@@ -138,26 +144,26 @@ A live patch **must never** preempt a thread mid-RC update, mid-heap allocation,
 
 ### 4.2 Phase 2 — Outermost Overlap Discovery
 
-For each paused stack, scan from outermost frame `0` toward `top` to find the **oldest (lowest-index) overlapping frame** $k^*$:
+For each paused stack, scan from outermost frame `0` toward `top` to find the **oldest (lowest-index) overlapping frame** $`k^*`$:
 
-$$
+```math
 k^* = \min \left\lbrace k \in [0, \text{top}] \;\middle\vert\; \text{frame}[k].\text{fn\_slot} \in \Delta F \;\lor\; \text{frame}[k]\text{ holds a } \Delta T\text{-incompatible value or stale closure} \right\rbrace.
-$$
+```
 
-- All frames $0 \ldots k^*-1$ strictly above $k^*$ are **clean**: they never require unwinding or re-execution.
-- If no frame overlaps ($k^*$ does not exist), **Tier 0** applies immediately.
+- All frames $`0 \ldots k^*-1`$ strictly above $`k^*`$ are **clean**: they never require unwinding or re-execution.
+- If no frame overlaps ($`k^*`$ does not exist), **Tier 0** applies immediately.
 
 ### 4.3 Phase 3 — The 4-Tier Deterministic Frame-Patching Heuristic Ladder
 
-For the overlapping suffix $k^* \ldots \text{top}$, `LivePatchEngine` applies a strict, deterministic **4-tier heuristic ladder**, choosing the lowest-cost tier whose soundness preconditions are **statically proved** (failing closed down the ladder whenever a stricter tier cannot be proved safe):
+For the overlapping suffix $`k^* \ldots \text{top}`$, `LivePatchEngine` applies a strict, deterministic **4-tier heuristic ladder**, choosing the lowest-cost tier whose soundness preconditions are **statically proved** (failing closed down the ladder whenever a stricter tier cannot be proved safe):
 
 #### Tier 0 — `ZeroRewindSwap` (No Active Stack Overlap)
 - **Precondition:** No active frame on any paused stack overlaps $\Delta F$ or holds an incompatible migrated value/closure.
 - **Action:** Atomically swap `FnSlotId` entries for $\Delta F$, run `ReconcileState` on memo/reactive roots, and resume all threads at their exact paused PCs.
-- **Complexity:** $O(\vert\Delta F\vert + \vert\text{dirty\textunderscore{}roots}\vert)$; **0 frames unwound**.
+- **Complexity:** $`O(\vert\Delta F\vert + \vert\text{dirty\_roots}\vert)`$; **0 frames unwound**.
 
 #### Tier 1 — `StructuralOsrMigration` (In-Place On-Stack Replacement)
-- **Precondition (all 4 must hold for every overlapping frame $k \in [k^*, \text{top}]$):**
+- **Precondition (all 4 must hold for every overlapping frame $`k \in [k^*, \text{top}]`$):**
   1. **RVSDG Skeleton Isomorphism:** The enclosing RVSDG region nesting (`Gamma`/`Theta`/block path) at `old_pc` in `old_zir` maps uniquely to a corresponding safepoint `new_pc` in `new_zir`.
   2. **Backward-Slice Preservation:** Every live local variable $v$ required at `new_pc` either (a) exists at `old_pc` with a semantically compatible type (or valid `MigratePlan`) **and** its backward definition slice from function entry to `old_pc` is α-equivalent between `old_zir` and `new_zir`, OR (b) is a newly introduced pure variable whose backward slice depends only on already-available surviving locals/args (computable immediately via `interpret_zir`).
   3. **No Intervening Unexecuted/Divergent Side Effects:** The prefix of `new_zir` before `new_pc` performs the exact same sequence of `writesExternal` / `readsExternal` port operations as the already-executed prefix of `old_zir` before `old_pc`.
@@ -166,7 +172,7 @@ For the overlapping suffix $k^* \ldots \text{top}$, `LivePatchEngine` applies a 
 - **Why this matters:** Long-running loops or event loops whose body after the safepoint changed (or that added logging/inspection/new helper calls downstream) continue right where they paused with **zero lost iteration progress**.
 
 #### Tier 2 — `PureEntryRewindAndReplay` (Default Robust Wind-Back & Wind-Forward)
-- **Precondition:** Tier 1 OSR cannot be proved (e.g., loop structure, control flow, or earlier computations in $f$ changed substantially), **AND** every frame in $k^* \ldots \text{top}$ satisfies:
+- **Precondition:** Tier 1 OSR cannot be proved (e.g., loop structure, control flow, or earlier computations in $f$ changed substantially), **AND** every frame in $`k^* \ldots \text{top}`$ satisfies:
   - `has_committed_external_write == false` (statically proved pure `writesExternal == false`, OR all writes were confined to an uncommitted `StoreTxn` / transactional buffer that can be rolled back cleanly), **AND**
   - Any `readsExternal` calls performed since `frame[k*].port_log_cursor` are recorded in the deterministic `PortReplayLog` (`ZEDRLOG3` / `ZEDRLOG2`).
 - **Action (Wind-Back -> Patch -> Wind-Forward):**
@@ -179,12 +185,12 @@ For the overlapping suffix $k^* \ldots \text{top}$, `LivePatchEngine` applies a 
   4. **Resume:** Continue normal execution seamlessly with exact caller continuation `k* - 1`.
 
 #### Tier 3 — `EffectBoundaryDeferOrCheckpoint` (Irreversible External Side Effects Already Committed)
-- **Precondition:** At least one frame in $k^* \ldots \text{top}$ already executed an **irreversible external write** (`has_committed_external_write == true`, e.g., flushed bytes to a live network socket or external file outside a rollbackable transaction), so silently rewinding `k*` would duplicate external side effects.
+- **Precondition:** At least one frame in $`k^* \ldots \text{top}`$ already executed an **irreversible external write** (`has_committed_external_write == true`, e.g., flushed bytes to a live network socket or external file outside a rollbackable transaction), so silently rewinding `k*` would duplicate external side effects.
 - **Action (fail-closed — NEVER duplicates irreversible external I/O!):**
   - **Policy A — `DeferToSafepointBoundary` (Default for Live Services / Production Servers):**
-    1. Keep the previous `Arc<WxCodePage>` / `VerifiedZir` pinned ONLY for the currently active frame suffix $k^* \ldots \text{top}$ (holding its epoch refcount alive).
+    1. Keep the previous `Arc<WxCodePage>` / `VerifiedZir` pinned ONLY for the currently active frame suffix $`k^* \ldots \text{top}`$ (holding its epoch refcount alive).
     2. Install the new `f'` into `FnSlotId(f)` immediately so ALL new calls, sibling threads, and subsequent waves execute `f'`.
-    3. Allow the in-flight side-effecting call $k^*$ to finish cleanly to its next effect-free wave/function return boundary; upon return, unpin the old epoch and automatically reclaim `f_old`'s code page (`retired_code_pages == 0`)!
+    3. Allow the in-flight side-effecting call $`k^*`$ to finish cleanly to its next effect-free wave/function return boundary; upon return, unpin the old epoch and automatically reclaim `f_old`'s code page (`retired_code_pages == 0`)!
   - **Policy B — `ReplayFromWaveCheckpoint` (Explicit Interactive IDE / Playground / Debugger Mode):**
     1. When running under a sandboxed/recorded interactive host (`EvalCap` + `PortMock` / browser playground / debugger), roll back the sandboxed port host to the nearest deterministic wave checkpoint (`wave_epoch`), wind back all frames inside that wave releasing RCs cleanly, apply the patch, and replay deterministically from the wave checkpoint forward.
 
@@ -207,7 +213,7 @@ The self-hosted LSP server integrates directly with `LiveCodeTable` and `LivePat
 1. **Incremental Edit-to-Patch Dispatch (`textDocument/didChange` -> `zed/livePatch`):**
    - When an attached live process session is active (`LivePatchCap` granted), every `didChange` edit feeds directly through the reactive 3-checkpoint pipeline (Section 2.2):
      - *Alpha-equivalent edit:* early cutoff (`0` recompiles, `0` slot swaps, `0` runtime pause).
-     - *Body-only edit:* compiles and swaps **only** the edited function into a fresh W^X `UnitImage` atom / `FnSlotId` in $O(|f|)$ (independent of workspace size $N$), schedules epoch reclamation of the superseded code page, runs `ReconcileState` (preserving `Clean` values in $O(1)$), and executes the deterministic 4-tier stack patch ladder (`Tier 0..3`).
+     - *Body-only edit:* compiles and swaps **only** the edited function into a fresh W^X `UnitImage` atom / `FnSlotId` in $O(|f|)$ (independent of workspace size $`N`$), schedules epoch reclamation of the superseded code page, runs `ReconcileState` (preserving `Clean` values in $`O(1)`$), and executes the deterministic 4-tier stack patch ladder (`Tier 0..3`).
      - *Interface/layout edit:* computes the minimal reverse-dependency dirty cone, invalidates dependent `PeSpecialize`/`RetainedPort` entries, applies `MigratePlan` for schema-compatible records, and fails closed to clean rewind on incompatible layout changes.
 2. **Dynamic Live-Evolution JSON-RPC Methods:**
    - `zed/livePatch`: explicitly trigger or dry-run a live patch against an attached runtime, returning a structured RFC-8259 JSON `zed/livePatchReport` notification (recompiled vs. early-cutoff counts, chosen recovery tier per thread, reused vs. Perceus-dropped values, retired code pages, `duplicated_external_writes == 0`).
@@ -221,7 +227,7 @@ The self-hosted REPL and single-file script runner executes directly atop the fo
 
 1. **Adaptive Tiered Execution (`:mode auto`, default):**
    - One-shot expressions and cold interactive definitions run immediately via **`interpret_source`** (`M1`: `src -> compile_zir -> eval_zir`, zero native codegen latency).
-   - Repeatedly called functions and hot loops accumulate invocation counts and automatically promote to W^X native execution via **`compile_zir_to_native`** (`M4`) once they reach the profile-calibrated break-even threshold $N_{\text{jit}}^*$ (`#tiny` / `#balanced` / `#throughput` / `#playground`), with exact semantic continuity across promotion.
+   - Repeatedly called functions and hot loops accumulate invocation counts and automatically promote to W^X native execution via **`compile_zir_to_native`** (`M4`) once they reach the profile-calibrated break-even threshold $`N_{\text{jit}}^*`$ (`#tiny` / `#balanced` / `#throughput` / `#playground`), with exact semantic continuity across promotion.
 2. **Explicit Four-Mode & ZIR Inspection Commands:**
    - `:mode auto | interp | jit` — switch between adaptive inverse-Futamura tiering, forced ZIR interpretation (`M1`/`M3`), and immediate W^X native code splicing (`M2`/`M4`).
    - `:zir <expr_or_fn>` — invoke `compile_source_to_zir` (`M2`) to produce and inspect the canonical α-hashed verified `ZirModule`.
@@ -236,7 +242,7 @@ The self-hosted REPL and single-file script runner executes directly atop the fo
 ## 6. Summary of Formal Guarantees
 
 1. **Zero Semantic Drift:** `interpret_source == interpret_zir == compile_zir_to_native == compile_source_to_native == AOT ELF` across all values, floats, failure atoms, and traces.
-2. **Minimal Reactive Recompilation:** Editing one function's body recompiles and swaps **only that 1 function** ($O(|f|)$, $O(1)$ in total program size $N$) and drops its superseded code page once its epoch drains.
+2. **Minimal Reactive Recompilation:** Editing one function's body recompiles and swaps **only that 1 function** ($`O(|f|)`$, $O(1)$ in total program size $`N`$) and drops its superseded code page once its epoch drains.
 3. **Zero-Leak Runtime Evolution:** Unchanged values stay pinned in place in $O(1)$; changed values cut off on content equality; obsolete values, closures, handles, and code pages are deterministically released via Perceus `DropQueue` and epoch reclamation (`live_objects() == reachable_new`).
 4. **Sound Stack Recovery:** Cooperative Perceus safepoints + the 4-tier heuristic ladder guarantee either safe in-place OSR (`Tier 1`), leak-free pure rewind-and-replay with $O(1)$ memo reuse (`Tier 2`), or zero-duplication deferred/checkpointed transition across irreversible I/O (`Tier 3`).
 5. **First-Class Tooling Integration:** The LSP server live-evolves running binaries on every edit with zero LLD relinks, and the REPL exposes all four inverse-Futamura modes with adaptive zero-latency interpretation and hot native promotion.

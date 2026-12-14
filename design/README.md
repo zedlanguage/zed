@@ -88,7 +88,7 @@ ZIR representation, interleaved checking and partial evaluation, certificate-ver
 | [V.6](05-compilation-and-runtime/06-ffi-and-interoperability.md) | Foreign Function Interface & Interoperability | `@foreign`, `@export("c")`, symmetric `O(n)` DAG-preserving arena marshaling, handle safety (`#lost`), isolation boundaries |
 | [V.7](05-compilation-and-runtime/07-reactivity-and-staging-theory.md) | Unified Theory of Reactivity, Hoisting & Multi-Axis PE | Five-tier `ChangeStratum` lattice, hot-path transitive closure, soft-reactive hoisting, four-axis `ReactivityProfile`, closed-form memo/LUT admission, live playground workbench |
 | [V.8](05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md) | Inverse-Futamura Compiler & Live Evolution | Compiler-as-interpreter projections, W^X `LiveCodeTable` dynamic splicing, reactive single-function early-cutoff swapping, leak-free Perceus state reconciliation, 4-tier `LivePatchEngine` |
-| [V.9](05-compilation-and-runtime/09-perceus-resources-and-idempotency.md) | Perceus Resources & `idempotentWrite` | Universal `ResourceSpec` (`init`/`onError`/`close` owned by Perceus `rc == 0` with `close_once`), `idempotentWrite` effect trait ($0 \not\equiv 1$ vs. $1 \equiv 2$) certifying `retry`/`hedge`/rewind/coalescing |
+| [V.9](05-compilation-and-runtime/09-perceus-resources-and-idempotency.md) | Perceus Resources & `idempotentWrite` | Universal `ResourceSpec` (`init`/`onError`/`close` owned by Perceus `rc == 0` with `close_once`), `idempotentWrite` effect trait ($`0 \not\equiv 1`$ vs. $`1 \equiv 2`$) certifying `retry`/`hedge`/rewind/coalescing |
 
 ### [Part VI — Tooling, Self-Hosting and System Architecture](06-tooling-and-architecture/README.md)
 

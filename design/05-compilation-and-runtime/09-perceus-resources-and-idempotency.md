@@ -43,7 +43,7 @@ Every external write operation (`writesExternal == true`) carries an explicit bo
 | Effect Class | Algebraic Law (Identical Inputs, No Intervening Conflicting Write) | Examples |
 |---|---|---|
 | **Pure** (`writesExternal = false`) | $0 \equiv 1 \equiv 2 \equiv k$ calls | Pure arithmetic, persistent collections, `VfsSlice::read_at` |
-| **Idempotent External Write** (`writesExternal = true, idempotentWrite = true`) | **$0 \not\equiv 1$**, but **$1 \equiv 2 \equiv k$ ($k \ge 1$)** | `ResourceSpec::close`, `kv.put(k, v)`, `fs.writeAtomic(p, b)`, `fs.mkdirAll(p)`, `fs.removeIfExists(p)`, HTTP `PUT`/`DELETE`, `RetainedPort::patch`/`release`, SQL `UPSERT` |
+| **Idempotent External Write** (`writesExternal = true, idempotentWrite = true`) | **$0 \not\equiv 1$**, but **$1 \equiv 2 \equiv k$ ($`k \ge 1`$)** | `ResourceSpec::close`, `kv.put(k, v)`, `fs.writeAtomic(p, b)`, `fs.mkdirAll(p)`, `fs.removeIfExists(p)`, HTTP `PUT`/`DELETE`, `RetainedPort::patch`/`release`, SQL `UPSERT` |
 | **Non-Idempotent External Write** (`writesExternal = true, idempotentWrite = false`) | **$0 \not\equiv 1 \not\equiv 2$** | `log.append(msg)`, `tcp.send(bytes)`, `ledger.debit(id, amt)`, `counter.increment()`, HTTP `POST` without idempotency key |
 
 ### 2.2 Sound Composition Law (Fail-Closed)
@@ -63,22 +63,22 @@ In all other cases, `idempotentWrite` fails closed to **`false`**.
 
 ---
 
-## 3. Where Zed Must Reject `idempotentWrite` (Because $0 \not\equiv 1$)
+## 3. Where Zed Must Reject `idempotentWrite` (Because $`0 \not\equiv 1`$)
 
-Because an idempotent write still mutates external state on its **first** execution ($0 \not\equiv 1$), Zed **must continue to reject** `idempotentWrite == true` writes in every context that could turn $0$ executions into $1$ (or $1$ into $0$):
+Because an idempotent write still mutates external state on its **first** execution ($`0 \not\equiv 1`$), Zed **must continue to reject** `idempotentWrite == true` writes in every context that could turn $0$ executions into $1$ (or $1$ into $`0`$):
 
 1. **Speculative Execution (`SpeculativeSelect`, `&&&`, `|||`, speculative `ParFork`):**
-   - **MUST REJECT!** A speculative branch or losing short-circuit sibling must not execute even an idempotent write, because sequential semantics executes it `0` times while speculative execution could execute it `1` time ($0 \not\equiv 1$).
+   - **MUST REJECT!** A speculative branch or losing short-circuit sibling must not execute even an idempotent write, because sequential semantics executes it `0` times while speculative execution could execute it `1` time ($`0 \not\equiv 1`$).
 2. **Dead-Code Elimination & Form-0 Empty Blocks (`E_DEAD_EFFECTLESS_BLOCK`):**
    - **MUST NOT ELIDE!** An idempotent write cannot be dropped (`1 -> 0` is unsound), and a Form-0 block performing an idempotent write is genuinely effectful.
-3. **Unguarded Hoisting out of Potentially 0-Trip Loops (`Theta` with $t_{\min} = 0$):**
+3. **Unguarded Hoisting out of Potentially 0-Trip Loops (`Theta` with $`t_{\min} = 0`$):**
    - **MUST REJECT unguarded hoisting!** Moving an idempotent write before a `0`-trip loop turns `0` calls into `1` call.
 4. **Unordered Concurrent Execution on Overlapping Keys (`E_CONCURRENT_EXTERNAL_EFFECT`):**
-   - Idempotency ($f(x); f(x) \equiv f(x)$) does **not** imply commutativity ($f(x); f(y) \equiv f(y); f(x)$). Concurrent writes still require `#distinctKeys` or proved commutativity.
+   - Idempotency ($`f(x); f(x) \equiv f(x)`$) does **not** imply commutativity ($`f(x); f(y) \equiv f(y); f(x)`$). Concurrent writes still require `#distinctKeys` or proved commutativity.
 
 ---
 
-## 4. Where Zed Exploits `idempotentWrite` Safely (Because $1 \equiv 2$)
+## 4. Where Zed Exploits `idempotentWrite` Safely (Because $`1 \equiv 2`$)
 
 Wherever an operation is guaranteed to execute **at least once** (or has already started executing once) and might safely execute a second time with identical arguments, `idempotentWrite == true` unlocks eight sound compiler and runtime capabilities:
 
@@ -89,7 +89,7 @@ Wherever an operation is guaranteed to execute **at least once** (or has already
 2. **Perceus Resource Teardown (`close` Idempotency):**
    - Because `ResourceSpec::close` is `idempotentWrite == true` by default, explicit early `close`, custom `onError` hooks, and final Perceus `rc == 0` drops compose without double-close failures or exception-masking hazards.
 3. **Live Runtime Evolution — Expanded Tier-2 Rewind & Replay (Chapter 5.8 §4.3):**
-   - When a live edit overlaps an active frame $k^*$ that has already performed **only** `idempotentWrite == true` calls (no non-idempotent writes), and the new version $f'$ still invokes those same idempotent calls with unchanged arguments (never dropping a `1`-executed call down to `0`), `LivePatchEngine` safely promotes recovery from **Tier 3 (`EffectBoundaryDefer`)** to **Tier 2 (`PureEntryRewindAndReplay`)**—re-running from $k^*$'s entry without duplicating observable side effects!
+   - When a live edit overlaps an active frame $`k^*`$ that has already performed **only** `idempotentWrite == true` calls (no non-idempotent writes), and the new version $f'$ still invokes those same idempotent calls with unchanged arguments (never dropping a `1`-executed call down to `0`), `LivePatchEngine` safely promotes recovery from **Tier 3 (`EffectBoundaryDefer`)** to **Tier 2 (`PureEntryRewindAndReplay`)**—re-running from $`k^*`$'s entry without duplicating observable side effects!
    - Conversely, if the edit removes a previously executed idempotent write (turning `1` into `0`) or if any non-idempotent write executed, `LivePatchEngine` fails closed to **Tier 3**.
 4. **Distributed Execution & Auto-RPC At-Least-Once Recovery:**
    - Remote RPC endpoints and distributed wave operators proved `idempotentWrite == true` run with lightweight **at-least-once crash/timeout retry** (zero two-phase deduplication journal overhead) while maintaining exact-once observable semantics; non-idempotent endpoints require an explicit deduplication key or fail-closed abort.
@@ -99,6 +99,6 @@ Wherever an operation is guaranteed to execute **at least once** (or has already
    - Idempotent external sinks (DOM attribute setters, KV puts, atomic snapshot writers) support deterministic checkpoint replay and automatic coalescing when consecutive waves emit identical `(sink, args)` pairs.
 7. **Compiler Write-Coalescing Optimization (`zed-opt`):**
    - Adjacent identical calls `w(x); w(x)` with pure arguments and no intervening conflicting external effect collapse cleanly to `w(x)`.
-   - Inside a loop proved non-empty ($t_{\min} \ge 1$) with loop-invariant arguments and no intervening conflicting writes on the same port, $N \ge 1$ identical writes coalesce to a single write (never hoisting unconditionally out of a $t_{\min} = 0$ loop).
+   - Inside a loop proved non-empty ($`t_{\min} \ge 1`$) with loop-invariant arguments and no intervening conflicting writes on the same port, $N \ge 1$ identical writes coalesce to a single write (never hoisting unconditionally out of a $`t_{\min} = 0`$ loop).
 8. **Zero-Cost Auditability & Remarks (`--remarks=effects`):**
    - The compiler publishes `idempotentWrite` alongside `readsExternal`/`writesExternal` in `EffectSummary`, `DiagDoc` JSON, LSP hover cards, and `LivePatchReport` telemetry so users and tooling see immediately why a retry, hedge, loop coalesce, or Tier-2 live rewind was accepted or refused.

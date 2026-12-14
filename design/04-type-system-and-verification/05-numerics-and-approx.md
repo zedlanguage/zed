@@ -41,7 +41,7 @@ On a float carrier whose domain does not exclude NaN or infinities, converting t
 
 All six rounding functions accept `places: k` (`k: int`) to round to the nearest multiple of $10^{-k}$ under the same tie rule (even on the last kept decimal digit):
 - On `rat`: returns an exact `rat` multiple of $10^{-k}$ (`round(0.25r, places: 1) == 0.2r`, `round(1250r, places: -2) == 1200r`).
-- On `int`: returns `x` unchanged when $k \ge 0$, or the rounded `int` multiple of $10^{-k}$ when $k < 0$ (`round(1250, places: -2) == 1200`).
+- On `int`: returns `x` unchanged when $k \ge 0$, or the rounded `int` multiple of $10^{-k}$ when $`k \lt 0`$ (`round(1250, places: -2) == 1200`).
 - **On floats: rejected at compile time** because binary floats cannot hold decimal multiples $10^{-k}$ exactly; the diagnostic repair offers `round(rat(x), places: k)`.
 
 | `x` | `round(x, places: 1)` | `round(x, places: 1, ties: #away)` | `floor(x, places: 1)` | `ceil(x, places: 1)` | `trunc(x, places: 1)` | `awayFromZero(x, places: 1)` |
@@ -52,7 +52,7 @@ All six rounding functions accept `places: k` (`k: int`) to round to the nearest
 
 ### 2.4 Conservative Allocation (`allocate`)
 
-`allocate(total, weights)` splits an `int` `total` into `[int]` matching `weights` (each weight $\ge 0$, not all zero; all-zero weights yield `#invalid`) whose sum is **exactly** `total`, using the **largest-remainder method**: each share starts at $\lfloor \text{total} \cdot w_i / W \rfloor$ and remaining units go to the entries with largest fractional remainders (ties broken toward the earlier index; negative totals negate the allocation of `-total`).
+`allocate(total, weights)` splits an `int` `total` into `[int]` matching `weights` (each weight $\ge 0$, not all zero; all-zero weights yield `#invalid`) whose sum is **exactly** `total`, using the **largest-remainder method**: each share starts at $`\lfloor \text{total} \cdot w_i / W \rfloor`$ and remaining units go to the entries with largest fractional remainders (ties broken toward the earlier index; negative totals negate the allocation of `-total`).
 
 `allocate(total, weights, places: k)` splits an exact `rat` `total` into exact multiples of $10^{-k}$ (`allocate(10r, [1, 1, 1], places: 2) == [3.34r, 3.33r, 3.33r]`). If `total` is not itself a multiple of $10^{-k}$, `allocate` returns `#invalid` as a whole (never a list containing `#invalid`).
 
@@ -62,9 +62,9 @@ All six rounding functions accept `places: k` (`k: int`) to round to the nearest
 
 To prevent rounded, approximate, or quantized values from silently contaminating exact or strict-IEEE code, Zed tracks numerical provenance through a monotone, non-removable flow facet (`#semantic`, transfer class 2 in [Facets, Physical Units, and Security](./04-facets-units-and-security.md#25-five-transfer-classes)):
 
-$$
+```math
 \texttt{\#exact} \;<\; \texttt{\#ieee} \;<\; \texttt{\#approx(relErr, absErr)} \;<\; \texttt{\#quantized}
-$$
+```
 
 The boolean facet `inexact(b)` (`inexact()` short for `inexact(true)`) is a strict view of the bottom edge of this lattice:
 - `inexact(false)` is equivalent to `precision(#exact)`.
@@ -121,7 +121,7 @@ biquadStep(x: f32[-1.0..=1.0], a1: f32[-2.0..=2.0], s1: f32[-4.0..=4.0]) -> f32 
 | Operation Family | Lowering Method | Error Range | Primary Targets |
 |---|---|---|---|
 | `1/x`, `a/b`, `rsqrt`, `sqrt`, `norm` | Hardware estimate (`RSQRTPS`/`VRSQRT14PS`/`FRSQRTE`/PTX `rsqrt.approx`/`rcp.approx`) + $0, 1,$ or $2$ Newton–Raphson / Goldschmidt iterations | $2^{-11} \to 2^{-22} \to 2^{-44}$ | x86 AVX2/AVX-512, ARM NEON/SVE, GPUs |
-| `exp`, `exp2`, `log`, `log2`, `sin`, `cos`, `tan`, `atan2`, `pow` | Range reduction (elided when `zed-domains` proves bounded range e.g. $[-\pi, \pi]$) + Remez minimax polynomial (Estrin/Horner FMA, deg 1–7) | $10^{-3}$ down to $< 1\text{ ULP}$ | All SIMD CPUs, Wasm, GPUs |
+| `exp`, `exp2`, `log`, `log2`, `sin`, `cos`, `tan`, `atan2`, `pow` | Range reduction (elided when `zed-domains` proves bounded range e.g. $`[-\pi, \pi]`$) + Remez minimax polynomial (Estrin/Horner FMA, deg 1–7) | $10^{-3}$ down to $`\lt 1\text{ ULP}`$ | All SIMD CPUs, Wasm, GPUs |
 | Coarse `exp`, `log` | Schraudolph bit-level exponent shift/add (+ optional 16-entry mantissa LUT) | $\sim 3\text{--}4$% (or $\sim 0.3$% with LUT) | CPUs, WebGPU, `#mcu` (coarse budgets only) |
 | `#mcu` / `#hdl` transcendentals | Shift-add CORDIC (zero multipliers) or fixed-point `Qm.n` PWL / quadratic LUT | Exact $2^{-n}$ controlled by table + iterations | FPU-less `#mcu`, `#hdl` |
 | ML activations (`tanh`, `sigmoid`, `gelu`, `silu`, `erf`, `softmax`, `layernorm`, `rmsnorm`) | Fused rational/PWL (`I-BERT`/`Softermax`, online Flash `softmax`) or **256-entry SIMD LUT** (`PSHUFB`/`VPERMB`/`TBL`, GPU shared memory) for 8-bit inputs | $10^{-4}\text{--}10^{-2}$ (0 grid drift on 8-bit LUT) | AVX-512, NEON/SVE, GPUs, NPUs |
@@ -132,10 +132,13 @@ biquadStep(x: f32[-1.0..=1.0], a1: f32[-2.0..=2.0], s1: f32[-4.0..=4.0]) -> f32 
 
 Rather than trusting unverified algebraic shortcuts, Zed verifies compound `@approx` budgets statically using first-order symbolic Taylor error analysis (`FPTaylor`/`Daisy` methodology) inside `zed-verify` ([Contracts and Proofs §5](./06-contracts-and-proofs.md#5-sealed-proof-kernel-zed-verify)):
 
-1. Model each rounded/approximate step as $\tilde{\circ}(x, y) = (x \circ y)(1 + \delta_i) + \eta_i$ with $|\delta_i| \le \varepsilon_{\text{rel},i}$ and $|\eta_i| \le \varepsilon_{\text{abs},i}$.
+1. Model each rounded/approximate step as $`\tilde{\circ}(x, y) = (x \circ y)(1 + \delta_i) + \eta_i`$ with $`|\delta_i| \le \varepsilon_{\text{rel},i}`$ and $`|\eta_i| \le \varepsilon_{\text{abs},i}`$.
 2. Differentiate symbolically using `jvp`/`vjp` (§9.3) to obtain first-order noise sensitivities:
-   $$|\tilde{f}(\mathbf{x}) - f(\mathbf{x})| \;\le\; \sum_i \left|\frac{\partial f}{\partial \delta_i}(\mathbf{x})\right| \varepsilon_{\text{rel},i} \;+\; \sum_j \left|\frac{\partial f}{\partial \eta_j}(\mathbf{x})\right| \varepsilon_{\text{abs},j} \;+\; R_2(\mathbf{x})$$
-3. Bound all partial derivatives and second-order remainder $R_2(\mathbf{x})$ over the input domain using `zed-domains` (strictly polynomial $O(n \log n)$ fast path over bounded intervals/UTVPI constraints).
+
+   ```math
+   |\tilde{f}(\mathbf{x}) - f(\mathbf{x})| \;\le\; \sum_i \left|\frac{\partial f}{\partial \delta_i}(\mathbf{x})\right| \varepsilon_{\text{rel},i} \;+\; \sum_j \left|\frac{\partial f}{\partial \eta_j}(\mathbf{x})\right| \varepsilon_{\text{abs},j} \;+\; R_2(\mathbf{x})
+   ```
+3. Bound all partial derivatives and second-order remainder $`R_2(\mathbf{x})`$ over the input domain using `zed-domains` (strictly polynomial $O(n \log n)$ fast path over bounded intervals/UTVPI constraints).
 4. **Deterministic refusal:** If the proved bound exceeds the user's budget, or if inputs are unbounded or cross a derivative singularity, compilation refuses deterministically with either a concrete worst-case witness point or a structural refusal offering narrowed input domains, a wider error budget, or an explicit `Proof` certificate.
 
 ---
@@ -151,7 +154,7 @@ type Accum32 = Fixed(intBits: 9, fracBits: 23);  // Q9.23 in i32
 ```
 
 - **Exact bit-identical semantics:** Every operation is defined on scaled integers with widening intermediate products (`Qm1.n1 * Qm2.n2 -> Q(m1+m2).(n1+n2)`), exact alignment shifts, and unbiased ties-to-even shift rounding `(acc + (1 << (s - 1)) + ((acc >> s) & 1)) >> s`. `Fixed` executes identically in `zed-kernel`, native CPU SIMD, Wasm, GPU, and FPU-less `#mcu`/`#hdl` targets with zero FPU instructions.
-- **Static zero-overflow verification:** `zed-domains` derives exact worst-case integer bits $m_i$ for every intermediate node. Overflowing a declared fixed-point container is rejected at compile time with a concrete overflow witness.
+- **Static zero-overflow verification:** `zed-domains` derives exact worst-case integer bits $`m_i`$ for every intermediate node. Overflowing a declared fixed-point container is rejected at compile time with a concrete overflow witness.
 - **Auto-integerization (`@approx(absErr: e, prefer: #fixed)`):** Given statically bounded float inputs (`zed-domains`) and an explicit absolute error budget, the compiler synthesizes minimum widening integer accumulators (`i16`/`i32`/`i64`), proves zero overflow and worst-case error $\le e$ via `zed-verify`, and lowers directly to pure integer ALU/SIMD instructions.
 
 ---
@@ -190,7 +193,7 @@ Zed unifies the complete fixed-width and sub-byte integer spectrum (`crates/zed-
 | Format | Alphabet | Bits/Elem | Memory vs `f32` | Primary Hardware Kernels (`IntSimdKind` / `TensorCoreMma`) |
 |---|---|---:|---:|---|
 | `i1` / `u1` (`#i1`, Binary) | $\lbrace -1, +1 \rbrace$ / $\lbrace 0, 1 \rbrace$ | 1.0 | 32× | `XnorPopcnt` / `Bmma1Bit`: `XOR`/`XNOR` + `POPCNT` (`bmma`, AVX-512 `VPOPCNTD`) |
-| `t1_58` (`#t1_58`, BitNet ternary) | $\lbrace -1, 0, +1 \rbrace$ | $\log_2 3 \approx 1.585$ (packed 1.6 or 2.0) | 16–20× | `TernaryLut`: multiplier-free add/sub or SIMD LUT (`PSHUFB`/`VPERMB`/`TBL`, `T-MAC`) |
+| `t1_58` (`#t1_58`, BitNet ternary) | $\lbrace -1, 0, +1 \rbrace$ | $`\log_2 3 \approx 1.585`$ (packed 1.6 or 2.0) | 16–20× | `TernaryLut`: multiplier-free add/sub or SIMD LUT (`PSHUFB`/`VPERMB`/`TBL`, `T-MAC`) |
 | `i2..i7` / `u2..u7` (Sub-byte, e.g. `i2`, `i4`/`u4`, `i7`/`u7`) | $[-2^{N-1}, 2^{N-1}-1]$ or $[0, 2^N-1]$ | $2.0$–$7.0$ (+ scale) | ~5–16× | `NibbleLut` / `ImmaInt4`: `W4A16` register dequant (Marlin/CUTLASS), `PSHUFB`/`TBL`/`LUTI4`, `mma.sync .s4/.u4` |
 | `i8` / `u8` (8-bit integer) | $[-128, 127]$ or $[0, 255]$ | 8.0 (+ scale) | 4× | `Int8Dot` / `ImmaInt8`: `dp4a`, `IMMA`/`wgmma`/`tcgen05`, `VPDPBUSD`, AMX-INT8, `SDOT`/`UDOT`, Wasm `i32x4.dot` |
 | `i9..i64` / `u9..u64` (e.g. `i12`, `u24`) & `i65..i128` / `u65..u128` | Exact two's-complement range | 9–128 | 0.25–3.5× | `NativeScalar` (register-width scalar & SIMD lanes) / `WidePair128` (128-bit register pairs) |
@@ -212,9 +215,9 @@ To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point car
 | `f8e4m3fnuz` (AMD CDNA3) | 1 / 4 / 3 | 8 | 8 | $\pm 240$ | No Inf, no `-0.0`; `0x80` = NaN | AMD CDNA3 (`MI300`) unsigned-zero carrier; never silently aliased to `f8e4m3`/`f8e4m3fn` |
 | `f8e5m2` (alias `bf8`, IEEE / OCP MX) | 1 / 5 / 2 | 8 | 15 | $\pm 57344$ | IEEE Inf & qNaN (`0x7e`) | IEEE / OCP MX v1.0 E5M2 (`MXFP8` with $k=32$, `e8m0`) |
 | `f8e5m2fnuz` (AMD CDNA3) | 1 / 5 / 2 | 8 | 16 | $\pm 57344$ | No Inf, no `-0.0`; `0x80` = NaN | AMD CDNA3 (`MI300`) unsigned-zero carrier; never silently aliased to `f8e5m2` |
-| `f6e2m3` (`MXFP6`) | 1 / 2 / 3 | 6 | 1 | $\pm 7.5$ ($\times 2^{\pm 127}$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($k=32$, `e8m0`, 6.25 eff. bits); packed via `pack_fp6_slice` |
-| `f6e3m2` (`MXFP6`) | 1 / 3 / 2 | 6 | 3 | $\pm 28$ ($\times 2^{\pm 127}$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($k=32$, `e8m0`, 6.25 eff. bits); wider exponent than `f6e2m3` |
-| `f4e2m1` (`MXFP4` / `NVFP4`) | 1 / 2 / 1 | 4 | 1 | $\pm 6$ (scaled w/ `e8m0` or `f8e4m3fn`+`f32`) | No Inf, no NaN (`None`) | OCP MX v1.0 ($k=32$, 4.25 bits) & Blackwell `NVFP4` ($k=16$, 4.50 bits); packed via `pack_fp4_slice` |
+| `f6e2m3` (`MXFP6`) | 1 / 2 / 3 | 6 | 1 | $\pm 7.5$ ($`\times 2^{\pm 127}`$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($`k=32`$, `e8m0`, 6.25 eff. bits); packed via `pack_fp6_slice` |
+| `f6e3m2` (`MXFP6`) | 1 / 3 / 2 | 6 | 3 | $\pm 28$ ($`\times 2^{\pm 127}`$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($`k=32`$, `e8m0`, 6.25 eff. bits); wider exponent than `f6e2m3` |
+| `f4e2m1` (`MXFP4` / `NVFP4`) | 1 / 2 / 1 | 4 | 1 | $\pm 6$ (scaled w/ `e8m0` or `f8e4m3fn`+`f32`) | No Inf, no NaN (`None`) | OCP MX v1.0 ($`k=32`$, 4.25 bits) & Blackwell `NVFP4` ($`k=16`$, 4.50 bits); packed via `pack_fp4_slice` |
 | `e8m0` (alias `f8e8m0`, OCP MX block scale) | 0 / 8 / 0 | 8 | 127 | $2^{-127}$ to $2^{127}$ | No Inf; `0xff` = NaN (`ScaleAllOnes0xFF`) | Pure-exponent unsigned shared block-scale carrier for `MXFP4`/`MXFP6`/`MXFP8` |
 
 **Static `storageOnly` carrier guard (normative):** Every quantized carrier in `Quant(...)` is classified statically as either **compute-capable** or **`storageOnly`**. Sub-byte and scale-only carriers (`f4e2m1`, `f6e2m3`, `f6e3m2`, `e8m0`, `i1`, `t1_58`, `i2`..`i7`, `u1`..`u7`) carry `storageOnly = true`: direct scalar/elementwise arithmetic (`+`, `-`, `*`, `/`) on `storageOnly` values is a static compile-time rejection offering explicit dequantization (`f32(x)`, `f16(x)`) or fused quantized `matmul`/dot lowering as repairs — preventing accidental slow scalar emulation or silent precision loss.
@@ -243,26 +246,26 @@ exactDgemm(a: [f64[1.0..=65536.0]; m, k], b: [f64[1.0..=65536.0]; k, n]) -> [f64
 ) a.matmul(b);
 ```
 
-### 7.1 Algorithm and Optimal GEMM Counts ($Q$)
+### 7.1 Algorithm and Optimal GEMM Counts ($`Q`$)
 
-1. Scale rows of $A$ by powers of two $\mu_i$ and columns of $B$ by $\nu_j$ so entries fit below $2^{53}$ (or $2^{53+d}$ for bounded-span exact mode), truncating to integer matrices $A', B'$ with $|(A'B')_{ij}| < K \cdot 2^{106}$.
-2. Select pairwise-coprime moduli $\mathcal{M}$ with $\prod_{m \in \mathcal{M}} m > 2 K B_A B_B$ ($> K \cdot 2^{107}$ for standard `fp64`).
-3. Encode residues modulo $m$ into $\ell$-limb bilinear forms over the target hardware alphabet $S$ (schoolbook, Toom–Cook rank 3/5, subset rank 6, or offline-searched checked-in tables) under reduce-then-combine epilogue order up to exactness cap $K_{\max} = \min(\lfloor \kappa_{\mathrm{rec}} \rfloor, \lfloor \kappa_{\mathrm{acc}} \rfloor)$. Every checked-in $\ell$-limb bilinear form table MUST carry a `BilinearCert` ([Contracts and Proofs §5](./06-contracts-and-proofs.md#5-sealed-proof-kernel-zed-verify)) independently verified by `zed-verify` before GPU kernel emission.
+1. Scale rows of $A$ by powers of two $`\mu_i`$ and columns of $B$ by $`\nu_j`$ so entries fit below $2^{53}$ (or $2^{53+d}$ for bounded-span exact mode), truncating to integer matrices $A', B'$ with $`|(A'B')_{ij}| \lt K \cdot 2^{106}`$.
+2. Select pairwise-coprime moduli $\mathcal{M}$ with $`\prod_{m \in \mathcal{M}} m \gt 2 K B_A B_B`$ ($`\gt K \cdot 2^{107}`$ for standard `fp64`).
+3. Encode residues modulo $m$ into $\ell$-limb bilinear forms over the target hardware alphabet $S$ (schoolbook, Toom–Cook rank 3/5, subset rank 6, or offline-searched checked-in tables) under reduce-then-combine epilogue order up to exactness cap $`K_{\max} = \min(\lfloor \kappa_{\mathrm{rec}} \rfloor, \lfloor \kappa_{\mathrm{acc}} \rfloor)`$. Every checked-in $\ell$-limb bilinear form table MUST carry a `BilinearCert` ([Contracts and Proofs §5](./06-contracts-and-proofs.md#5-sealed-proof-kernel-zed-verify)) independently verified by `zed-verify` before GPU kernel emission.
 
-| Alphabet ($S$) | Hardware Accumulator | $Q$ ($K=2^{12}$) | $Q$ ($K=2^{14}$) | $Q$ ($K=2^{16}$) | $Q$ ($K=2^{18}$) | Key Property |
+| Alphabet ($`S`$) | Hardware Accumulator | $Q$ ($`K=2^{12}`$) | $Q$ ($`K=2^{14}`$) | $Q$ ($`K=2^{16}`$) | $Q$ ($`K=2^{18}`$) | Key Property |
 |---|---|---:|---:|---:|---:|---|
-| **INT8** | INT32 ($\Lambda = 2^{31}-1$) | 16 | **16** *(certified min)* | **16** *(certified min)* | 18 | Moduli $\le 239$ give $K_{\max} = 151{,}647$; universal exact INT32 accumulator |
-| **FP8 E4M3 & FP6 E2M3** | FP32 ($\Lambda = 2^{24}$) | 29 | **30** | 35 | 49 | `E4M3` and `E2M3` are identical for all $K > 3236$ (same 49 integer values in radius 32) |
+| **INT8** | INT32 ($`\Lambda = 2^{31}-1`$) | 16 | **16** *(certified min)* | **16** *(certified min)* | 18 | Moduli $\le 239$ give $`K_{\max} = 151{,}647`$; universal exact INT32 accumulator |
+| **FP8 E4M3 & FP6 E2M3** | FP32 ($`\Lambda = 2^{24}`$) | 29 | **30** | 35 | 49 | `E4M3` and `E2M3` are identical for all $`K \gt 3236`$ (same 49 integer values in radius 32) |
 | **INT4** | INT32 | 49 | 50 | 51 | 52 | Slower than INT8 on Blackwell (`tcgen05` lacks native INT4 MMA) |
-| **FP4 E2M1** (unit block scales) | FP32 ($\Lambda = 2^{24}$) | 58 | **59** *(certified min)* | 61 | 62 | Up to **83×** native `fp64` speedup on NVIDIA B300 (`sm_103`) at large square $n$ |
+| **FP4 E2M1** (unit block scales) | FP32 ($`\Lambda = 2^{24}`$) | 58 | **59** *(certified min)* | 61 | 62 | Up to **83×** native `fp64` speedup on NVIDIA B300 (`sm_103`) at large square $n$ |
 
 ### 7.2 Four Mandatory Soundness Rules for Ozaki II in Zed
 
-1. **Skewed-row truncation guard:** Standard 53-bit row scaling loses low-order bits when a row's maximum magnitude $a_i^{\max}$ exceeds $(K-2)/2$ times its mean magnitude, which can exceed native `fp64`'s $Ku|A||B|$ error bound. Therefore:
+1. **Skewed-row truncation guard:** Standard 53-bit row scaling loses low-order bits when a row's maximum magnitude $`a_i^{\max}`$ exceeds $(K-2)/2$ times its mean magnitude, which can exceed native `fp64`'s $Ku|A||B|$ error bound. Therefore:
    - Standard Ozaki II is strictly opt-in under `@approx(..., strategy: #ozaki2)` and produces `#approx`.
-   - `@exactEmulate(#ozaki2)` requires `zed-domains` to prove row/column dynamic range $\le 2^d$, widening retention to $53 + d$ bits and the CRT modulus product by $2d$ bits (e.g., `E2M1` at $K=2^{14}$ rises from $Q=59$ at $d=0$ to $Q=78$ at $d=16$ and $Q=134$ at $d=64$) to guarantee **bitwise-exact `fl(AB)`** (`precision(#ieee)`).
-2. **Verified hardware accumulator capability table:** Exact FP4/FP6/FP8 Ozaki II requires full 24-bit integer-exact FP32 accumulation ($\Lambda = 2^{24}$). NVIDIA Hopper (`sm_90` `wgmma`) and Ada FP8 units accumulate with only **13–14 fractional bits**, violating CRT exactness. Zed's GPU verifier maintains a verified per-architecture accumulator manifest + calibration check: on unverified or reduced-accumulator SKUs, FP4/FP6/FP8 Ozaki II is **statically blocked**, falling back to verified `INT8` Ozaki II (exact `INT32` accumulation) or native `fp64`.
-3. **Small and tall-skinny crossover:** Reduce ($\Theta(|\mathcal{M}|(MK+KN))$) and Reconstruct ($\Theta(|\mathcal{M}|MN)$) scale quadratically while GEMMs scale cubically; the planner restricts Ozaki II to dimensions exceeding target-calibrated crossover thresholds, using native `fp64` or adaptive mantissa slicing (Ozaki I) for small/tall-skinny shapes.
+   - `@exactEmulate(#ozaki2)` requires `zed-domains` to prove row/column dynamic range $\le 2^d$, widening retention to $53 + d$ bits and the CRT modulus product by $2d$ bits (e.g., `E2M1` at $K=2^{14}$ rises from $Q=59$ at $d=0$ to $Q=78$ at $d=16$ and $Q=134$ at $`d=64`$) to guarantee **bitwise-exact `fl(AB)`** (`precision(#ieee)`).
+2. **Verified hardware accumulator capability table:** Exact FP4/FP6/FP8 Ozaki II requires full 24-bit integer-exact FP32 accumulation ($`\Lambda = 2^{24}`$). NVIDIA Hopper (`sm_90` `wgmma`) and Ada FP8 units accumulate with only **13–14 fractional bits**, violating CRT exactness. Zed's GPU verifier maintains a verified per-architecture accumulator manifest + calibration check: on unverified or reduced-accumulator SKUs, FP4/FP6/FP8 Ozaki II is **statically blocked**, falling back to verified `INT8` Ozaki II (exact `INT32` accumulation) or native `fp64`.
+3. **Small and tall-skinny crossover:** Reduce ($`\Theta(|\mathcal{M}|(MK+KN))`$) and Reconstruct ($`\Theta(|\mathcal{M}|MN)`$) scale quadratically while GEMMs scale cubically; the planner restricts Ozaki II to dimensions exceeding target-calibrated crossover thresholds, using native `fp64` or adaptive mantissa slicing (Ozaki I) for small/tall-skinny shapes.
 4. **Iterative refinement for linear solves:** For `solve(a, b)`, opt-in mixed-precision iterative refinement (`fp16`/`bf16`/`fp8` factorization + `fp64` residual correction) is admitted only when backward-stability conditions hold, with `fp64` fallback on ill-conditioned systems.
 
 ---
@@ -271,16 +274,19 @@ exactDgemm(a: [f64[1.0..=65536.0]; m, k], b: [f64[1.0..=65536.0]; k, n]) -> [f64
 
 ### 8.1 The Four Normed Division Algebras
 
-Over any real numeric carrier `T` (integer domain, `rat`, or float), the prelude defines the four Hurwitz normed division algebras: `T` ($\mathbb{R}$), `complex(T)` ($\mathbb{C}$), `quat(T)` ($\mathbb{H}$), and `oct(T)` ($\mathbb{O}$), constructed by Cayley–Dickson doubling:
-$$(a, b) \cdot (c, d) = (a \cdot c - \overline{d} \cdot b,\; d \cdot a + b \cdot \overline{c}), \qquad \overline{(a, b)} = (\overline{a},\; -b)$$
+Over any real numeric carrier `T` (integer domain, `rat`, or float), the prelude defines the four Hurwitz normed division algebras: `T` ($`\mathbb{R}`$), `complex(T)` ($`\mathbb{C}`$), `quat(T)` ($`\mathbb{H}`$), and `oct(T)` ($`\mathbb{O}`$), constructed by Cayley–Dickson doubling:
+
+```math
+(a, b) \cdot (c, d) = (a \cdot c - \overline{d} \cdot b,\; d \cdot a + b \cdot \overline{c}), \qquad \overline{(a, b)} = (\overline{a},\; -b)
+```
 Values are constructed via type application (`complex(1.0, 2.0)`, `quat(0.0, u)` where `u: int[0..<3] -> T`, `oct(0.0, v)` where `v: int[0..<7] -> T`). Mixed operations over the **same** carrier `T` embed upward (`complex(T) * quat(T) -> quat(T)`, `2.0f64 * z -> complex(f64)`); mismatched carriers (`complex(f32) * f64`) are type errors.
 
 | Algebra | `+` Laws | `*` Laws | Extra Laws | `/` Defined? |
 |---|---|---|---|---|
-| `T` ($\mathbb{R}$) | Commutative, associative | Commutative, associative | Field (`rat`/float) | Yes (`rat`/float) |
-| `complex(T)` ($\mathbb{C}$) | Commutative, associative | Commutative, associative | Field (`rat`/float) | Yes (`rat`/float) |
-| `quat(T)` ($\mathbb{H}$) | Commutative, associative | Associative (non-commutative) | Skew field (`rat`/float); `>< (*)` reads level `order` | No — write `a * inv(b)` or `inv(b) * a` |
-| `oct(T)` ($\mathbb{O}$) | Commutative, associative | Neither commutative nor associative | Alternative, power-associative (`x^n`), inverse property; use `foldl`/`foldr` | No — write `a * inv(b)` or `inv(b) * a` |
+| `T` ($`\mathbb{R}`$) | Commutative, associative | Commutative, associative | Field (`rat`/float) | Yes (`rat`/float) |
+| `complex(T)` ($`\mathbb{C}`$) | Commutative, associative | Commutative, associative | Field (`rat`/float) | Yes (`rat`/float) |
+| `quat(T)` ($`\mathbb{H}`$) | Commutative, associative | Associative (non-commutative) | Skew field (`rat`/float); `>< (*)` reads level `order` | No — write `a * inv(b)` or `inv(b) * a` |
+| `oct(T)` ($`\mathbb{O}`$) | Commutative, associative | Neither commutative nor associative | Alternative, power-associative (`x^n`), inverse property; use `foldl`/`foldr` | No — write `a * inv(b)` or `inv(b) * a` |
 
 *(Over float carriers, algebraic laws hold up to IEEE rounding and do not license reassociation without opt-in.)*
 
@@ -298,9 +304,9 @@ Every kernel primitive has exact forward interval transfer in `zed-domains`. Una
 | Operation | Zed Surface | Semantics & Hardware Lowering (x86-64 / PTX) |
 |---|---|---|
 | Sqrt, div, FMA | `sqrt(x)`, `a / b`, `fma(a, b, c)` | Correctly rounded (`SQRTSD`, `DIVSD`, `VFMADD*`; PTX `sqrt.rn`, `div.rn`, `fma.rn`) |
-| Reciprocal & `rsqrt` | `1 / x`, `rsqrt(x)` (`@approx` for fast) | IEEE `rSqrt` (`rsqrt(±0.0) = ±inf`, `rsqrt(+inf) = 0.0`, `<0 -> NaN`). `@approx`: `RSQRTPS` ($1.5\cdot 2^{-12}$), `VRSQRT14PS` ($2^{-14}$), `RCPPS`/`VRCP14PS`, PTX `rsqrt.approx`/`rcp.approx` + verified Newton steps |
+| Reciprocal & `rsqrt` | `1 / x`, `rsqrt(x)` (`@approx` for fast) | IEEE `rSqrt` (`rsqrt(±0.0) = ±inf`, `rsqrt(+inf) = 0.0`, `<0 -> NaN`). `@approx`: `RSQRTPS` ($`1.5\cdot 2^{-12}`$), `VRSQRT14PS` ($`2^{-14}`$), `RCPPS`/`VRCP14PS`, PTX `rsqrt.approx`/`rcp.approx` + verified Newton steps |
 | Min / Max | `min`, `max` (NaN-propagating); `minNum`, `maxNum` | IEEE 754-2019 `minimumNumber`/`maximumNumber` (`-0.0 < +0.0`, non-NaN wins; `VMINMAXPS` on AVX10.2, `MINPS`+fixup earlier) |
-| Sign & decomposition | `copySign(x, y)`, `logB(x)`, `significand(x)`, `scaleB(x, n)` | Exact IEEE ops (`significand` in $[1, 2)$); `ANDPS`/`ORPS`/`XORPS`, `VGETEXPPS`, `VGETMANTPS`, `VSCALEFPS` |
+| Sign & decomposition | `copySign(x, y)`, `logB(x)`, `significand(x)`, `scaleB(x, n)` | Exact IEEE ops (`significand` in $`[1, 2)`$); `ANDPS`/`ORPS`/`XORPS`, `VGETEXPPS`, `VGETMANTPS`, `VSCALEFPS` |
 | Round to integral float | `roundIntegral(x, mode)` | Constant `mode` in `#nearestEven \| #nearestAway \| #down \| #up \| #toZero` (`-0.0` preserved; `ROUNDPS`/`VRNDSCALEPS`, PTX `cvt.r{n,z,m,p}i`) |
 | Integer bit & arithmetic ops | `bitAnd`, `bitOr`, `bitXor`, `bitNot`, `shl`, `shr`, `popcount`, `clz`, `ctz`, `rotl`, `rotr`, `bswap`, `bitreverse` (`zed/prelude/core.zed` `@intrinsic("bit.*")`); extended `mulHi(a, b, width: w)`, `pdep`, `pext`, `funnelShl`, `funnelShr` | Exact on bounded `int` domains; lowers to `POPCNT`, `LZCNT`/`TZCNT`, `ROL`/`ROR`, `BSWAP`, `MULX`/`PMULHUW`, `PDEP`/`PEXT`, `SHLD`/`SHRD` (with pure-Zed fallback where absent) |
 | Domain-recognized integer idioms | `clamp(a+b, lo, hi)`, `(a+b) div 2`, `abs(a-b) >< (+)`, 4-byte `i8`/`u8` dot into `i32` | Recognized from exact `int` domains → `PADDSB`/`add.sat`, `PAVGB`, `PSADBW`, `VPDPBUSD`/`dp4a` |
@@ -336,7 +342,7 @@ cross(u: [T; 7], v: [T; 7]) -> [T; 7];               // (oct(0, u) * oct(0, v)).
 - **Hierarchical `layout(...)` `#hint` facet and GF(2) swizzle algebra:** Flat axis permutations (`layout(r, c)` row-major, `layout(c, r)` column-major, `layout(n, h, w, c)` NHWC, `layout(n, c, h, w)` NCHW) generalize cleanly to **hierarchical mixed static/dynamic `(Shape, Stride)` layout descriptors** optionally composed with bank-conflict-free GF(2) bit-swizzles (`swizzle(bits, base, shift)`):
   - **Algebraic layout combinators:** `coalesce` (flattening contiguous modes), `compose` (layout composition), `zippedDivide` (separating tile and residual modes), `blockedProduct` (hierarchical blocking), `tile` (partitioning into sub-tiles), `distribute` (mapping tile coordinates across parallel lanes/workgroups), and static predicate `isAffine` (`false` whenever a non-diagonal XOR swizzle is present).
   - **Witness-certified bijectivity and strict semantic invariance:** Every non-trivial layout transformation is verified via Witness Catalog Entries 2, 7, 8, or 10 ([Collections and Remapping §3.2](../03-core-calculus-and-semantics/03-collections-and-remapping.md#fixed-spec-versioned-injectivity-witness-catalog)). Because `layout(...)` is strictly a `#hint` facet, physical tiling, striding, or swizzling **never alters logical keypaths, indexing, `==`, or wire serialization**; remapping/transposing axes (`a as (r -> c -> x) into (c -> r -> x)`) updates layout metadata with zero data copy, and FFI/port declarations enforce explicit wire layouts regardless of `layout(...)`.
-- **Certified fast bilinear lowering:** Checked-in finite bilinear reduction schemes carrying `BilinearCert` witnesses (Gauss 3-multiply `complex`, de Groote 8-multiply `quat`, Karatsuba/Toom–Cook below NTT crossover, and Strassen–Winograd $2 \times 2$ recursion above checked-in `@equivalent` crossovers) fire automatically **only** on exact rings (`int`, `rat`, modular integers) where addition and multiplication are exact. On IEEE float carriers (`f64`/`f32`/`f16`/`bf16`), fast bilinear rewrites are strictly forbidden by default (preserving bit-exact IEEE semantics) and admitted **only** under explicit `@approx(...)` with both a `BilinearCert` and a verified `FPTaylor` error-bound proof. Border-rank ($\varepsilon \to 0$) degenerations and online tensor-rank search are never admitted.
+- **Certified fast bilinear lowering:** Checked-in finite bilinear reduction schemes carrying `BilinearCert` witnesses (Gauss 3-multiply `complex`, de Groote 8-multiply `quat`, Karatsuba/Toom–Cook below NTT crossover, and Strassen–Winograd $2 \times 2$ recursion above checked-in `@equivalent` crossovers) fire automatically **only** on exact rings (`int`, `rat`, modular integers) where addition and multiplication are exact. On IEEE float carriers (`f64`/`f32`/`f16`/`bf16`), fast bilinear rewrites are strictly forbidden by default (preserving bit-exact IEEE semantics) and admitted **only** under explicit `@approx(...)` with both a `BilinearCert` and a verified `FPTaylor` error-bound proof. Border-rank ($`\varepsilon \to 0`$) degenerations and online tensor-rank search are never admitted.
 
 ---
 
@@ -396,17 +402,17 @@ h = hvp(loss);  // (w: [f64], v: [f64]) -> v.map(y -> y + y)
 
 ### 9.4 Unified Functorial Dimensional-Unit Propagation
 
-Because physical units form a multiplicative abelian group over the SI base dimensions — with affine point scales such as `degC` stripping to their linear difference scale $\Delta(\mathrm{degC}) = \mathrm{K}$ under differentiation (and in the axis unit $\Delta(U_0)$ of `integral`), `integral` of a point-unit output $U_y$ failing closed (`E_AD_UNIT_MISMATCH`, offering `.to(...)`) because the sum $\sum y_i \, \Delta t_i$ is a product involving a point unit ([Facets, Units, and Security §4.10](./04-facets-units-and-security.md#410-affine-point-units) rule 3), and logarithmic scales such as `log10(W)` failing closed (`E_AD_UNIT_MISMATCH`) — every algebraic and calculus operator propagates units functorially from primal parameter units $(U_0, \dots, U_{m-1})$ and primal output unit $U_y$:
+Because physical units form a multiplicative abelian group over the SI base dimensions — with affine point scales such as `degC` stripping to their linear difference scale $\Delta(\mathrm{degC}) = \mathrm{K}$ under differentiation (and in the axis unit $`\Delta(U_0)`$ of `integral`), `integral` of a point-unit output $`U_y`$ failing closed (`E_AD_UNIT_MISMATCH`, offering `.to(...)`) because the sum $`\sum y_i \, \Delta t_i`$ is a product involving a point unit ([Facets, Units, and Security §4.10](./04-facets-units-and-security.md#410-affine-point-units) rule 3), and logarithmic scales such as `log10(W)` failing closed (`E_AD_UNIT_MISMATCH`) — every algebraic and calculus operator propagates units functorially from primal parameter units $`(U_0, \dots, U_{m-1})`$ and primal output unit $`U_y`$:
 
 | Operator | Derived Signature & Unit Law | Physical Example |
 |---|---|---|
-| `simplify`, `expand`, `collect` | $(U_0, \dots) \to U_y$ (unit-preserving) | `(x + 0 m) * 1` preserves `m` |
-| `derivative` / `diff` (axis $k$) | $(U_0, \dots) \to \Delta(U_y) \cdot \Delta(U_k)^{-1}$ | $d(\text{m})/d(\text{s}) \mapsto \text{m/s}$; 2nd deriv $\mapsto \text{m/s}^2$; $d(\text{degC})/d(\text{s}) \mapsto \text{K/s}$ |
-| `integral` | $(U_0,\, c:\,\Delta(U_y) \cdot \Delta(U_0)) \to \Delta(U_y) \cdot \Delta(U_0)$ | $\int (\text{m/s})\,d\text{s} \mapsto \text{m}$ (constrains $c : \text{m}$) |
-| `gradient` / `grad` | $(U_0, \dots) \to (\Delta(U_y) \cdot \Delta(U_0)^{-1}, \dots, \Delta(U_y) \cdot \Delta(U_{m-1})^{-1})$ | $\nabla E(x:\text{m}, t:\text{s}) \mapsto (\text{N}, \text{W})$ (heterogeneous per-axis tuple) |
-| `jvp` | $(U_0, \dots, \Delta(U_0), \dots) \to (U_y, \Delta(U_y))$ | Primal in $\text{m}$, tangent $df(x)\cdot v$ in $\text{m}$ |
-| `vjp` | $(U_0, \dots, u: U_u) \to (U_y, U_u \cdot \Delta(U_y) \cdot \Delta(U_0)^{-1}, \dots)$ | Chain-rule cancellation $(U_L/U_y)\cdot(U_y/U_i) = U_L/U_i$ |
-| `hvp` | $(U_0, \dots, \Delta(U_0), \dots) \to (\Delta(U_y) \cdot \Delta(U_0)^{-1}, \dots)$ | Same heterogeneous per-axis unit tuple as `gradient` |
+| `simplify`, `expand`, `collect` | $`(U_0, \dots) \to U_y`$ (unit-preserving) | `(x + 0 m) * 1` preserves `m` |
+| `derivative` / `diff` (axis $`k`$) | $`(U_0, \dots) \to \Delta(U_y) \cdot \Delta(U_k)^{-1}`$ | $d(\text{m})/d(\text{s}) \mapsto \text{m/s}$; 2nd deriv $\mapsto \text{m/s}^2$; $d(\text{degC})/d(\text{s}) \mapsto \text{K/s}$ |
+| `integral` | $`(U_0,\, c:\,\Delta(U_y) \cdot \Delta(U_0)) \to \Delta(U_y) \cdot \Delta(U_0)`$ | $\int (\text{m/s})\,d\text{s} \mapsto \text{m}$ (constrains $`c : \text{m}`$) |
+| `gradient` / `grad` | $`(U_0, \dots) \to (\Delta(U_y) \cdot \Delta(U_0)^{-1}, \dots, \Delta(U_y) \cdot \Delta(U_{m-1})^{-1})`$ | $\nabla E(x:\text{m}, t:\text{s}) \mapsto (\text{N}, \text{W})$ (heterogeneous per-axis tuple) |
+| `jvp` | $`(U_0, \dots, \Delta(U_0), \dots) \to (U_y, \Delta(U_y))`$ | Primal in $\text{m}$, tangent $df(x)\cdot v$ in $\text{m}$ |
+| `vjp` | $`(U_0, \dots, u: U_u) \to (U_y, U_u \cdot \Delta(U_y) \cdot \Delta(U_0)^{-1}, \dots)`$ | Chain-rule cancellation $`(U_L/U_y)\cdot(U_y/U_i) = U_L/U_i`$ |
+| `hvp` | $`(U_0, \dots, \Delta(U_0), \dots) \to (\Delta(U_y) \cdot \Delta(U_0)^{-1}, \dots)`$ | Same heterogeneous per-axis unit tuple as `gradient` |
 
 Derived callables preserve lossless input rescaling (e.g., calling `vel(3000.0 with units("ms"))` rescales `ms` to `s` before evaluation), runtime `::units` queries, `.to(...)` conversions, and higher-order chains (`pos -> derivative -> vel -> derivative -> acc`, `integral(vel) -> pos`).
 
@@ -416,7 +422,7 @@ Derived callables preserve lossless input rescaling (e.g., calling `vel(3000.0 w
 
 | Target Family | Native Low-Precision / Quantized Hardware | Critical Hardware Constraints | Priority Zed Lowerings |
 |---|---|---|---|
-| **NVIDIA Hopper (`sm_90`)** | `fp8`, `fp16`, `bf16`, `TF32`, `INT8`, `fp64` TC | `wgmma` FP8 accumulates only 13–14 frac bits (**blocks FP8 Ozaki II**) | `INT8` Ozaki II ($Q=16$), `W8A8`/`W4A16`, PTX `.approx` |
+| **NVIDIA Hopper (`sm_90`)** | `fp8`, `fp16`, `bf16`, `TF32`, `INT8`, `fp64` TC | `wgmma` FP8 accumulates only 13–14 frac bits (**blocks FP8 Ozaki II**) | `INT8` Ozaki II ($`Q=16`$), `W8A8`/`W4A16`, PTX `.approx` |
 | **NVIDIA Blackwell (`sm_100`/`103`/`120`)** | `NVFP4`, `MXFP4`/`6`/`8`, `fp8`/`16`/`bf16`, `INT8`, `cvt.rs` SR | No native `tcgen05` INT4 MMA; verify $\Lambda=2^{24}$ per SKU | `E2M1`/`E4M3`/`E2M3` Ozaki II (up to 83× on B300), `NVFP4`/`MXFP*`, seeded `cvt.rs` |
 | **AMD CDNA3/CDNA4/RDNA4** | CDNA4 adds `MXFP4`/`6`/`8` + SR; CDNA3 has strong `fp64` | MI355X INT4 runs at INT8 rate | `MXFP4`/`6`/`8` on CDNA4; Ozaki II on CDNA4/RDNA4 |
 | **x86-64 (AVX2/AVX-512/AVX10.2/AMX)** | `VPDPBUSD`, `VDPBF16PS`, `VADDPH`, AMX, `PSHUFB`/`VPERMB` | AVX10.2 `bf16` is DAZ/FTZ (requires `zed-domains` non-subnormal proof) | `i8` VNNI/AMX, `PSHUFB`/`VPERMB` LUTs (`t1_58`/`i4`/`i8`), Estrin–Horner SIMD poly, `Fixed` SIMD |

@@ -69,14 +69,14 @@ When a `Check` node discovers mid-analysis that a subexpression `e` must be know
 
 ### 2.5 `GuardSelect` Dead-Arm Pruning and Reachability-Gated Fact Exclusion
 
-When a compile-time conditional, `match`, `else #atom -> d` handler, short-circuit Boolean operator (`&&`, `||`, `implies`), or guarded loop condition evaluates via `PeEval` or static domain/occurrence narrowing to a known branch decision (proving branch $B_i$ unreachable, $\Gamma \vdash g_i \equiv \bot$, i.e., `NodeStatus::Pruned` or `Bottom`-narrowed entry):
+When a compile-time conditional, `match`, `else #atom -> d` handler, short-circuit Boolean operator (`&&`, `||`, `implies`), or guarded loop condition evaluates via `PeEval` or static domain/occurrence narrowing to a known branch decision (proving branch $`B_i`$ unreachable, $`\Gamma \vdash g_i \equiv \bot`$, i.e., `NodeStatus::Pruned` or `Bottom`-narrowed entry):
 
 1. The `GuardSelect` node selects the live arm(s) and marks all statically unreachable arms `NodeStatus::Pruned`.
 2. **All edges originating strictly inside pruned arms are severed immediately** — including control/value dependencies **and** every outgoing external-effect (`readsExternal`, `writesExternal`), `taint`, `inexact`/`precision`, capability `grants` (`port(...)`, `store(...)`, `foreign(...)`), `mustConsume`, failure-atom bubbling, and user facet edge — decrementing `unresolved_deps` and `pe_dirty_preds` on the join node immediately.
-3. **Universal Dead-Branch Fact Exclusion (Normative):** For every monotone fact, effect, taint, capability, or facet summary lattice $\mathcal{L}$, a control-flow split $S$ with live condition/scrutinee $c$ and arms $B_1, \dots, B_k$ propagates **exclusively** from the condition and statically reachable arms:
-   $$
+3. **Universal Dead-Branch Fact Exclusion (Normative):** For every monotone fact, effect, taint, capability, or facet summary lattice $\mathcal{L}$, a control-flow split $S$ with live condition/scrutinee $c$ and arms $`B_1, \dots, B_k`$ propagates **exclusively** from the condition and statically reachable arms:
+   ```math
    \text{Fact}(S) = \text{Fact}(c) \;\sqcup\; \bigsqcup_{\substack{i \in \lbrace 1..k \rbrace \\ B_i \text{ not pruned}}} \text{Fact}(B_i)
-   $$
+   ```
    A function, block, or expression that conditionally performs an external read/write, produces a taint, or requires a capability grant inside a statically excluded branch **does not** inherit that effect, taint, capability, or facet into the surrounding context.
 4. **Normative exceptions and boundary rules:**
    - **Condition evaluation preserved (and parallel `&&&`/`|||` symmetry):** Facts and effects inside the guard expression $c$ itself always propagate whenever $c$ executes (e.g., `if (readFlag() && false)` still inherits `readsExternal` from `readFlag()`, whereas `if (false && readFlag())` statically excludes `readFlag()` per the sequential short-circuit truth table). For parallel temporal short-circuit operators `&&&` and `|||` ([Values and Equality §2.6](../03-core-calculus-and-semantics/02-values-and-equality.md#parallel-temporal-short-circuit-operators--and-)), absorbing constants act **symmetrically** across all positions: if **any** operand in `e_1 &&& ... &&& e_k` is statically proved `false` (or `true` in `|||`), **every** sibling operand (left or right) is pruned by `GuardSelect`, excluding its facts, taints, and order-independent reads completely.
@@ -129,27 +129,27 @@ SpecArg ::= Const(v)                -- exact compile-time constant (literal or s
           | Dynamic                 -- no specialization information beyond f's declared signature
 ```
 
-To prevent gratuitous cloning on irrelevant static arguments (such as `add(1, 2)` vs. `add(3, 4)`), the compiler computes an $O(V + E)$ backward **specialization relevance mask** $\text{SpecMask}(f) \subseteq \lbrace 1..k \rbrace$ as a monotone reachability fixpoint over the call graph. Parameter $p_i \in \text{SpecMask}(f)$ iff $p_i$ flows into at least one of:
+To prevent gratuitous cloning on irrelevant static arguments (such as `add(1, 2)` vs. `add(3, 4)`), the compiler computes an $O(V + E)$ backward **specialization relevance mask** $\text{SpecMask}(f) \subseteq \lbrace 1..k \rbrace$ as a monotone reachability fixpoint over the call graph. Parameter $`p_i \in \text{SpecMask}(f)`$ iff $`p_i`$ flows into at least one of:
 - a branch condition, `match` scrutinee, `else` guard, short-circuit predicate, or loop guard;
 - a compile-time `PeEval`, `EvalTypeExpr`, `GuardSelect`, `::` introspection, shape, or unit-exponent demand;
-- a facet/taint/effect/capability/refinement-sensitive operation or indirect call target $p_i(\dots)$; or
-- parameter position $q_j \in \text{SpecMask}(h)$ of a transitive callee $h$.
+- a facet/taint/effect/capability/refinement-sensitive operation or indirect call target $`p_i(\dots)`$; or
+- parameter position $`q_j \in \text{SpecMask}(h)`$ of a transitive callee $h$.
 
 The call site projects its argument summary onto $\text{SpecMask}(f)$:
 
-$$
+```math
 \pi_f(\vec{\alpha})_i = \begin{cases} \alpha_i & \text{if } i \in \text{SpecMask}(f) \\ \text{Dynamic} & \text{if } i \notin \text{SpecMask}(f) \end{cases}
-$$
+```
 
-If $\pi_f(\vec{\alpha}) = (\text{Dynamic}, \dots, \text{Dynamic})$, no specialization is spawned: the call site targets `f`'s canonical unspecialized version directly (`CanonicalSpecId::Base(f)`), stopping specialization cleanly at the dynamic frontier.
+If $`\pi_f(\vec{\alpha}) = (\text{Dynamic}, \dots, \text{Dynamic})`$, no specialization is spawned: the call site targets `f`'s canonical unspecialized version directly (`CanonicalSpecId::Base(f)`), stopping specialization cleanly at the dynamic frontier.
 
 #### 2. Transitive Downward Propagation Along the Live Reachability Graph
 
-Whenever $\pi_f(\vec{\alpha})$ has at least one non-`Dynamic` component:
-1. Form the pre-specialization key $\text{SpecKey} = (\text{DefId}(f), \text{BLAKE3}(\text{DOM\textunderscore{}SPEC\textunderscore{}KEY} \parallel \pi_f(\vec{\alpha})))$.
+Whenever $`\pi_f(\vec{\alpha})`$ has at least one non-`Dynamic` component:
+1. Form the pre-specialization key $`\text{SpecKey} = (\text{DefId}(f), \text{BLAKE3}(\text{DOM\_SPEC\_KEY} \parallel \pi_f(\vec{\alpha})))`$.
 2. Look up $\text{SpecKey}$ in the Level-1 memo table `spec_key_map`:
    - On a **hit**, reuse the existing `PeSpecialize(f, SpecKey)` node (`CompileNodeId`) immediately with zero duplicate evaluation.
-   - On a **miss**, spawn a single `PeSpecialize(f, SpecKey)` (`NodeClass::Once`, `is_pe_node = true`) node and its specialized body subgraph seeded with $\pi_f(\vec{\alpha})$.
+   - On a **miss**, spawn a single `PeSpecialize(f, SpecKey)` (`NodeClass::Once`, `is_pe_node = true`) node and its specialized body subgraph seeded with $`\pi_f(\vec{\alpha})`$.
 3. Inside the specialized body of `f`, `PeEval`, `InferDomain`, `NarrowBranch`, and `GuardSelect` fold constants, narrow domains, and prune every statically unreachable branch (`NodeStatus::Pruned`).
 4. For every **live** (non-pruned) call site `g(b_1, ..., b_m)` inside the specialized body, the newly folded/narrowed argument summary $\vec{\beta}$ is projected onto $\text{SpecMask}(g)$ and emits a `DynamicDemand` edge to `PeSpecialize(g, \pi_g(\vec{\beta}))`. Specialization therefore propagates **transitively down the call reachability graph** until reaching the dynamic frontier or an already-memoized specialization.
 5. **Pruned call sites never specialize:** Calls inside `NodeStatus::Pruned` arms emit zero `DynamicDemand` edges and contribute zero callees, effects, taints, or capability grants.
@@ -158,7 +158,7 @@ Whenever $\pi_f(\vec{\alpha})$ has at least one non-`Dynamic` component:
 
 To guarantee finite specialization on recursive and mutually recursive call graphs without ad-hoc heuristics:
 1. **Active-stack knot-tying:** If a recursive call requests a `SpecKey` already active on its ancestor specialization chain (e.g., `countdown(n - 1, debug: false)` where `n` is `Dynamic` and `debug = false` is invariant), it ties directly to that active specialization node, forming one recursive specialized clone.
-2. **Loop-invariant-preserving recursive parameter widening:** If a recursive call targets an already-active `DefId(f)` with a *varying* `Const` value in parameter $p_i$ (e.g., `countdown(1000, false) -> countdown(999, false)`), once recursive specialization depth exceeds the explicit deterministic bound `D_spec` (or immediately on non-finite/unproved-descent parameters unless covered by explicit bounded unfolding under `StageLimits(W, M)`), the varying parameter(s) widen to `Refined`/`Dynamic` while **invariant static parameters remain specialized** (producing one recursive `countdown[debug=false](n)` with all dead `debug` I/O pruned).
+2. **Loop-invariant-preserving recursive parameter widening:** If a recursive call targets an already-active `DefId(f)` with a *varying* `Const` value in parameter $`p_i`$ (e.g., `countdown(1000, false) -> countdown(999, false)`), once recursive specialization depth exceeds the explicit deterministic bound `D_spec` (or immediately on non-finite/unproved-descent parameters unless covered by explicit bounded unfolding under `StageLimits(W, M)`), the varying parameter(s) widen to `Refined`/`Dynamic` while **invariant static parameters remain specialized** (producing one recursive `countdown[debug=false](n)` with all dead `debug` I/O pruned).
 3. **Deterministic resource and clone caps:** All specialization steps and residual nodes charge against `StageLimits(W, M)` (§3.2), and a deterministic per-function specialization cap `K_spec` (default `64`, configurable in manifest) falls back cleanly to widening (`CanonicalSpecId::Base(f)`), which is always a sound over-approximation of every specialized fact/effect/taint summary.
 
 #### 4. Two-Level Canonical Post-Fold Deduplication (`CanonicalSpecHash`)
@@ -166,10 +166,10 @@ To guarantee finite specialization on recursive and mutually recursive call grap
 Distinct call-site inputs frequently produce the **exact same control flow and folded code** (for example, `f(mode: 1, x)` and `f(mode: 2, x)` when `f` only tests `if (mode > 0)` and prunes the `else` arm, discarding `mode`). Zed eliminates duplicate specialized logic via two-level content addressing:
 
 1. **Level 1 (Pre-Specialization Input Memoization):** Identical `(DefId(f), H(\pi_f(\vec{\alpha})))` keys share one `PeSpecialize` node before evaluating `f`'s body.
-2. **Level 2 (Post-Fold Canonical Residual Deduplication):** Once a `PeSpecialize` node (or specialized recursive SCC $\lbrace S_1, \dots, S_m \rbrace$) finishes constant folding, `GuardSelect` pruning, and dead-parameter elimination into residual RVSDG ZIR $R$ with canonicalized callee references and settled summary facts $\Phi(R)$, compute its α-invariant canonical digest:
-   $$
+2. **Level 2 (Post-Fold Canonical Residual Deduplication):** Once a `PeSpecialize` node (or specialized recursive SCC $`\lbrace S_1, \dots, S_m \rbrace`$) finishes constant folding, `GuardSelect` pruning, and dead-parameter elimination into residual RVSDG ZIR $R$ with canonicalized callee references and settled summary facts $\Phi(R)$, compute its α-invariant canonical digest:
+   ```math
    \text{CanonicalSpecHash}(R) = \text{BLAKE3}\big(\text{DOM\_SPEC\_RESIDUAL} \;\Vert\; \text{AlphaInvZir}(R) \;\Vert\; \text{CanonicalFacts}(R)\big)
-   $$
+   ```
    (using relative intra-SCC indices `SccMember(0..m)` for recursive SCCs).
    - If `SpecDedupTable[CanonicalSpecHash(R)]` already contains a `CanonicalSpecId` `C`, the newly folded duplicate body is discarded, `SpecKey` is bound directly to `C`, and every calling site targets the **single shared** `CanonicalSpecId` `C` in `ResidualZir`, `RcPlan`, `VerifyUnit`, and native codegen — guaranteeing zero duplicated specialized functions.
    - Otherwise, a new canonical `CanonicalSpecId` is minted in deterministic topological `(unit_id, def_id, canonical_call_order)` order and registered in `SpecDedupTable`.
@@ -181,7 +181,7 @@ All inferred facts, implicit external effects (`readsExternal`, `writesExternal`
 1. **Barrier gating:** Every fact-summary node (`Effects(C)`, `TaintSummary(C)`, `CapabilitySummary(C)`, `FacetSummary(C, F)`) and every downstream check depending on it (`E_DEAD_EFFECTLESS_BLOCK`, taint sink checks, capability grant checks, compile-time purity checks, `::readsExternal`/`::writesExternal`/`::taint` reads) carries `PeOutcome` barrier edges from all upstream `PeSpecialize` and `GuardSelect` nodes in its reachability cone.
 2. **Dirty-node wave to quiescence:**
    - `PeBarrierScheduler` drains `ready_pe_q` (`PeEval`, `GuardSelect`, `PeSpecialize`, `EvalTypeExpr`) strictly before popping from `ready_check_q`.
-   - Whenever a `PeSpecialize` or `GuardSelect` node discovers new live specialized callees (`DynamicDemand`) or prunes dead arms (`NodeStatus::Pruned`), a **dirty-node wave** propagates forward in $O(V_{\text{wave}} + E_{\text{wave}})$: incrementing `pe_dirty_preds` on newly dependent fact/check nodes, severing pruned-arm edges immediately, and releasing `Iterable` fact SCCs only after all upstream specialization/pruning reaches **quiescence** (`pe_dirty_preds == 0` and `ready_pe_q` empty for that cone).
+   - Whenever a `PeSpecialize` or `GuardSelect` node discovers new live specialized callees (`DynamicDemand`) or prunes dead arms (`NodeStatus::Pruned`), a **dirty-node wave** propagates forward in $`O(V_{\text{wave}} + E_{\text{wave}})`$: incrementing `pe_dirty_preds` on newly dependent fact/check nodes, severing pruned-arm edges immediately, and releasing `Iterable` fact SCCs only after all upstream specialization/pruning reaches **quiescence** (`pe_dirty_preds == 0` and `ready_pe_q` empty for that cone).
    - Once quiescent, each `Iterable` fact SCC solves its Bourdoncle WTO fixpoint strictly over the **live (non-pruned), post-deduplication specialized call graph**.
    - If a settled fact summary enables a newly constant downstream guard (e.g., `if (f::writesExternal)` at compile time), `Check` promotes that `GuardSelect` via `DynamicDemand`, launching a subsequent monotone wave until global quiescence. Any self-referential paradox (e.g., a function branching on its own `writesExternal` via a `Once` `GuardSelect`) is rejected deterministically by Wait-SCC cycle detection with an exact `CycleWitness` (§2.6).
 3. **Incremental edit early cutoff (`DirtyConeEngine`):** Across incremental edits, `PeSpecialize` and `CanonicalSpecHash` nodes participate in `DirtyConeEngine` invalidation with early cutoff: if an edit inside `f` yields the same `CanonicalSpecHash(R)` and fact summary for specialization `C`, the dirty wave cuts off in $O(1)$ without re-checking callers.
