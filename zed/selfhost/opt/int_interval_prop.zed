@@ -72,10 +72,10 @@ prim_len_interval(op: PrimOp) -> #none | #some(IntInterval) = match op {
   _ -> #none,
 };
 
-/// `ElseHandle` body results produced directly by `StrByteAt` / `BytesGet` are a byte `0..=255`
-/// (failure atoms are routed to the arms), so the success slot joins as a closed byte interval.
-else_body_byte_interval(is_else_body: bool, op: PrimOp) -> #none | #some(IntInterval) =
-  if !is_else_body then #none else match op {
-    (#strByteAt | #bytesGet) -> #some(IntInterval(lo: 0, hi: 255)),
-    _ -> #none,
-  };
+/// `ElseHandle` body results produced directly by `StrByteAt` / `BytesGet` are a byte `0..=255` (failure
+/// atoms are routed to the arms), so the success slot joins as a closed byte interval.
+else_body_byte_interval(is_else_body: bool, op: PrimOp) -> #none
+  | #some(IntInterval) = if !is_else_body then #none else match op {
+  (#strByteAt | #bytesGet) -> #some(IntInterval(lo: 0, hi: 255)),
+  _ -> #none,
+};

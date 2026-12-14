@@ -44,8 +44,8 @@ fn emit_else_prim(
     body_res_ty: ZirType,
     oob: SymId,
     out_fact: EdgeFact,
-    sp: Span,
 ) -> ValueId {
+    let sp = Span::synthetic();
     let u = EdgeFact::typed(ZirType::Union(vec![body_res_ty, ZirType::Atom(Some(oob))]));
     let (eb, _) = b.create_region(RegionKind::ElseBody, &[]).expect("eb");
     let (_, gv) = b.emit_prim(eb, op, ins, u, sp).expect("prim");
@@ -81,7 +81,6 @@ fn emit_else_arr_get(
     idx: ValueId,
     oob: SymId,
     out_fact: EdgeFact,
-    sp: Span,
 ) -> ValueId {
     emit_else_prim(
         b,
@@ -91,7 +90,6 @@ fn emit_else_arr_get(
         ZirType::Int,
         oob,
         out_fact,
-        sp,
     )
 }
 
@@ -370,7 +368,7 @@ fn theta_hoisted_flat_licm_else_get_and_elided_bounds() {
             ],
         )
         .expect("theta_body");
-    let mv = emit_else_arr_get(&mut b, tb, ps[0], tps[1], oob, idx_f.clone(), sp);
+    let mv = emit_else_arr_get(&mut b, tb, ps[0], tps[1], oob, idx_f.clone());
     let (_, c1) = b
         .emit_const(tb, ConstVal::Int(Int::from(1)), bounded(1, 1), sp)
         .expect("c1");

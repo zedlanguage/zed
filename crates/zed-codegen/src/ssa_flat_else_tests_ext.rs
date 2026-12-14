@@ -31,7 +31,7 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
     let (_, mk) = b
         .emit_prim(r1, PrimOp::ArrayMake, &[k10, k20], arr_f.clone(), sp)
         .expect("mk");
-    let m1 = emit_else_arr_get(&mut b, r1, mk, k0, oob, bounded(0, 100), sp);
+    let m1 = emit_else_arr_get(&mut b, r1, mk, k0, oob, bounded(0, 100));
     b.set_region_results(r1, &[m1]).expect("r1 res");
     let s2 = interner.intern("hoisted_boxed_idx");
     let (_, r2, p2) = b
@@ -55,7 +55,7 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
             ],
         )
         .expect("tb");
-    let _m2 = emit_else_arr_get(&mut b, tb, tps[0], tps[2], oob, idx_f.clone(), sp);
+    let _m2 = emit_else_arr_get(&mut b, tb, tps[0], tps[2], oob, idx_f.clone());
     let (_, c1) = b
         .emit_const(tb, ConstVal::Int(Int::from(1)), bounded(1, 1), sp)
         .expect("c1");
@@ -83,7 +83,7 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
         ("sel_f32", EdgeFact::typed(ZirType::F32)),
         ("sel_f64", EdgeFact::typed(ZirType::F64)),
         ("sel_unit", EdgeFact::typed(ZirType::Unit)),
-        ("sel_atom", EdgeFact::typed(ZirType::Atom(None))),
+        ("sel_atom", EdgeFact::typed(ZirType::Atom(Some(oob)))),
     ];
     for (name, ff) in reprs {
         let sn = interner.intern(name);
@@ -120,7 +120,7 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
             sp,
         )
         .expect("fn3");
-    let b_out = emit_else_arr_get(&mut b, r3, p3[0], p3[1], oob, bool_f.clone(), sp);
+    let b_out = emit_else_arr_get(&mut b, r3, p3[0], p3[1], oob, bool_f.clone());
     b.set_region_results(r3, &[b_out]).expect("r3 res");
     let s4 = interner.intern("else_str_byte_bool_reject");
     let (_, r4, p4) = b
@@ -142,7 +142,6 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
         ZirType::Int,
         oob,
         bool_f.clone(),
-        sp,
     );
     b.set_region_results(r4, &[sb_out]).expect("r4 res");
     let s5 = interner.intern("theta_hoisted_mut_else_set");
@@ -175,7 +174,6 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
         ZirType::Array(Box::new(ZirType::Int)),
         oob,
         arr_f.clone(),
-        sp,
     );
     let (_, one5) = b
         .emit_const(tb5, ConstVal::Int(Int::from(1)), bounded(1, 1), sp)
@@ -184,7 +182,7 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
         .emit_prim(tb5, PrimOp::Add, &[tp5[1], one5], idx_f.clone(), sp)
         .expect("ni5");
     let (_, c5) = b
-        .emit_prim(tb5, PrimOp::Lt, &[ni5, tp5[2]], bool_f, sp)
+        .emit_prim(tb5, PrimOp::Lt, &[ni5, tp5[2]], bool_f.clone(), sp)
         .expect("c5");
     b.set_region_results(tb5, &[c5, s_out, ni5, tp5[2]])
         .expect("tb5 res");
@@ -193,10 +191,50 @@ fn else_get_elide_bounds_and_hoisted_boxed_idx() {
             r5,
             tb5,
             &[p5[0], z5, p5[1]],
-            &[arr_f, idx_f.clone(), idx_f],
+            &[arr_f, idx_f.clone(), idx_f.clone()],
             sp,
         )
         .expect("theta5");
     b.set_region_results(r5, &[to5[0]]).expect("r5 res");
+    // Exercise eval_pure_prefix_nodes: fwd_vals, LoadParam, is_dead, cse_alias, const_fold.
+    let s6 = interner.intern("select_prefix_cse_fold_load");
+    let (_, r6, p6) = b
+        .begin_function(
+            s6,
+            &[ParamSpec::new(bool_f), ParamSpec::new(idx_f.clone())],
+            true,
+            sp,
+        )
+        .expect("fn6");
+    let (bf6, _) = b
+        .create_region(RegionKind::GammaBranch, &[ParamSpec::new(idx_f.clone())])
+        .expect("bf6");
+    let (_, lp6f) = b.emit_load_param(bf6, 0, idx_f.clone(), sp).expect("lp6f");
+    let (_, k3) = b
+        .emit_const(bf6, ConstVal::Int(Int::from(3)), bounded(3, 3), sp)
+        .expect("k3");
+    let (_, _dead) = b
+        .emit_prim(bf6, PrimOp::Add, &[lp6f, lp6f], bounded(0, 20), sp)
+        .expect("dead");
+    let (_, cf) = b
+        .emit_prim(bf6, PrimOp::Add, &[k3, k3], bounded(6, 6), sp)
+        .expect("cf");
+    b.set_region_results(bf6, &[cf]).expect("bf6 res");
+    let (bt6, _) = b
+        .create_region(RegionKind::GammaBranch, &[ParamSpec::new(idx_f.clone())])
+        .expect("bt6");
+    let (_, lp6) = b.emit_load_param(bt6, 0, idx_f.clone(), sp).expect("lp6");
+    let (_, cse1) = b
+        .emit_prim(bt6, PrimOp::Add, &[lp6, lp6], bounded(0, 20), sp)
+        .expect("cse1");
+    let (_, cse2) = b
+        .emit_prim(bt6, PrimOp::Add, &[lp6, lp6], bounded(0, 20), sp)
+        .expect("cse2");
+    let _ = cse1;
+    b.set_region_results(bt6, &[cse2]).expect("bt6 res");
+    let (_, g6) = b
+        .emit_gamma(r6, p6[0], &[p6[1]], &[bf6, bt6], &[bounded(0, 50)], sp)
+        .expect("g6");
+    b.set_region_results(r6, &[g6[0]]).expect("r6 res");
     compile_speed(b, atoms);
 }
