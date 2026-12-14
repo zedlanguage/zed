@@ -500,3 +500,5 @@ mod wave_o15_cov_tests;
 mod wave_o15_cov_tests_b;
 #[cfg(test)]
 mod wave_o15_cov_tests_c;
+#[cfg(test)]
+mod wave_o15_cov_tests_d;
