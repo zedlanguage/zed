@@ -274,6 +274,7 @@ build_verify_ext(
     region_else_shells: Map(),
     else_owned_fwd: Map(),
     callee_restitute:,
+    gamma_restituted_sources: Map(),
   );
   // Refill sites are sorted by region; the first region that does not exist is reported.
   missing = loop i {

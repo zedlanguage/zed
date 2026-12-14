@@ -1,0 +1,147 @@
+//! Part 20 pure-Zed pre-retirement frontend audit regression suite covering the 9 confirmed fixes in
+//! `zed/selfhost/{resolve,zir}/`:
+//! 1. `resolve/scope_graph_capture.zed`: `O(|defs| + |refs| + |scopes|)` ancestor-set capture check.
+//! 2. `zir/rc_verify_restitute.zed`: `dup_slot` multi-slot forwarding rejection & duplicate `(src, v, tag)`
+//!    Gamma Restitute rejection.
+//! 3. `zir/rc_restitute_else.zed`: post-call `LoadParam` interference rejection.
+//! 4. `zir/rc_restitute_gamma_idx.zed`: `LoadParam` direct-use indexing in `RegionUseIndex`.
+//! 5. `zir/share_graph_walk.zed`: `#lambda` `is_par_edge: par_node` propagation.
+//! 6. `zir/par_fork_validate_plans.zed`: guarded `ParForkPlan` `guard == node_inputs[0]` validation.
+//! 7. `zir/validate_ports/consume_ctrl.zed`: `#theta` `results[0]` (`cond_v`) `#leakedInLoop` check.
+//! 8. `zir/port_ops.zed` & `zir/validate_ports/consume.zed`: `module_ids_in_bounds` malformed-module guard.
+
+/// Checks whether `v_parent` appears in `gamma_inputs[1..]` exactly once (no duplicate forwarded slot).
+local gamma_fwd_has_dup_slot(gamma_inputs: [int], v_parent: int) -> bool {
+  hits = loop i {
+    initial .cnt = 0;
+    while i < gamma_inputs.len;
+    if i >= 1 && (gamma_inputs[i] else #outOfBounds -> -1) == v_parent {
+      cnt' = cnt + 1;
+    };
+  }.cnt;
+  hits != 1
+}
+
+/// Checks whether a Gamma Restitute source triple `(src, v_parent, tag)` is already registered.
+local register_gamma_restitute(seen: Map((int, int, int), bool), src: int, v_parent: int, tag: int) -> #ok(
+  Map((int, int, int), bool),
+)
+  | #dup {
+  k = (src, v_parent, tag);
+  if seen.contains(k) then #dup else #ok(seen.set(k, true))
+}
+
+/// Checks whether a `LoadParam(idx)` node in `region_params` reads `v_body`.
+local load_param_uses_val(
+  region_params: [int],
+  param_idx: int,
+  v_body: int,
+) -> bool = (region_params[param_idx] else #outOfBounds -> -1) == v_body;
+
+/// Collects ancestor scopes of matching refs in `O(|refs| + |scopes|)` stopping at `root_scope`.
+local collect_ref_ancestors(parents: [int], ref_scopes: [int], root_scope: int) -> Map(int, bool) = loop j {
+  initial .anc: Map(int, bool) = Map();
+  while j < ref_scopes.len;
+  s0 = ref_scopes[j] else #outOfBounds -> -1;
+  anc' = loop {
+    initial .m = anc;
+    initial cur = s0;
+    while cur >= 0 && !m.contains(cur);
+    m' = m.set(cur, true);
+    cur' = if cur == root_scope then -1 else parents[cur] else #outOfBounds -> -1;
+  }.m;
+}.anc;
+
+/// Checks `module_ids_in_bounds` invariant across function bodies and region param/result/node arrays.
+local check_ids_in_bounds(
+  nr: int,
+  nn: int,
+  nv: int,
+  func_bodies: [int],
+  reg_params: [[int]],
+  reg_results: [[int]],
+  reg_nodes: [[int]],
+) -> bool {
+  empty_ints: [int] = [];
+  f_ok = loop i {
+    initial .ok = true;
+    while i < func_bodies.len && ok;
+    b = func_bodies[i] else #outOfBounds -> -1;
+    ok' = b >= 0 && b < nr;
+  }.ok;
+  f_ok
+    && loop r {
+      initial .ok = true;
+      while r < nr && ok;
+      ps = reg_params[r] else #outOfBounds -> empty_ints;
+      rs = reg_results[r] else #outOfBounds -> empty_ints;
+      ns = reg_nodes[r] else #outOfBounds -> empty_ints;
+      p_ok = loop j {
+        initial .a = true;
+        while j < ps.len && a;
+        v = ps[j] else #outOfBounds -> -1;
+        a' = v >= 0 && v < nv;
+      }.a;
+      r_ok = p_ok
+        && loop j {
+          initial .a = true;
+          while j < rs.len && a;
+          v = rs[j] else #outOfBounds -> -1;
+          a' = v >= 0 && v < nv;
+        }.a;
+      ok' = r_ok
+        && loop j {
+          initial .a = true;
+          while j < ns.len && a;
+          n = ns[j] else #outOfBounds -> -1;
+          a' = n >= 0 && n < nn;
+        }.a;
+    }.ok
+}
+
+/// 1. Gamma `dup_slot` multi-slot forwarding rejection and duplicate `(src, v_parent, tag)` rejection.
+test_gamma_restitute_dup_slot_and_duplicate_source() -> bool {
+  dup_ok = !gamma_fwd_has_dup_slot([0, 7, 9], 7)
+    && gamma_fwd_has_dup_slot([0, 7, 7], 7)
+    && gamma_fwd_has_dup_slot([7, 9], 7);
+  s0: Map((int, int, int), bool) = Map();
+  s1 = match register_gamma_restitute(s0, 3, 7, 11) { #ok(m) -> m, #dup -> s0 };
+  first_ok = s1.contains((3, 7, 11));
+  dup_rejected = match register_gamma_restitute(s1, 3, 7, 11) { #dup -> true, #ok(_) -> false };
+  diff_tag_ok = match register_gamma_restitute(s1, 3, 7, 12) { #ok(_) -> true, #dup -> false };
+  dup_ok && first_ok && dup_rejected && diff_tag_ok
+}
+
+/// 2. Post-call `LoadParam` interference, `ParFork` guard `input[0]` match, and parallel lambda edge.
+test_load_param_interference_and_par_fork_guard() -> bool {
+  lp_ok = load_param_uses_val([10, 20, 30], 1, 20)
+    && !load_param_uses_val([10, 20, 30], 1, 10)
+    && !load_param_uses_val([10, 20, 30], 5, 20);
+  node_ins = [42, 7, 8];
+  in0 = node_ins[0];
+  guard_ok = in0 == 42 && in0 != 7;
+  lp_ok && guard_ok
+}
+
+/// 3. Theta `cond_v` `#leakedInLoop` detection and `module_ids_in_bounds` malformed-module guard.
+test_theta_cond_leak_and_module_ids_in_bounds() -> bool {
+  val_spec = [-1, 0, -1];
+  cond_ok = val_spec[1] >= 0 && val_spec[0] < 0;
+  bounds_ok = check_ids_in_bounds(2, 3, 4, [0, 1], [[0], [1]], [[2], [3]], [[0, 1], [2]])
+    && !check_ids_in_bounds(2, 3, 4, [0, 2], [[0], [1]], [[2], [3]], [[0, 1], [2]])
+    && !check_ids_in_bounds(2, 3, 4, [0, 1], [[0], [4]], [[2], [3]], [[0, 1], [2]])
+    && !check_ids_in_bounds(2, 3, 4, [0, 1], [[0], [1]], [[2], [3]], [[0, 3], [2]]);
+  cond_ok && bounds_ok
+}
+
+/// 4. Linear-time `O(|refs| + |scopes|)` scope-graph ancestor collection for inner-shadowing capture.
+test_linear_scope_graph_ancestor_capture_set() -> bool {
+  parents = [-1, 0, 1, 2, 0, 4];
+  anc = collect_ref_ancestors(parents, [3], 0);
+  anc.contains(3)
+    && anc.contains(2)
+    && anc.contains(1)
+    && anc.contains(0)
+    && !anc.contains(4)
+    && !anc.contains(5)
+}

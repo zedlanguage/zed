@@ -13,7 +13,7 @@ import zir.validate_ports.consume_hubs.{
   tag_edge,
 };
 
-import zir.validate_ports.consume_types.{MustConsumeSpec, ValSet};
+import zir.validate_ports.consume_types.{ConsumeViolation, MustConsumeSpec, ValSet};
 
 import zir.port_ops.{atom_bubble_guarded_val};
 
@@ -483,3 +483,15 @@ propagate_must_consume_tags(
   };
   node_spec.slice(0, min(m.values.len, node_spec.len))
 }
+
+/// Builds a synthetic `#unconsumedAtExit` violation for a malformed ZIR module with out-of-bounds IDs.
+malformed_module_violation(spec: MustConsumeSpec) -> ConsumeViolation = ConsumeViolation(
+  kind: #unconsumedAtExit,
+  resource_tag: spec.resource_tag,
+  region: 0,
+  node: 0,
+  value: 0,
+  else_msg: "malformed ZIR module: " ++ spec.else_msg,
+  consumers: spec.consumers,
+  has_on_abort: match spec.on_abort { #some(_) -> true, #none -> false },
+);

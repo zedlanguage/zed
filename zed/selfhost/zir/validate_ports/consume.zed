@@ -20,7 +20,9 @@ import zir.validate_ports.consume_ctrl.{check_gamma, check_lambda, check_theta};
 
 import zir.validate_ports.consume_else.{check_else};
 
-import zir.validate_ports.consume_graph.{propagate_must_consume_tags};
+import zir.port_ops.{module_ids_in_bounds};
+
+import zir.validate_ports.consume_graph.{malformed_module_violation, propagate_must_consume_tags};
 
 import zir.validate_ports.consume_sync.{check_port_sync_consume};
 
@@ -63,10 +65,8 @@ import zir.ir_ops.{ApplyTarget};
 
 /// Builds the per-spec consumer sets and the tag index, recording `#emptyConsumerSet` for specs with no
 /// consumers (the first loop of `validate_must_consume`).
-///
 /// ## Params
 /// - [specs]: Declared specs.
-///
 /// ## Returns
 /// Triple `(spec_by_tag, consumer_sets, violations)`.
 local index_specs(specs: [MustConsumeSpec]) -> (Map(int, int), [ValSet], [ConsumeViolation]) = loop idx {
@@ -111,18 +111,18 @@ local index_specs(specs: [MustConsumeSpec]) -> (Map(int, int), [ValSet], [Consum
 
 /// Verifies single consumption of every declared `mustConsume` token across all paths of [m] in $O(n \log n)$
 /// time, mirroring `validate_must_consume`.
-///
 /// ## Params
 /// - [m]: Target `ZirModule`.
 /// - [specs]: Declared specs.
-///
 /// ## Returns
 /// `#ok` when no violation is found.
 ///
 /// ## Fails
 /// `#err(violations)` sorted by `(region, node, value, kind)`.
 validate_must_consume(m: ZirModule, specs: [MustConsumeSpec]) -> #ok | #err([ConsumeViolation]) = if specs.len
-  == 0 { #ok } else {
+  == 0 { #ok } else if !module_ids_in_bounds(m) {
+  match specs[0] { #outOfBounds -> #ok, s0 -> #err([malformed_module_violation(s0)]) }
+} else {
   (spec_by_tag, consumer_sets, viols0) = index_specs(specs);
   if spec_by_tag.len() == 0 { #err(viols0) } else {
     val_spec = propagate_must_consume_tags(m, spec_by_tag, specs, consumer_sets);

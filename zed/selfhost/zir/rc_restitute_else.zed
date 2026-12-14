@@ -311,9 +311,22 @@ local body_nodes_interfere(
           ok' = get_int(ins, s, -1) == v_body && modes_slot_owned(modes, s);
           ok'
         };
-        // The call itself is skipped; the later-node test also rejects borrowed uses.
+        // The call itself is skipped; the later-node test also rejects borrowed and LoadParam uses.
         if nid != call_nid {
+          lp_uses = if p > call_pos {
+            match m.nodes[nid] {
+              #outOfBounds -> false,
+              nd -> match nd.kind {
+                #loadParam(idx) -> match m.regions[nd.region] {
+                  #outOfBounds -> false,
+                  reg -> get_int(reg.params, idx, -1) == v_body,
+                },
+                _ -> false,
+              },
+            }
+          } else { false };
           bad' = if p > call_pos then ids_contain(ins, v_body)
+            || lp_uses
             || node_children_mention(m, liveness, nid, v_body) else owned_before
             || node_children_mention(m, liveness, nid, v_body);
         };

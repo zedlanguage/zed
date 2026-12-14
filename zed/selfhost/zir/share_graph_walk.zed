@@ -218,7 +218,7 @@ local collect_node_child_regions(
         lam_owner: #some(nid),
         else_owner: #none,
         par_bool_owner: #none,
-        is_par_edge: false,
+        is_par_edge: par_node,
       ),
     ],
     #gamma(branches) -> branch_edges(m, branches, #none, par_node),

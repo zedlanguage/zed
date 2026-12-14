@@ -245,3 +245,47 @@ atom_bubble_guarded_val(m: ZirModule, nid: NodeId, brs: [RegionId]) -> OptInt {
     }
   }
 }
+
+/// Returns `true` iff every function body, region param/result, and region node index in [m] is in bounds.
+///
+/// Mirrors `crates/zed-zir/src/port_ops.rs::module_ids_in_bounds`.
+module_ids_in_bounds(m: ZirModule) -> bool {
+  nr = m.regions.len;
+  nn = m.nodes.len;
+  nv = m.values.len;
+  funcs_ok = loop i {
+    initial .ok = true;
+    while i < m.funcs.len && ok;
+    ok' = match m.funcs[i] { #outOfBounds -> false, f -> f.body >= 0 && f.body < nr };
+  }.ok;
+  funcs_ok
+    && loop r {
+      initial .ok = true;
+      while r < nr && ok;
+      ok' = match m.regions[r] {
+        #outOfBounds -> false,
+        reg -> {
+          p_ok = loop j {
+            initial .a = true;
+            while j < reg.params.len && a;
+            v = reg.params[j] else #outOfBounds -> -1;
+            a' = v >= 0 && v < nv;
+          }.a;
+          res_ok = p_ok
+            && loop j {
+              initial .a = true;
+              while j < reg.results.len && a;
+              v = reg.results[j] else #outOfBounds -> -1;
+              a' = v >= 0 && v < nv;
+            }.a;
+          res_ok
+            && loop j {
+              initial .a = true;
+              while j < reg.nodes.len && a;
+              n = reg.nodes[j] else #outOfBounds -> -1;
+              a' = n >= 0 && n < nn;
+            }.a
+        },
+      };
+    }.ok
+}

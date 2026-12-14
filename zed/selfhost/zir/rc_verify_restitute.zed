@@ -186,11 +186,19 @@ local record_gamma_dead_on_entry(
   br_rid = site.br_rid;
   consumed = ext.gamma_consumed.set((site.gamma_nid, v_parent), true);
   if fwd_slot >= 0 {
+    dup_slot = loop i {
+      initial cnt = 0;
+      while i < site.inputs.len;
+      cnt' = if i >= 1 && get_int(site.inputs, i, -1) == v_parent then cnt + 1 else cnt;
+      cnt'
+    }
+      != 1;
     other_used = match liveness_region(liveness, other_br) {
       #none -> false,
       #some(r) -> bitset_contains(r.live_in_params, fwd_slot),
     };
-    if other_used
+    if dup_slot
+      || other_used
       || outer_live_contains(liveness, br_rid, v_parent)
       || outer_live_contains(liveness, other_br, v_parent) {
       #err(
@@ -220,6 +228,53 @@ local record_gamma_dead_on_entry(
   } else {
     d = ext.dead_on_entry.set((br_rid, v_parent), true).set((other_br, v_parent), true);
     #ok(ext with { dead_on_entry = d, gamma_consumed = consumed })
+  }
+}
+
+/// Checks outcome uniqueness, schedule, and records dead-on-entry for one `Gamma` restitution.
+local commit_gamma_restitute(
+  m: ZirModule,
+  liveness: ModuleLiveness,
+  outcomes: ModuleOutcomes,
+  site: GammaSite,
+  other_br: RegionId,
+  use_idx: RegionUseIndex,
+  value: ValueId,
+  v_parent: ValueId,
+  fwd_slot: int,
+  source_node: NodeId,
+  src_slot: int,
+  tag: SymId,
+  ext: VerifyExt,
+) -> #ok((VerifyExt, RegionUseIndex)) | #err(RcPlanError) {
+  br_rid = site.br_rid;
+  tags = module_outcomes_node_untouched_tags(outcomes, m, source_node, src_slot);
+  sole = tags.len == 1 && sym_id_eq(tags[0] else #outOfBounds -> sym_id(0), tag);
+  no_sole = "source_node outcome summary does not prove sole untouched tag for Gamma Restitute";
+  src_key = (source_node, v_parent, tag.raw);
+  dup_msg = "duplicate Gamma Restitute for the same (source_node, value, tag)";
+  if !sole {
+    #err(rest_err(br_rid, #some(source_node), value, no_sole))
+  } else if ext.gamma_restituted_sources.contains(src_key) {
+    #err(rest_err(br_rid, #some(site.gamma_nid), value, dup_msg))
+  } else {
+    ext1 = ext with { gamma_restituted_sources = ext.gamma_restituted_sources.set(src_key, true) };
+    match check_gamma_schedule_and_non_interference(liveness, site, use_idx, source_node, value, v_parent) {
+      #err(e) -> #err(e),
+      #ok(idx2) -> match record_gamma_dead_on_entry(
+        m,
+        liveness,
+        site,
+        other_br,
+        value,
+        v_parent,
+        fwd_slot,
+        ext1,
+      ) {
+        #err(e) -> #err(e),
+        #ok(ext2) -> #ok((ext2, idx2)),
+      },
+    }
   }
 }
 
@@ -283,36 +338,21 @@ local verify_single_gamma_restitute(
               "Gamma Restitute value is not a unique Owned input of source_node",
             ),
           ),
-          #some(src_slot) -> {
-            tags = module_outcomes_node_untouched_tags(outcomes, m, source_node, src_slot);
-            sole = tags.len == 1 && sym_id_eq(tags[0] else #outOfBounds -> sym_id(0), tag);
-            no_sole = "source_node outcome summary does not prove sole untouched tag for Gamma Restitute";
-            if !sole { #err(rest_err(br_rid, #some(source_node), value, no_sole)) } else {
-              match check_gamma_schedule_and_non_interference(
-                liveness,
-                site,
-                use_idx,
-                source_node,
-                value,
-                v_parent,
-              ) {
-                #err(e) -> #err(e),
-                #ok(idx2) -> match record_gamma_dead_on_entry(
-                  m,
-                  liveness,
-                  site,
-                  other_br,
-                  value,
-                  v_parent,
-                  fwd_slot,
-                  ext,
-                ) {
-                  #err(e) -> #err(e),
-                  #ok(ext2) -> #ok((ext2, idx2)),
-                },
-              }
-            }
-          },
+          #some(src_slot) -> commit_gamma_restitute(
+            m,
+            liveness,
+            outcomes,
+            site,
+            other_br,
+            use_idx,
+            value,
+            v_parent,
+            fwd_slot,
+            source_node,
+            src_slot,
+            tag,
+            ext,
+          ),
         },
       }
     },

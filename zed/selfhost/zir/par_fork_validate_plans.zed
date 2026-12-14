@@ -10,7 +10,7 @@ import zir.ddg_rank.{VersionRank};
 
 import zir.error.{ZirError};
 
-import zir.ir.{Node, Region, ZirModule};
+import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
 
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
 
@@ -79,11 +79,17 @@ local validate_par_fork_policy(
   } else {
     guard_ok = match plan.guard {
       #none -> #ok,
-      #some(g) -> if g < 0 || g >= m.values.len {
-        #err(#valueOutOfBounds(g, m.values.len))
-      } else if plan.cryptosafe {
-        #err(plan_err("par_fork_plan", index, "cryptosafe ParFork forbids secret-dependent ForkGuard"))
-      } else { #ok },
+      #some(g) -> if g < 0 || g >= m.values.len { #err(#valueOutOfBounds(g, m.values.len)) } else {
+        in0 = match zir_node_inputs(m, plan.node) {
+          #none -> -1,
+          #some(ins) -> if ins.len > 0 then (ins[0] else #outOfBounds -> -1) else -1,
+        };
+        if in0 != g {
+          #err(plan_err("par_fork_plan", index, "ParFork guard does not match node input[0]"))
+        } else if plan.cryptosafe {
+          #err(plan_err("par_fork_plan", index, "cryptosafe ParFork forbids secret-dependent ForkGuard"))
+        } else { #ok }
+      },
     };
     match guard_ok {
       #err(e) -> #err(e),

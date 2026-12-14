@@ -41,11 +41,9 @@ import zir.hash.util.{default_region};
 
 /// Clears the moved-value sets of [rid]'s stored summary, keeping its result-slot specs, mirroring the
 /// `std::mem::take` calls on a child summary.
-///
 /// ## Params
 /// - [st]: Current [ConsumeState](consume_types.zed).
 /// - [rid]: Child region.
-///
 /// ## Returns
 /// The updated state (unchanged when [rid] has no summary).
 take_moved_sets(st: ConsumeState, rid: RegionId) -> ConsumeState = match st.sums.get(rid) {
@@ -64,11 +62,9 @@ take_moved_sets(st: ConsumeState, rid: RegionId) -> ConsumeState = match st.sums
 };
 
 /// Returns the result values of [rid], or none when out of range.
-///
 /// ## Params
 /// - [m]: Target `ZirModule`.
 /// - [rid]: Region handle.
-///
 /// ## Returns
 /// Region result values.
 region_results(m: ZirModule, rid: RegionId) -> [ValueId] {
@@ -77,11 +73,9 @@ region_results(m: ZirModule, rid: RegionId) -> [ValueId] {
 }
 
 /// Returns the outputs of node [site], or none when out of range.
-///
 /// ## Params
 /// - [m]: Target `ZirModule`.
 /// - [site]: Node location.
-///
 /// ## Returns
 /// Node output values.
 site_outputs(m: ZirModule, site: Site) -> [ValueId] = match zir_node_outputs(m, site.nid) {
@@ -385,14 +379,17 @@ check_theta(c: ReadCtx, st0: ConsumeState, site: Site, body: RegionId, fwd: [Val
     vs' = record_if_tagged(c, vs, #leakedInLoop, site, get_int(leaked, i, -1));
     vs'
   };
+  bres = region_results(c.m, body);
+  cond_v = get_int(bres, 0, -1);
+  vs0b = if cond_v >= 0 then record_if_tagged(c, vs0, #leakedInLoop, site, cond_v) else vs0;
   st1 = match st0.sums.get(body) {
-    #notFound -> st0 with { viols = vs0 },
+    #notFound -> st0 with { viols = vs0b },
     s -> st0 with {
       sums = st0.sums.set(body, s with { consumed_outer = Map(), returned_outer = Map() }),
-      viols = vs0,
+      viols = vs0b,
     },
   };
-  vs1 = check_theta_carried(c, sub, site, region_results(c.m, body), fwd, st1.viols);
+  vs1 = check_theta_carried(c, sub, site, bres, fwd, st1.viols);
   (st2, body_c, body_r) = child_consumed_and_returned(c, st1 with { viols = vs1 }, site, body, fwd, 0);
   (next, vs2) = mark_all_once(c, site, union_val_sets(body_c, body_r), consumed, st2.viols);
   (st2 with { viols = vs2 }, next)

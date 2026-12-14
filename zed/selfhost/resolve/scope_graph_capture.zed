@@ -99,30 +99,46 @@ local check_same_scope_collision(
   };
 }.hit;
 
-/// Returns `true` when any reference inside [inner_scope]'s subtree resolves to [target_def].
-local has_ref_in_subtree(
+/// Collects every ancestor scope of a reference targeting [target_def] in `O(|refs| + |scopes|)`.
+local collect_target_ref_ancestors(
   graph: ScopeGraph,
-  inner_scope: ScopeId,
   target_def: DefId,
   target_info: DefInfo,
   namespace: Namespace,
-) -> bool {
+) -> Map(int, bool) {
   ov = def_kind_is_overloadable(target_info.kind);
   loop j {
-    initial .found = false;
-    while j < graph.refs.len && !found;
-    found' = match graph.refs[j] {
-      #outOfBounds -> false,
-      r -> if scope_is_ancestor_of(graph, inner_scope, r.scope) {
+    initial .anc: Map(int, bool) = Map();
+    while j < graph.refs.len;
+    anc' = match graph.refs[j] {
+      #outOfBounds -> anc,
+      r -> {
         direct = match r.resolution { #resSingle(rid) -> rid.raw == target_def.raw, _ -> false };
-        direct || ov && r.name.raw == target_info.name.raw && r.namespace == namespace
-      } else { false },
+        matches = direct || ov && r.name.raw == target_info.name.raw && r.namespace == namespace;
+        if !matches { anc } else {
+          loop {
+            initial .m = anc;
+            initial cur: #none | #some(ScopeId) = #some(r.scope);
+            while match cur { #none -> false, #some(s) -> !m.contains(s.raw) };
+            match cur {
+              #none -> {
+                cur' = #none;
+              },
+              #some(s) -> {
+                m' = m.set(s.raw, true);
+                cur' = if s.raw == target_info.scope.raw then #none else graph.parents[s.raw]
+                  else #outOfBounds -> #none;
+              },
+            };
+          }.m
+        }
+      },
     };
-  }.found
+  }.anc
 }
 
 /// Checks whether any inner scope strictly inside [target_info.scope] binds [new_name] and shadows a
-/// reference to [target_def].
+/// reference to [target_def] in `O(|defs| + |refs| + |scopes|)`.
 local check_shadowed_by_inner(
   graph: ScopeGraph,
   defs: [DefInfo],
@@ -130,28 +146,33 @@ local check_shadowed_by_inner(
   target_info: DefInfo,
   new_name: SymId,
   namespace: Namespace,
-) -> #none | #some(RenameCaptureConflict) = loop i {
-  initial .hit: #none | #some(RenameCaptureConflict) = #none;
-  while i < defs.len && match hit { #none -> true, #some(_) -> false };
-  hit' = match defs[i] {
-    #outOfBounds -> hit,
-    d -> if i != target_def.raw
-      && d.name.raw == new_name.raw
-      && def_kind_namespace(d.kind) == namespace
-      && d.scope.raw != target_info.scope.raw
-      && scope_is_ancestor_of(graph, target_info.scope, d.scope)
-      && has_ref_in_subtree(graph, d.scope, target_def, target_info, namespace) {
-      #some(
-        RenameCaptureConflict(
-          kind: #shadowedByInner,
-          conflict_scope: d.scope,
-          conflict_def: #some(DefId(raw: i)),
-          conflict_span: d.span,
-        ),
-      )
-    } else { hit },
-  };
-}.hit;
+) -> #none | #some(RenameCaptureConflict) {
+  ref_ancestors = collect_target_ref_ancestors(graph, target_def, target_info, namespace);
+  if ref_ancestors.len() == 0 { #none } else {
+    loop i {
+      initial .hit: #none | #some(RenameCaptureConflict) = #none;
+      while i < defs.len && match hit { #none -> true, #some(_) -> false };
+      hit' = match defs[i] {
+        #outOfBounds -> hit,
+        d -> if i != target_def.raw
+          && d.name.raw == new_name.raw
+          && def_kind_namespace(d.kind) == namespace
+          && d.scope.raw != target_info.scope.raw
+          && ref_ancestors.contains(d.scope.raw)
+          && scope_is_ancestor_of(graph, target_info.scope, d.scope) {
+          #some(
+            RenameCaptureConflict(
+              kind: #shadowedByInner,
+              conflict_scope: d.scope,
+              conflict_def: #some(DefId(raw: i)),
+              conflict_span: d.span,
+            ),
+          )
+        } else { hit },
+      };
+    }.hit
+  }
+}
 
 /// Checks whether renaming [target_def] to [new_name] captures an existing outer reference.
 local check_captures_outer_ref(

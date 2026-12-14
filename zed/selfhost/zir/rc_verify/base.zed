@@ -54,6 +54,7 @@ struct ElseShellInfo { agg: ValueId, field_index: int, taken_mask: int, full_mas
 /// - [region_else_shells]: `RegionId -> (shell map, is_body)` shell maps propagated to body and handlers.
 /// - [else_owned_fwd]: `(NodeId, slot)` pairs of verified owned forwarded `ElseHandle` inputs.
 /// - [callee_restitute]: Callee restitution map computed from the published `restituted_calls`.
+/// - [gamma_restituted_sources]: `(source_node, v_parent, tag.raw)` triples already restituted.
 struct VerifyExt {
   region_moved_outer: Map(int, [ValueId]),
   dead_on_entry: Map((RegionId, ValueId), bool),
@@ -62,6 +63,7 @@ struct VerifyExt {
   region_else_shells: Map(int, (Map(int, ElseShellInfo), bool)),
   else_owned_fwd: Map((NodeId, int), bool),
   callee_restitute: CalleeRestituteMap,
+  gamma_restituted_sources: Map((NodeId, ValueId, int), bool),
 }
 
 /// Tests whether [xs] contains [x] by linear scan (Rust `slice::contains`).

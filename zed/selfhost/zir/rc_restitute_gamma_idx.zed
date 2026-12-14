@@ -77,8 +77,22 @@ region_use_index_build(m: ZirModule, node_order: [NodeId]) -> RegionUseIndex {
       };
       (vs', db')
     };
-    val_slot' = vs1;
-    direct_buckets' = db1;
+    lp_val = match m.nodes[nid] {
+      #outOfBounds -> -1,
+      nd -> match nd.kind {
+        #loadParam(idx) -> match m.regions[nd.region] {
+          #outOfBounds -> -1,
+          reg -> get_int(reg.params, idx, -1),
+        },
+        _ -> -1,
+      },
+    };
+    (val_slot', direct_buckets') = if lp_val >= 0 {
+      match vs1.get(lp_val) {
+        #notFound -> (vs1.set(lp_val, db1.len), db1.push([pos])),
+        slot -> (vs1, bucket_push_unique_pos(db1, slot, pos)),
+      }
+    } else { (vs1, db1) };
     kids = match m.nodes[nid] {
       #outOfBounds -> empty_r,
       nd -> match collect_child_regions(m, nd.kind) { #err(_) -> empty_r, rs -> rs },
