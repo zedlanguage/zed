@@ -425,21 +425,28 @@ pbw_encode_canonical(fl: PbwFieldList) -> [int] | #pbwInvalidTag | #pbwVarintOve
     fn_num = pw_get(fl.fnums, idx, 0);
     wt = pw_get(fl.wtypes, idx, 0);
     iv = pw_get(fl.ivals, idx, 0);
-    nxt = match wt {
-      0 -> pbw_encode_varint_field(out, fn_num, iv) else (#pbwInvalidTag | #pbwVarintOverflow) -> [],
-      1 -> pbw_encode_fixed64_field(out, fn_num, iv) else #pbwInvalidTag -> [],
-      5 -> pbw_encode_fixed32_field(out, fn_num, iv) else #pbwInvalidTag -> [],
-      3 -> pw_append_slice(out, fl.raw_buf, pw_get(fl.raw_offs, idx, 0), pw_get(fl.raw_lens, idx, 0)),
+    (nxt, st_err) = match wt {
+      0 -> match pbw_encode_varint_field(out, fn_num, iv) {
+        #pbwInvalidTag -> (out, 1),
+        #pbwVarintOverflow -> (out, 2),
+        buf -> (buf, 0),
+      },
+      1 -> match pbw_encode_fixed64_field(out, fn_num, iv) { #pbwInvalidTag -> (out, 1), buf -> (buf, 0) },
+      5 -> match pbw_encode_fixed32_field(out, fn_num, iv) { #pbwInvalidTag -> (out, 1), buf -> (buf, 0) },
+      3 -> (pw_append_slice(out, fl.raw_buf, pw_get(fl.raw_offs, idx, 0), pw_get(fl.raw_lens, idx, 0)), 0),
       _ -> {
         sl = pw_append_slice([], fl.raw_buf, pw_get(fl.raw_offs, idx, 0), pw_get(fl.raw_lens, idx, 0));
-        pbw_encode_len_field(out, fn_num, sl) else (#pbwInvalidTag | #pbwVarintOverflow) -> []
+        match pbw_encode_len_field(out, fn_num, sl) {
+          #pbwInvalidTag -> (out, 1),
+          #pbwVarintOverflow -> (out, 2),
+          buf -> (buf, 0),
+        }
       },
     };
-    failed = nxt.len() <= out.len();
-    err' = if failed { 1 } else { 0 };
-    out' = if failed { out } else { nxt };
+    err' = st_err;
+    out' = nxt;
   };
-  if lp.err != 0 { #pbwInvalidTag } else { lp.out }
+  if lp.err == 1 { #pbwInvalidTag } else if lp.err == 2 { #pbwVarintOverflow } else { lp.out }
 }
 
 // --- 5. Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
