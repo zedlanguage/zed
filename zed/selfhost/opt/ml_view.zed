@@ -51,9 +51,6 @@ local empty_node() -> Node = Node(
   outputs: IdSpan(start: 0, len: 0),
 );
 
-/// Default fallback `Region` for already bounds-checked arena reads.
-local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
-
 /// Default fallback `ValueDef` for already bounds-checked arena reads.
 local empty_value() -> ValueDef = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
 
@@ -78,7 +75,7 @@ ml_get_node(m: ZirModule, nid: NodeId) -> #none | #some(Node) = if nid >= 0 && n
 /// ## Returns
 /// `#some(Region)` when in bounds, else `#none`.
 ml_get_region(m: ZirModule, rid: RegionId) -> #none | #some(Region) = if rid >= 0 && rid < m.regions.len {
-  #some(m.regions[rid] else #outOfBounds -> empty_region())
+  #some(m.regions[rid] else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []))
 } else { #none };
 
 /// Child regions directly owned by a node of kind [kind] (`child_regions`).

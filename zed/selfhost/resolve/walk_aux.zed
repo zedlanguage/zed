@@ -24,23 +24,11 @@ import resolve.walk_ref.{ctx_bind_pat_var, ctx_resolve_type_path};
 
 import span.types.{span_new};
 
-/// Returns a synthetic `AstTypeArg` fallback for impossible `#outOfBounds` guards.
-///
-/// ## Returns
-/// Synthetic `AstTypeArg`.
-local dummy_type_arg() -> AstTypeArg = AstTypeArg(name: #none, ty: 0);
-
 /// Returns a synthetic `AstRecordTypeField` fallback for impossible `#outOfBounds` guards.
 ///
 /// ## Returns
 /// Synthetic `AstRecordTypeField`.
 local dummy_rec_ty_field() -> AstRecordTypeField = AstRecordTypeField(name: SymId(raw: 0), ty: 0);
-
-/// Returns a synthetic `AstArrowParam` fallback for impossible `#outOfBounds` guards.
-///
-/// ## Returns
-/// Synthetic `AstArrowParam`.
-local dummy_arrow_param() -> AstArrowParam = AstArrowParam(name: #none, is_pos: false, ty: 0);
 
 /// Schedules every type argument's `ty` ID in [args] onto [work] in source order.
 ///
@@ -55,7 +43,7 @@ local push_type_args(args: [AstTypeArg], work: [Work]) -> [Work] = loop {
   initial .w: [Work] = work;
   while idx > 0;
   ni = idx - 1;
-  a: AstTypeArg = args[ni] else #outOfBounds -> dummy_type_arg();
+  a: AstTypeArg = args[ni] else #outOfBounds -> AstTypeArg(name: #none, ty: 0);
   w' = wpush(w, #workType(a.ty));
   idx' = ni;
 }.w;
@@ -142,7 +130,7 @@ ctx_step_type(ctx: WalkCtx, type_id: int, work: [Work]) -> (WalkCtx, [Work]) = m
           initial .w: [Work] = w2;
           while idx > 0;
           ni = idx - 1;
-          p: AstArrowParam = params[ni] else #outOfBounds -> dummy_arrow_param();
+          p: AstArrowParam = params[ni] else #outOfBounds -> AstArrowParam(name: #none, is_pos: false, ty: 0);
           w' = ctx_push_arrow_param_type(c0, p.name, p.ty, span, w);
           idx' = ni;
         }.w;

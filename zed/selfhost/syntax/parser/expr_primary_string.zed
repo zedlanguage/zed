@@ -209,7 +209,7 @@ acquire_string_segments(p: Parser, file: FileId, start: int, end: int) -> (
   (p1, planned) = take_planned_segments(p, start, end);
   match planned {
     #none -> {
-      (it, segments, children) = extract_string_segments(file, p1.source, start, end, p1.interner);
+      (it, segments, children) = extract_string_segments(file, p1.bytes, start, end, p1.interner);
       p2 = p1 with { interner = it };
       if children.len == 0 { (p2, segments, false, #none) } else {
         saved: SavedPlan = (p2.interp_plan, p2.interp_cursor);

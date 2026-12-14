@@ -65,9 +65,6 @@ local slp_empty_node() -> Node = Node(
   outputs: id_span_empty(),
 );
 
-/// Sentinel `Region` used for safe out-of-bounds arena reads.
-local slp_empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
-
 /// Sentinel `NodeRemapInfo` used for safe out-of-bounds remap table reads.
 local slp_empty_remap() -> NodeRemapInfo = NodeRemapInfo(
   node: -1,
@@ -148,7 +145,7 @@ local pack_single_region(
   non_affine: Map(int, bool),
   acc: SlpAcc,
 ) -> SlpAcc {
-  reg = module.regions[rid] else #outOfBounds -> slp_empty_region();
+  reg = module.regions[rid] else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
   depths = compute_region_topo_depths(module, rid, reg.nodes);
   // Bucket key encodes `(depth, op_tag)` as `depth * 16 + op_tag` (since `op_tag in 1..=12`).
   scanned = loop i {

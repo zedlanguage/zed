@@ -85,12 +85,6 @@ local csn_dummy() -> CoverSpanNode = CoverSpanNode(
   height: 0,
 );
 
-/// Creates an empty [CoverSpanTree].
-///
-/// ## Returns
-/// Empty [CoverSpanTree] with `root == -1`.
-local cover_span_tree_empty() -> CoverSpanTree = CoverSpanTree(nodes: [], root: -1);
-
 /// Returns subtree height of node [idx] (`0` for `-1`).
 local csn_height(nodes: [CoverSpanNode], idx: int) -> int = if idx < 0 { 0 } else {
   (nodes[idx] else #outOfBounds -> csn_dummy()).height
@@ -174,7 +168,7 @@ cover_index_new(has_disc: bool, disc_field: int) -> CoverIndex {
     bare_atoms: emi,
     payload_atoms: emp,
     int_points: emi,
-    int_spans: cover_span_tree_empty(),
+    int_spans: CoverSpanTree(nodes: [], root: -1),
     bool_false_arms: ei,
     bool_true_arms: ei,
     unit_arms: ei,

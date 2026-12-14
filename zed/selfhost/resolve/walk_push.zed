@@ -207,12 +207,6 @@ push_if(cond: int, then_branch: int, else_branch: int, work: [Work]) -> [Work] {
   wpush(wpush(w1, #workExpr(then_branch)), #workExpr(cond))
 }
 
-/// Returns a synthetic `AstFieldUpdate` fallback for impossible `#outOfBounds` guards.
-///
-/// ## Returns
-/// Synthetic `AstFieldUpdate`.
-local dummy_field_update() -> AstFieldUpdate = AstFieldUpdate(path: [], value: 0);
-
 /// Schedules a functional record `with` update (`base`, then each update value in source order).
 ///
 /// ## Params
@@ -228,7 +222,7 @@ push_with(base: int, updates: [AstFieldUpdate], work: [Work]) -> [Work] {
     initial .w: [Work] = work;
     while idx > 0;
     ni = idx - 1;
-    upd: AstFieldUpdate = updates[ni] else #outOfBounds -> dummy_field_update();
+    upd: AstFieldUpdate = updates[ni] else #outOfBounds -> AstFieldUpdate(path: [], value: 0);
     w' = wpush(w, #workExpr(upd.value));
     idx' = ni;
   }.w;

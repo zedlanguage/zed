@@ -50,9 +50,6 @@ local node_empty() -> Node = Node(
   outputs: id_span_empty(),
 );
 
-/// Returns a default `Region` for typed array-indexing fallbacks.
-local region_empty() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
-
 /// Returns `true` iff SSA value [value] in [module] is structurally grounded in a `Theta` loop.
 ///
 /// Mirrors `is_theta_grounded_value` in `crates/zed-opt/src/proof_catalog/ddg_unlock.rs`.
@@ -76,7 +73,8 @@ is_theta_grounded_value(module: ZirModule, value: ValueId) -> bool {
           #returnNode -> false,
           #theta(_) -> true,
           _ -> if vdef.region < 0 || vdef.region >= module.regions.len { false } else {
-            reg = module.regions[vdef.region] else #outOfBounds -> region_empty();
+            reg = module.regions[vdef.region]
+              else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
             match reg.kind { #thetaBody -> true, _ -> false }
           },
         }

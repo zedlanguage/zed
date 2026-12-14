@@ -49,9 +49,6 @@ cycle_guard_new(num_live: int) -> CycleGuardState = CycleGuardState(
 /// - [ready]: `false` on entry, `true` when closing after children.
 struct ActiveFrame { c_idx: int, ready: bool }
 
-/// Returns a sentinel [ActiveFrame] for typed array-indexing fallbacks.
-local active_frame_empty() -> ActiveFrame = ActiveFrame(c_idx: 0, ready: false);
-
 /// Pushes [fr] onto [buf] at logical height [top] without `RC=2` fallback.
 ///
 /// ## Params
@@ -130,7 +127,7 @@ collect_active_dag(snap: ExtractSnapshot, selected: [int]) -> ([int], [int], [in
     initial .rc = rc0;
     initial .order: [int] = [];
     while stop > 0;
-    fr = sbuf[stop - 1] else #outOfBounds -> active_frame_empty();
+    fr = sbuf[stop - 1] else #outOfBounds -> ActiveFrame(c_idx: 0, ready: false);
     t0 = stop - 1;
     is_done = done[fr.c_idx] else #outOfBounds -> false;
     if is_done {

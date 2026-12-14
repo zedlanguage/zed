@@ -113,9 +113,6 @@ import zir.arr.{get_int};
 /// - [ready]: `true` when children have already been pushed.
 struct PostFrame { id: int, ready: bool }
 
-/// Returns a default [PostFrame] for typed array-indexing fallbacks.
-local post_frame_empty() -> PostFrame = PostFrame(id: 0, ready: false);
-
 /// Pushes [v] onto an $O(1)$ cursor-indexed [PostFrame] stack `(stk, sp)`.
 local pstk_push(stk: [PostFrame], sp: int, v: PostFrame) -> ([PostFrame], int) {
   if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
@@ -141,7 +138,7 @@ local collect_postorder(arena: SymArena, root: int, budget: WorkBudget) -> ([int
     initial .err = refusal_ok();
     while sp > 0 && !refusal_is_err(err);
     sp1 = sp - 1;
-    top = stk[sp1] else #outOfBounds -> post_frame_empty();
+    top = stk[sp1] else #outOfBounds -> PostFrame(id: 0, ready: false);
     if top.ready {
       order' = order.push(top.id);
       sp' = sp1;

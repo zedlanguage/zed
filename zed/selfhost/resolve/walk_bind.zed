@@ -177,12 +177,6 @@ ctx_enter_block_with_local_fns(ctx: WalkCtx, stmts: [int], span: Span) -> WalkCt
   ctx_prebind_block_fns(c1, stmts, span)
 }
 
-/// Returns a synthetic `AstTestCase` fallback for impossible `#outOfBounds` guards.
-///
-/// ## Returns
-/// Synthetic `AstTestCase`.
-local dummy_test_case() -> AstTestCase = AstTestCase(input: 0, expected: 0);
-
 /// Returns a synthetic `AstParam` fallback for impossible `#outOfBounds` guards.
 ///
 /// ## Returns
@@ -234,7 +228,7 @@ schedule_callable(
     initial .w: [Work] = work;
     while idx > 0;
     ni = idx - 1;
-    tc: AstTestCase = tests[ni] else #outOfBounds -> dummy_test_case();
+    tc: AstTestCase = tests[ni] else #outOfBounds -> AstTestCase(input: 0, expected: 0);
     w' = wpush(wpush(w, #workExpr(tc.expected)), #workExpr(tc.input));
     idx' = ni;
   }.w;

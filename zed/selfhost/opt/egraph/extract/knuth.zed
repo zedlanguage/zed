@@ -179,9 +179,6 @@ run_knuth_dijkstra(snap: ExtractSnapshot, model: DefaultCostModel) -> KnuthSolut
 /// - [ready]: `false` before pushing children, `true` when all children are materialized.
 struct MatFrame { c_idx: int, ready: bool }
 
-/// Returns a sentinel [MatFrame] for typed array-indexing fallbacks.
-local mat_frame_empty() -> MatFrame = MatFrame(c_idx: 0, ready: false);
-
 /// Pushes [fr] onto reusable [MatFrame] stack buffer [buf] at height [top].
 ///
 /// ## Params
@@ -311,7 +308,7 @@ materialize_dag(
     initial .has_wipe = false;
     initial .err = ex_err_ok();
     while stop > 0 && ex_err_is_ok(err);
-    fr = sbuf[stop - 1] else #outOfBounds -> mat_frame_empty();
+    fr = sbuf[stop - 1] else #outOfBounds -> MatFrame(c_idx: 0, ready: false);
     t0 = stop - 1;
     if get_int(c2e, fr.c_idx, unset_idx()) >= 0 {
       stop' = t0;

@@ -58,9 +58,6 @@ proof_step_empty() -> ProofStep = ProofStep(edge_id: -1, forward: true);
 /// - [next]: next half-edge index in the source node's adjacency chain (or `-1`).
 struct HalfEdge { to: int, edge_id: int, forward: bool, next: int }
 
-/// Returns an empty sentinel [HalfEdge] for typed array-indexing fallbacks.
-local half_edge_empty() -> HalfEdge = HalfEdge(to: 0, edge_id: -1, forward: true, next: -1);
-
 /// Flat intrusive-adjacency spanning forest recording every e-graph merge edge.
 ///
 /// ## Fields
@@ -199,7 +196,7 @@ pf_explain_path(pf: ProofForest, src: int, dst: int) -> (bool, [ProofStep]) {
         initial .ps = prev_steps;
         initial .hit = false;
         while e_idx != -1 && !hit;
-        he = pf.half_edges[e_idx] else #outOfBounds -> half_edge_empty();
+        he = pf.half_edges[e_idx] else #outOfBounds -> HalfEdge(to: 0, edge_id: -1, forward: true, next: -1);
         e_idx' = he.next;
         seen = match pm.get(he.to) { #notFound -> false, v -> v >= 0 };
         if he.to != src && !seen {

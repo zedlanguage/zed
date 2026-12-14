@@ -104,9 +104,6 @@ local znode_empty() -> Node = Node(
   outputs: id_span_empty(),
 );
 
-/// Returns a default `Region` for typed array-indexing fallbacks.
-local region_empty() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
-
 /// Lifts a bounds-checked `LoadParam` node [nid] and propagates any failure-union flag into [assumptions].
 ///
 /// ## Params
@@ -335,9 +332,6 @@ local lift_single_value(
 /// - [ready]: `true` when input values have already been scheduled.
 struct LiftFrame { vid: int, ready: bool }
 
-/// Returns a default [LiftFrame] for typed array-indexing fallbacks.
-local lift_frame_empty() -> LiftFrame = LiftFrame(vid: 0, ready: false);
-
 /// Pushes [v] onto an $O(1)$ cursor-indexed [LiftFrame] stack `(stk, sp)`.
 local lstk_push(stk: [LiftFrame], sp: int, v: LiftFrame) -> ([LiftFrame], int) {
   if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
@@ -386,7 +380,7 @@ local lift_value_dag(
     initial .err = refusal_ok();
     while sp > 0 && !refusal_is_err(err);
     sp1 = sp - 1;
-    top = stk[sp1] else #outOfBounds -> lift_frame_empty();
+    top = stk[sp1] else #outOfBounds -> LiftFrame(vid: 0, ready: false);
     if top.ready {
       (a1, u1, sym, e1) = lift_single_value(module, region, top.vid, assump, lifted, ar, math);
       ar' = a1;
@@ -471,7 +465,8 @@ from_zir_region_with_math(
       refusal: ref_unsupported_zir_region(region, "region out of bounds"),
     )
   } else {
-    reg = module.regions[region] else #outOfBounds -> region_empty();
+    reg = module.regions[region]
+      else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
     if reg.results.len != 1 {
       ZirLiftOutcome(
         arena:,

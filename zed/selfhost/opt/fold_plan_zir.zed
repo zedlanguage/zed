@@ -93,9 +93,6 @@ local empty_node() -> Node = Node(
   outputs: id_span_empty(),
 );
 
-/// Fallback `Region` returned on unreachable bounds guards.
-local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
-
 /// Re-exported wrapper for `opt.fold_plan_zir_map.monoid_op_of`.
 ///
 /// ## Params
@@ -378,7 +375,8 @@ extract_fold_plans(m: ZirModule, determinism: Determinism) -> [ExtractedFold]
       nd = m.nodes[nid] else #outOfBounds -> empty_node();
       out' = match nd.kind {
         #theta(body) -> if !get_bool(region_pure, body, false) { out } else {
-          reg = m.regions[body] else #outOfBounds -> empty_region();
+          reg = m.regions[body]
+            else #outOfBounds -> Region(kind: #function, params: [], nodes: [], results: []);
           ins = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
           // Slot `k` pairs `params[k]`, `theta_inputs[k]`, and `results[k + 1]` (skipping loop cond).
           next_count = max(0, reg.results.len - 1);

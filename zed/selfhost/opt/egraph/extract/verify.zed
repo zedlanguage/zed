@@ -91,9 +91,6 @@ extracted_dag_is_postorder(dag: ExtractedDag) -> bool {
 /// - [exiting]: `false` on entry, `true` when closing the node after its children finish.
 struct DfsFrame { idx: int, exiting: bool }
 
-/// Returns a sentinel [DfsFrame] for typed array-indexing fallbacks.
-local dfs_frame_empty() -> DfsFrame = DfsFrame(idx: 0, exiting: false);
-
 /// Pushes or overwrites slot [top] of reusable stack buffer [buf] without `RC=2` fallback.
 ///
 /// ## Params
@@ -151,7 +148,7 @@ local dfs_check_component(dag: ExtractedDag, start: int, color: [int]) -> ([int]
     initial .col = color;
     initial .err = ex_err_ok();
     while stop > 0 && ex_err_is_ok(err);
-    fr = sbuf[stop - 1] else #outOfBounds -> dfs_frame_empty();
+    fr = sbuf[stop - 1] else #outOfBounds -> DfsFrame(idx: 0, exiting: false);
     t0 = stop - 1;
     if fr.exiting {
       col' = set_int(col, fr.idx, 2);

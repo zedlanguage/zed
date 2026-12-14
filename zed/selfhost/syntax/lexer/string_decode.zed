@@ -96,24 +96,24 @@ decode_string_literal(raw: Utf8String) -> Utf8String | #none {
 
 /// Splits an interpolated string token and every nested string in its holes into segments.
 ///
-/// Mirrors `string_decode::extract_string_segments`: one scan by [extract_direct_string_holes], then each
-/// node is decoded by [decode_scanned_string].
+/// Mirrors `string_decode::extract_string_segments` using pre-extracted source [bytes] so each string literal
+/// avoids copying the whole source buffer: one scan by [extract_direct_string_holes], then each node is
+/// decoded by [decode_scanned_string].
 ///
 /// ## Params
 /// - [file]: File of the spans.
-/// - [source]: Whole source text.
+/// - [bytes]: Pre-extracted UTF-8 bytes of the whole source text.
 /// - [start]: Token start offset.
 /// - [end]: Token end offset.
 /// - [it]: Interner for names.
 ///
 /// ## Returns
 /// `(interner, root_segments, nested_plan)`; both lists are empty when the token has no direct hole.
-extract_string_segments(file: FileId, source: Utf8String, start: int, end: int, it: StringInterner) -> (
+extract_string_segments(file: FileId, bytes: Bytes, start: int, end: int, it: StringInterner) -> (
   StringInterner,
   [RawStringSegment],
   [PlannedInterpEntry],
 ) {
-  bytes = source.bytes();
   (it2, scanned) = extract_direct_string_holes(file, bytes, start, end, it);
   r = loop k {
     initial .root: [RawStringSegment] = [];

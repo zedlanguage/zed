@@ -190,9 +190,6 @@ struct PatSummary {
 /// - [depth]: constructor depth.
 struct PatWalkFrame { pid: int, path: [PositionKey], depth: int }
 
-/// Returns a sentinel [PatWalkFrame].
-local pat_walk_empty() -> PatWalkFrame = PatWalkFrame(pid: 0, path: [], depth: 0);
-
 /// Directed constructor-position dependency graph with intrusive adjacency lists.
 ///
 /// ## Fields
@@ -307,7 +304,7 @@ local summarize_pat(pat: EPat) -> PatSummary {
     initial .raw_ops: [int] = [];
     initial .occs: [VarOccurrence] = [];
     while stop > 0;
-    fr: PatWalkFrame = sbuf[stop - 1] else #outOfBounds -> pat_walk_empty();
+    fr: PatWalkFrame = sbuf[stop - 1] else #outOfBounds -> PatWalkFrame(pid: 0, path: [], depth: 0);
     t_pop = stop - 1;
     if fr.depth > max_h {
       max_h' = fr.depth;

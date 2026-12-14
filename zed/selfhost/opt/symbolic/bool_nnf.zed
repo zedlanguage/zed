@@ -108,9 +108,6 @@ fold_assoc_bin(arena: SymArena, items: [int], is_or: bool, carrier: int) -> (Sym
 /// - [ready]: `true` once children have been scheduled.
 struct BoolPostFrame { id: int, ready: bool }
 
-/// Returns a default [BoolPostFrame] for typed array-indexing fallbacks.
-local bpost_empty() -> BoolPostFrame = BoolPostFrame(id: 0, ready: false);
-
 /// Pushes [v] onto an $O(1)$ cursor-indexed [BoolPostFrame] stack `(stk, sp)`.
 local bpost_push(stk: [BoolPostFrame], sp: int, v: BoolPostFrame) -> ([BoolPostFrame], int) {
   if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
@@ -139,7 +136,7 @@ postorder_bool(arena: SymArena, root: int, op_name: Utf8String, budget: WorkBudg
     initial .err = refusal_ok();
     while sp > 0 && !refusal_is_err(err);
     sp1 = sp - 1;
-    top = stk[sp1] else #outOfBounds -> bpost_empty();
+    top = stk[sp1] else #outOfBounds -> BoolPostFrame(id: 0, ready: false);
     if top.ready {
       order' = order.push(top.id);
       sp' = sp1;

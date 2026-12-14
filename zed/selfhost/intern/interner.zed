@@ -2,7 +2,7 @@
 //!
 //! Mirrors `crates/zed-intern/src/interner.rs`:
 //! - Deduplicates symbols in amortized `$O(|s|)$` via a string-keyed `Map`.
-//! - Tracks exact cumulative UTF-8 byte offsets in `starts` (`starts[0] == 0`, `starts[len] == total_bytes`)
+//! - Tracks exact cumulative UTF-8 byte length in `total_bytes` (`O(1)` update without array copying)
 //!   enforcing strict `u32::MAX` symbol and byte bounds via [checked_append_bounds].
 //! - Resolves [SymId] handles in `$O(1)$` and supports deterministic double-ended insertion-order iteration
 //!   via [InternerIter].
@@ -78,9 +78,9 @@ sym_id_cmp(a: SymId, b: SymId) -> int = if a.raw < b.raw then -1 else if a.raw >
 ///
 /// ## Fields
 /// - [strings]: Interned strings in deterministic insertion order (`SymId(0)`, `SymId(1)`, ...).
-/// - [starts]: Cumulative UTF-8 byte offsets (`starts.len == strings.len + 1`, `starts[0] == 0`).
+/// - [total_bytes]: Cumulative UTF-8 byte length across all interned symbols.
 /// - [table]: Deduplication map from `Utf8String` to raw `SymId` index.
-struct StringInterner { strings: [Utf8String], starts: [int], table: Map(Utf8String, int) }
+struct StringInterner { strings: [Utf8String], total_bytes: int, table: Map(Utf8String, int) }
 
 /// Validates 32-bit symbol count and cumulative UTF-8 byte bounds before appending.
 ///
@@ -113,7 +113,7 @@ checked_append_bounds(current_syms: int, current_bytes: int, added_bytes: int) -
 ///
 /// ## Returns
 /// Empty interner with `len == 0` and `byte_len == 0`.
-interner_new() -> StringInterner = StringInterner(strings: [], starts: [0], table: Map());
+interner_new() -> StringInterner = StringInterner(strings: [], total_bytes: 0, table: Map());
 
 /// Creates an empty [StringInterner] sized for [symbols] entries and [bytes] of UTF-8 text.
 ///
@@ -161,9 +161,8 @@ interner_is_empty(it: StringInterner) -> bool = it.strings.len == 0;
 /// - [it]: Interner to inspect.
 ///
 /// ## Returns
-/// Cumulative UTF-8 byte length `it.starts[it.starts.len - 1]`.
-interner_byte_len(it: StringInterner) -> int = if it.starts.len > 0 then (it.starts[it.starts.len - 1]
-  else #outOfBounds -> 0) else 0;
+/// Cumulative UTF-8 byte length `it.total_bytes`.
+interner_byte_len(it: StringInterner) -> int = it.total_bytes;
 
 /// Removes all interned symbols from [it], resetting it to empty.
 ///
@@ -233,7 +232,7 @@ interner_try_intern(it: StringInterner, text: Utf8String) -> (StringInterner, Sy
         // Append the string, its end offset and its table entry together, so the three stay in step.
         next_it = StringInterner(
           strings: it.strings.push(text),
-          starts: it.starts.push(new_end),
+          total_bytes: new_end,
           table: it.table.set(text, id.raw),
         );
         (next_it, id)

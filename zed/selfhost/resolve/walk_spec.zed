@@ -45,12 +45,6 @@ local dummy_iface_member() -> AstInterfaceMember = #ifField(
   AstIfaceField(name: SymId(raw: 0), ty: 0, span: span_synthetic()),
 );
 
-/// Returns a synthetic `AstTypeArg` fallback for impossible `#outOfBounds` guards.
-///
-/// ## Returns
-/// Synthetic `AstTypeArg`.
-local dummy_spec_type_arg() -> AstTypeArg = AstTypeArg(name: #none, ty: 0);
-
 /// Returns a synthetic `AstTypeParamDecl` fallback for impossible `#outOfBounds` guards.
 ///
 /// ## Returns
@@ -77,7 +71,7 @@ local step_iface_import_member(ctx: WalkCtx, imp: AstStructFieldImport, work: [W
     initial .w: [Work] = work;
     while idx > 0;
     ni = idx - 1;
-    a: AstTypeArg = args[ni] else #outOfBounds -> dummy_spec_type_arg();
+    a: AstTypeArg = args[ni] else #outOfBounds -> AstTypeArg(name: #none, ty: 0);
     w' = wpush(w, #workType(a.ty));
     idx' = ni;
   }.w;

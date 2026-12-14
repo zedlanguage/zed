@@ -50,9 +50,6 @@ local max_ac_perm_arity() -> int = 4;
 /// - [regs]: VM register file mapping register index -> canonical `EClassId`.
 struct VmFrame { pc: int, regs: [int] }
 
-/// Returns an empty sentinel [VmFrame] for typed array-indexing fallbacks.
-local vm_frame_empty() -> VmFrame = VmFrame(pc: 0, regs: []);
-
 /// Explicit $O(1)$-amortized LIFO stack of [VmFrame]s.
 ///
 /// ## Fields
@@ -94,9 +91,6 @@ struct EmatchRunResult { hits: [EmatchHit], step_limited: bool, err: EmatchError
 /// - [mask]: bitmask of already-used operand indices in `args`.
 /// - [regs]: partial VM register file.
 struct AcPermWork { slot: int, mask: int, regs: [int] }
-
-/// Returns an empty sentinel [AcPermWork] for typed array-indexing fallbacks.
-local ac_perm_empty() -> AcPermWork = AcPermWork(slot: 0, mask: 0, regs: []);
 
 /// Pushes an [AcPermWork] frame onto an $O(1)$-amortized explicit stack `(buf, top)`.
 ///
@@ -149,7 +143,7 @@ local push_ac_assignments(
       initial wtop = 1;
       initial .out: [[int]] = [];
       while wtop > 0;
-      cur = wbuf[wtop - 1] else #outOfBounds -> ac_perm_empty();
+      cur = wbuf[wtop - 1] else #outOfBounds -> AcPermWork(slot: 0, mask: 0, regs: []);
       t_pop = wtop - 1;
       if cur.slot == k {
         out' = out.push(cur.regs);
@@ -353,7 +347,7 @@ run_ematch_indexed_tracked(
             sl' = true;
             done' = true;
           } else {
-            fr = st.buf[st.top - 1] else #outOfBounds -> vm_frame_empty();
+            fr = st.buf[st.top - 1] else #outOfBounds -> VmFrame(pc: 0, regs: []);
             st_pop = st with { top = st.top - 1 };
             if fr.pc >= program.instructions.len {
               subst = loop vi {

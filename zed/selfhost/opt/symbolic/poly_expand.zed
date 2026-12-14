@@ -69,9 +69,6 @@ struct ExpandOutcome { arena: SymArena, poly: Poly, result: SymTransformResult, 
 /// - [items]: collected `ChainItem`s when `kind == 1`.
 struct ExpandStep { kind: int, id: int, items: [ChainItem] }
 
-/// Returns a default [ExpandStep] for typed array-indexing fallbacks.
-local expand_step_empty() -> ExpandStep = ExpandStep(kind: 0, id: 0, items: []);
-
 /// Pushes [v] onto an $O(1)$ cursor-indexed [ExpandStep] stack `(work, wp)`.
 local estk_push(work: [ExpandStep], wp: int, v: ExpandStep) -> ([ExpandStep], int) {
   if wp < work.len { (work.set(wp, v) else #outOfBounds -> [], wp + 1) } else { (work.push(v), wp + 1) }
@@ -139,7 +136,7 @@ local eval_poly_dag(
     initial .err = refusal_ok();
     while wp > 0 && !refusal_is_err(err);
     wp1 = wp - 1;
-    top = work[wp1] else #outOfBounds -> expand_step_empty();
+    top = work[wp1] else #outOfBounds -> ExpandStep(kind: 0, id: 0, items: []);
     if top.kind == 0 {
       (m1, w2, p2, e1) = enter_poly_node(arena, top.id, uses, laws, memo, work, wp1);
       memo' = m1;

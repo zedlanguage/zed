@@ -112,12 +112,6 @@ local hoist_empty_func() -> FuncDef = FuncDef(
   span: span_synthetic(),
 );
 
-/// Sentinel [WalkFrame] for safe stack pops.
-///
-/// ## Returns
-/// Sentinel [WalkFrame] with negative IDs.
-local empty_walk_frame() -> WalkFrame = WalkFrame(rid: -1, parent: -1, owner: -1, depth: 0, crypto: false);
-
 /// Pushes a list of child `RegionId`s onto [stack] with shared parent metadata.
 ///
 /// ## Params
@@ -257,7 +251,8 @@ build_region_tree(module: ZirModule) -> RegionTree {
     initial .in_crypto = fill_bools(r_len, false);
     initial .preorder: [int] = [];
     while stack.len > 0;
-    (rest_st, fr) = stack.pop() else #empty -> (empty_st, empty_walk_frame());
+    (rest_st, fr) = stack.pop()
+      else #empty -> (empty_st, WalkFrame(rid: -1, parent: -1, owner: -1, depth: 0, crypto: false));
     if fr.rid >= 0 && fr.rid < r_len {
       reg = module.regions[fr.rid] else #outOfBounds -> hoist_empty_region();
       // Saturate loop depth at u16::MAX (65535) matching Rust `saturating_add(1)`.

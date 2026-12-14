@@ -398,9 +398,6 @@ sym_may_fail_expr(arena: SymArena, root: int, assumptions: BinderAssumptions) ->
 /// - [text]: literal text fragment when `is_emit`.
 struct FormatStep { is_emit: bool, id: int, text: Utf8String }
 
-/// Returns a default [FormatStep] for typed array-indexing fallbacks.
-local fmt_step_empty() -> FormatStep = FormatStep(is_emit: true, id: 0, text: "");
-
 /// Pushes [v] onto an $O(1)$ cursor-indexed [FormatStep] stack `(stk, sp)`.
 local fstk_push(stk: [FormatStep], sp: int, v: FormatStep) -> ([FormatStep], int) {
   if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
@@ -437,7 +434,7 @@ sym_format_expr(arena: SymArena, root: int) -> Utf8String {
     initial .out = "";
     while wp > 0;
     wp1 = wp - 1;
-    top = work[wp1] else #outOfBounds -> fmt_step_empty();
+    top = work[wp1] else #outOfBounds -> FormatStep(is_emit: true, id: 0, text: "");
     if top.is_emit {
       out' = out ++ top.text;
       wp' = wp1;

@@ -268,15 +268,6 @@ take_planned_segments(p: Parser, start: int, end: int) -> (Parser, [RawStringSeg
   }
 }
 
-/// Bracket-matching scan state: the closer table and the stack of open brackets.
-///
-/// Mirrors the locals `close` and `stack` of `precompute_matching_close`.
-///
-/// ## Fields
-/// - [close]: Matching closer index per token, `u32::MAX` when none.
-/// - [stack]: Open brackets as `(token index, expected closer)`.
-struct MatchScan { close: [int], stack: [(int, TokenKind)] }
-
 /// Returns the closer that matches an opening bracket kind.
 ///
 /// Mirrors the three push arms of `precompute_matching_close`.
@@ -292,52 +283,6 @@ closer_of(k: TokenKind) -> TokenKind | #none = match k {
   #lBrace -> #rBrace,
   _ -> #none,
 };
-
-/// Advances the bracket scan by one token.
-///
-/// Mirrors the loop body of `precompute_matching_close`. A closer that does not match the innermost opener is
-/// ignored and the opener stays on the stack, exactly as in Rust.
-///
-/// ## Params
-/// - [st]: Scan state.
-/// - [idx]: Token index.
-/// - [kind]: Token kind.
-///
-/// ## Returns
-/// The updated scan state.
-match_scan_step(st: MatchScan, idx: int, kind: TokenKind) -> MatchScan = match closer_of(kind) {
-  #none -> if tok_kind_eq(kind, #rParen)
-    || tok_kind_eq(kind, #rBracket)
-    || tok_kind_eq(kind, #rBrace) then match_scan_close(st, idx, kind) else st,
-  closer -> st with { stack = st.stack.push((idx, closer)) },
-};
-
-/// Pops the innermost opener when [kind] closes it and records the match.
-///
-/// Mirrors the closer arm of `precompute_matching_close`.
-///
-/// ## Params
-/// - [st]: Scan state.
-/// - [idx]: Index of the closing token.
-/// - [kind]: Closing token kind.
-///
-/// ## Returns
-/// The updated scan state; unchanged when the stack is empty or its top expects another closer.
-match_scan_close(st: MatchScan, idx: int, kind: TokenKind) -> MatchScan {
-  // Bind the fields once so the stack and the table are each updated in place.
-  close = st.close;
-  stack = st.stack;
-  top = stack[stack.len - 1] else #outOfBounds -> #none;
-  match top {
-    #none -> MatchScan(close:, stack:),
-    (open_idx, expected) -> if !tok_kind_eq(expected, kind) { MatchScan(close:, stack:) } else {
-      // The opener is popped and its table slot is set to this closer.
-      (rest, _top) = stack.pop() else #empty -> ([], (0, #eof));
-      slot = if idx > u32_max() then u32_max() else idx;
-      MatchScan(close: close.set(open_idx, slot) else #outOfBounds -> [], stack: rest)
-    },
-  }
-}
 
 /// Computes the matching closer index of every `(`, `[`, and `{` token in one pass.
 ///
@@ -355,10 +300,30 @@ precompute_matching_close(tokens: [Token]) -> [int] {
     while i < tokens.len;
     out' = out.push(u32_max());
   }.out;
-  // Phase 2: one stack pass pairs each closer with the innermost open bracket.
+  // Phase 2: one stack pass pairs each closer with the innermost open bracket (`RC=1` in-place).
   loop i {
-    initial .st: MatchScan = MatchScan(close: empty, stack: []);
+    initial .close: [int] = empty;
+    initial stack: [(int, TokenKind)] = [];
     while i < tokens.len;
-    st' = match tokens[i] else #outOfBounds -> #none { #none -> st, tok -> match_scan_step(st, i, tok.kind) };
-  }.st.close
+    tok_opt = tokens[i] else #outOfBounds -> #none;
+    if tok_opt is not #none {
+      kind = tok_opt.kind;
+      cl_opt = closer_of(kind);
+      if cl_opt is not #none {
+        closer = cl_opt;
+        stack' = stack.push((i, closer));
+      } else if tok_kind_eq(kind, #rParen) || tok_kind_eq(kind, #rBracket) || tok_kind_eq(kind, #rBrace) {
+        top = stack[stack.len - 1] else #outOfBounds -> #none;
+        if top is not #none {
+          (open_idx, expected) = top;
+          if tok_kind_eq(expected, kind) {
+            (rest, _top) = stack.pop() else #empty -> ([], (0, #eof));
+            slot = if i > u32_max() then u32_max() else i;
+            close' = close.set(open_idx, slot) else #outOfBounds -> [];
+            stack' = rest;
+          };
+        };
+      };
+    };
+  }.close
 }
