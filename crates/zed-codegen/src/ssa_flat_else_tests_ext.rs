@@ -361,7 +361,14 @@ fn select_and_else_reject_and_float_prefix_paths() {
         .expect("okb");
     b.set_region_results(bt_ok, &[okb]).expect("bto res");
     let (_, _g_rej2) = b
-        .emit_gamma(rr, cmp_r, &[], &[bf_box, bt_ok], &[bool_f.clone()], sp)
+        .emit_gamma(
+            rr,
+            cmp_r,
+            &[],
+            &[bf_box, bt_ok],
+            std::slice::from_ref(&bool_f),
+            sp,
+        )
         .expect("grej2");
     b.set_region_results(rr, &[g_rej1[0]]).expect("rr res");
 
