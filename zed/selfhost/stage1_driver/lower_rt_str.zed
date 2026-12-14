@@ -295,5 +295,34 @@ lower_str_bytes_method(
   } else if !is_bytes && method == "trim" && avs.len == 0 {
     (em1, tp) = emit_rt_call(fn_cnt, em, "s1_str_trim", [ptr]);
     (em1, #val(tp, #str))
+  } else if !is_bytes && method == "lower" && avs.len == 0 {
+    (em1, lp) = emit_rt_call(fn_cnt, em, "s1_str_lower", [ptr]);
+    (em1, #val(lp, #str))
+  } else if !is_bytes && method == "upper" && avs.len == 0 {
+    (em1, up) = emit_rt_call(fn_cnt, em, "s1_str_upper", [ptr]);
+    (em1, #val(up, #str))
+  } else if !is_bytes && method == "sliceCodePoints" {
+    if avs.len == 1 {
+      match avs[0] else #outOfBounds -> #void {
+        #boxed(rp, _) -> {
+          (b1, lo) = irb_load_i64(em.b, rp, 0);
+          (b2, hi) = irb_load_i64(b1, rp, 8);
+          (em1, np) = emit_rt_call(fn_cnt, Emit(b: b2, exts: em.exts), "s1_str_slice_cp", [ptr, lo, hi]);
+          (em1, #val(np, #str))
+        },
+        _ -> (em, #val(ptr, #str)),
+      }
+    } else if avs.len == 2 {
+      match expect_int_vreg(avs[0] else #outOfBounds -> #void, "sliceCodePoints lo") {
+        #err(e) -> #err(e),
+        lo -> match expect_int_vreg(avs[1] else #outOfBounds -> #void, "sliceCodePoints hi") {
+          #err(e) -> #err(e),
+          hi -> {
+            (em1, np) = emit_rt_call(fn_cnt, em, "s1_str_slice_cp", [ptr, lo, hi]);
+            (em1, #val(np, #str))
+          },
+        },
+      }
+    } else { err_check("`sliceCodePoints` expects 1 or 2 arguments") }
   } else { err_check("unknown string/bytes method `" ++ method ++ "`") }
 }

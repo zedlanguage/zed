@@ -355,6 +355,26 @@ local bind_multi_targets(ro: LowerRo, st1: LowerSt, targets: [BindTarget], val: 
       match res.err { #none -> res.cur, e -> e }
     }
   },
+  #val(ptr, #any) -> {
+    res = loop k {
+      initial .cur = st1;
+      initial .err: CompileErr | #none = #none;
+      while k < targets.len && match err { #none -> true, _ -> false };
+      (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
+      (ncur, nerr) = match bind_one_target(
+        ro,
+        cur with { b = b1 },
+        targets[k] else #outOfBounds -> #wild,
+        #val(wk, #any),
+      ) {
+        #err(e) -> (cur, #err(e)),
+        s3 -> (s3, err),
+      };
+      cur' = ncur;
+      err' = nerr;
+    };
+    match res.err { #none -> res.cur, e -> e }
+  },
   _ -> err_check("multi-target binding requires tuple or aggregate value"),
 };
 

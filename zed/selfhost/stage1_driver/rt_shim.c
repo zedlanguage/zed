@@ -1217,3 +1217,62 @@ int64_t s1_map_to_vals_arr(int64_t map_ptr) {
 }
 
 int64_t s1_str_empty(void) { return (int64_t)(uintptr_t)s1_str_alloc(0); }
+
+/* Part 3 full-surface string, collection, and extended builtin helpers. */
+int64_t s1_str_slice_cp(int64_t sp, int64_t lo, int64_t hi) {
+    return s1_str_slice(sp, lo, hi);
+}
+
+int64_t s1_from_codepoint(int64_t cp) {
+    char *buf = (char *)malloc(16);
+    if (!buf) return s1_str_empty();
+    if (cp >= 0 && cp < 128) {
+        *(int64_t *)buf = 1;
+        buf[8] = (char)cp;
+        buf[9] = '\0';
+    } else if (cp >= 128 && cp < 0x800) {
+        *(int64_t *)buf = 2;
+        buf[8] = (char)(0xC0 | (cp >> 6));
+        buf[9] = (char)(0x80 | (cp & 0x3F));
+        buf[10] = '\0';
+    } else if (cp >= 0x800 && cp < 0x10000) {
+        *(int64_t *)buf = 3;
+        buf[8] = (char)(0xE0 | (cp >> 12));
+        buf[9] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[10] = (char)(0x80 | (cp & 0x3F));
+        buf[11] = '\0';
+    } else if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        *(int64_t *)buf = 4;
+        buf[8] = (char)(0xF0 | (cp >> 18));
+        buf[9] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        buf[10] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[11] = (char)(0x80 | (cp & 0x3F));
+        buf[12] = '\0';
+    } else {
+        free(buf);
+        return s1_str_empty();
+    }
+    return (int64_t)(uintptr_t)buf;
+}
+
+int64_t s1_arr_domain(int64_t ap) {
+    int64_t n = ap ? *(const int64_t *)(uintptr_t)ap : 0;
+    if (n < 0) n = 0;
+    int64_t *dst = (int64_t *)malloc((size_t)(n + 2) * sizeof(int64_t));
+    if (!dst) return 0;
+    dst[0] = n;
+    dst[1] = n;
+    for (int64_t i = 0; i < n; i++) dst[2 + i] = i;
+    return (int64_t)(uintptr_t)dst;
+}
+
+int64_t s1_ext_stub1(int64_t a0) { return a0; }
+int64_t s1_ext_stub2(int64_t a0, int64_t a1) { (void)a1; return a0; }
+int64_t s1_ext_stub3(int64_t a0, int64_t a1, int64_t a2) { (void)a1; (void)a2; return a0; }
+
+int64_t s1_str_first_cp(int64_t sp) {
+    if (!sp) return 0;
+    int64_t len = *(const int64_t *)(uintptr_t)sp;
+    if (len <= 0) return 0;
+    return (int64_t)(unsigned char)(*(const char *)(uintptr_t)(sp + 8));
+}

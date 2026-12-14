@@ -239,6 +239,16 @@ step_bin_in(ro: LowerRo, m: Machine, vs: [LowerVal], op: BinOp, lhs_lv: LowerVal
         );
         finish_bool_pred(m, vs, em2, hit, is_not)
       },
+      #val(ap, #any) -> {
+        (b1, sv) = irb_const_i64(em1.b, 0);
+        (em2, hit) = emit_rt_call(
+          ro.mod_env.fns.len,
+          Emit(b: b1, exts: em1.exts),
+          "s1_arr_contains",
+          [ap, kw, sv],
+        );
+        finish_bool_pred(m, vs, em2, hit, is_not)
+      },
       _ -> err_check("`in` rhs must be array, Map, or Set"),
     },
   }

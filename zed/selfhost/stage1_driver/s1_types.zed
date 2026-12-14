@@ -310,7 +310,13 @@ local refine_container_pair(a: S1Type, b: S1Type) -> S1Type | #none = match a {
 /// Computes the flattened set-theoretic union of [a] and [b], deduplicating equal members and refining
 /// `#any`.
 s1_union_merge(a: S1Type, b: S1Type) -> S1Type = match refine_container_pair(a, b) {
-  #none -> if s1_atom_eq(a, b) { a } else {
+  #none -> if match a {
+    #any -> match b { #atom(_) -> false, #atomVal(_, _) -> false, _ -> true },
+    _ -> false,
+  } { b } else if match b {
+    #any -> match a { #atom(_) -> false, #atomVal(_, _) -> false, _ -> true },
+    _ -> false,
+  } { a } else if s1_atom_eq(a, b) { a } else {
     ma = s1_union_members(a);
     mb = s1_union_members(b);
     merged = loop i {
