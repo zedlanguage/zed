@@ -145,3 +145,149 @@ fn tuple2_slab_56_byte_alloc_reuse_and_teardown() {
         assert_eq!(heap.live_objects(), 0);
     }
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit-testing RtHeap::promote_rc_atomic, dec_rc_atomic, and dec_rc on slab tuples"
+)]
+fn pair_slab_atomic_recycle_drain_and_retire_paths() {
+    let mut heap = RtHeap::new();
+    // SAFETY: All tuples are allocated on `heap`.
+    unsafe {
+        // Fill the entire 2048-slot first chunk so `tuple2_free_head` becomes None.
+        let mut chunk: Vec<Word> = Vec::with_capacity(2048);
+        for i in 0..2048i64 {
+            chunk.push(
+                heap.alloc_tuple_pair_owned(Word::int(i), Word::int(i + 1))
+                    .unwrap_or(Word::unit()),
+            );
+        }
+        // Promote the last two slab 2-tuples to atomic RC and drop via `dec_rc_atomic`.
+        let a = chunk.pop().unwrap_or(Word::unit());
+        let b = chunk.pop().unwrap_or(Word::unit());
+        assert!(heap.promote_rc_atomic(a).is_ok());
+        assert!(heap.promote_rc_atomic(b).is_ok());
+        assert!(heap.dec_rc_atomic(a).is_ok());
+        assert!(heap.dec_rc_atomic(b).is_ok());
+
+        // Next alloc finds `tuple2_free_head == None` and drains `atomic_tuple2_free`.
+        let drained = heap
+            .alloc_tuple_pair_owned(Word::int(777), Word::int(888))
+            .unwrap_or(Word::unit());
+        assert_eq!(heap.tuple_get(drained, 0).ok(), Some(Word::int(777)));
+        assert_eq!(heap.tuple_get(drained, 1).ok(), Some(Word::int(888)));
+        assert!(heap.dec_rc(drained).is_ok());
+        for w in chunk {
+            assert!(heap.dec_rc(w).is_ok());
+        }
+        assert_eq!(heap.live_objects(), 0);
+
+        // Exercise deferred retire (`free_dead_node_mut`) on both slab 2-tuples and 3-tuples.
+        let mut chain2 = Word::int(0);
+        let mut chain3 = Word::int(0);
+        for i in 0..300i64 {
+            chain2 = heap
+                .alloc_tuple_pair_owned(chain2, Word::int(i))
+                .unwrap_or(Word::unit());
+            chain3 = heap
+                .alloc_tuple(&[chain3, Word::int(i), Word::int(i + 1)])
+                .unwrap_or(Word::unit());
+        }
+        assert!(heap.dec_rc(chain2).is_ok());
+        assert!(heap.dec_rc(chain3).is_ok());
+        // Force a small alloc to flush any retired nodes and verify zero leaks.
+        let flush = heap
+            .alloc_tuple_pair_owned(Word::int(1), Word::int(2))
+            .unwrap_or(Word::unit());
+        assert!(heap.dec_rc(flush).is_ok());
+        assert_eq!(heap.live_objects(), 0);
+    }
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit-testing RtHeap::dec_rc and alloc_tuple on codec edge and rollback paths"
+)]
+fn pair_slab_codec_sentinels_errors_and_oom_rollbacks() {
+    let leaf = 42u32;
+    let ovf = 9u32;
+    // Non-1 low-bit sentinel fallback decodes to `sentinel_atom_id`.
+    assert_eq!(decode_niched_sentinel(2, leaf), Word::atom(leaf));
+    assert_eq!(encode_niched_atom(leaf, leaf), 0);
+
+    let mut heap = RtHeap::new();
+    // Sentinel / atom top-level fast paths.
+    assert_eq!(
+        heap.niched_pair_to_word(0, leaf).ok(),
+        Some(Word::atom(leaf))
+    );
+    let tagged = encode_niched_atom(ovf, leaf);
+    assert_eq!(
+        heap.niched_pair_to_word(tagged, leaf).ok(),
+        Some(Word::atom(ovf))
+    );
+    assert_eq!(
+        heap.word_to_niched_pair(Word::atom(leaf), leaf).ok(),
+        Some(0)
+    );
+    assert_eq!(
+        heap.word_to_niched_pair(Word::atom(ovf), leaf).ok(),
+        Some(tagged)
+    );
+
+    // Non-unique & sentinel `reuse_niched_pair`, `inc_rc_niched_pair`, `niched_pair_get` errors.
+    let n1 = heap.alloc_niched_pair(0, 0).unwrap_or(0);
+    assert!(heap.inc_rc_niched_pair(n1).is_ok());
+    let fresh = heap.reuse_niched_pair(n1, 0, tagged).unwrap_or(0);
+    assert_ne!(fresh, n1);
+    assert_eq!(heap.niched_pair_get(fresh, 1).ok(), Some(tagged));
+    assert!(heap.niched_pair_get(0, 0).is_err());
+    assert!(heap.niched_pair_get(fresh, 2).is_err());
+    let from_sent = heap.reuse_niched_pair(0, 0, 0).unwrap_or(0);
+    assert!(heap.dec_rc_niched_pair(n1).is_ok());
+    assert!(heap.dec_rc_niched_pair(fresh).is_ok());
+    assert!(heap.dec_rc_niched_pair(from_sent).is_ok());
+    assert_eq!(heap.live_objects(), 0);
+
+    // `word_to_niched_pair` hitting len != 2 AFTER building a valid left subtree (rollback `vals`).
+    unsafe {
+        let good_left = heap
+            .alloc_tuple_pair_owned(Word::atom(leaf), Word::atom(leaf))
+            .unwrap_or(Word::unit());
+        let bad_right = heap
+            .alloc_tuple(&[Word::atom(leaf), Word::atom(leaf), Word::atom(leaf)])
+            .unwrap_or(Word::unit());
+        let root = heap
+            .alloc_tuple_pair_owned(good_left, bad_right)
+            .unwrap_or(Word::unit());
+        assert!(heap.word_to_niched_pair(root, leaf).is_err());
+        assert!(heap.dec_rc(root).is_ok());
+        assert_eq!(heap.live_objects(), 0);
+    }
+
+    // `niched_pair_to_word` budget OOM mid-tree triggers rollback cleanup with zero leaks.
+    let mut lim_a = RtHeap::with_memory_limit(180);
+    let l_leaf = lim_a.alloc_niched_pair(0, 0).unwrap_or(0);
+    let r_leaf = lim_a.alloc_niched_pair(0, 0).unwrap_or(0);
+    let t_root = lim_a.alloc_niched_pair(l_leaf, r_leaf).unwrap_or(0);
+    assert!(lim_a.niched_pair_to_word(t_root, leaf).is_err());
+    assert!(lim_a.dec_rc_niched_pair(t_root).is_ok());
+    assert_eq!(lim_a.live_objects(), 0);
+
+    // `word_to_niched_pair` budget OOM mid-tree triggers rollback cleanup with zero leaks.
+    let mut lim_b = RtHeap::with_memory_limit(200);
+    unsafe {
+        let wl = lim_b
+            .alloc_tuple_pair_owned(Word::atom(leaf), Word::atom(leaf))
+            .unwrap_or(Word::unit());
+        let wr = lim_b
+            .alloc_tuple_pair_owned(Word::atom(leaf), Word::atom(leaf))
+            .unwrap_or(Word::unit());
+        let wt = lim_b.alloc_tuple_pair_owned(wl, wr).unwrap_or(Word::unit());
+        assert!(lim_b.word_to_niched_pair(wt, leaf).is_err());
+        assert!(lim_b.dec_rc(wt).is_ok());
+        assert_eq!(lim_b.live_objects(), 0);
+    }
+}

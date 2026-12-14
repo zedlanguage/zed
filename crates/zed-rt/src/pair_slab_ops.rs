@@ -177,3 +177,50 @@ fn dec_niched_to_dead(ptr: NonNull<NichedPairNode>) -> Result<bool, RtError> {
     node.refcount.store(0, Ordering::Relaxed);
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap_atomic::RC_ATOMIC_BIT;
+
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "unit-testing atomic RC and overflow error branches of NichedPairNode"
+    )]
+    fn niched_pair_atomic_rc_and_overflow_branches() {
+        let mut heap = RtHeap::new();
+        let raw = heap.alloc_niched_pair(0, 0).unwrap_or(0);
+        let ptr = niched_ptr_of(raw).expect("live niched pair");
+        // SAFETY: `ptr` is a live NichedPairNode owned by `heap`.
+        unsafe {
+            // 1. Atomic RC inc/dec (`rc: 1 -> 2 -> 1 -> 0`).
+            ptr.as_ref()
+                .refcount
+                .store(RC_ATOMIC_BIT | 1, Ordering::Relaxed);
+            assert!(heap.inc_rc_niched_pair(raw).is_ok());
+            assert_eq!(
+                rc_count_of(ptr.as_ref().refcount.load(Ordering::Relaxed)),
+                2
+            );
+            assert!(heap.dec_rc_niched_pair(raw).is_ok());
+            assert_eq!(heap.live_objects(), 1);
+            // 2. Atomic RC overflow error branch.
+            ptr.as_ref()
+                .refcount
+                .store(RC_ATOMIC_BIT | RC_COUNT_MASK, Ordering::Relaxed);
+            assert!(heap.inc_rc_niched_pair(raw).is_err());
+            // 3. Non-atomic RC overflow error branch.
+            ptr.as_ref()
+                .refcount
+                .store(RC_COUNT_MASK, Ordering::Relaxed);
+            assert!(heap.inc_rc_niched_pair(raw).is_err());
+            // 4. Restore to atomic rc == 1 and drop cleanly to 0.
+            ptr.as_ref()
+                .refcount
+                .store(RC_ATOMIC_BIT | 1, Ordering::Relaxed);
+        }
+        assert!(heap.dec_rc_niched_pair(raw).is_ok());
+        assert_eq!(heap.live_objects(), 0);
+    }
+}
