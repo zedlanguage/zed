@@ -301,3 +301,73 @@ fn ffi_candidate_library_paths_reject_relative_slashes_traversal_and_untrusted_s
     );
     assert!(!cands.iter().any(|p| p.contains("..") || p.contains("//")));
 }
+
+#[test]
+fn ffi_desc_refinement_and_port_cap_manifest_protection_coverage() -> TestRes {
+    use zed_rt::ffi_runtime_desc::{check_ffi_ret_refinement, decode_ffi_desc};
+    use zed_rt::port_cap::{PortCaps, PortError};
+    use zed_rt::port_host::PortHost;
+    use zed_rt::port_std::StdPortHost;
+
+    // 1. `decode_ffi_desc` with ret_refinement (`flags = 8`), truncated & valid + all prim arms.
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"ZFFI");
+    raw.extend_from_slice(&[8u8, 8u8, 0u8, 0u8]);
+    raw.extend_from_slice(&99u32.to_le_bytes()); // lost_atom
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    for s in ["m", "f", ""] {
+        raw.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        raw.extend_from_slice(s.as_bytes());
+    }
+    assert!(decode_ffi_desc(&raw).is_none()); // truncated refinement
+    raw.push(7u8); // min + max + non_empty
+    raw.extend_from_slice(&1i64.to_le_bytes());
+    raw.extend_from_slice(&10i64.to_le_bytes());
+    raw.extend_from_slice(&77u32.to_le_bytes());
+    let mut desc = decode_ffi_desc(&raw).ok_or("decode valid refinement")?;
+    assert_eq!(check_ffi_ret_refinement(&desc, 5), None);
+    assert_eq!(check_ffi_ret_refinement(&desc, 0), Some(77));
+    for prim in [2u8, 3, 4, 5, 6, 7, 8, 9, 10, 14, 99] {
+        desc.ret_prim = prim;
+        let _ = check_ffi_ret_refinement(&desc, 0);
+        let _ = check_ffi_ret_refinement(&desc, 5);
+    }
+    if let Some(rr) = desc.ret_refinement.as_mut() {
+        rr.fail_atom = u32::MAX;
+    }
+    desc.ret_prim = 8;
+    assert_eq!(check_ffi_ret_refinement(&desc, 0), Some(99));
+    desc.lost_atom = u32::MAX;
+    assert!(check_ffi_ret_refinement(&desc, 0).is_some());
+
+    // 2. Protected manifest writes & canonical grant edges in `PortCaps` / `StdPortHost`.
+    let tmp = std::env::temp_dir().join(format!("zed_rt_cap_cov_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let dir_s = tmp.to_string_lossy().into_owned();
+    let manifest_p = tmp.join("zed.manifest");
+    let manifest_s = manifest_p.to_string_lossy().into_owned();
+    let new_file_s = tmp.join("fresh.txt").to_string_lossy().into_owned();
+    let mut dir_caps = PortCaps::deny_all();
+    dir_caps.allow_write(&dir_s);
+    dir_caps.allow_write(&tmp.join("nonexistent_grant.txt").to_string_lossy());
+    dir_caps.allow_write("bare_file_grant.txt");
+    assert!(matches!(
+        dir_caps.check_write(&manifest_s),
+        Err(PortError::PermissionDenied { .. })
+    ));
+    let mut host = StdPortHost::new(dir_caps);
+    assert!(host.fs_write(&new_file_s, b"ok").is_ok());
+    assert!(host.fs_write(&new_file_s, b"ok2").is_ok());
+    assert!(host.fs_write(&manifest_s, b"no").is_err());
+
+    let mut exact_caps = PortCaps::deny_all();
+    exact_caps.allow_write(&manifest_s);
+    let mut exact_host = StdPortHost::new(exact_caps);
+    assert!(exact_host.fs_write(&manifest_s, b"explicit").is_ok());
+    assert!(exact_host.fs_write(&manifest_s, b"explicit2").is_ok());
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

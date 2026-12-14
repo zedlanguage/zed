@@ -41,6 +41,9 @@ pwn_trav: (i64) -> i64;
 
 @foreign("/usr/lib/libm.so.6", "labs")
 ok_abs: (i64) -> i64;
+
+@foreign("/usr/lib/libm.so.6", "bounded")
+ok_ref: (i64) -> i64[0..10];
 "#;
     let mut syms = Interner::new();
     let parsed = parse_module_with_mode(FileId(0), bad_src, &mut syms, SyntaxMode::DotAssign);
@@ -56,5 +59,5 @@ ok_abs: (i64) -> i64;
         FfiViolation::InvalidAttr { detail, .. }
             if detail.contains("bare library name or normalized absolute path")
     )));
-    assert_eq!(report.verified_imports.len(), 1);
+    assert_eq!(report.verified_imports.len(), 2);
 }

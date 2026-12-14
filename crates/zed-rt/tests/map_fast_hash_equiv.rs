@@ -246,5 +246,24 @@ fn flat_map_hashes_all_canonical_key_equivalence_classes_and_rejects_closures() 
             heap.pmap_get(mn, deep_tuple3).expect("get deep_tuple3"),
             Some(Word::int(12))
         );
+        // Shared leaf (`rc > 1`) inside nested DAG + shallow error propagation paths.
+        heap.inc_rc(leaf).expect("inc leaf");
+        let shared_leaf_dag = heap
+            .alloc_tuple(&[inner, leaf, leaf])
+            .expect("shared_leaf_dag");
+        mn = heap
+            .pmap_insert(mn, shared_leaf_dag, Word::int(13))
+            .expect("ins shared_leaf_dag");
+        assert_eq!(
+            heap.pmap_get(mn, shared_leaf_dag)
+                .expect("get shared_leaf_dag"),
+            Some(Word::int(13))
+        );
+        let bad_arr = heap.alloc_array(&[clo]).expect("bad_arr");
+        let bad_rec = heap.alloc_record(&[(1, clo)]).expect("bad_rec");
+        let bad_ap = heap.alloc_atom_payload(9, clo).expect("bad_ap");
+        assert!(heap.pmap_insert(mn, bad_arr, Word::int(1)).is_err());
+        assert!(heap.pmap_insert(mn, bad_rec, Word::int(1)).is_err());
+        assert!(heap.pmap_insert(mn, bad_ap, Word::int(1)).is_err());
     }
 }
