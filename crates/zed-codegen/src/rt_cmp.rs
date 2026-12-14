@@ -492,10 +492,8 @@ pub(crate) unsafe fn eval_order_binary(
 
 #[expect(unsafe_code, reason = "checking Rope or SmallString tag on raw Word")]
 pub(crate) unsafe fn is_rope(ctx: &RtContext, w: Word) -> bool {
-    if w.is_small_str() {
-        return true;
-    }
     // SAFETY: Caller guarantees `w` belongs to `ctx.heap`.
-    unsafe { ctx.heap.header(w) }
-        .is_ok_and(|h| matches!(h.tag, ObjTag::RopeLeaf | ObjTag::RopeConcat))
+    w.is_small_str()
+        || unsafe { ctx.heap.header(w) }
+            .is_ok_and(|h| matches!(h.tag, ObjTag::RopeLeaf | ObjTag::RopeConcat))
 }

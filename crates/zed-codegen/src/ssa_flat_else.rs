@@ -70,27 +70,18 @@ fn is_pure_unboxed_prefix_node(ctx: AnalysisCtx<'_>, nid: NodeId) -> bool {
             if !inputs_unboxed {
                 return false;
             }
+            use PrimOp as P;
             match op {
-                PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Neg | PrimOp::Abs => {
+                P::Add | P::Sub | P::Mul | P::Neg | P::Abs => {
                     opt.elide_overflow
                         || outs.first().is_some_and(|&v| {
                             matches!(ctx.opt.repr(v), ValRepr::UnboxedF64 | ValRepr::UnboxedF32)
                         })
                 }
-                PrimOp::BitAnd
-                | PrimOp::BitOr
-                | PrimOp::BitXor
-                | PrimOp::BitNot
-                | PrimOp::Eq
-                | PrimOp::Ne
-                | PrimOp::Lt
-                | PrimOp::Le
-                | PrimOp::Gt
-                | PrimOp::Ge
-                | PrimOp::And
-                | PrimOp::Or
-                | PrimOp::Not
-                | PrimOp::Xor => true,
+                P::BitAnd | P::BitOr | P::BitXor | P::BitNot | P::And | P::Or | P::Not | P::Xor => {
+                    true
+                }
+                P::Eq | P::Ne | P::Lt | P::Le | P::Gt | P::Ge => true,
                 _ => false,
             }
         }
@@ -424,10 +415,8 @@ fn eval_trivial_branch<M: Module>(
         .region(rid)
         .map_or_else(Vec::new, |rp| rp.node_order.clone());
     eval_pure_prefix_nodes(fl, rid, fwd_vals, &nodes)?;
-    let raw_v = fl.val(res_vid);
-    let conv = convert_repr(&mut fl.builder, raw_v, out_repr);
-    let mut vals = Vec::with_capacity(1);
-    conv.push_values(&mut vals);
+    let (raw_v, mut vals) = (fl.val(res_vid), Vec::with_capacity(1));
+    convert_repr(&mut fl.builder, raw_v, out_repr).push_values(&mut vals);
     Ok(vals[0])
 }
 
@@ -445,10 +434,9 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
     {
         return Ok(Some(v));
     }
-    let ([br_false, br_true], &[out_repr]) = (br_ids, out_reprs) else {
-        return Ok(None);
-    };
-    let SsaVal::Bool(cond) = fl.val(sel_vid) else {
+    let ([br_false, br_true], &[out_repr], SsaVal::Bool(cond)) =
+        (br_ids, out_reprs, fl.val(sel_vid))
+    else {
         return Ok(None);
     };
     if matches!(out_repr, ValRepr::BoxedWord | ValRepr::UnboxedUnit) {
@@ -487,16 +475,26 @@ pub(crate) fn is_guaranteed_heap_array(
     zir: &ZirModule,
     vid: ValueId,
 ) -> bool {
-    let ok_ty = opt.enabled
+    let ok = opt.enabled
         && !opt.atom_tainted.get(vid.index()).copied().unwrap_or(true)
-        && zir
-            .edge_fact(vid)
-            .is_some_and(|f| matches!(f.ty, ZirType::Array(_)));
-    let fresh = matches!(
-        zir.values.get(vid).map(|d| d.origin),
-        Some(ValueOrigin::NodeOutput { node, .. })
-            if matches!(zir.nodes.get(node).map(|n| n.kind),
-                Some(NodeKind::Prim(PrimOp::ArrayMake | PrimOp::ArrayPush | PrimOp::ArraySlice | PrimOp::ArrayConcat)))
-    );
-    ok_ty && !fresh
+        && matches!(zir.edge_fact(vid).map(|f| &f.ty), Some(ZirType::Array(_)));
+    if !ok {
+        return false;
+    }
+    if let Some(d) = zir.values.get(vid)
+        && let ValueOrigin::NodeOutput { node, .. } = d.origin
+        && let Some(n) = zir.nodes.get(node)
+    {
+        return !matches!(
+            n.kind,
+            NodeKind::Prim(
+                PrimOp::ArrayMake | PrimOp::ArrayPush | PrimOp::ArraySlice | PrimOp::ArrayConcat
+            )
+        );
+    }
+    true
 }
+
+#[cfg(test)]
+#[path = "ssa_flat_else_tests.rs"]
+mod tests;

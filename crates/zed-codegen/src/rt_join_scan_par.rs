@@ -339,7 +339,9 @@ unsafe fn blelloch_affine_tropical(
         } else {
             (y_lo.checked_add(TROPICAL_PROBE_M)?, y_hi)
         };
-        if a.abs() >= TROPICAL_SAFE_BOUND || b.abs() >= TROPICAL_SAFE_BOUND {
+        if a.unsigned_abs() >= TROPICAL_SAFE_BOUND.unsigned_abs()
+            || b.unsigned_abs() >= TROPICAL_SAFE_BOUND.unsigned_abs()
+        {
             return None;
         }
         ops.push((a, b));
