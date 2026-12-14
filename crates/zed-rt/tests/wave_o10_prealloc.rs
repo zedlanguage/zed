@@ -294,7 +294,7 @@ fn array_any_tag_mismatch_guards() -> TestRes {
         zed_rt_array_get, zed_rt_array_len, zed_rt_array_set_reuse, zed_rt_array_slice,
     };
     let mut ctx = RtContext::new(256);
-    let s = ctx.heap.alloc_str("not_an_array")?;
+    let s = ctx.heap.alloc_rope_str("not_an_array")?;
     // SAFETY: `ctx` is exclusively owned and `s` is a valid live heap string.
     unsafe {
         assert_eq!(zed_rt_array_len(&raw const ctx, s), -1);
