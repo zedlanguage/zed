@@ -287,14 +287,16 @@ pub(crate) fn emit_hoisted_flat_get<M: Module>(
     out_repr: ValRepr,
     slow_blk: Block,
 ) -> SsaVal {
-    if let Some(ok) = idx_ok {
-        guard_step(&mut fl.builder, ok, slow_blk);
+    if idx_ok.is_some() || !fl.mctx.ext.o15b.fast_loop_arrs.contains(&entry.ptr) {
+        if let Some(ok) = idx_ok {
+            guard_step(&mut fl.builder, ok, slow_blk);
+        }
+        let in_b = fl
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, idx_reg, entry.eff_len);
+        guard_step(&mut fl.builder, in_b, slow_blk);
     }
-    let in_b = fl
-        .builder
-        .ins()
-        .icmp(IntCC::UnsignedLessThan, idx_reg, entry.eff_len);
-    guard_step(&mut fl.builder, in_b, slow_blk);
     let tag_val = fl.builder.ins().iconst(types::I64, entry.want_tag as i64);
     emit_flat_get_load(&mut fl.builder, entry.ptr, idx_reg, tag_val, out_repr)
 }

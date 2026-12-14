@@ -12,8 +12,9 @@ use zed_syntax::ast::{AstArena, BinOp, CallArg, Expr, ExprId, UnaryOp};
 use zed_zir::ConstVal;
 
 use crate::StageLimits;
-use crate::eval_ops::{apply_binary, apply_unary, parse_float_const, parse_int_const};
+use crate::eval_ops::{parse_float_const, parse_int_const};
 use crate::eval_r1::{PureFnTable, const_val_mem_bytes};
+use crate::eval_r1_kernel::{eval_binary_metered, eval_unary_metered, synthetic_builtin_atoms};
 use crate::spec::SpecFallbackReason;
 use crate::spec::mask::{FnParamInfo, match_arg_param_slot, resolve_direct_fn};
 
@@ -49,6 +50,19 @@ impl SpecBudget {
             Err(SpecFallbackReason::MemoryLimitExceeded)
         } else {
             Ok(())
+        }
+    }
+
+    pub(crate) fn remaining_kernel_limits(&self) -> StageLimits {
+        let w = self.limits.work_limit.saturating_sub(self.work_used).max(1);
+        let m = self
+            .limits
+            .mem_limit_bytes
+            .saturating_sub(self.mem_used)
+            .max(64);
+        StageLimits {
+            work_limit: w,
+            mem_limit_bytes: m,
         }
     }
 }
@@ -143,14 +157,24 @@ fn apply_val_step(
     let top = vals.pop()?;
     match step {
         Step::Unary(op) => {
-            let out = apply_unary(op, top).ok()?;
+            let lim = budget.remaining_kernel_limits();
+            let out = eval_unary_metered(op, top, synthetic_builtin_atoms(), lim).ok()?;
             let res = budget.charge_bytes(const_val_mem_bytes(&out));
             vals.push(out);
             Some(res)
         }
         Step::Binary(op) => {
             let l = vals.pop()?;
-            let out = apply_binary(op, l, top, DEFAULT_POW_MAX_BITS).ok()?;
+            let lim = budget.remaining_kernel_limits();
+            let out = eval_binary_metered(
+                op,
+                l,
+                top,
+                synthetic_builtin_atoms(),
+                lim,
+                DEFAULT_POW_MAX_BITS,
+            )
+            .ok()?;
             let res = budget.charge_bytes(const_val_mem_bytes(&out));
             vals.push(out);
             Some(res)
@@ -308,186 +332,5 @@ fn enter_pure_call(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use zed_check::standard_prelude_with_collections;
-    use zed_resolve::resolve_unit;
-    use zed_span::{FileId, Span};
-    use zed_syntax::ast::{AstArena, Decl, UnaryOp};
-
-    fn build_bad_eval_exprs(
-        ast: &mut AstArena,
-        interner: &mut Interner,
-    ) -> (ExprId, ExprId, [ExprId; 8]) {
-        let sp = Span::synthetic();
-        let bad = interner.intern("not_a_num");
-        let e_str = ast.alloc_expr(Expr::String(interner.intern("\"abcdef0123456789\"")), sp);
-        let e_false = ast.alloc_expr(Expr::Bool(false), sp);
-        let e_unit = ast.alloc_expr(
-            Expr::If {
-                cond: e_false,
-                then_branch: e_str,
-                else_branch: None,
-            },
-            sp,
-        );
-        let bad_exprs = [
-            ExprId(9999),
-            ast.alloc_expr(Expr::Int(bad), sp),
-            ast.alloc_expr(Expr::Float(bad), sp),
-            ast.alloc_expr(Expr::String(zed_intern::SymId(9999)), sp),
-            ast.alloc_expr(Expr::Name(bad), sp),
-            ast.alloc_expr(
-                Expr::If {
-                    cond: e_str,
-                    then_branch: e_str,
-                    else_branch: None,
-                },
-                sp,
-            ),
-            ast.alloc_expr(
-                Expr::Binary {
-                    op: BinOp::And,
-                    lhs: e_str,
-                    rhs: e_str,
-                },
-                sp,
-            ),
-            ast.alloc_expr(
-                Expr::Unary {
-                    op: UnaryOp::Neg,
-                    operand: e_str,
-                },
-                sp,
-            ),
-        ];
-        (e_str, e_unit, bad_exprs)
-    }
-
-    #[test]
-    fn fail_closed_const_eval_edges_and_budget() {
-        let mut ast = AstArena::new();
-        let mut interner = Interner::new();
-        let prelude = standard_prelude_with_collections(&mut interner);
-        let (e_str, e_unit, bad_exprs) = build_bad_eval_exprs(&mut ast, &mut interner);
-        let resolved = resolve_unit(&ast, &[], &interner, &prelude);
-        let (pf, fbd, env) = (
-            PureFnTable::default(),
-            FastHashMap::default(),
-            FastHashMap::default(),
-        );
-        let ctx = ConstEvalCtx {
-            ast: &ast,
-            resolved: &resolved,
-            interner: &interner,
-            pure_fns: &pf,
-            fns: &[],
-            fn_by_def: &fbd,
-        };
-        let mut ok = true;
-        for eid in bad_exprs {
-            let mut b = SpecBudget::new(StageLimits::default());
-            ok &= eval_spec_expr(&ctx, &env, &mut b, eid) == SpecEval::Dynamic;
-        }
-        let mut b_u = SpecBudget::new(StageLimits::default());
-        ok &= eval_spec_expr(&ctx, &env, &mut b_u, e_unit) == SpecEval::Const(ConstVal::Unit);
-        let mut b_m = SpecBudget::new(StageLimits {
-            work_limit: 100,
-            mem_limit_bytes: 8,
-        });
-        ok &= eval_spec_expr(&ctx, &env, &mut b_m, e_str)
-            == SpecEval::LimitExceeded(SpecFallbackReason::MemoryLimitExceeded);
-        let mut b_w = SpecBudget::new(StageLimits {
-            work_limit: 0,
-            mem_limit_bytes: 1024,
-        });
-        ok &= eval_spec_expr(&ctx, &env, &mut b_w, e_str)
-            == SpecEval::LimitExceeded(SpecFallbackReason::WorkLimitExceeded);
-        let (mut work, mut vals, mut ov) = (Vec::new(), Vec::new(), Vec::new());
-        ok &= apply_val_step(Step::PopPureOverlay(0), &mut b_u, &mut work, &mut vals).is_none();
-        vals.push(ConstVal::Bool(true));
-        ok &= apply_val_step(Step::PopPureOverlay(0), &mut b_u, &mut work, &mut vals).is_none();
-        ok &= enter_pure_call_frame(&ctx, 0, vec![0], &mut ov, &mut work, &mut vals).is_none();
-        ok &= SpecEval::Dynamic != SpecEval::Const(ConstVal::Unit);
-        assert!(ok);
-    }
-
-    #[test]
-    fn enter_pure_call_fail_closed_edges() {
-        let mut interner = Interner::new();
-        let parsed = zed_syntax::parse_module(
-            FileId(0),
-            "f(x: int) -> int = x; g() -> int = f(1); ov(x: int) = x; ov(x: bool) = x; h() = ov;",
-            &mut interner,
-        );
-        let prelude = standard_prelude_with_collections(&mut interner);
-        let sym_x = interner.intern("x");
-        let sym_bad = interner.intern("bad");
-        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
-        let (d0, d1, d4) = (
-            parsed.top_decls[0],
-            parsed.top_decls[1],
-            parsed.top_decls[4],
-        );
-        let mut ok = false;
-        if let (
-            Some(f_def),
-            Some(Decl::Function { body: g_body, .. }),
-            Some(Decl::Function { body: h_body, .. }),
-        ) = (
-            resolved.decl_def(d0),
-            parsed.arena.decl(d1),
-            parsed.arena.decl(d4),
-        ) && let Some(Expr::Call { callee, .. }) = parsed.arena.expr(*g_body)
-        {
-            let mut pf = PureFnTable::default();
-            pf.funcs.insert(f_def, (d0, vec![], *g_body));
-            let empty_map = FastHashMap::default();
-            let mut work = Vec::new();
-            let ctx0 = ConstEvalCtx {
-                ast: &parsed.arena,
-                resolved: &resolved,
-                interner: &interner,
-                pure_fns: &pf,
-                fns: &[],
-                fn_by_def: &empty_map,
-            };
-            let mut b_ov = SpecBudget::new(StageLimits::default());
-            ok = eval_spec_expr(&ctx0, &FastHashMap::default(), &mut b_ov, *h_body)
-                == SpecEval::Dynamic;
-            ok &= enter_pure_call(&ctx0, ExprId(9999), ExprId(9999), &[], &mut work).is_none()
-                & enter_pure_call(&ctx0, *g_body, *callee, &[], &mut work).is_none();
-            let fns = [FnParamInfo {
-                def: f_def,
-                decl: d0,
-                body: *callee,
-                param_defs: vec![None],
-                param_names: vec![sym_x],
-            }];
-            let mut fbd = FastHashMap::default();
-            fbd.insert(f_def, 0);
-            let ctx1 = ConstEvalCtx {
-                fns: &fns,
-                fn_by_def: &fbd,
-                ..ctx0
-            };
-            let sp = Span::synthetic();
-            let bad_lbl = [CallArg {
-                label: Some(sym_bad),
-                value: Some(*callee),
-                span: sp,
-            }];
-            let pun = [CallArg {
-                label: Some(sym_x),
-                value: None,
-                span: sp,
-            }];
-            ok &= enter_pure_call(&ctx1, *g_body, *callee, &[], &mut work).is_none();
-            ok &= enter_pure_call(&ctx1, *g_body, *callee, &bad_lbl, &mut work).is_none();
-            ok &= enter_pure_call(&ctx1, *g_body, *callee, &pun, &mut work).is_none();
-            let (mut ov, mut vals) = (Vec::new(), vec![ConstVal::Bool(false)]);
-            ok &= enter_pure_call_frame(&ctx1, 0, vec![0], &mut ov, &mut work, &mut vals).is_some();
-        }
-        assert!(ok);
-    }
-}
+#[path = "const_eval_tests.rs"]
+mod tests;

@@ -1,0 +1,258 @@
+//! Pre-retirement parity suite 23: Strings, UTF-8 multi-byte / emoji / combining-mark widths, zero-copy
+//! `Bytes` slices & `SmallBytes` boundary (`<= 14` vs `> 14` bytes), lossless codec roundtrip
+//! `decode(encode(v)) == v`, and `#badEncoding` / `#parseError` negative controls.
+
+/// Decoded variable-length unsigned integer plus next byte offset.
+struct VarintDecoded { value: int, next_pos: int }
+
+/// Structured header record for lossless binary codec round-trip testing.
+struct FrameHeader { version: int, flags: int, payload_len: int }
+
+/// Decodes UTF-8 codepoints from raw bytes, returning `#badEncoding` on invalid lead bytes, overlong
+/// encodings, truncated sequences, surrogates (`U+D800..U+DFFF`), or `> U+10FFFF`.
+utf8_decode_codepoints(bs: [int]) -> [int] | #badEncoding {
+  st = loop {
+    initial .pos = 0;
+    initial .cps: [int] = [];
+    initial .bad = false;
+    while pos < bs.len && !bad;
+    b0 = bs[pos] else #outOfBounds -> -1;
+    if b0 < 0 || b0 > 255 {
+      bad' = true;
+    } else if b0 < 128 {
+      cps' = cps.push(b0);
+      pos' = pos + 1;
+    } else if b0 >= 194 && b0 <= 223 {
+      b1 = bs[pos + 1] else #outOfBounds -> -1;
+      if b1 < 128 || b1 > 191 {
+        bad' = true;
+      } else {
+        cps' = cps.push((b0 - 192) * 64 + (b1 - 128));
+        pos' = pos + 2;
+      };
+    } else if b0 >= 224 && b0 <= 239 {
+      b1 = bs[pos + 1] else #outOfBounds -> -1;
+      b2 = bs[pos + 2] else #outOfBounds -> -1;
+      if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 {
+        bad' = true;
+      } else {
+        cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
+        if cp < 2048 || cp >= 55296 && cp <= 57343 {
+          bad' = true;
+        } else {
+          cps' = cps.push(cp);
+          pos' = pos + 3;
+        };
+      };
+    } else if b0 >= 240 && b0 <= 244 {
+      b1 = bs[pos + 1] else #outOfBounds -> -1;
+      b2 = bs[pos + 2] else #outOfBounds -> -1;
+      b3 = bs[pos + 3] else #outOfBounds -> -1;
+      if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 {
+        bad' = true;
+      } else {
+        cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+        if cp < 65536 || cp > 1114111 {
+          bad' = true;
+        } else {
+          cps' = cps.push(cp);
+          pos' = pos + 4;
+        };
+      };
+    } else {
+      bad' = true;
+    };
+  };
+  if st.bad { #badEncoding } else { st.cps }
+}
+
+/// Terminal display width of [cp]: 0 for combining marks (`U+0300..U+036F`), 2 for CJK (`U+4E00..U+9FFF`) and
+/// emoji (`U+1F300..U+1FAFF`), 1 otherwise.
+local codepoint_display_width(cp: int) -> int {
+  if cp >= 768 && cp <= 879 { 0 } else if cp >= 19968 && cp <= 40959 || cp >= 127744 && cp <= 129791 {
+    2
+  } else { 1 }
+}
+
+/// Computes total display width across decoded codepoints [cps].
+local display_width(cps: [int]) -> int = loop i {
+  initial .w = 0;
+  while i < cps.len;
+  cp = cps[i] else #outOfBounds -> 0;
+  w' = w + codepoint_display_width(cp);
+}.w;
+
+/// Counts grapheme clusters, merging combining marks `U+0300..U+036F` into their base.
+local grapheme_count(cps: [int]) -> int = loop i {
+  initial .cnt = 0;
+  while i < cps.len;
+  cp = cps[i] else #outOfBounds -> 0;
+  is_comb = cp >= 768 && cp <= 879;
+  cnt' = if is_comb && i > 0 then cnt else cnt + 1;
+}.cnt;
+
+/// Unsigned LEB128 varint encoder.
+encode_varint(n: int) -> [int] {
+  if n == 0 { [0] } else {
+    loop {
+      initial .rem = n;
+      initial .out: [int] = [];
+      while rem > 0;
+      low = rem mod 128;
+      nxt = rem div 128;
+      byte = if nxt > 0 then low + 128 else low;
+      out' = out.push(byte);
+      rem' = nxt;
+    }.out
+  }
+}
+
+/// Unsigned LEB128 varint decoder; returns `#parseError` on truncation or overflow.
+decode_varint(bs: [int], start: int) -> VarintDecoded | #parseError {
+  if start < 0 || start >= bs.len { #parseError } else {
+    st = loop {
+      initial .pos = start;
+      initial .val = 0;
+      initial .mult = 1;
+      initial .done = false;
+      initial .bad = false;
+      initial .steps = 0;
+      while !done && !bad;
+      if pos >= bs.len || steps >= 8 {
+        bad' = true;
+      } else {
+        b = bs[pos] else #outOfBounds -> -1;
+        if b < 0 || b > 255 {
+          bad' = true;
+        } else {
+          val' = val + b mod 128 * mult;
+          pos' = pos + 1;
+          steps' = steps + 1;
+          if b < 128 {
+            done' = true;
+          } else {
+            mult' = mult * 128;
+          };
+        };
+      };
+    };
+    if st.bad { #parseError } else { VarintDecoded(value: st.val, next_pos: st.pos) }
+  }
+}
+
+/// Appends all bytes of [src] onto [dst].
+local append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  b = src[i] else #outOfBounds -> 0;
+  out' = out.push(b);
+}.out;
+
+/// Encodes a [FrameHeader] as a varint byte stream.
+encode_header(h: FrameHeader) -> [int] {
+  b1 = append_bytes([], encode_varint(h.version));
+  b2 = append_bytes(b1, encode_varint(h.flags));
+  append_bytes(b2, encode_varint(h.payload_len))
+}
+
+/// Decodes a [FrameHeader], returning `#parseError` on truncation or trailing garbage.
+decode_header(bs: [int]) -> FrameHeader | #parseError {
+  d1 = decode_varint(bs, 0);
+  d2 = decode_varint(bs, d1.next_pos);
+  d3 = decode_varint(bs, d2.next_pos);
+  if d3.next_pos != bs.len { #parseError } else {
+    FrameHeader(version: d1.value, flags: d2.value, payload_len: d3.value)
+  }
+}
+
+/// Parses an unsigned ASCII decimal integer strictly (`#parseError` on empty or non-digits).
+parse_ascii_uint(s: Utf8String) -> int | #parseError {
+  bs = s.bytes();
+  if bs.len == 0 { #parseError } else {
+    st = loop i {
+      initial .acc = 0;
+      initial .bad = false;
+      while i < bs.len && !bad;
+      b = bs[i] else #outOfBounds -> -1;
+      if b < 48 || b > 57 {
+        bad' = true;
+      } else {
+        acc' = acc * 10 + (b - 48);
+      };
+    };
+    if st.bad { #parseError } else { st.acc }
+  }
+}
+
+/// Verifies UTF-8 multi-byte, combining-mark, CJK, and emoji widths plus `#badEncoding` controls.
+test_utf8_multibyte_combining_emoji_and_bad_encoding() -> bool {
+  // 'e' (0x65) + combining acute U+0301 + CJK U+4E2D + Rocket emoji U+1F680.
+  valid_bytes = [101, 204, 129, 228, 184, 173, 240, 159, 154, 128];
+  cps = utf8_decode_codepoints(valid_bytes) else #badEncoding -> [];
+  bad_overlong = utf8_decode_codepoints([192, 128]) else #badEncoding -> [-1];
+  bad_surrogate = utf8_decode_codepoints([237, 160, 128]) else #badEncoding -> [-1];
+  bad_trunc = utf8_decode_codepoints([228, 184]) else #badEncoding -> [-1];
+  cps.len == 4
+    && grapheme_count(cps) == 3
+    && display_width(cps) == 5
+    && bad_overlong == [-1]
+    && bad_surrogate == [-1]
+    && bad_trunc == [-1]
+}
+
+/// Verifies zero-copy `Bytes` slices across the `SmallBytes` `<= 14` vs `> 14` boundary.
+test_small_bytes_boundary_and_zero_copy_slices() -> bool {
+  b14 = "0123456789abcd".bytes();
+  b15 = "0123456789abcde".bytes();
+  b24 = "0123456789abcdefghijklmn".bytes();
+  sub15 = b15.slice(0, 14);
+  sub24 = b24.slice(0, 14);
+  eq_ok = loop i {
+    initial .ok = true;
+    while i < 14;
+    x = b14[i] else #outOfBounds -> -1;
+    y = sub15[i] else #outOfBounds -> -2;
+    z = sub24[i] else #outOfBounds -> -3;
+    ok' = ok && x == y && y == z;
+  }.ok;
+  tail = b24.slice(12, 20);
+  b14.len == 14
+    && b15.len == 15
+    && b24.len == 24
+    && eq_ok
+    && tail.len == 8
+    && (tail[0] else #outOfBounds -> -1) == 99
+    && (tail[7] else #outOfBounds -> -1) == 106
+}
+
+/// Verifies lossless codec roundtrip `decode(encode(v)) == v` and `#parseError` controls.
+test_lossless_codec_roundtrip_and_parse_error_controls() -> bool {
+  cases = [
+    FrameHeader(version: 0, flags: 0, payload_len: 0),
+    FrameHeader(version: 1, flags: 127, payload_len: 128),
+    FrameHeader(version: 2, flags: 16383, payload_len: 16384),
+    FrameHeader(version: 7, flags: 255, payload_len: 1048576),
+  ];
+  passed = loop i {
+    initial .cnt = 0;
+    while i < cases.len;
+    h = cases[i] else #outOfBounds -> FrameHeader(version: 0, flags: 0, payload_len: 0);
+    dec = decode_header(encode_header(h))
+      else #parseError -> FrameHeader(version: -1, flags: -1, payload_len: -1);
+    ok = dec.version == h.version && dec.flags == h.flags && dec.payload_len == h.payload_len;
+    cnt' = if ok then cnt + 1 else cnt;
+  }.cnt;
+  trunc_err = decode_header([1, 2, 128])
+    else #parseError -> FrameHeader(version: -9, flags: 0, payload_len: 0);
+  trail_err = decode_header([1, 2, 3, 4])
+    else #parseError -> FrameHeader(version: -8, flags: 0, payload_len: 0);
+  good_num = parse_ascii_uint("42095") else #parseError -> -1;
+  bad_empty = parse_ascii_uint("") else #parseError -> -2;
+  bad_alpha = parse_ascii_uint("12a4") else #parseError -> -3;
+  passed == cases.len
+    && trunc_err.version == -9
+    && trail_err.version == -8
+    && good_num == 42095
+    && bad_empty == -2
+    && bad_alpha == -3
+}

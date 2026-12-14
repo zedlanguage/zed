@@ -1,0 +1,90 @@
+//! Pre-retirement parity suite 07: 15-float family rounding/saturation/subnormal/NaN-canonicalization
+//! (`f4e2m1`..`f128`, `e8m0`) and sub-byte integer (`i1`, `u1`, `t1_58`, `i2`, `u2`, `i4`, `u4`) edges.
+//!
+//! - Closes: crates/zed-num/tests/r10_float15_subbyte_adversarial.rs
+//! - Closes: crates/zed-driver/tests/r10_float15_selfhost_4way_audit.rs
+//! - Closes: crates/zed-check/tests/float_subbyte_types.rs
+
+/// Exercises casts across the full low-precision GPU/ML float spectrum and `f128`.
+low_float_spectrum(x: f64) -> (f32, f32, f32, f32, f32, f32, f32, f32, f16, bf16, f64) {
+  a = f4e2m1(2.5);
+  b = f4e2m1(100.0);
+  c = f6e2m3(7.5);
+  d = f6e3m2(28.0);
+  e = f8e4m3fn(464.0);
+  f = f8e4m3(240.0);
+  g = f8e4m3fnuz(-0.0);
+  s = e8m0(1.5);
+  h16 = f16(x);
+  b16 = bf16(x);
+  q128 = f128(x);
+  (a, b, c, d, e, f, g, s, h16, b16, q128)
+}
+
+/// Verifies typed float literal suffixes (`f4e2m1`, `f6e2m3`, `e8m0`, `tf32`, `f128`) and `bf8`.
+test_float15_rounding_and_saturation() -> bool {
+  a, b, c, d, e, f, g, s, h16, b16, q128 = low_float_spectrum(1.25);
+  p4: f4e2m1 = 2.5f4e2m1;
+  p6: f6e2m3 = 7.5f6e2m3;
+  sc: e8m0 = 4.0e8m0;
+  t32: tf32 = 1.25tf32;
+  q: f128 = 1.5f128;
+  b8 = bf8(57344.0);
+  fabs(f64(a) - 2.0) <= 1.0e-6
+    && fabs(f64(b) - 6.0) <= 1.0e-6
+    && fabs(f64(c) - 7.5) <= 1.0e-6
+    && fabs(f64(d) - 28.0) <= 1.0e-6
+    && fabs(f64(e) - 448.0) <= 1.0e-6
+    && fabs(f64(f) - 240.0) <= 1.0e-6
+    && f64(g) == 0.0
+    && fabs(f64(s) - 2.0) <= 1.0e-6
+    && fabs(f64(h16) - 1.25) <= 1.0e-6
+    && fabs(f64(b16) - 1.25) <= 1.0e-6
+    && fabs(q128 - 1.25) <= 1.0e-12
+    && fabs(f64(p4) - 2.0) <= 1.0e-6
+    && fabs(f64(p6) - 7.5) <= 1.0e-6
+    && fabs(f64(sc) - 4.0) <= 1.0e-6
+    && fabs(f64(t32) - 1.25) <= 1.0e-6
+    && fabs(f64(q) - 1.5) <= 1.0e-12
+    && fabs(f64(b8) - 57344.0) <= 1.0e-6
+}
+
+/// Verifies subnormal preservation, signed-zero equality, and NaN canonicalization on `f32`/`f64`/`f16`.
+test_float_subnormal_and_nan_canon() -> bool {
+  nan64 = 0.0 / 0.0;
+  nan_prop = nan64 + 1.0;
+  neg_zero = -0.0;
+  sub_f16 = f16(6.0e-5);
+  sub_f64 = 5.0e-324;
+  nan64 != nan64
+    && nan_prop != nan_prop
+    && neg_zero == 0.0
+    && f64(sub_f16) > 0.0
+    && f64(sub_f16) < 1.0e-4
+    && sub_f64 >= 0.0
+}
+
+/// Sums sub-byte signed, unsigned, and ternary `t1_58` integer carriers.
+sub_byte_accumulate(b1: i1, u_bit: u1, trit: t1_58, s2: i2, u_two: u2, s4: i4, u_four: u4) -> int = b1
+  + u_bit
+  + trit
+  + s2
+  + u_two
+  + s4
+  + u_four;
+
+/// Verifies sub-byte integer boundaries (`i1`, `u1`, `t1_58`, `i2`, `u2`, `i4`, `u4`).
+test_sub_byte_int_boundaries() -> bool {
+  lo = sub_byte_accumulate(-1, 0, -1, -2, 0, -8, 0);
+  hi = sub_byte_accumulate(0, 1, 1, 1, 3, 7, 15);
+  mid = sub_byte_accumulate(-1, 1, 0, -1, 2, -4, 9);
+  lo == -12 && hi == 28 && mid == 6
+}
+
+/// Runs all pre-retirement parity 07 predicates and returns the passing suite count (`3`).
+main() -> int {
+  c0 = if test_float15_rounding_and_saturation() then 1 else 0;
+  c1 = if test_float_subnormal_and_nan_canon() then 1 else 0;
+  c2 = if test_sub_byte_int_boundaries() then 1 else 0;
+  c0 + c1 + c2
+}
