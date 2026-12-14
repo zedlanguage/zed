@@ -271,21 +271,20 @@ local encode_numeric_ctx(ctx: NumericSiteCtx) -> (
     initial .next_id = 0;
     while i < ctx.param_names.len;
     sym = ctx.param_names[i] else #outOfBounds -> SymId(raw: 0);
-    vid = VarId(id: next_id);
-    vids' = vids.set(sym.raw, vid);
-    next_id' = next_id + 1;
-    cs' = match ctx.param_intervals[i] {
-      #outOfBounds -> cs,
-      #none -> cs,
+    (vids', next_id', cs') = match ctx.param_intervals[i] {
+      #outOfBounds -> (vids, next_id, cs),
+      #none -> (vids, next_id, cs),
       iv -> {
+        vid = VarId(id: next_id);
         c1 = match iv_lo(iv) {
           #none -> cs,
           b -> match bound_as_finite(b) { #none -> cs, lo -> cs.push(utvpi_lower(vid, lo)) },
         };
-        match iv_hi(iv) {
+        c2 = match iv_hi(iv) {
           #none -> c1,
           b -> match bound_as_finite(b) { #none -> c1, hi -> c1.push(utvpi_upper(vid, hi)) },
-        }
+        };
+        (vids.set(sym.raw, vid), next_id + 1, c2)
       },
     };
   };

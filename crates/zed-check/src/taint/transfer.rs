@@ -15,7 +15,6 @@ use crate::effects::{EffectTable, is_builtin_or_unresolved_callee};
 
 use super::lattice::{TaintLabelId, TaintLattice, TaintSet};
 use super::param_mask::{OuterCaptures, ParamMask};
-
 /// Abstract taint state propagated bottom-up over live expressions with exact
 /// growable parameter masks and unbounded multi-owner outer captures (`R6-R9-U4`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -95,7 +94,6 @@ impl TaintVal {
         self
     }
 }
-
 /// Extracted annotation flags on a declaration (`@taint`, `@secret`, `@sanitizer`, `@cryptosafe`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct DeclTaintAnnots {
@@ -104,7 +102,6 @@ pub(super) struct DeclTaintAnnots {
     pub(super) is_cryptosafe: bool,
     pub(super) is_foreign_source: bool,
 }
-
 /// Extracts `@taint(...)`, `@secret`, `@sanitizer`, `@cryptosafe`, and non-pure
 /// `@foreign` annotations from a declaration.
 pub(super) fn extract_decl_taint_annots(
@@ -137,7 +134,6 @@ pub(super) fn extract_decl_taint_annots(
     out.is_foreign_source = has_foreign && !has_pure;
     out
 }
-
 /// Iteratively extracts an explicit `with taint(...)` or `with secret()` facet
 /// from an AST type expression (`None` if unannotated, `Some(CLEAN)` if `taint(#clean)`).
 pub(super) fn extract_ast_type_taint(
@@ -254,45 +250,49 @@ pub(crate) fn direct_external_source_taint(
         return TaintSet::CLEAN;
     };
     let untrusted = TaintSet::UNTRUSTED;
+    const EXT_FIELDS: &str =
+        "stdin args env files stdout stderr net http tcp udp socket process ipc";
+    const EXT_FACETS: &str = "files args env stdin dir bytes net http process socket";
+    const EXT_CALLS: &str = "readFile readBytes readFileBytes readLine readDir getEnv envVar \
+        connect listen storeRead storeGet recv recvFrom accept read readAll readStdin \
+        httpGet httpRequest fetch spawn exec runCommand";
+    const EXT_METHODS: &str =
+        "recv recvFrom read readAll readLine readBytes accept get request fetch stdout stderr";
+    let in_list = |list: &str, sym: SymId| {
+        interner
+            .resolve(sym)
+            .is_some_and(|n| list.split_ascii_whitespace().any(|k| k == n))
+    };
     match expr {
         Expr::Field { field, .. } | Expr::SafeField { field, .. } => {
-            if matches!(
-                interner.resolve(*field),
-                Some("stdin" | "args" | "env" | "files" | "stdout" | "stderr")
-            ) && effects.expr_reads_external(eid)
-            {
+            if in_list(EXT_FIELDS, *field) && effects.expr_reads_external(eid) {
                 return untrusted;
             }
         }
         Expr::ReadFacet { facet, .. } => {
-            if matches!(
-                interner.resolve(*facet),
-                Some("files" | "args" | "env" | "stdin" | "dir" | "bytes")
-            ) && effects.expr_reads_external(eid)
-            {
+            if in_list(EXT_FACETS, *facet) && effects.expr_reads_external(eid) {
                 return untrusted;
             }
         }
         Expr::Call { callee, .. } => {
             if let Some(Expr::Name(sym)) = ast.expr(*callee)
                 && is_builtin_or_unresolved_callee(resolved, *callee)
-                && matches!(
-                    interner.resolve(*sym),
-                    Some(
-                        "readFile"
-                            | "readBytes"
-                            | "readFileBytes"
-                            | "readLine"
-                            | "readDir"
-                            | "getEnv"
-                            | "envVar"
-                            | "connect"
-                            | "listen"
-                            | "storeRead"
-                            | "storeGet"
-                    )
-                )
+                && in_list(EXT_CALLS, *sym)
             {
+                return untrusted;
+            }
+        }
+        Expr::MethodCall {
+            receiver, method, ..
+        }
+        | Expr::MutMethodCall {
+            receiver, method, ..
+        } => {
+            let recv_is_port = matches!(
+                resolved.expr_resolution(*receiver),
+                Some(Resolution::Single(d)) if port_defs.contains(d)
+            );
+            if (effects.expr_reads_external(eid) || recv_is_port) && in_list(EXT_METHODS, *method) {
                 return untrusted;
             }
         }

@@ -234,11 +234,12 @@ fn solve_numeric_site_with_min_vars(
     let mut div_sources: FastHashMap<SymId, (SymId, i64)> = FastHashMap::default();
 
     for (i, &sym) in ctx.param_names.iter().enumerate() {
+        let Some(iv) = ctx.param_intervals.get(i).and_then(|o| o.as_ref()) else {
+            continue;
+        };
         let vid = VarId(var_ids.len() as u32);
         var_ids.insert(sym, vid);
-        if let Some(iv) = ctx.param_intervals.get(i).and_then(|o| o.as_ref()) {
-            push_interval_bounds(vid, iv, &mut constraints);
-        }
+        push_interval_bounds(vid, iv, &mut constraints);
     }
     for (sym, expr) in ctx.local_defs {
         let next_id = VarId(var_ids.len() as u32);

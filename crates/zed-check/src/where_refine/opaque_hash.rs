@@ -15,7 +15,6 @@ use super::predicate::{WhereBinOp, WhereExpr, WhereUnaryOp};
 
 const DOMAIN_OPAQUE_ATOM: &str = "zed.where.opaque.v1";
 const MAX_OUTER_BITS: u64 = 4096;
-
 /// Computes the alpha-normalized BLAKE3 [`OpaqueAtomId`] of `expr` in one
 /// iterative pass (strictly invariant to renaming `binder`, `SymId` numbering,
 /// and `TypeArena` allocation order).
@@ -154,7 +153,6 @@ fn hash_where_compound<'a>(
         _ => {}
     }
 }
-
 /// Derives conservative outer integer domain bounds for nonlinear predicates
 /// via exact HC4 hull consistency (`design/04-02 §1.2.2, §3.4`), e.g.
 /// `x * x < 100` -> `int[-9..=9]`, `x * x <= 100` -> `int[-10..=10]`.
@@ -225,7 +223,6 @@ fn is_binder_square(expr: &WhereExpr, binder: SymId) -> bool {
                 && matches!(b.as_ref(), WhereExpr::Var(s) if *s == binder)
     )
 }
-
 /// Exact integer floor square root `floor(sqrt(n))` for `0 <= n` with `n.bit_len() <= 4096`.
 fn int_isqrt_floor(n: &Int) -> Int {
     if *n <= Int::zero() {
@@ -381,7 +378,6 @@ fn step_ast_pred_in(
         _ => None,
     }
 }
-
 /// Checks extra refinements on call arguments (including label-punned args) and
 /// struct constructor fields, propagating refined return/struct provenance onto `call_id`.
 pub(crate) fn check_call_and_ctor_refinements(
@@ -391,12 +387,6 @@ pub(crate) fn check_call_and_ctor_refinements(
     arg_tys: &[TypeId],
 ) {
     use zed_syntax::ast::Expr;
-    let Some(callee_def) = env.selected_calls.get(call_id.0).copied() else {
-        return;
-    };
-    if let Some(ret_ex) = env.fn_ret_refined.get(&callee_def).cloned() {
-        env.expr_refined.insert(call_id, ret_ex);
-    }
     let Some(expr) = inputs.ast.expr(call_id) else {
         return;
     };
@@ -407,6 +397,17 @@ pub(crate) fn check_call_and_ctor_refinements(
         }
         _ => return,
     };
+    for a in call_args {
+        if let Some(v) = a.value {
+            super::check_refined_fn_value_escape(env, inputs, v, a.span, None);
+        }
+    }
+    let Some(callee_def) = env.selected_calls.get(call_id.0).copied() else {
+        return;
+    };
+    if let Some(ret_ex) = env.fn_ret_refined.get(&callee_def).cloned() {
+        env.expr_refined.insert(call_id, ret_ex);
+    }
     if env.struct_defs.contains_key(&callee_def) {
         super::opaque::check_ctor_refinements(env, inputs, call_id, callee_def, call_args, arg_tys);
         return;

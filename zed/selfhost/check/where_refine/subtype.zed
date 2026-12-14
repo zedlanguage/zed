@@ -1,6 +1,8 @@
 //! Refined subtyping, disjointness, coverage, and non-blocking repair menu synthesis.
 //!
 //! Mirrors: crates/zed-check/src/where_refine/subtype.rs
+//!
+//! Mirrors: crates/zed-check/src/where_refine/container.rs
 
 import check.where_refine.normalize_cmp.{RefinedType, refined_is_provably_empty};
 

@@ -394,6 +394,7 @@ pub(super) fn check_extra_refinement_src(
     let spans = (span, ann_span);
     check_rat_measure_extra(env, inputs, expected, actual.as_ref(), val_expr, spans);
     check_where_and_fields_extra(env, inputs, expected, actual.as_ref(), val_expr, spans);
+    super::check_container_extra(env, inputs, expected, actual.as_ref(), val_expr, spans);
 }
 
 fn check_where_and_fields_extra(
@@ -476,7 +477,12 @@ fn check_rat_measure_extra(
     }
 }
 
-fn push_unproved_extra(env: &mut TypeEnv, span: Span, ann_span: Option<Span>, msg: &str) {
+pub(super) fn push_unproved_extra(
+    env: &mut TypeEnv,
+    span: Span,
+    ann_span: Option<Span>,
+    msg: &str,
+) {
     let mut diag = DiagDoc::error(E_WHERE_REFINEMENT_UNPROVED, span, msg);
     if let Some(sp) = ann_span {
         diag.labels.push(Label::secondary(
