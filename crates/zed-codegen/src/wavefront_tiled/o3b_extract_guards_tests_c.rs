@@ -385,7 +385,7 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
     assert!(extract_wavefront_2d_families(&m_r999, &opt2).is_empty());
 }
 
-fn wf_plan(s: Span, wf: Option<(Vec<i64>, Vec<Vec<i32>>)>, intr: &Interner) -> ThetaLoopPlan {
+fn wf_plan(s: Span, wf: Option<(Vec<i64>, Vec<Vec<i64>>)>, intr: &Interner) -> ThetaLoopPlan {
     let base = ThetaLoopPlan::new(
         ThetaLoopKind::GenLoop,
         Vec::new(),
