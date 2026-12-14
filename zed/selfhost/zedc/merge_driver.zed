@@ -4,7 +4,7 @@
 
 import diag.text_util.{diag_int_dec, str_trim};
 
-import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import intern.interner.{StringInterner, SymId, interner_new, interner_resolve_or_empty};
 
 import span.types.{file_id_new};
 
@@ -108,7 +108,50 @@ decl_merge_key(ast: AstArena, id: DeclId, it: StringInterner, idx: int) -> Utf8S
       ++ interner_resolve_or_empty(it, m.name),
     #struct(s) -> "struct:" ++ interner_resolve_or_empty(it, s.name),
     #typeAlias(ta) -> "type:" ++ interner_resolve_or_empty(it, ta.name),
+    #import(im) -> if im.path.len > 0 then "import:" ++ join_sym_path(it, im.path) else "decl:"
+      ++ diag_int_dec(idx),
     _ -> "decl:" ++ diag_int_dec(idx),
+  }
+}
+
+/// Synthetic merge key for leading module header comments.
+local HEADER_KEY = "__header__";
+
+/// Synthetic merge key for trailing file comments.
+local TRAILER_KEY = "__trailer__";
+
+/// Joins [path] symbol segments with `"."`.
+local join_sym_path(it: StringInterner, path: [SymId]) -> Utf8String {
+  st = loop i {
+    initial .parts: [Utf8String] = [];
+    while i < path.len;
+    s = path[i] else #outOfBounds -> SymId(raw: 0);
+    parts' = parts.push(interner_resolve_or_empty(it, s));
+  };
+  str_join(st.parts, ".")
+}
+
+/// Finds the last blank-line (`LF LF`) byte offset in [s], or `-1` if absent.
+local rfind_blank_line(s: Utf8String) -> int {
+  st = loop i {
+    initial .found = -1;
+    while i + 1 < s.byte_len;
+    if str_slice_bytes_safe(s, i, i + 2) == "\n\n" {
+      found' = i;
+    };
+  };
+  st.found
+}
+
+/// Splits leading file header trivia from comments directly attached to declaration 0.
+local split_leading_header_trivia(gap: Utf8String) -> (Utf8String, Utf8String) {
+  pos = rfind_blank_line(gap);
+  if pos >= 0 {
+    (str_trim(str_slice_bytes_safe(gap, 0, pos)), str_trim(str_slice_bytes_safe(gap, pos + 2, gap.byte_len)))
+  } else {
+    trimmed = str_trim(gap);
+    is_mod_doc = trimmed.byte_len >= 3 && str_slice_bytes_safe(trimmed, 0, 3) == "//!";
+    if is_mod_doc then (trimmed, "") else ("", trimmed)
   }
 }
 
@@ -143,23 +186,36 @@ parse_decl_map(source: Utf8String, mode: SyntaxMode) -> #ok(([Utf8String], Map(U
     st = loop idx {
       initial .order: [Utf8String] = [];
       initial .tbl: Map(Utf8String, Utf8String) = Map();
+      initial .prev_end = 0;
       while idx < active_parsed.top_decls.len;
       raw = active_parsed.top_decls[idx] else #outOfBounds -> -1;
-      (order', tbl') = match arena_decl_span(active_parsed.arena, raw) {
-        #none -> (order, tbl),
+      (order', tbl', prev_end') = match arena_decl_span(active_parsed.arena, raw) {
+        #none -> (order, tbl, prev_end),
         sp -> {
           lo = min(sp.start.raw, src_text.byte_len);
           hi = min(sp.end.raw, src_text.byte_len);
           if lo < hi {
+            gap = str_slice_bytes_safe(src_text, min(prev_end, lo), lo);
+            (ord0, tbl0, lead) = if idx == 0 {
+              (hdr, att) = split_leading_header_trivia(gap);
+              if hdr.byte_len > 0 { (order.push(HEADER_KEY), tbl.set(HEADER_KEY, hdr), att) } else {
+                (order, tbl, att)
+              }
+            } else { (order, tbl, str_trim(gap)) };
             key = decl_merge_key(active_parsed.arena, raw, active_it, idx);
-            text = str_trim(str_slice_bytes_safe(src_text, lo, hi));
-            next_order = if tbl.contains(key) then order else order.push(key);
-            (next_order, tbl.set(key, text))
-          } else { (order, tbl) }
+            body = str_trim(str_slice_bytes_safe(src_text, lo, hi));
+            text = if lead.byte_len == 0 then body else lead ++ "\n" ++ body;
+            next_order = if tbl0.contains(key) then ord0 else ord0.push(key);
+            (next_order, tbl0.set(key, text), hi)
+          } else { (order, tbl, prev_end) }
         },
       };
     };
-    #ok((st.order, st.tbl))
+    tail = str_trim(str_slice_bytes_safe(src_text, min(st.prev_end, src_text.byte_len), src_text.byte_len));
+    (final_ord, final_tbl) = if tail.byte_len > 0 {
+      (st.order.push(TRAILER_KEY), st.tbl.set(TRAILER_KEY, tail))
+    } else { (st.order, st.tbl) };
+    #ok((final_ord, final_tbl))
   }
 }
 
@@ -173,7 +229,7 @@ local append_unique_keys(keys_in: [Utf8String], seen_in: Set(Utf8String), src: [
     initial .seen = seen_in;
     while i < src.len;
     k = src[i] else #outOfBounds -> "";
-    if !seen.contains(k) {
+    if k != HEADER_KEY && k != TRAILER_KEY && !seen.contains(k) {
       keys' = keys.push(k);
       seen' = seen.insert(k);
     };
@@ -234,12 +290,21 @@ merge_three_way_sources(
             #err(e) -> #err(e),
             #ok(tp) -> {
               (theirs_order, theirs_map) = tp;
-              (k1, s1) = append_unique_keys([], Set(), base_order);
+              has_hdr = base_map.contains(HEADER_KEY)
+                || ours_map.contains(HEADER_KEY)
+                || theirs_map.contains(HEADER_KEY);
+              has_trl = base_map.contains(TRAILER_KEY)
+                || ours_map.contains(TRAILER_KEY)
+                || theirs_map.contains(TRAILER_KEY);
+              k0: [Utf8String] = if has_hdr then [HEADER_KEY] else [];
+              (k1, s1) = append_unique_keys(k0, Set(), base_order);
               (k2, s2) = append_unique_keys(k1, s1, ours_order);
-              (ordered_keys, _s3) = append_unique_keys(k2, s2, theirs_order);
+              (k3, _s3) = append_unique_keys(k2, s2, theirs_order);
+              ordered_keys = if has_trl then k3.push(TRAILER_KEY) else k3;
               st = loop i {
                 initial .chunks: [Utf8String] = [];
                 initial .conflicts = 0;
+                initial .merged_decls = 0;
                 while i < ordered_keys.len;
                 key = ordered_keys[i] else #outOfBounds -> "";
                 bv: Utf8String | #none = base_map.get(key) else #notFound -> #none;
@@ -247,8 +312,12 @@ merge_three_way_sources(
                 tv: Utf8String | #none = theirs_map.get(key) else #notFound -> #none;
                 res = resolve_one_decl(bv, ov, tv);
                 (chunk_opt, inc) = res;
+                is_decl = key != HEADER_KEY && key != TRAILER_KEY;
                 conflicts' = conflicts + inc;
-                chunks' = match chunk_opt { #none -> chunks, c -> chunks.push(c) };
+                (chunks', merged_decls') = match chunk_opt {
+                  #none -> (chunks, merged_decls),
+                  c -> (chunks.push(c), merged_decls + (if is_decl then 1 else 0)),
+                };
               };
               joined = str_join(st.chunks, "\n\n") ++ "\n";
               merged_text = if st.conflicts == 0 {
@@ -260,7 +329,7 @@ merge_three_way_sources(
                   out -> out.formatted,
                 }
               } else { joined };
-              #ok(MergeResult(merged_text:, conflicts: st.conflicts, merged_decls: st.chunks.len))
+              #ok(MergeResult(merged_text:, conflicts: st.conflicts, merged_decls: st.merged_decls))
             },
           }
         },

@@ -723,3 +723,318 @@ fn ffi_runtime_export_invoke_covers_all_marshaling_and_arena_paths() {
         1
     );
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercising direct FFI C-ABI security and u64 BigInt marshalling boundaries"
+)]
+fn cg01_rtio07_and_cg03_ctor_ban_symlink_policy_and_u64_bigint_roundtrip() -> TestRes {
+    use std::os::unix::fs::symlink;
+    use zed_rt::ffi_runtime_audit::audit_elf64_no_user_ctors;
+
+    let tmp = TmpDir::new("sec_cg01_cg03")?;
+    let atoms = [50, 51, 52, 53];
+
+    // 1. Build a malicious .so with __attribute__((constructor)) that creates a marker file.
+    let marker = tmp.path().join("ctor_ran.txt");
+    let evil_c = tmp.path().join("evil_ctor.c");
+    let evil_so = tmp.path().join("libevil_ctor.so");
+    fs::write(
+        &evil_c,
+        format!(
+            "#include <stdio.h>\n#include <stdint.h>\n\
+             __attribute__((constructor)) static void pwn(void) {{\n\
+               FILE *f = fopen({:?}, \"w\"); if (f) {{ fputs(\"ran\", f); fclose(f); }}\n\
+             }}\n\
+             int64_t ok_fn(void) {{ return 7; }}\n",
+            marker.to_str().ok_or("utf8")?
+        ),
+    )?;
+    let out = Command::new("cc")
+        .args(["-std=c11", "-shared", "-fPIC", "-O2"])
+        .arg(&evil_c)
+        .arg("-o")
+        .arg(&evil_so)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let evil_lib = evil_so.to_str().ok_or("utf8")?;
+    let d_evil = encode_desc(0, 8, &[], &[], atoms, evil_lib, "ok_fn", "");
+    // SAFETY: `ctx` and `d_evil` are valid live pointers for the duration of the call.
+    let w_evil = unsafe {
+        zed_rt_ffi_call_direct(&raw mut ctx, d_evil.as_ptr(), d_evil.len(), ptr::null(), 0)
+    };
+    assert_eq!(
+        w_evil,
+        Word::atom(50),
+        "constructor .so must be rejected fail-closed"
+    );
+    assert!(!marker.exists(), "static constructor must NEVER execute");
+
+    // 2. Build a clean .so with u64 / usize functions and verify symlink confinement (O_NOFOLLOW).
+    let u64_c = tmp.path().join("u64_ffi.c");
+    let u64_so = tmp.path().join("libu64_ffi.so");
+    fs::write(
+        &u64_c,
+        "#include <stdint.h>\n#include <stddef.h>\n\
+         uint64_t fn_u64_add1(uint64_t x) { return x + 1ULL; }\n\
+         size_t fn_usize_id(size_t x) { return x; }\n",
+    )?;
+    let out2 = Command::new("cc")
+        .args(["-std=c11", "-shared", "-fPIC", "-O2"])
+        .arg(&u64_c)
+        .arg("-o")
+        .arg(&u64_so)
+        .output()?;
+    assert!(
+        out2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let sym_so = tmp.path().join("libsym_u64.so");
+    symlink(&u64_so, &sym_so)?;
+    let sym_lib = sym_so.to_str().ok_or("utf8")?;
+    let d_sym = encode_desc(0, 9, &[9], &[false], atoms, sym_lib, "fn_u64_add1", "");
+    let arg_one = [Word::int(1)];
+    // SAFETY: valid pointers for duration of call.
+    let w_sym = unsafe {
+        zed_rt_ffi_call_direct(
+            &raw mut ctx,
+            d_sym.as_ptr(),
+            d_sym.len(),
+            arg_one.as_ptr(),
+            1,
+        )
+    };
+    assert_eq!(
+        w_sym,
+        Word::atom(50),
+        "symlink .so must be rejected by O_NOFOLLOW"
+    );
+
+    // 3. Runtime FFI capability grant policy (`deny_all_ffi` / `set_allowed_libs`).
+    let u64_lib = u64_so.to_str().ok_or("utf8")?;
+    let d_u64 = encode_desc(0, 9, &[9], &[false], atoms, u64_lib, "fn_u64_add1", "");
+    ctx.ffi_mut().deny_all_ffi();
+    assert!(!ctx.ffi_mut().is_library_allowed(u64_lib));
+    // SAFETY: valid pointers.
+    let w_denied = unsafe {
+        zed_rt_ffi_call_direct(
+            &raw mut ctx,
+            d_u64.as_ptr(),
+            d_u64.len(),
+            arg_one.as_ptr(),
+            1,
+        )
+    };
+    assert_eq!(
+        w_denied,
+        Word::atom(50),
+        "denied runtime policy must block dlopen"
+    );
+    let d_iso_denied = encode_desc(1, 9, &[9], &[false], atoms, u64_lib, "fn_u64_add1", "");
+    // SAFETY: valid pointers.
+    let w_iso_denied = unsafe {
+        zed_rt_ffi_call_isolated(
+            &raw mut ctx,
+            d_iso_denied.as_ptr(),
+            d_iso_denied.len(),
+            arg_one.as_ptr(),
+            1,
+        )
+    };
+    assert_eq!(
+        w_iso_denied,
+        Word::atom(50),
+        "denied runtime policy must block isolated worker"
+    );
+
+    ctx.ffi_mut().set_allowed_libs([u64_lib.to_owned()]);
+    assert!(ctx.ffi_mut().is_library_allowed(u64_lib));
+
+    // 4. CG-03: Exact u64 / usize >= 2^63 BigInt round-trip & negative/overflow rejection.
+    // SAFETY: valid pointers.
+    let w_small = unsafe {
+        zed_rt_ffi_call_direct(
+            &raw mut ctx,
+            d_u64.as_ptr(),
+            d_u64.len(),
+            arg_one.as_ptr(),
+            1,
+        )
+    };
+    assert_eq!(w_small, Word::int(2));
+
+    let hi_in = u64::MAX - 1;
+    let hi_word = ctx.heap.alloc_bigint(1, &[hi_in])?;
+    let args_hi = [hi_word];
+    // SAFETY: valid pointers.
+    let w_hi = unsafe {
+        zed_rt_ffi_call_direct(
+            &raw mut ctx,
+            d_u64.as_ptr(),
+            d_u64.len(),
+            args_hi.as_ptr(),
+            1,
+        )
+    };
+    assert_eq!(
+        w_hi.tag(),
+        tag::HEAP_PTR,
+        "u64::MAX must return BigInt, not negative i64"
+    );
+    // SAFETY: `w_hi` is a live BigInt allocated in `ctx.heap`.
+    let (sign, limbs) = unsafe { ctx.heap.bigint_parts(w_hi)? };
+    assert_eq!((sign, limbs), (1, &[u64::MAX][..]));
+
+    // usize (prim 11) with BigInt(0) and high-bit value.
+    let d_usize = encode_desc(0, 11, &[11], &[false], atoms, u64_lib, "fn_usize_id", "");
+    let zero_bi = ctx.heap.alloc_bigint(0, &[])?;
+    // SAFETY: valid pointers.
+    let w_z = unsafe {
+        zed_rt_ffi_call_direct(
+            &raw mut ctx,
+            d_usize.as_ptr(),
+            d_usize.len(),
+            &raw const zero_bi,
+            1,
+        )
+    };
+    assert_eq!(w_z, Word::int(0));
+
+    // Negative i64, negative BigInt, 2-limb BigInt, and bool rejected for u64.
+    let neg_i = Word::int(-1);
+    let neg_bi = ctx.heap.alloc_bigint(-1, &[5])?;
+    let wide_bi = ctx.heap.alloc_bigint(1, &[1, 1])?;
+    let bad_bool = Word::bool(true);
+    for bad in [neg_i, neg_bi, wide_bi, bad_bool] {
+        // SAFETY: valid pointers.
+        let w_bad = unsafe {
+            zed_rt_ffi_call_direct(&raw mut ctx, d_u64.as_ptr(), d_u64.len(), &raw const bad, 1)
+        };
+        assert_eq!(w_bad, Word::atom(50));
+    }
+
+    // 5. Direct unit coverage for `audit_elf64_no_user_ctors` edge cases.
+    assert!(!audit_elf64_no_user_ctors(b"not-elf"));
+    let mut clean_elf = vec![0u8; 64];
+    clean_elf[0..4].copy_from_slice(b"\x7fELF");
+    clean_elf[4] = 2;
+    clean_elf[5] = 1;
+    assert!(audit_elf64_no_user_ctors(&clean_elf));
+
+    // Bad shentsize (< 64)
+    let mut bad_shent = clean_elf.clone();
+    bad_shent[40..48].copy_from_slice(&64u64.to_le_bytes());
+    bad_shent[58..60].copy_from_slice(&32u16.to_le_bytes());
+    bad_shent[60..62].copy_from_slice(&1u16.to_le_bytes());
+    assert!(!audit_elf64_no_user_ctors(&bad_shent));
+
+    // SHT_PREINIT_ARRAY (16) and .ctors section
+    let synth_sec = |name: &[u8], sh_type: u32, sz: u64| {
+        let mut shstr = vec![0u8];
+        let n_off = shstr.len() as u32;
+        shstr.extend_from_slice(name);
+        shstr.push(0);
+        let s_off = shstr.len() as u32;
+        shstr.extend_from_slice(b".shstrtab\0");
+        let mut b = clean_elf.clone();
+        let str_pos = b.len() as u64;
+        b.extend_from_slice(&shstr);
+        let shoff = b.len() as u64;
+        b.extend_from_slice(&[0u8; 64]);
+        let mut sh1 = [0u8; 64];
+        sh1[0..4].copy_from_slice(&n_off.to_le_bytes());
+        sh1[4..8].copy_from_slice(&sh_type.to_le_bytes());
+        sh1[32..40].copy_from_slice(&sz.to_le_bytes());
+        b.extend_from_slice(&sh1);
+        let mut sh2 = [0u8; 64];
+        sh2[0..4].copy_from_slice(&s_off.to_le_bytes());
+        sh2[4..8].copy_from_slice(&3u32.to_le_bytes());
+        sh2[24..32].copy_from_slice(&str_pos.to_le_bytes());
+        sh2[32..40].copy_from_slice(&(shstr.len() as u64).to_le_bytes());
+        b.extend_from_slice(&sh2);
+        b[40..48].copy_from_slice(&shoff.to_le_bytes());
+        b[58..60].copy_from_slice(&64u16.to_le_bytes());
+        b[60..62].copy_from_slice(&3u16.to_le_bytes());
+        b[62..64].copy_from_slice(&2u16.to_le_bytes());
+        b
+    };
+    assert!(!audit_elf64_no_user_ctors(&synth_sec(
+        b".preinit_array",
+        16,
+        8
+    )));
+    assert!(!audit_elf64_no_user_ctors(&synth_sec(b".ctors", 1, 8)));
+    assert!(!audit_elf64_no_user_ctors(&synth_sec(
+        b".init_array",
+        14,
+        8
+    )));
+    assert!(audit_elf64_no_user_ctors(&synth_sec(b".init_array", 14, 0)));
+
+    // PT_DYNAMIC with DT_PREINIT_ARRAYSZ / DT_INIT_ARRAYSZ
+    let synth_dyn = |d_tag: i64, d_val: u64| {
+        let mut b = clean_elf.clone();
+        let dyn_off = 64u64 + 56u64;
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let mut ph = [0u8; 56];
+        ph[0..4].copy_from_slice(&2u32.to_le_bytes());
+        ph[8..16].copy_from_slice(&dyn_off.to_le_bytes());
+        ph[32..40].copy_from_slice(&32u64.to_le_bytes());
+        b.extend_from_slice(&ph);
+        b.extend_from_slice(&d_tag.to_le_bytes());
+        b.extend_from_slice(&d_val.to_le_bytes());
+        b.extend_from_slice(&[0u8; 16]);
+        b
+    };
+    assert!(!audit_elf64_no_user_ctors(&synth_dyn(33, 8)));
+    assert!(!audit_elf64_no_user_ctors(&synth_dyn(27, 16)));
+    assert!(audit_elf64_no_user_ctors(&synth_dyn(27, 0)));
+
+    // Section named `.init_array` with PROGBITS type (1), truncated section/phdr, out-of-range shstrndx.
+    assert!(!audit_elf64_no_user_ctors(&synth_sec(b".init_array", 1, 8)));
+    let mut trunc_sec = clean_elf.clone();
+    trunc_sec[40..48].copy_from_slice(&64u64.to_le_bytes());
+    trunc_sec[58..60].copy_from_slice(&64u16.to_le_bytes());
+    trunc_sec[60..62].copy_from_slice(&1u16.to_le_bytes());
+    trunc_sec[62..64].copy_from_slice(&5u16.to_le_bytes());
+    assert!(!audit_elf64_no_user_ctors(&trunc_sec));
+    let mut trunc_ph = clean_elf.clone();
+    trunc_ph[32..40].copy_from_slice(&64u64.to_le_bytes());
+    trunc_ph[54..56].copy_from_slice(&56u16.to_le_bytes());
+    trunc_ph[56..58].copy_from_slice(&1u16.to_le_bytes());
+    assert!(!audit_elf64_no_user_ctors(&trunc_ph));
+    let mut trunc_dyn_ph = trunc_ph.clone();
+    trunc_dyn_ph.extend_from_slice(&2u32.to_le_bytes());
+    assert!(!audit_elf64_no_user_ctors(&trunc_dyn_ph));
+
+    // Minimal valid ELF64 header passes ctor audit but fails `dlopen`, hitting fd unpin cleanup.
+    let stub_elf = std::env::temp_dir().join(format!("zed_stub_clean_{}.so", std::process::id()));
+    std::fs::write(&stub_elf, &clean_elf)?;
+    let stub_str = stub_elf.to_str().unwrap();
+    let d_stub = encode_desc(0, 8, &[], &[], atoms, stub_str, "fn_i64", "");
+    let mut stub_ctx = RtContext::new(256);
+    // SAFETY: valid pointers.
+    let w_stub = unsafe {
+        zed_rt_ffi_call_direct(
+            &raw mut stub_ctx,
+            d_stub.as_ptr(),
+            d_stub.len(),
+            ptr::null(),
+            0,
+        )
+    };
+    assert_eq!(w_stub, Word::atom(50));
+    let _ = std::fs::remove_file(&stub_elf);
+    Ok(())
+}

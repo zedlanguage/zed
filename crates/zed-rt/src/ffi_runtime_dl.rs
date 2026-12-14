@@ -3,9 +3,11 @@
 //! and C-ABI export invocation helpers (`R7-03a/foreign-call`, `R7-03a/dag-export`).
 
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::os::fd::AsRawFd;
 use std::ptr;
 
 use crate::ffi_arena::{FfiArenaLimits, encode_dag_arena};
+use crate::ffi_runtime_audit::open_and_audit_library;
 use crate::ffi_runtime_desc::candidate_library_paths;
 use crate::owned::OwnedWord;
 use crate::stack::{DEFAULT_STACK_LIMIT, RtContext};
@@ -39,13 +41,26 @@ pub(crate) struct DynLibHandle {
 }
 
 impl DynLibHandle {
-    pub(crate) fn open(library: &str) -> Option<Self> {
+    pub(crate) fn open_checked(library: &str, enforce_ctor_ban: bool) -> Option<Self> {
         for cand in candidate_library_paths(library) {
-            let Ok(cstr) = CString::new(cand.as_str()) else {
+            let (_guarded_file, target) = if cand.contains('/') {
+                let Some(file) = open_and_audit_library(&cand, enforce_ctor_ban) else {
+                    continue;
+                };
+                let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+                (Some(file), fd_path)
+            } else {
+                (None, cand)
+            };
+            let Ok(cstr) = CString::new(target.as_str()) else {
                 continue;
             };
-            #[expect(unsafe_code, reason = "loading native shared library via POSIX dlopen")]
-            // SAFETY: `cstr` is a valid NUL-terminated library path or soname.
+            #[expect(
+                unsafe_code,
+                reason = "loading audited shared library via POSIX dlopen"
+            )]
+            // SAFETY: `cstr` is a valid NUL-terminated audited fd path (kept alive by
+            // `_guarded_file` across `dlopen`) or a system soname.
             let raw = unsafe { dlopen(cstr.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
             if !raw.is_null() {
                 return Some(Self { raw });

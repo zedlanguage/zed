@@ -1,16 +1,10 @@
 //! Zero-external-dependency Anti-Cheating Formal Verification Baseline Gate for
 //! `verify/lean/ZedVerify.lean` and `verify/lean/baseline.lock`.
 //!
-//! Enforces fail-closed invariants:
-//! 1. Strips Lean 4 `--` line comments, nested `/- ... -/` block comments, and
-//!    string literals (failing closed on unterminated comments or strings).
-//! 2. Bans every proof-bypass construct (`sorry`, `admit`, `axiom`, `unsafe`,
-//!    `@[implemented_by`, `@[extern`, `partial def`, `opaque`, `native_decide`,
-//!    `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
-//! 3. Verifies every `#print axioms <name>` guard matches a real theorem and
-//!    no `#guard_msgs` block approves `sorryAx`/`Lean.ofReduceBool`/`Lean.trustCompiler`.
-//! 4. Locks deterministic SHA-256 digests of canonical theorem signatures,
-//!    critical definitions, and axiom guards against `verify/lean/baseline.lock`.
+//! Enforces fail-closed invariants: strips `--` / nested `/- -/` comments, char/string
+//! literals, bans proof-bypass constructs (`sorry`, `admit`, `axiom`, `unsafe`,
+//! `@[implemented_by`, `@[extern`, `partial def`, `opaque`, `native_decide`, `sorryAx`),
+//! checks `#print axioms` / `#guard_msgs`, and locks SHA-256 digests against `baseline.lock`.
 
 #![forbid(unsafe_code)]
 
@@ -20,37 +14,25 @@ use std::path::Path;
 
 use crate::lean_gate_sha256::sha256_hex;
 
-/// Relative path to the Lean 4 formal verification artifact.
 pub(crate) const LEAN_VERIFY_REL: &str = "verify/lean/ZedVerify.lean";
-
-/// Relative path to the committed anti-cheating baseline lockfile.
 pub(crate) const LEAN_LOCK_REL: &str = "verify/lean/baseline.lock";
 
 /// One forbidden proof-bypass token detected outside comments and string literals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ForbiddenHit {
-    /// 1-based line number in the Lean source.
     pub(crate) line: usize,
-    /// Forbidden construct label.
     pub(crate) construct: &'static str,
 }
 
 /// Extracted deterministic formal-verification baseline snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LeanBaseline {
-    /// Number of canonical `theorem` declarations extracted.
     pub(crate) theorem_count: usize,
-    /// Number of `#print axioms <name>` guards verified.
     pub(crate) axiom_guard_count: usize,
-    /// Number of critical definitions (`def`, `inductive`, `structure`, `abbrev`, `class`).
     pub(crate) definition_count: usize,
-    /// SHA-256 digest over sorted canonical `theorem <name> : <sig>` lines.
     pub(crate) theorems_sha256: String,
-    /// SHA-256 digest over sorted canonical critical definitions.
     pub(crate) definitions_sha256: String,
-    /// SHA-256 digest over sorted `#print axioms <name>` guards.
     pub(crate) axiom_guards_sha256: String,
-    /// Combined SHA-256 over the three section digests and counts.
     pub(crate) combined_sha256: String,
 }
 
@@ -59,9 +41,7 @@ pub(crate) struct LeanBaseline {
 pub(crate) fn strip_lean_comments_and_strings(src: &str) -> Result<String, String> {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut in_str = false;
+    let (mut i, mut depth, mut in_str, mut prev_ident) = (0usize, 0usize, false, false);
     while i < bytes.len() {
         if in_str {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
@@ -69,12 +49,11 @@ pub(crate) fn strip_lean_comments_and_strings(src: &str) -> Result<String, Strin
                     out.push('\n');
                 }
                 i += 2;
-            } else if bytes[i] == b'"' {
-                in_str = false;
-                out.push(' ');
-                i += 1;
             } else {
-                if bytes[i] == b'\n' {
+                if bytes[i] == b'"' {
+                    in_str = false;
+                    out.push(' ');
+                } else if bytes[i] == b'\n' {
                     out.push('\n');
                 }
                 i += 1;
@@ -97,16 +76,27 @@ pub(crate) fn strip_lean_comments_and_strings(src: &str) -> Result<String, Strin
             }
         } else if bytes.get(i..i + 2) == Some(b"/-") {
             depth = 1;
+            prev_ident = false;
             i += 2;
         } else if bytes.get(i..i + 2) == Some(b"--") {
+            prev_ident = false;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+        } else if !prev_ident
+            && bytes[i] == b'\''
+            && let Some(ni) = try_skip_lean_char_lit(src, i)
+        {
+            out.push(' ');
+            prev_ident = false;
+            i = ni;
         } else if bytes[i] == b'"' {
             in_str = true;
+            prev_ident = false;
             i += 1;
         } else {
             let ch = src[i..].chars().next().unwrap_or(' ');
+            prev_ident = ch.is_ascii() && is_ident_byte(ch as u8);
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -120,10 +110,30 @@ pub(crate) fn strip_lean_comments_and_strings(src: &str) -> Result<String, Strin
     Ok(out)
 }
 
+fn try_skip_lean_char_lit(src: &str, i: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    if b.get(i + 1) == Some(&b'\\') {
+        let mut j = i + 2;
+        if b.get(j).copied().is_none_or(|c| c == b'\n') {
+            return None;
+        }
+        j += 1;
+        while j < b.len() && j <= i + 10 && b[j] != b'\'' && b[j] != b'\n' {
+            j += 1;
+        }
+        return (b.get(j) == Some(&b'\'')).then_some(j + 1);
+    }
+    let ch = src.get(i + 1..)?.chars().next()?;
+    if ch == '\n' || ch == '\'' {
+        return None;
+    }
+    let end = i + 1 + ch.len_utf8();
+    (b.get(end) == Some(&b'\'')).then_some(end + 1)
+}
+
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'\''
 }
-
 fn is_qualified_ident_byte(b: u8) -> bool {
     is_ident_byte(b) || b == b'.'
 }
@@ -242,18 +252,18 @@ fn follows_partial_def(stripped: &str, bytes: &[u8], mut j: usize) -> bool {
 }
 
 fn classify_forbidden_token(tok: &str) -> Option<&'static str> {
-    match tok {
-        "sorry" => Some("sorry"),
-        "admit" => Some("admit"),
-        "axiom" => Some("axiom"),
-        "unsafe" => Some("unsafe"),
-        "opaque" => Some("opaque"),
-        "native_decide" => Some("native_decide"),
-        "sorryAx" => Some("sorryAx"),
-        "Lean.ofReduceBool" => Some("Lean.ofReduceBool"),
-        "Lean.trustCompiler" => Some("Lean.trustCompiler"),
-        _ => None,
-    }
+    const FORBIDDEN: &[&str] = &[
+        "sorry",
+        "admit",
+        "axiom",
+        "unsafe",
+        "opaque",
+        "native_decide",
+        "sorryAx",
+        "Lean.ofReduceBool",
+        "Lean.trustCompiler",
+    ];
+    FORBIDDEN.iter().copied().find(|&k| k == tok)
 }
 
 fn check_guard_msgs_axioms(raw: &str) -> Result<(), String> {
@@ -359,14 +369,16 @@ fn is_critical_def_line(body: &str) -> bool {
 
 fn is_top_level_boundary(t: &str) -> bool {
     let b = strip_visibility_prefix(t);
-    is_critical_def_line(b)
-        || b.starts_with("theorem ")
-        || b.starts_with("lemma ")
-        || b.starts_with("namespace ")
-        || b.starts_with("end ")
-        || b.starts_with("section ")
-        || b.starts_with("#print ")
-        || b.starts_with("#guard_msgs")
+    const PREFS: &[&str] = &[
+        "theorem ",
+        "lemma ",
+        "namespace ",
+        "end ",
+        "section ",
+        "#print ",
+        "#guard_msgs",
+    ];
+    is_critical_def_line(b) || PREFS.iter().any(|p| b.starts_with(p))
 }
 
 /// Computes the full anti-cheating baseline snapshot from raw Lean 4 source,
@@ -402,7 +414,8 @@ pub(crate) fn compute_lean_baseline(src: &str) -> Result<LeanBaseline, String> {
     let definitions_sha256 = sha256_hex(def_blob.as_bytes());
     let axiom_guards_sha256 = sha256_hex(grd_blob.as_bytes());
     let combined_src = format!(
-        "v1\ntheorems={}\naxioms={}\ndefs={}\n{theorems_sha256}\n{definitions_sha256}\n{axiom_guards_sha256}\n",
+        "v1\ntheorems={}\naxioms={}\ndefs={}\n{theorems_sha256}\n\
+         {definitions_sha256}\n{axiom_guards_sha256}\n",
         theorems.len(),
         guards.len(),
         defs.len(),
@@ -445,14 +458,15 @@ pub(crate) fn format_baseline_lock(b: &LeanBaseline) -> String {
     )
 }
 
-/// Verifies `src` against the committed `lock_text`, failing closed on any tamper,
-/// forbidden bypass construct, weakened theorem signature, or removed `#print axioms` guard.
+/// Verifies `src` against `lock_text`, failing closed on tamper or removed guards.
 pub(crate) fn verify_lean_baseline(src: &str, lock_text: &str) -> Result<LeanBaseline, String> {
     let actual = compute_lean_baseline(src)?;
     let expected = format_baseline_lock(&actual);
     if lock_text.trim() != expected.trim() {
         return Err(format!(
-            "Lean baseline mismatch against `{LEAN_LOCK_REL}`:\n  actual theorems={} axioms={} defs={} combined={}\n  run `cargo run -p xtask -- update-lean-baseline` after auditing proof changes",
+            "Lean baseline mismatch against `{LEAN_LOCK_REL}`:\n  actual theorems={} axioms={} \
+             defs={} combined={}\n  run `cargo run -p xtask -- update-lean-baseline` \
+             after auditing proof changes",
             actual.theorem_count,
             actual.axiom_guard_count,
             actual.definition_count,

@@ -95,6 +95,7 @@ pub mod ffi_arena;
 pub mod ffi_handle;
 pub mod ffi_isolate;
 pub mod ffi_runtime;
+pub mod ffi_runtime_audit;
 pub mod ffi_runtime_desc;
 pub mod ffi_runtime_dl;
 pub mod flat_vec;

@@ -189,7 +189,7 @@ fn seed_tainted_values(
 ) {
     for (fid, fdef) in module.funcs.iter_enumerated() {
         if let Some(reg) = module.regions.get(fdef.body) {
-            if seeds.func_guarded[fid.index()] {
+            if seeds.func_guarded[fid.index()] || module.foreign_import_of(fid).is_some() {
                 mark_slice(&reg.results, UNTRACKED_BIT, masks, work);
             } else {
                 for &rvid in &reg.results {

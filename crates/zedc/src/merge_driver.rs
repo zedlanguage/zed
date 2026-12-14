@@ -94,18 +94,33 @@ pub(crate) fn merge_three_way_sources(
 
     let mut ordered_keys = Vec::new();
     let mut seen: FxHashSet<String> = FxHashSet::default();
+    let has_hdr = base_map.contains_key(HEADER_KEY)
+        || ours_map.contains_key(HEADER_KEY)
+        || theirs_map.contains_key(HEADER_KEY);
+    let has_trl = base_map.contains_key(TRAILER_KEY)
+        || ours_map.contains_key(TRAILER_KEY)
+        || theirs_map.contains_key(TRAILER_KEY);
+    if has_hdr && seen.insert(HEADER_KEY.to_owned()) {
+        ordered_keys.push(HEADER_KEY.to_owned());
+    }
     for key in base_order.into_iter().chain(ours_order).chain(theirs_order) {
-        if seen.insert(key.clone()) {
+        if key != HEADER_KEY && key != TRAILER_KEY && seen.insert(key.clone()) {
             ordered_keys.push(key);
         }
+    }
+    if has_trl && seen.insert(TRAILER_KEY.to_owned()) {
+        ordered_keys.push(TRAILER_KEY.to_owned());
     }
 
     let mut chunks = Vec::with_capacity(ordered_keys.len());
     let mut conflicts = 0usize;
+    let mut merged_decls = 0usize;
     for key in &ordered_keys {
         let b = base_map.get(key).map(String::as_str);
         let o = ours_map.get(key).map(String::as_str);
         let t = theirs_map.get(key).map(String::as_str);
+        let is_decl = key != HEADER_KEY && key != TRAILER_KEY;
+        let prev_len = chunks.len();
         match (b, o, t) {
             (_, Some(ov), Some(tv)) if ov == tv => chunks.push(ov.to_owned()),
             (Some(bv), Some(ov), Some(tv)) if ov == bv => chunks.push(tv.to_owned()),
@@ -126,6 +141,9 @@ pub(crate) fn merge_three_way_sources(
                 chunks.push(format_conflict(ov, tv));
             }
         }
+        if is_decl && chunks.len() > prev_len {
+            merged_decls += 1;
+        }
     }
     let joined = format!("{}\n", chunks.join("\n\n"));
     let merged_text = if conflicts == 0 {
@@ -137,7 +155,7 @@ pub(crate) fn merge_three_way_sources(
     Ok(MergeResult {
         merged_text,
         conflicts,
-        merged_decls: chunks.len(),
+        merged_decls,
     })
 }
 
@@ -159,8 +177,10 @@ fn parse_decl_map(
     }
     // Canonicalize before declaration slicing so pure formatting/whitespace
     // noise never triggers spurious 3-way merge conflicts.
-    let canonical = format_source_canonical_with_mode(FileId(0), source, mode)
-        .map_or_else(|_| source.to_owned(), |fmt| fmt.formatted);
+    let canonical = match format_source_canonical_with_mode(FileId(0), source, mode) {
+        Ok(fmt) => fmt.formatted,
+        Err(_) => source.to_owned(),
+    };
     let mut canon_interner = Interner::new();
     let canon_parsed =
         zed_syntax::parse_module_with_mode(FileId(0), &canonical, &mut canon_interner, mode);
@@ -169,8 +189,9 @@ fn parse_decl_map(
     } else {
         (source, parsed, interner)
     };
-    let mut order = Vec::with_capacity(active_parsed.top_decls.len());
+    let mut order = Vec::with_capacity(active_parsed.top_decls.len() + 2);
     let mut map: FxHashMap<String, String> = FxHashMap::default();
+    let mut prev_end = 0usize;
     for (idx, &raw) in active_parsed.top_decls.iter().enumerate() {
         let Some(sp) = active_parsed.arena.decl_span(raw) else {
             continue;
@@ -180,14 +201,52 @@ fn parse_decl_map(
         if lo >= hi {
             continue;
         }
+        let gap = &src_text[prev_end.min(lo)..lo];
+        let lead = if idx == 0 {
+            let (hdr, attached) = split_leading_header_trivia(gap);
+            if !hdr.is_empty() {
+                order.push(HEADER_KEY.to_owned());
+                map.insert(HEADER_KEY.to_owned(), hdr.to_owned());
+            }
+            attached
+        } else {
+            gap.trim()
+        };
         let key = decl_merge_key(&active_parsed.arena, raw, &active_interner, idx);
-        let text = src_text[lo..hi].trim().to_owned();
+        let body = src_text[lo..hi].trim();
+        let text = if lead.is_empty() {
+            body.to_owned()
+        } else {
+            format!("{lead}\n{body}")
+        };
         if !map.contains_key(&key) {
             order.push(key.clone());
         }
         map.insert(key, text);
+        prev_end = hi;
+    }
+    let tail = src_text[prev_end.min(src_text.len())..].trim();
+    if !tail.is_empty() {
+        order.push(TRAILER_KEY.to_owned());
+        map.insert(TRAILER_KEY.to_owned(), tail.to_owned());
     }
     Ok((order, map))
+}
+
+const HEADER_KEY: &str = "__header__";
+const TRAILER_KEY: &str = "__trailer__";
+
+fn split_leading_header_trivia(gap: &str) -> (&str, &str) {
+    if let Some(pos) = gap.rfind("\n\n") {
+        (gap[..pos].trim(), gap[pos + 2..].trim())
+    } else {
+        let trimmed = gap.trim();
+        if trimmed.starts_with("//!") {
+            (trimmed, "")
+        } else {
+            ("", trimmed)
+        }
+    }
 }
 
 fn decl_merge_key(ast: &AstArena, mut id: DeclId, interner: &Interner, idx: usize) -> String {
@@ -203,6 +262,84 @@ fn decl_merge_key(ast: &AstArena, mut id: DeclId, interner: &Interner, idx: usiz
         ),
         Some(Decl::Struct { name, .. }) => format!("struct:{}", interner.resolve_or_empty(*name)),
         Some(Decl::TypeAlias { name, .. }) => format!("type:{}", interner.resolve_or_empty(*name)),
+        Some(Decl::Import { path, .. }) if !path.is_empty() => {
+            let joined = path
+                .iter()
+                .map(|s| interner.resolve_or_empty(*s))
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("import:{joined}")
+        }
         _ => format!("decl:{idx}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_header_doc_comments_trailing_comments_and_keys_imports_by_path() {
+        let base = concat!(
+            "//! Module header.\n\n",
+            "/// Docs for a.\na(x: int) -> int = x + 1;\n\n",
+            "/// Docs for b.\nb(x: int) -> int = x + 2;\n\n",
+            "// trailing note\n",
+        );
+        let ours = concat!(
+            "//! Module header.\n\nimport foo.bar;\n\n",
+            "/// Updated docs for a.\na(x: int) -> int = x + 1;\n\n",
+            "/// Docs for b.\nb(x: int) -> int = x + 2;\n\n",
+            "// trailing note\n",
+        );
+        let theirs = concat!(
+            "//! Module header.\n\nimport baz.qux;\n\n",
+            "/// Docs for a.\na(x: int) -> int = x + 1;\n\n",
+            "/// Docs for b.\nb(x: int) -> int = x + 20;\n\n",
+            "// trailing note\n",
+        );
+        let res = merge_three_way_sources(base, ours, theirs, SyntaxMode::DotAssign).unwrap();
+        assert_eq!(res.conflicts, 0);
+        assert_eq!(res.merged_decls, 4);
+        assert!(res.merged_text.contains("//! Module header."));
+        assert!(res.merged_text.contains("/// Updated docs for a."));
+        assert!(res.merged_text.contains("/// Docs for b."));
+        assert!(res.merged_text.contains("import foo.bar;"));
+        assert!(res.merged_text.contains("import baz.qux;"));
+        assert!(res.merged_text.contains("// trailing note"));
+    }
+
+    #[test]
+    fn conflicting_doc_comment_or_header_fails_closed() {
+        let base = "//! Header v0\n\n/// Old doc\nf(x: int) -> int = x;\n";
+        let ours = "//! Header v1-ours\n\n/// Ours doc\nf(x: int) -> int = x;\n";
+        let theirs = "//! Header v1-theirs\n\n/// Theirs doc\nf(x: int) -> int = x;\n";
+        let res = merge_three_way_sources(base, ours, theirs, SyntaxMode::DotAssign).unwrap();
+        assert_eq!(res.conflicts, 2);
+        assert!(res.merged_text.contains("<<<<<<< ours"));
+        assert!(res.merged_text.contains("Ours doc"));
+        assert!(res.merged_text.contains("Theirs doc"));
+    }
+
+    #[test]
+    fn merges_methods_single_header_and_cli_driver() {
+        let base = "//! Direct header
+struct Pt { x: int }
+Pt.get(self) -> int = self.x;
+";
+        let ours = "//! Direct header
+struct Pt { x: int }
+Pt.get(self) -> int = self.x + 1;
+";
+        let theirs = "//! Direct header
+struct Pt { x: int }
+Pt.get(self) -> int = self.x;
+type Num = int;
+";
+        let res = merge_three_way_sources(base, ours, theirs, SyntaxMode::DotAssign).unwrap();
+        assert_eq!(res.conflicts, 0);
+        assert!(res.merged_text.contains("//! Direct header"));
+        assert!(res.merged_text.contains("self.x + 1"));
+        assert!(res.merged_text.contains("type Num = int;"));
     }
 }

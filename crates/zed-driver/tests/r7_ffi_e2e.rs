@@ -424,11 +424,11 @@ iso_abrt: (x: i64) -> i64 | #signal | #exit | #lost;
 iso_exit: (x: i64) -> i64 | #signal | #exit | #lost;
 
 main() -> int = {{
-    local a = iso_mul(6, 7) else #signal -> -1 else #exit -> -2 else #lost -> -3;
-    local b = iso_segv(1) else #signal -> 100 else #exit -> -2 else #lost -> -3;
-    local c = iso_abrt(1) else #signal -> 200 else #exit -> -2 else #lost -> -3;
-    local d = iso_exit(7) else #signal -> -1 else #exit -> 300 else #lost -> -3;
-    local e = iso_mul(3, 5) else #signal -> -1 else #exit -> -2 else #lost -> -3;
+    local a = iso_mul(6, 7) else #signal -> -1, #exit -> -2, #lost -> -3;
+    local b = iso_segv(1) else #signal -> 100, #exit -> -2, #lost -> -3;
+    local c = iso_abrt(1) else #signal -> 200, #exit -> -2, #lost -> -3;
+    local d = iso_exit(7) else #signal -> -1, #exit -> 300, #lost -> -3;
+    local e = iso_mul(3, 5) else #signal -> -1, #exit -> -2, #lost -> -3;
     a + b + c + d + e
 }};
 "#
@@ -447,10 +447,10 @@ iso_exit: (x: i64) -> i64 | #signal | #exit | #lost;
 
 main() -> int = {{
     pair = {{ .x = 6; .y = 7; }};
-    a = iso_mul(pair.x, pair.y) else #signal -> -1 else #exit -> -2 else #lost -> -3;
-    b = iso_segv(1) else #signal -> 100 else #exit -> -2 else #lost -> -3;
-    d = iso_exit(7) else #signal -> -1 else #exit -> 300 else #lost -> -3;
-    e = iso_mul(3, 5) else #signal -> -1 else #exit -> -2 else #lost -> -3;
+    a = iso_mul(pair.x, pair.y) else #signal -> -1, #exit -> -2, #lost -> -3;
+    b = iso_segv(1) else #signal -> 100, #exit -> -2, #lost -> -3;
+    d = iso_exit(7) else #signal -> -1, #exit -> 300, #lost -> -3;
+    e = iso_mul(3, 5) else #signal -> -1, #exit -> -2, #lost -> -3;
     a + b + d + e
 }};
 "#

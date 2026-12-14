@@ -1,0 +1,12 @@
+//! Adversarial OOM DoS regression test for LLaMA GGUF/KV-cache bounds (`LIB-018`).
+
+import ops.{LLAMA_MAX_CONTEXT_LEN, kv_cache_dims_ok, kv_cache_init, kv_cache_init_checked};
+
+main() -> int {
+  ok_small = kv_cache_dims_ok(2, 8, 4);
+  bad_ctx = !kv_cache_dims_ok(1, LLAMA_MAX_CONTEXT_LEN + 1, 4);
+  bad_total = !kv_cache_dims_ok(64, 65536, 4096);
+  checked_rej = match kv_cache_init_checked(64, 65536, 4096) { #kvCacheTooLarge -> true, _ -> false };
+  safe_direct = kv_cache_init(64, 65536, 4096);
+  if ok_small && bad_ctx && bad_total && checked_rej && safe_direct.k_data.len == 0 then 1 else 0
+}
