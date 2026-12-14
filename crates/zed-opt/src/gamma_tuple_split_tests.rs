@@ -2,9 +2,14 @@
 
 use std::error::Error;
 
+use zed_domains::{DomainSummary, IntInterval};
 use zed_intern::Interner;
+use zed_num::Int;
 use zed_span::Span;
-use zed_zir::{ModuleBuilder, ParamSpec, RegionKind};
+use zed_zir::{
+    ConstVal, EdgeFact, ModuleBuilder, NodeId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
+    ZirModule, ZirType,
+};
 
 use super::*;
 

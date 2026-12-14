@@ -136,7 +136,6 @@ pub(crate) fn affine_offset(zir: &ZirModule, vid: ValueId, iv: ValueId) -> Optio
                 cur = next;
                 acc = acc.checked_add(delta)?;
             }
-            _ => return None,
         }
         if acc.abs() > MAX_AFFINE_OFFSET {
             return None;

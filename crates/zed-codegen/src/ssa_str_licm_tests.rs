@@ -111,7 +111,10 @@ fn else_byte_at(
     b.set_region_results(eb, &[byte])?;
     let atom_f = EdgeFact::typed(ZirType::Atom(None));
     let mut handler = || -> Result<RegionId, Box<dyn Error>> {
-        let (h, _) = b.create_region(RegionKind::ElseHandler, &[ps(&atom_f)])?;
+        let (h, _) = b.create_region(
+            RegionKind::ElseHandler,
+            &[ps(&str_f()), ps(idx_f), ps(&atom_f)],
+        )?;
         let (_, z) = b.emit_const(h, ConstVal::Int(Int::from(0)), int_f(0), sp())?;
         b.set_region_results(h, &[z])?;
         Ok(h)

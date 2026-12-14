@@ -138,7 +138,10 @@ fn else_get(
     b.set_region_results(eb, &[g])?;
     let atom_f = EdgeFact::typed(ZirType::Atom(None));
     let mut handler = || -> BuildRes<RegionId> {
-        let (h, _) = b.create_region(RegionKind::ElseHandler, &[ps(&atom_f)])?;
+        let (h, _) = b.create_region(
+            RegionKind::ElseHandler,
+            &[ps(&arr_f()), ps(&int_f(0, 21)), ps(&atom_f)],
+        )?;
         let z = konst(b, h, 0)?;
         b.set_region_results(h, &[z])?;
         Ok(h)
