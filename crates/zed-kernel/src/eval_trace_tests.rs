@@ -249,10 +249,10 @@ fn build_z_sum_loop(
         arena.alloc(Term::Var(acc_sym)),
     );
     let clim = arena.alloc(Term::Lit(int_val(limit)));
-    let cond = prim2(&mut arena, Prim::Lt, vi, clim);
+    let cond = prim2(arena, Prim::Lt, vi, clim);
     let c1 = arena.alloc(Term::Lit(int_val(1)));
-    let next_i = prim2(&mut arena, Prim::Add, vi, c1);
-    let next_acc = prim2(&mut arena, Prim::Add, vacc, next_i);
+    let next_i = prim2(arena, Prim::Add, vi, c1);
+    let next_acc = prim2(arena, Prim::Add, vacc, next_i);
     let vself = arena.alloc(Term::Var(step_self));
     let recur = arena.alloc(Term::App {
         callee: vself,
