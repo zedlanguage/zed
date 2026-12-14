@@ -1,0 +1,490 @@
+//! Collection, parallel-reduction (`#parFold`), prefix-scan (`#prefixScan`), sequence, range, join, and
+//! filter translators for `check.elab.zir_to_kernel` (`R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/zir_to_kernel_coll.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{DiscardMode, FoldPolicy, MatchArm, pat_alloc};
+
+import kernel.term_prim.{ClassesMode, Prim};
+
+import kernel.value_types.{TermId, val_atom, val_bool, val_f64, val_int, val_unit};
+
+import num.float.{canon_f64_new};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_outputs,
+  zir_region_pool_slice,
+  zir_remap_of,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, ParBoolOp, PrimOp};
+
+import zir.par_fold_flags.{
+  ParFoldFlags,
+  par_fold_carrier_auto,
+  par_fold_carrier_bool,
+  par_fold_carrier_f64,
+  par_fold_carrier_int,
+  par_fold_flags_decode,
+  par_fold_op_add,
+  par_fold_op_and,
+  par_fold_op_bit_and,
+  par_fold_op_bit_or,
+  par_fold_op_bit_xor,
+  par_fold_op_max,
+  par_fold_op_min,
+  par_fold_op_mul,
+  par_fold_op_or,
+  par_fold_policy_canonical_tree,
+};
+
+import check.elab.{ElabError};
+
+import check.elab.zir_to_kernel_ops.{ZirKernelCtx, zk_alloc, zk_fresh_sym, zk_val_var, zk_var, zk_wrap_lets};
+
+/// Builds `#unsupportedExpr` for an unsupported `PrimOp` at [span].
+local unsupported_prim(span: Span) -> ElabError = #unsupportedExpr(
+  "unsupported PrimOp in AD kernel oracle",
+  span,
+);
+
+/// Extracts an integer literal from constant-output SSA value [vid] in [module].
+local extract_int_const(module: ZirModule, vid: ValueId) -> #none | #some(int) = match module.values[vid] {
+  #outOfBounds -> #none,
+  vd -> match vd.origin {
+    #nodeOutput(node, _) -> match module.nodes[node] {
+      #outOfBounds -> #none,
+      nd -> match nd.kind {
+        #constVal(cid) -> match zir_const_val(module, cid) { #some(#int(i)) -> #some(i), _ -> #none },
+        _ -> #none,
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Validates `(policy, carrier, op)` compatibility on decoded [f].
+local par_fold_flags_valid(f: ParFoldFlags) -> bool {
+  pol_ok = f.policy == par_fold_policy_canonical_tree()
+    || f.op == par_fold_op_add()
+      && (f.carrier == par_fold_carrier_auto() || f.carrier == par_fold_carrier_f64());
+  car_ok = if f.carrier == par_fold_carrier_int() {
+    f.op != par_fold_op_and() && f.op != par_fold_op_or()
+  } else if f.carrier == par_fold_carrier_f64() {
+    f.op == par_fold_op_add()
+      || f.op == par_fold_op_mul()
+      || f.op == par_fold_op_min()
+      || f.op == par_fold_op_max()
+  } else if f.carrier == par_fold_carrier_bool() {
+    f.op == par_fold_op_and() || f.op == par_fold_op_or()
+  } else { true };
+  pol_ok && car_ok
+}
+
+/// Maps `#parFold` combiner code [op] to its binary kernel `Prim`.
+local par_fold_op_to_prim(op: int) -> Prim = if op == par_fold_op_mul() { #mul } else if op
+  == par_fold_op_min() { #min } else if op == par_fold_op_max() { #max } else if op == par_fold_op_and() {
+  #and
+} else if op == par_fold_op_or() { #or } else if op == par_fold_op_bit_and() { #bitAnd } else if op
+  == par_fold_op_bit_or() { #bitOr } else if op == par_fold_op_bit_xor() { #bitXor } else { #add };
+
+/// Emits `(a, b) -> prim(a, b)` on [ctx].
+local emit_binary_prim_lambda(ctx: ZirKernelCtx, prim: Prim, span: Span) -> (ZirKernelCtx, TermId) {
+  (c1, a) = zk_fresh_sym(ctx);
+  (c2, b) = zk_fresh_sym(c1);
+  (c3, va) = zk_var(c2, a, span);
+  (c4, vb) = zk_var(c3, b, span);
+  (c5, body) = zk_alloc(c4, #prim(prim, [va, vb]), span);
+  zk_alloc(c5, #lambda([a, b], body), span)
+}
+
+/// Emits `#fold(#arrayToFamily(ordered), #func(fn_term, false), #none, 1, policy)` on [ctx].
+local emit_array_fold(
+  ctx: ZirKernelCtx,
+  ordered: TermId,
+  fn_term: TermId,
+  policy: FoldPolicy,
+  span: Span,
+) -> (ZirKernelCtx, TermId) {
+  (c1, fam) = zk_alloc(ctx, #prim(#arrayToFamily, [ordered]), span);
+  zk_alloc(c1, #fold(fam, #func(fn_term, false), #none, 1, policy), span)
+}
+
+/// Emits the empty-input result term for a guarded `#parFold`.
+local par_fold_empty_term(
+  ctx: ZirKernelCtx,
+  ord_sym: SymId,
+  fn_term: TermId,
+  flags: ParFoldFlags,
+  span: Span,
+) -> (ZirKernelCtx, TermId) {
+  if flags.empty_returns_atom || flags.op == par_fold_op_min() || flags.op == par_fold_op_max() {
+    (c1, ov) = zk_var(ctx, ord_sym, span);
+    emit_array_fold(c1, ov, fn_term, #canonicalTree, span)
+  } else {
+    (va1, vid) = if flags.carrier == par_fold_carrier_f64() && flags.op == par_fold_op_add() {
+      val_f64(ctx.vals, canon_f64_new(-0.0))
+    } else if flags.carrier == par_fold_carrier_f64() {
+      val_f64(ctx.vals, canon_f64_new(1.0))
+    } else if flags.op == par_fold_op_add() && flags.policy != par_fold_policy_canonical_tree() {
+      val_f64(ctx.vals, canon_f64_new(-0.0))
+    } else if flags.op == par_fold_op_mul() { val_int(ctx.vals, int_from_zed(1)) } else if flags.op
+      == par_fold_op_bit_and() { val_int(ctx.vals, int_from_zed(-1)) } else if flags.op == par_fold_op_and() {
+      val_bool(ctx.vals, true)
+    } else if flags.op == par_fold_op_or() { val_bool(ctx.vals, false) } else {
+      val_int(ctx.vals, int_from_zed(0))
+    };
+    zk_alloc(ctx with { vals = va1 }, #lit(vid), span)
+  }
+}
+
+/// Lowers `#parFold` with input values [ins] into a canonical-tree or compensated `Term::Fold`.
+local lower_par_fold(ctx: ZirKernelCtx, ins: [ValueId], span: Span) -> #ok((ZirKernelCtx, TermId))
+  | #err(ElabError) {
+  if ins.len != 2 { #err(unsupported_prim(span)) } else {
+    coll_v = ins[0] else #outOfBounds -> 0;
+    flags_v = ins[1] else #outOfBounds -> 0;
+    match extract_int_const(ctx.module, flags_v) {
+      #none -> #err(unsupported_prim(span)),
+      #some(raw) -> match par_fold_flags_decode(raw) {
+        #none -> #err(unsupported_prim(span)),
+        #some(flags) -> if !par_fold_flags_valid(flags) { #err(unsupported_prim(span)) } else {
+          prim = par_fold_op_to_prim(flags.op);
+          pol: FoldPolicy = if flags.policy
+            == par_fold_policy_canonical_tree() then #canonicalTree else #compensated;
+          (c1, fn_t) = emit_binary_prim_lambda(ctx, prim, span);
+          (c2, coll_t) = zk_val_var(c1, coll_v, span);
+          (c3, ord_t) = zk_alloc(c2, #prim(#seqOrderedValues, [coll_t]), span);
+          if flags.empty_returns_atom && pol == #canonicalTree {
+            #ok(emit_array_fold(c3, ord_t, fn_t, pol, span))
+          } else {
+            (c4, ord_sym) = zk_fresh_sym(c3);
+            (c5, ov_len) = zk_var(c4, ord_sym, span);
+            (c6, len_t) = zk_alloc(c5, #prim(#arrayLen, [ov_len]), span);
+            (va1, z0) = val_int(c6.vals, int_from_zed(0));
+            (c7, zt) = zk_alloc(c6 with { vals = va1 }, #lit(z0), span);
+            (c8, is_emp) = zk_alloc(c7, #prim(#eq, [len_t, zt]), span);
+            (c9, then_t) = par_fold_empty_term(c8, ord_sym, fn_t, flags, span);
+            (c10, ov_f) = zk_var(c9, ord_sym, span);
+            (c11, else_t) = emit_array_fold(c10, ov_f, fn_t, pol, span);
+            (c12, br_t) = zk_alloc(c11, #ifExpr(is_emp, then_t, else_t), span);
+            #ok(zk_wrap_lets(c12, [(ord_sym, ord_t)], br_t, span))
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Appends [sym] to [syms] if not already present.
+local push_unique_sym(syms: [SymId], sym: SymId) -> [SymId] {
+  exists = loop i {
+    initial .hit = false;
+    while !hit && i < syms.len;
+    hit' = (syms[i] else #outOfBounds -> SymId(raw: -1)).raw == sym.raw;
+  }.hit;
+  if exists then syms else syms.push(sym)
+}
+
+/// Collects distinct atom tag symbols referenced by nodes, handlers, and constants in [module].
+local module_atom_syms(module: ZirModule) -> [SymId] {
+  s0 = loop i {
+    initial .acc: [SymId] = [];
+    while i < module.else_arm_pool.len;
+    acc' = match module.else_arm_pool[i] { #outOfBounds -> acc, a -> push_unique_sym(acc, a.atom) };
+  }.acc;
+  s1 = loop i {
+    initial .acc = s0;
+    while i < module.nodes.len;
+    acc' = match module.nodes[i] {
+      #outOfBounds -> acc,
+      nd -> match nd.kind {
+        #prim(#atomWrap(s)) -> push_unique_sym(acc, s),
+        #prim(#atomIs(s)) -> push_unique_sym(acc, s),
+        _ -> acc,
+      },
+    };
+  }.acc;
+  loop i {
+    initial .acc = s1;
+    while i < module.consts.len;
+    acc' = match module.consts[i] {
+      #outOfBounds -> acc,
+      c -> match c { #atom(s) -> push_unique_sym(acc, s), _ -> acc },
+    };
+  }.acc
+}
+
+/// Lowers `#atomTag` when [is_tag] is `true` or `#atomPayload` otherwise on [arg].
+local lower_atom_access(ctx: ZirKernelCtx, is_tag: bool, arg: TermId, span: Span) -> (ZirKernelCtx, TermId) {
+  syms = module_atom_syms(ctx.module);
+  built = loop i {
+    initial .c = ctx;
+    initial .arms: [MatchArm] = [];
+    while i < syms.len;
+    nm = syms[i] else #outOfBounds -> SymId(raw: 0);
+    if is_tag {
+      (ar1, pw) = pat_alloc(c.arena, #wildcard);
+      (ar2, pa) = pat_alloc(ar1, #atom(nm, [pw]));
+      (va1, av) = val_atom(c.vals, nm);
+      (c1, bt) = zk_alloc(c with { arena = ar2, vals = va1 }, #lit(av), span);
+      c' = c1;
+      arms' = arms.push(MatchArm(pattern: pa, body: bt));
+    } else {
+      (c1, ps) = zk_fresh_sym(c);
+      (ar1, pb) = pat_alloc(c1.arena, #bind(ps));
+      (ar2, pa) = pat_alloc(ar1, #atom(nm, [pb]));
+      (c2, bt) = zk_var(c1 with { arena = ar2 }, ps, span);
+      c' = c2;
+      arms' = arms.push(MatchArm(pattern: pa, body: bt));
+    };
+  };
+  (c_fb, fb) = if is_tag { (built.c, arg) } else {
+    (va1, uv) = val_unit(built.c.vals);
+    zk_alloc(built.c with { vals = va1 }, #lit(uv), span)
+  };
+  (ar_w, pw_fb) = pat_alloc(c_fb.arena, #wildcard);
+  zk_alloc(
+    c_fb with { arena = ar_w },
+    #matchExpr(arg, built.arms.push(MatchArm(pattern: pw_fb, body: fb))),
+    span,
+  )
+}
+
+/// Infers scalar carrier hint (`1` int, `2` float, `3` rat, `0` none) for `#seqRangeSummary` output [out_v].
+local range_summary_hint(module: ZirModule, out_v: ValueId) -> int = match zir_edge_fact(module, out_v) {
+  #none -> 0,
+  #some(fact) -> {
+    et: [ZirType] = [];
+    st = loop {
+      initial stack: [ZirType] = [fact.ty];
+      initial .found = 0;
+      initial .ok = true;
+      while ok && stack.len > 0;
+      (rest, ty) = stack.pop() else #empty -> (et, #unknown);
+      match ty {
+        #atomAny -> {
+          stack' = rest;
+        },
+        #atomSym(_) -> {
+          stack' = rest;
+        },
+        #union(arms) -> {
+          stack' = loop j {
+            initial .sk = rest;
+            while j < arms.len;
+            sk' = match arms[j] { #outOfBounds -> sk, a -> sk.push(a) };
+          }.sk;
+        },
+        _ -> {
+          h = match ty { #int -> 1, #f64 -> 2, #f32 -> 2, #rat -> 3, _ -> -1 };
+          if h < 0 || found != 0 && found != h {
+            ok' = false;
+            stack' = rest;
+          } else {
+            found' = h;
+            stack' = rest;
+          };
+        },
+      };
+    };
+    if st.ok then st.found else 0
+  },
+};
+
+/// Lowers `#discard` at [nid] with predicate SSA value [pred_v] and lowered [args].
+local lower_discard_prim(ctx: ZirKernelCtx, nid: NodeId, pred_v: ValueId, args: [TermId], span: Span) -> (
+  ZirKernelCtx,
+  TermId,
+) {
+  src_t = args[0] else #outOfBounds -> TermId(raw: 0);
+  pred_t = args[1] else #outOfBounds -> TermId(raw: 0);
+  (c1, source) = zk_alloc(ctx, #prim(#arrayToFamily, [src_t]), span);
+  two_arg = match zir_edge_fact(c1.module, pred_v) {
+    #some(f) -> match f.ty { #func(ps, _) -> ps.len == 2, _ -> false },
+    _ -> false,
+  };
+  mode: DiscardMode = match zir_remap_of(c1.module, nid) {
+    #some(r) -> match r.op { #discard(td) -> if td then #topDown else #shallow, _ -> #shallow },
+    _ -> #shallow,
+  };
+  (c2, pred_sym) = zk_fresh_sym(c1);
+  (c3, key_var) = zk_fresh_sym(c2);
+  (c4, val_var) = zk_fresh_sym(c3);
+  (c5, callee) = zk_var(c4, pred_sym, span);
+  (c6, kv) = zk_var(c5, key_var, span);
+  (c7, vv) = zk_var(c6, val_var, span);
+  call_args = if two_arg then [kv, vv] else [vv];
+  (c8, pred) = zk_alloc(c7, #app(callee, call_args), span);
+  (c9, disc) = zk_alloc(c8, #discard(source, key_var, val_var, pred, mode), span);
+  (c10, scrut) = zk_var(c9, pred_sym, span);
+  (c11, atom_sym) = zk_fresh_sym(c10);
+  (c12, ret_atom) = zk_var(c11, atom_sym, span);
+  (ar1, p_atom) = pat_alloc(c12.arena, #anyAtom(atom_sym));
+  (ar2, p_wild) = pat_alloc(ar1, #wildcard);
+  (c13, guarded) = zk_alloc(
+    c12 with { arena = ar2 },
+    #matchExpr(scrut, [MatchArm(pattern: p_atom, body: ret_atom), MatchArm(pattern: p_wild, body: disc)]),
+    span,
+  );
+  zk_wrap_lets(c13, [(pred_sym, pred_t)], guarded, span)
+}
+
+/// Maps 1-to-1 collection, array, bytes, sequence, scan, join, range, keypath, and host `PrimOp`s to kernel
+/// `Prim`s.
+local map_direct_coll_prim(op: PrimOp) -> #none | #some(Prim) = match op {
+  #arrayMake -> #some(#seqMake),
+  #arrayGet -> #some(#tupleGet),
+  #arrayLen -> #some(#arrayLen),
+  #arrayPush -> #some(#arrayPush),
+  #arrayPop -> #some(#arrayPop),
+  #arraySet -> #some(#arraySet),
+  #arraySlice -> #some(#arraySlice),
+  #arrayConcat -> #some(#arrayConcat),
+  #bytesMake -> #some(#bytesMake),
+  #bytesLen -> #some(#bytesLen),
+  #bytesGet -> #some(#bytesGet),
+  #bytesSlice -> #some(#bytesSlice),
+  #bytesConcat -> #some(#bytesConcat),
+  #prefixScan -> #some(#prefixScan),
+  #seqMake -> #some(#seqMake),
+  #seqConcat -> #some(#seqConcat),
+  #seqSlice -> #some(#seqSlice),
+  #seqSliceByKey -> #some(#seqSliceByKey),
+  #seqSort -> #some(#seqSort),
+  #seqChunkBy -> #some(#seqChunkBy),
+  #seqOrderedValues -> #some(#seqOrderedValues),
+  #join3 -> #some(#join3),
+  #joinDiff -> #some(#joinDiff),
+  #joinNWay -> #some(#joinNWay),
+  #mapMake -> #some(#mapMake),
+  #mapGet -> #some(#mapGet),
+  #mapSet -> #some(#mapSet),
+  #mapRemove -> #some(#mapRemove),
+  #mapLen -> #some(#count),
+  #setLen -> #some(#count),
+  #rangeLen -> #some(#count),
+  #mapKeys -> #some(#mapKeys),
+  #mapValues -> #some(#mapValues),
+  #mapInverse -> #some(#mapInverse),
+  #mapImage -> #some(#mapImage),
+  #group -> #some(#group),
+  #setMake -> #some(#setMake),
+  #setInsert -> #some(#setInsert),
+  #setRemove -> #some(#setRemove),
+  #setUnion -> #some(#setUnion),
+  #setInter -> #some(#setInter),
+  #setDiff -> #some(#setDiff),
+  #rangeGet -> #some(#rangeGet),
+  #rangeContains -> #some(#rangeContains),
+  #rangeSlice -> #some(#rangeSlice),
+  #keypathShow -> #some(#keypathShow),
+  #keypathOrigin -> #some(#keypathOrigin),
+  #keypathOriginShow -> #some(#keypathOriginShow),
+  #keypathShard -> #some(#keypathShard),
+  #keypathEntries -> #some(#keypathEntries),
+  #codecApply -> #some(#codecApply),
+  #dbspApply -> #some(#dbspApply),
+  #rtCompile -> #some(#rtCompile),
+  #grammarParse -> #some(#grammarParse),
+  #grammarSerialize -> #some(#grammarSerialize),
+  #grammarParseRecover -> #some(#grammarParseRecover),
+  #storeOp -> #some(#storeOp),
+  #castToInt -> #some(#castToInt),
+  #castToF64 -> #some(#castToF64),
+  #castToF32 -> #some(#castToF32),
+  #castToStr -> #some(#castToStr),
+  #castF32ToStr -> #some(#castF32ToStr),
+  _ -> #none,
+};
+
+/// Lowers `#seqRangeSummary` at [nid] with optional scalar carrier hint appended to [args].
+local lower_range_summary(ctx: ZirKernelCtx, nid: NodeId, args: [TermId], span: Span) -> (
+  ZirKernelCtx,
+  TermId,
+) {
+  (c1, full_args) = if args.len == 3 {
+    match zir_node_outputs(ctx.module, nid) {
+      #some(outs) -> if outs.len > 0 {
+        h = range_summary_hint(ctx.module, outs[0] else #outOfBounds -> -1);
+        if h > 0 {
+          (va1, hv) = val_int(ctx.vals, int_from_zed(h));
+          (ca, ht) = zk_alloc(ctx with { vals = va1 }, #lit(hv), span);
+          (ca, args.push(ht))
+        } else { (ctx, args) }
+      } else { (ctx, args) },
+      _ -> (ctx, args),
+    }
+  } else { (ctx, args) };
+  zk_alloc(c1, #prim(#seqRangeSummary, full_args), span)
+}
+
+/// Lowers collection, `#parFold`, `#prefixScan`, range, atom-access, and remap `PrimOp`s into kernel terms.
+lower_coll_or_reduce_prim(
+  ctx: ZirKernelCtx,
+  nid: NodeId,
+  op: PrimOp,
+  ins: [ValueId],
+  args: [TermId],
+  span: Span,
+) -> #ok((ZirKernelCtx, TermId)) | #err(ElabError) {
+  a0 = args[0] else #outOfBounds -> TermId(raw: 0);
+  a1 = args[1] else #outOfBounds -> TermId(raw: 0);
+  uerr = #err(unsupported_prim(span));
+  match op {
+    #parFold -> lower_par_fold(ctx, ins, span),
+    #atomTag -> if args.len == 1 then #ok(lower_atom_access(ctx, true, a0, span)) else uerr,
+    #atomPayload -> if args.len == 1 then #ok(lower_atom_access(ctx, false, a0, span)) else uerr,
+    #rangeMake(incl) -> if args.len == 2 then #ok(zk_alloc(ctx, #range(a0, a1, incl), span)) else uerr,
+    #rangeMakeOpen -> if args.len == 1 then #ok(zk_alloc(ctx, #range(a0, #none, false), span)) else uerr,
+    #mapContains -> if args.len == 2 then #ok(zk_alloc(ctx, #prim(#containsKey, [a1, a0]), span)) else uerr,
+    #setContains -> if args.len == 2 then #ok(zk_alloc(ctx, #prim(#containsKey, [a1, a0]), span)) else uerr,
+    #seqRangeSummary -> #ok(lower_range_summary(ctx, nid, args, span)),
+    #discard -> if ins.len == 2 {
+      #ok(lower_discard_prim(ctx, nid, ins[1] else #outOfBounds -> 0, args, span))
+    } else { uerr },
+    #classes -> {
+      cm: ClassesMode = match zir_remap_of(ctx.module, nid) {
+        #some(r) -> match r.op { #classes(m) -> m, _ -> #pairSeq },
+        _ -> #pairSeq,
+      };
+      #ok(zk_alloc(ctx, #prim(#classes(cm), args), span))
+    },
+    _ -> match map_direct_coll_prim(op) {
+      #some(prim) -> #ok(zk_alloc(ctx, #prim(prim, args), span)),
+      #none -> uerr,
+    },
+  }
+}
+
+/// Lowers a ZIR `#parBool` node (`&&&` / `|||`) into `Term::ParBool`.
+lower_par_bool(
+  ctx: ZirKernelCtx,
+  op: ParBoolOp,
+  full_scan: bool,
+  branches: IdSpan,
+  reg_terms: Map(RegionId, TermId),
+  span: Span,
+) -> (ZirKernelCtx, TermId) {
+  er: [RegionId] = [];
+  brs: [RegionId] = match zir_region_pool_slice(ctx.module, branches) { #none -> er, #some(xs) -> xs };
+  operands = loop i {
+    initial .acc: [TermId] = [];
+    while i < brs.len;
+    acc' = match reg_terms.get(brs[i] else #outOfBounds -> -1) { #notFound -> acc, t -> acc.push(t) };
+  }.acc;
+  zk_alloc(ctx, #parBool(op, full_scan, operands), span)
+}

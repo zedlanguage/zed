@@ -2,10 +2,10 @@
 //! closure conversion, and `zed-kernel` differential oracle translation (`R1-07b`).
 //!
 //! Refuses to elaborate any unit with resolution or type errors, translates
-//! semantic types and `zed-domains` bounds into explicit [`zed_zir::EdgeFact`]s,
-//! converts lambdas with exact minimal per-object captures, and verifies every
-//! emitted [`zed_zir::ZirModule`] through `validate_module`, `plan_module_rc`,
-//! and `verify_rc_balance`.
+//! semantic types and `zed-domains` bounds into [`zed_zir::EdgeFact`]s, and
+//! verifies every [`zed_zir::ZirModule`] via `validate_module` and `verify_rc_balance`.
+
+#![forbid(unsafe_code)]
 
 pub(crate) mod block_elab;
 pub(crate) mod block_plan;
@@ -104,6 +104,7 @@ pub(crate) mod reduce_par_lower;
 pub(crate) mod reduce_plan;
 pub mod verify;
 pub mod zir_to_kernel;
+mod zir_to_kernel_coll;
 mod zir_to_kernel_ops;
 
 use std::collections::BTreeMap;

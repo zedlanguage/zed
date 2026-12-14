@@ -8,7 +8,11 @@
 
 import intern.interner.{StringInterner, SymId, interner_get};
 
+import kernel.value_types.{TermId};
+
 import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
 
 import span.types.{span_synthetic};
 
@@ -20,7 +24,7 @@ import zir.facts.{edge_fact_typed};
 
 import zir.ir.{ZirModule};
 
-import zir.ir_ids.{ValueId};
+import zir.ir_ids.{FuncId, ValueId};
 
 import zir.rc_alias.{apply_alias_facts};
 
@@ -34,7 +38,7 @@ import zir.validate_ports.consume.{validate_must_consume};
 
 import zir.validate_ports.consume_types.{ConsumeViolation, ConsumeViolationKind, MustConsumeSpec};
 
-import check.elab.{ElabError, ElaboratedUnit, collect_top_decls};
+import check.elab.{ElabError, ElaboratedUnit, KernelFuncEntry, KernelOracle, collect_top_decls};
 
 import check.elab.block_elab.resolve_check.{count_blocking_resolve_errors};
 
@@ -181,7 +185,12 @@ elaborate_unit_checked_with_roots(
                   #ok -> {
                     k_res = if m_final.ad_sites.len == 0 {
                       lower_unit_to_kernel(ast, top_decls, resolved, typed, interner)
-                    } else { zir_module_to_kernel_oracle(m_final, interner) };
+                    } else {
+                      match zir_module_to_kernel_oracle(m_final, interner) {
+                        #err(e) -> #err(e),
+                        #ok(k0) -> #ok(remap_zir_oracle_defs(k0, zir_res.func_ids)),
+                      }
+                    };
                     match k_res {
                       #err(e) -> #err(e),
                       #ok(kernel) -> #ok(
@@ -197,6 +206,35 @@ elaborate_unit_checked_with_roots(
       },
     }
   }
+}
+
+/// Remaps ZIR `FuncId`-based definition handles in [kernel] back to resolved callable `DefId`s via
+/// [func_ids].
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::remap_zir_oracle_defs`.
+local remap_zir_oracle_defs(kernel: KernelOracle, func_ids: Map(int, FuncId)) -> KernelOracle {
+  ks = func_ids.keys();
+  by_fid = loop i {
+    initial .m: Map(FuncId, int) = Map();
+    while i < ks.len;
+    did_raw = ks[i] else #outOfBounds -> -1;
+    m' = match func_ids.get(did_raw) { #notFound -> m, fid -> m.set(fid, did_raw) };
+  }.m;
+  st = loop i {
+    initial .fns: [KernelFuncEntry] = [];
+    initial .dt: Map(int, TermId) = Map();
+    while i < kernel.functions.len;
+    match kernel.functions[i] {
+      #outOfBounds -> {},
+      entry -> {
+        old_raw = entry.def_id.raw;
+        target_raw = by_fid.get(old_raw) else #notFound -> old_raw;
+        fns' = fns.push(entry with { def_id = DefId(raw: target_raw) });
+        dt' = match kernel.def_terms.get(old_raw) { #notFound -> dt, t -> dt.set(target_raw, t) };
+      },
+    };
+  };
+  kernel with { functions = st.fns, def_terms = st.dt }
 }
 
 /// Appends [extra] onto [base].
