@@ -5,9 +5,10 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::{BytePos, FileId, Span};
 use zed_zir::{
-    ConstVal, DdgEdgeRank, EdgeFact, ElseArm, IdSpan, ModuleBuilder, ModuleRcPlan, NodeId,
-    ParamSpec, PrimOp, RegionKind, ThetaLoopKind, ThetaLoopPlan, ThetaStepCountSpec, ValueDdgRank,
-    ValueId, VersionRank, WavefrontPlan, ZirType,
+    ConstId, ConstVal, DdgEdgeRank, EdgeFact, ElseArm, IdSpan, ModuleBuilder, ModuleRcPlan, NodeId,
+    NodeKind, ParamSpec, PrimOp, RegionId, RegionKind, ThetaKeyOnlySplit, ThetaLoopKind,
+    ThetaLoopPlan, ThetaStepCountSpec, ThetaWavefrontSpec, ValueDdgRank, ValueId, ValueOrigin,
+    VersionRank, ZirType,
 };
 
 use crate::analyze_module_opts;
@@ -110,7 +111,7 @@ fn wavefront_tiled_inner_body_hyperplane_rank_and_extract_predicates() {
     assert_eq!(det[0].schedule_id, 7);
 
     // Cover `is_var_minus_one`, `is_var_plus_one`, `is_array_of_int`, `const_int`/`const_bool`,
-    // `prim_node`, and `has_no_conflicting_wavefront_plan` branches.
+    // `prim_node`, and `has_no_conflicting_wavefront_plan` branches (including OOB node/const IDs).
     assert!(is_var_minus_one(&m, add_m1_l, ps[0]));
     assert!(is_var_minus_one(&m, add_m1_r, ps[0]));
     assert!(!is_var_minus_one(&m, mul_v, ps[0]));
@@ -125,23 +126,45 @@ fn wavefront_tiled_inner_body_hyperplane_rank_and_extract_predicates() {
     assert_eq!(const_bool(&m, c1), None);
     assert!(prim_node(&m, ValueId(999)).is_none());
     assert!(has_no_conflicting_wavefront_plan(&m, NodeId(999)));
-    let bad_plan = ThetaLoopPlan::new(
+    let base_plan = ThetaLoopPlan::new(
         ThetaLoopKind::GenLoop,
         Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
         ThetaStepCountSpec::RuntimeTested { min_steps: 0 },
-        Some(WavefrontPlan {
+        None,
+        ThetaKeyOnlySplit::default(),
+        false,
+        None,
+        sp(),
+        &interner,
+    );
+    m.theta_plans.push(base_plan.with_wavefront(
+        ThetaWavefrontSpec {
             normal: vec![2, 1],
             dependence_vectors: vec![vec![1, 0]],
-            tile_sizes: vec![64, 64],
-            parallel_within_wave: true,
-        }),
-        sp(),
-    );
-    m.theta_plans.push(bad_plan);
+        },
+        &interner,
+    ));
     assert!(!has_no_conflicting_wavefront_plan(&m, outer_nid));
+
+    // OOB node & const IDs on `ValueOrigin::NodeOutput` hit `?` guards in extract.rs:70,73,83,96,198.
+    let mut m_oob = m.clone();
+    m_oob.values.get_mut(c1).unwrap().origin = ValueOrigin::NodeOutput {
+        node: NodeId(999),
+        index: 0,
+    };
+    assert_eq!(const_int(&m_oob, c1), None);
+    assert_eq!(const_bool(&m_oob, c1), None);
+    assert!(prim_node(&m_oob, c1).is_none());
+    assert!(unwrap_inner_theta_and_pre(&m_oob, c1).is_none());
+    let mut m_badc = m;
+    if let ValueOrigin::NodeOutput { node, .. } = m_badc.values.get(c1).unwrap().origin {
+        m_badc.nodes.get_mut(node).unwrap().kind = NodeKind::Const(ConstId(999));
+    }
+    assert_eq!(const_int(&m_badc, c1), None);
+    assert_eq!(const_bool(&m_badc, c1), None);
 }
 
 #[test]
@@ -153,7 +176,7 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
     let (_, root, ps) = b
         .begin_function(
             interner.intern("eb_guards"),
-            &[ParamSpec::new(int_f.clone()), ParamSpec::new(arr_f)],
+            &[ParamSpec::new(int_f.clone()), ParamSpec::new(arr_f.clone())],
             true,
             sp(),
         )
@@ -175,10 +198,7 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
     let (body_r, bp) = b
         .create_region(
             RegionKind::ElseBody,
-            &[
-                ParamSpec::new(EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)))),
-                ParamSpec::new(int_f.clone()),
-            ],
+            &[ParamSpec::new(arr_f), ParamSpec::new(int_f.clone())],
         )
         .expect("eb");
     let (_, aget) = b
@@ -198,16 +218,17 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
     b.set_region_results(h_ok, &[hz]).expect("hokr");
     let (h_nonconst, _) = b.create_region(RegionKind::ElseHandler, &[]).expect("hnc");
     b.set_region_results(h_nonconst, &[ps[0]]).expect("hncr");
-    let (eh_arm_ok, eh_arm_v) = b
+    let arm_ok = [ElseArm {
+        atom: SymId(1),
+        handler: h_ok,
+    }];
+    let (_, eh_arm_v) = b
         .emit_else_handle(
             root,
             body_r,
-            &[ps[1], im1],
+            &arm_ok,
             None,
-            &[ElseArm {
-                tag: SymId(1),
-                handler: h_ok,
-            }],
+            &[ps[1], im1],
             std::slice::from_ref(&int_f),
             sp(),
         )
@@ -216,12 +237,9 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
         .emit_else_handle(
             root,
             body_r,
-            &[ps[1], im1],
+            &arm_ok,
             Some(h_ok),
-            &[ElseArm {
-                tag: SymId(1),
-                handler: h_ok,
-            }],
+            &[ps[1], im1],
             std::slice::from_ref(&int_f),
             sp(),
         )
@@ -230,9 +248,9 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
         .emit_else_handle(
             root,
             body_r,
-            &[ps[1], im1],
-            None,
             &[],
+            None,
+            &[ps[1], im1],
             std::slice::from_ref(&int_f),
             sp(),
         )
@@ -241,9 +259,9 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
         .emit_else_handle(
             root,
             body_r,
-            &[ps[1], im1],
-            Some(h_nonconst),
             &[],
+            Some(h_nonconst),
+            &[ps[1], im1],
             std::slice::from_ref(&int_f),
             sp(),
         )
@@ -277,7 +295,7 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
             sp(),
         )
         .expect("gbt");
-    let (_, g_bad_p) = b
+    let (g_bad_p_nid, g_bad_p) = b
         .emit_gamma(
             root,
             cb,
@@ -289,7 +307,6 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
         .expect("gbp");
     b.set_region_results(root, &[eh_arm_v[0]]).expect("rr");
     let mut m = b.finish();
-    let _ = eh_arm_ok;
     {
         let opt = analyze_module_opts(&m, &ModuleRcPlan::default(), false);
         let mut obody_regs = FastHashSet::default();
@@ -328,6 +345,16 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
     }
     m.nodes.get_mut(neg_nid).unwrap().inputs = IdSpan::EMPTY;
     m.nodes.get_mut(add_nid).unwrap().inputs = IdSpan::EMPTY;
+    m.nodes.get_mut(g_bad_p_nid).unwrap().kind = NodeKind::Gamma {
+        branches: IdSpan::new(999, 2),
+    };
+    assert!(unwrap_inner_theta_and_pre(&m, g_bad_p[0]).is_none());
+    let mut m_r999 = m.clone();
+    m_r999.region_pool.push(RegionId(999));
+    let rs = (m_r999.region_pool.len() - 1) as u32;
+    m_r999.nodes.get_mut(g_bad_p_nid).unwrap().kind = NodeKind::Gamma {
+        branches: IdSpan::new(rs, 1),
+    };
     let opt2 = analyze_module_opts(&m, &ModuleRcPlan::default(), false);
     let mut obody_regs = FastHashSet::default();
     obody_regs.insert(root);
@@ -353,5 +380,6 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
     let env = FastHashMap::default();
     assert!(ctx2.lower_val(neg_v, &env).is_none());
     assert!(ctx2.lower_val(add_v, &env).is_none());
-    assert!(extract_wavefront_2d_families(&m, &opt2).is_empty());
+    assert!(ctx2.lower_val(g_bad_p[0], &env).is_none());
+    assert!(extract_wavefront_2d_families(&m_r999, &opt2).is_empty());
 }
