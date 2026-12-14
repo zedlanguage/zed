@@ -428,19 +428,6 @@ fn region_const_bool<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) -> 
         })
 }
 
-fn extract_region_cmp_bound<M: Module>(
-    fl: &FuncLowerCtx<'_, '_, M>,
-    rid: RegionId,
-    _fwd_vids: &[ValueId],
-) -> Option<(ValueId, PrimOp, i64)> {
-    fl.mctx
-        .zir
-        .regions
-        .get(rid)
-        .and_then(|r| r.results.first().copied())
-        .and_then(|res| extract_i64_cmp_bound(fl, res))
-}
-
 /// Verifies that `rid` contains only pure constant/comparison nodes with zero
 /// side effects, zero RC operations, and zero atomic promotions so eliding the
 /// branch in [`try_emit_gamma_range_check`] is observationally equivalent.
@@ -481,7 +468,7 @@ pub(crate) fn try_emit_gamma_range_check<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sel_vid: ValueId,
     br_ids: &[RegionId],
-    fwd_vids: &[ValueId],
+    _fwd_vids: &[ValueId],
     out_reprs: &[ValRepr],
 ) -> Option<SsaVal> {
     let ([br_false, br_true], &[ValRepr::UnboxedBool]) = (br_ids, out_reprs) else {
@@ -498,7 +485,15 @@ pub(crate) fn try_emit_gamma_range_check<M: Module>(
     } else {
         return None;
     };
-    let rhs = extract_region_cmp_bound(fl, other_rid, fwd_vids)?;
+    let res = fl
+        .mctx
+        .zir
+        .regions
+        .get(other_rid)?
+        .results
+        .first()
+        .copied()?;
+    let rhs = extract_i64_cmp_bound(fl, res)?;
     emit_fused_range(fl, is_and, lhs, rhs)
 }
 
