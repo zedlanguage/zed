@@ -209,6 +209,63 @@ rec_dp_prim_allowed(op: PrimOp) -> bool = match op {
   _ -> true,
 };
 
+/// Inspects a single node inside `scan_self_calls`, updating the region stack and call list.
+local scan_self_node(
+  m: ZirModule,
+  fid: FuncId,
+  body: RegionId,
+  rid: RegionId,
+  nid: NodeId,
+  st_s: [RegionId],
+  st_c: [NodeId],
+) -> ([RegionId], [NodeId], bool) = match m.nodes[nid] {
+  #outOfBounds -> (st_s, st_c, false),
+  node -> {
+    impure = match zir_node_outputs(m, nid) {
+      #none -> false,
+      #some(outs) -> loop j {
+        initial .bad = false;
+        while j < outs.len && !bad;
+        v = match outs[j] { #outOfBounds -> -1, x -> x };
+        bad' = match zir_edge_fact(m, v) { #none -> true, #some(f) -> f.purity != #pure };
+      }.bad,
+    };
+    match node.kind {
+      (#constVal(_) | #loadParam(_)) -> (st_s, st_c, !impure),
+      #returnNode -> (st_s, st_c, rid == body && !impure),
+      #prim(op) -> (st_s, st_c, rec_dp_prim_allowed(op) && !impure),
+      #apply(#direct(callee)) -> if callee == fid {
+        outs_ok = match zir_node_outputs(m, nid) { #some(os) -> os.len == 1, #none -> false };
+        (st_s, st_c.push(nid), outs_ok)
+      } else { (st_s, st_c, false) },
+      #gamma(brs_span) -> match zir_region_pool_slice(m, brs_span) {
+        #none -> (st_s, st_c, false),
+        #some(brs) -> (
+          loop k {
+            initial .acc = st_s;
+            while k < brs.len;
+            acc' = match brs[k] { #outOfBounds -> acc, b -> acc.push(b) };
+          }.acc,
+          st_c,
+          !impure,
+        ),
+      },
+      #elseHandle(eb, arms_span, def_arm) -> match zir_else_arms(m, arms_span) {
+        #none -> (st_s, st_c, false),
+        #some(arms) -> {
+          ns2 = loop k {
+            initial .acc = st_s.push(eb);
+            while k < arms.len;
+            acc' = match arms[k] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+          }.acc;
+          (match def_arm { #none -> ns2, #some(d) -> ns2.push(d) }, st_c, !impure)
+        },
+      },
+      _ -> (st_s, st_c, false),
+    }
+  },
+};
+
 /// Walks `body` iteratively, collecting direct self-calls or rejecting impure/unsupported nodes.
 local scan_self_calls(m: ZirModule, fid: FuncId, body: RegionId) -> #ok([NodeId]) | #err(Reject) {
   empty_rids: [RegionId] = [];
@@ -227,55 +284,7 @@ local scan_self_calls(m: ZirModule, fid: FuncId, body: RegionId) -> #ok([NodeId]
           initial .st_ok = true;
           while i < reg.nodes.len && st_ok;
           nid = match reg.nodes[i] { #outOfBounds -> -1, n -> n };
-          (s1, c1, ok1) = match m.nodes[nid] {
-            #outOfBounds -> (st_s, st_c, false),
-            node -> {
-              impure = match zir_node_outputs(m, nid) {
-                #none -> false,
-                #some(outs) -> loop j {
-                  initial .bad = false;
-                  while j < outs.len && !bad;
-                  v = match outs[j] { #outOfBounds -> -1, x -> x };
-                  bad' = match zir_edge_fact(m, v) { #none -> true, #some(f) -> f.purity != #pure };
-                }.bad,
-              };
-              match node.kind {
-                #constVal(_) -> (st_s, st_c, !impure),
-                #loadParam(_) -> (st_s, st_c, !impure),
-                #returnNode -> (st_s, st_c, rid == body && !impure),
-                #prim(op) -> (st_s, st_c, rec_dp_prim_allowed(op) && !impure),
-                #apply(#direct(callee)) -> if callee == fid {
-                  outs_ok = match zir_node_outputs(m, nid) { #some(os) -> os.len == 1, #none -> false };
-                  (st_s, st_c.push(nid), outs_ok)
-                } else { (st_s, st_c, false) },
-                #gamma(brs_span) -> match zir_region_pool_slice(m, brs_span) {
-                  #none -> (st_s, st_c, false),
-                  #some(brs) -> {
-                    ns1 = loop k {
-                      initial .acc = st_s;
-                      while k < brs.len;
-                      acc' = match brs[k] { #outOfBounds -> acc, b -> acc.push(b) };
-                    }.acc;
-                    (ns1, st_c, !impure)
-                  },
-                },
-                #elseHandle(eb, arms_span, def_arm) -> match zir_else_arms(m, arms_span) {
-                  #none -> (st_s, st_c, false),
-                  #some(arms) -> {
-                    ns1 = st_s.push(eb);
-                    ns2 = loop k {
-                      initial .acc = ns1;
-                      while k < arms.len;
-                      acc' = match arms[k] { #outOfBounds -> acc, a -> acc.push(a.handler) };
-                    }.acc;
-                    ns3 = match def_arm { #none -> ns2, #some(d) -> ns2.push(d) };
-                    (ns3, st_c, !impure)
-                  },
-                },
-                _ -> (st_s, st_c, false),
-              }
-            },
-          };
+          (s1, c1, ok1) = scan_self_node(m, fid, body, rid, nid, st_s, st_c);
           st_s' = s1;
           st_c' = c1;
           st_ok' = ok1;
