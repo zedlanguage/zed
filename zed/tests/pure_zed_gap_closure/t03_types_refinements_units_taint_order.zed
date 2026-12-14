@@ -24,7 +24,7 @@ triple_bounded(n: int[-100..=100]) -> Mult3 = n * 3 test { -4 -> -12, 0 -> 0, 17
 
 /// Narrows a 4-member union using `else` failure handling and `is` occurrence narrowing.
 narrow_quad(v: int | Utf8String | #empty | #timeout) -> int {
-  (if v is int then v + 10 else v.len * 100) else #empty -> -1, #timeout -> -1
+  if v is int then v + 10 else v.len * 100 else #empty -> -1, #timeout -> -1
 }
 
 /// Sanitizes untrusted SQL text into `#clean`-tainted text via an explicit `@sanitizer` boundary.
