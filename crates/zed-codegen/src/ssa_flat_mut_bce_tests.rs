@@ -434,14 +434,23 @@ fn bce_handles_else_set_nested_outer_non_affine_and_non_invariant_bound() -> Tes
     b.set_region_results(r, &[g_long[0]])?;
     let m = b.finish();
     let rc = plan_module_rc(&m)?;
-    let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
-    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let nw = OwnedWord::int(4);
-    let out = jit.call_by_name_owned(it.intern("bce_ext"), &mut ctx, &[&nw])?;
-    assert_eq!(out.as_int(), Some(2));
-    for w in [out, nw] {
-        let _ = ctx.heap.release(w);
+    for cfg in [
+        JitConfig::default(),
+        JitConfig {
+            opt_level: crate::OptLevel::Speed,
+            enable_proof_opts: true,
+            ..JitConfig::default()
+        },
+    ] {
+        let jit = JitModule::compile(&m, &rc, cfg)?;
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let nw = OwnedWord::int(4);
+        let out = jit.call_by_name_owned(it.intern("bce_ext"), &mut ctx, &[&nw])?;
+        assert_eq!(out.as_int(), Some(2));
+        for w in [out, nw] {
+            let _ = ctx.heap.release(w);
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
     }
-    assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }
