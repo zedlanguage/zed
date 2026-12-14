@@ -114,7 +114,10 @@ fn select_val_repr_and_plan_accessors_cover_all_arms() -> TestRes {
 fn init_val_reprs_shallow_bounds_fit_and_overflow_guards() -> TestRes {
     let mut intr = Interner::new();
     let mut b = ModuleBuilder::new();
-    let raw_int = EdgeFact::typed(ZirType::Int);
+    let raw_int = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary {
+        is_bottom: true,
+        ..DomainSummary::default()
+    });
     let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
     let (_, root, ps) = b.begin_function(
         intr.intern("bounds_fit"),
