@@ -214,7 +214,7 @@ fn inline_small_else_handle_gamma_theta_and_projection_folding() -> Res {
     let mut m = b.finish();
     validate_module(&m)?;
     let cfg = InlineSmallConfig {
-        max_gammas: 2,
+        max_gamma_nodes: 2,
         ..InlineSmallConfig::default()
     };
     let st = inline_small_helpers(&mut m, &cfg);
