@@ -290,7 +290,7 @@ fn four_way_parity_1d_2d_3d_skewed_and_bigint_fib() -> TestRes {
     let run = run_jit(&unit, &RunConfig::default(), None)?;
     assert_eq!(run.live_objects, 0);
     // fib(45)=1134903170, fib(80)=23416728348467685, fib(120)=5358359254990966640871840.
-    assert_eq!(run.canonical, "5358359278407696124242695");
+    assert_eq!(run.canonical, "int:5358359278407696124242695");
     Ok(())
 }
 
