@@ -73,7 +73,7 @@ fn loop_variant_rejects_linear_and_nonlinear_step_locals_and_step_var() -> TestR
         r#"
 @total
 diverge_while_linear() -> int = loop {
-    initial .x = 0;
+    initial x = 0;
     local m = x + 1;
     while x < m;
     x' = x + 1;
@@ -83,7 +83,7 @@ diverge_while_linear() -> int = loop {
         r#"
 @total
 diverge_while_nonlinear() -> int = loop {
-    initial .x = 0;
+    initial x = 0;
     local m = x * x + 1;
     while x < m;
     x' = x + 1;
@@ -93,7 +93,7 @@ diverge_while_nonlinear() -> int = loop {
         r#"
 @total
 diverge_until_linear() -> int = loop {
-    initial .x = 0;
+    initial x = 0;
     local m = x + 2;
     x' = x + 1;
     until x >= m;
@@ -103,7 +103,7 @@ diverge_until_linear() -> int = loop {
         r#"
 @total
 diverge_until_post_local(m: int) -> int = loop {
-    initial .x = 0;
+    initial x = 0;
     x' = x + 1;
     until x >= m;
     local m = 2 * x + 10;
@@ -114,7 +114,7 @@ diverge_until_post_local(m: int) -> int = loop {
         r#"
 @total
 diverge_until_nonlinear() -> int = loop {
-    initial .x = 0;
+    initial x = 0;
     local m = bitXor(x, 7) + x + 2;
     x' = x + 1;
     until x >= m;
@@ -124,7 +124,7 @@ diverge_until_nonlinear() -> int = loop {
         r#"
 @total
 diverge_step_var() -> int = loop t {
-    initial .x = 0;
+    initial x = 0;
     while x < t + 1;
     x' = x + 1;
 }.x;
@@ -133,7 +133,7 @@ diverge_step_var() -> int = loop t {
         r#"
 @total
 diverge_shadowed_outer(n: int) -> int = loop {
-    initial .x = 0;
+    initial x = 0;
     while x < n;
     local pad = {
         local n = x + 1;
@@ -146,7 +146,7 @@ diverge_shadowed_outer(n: int) -> int = loop {
         r#"
 @total
 diverge_measure_step_local() -> int = @measure(m - x) loop {
-    initial .x = 0;
+    initial x = 0;
     local m = x + 1;
     while x < m;
     x' = x + 1;
@@ -171,7 +171,7 @@ fn loop_variant_rejects_float_and_rational_counters_and_accepts_outer_invariants
     let bad_float = r#"
 @total
 float_absorb() -> f64 = loop {
-    initial .x: f64 = 9007199254740992.0;
+    initial x: f64 = 9007199254740992.0;
     while x < 9007199254740994.0;
     x' = x + 1.0;
 }.x;
@@ -183,7 +183,7 @@ float_absorb() -> f64 = loop {
     let bad_rat = r#"
 @total
 rat_loop(step: rat) -> rat = loop {
-    initial .x: rat = 0r;
+    initial x: rat = 0r;
     while x < 10r;
     x' = x + 1r;
 }.x;
@@ -195,7 +195,7 @@ rat_loop(step: rat) -> rat = loop {
     let good_src = r#"
 @total
 good_outer_bound(n: int) -> int = loop {
-    initial .x = 0;
+    initial x = 0;
     while x < n;
     local next_x = x + 1;
     x' = next_x;
@@ -203,7 +203,7 @@ good_outer_bound(n: int) -> int = loop {
 
 @total
 good_until_bound(n: int) -> int = loop {
-    initial .x = 0;
+    initial x = 0;
     while x < n;
     x' = x + 1;
     until x >= n;
@@ -237,28 +237,29 @@ struct PairBox { a: int, b: int }
 
 @total
 rich_loop_binders(limit: int, xs: [int], mp: Map(int, int), pb: PairBox) -> int = loop outer_step {
-    initial .acc = 0;
+    initial acc = 0;
     while acc < limit;
     @inline
     local helper_fn(v: int) -> int = v + 1;
     local arr[idx in 0..<2] = idx + 1 with arr[0] = 1;
-    local comp = [y + 1 for y in xs if y > 0];
+    local comp = for y in xs where y > 0 { y + 1 };
     local rem = (mp as rk -> rv into rk -> (rv + 1));
     local sub = loop inner_step {
-        initial .s = 0;
+        initial s = 0;
         while s < 1;
         s' = s + 1 + inner_step - inner_step;
     }.s;
     local pat_v = match (pb, xs, #tag(1, x: 2)) {
         (PairBox(a:, b: bv), [], #tag(p0, x: px)) -> a + bv + p0 + px,
         ({ a: ra, b: _ }, [h, ..tl], _) -> ra + h + tl.len(),
-        (_, [..all_rest], _) | (_, all_rest, _) -> all_rest.len(),
+        (_, [..all_rest], _) -> all_rest.len(),
     };
     local is_v = match acc {
-        n is int -> n,
+        (0 | 1) -> 1,
+        (n is int) -> n,
     };
     local fallible: int | #oops = acc;
-    local recov = fallible else err_b -> 0;
+    local recov = fallible else #oops -> 0;
     local sum_a = helper_fn(arr[0] else #outOfBounds -> 0) + comp.len() + rem.len();
     local _ = sum_a + sub + pat_v + is_v + recov + outer_step - outer_step;
     acc' = acc + 1;
@@ -285,10 +286,10 @@ fn expr_remap_propagates_effects_idempotency_memoized_and_erased_checks() -> Tes
     let eff_src = r#"
 @idempotent
 @foreign(writesExternal: true)
-kv_put(k: int, v: int) -> int;
+kv_put: (int, int) -> int;
 
 @foreign(writesExternal: true)
-log_append(x: int) -> int;
+log_append: (int) -> int;
 
 remap_idemp(m: Map(int, int)) -> Map(int, int) =
     m as k -> v into k -> kv_put(k, v);

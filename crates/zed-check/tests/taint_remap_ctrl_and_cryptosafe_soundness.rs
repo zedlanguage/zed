@@ -205,7 +205,7 @@ sqlQuery(q: Utf8String) -> Utf8String = q;
 
 leak_if_primed(sec: bool with taint(#untrusted)) -> Utf8String {
     local r = loop i {
-        initial .x = "SELECT 1";
+        initial x = "SELECT 1";
         while i < 2;
         if sec {
             x' = "SELECT 2";
@@ -223,10 +223,10 @@ sqlQuery(q: Utf8String) -> Utf8String = q;
 
 leak_match_guard_primed(tag: int, sec: bool with taint(#untrusted)) -> Utf8String {
     local q = loop i {
-        initial .x = "SELECT 1";
+        initial x = "SELECT 1";
         while i < 2;
         match tag {
-            0 if sec -> {
+            0 where sec -> {
                 x' = "SELECT 2";
             },
             _ -> {},
@@ -243,7 +243,7 @@ leak_match_guard_primed(tag: int, sec: bool with taint(#untrusted)) -> Utf8Strin
 fallible_tainted(x: int with taint(#untrusted)) -> int | #fail = if x > 0 { x } else { #fail };
 
 else_primed(u: int with taint(#untrusted)) -> int = loop i {
-    initial .x = 0;
+    initial x = 0;
     while i < 2;
     local _ = fallible_tainted(u) else #fail -> {
         x' = 1;
@@ -252,7 +252,7 @@ else_primed(u: int with taint(#untrusted)) -> int = loop i {
 }.x;
 
 break_tainted(sec: bool with taint(#untrusted)) -> int = loop i {
-    initial .x = 0;
+    initial x = 0;
     while i < 4;
     if sec {
         break;
@@ -372,7 +372,7 @@ public_under_key_scope(tbl: [int], u: int with taint(#untrusted)) -> int =
     let primed_and_remap = r#"
 @cryptosafe
 leak_primed_loop_idx(tbl: [int], c: bool with taint(#secret)) -> int = loop i {
-    initial .x = 0;
+    initial x = 0;
     while i < 2;
     if c {
         x' = 1;
@@ -410,7 +410,7 @@ mid_forward(pos: int, tbl: [int]) -> int = leaf_lookup(tbl, pos);
 unbounded_helper(x: int) -> int = x * x;
 
 spin_helper(bound: int) -> int = loop i {
-    initial .acc = 0;
+    initial acc = 0;
     while i < bound;
     acc' = acc + 1;
 }.acc;

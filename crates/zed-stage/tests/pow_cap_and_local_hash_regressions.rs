@@ -209,17 +209,48 @@ fn mix_local_l2_disambiguates_same_named_callees_and_outer_captures() -> TestRes
     )?;
     validate_module(&out.residual.residual_module)?;
 
-    let eq = verify_mix_equivalence(
-        &src_mod,
-        &out.residual.residual_module,
-        Some("entry"),
-        &mut interner,
-        EquivConfig::default(),
-    )?;
-    assert!(
-        !eq.proofs.is_empty(),
+    let res_mod = &out.residual.residual_module;
+    let entry_fn = res_mod
+        .funcs
+        .iter_enumerated()
+        .find_map(|(_, f)| (f.name == entry_n).then_some(f))
+        .ok_or("missing residual entry function")?;
+    let entry_reg = res_mod
+        .regions
+        .get(entry_fn.body)
+        .ok_or("missing entry region")?;
+    let direct_callees: Vec<FuncId> = entry_reg
+        .nodes
+        .iter()
+        .filter_map(|&nid| match res_mod.nodes.get(nid).map(|n| n.kind) {
+            Some(NodeKind::Apply(ApplyTarget::Direct(target))) => Some(target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        direct_callees.len(),
+        2,
+        "entry must keep two distinct specialized wrapper calls"
+    );
+    assert_ne!(
+        direct_callees[0], direct_callees[1],
         "specialized wrappers calling distinct same-named callees must not collide in L2 dedup"
     );
+    let inner_callee = |wrapper_fid: FuncId| -> Option<FuncId> {
+        let f = res_mod.funcs.get(wrapper_fid)?;
+        let reg = res_mod.regions.get(f.body)?;
+        reg.nodes
+            .iter()
+            .find_map(|&nid| match res_mod.nodes.get(nid).map(|n| n.kind) {
+                Some(NodeKind::Apply(ApplyTarget::Direct(t))) => Some(t),
+                _ => None,
+            })
+    };
+    let (ic0, ic1) = (
+        inner_callee(direct_callees[0]),
+        inner_callee(direct_callees[1]),
+    );
+    assert!(ic0.is_some() && ic1.is_some() && ic0 != ic1);
 
     // Also verify distinct outer-scope captures inside nested Lambda regions never collide!
     let mut b_cap = ModuleBuilder::new();
