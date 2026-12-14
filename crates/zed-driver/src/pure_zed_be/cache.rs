@@ -349,25 +349,17 @@ pub(crate) fn stage1_port_caps(roots: &[&str]) -> PortCaps {
     caps
 }
 
-pub(crate) fn bootstrap_and_install_stage2(
-    stage1_bin: &Path,
+fn build_bootstrap_stage_exe(
+    compiler_bin: &Path,
     ws_root: &Path,
     rt_shim: &Path,
-    cache_dir: &Path,
-    final_bin: &Path,
+    entry_c: &Path,
+    obj_path: &Path,
+    out_exe: &Path,
     config: &PureZedConfig,
 ) -> Result<(), PureZedBeError> {
-    let stage_tmp = TempDirGuard::in_base("stage2_build", cache_dir, 64)?;
-    let s2_obj = stage_tmp.dir.join("stage2.o");
     let entry = ws_root.join("stage1_driver/main.zed");
-    link::invoke_hermetic_emit_obj(stage1_bin, ws_root, &entry, &s2_obj)?;
-    let entry_c = stage_tmp.dir.join("s2_cli_entry.c");
-    fs::write(
-        &entry_c,
-        "#include <stdint.h>\nextern void s1_init_argv(int argc, char **argv);\nextern int64_t zed_main(int64_t m);\nint main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
-    )
-    .map_err(be_io)?;
-    let tmp_exe = stage_tmp.dir.join("stage2");
+    link::invoke_hermetic_emit_obj(compiler_bin, ws_root, &entry, obj_path)?;
     let mut cmd = Command::new("cc");
     cmd.args([
         "-O2",
@@ -379,14 +371,46 @@ pub(crate) fn bootstrap_and_install_stage2(
     if config.linker == zed_codegen::LinkerKind::Lld {
         cmd.arg("-fuse-ld=lld");
     }
-    cmd.arg(&entry_c)
+    cmd.arg(entry_c)
         .arg(rt_shim)
-        .arg(&s2_obj)
+        .arg(obj_path)
         .arg("-o")
-        .arg(&tmp_exe);
+        .arg(out_exe);
     link::run_tool_checked(&mut cmd)?;
-    link::strip_elf_binary(&tmp_exe)?;
-    link::audit_standalone_elf_file(&tmp_exe, None, true)?;
+    link::strip_elf_binary(out_exe)?;
+    link::audit_standalone_elf_file(out_exe, None, true)?;
+    Ok(())
+}
+
+pub(crate) fn bootstrap_and_install_stage2(
+    stage1_bin: &Path,
+    ws_root: &Path,
+    rt_shim: &Path,
+    cache_dir: &Path,
+    final_bin: &Path,
+    config: &PureZedConfig,
+) -> Result<(), PureZedBeError> {
+    let stage_tmp = TempDirGuard::in_base("stage2_build", cache_dir, 64)?;
+    let entry_c = stage_tmp.dir.join("s2_cli_entry.c");
+    fs::write(
+        &entry_c,
+        "#include <stdint.h>\nextern void s1_init_argv(int argc, char **argv);\nextern int64_t zed_main(int64_t m);\nint main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
+    )
+    .map_err(be_io)?;
+    let s2_obj = stage_tmp.dir.join("stage2.o");
+    let tmp_exe = stage_tmp.dir.join("stage2");
+    build_bootstrap_stage_exe(
+        stage1_bin, ws_root, rt_shim, &entry_c, &s2_obj, &tmp_exe, config,
+    )?;
+    if config.verify_stage3_fixpoint {
+        let s3_obj = stage_tmp.dir.join("stage3.o");
+        let s3_exe = stage_tmp.dir.join("stage3");
+        build_bootstrap_stage_exe(
+            &tmp_exe, ws_root, rt_shim, &entry_c, &s3_obj, &s3_exe, config,
+        )?;
+        let att = super::fixpoint::attest_stage2_stage3_files(&tmp_exe, &s3_exe)?;
+        super::fixpoint::write_fixpoint_attestation_sidecar(final_bin, &att)?;
+    }
     fs::rename(&tmp_exe, final_bin).map_err(be_io)?;
     Ok(())
 }

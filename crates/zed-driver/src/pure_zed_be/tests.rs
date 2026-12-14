@@ -705,6 +705,7 @@ fn pure_zed_error_helpers_elf_audits_arm64_extract_and_cache_edges() {
     let mini_s2_cfg = PureZedConfig {
         cache_dir: Some(mini_cache),
         bootstrap_stage2: true,
+        verify_stage3_fixpoint: false,
         ..PureZedConfig::default()
     };
     let s2_boot = cache::discover_or_build_compiler_at_root(&mini_root, &mini_s2_cfg).unwrap();
@@ -744,6 +745,7 @@ fn pure_zed_error_helpers_elf_audits_arm64_extract_and_cache_edges() {
     let sys_s2_cfg = PureZedConfig {
         cache_dir: Some(mini_sys_cache.clone()),
         bootstrap_stage2: true,
+        verify_stage3_fixpoint: false,
         linker: LinkerKind::SystemDriver,
         ..PureZedConfig::default()
     };

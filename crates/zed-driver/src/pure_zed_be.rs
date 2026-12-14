@@ -12,6 +12,7 @@ pub(crate) mod arm64;
 mod audit_cov_tests;
 pub(crate) mod cache;
 mod cross;
+pub mod fixpoint;
 pub(crate) mod link;
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,9 @@ pub use cache::{compute_pure_zed_compiler_fingerprint, discover_pure_zed_root};
 pub use cross::{
     CrossBuildConfig, CrossBuildOutput, CrossLinkerSession, CrossRunOutput, audit_cross_binary,
     build_cross_target, build_cross_target_with_session, run_cross_target_binary,
+};
+pub use fixpoint::{
+    BootstrapFixpointAttestation, attest_stage2_stage3_bytes, attest_stage2_stage3_files,
 };
 
 /// Environment variable pointing directly to a standalone `stage1`/`stage2`/`stage3`
@@ -165,6 +169,8 @@ pub struct PureZedConfig {
     pub cache_dir: Option<PathBuf>,
     /// When `true`, self-compiles and caches `stage2` from `stage1` before emitting user code.
     pub bootstrap_stage2: bool,
+    /// Verifies `stage2 == stage3` byte-for-byte fixpoint and writes BLAKE3 sidecar.
+    pub verify_stage3_fixpoint: bool,
     /// Preferred host linker driver (`Lld` when `ld.lld` is available, else `cc`).
     pub linker: LinkerKind,
 }
@@ -181,6 +187,7 @@ impl Default for PureZedConfig {
             compiler_bin_override: None,
             cache_dir: None,
             bootstrap_stage2: false,
+            verify_stage3_fixpoint: true,
             linker: LinkerKind::detect(),
         }
     }

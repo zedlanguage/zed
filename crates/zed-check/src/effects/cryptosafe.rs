@@ -10,12 +10,19 @@
 
 #[path = "cryptosafe_leak.rs"]
 mod leak;
+#[path = "cryptosafe_sec73.rs"]
+mod sec73;
 #[path = "cryptosafe_width.rs"]
 mod width;
 
 pub(super) use self::leak::check_cryptosafe_secret_leaks;
 use self::leak::propagate_secret_defs;
 pub use self::leak::{E_CRYPTOSAFE_SECRET_INDEX, E_CRYPTOSAFE_SECRET_LOOP};
+pub(super) use self::sec73::check_cryptosafe_sec73;
+pub use self::sec73::{
+    E_CRYPTOSAFE_SECRET_ALLOC, E_CRYPTOSAFE_SECRET_DIV, E_CRYPTOSAFE_SECRET_FLOAT,
+    E_CRYPTOSAFE_SECRET_FOREIGN, E_CRYPTOSAFE_SECRET_PORT,
+};
 pub use self::width::E_CRYPTOSAFE_UNBOUNDED_INT;
 pub(super) use self::width::check_cryptosafe_int_width;
 

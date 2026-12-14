@@ -278,3 +278,54 @@ fn egraph_fusion_reemits_ddg_after_inlining_unpacking_and_propagates_errors() ->
     );
     Ok(())
 }
+
+#[test]
+fn rec_dp_ddg_reemit_and_trailing_pass_error_edges() -> TestRes {
+    let dp_src = "fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };\n\
+        sum_up(n: int) -> int = loop { initial .i: int = 0; initial .s: int = 0; while i < n; i' = i + 1; s' = s + i; }.s;\n\
+        main() -> int = fib(8) + sum_up(4);\n";
+    let dp_u = compile_off("o17_dp_ddg.zed", dp_src)?;
+    let mut dp_mod = residual_of(&dp_u)?;
+    crate::ddg_emit::emit_module_ddg_ranks(&mut dp_mod, &dp_u.interner)?;
+    assert!(!dp_mod.ddg_ranks.is_empty());
+    let mut dp_rc = zed_zir::plan_module_rc(&dp_mod)?;
+    let mut dp_rep = MiddleEndReport::default();
+    guard::run_rec_dp_pass(&mut dp_mod, &mut dp_rc, &dp_u.interner, true, &mut dp_rep)?;
+    assert!(dp_rep.rec_dp_lowered >= 1);
+
+    let unit = compile_off("o17_trail_err.zed", "main() -> int = 1 + 2;\n")?;
+    let valid = residual_of(&unit)?;
+    let rc_base = zed_zir::plan_module_rc(&valid)?;
+    let mut no_eg = validate_strategy_for_mode(
+        OptStrategyMode::R7EGraphSpeed,
+        MiddleEndLevel::Release,
+        host_target_kind(),
+    )?;
+    no_eg.run_egraph = false;
+
+    let mut bad_stream = broken(valid.clone())?;
+    let mut rc_s = rc_base.clone();
+    let mut rep_s = MiddleEndReport::default();
+    let _ = guard::run_reactive_and_stream_passes(
+        &mut bad_stream,
+        &mut rc_s,
+        &unit.interner,
+        &mut rep_s,
+    );
+
+    let mut bad_eg = broken(valid)?;
+    let mut rc_e = rc_base;
+    let mut rep_e = MiddleEndReport::default();
+    assert!(
+        run_egraph_and_fusion_passes(
+            &mut bad_eg,
+            &mut rc_e,
+            &unit.interner,
+            &no_eg,
+            false,
+            &mut rep_e
+        )
+        .is_err()
+    );
+    Ok(())
+}

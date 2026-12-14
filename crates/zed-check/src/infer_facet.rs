@@ -3,9 +3,10 @@
 
 use zed_diag::DiagDoc;
 use zed_domains::Interval;
+use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{DisplayExpr, Expr, ExprId};
+use zed_syntax::ast::{DisplayExpr, Expr, ExprId, UnaryOp};
 use zed_types::{FacetRegistry, TypeId, extract_atoms, is_disjoint, is_subtype, without_atoms};
 
 use crate::coll_ops::CollectionOp;
@@ -234,6 +235,7 @@ pub(crate) fn enter_display_expr(
             push_synth_rev(items, work);
         }
         DisplayExpr::Map(entries) => {
+            check_dup_map_literal_keys(env, inputs, entries);
             let spans = entries
                 .iter()
                 .map(|&(k, _)| inputs.ast.expr_span(k).unwrap_or_else(Span::synthetic))
@@ -363,4 +365,77 @@ pub(crate) const fn is_any_synth_expr(expr: &Expr) -> bool {
             | Expr::Loop { .. }
             | Expr::MutMethodCall { .. }
     )
+}
+
+/// Permanent diagnostic code for duplicate static literal keys in a map display (`SPEC-04`).
+pub const E_DUP_MAP_KEY: &str = "E_DUP_MAP_KEY";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum MapLitKey {
+    Int(i128),
+    Str(SymId),
+    Bool(bool),
+    Atom(SymId),
+}
+
+fn parse_int_lit_key(raw: &str) -> Option<i128> {
+    let clean: String = raw.chars().filter(|&c| c != '_').collect();
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        i128::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
+        i128::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = clean
+        .strip_prefix("0o")
+        .or_else(|| clean.strip_prefix("0O"))
+    {
+        i128::from_str_radix(oct, 8).ok()
+    } else {
+        clean.parse::<i128>().ok()
+    }
+}
+
+fn static_map_lit_key(inputs: &CheckInputs<'_>, key: ExprId) -> Option<MapLitKey> {
+    match inputs.ast.expr(key)? {
+        Expr::Int(sym) => parse_int_lit_key(inputs.interner.resolve(*sym)?).map(MapLitKey::Int),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => match inputs.ast.expr(*operand)? {
+            Expr::Int(sym) => parse_int_lit_key(inputs.interner.resolve(*sym)?)
+                .and_then(i128::checked_neg)
+                .map(MapLitKey::Int),
+            _ => None,
+        },
+        Expr::String(sym) => Some(MapLitKey::Str(*sym)),
+        Expr::Bool(b) => Some(MapLitKey::Bool(*b)),
+        Expr::Atom(sym) => Some(MapLitKey::Atom(*sym)),
+        _ => None,
+    }
+}
+
+fn check_dup_map_literal_keys(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    entries: &[(ExprId, ExprId)],
+) {
+    let mut seen: FastHashSet<MapLitKey> = FastHashSet::default();
+    for &(k, _) in entries {
+        let Some(lit) = static_map_lit_key(inputs, k) else {
+            continue;
+        };
+        if !seen.insert(lit) {
+            let sp = inputs.ast.expr_span(k).unwrap_or_else(Span::synthetic);
+            env.diags.push(DiagDoc::error(
+                E_DUP_MAP_KEY,
+                sp,
+                "duplicate literal key in map display (`design/06-04`)",
+            ));
+        }
+    }
 }

@@ -21,11 +21,9 @@ const MANIFEST_SAFE_PROCS: &[&str] = &[
     "/bin/echo",
     "/bin/true",
     "/bin/false",
-    "/bin/cat",
     "/usr/bin/echo",
     "/usr/bin/true",
     "/usr/bin/false",
-    "/usr/bin/cat",
 ];
 
 /// Default safe read-only environment variables enabled when a `zed.manifest` grants `env`.
