@@ -254,7 +254,8 @@ pub fn run_cross_target_binary(
     if !config.triple.can_execute_on_host(h_arch, h_os) {
         let t = config.triple.as_str();
         return Err(PureZedBeError::UnsupportedTargetFormat(format!(
-            "cannot execute target `{t}` on host `{h_arch}-{h_os}`; cross-compile with `zedc build --target {t} {} -o <out>`",
+            "cannot execute target `{t}` on host `{h_arch}-{h_os}`; \
+             cross-compile with `zedc build --target {t} {} -o <out>`",
             entry_file.display(),
         )));
     }
@@ -446,3 +447,7 @@ fn execute_wasmtime_binary(
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     Ok((stdout, stderr, out.status.code().unwrap_or(-1)))
 }
+
+#[cfg(test)]
+#[path = "cross_tests.rs"]
+mod tests;
