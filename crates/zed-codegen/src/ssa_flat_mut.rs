@@ -249,8 +249,12 @@ fn is_ct_rc_scope(zir: &ZirModule, vid: ValueId) -> bool {
             ) && zir
                 .node_inputs(nid)
                 .and_then(|ins| ins.first().copied())
-                .and_then(|sv| zed_zir::decode_test_interval_set_value(zir, sv))
-                .is_some_and(|spec| spec.constant_time)
+                .is_some_and(|sv| {
+                    zed_zir::decode_test_interval_set_value(zir, sv)
+                        .map_or(zed_zir::type_test_spec_bytes(zir, sv).is_none(), |spec| {
+                            spec.constant_time
+                        })
+                })
         })
     })
 }

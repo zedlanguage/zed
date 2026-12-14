@@ -174,7 +174,7 @@ fn build_gamma(static_sel: bool, bad_b1: bool) -> GammaOut {
 #[test]
 fn match_gen_dispatch_share_roots_and_error_edges() -> TestRes {
     let isa = host_isa(OptLevel::Fast)?;
-    let mut cm = ObjectModule::new(ObjectBuilder::new(isa, "sw", default_libcall_names())?);
+    let cm = ObjectModule::new(ObjectBuilder::new(isa, "sw", default_libcall_names())?);
     let (mut fctx, mut fbc) = (cm.make_context(), FunctionBuilderContext::new());
     let sig = make_sig(&cm, &[I64], &[I64]);
     let s1: [&[i64]; 3] = [&[], &[1, 2], &[0, 7, 14]];
