@@ -80,7 +80,7 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
                 ParamSpec::new(idx_f.clone()),
                 ParamSpec::new(bounded(0, 10)),
                 ParamSpec::new(bounded(0, 10)),
-                ParamSpec::new(EdgeFact::typed(ZirType::Float)),
+                ParamSpec::new(EdgeFact::typed(ZirType::F64)),
             ],
             true,
             sp,
@@ -94,7 +94,7 @@ fn is_guaranteed_heap_array_and_invalid_id_guards() {
         .expect("ArrayGet");
     let b_f = EdgeFact::typed(ZirType::Bool);
     let u_f = bounded(0, 100);
-    let f_f = EdgeFact::typed(ZirType::Float);
+    let f_f = EdgeFact::typed(ZirType::F64);
     let (bit_nid, bit_v) = b
         .emit_prim(r, PrimOp::BitAnd, &[ps[2], ps[3]], u_f.clone(), sp)
         .expect("BitAnd");
