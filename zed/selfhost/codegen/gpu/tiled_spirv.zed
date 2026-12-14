@@ -174,8 +174,8 @@ emit_spv_mxfp8_dequant(spec: TiledKernelSpec) -> Utf8String {
     ++ "layout(set = 0, binding = 2) writeonly buffer BufO { float out_f32[]; };\n"
     ++ "layout(push_constant) uniform Params { uint num_blocks; } params;\n"
     ++ glsl_fp8_decode()
-    ++ "float decode_e8m0(uint b) { return (b == 255u) ? "
-    ++ "uintBitsToFloat(0x7FC00000u) : ((b == 0u) ? uintBitsToFloat(0x00400000u) : uintBitsToFloat(b << 23u)); }\n"
+    ++ "float decode_e8m0(uint b) { return (b == 255u) ? uintBitsToFloat(0x7FC00000u) : "
+    ++ "((b == 0u) ? uintBitsToFloat(0x00400000u) : uintBitsToFloat(b << 23u)); }\n"
     ++ "void main() {\n  uint gid = gl_WorkGroupID.x * "
     ++ rx
     ++ "u + gl_LocalInvocationID.x;\n  if (gid < params.num_blocks * 32u) {\n"
