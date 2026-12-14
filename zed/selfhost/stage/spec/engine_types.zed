@@ -198,3 +198,11 @@ check_active_stack(st: SpecEngineState, callee_def: DefId, proj0: [SpecArg], key
     sid -> (st, proj0, key0, [], sid),
   }
 }
+
+/// Appends `(def, reason)` onto `st.fallbacks` when [hit] is a [SpecFallbackReason].
+push_limit_fb(st: SpecEngineState, def: DefId, hit: SpecFallbackReason | #none) -> SpecEngineState {
+  match hit {
+    #none -> st,
+    reason -> st with { fallbacks = st.fallbacks.push(SpecFallbackRecord(def:, reason:)) },
+  }
+}

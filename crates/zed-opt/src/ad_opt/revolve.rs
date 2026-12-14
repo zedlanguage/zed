@@ -33,7 +33,12 @@ pub fn revolve_beta(slots: usize, reps: usize) -> usize {
     acc as usize
 }
 
-/// Smallest recomputation tier `r >= 0` satisfying `revolve_beta(slots, r) >= steps`.
+/// Maximum loop iteration count accepted by [`plan_revolve`] to prevent
+/// compile-time schedule-allocation DoS from adversarial `steps:` literals.
+pub const MAX_REVOLVE_STEPS: usize = 1_000_000;
+
+/// Smallest recomputation tier `r >= 0` satisfying `revolve_beta(slots, r) >= steps`
+/// in strictly `O(log steps)` time (exact `O(1)` fast path for `slots == 1`).
 #[must_use]
 pub fn revolve_min_reps(steps: usize, slots: usize) -> usize {
     if steps <= 1 {
@@ -42,11 +47,27 @@ pub fn revolve_min_reps(steps: usize, slots: usize) -> usize {
     if slots == 0 {
         return usize::MAX;
     }
-    let mut r = 0usize;
-    while revolve_beta(slots, r) < steps {
-        r = r.saturating_add(1);
+    if slots == 1 {
+        return steps - 1;
     }
-    r
+    let mut lo = 0usize;
+    let mut hi = 1usize;
+    while revolve_beta(slots, hi) < steps {
+        lo = hi;
+        hi = hi.saturating_mul(2);
+        if hi == usize::MAX {
+            break;
+        }
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if revolve_beta(slots, mid) < steps {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Theoretical minimum number of forward-only `Advance` steps required by
@@ -103,7 +124,7 @@ enum RevolveFrame {
 /// Builds an optimal strictly iterative Griewank–Walther binomial [`RevolvePlan`]
 /// for `steps >= 1` iterations and `max_slots >= 1` simultaneous checkpoint slots.
 pub fn plan_revolve(steps: usize, max_slots: usize) -> Result<RevolvePlan, AdOptError> {
-    if steps == 0 || max_slots == 0 {
+    if steps == 0 || max_slots == 0 || steps > MAX_REVOLVE_STEPS {
         return Err(AdOptError::InvalidRevolveBudget { steps, max_slots });
     }
     let optimal_reps = revolve_min_reps(steps, max_slots);

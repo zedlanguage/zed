@@ -169,6 +169,7 @@ pub(crate) fn analyze_func(
     let pcs = path_conditions(&ctx, &mut arena, &scan, body, &calls);
     let input = DomainInput {
         body,
+        scan: &scan,
         pcs: &pcs,
         calls: &calls,
         deps: &deps,

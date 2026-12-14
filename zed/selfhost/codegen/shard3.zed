@@ -1,6 +1,6 @@
 //! Unified Shard 3 umbrella facade for `zed/selfhost/codegen/` (`rt_coll .. wasm/simd`).
 //!
-//! Aggregates all 67 ported Shard 3 codegen modules (`strategy`, `wasm`, `simd`, `tail_call`, `tail_lower`,
+//! Aggregates all 68 ported Shard 3 codegen modules (`strategy`, `wasm`, `simd`, `tail_call`, `tail_lower`,
 //! `tree_shake_cg`, `trmc_validate`, `ssa_*`, `str_ops`, `rt_*`) with `PortCaps = []`.
 
 import codegen.rt_coll.{zed_jit_pvec_push_owned};
@@ -70,6 +70,8 @@ import codegen.ssa_restitute.{restitute_ops_wired};
 import codegen.ssa_share.{analyze_and_verify_share_plan, derive_share_roots};
 
 import codegen.ssa_small_inline.{small_inline_cap};
+
+import codegen.static_syscall_elf.{MinimalStaticPlan, emit_minimal_static_elf, push_static_write};
 
 import codegen.str_ops.{declare_str_rt_symbols, str_prim_symbol};
 
@@ -191,7 +193,7 @@ local smoke_rt_join_part(heap: RtHeap, at: AtomTable, pm: Word) -> bool {
 /// Exercises every top-level Shard 3 subsystem facade and returns a deterministic check sum.
 ///
 /// ## Returns
-/// Positive count confirming all 67 Shard 3 modules are transitively reachable and consistent.
+/// Positive count confirming all 68 Shard 3 modules are transitively reachable and consistent.
 shard3_umbrella_smoke() -> int {
   at = atom_table_default();
   z = zir_module_new();
@@ -214,6 +216,10 @@ shard3_umbrella_smoke() -> int {
   _wl = wasm_lower_wat(z, interner_new(), at, #standalone);
   _we = wasm_error_display(#invalid("ok"));
   _fd = simd_fast_div(7);
+  _se = emit_minimal_static_elf(
+    MinimalStaticPlan(writes: push_static_write([], 1, [72, 105, 10]), exit_code: 0),
+    #x86_64,
+  );
   _pz = strategy_validate_pure_zed(#x86_64Avx2, false);
   (t_cnt, c_cnt, pz_cnt) = strategy_registry_summary();
   _md = strategy_manifest_digest();
@@ -229,6 +235,7 @@ shard3_umbrella_smoke() -> int {
     && small_inline_cap() == 14
     && restitute_ops_wired()
     && f_sum[1] == 8
-    && syms.total_declared >= 74;
+    && syms.total_declared >= 74
+    && _se.len == 528;
   if ok then t_cnt + c_cnt + pz_cnt + 74 else -1
 }

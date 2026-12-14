@@ -180,6 +180,50 @@ ws_accept_key(client_key: [int]) -> [int] = ws_base64_encode(
   ws_sha1(http_append_str(client_key, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")),
 );
 
+/// Returns `true` iff RFC 9110 comma-separated header list [sp] contains token [tok] (case-insensitive).
+local ws_has_header_token(raw: [int], sp: ByteSpan, tok: Utf8String) -> bool {
+  end = sp.off + sp.len;
+  loop {
+    initial .p = sp.off;
+    initial .found = false;
+    while p < end && !found;
+    comma = loop {
+      initial .q = p;
+      while q < end && (raw[q] else #outOfBounds -> 0) != 44;
+      q' = q + 1;
+    }.q;
+    s = loop {
+      initial .q = p;
+      while q < comma && (raw[q] else #outOfBounds -> 0) is int[9, 32];
+      q' = q + 1;
+    }.q;
+    e = loop {
+      initial .q = comma;
+      while q > s && (raw[q - 1] else #outOfBounds -> 0) is int[9, 32];
+      q' = q - 1;
+    }.q;
+    found' = http_span_eq_str(raw, ByteSpan(off: s, len: e - s), tok, true);
+    p' = comma + 1;
+  }.found
+}
+
+/// Returns `true` iff [sp] is a canonical 24-byte Base64 encoding of 16 bytes (RFC 6455 §4.1).
+local ws_valid_key(raw: [int], sp: ByteSpan) -> bool {
+  if sp.len != 24 { false } else {
+    c21 = raw[sp.off + 21] else #outOfBounds -> 0;
+    c22 = raw[sp.off + 22] else #outOfBounds -> 0;
+    c23 = raw[sp.off + 23] else #outOfBounds -> 0;
+    if !(c21 is int[65, 81, 103, 119]) || c22 != 61 || c23 != 61 { false } else {
+      loop i {
+        initial .ok = true;
+        while i < 22 && ok;
+        b = raw[sp.off + i] else #outOfBounds -> 0;
+        ok' = b is int[43, 47, 48..=57, 65..=90, 97..=122];
+      }.ok
+    }
+  }
+}
+
 /// Validates an RFC 6455 HTTP/1.1 Upgrade request [req] in [raw] and builds the `101` handshake response.
 ws_handshake_response(raw: [int], req: HttpRequestView) -> [int] | #badRequest {
   is_get = http_span_eq_str(raw, req.method, "GET", false);
@@ -187,13 +231,11 @@ ws_handshake_response(raw: [int], req: HttpRequestView) -> [int] | #badRequest {
   conn = http1_find_header(raw, req, "connection") else #notFound -> ByteSpan();
   ver = http1_find_header(raw, req, "sec-websocket-version") else #notFound -> ByteSpan();
   key = http1_find_header(raw, req, "sec-websocket-key") else #notFound -> ByteSpan();
-  conn_low = for i in 0..<conn.len { http_lower_byte(raw[conn.off + i] else #outOfBounds -> 0) };
-  has_upg_tok = http_kmp_find(conn_low, ByteSpan(off: 0, len: conn_low.len), http_str_bytes("upgrade")) >= 0;
   if !is_get
-    || !http_span_eq_str(raw, upg, "websocket", true)
-    || !has_upg_tok
+    || !ws_has_header_token(raw, upg, "websocket")
+    || !ws_has_header_token(raw, conn, "upgrade")
     || !http_span_eq_str(raw, ver, "13", false)
-    || key.len != 24 { #badRequest } else {
+    || !ws_valid_key(raw, key) { #badRequest } else {
     acc = ws_accept_key(raw.slice(key.off, key.off + key.len));
     p0 = http_append_str(
       [],

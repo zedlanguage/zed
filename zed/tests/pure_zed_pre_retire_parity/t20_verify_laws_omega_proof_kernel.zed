@@ -1,0 +1,90 @@
+//! Pre-retirement parity suite 20: algebraic morphism laws (associativity, commutativity, idempotence,
+//! distributivity, monoid identity), interval/linear discharge, and fail-closed counterexample controls.
+
+/// Tropical min-plus semiring carrier (`a (+) b = min(a, b)`, `a (*) b = a + b`).
+struct Trop { val: int }
+
+/// Tropical addition (`min`).
+trop_add(a: Trop, b: Trop) -> Trop = Trop(val: if a.val < b.val then a.val else b.val);
+
+/// Tropical multiplication (`+`).
+trop_mul(a: Trop, b: Trop) -> Trop = Trop(val: a.val + b.val);
+
+/// Affine map `f(x) = a * x + b` forming a non-commutative monoid under composition.
+struct Affine { a: int, b: int }
+
+/// Composes two affine maps: `(f o g)(x) = f(g(x)) = (f.a * g.a) * x + (f.a * g.b + f.b)`.
+affine_compose(f: Affine, g: Affine) -> Affine = Affine(a: f.a * g.a, b: f.a * g.b + f.b);
+
+/// Applies affine map [f] to [x].
+affine_apply(f: Affine, x: int) -> int = f.a * x + f.b;
+
+/// Linear interval bound discharge: `x in [0..=10], y in [0..=20] => 2*x + 3*y in [0..=80]`.
+linear_bound_discharge(x: int[0..=10], y: int[0..=20]) -> int[0..=80] = 2 * x + 3 * y test {
+  (0, 0) -> 0,
+  (10, 20) -> 80,
+  (5, 7) -> 31,
+}
+
+/// Checks whether a candidate binary operator is commutative on a witness pair `(x, y)` (counterexample
+/// detector).
+is_comm_witness(op: (int, int) -> int, x: int, y: int) -> bool = op(x, y) == op(y, x);
+
+/// Checks whether a candidate binary operator is associative on a witness triple `(x, y, z)`.
+is_assoc_witness(op: (int, int) -> int, x: int, y: int, z: int) -> bool {
+  op(op(x, y), z) == op(x, op(y, z))
+}
+
+/// Verifies tropical min-plus semiring laws: associativity, commutativity, idempotence, and distributivity.
+test_tropical_semiring_laws() -> bool {
+  a = Trop(val: 7);
+  b = Trop(val: -3);
+  c = Trop(val: 4);
+  assoc_add = trop_add(trop_add(a, b), c).val == trop_add(a, trop_add(b, c)).val;
+  comm_add = trop_add(a, b).val == trop_add(b, a).val;
+  idem_add = trop_add(a, a).val == a.val;
+  assoc_mul = trop_mul(trop_mul(a, b), c).val == trop_mul(a, trop_mul(b, c)).val;
+  ident_mul = trop_mul(a, Trop(val: 0)).val == a.val && trop_mul(Trop(val: 0), a).val == a.val;
+  // Distributivity: a (*) (b (+) c) == (a (*) b) (+) (a (*) c)
+  dist_l = trop_mul(a, trop_add(b, c)).val == trop_add(trop_mul(a, b), trop_mul(a, c)).val;
+  dist_r = trop_mul(trop_add(b, c), a).val == trop_add(trop_mul(b, a), trop_mul(c, a)).val;
+  assoc_add && comm_add && idem_add && assoc_mul && ident_mul && dist_l && dist_r
+}
+
+/// Verifies affine composition monoid laws and evaluation homomorphism
+/// `apply(f o g, x) == apply(f, apply(g, x))`.
+test_affine_monoid_and_homomorphism() -> bool {
+  id = Affine(a: 1, b: 0);
+  f = Affine(a: 3, b: -2);
+  g = Affine(a: -5, b: 7);
+  h = Affine(a: 2, b: 4);
+  fg_h = affine_compose(affine_compose(f, g), h);
+  f_gh = affine_compose(f, affine_compose(g, h));
+  assoc = fg_h.a == f_gh.a && fg_h.b == f_gh.b;
+  ident = affine_compose(id, f).a == f.a
+    && affine_compose(id, f).b == f.b
+    && affine_compose(f, id).a == f.a
+    && affine_compose(f, id).b == f.b;
+  hom = affine_apply(affine_compose(f, g), 11) == affine_apply(f, affine_apply(g, 11));
+  // Non-commutativity negative control: f o g != g o f
+  fg = affine_compose(f, g);
+  gf = affine_compose(g, f);
+  non_comm = fg.a != gf.a || fg.b != gf.b;
+  assoc && ident && hom && non_comm
+}
+
+/// Verifies fail-closed counterexample witnesses catch non-commutative and non-associative operators.
+test_counterexample_negative_controls() -> bool {
+  sub_op = (x: int, y: int) -> x - y;
+  add_op = (x: int, y: int) -> x + y;
+  // Addition passes both; subtraction fails both on concrete witnesses.
+  add_ok = is_comm_witness(add_op, 3, 9) && is_assoc_witness(add_op, 3, 9, 5);
+  sub_not_comm = !is_comm_witness(sub_op, 3, 9);
+  sub_not_assoc = !is_assoc_witness(sub_op, 10, 4, 2);
+  add_ok && sub_not_comm && sub_not_assoc
+}
+
+/// Verifies interval/linear bound discharge on boundary extrema.
+test_linear_interval_discharge() -> bool {
+  linear_bound_discharge(0, 0) == 0 && linear_bound_discharge(10, 20) == 80
+}

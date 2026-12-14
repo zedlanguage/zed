@@ -269,8 +269,8 @@ local emit_fp8_decoders(lang: GpuShaderLang) -> Utf8String {
   a ++ b
 }
 
-/// Emits the sub-byte float (`f6*`, `f4e2m1`, `e8m0`) decoders and sub-byte int unpackers for [lang].
-local emit_sub_fp_and_int_unpackers(lang: GpuShaderLang) -> Utf8String {
+/// Emits the sub-byte float (`f6*`, `f4e2m1`, `e8m0`) decoders for [lang].
+local emit_sub_fp_decoders(lang: GpuShaderLang) -> Utf8String {
   q = shader_fn_qual(lang);
   u = shader_u32_ty(lang);
   u2f = shader_u2f(lang);
@@ -304,7 +304,13 @@ local emit_sub_fp_and_int_unpackers(lang: GpuShaderLang) -> Utf8String {
     ++ "(0x00400000u); return "
     ++ u2f
     ++ "(b << 23u); }\n"
-    ++ q
+}
+
+/// Emits the sub-byte integer (`i1`, `i2`, `i4`, `u1`, `u2`, `u4`, `t1_58`) unpackers for [lang].
+local emit_sub_int_unpackers(lang: GpuShaderLang) -> Utf8String {
+  q = shader_fn_qual(lang);
+  u = shader_u32_ty(lang);
+  q
     ++ "int zed_unpack_i1("
     ++ u
     ++ " word, "
@@ -327,6 +333,24 @@ local emit_sub_fp_and_int_unpackers(lang: GpuShaderLang) -> Utf8String {
     ++ u
     ++ " r = (word >> ((lane & 7u) * 4u)) & 0xFu; return (r >= 8u) ? (int(r) - 16) : int(r); }\n"
     ++ q
+    ++ "int zed_unpack_u1("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { return int((word >> (lane & 31u)) & 1u); }\n"
+    ++ q
+    ++ "int zed_unpack_u2("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { return int((word >> ((lane & 15u) * 2u)) & 3u); }\n"
+    ++ q
+    ++ "int zed_unpack_u4("
+    ++ u
+    ++ " word, "
+    ++ u
+    ++ " lane) { return int((word >> ((lane & 7u) * 4u)) & 0xFu); }\n"
+    ++ q
     ++ "int zed_unpack_t1_58("
     ++ u
     ++ " word, "
@@ -339,7 +363,8 @@ local emit_sub_fp_and_int_unpackers(lang: GpuShaderLang) -> Utf8String {
 /// Emits decoders and sub-byte integer unpackers for [lang].
 emit_low_float_decoders_for_lang(lang: GpuShaderLang) -> Utf8String = emit_wide_decoders(lang)
   ++ emit_fp8_decoders(lang)
-  ++ emit_sub_fp_and_int_unpackers(lang);
+  ++ emit_sub_fp_decoders(lang)
+  ++ emit_sub_int_unpackers(lang);
 
 /// Emits bit-exact CUDA `__device__ __forceinline__` decoders & sub-byte unpackers.
 emit_cuda_low_float_decoders() -> Utf8String = emit_low_float_decoders_for_lang(#cuda);

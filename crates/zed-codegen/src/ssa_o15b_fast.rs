@@ -24,6 +24,8 @@ pub(crate) struct O15bLowerState {
     pub(crate) borrowed_tuple_gets: FastHashSet<ValueId>,
     pub(crate) active_borrowed_tuple_get: bool,
     pub(crate) fast_push_guards: FastHashMap<ValueId, crate::ssa_o15b_push::FastPushGuard>,
+    pub(crate) fast_loop_arrs: FastHashSet<Value>,
+    pub(crate) fast_loop_pushes: FastHashSet<ValueId>,
 }
 
 impl O15bLowerState {
@@ -35,6 +37,8 @@ impl O15bLowerState {
         self.borrowed_tuple_gets.clear();
         self.active_borrowed_tuple_get = false;
         self.fast_push_guards.clear();
+        self.fast_loop_arrs.clear();
+        self.fast_loop_pushes.clear();
     }
 }
 

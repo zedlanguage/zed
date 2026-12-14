@@ -464,8 +464,6 @@ json5_validate_rfc8259_strict(buf: [int], max_depth: int) -> int | #jsonStrictEr
   if lp.err == 2 then #jsonDepthExceeded else if lp.err != 0 || !lp.done then #jsonStrictError else lp.vals
 }
 
-// --- 5. Linear O(N) Benchmark & Standalone 4-Way Parity Self-Check ---
-
 local j5_tc_ok(buf: [int], md: int, nf: bool) -> [int] = json5_transcode_to_rfc8259(buf, md, nf)
   else (#json5SyntaxError
   | #json5DepthExceeded

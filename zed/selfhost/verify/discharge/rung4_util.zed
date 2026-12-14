@@ -44,10 +44,32 @@ import zir.arr.{contains_int};
 /// - [step_premises]: premises active in the inductive-step subgoal (including IH).
 /// - [step_goal]: inductive-step goal proposition.
 struct IndSubgoals {
+  base_binders: [ObligationBinder],
   base_premises: [ProofExpr],
   base_goal: ProofExpr,
+  step_binders: [ObligationBinder],
   step_premises: [ProofExpr],
   step_goal: ProofExpr,
+}
+
+/// Widens `var`'s `#bdIntRange` lower bound down to `target_lo` when `target_lo < r.lo` so inductive subgoals
+/// cannot skip integers between `target_lo` and `r.lo`.
+widen_int_range_lo(binders: [ObligationBinder], var: SymId, target_lo: int) -> [ObligationBinder] {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  loop i {
+    initial .out: [ObligationBinder] = [];
+    while i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    nb = if b.var.raw == var.raw {
+      match b.domain {
+        #bdIntRange(r) -> if target_lo < r.lo {
+          b with { domain = #bdIntRange(r with { lo = target_lo }) }
+        } else { b },
+        _ -> b,
+      }
+    } else { b };
+    out' = out.push(nb);
+  }.out
 }
 
 /// Optional [IndSubgoals] returned by `build_validated_induction_subgoals`.
