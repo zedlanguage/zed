@@ -221,7 +221,10 @@ fn emit_boxed_int_div_mod<M: Module>(
         .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, pa, 0);
     let b_pos = fl.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, pb, 0);
     let dom_ok = fl.builder.ins().band(a_nonneg, b_pos);
-    let ok = fl.builder.ins().band(tag_ok, dom_ok);
+    let ok = match tag_ok {
+        Some(t) => fl.builder.ins().band(t, dom_ok),
+        None => dom_ok,
+    };
     let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
