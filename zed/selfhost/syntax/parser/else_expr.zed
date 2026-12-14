@@ -105,13 +105,10 @@ parse_else_tails(p: Parser, h: ParseHooks, start: Span, base: ExprId, in_head: b
 ///
 /// ## Returns
 /// The parser and the extended arm list.
-local parse_one_else_clause(
-  p: Parser,
-  h: ParseHooks,
-  else_span: Span,
-  in_head: bool,
-  arms: [ElseArm],
-) -> (Parser, [ElseArm]) {
+local parse_one_else_clause(p: Parser, h: ParseHooks, else_span: Span, in_head: bool, arms: [ElseArm]) -> (
+  Parser,
+  [ElseArm],
+) {
   f_arrow = h.expr.else_pattern_arrow_end_at;
   if !in_head && at(p, #lBrace) && f_arrow(p, h, p.pos + 1) is not #none {
     parse_braced_else_arms(p, h, else_span, arms)
@@ -148,12 +145,10 @@ local parse_one_else_clause(
 ///
 /// ## Returns
 /// The parser and the extended arm list.
-local parse_braced_else_arms(
-  p: Parser,
-  h: ParseHooks,
-  else_span: Span,
-  arms0: [ElseArm],
-) -> (Parser, [ElseArm]) {
+local parse_braced_else_arms(p: Parser, h: ParseHooks, else_span: Span, arms0: [ElseArm]) -> (
+  Parser,
+  [ElseArm],
+) {
   (p1, open_tok) = bump(p);
   prev_match = p1.in_match_arm;
   base_len = arms0.len;
@@ -185,12 +180,11 @@ local parse_braced_else_arms(
 ///
 /// ## Returns
 /// The parser, the arms, and `true` when the braced list continues.
-local braced_else_arm_step(
-  p: Parser,
-  h: ParseHooks,
-  arm_start: Span,
-  arms: [ElseArm],
-) -> (Parser, [ElseArm], bool) {
+local braced_else_arm_step(p: Parser, h: ParseHooks, arm_start: Span, arms: [ElseArm]) -> (
+  Parser,
+  [ElseArm],
+  bool,
+) {
   err_before = p.errors.len;
   f_arrow = h.expr.else_pattern_arrow_end_at;
   if f_arrow(p, h, p.pos) is not #none {
@@ -266,13 +260,10 @@ local is_else_arm_end(kind: TokenKind) -> bool = match kind {
 ///
 /// ## Returns
 /// The parser and the extended arm list.
-local parse_bare_else_arm(
-  p: Parser,
-  h: ParseHooks,
-  in_head: bool,
-  else_span: Span,
-  arms: [ElseArm],
-) -> (Parser, [ElseArm]) {
+local parse_bare_else_arm(p: Parser, h: ParseHooks, in_head: bool, else_span: Span, arms: [ElseArm]) -> (
+  Parser,
+  [ElseArm],
+) {
   body_start = current(p).span;
   insert_pat_at = span_new(body_start.file, body_start.start, body_start.start);
   (p1, body) = parse_else_body(p, h, in_head);

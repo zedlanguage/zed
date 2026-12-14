@@ -414,33 +414,6 @@ pub(crate) fn read_unit_source(
     Ok(source)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn covers_fs_ident_and_edit_helpers() {
-        assert_eq!(find_ident_offset("foo_bar foo", "foo"), Some(8));
-        assert_eq!(find_ident_offset("foobar", "foo"), None);
-        assert_eq!(apply_non_overlapping_edits("abc", Vec::new()), "abc");
-        let patched = apply_non_overlapping_edits(
-            "abcdef",
-            vec![
-                (1, 2, "X".to_owned()),
-                (1, 4, "LONG".to_owned()),
-                (2, 3, "SKIP".to_owned()),
-            ],
-        );
-        assert_eq!(patched, "aLONGef");
-        assert_eq!(
-            compute_entry_unit_path(None, Path::new("/")),
-            vec!["main".to_owned()]
-        );
-        assert!(discover_package_root(Path::new("/")).is_none());
-        assert!(discover_all_zed_units(Path::new("/nonexistent_zed_dir_xyz")).is_empty());
-    }
-}
-
 pub(crate) fn push_dot_prefixes(
     source: &str,
     start: usize,
@@ -472,5 +445,32 @@ pub(crate) fn push_dot_prefixes(
         } else {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_fs_ident_and_edit_helpers() {
+        assert_eq!(find_ident_offset("foo_bar foo", "foo"), Some(8));
+        assert_eq!(find_ident_offset("foobar", "foo"), None);
+        assert_eq!(apply_non_overlapping_edits("abc", Vec::new()), "abc");
+        let patched = apply_non_overlapping_edits(
+            "abcdef",
+            vec![
+                (1, 2, "X".to_owned()),
+                (1, 4, "LONG".to_owned()),
+                (2, 3, "SKIP".to_owned()),
+            ],
+        );
+        assert_eq!(patched, "aLONGef");
+        assert_eq!(
+            compute_entry_unit_path(None, Path::new("/")),
+            vec!["main".to_owned()]
+        );
+        assert!(discover_package_root(Path::new("/")).is_none());
+        assert!(discover_all_zed_units(Path::new("/nonexistent_zed_dir_xyz")).is_empty());
     }
 }

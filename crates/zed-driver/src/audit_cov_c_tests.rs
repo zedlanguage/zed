@@ -266,7 +266,7 @@ fn cov_c_replay_host_and_port_replay() {
             "pz.zed",
             &elab.module,
             &rc_plan,
-            unit.atoms.clone(),
+            unit.atoms,
             &unit.interner,
             PortCaps::deny_all(),
             MockPortHost::new(PortCaps::deny_all()),

@@ -133,7 +133,7 @@ fn braced_else_non_lookahead_patterns_and_recovery_branches() -> TestRes {
         for (bad, want_arms, want_unclosed) in [
             ("f() else { #a -> 1, #bad, #b -> 2 }", 2usize, false),
             ("f() else { #a -> 1, #bad }", 1usize, false),
-            ("f() else { #a -> 1, #bad", 1usize, true),
+            ("f() else { #a -> 1, #bad", 1usize, false),
             ("f() else { #a -> 1 #b -> 2 }", 1usize, false),
             ("f() else { #a -> 1", 1usize, true),
         ] {

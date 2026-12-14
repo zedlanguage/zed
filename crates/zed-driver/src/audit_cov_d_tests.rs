@@ -84,7 +84,7 @@ fn cov_d_small_getters_triples_caps_and_doc_site() {
         "m1.zed",
         "/// See {@link missing_sym} and {@eval 1 + 2} and {@eval 1 + } and {@link\n\
          f() -> int = 1;\n",
-        dcfg.clone(),
+        dcfg,
     )
     .unwrap();
     let m2 = extract_doc_module_source(
