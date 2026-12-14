@@ -114,25 +114,28 @@ reg_bug4_win_arm64_xdata_pairs(_k: int) -> (bool, int, int, int, int, int, int) 
   }
 } test { 0 -> (true, 217, 16, 202, 10, 225, 64) }
 
-/// Regression test for Bug 5: AArch64 DWARF CFI ULEB128 CFA offset (`>= 128`) and `DW_CFA_offset_extended`.
-reg_bug5_arm64_dwarf_cfi(_k: int) -> (int, int, int, int, int, int) {
+/// Regression test for Bug 5: AArch64 DWARF CFI ULEB128 CFA offset (`>= 128`), `DW_CFA_offset` for
+/// `x29`/`x30`/GPRs, 16-byte aligned `fp_base` for odd `saved_gprs.len`, and `DW_CFA_offset_extended`.
+reg_bug5_arm64_dwarf_cfi(_k: int) -> (int, int, int, int, int, int, int) {
   match abi_spec_for_target(TARGET_AARCH64_LINUX) {
-    #invalidTarget -> (-1, -1, -1, -1, -1, -1),
+    #invalidTarget -> (-1, -1, -1, -1, -1, -1, -1),
     spec -> {
       cfi = emit_dwarf_cfi_data(spec, [19], [8], 160);
-      // Bytes 0..3: DW_CFA_DEF_CFA(12), 31, ULEB128(160)=[160, 1]; Bytes 8..10: DW_CFA_offset_extended(5),
-      // ULEB128(72)=72, ULEB128(3)=3.
+      // Bytes 0..5: DW_CFA_DEF_CFA(12), 31, ULEB128(160)=[160, 1], DW_CFA_DEF_CFA_REGISTER(13), 29. Bytes
+      // 6..11: DW_CFA_offset x29(157, 20), x30(158, 19), x19(147, 18). Bytes 12..14:
+      // DW_CFA_offset_extended(5), ULEB128(72)=72, ULEB128(16)=16 (`fp_base=32`, CFA-128).
       (
         gi(cfi.cfa_bytes, 0, -1),
         gi(cfi.cfa_bytes, 2, -1),
         gi(cfi.cfa_bytes, 3, -1),
-        gi(cfi.cfa_bytes, 8, -1),
-        gi(cfi.cfa_bytes, 9, -1),
-        gi(cfi.cfa_bytes, 10, -1),
+        gi(cfi.cfa_bytes, 12, -1),
+        gi(cfi.cfa_bytes, 13, -1),
+        gi(cfi.cfa_bytes, 14, -1),
+        gi(cfi.saved_cfa_offs, 3, 0),
       )
     },
   }
-} test { 0 -> (DW_CFA_DEF_CFA, 160, 1, 5, 72, 3) }
+} test { 0 -> (DW_CFA_DEF_CFA, 160, 1, 5, 72, 16, -128) }
 
 local check_cryptosafe_tid(tid: int) -> (bool, int) = match abi_spec_for_target(tid) {
   #invalidTarget -> (false, -1),
