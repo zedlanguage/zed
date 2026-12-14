@@ -102,7 +102,7 @@ fn record_make_atom_wrap_guarded_intrinsic_and_phantom_state() -> TestRes {
     let (tb_ok, tbp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])?;
     b.set_region_results(tb_ok, &[mp[2], tbp[0]])?;
     let (_, th_ok) = b.emit_theta(r_main, tb_ok, &[mp[1]], out_i, sp())?;
-    b.set_region_results(r_main, &[ub_taint[0], gb_taint[0], rec_clean[0], th_ok[0]])?;
+    b.set_region_results(r_main, &[ub_taint[0], gb_taint[0], rec_clean[0]])?;
 
     let mut m = b.finish();
     m.cpu_tiers.push(CpuTierSpec::baseline(TargetArch::host()));
