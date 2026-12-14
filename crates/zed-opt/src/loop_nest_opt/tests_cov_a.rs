@@ -251,7 +251,7 @@ fn util_purity_trap_slots_and_materialization_exhaustive() -> Res {
         t.b.emit_apply(r_app, ApplyTarget::Direct(hfid), &[pv[0]], &[f_int()], t.sp)?;
     t.b.set_region_results(r_app, &ao)?;
 
-    let (lb, lbp) = t.reg(RegionKind::LambdaBody, &[f_int()])?;
+    let (lb, lbp) = t.reg(RegionKind::Lambda, &[f_int()])?;
     t.b.set_region_results(lb, &lbp)?;
     let (r_lam, _) = t.reg(RegionKind::GammaBranch, &[])?;
     let (_, lo) = t.b.emit_lambda(r_lam, lb, 1, 1, &[], f_int(), t.sp)?;

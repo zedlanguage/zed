@@ -52,7 +52,7 @@ fn types_display_error_and_clif_dumps_for_all_ops_and_opt_levels() -> TestRes {
         ] {
             assert_eq!(op.elem(), elem);
             assert!(set.insert(op));
-            for opt in [OptLevel::None, OptLevel::Speed, OptLevel::SpeedAndSize] {
+            for opt in [OptLevel::Fast, OptLevel::Speed] {
                 let clif = dump_loop_vec_par_clif(op, opt)?;
                 assert!(clif.contains(vt) && clif.contains("iadd"));
                 for div_tok in ["sdiv", "udiv", "srem", "urem"] {
