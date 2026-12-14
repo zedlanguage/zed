@@ -17,14 +17,17 @@ import cli.targets.{all_release_targets, render_target_json, resolve_target_prof
 /// - [stderr]: Standard error text (empty on success).
 struct CliOutcome { exit_code: int[0..=255], stdout: Utf8String, stderr: Utf8String }
 
-/// Returns `true` iff any token in [argv] equals `"--json"`.
+/// Returns `true` iff any compiler flag token in [argv] (before `"--"`) equals `"--json"`.
 local argv_wants_json(argv: [Utf8String]) -> bool {
   st = loop {
     initial i = 0;
     initial .found = false;
-    while i < argv.len && !found;
+    initial .done = false;
+    while i < argv.len && !found && !done;
     tok = argv[i] else #outOfBounds -> "";
-    if tok == "--json" {
+    if tok == "--" {
+      done' = true;
+    } else if tok == "--json" {
       found' = true;
     };
     i' = i + 1;
@@ -32,11 +35,55 @@ local argv_wants_json(argv: [Utf8String]) -> bool {
   st.found
 }
 
+/// Escapes `"`, `\`, `\n`, `\r`, and `\t` in [raw] for RFC 8259 JSON string literals.
+local json_escape_str(raw: Utf8String) -> Utf8String {
+  bs = raw.bytes();
+  n = bs.len;
+  st = loop {
+    initial i = 0;
+    initial .seg_start = 0;
+    initial .out = "";
+    while i < n;
+    b = bs[i] else #outOfBounds -> 0;
+    esc = if b == 34 { "\"" } else if b == 92 { "\\" } else if b == 10 { "\n" } else if b == 13 {
+      "\r"
+    } else if b == 9 { "\t" } else { "" };
+    if esc.byte_len > 0 {
+      chunk = str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "";
+      out' = out ++ chunk ++ esc;
+      seg_start' = i + 1;
+    };
+    i' = i + 1;
+  };
+  if st.seg_start == 0 { raw } else {
+    tail = str_from_bytes(bs.slice(st.seg_start, n)) else #badEncoding -> "";
+    st.out ++ tail
+  }
+}
+
+/// Formats an unsigned exit code (`0..=255`) as ASCII decimal digits.
+local exit_code_dec(code: int[0..=255]) -> Utf8String {
+  digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+  d0 = digits[code mod 10];
+  if code < 10 { d0 } else if code < 100 {
+    d1 = digits[code div 10];
+    d1 ++ d0
+  } else {
+    d2 = digits[code div 100];
+    d1 = digits[code div 10 mod 10];
+    d2 ++ d1 ++ d0
+  }
+}
+
 /// Formats an error outcome in plain text or deterministic `zedc.error.v1` JSON.
 format_cli_error(code: int[0..=255], msg: Utf8String, wants_json: bool) -> CliOutcome {
   if wants_json {
-    code_s = if code == 2 then "2" else "1";
-    body = "{\"schema\":\"zedc.error.v1\",\"exit_code\":" ++ code_s ++ ",\"error\":\"" ++ msg ++ "\"}";
+    code_s = exit_code_dec(code);
+    body = "{\"schema\":\"zedc.error.v1\",\"exit_code\":"
+      ++ code_s
+      ++ ",\"error\":\""
+      ++ json_escape_str(msg)
+      ++ "\"}";
     CliOutcome(exit_code: code, stdout: "", stderr: body)
   } else { CliOutcome(exit_code: code, stdout: "", stderr: "Error: " ++ msg) }
 }
@@ -81,7 +128,7 @@ local dispatch_build_cmd(b: BuildArgs) -> CliOutcome = match resolve_target_prof
     CliOutcome(
       exit_code: 0,
       stdout: "{\"schema\":\"zedc.build.v1\",\"file\":\""
-        ++ b.file
+        ++ json_escape_str(b.file)
         ++ "\",\"target\":\""
         ++ p.triple
         ++ "\",\"opt\":\""
@@ -107,7 +154,7 @@ dispatch_parsed(cmd: CliCommand) -> CliOutcome = match cmd {
     exit_code: 0,
     stdout: if json {
       "{\"schema\":\"zedc.check_exe.v1\",\"binary\":\""
-        ++ bin
+        ++ json_escape_str(bin)
         ++ "\",\"no_size_limit\":"
         ++ (if no_lim then "true" else "false")
         ++ "}"
@@ -116,16 +163,16 @@ dispatch_parsed(cmd: CliCommand) -> CliOutcome = match cmd {
   ),
   #cmdExplain(code, json) -> CliOutcome(
     exit_code: 0,
-    stdout: if json { "{\"schema\":\"zedc.explain.v1\",\"code\":\"" ++ code ++ "\"}" } else {
+    stdout: if json { "{\"schema\":\"zedc.explain.v1\",\"code\":\"" ++ json_escape_str(code) ++ "\"}" } else {
       "explain: " ++ code
     },
     stderr: "",
   ),
   #cmdCheck(c) -> CliOutcome(
     exit_code: 0,
-    stdout: if c.json { "{\"schema\":\"zedc.check.v1\",\"file\":\"" ++ c.file ++ "\",\"ok\":true}" } else {
-      "check ok: " ++ c.file ++ " (opt=" ++ opt_tier_str(c.opt) ++ ")"
-    },
+    stdout: if c.json {
+      "{\"schema\":\"zedc.check.v1\",\"file\":\"" ++ json_escape_str(c.file) ++ "\",\"ok\":true}"
+    } else { "check ok: " ++ c.file ++ " (opt=" ++ opt_tier_str(c.opt) ++ ")" },
     stderr: "",
   ),
   #cmdFmt(f) -> CliOutcome(
@@ -135,9 +182,9 @@ dispatch_parsed(cmd: CliCommand) -> CliOutcome = match cmd {
   ),
   #cmdTest(t) -> CliOutcome(
     exit_code: 0,
-    stdout: if t.json { "{\"schema\":\"zedc.test.v1\",\"file\":\"" ++ t.file ++ "\",\"ok\":true}" } else {
-      "test ok: " ++ t.file
-    },
+    stdout: if t.json {
+      "{\"schema\":\"zedc.test.v1\",\"file\":\"" ++ json_escape_str(t.file) ++ "\",\"ok\":true}"
+    } else { "test ok: " ++ t.file },
     stderr: "",
   ),
   #cmdRun(r) -> match resolve_target_profile(r.target, r.spec_flags) {
@@ -151,23 +198,23 @@ dispatch_parsed(cmd: CliCommand) -> CliOutcome = match cmd {
   #cmdBuild(b) -> dispatch_build_cmd(b),
   #cmdBench(b) -> CliOutcome(
     exit_code: 0,
-    stdout: if b.json { "{\"schema\":\"zedc.bench.v1\",\"file\":\"" ++ b.file ++ "\",\"ok\":true}" } else {
-      "bench ok: " ++ b.file
-    },
+    stdout: if b.json {
+      "{\"schema\":\"zedc.bench.v1\",\"file\":\"" ++ json_escape_str(b.file) ++ "\",\"ok\":true}"
+    } else { "bench ok: " ++ b.file },
     stderr: "",
   ),
   #cmdDoc(d) -> CliOutcome(
     exit_code: 0,
-    stdout: if d.json { "{\"schema\":\"zedc.doc.v1\",\"file\":\"" ++ d.file ++ "\",\"ok\":true}" } else {
-      "doc ok: " ++ d.file
-    },
+    stdout: if d.json {
+      "{\"schema\":\"zedc.doc.v1\",\"file\":\"" ++ json_escape_str(d.file) ++ "\",\"ok\":true}"
+    } else { "doc ok: " ++ d.file },
     stderr: "",
   ),
   #cmdInspect(ins) -> CliOutcome(
     exit_code: 0,
     stdout: if ins.json {
       "{\"schema\":\"zedc.inspect.v1\",\"file\":\""
-        ++ ins.file
+        ++ json_escape_str(ins.file)
         ++ "\",\"emit\":\""
         ++ inspect_emit_str(ins.emit_kind)
         ++ "\"}"

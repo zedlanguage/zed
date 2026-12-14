@@ -28,7 +28,7 @@ TUPLE2_CHUNK_SLOTS: int = 2048;
 ///
 /// ## Returns
 /// `true` when RC inc/dec must skip [raw].
-niched_raw_is_sentinel(raw: int) -> bool = raw == 0 || raw mod 8 != 0;
+niched_raw_is_sentinel(raw: int) -> bool = raw <= 0 || raw mod 8 != 0;
 
 /// Encodes a bare atom ID [atom_id] into its 64-bit niched representation relative to [sentinel].
 ///
@@ -95,26 +95,31 @@ local handle_to_slot(raw: int) -> int = raw div 8 - 1;
 /// Pair `(updated_slab, raw_handle)`.
 pair_slab_alloc(slab: PairSlabModel, left: int, right: int) -> (PairSlabModel, int) {
   node = NichedNodeSlot(rc: 1, left:, right:);
-  if slab.free_list.len > 0 {
-    top = slab.free_list.len - 1;
-    idx = slab.free_list[top] else #outOfBounds -> 0;
-    fl = slab.free_list.slice(0, top);
-    slots = slab.slots.set(idx, node) else #outOfBounds -> slab.slots;
-    next = slab with {
-      slots = slots,
-      free_list = fl,
-      live_nodes = slab.live_nodes + 1,
-      total_allocs = slab.total_allocs + 1,
-    };
-    (next, slot_to_handle(idx))
-  } else {
-    idx = slab.slots.len;
-    next = slab with {
-      slots = slab.slots.push(node),
-      live_nodes = slab.live_nodes + 1,
-      total_allocs = slab.total_allocs + 1,
-    };
-    (next, slot_to_handle(idx))
+  match slab {
+    PairSlabModel(slots:, free_list:, live_nodes:, total_allocs:, total_reuses:) -> match free_list.pop() {
+      #empty -> {
+        idx = slots.len;
+        next = PairSlabModel(
+          slots: slots.push(node),
+          free_list: [],
+          live_nodes: live_nodes + 1,
+          total_allocs: total_allocs + 1,
+          total_reuses:,
+        );
+        (next, slot_to_handle(idx))
+      },
+      (fl, idx) -> {
+        slots1 = slots.set(idx, node) else #outOfBounds -> [];
+        next = PairSlabModel(
+          slots: slots1,
+          free_list: fl,
+          live_nodes: live_nodes + 1,
+          total_allocs: total_allocs + 1,
+          total_reuses: total_reuses + 1,
+        );
+        (next, slot_to_handle(idx))
+      },
+    },
   }
 }
 
@@ -152,9 +157,8 @@ pair_slab_dec_rc(slab: PairSlabModel, raw: int) -> PairSlabModel = if niched_raw
     initial .cur_slab = slab;
     initial .work = [raw];
     while work.len > 0;
-    top = work.len - 1;
-    item = work[top] else #outOfBounds -> 0;
-    rest = work.slice(0, top);
+    (rest_raw, item) = work.pop() else #empty -> ([], 0);
+    rest: [int] = rest_raw;
     (cur_slab', work') = if niched_raw_is_sentinel(item) { (cur_slab, rest) } else {
       idx = handle_to_slot(item);
       slot = cur_slab.slots[idx] else #outOfBounds -> NichedNodeSlot(rc: 0, left: 0, right: 0);
