@@ -412,6 +412,11 @@ fn direct_plan_domain_and_path_cond_edges() -> Res {
     ];
     let deps = [vec![1], vec![2]];
     let doms = [ParamDomain(DimRange::FULL)];
+    let empty_scan = BodyScan {
+        parent: DenseMap::new(),
+        else_parent: DenseMap::new(),
+        calls: Vec::new(),
+    };
     for calls in [
         [(root_c0, 0), (root_c0, 1)],
         [(NodeId(999), 0), (NodeId(998), 1)],
@@ -420,6 +425,7 @@ fn direct_plan_domain_and_path_cond_edges() -> Res {
     ] {
         let inp = DomainInput {
             body,
+            scan: &empty_scan,
             pcs: &pcs,
             calls: &calls,
             deps: &deps,

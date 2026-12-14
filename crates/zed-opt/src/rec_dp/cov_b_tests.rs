@@ -390,3 +390,107 @@ fn else_handle_calls_and_matrix_to_rolling_fallbacks_match_jit() -> Res {
     assert!(!pcs[0].exact);
     Ok(())
 }
+
+#[test]
+fn plan_matrix_rejects_post_processing_and_trapping_ops_on_leaf_path() -> Res {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let ps = [ParamSpec::named(it.intern("n"), i_f())];
+    let mut syms = Vec::new();
+    for (name, add_post, leaf_trap, parent_trap) in [
+        ("fib_post", true, false, false),
+        ("fib_leaf_trap", false, true, false),
+        ("fib_parent_trap", false, false, true),
+    ] {
+        let sym = it.intern(name);
+        syms.push(sym);
+        let (fid, body, p) = b.begin_function(sym, &ps, true, sp())?;
+        let n = p[0];
+        let c1 = b
+            .emit_const(body, ConstVal::Int(Int::from(1)), i_f(), sp())?
+            .1;
+        let c2 = b
+            .emit_const(body, ConstVal::Int(Int::from(2)), i_f(), sp())?
+            .1;
+        let cond = b.emit_prim(body, PrimOp::Le, &[n, c1], b_f(), sp())?.1;
+        let (b_else, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let nm1 = b.emit_prim(b_else, PrimOp::Sub, &[n, c1], i_f(), sp())?.1;
+        let nm2 = b.emit_prim(b_else, PrimOp::Sub, &[n, c2], i_f(), sp())?.1;
+        let o1 = b
+            .emit_apply(b_else, ApplyTarget::Direct(fid), &[nm1], &[i_f()], sp())?
+            .1[0];
+        let o2 = b
+            .emit_apply(b_else, ApplyTarget::Direct(fid), &[nm2], &[i_f()], sp())?
+            .1[0];
+        let sum = b.emit_prim(b_else, PrimOp::Add, &[o1, o2], i_f(), sp())?.1;
+        if leaf_trap {
+            let _ = b.emit_prim(b_else, PrimOp::Div, &[n, c1], i_f(), sp())?;
+        }
+        b.set_region_results(b_else, &[sum])?;
+        let (b_then, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(b_then, &[n])?;
+        let g_out = b
+            .emit_gamma(body, cond, &[], &[b_else, b_then], &[i_f()], sp())?
+            .1[0];
+        if parent_trap {
+            let _ = b.emit_prim(body, PrimOp::Div, &[n, c1], i_f(), sp())?;
+        }
+        let res = if add_post {
+            b.emit_prim(body, PrimOp::Add, &[g_out, c1], i_f(), sp())?.1
+        } else {
+            g_out
+        };
+        b.set_region_results(body, &[res])?;
+    }
+    let before = b.finish();
+    let mut after = before.clone();
+    let st = rec_dp_module(&mut after, &it, &RecDpConfig::default())?;
+    assert_eq!(st.matrix_lowered, 0);
+    assert_eq!(st.rolling_lowered, 3);
+    for sym in syms {
+        for q in [-1, 0, 1, 2, 5, 7] {
+            assert_jit_eq(&before, &after, &it, sym, &[q])?;
+        }
+    }
+    use super::DpMode;
+    use super::analyze_domain::{DomainInput, plan_domain};
+    use super::guard::DimRange;
+    let f0 = zed_zir::FuncId(0);
+    let body0 = before.funcs.get(f0).ok_or("f0")?.body;
+    let scan0 = super::analyze::scan_body(&before, f0, body0).map_err(|_| "scan0")?;
+    let leaf0 = before.nodes.get(scan0.calls[0]).ok_or("c0")?.region;
+    let p0 = before.regions.get(body0).ok_or("r0")?.params[0];
+    let resolve = |v: ValueId| v;
+    let ctx = GuardCtx {
+        module: &before,
+        rec_params: &[p0],
+        resolve: &resolve,
+    };
+    let mut arena = GuardArena::default();
+    let calls0 = [(scan0.calls[0], 0), (scan0.calls[1], 1)];
+    let pcs0 = path_conditions(&ctx, &mut arena, &scan0, body0, &calls0);
+    let (deps0, doms0) = ([vec![1], vec![2]], [ParamDomain(DimRange::FULL)]);
+    let mut bad_p = DenseMap::new();
+    bad_p.insert(leaf0, (zed_zir::NodeId(999), 0));
+    for parent in [DenseMap::new(), bad_p] {
+        let sc = BodyScan {
+            parent,
+            else_parent: DenseMap::new(),
+            calls: scan0.calls.clone(),
+        };
+        let inp = DomainInput {
+            body: body0,
+            scan: &sc,
+            pcs: &pcs0,
+            calls: &calls0,
+            deps: &deps0,
+            rec_pos: &[0],
+            doms: &doms0,
+        };
+        assert_eq!(
+            plan_domain(&ctx, &mut arena, &inp).map_err(|_| "dp")?.mode,
+            DpMode::Rolling
+        );
+    }
+    Ok(())
+}
