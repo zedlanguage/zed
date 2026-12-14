@@ -19,10 +19,12 @@ import syntax.ast.ids.{DeclId, ExprId};
 import stage1_driver.static_ext.{
   check_call_args_static,
   check_compile_secret_arg,
+  check_order_zip_static,
   check_special_call_static,
   check_unit_to_conversion,
   extract_to_unit_arg,
   is_affine_unit_shift,
+  units_commensurable,
 };
 
 import stage1_driver.static_facets.{
@@ -39,7 +41,6 @@ import stage1_driver.static_facets.{
   is_tainted,
   is_unbound_exposed_block,
   static_int_in_range,
-  units_commensurable,
   unwrap_decl_annots_static,
 };
 
@@ -152,7 +153,7 @@ local check_expr_static(
         if lu != "" && ru != "" && lu != ru {
           if is_add_sub && !is_affine_unit_shift(lu, ru) {
             err_check("E_UNIT_MISMATCH: incompatible units `" ++ lu ++ "` and `" ++ ru ++ "`")
-          } else if is_cmp {
+          } else if is_cmp && !units_commensurable(lu, ru) {
             err_check("E_UNIT_COMPARISON_REJECTED: cannot compare `" ++ lu ++ "` with `" ++ ru ++ "`")
           } else { #ok }
         } else { #ok }
@@ -234,10 +235,13 @@ local check_expr_static(
   },
   #methodCall(mc) -> match check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, mc.receiver) {
     #err(e) -> #err(e),
-    #ok -> if interner_resolve_or_empty(it, mc.method) == "to" {
-      (_bt, bu) = infer_expr_facets(arena, it, fn_map, env, mc.receiver);
-      check_unit_to_conversion(bu, extract_to_unit_arg(arena, it, mc.args))
-    } else { #ok },
+    #ok -> {
+      mnm = interner_resolve_or_empty(it, mc.method);
+      if mnm == "to" {
+        (_bt, bu) = infer_expr_facets(arena, it, fn_map, env, mc.receiver);
+        check_unit_to_conversion(bu, extract_to_unit_arg(arena, it, mc.args))
+      } else if mnm == "zip" { check_order_zip_static(arena, it, env, mc.receiver, mc.args) } else { #ok }
+    },
   },
   #else(ee) -> check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, ee.expr),
   _ -> #ok,

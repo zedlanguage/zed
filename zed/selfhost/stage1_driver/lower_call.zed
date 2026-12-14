@@ -27,8 +27,9 @@ import stage1_driver.ir_build.{
 import stage1_driver.lower_agg.{emit_atom_ctor, finish_field_or_prop, finish_struct_ctor, make_struct_agg};
 
 import stage1_driver.lower_builtins_ext.{
-  prepend_lower_val,
+  coerce_f64_vreg,
   emit_pure_bitwise,
+  prepend_lower_val,
   try_lower_any_method,
   try_lower_ext_builtin_call,
 };
@@ -54,7 +55,6 @@ import stage1_driver.lower_rt_str.{is_const_str_idx_total};
 import stage1_driver.overload.{resolve_fn_overload};
 
 import stage1_driver.lower_util.{
-  expect_f64_vreg,
   expect_int_vreg,
   expect_scalar_vreg,
   flatten_lower_val,
@@ -147,6 +147,10 @@ emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
         (b1, z) = irb_const_i64(em.b, 0);
         Emit(b: irb_emit_ret_checked(b1, z, ro.wipe_vregs), exts: em.exts)
       },
+      #f64 -> match coerce_f64_vreg(fn_cnt, em, val, "function return") {
+        #err(e) -> #err(e),
+        (em1, fv) -> Emit(b: irb_emit_ret_checked(em1.b, fv, ro.wipe_vregs), exts: em1.exts),
+      },
       #any -> match box_val_to_word(fn_cnt, em, val) {
         #err(e) -> #err(e),
         (em1, w) -> Emit(b: irb_emit_ret_checked(em1.b, w, ro.wipe_vregs), exts: em1.exts),
@@ -220,11 +224,12 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
           },
         };
       } else if match want_ty { #f64 -> true, _ -> false } {
-        match expect_f64_vreg(lv, "call argument") {
+        match coerce_f64_vreg(fn_cnt, cur, lv, "call argument") {
           #err(e) -> {
             err' = #err(e);
           },
-          fv -> {
+          (em1, fv) -> {
+            cur' = em1;
             flat' = flat.push(fv);
           },
         };
@@ -479,15 +484,10 @@ finish_call_emit(
           },
           fsig -> call_fn_sig(ro, em, fsig, avs, false),
         },
-        sidx -> wrap_call(
-          finish_struct_ctor(
-            ro,
-            em,
-            ro.mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout(),
-            args,
-            avs,
-          ),
-        ),
+        sidx -> {
+          sl = ro.mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout();
+          wrap_call(finish_struct_ctor(ro, em, sl, args, avs))
+        },
       },
       (em1, rv) -> CallRes(em: em1, val: rv, termed: false),
     },

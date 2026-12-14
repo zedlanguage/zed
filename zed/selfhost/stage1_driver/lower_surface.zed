@@ -39,7 +39,9 @@ import stage1_driver.lower_surface_ext.{
   try_lower_str_prop_ext,
 };
 
-import stage1_driver.lower_util.{expect_f64_vreg, expect_int_vreg, lower_val_type};
+import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
+
+import stage1_driver.lower_util.{expect_int_vreg, lower_val_type};
 
 import stage1_driver.s1_types.{S1Type, atom_tag_id};
 
@@ -158,12 +160,12 @@ step_bin_pow(ro: LowerRo, m: Machine, vs: [LowerVal], lhs_lv: LowerVal, rv: Lowe
   is_f = match lower_val_type(lhs_lv) { #f64 -> true, _ -> false }
     || match lower_val_type(rv) { #f64 -> true, _ -> false };
   if is_f {
-    match expect_f64_vreg(lhs_lv, "`**` lhs") {
+    match coerce_f64_vreg(ro.mod_env.fns.len, em0, lhs_lv, "`**` lhs") {
       #err(e) -> #err(e),
-      vl -> match expect_f64_vreg(rv, "`**` rhs") {
+      (em_a, vl) -> match coerce_f64_vreg(ro.mod_env.fns.len, em_a, rv, "`**` rhs") {
         #err(e) -> #err(e),
-        vr -> {
-          (em1, out) = emit_rt_call_f64(ro.mod_env.fns.len, em0, "s1_f64_pow", [vl, vr]);
+        (em_b, vr) -> {
+          (em1, out) = emit_rt_call_f64(ro.mod_env.fns.len, em_b, "s1_f64_pow", [vl, vr]);
           m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(out, #f64)) }
         },
       },
@@ -249,6 +251,18 @@ step_bin_in(ro: LowerRo, m: Machine, vs: [LowerVal], op: BinOp, lhs_lv: LowerVal
         );
         finish_bool_pred(m, vs, em2, hit, is_not)
       },
+      #boxed(cp, _) -> {
+        (em2, hit) = emit_rt_call(ro.mod_env.fns.len, em1, "s1_ext_stub2", [cp, kw]);
+        finish_bool_pred(m, vs, em2, hit, is_not)
+      },
+      #agg(_) -> {
+        (em2, hit) = emit_rt_call(ro.mod_env.fns.len, em1, "s1_ext_stub1", [kw]);
+        finish_bool_pred(m, vs, em2, hit, is_not)
+      },
+      #val(cp, #int) -> {
+        (em2, hit) = emit_rt_call(ro.mod_env.fns.len, em1, "s1_ext_stub2", [cp, kw]);
+        finish_bool_pred(m, vs, em2, hit, is_not)
+      },
       _ -> err_check("`in` rhs must be array, Map, or Set"),
     },
   }
@@ -332,8 +346,16 @@ try_lower_arr_hof_method(
       },
     }
   }
-} else if method == "foldl" || method == "scan" && avs.len == 2 {
-  if avs.len != 2 { err_check("`" ++ method ++ "` expects 2 arguments (init, fn)") } else {
+} else if method == "zip" && avs.len == 1 {
+  match box_val_to_word(fn_cnt, em, avs[0] else #outOfBounds -> #void) {
+    #err(e) -> #err(e),
+    (em1, ow) -> {
+      (em2, np) = emit_rt_call(fn_cnt, em1, "s1_ext_stub2", [ptr, ow]);
+      (em2, #arr(np, #any, -1))
+    },
+  }
+} else if method == "foldl" || method == "scan" && (avs.len == 2 || avs.len == 3) {
+  if avs.len < 2 || avs.len > 3 { err_check("`" ++ method ++ "` expects 2 arguments (init, fn)") } else {
     init_v = avs[0] else #outOfBounds -> #void;
     clo = avs[1] else #outOfBounds -> #void;
     rty = match val_type_of(clo) { #fn(_, rt) -> rt, _ -> val_type_of(init_v) };
@@ -378,23 +400,23 @@ try_lower_math_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
   usym = math_unary_sym(cname);
   if usym != "" {
     if avs.len != 1 { err_check("`" ++ cname ++ "` expects 1 argument") } else {
-      match expect_f64_vreg(avs[0] else #outOfBounds -> #void, cname) {
+      match coerce_f64_vreg(fn_cnt, em, avs[0] else #outOfBounds -> #void, cname) {
         #err(e) -> #err(e),
-        v -> {
-          (em1, out) = emit_rt_call_f64(fn_cnt, em, usym, [v]);
+        (em0, v) -> {
+          (em1, out) = emit_rt_call_f64(fn_cnt, em0, usym, [v]);
           (em1, #val(out, #f64))
         },
       }
     }
   } else if cname == "pow" || cname == "atan2" {
     if avs.len != 2 { err_check("`" ++ cname ++ "` expects 2 arguments") } else {
-      match expect_f64_vreg(avs[0] else #outOfBounds -> #void, cname) {
+      match coerce_f64_vreg(fn_cnt, em, avs[0] else #outOfBounds -> #void, cname) {
         #err(e) -> #err(e),
-        a -> match expect_f64_vreg(avs[1] else #outOfBounds -> #void, cname) {
+        (em_a, a) -> match coerce_f64_vreg(fn_cnt, em_a, avs[1] else #outOfBounds -> #void, cname) {
           #err(e) -> #err(e),
-          b -> {
+          (em_b, b) -> {
             sym = if cname == "pow" then "s1_f64_pow" else "s1_f64_atan2";
-            (em1, out) = emit_rt_call_f64(fn_cnt, em, sym, [a, b]);
+            (em1, out) = emit_rt_call_f64(fn_cnt, em_b, sym, [a, b]);
             (em1, #val(out, #f64))
           },
         },
@@ -453,4 +475,7 @@ step_surface_expr(ro: LowerRo, m: Machine, expr: Expr, in_tail: bool) -> Machine
 
 /// Delegates unresolved identifier lookup for builtin HOF names (`min`, `max`).
 resolve_surface_ident(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine
-  | CompileErr = resolve_builtin_fn_ident(ro, m, nm);
+  | CompileErr = if ro.mod_env.struct_by_name.contains(nm) || ro.mod_env.aliases.contains(nm) {
+  (b1, z) = irb_const_i64(m.st.b, 0);
+  m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(z, #any)) }
+} else { resolve_builtin_fn_ident(ro, m, nm) };

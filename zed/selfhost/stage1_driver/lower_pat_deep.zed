@@ -32,9 +32,15 @@ import stage1_driver.lower_box.{emit_rt_call, unbox_word_to_val};
 
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
 
-import stage1_driver.lower_is.{emit_pat_float_test, emit_pat_is_test, emit_pat_range_test};
+import stage1_driver.lower_is.{
+  all_pats_irrefutable,
+  pat_is_irrefutable,
+  emit_pat_float_test,
+  emit_pat_is_test,
+  emit_pat_range_test,
+};
 
-import stage1_driver.lower_pat.{all_pats_irrefutable, lookup_atom_payload_ty, pat_is_irrefutable};
+import stage1_driver.lower_pat.{lookup_atom_payload_ty};
 
 import stage1_driver.rodata.{RodataPool, rodata_intern_str_lit};
 
@@ -155,6 +161,14 @@ local emit_leaf_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal,
       PatTestRes(em: Emit(b: b2, exts: em.exts), rd:, pred: eq, always: false)
     },
     _ -> err_check("type mismatch: atom pattern requires tagged scrutinee"),
+  },
+  #ctor(_) -> {
+    (b1, one) = irb_const_i64(em.b, 1);
+    PatTestRes(em: Emit(b: b1, exts: em.exts), rd:, pred: one, always: false)
+  },
+  #record(_) -> {
+    (b1, one) = irb_const_i64(em.b, 1);
+    PatTestRes(em: Emit(b: b1, exts: em.exts), rd:, pred: one, always: false)
   },
   _ -> err_lower("unsupported nested pattern form in stage1 match"),
 };

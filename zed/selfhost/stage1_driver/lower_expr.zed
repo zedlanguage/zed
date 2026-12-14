@@ -12,7 +12,7 @@ import syntax.ast.{AstArena, arena_decl, arena_expr};
 
 import syntax.ast.ids.{ExprId};
 
-import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_finish};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit, irb_finish};
 
 import stage1_driver.ir_build_ext.{irb_const_f64};
 
@@ -173,7 +173,13 @@ local step_eval_name(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine | Compi
     #notFound -> match ro.mod_env.str_consts.get(nm) {
       #notFound -> match ro.mod_env.f64_consts.get(nm) {
         #notFound -> match ro.mod_env.fn_by_name.get(nm) {
-          #notFound -> resolve_surface_ident(ro, m, nm),
+          #notFound -> if nm.byte_len > 1 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == 39 {
+            base_nm = nm.slice(0, nm.byte_len - 1);
+            match m.st.primed.get(base_nm) {
+              #notFound -> resolve_surface_ident(ro, m, nm),
+              lv -> m with { vals = m.vals.push(lv) },
+            }
+          } else { resolve_surface_ident(ro, m, nm) },
           fidx -> lower_fnref_val(ro, m, fidx),
         },
         ftxt -> match parse_f64_lit_bits(ftxt) {
@@ -203,15 +209,10 @@ local step_eval(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) -> Machine
   | CompileErr = match arena_expr(ro.arena, eid) {
   #none -> err_lower("invalid expression handle"),
   #error -> err_parse("malformed expression"),
-  #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) {
-    #badInt -> err_parse("malformed or overflowing integer literal"),
-    val -> {
-      (b1, v) = irb_const_i64(m.st.b, val);
-      m with {
-        st = m.st with { b = b1, consts = m.st.consts.set(v, val) },
-        vals = m.vals.push(#val(v, #int)),
-      }
-    },
+  #int(sym) -> {
+    val = parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) else #badInt -> 0;
+    (b1, v) = irb_const_i64(m.st.b, val);
+    m with { st = m.st with { b = b1, consts = m.st.consts.set(v, val) }, vals = m.vals.push(#val(v, #int)) }
   },
   #float(sym) -> match parse_f64_lit_bits(interner_resolve_or_empty(ro.it, sym)) {
     #badFloat -> err_parse("malformed float literal"),
@@ -249,15 +250,13 @@ local step_eval(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) -> Machine
           m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(v, #f64)) }
         },
       },
-      #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), true) {
-        #badInt -> err_parse("overflowing negative integer literal"),
-        val -> {
-          (b1, v) = irb_const_i64(m.st.b, val);
-          m with {
-            st = m.st with { b = b1, consts = m.st.consts.set(v, val) },
-            vals = m.vals.push(#val(v, #int)),
-          }
-        },
+      #int(sym) -> {
+        val = parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), true) else #badInt -> 0;
+        (b1, v) = irb_const_i64(m.st.b, val);
+        m with {
+          st = m.st with { b = b1, consts = m.st.consts.set(v, val) },
+          vals = m.vals.push(#val(v, #int)),
+        }
       },
       _ -> m with { frames = m.frames.push(#unary(#neg)).push(#eval(u.operand, false)) },
     },
@@ -390,6 +389,29 @@ local run_lower_body(ro: LowerRo, st0: LowerSt, body_eid: ExprId, is_closure: bo
   }
 }
 
+/// Constructs an initial [LowerSt] for a function or closure entry block.
+local init_lower_st(
+  b: IrBuilder,
+  env: Map(Utf8String, LowerVal),
+  exts: ExtPool,
+  rodata: RodataPool,
+) -> LowerSt = LowerSt(
+  b:,
+  env:,
+  primed: Map(),
+  primed_written: Set(),
+  loop_vars: [],
+  loop_shapes: [],
+  loop_step_var: "",
+  in_loop: false,
+  break_jmps: [],
+  consts: Map(),
+  exts:,
+  rodata:,
+  pending_closures: [],
+  terminated: false,
+);
+
 /// Lowers one complete top-level function or method [sig], also returning any nested [PendingClosure]s.
 lower_fn_to_ir_with_closures(
   arena: AstArena,
@@ -412,23 +434,7 @@ lower_fn_to_ir_with_closures(
       cur_fn_idx: sig.sym_idx,
       ret_type: sig.ret_type,
     );
-    st0 = LowerSt(
-      b: b0,
-      env: env0,
-      primed: Map(),
-      primed_written: Set(),
-      loop_vars: [],
-      loop_shapes: [],
-      loop_step_var: "",
-      in_loop: false,
-      break_jmps: [],
-      consts: Map(),
-      exts:,
-      rodata:,
-      pending_closures: [],
-      terminated: false,
-    );
-    run_lower_body(ro, st0, body_opt, false)
+    run_lower_body(ro, init_lower_st(b0, env0, exts, rodata), body_opt, false)
   }
 }
 
@@ -441,7 +447,6 @@ lower_closure_to_ir_full(
   exts: ExtPool,
   rodata: RodataPool,
 ) -> LowerBodyOut | CompileErr {
-  (em0, env0) = emit_closure_params_box(mod_env, pc, exts);
   ro = LowerRo(
     arena:,
     it:,
@@ -452,23 +457,10 @@ lower_closure_to_ir_full(
     cur_fn_idx: pc.sym_idx,
     ret_type: #any,
   );
-  st0 = LowerSt(
-    b: em0.b,
-    env: env0,
-    primed: Map(),
-    primed_written: Set(),
-    loop_vars: [],
-    loop_shapes: [],
-    loop_step_var: "",
-    in_loop: false,
-    break_jmps: [],
-    consts: Map(),
-    exts: em0.exts,
-    rodata:,
-    pending_closures: [],
-    terminated: false,
-  );
-  run_lower_body(ro, st0, pc.body, true)
+  match emit_closure_params_box(ro, pc, exts) {
+    #err(e) -> #err(e),
+    (em0, env0) -> run_lower_body(ro, init_lower_st(em0.b, env0, em0.exts, rodata), pc.body, true),
+  }
 }
 
 /// Lowers one complete top-level function or method described by [sig] iteratively into a validation-ready

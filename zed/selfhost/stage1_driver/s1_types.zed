@@ -225,11 +225,29 @@ s1_union_members_env(aliases: Map(Utf8String, S1Type), ty: S1Type) -> [S1Type] {
   }.out
 }
 
+/// Returns `true` iff record field list [got_fs] contains every required field in [want_fs].
+local s1_rec_has_all(got_fs: [Utf8String], want_fs: [Utf8String]) -> bool = loop i {
+  initial .ok = true;
+  while i < want_fs.len && ok;
+  wf = want_fs[i] else #outOfBounds -> "";
+  ok' = loop j {
+    initial .has = false;
+    while j < got_fs.len && !has;
+    if (got_fs[j] else #outOfBounds -> "") == wf {
+      has' = true;
+    };
+  }.has;
+}.ok;
+
 /// Returns `true` iff non-union member [m] is present in [members].
 local s1_members_has(members: [S1Type], m: S1Type) -> bool = loop i {
   initial .found = false;
   while i < members.len && !found;
-  hit = match members[i] { #outOfBounds -> false, x -> s1_atom_eq(x, m) };
+  hit = match members[i] {
+    #outOfBounds -> false,
+    x -> s1_atom_eq(x, m)
+      || match x { #record(wf) -> match m { #record(gf) -> s1_rec_has_all(gf, wf), _ -> false }, _ -> false },
+  };
   if hit {
     found' = true;
   };
@@ -251,7 +269,7 @@ s1_assignable_env(aliases: Map(Utf8String, S1Type), got: S1Type, want: S1Type) -
           initial .ok = true;
           while i < gms.len && ok;
           m = gms[i] else #outOfBounds -> #any;
-          if !s1_members_has(wms, m) {
+          if match m { #any -> false, _ -> !s1_members_has(wms, m) } {
             ok' = false;
           };
         }.ok
@@ -265,7 +283,7 @@ s1_assignable(got: S1Type, want: S1Type) -> bool = s1_assignable_env(Map(), got,
 
 /// Refines polymorphic `#any` container types when merging two branch types.
 local refine_container_pair(a: S1Type, b: S1Type) -> S1Type | #none = match a {
-  #any -> b,
+  #any -> match b { #atom(_) -> #none, #atomVal(_, _) -> #none, _ -> b },
   #array(ea) -> match b {
     #array(eb) -> if match ea { #any -> true, _ -> false } then b else #array(ea),
     _ -> #none,
@@ -304,7 +322,7 @@ local refine_container_pair(a: S1Type, b: S1Type) -> S1Type | #none = match a {
     } else { #none },
     _ -> #none,
   },
-  _ -> match b { #any -> a, _ -> #none },
+  _ -> match b { #any -> match a { #atom(_) -> #none, #atomVal(_, _) -> #none, _ -> a }, _ -> #none },
 };
 
 /// Computes the flattened set-theoretic union of [a] and [b], deduplicating equal members and refining

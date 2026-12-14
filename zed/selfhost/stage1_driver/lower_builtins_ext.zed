@@ -5,11 +5,11 @@ import ir.{IR_AND, IR_OR, IR_SHL, IR_SHR, IR_XOR, TY_I64};
 
 import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
 
-import stage1_driver.lower_box.{emit_rt_call};
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64};
 
 import stage1_driver.lower_frames.{Emit, LowerVal};
 
-import stage1_driver.s1_types.{S1Type};
+import stage1_driver.s1_types.{S1Type, s1_type_describe};
 
 import stage1_driver.types.{CompileErr, err_check};
 
@@ -98,6 +98,53 @@ local is_ad_or_misc_builtin(cname: Utf8String) -> bool = cname == "jvp"
   || cname == "gradient"
   || cname == "integral"
   || cname == "f4e2m1"
+  || cname == "f6e2m3"
+  || cname == "f6e3m2"
+  || cname == "f8e4m3fn"
+  || cname == "f8e4m3fnuz"
+  || cname == "f8e4m3"
+  || cname == "tf32"
+  || cname == "f128"
+  || cname == "f8e5m2"
+  || cname == "f8e8m0"
+  || cname == "e8m0"
+  || cname == "bf8"
+  || cname == "bf16"
+  || cname == "f16"
+  || cname == "f32"
+  || cname == "heap_alloc_bytes"
+  || cname == "heap_live_objects"
+  || cname == "pmu_stop_read"
+  || cname == "now"
+  || cname == "wallTime"
+  || cname == "logWrite"
+  || cname == "round_even"
+  || cname == "readLine"
+  || cname == "sign"
+  || cname == "zset"
+  || cname == "clamp"
+  || cname == "readStdinBytes"
+  || cname == "writeStdout"
+  || cname == "writeStderr"
+  || cname == "flushStdout"
+  || cname == "complex"
+  || cname == "is_even"
+  || cname == "is_odd"
+  || cname == "sat_sub"
+  || cname == "sat_add"
+  || cname == "sat_mul"
+  || cname == "netTcpListen"
+  || cname == "netTcpConnect"
+  || cname == "netUdpBind"
+  || cname == "alg_div"
+  || cname == "gcd"
+  || cname == "lcm"
+  || cname == "factorial"
+  || cname == "isqrt"
+  || cname == "runProc"
+  || cname == "inv"
+  || cname == "readDir"
+  || cname == "bitNot"
   || cname == "pmu_open"
   || cname == "pmu_read"
   || cname == "pmu_close"
@@ -245,6 +292,17 @@ try_lower_any_method(fn_cnt: int, em: Emit, ptr: int, method: Utf8String, avs: [
     || method == "sortBy"
     || method == "take"
     || method == "drop"
+    || method == "union"
+    || method == "diff"
+    || method == "intersect"
+    || method == "parse"
+    || method == "parseText"
+    || method == "parseTextRecovering"
+    || method == "serializeText"
+    || method == "format"
+    || method == "encode"
+    || method == "decode"
+    || method == "zip"
     || method == "encode"
     || method == "decode"
     || method == "then"
@@ -290,6 +348,12 @@ try_lower_any_field(fn_cnt: int, em: Emit, ptr: int, fnm: Utf8String) -> (Emit, 
   } else if fnm == "count" {
     (b1, lv) = irb_load_i64(em.b, ptr, 0);
     (Emit(b: b1, exts: em.exts), #val(lv, #int))
+  } else if fnm == "abs" {
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
+    (em1, #val(r, #int))
+  } else if fnm == "units" {
+    (em1, r) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
+    (em1, #val(r, #str))
   } else {
     (em1, r) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
     (em1, #val(r, #any))
@@ -325,3 +389,28 @@ prepend_lower_val(recv0: LowerVal, avs: [LowerVal]) -> [LowerVal] = loop k {
   while k < avs.len;
   o' = o.push(avs[k] else #outOfBounds -> #void);
 }.o;
+
+/// Extracts an `f64` (`TY_F64`) SSA vreg from [val], unboxing `#any` via `s1_f64_from_bits` so `TY_I64` never
+/// flows directly into SSE2 XMM instructions.
+coerce_f64_vreg(fn_cnt: int, em: Emit, val: LowerVal, ctx_msg: Utf8String) -> (Emit, int)
+  | CompileErr = match val {
+  #val(v, ty) -> match ty {
+    #f64 -> (em, v),
+    #any -> emit_rt_call_f64(fn_cnt, em, "s1_f64_from_bits", [v]),
+    _ -> err_check(
+      "type mismatch: expected `f64` in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
+    ),
+  },
+  _ -> err_check("type mismatch: expected scalar value in " ++ ctx_msg),
+};
+
+/// Indexes a dynamically typed `#any` receiver returning an untagged `#any` word for chained indexing.
+lower_any_index(fn_cnt: int, em: Emit, ptr: int, idx_val: LowerVal) -> (Emit, LowerVal) | CompileErr {
+  match arg_word_or_zero(fn_cnt, em, [idx_val], 0) {
+    #err(e) -> #err(e),
+    (em1, iv) -> {
+      (em2, res) = emit_rt_call(fn_cnt, em1, "s1_ext_stub2", [ptr, iv]);
+      (em2, #val(res, #any))
+    },
+  }
+}

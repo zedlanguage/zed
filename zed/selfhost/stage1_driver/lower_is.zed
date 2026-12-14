@@ -19,7 +19,7 @@ import syntax.ast.expr_ops.{RangeKind};
 
 import syntax.ast.ids.{ExprId, PatId, TypeId};
 
-import syntax.ast.ty_pat.{PatFloat, PatIs, PatRange};
+import syntax.ast.ty_pat.{PatCtor, PatFloat, PatIs, PatRange};
 
 import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit};
 
@@ -355,3 +355,85 @@ emit_pat_float_test(ro: LowerRo, em: Emit, scrut: LowerVal, pf: PatFloat) -> (Em
     },
   }
 }
+
+/// Extracts inclusive integer `(lo, hi)` bounds of a `#range` pattern (or `(1, 0)` if non-literal).
+pat_range_int_bounds(ro: LowerRo, pr: PatRange) -> (int, int) {
+  lo_v = match arena_pat(ro.arena, pr.low) {
+    #int(pi) -> parse_int_lit_signed(interner_resolve_or_empty(ro.it, pi.text), pi.neg) else #badInt -> 1,
+    _ -> 1,
+  };
+  hi_v = match pr.high {
+    #none -> 999999,
+    hpid -> match arena_pat(ro.arena, hpid) {
+      #int(pi) -> parse_int_lit_signed(interner_resolve_or_empty(ro.it, pi.text), pi.neg) else #badInt -> 0,
+      _ -> 0,
+    },
+  };
+  (lo_v, hi_v)
+}
+
+/// Extracts named field [fnm] from scrutinee [scrut] for a `#ctor` pattern, defaulting to `#val(zv, #any)`.
+lookup_ctor_field_val(scrut: LowerVal, fnm: Utf8String, zv: int) -> LowerVal = match scrut {
+  #agg(ag) -> {
+    idx = loop j {
+      initial .pos = -1;
+      while j < ag.slot_names.len && pos < 0;
+      if (ag.slot_names[j] else #outOfBounds -> "") == fnm {
+        pos' = j;
+      };
+    }.pos;
+    if idx >= 0 { #val(gi(ag.slots, idx, zv), ag.slot_types[idx] else #outOfBounds -> #any) } else {
+      #val(zv, #any)
+    }
+  },
+  _ -> #val(zv, #any),
+};
+
+/// Binds `#ctor` pattern fields against [scrut], returning collected sub-pattern tasks.
+bind_ctor_fields_em(ro: LowerRo, em: Emit, e: Map(Utf8String, LowerVal), scrut: LowerVal, pc: PatCtor) -> (
+  Emit,
+  Map(Utf8String, LowerVal),
+  [(LowerVal, PatId)],
+) {
+  fres = loop k {
+    initial .cur = em;
+    initial .env2 = e;
+    initial .subs: [(LowerVal, PatId)] = [];
+    while k < pc.fields.len;
+    (cur', env2', subs') = match pc.fields[k] {
+      #outOfBounds -> (cur, env2, subs),
+      pf -> {
+        fnm = interner_resolve_or_empty(ro.it, pf.name);
+        (b1, zv) = irb_const_i64(cur.b, 0);
+        flv = lookup_ctor_field_val(scrut, fnm, zv);
+        em_next = Emit(b: b1, exts: cur.exts);
+        match pf.pat {
+          #none -> (em_next, env2.set(fnm, flv), subs),
+          spid -> (em_next, env2, subs.push((flv, spid))),
+        }
+      },
+    };
+  };
+  (fres.cur, fres.env2, fres.subs)
+}
+
+/// Returns `true` iff pattern [pid] unconditionally matches any value (`_`, name, or tuple of `_`/names).
+pat_is_irrefutable(ro: LowerRo, pid: PatId) -> bool = match arena_pat(ro.arena, pid) {
+  #wild -> true,
+  #name(_) -> true,
+  #tuple(ts) -> loop k {
+    initial .ok = true;
+    while k < ts.len && ok;
+    if match arena_pat(ro.arena, gi(ts, k, -1)) { #wild -> false, #name(_) -> false, _ -> true } {
+      ok' = false;
+    };
+  }.ok,
+  _ -> false,
+};
+
+/// Returns `true` iff every sub-pattern in [pids] is irrefutable.
+all_pats_irrefutable(ro: LowerRo, pids: [PatId]) -> bool = loop k {
+  initial .ok = true;
+  while k < pids.len && ok;
+  ok' = pat_is_irrefutable(ro, gi(pids, k, -1));
+}.ok;

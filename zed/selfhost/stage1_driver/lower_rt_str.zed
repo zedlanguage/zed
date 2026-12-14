@@ -24,7 +24,9 @@ import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64, emit_rt_call_wor
 
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
 
-import stage1_driver.lower_util.{expect_f64_vreg, expect_int_vreg};
+import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
+
+import stage1_driver.lower_util.{expect_int_vreg};
 
 import stage1_driver.rodata.{decode_str_lit};
 
@@ -49,10 +51,10 @@ lower_abs_builtin(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | 
 } else {
   av = avs[0] else #outOfBounds -> #void;
   if match val_type_of(av) { #f64 -> true, _ -> false } {
-    match expect_f64_vreg(av, "abs") {
+    match coerce_f64_vreg(fn_cnt, em, av, "abs") {
       #err(e) -> #err(e),
-      fv -> {
-        (em1, bits) = emit_rt_call(fn_cnt, em, "s1_f64_to_bits", [fv]);
+      (em0, fv) -> {
+        (em1, bits) = emit_rt_call(fn_cnt, em0, "s1_f64_to_bits", [fv]);
         (b1, mask) = irb_const_i64(em1.b, 9223372036854775807);
         (b2, clr) = irb_emit(b1, IR_AND, TY_I64, bits, mask, 0, 0, 0);
         (em2, res) = emit_rt_call_f64(fn_cnt, Emit(b: b2, exts: em1.exts), "s1_f64_from_bits", [clr]);
@@ -75,7 +77,7 @@ lower_abs_builtin(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | 
 
 /// Lowers `f64(x)` (`IR_I2F` from `int`, identity from `f64`), `sqrt(x)` (`IR_FSQRT`), and `int(x)`
 /// (branchless SSE2 finite+range check + `IR_F2I` returning `int | #notFinite` for `f64`).
-lower_f64_conv_builtin(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+lower_f64_conv_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
   | CompileErr = if avs.len != 1 { err_check("`" ++ cname ++ "` expects 1 argument") } else {
   av = avs[0] else #outOfBounds -> #void;
   if cname == "f64" {
@@ -89,18 +91,30 @@ lower_f64_conv_builtin(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, L
       }
     }
   } else if cname == "sqrt" {
-    match expect_f64_vreg(av, "sqrt") {
+    match coerce_f64_vreg(fn_cnt, em, av, "sqrt") {
       #err(e) -> #err(e),
-      fv -> {
-        (b1, rv) = irb_emit(em.b, IR_FSQRT, TY_F64, fv, 0, 0, 0, 0);
-        (Emit(b: b1, exts: em.exts), #val(rv, #f64))
+      (em0, fv) -> {
+        (b1, rv) = irb_emit(em0.b, IR_FSQRT, TY_F64, fv, 0, 0, 0, 0);
+        (Emit(b: b1, exts: em0.exts), #val(rv, #f64))
       },
     }
-  } else if match val_type_of(av) { #int -> true, _ -> false } { (em, av) } else {
-    match expect_f64_vreg(av, "int") {
+  } else if match val_type_of(av) { #int -> true, _ -> false } { (em, av) } else if match val_type_of(av) {
+    #any -> true,
+    _ -> false,
+  } {
+    match expect_str_vreg(av, "int") {
       #err(e) -> #err(e),
-      fv -> {
-        (b1, is_ord) = irb_emit(em.b, IR_FCMP, TY_I64, fv, fv, CC_E, 0, 0);
+      sv -> {
+        (b1, tag_inv) = irb_const_i64(em.b, atom_tag_id("invalid"));
+        (em1, tv, pv) = emit_rt_call_word(fn_cnt, Emit(b: b1, exts: em.exts), "s1_parse_int", [sv, tag_inv]);
+        (em1, #tagged(tv, pv, #union([#int, #atom("invalid")])))
+      },
+    }
+  } else {
+    match coerce_f64_vreg(fn_cnt, em, av, "int") {
+      #err(e) -> #err(e),
+      (em0, fv) -> {
+        (b1, is_ord) = irb_emit(em0.b, IR_FCMP, TY_I64, fv, fv, CC_E, 0, 0);
         (b2, lo_f) = irb_const_f64(b1, -4332462841530417152);
         (b3, hi_f) = irb_const_f64(b2, 4890909195324358656);
         (b4, ge_lo) = irb_emit(b3, IR_FCMP, TY_I64, fv, lo_f, CC_GE, 0, 0);
@@ -112,7 +126,7 @@ lower_f64_conv_builtin(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, L
         (b10, nf_tag) = irb_const_i64(b9, atom_tag_id("notFinite"));
         (b11, tv) = irb_emit(b10, IR_SELECT, TY_I64, ok, z, nf_tag, 0, 0);
         (b12, pv) = irb_emit(b11, IR_SELECT, TY_I64, ok, raw_i, z, 0, 0);
-        (Emit(b: b12, exts: em.exts), #tagged(tv, pv, #union([#int, #atom("notFinite")])))
+        (Emit(b: b12, exts: em0.exts), #tagged(tv, pv, #union([#int, #atom("notFinite")])))
       },
     }
   }
@@ -295,6 +309,14 @@ lower_str_bytes_method(
   } else if !is_bytes && method == "trim" && avs.len == 0 {
     (em1, tp) = emit_rt_call(fn_cnt, em, "s1_str_trim", [ptr]);
     (em1, #val(tp, #str))
+  } else if method == "concat" && avs.len == 1 {
+    match expect_str_vreg(avs[0] else #outOfBounds -> #void, "concat") {
+      #err(e) -> #err(e),
+      ov -> {
+        (em1, res) = emit_rt_call(fn_cnt, em, "s1_str_concat", [ptr, ov]);
+        (em1, #val(res, if is_bytes then #bytes else #str))
+      },
+    }
   } else if !is_bytes && method == "lower" && avs.len == 0 {
     (em1, lp) = emit_rt_call(fn_cnt, em, "s1_str_lower", [ptr]);
     (em1, #val(lp, #str))

@@ -25,6 +25,7 @@ import stage1_driver.types.{CompileErr, err_check, err_crypto};
 struct StaticTypeMeta {
   taint: Utf8String,
   unit: Utf8String,
+  order: Utf8String,
   has_range: bool,
   range_lo: int,
   range_hi: int,
@@ -37,6 +38,7 @@ struct StaticTypeMeta {
 empty_type_meta() -> StaticTypeMeta = StaticTypeMeta(
   taint: "",
   unit: "",
+  order: "",
   has_range: false,
   range_lo: 0,
   range_hi: 0,
@@ -120,34 +122,39 @@ local eval_opt_int_expr(arena: AstArena, it: StringInterner, opt: ExprId | #none
 extract_type_meta(arena: AstArena, it: StringInterner, tid: TypeId) -> StaticTypeMeta | CompileErr {
   has_w = match arena_type_where_refines(arena, tid) { #none -> false, _ -> true };
   f_res = match arena_type_facets(arena, tid) {
-    #none -> ("", ""),
+    #none -> ("", "", ""),
     fs -> {
       st = loop i {
         initial .taint = "";
         initial .unit = "";
+        initial .order = "";
         while i < fs.len;
-        (nt, nu) = match fs[i] {
-          #outOfBounds -> (taint, unit),
+        (nt, nu, no) = match fs[i] {
+          #outOfBounds -> (taint, unit, order),
           tf -> {
             fnm = interner_resolve_or_empty(it, tf.facet);
             arg0 = match tf.args[0] {
               #outOfBounds -> "",
               ca -> match ca.value { #none -> "", ev -> extract_facet_arg_name(arena, it, ev) },
             };
-            if fnm == "taint" { (if arg0 == "" then "taint" else arg0, unit) } else if fnm == "unit"
-              || fnm == "units" { (taint, arg0) } else { (taint, unit) }
+            if fnm == "taint" { (if arg0 == "" then "taint" else arg0, unit, order) } else if fnm == "unit"
+              || fnm == "units" { (taint, arg0, order) } else if fnm == "order" { (taint, unit, arg0) } else {
+              (taint, unit, order)
+            }
           },
         };
         taint' = nt;
         unit' = nu;
+        order' = no;
       };
-      (st.taint, st.unit)
+      (st.taint, st.unit, st.order)
     },
   };
-  (taint0, unit0) = f_res;
+  (taint0, unit0, order0) = f_res;
   base_meta = StaticTypeMeta(
     taint: taint0,
     unit: unit0,
+    order: order0,
     has_range: false,
     range_lo: 0,
     range_hi: 0,
@@ -481,15 +488,3 @@ is_ctrl_flow_expr(arena: AstArena, eid: ExprId) -> bool = match arena_expr(arena
   #block(_) -> true,
   _ -> false,
 };
-
-/// Returns the canonical dimension group name for unit [u] (for commensurable call-site rescaling).
-local unit_dim_group(u: Utf8String) -> Utf8String = if u == "m" || u == "km" || u == "cm" || u == "mm" {
-  "len"
-} else if u == "s" || u == "ms" || u == "min" || u == "h" { "time" } else if u == "g" || u == "kg" {
-  "mass"
-} else if u == "K" || u == "degC" || u == "degF" { "temp" } else if u == "B" || u == "bit" {
-  "data"
-} else if u == "m/s" || u == "km/h" { "speed" } else { u };
-
-/// Returns `true` if physical units [a] and [b] are commensurable (same dimension, rescalable at call sites).
-units_commensurable(a: Utf8String, b: Utf8String) -> bool = a == b || unit_dim_group(a) == unit_dim_group(b);

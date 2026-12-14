@@ -94,6 +94,12 @@ const TOUCHED_ZED_FILES: &[&str] = &[
     "zed/selfhost/stage1_driver/s1_types.zed",
     "zed/selfhost/stage1_driver/static_ext.zed",
     "zed/selfhost/stage1_driver/types.zed",
+    "zed/selfhost/stage1_driver/lower_closure.zed",
+    "zed/selfhost/stage1_driver/lower_ctrl.zed",
+    "zed/selfhost/stage1_driver/lower_frames.zed",
+    "zed/selfhost/stage1_driver/lower_is.zed",
+    "zed/selfhost/stage1_driver/lower_steps_loop.zed",
+    "zed/selfhost/stage1_driver/parse_f64.zed",
 ];
 
 fn collect_zed_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res<()> {
@@ -345,12 +351,12 @@ fn r10_stage2_closure_live_fmt_check_and_stage3_fixpoint() -> Res<()> {
         }
     }
     assert!(
-        valid_pass >= 55,
-        "expected >= 55/{valid_total} valid tests passing Stage2 check, got {valid_pass}"
+        valid_pass >= 110,
+        "expected >= 110/{valid_total} valid tests passing Stage2 check, got {valid_pass}"
     );
-    assert!(
-        reject_rejected >= 30,
-        "expected >= 30/{reject_total} reject tests rejected by Stage2 check, got {reject_rejected}"
+    assert_eq!(
+        reject_rejected, reject_total,
+        "expected 100% ({reject_total}/{reject_total}) reject tests rejected by Stage2 check, got {reject_rejected}"
     );
     Ok(())
 }

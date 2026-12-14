@@ -23,6 +23,8 @@ import stage1_driver.lower_box.{
   val_type_of,
 };
 
+import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
+
 import stage1_driver.lower_call.{emit_fn_return};
 
 import stage1_driver.lower_frames.{Emit, IfElseFrame, LowerRo, LowerSt, LowerVal};
@@ -255,6 +257,24 @@ local prep_arm_trampolines(
           (b4, nj) = irb_emit_jmp_placeholder(em3.b);
           cur' = Emit(b: b4, exts: em3.exts);
           srcs' = srcs.push([wv]);
+          jmps' = jmps.push(nj);
+        },
+      };
+    } else if match tmpl {
+      #val(_, #f64) -> match av { #val(_, #f64) -> false, #val(_, _) -> true, _ -> false },
+      _ -> false,
+    } {
+      tramp_blk = cur.b.block_start.len;
+      b1 = irb_patch_jmp_phi(cur.b, orig_j, tramp_blk, [], []);
+      (b2, _tb) = irb_open_block(b1);
+      match coerce_f64_vreg(ro.mod_env.fns.len, Emit(b: b2, exts: cur.exts), av, "branch f64 join") {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        (em3, fv) -> {
+          (b4, nj) = irb_emit_jmp_placeholder(em3.b);
+          cur' = Emit(b: b4, exts: em3.exts);
+          srcs' = srcs.push([fv]);
           jmps' = jmps.push(nj);
         },
       };

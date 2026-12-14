@@ -288,14 +288,39 @@ int64_t s1_str_from_codepoint(int64_t cp) {
     return (int64_t)(uintptr_t)s;
 }
 
-/* --- 3. Persistent 8-way Bitmapped Vector Trie (`[T]`, O(log_8 N)) --- */
+/* --- 3. Persistent 8-way Bitmapped Vector Trie (`[T]`, inline <=2 elems, 24B header) --- */
 typedef struct S1ArrNode { int64_t slots[8]; int64_t used; } S1ArrNode;
-typedef struct S1Arr { int64_t len; int64_t shift; S1ArrNode *root; S1ArrNode *tail; } S1Arr;
-static const S1Arr g_empty_arr = {0, 0, NULL, NULL};
+typedef struct S1Arr {
+    int64_t len;
+    union {
+        struct { uintptr_t rs; S1ArrNode *tail; } t;
+        int64_t inl[2];
+    } u;
+} S1Arr;
+static const S1Arr g_empty_arr = {0, {{0, NULL}}};
+
+static inline S1ArrNode *s1_arr_root(const S1Arr *a) { return (S1ArrNode *)(a->u.t.rs & ~(uintptr_t)7u); }
+static inline int64_t s1_arr_shift(const S1Arr *a) { return (int64_t)((a->u.t.rs & (uintptr_t)7u) * 3u); }
+static inline uintptr_t s1_pack_rs(S1ArrNode *root, int64_t shift) {
+    return ((uintptr_t)root) | (uintptr_t)((shift / 3) & 7);
+}
 
 static S1ArrNode *s1_node_alloc(void) {
     S1ArrNode *n = (S1ArrNode *)s1_alloc_bytes(sizeof(S1ArrNode));
     memset(n, 0, sizeof(S1ArrNode));
+    return n;
+}
+
+static S1ArrNode *s1_inner_alloc(void) {
+    S1ArrNode *n = (S1ArrNode *)s1_alloc_bytes(64u);
+    memset(n, 0, 64u);
+    return n;
+}
+
+static S1ArrNode *s1_inner_clone(const S1ArrNode *src) {
+    S1ArrNode *n = (S1ArrNode *)s1_alloc_bytes(64u);
+    if (src != NULL) memcpy(n, src, 64u);
+    else memset(n, 0, 64u);
     return n;
 }
 
@@ -306,9 +331,15 @@ static S1ArrNode *s1_node_clone(const S1ArrNode *src) {
     return n;
 }
 
-static S1Arr *s1_arr_alloc(int64_t len, int64_t shift, S1ArrNode *root, S1ArrNode *tail) {
+static S1Arr *s1_arr_alloc_tree(int64_t len, int64_t shift, S1ArrNode *root, S1ArrNode *tail) {
     S1Arr *a = (S1Arr *)s1_alloc_bytes(sizeof(S1Arr));
-    a->len = len; a->shift = shift; a->root = root; a->tail = tail;
+    a->len = len; a->u.t.rs = s1_pack_rs(root, shift); a->u.t.tail = tail;
+    return a;
+}
+
+static S1Arr *s1_arr_alloc_inl(int64_t len, int64_t v0, int64_t v1) {
+    S1Arr *a = (S1Arr *)s1_alloc_bytes(sizeof(S1Arr));
+    a->len = len; a->u.inl[0] = v0; a->u.inl[1] = v1;
     return a;
 }
 
@@ -317,7 +348,7 @@ static inline int64_t s1_tail_off(int64_t len) { return len <= 0 ? 0 : (((len - 
 static S1ArrNode *s1_new_path(int64_t level, S1ArrNode *leaf) {
     S1ArrNode *cur = leaf;
     for (int64_t lv = 3; lv <= level; lv += 3) {
-        S1ArrNode *p = s1_node_alloc();
+        S1ArrNode *p = s1_inner_alloc();
         p->slots[0] = (int64_t)(uintptr_t)cur;
         cur = p;
     }
@@ -326,7 +357,7 @@ static S1ArrNode *s1_new_path(int64_t level, S1ArrNode *leaf) {
 
 static S1ArrNode *s1_push_tail(int64_t level, S1ArrNode *parent, int64_t toff, S1ArrNode *leaf) {
     int64_t sub = (toff >> level) & 7;
-    S1ArrNode *ret = s1_node_clone(parent);
+    S1ArrNode *ret = s1_inner_clone(parent);
     if (level == 3) { ret->slots[sub] = (int64_t)(uintptr_t)leaf; }
     else {
         S1ArrNode *ch = (parent != NULL) ? (S1ArrNode *)(uintptr_t)parent->slots[sub] : NULL;
@@ -337,14 +368,20 @@ static S1ArrNode *s1_push_tail(int64_t level, S1ArrNode *parent, int64_t toff, S
 }
 
 static S1ArrNode *s1_leaf_for(const S1Arr *a, int64_t idx) {
-    if (idx >= s1_tail_off(a->len)) return a->tail;
-    S1ArrNode *node = a->root;
-    for (int64_t lv = a->shift; lv > 0; lv -= 3) node = (S1ArrNode *)(uintptr_t)node->slots[(idx >> lv) & 7];
+    if (idx >= s1_tail_off(a->len)) return a->u.t.tail;
+    S1ArrNode *node = s1_arr_root(a);
+    for (int64_t lv = s1_arr_shift(a); lv > 0; lv -= 3)
+        node = (S1ArrNode *)(uintptr_t)node->slots[(idx >> lv) & 7];
     return node;
 }
 
+static inline int64_t s1_arr_at(const S1Arr *a, int64_t idx) {
+    if (a->len <= 2) return a->u.inl[idx];
+    return s1_leaf_for(a, idx)->slots[idx & 7];
+}
+
 static S1ArrNode *s1_do_assoc(int64_t level, const S1ArrNode *node, int64_t idx, int64_t val) {
-    S1ArrNode *ret = s1_node_clone(node);
+    S1ArrNode *ret = s1_inner_clone(node);
     if (level == 0) { ret->slots[idx & 7] = val; }
     else {
         int64_t sub = (idx >> level) & 7;
@@ -359,12 +396,12 @@ static S1ArrNode *s1_pop_tail(int64_t level, const S1ArrNode *node, int64_t idx)
     if (level > 3) {
         S1ArrNode *nc = s1_pop_tail(level - 3, (const S1ArrNode *)(uintptr_t)node->slots[sub], idx);
         if (nc == NULL && sub == 0) return NULL;
-        S1ArrNode *ret = s1_node_clone(node);
+        S1ArrNode *ret = s1_inner_clone(node);
         ret->slots[sub] = (int64_t)(uintptr_t)nc;
         return ret;
     }
     if (sub == 0) return NULL;
-    S1ArrNode *ret = s1_node_clone(node);
+    S1ArrNode *ret = s1_inner_clone(node);
     ret->slots[sub] = 0;
     return ret;
 }
@@ -373,86 +410,148 @@ int64_t s1_arr_empty(void) { return (int64_t)(uintptr_t)&g_empty_arr; }
 
 int64_t zed_s1_arr_push(int64_t a_ptr, int64_t val) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
-    int64_t len = a->len, toff = s1_tail_off(len);
+    int64_t len = a->len;
+    if (len == 0) return (int64_t)(uintptr_t)s1_arr_alloc_inl(1, val, 0);
+    if (len == 1) return (int64_t)(uintptr_t)s1_arr_alloc_inl(2, a->u.inl[0], val);
+    if (len == 2) {
+        S1ArrNode *nt = s1_node_alloc();
+        nt->slots[0] = a->u.inl[0]; nt->slots[1] = a->u.inl[1]; nt->slots[2] = val; nt->used = 3;
+        return (int64_t)(uintptr_t)s1_arr_alloc_tree(3, 0, NULL, nt);
+    }
+    int64_t toff = s1_tail_off(len);
+    S1ArrNode *root = s1_arr_root(a);
+    int64_t shift = s1_arr_shift(a);
     if (len - toff < 8) {
         int64_t slot = len - toff;
-        S1ArrNode *nt = a->tail;
-        if (nt == NULL || nt->used != slot) {
-            nt = s1_node_clone(a->tail);
-        }
+        S1ArrNode *nt = a->u.t.tail;
+        if (nt == NULL || nt->used != slot) nt = s1_node_clone(a->u.t.tail);
         nt->slots[slot] = val;
         nt->used = slot + 1;
-        return (int64_t)(uintptr_t)s1_arr_alloc(len + 1, a->shift, a->root, nt);
+        return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, shift, root, nt);
     }
     S1ArrNode *nt = s1_node_alloc();
-    nt->slots[0] = val;
-    nt->used = 1;
-    if (a->root == NULL) return (int64_t)(uintptr_t)s1_arr_alloc(len + 1, 0, a->tail, nt);
-    int64_t nshift = a->shift;
+    nt->slots[0] = val; nt->used = 1;
+    if (root == NULL) return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, 0, a->u.t.tail, nt);
+    int64_t nshift = shift;
     S1ArrNode *nroot;
     if ((toff >> 3) >= ((int64_t)1 << nshift)) {
-        nroot = s1_node_alloc();
-        nroot->slots[0] = (int64_t)(uintptr_t)a->root;
-        nroot->slots[1] = (int64_t)(uintptr_t)s1_new_path(nshift, a->tail);
+        nroot = s1_inner_alloc();
+        nroot->slots[0] = (int64_t)(uintptr_t)root;
+        nroot->slots[1] = (int64_t)(uintptr_t)s1_new_path(nshift, a->u.t.tail);
         nshift += 3;
     } else {
-        nroot = s1_push_tail(nshift, a->root, toff, a->tail);
+        nroot = s1_push_tail(nshift, root, toff, a->u.t.tail);
     }
-    return (int64_t)(uintptr_t)s1_arr_alloc(len + 1, nshift, nroot, nt);
+    return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, nshift, nroot, nt);
+}
+
+static void s1_arr_push_into(S1Arr *a, int64_t val) {
+    int64_t len = a->len;
+    if (len == 0) { a->len = 1; a->u.inl[0] = val; a->u.inl[1] = 0; return; }
+    if (len == 1) { a->len = 2; a->u.inl[1] = val; return; }
+    if (len == 2) {
+        S1ArrNode *nt = s1_node_alloc();
+        nt->slots[0] = a->u.inl[0]; nt->slots[1] = a->u.inl[1]; nt->slots[2] = val; nt->used = 3;
+        a->len = 3; a->u.t.rs = 0; a->u.t.tail = nt; return;
+    }
+    int64_t toff = s1_tail_off(len);
+    S1ArrNode *root = s1_arr_root(a);
+    int64_t shift = s1_arr_shift(a);
+    if (len - toff < 8) {
+        int64_t slot = len - toff;
+        S1ArrNode *nt = a->u.t.tail;
+        if (nt == NULL || nt->used != slot) nt = s1_node_clone(a->u.t.tail);
+        nt->slots[slot] = val; nt->used = slot + 1;
+        a->len = len + 1; a->u.t.tail = nt; return;
+    }
+    S1ArrNode *nt = s1_node_alloc();
+    nt->slots[0] = val; nt->used = 1;
+    if (root == NULL) { a->len = len + 1; a->u.t.rs = s1_pack_rs(a->u.t.tail, 0); a->u.t.tail = nt; return; }
+    int64_t nshift = shift;
+    S1ArrNode *nroot;
+    if ((toff >> 3) >= ((int64_t)1 << nshift)) {
+        nroot = s1_inner_alloc();
+        nroot->slots[0] = (int64_t)(uintptr_t)root;
+        nroot->slots[1] = (int64_t)(uintptr_t)s1_new_path(nshift, a->u.t.tail);
+        nshift += 3;
+    } else {
+        nroot = s1_push_tail(nshift, root, toff, a->u.t.tail);
+    }
+    a->len = len + 1; a->u.t.rs = s1_pack_rs(nroot, nshift); a->u.t.tail = nt;
 }
 
 int64_t s1_arr_from_words(int64_t buf_ptr, int64_t len) {
-    int64_t acc = s1_arr_empty();
+    if (len <= 0) return s1_arr_empty();
     const int64_t *ws = (const int64_t *)(uintptr_t)buf_ptr;
-    for (int64_t i = 0; i < len; ++i) acc = zed_s1_arr_push(acc, ws[i]);
-    return acc;
+    S1Arr *out = s1_arr_alloc_inl(0, 0, 0);
+    for (int64_t i = 0; i < len; ++i) s1_arr_push_into(out, ws[i]);
+    return (int64_t)(uintptr_t)out;
 }
 
 int64_t s1_arr_get_unchecked(int64_t a_ptr, int64_t idx) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
-    return s1_leaf_for(a, idx)->slots[idx & 7];
+    return s1_arr_at(a, idx);
 }
 
 S1Word s1_arr_get_checked(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
     if (idx < 0 || idx >= a->len) { S1Word w = {oob_tag, 0}; return w; }
-    S1Word w = {0, s1_leaf_for(a, idx)->slots[idx & 7]};
+    S1Word w = {0, s1_arr_at(a, idx)};
     return w;
 }
 
 S1Word s1_arr_set_checked(int64_t a_ptr, int64_t idx, int64_t val, int64_t oob_tag) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
     if (idx < 0 || idx >= a->len) { S1Word w = {oob_tag, 0}; return w; }
-    if (s1_leaf_for(a, idx)->slots[idx & 7] == val) { S1Word w = {0, a_ptr}; return w; }
-    if (idx >= s1_tail_off(a->len)) {
-        S1ArrNode *nt = s1_node_clone(a->tail);
-        nt->slots[idx & 7] = val;
-        nt->used = a->len - s1_tail_off(a->len);
-        S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc(a->len, a->shift, a->root, nt)};
+    if (s1_arr_at(a, idx) == val) { S1Word w = {0, a_ptr}; return w; }
+    if (a->len <= 2) {
+        int64_t v0 = idx == 0 ? val : a->u.inl[0];
+        int64_t v1 = idx == 1 ? val : a->u.inl[1];
+        S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc_inl(a->len, v0, v1)};
         return w;
     }
-    S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc(a->len, a->shift,
-                                                    s1_do_assoc(a->shift, a->root, idx, val), a->tail)};
+    S1ArrNode *root = s1_arr_root(a);
+    int64_t shift = s1_arr_shift(a);
+    if (idx >= s1_tail_off(a->len)) {
+        S1ArrNode *nt = s1_node_clone(a->u.t.tail);
+        nt->slots[idx & 7] = val;
+        nt->used = a->len - s1_tail_off(a->len);
+        S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc_tree(a->len, shift, root, nt)};
+        return w;
+    }
+    S1ArrNode *nr = s1_do_assoc(shift, root, idx, val);
+    S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc_tree(a->len, shift, nr, a->u.t.tail)};
     return w;
 }
 
 S1Word s1_arr_pop_checked(int64_t a_ptr, int64_t empty_tag) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
     if (a->len <= 0) { S1Word w = {empty_tag, 0}; return w; }
-    int64_t last = s1_leaf_for(a, a->len - 1)->slots[(a->len - 1) & 7];
-    if (a->len == 1) { S1Word w = {0, s1_box_pair(s1_arr_empty(), last)}; return w; }
+    if (a->len == 1) { S1Word w = {0, s1_box_pair(s1_arr_empty(), a->u.inl[0])}; return w; }
+    if (a->len == 2) {
+        S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc_inl(1, a->u.inl[0], 0), a->u.inl[1])};
+        return w;
+    }
+    if (a->len == 3) {
+        S1ArrNode *tl = a->u.t.tail;
+        S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc_inl(2, tl->slots[0], tl->slots[1]), tl->slots[2])};
+        return w;
+    }
     int64_t nlen = a->len - 1;
-    if ((nlen & 7) != 0) {
-        S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc(nlen, a->shift, a->root, a->tail), last)};
+    int64_t last = a->u.t.tail->slots[nlen & 7];
+    S1ArrNode *root = s1_arr_root(a);
+    int64_t shift = s1_arr_shift(a);
+    if (nlen > s1_tail_off(a->len)) {
+        S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc_tree(nlen, shift, root, a->u.t.tail), last)};
         return w;
     }
     S1ArrNode *nt = s1_leaf_for(a, nlen - 1);
-    int64_t nshift = a->shift;
-    S1ArrNode *nroot = (nshift == 0) ? NULL : s1_pop_tail(nshift, a->root, nlen - 1);
+    int64_t nshift = shift;
+    S1ArrNode *nroot = (nshift == 0) ? NULL : s1_pop_tail(nshift, root, nlen - 1);
     if (nroot != NULL && nshift > 0 && nroot->slots[1] == 0) {
         nroot = (S1ArrNode *)(uintptr_t)nroot->slots[0]; nshift -= 3;
     }
-    S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc(nlen, nshift, nroot, nt), last)};
+    S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc_tree(nlen, nshift, nroot, nt), last)};
     return w;
 }
 
@@ -462,16 +561,19 @@ int64_t s1_arr_slice(int64_t a_ptr, int64_t lo, int64_t hi) {
     if (hi > a->len) hi = a->len;
     if (lo >= hi) return s1_arr_empty();
     if (lo == 0 && hi == a->len) return (int64_t)(uintptr_t)a;
-    int64_t out = s1_arr_empty();
-    for (int64_t i = lo; i < hi; ++i) out = zed_s1_arr_push(out, s1_leaf_for(a, i)->slots[i & 7]);
-    return out;
+    S1Arr *out = s1_arr_alloc_inl(0, 0, 0);
+    for (int64_t i = lo; i < hi; ++i) s1_arr_push_into(out, s1_arr_at(a, i));
+    return (int64_t)(uintptr_t)out;
 }
 
 int64_t s1_arr_concat(int64_t a_ptr, int64_t b_ptr) {
     const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : &g_empty_arr;
-    int64_t out = a_ptr != 0 ? a_ptr : s1_arr_empty();
-    for (int64_t i = 0; i < b->len; ++i) out = zed_s1_arr_push(out, s1_leaf_for(b, i)->slots[i & 7]);
-    return out;
+    if (b->len == 0) return a_ptr != 0 ? a_ptr : s1_arr_empty();
+    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
+    S1Arr *out = (S1Arr *)s1_alloc_bytes(sizeof(S1Arr));
+    *out = *a;
+    for (int64_t i = 0; i < b->len; ++i) s1_arr_push_into(out, s1_arr_at(b, i));
+    return (int64_t)(uintptr_t)out;
 }
 
 int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr) {
@@ -480,7 +582,7 @@ int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr) {
     const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : &g_empty_arr;
     if (a->len != b->len) return 0;
     for (int64_t i = 0; i < a->len; ++i) {
-        if (s1_leaf_for(a, i)->slots[i & 7] != s1_leaf_for(b, i)->slots[i & 7]) return 0;
+        if (s1_arr_at(a, i) != s1_arr_at(b, i)) return 0;
     }
     return 1;
 }
@@ -501,7 +603,8 @@ int64_t s1_str_split(int64_t s_ptr, int64_t sep_ptr) {
 
 /* --- 4. Persistent AVL Tree (`Map` and `Set`, O(log N), 100% deterministic) --- */
 typedef struct S1MapNode {
-    int64_t size, height, key, val;
+    int32_t size, height;
+    int64_t key, val;
     struct S1MapNode *left, *right;
 } S1MapNode;
 
@@ -527,7 +630,8 @@ static inline int64_t s1_m_sz(const S1MapNode *n) { return n ? n->size : 0; }
 static S1MapNode *s1_m_make(int64_t k, int64_t v, S1MapNode *l, S1MapNode *r) {
     S1MapNode *n = (S1MapNode *)s1_alloc_bytes(sizeof(S1MapNode));
     int64_t hl = s1_m_h(l), hr = s1_m_h(r);
-    n->size = 1 + s1_m_sz(l) + s1_m_sz(r); n->height = 1 + (hl > hr ? hl : hr);
+    n->size = (int32_t)(1 + s1_m_sz(l) + s1_m_sz(r));
+    n->height = (int32_t)(1 + (hl > hr ? hl : hr));
     n->key = k; n->val = v; n->left = l; n->right = r;
     return n;
 }
@@ -560,9 +664,13 @@ static S1MapNode *s1_m_balance(int64_t k, int64_t v, S1MapNode *l, S1MapNode *r)
 static S1MapNode *s1_m_insert(S1MapNode *n, int64_t k, int64_t v, int64_t kkind) {
     if (n == NULL) return s1_m_make(k, v, NULL, NULL);
     int c = s1_key_cmp(k, n->key, kkind);
-    if (c == 0) return s1_m_make(k, v, n->left, n->right);
-    if (c < 0) return s1_m_balance(n->key, n->val, s1_m_insert(n->left, k, v, kkind), n->right);
-    return s1_m_balance(n->key, n->val, n->left, s1_m_insert(n->right, k, v, kkind));
+    if (c == 0) return (n->val == v) ? n : s1_m_make(k, v, n->left, n->right);
+    if (c < 0) {
+        S1MapNode *nl = s1_m_insert(n->left, k, v, kkind);
+        return (nl == n->left) ? n : s1_m_balance(n->key, n->val, nl, n->right);
+    }
+    S1MapNode *nr = s1_m_insert(n->right, k, v, kkind);
+    return (nr == n->right) ? n : s1_m_balance(n->key, n->val, n->left, nr);
 }
 
 static S1MapNode *s1_m_pop_min(S1MapNode *n, S1MapNode **out_min) {
@@ -573,8 +681,14 @@ static S1MapNode *s1_m_pop_min(S1MapNode *n, S1MapNode **out_min) {
 static S1MapNode *s1_m_remove(S1MapNode *n, int64_t k, int64_t kkind) {
     if (n == NULL) return NULL;
     int c = s1_key_cmp(k, n->key, kkind);
-    if (c < 0) return s1_m_balance(n->key, n->val, s1_m_remove(n->left, k, kkind), n->right);
-    if (c > 0) return s1_m_balance(n->key, n->val, n->left, s1_m_remove(n->right, k, kkind));
+    if (c < 0) {
+        S1MapNode *nl = s1_m_remove(n->left, k, kkind);
+        return (nl == n->left) ? n : s1_m_balance(n->key, n->val, nl, n->right);
+    }
+    if (c > 0) {
+        S1MapNode *nr = s1_m_remove(n->right, k, kkind);
+        return (nr == n->right) ? n : s1_m_balance(n->key, n->val, n->left, nr);
+    }
     if (n->left == NULL) return n->right;
     if (n->right == NULL) return n->left;
     S1MapNode *succ = NULL;

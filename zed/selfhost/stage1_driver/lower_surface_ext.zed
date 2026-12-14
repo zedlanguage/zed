@@ -47,7 +47,9 @@ import stage1_driver.lower_frames.{CallArgsFrame, ElseFrame, Emit, LowerRo, Lowe
 
 import stage1_driver.lower_pat.{strip_all_atoms_from_type, strip_atom_from_type};
 
-import stage1_driver.lower_util.{expect_f64_vreg, expect_int_vreg};
+import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
+
+import stage1_driver.lower_util.{expect_int_vreg};
 
 import stage1_driver.s1_types.{S1Type, atom_tag_id};
 
@@ -67,12 +69,6 @@ local op_func_code(op: BinOp) -> int = match op {
 
 /// Lowers `else (#a | #b) -> body` and `else e -> body` non-atom patterns in
 /// `lower_match.step_else_arm_start`.
-///
-/// ## Params
-/// - [ro]: Read-only [LowerRo].
-/// - [m]: Active [Machine].
-/// - [ef]: Current [ElseFrame].
-/// - [tv]: Tag SSA vreg of scrutinee.
 /// - [pv]: Payload SSA vreg of scrutinee.
 /// - [bty]: Scrutinee [S1Type].
 /// - [pid]: Parsed `PatId` for the active `else` arm.
@@ -190,6 +186,14 @@ step_bin_reduce(ro: LowerRo, m: Machine, vs: [LowerVal], lhs_lv: LowerVal, rv: L
         }
       },
     }
+  },
+  #val(ptr, ty) -> if match ty { #any -> true, #set(_) -> true, #map(_, _) -> true, _ -> false } {
+    (em1, rv) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), "s1_ext_stub1", [ptr]);
+    m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(rv, #any)) }
+  } else { err_check("reduction `><` requires array receiver in stage1") },
+  #boxed(ptr, _) -> {
+    (em1, rv) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), "s1_ext_stub1", [ptr]);
+    m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(rv, #any)) }
   },
   _ -> err_check("reduction `><` requires array receiver in stage1"),
 };
@@ -400,13 +404,13 @@ lower_char32_tagged(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) 
 /// ## Returns
 /// Lowered `(Emit, LowerVal)` or [CompileErr].
 lower_min_max_f64(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
-  | CompileErr = match expect_f64_vreg(avs[0] else #outOfBounds -> #void, cname) {
+  | CompileErr = match coerce_f64_vreg(fn_cnt, em, avs[0] else #outOfBounds -> #void, cname) {
   #err(e) -> #err(e),
-  a -> match expect_f64_vreg(avs[1] else #outOfBounds -> #void, cname) {
+  (em_a, a) -> match coerce_f64_vreg(fn_cnt, em_a, avs[1] else #outOfBounds -> #void, cname) {
     #err(e) -> #err(e),
-    b -> {
+    (em_b, b) -> {
       sym = if cname == "min" then "s1_f64_min" else "s1_f64_max";
-      (em1, out) = emit_rt_call_f64(fn_cnt, em, sym, [a, b]);
+      (em1, out) = emit_rt_call_f64(fn_cnt, em_b, sym, [a, b]);
       (em1, #val(out, #f64))
     },
   },
@@ -480,7 +484,10 @@ lower_port_push_arr(fn_cnt: int, em: Emit, port_nm: Utf8String, arr_ptr: int) ->
 /// ## Returns
 /// Updated [Machine] or fail-closed unresolved-identifier [CompileErr].
 resolve_builtin_fn_ident(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine | CompileErr = if nm == "min"
-  || nm == "max" {
+  || nm == "max"
+  || nm == "bitAnd"
+  || nm == "bitOr"
+  || nm == "bitXor" {
   (b1, code) = irb_const_i64(m.st.b, if nm == "min" then 4 else 5);
   (em1, cw) = emit_rt_call(ro.mod_env.fns.len, Emit(b: b1, exts: m.st.exts), "s1_op_closure", [code]);
   m with {

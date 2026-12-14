@@ -99,6 +99,7 @@ ext_pool_intern(pool: ExtPool, fn_count: int, name: Utf8String) -> (ExtPool, int
 struct PendingClosure {
   unit_idx: int,
   sym_idx: int,
+  eid: ExprId,
   param_names: [Utf8String],
   param_tys: [S1Type],
   cap_names: [Utf8String],

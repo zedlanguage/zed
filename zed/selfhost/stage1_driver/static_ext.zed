@@ -9,7 +9,7 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId};
 
-import stage1_driver.static_facets.{FnFacetInfo, extract_facet_arg_name, units_commensurable};
+import stage1_driver.static_facets.{FnFacetInfo, StaticTypeMeta, extract_facet_arg_name};
 
 import stage1_driver.types.{CompileErr, err_check};
 
@@ -134,4 +134,50 @@ check_call_args_static(struct_names: Map(Utf8String, bool), cname: Utf8String, a
     err' = nerr;
   };
   match st.err { #none -> #ok, e -> e }
+}
+
+/// Returns the canonical dimension group name for unit [u] (for commensurable call-site rescaling).
+local unit_dim_group(u: Utf8String) -> Utf8String = if u == "m" || u == "km" || u == "cm" || u == "mm" {
+  "len"
+} else if u == "s" || u == "ms" || u == "min" || u == "h" { "time" } else if u == "g" || u == "kg" {
+  "mass"
+} else if u == "K" || u == "degC" || u == "degF" { "temp" } else if u == "B"
+  || u == "bit"
+  || u == "KiB"
+  || u == "MiB"
+  || u == "GiB"
+  || u == "TiB"
+  || u == "KB"
+  || u == "MB"
+  || u == "GB"
+  || u == "TB" { "data" } else if u == "m/s" || u == "km/h" { "speed" } else { u };
+
+/// Returns `true` if physical units [a] and [b] are commensurable (same dimension, rescalable at call sites).
+units_commensurable(a: Utf8String, b: Utf8String) -> bool = a == b || unit_dim_group(a) == unit_dim_group(b);
+
+/// Checks that `.zip(other)` does not join incompatible `order(#asc)` / `order(#desc)` slices.
+check_order_zip_static(
+  arena: AstArena,
+  it: StringInterner,
+  env: Map(Utf8String, StaticTypeMeta),
+  recv: ExprId,
+  args: [CallArg],
+) -> #ok | CompileErr {
+  r_ord = match arena_expr(arena, recv) {
+    #name(sym) -> match env.get(interner_resolve_or_empty(it, sym)) { #notFound -> "", m -> m.order },
+    _ -> "",
+  };
+  a_ord = match args[0] {
+    #outOfBounds -> "",
+    ca -> match ca.value {
+      #none -> "",
+      ev -> match arena_expr(arena, ev) {
+        #name(sym) -> match env.get(interner_resolve_or_empty(it, sym)) { #notFound -> "", m -> m.order },
+        _ -> "",
+      },
+    },
+  };
+  if r_ord != "" && a_ord != "" && r_ord != a_ord {
+    err_check("E_ORDER_JOIN_CONFLICT: incompatible order facets `" ++ r_ord ++ "` and `" ++ a_ord ++ "`")
+  } else { #ok }
 }

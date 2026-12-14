@@ -323,8 +323,23 @@ local finish_f64_bits(neg: bool, n_big: [int], m_big: [int], p2: int) -> int {
 ///
 /// ## Returns
 /// Exact signed 64-bit IEEE-754 bit pattern or `#badFloat`.
+local strip_float_suffix(raw: Utf8String) -> Utf8String {
+  n = raw.byte_len;
+  cut = loop k {
+    initial .pos = n;
+    while k < n && pos == n;
+    b = raw.byte_at(k) else #outOfBounds -> 0;
+    if b == 102 || b == 114 || b == 98 || b == 116 {
+      pos' = k;
+    } else if b == 101 && k + 3 < n && (raw.byte_at(k + 2) else #outOfBounds -> 0) == 109 {
+      pos' = k;
+    };
+  }.pos;
+  if cut < n { raw.slice(0, cut) } else { raw }
+}
+
 parse_f64_lit_bits(raw: Utf8String) -> int | #badFloat {
-  dp = scan_dec_parts(raw);
+  dp = scan_dec_parts(strip_float_suffix(raw));
   if !dp.ok { #badFloat } else {
     sign_bit = if dp.neg then -9223372036854775807 - 1 else 0;
     if dp.digits.len == 0 { sign_bit } else if dp.exp10 + dp.digits.len > 315 {

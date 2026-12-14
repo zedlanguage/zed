@@ -50,13 +50,44 @@ local is_builtin_int_ty(nm: Utf8String) -> bool = nm == "int"
   || nm == "i2"
   || nm == "int2"
   || nm == "int4"
-  || nm == "t1_58";
+  || nm == "t1_58"
+  || is_arb_width_int_ty(nm);
+
+/// Returns `true` iff [nm] is an arbitrary-width integer type `i<N>` or `u<N>` (`1 <= N <= 128`).
+local is_arb_width_int_ty(nm: Utf8String) -> bool {
+  n = nm.byte_len;
+  if n < 2 || n > 4 { false } else {
+    b0 = nm.byte_at(0) else #outOfBounds -> 0;
+    if b0 != 105 && b0 != 117 { false } else {
+      loop k {
+        initial .ok = true;
+        while k < n && ok;
+        bk = nm.byte_at(k) else #outOfBounds -> 0;
+        if k > 0 && (bk < 48 || bk > 57) {
+          ok' = false;
+        };
+      }.ok
+    }
+  }
+}
 
 /// Returns `true` iff [nm] is a builtin floating-point or rational scalar type name.
 local is_builtin_f64_ty(nm: Utf8String) -> bool = nm == "f64"
   || nm == "f32"
   || nm == "f16"
   || nm == "bf16"
+  || nm == "bf8"
+  || nm == "f4e2m1"
+  || nm == "f6e2m3"
+  || nm == "f6e3m2"
+  || nm == "f8e4m3"
+  || nm == "f8e4m3fn"
+  || nm == "f8e4m3fnuz"
+  || nm == "f8e5m2"
+  || nm == "f8e8m0"
+  || nm == "e8m0"
+  || nm == "tf32"
+  || nm == "f128"
   || nm == "float"
   || nm == "float32"
   || nm == "float64"
@@ -91,6 +122,7 @@ local resolve_named_ty(
   || nm == "InvalidMode"
   || nm == "InvertibilityTier"
   || nm == "IntervalSet"
+  || nm == "ZSet"
   || nm == "Interval"
   || nm == "Tensor"
   || nm == "Complex"

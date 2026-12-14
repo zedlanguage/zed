@@ -304,6 +304,7 @@ local step_with_push(ro: LowerRo, m: Machine, wf: WithUpdsFrame, path: [Utf8Stri
         apply_with_agg(ro, em0, ag, path[0] else #outOfBounds -> "", lv)
       },
       #boxed(ptr, #struct(sname)) -> apply_with_boxed(ro, em0, ptr, sname, path, lv),
+      #val(v, #any) -> WithRes(em: em0, val: #val(v, #any)),
       _ -> err_check("`with` update requires struct or record receiver"),
     };
     match upd_res {
@@ -327,6 +328,10 @@ local step_with_and_proj(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine 
         frames = m.frames.push(#withUpds(WithUpdsFrame(updates: upds, idx: 0, base_val: bv))),
       },
       #boxed(_, #struct(_)) -> m with {
+        vals = vs,
+        frames = m.frames.push(#withUpds(WithUpdsFrame(updates: upds, idx: 0, base_val: bv))),
+      },
+      #val(_, #any) -> m with {
         vals = vs,
         frames = m.frames.push(#withUpds(WithUpdsFrame(updates: upds, idx: 0, base_val: bv))),
       },

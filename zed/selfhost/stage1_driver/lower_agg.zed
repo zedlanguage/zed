@@ -15,7 +15,7 @@ import syntax.ast.ids.{ExprId};
 
 import stage1_driver.ir_build.{irb_const_i64, irb_load_i64};
 
-import stage1_driver.lower_builtins_ext.{try_lower_any_field};
+import stage1_driver.lower_builtins_ext.{lower_any_index, try_lower_any_field};
 
 import stage1_driver.lower_box.{
   box_val_to_word,
@@ -85,8 +85,7 @@ local pack_struct_ctor(fn_cnt: int, em: Emit, sl: StructLayout, fm: Map(Utf8Stri
   }
 }
 
-/// Finishes a struct constructor call `StructName(...)`, validating field names, defaults, duplicates, and
-/// types (scalarizing `<= 2`-field pure-scalar structs, boxing all others).
+/// Finishes a struct constructor call `StructName(...)`, scalarizing `<= 2`-field pure-scalar structs.
 finish_struct_ctor(ro: LowerRo, em: Emit, sl: StructLayout, args: [CallArg], vals: [LowerVal]) -> (
   Emit,
   LowerVal,
@@ -176,8 +175,7 @@ finish_array_lit(ro: LowerRo, em: Emit, vals: [LowerVal]) -> (Emit, LowerVal) | 
   }
 }
 
-/// Projects a named field or builtin property (`.len`, `.byte_len`, `.args`) from [lv]. Returns
-/// `#tryPropMethod(sname, fnm)` when a struct receiver does not own field [field_sym].
+/// Projects a named field or builtin property (`.len`, `.byte_len`, `.args`) from [lv].
 finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (Emit, LowerVal)
   | #tryPropMethod(Utf8String, Utf8String)
   | CompileErr {
@@ -243,7 +241,7 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
       } else if fnm == "domain" { try_lower_any_field(fn_cnt, em, ptr, fnm) } else {
         err_check("unknown Map property `" ++ fnm ++ "`")
       },
-      #set(_) -> if fnm == "len" {
+      #set(_) -> if fnm == "len" || fnm == "card" {
         (em1, n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
         (em1, #val(n, #int))
       } else { err_check("unknown Set property `" ++ fnm ++ "`") },
@@ -252,7 +250,9 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
         (em1, #arr(ap, #str, -1))
       } else { err_check("unknown MainArgs property `" ++ fnm ++ "`") },
       #any -> try_lower_any_field(fn_cnt, em, ptr, fnm),
-      _ -> err_check("field access `" ++ fnm ++ "` requires struct, record, loop result, or collection"),
+      _ -> if fnm == "abs" || fnm == "units" || fnm == "frames" {
+        try_lower_any_field(fn_cnt, em, ptr, fnm)
+      } else { err_check("field access `" ++ fnm ++ "` requires struct, record, or collection") },
     },
     _ -> err_check("field access `" ++ fnm ++ "` requires struct, record, loop result, or collection"),
   }
@@ -332,9 +332,10 @@ finish_index_access(
           (em1, #tagged(tv, bv, #union([#int, #atom("outOfBounds")])))
         },
       },
-      #any -> lower_map_index(fn_cnt, em, ptr, #any, #any, idx_val),
+      #any -> lower_any_index(fn_cnt, em, ptr, idx_val),
       _ -> err_check("indexing requires tuple, array, or bytes receiver in stage1"),
     },
+    #tagged(_, ptr, _) -> lower_any_index(fn_cnt, em, ptr, idx_val),
     _ -> err_check("indexing requires tuple, array, or bytes receiver in stage1"),
   }
 }
@@ -401,7 +402,7 @@ finish_tuple_lit_em(ro: LowerRo, em: Emit, acc_vals: [LowerVal]) -> (Emit, Lower
   }
 };
 
-/// Reorders named atom constructor arguments (e.g. `#fileTooLarge(name:, len:)`) into declared field order.
+/// Reorders named atom args into declared field order.
 local reorder_atom_args(
   ro: LowerRo,
   cname: Utf8String,
@@ -421,14 +422,13 @@ local reorder_atom_args(
         },
       };
     }.m;
-    if by_lbl.len == fnames.len {
+    if by_lbl.len != fnames.len { avs } else {
       loop k {
         initial .out: [LowerVal] = [];
         while k < fnames.len;
-        fnm = fnames[k] else #outOfBounds -> "";
-        out' = out.push(by_lbl.get(fnm) else #notFound -> #void);
+        out' = out.push(by_lbl.get(fnames[k] else #outOfBounds -> "") else #notFound -> #void);
       }.out
-    } else { avs }
+    }
   },
 };
 

@@ -154,12 +154,12 @@ local step_for_iter_val(ro: LowerRo, m: Machine, fr: ForFrame, binders: [BindTar
   (vs, iter_lv) -> {
     fn_cnt = ro.mod_env.fns.len;
     info = match iter_lv {
-      #arr(ptr, ety, _) -> (Emit(b: m.st.b, exts: m.st.exts), ptr, ety, false),
+      #arr(ptr, ety, _) -> (Emit(b: m.st.b, exts: m.st.exts), ptr, #int, ety, false),
       #val(ptr, ty) -> match ty {
-        #bytes -> (Emit(b: m.st.b, exts: m.st.exts), ptr, #int, true),
-        #map(_, vty) -> {
+        #bytes -> (Emit(b: m.st.b, exts: m.st.exts), ptr, #int, #int, true),
+        #map(kty, vty) -> {
           (em1, ap) = emit_rt_call(fn_cnt, Emit(b: m.st.b, exts: m.st.exts), "s1_map_to_vals_arr", [ptr]);
-          (em1, ap, vty, false)
+          (em1, ap, kty, vty, false)
         },
         _ -> err_check("`for` iterator must be range `lo..<hi`/`lo..=hi`, `[T]`, or `Bytes`"),
       },
@@ -167,7 +167,7 @@ local step_for_iter_val(ro: LowerRo, m: Machine, fr: ForFrame, binders: [BindTar
     };
     match info {
       #err(e) -> #err(e),
-      (em_i, ptr, ety, is_bytes) -> {
+      (em_i, ptr, kty, ety, is_bytes) -> {
         (b0, len_v) = irb_load_i64(em_i.b, ptr, 0);
         (b1, z0) = irb_const_i64(b0, 0);
         (b2, entry_j) = irb_emit_jmp_placeholder(b1);
@@ -187,7 +187,7 @@ local step_for_iter_val(ro: LowerRo, m: Machine, fr: ForFrame, binders: [BindTar
           (em1, wv) = emit_rt_call(fn_cnt, em0, "s1_arr_get_unchecked", [ptr, cur_i]);
           unbox_word_to_val(ro.mod_env, em1, wv, ety)
         };
-        match bind_for_gen_targets(ro, m.st.env, binders, #val(cur_i, #int), elem_lv) {
+        match bind_for_gen_targets(ro, m.st.env, binders, #val(cur_i, kty), elem_lv) {
           #err(e) -> #err(e),
           env2 -> {
             al = ForActiveLoop(hdr_blk:, hdr_idx: cur_i, hdr_acc:, while_br:);

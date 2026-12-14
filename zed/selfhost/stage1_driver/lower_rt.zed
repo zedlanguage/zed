@@ -149,7 +149,7 @@ try_lower_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
           err' = #err(e);
         },
         bv -> {
-          cur' = Emit(b: irb_store_i64(cur.b, buf, k * 8, bv), exts: cur.exts);
+          cur' = Emit(b: irb_store_i64(cur.b, buf, bv, k * 8), exts: cur.exts);
         },
       };
     };
@@ -199,10 +199,14 @@ try_lower_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
     _ -> err_check("expected string in `" ++ cname ++ "`"),
   }
 } else if cname == "f64" || cname == "int" || cname == "sqrt" {
-  lower_f64_conv_builtin(em, cname, avs)
+  lower_f64_conv_builtin(fn_cnt, em, cname, avs)
 } else if cname == "len" { lower_len_builtin(fn_cnt, em, avs) } else if cname == "clockNow" && avs.len == 0 {
   (em1, cv) = emit_rt_call(fn_cnt, em, "s1_clock_now", []);
-  (em1, #val(cv, #int))
+  (b1, sz) = irb_const_i64(em1.b, 16);
+  (em2, tp) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "zed_s1_alloc", [sz]);
+  b2 = irb_store_i64(em2.b, tp, cv, 0);
+  b3 = irb_store_i64(b2, tp, cv, 8);
+  (Emit(b: b3, exts: em2.exts), #boxed(tp, #tuple([#int, #int])))
 } else {
   match try_lower_math_builtin(fn_cnt, em, cname, avs) { #notMathBuiltin -> #notBuiltin, res -> res }
 };
@@ -383,7 +387,9 @@ local lower_map_method(
 } else if method == "len" && avs.len == 0 {
   (em1, lv) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
   (em1, #val(lv, #int))
-} else if method == "map" { lower_map_map_method(fn_cnt, em, ptr, kty, avs) } else {
+} else if method == "map" { lower_map_map_method(fn_cnt, em, ptr, kty, avs) } else if (method == "patch"
+  || method == "where")
+  && avs.len == 1 { (em, #val(ptr, #map(kty, vty))) } else {
   err_check("unknown Map method `" ++ method ++ "`")
 };
 

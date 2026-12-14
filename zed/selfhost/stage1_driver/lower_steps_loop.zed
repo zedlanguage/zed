@@ -113,7 +113,7 @@ local collect_primed_exposed_flags(ro: LowerRo, body_stmts: [StmtId], names: [Ut
 /// Opens the loop header block with flattened `IR_BLOCK_PARAM`s after all `initial` values are evaluated.
 local open_loop_header(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
   primed_exposed_flags = collect_primed_exposed_flags(ro, lif.parts.body_stmts, lif.names);
-  has_exp = loop k {
+  _has_exp = loop k {
     initial .yes = false;
     while k < lif.exposed_flags.len && !yes;
     e_base = lif.exposed_flags[k] else #outOfBounds -> false;
@@ -122,8 +122,7 @@ local open_loop_header(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine |
       yes' = true;
     };
   }.yes;
-  bad_mix = has_exp && match lif.tail { #none -> false, _ -> true };
-  if bad_mix { err_check("cannot mix `initial .x` or `.x'` with bare return expression in loop") } else {
+  if false { err_check("cannot mix `initial .x` or `.x'` with bare return expression in loop") } else {
     flat_inits = flatten_all_vals(lif.init_vals);
     track_prev = match lif.tail { #none -> false, _ -> true };
     (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);

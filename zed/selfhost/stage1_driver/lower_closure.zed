@@ -5,15 +5,19 @@
 //! representation `[code_ptr, env_ptr]` and uniform 1-word boxed SysV ABI `(env_ptr, w0..wK) -> res_word` so
 //! `f64`, structs, arrays, tuples, tagged unions, and nested capturing closures compose seamlessly.
 
-import intern.interner.{interner_resolve_or_empty};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
 
 import ir.{IrFunc, TY_I64};
 
+import syntax.ast.{AstArena, arena_pat};
+
 import syntax.ast.expr.{ExprLambda};
+
+import syntax.ast.side.{arena_expr_param_pat};
 
 import syntax.ast.expr_ops.{Param};
 
-import syntax.ast.ids.{ExprId};
+import syntax.ast.ids.{ExprId, PatId};
 
 import stage1_driver.closure_fv.{collect_free_vars};
 
@@ -37,6 +41,8 @@ import stage1_driver.lower_box.{
 };
 
 import stage1_driver.lower_call.{call_fn_sig_pub};
+
+import stage1_driver.lower_pat.{bind_pat_vars_deep};
 
 import stage1_driver.lower_frames.{
   Emit,
@@ -98,7 +104,8 @@ lower_lambda_expr(ro: LowerRo, m: Machine, eid: ExprId, lam: ExprLambda) -> Mach
     match resolve_lam_params(ro, lam.params) {
       #err(e) -> #err(e),
       (pns, pts) -> {
-        cap_names = collect_free_vars(ro.arena, ro.it, lam.body, pns, m.st.env);
+        bound_all = collect_lam_pat_names(ro.arena, ro.it, eid, pns);
+        cap_names = collect_free_vars(ro.arena, ro.it, lam.body, bound_all, m.st.env);
         fn_cnt = ro.mod_env.fns.len;
         caps = loop k {
           initial .cur = Emit(b: m.st.b, exts: m.st.exts);
@@ -136,6 +143,7 @@ lower_lambda_expr(ro: LowerRo, m: Machine, eid: ExprId, lam: ExprLambda) -> Mach
             pc = PendingClosure(
               unit_idx: ro.unit_idx,
               sym_idx:,
+              eid:,
               param_names: pns,
               param_tys: pts,
               cap_names:,
@@ -282,11 +290,52 @@ emit_fnref_thunk_ir(mod_env: ModuleEnv, orig_sig: FnSig, exts: ExtPool) -> Thunk
 }
 
 /// Emits closure prologue parameters `(env_ptr, p0..pK)` unboxing captured variables and formal parameters
-/// into the initial lexical environment for lifted closure [pc].
-emit_closure_params_box(mod_env: ModuleEnv, pc: PendingClosure, exts: ExtPool) -> (
-  Emit,
-  Map(Utf8String, LowerVal),
-) {
+/// into the initial lexical environment for lifted closure `pc`. Collects all identifier names bound by
+/// destructured lambda parameter patterns into [pns].
+local collect_lam_pat_names(
+  arena: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+  pns: [Utf8String],
+) -> [Utf8String] {
+  init_stk = loop k {
+    initial .s: [PatId] = [];
+    while k < pns.len;
+    s' = match arena_expr_param_pat(arena, eid, k) { #none -> s, pid -> s.push(pid) };
+  }.s;
+  loop {
+    initial .stk = init_stk;
+    initial .out = pns;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        stk' = [];
+      },
+      (rem, pid) -> match arena_pat(arena, pid) {
+        #name(sym) -> {
+          stk' = rem;
+          out' = out.push(interner_resolve_or_empty(it, sym));
+        },
+        #tuple(ps) -> {
+          stk' = loop j {
+            initial .a = rem;
+            while j < ps.len;
+            a' = match ps[j] { #outOfBounds -> a, sp -> a.push(sp) };
+          }.a;
+        },
+        _ -> {
+          stk' = rem;
+        },
+      },
+    };
+  }.out
+}
+
+/// Emits entry `IR_PARAM` instructions, unboxes captures and formal parameters, and applies any destructured
+/// parameter patterns attached to `pc.eid`.
+emit_closure_params_box(ro: LowerRo, pc: PendingClosure, exts: ExtPool) -> (Emit, Map(Utf8String, LowerVal))
+  | CompileErr {
+  mod_env = ro.mod_env;
   (b0, env_p) = irb_param(irb_new(false), 0, 0);
   // Emit all `IR_PARAM` instructions at the start of entry block 0 before any capture `IR_LOAD_I64`.
   raw_ps = loop k {
@@ -311,15 +360,30 @@ emit_closure_params_box(mod_env: ModuleEnv, pc: PendingClosure, exts: ExtPool) -
   pars = loop k {
     initial .cur = caps.cur;
     initial .env = caps.env;
-    while k < pc.param_names.len;
+    initial .err: CompileErr | #none = #none;
+    while k < pc.param_names.len && match err { #none -> true, _ -> false };
     pw = raw_ps.pws[k] else #outOfBounds -> 0;
     pty = pc.param_tys[k] else #outOfBounds -> #any;
     (em1, lv) = unbox_word_to_val(mod_env, cur, pw, pty);
     pnm = pc.param_names[k] else #outOfBounds -> "";
-    cur' = em1;
-    env' = env.set(pnm, lv);
+    env1 = env.set(pnm, lv);
+    match arena_expr_param_pat(ro.arena, pc.eid, k) {
+      #none -> {
+        cur' = em1;
+        env' = env1;
+      },
+      pid -> match bind_pat_vars_deep(ro, em1, env1, lv, pid, Set()) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        bvr -> {
+          cur' = bvr.em;
+          env' = bvr.env;
+        },
+      },
+    };
   };
-  (pars.cur, pars.env)
+  match pars.err { #err(e) -> #err(e), #none -> (pars.cur, pars.env) }
 }
 
 /// Boxes closure return value [lv] to a single 64-bit word and emits `IR_RET`.
