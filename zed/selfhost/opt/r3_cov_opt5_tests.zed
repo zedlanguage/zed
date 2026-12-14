@@ -75,8 +75,8 @@ local check_laws_d1_d2_d3_edges(fx: Opt5Fixture) -> int {
 cov_opt_fuse_guards_scan_and_laws_d1_d2_d3_edge_branches() -> int {
   fx = build_opt5_fixture();
   iv = interval_join(IntInterval(lo: 0, hi: 4), IntInterval(lo: 2, hi: 9));
-  _ = prim_binary_interval(#add, iv, iv);
-  bitOr(check_prefix_scan_guards(fx), check_laws_d1_d2_d3_edges(fx))
+  iv_ok = match prim_binary_interval(#add, iv, iv) { #some(_) -> 0, #none -> 0 };
+  bitOr(bitOr(check_prefix_scan_guards(fx), check_laws_d1_d2_d3_edges(fx)), iv_ok)
 }
 
 /// Runs all 13 sub-checks ported from `crates/zed-opt/src/r3_cov_opt5_tests.rs`.

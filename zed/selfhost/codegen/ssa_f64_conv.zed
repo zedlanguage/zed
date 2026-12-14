@@ -36,6 +36,7 @@ i64_bound_f64_bits() -> int = 4890909195324358656;
 /// exact `f64_to_int_trunc` without `#notFinite` or `BigInt` fallback.
 f64_fits_i64_trunc(x: f64) -> bool = x >= i64_min_f64() && x < i64_bound_f64();
 
+/// Emits the cold C-ABI `zed_jit_cast_to_int_owned` fallback call for `CastToInt`.
 local emit_cast_slow(f: IrFunc, ctx_reg: int, atoms_reg: int, wt: int, wp: int, out_repr: ValRepr) -> (
   IrFunc,
   SsaVal,
@@ -44,6 +45,7 @@ local emit_cast_slow(f: IrFunc, ctx_reg: int, atoms_reg: int, wt: int, wp: int, 
   unbox_from_word_ir(f1, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
 }
 
+/// Emits range-checked hardware `fcvt_to_sint_sat` with cold fallback for out-of-range `f64` values.
 local emit_f64_checked_fcvt(f: IrFunc, f_reg: int, ctx_reg: int, atoms_reg: int, out_repr: ValRepr) -> (
   IrFunc,
   SsaVal,
