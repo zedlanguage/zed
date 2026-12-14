@@ -148,6 +148,12 @@ local emit_leaf_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal,
       (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
       PatTestRes(em: Emit(b: b2, exts: em.exts), rd:, pred: eq, always: false)
     },
+    #val(tv, #any) -> {
+      anm = interner_resolve_or_empty(ro.it, pa.name);
+      (b1, tc) = irb_const_i64(em.b, atom_tag_id(anm));
+      (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+      PatTestRes(em: Emit(b: b2, exts: em.exts), rd:, pred: eq, always: false)
+    },
     _ -> err_check("type mismatch: atom pattern requires tagged scrutinee"),
   },
   _ -> err_lower("unsupported nested pattern form in stage1 match"),
@@ -379,6 +385,12 @@ emit_pat_test_deep(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: 
       interner_resolve_or_empty(ro.it, pa.name),
       pa.ordered,
     ),
+    #val(tv, #any) -> {
+      anm = interner_resolve_or_empty(ro.it, pa.name);
+      (b1, tc) = irb_const_i64(em.b, atom_tag_id(anm));
+      (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+      PatTestRes(em: Emit(b: b2, exts: em.exts), rd:, pred: eq, always: false)
+    },
     _ -> err_check("type mismatch: atom pattern requires tagged scrutinee"),
   },
   #tuple(ps) -> match scrut {

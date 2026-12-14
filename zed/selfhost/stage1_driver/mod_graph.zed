@@ -24,6 +24,7 @@ import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, err_chec
 /// Public export tables of one checked compilation unit available to downstream importers.
 struct UnitExports {
   pub_fns: Map(Utf8String, int),
+  pub_fn_overloads: Map(Utf8String, [int]),
   pub_structs: Map(Utf8String, int),
   pub_consts: Map(Utf8String, int),
   pub_str_consts: Map(Utf8String, Utf8String),
@@ -143,6 +144,7 @@ local apply_unit_imports(
   e_locs: Set(Utf8String) = Set();
   empty_exp = UnitExports(
     pub_fns: e_fns,
+    pub_fn_overloads: Map(),
     pub_structs: e_structs,
     pub_consts: e_consts,
     pub_str_consts: e_sconsts,
@@ -172,7 +174,11 @@ local apply_unit_imports(
           ierr' = err_check("cannot import local symbol `" ++ sym ++ "` from `" ++ spec.mod_name ++ "`");
         } else if dep_exp.pub_fns.contains(sym) {
           fidx = dep_exp.pub_fns.get(sym) else #notFound -> 0;
-          a' = a with { fn_by_name = a.fn_by_name.set(sym, fidx) };
+          ovs = dep_exp.pub_fn_overloads.get(sym) else #notFound -> [fidx];
+          a' = a with {
+            fn_by_name = a.fn_by_name.set(sym, fidx),
+            fn_overloads = a.fn_overloads.set(sym, ovs),
+          };
         } else if dep_exp.pub_structs.contains(sym) {
           sidx = dep_exp.pub_structs.get(sym) else #notFound -> 0;
           a' = a with {
@@ -220,6 +226,8 @@ local seed_unit_accum(
   fns:,
   fn_by_name: Map(),
   pub_fns: Map(),
+  fn_overloads: Map(),
+  pub_fn_overloads: Map(),
   foreigns: Map(),
   methods: all_methods,
   pub_methods: Map(),
@@ -282,6 +290,7 @@ local check_one_topo_unit(
             scope = ModuleEnv(
               fns: done_acc.fns,
               fn_by_name: done_acc.fn_by_name,
+              fn_overloads: done_acc.fn_overloads,
               foreigns: done_acc.foreigns,
               methods: done_acc.methods,
               structs: done_acc.structs,
@@ -305,6 +314,7 @@ local check_one_topo_unit(
             );
             uexp = UnitExports(
               pub_fns: done_acc.pub_fns,
+              pub_fn_overloads: done_acc.pub_fn_overloads,
               pub_structs: done_acc.pub_structs,
               pub_consts: done_acc.pub_consts,
               pub_str_consts: done_acc.pub_str_consts,

@@ -44,6 +44,8 @@ import stage1_driver.lower_rt.{try_lower_builtin_call, try_lower_builtin_method}
 
 import stage1_driver.lower_rt_str.{is_const_str_idx_total};
 
+import stage1_driver.overload.{resolve_fn_overload};
+
 import stage1_driver.lower_util.{
   expect_f64_vreg,
   expect_int_vreg,
@@ -137,6 +139,10 @@ emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
       #unit -> {
         (b1, z) = irb_const_i64(em.b, 0);
         Emit(b: irb_emit_ret_checked(b1, z, ro.wipe_vregs), exts: em.exts)
+      },
+      #any -> match box_val_to_word(fn_cnt, em, val) {
+        #err(e) -> #err(e),
+        (em1, w) -> Emit(b: irb_emit_ret_checked(em1.b, w, ro.wipe_vregs), exts: em1.exts),
       },
       _ -> match expect_scalar_vreg(val, "function return") {
         #err(e) -> #err(e),
@@ -468,24 +474,24 @@ finish_call_emit(
     }
   }
 } else {
-  match try_lower_builtin_call(ro.mod_env.fns.len, em, cname, avs) {
-    #err(e) -> #err(e),
-    #notBuiltin -> match ro.mod_env.struct_by_name.get(cname) {
-      #notFound -> match ro.mod_env.foreigns.get(cname) {
-        #notFound -> match ro.mod_env.fn_by_name.get(cname) {
+  match resolve_fn_overload(ro.mod_env, cname, avs) {
+    #notFound -> match try_lower_builtin_call(ro.mod_env.fns.len, em, cname, avs) {
+      #err(e) -> #err(e),
+      #notBuiltin -> match ro.mod_env.struct_by_name.get(cname) {
+        #notFound -> match ro.mod_env.foreigns.get(cname) {
           #notFound -> err_check("unresolved function `" ++ cname ++ "`"),
-          fidx -> call_fn_sig(ro, em, ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig(), avs, in_tail),
+          fsig -> call_fn_sig(ro, em, fsig, avs, false),
         },
-        fsig -> call_fn_sig(ro, em, fsig, avs, false),
+        sidx -> {
+          sl = ro.mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout();
+          match finish_struct_ctor(ro, em, sl, args, avs) {
+            #err(e) -> #err(e),
+            (em1, rv) -> CallRes(em: em1, val: rv, termed: false),
+          }
+        },
       },
-      sidx -> {
-        sl = ro.mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout();
-        match finish_struct_ctor(ro, em, sl, args, avs) {
-          #err(e) -> #err(e),
-          (em1, rv) -> CallRes(em: em1, val: rv, termed: false),
-        }
-      },
+      (em1, rv) -> CallRes(em: em1, val: rv, termed: false),
     },
-    (em1, rv) -> CallRes(em: em1, val: rv, termed: false),
+    fidx -> call_fn_sig(ro, em, ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig(), avs, in_tail),
   }
 };

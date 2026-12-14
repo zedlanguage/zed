@@ -216,6 +216,7 @@ struct StructLayout {
 struct ModuleEnv {
   fns: [FnSig],
   fn_by_name: Map(Utf8String, int),
+  fn_overloads: Map(Utf8String, [int]),
   foreigns: Map(Utf8String, FnSig),
   methods: Map(Utf8String, int),
   structs: [StructLayout],

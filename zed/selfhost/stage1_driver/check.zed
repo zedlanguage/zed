@@ -34,6 +34,8 @@ import stage1_driver.const_eval.{
   unwrap_decl_annots,
 };
 
+import stage1_driver.overload.{has_duplicate_fn_sig, overload_idx_str};
+
 import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
 
 import stage1_driver.s1_types.{S1Type};
@@ -45,6 +47,8 @@ struct EnvAccum {
   fns: [FnSig],
   fn_by_name: Map(Utf8String, int),
   pub_fns: Map(Utf8String, int),
+  fn_overloads: Map(Utf8String, [int]),
+  pub_fn_overloads: Map(Utf8String, [int]),
   foreigns: Map(Utf8String, FnSig),
   methods: Map(Utf8String, int),
   pub_methods: Map(Utf8String, int),
@@ -81,14 +85,14 @@ local register_fn_decl(
   is_cs: bool,
 ) -> EnvAccum | CompileErr {
   fname = interner_resolve_or_empty(it, f.name);
-  exp = if is_entry && fname == "main" { "zed_main" } else if is_entry { fname } else {
+  base_exp = if is_entry && fname == "main" { "zed_main" } else if is_entry { fname } else {
     unit_prefix ++ "__" ++ fname
   };
-  if acc.fn_by_name.contains(fname) || acc.consts.contains(fname) || acc.struct_by_name.contains(fname) {
+  if acc.consts.contains(fname) || acc.struct_by_name.contains(fname) {
     err_check("duplicate top-level symbol `" ++ fname ++ "`")
-  } else if acc.exports.contains(exp) { err_check("duplicate exported symbol `" ++ exp ++ "`") } else {
+  } else {
     ret_res = match f.ret_ty {
-      #none -> #int,
+      #none -> #any,
       tid -> resolve_s1_type_with_names(arena, it, acc.struct_names, acc.aliases, acc.alias_names, tid),
     };
     match ret_res {
@@ -104,32 +108,53 @@ local register_fn_decl(
       ) {
         #err(e) -> #err(e),
         (pnames, ptys, psecs, smask) -> {
-          idx = acc.fns.len;
-          sig = FnSig(
-            sym_idx: idx,
-            unit_idx:,
-            name: fname,
-            export_name: exp,
-            decl_id: inner_id,
-            param_names: pnames,
-            param_types: ptys,
-            param_secret: psecs,
-            ret_type: rty,
-            arity: pnames.len,
-            is_local: f.is_local,
-            is_cryptosafe: is_cs,
-            init_sec_gpr: smask,
-            is_foreign: false,
-            foreign_c_name: "",
-            foreign_ret_i32: false,
-            is_method: false,
-          );
-          acc with {
-            fns = acc.fns.push(sig),
-            fn_by_name = acc.fn_by_name.set(fname, idx),
-            pub_fns = if f.is_local then acc.pub_fns else acc.pub_fns.set(fname, idx),
-            local_names = if f.is_local then acc.local_names.insert(fname) else acc.local_names,
-            exports = acc.exports.insert(exp),
+          prev_ovs: [int] = acc.fn_overloads.get(fname) else #notFound -> [];
+          if has_duplicate_fn_sig(acc.fns, prev_ovs, ptys) {
+            err_check("duplicate top-level symbol `" ++ fname ++ "`")
+          } else {
+            exp = if acc.exports.contains(base_exp) {
+              base_exp ++ "__ov" ++ overload_idx_str(prev_ovs.len)
+            } else { base_exp };
+            idx = acc.fns.len;
+            sig = FnSig(
+              sym_idx: idx,
+              unit_idx:,
+              name: fname,
+              export_name: exp,
+              decl_id: inner_id,
+              param_names: pnames,
+              param_types: ptys,
+              param_secret: psecs,
+              ret_type: rty,
+              arity: pnames.len,
+              is_local: f.is_local,
+              is_cryptosafe: is_cs,
+              init_sec_gpr: smask,
+              is_foreign: false,
+              foreign_c_name: "",
+              foreign_ret_i32: false,
+              is_method: false,
+            );
+            ovs2 = prev_ovs.push(idx);
+            p_ovs: [int] = acc.pub_fn_overloads.get(fname) else #notFound -> [];
+            acc with {
+              fns = acc.fns.push(sig),
+              fn_by_name = if acc.fn_by_name.contains(fname) then acc.fn_by_name else acc.fn_by_name.set(
+                fname,
+                idx,
+              ),
+              pub_fns = if f.is_local || acc.pub_fns.contains(fname) then acc.pub_fns else acc.pub_fns.set(
+                fname,
+                idx,
+              ),
+              fn_overloads = acc.fn_overloads.set(fname, ovs2),
+              pub_fn_overloads = if f.is_local then acc.pub_fn_overloads else acc.pub_fn_overloads.set(
+                fname,
+                p_ovs.push(idx),
+              ),
+              local_names = if f.is_local then acc.local_names.insert(fname) else acc.local_names,
+              exports = acc.exports.insert(exp),
+            }
           }
         },
       },
@@ -201,7 +226,7 @@ local register_sig_decl(
   inner_id: DeclId,
   ds: DeclSignature,
 ) -> EnvAccum | CompileErr = match extract_foreign_c_sym(arena, it, raw_id) {
-  #none -> err_check("unsupported non-foreign signature declaration in stage1"),
+  #none -> acc,
   c_sym -> match build_foreign_sig(
     arena,
     it,
@@ -422,6 +447,8 @@ build_module_env(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> Mo
     fns: [],
     fn_by_name: Map(),
     pub_fns: Map(),
+    fn_overloads: Map(),
+    pub_fn_overloads: Map(),
     foreigns: Map(),
     methods: Map(),
     pub_methods: Map(),
@@ -450,6 +477,7 @@ build_module_env(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> Mo
       ModuleEnv(
         fns: acc.fns,
         fn_by_name: acc.fn_by_name,
+        fn_overloads: acc.fn_overloads,
         foreigns: acc.foreigns,
         methods: acc.methods,
         structs: acc.structs,

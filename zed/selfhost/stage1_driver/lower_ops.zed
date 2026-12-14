@@ -32,6 +32,8 @@ import stage1_driver.lower_pat.{emit_euc_div, emit_euc_mod};
 
 import stage1_driver.lower_surface.{step_bin_in, step_bin_pow, step_tagged_eq};
 
+import stage1_driver.lower_surface_ext.{step_bin_reduce};
+
 import stage1_driver.lower_util.{
   bin_op_to_arith_ir,
   bin_op_to_cmp_cc,
@@ -407,6 +409,12 @@ step_ops(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = m
           vs,
           op,
           cc,
+          lhs_lv,
+          rv,
+        ) else if match op { #reduce -> true, _ -> false } then step_bin_reduce(
+          ro,
+          m,
+          vs,
           lhs_lv,
           rv,
         ) else err_lower("unsupported binary operator in stage1")

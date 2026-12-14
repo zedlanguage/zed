@@ -43,6 +43,8 @@ import stage1_driver.lower_pat.{
 
 import stage1_driver.lower_pat_deep.{emit_pat_test_deep};
 
+import stage1_driver.lower_surface_ext.{step_else_non_atom_pat};
+
 import stage1_driver.lower_util.{expect_bool_vreg, expect_int_vreg, lower_val_type, pop_val};
 
 import stage1_driver.s1_types.{atom_tag_id, s1_type_is_tagged};
@@ -217,7 +219,7 @@ local step_else_arm_start(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine
             },
           }
         },
-        _ -> err_lower("stage1 `else` handler requires `#atom` or `_` pattern"),
+        _ -> step_else_non_atom_pat(ro, m, ef, tv, pv, bty, pid, arm.body),
       },
     },
   },

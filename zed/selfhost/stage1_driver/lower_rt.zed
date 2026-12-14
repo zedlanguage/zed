@@ -36,6 +36,13 @@ import stage1_driver.lower_rt_str.{
 
 import stage1_driver.lower_surface.{try_lower_arr_hof_method, try_lower_math_builtin};
 
+import stage1_driver.lower_surface_ext.{
+  lower_map_map_method,
+  lower_min_max_f64,
+  lower_port_push_arr,
+  lower_str_num_parse,
+};
+
 import stage1_driver.lower_util.{expect_int_vreg};
 
 import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_merge};
@@ -46,8 +53,12 @@ import stage1_driver.types.{CompileErr, err_check, err_lower};
 local refine_any(old_ty: S1Type, got_ty: S1Type) -> S1Type = match old_ty { #any -> got_ty, _ -> old_ty };
 
 /// Lowers pure `min(a, b)` or `max(a, b)` inline via `IR_CMP` + `IR_SELECT` (zero external calls).
-local lower_min_max(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
-  | CompileErr = if avs.len != 2 { err_check("`" ++ cname ++ "` expects 2 arguments") } else {
+local lower_min_max(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr = if avs.len != 2 {
+  err_check("`" ++ cname ++ "` expects 2 arguments")
+} else if match val_type_of(avs[0] else #outOfBounds -> #void) { #f64 -> true, _ -> false } {
+  lower_min_max_f64(fn_cnt, em, cname, avs)
+} else {
   match expect_int_vreg(avs[0] else #outOfBounds -> #void, cname) {
     #err(e) -> #err(e),
     va -> match expect_int_vreg(avs[1] else #outOfBounds -> #void, cname) {
@@ -179,12 +190,17 @@ try_lower_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
   }
 } else if cname == "readFile" || cname == "fileExists" {
   lower_fs_builtin(fn_cnt, em, cname, avs)
-} else if cname == "min" || cname == "max" { lower_min_max(em, cname, avs) } else if cname == "abs"
-  || cname == "fabs" { lower_abs_builtin(fn_cnt, em, avs) } else if cname == "f64"
-  || cname == "int"
-  || cname == "sqrt" { lower_f64_conv_builtin(em, cname, avs) } else if cname == "len" {
-  lower_len_builtin(fn_cnt, em, avs)
-} else if cname == "clockNow" && avs.len == 0 {
+} else if cname == "min" || cname == "max" { lower_min_max(fn_cnt, em, cname, avs) } else if cname == "abs"
+  || cname == "fabs" { lower_abs_builtin(fn_cnt, em, avs) } else if (cname == "f64" || cname == "int")
+  && avs.len == 1
+  && match val_type_of(avs[0] else #outOfBounds -> #void) { #str -> true, _ -> false } {
+  match avs[0] else #outOfBounds -> #void {
+    #val(sp, _) -> lower_str_num_parse(fn_cnt, em, cname, sp),
+    _ -> err_check("expected string in `" ++ cname ++ "`"),
+  }
+} else if cname == "f64" || cname == "int" || cname == "sqrt" {
+  lower_f64_conv_builtin(em, cname, avs)
+} else if cname == "len" { lower_len_builtin(fn_cnt, em, avs) } else if cname == "clockNow" && avs.len == 0 {
   (em1, cv) = emit_rt_call(fn_cnt, em, "s1_clock_now", []);
   (em1, #val(cv, #int))
 } else {
@@ -357,7 +373,9 @@ local lower_map_method(
 } else if method == "len" && avs.len == 0 {
   (em1, lv) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
   (em1, #val(lv, #int))
-} else { err_check("unknown Map method `" ++ method ++ "`") };
+} else if method == "map" { lower_map_map_method(fn_cnt, em, ptr, kty, avs) } else {
+  err_check("unknown Map method `" ++ method ++ "`")
+};
 
 /// Lowers persistent `Set(T)` methods (`insert`, `contains`).
 local lower_set_method(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf8String, avs: [LowerVal]) -> (
@@ -435,14 +453,18 @@ try_lower_builtin_method(
 lower_port_push(it: StringInterner, fn_cnt: int, em: Emit, tgt: PushTarget, val: LowerVal) -> Emit
   | CompileErr {
   port_nm = match tgt.path[tgt.path.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
-  match expect_str_vreg(val, "port push `" ++ port_nm ++ "`") {
-    #err(e) -> #err(e),
-    sv -> if port_nm == "stdout" {
-      (em1, _r) = emit_rt_call(fn_cnt, em, "s1_stdout_write", [sv]);
-      em1
-    } else if port_nm == "stderr" {
-      (em1, _r) = emit_rt_call(fn_cnt, em, "s1_stderr_write", [sv]);
-      em1
-    } else { err_lower("unsupported port push target `" ++ port_nm ++ "` in stage1") },
+  match val {
+    #arr(ap, _, _) -> lower_port_push_arr(fn_cnt, em, port_nm, ap),
+    #val(_, #map(_, _)) -> em,
+    _ -> match expect_str_vreg(val, "port push `" ++ port_nm ++ "`") {
+      #err(e) -> #err(e),
+      sv -> if port_nm == "stdout" {
+        (em1, _r) = emit_rt_call(fn_cnt, em, "s1_stdout_write", [sv]);
+        em1
+      } else if port_nm == "stderr" {
+        (em1, _r) = emit_rt_call(fn_cnt, em, "s1_stderr_write", [sv]);
+        em1
+      } else { err_lower("unsupported port push target `" ++ port_nm ++ "` in stage1") },
+    },
   }
 }

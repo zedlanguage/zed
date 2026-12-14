@@ -151,6 +151,7 @@ check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok |
           #atomVal(nm, _) -> cov.atoms.contains(nm),
           #bool -> cov.has_t && cov.has_f,
           #tuple(_) -> cov.has_tup,
+          #any -> cov.atoms.len > 0,
           _ -> false,
         };
         if !hit {

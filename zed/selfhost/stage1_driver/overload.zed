@@ -1,0 +1,117 @@
+//! Arity- and parameter-type-based overload registration and `O(K)` call-site resolution (`PortCaps = []`)
+//! for `zed/selfhost/stage1_driver/`.
+
+import bytes_util.{gi};
+
+import stage1_driver.lower_box.{val_type_of};
+
+import stage1_driver.lower_frames.{LowerVal};
+
+import stage1_driver.s1_types.{S1Type, s1_assignable_env, s1_type_describe};
+
+import stage1_driver.types.{FnSig, ModuleEnv, empty_fn_sig};
+
+/// Formats non-negative overload index [n] as a decimal string for disambiguating export symbols.
+///
+/// ## Params
+/// - [n]: Non-negative overload index.
+///
+/// ## Returns
+/// Decimal string representation of [n].
+overload_idx_str(n: int) -> Utf8String = if n <= 0 { "0" } else {
+  loop {
+    initial x = n;
+    initial .acc = "";
+    while x > 0;
+    d = x mod 10;
+    ch = if d == 0 then "0" else if d == 1 then "1" else if d == 2 then "2" else if d == 3 then "3" else if d
+      == 4 then "4" else if d == 5 then "5" else if d == 6 then "6" else if d == 7 then "7" else if d
+      == 8 then "8" else "9";
+    acc' = ch ++ acc;
+    x' = x div 10;
+  }.acc
+};
+
+/// Returns `true` iff parameter type lists [a] and [b] have equal arity and identical element types.
+local param_lists_same(a: [S1Type], b: [S1Type]) -> bool = if a.len != b.len { false } else {
+  loop k {
+    initial .eq = true;
+    while k < a.len && eq;
+    ta = a[k] else #outOfBounds -> #any;
+    tb = b[k] else #outOfBounds -> #any;
+    if s1_type_describe(ta) != s1_type_describe(tb) {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Returns `true` if any existing overload index in [ovs] has the exact same parameter signature as [ptys].
+///
+/// ## Params
+/// - [fns]: Accumulated module function signatures.
+/// - [ovs]: Candidate overload indices in [fns].
+/// - [ptys]: Candidate new function parameter types.
+///
+/// ## Returns
+/// `true` if a duplicate arity + parameter-type signature already exists.
+has_duplicate_fn_sig(fns: [FnSig], ovs: [int], ptys: [S1Type]) -> bool = loop i {
+  initial .dup = false;
+  while i < ovs.len && !dup;
+  fidx = gi(ovs, i, -1);
+  if fidx >= 0 && fidx < fns.len {
+    fs = fns[fidx] else #outOfBounds -> empty_fn_sig();
+    if param_lists_same(fs.param_types, ptys) {
+      dup' = true;
+    };
+  };
+}.dup;
+
+/// Scores how well overload [fs] matches argument values [avs]: `-1` mismatch, `0` assignable, `>0` exact
+/// hits.
+local score_overload(aliases: Map(Utf8String, S1Type), fs: FnSig, avs: [LowerVal]) -> int = if fs.arity
+  != avs.len { -1 } else {
+  loop k {
+    initial .sc = 0;
+    while k < avs.len && sc >= 0;
+    got = val_type_of(avs[k] else #outOfBounds -> #void);
+    want = fs.param_types[k] else #outOfBounds -> #any;
+    if s1_type_describe(got) == s1_type_describe(want) {
+      sc' = sc + 2;
+    } else if s1_assignable_env(aliases, got, want) {
+      sc' = sc + 1;
+    } else {
+      sc' = -1;
+    };
+  }.sc
+};
+
+/// Resolves the best-matching overload of [cname] in [mod_env] for argument values [avs], or `#notFound`.
+///
+/// ## Params
+/// - [mod_env]: Active [ModuleEnv].
+/// - [cname]: Function name to resolve.
+/// - [avs]: Lowered call argument values.
+///
+/// ## Returns
+/// Matched function index in `mod_env.fns`, or `#notFound`.
+resolve_fn_overload(mod_env: ModuleEnv, cname: Utf8String, avs: [LowerVal]) -> int
+  | #notFound = match mod_env.fn_overloads.get(cname) {
+  #notFound -> match mod_env.fn_by_name.get(cname) { #notFound -> #notFound, fidx -> fidx },
+  ovs -> if ovs.len == 0 { #notFound } else if ovs.len == 1 { gi(ovs, 0, 0) } else {
+    st = loop i {
+      initial .best = -1;
+      initial .best_sc = -1;
+      while i < ovs.len;
+      fidx = gi(ovs, i, -1);
+      if fidx >= 0 && fidx < mod_env.fns.len {
+        fs = mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig();
+        sc = score_overload(mod_env.aliases, fs, avs);
+        if sc > best_sc {
+          best' = fidx;
+          best_sc' = sc;
+        };
+      };
+    };
+    if st.best >= 0 then st.best else gi(ovs, 0, 0)
+  },
+};
