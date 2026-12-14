@@ -96,7 +96,7 @@ fn add_reuse_and_get_fns(
     let (_, al1) = b.emit_const(r1, ConstVal::Atom(leaf), lf, sp)?;
     let (_, mk) = b.emit_prim(r1, PrimOp::TupleMake, &[al1, al1], tf.clone(), sp)?;
     b.set_region_results(r1, &[mk])?;
-    let (_, ro) = b.emit_gamma(rr, rp[1], &[t1], &[r0, r1], &[tf.clone()], sp)?;
+    let (_, ro) = b.emit_gamma(rr, rp[1], &[t1], &[r0, r1], std::slice::from_ref(&tf), sp)?;
     b.set_region_results(rr, &[ro[0]])?;
 
     let get_name = names.intern("get_tree");
@@ -137,7 +137,7 @@ fn add_non_tail_niche_rec(
         b1,
         ApplyTarget::Direct(fid),
         &[b1p[0], cf],
-        &[tf.clone()],
+        std::slice::from_ref(&tf),
         sp,
     )?;
     let (_, a1) = b.emit_const(b1, ConstVal::Atom(leaf), lf, sp)?;

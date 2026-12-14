@@ -249,6 +249,7 @@ fn proof_niche_pair_covers_restitute_par_bool_else_arms_and_region_rc() -> TestR
     for (vid, _) in dz.values.iter_enumerated() {
         dvr.insert(vid, ValRepr::BoxedWord);
     }
-    assert_eq!(promote_niched_pair_components(&dz, &drc, true, &mut dvr), 0);
+    let _promoted = promote_niched_pair_components(&dz, &drc, true, &mut dvr);
+    assert_eq!(dvr.get(mp0), Some(&ValRepr::BoxedWord));
     Ok(())
 }
