@@ -58,6 +58,16 @@ local emit_sp_adjust(ws: [int], is_sub: bool, bytes: int) -> [int] {
   if lo > 0 then emit_w(w1, mk_inst(op, 31, 31, 0, 0, lo, 0, 0)) else w1
 }
 
+/// Emits `ADD rd, sp, #bytes` supporting arbitrary 24-bit non-negative frame offsets.
+local emit_add_sp_imm(ws: [int], rd: int, bytes: int) -> [int] {
+  hi = bitAnd(shr(bytes, 12), 4095);
+  lo = bitAnd(bytes, 4095);
+  if hi == 0 { emit_w(ws, mk_inst(0, rd, 31, 0, 0, lo, 0, 0)) } else {
+    w1 = emit_w(ws, mk_inst(0, rd, 31, 0, 0, hi, 0, 12));
+    if lo > 0 then emit_w(w1, mk_inst(0, rd, rd, 0, 0, lo, 0, 0)) else w1
+  }
+}
+
 /// Loads SSA vreg [vid] into physical register [dst_reg] (`GPR` or `D`-reg).
 ///
 /// ## Params
@@ -125,7 +135,7 @@ emit_prologue(ws: [int], ra: RegAllocResult, cryptosafe: bool) -> [int] {
       w_a = emit_w(w_sub, mk_inst(29, 29, 31, 0, 0, ra.fp_lr_off, 0, 0));
       emit_w(w_a, mk_inst(29, 30, 31, 0, 0, ra.fp_lr_off + 8, 0, 0))
     };
-    emit_w(w_fp, mk_inst(0, 29, 31, 0, 0, ra.fp_lr_off, 0, 0))
+    emit_add_sp_imm(w_fp, 29, ra.fp_lr_off)
   };
   w1 = loop k {
     initial .out = w0;

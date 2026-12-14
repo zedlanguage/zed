@@ -6,7 +6,7 @@
 
 import encode_ext.{bf, enc_ctrl_fields, in_signed, ok_r, sbf};
 
-import isa_tiers.{gi};
+import isa_tiers.{gi, set_i};
 
 /// Item kind: literal 32-bit instruction words stored in `raw_words` (`arg0 = count`, `arg1 = start`).
 A64_ITEM_WORDS: int = 0;
@@ -138,14 +138,6 @@ enc_tbz_word(is_nz: bool, reg: int, bit: int, disp: int) -> int {
   }
 }
 
-local set_at(xs: [int], idx: int, val: int) -> [int] {
-  loop i {
-    initial .out: [int] = [];
-    while i < xs.len;
-    out' = out.push(if i == idx then val else gi(xs, i, 0));
-  }.out
-}
-
 local fill_int(n: int, v: int) -> [int] {
   loop i {
     initial .out: [int] = [];
@@ -175,7 +167,7 @@ local compute_offsets(buf: A64BranchBuf, is_long: [int]) -> ([int], [int], int) 
     k = gi(buf.kinds, i, 0);
     a0 = gi(buf.arg0, i, 0);
     ioffs' = ioffs.push(off);
-    loffs' = if k == A64_ITEM_LABEL && a0 >= 0 && a0 < buf.num_labels { set_at(loffs, a0, off) } else {
+    loffs' = if k == A64_ITEM_LABEL && a0 >= 0 && a0 < buf.num_labels { set_i(loffs, a0, off) } else {
       loffs
     };
     off' = off + item_byte_size(k, a0, gi(is_long, i, 0) != 0);
@@ -196,8 +188,10 @@ local validate_buf(buf: A64BranchBuf) -> bool {
       a2 = gi(buf.arg2, i, 0);
       if k == A64_ITEM_LABEL {
         ok' = a0 >= 0 && a0 < buf.num_labels && gi(seen, a0, 0) == 0;
-        seen' = if ok' then set_at(seen, a0, 1) else seen;
-      } else if k == A64_ITEM_WORDS || k == A64_ITEM_PAD {
+        seen' = if ok' then set_i(seen, a0, 1) else seen;
+      } else if k == A64_ITEM_WORDS {
+        ok' = a0 >= 0 && a1 >= 0 && a1 + a0 <= buf.raw_words.len;
+      } else if k == A64_ITEM_PAD {
         ok' = a0 >= 0;
       } else if k == A64_BR_B {
         ok' = a0 >= 0 && a0 < buf.num_labels;
