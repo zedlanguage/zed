@@ -233,6 +233,15 @@ fn dispatch_policy_emit_object_clif_and_validation_edges() {
         static_dims: None,
     };
     assert!(dump_wavefront_tiled_2d_clif(&bad_plan).is_err());
+    let bad_struct = mk_prog(LoopBodyKind::Wavefront2D, 7, vec![], 99);
+    let bad_struct_plan = WavefrontTiled2DPlan {
+        symbol: "zed_wf_bad_struct".to_owned(),
+        schedule: sched.clone(),
+        body: Some(bad_struct),
+        policy: def_pol,
+        static_dims: None,
+    };
+    assert!(dump_wavefront_tiled_2d_clif(&bad_struct_plan).is_err());
 
     // GuardFail body produces WavefrontError::FailureAtom through exec_wavefront_tiled_edit_jit
     let fail_body = mk_prog(
