@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use zed_check::elab::ElaboratedUnit;
-use zed_ds::id::Id;
+use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_kernel::{EvalValueTrace, VarValueTrace};
@@ -13,7 +13,6 @@ use zed_stage::StagedUnit;
 use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, Expr, ExprId, InitTarget, Stmt};
 use zed_syntax::is_primed_name;
 use zed_types::{TypeNode, format_type};
-use zed_zir::ValueId;
 use zed_zir::{OwnershipMode, RcOp, ValueId};
 
 use crate::span_map::SpanMapper;
