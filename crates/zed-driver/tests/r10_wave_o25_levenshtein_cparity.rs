@@ -217,6 +217,41 @@ fn assert_4way_parity(name: &str, src: &str, expected: &str) -> TestRes {
     Ok(())
 }
 
+/// Exercises `ElseHandle(ArraySet)` inside hoisted mut-flat loops, nested-loop outer
+/// hoisted vector reads, non-hoisted read-only array reads, non-affine indices, and
+/// non-invariant loop bounds across 4-way differential parity.
+const ELSE_SET_AND_BCE_EDGES_SRC: &str = r#"
+bce_edges(n: int) -> int = {
+  ro = [10, 20, 30, 40, 50, 60, 70, 80];
+  outer = loop i {
+    initial .a = [0, 0, 0, 0, 0, 0, 0, 0];
+    while i < 2;
+    a' = loop j {
+      initial .b = [1, 1, 1, 1, 1, 1, 1, 1];
+      while j < n;
+      v = (ro[j] else #outOfBounds -> 0)
+        + (a[j] else #outOfBounds -> 0)
+        + (b[j * 2] else #outOfBounds -> 0);
+      b' = b.set(j, v) else #outOfBounds -> b;
+    }.b;
+  }.a;
+  dyn = loop k {
+    initial lim = n;
+    initial .c = outer;
+    while k < lim;
+    c' = c.set(k, (c[k] else #outOfBounds -> 0) + 1) else #outOfBounds -> c;
+    lim' = lim - 1;
+  }.c;
+  loop m {
+    initial .s = 0;
+    while m < n;
+    s' = s + (dyn[m] else #outOfBounds -> 0);
+  }.s
+};
+
+main() -> int = bce_edges(6);
+"#;
+
 #[test]
 fn wave_o25_four_way_parity_row_distance_push_dp_and_cow() -> TestRes {
     assert_4way_parity("wave_o25_row_distance", ROW_DISTANCE_SRC, "int:97803")?;
@@ -227,6 +262,15 @@ fn wave_o25_four_way_parity_row_distance_push_dp_and_cow() -> TestRes {
         "int:15043497145762",
     )?;
     assert_4way_parity("wave_o25_bigint_min_max", BIGINT_MIN_MAX_SRC, "int:-9005")?;
+    // i=0: b[j] = ro[j] + 0 + (1 if 2j<8 else 0) -> [11,21,31,41,50,60,1,1]
+    // i=1: b[j] = ro[j] + a[j] + (1 if 2j<8 else 0) -> [22,42,62,82,100,120,1,1]
+    // dyn (k=0,lim=6; k=1,lim=5; k=2,lim=4): c[0..3] += 1 -> [23,43,63,82,100,120,1,1]
+    // sum(c[0..6]) = 23+43+63+82+100+120 = 431
+    assert_4way_parity(
+        "wave_o25_else_set_bce_edges",
+        ELSE_SET_AND_BCE_EDGES_SRC,
+        "int:431",
+    )?;
     Ok(())
 }
 

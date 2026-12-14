@@ -156,14 +156,15 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
     b.set_entry(fid);
     let (a, bv) = (fp[0], fp[1]);
     let (_, pred) = b.emit_prim(r, PrimOp::Lt, &[a, bv], bool_f(), sp())?;
-    // Forwarded-param Gamma using LoadParam inside both arms (exercises nodes_ok + eval_pure_prefix_nodes).
-    let (bf, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(mixed_f())])?;
+    // Forwarded-param Gamma using distinct LoadParam(0) / LoadParam(1) across arms.
+    let fwd_specs = [ParamSpec::new(mixed_f()), ParamSpec::new(mixed_f())];
+    let (bf, _) = b.create_region(RegionKind::GammaBranch, &fwd_specs)?;
     let (_, lf) = b.emit_load_param(bf, 0, mixed_f(), sp())?;
     b.set_region_results(bf, &[lf])?;
-    let (bt, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(mixed_f())])?;
-    let (_, lt) = b.emit_load_param(bt, 0, mixed_f(), sp())?;
+    let (bt, _) = b.create_region(RegionKind::GammaBranch, &fwd_specs)?;
+    let (_, lt) = b.emit_load_param(bt, 1, mixed_f(), sp())?;
     b.set_region_results(bt, &[lt])?;
-    let (_, lp_out) = b.emit_gamma(r, pred, &[a], &[bf, bt], &[mixed_f()], sp())?;
+    let (_, lp_out) = b.emit_gamma(r, pred, &[a, bv], &[bf, bt], &[mixed_f()], sp())?;
     // Two-result Gamma (exercises passthrough_arm rejecting != 1 results).
     let (mbf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(mbf, &[a, bv])?;
@@ -180,11 +181,20 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
     b.set_region_results(r, &[sum])?;
     let m = b.finish();
     let rc = plan_module_rc(&m)?;
+    let opt = crate::proof_opts::analyze_module_opts(&m, &rc, true);
+    let share = crate::ssa_share::ShareLowerIndex::build(&m, None, false)?;
+    let actx = super::AnalysisCtx {
+        zir: &m,
+        rc: &rc,
+        opt: &opt,
+        share: &share,
+    };
+    assert!(super::passthrough_arm(actx, mbf, [a, bv]).is_none());
     let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let (aw, bw) = (OwnedWord::int(4), OwnedWord::int(9));
     let out = jit.call_by_name_owned(it.intern("sel_lp"), &mut ctx, &[&aw, &bw])?;
-    assert_eq!(out.as_int(), Some(13));
+    assert_eq!(out.as_int(), Some(18));
     for w in [out, aw, bw] {
         let _ = ctx.heap.release(w);
     }

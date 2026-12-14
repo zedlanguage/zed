@@ -114,6 +114,8 @@ fn affine_offset_resolves_nested_params_and_rejects_non_affine() -> TestRes {
     }
     // Add with non-Int const (Bool) exercises const_int_of non-Int branch -> None.
     let (_, bad_const) = b.emit_prim(r, PrimOp::Add, &[iv, pred], i_f.clone(), sp())?;
+    // Add with non-Const NodeOutput operand exercises const_int_of non-Const -> None.
+    let (_, non_const_add) = b.emit_prim(r, PrimOp::Add, &[iv, plus1], i_f.clone(), sp())?;
     // Nested Theta inside r exercises collect_flat_accesses Theta arm.
     let (ntb, ntp) = b.create_region(RegionKind::ThetaBody, &[ps(&i_f)])?;
     b.set_region_results(ntb, &[pred, ntp[0]])?;
@@ -131,7 +133,17 @@ fn affine_offset_resolves_nested_params_and_rejects_non_affine() -> TestRes {
     assert_eq!(off(lp), Some(1));
     assert_eq!(off(in_else), Some(2));
     assert_eq!(off(bp1[0]), Some(-1));
-    for bad in [far, mul, dyn_add, sub_dyn, other, one, deep, bad_const] {
+    for bad in [
+        far,
+        mul,
+        dyn_add,
+        sub_dyn,
+        other,
+        one,
+        deep,
+        bad_const,
+        non_const_add,
+    ] {
         assert_eq!(off(bad), None);
     }
     assert_eq!(off(ValueId(99_999)), None);

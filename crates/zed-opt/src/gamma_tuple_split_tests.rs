@@ -394,13 +394,17 @@ fn rejects_crypto_child_consumer_and_non_tuple_make_branch() -> Res {
     let root = m.nodes.get(gamma).ok_or("g")?.region;
     // Consumer inside a `@cryptosafe` child region must abort splitting.
     let mut crypto = vec![false; m.regions.len()];
-    for i in 0..m.regions.len() {
-        let rid = RegionId(i as u32);
-        if rid != root {
-            crypto[i] = true;
+    for (i, flag) in crypto.iter_mut().enumerate() {
+        if RegionId(i as u32) != root {
+            *flag = true;
         }
     }
     assert!(collect_tuple_get_consumers(&m, root, tup_out, 4, &crypto).is_none());
+    assert_eq!(count_uses_in_subtree(&m, RegionId(99_999), tup_out), 0);
+    // Out-of-bounds neutralization & Apply node elem_int_bounds -> None.
+    let mut m_copy = m;
+    let ucid = m_copy.consts.push(ConstVal::Unit);
+    neutralize_dead_node(&mut m_copy, NodeId(99_999), ucid);
     // Branch returning a non-TupleMake node (e.g. Const) must reject cleanly.
     let mut it = Interner::new();
     let mut b = ModuleBuilder::new();
@@ -426,5 +430,32 @@ fn rejects_crypto_child_consumer_and_non_tuple_make_branch() -> Res {
         split_gamma_tuples_validated(&mut m2),
         GammaTupleSplitReport::default()
     );
+    // Apply node output exercises elem_int_bounds non-Prim NodeOutput -> None.
+    let mut it3 = Interner::new();
+    let mut b3 = ModuleBuilder::new();
+    let (f_id, r_id, p_id) = b3.begin_function(
+        it3.intern("id"),
+        &[p(EdgeFact::typed(ZirType::Int))],
+        false,
+        sp(),
+    )?;
+    b3.set_region_results(r_id, &[p_id[0]])?;
+    let (f_main, r_main, pm) = b3.begin_function(
+        it3.intern("main"),
+        &[p(EdgeFact::typed(ZirType::Int))],
+        true,
+        sp(),
+    )?;
+    b3.set_entry(f_main);
+    let (_, call_o) = b3.emit_apply(
+        r_main,
+        zed_zir::ApplyTarget::Direct(f_id),
+        &[pm[0]],
+        &[EdgeFact::typed(ZirType::Int)],
+        sp(),
+    )?;
+    b3.set_region_results(r_main, &[call_o[0]])?;
+    let m3 = b3.finish();
+    assert_eq!(elem_int_bounds(&m3, call_o[0]), None);
     Ok(())
 }
