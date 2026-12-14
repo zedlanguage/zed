@@ -10,7 +10,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_rt::{ObjTag, tag};
-use zed_zir::{ConstVal, NodeKind, PrimOp, ValueId, ZirModule};
+use zed_zir::{NodeKind, PrimOp, ValueId, ZirModule};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::match_plan::is_cryptosafe_switch_scope;
@@ -241,24 +241,17 @@ fn is_ct_rc_scope(zir: &ZirModule, vid: ValueId) -> bool {
     if is_cryptosafe_switch_scope(zir, rid) {
         return true;
     }
-    zir.region_nodes(rid).unwrap_or(&[]).iter().any(|&nid| {
-        matches!(
-            zir.nodes.get(nid).map(|n| n.kind),
-            Some(NodeKind::Prim(PrimOp::RangeContains))
-        ) && zir
-            .node_inputs(nid)
-            .and_then(|ins| ins.first().copied())
-            .and_then(|sv| zir.values.get(sv))
-            .and_then(|vd| match vd.origin {
-                zed_zir::ValueOrigin::NodeOutput { node, .. } => zir.nodes.get(node),
-                _ => None,
-            })
-            .and_then(|cn| match cn.kind {
-                NodeKind::Const(ConstVal::Bytes(span)) => zir.bytes_pool.get(span.as_range()),
-                _ => None,
-            })
-            .and_then(zed_zir::decode_interval_set_spec)
-            .is_some_and(|spec| spec.constant_time)
+    zir.regions.get(rid).is_some_and(|reg| {
+        reg.nodes.iter().any(|&nid| {
+            matches!(
+                zir.nodes.get(nid).map(|n| n.kind),
+                Some(NodeKind::Prim(PrimOp::RangeContains))
+            ) && zir
+                .node_inputs(nid)
+                .and_then(|ins| ins.first().copied())
+                .and_then(|sv| zed_zir::decode_test_interval_set_value(zir, sv))
+                .is_some_and(|spec| spec.constant_time)
+        })
     })
 }
 
