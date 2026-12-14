@@ -1,0 +1,353 @@
+//! Part 19 pure-Zed pre-retirement suite covering Wave optimizer and runtime parity:
+//! 1. `IntervalSet` multi-range static & dynamic membership and set algebra (`union`/`intersect`/`diff`).
+//! 2. `FlatVec` / `[int]` / `[f64]` loop updates, `rc == 1` `.push`/`.set`, record-field flat loads, & COW.
+//! 3. `PairSlab` / 2-tuple & record projection loops (non-escaping vs escaping pairs + binary trees).
+//! 4. Mutual tail-recursive SCC accumulator loops (3-phase `f64` cycle + 2-state branching SCC).
+//! 5. Native `f32`/`f64`/`f16`/`bf16` & sub-byte integer (`i2`/`u2`/`i4`/`u4`/`i6`/`u6`/`t1_58`) bounds.
+//! 6. SI physical-unit dimensional algebra (`m`/`s`/`kg`) and exact `rat`/`int` numeric parity.
+//! 7. Form-3 loop `acc'` DAG-scheduled read/tail + Form-2 `.acc'` dot-exposure semantics.
+
+/// Absolute floating-point closeness helper with explicit tolerance.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Static multi-range `IntervalSet` mirroring text-escape classification.
+local ESCAPE_SET = IntervalSet([0..<32, 92, 127, 128..=159, 8234..=8238, 64976..=65007]);
+
+/// Combines runtime `IntervalSet` operands via `.union` and `.diff`.
+local combine_intervals(a: IntervalSet, b: IntervalSet, hole: IntervalSet) -> IntervalSet = a
+  .union(b)
+  .diff(hole);
+
+/// 1. `IntervalSet` static/dynamic multi-range membership, `.union`/`.intersect`/`.diff`, & empty checks.
+test_interval_set_membership_and_algebra() -> bool {
+  st_ok = 0 in ESCAPE_SET
+    && 31 in ESCAPE_SET
+    && 32 not in ESCAPE_SET
+    && 92 in ESCAPE_SET
+    && 127 in ESCAPE_SET
+    && 140 in ESCAPE_SET
+    && 8236 in ESCAPE_SET
+    && 65000 in ESCAPE_SET
+    && 65008 not in ESCAPE_SET
+    && ESCAPE_SET.contains(92)
+    && !ESCAPE_SET.is_empty();
+  dyn = combine_intervals(
+    IntervalSet([100..<110, 105..=120, 121]),
+    IntervalSet([150..=160]),
+    IntervalSet([108..=112]),
+  );
+  dyn_ok = 100 in dyn
+    && 107 in dyn
+    && 108 not in dyn
+    && 112 not in dyn
+    && 113 in dyn
+    && 121 in dyn
+    && 155 in dyn
+    && 161 not in dyn;
+  sa = IntervalSet([0..=10, 20..=30]);
+  sb = IntervalSet([5..=25]);
+  su = sa.union(sb);
+  si = sa.intersect(sb);
+  sd = sa.diff(sb);
+  alg_ok = 15 in su
+    && 7 in si
+    && 22 in si
+    && 15 not in si
+    && 3 in sd
+    && 28 in sd
+    && 8 not in sd
+    && IntervalSet.empty().is_empty()
+    && si.interval_count() == 2
+    && sd.interval_count() == 2;
+  st_ok && dyn_ok && alg_ok
+}
+
+/// Record carrying flat `[int]` and `[f64]` buffers for record-field flat load & in-place updates.
+struct FlatState { ints: [int], floats: [f64], bias: f64 }
+
+/// Multi-accumulator loop pushing into `[int]` and `[f64]` (in-place `rc == 1` path).
+local push_two_vecs(n: int) -> ([int], [f64]) {
+  r = loop i {
+    initial .vi: [int] = [];
+    initial .vf: [f64] = [];
+    while i < n;
+    vi' = vi.push(i * 3 + 1);
+    vf' = vf.push(f64(i) * 0.5 + 1.0);
+  };
+  (r.vi, r.vf)
+}
+
+/// In-place `.set` update over `[int]` and `[f64]` plus record-field flat loads.
+local update_flat_state(st: FlatState, n: int) -> (int, f64) {
+  acc_pair = loop i {
+    initial .isum = 0;
+    initial .fsum = 0.0;
+    while i < n;
+    iv = st.ints[i] else #outOfBounds -> 0;
+    fv = st.floats[i] else #outOfBounds -> 0.0;
+    isum' = isum + iv;
+    fsum' = fsum + fv + st.bias;
+  };
+  (acc_pair.isum, acc_pair.fsum)
+}
+
+/// In-place `.set` loop on a uniquely owned `[int]` buffer.
+local mutate_vec_inplace(xs: [int]) -> [int] = loop i {
+  initial .arr = xs;
+  while i < arr.len;
+  v = arr[i] else #outOfBounds -> 0;
+  arr' = arr.set(i, v * 2 + 1) else #outOfBounds -> arr;
+}.arr;
+
+/// 2. `FlatVec` / `[int]` / `[f64]` `.push`/`.set`, record-field flat loads, & aliased COW control.
+test_flat_vec_push_set_record_loads_and_cow() -> bool {
+  (vi, vf) = push_two_vecs(8);
+  st = FlatState(ints: vi, floats: vf, bias: 0.25);
+  (isum, fsum) = update_flat_state(st, 8);
+  // vi = [1,4,7,10,13,16,19,22] -> sum = 92 vf = [1.0..4.5] sum = 22.0; + 8 * 0.25 = 24.0
+  orig = [10, 20, 30, 40];
+  mutated = mutate_vec_inplace(orig);
+  // External alias `orig` must remain intact via COW while `mutated` has `2*v + 1`.
+  o0 = orig[0];
+  o3 = orig[3];
+  m0 = mutated[0] else #outOfBounds -> -1;
+  m3 = mutated[3] else #outOfBounds -> -1;
+  vi.len == 8
+    && vf.len == 8
+    && isum == 92
+    && close(fsum, 24.0, 1.0e-12)
+    && o0 == 10
+    && o3 == 40
+    && m0 == 21
+    && m3 == 81
+}
+
+/// Recursive binary tree exercising 2-tuple `PairSlab` allocation and teardown.
+type PairTree = #leaf | (PairTree, PairTree);
+
+/// Builds a balanced `PairTree` of depth `d`.
+local make_pair_tree(d: int[0..=10]) -> PairTree = if d == 0 { #leaf } else {
+  (make_pair_tree(d - 1), make_pair_tree(d - 1))
+};
+
+/// Counts nodes in a `PairTree`.
+local check_pair_tree(t: PairTree) -> int = match t {
+  #leaf -> 1,
+  (l, r) -> 1 + check_pair_tree(l) + check_pair_tree(r),
+};
+
+/// Non-escaping 2-tuple loop projection returning a scalar.
+local non_escaping_pair_loop(n: int) -> int {
+  final_p = loop i {
+    initial acc: (int, int) = (0, 1);
+    while i < n;
+    acc' = (acc[0] + 1, acc[1] + acc[0]);
+    acc'
+  };
+  final_p[0] * 100 + final_p[1]
+}
+
+/// Escaping 2-tuple loop returning the final pair directly.
+local escaping_pair_loop(n: int) -> (int, int) = loop i {
+  initial acc: (int, int) = (1, 2);
+  while i < n;
+  acc' = (acc[1], acc[0] + acc[1]);
+  acc'
+};
+
+/// Record-projected accumulator loop carrying two fields.
+struct PairRec { lo: int, hi: int }
+
+/// Loops over a `PairRec` using field projections.
+local record_pair_loop(n: int) -> PairRec = loop i {
+  initial st = PairRec(lo: 1, hi: 10);
+  while i < n;
+  st' = PairRec(lo: st.lo + i, hi: st.hi + st.lo);
+  st'
+};
+
+/// 3. `PairSlab` binary tree, non-escaping vs escaping 2-tuple loops, and record projection loops.
+test_pair_slab_tuples_and_record_projection_loops() -> bool {
+  tree_ok = check_pair_tree(make_pair_tree(6)) == 127;
+  ne_ok = non_escaping_pair_loop(6) == 616;
+  esc = escaping_pair_loop(6);
+  esc_ok = esc[0] == 21 && esc[1] == 34;
+  rec = record_pair_loop(4);
+  // i=0: (1,11); i=1: (2,12); i=2: (4,14); i=3: (7,18)
+  rec_ok = rec.lo == 7 && rec.hi == 18;
+  tree_ok && ne_ok && esc_ok && rec_ok
+}
+
+/// 3-phase mutual tail-recursive cycle (`scc_p1 -> scc_p2 -> scc_p3 -> scc_p1`).
+local scc_p1(n: int, x: f64, v: f64, dt: f64) -> f64 = if n <= 0 { x + v } else { scc_p2(n, x, v, dt) };
+
+local scc_p2(n: int, x: f64, v: f64, dt: f64) -> f64 = scc_p3(n, x, v - x * dt * 0.25, dt);
+
+local scc_p3(n: int, x: f64, v: f64, dt: f64) -> f64 = scc_p1(n - 1, x + v * dt, v, dt);
+
+/// 2-state branching mutual SCC (`scan_even <-> scan_odd`).
+local scan_even(i: int, n: int, acc: int) -> int = if i >= n { acc } else if i mod 3 == 0 {
+  scan_odd(i + 1, n, acc + i * 2)
+} else { scan_even(i + 1, n, acc + i) };
+
+local scan_odd(i: int, n: int, acc: int) -> int = if i >= n { acc + 1000 } else {
+  scan_even(i + 1, n, acc + i * 3 + 1)
+};
+
+/// 4. Mutual tail-recursive SCC accumulator loops (3-phase `f64` cycle + 2-state branching SCC).
+test_mutual_tail_recursive_scc_loops() -> bool {
+  phys = scc_p1(40, 1.0, 0.25, 0.05);
+  // Deterministic 40-step symplectic Euler reference check.
+  ref_v = loop i {
+    initial .x = 1.0;
+    initial .v = 0.25;
+    while i < 40;
+    v' = v - x * 0.05 * 0.25;
+    x' = x + v' * 0.05;
+  };
+  phys_ok = close(phys, ref_v.x + ref_v.v, 1.0e-12);
+  br_ok = scan_even(0, 10, 0) == 1090 && scan_even(0, 1, 0) == 1000;
+  phys_ok && br_ok
+}
+
+/// 5. Native `f32`/`f64`/`f16`/`bf16` & sub-byte integer (`i2`/`u2`/`i4`/`u4`/`i6`/`u6`/`t1_58`) casts.
+test_float_and_subbyte_int_conversions() -> bool {
+  h: f16 = f16(1.5);
+  b: bf16 = bf16(3.25);
+  s: f32 = f32(2.5);
+  d: f64 = f64(h) + f64(b) + f64(s);
+  f_ok = close(d, 7.25, 1.0e-6) && f64(f16(65504.0)) == 65504.0 && f64(bf16(-0.5)) == -0.5;
+  nan_f = 0.0 / 0.0;
+  nan_ok = f64(f32(nan_f)) != f64(f32(nan_f));
+  a_i2: i2 = -2;
+  a_u2: u2 = 3;
+  a_i4: i4 = -8;
+  a_u4: u4 = 15;
+  a_i6: i6 = 31;
+  a_u6: u6 = 63;
+  a_t: t1_58 = -1;
+  i_ok = int(a_i2) == -2
+    && int(a_u2) == 3
+    && int(a_i4) == -8
+    && int(a_u4) == 15
+    && int(a_i6) == 31
+    && int(a_u6) == 63
+    && int(a_t) == -1;
+  // Sub-byte saturation helper check for i4/u4 boundaries.
+  sat_i4 = (x: int) -> if x > 7 { 7 } else if x < -8 { -8 } else { x };
+  sat_u4 = (x: int) -> if x > 15 { 15 } else if x < 0 { 0 } else { x };
+  sat_ok = sat_i4(12) == 7 && sat_i4(-20) == -8 && sat_u4(99) == 15 && sat_u4(-3) == 0;
+  f_ok && nan_ok && i_ok && sat_ok
+}
+
+/// 6. SI physical-unit dimensional algebra (`m`, `s`, `kg`, `N`, `J`, `W`) and exact `rat`/`int` parity.
+test_si_units_and_exact_numeric_parity() -> bool {
+  mass = 4.0 with units("kg");
+  acc = 2.5 with units("m s^-2");
+  dist = 6.0 with units("m");
+  dt = 3.0 with units("s");
+  force = mass * acc;
+  work = force * dist;
+  power = work / dt;
+  vel = dist / dt;
+  ke = 0.5 * mass * vel * vel;
+  si_ok = close(force without units("kg m s^-2"), 10.0, 1.0e-12)
+    && close(work without units("kg m^2 s^-2"), 60.0, 1.0e-12)
+    && close(power without units("kg m^2 s^-3"), 20.0, 1.0e-12)
+    && close(ke without units("kg m^2 s^-2"), 8.0, 1.0e-12);
+  r1 = 2r / 3r else #divByZero -> 0r;
+  r2 = 5r / 6r else #divByZero -> 0r;
+  r_sum = r1 + r2;
+  r_prod = r1 * r2;
+  r_3_2 = 3r / 2r else #divByZero -> 0r;
+  r_5_9 = 5r / 9r else #divByZero -> 0r;
+  rat_ok = r_sum == r_3_2 && r_prod == r_5_9 && r_sum > r1 && r_prod < r1 && 0.1r + 0.2r == 0.3r;
+  big_a = 1000000000000000000 * 1000000000000000000;
+  big_b = big_a + 42;
+  big_ok = big_b - big_a == 42 && big_b > big_a;
+  si_ok && rat_ok && big_ok
+}
+
+/// 7. Form-3 loop `acc'` DAG-scheduled read/tail + Form-2 `.acc'` dot-exposure.
+test_form3_dag_and_form2_dot_exposure() -> bool {
+  // Form-3 trailing `acc'` (final) vs trailing `acc` (penultimate).
+  f3_final = loop i {
+    initial acc = 0;
+    while i < 5;
+    acc' = acc + (i + 1) * 2;
+    acc'
+  };
+  f3_penult = loop i {
+    initial acc = 0;
+    while i < 5;
+    acc' = acc + (i + 1) * 2;
+    acc
+  };
+  // Reversed DAG scheduling: `b'` reads `a'` defined lexically later.
+  dag_res = loop i {
+    initial .a = 1;
+    initial .b = 0;
+    while i < 4;
+    b' = a' * 2 + 1;
+    a' = a + 3;
+  };
+  // Form-2 `.acc'` dot-exposure (both non-empty and 0-iteration).
+  f2_sum = loop i {
+    initial acc = 0;
+    while i < 4;
+    .acc' = acc + (i + 1) * 5;
+  }.acc';
+  f2_zero = loop i {
+    initial acc = 99;
+    while i < 0;
+    .acc' = acc + i;
+  }.acc';
+  // `until acc'` and early `break` rollback.
+  u_val = loop {
+    initial .acc = 2;
+    until acc' >= 11;
+    acc' = acc + 3;
+  }.acc;
+  brk_val = loop {
+    initial .i = 0;
+    initial .acc = 0;
+    while i < 10;
+    i' = i + 1;
+    acc' = acc + i;
+    if acc' >= 10 {
+      break;
+    }
+  }.acc;
+  f3_final == 30
+    && f3_penult == 20
+    && dag_res.a == 13
+    && dag_res.b == 27
+    && f2_sum == 50
+    && f2_zero == 99
+    && u_val == 11
+    && brk_val == 6
+}
+
+/// Program entry: returns count of passing tests (`7` when all pass).
+main() -> int = count_true(
+  [
+    test_interval_set_membership_and_algebra(),
+    test_flat_vec_push_set_record_loads_and_cow(),
+    test_pair_slab_tuples_and_record_projection_loops(),
+    test_mutual_tail_recursive_scc_loops(),
+    test_float_and_subbyte_int_conversions(),
+    test_si_units_and_exact_numeric_parity(),
+    test_form3_dag_and_form2_dot_exposure(),
+  ],
+);

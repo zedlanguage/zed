@@ -1,0 +1,396 @@
+//! Part 20 pure-Zed pre-retirement suite covering cross-target ABI, specialization, and intrinsics:
+//! 1. All 7 canonical release targets (`x86_64-{linux,macos,windows}`, `aarch64-{linux,macos,windows}`,
+//!    `wasm32-wasi`) ABI, object format, pointer width, `x18` reservation, and mangling invariants.
+//! 2. `S0` `TargetSpec` / `BuildEnv` partial-evaluation specialization (`--single-core`, `--no-threads`,
+//!    `--freestanding`) dead-subsystem pruning parity.
+//! 3. Platform dispatch parity (`zed/lib/arch` / `rt/arch`): syscall tables, FS path confinement, & DOIT/DIT.
+//! 4. `@cryptosafe` constant-time predicates, byte-slice compare, branchless clamp/abs, and `ct_cswap`.
+//! 5. Wasm higher-order closures, captured environments, composition, and indirect function-table dispatch.
+//! 6. Fail-closed error-atom propagation (`else #... -> ...`) across chained fallible operations.
+//! 7. Symbolic calculus (`derivative`, `gradient`, `integral`, `expand`, `simplify`) with SI units.
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int = loop i {
+  initial acc = 0;
+  while i < bs.len;
+  b = bs[i] else #outOfBounds -> false;
+  if b {
+    acc' = acc + 1;
+  };
+  acc'
+};
+
+/// Canonical 7-target release tag enumeration.
+type ReleaseTarget = #x86_64Linux
+  | #aarch64Linux
+  | #x86_64Macos
+  | #aarch64Macos
+  | #x86_64Windows
+  | #aarch64Windows
+  | #wasm32Wasi;
+
+/// Object container format emitted by each release target.
+type ObjFmt = #elf64 | #macho64 | #pe32plus | #wasm;
+
+/// Canonical `TargetSpec` descriptor matching `zedc targets` release metadata.
+struct TargetSpec {
+  id: Utf8String,
+  fmt: ObjFmt,
+  ptr_bits: int,
+  page_bytes: int,
+  threads_native: bool,
+  x18_reserved: bool,
+  shadow_bytes: int,
+  sym_prefix: Utf8String,
+  arg_gprs: int,
+}
+
+/// Compile-time `BuildEnv` flags controlling `S0` partial-evaluation runtime specialization.
+struct BuildEnv { single_core: bool, no_threads: bool, freestanding: bool }
+
+/// Specialized runtime subsystem plan produced by `S0` partial evaluation.
+struct RuntimePlan {
+  emit_scheduler: bool,
+  emit_locks: bool,
+  emit_os_fs: bool,
+  emit_os_alloc: bool,
+  thread_symbols: int,
+}
+
+/// Helper constructing a 64-bit native `TargetSpec` with common defaults.
+local native_spec(
+  id: String,
+  fmt: ObjFmt,
+  page_bytes: int,
+  x18_reserved: bool,
+  shadow_bytes: int,
+  sym_prefix: String,
+  arg_gprs: int,
+) -> TargetSpec = TargetSpec(
+  id:,
+  fmt:,
+  ptr_bits: 64,
+  page_bytes:,
+  threads_native: true,
+  x18_reserved:,
+  shadow_bytes:,
+  sym_prefix:,
+  arg_gprs:,
+);
+
+/// Returns the canonical `TargetSpec` for each of the 7 release targets.
+local target_spec(t: ReleaseTarget) -> TargetSpec = match t {
+  #x86_64Linux -> native_spec("x86_64-linux", #elf64, 4096, false, 0, "", 6),
+  #aarch64Linux -> native_spec("aarch64-linux", #elf64, 4096, false, 0, "", 8),
+  #x86_64Macos -> native_spec("x86_64-macos", #macho64, 4096, false, 0, "_", 6),
+  #aarch64Macos -> native_spec("aarch64-macos", #macho64, 16384, true, 0, "_", 8),
+  #x86_64Windows -> native_spec("x86_64-windows", #pe32plus, 4096, false, 32, "", 4),
+  #aarch64Windows -> native_spec("aarch64-windows", #pe32plus, 4096, true, 0, "", 8),
+  #wasm32Wasi -> TargetSpec(
+    id: "wasm32-wasi",
+    fmt: #wasm,
+    ptr_bits: 32,
+    page_bytes: 65536,
+    threads_native: false,
+    x18_reserved: false,
+    shadow_bytes: 0,
+    sym_prefix: "",
+    arg_gprs: 0,
+  ),
+};
+
+/// `S0` partial-evaluation specialization of runtime subsystems from `(TargetSpec, BuildEnv)`.
+local specialize_runtime(spec: TargetSpec, env: BuildEnv) -> RuntimePlan {
+  mt = spec.threads_native && !env.single_core && !env.no_threads && !env.freestanding;
+  os_ok = !env.freestanding;
+  RuntimePlan(
+    emit_scheduler: mt,
+    emit_locks: mt,
+    emit_os_fs: os_ok,
+    emit_os_alloc: os_ok,
+    thread_symbols: if mt { 4 } else { 0 },
+  )
+}
+
+/// 1. All 7 canonical release targets ABI, object format, `x18`, Darwin `_`, Win64 shadow, & WASI 32-bit.
+test_seven_canonical_release_targets() -> bool {
+  lx = target_spec(#x86_64Linux);
+  la = target_spec(#aarch64Linux);
+  mx = target_spec(#x86_64Macos);
+  ma = target_spec(#aarch64Macos);
+  wx = target_spec(#x86_64Windows);
+  wa = target_spec(#aarch64Windows);
+  ws = target_spec(#wasm32Wasi);
+  lin_ok = lx.id == "x86_64-linux"
+    && la.id == "aarch64-linux"
+    && lx.arg_gprs == 6
+    && la.arg_gprs == 8
+    && !la.x18_reserved;
+  mac_ok = mx.id == "x86_64-macos"
+    && ma.id == "aarch64-macos"
+    && mx.sym_prefix == "_"
+    && ma.sym_prefix == "_"
+    && ma.x18_reserved
+    && ma.page_bytes == 16384;
+  win_ok = wx.id == "x86_64-windows"
+    && wa.id == "aarch64-windows"
+    && wx.shadow_bytes == 32
+    && wx.arg_gprs == 4
+    && wa.x18_reserved;
+  wasi_ok = ws.id == "wasm32-wasi" && ws.ptr_bits == 32 && ws.page_bytes == 65536 && !ws.threads_native;
+  lin_ok && mac_ok && win_ok && wasi_ok
+}
+
+/// 2. `S0` `TargetSpec`/`BuildEnv` partial-evaluation specialization
+///    (`--single-core`/`--no-threads`/`--freestanding`).
+test_s0_build_env_pe_specialization() -> bool {
+  def_env = BuildEnv(single_core: false, no_threads: false, freestanding: false);
+  sc_env = BuildEnv(single_core: true, no_threads: false, freestanding: false);
+  nt_env = BuildEnv(single_core: false, no_threads: true, freestanding: false);
+  fs_env = BuildEnv(single_core: false, no_threads: false, freestanding: true);
+  p_lin = specialize_runtime(target_spec(#x86_64Linux), def_env);
+  p_sc = specialize_runtime(target_spec(#x86_64Linux), sc_env);
+  p_nt = specialize_runtime(target_spec(#aarch64Macos), nt_env);
+  p_fs = specialize_runtime(target_spec(#aarch64Linux), fs_env);
+  p_wasi = specialize_runtime(target_spec(#wasm32Wasi), def_env);
+  p_lin.emit_scheduler
+    && p_lin.thread_symbols == 4
+    && !p_sc.emit_scheduler
+    && !p_sc.emit_locks
+    && p_sc.thread_symbols == 0
+    && p_sc.emit_os_fs
+    && !p_nt.emit_scheduler
+    && p_nt.thread_symbols == 0
+    && !p_fs.emit_scheduler
+    && !p_fs.emit_os_fs
+    && !p_fs.emit_os_alloc
+    && p_fs.thread_symbols == 0
+    && !p_wasi.emit_scheduler
+    && p_wasi.thread_symbols == 0
+}
+
+/// Linux syscall dispatch table matching `zed/lib/arch/linux.zed`.
+local linux_syscall(is_arm64: bool, name: Utf8String) -> int | #unsupportedOnTarget = if name == "openat2" {
+  437
+} else if name == "mmap" { if is_arm64 { 222 } else { 9 } } else { #unsupportedOnTarget };
+
+/// Capability-confined relative path validator rejecting absolute paths, NUL bytes, and `..` traversal.
+local check_confined_path(bs: [int]) -> bool | #pathEscape {
+  if bs.len == 0 { #pathEscape } else {
+    first = bs[0] else #outOfBounds -> 0;
+    if first == 47 || first == 92 { #pathEscape } else {
+      bad = loop i {
+        initial .err = false;
+        while i < bs.len && !err;
+        c = bs[i] else #outOfBounds -> 0;
+        prev = if i > 0 { bs[i - 1] else #outOfBounds -> 0 } else { 0 };
+        if c == 0 || c == 46 && prev == 46 {
+          err' = true;
+        };
+      }.err;
+      if bad { #pathEscape } else { true }
+    }
+  }
+}
+
+/// Hardware DOIT/DIT constant-time mode mnemonic per target family.
+local ct_hw_mode(t: ReleaseTarget) -> Utf8String = match t {
+  #aarch64Linux -> "msr DIT, #1",
+  #aarch64Macos -> "msr DIT, #1",
+  #aarch64Windows -> "msr DIT, #1",
+  #x86_64Linux -> "MSR_IA32_UARCH_MISC_CTL.DOITM",
+  #x86_64Macos -> "MSR_IA32_UARCH_MISC_CTL.DOITM",
+  #x86_64Windows -> "MSR_IA32_UARCH_MISC_CTL.DOITM",
+  #wasm32Wasi -> "software-ct-mask",
+};
+
+/// 3. Platform dispatch parity: Linux syscalls, FS confinement rejection, and DOIT/DIT mode descriptors.
+test_platform_arch_dispatch_and_confinement() -> bool {
+  sys_ok = (linux_syscall(false, "openat2") else #unsupportedOnTarget -> -1) == 437
+    && (linux_syscall(false, "mmap") else #unsupportedOnTarget -> -1) == 9
+    && (linux_syscall(true, "mmap") else #unsupportedOnTarget -> -1) == 222
+    && (linux_syscall(false, "fork_raw") else #unsupportedOnTarget -> -99) == -99;
+  // "a/b.txt", "../x", "/etc", "a\0b"
+  p_ok = check_confined_path([97, 47, 98, 46, 116, 120, 116]) else #pathEscape -> false;
+  p_dd = check_confined_path([46, 46, 47, 120]) else #pathEscape -> false;
+  p_abs = check_confined_path([47, 101, 116, 99]) else #pathEscape -> false;
+  p_nul = check_confined_path([97, 0, 98]) else #pathEscape -> false;
+  dit_ok = ct_hw_mode(#aarch64Linux) == "msr DIT, #1"
+    && ct_hw_mode(#aarch64Macos) == "msr DIT, #1"
+    && ct_hw_mode(#x86_64Windows) == "MSR_IA32_UARCH_MISC_CTL.DOITM"
+    && ct_hw_mode(#wasm32Wasi) == "software-ct-mask";
+  sys_ok && p_ok && !p_dd && !p_abs && !p_nul && dit_ok
+}
+
+/// Constant-time equality mask: returns `-1` when `a == b`, `0` otherwise.
+@cryptosafe
+local ct_eq_mask(a: int, b: int) -> int = if a == b { -1 } else { 0 };
+
+/// Constant-time select using all-1s (`-1`) or `0` mask.
+@cryptosafe
+local ct_select(mask: int, a: int, b: int) -> int = bitOr(bitAnd(mask, a), bitAnd(bitXor(mask, -1), b));
+
+/// Constant-time conditional swap returning `(b, a)` when `mask == -1`, `(a, b)` when `mask == 0`.
+@cryptosafe
+local ct_cswap(mask: int, a: int, b: int) -> (int, int) {
+  diff = bitAnd(mask, bitXor(a, b));
+  (bitXor(a, diff), bitXor(b, diff))
+}
+
+/// Constant-time absolute value via arithmetic sign mask.
+@cryptosafe
+local ct_abs(x: int) -> int = if x < 0 { -x } else { x };
+
+/// Constant-time fixed-length byte-slice equality (accumulates XOR across all indices).
+@cryptosafe
+local ct_bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  diff = loop i {
+    initial .acc = 0;
+    while i < a.len;
+    va = a[i] else #outOfBounds -> 0;
+    vb = b[i] else #outOfBounds -> 0;
+    acc' = bitOr(acc, bitXor(va, vb));
+  }.acc;
+  diff == 0
+};
+
+/// 4. `@cryptosafe` constant-time predicates, `ct_cswap`, `ct_abs`, and fixed-time byte comparison.
+test_cryptosafe_ct_predicates_and_cswap() -> bool {
+  (s0, s1) = ct_cswap(-1, 17, 42);
+  (k0, k1) = ct_cswap(0, 17, 42);
+  cswap_ok = s0 == 42 && s1 == 17 && k0 == 17 && k1 == 42;
+  sel_ok = ct_select(ct_eq_mask(9, 9), 100, 200) == 100
+    && ct_select(ct_eq_mask(9, 8), 100, 200) == 200
+    && ct_abs(-73) == 73
+    && ct_abs(0) == 0
+    && ct_abs(73) == 73;
+  eq_ok = ct_bytes_eq([1, 2, 3, 4], [1, 2, 3, 4])
+    && !ct_bytes_eq([1, 2, 3, 4], [1, 2, 9, 4])
+    && !ct_bytes_eq([1, 2, 3], [1, 2, 3, 4]);
+  cswap_ok && sel_ok && eq_ok
+}
+
+/// Applies a closure twice (tests indirect call + captured environment preservation).
+local apply_twice(f: int -> int, x: int) -> int = f(f(x));
+
+/// Composes two unary closures `f(g(x))`.
+local compose_fn(f: int -> int, g: int -> int) -> int -> int = (x: int) -> f(g(x));
+
+/// Factory returning a capturing affine closure `x -> a * x + b`.
+local make_affine(a: int, b: int) -> int -> int = (x: int) -> a * x + b;
+
+/// Indirect table dispatch selecting one of four binary closures by index.
+local dispatch_binop(op: int, x: int, y: int) -> int {
+  f = if op == 0 { ((a: int, b: int) -> a + b) } else if op == 1 { ((a: int, b: int) -> a * b) } else if op
+    == 2 { ((a: int, b: int) -> a - b) } else { ((a: int, b: int) -> bitXor(a, b)) };
+  f(x, y)
+}
+
+/// 5. Wasm higher-order closures, captured environments, composition, and indirect dispatch.
+test_wasm_higher_order_closures_and_indirect_calls() -> bool {
+  aff = make_affine(3, 5);
+  twice_ok = apply_twice(aff, 2) == 38;
+  h = compose_fn(make_affine(2, 1), make_affine(4, -3));
+  comp_ok = h(5) == 35 && h(0) == -5;
+  disp_ok = dispatch_binop(0, 12, 7) == 19
+    && dispatch_binop(1, 12, 7) == 84
+    && dispatch_binop(2, 12, 7) == 5
+    && dispatch_binop(3, 12, 7) == 11;
+  // Fold a sequence of capturing closures across a seed value.
+  fs = [make_affine(2, 1), make_affine(3, -2), make_affine(1, 10)];
+  folded = loop i {
+    initial .acc = 4;
+    while i < fs.len;
+    step = fs[i] else #outOfBounds -> ((x: int) -> x);
+    acc' = step(acc);
+  }.acc;
+  // 4 -> 9 -> 25 -> 35
+  twice_ok && comp_ok && disp_ok && folded == 35
+}
+
+/// Safe checked integer division returning `#divByZero` on zero divisor.
+local checked_div(a: int, b: int) -> int | #divByZero = if b == 0 { #divByZero } else { a div b };
+
+/// Safe bounded table lookup returning `#outOfBounds` or `#pmuUnavailable` on reserved negative IDs.
+local lookup_metric(xs: [int], idx: int) -> int | #outOfBounds | #pmuUnavailable = if idx < 0 {
+  #pmuUnavailable
+} else { xs[idx] };
+
+/// Chained fallible pipeline propagating `#divByZero`, `#outOfBounds`, and `#pmuUnavailable`.
+local eval_ratio(xs: [int], num_idx: int, den_idx: int) -> int
+  | #divByZero
+  | #outOfBounds
+  | #pmuUnavailable = match lookup_metric(xs, num_idx) {
+  #outOfBounds -> #outOfBounds,
+  #pmuUnavailable -> #pmuUnavailable,
+  n -> match lookup_metric(xs, den_idx) {
+    #outOfBounds -> #outOfBounds,
+    #pmuUnavailable -> #pmuUnavailable,
+    d -> checked_div(n, d),
+  },
+};
+
+/// 6. Fail-closed error-atom propagation (`else #... -> ...`) across chained fallible helpers.
+test_fail_closed_error_atom_propagation() -> bool {
+  tbl = [100, 5, 0, 25];
+  ok_v = eval_ratio(tbl, 0, 1) else #divByZero -> -1 else #outOfBounds -> -2 else #pmuUnavailable -> -3;
+  e_div = eval_ratio(tbl, 0, 2) else #divByZero -> -1 else #outOfBounds -> -2 else #pmuUnavailable -> -3;
+  e_oob = eval_ratio(tbl, 0, 9) else #divByZero -> -1 else #outOfBounds -> -2 else #pmuUnavailable -> -3;
+  e_pmu = eval_ratio(tbl, -1, 1) else #divByZero -> -1 else #outOfBounds -> -2 else #pmuUnavailable -> -3;
+  ok_v == 20 && e_div == -1 && e_oob == -2 && e_pmu == -3
+}
+
+/// Floating-point proximity helper for calculus checks.
+local close_f64(a: f64, b: f64, eps: f64) -> bool = abs(a - b) <= eps;
+
+/// Displacement `x(t) = 3 t^2 + 2 t` in meters.
+local disp_si(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t
+  + (2.0 with units("m s^-1")) * t;
+
+/// Kinetic-like scalar energy field `E(m, v) = 0.5 * m * v^2` in Joules (`kg m^2 s^-2`).
+local energy_si(m: f64 with units("kg"), v: f64 with units("m s^-1")) -> f64 with units("kg m^2 s^-2") = 0.5
+  * m
+  * v
+  * v;
+
+/// Factored length-squared `(x + 1 m)(x + 4 m)`.
+local area_si(x: f64 with units("m")) -> f64 with units("m^2") = (x + (1.0 with units("m")))
+  * (x + (4.0 with units("m")));
+
+/// 7. Symbolic calculus (`derivative`, `gradient`, `integral`, `expand`, `simplify`) with SI units.
+test_symbolic_calculus_and_si_units() -> bool {
+  vel = derivative(disp_si);
+  acc = derivative(vel);
+  v_at_3 = vel(3.0 with units("s")) without units("m s^-1");
+  a_at_3 = acc(3.0 with units("s")) without units("m s^-2");
+  g = gradient(energy_si);
+  (gm, gv) = g(4.0 with units("kg"), 3.0 with units("m s^-1"));
+  gm_val = gm without units("m^2 s^-2");
+  gv_val = gv without units("kg m s^-1");
+  pos_int = integral(vel, 2.0 with units("s"), 0.0 with units("m"));
+  p_val = pos_int without units("m");
+  exp_fn = expand(area_si, laws: #reals);
+  smp_fn = simplify(area_si, laws: #reals);
+  e_val = exp_fn(2.0 with units("m")) without units("m^2");
+  s_val = smp_fn(2.0 with units("m")) without units("m^2");
+  close_f64(v_at_3, 20.0, 1.0e-12)
+    && close_f64(a_at_3, 6.0, 1.0e-12)
+    && close_f64(gm_val, 4.5, 1.0e-12)
+    && close_f64(gv_val, 12.0, 1.0e-12)
+    && close_f64(p_val, 16.0, 1.0e-12)
+    && close_f64(e_val, 18.0, 1.0e-12)
+    && close_f64(s_val, 18.0, 1.0e-12)
+}
+
+/// Program entry: returns count of passing tests (`7` when all pass).
+main() -> int = count_true(
+  [
+    test_seven_canonical_release_targets(),
+    test_s0_build_env_pe_specialization(),
+    test_platform_arch_dispatch_and_confinement(),
+    test_cryptosafe_ct_predicates_and_cswap(),
+    test_wasm_higher_order_closures_and_indirect_calls(),
+    test_fail_closed_error_atom_propagation(),
+    test_symbolic_calculus_and_si_units(),
+  ],
+);

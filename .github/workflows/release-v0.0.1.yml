@@ -241,6 +241,12 @@ jobs:
           "$BIN" check --deny-warnings --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
           ran_suites=$((ran_suites + 1))
+          "$BIN" check --deny-warnings --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
+          "$BIN" test --no-cache --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
+          ran_suites=$((ran_suites + 1))
+          "$BIN" check --deny-warnings --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
+          "$BIN" test --no-cache --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
+          ran_suites=$((ran_suites + 1))
           test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"
 
