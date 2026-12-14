@@ -190,13 +190,7 @@ fn ssa_prim_rejects_invalid_arity() -> TestRes {
     let (_, bad) = b.emit_prim(r, PrimOp::Add, &[pv[0], pv[0], pv[0]], wi, sp())?;
     b.set_region_results(r, &[bad])?;
     let zir = b.finish();
-    let rc = plan_module_rc(&zir)?;
-    let cfg = InspectConfig {
-        opt_level: OptLevel::Speed,
-        enable_proof_opts: false,
-        emit: EmitKind::Clif,
-    };
-    let err = inspect_module_codegen(&zir, &rc, AtomTable::default(), None, cfg).unwrap_err();
-    assert!(err.to_string().contains("invalid arity"));
+    let err = plan_module_rc(&zir).unwrap_err();
+    assert!(format!("{err:?}").contains("ArityMismatch"));
     Ok(())
 }
