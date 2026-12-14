@@ -43,7 +43,38 @@ pwn_trav: (i64) -> i64;
 ok_abs: (i64) -> i64;
 
 @foreign("/usr/lib/libm.so.6", "bounded")
-ok_ref: (i64) -> i64[0..10];
+ok_ref: (i64) -> i64[0..10] | #rangeErr;
+
+@foreign("c", "bad_sig")
+bad_not_arrow: i64;
+
+@foreign("", "missing_lib")
+bad_empty_lib: (i64) -> i64;
+
+@cryptosafe
+@foreign("c", "no_crypto")
+bad_crypto: (i64) -> i64;
+
+@foreign(pure: true)
+effect_only: (i64) -> i64;
+
+struct PlainPair { a: i64, b: i64 };
+struct OuterPair { inner: PlainPair, tag: i32 };
+
+@export("c")
+export_ok(p: OuterPair) -> OuterPair = p;
+
+@export("c")
+export_no_ret(x: i64) = x;
+
+@export("c")
+export_untyped(x) -> i64 = x;
+
+@export("c")
+export_mixed(x: i64) -> i64 | #bad = x;
+
+@export("other")
+export_non_c(x: i64) -> i64 = x;
 "#;
     let mut syms = Interner::new();
     let parsed = parse_module_with_mode(FileId(0), bad_src, &mut syms, SyntaxMode::DotAssign);
@@ -53,11 +84,19 @@ ok_ref: (i64) -> i64[0..10];
         &syms,
         FfiTargetAbi::SysVAmd64,
     );
-    assert_eq!(report.violations.len(), 2);
-    assert!(report.violations.iter().all(|v| matches!(
-        v,
-        FfiViolation::InvalidAttr { detail, .. }
-            if detail.contains("bare library name or normalized absolute path")
-    )));
+    let bad_path_count = report
+        .violations
+        .iter()
+        .filter(|v| {
+            matches!(
+                v,
+                FfiViolation::InvalidAttr { detail, .. }
+                    if detail.contains("bare library name or normalized absolute path")
+            )
+        })
+        .count();
+    assert_eq!(bad_path_count, 2);
+    assert!(report.violations.len() >= 8);
     assert_eq!(report.verified_imports.len(), 2);
+    assert_eq!(report.verified_exports.len(), 1);
 }

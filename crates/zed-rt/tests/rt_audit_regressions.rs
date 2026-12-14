@@ -305,9 +305,7 @@ fn ffi_candidate_library_paths_reject_relative_slashes_traversal_and_untrusted_s
 #[test]
 fn ffi_desc_refinement_and_port_cap_manifest_protection_coverage() -> TestRes {
     use zed_rt::ffi_runtime_desc::{check_ffi_ret_refinement, decode_ffi_desc};
-    use zed_rt::port_cap::{PortCaps, PortError};
-    use zed_rt::port_host::PortHost;
-    use zed_rt::port_std::StdPortHost;
+    use zed_rt::{PortCaps, PortError, PortHost, StdPortHost};
 
     // 1. `decode_ffi_desc` with ret_refinement (`flags = 8`), truncated & valid + all prim arms.
     let mut raw = Vec::new();
