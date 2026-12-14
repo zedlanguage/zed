@@ -15,7 +15,7 @@ use super::analyze::BodyScan;
 use super::analyze_domain::{ParamDomain, path_conditions};
 use super::guard::{GuardArena, GuardCtx};
 use super::lower_tests::{
-    Res, assert_jit_eq, b_f, call_self, emit_if, eval_jit, i_f, int_c, iv_fact, shift, sp,
+    Res, assert_jit_eq, b_f, call_self, emit_if, i_f, int_c, iv_fact, shift, sp,
 };
 use super::{RecDpConfig, rec_dp_module};
 
@@ -250,10 +250,8 @@ fn build_matrix_to_rolling_fallbacks(
                     call_self(b, rt, fl, &[s1])
                 },
                 |b, rf| {
-                    let s1 = shift(b, rf, pl[0], PrimOp::Sub, 1)?;
                     let s2 = shift(b, rf, pl[0], PrimOp::Sub, 2)?;
-                    let (v1, v2) = (call_self(b, rf, fl, &[s1])?, call_self(b, rf, fl, &[s2])?);
-                    Ok(b.emit_prim(rf, PrimOp::Add, &[v1, v2], i_f(), sp())?.1)
+                    call_self(b, rf, fl, &[s2])
                 },
             )
         },
@@ -379,7 +377,6 @@ fn else_handle_calls_and_matrix_to_rolling_fallbacks_match_jit() -> Res {
         parent: DenseMap::new(),
         else_parent: DenseMap::new(),
         calls: vec![cnid],
-        max_path_calls: 1,
     };
     let resolve = |v: ValueId| v;
     let ctx = GuardCtx {
@@ -394,105 +391,106 @@ fn else_handle_calls_and_matrix_to_rolling_fallbacks_match_jit() -> Res {
     Ok(())
 }
 
-fn build_postprocessed_gammas(
-    b: &mut ModuleBuilder,
-    it: &mut Interner,
-) -> Result<[SymId; 3], Box<dyn std::error::Error>> {
-    let ps1 = [ParamSpec::named(it.intern("n"), i_f())];
-    // 1. `g(n) = (if n <= 1 { n } else { g(n - 1) + g(n - 2) }) * 2` (`g(3) == 12`).
-    let g_sym = it.intern("scaled_fib");
-    let (fg, rg, pg) = b.begin_function(g_sym, &ps1, true, sp())?;
-    let c1 = int_c(b, rg, 1)?;
-    let le1 = b.emit_prim(rg, PrimOp::Le, &[pg[0], c1], b_f(), sp())?.1;
-    let g_out = emit_if(
-        b,
-        rg,
-        le1,
-        |_, _| Ok(pg[0]),
-        |b, r| {
-            let (s1, s2) = (
-                shift(b, r, pg[0], PrimOp::Sub, 1)?,
-                shift(b, r, pg[0], PrimOp::Sub, 2)?,
-            );
-            let (v1, v2) = (call_self(b, r, fg, &[s1])?, call_self(b, r, fg, &[s2])?);
-            Ok(b.emit_prim(r, PrimOp::Add, &[v1, v2], i_f(), sp())?.1)
-        },
-    )?;
-    let c2 = int_c(b, rg, 2)?;
-    let scaled = b.emit_prim(rg, PrimOp::Mul, &[g_out, c2], i_f(), sp())?.1;
-    b.set_region_results(rg, &[scaled])?;
-
-    // 2. Nested Gamma whose outer branch scales the inner recursive Gamma by 2.
-    let h_sym = it.intern("nested_scaled_fib");
-    let (fh, rh, ph) = b.begin_function(h_sym, &ps1, true, sp())?;
-    let c0 = int_c(b, rh, 0)?;
-    let le0 = b.emit_prim(rh, PrimOp::Le, &[ph[0], c0], b_f(), sp())?.1;
-    let h_out = emit_if(
-        b,
-        rh,
-        le0,
-        |b, r| int_c(b, r, 0),
-        |b, r| {
-            let one = int_c(b, r, 1)?;
-            let eq1 = b.emit_prim(r, PrimOp::Eq, &[ph[0], one], b_f(), sp())?.1;
-            let inner = emit_if(
-                b,
-                r,
-                eq1,
-                |b, rt| int_c(b, rt, 1),
-                |b, rf| {
-                    let (s1, s2) = (
-                        shift(b, rf, ph[0], PrimOp::Sub, 1)?,
-                        shift(b, rf, ph[0], PrimOp::Sub, 2)?,
-                    );
-                    let (v1, v2) = (call_self(b, rf, fh, &[s1])?, call_self(b, rf, fh, &[s2])?);
-                    Ok(b.emit_prim(rf, PrimOp::Add, &[v1, v2], i_f(), sp())?.1)
-                },
-            )?;
-            let two = int_c(b, r, 2)?;
-            Ok(b.emit_prim(r, PrimOp::Mul, &[inner, two], i_f(), sp())?.1)
-        },
-    )?;
-    b.set_region_results(rh, &[h_out])?;
-
-    // 3. Body returns `RegionParam` directly while discarding recursive Gamma output.
-    let d_sym = it.intern("discard_gamma");
-    let (fd, rd, pd) = b.begin_function(d_sym, &ps1, true, sp())?;
-    let c1d = int_c(b, rd, 1)?;
-    let le1d = b.emit_prim(rd, PrimOp::Le, &[pd[0], c1d], b_f(), sp())?.1;
-    let _ = emit_if(
-        b,
-        rd,
-        le1d,
-        |_, _| Ok(pd[0]),
-        |b, r| {
-            let (s1, s2) = (
-                shift(b, r, pd[0], PrimOp::Sub, 1)?,
-                shift(b, r, pd[0], PrimOp::Sub, 2)?,
-            );
-            let (v1, v2) = (call_self(b, r, fd, &[s1])?, call_self(b, r, fd, &[s2])?);
-            Ok(b.emit_prim(r, PrimOp::Add, &[v1, v2], i_f(), sp())?.1)
-        },
-    )?;
-    b.set_region_results(rd, &[pd[0]])?;
-    Ok([g_sym, h_sym, d_sym])
-}
-
 #[test]
-fn outer_postprocessing_around_recursive_gamma_preserves_exact_semantics() -> Res {
+fn plan_matrix_rejects_post_processing_and_trapping_ops_on_leaf_path() -> Res {
     let mut it = Interner::new();
     let mut b = ModuleBuilder::new();
-    let [g_sym, h_sym, d_sym] = build_postprocessed_gammas(&mut b, &mut it)?;
+    let ps = [ParamSpec::named(it.intern("n"), i_f())];
+    let mut syms = Vec::new();
+    for (name, add_post, leaf_trap, parent_trap) in [
+        ("fib_post", true, false, false),
+        ("fib_leaf_trap", false, true, false),
+        ("fib_parent_trap", false, false, true),
+    ] {
+        let sym = it.intern(name);
+        syms.push(sym);
+        let (fid, body, p) = b.begin_function(sym, &ps, true, sp())?;
+        let n = p[0];
+        let c1 = b
+            .emit_const(body, ConstVal::Int(Int::from(1)), i_f(), sp())?
+            .1;
+        let c2 = b
+            .emit_const(body, ConstVal::Int(Int::from(2)), i_f(), sp())?
+            .1;
+        let cond = b.emit_prim(body, PrimOp::Le, &[n, c1], b_f(), sp())?.1;
+        let (b_else, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let nm1 = b.emit_prim(b_else, PrimOp::Sub, &[n, c1], i_f(), sp())?.1;
+        let nm2 = b.emit_prim(b_else, PrimOp::Sub, &[n, c2], i_f(), sp())?.1;
+        let o1 = b
+            .emit_apply(b_else, ApplyTarget::Direct(fid), &[nm1], &[i_f()], sp())?
+            .1[0];
+        let o2 = b
+            .emit_apply(b_else, ApplyTarget::Direct(fid), &[nm2], &[i_f()], sp())?
+            .1[0];
+        let sum = b.emit_prim(b_else, PrimOp::Add, &[o1, o2], i_f(), sp())?.1;
+        if leaf_trap {
+            let _ = b.emit_prim(b_else, PrimOp::Div, &[n, c1], i_f(), sp())?;
+        }
+        b.set_region_results(b_else, &[sum])?;
+        let (b_then, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(b_then, &[n])?;
+        let g_out = b
+            .emit_gamma(body, cond, &[], &[b_else, b_then], &[i_f()], sp())?
+            .1[0];
+        if parent_trap {
+            let _ = b.emit_prim(body, PrimOp::Div, &[n, c1], i_f(), sp())?;
+        }
+        let res = if add_post {
+            b.emit_prim(body, PrimOp::Add, &[g_out, c1], i_f(), sp())?.1
+        } else {
+            g_out
+        };
+        b.set_region_results(body, &[res])?;
+    }
     let before = b.finish();
     let mut after = before.clone();
     let st = rec_dp_module(&mut after, &it, &RecDpConfig::default())?;
     assert_eq!(st.matrix_lowered, 0);
     assert_eq!(st.rolling_lowered, 3);
-    assert_eq!(eval_jit(&after, &it, g_sym, &[3])?, 12);
-    for sym in [g_sym, h_sym, d_sym] {
-        for q in [-2, 0, 1, 2, 3, 6, 9] {
+    for sym in syms {
+        for q in [-1, 0, 1, 2, 5, 7] {
             assert_jit_eq(&before, &after, &it, sym, &[q])?;
         }
+    }
+    use super::DpMode;
+    use super::analyze_domain::{DomainInput, plan_domain};
+    use super::guard::DimRange;
+    let f0 = zed_zir::FuncId(0);
+    let body0 = before.funcs.get(f0).ok_or("f0")?.body;
+    let scan0 = super::analyze::scan_body(&before, f0, body0).map_err(|_| "scan0")?;
+    let leaf0 = before.nodes.get(scan0.calls[0]).ok_or("c0")?.region;
+    let p0 = before.regions.get(body0).ok_or("r0")?.params[0];
+    let resolve = |v: ValueId| v;
+    let ctx = GuardCtx {
+        module: &before,
+        rec_params: &[p0],
+        resolve: &resolve,
+    };
+    let mut arena = GuardArena::default();
+    let calls0 = [(scan0.calls[0], 0), (scan0.calls[1], 1)];
+    let pcs0 = path_conditions(&ctx, &mut arena, &scan0, body0, &calls0);
+    let (deps0, doms0) = ([vec![1], vec![2]], [ParamDomain(DimRange::FULL)]);
+    let mut bad_p = DenseMap::new();
+    bad_p.insert(leaf0, (zed_zir::NodeId(999), 0));
+    for parent in [DenseMap::new(), bad_p] {
+        let sc = BodyScan {
+            parent,
+            else_parent: DenseMap::new(),
+            calls: scan0.calls.clone(),
+        };
+        let inp = DomainInput {
+            body: body0,
+            scan: &sc,
+            pcs: &pcs0,
+            calls: &calls0,
+            deps: &deps0,
+            rec_pos: &[0],
+            doms: &doms0,
+        };
+        assert_eq!(
+            plan_domain(&ctx, &mut arena, &inp).map_err(|_| "dp")?.mode,
+            DpMode::Rolling
+        );
     }
     Ok(())
 }

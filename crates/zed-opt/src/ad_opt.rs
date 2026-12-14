@@ -27,8 +27,8 @@ use zed_zir::{
 
 pub use cleanup::optimize_ad_module;
 pub use revolve::{
-    plan_revolve, plan_tape_strategy, revolve_beta, revolve_min_reps, revolve_num_forward_steps,
-    simulate_revolve_plan,
+    MAX_REVOLVE_STEPS, plan_revolve, plan_tape_strategy, revolve_beta, revolve_min_reps,
+    revolve_num_forward_steps, simulate_revolve_plan,
 };
 
 /// Errors returned by AD optimization, Revolve planning, or HVP composition.

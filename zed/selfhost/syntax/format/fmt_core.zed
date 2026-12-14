@@ -118,7 +118,7 @@ fmt_push_str(f: Fmt, s: Utf8String) -> Fmt = f with { pending = f.pending.push(#
 /// Pushes a symbol task onto `f.pending`.
 fmt_push_sym(f: Fmt, s: SymId) -> Fmt = f with { pending = f.pending.push(#sym(s)) };
 
-/// Pushes an indentation task (`2 * level` spaces) onto `f.pending`.
+/// Pushes an indentation task (`canon_indent_width() * level` spaces) onto `f.pending`.
 fmt_push_indent(f: Fmt, level: int) -> Fmt = f with { pending = f.pending.push(#indent(level)) };
 
 /// Pushes an expression task onto `f.pending`.

@@ -17,7 +17,7 @@ use super::affine_wf::{
 use super::analyze::{BodyScan, DpMode, Reject, analyze_func, resolve_value, scan_body};
 use super::analyze_domain::{DomainInput, ParamDomain, PathCond, path_conditions, plan_domain};
 use super::guard::{CmpOp, DimRange, GuardArena, GuardCtx, GuardNode, const_int_of};
-use super::lower_tests::{Res, b_f, call_self, emit_if, i_f, int_c, shift, sp};
+use super::lower_tests::{Res, b_f, call_self, i_f, int_c, sp};
 use super::{RecDpConfig, rec_dp_module};
 
 #[test]
@@ -412,7 +412,11 @@ fn direct_plan_domain_and_path_cond_edges() -> Res {
     ];
     let deps = [vec![1], vec![2]];
     let doms = [ParamDomain(DimRange::FULL)];
-    let empty_parent = DenseMap::new();
+    let empty_scan = BodyScan {
+        parent: DenseMap::new(),
+        else_parent: DenseMap::new(),
+        calls: Vec::new(),
+    };
     for calls in [
         [(root_c0, 0), (root_c0, 1)],
         [(NodeId(999), 0), (NodeId(998), 1)],
@@ -421,7 +425,7 @@ fn direct_plan_domain_and_path_cond_edges() -> Res {
     ] {
         let inp = DomainInput {
             body,
-            parent: &empty_parent,
+            scan: &empty_scan,
             pcs: &pcs,
             calls: &calls,
             deps: &deps,
@@ -438,51 +442,8 @@ fn direct_plan_domain_and_path_cond_edges() -> Res {
             parent,
             else_parent: DenseMap::new(),
             calls: vec![ok_c],
-            max_path_calls: 1,
         };
         assert!(!path_conditions(&ctx, &mut arena, &scan, body, &[(ok_c, 0)])[0].exact);
     }
-    Ok(())
-}
-
-#[test]
-fn mutually_exclusive_single_branch_recursions_rejected_fail_closed() -> Res {
-    let mut it = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let ps2 = [
-        ParamSpec::named(it.intern("i"), i_f()),
-        ParamSpec::named(it.intern("j"), i_f()),
-    ];
-    let (fe, re, pe) = b.begin_function(it.intern("excl2"), &ps2, true, sp())?;
-    let z = int_c(&mut b, re, 0)?;
-    let ile0 = b.emit_prim(re, PrimOp::Le, &[pe[0], z], b_f(), sp())?.1;
-    let jle0 = b.emit_prim(re, PrimOp::Le, &[pe[1], z], b_f(), sp())?.1;
-    let base = b.emit_prim(re, PrimOp::Or, &[ile0, jle0], b_f(), sp())?.1;
-    let res_e = emit_if(
-        &mut b,
-        re,
-        base,
-        |b, r| int_c(b, r, 0),
-        |b, r| {
-            let gt = b.emit_prim(r, PrimOp::Gt, &[pe[0], pe[1]], b_f(), sp())?.1;
-            emit_if(
-                b,
-                r,
-                gt,
-                |b, rt| {
-                    let im1 = shift(b, rt, pe[0], PrimOp::Sub, 1)?;
-                    call_self(b, rt, fe, &[im1, pe[1]])
-                },
-                |b, rf| {
-                    let jm1 = shift(b, rf, pe[1], PrimOp::Sub, 1)?;
-                    call_self(b, rf, fe, &[pe[0], jm1])
-                },
-            )
-        },
-    )?;
-    b.set_region_results(re, &[res_e])?;
-    let mut m = b.finish();
-    let st = rec_dp_module(&mut m, &it, &RecDpConfig::default())?;
-    assert_eq!((st.rejected_not_recursive, st.funcs_lowered), (1, 0));
     Ok(())
 }

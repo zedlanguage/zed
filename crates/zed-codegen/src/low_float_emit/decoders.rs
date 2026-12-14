@@ -273,6 +273,15 @@ fn push_int_unpackers(out: &mut String, lang: ShaderLang) {
   {u} r = (word >> ((lane & 7u) * 4u)) & 0xFu;\n\
   return (r >= 8u) ? (int(r) - 16) : int(r);\n\
 }}\n\
+{q}int zed_unpack_u1({u} word, {u} lane) {{\n\
+  return int((word >> (lane & 31u)) & 1u);\n\
+}}\n\
+{q}int zed_unpack_u2({u} word, {u} lane) {{\n\
+  return int((word >> ((lane & 15u) * 2u)) & 3u);\n\
+}}\n\
+{q}int zed_unpack_u4({u} word, {u} lane) {{\n\
+  return int((word >> ((lane & 7u) * 4u)) & 0xFu);\n\
+}}\n\
 {q}int zed_unpack_t1_58({u} word, {u} lane) {{\n\
   {u} r = (word >> ((lane & 15u) * 2u)) & 3u;\n\
   return (r == 1u) ? 1 : ((r == 2u) ? -1 : 0);\n\
@@ -420,6 +429,9 @@ pub const fn eval_gpu_sw_unpack_sub_byte(width: IntWidth, word: u32, lane: u32) 
             let r = (word >> ((lane & 7) * 4)) & 0xf;
             Some(if r >= 8 { (r as i32) - 16 } else { r as i32 })
         }
+        IntWidth::Unsigned(1) => Some(((word >> (lane & 31)) & 1) as i32),
+        IntWidth::Unsigned(2) => Some(((word >> ((lane & 15) * 2)) & 3) as i32),
+        IntWidth::Unsigned(4) => Some(((word >> ((lane & 7) * 4)) & 0xf) as i32),
         IntWidth::TernaryT158 => {
             let r = (word >> ((lane & 15) * 2)) & 3;
             Some(match r {

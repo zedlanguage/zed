@@ -145,16 +145,25 @@ http_span_eq_bytes(buf: [int], sp: ByteSpan, target: [int], ci: bool) -> bool {
     loop i {
       initial .ok = true;
       while i < sp.len && ok;
-      raw_a = buf[sp.off + i] else #outOfBounds -> -1;
-      a = if ci then http_lower_byte(raw_a) else raw_a;
-      ok' = a == (target[i] else #outOfBounds -> -2);
+      va = buf[sp.off + i] else #outOfBounds -> -1;
+      vb = target[i] else #outOfBounds -> -2;
+      ok' = (if ci then http_lower_byte(va) else va) == (if ci then http_lower_byte(vb) else vb);
     }.ok
   }
 }
 
 /// Compares span [sp] in [buf] against string [target] (case-insensitively when [ci] is `true`).
-http_span_eq_str(buf: [int], sp: ByteSpan, target: Utf8String, ci: bool) -> bool = if sp.len
-  != target.byte_len { false } else { http_span_eq_bytes(buf, sp, http_str_bytes(target), ci) };
+http_span_eq_str(buf: [int], sp: ByteSpan, target: Utf8String, ci: bool) -> bool {
+  if sp.len != target.byte_len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < sp.len && ok;
+      va = buf[sp.off + i] else #outOfBounds -> -1;
+      vb = target.byte_at(i) else #outOfBounds -> -2;
+      ok' = (if ci then http_lower_byte(va) else va) == (if ci then http_lower_byte(vb) else vb);
+    }.ok
+  }
+}
 
 /// Compares octet vectors [a] and [b] (ASCII case-insensitively when [ci] is `true`).
 http_bytes_eq(a: [int], b: [int], ci: bool) -> bool {

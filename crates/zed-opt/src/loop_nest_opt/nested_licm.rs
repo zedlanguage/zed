@@ -22,7 +22,7 @@ use crate::laws::compact::compact_module;
 use crate::laws::index::{ModuleIndex, RewriteBatch};
 use crate::wave_o8_util::compute_region_preorder_and_crypto;
 
-use super::signs::peel_load_param;
+use super::signs::{outer_guard_is_zero_trip_sound, peel_load_param};
 use super::util::{
     MatScope, can_materialize_outer, check_inner_reduction, collect_external_values,
     collect_subtree_regions, emit_guarded_hoisted_theta, emit_zero_const, materialize_outer_val,
@@ -364,8 +364,15 @@ fn match_guarded_outer(
             .copied()
             .zip(fwd.iter().copied())
             .collect();
+        let inv_ms = sc.inv_mat(sc.ctx.2, &sc.empty_fwd);
+        let guard_sound = outer_guard_is_zero_trip_sound(module, sc.ctx.2, sel, run_on_true, |v| {
+            can_materialize_outer(module, &inv_ms, v)
+        });
         for &bnid in &breg.nodes {
             if let Some(NodeKind::Theta { body }) = module.nodes.get(bnid).map(|n| n.kind) {
+                if region_subtree_may_trap(module, body) && !guard_sound {
+                    continue;
+                }
                 let g = Some((sel, run_on_true));
                 if let Some(hk) =
                     match_direct(module, idx, sc, (br, bnid, body), &fwd_map, g, approx)

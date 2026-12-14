@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::DenseMap;
-use zed_zir::{EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin};
 
 use super::analyze::{BodyScan, DimPlan, DpMode, ElseKind, MatrixPlan, Reject};
 use super::guard::{DimRange, GuardArena, GuardCtx, GuardNode, const_int_of};
@@ -53,7 +53,7 @@ impl ParamDomain {
 /// Inputs shared by the domain planner.
 pub(crate) struct DomainInput<'a> {
     pub(crate) body: RegionId,
-    pub(crate) parent: &'a DenseMap<RegionId, (NodeId, usize)>,
+    pub(crate) scan: &'a BodyScan,
     pub(crate) pcs: &'a [PathCond],
     pub(crate) calls: &'a [(NodeId, usize)],
     pub(crate) deps: &'a [Vec<i64>],
@@ -309,7 +309,7 @@ fn plan_matrix(
         .calls
         .iter()
         .all(|&(c, _)| module.nodes.get(c).is_some_and(|n| n.region == leaf));
-    if leaf == inp.body || !same_leaf {
+    if leaf == inp.body || !same_leaf || !leaf_forwards_cleanly(ctx, inp.scan, leaf, inp.body) {
         return None;
     }
     let lag_of = inp
@@ -321,7 +321,7 @@ fn plan_matrix(
         })
         .collect::<Option<Vec<(ValueId, usize)>>>()?;
     let lag = usize::try_from(dim.max_lag).ok()?;
-    let leaf_val = leaf_return_value(module, inp, leaf)?;
+    let leaf_val = *module.regions.get(leaf)?.results.first()?;
     let form = linear_form(ctx, &lag_of, lag, leaf_val, 0)?;
     let n0 = lo.checked_add(dim.max_lag)?;
     let ranges = [inp.doms[0].0.meet(DimRange {
@@ -338,27 +338,46 @@ fn plan_matrix(
     })
 }
 
-/// Returns the result value of `leaf` iff it flows directly through enclosing
-/// `Gamma` outputs to `inp.body`'s sole result with zero outer post-processing.
-fn leaf_return_value(module: &ZirModule, inp: &DomainInput<'_>, leaf: RegionId) -> Option<ValueId> {
-    let mut chain = Vec::new();
-    let mut r = leaf;
-    while r != inp.body {
-        let &(g, _) = inp.parent.get(r)?;
-        chain.push((g, r));
-        r = module.nodes.get(g)?.region;
+/// True when `leaf`'s single result flows unchanged through pure `Gamma`s to `body.results[0]`.
+fn leaf_forwards_cleanly(
+    ctx: &GuardCtx<'_>,
+    scan: &BodyScan,
+    leaf: RegionId,
+    body: RegionId,
+) -> bool {
+    use PrimOp::{ArrayGet, BytesGet, Div, MapGet, Mod, StrByteAt, StrCharAt};
+    let m = ctx.module;
+    let clean = |rid: RegionId| -> Option<&[ValueId]> {
+        let reg = m.regions.get(rid)?;
+        let ok = reg.results.len() == 1
+            && !reg.nodes.iter().any(|&nid| {
+                matches!(
+                    m.nodes.get(nid).map(|n| n.kind),
+                    Some(NodeKind::Prim(
+                        Div | Mod | ArrayGet | MapGet | BytesGet | StrByteAt | StrCharAt
+                    ))
+                )
+            });
+        ok.then_some(reg.results.as_slice())
+    };
+    if clean(leaf).is_none() {
+        return false;
     }
-    let mut cur = *module.regions.get(inp.body)?.results.first()?;
-    for &(g, next_br) in chain.iter().rev() {
-        let ValueOrigin::NodeOutput { node, index } = module.values.get(cur)?.origin else {
-            return None;
+    let mut cur = leaf;
+    while cur != body {
+        let Some(&(g_nid, _)) = scan.parent.get(cur) else {
+            return false;
         };
-        if node != g {
-            return None;
+        let (Some(g_node), Some(&[g_out])) = (m.nodes.get(g_nid), m.node_outputs(g_nid)) else {
+            return false;
+        };
+        let parent_rid = g_node.region;
+        if clean(parent_rid).is_none_or(|res| (ctx.resolve)(res[0]) != g_out) {
+            return false;
         }
-        cur = *module.regions.get(next_br)?.results.get(index as usize)?;
+        cur = parent_rid;
     }
-    Some(cur)
+    true
 }
 
 /// `[a_1, ..., a_L, c]` with `v == sum a_l f(n - l) + c`, or `None`.

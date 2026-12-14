@@ -26,7 +26,7 @@ or derived from streams via pure and incremental operators.
 
 Under Zed's **Three-Tier Algebraic DDG Stratification**
 ([I.1 §2](../01-philosophy-and-overview/01-design-philosophy.md#2-the-fundamental-principle),
-[III.1 §1.7](./01-kernel-calculus.md#17-metatheory)), reactive stream networks
+[III.1 §1.7](./01-kernel-calculus-part2.md#17-metatheory)), reactive stream networks
 and nested incremental fixpoints constitute **DDG Tier 3 (Higher-Order Dynamic
 DDGs)**. Every entry arriving on a push port initiates a **wave** tagged with
 an immutable **hierarchical wave stamp**:
@@ -353,7 +353,7 @@ excluded structurally in Zed:
    hashing or boxed dynamic dictionaries.
 2. **No unbounded forgotten trace growth:** Every stateful arrangement or
    window is subject to Zed's boundedness, retention window, and watermark
-   reclamation rules ([Section 6.9](./06-ports-capabilities-and-units.md#69-boundedness-derived-queue-sizes-and-port-overflow-policies)).
+   reclamation rules ([Section 6.9](./06-ports-capabilities-and-units-part2.md#69-boundedness-derived-queue-sizes-and-port-overflow-policies)).
 3. **No `2^k` multi-way join blowup:** Multi-way delta joins strictly use
    linear `k`-term `AltNeu` dual-version PAM snapshots.
 4. **No silent 32-bit weight overflow:** Mandatory `i64` signed Z-set weights

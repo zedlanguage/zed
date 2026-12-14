@@ -260,15 +260,19 @@ online_softmax_rows(x: Tensor) -> Tensor | #shapeMismatch {
       while r < rows;
       base = r * cols;
       neg_inf = -1.0 / 0.0;
+      pos_inf = 1.0 / 0.0;
       stats = loop j {
         initial .m = neg_inf;
         initial .l = 0.0;
+        initial .inf_cnt = 0;
         initial .has_nan = false;
         while j < cols;
         v = get_f64(xc.data, base + j);
         if v != v {
           has_nan' = true;
-        } else if v > neg_inf {
+        } else if v == pos_inf {
+          inf_cnt' = inf_cnt + 1;
+        } else if v > neg_inf && inf_cnt == 0 {
           if v > m {
             l' = (if l == 0.0 then 0.0 else l * exp(m - v)) + 1.0;
             m' = v;
@@ -281,9 +285,9 @@ online_softmax_rows(x: Tensor) -> Tensor | #shapeMismatch {
         initial .acc = out;
         while j < cols;
         v = get_f64(xc.data, base + j);
-        p = if stats.has_nan { 0.0 / 0.0 } else if stats.l == 0.0 || v == neg_inf { 0.0 } else {
-          exp(v - stats.m) / stats.l
-        };
+        p = if stats.has_nan { 0.0 / 0.0 } else if stats.inf_cnt > 0 {
+          if v == pos_inf then 1.0 / f64(stats.inf_cnt) else 0.0
+        } else if stats.l == 0.0 || v == neg_inf { 0.0 } else { exp(v - stats.m) / stats.l };
         acc' = acc.push(p);
       }.acc;
     }.out;
@@ -348,7 +352,7 @@ conv1d_forward(x: Tensor, w: Tensor, bias: Tensor, stride: int, pad: int) -> Ten
     k = get_int(w.shape, 2);
     if get_int(w.shape, 1) != c_in || get_int(bias.shape, 0) != c_out || k <= 0 { #shapeMismatch } else {
       l_out = (l_in + 2 * pad - k) div stride + 1;
-      if l_out <= 0 { #invalidKernel } else {
+      if l_in + 2 * pad < k || l_out <= 0 { #invalidKernel } else {
         xc = tensor_contiguous(x);
         wc = tensor_contiguous(w);
         bc = tensor_contiguous(bias);
@@ -432,7 +436,7 @@ conv2d_forward(x: Tensor, w: Tensor, bias: Tensor, stride: int, pad: int) -> Ten
     } else {
       h_out = (h_in + 2 * pad - kh) div stride + 1;
       w_out = (w_in + 2 * pad - kw) div stride + 1;
-      if h_out <= 0 || w_out <= 0 { #invalidKernel } else {
+      if h_in + 2 * pad < kh || w_in + 2 * pad < kw || h_out <= 0 || w_out <= 0 { #invalidKernel } else {
         xc = tensor_contiguous(x);
         wc = tensor_contiguous(w);
         bc = tensor_contiguous(bias);

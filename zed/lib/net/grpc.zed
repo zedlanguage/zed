@@ -288,7 +288,8 @@ grpc_validate_headers(headers: [HttpHeader]) -> GrpcRoute | #grpcInvalidArgument
     if http_bytes_eq_str(h.name, ":method", false) {
       is_post' = http_bytes_eq_str(h.value, "POST", false);
     } else if http_bytes_eq_str(h.name, "content-type", true) {
-      is_grpc' = http_bytes_starts_with(h.value, "application/grpc", true);
+      is_grpc' = http_bytes_starts_with(h.value, "application/grpc", true)
+        && (h.value.len == 16 || (h.value[16] else #outOfBounds -> 0) is int[43, 59]);
     } else if http_bytes_eq_str(h.name, ":path", false) {
       path' = h.value;
     };
