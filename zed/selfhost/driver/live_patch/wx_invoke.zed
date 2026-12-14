@@ -79,7 +79,7 @@ local require_resident_native_page(tbl: WxCodeTable, slot: FnSlotId) -> #ok((Eva
             ef -> if ef.removed { #err(#lpFunctionRemoved(slot)) } else {
               match ef.revoked_by_grant {
                 #some(gid) -> #err(
-                  #lpCapDenied("capability grant #" ++ dec_str(gid) ++ " was revoked in table"),
+                  #lpCapabilityDenied("capability grant #" ++ dec_str(gid) ++ " was revoked in table"),
                 ),
                 #none -> match ef.code_page {
                   #none -> #err(#lpIntegrityViolation("slot `" ++ entry.name ++ "` lacks native W^X page")),

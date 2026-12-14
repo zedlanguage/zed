@@ -71,6 +71,7 @@ pub(crate) fn cmd_kernel(args: KernelArgs) -> Result<String> {
 }
 
 /// Deterministic stdio JSON-RPC 2.0 MCP loop backed by live compiler queries.
+#[cfg(test)]
 pub(crate) fn serve_mcp_io(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,

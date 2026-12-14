@@ -463,7 +463,7 @@ fn nan_origin_and_live_debug_session_error_edges() -> TestRes {
     };
     let _ = sb_sess.record_run(
         "io.zed",
-        "main(m: Main) {\n  m.stdout <- \"sandboxed\\n\";\n}\n",
+        "main(m: MainArgs) {\n  m.stdout <- \"sandboxed\\n\";\n}\n",
         10,
         std::slice::from_ref(&w_io),
         MockPortHost::new(PortCaps::stdio()),
@@ -472,7 +472,7 @@ fn nan_origin_and_live_debug_session_error_edges() -> TestRes {
         assert!(matches!(
             sb_sess.apply_live_edit_and_resume(
                 "io.zed",
-                "main(m: Main) {\n  m.stdout <- \"never_executed\\n\";\n}\n",
+                "main(m: MainArgs) {\n  m.stdout <- \"never_executed\\n\";\n}\n",
                 ReplayContinueMode::Continue {
                     checkpoint_wave: 1,
                     new_schema_hash: 99,

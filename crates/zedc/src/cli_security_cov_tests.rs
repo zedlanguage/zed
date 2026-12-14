@@ -110,7 +110,7 @@ fn mcp_root_confinement_blocks_parent_absolute_and_symlink_escapes() -> TestRes 
         source: None,
         expect_hash: None,
         repair_index: None,
-        max_safety: RepairSafety::LocalSafe,
+        max_safety: RepairSafety::LocalControlOrFallback,
         edits: vec![PatchEditSpec {
             start: 16,
             end: 17,
@@ -170,10 +170,9 @@ fn mcp_root_confinement_blocks_parent_absolute_and_symlink_escapes() -> TestRes 
 
     // Also verify JSON-RPC `dev`, `ports`, `cover`, and `patch_apply` tools honor `--root`.
     let rpc_call = |id: u32, tool: &str, file: &str| {
-        format!(concat!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",",
-            "\"params\":{{\"name\":\"{tool}\",\"arguments\":{{\"file\":\"{file}\"}}}}}}",
-        ))
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{{\"file\":\"{file}\"}}}}}}",
+        )
     };
     let reqs = [
         rpc_call(1, "dev", "../outside.zed"),
@@ -296,15 +295,15 @@ fn live_debug_cli_sandboxes_stdio_and_enforces_struct_schema_compatibility() -> 
     let f_v2_diff = dir.path().join("v2_diff.zed");
     fs::write(
         &f_v1,
-        "struct State { count: int }\nmain(m: Main) {\n  m.stdout <- \"recorded_hello\\n\";\n}\n",
+        "struct State { count: int }\nmain(m: MainArgs) {\n  m.stdout <- \"recorded_hello\\n\";\n}\n",
     )?;
     fs::write(
         &f_v2_same,
-        "struct State { count: int }\nmain(m: Main) {\n  m.stdout <- \"edited_hello\\n\";\n}\n",
+        "struct State { count: int }\nmain(m: MainArgs) {\n  m.stdout <- \"edited_hello\\n\";\n}\n",
     )?;
     fs::write(
         &f_v2_diff,
-        "struct State { count: int, extra: f64 }\nmain(m: Main) {\n  m.stdout <- \"bad\\n\";\n}\n",
+        "struct State { count: int, extra: f64 }\nmain(m: MainArgs) {\n  m.stdout <- \"bad\\n\";\n}\n",
     )?;
 
     let h1 = compute_struct_schema_hash(
