@@ -425,4 +425,44 @@ fn analyze_evaluate_scc_unify_and_slot_cap_guards() {
     });
     let plan5 = analyze_contify_sccs(&m5, &ContifySccConfig::default());
     assert!(plan5.is_empty());
+
+    // Cover direct input match in `node_or_children_use_any` (line 314) and non-tail intra-SCC
+    // rejection (`all_intra != tail_intra`, line 428).
+    let mut b6 = ModuleBuilder::new();
+    let (ra, pa) = b6
+        .create_region(RegionKind::Function, &[ParamSpec::new(it.clone())])
+        .unwrap();
+    let fa = b6.add_function(i.intern("fa"), ra, false, sp).unwrap();
+    let (rb, pb) = b6
+        .create_region(RegionKind::Function, &[ParamSpec::new(it.clone())])
+        .unwrap();
+    let fb = b6.add_function(i.intern("fb"), rb, false, sp).unwrap();
+    // fa calls fb in non-tail position: add(fb(x), 1), while fb calls fa in tail position.
+    let (_, call_b) = b6
+        .emit_apply(
+            rb,
+            ApplyTarget::Direct(fa),
+            &[pb[0]],
+            std::slice::from_ref(&it),
+            sp,
+        )
+        .unwrap();
+    b6.set_region_results(rb, &[call_b[0]]).unwrap();
+    let (_, call_a) = b6
+        .emit_apply(
+            ra,
+            ApplyTarget::Direct(fb),
+            &[pa[0]],
+            std::slice::from_ref(&it),
+            sp,
+        )
+        .unwrap();
+    let (add_nid, add_v) = b6
+        .emit_prim(ra, PrimOp::Add, &[call_a[0], pa[0]], it.clone(), sp)
+        .unwrap();
+    b6.set_region_results(ra, &[add_v]).unwrap();
+    b6.set_entry(fa);
+    let m6 = b6.finish();
+    assert!(node_or_children_use_any(&m6, add_nid, &[call_a[0]]));
+    assert!(analyze_contify_sccs(&m6, &ContifySccConfig::default()).is_empty());
 }
