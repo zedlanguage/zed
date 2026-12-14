@@ -451,7 +451,8 @@ fn pure_prefix_covers_float_add_cmp_and_div_reject() -> Result<(), Box<dyn std::
     let _ = b.emit_prim(eb1, PrimOp::Lt, &[fsum, ps[1]], b_f, sp)?;
     let (_, g1) = b.emit_prim(eb1, PrimOp::ArrayGet, &[ps[0], ps[2]], i_f.clone(), sp)?;
     b.set_region_results(eb1, &[g1])?;
-    let (eh1, _) = b.create_region(RegionKind::ElseHandler, &[])?;
+    let ap = [ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(oob))))];
+    let (eh1, _) = b.create_region(RegionKind::ElseHandler, &ap)?;
     let (_, z1) = b.emit_const(eh1, ConstVal::Int(Int::from(0)), i_f.clone(), sp)?;
     b.set_region_results(eh1, &[z1])?;
     let (_, e1) = b.emit_else_handle(
@@ -470,7 +471,7 @@ fn pure_prefix_covers_float_add_cmp_and_div_reject() -> Result<(), Box<dyn std::
     let (_, q) = b.emit_prim(eb2, PrimOp::Div, &[e1[0], ps[2]], i_f.clone(), sp)?;
     let (_, g2) = b.emit_prim(eb2, PrimOp::ArrayGet, &[ps[0], q], i_f.clone(), sp)?;
     b.set_region_results(eb2, &[g2])?;
-    let (eh2, _) = b.create_region(RegionKind::ElseHandler, &[])?;
+    let (eh2, _) = b.create_region(RegionKind::ElseHandler, &ap)?;
     let (_, z2) = b.emit_const(eh2, ConstVal::Int(Int::from(7)), i_f.clone(), sp)?;
     b.set_region_results(eh2, &[z2])?;
     let (_, e2) = b.emit_else_handle(
