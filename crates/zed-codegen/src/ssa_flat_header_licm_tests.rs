@@ -140,7 +140,14 @@ fn hoisted_table_restore_and_candidate_scan_cover_aliases_mutations_and_nested_r
         .expect("gl1");
     b.set_region_results(g1, &[gl1]).expect("g1r");
     let _ = b
-        .emit_gamma(tb, cond, &[tps[0]], &[g0, g1], &[int_f.clone()], sp())
+        .emit_gamma(
+            tb,
+            cond,
+            &[tps[0]],
+            &[g0, g1],
+            std::slice::from_ref(&int_f),
+            sp(),
+        )
         .expect("gam");
 
     let (eb, ebp) = b
@@ -186,7 +193,7 @@ fn hoisted_table_restore_and_candidate_scan_cover_aliases_mutations_and_nested_r
             }],
             Some(ed),
             &[tps[0]],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("eh");
@@ -208,7 +215,7 @@ fn hoisted_table_restore_and_candidate_scan_cover_aliases_mutations_and_nested_r
         .expect("nl");
     b.set_region_results(nt, &[nstop, ntps[0]]).expect("ntr");
     let _ = b
-        .emit_theta(tb, nt, &[tps[0]], &[arr_f.clone()], sp())
+        .emit_theta(tb, nt, &[tps[0]], std::slice::from_ref(&arr_f), sp())
         .expect("nt_emit");
 
     b.set_region_results(tb, &[cond, tps[0], rw2, tps[2], tps[3]])
@@ -325,7 +332,13 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
     )?;
     let (_, stop_i) = b.emit_const(inner_tb, ConstVal::Bool(false), bool_f.clone(), sp())?;
     b.set_region_results(inner_tb, &[stop_i, inner_sum])?;
-    let (_, inner_outs) = b.emit_theta(outer_tb, inner_tb, &[z0], &[int_f.clone()], sp())?;
+    let (_, inner_outs) = b.emit_theta(
+        outer_tb,
+        inner_tb,
+        &[z0],
+        std::slice::from_ref(&int_f),
+        sp(),
+    )?;
     let (_, s1) = b.emit_prim(
         outer_tb,
         PrimOp::Add,
@@ -357,8 +370,10 @@ fn hoist_theta_flat_headers_covers_captured_nested_and_disabled_opt()
 
     // Run both proof_opts enabled AND disabled (covers `!fl.mctx.opt.enabled` early return!)
     for enable_proof_opts in [true, false] {
-        let mut cfg = JitConfig::default();
-        cfg.enable_proof_opts = enable_proof_opts;
+        let cfg = JitConfig {
+            enable_proof_opts,
+            ..JitConfig::default()
+        };
         let jit = JitModule::compile(&m, &rc, cfg)?;
         let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
         let i10 = OwnedWord::int(10);

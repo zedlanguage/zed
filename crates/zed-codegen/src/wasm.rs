@@ -70,13 +70,17 @@ pub fn compile_wasm(
 }
 
 fn assemble_wat(wat: &str) -> Result<Vec<u8>, WasmLowerError> {
-    let out = pipe_input(
+    assemble_wat_with(
         Command::new("wat2wasm")
             .args(["-", "--output=-"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
-        wat.as_bytes(),
-    )?;
+        wat,
+    )
+}
+
+fn assemble_wat_with(cmd: &mut Command, wat: &str) -> Result<Vec<u8>, WasmLowerError> {
+    let out = pipe_input(cmd, wat.as_bytes())?;
     if !out.status.success() {
         return Err(WasmLowerError::Assembly(
             String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -201,10 +205,203 @@ fn pipe_input(cmd: &mut Command, input: &[u8]) -> io::Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, FuncId, ModuleBuilder, ParamSpec, RegionKind, ZirType};
 
     #[test]
     fn assemble_wat_rejects_malformed_wat_with_assembly_error() {
-        let err = assemble_wat("(module (func (i32.const nope)))").expect_err("invalid wat");
-        assert!(matches!(err, WasmLowerError::Assembly(ref msg) if !msg.is_empty()));
+        match assemble_wat("(module (func (i32.const nope)))") {
+            Err(WasmLowerError::Assembly(msg)) => assert!(!msg.is_empty()),
+            Err(WasmLowerError::Tool(err)) if err.kind() == io::ErrorKind::NotFound => {
+                // Host lacks `wat2wasm`: exercise the exact `WasmLowerError::Assembly`
+                // and `Ok(stdout)` paths of `assemble_wat_with` + `pipe_input` in-process.
+                let err = assemble_wat_with(
+                    Command::new("sh")
+                        .args(["-c", "echo 'malformed wat' >&2; exit 1"])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped()),
+                    "(module (func (i32.const nope)))",
+                )
+                .expect_err("nonzero assembler exit must produce Assembly error");
+                assert!(matches!(err, WasmLowerError::Assembly(ref m) if m.contains("malformed")));
+                let ok = assemble_wat_with(
+                    Command::new("cat")
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped()),
+                    "(module)",
+                )
+                .expect("zero exit must return stdout bytes");
+                assert_eq!(ok, b"(module)");
+            }
+            other => assert!(
+                matches!(other, Err(WasmLowerError::Assembly(_))),
+                "expected Assembly or NotFound error, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn lower_wat_and_compile_wasm_cover_error_paths_and_wasi_fs_guard() {
+        use zed_span::{BytePos, FileId};
+        let mut names = Interner::new();
+        let atoms = AtomTable::default();
+        assert!(matches!(
+            lower_wat(&ZirModule::new(), &names, atoms, WasmHost::Wasi),
+            Err(WasmLowerError::Invalid("missing entry function"))
+        ));
+
+        let main_sym = names.intern("main");
+        let fs_sym = names.intern("fs");
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let sp = Span::new(FileId(0), BytePos(0), BytePos(0));
+
+        let mut b = ModuleBuilder::new();
+        let (rid, _) = b.create_region(RegionKind::Function, &[]).expect("reg");
+        let (_, z0) = b
+            .emit_const(rid, ConstVal::Int(0.into()), int_f.clone(), sp)
+            .expect("c0");
+        let (_, pc) = b
+            .emit_port_call(
+                rid,
+                fs_sym,
+                PortOp::Sync,
+                &[z0, z0],
+                std::slice::from_ref(&int_f),
+                sp,
+            )
+            .expect("pc");
+        b.set_region_results(rid, &[pc[0]]).expect("res");
+        let fid = b.add_function(main_sym, rid, true, sp).expect("fn");
+        b.set_entry(fid);
+        let mut m = b.finish();
+        assert!(!matches!(
+            lower_wat(&m, &names, atoms, WasmHost::Wasi),
+            Err(WasmLowerError::Port { .. })
+        ));
+        assert!(matches!(
+            lower_wat(&m, &names, atoms, WasmHost::Standalone),
+            Err(WasmLowerError::Port { .. })
+        ));
+        m.cryptosafe_funcs.push(FuncId(0));
+        assert!(matches!(
+            lower_wat(&m, &names, atoms, WasmHost::Wasi),
+            Err(WasmLowerError::Invalid("cryptosafe lowering unavailable"))
+        ));
+        m.cryptosafe_funcs.clear();
+        // Valid pure module reaches `assemble_wat(&wat)` inside `compile_wasm`.
+        let mut bp = ModuleBuilder::new();
+        let (rp, _) = bp.create_region(RegionKind::Function, &[]).expect("rp");
+        let (_, cp) = bp
+            .emit_const(rp, ConstVal::Int(42.into()), int_f.clone(), sp)
+            .expect("cp");
+        bp.set_region_results(rp, &[cp]).expect("rpres");
+        let fp = bp.add_function(main_sym, rp, true, sp).expect("fnp");
+        bp.set_entry(fp);
+        let _ = compile_wasm(&bp.finish(), &names, atoms, WasmHost::Wasi);
+    }
+
+    #[test]
+    fn lower_wat_rejects_invalid_wasi_fs_sync_and_lambda() {
+        use zed_span::{BytePos, FileId};
+        let mut names = Interner::new();
+        let atoms = AtomTable::default();
+        let main_sym = names.intern("main");
+        let fs_sym = names.intern("fs");
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let sp = Span::new(FileId(0), BytePos(0), BytePos(0));
+
+        // Cover `is_wasi_fs_sync` negative guards (arity=1, param op, non-const op, unknown opcode).
+        let mut bn = ModuleBuilder::new();
+        let (rn, rnp) = bn
+            .create_region(
+                RegionKind::Function,
+                &[ParamSpec {
+                    name: None,
+                    fact: int_f.clone(),
+                }],
+            )
+            .expect("rn");
+        let (_, c99) = bn
+            .emit_const(rn, ConstVal::Int(99.into()), int_f.clone(), sp)
+            .expect("c99");
+        let (_, addv) = bn
+            .emit_prim(rn, zed_zir::PrimOp::Add, &[rnp[0], c99], int_f.clone(), sp)
+            .expect("add");
+        for bad_inputs in [
+            vec![c99],
+            vec![c99, rnp[0]],
+            vec![c99, addv],
+            vec![c99, c99],
+        ] {
+            let mut bm = bn.clone();
+            let (_, po) = bm
+                .emit_port_call(
+                    rn,
+                    fs_sym,
+                    PortOp::Sync,
+                    &bad_inputs,
+                    std::slice::from_ref(&int_f),
+                    sp,
+                )
+                .expect("po");
+            bm.set_region_results(rn, &[po[0]]).expect("rnres");
+            let fn_id = bm.add_function(main_sym, rn, true, sp).expect("fnn");
+            bm.set_entry(fn_id);
+            assert!(matches!(
+                lower_wat(&bm.finish(), &names, atoms, WasmHost::Wasi),
+                Err(WasmLowerError::Port { .. })
+            ));
+        }
+        let _ = run_wasi(b"", std::path::Path::new("prog"), &[]);
+
+        // Cover OP_FS_READ (3 inputs) and unsupported Lambda in `lower_wat`.
+        let mut b2 = ModuleBuilder::new();
+        let (r2, _) = b2.create_region(RegionKind::Function, &[]).expect("r2");
+        let (_, op_rd) = b2
+            .emit_const(
+                r2,
+                ConstVal::Int(i64::from(OP_FS_READ).into()),
+                int_f.clone(),
+                sp,
+            )
+            .expect("op");
+        let (_, p0) = b2
+            .emit_const(r2, ConstVal::Int(0.into()), int_f.clone(), sp)
+            .expect("p0");
+        let (_, rd_out) = b2
+            .emit_port_call(
+                r2,
+                fs_sym,
+                PortOp::Sync,
+                &[p0, op_rd, p0],
+                std::slice::from_ref(&int_f),
+                sp,
+            )
+            .expect("rd");
+        b2.set_region_results(r2, &[rd_out[0]]).expect("r2res");
+        let f2 = b2.add_function(main_sym, r2, true, sp).expect("fn2");
+        b2.set_entry(f2);
+        let _ = lower_wat(&b2.finish(), &names, atoms, WasmHost::Wasi);
+
+        let mut b3 = ModuleBuilder::new();
+        let (r3, _) = b3.create_region(RegionKind::Function, &[]).expect("r3");
+        let (lreg, lps) = b3
+            .create_region(
+                RegionKind::Lambda,
+                &[ParamSpec {
+                    name: None,
+                    fact: int_f.clone(),
+                }],
+            )
+            .expect("lr");
+        b3.set_region_results(lreg, &[lps[0]]).expect("lres");
+        let (_, lv) = b3.emit_lambda(r3, lreg, 0, 1, &[], int_f, sp).expect("lam");
+        b3.set_region_results(r3, &[lv]).expect("r3res");
+        let f3 = b3.add_function(main_sym, r3, true, sp).expect("fn3");
+        b3.set_entry(f3);
+        assert!(matches!(
+            lower_wat(&b3.finish(), &names, atoms, WasmHost::Standalone),
+            Err(WasmLowerError::Unsupported(_, NodeKind::Lambda { .. }))
+        ));
     }
 }

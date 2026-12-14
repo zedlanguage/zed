@@ -214,7 +214,7 @@ fn bce_context_covers_guards_else_handle_theta_affine_and_aliases() {
             }],
             Some(ed),
             &[gbp1[0]],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("eh");
@@ -261,7 +261,7 @@ fn bce_context_covers_guards_else_handle_theta_affine_and_aliases() {
             g_all,
             &[fps[0], fps[1]],
             &[gb0, gb1],
-            &[int_f.clone()],
+            std::slice::from_ref(&int_f),
             sp(),
         )
         .expect("gam");
