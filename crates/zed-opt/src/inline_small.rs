@@ -94,7 +94,7 @@ struct InlineEnv<'a> {
     module_growth: usize,
 }
 
-fn compute_recursive_funcs(module: &ZirModule) -> Vec<bool> {
+pub(crate) fn compute_recursive_funcs(module: &ZirModule) -> Vec<bool> {
     let n = module.funcs.len();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut has_self = vec![false; n];

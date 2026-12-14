@@ -1,0 +1,476 @@
+//! Inter-procedural producer-consumer collection deforestation and stream consumer hoisting.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs, crates/zed-opt/src/cross_fn_fuse/analyze.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/clone.rs, crates/zed-opt/src/cross_fn_fuse/hoist.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_consumer.rs, crates/zed-opt/src/cross_fn_fuse/lower.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_emit.rs, crates/zed-opt/src/cross_fn_fuse/hoist_range.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_slice.rs, crates/zed-opt/src/cross_fn_fuse/role_scan.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/simplify.rs, crates/zed-opt/src/cross_fn_fuse/sites.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/tests.rs, crates/zed-opt/src/cross_fn_fuse/tests_guards.rs
+
+/// Default maximum node count for a fusible collection producer or consumer callee.
+DEFAULT_MAX_CALLEE_NODES: int = 256;
+
+/// Default maximum cumulative inlined node growth per caller function.
+DEFAULT_MAX_CALLER_GROWTH: int = 512;
+
+/// Inter-procedural collection producer or consumer role of a pure non-recursive function.
+type CollectionRole = #none | #collectionProducer | #collectionConsumer(int) | #collectionTransformer(int);
+
+/// Deterministic configuration bounds for cross-function collection deforestation.
+struct CrossFnFuseConfig {
+  enabled: bool,
+  max_callee_nodes: int,
+  max_caller_growth: int,
+  max_module_growth: int,
+  enable_horizontal: bool,
+  enable_range_hoist: bool,
+}
+
+/// Summary counters emitted by one cross-function collection fusion sweep.
+struct CrossFnFuseStats {
+  cross_fn_collections_fused: int,
+  cross_fn_intermediate_arrays_eliminated: int,
+  inlined_calls: int,
+  horizontal_fusions: int,
+  range_stream_hoists: int,
+  rollbacks: int,
+  skipped_escaping: int,
+  skipped_cryptosafe: int,
+  skipped_recursive: int,
+  skipped_impure_or_special: int,
+  skipped_budget: int,
+}
+
+/// Structural per-function summary inspected by the pure-Zed role classifier and site planner.
+struct CrossFnSummary {
+  func_id: int,
+  node_count: int,
+  produces_fresh_collection: bool,
+  consumed_param: int,
+  is_pure: bool,
+  is_special: bool,
+  is_cryptosafe: bool,
+  callees: [int],
+}
+
+/// Candidate inter-procedural producer-to-consumer cluster inside a caller region.
+struct CrossFnClusterSite {
+  caller_id: int,
+  producer_id: int,
+  consumer_ids: [int],
+  arg_slots: [int],
+  mid_escapes: bool,
+  is_range_source: bool,
+  downstream_can_fuse: bool,
+}
+
+/// Precomputed module analysis bundle threaded through cluster site inspection.
+local struct SweepEnv { fs: [CrossFnSummary], rec: [bool], roles: [CollectionRole], c: CrossFnFuseConfig }
+
+/// Range-generating collection producer descriptor `for i in 0..<limit` pushing `i * scale + bias`.
+struct RangeProducerSpec { limit: int, scale: int, bias: int, keep_even: bool }
+
+/// Counted `0..zs.len` fold consumer descriptor accumulating `acc + z * weight (+ idx)`.
+struct FoldConsumerSpec { init_acc: int, weight: int, add_index: bool }
+
+/// Returns `true` when [r] constructs a fresh collection output.
+role_is_producer(r: CollectionRole) -> bool = match r {
+  #collectionProducer -> true,
+  #collectionTransformer(_) -> true,
+  _ -> false,
+};
+
+/// Returns the zero-based consumed collection parameter index of [r], or `-1` when none.
+role_consumed_param(r: CollectionRole) -> int = match r {
+  #collectionConsumer(idx) -> idx,
+  #collectionTransformer(idx) -> idx,
+  _ -> -1,
+};
+
+/// Returns `true` when [r] exclusively consumes a collection parameter.
+role_is_consumer(r: CollectionRole) -> bool = role_consumed_param(r) >= 0;
+
+/// Release configuration enabling vertical, horizontal, and range-producer hoisting.
+cross_fn_fuse_release_config() -> CrossFnFuseConfig = CrossFnFuseConfig(
+  enabled: true,
+  max_callee_nodes: DEFAULT_MAX_CALLEE_NODES,
+  max_caller_growth: DEFAULT_MAX_CALLER_GROWTH,
+  max_module_growth: 0,
+  enable_horizontal: true,
+  enable_range_hoist: true,
+);
+
+/// Disabled configuration (`Off` and `Debug` middle-end levels).
+cross_fn_fuse_disabled_config() -> CrossFnFuseConfig {
+  cfg = cross_fn_fuse_release_config();
+  cfg with { enabled = false }
+}
+
+/// Zero-initialized cross-function fusion statistics record.
+cross_fn_fuse_empty_stats() -> CrossFnFuseStats = CrossFnFuseStats(
+  cross_fn_collections_fused: 0,
+  cross_fn_intermediate_arrays_eliminated: 0,
+  inlined_calls: 0,
+  horizontal_fusions: 0,
+  range_stream_hoists: 0,
+  rollbacks: 0,
+  skipped_escaping: 0,
+  skipped_cryptosafe: 0,
+  skipped_recursive: 0,
+  skipped_impure_or_special: 0,
+  skipped_budget: 0,
+);
+
+/// Builds a compact function summary entry.
+local mk_func(fid: int, nc: int, prod: bool, cp: int, cryp: bool, rec: bool) -> CrossFnSummary {
+  empty_e: [int] = [];
+  edges = if rec then [fid] else empty_e;
+  CrossFnSummary(
+    func_id: fid,
+    node_count: nc,
+    produces_fresh_collection: prod,
+    consumed_param: cp,
+    is_pure: true,
+    is_special: false,
+    is_cryptosafe: cryp,
+    callees: edges,
+  )
+}
+
+/// Builds a compact cluster site entry targeting caller `5`.
+local mk_site(p: int, cs: [int], sl: [int], esc: bool, rng: bool, ok: bool) -> CrossFnClusterSite {
+  cid = 5;
+  CrossFnClusterSite(
+    caller_id: cid,
+    producer_id: p,
+    consumer_ids: cs,
+    arg_slots: sl,
+    mid_escapes: esc,
+    is_range_source: rng,
+    downstream_can_fuse: ok,
+  )
+}
+
+/// Builds a fallback summary record for out-of-bounds indices.
+local empty_summary(fid: int) -> CrossFnSummary {
+  base = mk_func(fid, 0, false, -1, false, false);
+  base with { is_pure = false, is_special = true }
+}
+
+/// Builds a fallback cluster site record for out-of-bounds indices.
+local empty_site() -> CrossFnClusterSite {
+  e: [int] = [];
+  base = mk_site(-1, e, e, true, false, false);
+  base with { caller_id = -1 }
+}
+
+/// Increments one skip or rollback counter (`0=esc, 1=crypto, 2=rec, 3=impure, 4=budget, 5=rollback`).
+local bump_skip(st: CrossFnFuseStats, kind: int) -> CrossFnFuseStats = match kind {
+  1 -> st with { skipped_cryptosafe = st.skipped_cryptosafe + 1 },
+  2 -> st with { skipped_recursive = st.skipped_recursive + 1 },
+  3 -> st with { skipped_impure_or_special = st.skipped_impure_or_special + 1 },
+  4 -> st with { skipped_budget = st.skipped_budget + 1 },
+  5 -> st with { rollbacks = st.rollbacks + 1 },
+  _ -> st with { skipped_escaping = st.skipped_escaping + 1 },
+};
+
+/// Records one committed fusion cluster onto [st].
+local record_commit(st: CrossFnFuseStats, calls: int, horiz: bool, rng: bool) -> CrossFnFuseStats {
+  h_inc = if horiz then 1 else 0;
+  r_inc = if rng then 1 else 0;
+  st with {
+    cross_fn_collections_fused = st.cross_fn_collections_fused + 1,
+    cross_fn_intermediate_arrays_eliminated = st.cross_fn_intermediate_arrays_eliminated + 1,
+    inlined_calls = st.inlined_calls + calls,
+    horizontal_fusions = st.horizontal_fusions + h_inc,
+    range_stream_hoists = st.range_stream_hoists + r_inc,
+  }
+}
+
+/// Iterative reachability test checking whether [target] is reachable from [start] via >= 1 call.
+local can_reach_func(funcs: [CrossFnSummary], start: int, target: int) -> bool {
+  n = funcs.len;
+  init_vis = loop i {
+    initial .acc: [bool] = [];
+    while i < n;
+    acc' = acc.push(false);
+  }.acc;
+  loop {
+    initial .stack: [int] = [start];
+    initial .vis: [bool] = init_vis;
+    initial .found: bool = false;
+    while !found && stack.len > 0;
+    top = stack.len - 1;
+    cur = stack[top] else #outOfBounds -> -1;
+    rest = stack.slice(0, top);
+    seen = if cur >= 0 && cur < n then (vis[cur] else #outOfBounds -> true) else true;
+    if seen {
+      stack' = rest;
+      found' = false;
+    } else {
+      vis1 = vis.set(cur, true) else #outOfBounds -> vis;
+      f = funcs[cur] else #outOfBounds -> empty_summary(cur);
+      step = loop j {
+        initial .st: [int] = rest;
+        initial .hit: bool = false;
+        while j < f.callees.len;
+        nxt = f.callees[j] else #outOfBounds -> -1;
+        hit' = hit || nxt == target;
+        st' = if nxt >= 0 && nxt < n then st.push(nxt) else st;
+      };
+      stack' = step.st;
+      vis' = vis1;
+      found' = step.hit;
+    }
+  }.found
+}
+
+/// Computes the recursive SCC membership mask across [funcs].
+cross_fn_compute_recursive_mask(funcs: [CrossFnSummary]) -> [bool] = loop i {
+  initial .acc: [bool] = [];
+  while i < funcs.len;
+  acc' = acc.push(can_reach_func(funcs, i, i));
+}.acc;
+
+/// Classifies one function summary into its [CollectionRole].
+classify_func_collection_role(f: CrossFnSummary, r: bool, cfg: CrossFnFuseConfig) -> CollectionRole {
+  disallowed = r || f.is_cryptosafe || f.is_special || !f.is_pure;
+  too_large = f.node_count > cfg.max_callee_nodes;
+  r1 = if f.consumed_param >= 0 then #collectionConsumer(f.consumed_param) else #none;
+  r2 = if f.produces_fresh_collection then #collectionProducer else r1;
+  both = f.produces_fresh_collection && f.consumed_param >= 0;
+  r3 = if both then #collectionTransformer(f.consumed_param) else r2;
+  if disallowed || too_large then #none else r3
+}
+
+/// Classifies every function in [fs] into its [CollectionRole].
+classify_module_collection_roles(fs: [CrossFnSummary], cfg: CrossFnFuseConfig) -> [CollectionRole] {
+  rec_mask = cross_fn_compute_recursive_mask(fs);
+  loop i {
+    initial .acc: [CollectionRole] = [];
+    while i < fs.len;
+    f = fs[i] else #outOfBounds -> empty_summary(i);
+    is_rec = rec_mask[i] else #outOfBounds -> true;
+    acc' = acc.push(classify_func_collection_role(f, is_rec, cfg));
+  }.acc
+}
+
+/// Checks one callee against recursion, `@cryptosafe`, purity, and size constraints (`-1` on ok).
+local callee_skip_reason(
+  caller: CrossFnSummary,
+  caller_rec: bool,
+  callee: CrossFnSummary,
+  callee_rec: bool,
+  cfg: CrossFnFuseConfig,
+) -> int {
+  s4 = if callee.node_count > cfg.max_callee_nodes then 4 else -1;
+  s3 = if callee.is_special || !callee.is_pure then 3 else s4;
+  s1 = if caller.is_cryptosafe || callee.is_cryptosafe then 1 else s3;
+  if caller_rec || callee_rec || caller.func_id == callee.func_id then 2 else s1
+}
+
+/// Scans all consumer calls of a cluster site, summing callee node counts or returning a skip code.
+local scan_site_consumers(env: SweepEnv, site: CrossFnClusterSite) -> (int, int) {
+  caller = env.fs[site.caller_id] else #outOfBounds -> empty_summary(-1);
+  prod = env.fs[site.producer_id] else #outOfBounds -> empty_summary(-1);
+  c_rec = env.rec[site.caller_id] else #outOfBounds -> true;
+  res = loop j {
+    initial .bad: int = -1;
+    initial .cost: int = prod.node_count;
+    while j < site.consumer_ids.len && bad < 0;
+    cid = site.consumer_ids[j] else #outOfBounds -> -1;
+    slot = site.arg_slots[j] else #outOfBounds -> -2;
+    cf = env.fs[cid] else #outOfBounds -> empty_summary(cid);
+    crec = env.rec[cid] else #outOfBounds -> true;
+    crole = env.roles[cid] else #outOfBounds -> #none;
+    sk = callee_skip_reason(caller, c_rec, cf, crec, env.c);
+    if sk >= 0 {
+      bad' = sk;
+    } else if role_consumed_param(crole) != slot {
+      bad' = 0;
+    } else {
+      cost' = cost + cf.node_count;
+    }
+  };
+  (res.bad, res.cost)
+}
+
+/// Validates all consumers in [site] and returns `(skip_kind, total_growth)`.
+local inspect_site_consumers(env: SweepEnv, site: CrossFnClusterSite) -> (int, int) {
+  bad_len = site.consumer_ids.len == 0 || site.consumer_ids.len != site.arg_slots.len;
+  bad_horiz = site.consumer_ids.len >= 2 && !env.c.enable_horizontal;
+  bad_range = site.is_range_source && !env.c.enable_range_hoist;
+  scanned = scan_site_consumers(env, site);
+  if site.mid_escapes || bad_len || bad_horiz || bad_range then (0, 0) else scanned
+}
+
+/// Runs the enabled fusion sweep over [funcs_in] and [sites] with atomic zero-bloat rollback on miss.
+local run_enabled_fusion_sweep(
+  funcs_in: [CrossFnSummary],
+  sites: [CrossFnClusterSite],
+  cfg_in: CrossFnFuseConfig,
+) -> CrossFnFuseStats {
+  n = funcs_in.len;
+  rmask = cross_fn_compute_recursive_mask(funcs_in);
+  rlist = classify_module_collection_roles(funcs_in, cfg_in);
+  env = SweepEnv(fs: funcs_in, rec: rmask, roles: rlist, c: cfg_in);
+  total_v = loop i {
+    initial .s: int = 0;
+    while i < n;
+    f = funcs_in[i] else #outOfBounds -> empty_summary(i);
+    s' = s + f.node_count;
+  }.s;
+  mod_cap = if cfg_in.max_module_growth <= 0 then max(1024, total_v * 4) else cfg_in.max_module_growth;
+  init_cg = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(0);
+  }.acc;
+  loop i {
+    initial .st: CrossFnFuseStats = cross_fn_fuse_empty_stats();
+    initial .mg: int = 0;
+    initial .cg: [int] = init_cg;
+    while i < sites.len;
+    site = sites[i] else #outOfBounds -> empty_site();
+    caller = funcs_in[site.caller_id] else #outOfBounds -> empty_summary(-1);
+    prod = funcs_in[site.producer_id] else #outOfBounds -> empty_summary(-1);
+    c_rec = env.rec[site.caller_id] else #outOfBounds -> true;
+    p_rec = env.rec[site.producer_id] else #outOfBounds -> true;
+    p_role = env.roles[site.producer_id] else #outOfBounds -> #none;
+    p_skip = callee_skip_reason(caller, c_rec, prod, p_rec, cfg_in);
+    if p_skip >= 0 {
+      st' = bump_skip(st, p_skip);
+    } else if !role_is_producer(p_role) {
+      st' = bump_skip(st, 0);
+    } else {
+      (c_skip, growth) = inspect_site_consumers(env, site);
+      cur_cg = cg[site.caller_id] else #outOfBounds -> 0;
+      over_cap = cur_cg + growth > cfg_in.max_caller_growth || mg + growth > mod_cap;
+      if c_skip >= 0 {
+        st' = bump_skip(st, c_skip);
+      } else if over_cap {
+        st' = bump_skip(st, 4);
+      } else if !site.downstream_can_fuse {
+        st' = bump_skip(st, 5);
+      } else {
+        calls = 1 + site.consumer_ids.len;
+        st' = record_commit(st, calls, site.consumer_ids.len >= 2, site.is_range_source);
+        mg' = mg + growth;
+        cg' = cg.set(site.caller_id, cur_cg + growth) else #outOfBounds -> cg;
+      }
+    }
+  }.st
+}
+
+/// Evaluates cross-function fusion sites with fail-closed guards and zero-bloat rollback on miss.
+eval_cross_fn_fusion_sweep(
+  module_funcs: [CrossFnSummary],
+  cluster_sites: [CrossFnClusterSite],
+  active_cfg: CrossFnFuseConfig,
+) -> CrossFnFuseStats {
+  off = !active_cfg.enabled || active_cfg.max_callee_nodes <= 0 || active_cfg.max_caller_growth <= 0;
+  ran = run_enabled_fusion_sweep(module_funcs, cluster_sites, active_cfg);
+  if off then cross_fn_fuse_empty_stats() else ran
+}
+
+/// Reference evaluator materializing `0..<prod.limit` into an intermediate array before folding.
+eval_materialized_range_then_fold(prod: RangeProducerSpec, cons: FoldConsumerSpec) -> int {
+  mid = loop i {
+    initial .arr: [int] = [];
+    while i < prod.limit;
+    v = i * prod.scale + prod.bias;
+    keep = !prod.keep_even || v mod 2 == 0;
+    arr' = if keep then arr.push(v) else arr;
+  }.arr;
+  loop j {
+    initial .acc: int = cons.init_acc;
+    while j < mid.len;
+    elem = mid[j] else #outOfBounds -> 0;
+    idx_term = if cons.add_index then j else 0;
+    acc' = acc + elem * cons.weight + idx_term;
+  }.acc
+}
+
+/// Zero-RAM hoisted stream evaluator folding `0..<prod.limit` directly in scalar registers.
+hoist_range_producer_to_fold(prod: RangeProducerSpec, cons: FoldConsumerSpec) -> int = loop i {
+  initial .acc: int = cons.init_acc;
+  initial .emit_idx: int = 0;
+  while i < prod.limit;
+  v = i * prod.scale + prod.bias;
+  keep = !prod.keep_even || v mod 2 == 0;
+  idx_term = if cons.add_index then emit_idx else 0;
+  acc' = if keep then acc + v * cons.weight + idx_term else acc;
+  emit_idx' = if keep then emit_idx + 1 else emit_idx;
+}.acc;
+
+/// Horizontal multi-consumer hoisted stream evaluator computing two folds in a single pass.
+hoist_horizontal_two_consumers(
+  prod_spec: RangeProducerSpec,
+  first_cons: FoldConsumerSpec,
+  second_cons: FoldConsumerSpec,
+) -> (int, int) {
+  res = loop i {
+    initial .a1: int = first_cons.init_acc;
+    initial .a2: int = second_cons.init_acc;
+    initial .k: int = 0;
+    while i < prod_spec.limit;
+    v = i * prod_spec.scale + prod_spec.bias;
+    keep = !prod_spec.keep_even || v mod 2 == 0;
+    t1 = if first_cons.add_index then k else 0;
+    t2 = if second_cons.add_index then k else 0;
+    a1' = if keep then a1 + v * first_cons.weight + t1 else a1;
+    a2' = if keep then a2 + v * second_cons.weight + t2 else a2;
+    k' = if keep then k + 1 else k;
+  };
+  (res.a1, res.a2)
+}
+
+/// Self-test verifying role classification, vertical/horizontal/range hoisting, rollback, and guards.
+test_cross_fn_fuse() -> bool {
+  cfg = cross_fn_fuse_release_config();
+  funcs = [
+    mk_func(0, 14, true, -1, false, false),
+    mk_func(1, 18, true, 0, false, false),
+    mk_func(2, 16, false, 0, false, false),
+    mk_func(3, 12, false, 0, true, false),
+    mk_func(4, 10, false, 0, false, true),
+    mk_func(5, 20, false, -1, false, false),
+  ];
+  sites = [
+    mk_site(0, [2], [0], false, true, true),
+    mk_site(1, [2, 2], [0, 0], false, false, true),
+    mk_site(1, [2], [0], false, false, false),
+    mk_site(1, [2], [0], true, false, true),
+    mk_site(1, [3], [0], false, false, true),
+    mk_site(1, [4], [0], false, false, true),
+  ];
+  roles = classify_module_collection_roles(funcs, cfg);
+  r0 = roles[0] else #outOfBounds -> #none;
+  r1 = roles[1] else #outOfBounds -> #none;
+  r2 = roles[2] else #outOfBounds -> #none;
+  r3 = roles[3] else #outOfBounds -> #none;
+  ok_a = role_is_producer(r0) && !role_is_consumer(r0) && role_consumed_param(r1) == 0;
+  ok_b = role_is_producer(r1) && role_is_consumer(r2) && !role_is_producer(r2) && !role_is_consumer(r3);
+  st = eval_cross_fn_fusion_sweep(funcs, sites, cfg);
+  sw_a = st.cross_fn_collections_fused == 2 && st.cross_fn_intermediate_arrays_eliminated == 2;
+  sw_b = st.inlined_calls == 5 && st.horizontal_fusions == 1 && st.range_stream_hoists == 1;
+  sw_c = st.rollbacks == 1 && st.skipped_escaping == 1;
+  sw_d = st.skipped_cryptosafe == 1 && st.skipped_recursive == 1;
+  dis = eval_cross_fn_fusion_sweep(funcs, sites, cross_fn_fuse_disabled_config());
+  prod = RangeProducerSpec(limit: 15, scale: 3, bias: 2, keep_even: true);
+  c1 = FoldConsumerSpec(init_acc: 5, weight: 2, add_index: true);
+  c2 = FoldConsumerSpec(init_acc: 0, weight: 4, add_index: false);
+  ref1 = eval_materialized_range_then_fold(prod, c1);
+  ref2 = eval_materialized_range_then_fold(prod, c2);
+  hoisted1 = hoist_range_producer_to_fold(prod, c1);
+  (h1, h2) = hoist_horizontal_two_consumers(prod, c1, c2);
+  parity_ok = hoisted1 == ref1 && h1 == ref1 && h2 == ref2 && dis.cross_fn_collections_fused == 0;
+  ok_a && ok_b && sw_a && sw_b && sw_c && sw_d && parity_ok
+}

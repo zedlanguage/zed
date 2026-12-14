@@ -27,6 +27,8 @@ mod contify_scc_lower;
 mod contify_scc_lower_sm;
 mod contify_scc_slots;
 pub mod converge;
+/// Inter-procedural producer-consumer collection deforestation and stream consumer hoisting (`Wave O24`).
+pub mod cross_fn_fuse;
 /// Flat-arena e-graph congruence closure core with sorted AC multisets, framed BLAKE3 hashing, and `@cryptosafe` guards (`R7-02a/egraph-core`).
 pub mod egraph;
 /// Canonical fold plans, combiner classification, policy selection, and digests.
@@ -155,6 +157,11 @@ pub use converge::{
     CONVERGE_CERT_TAG, ConvergeCert, ConvergeConfig, ConvergeError, ConvergeKind, ConvergeResult,
     ConvergeStats, ConvergeStep, R4ConvergedResult, compute_converge_cert_digest, converge_module,
     optimize_r4_converged, verify_converge_cert,
+};
+pub use cross_fn_fuse::{
+    CollectionRole, CrossFnFuseConfig, CrossFnFuseResult, CrossFnFuseStats,
+    DEFAULT_MAX_CALLEE_NODES, DEFAULT_MAX_CALLER_GROWTH, classify_module_collection_roles,
+    fuse_cross_function_collections,
 };
 pub use egraph::{
     AcyclicityReport, BackoffScheduler, CanonicalDigests, ConstLattice, ConstPat, CostModel,

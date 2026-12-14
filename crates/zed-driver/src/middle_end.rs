@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cross_fn_fuse_pass;
 mod egraph_newton;
 pub mod egraph_pass;
 mod egraph_subdag;
@@ -175,6 +176,10 @@ pub struct MiddleEndReport {
     pub iv_mod_strength_reduced: usize,
     /// Step 9B ML planner counts (`quant_gemm_fuse`, `online_reduce_fuse`, `vmap_batch_lift`).
     pub ml: crate::ml_pass::MlPlanCounts,
+    /// Inter-procedural producer-consumer collection clusters fused (`Wave O24`).
+    pub cross_fn_collections_fused: usize,
+    /// Intermediate collection allocations eliminated by `cross_fn_fuse` (`Wave O24`).
+    pub cross_fn_intermediate_arrays_eliminated: usize,
 }
 
 impl MiddleEndReport {
@@ -443,6 +448,8 @@ fn run_egraph_and_fusion_passes(
         needs_rc = inl.inlined_calls > 0;
     }
     run_rec_dp_pass(opt, rc, interner, allow_rec_transform, report)?;
+    needs_rc |=
+        cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow_rec_transform, report)?;
     run_contify_scc_pass(opt, rc, interner, allow_rec_transform, report)?;
     let fp = apply_fold_plans(opt, Determinism::BitIdentical)?;
     report.fold_plans = fp.total_plans;

@@ -35,6 +35,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
     &[
         "contify_scc",
         "converge",
+        "cross_fn_fuse",
         "gamma_refine",
         "inline_leaf",
         "loop_nest_opt",
@@ -84,6 +85,7 @@ const RUNTIME_TEST_SUITES: [&str; 22] = [
     "r10_compiler_pushdown_ml_selfhost_reduce.rs",
     "r10_compiler_pushdown_ml_selfhost_vmap.rs",
     "r10_wave_o17_ml_f64_fastpaths.rs",
+    "r10_wave_o24_cross_fn_fusion.rs",
 ];
 
 fn opt_src_dir() -> PathBuf {
