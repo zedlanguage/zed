@@ -9,6 +9,7 @@ import lower_ir.{
   ZIR_BR_IF,
   ZIR_BR_TABLE,
   ZIR_CALL,
+  ZIR_CALL_INDIRECT,
   ZIR_CT_MASK_FROM_BOOL,
   ZIR_DROP,
   ZIR_ELSE,
@@ -193,20 +194,23 @@ local step_zv_ctrl(st: ZvSt, op: int, a0: int, a1: int, m: ZirModule, fn_ret: in
       zv_unr(s2)
     }
   } else if op == ZIR_RETURN { zv_unr(zv_pop(st, fn_ret)[0]) } else {
-    callee = m.funcs[a0] else #outOfBounds -> zb_finish("", [], BLOCK_VOID(), [], zb_new());
-    pl = callee.param_types.len;
-    spop = loop k {
-      initial .cur = st;
-      initial .at = 0;
-      while k < pl && cur.err == 0;
-      pt = get_byte(callee.param_types, pl - 1 - k, 0);
-      (ns, _, ts) = zv_pop(cur, pt);
-      cur' = ns;
-      at' = bitOr(at, ts);
-    };
-    s1 = spop.cur with { mem_s = spop.cur.mem_s || spop.at != 0 };
-    if op == ZIR_RETURN_CALL { if callee.ret_type != fn_ret then s1 with { err = 4 } else zv_unr(s1) } else {
-      zv_push(s1, callee.ret_type, if s1.mem_s then 1 else 0)
+    (s0, _, ti) = if op == ZIR_CALL_INDIRECT then zv_pop(st, VAL_I32()) else (st, 0, 0);
+    if op == ZIR_CALL_INDIRECT && cs && ti != 0 { s0 with { err = 1 } } else {
+      callee = m.funcs[a0] else #outOfBounds -> zb_finish("", [], BLOCK_VOID(), [], zb_new());
+      pl = callee.param_types.len;
+      spop = loop k {
+        initial .cur = s0;
+        initial .at = 0;
+        while k < pl && cur.err == 0;
+        pt = get_byte(callee.param_types, pl - 1 - k, 0);
+        (ns, _, ts) = zv_pop(cur, pt);
+        cur' = ns;
+        at' = bitOr(at, ts);
+      };
+      s1 = spop.cur with { mem_s = spop.cur.mem_s || spop.at != 0 };
+      if op == ZIR_RETURN_CALL {
+        if callee.ret_type != fn_ret then s1 with { err = 4 } else zv_unr(s1)
+      } else { zv_push(s1, callee.ret_type, if s1.mem_s then 1 else 0) }
     }
   }
 }
@@ -414,7 +418,7 @@ validate_zir_module_strict(m: ZirModule) -> int {
         op = get_byte(f.ops, i, -1);
         a0 = get_byte(f.arg0, i, 0);
         a1 = get_byte(f.arg1, i, 0);
-        st' = if op >= 54 && op <= 64 then step_zv_ctrl(st, op, a0, a1, m, f.ret_type) else step_zv_val(
+        st' = if op >= 54 && op <= 65 then step_zv_ctrl(st, op, a0, a1, m, f.ret_type) else step_zv_val(
           st,
           op,
           a0,

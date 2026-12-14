@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::WasmLowerError as Error;
+use super::closure::ClosureTable;
 use crate::{
     AtomTable,
     tail_call::{FuncTailPlan, analyze_func_self_tail_calls_unopt},
@@ -22,6 +23,7 @@ pub(super) struct Function<'a> {
     tail: FuncTailPlan,
     pub(super) depth: usize,
     pub(super) err: Option<&'static str>,
+    pub(super) closures: &'a ClosureTable,
 }
 
 pub(super) type Result<T = ()> = std::result::Result<T, Error>;
@@ -42,6 +44,10 @@ pub(super) fn get_region(zir: &ZirModule, rid: RegionId) -> Result<&zed_zir::Reg
         .ok_or(Error::Invalid("region id out of bounds"))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lowers one ZIR function with RC plan, atom table, data buffer, SIMD kernel, and closure table"
+)]
 pub(super) fn emit_func(
     zir: &ZirModule,
     plan: &ModuleRcPlan,
@@ -50,20 +56,10 @@ pub(super) fn emit_func(
     atoms: AtomTable,
     data: &mut Vec<u8>,
     simd: Option<&str>,
+    closures: &ClosureTable,
 ) -> Result<String> {
     let tail = analyze_func_self_tail_calls_unopt(zir, plan, id, root);
-    let mut f = Function {
-        zir,
-        plan,
-        code: String::new(),
-        locals: String::new(),
-        data,
-        atoms,
-        root,
-        tail,
-        depth: 0,
-        err: None,
-    };
+    let mut f = Function::new_body(zir, plan, atoms, root, data, tail, closures);
     let reg = get_region(zir, root)?;
     let mut head = format!("(func $zir{}", id.0);
     for p in &reg.params {
@@ -76,7 +72,6 @@ pub(super) fn emit_func(
         super::simd::dispatch(&mut f.code, kernel, zir, reg)?;
     }
     f.region(root)?;
-    f.check_err()?;
     f.gets(&reg.results);
     head.push_str(&f.locals);
     if f.tail.has_self_tail() {
@@ -91,6 +86,32 @@ pub(super) fn emit_func(
 }
 
 impl<'a> Function<'a> {
+    pub(super) fn new_body(
+        zir: &'a ZirModule,
+        plan: &'a ModuleRcPlan,
+        atoms: AtomTable,
+        root: RegionId,
+        data: &'a mut Vec<u8>,
+        tail: FuncTailPlan,
+        closures: &'a ClosureTable,
+    ) -> Self {
+        Self {
+            zir,
+            plan,
+            code: String::new(),
+            locals: String::new(),
+            data,
+            atoms,
+            root,
+            tail,
+            depth: 0,
+            err: None,
+            closures,
+        }
+    }
+    pub(super) fn locals_str(&self) -> &str {
+        &self.locals
+    }
     pub fn ins(&mut self, ins: &str) {
         self.code.push_str(ins);
         self.code.push('\n');
@@ -245,6 +266,7 @@ impl<'a> Function<'a> {
                 self.get(param);
             }
             NodeKind::Return => return Ok(()),
+            NodeKind::Lambda { .. } => return self.emit_lambda_alloc(id, a, out),
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
             } => {
@@ -256,6 +278,9 @@ impl<'a> Function<'a> {
                 self.gets(a);
                 let _ = writeln!(self.code, "call $zir{}", fid.0);
             }
+            NodeKind::Apply {
+                target: ApplyTarget::Indirect,
+            } => self.emit_indirect_apply(a, out)?,
             NodeKind::Prim(p) => {
                 let out0 = *out.first().ok_or(Error::Invalid("prim missing output"))?;
                 self.prim(id, p, a, out0)?;
@@ -335,6 +360,7 @@ impl<'a> Function<'a> {
         root: RegionId,
         data: &'b mut Vec<u8>,
         depth: usize,
+        closures: &'b ClosureTable,
     ) -> Function<'b> {
         Function {
             zir,
@@ -347,6 +373,7 @@ impl<'a> Function<'a> {
             tail: FuncTailPlan::default(),
             depth,
             err: None,
+            closures,
         }
     }
     pub fn word(&mut self, n: u64) {

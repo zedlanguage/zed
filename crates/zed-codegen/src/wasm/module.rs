@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 use super::{
     WasmHost, WasmLowerError as Error,
+    closure::{ClosureTable, emit_lambda},
     lower::{Result, emit_func},
 };
 use crate::AtomTable;
@@ -38,7 +39,9 @@ pub(super) fn emit(
             }
         )
     });
+    let closures = ClosureTable::collect(z)?;
     let mut m = String::from("(module\n");
+    closures.emit_types(&mut m);
     imports(&mut m, host, cli, ports, fs_read);
     let mut funcs = String::new();
     let mut data = Vec::new();
@@ -59,9 +62,14 @@ pub(super) fn emit(
             atoms,
             &mut data,
             kernels.get(&id).copied(),
+            &closures,
         )?);
     }
+    for &entry in &closures.lambdas {
+        funcs.push_str(&emit_lambda(z, plan, entry, atoms, &mut data, &closures)?);
+    }
     let start = memory(&mut m, &data, atoms)?;
+    closures.emit_table(&mut m);
     emit_helpers(&mut m, &funcs, host, cli, ports, fs_read);
     m.push_str(&funcs);
     if cli {

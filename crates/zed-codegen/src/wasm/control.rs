@@ -237,6 +237,7 @@ impl Function<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::closure::ClosureTable;
     use super::super::lower::{emit_func, get_region, pool};
     use super::*;
     use crate::AtomTable;
@@ -256,7 +257,8 @@ mod tests {
         cases: &[(NodeKind, &[ValueId], &[ValueId])],
     ) {
         let mut data = Vec::new();
-        let mut f = Function::new_for_test(z, p, atoms, root, &mut data, depth);
+        let ct = ClosureTable::default();
+        let mut f = Function::new_for_test(z, p, atoms, root, &mut data, depth, &ct);
         for &(kind, inp, out) in cases {
             assert!(f.control(NodeId(0), kind, inp, out).is_err());
             f.err = None;
@@ -266,6 +268,9 @@ mod tests {
     #[test]
     fn wasm_lower_helpers_fail_closed_on_malformed_zir_without_panicking() {
         assert!(pool::<u32>(&[1, 2], IdSpan::new(u32::MAX, 2)).is_err());
+        assert!(pool::<ValueId>(&[], IdSpan::new(u32::MAX, 2)).is_err());
+        assert!(pool::<RegionId>(&[], IdSpan::new(u32::MAX, 2)).is_err());
+        assert!(pool::<ElseArm>(&[], IdSpan::new(u32::MAX, 2)).is_err());
         assert!(pool::<u32>(&[1, 2], IdSpan::new(1, 5)).is_err());
         let mut interner = Interner::new();
         let atoms = AtomTable::from_interner(&mut interner);
@@ -284,7 +289,8 @@ mod tests {
         let plan = zed_zir::plan_module_rc(&zir).expect("rc");
         assert!(get_region(&zir, RegionId(99)).is_err());
         let mut d1 = Vec::new();
-        let mut f = Function::new_for_test(&zir, &plan, atoms, rid, &mut d1, 0);
+        let ct1 = ClosureTable::default();
+        let mut f = Function::new_for_test(&zir, &plan, atoms, rid, &mut d1, 0, &ct1);
         f.assign(&[ps[0]], &[]);
         assert!(f.check_err().is_err());
         f.err = None;
@@ -407,19 +413,57 @@ mod tests {
             NodeKind::Const(zed_zir::ConstId(99)),
             NodeKind::LoadParam { index: 5 },
             NodeKind::Prim(PrimOp::Add),
+            NodeKind::Prim(PrimOp::Sub),
             NodeKind::PortCall {
                 port: SymId(atoms.stdout_port),
                 op: zed_zir::PortOp::Push,
             },
+            NodeKind::PortCall {
+                port: SymId(atoms.stdout_port),
+                op: zed_zir::PortOp::Sync,
+            },
         ] {
             let n0 = z2.nodes.get_mut(NodeId(0)).expect("n0");
             n0.kind = kind;
-            if matches!(kind, NodeKind::Prim(_)) {
-                n0.outputs = sp0;
-            }
-            assert!(emit_func(&z2, &p2, f2, r2, atoms, &mut Vec::new(), None).is_err());
+            n0.outputs = if matches!(kind, NodeKind::Prim(PrimOp::Add)) {
+                sp0
+            } else {
+                sp1
+            };
+            assert!(emit_func(&z2, &p2, f2, r2, atoms, &mut Vec::new(), None, &ct1).is_err());
         }
+        let mut d2 = Vec::new();
+        let mut f2_err = Function::new_for_test(&zir, &plan, atoms, rid, &mut d2, 0, &ct1);
+        assert!(f2_err.bind_region(RegionId(99), &[], &[]).is_err());
+        assert!(f2_err.region(RegionId(99)).is_err());
+        f2_err.latch_err("latched");
+        assert!(f2_err.region(rid).is_err());
+        let mut z_bad = z2.clone();
+        z_bad.nodes.get_mut(NodeId(0)).expect("n0").inputs = IdSpan::new(u32::MAX, 2);
+        assert!(emit_func(&z_bad, &p2, f2, r2, atoms, &mut Vec::new(), None, &ct1).is_err());
+        z_bad.nodes.get_mut(NodeId(0)).expect("n0").inputs = IdSpan::EMPTY;
+        z_bad.nodes.get_mut(NodeId(0)).expect("n0").outputs = IdSpan::new(u32::MAX, 2);
+        assert!(emit_func(&z_bad, &p2, f2, r2, atoms, &mut Vec::new(), None, &ct1).is_err());
+        z_bad.nodes.get_mut(NodeId(0)).expect("n0").outputs = IdSpan::EMPTY;
+        z_bad.nodes.get_mut(NodeId(0)).expect("n0").kind = NodeKind::LoadParam { index: 0 };
+        let mut d3 = Vec::new();
+        let mut f3_err = Function::new_for_test(&z_bad, &p2, atoms, r2, &mut d3, 0, &ct1);
+        assert!(f3_err.node(RegionId(99), NodeId(0)).is_err());
+        let empty_p = ModuleRcPlan::default();
+        assert!(emit_func(&zir, &empty_p, fid, rid, atoms, &mut Vec::new(), None, &ct1).is_err());
         zir.funcs.get_mut(fid).expect("fid").body = RegionId(99);
-        assert!(emit_func(&zir, &plan, fid, RegionId(99), atoms, &mut Vec::new(), None).is_err());
+        assert!(
+            emit_func(
+                &zir,
+                &plan,
+                fid,
+                RegionId(99),
+                atoms,
+                &mut Vec::new(),
+                None,
+                &ct1
+            )
+            .is_err()
+        );
     }
 }

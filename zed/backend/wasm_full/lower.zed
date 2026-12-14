@@ -25,6 +25,7 @@ import lower_ir.{
   ZIR_BR_IF,
   ZIR_BR_TABLE,
   ZIR_CALL,
+  ZIR_CALL_INDIRECT,
   ZIR_CT_MASK_FROM_BOOL,
   ZIR_DROP,
   ZIR_ELSE,
@@ -85,9 +86,11 @@ import sections.{
   VAL_I64,
   emit_code_section,
   emit_data_section,
+  emit_element_section,
   emit_export_section,
   emit_function_section,
   emit_memory_section,
+  emit_table_section,
   emit_type_section,
   encode_code_body,
   encode_export_entry,
@@ -181,6 +184,7 @@ local lower_ctrl_op(
   is_cryptosafe: bool,
   depth: int,
   num_funcs: int,
+  ty_offset: int,
 ) -> [int] | #cryptosafeViolation | #wasmInvalidBrTable | #wasmInvalidZirOp {
   if op == ZIR_BLOCK || op == ZIR_LOOP || op == ZIR_IF {
     if op == ZIR_IF && is_cryptosafe && a1 != 0 { #cryptosafeViolation } else if !is_valid_block_type(a0) {
@@ -192,10 +196,10 @@ local lower_ctrl_op(
     if op == ZIR_BR_IF && is_cryptosafe && a1 != 0 { #cryptosafeViolation } else if a0 < 0 || a0 > depth {
       #wasmInvalidZirOp
     } else { push_uleb_unchecked(buf.push(if op == ZIR_BR then 12 else 13), a0) }
-  } else if op == ZIR_CALL || op == ZIR_RETURN_CALL {
-    if a0 < 0 || a0 >= num_funcs { #wasmInvalidZirOp } else {
-      push_uleb_unchecked(buf.push(if op == ZIR_CALL then 16 else 18), a0)
-    }
+  } else if op == ZIR_CALL || op == ZIR_RETURN_CALL || op == ZIR_CALL_INDIRECT {
+    if a0 < 0 || a0 >= num_funcs { #wasmInvalidZirOp } else if op == ZIR_CALL_INDIRECT {
+      push_uleb_unchecked(buf.push(17), ty_offset + a0).push(0)
+    } else { push_uleb_unchecked(buf.push(if op == ZIR_CALL then 16 else 18), a0) }
   } else if op == ZIR_BR_TABLE {
     if is_cryptosafe { #cryptosafeViolation } else if a0 < 0 || a0 >= br_tables.len || a1 < 0 || a1 > depth {
       #wasmInvalidBrTable
@@ -233,8 +237,8 @@ local lower_one_op(
 ) -> [int] | LowerErr {
   if op >= 80 && op <= 91 { lower_gc_op(buf, op, a0, a1, use_gc) } else if op >= 70 && op <= 77 {
     lower_mem_op(buf, op, a0, has_mem, is_cryptosafe)
-  } else if op >= 54 && op <= 64 {
-    lower_ctrl_op(buf, op, a0, a1, br_tables, is_cryptosafe, depth, num_funcs)
+  } else if op >= 54 && op <= 65 {
+    lower_ctrl_op(buf, op, a0, a1, br_tables, is_cryptosafe, depth, num_funcs, if use_gc then 3 else 0)
   } else if op == ZIR_I32_CONST || op == ZIR_I64_CONST {
     lo = if op == ZIR_I32_CONST then WASM_MIN_I32() else WASM_MIN_I64();
     hi = if op == ZIR_I32_CONST then WASM_MAX_I32() else WASM_MAX_I64();
@@ -376,6 +380,23 @@ lower_zir_module(m: ZirModule) -> [int] | LowerErr {
       out' = out.push(ty_offset + i);
     }.out;
     sec_fn = emit_function_section(fn_idxs);
+    has_ind = loop i {
+      initial .found = false;
+      while i < nf && !found;
+      f = m.funcs[i] else #outOfBounds -> zb_finish("", [], BLOCK_VOID(), [], zb_new());
+      found' = loop k {
+        initial .hit = false;
+        while k < f.ops.len && !hit;
+        hit' = get_byte(f.ops, k, -1) == ZIR_CALL_INDIRECT;
+      }.hit;
+    }.found;
+    sec_tb = if has_ind then emit_table_section(nf, nf) else [];
+    el_idxs = loop i {
+      initial .out: [int] = [];
+      while i < nf && has_ind;
+      out' = out.push(i);
+    }.out;
+    sec_el = if has_ind then emit_element_section(0, el_idxs) else [];
     mp = m.mem_pages;
     need_mem = mp > 0 || m.data_bytes.len > 0;
     min_pg = if mp > 0 then mp else 1;
@@ -424,8 +445,8 @@ lower_zir_module(m: ZirModule) -> [int] | LowerErr {
       if zv == 1 { #cryptosafeViolation } else if zv == 2 { #wasmGcRequired } else if zv == 3 {
         #wasmInvalidBrTable
       } else if zv != 0 { #wasmInvalidZirOp } else {
-        b0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
-        b1 = append_bytes(append_bytes(b0, sec_me), sec_ex);
+        b0 = append_bytes(append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn), sec_tb);
+        b1 = append_bytes(append_bytes(append_bytes(b0, sec_me), sec_ex), sec_el);
         append_bytes(append_bytes(b1, sec_cd), sec_da)
       }
     }

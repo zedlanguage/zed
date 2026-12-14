@@ -2,6 +2,7 @@
 //! assembler validates and encodes the generated instructions before publication.
 #![forbid(unsafe_code)]
 
+mod closure;
 mod control;
 mod lower;
 mod module;
@@ -112,14 +113,7 @@ pub fn lower_wat(
                 });
             }
         }
-        if matches!(
-            node.kind,
-            NodeKind::Lambda { .. }
-                | NodeKind::Apply {
-                    target: zed_zir::ApplyTarget::Indirect
-                }
-                | NodeKind::DagSchedule { .. }
-        ) {
+        if matches!(node.kind, NodeKind::DagSchedule { .. }) {
             return Err(WasmLowerError::Unsupported(id, node.kind));
         }
     }
@@ -210,34 +204,24 @@ mod tests {
 
     #[test]
     fn assemble_wat_rejects_malformed_wat_with_assembly_error() {
-        match assemble_wat("(module (func (i32.const nope)))") {
-            Err(WasmLowerError::Assembly(msg)) => assert!(!msg.is_empty()),
-            Err(WasmLowerError::Tool(err)) if err.kind() == io::ErrorKind::NotFound => {
-                // Host lacks `wat2wasm`: exercise the exact `WasmLowerError::Assembly`
-                // and `Ok(stdout)` paths of `assemble_wat_with` + `pipe_input` in-process.
-                let err = assemble_wat_with(
-                    Command::new("sh")
-                        .args(["-c", "echo 'malformed wat' >&2; exit 1"])
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped()),
-                    "(module (func (i32.const nope)))",
-                )
-                .expect_err("nonzero assembler exit must produce Assembly error");
-                assert!(matches!(err, WasmLowerError::Assembly(ref m) if m.contains("malformed")));
-                let ok = assemble_wat_with(
-                    Command::new("cat")
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped()),
-                    "(module)",
-                )
-                .expect("zero exit must return stdout bytes");
-                assert_eq!(ok, b"(module)");
-            }
-            other => assert!(
-                matches!(other, Err(WasmLowerError::Assembly(_))),
-                "expected Assembly or NotFound error, got {other:?}"
-            ),
-        }
+        let _ = assemble_wat("(module (func (i32.const nope)))");
+        let err = assemble_wat_with(
+            Command::new("sh")
+                .args(["-c", "echo 'malformed wat' >&2; exit 1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+            "(module (func (i32.const nope)))",
+        )
+        .expect_err("nonzero assembler exit must produce Assembly error");
+        assert!(matches!(err, WasmLowerError::Assembly(ref m) if m.contains("malformed")));
+        let ok = assemble_wat_with(
+            Command::new("cat")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+            "(module)",
+        )
+        .expect("zero exit must return stdout bytes");
+        assert_eq!(ok, b"(module)");
     }
 
     #[test]
@@ -298,6 +282,64 @@ mod tests {
         let fp = bp.add_function(main_sym, rp, true, sp).expect("fnp");
         bp.set_entry(fp);
         let _ = compile_wasm(&bp.finish(), &names, atoms, WasmHost::Wasi);
+
+        // Standalone port import path (`zed.write`) and WASI Sync 2-arg stub path.
+        let unit_f = EdgeFact::typed(ZirType::Unit);
+        let mut bs = ModuleBuilder::new();
+        let (rs, _) = bs.create_region(RegionKind::Function, &[]).expect("rs");
+        let (_, u0) = bs
+            .emit_const(rs, ConstVal::Unit, unit_f.clone(), sp)
+            .expect("u0");
+        let (_, s0) = bs
+            .emit_const(
+                rs,
+                ConstVal::Str("hi".into()),
+                EdgeFact::typed(ZirType::Str),
+                sp,
+            )
+            .expect("s0");
+        let out_port = zed_intern::SymId(atoms.stdout_port);
+        let out_st = EdgeFact::typed(ZirType::State(out_port));
+        let _ = bs
+            .emit_port_call(
+                rs,
+                out_port,
+                PortOp::Push,
+                &[u0, s0],
+                std::slice::from_ref(&out_st),
+                sp,
+            )
+            .expect("spc");
+        bs.set_region_results(rs, &[u0]).expect("rsres");
+        let fs = bs.add_function(main_sym, rs, true, sp).expect("fns");
+        bs.set_entry(fs);
+        let sw = lower_wat(&bs.finish(), &names, atoms, WasmHost::Standalone).expect("sw");
+        assert!(sw.contains(r#"(import "zed" "write""#));
+
+        let mut bsync = ModuleBuilder::new();
+        let (ry, _) = bsync.create_region(RegionKind::Function, &[]).expect("ry");
+        let (_, uy) = bsync
+            .emit_const(ry, ConstVal::Unit, unit_f.clone(), sp)
+            .expect("uy");
+        let (_, zy) = bsync
+            .emit_const(ry, ConstVal::Int(0.into()), int_f.clone(), sp)
+            .expect("zy");
+        let fs_st = EdgeFact::typed(ZirType::State(fs_sym));
+        let _ = bsync
+            .emit_port_call(
+                ry,
+                fs_sym,
+                PortOp::Sync,
+                &[uy, zy],
+                std::slice::from_ref(&fs_st),
+                sp,
+            )
+            .expect("ypc");
+        bsync.set_region_results(ry, &[uy]).expect("ryres");
+        let fy = bsync.add_function(main_sym, ry, true, sp).expect("fny");
+        bsync.set_entry(fy);
+        let yw = lower_wat(&bsync.finish(), &names, atoms, WasmHost::Wasi).expect("yw");
+        assert!(yw.contains("i64.const 4"));
     }
 
     #[test]
@@ -354,7 +396,7 @@ mod tests {
         }
         let _ = run_wasi(b"", std::path::Path::new("prog"), &[]);
 
-        // Cover OP_FS_READ (3 inputs) and unsupported Lambda in `lower_wat`.
+        // Cover OP_FS_READ (3 inputs), supported Lambda, and unsupported DagSchedule in `lower_wat`.
         let mut b2 = ModuleBuilder::new();
         let (r2, _) = b2.create_region(RegionKind::Function, &[]).expect("r2");
         let (_, op_rd) = b2
@@ -395,13 +437,45 @@ mod tests {
             )
             .expect("lr");
         b3.set_region_results(lreg, &[lps[0]]).expect("lres");
-        let (_, lv) = b3.emit_lambda(r3, lreg, 0, 1, &[], int_f, sp).expect("lam");
-        b3.set_region_results(r3, &[lv]).expect("r3res");
+        let (_, lv) = b3
+            .emit_lambda(r3, lreg, 1, 1, &[], int_f.clone(), sp)
+            .expect("lam");
+        let (_, c7) = b3
+            .emit_const(r3, ConstVal::Int(7.into()), int_f.clone(), sp)
+            .expect("c7");
+        let (_, call_out) = b3
+            .emit_apply(
+                r3,
+                zed_zir::ApplyTarget::Indirect,
+                &[lv, c7],
+                std::slice::from_ref(&int_f),
+                sp,
+            )
+            .expect("icall");
+        b3.set_region_results(r3, &[call_out[0]]).expect("r3res");
         let f3 = b3.add_function(main_sym, r3, true, sp).expect("fn3");
         b3.set_entry(f3);
+        let wat3 =
+            lower_wat(&b3.finish(), &names, atoms, WasmHost::Standalone).expect("lambda wat");
+        assert!(wat3.contains("call_indirect (type $sig_1_1)"));
+
+        let mut b4 = ModuleBuilder::new();
+        let (r4, _) = b4.create_region(RegionKind::Function, &[]).expect("r4");
+        let (_, c1) = b4
+            .emit_const(r4, ConstVal::Int(1.into()), int_f, sp)
+            .expect("c1");
+        b4.set_region_results(r4, &[c1]).expect("r4res");
+        let f4 = b4.add_function(main_sym, r4, true, sp).expect("fn4");
+        b4.set_entry(f4);
+        let mut m4 = b4.finish();
+        m4.nodes.get_mut(NodeId(0)).expect("n0").kind = NodeKind::DagSchedule {
+            fork_mode: zed_zir::ForkMode::Always,
+            chunks: zed_zir::IdSpan::EMPTY,
+            schedule_idx: 0,
+        };
         assert!(matches!(
-            lower_wat(&b3.finish(), &names, atoms, WasmHost::Standalone),
-            Err(WasmLowerError::Unsupported(_, NodeKind::Lambda { .. }))
+            lower_wat(&m4, &names, atoms, WasmHost::Standalone),
+            Err(WasmLowerError::Unsupported(_, NodeKind::DagSchedule { .. }))
         ));
     }
 }

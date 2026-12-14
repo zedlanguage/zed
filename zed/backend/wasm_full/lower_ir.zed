@@ -362,6 +362,9 @@ ZIR_CALL = 63;
 /// Low-ZIR opcode: tail call `return_call a0` (`0x12`).
 ZIR_RETURN_CALL = 64;
 
+/// Low-ZIR opcode: indirect table call `call_indirect type=(ty_offset+a0) table=0` (`0x11`).
+ZIR_CALL_INDIRECT = 65;
+
 /// Low-ZIR opcode: `i64.load offset=a0`.
 ZIR_I64_LOAD = 70;
 

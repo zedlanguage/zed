@@ -555,8 +555,10 @@ fn entry_signatures_and_invalid_graphs() -> Res {
     assert!(compile_wasm(&z, &g.names, g.atoms, WasmHost::Wasi).is_err());
     z.cryptosafe_funcs.clear();
     let node = z.nodes.get_mut(zed_zir::NodeId(0)).ok_or("no node")?;
-    node.kind = NodeKind::Apply {
-        target: ApplyTarget::Indirect,
+    node.kind = NodeKind::DagSchedule {
+        fork_mode: zed_zir::ForkMode::Always,
+        chunks: zed_zir::IdSpan::EMPTY,
+        schedule_idx: 0,
     };
     assert!(matches!(
         compile_wasm(&z, &g.names, g.atoms, WasmHost::Wasi),
@@ -756,6 +758,43 @@ fn excessively_nested_regions_return_a_lowering_error() -> Res {
     assert!(
         g.compile(v[0], WasmHost::Standalone)
             .is_err_and(|e| e.to_string().contains("nesting"))
+    );
+    Ok(())
+}
+
+#[test]
+fn closures_and_indirect_calls() -> Res {
+    let mut g = Graph::new()?;
+    let cap = g.int(10)?;
+    let arg = g.int(32)?;
+    let int_f = EdgeFact::typed(T::Int);
+    let (lr, lps) = g.b.create_region(
+        RegionKind::Lambda,
+        &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
+    )?;
+    let (_, sum) = g.b.emit_prim(
+        lr,
+        P::Add,
+        &[lps[0], lps[1]],
+        int_f.clone(),
+        Span::synthetic(),
+    )?;
+    g.b.set_region_results(lr, &[sum])?;
+    let (_, lam) =
+        g.b.emit_lambda(g.r, lr, 1, 1, &[cap], int_f.clone(), Span::synthetic())?;
+    let (_, out) = g.b.emit_apply(
+        g.r,
+        ApplyTarget::Indirect,
+        &[lam, arg],
+        std::slice::from_ref(&int_f),
+        Span::synthetic(),
+    )?;
+    assert_eq!(
+        output(
+            &g.compile(out[0], WasmHost::Standalone)?,
+            "console.log(String(e.main()))"
+        )?,
+        "42"
     );
     Ok(())
 }
