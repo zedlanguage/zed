@@ -229,6 +229,7 @@ mod seq_range;
 mod seq_rev;
 mod seq_slice;
 mod seq_sort;
+pub mod shared_pool;
 pub mod stack;
 pub mod store;
 mod store_handshake;

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
+use crate::heartbeat::HeartbeatScheduler;
 use crate::wavefront::WavefrontError;
 use crate::wavefront_tile::{
     STACK_ROW_CAP, TileBounds, TileGridLayout, TileSpec, TiledWavefrontResult,
@@ -126,14 +126,14 @@ pub fn edit_distance_tiled(
     if !layout.should_parallelize(eff_workers) {
         return Ok(edit_distance_serial_omin(a, b));
     }
-    let sched = HeartbeatScheduler::new(HeartbeatConfig::with_workers(eff_workers))
-        .ok()
-        .ok_or(WavefrontError::InvalidHyperplane {
-            reason: "failed to create HeartbeatScheduler for tiled wavefront",
-        })?;
-    let res = edit_distance_tiled_with_sched(a, b, tile, Some(&sched));
-    sched.shutdown();
-    res
+    match crate::shared_pool::with_shared_pool(eff_workers, |sched| {
+        edit_distance_tiled_with_sched(a, b, tile, sched)
+    }) {
+        Ok(res) => res,
+        Err(_) => Err(WavefrontError::InvalidHyperplane {
+            reason: "failed to acquire shared HeartbeatScheduler for tiled wavefront",
+        }),
+    }
 }
 
 /// Computes exact Levenshtein edit distance along with both final boundary slices

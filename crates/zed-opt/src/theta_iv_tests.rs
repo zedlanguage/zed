@@ -15,8 +15,8 @@ use zed_zir::{
 };
 
 use crate::theta_iv_eval::{
-    I64_MAX_128, I64_MIN_128, U32_MAX_128, eval_prim_interval, extract_asc_step, find_upper_bound,
-    fits_i64, is_nonneg_shrinking, update_bound,
+    I64_MAX_128, I64_MIN_128, eval_prim_interval, extract_asc_step, find_upper_bound, fits_i64,
+    is_nonneg_shrinking, update_bound,
 };
 use crate::theta_iv_refine::refine_theta_iv_domains;
 use crate::wave_o8_util::{
@@ -80,7 +80,7 @@ fn theta_iv_eval_bounds_and_unary_mask_intervals() {
         PrimOp::SetLen,
         PrimOp::RangeLen,
     ] {
-        assert_eq!(eval_prim_interval(op, &[v(0)], &b), Some((0, U32_MAX_128)));
+        assert_eq!(eval_prim_interval(op, &[v(0)], &b), Some((0, I64_MAX_128)));
     }
     assert_eq!(
         eval_prim_interval(PrimOp::BitAnd, &[v(0), v(1)], &b),
@@ -465,5 +465,33 @@ fn wave_o8_preorder_parbool_and_region_tree_rewrite() -> Res {
     rewrite_uses_in_region_tree(&mut m, root, fresh, repl);
     assert!(!value_used_in_region_tree(&m, root, fresh));
     assert!(value_used_in_region_tree(&m, root, repl));
+    Ok(())
+}
+
+#[test]
+fn theta_iv_range_len_allows_values_above_u32_max() -> Res {
+    let mut interner = Interner::new();
+    let mut mb = ModuleBuilder::new();
+    let (body, ps) = mb.create_region(RegionKind::Function, &[p(f_int())])?;
+    let (_, rlen) = mb.emit_prim(body, PrimOp::RangeLen, &[ps[0]], f_int(), sp())?;
+    mb.set_region_results(body, &[rlen])?;
+    let name = interner.intern("large_range_len");
+    let fid = mb.add_function(name, body, false, sp())?;
+    mb.set_entry(fid);
+    let mut module = mb.finish();
+    validate_module(&module)?;
+    refine_theta_iv_domains(&mut module)?;
+    let iv = module
+        .edge_fact(rlen)
+        .and_then(|f| f.domain.as_ref())
+        .and_then(|d| d.interval.as_ref())
+        .ok_or("expected refined interval on RangeLen")?;
+    let five_billion = Int::from(5_000_000_000_i64);
+    assert!(
+        iv.lo.as_ref().is_none_or(|lo| lo <= &five_billion)
+            && iv.hi.as_ref().is_none_or(|hi| hi >= &five_billion),
+        "RangeLen interval {:?} must contain 5_000_000_000",
+        iv
+    );
     Ok(())
 }

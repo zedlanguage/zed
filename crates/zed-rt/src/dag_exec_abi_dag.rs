@@ -15,7 +15,6 @@ use crate::dag_exec_abi::{
     is_failure_word, make_lane_ctx, materialize_outputs_atomic, pool_worker_count,
 };
 use crate::dag_exec_clone::dup_cloned_word;
-use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
@@ -63,7 +62,7 @@ pub struct RtDagScheduleDesc {
 }
 
 /// Executes a compiled `NodeKind::DagSchedule` partial-order chunk graph over
-/// [`HeartbeatScheduler`] using atomic readiness counters and exact DAG-postorder
+/// [`crate::heartbeat::HeartbeatScheduler`] using atomic readiness counters and exact DAG-postorder
 /// output reclamation, writing `out_len` final [`Word`]s into `out_ptr`.
 ///
 /// # Safety
@@ -204,14 +203,15 @@ unsafe fn run_dag_desc(
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     let workers = pool_worker_count(n);
-    if !parent.fuel.is_empty() || workers <= 1 {
+    if !parent.fuel.is_empty() || workers <= 1 || crate::shared_pool::is_nested_parallel_context() {
         // SAFETY: `s` indices and slices validated above; executes serially on caller `parent` preserving `@fuel` / `ZED_THREADS=1`.
         return unsafe { run_dag_serial_on_parent(parent, &plan, &s, env, out_slice) };
     }
-    let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1)) else {
+    let Ok(sched) = crate::shared_pool::shared_pool() else {
         out_slice.fill(Word::unit());
         return Word::atom(builtin_atom::ALLOC_FAILED);
     };
+    let _depth = crate::shared_pool::enter_depth_guard();
     let stack_limit = parent.stack.limit();
     let mem_budget = parent.heap.remaining_budget().map(|b| b as u64);
     let env_snaps: Vec<ClonedWord> = env
@@ -224,7 +224,7 @@ unsafe fn run_dag_desc(
 
     let run_res = execute_dag_parallel(
         &plan,
-        &sched,
+        sched,
         parent_tok.as_ref(),
         |cid, tok| {
             run_single_dag_chunk(
@@ -241,7 +241,6 @@ unsafe fn run_dag_desc(
             *lock_unpoison(&chunk_slots[reclaim_cid]) = None;
         },
     );
-    sched.shutdown();
     finalize_dag_outputs(parent, run_res, s.out_ch, s.out_ri, &chunk_slots, out_slice)
 }
 

@@ -20,9 +20,14 @@ import zir.ir_ids.{FuncId, ValueId};
 
 import zir.linalg_ad_meta.{ZirAdKind, ZirAdSite};
 
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
 import check.elab.lower_expr_step.{
   ZirLowerer,
   zir_create_region,
+  zir_emit_const,
   zir_emit_gamma,
   zir_emit_prim,
   zir_set_region_results,
@@ -92,17 +97,71 @@ collect_ad_companion_math_defs(
 /// Layer-2 AD (`jvp`/`vjp`) and Cranelift differentiate and lower it cleanly.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_ad_fin.rs::emit_min_max_gamma`.
+emit_float_min_max_gamma(
+  ctx: ZirLowerer,
+  is_min: bool,
+  a: ValueId,
+  b: ValueId,
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  bool_f = edge_fact_typed(#bool);
+  zero_cv = match ret_fact.ty { #f32 -> #f32(CanonF32(bits: 0)), _ -> #f64(CanonF64(bits: 0)) };
+  cmp_op = if is_min then #lt else #gt;
+  (c0, a_nan) = zir_emit_prim(ctx, reg, #ne, [a, a], bool_f, span);
+  (c1, br_not_a_nan, _) = zir_create_region(c0, #gammaBranch, []);
+  (c2, b_nan) = zir_emit_prim(c1, br_not_a_nan, #ne, [b, b], bool_f, span);
+  (c3, br_ord, _) = zir_create_region(c2, #gammaBranch, []);
+  (c4, a_wins) = zir_emit_prim(c3, br_ord, cmp_op, [a, b], bool_f, span);
+  (c5, br_not_a_wins, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, b_wins) = zir_emit_prim(c5, br_not_a_wins, cmp_op, [b, a], bool_f, span);
+  (c7, br_eq, _) = zir_create_region(c6, #gammaBranch, []);
+  (c8, zero) = zir_emit_const(c7, br_eq, zero_cv, ret_fact, span);
+  (c9, is_zero) = zir_emit_prim(c8, br_eq, #eq, [a, zero], bool_f, span);
+  (c10, br_nonzero, _) = zir_create_region(c9, #gammaBranch, []);
+  c11 = zir_set_region_results(c10, br_nonzero, [a]);
+  (c12, br_zero, _) = zir_create_region(c11, #gammaBranch, []);
+  (c13, z_res) = if is_min {
+    (cz1, na) = zir_emit_prim(c12, br_zero, #neg, [a], ret_fact, span);
+    (cz2, nb) = zir_emit_prim(cz1, br_zero, #neg, [b], ret_fact, span);
+    (cz3, sum) = zir_emit_prim(cz2, br_zero, #add, [na, nb], ret_fact, span);
+    zir_emit_prim(cz3, br_zero, #neg, [sum], ret_fact, span)
+  } else { zir_emit_prim(c12, br_zero, #add, [a, b], ret_fact, span) };
+  c14 = zir_set_region_results(c13, br_zero, [z_res]);
+  (c15, eq_res) = zir_emit_gamma(c14, br_eq, is_zero, [], [br_nonzero, br_zero], ret_fact, span);
+  c16 = zir_set_region_results(c15, br_eq, [eq_res]);
+  (c17, br_b_wins, _) = zir_create_region(c16, #gammaBranch, []);
+  c18 = zir_set_region_results(c17, br_b_wins, [b]);
+  (c19, not_a_res) = zir_emit_gamma(c18, br_not_a_wins, b_wins, [], [br_eq, br_b_wins], ret_fact, span);
+  c20 = zir_set_region_results(c19, br_not_a_wins, [not_a_res]);
+  (c21, br_a_wins, _) = zir_create_region(c20, #gammaBranch, []);
+  c22 = zir_set_region_results(c21, br_a_wins, [a]);
+  (c23, ord_res) = zir_emit_gamma(c22, br_ord, a_wins, [], [br_not_a_wins, br_a_wins], ret_fact, span);
+  c24 = zir_set_region_results(c23, br_ord, [ord_res]);
+  (c25, br_b_nan, _) = zir_create_region(c24, #gammaBranch, []);
+  c26 = zir_set_region_results(c25, br_b_nan, [b]);
+  (c27, not_a_nan_res) = zir_emit_gamma(c26, br_not_a_nan, b_nan, [], [br_ord, br_b_nan], ret_fact, span);
+  c28 = zir_set_region_results(c27, br_not_a_nan, [not_a_nan_res]);
+  (c29, br_a_nan, _) = zir_create_region(c28, #gammaBranch, []);
+  c30 = zir_set_region_results(c29, br_a_nan, [a]);
+  zir_emit_gamma(c30, reg, a_nan, [], [br_not_a_nan, br_a_nan], ret_fact, span)
+}
+
 emit_min_max_gamma(ctx: ZirLowerer, is_min: bool, a: ValueId, b: ValueId, ret_fact: EdgeFact, span: Span) -> (
   ZirLowerer,
   ValueId,
 ) {
-  reg = ctx.cur_region;
-  (c1, cmp) = zir_emit_prim(ctx, reg, if is_min then #le else #ge, [a, b], edge_fact_typed(#bool), span);
-  (c2, br_b, _) = zir_create_region(c1, #gammaBranch, []);
-  c3 = zir_set_region_results(c2, br_b, [b]);
-  (c4, br_a, _) = zir_create_region(c3, #gammaBranch, []);
-  c5 = zir_set_region_results(c4, br_a, [a]);
-  zir_emit_gamma(c5, reg, cmp, [], [br_b, br_a], ret_fact, span)
+  is_float = match ret_fact.ty { #f64 -> true, #f32 -> true, _ -> false };
+  if is_float { emit_float_min_max_gamma(ctx, is_min, a, b, ret_fact, span) } else {
+    reg = ctx.cur_region;
+    (c1, cmp) = zir_emit_prim(ctx, reg, if is_min then #lt else #gt, [a, b], edge_fact_typed(#bool), span);
+    (c2, br_b, _) = zir_create_region(c1, #gammaBranch, []);
+    c3 = zir_set_region_results(c2, br_b, [b]);
+    (c4, br_a, _) = zir_create_region(c3, #gammaBranch, []);
+    c5 = zir_set_region_results(c4, br_a, [a]);
+    zir_emit_gamma(c5, reg, cmp, [], [br_b, br_a], ret_fact, span)
+  }
 }
 
 /// Records all pending AD / symbolic sites onto `module.ad_sites` in deterministic order.
