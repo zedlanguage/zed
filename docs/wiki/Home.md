@@ -6,19 +6,19 @@ Zed is a dataflow programming language built on a single premise: removing the a
 
 ## Core Wiki Guides
 
-- **[Partial Evaluation](Partial-Evaluation.md)** — How Zed unifies static/dynamic checking, compile-time specialization, target pruning (`TargetSpec`), physical unit erasure, declarative codecs, and zero-overhead `< 1 MB` runtime tree-shaking under one five-tier variability lattice (`S0` through `H_inf`).
+- **[Partial Evaluation](Partial-Evaluation.md)** — How Zed unifies static/dynamic checking, compile-time specialization, target pruning (`TargetSpec`), physical unit erasure, declarative codecs, ML compiler-pushdown (fused quantized GEMM, online softmax, `vmap`), and zero-overhead `< 1 MB` runtime tree-shaking under one five-tier variability lattice (`S0` through `H_inf`).
 - **[Bootstrapping](Bootstrapping.md)** — How the pure-Zed self-hosting compiler (`zed/selfhost/`, `zed/backend/`) reaches a hermetic, bit-identical `stage1 -> stage2 == stage3` fixpoint and cross-compiles all 7 release targets without external SDKs.
 
 ## Key Capabilities
 
 - **Zero-Overhead Partial Evaluation & Runtime Specialization:** Every pure Zed function runs at compile time under deterministic resource bounds. Platform flags (`--single-core`, `--no-threads`, `--freestanding`) specialize over typed `TargetSpec` records, pruning unreachable runtime subsystems to `0 B` and keeping standalone stripped executables under `1 MB`.
 - **15 GPU/CPU Floating-Point & Sub-Byte Integer Types:** First-class support for IEEE-754 and ML/GPU numeric formats (`f4e2m1`, `f6e2m3`, `f6e3m2`, `f8e4m3fn`, `f8e5m2`, `f16`, `bf16`, `f32`, `f64`, `f128`) plus sub-byte signed and unsigned integers, with deterministic CPU and GPU emulation fallbacks whenever native hardware instructions are unavailable.
-- **Algebraic Calculus & Physical Units:** First-class forward-mode (JVP) and reverse-mode (VJP) automatic differentiation with canonical kink subgradients, paired with static SI dimensional unit analysis (`units("m s^-2")`) that folds unit conversions at `S0` and erases unit metadata to zero runtime overhead.
+- **ML Compiler-Pushdown & Algebraic Calculus:** Pure-Zed quantized GEMM, online softmax, and `vmap` batching fuse automatically through `S0` partial evaluation and Perceus `RC=1` reuse without custom C++/CUDA kernels, paired with first-class forward-mode (JVP) and reverse-mode (VJP) automatic differentiation and static SI dimensional unit analysis (`units("m s^-2")`) erased to zero runtime overhead.
 - **7-Target Native & WASI Cross-Compilation:** Built-in pure-Zed emitters and linkers produce standalone binaries for `{linux, macos, windows} x {x86_64, aarch64}` and `wasm32-wasip1` (`wasm32-wasi`), verified across 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF`) and Lean 4 (`--trust=0`) certificate soundness proofs.
 
 ## Specifications & Companion Repositories
 
-- **Language Specification:** [`design/README.md`](../../design/README.md) (7-part, 34-chapter spec) and [`design/ZED_AUTHORING_PROMPT.md`](../../design/ZED_AUTHORING_PROMPT.md)
+- **Language Specification:** [`design/README.md`](https://github.com/ZedPL/zedc/blob/main/design/README.md) (7-part, 34-chapter spec) and [`design/ZED_AUTHORING_PROMPT.md`](https://github.com/ZedPL/zedc/blob/main/design/ZED_AUTHORING_PROMPT.md)
 - **Interactive Playground & Lessons:** [zedlang.org](https://zedlang.org/) and [zedlang.org/benchmarks.html](https://zedlang.org/benchmarks.html)
 - **Standard Library:** [`ZedPL/libzed`](https://github.com/ZedPL/libzed)
 - **Cross-Language Benchmarks:** [`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)

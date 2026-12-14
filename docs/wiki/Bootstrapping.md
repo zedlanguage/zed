@@ -21,7 +21,7 @@ Compiled executables are **never** committed to Git history. The trust chain is 
 ### Prerequisites
 
 - **Rust toolchain:** The exact channel pinned in `rust-toolchain.toml` (`nightly-2026-11-18` with `rustfmt`, `clippy`, and `llvm-tools`).
-- **Linux linker tools (Linux hosts):** `lld` and a C99 compiler (`cc`) for linking the minimal 658-line bootstrap runtime shim (`zed/selfhost/stage1_driver/rt_shim.c`).
+- **Linux linker tools (Linux hosts):** `lld` and a C99 compiler (`cc`) for linking the minimal 945-line pure-C99 bootstrap runtime shim (`zed/selfhost/stage1_driver/rt_shim.c`).
 - **WASI validation tools (for `wasm32-wasi` verification):** `wabt` (`wasm-validate`) and `wasmtime`.
 - **Optional formal-proof & digest tools:** `lean` (Lean 4 for `--trust=0` proof kernel verification) and `b3sum` (BLAKE3-256).
 
@@ -170,7 +170,7 @@ Zed builds **7 distribution targets** — 6 native OS/architecture platforms plu
 
 ```bash
 ZEDC=build/cargo/release/zedc
-SRC=zed/corpus/01-word-count/main.zed
+SRC=zed/corpus/01-word-count.zed
 mkdir -p build/cross
 
 for target in \
@@ -192,12 +192,13 @@ wasmtime run build/cross/app-wasm32-wasi.wasm
 
 ```bash
 # Audit standalone executable hygiene (< 1 MB, 0 leaked compiler syms, 0 RPATH, 0 RWX)
-./build/cargo/release/zedc check-exe build/cross/app-x86_64-linux
+./build/cargo/release/zedc check-exe build/cross/app-x86_64-linux "$SRC"
 readelf -d build/cross/app-x86_64-linux   # verify zero DT_RPATH / DT_RUNPATH
 readelf -l build/cross/app-x86_64-linux   # verify zero RWX PT_LOAD & non-exec GNU_STACK
 
 # Verify all 7 downloaded release artifacts against the published manifest
 sha256sum -c SHA256SUMS.txt
+wasm-validate zedc-wasm32-wasi.wasm && wasmtime run zedc-wasm32-wasi.wasm version
 ```
 
 Because `--target <target_id>` constructs a pure `S0` `TargetSpec` containing zero host paths or timestamps, compiling the same pure-Zed workspace for any target produces bit-identical SHA-256 and BLAKE3 digests across Linux, macOS, Windows, and WASI hosts.

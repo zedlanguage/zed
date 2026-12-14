@@ -189,7 +189,7 @@ done
 
 # WASI Preview 1 validation and live execution
 wasm-validate zedc-wasm32-wasi.wasm
-wasmtime run zedc-wasm32-wasi.wasm
+wasmtime run zedc-wasm32-wasi.wasm version
 
 # Verify all 7 published release artifacts against SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
@@ -215,7 +215,7 @@ Verify zero ambient SDK, C-compiler, or system-linker reliance:
    A build that attempts to shell out to `gcc`, `clang`, `ld`, `lld`, `link.exe`, Apple `ld64`, `codesign`, or `wasm-ld` fails immediately when `PATH=/nonexistent`.
 2. **Standalone binary hygiene audit:**
    ```bash
-   ./zedc-x86_64-linux check-exe path/to/built_user_binary
+   ./zedc-x86_64-linux check-exe path/to/built_user_binary path/to/source.zed
    readelf -d path/to/built_user_binary   # verify zero DT_RPATH / DT_RUNPATH
    readelf -S path/to/built_user_binary   # verify zero .debug_* sections
    readelf -l path/to/built_user_binary   # verify zero RWX PT_LOAD segments and non-exec GNU_STACK

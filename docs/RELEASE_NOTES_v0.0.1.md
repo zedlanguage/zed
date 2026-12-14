@@ -13,7 +13,7 @@ Zed `v0.0.1` is the first multi-platform release of the bootstrapped Zed compile
 
 ## 1. Distribution Artifacts (7 Targets + `SHA256SUMS.txt`)
 
-Every release artifact is built and natively self-tested (`zedc check --deny-warnings`, `zedc test --no-cache` across all 10 pure-Zed selfhost verification suites (61 modules) plus the 9-module `selfhost_bench_suite` (70 modules total, `PortCaps = []`) — plus `stage2 == stage3` fixpoint verification on Linux `x86_64` and `wasm-validate` + live `wasmtime` execution for `wasm32-wasi`) on its target platform before publication:
+Every release artifact is built and natively self-tested (`zedc check --deny-warnings`, `zedc test --no-cache` across all 15 pure-Zed selfhost verification suites (94 modules) plus the 9-module `selfhost_bench_suite` (103 modules total, `PortCaps = []`) and `zed/lib/arch/arch_test.zed` — plus `stage2 == stage3` fixpoint verification on Linux `x86_64` and `wasm-validate` + live `wasmtime` execution for `wasm32-wasi`) on its target platform before publication:
 
 | # | Target | Artifact | Format & ABI |
 | --- | --- | --- | --- |
@@ -31,7 +31,7 @@ Every release artifact is built and natively self-tested (`zedc check --deny-war
 ```bash
 sha256sum -c SHA256SUMS.txt
 ./zedc-x86_64-linux --version
-wasm-validate zedc-wasm32-wasi.wasm && wasmtime run zedc-wasm32-wasi.wasm
+wasm-validate zedc-wasm32-wasi.wasm && wasmtime run zedc-wasm32-wasi.wasm version
 ```
 
 ---

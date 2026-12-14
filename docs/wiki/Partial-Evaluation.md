@@ -232,6 +232,59 @@ speed_at(t: f64 with units("s")) -> f64 with units("m s^-1") = derivative(fall)(
 
 ---
 
+### 3.7 ML Compiler-Pushdown: Custom C++/CUDA Kernels & Tracing JITs vs. Pure-Zed PE Fusion
+
+In **Python** ML stacks (**PyTorch**, **JAX**), writing quantized matrix multiplies, online softmax, or batched transforms in plain user code materializes large intermediate tensors and stalls on memory bandwidth. Achieving peak throughput requires dropping into hand-written C++/CUDA kernels or wrapping code in a separate tracing JIT (`torch.compile`, `jax.jit`) with distinct control-flow restrictions.
+
+**Before (Python — separate tracing JIT or hand-written C++/CUDA fused kernels):**
+
+```python
+# Python / PyTorch: naive dequantize allocates a full fp32 weight tensor unless
+# rewritten as a custom C++/CUDA/Triton kernel or traced by an external JIT compiler.
+w_fp = q_weights.float() * scale   # temporary O(N) tensor allocation
+out = (w_fp * x).sum()
+```
+
+**After (Zed — pure-Zed fused quantized dot, online softmax, and `vmap` specialized at $\mathbf{S}_0$):**
+
+```zed
+// Pure-Zed fused Q8 dequantize-dot + online softmax + vmap batching.
+// When block/scale parameters or batch functions are S0, PE specializes and fuses
+// dequantization into the inner GEMM / softmax reduction without temporary buffers.
+q8_dot_fused(q_weights: [int], scale: f64, x: [f64]) -> f64 {
+  n = if q_weights.len < x.len then q_weights.len else x.len;
+  loop i {
+    initial acc = 0.0;
+    while i < n;
+    qw = q_weights[i] else #outOfBounds -> 0;
+    xi = x[i] else #outOfBounds -> 0.0;
+    acc' = acc + (f64(qw) * scale) * xi;
+    acc'
+  }
+}
+
+online_softmax_denom(logits: [f64]) -> f64 = loop i {
+  initial .m = -1.0e300;
+  initial .d = 0.0;
+  while i < logits.len;
+  v = logits[i] else #outOfBounds -> 0.0;
+  next_m = if v > m then v else m;
+  m' = next_m;
+  d' = d * exp(m - next_m) + exp(v - next_m);
+}.d;
+
+vmap_f64(f: f64 -> f64, xs: [f64]) -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < xs.len;
+  x = xs[i] else #outOfBounds -> 0.0;
+  out' = out.push(f(x));
+}.out;
+```
+
+Because `q8_dot_fused`, `online_softmax_denom`, and `vmap_f64` are ordinary pure-Zed functions with explicit acyclic loop recurrences, `mix` specializes `S0`-known scale factors, block geometries, and mapped closures directly into tight native or GPU loops — fusing dequantization in registers and reusing `RC=1` output buffers in place without a separate kernel DSL.
+
+---
+
 ## 4. Unification Map: Traditional Mechanisms vs. Zed PE
 
 | Traditional Siloed Mechanism | Common Languages | What It Really Is | How Zed Unifies It via PE |
@@ -245,6 +298,7 @@ speed_at(t: f64 with units("s")) -> f64 with units("m s^-1") = derivative(fall)(
 | Type families, rewrite rules, phantom types | Haskell, Rust | Encoding `S0` metadata inside the type system | First-class `S0` facets (`units(...)`, taint, `@erased` proofs) erased after checking |
 | Monolithic runtime vs. `no_std` forks | Go, Java, Rust | Manually maintaining separate runtime builds per target | `TargetSpec`-parameterized pure-Zed Slim Runtime tree-shaken to `0 B` unused |
 | Manual caches & reactive frameworks | JS, Java, Python | Ad-hoc memoization of partially invariant computations | Unified `ChangeStratum` (`S0` fold, `I1`/`L_d` hoist, `W_D` `@reactive` early cutoff) |
+| ML kernel fusion & tracing JITs | Python (PyTorch/JAX), C++/CUDA | Staging quantization, reduction, and batching loops into fused kernels | Pure-Zed loops (fused quant GEMM, online softmax, `vmap`) specialized by `S0` PE & compiler pushdown |
 
 ---
 
