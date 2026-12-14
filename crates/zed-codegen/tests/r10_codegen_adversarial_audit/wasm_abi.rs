@@ -425,24 +425,17 @@ fn t05_wasm_prim_and_module_abi_coverage() -> Res {
         let wm = mb.finish();
         let _ = lower_wat(&wm, &names, atoms, target)?;
     }
-    // Exercise wasm/prim.rs RecordGet (call $field), RecordMake unpaired/non-atom key errors, and Unsupported prim.
+    // Exercise wasm/prim.rs RecordGet (call $field), RecordMake unpaired/non-atom errors, and Unsupported prim.
+    let sp = Span::synthetic();
+    let fi = EdgeFact::typed(ZirType::Int);
+    let fa = EdgeFact::typed(ZirType::Atom(Some(tag_sym)));
     let mut mb_r = ModuleBuilder::new();
-    let (fr, rr, _) = mb_r.begin_function(names.intern("main"), &[], true, Span::synthetic())?;
+    let (fr, rr, _) = mb_r.begin_function(names.intern("main"), &[], true, sp)?;
     let k0 = mb_r
-        .emit_const(
-            rr,
-            ConstVal::Atom(tag_sym),
-            EdgeFact::typed(ZirType::Atom(Some(tag_sym))),
-            Span::synthetic(),
-        )?
+        .emit_const(rr, ConstVal::Atom(tag_sym), fa.clone(), sp)?
         .1;
     let v0 = mb_r
-        .emit_const(
-            rr,
-            ConstVal::Int(Int::from(7)),
-            EdgeFact::typed(ZirType::Int),
-            Span::synthetic(),
-        )?
+        .emit_const(rr, ConstVal::Int(Int::from(7)), fi.clone(), sp)?
         .1;
     let rec = mb_r
         .emit_prim(
@@ -450,22 +443,15 @@ fn t05_wasm_prim_and_module_abi_coverage() -> Res {
             PrimOp::RecordMake,
             &[k0, v0],
             EdgeFact::typed(ZirType::Unknown),
-            Span::synthetic(),
+            sp,
         )?
         .1;
     let got = mb_r
-        .emit_prim(
-            rr,
-            PrimOp::RecordGet(tag_sym),
-            &[rec],
-            EdgeFact::typed(ZirType::Int),
-            Span::synthetic(),
-        )?
+        .emit_prim(rr, PrimOp::RecordGet(tag_sym), &[rec], fi.clone(), sp)?
         .1;
     mb_r.set_region_results(rr, &[got])?;
     mb_r.set_entry(fr);
-    let wat_rec = lower_wat(&mb_r.finish(), &names, atoms, WasmHost::Wasi)?;
-    assert!(wat_rec.contains("call $field"));
+    assert!(lower_wat(&mb_r.finish(), &names, atoms, WasmHost::Wasi)?.contains("call $field"));
     for (op, args) in [
         (PrimOp::RecordMake, vec![ConstVal::Atom(tag_sym)]),
         (
@@ -475,28 +461,17 @@ fn t05_wasm_prim_and_module_abi_coverage() -> Res {
         (PrimOp::StoreOp, vec![]),
     ] {
         let mut me = ModuleBuilder::new();
-        let (fe, re, _) = me.begin_function(names.intern("main"), &[], true, Span::synthetic())?;
+        let (fe, re, _) = me.begin_function(names.intern("main"), &[], true, sp)?;
         let mut ins = Vec::new();
         for a in args {
-            let t = if matches!(a, ConstVal::Atom(_)) {
-                ZirType::Atom(Some(tag_sym))
+            let ef = if matches!(a, ConstVal::Atom(_)) {
+                fa.clone()
             } else {
-                ZirType::Int
+                fi.clone()
             };
-            ins.push(
-                me.emit_const(re, a, EdgeFact::typed(t), Span::synthetic())?
-                    .1,
-            );
+            ins.push(me.emit_const(re, a, ef, sp)?.1);
         }
-        let out = me
-            .emit_prim(
-                re,
-                op,
-                &ins,
-                EdgeFact::typed(ZirType::Int),
-                Span::synthetic(),
-            )?
-            .1;
+        let out = me.emit_prim(re, op, &ins, fi.clone(), sp)?.1;
         me.set_region_results(re, &[out])?;
         me.set_entry(fe);
         assert!(lower_wat(&me.finish(), &names, atoms, WasmHost::Wasi).is_err());
