@@ -98,7 +98,7 @@ fn pure_prefix_covers_float_add_cmp_div_and_error_propagation()
                     }],
                     None,
                     &[],
-                    &[i64_f.clone()],
+                    std::slice::from_ref(&i64_f),
                     sp,
                 )?
                 .1[0];
@@ -119,7 +119,14 @@ fn pure_prefix_covers_float_add_cmp_div_and_error_propagation()
             mb.set_region_results(bf_r, &[vf])?;
             mb.set_region_results(bt_r, &[vt])?;
             let g = mb
-                .emit_gamma(r0, ps0[1], &[], &[bf_r, bt_r], &[f64_t.clone()], sp)?
+                .emit_gamma(
+                    r0,
+                    ps0[1],
+                    &[],
+                    &[bf_r, bt_r],
+                    std::slice::from_ref(&f64_t),
+                    sp,
+                )?
                 .1[0];
             (if case == 1 { n1 } else { n2 }, g)
         };
