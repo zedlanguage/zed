@@ -471,11 +471,16 @@ impl crate::heap::RtHeap {
     ) -> bool {
         const TUPLE2_BYTES: usize = crate::heap_raw::HEADER_SIZE + 2 * std::mem::size_of::<Word>();
         const TUPLE2_FREE_CAP: usize = 524_288;
-        if self.tuple2_free.len() >= TUPLE2_FREE_CAP || !try_drop_shallow_tuple2_raw(ptr) {
+        let is_slab = self.pair_slab.as_ref().is_some_and(|s| s.owns_tuple2(ptr));
+        if (!is_slab && self.tuple2_free.len() >= TUPLE2_FREE_CAP)
+            || !try_drop_shallow_tuple2_raw(ptr)
+        {
             return false;
         }
         self.record_direct_free(TUPLE2_BYTES as u64);
-        self.tuple2_free.push_dead(ptr);
+        if !self.try_recycle_tuple2_slab_mut(ptr) {
+            self.tuple2_free.push_dead(ptr);
+        }
         telemetry.freed_objects += 1;
         telemetry.freed_bytes += TUPLE2_BYTES as u64;
         true

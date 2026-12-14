@@ -118,6 +118,11 @@ fn shallow_tuple2_fast_drop_covers_all_fallback_and_atomic_branches() -> Result<
         assert!(tel.freed_objects >= 2);
         let _ = &mut tel;
 
+        // Regression: slab-backed 2-tuples from Wave O3-A must recycle to pair_slab, never tuple2_free.
+        let slab_p = heap.alloc_tuple_pair_owned(Word::int(1), Word::int(2))?;
+        let slab_tel = heap.dec_rc_with_telemetry(slab_p)?;
+        assert_eq!(slab_tel.freed_objects, 1);
+
         assert_eq!(heap.live_objects(), 0);
     }
     Ok(())
