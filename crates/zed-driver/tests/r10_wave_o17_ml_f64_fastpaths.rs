@@ -461,5 +461,37 @@ fn wave_o17_middle_end_cryptosafe_and_error_paths() -> Res {
     )
     .unwrap_err();
     assert!(!err.to_string().is_empty());
+    // Valid Release module with intrinsics + empty ddg_ranks exercises run_unsupported_table_path
+    // leaf-inlining + O8 passes + early_opt return, plus unboxed BitAnd/Ne/range-fusion in ssa_prim.
+    let src_ok = "leaf(x: int[0..=100], y: int[0..=100]) -> bool = ((x & y) != 0) && (x >= 0 && x <= 50);\n\
+                  main() -> int = if leaf(12, 10) then 1 else 0;";
+    let mut cu_ok = compile_source_with_mode(
+        "o17_unsup_ok.zed",
+        src_ok,
+        CompileConfig::at(zed_driver::MiddleEndLevel::Off),
+        SyntaxMode::DotAssign,
+    )?;
+    if let Some(res) = cu_ok.staged.residual.as_mut()
+        && let Some(entry) = res.residual_module.entry
+    {
+        res.residual_module.intrinsics.push(zed_zir::IntrinsicTag {
+            func: entry,
+            id: zed_zir::IntrinsicId::BitPopcount,
+        });
+        res.residual_module.ddg_ranks.clear();
+    }
+    let (rep_ok, _) = zed_driver::middle_end::run_middle_end_with_certs(
+        &mut cu_ok.staged,
+        &cu_ok.interner,
+        zed_driver::MiddleEndLevel::Release,
+    )?;
+    assert!(rep_ok.applied);
+    let jit_ok = zed_driver::compile_and_run_with_mode(
+        "o17_prim_cov.zed",
+        src_ok,
+        CompileConfig::at(zed_driver::MiddleEndLevel::Release),
+        SyntaxMode::DotAssign,
+    )?;
+    assert_eq!(jit_ok.value.to_string(), "1");
     Ok(())
 }

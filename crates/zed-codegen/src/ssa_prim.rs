@@ -122,18 +122,14 @@ pub fn emit_const<M: Module>(
     out_vid: Option<ValueId>,
     out_repr: ValRepr,
 ) -> Result<SsaVal, CodegenError> {
-    let mut raw = SsaVal::Unit;
-    if let Some(cv) = fl.mctx.zir.const_val(cid).cloned() {
-        raw = match &cv {
+    let raw = if let Some(cv) = fl.mctx.zir.const_val(cid).cloned() {
+        match &cv {
             ConstVal::Unit => SsaVal::Unit,
             ConstVal::Bool(b) => SsaVal::Bool(fl.builder.ins().iconst(types::I8, i64::from(*b))),
-            ConstVal::Int(n) => {
-                if let Some(k) = n.to_i64() {
-                    SsaVal::I64(fl.builder.ins().iconst(types::I64, k))
-                } else {
-                    emit_bigint_const(fl, n)?
-                }
-            }
+            ConstVal::Int(n) => match n.to_i64() {
+                Some(k) => SsaVal::I64(fl.builder.ins().iconst(types::I64, k)),
+                None => emit_bigint_const(fl, n)?,
+            },
             ConstVal::F64(f) => SsaVal::F64(fl.builder.ins().f64const(f.get())),
             ConstVal::F32(f) => SsaVal::F32(fl.builder.ins().f32const(f.get())),
             ConstVal::Atom(sym) => {
@@ -150,12 +146,11 @@ pub fn emit_const<M: Module>(
                 Some(inline) => inline,
                 None => emit_blob_call(fl, b, fl.mctx.rt.const_bytes)?,
             },
-            ConstVal::Rat(r) => {
-                let blob = encode_rat_blob(r);
-                emit_blob_call(fl, &blob, fl.mctx.rt.const_rat)?
-            }
-        };
-    }
+            ConstVal::Rat(r) => emit_blob_call(fl, &encode_rat_blob(r), fl.mctx.rt.const_rat)?,
+        }
+    } else {
+        SsaVal::Unit
+    };
     Ok(convert_repr(&mut fl.builder, raw, out_repr))
 }
 
