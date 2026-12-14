@@ -92,7 +92,10 @@ pub(crate) fn try_emit_reassoc_min_gamma<M: Module>(
 }
 
 fn value_i64_bounds(zir: &ZirModule, vid: ValueId) -> Option<(i64, i64)> {
-    if let Some(iv) = zir.edge_fact(vid).and_then(|f| f.domain.interval.as_ref())
+    if let Some(iv) = zir
+        .edge_fact(vid)
+        .and_then(|f| f.domain.as_ref())
+        .and_then(|d| d.interval.as_ref())
         && let (Some(lo), Some(hi)) = (
             iv.lo.as_ref().and_then(zed_num::Int::to_i64),
             iv.hi.as_ref().and_then(zed_num::Int::to_i64),
@@ -324,4 +327,54 @@ pub(crate) fn try_emit_inline_flat_seed_stores<M: Module>(
     fl.builder.switch_to_block(done_blk);
     fl.builder.seal_block(done_blk);
     true
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{
+        ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, ZirType,
+    };
+
+    #[test]
+    fn no_i64_add_overflow_rejects_near_max_and_unbounded_accepts_safe_const() {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let safe = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+            IntInterval::closed(Int::from(0), Int::from(100)),
+        ));
+        let near_max = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+            IntInterval::closed(Int::from(0), Int::from(i64::MAX)),
+        ));
+        let unb = EdgeFact::typed(ZirType::Int);
+        let (_, r, ps) = b
+            .begin_function(
+                it.intern("f"),
+                &[
+                    ParamSpec::new(safe),
+                    ParamSpec::new(near_max),
+                    ParamSpec::new(unb),
+                ],
+                false,
+                sp,
+            )
+            .expect("fn");
+        let (_, c1) = b
+            .emit_const(
+                r,
+                ConstVal::Int(Int::from(1)),
+                EdgeFact::typed(ZirType::Int),
+                sp,
+            )
+            .expect("c1");
+        b.set_region_results(r, &[ps[0]]).expect("res");
+        let m = b.finish();
+        assert!(no_i64_add_overflow(&m, ps[0], c1));
+        assert!(!no_i64_add_overflow(&m, ps[1], c1));
+        assert!(!no_i64_add_overflow(&m, ps[2], c1));
+    }
 }
