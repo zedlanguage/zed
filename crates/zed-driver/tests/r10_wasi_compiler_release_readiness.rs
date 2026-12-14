@@ -19,14 +19,18 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_codegen::ffi_call::extract_elf_rpaths;
-use zed_codegen::{AotOutputMode, COMPILER_SYMBOL_DENYLIST, OptLevel, check_standalone_elf};
+use zed_codegen::{
+    AotOutputMode, COMPILER_SYMBOL_DENYLIST, OptLevel, TargetSpec as CodegenTargetSpec,
+    check_standalone_elf,
+};
 use zed_driver::{
     ALL_RELEASE_TARGET_TRIPLES, BuildConfig, BuildEnv, CompileConfig, CrossBuildConfig,
     CrossLinkerSession, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, PackageConfig,
     PortCaps, ReleaseTargetTriple, RunConfig, SyntaxMode, audit_cross_binary, build_aot,
     build_cross_target, build_cross_target_with_session, compile_source_with_mode,
     compile_workspace_file, parse_explicit_release_triple, parse_release_target_triple,
-    render_targets_report, run_cross_target_binary, run_jit, verify_differential_with_mode,
+    render_targets_report, run_cross_target_binary, run_jit, validate_release_triple_request,
+    verify_differential_with_mode,
 };
 use zed_rt::DEFAULT_STACK_LIMIT;
 
@@ -471,8 +475,34 @@ fn t05_triples_and_cross_matrix_edge_coverage() -> TestRes {
     let _ = build_cross_target_with_session(
         &session,
         &main_args_src,
-        &tmp.path().join("ma.bin"),
+        &tmp.path().join("sub/ma.bin"),
         &cfg_pr,
     )?;
+    let _ =
+        build_cross_target_with_session(&session, &unit_src, &tmp.path().join("ue.bin"), &cfg_ec)?;
+    assert!(parse_explicit_release_triple("native").is_none());
+    let env_sc = BuildEnv::for_triple(ReleaseTargetTriple::X86_64Linux).with_codegen_spec(
+        CodegenTargetSpec::freestanding_single_core(zed_codegen::strategy::TargetKind::X86_64Avx2),
+    );
+    assert!(!env_sc.target.has_threads && env_sc.target.single_core && env_sc.target.freestanding);
+    assert!(validate_release_triple_request(ReleaseTargetTriple::Wasm32Wasi, None).is_ok());
+    assert!(
+        validate_release_triple_request(ReleaseTargetTriple::Wasm32Wasi, Some("pure-zed")).is_ok()
+    );
+    assert!(
+        validate_release_triple_request(ReleaseTargetTriple::Wasm32Wasi, Some("cranelift"))
+            .is_err()
+    );
+    assert!(
+        validate_release_triple_request(ReleaseTargetTriple::Wasm32Wasi, Some("bogus")).is_err()
+    );
+    assert!(CrossLinkerSession::load_from_root(tmp.path()).is_err());
+    let bad_root = tmp.path().join("bad_root");
+    fs::create_dir_all(bad_root.join("zed/backend/link"))?;
+    fs::write(
+        bad_root.join("zed/backend/link/dispatch.zed"),
+        "main() -> int = \"bad\";\n",
+    )?;
+    assert!(CrossLinkerSession::load_from_root(&bad_root).is_err());
     Ok(())
 }

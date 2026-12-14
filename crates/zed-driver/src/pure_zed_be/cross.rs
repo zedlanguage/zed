@@ -116,9 +116,6 @@ type BoxErr = Box<dyn Error>;
 fn link_box_err(err: BoxErr) -> PureZedBeError {
     PureZedBeError::LinkFailed(err.to_string())
 }
-fn run_box_err(err: BoxErr) -> PureZedBeError {
-    PureZedBeError::RunFailed(err.to_string())
-}
 
 impl CrossLinkerSession {
     /// Discovers the repository root and compiles `zed/backend/link/dispatch.zed`.
@@ -444,7 +441,7 @@ fn execute_wasmtime_binary(
         .arg(wasm_path)
         .args(cli_args)
         .output()
-        .map_err(|e| run_box_err(Box::new(e)))?;
+        .map_err(|e| PureZedBeError::RunFailed(e.to_string()))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     Ok((stdout, stderr, out.status.code().unwrap_or(-1)))
