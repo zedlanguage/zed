@@ -13,9 +13,17 @@ use zed_resolve::{
     extract_all_imports_from_ast, format_dotted_path, hash_package_byte_entries,
     parse_strict_lowercase_hex, unescape_zed_string,
 };
+#[cfg(test)]
+use zed_span::SourceMap;
 use zed_span::{BytePos, FileId, Span};
 use zed_syntax::ast::{AstArena, DeclId};
 
+#[cfg(test)]
+use crate::pin_ops_diamond::verify_hash_scoped_lockfile_entries;
+#[cfg(test)]
+use crate::pin_workflow::{check_missing_strict_entries, record_missing_lockfile_pins};
+#[cfg(test)]
+use crate::workspace_diags::{pin_mismatch_to_doc, pin_parse_error_to_doc};
 use crate::workspace_fs::apply_non_overlapping_edits;
 use crate::{DriverError, io_err};
 
