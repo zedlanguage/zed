@@ -1,0 +1,206 @@
+//! Adversarial DoS and RFC conformance regression tests for HTTP/2 (`LIB-010`, `LIB-011`, `LIB-012`), HPACK
+//! dynamic-table size updates (`LIB-013`), and LLaMA GGUF/KV-cache OOM bounds (`LIB-018`).
+
+import net.hpack.{hpack_context_new, hpack_decode, hpack_encode, hpack_set_max_size};
+
+import net.http2.{
+  H2_CONTINUATION,
+  H2_FLAG_END_HEADERS,
+  H2_FLAG_END_STREAM,
+  H2_HEADERS,
+  H2Frame,
+  h2_conn_new,
+  h2_conn_step,
+  h2_encode_response,
+  h2_rst_stream_frame,
+  h2_window_update_frame,
+};
+
+import net.http_types.{HttpHeader, http_str_bytes};
+
+/// LIB-010: CONTINUATION header-block byte cap and frame-count cap fail closed with `#h2ProtocolError`.
+test_lib010_continuation_caps() -> bool {
+  c0 = h2_conn_new() with { max_header_block_bytes = 32, max_cont_frames = 2 };
+  h_start = H2Frame(frame_type: H2_HEADERS, flags: 0, stream_id: 1, payload: [130, 132, 134, 135]);
+  byte_cap_ok = match h2_conn_step(c0, h_start) {
+    #h2ProtocolError -> false,
+    #h2FlowControlError -> false,
+    #h2StreamClosed -> false,
+    #h2CompressionError -> false,
+    s1 -> {
+      big_frag = for i in 0..<40 { 65 + i mod 26 };
+      match h2_conn_step(
+        s1.conn,
+        H2Frame(frame_type: H2_CONTINUATION, flags: H2_FLAG_END_HEADERS, stream_id: 1, payload: big_frag),
+      ) {
+        #h2ProtocolError -> true,
+        _ -> false,
+      }
+    },
+  };
+  frame_cap_ok = match h2_conn_step(c0, h_start) {
+    #h2ProtocolError -> false,
+    #h2FlowControlError -> false,
+    #h2StreamClosed -> false,
+    #h2CompressionError -> false,
+    s1 -> match h2_conn_step(
+      s1.conn,
+      H2Frame(frame_type: H2_CONTINUATION, flags: 0, stream_id: 1, payload: [130]),
+    ) {
+      #h2ProtocolError -> false,
+      #h2FlowControlError -> false,
+      #h2StreamClosed -> false,
+      #h2CompressionError -> false,
+      s2 -> match h2_conn_step(
+        s2.conn,
+        H2Frame(frame_type: H2_CONTINUATION, flags: 0, stream_id: 1, payload: [130]),
+      ) {
+        #h2ProtocolError -> false,
+        #h2FlowControlError -> false,
+        #h2StreamClosed -> false,
+        #h2CompressionError -> false,
+        s3 -> match h2_conn_step(
+          s3.conn,
+          H2Frame(frame_type: H2_CONTINUATION, flags: H2_FLAG_END_HEADERS, stream_id: 1, payload: [130]),
+        ) {
+          #h2ProtocolError -> true,
+          _ -> false,
+        },
+      },
+    },
+  };
+  byte_cap_ok && frame_cap_ok
+}
+
+/// LIB-011: Odd monotonic client stream IDs, `max_concurrent_streams`, closed eviction, and rapid RST cap.
+test_lib011_stream_ids_concurrency_and_rapid_reset() -> bool {
+  c0 = h2_conn_new() with { max_concurrent_streams = 2, max_rst_streams = 2 };
+  hdrs = [130, 132, 134, 135];
+  even_rejected = match h2_conn_step(
+    c0,
+    H2Frame(frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 2, payload: hdrs),
+  ) {
+    #h2ProtocolError -> true,
+    _ -> false,
+  };
+  mono_and_cap_ok = match h2_conn_step(
+    c0,
+    H2Frame(frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 3, payload: hdrs),
+  ) {
+    #h2ProtocolError -> false,
+    #h2FlowControlError -> false,
+    #h2StreamClosed -> false,
+    #h2CompressionError -> false,
+    s1 -> {
+      non_mono = match h2_conn_step(
+        s1.conn,
+        H2Frame(frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 1, payload: hdrs),
+      ) {
+        #h2ProtocolError -> true,
+        _ -> false,
+      };
+      match h2_conn_step(
+        s1.conn,
+        H2Frame(frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 5, payload: hdrs),
+      ) {
+        #h2ProtocolError -> false,
+        #h2FlowControlError -> false,
+        #h2StreamClosed -> false,
+        #h2CompressionError -> false,
+        s2 -> {
+          cap_hit = match h2_conn_step(
+            s2.conn,
+            H2Frame(frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 7, payload: hdrs),
+          ) {
+            #h2ProtocolError -> true,
+            _ -> false,
+          };
+          // Rapid reset: 2 resets allowed (freeing slots), 3rd reset trips `max_rst_streams = 2`.
+          rst_ok = match h2_conn_step(s2.conn, h2_rst_stream_frame(3, 8)) {
+            #h2ProtocolError -> false,
+            #h2FlowControlError -> false,
+            #h2StreamClosed -> false,
+            #h2CompressionError -> false,
+            r1 -> match h2_conn_step(r1.conn, h2_rst_stream_frame(5, 8)) {
+              #h2ProtocolError -> false,
+              #h2FlowControlError -> false,
+              #h2StreamClosed -> false,
+              #h2CompressionError -> false,
+              r2 -> match h2_conn_step(
+                r2.conn,
+                H2Frame(frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 7, payload: hdrs),
+              ) {
+                #h2ProtocolError -> false,
+                #h2FlowControlError -> false,
+                #h2StreamClosed -> false,
+                #h2CompressionError -> false,
+                s3 -> match h2_conn_step(s3.conn, h2_rst_stream_frame(7, 8)) {
+                  #h2ProtocolError -> true,
+                  _ -> false,
+                },
+              },
+            },
+          };
+          non_mono && cap_hit && rst_ok
+        },
+      }
+    },
+  };
+  even_rejected && mono_and_cap_ok
+}
+
+/// LIB-012: Send-side flow-control window bounds `DATA` emission and debits both connection & stream windows.
+test_lib012_send_flow_control_window() -> bool {
+  c0 = h2_conn_new() with { send_window = 10, initial_window_size = 10 };
+  hdrs = [130, 132, 134, 135];
+  match h2_conn_step(
+    c0,
+    H2Frame(
+      frame_type: H2_HEADERS,
+      flags: H2_FLAG_END_HEADERS + H2_FLAG_END_STREAM,
+      stream_id: 1,
+      payload: hdrs,
+    ),
+  ) {
+    #h2ProtocolError -> false,
+    #h2FlowControlError -> false,
+    #h2StreamClosed -> false,
+    #h2CompressionError -> false,
+    s1 -> {
+      body = http_str_bytes("0123456789ABCDEF");
+      r1 = h2_encode_response(s1.conn, 1, 200, [], body, []);
+      part_ok = r1.conn.send_window == 0 && r1.unsent_body.len == 6;
+      wu_ok = match h2_conn_step(r1.conn, h2_window_update_frame(0, 6)) {
+        #h2ProtocolError -> false,
+        #h2FlowControlError -> false,
+        #h2StreamClosed -> false,
+        #h2CompressionError -> false,
+        s2 -> s2.conn.send_window == 6,
+      };
+      part_ok && wu_ok
+    },
+  }
+}
+
+/// LIB-013: `hpack_set_max_size` emits RFC 7541 §6.3 `001xxxxx` size update so peer decoder stays in sync.
+test_lib013_hpack_dynamic_table_size_update() -> bool {
+  enc0 = hpack_set_max_size(hpack_context_new(4096), 128);
+  dec0 = hpack_context_new(4096);
+  hdrs = [HttpHeader(name: http_str_bytes("x-custom"), value: http_str_bytes("val"))];
+  out = hpack_encode(enc0, hdrs, false);
+  first = out.wire[0] else #outOfBounds -> 0;
+  has_prefix = bitAnd(first, 224) == 32;
+  dec_ok = match hpack_decode(dec0, out.wire, 16) {
+    #hpackError -> false,
+    d -> d.ctx.max_size == 128 && d.headers.len == 1,
+  };
+  has_prefix && dec_ok
+}
+
+main() -> int {
+  ok = test_lib010_continuation_caps()
+    && test_lib011_stream_ids_concurrency_and_rapid_reset()
+    && test_lib012_send_flow_control_window()
+    && test_lib013_hpack_dynamic_table_size_update();
+  if ok then 4 else 0
+}

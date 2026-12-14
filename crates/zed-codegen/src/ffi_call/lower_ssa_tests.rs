@@ -283,3 +283,51 @@ fn cranelift_jit_and_aot_lower_direct_isolated_zero_and_multi_result_stubs() -> 
     assert!(emit_module_object(&bad_desc_zir, &rc, None, Some(&names), &aot_cfg).is_err());
     Ok(())
 }
+
+#[test]
+fn cg02_foreign_result_stays_boxed_word_for_failure_atom_propagation() -> TestRes {
+    use crate::abi_map::ValRepr;
+    use crate::proof_opts::analyze_module_opts;
+    use zed_rt::{DEFAULT_STACK_LIMIT, RtContext, Word};
+    use zed_zir::ApplyTarget;
+
+    let mut names = Interner::new();
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let i_fact = EdgeFact::typed(ZirType::Int);
+
+    let (f_ext, r_ext, p_ext) = b.begin_function(
+        names.intern("ext_fail"),
+        &[ParamSpec::new(i_fact.clone())],
+        true,
+        sp,
+    )?;
+    b.set_region_results(r_ext, &[p_ext[0]])?;
+
+    let (f_main, r_main, _) = b.begin_function(names.intern("main"), &[], true, sp)?;
+    let (_, c9) = b.emit_const(r_main, ConstVal::Int(Int::from(9)), i_fact.clone(), sp)?;
+    let (_, call_outs) = b.emit_apply(r_main, ApplyTarget::Direct(f_ext), &[c9], &[i_fact], sp)?;
+    b.set_region_results(r_main, &[call_outs[0]])?;
+    b.set_entry(f_main);
+
+    let mut zir = b.finish();
+    let mut imp = sample_import("/nonexistent/cg02_missing.so", "missing_sym");
+    imp.func = f_ext;
+    imp.lost_atom = 77;
+    zir.foreign_imports = vec![imp];
+
+    let rc = plan_module_rc(&zir)?;
+    let opt = analyze_module_opts(&zir, &rc, true);
+    assert_eq!(opt.repr(p_ext[0]), ValRepr::BoxedWord);
+    assert_eq!(opt.repr(call_outs[0]), ValRepr::BoxedWord);
+
+    let jit = JitModule::compile(&zir, &rc, JitConfig::default())?;
+    let mut rt = RtContext::new(DEFAULT_STACK_LIMIT);
+    let res = jit.call_entry(&mut rt)?;
+    assert_eq!(
+        res,
+        Word::atom(77),
+        "failed @foreign call must propagate #lost atom, never bit-cast to scalar int"
+    );
+    Ok(())
+}

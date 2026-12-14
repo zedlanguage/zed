@@ -68,11 +68,31 @@ rope_apply(vec: [f64], n_heads: int[1..], head_dim: int[2..], pos: int[0..], the
 /// Flat arena KV-cache storing per-layer keys and values of shape `[n_layers, max_seq, kv_dim]`.
 struct KvCache { n_layers: int[1..], max_seq: int[1..], kv_dim: int[1..], k_data: [f64], v_data: [f64] }
 
-/// Allocates a zero-initialized [KvCache] for [n_layers], [max_seq], and [kv_dim].
+/// Maximum supported LLaMA context length (guards against OOM DoS on crafted GGUF headers).
+LLAMA_MAX_CONTEXT_LEN = 131072;
+
+/// Maximum total `f64` elements per K or V cache buffer (`67_108_864` = 512 MiB per tensor).
+LLAMA_MAX_KV_ELEMENTS = 67108864;
+
+/// Returns `true` iff `(n_layers, max_seq, kv_dim)` fits within safe KV-cache bounds without overflow.
+kv_cache_dims_ok(n_layers: int, max_seq: int, kv_dim: int) -> bool = n_layers >= 1
+  && max_seq >= 1
+  && max_seq <= LLAMA_MAX_CONTEXT_LEN
+  && kv_dim >= 1
+  && n_layers <= LLAMA_MAX_KV_ELEMENTS div kv_dim
+  && max_seq <= LLAMA_MAX_KV_ELEMENTS div (n_layers * kv_dim);
+
+/// Allocates a zero-initialized [KvCache] for [n_layers], [max_seq], and [kv_dim] (empty if out of bounds).
 kv_cache_init(n_layers: int[1..], max_seq: int[1..], kv_dim: int[1..]) -> KvCache {
-  total = n_layers * max_seq * kv_dim;
-  sz = if total < 0 then 0 else total;
+  sz = if kv_cache_dims_ok(n_layers, max_seq, kv_dim) then n_layers * max_seq * kv_dim else 0;
   KvCache(n_layers:, max_seq:, kv_dim:, k_data: fill_f64(sz, 0.0), v_data: fill_f64(sz, 0.0))
+}
+
+/// Checked KV-cache allocator returning `#kvCacheTooLarge` instead of OOMing on oversized dimensions.
+kv_cache_init_checked(n_layers: int[1..], max_seq: int[1..], kv_dim: int[1..]) -> KvCache | #kvCacheTooLarge {
+  if !kv_cache_dims_ok(n_layers, max_seq, kv_dim) { #kvCacheTooLarge } else {
+    kv_cache_init(n_layers, max_seq, kv_dim)
+  }
 }
 
 /// Writes key vector [k] and value vector [v] into [cache] at `(layer, pos)` using `RC=1` in-place updates.
