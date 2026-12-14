@@ -667,7 +667,7 @@ fn disassemble_with_llvm_mc(words: &[u32]) -> Result<Vec<String>, Box<dyn Error>
     Ok(String::from_utf8(out.stdout)?
         .lines()
         .map(|l| l.trim().to_owned())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.starts_with('.'))
         .collect())
 }
 
