@@ -166,7 +166,14 @@ extract_type_meta(arena: AstArena, it: StringInterner, tid: TypeId) -> StaticTyp
     #range(tr) -> {
       (lok, lo_v) = eval_opt_int_expr(arena, it, tr.low);
       (hok, hi_v) = eval_opt_int_expr(arena, it, tr.high);
-      if !lok || !hok { base_meta } else {
+      if lok && !hok {
+        base_meta with {
+          has_range = true,
+          range_lo = lo_v,
+          range_hi = 9223372036854775807,
+          range_incl = true,
+        }
+      } else if !lok || !hok { base_meta } else {
         incl = match tr.kind { #below -> false, _ -> true };
         empty_r = if incl then lo_v > hi_v else lo_v >= hi_v;
         if empty_r { err_check("E_INVALID_RANGE: empty integer range bound") } else {
@@ -202,6 +209,16 @@ extract_type_meta(arena: AstArena, it: StringInterner, tid: TypeId) -> StaticTyp
                           e2,
                         )
                       }
+                    } else if lok {
+                      (
+                        m2 with {
+                          has_range = true,
+                          range_lo = lo_v,
+                          range_hi = 9223372036854775807,
+                          range_incl = true,
+                        },
+                        e2,
+                      )
                     } else { (m2, e2) }
                   },
                   #measure(bm) -> match bm.constraint {
@@ -466,25 +483,3 @@ collect_fn_facet_info(
 
 /// Returns `true` if taint facet [t] represents tainted/untrusted data (not empty and not `"clean"`).
 is_tainted(t: Utf8String) -> bool = t != "" && t != "clean";
-
-/// Returns `true` if block expression [eid] is a block containing a `.x = ...` statement.
-is_unbound_exposed_block(arena: AstArena, eid: ExprId) -> bool = match arena_expr(arena, eid) {
-  #block(blk) -> loop i {
-    initial .hit = false;
-    while i < blk.stmts.len && !hit;
-    if arena_is_stmt_exposed(arena, gi(blk.stmts, i, -1)) {
-      hit' = true;
-    };
-  }.hit,
-  _ -> false,
-};
-
-/// Returns `true` if [eid] is a control-flow expression (`#if`/`#match`/`#loop`/`#for`/`#block`).
-is_ctrl_flow_expr(arena: AstArena, eid: ExprId) -> bool = match arena_expr(arena, eid) {
-  #if(_) -> true,
-  #match(_) -> true,
-  #loop(_) -> true,
-  #for(_) -> true,
-  #block(_) -> true,
-  _ -> false,
-};

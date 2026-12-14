@@ -20,6 +20,8 @@ import stage1_driver.lower_box.{emit_fn_params_box};
 
 import stage1_driver.lower_call.{emit_fn_return};
 
+import stage1_driver.lower_compat.{topo_order_loop_body_stmts};
+
 import stage1_driver.lower_closure.{
   emit_closure_params_box,
   emit_closure_return_em,
@@ -124,7 +126,7 @@ local step_eval_compound(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) ->
   },
   #block(blk) -> {
     bf = BlockStepFrame(
-      stmts: blk.stmts,
+      stmts: if m.st.in_loop then topo_order_loop_body_stmts(ro.arena, ro.it, blk.stmts) else blk.stmts,
       idx: 0,
       exposed: Map(),
       exp_types: Map(),
@@ -209,10 +211,18 @@ local step_eval(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) -> Machine
   | CompileErr = match arena_expr(ro.arena, eid) {
   #none -> err_lower("invalid expression handle"),
   #error -> err_parse("malformed expression"),
-  #int(sym) -> {
-    val = parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) else #badInt -> 0;
-    (b1, v) = irb_const_i64(m.st.b, val);
-    m with { st = m.st with { b = b1, consts = m.st.consts.set(v, val) }, vals = m.vals.push(#val(v, #int)) }
+  #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) {
+    #badInt -> {
+      (b1, v) = irb_const_i64(m.st.b, 0);
+      m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(v, #int)) }
+    },
+    val -> {
+      (b1, v) = irb_const_i64(m.st.b, val);
+      m with {
+        st = m.st with { b = b1, consts = m.st.consts.set(v, val) },
+        vals = m.vals.push(#val(v, #int)),
+      }
+    },
   },
   #float(sym) -> match parse_f64_lit_bits(interner_resolve_or_empty(ro.it, sym)) {
     #badFloat -> err_parse("malformed float literal"),
@@ -327,7 +337,6 @@ local step_machine(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Comp
 };
 
 /// Lowered function or closure body output keeping `IrFunc`, `ExtPool`, `RodataPool`, and nested closures
-/// structurally separated.
 struct LowerBodyOut { irf: IrFunc, exts: ExtPool, rd: RodataPool, closures: [PendingClosure] }
 
 /// Runs the iterative lowering machine on [body_eid] and returns [LowerBodyOut].
@@ -464,7 +473,6 @@ lower_closure_to_ir_full(
 }
 
 /// Lowers one complete top-level function or method described by [sig] iteratively into a validation-ready
-/// `IrFunc`, threading lazy external runtime symbols [exts] and `.rodata` string pool [rodata].
 lower_fn_to_ir_full(
   arena: AstArena,
   it: StringInterner,

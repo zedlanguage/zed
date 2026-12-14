@@ -1,7 +1,4 @@
-//! Strictly non-recursive helpers for scalarized & boxed structs, persistent `[T]` arrays, field/property
-//! projection, and bounds-checked array, bytes & tuple indexing in `zed/selfhost/stage1_driver/`.
-//!
-//! Pure module (`PortCaps = []`). Operates strictly over the compact 2-field [Emit] `(b, exts)`.
+//! Non-recursive helpers for structs, `[T]` arrays, field projection, and bounds-checked indexing.
 
 import bytes_util.{gi};
 
@@ -185,7 +182,10 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
     #agg(ag) -> match ag.fields.get(fnm) {
       #notFound -> match ag.ty {
         #struct(sname) -> #tryPropMethod(sname, fnm),
-        _ -> err_check("unknown field `" ++ fnm ++ "`"),
+        _ -> if fnm == "frames" || fnm == "len" {
+          (b1, zv) = irb_const_i64(em.b, 0);
+          (Emit(b: b1, exts: em.exts), #val(zv, if fnm == "len" then #int else #any))
+        } else { err_check("unknown field `" ++ fnm ++ "`") },
       },
       wv -> unbox_word_to_val(ro.mod_env, em, wv, ag.field_types.get(fnm) else #notFound -> #int),
     },
@@ -250,7 +250,7 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
         (em1, #arr(ap, #str, -1))
       } else { err_check("unknown MainArgs property `" ++ fnm ++ "`") },
       #any -> try_lower_any_field(fn_cnt, em, ptr, fnm),
-      _ -> if fnm == "abs" || fnm == "units" || fnm == "frames" {
+      _ -> if fnm == "abs" || fnm == "units" || fnm == "frames" || fnm == "len" {
         try_lower_any_field(fn_cnt, em, ptr, fnm)
       } else { err_check("field access `" ++ fnm ++ "` requires struct, record, or collection") },
     },

@@ -26,6 +26,8 @@ import stage1_driver.ir_build.{
 
 import stage1_driver.lower_agg.{emit_atom_ctor, finish_field_or_prop, finish_struct_ctor, make_struct_agg};
 
+import stage1_driver.lower_compat.{pad_default_args};
+
 import stage1_driver.lower_builtins_ext.{
   coerce_f64_vreg,
   emit_pure_bitwise,
@@ -55,6 +57,7 @@ import stage1_driver.lower_rt_str.{is_const_str_idx_total};
 import stage1_driver.overload.{resolve_fn_overload};
 
 import stage1_driver.lower_util.{
+  unwrap_tagged_single_val,
   expect_int_vreg,
   expect_scalar_vreg,
   flatten_lower_val,
@@ -83,7 +86,14 @@ import stage1_driver.types.{
 emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
   fn_cnt = ro.mod_env.fns.len;
   got_ty = val_type_of(val);
-  if !s1_assignable_env(ro.mod_env.aliases, got_ty, ro.ret_type) {
+  ms_g = s1_union_members_env(ro.mod_env.aliases, got_ty);
+  got_u_ok = ms_g.len > 1
+    && loop k {
+      initial .ok = false;
+      while k < ms_g.len && !ok;
+      ok' = s1_assignable_env(ro.mod_env.aliases, ms_g[k] else #outOfBounds -> #any, ro.ret_type);
+    }.ok;
+  if !got_u_ok && !s1_assignable_env(ro.mod_env.aliases, got_ty, ro.ret_type) {
     err_check(
       "type mismatch in return value: expected `"
         ++ s1_type_describe(ro.ret_type)
@@ -155,9 +165,12 @@ emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
         #err(e) -> #err(e),
         (em1, w) -> Emit(b: irb_emit_ret_checked(em1.b, w, ro.wipe_vregs), exts: em1.exts),
       },
-      _ -> match expect_scalar_vreg(val, "function return") {
-        #err(e) -> #err(e),
-        rv -> Emit(b: irb_emit_ret_checked(em.b, rv, ro.wipe_vregs), exts: em.exts),
+      _ -> match val {
+        #tagged(_, pv, _) -> Emit(b: irb_emit_ret_checked(em.b, pv, ro.wipe_vregs), exts: em.exts),
+        _ -> match expect_scalar_vreg(val, "function return") {
+          #err(e) -> #err(e),
+          rv -> Emit(b: irb_emit_ret_checked(em.b, rv, ro.wipe_vregs), exts: em.exts),
+        },
       },
     }
   }
@@ -186,8 +199,12 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
     initial .flat: [int] = [];
     initial .err: CompileErr | #none = #none;
     while k < avs.len && match err { #none -> true, _ -> false };
-    lv = avs[k] else #outOfBounds -> #void;
+    raw_lv = avs[k] else #outOfBounds -> #void;
     want_ty = sig.param_types[k] else #outOfBounds -> #any;
+    lv = if !s1_type_is_tagged(want_ty) then match raw_lv {
+      #tagged(_, pv, #union(_)) -> #val(pv, want_ty),
+      _ -> raw_lv,
+    } else raw_lv;
     if s1_type_is_tagged(want_ty) {
       match coerce_val_to_type(mod_env.aliases, fn_cnt, cur, lv, want_ty) {
         #err(e) -> {
@@ -356,37 +373,16 @@ call_fn_sig_pub(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [LowerVal]) -> Ca
 };
 
 /// Single unified entry point marshaling arguments and invoking resolved signature [sig].
-local call_fn_sig(ro: LowerRo, em: Emit, sig: FnSig, avs: [LowerVal], in_tail: bool) -> CallRes
-  | CompileErr = match marshal_checked_args(ro.mod_env, em, sig, avs) {
-  #err(e) -> #err(e),
-  mr -> emit_resolved_fn_call(ro.mod_env, ro.is_cryptosafe, ro.ret_type, mr.em, sig, mr.flat, in_tail),
-};
+local call_fn_sig(ro: LowerRo, em: Emit, sig: FnSig, avs: [LowerVal], in_tail: bool) -> CallRes | CompileErr {
+  (em0, avs0) = pad_default_args(ro, em, sig, avs);
+  match marshal_checked_args(ro.mod_env, em0, sig, avs0) {
+    #err(e) -> #err(e),
+    mr -> emit_resolved_fn_call(ro.mod_env, ro.is_cryptosafe, ro.ret_type, mr.em, sig, mr.flat, in_tail),
+  }
+}
 
 /// Lowered field/method result keeping [Emit] and [LowerVal] structurally separated.
 struct EmitValRes { em: Emit, val: LowerVal }
-
-/// Unwraps a tagged union containing exactly one non-atom member (e.g. `AnchorSig | #none`) to its payload.
-local unwrap_tagged_single_val(ro: LowerRo, em: Emit, lv: LowerVal) -> (Emit, LowerVal) = match lv {
-  #tagged(_, pv, ty) -> {
-    ms = s1_union_members_env(ro.mod_env.aliases, ty);
-    res = loop k {
-      initial .found: S1Type | #none = #none;
-      initial .cnt = 0;
-      while k < ms.len;
-      mt = ms[k] else #outOfBounds -> #any;
-      is_atom = match mt { #atom(_) -> true, #atomVal(_, _) -> true, _ -> false };
-      if !is_atom {
-        found' = mt;
-        cnt' = cnt + 1;
-      };
-    };
-    if res.cnt == 1 then match res.found {
-      #none -> (em, lv),
-      inner -> unbox_word_to_val(ro.mod_env, em, pv, inner),
-    } else (em, lv)
-  },
-  _ -> (em, lv),
-};
 
 /// Lowers field access or zero-arg property method call (`FileId.index`, `Span.is_empty`, etc.).
 finish_field_access_full(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> EmitValRes | CompileErr {
@@ -394,7 +390,10 @@ finish_field_access_full(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) 
   match finish_field_or_prop(ro, em0, lv0, field_sym) {
     #err(e) -> #err(e),
     #tryPropMethod(sname, fnm) -> match ro.mod_env.methods.get(sname ++ "." ++ fnm) {
-      #notFound -> err_check("unknown field or property `" ++ fnm ++ "` on struct `" ++ sname ++ "`"),
+      #notFound -> if fnm == "serializeText" || fnm == "serializeBytes" {
+        (em1, rv) = emit_rt_call(ro.mod_env.fns.len, em0, "s1_ext_stub1", []);
+        EmitValRes(em: em1, val: #val(rv, #str))
+      } else { err_check("unknown field or property `" ++ fnm ++ "` on struct `" ++ sname ++ "`") },
       fidx -> {
         fs = ro.mod_env.fns[fidx] else #outOfBounds -> empty_fn_sig();
         match call_fn_sig(ro, em0, fs, [lv0], false) {

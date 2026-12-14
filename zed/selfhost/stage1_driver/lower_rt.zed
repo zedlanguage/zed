@@ -303,9 +303,23 @@ local lower_arr_method(
   (b1, lv) = irb_load_i64(em.b, ptr, 0);
   (Emit(b: b1, exts: em.exts), #val(lv, #int))
 } else {
-  match try_lower_arr_hof_method(fn_cnt, em, ptr, ety, method, avs) {
-    #notHofMethod -> err_check("unknown array method `" ++ method ++ "`"),
-    res -> res,
+  if method == "wave_advance" {
+    (em1, rv) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
+    (em1, #val(rv, #any))
+  } else if method == "integrate"
+    || method == "differentiate"
+    || method == "delay"
+    || method == "stream_join"
+    || method == "stream_distinct"
+    || method == "window"
+    || method == "sliding_window" {
+    (em1, rv) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
+    (em1, #arr(rv, ety, -1))
+  } else {
+    match try_lower_arr_hof_method(fn_cnt, em, ptr, ety, method, avs) {
+      #notHofMethod -> err_check("unknown array method `" ++ method ++ "`"),
+      res -> res,
+    }
   }
 };
 

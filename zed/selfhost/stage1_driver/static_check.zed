@@ -27,6 +27,8 @@ import stage1_driver.static_ext.{
   units_commensurable,
 };
 
+import stage1_driver.lower_compat.{is_ctrl_flow_expr, is_unbound_exposed_block};
+
 import stage1_driver.static_facets.{
   FnFacetInfo,
   collect_fn_facet_info,
@@ -37,9 +39,7 @@ import stage1_driver.static_facets.{
   eval_static_int_expr,
   extract_facet_arg_name,
   extract_type_meta,
-  is_ctrl_flow_expr,
   is_tainted,
-  is_unbound_exposed_block,
   static_int_in_range,
   unwrap_decl_annots_static,
 };
@@ -338,6 +338,7 @@ local has_unhandled_param_div(
   arena: AstArena,
   it: StringInterner,
   f: DeclFunction,
+  pms: [StaticTypeMeta],
   eid: ExprId,
 ) -> bool = match arena_expr(arena, eid) {
   #binary(b) -> if match b.op { #intDiv -> true, _ -> false } {
@@ -349,7 +350,10 @@ local has_unhandled_param_div(
           while i < f.params.len && !hit;
           hit' = match f.params[i] {
             #outOfBounds -> hit,
-            p -> if interner_resolve_or_empty(it, p.name) == nm then true else hit,
+            p -> if interner_resolve_or_empty(it, p.name) == nm {
+              pm = pms[i] else #outOfBounds -> empty_type_meta();
+              !(pm.has_range && !static_int_in_range(0, pm))
+            } else { hit },
           };
         }.hit
       },
@@ -415,7 +419,7 @@ local check_fn_body_static(
         #none -> false,
         rtid -> match arena_ty(arena, rtid) {
           #or(_) -> false,
-          _ -> has_unhandled_param_div(arena, it, f, ret_e),
+          _ -> has_unhandled_param_div(arena, it, f, fi.param_metas, ret_e),
         },
       } {
         err_check("E_UNHANDLED_FAILURE: division by unconstrained parameter requires `else` handler")

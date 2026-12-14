@@ -155,6 +155,9 @@ check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok |
           #struct(_) -> cov_has(cov.fl, 32),
           #record(_) -> cov_has(cov.fl, 32),
           #int -> cov.int_cov >= 3 || cov_has(cov.fl, 64) || cov.atoms.contains("divByZero"),
+          #str -> cov_has(cov.fl, 64),
+          #f64 -> cov_has(cov.fl, 64),
+          #bytes -> cov_has(cov.fl, 64),
           #any -> cov.atoms.len > 0 || cov_has(cov.fl, 16) || cov_has(cov.fl, 32) || cov_has(cov.fl, 64),
           _ -> false,
         };
@@ -409,6 +412,32 @@ local step_bind_task(
       s' = s.push(BindTask(scrut: flv, pid: spid, covered: Set()));
     }.s;
     BindStepRes(em: em1, env: env1, tasks: stk1)
+  },
+  #record(rfs) -> {
+    pv_opt = match task.scrut { #tagged(_tv, pv, _) -> pv, #boxed(pv, _) -> pv, #val(pv, _) -> pv, _ -> -1 };
+    fres = loop k {
+      initial .cur = em;
+      initial .env2 = e;
+      initial .stk = rest;
+      while k < rfs.len;
+      (ncur, nenv, nstk) = match rfs[k] {
+        #outOfBounds -> (cur, env2, stk),
+        pf -> {
+          (em1, sub_lv) = if pv_opt >= 0 {
+            (b1, wk) = irb_load_i64(cur.b, pv_opt, k * 8);
+            (Emit(b: b1, exts: cur.exts), #val(wk, #any))
+          } else { (cur, #val(0, #any)) };
+          match pf.pat {
+            #none -> (em1, env2.set(interner_resolve_or_empty(ro.it, pf.name), sub_lv), stk),
+            spid -> (em1, env2, stk.push(BindTask(scrut: sub_lv, pid: spid, covered: Set()))),
+          }
+        },
+      };
+      cur' = ncur;
+      env2' = nenv;
+      stk' = nstk;
+    };
+    BindStepRes(em: fres.cur, env: fres.env2, tasks: fres.stk)
   },
   _ -> BindStepRes(em:, env: e, tasks: rest),
 };

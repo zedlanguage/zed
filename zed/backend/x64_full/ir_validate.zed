@@ -280,9 +280,9 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
     is_cm = ir_is_call(op);
     em = if op == IR_STORE_I64 { e2.push(gi(fn.a1, i, 0)) } else if op == IR_LOAD_I64 {
       e2.push(n)
-    } else if is_cm { e2.push(i).push(n) } else { e2 };
+    } else if is_cm { e2.push(i) } else { e2 };
     dm = if op == IR_STORE_I64 { d2.push(n) } else if op == IR_LOAD_I64 { d2.push(i) } else if is_cm {
-      d2.push(n).push(i)
+      d2.push(n)
     } else { d2 };
     is_phi = op == IR_JMP;
     ln = if is_phi || pv && ir_uses_call_args(op) then gi(fn.a2, i, 0) else 0;

@@ -16,6 +16,7 @@ import syntax.ast.gen.{primed_base_of};
 import syntax.ast.ids.{StmtId, TypeId};
 
 import stage1_driver.ir_build.{
+  irb_const_i64,
   irb_emit_br_placeholder,
   irb_emit_jmp_placeholder,
   irb_load_i64,
@@ -47,6 +48,8 @@ import stage1_driver.lower_loop_util.{
   concat_vregs,
   emit_until_split,
 };
+
+import stage1_driver.lower_compat.{collect_body_exposed_locals};
 
 import stage1_driver.lower_util.{expect_bool_vreg, extract_init_target_info, flatten_lower_val, pop_val};
 
@@ -124,7 +127,9 @@ local open_loop_header(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine |
   }.yes;
   if false { err_check("cannot mix `initial .x` or `.x'` with bare return expression in loop") } else {
     flat_inits = flatten_all_vals(lif.init_vals);
-    track_prev = match lif.tail { #none -> false, _ -> true };
+    body_tail = if _has_exp then lif.tail else #none;
+    exit_tail = if _has_exp then #none else lif.tail;
+    track_prev = match exit_tail { #none -> false, _ -> true };
     (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);
     (b2, hdr_blk) = irb_open_block(b1);
     (b3a, hdr_vs) = alloc_block_params_like(b2, flat_inits);
@@ -151,7 +156,8 @@ local open_loop_header(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine |
       prev_hdr_vs:,
       while_br: -1,
       has_step: lif.has_step,
-      tail: lif.tail,
+      body_tail:,
+      tail: exit_tail,
       in_tail: lif.in_tail,
     );
     hdr_st = LowerSt(
@@ -180,7 +186,7 @@ local open_loop_header(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine |
           exp_names: [],
           exp_slots: [],
           exp_slot_types: [],
-          tail: #none,
+          tail: body_tail,
           in_tail: false,
         );
         m with { st = hdr_st, frames = m.frames.push(#loopBodyDone(lbf)).push(#blockStep(bf)) }
@@ -192,13 +198,34 @@ local open_loop_header(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine |
 
 /// Advances `#loopInit` (evaluating `initial` statements or opening `header_blk`).
 local step_loop_init_frame(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine | CompileErr = if lif.idx
-  >= lif.parts.init_stmts.len { open_loop_header(ro, m, lif) } else {
+  >= lif.parts.init_stmts.len {
+  ex_locs = collect_body_exposed_locals(ro.arena, ro.it, lif.parts.body_stmts, lif.tail, lif.names);
+  if ex_locs.len == 0 { open_loop_header(ro, m, lif) } else {
+    app = loop k {
+      initial .cb = m.st.b;
+      initial .ns = lif.names;
+      initial .vs = lif.init_vals;
+      initial .efs = lif.exposed_flags;
+      while k < ex_locs.len;
+      (b1, zv) = irb_const_i64(cb, 0);
+      cb' = b1;
+      ns' = ns.push(ex_locs[k] else #outOfBounds -> "");
+      vs' = vs.push(#val(zv, #any));
+      efs' = efs.push(match lif.tail { #none -> true, _ -> false });
+    };
+    open_loop_header(
+      ro,
+      m with { st = m.st with { b = app.cb } },
+      lif with { names = app.ns, init_vals = app.vs, exposed_flags = app.efs },
+    )
+  }
+} else {
   sid = gi(lif.parts.init_stmts, lif.idx, -1);
   nxt = lif with { idx = lif.idx + 1 };
   match arena_stmt(ro.arena, sid) {
     #initial(si_node) -> match extract_init_target_info(ro.it, si_node.target) {
       #err(e) -> #err(e),
-      (tnames, ty_opt) -> {
+      (tnames, ty_opt) -> if tnames.len == 0 { m with { frames = m.frames.push(#loopInit(nxt)) } } else {
         exp_syms = arena_stmt_exposed_names(ro.arena, sid);
         exp_set = loop k {
           initial .s: Set(Utf8String) = Set();
@@ -257,14 +284,14 @@ local check_init_type(ro: LowerRo, st: LowerSt, _nm: Utf8String, ty_opt: TypeId 
 local step_loop_body_done(ro: LowerRo, m: Machine, lbf: LoopBodyFrame) -> Machine
   | CompileErr = match pop_val(m) {
   #err(e) -> #err(e),
-  (vs, _bv) -> {
+  (vs, _bv) -> if m.st.terminated {
+    match close_loop_exit_block(ro, lbf, m.st.b, -1, lbf.hdr_vs, m.st) {
+      #err(e) -> #err(e),
+      (ex_st, ag) -> finish_loop_tail(lbf, ex_st, ag, m.frames, vs),
+    }
+  } else {
     (st_nx, next_vs) = build_next_loop_vregs(m.st, lbf.names, lbf.shapes, lbf.hdr_vs, lbf.has_step);
-    if st_nx.terminated {
-      match close_loop_exit_block(ro, lbf, st_nx.b, -1, next_vs, st_nx) {
-        #err(e) -> #err(e),
-        (ex_st, ag) -> finish_loop_tail(lbf, ex_st, ag, m.frames, vs),
-      }
-    } else {
+    if false { m } else {
       match lbf.parts.until_cond {
         #none -> {
           (b1, bj) = irb_emit_jmp_placeholder(st_nx.b);
@@ -422,7 +449,7 @@ step_loop_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Compil
           exp_names: [],
           exp_slots: [],
           exp_slot_types: [],
-          tail: #none,
+          tail: lbf.body_tail,
           in_tail: false,
         );
         m with {

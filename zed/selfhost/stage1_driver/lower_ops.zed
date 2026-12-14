@@ -189,7 +189,9 @@ local step_bin_arith(
             fv = match op { #add -> cl + c_rhs, #sub -> cl - c_rhs, #mul -> cl * c_rhs, _ -> 0 };
             m.st.consts.set(out, fv)
           } else { m.st.consts };
-          m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, #int)) }
+          rty = if match lower_val_type(lhs_lv) { #any -> true, _ -> false }
+            && match lower_val_type(rv) { #any -> true, _ -> false } then #any else #int;
+          m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, rty)) }
         }
       },
     },
@@ -301,13 +303,20 @@ local step_bin_cmp(
       _ -> err_check("type mismatch in equality comparison"),
     }
   } else if is_eq
-    && match lhs_lv {
+    && (match lhs_lv {
       #agg(_) -> true,
       #boxed(_, _) -> true,
       #val(_, #map(_, _)) -> true,
       #val(_, #set(_)) -> true,
       _ -> false,
-    } {
+    }
+      || match rv {
+        #agg(_) -> true,
+        #boxed(_, _) -> true,
+        #val(_, #map(_, _)) -> true,
+        #val(_, #set(_)) -> true,
+        _ -> false,
+      }) {
     em0 = Emit(b: m.st.b, exts: m.st.exts);
     match box_val_to_word(ro.mod_env.fns.len, em0, lhs_lv) {
       #err(e) -> #err(e),

@@ -123,6 +123,7 @@ local resolve_named_ty(
   || nm == "InvertibilityTier"
   || nm == "IntervalSet"
   || nm == "ZSet"
+  || nm == "Stream"
   || nm == "Interval"
   || nm == "Tensor"
   || nm == "Complex"
@@ -182,6 +183,7 @@ local step_res_tid(
     } else {
       match resolve_named_ty(nm, struct_names, aliases, alias_names) {
         #unknownType(u) -> #unknownType(u),
+        #alias(anm) -> match aliases.get(anm) { #notFound -> (fs, vs.push(#any)), t -> (fs, vs.push(t)) },
         t -> (fs, vs.push(t)),
       }
     }
@@ -212,7 +214,10 @@ local step_res_tid(
     }.out;
     (fs, vs.push(#record(names)))
   },
-  #arrow(ta) -> {
+  #arrow(ta) -> if ta.partial && ta.params.len == 1 {
+    kty = match ta.params[0] { #outOfBounds -> ta.ret, ap -> ap.ty };
+    (fs.push(#mkMap).push(#res(ta.ret)).push(#res(kty)), vs)
+  } else {
     tids = loop k {
       initial .out: [TypeId] = [];
       while k < ta.params.len;

@@ -15,6 +15,10 @@ import syntax.ast.decl_item.{DeclFunction, DeclMethod, DeclSignature, DeclStruct
 
 import syntax.ast.ids.{DeclId, ExprId, TypeId};
 
+import syntax.ast.side.{arena_struct_grammar};
+
+import stage1_driver.lower_compat.{extract_grammar_field_names};
+
 import stage1_driver.const_eval.{type_has_secret_facet};
 
 import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
@@ -300,6 +304,7 @@ build_struct_layout(
   snames: Set(Utf8String),
   aliases: Map(Utf8String, S1Type),
   anames: Set(Utf8String),
+  did: DeclId,
   st: DeclStruct,
 ) -> StructLayout | CompileErr {
   sname = interner_resolve_or_empty(it, st.name);
@@ -360,15 +365,47 @@ build_struct_layout(
     (fields', ftys', fidx', hdefs', datoms', err') = step;
   };
   match res.err {
-    #none -> StructLayout(
-      name: sname,
-      fields: res.fields,
-      field_types: res.ftys,
-      field_index: res.fidx,
-      has_defaults: res.hdefs,
-      default_atoms: res.datoms,
-      is_local: st.is_local,
-    ),
+    #none -> if res.fields.len == 0 {
+      gfs: [Utf8String] = match arena_struct_grammar(arena, did) {
+        #none -> [],
+        gsym -> extract_grammar_field_names(interner_resolve_or_empty(it, gsym)),
+      };
+      gl = loop k {
+        initial .fs: [Utf8String] = [];
+        initial .ts: [S1Type] = [];
+        initial .fi: Map(Utf8String, int) = Map();
+        initial .hd: [bool] = [];
+        initial .da: [Utf8String] = [];
+        while k < gfs.len;
+        fnm = gfs[k] else #outOfBounds -> "";
+        if fnm != "" && !fi.contains(fnm) {
+          fs' = fs.push(fnm);
+          ts' = ts.push(#any);
+          fi' = fi.set(fnm, fs.len);
+          hd' = hd.push(false);
+          da' = da.push("");
+        };
+      };
+      StructLayout(
+        name: sname,
+        fields: gl.fs,
+        field_types: gl.ts,
+        field_index: gl.fi,
+        has_defaults: gl.hd,
+        default_atoms: gl.da,
+        is_local: st.is_local,
+      )
+    } else {
+      StructLayout(
+        name: sname,
+        fields: res.fields,
+        field_types: res.ftys,
+        field_index: res.fidx,
+        has_defaults: res.hdefs,
+        default_atoms: res.datoms,
+        is_local: st.is_local,
+      )
+    },
     e -> e,
   }
 }
@@ -433,7 +470,7 @@ collect_fn_params_ext(
         initial .secs: [int] = [];
         initial .mask = 0;
         while i < scan.names.len;
-        s = if scan.any_explicit then (scan.raw_sec[i] else #outOfBounds -> 0) else if is_cs then 1 else 0;
+        s = scan.raw_sec[i] else #outOfBounds -> 0;
         secs' = secs.push(s);
         gpr = ra_sysv_gpr_arg(i);
         if s != 0 && gpr >= 0 {

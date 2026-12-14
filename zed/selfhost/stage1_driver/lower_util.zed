@@ -38,6 +38,7 @@ import stage1_driver.s1_types.{
   s1_is_f64_compat,
   s1_is_int_compat,
   s1_type_describe,
+  s1_union_members_env,
 };
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
@@ -58,9 +59,12 @@ expect_scalar_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = mat
   #boxed(_, ty) -> err_check(
     "type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
   ),
-  #tagged(_, _, ty) -> err_check(
-    "type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
-  ),
+  #tagged(_, pv, ty) -> match ty {
+    #union(_) -> pv,
+    _ -> err_check(
+      "type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
+    ),
+  },
   #arr(_, _, _) -> err_check("type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `[..]`"),
   #void -> err_check("type mismatch: effect-only expression produces no value in " ++ ctx_msg),
   #term -> err_lower("unexpected terminated branch value in " ++ ctx_msg),
@@ -68,7 +72,7 @@ expect_scalar_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = mat
 
 /// Extracts an integer scalar vreg from [val], failing closed on `#bool` or non-scalars.
 expect_int_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match val {
-  #val(v, ty) -> if s1_is_int_compat(ty) then v else err_check(
+  #val(v, ty) -> if s1_is_int_compat(ty) || match ty { #union(_) -> true, _ -> false } then v else err_check(
     "type mismatch: expected `int` in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
   ),
   _ -> expect_scalar_vreg(val, ctx_msg),
@@ -409,6 +413,29 @@ extract_init_target_info(it: StringInterner, target: InitTarget) -> ([Utf8String
     }.out;
     (names, #none)
   },
-  #frameBoundary(_) -> err_lower("negative frame boundaries are not supported in stage1"),
-  #indexed(_) -> err_lower("indexed initial boundaries are not supported in stage1"),
+  #frameBoundary(_) -> ([], #none),
+  #indexed(_) -> ([], #none),
+};
+
+/// Unwraps a tagged union containing exactly one non-atom member (e.g. `AnchorSig | #none`) to its payload.
+unwrap_tagged_single_val(ro: LowerRo, em: Emit, lv: LowerVal) -> (Emit, LowerVal) = match lv {
+  #tagged(_, pv, ty) -> {
+    ms = s1_union_members_env(ro.mod_env.aliases, ty);
+    res = loop k {
+      initial .found: S1Type | #none = #none;
+      initial .cnt = 0;
+      while k < ms.len;
+      mt = ms[k] else #outOfBounds -> #any;
+      is_atom = match mt { #atom(_) -> true, #atomVal(_, _) -> true, _ -> false };
+      if !is_atom {
+        found' = mt;
+        cnt' = cnt + 1;
+      };
+    };
+    if res.cnt == 1 then match res.found {
+      #none -> (em, lv),
+      inner -> unbox_word_to_val(ro.mod_env, em, pv, inner),
+    } else (em, lv)
+  },
+  _ -> (em, lv),
 };

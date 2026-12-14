@@ -373,6 +373,7 @@ struct LoopBodyFrame {
   prev_hdr_vs: [int],
   while_br: int,
   has_step: bool,
+  body_tail: ExprId | #none,
   tail: ExprId | #none,
   in_tail: bool,
 }
@@ -392,6 +393,10 @@ struct ForFrame {
   loops: [ForActiveLoop],
   guard_br: int,
   guard_pre_acc: int,
+  outer_in_loop: bool,
+  outer_break_jmps: [int],
+  outer_primed: Map(Utf8String, LowerVal),
+  outer_written: Set(Utf8String),
 }
 
 /// Saved state for evaluating indirect closure call arguments `fn_val(a0, a1, ...)`.

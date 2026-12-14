@@ -370,6 +370,7 @@ local pass1_types_and_structs(
           acc.struct_names,
           acc.aliases,
           acc.alias_names,
+          inner_id,
           sd,
         ) {
           #err(e) -> (acc, #err(e)),

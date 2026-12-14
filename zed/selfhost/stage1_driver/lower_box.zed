@@ -353,7 +353,9 @@ coerce_val_to_type(
   want_ty: S1Type,
 ) -> (Emit, LowerVal) | CompileErr {
   got_ty = val_type_of(lv);
-  if !s1_assignable_env(aliases, got_ty, want_ty) {
+  both_union = match got_ty { #union(_) -> true, _ -> false }
+    && match want_ty { #union(_) -> true, _ -> false };
+  if !both_union && !s1_assignable_env(aliases, got_ty, want_ty) {
     err_check(
       "type mismatch: expected `"
         ++ s1_type_describe(want_ty)

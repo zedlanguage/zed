@@ -97,6 +97,13 @@ local is_ad_or_misc_builtin(cname: Utf8String) -> bool = cname == "jvp"
   || cname == "expand"
   || cname == "gradient"
   || cname == "integral"
+  || cname == "nnf"
+  || cname == "anf"
+  || cname == "dnf"
+  || cname == "cnf"
+  || cname == "collect"
+  || cname == "nested_fix"
+  || cname == "wave_validate_graph"
   || cname == "f4e2m1"
   || cname == "f6e2m3"
   || cname == "f6e3m2"
@@ -106,6 +113,14 @@ local is_ad_or_misc_builtin(cname: Utf8String) -> bool = cname == "jvp"
   || cname == "tf32"
   || cname == "f128"
   || cname == "f8e5m2"
+  || cname == "f8e5m2fnuz"
+  || cname == "f4e2m1fn"
+  || cname == "f6e2m3fn"
+  || cname == "f6e3m2fn"
+  || cname == "f8e8m0fnu"
+  || cname == "nf4"
+  || cname == "e4m3"
+  || cname == "e5m2"
   || cname == "f8e8m0"
   || cname == "e8m0"
   || cname == "bf8"
@@ -307,7 +322,16 @@ try_lower_any_method(fn_cnt: int, em: Emit, ptr: int, method: Utf8String, avs: [
     || method == "decode"
     || method == "then"
     || method == "parseBytes"
-    || method == "serializeBytes" { emit_ext_stub(fn_cnt, em, avs, #any) } else {
+    || method == "serializeBytes"
+    || method == "zset_negate"
+    || method == "zset_add"
+    || method == "zset_insert"
+    || method == "zset_filter"
+    || method == "zset_map"
+    || method == "zset_distinct"
+    || method == "zset_join"
+    || method == "zset_count"
+    || method == "wave_advance" { emit_ext_stub(fn_cnt, em, avs, #any) } else {
     err_check("unknown method `" ++ method ++ "` on dynamic receiver")
   }
 }
@@ -401,6 +425,7 @@ coerce_f64_vreg(fn_cnt: int, em: Emit, val: LowerVal, ctx_msg: Utf8String) -> (E
       "type mismatch: expected `f64` in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
     ),
   },
+  #tagged(_, pv, #union(_)) -> emit_rt_call_f64(fn_cnt, em, "s1_f64_from_bits", [pv]),
   _ -> err_check("type mismatch: expected scalar value in " ++ ctx_msg),
 };
 

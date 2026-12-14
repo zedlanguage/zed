@@ -413,7 +413,10 @@ emit_pat_test_deep(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: 
       (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, z, CC_E, 0, 0);
       PatTestRes(em: Emit(b: b2, exts: em.exts), rd:, pred: eq, always: false)
     },
-    _ -> emit_tuple_pat_test(ro, em, rd, scrut, ps),
+    _ -> if ps.len == 0 && match scrut { #val(_, #unit) -> false, _ -> true } {
+      (b1, z) = irb_const_i64(em.b, 0);
+      PatTestRes(em: Emit(b: b1, exts: em.exts), rd:, pred: z, always: false)
+    } else { emit_tuple_pat_test(ro, em, rd, scrut, ps) },
   },
   _ -> emit_leaf_pat_test(ro, em, rd, scrut, pid),
 };

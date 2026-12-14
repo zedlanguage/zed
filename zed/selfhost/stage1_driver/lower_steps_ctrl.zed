@@ -57,26 +57,39 @@ import stage1_driver.lower_util.{
 
 import stage1_driver.s1_types.{s1_union_merge};
 
+import stage1_driver.lower_compat.{has_loop_frame_self_cycle, topo_order_loop_body_stmts};
+
 import stage1_driver.types.{CompileErr, err_check, err_lower, err_parse};
 
 /// Schedules `#if` lowering as either branchless `@cryptosafe` `IR_SELECT` or multi-block CFG.
-step_eval_if(ro: LowerRo, m: Machine, ife: ExprIf, in_tail: bool) -> Machine {
-  can_ct = ro.is_cryptosafe
-    && match ife.else_branch {
-      #none -> false,
-      eb -> is_pure_ct_expr(ro.arena, ro.it, ife.then_branch) && is_pure_ct_expr(ro.arena, ro.it, eb),
-    };
-  if can_ct {
-    eb_id = match ife.else_branch { #none -> -1, e -> e };
-    m with { frames = m.frames.push(#ctSelThen(ife.then_branch, eb_id)).push(#eval(ife.cond, false)) }
-  } else { m with { frames = m.frames.push(#ifCond(ife, in_tail)).push(#eval(ife.cond, false)) } }
-}
+step_eval_if(ro: LowerRo, m: Machine, ife: ExprIf, in_tail: bool) -> Machine = match arena_expr(
+  ro.arena,
+  ife.cond,
+) {
+  #bool(true) -> m with { frames = m.frames.push(#eval(ife.then_branch, in_tail)) },
+  #bool(false) -> match ife.else_branch {
+    #none -> m with { vals = m.vals.push(#void) },
+    eb -> m with { frames = m.frames.push(#eval(eb, in_tail)) },
+  },
+  _ -> {
+    can_ct = ro.is_cryptosafe
+      && match ife.else_branch {
+        #none -> false,
+        eb -> is_pure_ct_expr(ro.arena, ro.it, ife.then_branch) && is_pure_ct_expr(ro.arena, ro.it, eb),
+      };
+    if can_ct {
+      eb_id = match ife.else_branch { #none -> -1, e -> e };
+      m with { frames = m.frames.push(#ctSelThen(ife.then_branch, eb_id)).push(#eval(ife.cond, false)) }
+    } else { m with { frames = m.frames.push(#ifCond(ife, in_tail)).push(#eval(ife.cond, false)) } }
+  },
+};
 
 /// Schedules `#loop` lowering by partitioning loop statements and starting `initial` evaluation.
 step_eval_loop(ro: LowerRo, m: Machine, lp: ExprLoop, in_tail: bool) -> Machine
   | CompileErr = match arena_expr(ro.arena, lp.body) {
   #block(blk) -> {
-    parts = partition_loop_stmts(ro, blk.stmts);
+    parts0 = partition_loop_stmts(ro, blk.stmts);
+    parts = parts0 with { body_stmts = topo_order_loop_body_stmts(ro.arena, ro.it, parts0.body_stmts) };
     (b1, names0, init_vs0, eflags0, has_step, sname) = match lp.step_var {
       #none -> (m.st.b, [], [], [], false, ""),
       sym -> {
@@ -85,18 +98,22 @@ step_eval_loop(ro: LowerRo, m: Machine, lp: ExprLoop, in_tail: bool) -> Machine
         (bx, [snm], [#val(z, #int)], [false], true, snm)
       },
     };
-    lif = LoopInitFrame(
-      parts:,
-      idx: 0,
-      names: names0,
-      init_vals: init_vs0,
-      exposed_flags: eflags0,
-      has_step:,
-      step_name: sname,
-      tail: blk.tail,
-      in_tail:,
-    );
-    m with { st = m.st with { b = b1 }, frames = m.frames.push(#loopInit(lif)) }
+    if has_loop_frame_self_cycle(ro.arena, ro.it, sname, parts.body_stmts) {
+      err_check("E_GEN_SELF_CYCLE: cannot read current frame inside loop step")
+    } else {
+      lif = LoopInitFrame(
+        parts:,
+        idx: 0,
+        names: names0,
+        init_vals: init_vs0,
+        exposed_flags: eflags0,
+        has_step:,
+        step_name: sname,
+        tail: blk.tail,
+        in_tail:,
+      );
+      m with { st = m.st with { b = b1 }, frames = m.frames.push(#loopInit(lif)) }
+    }
   },
   _ -> err_lower("loop body must be a block"),
 };
@@ -116,7 +133,7 @@ step_eval_else(ro: LowerRo, m: Machine, ee: ExprElse, in_tail: bool) -> Machine 
   if is_div_zero {
     fb_e = match ee.arms[0] { #outOfBounds -> -1, a0 -> a0.body };
     match arena_expr(ro.arena, ee.expr) {
-      #binary(bin) -> if match bin.op { #intDiv -> true, #div -> true, _ -> false } {
+      #binary(bin) -> if match bin.op { #intDiv -> true, _ -> false } {
         m with { frames = m.frames.push(#elseDivRhs(bin.rhs, fb_e, in_tail)).push(#eval(bin.lhs, false)) }
       } else { m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) } },
       _ -> m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) },
@@ -282,7 +299,22 @@ local step_block_advance(ro: LowerRo, m: Machine, bf: BlockStepFrame) -> Machine
     #error -> err_parse("malformed statement in block"),
     #bind(sb) -> {
       ab = AfterBindFrame(sid:, targets: sb.targets, ty: sb.ty, rest: nxt);
-      m with { frames = m.frames.push(#afterBind(ab)).push(#eval(sb.value, false)) }
+      is_lp = match arena_expr(ro.arena, sb.value) { #loop(_) -> true, _ -> false };
+      m0 = if is_lp && sb.targets.len == 1 {
+        match sb.targets[0] {
+          #name(sym) -> {
+            (b1, z) = irb_const_i64(m.st.b, 0);
+            m with {
+              st = m.st with {
+                b = b1,
+                env = m.st.env.set(interner_resolve_or_empty(ro.it, sym), #val(z, #any)),
+              },
+            }
+          },
+          _ -> m,
+        }
+      } else { m };
+      m0 with { frames = m0.frames.push(#afterBind(ab)).push(#eval(sb.value, false)) }
     },
     #return(exprs) -> if exprs.len != 1 { err_lower("stage1 supports single-value return statements") } else {
       m with { frames = m.frames.push(#afterRet).push(#eval(gi(exprs, 0, -1), true)) }

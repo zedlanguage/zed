@@ -269,7 +269,7 @@ s1_assignable_env(aliases: Map(Utf8String, S1Type), got: S1Type, want: S1Type) -
           initial .ok = true;
           while i < gms.len && ok;
           m = gms[i] else #outOfBounds -> #any;
-          if match m { #any -> false, _ -> !s1_members_has(wms, m) } {
+          if match m { #any -> false, _ -> !s1_members_has(wms, m) && !s1_members_has(wms, #any) } {
             ok' = false;
           };
         }.ok
