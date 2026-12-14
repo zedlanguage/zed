@@ -495,3 +495,6 @@ pub(crate) fn define_top_function<M: Module>(
     finish_top_func_define(mctx, meta, fuel_worker, tail_count, &mut ctx, fb_ctx)
 }
 pub(crate) use crate::ssa_o15b_fast::is_single_boxed_word_return;
+#[cfg(test)]
+#[path = "tail_lower_cov_tests.rs"]
+mod cov_tests;

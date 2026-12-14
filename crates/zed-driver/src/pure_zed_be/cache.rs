@@ -198,20 +198,25 @@ pub(crate) fn discover_or_build_compiler_at_root(
 }
 
 fn resolve_explicit_override(path: PathBuf) -> Result<PureZedCompilerInfo, PureZedBeError> {
+    resolve_explicit_override_with(path, env_nonempty_path(ENV_PURE_ZED_RT_SHIM))
+}
+
+pub(crate) fn resolve_explicit_override_with(
+    path: PathBuf,
+    rt_shim_env: Option<PathBuf>,
+) -> Result<PureZedCompilerInfo, PureZedBeError> {
     if !is_executable_file(&path) {
         return Err(PureZedBeError::CompilerNotFound(format!(
             "explicit pure-zed compiler override `{}` does not exist or is not executable",
             path.display()
         )));
     }
-    let rt_shim_path = env_nonempty_path(ENV_PURE_ZED_RT_SHIM)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            discover_pure_zed_root()
-                .ok()
-                .map(|r| r.join("zed/selfhost/stage1_driver/rt_shim.c"))
-                .filter(|p| p.is_file())
-        });
+    let rt_shim_path = rt_shim_env.filter(|p| p.is_file()).or_else(|| {
+        discover_pure_zed_root()
+            .ok()
+            .map(|r| r.join("zed/selfhost/stage1_driver/rt_shim.c"))
+            .filter(|p| p.is_file())
+    });
     Ok(PureZedCompilerInfo {
         compiler_bin: path,
         origin: PureZedCompilerOrigin::EnvOverride,
@@ -220,16 +225,27 @@ fn resolve_explicit_override(path: PathBuf) -> Result<PureZedCompilerInfo, PureZ
     })
 }
 
-fn env_nonempty_path(name: &str) -> Option<PathBuf> {
-    let v = std::env::var_os(name)?;
+pub(crate) fn nonempty_path_from_os(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let v = v?;
     (!v.is_empty()).then(|| PathBuf::from(v))
 }
 
+fn env_nonempty_path(name: &str) -> Option<PathBuf> {
+    nonempty_path_from_os(std::env::var_os(name))
+}
+
 fn resolve_cache_dir(config: &PureZedConfig) -> PathBuf {
+    resolve_cache_dir_with(config, env_nonempty_path(ENV_PURE_ZED_CACHE_DIR))
+}
+
+pub(crate) fn resolve_cache_dir_with(
+    config: &PureZedConfig,
+    env_cache: Option<PathBuf>,
+) -> PathBuf {
     if let Some(dir) = &config.cache_dir {
         return dir.clone();
     }
-    if let Some(dir) = env_nonempty_path(ENV_PURE_ZED_CACHE_DIR) {
+    if let Some(dir) = env_cache {
         return dir;
     }
     std::env::temp_dir().join("zed-pure-be-cache")
