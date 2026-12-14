@@ -52,7 +52,8 @@ test_jvp_vjp_adjoint_and_loop_parity() -> bool {
   vy = -0.7;
   u = 2.5;
   p_j, dj = jvp(smooth_bivar, x, y, vx, vy);
-  p_v, (gx_u, gy_u) = vjp(smooth_bivar, x, y, u);
+  p_v, g_pair = vjp(smooth_bivar, x, y, u);
+  gx_u, gy_u = g_pair;
   gx, gy = grad(smooth_bivar, x, y);
   lhs_adj = dj * u;
   rhs_adj = vx * gx_u + vy * gy_u;

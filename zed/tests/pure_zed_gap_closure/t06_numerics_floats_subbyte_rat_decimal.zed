@@ -24,11 +24,7 @@ sum_subbyte_carriers(a: i1, b: u1, c: i2, d: u2, e: i4, f: u4, g: i7, h: u7, t: 
 sat_add_u8(a: int[0..=255], b: int[0..=255]) -> int[0..=255] {
   s = a + b;
   if s > 255 then 255 else s
-} test {
-  (100, 50) -> 150,
-  (200, 100) -> 255,
-  (0, 0) -> 0,
-}
+} test { (100, 50) -> 150, (200, 100) -> 255, (0, 0) -> 0 }
 
 /// Saturating signed nibble (`i4` `[-8..=7]`) addition clamped to `[-8..=7]`.
 sat_add_i4(a: int[-8..=7], b: int[-8..=7]) -> int[-8..=7] {

@@ -47,7 +47,9 @@ fib_mat_fold(n: int[0..=60]) -> int {
 }
 
 /// Compares two `Mat2` values component-wise.
-local mat2_eq(p: Mat2, q: Mat2) -> bool = p.a00 == q.a00 && p.a01 == q.a01 && p.a10 == q.a10 && p.a11 == q.a11;
+local mat2_eq(p: Mat2, q: Mat2) -> bool {
+  p.a00 == q.a00 && p.a01 == q.a01 && p.a10 == q.a10 && p.a11 == q.a11
+}
 
 /// Compares two `Quat4` values component-wise.
 local quat4_eq(p: Quat4, q: Quat4) -> bool = p.w == q.w && p.x == q.x && p.y == q.y && p.z == q.z;
