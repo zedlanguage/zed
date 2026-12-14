@@ -78,13 +78,16 @@ main() -> int = {
 
 #[test]
 fn peeled_else_if_switch_chain_preserves_env_aliases_across_4way_parity() -> TestRes {
-    let report = verify_differential_with_mode(
+    let rep = verify_differential_with_mode(
         "r10_match_env_repro.zed",
         MODE2_REPRO_SRC,
-        OracleConfig::default(),
+        &OracleConfig::default(),
         DotAssign,
     )?;
-    assert!(report.all_matched, "4-way parity mismatch: {report:#?}");
+    assert_eq!(rep.kernel_canonical, "int:15");
+    assert_eq!(rep.jit_pre_pe_canonical, "int:15");
+    assert_eq!(rep.jit_post_pe_canonical, "int:15");
+    assert_eq!(rep.aot_canonical, "int:15");
 
     let unit = compile_source_with_mode(
         "r10_match_env_repro.zed",
@@ -116,38 +119,39 @@ fn peeled_else_if_switch_chain_preserves_env_aliases_across_4way_parity() -> Tes
     }
 
     let tmp = TempDirGuard::new("aot")?;
-    let obj_path = tmp.path().join("repro.o");
-    let bin_path = tmp.path().join("repro_bin");
-    let emitted = emit_module_object(
+    let exe_path = tmp.path().join("repro_bin");
+    let cfg = AotConfig {
+        opt_level: OptLevel::Speed,
+        atoms: unit.atoms,
+        output_mode: AotOutputMode::PrintResult,
+        ..AotConfig::default()
+    };
+    let obj = emit_module_object(
         &res.residual_module,
         &res.residual_rc_plan,
-        AotConfig {
-            atoms: unit.atoms,
-            opt_level: OptLevel::Speed,
-            output_mode: AotOutputMode::Standalone,
-            ..AotConfig::default()
-        },
+        None,
+        None,
+        &cfg,
     )?;
-    fs::write(&obj_path, &emitted.object_bytes)?;
-    link_executable(
-        &[obj_path],
-        &bin_path,
-        &LinkConfig {
-            strip: true,
-            ..LinkConfig::default()
-        },
-    )?;
-    let size = fs::metadata(&bin_path)?.len();
+    let mut link_cfg = LinkConfig::new(&exe_path);
+    link_cfg.strip = true;
+    link_executable(&obj, &link_cfg)?;
+    let bytes = fs::read(&exe_path)?;
     assert!(
-        size <= MAX_STANDALONE_AOT_BYTES as u64,
-        "AOT ELF {size} > {MAX_STANDALONE_AOT_BYTES}"
+        (bytes.len() as u64) <= MAX_STANDALONE_AOT_BYTES,
+        "AOT ELF {} > {MAX_STANDALONE_AOT_BYTES}",
+        bytes.len()
     );
-    let elf = inspect_elf64(&fs::read(&bin_path)?)?;
-    for sym in COMPILER_SYMBOL_DENYLIST {
-        assert!(!elf.symbols.iter().any(|s| s.contains(sym)));
+    let info = inspect_elf64(&bytes)?;
+    for sym in &info.defined {
+        for denied in COMPILER_SYMBOL_DENYLIST {
+            assert!(!sym.name.contains(denied));
+        }
     }
-    let out = Command::new(&bin_path).output()?;
+    let out = Command::new(&exe_path).output()?;
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "15");
+    let stdout = String::from_utf8(out.stdout)?.trim().to_owned();
+    let num_str = stdout.strip_prefix("int:").unwrap_or(&stdout);
+    assert_eq!(num_str, "15");
     Ok(())
 }
