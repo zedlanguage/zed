@@ -416,6 +416,7 @@ local strip_outer_quotes(raw: Utf8String) -> Utf8String {
     && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { raw.slice(1, raw.len - 1) } else { raw }
 }
 
+/// Returns `true` when [name] is an ambient impure runtime port (clock, RNG, stdio, fs, net, env).
 local is_ambient_impure_port(name: Utf8String) -> bool {
   name == "clock"
     || name == "now"
