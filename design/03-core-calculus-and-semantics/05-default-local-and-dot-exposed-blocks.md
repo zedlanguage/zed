@@ -898,8 +898,9 @@ owner loop) and finalized `DeadBranchTable` `D`:
        making the two writes mutually exclusive, or compute a local intermediate
        `next_x = if c { a } else { x };` followed by a single `x' = ...;`.
     3. *Inner loop (`loop j { ... x' = ...; }`):* Accumulate inside an inner
-       loop-local `initial acc = x;` returning `acc` (Form 3), and commit once
-       in the outer loop (`x' = loop j { initial acc = x; ...; acc };`).
+       loop-local `initial acc = x;` returning `acc'` (Form 3; bare `acc`
+       returns the penultimate value), and commit once in the outer loop
+       (`x' = loop j { initial acc = x; ...; acc' };`).
 - **Structured `DiagDoc` (`W_REDUNDANT_SELF_NEXT_ASSIGN`):**
   - **Code:** `W_REDUNDANT_SELF_NEXT_ASSIGN` (`Severity::Warning`; error under `--deny-warnings`)
   - **Primary label** (on `x' = x;` span):

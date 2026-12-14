@@ -338,7 +338,7 @@
             "Native support for 15 GPU/CPU float formats (`f4e2m1`..`f128`), sub-byte ints, and zero-SDK cross-compilation to 7 targets."
           ],
           "example": {
-            "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  ((hour + delta) mod 24) else #divByZero -> 0;\n\nmain() -> int = {\n  startHour = 2;\n  shiftHours = -5;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
+            "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nmain() -> int = {\n  startHour = 2;\n  shiftHours = -5;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
             "expectedOutput": "int:21",
             "expectedTypes": [
               "main: () -> int"
@@ -348,7 +348,7 @@
           "experiment": {
             "prompt": "Set `startHour` to 22 and `shiftHours` to 7 to cross midnight.",
             "hint": "(22 + 7) mod 24 = 29 mod 24 = 5, so the clock shows 5:00.",
-            "tryCode": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  ((hour + delta) mod 24) else #divByZero -> 0;\n\nmain() -> int = {\n  startHour = 22;\n  shiftHours = 7;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
+            "tryCode": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nmain() -> int = {\n  startHour = 22;\n  shiftHours = 7;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
             "mode": "executable",
             "expectedOutput": "int:5"
           }

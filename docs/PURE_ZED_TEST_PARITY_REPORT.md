@@ -1,6 +1,6 @@
-# Pure-Zed Test Parity Closure Report (`selfhost_suite` + `part2`..`part13`)
+# Pure-Zed Test Parity Closure Report (`selfhost_suite` + `part2`..`part15`)
 
-This report maps every Rust integration test suite under `crates/*/tests/` (2,040 test source files across 22 workspace crates) to its pure-Zed verification coverage across `zed/tests/selfhost_suite/` through `zed/tests/selfhost_suite_part13/` and the standalone pure-Zed suites (`zed/tests/{syntax,types_domains,loops_gen,parallel_rc,stage_pe,ad_calculus,diagnostics,selfhost_bench_suite}/`).
+This report maps every Rust integration test suite under `crates/*/tests/` (2,040 test source files across 22 workspace crates) to its pure-Zed verification coverage across `zed/tests/selfhost_suite/` through `zed/tests/selfhost_suite_part15/` and the standalone pure-Zed suites (`zed/tests/{syntax,types_domains,loops_gen,parallel_rc,stage_pe,ad_calculus,diagnostics,selfhost_bench_suite}/`).
 
 ## Summary of Pure-Zed Selfhost Suites
 
@@ -19,6 +19,8 @@ This report maps every Rust integration test suite under `crates/*/tests/` (2,04
 | `zed/tests/selfhost_suite_part11/` | Wave O1-A fastdiv/BV peepholes, Wave O4-A horizontal SLP & `@cryptosafe`, Step 10C CLI triples, Step 9A/9B low-float CPU emulation, Z3 peepholes/domains, selfhost driver oracle & `libzed` rebind | 6 |
 | `zed/tests/selfhost_suite_part12/` | Final parity closure: W4/W8 tag completeness (`FlatI64`/`FlatF64`/`FlatMap`/`SmallString`/`SmallBytes`), Wave O2-A mutual tail-call SCC contification, Wave O6/O7 byte/record/LICM/union-array, Step 6 Gardel & W7/W8 wavefront boundaries, native surface symbolic calculus with SI units & Boolean normal forms, Step 9A 15-float + sub-byte ints, Step 10C 7-target triples, fail-closed negative controls | 8 |
 | `zed/tests/selfhost_suite_part13/` | Z3 Pass 2 domain-guided arithmetic (`abs`/`shl`/`shr`/`div`/`mod`), congruence transfers & e-graph Pass 2 identities, Wave O8 `Gamma` branch-predicate refinement & pure `Theta` general LICM, Wave O11 boxed-int/`TupleGet`/`match_plan` skip & stack-fast workloads (`mergesort`, `primes_sieve`, `word_freq_hash`), Batch 2 archive/range regressions & fail-closed negative controls | 7 |
+| `zed/tests/selfhost_suite_part14/` | Wave O10 `FlatF64`/`Bytes` fast paths & `Theta` loop-builder preallocation, Wave O12 small-helper inlining & scalar tuple/record returns, e-graph rules 20..=30 replay, arch/PE selfhost closure | 6 |
+| `zed/tests/selfhost_suite_part15/` | LSP JSON-RPC/hover/completion, `CanonFmt` & ZedDoc parity, agent query/edit & dirty-cone, package manifest & capability lattice, diagnostic spans & error recovery, design/wiki nomenclature audit | 6 |
 
 ## Crate-by-Crate Rust-to-Pure-Zed Coverage Mapping
 
@@ -37,7 +39,7 @@ This report maps every Rust integration test suite under `crates/*/tests/` (2,04
 | `zed-kernel` | 67 | `selfhost_suite/core_semantics.zed`, `zed/tests/loops_gen/`, `part3/*`, `part12/t01..t08` (4-way kernel parity) | Covered in pure Zed |
 | `zed-rt` | 205 | `zed/tests/parallel_rc/`, `part6/t01_w4_w8_fast_carriers.zed`, `part10/t02_ports_replay_signals_and_eintr.zed`, `part10/t03_ffi_abi_arena_and_ctor_ban.zed`, `part12/t01_w4_w8_tag_completeness.zed`, `part12/t04_gardel_and_wavefront_edges.zed` | Covered in pure Zed |
 | `zed-codegen` | 104 | `part2/linkers_and_binary_formats.zed`, `part6/t04_cross_target_abi_and_linkers.zed`, `part9/t02_cross_target_linkers.zed`, `part9/t03_abi_regalloc_sched.zed`, `part10/t01_arch_intrinsics_and_gpu_emulation.zed`, `part12/t06_low_float_and_subbyte_ints.zed`, `part13/t01_z3_pass2_domain_arith.zed`, `part13/t05_wave_o11_boxed_int_and_match_skip.zed`, `part13/t06_wave_o11_stack_fast_algos.zed` | Covered in pure Zed |
-| `zed-driver` | 710 | `selfhost_suite`..`selfhost_suite_part13` + `selfhost_bench_suite` (end-to-end semantic, crypto/TLS, HttpArena, Gardel, wavefront, symbolic units, 7-target, and negative-control parity) | Covered in pure Zed (except Rust host harnesses below) |
+| `zed-driver` | 710 | `selfhost_suite`..`selfhost_suite_part15` + `selfhost_bench_suite` (end-to-end semantic, crypto/TLS, HttpArena, Gardel, wavefront, symbolic units, 7-target, and negative-control parity) | Covered in pure Zed (except Rust host harnesses below) |
 | `zedc` | 42 | `part6/t06_gardel_tooling_and_codecs.zed`, `part11/t03_cross_target_cli_and_triples.zed`, `part12/t04_gardel_and_wavefront_edges.zed`, `part12/t07_cross_target_7plat_triples.zed`, plus `release-v0.0.1.yml` native CLI self-test | Covered in pure Zed + CI CLI gate |
 | `zed-diag`, `zed-ds`, `zed-hash`, `zed-intern`, `zed-span` | 15 | Exercised transitively by all pure-Zed selfhost suites and `zed/selfhost/{diag,ds,hash,intern,span}/` | Covered in pure Zed |
 | `xtask`, `zed-benchkit` | 4 | **Rust-host-only tooling** (`cargo` DAG check, Lean gate, MathJax doc check, `CountingAllocator` Rust harness); replaced post-retirement by pure-Zed CI gates in `docs/POST_RETIREMENT_CI_PLAN.md` | Rust-host-only (non-semantic) |

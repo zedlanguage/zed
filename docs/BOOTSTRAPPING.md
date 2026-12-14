@@ -160,7 +160,7 @@ Run the built compiler's own checks and tests directly on the target OS/architec
 ./zedc-x86_64-linux check --deny-warnings --dot-assign zed/backend/link/dispatch.zed
 ./zedc-x86_64-linux test --no-cache --dot-assign zed/tests/syntax/dot_assign_blocks.zed
 
-# Run all 10 pure-Zed selfhost verification suites (61 modules) + selfhost_bench_suite (9 modules, PortCaps=[])
+# Run all 15 pure-Zed selfhost verification suites (94 modules) + selfhost_bench_suite (9 modules, PortCaps=[])
 for dir in \
   zed/tests/selfhost_suite \
   zed/tests/selfhost_suite_part2 \
@@ -175,6 +175,8 @@ for dir in \
   zed/tests/selfhost_suite_part11 \
   zed/tests/selfhost_suite_part12 \
   zed/tests/selfhost_suite_part13 \
+  zed/tests/selfhost_suite_part14 \
+  zed/tests/selfhost_suite_part15 \
   zed/tests/selfhost_bench_suite; do
   for suite in "$dir"/*.zed; do
     ./zedc-x86_64-linux check --deny-warnings --dot-assign "$suite"

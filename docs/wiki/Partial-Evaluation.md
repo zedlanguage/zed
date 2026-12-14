@@ -64,6 +64,11 @@ In **C/C++** and **Rust**, conditional compilation uses a separate preprocessor 
 ```zed
 // Zed: every branch is type-checked on every host; GuardSelect prunes dead OS arms at S0.
 // Unreachable target imports, capability grants, and runtime helpers drop to 0 bytes.
+struct TargetSpec {
+  os: #macos | #linux | #windows | #wasi,
+  arch: #aarch64 | #x86_64,
+}
+
 pick_page_size(target: TargetSpec) -> int {
   match target.os {
     #macos -> if target.arch == #aarch64 then 16384 else 4096,

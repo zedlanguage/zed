@@ -20,7 +20,7 @@ A full scan of `.github/workflows/*.yml` identified exactly two workflows with `
 | `.github/workflows/release-v0.0.1.yml` | 141–147 | `cargo build --release --locked -p zedc` | `stage0` builds `stage1`, `stage1` builds `stage2`, `stage2` builds `stage3`, verify `sha256(stage2) == sha256(stage3)`, cross-compile target with `stage3` |
 | `.github/workflows/release-v0.0.1.yml` | 237–238 | `cargo test ... --test r8_stage2_3_fixpoint` | Direct shell fixpoint check: `stage1 -> stage2 -> stage3` with `cmp -s stage2 stage3` and `sha256sum` + `b3sum` equality under `PATH=/nonexistent` execution test |
 | `.github/workflows/release-v0.0.1.yml` | 246–247 | `cargo build --release --locked -p zedc` (WASI job host compiler) | Use the verified `stage3` Linux host binary downloaded from the `bootstrap` job |
-| `.github/workflows/release-v0.0.1.yml` | 311–314 | `cargo test ... --test r10_wasi_compiler_parity` & `--test r10_wasi_vs_native_compile_bench` | Direct `wasm-validate` + `wasmtime run` parity check against `stage3` native output on `zed/tests/selfhost_suite_part{1..11}` and `zed/tests/selfhost_bench_suite` |
+| `.github/workflows/release-v0.0.1.yml` | 311–314 | `cargo test ... --test r10_wasi_compiler_parity` & `--test r10_wasi_vs_native_compile_bench` | Direct `wasm-validate` + `wasmtime run` parity check against `stage3` native output on `zed/tests/selfhost_suite_part{1..15}` and `zed/tests/selfhost_bench_suite` |
 
 ## 2. Post-Retirement 3-Stage Pipeline Architecture
 
@@ -106,12 +106,12 @@ In the `build` matrix job (`needs: [bootstrap]`):
 1. Remove `dtolnay/rust-toolchain@master`, `actions/cache@v4` for `~/.cargo/`, and every `cargo build` / `cargo test` line.
 2. Download `zedc-host-stage3` via `actions/download-artifact@v4`.
 3. Cross-compile each of the 7 targets with `./zedc-stage3 build --target "${{ matrix.rust_target }}" --dot-assign zed/selfhost/zedc/main.zed -o "dist/${{ matrix.artifact_name }}"` (adding `--wasi` for `wasm32-wasip1`).
-4. Keep the exact pure-Zed self-test loop covering `zed/tests/selfhost_suite`, `selfhost_suite_part2` through `selfhost_suite_part11`, and `selfhost_bench_suite`, plus `b0[1-8]_*.zed` benchmarks.
+4. Keep the exact pure-Zed self-test loop covering `zed/tests/selfhost_suite`, `selfhost_suite_part2` through `selfhost_suite_part15`, and `selfhost_bench_suite`, plus `b0[1-8]_*.zed` benchmarks.
 5. Keep the `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` theorem gate in `ci.yml` with zero Rust dependency.
 
 ## 4. Pre-Switch Checklist
 
 1. Confirm `rust-bootstrap-v0.1` (`96d04e55267b5d28ba0c5eeb716d9fdf40fb6660`) has its `zedc-x86_64-linux` + `SHA256SUMS.txt` release assets published and checksum-pinned.
 2. Confirm `zed/selfhost/zedc/main.zed` cross-emits all 7 target binaries cleanly and passes `stage2 == stage3` bit-identity on `ubuntu-latest`.
-3. Confirm every `zed/tests/selfhost_suite_part{1..11}` and `zed/tests/selfhost_bench_suite` file passes `zedc fmt --check`, `zedc check --deny-warnings --dot-assign`, and `zedc test --no-cache --dot-assign` under `stage3`.
+3. Confirm every `zed/tests/selfhost_suite_part{1..15}` and `zed/tests/selfhost_bench_suite` file passes `zedc fmt --check`, `zedc check --deny-warnings --dot-assign`, and `zedc test --no-cache --dot-assign` under `stage3`.
 4. Only after steps 1–3 pass in a dry-run (`workflow_dispatch` with `dry_run: true`), remove `crates/`, `Cargo.toml`, `Cargo.lock`, and `rust-toolchain.toml` in a single atomic retirement PR.
