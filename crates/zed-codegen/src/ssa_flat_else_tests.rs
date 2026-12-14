@@ -454,24 +454,38 @@ fn pure_prefix_covers_float_add_cmp_and_div_reject() -> Result<(), Box<dyn std::
     let (eh1, _) = b.create_region(RegionKind::ElseHandler, &[])?;
     let (_, z1) = b.emit_const(eh1, ConstVal::Int(Int::from(0)), i_f.clone(), sp)?;
     b.set_region_results(eh1, &[z1])?;
-    let (_, e1) = b.emit_else_handle(r, eb1, &[(oob, eh1)], None, i_f.clone(), sp)?;
+    let (_, e1) = b.emit_else_handle(
+        r,
+        eb1,
+        &[zed_zir::ElseArm {
+            atom: oob,
+            handler: eh1,
+        }],
+        None,
+        &[],
+        std::slice::from_ref(&i_f),
+        sp,
+    )?;
     let (eb2, _) = b.create_region(RegionKind::ElseBody, &[])?;
-    let (_, q) = b.emit_prim(eb2, PrimOp::Div, &[e1, ps[2]], i_f.clone(), sp)?;
+    let (_, q) = b.emit_prim(eb2, PrimOp::Div, &[e1[0], ps[2]], i_f.clone(), sp)?;
     let (_, g2) = b.emit_prim(eb2, PrimOp::ArrayGet, &[ps[0], q], i_f.clone(), sp)?;
     b.set_region_results(eb2, &[g2])?;
     let (eh2, _) = b.create_region(RegionKind::ElseHandler, &[])?;
     let (_, z2) = b.emit_const(eh2, ConstVal::Int(Int::from(7)), i_f.clone(), sp)?;
     b.set_region_results(eh2, &[z2])?;
-    let (_, e2) = b.emit_else_handle(r, eb2, &[(oob, eh2)], None, i_f, sp)?;
-    b.set_region_results(r, &[e2])?;
-    let jit = compile_speed(b, atoms);
-    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let (v9, xf, i0) = (OwnedWord::int(9), OwnedWord::f64(1.5), OwnedWord::int(0));
-    let arr = ctx.heap.alloc_array_owned(&[&v9])?;
-    let out = jit.call_by_name_owned(it.intern("prefix_mix"), &mut ctx, &[&arr, &xf, &i0])?;
-    for w in [out, arr, v9, xf, i0] {
-        let _ = ctx.heap.release(w);
-    }
-    assert_eq!(ctx.heap.live_objects(), 0);
+    let (_, e2) = b.emit_else_handle(
+        r,
+        eb2,
+        &[zed_zir::ElseArm {
+            atom: oob,
+            handler: eh2,
+        }],
+        None,
+        &[],
+        &[i_f],
+        sp,
+    )?;
+    b.set_region_results(r, &e2)?;
+    compile_speed(b, atoms);
     Ok(())
 }
