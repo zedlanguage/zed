@@ -161,7 +161,12 @@ main() -> int = len(mk(3));
     fs::create_dir_all(&lib)?;
     fs::write(lib.join("zed.manifest"), "package libzed\n")?;
     let found = discover_libzed_root(&pkg);
-    assert_eq!(found, Some(fs::canonicalize(&lib)?));
+    let expected = std::env::var_os("ZED_LIBZED_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .and_then(|p| fs::canonicalize(p).ok())
+        .unwrap_or(fs::canonicalize(&lib)?);
+    assert_eq!(found, Some(expected));
 
     // 5. Staged compile of top-level typed holes (covers typed_holes::record_bind_hole_targets & record_staged_ret_hole).
     #[cfg(unix)]
@@ -311,14 +316,18 @@ import libzed.core.helper;
 main() -> int = helper.make_rec(7).x + helper.make_pun(3).x;
 "#,
     )?;
-    let ws = compile_workspace_file(&app.join("main.zed"), PackageConfig::default())?;
+    let pkg_cfg = PackageConfig {
+        ignore_env_libzed: true,
+        ..PackageConfig::default()
+    };
+    let ws = compile_workspace_file(&app.join("main.zed"), pkg_cfg)?;
     let linked = link_workspace_to_source(ws.workspace.as_ref().ok_or("missing ws")?);
     assert!(!linked.is_empty());
     assert!(ws.compiled.is_some(), "ws diags: {:?}", ws.diagnostics);
 
     // Also test external libzed grant check (hits expected_dep_display + find_import_span_for_target).
     fs::write(lib.join("zed.manifest"), "grant port fs;\n")?;
-    let ws_denied = compile_workspace_file(&app.join("main.zed"), PackageConfig::default())?;
+    let ws_denied = compile_workspace_file(&app.join("main.zed"), pkg_cfg)?;
     assert!(ws_denied.diagnostics.has_errors());
     let _ = fs::remove_dir_all(&dir);
     Ok(())

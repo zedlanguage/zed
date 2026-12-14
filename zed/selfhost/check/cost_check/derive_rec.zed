@@ -256,6 +256,17 @@ lift_self_recursion(
   }
 }
 
+/// Returns `true` iff every direct child of [eid] is memoized as having a non-recursive base path.
+local kids_all_ok(ast: AstArena, eid: ExprId, memo: Map(int, bool)) -> bool {
+  kids = push_expr_children(ast, eid, []);
+  loop i {
+    initial .all = true;
+    while i < kids.len && all;
+    k = kids[i] else #outOfBounds -> -1;
+    all' = memo.get(k) else #notFound -> true;
+  }.all
+}
+
 /// Returns `true` iff [body] has at least one control-flow path that can exit without calling [self_name].
 local body_has_non_rec_base_case(ast: AstArena, body: ExprId, self_name: SymId) -> bool {
   st = loop {
@@ -283,15 +294,7 @@ local body_has_non_rec_base_case(ast: AstArena, body: ExprId, self_name: SymId) 
           ok = match arena_expr(ast, eid) {
             #call(c) -> {
               is_self = match arena_expr(ast, c.callee) { #name(s) -> s.raw == self_name.raw, _ -> false };
-              if is_self { false } else {
-                kids = push_expr_children(ast, eid, []);
-                loop i {
-                  initial .all = true;
-                  while i < kids.len && all;
-                  k = kids[i] else #outOfBounds -> -1;
-                  all' = memo.get(k) else #notFound -> true;
-                }.all
-              }
+              if is_self { false } else { kids_all_ok(ast, eid, memo) }
             },
             #lambda(_) -> true,
             #if(ix) -> (memo.get(ix.cond) else #notFound -> true)
@@ -320,15 +323,7 @@ local body_has_non_rec_base_case(ast: AstArena, body: ExprId, self_name: SymId) 
               #or -> memo.get(b.lhs) else #notFound -> true,
               _ -> (memo.get(b.lhs) else #notFound -> true) && (memo.get(b.rhs) else #notFound -> true),
             },
-            _ -> {
-              kids = push_expr_children(ast, eid, []);
-              loop i {
-                initial .all = true;
-                while i < kids.len && all;
-                k = kids[i] else #outOfBounds -> -1;
-                all' = memo.get(k) else #notFound -> true;
-              }.all
-            },
+            _ -> kids_all_ok(ast, eid, memo),
           };
           memo' = memo.set(eid, ok);
           stk' = rest;
