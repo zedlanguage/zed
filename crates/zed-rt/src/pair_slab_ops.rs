@@ -83,13 +83,23 @@ impl RtHeap {
         let rc = node.refcount.load(Ordering::Relaxed);
         check_rc_live(rc, "incremented niched pair with zero refcount")?;
         if rc_is_atomic(rc) {
-            let prev = node.refcount.fetch_add(1, Ordering::Relaxed);
-            if rc_count_of(prev) >= RC_COUNT_MASK - 1 {
-                return Err(RtError::RefCount {
-                    reason: "niched pair refcount overflowed",
-                });
+            let mut cur = rc;
+            loop {
+                if rc_count_of(cur) >= RC_COUNT_MASK - 1 {
+                    return Err(RtError::RefCount {
+                        reason: "niched pair refcount overflowed",
+                    });
+                }
+                match node.refcount.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(next) => cur = next,
+                }
             }
-            return Ok(());
         }
         if rc >= RC_COUNT_MASK {
             return Err(RtError::RefCount {
@@ -205,11 +215,13 @@ mod tests {
             );
             assert!(heap.dec_rc_niched_pair(raw).is_ok());
             assert_eq!(heap.live_objects(), 1);
-            // 2. Atomic RC overflow error branch.
-            ptr.as_ref()
-                .refcount
-                .store(RC_ATOMIC_BIT | (RC_COUNT_MASK - 1), Ordering::Relaxed);
+            // 2. Atomic RC overflow error branch must NOT mutate or wrap to zero (BUG-3).
+            let at_limit = RC_ATOMIC_BIT | (RC_COUNT_MASK - 1);
+            ptr.as_ref().refcount.store(at_limit, Ordering::Relaxed);
             assert!(heap.inc_rc_niched_pair(raw).is_err());
+            assert_eq!(ptr.as_ref().refcount.load(Ordering::Relaxed), at_limit);
+            assert!(heap.inc_rc_niched_pair(raw).is_err());
+            assert_eq!(ptr.as_ref().refcount.load(Ordering::Relaxed), at_limit);
             // 3. Non-atomic RC overflow error branch.
             ptr.as_ref()
                 .refcount
