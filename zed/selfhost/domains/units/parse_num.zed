@@ -336,9 +336,9 @@ collapse_slash_spaces(input: Utf8String) -> Utf8String {
   if st.chunks.len == 0 {
     if st.seg_start == 0 && st.cpos == input.len() then input else input.slice(st.seg_start, st.cpos)
   } else {
-    final_chunks = if st.seg_start < st.cpos {
-      st.chunks.push(input.slice(st.seg_start, st.cpos))
-    } else { st.chunks };
+    final_chunks = if st.seg_start < st.cpos { st.chunks.push(input.slice(st.seg_start, st.cpos)) } else {
+      st.chunks
+    };
     join_str_chunks(final_chunks)
   }
 }

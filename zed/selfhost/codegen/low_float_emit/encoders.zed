@@ -159,8 +159,8 @@ local emit_wide_encoders(lang: GpuShaderLang) -> Utf8String {
     ++ "(x), 3u, 8, 7u, 15u, 7u, 0u, 0x80u, sat ? 10u : 2u); }\n"
 }
 
-/// Emits the narrow float (`f8e5m2*`, `f6*`, `f4e2m1`, `e8m0`) encoders and sub-byte int packers for [lang].
-local emit_narrow_encoders_and_pack(lang: GpuShaderLang) -> Utf8String {
+/// Emits the narrow float (`f8e5m2*`, `f6*`, `f4e2m1`, `e8m0`) encoders for [lang].
+local emit_narrow_encoders(lang: GpuShaderLang) -> Utf8String {
   q = shader_fn_qual(lang);
   u = shader_u32_ty(lang);
   f2u = shader_f2u(lang);
@@ -206,7 +206,13 @@ local emit_narrow_encoders_and_pack(lang: GpuShaderLang) -> Utf8String {
     ++ " f = a & 0x007FFFFFu; if (e == 0u) return (f > 0x00600000u) ? 1u : 0u; "
     ++ "if (f > 0x00400000u || (f == 0x00400000u && (e & 1u) != 0u)) e += 1u; "
     ++ "return (e > 254u) ? (sat ? 0xFEu : 0xFFu) : e; }\n"
-    ++ q
+}
+
+/// Emits the sub-byte integer (`i1`, `i2`, `i4`, `u1`, `u2`, `u4`, `t1_58`) packers for [lang].
+local emit_sub_int_packers(lang: GpuShaderLang) -> Utf8String {
+  q = shader_fn_qual(lang);
+  u = shader_u32_ty(lang);
+  q
     ++ u
     ++ " zed_pack_i1(int v, "
     ++ u
@@ -257,7 +263,8 @@ local emit_narrow_encoders_and_pack(lang: GpuShaderLang) -> Utf8String {
 local emit_low_float_encoders_for_lang(lang: GpuShaderLang) -> Utf8String = emit_encoder_core_hdr(lang)
   ++ emit_encoder_core_body(lang)
   ++ emit_wide_encoders(lang)
-  ++ emit_narrow_encoders_and_pack(lang);
+  ++ emit_narrow_encoders(lang)
+  ++ emit_sub_int_packers(lang);
 
 /// Emits bit-exact CUDA `__device__ __forceinline__` encoders & sub-byte packers.
 emit_cuda_low_float_encoders() -> Utf8String = emit_low_float_encoders_for_lang(#cuda);

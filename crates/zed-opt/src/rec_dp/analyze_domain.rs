@@ -53,6 +53,7 @@ impl ParamDomain {
 /// Inputs shared by the domain planner.
 pub(crate) struct DomainInput<'a> {
     pub(crate) body: RegionId,
+    pub(crate) scan: &'a BodyScan,
     pub(crate) pcs: &'a [PathCond],
     pub(crate) calls: &'a [(NodeId, usize)],
     pub(crate) deps: &'a [Vec<i64>],
@@ -308,7 +309,7 @@ fn plan_matrix(
         .calls
         .iter()
         .all(|&(c, _)| module.nodes.get(c).is_some_and(|n| n.region == leaf));
-    if leaf == inp.body || !same_leaf {
+    if leaf == inp.body || !same_leaf || !leaf_forwards_cleanly(ctx, inp.scan, leaf, inp.body) {
         return None;
     }
     let lag_of = inp
@@ -335,6 +336,48 @@ fn plan_matrix(
         constant: form[lag],
         n0,
     })
+}
+
+/// True when `leaf`'s single result flows unchanged through pure `Gamma`s to `body.results[0]`.
+fn leaf_forwards_cleanly(
+    ctx: &GuardCtx<'_>,
+    scan: &BodyScan,
+    leaf: RegionId,
+    body: RegionId,
+) -> bool {
+    use PrimOp::{ArrayGet, BytesGet, Div, MapGet, Mod, StrByteAt, StrCharAt};
+    let m = ctx.module;
+    let clean = |rid: RegionId| -> Option<&[ValueId]> {
+        let reg = m.regions.get(rid)?;
+        let ok = reg.results.len() == 1
+            && !reg.nodes.iter().any(|&nid| {
+                matches!(
+                    m.nodes.get(nid).map(|n| n.kind),
+                    Some(NodeKind::Prim(
+                        Div | Mod | ArrayGet | MapGet | BytesGet | StrByteAt | StrCharAt
+                    ))
+                )
+            });
+        ok.then_some(reg.results.as_slice())
+    };
+    if clean(leaf).is_none() {
+        return false;
+    }
+    let mut cur = leaf;
+    while cur != body {
+        let Some(&(g_nid, _)) = scan.parent.get(cur) else {
+            return false;
+        };
+        let (Some(g_node), Some(&[g_out])) = (m.nodes.get(g_nid), m.node_outputs(g_nid)) else {
+            return false;
+        };
+        let parent_rid = g_node.region;
+        if clean(parent_rid).is_none_or(|res| (ctx.resolve)(res[0]) != g_out) {
+            return false;
+        }
+        cur = parent_rid;
+    }
+    true
 }
 
 /// `[a_1, ..., a_L, c]` with `v == sum a_l f(n - l) + c`, or `None`.
