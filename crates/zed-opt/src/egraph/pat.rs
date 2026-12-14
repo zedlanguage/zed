@@ -14,6 +14,7 @@ use zed_ds::Id;
 use zed_hash::FastHashMap;
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
+use super::analysis::MergeReason;
 use super::core::EGraph;
 use super::node::{EAcOp, EBinOp, EClassId, EGraphError, ENode, EUnaryOp};
 
@@ -380,7 +381,12 @@ fn instantiate_node(
                 .iter()
                 .map(|a| memo[a.0 as usize].unwrap_or(EClassId(0)))
                 .collect();
-            eg.add_ac_flattened(*op, &resolved)
+            let exact = eg.add(ENode::AcMulti(*op, resolved.clone()))?;
+            let flat = eg.add_ac_flattened(*op, &resolved)?;
+            if eg.find(exact)? != eg.find(flat)? {
+                let _ = eg.union(exact, flat, MergeReason::AcCanonicalize)?;
+            }
+            eg.find(flat)
         }
         EPatNode::CtSelect {
             cond,

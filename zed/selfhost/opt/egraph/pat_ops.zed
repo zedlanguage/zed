@@ -10,11 +10,14 @@
 //! children exist before their parents. Complexity: $O(p)$ for validation and instantiation of a $p$-node
 //! pattern, plus the insertion cost per node.
 
+import opt.egraph.analysis.{mr_ac_canon};
+
 import opt.egraph.core.{EGraph, EgIdResult, eg_add, eg_find};
 
 import opt.egraph.core_ac.{eg_add_ac_flattened};
 
 import opt.egraph.node.{
+  enode_ac_multi,
   enode_binary,
   enode_const_bool,
   enode_const_f32,
@@ -27,6 +30,8 @@ import opt.egraph.node.{
 };
 
 import opt.egraph.node_limits.{eg_err_is_ok, eg_err_ok};
+
+import opt.egraph.rebuild.{eg_union};
 
 import opt.egraph.pat.{
   EPat,
@@ -273,6 +278,24 @@ epat_validate_rhs_vars(rhs: EPat, lhs: EPat) -> EmatchError {
   }.err
 }
 
+/// Inserts exact-arity and flattened `AcMulti` nodes, bridging them via `AcCanonicalize`.
+local instantiate_ac_multi(eg: EGraph, op: int, resolved: [int]) -> EgIdResult {
+  ex = eg_add(eg, enode_ac_multi(op, resolved));
+  if !eg_err_is_ok(ex.err) { ex } else {
+    fl = eg_add_ac_flattened(ex.eg, op, resolved);
+    if !eg_err_is_ok(fl.err) { fl } else {
+      fe = eg_find(fl.eg, ex.id);
+      if !eg_err_is_ok(fe.err) { fe } else {
+        ff = eg_find(fe.eg, fl.id);
+        if !eg_err_is_ok(ff.err) || fe.id == ff.id { ff } else {
+          u = eg_union(ff.eg, fe.id, ff.id, mr_ac_canon());
+          if !eg_err_is_ok(u.err) { EgIdResult(eg: u.eg, id: 0, err: u.err) } else { eg_find(u.eg, ff.id) }
+        }
+      }
+    }
+  }
+}
+
 /// Instantiates one postorder-ready [node] into [eg] using already-instantiated [memo] children.
 ///
 /// ## Params
@@ -317,7 +340,7 @@ local instantiate_node(
       while i < node.children.len;
       out' = out.push(get_int(memo, get_int(node.children, i, 0), 0));
     }.out;
-    if node.tag == 9 { eg_add_ac_flattened(eg, node.op, resolved) } else {
+    if node.tag == 9 { instantiate_ac_multi(eg, node.op, resolved) } else {
       eg_add(eg, enode_op(node.op, resolved))
     }
   }
