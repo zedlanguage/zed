@@ -9,7 +9,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::{BytePos, FileId, Span};
-use zed_zir::port_ops::OP_HEAP_ALLOC_BYTES;
+use zed_zir::port_ops::OP_CLOCK_MONOTONIC_NS;
 use zed_zir::{
     ApplyTarget, ConstVal, DagChunkMeta, DagScheduleEmitSpec, DomainSummary, EdgeFact, ForkMode,
     FuncId, IntInterval, JoinMode, ModuleBuilder, ModuleRcPlan, NodeId, NodeKind, ParBoolOp,
@@ -245,7 +245,7 @@ fn lower_all_node_kinds_par_lambda_port_theta_else() -> Res<()> {
     }
     let _ = b.emit_par_bool(r, ParBoolOp::And, false, &[], &pbr, bf, sp)?;
     let psum = emit_par_fork_and_dag(&mut b, r, sp)?;
-    let opc = c_int(&mut b, r, i64::from(OP_HEAP_ALLOC_BYTES), sp)?;
+    let opc = c_int(&mut b, r, i64::from(OP_CLOCK_MONOTONIC_NS), sp)?;
     let _ = b.emit_port_call(r, SymId(1), PortOp::Sync, &[ps[0], opc], &[st_f], sp)?;
     let (_, res) = b.emit_prim(r, PrimOp::Add, &[eo[0], psum], i64_f(), sp)?;
     b.set_region_results(r, &[res])?;
