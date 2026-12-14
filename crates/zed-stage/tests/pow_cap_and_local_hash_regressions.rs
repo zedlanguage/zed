@@ -270,9 +270,13 @@ fn mix_local_l2_disambiguates_same_named_callees_and_outer_captures() -> TestRes
     let make_lam = |b_cap: &mut ModuleBuilder,
                     captured: ValueId|
      -> Result<(RegionId, ValueId), Box<dyn Error>> {
-        let (lrid, _) = b_cap.create_region(RegionKind::Lambda, &[ParamSpec::new(int_fact())])?;
+        let (lrid, _) = b_cap.create_region(
+            RegionKind::Lambda,
+            &[ParamSpec::new(int_fact()), ParamSpec::new(int_fact())],
+        )?;
         let (_, lp) = b_cap.emit_load_param(lrid, 0, int_fact(), sp)?;
-        let (_, s) = b_cap.emit_prim(lrid, PrimOp::Add, &[lp, captured], int_fact(), sp)?;
+        let (_, lc) = b_cap.emit_load_param(lrid, 1, int_fact(), sp)?;
+        let (_, s) = b_cap.emit_prim(lrid, PrimOp::Add, &[lp, lc], int_fact(), sp)?;
         b_cap.set_region_results(lrid, &[s])?;
         let (_, lv) = b_cap.emit_lambda(crid, lrid, 1, 1, &[captured], int_fact(), sp)?;
         Ok((lrid, lv))

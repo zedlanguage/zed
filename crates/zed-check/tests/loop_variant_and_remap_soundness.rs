@@ -290,10 +290,17 @@ fn expr_remap_propagates_effects_idempotency_memoized_and_erased_checks() -> Tes
 @foreign(writesExternal: true, idempotentWrite: true)
 kv_put: (int, int) -> int;
 
+@idempotent
+@foreign(writesExternal: true, idempotentWrite: true)
+fetch_map: (int) -> Map(int, int);
+
 @foreign(writesExternal: true)
 log_append: (int) -> int;
 
-remap_idemp(m: Map(int, int)) -> Map(int, int) =
+remap_idemp_src(k0: int) -> Map(int, int) =
+    fetch_map(k0) as k -> v into k -> (v + 1);
+
+remap_loop_write(m: Map(int, int)) -> Map(int, int) =
     m as k -> v into k -> kv_put(k, v);
 
 remap_non_idemp(m: Map(int, int)) -> Map(int, int) =
@@ -309,10 +316,13 @@ bad_memo_remap(m: Map(int, int)) -> Map(int, int) =
         "expected E_MEMOIZED_IMPURE when Expr::Remap performs external write: {:?}",
         typed.diags.as_slice()
     );
-    let idemp_def = find_def(&resolved, &interner, "remap_idemp")?;
+    let idemp_src_def = find_def(&resolved, &interner, "remap_idemp_src")?;
+    let loop_write_def = find_def(&resolved, &interner, "remap_loop_write")?;
     let non_idemp_def = find_def(&resolved, &interner, "remap_non_idemp")?;
-    assert!(typed.def_writes_external(idemp_def));
-    assert!(typed.def_idempotent_write(idemp_def));
+    assert!(typed.def_writes_external(idemp_src_def));
+    assert!(typed.def_idempotent_write(idemp_src_def));
+    assert!(typed.def_writes_external(loop_write_def));
+    assert!(!typed.def_idempotent_write(loop_write_def));
     assert!(typed.def_writes_external(non_idemp_def));
     assert!(!typed.def_idempotent_write(non_idemp_def));
 
