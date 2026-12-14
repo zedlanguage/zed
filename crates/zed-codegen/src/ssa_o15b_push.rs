@@ -399,10 +399,9 @@ fn is_add_one(zir: &ZirModule, p: ValueId, next: ValueId) -> bool {
         else {
             return false;
         };
-        matches!(
-            zir.nodes.get(cn).map(|n| n.kind),
-            Some(NodeKind::Const(cid)) if matches!(zir.const_val(cid), Some(ConstVal::Int(n)) if n.to_i64() == Some(1))
-        )
+        let c1 =
+            |cid| matches!(zir.const_val(cid), Some(ConstVal::Int(n)) if n.to_i64() == Some(1));
+        matches!(zir.nodes.get(cn).map(|n| n.kind), Some(NodeKind::Const(cid)) if c1(cid))
     };
     matches!(
         zir.node_inputs(node),

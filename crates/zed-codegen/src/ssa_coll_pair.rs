@@ -1,6 +1,8 @@
 //! Inline Cranelift SSA fast paths for 2-tuple slab allocation, `TupleGet`, and `AtomIs`
 //! (`Wave O3-A` / `P0-5`).
 
+#![forbid(unsafe_code)]
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
@@ -191,7 +193,13 @@ pub(crate) fn emit_tuple_get_fast<M: Module>(
     fl.builder.seal_block(load_blk);
     let et = fl.builder.ins().load(types::I64, mem, tp, elem_off);
     let ep = fl.builder.ins().load(types::I64, mem, tp, elem_off + 8);
-    emit_inline_heap_retain_to_join(fl, et, ep, join_blk);
+    if fl.mctx.ext.o15b.active_borrowed_tuple_get {
+        fl.builder
+            .ins()
+            .jump(join_blk, &[BlockArg::Value(et), BlockArg::Value(ep)]);
+    } else {
+        emit_inline_heap_retain_to_join(fl, et, ep, join_blk);
+    }
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.set_cold_block(slow_blk);

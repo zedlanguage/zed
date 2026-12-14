@@ -181,7 +181,7 @@ fn build_hoist_zir() -> (ZirModule, RegionId, [ValueId; 3], [ValueId; 2]) {
 }
 
 #[test]
-fn o15b_hoist_self_tail_direct_covers_all_guards_aliases_and_else_arms() {
+fn o15b_hoist_self_tail_direct_covers_all_guards_aliases_and_else_arms() -> TestRes {
     let (z, body, params, [g_a1, g_a2]) = build_hoist_zir();
     let opt_off = analyze_module_opts(&ZirModule::new(), &ModuleRcPlan::default(), false);
     let opt_on = analyze_module_opts(&ZirModule::new(), &ModuleRcPlan::default(), true);
@@ -196,33 +196,26 @@ fn o15b_hoist_self_tail_direct_covers_all_guards_aliases_and_else_arms() {
     vmap.insert(params[0], SsaVal::Word(zero, zero));
     vmap.insert(params[1], SsaVal::Word(zero, zero));
     let mut licm = FlatLicmCache::default();
-    let _ = hoist_self_tail_flat_headers(
-        &mut bdr,
-        (&z, &opt_off, body),
-        (&params, &[2]),
-        &vmap,
-        &mut licm,
-    );
-    let _ = hoist_self_tail_flat_headers(
-        &mut bdr,
-        (&z, &opt_on, body),
-        (&params, &[0, 1, 2]),
-        &vmap,
-        &mut licm,
-    );
-    let _ = hoist_self_tail_flat_headers(
-        &mut bdr,
-        (&z, &opt_on, body),
-        (&params, &[2]),
-        &vmap,
-        &mut licm,
-    );
+    for (opt, carried) in [
+        (&opt_off, &[2][..]),
+        (&opt_on, &[0, 1, 2][..]),
+        (&opt_on, &[2][..]),
+    ] {
+        let _ = hoist_self_tail_flat_headers(
+            &mut bdr,
+            (&z, opt, body),
+            (&params, carried),
+            &vmap,
+            &mut licm,
+        );
+    }
     assert!(licm.has_matching(params[0], ObjTag::FlatI64));
     assert!(licm.has_matching(g_a1, ObjTag::FlatI64));
     assert!(licm.has_matching(params[1], ObjTag::FlatF64));
     assert!(licm.has_matching(g_a2, ObjTag::FlatF64));
     bdr.ins().return_(&[]);
-    bdr.finalize(crate::host_isa(OptLevel::Fast).unwrap().frontend_config());
+    bdr.finalize(crate::host_isa(OptLevel::Fast)?.frontend_config());
+    Ok(())
 }
 
 fn reg_rc(region: RegionId, order: Vec<NodeId>, entry: Vec<RcOp>, exit: Vec<RcOp>) -> RegionRcPlan {
@@ -235,25 +228,25 @@ fn reg_rc(region: RegionId, order: Vec<NodeId>, entry: Vec<RcOp>, exit: Vec<RcOp
     }
 }
 
+fn nrc(pre: Vec<RcOp>, post: Vec<RcOp>) -> NodeRcOps {
+    NodeRcOps {
+        input_modes: Vec::new(),
+        pre,
+        post,
+    }
+}
+
 fn build_borrowed_tuple_fixture() -> (ZirModule, RegionId, ModuleRcPlan, ValueId) {
     let mut z = ZirModule::new();
     let body = reg(&mut z, RegionKind::Function);
-    let p0 = param(&mut z, body, 0);
-    let p_bad = param(&mut z, body, 1);
-    let i2 = ZirType::Tuple(vec![ZirType::Int, ZirType::Int]);
-    z.edge_facts.insert(p0, EdgeFact::typed(i2));
-    let bad_u = ZirType::Union(vec![ZirType::Atom(SymId(1)), ZirType::Int]);
-    z.edge_facts.insert(p_bad, EdgeFact::typed(bad_u));
+    let (p0, p_bad) = (param(&mut z, body, 0), param(&mut z, body, 1));
     let (n_ok, tg_ok) = node(&mut z, body, NodeKind::Prim(PrimOp::TupleGet(0)), &[p0]);
+    let (n_dt, _) = node(&mut z, body, NodeKind::Prim(PrimOp::TupleGet(0)), &[p0]);
+    let _ = prim(&mut z, body, PrimOp::TupleGet(5), &[p0]);
     let _ = prim(&mut z, body, PrimOp::TupleGet(0), &[p_bad]);
     let [tg_imp, tg_xr, tg_dup, tg_ru, tg_res, tg_dbl, tg_oth] =
         [0; 7].map(|_| prim(&mut z, body, PrimOp::TupleGet(0), &[p0]));
-    let (n_pred, _) = node(
-        &mut z,
-        body,
-        NodeKind::Prim(PrimOp::AtomIs(SymId(1))),
-        &[tg_ok],
-    );
+    let _ = prim(&mut z, body, PrimOp::AtomIs(SymId(1)), &[tg_ok]);
     let _ = prim(&mut z, body, PrimOp::IsAnyAtom, &[tg_ok]);
     let _ = prim(&mut z, body, PrimOp::Add, &[tg_imp, p0]);
     let child_r = reg(&mut z, RegionKind::GammaBranch);
@@ -265,51 +258,45 @@ fn build_borrowed_tuple_fixture() -> (ZirModule, RegionId, ModuleRcPlan, ValueId
     };
     let _ = node(&mut z, body, gk, &[p0]);
     set_res(&mut z, body, p0);
+    sync(&mut z);
+    z.edge_facts[p0.0 as usize] = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]));
+    let bad_u = ZirType::Union(vec![ZirType::Atom(Some(SymId(1))), ZirType::Int]);
+    z.edge_facts[p_bad.0 as usize] = EdgeFact::typed(bad_u);
 
     let mut rc = ModuleRcPlan::default();
-    let pre = vec![
-        RcOp::Dup(tg_dup),
-        RcOp::TryReuse {
-            from: tg_ru,
-            target_node: n_ok,
-        },
-        RcOp::DropResidual {
-            agg: tg_res,
-            remaining_mask: 1,
-        },
-    ];
-    let post = vec![
-        RcOp::Restitute {
-            value: p0,
-            source_node: n_ok,
-            tag: SymId(1),
-        },
-        RcOp::Drop(tg_dbl),
-    ];
-    let ops_ok = NodeRcOps {
-        input_modes: Vec::new(),
-        pre,
-        post,
+    let ru = RcOp::TryReuse {
+        from: tg_ru,
+        target_node: n_ok,
     };
-    rc.node_ops.insert(n_ok, ops_ok);
+    let res = RcOp::DropResidual {
+        agg: tg_res,
+        remaining_mask: 1,
+    };
+    let rest = RcOp::Restitute {
+        value: p0,
+        source_node: n_ok,
+        tag: SymId(1),
+    };
+    rc.node_ops.insert(
+        n_ok,
+        nrc(
+            vec![RcOp::Dup(tg_dup), ru, res],
+            vec![rest, RcOp::Drop(tg_dbl)],
+        ),
+    );
     let dt = RcOp::DismantleTake {
         agg: p0,
         field_index: 0,
         slot_mask: 1,
         dst: tg_dup,
     };
-    let ops_pred = NodeRcOps {
-        input_modes: Vec::new(),
-        pre: Vec::new(),
-        post: vec![dt],
-    };
-    rc.node_ops.insert(n_pred, ops_pred);
+    rc.node_ops.insert(n_dt, nrc(Vec::new(), vec![dt]));
     let exits = [tg_ok, tg_imp, tg_xr, tg_dup, tg_ru, tg_res]
         .map(RcOp::Drop)
         .to_vec();
     rc.regions.insert(
         body,
-        reg_rc(body, vec![n_ok, n_pred], vec![RcOp::Drop(tg_dbl)], exits),
+        reg_rc(body, vec![n_ok, n_dt], vec![RcOp::Drop(tg_dbl)], exits),
     );
     rc.regions.insert(
         child_r,
@@ -332,24 +319,29 @@ fn o15b_borrowed_tuple_get_covers_all_predicates_rc_ops_and_jit_exec() -> TestRe
     let mut jz = ZirModule::new();
     let jb = reg(&mut jz, RegionKind::Function);
     let jp = param(&mut jz, jb, 0);
-    let pair_t = ZirType::Tuple(vec![ZirType::Int, ZirType::Int]);
-    let ju = ZirType::Union(vec![ZirType::Atom(SymId(1)), pair_t]);
-    jz.edge_facts.insert(jp, EdgeFact::typed(ju));
     let jtg = prim(&mut jz, jb, PrimOp::TupleGet(0), &[jp]);
     let jchk = prim(&mut jz, jb, PrimOp::AtomIs(SymId(1)), &[jtg]);
     set_res(&mut jz, jb, jchk);
     jz.entry = Some(func(&mut jz, 1, jb, true));
     sync(&mut jz);
+    let (a1, a2) = (ZirType::Atom(Some(SymId(1))), ZirType::Atom(Some(SymId(2))));
+    let ju = ZirType::Union(vec![
+        a1,
+        a2,
+        ZirType::Tuple(vec![ZirType::Unknown, ZirType::Int]),
+    ]);
+    jz.edge_facts[jp.0 as usize] = EdgeFact::typed(ju);
     let jrc = plan_module_rc(&jz)?;
+    assert!(collect_borrowed_tuple_gets(&jz, jb, &jrc).contains(&jtg));
     let cfg = JitConfig {
         opt_level: OptLevel::Speed,
         ..JitConfig::default()
     };
     let jit = JitModule::compile(&jz, &jrc, cfg)?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let tup = ctx
-        .heap
-        .alloc_tuple_owned(&[&OwnedWord::int(5), &OwnedWord::int(6)])?;
+    let inner = ctx.heap.alloc_tuple_owned(&[&OwnedWord::int(5)])?;
+    let tup = ctx.heap.alloc_tuple_owned(&[&inner, &OwnedWord::int(6)])?;
+    ctx.heap.release(inner)?;
     let res = jit.call_by_name_owned(SymId(1), &mut ctx, &[&tup])?;
     ctx.heap.release(res)?;
     ctx.heap.release(tup)?;

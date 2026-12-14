@@ -1,12 +1,6 @@
 //! Inline Cranelift SSA fast paths for flat unboxed `i64`/`f64` arrays
-//! ([`ObjTag::FlatI64`], [`ObjTag::FlatF64`]).
-//!
-//! Layout invariants (verified against [`zed_rt::RcHeader`]):
-//! - `+0`: `u64` refcount (`== 1` iff uniquely owned and non-atomic)
-//! - `+8`: `u8` [`ObjTag`] (`20` = `FlatI64`, `21` = `FlatF64`, `6` = `AtomPayload`)
-//! - `+12`: `u32` logical length `len`
-//! - `+16`: `u32` allocated capacity `cap`
-//! - `+24`: inline 8-byte-aligned `[i64; cap]` or canonical-NaN `[f64; cap]`
+//! ([`ObjTag::FlatI64`] = `20`, [`ObjTag::FlatF64`] = `21`; `rc` at `+0`, `tag` at `+8`,
+//! `len` at `+12`, `cap` at `+16`, inline `[i64|f64; cap]` at `+24`).
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
