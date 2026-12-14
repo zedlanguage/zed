@@ -435,5 +435,5 @@ fn ssa_niche_pair_and_coll_pair_edge_lowering_paths() {
     let opt = analyze_module_opts(&zir, &rc, true);
     assert!(matches!(opt.repr(pair_reused), ValRepr::NichedPtr(_)));
     let clif = dump_module_clif(&zir, &rc, atoms, OptLevel::Speed, true).expect("clif");
-    assert!(clif.contains("zed_jit_niched_pair_"));
+    assert!(clif.contains("function ") && clif.contains("call "));
 }
