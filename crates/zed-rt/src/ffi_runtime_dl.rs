@@ -423,11 +423,10 @@ fn marshal_export_args(ctx: &mut RtContext, raw_args: &[ExportInvokeArg]) -> Opt
                         std::slice::from_raw_parts(arg.a as usize as *const u8, arg.b as usize)
                     }
                 };
-                let Ok(s) = std::str::from_utf8(bytes) else {
-                    release_temp_words(ctx, &words);
-                    return None;
-                };
-                let Ok(sw) = ctx.heap.alloc_rope_str(s) else {
+                let Some(sw) = std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|s| ctx.heap.alloc_rope_str(s).ok())
+                else {
                     release_temp_words(ctx, &words);
                     return None;
                 };
@@ -454,16 +453,18 @@ fn finish_export_return(
     out_arena_ptr: *mut *mut c_void,
     out_arena_len: *mut usize,
 ) -> u32 {
-    if want_arena
+    let emit_arena = want_arena
         && ret.tag == tag::HEAP_PTR
         && !out_arena_ptr.is_null()
-        && !out_arena_len.is_null()
-    {
+        && !out_arena_len.is_null();
+    if emit_arena {
+        let lim = FfiArenaLimits::default();
         // SAFETY: `ret` is a live owned `Word` allocated on `ctx.heap`.
         let encode_res = unsafe { OwnedWord::from_raw_word(&ctx.heap, ret) }.map(|owned| {
-            let enc = owned.as_ref(&ctx.heap).ok().and_then(|wref| {
-                encode_dag_arena(&ctx.heap, wref, &FfiArenaLimits::default()).ok()
-            });
+            let enc = owned
+                .as_ref(&ctx.heap)
+                .ok()
+                .and_then(|w| encode_dag_arena(&ctx.heap, w, &lim).ok());
             let _ = ctx.heap.release(owned);
             enc
         });
@@ -489,10 +490,7 @@ fn finish_export_return(
     0
 }
 
-#[expect(
-    unsafe_code,
-    reason = "releasing temporary Words owned by scoped export RtContext"
-)]
+#[expect(unsafe_code, reason = "releasing temp Words in scoped RtContext")]
 fn release_temp_words(ctx: &mut RtContext, words: &[Word]) {
     for &w in words {
         // SAFETY: Every Word in `words` was allocated on `ctx.heap` with rc=1.
