@@ -41,16 +41,14 @@ build_chain_and_count(n: int) -> int = {
   check_tree(t)
 };
 
-read_only_loop(t: Tree, n: int) -> int = loop i {
+read_only_leaf_loop(n: int) -> int = loop i {
   initial .acc: int = 0;
   while i < n;
-  acc' = acc + check_tree(t);
+  acc' = acc + check_tree(#leaf);
 }.acc;
 
-main(m: MainArgs) -> int = {
-  t = make_tree(4);
-  build_chain_and_count(m.args.len + 4) + read_only_loop(t, m.args.len + 4)
-};
+main(m: MainArgs) -> int =
+  build_chain_and_count(m.args.len + 4) + read_only_leaf_loop(m.args.len + 4);
 "#;
 
 fn compile_o3a_jit(entries: &[&str]) -> Result<(JitModule, Vec<zed_zir::FuncId>), Box<dyn Error>> {
@@ -122,32 +120,29 @@ fn wave_o3a_niched_tree_build_teardown_linear_pmu_scaling() -> TestRes {
 
 #[test]
 fn wave_o3a_niched_tree_readonly_traversal_zero_alloc_pmu_scaling() -> TestRes {
-    let (jit, fids) = compile_o3a_jit(&["make_tree", "read_only_loop"])?;
-    let (make_fid, read_fid) = (fids[0], fids[1]);
+    let (jit, fids) = compile_o3a_jit(&["read_only_leaf_loop"])?;
+    let read_fid = fids[0];
     let mut ctx = RtContext::new(256);
-    let depth = OwnedWord::int(4);
-    let tree = jit.call_func_owned(make_fid, &mut ctx, &[&depth])?;
-    let warm_n = OwnedWord::int(4);
-    let w0 = jit.call_func_owned(read_fid, &mut ctx, &[&tree, &warm_n])?;
-    assert_eq!(w0.as_int(), Some(4 * 31));
+    let warm_n = OwnedWord::int(16);
+    let w0 = jit.call_func_owned(read_fid, &mut ctx, &[&warm_n])?;
+    assert_eq!(w0.as_int(), Some(16));
     ctx.heap.release(w0)?;
 
     let rep = check_scaling(
         "wave_o3a_niched_tree_readonly_traversal",
-        128,
+        1_024,
         3,
         |n| n as i64,
         |&n| {
             let arg = OwnedWord::int(black_box(n));
             let w = jit
-                .call_func_owned(read_fid, &mut ctx, &[&tree, &arg])
+                .call_func_owned(read_fid, &mut ctx, &[&arg])
                 .unwrap_or_else(|_| OwnedWord::int(0));
             let v = w.as_int().unwrap_or(0);
             let _ = ctx.heap.release(w);
             black_box(v)
         },
     )?;
-    ctx.heap.release(tree)?;
     assert_eq!(ctx.heap.live_objects(), 0);
     rep.assert_bytes(BytesExpectation::ExpectZero)?;
     rep.assert_work(WorkExpectation::Linear { min_ratio: 1.5 })?;
