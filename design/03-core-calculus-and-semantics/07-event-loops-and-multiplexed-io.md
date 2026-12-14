@@ -2,7 +2,7 @@
 
 **Related chapters:** [Kernel Calculus](./01-kernel-calculus.md) · [Streams, Waves & DBSP](./05-streams-waves-and-dbsp.md) · [Ports, Capabilities & Units](./06-ports-capabilities-and-units.md) · [Perceus Resources & `idempotentWrite`](../05-compilation-and-runtime/09-perceus-resources-and-idempotency.md) · [Code Generation & Targets](../05-compilation-and-runtime/04-codegen-and-targets.md) · [Runtime & Parallelism](../05-compilation-and-runtime/05-runtime-and-parallelism.md)
 
-This chapter specifies Zed's first-class **Event Loop** (`EventLoop`) architecture for multiplexing heterogeneous I/O ports, file watchers, timers, OS signals, sockets, and Zed `Stream(T)` pipelines into a single deterministic, capability-gated, backpressure-safe reactor. It serves as the normative foundation for `libzed.sys.event_loop` and Zed's production HTTP/1.1, HTTP/2, HTTP/3 (QUIC), gRPC, and WebSocket server engine ([`docs/TODO.md` §5](../../docs/TODO.md#5-production-web-server-stack--httparena-benchmarks)).
+This chapter specifies Zed's first-class **Event Loop** (`EventLoop`) and **Multi-Loop Network** (`LoopGroup` + typed `Channel(T)` / `BiChannel(A, B)`) architecture for multiplexing heterogeneous I/O ports, file watchers, timers, OS signals, sockets, and Zed `Stream(T)` pipelines across one or many concurrently running reactors with isolated lifecycles, bounded backpressure, and zero shared mutable state. It serves as the normative foundation for `libzed.sys.event_loop` and Zed's production HTTP/1.1, HTTP/2, HTTP/3 (QUIC), gRPC, and WebSocket server engine ([`docs/TODO.md` §5](../../docs/TODO.md#5-event-loop-reactor-production-web-server-stack--httparena-benchmarks)).
 
 ---
 
@@ -379,7 +379,132 @@ struct LoopBounds {
 
 ---
 
-## 7.9 End-to-End Examples and Web-Server Architecture
+## 7.9 Multi-Loop Concurrency, Typed Channels, and `LoopGroup` Networks
+
+**Normative.** Programs are **not** restricted to a single monolithic `EventLoop` in `main`. Any number of independent `EventLoop` instances may run concurrently inside a structured **`LoopGroup`**, each with its own capability subset (`cap`), `DispatchMode`, `ClosePolicy`, `QueueBounds`, and `RestartPolicy`. Loops interact with the outside world through their own I/O ports and communicate with one another exclusively via **typed, bounded, Perceus-owned stream channels** — never via shared mutable memory.
+
+### Unidirectional and Bidirectional Channel Primitives
+
+Channels unify seamlessly with `EventLoop`: every channel read end **is** a first-class `Stream(T)` attachable via `SourceSpec.stream(...)` (participating in chronological `(at, seq)` merging, priority, backpressure, and `ZEDRLOG3` replay), and every write end is a typed `Sink(T)` driven via loop actions (`#send(tx, msg)`) or non-blocking/async send helpers.
+
+```zed
+type ChannelTopology =
+  | #spsc                          // single writer -> single reader (lock-free cache-line ring)
+  | #mpsc                          // multiple cloneable Sinks -> single reader Stream
+  | #broadcast(subscribers: int[1..=4096]); // 1 writer -> N independent bounded reader cursors
+
+type StartPolicy =
+  | #buffer(connectTimeout: Duration | #none)    // default: accept up to highWater before reader attaches
+  | #waitForPeer(timeout: Duration | #none);     // hold writes/start until peer endpoint attaches
+
+type CloseDrainPolicy =
+  | #drainBuffered                 // default: reader receives every buffered item before #eof
+  | #discardOnAbort;               // drop queued items immediately on abnormal peer abort/crash
+
+struct ChannelPolicy {
+  topology: ChannelTopology,       // default: #spsc
+  queue: QueueBounds,              // default: highWater=4096, lowWater=2048, maxBytes=16 MiB, overflow=#block
+  start: StartPolicy,              // default: #buffer(connectTimeout: #none)
+  closeDrain: CloseDrainPolicy,    // default: #drainBuffered
+  liveness: LivenessFilter,        // default: #stateChanges
+}
+
+// Unidirectional channel: returns uniquely owned (write end, read end).
+channel<T>(policy: ChannelPolicy = ChannelPolicy.default()) -> (Sink(T), Stream(T));
+
+// Bidirectional duplex channel: two independent bounded unidirectional rings
+// with independent water marks and independent half-close (like TCP shutdown).
+struct Peer<Out, In> {
+  tx: Sink(Out),
+  rx: Stream(In),
+}
+
+biChannel<A, B>(
+  aToB: ChannelPolicy = ChannelPolicy.default(),
+  bToA: ChannelPolicy = ChannelPolicy.default(),
+) -> (Peer(A, B), Peer(B, A));
+
+// Correlated one-shot request-response (linear/affine reply token):
+// forgetting to reply or dropping ReplySink(R) automatically delivers #peerClosed to requester.
+struct ReplySink<R> { ... }        // affine: at most one send; drop delivers #peerClosed
+```
+
+**Zero-copy cross-loop ownership transfer:** Because Zed values are immutable and Perceus-managed, sending a value `v` with `rc == 1` over `Sink(T)` transfers its pointer across the ring buffer in $`O(1)`$ with **zero deep copy** and **zero synchronization beyond the ring's release/acquire head-tail index**. Shared values (`rc > 1`) retain exact atomic-upgrade reference counts until consumed and dropped by the receiving loop.
+
+### Channel Endpoint Lifecycle FSM (Solving Asymmetric Start & Shutdown Order)
+
+When Loop A (writer) and Loop B (reader) are spawned concurrently, they may start, initialize, restart, or terminate at completely different times. Channels avoid both spurious early-EOF races and indefinite hangs through an explicit **6-state Channel Endpoint FSM** owned by the shared bounded ring control block:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Unbound : channel() / biChannel() creates both endpoints
+    Unbound --> HalfAttached : one endpoint attached to a running loop
+    Unbound --> Aborted : either endpoint dropped before attach (#neverStarted)
+    HalfAttached --> Active : second endpoint attaches to its loop
+    HalfAttached --> Aborted : unattached peer dropped (#neverStarted) or connectTimeout
+    Active --> HalfClosed : all Sinks closed (closeWrite / normal loop exit)
+    Active --> Aborted : Sink aborted or Reader closed/crashed (#peerClosed)
+    HalfClosed --> Drained : Reader consumes final buffered item -> #eof
+    HalfClosed --> Aborted : Reader closes early or #discardOnAbort triggered
+    Drained --> [*] : rc == 0 ring freed
+    Aborted --> [*] : rc == 0 ring freed
+```
+
+Every asymmetric lifecycle edge case has a single deterministic behavior:
+
+| Lifecycle Scenario | Default Behavior (`#buffer` + `#drainBuffered`) | Configurable Override |
+|---|---|---|
+| **Writer starts before Reader** (`tx` active while `rx` is still `#unbound`) | `tx` enqueues immediately up to `highWater` / `maxBytes`; if the ring fills before `rx` attaches, `tx` enters `#backpressured` (pausing Loop A's own upstream ports via `#block` without blocking any OS thread). When Loop B attaches `rx`, all queued items drain in strict FIFO order and `tx` resumes at `lowWater`. | `#waitForPeer(timeout: 5 s)` holds `tx` paused until `rx` attaches, or emits `#peerStartTimeout` on expiry. |
+| **Reader starts before Writer** (`rx` active while `tx` is still `#unbound`) | Because live `Sink` handle count $`W \gt 0`$, `rx` stays open in `#channelPending` (**never** firing a spurious `#eof`!) and waits cleanly for the first item. | If the creator drops `tx` without attaching it (e.g., Loop A fails initialization), $`W`$ drops to `0` and `rx` **immediately** receives `#portUnavailable(#neverStarted)` — zero hang. Optional `connectTimeout` bounds startup skew. |
+| **Writer closes cleanly while Reader runs** (`tx.close()` or Loop A graceful stop) | Ring enters `#halfClosed`: Loop B receives **every** remaining buffered item in strict FIFO order, and **only after** the buffer empties receives `#eof` + liveness `#portUnavailable(#peerClosed)`. | `closeDrain: #discardOnAbort` discards buffered items on abnormal abort while still draining on clean `close()`. |
+| **Reader closes or crashes while Writer runs** (`rx` dropped or Loop B stops) | Ring transitions immediately to `#aborted`: any backpressured `tx` wakes immediately, future sends return `#peerClosed`, and Loop A receives `#portUnavailable(#peerClosed)` on its sink liveness handle — preventing blocked-writer deadlock. | Loop A's handler decides via `LoopAction` whether to `#stop`, drop the peer, or await a supervised replacement. |
+| **Bidirectional half-close** (`Peer(A, B)`) | `peer.tx.close()` sends EOF on `A -> B` while keeping `peer.rx` (`B -> A`) fully open to drain in-flight responses (identical to TCP `shutdown(SHUT_WR)`). | `peer.closeBoth()` closes `tx` and detaches `rx` atomically. |
+| **Supervised loop restart** (`RestartPolicy` in `LoopGroup`) | When Loop B crashes under `RestartPolicy.restart(...)`, the `LoopGroup` supervisor **retains ownership** of `rx` / `Peer` across restarts (Erlang/OTP handover). Loop A's `tx` stays open (buffering or backpressuring cleanly) until Loop B reattaches! Only when `maxRestarts` is exhausted does the supervisor drop the endpoint and signal `#peerClosed` to Loop A. | `handover: #dropOnRestart` closes the old channel on crash so peers re-establish fresh sessions. |
+
+### Structured `LoopGroup` Specification and Capability Partitioning
+
+Concurrent event loops are declared inside a structured **`LoopGroup`** scope (never detached fire-and-forget daemon threads). Channels are created **before** loops start, and each `LoopSpec` receives **only** the channel endpoints and OS capabilities it explicitly needs:
+
+```zed
+type GroupExitPolicy =
+  | #waitAll                           // wait until every loop finishes cleanly
+  | #cancelSiblingsOnError             // default: if any loop exits non-zero / exhausts restarts, cancel siblings with drainGrace
+  | #cancelAllOnAnyExit;               // first loop to stop initiates graceful shutdown of the entire group
+
+type RestartPolicy =
+  | #never                             // default: do not restart loop on exit
+  | #onError(reopen: ReopenPolicy, handover: #keepChannels | #dropOnRestart)
+  | #always(reopen: ReopenPolicy, handover: #keepChannels | #dropOnRestart);
+
+struct LoopSpec<S> {
+  name: Utf8String,
+  config: LoopConfig,
+  sources: [SourceSpec],               // external ports + incoming Stream(T) / Peer.rx channels
+  sinks: [SinkRef],                    // outgoing Sink(T) / Peer.tx channels tracked for backpressure & liveness
+  restart: RestartPolicy,
+  drainGrace: Duration,                // default: 5 s
+  init: () -> S,
+  step: (S, EventEnvelope) -> LoopAction(S),
+}
+```
+
+### Compile-Time Channel Deadlock Prevention (`S0` Static Topology Proof)
+
+Bounded bidirectional channels (`BiChannel(A, B)`) and cyclic multi-loop graphs ($`A \to B \to C \to A`$) are a notorious source of deadlocks in Go/CSP systems when both sides fill their send buffers and block synchronously before reading. Zed eliminates this class of deadlocks **at compile time** in $`O(V + E)`$ graph traversal over the `LoopGroup`:
+
+1. **Acyclic pipelines (`DeadlockFreeTopology` certificate):** When the directed channel graph `G = (Loops, Channels)` is a DAG, `#block` backpressure propagates strictly upstream from sinks to ingress ports with **provable deadlock freedom**.
+2. **Cyclic & bidirectional topologies (`BiChannel` or loop cycles):**
+   - `LoopAction.#send(tx, msg)` is **loop-integrated non-blocking**: when `tx` hits `highWater`, Loop A marks `tx` backpressured (pausing *upstream* external sources that feed `tx`), while **continuing to drain `rx` on every tick** — so two peers connected by `BiChannel(A, B)` never stall reading each other's traffic!
+   - Synchronous blocking writes (`tx.sendBlocking(msg)`) are **statically forbidden** on any edge belonging to a cycle in `G` (`E_EVENT_LOOP_CHANNEL_DEADLOCK_CYCLE`), with a verified repair menu offering `#send` (loop-integrated), `#trySend`, or a non-blocking `overflow` policy (`#dropOldest` / `#dropNewest` / `coalesce`).
+
+### Universal `S0` Partial Evaluation of `LoopGroup`
+
+- **Multi-core native targets:** Each `LoopSpec` runs on its own OS thread (or `shards: #perCore` thread pool), communicating across lock-free cache-line-padded SPSC/MPSC rings with eventfd/`EVFILT_USER`/IOCP wakeup only on empty-to-nonempty and full-to-`lowWater` transitions (`0` syscalls on steady-state bursts).
+- **Single-core / `--no-threads` / `wasm32` targets:** `S0 mix` automatically **fuses all loops in a `LoopGroup` onto one cooperative threadless reactor**, compiling cross-loop channels into plain non-atomic `FlatRing` buffers (`0` OS threads, `0` atomics, `0` futexes) while preserving identical chronological `(at, seq)` delivery, hysteresis backpressure, and `ZEDRLOG3` replay logs!
+
+---
+
+## 7.10 End-to-End Examples and Web-Server Architecture
 
 ### Example 1 — Multi-Port Service with File Watcher, Keep-Alive, Exponential Reopen, and Liveness Events
 
@@ -563,9 +688,125 @@ serve_http(addr: Utf8String, routes: Router, signals: Stream(Signal)) -> int {
 }
 ```
 
+### Example 3 — Multi-Loop Concurrent Network (`BiChannel` Ingress <-> DB Writer + Broadcast Config Reloader)
+
+```zed
+// Three concurrent event loops with isolated capabilities, supervised channel handover,
+// and provably deadlock-free bidirectional + broadcast communication.
+run_service(
+  addr: Utf8String,
+  cfg_path: Path,
+  db_url: Utf8String,
+  signals: Stream(Signal),
+) -> int {
+  // 1. Pre-allocate typed bounded channels before spawning any loop (zero start-order races).
+  (cfg_tx, cfg_subs) = channel<ConfigDelta>(ChannelPolicy(
+    topology: #broadcast(subscribers: 2),
+    queue: QueueBounds(highWater: 64, lowWater: 32, maxBytes: 1 MiB, lowWaterBytes: 512 KiB, overflow: #dropOldest),
+    start: #buffer(connectTimeout: #none),
+    closeDrain: #drainBuffered,
+    liveness: #stateChanges,
+  ));
+  (ingress_peer, db_peer) = biChannel<DbReq, DbResp>(
+    aToB: ChannelPolicy(
+      topology: #spsc,
+      queue: QueueBounds(highWater: 4096, lowWater: 2048, maxBytes: 16 MiB, lowWaterBytes: 8 MiB, overflow: #block),
+      start: #buffer(connectTimeout: 5 s),
+      closeDrain: #drainBuffered,
+      liveness: #stateChanges,
+    ),
+    bToA: ChannelPolicy(
+      topology: #spsc,
+      queue: QueueBounds(highWater: 4096, lowWater: 2048, maxBytes: 16 MiB, lowWaterBytes: 8 MiB, overflow: #block),
+      start: #buffer(connectTimeout: 5 s),
+      closeDrain: #drainBuffered,
+      liveness: #stateChanges,
+    ),
+  );
+
+  // 2. Run all 3 loops concurrently under structured supervision.
+  LoopGroup.run(
+    onExit: #cancelSiblingsOnError,
+    drainGrace: 10 s,
+    loops: [
+      // Loop 1: File-watcher config reloader (holds ONLY port(Files) + cfg_tx).
+      LoopSpec(
+        name: "config-watcher",
+        config: LoopConfig.serial(),
+        sources: [
+          SourceSpec.watchFile(tag: #cfg, path: cfg_path, overflow: #coalesce(#latest)),
+          SourceSpec.signals(#sig, signals, priority: 100),
+        ],
+        sinks: [cfg_tx.as_ref()],
+        restart: #never,
+        drainGrace: 2 s,
+        init: () -> (),
+        step: (st, env) -> match env.event {
+          #data(#cfg, _, delta) -> #batch(st, [#send(cfg_tx, delta)]),
+          #data(#sig, _, #signal(#sigterm | #sigint)) -> #stop(exit: 0, drainGrace: 2 s),
+          _ -> #continue(st),
+        },
+      ),
+      // Loop 2: DB writer loop (holds ONLY DB socket + db_peer + cfg_subs[0]; restarts with channel handover!).
+      LoopSpec(
+        name: "db-writer",
+        config: LoopConfig.serial(),
+        sources: [
+          SourceSpec.stream(tag: #req, stream: db_peer.rx, priority: 20),
+          SourceSpec.stream(tag: #cfg, stream: cfg_subs[0], priority: 50),
+        ],
+        sinks: [db_peer.tx.as_ref()],
+        restart: #onError(
+          reopen: ReopenPolicy(
+            maxAttempts: #count(10),
+            backoff: #exponential(initial: 100 ms, factor: 2.0, maxDelay: 10 s, jitter: #full),
+            frequencyCap: #none,
+            resetAfter: 60 s,
+            retryOn: #anyFailure,
+          ),
+          handover: #keepChannels,           // ingress_peer stays open & buffered while db-writer restarts!
+        ),
+        drainGrace: 5 s,
+        init: () -> DbState.connect(db_url),
+        step: (st, env) -> match env.event {
+          #data(#req, _, req) -> {
+            (st2, resp) = st.apply(req);
+            #batch(st2, [#send(db_peer.tx, resp)])
+          },
+          #data(#cfg, _, delta) -> #continue(st.reconfigure(delta)),
+          #liveness(#portUnavailable(#req, _, #peerClosed)) -> #stop(exit: 0, drainGrace: 2 s),
+          _ -> #continue(st),
+        },
+      ),
+      // Loop 3: HTTP ingress loop (holds ONLY port(Socket) + ingress_peer + cfg_subs[1]).
+      LoopSpec(
+        name: "http-ingress",
+        config: LoopConfig.keyed_per_core(),
+        sources: [
+          SourceSpec.listen(tag: #accept, addr:, reusePort: true, wait: #registered(#edge)),
+          SourceSpec.stream(tag: #dbResp, stream: ingress_peer.rx, priority: 30),
+          SourceSpec.stream(tag: #cfg, stream: cfg_subs[1], priority: 50),
+          SourceSpec.signals(#sig, signals, priority: 100),
+        ],
+        sinks: [ingress_peer.tx.as_ref()],
+        restart: #never,
+        drainGrace: 10 s,
+        init: () -> IngressState.empty(),
+        step: (st, env) -> match env.event {
+          #data(#dbResp, _, resp) -> finish_http_request(st, resp),
+          #data(#cfg, _, delta) -> #continue(st.update_routes(delta)),
+          #data(#sig, _, #signal(#sigterm | #sigint)) -> #stop(exit: 0, drainGrace: 10 s),
+          _ -> handle_ingress_io(st, env, ingress_peer.tx),
+        },
+      ),
+    ],
+  )
+}
+```
+
 ---
 
-## 7.10 Deterministic Testing, Diagnostics, and Implementation Layering
+## 7.11 Deterministic Testing, Diagnostics, and Implementation Layering
 
 ### Deterministic Virtual-Time Testing (`TestClockRt` + `MockPortHost`)
 
@@ -574,6 +815,7 @@ Because `EventLoop` reads time strictly through `port(Clock)` and I/O strictly t
 - **Reconnect & backoff verification:** Script port failures (`#refused`, `#lost`, `#denied`) and advance virtual clock to verify exact exponential delays, jitter bounds, `frequencyCap` throttling, `resetAfter` counter reset, and `#portReopenScheduled` / `#portReopenExhausted` event sequences in microseconds.
 - **Keep-alive verification:** Advance virtual clock past `idle + maxMissed * interval` to test `#open -> #degraded(1) -> #degraded(2) -> #closed(#keepAliveTimeout)` transitions deterministically.
 - **Backpressure hysteresis verification:** Flood a mock source past `highWater` / `maxBytes`, assert `is_read_armed(source) == false` and `#portBackpressured` delivery, drain to `lowWater`, and assert `is_read_armed(source) == true` and `#portResumed` delivery, verifying `live_objects() == 0 && open_resources() == 0`.
+- **Multi-loop start-order & handover verification:** Under deterministic `TestClockRt`, start Loop A before Loop B (verifying `#buffer` FIFO drain and `#waitForPeer` timeout), start Loop B before Loop A (verifying `#channelPending` and immediate `#neverStarted` on dropped `Sink`), inject Loop B failure under `#keepChannels` (verifying zero dropped messages across restart), and verify bit-identical execution between multi-threaded and `S0`-fused single-threaded `--no-threads` builds.
 
 ### Compile-Time Diagnostic Catalog
 
@@ -587,9 +829,12 @@ Because `EventLoop` reads time strictly through `port(Clock)` and I/O strictly t
 | `E_EVENT_LOOP_CONCURRENT_STATE_MUTATION` | Handler mutates shared loop state `state'` under `#concurrent` | Switch to `#serial`, `#keyed(key:)`, or snapshot/DBSP state |
 | `E_EVENT_LOOP_BLOCK_ON_NONPAUSABLE` | `overflow: #block` attached to non-pausing source (UDP, `clock`, `watchFile`/`watchDir`) | Choose `#dropOldest`, `#dropNewest`, or `coalesce(...)` |
 | `E_EVENT_LOOP_INVALID_QUEUE_BOUNDS` | `lowWater >= highWater`, `lowWaterBytes >= maxBytes`, `highWater > maxTotalEvents`, or `maxTotalBytes > main @limits(memory:)` under `--strict` | Adjust water marks or loop/memory limits |
+| `E_EVENT_LOOP_CHANNEL_DEADLOCK_CYCLE` | Synchronous blocking `sendBlocking` placed on an edge in a `BiChannel` or multi-loop cycle inside `LoopGroup` | Switch to loop-integrated `#send(tx, msg)`, `#trySend`, or a non-blocking `overflow` policy (`#dropOldest` \| `#dropNewest` \| `coalesce`) |
+| `E_EVENT_LOOP_CHANNEL_UNOWNED_ENDPOINT` | Channel endpoint created inside `LoopGroup` is neither attached to a `LoopSpec` nor explicitly closed | Attach endpoint to a `LoopSpec` source/sink or drop explicitly |
+| `E_EVENT_LOOP_SPSC_CLONE` | Attempting to clone or share a `Sink(T)` whose `ChannelTopology` is `#spsc` | Switch channel `topology:` to `#mpsc` |
 
 ### Implementation Sequencing (Prerequisite to Web Server & HttpArena Benchmarks)
 
 1. **Layer 1 — `libzed.sys.arch` OS Multiplexer & Watcher Primitives:** Non-blocking `io_uring`/`epoll` (Linux), `kqueue`/`FSEvents` (macOS), IOCP/`ReadDirectoryChangesW` (Windows), WASI `poll_oneoff`/poll-watcher, `SO_REUSEPORT`, and TCP keep-alive socket options.
-2. **Layer 2 — `libzed.sys.event_loop` Reactor Engine & Static Checker Rules:** Chronological $`O(\log S)`$ merge heap, hierarchical `CLOCK_MONOTONIC` timer wheel, two-tier hysteresis backpressure, keep-alive & reopen supervisor FSM, `#serial`/`#concurrent`/`#keyed` `S0` specialization, `ZEDRLOG3` replay hooks, and `MockPortHost`/`TestClockRt` test suite (with Core-0 hardware-PMU `1x -> 8x` scaling across source count and queue depth).
+2. **Layer 2 — `libzed.sys.event_loop` Reactor Engine, Typed Channels (`Channel` / `BiChannel` / `LoopGroup`) & Static Checker Rules:** Chronological $`O(\log S)`$ merge heap, hierarchical `CLOCK_MONOTONIC` timer wheel, two-tier hysteresis backpressure, keep-alive & reopen supervisor FSM, `#serial`/`#concurrent`/`#keyed` `S0` specialization, bounded SPSC/MPSC/Broadcast `Channel(T)` & duplex `BiChannel(A, B)` with 6-state lifecycle FSM, `LoopGroup` structured supervision + `#keepChannels` handover + compile-time cycle deadlock check + `S0` single-core cooperative fusion, `ZEDRLOG3` replay hooks, and `MockPortHost`/`TestClockRt` test suite (with Core-0 hardware-PMU `1x -> 8x` scaling across source count, channel fan-in/fan-out, and queue depth).
 3. **Layer 3 — Live Web Server Engine (`zed/lib/net/server.zed`) & HttpArena Benchmarks:** Bind the existing pure-Zed protocol stack (`http1`, `http2`, `http3`, `tls13`, `websocket`, `grpc`, `router`, `http_arena`) directly onto `EventLoop` (thread-per-core `#keyed` sharding) and execute full HttpArena head-to-head benchmarks.
