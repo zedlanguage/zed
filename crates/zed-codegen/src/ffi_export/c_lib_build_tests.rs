@@ -440,6 +440,7 @@ fn c_lib_build_static_overwrite_comma_dir_bad_cache_and_mri_paths() -> TestRes {
         "/tmp/d\x7f.a",
         "/tmp/q\".a",
         "/tmp/q'.a",
+        "/tmp/a,b.a",
     ] {
         assert!(mri_safe_path(Path::new(bad)).is_err());
     }
@@ -460,7 +461,11 @@ fn c_lib_build_static_overwrite_comma_dir_bad_cache_and_mri_paths() -> TestRes {
     let so_art = build_c_library(&module, &rc, &spec, &arena, Some(&interner), &so_cfg)?;
     assert!(!so_art.is_static && so_art.library_path.exists());
 
-    let a_cfg = CLibraryConfig::new(tmp.0.join("libcm.a"));
+    let comma_a = CLibraryConfig::new(tmp.0.join("libcm.a"));
+    assert!(build_c_library(&module, &rc, &spec, &arena, Some(&interner), &comma_a).is_err());
+
+    let ow_tmp = TmpDir::new("static_ow")?;
+    let a_cfg = CLibraryConfig::new(ow_tmp.0.join("libcm.a"));
     let a1 = build_c_library(&module, &rc, &spec, &arena, Some(&interner), &a_cfg)?;
     let a2 = build_c_library(&module, &rc, &spec, &arena, Some(&interner), &a_cfg)?;
     assert!(a1.is_static && a2.is_static && a1.abi_hash == a2.abi_hash);

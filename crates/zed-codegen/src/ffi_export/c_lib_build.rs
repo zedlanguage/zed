@@ -420,8 +420,9 @@ pub(crate) fn mri_safe_path(path: &Path) -> Result<&str, CodegenError> {
         .to_str()
         .ok_or_else(|| link_err("non-UTF8 path in static archive MRI script"))?;
     if s.is_empty()
-        || s.bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'"' || b == b'\'')
+        || s.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'"' | b'\'' | b',' | b';' | b'(' | b')')
+        })
     {
         return Err(link_err(format!("unsafe path for ar -M script: `{s}`")));
     }
