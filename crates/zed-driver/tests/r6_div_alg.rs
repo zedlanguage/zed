@@ -364,7 +364,7 @@ fn r6_div_alg_prelude_privacy_shadowing_builtin_abs_and_negative_controls() -> T
             .starts_with("main() -> f64 = hypot(3.0, 4.0);\n")
     );
     assert!(
-        prepared.source.contains("__zed_prel_alg_f_sqrt"),
+        prepared.source.contains("__zed_prel_alg_trig_cw"),
         "expected private local prelude helper to be mangled"
     );
 
@@ -388,7 +388,7 @@ main() -> (f64, int, f64, bool) = {
 
     // 3. Negative control: private `local` helpers cannot be called from user code.
     for priv_src in [
-        "main() -> f64 = alg_f_sqrt(4.0);\n",
+        "main() -> f64 = alg_trig_cw(1.0, 0.0);\n",
         "main() -> int = alg_isqrt_newton(9, 4);\n",
     ] {
         let u = compile_source("priv_alg.zed", priv_src, CompileConfig::default())?;
