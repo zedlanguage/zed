@@ -31,6 +31,8 @@ mod cov_a_tests;
 mod cov_b_tests;
 #[cfg(test)]
 mod cov_c_tests;
+#[cfg(test)]
+mod cov_d_tests;
 mod emit;
 mod guard;
 mod lower_1d;

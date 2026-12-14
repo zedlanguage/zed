@@ -1,6 +1,8 @@
 //! Comprehensive branch and error-path unit tests for `indexed_dense_scalar`
 //! and `indexed_dense_scalar_lower`.
 
+#![forbid(unsafe_code)]
+
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_resolve::{DefId, Resolution};
@@ -52,7 +54,7 @@ f32_ring(n: int[0..=20], seed: f32) -> f32 {
   x[n] else #notFound -> seed
 }
 
-open_lo_below(n: int[..=40]) -> int {
+open_lo_below(n: int[_..=40]) -> int {
   f[i in 2..<n] = f[i - 1] + f[i - 2] with f[0] = 0, f[1] = 1;
   f[n - 1] else #notFound -> -1
 }
@@ -111,14 +113,14 @@ local nine_bases(n: int[9..=20]) -> int {
 }
 
 local dyn_base_key(n: int[2..=10]) -> int {
-  k = 12;
-  f[i in 1..=n] = i with f[k] = 1;
+  k = 0;
+  f[i in 1..=n] = i with f[k * 0] = 1;
   f[n] else #notFound -> 0
 }
 
 local high_base_key(n: int[2..=10]) -> int {
-  f[i in 1..=n] = i with f[12] = 1;
-  f[n] else #notFound -> 0
+  f[i in 1..=5] = i with f[12] = n;
+  f[5] else #notFound -> 0
 }
 
 main() -> int = dyn_start(4) + unbounded_hi(4) + lhs_not_binder(4)

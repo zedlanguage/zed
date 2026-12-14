@@ -1,17 +1,20 @@
 //! Fail-closed negative-control unit tests for `rec_dp` eligibility,
 //! parameter domain parsing, and unanchored-axis progress checks (`Wave O22A`).
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_zir::{
     Congruence, ConstVal, DomainSummary, FuncId, ModuleBuilder, ParamSpec, PrimOp, Purity,
+    RegionKind,
 };
 
 use super::analyze_domain::ParamDomain;
 use super::lower_tests::{
-    Res, b_f, build_skew_2d, call_self, emit_if, i_f, int_c, iv_fact, shift, sp,
+    Res, assert_jit_eq, b_f, build_skew_2d, call_self, emit_if, i_f, int_c, iv_fact, shift, sp,
 };
 use super::{RecDpConfig, RecDpStats, rec_dp_module};
 
@@ -279,5 +282,190 @@ fn nonlinear_product_and_memoized_tag_dispatch_cleanly() -> Res {
     assert_eq!(st.rolling_lowered, 1);
     assert_eq!(st.matrix_lowered, 0);
     assert_eq!(st.rejected_special, 1);
+    Ok(())
+}
+
+fn add_rolling_fb_and_branch1_funcs(
+    b: &mut ModuleBuilder,
+    it: &mut Interner,
+) -> Result<[SymId; 2], Box<dyn Error>> {
+    let ps1 = [ParamSpec::named(it.intern("n"), i_f())];
+    let roll_fb = it.intern("roll_fb");
+    let (f1, r1, p1) = b.begin_function(roll_fb, &ps1, true, sp())?;
+    let (cm3, c0, c1) = (int_c(b, r1, -3)?, int_c(b, r1, 0)?, int_c(b, r1, 1)?);
+    let low = b.emit_prim(r1, PrimOp::Le, &[p1[0], cm3], b_f(), sp())?.1;
+    let ge0 = b.emit_prim(r1, PrimOp::Ge, &[p1[0], c0], b_f(), sp())?.1;
+    let le1 = b.emit_prim(r1, PrimOp::Le, &[p1[0], c1], b_f(), sp())?.1;
+    let mid = b.emit_prim(r1, PrimOp::And, &[ge0, le1], b_f(), sp())?.1;
+    let base1 = b.emit_prim(r1, PrimOp::Or, &[low, mid], b_f(), sp())?.1;
+    let out1 = emit_if(
+        b,
+        r1,
+        base1,
+        |b, r| int_c(b, r, 2),
+        |b, r| {
+            let (a, d) = (
+                shift(b, r, p1[0], PrimOp::Sub, 1)?,
+                shift(b, r, p1[0], PrimOp::Sub, 2)?,
+            );
+            let (va, vd) = (call_self(b, r, f1, &[a])?, call_self(b, r, f1, &[d])?);
+            Ok(b.emit_prim(r, PrimOp::Mul, &[va, vd], i_f(), sp())?.1)
+        },
+    )?;
+    b.set_region_results(r1, &[out1])?;
+
+    let br1_sym = it.intern("branch1_xor");
+    let (f2, r2, p2) = b.begin_function(br1_sym, &ps1, true, sp())?;
+    let c1b = int_c(b, r2, 1)?;
+    let gt1 = b.emit_prim(r2, PrimOp::Gt, &[p2[0], c1b], b_f(), sp())?.1;
+    let out2 = emit_if(
+        b,
+        r2,
+        gt1,
+        |b, r| {
+            let (a, d) = (
+                shift(b, r, p2[0], PrimOp::Sub, 1)?,
+                shift(b, r, p2[0], PrimOp::Sub, 2)?,
+            );
+            let (va, vd) = (call_self(b, r, f2, &[a])?, call_self(b, r, f2, &[d])?);
+            let sum = b.emit_prim(r, PrimOp::Add, &[va, vd], i_f(), sp())?.1;
+            let one = int_c(b, r, 1)?;
+            Ok(b.emit_prim(r, PrimOp::BitXor, &[sum, one], i_f(), sp())?.1)
+        },
+        |b, r| int_c(b, r, 1),
+    )?;
+    b.set_region_results(r2, &[out2])?;
+    Ok([roll_fb, br1_sym])
+}
+
+fn add_int_gamma2_and_dead_rec_funcs(
+    b: &mut ModuleBuilder,
+    it: &mut Interner,
+) -> Result<[SymId; 2], Box<dyn Error>> {
+    let ps1 = [ParamSpec::named(it.intern("n"), i_f())];
+    let ig2_sym = it.intern("int_gamma2");
+    let (f3, r3, p3) = b.begin_function(ig2_sym, &ps1, true, sp())?;
+    let c1c = int_c(b, r3, 1)?;
+    let le1c = b.emit_prim(r3, PrimOp::Le, &[p3[0], c1c], b_f(), sp())?.1;
+    let out3 = emit_if(
+        b,
+        r3,
+        le1c,
+        |b, r| int_c(b, r, 1),
+        |b, r| {
+            let one = int_c(b, r, 1)?;
+            let sel = b
+                .emit_prim(r, PrimOp::BitAnd, &[p3[0], one], i_f(), sp())?
+                .1;
+            let mut brs = Vec::with_capacity(2);
+            for k in 0..2 {
+                let (br, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+                let (a, d) = (
+                    shift(b, br, p3[0], PrimOp::Sub, 1)?,
+                    shift(b, br, p3[0], PrimOp::Sub, 2)?,
+                );
+                let (va, vd) = (call_self(b, br, f3, &[a])?, call_self(b, br, f3, &[d])?);
+                let sum = b.emit_prim(br, PrimOp::Add, &[va, vd], i_f(), sp())?.1;
+                let kv = int_c(b, br, k)?;
+                let res = b.emit_prim(br, PrimOp::Add, &[sum, kv], i_f(), sp())?.1;
+                b.set_region_results(br, &[res])?;
+                brs.push(br);
+            }
+            Ok(b.emit_gamma(r, sel, &[], &brs, &[i_f()], sp())?.1[0])
+        },
+    )?;
+    b.set_region_results(r3, &[out3])?;
+
+    let dead_sym = it.intern("dead_rec");
+    let (f4, r4, p4) = b.begin_function(dead_sym, &ps1, true, sp())?;
+    let (z4, five4) = (int_c(b, r4, 0)?, int_c(b, r4, 5)?);
+    let lt0 = b.emit_prim(r4, PrimOp::Lt, &[p4[0], z4], b_f(), sp())?.1;
+    let gt5 = b.emit_prim(r4, PrimOp::Gt, &[p4[0], five4], b_f(), sp())?.1;
+    let never = b.emit_prim(r4, PrimOp::And, &[lt0, gt5], b_f(), sp())?.1;
+    let out4 = emit_if(
+        b,
+        r4,
+        never,
+        |b, r| {
+            let (a, d) = (
+                shift(b, r, p4[0], PrimOp::Sub, 1)?,
+                shift(b, r, p4[0], PrimOp::Sub, 2)?,
+            );
+            let (va, vd) = (call_self(b, r, f4, &[a])?, call_self(b, r, f4, &[d])?);
+            Ok(b.emit_prim(r, PrimOp::Add, &[va, vd], i_f(), sp())?.1)
+        },
+        |b, r| int_c(b, r, 3),
+    )?;
+    b.set_region_results(r4, &[out4])?;
+    Ok([ig2_sym, dead_sym])
+}
+
+fn add_linear_form_fallbacks(b: &mut ModuleBuilder, it: &mut Interner) -> Res {
+    let ps1 = [ParamSpec::named(it.intern("n"), i_f())];
+    for kind in 0..10 {
+        let (fid, r0, p) =
+            b.begin_function(it.intern(&format!("lf_fb_{kind}")), &ps1, false, sp())?;
+        let c1 = int_c(b, r0, 1)?;
+        let le1 = b.emit_prim(r0, PrimOp::Le, &[p[0], c1], b_f(), sp())?.1;
+        let out = emit_if(
+            b,
+            r0,
+            le1,
+            |b, r| int_c(b, r, 1),
+            |b, r| {
+                let (s1, s2) = (
+                    shift(b, r, p[0], PrimOp::Sub, 1)?,
+                    shift(b, r, p[0], PrimOp::Sub, 2)?,
+                );
+                let (v1, v2) = (call_self(b, r, fid, &[s1])?, call_self(b, r, fid, &[s2])?);
+                let sum = b.emit_prim(r, PrimOp::Add, &[v1, v2], i_f(), sp())?.1;
+                let (c2, c31, c35) = (
+                    int_c(b, r, 2)?,
+                    int_c(b, r, 1 << 31)?,
+                    int_c(b, r, 1 << 35)?,
+                );
+                let p62 = b.emit_prim(r, PrimOp::Mul, &[c31, c31], i_f(), sp())?.1;
+                let np62 = b.emit_prim(r, PrimOp::Neg, &[p62], i_f(), sp())?.1;
+                let i64_min = b.emit_prim(r, PrimOp::Sub, &[np62, p62], i_f(), sp())?.1;
+                let bad = match kind {
+                    0 => b.emit_prim(r, PrimOp::Add, &[p[0], sum], i_f(), sp())?.1,
+                    1 => b.emit_prim(r, PrimOp::Add, &[sum, p[0]], i_f(), sp())?.1,
+                    2 => b.emit_prim(r, PrimOp::Add, &[p62, p62], i_f(), sp())?.1,
+                    3 => b.emit_prim(r, PrimOp::Sub, &[p[0], sum], i_f(), sp())?.1,
+                    4 => b.emit_prim(r, PrimOp::Sub, &[i64_min, c2], i_f(), sp())?.1,
+                    5 => b.emit_prim(r, PrimOp::Neg, &[i64_min], i_f(), sp())?.1,
+                    6 => b.emit_prim(r, PrimOp::Neg, &[p[0]], i_f(), sp())?.1,
+                    7 => b.emit_prim(r, PrimOp::Mul, &[p[0], c2], i_f(), sp())?.1,
+                    8 => b.emit_prim(r, PrimOp::Mul, &[c2, p[0]], i_f(), sp())?.1,
+                    _ => b.emit_prim(r, PrimOp::Mul, &[c35, c35], i_f(), sp())?.1,
+                };
+                Ok(b.emit_prim(r, PrimOp::Add, &[bad, sum], i_f(), sp())?.1)
+            },
+        )?;
+        b.set_region_results(r0, &[out])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn domain_fallbacks_and_branch_variants_match_jit() -> Res {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let [s1, s2] = add_rolling_fb_and_branch1_funcs(&mut b, &mut it)?;
+    let [s3, s4] = add_int_gamma2_and_dead_rec_funcs(&mut b, &mut it)?;
+    let before = b.finish();
+    let mut after = before.clone();
+    let st = rec_dp_module(&mut after, &it, &RecDpConfig::default())?;
+    assert_eq!((st.rolling_lowered, st.fallback_guards), (4, 1));
+    for sym in [s1, s2, s3, s4] {
+        for q in [-4, -1, 0, 1, 2, 5] {
+            assert_jit_eq(&before, &after, &it, sym, &[q])?;
+        }
+    }
+    let mut bl = ModuleBuilder::new();
+    add_linear_form_fallbacks(&mut bl, &mut it)?;
+    let mut ml = bl.finish();
+    let stl = rec_dp_module(&mut ml, &it, &RecDpConfig::default())?;
+    assert_eq!((stl.rolling_lowered, stl.matrix_lowered), (10, 0));
     Ok(())
 }
