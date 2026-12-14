@@ -360,6 +360,54 @@ local affine_arg(m: ZirModule, params: [ValueId], v: ValueId) -> #none | #some((
   }
 }
 
+/// Builds a validated `RecDpPlan` from per-call lag `rows`.
+local build_rec_dp_plan(fid: FuncId, body: RegionId, n_params: int, rows: [[int]]) -> #ok(RecDpPlan)
+  | #err(Reject) {
+  rec_pos = loop j {
+    initial .ps: [int] = [];
+    while j < n_params;
+    changed = loop ci {
+      initial .hit = false;
+      while ci < rows.len && !hit;
+      hit' = at_i(at_row(rows, ci), j, 0) != 0;
+    }.hit;
+    ps' = if changed { ps.push(j) } else { ps };
+  }.ps;
+  if rec_pos.len == 0 || rec_pos.len > max_rec_dims() { #err(#params) } else {
+    deps = loop ci {
+      initial .ds: [[int]] = [];
+      while ci < rows.len;
+      dvec = loop ri {
+        initial .v: [int] = [];
+        while ri < rec_pos.len;
+        v' = v.push(at_i(at_row(rows, ci), at_i(rec_pos, ri, 0), 0));
+      }.v;
+      ds' = ds.push(dvec);
+    }.ds;
+    match solve_affine_wavefront(rec_pos.len, deps) {
+      #err(_) -> #err(#deps),
+      #ok(shape) -> {
+        dims = loop ri {
+          initial .ds: [DimPlan] = [];
+          while ri < rec_pos.len;
+          lag = loop ci {
+            initial .mx = 0;
+            while ci < deps.len;
+            x = at_i(at_row(deps, ci), ri, 0);
+            c = if x < 0 { -x } else { x };
+            mx' = if c > mx { c } else { mx };
+          }.mx;
+          ds' = ds.push(
+            DimPlan(param: at_i(rec_pos, ri, 0), sigma: 1, has_anchor: true, anchor: 0, max_lag: lag),
+          );
+        }.ds;
+        mode: DpMode = if rec_pos.len == 1 { #rolling } else { #slab };
+        #ok(RecDpPlan(func: fid, body:, deps:, dims:, shape:, mode:))
+      },
+    }
+  }
+}
+
 /// Analyzes one function for recursive-to-DP eligibility (fail closed).
 local analyze_rec_dp_func(m: ZirModule, fid: FuncId) -> #ok(RecDpPlan) | #err(Reject) {
   if is_special_rec_dp_func(m, fid) { #err(#special) } else {
@@ -409,51 +457,7 @@ local analyze_rec_dp_func(m: ZirModule, fid: FuncId) -> #ok(RecDpPlan) | #err(Re
                   ok' = row_ok;
                 };
                 if !rows_st.ok { #err(#params) } else {
-                  rec_pos = loop j {
-                    initial .ps: [int] = [];
-                    while j < reg.params.len;
-                    changed = loop ci {
-                      initial .hit = false;
-                      while ci < rows_st.rows.len && !hit;
-                      hit' = at_i(at_row(rows_st.rows, ci), j, 0) != 0;
-                    }.hit;
-                    ps' = if changed { ps.push(j) } else { ps };
-                  }.ps;
-                  if rec_pos.len == 0 || rec_pos.len > max_rec_dims() { #err(#params) } else {
-                    deps = loop ci {
-                      initial .ds: [[int]] = [];
-                      while ci < rows_st.rows.len;
-                      dvec = loop ri {
-                        initial .v: [int] = [];
-                        while ri < rec_pos.len;
-                        pj = at_i(rec_pos, ri, 0);
-                        v' = v.push(at_i(at_row(rows_st.rows, ci), pj, 0));
-                      }.v;
-                      ds' = ds.push(dvec);
-                    }.ds;
-                    match solve_affine_wavefront(rec_pos.len, deps) {
-                      #err(_) -> #err(#deps),
-                      #ok(shape) -> {
-                        dims = loop ri {
-                          initial .ds: [DimPlan] = [];
-                          while ri < rec_pos.len;
-                          pj = at_i(rec_pos, ri, 0);
-                          lag = loop ci {
-                            initial .mx = 0;
-                            while ci < deps.len;
-                            x = at_i(at_row(deps, ci), ri, 0);
-                            c = if x < 0 { -x } else { x };
-                            mx' = if c > mx { c } else { mx };
-                          }.mx;
-                          ds' = ds.push(
-                            DimPlan(param: pj, sigma: 1, has_anchor: true, anchor: 0, max_lag: lag),
-                          );
-                        }.ds;
-                        mode: DpMode = if rec_pos.len == 1 { #rolling } else { #slab };
-                        #ok(RecDpPlan(func: fid, body: fdef.body, deps:, dims:, shape:, mode:))
-                      },
-                    }
-                  }
+                  build_rec_dp_plan(fid, fdef.body, reg.params.len, rows_st.rows)
                 }
               },
             }
