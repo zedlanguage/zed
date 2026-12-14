@@ -104,16 +104,15 @@ dim_range_full() -> DimRange = DimRange(has_lo: false, lo: 0, has_hi: false, hi:
 dim_range_is_empty(r: DimRange) -> bool = r.has_lo && r.has_hi && r.lo > r.hi;
 
 /// Intersection of two intervals.
-dim_range_meet(a: DimRange, b: DimRange) -> DimRange = DimRange(
-  has_lo: a.has_lo || b.has_lo,
-  lo: if a.has_lo && b.has_lo { if a.lo > b.lo { a.lo } else { b.lo } } else if a.has_lo { a.lo } else {
+dim_range_meet(a: DimRange, b: DimRange) -> DimRange {
+  lo = if a.has_lo && b.has_lo { if a.lo > b.lo { a.lo } else { b.lo } } else if a.has_lo { a.lo } else {
     b.lo
-  },
-  has_hi: a.has_hi || b.has_hi,
-  hi: if a.has_hi && b.has_hi { if a.hi < b.hi { a.hi } else { b.hi } } else if a.has_hi { a.hi } else {
+  };
+  hi = if a.has_hi && b.has_hi { if a.hi < b.hi { a.hi } else { b.hi } } else if a.has_hi { a.hi } else {
     b.hi
-  },
-);
+  };
+  DimRange(has_lo: a.has_lo || b.has_lo, lo:, has_hi: a.has_hi || b.has_hi, hi:)
+}
 
 /// Evaluates `x <op> c`.
 local eval_cmp_op(op: GuardCmpOp, x: int, c: int) -> bool = match op {
