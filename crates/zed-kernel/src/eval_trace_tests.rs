@@ -42,6 +42,20 @@ fn eval_traced(arena: &TermArena, atoms: BuiltinAtoms, root: TermId) -> (Value, 
     (v, sess.take_value_trace().unwrap_or_default())
 }
 
+fn eval_untraced(arena: &TermArena, atoms: BuiltinAtoms, root: TermId) -> Value {
+    let mut ports = MemoryPorts::new();
+    let mut sess = EvalSession::new(
+        arena,
+        BTreeMap::new(),
+        &mut ports,
+        atoms,
+        EvalConfig::default(),
+    );
+    let v = sess.eval(root).expect("untraced eval");
+    assert_eq!(sess.take_value_trace(), None);
+    v
+}
+
 #[test]
 fn default_session_has_no_trace_and_trace_structs_ignore_fix_pending() {
     let mut interner = Interner::new();
@@ -55,17 +69,7 @@ fn default_session_has_no_trace_and_trace_structs_ignore_fix_pending() {
         value: c42,
         body: vx,
     });
-
-    let mut ports = MemoryPorts::new();
-    let mut plain = EvalSession::new(
-        &arena,
-        BTreeMap::new(),
-        &mut ports,
-        atoms,
-        EvalConfig::default(),
-    );
-    assert_eq!(plain.eval(root), Ok(int_val(42)));
-    assert_eq!(plain.take_value_trace(), None);
+    assert_eq!(eval_untraced(&arena, atoms, root), int_val(42));
 
     let mut def_trace = EvalValueTrace::default();
     assert_eq!(def_trace.max_stages(), DEFAULT_MAX_TRACE_STAGES);
@@ -386,15 +390,7 @@ fn traces_gen_before_after_and_materializes_lazy_let_bindings() {
     });
 
     let (_, tr) = eval_traced(&arena, atoms, root);
-    let mut ports = MemoryPorts::new();
-    let mut untraced = EvalSession::new(
-        &arena,
-        BTreeMap::new(),
-        &mut ports,
-        atoms,
-        EvalConfig::default(),
-    );
-    assert!(untraced.eval(root).is_ok() && untraced.take_value_trace().is_none());
+    let _ = eval_untraced(&arena, atoms, root);
     assert!(matches!(
         tr.get(lazy_let).and_then(|v| v.last_value.as_ref()),
         Some(Value::Family(m)) if m.len() == 4
@@ -498,15 +494,7 @@ fn traces_definedness_fixpoint() {
         body: vf,
     });
     let (_, tr) = eval_traced(&arena, atoms, root);
-    let mut ports = MemoryPorts::new();
-    let mut untraced = EvalSession::new(
-        &arena,
-        BTreeMap::new(),
-        &mut ports,
-        atoms,
-        EvalConfig::default(),
-    );
-    assert!(untraced.eval(root).is_ok() && untraced.take_value_trace().is_none());
+    let _ = eval_untraced(&arena, atoms, root);
     assert_eq!(tr.get(def_self).map_or(0, |v| v.total_stages), 3);
     assert_eq!(
         tr.get(def_self).and_then(|v| v.last_value.clone()),

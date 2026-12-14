@@ -167,33 +167,27 @@ impl EvalSession<'_, '_> {
     }
 
     pub(crate) fn trace_restored_binds(&mut self, added_frames: &[Frame]) {
-        let Some(trace) = self.value_trace.as_mut() else {
-            return;
-        };
-        for frame in added_frames {
-            if let Frame::RestoreBind { name, .. } = frame
-                && let Some(val) = self.env.get(name)
-            {
-                trace.record_bind(*name, val);
+        if let Some(trace) = self.value_trace.as_mut() {
+            for frame in added_frames {
+                if let Frame::RestoreBind { name, .. } = frame
+                    && let Some(val) = self.env.get(name)
+                {
+                    trace.record_bind(*name, val);
+                }
             }
         }
     }
 
     pub(crate) fn trace_definedness_commit(&mut self, fix_id: FamilyId, key: &Value, val: &Value) {
-        if self.value_trace.is_none() {
-            return;
-        }
-        let vars = match self.families.get(fix_id) {
-            Some(LazyFamilyNode::DefinednessFix {
-                self_var, key_var, ..
-            }) => Some((*self_var, *key_var)),
-            _ => None,
-        };
-        if let Some((self_var, key_var)) = vars
-            && let Some(trace) = self.value_trace.as_mut()
+        if let Some(LazyFamilyNode::DefinednessFix {
+            self_var, key_var, ..
+        }) = self.families.get(fix_id)
         {
-            trace.record_bind(key_var, key);
-            trace.record_bind(self_var, val);
+            let (sv, kv) = (*self_var, *key_var);
+            if let Some(trace) = self.value_trace.as_mut() {
+                trace.record_bind(kv, key);
+                trace.record_bind(sv, val);
+            }
         }
     }
 }

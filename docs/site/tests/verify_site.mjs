@@ -552,11 +552,13 @@ async function verifyReactivePlaygroundAndWasm() {
   ].join('\n');
   const loopTrace = compiler.evaluate(loopTraceSrc);
   assert.equal(loopTrace.ok, true, loopTrace.error);
-  const accLoopSym = loopTrace.symbols.find((s) => s.kind === 'loopVar' && (s.name === 'acc' || s.name === "acc'") && Array.isArray(s.stages));
+  const accLoopSym = loopTrace.symbols.find((s) => s.kind === 'loopVar' && s.name === "acc'" && Array.isArray(s.stages));
   assert.ok(accLoopSym, 'expected loopVar symbol with stage table');
   assert.ok(accLoopSym.totalStages >= 120, `expected capped totalStages >= 120, got ${accLoopSym.totalStages}`);
   assert.ok(accLoopSym.stages.length <= 65, `expected capped stages <= 65, got ${accLoopSym.stages.length}`);
   assert.equal(accLoopSym.stages[accLoopSym.stages.length - 1].value, '7260');
+  const accEntrySym = loopTrace.symbols.find((s) => s.kind === 'loopVar' && s.name === 'acc' && Array.isArray(s.stages));
+  assert.ok(accEntrySym && accEntrySym.stages[accEntrySym.stages.length - 1].value === '7140');
   assert.ok(loopTrace.lines.some((l) => l.entries.some((e) => e.name === 'result' && e.value === '7260')));
 
   // Verify app.js hides Example tabs when only 1 example exists and omits internal reactive clutter.

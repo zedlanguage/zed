@@ -143,7 +143,10 @@ pub(crate) fn collect_ast_def_facts(
             continue;
         }
         if let Some(slice) = src.get(info.span.start.as_usize()..info.span.end.as_usize()) {
-            if slice.trim_start().starts_with("@erased") {
+            let preceded_erased = src
+                .get(..info.span.start.as_usize())
+                .is_some_and(|pre| pre.trim_end().ends_with("@erased"));
+            if slice.trim_start().starts_with("@erased") || preceded_erased {
                 push_entry(&mut annots_map, def_id, "@erased");
                 push_entry(&mut taints_map, def_id, "@erased");
             }
