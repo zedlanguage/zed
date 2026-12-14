@@ -17,7 +17,7 @@ clamp(x: f64, lo: f64, hi: f64) -> f64 = if x < lo then lo else if x > hi then h
 sign(x: int) -> int = if x < 0 then -1 else if x > 0 then 1 else 0;
 
 /// Returns `-1.0`, `0.0`, or `1.0` matching the sign of `f64` [x].
-sign(x: f64) -> f64 = if x < 0.0 then -1.0 else if x > 0.0 then 1.0 else 0.0;
+sign(x: f64) -> f64 = if x != x then x else if x < 0.0 then -1.0 else if x > 0.0 then 1.0 else 0.0;
 
 /// Returns `true` iff integer [n] is even.
 is_even(n: int) -> bool = n mod 2 == 0;

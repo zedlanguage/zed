@@ -168,11 +168,11 @@ pub fn smem_col_conflicts(
         return Err(TiledGpuError::InvalidTileShape);
     }
     let lanes = rows.min(32);
-    let stride_bytes = (cols + pad) * elem_bytes;
+    let stride_bytes = (u64::from(cols) + u64::from(pad)) * u64::from(elem_bytes);
     let mut counts = [0u32; 32];
     let mut max_c = 1u32;
     for r in 0..lanes {
-        let bank = ((r * stride_bytes) / 4 % 32) as usize;
+        let bank = ((u64::from(r) * stride_bytes) / 4 % 32) as usize;
         counts[bank] += 1;
         max_c = max_c.max(counts[bank]);
     }
@@ -216,15 +216,16 @@ pub fn plan_gemm_schedule(req: GemmPlanRequest) -> Result<TileSchedule, TiledGpu
     let ca = smem_col_conflicts(req.tile_m, req.tile_k, pad_a, req.elem_bytes)?;
     let cb = smem_col_conflicts(req.tile_k, req.tile_n, pad_b, req.elem_bytes)?;
     let stages = if req.double_buf { 2 } else { 1 };
-    let smem_bytes = stages
-        * (req.tile_m * (req.tile_k + pad_a) + req.tile_k * (req.tile_n + pad_b))
-        * req.elem_bytes;
-    if smem_bytes > lim.smem_limit_bytes {
+    let smem_a = u128::from(req.tile_m) * (u128::from(req.tile_k) + u128::from(pad_a));
+    let smem_b = u128::from(req.tile_k) * (u128::from(req.tile_n) + u128::from(pad_b));
+    let smem_bytes_wide = u128::from(stages) * (smem_a + smem_b) * u128::from(req.elem_bytes);
+    if smem_bytes_wide > u128::from(lim.smem_limit_bytes) {
         return Err(TiledGpuError::SmemLimitExceeded {
-            used: smem_bytes,
+            used: u32::try_from(smem_bytes_wide).unwrap_or(u32::MAX),
             limit: lim.smem_limit_bytes,
         });
     }
+    let smem_bytes = smem_bytes_wide as u32;
     if ca > 1 || cb > 1 {
         return Err(TiledGpuError::BankConflict { degree: ca.max(cb) });
     }
@@ -255,17 +256,19 @@ pub fn compute_occupancy(
     elem_bytes: u32,
 ) -> Result<OccupancyReport, TiledGpuError> {
     let lim = arch_limits(sched.arch);
-    let threads = sched.block_x * sched.block_y;
-    if regs_per_thread == 0 || regs_per_thread > 255 || threads < 32 || elem_bytes == 0 {
+    let threads_u64 = u64::from(sched.block_x) * u64::from(sched.block_y);
+    if regs_per_thread == 0 || regs_per_thread > 255 || threads_u64 < 32 || elem_bytes == 0 {
         return Err(TiledGpuError::InvalidTileShape);
     }
-    let reg_blk = regs_per_thread * threads;
-    if reg_blk > lim.regs_per_sm {
+    let reg_blk_u64 = u64::from(regs_per_thread) * threads_u64;
+    if reg_blk_u64 > u64::from(lim.regs_per_sm) {
         return Err(TiledGpuError::RegLimitExceeded {
-            used: reg_blk,
+            used: u32::try_from(reg_blk_u64).unwrap_or(u32::MAX),
             limit: lim.regs_per_sm,
         });
     }
+    let threads = threads_u64 as u32;
+    let reg_blk = reg_blk_u64 as u32;
     let by_thr = lim.max_threads_per_sm / threads;
     let by_smem = lim
         .smem_limit_bytes
@@ -275,8 +278,17 @@ pub fn compute_occupancy(
     let act = lim.max_blocks_per_sm.min(by_thr).min(by_smem).min(by_reg);
     let max_warps = lim.max_threads_per_sm / lim.warp_size;
     let act_warps = act * (threads / lim.warp_size);
-    let bytes_io = (sched.tile_m * sched.tile_k + sched.tile_k * sched.tile_n) * elem_bytes;
-    let ai_x100 = 2 * sched.tile_m * sched.tile_n * sched.tile_k * 100 / bytes_io;
+    let bytes_io = (u128::from(sched.tile_m) * u128::from(sched.tile_k)
+        + u128::from(sched.tile_k) * u128::from(sched.tile_n))
+        * u128::from(elem_bytes);
+    let flops_x100 = 2u128
+        * u128::from(sched.tile_m)
+        * u128::from(sched.tile_n)
+        * u128::from(sched.tile_k)
+        * 100u128;
+    let ai_x100 = flops_x100
+        .checked_div(bytes_io)
+        .map_or(0, |q| u32::try_from(q).unwrap_or(u32::MAX));
     Ok(OccupancyReport {
         blocks_by_threads: by_thr,
         blocks_by_smem: by_smem,

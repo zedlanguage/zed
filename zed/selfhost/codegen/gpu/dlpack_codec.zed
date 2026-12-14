@@ -187,28 +187,37 @@ build_dlpack_managed(
     match validate_dtype(device.device_type, dtype) {
       #err(e) -> #err(e),
       #ok -> {
-        strides_res = if strides_in.len == 0 { c_contiguous_strides(shape) } else if strides_in.len
-          != shape.len { #err(#invalidStride) } else {
-          bad_s = loop i {
-            initial .b = shape.len > DLPACK_MAX_NDIM;
-            while i < shape.len && !b;
-            if (shape[i] else #outOfBounds -> -1) < 0 || (strides_in[i] else #outOfBounds -> -1) < 0 {
-              b' = true;
-            };
-          }.b;
-          if bad_s then #err(#invalidStride) else #ok(strides_in)
-        };
-        match strides_res {
-          #err(e) -> #err(e),
-          #ok(strides) -> finish_dlpack_managed(
-            device,
-            dtype,
-            shape,
-            strides,
-            byte_offset,
-            backing_bytes,
-            flags,
-          ),
+        bad_shape = loop i {
+          initial .b = shape.len > DLPACK_MAX_NDIM;
+          while i < shape.len && !b;
+          if (shape[i] else #outOfBounds -> -1) < 0 {
+            b' = true;
+          };
+        }.b;
+        if bad_shape { #err(#invalidShape) } else {
+          strides_res = if strides_in.len == 0 { c_contiguous_strides(shape) } else if strides_in.len
+            != shape.len { #err(#invalidStride) } else {
+            bad_s = loop i {
+              initial .b = false;
+              while i < strides_in.len && !b;
+              if (strides_in[i] else #outOfBounds -> -1) < 0 {
+                b' = true;
+              };
+            }.b;
+            if bad_s then #err(#invalidStride) else #ok(strides_in)
+          };
+          match strides_res {
+            #err(e) -> #err(e),
+            #ok(strides) -> finish_dlpack_managed(
+              device,
+              dtype,
+              shape,
+              strides,
+              byte_offset,
+              backing_bytes,
+              flags,
+            ),
+          }
         }
       },
     }

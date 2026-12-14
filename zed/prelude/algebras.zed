@@ -1,35 +1,26 @@
-//! Hurwitz normed division algebras (`T`, `Complex(T)`, `Quat(T)`, `Oct(T)`) via Cayley-Dickson doubling,
-//! exact integer roots and logarithms, cancellation-safe scalar primitives, and C99 principal-branch complex
-//! elementary functions (`design/04-type-system-and-verification/05-numerics-and-approx.md §8.1`).
+//! Hurwitz division algebras (`Complex`, `Quat`, `Oct`), exact integer roots/logs, cancellation-safe scalar
+//! primitives, and C99 complex elementary functions (`05-numerics-and-approx.md §8.1`).
 
-/// Parametric complex number record over scalar type `T`.
+/// Parametric Cayley-Dickson division-algebra records (`Complex`, `Quat`, `Oct`).
 type Complex(T) = { c_re: T, c_im: T };
 
-/// Parametric quaternion record as a Cayley-Dickson pair of [`Complex`] values.
 type Quat(T) = { q_lo: Complex(T), q_hi: Complex(T) };
 
-/// Parametric octonion record as a Cayley-Dickson pair of [`Quat`] values.
 type Oct(T) = { o_lo: Quat(T), o_hi: Quat(T) };
 
-/// Exact integer Gaussian complex number `c_re + c_im * i`.
+/// Exact integer and IEEE-754 `f64` Hurwitz division-algebra structs.
 struct ComplexInt { alg_tag: #complexInt = #complexInt, c_re: int, c_im: int }
 
-/// IEEE-754 `f64` complex number `c_re + c_im * i`.
 struct ComplexF64 { alg_tag: #complexF64 = #complexF64, c_re: f64, c_im: f64 }
 
-/// Exact integer Lipschitz quaternion over [`ComplexInt`] halves.
 struct QuatInt { alg_tag: #quatInt = #quatInt, q_lo: ComplexInt, q_hi: ComplexInt }
 
-/// IEEE-754 `f64` quaternion over [`ComplexF64`] halves.
 struct QuatF64 { alg_tag: #quatF64 = #quatF64, q_lo: ComplexF64, q_hi: ComplexF64 }
 
-/// Exact integer octonion over [`QuatInt`] halves.
 struct OctInt { alg_tag: #octInt = #octInt, o_lo: QuatInt, o_hi: QuatInt }
 
-/// IEEE-754 `f64` octonion over [`QuatF64`] halves.
 struct OctF64 { alg_tag: #octF64 = #octF64, o_lo: QuatF64, o_hi: QuatF64 }
 
-/// Private square-root and Cayley-Dickson pair constructors.
 local alg_f_sqrt(x: f64) -> f64 = sqrt(x);
 
 local alg_qi(lo: ComplexInt, hi: ComplexInt) -> QuatInt = QuatInt(q_lo: lo, q_hi: hi);
@@ -40,7 +31,6 @@ local alg_oi(lo: QuatInt, hi: QuatInt) -> OctInt = OctInt(o_lo: lo, o_hi: hi);
 
 local alg_of(lo: QuatF64, hi: QuatF64) -> OctF64 = OctF64(o_lo: lo, o_hi: hi);
 
-/// Scales finite [v] by `2^k` in logarithmic steps.
 local alg_scale2(v: f64, k: int) -> f64 {
   if k == 0 { v } else if k >= 24 { alg_scale2(v * 16777216.0, k - 24) } else if k < -1022 {
     alg_scale2(v, k + 1022) * 2.2250738585072014e-308
@@ -49,7 +39,6 @@ local alg_scale2(v: f64, k: int) -> f64 {
   } else { alg_scale2(v * 0.5, k + 1) }
 }
 
-/// Degree-13 polynomial for `(exp(x) - 1) / x` on `[-0.5, 0.5]`.
 local alg_exp_p(x: f64) -> f64 {
   t = 2.08767569878681e-9 + x * (1.6059043836821613e-10 + x * 1.1470745597729725e-11);
   h = 2.7557319223985893e-6 + x * (2.755731922398589e-7 + x * (2.505210838544172e-8 + x * t));
@@ -58,7 +47,6 @@ local alg_exp_p(x: f64) -> f64 {
     + x * (0.5 + x * (0.16666666666666666 + x * (0.041666666666666664 + x * (8.333333333333333e-3 + x * m))))
 }
 
-/// Evaluates `exp(x)` via `ln(2)` range reduction and [alg_exp_p].
 local alg_exp_r(x: f64, k: int) -> f64 {
   if x > 11.090354888959125 { alg_exp_r(x - 11.090354888959125, k + 16) } else if x < -11.090354888959125 {
     alg_exp_r(x + 11.090354888959125, k - 16)
@@ -68,14 +56,12 @@ local alg_exp_r(x: f64, k: int) -> f64 {
   }
 }
 
-/// Evaluates `2 * atanh(u)` polynomial on `|u| < 0.2`.
 local alg_atanh_p(u: f64) -> f64 {
   q = u * u;
   h = 1.0 / 13.0 + q * (1.0 / 15.0 + q * (1.0 / 17.0 + q * (1.0 / 19.0 + q * (1.0 / 21.0 + q / 23.0))));
   2.0 * u * (1.0 + q * (1.0 / 3.0 + q * (0.2 + q * (1.0 / 7.0 + q * (1.0 / 9.0 + q * (1.0 / 11.0 + q * h))))))
 }
 
-/// Reduces positive mantissa [m] into `[sqrt(0.5), sqrt(2))` and evaluates `ln(m) + k * ln(2)`.
 local alg_ln_r(m: f64, k: f64) -> f64 {
   p = 16777216.0;
   if m >= p { alg_ln_r(m / p, k + 24.0) } else if m < 1.0 / p { alg_ln_r(m * p, k - 24.0) } else if m
@@ -84,7 +70,6 @@ local alg_ln_r(m: f64, k: f64) -> f64 {
   } else { alg_atanh_p((m - 1.0) / (m + 1.0)) + k * 0.6931471805599453 }
 }
 
-/// Binary-subtraction angle reduction modulo `2*pi` into `[-pi, pi]`.
 local alg_tau_s(ax: f64, s: f64) -> f64 = if s <= ax * 0.5 then alg_tau_s(ax, s * 2.0) else s;
 
 local alg_tau_r(ax: f64, s: f64, t: f64) -> f64 {
@@ -102,7 +87,6 @@ local alg_wrap_pi(x: f64) -> f64 {
   }
 }
 
-/// Degree-13 sine, degree-12 cosine, and half-angle arctangent polynomials.
 local alg_sin_p(x: f64) -> f64 {
   q = x * x;
   h = -1.984126984126984e-4
@@ -125,8 +109,7 @@ local alg_atan_u(u: f64) -> f64 {
 }
 
 local alg_atan(x: f64) -> f64 {
-  ax = fabs(x);
-  r = if ax > 1.0 then 1.5707963267948966 - alg_atan_u(1.0 / ax) else alg_atan_u(ax);
+  r = if fabs(x) > 1.0 then 1.5707963267948966 - alg_atan_u(1.0 / fabs(x)) else alg_atan_u(fabs(x));
   if x < 0.0 then -r else r
 }
 
@@ -143,16 +126,17 @@ local alg_atan2(y: f64, x: f64) -> f64 {
     < 0.0 { -hp } else { 0.0 }
 }
 
-/// Safe list indexing, integer roots, logarithms, and overflow-safe power comparison helpers.
 local alg_i(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
 
 local alg_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
 
 local alg_ilog2(n: int, a: int) -> int = if n < 2 then a else alg_ilog2(n div 2, a + 1);
 
-local alg_ilog(b: int, n: int, a: int) -> int {
-  if n < b then a else alg_ilog(b, n div b else #divByZero -> 0, a + 1)
-}
+local alg_ilog(b: int, n: int, a: int) -> int = if n < b then a else alg_ilog(
+  b,
+  n div b else #divByZero -> 0,
+  a + 1,
+);
 
 local alg_pow2(k: int) -> int = if k <= 0 then 1 else 2 * alg_pow2(k - 1);
 
@@ -171,9 +155,11 @@ local alg_ipow_gt(a: int, b: int, e: int, lim: int) -> bool {
   }
 }
 
-local alg_ir_hi(k: int, n: int, hi: int) -> int {
-  if alg_ipow_gt(1, hi, k, n) then hi else alg_ir_hi(k, n, hi * 2)
-}
+local alg_ir_hi(k: int, n: int, hi: int) -> int = if alg_ipow_gt(1, hi, k, n) then hi else alg_ir_hi(
+  k,
+  n,
+  hi * 2,
+);
 
 local alg_ir_bs(k: int, n: int, lo: int, hi: int) -> int {
   if lo + 1 >= hi { lo } else {
@@ -261,7 +247,6 @@ alg_add(p: OctInt, q: OctInt) -> OctInt = alg_oi(alg_add(p.o_lo, q.o_lo), alg_ad
 
 alg_add(p: OctF64, q: OctF64) -> OctF64 = alg_of(alg_add(p.o_lo, q.o_lo), alg_add(p.o_hi, q.o_hi));
 
-/// Cayley-Dickson componentwise subtraction.
 alg_sub(x: ComplexInt, y: ComplexInt) -> ComplexInt = complex(x.c_re - y.c_re, x.c_im - y.c_im);
 
 alg_sub(x: ComplexF64, y: ComplexF64) -> ComplexF64 = complex(x.c_re - y.c_re, x.c_im - y.c_im);
@@ -274,7 +259,6 @@ alg_sub(p: OctInt, q: OctInt) -> OctInt = alg_oi(alg_sub(p.o_lo, q.o_lo), alg_su
 
 alg_sub(p: OctF64, q: OctF64) -> OctF64 = alg_of(alg_sub(p.o_lo, q.o_lo), alg_sub(p.o_hi, q.o_hi));
 
-/// Additive inverse over Hurwitz division algebras.
 alg_neg(z: ComplexInt) -> ComplexInt = complex(-z.c_re, -z.c_im);
 
 alg_neg(z: ComplexF64) -> ComplexF64 = complex(-z.c_re, -z.c_im);
@@ -371,17 +355,30 @@ normSq(o: OctInt) -> int = normSq(o.o_lo) + normSq(o.o_hi);
 
 normSq(o: OctF64) -> f64 = normSq(o.o_lo) + normSq(o.o_hi);
 
-/// Multiplicative inverse `conj(x) / normSq(x)` across all four division algebras.
+local alg_rcp(r: f64) -> f64 = if r > 0.0 && r < 1.0 / 0.0 then 1.0 / r else 0.0;
+
+/// Overflow/underflow-safe multiplicative inverse across all four division algebras.
 inv(x: f64) -> f64 = 1.0 / x;
 
-inv(z: ComplexF64) -> ComplexF64 = alg_scale(conj(z), 1.0 / normSq(z));
+inv(z: ComplexF64) -> ComplexF64 {
+  s = alg_rcp(alg_abs(z));
+  if s > 0.0 then alg_scale(alg_scale(conj(z), s), s) else alg_scale(conj(z), 1.0 / normSq(z))
+}
 
-inv(q: QuatF64) -> QuatF64 = alg_scale(conj(q), 1.0 / normSq(q));
+inv(q: QuatF64) -> QuatF64 {
+  s = alg_rcp(alg_abs(q));
+  if s > 0.0 then alg_scale(alg_scale(conj(q), s), s) else alg_scale(conj(q), 1.0 / normSq(q))
+}
 
-inv(o: OctF64) -> OctF64 = alg_scale(conj(o), 1.0 / normSq(o));
+inv(o: OctF64) -> OctF64 {
+  s = alg_rcp(alg_abs(o));
+  if s > 0.0 then alg_scale(alg_scale(conj(o), s), s) else alg_scale(conj(o), 1.0 / normSq(o))
+}
 
-/// Field division `x / y` on [`ComplexF64`].
-alg_div(x: ComplexF64, y: ComplexF64) -> ComplexF64 = alg_mul(x, inv(y));
+alg_div(x: ComplexF64, y: ComplexF64) -> ComplexF64 {
+  s = alg_rcp(alg_abs(y));
+  if s > 0.0 then alg_mul(alg_scale(x, s), alg_scale(conj(y), s)) else alg_mul(x, inv(y))
+}
 
 /// Norm magnitude `|x|` on `f64` and floating division algebras.
 alg_abs(x: f64) -> f64 = fabs(x);
@@ -435,11 +432,11 @@ log1p(x: f64) -> f64 {
 /// Real elementary functions `sin`, `cos`, `tan`, `exp`, and `log`.
 sin(x: f64) -> f64 {
   w = alg_wrap_pi(x);
-  h = 1.5707963267948966;
-  if w > h { sin(3.141592653589793 - w) } else if w < -h { -sin(3.141592653589793 + w) } else if w
-    > 0.7853981633974483 { alg_cos_p(h - w) } else if w < -0.7853981633974483 { -alg_cos_p(h + w) } else {
-    alg_sin_p(w)
-  }
+  if w > 1.5707963267948966 { sin(3.141592653589793 - w) } else if w < -1.5707963267948966 {
+    -sin(3.141592653589793 + w)
+  } else if w > 0.7853981633974483 { alg_cos_p(1.5707963267948966 - w) } else if w < -0.7853981633974483 {
+    -alg_cos_p(1.5707963267948966 + w)
+  } else { alg_sin_p(w) }
 }
 
 cos(x: f64) -> f64 {
@@ -491,9 +488,12 @@ cpow(z: ComplexF64, w: ComplexF64) -> ComplexF64 {
 /// Exact flooring integer square root, `k`-th root, base-2 log, and base-`b` log.
 isqrt(n: int[0..]) -> int = if n <= 1 then n else alg_isqrt_newton(n, alg_pow2(alg_ilog2(n, 0) div 2 + 1));
 
-iroot(k: int[1..], n: int[0..]) -> int {
-  if n <= 1 || k == 1 then n else alg_ir_bs(k, n, 1, alg_ir_hi(k, n, 2))
-}
+iroot(k: int[1..], n: int[0..]) -> int = if n <= 1 || k == 1 then n else alg_ir_bs(
+  k,
+  n,
+  1,
+  alg_ir_hi(k, n, 2),
+);
 
 ilog2(n: int[1..]) -> int = alg_ilog2(n, 0);
 
