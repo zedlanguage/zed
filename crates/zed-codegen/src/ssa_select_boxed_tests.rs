@@ -130,5 +130,64 @@ fn boxed_int_select_matches_reference_for_inline_and_bigint_operands() -> TestRe
             assert_eq!(ctx.heap.live_objects(), 0, "a={a} b={bv}");
         }
     }
+    assert!(
+        ctx_check_parts(),
+        "int_word_parts covers Word, I64, and non-int rejection"
+    );
+    Ok(())
+}
+
+fn ctx_check_parts() -> bool {
+    use cranelift_codegen::ir::Value;
+    let v0 = Value::from_u32(1);
+    let v1 = Value::from_u32(2);
+    super::int_word_parts(crate::abi_map::SsaVal::Word(v0, v1)) == Some((Some(v0), v1))
+        && super::int_word_parts(crate::abi_map::SsaVal::I64(v0)) == Some((None, v0))
+        && super::int_word_parts(crate::abi_map::SsaVal::Bool(v0)).is_none()
+        && super::int_word_parts(crate::abi_map::SsaVal::Unit).is_none()
+}
+
+#[test]
+fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms() -> TestRes {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let fparams = [ParamSpec::new(mixed_f()), ParamSpec::new(mixed_f())];
+    let (fid, r, fp) = b.begin_function(it.intern("sel_lp"), &fparams, true, sp())?;
+    b.set_entry(fid);
+    let (a, bv) = (fp[0], fp[1]);
+    let (_, pred) = b.emit_prim(r, PrimOp::Lt, &[a, bv], bool_f(), sp())?;
+    // Forwarded-param Gamma using LoadParam inside both arms (exercises nodes_ok + eval_pure_prefix_nodes).
+    let (bf, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(mixed_f())])?;
+    let (_, lf) = b.emit_load_param(bf, 0, mixed_f(), sp())?;
+    b.set_region_results(bf, &[lf])?;
+    let (bt, _) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(mixed_f())])?;
+    let (_, lt) = b.emit_load_param(bt, 0, mixed_f(), sp())?;
+    b.set_region_results(bt, &[lt])?;
+    let (_, lp_out) = b.emit_gamma(r, pred, &[a], &[bf, bt], &[mixed_f()], sp())?;
+    // Two-result Gamma (exercises passthrough_arm rejecting != 1 results).
+    let (mbf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(mbf, &[a, bv])?;
+    let (mbt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(mbt, &[bv, a])?;
+    let (_, mo) = b.emit_gamma(r, pred, &[], &[mbf, mbt], &[mixed_f(), mixed_f()], sp())?;
+    // Non-int Gamma (exercises is_int == false rejection).
+    let (bbf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(bbf, &[pred])?;
+    let (bbt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(bbt, &[pred])?;
+    let (_, _bo) = b.emit_gamma(r, pred, &[], &[bbf, bbt], &[bool_f()], sp())?;
+    let (_, sum) = b.emit_prim(r, PrimOp::Add, &[lp_out[0], mo[0]], mixed_f(), sp())?;
+    b.set_region_results(r, &[sum])?;
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let (aw, bw) = (OwnedWord::int(4), OwnedWord::int(9));
+    let out = jit.call_by_name_owned(it.intern("sel_lp"), &mut ctx, &[&aw, &bw])?;
+    assert_eq!(out.as_int(), Some(13));
+    for w in [out, aw, bw] {
+        let _ = ctx.heap.release(w);
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }

@@ -90,16 +90,38 @@ fn affine_offset_resolves_nested_params_and_rejects_non_affine() -> TestRes {
     let (_, lp) = b.emit_load_param(eb, 0, i_f.clone(), sp())?;
     let (_, in_else) = b.emit_prim(eb, PrimOp::Add, &[lp, one], i_f.clone(), sp())?;
     b.set_region_results(eb, &[in_else])?;
-    let (_, _eh) = b.emit_else_handle(r, eb, &[], None, &[plus1], &[i_f.clone()], sp())?;
+    let (_, _eh) =
+        b.emit_else_handle(r, eb, &[], None, &[plus1], std::slice::from_ref(&i_f), sp())?;
     let (br0, bp0) = b.create_region(RegionKind::GammaBranch, &[ps(&i_f)])?;
     b.set_region_results(br0, &[bp0[0]])?;
     let (br1, bp1) = b.create_region(RegionKind::GammaBranch, &[ps(&i_f)])?;
     b.set_region_results(br1, &[bp1[0]])?;
     let (_, pred) = b.emit_const(r, ConstVal::Bool(true), bool_f(), sp())?;
-    b.emit_gamma(r, pred, &[minus2], &[br0, br1], &[i_f.clone()], sp())?;
+    b.emit_gamma(
+        r,
+        pred,
+        &[minus2],
+        &[br0, br1],
+        std::slice::from_ref(&i_f),
+        sp(),
+    )?;
+    // Chain of 9 additions exceeds the 8-hop affine_offset depth cap -> None.
+    let mut deep = iv;
+    for _ in 0..9 {
+        deep = b
+            .emit_prim(r, PrimOp::Add, &[deep, one], i_f.clone(), sp())?
+            .1;
+    }
+    // Add with non-Int const (Bool) exercises const_int_of non-Int branch -> None.
+    let (_, bad_const) = b.emit_prim(r, PrimOp::Add, &[iv, pred], i_f.clone(), sp())?;
+    // Nested Theta inside r exercises collect_flat_accesses Theta arm.
+    let (ntb, ntp) = b.create_region(RegionKind::ThetaBody, &[ps(&i_f)])?;
+    b.set_region_results(ntb, &[pred, ntp[0]])?;
+    b.emit_theta(r, ntb, &[iv], std::slice::from_ref(&i_f), sp())?;
     b.set_region_results(r, &[iv])?;
     let m = b.finish();
     assert!(collect_flat_accesses(&m, r).is_empty());
+    assert!(collect_flat_accesses(&m, RegionId(99_999)).is_empty());
     let off = |v| affine_offset(&m, v, iv);
     assert_eq!(off(iv), Some(0));
     assert_eq!(off(plus1), Some(1));
@@ -109,7 +131,7 @@ fn affine_offset_resolves_nested_params_and_rejects_non_affine() -> TestRes {
     assert_eq!(off(lp), Some(1));
     assert_eq!(off(in_else), Some(2));
     assert_eq!(off(bp1[0]), Some(-1));
-    for bad in [far, mul, dyn_add, sub_dyn, other, one] {
+    for bad in [far, mul, dyn_add, sub_dyn, other, one, deep, bad_const] {
         assert_eq!(off(bad), None);
     }
     assert_eq!(off(ValueId(99_999)), None);

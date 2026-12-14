@@ -193,7 +193,14 @@ fn build(v: Var) -> Result<Built, Box<dyn Error>> {
     let (inner_f, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, zero) = b.emit_const(inner_f, ConstVal::Int(Int::from(0)), iv(0, 0), sp())?;
     b.set_region_results(inner_f, &[zero])?;
-    let (_, iouts) = b.emit_gamma(root, c, &[], &[inner_f, inner_t], &[int_f.clone()], sp())?;
+    let (_, iouts) = b.emit_gamma(
+        root,
+        c,
+        &[],
+        &[inner_f, inner_t],
+        std::slice::from_ref(&int_f),
+        sp(),
+    )?;
     let lhs = gets.get(2).copied().unwrap_or(iouts[0]);
     let (_, sum) = b.emit_prim(root, PrimOp::Add, &[lhs, iouts[0]], int_f, sp())?;
     let res = if v == Var::ResultUse {
@@ -372,5 +379,52 @@ fn elem_bounds_cover_consts_params_and_non_prim_nodes() -> Res {
     assert!(repr_conflict(ValueRepr::HeapRc, ValueRepr::UnboxedScalar));
     assert!(repr_conflict(ValueRepr::UnboxedScalar, ValueRepr::HeapRc));
     assert!(!repr_conflict(ValueRepr::Mixed, ValueRepr::HeapRc));
+    assert_eq!(val_repr(&m, ValueId(99_999)), ValueRepr::Mixed);
+    assert_eq!(elem_int_bounds(&m, ValueId(99_999)), None);
+    let crypto_flags = vec![false; m.regions.len()];
+    assert!(collect_tuple_get_consumers(&m, RegionId(99_999), pv[0], 2, &crypto_flags).is_none());
+    assert!(analyze_gamma_tuple(&m, root, NodeId(99_999), &crypto_flags).is_none());
+    Ok(())
+}
+
+#[test]
+fn rejects_crypto_child_consumer_and_non_tuple_make_branch() -> Res {
+    let Built { m, gamma, .. } = build(Var::Happy)?;
+    let tup_out = m.node_outputs(gamma).ok_or("outs")?[0];
+    let root = m.nodes.get(gamma).ok_or("g")?.region;
+    // Consumer inside a `@cryptosafe` child region must abort splitting.
+    let mut crypto = vec![false; m.regions.len()];
+    for i in 0..m.regions.len() {
+        let rid = RegionId(i as u32);
+        if rid != root {
+            crypto[i] = true;
+        }
+    }
+    assert!(collect_tuple_get_consumers(&m, root, tup_out, 4, &crypto).is_none());
+    // Branch returning a non-TupleMake node (e.g. Const) must reject cleanly.
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fid, r, pv) = b.begin_function(
+        it.intern("non_mk"),
+        &[p(EdgeFact::typed(ZirType::Bool))],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let tt = ZirType::Tuple(vec![ZirType::Int]);
+    let (b0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, z0) = b.emit_const(b0, ConstVal::Unit, EdgeFact::typed(tt.clone()), sp())?;
+    b.set_region_results(b0, &[z0])?;
+    let (b1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, z1) = b.emit_const(b1, ConstVal::Unit, EdgeFact::typed(tt.clone()), sp())?;
+    b.set_region_results(b1, &[z1])?;
+    let (_, go) = b.emit_gamma(r, pv[0], &[], &[b0, b1], &[EdgeFact::typed(tt)], sp())?;
+    let (_, g0) = b.emit_prim(r, PrimOp::TupleGet(0), &[go[0]], iv(0, 1), sp())?;
+    b.set_region_results(r, &[g0])?;
+    let mut m2 = b.finish();
+    assert_eq!(
+        split_gamma_tuples_validated(&mut m2),
+        GammaTupleSplitReport::default()
+    );
     Ok(())
 }
