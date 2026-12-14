@@ -412,7 +412,7 @@ fn lambda_port_and_prim_taint_propagation() -> TestRes {
         sp(),
     )?;
     let (_, eq_v) = b.emit_prim(root, PrimOp::Eq, &[lp0, ps[1]], bool_f.clone(), sp())?;
-    let _ = b.emit_prim(root, PrimOp::Ne, &[lp0, ps[1]], bool_f.clone(), sp())?;
+    let (_, ne_v) = b.emit_prim(root, PrimOp::Ne, &[lp0, ps[1]], bool_f.clone(), sp())?;
     let _ = b.emit_prim(root, PrimOp::AtomIs(SymId(3)), &[lp0], bool_f, sp())?;
 
     let (lb, lbp) = b.create_region(
@@ -433,6 +433,6 @@ fn lambda_port_and_prim_taint_propagation() -> TestRes {
     let m = b.finish();
     let ta = analyze_taint_and_calls(&m, &ModuleRcPlan::default(), &region_preorder(&m));
     assert!(ta.forced_boxed[p_outs[0].index()] && !ta.forced_boxed[p_outs[1].index()]);
-    assert!(!ta.forced_boxed[eq_v.index()] && ta.forced_boxed[ind_o[0].index()]);
+    assert!(!ta.forced_boxed[ne_v.index()] && ta.forced_boxed[ind_o[0].index()]);
     Ok(())
 }

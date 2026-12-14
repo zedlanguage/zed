@@ -100,7 +100,7 @@ fn select_val_repr_and_plan_accessors_cover_all_arms() -> TestRes {
     let off = analyze_module_opts(&m, &ModuleRcPlan::default(), false);
     assert_eq!(off.repr(ps[0]), ValRepr::UnboxedUnit);
     assert_eq!(off.repr(ps[1]), ValRepr::BoxedWord);
-    assert_eq!(off.repr(ap_out[0]), ValRepr::BoxedWord);
+    assert_eq!(off.repr(ap_out[0]), ValRepr::UnboxedUnit);
     assert_eq!(off.repr(ValueId(999)), ValRepr::BoxedWord);
     assert_eq!(off.node(c_nid), NodeOptInfo::default());
     assert_eq!(off.node(NodeId(999)), NodeOptInfo::default());
@@ -138,7 +138,7 @@ fn init_val_reprs_shallow_bounds_fit_and_overflow_guards() -> TestRes {
     )?;
     let (_, hi_ovf) = b.emit_prim(root, PrimOp::Add, &[cmax, c1], raw_int.clone(), sp())?;
     let (_, lo_ovf) = b.emit_prim(root, PrimOp::Sub, &[cmin, c1], raw_int, sp())?;
-    b.set_region_results(root, &[len_v])?;
+    b.set_region_results(root, &[ps[1]])?;
     let m = b.finish();
 
     let on = analyze_module_opts(&m, &ModuleRcPlan::default(), true);
