@@ -39,7 +39,7 @@ struct ThetaUnpackReport {
 /// Shape of a loop-carried aggregate eligible for unpacking.
 ///
 /// ## Variants
-/// - [#tuple]: Positional tuple of fixed arity `1..=MAX_UNPACK_ARITY`.
+/// - [#tuple]: Fixed-arity tuple with arity in `1..=MAX_UNPACK_ARITY`.
 /// - [#record]: Record with unique atom field keys `1..=MAX_UNPACK_ARITY`.
 type AggregateShape = #tuple(int) | #record([int]);
 

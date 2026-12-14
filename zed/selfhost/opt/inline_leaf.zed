@@ -1,6 +1,8 @@
 //! Small leaf direct-call inliner (`Wave O17`, `O(V + E)`).
 //!
 //! Mirrors: crates/zed-opt/src/inline_leaf.rs
+//!
+//! Mirrors: crates/zed-opt/src/inline_leaf_tests.rs
 
 import zir.ir_ops.{PrimOp};
 

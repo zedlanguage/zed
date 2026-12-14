@@ -1,6 +1,8 @@
 //! Deterministic `O(V + E)` small pure non-recursive helper inlining and tuple/record projection folding.
 //!
 //! Mirrors: crates/zed-opt/src/inline_small.rs, crates/zed-opt/src/inline_small_clone.rs
+//!
+//! Mirrors: crates/zed-opt/src/inline_small_else.rs, crates/zed-opt/src/inline_small_tests.rs
 
 /// Configuration bounds for small pure helper inlining.
 struct InlineSmallConfig {
@@ -239,7 +241,7 @@ inline_plan_sweep(
   }.st
 }
 
-/// Special-function index tables mirrored from `crates/zed-opt/src/inline_small.rs::build_special_func_mask`.
+/// Special-function index tables mirrored from `crates/zed-opt/src/inline_small_else.rs`.
 struct SpecialFuncTables {
   func_count: int,
   memoized_funcs: [int],
@@ -323,6 +325,25 @@ local apply_foreign_check_fixture(funcs: [InlineFuncSummary], sites: [InlineCall
   (inline_apply_special_mask(funcs.push(f4), mask), sites.push(s4))
 }
 
+/// Optional child region handle (`Option<RegionId>`).
+type OptRegionId = #none | #some(int);
+
+/// Pushes `ElseHandle` child regions (`body`, `arm_handlers`, and `default_arm`) onto [work].
+inline_push_else_handle_regions(
+  body: int,
+  arm_handlers: [int],
+  default_arm: OptRegionId,
+  work: [int],
+) -> [int] {
+  w1 = loop i {
+    initial .acc: [int] = work.push(body);
+    while i < arm_handlers.len;
+    h = arm_handlers[i] else #outOfBounds -> -1;
+    acc' = acc.push(h);
+  }.acc;
+  match default_arm { #some(d) -> w1.push(d), #none -> w1 }
+}
+
 /// Self-check verifying small helper inlining, `@cryptosafe` boundary rejection, and cycle rejection.
 inline_small_self_check() -> int {
   cfg = inline_small_default_config();
@@ -371,10 +392,14 @@ inline_small_self_check() -> int {
   ];
   (masked_funcs, sites2) = apply_foreign_check_fixture(funcs, sites);
   st = inline_plan_sweep(masked_funcs, sites2, cfg);
+  else_some = inline_push_else_handle_regions(10, [11], #some(12), []);
+  else_none = inline_push_else_handle_regions(10, [11], #none, []);
   if st.inlined_calls == 1
     && st.inlined_in_theta == 1
     && st.folded_tuple_gets == 2
     && st.skipped_cryptosafe == 1
     && st.skipped_recursive == 1
-    && st.skipped_impure_or_ports == 1 then 0 else 1
+    && st.skipped_impure_or_ports == 1
+    && else_some.len == 3
+    && else_none.len == 2 then 0 else 1
 }

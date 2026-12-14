@@ -39,6 +39,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
         "inline_leaf",
         "loop_nest_opt",
         "theta_licm",
+        "theta_unpack_state",
     ],
     &["egraph"],
     &["fold_plan", "intrinsic_vec"],

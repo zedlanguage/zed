@@ -73,3 +73,19 @@ cov_suite_5() -> int = run_r3_cov_opt5_tests();
     );
     Ok(())
 }
+
+#[test]
+fn ported_theta_unpack_state_passes_under_jit() -> TestRes {
+    let glue = r#"
+//! Runtime parity entry exercising `opt.theta_unpack_state`.
+import opt.theta_unpack_state.{verify_theta_unpack_state};
+
+/// Runs the ported Wave O19 `Theta` aggregate-state unpacking self-test.
+main() -> bool = verify_theta_unpack_state();
+"#;
+    assert_eq!(
+        helpers::run_staged_jit("theta_unpack_state_cov", glue)?,
+        "true"
+    );
+    Ok(())
+}
