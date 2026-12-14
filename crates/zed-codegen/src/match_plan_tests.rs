@@ -47,7 +47,17 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
     let (_, c_huge) = b.emit_const(r, ConstVal::Int(Int::from(i128::MAX)), i_f.clone(), sp)?;
     let (empty_reg, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     b.set_region_results(empty_reg, &[x])?;
+    let (empty_reg2, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(empty_reg2, &[x])?;
     let (_, btrue) = b.emit_const(r, ConstVal::Bool(true), b_f.clone(), sp)?;
+    let _ = b.emit_gamma(
+        r,
+        btrue,
+        &[],
+        &[empty_reg, empty_reg2],
+        std::slice::from_ref(&i_f),
+        sp,
+    )?;
     // 17 valid 256-wide ranges OR'd together -> 4352 > MAX_SWITCH_EXPANDED_KEYS (4096).
     let mut pred_opt: Option<ValueId> = None;
     for chunk in 0..17i64 {
