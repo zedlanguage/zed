@@ -377,7 +377,7 @@ fn t03_tier0_and_tier1_osr_perceus_reconcile_schema_and_closures() -> TestRes {
     let arg_d = compute_body_alpha_hash(b"arg_7");
     let memo_args = BTreeMap::from([(arg_d, vec![Value::Int(Int::from(7))])]);
 
-    let w_clean = rt.heap.alloc_rope_str_owned("clean_stays_o1")?;
+    let w_clean = rt.heap.alloc_rope_str_owned("clean_stays_o1_heap")?;
     let _c_clean = eng.values.insert_memo_cell(
         &rt.heap,
         s_clean,
@@ -467,7 +467,7 @@ fn t03_tier0_and_tier1_osr_perceus_reconcile_schema_and_closures() -> TestRes {
     });
 
     // Active paused frame on `cont` holding surviving `acc = 40` + obsolete Rope local `dead_tmp`!
-    let dead_tmp = rt.heap.alloc_rope_str_owned("drop_at_osr")?;
+    let dead_tmp = rt.heap.alloc_rope_str_owned("drop_at_osr_heap_rope")?;
     let mut osr_stack = LiveStackSnapshot::default();
     let mut f_cont = mk_frame(
         s_cont,

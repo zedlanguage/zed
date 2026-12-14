@@ -486,7 +486,7 @@ pub(super) fn is_phantom_state_value(module: &ZirModule, vid: ValueId) -> bool {
             Some(ValueOrigin::RegionParam { region, .. }) => module
                 .regions
                 .get(region)
-                .is_none_or(|r| r.kind != RegionKind::ElseBody),
+                .is_none_or(|r| !matches!(r.kind, RegionKind::ElseBody | RegionKind::ElseHandler)),
             _ => true,
         }
 }

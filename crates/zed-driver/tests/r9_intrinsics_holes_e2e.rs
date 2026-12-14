@@ -594,11 +594,11 @@ never_int() -> int[1..=2] & !1 & !2 = ?;
     });
     let mut broken_tiers = broken_cs.clone();
     broken_cs.cryptosafe_funcs.push(zed_zir::FuncId(0));
-    let (cs_opt, cs_rep) =
-        zed_driver::middle_end::optimize_residual(&broken_cs, &b_int, MiddleEndLevel::Release)?;
-    assert!(cs_opt.is_none());
-    assert_eq!(cs_rep.skipped, Some("cryptosafe_funcs"));
-    assert_eq!(cs_rep.tier_vector_plans, 0);
+    assert!(
+        zed_driver::middle_end::optimize_residual(&broken_cs, &b_int, MiddleEndLevel::Release)
+            .is_err(),
+        "invalid @cryptosafe function entry with missing body region must fail closed"
+    );
     broken_tiers
         .cpu_tiers
         .push(CpuTierSpec::baseline(TargetArch::host()));

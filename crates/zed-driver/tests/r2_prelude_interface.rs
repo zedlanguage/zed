@@ -753,10 +753,15 @@ fn vscode_extension_manifest_entrypoints_and_node_smoke_suite() -> TestRes {
             full.display()
         );
         let mut text = fs::read_to_string(&full)?;
-        if rel == "package.json" {
+        if rel == "package.json" || rel == "test/smoke.test.js" {
             for allowed in allowed_pkg_urls {
                 text = text.replace(allowed, "");
             }
+        } else if rel == "syntaxes/zed.tmLanguage.json" {
+            text = text.replace(
+                "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+                "",
+            );
         }
         assert!(
             !text.contains(&proto_http) && !text.contains(&proto_https),

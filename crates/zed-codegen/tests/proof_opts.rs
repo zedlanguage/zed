@@ -390,3 +390,103 @@ fn perceus_try_reuse_reuses_tuple_array_and_atom_payload_in_place() -> TestRes {
         Ok(())
     }
 }
+
+#[test]
+fn proof_taint_covers_else_default_arm_native_intrinsic_and_record_make() -> TestRes {
+    let mut interner = Interner::new();
+    let atoms = AtomTable::from_interner(&mut interner);
+    let err_sym = interner.intern("fail_tag");
+    let field_sym = interner.intern("f");
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let int_f = bounded_int(0, 100);
+    let unk_f = EdgeFact::typed(ZirType::Unknown);
+    let rec_f = EdgeFact::typed(ZirType::Record(vec![(field_sym, ZirType::Unknown)]));
+
+    let (fid_intr, rid_intr, p_intr) = b.begin_function(
+        interner.intern("intr_pop"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    b.set_region_results(rid_intr, &[p_intr[0]])?;
+
+    let (_, rid_main, p_main) = b.begin_function(
+        interner.intern("taint_edges"),
+        &[ParamSpec::new(unk_f.clone()), ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let (_, atom_c) = b.emit_const(rid_main, ConstVal::Atom(err_sym), unk_f.clone(), sp)?;
+    let (_, wrapped) = b.emit_prim(
+        rid_main,
+        PrimOp::AtomWrap(err_sym),
+        &[p_main[0]],
+        unk_f.clone(),
+        sp,
+    )?;
+    let (_, key_c) = b.emit_const(rid_main, ConstVal::Int(Int::from(0)), int_f.clone(), sp)?;
+    let (_, _rec_odd) = b.emit_prim(
+        rid_main,
+        PrimOp::RecordMake,
+        &[key_c, wrapped],
+        rec_f.clone(),
+        sp,
+    )?;
+    let (_, _rec_even) = b.emit_prim(rid_main, PrimOp::RecordMake, &[atom_c, key_c], rec_f, sp)?;
+    let (ebody, ep) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(unk_f.clone())])?;
+    b.set_region_results(ebody, &[ep[0]])?;
+    let (edef, edp) = b.create_region(
+        RegionKind::ElseHandler,
+        &[ParamSpec::new(unk_f.clone()), ParamSpec::new(unk_f.clone())],
+    )?;
+    b.set_region_results(edef, &[edp[1]])?;
+    let (_, eh_out) = b.emit_else_handle(
+        rid_main,
+        ebody,
+        &[],
+        Some(edef),
+        &[atom_c],
+        std::slice::from_ref(&unk_f),
+        sp,
+    )?;
+    let (gb0, gp0) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(unk_f.clone())])?;
+    b.set_region_results(gb0, &[gp0[0]])?;
+    let (gb1, gp1) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(unk_f.clone())])?;
+    b.set_region_results(gb1, &[gp1[0]])?;
+    let (_, g_out) = b.emit_gamma(
+        rid_main,
+        eh_out[0],
+        &[eh_out[0]],
+        &[gb0, gb1],
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    let (_, _eq_t) = b.emit_prim(
+        rid_main,
+        PrimOp::Eq,
+        &[eh_out[0], eh_out[0]],
+        EdgeFact::typed(ZirType::Bool),
+        sp,
+    )?;
+    let (_, add_t) = b.emit_prim(rid_main, PrimOp::Add, &[g_out[0], key_c], int_f.clone(), sp)?;
+    let (_, call_out) = b.emit_apply(
+        rid_main,
+        zed_zir::ApplyTarget::Direct(fid_intr),
+        &[add_t],
+        &[int_f],
+        sp,
+    )?;
+    b.set_region_results(rid_main, &[call_out[0]])?;
+
+    let mut module = b.finish();
+    module
+        .cpu_tiers
+        .push(zed_zir::CpuTierSpec::baseline(zed_zir::TargetArch::host()));
+    module.intrinsics.push(zed_zir::IntrinsicTag {
+        func: fid_intr,
+        id: zed_zir::IntrinsicId::BitBswap,
+    });
+    let _ = compile_both(&module, atoms)?;
+    Ok(())
+}

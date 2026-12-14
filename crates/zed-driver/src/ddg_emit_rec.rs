@@ -6,7 +6,7 @@
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_stage::RecEffectsTable;
-use zed_verify::{DisjointWriteWitness, TerminationCert};
+use zed_verify::{DisjointWriteWitness, TerminationCert, verify_termination_certs_against_zir};
 use zed_zir::{
     ApplyTarget, ConstVal, DdgEdgeRank, FuncId, NodeKind, PrimOp, RegionId, RegionKind, ValueId,
     ValueOrigin, ZirModule,
@@ -34,24 +34,47 @@ pub(crate) fn collect_verified_rec_certs(
         }
     }
     let include = mark_needed_sccs(rec_effects, &unique_by_name, &mut needed);
-    let mut certs = Vec::new();
-    let mut rec_func_scc: FastHashMap<FuncId, u32> =
-        FastHashMap::with_capacity_and_hasher(rec_fids.len(), Default::default());
+    let mut candidates = Vec::new();
     for (idx, scc) in rec_effects.sccs.iter().enumerate() {
         if include[idx]
             && let Some(tc) = &scc.cert
         {
-            for m in &tc.scc.members {
-                if let Some((fid, _)) = unique_by_name.get(m.name.as_str()).copied().flatten()
-                    && rec_fids.contains(&fid)
-                {
-                    rec_func_scc.insert(fid, tc.scc.scc_id);
-                }
+            candidates.push(tc.clone());
+        }
+    }
+    let certs = filter_valid_rec_certs(module, interner, candidates);
+    let mut rec_func_scc: FastHashMap<FuncId, u32> =
+        FastHashMap::with_capacity_and_hasher(rec_fids.len(), Default::default());
+    for tc in &certs {
+        for m in &tc.scc.members {
+            if let Some((fid, _)) = unique_by_name.get(m.name.as_str()).copied().flatten()
+                && rec_fids.contains(&fid)
+            {
+                rec_func_scc.insert(fid, tc.scc.scc_id);
             }
-            certs.push(tc.clone());
         }
     }
     (certs, rec_func_scc)
+}
+
+fn filter_valid_rec_certs(
+    module: &ZirModule,
+    interner: &Interner,
+    candidates: Vec<TerminationCert>,
+) -> Vec<TerminationCert> {
+    if candidates.is_empty()
+        || verify_termination_certs_against_zir(&candidates, module, interner).is_ok()
+    {
+        return candidates;
+    }
+    let mut kept = Vec::with_capacity(candidates.len());
+    for tc in candidates {
+        kept.push(tc);
+        if verify_termination_certs_against_zir(&kept, module, interner).is_err() {
+            kept.pop();
+        }
+    }
+    kept
 }
 
 fn index_unique_funcs_by_name<'a>(
@@ -415,4 +438,58 @@ fn collect_region_const_writes(
         }
     }
     (per_region, region_order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::Interner;
+    use zed_span::Span;
+    use zed_zir::{
+        ConstVal, DagChunkEdge, DagChunkMeta, DagSchedulePlan, EdgeFact, ForkMode, IdSpan,
+        ModuleBuilder, NodeId, ParamSpec, RegionKind, WorkQuantum, ZirType,
+    };
+
+    #[test]
+    fn topo_ordered_dag_chunks_respects_plan_edges_and_fallback() {
+        let (mut it, mut b, sp) = (Interner::new(), ModuleBuilder::new(), Span::synthetic());
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let (_, root, _) = b
+            .begin_function(it.intern("f"), &[ParamSpec::new(int_f.clone())], true, sp)
+            .expect("fn");
+        let (r0, _) = b.create_region(RegionKind::DagChunk, &[]).expect("r0");
+        let (r1, _) = b.create_region(RegionKind::DagChunk, &[]).expect("r1");
+        for (r, n) in [(r0, 1), (r1, 2), (root, 0)] {
+            let (_, c) = b
+                .emit_const(r, ConstVal::Int(zed_num::Int::from(n)), int_f.clone(), sp)
+                .expect("c");
+            b.set_region_results(r, &[c]).expect("rr");
+        }
+        let mut m = b.finish();
+        let start = u32::try_from(m.region_pool.len()).expect("start");
+        m.region_pool.extend_from_slice(&[r0, r1]);
+        let span = IdSpan { start, len: 2 };
+        let sched_idx = u32::try_from(m.dag_schedules.len()).expect("idx");
+        let mk = |region| DagChunkMeta {
+            region,
+            quantum: WorkQuantum::ZERO,
+            heft_rank: 0,
+            lpt_rank: 0,
+            heft_lane: 0,
+            input_sources: Vec::new(),
+            result_count: 1,
+        };
+        m.dag_schedules.push(DagSchedulePlan {
+            node: NodeId(0),
+            fork_mode: ForkMode::Inline,
+            chunks: vec![mk(r0), mk(r1)],
+            edges: vec![DagChunkEdge {
+                from_chunk: 1,
+                to_chunk: 0,
+            }],
+            output_sources: Vec::new(),
+        });
+        assert_eq!(topo_ordered_dag_chunks(&m, span, sched_idx), vec![r1, r0]);
+        assert_eq!(topo_ordered_dag_chunks(&m, span, u32::MAX), vec![r0, r1]);
+    }
 }

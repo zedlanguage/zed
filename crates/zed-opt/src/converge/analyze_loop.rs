@@ -98,7 +98,7 @@ pub(crate) fn extract_theta_from_gen_buf(
     summary: &ModuleSummary,
     fn_params: &[ValueId],
     gen_buf_v: ValueId,
-    slot_idx: usize,
+    slot_idx: Option<usize>,
 ) -> Option<(NodeId, RegionId, usize, usize)> {
     def_of(&summary.def_node, gen_buf_v)
         .and_then(|th_nid| match node_kind(module, th_nid) {
@@ -218,7 +218,7 @@ fn extract_gen_theta_step(
     fn_params: &[ValueId],
     tbody: RegionId,
     gs_slot: usize,
-    slot_idx: usize,
+    slot_idx: Option<usize>,
 ) -> Option<(FuncId, Vec<ArgSlot>, ValueId, ValueId)> {
     module
         .regions
@@ -235,23 +235,33 @@ fn extract_gen_theta_step(
         })
         .and_then(|treg| {
             let p_gs = treg.params[gs_slot];
-            let next_v = def_of(&summary.def_node, treg.results[gs_slot + 1]).and_then(|set_nid| {
-                let sins = node_ins(module, set_nid);
-                match node_kind(module, set_nid) {
-                    Some(NodeKind::Prim(PrimOp::ArraySet))
-                        if sins.len() == 3
-                            && peel_load_param(module, &summary.def_node, sins[0]) == p_gs
-                            && match_int_const(module, &summary.def_node, sins[1])
-                                == i64::try_from(slot_idx).ok() =>
-                    {
-                        Some(peel_load_param(module, &summary.def_node, sins[2]))
-                    }
-                    Some(NodeKind::Prim(PrimOp::ArrayMake)) => sins
-                        .get(slot_idx)
-                        .map(|&v| peel_load_param(module, &summary.def_node, v)),
-                    _ => None,
+            let next_v = match slot_idx {
+                None => Some(peel_load_param(
+                    module,
+                    &summary.def_node,
+                    treg.results[gs_slot + 1],
+                )),
+                Some(idx) => {
+                    def_of(&summary.def_node, treg.results[gs_slot + 1]).and_then(|set_nid| {
+                        let sins = node_ins(module, set_nid);
+                        match node_kind(module, set_nid) {
+                            Some(NodeKind::Prim(PrimOp::ArraySet))
+                                if sins.len() == 3
+                                    && peel_load_param(module, &summary.def_node, sins[0])
+                                        == p_gs
+                                    && match_int_const(module, &summary.def_node, sins[1])
+                                        == i64::try_from(idx).ok() =>
+                            {
+                                Some(peel_load_param(module, &summary.def_node, sins[2]))
+                            }
+                            Some(NodeKind::Prim(PrimOp::ArrayMake)) => sins
+                                .get(idx)
+                                .map(|&v| peel_load_param(module, &summary.def_node, v)),
+                            _ => None,
+                        }
+                    })
                 }
-            });
+            };
             next_v.and_then(|nv| {
                 verify_step_apply_val(module, summary, fid, fn_params, p_gs, slot_idx, nv)
                     .map(|(callee, slots, old_cur)| (callee, slots, old_cur, nv))
@@ -265,7 +275,7 @@ pub(crate) fn verify_step_apply_val(
     fid: FuncId,
     fn_params: &[ValueId],
     p_gs: ValueId,
-    slot_idx: usize,
+    slot_idx: Option<usize>,
     next_v: ValueId,
 ) -> Option<(FuncId, Vec<ArgSlot>, ValueId)> {
     def_of(&summary.def_node, next_v)
@@ -359,7 +369,7 @@ pub(crate) fn extract_gen_var_result(
     module: &ZirModule,
     summary: &ModuleSummary,
     res_vid: ValueId,
-) -> Option<(ValueId, usize)> {
+) -> Option<(ValueId, Option<usize>)> {
     let mut cur = peel_load_param(module, &summary.def_node, res_vid);
     if let Some(nid) = def_of(&summary.def_node, cur)
         && let Some(NodeKind::Prim(PrimOp::RecordGet(field_sym))) = node_kind(module, nid)
@@ -376,22 +386,32 @@ pub(crate) fn extract_gen_var_result(
     }
     let get_nid = def_of(&summary.def_node, cur)?;
     let gins = node_ins(module, get_nid);
-    (node_kind(module, get_nid) == Some(NodeKind::Prim(PrimOp::ArrayGet)) && gins.len() == 2)
-        .then(|| match_int_const(module, &summary.def_node, gins[1]))
-        .flatten()
-        .and_then(|v| usize::try_from(v).ok())
-        .map(|idx| (peel_load_param(module, &summary.def_node, gins[0]), idx))
+    if node_kind(module, get_nid) == Some(NodeKind::Prim(PrimOp::ArrayGet)) && gins.len() == 2 {
+        match_int_const(module, &summary.def_node, gins[1])
+            .and_then(|v| usize::try_from(v).ok())
+            .map(|idx| {
+                (
+                    peel_load_param(module, &summary.def_node, gins[0]),
+                    Some(idx),
+                )
+            })
+    } else {
+        Some((cur, None))
+    }
 }
 
 fn extract_array_elem_init(
     module: &ZirModule,
     def_node: &[Option<NodeId>],
     arr_val: ValueId,
-    slot_idx: usize,
+    slot_idx: Option<usize>,
 ) -> Option<ValueId> {
+    let Some(idx) = slot_idx else {
+        return Some(peel_load_param(module, def_node, arr_val));
+    };
     def_of(def_node, arr_val).and_then(|nid| {
         (node_kind(module, nid) == Some(NodeKind::Prim(PrimOp::ArrayMake)))
-            .then(|| node_ins(module, nid).get(slot_idx))
+            .then(|| node_ins(module, nid).get(idx))
             .flatten()
             .map(|&v| peel_load_param(module, def_node, v))
     })
@@ -402,14 +422,17 @@ fn is_array_get_slot(
     def_node: &[Option<NodeId>],
     val: ValueId,
     arr_val: ValueId,
-    slot_idx: usize,
+    slot_idx: Option<usize>,
 ) -> bool {
+    let Some(idx) = slot_idx else {
+        return peel_load_param(module, def_node, val) == arr_val;
+    };
     def_of(def_node, val).is_some_and(|nid| {
         let ins = node_ins(module, nid);
         node_kind(module, nid) == Some(NodeKind::Prim(PrimOp::ArrayGet))
             && ins.len() == 2
             && peel_load_param(module, def_node, ins[0]) == arr_val
-            && match_int_const(module, def_node, ins[1]) == i64::try_from(slot_idx).ok()
+            && match_int_const(module, def_node, ins[1]) == i64::try_from(idx).ok()
     })
 }
 

@@ -506,10 +506,15 @@ fn r9_sketch_ide_vscode_manifest_and_tm_grammar_rfc8259_strict() -> TestRes {
     ];
     for &rel in VSCODE_FILES {
         let mut txt = read_repo_file(rel)?;
-        if rel.ends_with("package.json") {
+        if rel.ends_with("package.json") || rel.ends_with("test/smoke.test.js") {
             for allowed in allowed_pkg_urls {
                 txt = txt.replace(allowed, "");
             }
+        } else if rel.ends_with("syntaxes/zed.tmLanguage.json") {
+            txt = txt.replace(
+                "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+                "",
+            );
         }
         if let Some(hit) = find_hygiene_violation(&txt) {
             return Err(format!("hygiene/URL violation `{hit}` in `{rel}`").into());

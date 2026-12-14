@@ -135,7 +135,7 @@ extract_gen_var_result(module: ZirModule, summary: ModuleSummary, res_vid: int) 
         (true, peel_load_param(module, summary.def_node, get_int(gins, 0, -1)), slot_idx)
       } else { (false, -1, 0) }
     } else { (false, -1, 0) },
-    _ -> (false, -1, 0),
+    _ -> (true, cur, -1),
   }
 }
 
@@ -150,28 +150,30 @@ extract_gen_var_result(module: ZirModule, summary: ModuleSummary, res_vid: int) 
 /// ## Returns
 /// Peeled element `ValueId`, or `-1` when not an `#arrayMake` of sufficient length.
 extract_array_elem_init(module: ZirModule, def_node: [int], arr_val: int, slot_idx: int) -> int {
-  nid = def_of(def_node, arr_val);
-  match node_kind_opt(module, nid) {
-    #some(#prim(#arrayMake)) -> {
-      ins = node_ins(module, nid);
-      if slot_idx >= 0 && slot_idx < ins.len {
-        peel_load_param(module, def_node, get_int(ins, slot_idx, -1))
-      } else { -1 }
-    },
-    _ -> -1,
+  if slot_idx < 0 { peel_load_param(module, def_node, arr_val) } else {
+    nid = def_of(def_node, arr_val);
+    match node_kind_opt(module, nid) {
+      #some(#prim(#arrayMake)) -> {
+        ins = node_ins(module, nid);
+        if slot_idx < ins.len { peel_load_param(module, def_node, get_int(ins, slot_idx, -1)) } else { -1 }
+      },
+      _ -> -1,
+    }
   }
 }
 
 /// Returns `true` iff [val] is `#arrayGet(arr_val, slot_idx)`.
 local is_array_get_slot(module: ZirModule, def_node: [int], val: int, arr_val: int, slot_idx: int) -> bool {
-  nid = def_of(def_node, val);
-  ins = node_ins(module, nid);
-  match node_kind_opt(module, nid) {
-    #some(#prim(#arrayGet)) -> if ins.len == 2 {
-      (ok_i, idx) = match_int_const(module, def_node, get_int(ins, 1, -1));
-      ok_i && idx == slot_idx && peel_load_param(module, def_node, get_int(ins, 0, -1)) == arr_val
-    } else { false },
-    _ -> false,
+  if slot_idx < 0 { peel_load_param(module, def_node, val) == arr_val } else {
+    nid = def_of(def_node, val);
+    ins = node_ins(module, nid);
+    match node_kind_opt(module, nid) {
+      #some(#prim(#arrayGet)) -> if ins.len == 2 {
+        (ok_i, idx) = match_int_const(module, def_node, get_int(ins, 1, -1));
+        ok_i && idx == slot_idx && peel_load_param(module, def_node, get_int(ins, 0, -1)) == arr_val
+      } else { false },
+      _ -> false,
+    }
   }
 }
 
@@ -304,21 +306,24 @@ extract_gen_theta_step(
     (false, -1, [], -1, -1)
   } else {
     p_gs = get_int(treg.params, gs_slot, -1);
-    set_nid = def_of(summary.def_node, get_int(treg.results, gs_slot + 1, -1));
-    sins = node_ins(module, set_nid);
-    next_v = match node_kind_opt(module, set_nid) {
-      #some(#prim(#arraySet)) -> if sins.len == 3 {
-        (ok_i, idx) = match_int_const(module, summary.def_node, get_int(sins, 1, -1));
-        if ok_i
-          && idx == slot_idx
-          && peel_load_param(module, summary.def_node, get_int(sins, 0, -1)) == p_gs {
-          peel_load_param(module, summary.def_node, get_int(sins, 2, -1))
-        } else { -1 }
-      } else { -1 },
-      #some(#prim(#arrayMake)) -> if slot_idx >= 0 && slot_idx < sins.len {
-        peel_load_param(module, summary.def_node, get_int(sins, slot_idx, -1))
-      } else { -1 },
-      _ -> -1,
+    res_slot = get_int(treg.results, gs_slot + 1, -1);
+    next_v = if slot_idx < 0 { peel_load_param(module, summary.def_node, res_slot) } else {
+      set_nid = def_of(summary.def_node, res_slot);
+      sins = node_ins(module, set_nid);
+      match node_kind_opt(module, set_nid) {
+        #some(#prim(#arraySet)) -> if sins.len == 3 {
+          (ok_i, idx) = match_int_const(module, summary.def_node, get_int(sins, 1, -1));
+          if ok_i
+            && idx == slot_idx
+            && peel_load_param(module, summary.def_node, get_int(sins, 0, -1)) == p_gs {
+            peel_load_param(module, summary.def_node, get_int(sins, 2, -1))
+          } else { -1 }
+        } else { -1 },
+        #some(#prim(#arrayMake)) -> if slot_idx < sins.len {
+          peel_load_param(module, summary.def_node, get_int(sins, slot_idx, -1))
+        } else { -1 },
+        _ -> -1,
+      }
     };
     if next_v < 0 { (false, -1, [], -1, -1) } else {
       (ok_s, callee, slots, old_cur) = verify_step_apply_val(

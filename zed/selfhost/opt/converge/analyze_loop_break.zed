@@ -117,23 +117,28 @@ local extract_updated_slot_in_branch(
   p_gs: int,
   slot_idx: int,
 ) -> int {
-  set_nid = def_of(def_node, next_gs_v);
-  sins = node_ins(module, set_nid);
-  raw = match node_kind_opt(module, set_nid) {
-    #some(#prim(#arraySet)) -> if sins.len == 3 {
-      (ok_i, idx) = match_int_const(module, def_node, get_int(sins, 1, -1));
-      if ok_i
-        && idx == slot_idx
-        && resolve_in_region(module, def_node, rid, get_int(sins, 0, -1), fwd) == p_gs {
-        resolve_in_region(module, def_node, rid, get_int(sins, 2, -1), fwd)
-      } else { -1 }
-    } else { -1 },
-    #some(#prim(#arrayMake)) -> if slot_idx >= 0 && slot_idx < sins.len {
-      resolve_in_region(module, def_node, rid, get_int(sins, slot_idx, -1), fwd)
-    } else { -1 },
-    _ -> -1,
-  };
-  if raw < 0 then -1 else peel_local_buf_get(module, def_node, rid, fwd, raw)
+  if slot_idx < 0 {
+    raw_u = resolve_in_region(module, def_node, rid, next_gs_v, fwd);
+    peel_local_buf_get(module, def_node, rid, fwd, raw_u)
+  } else {
+    set_nid = def_of(def_node, next_gs_v);
+    sins = node_ins(module, set_nid);
+    raw = match node_kind_opt(module, set_nid) {
+      #some(#prim(#arraySet)) -> if sins.len == 3 {
+        (ok_i, idx) = match_int_const(module, def_node, get_int(sins, 1, -1));
+        if ok_i
+          && idx == slot_idx
+          && resolve_in_region(module, def_node, rid, get_int(sins, 0, -1), fwd) == p_gs {
+          resolve_in_region(module, def_node, rid, get_int(sins, 2, -1), fwd)
+        } else { -1 }
+      } else { -1 },
+      #some(#prim(#arrayMake)) -> if slot_idx < sins.len {
+        resolve_in_region(module, def_node, rid, get_int(sins, slot_idx, -1), fwd)
+      } else { -1 },
+      _ -> -1,
+    };
+    if raw < 0 then -1 else peel_local_buf_get(module, def_node, rid, fwd, raw)
+  }
 }
 
 /// Classifies the two branches of a break `#gamma` by their boolean continue-flag results.

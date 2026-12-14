@@ -8,6 +8,7 @@ import codegen.proof_taint_graph.{ConsumerGraph, ResSite, UseSite, build_consume
 
 import codegen.proof_taint_refine.{
   AtomBits,
+  atom_bits_intern,
   atom_bits_mask_for_type,
   atom_bits_new,
   compute_func_needs_stack_guard,
@@ -33,6 +34,7 @@ import zir.ir.{
   Node,
   Region,
   ZirModule,
+  zir_const_val,
   zir_edge_fact,
   zir_else_arms,
   zir_node_inputs,
@@ -243,6 +245,19 @@ local seed_one_node(
         (ab, m2, w2)
       } else { (ab, masks, work) }
     },
+    #constVal(cid) -> match zir_const_val(m, cid) {
+      #some(#atom(sym)) -> {
+        (ab2, bit) = atom_bits_intern(ab, sym);
+        (m2, w2) = mark_taint_slice(outs, bit, masks, work);
+        (ab2, m2, w2)
+      },
+      _ -> (ab, masks, work),
+    },
+    #prim(#atomWrap(sym)) -> {
+      (ab2, bit) = atom_bits_intern(ab, sym);
+      (m2, w2) = mark_taint_slice(outs, bit, masks, work);
+      (ab2, m2, w2)
+    },
     _ -> (ab, masks, work),
   }
 }
@@ -334,7 +349,14 @@ local propagate_use_site(m: ZirModule, nid: NodeId, slot: int, bits: int, masks:
   outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
   match nd.kind {
     #prim(op) -> {
-      skip = match op { #eq -> true, #ne -> true, #atomIs(_) -> true, #isAnyAtom -> true, _ -> false };
+      skip = match op {
+        #eq -> true,
+        #ne -> true,
+        #atomIs(_) -> true,
+        #isAnyAtom -> true,
+        #recordMake -> bitAnd(slot, 1) == 0,
+        _ -> false,
+      };
       if skip then (masks, work) else mark_taint_slice(outs, bits, masks, work)
     },
     #gamma(brs) -> if slot == 0 { mark_taint_slice(outs, bits, masks, work) } else {
@@ -464,7 +486,10 @@ local is_phantom_state_val(m: ZirModule, vid: ValueId) -> bool {
       #outOfBounds -> true,
       vd -> match vd.origin {
         #nodeOutput(nid, _) -> match zir_node_outputs(m, nid) { #some(outs) -> outs.len != 1, #none -> true },
-        #regionParam(rid, _) -> match m.regions[rid] { #outOfBounds -> true, r -> r.kind != #elseBody },
+        #regionParam(rid, _) -> match m.regions[rid] {
+          #outOfBounds -> true,
+          r -> r.kind != #elseBody && r.kind != #elseHandler,
+        },
       },
     }
   }

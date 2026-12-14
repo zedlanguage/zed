@@ -49,7 +49,7 @@ fn extract_break_theta_step(
     fn_params: &[ValueId],
     tbody: RegionId,
     gs_slot: usize,
-    slot_idx: usize,
+    slot_idx: Option<usize>,
 ) -> Option<(FuncId, Vec<ArgSlot>)> {
     let treg = module
         .regions
@@ -110,7 +110,7 @@ fn extract_break_theta_step(
 fn verify_break_pred_and_step(
     module: &ZirModule,
     summary: &ModuleSummary,
-    ctx: (FuncId, ValueId, usize, ValueId, ValueId, bool),
+    ctx: (FuncId, ValueId, Option<usize>, ValueId, ValueId, bool),
     fn_params: &[ValueId],
 ) -> Option<(FuncId, Vec<ArgSlot>)> {
     let (fid, p_gs, slot_idx, next_v, raw_pred, eq_breaks) = ctx;
@@ -152,28 +152,30 @@ fn classify_break_gamma_branches(
 fn extract_updated_slot_in_branch(
     module: &ZirModule,
     def_node: &[Option<NodeId>],
-    ctx: (RegionId, &[ValueId], ValueId, ValueId, usize),
+    ctx: (RegionId, &[ValueId], ValueId, ValueId, Option<usize>),
 ) -> Option<ValueId> {
     let (rid, fwd, next_gs_v, p_gs, slot_idx) = ctx;
-    def_of(def_node, next_gs_v)
-        .and_then(|set_nid| {
+    let raw = match slot_idx {
+        None => Some(resolve_in_region(module, def_node, rid, next_gs_v, fwd)),
+        Some(idx) => def_of(def_node, next_gs_v).and_then(|set_nid| {
             let sins = node_ins(module, set_nid);
             match node_kind(module, set_nid) {
                 Some(NodeKind::Prim(PrimOp::ArraySet))
                     if sins.len() == 3
                         && resolve_in_region(module, def_node, rid, sins[0], fwd) == p_gs
                         && match_int_const(module, def_node, sins[1])
-                            == i64::try_from(slot_idx).ok() =>
+                            == i64::try_from(idx).ok() =>
                 {
                     Some(resolve_in_region(module, def_node, rid, sins[2], fwd))
                 }
                 Some(NodeKind::Prim(PrimOp::ArrayMake)) => sins
-                    .get(slot_idx)
+                    .get(idx)
                     .map(|&v| resolve_in_region(module, def_node, rid, v, fwd)),
                 _ => None,
             }
-        })
-        .map(|raw| peel_local_buf_get(module, def_node, rid, fwd, raw))
+        }),
+    };
+    raw.map(|r| peel_local_buf_get(module, def_node, rid, fwd, r))
 }
 
 fn peel_local_buf_get(

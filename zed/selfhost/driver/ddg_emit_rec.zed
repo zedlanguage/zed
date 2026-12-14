@@ -15,6 +15,8 @@ import span.types.{span_synthetic};
 
 import verify.termination.{TerminationCert, TerminationMemberSpec};
 
+import verify.termination_zir_ctx_api.{verify_termination_certs_against_zir};
+
 import verify.trace_order_types.{DisjointWriteWitness};
 
 import zir.arr.{concat_ints};
@@ -49,19 +51,48 @@ collect_verified_rec_certs(
     needed0 = seed_needed_names(module, rec_fids, interner);
     include = mark_needed_sccs(rec_effects, unique_by_name, needed0);
     def_scc = RecEffectScc(has_report: false, cert: #none);
-    st = loop idx {
-      initial .certs: [TerminationCert] = [];
-      initial .rf_map: int ->? int = empty_map;
+    cands = loop idx {
+      initial .out: [TerminationCert] = [];
       while idx < rec_effects.sccs.len;
       if include[idx] else #outOfBounds -> false {
         scc = rec_effects.sccs[idx] else #outOfBounds -> def_scc;
-        (rf_map', certs') = match scc.cert {
-          #none -> (rf_map, certs),
-          #some(tc) -> (bind_scc_members(tc, unique_by_name, rec_fids, rf_map), certs.push(tc)),
-        };
+        out' = match scc.cert { #none -> out, #some(tc) -> out.push(tc) };
       };
-    };
-    RecCertSelection(certs: st.certs, rec_func_scc: st.rf_map)
+    }.out;
+    certs = filter_valid_rec_certs(module, interner, cands);
+    rf_map = loop ci {
+      initial .m: int ->? int = empty_map;
+      while ci < certs.len;
+      m' = match certs[ci] { #outOfBounds -> m, tc -> bind_scc_members(tc, unique_by_name, rec_fids, m) };
+    }.m;
+    RecCertSelection(certs:, rec_func_scc: rf_map)
+  }
+}
+
+/// Retains the maximal callee-first prefix/subset of [cands] that verifies against [module].
+local filter_valid_rec_certs(
+  module: ZirModule,
+  interner: StringInterner,
+  cands: [TerminationCert],
+) -> [TerminationCert] {
+  if cands.len == 0 { cands } else {
+    match verify_termination_certs_against_zir(cands, module, interner) {
+      #ok(_) -> cands,
+      #err(_) -> loop i {
+        initial .kept: [TerminationCert] = [];
+        while i < cands.len;
+        kept' = match cands[i] {
+          #outOfBounds -> kept,
+          tc -> {
+            trial = kept.push(tc);
+            match verify_termination_certs_against_zir(trial, module, interner) {
+              #ok(_) -> trial,
+              #err(_) -> kept,
+            }
+          },
+        };
+      }.kept,
+    }
   }
 }
 

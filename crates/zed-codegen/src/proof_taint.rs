@@ -14,8 +14,8 @@ use refine::{
 };
 use zed_ds::Id;
 use zed_zir::{
-    ApplyTarget, ForkMode, FuncId, IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId,
-    ValueId, ZirModule, ZirType,
+    ApplyTarget, ConstVal, ForkMode, FuncId, IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp,
+    RegionId, ValueId, ZirModule, ZirType,
 };
 
 pub(crate) use crate::proof_fold::compute_region_has_calls;
@@ -62,7 +62,6 @@ impl SeedCtx<'_> {
     fn is_guarded(&self, fid: FuncId) -> bool {
         self.func_guarded.get(fid.index()).copied().unwrap_or(true)
     }
-
     #[inline]
     fn is_native_intrinsic(&self, nid: NodeId) -> bool {
         self.native_intrinsic_calls
@@ -70,7 +69,6 @@ impl SeedCtx<'_> {
             .copied()
             .unwrap_or(false)
     }
-
     #[inline]
     fn is_inline_par_bool(&self, nid: NodeId) -> bool {
         self.par_bool_inline
@@ -80,102 +78,90 @@ impl SeedCtx<'_> {
     }
 }
 
-fn set_parent(parents: &mut [Option<RegionParent>], rid: RegionId, parent: RegionParent) {
-    if let Some(slot) = parents.get_mut(rid.index()) {
+fn set_parent(p: &mut [Option<RegionParent>], rid: RegionId, parent: RegionParent) {
+    if let Some(slot) = p.get_mut(rid.index()) {
         *slot = Some(parent);
     }
 }
-
-fn push_adj<T>(table: &mut [Vec<T>], idx: usize, item: T) {
-    if let Some(list) = table.get_mut(idx) {
+fn push_adj<T>(t: &mut [Vec<T>], idx: usize, item: T) {
+    if let Some(list) = t.get_mut(idx) {
         list.push(item);
     }
 }
 
 fn build_consumer_graph(module: &ZirModule) -> ConsumerGraph {
-    let mut direct_calls = vec![Vec::new(); module.funcs.len()];
-    let mut input_uses = vec![Vec::new(); module.values.len()];
-    let mut region_parent = vec![None; module.regions.len()];
-    let mut value_res_sites = vec![Vec::new(); module.values.len()];
-    let mut param_loads = vec![Vec::new(); module.values.len()];
-
+    let nv = module.values.len();
+    let mut g = ConsumerGraph {
+        direct_calls: vec![Vec::new(); module.funcs.len()],
+        input_uses: vec![Vec::new(); nv],
+        region_parent: vec![None; module.regions.len()],
+        value_res_sites: vec![Vec::new(); nv],
+        param_loads: vec![Vec::new(); nv],
+    };
     for (fid, fdef) in module.funcs.iter_enumerated() {
-        set_parent(&mut region_parent, fdef.body, RegionParent::Func(fid));
+        set_parent(&mut g.region_parent, fdef.body, RegionParent::Func(fid));
     }
     for (rid, reg) in module.regions.iter_enumerated() {
         for (slot, &rvid) in reg.results.iter().enumerate() {
-            push_adj(&mut value_res_sites, rvid.index(), (rid, slot));
+            push_adj(&mut g.value_res_sites, rvid.index(), (rid, slot));
         }
     }
     for (nid, node) in module.nodes.iter_enumerated() {
-        record_node_edges(
-            module,
-            (nid, node.region, node.kind),
-            &mut direct_calls,
-            &mut input_uses,
-            &mut region_parent,
-            &mut param_loads,
-        );
+        record_node_edges(module, (nid, node.region, node.kind), &mut g);
     }
-    ConsumerGraph {
-        direct_calls,
-        input_uses,
-        region_parent,
-        value_res_sites,
-        param_loads,
-    }
+    g
 }
 
 fn record_node_edges(
     module: &ZirModule,
     (nid, rid, kind): (NodeId, RegionId, NodeKind),
-    direct_calls: &mut [Vec<NodeId>],
-    input_uses: &mut [Vec<(NodeId, u32)>],
-    region_parent: &mut [Option<RegionParent>],
-    param_loads: &mut [Vec<ValueId>],
+    g: &mut ConsumerGraph,
 ) {
     for (slot_u32, &inp) in (0u32..).zip(module.node_inputs(nid).unwrap_or(&[])) {
-        push_adj(input_uses, inp.index(), (nid, slot_u32));
+        push_adj(&mut g.input_uses, inp.index(), (nid, slot_u32));
     }
     match kind {
         NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
-        } => push_adj(direct_calls, fid.index(), nid),
+        } => push_adj(&mut g.direct_calls, fid.index(), nid),
         NodeKind::Gamma { branches }
         | NodeKind::ParBool { branches, .. }
         | NodeKind::ParFork { branches, .. } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                set_parent(region_parent, br, RegionParent::GammaBranch(nid));
+                set_parent(&mut g.region_parent, br, RegionParent::GammaBranch(nid));
             }
         }
         NodeKind::DagSchedule { .. } => {
             let ins = module.node_inputs(nid).unwrap_or(&[]);
             let outs = module.node_outputs(nid).unwrap_or(&[]);
             zed_zir::for_each_par_node_dataflow_edge(module, kind, ins, outs, |src, dst| {
-                push_adj(param_loads, src.index(), dst);
+                push_adj(&mut g.param_loads, src.index(), dst);
             });
         }
-        NodeKind::Theta { body } => set_parent(region_parent, body, RegionParent::ThetaBody(nid)),
+        NodeKind::Theta { body } => {
+            set_parent(&mut g.region_parent, body, RegionParent::ThetaBody(nid))
+        }
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => {
-            set_parent(
-                region_parent,
+            let parent = RegionParent::ElseBody {
+                node: nid,
                 body,
-                RegionParent::ElseBody {
-                    node: nid,
-                    body,
-                    arms,
-                    default_arm,
-                },
-            );
+                arms,
+                default_arm,
+            };
+            set_parent(&mut g.region_parent, body, parent);
             for arm in module.else_arms(arms).unwrap_or(&[]) {
-                set_parent(region_parent, arm.handler, RegionParent::ElseHandler(nid));
+                set_parent(
+                    &mut g.region_parent,
+                    arm.handler,
+                    RegionParent::ElseHandler(nid),
+                );
             }
             if let Some(def) = default_arm {
-                set_parent(region_parent, def, RegionParent::ElseHandler(nid));
+                set_parent(&mut g.region_parent, def, RegionParent::ElseHandler(nid));
             }
         }
         NodeKind::LoadParam { index } => {
@@ -186,7 +172,7 @@ fn record_node_edges(
                 && let Some(outs) = module.node_outputs(nid)
             {
                 for &o in outs {
-                    push_adj(param_loads, pvid.index(), o);
+                    push_adj(&mut g.param_loads, pvid.index(), o);
                 }
             }
         }
@@ -237,16 +223,30 @@ fn seed_tainted_nodes(
     for (nid, node) in module.nodes.iter_enumerated() {
         let outs = module.node_outputs(nid).unwrap_or(&[]);
         match node.kind {
+            NodeKind::Const(cid) => {
+                if let Some(ConstVal::Atom(sym)) = module.const_val(cid) {
+                    mark_slice(outs, atom_bits.intern(*sym), masks, work);
+                }
+            }
+            NodeKind::Prim(PrimOp::AtomWrap(sym)) => {
+                mark_slice(outs, atom_bits.intern(sym), masks, work);
+            }
             NodeKind::Lambda {
                 body, param_count, ..
-            } => seed_lambda_taint(module, seeds.region_calls, (body, param_count), masks, work),
+            } => {
+                seed_lambda_taint(module, seeds.region_calls, (body, param_count), masks, work);
+            }
             NodeKind::ParBool {
                 full_scan: false, ..
-            } if !seeds.is_inline_par_bool(nid) => mark_slice(outs, UNTRACKED_BIT, masks, work),
+            } if !seeds.is_inline_par_bool(nid) => {
+                mark_slice(outs, UNTRACKED_BIT, masks, work);
+            }
             NodeKind::Apply {
                 target: ApplyTarget::Indirect,
             }
-            | NodeKind::ParFork { .. } => mark_slice(outs, UNTRACKED_BIT, masks, work),
+            | NodeKind::ParFork { .. } => {
+                mark_slice(outs, UNTRACKED_BIT, masks, work);
+            }
             NodeKind::DagSchedule { chunks, .. } => {
                 mark_slice(outs, UNTRACKED_BIT, masks, work);
                 crate::par_fork::for_each_tainted_dag_result(module, chunks, |v| {
@@ -369,13 +369,18 @@ fn propagate_node_consumer(
     let slot = input_slot as usize;
     let outputs = module.node_outputs(nid).unwrap_or(&[]);
     match node.kind {
-        NodeKind::Prim(op) => {
+        NodeKind::Prim(PrimOp::RecordMake) => {
+            if slot % 2 == 1 {
+                mark_slice(outputs, bits, masks, work);
+            }
+        }
+        NodeKind::Prim(op)
             if !matches!(
                 op,
                 PrimOp::Eq | PrimOp::Ne | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom
-            ) {
-                mark_slice(outputs, bits, masks, work);
-            }
+            ) =>
+        {
+            mark_slice(outputs, bits, masks, work);
         }
         NodeKind::Gamma { branches } => {
             if slot == 0 {
@@ -453,23 +458,19 @@ pub(crate) fn analyze_taint_and_calls(
         par_bool_inline: &par_bool_inline,
         native_intrinsic_calls: &native_intrinsic_calls,
     };
-    let mut atom_bits = AtomBits::default();
-    let mut masks = vec![0u64; module.values.len()];
-    let mut work = Vec::new();
+    let (mut atom_bits, mut masks, mut work) = (
+        AtomBits::default(),
+        vec![0u64; module.values.len()],
+        Vec::new(),
+    );
     seed_tainted_values(module, &seeds, &mut atom_bits, &mut masks, &mut work);
     while let Some(v) = work.pop() {
-        let vi = v.index();
-        let bits = masks[vi];
+        let (vi, bits) = (v.index(), masks[v.index()]);
         mark_slice(&graph.param_loads[vi], bits, &mut masks, &mut work);
         for &(rid, slot) in &graph.value_res_sites[vi] {
+            let args = (rid, slot, bits);
             propagate_region_result(
-                module,
-                &graph,
-                &seeds,
-                &atom_bits,
-                (rid, slot, bits),
-                &mut masks,
-                &mut work,
+                module, &graph, &seeds, &atom_bits, args, &mut masks, &mut work,
             );
         }
         for &(nid, slot) in &graph.input_uses[vi] {

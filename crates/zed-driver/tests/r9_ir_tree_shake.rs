@@ -573,7 +573,7 @@ fn end_to_end_four_way_parity_and_elf_symbol_audit() -> TestRes {
         ..BuildConfig::new(&stripped_path)
     };
     let obj = emit_aot_object(&unit, &build_cfg)?;
-    assert_aot_object_symbol_count(&obj.bytes, 5)?;
+    assert_aot_object_symbol_count(&obj.bytes, 3)?;
     for sym in &inspect_elf64(&obj.bytes)?.defined {
         for bad in ["dead_local", "dead_public", "dead_spec"] {
             assert!(!sym.name.contains(bad), "dead symbol leaked: {}", sym.name);
@@ -593,7 +593,7 @@ fn end_to_end_four_way_parity_and_elf_symbol_audit() -> TestRes {
             ..BuildConfig::new(&unstripped_path)
         },
     )?;
-    audit_unstripped_nm_counts(&unstripped_path, 4, 1)?;
+    audit_unstripped_nm_counts(&unstripped_path, 2, 1)?;
     let run_out = run_jit(&unit, &RunConfig::default(), None)?;
     assert_eq!(
         (run_out.canonical.as_str(), run_out.live_objects),
