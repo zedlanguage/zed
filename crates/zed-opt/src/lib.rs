@@ -103,6 +103,11 @@ pub mod stream_fuse;
 pub mod symbolic;
 /// General pure `Theta` Loop-Invariant Code Motion (`Wave O8`).
 pub mod theta_licm;
+/// Multi-state `Theta` aggregate-state unpacking pass (`Wave O19`).
+mod theta_unpack_rewrite;
+pub mod theta_unpack_state;
+#[cfg(test)]
+mod theta_unpack_state_tests;
 /// Loop & SLP auto-vectorization, EVL predicated tails, 3-region boundary-unswitched tiling, `FastDiv`, single-branch unsigned bounds, and affine register tiling (`R7-02b/simd-vec`).
 pub mod vectorize;
 /// Pass 3: `vmap`-style batch lifting and Revolve scan checkpointing with physical-unit checks (`docs/TODO.md` §6.1).
@@ -241,6 +246,10 @@ pub use symbolic::{
     to_zir_region,
 };
 pub use theta_licm::{ThetaLicmReport, hoist_pure_theta_invariants};
+pub use theta_unpack_state::{
+    MAX_UNPACK_ARITY, ThetaUnpackReport, unpack_theta_aggregate_state,
+    unpack_theta_aggregate_state_validated,
+};
 pub use vectorize::{
     BoundsCheckPlan, FastDivPlan, LoopVecPlan, LoopVecRejectReason, REGISTER_TILE_DOMAIN,
     RegisterTilePlan, RejectedLoopEntry, SLP_PLAN_DOMAIN, SimdElemKind, SimdIsaKind,

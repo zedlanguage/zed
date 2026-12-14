@@ -350,7 +350,8 @@ fn optimize_residual_inner(
     };
     let ad_cleaned = run_ad_opt_pass(module, &mut report)?;
     if let Some(table) = unsupported_table(module) {
-        return run_unsupported_table_path(module, interner, table, level, ad_cleaned, report);
+        let _ = ad_cleaned;
+        return run_unsupported_table_path(module, interner, table, level, report);
     }
     let schedule = validate_strategy_for_mode(mode, level, host_target_kind())?;
     let cfg = if schedule.run_fusion {
@@ -395,6 +396,7 @@ fn run_unsupported_table_path(
     early_opt: Option<ZirModule>,
     mut report: MiddleEndReport,
 ) -> Result<MiddleEndOutput, DriverError> {
+    let _ = early_opt;
     if table == "cryptosafe_funcs" {
         validate_cryptosafe_entries(module)?;
         let fast = validate_cryptosafe_fast_path(host_target_kind())?;
@@ -406,23 +408,11 @@ fn run_unsupported_table_path(
     let has_tier_meta = !module.cpu_tiers.is_empty()
         || !module.intrinsics.is_empty()
         || !module.tier_variants.is_empty();
-    if level == MiddleEndLevel::Release && (table != "cryptosafe_funcs" || has_tier_meta) {
-        let plan_mod = early_opt.as_ref().unwrap_or(module);
-        vector_par_pass::run_tier_vector_plan_only(plan_mod, interner, &mut report)?;
+    if level == MiddleEndLevel::Release && has_tier_meta {
+        vector_par_pass::run_tier_vector_plan_only(module, interner, &mut report)?;
     }
-    let optimized = if let Some(mut early) = early_opt {
-        if !early.ddg_ranks.is_empty() {
-            crate::ddg_emit::emit_module_ddg_ranks(&mut early, interner)?;
-        }
-        let rc = validate_and_plan_rc(&mut early)?;
-        report.nodes_after = early.nodes.len();
-        report.applied = true;
-        Some((early, rc))
-    } else {
-        None
-    };
     Ok(MiddleEndOutput {
-        optimized,
+        optimized: None,
         report,
         egraph_certs: Vec::new(),
     })
@@ -468,11 +458,14 @@ fn run_egraph_and_fusion_passes(
     needs_rc |= run_reactive_and_stream_passes(opt, rc, interner, report)?;
     let il = zed_opt::inline_small_leaf_calls(opt);
     needs_rc |= il.calls_inlined > 0;
+    let had_ddg = !opt.ddg_ranks.is_empty();
+    let tu = zed_opt::unpack_theta_aggregate_state_validated(opt);
+    needs_rc |= tu.slots_unpacked > 0;
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
     (report.gamma_facts_refined, report.theta_licm_hoisted) = (gr.facts_refined, tl.nodes_hoisted);
     needs_rc |= (gr.facts_refined > 0) | (tl.nodes_hoisted > 0);
     if needs_rc {
-        if !opt.ddg_ranks.is_empty() {
+        if had_ddg || !opt.ddg_ranks.is_empty() {
             crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
         }
         *rc = validate_and_plan_rc(opt)?;
