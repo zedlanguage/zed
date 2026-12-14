@@ -300,10 +300,5 @@ fn strides_covers_shl_mul_commuted_and_non_unit_rejection() {
         steps: None,
         lowered: false,
     });
-    assert!(
-        plan_scan_checkpoints(&m_ad, &BatchLiftConfig::default(), &[])
-            .unwrap()
-            .plans
-            .is_empty()
-    );
+    assert!(plan_scan_checkpoints(&m_ad, &BatchLiftConfig::default(), &[]).is_err());
 }
