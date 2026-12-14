@@ -55,7 +55,7 @@ import syntax.error_payload.{
 /// - `#forbiddenBidiChar`: Forbidden Unicode bidirectional control character.
 /// - `#forbiddenBom`: Forbidden leading UTF-8 byte order mark.
 /// - `#nonNfcSource`: Source text is not in Unicode Normalization Form C.
-/// - `#sourceTooLarge`: Source file exceeds the `u32::MAX` span limit.
+/// - `#sourceTooLarge`: Source file exceeds the `u32::MAX - 1` span limit.
 /// - `#nestingTooDeep`: Nesting depth exceeded the parser safety bound.
 /// - `#nonAssociativeOp`: Chained non-associative operator.
 /// - `#mixedParSeqBool`: Mixed parallel and sequential boolean operators without parentheses.
@@ -188,7 +188,7 @@ syntax_error_display(e: SyntaxError) -> Utf8String = match e {
   #nonNfcSource(_) -> "source text must be in Unicode Normalization Form C (NFC)",
   #sourceTooLarge(p) -> "source file length "
     ++ span_int_to_dec(p.len)
-    ++ " exceeds maximum supported size of 4294967295 bytes",
+    ++ " exceeds maximum supported size of 4294967294 bytes",
   #nestingTooDeep(p) -> "syntax nesting depth exceeds maximum limit of " ++ span_int_to_dec(p.limit),
   #nonAssociativeOp(p) -> "non-associative operator `" ++ p.op ++ "` cannot be chained without parentheses",
   #mixedParSeqBool(p) -> "cannot mix `" ++ p.first_op ++ "` and `" ++ p.second_op ++ "` without parentheses",

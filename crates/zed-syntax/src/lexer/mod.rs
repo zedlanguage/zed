@@ -19,8 +19,9 @@ use zed_span::{BytePos, FileId, Span};
 
 use crate::token::{Keyword, SyntaxError, Token, TokenKind};
 
-/// Maximum supported source file size (`u32::MAX` bytes) to prevent silent span clamping.
-const MAX_SOURCE_BYTES: usize = u32::MAX as usize;
+/// Maximum supported source file size (`u32::MAX - 1` bytes, matching [`zed_span::MAX_SOURCE_LEN`])
+/// to prevent silent span or 1-based EOF line/column clamping.
+pub const MAX_SOURCE_BYTES: usize = zed_span::MAX_SOURCE_LEN;
 
 /// Output of [`lex_recovering`]: all tokens produced plus any lexical errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -466,6 +467,8 @@ mod tests {
 
     #[test]
     fn rejects_oversized_source_up_front() {
+        assert_eq!(MAX_SOURCE_BYTES, zed_span::MAX_SOURCE_LEN);
+        assert_eq!(MAX_SOURCE_BYTES, (u32::MAX - 1) as usize);
         let mut interner = Interner::new();
         let lexed = lex_recovering_bounded(FileId(0), "abcd", &mut interner, 3);
         assert_eq!(lexed.tokens.len(), 1);

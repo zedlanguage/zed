@@ -26,6 +26,32 @@ struct ImportCycleReport { cycle: [UnitId], paths: [[SymId]], edge_spans: [Span]
 /// - [span]: Source span of the import statement.
 struct CycleEdge { dst: UnitId, span: Span }
 
+/// Resolves a dotted `[SymId]` path into its segment strings (`"<unknown>"` for missing symbols).
+resolve_path_segs(segs: [SymId], interner: StringInterner) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < segs.len;
+  sym = segs[i] else #outOfBounds -> SymId(raw: 0);
+  part = match interner_resolve(interner, sym) { #none -> "<unknown>", s -> s };
+  out' = out.push(part);
+}.out;
+
+/// Compares two unit path segment vectors lexicographically (`-1`, `0`, `1`).
+cmp_path_segs(a: [Utf8String], b: [Utf8String]) -> int {
+  n = if a.len < b.len then a.len else b.len;
+  ord = loop i {
+    initial .c = 0;
+    while i < n && c == 0;
+    sa = a[i] else #outOfBounds -> "";
+    sb = b[i] else #outOfBounds -> "";
+    if sa < sb {
+      c' = -1;
+    } else if sa > sb {
+      c' = 1;
+    };
+  }.c;
+  if ord != 0 { ord } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
 /// Formats a dotted unit path (`["geometry", "shapes"]` -> `"geometry.shapes"`).
 ///
 /// ## Params
@@ -66,30 +92,24 @@ loop i {
   acc' = if i == 0 then part else acc ++ " -> " ++ part;
 }.acc;
 
-/// Compares two [CycleEdge]s by `(dotted_names[dst], span)`.
-///
-/// ## Params
-/// - [a]: Left edge.
-/// - [b]: Right edge.
-/// - [names]: Precomputed dotted unit names indexed by `UnitId.raw`.
-///
-/// ## Returns
-/// `-1`, `0`, or `1`.
-local cmp_cycle_edge(a: CycleEdge, b: CycleEdge, names: [Utf8String]) -> int {
-  na = names[a.dst.raw] else #outOfBounds -> "";
-  nb = names[b.dst.raw] else #outOfBounds -> "";
-  if na < nb { -1 } else if na > nb { 1 } else { span_cmp(a.span, b.span) }
+/// Compares two [CycleEdge]s by `(path_segs[dst], span)`.
+local cmp_cycle_edge(a: CycleEdge, b: CycleEdge, names: [[Utf8String]]) -> int {
+  empty_segs: [Utf8String] = [];
+  na = names[a.dst.raw] else #outOfBounds -> empty_segs;
+  nb = names[b.dst.raw] else #outOfBounds -> empty_segs;
+  ord = cmp_path_segs(na, nb);
+  if ord != 0 then ord else span_cmp(a.span, b.span)
 }
 
 /// Stably sorts [edges] by [cmp_cycle_edge] using iterative bottom-up merge sort.
 ///
 /// ## Params
 /// - [edges]: Unsorted outgoing edges for one unit.
-/// - [names]: Dotted unit names.
+/// - [names]: Resolved unit path segment vectors.
 ///
 /// ## Returns
 /// Deterministically sorted edge list.
-sort_cycle_edges(edges: [CycleEdge], names: [Utf8String]) -> [CycleEdge] {
+sort_cycle_edges(edges: [CycleEdge], names: [[Utf8String]]) -> [CycleEdge] {
   n = edges.len;
   if n <= 1 { edges } else {
     dummy = CycleEdge(dst: UnitId(raw: 0), span: span_synthetic());
@@ -140,25 +160,19 @@ sort_cycle_edges(edges: [CycleEdge], names: [Utf8String]) -> [CycleEdge] {
   }
 }
 
-/// Compares two [ImportCycleReport]s by `(dotted_names[first], !is_self_import)`.
-///
-/// ## Params
-/// - [a]: Left report.
-/// - [b]: Right report.
-/// - [names]: Dotted unit names.
-///
-/// ## Returns
-/// `-1`, `0`, or `1`.
-local cmp_cycle_report(a: ImportCycleReport, b: ImportCycleReport, names: [Utf8String]) -> int {
+/// Compares two [ImportCycleReport]s by `(path_segs[first], !is_self_import)`.
+local cmp_cycle_report(a: ImportCycleReport, b: ImportCycleReport, names: [[Utf8String]]) -> int {
+  empty_segs: [Utf8String] = [];
   ka = if a.cycle.len > 0 {
     u = a.cycle[0] else #outOfBounds -> UnitId(raw: 0);
-    names[u.raw] else #outOfBounds -> ""
-  } else { "" };
+    names[u.raw] else #outOfBounds -> empty_segs
+  } else { empty_segs };
   kb = if b.cycle.len > 0 {
     u = b.cycle[0] else #outOfBounds -> UnitId(raw: 0);
-    names[u.raw] else #outOfBounds -> ""
-  } else { "" };
-  if ka < kb { -1 } else if ka > kb { 1 } else {
+    names[u.raw] else #outOfBounds -> empty_segs
+  } else { empty_segs };
+  ord = cmp_path_segs(ka, kb);
+  if ord != 0 { ord } else {
     sa = if a.is_self_import then 0 else 1;
     sb = if b.is_self_import then 0 else 1;
     if sa < sb then -1 else if sa > sb then 1 else 0
@@ -169,11 +183,11 @@ local cmp_cycle_report(a: ImportCycleReport, b: ImportCycleReport, names: [Utf8S
 ///
 /// ## Params
 /// - [reports]: Unsorted cycle reports.
-/// - [names]: Dotted unit names.
+/// - [names]: Resolved unit path segment vectors.
 ///
 /// ## Returns
 /// Deterministically sorted cycle reports.
-sort_cycle_reports(reports: [ImportCycleReport], names: [Utf8String]) -> [ImportCycleReport] {
+sort_cycle_reports(reports: [ImportCycleReport], names: [[Utf8String]]) -> [ImportCycleReport] {
   n = reports.len;
   if n <= 1 { reports } else {
     dummy = ImportCycleReport(cycle: [], paths: [], edge_spans: [], is_self_import: false);

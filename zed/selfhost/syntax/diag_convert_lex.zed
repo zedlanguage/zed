@@ -96,7 +96,7 @@ hygiene_error_to_diag(err: SyntaxError) -> SyntaxDiag = match err {
     msg = "file is "
       ++ span_int_to_dec(p.len)
       ++ " bytes (maximum is "
-      ++ span_int_to_dec(u32_max())
+      ++ span_int_to_dec(u32_max() - 1)
       ++ " bytes)";
     note = "split oversized source files into smaller modules";
     primary_err("E_LEX_SOURCE_TOO_LARGE", err, p.span, msg, note, [])

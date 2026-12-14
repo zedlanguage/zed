@@ -16,10 +16,10 @@ use std::borrow::Cow;
 
 use crate::{BytePos, LineCol, SpanError};
 
-/// Maximum source byte length accepted by [`SourceMap`] and [`LineIndex::try_new`]
+/// Maximum source byte length accepted by [`crate::SourceMap`] and [`LineIndex::try_new`]
 /// (`u32::MAX - 1`), ensuring all 1-based EOF columns (`len + 1`) and 1-based line
 /// numbers (`<= len + 1`) fit in `u32` without saturating or aliasing.
-pub(crate) const MAX_SOURCE_LEN: usize = (u32::MAX - 1) as usize;
+pub const MAX_SOURCE_LEN: usize = (u32::MAX - 1) as usize;
 
 /// Snaps `source.len()` down to at most `max_len` without splitting a UTF-8
 /// scalar or a `\r\n` line-ending pair.

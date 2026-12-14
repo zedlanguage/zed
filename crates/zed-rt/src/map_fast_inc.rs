@@ -28,7 +28,7 @@ impl RtHeap {
         if hdr.tag == ObjTag::FlatMap && self.is_unique_ptr(ptr) {
             let (len, cap) = (hdr.len, hdr.cap);
             let hash = self.fast_word_hash(key)?;
-            if let Some(idx) = self.flat_map_probe_index(ptr, cap as usize, key, hash) {
+            if let Some(idx) = self.flat_map_probe_index(ptr, cap as usize, key, hash)? {
                 let cur_val = self.flat_map_slots_mut_raw(ptr, cap as usize)[idx].val;
                 if cur_val.tag() == tag::INT
                     && let Some(next_i) = (cur_val.payload_bits() as i64).checked_add(delta)

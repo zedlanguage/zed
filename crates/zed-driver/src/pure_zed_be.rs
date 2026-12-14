@@ -9,8 +9,13 @@
 
 pub(crate) mod arm64;
 pub(crate) mod cache;
+#[cfg(test)]
+mod cache_link_tests;
 mod cross;
 pub(crate) mod link;
+pub(crate) mod private_dir;
+#[cfg(test)]
+mod security_tests;
 #[cfg(test)]
 mod tests;
 
@@ -36,13 +41,14 @@ pub use cross::{
 /// Environment variable pointing directly to a standalone `stage1`/`stage2`/`stage3`
 /// pure-Zed compiler binary (zero Rust/Cranelift dependency when set).
 pub const ENV_PURE_ZED_BACKEND_BIN: &str = "ZED_PURE_ZED_BACKEND_BIN";
-
 /// Optional environment variable overriding the `zed/` repository root lookup.
 pub const ENV_PURE_ZED_ROOT: &str = "ZED_PURE_ZED_ROOT";
-
+/// Alias environment variable overriding the `zed/` repository root lookup.
+pub const ENV_PURE_BE_ROOT_ALIAS: &str = "ZED_PURE_BE_ROOT";
+/// Optional opt-in (`"1"`) allowing `current_dir()` to take precedence for root discovery.
+pub const ENV_PURE_ZED_ALLOW_CWD_ROOT: &str = "ZED_PURE_ZED_ALLOW_CWD_ROOT";
 /// Optional environment variable overriding the content-hashed compiler cache directory.
 pub const ENV_PURE_ZED_CACHE_DIR: &str = "ZED_PURE_ZED_CACHE_DIR";
-
 /// Optional environment variable pointing directly to `rt_shim.c`.
 pub const ENV_PURE_ZED_RT_SHIM: &str = "ZED_PURE_ZED_RT_SHIM";
 
@@ -425,9 +431,8 @@ pub fn emit_pure_zed_object(
 }
 
 /// Steps 1–5: Frontend-checks `entry_file`, emits an x86-64 ELF64 `.o` hermetically via
-/// the standalone pure-Zed compiler, links it with C99 `rt_shim.c` + entrypoint harness,
-/// strips release binaries, and audits standalone ELF hygiene (`< 1 MB`, `0` compiler
-/// symbols, `0` RPATHs) with **zero silent fallback** to Cranelift.
+/// the standalone pure-Zed compiler, links C99 `rt_shim.c`, strips release binaries, and
+/// audits standalone ELF hygiene (`< 1 MB`, `0` compiler symbols, `0` RPATHs) without Cranelift.
 pub fn build_pure_zed_native_aot(
     entry_file: &Path,
     output_path: &Path,

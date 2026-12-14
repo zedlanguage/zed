@@ -284,7 +284,7 @@ pub enum TokenKind {
     IntLit,
     /// Exact rational literal token (`...r`).
     RatLit,
-    /// Floating-point literal token (`f16`, `bf16`, `f32`, `f64`, or unsuffixed).
+    /// Floating-point literal token (with any of the 16 float suffixes, or unsuffixed).
     FloatLit,
     /// Quoted single-line or triple-quoted string literal.
     StringLit,

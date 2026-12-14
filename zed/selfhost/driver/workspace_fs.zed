@@ -286,6 +286,46 @@ compute_path_lock_name(path_key: Utf8String) -> Utf8String {
   "zedc-lock-" ++ str_slice_bytes(hex, 0, 32) ++ ".lock"
 }
 
+/// Returns `true` when [dir] is a non-empty absolute slash-prefixed path.
+local is_abs_dir_opt(dir: Utf8String) -> bool = dir.byte_len > 0 && str_byte(dir, 0) == 47;
+
+/// Trims a trailing `'/'` from [dir] unless [dir] is `"/"`.
+local strip_trailing_slash(dir: Utf8String) -> Utf8String = if dir == "/" { "/" } else {
+  match str_strip_suffix(dir, "/") { #none -> dir, r -> r }
+};
+
+/// Resolves the per-user `0700` advisory lock directory (`XDG_RUNTIME_DIR/zedc-locks`,
+/// `XDG_CACHE_HOME/zed/locks`, `HOME/.cache/zed/locks`, or `<temp_base>/zedc-locks-<uid_tag>`).
+///
+/// Mirrors `crates/zed-driver/src/workspace_fs.rs::acquire_path_lock` directory resolution.
+///
+/// ## Params
+/// - [xdg_runtime_dir]: `XDG_RUNTIME_DIR` value (or `""` if unset).
+/// - [xdg_cache_home]: `XDG_CACHE_HOME` value (or `""` if unset).
+/// - [home_dir]: `HOME` value (or `""` if unset).
+/// - [temp_base]: Temporary root directory (e.g. `"/tmp"`).
+/// - [uid_tag]: Effective UID decimal tag.
+///
+/// ## Returns
+/// Per-user lock directory path.
+resolve_user_lock_dir(
+  xdg_runtime_dir: Utf8String,
+  xdg_cache_home: Utf8String,
+  home_dir: Utf8String,
+  temp_base: Utf8String,
+  uid_tag: Utf8String,
+) -> Utf8String = if is_abs_dir_opt(xdg_runtime_dir) {
+  strip_trailing_slash(xdg_runtime_dir) ++ "/zedc-locks"
+} else if is_abs_dir_opt(xdg_cache_home) {
+  strip_trailing_slash(xdg_cache_home) ++ "/zed/locks"
+} else if is_abs_dir_opt(home_dir) {
+  strip_trailing_slash(home_dir) ++ "/.cache/zed/locks"
+} else {
+  base = if temp_base.byte_len == 0 then "/tmp" else strip_trailing_slash(temp_base);
+  tag = if uid_tag.byte_len == 0 then "0" else uid_tag;
+  base ++ "/zedc-locks-" ++ tag
+};
+
 /// Returns sorted deduplicated lock keys for multi-file edit lock ordering (`acquire_sorted_path_locks`).
 ///
 /// ## Params

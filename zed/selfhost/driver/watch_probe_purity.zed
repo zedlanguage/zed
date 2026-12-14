@@ -35,6 +35,8 @@ import syntax.ast.dot_assign.{SyntaxMode};
 
 import syntax.ast.ids.{ExprId};
 
+import zir.ffi_meta_mod.{zir_is_foreign_import};
+
 import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId};
@@ -401,6 +403,8 @@ zir_func_is_impure(module: ZirModule, root: FuncId) -> bool = loop {
       },
       (frest, fid) -> if visited.contains(fid) {
         fwork' = frest;
+      } else if zir_is_foreign_import(module, fid) {
+        impure' = true;
       } else {
         visited' = visited.insert(fid);
         fwork' = frest;

@@ -85,6 +85,8 @@ fn covers_pin_ops_edge_helpers() {
     assert!(compute_package_bytes_digest(Path::new("/nonexistent_zed_pkg_xyz")).is_err());
     assert_eq!(slash_rel_path(Path::new("/a"), Path::new("/a/x/y")), "x/y");
     let bad_deps = BTreeMap::from([("d".to_owned(), PathBuf::from("/nonexistent_zed_pkg_xyz"))]);
+    // Lazy skip: when no `zed.pins` exists and `strict_verify_pins == false`, dependency
+    // directories are not eagerly walked/hashed.
     assert!(
         verify_workspace_pins(
             None,
@@ -94,7 +96,14 @@ fn covers_pin_ops_edge_helpers() {
             &mut SourceMap::new(),
             false
         )
-        .is_err()
+        .unwrap()
+        .0
+        .is_empty()
+    );
+    // Under `strict_verify_pins == true`, dependency byte hashing runs and propagates I/O errors.
+    assert!(
+        verify_workspace_pins(None, &[], &bad_deps, &interner, &mut SourceMap::new(), true)
+            .is_err()
     );
 
     // Non-UTF-8 `zed.pins` surfaces clean `DriverError::Io` without panicking.

@@ -11,6 +11,7 @@ mod grants;
 mod narrow;
 
 pub use grants::{HostPattern, NetGrant, PortRange, ProcGrant};
+pub(crate) use narrow::{grants_contain_canonical, pre_canonicalize_grants};
 
 use crate::word::{Word, builtin_atom};
 
@@ -157,7 +158,8 @@ pub struct PortCaps {
     pub env_vars: BTreeSet<String>,
     /// Grants structured `log` writes (default-deny).
     pub log: bool,
-    /// Grants hardware PMU counter & heap allocation telemetry (default-deny; never granted to `@pure`/`@cryptosafe`).
+    /// Grants hardware PMU counter & heap allocation telemetry (default-deny;
+    /// never granted to `@pure`/`@cryptosafe`).
     pub pmu: bool,
     /// Grants POSIX `signal` subscription and polling (default-deny).
     pub signal: bool,
@@ -252,8 +254,18 @@ impl PortCaps {
     }
 
     /// Normalizes `path` and validates write permission against [`Self::write_paths`].
+    ///
+    /// Directory-level write grants never implicitly authorize overwriting `zed.manifest`
+    /// or `zed.pins`; those control files require an explicit exact-file write grant.
     pub fn check_write_path(&self, path: &str) -> Result<String, PortError> {
-        check_path_set(&self.write_paths, "fs.write", path)
+        let norm = check_path_set(&self.write_paths, "fs.write", path)?;
+        if narrow::is_protected_manifest_write(&norm, &self.write_paths) {
+            return Err(PortError::PermissionDenied {
+                capability: "fs.write",
+                target: norm,
+            });
+        }
+        Ok(norm)
     }
 }
 
@@ -284,36 +296,6 @@ fn check_path_set(
     }
 }
 
-pub(crate) fn pre_canonicalize_grants(grants: &BTreeSet<String>) -> Vec<PathBuf> {
-    grants
-        .iter()
-        .filter_map(|g| canonicalize_grant(g))
-        .collect()
-}
-
-fn parent_or_dot(p: &Path) -> &Path {
-    p.parent()
-        .filter(|par| !par.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn canonicalize_grant(grant: &str) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(grant) {
-        return Some(canon);
-    }
-    let p = Path::new(grant);
-    let name = p.file_name()?;
-    Some(std::fs::canonicalize(parent_or_dot(p)).ok()?.join(name))
-}
-
-/// Checks `resolved` exclusively against startup-pinned canonical grant roots.
-///
-/// Never re-canonicalizes original grant strings at call time, so replacing a grant
-/// symlink with a different directory after `StdPortHost::new` fails closed.
-pub(crate) fn grants_contain_canonical(cached: &[PathBuf], resolved: &Path) -> bool {
-    cached.iter().any(|g| resolved.starts_with(g))
-}
-
 pub(crate) fn resolve_write_target(
     norm: &str,
     cached_grants: &[PathBuf],
@@ -331,7 +313,7 @@ pub(crate) fn resolve_write_target(
                     map_os_io("fs.write", norm, &err)
                 }
             })?;
-            if !grants_contain_canonical(cached_grants, &canon) {
+            if !narrow::grants_allow_write_target(cached_grants, &canon) {
                 return Err(denied());
             }
             Ok(canon)
@@ -339,10 +321,10 @@ pub(crate) fn resolve_write_target(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let path = Path::new(norm);
             let name = path.file_name().ok_or_else(denied)?;
-            let canon_parent = std::fs::canonicalize(parent_or_dot(path))
+            let canon_parent = std::fs::canonicalize(narrow::parent_or_dot(path))
                 .map_err(|e| map_os_io("fs.write", norm, &e))?;
             let candidate = canon_parent.join(name);
-            if !grants_contain_canonical(cached_grants, &candidate) {
+            if !narrow::grants_allow_write_target(cached_grants, &candidate) {
                 return Err(denied());
             }
             Ok(candidate)

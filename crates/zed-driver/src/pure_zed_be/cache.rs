@@ -1,8 +1,9 @@
-//! Root discovery, BLAKE3 source fingerprinting, and atomic content-hashed caching
+//! Root discovery, BLAKE3 source fingerprinting, and verified per-user `0700` caching
 //! for the standalone pure-Zed compiler binary (`stage1` / `stage2`).
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,9 +15,14 @@ use zed_rt::PortCaps;
 use zed_syntax::SyntaxMode;
 
 use crate::oracle::TempDirGuard;
+use crate::pure_zed_be::private_dir::{
+    CachedBinaryState, check_cached_binary_state, ensure_private_dir,
+    install_verified_cached_binary_io, resolve_default_private_dir,
+};
 use crate::pure_zed_be::{
-    ENV_PURE_ZED_BACKEND_BIN, ENV_PURE_ZED_CACHE_DIR, ENV_PURE_ZED_ROOT, ENV_PURE_ZED_RT_SHIM,
-    PureZedBeError, PureZedCompilerInfo, PureZedCompilerOrigin, PureZedConfig, be_io, link,
+    ENV_PURE_BE_ROOT_ALIAS, ENV_PURE_ZED_ALLOW_CWD_ROOT, ENV_PURE_ZED_BACKEND_BIN,
+    ENV_PURE_ZED_CACHE_DIR, ENV_PURE_ZED_ROOT, ENV_PURE_ZED_RT_SHIM, PureZedBeError,
+    PureZedCompilerInfo, PureZedCompilerOrigin, PureZedConfig, be_io, link,
 };
 use crate::{BuildConfig, DiagFormat, PackageConfig, compile_workspace_file, emit_aot_object};
 
@@ -25,29 +31,39 @@ const SELFHOST_PKGS: &[&str] = &["span", "intern", "hash", "ds", "syntax", "stag
 /// Locates the repository root containing `zed/selfhost/stage1_driver/`,
 /// `zed/backend/x64_full/`, and `zed/backend/arm64_full/`.
 pub fn discover_pure_zed_root() -> Result<PathBuf, PureZedBeError> {
-    let env_root = std::env::var_os(ENV_PURE_ZED_ROOT);
+    let env_root = std::env::var_os(ENV_PURE_ZED_ROOT)
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os(ENV_PURE_BE_ROOT_ALIAS));
     discover_pure_zed_root_with_env(env_root.as_deref())
 }
 
 pub(crate) fn discover_pure_zed_root_with_env(
     env_override: Option<&OsStr>,
 ) -> Result<PathBuf, PureZedBeError> {
-    let mut seeds = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        seeds.push(cwd);
-    }
+    let mut trusted_seeds = Vec::with_capacity(2);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        seeds.push(dir.to_path_buf());
+        trusted_seeds.push(dir.to_path_buf());
     }
-    seeds.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    discover_pure_zed_root_in_seeds(env_override, &seeds)
+    trusted_seeds.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let cwd = std::env::current_dir().ok();
+    let allow_cwd = std::env::var_os(ENV_PURE_ZED_ALLOW_CWD_ROOT).is_some_and(|v| v == "1");
+    discover_pure_zed_root_ordered(env_override, &trusted_seeds, cwd.as_deref(), allow_cwd)
 }
 
 pub(crate) fn discover_pure_zed_root_in_seeds(
     env_override: Option<&OsStr>,
     seeds: &[PathBuf],
+) -> Result<PathBuf, PureZedBeError> {
+    discover_pure_zed_root_ordered(env_override, seeds, None, false)
+}
+
+pub(crate) fn discover_pure_zed_root_ordered(
+    env_override: Option<&OsStr>,
+    trusted_seeds: &[PathBuf],
+    cwd_fallback: Option<&Path>,
+    prefer_cwd_opt_in: bool,
 ) -> Result<PathBuf, PureZedBeError> {
     if let Some(raw) = env_override
         && !raw.is_empty()
@@ -57,25 +73,49 @@ pub(crate) fn discover_pure_zed_root_in_seeds(
             return fs::canonicalize(&cand).map_err(be_io);
         }
         return Err(PureZedBeError::CompilerNotFound(format!(
-            "{ENV_PURE_ZED_ROOT} `{}` does not contain `zed/selfhost/stage1_driver/main.zed` and `zed/backend/x64_full/elf64.zed`",
+            concat!(
+                "{ENV_PURE_ZED_ROOT} `{}` does not contain `zed/selfhost/stage1_driver/main.zed` ",
+                "and `zed/backend/x64_full/elf64.zed`"
+            ),
             cand.display()
         )));
     }
-    for seed in seeds {
-        let mut cur = fs::canonicalize(seed).unwrap_or_else(|_| seed.clone());
-        loop {
-            if is_valid_pure_zed_root(&cur) {
-                return Ok(cur);
-            }
-            if !cur.pop() {
-                break;
-            }
+    if prefer_cwd_opt_in
+        && let Some(cwd) = cwd_fallback
+        && let Some(found) = find_root_in_ancestors(cwd)
+    {
+        return Ok(found);
+    }
+    for seed in trusted_seeds {
+        if let Some(found) = find_root_in_ancestors(seed) {
+            return Ok(found);
         }
     }
+    if !prefer_cwd_opt_in
+        && let Some(cwd) = cwd_fallback
+        && let Some(found) = find_root_in_ancestors(cwd)
+    {
+        return Ok(found);
+    }
     Err(PureZedBeError::CompilerNotFound(
-        "could not locate `zed/selfhost/stage1_driver` root; set ZED_PURE_ZED_ROOT or ZED_PURE_ZED_BACKEND_BIN"
-            .to_owned(),
+        concat!(
+            "could not locate `zed/selfhost/stage1_driver` root; ",
+            "set ZED_PURE_ZED_ROOT or ZED_PURE_ZED_BACKEND_BIN"
+        )
+        .to_owned(),
     ))
+}
+
+fn find_root_in_ancestors(seed: &Path) -> Option<PathBuf> {
+    let mut cur = fs::canonicalize(seed).unwrap_or_else(|_| seed.to_path_buf());
+    loop {
+        if is_valid_pure_zed_root(&cur) {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
 }
 
 fn is_valid_pure_zed_root(root: &Path) -> bool {
@@ -107,18 +147,41 @@ pub fn compute_pure_zed_compiler_fingerprint(root: &Path) -> Result<String, Pure
 }
 
 fn collect_relevant_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), PureZedBeError> {
+    let mut visited = BTreeSet::new();
+    visited.insert(fs::canonicalize(dir).map_err(be_io)?);
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        for entry in fs::read_dir(&cur).map_err(be_io)?.flatten() {
+        for entry in fs::read_dir(&cur).map_err(be_io)? {
+            let entry = entry.map_err(be_io)?;
             let path = entry.path();
-            if path.is_dir() {
+            if is_traversable_dir(&entry, &path, &mut visited).map_err(be_io)? {
                 stack.push(path);
-            } else if is_compiler_source_file(&path) {
+            } else if is_compiler_source_file(&path) && path.is_file() {
                 out.push(path);
             }
         }
     }
     Ok(())
+}
+
+fn is_traversable_dir(
+    entry: &fs::DirEntry,
+    path: &Path,
+    visited: &mut BTreeSet<PathBuf>,
+) -> std::io::Result<bool> {
+    let ft = entry.file_type()?;
+    let is_dir = ft.is_dir() || (ft.is_symlink() && fs::metadata(path).is_ok_and(|m| m.is_dir()));
+    if !is_dir {
+        return Ok(false);
+    }
+    let canon = fs::canonicalize(path)?;
+    if !visited.insert(canon) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("directory symlink cycle detected at `{}`", path.display()),
+        ));
+    }
+    Ok(true)
 }
 
 fn is_compiler_source_file(path: &Path) -> bool {
@@ -147,13 +210,12 @@ pub(crate) fn discover_or_build_compiler_at_root(
 ) -> Result<PureZedCompilerInfo, PureZedBeError> {
     let fp = compute_pure_zed_compiler_fingerprint(root)?;
     let short = &fp[..16];
-    let cache_dir = resolve_cache_dir(config);
-    fs::create_dir_all(&cache_dir).map_err(be_io)?;
+    let cache_dir = resolve_and_ensure_cache_dir(config)?;
     let rt_shim_path = Some(root.join("zed/selfhost/stage1_driver/rt_shim.c"));
     let stage2_bin = cache_dir.join(format!("stage2-{short}"));
     let stage1_bin = cache_dir.join(format!("stage1-{short}"));
 
-    if is_executable_file(&stage2_bin) {
+    if require_verified_or_absent(&stage2_bin)? {
         return Ok(PureZedCompilerInfo {
             compiler_bin: stage2_bin,
             origin: PureZedCompilerOrigin::CachedStage2,
@@ -161,7 +223,8 @@ pub(crate) fn discover_or_build_compiler_at_root(
             rt_shim_path,
         });
     }
-    if !config.bootstrap_stage2 && is_executable_file(&stage1_bin) {
+    let stage1_cached = require_verified_or_absent(&stage1_bin)?;
+    if !config.bootstrap_stage2 && stage1_cached {
         return Ok(PureZedCompilerInfo {
             compiler_bin: stage1_bin,
             origin: PureZedCompilerOrigin::CachedStage1,
@@ -170,7 +233,7 @@ pub(crate) fn discover_or_build_compiler_at_root(
         });
     }
     let ws_tmp = stage_combined_compiler_workspace(root)?;
-    if !is_executable_file(&stage1_bin) {
+    if !stage1_cached {
         build_and_install_stage1(&ws_tmp.dir, &cache_dir, &stage1_bin, config)?;
     }
     if !config.bootstrap_stage2 {
@@ -195,6 +258,17 @@ pub(crate) fn discover_or_build_compiler_at_root(
         fingerprint: fp,
         rt_shim_path,
     })
+}
+
+fn require_verified_or_absent(bin_path: &Path) -> Result<bool, PureZedBeError> {
+    match check_cached_binary_state(bin_path) {
+        CachedBinaryState::Absent => Ok(false),
+        CachedBinaryState::Verified => Ok(true),
+        CachedBinaryState::Invalid(reason) => Err(PureZedBeError::CompilerNotFound(format!(
+            "cached compiler `{}` failed integrity/permission verification: {reason}",
+            bin_path.display()
+        ))),
+    }
 }
 
 fn resolve_explicit_override(path: PathBuf) -> Result<PureZedCompilerInfo, PureZedBeError> {
@@ -225,14 +299,18 @@ fn env_nonempty_path(name: &str) -> Option<PathBuf> {
     (!v.is_empty()).then(|| PathBuf::from(v))
 }
 
-fn resolve_cache_dir(config: &PureZedConfig) -> PathBuf {
-    if let Some(dir) = &config.cache_dir {
-        return dir.clone();
+pub(crate) fn resolve_and_ensure_cache_dir(
+    config: &PureZedConfig,
+) -> Result<PathBuf, PureZedBeError> {
+    if let Some(dir) = config
+        .cache_dir
+        .clone()
+        .or_else(|| env_nonempty_path(ENV_PURE_ZED_CACHE_DIR))
+    {
+        ensure_private_dir(&dir).map_err(be_io)?;
+        return Ok(dir);
     }
-    if let Some(dir) = env_nonempty_path(ENV_PURE_ZED_CACHE_DIR) {
-        return dir;
-    }
-    std::env::temp_dir().join("zed-pure-be-cache")
+    resolve_default_private_dir(None, "pure-be", "zed-pure-be-cache").map_err(be_io)
 }
 
 pub(crate) fn stage_combined_compiler_workspace(
@@ -264,13 +342,16 @@ fn stage_workspace_files(root: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn copy_tree_io(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut visited = BTreeSet::new();
+    visited.insert(fs::canonicalize(src)?);
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((cur_src, cur_dst)) = stack.pop() {
         fs::create_dir_all(&cur_dst)?;
-        for entry in fs::read_dir(&cur_src)?.flatten() {
+        for entry in fs::read_dir(&cur_src)? {
+            let entry = entry?;
             let p = entry.path();
             let target = cur_dst.join(entry.file_name());
-            if p.is_dir() {
+            if is_traversable_dir(&entry, &p, &mut visited)? {
                 stack.push((p, target));
             } else {
                 fs::copy(&p, &target)?;
@@ -303,30 +384,46 @@ pub(crate) fn build_and_install_stage1(
     let unit = cw.require_compiled()?;
     let stage_tmp = TempDirGuard::in_base("stage1_build", cache_dir, 64)?;
     let tmp_exe = stage_tmp.dir.join("stage1");
+    let temp_dir = std::env::temp_dir();
     let mut bcfg = BuildConfig::new(&tmp_exe);
     bcfg.strip = true;
     bcfg.emit_dwarf = false;
     bcfg.opt_level = OptLevel::Speed;
     bcfg.stack_limit = 4096;
     bcfg.linker = config.linker;
-    bcfg.port_caps = stage1_port_caps(&["/", "."]);
+    bcfg.port_caps = stage1_port_caps_scoped(
+        &[Path::new("."), ws_root, cache_dir, &temp_dir],
+        &[Path::new("."), cache_dir, &temp_dir],
+    );
     let obj = emit_aot_object(unit, &bcfg)?;
     let mut lcfg = LinkConfig::new(&tmp_exe);
     lcfg.strip = true;
     lcfg.linker = config.linker;
     let linked = link_executable(&obj, &lcfg).map_err(link::link_err)?;
     link::audit_standalone_elf_file(&linked.path, None, true)?;
-    fs::rename(&linked.path, final_bin).map_err(be_io)?;
-    Ok(())
+    install_verified_cached_binary_io(&linked.path, final_bin).map_err(be_io)
 }
 
 pub(crate) fn stage1_port_caps(roots: &[&str]) -> PortCaps {
+    let paths: Vec<&Path> = roots.iter().map(Path::new).collect();
+    stage1_port_caps_scoped(&paths, &paths)
+}
+
+pub(crate) fn stage1_port_caps_scoped(read_roots: &[&Path], write_roots: &[&Path]) -> PortCaps {
     let mut caps = PortCaps::stdio();
-    for root in roots {
-        if let Ok(next) = caps.clone().allow_read(root) {
+    for root in read_roots {
+        if let Some(s) = root.to_str()
+            && s != "/"
+            && let Ok(next) = caps.clone().allow_read(s)
+        {
             caps = next;
         }
-        if let Ok(next) = caps.clone().allow_write(root) {
+    }
+    for root in write_roots {
+        if let Some(s) = root.to_str()
+            && s != "/"
+            && let Ok(next) = caps.clone().allow_write(s)
+        {
             caps = next;
         }
     }
@@ -342,13 +439,19 @@ pub(crate) fn bootstrap_and_install_stage2(
     config: &PureZedConfig,
 ) -> Result<(), PureZedBeError> {
     let stage_tmp = TempDirGuard::in_base("stage2_build", cache_dir, 64)?;
-    let s2_obj = stage_tmp.dir.join("stage2.o");
+    let obj_tmp = TempDirGuard::new("stage2_obj")?;
+    let s2_obj = obj_tmp.dir.join("stage2.o");
     let entry = ws_root.join("stage1_driver/main.zed");
     link::invoke_hermetic_emit_obj(stage1_bin, ws_root, &entry, &s2_obj)?;
     let entry_c = stage_tmp.dir.join("s2_cli_entry.c");
     fs::write(
         &entry_c,
-        "#include <stdint.h>\nextern void s1_init_argv(int argc, char **argv);\nextern int64_t zed_main(int64_t m);\nint main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
+        concat!(
+            "#include <stdint.h>\n",
+            "extern void s1_init_argv(int argc, char **argv);\n",
+            "extern int64_t zed_main(int64_t m);\n",
+            "int main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
+        ),
     )
     .map_err(be_io)?;
     let tmp_exe = stage_tmp.dir.join("stage2");
@@ -371,8 +474,7 @@ pub(crate) fn bootstrap_and_install_stage2(
     link::run_tool_checked(&mut cmd)?;
     link::strip_elf_binary(&tmp_exe)?;
     link::audit_standalone_elf_file(&tmp_exe, None, true)?;
-    fs::rename(&tmp_exe, final_bin).map_err(be_io)?;
-    Ok(())
+    install_verified_cached_binary_io(&tmp_exe, final_bin).map_err(be_io)
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {

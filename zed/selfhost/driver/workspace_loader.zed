@@ -6,7 +6,15 @@ import diag.bag.{DiagBag, diag_bag_has_errors, diag_bag_new, diag_bag_push, diag
 
 import driver.middle_end.{MiddleEndLevel};
 
-import driver.pin_ops.{UnitImportPinSite, UnitPinMeta, verify_workspace_pins_pure};
+import driver.pin_ops.{
+  UnitImportPinSite,
+  UnitPinMeta,
+  is_under_tampered_dep,
+  verify_pin_file_entries,
+  verify_workspace_pins_pure,
+};
+
+import driver.pin_ops_diamond.{verify_hash_scoped_lockfile_entries};
 
 import driver.s2_core.types.{StageLimits, SyntaxMode, stage_limits_default};
 
@@ -42,6 +50,8 @@ import resolve.manifest.{parse_manifest};
 import resolve.manifest_model.{PackageManifest};
 
 import resolve.model.{UnitId};
+
+import resolve.pins.{pin_file_parse};
 
 import resolve.pins_model.{PinMismatch};
 
@@ -189,6 +199,71 @@ local units_to_pin_metas(units: [LoadedUnit]) -> [UnitPinMeta] = loop i {
   };
 }.out;
 
+/// Returns `true` when dependency byte-tree digests must be computed (`zed.pins` present or `verify_pins`).
+///
+/// Mirrors lazy dependency byte hashing in `crates/zed-driver/src/pin_workflow.rs`.
+///
+/// ## Params
+/// - [pins_text]: Optional `zed.pins` UTF-8 text.
+/// - [verify_pins]: Whether strict pin verification was requested.
+///
+/// ## Returns
+/// `true` iff dependency package byte digests are needed.
+should_hash_dep_bytes(pins_text: #none | #some(Utf8String), verify_pins: bool) -> bool = match pins_text {
+  #none -> verify_pins,
+  #some(_) -> true,
+};
+
+/// Pre-checks dependency `bytes` pins in [pins_text] before inspecting dependency unit ASTs.
+///
+/// Mirrors `precheck_dep_bytes_before_lex` in `crates/zed-driver/src/pin_workflow.rs`.
+///
+/// ## Params
+/// - [pins_text]: Optional `zed.pins` UTF-8 text.
+/// - [pins_file_id]: Source `FileId` for `zed.pins`.
+/// - [dep_byte_hashes]: Map of dependency package names to computed byte digests.
+///
+/// ## Returns
+/// Set of tampered dependency package keys whose units must halt before parsing.
+precheck_tampered_dep_bytes(
+  pins_text: #none | #some(Utf8String),
+  pins_file_id: FileId,
+  dep_byte_hashes: Map(Utf8String, Digest),
+) -> Set(Utf8String) = match pins_text {
+  #none -> Set(),
+  #some(txt) -> match pin_file_parse(pins_file_id, txt) {
+    #pinsErr(_) -> Set(),
+    #pinsOk(pf) -> {
+      (t0, _, _) = verify_hash_scoped_lockfile_entries(pf, dep_byte_hashes, Set(), [], []);
+      (tamp, _) = verify_pin_file_entries(pf, Map(), #none, dep_byte_hashes);
+      dks = dep_byte_hashes.keys();
+      loop i {
+        initial .acc = t0;
+        while i < dks.len;
+        k = get_str(dks, i, "");
+        acc' = if tamp.contains(k) then acc.insert(k) else acc;
+      }.acc
+    },
+  },
+};
+
+/// Filters out dependency units whose owning package failed its pre-lex `bytes` pin check.
+local filter_untampered_units(
+  units: [LoadedUnit],
+  tampered_deps: Set(Utf8String),
+) -> [LoadedUnit] = if tampered_deps.len == 0 {
+  units
+} else {
+  loop i {
+    initial .out: [LoadedUnit] = [];
+    while i < units.len;
+    out' = match units[i] {
+      #outOfBounds -> out,
+      u -> if u.is_dependency && is_under_tampered_dep(u.dotted, tampered_deps) { out } else { out.push(u) },
+    };
+  }.out
+};
+
 /// Discovers missing dependency imports across [units] against virtual package files [known_files].
 load_virtual_workspace(
   entry_file: Utf8String,
@@ -206,15 +281,20 @@ load_virtual_workspace(
   pkg_root = discover_package_root_virtual(entry_file, false, manifest_dirs);
   entry_dotted = join_unit_path(compute_entry_unit_path(pkg_root, entry_file));
   (manifest, bag0) = load_root_manifest_text(manifest_text, FileId(raw: 10000), diag_bag_new());
+  eff_dep_hashes: Map(Utf8String, Digest) = if should_hash_dep_bytes(pins_text, cfg.verify_pins) {
+    dep_byte_hashes
+  } else { Map() };
+  tampered_deps = precheck_tampered_dep_bytes(pins_text, FileId(raw: 10001), eff_dep_hashes);
+  active_units = filter_untampered_units(units, tampered_deps);
   loaded_set = loop i {
     initial .s: Set(Utf8String) = Set();
-    while i < units.len;
-    s' = match units[i] { #outOfBounds -> s, u -> s.insert(u.dotted) };
+    while i < active_units.len;
+    s' = match active_units[i] { #outOfBounds -> s, u -> s.insert(u.dotted) };
   }.s;
   entry_uid = loop i {
     initial .hit = UnitId(raw: 0);
-    while i < units.len;
-    hit' = match units[i] { #outOfBounds -> hit, u -> if u.dotted == entry_dotted then u.id else hit };
+    while i < active_units.len;
+    hit' = match active_units[i] { #outOfBounds -> hit, u -> if u.dotted == entry_dotted then u.id else hit };
   }.hit;
   bag1 = check_units_imports_and_reserved(
     pkg_root,
@@ -222,7 +302,8 @@ load_virtual_workspace(
     known_files,
     sort_dedup_strs(available_units),
     loaded_set,
-    units,
+    tampered_deps,
+    active_units,
     entry_uid,
     allow_test_harness,
     bag0,
@@ -230,8 +311,8 @@ load_virtual_workspace(
   (mismatches, pin_diags) = verify_workspace_pins_pure(
     pins_text,
     FileId(raw: 10001),
-    units_to_pin_metas(units),
-    dep_byte_hashes,
+    units_to_pin_metas(active_units),
+    eff_dep_hashes,
     cfg.verify_pins,
   );
   bag2 = loop i {
@@ -241,14 +322,14 @@ load_virtual_workspace(
   }.b;
   order = loop i {
     initial .out: [UnitId] = [];
-    while i < units.len;
-    out' = match units[i] { #outOfBounds -> out, u -> out.push(u.id) };
+    while i < active_units.len;
+    out' = match active_units[i] { #outOfBounds -> out, u -> out.push(u.id) };
   }.out;
   LoadedWorkspace(
     package_root: pkg_root,
     manifest:,
     entry_unit: entry_uid,
-    units:,
+    units: active_units,
     compile_order: order,
     pin_mismatches: mismatches,
     syntax_mode: cfg.syntax_mode,
@@ -308,6 +389,7 @@ local check_units_imports_and_reserved(
   known_files: Set(Utf8String),
   avail_units: [Utf8String],
   loaded_set: Set(Utf8String),
+  tampered_deps: Set(Utf8String),
   units: [LoadedUnit],
   entry_uid: UnitId,
   allow_test_harness: bool,
@@ -330,7 +412,10 @@ local check_units_imports_and_reserved(
               dep_dotted = join_unit_path(dep_segs);
               match pkg_root {
                 #none -> diag_bag_push(ub, missing_manifest_doc(dep_dotted, imp.span)),
-                root -> if loaded_set.contains(dep_dotted) { ub } else {
+                root -> if loaded_set.contains(dep_dotted)
+                  || is_under_tampered_dep(dep_dotted, tampered_deps) {
+                  ub
+                } else {
                   match resolve_dep_unit_file_virtual(root, dep_segs, libzed_root, known_files) {
                     #none -> {
                       exp = expected_dep_display(root, dep_segs, libzed_root);

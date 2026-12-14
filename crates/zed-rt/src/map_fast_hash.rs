@@ -1,8 +1,7 @@
 //! Canonical deterministic 64-bit hashing, raw slot accessors, and checked
-//! iterative merge-sort helpers for [`crate::map_fast`] (`ObjTag::FlatMap = 22`).
+//! iterative merge-sort / rank-selection helpers for [`crate::map_fast`] (`ObjTag::FlatMap = 22`).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
@@ -10,6 +9,9 @@ use crate::heap_raw::HEADER_SIZE;
 use crate::range::range_extensional_key;
 use crate::word::{Word, tag};
 use crate::word_cmp_key::RopeStack;
+
+#[path = "map_fast_hash_dag.rs"]
+mod dag;
 
 /// One 40-byte open-addressed Robin-Hood slot stored inline after [`RcHeader`]
 /// in an [`ObjTag::FlatMap`] allocation.
@@ -41,6 +43,43 @@ const _: () = {
     assert!(std::mem::align_of::<FlatMapSlot>() == 8);
 };
 
+/// Byte size of one inline [`FlatMapSlot`] entry (`40` bytes).
+pub const FLAT_MAP_SLOT_SIZE: usize = std::mem::size_of::<FlatMapSlot>();
+/// Byte offset of `FlatMapSlot::hash` (`0`).
+pub const FLAT_MAP_SLOT_HASH_OFF: usize = std::mem::offset_of!(FlatMapSlot, hash);
+/// Byte offset of `FlatMapSlot::key` (`8`).
+pub const FLAT_MAP_SLOT_KEY_OFF: usize = std::mem::offset_of!(FlatMapSlot, key);
+/// Byte offset of `FlatMapSlot::val` (`24`).
+pub const FLAT_MAP_SLOT_VAL_OFF: usize = std::mem::offset_of!(FlatMapSlot, val);
+/// Byte offset of `RcHeader::len` (`12`) inside an [`ObjTag::FlatMap`] object.
+pub const FLAT_MAP_HDR_LEN_OFF: usize = std::mem::offset_of!(RcHeader, len);
+/// Byte offset of `RcHeader::cap` (`16`) inside an [`ObjTag::FlatMap`] object.
+pub const FLAT_MAP_HDR_CAP_OFF: usize = std::mem::offset_of!(RcHeader, cap);
+/// Byte offset of the first [`FlatMapSlot`] after [`RcHeader`] (`24`).
+pub const FLAT_MAP_SLOTS_OFF: usize = std::mem::size_of::<RcHeader>();
+/// Canonical 64-bit hash seed for `Int` keys (matches `H_INT`).
+pub const FLAT_MAP_H_INT: u64 = 0xa409_3822_299f_31d0;
+/// Canonical 64-bit hash seed for `SmallString`/`Rope` keys (matches `H_STR`).
+pub const FLAT_MAP_H_STR: u64 = 0xbe54_66cf_34e9_0c6c;
+/// Canonical 64-bit multiplicative mixer constant (matches `H_MUL`).
+pub const FLAT_MAP_H_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
+/// Canonical 64-bit FNV-1a prime for byte streaming.
+pub const FLAT_MAP_FNV_PRIME: u64 = 0x0100_0000_01b3;
+/// Canonical SplitMix64 finalizer constants (matches `mix64`).
+pub const FLAT_MAP_MIX1: u64 = 0xbf58_476d_1ce4_e5b9;
+/// Second SplitMix64 finalizer multiplier.
+pub const FLAT_MAP_MIX2: u64 = 0x94d0_49bb_1331_11eb;
+
+const _: () = {
+    assert!(FLAT_MAP_SLOT_SIZE == 40);
+    assert!(FLAT_MAP_SLOT_HASH_OFF == 0);
+    assert!(FLAT_MAP_SLOT_KEY_OFF == 8);
+    assert!(FLAT_MAP_SLOT_VAL_OFF == 24);
+    assert!(FLAT_MAP_HDR_LEN_OFF == 12);
+    assert!(FLAT_MAP_HDR_CAP_OFF == 16);
+    assert!(FLAT_MAP_SLOTS_OFF == 24);
+};
+
 // Domain seeds matching the canonical equivalence classes in `word_cmp_key::tag_rank`.
 const H_UNIT: u64 = 0x243f_6a88_85a3_08d3;
 const H_BOOL: u64 = 0x1319_8a2e_0370_7344;
@@ -64,6 +103,12 @@ const fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     let out = x ^ (x >> 31);
     if out == 0 { 1 } else { out }
+}
+
+#[inline]
+const fn mix_step(acc: u64, val: u64) -> u64 {
+    let x = (acc ^ val).wrapping_mul(H_MUL);
+    x ^ (x >> 29)
 }
 
 #[inline]
@@ -134,6 +179,41 @@ pub(crate) fn sort_kv_checked(heap: &RtHeap, entries: &mut [(Word, Word)]) -> Re
         width = width.saturating_mul(2);
     }
     Ok(())
+}
+
+/// Non-panicking `O(N)` expected (`O(N log N)` worst-case pdqselect) rank selection
+/// for distinct `(key, val)` pairs under [`RtHeap::cmp_words_inner`].
+pub(crate) fn select_kth_kv_checked(
+    heap: &RtHeap,
+    entries: &mut [(Word, Word)],
+    idx: usize,
+) -> Result<(Word, Word), RtError> {
+    if idx >= entries.len() {
+        return Err(RtError::OutOfBounds {
+            index: idx,
+            len: entries.len(),
+        });
+    }
+    let mut cmp_err: Option<RtError> = None;
+    let (_, &mut picked, _) = entries.select_nth_unstable_by(idx, |(kx, _), (ky, _)| {
+        if cmp_err.is_some() {
+            return Ordering::Equal;
+        }
+        match (kx.as_int(), ky.as_int()) {
+            (Some(ix), Some(iy)) => ix.cmp(&iy),
+            _ => match heap.cmp_words_inner(*kx, *ky) {
+                Ok(ord) => ord,
+                Err(err) => {
+                    cmp_err = Some(err);
+                    Ordering::Equal
+                }
+            },
+        }
+    });
+    if let Some(err) = cmp_err {
+        return Err(err);
+    }
+    Ok(picked)
 }
 
 #[expect(
@@ -212,40 +292,13 @@ impl RtHeap {
         if let Some(leaf) = self.try_hash_leaf_fast(word, ptr, tag_v)? {
             return Ok(leaf);
         }
-        self.hash_compound_word_fast(word)
-    }
-
-    /// Iterative `O(V log V + E)` zero-BLAKE3 post-order 64-bit structural hasher for
-    /// compound keys (`Tuple`, `Array`/`FlatI64`/`FlatF64`/`PVec`/`PamSeq`,
-    /// `Record`, `AtomPayload`, `PMap`/`FlatMap`, `PSet`, `Range`, `IntervalSet`).
-    fn hash_compound_word_fast(&self, root: Word) -> Result<u64, RtError> {
-        let mut memo: BTreeMap<usize, u64> = BTreeMap::new();
-        let (mut stack, mut results) = (vec![FastHashFrame::Visit(root)], Vec::with_capacity(16));
-        while let Some(frame) = stack.pop() {
-            match frame {
-                FastHashFrame::Visit(w) if w.is_scalar() => results.push(self.hash_scalar_fast(w)),
-                FastHashFrame::Visit(w) => {
-                    let ptr = Self::ptr_of(w)?;
-                    let addr = ptr.as_ptr() as usize;
-                    if let Some(&cached) = memo.get(&addr) {
-                        results.push(cached);
-                    } else {
-                        let tag_v = self.header_ref(ptr).tag;
-                        if let Some(leaf) = self.try_hash_leaf_fast(w, ptr, tag_v)? {
-                            memo.insert(addr, leaf);
-                            results.push(leaf);
-                        } else {
-                            self.push_compound_fast_hash(w, addr, tag_v, &mut stack)?;
-                        }
-                    }
-                }
-                FastHashFrame::Finish(fin) => finish_fast_hash_frame(fin, &mut memo, &mut results),
-            }
+        if let Some(shallow) = self.try_hash_shallow_compound_fast(word, tag_v)? {
+            return Ok(shallow);
         }
-        Ok(results.pop().map_or(1, |h| if h == 0 { 1 } else { h }))
+        self.hash_compound_dag_fast(word)
     }
 
-    fn try_hash_leaf_fast(
+    pub(crate) fn try_hash_leaf_fast(
         &self,
         word: Word,
         ptr: NonNull<RcHeader>,
@@ -266,6 +319,14 @@ impl RtHeap {
                 Ok(Some(mix64(
                     stream_bytes_step(H_BYTES, bs) ^ (bs.len() as u64),
                 )))
+            }
+            ObjTag::FlatI64 | ObjTag::FlatF64 => {
+                let (kind, bits) = self.flat_bits_inner(word)?;
+                let mut acc = mix_step(H_SEQ, bits.len() as u64);
+                for &b in bits {
+                    acc = mix_step(acc, self.hash_scalar_fast(kind.word_of(b)));
+                }
+                Ok(Some(mix64(acc)))
             }
             ObjTag::Range => {
                 let mut acc = H_RANGE;
@@ -299,68 +360,8 @@ impl RtHeap {
         }
     }
 
-    fn push_compound_fast_hash(
-        &self,
-        word: Word,
-        addr: usize,
-        tag_v: ObjTag,
-        stack: &mut Vec<FastHashFrame>,
-    ) -> Result<(), RtError> {
-        match tag_v {
-            ObjTag::AtomPayload => {
-                let (id, payload) = self.atom_payload_parts_inner(word)?;
-                stack.extend([
-                    FastHashFrame::Finish(FinishFast::Atom(addr, id)),
-                    FastHashFrame::Visit(payload),
-                ]);
-            }
-            ObjTag::Tuple => push_fast_seq(stack, addr, H_TUPLE, self.tuple_items_inner(word)?),
-            ObjTag::Array => push_fast_seq(stack, addr, H_SEQ, self.array_items_inner(word)?),
-            ObjTag::FlatI64 | ObjTag::FlatF64 => {
-                push_fast_seq(stack, addr, H_SEQ, &self.flat_to_words_inner(word)?)
-            }
-            ObjTag::PVecRoot => push_fast_seq(stack, addr, H_SEQ, &self.pvec_to_vec_inner(word)?),
-            ObjTag::PamSeq => push_fast_seq(stack, addr, H_SEQ, &self.pam_seq_to_vec_inner(word)?),
-            ObjTag::Record => {
-                let fields = self.record_fields_inner(word)?;
-                stack.push(FastHashFrame::Finish(FinishFast::Record(
-                    addr,
-                    fields.iter().map(|f| f.key).collect(),
-                )));
-                stack.extend(fields.iter().rev().map(|f| FastHashFrame::Visit(f.value)));
-            }
-            ObjTag::PMap | ObjTag::FlatMap => {
-                let entries = self.pmap_entries_inner(word)?;
-                stack.push(FastHashFrame::Finish(FinishFast::Map(
-                    addr,
-                    entries.len(),
-                    false,
-                )));
-                for (k, v) in entries.into_iter().rev() {
-                    stack.extend([FastHashFrame::Visit(v), FastHashFrame::Visit(k)]);
-                }
-            }
-            ObjTag::PSet => {
-                let items = self.pset_to_vec_inner(word)?;
-                stack.push(FastHashFrame::Finish(FinishFast::Map(
-                    addr,
-                    items.len(),
-                    true,
-                )));
-                stack.extend(items.into_iter().rev().map(FastHashFrame::Visit));
-            }
-            actual => {
-                return Err(RtError::TagMismatch {
-                    expected: ObjTag::Tuple,
-                    actual,
-                });
-            }
-        }
-        Ok(())
-    }
-
     #[inline]
-    fn hash_scalar_fast(&self, word: Word) -> u64 {
+    pub(crate) fn hash_scalar_fast(&self, word: Word) -> u64 {
         if let Some(n) = word.as_int() {
             return if n == 0 {
                 hash_int_parts(0, &[])
@@ -415,86 +416,4 @@ impl RtHeap {
         }
         self.words_eq_inner(a, b)
     }
-}
-
-#[inline]
-const fn mix_step(acc: u64, val: u64) -> u64 {
-    let x = (acc ^ val).wrapping_mul(H_MUL);
-    x ^ (x >> 29)
-}
-
-enum FastHashFrame {
-    Visit(Word),
-    Finish(FinishFast),
-}
-
-enum FinishFast {
-    Atom(usize, u32),
-    Seq(usize, u64, usize),
-    Record(usize, Vec<u32>),
-    Map(usize, usize, bool),
-}
-
-fn push_fast_seq(stack: &mut Vec<FastHashFrame>, addr: usize, seed: u64, items: &[Word]) {
-    stack.push(FastHashFrame::Finish(FinishFast::Seq(
-        addr,
-        seed,
-        items.len(),
-    )));
-    for &item in items.iter().rev() {
-        stack.push(FastHashFrame::Visit(item));
-    }
-}
-
-fn finish_fast_hash_frame(
-    frame: FinishFast,
-    memo: &mut BTreeMap<usize, u64>,
-    results: &mut Vec<u64>,
-) {
-    let (addr, digest) = match frame {
-        FinishFast::Atom(addr, atom_id) => {
-            let acc = mix_step(
-                mix_step(H_ATOM_PAYLOAD, u64::from(atom_id)),
-                results.pop().unwrap_or(0),
-            );
-            (addr, mix64(acc))
-        }
-        FinishFast::Seq(addr, seed, len) => {
-            let start = results.len().saturating_sub(len);
-            (
-                addr,
-                mix64(
-                    results
-                        .drain(start..)
-                        .fold(mix_step(seed, len as u64), mix_step),
-                ),
-            )
-        }
-        FinishFast::Record(addr, keys) => {
-            let start = results.len().saturating_sub(keys.len());
-            let mut acc = mix_step(H_RECORD, keys.len() as u64);
-            for (fid, vh) in keys.into_iter().zip(results.drain(start..)) {
-                acc = mix_step(mix_step(acc, u64::from(fid)), vh);
-            }
-            (addr, mix64(acc))
-        }
-        FinishFast::Map(addr, count, is_set) => {
-            let n = if is_set {
-                count
-            } else {
-                count.saturating_mul(2)
-            };
-            let start = results.len().saturating_sub(n);
-            let mut acc = mix_step(H_MAP, count as u64);
-            for h in results.drain(start..) {
-                acc = mix_step(acc, h);
-                if is_set {
-                    acc = mix_step(acc, h);
-                }
-            }
-            (addr, mix64(acc))
-        }
-    };
-    memo.insert(addr, digest);
-    results.push(digest);
 }

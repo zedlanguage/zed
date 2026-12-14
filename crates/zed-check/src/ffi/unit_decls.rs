@@ -129,6 +129,56 @@ fn is_effect_only_foreign_annot(annot: &Annot, interner: &zed_intern::Interner) 
         })
 }
 
+fn is_valid_foreign_library_spec(library: &str) -> bool {
+    if library.is_empty()
+        || library == "."
+        || library == ".."
+        || library.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+    {
+        return false;
+    }
+    if library.contains('/') {
+        return library.starts_with('/')
+            && !library.ends_with('/')
+            && library[1..]
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+    }
+    !library.contains(':')
+}
+
+fn validate_foreign_attr_args(
+    st: &mut UnitAuditState<'_>,
+    annot: &Annot,
+    fn_name: &str,
+    is_cryptosafe: bool,
+) {
+    let lib = extract_string_arg(st.ast, &annot.args, 0, st.interner);
+    let sym = extract_string_arg(st.ast, &annot.args, 1, st.interner);
+    let lib_s = lib.as_deref().unwrap_or("");
+    if lib_s.is_empty() || sym.as_deref().unwrap_or("").is_empty() {
+        st.violations.push(FfiViolation::InvalidAttr {
+            span: annot.span,
+            detail: format!("`@foreign` on `{fn_name}` requires `(\"library\", \"symbol\")`"),
+        });
+    } else if !is_valid_foreign_library_spec(lib_s) {
+        st.violations.push(FfiViolation::InvalidAttr {
+            span: annot.span,
+            detail: format!(concat!(
+                "`@foreign` library `{lib_s}` on `{fn_name}` must be a bare library name ",
+                "or normalized absolute path without relative `/` or `..` traversal"
+            )),
+        });
+    }
+    if is_cryptosafe {
+        st.violations.push(FfiViolation::SecretLeak {
+            span: annot.span,
+            detail: format!("`@foreign` import `{fn_name}` cannot be declared `@cryptosafe`"),
+            repair_snippet: None,
+        });
+    }
+}
+
 pub(super) fn audit_foreign_decl(
     st: &mut UnitAuditState<'_>,
     annot: &Annot,
@@ -143,22 +193,8 @@ pub(super) fn audit_foreign_decl(
         return;
     }
     let fn_name = st.interner.resolve(*name).unwrap_or("foreign_fn");
-    let lib = extract_string_arg(st.ast, &annot.args, 0, st.interner);
-    let sym = extract_string_arg(st.ast, &annot.args, 1, st.interner);
     let before = st.violations.len();
-    if lib.as_deref().unwrap_or("").is_empty() || sym.as_deref().unwrap_or("").is_empty() {
-        st.violations.push(FfiViolation::InvalidAttr {
-            span: annot.span,
-            detail: format!("`@foreign` on `{fn_name}` requires `(\"library\", \"symbol\")`"),
-        });
-    }
-    if is_cryptosafe {
-        st.violations.push(FfiViolation::SecretLeak {
-            span: annot.span,
-            detail: format!("`@foreign` import `{fn_name}` cannot be declared `@cryptosafe`"),
-            repair_snippet: None,
-        });
-    }
+    validate_foreign_attr_args(st, annot, fn_name, is_cryptosafe);
     let Some(AstType::Arrow { params, ret, .. }) = st.ast.ty(*ty) else {
         st.violations.push(FfiViolation::InvalidAttr {
             span: st.ast.decl_span(inner_id).unwrap_or(annot.span),
@@ -234,9 +270,10 @@ fn audit_foreign_params(
         if ast_type_has_secret_iter(st.ast, p.ty, st.interner) && !is_declassified {
             st.violations.push(FfiViolation::SecretLeak {
                 span: pspan,
-                detail: format!(
-                    "`#secret` parameter `{pname}` cannot cross `@foreign` boundary `{fn_name}` without `@declassify`"
-                ),
+                detail: format!(concat!(
+                    "`#secret` parameter `{pname}` cannot cross `@foreign` boundary ",
+                    "`{fn_name}` without `@declassify`"
+                )),
                 repair_snippet: Some(format!("@declassify({pname})")),
             });
         }
@@ -300,7 +337,11 @@ pub(super) fn audit_export_decl(
             st.violations.push(FfiViolation::UnrepresentableType {
                 span: rspan,
                 context: rctx,
-                reason: "unhandled failure atom(s) in raw `@export(\"c\")` return union; handle with `else` or export via `--c-library`".to_owned(),
+                reason: concat!(
+                    "unhandled failure atom(s) in raw `@export(\"c\")` return union; ",
+                    "handle with `else` or export via `--c-library`"
+                )
+                .to_owned(),
                 repair_snippet: None,
                 repair_label: None,
             });
@@ -360,9 +401,10 @@ fn audit_export_params(
         let Some(tid) = p.ty else {
             st.violations.push(FfiViolation::InvalidAttr {
                 span: p.span,
-                detail: format!(
-                    "parameter `{pname}` of `@export(\"c\")` `{fn_name}` requires an explicit C ABI type annotation"
-                ),
+                detail: format!(concat!(
+                    "parameter `{pname}` of `@export(\"c\")` `{fn_name}` requires ",
+                    "an explicit C ABI type annotation"
+                )),
             });
             continue;
         };
@@ -372,3 +414,7 @@ fn audit_export_params(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "unit_decls_tests.rs"]
+mod tests;
