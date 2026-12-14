@@ -4,7 +4,7 @@ use super::*;
 use zed_intern::StringInterner;
 use zed_num::Int;
 use zed_span::Span;
-use zed_zir::{ConstVal, FuncDef, ModuleBuilder, ParamSpec, RegionKind, ZirType};
+use zed_zir::{ConstVal, FuncDef, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType};
 
 fn build_dangling_fixture() -> (
     zed_zir::ZirModule,
