@@ -82,7 +82,7 @@ Not every useful program has a single fixed dataflow topology known literally at
 >
 > **Fail-Closed Rule:** Any construct whose exact version binding or trace acyclicity cannot be proved within Zed's deterministic polynomial verification fragment **MUST** fail compilation cleanly with a structured diagnostic and verified closed repair menu (`P10`). The compiler **SHALL NEVER** silently fall back to unchecked runtime ordering, speculative racy mutation, or unverified self-cycles.
 
-Formal metatheory for this guarantee appears in [III.1 §1.7](../03-core-calculus-and-semantics/01-kernel-calculus.md#17-metatheory), with tier-specific rules in [III.4](../03-core-calculus-and-semantics/04-generations-and-recursion.md) (generations, dynamic indexing, wavefronts, `patch`/`splice`, `fix`, recursion), [III.5](../03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md) (nested reactive waves and DBSP), and [VI.4](../06-tooling-and-architecture/04-consistency-and-invariants.md) (reconciled invariants and corner cases).
+Formal metatheory for this guarantee appears in [III.1 §1.7](../03-core-calculus-and-semantics/01-kernel-calculus-part2.md#17-metatheory), with tier-specific rules in [III.4](../03-core-calculus-and-semantics/04-generations-and-recursion.md) (generations, dynamic indexing, wavefronts, `patch`/`splice`, `fix`, recursion), [III.5](../03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md) (nested reactive waves and DBSP), and [VI.4](../06-tooling-and-architecture/04-consistency-and-invariants.md) (reconciled invariants and corner cases).
 
 ---
 
