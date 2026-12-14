@@ -59,14 +59,14 @@ fn inline_small_skips_mutual_recursion_and_recursive_caller_with_direct_callee()
     let f_leaf = add_const_fn(&mut mb, &mut it, "leaf", 1, sp);
 
     let (f_mid, r_mid, mp) = mb
-        .begin_function(it.intern("mid"), &[p_a.clone()], false, sp)
+        .begin_function(it.intern("mid"), std::slice::from_ref(&p_a), false, sp)
         .expect("mid");
     let mid_out = call1(&mut mb, r_mid, f_leaf, mp[0], sp);
     mb.set_region_results(r_mid, &[mid_out]).expect("res_mid");
 
     // Mutual recursion: f_even <-> f_odd; f_even also calls f_mid (eligible with direct calls).
     let (f_even, r_even, ep) = mb
-        .begin_function(it.intern("even"), &[p_a.clone()], false, sp)
+        .begin_function(it.intern("even"), std::slice::from_ref(&p_a), false, sp)
         .expect("even");
     let (f_odd, r_odd, op) = mb
         .begin_function(it.intern("odd"), &[p_a], false, sp)
@@ -91,18 +91,23 @@ fn build_guard_module() -> (ZirModule, FuncId, FuncId) {
     let f_ok = add_const_fn(&mut mb, &mut it, "ok_fn", 2, sp);
 
     let (f_spec, r_spec, sp_p) = mb
-        .begin_function(it.intern("spec_fn"), &[p_x.clone()], false, sp)
+        .begin_function(it.intern("spec_fn"), std::slice::from_ref(&p_x), false, sp)
         .expect("spec");
     mb.set_region_results(r_spec, &[sp_p[0]]).expect("res_spec");
 
     let (f_imp, r_imp, ip) = mb
-        .begin_function(it.intern("imp_fn"), &[p_x.clone()], false, sp)
+        .begin_function(it.intern("imp_fn"), std::slice::from_ref(&p_x), false, sp)
         .expect("imp");
     let _ = mb.emit_return(r_imp, &[ip[0]], sp).expect("ret");
     mb.set_region_results(r_imp, &[ip[0]]).expect("res_imp");
 
     let (f_crypto, r_crypto, cp) = mb
-        .begin_function(it.intern("crypto_caller"), &[p_x.clone()], false, sp)
+        .begin_function(
+            it.intern("crypto_caller"),
+            std::slice::from_ref(&p_x),
+            false,
+            sp,
+        )
         .expect("crypto");
     let cr = call1(&mut mb, r_crypto, f_ok, cp[0], sp);
     mb.set_region_results(r_crypto, &[cr]).expect("res_cr");
