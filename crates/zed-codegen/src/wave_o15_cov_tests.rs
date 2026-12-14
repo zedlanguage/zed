@@ -344,6 +344,7 @@ fn boxed_f64_fast_paths_cover_all_arith_cmp_and_operand_modes() {
         PrimOp::Le,
         PrimOp::Gt,
         PrimOp::Ge,
+        PrimOp::Pow,
     ];
     for op in ops {
         for mode in 0..=2u8 {
@@ -357,9 +358,12 @@ fn boxed_f64_fast_paths_cover_all_arith_cmp_and_operand_modes() {
     let p1 = new_param(&mut zir, body, 1);
     let cf = zir.consts.push(ConstVal::F64(CanonF64::new(1.0)));
     let vf = add_node(&mut zir, body, NodeKind::Const(cf), &[]);
+    let cb = zir.consts.push(ConstVal::Bool(true));
+    let vb = add_node(&mut zir, body, NodeKind::Const(cb), &[]);
     let r_add = add_node(&mut zir, body, NodeKind::Prim(PrimOp::Add), &[p0, vf]);
     let r_lt = add_node(&mut zir, body, NodeKind::Prim(PrimOp::Lt), &[vf, p1]);
-    let _ = r_add;
+    let r_bad_bool = add_node(&mut zir, body, NodeKind::Prim(PrimOp::Add), &[vb, vb]);
+    let _ = (r_add, r_bad_bool);
     if let Some(r) = zir.regions.get_mut(body) {
         r.results.push(r_lt);
     }
@@ -384,4 +388,56 @@ fn boxed_f64_fast_paths_cover_all_arith_cmp_and_operand_modes() {
         .call_by_name_owned(SymId(1), &mut ctx, &[&wi, &wj])
         .expect("eval slow fallback");
     let _ = out;
+}
+
+#[test]
+fn o15b_fast_borrowed_tuple_get_result_and_dangling_guards() {
+    let mut zir = ZirModule::new();
+    let body = new_reg(&mut zir, RegionKind::Function);
+    let p0 = new_param(&mut zir, body, 0);
+    let tg = add_node(&mut zir, body, NodeKind::Prim(PrimOp::TupleGet(0)), &[p0]);
+    // Put a Gamma referencing an OOB RegionId(999) + a dangling NodeId(999) in body.
+    let br_start = zir.region_pool.len() as u32;
+    zir.region_pool.push(RegionId(999));
+    let _ = add_node(
+        &mut zir,
+        body,
+        NodeKind::Gamma {
+            branches: IdSpan {
+                start: br_start,
+                len: 1,
+            },
+        },
+        &[p0],
+    );
+    if let Some(r) = zir.regions.get_mut(body) {
+        r.nodes.push(NodeId(999));
+        r.results.push(tg);
+    }
+    let fid = zir.funcs.push(FuncDef {
+        name: SymId(2),
+        body,
+        span: dummy_span(),
+        exported: true,
+    });
+    zir.entry = Some(fid);
+    // Construct a minimal rc_plan dropping `tg` once inside `body` so `tg` enters `candidates`
+    // and then hits `candidates.contains_key(&r) => bad.insert(r)` + dangling RegionId/NodeId guards.
+    let mut rc = zed_zir::ModuleRcPlan::default();
+    let mut rp = zed_zir::RegionRcPlan::default();
+    rp.exit_ops.push(zed_zir::RcOp::Drop {
+        value: tg,
+        atomic: false,
+    });
+    rc.regions.insert(body, rp);
+    let borrowed = crate::ssa_o15b_fast::collect_borrowed_tuple_gets(&zir, body, &rc);
+    assert!(borrowed.is_empty());
+    // Also call with an empty rc_plan to cover `rc_plan.region(rid) => None -> continue`.
+    let empty_rc = zed_zir::ModuleRcPlan::default();
+    assert!(crate::ssa_o15b_fast::collect_borrowed_tuple_gets(&zir, body, &empty_rc).is_empty());
+    // Also call on an OOB root RegionId(999) to cover `collect_body_regions` None -> continue.
+    assert!(
+        crate::ssa_o15b_fast::collect_borrowed_tuple_gets(&zir, RegionId(999), &empty_rc)
+            .is_empty()
+    );
 }
