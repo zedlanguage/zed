@@ -66,6 +66,9 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
     let (_, or_same_vid) = b.emit_prim(r, PrimOp::Or, &[eq0, eq0], b_f.clone(), sp)?;
     let (_, or_dup_key) = b.emit_prim(r, PrimOp::Or, &[eq0, eq0_b], b_f.clone(), sp)?;
     let (_, or_mismatch) = b.emit_prim(r, PrimOp::Or, &[eq0, eq_y], b_f.clone(), sp)?;
+    let (_, eq_lhs_const) = b.emit_prim(r, PrimOp::Eq, &[c0, x], b_f.clone(), sp)?;
+    let (_, eq_no_const) = b.emit_prim(r, PrimOp::Eq, &[x, y], b_f.clone(), sp)?;
+    let (_, add_xy) = b.emit_prim(r, PrimOp::Add, &[x, y], i_f.clone(), sp)?;
     // Nested else-region Gamma testing `y == 1` (wrong scrutinee for `x` & wrong out_len=2).
     let (br_e, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (br_e_inner_e, _) = b.create_region(RegionKind::GammaBranch, &[])?;
@@ -167,6 +170,13 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
     assert!(analyze_switch_pred(&ctx_empty, r, or_same_vid, true, &aliases).is_some());
     assert!(analyze_switch_pred(&ctx_empty, r, or_dup_key, true, &aliases).is_some());
     assert!(analyze_switch_pred(&ctx_empty, r, or_mismatch, true, &aliases).is_none());
+    assert!(analyze_switch_pred(&ctx_empty, r, eq_lhs_const, true, &aliases).is_some());
+    assert!(analyze_switch_pred(&ctx_empty, r, eq_no_const, true, &aliases).is_none());
+    assert!(analyze_switch_pred(&ctx_empty, r, add_xy, true, &aliases).is_none());
+    let mut dummy_nodes = Vec::new();
+    assert!(super::resolve_scrutinee(&m, r, x, false, &mut dummy_nodes).is_none());
+    assert!(super::resolve_scrutinee(&m, r, add_xy, false, &mut dummy_nodes).is_none());
+    assert!(super::resolve_scrutinee(&m, r, add_xy, true, &mut dummy_nodes).is_some());
     assert!(const_i64_in_region(&m, r, x).is_none());
     assert!(const_i64_in_region(&m, r, eq0).is_none());
     assert!(const_i64_in_region(&m, r, btrue).is_none());
