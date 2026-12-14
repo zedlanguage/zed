@@ -384,3 +384,95 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
     assert!(ctx2.lower_val(g_bad_p[0], &env).is_none());
     assert!(extract_wavefront_2d_families(&m_r999, &opt2).is_empty());
 }
+
+fn wf_plan(s: Span, wf: Option<(Vec<i64>, Vec<Vec<i32>>)>, intr: &Interner) -> ThetaLoopPlan {
+    let base = ThetaLoopPlan::new(
+        ThetaLoopKind::GenLoop,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        ThetaStepCountSpec::RuntimeTested { min_steps: 0 },
+        None,
+        ThetaKeyOnlySplit::default(),
+        false,
+        None,
+        s,
+        intr,
+    );
+    match wf {
+        Some((normal, dependence_vectors)) => base.with_wavefront(
+            ThetaWavefrontSpec {
+                normal,
+                dependence_vectors,
+            },
+            intr,
+        ),
+        None => base,
+    }
+}
+
+#[test]
+fn wavefront_tiled_find_rank_and_theta_plan_guards() {
+    let mut intr = Interner::new();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let mut b = ModuleBuilder::new();
+    let (_, root, ps) = b
+        .begin_function(
+            intr.intern("wf_plan"),
+            &[ParamSpec::new(int_f.clone())],
+            true,
+            sp(),
+        )
+        .expect("fn");
+    let (ib, ips) = b
+        .create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])
+        .expect("ib");
+    let (_, cf1) = b
+        .emit_const(ib, ConstVal::Bool(false), bool_f.clone(), sp())
+        .expect("cf1");
+    b.set_region_results(ib, &[cf1, ips[0]]).expect("ir");
+    let (ob, ops) = b
+        .create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])
+        .expect("ob");
+    let (_, io) = b
+        .emit_theta(ob, ib, &[ops[0]], std::slice::from_ref(&int_f), sp())
+        .expect("it");
+    let (_, cf2) = b
+        .emit_const(ob, ConstVal::Bool(false), bool_f, sp())
+        .expect("cf2");
+    b.set_region_results(ob, &[cf2, io[0]]).expect("or");
+    let (outer_nid, oo) = b
+        .emit_theta(root, ob, &[ps[0]], std::slice::from_ref(&int_f), sp())
+        .expect("ot");
+    b.set_region_results(root, &[oo[0]]).expect("rr");
+    let mut m = b.finish();
+
+    let empty_hyp = FastHashMap::default();
+    assert!(
+        super::find_hyperplane_rank_for_theta(&m, outer_nid, RegionId(999), &empty_hyp).is_none()
+    );
+    assert!(super::find_hyperplane_rank_for_theta(&m, outer_nid, ob, &empty_hyp).is_none());
+    assert!(super::find_theta_plan_wavefront(&m, NodeId(999)).is_none());
+
+    let other_sp = Span::new(FileId(9), BytePos(0), BytePos(1));
+    m.theta_plans.push(wf_plan(other_sp, None, &intr));
+    m.theta_plans.push(wf_plan(sp(), None, &intr));
+    m.theta_plans
+        .push(wf_plan(sp(), Some((vec![2, 1], vec![vec![1, 0]])), &intr));
+    m.theta_plans
+        .push(wf_plan(sp(), Some((vec![1, 1], vec![])), &intr));
+    m.theta_plans
+        .push(wf_plan(sp(), Some((vec![1, 1], vec![vec![2, 0]])), &intr));
+    assert!(detect_certified_wavefront_2d_thetas(&m).is_empty());
+
+    let deps = vec![vec![1, 0], vec![0, 1], vec![1, 1]];
+    m.theta_plans
+        .push(wf_plan(sp(), Some((vec![1, 1], deps)), &intr));
+    let det = detect_certified_wavefront_2d_thetas(&m);
+    assert_eq!(det.len(), 1);
+    assert_eq!(det[0].theta_plan_index, Some(5));
+    m.nodes.get_mut(outer_nid).unwrap().outputs = IdSpan::EMPTY;
+    assert!(super::find_theta_plan_wavefront(&m, outer_nid).is_none());
+}
