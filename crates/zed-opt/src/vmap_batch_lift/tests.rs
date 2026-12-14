@@ -302,3 +302,89 @@ fn strides_covers_shl_mul_commuted_and_non_unit_rejection() {
     });
     assert!(plan_scan_checkpoints(&m_ad, &BatchLiftConfig::default(), &[]).is_err());
 }
+
+#[test]
+fn ml_view_covers_packed_tuple_acc_and_cycle_guards() {
+    use zed_intern::Interner;
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, ModuleBuilder, ParamSpec, ZirType};
+
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let tup_f = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]));
+    let (_, rid, fps) = b
+        .begin_function(
+            it.intern("pack_acc"),
+            &[ParamSpec::new(tup_f.clone()), ParamSpec::new(int_f.clone())],
+            true,
+            sp,
+        )
+        .expect("fn");
+    let (_, c1) = b
+        .emit_const(rid, ConstVal::Int(Int::from(1)), int_f.clone(), sp)
+        .expect("c1");
+    let (_, cf) = b
+        .emit_const(rid, ConstVal::Bool(false), bool_f, sp)
+        .expect("cf");
+    let (tb, tps) = b
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(tup_f.clone()), ParamSpec::new(tup_f.clone())],
+        )
+        .expect("tb");
+    // TupleGet on param[0] whose next is TupleMake (hits packed accumulator!)
+    let (_, e0) = b
+        .emit_prim(tb, PrimOp::TupleGet(0), &[tps[0]], int_f.clone(), sp)
+        .expect("e0");
+    let (_, e1) = b
+        .emit_prim(tb, PrimOp::TupleGet(1), &[tps[0]], int_f.clone(), sp)
+        .expect("e1");
+    // TupleGet on non-param fps[0] (hits pos=None continue) & param[1] whose next is non-Make (hits continue)
+    let _ = b
+        .emit_prim(tb, PrimOp::TupleGet(0), &[fps[0]], int_f.clone(), sp)
+        .expect("np");
+    let _ = b
+        .emit_prim(tb, PrimOp::TupleGet(0), &[tps[1]], int_f.clone(), sp)
+        .expect("nm");
+    let (_, sum) = b
+        .emit_prim(tb, PrimOp::Add, &[e0, fps[1]], int_f.clone(), sp)
+        .expect("sum");
+    let (_, packed) = b
+        .emit_prim(tb, PrimOp::TupleMake, &[sum, e1], tup_f.clone(), sp)
+        .expect("mk");
+    b.set_region_results(tb, &[cf, packed, tps[1]])
+        .expect("tbr");
+    let (th, th_o) = b
+        .emit_theta(rid, tb, &[fps[0], fps[0]], &[tup_f.clone(), tup_f], sp)
+        .expect("th");
+    let (_, rmk) = b
+        .emit_prim(rid, PrimOp::RecordMake, &[c1, th_o[0]], int_f.clone(), sp)
+        .expect("rmk");
+    b.set_region_results(rid, &[rmk]).expect("rr");
+    let m = b.finish();
+    let view = MlView::new(&m);
+    assert_eq!(view.accumulators(tb).len(), 2);
+    assert_eq!(view.loop_of(rmk), Some(th));
+
+    // Cyclic self-owning region hits `steps >= limit` guards in `inside` and `theta_depth`.
+    let mut cyc = ZirModule::new();
+    let empty_sp = IdSpan { start: 0, len: 0 };
+    let r0 = cyc.regions.push(Region {
+        kind: RegionKind::ThetaBody,
+        params: Vec::new(),
+        nodes: Vec::new(),
+        results: Vec::new(),
+    });
+    let n0 = cyc.nodes.push(Node {
+        region: r0,
+        kind: NodeKind::Theta { body: r0 },
+        inputs: empty_sp,
+        outputs: empty_sp,
+    });
+    let cv = MlView::new(&cyc);
+    assert!(!cv.inside(r0, RegionId(99)));
+    assert_eq!(cv.theta_depth(n0), 1);
+}
