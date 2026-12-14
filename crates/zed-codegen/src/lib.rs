@@ -197,6 +197,7 @@ mod ssa_theta_dispatch;
 mod ssa_theta_thread;
 mod ssa_user_grammar;
 pub mod ssa_vec_backends;
+pub mod static_syscall_elf;
 mod str_ops;
 pub mod strategy;
 pub mod tail_call;
@@ -275,6 +276,10 @@ pub use ssa_gen::{
 pub use ssa_lower_fuel::{FuelLimits, FuelSccPlan};
 pub use ssa_par_fork::ParForkAuditSummary;
 pub use ssa_share::{analyze_and_verify_share_plan, derive_share_roots};
+pub use static_syscall_elf::{
+    MinimalStaticPlan, STATIC_ELF_BASE_VA, StaticElfArch, StaticWrite, detect_minimal_static_plan,
+    emit_minimal_static_elf,
+};
 use std::path::Path;
 
 pub use ssa_vec_backends::{BackendKernelBundle, VecBackendSummary, X86IsaTier};
