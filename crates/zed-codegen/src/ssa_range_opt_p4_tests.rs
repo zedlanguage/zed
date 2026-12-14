@@ -17,9 +17,9 @@ use crate::abi_map::{SsaVal, ValRepr, declare_rt_symbols, make_sig};
 use crate::proof_opts::{NodeOptInfo, analyze_module_opts};
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx};
 use crate::ssa_range_opt::{
-    fuse_range_bounds, shl_const_fits_i64, try_emit_gamma_range_check as gamma_opt,
-    try_emit_i64_superopt as i64_opt, try_emit_nested_select_gamma as select_opt,
-    try_emit_range_check_fusion as range_opt,
+    fuse_range_bounds, is_congruent_zero_bitmask, region_const_bool, shl_const_fits_i64,
+    try_emit_gamma_range_check as gamma_opt, try_emit_i64_superopt as i64_opt,
+    try_emit_nested_select_gamma as select_opt, try_emit_range_check_fusion as range_opt,
 };
 
 type TestRes = Result<(), Box<dyn std::error::Error>>;
@@ -170,12 +170,36 @@ fn gamma_purity_and_region_guards() -> TestRes {
         }
         assert!(gamma_opt(fl, bp, &[r[0], r[0]], &[], ub).is_none());
         assert!(gamma_opt(fl, ge10, &[r[3], r[3]], &[], ub).is_none());
+        assert_eq!(region_const_bool(fl, RegionId(u32::MAX)), None);
+        assert_eq!(region_const_bool(fl, r_two), None);
+        let cond = fl.builder.ins().iconst(types::I8, 1);
+        assert!(matches!(
+            select_opt(
+                fl,
+                cond,
+                RegionId(u32::MAX),
+                r[0],
+                &[],
+                ValRepr::UnboxedBool
+            ),
+            Ok(None)
+        ));
+        assert!(matches!(
+            select_opt(fl, cond, r[8], r[0], &[], ValRepr::UnboxedBool),
+            Ok(None)
+        ));
     })
 }
 
 #[test]
 fn congruence_and_superopt_guards() -> TestRes {
     assert!(fuse_range_bounds(true, PrimOp::Gt, i64::MAX, PrimOp::Lt, i64::MAX).is_none());
+    assert!(is_congruent_zero_bitmask(7, 0, 8));
+    assert!(!is_congruent_zero_bitmask(7, 1, 8));
+    assert!(!is_congruent_zero_bitmask(7, 0, 1));
+    assert!(!is_congruent_zero_bitmask(7, 0, (1i128 << 63) + 1));
+    assert!(!is_congruent_zero_bitmask(7, 0, 6));
+    assert!(!is_congruent_zero_bitmask(8, 0, 8));
     let sp = zed_span::Span::synthetic();
     let (mut it, mut b) = (zed_intern::Interner::new(), ModuleBuilder::new());
     let (fi, fb) = (i64_f(-100, 100), EdgeFact::typed(ZirType::Bool));
@@ -194,6 +218,7 @@ fn congruence_and_superopt_guards() -> TestRes {
         cong(Int::from(0), Int::pow2(130)),
         i64_f(0, i64::MAX),
         i64_f(i64::MIN, 0),
+        cong(Int::from(0), Int::from(8)),
     ];
     let (_, root, ps) = b.begin_function(it.intern("s"), &ps_f.map(ParamSpec::new), true, sp)?;
     let mut cs = Vec::with_capacity(5);
@@ -223,9 +248,10 @@ fn congruence_and_superopt_guards() -> TestRes {
             assert!(range_opt(fl, PrimOp::And, &[bad, ge10]).is_none());
         }
         assert!(i64_opt(fl, PrimOp::BitAnd, &[ps[0]], va, va, no_e).is_none());
-        for bad in [ps[1], ps[2], ps[3], ps[4]] {
+        for bad in [ps[1], ps[2], ps[3], ps[4], ValueId(u32::MAX)] {
             assert!(i64_opt(fl, PrimOp::BitAnd, &[bad, cs[2]], va, va, no_e).is_none());
         }
+        assert!(i64_opt(fl, PrimOp::BitAnd, &[ps[7], cs[2]], va, va, no_e).is_some());
         assert!(i64_opt(fl, PrimOp::BitOr, &[cs[0], ps[0]], va, va, no_e).is_some());
         assert!(i64_opt(fl, PrimOp::Add, &[ps[0], ps[0]], va, va, no_e).is_none());
         assert!(i64_opt(fl, PrimOp::Shr, &[ps[5], cs[4]], va, va, no_e).is_none());
