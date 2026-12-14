@@ -1,0 +1,469 @@
+# Zed Features
+
+**Zed** is a dataflow programming language built on one foundational premise: **forbidding the ability to read the "current" value of a mutable place turns every program into an explicit, acyclic value-dependency DAG**. Every binding writes once, every pure subgraph is referentially transparent, and every program has one exact mathematical semantics across interpreters, multicore CPUs, GPUs, WebAssembly, and C libraries.
+
+This guide catalogs Zed's most distinctive features in **inverted-pyramid order** — starting with the highest-impact capabilities that set Zed apart from existing languages, and proceeding into the type system, verification engine, numerics, algebraic property system, compiler optimizations, and supported hardware targets.
+
+| Capability | What Zed Uniquely Does |
+| --- | --- |
+| **Universal Partial Evaluation** | One 5-tier variability lattice (`S0`–`H_inf`) unifies static/dynamic checking, `mix` specialization, `#ifdef`-free `TargetSpec` pruning, declarative codecs, and `< 1 MB` runtime tree-shaking. |
+| **Auto-Parallel & Auto-Vectorized Recurrences / DP** | Naive recursive functions (`fib`, Levenshtein `lev`, 3D LCS) and array-builder recurrences (`d[i][j]`) automatically lower to $O(\log n)$ matrix squaring, $O(n)$ scalar rings, or tiled $d$-D affine wavefronts with SIMD strips and $O(\text{frontier})$ ring buffers. |
+| **Tractable $O(n \log n)$ Verification & 9-Rung Ladder** | Zero wall-clock timeouts and zero online NP-complete SMT: 12 polynomial abstract domains + deterministic structural refusals + independent `zed-verify` kernel formally audited in Lean 4 (`--trust=0`). |
+| **Set-Theoretic Types & Two-Bound Morphisms** | Full unions/intersections/complements (`|`, `&`, `!`, `\`), failure-as-data (`T | #atom`), and one two-bound law `(L .. U -> V)` unifying functions, arrays, tensors, strings, maps, sets, and bijective maps (`<->`). |
+| **Facets, Structural Theories, Taints & `@cryptosafe`** | One verified `Facet(E, V)` algebra powers physical units, information-flow taints, linear `mustConsume` resources, algebraic theories (no global type-class diamonds), and compiler-verified constant-time execution with return wiping. |
+| **Exact Numerics, 15 GPU/CPU Floats, Units & Symbolic/AD Calculus** | Exact `int`/`rat`, strict IEEE 754 (no `-ffast-math`), all 15 GPU/CPU float formats + `t1_58`, Hurwitz algebras (`complex`/`quat`/`oct`), 948 collision-free SI/IEC units + affine `°C` + log units, and `derivative`/`integral`/`jvp`/`vjp`/`hvp` with functorial unit propagation. |
+| **Proof-Licensed Lowering & 7-Target Self-Hosting** | 28-law catalog, flattened AC-multiset e-graph, Weld fusion, Perceus `RC == 1` reuse, `FastDiv`, Z3-verified `MOp` peepholes, and 7-target zero-external-SDK pure-Zed compilation (`Linux`/`macOS`/`Windows` × `x86_64`/`aarch64` + `wasm32-wasi`) plus CUDA/SPIR-V GPU lowering. |
+
+---
+
+## 1. Universal Partial Evaluation (One Mechanism Replacing Ten)
+
+Traditional languages maintain separate, incompatible sub-languages for static type checking, runtime validation, `constexpr`/`const fn`, `#ifdef`/`#[cfg]`, templates/`const generics`, macros/parser generators (`protoc`, `yacc`), `no_std` runtime forks, and reactive caches. Zed replaces all of them with **one universal Partial Evaluation (PE) engine** (`mix(p, s)`) generalized along two axes (see [Partial Evaluation](Partial-Evaluation.md) for deep comparisons):
+
+1. **Domain PE (Abstract Early Inputs):** Early inputs need not be concrete constants; they can be abstract domain sets (`int[1..=65535]`, `x mod 4 == 0`, `units("m/s")`, `taint(#untrusted)`). Partially evaluating a safety check against abstract domains *is* static typechecking: proved checks erase (`#divByZero` / `#outOfBounds` vanish), refuted checks emit concrete counterexamples, and uncertain checks remain explicit runtime failure atoms.
+2. **Five-Tier Variability Lattice (`ChangeStratum`):** Every ZIR node sits on a totally ordered stability spectrum:
+
+$$\mathbf{S}_0 \;\text{(Build-Time)} \;<\; \mathbf{I}_1 \;\text{(Startup)} \;<\; \mathbf{L}_d \;\text{(Loop-Invariant)} \;<\; \mathbf{W}_D \;\text{(Reactive Wave)} \;<\; \mathbf{H}_\infty \;\text{(Hot / Port / Secret)}$$
+
+- **Any pure function runs at $\mathbf{S}_0$** under explicit deterministic resource caps (`StageLimits(W, M)`, defaulting to $10^8$ steps / $64\text{ MiB}$) — no `const fn` subset. Call-site polyvariant specialization projects arguments onto a relevance mask (`SpecMask`), deduplicates identical residual specializations by BLAKE3 content hash (`CanonicalSpecHash`), and applies **Jones's "The Trick"** to tabulate small finite domains into `.rodata` LUTs.
+- **Zero `#ifdef` / `#[cfg]` bit-rot & `< 1 MB` slim runtime:** Platform configuration is an ordinary typed $\mathbf{S}_0$ `TargetSpec` record (`os`, `arch`, `cores`, `threads_allowed`, `freestanding`, `has_fpu`, `has_pmu`). Every OS/ISA branch is parsed and type-checked on every build; `GuardSelect` prunes inactive arms and interprocedural IR tree-shaking drops unused runtime subsystems (`pthreads`, work-stealing, `BigInt`, DBSP, PMU) to **`0 B`**. Passing `--single-core`, `--no-threads`, `--freestanding`, or targeting `wasm32-wasi` automatically downgrades reference counting from atomic to non-atomic and keeps stripped standalone executables strictly `< 1 MB` without a separate `no_std` fork.
+- **Futamura 1st-projection codecs & tables:** Declarative bijective `struct ... grammar` codecs, format strings, HTTP/gRPC routers, and static maps are pure Zed interpreters that `mix` specializes at $\mathbf{S}_0$ into straight-line native byte loads/stores with zero external code generators or proc-macros.
+
+```zed
+// 1. Typed S0 target specialization: all OS arms are type-checked on every host;
+//    GuardSelect prunes non-matching arms to 0 bytes before codegen.
+page_size(target: TargetSpec) -> int = match target.os {
+  #macos -> if target.arch == #aarch64 then 16384 else 4096,
+  #linux -> 4096,
+  #windows -> 4096,
+  #wasi -> 65536,
+};
+
+// 2. Declarative lossless binary codec: both parser and serializer specialize at S0
+//    into zero-allocation native loads/stores.
+struct GgufHeader grammar {
+  bytes(0x47, 0x47, 0x55, 0x46)
+  version: u32 with endian(#little)
+  tensor_count: u64 with endian(#little)
+  kv_count: u64 with endian(#little)
+}
+
+// 3. Unified static/dynamic checking via Domain PE:
+//    dividing by `int[1..]` erases `#divByZero`; unrefined `int` keeps it explicit.
+safe_ratio(a: int, b: int) -> int = a div b else #divByZero -> 0;
+fast_ratio(a: int, b: int[1..]) -> int = a div b;  // zero runtime check emitted
+```
+
+---
+
+## 2. Automatic Vectorization & Parallelization of Recurrences, DP, and General Loops
+
+Because Zed's dataflow graph exposes exact value dependencies with zero hidden aliasing, the compiler recognizes and lowers **both array-builder recurrences and naive recursive functions** — as well as general nested loops — into asymptotically optimal, vectorized, and parallelized code with **bit-identical `1-core == N-core` determinism**.
+
+### 2.1 Naive Recursion Automatically Lowered to DP & Wavefronts
+
+Pure top-level recursive functions whose self-calls shift $d \ge 1$ integer indices by constant affine offsets (while forwarding invariant parameters such as strings or tables unchanged) are automatically analyzed and rewritten fail-closed into loops, preserving exact semantics on every input (including negative coordinates and arbitrary-precision `BigInt`):
+
+| Recursive Shape Detected | Automatic Lowering | Time & Space |
+| --- | --- | --- |
+| **1D constant-coefficient linear ($L \le 4$)** — e.g., naive `fib(n)` | Exact companion-matrix binary exponentiation | $O(L^3 \log n)$ time, $O(1)$ space (works for 100+-digit `BigInt`!) |
+| **1D general bounded-lag ($L \le 8$)** — e.g., nonlinear `f(n - 1) + f(n - 2) + n` | Rolling $L$-register `Theta` loop (`0 B` heap) | $O(n)$ time, $O(1)$ registers |
+| **$d$-D bounded-lag ($d \ge 2$)** — e.g., eager or early-equal recursive Levenshtein `lev(i, j)`, 2D/3D LCS, 4D hypergrid DP, skewed `f(i - 1, j) + f(i - 1, j + 1)` | Certified integer separating hyperplane normal $\mathbf{n}$ ($\mathbf{n} \cdot \mathbf{d}_k \ge 1$) + unimodular integer shear $U \in GL_d(\mathbb{Z})$ ($\det U = \pm 1$) $\to$ tiled $d$-D affine wavefront with $O(\text{frontier})$ ring buffer | $O(\prod N_r)$ time, $O(N^{d-1})$ frontier memory (no exponential blowup!) |
+
+### 2.2 Array-Builder Recurrences & General $d$-D Affine Wavefront Engine
+
+Recurrences written declaratively as indexed array builders (`f[i in 2..=n] = ...`, `d[i][j] = ...`) share the exact same affine wavefront machinery:
+
+- **Exact unimodular skewing & SIMD strip synthesis:** Given dependence vectors $\{\mathbf{d}_k\}$, the planner computes a minimal integer hyperplane normal $\mathbf{n}$, a verified unimodular skew pair $(U, U^{-1})$ satisfying $U \cdot U^{-1} = I_d$ and $U \mathbf{d}_k \ge 0$, and an intra-hyperplane SIMD step vector $\mathbf{v} \in \ker(\mathbf{n}) \cap \mathbb{Z}^d \setminus \{\mathbf{0}\}$ minimizing linear memory stride. Because $\mathbf{n} \cdot \mathbf{v} = 0$ while $\mathbf{n} \cdot \mathbf{d}_k \ge 1$, the $W$ cells $\mathbf{p}, \mathbf{p} + \mathbf{v}, \dots, \mathbf{p} + (W-1)\mathbf{v}$ are provably data-race-free and execute as a single SIMD strip.
+- **Quantum-gated multicore dispatch & `S0` serial collapse:** Above the calibrated work quantum ($65{,}536$ cells) on multicore targets, all tiles on the same hyperplane wave $w = \mathbf{n} \cdot \mathbf{t}$ execute in parallel across cores via `HeartbeatScheduler` with an $O(\text{frontier})$ ring buffer (`O(min(m, n))` in 2D, `O(N^2)` in 3D). Below the quantum — or whenever `--single-core` / `--no-threads` is set at $\mathbf{S}_0$ — the loop collapses directly to L1-resident serial SIMD with zero thread-pool spawn or synchronization overhead.
+
+### 2.3 General Nested-Loop Auto-Vectorization, LICM, Mod-SR, Scans & Fixpoints
+
+Beyond explicit recurrences, `zed-opt` automatically transforms general loops, folds, and fixpoints:
+
+- **Nested-loop invariant reduction hoisting & unit-stride modulo strength reduction:** In nested loops like `for i in 0..<N { for j in 0..<N { a[i] += j mod u }; a[i] += r }`, `nested_licm` proves the inner exact-integer sum independent of `i` (guarding against 0-trip `#divByZero` traps and refusing unannotated floats) and hoists it out of the outer loop — reducing $O(N^2)$ to $O(N)$! Even when the inner loop *depends* on `i` (e.g., `(i + j) mod u`), `iv_mod_sr` replaces `j mod u` with a single pre-header remainder plus a branchless wraparound counter (`next_r = rem + 1; rem' = if next_r == u { 0 } else { next_r }`), eliminating every hardware `idiv` inside the hot loop and unlocking native Cranelift `I64X2`/`I32X4` SIMD vectorization and multicore outer-loop chunking.
+- **Closed parallel/fixpoint synthesis catalog:**
+  - Associative `fold` / `><` (including canonical balanced-tree compensated `f64` sums) $\to$ $O(\log n)$-span balanced tree reduction.
+  - Finite-state loops (`state[i] = step(state[i - 1], ch[i])`, e.g., CSV/JSON lexers) $\to$ $O(\log n)$-span parallel Blelloch prefix scan over state-transition tables.
+  - Affine/semiring recurrences $\mathbf{x}_i = A_i \mathbf{x}_{i-1} + \mathbf{b}_i$ $\to$ parallel semiring matrix prefix scan ($O(\log n)$ span).
+  - Matching left/right folds (Third Homomorphism Theorem / AUX-homsynth) $\to$ synthesized parallel list homomorphism.
+  - Monotone relational `fix` $\to$ semi-naive delta fixpoints; closed-semiring graph closure $\to$ Tarjan-SCC block-triangular Bellman closure; selective + superior semirings (shortest paths, Viterbi) $\to$ $O((V + E) \log V)$ Knuth–Dijkstra best-first fixpoint; unbalanced tree folds $\to$ $O(\log^2 n)$-span rake-compress contraction; CALM-monotone subgraphs $\to$ coordination-free parallel execution; exact `int`/`rat` discrete convolutions $\to$ exact $O(n \log n)$ NTT + CRT.
+
+```zed
+// 1. Naive recursive Fibonacci -> automatically lowered to O(log n) companion-matrix squaring
+//    (exact arbitrary-precision BigInt, zero exponential recursion).
+fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };
+
+// 2. Naive recursive Levenshtein -> automatically lowered to tiled 2D affine wavefront
+//    with O(min(m, n)) frontier ring, SIMD anti-diagonal strips, and multicore tile dispatch.
+lev(i: int, j: int, a: [int], b: [int]) -> int =
+  if i <= 0 { j }
+  else if j <= 0 { i }
+  else {
+    ca = a[i - 1] else #outOfBounds -> -1;
+    cb = b[j - 1] else #outOfBounds -> -2;
+    if ca == cb { lev(i - 1, j - 1, a, b) } else {
+      d1 = lev(i - 1, j, a, b);
+      d2 = lev(i, j - 1, a, b);
+      d3 = lev(i - 1, j - 1, a, b);
+      1 + min(min(d1, d2), d3)
+    }
+  };
+
+// 3. Array-builder recurrence -> identical scalar ring (1D) or affine wavefront (d-D) lowering.
+fib_builder(n: int[0..=16384]) -> int {
+  f[i in 2..=n] = f[i - 1] + f[i - 2] with f[0] = 0, f[1] = 1;
+  f[n] else #notFound -> 0
+}
+
+// 4. Nested loop: inner invariant reduction hoisted O(N^2) -> O(N), `j mod u` strength-reduced
+//    to zero-idiv wraparound SIMD, and outer independent updates auto-vectorized/parallelized.
+nested_sum(n: int[1..=10000], u: int[1..], r: int[0..<n]) -> int {
+  a = for i in 0..<n {
+    inner = loop j {
+      initial acc = 0;
+      while j < n;
+      acc' = acc + (j mod u);
+      acc'
+    };
+    inner + r
+  };
+  a[r] else #outOfBounds -> 0
+}
+```
+
+---
+
+## 3. Polynomial $O(n \log n)$ Static Verification, Certifiable Facts, and the 9-Rung Ladder
+
+Every core domain and constraint solver in `zed-domains` runs in **provably polynomial time (targeting $O(n \log n)$)** with **zero wall-clock timeouts, zero heuristic iteration caps, and zero online NP-complete SMT**. Acceptance, rejection, and `DomainRefusal` (with concrete counterexamples and repair menus) are strictly invariant to declaration order, variable naming, and CPU speed.
+
+### 3.1 What the Checker Certifies Automatically (12 Abstract Domains)
+
+| Domain / Solver | Representation & Complexity | Certified Facts & Examples |
+| --- | --- | --- |
+| **Set-Theoretic Types** | Hash-consed canonical DNF + `CarrierMask` | Subtyping, disjointness, exhaustiveness, dead-arm pruning |
+| **Integer Intervals & `IntervalSet`** | Exact unbounded `IntInterval` + sorted disjoint interval unions | `0 <= i && i < n`, `cp is int[0..<32, 92, 127..=159]`, machine-word fit (`i64`/`u8`), zero-check elision |
+| **Congruences & Stirling Residues** | $x \equiv r \pmod m$ (`CRT`, Granger reduced product) + falling-factorial Stirling expansion | `n mod 2 == 0`, `(x^3 - x) mod 6 == 0`, `(x mod 2 == 1) => (x^2 mod 8 == 1)`, shift/mask strength reduction |
+| **Finite Sets** | Canonical sorted `FiniteSet<T>` | Atom/literal membership, `match` coverage, exhaustive `CheckedExhaustive` proofs |
+| **IEEE Float Classes** | `FloatInterval` in IEEE `totalOrder` + `may_be_nan` | `f64[finite]`, `f64[nonNaN]`, non-subnormal proofs gating hardware DAZ/FTZ instructions |
+| **Reduced Rationals** | `rat[num a..=b, den c..=d]` (`den >= 1`) | Exact positive/bounded rational proofs without rounding drift |
+| **Lengths & Cardinalities** | Integer intervals over `.len`, `::card` | Non-empty collection proofs (`xs::len >= 1`), array bounds elision |
+| **Grammar Refinements** | `Utf8String matching grammar { ... }` | Nominal grammar identity and recorded implications (e.g., `UnitText`, `Ident`) |
+| **Sparse Difference Graph (`DiffGraph`)** | $x - y \le c$, $O((V + E) \log V)$ | Array bounds `i < n`, slice ordering `lo <= hi`, negative-cycle UNSAT witnesses |
+| **UTVPI Octagons (`UtvpiSolver`)** | $\pm x \pm y \le c$, doubled-graph $O((V + E) \log V)$ | Tight integer parity ($2x \le 2k + 1 \implies x \le k$), `a + b <= 49`, exact odd-cycle detection |
+| **Acyclic / Triangular Linear** | Multi-variable linear equalities/inequalities over `int`/`rat` | Exact topological propagation; dense cyclic cores emit deterministic `CoupledDenseSystem` refusal |
+| **HC4 Nonlinear + Nelson–Oppen + WTO** | 1-pass HC4 hull revision + union-find equality sharing + 2-phase Bourdoncle WTO fixpoint | `x * x < 100` $\implies$ `int[-9..=9]`, closed-form contracting recurrences (`y' = 3*y div 4 + x`), backward preimages for `@ensure`, symbolic `@cost(O(...))` upper bounds |
+
+- **Exact Constraint Introspection (`::constraints`):** Compile-time expressions can inspect any value's checked constraint cell (`x::min`, `x::max`, `x::range`, `x::residue`, `x::minLen`, `x::maxLen`, `x::constraints.entails(...)`).
+- **Closed `@ensure` Elimination:** `@ensure` never inserts silent runtime checks; it discharges `#invalid` via store entailment, `S0` PE, parameter domains, precondition hoisting, or port parse-schema absorption — or rejects naming the exact stopping operation.
+- **Deterministic Structural Refusals:** Leaving the tractable core returns one of six named `RefusalKind` diagnostics (`NonLinearTerm`, `CoupledDenseSystem`, `ModulusOverflow`, `UnboundedSplit`, `VarOutOfBounds`, `InvalidConstraint`) with actionable repairs (intermediate bound, `@exact`, or opt-in Rung-8 `proof { }`).
+
+### 3.2 Spec-Fixed 9-Rung Verification Ladder, `zed-verify`, and Lean 4 Audit
+
+Propositions (`law`), loop invariants (`@invariant`), termination measures (`@measure`), algebraic properties, and `@equivalent` switches all flow through one deterministic 9-rung ladder over the grade lattice $\texttt{Axiom} > \texttt{CheckedExhaustive} \mid \texttt{Proved(cert)} > \texttt{Bounded} > \texttt{Obligated} > \texttt{Unknown}$ (with orthogonal `Assumed(site)` waivers):
+
+1. **Rung 1 — Exhaustive Evaluation & Parametric Naturality:** Enumerates finite/listed domains via PE; polymorphic fixed-shape laws discharge in one index-instance evaluation via parametric naturality.
+2. **Rung 2 — Tractable Domains, Polynomials, Stirling Residues & Canonical Operator Normal Forms:** Sparse polynomial/bilinear reasoning (proving `y * w + x < h * w`), factor-preserving equality (`(1+x)^4096 == (1+x)^2048 * (1+x)^2048` without expanding), Stirling congruences, lattice/tropical/GF(2)-ANF/coprime-exponent normal forms, bounded one-unfolding, and one round of proved-law instantiation.
+3. **Rung 3 — Weakly Term-Acyclic AC E-Graph:** Saturates under the 28-law catalog and proved non-growing laws with flattened sorted AC multisets (zero step limits, guaranteed termination).
+4. **Rung 4 — Automatic Induction:** Structural induction on recursive types, Park fixpoint induction on `fix`, Hoare loop induction on `@invariant`, functional induction along `@measure` descent, and automatic monoid accumulator generalization.
+5. **Rung 5 — Ordered Decision-List Bypass ($O(n \log n)$) & Non-Explosive Case Split:** Splits only when branch-join precision is lost; halts before exponential blowup, handing open splits to explicit `#cases`.
+6. **Rung 6 — Explicit Bounded Model Checking:** Runs only on user-written finite bounds (never hidden cutoffs).
+7. **Rung 7 — Content-Addressed Property Testing:** Deterministically seeded by BLAKE3 hash with $O(n \log n)$ halving shrinkers (below proof grade; never licenses optimizations).
+8. **Rung 8 — LCF `Proof` Kernel, Reflection (`#reflect`), & `--replay-only` `zed.proof`:** Checks 10-constructor `Proof` terms (`#eval`, `#domain(LinearCert)`, `#rewrite`, `#chain`, `#cases`, `#induction`, `#use`, `#implies`, `#reflect`, `#assume`), LCF tactics (`using`, `byInduction`, `byStrongInduction`, `bySimp`, `byCases`), and user `@decides(Theory)` reflected normalizers. Non-trivial witnesses serialize into BLAKE3-pinned `zed.proof` files; imported packages and `--replay-only` builds verify strictly by cold replay with all proof search disabled.
+9. **Rung 9 — Auditable Waivers (`@assume`):** Recorded alongside achieved grade; rejected under `zedc build --strict` and always overridden by any refutation.
+
+**Sealed Trusted Computing Base (`zed-verify` + Lean 4):** `zed-verify` sits isolated at Layer 3 with **zero dependency** on `zed-domains`, `zed-check`, `zed-opt`, `zed-stage`, or `zed-codegen`. It independently replays 3-opcode Farkas / Gomory–Chvátal `LinearCert`s (`Premise`, `NegatedGoal`, `Combine`), exact-integer `BilinearCert`s, `FPTaylor` error-bound proofs, 10-constructor `Proof`s, and ZIR BLAKE3 hash chains in $O(|\text{cert}|)$ time. Its core replay rules and `MOp` machine-code verifier are formally machine-checked in Lean 4 (`verify/lean/ZedVerify.lean`, `317` theorems, `147` `#print axioms` guards, `0` `sorry`, `lean --trust=0 -DwarningAsError=true`).
+
+**Three Monotonic Build Tiers (`zedc build`, `--strict`, `--total`) & TLA+ State-Machine Checking:**
+- `--strict` rejects unproven `#bug` sites, `@assume` waivers, non-isolated foreign libraries, and unbounded memory values; `--total` additionally requires termination proofs on every loop/recursion.
+- Generation loops directly model TLA+ state machines (`initial` = `Init`, primed `x'` = `Next`, `::frames` = behavior trace, `@invariant(p)` = $\square P$, monotone `fix` = explicit-state model checking with first-class replayable counterexample traces).
+- `@cost(#required);` mandates checked `@cost(O(...))` bounds on every function in a unit (used across every file of the self-hosted compiler), requiring an explicit `reason:` whenever complexity exceeds $O(n \log n)$.
+
+```zed
+@cost(#required);
+
+// Proved automatically by Rung 2 (Stirling falling-factorial residue test)
+law cube_mod_six(x: int) = (x * x * x - x) mod 6 == 0;
+
+// Proved automatically by Rung 2 (bilinear premise product)
+law stride_in_bounds(y: int[0..], x: int[0..], h: int[1..], w: int[1..]) =
+  (y < h && x < w).implies(y * w + x < h * w);
+
+// Checked @cost upper bound + Hoare loop @invariant (Rung 4) + time-travel ::frames
+@cost(O(xs::len))
+sum_nonneg(xs: [int[0..]]) -> int[0..] {
+  run = loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    @invariant(acc >= 0);
+    v = xs[i] else #outOfBounds -> 0;
+    .acc' = acc + v;
+  };
+  run.acc'
+}
+```
+
+---
+
+## 4. Set-Theoretic Type System, Inference, Morphisms, and Surface Ergonomics
+
+### 4.1 Kinded Semantic Subtyping & Disjoint Carriers
+
+Types denote sets of values partitioned across pairwise-disjoint carriers (`()`, `bool`, `int`, `rat`, distinct float formats, `Utf8String`/`Bytes`, `#_` atoms, tuples `(..)`, open structural records `{..}`, arrays `[T]`, sets `Set(T)`, and general morphisms `L .. U -> V`). Subtyping is strictly semantic:
+
+$$S <: T \iff \text{is\_empty}(S \mathbin{\&} !T)$$
+
+- **Full Boolean type connectives:** Unions (`A | B`), intersections (`A & B`), kind-local complements (`int & !0`), and differences (`T \ #notFound`).
+- **Bracket & predicate refinements:** Transparent refinements (`(x: int where x >= 0 && x < 10)`) are identical to `int[0..<10]`; multi-interval integer unions (`int[0..<32, 92, 127..=159]`) coalesce eagerly into canonical `IntervalSet`s tested via `x is T` or `x in s` (lowered across 5 native tiers down to branchless bitmasks).
+- **Spare-value atom packing:** A union of a bounded integer domain and failure/tag atoms (`int[0..<100] | #unknown | #bad`) packs tag atoms into unused bit patterns with zero separate tag word (fitting in a single `u8`).
+- **Regular contractive recursive types (`mu`) with automatic `.fold`/`.map`:** Value-position recursive unions automatically gain structurally terminating `.fold(alg)` catamorphisms and `.map(Param: f)` functors that deforest intermediate trees.
+- **No `enum` keyword:** Named atom unions (`type Color = #red | #green | #blue;`) mark family atoms as data (distinct from inline loose failure atoms like `int | #notFound`), providing `Color::values`, `with order(#declared)`, string round-tripping (`Utf8String(c)` / `Color(s)`), and exact exhaustive `match`.
+
+### 4.2 Unified Two-Bound Morphisms & Bijective Maps (`<->`)
+
+One single variance law governs functions, arrays, tensors, strings, maps, sets, and records:
+
+$$(L_1 .. U_1 \to V_1) <: (L_2 .. U_2 \to V_2) \iff L_2 <: L_1 \;\land\; U_1 <: U_2 \;\land\; V_1 <: V_2$$
+
+- **Guarantee `L` vs. Permission `U`:** Callable functions `(P) -> R` carry open permission `U = _` (classical contravariant parameter / covariant return subtyping); observable data morphisms `L .. U -> V` bound `U` so `::domain`, `::card`, and `.inv` remain exact. Indexing `m[k]` is total (`V`, zero runtime check) when `k <: L`, a compile error when `k` is disjoint from `U`, `V | #outOfBounds` on contiguous intervals (`[T]`, `Utf8String`), and `V | #notFound` otherwise.
+- **Application $\equiv$ indexing:** Because `U <: _`, any exact array or map passes directly wherever a callable function is expected.
+- **Declarative remapping & named-axis joins:** Multi-level morphisms support `as ... into ...` remapping, `><` reductions, named-level slicing `m[region: "west"]`, and automatic joins on shared level names (`&&` inner, `||` outer, `&& ?` left, `&& !` anti-join).
+- **First-class bijective maps (`K <-> V`, `K <->? V`, `m.inv`):** Declares invertible mappings (ideal for wire/enum code tables) enforcing bijectivity at compile time on static displays (`CheckedExhaustive`) and dynamically on `<->?` fallible construction. Both key and value indices are co-indexed and updated synchronously on every mutation; `m.inv` returns the cached/co-indexed inverse in $O(1)$ without rebuilding, and creating a bijective map whose `.inv` is never used emits a compiler warning (`W_BIMAP_INV_UNUSED`) suggesting a standard `->` map instead.
+
+### 4.3 Bidirectional Inference, `DotAssign` Blocks, Single-Definition `acc'`, and Syntax Highlights
+
+- **Exact literal singletons & path-sensitive narrowing:** Literals infer singleton domains (`x = 42` $\to$ `int[42..=42]`), collapsing at explicit ascriptions and widening at loop heads and unannotated module exports. `if`, `match`, `is`, `else #atom ->`, `&&`, `||`, and compound guards narrow both types and relational intervals automatically. Typed holes (`?`) print expected types and matching in-scope bindings (`zedc query --holes --json`).
+- **Default-local `DotAssign` blocks (Four Block Forms):** Inside `{ ... }`, bare `x = e;` is always block-local; leading `.x = e;` exposes a structural record field (Form 2 `{ .a = 1; .b = 2; }` $\to$ `{ a: int, b: int }`, Form 3 bare tail expression returns a value). `local` is used only on unit-private top-level declarations and private struct fields.
+- **Single-origin loop generations (`acc` vs. `acc'`):** Inside a loop body, `acc` *always* means the value entering the current iteration, and `acc'` *always* means the updated value for the next iteration (DAG-scheduled after `acc' = ...` computes). Ending a Form 3 loop with `acc'` returns the final updated value (while ending with `acc` returns the penultimate value); Form 2 loops may also dot-expose `.acc'` and read `loop { ... }.acc'` on exit.
+- **Uniform syntax without surprises:** Zero implicit numeric conversions, zero null, zero exceptions (explicit `else #atom -> fallback`; bare `else` is a syntax error), UFCS (`x.f(a)`), named & default parameters, partial currying via `...`, infix calls via `~name~` (zero custom precedence tables), explicitly parenthesized operator patterns `(0..=9)` / `(-1 | 10)`, and parallel short-circuiting booleans `&&&` / `|||` that evaluate siblings concurrently and cancel the loser as soon as a short-circuit value arrives.
+
+```zed
+// Coalesced IntervalSet type test (lowered to branchless bitmask / range check)
+type EscapeCp = int[0..<32, 92, 127..=159, 8234..=8238];
+needs_escape(cp: int) -> bool = cp is EscapeCp;
+
+// Named atom family + exact bijective map (`<->`) with co-indexed `.inv`
+type JoinKind = #inner | #left | #right | #outer;
+JOIN_CODE: JoinKind <-> int = { #inner <-> 0, #left <-> 1, #right <-> 2, #outer <-> 3 };
+decode_join(code: int) -> JoinKind | #notFound = JOIN_CODE.inv[code];
+
+// Default-local DotAssign block + Form 2 record + single-origin `acc'` loop
+summarize(xs: [int]) {
+  total = loop i {
+    initial acc = 0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    acc' = acc + v;
+    acc'                // DAG-scheduled after `acc' = acc + v` (final updated sum)
+  };
+  .last = loop i {
+    initial acc = 0;
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    .acc' = acc + v;
+  }.acc';               // equivalent Form 2 dot-exposed exit projection
+  .count = xs.len;
+  .sum = total;
+}
+
+// Declarative multi-level remap & named-axis sort (descending count, then word)
+word_lines(words: [Utf8String]) -> [Utf8String] {
+  counts = words.group(w -> w.lower).count;
+  (counts as (w -> n) into (desc n -> w -> "${w}: ${n}")).orderedValues
+}
+```
+
+---
+
+## 5. Facets, Algebraic Theories (Traits), Information-Flow Taints, `mustConsume`, and `@cryptosafe`
+
+### 5.1 One Unified `Facet(E, V)` Algebra (`@` and `with`)
+
+Physical units, information-flow taints, numerical precision, collection ordering, tensor layouts, algebraic laws, cost bounds, and linear resource tracking are all instances of **one compile-time `Facet(E, V)` / `Lattice(E)` mechanism** (`25` prelude facets + `36` language-defined facts, plus user-defined total facets). `@name(args)` (prefix) and `with name(args)` (postfix) are two spellings of the exact same attachment; `x::name` reads metadata facts without invoking functions, while `x.name` accesses fields or calls functions (UFCS).
+
+- **Three power-bounded kinds:** `#semantic` (participates in typing and — except `order` — equality: `units`, `taint`, `inexact`, `precision`, `order`, `mustConsume`), `#evidence` (carries a `holds: (E, V) -> bool` concretization whose soundness laws must reach proof grade: `associative`, `commutative`, `idempotent`, `injective`, custom user `parity`), and `#hint` (never alters semantics or equality: `layout`, `names`, `cost`, `@target`).
+- **Dead-branch exclusion & strict removal (`without`):** No facet, taint, precision downgrade, or capability requirement from a `GuardSelect`-pruned dead branch ever leaks out. Only `units`, `names`, and `order` allow explicit `without name(args)` (requiring the exact current fact to match); `taint`, `inexact`, `precision`, and `mustConsume` can never be silently stripped.
+
+### 5.2 Algebraic Theories (Traits Without Global Coherence Hazards)
+
+Zed has no global type-class instance table or orphan-rule diamond problems:
+- A **theory** is a structural `interface` carrying `law` members (e.g., `Semigroup(T)`, `Monoid(T)`, `CommRing(T)`, `Field(T)`, `OrderedMap(K, V)`) and optional `@erased` specification predicates.
+- **Models are ordinary values** passed explicitly as arguments; law obligations discharge at proof grade when ascribed. Inside a function holding a theory parameter over `T`, `+`/`*`/`/`/`0`/`1` elaborate automatically to the theory's operations (rejecting `/` unless `mul` is commutative, and rejecting `Field` models over `f64` or junk totalizations like `inv(0) = 0`).
+- **Interface-pinned proof caching:** Caller proofs in `zed.proof` key against the **interface/theory content address**, never the concrete provider implementation — swapping `LinearMap` $\leftrightarrow$ `PamMap` reuses every caller's proofs instantaneously.
+
+### 5.3 Information-Flow Taint, Capabilities, and Linear `mustConsume`
+
+- **Total RVSDG taint noninterference (`#clean < #untrusted`, plus custom `#pii`, `#secret`):** Because control flow is data-flow selection in RVSDG, implicit flows require no program-counter hack. Every operation joins taints from all operands, `if`/`match` selectors, lookup keys, collection **domain taints** (`where`/`group`/`::len`/`::card`), and failure atoms. Security-sensitive sinks (SQL text, templates, regexes, `spawn` paths — which never invoke a shell) require `Utf8String with taint(#clean)`. Only auditable `@sanitizer` functions may lower taint; taint erases to `0 B` at runtime.
+- **Structural capabilities & zero ambient authority:** Ports (`MainArgs`, `Files`, `Net`, `Clock`, `Process`) cannot be reached by bare global names; every live (post-PE-pruned) call graph is checked statically against importer `grants` in `zed.manifest`.
+- **Linear `mustConsume` without borrow-checker sigils:** Attaching `with mustConsume(by: [commit, rollback], else: "commit or rollback tx")` enforces statically that every value is consumed exactly once by an explicit consumer transition (supporting fallible transitions and `onAbort` cleanup) without introducing lifetime annotations or mutable borrow syntax.
+
+### 5.4 `@cryptosafe(#secret)`: End-to-End Constant-Time Execution & Return Wiping
+
+`@cryptosafe(#secret)` verifies context-sensitively across all transitive callees that branches, memory addresses/allocation sizes, non-DIT instruction operands, and traps/port calls are **100% independent of secrets**:
+
+- **Three automatic branch-free rewrites:** (1) `ctselect` side-by-side selection on secret `if`/`match` (with branch-free failure-flag propagation), (2) full-scan comparisons/lookups/booleans (no early exit or hash shortcuts), and (3) public-bound padded loops for secret `break;`/`until` stops.
+- **Rejected leakage vectors:** Secret-indexed array/map lookups, secret-sized allocations, variable-width UTF-8/UTF-16 secret strings, non-constant `div`/`mod`, floats, `rat`, and `int` outside 128 bits are rejected statically with exact constant-time repairs (explicit scan or `ctDivRem`; fixed-layout binary grammars over full-width integers are permitted).
+- **Backend preservation, DIT hardware, & return wiping:** Secret bits persist through every ZIR pass (re-verified after each pass), lowering to GPR `cmov`/`csel` (`select_spectre_guard`), `i8x16` `bitselect`, and constant-time Barrett/GM division. A post-emit machine-code verifier audits the final instructions, AArch64 enables `PSTATE.DIT` (x86-64 probes Intel `DOIT`), and every secret register, stack slot, and heap buffer is automatically wiped on return.
+
+```zed
+// Taint noninterference + auditable @sanitizer + structural capability ports
+@sanitizer
+escape_sql_ident(raw: Utf8String with taint(#untrusted)) -> Utf8String with taint(#clean) =
+  raw.filter(c -> c.isAsciiAlnum || c == char32("_"));
+
+// Linear mustConsume resource protocol (zero move/lifetime sigils)
+type OpenTx = TxHandle with mustConsume(by: [commit, rollback], else: "commit or rollback tx");
+
+// End-to-end constant-time comparison with automatic ctselect & return wiping
+@cryptosafe(#secret)
+ct_mac_equal(expected: Bytes with taint(#secret), actual: Bytes) -> bool =
+  expected == actual;  // lowered automatically to constant-time full scan + register/stack wipe
+```
+
+---
+
+## 6. Exact Numerics, 15 GPU/CPU Float Formats, Physical Units, and Symbolic/AD Calculus
+
+### 6.1 Exact vs. Strict IEEE 754, Precision Lattice, `@approx`, `Fixed`, and `Quant`
+
+- **Unbounded `int` (with exact kept powers $s \cdot \prod q_i^{e_i}$) & exact `rat`:** Machine widths (`i8`–`i128`, `u8`–`u128`) are ordinary domain aliases (`u8 = int[0..=255]`). Exact kept-power arithmetic computes products, quotients, and huge powers (`2^10000`) in linear time over coprime bases with decidable exact ordering and single-rounded float conversion. Euclidean `div`/`mod` guarantees $0 \le x \bmod m < m$ with static $m \ge 1$ enforcement.
+- **Strict IEEE 754-2019 default (zero `-ffast-math`):** Bit-identical across `#cpu`, `#wasm`, `#gpu`, and `#mcu` including subnormals and canonical quiet NaN. `int(x)` on a float/rat is a *domain proof* requiring proven integrality; explicit rounding defaults to IEEE ties-to-even (`round`, `floor`, `ceil`, `trunc`, `awayFromZero`, `ties: #away`), decimal-place rounding `places: k` works on `int`/`rat` and rejects binary floats, and `allocate(total, weights, places: k)` performs exact largest-remainder conservation.
+- **Precision-contamination lattice (`#exact < #ieee < #approx < #quantized`):** Tracks rounding provenance (recognizing exact integer/power-of-2/Sterbenz operations), warns on `==` or map keys over `inexact()` floats, and lets APIs require `with inexact(false)` or `with precision(#ieee)`.
+- **Lexical `@approx` + `FPTaylor` verification:** `@approx(relErr: e)` / `@approx(absErr: e)` unlocks hardware `RSQRTPS`/`rcp.approx` + Newton steps, range-reduced Remez minimax polynomials, 256-entry SIMD activation LUTs, CORDIC, or auto-integerization (`prefer: #fixed` $\to$ `Fixed(intBits:, fracBits:)`). Every compound budget is statically proved inside `zed-verify` using first-order symbolic Taylor sensitivity bounds (`FPTaylor`), refusing with a concrete worst-case witness if exceeded.
+- **Complete 15-format GPU/CPU float & sub-byte integer spectrum:**
+  - **15 float formats:** `f128`, `f64`, `f32`, `tf32`, `f16`, `bf16`, `f8e5m2`, `f8e5m2fnuz`, `f8e4m3`, `f8e4m3fn`, `f8e4m3fnuz`, `f6e3m2`, `f6e2m3`, `f4e2m1`, plus `e8m0` OCP MX v1.0 shared block scales.
+  - **Fixed/sub-byte integers & ternary:** `i1..=i128`, `u1..=u128`, balanced ternary `t1_58`, and explicit `Quant(elem:, scale:)` block/channel descriptors — all backed by deterministic CPU and GPU emulation fallbacks whenever native ISA instructions are absent, plus strict DAZ/FTZ subnormal guards and hardware-verified **Ozaki II** `fp64` emulation (up to 83× on NVIDIA Blackwell `sm_103`, automatically blocking reduced-accumulator Hopper `wgmma` FP8 units).
+- **Four Hurwitz normed division algebras & N-D tensors:** `T` ($\mathbb{R}$), `complex(T)` ($\mathbb{C}$), `quat(T)` ($\mathbb{H}$), `oct(T)` ($\mathbb{O}$) with exact carrier laws (forbidding `/` on `quat`/`oct`; `cross` strictly in 3D and 7D), generalized $k$-level tensors `[T; d1, ..., dk]`, per-axis level units, and hierarchical `layout(...)` + GF(2) `swizzle(...)` `#hint` combinators (`coalesce`, `compose`, `zippedDivide`, `tile`, `distribute`, `isAffine`).
+
+### 6.2 Physical Units (Zero Runtime Cost)
+
+Physical units form a finite-dimensional vector space over $\mathbb{Q}$ (`units("kg m/s^2")`, rational powers `m^(3/2)`, 948 collision-free SI/IEC/information spellings with full Unicode & ASCII parity, completely erased at $\mathbf{S}_0$):
+
+- **Quantity kinds:** Distinguish dimensionally identical concepts (`N m #torque` vs `J`, `Gy` absorbed dose vs `Sv` dose equivalent, `Bq` vs `Hz`).
+- **Affine point units:** `°C` (offset $273.15\text{ K}$) obeys exact affine algebra — `°C - °C` yields `K`, `°C + K` yields `°C`, while `°C + °C`, `2 * °C`, and `°C > K` are compile errors.
+- **Exact cross-unit comparisons & logarithmic units:** `7 with units("bit") < 1 with units("B")` compares exact scaled values without lossy rounding (using error-free FMA transforms on floats). `log(x)`/`log2(x)`/`log10(x)` carry invariant logarithmic units (`log(m) + log(s) -> log(m s)`, `exp(log(m)) -> m`).
+- **$O(d \log d)$ shortest-form printing:** Diagnostics print canonical base form paired with the shortest single-alias form (`kg m^2/s^2 (J)`, `8388608 B (8 MiB)`).
+
+### 6.3 First-Class Symbolic Algebra & Automatic Differentiation over `::zir`
+
+Any pure lambda's hash-consed IR (`((x: f64) -> ...)::zir`) is directly transformable by proof-checked symbolic and AD operators, with **functorial dimensional-unit propagation** across every derivative, gradient, integral, JVP, VJP, and HVP:
+
+- **Symbolic CAS:** `derivative` / `diff`, `simplify` (respecting binder domains as assumptions; floats require explicit `laws: #reals`), `expand`, `collect`, self-certified `integral` (with Risch `#notElementary` / `#notInCarrier` diagnostics), and Boolean/bit-word `nnf`, `anf`, `dnf`, `cnf`, `minimize` (Espresso), `sat`, `valid`, `equivalent`, `modelCount`.
+- **Automatic differentiation:** `jvp` (forward mode), `vjp` (reverse mode via `jvp` $\to$ PE unzip $\to$ linear transpose, using linear tape or **Revolve binomial checkpointing**), `gradient`, and $O(\text{work}(f))$ forward-over-reverse `hvp`. At non-differentiable kinks/ties (`abs`, `min`, `max`), derivatives fail cleanly with `#notDifferentiable(at: site)`.
+
+```zed
+// Affine point unit algebra + exact cross-unit comparison
+dt: f64 with units("K") = (25.0 with units("degC")) - (20.0 with units("degC"));  // 5.0 K
+fits: bool = (7 with units("bit")) < (1 with units("B"));                         // true (exact!)
+
+// Symbolic calculus & AD with automatic functorial SI unit propagation (erased at S0!)
+pos(t: f64 with units("s")) -> f64 with units("m") =
+  0.5 * (9.81 with units("m s^-2")) * t * t;
+
+vel = derivative(pos);              // inferred: (f64 with units("s")) -> f64 with units("m s^-1")
+acc = derivative(vel);              // inferred: (f64 with units("s")) -> f64 with units("m s^-2")
+v3 = vel(3000.0 with units("ms"));  // lossless rescaling ms -> s; evaluates to 29.43 m s^-1
+
+// Reverse-mode VJP, gradient, and O(work) Hessian-vector product
+energy(x: f64 with units("m"), t: f64 with units("s")) -> f64 with units("J") =
+  (10.0 with units("N")) * x + (5.0 with units("W")) * t;
+
+// Heterogeneous per-axis unit tuple: (f64 with units("N"), f64 with units("W"))
+force_and_power = gradient(energy);
+```
+
+---
+
+## 7. Algebraic Property Tracking on Morphisms
+
+Zed tracks algebraic properties **per function arrow** (carrier-aware: `+` is associative on `int`/`rat` and refuted on `f64`; `*` is associative on `quat` and non-associative on `oct`) — **automatically and demand-driven** without requiring manual `@associative` annotations:
+
+| Tracked Properties | Automatic Derivation & Checking | Compiler Optimization Unlocked |
+| --- | --- | --- |
+| `associative`, `commutative`, `idempotent`, `identity(e)`, `zero(z)`, `selective` | Rung 2 canonical normal forms (lattice, tropical, GF(2) ANF, Stirling mod-poly), selection rule, carrier transport, $O(N^2)$ clique check, $O(N^2 \log N)$ Light's test w/ Hopcroft refinement | Parallel tree reduction (`><`), unordered combine-as-arrives (`commutative`), deduplication (`idempotent`), empty-collection fold identity, zero short-circuiting (disabled on `#secret`), Knuth–Dijkstra (`selective` + superior) |
+| `injective`, `surjective`, `inverse(g)` | Strict tonicity (`↑s`/`↓s`) $\implies$ `injective`, witness-catalog bijections, exhaustive display verification | Collision-free remaps & reindexing (`as ... into ...`), bijective `<->` / `.inv`, compiler-chosen AoS$\leftrightarrow$SoA / tiled / swizzled layout remapping |
+| `monotone(↑s \| ↑ \| const \| ↓ \| ↓s)`, `inflationary` | Structural interval/sign analysis over total arrows | Semi-naive delta `fix`, CALM coordination-free parallel cones, backward preimage bisection, sorted-order preservation through remaps |
+| `leftDistributesOver`, `rightDistributesOver` | Algebraic normalizers + proved laws | Semiring matrix prefix scans, Tarjan-SCC Bellman closure, bilinear contraction factorization |
+| `reflexive`, `symmetric`, `transitive`, `total` | Order/equivalence law discharge | Deterministic sorting, canonical set/map keys, `match` decision lists |
+| `idempotentWrite` (`@idempotentWrite`) | Checked effect/port facet | Safely gates `retry`, `repeat`, and `hedge` resilience combinators on ports (rejecting non-idempotent retries with `E_EOP_NON_IDEMPOTENT_COMBINATOR`) |
+
+**Strict Soundness Split:** Only proof-grade evidence (`Axiom`, `CheckedExhaustive`, `Proved(cert)`) licenses typing conclusions (such as collision elimination) and dynamic scheduling freedoms; property tests (`Bounded`/`Obligated`) never license optimizations, and `@assume` is rejected under `--strict`.
+
+---
+
+## 8. Proof-Carrying Lowering Optimizations & Runtime Architecture
+
+### 8.1 Middle-End & Proof-Carrying Rewrites (`zed-opt` + `zed-verify`)
+
+- **28-Law Core Algebraic Catalog & Two-Tier E-Graph:** An $O(V + E)$ linear canonicalizer handles constant folding, dead-node pruning, and identities; hot numerical/query/AD regions enter bounded equality saturation using **flattened sorted $O(m \log m)$ AC multisets** (preventing Catalan exponential blowup), sparse ring/polynomial normal forms, **Schwartz–Zippel $O(n)$ rapid refutation**, and DAG-aware bottom-up cost extraction. Every rewrite emits a `RewriteCertificate` checked by `zed-verify`.
+- **Weld Loop/Builder Fusion & Coroutine Flattening:** Multi-stage `map`/`filter`/`flatMap`/`group`/`fold` pipelines fuse into zero-intermediate-allocation `Appender`, `Merger`, `DictMerger`, and `VecMerger` loops with horizontal multi-consumer fusion; lazy generators flatten into register-carried `Theta` state machines.
+- **ML Compiler-Pushdown:** Pure-Zed quantized GEMM (`quant_gemm_fuse`), online Flash softmax (`online_reduce_fuse`), `vmap` batch lifting (`vmap_batch_lift`), and `RC == 1` in-place buffer reuse live inside the compiler rather than hand-written C++/CUDA kernels — keeping Zed's pure-Zed `llama`, `torch`, and `jax` libraries (`zed/lib/ml/`) lightweight and deterministic.
+- **Finite-closure defunctionalization & F1–F3 finger-tree rope rewrites:** Known-set indirect `Apply` calls lower to direct `Gamma` branches (unlocking inlining and fusion); UTF-8/16/32 ropes elide proven boundary checks (F1), seek across all three encodings in $O(\log n)$ (F2), and fuse chained slices without headers (F3).
+
+### 8.2 Native C-Parity Lowering & Memory/Parallel Runtime
+
+- **True SSA & Dual-Strategy Lowering:** Zero artificial stack allocas; **Speed** builds monomorphize & fuse, while **Fast/Size/LSP** builds emit one layout-polymorphic witness-table body sharing the **exact same unboxed concrete layout** (zero boxing thunks across boundaries; verified `Unspecialized == Specialized`).
+- **Low-level native performance passes:**
+  - $O(1)$-stack tail calls & contification (`Theta` back-edges / `return_call`).
+  - 5-tier `IntervalSet` lowering (bitmask, range check, small-branch, LUT, binary search).
+  - 24-byte `NichedPairNode` + 56-byte `Tuple2Slab` recycling, inline `SmallString`/`SmallBytes` ($\le 23$ B, `0` heap allocs), multi-state `for`-loop aggregate unpacking, and flat-record direct field loads.
+  - Loop-invariant positive `FastDiv` multiply-shift hoisting, EVL predicated-tail SIMD, 3-region boundary-unswitched tiling (100% branchless interiors), single-branch unsigned bounds checks (`UInt(idx) < UInt(len)` — never disabled by flags), and Z3-verified `MOp` ISA superoptimization peepholes.
+  - `--debug` location-preserving rewrite filter keeping DWARF 5 line, task (`zed_debug_task`), and keypath (`zed_debug_keypath`) provenance intact.
+- **Pause-Free Perceus RC, Share Analysis, Heartbeat Parallelism, & DBSP:**
+  - Exact reference counting with `RC == 1` in-place mutation and residual-shell reuse (`live_objects() == 0` verified across every test).
+  - Static `SharePlan` separates thread-local objects (non-atomic RC) from cross-thread shared objects (atomic RC promoted strictly at parallel boundaries).
+  - `HeartbeatScheduler` work-stealing above calibrated work quanta + speculative `&&&`/`|||` cancellation + bit-identical `1-core == N-core` results.
+  - First-class `@memoized` / DBSP incremental Z-set queries with dirty-cone early cutoff and deterministic port replay logs.
+
+---
+
+## 9. Supported Backends, ISAs, Hardware Accelerators, and 7 Compilation Targets
+
+### 9.1 Four Compiler Backends & 7 Zero-External-SDK Release Targets
+
+| Backend | Architecture & Role |
+| --- | --- |
+| **Pure-Zed Self-Hosted (`zed/backend/`, 201 modules)** | 100% pure Zed SSA with block parameters, Wimmer–Franz $O(N \log N)$ linear-scan regalloc + coalescing, list scheduler, `MOp` post-emit verifier, and **built-in ELF64, Mach-O 64 (chained fixups + ad-hoc `LC_CODE_SIGNATURE`), PE32+/COFF (`IAT`/SEH), and Wasm32 linkers** — cross-compiling all 7 release targets from any host with zero external SDKs. |
+| **Cranelift SSA (`zed-codegen`)** | Bootstrap native JIT (`zedc run`/`test`) & AOT ELF/object emission with `ld.lld`/`mold`/system linker + sealed symbol boundary (`< 1 MB` stripped binaries, zero compiler symbols). |
+| **WAMI Direct Wasm (`zed-codegen/wasm`, `zed/backend/wasm_full`)** | Lowers structured RVSDG `Gamma`/`Theta` straight to structured Wasm `if`/`block`/`loop` with zero Relooper/Stackifier overhead (`wasm32-wasip1`, WasmGC, SIMD128). |
+| **MLIR / LLVM Optimizing & GPU Path (`zed-codegen/{mlir,gpu}`, `zed/backend/{mlir_llvm,gpu_full}`)** | Lowers Mid/Low ZIR through `arith`/`scf`/`linalg`/`vector`/`gpu`/`llvm` dialects to CUDA PTX, validated Vulkan SPIR-V, and LLVM HPC vectorization + cross-language `.bc` inlining. |
+
+**7 Self-Hosted Cross-Compilation Release Triples:** `x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, and `wasm32-wasi` (`wasm32-wasip1`), backed by OS-specific pure-Zed capability/ABI modules in `zed/lib/arch/{linux,macos,windows,wasi,ffi_bridge}.zed` (`openat2` / `F_GETPATH` / `CreateFileW` confinement, `epoll`/`kqueue`/Winsock2, `perf_event_open`/`proc_pid_rusage`, Win64 shadow space & SEH, Apple Silicon `x18` & `MAP_JIT`).
+
+### 9.2 Supported CPU ISAs, SIMD Tiers, & GPU Architectures
+
+Zed supports `--cpu-tiers` multi-versioning and `@intrinsic("...")` / `@equivalent if target::has_intrinsic(...)` dispatch where pure-Zed bodies remain the normative executable specification:
+
+- **x86-64:** Baseline, SSSE3/SSE4.2, AVX2 + FMA, BMI1/BMI2 (`ANDN`/`BLSI`/`BLSR`/`BZHI`/`RORX`/`PDEP`/`PEXT`/`MULX`), AVX-512 (with decoupled `AVX512VL` vs. 512-bit ZMM gating), VNNI (`VPDPBUSD`), `PSHUFB`/`VPERMB` quantized LUTs, AVX10.2 (`VMINMAXPS`, subnormal-guarded `BF16`), AMX, SHA, and Intel DOIT constant-time audit.
+- **ARM64 / AArch64 (Linux, Apple Silicon, Windows ARM64):** NEON, `SDOT`/`SMMLA`/`BFMMLA`, `TBL`/`LUTI2`/`LUTI4` quantized LUTs, SVE, SME2, and hardware `PSTATE.DIT` activation.
+- **RISC-V:** RV64GC + RVV (EVL predicated tails) in Cranelift/spec; RV32IMAC in planned `#mcu`.
+- **WebAssembly:** Wasm32 / Wasm64, WASI Preview 1/2 capability ports, WasmGC, and SIMD128 (`i8x16.swizzle` / `i32x4.dot` for `i4`/`t1_58` LUTs).
+- **GPUs & Accelerators:** CUDA PTX (NVIDIA Hopper `sm_90`, Blackwell `sm_100`/`103`/`120`), Vulkan & WebGPU SPIR-V, AMD ROCm/AMDGPU (CDNA3/CDNA4/RDNA4), and Apple Metal — featuring NESL/Futhark multi-versioned segmented flattening, recursion-free level-sorted device tree folds, target-ABI `DeviceTypeEncoder`, vendor-abstracted asynchronous `PipelineBackend` (`mbarrier` / atomic rings / threadgroup barriers), and **DLPack v1.0** zero-copy tensor interop.
+
+### 9.3 The Seven Surface Compilation Targets & Fail-Closed Contract
+
+Every backend declares an **exhaustive, wildcard-free 12-variant `TargetProfile` / `TargetHooks` manifest**; unsupported features or targets never silently fall back to `#cpu` and instead emit structured `TargetBlocker` diagnostics:
+
+| Target | Status | Highlights |
+| --- | --- | --- |
+| **`#cpu` (`cpu`)** | Active | Multicore `x86_64` / `aarch64` / `riscv64`, Linux/macOS/Windows, SIMD + Heartbeat work-stealing, `< 1 MB` stripped binaries |
+| **`#wasm` (`wasm`)** | Active | Direct structured WAMI lowering, WASI capability ports, standalone browser playground bundles, SIMD128 |
+| **`#gpu` (`gpu`)** | Active | CUDA PTX + validated Vulkan SPIR-V, segmented flattening, Ozaki II `fp64` emulation, DLPack v1.0 |
+| **`#c_library` (`c-library`)** | Active | Symmetric `--c-library` export with C11/C++11 `_Static_assert` headers, sealed local-symbol object boundary, optional Landlock/seccomp isolated `@foreign` child workers |
+| **`#cluster`** | Planned (fail-closed) | Naiad/DBSP partitioned workers, CALM barrier placement, 2-phase content-addressed BLAKE3 ZIR shipping, Auto-RPC schema handshakes |
+| **`#mcu`** | Planned (fail-closed) | Cortex-M / RV32IMAC / Xtensa, `--total` + `@preallocated` + `@stack(bytes:)`, FPU-less `Fixed(m, n)` + shift-add CORDIC |
+| **`#hdl`** | Planned (fail-closed) | `--total` + static-shape subset, backward bit-width propagation, Bluespec guarded atomic rules, SDF FIFOs $\to$ SystemVerilog / FIRRTL |
+
+---
+
+## 10. Tooling, Self-Hosting, and Verification Ergonomics
+
+- **Permanent 4-Way Differential Oracle:** Every language feature and optimization is cross-checked bit-for-bit across `zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF (< 1 MB, 0 compiler symbols, live_objects() == 0)`.
+- **Hermetic Self-Hosting Fixpoint:** The pure-Zed compiler (`zed/selfhost/`, `zed/backend/`) bootstraps to a byte-identical `stage1 -> stage2 == stage3` fixpoint (see [Bootstrapping](Bootstrapping.md)).
+- **Content-Addressed Caching & Fast Dev Loop:** α-invariant BLAKE3 ZIR ThinLTO/WHOPR deduplicates monomorphizations globally; patchable `UnitImage`s skip external linking in dev builds; `zed.pins` pins every dependency and proof cryptographically.
+- **Zero-Config Formatting, Diagnostics & Inspection:** `zedc fmt` enforces one canonical format (`0` drift); `zed-diag` produces structured JSON and closed `RepairOption` menus; `zedc inspect --emit clif|vcode` exposes read-only lowered IR and native disassembly; `zedc query --holes --json` resolves typed holes for editors and agents; `zed-benchkit` enforces hardware-PMU (`RetiredInstructions`) + `CountingAllocator` $1\times \to 8\times$ asymptotic scaling gates.
+
+---
+
+*See also: [Partial Evaluation](Partial-Evaluation.md) · [Bootstrapping](Bootstrapping.md) · [Full 34-Chapter Language Specification (`design/README.md`)](https://github.com/ZedPL/zedc/blob/main/design/README.md) · [Interactive Playground (`zedlang.org`)](https://zedlang.org/)*

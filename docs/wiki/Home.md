@@ -6,6 +6,7 @@ Zed is a dataflow programming language built on a single premise: removing the a
 
 ## Core Wiki Guides
 
+- **[Zed Features](Zed-Features.md)** — Exhaustive inverted-pyramid catalog of Zed's unique language and compiler capabilities: universal partial evaluation, auto-vectorized/parallelized recurrences and DP (from both array builders and naive recursion), $O(n \log n)$ static verification & 9-rung ladder, set-theoretic two-bound morphisms, facets/theories/taints/`@cryptosafe`, 15 GPU/CPU floats, physical units & symbolic/AD calculus, algebraic property tracking, proof-carrying lowering, and all supported ISAs and targets.
 - **[Partial Evaluation](Partial-Evaluation.md)** — How Zed unifies static/dynamic checking, compile-time specialization, target pruning (`TargetSpec`), physical unit erasure, declarative codecs, ML compiler-pushdown (fused quantized GEMM, online softmax, `vmap`), and zero-overhead `< 1 MB` runtime tree-shaking under one five-tier variability lattice (`S0` through `H_inf`).
 - **[Bootstrapping](Bootstrapping.md)** — How the pure-Zed self-hosting compiler (`zed/selfhost/`, `zed/backend/`) reaches a hermetic, bit-identical `stage1 -> stage2 == stage3` fixpoint and cross-compiles all 7 release targets without external SDKs.
 
