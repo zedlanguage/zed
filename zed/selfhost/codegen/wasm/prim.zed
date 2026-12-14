@@ -294,18 +294,21 @@ local emit_numeric(
   out: ValueId,
 ) -> #ok(WasmFuncState) | #err(WasmLowerError) {
   if a.len == 0 { #err(#unsupported(id, #prim(p))) } else {
-    first = a[0] else #outOfBounds -> 0;
-    is_str_add = match p { #add -> match wf_val_ty(zir, first) { #str -> true, _ -> false }, _ -> false };
+    all_v = loop i {
+      initial .xs = [out];
+      while i < a.len;
+      xs' = xs.push(a[i] else #outOfBounds -> 0);
+    }.xs;
+    is_str_add = p == #add
+      && loop i {
+        initial .hit = false;
+        while i < all_v.len && !hit;
+        hit' = match wf_val_ty(zir, all_v[i] else #outOfBounds -> 0) { #str -> true, _ -> false };
+      }.hit;
     is_rat_out = match wf_val_ty(zir, out) { #rat -> true, _ -> false };
     if is_str_add { #ok(wf_ins(wf_gets(st, a), "i32.const 1 call $concat")) } else if is_rat_out {
       #err(#unsupported(id, #prim(p)))
     } else {
-      check_list = [out, first];
-      all_v = loop i {
-        initial .xs = check_list;
-        while i < a.len;
-        xs' = xs.push(a[i] else #outOfBounds -> 0);
-      }.xs;
       fty: #none | #some(Utf8String) = loop i {
         initial .found: #none | #some(Utf8String) = #none;
         while i < all_v.len && match found { #none -> true, #some(_) -> false };
@@ -315,37 +318,47 @@ local emit_numeric(
       match fty {
         #some(ty) -> emit_float(st, id, p, a, ty),
         #none -> {
-          op_opt: #none | #some(Utf8String) = match p {
-            #add -> #some("call $add call $int"),
-            #sub -> #some("call $sub call $int"),
-            #mul -> #some("call $mul call $int"),
-            #div -> #some("i32.const 0 call $divmod"),
-            #mod -> #some("i32.const 1 call $divmod"),
-            #pow -> #some("call $pow"),
-            #lt -> #some("i64.lt_s call $bool"),
-            #le -> #some("i64.le_s call $bool"),
-            #gt -> #some("i64.gt_s call $bool"),
-            #ge -> #some("i64.ge_s call $bool"),
-            #bitAnd -> #some("i64.and call $int"),
-            #bitOr -> #some("i64.or call $int"),
-            #bitXor -> #some("i64.xor call $int"),
-            #shl -> #some("i32.const 0 call $shift"),
-            #shr -> #some("i32.const 1 call $shift"),
-            #neg -> #some("i64.const -1 call $mul call $int"),
-            #bitNot -> #some("i64.const -1 i64.xor call $int"),
-            #abs -> #some("call $abs"),
-            _ -> #none,
-          };
-          match op_opt {
-            #none -> #err(#unsupported(id, #prim(p))),
-            #some(op) -> {
-              s1 = loop i {
-                initial .cur = st;
-                while i < a.len;
-                cur' = wf_ins(wf_get(cur, a[i] else #outOfBounds -> 0), "call $integer");
-              }.cur;
-              #ok(wf_ins(s1, op))
-            },
+          all_int = loop i {
+            initial .ok = true;
+            while i < a.len && ok;
+            ok' = match wf_val_ty(zir, a[i] else #outOfBounds -> 0) { #int -> true, _ -> false };
+          }.ok;
+          out_int = match wf_val_ty(zir, out) { #int -> true, _ -> false };
+          if p == #add && a.len == 2 && !out_int && !all_int {
+            #ok(wf_ins(wf_gets(st, a), "call $add_dyn"))
+          } else {
+            op_opt: #none | #some(Utf8String) = match p {
+              #add -> #some("call $add call $int"),
+              #sub -> #some("call $sub call $int"),
+              #mul -> #some("call $mul call $int"),
+              #div -> #some("i32.const 0 call $divmod"),
+              #mod -> #some("i32.const 1 call $divmod"),
+              #pow -> #some("call $pow"),
+              #lt -> #some("i64.lt_s call $bool"),
+              #le -> #some("i64.le_s call $bool"),
+              #gt -> #some("i64.gt_s call $bool"),
+              #ge -> #some("i64.ge_s call $bool"),
+              #bitAnd -> #some("i64.and call $int"),
+              #bitOr -> #some("i64.or call $int"),
+              #bitXor -> #some("i64.xor call $int"),
+              #shl -> #some("i32.const 0 call $shift"),
+              #shr -> #some("i32.const 1 call $shift"),
+              #neg -> #some("i64.const -1 call $mul call $int"),
+              #bitNot -> #some("i64.const -1 i64.xor call $int"),
+              #abs -> #some("call $abs"),
+              _ -> #none,
+            };
+            match op_opt {
+              #none -> #err(#unsupported(id, #prim(p))),
+              #some(op) -> {
+                s1 = loop i {
+                  initial .cur = st;
+                  while i < a.len;
+                  cur' = wf_ins(wf_get(cur, a[i] else #outOfBounds -> 0), "call $integer");
+                }.cur;
+                #ok(wf_ins(s1, op))
+              },
+            }
           }
         },
       }
