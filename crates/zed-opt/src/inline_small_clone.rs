@@ -7,8 +7,8 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, PrimOp, Region, RegionId,
-    ValueDef, ValueId, ValueOrigin, ZirModule,
+    ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, PrimOp, Region, RegionId, ValueDef,
+    ValueId, ValueOrigin, ZirModule,
 };
 
 use crate::inline_small::InlineSmallStats;
