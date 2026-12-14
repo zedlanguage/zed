@@ -18,7 +18,8 @@ use crate::proof_opts::{NodeOptInfo, analyze_module_opts};
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx};
 use crate::ssa_range_opt::{
     fuse_range_bounds, shl_const_fits_i64, try_emit_gamma_range_check as gamma_opt,
-    try_emit_i64_superopt as i64_opt, try_emit_range_check_fusion as range_opt,
+    try_emit_i64_superopt as i64_opt, try_emit_nested_select_gamma as select_opt,
+    try_emit_range_check_fusion as range_opt,
 };
 
 type TestRes = Result<(), Box<dyn std::error::Error>>;
@@ -231,6 +232,87 @@ fn congruence_and_superopt_guards() -> TestRes {
         assert_eq!(shl_const_fits_i64(fl, ps[5], cs[1], false), None);
         assert_eq!(shl_const_fits_i64(fl, ps[6], cs[1], false), None);
         assert_eq!(shl_const_fits_i64(fl, ps[5], cs[4], true), None);
+    };
+    with_fl_ctx(&zir, None, |_| Ok(()), run)
+}
+
+#[test]
+fn select_opt_covers_shift_scalar_reprs_and_rejection_guards() -> TestRes {
+    let sp = zed_span::Span::synthetic();
+    let mut it = zed_intern::Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fi, fb, ff32, ff64) = (
+        i64_f(0, 100),
+        EdgeFact::typed(ZirType::Bool),
+        EdgeFact::typed(ZirType::F32),
+        EdgeFact::typed(ZirType::F64),
+    );
+    let fa = EdgeFact::typed(ZirType::Atom(Some(it.intern("ok"))));
+    let pspecs = [
+        ParamSpec::new(fi.clone()),
+        ParamSpec::new(fb.clone()),
+        ParamSpec::new(ff32.clone()),
+        ParamSpec::new(ff64.clone()),
+        ParamSpec::new(fa.clone()),
+    ];
+    let (_, root, ps) = b.begin_function(it.intern("sel_cov"), &pspecs, true, sp)?;
+    let (_, c2) = b.emit_const(root, ConstVal::Int(Int::from(2)), i64_f(2, 2), sp)?;
+    let (r_shl, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, v_shl) = b.emit_prim(r_shl, PrimOp::Shl, &[ps[0], c2], fi.clone(), sp)?;
+    b.set_region_results(r_shl, &[v_shl])?;
+    let (r_shr, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, v_shr) = b.emit_prim(r_shr, PrimOp::Shr, &[ps[0], c2], fi.clone(), sp)?;
+    b.set_region_results(r_shr, &[v_shr])?;
+    let (r_bad, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, v_div) = b.emit_prim(r_bad, PrimOp::Div, &[ps[0], c2], fi, sp)?;
+    b.set_region_results(r_bad, &[v_div])?;
+    let (r_b, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(r_b, &[ps[1]])?;
+    let (r_f32, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, f32_add) = b.emit_prim(r_f32, PrimOp::Add, &[ps[2], ps[2]], ff32, sp)?;
+    b.set_region_results(r_f32, &[f32_add])?;
+    let (r_f64, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(r_f64, &[ps[3]])?;
+    let (r_a, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(r_a, &[ps[4]])?;
+    b.set_region_results(root, &[ps[0]])?;
+    let zir = b.finish();
+    let run = |fl: &mut FuncLowerCtx<'_, '_, ObjectModule>| {
+        let cond = fl.builder.ins().iconst(types::I8, 1);
+        let vi = fl.builder.ins().iconst(types::I64, 4);
+        let vc2 = fl.builder.ins().iconst(types::I64, 2);
+        let vf32 = fl.builder.ins().f32const(1.0);
+        let vf64 = fl.builder.ins().f64const(1.0);
+        fl.set_val(ps[0], SsaVal::I64(vi));
+        fl.set_val(c2, SsaVal::I64(vc2));
+        fl.set_val(ps[1], SsaVal::Bool(cond));
+        fl.set_val(ps[2], SsaVal::F32(vf32));
+        fl.set_val(ps[3], SsaVal::F64(vf64));
+        fl.set_val(ps[4], SsaVal::Atom(vi));
+        assert!(matches!(
+            select_opt(fl, cond, r_shl, r_shr, &[], ValRepr::UnboxedI64),
+            Ok(Some(SsaVal::I64(_)))
+        ));
+        assert!(matches!(
+            select_opt(fl, cond, r_bad, r_shr, &[], ValRepr::UnboxedI64),
+            Ok(None)
+        ));
+        assert!(matches!(
+            select_opt(fl, cond, r_b, r_b, &[], ValRepr::UnboxedBool),
+            Ok(Some(SsaVal::Bool(_)))
+        ));
+        assert!(matches!(
+            select_opt(fl, cond, r_f32, r_f32, &[], ValRepr::UnboxedF32),
+            Ok(Some(SsaVal::F32(_)))
+        ));
+        assert!(matches!(
+            select_opt(fl, cond, r_f64, r_f64, &[], ValRepr::UnboxedF64),
+            Ok(Some(SsaVal::F64(_)))
+        ));
+        assert!(matches!(
+            select_opt(fl, cond, r_a, r_a, &[], ValRepr::UnboxedAtom),
+            Ok(Some(SsaVal::Atom(_)))
+        ));
     };
     with_fl_ctx(&zir, None, |_| Ok(()), run)
 }
