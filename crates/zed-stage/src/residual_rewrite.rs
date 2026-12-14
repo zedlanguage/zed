@@ -66,6 +66,7 @@ pub(crate) struct ResidualRewriter<'a> {
     pub(crate) side_table: DenseMap<ValueId, StageTag>,
     pub(crate) folded_values: usize,
     pub(crate) pruned_branches: usize,
+    pub(crate) cur_func_cryptosafe: bool,
     pub(crate) stack: Vec<WorkItem>,
     pub(crate) first_err: Option<ZirError>,
 }
@@ -108,6 +109,7 @@ pub(crate) fn rewrite_residual_module_with_impure(
         side_table,
         folded_values: 0,
         pruned_branches: 0,
+        cur_func_cryptosafe: false,
         stack: Vec::new(),
         first_err: None,
     };
@@ -173,6 +175,7 @@ impl ResidualRewriter<'_> {
 
     fn rewrite_all_functions(&mut self) {
         for (old_fid, func) in self.src.funcs.iter_enumerated() {
+            self.cur_func_cryptosafe = self.src.cryptosafe_funcs.contains(&old_fid);
             let new_body = self.func_new_bodies[old_fid.index()];
             if self.try_emit_settled_zero_arg_body(old_fid, func.body, new_body, func.span) {
                 continue;

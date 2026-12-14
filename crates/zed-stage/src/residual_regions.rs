@@ -192,7 +192,10 @@ impl ResidualRewriter<'_> {
             Some(ConstVal::Bool(b)) => Some(*b),
             _ => self.branch_truth.get(&old_pred).copied(),
         };
-        if binary && let Some(b) = known {
+        if binary
+            && !self.cur_func_cryptosafe
+            && let Some(b) = known
+        {
             let taken_rid = br_ids[usize::from(b)];
             let dead_rid = br_ids[usize::from(!b)];
             self.splice_gamma_branch(rw, taken_rid, dead_rid, old_fwd, new_fwd, old_outs);

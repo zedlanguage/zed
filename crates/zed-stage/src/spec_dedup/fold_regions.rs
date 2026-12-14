@@ -286,6 +286,7 @@ impl CandidateFolder<'_> {
         let old_pred = old_ins[0];
         let old_fwd = &old_ins[1..];
         if br_ids.len() == 2
+            && !self.cur_func_cryptosafe
             && let Some(ConstVal::Bool(b)) = self.lookup_const(old_pred).cloned()
         {
             if self.any_const_from_param(&[old_pred]) {

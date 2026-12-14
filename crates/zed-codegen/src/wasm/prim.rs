@@ -185,7 +185,7 @@ impl Function<'_> {
             }
             P::StrFromBytes => {
                 self.get(a[0]);
-                self.ins("i64.const 5 call $str_retag");
+                self.ins("call $str_from_bytes");
             }
             P::StrTrim => {
                 self.get(a[0]);
@@ -205,7 +205,14 @@ impl Function<'_> {
     }
     fn coll_ops(&mut self, id: NodeId, p: P, a: &[ValueId], out: ValueId) -> Result {
         match p {
-            P::MapMake => self.sequence(P::MapMake, a, out),
+            P::MapMake => {
+                self.ins("i32.const 0 i32.const 8 i64.const 13 call $seq");
+                for pair in a.as_chunks::<2>().0 {
+                    self.get(pair[0]);
+                    self.get(pair[1]);
+                    self.ins("call $map_set");
+                }
+            }
             P::MapGet => {
                 self.gets(a);
                 self.ins("call $map_get");
@@ -296,7 +303,6 @@ impl Function<'_> {
             P::BytesMake => (1, 6),
             P::ArrayMake => (8, 7),
             P::RecordMake => (8, 9),
-            P::MapMake => (8, 13),
             _ => (8, 8),
         };
         let _ = writeln!(

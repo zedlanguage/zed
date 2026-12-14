@@ -254,7 +254,7 @@ rw_step_gamma(
     #bool(b) -> b,
     _ -> match rw1.branch_truth.get(old_pred) { #notFound -> #none, b -> b },
   };
-  if binary && match known { #none -> false, _ -> true } {
+  if binary && !rw1.cur_func_cryptosafe && match known { #none -> false, _ -> true } {
     b = match known { #none -> false, v -> v };
     taken_rid = get_int(br_ids, if b then 1 else 0, 0);
     dead_rid = get_int(br_ids, if b then 0 else 1, 0);

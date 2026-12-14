@@ -181,7 +181,13 @@ local is_rc_free_node(m: ZirModule, nops: #none | #some(NodeRcOps), outs: [Value
 /// Returns `true` iff a pure node with zero live uses is eligible for dead-code elimination.
 local is_pure_dce_eligible(m: ZirModule, kind: NodeKind, outs: [ValueId], uses: [int]) -> bool {
   if outs.len == 0 { false } else {
-    is_pure_k = match kind { #constVal(_) -> true, #prim(_) -> true, #loadParam(_) -> true, _ -> false };
+    is_pure_k = match kind {
+      #constVal(_) -> true,
+      #prim(#writeHoleSlot) -> false,
+      #prim(_) -> true,
+      #loadParam(_) -> true,
+      _ -> false,
+    };
     if !is_pure_k { false } else {
       loop i {
         initial .ok = true;

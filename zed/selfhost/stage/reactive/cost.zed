@@ -27,8 +27,10 @@ import zir.ir.{
   ZirModule,
   zir_edge_fact,
   zir_else_arms,
+  zir_is_cryptosafe_func,
   zir_node_inputs,
   zir_node_outputs,
+  zir_par_fork_plan_for,
   zir_region_pool_slice,
 };
 
@@ -66,7 +68,9 @@ compute_region_meta(m: ZirModule) -> RegionMeta {
     initial .s: [MetaFrame] = [];
     while fid < m.funcs.len;
     f = m.funcs[fid] else #outOfBounds -> def_f;
-    s' = s.push(MetaFrame(rid: f.body, depth: 0, crypto: false, theta: -1, parent: -1));
+    s' = s.push(
+      MetaFrame(rid: f.body, depth: 0, crypto: zir_is_cryptosafe_func(m, fid), theta: -1, parent: -1),
+    );
   }.s;
   res = loop {
     initial stk = stk0;
@@ -139,7 +143,10 @@ local push_child_meta(
     #theta(body) -> stk.push(MetaFrame(rid: body, depth:, crypto:, theta: nid, parent:)),
     #lambda(body, _, _) -> stk.push(MetaFrame(rid: body, depth: 0, crypto:, theta: -1, parent:)),
     #gamma(brs) -> push_span(brs, crypto),
-    #parFork(_, _, _, brs) -> push_span(brs, crypto),
+    #parFork(_, _, _, brs) -> {
+      pf_cs = match zir_par_fork_plan_for(m, nid) { #none -> false, #some(p) -> p.cryptosafe };
+      push_span(brs, crypto || pf_cs)
+    },
     #dagSchedule(_, chunks, _) -> push_span(chunks, crypto),
     #parBool(_, full_scan, brs) -> push_span(brs, crypto || full_scan),
     #elseHandle(body, arms, def_arm) -> {

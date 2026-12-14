@@ -159,6 +159,7 @@ impl CandidateFolder<'_> {
             self.active_caller_spec = None;
             self.active_param_remap = None;
             self.suppress_callsite_rewrite = protected_base_fids.contains(&old_fid);
+            self.cur_func_cryptosafe = self.src.cryptosafe_funcs.contains(&old_fid);
             let new_body = self.base_new_bodies[old_fid.index()];
             let new_params = self.builder_region_params(new_body);
             if let Some(old_reg) = self.src.regions.get(func.body) {
@@ -199,6 +200,11 @@ impl CandidateFolder<'_> {
                     Some(SpecId::Clone(u32::try_from(ci).unwrap_or(u32::MAX)));
                 self.active_param_remap = Some(self.clone_param_remaps[ci].clone());
                 self.suppress_callsite_rewrite = false;
+                self.cur_func_cryptosafe = self
+                    .input
+                    .func_ids
+                    .get(outcome.def)
+                    .is_some_and(|fid| self.src.cryptosafe_funcs.contains(fid));
                 self.active_clone_simplified = !outcome.dead_branches.is_empty();
                 self.seed_clone_params(ci, base_fn.body, new_body, base_fn.span);
                 let nodes = self.fold_cache.topo_vec(self.src, base_fn.body);

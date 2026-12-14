@@ -263,7 +263,14 @@ can_direct_tail_call(
 ) -> bool {
   has_intr = func_has_intrinsic(zir, target_fid);
   has_rest = match rc_plan_restituted_call(rc, nid) { #some(_) -> true, #none -> false };
-  if has_intr || has_rest || target_fid < 0 || target_fid >= zir.funcs.len { false } else {
+  has_prop = loop s {
+    initial .hit = false;
+    while s < inputs.len && !hit;
+    if rc.callee_restitute.propagated_calls.contains((nid, s)) {
+      hit' = true;
+    };
+  }.hit;
+  if has_intr || has_rest || has_prop || target_fid < 0 || target_fid >= zir.funcs.len { false } else {
     callee_def = s3_func_at(zir, target_fid);
     callee_reg = s3_region_at(zir, callee_def.body);
     arity_ok = inputs.len == callee_reg.params.len && outputs.len == callee_reg.results.len;

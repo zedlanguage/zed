@@ -15,7 +15,7 @@ import kernel.value_ord.{
   sort_family_entries,
 };
 
-import kernel.value_types.{FamilyEntry, ValArena, ValId, val_variant_rank};
+import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get, val_variant_rank};
 
 import num.error.{Ord, ord_cmp_int, ord_is_eq, ord_is_gt, ord_is_lt};
 
@@ -170,3 +170,46 @@ sort_entries_canonical(
 ) -> [FamilyEntry] = if interner.has { canonical_sorted_entries(va, entries, interner.it) } else {
   sort_family_entries(va, entries, interner)
 };
+
+/// Returns `true` iff [root] or any nested descendant in [va] is a `#closure`.
+val_contains_closure(va: ValArena, root: ValId) -> bool {
+  empty_ids: [ValId] = [];
+  loop {
+    initial .stk: [ValId] = [root];
+    initial .found = false;
+    while stk.len > 0 && !found;
+    (rest, cur) = stk.pop() else #empty -> (empty_ids, ValId(raw: 0));
+    match val_get(va, cur) {
+      #closure(_) -> {
+        found' = true;
+        stk' = [];
+      },
+      #atom(_, ps) -> {
+        stk' = rest ++ ps;
+      },
+      #tuple(xs) -> {
+        stk' = rest ++ xs;
+      },
+      #keyPath(xs) -> {
+        stk' = rest ++ xs;
+      },
+      #record(xs) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < xs.len;
+          s' = match xs[i] { #outOfBounds -> s, e -> s.push(e.val) };
+        }.s;
+      },
+      #family(xs) -> {
+        stk' = loop i {
+          initial .s = rest;
+          while i < xs.len;
+          s' = match xs[i] { #outOfBounds -> s, e -> s.push(e.key).push(e.val) };
+        }.s;
+      },
+      _ -> {
+        stk' = rest;
+      },
+    };
+  }.found
+}

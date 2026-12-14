@@ -12,6 +12,8 @@ import kernel.error.{BuiltinAtoms};
 
 import kernel.value_coll_sort.{val_family_new};
 
+import kernel.value_ord_sort.{val_contains_closure};
+
 import kernel.value_ord_traits.{cmp_bool, cmp_int_slice, cmp_interval_slice, cmp_str, val_eq};
 
 import kernel.value_types.{
@@ -184,24 +186,28 @@ try_surface_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool | #none {
   empty_p: [ValPair] = [];
   res = loop {
     initial .stack: [ValPair] = [ValPair(a: lhs, b: rhs)];
-    initial .state: #running | #done(bool) | #reject = #running;
-    while stack.len > 0 && match state { #running -> true, _ -> false };
+    initial .eq = true;
+    initial .rejected = false;
+    while stack.len > 0 && !rejected;
     (rest, pair) = stack.pop() else #empty -> (empty_p, ValPair(a: ValId(raw: 0), b: ValId(raw: 0)));
     match step_surface_eq(va, pair.a, pair.b, rest) {
       #cont(next_st) -> {
         stack' = next_st;
       },
-      #done(b) -> {
+      #done(b) -> if val_contains_closure(va, pair.a) || val_contains_closure(va, pair.b) {
         stack' = [];
-        state' = #done(b);
+        rejected' = true;
+      } else {
+        stack' = rest;
+        eq' = eq && b;
       },
       #reject -> {
         stack' = [];
-        state' = #reject;
+        rejected' = true;
       },
     };
-  }.state;
-  match res { #running -> true, #done(b) -> b, #reject -> #none }
+  };
+  if res.rejected then #none else res.eq
 }
 
 /// Convenience wrapper around [try_surface_eq], returning `false` on closure comparisons.
@@ -240,7 +246,7 @@ step_surface_cmp(va: ValArena, pair: ValPair, rest: [ValPair], signed_zero_disti
   [ValPair],
   #running | #found(SurfaceOrdering) | #mismatch,
 ) {
-  apply_ord = (o: Ord) -> match ord_to_surf(o) { #cont -> (rest, #running), s -> ([], #found(s)) };
+  apply_ord = (o: Ord) -> match ord_to_surf(o) { #cont -> (rest, #running), s -> (rest, #found(s)) };
   match (val_get(va, pair.a), val_get(va, pair.b)) {
     (#int(x), #int(y)) -> apply_ord(int_cmp(x, y)),
     (#rat(x), #rat(y)) -> apply_ord(rat_cmp(x, y)),
@@ -250,7 +256,7 @@ step_surface_cmp(va: ValArena, pair: ValPair, rest: [ValPair], signed_zero_disti
     (#f64(x), #f64(y)) -> {
       xn = canon_f64_is_nan(x);
       yn = canon_f64_is_nan(y);
-      if xn || yn { ([], #found(#unorderedNan(xn, yn))) } else {
+      if xn || yn { (rest, #found(#unorderedNan(xn, yn))) } else {
         o = if signed_zero_distinct { canon_f64_cmp(x, y) } else {
           fx = canon_f64_get(x);
           fy = canon_f64_get(y);
@@ -281,14 +287,26 @@ compare_surface_values(va: ValArena, lhs: ValId, rhs: ValId, signed_zero_distinc
   empty_p: [ValPair] = [];
   res = loop {
     initial .stack: [ValPair] = [ValPair(a: lhs, b: rhs)];
-    initial .out: #running | #found(SurfaceOrdering) | #mismatch = #running;
-    while stack.len > 0 && match out { #running -> true, _ -> false };
+    initial .first_ord: #none | #some(SurfaceOrdering) = #none;
+    initial .mismatch = false;
+    while stack.len > 0 && !mismatch;
     (rest, pair) = stack.pop() else #empty -> (empty_p, ValPair(a: ValId(raw: 0), b: ValId(raw: 0)));
     (s1, o1) = step_surface_cmp(va, pair, rest, signed_zero_distinct);
-    stack' = s1;
-    out' = o1;
-  }.out;
-  match res { #running -> #equal, #found(s) -> s, #mismatch -> #none }
+    match o1 {
+      #mismatch -> {
+        stack' = [];
+        mismatch' = true;
+      },
+      #found(s) -> {
+        stack' = s1;
+        first_ord' = match first_ord { #none -> #some(s), prev -> prev };
+      },
+      #running -> {
+        stack' = s1;
+      },
+    };
+  };
+  if res.mismatch { #none } else { match res.first_ord { #none -> #equal, #some(s) -> s } }
 }
 
 /// Surface order for numeric values, strings, bytes, booleans, and equal-length tuples (`-0.0 < +0.0`, NaN

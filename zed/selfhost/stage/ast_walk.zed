@@ -3,7 +3,7 @@
 //!
 //! Mirrors: crates/zed-stage/src/ast_walk.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
-import intern.interner.{sym_id};
+import intern.interner.{StringInterner, interner_resolve, sym_id};
 
 import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
 
@@ -41,6 +41,40 @@ import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 import syntax.ast.remap.{remap_child_exprs};
+
+/// Returns `true` when [raw_decl] carries a PE-barrier annotation (`@fuel` or `@cryptosafe`).
+decl_has_pe_barrier_annot(ast: AstArena, interner: StringInterner, raw_decl: DeclId) -> bool {
+  loop {
+    initial cur = raw_decl;
+    initial .hit = false;
+    initial done = false;
+    while !hit && !done;
+    match arena_decl(ast, cur) {
+      #annotated(ad) -> {
+        annots = ad.annots;
+        found = loop i {
+          initial .ok = false;
+          while i < annots.len && !ok;
+          ok' = match annots[i] {
+            #outOfBounds -> false,
+            a -> match interner_resolve(interner, a.name) {
+              #none -> false,
+              nm -> nm == "fuel" || nm == "cryptosafe",
+            },
+          };
+        }.ok;
+        if found {
+          hit' = true;
+        } else {
+          cur' = ad.decl;
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.hit
+}
 
 /// Unwraps outer `#annotated` declaration wrappers to reach the inner declaration.
 unwrap_decl_id(ast: AstArena, id: DeclId) -> DeclId {

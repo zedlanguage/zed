@@ -163,6 +163,7 @@ struct ResidualRewriter {
   side_table: Map(int, StageTag),
   folded_values: int,
   pruned_branches: int,
+  cur_func_cryptosafe: bool,
   stack: [WorkItem],
   first_err: ZirError | #none,
 }

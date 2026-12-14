@@ -158,6 +158,7 @@ fn memory(m: &mut String, data: &[u8], atoms: AtomTable) -> Result<usize> {
         ("not_found", atoms.not_found),
         ("io_error", atoms.io_error),
         ("empty", atoms.empty),
+        ("bad_encoding", atoms.bad_encoding),
     ] {
         let _ = writeln!(
             m,

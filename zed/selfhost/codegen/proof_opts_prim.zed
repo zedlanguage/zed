@@ -36,9 +36,9 @@ opt_inc_use(uses: [int], vid: ValueId) -> [int] {
   set_int(uses, vid, c + 1)
 }
 
-/// Builds a canonical LVN lookup key for a 1- or 2-input primitive op.
-local lvn_key(op: PrimOp, ins: [ValueId]) -> Utf8String {
-  op_s = match op {
+/// Builds a canonical LVN lookup key for a 1- or 2-input pure arithmetic/logic op, or `#none`.
+local lvn_key(op: PrimOp, ins: [ValueId]) -> Utf8String | #none {
+  op_s: Utf8String | #none = match op {
     #add -> "add",
     #sub -> "sub",
     #mul -> "mul",
@@ -62,12 +62,17 @@ local lvn_key(op: PrimOp, ins: [ValueId]) -> Utf8String {
     #bitNot -> "bnot",
     #shl -> "shl",
     #shr -> "shr",
-    _ -> "other",
+    _ -> #none,
   };
-  i0 = ins[0] else #outOfBounds -> -1;
-  if ins.len == 1 { op_s ++ ":" ++ int_str(i0) } else {
-    i1 = ins[1] else #outOfBounds -> -1;
-    op_s ++ ":" ++ int_str(i0) ++ ":" ++ int_str(i1)
+  match op_s {
+    #none -> #none,
+    nm -> {
+      i0 = ins[0] else #outOfBounds -> -1;
+      if ins.len == 1 { nm ++ ":" ++ int_str(i0) } else {
+        i1 = ins[1] else #outOfBounds -> -1;
+        nm ++ ":" ++ int_str(i0) ++ ":" ++ int_str(i1)
+      }
+    },
   }
 }
 
@@ -183,18 +188,20 @@ local finish_prim_traps_lvn(
     };
   }.ok;
   if rc_free && all_unboxed && (ins.len == 1 || ins.len == 2) {
-    key = lvn_key(op, ins);
-    match lvn.get(key) {
-      #notFound -> (lvn.set(key, out), info1, st1),
-      prev -> {
-        u1 = opt_inc_use(st1.uses, prev);
-        u2 = loop i {
-          initial .us = u1;
-          while i < ins.len;
-          us' = opt_dec_use(us, ins[i] else #outOfBounds -> -1);
-        }.us;
-        s2 = st1.stats with { lvn_eliminated = st1.stats.lvn_eliminated + 1 };
-        (lvn, info1 with { cse_alias = #some(prev) }, st1 with { uses = u2, stats = s2 })
+    match lvn_key(op, ins) {
+      #none -> (lvn, info1, st1),
+      key -> match lvn.get(key) {
+        #notFound -> (lvn.set(key, out), info1, st1),
+        prev -> {
+          u1 = opt_inc_use(st1.uses, prev);
+          u2 = loop i {
+            initial .us = u1;
+            while i < ins.len;
+            us' = opt_dec_use(us, ins[i] else #outOfBounds -> -1);
+          }.us;
+          s2 = st1.stats with { lvn_eliminated = st1.stats.lvn_eliminated + 1 };
+          (lvn, info1 with { cse_alias = #some(prev) }, st1 with { uses = u2, stats = s2 })
+        },
       },
     }
   } else { (lvn, info1, st1) }

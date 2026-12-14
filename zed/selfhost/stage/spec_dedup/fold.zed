@@ -162,6 +162,7 @@ build_candidate_module(
     has_param_remap: false,
     active_param_remap: [],
     suppress_callsite_rewrite: false,
+    cur_func_cryptosafe: false,
     active_clone_simplified: false,
     unsimplified_clones: [],
     touched_remaps: [],

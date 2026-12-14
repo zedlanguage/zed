@@ -26,7 +26,14 @@ import zir.error.{ZirError};
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
 
-import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
+import zir.ir.{
+  ZirModule,
+  zir_edge_fact,
+  zir_is_cryptosafe_func,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_node_span,
+};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
@@ -368,6 +375,7 @@ rewrite_residual_module_with_impure(
     side_table: init_st,
     folded_values: 0,
     pruned_branches: 0,
+    cur_func_cryptosafe: false,
     stack: [],
     first_err: #none,
   );
@@ -385,6 +393,7 @@ rewrite_residual_module_with_impure(
           drain_work_stack(
             rw_z with {
               fold_cache = fc1,
+              cur_func_cryptosafe = zir_is_cryptosafe_func(rw_z.src, fid),
               stack = rw_z.stack.push(#region(region_work_normal(func.body, nb, nodes))),
             },
           )

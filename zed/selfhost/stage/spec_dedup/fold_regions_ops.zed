@@ -132,6 +132,7 @@ struct CandidateFolder {
   has_param_remap: bool,
   active_param_remap: [int],
   suppress_callsite_rewrite: bool,
+  cur_func_cryptosafe: bool,
   active_clone_simplified: bool,
   unsimplified_clones: [int],
   touched_remaps: [NodeId],

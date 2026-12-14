@@ -189,6 +189,18 @@
       local.get $b local.get $j call $slot i64.load call $eq i32.eqz if i32.const 0 return end
       local.get $i i32.const 2 i32.add local.set $i br $item
     end
+    local.get $kind i32.const 13 i32.eq if
+      local.get $b local.get $a local.get $i call $slot i64.load call $map_find local.tee $j
+      i32.const -1 i32.eq if i32.const 0 return end
+      local.get $a local.get $i call $slot i64.load offset=8
+      local.get $b local.get $j call $slot i64.load call $eq i32.eqz if i32.const 0 return end
+      local.get $i i32.const 2 i32.add local.set $i br $item
+    end
+    local.get $kind i32.const 14 i32.eq if
+      local.get $b local.get $a local.get $i call $slot i64.load call $set_find
+      i32.const -1 i32.eq if i32.const 0 return end
+      local.get $i i32.const 1 i32.add local.set $i br $item
+    end
     local.get $kind i32.const 6 i32.le_u if (result i32)
       local.get $a call $data local.get $i i32.add i32.load8_u
       local.get $b call $data local.get $i i32.add i32.load8_u i32.eq
@@ -225,3 +237,20 @@
   local.get $v call $as64 local.tee $f f64.abs f64.const inf f64.lt
   if (result i64) local.get $f i64.trunc_f64_s call $int
   else global.get $not_finite end)
+(func $map_find (param $m i64) (param $k i64) (result i32)
+  (local $i i32) (local $n i32)
+  local.get $m call $len local.set $n
+  loop $lp
+    local.get $i local.get $n i32.ge_u if i32.const -1 return end
+    local.get $m local.get $i call $slot i64.load local.get $k call $eq
+    if local.get $i i32.const 1 i32.add return end
+    local.get $i i32.const 2 i32.add local.set $i br $lp
+  end unreachable)
+(func $set_find (param $s i64) (param $x i64) (result i32)
+  (local $i i32) (local $n i32)
+  local.get $s call $len local.set $n
+  loop $lp
+    local.get $i local.get $n i32.ge_u if i32.const -1 return end
+    local.get $s local.get $i call $slot i64.load local.get $x call $eq if local.get $i return end
+    local.get $i i32.const 1 i32.add local.set $i br $lp
+  end unreachable)
