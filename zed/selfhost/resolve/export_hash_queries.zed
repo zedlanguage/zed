@@ -42,7 +42,7 @@ extract_unit_symbol_queries(
     r = refs[i] else #outOfBounds -> CrossUnitRefSpec(target_unit: "", symbol_name: "", namespace: #nsValue);
     if r.target_unit != "" {
       ns_tag = match r.namespace { #nsValue -> "V", #nsType -> "T", #nsUnit -> "U" };
-      dedup_key = "${r.target_unit}::${ns_tag}::${r.symbol_name}";
+      dedup_key = r.target_unit ++ "::" ++ ns_tag ++ "::" ++ r.symbol_name;
       if !seen.contains(dedup_key) {
         seen' = seen.insert(dedup_key);
         fp = match upstream[r.target_unit] {

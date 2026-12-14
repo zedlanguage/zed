@@ -70,7 +70,7 @@ local join_csv_step(xs: [Utf8String], idx: int, rem: int, acc: Utf8String) -> Ut
 local html_escape_trust(s: Utf8String) -> Utf8String = loop i {
   initial .out = "";
   while i < s.len;
-  ch = s.slice(i, i + 1) else #outOfBounds -> "";
+  ch = s.slice(i, i + 1);
   seg = match ch { "&" -> "&amp;", "<" -> "&lt;", ">" -> "&gt;", "\"" -> "&quot;", "'" -> "&#39;", _ -> ch };
   out' = out ++ seg;
 }.out;

@@ -113,6 +113,7 @@ check_resolve_capture_rename() -> bool {
     depths: [0, 1],
     spans: [sp0, sp1],
     decl_edges: [],
+    foreign_nodes: [],
     refs: [
       ScopeRefRecord(
         scope: ScopeId(raw: 1),
@@ -133,6 +134,7 @@ check_resolve_capture_rename() -> bool {
     depths: [0, 1],
     spans: [sp0, sp1],
     decl_edges: [],
+    foreign_nodes: [],
     refs: [
       ScopeRefRecord(
         scope: ScopeId(raw: 1),
@@ -161,6 +163,7 @@ check_resolve_capture_rename() -> bool {
     depths: [0],
     spans: [sp0],
     decl_edges: [],
+    foreign_nodes: [],
     refs: [],
   );
   ok_meth = match would_capture_rename(g_meth, [d_m1, d_m2], DefId(raw: 0), SymId(raw: 2), #nsValue) {

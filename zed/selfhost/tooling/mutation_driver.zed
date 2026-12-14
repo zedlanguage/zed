@@ -151,7 +151,7 @@ local summarize_step(
 /// Basis-point score `killed * 10000 div (killed + survived)`.
 mutation_score_bps(s: MutationSummary) -> int {
   runnable = s.killed + s.survived;
-  if runnable <= 0 { 10000 } else { s.killed * 10000 div runnable else #divByZero -> 10000 }
+  if runnable <= 0 { 10000 } else { s.killed * 10000 div runnable }
 }
 
 /// Returns combined static + test catch rate in basis points (`0..=10000`).
@@ -163,5 +163,5 @@ mutation_score_bps(s: MutationSummary) -> int {
 /// Basis-point score `(killed + compile_rejected) * 10000 div (killed + survived + compile_rejected)`.
 effective_catch_bps(s: MutationSummary) -> int {
   denom = s.killed + s.survived + s.compile_rejected;
-  if denom <= 0 { 10000 } else { (s.killed + s.compile_rejected) * 10000 div denom else #divByZero -> 10000 }
+  if denom <= 0 { 10000 } else { (s.killed + s.compile_rejected) * 10000 div denom }
 }
