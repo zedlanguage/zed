@@ -192,9 +192,12 @@ impl TypeTestSpec {
             return None;
         }
         let negated = (bytes[8] & 1) != 0;
-        let root = u32::from_le_bytes(bytes[9..13].try_into().ok()?);
-        let count = u32::from_le_bytes(bytes[13..17].try_into().ok()?) as usize;
-        if count == 0 || (root as usize) >= count {
+        let root = u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
+        let count = u32::from_le_bytes([bytes[13], bytes[14], bytes[15], bytes[16]]) as usize;
+        if count == 0
+            || (root as usize) >= count
+            || bytes.len().saturating_sub(17) < count.checked_mul(2)?
+        {
             return None;
         }
         let mut cur = 17usize;
