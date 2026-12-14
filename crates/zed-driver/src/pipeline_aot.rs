@@ -303,7 +303,10 @@ mod tests {
                 "m".to_owned(),
             ],
         );
-        assert!(disp.contains("libzed"));
+        assert!(
+            disp.ends_with("core/m.zed")
+                && (disp.contains("libzed") || std::env::var_os("ZED_LIBZED_DIR").is_some())
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }
