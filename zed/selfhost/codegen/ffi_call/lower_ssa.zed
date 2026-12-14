@@ -4,6 +4,8 @@
 
 import codegen.c_abi.layout.{layout_cache_new};
 
+import codegen.c_abi.target.{CAbiTarget};
+
 import codegen.c_abi.types.{
   CFnPtrSig,
   CTypeArena,
@@ -132,8 +134,19 @@ sanitize_logical_lib_name(raw: Utf8String) -> Utf8String {
   }
 }
 
+/// Maps host `(os, arch)` names to their canonical `CAbiTarget` (`lower_ssa.rs::c_abi_target_for_host`).
+c_abi_target_for_host(os: Utf8String, arch: Utf8String) -> CAbiTarget = if os == "windows"
+  && arch == "x86_64" { #win64 } else if arch == "aarch64" { #aarch64Aapcs64 } else if arch == "wasm32" {
+  #wasm32
+} else { #sysVAmd64 };
+
 /// Validates and lowers `ZirForeignImport` [imp] into a certified psABI `ForeignCallLoweringPlan`.
-plan_foreign_import(imp: ZirForeignImport) -> #ok(ForeignCallLoweringPlan) | #err(CodegenError) {
+plan_foreign_import(imp: ZirForeignImport) -> #ok(ForeignCallLoweringPlan)
+  | #err(CodegenError) = plan_foreign_import_for_target(imp, #sysVAmd64);
+
+/// Validates and lowers `ZirForeignImport` [imp] for explicit [target] into a certified psABI plan.
+plan_foreign_import_for_target(imp: ZirForeignImport, target: CAbiTarget) -> #ok(ForeignCallLoweringPlan)
+  | #err(CodegenError) {
   a0 = c_type_arena_new();
   a1, opaque_h = c_arena_opaque(a0, "ZedOpaqueHandle");
   a2, void_t = c_arena_prim(a1, #void);
@@ -191,7 +204,7 @@ plan_foreign_import(imp: ZirForeignImport) -> #ok(ForeignCallLoweringPlan) | #er
     includes_lost_atom: imp.lost_atom != u32_max(),
     requires_fp_isolation: true,
   );
-  cache = layout_cache_new(#sysVAmd64, #c11);
+  cache = layout_cache_new(target, #c11);
   match lower_foreign_call(a3, cache, decl) {
     #ok((_, plan)) -> #ok(plan),
     #err(_) -> #err(#backend("@foreign call planning failed for `" ++ imp.symbol ++ "`")),

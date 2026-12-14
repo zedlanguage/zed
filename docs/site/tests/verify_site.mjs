@@ -696,12 +696,37 @@ async function verifyReactivePlaygroundAndWasm() {
 async function verifyLandingAndControls(siteInfo) {
   const compiler = await loadPlaygroundCompiler();
 
-  // Every landing-page showcase snippet must compile, run, and print exactly what the card claims,
-  // and its call-to-action must open a real lesson.
-  assert.ok(SHOWCASE_EXAMPLES.length >= 4, 'landing page needs its showcase cards');
+  // Every landing-page showcase snippet must follow simplest-to-most-complex progression,
+  // compile & run with zero warnings, carry live symbol+line inspector data, and open a real lesson.
+  assert.deepEqual(
+    SHOWCASE_EXAMPLES.map((ex) => ex.id),
+    [
+      'loops-records',
+      'failure-as-data',
+      'units-security',
+      'collection-fusion',
+      'numerics-codecs',
+      'parallel-wavefronts',
+      'calculus-ad',
+      'partial-evaluation',
+    ],
+    'landing showcase must follow simplest-to-most-complex order',
+  );
+  const indexHtml = fs.readFileSync(path.join(siteDir, 'index.html'), 'utf8');
+  const landingJs = fs.readFileSync(path.join(siteDir, 'landing.js'), 'utf8');
+  assert.ok(
+    indexHtml.includes('data-showcase-show-values') &&
+      indexHtml.includes('data-showcase-unfolded') &&
+      landingJs.includes('attachHoverInspector') &&
+      landingJs.includes('renderUnfoldedLinesView'),
+    'landing showcase must wire live hover tooltips and Show values toggle',
+  );
   for (const ex of SHOWCASE_EXAMPLES) {
     const res = compiler.evaluate(ex.code);
     assert.equal(res.ok, true, `landing/${ex.id} failed: ${res.error}`);
+    assert.equal((res.diagnostics || []).length, 0, `landing/${ex.id} emitted diagnostics`);
+    assert.ok(Array.isArray(res.symbols) && res.symbols.length > 0, `landing/${ex.id} missing inspector symbols`);
+    assert.ok(Array.isArray(res.lines) && res.lines.length > 0, `landing/${ex.id} missing inspector lines`);
     assert.equal(res.canonical, ex.expected, `landing/${ex.id} output mismatch`);
     assert.ok(ex.output.startsWith(res.value), `landing/${ex.id}: displayed output ${ex.output} != ${res.value}`);
     assert.ok(siteInfo.anchors.has(ex.topicAnchor), `landing/${ex.id}: dead lesson link ${ex.topicAnchor}`);

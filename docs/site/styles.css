@@ -745,12 +745,38 @@ body {
 .code-chrome {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0.5rem 0.85rem;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.45rem 0.85rem;
   background: var(--surface-alt);
   border-bottom: 1px solid var(--border);
   font-size: 0.76rem;
   color: var(--muted);
+}
+
+.chrome-left {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.show-values-btn {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-alt));
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.show-values-btn:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface-alt));
+}
+
+.showcase-unfolded {
+  border: 0;
+  border-radius: 0;
 }
 
 .chrome-dot {

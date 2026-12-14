@@ -7,7 +7,7 @@ use crate::cancel_group::{
     eval_par_bool_with_group,
 };
 use crate::cancel_group_clone::{ClonedWord, materialize_word, snapshot_word};
-use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler, resolve_executor_workers};
+use crate::heartbeat::resolve_executor_workers;
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom, tag};
 
@@ -39,7 +39,7 @@ pub unsafe extern "C" fn zed_rt_ctx_is_cancelled(ctx: *mut RtContext) -> u8 {
 }
 
 /// Executes compiled `ParBool` branch thunks concurrently under a scoped
-/// [`crate::CancelGroup`] and [`HeartbeatScheduler`] with nested parent-to-child
+/// [`crate::CancelGroup`] and [`crate::heartbeat::HeartbeatScheduler`] with nested parent-to-child
 /// temporal cancellation, `@fuel(k)` preservation, and exact Perceus cleanup
 /// (`live_objects() == 0`).
 ///
@@ -89,7 +89,7 @@ pub unsafe extern "C" fn zed_rt_par_bool_run(
         return unsafe { (lanes[0])(ctx, env.as_ptr(), flag_ptr) };
     }
     let workers = resolve_executor_workers(0, None, lanes.len(), 2, 2, 4).min(lanes.len());
-    if workers <= 1 {
+    if workers <= 1 || crate::shared_pool::is_nested_parallel_context() {
         // SAFETY: `ctx` is exclusively owned; single-worker env (`ZED_THREADS=1`) skips pool spawn.
         return unsafe { run_par_bool_serial_fueled(ctx, op, lanes, env) };
     }
@@ -97,7 +97,7 @@ pub unsafe extern "C" fn zed_rt_par_bool_run(
     let Some(parent) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    run_par_bool_multi(parent, op, lanes, env, workers)
+    run_par_bool_multi(parent, op, lanes, env)
 }
 
 #[expect(
@@ -168,11 +168,11 @@ fn run_par_bool_multi(
     op: RtParBoolOp,
     lanes: &[ParBoolLaneFn],
     env: &[Word],
-    workers: usize,
 ) -> Word {
-    let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1)) else {
+    let Ok(sched) = crate::shared_pool::shared_pool() else {
         return Word::atom(builtin_atom::ALLOC_FAILED);
     };
+    let _depth = crate::shared_pool::enter_depth_guard();
     let stack_limit = parent.stack.limit();
     let mem_budget = parent.heap.remaining_budget().map(|b| b as u64);
     let group = match parent.cancel_token() {
@@ -184,7 +184,7 @@ fn run_par_bool_multi(
     };
     let env_addr = env.as_ptr().expose_provenance();
 
-    let outcome = eval_par_bool_with_group(op, false, &sched, &group, |idx, tok, _wctx| {
+    let outcome = eval_par_bool_with_group(op, false, sched, &group, |idx, tok, _wctx| {
         if tok.is_cancelled() {
             return ParBoolLaneResult::Cancelled;
         }
@@ -207,7 +207,6 @@ fn run_par_bool_multi(
         };
         classify_lane_word(&mut lane_ctx, tok, res)
     });
-    sched.shutdown();
     match outcome {
         ParBoolOutcome::Bool(b) => Word::bool(b),
         ParBoolOutcome::Failure(cloned) => materialize_word(&mut parent.heap, cloned),

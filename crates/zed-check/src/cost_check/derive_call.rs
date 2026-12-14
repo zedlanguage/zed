@@ -265,7 +265,14 @@ fn classify_method_dispatch(
     }
 }
 
-fn has_user_method_candidate(ws: &WalkState<'_>, call_eid: ExprId) -> bool {
+/// Reduces a zero-arg UFCS `Expr::Field` / `Expr::SafeField` call after evaluating `receiver`.
+pub(super) fn finish_field_call(ws: &mut WalkState<'_>, call_eid: ExprId, receiver: ExprId) {
+    let recv = pop_val(&mut ws.vals);
+    let call_cost = eval_user_method_or_ufcs(ws, call_eid, receiver, &[]);
+    ws.vals.push(recv.seq(&call_cost));
+}
+
+pub(super) fn has_user_method_candidate(ws: &WalkState<'_>, call_eid: ExprId) -> bool {
     match ws.resolved.expr_resolution(call_eid) {
         Some(Resolution::Single(did)) => ws.self_def == Some(*did) || ws.callees.contains_key(did),
         Some(

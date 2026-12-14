@@ -20,7 +20,15 @@ import check.cost_check.derive_loop.{derive_loop_trip_count};
 
 import check.cost_check.derive_rec.{lift_self_recursion};
 
-import check.cost_check.derive_size.{DerivedCost, dc_branch, dc_const_one, dc_seq, dc_zero, size_expr_of};
+import check.cost_check.derive_size.{
+  DerivedCost,
+  dc_branch,
+  dc_const_one,
+  dc_seq,
+  dc_unbounded,
+  dc_zero,
+  size_expr_of,
+};
 
 import check.cost_check.expr.{CostExpr, cost_constant};
 
@@ -144,7 +152,39 @@ local expand_eval_ctrl(
     trip = derive_loop_trip_count(ast, it, lp.body, scope);
     (rest.push(#finishLoop(trip)).push(#eval(lp.body)), vals)
   },
-  _ -> (rest, vals.push(dc_const_one())),
+  _ -> expand_eval_leaf(ast, eid, rest, vals),
+};
+
+/// Expands one `#eval` frame for leaf, range, facet-read, and record expressions.
+local expand_eval_leaf(ast: AstArena, eid: ExprId, rest: [DeriveFrame], vals: [DerivedCost]) -> (
+  [DeriveFrame],
+  [DerivedCost],
+) = match arena_expr(ast, eid) {
+  #int(_) -> (rest, vals.push(dc_const_one())),
+  #rat(_) -> (rest, vals.push(dc_const_one())),
+  #float(_) -> (rest, vals.push(dc_const_one())),
+  #string(_) -> (rest, vals.push(dc_const_one())),
+  #bool(_) -> (rest, vals.push(dc_const_one())),
+  #name(_) -> (rest, vals.push(dc_const_one())),
+  #this -> (rest, vals.push(dc_const_one())),
+  #atom(_) -> (rest, vals.push(dc_const_one())),
+  #opFunc(_) -> (rest, vals.push(dc_const_one())),
+  #hole -> (rest, vals.push(dc_const_one())),
+  #error -> (rest, vals.push(dc_const_one())),
+  #range(rg) -> match rg.end {
+    #none -> (rest.push(#finishUnary).push(#eval(rg.start)), vals),
+    ee -> (rest.push(#finishBin(#add)).push(#eval(ee)).push(#eval(rg.start)), vals),
+  },
+  #readFacet(rf) -> (rest.push(#finishUnary).push(#eval(rf.receiver)), vals),
+  #record(fs) -> {
+    es = loop i {
+      initial .acc: [ExprId] = [];
+      while i < fs.len;
+      acc' = match fs[i] { #outOfBounds -> acc, f -> match f.value { #none -> acc, v -> acc.push(v) } };
+    }.acc;
+    (push_evals_rev(rest.push(#finishSeq(es.len, false, 0)), es), vals)
+  },
+  _ -> (rest, vals.push(dc_unbounded())),
 };
 
 /// Expands one `#eval` frame onto `(stack, vals)`.
@@ -215,11 +255,11 @@ local step_finish_call_method(
         #name(csym) -> {
           is_self = csym.raw == self_name.raw;
           cal: CalleeSummary | #none = summaries.get(csym.raw) else #notFound -> #none;
-          combine_direct_call(ast, it, cal, c.args, args_dc, is_self, scope)
+          combine_direct_call(ast, it, csym, cal, c.args, args_dc, is_self, scope)
         },
-        _ -> dc_seq(args_dc, dc_const_one()),
+        _ -> dc_seq(args_dc, dc_unbounded()),
       },
-      _ -> dc_seq(args_dc, dc_const_one()),
+      _ -> dc_seq(args_dc, dc_unbounded()),
     };
     sp[0].push(dc)
   },

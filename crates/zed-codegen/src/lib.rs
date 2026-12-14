@@ -19,6 +19,8 @@ pub mod intrinsics;
 mod intrinsics_emit;
 pub mod jit;
 mod jit_config;
+mod jit_entry6;
+pub(crate) use jit_entry6::{JitEntry6, invoke_simd_jit_6};
 pub mod join_ops;
 mod keypath_ops;
 mod leaf_inline;
@@ -184,6 +186,7 @@ mod ssa_range_opt_p4_tests;
 pub mod ssa_reactive;
 pub mod ssa_resource;
 mod ssa_restitute;
+mod ssa_restitute_fwd;
 mod ssa_restitute_ops;
 pub mod ssa_rpc_split;
 mod ssa_rt_compile;
@@ -438,70 +441,44 @@ pub(crate) fn host_isa_pic(opt: OptLevel) -> Result<OwnedTargetIsa, CodegenError
 /// Compiles a pure `i64` [`ZirGraph`] with Cranelift JIT and executes `zed_root`,
 /// returning `Err(CodegenError::Runtime(_))` on signed `i64` arithmetic overflow.
 pub fn eval_i64_jit(graph: &ZirGraph, opt: OptLevel) -> Result<i64, CodegenError> {
-    let isa = host_isa(opt)?;
-    let builder = JITBuilder::with_isa(isa, default_libcall_names());
-    let mut module = JITModule::new(builder);
-    let func_id = root_i64::lower_root_i64(&mut module, graph, true)?;
-    module.finalize_definitions()?;
-    let code_ptr = module.get_finalized_function(func_id);
-    let mut overflowed: u8 = 0;
-    #[expect(
-        unsafe_code,
-        reason = "Cranelift JIT returns a finalized function pointer with ABI `extern \"C\" fn(*mut u8) -> i64`"
-    )]
-    // SAFETY: `zed_root` was compiled with signature `(*mut u8) -> i64` in the default
-    // host calling convention and finalized above; `module` and `overflowed` remain
-    // alive until after the call returns.
-    let result = unsafe {
-        let entry: extern "C" fn(*mut u8) -> i64 = std::mem::transmute(code_ptr);
-        entry(&raw mut overflowed)
-    };
-    if overflowed != 0 {
-        return Err(CodegenError::Runtime(
-            "signed i64 arithmetic overflow in eval_i64_jit".to_owned(),
-        ));
-    }
-    Ok(result)
+    host_isa(opt).and_then(|isa| {
+        let builder = JITBuilder::with_isa(isa, default_libcall_names());
+        let mut module = JITModule::new(builder);
+        let func_id = root_i64::lower_root_i64(&mut module, graph, true)?;
+        module.finalize_definitions().map_err(CodegenError::from)?;
+        let code_ptr = module.get_finalized_function(func_id);
+        let mut overflowed: u8 = 0;
+        #[expect(
+            unsafe_code,
+            reason = "Cranelift JIT returns a finalized function pointer with ABI `extern \"C\" fn(*mut u8) -> i64`"
+        )]
+        // SAFETY: `zed_root` was compiled with signature `(*mut u8) -> i64` in the default
+        // host calling convention and finalized above; `module` and `overflowed` remain
+        // alive until after the call returns.
+        let result = unsafe {
+            let entry: extern "C" fn(*mut u8) -> i64 = std::mem::transmute(code_ptr);
+            entry(&raw mut overflowed)
+        };
+        if overflowed != 0 {
+            return Err(CodegenError::Runtime(
+                "signed i64 arithmetic overflow in eval_i64_jit".to_owned(),
+            ));
+        }
+        Ok(result)
+    })
 }
 
 /// Compiles a pure `i64` [`ZirGraph`] into an AOT relocatable object file (`.o` bytes).
 pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenError> {
-    let isa = host_isa(opt)?;
-    let builder = ObjectBuilder::new(isa, "zed_unit", default_libcall_names())?;
-    let mut module = ObjectModule::new(builder);
-    let _func_id = root_i64::lower_root_i64(&mut module, graph, false)?;
-    module.finish().emit().map_err(backend_err)
-}
-pub(crate) trait JitEntry6 {
-    fn entry_ptr(&self) -> *const u8;
-}
-impl JitEntry6 for simd::CompiledSimdKernel {
-    fn entry_ptr(&self) -> *const u8 {
-        simd::CompiledSimdKernel::entry_ptr(self)
-    }
-}
-
-/// Invokes a finalized JIT kernel entrypoint under the uniform 6-register C-ABI signature.
-pub(crate) fn invoke_simd_jit_6(
-    kernel: &impl JitEntry6,
-    in0: *const u8,
-    in1: *const u8,
-    out0: *mut u8,
-    out1: *mut u8,
-    arg0: i64,
-    arg1: i64,
-) -> i64 {
-    #[expect(
-        unsafe_code,
-        reason = "Cranelift JIT returns a finalized function pointer"
-    )]
-    // SAFETY: `kernel` owns a live `JITModule` lowered via `init_simd_sig` / `init_quant_sig`
-    // with validated op variant, slice lengths, and non-aliasing caller buffers.
-    unsafe {
-        let entry: extern "C" fn(*const u8, *const u8, *mut u8, *mut u8, i64, i64) -> i64 =
-            std::mem::transmute(kernel.entry_ptr());
-        entry(in0, in1, out0, out1, arg0, arg1)
-    }
+    host_isa(opt)
+        .and_then(|isa| {
+            ObjectBuilder::new(isa, "zed_unit", default_libcall_names()).map_err(CodegenError::from)
+        })
+        .and_then(|builder| {
+            let mut module = ObjectModule::new(builder);
+            let _func_id = root_i64::lower_root_i64(&mut module, graph, false)?;
+            module.finish().emit().map_err(backend_err)
+        })
 }
 #[cfg(test)]
 mod wave_o21_cov_tests_a;

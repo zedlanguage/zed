@@ -389,6 +389,7 @@ aead_chacha20_poly1305_seal(key32: [int], nonce12: [int], aad: [int], plaintext:
 
 /// Public AEAD verification envelope: delegates keystream, MAC, and tag equality to `@cryptosafe` primitives
 /// and branches only on the final constant-time MAC verdict.
+@cryptosafe
 aead_chacha20_poly1305_open(key32: [int], nonce12: [int], aad: [int], ciphertext: [int], tag: [int]) -> [int]
   | #authFailed
   | #counterOverflow {

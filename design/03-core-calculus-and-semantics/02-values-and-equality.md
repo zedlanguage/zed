@@ -357,11 +357,14 @@ cfg = main::files["app.json"] else (#notFound | #ioError | #badEncoding) -> "{}"
 ```
 
 - Writing bare `e else d` without a pattern + `->` is a fail-closed parse
-  error (`E_SYN_BARE_ELSE`). Explicit wildcard `e else _ -> d` is accepted as
-  an explicit catch-all, while listing the exact failure atom(s) (`else #atom -> d`
-  or `else (#a | #b) -> d`) is strongly preferred (and mandatory in self-hosted
-  `zed/selfhost/` code) so adding a new failure mode upstream never disappears
-  silently into an unrelated fallback.
+  error (`E_SYN_BARE_ELSE`), and chaining `e else ... else ...` is rejected
+  (`E_SYNTAX_CHAINED_ELSE`); combine distinct atom fallbacks into one `else`
+  clause (`e else #a -> d1, #b -> d2` or braced `e else { #a -> d1, #b -> d2 }`).
+  Explicit wildcard `e else #_ -> d` (or `e else _ -> d`) is accepted as an
+  explicit catch-all, while listing the exact failure atom(s) (`else #atom -> d`,
+  `else (#a | #b) -> d`, or multi-arm `else #a -> d1, #b -> d2`) is strongly
+  preferred (and mandatory in self-hosted `zed/selfhost/` code) so adding a new
+  failure mode upstream never disappears silently into an unrelated fallback.
 - An `else` clause listing an atom statically proved absent from `e`'s type
   emits an **unreachable `else` diagnostic** (with repair removing the dead
   atom).

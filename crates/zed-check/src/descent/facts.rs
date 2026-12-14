@@ -21,7 +21,6 @@ use crate::descent::numeric_expr::{
 use crate::descent::{DescentOrigin, SizeChangeGraph};
 use crate::env::{FnSig, TypeEnv};
 use crate::infer::CheckInputs;
-
 /// Complete per-function body summary produced by one iterative AST traversal.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FnBodyAnalysis {
@@ -45,7 +44,6 @@ pub(crate) struct FnBodyAnalysis {
     pub(crate) loop_measures: FastHashMap<ExprId, ExprId>,
     pub(crate) annotated_local_decls: Vec<DeclId>,
 }
-
 /// Inputs describing the callable currently being analyzed.
 pub(crate) struct FnWalkSpec<'a> {
     pub(crate) def_id: DefId,
@@ -55,7 +53,6 @@ pub(crate) struct FnWalkSpec<'a> {
     pub(crate) explicit_measure: Option<&'a AffineExpr>,
     pub(crate) scc_measures: &'a FastHashMap<DefId, AffineExpr>,
 }
-
 /// Runs the strictly iterative path-sensitive body analysis for `spec`.
 pub(crate) fn analyze_fn_body(
     env: &TypeEnv,
@@ -116,7 +113,6 @@ pub(crate) fn analyze_fn_body(
         .max(walker.branch_rec_stack.first().copied().unwrap_or(0));
     walker.out
 }
-
 pub(crate) enum WalkOp {
     Visit {
         expr: ExprId,
@@ -145,7 +141,6 @@ pub(crate) enum WalkOp {
         lambda_undo_len: usize,
     },
 }
-
 pub(crate) struct BodyWalker<'a> {
     pub(crate) env: &'a TypeEnv,
     pub(crate) inputs: &'a CheckInputs<'a>,
@@ -219,7 +214,6 @@ impl BodyWalker<'_> {
             }
         }
     }
-
     pub(crate) fn push_scope_mark(&self, stack: &mut Vec<WalkOp>) {
         stack.push(WalkOp::RestoreScope {
             guards_len: self.guards.len(),
@@ -306,7 +300,13 @@ impl BodyWalker<'_> {
             self.shadowed_syms.push(sym);
             return;
         }
-        if let Some(aff) = extract_affine_expr(self.inputs.ast, self.inputs.interner, value) {
+        if self
+            .env
+            .expr_types
+            .get(value.0)
+            .is_some_and(|&t| extract_param_interval(&self.env.arena, t).is_some())
+            && let Some(aff) = extract_affine_expr(self.inputs.ast, self.inputs.interner, value)
+        {
             self.local_defs.push((sym, aff));
         }
     }

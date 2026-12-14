@@ -4,18 +4,19 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_zir::{ApplyTarget, FuncId, NodeKind, PrimOp, RegionId, ZirModule};
+use zed_hash::FastHashSet;
+use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueOrigin, ZirModule};
 
 use crate::inline_small::compute_recursive_funcs;
 use crate::inline_small_clone::push_child_regions;
 use crate::inline_small_else::build_special_func_mask;
 use crate::wave_o8_util::compute_region_preorder_and_crypto;
 
-use super::CrossFnFuseConfig;
 use super::clone::collect_subtree_regions;
 use super::role_scan::{
     is_collection_candidate_param, param_is_exclusively_consumed, value_is_fresh_collection,
 };
+use super::{CrossFnFuseConfig, CrossFnFuseStats};
 
 /// Inter-procedural collection producer/consumer classification of a pure
 /// non-recursive function.
@@ -82,6 +83,7 @@ pub(super) struct FuncAnalysis {
     pub(super) pure_clonable: Vec<bool>,
     pub(super) node_counts: Vec<usize>,
     pub(super) roles: Vec<CollectionRole>,
+    pub(super) consumed_params: Vec<Vec<u32>>,
     pub(super) bottom_up_order: Vec<FuncId>,
 }
 
@@ -133,6 +135,7 @@ pub(super) fn analyze_module_funcs(module: &ZirModule, cfg: &CrossFnFuseConfig) 
     let mut pure_clonable = vec![false; n];
     let mut node_counts = vec![0usize; n];
     let mut roles = vec![CollectionRole::None; n];
+    let mut consumed_params = vec![Vec::new(); n];
 
     for &fid in &bottom_up_order {
         let i = fid.index();
@@ -147,7 +150,9 @@ pub(super) fn analyze_module_funcs(module: &ZirModule, cfg: &CrossFnFuseConfig) 
             node_counts[i] = nc;
             if nc <= cfg.max_callee_nodes {
                 pure_clonable[i] = true;
-                roles[i] = classify_func_body_role(module, body, &roles);
+                let (r, cp) = classify_func_body_role(module, body, &roles);
+                roles[i] = r;
+                consumed_params[i] = cp;
             }
         }
     }
@@ -161,6 +166,7 @@ pub(super) fn analyze_module_funcs(module: &ZirModule, cfg: &CrossFnFuseConfig) 
         pure_clonable,
         node_counts,
         roles,
+        consumed_params,
         bottom_up_order,
     }
 }
@@ -182,15 +188,19 @@ pub(super) fn refresh_func_summary(
         fa.pure_body[i] = true;
         fa.node_counts[i] = nc;
         fa.pure_clonable[i] = nc <= cfg.max_callee_nodes;
-        fa.roles[i] = if fa.pure_clonable[i] {
-            classify_func_body_role(module, body, &fa.roles)
+        if fa.pure_clonable[i] {
+            let (r, cp) = classify_func_body_role(module, body, &fa.roles);
+            fa.roles[i] = r;
+            fa.consumed_params[i] = cp;
         } else {
-            CollectionRole::None
-        };
+            fa.roles[i] = CollectionRole::None;
+            fa.consumed_params[i].clear();
+        }
     } else {
         fa.pure_body[i] = false;
         fa.pure_clonable[i] = false;
         fa.roles[i] = CollectionRole::None;
+        fa.consumed_params[i].clear();
     }
 }
 
@@ -298,9 +308,9 @@ fn classify_func_body_role(
     module: &ZirModule,
     body: RegionId,
     callee_roles: &[CollectionRole],
-) -> CollectionRole {
+) -> (CollectionRole, Vec<u32>) {
     let Some(reg) = module.regions.get(body) else {
-        return CollectionRole::None;
+        return (CollectionRole::None, Vec::new());
     };
     let produces = reg
         .results
@@ -309,20 +319,110 @@ fn classify_func_body_role(
         .filter(|_| reg.results.len() == 1)
         .is_some_and(|ret| value_is_fresh_collection(module, ret, 0));
 
-    let mut consumed_param: Option<u32> = None;
+    let mut consumed = Vec::new();
     let regions = collect_subtree_regions(module, body);
     for (p_idx, &p_vid) in reg.params.iter().enumerate() {
         if is_collection_candidate_param(module, p_vid)
             && param_is_exclusively_consumed(module, body, &regions, p_idx, p_vid, callee_roles)
         {
-            consumed_param = Some(u32::try_from(p_idx).unwrap_or(0));
-            break;
+            consumed.push(u32::try_from(p_idx).unwrap_or(0));
         }
     }
-    match (produces, consumed_param) {
+    let role = match (produces, consumed.first().copied()) {
         (true, Some(param_idx)) => CollectionRole::CollectionTransformer { param_idx },
         (true, None) => CollectionRole::CollectionProducer,
         (false, Some(param_idx)) => CollectionRole::CollectionConsumer { param_idx },
         (false, None) => CollectionRole::None,
+    };
+    (role, consumed)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pulls sibling producer calls feeding other consumed parameter slots of a multi-input consumer"
+)]
+pub(super) fn pull_sibling_producers(
+    module: &ZirModule,
+    caller_fid: FuncId,
+    rid: RegionId,
+    cnid: NodeId,
+    c_fid: FuncId,
+    claimed: &FastHashSet<NodeId>,
+    fa: &FuncAnalysis,
+    cfg: &super::CrossFnFuseConfig,
+    call_nodes: &mut Vec<NodeId>,
+    estimated_growth: &mut usize,
+) {
+    let ins = module.node_inputs(cnid).unwrap_or(&[]);
+    let c_idx = c_fid.index();
+    let Some(slots) = fa.consumed_params.get(c_idx) else {
+        return;
+    };
+    if slots.len() < 2 {
+        return;
+    }
+    for &slot_u32 in slots {
+        let Some(pnid) = ins
+            .get(slot_u32 as usize)
+            .and_then(|&v| module.values.get(v))
+            .and_then(|d| match d.origin {
+                ValueOrigin::NodeOutput { node, index: 0 } => Some(node),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        if call_nodes.contains(&pnid) || claimed.contains(&pnid) {
+            continue;
+        }
+        let Some(p_fid) = module.nodes.get(pnid).and_then(|pnode| match pnode.kind {
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(p_fid),
+            } if pnode.region == rid => Some(p_fid),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let p_idx = p_fid.index();
+        if p_idx >= fa.roles.len()
+            || p_fid == caller_fid
+            || fa.recursive[p_idx]
+            || fa.cryptosafe[p_idx]
+            || fa.special_callee[p_idx]
+            || !fa.pure_clonable[p_idx]
+            || !fa.roles[p_idx].is_producer()
+            || fa.node_counts[p_idx] > cfg.max_callee_nodes
+        {
+            continue;
+        }
+        call_nodes.push(pnid);
+        *estimated_growth += fa.node_counts[p_idx];
+    }
+}
+
+pub(super) fn count_cryptosafe_caller_skips(
+    module: &ZirModule,
+    caller_fid: FuncId,
+    fa: &FuncAnalysis,
+    stats: &mut CrossFnFuseStats,
+) {
+    let Some(body) = module.funcs.get(caller_fid).map(|f| f.body) else {
+        return;
+    };
+    for rid in collect_subtree_regions(module, body) {
+        if let Some(reg) = module.regions.get(rid) {
+            for &nid in &reg.nodes {
+                if let Some(NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                }) = module.nodes.get(nid).map(|n| n.kind)
+                    && callee.index() < fa.roles.len()
+                    && (fa.roles[callee.index()].is_producer()
+                        || fa.roles[callee.index()].is_consumer()
+                        || !fa.cryptosafe[callee.index()])
+                {
+                    stats.skipped_cryptosafe += 1;
+                }
+            }
+        }
     }
 }

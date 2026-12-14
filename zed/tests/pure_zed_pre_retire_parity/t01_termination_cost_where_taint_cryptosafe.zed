@@ -1,0 +1,124 @@
+//! Pre-retirement parity suite 01: termination descent, cost bounds, nested `where`-refinements, taint
+//! sanitization, and `@cryptosafe` constant-time propagation.
+//!
+//! - Closes: crates/zed-check/tests/audit_term_where_sec_regressions.rs
+//! - Closes: crates/zed-check/tests/audit_term_where_sec_cov.rs
+//! - Closes: crates/zed-verify/tests/termination_verify.rs
+//! - Closes: crates/zed-verify/tests/termination_adversarial_a.rs
+//! - Closes: crates/zedc/tests/cost_bridge.rs
+
+/// Refined positive even integer (`where` predicate).
+type PosEven = (n: int where n > 0 && n mod 2 == 0);
+
+/// Refined bounded percentage (`0..=100`).
+type Pct = (p: int where p >= 0 && p <= 100);
+
+/// Secret-bearing crypto state record.
+struct KeyState { acc: int, round: int }
+
+/// Lexicographic structural descent on `(m, n)` (Ackermann-like bounded recurrence).
+lex_step(m: int[0..=3], n: int[0..]) -> int[0..] {
+  if m == 0 { n + 1 } else if n == 0 { lex_step(m - 1, 1) } else { lex_step(m - 1, lex_step(m, n - 1)) }
+} test { (0, 5) -> 6, (1, 5) -> 7, (2, 5) -> 13 }
+
+/// Structural descent with local variable computing `step` before recursive call.
+descent_shadow(n: int[0..=64]) -> int {
+  if n <= 0 { 0 } else {
+    step = n - 1;
+    val = n * 2;
+    val + descent_shadow(step)
+  }
+} test { 0 -> 0, 5 -> 30 }
+
+/// Mutual recursion SCC (`is_even_rec` <-> `is_odd_rec`) with strict structural decrease.
+is_even_rec(n: int[0..=100]) -> bool = if n == 0 then true else is_odd_rec(n - 1) test {
+  42 -> true,
+  41 -> false,
+}
+
+/// Mutual recursion SCC counterpart.
+is_odd_rec(n: int[0..=100]) -> bool = if n == 0 then false else is_even_rec(n - 1) test {
+  41 -> true,
+  42 -> false,
+}
+
+/// Produces a refined `PosEven` with statically proved `@ensure` bounds.
+@ensure(2 * k >= 2 && 2 * k <= 200)
+make_pos_even(k: int[1..=100]) -> PosEven = 2 * k;
+
+/// Clamps an integer into refined `Pct` (`0..=100`).
+clamp_pct(x: int) -> Pct {
+  lo = if x < 0 then 0 else x;
+  if lo > 100 then 100 else lo
+} test { -99 -> 0, 42 -> 42, 999 -> 100 }
+
+/// Sanitizes untrusted external input into `#clean`-tainted text.
+@sanitizer
+sanitize_header(raw: Utf8String) -> Utf8String with taint(#clean) = "HDR:" ++ raw.trim;
+
+/// Consumes only `#clean`-tainted header values.
+header_byte_len(h: Utf8String with taint(#clean)) -> int = h.byte_len;
+
+/// Branchless constant-time select (`cond` must be `0` or `1`) safe under `@cryptosafe`.
+@cryptosafe
+ct_select(cond: int, a: int, b: int) -> int {
+  mask = 0 - cond;
+  bitXor(b, bitAnd(bitXor(a, b), mask))
+} test { (1, 1234, 5678) -> 1234, (0, 1234, 5678) -> 5678 }
+
+/// Constant-time multi-round state mixing over a struct with zero secret-dependent branches.
+@cryptosafe
+ct_mix_rounds(seed: int, key: int, rounds: int[1..=16]) -> KeyState {
+  st = loop r {
+    initial .acc = seed;
+    while r < rounds;
+    mixed = bitXor(acc * 31 + key, shr(acc, 3));
+    acc' = bitAnd(mixed, 65535);
+  };
+  KeyState(acc: st.acc, round: rounds)
+}
+
+/// Verifies lexicographic, shadowed, and mutually recursive structural descent termination.
+test_termination_descent_and_scc() -> bool {
+  lex_step(0, 5) == 6
+    && lex_step(1, 5) == 7
+    && lex_step(2, 5) == 13
+    && descent_shadow(0) == 0
+    && descent_shadow(5) == 30
+    && is_even_rec(42)
+    && !is_even_rec(41)
+    && is_odd_rec(41)
+}
+
+/// Verifies nested `where` refinements and statically proved `@ensure` postconditions.
+test_where_refinements_and_ensure() -> bool {
+  e1: PosEven = make_pos_even(1);
+  e2: PosEven = make_pos_even(50);
+  p_lo: Pct = clamp_pct(-99);
+  p_mid: Pct = clamp_pct(42);
+  p_hi: Pct = clamp_pct(999);
+  e1 == 2 && e2 == 100 && e1 mod 2 == 0 && e2 mod 2 == 0 && p_lo == 0 && p_mid == 42 && p_hi == 100
+}
+
+/// Verifies taint sanitization boundary and `@cryptosafe` struct/loop mixing.
+test_taint_and_cryptosafe_mixing() -> bool {
+  raw = "  token-99  " with taint(#untrusted);
+  clean = sanitize_header(raw);
+  st1 = ct_mix_rounds(17, 99, 8);
+  st2 = ct_mix_rounds(17, 99, 8);
+  st3 = ct_mix_rounds(17, 100, 8);
+  header_byte_len(clean) == 12
+    && ct_select(1, 1234, 5678) == 1234
+    && ct_select(0, 1234, 5678) == 5678
+    && st1.round == 8
+    && st1.acc == st2.acc
+    && st1.acc != st3.acc
+}
+
+/// Runs all pre-retirement parity 01 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_termination_descent_and_scc() then 1 else 0;
+  b1 = if test_where_refinements_and_ensure() then 1 else 0;
+  b2 = if test_taint_and_cryptosafe_mixing() then 1 else 0;
+  b0 + b1 + b2
+}

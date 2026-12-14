@@ -27,14 +27,14 @@ use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit};
-use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, InitTarget, Stmt, StmtId};
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt, StmtId};
 
 use crate::env::TypeEnv;
 
 use super::cryptosafe_bind::{
     annots_cryptosafe_mask, annots_secret_mask, ast_type_secret_mask, cryptosafe_call_mask,
-    facet_call_secret_mask, record_bind_secret, record_init_secret, record_push_secret,
-    scan_callable_decl_crypto, scan_params_crypto,
+    facet_call_secret_mask, index_struct_field_types, record_bind_secret, record_init_secret,
+    record_push_secret, scan_callable_decl_crypto, scan_params_crypto,
 };
 use super::dead_branch::DeadBranchTable;
 use super::walk::{push_non_block_children, push_stmt_body_exprs};
@@ -70,6 +70,7 @@ pub(super) struct CryptoScan {
     pub(super) def_lambdas: FastHashMap<DefId, ExprId>,
     pub(super) call_sites: Vec<ExprId>,
     pub(super) ct_candidates: Vec<(ExprId, ExprId)>,
+    pub(super) struct_field_tids: FastHashMap<DefId, Vec<zed_syntax::ast::TypeId>>,
 }
 
 impl CryptoScan {
@@ -92,6 +93,7 @@ impl CryptoScan {
             def_lambdas: FastHashMap::default(),
             call_sites: Vec::new(),
             ct_candidates: Vec::new(),
+            struct_field_tids: FastHashMap::default(),
         }
     }
 }
@@ -195,6 +197,7 @@ fn collect_cryptosafe_and_secrets(
     top_decls: &[DeclId],
     scan: &mut CryptoScan,
 ) {
+    index_struct_field_types(ctx, scan);
     let mut decl_work: Vec<(DeclId, u64)> = top_decls.iter().rev().map(|&d| (d, 0)).collect();
     let mut expr_work: Vec<(ExprId, u64, Vec<ExprId>)> = Vec::new();
     let mut kids: Vec<ExprId> = Vec::new();
@@ -256,7 +259,7 @@ fn scan_decl_crypto(
             );
         }
         Decl::Signature { ty, .. } => {
-            let sm = ast_type_secret_mask(ctx.ast, *ty, ctx.interner, scan);
+            let sm = ast_type_secret_mask(ctx, *ty, scan);
             if sm != 0
                 && let Some(def_id) = ctx.resolved.decl_def(did)
             {
@@ -443,28 +446,7 @@ fn scan_stmt_crypto(
             record_push_secret(ctx, target, *value, pc_guards, scan);
         }
         Some(Stmt::Initial { target, value, .. }) => {
-            let sp = ctx.ast.stmt_span(sid);
-            record_init_secret(ctx, target, *value, sp, scan);
-            if let Some(span) = sp {
-                let syms: &[SymId] = match target {
-                    InitTarget::Typed { name, .. } | InitTarget::Indexed { name, .. } => {
-                        std::slice::from_ref(name)
-                    }
-                    InitTarget::Names(syms) => syms,
-                    InitTarget::FrameBoundary { .. } => &[],
-                };
-                for &s in syms {
-                    if let Some(d) = ctx.env.binder_def(s, span) {
-                        scan.loop_defs.insert(d);
-                        if let Some(nm) = ctx.interner.resolve(s) {
-                            scan.loop_defs_by_name
-                                .entry(nm.to_owned())
-                                .or_default()
-                                .push(d);
-                        }
-                    }
-                }
-            }
+            record_init_secret(ctx, target, *value, ctx.ast.stmt_span(sid), scan);
         }
         _ => {}
     }

@@ -196,3 +196,43 @@ fn catches_multi_attr_attribute_cmd_and_partial_modifier_bypasses() {
         format!("{CLEAN_SAMPLE}\n@[inline, simp] def helper (partial : Nat) : Nat := partial\n");
     assert!(compute_lean_baseline(&benign).is_ok());
 }
+
+#[test]
+fn catches_char_literal_quote_bypass_and_nested_block_comments() {
+    let quote_char_bypass = format!(
+        "{CLEAN_SAMPLE}\n{}",
+        r#"def q : Char := '"'
+axiom smuggled : False
+def q2 : Char := '"'
+"#
+    );
+    let err = compute_lean_baseline(&quote_char_bypass).unwrap_err();
+    assert!(
+        err.contains("axiom"),
+        "expected axiom detection, got: {err}"
+    );
+
+    let nested_comment_bypass = format!(
+        "{CLEAN_SAMPLE}\n/- outer /- inner -/ still comment -/\naxiom nested_bad : False\n"
+    );
+    let err2 = compute_lean_baseline(&nested_comment_bypass).unwrap_err();
+    assert!(
+        err2.contains("axiom"),
+        "expected axiom after nested comment, got: {err2}"
+    );
+
+    let benign_chars = format!(
+        "{CLEAN_SAMPLE}\n{}",
+        r#"def c1 : Char := '"'
+def c2 : Char := '\''
+def c3 : Char := '\x22'
+def c4 : Char := 'a'
+def x' : Nat := 1
+theorem t' : x' = 1 := rfl
+"#
+    );
+    assert!(compute_lean_baseline(&benign_chars).is_ok());
+    // Unterminated / invalid char escapes do not swallow code.
+    assert!(strip_lean_comments_and_strings("def a := '\\\n'").is_ok());
+    assert!(strip_lean_comments_and_strings("def a := ''").is_ok());
+}

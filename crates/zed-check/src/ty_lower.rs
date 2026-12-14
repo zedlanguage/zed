@@ -23,6 +23,7 @@ pub use crate::lit::{
 use crate::record::{StructLowerPlan, collect_raw_fields, finish_struct_lowering};
 use crate::where_refine::{
     lower_type_refinements, merge_and_refinements, propagate_alias_refinement,
+    propagate_container_refinement,
 };
 
 enum LowerStep {
@@ -32,13 +33,13 @@ enum LowerStep {
     FinishStruct(StructLowerPlan),
     FinishRecord(Vec<SymId>),
     FinishAtomApply(SymId, Vec<Option<SymId>>),
-    FinishArray,
+    FinishArray(AstTypeId),
     FinishPtr,
     FinishSizedArray(AstTypeId),
-    FinishSet(Span),
+    FinishSet(Span, AstTypeId),
     FinishMap(Span, bool),
     FinishRangeType,
-    FinishTuple(usize),
+    FinishTuple(usize, AstTypeId),
     FinishNot,
     FinishAnd(AstTypeId, Vec<AstTypeId>, Span),
     FinishOr(usize),
@@ -58,7 +59,6 @@ struct LowerCtx<'a> {
     work: Vec<LowerStep>,
     out: Vec<TypeId>,
 }
-
 /// Iteratively lowers an AST type expression into `env.arena` without native
 /// recursion (safe on arbitrarily deep nested types).
 pub fn lower_type(
@@ -70,7 +70,6 @@ pub fn lower_type(
 ) -> TypeId {
     lower_type_opt(env, ast, resolved, interner, root, None)
 }
-
 /// Iteratively lowers an AST type expression while substituting definitions in
 /// `subst` (`MuVar(i)` placeholders or formal type parameters).
 pub(crate) fn lower_type_with_subst(
@@ -108,7 +107,6 @@ fn lower_type_opt(
     }
     ctx.out.pop().unwrap_or(ctx.env.arena.never)
 }
-
 /// Iteratively lowers a registered `Decl::Struct` definition into its canonical
 /// open structural record [`TypeId`] and caches [`crate::StructInfo`].
 pub(crate) fn lower_struct_by_def(
@@ -210,13 +208,16 @@ fn step_lower(ctx: &mut LowerCtx<'_>, step: LowerStep) {
 fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
     let nev = ctx.env.arena.never;
     let ty = match step {
-        LowerStep::FinishArray
+        LowerStep::FinishArray(_)
         | LowerStep::FinishPtr
         | LowerStep::FinishRangeType
         | LowerStep::FinishNot => {
             let elem = ctx.out.pop().unwrap_or(nev);
             match step {
-                LowerStep::FinishArray => ctx.env.arena.array(elem),
+                LowerStep::FinishArray(tid) => {
+                    propagate_container_refinement(ctx.env, ctx.ast, tid);
+                    ctx.env.arena.array(elem)
+                }
                 LowerStep::FinishPtr => crate::ffi::wire::lower_ffi_ptr_type(&mut ctx.env.arena),
                 LowerStep::FinishRangeType => ctx.env.arena.range(elem),
                 _ => ctx.env.arena.neg(elem),
@@ -226,9 +227,10 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             let elem = ctx.out.pop().unwrap_or(nev);
             crate::tensor::lower_sized_array_type(ctx.env, ctx.ast, ctx.interner, tid, elem)
         }
-        LowerStep::FinishSet(span) => {
+        LowerStep::FinishSet(span, tid) => {
             let elem = ctx.out.pop().unwrap_or(nev);
             check_annotation_key_type(ctx.env, ctx.interner, elem, span);
+            propagate_container_refinement(ctx.env, ctx.ast, tid);
             ctx.env.arena.set(elem)
         }
         LowerStep::FinishMap(span, is_zset) => {
@@ -241,11 +243,14 @@ fn step_lower_combinator(ctx: &mut LowerCtx<'_>, step: LowerStep) {
             let inter = ctx.env.arena.inter(items);
             merge_and_refinements(ctx.env, tid, &children, inter, span)
         }
-        LowerStep::FinishTuple(n) | LowerStep::FinishOr(n) => {
+        LowerStep::FinishTuple(n, _) | LowerStep::FinishOr(n) => {
             let start = ctx.out.len().saturating_sub(n);
             let items: Vec<TypeId> = ctx.out.drain(start..).collect();
             match step {
-                LowerStep::FinishTuple(_) => ctx.env.arena.tuple(items),
+                LowerStep::FinishTuple(_, tid) => {
+                    propagate_container_refinement(ctx.env, ctx.ast, tid);
+                    ctx.env.arena.tuple(items)
+                }
                 _ => ctx.env.arena.union(items),
             }
         }
@@ -294,10 +299,10 @@ fn enter_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId) {
                 (Some(kind @ ("Set" | "Range" | "Vec" | "Ptr" | "Stream")), [a0]) => {
                     ctx.env.resolved_builtin_spans.insert(span);
                     let finish = match kind {
-                        "Set" => LowerStep::FinishSet(span),
+                        "Set" => LowerStep::FinishSet(span, tid),
                         "Range" => LowerStep::FinishRangeType,
                         "Ptr" => LowerStep::FinishPtr,
-                        _ => LowerStep::FinishArray,
+                        _ => LowerStep::FinishArray(tid),
                     };
                     ctx.work.extend([finish, LowerStep::Enter(a0.ty)]);
                 }
@@ -372,7 +377,7 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, ty: &AstType,
             let step = if ctx.ast.array_type_dims(tid).is_some() {
                 LowerStep::FinishSizedArray(tid)
             } else {
-                LowerStep::FinishArray
+                LowerStep::FinishArray(tid)
             };
             ctx.work.extend([step, LowerStep::Enter(*inner)]);
         }
@@ -381,7 +386,7 @@ fn enter_compound_ast_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, ty: &AstType,
             .extend([LowerStep::FinishNot, LowerStep::Enter(*inner)]),
         AstType::Tuple(items) | AstType::And(items) | AstType::Or(items) => {
             let step = match ty {
-                AstType::Tuple(_) => LowerStep::FinishTuple(items.len()),
+                AstType::Tuple(_) => LowerStep::FinishTuple(items.len(), tid),
                 AstType::And(_) => LowerStep::FinishAnd(tid, items.clone(), span),
                 _ => LowerStep::FinishOr(items.len()),
             };

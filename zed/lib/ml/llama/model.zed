@@ -22,6 +22,7 @@ import num.{f32_bits_to_f64, f64_to_f32_bits, get_f64, get_int, is_finite_f64};
 import ops.{
   KvCache,
   gqa_attention,
+  kv_cache_dims_ok,
   kv_cache_init,
   kv_cache_update,
   matvec_f64,
@@ -406,32 +407,34 @@ llama_model_from_gguf(raw: Bytes) -> LlamaModel | GgufError = match gguf_parse(r
       rms_eps: kv_f64(f, "llama.attention.layer_norm_rms_epsilon", 1e-5),
     );
     kv_dim = cfg.n_kv_heads * (cfg.dim div cfg.n_heads);
-    lp = loop l {
-      initial .ok = true;
-      initial .out: [LlamaLayerWeights] = [];
-      while l < cfg.n_layers && ok;
-      match load_layer_weights(f, l, cfg, kv_dim) {
-        #ggufTruncated -> {
-          ok' = false;
-        },
-        lw -> {
-          out' = out.push(lw);
-        },
-      };
-    };
-    tok_r = load_f32(f, "token_embd.weight", cfg.vocab_size * cfg.dim);
-    fn_r = load_f32(f, "output_norm.weight", cfg.dim);
-    lm_r = load_f32(f, "output.weight", cfg.vocab_size * cfg.dim);
-    if !lp.ok { #ggufTruncated } else {
-      match tok_r {
-        #ggufTruncated -> #ggufTruncated,
-        tok_emb -> match fn_r {
-          #ggufTruncated -> #ggufTruncated,
-          final_norm -> match lm_r {
-            #ggufTruncated -> #ggufTruncated,
-            lm_head -> LlamaModel(cfg:, tok_emb:, layers: lp.out, final_norm:, lm_head:),
+    if !kv_cache_dims_ok(cfg.n_layers, cfg.max_seq, kv_dim) { #ggufBadDims } else {
+      lp = loop l {
+        initial .ok = true;
+        initial .out: [LlamaLayerWeights] = [];
+        while l < cfg.n_layers && ok;
+        match load_layer_weights(f, l, cfg, kv_dim) {
+          #ggufTruncated -> {
+            ok' = false;
           },
-        },
+          lw -> {
+            out' = out.push(lw);
+          },
+        };
+      };
+      tok_r = load_f32(f, "token_embd.weight", cfg.vocab_size * cfg.dim);
+      fn_r = load_f32(f, "output_norm.weight", cfg.dim);
+      lm_r = load_f32(f, "output.weight", cfg.vocab_size * cfg.dim);
+      if !lp.ok { #ggufTruncated } else {
+        match tok_r {
+          #ggufTruncated -> #ggufTruncated,
+          tok_emb -> match fn_r {
+            #ggufTruncated -> #ggufTruncated,
+            final_norm -> match lm_r {
+              #ggufTruncated -> #ggufTruncated,
+              lm_head -> LlamaModel(cfg:, tok_emb:, layers: lp.out, final_norm:, lm_head:),
+            },
+          },
+        }
       }
     }
   },

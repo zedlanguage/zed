@@ -47,15 +47,27 @@ import intern.interner.{SymId};
 
 import span.types.{Span, span_synthetic};
 
-import syntax.ast.{arena_expr, arena_stmt, arena_stmt_span};
+import check.diag.{E_NON_EXHAUSTIVE_MATCH};
+
+import check.diag_constraints.{push_constrained_diag};
+
+import diag.model.{diag_error};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat, arena_stmt, arena_stmt_span};
 
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
 
-import syntax.ast.ids.{StmtId};
+import syntax.ast.ids.{ExprId, PatId, StmtId};
 
-import types.arena_node.{TypeId};
+import types.arena_node.{TypeArena, TypeId};
 
 import types.arena_ops.{ty_union};
+
+import types.union.pat.{PatArena, PatNode, pat_alloc, pat_arena_new};
+
+import types.union.tracker_state.{MatchTracker};
+
+import types.union_tracker.{tracker_check_arm, tracker_empty, tracker_is_exhaustive, tracker_new};
 
 /// Dispatches statement, block, `if`/`else`, `else`-chain, `match`, lambda, and call completion steps.
 infer_dispatch_ctrl(
@@ -161,22 +173,45 @@ local dispatch_else_match_call(
   },
   #afterMatchScrut(id, arms, mode) -> {
     (vr, sty) = infer_pop_one(vals, env.arena.never);
-    (env, work.push(#nextMatchArm(id, arms, 0, sty, [], mode)), vr, frames)
+    (e1, mtys, deads) = precheck_s5a_match(env, inputs, id, arms, sty);
+    (e1, work.push(#nextMatchArm(id, arms, 0, sty, [], mtys, deads, mode)), vr, frames)
   },
-  #nextMatchArm(id, arms, idx, sty, atys, mode) -> if idx >= arms.len {
+  #nextMatchArm(id, arms, idx, sty, atys, mtys, deads, mode) -> if idx >= arms.len {
     u = ty_union(env.arena, atys);
     (type_env_set_expr_type(env with { arena = u.arena }, id, u.id), work, vals.push(u.id), frames)
   } else {
     arm = arms[idx] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+    mty = mtys[idx] else #outOfBounds -> sty;
     (e1, mark) = type_env_begin_tx(env);
-    e2 = bind_pat_type(e1, inputs.ast, inputs.resolved, arm.pat, sty);
-    nxt = #afterMatchArm(id, arms, idx, sty, atys, mode, mark);
-    (e2, work.push(nxt).push(#enterExpr(arm.body, mode)), vals, frames)
+    e2 = bind_pat_type(e1, inputs.ast, inputs.resolved, arm.pat, mty);
+    match arm.guard {
+      #none -> {
+        nxt = #afterMatchArm(id, arms, idx, sty, atys, mtys, deads, mode, mark);
+        (e2, work.push(nxt).push(#enterExpr(arm.body, mode)), vals, frames)
+      },
+      g -> {
+        nxt = #afterMatchGuard(id, arms, idx, sty, atys, mtys, deads, mode, mark);
+        (e2, work.push(nxt).push(#enterExpr(g, #synth)), vals, frames)
+      },
+    }
   },
-  #afterMatchArm(id, arms, idx, sty, atys, mode, mark) -> {
+  #afterMatchGuard(id, arms, idx, sty, atys, mtys, deads, mode, mark) -> {
+    (vr, gty) = infer_pop_one(vals, env.arena.never);
+    arm = arms[idx] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+    gsp = match arm.guard {
+      #none -> arm.span,
+      g -> { arena_expr_span(inputs.ast, g) else #none -> arm.span },
+    };
+    (e1, _catoms, _sb) = check_if_cond_ty(env, inputs, gty, gsp);
+    nxt = #afterMatchArm(id, arms, idx, sty, atys, mtys, deads, mode, mark);
+    (e1, work.push(nxt).push(#enterExpr(arm.body, mode)), vr, frames)
+  },
+  #afterMatchArm(id, arms, idx, sty, atys, mtys, deads, mode, mark) -> {
     (vr, aty) = infer_pop_one(vals, env.arena.never);
     e1 = type_env_rollback_branch_narrowings(env, mark);
-    (e1, work.push(#nextMatchArm(id, arms, idx + 1, sty, atys.push(aty), mode)), vr, frames)
+    dead = deads[idx] else #outOfBounds -> false;
+    atys1 = if dead then atys else atys.push(aty);
+    (e1, work.push(#nextMatchArm(id, arms, idx + 1, sty, atys1, mtys, deads, mode)), vr, frames)
   },
   other -> dispatch_call_and_fn(env, inputs, other, work, vals, frames),
 };
@@ -326,4 +361,138 @@ local step_exec_stmt(
     },
     _ -> (env, work, vals, frames),
   }
+}
+
+/// Lowers a non-compound surface AST pattern [pid] into [PatArena].
+local lower_s5a_leaf_pat(ast: AstArena, arena: TypeArena, pats: PatArena, pid: PatId) -> (
+  PatArena,
+  int,
+) = match arena_pat(ast, pid) {
+  #wild -> {
+    o = pat_alloc(pats, #wild);
+    (o.pats, o.idx)
+  },
+  #name(_) -> {
+    o = pat_alloc(pats, #wild);
+    (o.pats, o.idx)
+  },
+  #bool(b) -> {
+    o = pat_alloc(pats, #exact(if b then arena.bool_true.raw else arena.bool_false.raw));
+    (o.pats, o.idx)
+  },
+  #string(sym) -> {
+    o = pat_alloc(pats, #strLit(sym.raw));
+    (o.pats, o.idx)
+  },
+  #int(_) -> {
+    o = pat_alloc(pats, #opaque(arena.int_ty.raw));
+    (o.pats, o.idx)
+  },
+  #atom(pa) -> if pa.ordered.len == 0 && pa.fields.len == 0 {
+    o = pat_alloc(pats, #atom((pa.name.raw, false, 0)));
+    (o.pats, o.idx)
+  } else {
+    w = pat_alloc(pats, #wild);
+    o = pat_alloc(w.pats, #atom((pa.name.raw, true, w.idx)));
+    (o.pats, o.idx)
+  },
+  _ -> {
+    o = pat_alloc(pats, #wild);
+    (o.pats, o.idx)
+  },
+};
+
+/// Lowers a surface AST pattern [pid] into [PatArena] for `s5a_core` exhaustiveness tracking.
+local lower_s5a_pat(ast: AstArena, arena: TypeArena, pats: PatArena, pid: PatId) -> (
+  PatArena,
+  int,
+) = match arena_pat(ast, pid) {
+  #or(alts) -> {
+    st = loop i {
+      initial .ps = pats;
+      initial .idxs: [int] = [];
+      while i < alts.len;
+      aid = alts[i] else #outOfBounds -> -1;
+      (ps1, aidx) = lower_s5a_leaf_pat(ast, arena, ps, aid);
+      ps' = ps1;
+      idxs' = idxs.push(aidx);
+    };
+    o = pat_alloc(st.ps, #or(st.idxs));
+    (o.pats, o.idx)
+  },
+  #tuple(items) -> {
+    st = loop i {
+      initial .ps = pats;
+      initial .idxs: [int] = [];
+      while i < items.len;
+      iid = items[i] else #outOfBounds -> -1;
+      (ps1, iidx) = lower_s5a_leaf_pat(ast, arena, ps, iid);
+      ps' = ps1;
+      idxs' = idxs.push(iidx);
+    };
+    o = pat_alloc(st.ps, #tuple(st.idxs));
+    (o.pats, o.idx)
+  },
+  _ -> lower_s5a_leaf_pat(ast, arena, pats, pid),
+};
+
+/// Checks arm [idx] against [tr], emitting `E_UNREACHABLE_ARM` if dead and returning narrowed type.
+local check_s5a_match_arm(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  pats: PatArena,
+  tr: MatchTracker,
+  idx: int,
+  arm: MatchArm,
+  sty: TypeId,
+) -> (TypeEnv, PatArena, MatchTracker, TypeId, bool) {
+  (pats1, pidx) = lower_s5a_pat(inputs.ast, env.arena, pats, arm.pat);
+  guarded = arm.guard is not #none;
+  match tracker_check_arm(tr, env.arena, pats1, idx, pidx, guarded) {
+    #refusal(_) -> (env, pats1, tr, sty, false),
+    #ok(res) -> {
+      e1 = env with { arena = res.arena };
+      if !res.outcome.reachable {
+        d = diag_error("E_UNREACHABLE_ARM", arm.span, "unreachable match arm");
+        e2 = push_constrained_diag(e1, inputs.interner, d);
+        (e2, pats1, res.tracker, e2.arena.never, true)
+      } else { (e1, pats1, res.tracker, TypeId(raw: res.outcome.matched_ty), false) }
+    },
+  }
+}
+
+/// Pre-checks match arms with [MatchTracker] for reachability, narrowing, and exhaustiveness.
+local precheck_s5a_match(env: TypeEnv, inputs: CheckInputs, id: ExprId, arms: [MatchArm], sty: TypeId) -> (
+  TypeEnv,
+  [TypeId],
+  [bool],
+) {
+  tr0 = match tracker_new(env.arena, sty.raw) { #ok(t) -> t, #refusal(_) -> tracker_empty(env.arena) };
+  st = loop i {
+    initial .e = env;
+    initial .ps = pat_arena_new();
+    initial .tr = tr0;
+    initial .mtys: [TypeId] = [];
+    initial .deads: [bool] = [];
+    while i < arms.len;
+    arm = arms[i] else #outOfBounds -> MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
+    (e1, ps1, tr1, mty, dead) = check_s5a_match_arm(e, inputs, ps, tr, i, arm, sty);
+    e' = e1;
+    ps' = ps1;
+    tr' = tr1;
+    mtys' = mtys.push(mty);
+    deads' = deads.push(dead);
+  };
+  ef = match tracker_is_exhaustive(st.tr, st.e.arena) {
+    #ok(ex) -> if ex { st.e } else {
+      sp = arena_expr_span(inputs.ast, id) else #none -> span_synthetic();
+      push_constrained_diag(
+        st.e,
+        inputs.interner,
+        diag_error(E_NON_EXHAUSTIVE_MATCH, sp, "non-exhaustive match expression"),
+      )
+    },
+    #refusal(_) -> st.e,
+  };
+  (ef, st.mtys, st.deads)
 }

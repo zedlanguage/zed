@@ -36,6 +36,14 @@ pub(super) fn collect_callee_indices(
             | Expr::Name(_) => {
                 record_res_edges(resolved, eid, def_to_idx, &mut seen, &mut out);
             }
+            Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. }
+                if !matches!(
+                    resolved.expr_resolution(*receiver),
+                    Some(Resolution::UnitQual(_))
+                ) =>
+            {
+                record_res_edges(resolved, eid, def_to_idx, &mut seen, &mut out);
+            }
             _ => {}
         }
         push_expr_children(ast, expr, &mut stack);

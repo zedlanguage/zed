@@ -15,7 +15,7 @@ use self::alloc_ops::{
     is_heap_allocating_method_name, is_patch_or_splice_coll_op,
 };
 use crate::descent::facts::{BodyWalker, WalkOp, push_args, push_non_tail};
-use crate::descent::facts_pat::is_finite_collection_ty;
+use crate::descent::facts_pat::{collect_loop_shadow_names, is_finite_collection_ty};
 
 impl BodyWalker<'_> {
     pub(crate) fn visit_call(
@@ -435,10 +435,11 @@ impl BodyWalker<'_> {
         self.out.has_fuel_op_in_closure |= self.lambda_depth > 0;
         self.push_scope_mark(stack);
         stack.push(WalkOp::ExitLoop);
+        self.out.local_binding_count += usize::from(step_var.is_some());
+        let loop_shadow = collect_loop_shadow_names(self.inputs.ast, body, step_var);
         push_non_tail(body, stack);
-        if let Some(t) = step_var {
-            self.out.local_binding_count += 1;
-            stack.push(WalkOp::ShadowSyms(vec![t]));
+        if !loop_shadow.is_empty() {
+            stack.push(WalkOp::ShadowSyms(loop_shadow));
         }
         stack.push(WalkOp::EnterLoop);
     }

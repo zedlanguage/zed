@@ -11,7 +11,9 @@ use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, 
 use crate::inline_small_clone::push_child_regions;
 
 use super::analyze::FuncAnalysis;
+use super::analyze::{count_cryptosafe_caller_skips, pull_sibling_producers};
 use super::clone::collect_subtree_regions;
+use super::hoist_parfold::is_else_parfold_use;
 use super::role_scan::{is_local_loop_consumer, value_in_keypaths, verify_local_len_exclusivity};
 use super::{CrossFnFuseConfig, CrossFnFuseStats};
 
@@ -72,33 +74,6 @@ pub(super) fn find_caller_fusion_clusters(
         );
     }
     clusters
-}
-
-fn count_cryptosafe_caller_skips(
-    module: &ZirModule,
-    caller_fid: FuncId,
-    fa: &FuncAnalysis,
-    stats: &mut CrossFnFuseStats,
-) {
-    let Some(body) = module.funcs.get(caller_fid).map(|f| f.body) else {
-        return;
-    };
-    for rid in collect_subtree_regions(module, body) {
-        if let Some(reg) = module.regions.get(rid) {
-            for &nid in &reg.nodes {
-                if let Some(NodeKind::Apply {
-                    target: ApplyTarget::Direct(callee),
-                }) = module.nodes.get(nid).map(|n| n.kind)
-                    && callee.index() < fa.roles.len()
-                    && (fa.roles[callee.index()].is_producer()
-                        || fa.roles[callee.index()].is_consumer()
-                        || !fa.cryptosafe[callee.index()])
-                {
-                    stats.skipped_cryptosafe += 1;
-                }
-            }
-        }
-    }
 }
 
 #[expect(
@@ -264,6 +239,18 @@ fn expand_cluster_from(
             if !call_nodes.contains(&cnid) {
                 call_nodes.push(cnid);
                 estimated_growth += cost;
+                pull_sibling_producers(
+                    module,
+                    caller_fid,
+                    rid,
+                    cnid,
+                    c_fid,
+                    claimed,
+                    fa,
+                    cfg,
+                    &mut call_nodes,
+                    &mut estimated_growth,
+                );
                 if fa.roles[c_fid.index()].is_producer()
                     && let Some(&next_mid) = module
                         .node_outputs(cnid)
@@ -445,10 +432,9 @@ fn classify_mid_use_in_region(
             else {
                 return false;
             };
-            let slot = s.ins.iter().position(|&v| v == s.mid).unwrap_or(usize::MAX);
-            if fa.roles[cons_fid.index()].consumed_param()
-                != Some(u32::try_from(slot).unwrap_or(u32::MAX))
-            {
+            let slot = u32::try_from(s.ins.iter().position(|&v| v == s.mid).unwrap_or(usize::MAX))
+                .unwrap_or(u32::MAX);
+            if !fa.consumed_params[cons_fid.index()].contains(&slot) {
                 stats.skipped_escaping += usize::from(s.is_root);
                 return false;
             }
@@ -468,6 +454,14 @@ fn classify_mid_use_in_region(
         }
         NodeKind::Prim(PrimOp::ArrayLen | PrimOp::RangeLen) if !s.child_hit && s.ins == [s.mid] => {
             acc.len_nodes.push(s.unid);
+            true
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm: None,
+        } if is_else_parfold_use(module, body, arms, s.mid) => {
+            *acc.fan_out += 1;
             true
         }
         NodeKind::Gamma { .. } | NodeKind::Theta { .. }

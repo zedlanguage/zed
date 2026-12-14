@@ -3,12 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BindTarget, CallArg, Expr, ExprId, InitTarget, Param, Pat, PatField, PatId,
-    PushTarget, RemapClause, Type as AstType, TypeFacet, TypeId as AstTypeId,
+    Annot, AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InitTarget, Param, Pat,
+    PatField, PatId, PushTarget, RemapClause, StructField, Type as AstType, TypeFacet,
+    TypeId as AstTypeId,
 };
 
 use super::cryptosafe::{CryptoCtx, CryptoScan, or_secret_def};
@@ -100,7 +102,7 @@ pub(super) fn scan_params_crypto(
             scan.lambda_param_defs.insert(d);
         }
         if let Some(tid) = p.ty {
-            let sm = ast_type_secret_mask(ctx.ast, tid, ctx.interner, scan);
+            let sm = ast_type_secret_mask(ctx, tid, scan);
             if sm != 0
                 && let Some(d) = pdef
             {
@@ -129,9 +131,7 @@ pub(super) fn record_bind_secret(
     pc_guards: &[ExprId],
     scan: &mut CryptoScan,
 ) {
-    let type_mask = ty.map_or(0, |tid| {
-        ast_type_secret_mask(ctx.ast, tid, ctx.interner, scan)
-    });
+    let type_mask = ty.map_or(0, |tid| ast_type_secret_mask(ctx, tid, scan));
     let peeled_lam = peel_lambda_expr(ctx.ast, value);
     for (idx, target) in targets.iter().enumerate() {
         let BindTarget::Name(sym) = *target else {
@@ -153,7 +153,7 @@ pub(super) fn record_bind_secret(
             }
             scan.bind_rhss.push((def_id, value));
         }
-        link_primed_loop_sym(ctx, sym, &[value], pc_guards, scan);
+        link_primed_loop_sym(ctx, sym, type_mask, &[value], pc_guards, scan);
     }
 }
 
@@ -170,12 +170,13 @@ pub(super) fn record_push_secret(
     let mut sources = Vec::with_capacity(1 + target.keys.len());
     sources.push(value);
     sources.extend(target.keys.iter().copied());
-    link_primed_loop_sym(ctx, sym, &sources, pc_guards, scan);
+    link_primed_loop_sym(ctx, sym, 0, &sources, pc_guards, scan);
 }
 
 fn link_primed_loop_sym(
     ctx: &CryptoCtx<'_>,
     sym: SymId,
+    type_mask: u64,
     sources: &[ExprId],
     pc_guards: &[ExprId],
     scan: &mut CryptoScan,
@@ -187,6 +188,9 @@ fn link_primed_loop_sym(
         return;
     };
     for d in defs {
+        if type_mask != 0 {
+            or_secret_def(scan, d, type_mask);
+        }
         for &src in sources {
             scan.bind_rhss.push((d, src));
         }
@@ -245,7 +249,7 @@ pub(super) fn record_init_secret(
     };
     let syms: &[SymId] = match target {
         InitTarget::Typed { name, ty } => {
-            let sm = ast_type_secret_mask(ctx.ast, *ty, ctx.interner, scan);
+            let sm = ast_type_secret_mask(ctx, *ty, scan);
             if sm != 0
                 && let Some(def_id) = ctx.env.binder_def(*name, sp)
             {
@@ -258,7 +262,16 @@ pub(super) fn record_init_secret(
         InitTarget::FrameBoundary { .. } => &[],
     };
     for &sym in syms {
-        push_binder_rhs(ctx, sym, sp, value, scan);
+        if let Some(def_id) = ctx.env.binder_def(sym, sp) {
+            scan.loop_defs.insert(def_id);
+            if let Some(name) = ctx.interner.resolve(sym) {
+                scan.loop_defs_by_name
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(def_id);
+            }
+            scan.bind_rhss.push((def_id, value));
+        }
     }
 }
 
@@ -338,24 +351,55 @@ pub(super) fn annots_secret_mask(
     mask
 }
 
+pub(super) fn index_struct_field_types(ctx: &CryptoCtx<'_>, scan: &mut CryptoScan) {
+    for raw in 0..ctx.ast.decl_count() {
+        let did = DeclId(u32::try_from(raw).unwrap_or(u32::MAX));
+        if let Some(Decl::Struct { fields, .. }) = ctx.ast.decl(did)
+            && let Some(def_id) = ctx.resolved.decl_def(did)
+        {
+            scan.struct_field_tids.insert(
+                def_id,
+                fields
+                    .iter()
+                    .filter_map(|f| match f {
+                        StructField::Typed { ty, .. } => Some(*ty),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+    }
+}
+
 pub(super) fn ast_type_secret_mask(
-    ast: &AstArena,
+    ctx: &CryptoCtx<'_>,
     root: AstTypeId,
-    interner: &Interner,
     scan: &mut CryptoScan,
 ) -> u64 {
     let mut mask = 0u64;
     let mut stack = vec![root];
+    let mut visited_defs: FastHashSet<DefId> = FastHashSet::default();
     while let Some(tid) = stack.pop() {
-        if let Some(facets) = ast.type_facets(tid) {
+        if let Some(facets) = ctx.ast.type_facets(tid) {
             for f in facets {
                 let _: &TypeFacet = f;
-                mask |= facet_call_secret_mask(ast, f.facet, &f.args, interner, scan);
+                mask |= facet_call_secret_mask(ctx.ast, f.facet, &f.args, ctx.interner, scan);
             }
         }
-        let Some(ty) = ast.ty(tid) else {
+        let Some(ty) = ctx.ast.ty(tid) else {
             continue;
         };
+        if matches!(ty, AstType::Name(_) | AstType::Apply { .. })
+            && let Some(Resolution::Single(def_id)) = ctx.resolved.type_resolution(tid)
+            && visited_defs.insert(*def_id)
+        {
+            if let Some(&body_tid) = ctx.env.type_aliases.get(def_id) {
+                stack.push(body_tid);
+            }
+            if let Some(field_tids) = scan.struct_field_tids.get(def_id) {
+                stack.extend(field_tids.iter().copied());
+            }
+        }
         if let AstType::Arrow { ret, .. } = ty {
             stack.push(*ret);
         } else {
@@ -395,7 +439,7 @@ pub(super) fn scan_callable_decl_crypto(
     expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>)>,
 ) {
     if let Some(rt) = ret_ty {
-        let sm = ast_type_secret_mask(ctx.ast, rt, ctx.interner, scan);
+        let sm = ast_type_secret_mask(ctx, rt, scan);
         if sm != 0
             && let Some(def_id) = ctx.resolved.decl_def(did)
         {

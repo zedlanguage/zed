@@ -4,7 +4,7 @@
 
 use crate::abi::{slice_from_raw, slice_from_raw_mut};
 use crate::heap::RtHeap;
-use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
+use crate::heartbeat::HeartbeatScheduler;
 use crate::wavefront::{
     CellOutcome, DpDep2D, HyperplanePlan, HyperplaneSchedule, HyperplaneWorkspace, StencilDep1D,
     StencilRing1D, WavefrontError, edit_distance_wavefront, plan_wavefront_skew_2d,
@@ -58,13 +58,7 @@ pub(crate) fn with_optional_sched<R>(
     f: impl FnOnce(Option<&HeartbeatScheduler>) -> R,
 ) -> Result<R, i64> {
     let eff = resolve_wavefront_workers(workers).map_err(|_| -2)?;
-    if eff <= 1 {
-        return Ok(f(None));
-    }
-    let sched = HeartbeatScheduler::new(HeartbeatConfig::deterministic(eff, 1)).map_err(|_| -2)?;
-    let out = f(Some(&sched));
-    sched.shutdown();
-    Ok(out)
+    crate::shared_pool::with_shared_pool(eff, f).map_err(|_| -2)
 }
 
 fn write_fail_outputs(

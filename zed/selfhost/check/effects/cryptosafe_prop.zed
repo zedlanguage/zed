@@ -261,7 +261,7 @@ record_init_secret(
   #none -> scan,
   sp -> match target {
     #typed(t) -> {
-      (sc0, sm) = ast_type_secret_mask(ctx.ast, t.ty, ctx.interner, scan);
+      (sc0, sm) = ast_type_secret_mask(ctx, t.ty, scan);
       sc1 = if sm != 0 {
         match check_env_binder_def(ctx.env, t.name, sp) { #none -> sc0, d -> or_secret_def(sc0, d.raw, sm) }
       } else { sc0 };

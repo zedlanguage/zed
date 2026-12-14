@@ -406,7 +406,14 @@ is_external_port_field(name: Utf8String) -> bool = name == "stdin"
   || name == "env"
   || name == "files"
   || name == "stdout"
-  || name == "stderr";
+  || name == "stderr"
+  || name == "net"
+  || name == "http"
+  || name == "tcp"
+  || name == "udp"
+  || name == "socket"
+  || name == "process"
+  || name == "ipc";
 
 /// Returns `true` iff [name] is an external read-facet name.
 ///
@@ -420,7 +427,11 @@ is_external_read_facet(name: Utf8String) -> bool = name == "files"
   || name == "env"
   || name == "stdin"
   || name == "dir"
-  || name == "bytes";
+  || name == "bytes"
+  || name == "net"
+  || name == "http"
+  || name == "process"
+  || name == "socket";
 
 /// Returns `true` iff [name] is a built-in external source call name.
 ///
@@ -437,7 +448,19 @@ is_external_source_call(name: Utf8String) -> bool = name == "readFile"
   || name == "connect"
   || name == "listen"
   || name == "storeRead"
-  || name == "storeGet";
+  || name == "storeGet"
+  || name == "recv"
+  || name == "recvFrom"
+  || name == "accept"
+  || name == "read"
+  || name == "readAll"
+  || name == "readStdin"
+  || name == "httpGet"
+  || name == "httpRequest"
+  || name == "fetch"
+  || name == "spawn"
+  || name == "exec"
+  || name == "runCommand";
 
 /// Appends all type handles in [items] onto [dst] in-place (`RC=1`).
 local push_tra_tids(dst: [TypeId], items: [TypeId]) -> [TypeId] = loop i {

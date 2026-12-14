@@ -12,6 +12,7 @@ import check.effects.cryptosafe_bind.{
   ast_type_secret_mask,
   cryptosafe_call_mask,
   facet_call_secret_mask,
+  index_struct_field_types,
   or_int_map,
   or_secret_def,
   record_bind_secret,
@@ -52,7 +53,7 @@ local scan_fn_like_crypto(
   sc1 = match ret_ty {
     #none -> scan,
     rt -> {
-      (sc_r, sm) = ast_type_secret_mask(ctx.ast, rt, ctx.interner, scan);
+      (sc_r, sm) = ast_type_secret_mask(ctx, rt, scan);
       if sm != 0 {
         match rv_decl_def(ctx.resolved, did) { #none -> sc_r, d -> or_secret_def(sc_r, d.raw, sm) }
       } else { sc_r }
@@ -117,7 +118,7 @@ local scan_decl_crypto(
     #function(f) -> scan_fn_like_crypto(ctx, did, false, f.params, f.ret_ty, f.body, cs_mask, sc0, expr_work),
     #method(m) -> scan_fn_like_crypto(ctx, did, true, m.params, m.ret_ty, m.body, cs_mask, sc0, expr_work),
     #signature(sig) -> {
-      (sc_s, sm) = ast_type_secret_mask(ctx.ast, sig.ty, ctx.interner, sc0);
+      (sc_s, sm) = ast_type_secret_mask(ctx, sig.ty, sc0);
       sc1 = if sm != 0 {
         match rv_decl_def(ctx.resolved, did) { #none -> sc_s, d -> or_secret_def(sc_s, d.raw, sm) }
       } else { sc_s };
@@ -380,6 +381,7 @@ local scan_expr_crypto(
 
 /// Collects `@cryptosafe` regions, secret definitions, callables, and CT candidates across [top_decls].
 collect_cryptosafe_and_secrets(ctx: CryptoCtx, top_decls: [DeclId], scan: CryptoScan) -> CryptoScan {
+  scan_idx = index_struct_field_types(ctx, scan);
   init_dw = loop {
     initial i = top_decls.len;
     initial .out: [(DeclId, int)] = [];
@@ -394,7 +396,7 @@ collect_cryptosafe_and_secrets(ctx: CryptoCtx, top_decls: [DeclId], scan: Crypto
   loop {
     initial dw = init_dw;
     initial ew: [(ExprId, int, [ExprId])] = [];
-    initial .sc = scan;
+    initial .sc = scan_idx;
     while dw.len > 0 || ew.len > 0;
     if dw.len > 0 {
       (drest, pair) = dw.pop() else #empty -> (ed, (0, 0));

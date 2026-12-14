@@ -8,7 +8,6 @@ use zed_zir::{NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule};
 
 pub(crate) const I64_MIN_128: i128 = i64::MIN as i128;
 pub(crate) const I64_MAX_128: i128 = i64::MAX as i128;
-pub(crate) const U32_MAX_128: i128 = u32::MAX as i128;
 
 pub(crate) const fn fits_i64(lo: i128, hi: i128) -> bool {
     lo <= hi && lo >= I64_MIN_128 && hi <= I64_MAX_128
@@ -205,7 +204,7 @@ pub(crate) fn eval_prim_interval(
         | P::StrByteLen
         | P::MapLen
         | P::SetLen
-        | P::RangeLen => Some((0, U32_MAX_128)),
+        | P::RangeLen => Some((0, I64_MAX_128)),
         P::BitAnd => {
             let [a, b] = inputs else { return None };
             let fb = bounds[b.index()]

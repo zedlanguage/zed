@@ -10,7 +10,7 @@ use crate::dag_exec::{
     ParForkOutcome, SpecBranchResult, SpecPolicyRuntime, eval_par_fork_all, eval_speculative_select,
 };
 use crate::heap::RtHeap;
-use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler, resolve_executor_workers};
+use crate::heartbeat::resolve_executor_workers;
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom, tag};
 
@@ -54,7 +54,11 @@ pub unsafe extern "C" fn zed_rt_par_fork_all(
     if cancelled {
         return Word::atom(PAR_BOOL_CANCELLED_ATOM);
     }
-    if has_fuel || lane_count <= 1 || pool_worker_count(lane_count) <= 1 {
+    if has_fuel
+        || lane_count <= 1
+        || pool_worker_count(lane_count) <= 1
+        || crate::shared_pool::is_nested_parallel_context()
+    {
         let out_raw = if out_slice.is_empty() {
             std::ptr::null_mut()
         } else {
@@ -115,6 +119,7 @@ pub unsafe extern "C" fn zed_rt_par_fork_spec_select(
         || headroom_pct == 0
         || headroom_pct > 50
         || pool_worker_count(lanes.len()) <= 1
+        || crate::shared_pool::is_nested_parallel_context()
     {
         // SAFETY: Exclusive `ctx` and valid `lanes`/`env`.
         return unsafe { run_spec_select_serial(ctx, lanes, env) };
@@ -164,16 +169,16 @@ fn run_all_parallel(
     env: &[Word],
     out_slice: &mut [Word],
 ) -> Word {
-    let workers = pool_worker_count(lanes.len());
-    let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1)) else {
+    let Ok(sched) = crate::shared_pool::shared_pool() else {
         return Word::atom(builtin_atom::ALLOC_FAILED);
     };
+    let _depth = crate::shared_pool::enter_depth_guard();
     let stack_limit = parent.stack.limit();
     let mem_budget = parent.heap.remaining_budget().map(|b| b as u64);
     let env_addr = env.as_ptr().expose_provenance();
     let parent_tok = parent.cancel_token().cloned();
 
-    let outcome = eval_par_fork_all(lanes.len(), &sched, parent_tok.as_ref(), |idx, tok, _| {
+    let outcome = eval_par_fork_all(lanes.len(), sched, parent_tok.as_ref(), |idx, tok, _| {
         let mut lane_ctx = make_lane_ctx(stack_limit, mem_budget, tok);
         let flag = lane_ctx.cancel_flag_ptr();
         #[expect(
@@ -187,7 +192,6 @@ fn run_all_parallel(
         };
         snapshot_and_release_lane(&mut lane_ctx, tok, res)
     });
-    sched.shutdown();
     match outcome {
         ParForkOutcome::Values(vals) => {
             materialize_outputs_atomic(&mut parent.heap, vals, out_slice)
@@ -264,10 +268,10 @@ fn run_spec_select_parallel(
     env: &[Word],
 ) -> Word {
     let arm_count = lanes.len() - 1;
-    let workers = pool_worker_count(lanes.len());
-    let Ok(sched) = HeartbeatScheduler::new(HeartbeatConfig::deterministic(workers, 1)) else {
+    let Ok(sched) = crate::shared_pool::shared_pool() else {
         return Word::atom(builtin_atom::ALLOC_FAILED);
     };
+    let _depth = crate::shared_pool::enter_depth_guard();
     let stack_limit = parent.stack.limit();
     let mem_budget = parent.heap.remaining_budget().map(|b| b as u64);
     let env_addr = env.as_ptr().expose_provenance();
@@ -283,7 +287,7 @@ fn run_spec_select_parallel(
     let (outcome, _) = eval_speculative_select(
         arm_count,
         policy,
-        &sched,
+        sched,
         parent_tok.as_ref(),
         |tok| run_spec_cond_lane(lanes[0], arm_count, stack_limit, mem_budget, env_addr, tok),
         |arm_idx, tok, _tx| {
@@ -291,7 +295,6 @@ fn run_spec_select_parallel(
         },
         &mut dummy_sink,
     );
-    sched.shutdown();
     match outcome {
         ParForkOutcome::Selected { value, .. } | ParForkOutcome::Failure(value) => {
             materialize_word(&mut parent.heap, value)

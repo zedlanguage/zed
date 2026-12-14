@@ -36,6 +36,7 @@ import stage1_driver.static_facets.{
   check_decl_annots_static,
   check_struct_grammar_static,
   empty_type_meta,
+  expr_carries_where,
   eval_static_int_expr,
   extract_facet_arg_name,
   extract_type_meta,
@@ -284,6 +285,8 @@ local check_block_static(
             if ok_iv && !static_int_in_range(iv, m_ty) {
               err_check("E_TYPE_MISMATCH: integer literal outside annotated range")
             } else { err }
+          } else if m_ty.has_where {
+            err_check("E_WHERE_REFINEMENT_UNPROVED: unproved `where` refinement on binding")
           } else { err };
           env2 = match sb.targets[0] {
             #outOfBounds -> env,
@@ -411,6 +414,8 @@ local check_fn_body_static(
         err_check("E_TAINT_RETURN_VIOLATION: tainted value returned from untainted function")
       } else if fi.ret_meta.unit != "" && ru != "" && fi.ret_meta.unit != ru {
         err_check("E_UNIT_MISMATCH: return unit `" ++ ru ++ "` != `" ++ fi.ret_meta.unit ++ "`")
+      } else if fi.ret_meta.has_where && !expr_carries_where(arena, it, env0, ret_e) {
+        err_check("E_WHERE_REFINEMENT_UNPROVED: unproved `where` refinement on return")
       } else if len_bad {
         err_check("E_WHERE_REFINEMENT_UNPROVED: string literal violates length refinement")
       } else if ret_range_bad {
@@ -429,15 +434,6 @@ local check_fn_body_static(
 }
 
 /// Runs all Part 2 static diagnostic checks across top-level declarations [top_decls] of a parsed unit.
-///
-/// ## Params
-/// - [arena]: Parsed module `AstArena`.
-/// - [it]: Module `StringInterner`.
-/// - [top_decls]: Top-level declaration IDs in the module.
-/// - [struct_names]: Map of struct names declared in scope.
-///
-/// ## Returns
-/// `#ok` or fail-closed [CompileErr].
 run_unit_static_checks(
   arena: AstArena,
   it: StringInterner,

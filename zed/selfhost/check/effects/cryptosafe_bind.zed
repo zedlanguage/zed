@@ -5,7 +5,7 @@
 
 import check.effects.facts_helpers.{push_ast_type_children};
 
-import check.s3_core.env.{CheckEnv, ResolvedView, check_env_binder_def};
+import check.s3_core.env.{CheckEnv, ResolvedView, check_env_binder_def, rv_decl_def, rv_type_resolution};
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
 
@@ -15,7 +15,7 @@ import span.source_file.{utf8_byte_slice};
 
 import span.types.{Span};
 
-import syntax.ast.{AstArena, arena_expr, arena_ty};
+import syntax.ast.{AstArena, arena_decl, arena_decl_count, arena_expr, arena_ty};
 
 import syntax.ast.decl.{PushTarget};
 
@@ -55,6 +55,7 @@ struct CryptoScan {
   def_lambdas: Map(int, ExprId),
   call_sites: [ExprId],
   ct_candidates: [(ExprId, ExprId)],
+  struct_field_tids: Map(int, [TypeId]),
 }
 
 /// Creates a fresh empty [CryptoScan] pre-seeded with `"secret" -> 1`.
@@ -74,6 +75,7 @@ crypto_scan_new() -> CryptoScan = CryptoScan(
   def_lambdas: Map(),
   call_sites: [],
   ct_candidates: [],
+  struct_field_tids: Map(),
 );
 
 /// Bitwise-ORs [mask] into `map[key]`, returning `(next_map, changed)`.
@@ -215,20 +217,46 @@ annots_secret_mask(ast: AstArena, annots: [Annot], interner: StringInterner, sca
   (res.sc, res.mask)
 }
 
-/// Iteratively computes the combined secret/taint bitmask across AST type [root].
-ast_type_secret_mask(ast: AstArena, root: TypeId, interner: StringInterner, scan: CryptoScan) -> (
-  CryptoScan,
-  int,
-) {
+/// Indexes typed field `TypeId` lists for every `struct` declaration in `ctx.ast`.
+index_struct_field_types(ctx: CryptoCtx, scan: CryptoScan) -> CryptoScan {
+  n = arena_decl_count(ctx.ast);
+  sft = loop raw_did {
+    initial .m = scan.struct_field_tids;
+    while raw_did < n;
+    m' = match arena_decl(ctx.ast, raw_did) {
+      #struct(sd) -> match rv_decl_def(ctx.resolved, raw_did) {
+        #none -> m,
+        def_id -> {
+          ftids = loop i {
+            initial .out: [TypeId] = [];
+            while i < sd.fields.len;
+            out' = match sd.fields[i] {
+              #outOfBounds -> out,
+              f -> match f { #typed(tf) -> out.push(tf.ty), #import(_) -> out },
+            };
+          }.out;
+          m.set(def_id.raw, ftids)
+        },
+      },
+      _ -> m,
+    };
+  }.m;
+  scan with { struct_field_tids = sft }
+}
+
+/// Iteratively computes the combined secret/taint bitmask across AST type [root] (including aliases and
+/// structs).
+ast_type_secret_mask(ctx: CryptoCtx, root: TypeId, scan: CryptoScan) -> (CryptoScan, int) {
   et: [TypeId] = [];
   ef: [TypeFacet] = [];
   res = loop {
     initial stack: [TypeId] = [root];
+    initial visited: Set(int) = Set();
     initial .sc = scan;
     initial .mask = 0;
     while stack.len > 0;
     (srest, tid) = stack.pop() else #empty -> (et, 0);
-    facets = match arena_type_facets(ast, tid) { #none -> ef, fs -> fs };
+    facets = match arena_type_facets(ctx.ast, tid) { #none -> ef, fs -> fs };
     fstep = loop i {
       initial .sc0 = sc;
       initial .m0 = mask;
@@ -236,17 +264,33 @@ ast_type_secret_mask(ast: AstArena, root: TypeId, interner: StringInterner, scan
       (sc0', m0') = match facets[i] {
         #outOfBounds -> (sc0, m0),
         f -> {
-          (sc1, m1) = facet_call_secret_mask(ast, f.facet, f.args, interner, sc0);
+          (sc1, m1) = facet_call_secret_mask(ctx.ast, f.facet, f.args, ctx.interner, sc0);
           (sc1, bitOr(m0, m1))
         },
       };
     };
     sc' = fstep.sc0;
     mask' = fstep.m0;
-    stack' = match arena_ty(ast, tid) {
-      #none -> srest,
-      #arrow(ar) -> srest.push(ar.ret),
-      other -> push_ast_type_children(other, srest),
+    (visited', stack') = match arena_ty(ctx.ast, tid) {
+      #none -> (visited, srest),
+      ty -> {
+        can_ref = match ty { #name(_) -> true, #apply(_) -> true, _ -> false };
+        (v1, s1) = if can_ref {
+          match rv_type_resolution(ctx.resolved, tid) {
+            #resSingle(def_id) -> if !visited.contains(def_id.raw) {
+              sa = match ctx.env.type_aliases.get(def_id.raw) {
+                #notFound -> srest,
+                body_tid -> srest.push(body_tid),
+              };
+              ftids = fstep.sc0.struct_field_tids.get(def_id.raw) else #notFound -> et;
+              (visited.insert(def_id.raw), sa ++ ftids)
+            } else { (visited, srest) },
+            _ -> (visited, srest),
+          }
+        } else { (visited, srest) };
+        s2 = match ty { #arrow(ar) -> s1.push(ar.ret), other -> push_ast_type_children(other, s1) };
+        (v1, s2)
+      },
     };
   };
   (res.sc, res.mask)
@@ -278,7 +322,7 @@ scan_params_crypto(
         sc1 = match p.ty {
           #none -> sc0,
           tid -> {
-            (sc_t, sm) = ast_type_secret_mask(ctx.ast, tid, ctx.interner, sc0);
+            (sc_t, sm) = ast_type_secret_mask(ctx, tid, sc0);
             if sm != 0 { match pdef { #none -> sc_t, d -> or_secret_def(sc_t, d.raw, sm) } } else { sc_t }
           },
         };
@@ -329,6 +373,7 @@ local peel_lambda_expr(ast: AstArena, root: ExprId) -> ExprId | #none = loop {
 local link_primed_loop_sym(
   ctx: CryptoCtx,
   sym: SymId,
+  type_mask: int,
   sources: [ExprId],
   pc_guards: [ExprId],
   scan: CryptoScan,
@@ -343,8 +388,9 @@ local link_primed_loop_sym(
       initial .sc = scan;
       while i < defs.len;
       d = defs[i] else #outOfBounds -> DefId(raw: 0);
+      sc0 = if type_mask != 0 then or_secret_def(sc, d.raw, type_mask) else sc;
       sc' = loop j {
-        initial .s2 = sc;
+        initial .s2 = sc0;
         while j < all_srcs.len;
         s2' = s2 with { bind_rhss = s2.bind_rhss.push((d, all_srcs[j] else #outOfBounds -> 0)) };
       }.s2;
@@ -363,10 +409,7 @@ record_bind_secret(
   pc_guards: [ExprId],
   scan: CryptoScan,
 ) -> CryptoScan {
-  (sc0, type_mask) = match ty {
-    #none -> (scan, 0),
-    tid -> ast_type_secret_mask(ctx.ast, tid, ctx.interner, scan),
-  };
+  (sc0, type_mask) = match ty { #none -> (scan, 0), tid -> ast_type_secret_mask(ctx, tid, scan) };
   peeled_lam = peel_lambda_expr(ctx.ast, value);
   loop idx {
     initial .sc = sc0;
@@ -387,7 +430,7 @@ record_bind_secret(
             s_a with { def_lambdas = dl, bind_rhss = s_a.bind_rhss.push((def_id, value)) }
           },
         };
-        link_primed_loop_sym(ctx, sym, [value], pc_guards, sc1)
+        link_primed_loop_sym(ctx, sym, type_mask, [value], pc_guards, sc1)
       },
       _ -> sc,
     };
@@ -403,5 +446,5 @@ record_push_secret(
   scan: CryptoScan,
 ) -> CryptoScan = if target.path.len == 0 { scan } else {
   sym = target.path[0] else #outOfBounds -> SymId(raw: 0);
-  link_primed_loop_sym(ctx, sym, [value] ++ target.keys, pc_guards, scan)
+  link_primed_loop_sym(ctx, sym, 0, [value] ++ target.keys, pc_guards, scan)
 };

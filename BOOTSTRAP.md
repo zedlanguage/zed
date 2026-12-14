@@ -180,4 +180,4 @@ Native self-compiled `stage2 == stage3` already self-hosts its full 52-module, `
 6. Post-link TCB machine-code verification on stripped `stage2`.
 7. Hermetic `stage2 == stage3` fixpoint and Wheeler DDC `stage2_A == stage2_B`.
 
-Once all seven gates pass on the unified self-hosted compiler, `stage0` will be sealed at tag `rust-bootstrap-v0.1` and subsequent toolchain releases will extend the append-only `zed0-v0.1` chain.
+Once all seven retirement criteria pass on the unified self-hosted compiler, `stage0` will be sealed at tag `rust-bootstrap-v0.1` and subsequent toolchain releases will extend the append-only `zed0-v0.1` chain.

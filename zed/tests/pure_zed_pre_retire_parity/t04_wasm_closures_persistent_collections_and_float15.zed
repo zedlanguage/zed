@@ -1,0 +1,95 @@
+//! Pre-retirement parity suite 04: Wasm32/WASI closures, indirect calls, persistent collections, dynamic `++`
+//! atom-payload string concat, and low-precision float / sub-byte integer edges.
+//!
+//! - Closes: crates/zed-driver/tests/r10_wasm_closure_indirect_e2e.rs
+//! - Closes: crates/zed-codegen/tests/r10_wasm_wasi_fs_and_collections.rs
+//! - Closes: crates/zed-driver/tests/r10_wasi_compiler_parity.rs
+//! - Closes: crates/zed-driver/tests/r10_float15_selfhost_4way_audit.rs
+//! - Closes: crates/zed-num/tests/r10_float15_subbyte_adversarial.rs
+
+/// Applies a higher-order function `f` twice to `x`.
+apply_twice(f: int -> int, x: int) -> int = f(f(x));
+
+/// Returns a multi-capture affine closure `x -> a * x + b`.
+make_affine(a: int, b: int) -> int -> int = x -> a * x + b;
+
+/// Simulates `#err(msg)` union payload extraction followed by `msg ++ "\n"`.
+format_union_msg(res: Utf8String | #err(Utf8String) | #usageErr(Utf8String)) -> Utf8String = match res {
+  #err(msg) -> "ERR:" ++ msg ++ "\n",
+  #usageErr(msg) -> "USAGE:" ++ msg ++ "\n",
+  ok -> "OK:" ++ ok,
+};
+
+/// Signed 4-bit two's-complement wrap (`-8..=7`).
+wrap_i4(x: int) -> int {
+  m = bitAnd(x, 15);
+  if m >= 8 then m - 16 else m
+} test { 7 -> 7, 8 -> -8, -9 -> 7 }
+
+/// Signed 4-bit saturating clamp (`-8..=7`).
+sat_i4(x: int) -> int = if x < -8 then -8 else if x > 7 then 7 else x test { 12 -> 7, -12 -> -8, 3 -> 3 }
+
+/// Unsigned 4-bit saturating clamp (`0..=15`).
+sat_u4(x: int) -> int = if x < 0 then 0 else if x > 15 then 15 else x test { -5 -> 0, 99 -> 15, 9 -> 9 }
+
+/// Quantizes `x` to 8-bit `f8e4m3`-like finite range (`[-448.0, 448.0]`) with symmetric clamping.
+clamp_f8e4m3(x: f64) -> f64 = if x > 448.0 then 448.0 else if x < -448.0 then -448.0 else x;
+
+/// Verifies multi-capture closures and indirect higher-order dispatch.
+test_closures_and_indirect_dispatch() -> bool {
+  f = make_affine(3, 2);
+  g = make_affine(2, -1);
+  base = 10;
+  stride = 7;
+  h: int -> int = k -> base + k * stride;
+  apply_twice(f, 4) == 44 && apply_twice(g, 5) == 17 && h(0) == 10 && h(4) == 38
+}
+
+/// Verifies persistent `Array.push` and `Utf8String ++` branching immutability plus union payloads.
+test_persistent_collections_and_union_concat() -> bool {
+  a0 = [1, 2];
+  b = a0.push(3);
+  c = a0.push(4);
+  b2 = b[2];
+  c2 = c[2];
+  s = "ab";
+  s1 = s ++ "cd";
+  s2 = s ++ "ef";
+  s0 = s1 ++ "";
+  a0.len == 2
+    && b.len == 3
+    && c.len == 3
+    && b2 == 3
+    && c2 == 4
+    && s == "ab"
+    && s0 == "abcd"
+    && s1 == "abcd"
+    && s2 == "abef"
+    && format_union_msg(#err("bad")) == "ERR:bad\n"
+    && format_union_msg(#usageErr("flag")) == "USAGE:flag\n"
+    && format_union_msg("7") == "OK:7"
+}
+
+/// Verifies sub-byte integer wrap/saturation and low-precision float boundary semantics.
+test_subbyte_and_low_float_edges() -> bool {
+  wrap_i4(7) == 7
+    && wrap_i4(8) == -8
+    && wrap_i4(-9) == 7
+    && sat_i4(12) == 7
+    && sat_i4(-12) == -8
+    && sat_i4(3) == 3
+    && sat_u4(-5) == 0
+    && sat_u4(99) == 15
+    && sat_u4(9) == 9
+    && fabs(clamp_f8e4m3(1000.0) - 448.0) <= 1.0e-9
+    && fabs(clamp_f8e4m3(-1000.0) - -448.0) <= 1.0e-9
+    && fabs(clamp_f8e4m3(12.5) - 12.5) <= 1.0e-9
+}
+
+/// Runs all pre-retirement parity 04 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_closures_and_indirect_dispatch() then 1 else 0;
+  b1 = if test_persistent_collections_and_union_concat() then 1 else 0;
+  b2 = if test_subbyte_and_low_float_edges() then 1 else 0;
+  b0 + b1 + b2
+}
