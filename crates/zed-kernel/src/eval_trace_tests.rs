@@ -52,6 +52,8 @@ fn eval_untraced(arena: &TermArena, atoms: BuiltinAtoms, root: TermId) -> Value 
         EvalConfig::default(),
     );
     let v = sess.eval(root).expect("untraced eval");
+    sess.trace_restored_binds(&[]);
+    sess.trace_definedness_commit(crate::value::FamilyId(0), &int_val(0), &int_val(0));
     assert_eq!(sess.take_value_trace(), None);
     v
 }
@@ -247,19 +249,10 @@ fn build_z_sum_loop(
         arena.alloc(Term::Var(acc_sym)),
     );
     let clim = arena.alloc(Term::Lit(int_val(limit)));
-    let cond = arena.alloc(Term::Prim {
-        prim: Prim::Lt,
-        args: vec![vi, clim],
-    });
+    let cond = prim2(&mut arena, Prim::Lt, vi, clim);
     let c1 = arena.alloc(Term::Lit(int_val(1)));
-    let next_i = arena.alloc(Term::Prim {
-        prim: Prim::Add,
-        args: vec![vi, c1],
-    });
-    let next_acc = arena.alloc(Term::Prim {
-        prim: Prim::Add,
-        args: vec![vacc, next_i],
-    });
+    let next_i = prim2(&mut arena, Prim::Add, vi, c1);
+    let next_acc = prim2(&mut arena, Prim::Add, vacc, next_i);
     let vself = arena.alloc(Term::Var(step_self));
     let recur = arena.alloc(Term::App {
         callee: vself,

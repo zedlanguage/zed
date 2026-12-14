@@ -194,29 +194,54 @@ fn classify_top_decls(
     let helper_idents = collect_idents_in_spans(tokens, &helper_spans, interner);
     let last_helper_idx = roles.iter().rposition(|&r| r == DeclRole::TopHelper);
     let has_hard_script = roles.contains(&DeclRole::Script);
+    let mut script_names: FastHashSet<&str> = FastHashSet::default();
 
     for idx in 0..roles.len() {
+        let inner = unwrap_annotated(arena, top_decls[idx]);
+        let names = bind_target_names(arena, inner, interner);
+        if roles[idx] == DeclRole::Script {
+            script_names.extend(names);
+            continue;
+        }
         if roles[idx] != DeclRole::CandidateConst {
             continue;
         }
-        let inner = unwrap_annotated(arena, top_decls[idx]);
-        let names = bind_target_names(arena, inner, interner);
         let span = arena
             .decl_span(top_decls[idx])
             .unwrap_or_else(Span::synthetic);
         let uses_m_field = span_uses_m_port(tokens, span, interner);
+        let refs_script = span_refs_any_ident(tokens, span, &script_names, interner);
         let referenced_by_helper = names.iter().any(|n| helper_idents.contains(*n));
         let before_helper = last_helper_idx.is_some_and(|last| idx < last);
         let screaming = !names.is_empty()
             && names.iter().all(|n| is_screaming_const(n))
             && (has_hard_script || idx + 1 < roles.len());
-        roles[idx] = if !uses_m_field && (referenced_by_helper || before_helper || screaming) {
+        let is_top =
+            !uses_m_field && !refs_script && (before_helper || screaming || referenced_by_helper);
+        roles[idx] = if is_top {
             DeclRole::TopHelper
         } else {
+            script_names.extend(names);
             DeclRole::Script
         };
     }
     roles
+}
+
+fn span_refs_any_ident(
+    tokens: &[Token],
+    span: Span,
+    names: &FastHashSet<&str>,
+    interner: &Interner,
+) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    tokens.iter().any(|tok| {
+        tok.span.start.0 >= span.start.0
+            && tok.span.end.0 <= span.end.0
+            && matches!(tok.kind, TokenKind::Ident(sym) if names.contains(interner.resolve_or_empty(sym)))
+    })
 }
 
 fn bind_target_names<'a>(
