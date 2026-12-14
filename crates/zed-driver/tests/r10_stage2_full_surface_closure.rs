@@ -65,22 +65,28 @@ impl Drop for TempDir {
 }
 
 const TOUCHED_ZED_FILES: &[&str] = &[
+    "zed/selfhost/stage1_driver/check.zed",
     "zed/selfhost/stage1_driver/closure_plan.zed",
+    "zed/selfhost/stage1_driver/compiler.zed",
     "zed/selfhost/stage1_driver/fmt.zed",
     "zed/selfhost/stage1_driver/lower_agg.zed",
-    "zed/selfhost/stage1_driver/lower_box.zed",
     "zed/selfhost/stage1_driver/lower_call.zed",
     "zed/selfhost/stage1_driver/lower_expr.zed",
+    "zed/selfhost/stage1_driver/lower_for.zed",
+    "zed/selfhost/stage1_driver/lower_match.zed",
     "zed/selfhost/stage1_driver/lower_ops.zed",
     "zed/selfhost/stage1_driver/lower_pat.zed",
     "zed/selfhost/stage1_driver/lower_pat_deep.zed",
     "zed/selfhost/stage1_driver/lower_rt.zed",
-    "zed/selfhost/stage1_driver/lower_rt_str.zed",
-    "zed/selfhost/stage1_driver/lower_steps.zed",
+    "zed/selfhost/stage1_driver/lower_steps_ctrl.zed",
     "zed/selfhost/stage1_driver/lower_surface.zed",
-    "zed/selfhost/stage1_driver/lower_util.zed",
-    "zed/selfhost/stage1_driver/parse_decl.zed",
+    "zed/selfhost/stage1_driver/lower_surface_ext.zed",
+    "zed/selfhost/stage1_driver/mod_graph.zed",
+    "zed/selfhost/stage1_driver/overload.zed",
     "zed/selfhost/stage1_driver/s1_type_res.zed",
+    "zed/selfhost/stage1_driver/static_check.zed",
+    "zed/selfhost/stage1_driver/static_facets.zed",
+    "zed/selfhost/stage1_driver/types.zed",
 ];
 
 fn collect_zed_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res<()> {

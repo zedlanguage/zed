@@ -32,6 +32,8 @@ import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
 
 import stage1_driver.rodata.{RodataPool, rodata_pool_new};
 
+import stage1_driver.static_check.{run_unit_static_checks};
+
 import stage1_driver.types.{CheckSummary, CompileErr, FnSig, empty_fn_sig, err_backend, err_crypto};
 
 /// Result of draining lifted closures keeping `IrFunc` map, `ExtPool`, and `RodataPool` separated.
@@ -296,6 +298,26 @@ compile_workspace_to_elf64_obj(sources: Map(Utf8String, Utf8String), entry_name:
   },
 };
 
+/// Runs static facet, range, taint, unit, capability, and grammar checks on all parsed units in [ws].
+local run_workspace_static_checks(ws: WorkspaceEnv) -> #ok | CompileErr {
+  st = loop i {
+    initial .err: CompileErr | #none = #none;
+    while i < ws.units.len && match err { #none -> true, _ -> false };
+    err' = match ws.units[i] {
+      #outOfBounds -> err,
+      u -> {
+        sn = loop k {
+          initial .m: Map(Utf8String, bool) = Map();
+          while k < u.scope.structs.len;
+          m' = match u.scope.structs[k] { #outOfBounds -> m, sl -> m.set(sl.name, true) };
+        }.m;
+        match run_unit_static_checks(u.arena, u.it, u.top_decls, sn) { #err(e) -> #err(e), #ok -> err }
+      },
+    };
+  };
+  match st.err { #none -> #ok, e -> e }
+}
+
 /// Parses, topologically orders, typechecks, lowers, and validates Low-ZIR (`ir_validate`) for every module
 /// reachable from [entry_name] in [sources].
 ///
@@ -308,48 +330,51 @@ compile_workspace_to_elf64_obj(sources: Map(Utf8String, Utf8String), entry_name:
 check_workspace(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> CheckSummary
   | CompileErr = match build_workspace_env(sources, entry_name) {
   #err(e) -> #err(e),
-  ws -> match lower_workspace_fns(ws) {
+  ws -> match run_workspace_static_checks(ws) {
     #err(e) -> #err(e),
-    (all_fns, irs, _exts, _rd) -> {
-      val_st = loop i {
-        initial .blks = 0;
-        initial .insts = 0;
-        initial .cs = 0;
-        initial .err: CompileErr | #none = #none;
-        while i < irs.len && match err { #none -> true, _ -> false };
-        sig = all_fns[i] else #outOfBounds -> empty_fn_sig();
-        step = match irs[i] {
-          #outOfBounds -> (blks, insts, cs, err),
-          irf -> match ir_validate(irf) {
-            #invalidIr -> (blks, insts, cs, err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`")),
-            #cryptoViolation -> (
-              blks,
-              insts,
-              cs,
-              err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
-            ),
-            _taint -> (
-              blks + irf.num_blocks,
-              insts + irf.ops.len,
-              cs + (if sig.is_cryptosafe then 1 else 0),
-              err,
-            ),
-          },
+    #ok -> match lower_workspace_fns(ws) {
+      #err(e) -> #err(e),
+      (all_fns, irs, _exts, _rd) -> {
+        val_st = loop i {
+          initial .blks = 0;
+          initial .insts = 0;
+          initial .cs = 0;
+          initial .err: CompileErr | #none = #none;
+          while i < irs.len && match err { #none -> true, _ -> false };
+          sig = all_fns[i] else #outOfBounds -> empty_fn_sig();
+          step = match irs[i] {
+            #outOfBounds -> (blks, insts, cs, err),
+            irf -> match ir_validate(irf) {
+              #invalidIr -> (blks, insts, cs, err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`")),
+              #cryptoViolation -> (
+                blks,
+                insts,
+                cs,
+                err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
+              ),
+              _taint -> (
+                blks + irf.num_blocks,
+                insts + irf.ops.len,
+                cs + (if sig.is_cryptosafe then 1 else 0),
+                err,
+              ),
+            },
+          };
+          (blks', insts', cs', err') = step;
         };
-        (blks', insts', cs', err') = step;
-      };
-      match val_st.err {
-        #none -> CheckSummary(
-          fn_count: ws.fns.len,
-          struct_count: ws.structs.len,
-          const_count: ws.total_consts,
-          total_blocks: val_st.blks,
-          total_insts: val_st.insts,
-          cryptosafe_count: val_st.cs,
-          has_main: ws.entry_has_main,
-        ),
-        e -> e,
-      }
+        match val_st.err {
+          #none -> CheckSummary(
+            fn_count: ws.fns.len,
+            struct_count: ws.structs.len,
+            const_count: ws.total_consts,
+            total_blocks: val_st.blks,
+            total_insts: val_st.insts,
+            cryptosafe_count: val_st.cs,
+            has_main: ws.entry_has_main,
+          ),
+          e -> e,
+        }
+      },
     },
   },
 };

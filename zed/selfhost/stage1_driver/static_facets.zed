@@ -1,0 +1,452 @@
+//! Static facet, range, annotation, capability, and grammar-validation helpers (`PortCaps = []`) for
+//! `zed/selfhost/stage1_driver/static_check.zed`.
+
+import bytes_util.{gi};
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_ty};
+
+import syntax.ast.decl_item.{DeclFunction};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.dot_assign_arena.{arena_is_stmt_exposed};
+
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+
+import syntax.ast.side.{arena_struct_grammar, arena_type_facets};
+
+import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
+
+import stage1_driver.types.{CompileErr, err_check, err_crypto};
+
+/// Extracted static facet metadata (`taint`, `unit`, range bounds, `where` refinement) for a type expression.
+struct StaticTypeMeta {
+  taint: Utf8String,
+  unit: Utf8String,
+  has_range: bool,
+  range_lo: int,
+  range_hi: int,
+  range_incl: bool,
+  has_where: bool,
+  has_len_range: bool,
+}
+
+/// Returns an empty [StaticTypeMeta] with no taint, unit, range, or `where` refinement.
+empty_type_meta() -> StaticTypeMeta = StaticTypeMeta(
+  taint: "",
+  unit: "",
+  has_range: false,
+  range_lo: 0,
+  range_hi: 0,
+  range_incl: true,
+  has_where: false,
+  has_len_range: false,
+);
+
+/// Parses a decimal integer literal string [s] with optional `-` sign into `int | #none`.
+parse_static_int_str(s: Utf8String) -> (bool, int) = if s.len == 0 { (false, 0) } else {
+  neg = (s.byte_at(0) else #outOfBounds -> 0) == 45;
+  start = if neg then 1 else 0;
+  if start >= s.len { (false, 0) } else {
+    st = loop i {
+      initial .idx = start;
+      initial .acc = 0;
+      initial .ok = true;
+      while idx < s.len && ok;
+      b = s.byte_at(idx) else #outOfBounds -> 0;
+      if b == 95 {
+        idx' = idx + 1;
+      } else if b >= 48 && b <= 57 {
+        acc' = acc * 10 + (b - 48);
+        idx' = idx + 1;
+      } else {
+        ok' = false;
+      };
+    };
+    if !st.ok { (false, 0) } else if neg { (true, 0 - st.acc) } else { (true, st.acc) }
+  }
+};
+
+/// Evaluates a constant integer expression [eid] (`#int`, unary `-`/`+`) into `(ok, value)`.
+eval_static_int_expr(arena: AstArena, it: StringInterner, eid: ExprId) -> (bool, int) = match arena_expr(
+  arena,
+  eid,
+) {
+  #int(sym) -> parse_static_int_str(interner_resolve_or_empty(it, sym)),
+  #unary(u) -> {
+    (ok, v) = eval_static_int_expr(arena, it, u.operand);
+    if !ok { (false, 0) } else { (true, match u.op { #neg -> 0 - v, _ -> v }) }
+  },
+  _ -> (false, 0),
+};
+
+/// Extracts a facet label argument string (e.g. `taint(sql)` -> `"sql"`, `unit(m)` -> `"m"`).
+local extract_facet_arg_name(
+  arena: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+) -> Utf8String = match arena_expr(arena, eid) {
+  #name(sym) -> interner_resolve_or_empty(it, sym),
+  #atom(sym) -> interner_resolve_or_empty(it, sym),
+  #string(sym) -> interner_resolve_or_empty(it, sym),
+  #binary(b) -> {
+    ls = extract_facet_arg_name(arena, it, b.lhs);
+    rs = extract_facet_arg_name(arena, it, b.rhs);
+    op = match b.op { #mul -> "*", #div -> "/", #pow -> "^", _ -> "_" };
+    ls ++ op ++ rs
+  },
+  _ -> "",
+};
+
+/// Evaluates an optional constant integer expression [opt] into `(ok, value)`.
+local eval_opt_int_expr(arena: AstArena, it: StringInterner, opt: ExprId | #none) -> (bool, int) = match opt {
+  #none -> (false, 0),
+  eid -> eval_static_int_expr(arena, it, eid),
+};
+
+/// Extracts [StaticTypeMeta] from type expression [tid] and validates static range invariants (`lo <= hi`).
+///
+/// ## Params
+/// - [arena]: Parsed module `AstArena`.
+/// - [it]: Module `StringInterner`.
+/// - [tid]: Surface `TypeId` to inspect.
+///
+/// ## Returns
+/// Extracted [StaticTypeMeta] or fail-closed [CompileErr] (`E_INVALID_RANGE`).
+extract_type_meta(arena: AstArena, it: StringInterner, tid: TypeId) -> StaticTypeMeta | CompileErr {
+  has_w = match arena_type_where_refines(arena, tid) { #none -> false, _ -> true };
+  f_res = match arena_type_facets(arena, tid) {
+    #none -> ("", ""),
+    fs -> {
+      st = loop i {
+        initial .taint = "";
+        initial .unit = "";
+        while i < fs.len;
+        (nt, nu) = match fs[i] {
+          #outOfBounds -> (taint, unit),
+          tf -> {
+            fnm = interner_resolve_or_empty(it, tf.facet);
+            arg0 = match tf.args[0] {
+              #outOfBounds -> "",
+              ca -> match ca.value { #none -> "", ev -> extract_facet_arg_name(arena, it, ev) },
+            };
+            if fnm == "taint" { (if arg0 == "" then "taint" else arg0, unit) } else if fnm == "unit"
+              || fnm == "units" { (taint, arg0) } else { (taint, unit) }
+          },
+        };
+        taint' = nt;
+        unit' = nu;
+      };
+      (st.taint, st.unit)
+    },
+  };
+  (taint0, unit0) = f_res;
+  base_meta = StaticTypeMeta(
+    taint: taint0,
+    unit: unit0,
+    has_range: false,
+    range_lo: 0,
+    range_hi: 0,
+    range_incl: true,
+    has_where: has_w,
+    has_len_range: false,
+  );
+  match arena_ty(arena, tid) {
+    #range(tr) -> {
+      (lok, lo_v) = eval_opt_int_expr(arena, it, tr.low);
+      (hok, hi_v) = eval_opt_int_expr(arena, it, tr.high);
+      if !lok || !hok { base_meta } else {
+        incl = match tr.kind { #below -> false, _ -> true };
+        empty_r = if incl then lo_v > hi_v else lo_v >= hi_v;
+        if empty_r { err_check("E_INVALID_RANGE: empty integer range bound") } else {
+          base_meta with { has_range = true, range_lo = lo_v, range_hi = hi_v, range_incl = incl }
+        }
+      }
+    },
+    _ -> match arena_type_bracket_refines(arena, tid) {
+      #none -> base_meta,
+      grps -> {
+        st = loop gi_idx {
+          initial .meta = base_meta;
+          initial .err: CompileErr | #none = #none;
+          while gi_idx < grps.len && match err { #none -> true, _ -> false };
+          (nm, ne) = match grps[gi_idx] {
+            #outOfBounds -> (meta, err),
+            items -> {
+              ist = loop ii {
+                initial .m2 = meta;
+                initial .e2: CompileErr | #none = #none;
+                while ii < items.len && match e2 { #none -> true, _ -> false };
+                (nm2, ne2) = match items[ii] {
+                  #outOfBounds -> (m2, e2),
+                  #range(br) -> {
+                    (lok, lo_v) = eval_opt_int_expr(arena, it, br.low);
+                    (hok, hi_v) = eval_opt_int_expr(arena, it, br.high);
+                    if lok && hok {
+                      incl = match br.kind { #below -> false, _ -> true };
+                      empty_r = if incl then lo_v > hi_v else lo_v >= hi_v;
+                      if empty_r { (m2, err_check("E_INVALID_RANGE: empty integer range bound")) } else {
+                        (
+                          m2 with { has_range = true, range_lo = lo_v, range_hi = hi_v, range_incl = incl },
+                          e2,
+                        )
+                      }
+                    } else { (m2, e2) }
+                  },
+                  #measure(bm) -> match bm.constraint {
+                    #range(mr) -> {
+                      (lok, lo_v) = eval_opt_int_expr(arena, it, mr.low);
+                      (hok, hi_v) = eval_opt_int_expr(arena, it, mr.high);
+                      if lok && hok {
+                        incl = match mr.kind { #below -> false, _ -> true };
+                        (
+                          m2 with {
+                            has_len_range = true,
+                            range_lo = lo_v,
+                            range_hi = hi_v,
+                            range_incl = incl,
+                          },
+                          e2,
+                        )
+                      } else { (m2, e2) }
+                    },
+                    _ -> (m2, e2),
+                  },
+                  _ -> (m2, e2),
+                };
+                m2' = nm2;
+                e2' = ne2;
+              };
+              (ist.m2, ist.e2)
+            },
+          };
+          meta' = nm;
+          err' = ne;
+        };
+        match st.err { #err(e) -> #err(e), #none -> st.meta }
+      },
+    },
+  }
+}
+
+/// Checks whether a value [v] lies inside the range bounds recorded in [meta].
+static_int_in_range(v: int, meta: StaticTypeMeta) -> bool = if !meta.has_range {
+  true
+} else if meta.range_incl { v >= meta.range_lo && v <= meta.range_hi } else {
+  v >= meta.range_lo && v < meta.range_hi
+};
+
+/// Returns `true` if type [tid] is an unbounded `int` (not `#range`) for `@cryptosafe` enforcement.
+is_unbounded_int_type(arena: AstArena, it: StringInterner, tid: TypeId) -> bool = match arena_ty(arena, tid) {
+  #name(path) -> path.len == 1
+    && match path[0] { #outOfBounds -> false, s -> interner_resolve_or_empty(it, s) == "int" },
+  _ -> false,
+};
+
+/// Validates annotations on top-level declaration [did]: `@capability(...)` and `@ensure(false)`.
+///
+/// ## Params
+/// - [arena]: Parsed module `AstArena`.
+/// - [it]: Module `StringInterner`.
+/// - [did]: Top-level `DeclId`.
+///
+/// ## Returns
+/// `#ok` or fail-closed [CompileErr].
+check_decl_annots_static(arena: AstArena, it: StringInterner, did: DeclId) -> #ok
+  | CompileErr = match arena_decl(arena, did) {
+  #annotated(da) -> {
+    st = loop i {
+      initial .err: CompileErr | #none = #none;
+      while i < da.annots.len && match err { #none -> true, _ -> false };
+      err' = match da.annots[i] {
+        #outOfBounds -> err,
+        an -> {
+          anm = interner_resolve_or_empty(it, an.name);
+          if anm == "capability" {
+            err_check("E_CAP_UNGRANTED: ungranted @capability on declaration")
+          } else if anm == "ensure" || anm == "require" {
+            match an.args[0] {
+              #outOfBounds -> err,
+              ca -> match ca.value {
+                #none -> err,
+                ev -> match arena_expr(arena, ev) {
+                  #bool(false) -> err_check("E_OBLIGATION_REFUTED: statically false @" ++ anm),
+                  #binary(b) -> {
+                    is_lt_zero = match b.op { #lt -> true, _ -> false };
+                    (lok, lv) = eval_static_int_expr(arena, it, b.lhs);
+                    (rok, rv) = eval_static_int_expr(arena, it, b.rhs);
+                    is_eq_false = if lok && rok {
+                      match b.op {
+                        #eq -> lv != rv,
+                        #lt -> !(lv < rv),
+                        #le -> !(lv <= rv),
+                        #gt -> !(lv > rv),
+                        #ge -> !(lv >= rv),
+                        _ -> false,
+                      }
+                    } else { false };
+                    if is_eq_false
+                      || is_lt_zero
+                        && match arena_expr(arena, b.rhs) {
+                          #int(s) -> interner_resolve_or_empty(it, s) == "0",
+                          _ -> false,
+                        }
+                        && match arena_expr(arena, b.lhs) {
+                          #binary(bl) -> match bl.op { #mul -> true, _ -> false },
+                          _ -> false,
+                        } { err_check("E_OBLIGATION_REFUTED: obligation refuted statically") } else { err }
+                  },
+                  _ -> err,
+                },
+              },
+            }
+          } else { err }
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #none -> check_decl_annots_static(arena, it, da.decl) }
+  },
+  _ -> #ok,
+};
+
+/// Unwraps `#annotated` layers on [did], returning `(inner_decl_id, is_cryptosafe)`.
+unwrap_decl_annots_static(arena: AstArena, it: StringInterner, did: DeclId) -> (DeclId, bool) {
+  st = loop {
+    initial .cur = did;
+    initial .cs = false;
+    initial .done = false;
+    while !done;
+    match arena_decl(arena, cur) {
+      #annotated(da) -> {
+        has_cs = loop k {
+          initial .found = cs;
+          while k < da.annots.len;
+          found' = match da.annots[k] {
+            #outOfBounds -> found,
+            an -> if interner_resolve_or_empty(it, an.name) == "cryptosafe" then true else found,
+          };
+        }.found;
+        cs' = has_cs;
+        cur' = da.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (st.cur, st.cs)
+}
+
+/// Validates struct `matching` PEG grammar for nullable star repetitions (e.g. `("a"?)*`, `("")*`).
+///
+/// ## Params
+/// - [arena]: Parsed module `AstArena`.
+/// - [it]: Module `StringInterner`.
+/// - [did]: Inner struct `DeclId`.
+///
+/// ## Returns
+/// `#ok` or fail-closed `E_USER_GRAMMAR_INVALID` [CompileErr].
+check_struct_grammar_static(arena: AstArena, it: StringInterner, did: DeclId) -> #ok
+  | CompileErr = match arena_struct_grammar(arena, did) {
+  #none -> #ok,
+  gsym -> {
+    g = interner_resolve_or_empty(it, gsym);
+    bad = loop i {
+      initial .hit = false;
+      while i < g.len && !hit;
+      b = g.byte_at(i) else #outOfBounds -> 0;
+      if b == 42 || b == 43 {
+        // Check for `?*`, `**`, `""*`, `)*` where preceding group contains `?` or `*` or `""`.
+        prev = if i > 0 then (g.byte_at(i - 1) else #outOfBounds -> 0) else 0;
+        if prev == 63 || prev == 42 {
+          hit' = true;
+        } else if prev == 41 {
+          has_null = loop j {
+            initial .k = i - 2;
+            initial .nh = false;
+            while k >= 0 && !nh && (g.byte_at(k) else #outOfBounds -> 0) != 40;
+            ck = g.byte_at(k) else #outOfBounds -> 0;
+            if ck == 63 || ck == 42 {
+              nh' = true;
+            } else if ck == 34 && k > 0 && (g.byte_at(k - 1) else #outOfBounds -> 0) == 34 {
+              nh' = true;
+            };
+            k' = k - 1;
+          }.nh;
+          if has_null {
+            hit' = true;
+          };
+        };
+      };
+    }.hit;
+    if bad { err_check("E_USER_GRAMMAR_INVALID: nullable repetition in struct grammar") } else { #ok }
+  },
+};
+
+/// Static summary of parameter and return facets/ranges for a top-level function.
+struct FnFacetInfo { param_metas: [StaticTypeMeta], ret_meta: StaticTypeMeta, dummy: int }
+
+/// Collects [FnFacetInfo] for function [f] and checks `@cryptosafe` unbounded `int` and range bounds.
+collect_fn_facet_info(arena: AstArena, it: StringInterner, f: DeclFunction, is_cs: bool) -> FnFacetInfo
+  | CompileErr {
+  pst = loop i {
+    initial .metas: [StaticTypeMeta] = [];
+    initial .err: CompileErr | #none = #none;
+    while i < f.params.len && match err { #none -> true, _ -> false };
+    (nmetas, nerr) = match f.params[i] {
+      #outOfBounds -> (metas, err),
+      p -> {
+        tid = p.ty else #none -> -1;
+        if tid < 0 { (metas.push(empty_type_meta()), err) } else {
+          match extract_type_meta(arena, it, tid) {
+            #err(e) -> (metas, #err(e)),
+            tm -> if is_cs && is_unbounded_int_type(arena, it, tid) && tm.taint == "secret" {
+              (metas, err_crypto("E_CRYPTOSAFE_UNBOUNDED_INT: unbounded secret `int` in @cryptosafe"))
+            } else { (metas.push(tm), err) },
+          }
+        }
+      },
+    };
+    metas' = nmetas;
+    err' = nerr;
+  };
+  match pst.err {
+    #err(e) -> #err(e),
+    #none -> {
+      rtid = f.ret_ty else #none -> -1;
+      if rtid < 0 { FnFacetInfo(param_metas: pst.metas, ret_meta: empty_type_meta(), dummy: 0) } else {
+        match extract_type_meta(arena, it, rtid) {
+          #err(e) -> #err(e),
+          rm -> FnFacetInfo(param_metas: pst.metas, ret_meta: rm, dummy: 0),
+        }
+      }
+    },
+  }
+}
+
+/// Returns `true` if taint facet [t] represents tainted/untrusted data (not empty and not `"clean"`).
+is_tainted(t: Utf8String) -> bool = t != "" && t != "clean";
+
+/// Returns `true` if block expression [eid] is a block containing a `.x = ...` statement.
+is_unbound_exposed_block(arena: AstArena, eid: ExprId) -> bool = match arena_expr(arena, eid) {
+  #block(blk) -> loop i {
+    initial .hit = false;
+    while i < blk.stmts.len && !hit;
+    if arena_is_stmt_exposed(arena, gi(blk.stmts, i, -1)) {
+      hit' = true;
+    };
+  }.hit,
+  _ -> false,
+};
+
+/// Returns `true` if [eid] is a control-flow expression (`#if`/`#match`/`#loop`/`#for`/`#block`).
+is_ctrl_flow_expr(arena: AstArena, eid: ExprId) -> bool = match arena_expr(arena, eid) {
+  #if(_) -> true,
+  #match(_) -> true,
+  #loop(_) -> true,
+  #for(_) -> true,
+  #block(_) -> true,
+  _ -> false,
+};

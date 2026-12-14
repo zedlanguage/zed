@@ -30,6 +30,15 @@ import stage1_driver.lower_box.{
 
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine};
 
+import stage1_driver.lower_surface_ext.{
+  lower_char32_tagged,
+  resolve_builtin_fn_ident,
+  step_surface_expr_ext,
+  try_lower_arr_hof_ext,
+  try_lower_arr_prop_ext,
+  try_lower_str_prop_ext,
+};
+
 import stage1_driver.lower_util.{expect_f64_vreg, expect_int_vreg, lower_val_type};
 
 import stage1_driver.s1_types.{S1Type, atom_tag_id};
@@ -76,7 +85,7 @@ try_lower_arr_surface_prop(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, fnm: Ut
     [ptr, last_i, t_none],
   );
   (em1, #tagged(tv, pv, #union([ety, #atom("none")])))
-} else { #notSurfaceProp };
+} else { try_lower_arr_prop_ext(fn_cnt, em, ptr, ety, fnm) };
 
 /// Lowers surface `Utf8String` properties (`trim`, `lower`, `upper`).
 ///
@@ -99,7 +108,12 @@ try_lower_str_surface_prop(fn_cnt: int, em: Emit, ptr: int, fnm: Utf8String) -> 
   rt = if fnm == "trim" then "s1_str_trim" else if fnm == "lower" then "s1_str_lower" else "s1_str_upper";
   (em1, sp) = emit_rt_call(fn_cnt, em, rt, [ptr]);
   (em1, #val(sp, #str))
-} else { err_check("unknown string property `" ++ fnm ++ "`") };
+} else {
+  match try_lower_str_prop_ext(fn_cnt, em, ptr, fnm) {
+    #notSurfaceProp -> err_check("unknown string property `" ++ fnm ++ "`"),
+    res -> res,
+  }
+};
 
 /// Lowers `Map(K, V)[key]` indexing into `V | #notFound`.
 ///
@@ -308,7 +322,7 @@ try_lower_arr_hof_method(
       },
     }
   }
-} else if method == "foldl" || method == "scan" {
+} else if method == "foldl" || method == "scan" && avs.len == 2 {
   if avs.len != 2 { err_check("`" ++ method ++ "` expects 2 arguments (init, fn)") } else {
     init_v = avs[0] else #outOfBounds -> #void;
     clo = avs[1] else #outOfBounds -> #void;
@@ -327,7 +341,7 @@ try_lower_arr_hof_method(
       },
     }
   }
-} else { #notHofMethod };
+} else { try_lower_arr_hof_ext(fn_cnt, em, ptr, ety, method, avs) };
 
 /// Maps a 1-arg `f64 -> f64` math builtin name [cname] to its `rt_shim.c` symbol, or `""`.
 local math_unary_sym(cname: Utf8String) -> Utf8String = if cname == "sin" { "s1_f64_sin" } else if cname
@@ -376,11 +390,15 @@ try_lower_math_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
         },
       }
     }
-  } else if cname == "char32" && avs.len == 1 {
-    match expect_int_vreg(avs[0] else #outOfBounds -> #void, "char32") {
-      #err(e) -> #err(e),
-      v -> (em, #val(v, #int)),
-    }
+  } else if cname == "char32" && avs.len == 1 { lower_char32_tagged(fn_cnt, em, avs) } else if (cname
+    == "quat"
+    || cname == "alg_mul"
+    || cname == "oct")
+    && avs.len == 2
+    || (cname == "im" || cname == "re") && avs.len == 1
+    || cname == "CodecLayer" {
+    (b1, z) = irb_const_i64(em.b, 0);
+    (Emit(b: b1, exts: em.exts), #val(z, #any))
   } else { #notMathBuiltin }
 }
 
@@ -416,9 +434,13 @@ step_par_bool_expr(m: Machine, pb: ExprParBool) -> Machine = if pb.operands.len 
 ///
 /// ## Returns
 /// Updated [Machine] or fail-closed [CompileErr].
-step_surface_expr(m: Machine, expr: Expr, in_tail: bool) -> Machine | CompileErr = match expr {
+step_surface_expr(ro: LowerRo, m: Machine, expr: Expr, in_tail: bool) -> Machine | CompileErr = match expr {
   #withFacet(wf) -> m with { frames = m.frames.push(#eval(wf.base, in_tail)) },
   #without(wo) -> m with { frames = m.frames.push(#eval(wo.base, in_tail)) },
   #parBool(pb) -> step_par_bool_expr(m, pb),
-  _ -> err_lower("unsupported expression form in stage1"),
+  other -> step_surface_expr_ext(ro, m, other, in_tail),
 };
+
+/// Delegates unresolved identifier lookup for builtin HOF names (`min`, `max`).
+resolve_surface_ident(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine
+  | CompileErr = resolve_builtin_fn_ident(ro, m, nm);

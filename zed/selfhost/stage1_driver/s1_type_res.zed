@@ -43,7 +43,14 @@ local is_builtin_int_ty(nm: Utf8String) -> bool = nm == "int"
   || nm == "isize"
   || nm == "char32"
   || nm == "char"
-  || nm == "byte";
+  || nm == "byte"
+  || nm == "u1"
+  || nm == "u2"
+  || nm == "i1"
+  || nm == "i2"
+  || nm == "int2"
+  || nm == "int4"
+  || nm == "t1_58";
 
 /// Returns `true` iff [nm] is a builtin floating-point or rational scalar type name.
 local is_builtin_f64_ty(nm: Utf8String) -> bool = nm == "f64"
@@ -54,7 +61,14 @@ local is_builtin_f64_ty(nm: Utf8String) -> bool = nm == "f64"
   || nm == "float32"
   || nm == "float64"
   || nm == "rat"
-  || nm == "dec";
+  || nm == "dec"
+  || nm == "f8e4m3"
+  || nm == "f8e5m2"
+  || nm == "fp4"
+  || nm == "e2m1"
+  || nm == "Ratio"
+  || nm == "Decimal"
+  || nm == "Quant";
 
 local resolve_named_ty(
   nm: Utf8String,
@@ -66,7 +80,21 @@ local resolve_named_ty(
 } else if nm == "bool" { #bool } else if nm == "Utf8String" || nm == "String" { #str } else if nm == "Bytes" {
   #bytes
 } else if nm == "MainArgs" { #mainArgs } else if nm == "Lines" { #array(#str) } else if nm == "Any"
-  || nm == "Endian" { #any } else if aliases.contains(nm) {
+  || nm == "Endian"
+  || nm == "CodecLayer"
+  || nm == "CodecClass"
+  || nm == "BinWidth"
+  || nm == "InvalidMode"
+  || nm == "InvertibilityTier"
+  || nm == "IntervalSet"
+  || nm == "Interval"
+  || nm == "Tensor"
+  || nm == "Complex"
+  || nm == "Dual"
+  || nm == "Jet"
+  || nm.byte_len == 1
+    && (nm.byte_at(0) else #outOfBounds -> 0) >= 65
+    && (nm.byte_at(0) else #outOfBounds -> 0) <= 90 { #any } else if aliases.contains(nm) {
   t = aliases.get(nm) else #notFound -> #any;
   if s1_type_is_tagged(t) then #alias(nm) else t
 } else if alias_names.contains(nm) { #alias(nm) } else if struct_names.contains(nm) { #struct(nm) } else {

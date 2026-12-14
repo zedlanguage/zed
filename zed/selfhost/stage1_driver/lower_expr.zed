@@ -54,7 +54,7 @@ import stage1_driver.lower_match.{step_match_else_frames};
 
 import stage1_driver.lower_ops.{step_ops};
 
-import stage1_driver.lower_surface.{step_par_bool_expr, step_surface_expr};
+import stage1_driver.lower_surface.{step_par_bool_expr, resolve_surface_ident, step_surface_expr};
 
 import stage1_driver.lower_steps.{step_agg_call_frames};
 
@@ -162,7 +162,7 @@ local step_eval_compound(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) ->
   #none -> err_lower("invalid expression handle"),
   #annotated(ann) -> m with { frames = m.frames.push(#eval(ann.expr, in_tail)) },
   #parBool(pb) -> step_par_bool_expr(m, pb),
-  other -> step_surface_expr(m, other, in_tail),
+  other -> step_surface_expr(ro, m, other, in_tail),
 };
 
 /// Resolves identifier `#name(nm)` against lexical `env`, module constants, and function references.
@@ -173,7 +173,7 @@ local step_eval_name(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine | Compi
     #notFound -> match ro.mod_env.str_consts.get(nm) {
       #notFound -> match ro.mod_env.f64_consts.get(nm) {
         #notFound -> match ro.mod_env.fn_by_name.get(nm) {
-          #notFound -> err_check("unresolved identifier `" ++ nm ++ "`"),
+          #notFound -> resolve_surface_ident(ro, m, nm),
           fidx -> lower_fnref_val(ro, m, fidx),
         },
         ftxt -> match parse_f64_lit_bits(ftxt) {
