@@ -64,11 +64,18 @@ byte_seq_tags_for(kind: FlatMutKind) -> #none | #some(ByteSeqTags) = match kind 
 /// emitting any guard or runtime call.
 rc_elides_static_scalar(repr: ValRepr) -> bool = match repr { #boxedWord -> false, _ -> true };
 
+/// Maximum function count for emitting inline RC/Record fast paths before deferring to runtime helpers.
+large_module_inline_cap() -> int = 64;
+
+/// Returns `true` when [func_count] is within `large_module_inline_cap()` so inline fast paths are preferred.
+prefer_inline_fast_path(func_count: int) -> bool = func_count <= large_module_inline_cap();
+
 /// Returns `true` when a non-atomic `rc` value qualifies for inline `rc += 1` (`is_inc == true`:
 /// `1 <= rc <= i64::MAX - 1`) or inline `rc -= 1` (`is_inc == false`: `2 <= rc <= i64::MAX`).
 rc_qualifies_inline_fast(rc: int, is_inc: bool) -> bool {
   min_rc = if is_inc then 1 else 2;
-  rc >= min_rc && rc <= non_atomic_rc_limit()
+  max_rc = if is_inc then non_atomic_rc_limit() else non_atomic_rc_limit() + 1;
+  rc >= min_rc && rc <= max_rc
 }
 
 /// Returns `true` when an index [ValRepr] is eligible for the inline `StrByteAt` / `BytesGet` fast path

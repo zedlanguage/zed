@@ -80,6 +80,61 @@ eval_range_plan(p: RangeCheckPlan, x: int) -> bool {
     && p.inclusive { diff > w } else { diff >= w }
 }
 
+/// Maximum nesting depth for speculative branchless `select` lowering (`MAX_SELECT_GAMMA_DEPTH`).
+max_select_gamma_depth() -> int = 2;
+
+/// Maximum cheap ALU nodes per arm of a branchless `select` `Gamma` (`MAX_SELECT_ARM_OPS`).
+max_select_arm_ops() -> int = 3;
+
+/// Primitive operator class for `ssa_select_opt` pure-arm eligibility.
+type SelectPrimOp = #add
+  | #sub
+  | #mul
+  | #neg
+  | #abs
+  | #shr
+  | #shl
+  | #div
+  | #mod
+  | #bitwise
+  | #cmp
+  | #logic
+  | #other;
+
+/// Returns `true` iff [op] is safe for speculative branchless `select` lowering (`ssa_select_opt.rs`).
+is_pure_select_prim_op(
+  op: SelectPrimOp,
+  elide_overflow: bool,
+  const_rhs: #none | #some(int),
+) -> bool = match op {
+  #add -> elide_overflow,
+  #sub -> elide_overflow,
+  #mul -> elide_overflow,
+  #neg -> elide_overflow,
+  #abs -> elide_overflow,
+  #shr -> match const_rhs { #some(k) -> k >= 0 && k < 64, #none -> false },
+  #bitwise -> true,
+  #cmp -> true,
+  #logic -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff a 2-arm scalar `Gamma` qualifies for branchless nested `select` lowering.
+can_lower_select_gamma(
+  depth: int,
+  arm_f_ops: int,
+  arm_t_ops: int,
+  has_rc_or_promo: bool,
+  unboxed_scalar_out: bool,
+) -> bool = unboxed_scalar_out
+  && !has_rc_or_promo
+  && depth >= 0
+  && depth <= max_select_gamma_depth()
+  && arm_f_ops >= 0
+  && arm_f_ops <= max_select_arm_ops()
+  && arm_t_ops >= 0
+  && arm_t_ops <= max_select_arm_ops();
+
 /// Self-test verifying Wave O13 range-check fusion, redundant bitmask elimination, and LEA scale factors.
 test_ssa_range_opt_selfhost() -> bool {
   p_inc = match fuse_range_bounds(true, #ge, 10, #le, 20) {
@@ -98,5 +153,14 @@ test_ssa_range_opt_selfhost() -> bool {
     && !is_redundant_bitmask(255, -1, 10);
   lea_ok = match lea_scale_factor(9) { #some((3, true)) -> true, _ -> false }
     && match lea_scale_factor(7) { #none -> true, _ -> false };
-  p_inc && p_out && mask_ok && lea_ok
+  sel_ok = is_pure_select_prim_op(#add, true, #none)
+    && !is_pure_select_prim_op(#add, false, #none)
+    && is_pure_select_prim_op(#shr, false, #some(63))
+    && !is_pure_select_prim_op(#shr, false, #some(64))
+    && !is_pure_select_prim_op(#shr, false, #some(-1))
+    && !is_pure_select_prim_op(#div, true, #some(2))
+    && can_lower_select_gamma(2, 2, 3, false, true)
+    && !can_lower_select_gamma(3, 1, 1, false, true)
+    && !can_lower_select_gamma(1, 1, 1, true, true);
+  p_inc && p_out && mask_ok && lea_ok && sel_ok
 }

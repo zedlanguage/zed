@@ -73,6 +73,71 @@ scalar_ret_plan_count(cands: [ScalarRetCandidate]) -> int = loop i {
   acc' = acc + add;
 }.acc;
 
+/// Excluded-function tables mirrored from `crates/zed-codegen/src/scalar_ret.rs::build_excluded_funcs`.
+struct ScalarRetExclTables {
+  func_count: int,
+  memoized_funcs: [int],
+  intrinsic_funcs: [int],
+  foreign_import_funcs: [int],
+  c_export_funcs: [int],
+  linalg_tag_funcs: [int],
+  ad_site_funcs: [int],
+  tier_variant_pairs: [(int, int)],
+  tail_borrow_funcs: [int],
+}
+
+/// Marks every valid function index in [ids] as `true` inside [mask].
+local sr_mark_ids(mask: [bool], ids: [int]) -> [bool] = loop i {
+  initial .acc = mask;
+  while i < ids.len;
+  fid = ids[i] else #outOfBounds -> -1;
+  acc' = if fid >= 0 && fid < acc.len then (acc.set(fid, true) else #outOfBounds -> acc) else acc;
+}.acc;
+
+/// Builds the excluded-function mask mirroring Rust `build_excluded_funcs` (excludes `@foreign`,
+/// `@export("c")`, `@intrinsic`, `@memoized`, linalg, AD, tier variants, and `tail_borrow` functions).
+scalar_ret_build_excluded_mask(t: ScalarRetExclTables) -> [bool] {
+  init = loop i {
+    initial .acc: [bool] = [];
+    while i < t.func_count;
+    acc' = acc.push(false);
+  }.acc;
+  m1 = sr_mark_ids(init, t.memoized_funcs);
+  m2 = sr_mark_ids(m1, t.intrinsic_funcs);
+  m3 = sr_mark_ids(m2, t.foreign_import_funcs);
+  m4 = sr_mark_ids(m3, t.c_export_funcs);
+  m5 = sr_mark_ids(m4, t.linalg_tag_funcs);
+  m6 = sr_mark_ids(m5, t.ad_site_funcs);
+  m7 = sr_mark_ids(m6, t.tail_borrow_funcs);
+  loop i {
+    initial .acc = m7;
+    while i < t.tier_variant_pairs.len;
+    (bf, vf) = t.tier_variant_pairs[i] else #outOfBounds -> (-1, -1);
+    a1 = if bf >= 0 && bf < acc.len then (acc.set(bf, true) else #outOfBounds -> acc) else acc;
+    acc' = if vf >= 0 && vf < a1.len then (a1.set(vf, true) else #outOfBounds -> a1) else a1;
+  }.acc
+}
+
+/// Applies [mask] onto [cands], marking excluded functions with `is_excluded = true`.
+scalar_ret_apply_excluded_mask(cands: [ScalarRetCandidate], mask: [bool]) -> [ScalarRetCandidate] = loop i {
+  initial .acc: [ScalarRetCandidate] = [];
+  while i < cands.len;
+  c = cands[i]
+    else #outOfBounds -> ScalarRetCandidate(
+      func_id: -1,
+      is_excluded: true,
+      has_calls: true,
+      kind: #tuple2,
+      elem0: #boxedWord,
+      elem1: #boxedWord,
+      direct_call_count: 0,
+      all_calls_non_escaping: false,
+    );
+  flagged = if c.func_id >= 0 && c.func_id < mask.len then (mask[c.func_id]
+    else #outOfBounds -> false) else false;
+  acc' = acc.push(c with { is_excluded = c.is_excluded || flagged });
+}.acc;
+
 /// Self-check verifying 2-tuple, 2-field struct, mixed `(i64, f64)`, and escaping rejection.
 scalar_ret_self_check() -> int {
   cands = [
@@ -117,5 +182,33 @@ scalar_ret_self_check() -> int {
       all_calls_non_escaping: true,
     ),
   ];
-  if scalar_ret_plan_count(cands) == 2 then 0 else 1
+  cands_with_foreign = cands.push(
+    ScalarRetCandidate(
+      func_id: 4,
+      is_excluded: false,
+      has_calls: false,
+      kind: #tuple2,
+      elem0: #unboxedI64,
+      elem1: #unboxedI64,
+      direct_call_count: 1,
+      all_calls_non_escaping: true,
+    ),
+  );
+  empty_ids: [int] = [];
+  empty_pairs: [(int, int)] = [];
+  mask = scalar_ret_build_excluded_mask(
+    ScalarRetExclTables(
+      func_count: 5,
+      memoized_funcs: empty_ids,
+      intrinsic_funcs: empty_ids,
+      foreign_import_funcs: [4],
+      c_export_funcs: empty_ids,
+      linalg_tag_funcs: empty_ids,
+      ad_site_funcs: empty_ids,
+      tier_variant_pairs: empty_pairs,
+      tail_borrow_funcs: empty_ids,
+    ),
+  );
+  masked = scalar_ret_apply_excluded_mask(cands_with_foreign, mask);
+  if scalar_ret_plan_count(masked) == 2 then 0 else 1
 }

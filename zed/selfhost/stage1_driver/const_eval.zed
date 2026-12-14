@@ -115,13 +115,18 @@ local type ConstFrame = #ceEval(ExprId) | #ceUnary(UnaryOp) | #ceBin(BinOp) | #c
 /// Mutable worklist machine for [eval_const_expr].
 local struct ConstMach { fs: [ConstFrame], vs: [int] }
 
-/// Evaluates one constant binary operator with fail-closed division-by-zero checks.
+/// Enforces signed 64-bit integer bounds `[-2^63, 2^63 - 1]` for top-level constant results.
+local check_const_i64(v: int) -> int | CompileErr = if v < -9223372036854775808
+  || v > 9223372036854775807 then err_check("signed 64-bit overflow in top-level constant") else v;
+
+/// Evaluates one constant binary operator with fail-closed division-by-zero and signed 64-bit overflow
+/// checks.
 local eval_const_binop(op: BinOp, a: int, b: int) -> int | CompileErr = match op {
-  #add -> a + b,
-  #sub -> a - b,
-  #mul -> a * b,
-  #div -> if b == 0 then err_check("division by zero in top-level constant") else a div b,
-  #intDiv -> if b == 0 then err_check("division by zero in top-level constant") else a div b,
+  #add -> check_const_i64(a + b),
+  #sub -> check_const_i64(a - b),
+  #mul -> check_const_i64(a * b),
+  #div -> if b == 0 then err_check("division by zero in top-level constant") else check_const_i64(a div b),
+  #intDiv -> if b == 0 then err_check("division by zero in top-level constant") else check_const_i64(a div b),
   #mod -> if b <= 0 then err_check("non-positive modulus in top-level constant") else a mod b,
   #eq -> if a == b then 1 else 0,
   #ne -> if a != b then 1 else 0,
@@ -196,7 +201,10 @@ local step_const_frame(
   #ceEval(eid) -> step_ce_eval(arena, it, consts, m, eid),
   #ceUnary(op) -> match m.vs.pop() {
     #empty -> err_check("internal const eval underflow"),
-    (v_rest, v) -> m with { vs = v_rest.push(match op { #neg -> 0 - v, #not -> if v == 0 then 1 else 0 }) },
+    (v_rest, v) -> match op {
+      #neg -> match check_const_i64(0 - v) { #err(e) -> #err(e), nv -> m with { vs = v_rest.push(nv) } },
+      #not -> m with { vs = v_rest.push(if v == 0 then 1 else 0) },
+    },
   },
   #ceBin(op) -> match m.vs.pop() {
     #empty -> err_check("internal const eval underflow"),
@@ -209,10 +217,11 @@ local step_const_frame(
     #empty -> err_check("internal const eval underflow"),
     (v1, b) -> match v1.pop() {
       #empty -> err_check("internal const eval underflow"),
-      (v2, a) -> {
-        sh = if b >= 0 then b else 0;
+      (v2, a) -> if (nm == "shl" || nm == "shr") && (b < 0 || b >= 64) {
+        err_check("shift width out of 0..64 range in top-level constant")
+      } else {
         res = if nm == "bitOr" then bitOr(a, b) else if nm == "bitAnd" then bitAnd(a, b) else if nm
-          == "bitXor" then bitXor(a, b) else if nm == "shl" then shl(a, sh) else shr(a, sh);
+          == "bitXor" then bitXor(a, b) else if nm == "shl" then shl(a, b) else shr(a, b);
         m with { vs = v2.push(res) }
       },
     },

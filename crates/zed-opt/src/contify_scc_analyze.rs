@@ -110,6 +110,9 @@ fn collect_protected_funcs(module: &ZirModule) -> BitSet {
     for exp in &module.c_exports {
         bs.insert(exp.func.index());
     }
+    for imp in &module.foreign_imports {
+        bs.insert(imp.func.index());
+    }
     for tag in &module.linalg_tags {
         bs.insert(tag.func.index());
     }

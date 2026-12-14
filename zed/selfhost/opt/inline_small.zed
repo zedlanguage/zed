@@ -239,6 +239,90 @@ inline_plan_sweep(
   }.st
 }
 
+/// Special-function index tables mirrored from `crates/zed-opt/src/inline_small.rs::build_special_func_mask`.
+struct SpecialFuncTables {
+  func_count: int,
+  memoized_funcs: [int],
+  intrinsic_funcs: [int],
+  c_export_funcs: [int],
+  foreign_import_funcs: [int],
+  linalg_tag_funcs: [int],
+  ad_site_funcs: [int],
+  tier_variant_pairs: [(int, int)],
+}
+
+/// Marks every valid function index in [ids] as `true` inside [mask].
+local mark_func_ids(mask: [bool], ids: [int]) -> [bool] = loop i {
+  initial .acc = mask;
+  while i < ids.len;
+  fid = ids[i] else #outOfBounds -> -1;
+  acc' = if fid >= 0 && fid < acc.len then (acc.set(fid, true) else #outOfBounds -> acc) else acc;
+}.acc;
+
+/// Builds the special-function exclusion mask mirroring Rust `build_special_func_mask` (never inline
+/// `@foreign`, `@export("c")`, `@intrinsic`, `@memoized`, linalg, AD, or tier-variant functions).
+inline_build_special_func_mask(t: SpecialFuncTables) -> [bool] {
+  init = loop i {
+    initial .acc: [bool] = [];
+    while i < t.func_count;
+    acc' = acc.push(false);
+  }.acc;
+  m1 = mark_func_ids(init, t.memoized_funcs);
+  m2 = mark_func_ids(m1, t.intrinsic_funcs);
+  m3 = mark_func_ids(m2, t.c_export_funcs);
+  m4 = mark_func_ids(m3, t.foreign_import_funcs);
+  m5 = mark_func_ids(m4, t.linalg_tag_funcs);
+  m6 = mark_func_ids(m5, t.ad_site_funcs);
+  loop i {
+    initial .acc = m6;
+    while i < t.tier_variant_pairs.len;
+    (bf, vf) = t.tier_variant_pairs[i] else #outOfBounds -> (-1, -1);
+    a1 = if bf >= 0 && bf < acc.len then (acc.set(bf, true) else #outOfBounds -> acc) else acc;
+    acc' = if vf >= 0 && vf < a1.len then (a1.set(vf, true) else #outOfBounds -> a1) else a1;
+  }.acc
+}
+
+/// Applies [mask] onto [funcs], setting `is_special = true` for every masked function.
+inline_apply_special_mask(funcs: [InlineFuncSummary], mask: [bool]) -> [InlineFuncSummary] = loop i {
+  initial .acc: [InlineFuncSummary] = [];
+  while i < funcs.len;
+  f = funcs[i] else #outOfBounds -> empty_func_summary(i);
+  flagged = mask[i] else #outOfBounds -> false;
+  acc' = acc.push(f with { is_special = f.is_special || flagged });
+}.acc;
+
+/// Helper appending a `@foreign` callee masked via [inline_build_special_func_mask].
+local apply_foreign_check_fixture(funcs: [InlineFuncSummary], sites: [InlineCallSite]) -> (
+  [InlineFuncSummary],
+  [InlineCallSite],
+) {
+  f4 = InlineFuncSummary(
+    func_id: 4,
+    node_count: 1,
+    gamma_count: 0,
+    has_ports_or_loop: false,
+    is_special: false,
+    is_cryptosafe: false,
+    callees: [],
+  );
+  e_ids: [int] = [];
+  e_pairs: [(int, int)] = [];
+  mask = inline_build_special_func_mask(
+    SpecialFuncTables(
+      func_count: 5,
+      memoized_funcs: e_ids,
+      intrinsic_funcs: e_ids,
+      c_export_funcs: e_ids,
+      foreign_import_funcs: [4],
+      linalg_tag_funcs: e_ids,
+      ad_site_funcs: e_ids,
+      tier_variant_pairs: e_pairs,
+    ),
+  );
+  s4 = InlineCallSite(caller_id: 1, callee_id: 4, in_theta: false, tuple_gets: 0, record_gets: 0);
+  (inline_apply_special_mask(funcs.push(f4), mask), sites.push(s4))
+}
+
 /// Self-check verifying small helper inlining, `@cryptosafe` boundary rejection, and cycle rejection.
 inline_small_self_check() -> int {
   cfg = inline_small_default_config();
@@ -285,10 +369,12 @@ inline_small_self_check() -> int {
     InlineCallSite(caller_id: 1, callee_id: 2, in_theta: true, tuple_gets: 2, record_gets: 0),
     InlineCallSite(caller_id: 1, callee_id: 3, in_theta: false, tuple_gets: 0, record_gets: 0),
   ];
-  st = inline_plan_sweep(funcs, sites, cfg);
+  (masked_funcs, sites2) = apply_foreign_check_fixture(funcs, sites);
+  st = inline_plan_sweep(masked_funcs, sites2, cfg);
   if st.inlined_calls == 1
     && st.inlined_in_theta == 1
     && st.folded_tuple_gets == 2
     && st.skipped_cryptosafe == 1
-    && st.skipped_recursive == 1 then 0 else 1
+    && st.skipped_recursive == 1
+    && st.skipped_impure_or_ports == 1 then 0 else 1
 }
