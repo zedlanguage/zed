@@ -107,24 +107,32 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
         return None;
     }
     let args = BoxedIntArgs::from_ssa(lhs, rhs)?;
-    if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul) {
-        return emit_boxed_int_arith(fl, op, args);
+    let arith_op = match op {
+        PrimOp::Add => Some(1),
+        PrimOp::Sub => Some(2),
+        PrimOp::Mul => Some(3),
+        _ => None,
+    };
+    if let Some(opcode) = arith_op {
+        return Some(emit_boxed_int_arith(fl, op, opcode, args));
     }
+    let tag_ok = args.emit_tag_ok(fl)?;
     if matches!(op, PrimOp::Div | PrimOp::Mod) {
-        return emit_boxed_int_div_mod(fl, op, args);
+        let opcode = if op == PrimOp::Div { 4 } else { 5 };
+        return Some(emit_boxed_int_div_mod(fl, op, opcode, args, tag_ok));
     }
-    let cc = int_cmp_cc(op)?;
-    emit_boxed_int_cmp(fl, op, cc, args, out_repr)
+    let (cc, opcode) = int_cmp_cc(op)?;
+    Some(emit_boxed_int_cmp(fl, opcode, cc, args, tag_ok, out_repr))
 }
 
-fn int_cmp_cc(op: PrimOp) -> Option<IntCC> {
+fn int_cmp_cc(op: PrimOp) -> Option<(IntCC, u32)> {
     Some(match op {
-        PrimOp::Eq => IntCC::Equal,
-        PrimOp::Ne => IntCC::NotEqual,
-        PrimOp::Lt => IntCC::SignedLessThan,
-        PrimOp::Le => IntCC::SignedLessThanOrEqual,
-        PrimOp::Gt => IntCC::SignedGreaterThan,
-        PrimOp::Ge => IntCC::SignedGreaterThanOrEqual,
+        PrimOp::Eq => (IntCC::Equal, 9),
+        PrimOp::Ne => (IntCC::NotEqual, 10),
+        PrimOp::Lt => (IntCC::SignedLessThan, 11),
+        PrimOp::Le => (IntCC::SignedLessThanOrEqual, 12),
+        PrimOp::Gt => (IntCC::SignedGreaterThan, 13),
+        PrimOp::Ge => (IntCC::SignedGreaterThanOrEqual, 14),
         _ => return None,
     })
 }
@@ -154,9 +162,9 @@ pub(crate) fn call_prim_binary_raw<M: Module>(
 fn emit_boxed_int_arith<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
+    opcode: u32,
     args: BoxedIntArgs,
-) -> Option<SsaVal> {
-    let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
+) -> SsaVal {
     let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
     let (pa, pb) = args.payloads();
     let slow_blk = fl.builder.create_block();
@@ -200,7 +208,7 @@ fn emit_boxed_int_arith<M: Module>(
     fl.builder.switch_to_block(merge_blk);
     fl.builder.seal_block(merge_blk);
     let ps = fl.builder.block_params(merge_blk);
-    Some(SsaVal::Word(ps[0], ps[1]))
+    SsaVal::Word(ps[0], ps[1])
 }
 
 /// Fast path for `Div`/`Mod` when both operands are `tag::INT` with `pa >= 0`
@@ -209,11 +217,11 @@ fn emit_boxed_int_arith<M: Module>(
 fn emit_boxed_int_div_mod<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
+    opcode: u32,
     args: BoxedIntArgs,
-) -> Option<SsaVal> {
-    let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
+    tag_ok: Value,
+) -> SsaVal {
     let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-    let tag_ok = args.emit_tag_ok(fl);
     let (pa, pb) = args.payloads();
     let a_nonneg = fl
         .builder
@@ -221,10 +229,7 @@ fn emit_boxed_int_div_mod<M: Module>(
         .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, pa, 0);
     let b_pos = fl.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, pb, 0);
     let dom_ok = fl.builder.ins().band(a_nonneg, b_pos);
-    let ok = match tag_ok {
-        Some(t) => fl.builder.ins().band(t, dom_ok),
-        None => dom_ok,
-    };
+    let ok = fl.builder.ins().band(tag_ok, dom_ok);
     let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
@@ -255,19 +260,18 @@ fn emit_boxed_int_div_mod<M: Module>(
     fl.builder.switch_to_block(merge_blk);
     fl.builder.seal_block(merge_blk);
     let ps = fl.builder.block_params(merge_blk);
-    Some(SsaVal::Word(ps[0], ps[1]))
+    SsaVal::Word(ps[0], ps[1])
 }
 
 fn emit_boxed_int_cmp<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    op: PrimOp,
+    opcode: u32,
     cc: IntCC,
     args: BoxedIntArgs,
+    tag_ok: Value,
     out_repr: ValRepr,
-) -> Option<SsaVal> {
-    let opcode = crate::ssa_prim::prim_opcode(op).ok()?;
+) -> SsaVal {
     let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-    let tag_ok = args.emit_tag_ok(fl)?;
     let (pa, pb) = args.payloads();
     let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();
@@ -313,9 +317,9 @@ fn emit_boxed_int_cmp<M: Module>(
     fl.builder.switch_to_block(merge_blk);
     fl.builder.seal_block(merge_blk);
     let ps = fl.builder.block_params(merge_blk);
-    Some(if want_bool {
+    if want_bool {
         SsaVal::Bool(ps[0])
     } else {
         SsaVal::Word(ps[0], ps[1])
-    })
+    }
 }

@@ -4,12 +4,14 @@
 
 use std::error::Error;
 
+use zed_ds::Id;
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, DomainSummary, EdgeFact, ElseArm, FuncId, IntInterval, ModuleBuilder, ParamSpec,
-    PrimOp, Purity, RegionKind, ValueId, ZirModule, ZirType, validate_module,
+    ConstVal, DomainSummary, EdgeFact, ElseArm, FuncId, IdSpan, IntInterval, ModuleBuilder, Node,
+    NodeId, NodeKind, ParBoolOp, ParamSpec, PrimOp, Purity, RegionKind, ValueId, ValueOrigin,
+    ZirModule, ZirType, validate_module,
 };
 
 use crate::theta_iv_eval::{
@@ -17,6 +19,10 @@ use crate::theta_iv_eval::{
     fits_i64, is_nonneg_shrinking, update_bound,
 };
 use crate::theta_iv_refine::refine_theta_iv_domains;
+use crate::wave_o8_util::{
+    alloc_value, compute_region_preorder_and_crypto, push_value_pool, rewrite_uses_in_region_tree,
+    value_used_in_region_tree,
+};
 
 type Res = Result<(), Box<dyn Error>>;
 
@@ -400,5 +406,63 @@ fn theta_iv_refine_theta_ascending_shrinking_and_overflow() -> Res {
     assert_eq!(rep.thetas_inspected, 2);
     assert!(rep.ivs_refined >= 3, "got {rep:?}");
     assert!(rep.facts_refined >= 6, "got {rep:?}");
+    Ok(())
+}
+
+#[test]
+fn wave_o8_preorder_parbool_and_region_tree_rewrite() -> Res {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fid, root, pv) = b.begin_function(
+        it.intern("par_tree"),
+        &[p(f_int()), p(f_bool())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let (g0, gp0) = b.create_region(RegionKind::GammaBranch, &[p(f_int())])?;
+    b.set_region_results(g0, &[gp0[0]])?;
+    let (g1, gp1) = b.create_region(RegionKind::GammaBranch, &[p(f_int())])?;
+    b.set_region_results(g1, &[gp1[0]])?;
+    let (_, go) = b.emit_gamma(root, pv[1], &[pv[0]], &[g0, g1], &[f_int()], sp())?;
+    b.set_region_results(root, &go)?;
+    let mut m = b.finish();
+
+    let org = ValueOrigin::RegionParam {
+        region: root,
+        index: 9,
+    };
+    let fresh = alloc_value(&mut m, root, org, EdgeFact::default());
+    let repl = alloc_value(&mut m, root, org, f_int());
+    assert!(!value_used_in_region_tree(&m, root, fresh));
+    assert!(value_used_in_region_tree(&m, g0, gp0[0]));
+    let br_start = m.region_pool.len() as u32;
+    m.region_pool.extend_from_slice(&[g0, g1]);
+    let in_span = push_value_pool(&mut m, &[pv[0], fresh]);
+    let n_par = m.nodes.push(Node {
+        region: root,
+        kind: NodeKind::ParBool {
+            op: ParBoolOp::Or,
+            full_scan: true,
+            branches: IdSpan::new(br_start, 2),
+        },
+        inputs: in_span,
+        outputs: IdSpan::EMPTY,
+    });
+    let n_oob = m.nodes.push(Node {
+        region: root,
+        kind: NodeKind::Return,
+        inputs: IdSpan::new(9999, 1),
+        outputs: IdSpan::EMPTY,
+    });
+    let reg = m.regions.get_mut(root).ok_or("root")?;
+    reg.nodes.extend([n_par, n_oob, NodeId(9999)]);
+    reg.results.push(fresh);
+    let (pre2, cry2) = compute_region_preorder_and_crypto(&m);
+    assert!(!pre2.is_empty() && cry2[g0.index()]);
+    assert!(value_used_in_region_tree(&m, root, fresh));
+    rewrite_uses_in_region_tree(&mut m, root, fresh, repl);
+    assert!(!value_used_in_region_tree(&m, root, fresh));
+    assert!(value_used_in_region_tree(&m, root, repl));
     Ok(())
 }

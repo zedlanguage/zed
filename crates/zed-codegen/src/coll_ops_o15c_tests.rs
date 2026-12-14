@@ -12,9 +12,9 @@ use zed_rt::{OwnedWord, RtContext};
 use zed_span::Span;
 use zed_zir::{
     ConstVal, DomainSummary, EdgeFact, INTERVAL_SET_MAKE_MAGIC, IntInterval, ModuleBuilder,
-    ParamSpec, PrimOp, TestIntervalSetSpec, TypeTestCarrier, TypeTestNode, TypeTestSpec, ValueId,
-    ZirInterval, ZirModule, ZirType, apply_alias_facts, emit_test_interval_set, plan_module_rc,
-    validate_module,
+    ParamSpec, PrimOp, RegionKind, TestIntervalSetSpec, TypeTestCarrier, TypeTestNode,
+    TypeTestSpec, ValueId, ZirInterval, ZirModule, ZirType, apply_alias_facts,
+    emit_test_interval_set, plan_module_rc, validate_module,
 };
 
 use crate::{
@@ -27,7 +27,10 @@ fn sp() -> Span {
     Span::synthetic()
 }
 fn i64_f() -> EdgeFact {
-    let iv = IntInterval::closed(Int::from(0), Int::from(100));
+    iv_f(0, 100)
+}
+fn iv_f(lo: i64, hi: i64) -> EdgeFact {
+    let iv = IntInterval::closed(Int::from(lo), Int::from(hi));
     EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(iv))
 }
 fn bool_f() -> EdgeFact {
@@ -235,5 +238,179 @@ fn coll_ops_map_set_fast_array_pop_and_range_reuse_modes() -> Res {
     rt.heap.release(a0)?;
     rt.heap.release(a1)?;
     assert_eq!(rt.heap.live_objects(), 0);
+    Ok(())
+}
+
+fn ep(
+    b: &mut ModuleBuilder,
+    r: zed_zir::RegionId,
+    op: PrimOp,
+    ins: &[ValueId],
+    f: EdgeFact,
+) -> Result<ValueId, zed_zir::ZirError> {
+    Ok(b.emit_prim(r, op, ins, f, sp())?.1)
+}
+
+fn call_and_release(jit: &JitModule, fid: zed_zir::FuncId, args: [OwnedWord; 5]) -> Res {
+    let mut rt = RtContext::default();
+    let refs: Vec<&OwnedWord> = args.iter().collect();
+    let res = jit.call_func_owned(fid, &mut rt, &refs)?;
+    rt.heap.release(res)?;
+    for arg in args {
+        rt.heap.release(arg)?;
+    }
+    assert_eq!(rt.heap.live_objects(), 0);
+    Ok(())
+}
+
+#[test]
+fn ssa_prim_boxed_covers_all_operand_shapes_and_fallbacks() -> Res {
+    use PrimOp as P;
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let wi = EdgeFact::typed(ZirType::Int);
+    let pspecs = [
+        ParamSpec::new(iv_f(i64::MIN, i64::MAX)),
+        ParamSpec::new(iv_f(0, 10)),
+        ParamSpec::new(wi.clone()),
+        ParamSpec::new(wi.clone()),
+        ParamSpec::new(bool_f()),
+    ];
+    let (fid, r, ps) = b.begin_function(it.intern("boxed_int_all"), &pspecs, true, sp())?;
+    b.set_entry(fid);
+    let (ia, ib, wa, wb, cond) = (ps[0], ps[1], ps[2], ps[3], ps[4]);
+    let mut outs = Vec::new();
+    for op in [P::Add, P::Sub, P::Mul] {
+        for pair in [[ia, ib], [wa, ib], [ib, wb], [wa, wb]] {
+            outs.push(ep(&mut b, r, op, &pair, wi.clone())?);
+        }
+    }
+    let big = outs[0];
+    for (op, pair, f) in [
+        (P::Pow, [ia, ib], wi.clone()),
+        (P::Pow, [wa, ib], wi.clone()),
+        (P::Add, [big, ib], wi.clone()),
+        (P::Lt, [big, ib], bool_f()),
+        (P::Lt, [ib, big], unk_f()),
+    ] {
+        outs.push(ep(&mut b, r, op, &pair, f)?);
+    }
+    for op in [P::Div, P::Mod] {
+        for pair in [[wa, ib], [ib, wb], [wa, wb]] {
+            outs.push(ep(&mut b, r, op, &pair, wi.clone())?);
+        }
+    }
+    for op in [P::Eq, P::Ne, P::Lt, P::Le, P::Gt, P::Ge] {
+        outs.push(ep(&mut b, r, op, &[wa, ib], bool_f())?);
+        outs.push(ep(&mut b, r, op, &[ib, wb], unk_f())?);
+        outs.push(ep(&mut b, r, op, &[wa, wb], bool_f())?);
+    }
+    let (br_f, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let f32_bad = ep(
+        &mut b,
+        br_f,
+        P::Add,
+        &[ia, ia],
+        EdgeFact::typed(ZirType::F32),
+    )?;
+    let f32_eq = ep(&mut b, br_f, P::Eq, &[f32_bad, f32_bad], bool_f())?;
+    b.set_region_results(br_f, &[f32_eq])?;
+    let (br_t, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(br_t, &[cond])?;
+    let g_out = b
+        .emit_gamma(r, cond, &[], &[br_f, br_t], &[bool_f()], sp())?
+        .1[0];
+    outs.push(g_out);
+    let tup = ep(&mut b, r, P::TupleMake, &outs, unk_f())?;
+    b.set_region_results(r, &[tup])?;
+
+    let mut zir = b.finish();
+    let jit = compile_and_inspect(&mut zir, &mut it, true)?;
+    for (a, k, x, y) in [(10, 2, 20, 3), (i64::MAX, 2, -7, 0)] {
+        let row = [
+            OwnedWord::int(a),
+            OwnedWord::int(k),
+            OwnedWord::int(x),
+            OwnedWord::int(y),
+            OwnedWord::bool(true),
+        ];
+        call_and_release(&jit, fid, row)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ssa_prim_euclid_covers_div_mod_small_eq_and_atom_is() -> Res {
+    let mut it = Interner::new();
+    let tag_sym = it.intern("wrapped");
+    let mut b = ModuleBuilder::new();
+    let pspecs = [
+        ParamSpec::new(iv_f(i64::MIN, i64::MAX)),
+        ParamSpec::new(iv_f(-50, 50)),
+        ParamSpec::new(iv_f(1, 10)),
+        ParamSpec::new(iv_f(-10, 10)),
+        ParamSpec::new(unk_f()),
+    ];
+    let (fid, r, ps) = b.begin_function(it.intern("euclid_all"), &pspecs, true, sp())?;
+    b.set_entry(fid);
+    let (_, c1) = b.emit_const(r, ConstVal::Int(Int::from(1)), iv_f(1, 1), sp())?;
+    let (_, c2) = b.emit_const(r, ConstVal::Int(Int::from(2)), iv_f(2, 2), sp())?;
+    let (_, c3) = b.emit_const(r, ConstVal::Int(Int::from(3)), iv_f(3, 3), sp())?;
+    let (_, cn1) = b.emit_const(r, ConstVal::Int(Int::from(-1)), iv_f(-1, -1), sp())?;
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let byt_f = EdgeFact::typed(ZirType::Bytes);
+    let (_, ss) = b.emit_const(r, ConstVal::Str("ab".into()), unk_f(), sp())?;
+    let (_, ls) = b.emit_const(
+        r,
+        ConstVal::Str("0123456789abcdef_heap".into()),
+        str_f,
+        sp(),
+    )?;
+    let (_, sb) = b.emit_const(r, ConstVal::Bytes(vec![1, 2]), unk_f(), sp())?;
+    let (_, lb) = b.emit_const(r, ConstVal::Bytes(vec![9; 24]), byt_f, sp())?;
+    let aw = ep(&mut b, r, PrimOp::AtomWrap(tag_sym), &[c1], unk_f())?;
+    let (_, ba) = b.emit_const(r, ConstVal::Atom(tag_sym), unk_f(), sp())?;
+    let mut outs = Vec::new();
+    for rhs in [c1, c2, c3, ps[2]] {
+        outs.push(ep(&mut b, r, PrimOp::Div, &[ps[1], rhs], unk_f())?);
+        outs.push(ep(&mut b, r, PrimOp::Mod, &[ps[1], rhs], unk_f())?);
+    }
+    for (op, pair) in [
+        (PrimOp::Div, [ps[1], cn1]),
+        (PrimOp::Div, [ps[0], cn1]),
+        (PrimOp::Div, [ps[0], ps[3]]),
+        (PrimOp::Mod, [ps[0], ps[3]]),
+    ] {
+        outs.push(ep(&mut b, r, op, &pair, unk_f())?);
+    }
+    for (op, lhs) in [
+        (PrimOp::Eq, ss),
+        (PrimOp::Ne, sb),
+        (PrimOp::Eq, ls),
+        (PrimOp::Ne, lb),
+    ] {
+        outs.push(ep(&mut b, r, op, &[lhs, ps[4]], bool_f())?);
+    }
+    for v in [ba, aw, ls, ps[4]] {
+        outs.push(ep(&mut b, r, PrimOp::AtomIs(tag_sym), &[v], bool_f())?);
+    }
+    let tup = ep(&mut b, r, PrimOp::TupleMake, &outs, unk_f())?;
+    b.set_region_results(r, &[tup])?;
+
+    let mut zir = b.finish();
+    let jit = compile_and_inspect(&mut zir, &mut it, true)?;
+    for (big, s, p, d) in [(17, -7, 3, 5), (i64::MIN, 9, 4, -1), (17, -7, 3, 0)] {
+        call_and_release(
+            &jit,
+            fid,
+            [
+                OwnedWord::int(big),
+                OwnedWord::int(s),
+                OwnedWord::int(p),
+                OwnedWord::int(d),
+                OwnedWord::int(1),
+            ],
+        )?;
+    }
     Ok(())
 }

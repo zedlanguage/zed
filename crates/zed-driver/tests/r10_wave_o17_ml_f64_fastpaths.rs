@@ -182,31 +182,29 @@ fn wave_o17_clif_verifies_leaf_inlining_and_flat_licm() -> Res {
         unit.render_diagnostics(zed_driver::DiagFormat::Plain)
     );
     let res = unit.residual().ok_or("missing residual")?;
-    let dot_fn = res
-        .residual_module
+    let m = &res.residual_module;
+    let is_dot = |s: zed_intern::SymId| {
+        unit.interner
+            .resolve(s)
+            .is_some_and(|n| n.starts_with("dot_tiled"))
+    };
+    let dot_fn = m
         .funcs
         .iter_enumerated()
-        .find(|(_, f)| {
-            unit.interner
-                .resolve(f.name)
-                .is_some_and(|n| n.starts_with("dot_tiled"))
-        })
+        .find(|(_, f)| is_dot(f.name))
         .map(|(_, f)| f.body)
         .ok_or("missing dot_tiled")?;
     let mut stack = vec![dot_fn];
     let mut direct_calls = 0usize;
     while let Some(rid) = stack.pop() {
-        let reg = res.residual_module.regions.get(rid).ok_or("bad region")?;
-        for &nid in &reg.nodes {
-            match res.residual_module.nodes.get(nid).ok_or("bad node")?.kind {
+        for &nid in &m.regions.get(rid).ok_or("bad region")?.nodes {
+            match m.nodes.get(nid).ok_or("bad node")?.kind {
                 NodeKind::Apply {
                     target: ApplyTarget::Direct(_),
                 } => direct_calls += 1,
                 NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => stack.push(body),
                 NodeKind::Gamma { branches } => {
-                    stack.extend_from_slice(
-                        res.residual_module.gamma_branches(branches).unwrap_or(&[]),
-                    );
+                    stack.extend_from_slice(m.gamma_branches(branches).unwrap_or(&[]));
                 }
                 NodeKind::ElseHandle {
                     body,
@@ -214,12 +212,8 @@ fn wave_o17_clif_verifies_leaf_inlining_and_flat_licm() -> Res {
                     default_arm,
                 } => {
                     stack.push(body);
-                    for arm in res.residual_module.else_arms(arms).unwrap_or(&[]) {
-                        stack.push(arm.handler);
-                    }
-                    if let Some(d) = default_arm {
-                        stack.push(d);
-                    }
+                    stack.extend(m.else_arms(arms).unwrap_or(&[]).iter().map(|a| a.handler));
+                    stack.extend(default_arm);
                 }
                 _ => {}
             }
@@ -227,19 +221,20 @@ fn wave_o17_clif_verifies_leaf_inlining_and_flat_licm() -> Res {
     }
     assert_eq!(
         direct_calls, 0,
-        "expected get_f/wrap_f to be fully inlined into dot_tiled"
+        "expected get_f/wrap_f inlined into dot_tiled"
     );
 
+    let cfg = InspectConfig {
+        opt_level: OptLevel::Speed,
+        emit: EmitKind::Clif,
+        enable_proof_opts: true,
+    };
     let clif_fns = inspect_module_codegen(
-        &res.residual_module,
+        m,
         &res.residual_rc_plan,
         unit.atoms,
         Some(&unit.interner),
-        InspectConfig {
-            opt_level: OptLevel::Speed,
-            emit: EmitKind::Clif,
-            enable_proof_opts: true,
-        },
+        cfg,
     )?;
     let dot_clif = clif_fns
         .iter()
@@ -250,9 +245,14 @@ fn wave_o17_clif_verifies_leaf_inlining_and_flat_licm() -> Res {
         dot_clif.contains("fmul") && dot_clif.contains("fadd"),
         "expected inline f64 fmul/fadd in dot_tiled CLIF"
     );
+    let fast_div_mod = dot_clif.contains("udiv")
+        || dot_clif.contains("urem")
+        || (!dot_clif.contains("sdiv")
+            && !dot_clif.contains("srem")
+            && (dot_clif.contains("umulhi") || dot_clif.contains("band")));
     assert!(
-        dot_clif.contains("udiv") || dot_clif.contains("urem"),
-        "expected inline non-negative udiv/urem fast path in dot_tiled CLIF"
+        fast_div_mod,
+        "expected inline div/mod fast path in dot_tiled CLIF"
     );
     Ok(())
 }

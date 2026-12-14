@@ -9,15 +9,17 @@ use zed_intern::{Interner, SymId};
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, ElseArm, FuncId, IntrinsicId, IntrinsicTag, ModuleBuilder,
-    ParamSpec, PortOp, PrimOp, RegionKind, TierVariantEntry, ZirAdKind, ZirAdSite, ZirCExport,
-    ZirFfiPrim, ZirForeignImport, ZirLinalgOp, ZirLinalgTag, ZirModule, ZirType, validate_module,
+    ApplyTarget, ConstVal, EdgeFact, ElseArm, ForkMode, FuncId, IdSpan, IntrinsicId, IntrinsicTag,
+    JoinMode, ModuleBuilder, NodeKind, ParBoolOp, ParamSpec, PortOp, PrimOp, RegionKind,
+    TierVariantEntry, ZirAdKind, ZirAdSite, ZirCExport, ZirFfiPrim, ZirForeignImport, ZirLinalgOp,
+    ZirLinalgTag, ZirModule, ZirType, validate_module,
 };
 
 use crate::egraph::zir_bridge::{
     SubdagConfig, collect_nested_regions, extract_pure_subdags_in_region,
 };
 use crate::inline_small::{InlineSmallConfig, inline_small_helpers};
+use crate::wave_o8_util::push_child_regions;
 
 type Res = Result<(), Box<dyn Error>>;
 
@@ -401,5 +403,63 @@ fn subdag_extraction_covers_all_scalar_types_consts_rat_and_diamonds() -> Res {
     let m = b.finish();
     assert_eq!(collect_nested_regions(&m, r, 8), vec![r, gb]);
     assert!(extract_pure_subdags_in_region(&m, r, SubdagConfig::default()).len() >= 3);
+    Ok(())
+}
+
+#[test]
+fn wave_o8_push_child_regions_covers_par_and_leaf_kinds() -> Res {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fid, root, pv) = b.begin_function(it.intern("par_kids"), &[p(fb())], true, sp())?;
+    b.set_entry(fid);
+    let (g0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(g0, &[pv[0]])?;
+    let (g1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(g1, &[pv[0]])?;
+    let (_, go) = b.emit_gamma(root, pv[0], &[], &[g0, g1], &[fb()], sp())?;
+    b.set_region_results(root, &go)?;
+    let mut m = b.finish();
+    let br_start = m.region_pool.len() as u32;
+    m.region_pool.extend_from_slice(&[g0, g1]);
+    let brs = IdSpan::new(br_start, 2);
+    let mut stack = Vec::new();
+    for k in [
+        NodeKind::ParBool {
+            op: ParBoolOp::And,
+            full_scan: false,
+            branches: brs,
+        },
+        NodeKind::ParFork {
+            join_mode: JoinMode::All,
+            fork_mode: ForkMode::Inline,
+            spec_arm_mask: 0,
+            branches: brs,
+        },
+        NodeKind::DagSchedule {
+            fork_mode: ForkMode::Inline,
+            chunks: brs,
+            schedule_idx: 0,
+        },
+        NodeKind::ElseHandle {
+            body: g0,
+            arms: IdSpan::new(999, 1),
+            default_arm: None,
+        },
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(fid),
+        },
+        NodeKind::PortCall {
+            port: it.intern("p"),
+            op: PortOp::Sync,
+        },
+        NodeKind::LoadParam { index: 0 },
+        NodeKind::Return,
+        NodeKind::Gamma {
+            branches: IdSpan::new(999, 1),
+        },
+    ] {
+        push_child_regions(&m, k, false, &mut stack);
+    }
+    assert_eq!(stack.len(), 7);
     Ok(())
 }

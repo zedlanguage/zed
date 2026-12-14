@@ -340,7 +340,11 @@ fn try_emit_unboxed_fast_path<M: Module>(
     opt: NodeOptInfo,
     f32_flag: u32,
 ) -> Option<SsaVal> {
-    let allow_boxed_int = f32_flag == 0;
+    let boxed_int = |fl: &mut FuncLowerCtx<'_, '_, M>| {
+        (f32_flag == 0)
+            .then(|| try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr))
+            .flatten()
+    };
     match vals {
         [SsaVal::I64(a)] => match op {
             PrimOp::Neg if opt.elide_overflow => Some(SsaVal::I64(fl.builder.ins().ineg(*a))),
@@ -363,10 +367,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
             Some(SsaVal::Bool(fl.builder.ins().bxor(*a, one)))
         }
         [SsaVal::I64(a), SsaVal::I64(b)] => {
-            try_fast_i64_binop(fl, op, inputs, *a, *b, opt).or_else(|| {
-                allow_boxed_int
-                    .then(|| try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr))?
-            })
+            try_fast_i64_binop(fl, op, inputs, *a, *b, opt).or_else(|| boxed_int(fl))
         }
         [SsaVal::Word(_, _)] if f32_flag == 0 => {
             crate::ssa_prim_f64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr)
@@ -384,17 +385,11 @@ fn try_emit_unboxed_fast_path<M: Module>(
             crate::ssa_prim_f64::try_emit_boxed_f64_fast(fl, op, inputs, vals[0], vals[1], out_repr)
         }
         [SsaVal::I64(a), SsaVal::Word(_, _)] => {
-            try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow).or_else(|| {
-                allow_boxed_int
-                    .then(|| try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr))?
-            })
+            try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow).or_else(|| boxed_int(fl))
         }
         [SsaVal::I64(a), _] => try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow),
         [SsaVal::Word(_, _), SsaVal::I64(b)] => {
-            try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow).or_else(|| {
-                allow_boxed_int
-                    .then(|| try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr))?
-            })
+            try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow).or_else(|| boxed_int(fl))
         }
         [_, SsaVal::I64(b)] => try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow),
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F32),

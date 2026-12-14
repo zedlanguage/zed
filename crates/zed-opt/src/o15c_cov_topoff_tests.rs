@@ -6,14 +6,15 @@
 use std::error::Error;
 use std::slice::from_ref;
 
+use zed_ds::Id;
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_verify::ContifySccKind as K;
 use zed_zir::{
-    ConstVal, DomainSummary, EdgeFact, FuncId, IdSpan, IntInterval, ModuleBuilder, NodeId,
-    ParamSpec, PrimOp as P, Purity, RegionId, RegionKind, ValueId, ValueOrigin, ZirError,
-    ZirModule, ZirType,
+    Congruence, ConstVal, DomainSummary, EdgeFact, FuncId, IdSpan, IntInterval, ModuleBuilder,
+    NodeId, ParamSpec, PrimOp as P, Purity, RegionId, RegionKind, ValueId, ValueOrigin, ZirError,
+    ZirModule, ZirType, validate_module,
 };
 
 use crate::contify_scc_analyze::SccPlan;
@@ -26,6 +27,10 @@ use crate::theta_iv_eval::{
     update_bound,
 };
 use crate::theta_iv_refine::refine_theta_iv_domains_validated;
+use crate::wave_o8_util::{
+    CmpOp, PredConstraint, domain_i128_bounds_of, domain_singleton, run_wave_o8_passes,
+    value_i128_interval,
+};
 
 type Res = Result<(), Box<dyn Error>>;
 
@@ -336,5 +341,127 @@ fn subdag_nested_theta_guards_and_caps_topoff() -> Res {
     };
     assert!(!extract_pure_subdags_in_region(&m, root, tiny).is_empty());
     assert!(extract_pure_subdags_in_region(&m, root, d).len() >= 2);
+    Ok(())
+}
+
+#[test]
+fn wave_o8_cmp_op_and_domain_edge_cases() -> Res {
+    use CmpOp as C;
+    use PredConstraint as PC;
+    let table = [
+        (P::Eq, C::Eq, C::Ne, C::Eq, PC::Eq(5)),
+        (P::Ne, C::Ne, C::Eq, C::Ne, PC::Ne(5)),
+        (P::Lt, C::Lt, C::Ge, C::Gt, PC::Le(4)),
+        (P::Le, C::Le, C::Gt, C::Ge, PC::Le(5)),
+        (P::Gt, C::Gt, C::Le, C::Lt, PC::Ge(6)),
+        (P::Ge, C::Ge, C::Lt, C::Le, PC::Ge(5)),
+    ];
+    for (prim, op, neg, flp, cst) in table {
+        assert_eq!(C::from_prim(prim), Some(op));
+        assert_eq!(op.negate(), neg);
+        assert_eq!(op.flip(), flp);
+        assert_eq!(op.to_const_constraint(5), Some(cst));
+    }
+    assert_eq!(C::from_prim(P::Add), None);
+    assert_eq!(C::Gt.to_const_constraint(i128::MAX), None);
+    assert_eq!(C::Lt.to_const_constraint(i128::MIN), None);
+
+    let non_unit_cong = DomainSummary {
+        congruence: Congruence::new(Int::from(1), Int::from(4)),
+        finite_set: Some(vec![Int::from(1), Int::from(5)]),
+        interval: Some(IntInterval::closed(Int::from(5), Int::from(5))),
+        is_bottom: false,
+    };
+    assert_eq!(domain_singleton(&non_unit_cong), Some(5));
+    let ropen = DomainSummary {
+        interval: Some(IntInterval {
+            lo: Some(Int::from(1)),
+            hi: None,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(domain_singleton(&ropen), None);
+
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (fid, root, pv) =
+        b.begin_function(it.intern("dom_edges"), &[p(fi()), p(arr_f)], true, sp())?;
+    b.set_entry(fid);
+    let (_, alen) = b.emit_prim(
+        root,
+        P::ArrayLen,
+        from_ref(&pv[1]),
+        iv(Some(3), Some(3)),
+        sp(),
+    )?;
+    b.set_region_results(root, from_ref(&alen))?;
+    let mut m = b.finish();
+    assert_eq!(domain_i128_bounds_of(&m, pv[0]), None);
+    assert_eq!(value_i128_interval(&m, pv[0], &[]), None);
+    assert_eq!(value_i128_interval(&m, alen, &[]), Some((Some(3), Some(3))));
+    if let Some(ef) = m.edge_facts.get_mut(pv[0].index()) {
+        ef.domain = Some(DomainSummary::default());
+    }
+    assert_eq!(value_i128_interval(&m, pv[0], &[]), None);
+    if let Some(ef) = m.edge_facts.get_mut(pv[0].index()) {
+        ef.domain = Some(DomainSummary {
+            interval: Some(IntInterval {
+                lo: Some(Int::from(9)),
+                hi: Some(Int::from(2)),
+            }),
+            ..Default::default()
+        });
+    }
+    assert_eq!(domain_i128_bounds_of(&m, pv[0]), None);
+    Ok(())
+}
+
+#[test]
+fn wave_o8_run_passes_integrates_iv_gamma_and_licm() -> Res {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let f15 = iv(Some(1), Some(5));
+    let (fid, root, pv) =
+        b.begin_function(it.intern("run_all"), from_ref(&p(f15.clone())), true, sp())?;
+    b.set_entry(fid);
+    let (_, c0) = b.emit_const(
+        root,
+        ConstVal::Int(Int::from(0)),
+        iv(Some(0), Some(0)),
+        sp(),
+    )?;
+    let (_, c2) = b.emit_const(
+        root,
+        ConstVal::Int(Int::from(2)),
+        iv(Some(2), Some(2)),
+        sp(),
+    )?;
+    let (tb, tbp) = b.create_region(RegionKind::ThetaBody, &[p(fi()), p(f15.clone())])?;
+    let (_, c1) = b.emit_const(tb, ConstVal::Int(Int::from(1)), iv(Some(1), Some(1)), sp())?;
+    let (_, inv) = b.emit_prim(tb, P::Add, &[tbp[1], c1], fi(), sp())?;
+    let (_, nxt) = b.emit_prim(tb, P::Add, &[tbp[0], c1], fi(), sp())?;
+    let (_, cnd) = b.emit_prim(tb, P::Lt, &[nxt, inv], fb(), sp())?;
+    b.set_region_results(tb, &[cnd, nxt, tbp[1]])?;
+    let (_, tout) = b.emit_theta(root, tb, &[c0, pv[0]], &[fi(), f15.clone()], sp())?;
+    let (_, eq2) = b.emit_prim(root, P::Eq, &[pv[0], c2], fb(), sp())?;
+    let (g0, gp0) = b.create_region(RegionKind::GammaBranch, from_ref(&p(f15.clone())))?;
+    b.set_region_results(g0, from_ref(&gp0[0]))?;
+    let (g1, gp1) = b.create_region(RegionKind::GammaBranch, from_ref(&p(f15)))?;
+    b.set_region_results(g1, from_ref(&gp1[0]))?;
+    let (_, gout) = b.emit_gamma(
+        root,
+        eq2,
+        from_ref(&pv[0]),
+        &[g0, g1],
+        from_ref(&fi()),
+        sp(),
+    )?;
+    let (_, sum) = b.emit_prim(root, P::Add, &[tout[0], gout[0]], fi(), sp())?;
+    b.set_region_results(root, from_ref(&sum))?;
+    let mut m = b.finish();
+    let (gr, tl) = run_wave_o8_passes(&mut m);
+    assert!(gr.facts_refined >= 2 && tl.nodes_hoisted >= 1);
+    validate_module(&m)?;
     Ok(())
 }
