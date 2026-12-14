@@ -104,6 +104,20 @@ fn shallow_tuple2_fast_drop_covers_all_fallback_and_atomic_branches() -> Result<
         bad_hdr.refcount.store(0, Ordering::Relaxed);
         assert!(matches!(heap.dec_rc(outer), Err(RtError::RefCount { .. })));
 
+        // Also cover atomic drop telemetry on a scalar and an atomic 2-tuple, plus non-shallow 2-tuple drop.
+        let scalar_tel = heap.dec_rc_atomic_with_telemetry(Word::int(7))?;
+        assert_eq!(scalar_tel.freed_objects, 0);
+        let at_t2 = heap.alloc_tuple(&[Word::int(1), Word::int(2)])?;
+        heap.promote_rc_atomic(at_t2)?;
+        let at_tel = heap.dec_rc_atomic_with_telemetry(at_t2)?;
+        assert_eq!(at_tel.freed_objects, 1);
+        let nested_u = heap.alloc_tuple(&[Word::int(5), Word::int(6)])?;
+        let wrap_u = heap.alloc_tuple(&[nested_u, Word::int(0)])?;
+        heap.dec_rc(nested_u)?;
+        let mut tel = heap.dec_rc_with_telemetry(wrap_u)?;
+        assert!(tel.freed_objects >= 2);
+        let _ = &mut tel;
+
         assert_eq!(heap.live_objects(), 0);
     }
     Ok(())

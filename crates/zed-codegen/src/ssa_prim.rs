@@ -32,7 +32,7 @@ use crate::ssa_o15b_fast as o15b;
 use crate::ssa_prim_boxed::try_emit_boxed_int_fast;
 use crate::ssa_prim_boxed_f64 as pf64;
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
-use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const};
+use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_restitute::has_dismantle_take;
 use crate::ssa_rt_compile::try_emit_r7_prim;
 
