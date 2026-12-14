@@ -90,14 +90,16 @@ local canon_expand_else_braced(c: CanonFmt, base: ExprId, arms: [ElseArm], end_p
 }
 
 /// Formats a comma-separated multi-arm `else pat1 -> body1, pat2 -> body2`.
-local canon_expand_else_comma(c: CanonFmt, base: ExprId, arms: [ElseArm], end_pos: int) -> CanonFmt = match (
-  arms[0] else #outOfBounds -> #none,
-  arms[1] else #outOfBounds -> #none,
-) {
-  (first_opt, second_opt) -> match (first_opt, second_opt) {
-    (#none, _) -> canon_push_else_base(c, base),
-    (_, #none) -> canon_push_else_base(c, base),
-    (first, second) -> {
+local canon_expand_else_comma(
+  c: CanonFmt,
+  base: ExprId,
+  arms: [ElseArm],
+  end_pos: int,
+) -> CanonFmt = match arms[0] else #outOfBounds -> #none {
+  #none -> canon_push_else_base(c, base),
+  first -> match arms[1] else #outOfBounds -> #none {
+    #none -> canon_push_else_base(c, base),
+    second -> {
       else_start = first.span.start.raw;
       first_start = canon_else_arm_inner_start(c, first);
       first_end = first.span.end.raw;
