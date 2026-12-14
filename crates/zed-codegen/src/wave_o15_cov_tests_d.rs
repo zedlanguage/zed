@@ -422,6 +422,16 @@ fn compile_push_induction_rejections() -> TestRes {
     mb.set_region_results(tb5, &[cd5, n5, t5[1], p5])?;
     let (_, seed5) = mb.emit_prim(r, PrimOp::ArrayMake, &[c0], ef(4), sp)?;
     let _ = mb.emit_theta(r, tb5, &[c0, ps[0], seed5], &[ef(0), ef(4), ef(4)], sp)?;
+    let (tb6, t6) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[0, 0]))?;
+    let (_, cd6) = mb.emit_prim(tb6, PrimOp::Lt, &[t6[0], c2], ef(2), sp)?;
+    let (_, n6b) = mb.emit_prim(tb6, PrimOp::Add, &[t6[1], t6[0]], ef(0), sp)?;
+    mb.set_region_results(tb6, &[cd6, t6[0], n6b])?;
+    let _ = mb.emit_theta(r, tb6, &[c0, c1], &[ef(0), ef(0)], sp)?;
+    let (tb7, t7) = mb.create_region(RegionKind::ThetaBody, &pspecs(&[0, 0]))?;
+    let (_, n7) = mb.emit_prim(tb7, PrimOp::Add, &[t7[0], t7[1]], ef(0), sp)?;
+    let (_, cd7) = mb.emit_prim(tb7, PrimOp::Lt, &[n7, c2], ef(2), sp)?;
+    mb.set_region_results(tb7, &[cd7, n7, t7[1]])?;
+    let _ = mb.emit_theta(r, tb7, &[c0, c1], &[ef(0), ef(0)], sp)?;
     mb.set_region_results(r, &[c0])?;
     let _ = compile_jit(&mb.finish(), OptLevel::Speed, true)?;
     Ok(())

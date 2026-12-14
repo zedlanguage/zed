@@ -33,7 +33,7 @@ pub(crate) struct FastPushGuard {
 
 /// Restoration token returned by [`setup_prealloc_fast_pushes`].
 pub(crate) struct FastPushScope {
-    saved: Vec<(ValueId, Option<FastPushGuard>)>,
+    saved: Vec<ValueId>,
 }
 
 /// Restores prior fast-push entries after lowering a `Theta` body.
@@ -41,12 +41,8 @@ pub(crate) fn restore_fast_pushes<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     scope: FastPushScope,
 ) {
-    for (vid, prev) in scope.saved.into_iter().rev() {
-        if let Some(g) = prev {
-            fl.mctx.ext.o15b.fast_push_guards.insert(vid, g);
-        } else {
-            fl.mctx.ext.o15b.fast_push_guards.remove(&vid);
-        }
+    for vid in scope.saved.into_iter().rev() {
+        fl.mctx.ext.o15b.fast_push_guards.remove(&vid);
     }
 }
 
@@ -109,8 +105,8 @@ pub(crate) fn setup_prealloc_fast_pushes<M: Module>(
             iv_pvid,
             base_off,
         };
-        let prev = fl.mctx.ext.o15b.fast_push_guards.insert(pvid, guard);
-        saved.push((pvid, prev));
+        fl.mctx.ext.o15b.fast_push_guards.insert(pvid, guard);
+        saved.push(pvid);
     }
     FastPushScope { saved }
 }
