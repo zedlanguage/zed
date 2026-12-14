@@ -398,7 +398,6 @@ keep_seeded_no_push(n: int[1..=100]) -> int {
     initial .b: [int] = [3, 4];
     while i < n;
     a' = a.push(i);
-    b' = b;
   };
   len(r.a) + len(r.b)
 }
