@@ -657,8 +657,8 @@ fn all_53_non_agent_review_tooling_modules_meet_hygiene_and_format_idempotency()
     collect_non_agent_review_zed(&root.join("zed/tooling"), &root, &mut files)?;
     assert_eq!(
         files.len(),
-        60,
-        "expected 60 non-agent_review .zed files under zed/tooling/, found {}",
+        61,
+        "expected 61 non-agent_review .zed files under zed/tooling/, found {}",
         files.len()
     );
     for rel in &files {

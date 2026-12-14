@@ -35,7 +35,9 @@ dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
 ///
 /// ## Returns
 /// Base-10 decimal string (e.g. `"-42"`, `"0"`, `"1024"`).
-int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
+int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == -9223372036854775807 - 1 {
+  "-9223372036854775808"
+} else {
   neg = n < 0;
   mag = if neg then 0 - n else n;
   digits = loop {

@@ -194,10 +194,16 @@ prop_rng_next(rng: PropRng) -> (PropRng, int) {
 /// Generates a deterministic integer uniformly in `[lo, hi]`.
 prop_gen_int(rng: PropRng, lo: int, hi: int) -> (PropRng, int) = if hi <= lo { (rng, lo) } else {
   step = prop_rng_next(rng);
-  span = hi - lo + 1;
-  u62 = bitAnd(step[1], 4611686018427387903);
-  off = u62 mod span else #divByZero -> 0;
-  (step[0], lo + off)
+  ovf = lo < 0 && hi >= 9223372036854775807 + lo || lo == 0 && hi == 9223372036854775807;
+  if ovf {
+    mid = lo + (hi div 2 - lo div 2);
+    if bitAnd(step[1], 1) == 0 then prop_gen_int(step[0], lo, mid) else prop_gen_int(step[0], mid + 1, hi)
+  } else {
+    span = hi - lo + 1;
+    u62 = bitAnd(step[1], 4611686018427387903);
+    off = u62 mod span else #divByZero -> 0;
+    (step[0], lo + off)
+  }
 };
 
 /// Generates a deterministic list of `count` integers in `[lo, hi]`.
@@ -235,7 +241,7 @@ shrink_int_by(x: int, fails: int -> bool) -> ShrinkIntResult = if !fails(x) {
     initial .good = 0;
     initial .bad = x;
     initial .steps = 1;
-    while abs_diff(bad, good) > 1;
+    while bad > good && bad - 1 > good || good > bad && good - 1 > bad;
     mid = good + (bad - good) div 2;
     mid_fails = fails(mid);
     if mid_fails {

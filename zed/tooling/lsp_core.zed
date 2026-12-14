@@ -99,7 +99,7 @@ lsp_scan_cl_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> LspDigits {
     b = lsp_byte(bs, pos);
     is_d = b is int[48..=57];
     nv = if is_d then acc * 10 + (b - 48) else acc;
-    ov = is_d && nv > lsp_max_frame_bytes();
+    ov = is_d && (nv > lsp_max_frame_bytes() || seen >= 16);
     overflow' = ov;
     stop' = !is_d;
     if is_d && !ov {

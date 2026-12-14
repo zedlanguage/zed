@@ -210,15 +210,20 @@ local mut_mix_word(st: int, w: int) -> int = bitAnd(
   mut_mask42(),
 );
 
-local mut_mix(st: int, v: int) -> int = loop {
-  initial .h = mut_mix_word(st, if v < 0 then 1 else 0);
-  initial .x = abs(v);
-  initial .first = true;
-  while first || x > 0;
-  h' = mut_mix_word(h, bitAnd(x, mut_mask42()));
-  x' = shr(x, 42);
-  first' = false;
-}.h;
+local mut_mix(st: int, v: int) -> int {
+  is_min = v == -9223372036854775807 - 1;
+  tag = if is_min { 2 } else if v < 0 { 1 } else { 0 };
+  mag = if is_min then 9223372036854775807 else abs(v);
+  loop {
+    initial .h = mut_mix_word(st, tag);
+    initial .x = mag;
+    initial .first = true;
+    while first || x > 0;
+    h' = mut_mix_word(h, bitAnd(x, mut_mask42()));
+    x' = shr(x, 42);
+    first' = false;
+  }.h
+}
 
 /// Computes a stable 42-bit suppression hash binding rule ID, AST site ID, original/mutant opcodes, canonical
 /// subtree hash, and witness digest.

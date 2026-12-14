@@ -52,11 +52,12 @@ local vc_mix_chunks(h: int, v: int, first: bool) -> int = if !first && v <= 0 th
   false,
 );
 
-local vc_mix(state: int, val: int) -> int = vc_mix_chunks(
-  vc_mix_word(state, if val < 0 then 1 else 0),
-  abs(val),
-  true,
-);
+local vc_mix(state: int, val: int) -> int {
+  is_min = val == -9223372036854775807 - 1;
+  tag = if is_min { 2 } else if val < 0 { 1 } else { 0 };
+  mag = if is_min then 9223372036854775807 else abs(val);
+  vc_mix_chunks(vc_mix_word(state, tag), mag, true)
+}
 
 /// Computes an alpha-invariant 42-bit structural hash over ZIR tuples `(opcode, lhs, rhs, imm)`. Comments,
 /// formatting, and binder names are absent from ZIR, so alpha-equivalent edits hash identically.

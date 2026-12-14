@@ -1,0 +1,165 @@
+//! Adversarial audit regression tests for `zed/tooling/` (`PortCaps = []`).
+//!
+//! Covers every pre-v0.0.1 bug fixed across `agent_review`, `doc_cover`, `lsp_core`, `live_debug`,
+//! `agent_api`, and `tooling_tests/merge_driver`, including negative and boundary controls.
+
+import agent_api.repair_rpc.{rpc_hex8};
+
+import agent_review.codec.{int_to_dec};
+
+import agent_review.interval_probe.{IntervalAtom, apply_interval_atom, default_int_domain, exclude_point};
+
+import doc_cover.cover_mutate.{mutant_suppression_hash};
+
+import doc_cover.test_shrink.{prop_gen_int, prop_rng_new, shrink_int_to_min};
+
+import doc_cover.verdict_cache.{compute_alpha_zir_hash};
+
+import live_debug.nan_origin.{NanStage, nan_origin_to_json, nan_run_pipeline};
+
+import live_debug.provenance.{ProvNode, ProvStep, prov_format_fact_addr};
+
+import lsp_core.{lsp_parse_frame_header};
+
+import tooling_tests.merge_driver.{MergeItem, md_merge_units};
+
+local str_has_sub(hay: Utf8String, needle: Utf8String) -> bool {
+  hb = hay.bytes();
+  nb = needle.bytes();
+  if nb.len == 0 { true } else if nb.len > hb.len { false } else {
+    loop i {
+      initial .found = false;
+      while i + nb.len <= hb.len && !found;
+      m = loop j {
+        initial .eq = true;
+        while j < nb.len && eq;
+        a = hb.get(i + j) else #outOfBounds -> -1;
+        b = nb.get(j) else #outOfBounds -> -2;
+        eq' = a == b;
+      }.eq;
+      found' = m;
+    }.found
+  }
+}
+
+/// Audit 1: `agent_review/codec.zed:int_to_dec` must format `i64::MIN` accurately without emitting `"-"`.
+test_audit_codec_int_to_dec_i64_min() -> bool {
+  i64_min = -9223372036854775807 - 1;
+  int_to_dec(i64_min) == "-9223372036854775808"
+    && int_to_dec(9223372036854775807) == "9223372036854775807"
+    && int_to_dec(0) == "0"
+    && int_to_dec(-42) == "-42"
+}
+
+/// Audit 2 & 3: `interval_probe.zed:exclude_point` and `apply_interval_atom` must not wrap on
+/// `i64::MIN`/`i64::MAX`.
+test_audit_interval_probe_i64_bounds() -> bool {
+  i64_min = -9223372036854775807 - 1;
+  i64_max = 9223372036854775807;
+  dom = default_int_domain();
+  ex_min = exclude_point(dom, i64_min);
+  ex_max = exclude_point(dom, i64_max);
+  ok_ex_min = ex_min.len == 1
+    && match ex_min[0] { #outOfBounds -> false, r -> r.lo == i64_min + 1 && r.hi == i64_max };
+  ok_ex_max = ex_max.len == 1
+    && match ex_max[0] { #outOfBounds -> false, r -> r.lo == i64_min && r.hi == i64_max - 1 };
+  gt_max = apply_interval_atom(dom, IntervalAtom(var_id: 0, op: 1, bound: i64_max));
+  lt_min = apply_interval_atom(dom, IntervalAtom(var_id: 0, op: 3, bound: i64_min));
+  ok_ex_min && ok_ex_max && gt_max.len == 0 && lt_min.len == 0
+}
+
+/// Audit 4 & 5: `prop_gen_int` must stay in-bounds across full `i64` spans and `shrink_int_by` must shrink
+/// `i64::MIN`.
+test_audit_test_shrink_i64_bounds() -> bool {
+  i64_min = -9223372036854775807 - 1;
+  i64_max = 9223372036854775807;
+  rng0 = prop_rng_new(1234567);
+  lp = loop i {
+    initial .r = rng0;
+    initial .ok = true;
+    while i < 16;
+    step = prop_gen_int(r, i64_min, i64_max);
+    r' = step[0];
+    v = step[1];
+    ok' = ok && v >= i64_min && v <= i64_max;
+  };
+  sh = shrink_int_to_min(i64_min, 2, -10);
+  lp.ok && sh.failed && sh.minimal == -10 && sh.steps > 1
+}
+
+/// Audit 6: `lsp_core.zed:lsp_parse_frame_header` must reject >16-digit leading-zero `Content-Length` DoS
+/// headers.
+test_audit_lsp_content_length_digit_cap() -> bool {
+  dos = "Content-Length: 00000000000000002\r\n\r\n{}".bytes();
+  valid = "Content-Length: 2\r\n\r\n{}".bytes();
+  r_dos = lsp_parse_frame_header(dos);
+  r_ok = lsp_parse_frame_header(valid);
+  !r_dos.ok && r_ok.ok && r_ok.declared_len == 2
+}
+
+/// Audit 7, 8 & 9: `nan_origin` and `provenance` must reject negative / `>255` UTF-8 bytes as `U+FFFD`.
+test_audit_utf8_out_of_range_bytes_rejected() -> bool {
+  st = [
+    NanStage(
+      stage_id: 1,
+      op_kind: 3,
+      reg_a: 0,
+      reg_b: 1,
+      reg_c: 0,
+      span_line: 1,
+      span_col: 1,
+      stage_label_bytes: [-191, 321, 97],
+    ),
+  ];
+  tr = nan_run_pipeline(st, [0.0, 0.0], true);
+  js = nan_origin_to_json(tr);
+  node = ProvNode(
+    id: 0,
+    origin_kind: 0,
+    static_hex_bytes: [48],
+    steps: [ProvStep(kind: 0, label_bytes: [-191, 321, 97], int_arg: 0, aux_arg: 0)],
+    value_bytes: [],
+    span_line: 1,
+    span_col: 1,
+    witness_id: 0,
+  );
+  addr = prov_format_fact_addr(node);
+  // Both out-of-range ints (-191, 321) must escape as \ufffd, never alias to 'A' (65).
+  str_has_sub(js, "\\ufffd\\ufffda") && str_has_sub(addr, "\\ufffd\\ufffda")
+}
+
+/// Audit 10: `mut_mix`, `vc_mix`, and `md_mix` must handle `i64::MIN` without collision/negatives.
+test_audit_hash_mix_and_rpc_hex8_i64_min() -> bool {
+  i64_min = -9223372036854775807 - 1;
+  h_min = mutant_suppression_hash(1, 1, 1, 1, i64_min, 0);
+  h_zero = mutant_suppression_hash(1, 1, 1, 1, 0, 0);
+  h_max = mutant_suppression_hash(1, 1, 1, 1, -9223372036854775807, 0);
+  vc_min = compute_alpha_zir_hash([1], [0], [0], [i64_min]) else #invalidZirStream -> -1;
+  vc_zero = compute_alpha_zir_hash([1], [0], [0], [0]) else #invalidZirStream -> -1;
+  it_min = MergeItem(
+    decl_id: 1,
+    order_rank: 0,
+    sig_hash: i64_min,
+    alpha_zir_hash: 1,
+    canon_text_hash: 1,
+    body_id: 1,
+  );
+  it_zero = MergeItem(
+    decl_id: 1,
+    order_rank: 0,
+    sig_hash: 0,
+    alpha_zir_hash: 1,
+    canon_text_hash: 1,
+    body_id: 1,
+  );
+  m1 = md_merge_units([it_min], [it_min], [it_min]);
+  m2 = md_merge_units([it_zero], [it_zero], [it_zero]);
+  h_min != h_zero
+    && h_min != h_max
+    && vc_min != vc_zero
+    && m1.ok
+    && m2.ok
+    && m1.merged_digest != m2.merged_digest
+    && rpc_hex8(i64_min) == "00000000"
+    && rpc_hex8(255) == "000000ff"
+}

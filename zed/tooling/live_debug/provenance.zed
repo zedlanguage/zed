@@ -149,8 +149,8 @@ local prov_hex4(v: int) -> Utf8String = "\\u"
 
 // Packed `(codepoint << 3) | width` UTF-8 decoder (0xFFFD, 1 on malformed).
 local prov_utf8_at(bs: [int], i: int) -> int {
-  b0 = bitAnd(prov_get(bs, i, 0), 255);
-  if b0 < 128 { b0 * 8 + 1 } else {
+  b0 = prov_get(bs, i, -1);
+  if !(b0 is int[0..=255]) { 524265 } else if b0 < 128 { b0 * 8 + 1 } else {
     w = if b0 is int[194..=223] { 2 } else if b0 is int[224..=239] { 3 } else if b0 is int[240..=244] {
       4
     } else { 0 };
@@ -160,8 +160,8 @@ local prov_utf8_at(bs: [int], i: int) -> int {
         initial .cp = bitAnd(b0, if w == 2 { 31 } else if w == 3 { 15 } else { 7 });
         initial .ok = true;
         while k < w && ok;
-        bk = bitAnd(prov_get(bs, i + k, 0), 255);
-        ok' = bitAnd(bk, 192) == 128;
+        bk = prov_get(bs, i + k, -1);
+        ok' = bk is int[128..=191];
         cp' = cp * 64 + bitAnd(bk, 63);
         k' = k + 1;
       };

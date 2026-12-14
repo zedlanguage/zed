@@ -76,7 +76,9 @@ local md_mix_ch(h: int, v: int, first: bool) -> int = if !first && v <= 0 then h
   false,
 );
 
-local md_mix(acc: int, val: int) -> int = md_mix_ch(md_mix_w(acc, if val < 0 then 1 else 0), abs(val), true);
+local md_mix(acc: int, val: int) -> int = if val == -9223372036854775807 - 1 {
+  md_mix_ch(md_mix_w(acc, 2), 9223372036854775807, true)
+} else { md_mix_ch(md_mix_w(acc, if val < 0 then 1 else 0), abs(val), true) };
 
 local md_mk(id: int, r: int, s: int, a: int, c: int, b: int) -> MergeItem = MergeItem(
   decl_id: id,
