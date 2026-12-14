@@ -115,7 +115,9 @@ fn pure_prefix_covers_float_add_cmp_div_and_error_propagation()
         mb.set_region_results(r0, &[out_v])?;
         let mut zm = mb.finish();
         let zrc = plan_module_rc(&zm)?;
-        zm.nodes[bad_nid].inputs.len = 0;
+        if let Some(n) = zm.nodes.get_mut(bad_nid) {
+            n.inputs.len = 0;
+        }
         assert!(
             JitModule::compile(
                 &zm,
