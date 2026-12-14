@@ -213,10 +213,11 @@ impl RefView<'_> {
     }
 }
 
+type CellReader<'a> = &'a dyn Fn(&[usize]) -> i64;
+type ParityCase<'a> = (&'a [usize], &'a [i64], Vec<Vec<i32>>);
+
 /// `f(p) = 1 + sum_k f(p - d_k)` (wrapping, out-of-domain reads `0`).
-fn sum_cell(
-    deps: &[Vec<i32>],
-) -> impl Fn(&[usize], usize, &dyn Fn(&[usize]) -> i64) -> i64 + Sync + '_ {
+fn sum_cell(deps: &[Vec<i32>]) -> impl Fn(&[usize], usize, CellReader<'_>) -> i64 + Sync + '_ {
     move |c, _flat, read| {
         let mut acc = 1i64;
         let mut q = vec![0usize; c.len()];
@@ -236,7 +237,7 @@ fn sum_cell(
 
 #[test]
 fn general_d_parity_skewed_fallback_and_high_dim() -> TestResult {
-    let cases: [(&[usize], &[i64], Vec<Vec<i32>>); 6] = [
+    let cases: [ParityCase<'_>; 6] = [
         (&[24, 24], &[2, 1], vec![vec![1, 0], vec![1, -1]]),
         (
             &[12, 12, 12],
