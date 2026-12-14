@@ -164,6 +164,8 @@ mod ssa_prim_euclid;
 mod ssa_prim_f64;
 mod ssa_prim_small_int;
 pub mod ssa_range_opt;
+#[cfg(test)]
+mod ssa_range_opt_p4_tests;
 pub mod ssa_reactive;
 pub mod ssa_resource;
 mod ssa_restitute;

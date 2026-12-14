@@ -1,0 +1,240 @@
+//! Targeted unit tests for `ssa_range_opt` Pass 4 guards and edge branches.
+
+#![forbid(unsafe_code)]
+
+use cranelift_codegen::ir::{InstBuilder, types};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{Module, default_libcall_names};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use zed_num::Int;
+use zed_zir::{
+    Congruence, ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ModuleRcPlan,
+    NodeId, ParamSpec, PrimOp, RcOp, RegionId, RegionKind, ShareRoots, ShellRefill, ValueId,
+    ZirModule, ZirType, plan_module_rc,
+};
+
+use crate::abi_map::{SsaVal, ValRepr, declare_rt_symbols, make_sig};
+use crate::proof_opts::{NodeOptInfo, analyze_module_opts};
+use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx};
+use crate::ssa_range_opt::{
+    fuse_range_bounds, shl_const_fits_i64, try_emit_gamma_range_check as gamma_opt,
+    try_emit_i64_superopt as i64_opt, try_emit_range_check_fusion as range_opt,
+};
+
+type TestRes = Result<(), Box<dyn std::error::Error>>;
+
+fn i64_f(lo: i64, hi: i64) -> EdgeFact {
+    let iv = IntInterval::closed(Int::from(lo), Int::from(hi));
+    EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(iv))
+}
+
+fn with_fl_ctx(
+    zir: &ZirModule,
+    roots: Option<&ShareRoots>,
+    mutate: impl FnOnce(&mut ModuleRcPlan) -> TestRes,
+    run: impl FnOnce(&mut FuncLowerCtx<'_, '_, ObjectModule>),
+) -> TestRes {
+    let mut rc = plan_module_rc(zir)?;
+    let opt = analyze_module_opts(zir, &rc, true);
+    mutate(&mut rc)?;
+    let isa = crate::host_isa(crate::OptLevel::Fast)?;
+    let mut clif = ObjectModule::new(ObjectBuilder::new(isa, "p4", default_libcall_names())?);
+    let rt = declare_rt_symbols(&mut clif)?;
+    let share = crate::ssa_share::ShareLowerIndex::build(zir, roots, false)?;
+    let mut fctx = clif.make_context();
+    fctx.func.signature = make_sig(&clif, &[types::I64], &[types::I64]);
+    let mut mctx = LowerModuleCtx {
+        wavefront_2d_families: Default::default(),
+        zir,
+        rc: &rc,
+        opt: &opt,
+        share,
+        clif: &mut clif,
+        rt,
+        atoms: Default::default(),
+        atoms_ptr: 0,
+        atoms_data: None,
+        funcs: Default::default(),
+        rest_funcs: Default::default(),
+        lambdas: Default::default(),
+        blobs: Default::default(),
+        names: None,
+        record_debug: false,
+        span_table: Vec::new(),
+        debug_funcs: Vec::new(),
+        val_uses: vec![0; zir.values.len()],
+        clif_dump: None,
+        inspect_capture: None,
+        tail_calls_lowered: 0,
+        loop_gen_thetas_lowered: 0,
+        linalg_kernels_lowered: 0,
+        val_map_scratch: FuncValMap::with_len(zir.values.len()),
+        ext: Default::default(),
+        par_bool: Default::default(),
+        slp: Default::default(),
+    };
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut fctx.func, &mut fb_ctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+    let ctx_val = builder.block_params(entry)[0];
+    let mut fl = FuncLowerCtx {
+        mctx: &mut mctx,
+        builder,
+        ctx_val,
+        val_map: FuncValMap::with_len(zir.values.len()),
+        tail_loop: None,
+        restitute_mask: None,
+        rc_ledger: Default::default(),
+    };
+    run(&mut fl);
+    fl.builder.ins().return_(&[ctx_val]);
+    fl.builder.finalize(fl.mctx.clif.target_config());
+    Ok(())
+}
+
+#[test]
+fn gamma_purity_and_region_guards() -> TestRes {
+    let sp = zed_span::Span::synthetic();
+    let (mut it, mut b) = (zed_intern::Interner::new(), ModuleBuilder::new());
+    let (fb, gb) = (EdgeFact::typed(ZirType::Bool), RegionKind::GammaBranch);
+    let at = ZirType::Array(Box::new(ZirType::Int));
+    let fn_t = ZirType::Function {
+        params: vec![],
+        results: vec![at.clone()],
+    };
+    let ps_f = [i64_f(-100, 100), EdgeFact::typed(at), fb.clone()];
+    let (_, root, ps) = b.begin_function(it.intern("g"), &ps_f.map(ParamSpec::new), true, sp)?;
+    let (x, arr, bp) = (ps[0], ps[1], ps[2]);
+    let (_, c10) = b.emit_const(root, ConstVal::Int(Int::from(10)), i64_f(10, 10), sp)?;
+    let (_, ge10) = b.emit_prim(root, PrimOp::Ge, &[x, c10], fb.clone(), sp)?;
+    let (mut r, mut ns) = (Vec::with_capacity(9), Vec::with_capacity(3));
+    for _ in 0..3 {
+        let (rid, _) = b.create_region(gb, &[])?;
+        let (n, v) = b.emit_const(rid, ConstVal::Bool(false), fb.clone(), sp)?;
+        b.set_region_results(rid, &[v])?;
+        r.push(rid);
+        ns.push(n);
+    }
+    for _ in 0..6 {
+        let (rid, _) = b.create_region(gb, &[])?;
+        b.set_region_results(rid, &[bp])?;
+        r.push(rid);
+    }
+    b.emit_gamma(root, x, &[], &r, std::slice::from_ref(&fb), sp)?;
+    let (r_np, _) = b.create_region(gb, &[])?;
+    let (n_pr, vlen) = b.emit_prim(r_np, PrimOp::ArrayLen, &[arr], i64_f(0, 1000), sp)?;
+    b.set_region_results(r_np, &[vlen])?;
+    b.emit_gamma(root, bp, &[], &[r_np], &[i64_f(0, 1000)], sp)?;
+    let (r_two, _) = b.create_region(gb, &[])?;
+    b.set_region_results(r_two, &[bp, bp])?;
+    b.emit_gamma(root, bp, &[], &[r_two], &[fb.clone(), fb], sp)?;
+    let (r_ep, _) = b.create_region(RegionKind::Lambda, &[])?;
+    b.set_region_results(r_ep, &[arr])?;
+    let (_, lam) = b.emit_lambda(root, r_ep, 0, 1, &[], EdgeFact::typed(fn_t), sp)?;
+    b.set_region_results(root, &[lam])?;
+    let zir = b.finish();
+    let roots = ShareRoots::new()
+        .with_shared_value(lam)
+        .with_parallel_node(n_pr);
+    let mutate = |m: &mut ModuleRcPlan| -> TestRes {
+        let (rs, nm, bad_n) = (&mut m.regions, &mut m.node_ops, NodeId(u32::MAX));
+        rs.get_mut(r[4]).ok_or("r")?.entry_ops.push(RcOp::Drop(arr));
+        rs.get_mut(r[5]).ok_or("r")?.exit_ops.push(RcOp::Dup(arr));
+        rs.remove(r[7]);
+        rs.get_mut(r[8]).ok_or("r")?.node_order.push(bad_n);
+        rs.get_mut(r_ep).ok_or("r")?.exit_ops.clear();
+        nm.get_mut(ns[1]).ok_or("n")?.pre.push(RcOp::Dup(arr));
+        nm.get_mut(ns[2]).ok_or("n")?.post.push(RcOp::Drop(arr));
+        nm.remove(n_pr);
+        let rf = ShellRefill {
+            agg: arr,
+            value: arr,
+            field_name: None,
+            field_index: 0,
+            slot_mask: 1,
+        };
+        m.refill_sites.insert(r[6], vec![rf]);
+        Ok(())
+    };
+    with_fl_ctx(&zir, Some(&roots), mutate, |fl| {
+        let sh = &fl.mctx.share;
+        assert!(sh.has_region_exit_promotions(r_ep) && sh.has_node_promotions(n_pr));
+        let ub = &[ValRepr::UnboxedBool];
+        assert!(gamma_opt(fl, ge10, &[r[0]], &[], ub).is_none());
+        assert!(gamma_opt(fl, ge10, &[r[0], r[0]], &[], &[ValRepr::UnboxedI64]).is_none());
+        for bad in [RegionId(u32::MAX), r[7], r_two, r[4], r[5], r[6], r_ep] {
+            assert!(gamma_opt(fl, ge10, &[bad, r[0]], &[], ub).is_none());
+        }
+        for bad in [r[1], r[2], r_np, r[8], r[3]] {
+            assert!(gamma_opt(fl, ge10, &[r[0], bad], &[], ub).is_none());
+        }
+        assert!(gamma_opt(fl, bp, &[r[0], r[0]], &[], ub).is_none());
+        assert!(gamma_opt(fl, ge10, &[r[3], r[3]], &[], ub).is_none());
+    })
+}
+
+#[test]
+fn congruence_and_superopt_guards() -> TestRes {
+    assert!(fuse_range_bounds(true, PrimOp::Gt, i64::MAX, PrimOp::Lt, i64::MAX).is_none());
+    let sp = zed_span::Span::synthetic();
+    let (mut it, mut b) = (zed_intern::Interner::new(), ModuleBuilder::new());
+    let (fi, fb) = (i64_f(-100, 100), EdgeFact::typed(ZirType::Bool));
+    let bi = EdgeFact::typed(ZirType::Int);
+    let cong = |rem, modulus| {
+        bi.clone().with_domain(DomainSummary {
+            congruence: Some(Congruence { rem, modulus }),
+            ..Default::default()
+        })
+    };
+    let ps_f = [
+        fi.clone(),
+        bi.clone(),
+        bi.clone().with_domain(DomainSummary::bottom()),
+        cong(Int::pow2(130), Int::from(0)),
+        cong(Int::from(0), Int::pow2(130)),
+        i64_f(0, i64::MAX),
+        i64_f(i64::MIN, 0),
+    ];
+    let (_, root, ps) = b.begin_function(it.intern("s"), &ps_f.map(ParamSpec::new), true, sp)?;
+    let mut cs = Vec::with_capacity(5);
+    for k in [-1, 2, 7, 10, 64] {
+        let (_, cv) = b.emit_const(root, ConstVal::Int(Int::from(k)), i64_f(k, k), sp)?;
+        cs.push(cv);
+    }
+    let (_, ge10) = b.emit_prim(root, PrimOp::Ge, &[ps[0], cs[3]], fb.clone(), sp)?;
+    let (_, not_b) = b.emit_prim(root, PrimOp::Not, &[ge10], fb.clone(), sp)?;
+    let (_, bx_lt) = b.emit_prim(root, PrimOp::Lt, &[ps[1], cs[3]], fb.clone(), sp)?;
+    let (_, c_lt_bx) = b.emit_prim(root, PrimOp::Lt, &[cs[3], ps[1]], fb, sp)?;
+    let (_, mul2) = b.emit_prim(root, PrimOp::Mul, &[ps[0], cs[1]], fi, sp)?;
+    b.set_region_results(root, &[cs[1]])?;
+    let zir = b.finish();
+    let run = |fl: &mut FuncLowerCtx<'_, '_, ObjectModule>| {
+        let va = fl.builder.ins().iconst(types::I64, 5);
+        let no_e = NodeOptInfo::default();
+        let elide = NodeOptInfo {
+            elide_overflow: true,
+            ..no_e
+        };
+        assert!(range_opt(fl, PrimOp::And, &[ge10, ge10]).is_none());
+        assert!(i64_opt(fl, PrimOp::Add, &[mul2, ps[5]], va, va, elide).is_none());
+        fl.set_val(ps[0], SsaVal::I64(va));
+        assert!(range_opt(fl, PrimOp::And, &[ge10]).is_none());
+        for bad in [ValueId(u32::MAX), not_b, bx_lt, c_lt_bx] {
+            assert!(range_opt(fl, PrimOp::And, &[bad, ge10]).is_none());
+        }
+        assert!(i64_opt(fl, PrimOp::BitAnd, &[ps[0]], va, va, no_e).is_none());
+        for bad in [ps[1], ps[2], ps[3], ps[4]] {
+            assert!(i64_opt(fl, PrimOp::BitAnd, &[bad, cs[2]], va, va, no_e).is_none());
+        }
+        assert!(i64_opt(fl, PrimOp::BitOr, &[cs[0], ps[0]], va, va, no_e).is_some());
+        assert!(i64_opt(fl, PrimOp::Add, &[ps[0], ps[0]], va, va, no_e).is_none());
+        assert!(i64_opt(fl, PrimOp::Shr, &[ps[5], cs[4]], va, va, no_e).is_none());
+        assert_eq!(shl_const_fits_i64(fl, ps[5], cs[1], false), None);
+        assert_eq!(shl_const_fits_i64(fl, ps[6], cs[1], false), None);
+        assert_eq!(shl_const_fits_i64(fl, ps[5], cs[4], true), None);
+    };
+    with_fl_ctx(&zir, None, |_| Ok(()), run)
+}
