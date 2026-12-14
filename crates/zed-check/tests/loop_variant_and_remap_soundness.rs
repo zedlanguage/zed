@@ -221,7 +221,7 @@ good_until_bound(n: int) -> int = loop {
         let entry = typed_ok
             .termination_verdict(def)
             .ok_or("missing termination entry")?;
-        assert!(matches!(entry.verdict, EndingVerdict::AlwaysEnds(_)));
+        assert!(matches!(entry.ending, EndingVerdict::AlwaysEnds(_)));
     }
     Ok(())
 }
@@ -273,7 +273,7 @@ rich_loop_binders(limit: int, xs: [int], mp: Map(int, int), pb: PairBox) -> int 
     );
     let def = find_def(&resolved, &interner, "rich_loop_binders")?;
     assert!(matches!(
-        typed.termination_verdict(def).map(|e| &e.verdict),
+        typed.termination_verdict(def).map(|e| &e.ending),
         Some(EndingVerdict::AlwaysEnds(_))
     ));
     Ok(())

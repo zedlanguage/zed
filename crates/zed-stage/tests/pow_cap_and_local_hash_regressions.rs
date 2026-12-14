@@ -91,7 +91,7 @@ fn mix_pow_respects_default_pow_max_bits_and_preserves_tight_mem_refusal() -> Te
         &mut interner,
         EquivConfig::default(),
     )?;
-    assert!(!eq.func_proofs.is_empty());
+    assert!(!eq.proofs.is_empty());
 
     // 3. `2 ** 50_000` (<= DEFAULT_POW_MAX_BITS) under a tight 256-byte memory limit
     //    with `AbortOnLimit` still reports `MemoryLimitExceeded`.
@@ -217,7 +217,7 @@ fn mix_local_l2_disambiguates_same_named_callees_and_outer_captures() -> TestRes
         EquivConfig::default(),
     )?;
     assert!(
-        !eq.func_proofs.is_empty(),
+        !eq.proofs.is_empty(),
         "specialized wrappers calling distinct same-named callees must not collide in L2 dedup"
     );
 
