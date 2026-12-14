@@ -182,7 +182,7 @@ fn math_fast_covers_f32_promote_nonfloat_fallback_and_malformed_ir()
     )?;
     assert!(clifs.iter().any(|c| c.clif.contains("fpromote")));
     // Also exercise the `JITModule` instantiation of `try_emit_fast_math_apply<M>` for F32/2-arg/@cryptosafe.
-    let _ = crate::compile_module_jit(zir, &rc, AtomTable::default(), None, OptLevel::Speed)?;
+    let _ = crate::JitModule::compile(zir, &rc, crate::JitConfig::default())?;
 
     if let Some(reg) = zir.regions.get_mut(h_reg) {
         reg.nodes.push(NodeId(999_999));
