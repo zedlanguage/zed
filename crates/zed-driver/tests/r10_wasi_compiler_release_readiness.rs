@@ -414,66 +414,42 @@ fn t05_triples_and_cross_matrix_edge_coverage() -> TestRes {
     let out_pkg = tmp.path().join("pkg_out");
     let _ = build_cross_target_with_session(&session, &pkg_src, &out_pkg, &cfg_warn)?;
 
-    let int_src = tmp.path().join("i.zed");
+    let p = tmp.path();
+    let bld = |s: &Path, o: &str, c| build_cross_target_with_session(&session, s, &p.join(o), c);
+    let (int_src, bool_src, unit_src) = (p.join("i.zed"), p.join("b.zed"), p.join("u.zed"));
     fs::write(&int_src, "main() -> int = 7;\n")?;
+    fs::write(&bool_src, "main() -> bool = true;\n")?;
+    fs::write(&unit_src, "main() -> () = ();\n")?;
     let mut cfg_ec = CrossBuildConfig::for_triple(ReleaseTargetTriple::X86_64Linux);
     cfg_ec.output_mode = AotOutputMode::ExitCode;
+    assert_eq!(bld(&int_src, "i.bin", &cfg_ec)?.exit_code, 7);
+    assert_eq!(bld(&bool_src, "b.bin", &cfg_ec)?.exit_code, 1);
+    assert!(bld(&pkg_src, "s.bin", &cfg_ec).is_err());
+    let cfg_pr = CrossBuildConfig::for_triple(ReleaseTargetTriple::X86_64Linux);
+    let _ = bld(&unit_src, "u.bin", &cfg_pr)?;
+    assert!(bld(&p.join("nope.zed"), "x", &cfg_pr).is_err());
+    let (no_main, bad_src, main_args_src) = (p.join("nm.zed"), p.join("bad.zed"), p.join("ma.zed"));
+    fs::write(&no_main, "helper() -> int = 1;\n")?;
+    fs::write(&bad_src, "main() -> int = \"not_an_int\";\n")?;
+    fs::write(&main_args_src, "main(m: MainArgs) -> int = m.args.len;\n")?;
+    assert!(
+        bld(&no_main, "nm.bin", &cfg_pr).is_err() && bld(&bad_src, "bad.bin", &cfg_pr).is_err()
+    );
+    assert!(build_cross_target_with_session(&session, &unit_src, p, &cfg_pr).is_err());
+    let _ = build_cross_target(&unit_src, &p.join("u_direct.bin"), &cfg_pr)?;
     assert_eq!(
-        build_cross_target_with_session(&session, &int_src, &tmp.path().join("i.bin"), &cfg_ec)?
-            .exit_code,
+        run_cross_target_binary(&int_src, &[], &cfg_ec)?.exit_code,
         7
     );
-    let bool_src = tmp.path().join("b.zed");
-    fs::write(&bool_src, "main() -> bool = true;\n")?;
-    assert_eq!(
-        build_cross_target_with_session(&session, &bool_src, &tmp.path().join("b.bin"), &cfg_ec)?
-            .exit_code,
-        1
-    );
-    assert!(
-        build_cross_target_with_session(&session, &pkg_src, &tmp.path().join("s.bin"), &cfg_ec)
-            .is_err()
-    );
-    let unit_src = tmp.path().join("u.zed");
-    fs::write(&unit_src, "main() -> () = ();\n")?;
-    let cfg_pr = CrossBuildConfig::for_triple(ReleaseTargetTriple::X86_64Linux);
-    let _ =
-        build_cross_target_with_session(&session, &unit_src, &tmp.path().join("u.bin"), &cfg_pr)?;
-    assert!(
-        build_cross_target_with_session(
-            &session,
-            &tmp.path().join("nope.zed"),
-            &tmp.path().join("x"),
-            &cfg_pr
-        )
-        .is_err()
-    );
-    let no_main = tmp.path().join("nomain.zed");
-    fs::write(&no_main, "helper() -> int = 1;\n")?;
-    assert!(
-        build_cross_target_with_session(&session, &no_main, &tmp.path().join("nm.bin"), &cfg_pr)
-            .is_err()
-    );
-    let bad_src = tmp.path().join("bad.zed");
-    fs::write(&bad_src, "main() -> int = \"not_an_int\";\n")?;
-    assert!(
-        build_cross_target_with_session(&session, &bad_src, &tmp.path().join("bad.bin"), &cfg_pr)
-            .is_err()
-    );
-    assert!(build_cross_target_with_session(&session, &unit_src, tmp.path(), &cfg_pr).is_err());
-    let _ = build_cross_target(&unit_src, &tmp.path().join("u_direct.bin"), &cfg_pr)?;
-    let ran = run_cross_target_binary(&int_src, &[], &cfg_ec)?;
-    assert_eq!(ran.exit_code, 7);
     let mac_cfg = CrossBuildConfig::for_triple(ReleaseTargetTriple::Aarch64Macos);
     assert!(run_cross_target_binary(&int_src, &[], &mac_cfg).is_err());
-    let wasi_cfg = CrossBuildConfig::for_triple(ReleaseTargetTriple::Wasm32Wasi);
-    let _ = run_cross_target_binary(&int_src, &[], &wasi_cfg);
-    let main_args_src = tmp.path().join("ma.zed");
-    fs::write(&main_args_src, "main(m: MainArgs) -> int = m.args.len;\n")?;
-    let p = tmp.path();
-    let _ =
-        build_cross_target_with_session(&session, &main_args_src, &p.join("sub/ma.bin"), &cfg_pr)?;
-    let _ = build_cross_target_with_session(&session, &unit_src, &p.join("ue.bin"), &cfg_ec)?;
+    let _ = run_cross_target_binary(
+        &int_src,
+        &[],
+        &CrossBuildConfig::for_triple(ReleaseTargetTriple::Wasm32Wasi),
+    );
+    let _ = bld(&main_args_src, "sub/ma.bin", &cfg_pr)?;
+    let _ = bld(&unit_src, "ue.bin", &cfg_ec)?;
     assert!(parse_explicit_release_triple("native").is_none());
     let sc = BuildEnv::for_triple(ReleaseTargetTriple::X86_64Linux).with_codegen_spec(
         CodegenTargetSpec::new(TargetKind::X86_64Avx2)
