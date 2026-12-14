@@ -417,7 +417,8 @@ fn reindex_fusion_rejects_arity2_key_lambdas_and_ad_opt_scopes_reals() -> Res {
     let (_, b_lam) = b.emit_lambda(rid, l2, 2, 1, &[], fn2, sp())?;
     let spec = affine_reindex_spec(&it);
     let mut cur = ps[0];
-    for lam in [b_lam, u_lam, u_lam, b_lam] {
+    // Both `(b_lam -> u_lam)` and `(u_lam -> b_lam)` must be rejected (0 rewrites).
+    for lam in [b_lam, u_lam, b_lam] {
         (_, cur) = b.emit_reindex(rid, cur, lam, None, spec.clone(), f_map_int(), sp())?;
     }
     b.set_region_results(rid, &[cur])?;

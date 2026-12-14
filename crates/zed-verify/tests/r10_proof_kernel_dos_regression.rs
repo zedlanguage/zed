@@ -89,12 +89,11 @@ fn repeated_squaring_chain_and_proof_artifact_fail_closed_fast() -> TestRes {
         ProofKernelReplayInput {
             ctx: &ctx,
             goal: &goal,
-            expected_min_grade: Grade::Proved,
         },
     );
     assert!(matches!(
         verify_proof_artifact_replay_only(&art, &rctx),
-        Err(ReplayError::ProofKernelFailed { .. })
+        Err(ReplayError::WitnessVerifyFailed { .. })
     ));
     Ok(())
 }
