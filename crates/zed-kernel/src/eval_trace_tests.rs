@@ -9,7 +9,7 @@ use zed_num::Int;
 
 use crate::error::BuiltinAtoms;
 use crate::eval::{EvalConfig, EvalSession};
-use crate::eval_trace::{DEFAULT_MAX_TRACE_STAGES, EvalValueTrace, StageValue};
+use crate::eval_trace::{DEFAULT_MAX_TRACE_STAGES, EvalValueTrace, StageValue, VarValueTrace};
 use crate::fix_tx::fix_pending_atom;
 use crate::port::MemoryPorts;
 use crate::term::{
@@ -76,6 +76,13 @@ fn default_session_has_no_trace_and_trace_structs_ignore_fix_pending() {
     let mut clamped = EvalValueTrace::new(0);
     assert_eq!(clamped.max_stages(), 1);
     clamped.record_bind(x, &int_val(10));
+    assert_eq!(
+        clamped.get(x).map(VarValueTrace::stages_with_final),
+        Some(vec![StageValue {
+            step: 0,
+            value: int_val(10),
+        }])
+    );
     clamped.record_bind(x, &int_val(20));
     let vt = clamped.get(x);
     assert!(vt.is_some());
@@ -379,6 +386,15 @@ fn traces_gen_before_after_and_materializes_lazy_let_bindings() {
     });
 
     let (_, tr) = eval_traced(&arena, atoms, root);
+    let mut ports = MemoryPorts::new();
+    let mut untraced = EvalSession::new(
+        &arena,
+        BTreeMap::new(),
+        &mut ports,
+        atoms,
+        EvalConfig::default(),
+    );
+    assert!(untraced.eval(root).is_ok() && untraced.take_value_trace().is_none());
     assert!(matches!(
         tr.get(lazy_let).and_then(|v| v.last_value.as_ref()),
         Some(Value::Family(m)) if m.len() == 4
@@ -482,6 +498,15 @@ fn traces_definedness_fixpoint() {
         body: vf,
     });
     let (_, tr) = eval_traced(&arena, atoms, root);
+    let mut ports = MemoryPorts::new();
+    let mut untraced = EvalSession::new(
+        &arena,
+        BTreeMap::new(),
+        &mut ports,
+        atoms,
+        EvalConfig::default(),
+    );
+    assert!(untraced.eval(root).is_ok() && untraced.take_value_trace().is_none());
     assert_eq!(tr.get(def_self).map_or(0, |v| v.total_stages), 3);
     assert_eq!(
         tr.get(def_self).and_then(|v| v.last_value.clone()),

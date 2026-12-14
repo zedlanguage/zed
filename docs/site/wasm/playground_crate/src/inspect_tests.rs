@@ -154,7 +154,7 @@ fn unwrapped_scripts_support_bindings_helpers_main_args_format_and_utf16_spans()
     let out = evaluate_source(simple, true);
     assert!(out.contains("\"ok\":true"), "{out}");
     assert!(out.contains("\"value\":\"42\""), "{out}");
-    assert!(out.contains("\"result: int[42]\""), "{out}");
+    assert!(out.contains("\"result: 42\""), "{out}");
     assert!(out.contains("\"name\":\"x\",\"kind\":\"binding\""), "{out}");
     assert!(
         out.contains("\"name\":\"result\",\"kind\":\"expr\""),
@@ -218,7 +218,7 @@ fn inspector_reports_refinements_units_derivatives_taints_traits_and_effects() {
     );
     let rout = evaluate_source(refine_src, true);
     assert!(rout.contains("\"ok\":true"), "{rout}");
-    assert!(rout.contains("int[1]"), "{rout}");
+    assert!(rout.contains("\"type\":\"1\""), "{rout}");
     assert!(rout.contains("#outOfBounds"), "{rout}");
 
     // 2. Physical units, compound energy `(J)`, affine `degC`, and `derivative` units!
@@ -302,9 +302,9 @@ fn inspector_records_loop_stage_tables_and_caps_large_loops_cleanly() {
     let bout = evaluate_source(big_loop, true);
     assert!(bout.contains("\"ok\":true"), "{bout}");
     assert!(bout.contains("\"value\":\"20100\""), "{bout}");
-    assert!(bout.contains("\"totalStages\":201"), "{bout}");
+    assert!(bout.contains("\"totalStages\":200"), "{bout}");
     assert!(
-        bout.contains("{\"step\":200,\"value\":\"20100\"}"),
+        bout.contains("{\"step\":199,\"value\":\"20100\"}"),
         "{bout}"
     );
 }

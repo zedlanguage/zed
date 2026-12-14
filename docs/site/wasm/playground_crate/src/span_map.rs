@@ -53,11 +53,6 @@ impl SpanMapper {
     }
 
     #[must_use]
-    pub const fn was_wrapped(&self) -> bool {
-        self.was_wrapped
-    }
-
-    #[must_use]
     pub fn is_in_prelude(&self, eff_pos: u32) -> bool {
         self.prelude_start.is_some_and(|p| eff_pos >= p)
     }
