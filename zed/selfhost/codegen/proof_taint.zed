@@ -201,7 +201,7 @@ local seed_one_node(
       (m2, w2) = mark_taint_slice(outs, untracked_bit(), masks, work);
       (ab, m2, w2)
     } else { (ab, masks, work) },
-    #parFork(_, _, _, _) | #dagSchedule(_, _, _) -> {
+    (#parFork(_, _, _, _) | #dagSchedule(_, _, _)) -> {
       (m2, w2) = mark_taint_slice(outs, untracked_bit(), masks, work);
       (ab, m2, w2)
     },
