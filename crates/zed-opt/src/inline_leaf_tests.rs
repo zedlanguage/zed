@@ -199,9 +199,23 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
     let (_, pf_c) = b2.emit_const(pf_r, ConstVal::Int(Int::from(0)), fi(), sp())?;
     b2.set_region_results(pf_r, &[pf_c])?;
     let (mf2, mr2, mp2) = b2.begin_function(intr2.intern("caller2"), &[ps()], true, sp())?;
-    let _ = b2.emit_lambda(mr2, lam_r, &[], fi(), sp())?;
-    let (_, pf_o) =
-        b2.emit_par_fork(mr2, &[], &[pf_r], &[fi()], zed_zir::ForkMode::Inline, sp())?;
+    let _ = b2.emit_lambda(mr2, lam_r, 1, 1, &[], fi(), sp())?;
+    let (_, pf_o) = b2.emit_par_fork(
+        mr2,
+        zed_zir::ParForkEmitSpec {
+            join_mode: zed_zir::JoinMode::All,
+            fork_mode: zed_zir::ForkMode::Inline,
+            spec_arm_mask: 0,
+            guard: None,
+            forwarded_inputs: &[],
+            branches: &[pf_r, pf_r],
+            branch_quanta: vec![zed_zir::WorkQuantum::ZERO, zed_zir::WorkQuantum::ZERO],
+            out_facts: &[fi(), fi()],
+            spec_mem_headroom_pct: 0,
+            cryptosafe: false,
+        },
+        sp(),
+    )?;
     let (_, gc) = b2.emit_const(
         mr2,
         ConstVal::Bool(true),
