@@ -133,7 +133,7 @@
         <div class="section-head">
           <div>
             <span class="topic-kicker">See Zed in Action</span>
-            <h2 id="showcase-heading">Seven ideas, from simplest to most advanced</h2>
+            <h2 id="showcase-heading">Eight ideas, from simplest to most advanced</h2>
           </div>
           <a class="section-link" href="#showcase-overview">Open all 26 interactive lessons &rarr;</a>
         </div>
@@ -153,10 +153,14 @@
           </div>
           <div class="showcase-code-wrap">
             <div class="code-chrome">
-              <span class="chrome-dot"></span><span class="chrome-dot"></span><span class="chrome-dot"></span>
-              <span class="chrome-label">Every snippet is compiled and checked by the test suite</span>
+              <div class="chrome-left">
+                <span class="chrome-dot"></span><span class="chrome-dot"></span><span class="chrome-dot"></span>
+                <span class="chrome-label">Hover any symbol to inspect types, units &amp; values</span>
+              </div>
+              <button class="mini-btn show-values-btn" type="button" data-showcase-show-values aria-pressed="false" title="Unfold computed values and checker types beneath each line">Show values</button>
             </div>
-            <pre class="zed-code"><code data-showcase-code></code></pre>
+            <pre class="zed-code" data-showcase-pre><code data-showcase-code></code></pre>
+            <div class="zed-unfolded-wrap showcase-unfolded" data-showcase-unfolded hidden></div>
           </div>
         </div>
       </section>
@@ -175,35 +179,35 @@
             <p>Readable expressions, dot-exposed records, and loop generations spelled out cleanly with <code>acc'</code> and <code>.total'</code>.</p>
             <span class="feature-cta">Open the first lesson &rarr;</span>
           </a>
-          <a class="feature-card" href="#showcase-ad-proofs-ffi">
-            <span class="feature-step">2. Science &amp; AD</span>
-            <h3>SI/Affine Units, Calculus &amp; AD</h3>
-            <p>Meters, seconds, and <code>°C</code> checked statically; <code>derivative</code>, <code>integral</code>, <code>grad</code>, <code>jvp</code>, <code>vjp</code>, and <code>hvp</code> built right in.</p>
-            <span class="feature-cta">Explore units, calculus &amp; AD &rarr;</span>
-          </a>
-          <a class="feature-card" href="#c-ffi-dlpack">
-            <span class="feature-step">3. Wire formats</span>
-            <h3>Lossless Binary Grammars &amp; C Interop</h3>
-            <p>Declarative TCP/IP codecs with checked bit ranges and overflow-proof C exports with zero undefined behavior.</p>
-            <span class="feature-cta">Explore binary codecs &amp; FFI &rarr;</span>
-          </a>
-          <a class="feature-card" href="#indexed-families">
-            <span class="feature-step">4. Parallelism</span>
-            <h3>Recursive &amp; Loop Wavefront DP</h3>
-            <p>Write dynamic programming as a recurrence, recursion, or loop; Zed auto-parallelizes anti-diagonal wavefronts and <code>&gt;&lt;</code> / <code>scan</code> pipelines.</p>
-            <span class="feature-cta">Explore wavefront DP &rarr;</span>
-          </a>
-          <a class="feature-card" href="#interleaved-pe">
-            <span class="feature-step">5. Specialization</span>
-            <h3>Unified PE, <code>mix</code> &amp; 536 B ELFs</h3>
-            <p>Futamura interpreter specialization, compile-time lookup tables, and dead-runtime pruning down to a 536 B static-syscall Linux ELF.</p>
-            <span class="feature-cta">Explore partial evaluation &rarr;</span>
+          <a class="feature-card" href="#failure-as-data">
+            <span class="feature-step">2. Safe by construction</span>
+            <h3>Failure-as-Data &amp; Exact Ranges</h3>
+            <p>Handle every failure atom in one single-<code>else</code> clause with exact integer ranges like <code>int[0..=100]</code> &mdash; no hidden exceptions.</p>
+            <span class="feature-cta">Explore failure-as-data &rarr;</span>
           </a>
           <a class="feature-card" href="#showcase-units-security">
-            <span class="feature-step">6. Safety &amp; replay</span>
-            <h3>Capability Ports &amp; @cryptosafe</h3>
-            <p>Explicit I/O ports enable deterministic replay, while <code>@cryptosafe</code> compiles secret checks branch-free.</p>
-            <span class="feature-cta">Explore ports &amp; security &rarr;</span>
+            <span class="feature-step">3. Units &amp; security</span>
+            <h3>Physical Units, Ports &amp; @cryptosafe</h3>
+            <p>SI &amp; affine units checked statically, explicit I/O ports for deterministic replay, and branch-free <code>@cryptosafe</code> secrets.</p>
+            <span class="feature-cta">Explore units &amp; security &rarr;</span>
+          </a>
+          <a class="feature-card" href="#perceus-persistent">
+            <span class="feature-step">4. Zero-RAM pipelines</span>
+            <h3>Collection Fusion &amp; Binary Codecs</h3>
+            <p>Cross-function pipelines fuse into register loops with zero intermediate heap RAM, alongside lossless checked-range TCP/IP codecs.</p>
+            <span class="feature-cta">Explore fusion &amp; codecs &rarr;</span>
+          </a>
+          <a class="feature-card" href="#indexed-families">
+            <span class="feature-step">5. Parallelism &amp; calculus</span>
+            <h3>Wavefront DP, Calculus &amp; AD</h3>
+            <p>Auto-parallelized anti-diagonal wavefronts, <code>&gt;&lt;</code> / <code>scan</code> reductions, and built-in <code>derivative</code>, <code>integral</code>, <code>grad</code>, <code>jvp</code>, <code>vjp</code>, and <code>hvp</code>.</p>
+            <span class="feature-cta">Explore wavefront DP &amp; AD &rarr;</span>
+          </a>
+          <a class="feature-card" href="#interleaved-pe">
+            <span class="feature-step">6. Specialization &amp; targets</span>
+            <h3>Unified PE, 536 B ELFs &amp; 6+1 Targets</h3>
+            <p>Futamura interpreter specialization, compile-time lookup tables, and dead-runtime pruning down to a 536 B static-syscall ELF across 6 native targets + WASI.</p>
+            <span class="feature-cta">Explore partial evaluation &rarr;</span>
           </a>
         </div>
       </section>
