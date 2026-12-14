@@ -10,6 +10,9 @@ use zed_kernel::{IntRange, Value};
 use zed_num::CanonF64;
 use zed_rt::{ObjTag, OwnedWord, RtContext, WordRef};
 
+use crate::value_codec_typed::{
+    decode_range_body, write_bytes_surface, write_interval_set_surface, write_range_surface,
+};
 use crate::{DriverError, rt_err};
 
 enum ToWordFinish {
@@ -24,10 +27,8 @@ enum ToWordTask<'a> {
     Finish(ToWordFinish),
 }
 
-/// Converts a reference-kernel [`Value`] into a linear [`OwnedWord`] handle in `ctx`
-/// using a strictly iterative explicit stack (stack-safe and leak-free on error).
-///
-/// Caller is responsible for releasing the returned handle via `ctx.heap.release`.
+/// Converts a kernel [`Value`] into a linear [`OwnedWord`] handle in `ctx` (iterative).
+/// Caller must release the returned handle via `ctx.heap.release`.
 pub fn kernel_to_word(ctx: &mut RtContext, root: &Value) -> Result<OwnedWord, DriverError> {
     let mut work = vec![ToWordTask::Enter(root)];
     let mut vals: Vec<OwnedWord> = Vec::new();
@@ -134,22 +135,19 @@ fn finish_kernel_to_word(
 }
 
 fn range_to_word(ctx: &mut RtContext, r: &IntRange) -> Result<OwnedWord, DriverError> {
+    let i64_err = |msg: &str| DriverError::Runtime(msg.to_owned());
     let start = r
         .start
         .to_i64()
-        .ok_or_else(|| DriverError::Runtime("range start exceeds i64".to_owned()))?;
+        .ok_or_else(|| i64_err("range start exceeds i64"))?;
     match &r.end {
         None => ctx.heap.alloc_range_open_owned(start, 1).map_err(rt_err),
-        Some(e) => ctx
-            .heap
-            .alloc_range_owned(
-                start,
-                e.to_i64()
-                    .ok_or_else(|| DriverError::Runtime("range end exceeds i64".to_owned()))?,
-                1,
-                r.inclusive,
-            )
-            .map_err(rt_err),
+        Some(e) => {
+            let end = e.to_i64().ok_or_else(|| i64_err("range end exceeds i64"))?;
+            ctx.heap
+                .alloc_range_owned(start, end, 1, r.inclusive)
+                .map_err(rt_err)
+        }
     }
 }
 
@@ -255,11 +253,9 @@ fn enter_heap_word_to_kernel<'a>(
 ) -> Result<(), DriverError> {
     let hdr = ctx.heap.inspect_header(word).map_err(rt_err)?;
     match hdr.tag {
-        ObjTag::RopeLeaf | ObjTag::RopeConcat => {
-            vals.push(Value::Str(
-                ctx.heap.inspect_rope_to_string(word).map_err(rt_err)?,
-            ));
-        }
+        ObjTag::RopeLeaf | ObjTag::RopeConcat => vals.push(Value::Str(
+            ctx.heap.inspect_rope_to_string(word).map_err(rt_err)?,
+        )),
         ObjTag::Tuple
         | ObjTag::Array
         | ObjTag::FlatI64
@@ -278,11 +274,9 @@ fn enter_heap_word_to_kernel<'a>(
             work.push(FromWordTask::FinishSeq(xs.len()));
             work.extend(xs.into_iter().rev().map(FromWordTask::Enter));
         }
-        ObjTag::BytesSlice => {
-            vals.push(Value::Bytes(
-                ctx.heap.inspect_bytes(word).map_err(rt_err)?.to_vec(),
-            ));
-        }
+        ObjTag::BytesSlice => vals.push(Value::Bytes(
+            ctx.heap.inspect_bytes(word).map_err(rt_err)?.to_vec(),
+        )),
         ObjTag::Record => {
             let fs = ctx.heap.inspect_record_fields(word).map_err(rt_err)?;
             work.push(FromWordTask::FinishRecord(
@@ -302,11 +296,9 @@ fn enter_heap_word_to_kernel<'a>(
             work.push(FromWordTask::FinishPSet(items.len()));
             work.extend(items.into_iter().rev().map(FromWordTask::Enter));
         }
-        ObjTag::Range => {
-            vals.push(Value::Range(crate::value_codec_typed::decode_range_body(
-                ctx.heap.inspect_range(word).map_err(rt_err)?,
-            )?));
-        }
+        ObjTag::Range => vals.push(Value::Range(decode_range_body(
+            ctx.heap.inspect_range(word).map_err(rt_err)?,
+        )?)),
         ObjTag::IntervalSet => {
             let ivs = ctx.heap.inspect_interval_set(word).map_err(rt_err)?;
             vals.push(Value::IntervalSet(
@@ -322,9 +314,7 @@ fn enter_heap_word_to_kernel<'a>(
     Ok(())
 }
 
-/// Formats `word` in the exact canonical wire representation shared with AOT
-/// executables (`zed-codegen::rt_cmp::format_word_canonical`), preserving
-/// exact IEEE-754 bit patterns (`-0.0`, `+0.0`, canonical quiet `NaN`).
+/// Formats `word` in the canonical wire representation shared with AOT executables.
 #[must_use]
 pub fn format_word_canonical<'a>(ctx: &'a RtContext, word: WordRef<'a>) -> String {
     rt_owned::format_word_ref_canonical(ctx, word)
@@ -404,13 +394,17 @@ fn format_word_step<'a>(
     } else if let Some(r) = rt_owned::word_ref_to_rat(ctx, word) {
         let _ = write!(out, "{}/{}r", r.num(), r.den());
     } else if let Some(id) = word.as_atom() {
-        let _ = match interner.resolve(SymId(id)) {
-            Some(name) => write!(out, "#{name}"),
-            None => write!(out, "#{id}"),
-        };
+        write_atom_id(id, interner, out);
     } else {
         format_heap_step(ctx, word, interner, out, stack);
     }
+}
+
+fn write_atom_id(id: u32, interner: &Interner, out: &mut String) {
+    let _ = match interner.resolve(SymId(id)) {
+        Some(n) => write!(out, "#{n}"),
+        None => write!(out, "#{id}"),
+    };
 }
 
 fn push_seq_tasks<'a>(
@@ -437,22 +431,18 @@ fn format_heap_step<'a>(
     stack: &mut Vec<FmtTask<'a>>,
 ) {
     if let Some((id, payloads)) = rt_owned::decode_atom_payload_ref(ctx, word) {
-        let _ = match interner.resolve(SymId(id)) {
-            Some(name) => write!(out, "#{name}"),
-            None => write!(out, "#{id}"),
-        };
+        write_atom_id(id, interner, out);
         if !payloads.is_empty() {
             push_seq_tasks(&payloads, "(", ")", stack);
         }
         return;
     }
-    if (word.is_small_str()
+    let is_rope = word.is_small_str()
         || ctx
             .heap
             .inspect_header(word)
-            .is_ok_and(|h| matches!(h.tag, ObjTag::RopeLeaf | ObjTag::RopeConcat)))
-        && let Ok(s) = ctx.heap.inspect_rope_to_string(word)
-    {
+            .is_ok_and(|h| matches!(h.tag, ObjTag::RopeLeaf | ObjTag::RopeConcat));
+    if is_rope && let Ok(s) = ctx.heap.inspect_rope_to_string(word) {
         let _ = write!(out, "{s:?}");
         return;
     }
@@ -467,34 +457,33 @@ fn format_heap_step<'a>(
     {
         push_seq_tasks(&items, "[", "]", stack);
     } else if let Ok(bytes) = ctx.heap.inspect_bytes(word) {
-        crate::value_codec_typed::write_bytes_surface(&bytes, out);
+        write_bytes_surface(&bytes, out);
     } else if let Ok(entries) = ctx.heap.inspect_pmap_entries(word) {
         stack.push(FmtTask::Lit(")"));
         for (i, &(k, v)) in entries.iter().enumerate().rev() {
+            let sep = if i > 0 { ", (" } else { "(" };
             stack.extend([
                 FmtTask::Lit(")"),
                 FmtTask::Word(v),
                 FmtTask::Lit(", "),
                 FmtTask::Word(k),
-                FmtTask::Lit(if i > 0 { ", (" } else { "(" }),
+                FmtTask::Lit(sep),
             ]);
         }
         stack.push(FmtTask::Lit("Map("));
     } else if let Ok(items) = ctx.heap.inspect_pset_items(word) {
         push_seq_tasks(&items, "Set(", ")", stack);
     } else if let Ok(b) = ctx.heap.inspect_range(word) {
-        crate::value_codec_typed::write_range_surface(b, out);
+        write_range_surface(b, out);
     } else if let Ok(ivs) = ctx.heap.inspect_interval_set(word) {
-        crate::value_codec_typed::write_interval_set_surface(ivs, out);
+        write_interval_set_surface(ivs, out);
     } else if let Ok(fields) = ctx.heap.inspect_record_fields(word) {
         if fields.is_empty() {
-            out.push_str("{}");
-            return;
+            return out.push_str("{}");
         }
         stack.push(FmtTask::Lit(" }"));
         for (idx, &(key, value)) in fields.iter().enumerate().rev() {
-            stack.push(FmtTask::Word(value));
-            stack.push(FmtTask::FieldKey(key));
+            stack.extend([FmtTask::Word(value), FmtTask::FieldKey(key)]);
             if idx > 0 {
                 stack.push(FmtTask::Lit(", "));
             }

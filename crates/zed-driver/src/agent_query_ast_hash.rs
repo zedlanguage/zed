@@ -200,12 +200,7 @@ fn hash_expr_compound(
         }
         Expr::Call { callee, args } => {
             h.write_tag(0x39);
-            h.write_u64(args.len() as u64);
-            work.extend(
-                args.iter()
-                    .rev()
-                    .filter_map(|a| a.value.map(HashFrame::Expr)),
-            );
+            push_call_args(args, h, work);
             work.push(HashFrame::Expr(*callee));
         }
         Expr::If {
@@ -247,12 +242,7 @@ fn hash_expr_compound(
         } => {
             h.write_tag(0x41);
             h.write_str(interner.resolve_or_empty(*method));
-            h.write_u64(args.len() as u64);
-            work.extend(
-                args.iter()
-                    .rev()
-                    .filter_map(|a| a.value.map(HashFrame::Expr)),
-            );
+            push_call_args(args, h, work);
             work.push(HashFrame::Expr(*receiver));
         }
         Expr::Index { receiver, index } => {
@@ -261,6 +251,15 @@ fn hash_expr_compound(
         }
         _ => h.write_tag(0x3F),
     }
+}
+
+fn push_call_args(args: &[zed_syntax::ast::CallArg], h: &mut Hasher, work: &mut Vec<HashFrame>) {
+    h.write_u64(args.len() as u64);
+    work.extend(
+        args.iter()
+            .rev()
+            .filter_map(|a| a.value.map(HashFrame::Expr)),
+    );
 }
 
 #[cfg(test)]

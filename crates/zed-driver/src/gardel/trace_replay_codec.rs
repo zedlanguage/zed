@@ -104,11 +104,48 @@ pub fn decode_and_verify_trace_jsonl(
             "trace Merkle root tampered: header={hdr_root}, footer={ftr_root}, computed={computed_root}"
         )));
     }
-    let declared = lines.len().saturating_sub(2);
-    if declared != log.events().len() {
+    let (initial_monotonic_ns, live_objects) = verify_trace_counts_and_meta(
+        &hdr,
+        &ftr,
+        lines.len().saturating_sub(2),
+        log.events().len(),
+    )?;
+    let events = verify_event_lines(&lines[1..lines.len() - 1], &log, &chain)?;
+    let trace = CanonicalTrace {
+        source_hash: hdr.get("source_hash").cloned().unwrap_or_default(),
+        initial_monotonic_ns,
+        return_surface: hdr.get("return_surface").cloned().unwrap_or_default(),
+        return_canonical: hdr.get("return_canonical").cloned().unwrap_or_default(),
+        stdout: hex_to_bytes(hdr.get("stdout_hex").map_or("", String::as_str))
+            .ok_or_else(|| DriverError::Runtime("corrupt stdout_hex".to_owned()))?,
+        stderr: hex_to_bytes(hdr.get("stderr_hex").map_or("", String::as_str))
+            .ok_or_else(|| DriverError::Runtime("corrupt stderr_hex".to_owned()))?,
+        live_objects,
+        merkle_root: computed_root,
+        chain_tip: hdr.get("chain_tip").cloned().unwrap_or_default(),
+        events,
+        replay_log_v3: replay_bytes,
+        trace_digest: ftr.get("trace_digest").cloned().unwrap_or_default(),
+    };
+    let recomputed = compute_trace_digest(&trace);
+    if trace.trace_digest != recomputed {
         return Err(DriverError::Runtime(format!(
-            "trace event line count ({declared}) disagrees with ZEDRLOG3 ({})",
-            log.events().len()
+            "trace footer digest mismatch (tampered trace): expected {recomputed}, found {}",
+            trace.trace_digest
+        )));
+    }
+    Ok((trace, log))
+}
+
+fn verify_trace_counts_and_meta(
+    hdr: &BTreeMap<String, String>,
+    ftr: &BTreeMap<String, String>,
+    declared: usize,
+    log_events: usize,
+) -> Result<(Option<u64>, u64), DriverError> {
+    if declared != log_events {
+        return Err(DriverError::Runtime(format!(
+            "trace event line count ({declared}) disagrees with ZEDRLOG3 ({log_events})"
         )));
     }
     let hdr_ec = hdr
@@ -135,31 +172,7 @@ pub fn decode_and_verify_trace_jsonl(
         .get("live_objects")
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| DriverError::Runtime("corrupt live_objects".to_owned()))?;
-    let events = verify_event_lines(&lines[1..lines.len() - 1], &log, &chain)?;
-    let trace = CanonicalTrace {
-        source_hash: hdr.get("source_hash").cloned().unwrap_or_default(),
-        initial_monotonic_ns,
-        return_surface: hdr.get("return_surface").cloned().unwrap_or_default(),
-        return_canonical: hdr.get("return_canonical").cloned().unwrap_or_default(),
-        stdout: hex_to_bytes(hdr.get("stdout_hex").map_or("", String::as_str))
-            .ok_or_else(|| DriverError::Runtime("corrupt stdout_hex".to_owned()))?,
-        stderr: hex_to_bytes(hdr.get("stderr_hex").map_or("", String::as_str))
-            .ok_or_else(|| DriverError::Runtime("corrupt stderr_hex".to_owned()))?,
-        live_objects,
-        merkle_root: computed_root,
-        chain_tip: hdr.get("chain_tip").cloned().unwrap_or_default(),
-        events,
-        replay_log_v3: replay_bytes,
-        trace_digest: ftr.get("trace_digest").cloned().unwrap_or_default(),
-    };
-    let recomputed = compute_trace_digest(&trace);
-    if trace.trace_digest != recomputed {
-        return Err(DriverError::Runtime(format!(
-            "trace footer digest mismatch (tampered trace): expected {recomputed}, found {}",
-            trace.trace_digest
-        )));
-    }
-    Ok((trace, log))
+    Ok((initial_monotonic_ns, live_objects))
 }
 
 fn verify_event_lines(

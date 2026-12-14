@@ -222,29 +222,7 @@ pub fn run_reactive_middle_end_pass(
         }
     }
 
-    let hoist_plan = build_hoist_plan(module, &reactivity_plan, spec);
-    let (rewritten, hoist_report) = if hoist_plan.directives.is_empty() {
-        (None, None)
-    } else {
-        let outcome = match hoist_invariant_subgraphs(module, &hoist_plan) {
-            Ok(o) => o,
-            Err(e) => {
-                return Err(DriverError::Runtime(format!(
-                    "reactive hoist pass failed: {e}"
-                )));
-            }
-        };
-        let rep = outcome.report;
-        let next = if rep.witnesses.is_empty() {
-            None
-        } else {
-            let mut hoisted_mod = outcome.module;
-            validate_module(&hoisted_mod).map_err(OptError::from)?;
-            let hoisted_rc = plan_and_verify_opt_rc(&mut hoisted_mod)?;
-            Some((hoisted_mod, hoisted_rc))
-        };
-        (next, Some(rep))
-    };
+    let (rewritten, hoist_report) = apply_reactive_hoists(module, &reactivity_plan, spec)?;
 
     let mut candidates = extract_port_site_candidates(module, &reactivity_plan, spec, interner);
     candidates.extend_from_slice(extra_port_candidates);
@@ -275,6 +253,31 @@ pub fn run_reactive_middle_end_pass(
         port_plan,
         stats,
     })
+}
+
+type ReactiveHoistOutcome = (Option<(ZirModule, ModuleRcPlan)>, Option<HoistReport>);
+
+fn apply_reactive_hoists(
+    module: &ZirModule,
+    plan: &ReactivityPlan,
+    spec: &WaveRootSpec,
+) -> Result<ReactiveHoistOutcome, DriverError> {
+    let hoist_plan = build_hoist_plan(module, plan, spec);
+    if hoist_plan.directives.is_empty() {
+        return Ok((None, None));
+    }
+    let outcome = hoist_invariant_subgraphs(module, &hoist_plan)
+        .map_err(|e| DriverError::Runtime(format!("reactive hoist pass failed: {e}")))?;
+    let rep = outcome.report;
+    let next = if rep.witnesses.is_empty() {
+        None
+    } else {
+        let mut hoisted_mod = outcome.module;
+        validate_module(&hoisted_mod).map_err(OptError::from)?;
+        let hoisted_rc = plan_and_verify_opt_rc(&mut hoisted_mod)?;
+        Some((hoisted_mod, hoisted_rc))
+    };
+    Ok((next, Some(rep)))
 }
 
 fn build_hoist_plan(module: &ZirModule, plan: &ReactivityPlan, spec: &WaveRootSpec) -> HoistPlan {

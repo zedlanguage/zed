@@ -440,3 +440,37 @@ mod tests {
         assert!(discover_all_zed_units(Path::new("/nonexistent_zed_dir_xyz")).is_empty());
     }
 }
+
+pub(crate) fn push_dot_prefixes(
+    source: &str,
+    start: usize,
+    end: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let b = source.as_bytes();
+    let lim = end.min(b.len());
+    let mut i = start;
+    loop {
+        while i < lim && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= lim || !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
+            break;
+        }
+        let id_start = i;
+        while i < lim && is_ident_byte(b[i]) {
+            i += 1;
+        }
+        if !(i - id_start == 1 && b[id_start] == b'_') && b.get(i) != Some(&b'\'') {
+            push_valid_edit(source, id_start, id_start, ".".to_owned(), edits);
+        }
+        while i < lim && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < lim && b[i] == b',' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+}

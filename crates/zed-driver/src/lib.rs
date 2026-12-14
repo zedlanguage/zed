@@ -474,6 +474,9 @@ pub fn optimize_verify_and_run_i64(
 }
 
 #[cfg(test)]
+#[path = "audit_cov_a_tests.rs"]
+mod audit_cov_a_tests;
+#[cfg(test)]
 #[path = "coverage_unit_tests.rs"]
 mod cov_tests;
 #[cfg(test)]

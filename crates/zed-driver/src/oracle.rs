@@ -5,7 +5,7 @@
 mod errs_norm;
 pub(crate) mod fuel_bridge;
 pub(crate) mod tree_shake_bridge;
-mod wire_norm;
+pub(crate) mod wire_norm;
 
 pub use self::errs_norm::{normalize_any_canon, normalize_errs_set_canonical};
 

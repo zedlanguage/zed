@@ -7,10 +7,10 @@
 
 #![forbid(unsafe_code)]
 
-mod arm64;
-mod cache;
+pub(crate) mod arm64;
+pub(crate) mod cache;
 mod cross;
-mod link;
+pub(crate) mod link;
 #[cfg(test)]
 mod tests;
 
@@ -435,7 +435,10 @@ pub fn build_pure_zed_native_aot(
 ) -> Result<PureZedBuildOutput, PureZedBeError> {
     if config.arch != PureZedArch::X86_64 || config.object_format != PureZedObjectFormat::Elf64 {
         return Err(PureZedBeError::UnsupportedTargetFormat(format!(
-            "executable linking requires x86_64 ELF64 (got {}/{}); use emit_pure_zed_object for cross-arch objects",
+            concat!(
+                "executable linking requires x86_64 ELF64 (got {}/{}); ",
+                "use emit_pure_zed_object for cross-arch objects"
+            ),
             config.arch.as_str(),
             config.object_format.as_str(),
         )));

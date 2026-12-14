@@ -332,6 +332,46 @@ pub(crate) fn extract_disjoint_write_witnesses(
     if live_theta_bodies.is_empty() {
         return;
     }
+    let (mut per_region, region_order) = collect_region_const_writes(module, &live_theta_bodies);
+    for rid in region_order {
+        let Some(Some((mut keys, target_value))) = per_region.remove(&rid) else {
+            continue;
+        };
+        keys.sort_unstable();
+        let valid_target = module
+            .values
+            .get(target_value)
+            .is_some_and(|v| v.region == rid);
+        if keys.len() < 2
+            || keys.windows(2).any(|w| w[0] == w[1])
+            || claimed.contains(&target_value)
+            || !valid_target
+        {
+            continue;
+        }
+        if let Some(&r_pos) = rank_idx.get(&target_value) {
+            let witness_id = u32::try_from(out.len()).unwrap_or(u32::MAX);
+            module.ddg_ranks[r_pos].edge_rank = DdgEdgeRank::Tier2DisjointWrite { witness_id };
+            claimed.insert(target_value);
+            out.push(DisjointWriteWitness {
+                witness_id,
+                target_value,
+                region: rid,
+                partition_keys: keys,
+            });
+        }
+    }
+}
+
+type RegionConstWrites = (
+    FastHashMap<RegionId, Option<(Vec<u64>, ValueId)>>,
+    Vec<RegionId>,
+);
+
+fn collect_region_const_writes(
+    module: &ZirModule,
+    live_theta_bodies: &FastHashSet<RegionId>,
+) -> RegionConstWrites {
     let mut per_region: FastHashMap<RegionId, Option<(Vec<u64>, ValueId)>> = FastHashMap::default();
     let mut region_order: Vec<RegionId> = Vec::new();
     for (nid, node) in module.nodes.iter_enumerated() {
@@ -374,32 +414,5 @@ pub(crate) fn extract_disjoint_write_witnesses(
             (slot, _, _) => *slot = None,
         }
     }
-    for rid in region_order {
-        let Some(Some((mut keys, target_value))) = per_region.remove(&rid) else {
-            continue;
-        };
-        keys.sort_unstable();
-        let valid_target = module
-            .values
-            .get(target_value)
-            .is_some_and(|v| v.region == rid);
-        if keys.len() < 2
-            || keys.windows(2).any(|w| w[0] == w[1])
-            || claimed.contains(&target_value)
-            || !valid_target
-        {
-            continue;
-        }
-        if let Some(&r_pos) = rank_idx.get(&target_value) {
-            let witness_id = u32::try_from(out.len()).unwrap_or(u32::MAX);
-            module.ddg_ranks[r_pos].edge_rank = DdgEdgeRank::Tier2DisjointWrite { witness_id };
-            claimed.insert(target_value);
-            out.push(DisjointWriteWitness {
-                witness_id,
-                target_value,
-                region: rid,
-                partition_keys: keys,
-            });
-        }
-    }
+    (per_region, region_order)
 }

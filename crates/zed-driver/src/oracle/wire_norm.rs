@@ -51,7 +51,7 @@ struct WireNorm<'a> {
 /// ambiguous (`Any` or mixed `Array|Tuple` / `Set|Map`), leaving all exact
 /// sibling subtrees verbatim in a single iterative `O(n)` pass.
 #[must_use]
-pub(super) fn normalize_canonical_typed(
+pub(crate) fn normalize_canonical_typed(
     canon: &str,
     ret_ty: Option<TypeId>,
     arena: &TypeArena,
