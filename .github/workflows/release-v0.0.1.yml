@@ -186,15 +186,9 @@ jobs:
           "$BIN" test --no-cache --dot-assign "$SELF_TEST"
           ran_suites=0
           for suite in \
-            zed/tests/syntax/*.zed \
-            zed/tests/types_domains/*.zed \
-            zed/tests/loops_gen/*.zed \
-            zed/tests/parallel_rc/*.zed \
-            zed/tests/stage_pe/*.zed \
-            zed/tests/ad_calculus/*.zed \
-            zed/tests/effects_caps/*.zed \
-            zed/tests/bench_pmu/*.zed \
-            zed/tests/diagnostics/repaired_*.zed \
+            zed/tests/syntax/*.zed zed/tests/types_domains/*.zed zed/tests/loops_gen/*.zed \
+            zed/tests/parallel_rc/*.zed zed/tests/stage_pe/*.zed zed/tests/ad_calculus/*.zed \
+            zed/tests/effects_caps/*.zed zed/tests/bench_pmu/*.zed zed/tests/diagnostics/repaired_*.zed \
             zed/tests/pure_zed_gap_closure/*.zed; do
             [ -f "$suite" ] || continue
             "$BIN" check --deny-warnings --dot-assign "$suite"
@@ -202,24 +196,11 @@ jobs:
             ran_suites=$((ran_suites + 1))
           done
           for selfhost_dir in \
-            zed/tests/selfhost_suite \
-            zed/tests/selfhost_suite_part2 \
-            zed/tests/selfhost_suite_part3 \
-            zed/tests/selfhost_suite_part4 \
-            zed/tests/selfhost_suite_part5 \
-            zed/tests/selfhost_suite_part6 \
-            zed/tests/selfhost_suite_part7 \
-            zed/tests/selfhost_suite_part8 \
-            zed/tests/selfhost_suite_part9 \
-            zed/tests/selfhost_suite_part10 \
-            zed/tests/selfhost_suite_part11 \
-            zed/tests/selfhost_suite_part12 \
-            zed/tests/selfhost_suite_part13 \
-            zed/tests/selfhost_suite_part14 \
-            zed/tests/selfhost_suite_part15 \
-            zed/tests/selfhost_bench_suite \
-            zed/tests/pure_zed_gap_closure \
-            zed/tests/pure_zed_pre_retire_parity; do
+            zed/tests/selfhost_suite zed/tests/selfhost_suite_part2 zed/tests/selfhost_suite_part3 zed/tests/selfhost_suite_part4 \
+            zed/tests/selfhost_suite_part5 zed/tests/selfhost_suite_part6 zed/tests/selfhost_suite_part7 zed/tests/selfhost_suite_part8 \
+            zed/tests/selfhost_suite_part9 zed/tests/selfhost_suite_part10 zed/tests/selfhost_suite_part11 zed/tests/selfhost_suite_part12 \
+            zed/tests/selfhost_suite_part13 zed/tests/selfhost_suite_part14 zed/tests/selfhost_suite_part15 zed/tests/selfhost_bench_suite \
+            zed/tests/pure_zed_gap_closure zed/tests/pure_zed_pre_retire_parity; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do
               [ -f "$suite" ] || continue
@@ -239,31 +220,42 @@ jobs:
           test "$bench_matched" -eq 8 || { echo "expected 8 pure-Zed bench modules, ran $bench_matched"; exit 1; }
           "$BIN" check --deny-warnings --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
-          ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
-          ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
-          ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
-          ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
-          ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
-          ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
-          ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part20_selfhost_fe_audit_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part20_selfhost_fe_audit_test.zed
-          ran_suites=$((ran_suites + 1))
           "$BIN" check --deny-warnings --dot-assign zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed
           "$BIN" test --no-cache --dot-assign zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed
-          ran_suites=$((ran_suites + 1))
+          ran_suites=$((ran_suites + 9))
+          for suite in zed/tests/*.zed; do
+            [ -f "$suite" ] || continue
+            case "$suite" in
+              zed/tests/part1[6-9]_*.zed|zed/tests/part2[01]_*.zed) continue ;;
+            esac
+            "$BIN" check --deny-warnings --dot-assign "$suite"
+            "$BIN" test --no-cache --dot-assign "$suite"
+            ran_suites=$((ran_suites + 1))
+          done
+          be_lib_matched=0
+          for suite in zed/backend/*/*test*.zed zed/lib/*test*.zed zed/lib/*/*test*.zed zed/lib/*/*/*test*.zed; do
+            [ -f "$suite" ] || continue
+            [ "$suite" = "zed/lib/arch/arch_test.zed" ] && continue
+            "$BIN" check --dot-assign "$suite"
+            "$BIN" test --no-cache --dot-assign "$suite"
+            be_lib_matched=$((be_lib_matched + 1))
+            ran_suites=$((ran_suites + 1))
+          done
+          test "$be_lib_matched" -gt 0 || { echo "no pure-Zed backend/lib test suites ran"; exit 1; }
           test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"
 
@@ -300,20 +292,15 @@ jobs:
           echo "wasi_ver=$WASI_VER"
           echo "$WASI_VER" | grep -q "zed-wasi 0.1.0"
           wasmtime run --dir=. "dist/${{ matrix.artifact_name }}" fmt zed/selfhost/stage1_driver/fmt.zed > /dev/null
+          wasmtime run --dir=. "dist/${{ matrix.artifact_name }}" check zed/tests/part20_selfhost_fe_audit_test.zed > /dev/null
           rm -rf "$WASI_WS"
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/lib/arch/arch_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/lib/arch/arch_test.zed
           wasi_suites=0
           for suite in \
-            zed/tests/syntax/*.zed \
-            zed/tests/types_domains/*.zed \
-            zed/tests/loops_gen/*.zed \
-            zed/tests/parallel_rc/*.zed \
-            zed/tests/stage_pe/*.zed \
-            zed/tests/ad_calculus/*.zed \
-            zed/tests/effects_caps/*.zed \
-            zed/tests/bench_pmu/*.zed \
-            zed/tests/diagnostics/repaired_*.zed \
+            zed/tests/syntax/*.zed zed/tests/types_domains/*.zed zed/tests/loops_gen/*.zed \
+            zed/tests/parallel_rc/*.zed zed/tests/stage_pe/*.zed zed/tests/ad_calculus/*.zed \
+            zed/tests/effects_caps/*.zed zed/tests/bench_pmu/*.zed zed/tests/diagnostics/repaired_*.zed \
             zed/tests/pure_zed_gap_closure/*.zed; do
             [ -f "$suite" ] || continue
             "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
@@ -321,22 +308,11 @@ jobs:
             wasi_suites=$((wasi_suites + 1))
           done
           for selfhost_dir in \
-            zed/tests/selfhost_suite \
-            zed/tests/selfhost_suite_part2 \
-            zed/tests/selfhost_suite_part3 \
-            zed/tests/selfhost_suite_part4 \
-            zed/tests/selfhost_suite_part5 \
-            zed/tests/selfhost_suite_part6 \
-            zed/tests/selfhost_suite_part7 \
-            zed/tests/selfhost_suite_part8 \
-            zed/tests/selfhost_suite_part9 \
-            zed/tests/selfhost_suite_part10 \
-            zed/tests/selfhost_suite_part11 \
-            zed/tests/selfhost_suite_part12 \
-            zed/tests/selfhost_suite_part13 \
-            zed/tests/selfhost_suite_part14 \
-            zed/tests/selfhost_suite_part15 \
-            zed/tests/selfhost_bench_suite; do
+            zed/tests/selfhost_suite zed/tests/selfhost_suite_part2 zed/tests/selfhost_suite_part3 zed/tests/selfhost_suite_part4 \
+            zed/tests/selfhost_suite_part5 zed/tests/selfhost_suite_part6 zed/tests/selfhost_suite_part7 zed/tests/selfhost_suite_part8 \
+            zed/tests/selfhost_suite_part9 zed/tests/selfhost_suite_part10 zed/tests/selfhost_suite_part11 zed/tests/selfhost_suite_part12 \
+            zed/tests/selfhost_suite_part13 zed/tests/selfhost_suite_part14 zed/tests/selfhost_suite_part15 zed/tests/selfhost_bench_suite \
+            zed/tests/pure_zed_gap_closure zed/tests/pure_zed_pre_retire_parity; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do
               [ -f "$suite" ] || continue
@@ -349,31 +325,42 @@ jobs:
           done
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
-          wasi_suites=$((wasi_suites + 1))
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part17_pre_retirement_closure_test.zed
-          wasi_suites=$((wasi_suites + 1))
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part18_cli_flags_and_reject_parity_test.zed
-          wasi_suites=$((wasi_suites + 1))
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part19_backend_adversarial_audit_test.zed
-          wasi_suites=$((wasi_suites + 1))
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part19_wave_opts_and_runtime_parity_test.zed
-          wasi_suites=$((wasi_suites + 1))
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part20_cross_target_and_intrinsics_test.zed
-          wasi_suites=$((wasi_suites + 1))
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part20_lib_prelude_adversarial_audit_test.zed
-          wasi_suites=$((wasi_suites + 1))
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part20_selfhost_fe_audit_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part20_selfhost_fe_audit_test.zed
-          wasi_suites=$((wasi_suites + 1))
           "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed
           "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed
-          wasi_suites=$((wasi_suites + 1))
+          wasi_suites=$((wasi_suites + 9))
+          for suite in zed/tests/*.zed; do
+            [ -f "$suite" ] || continue
+            case "$suite" in
+              zed/tests/part1[6-9]_*.zed|zed/tests/part2[01]_*.zed) continue ;;
+            esac
+            "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
+            "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
+            wasi_suites=$((wasi_suites + 1))
+          done
+          wasi_be_lib_matched=0
+          for suite in zed/backend/*/*test*.zed zed/lib/*test*.zed zed/lib/*/*test*.zed zed/lib/*/*/*test*.zed; do
+            [ -f "$suite" ] || continue
+            [ "$suite" = "zed/lib/arch/arch_test.zed" ] && continue
+            "$HOST_ZEDC" check --dot-assign "$suite"
+            "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
+            wasi_be_lib_matched=$((wasi_be_lib_matched + 1))
+            wasi_suites=$((wasi_suites + 1))
+          done
+          test "$wasi_be_lib_matched" -gt 0 || { echo "no pure-Zed backend/lib test suites ran in WASI job"; exit 1; }
           wasi_bench_matched=0
           for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed; do
             [ -f "$suite" ] || continue
