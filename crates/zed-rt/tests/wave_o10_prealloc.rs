@@ -283,3 +283,27 @@ fn array_any_push_pvec_push_oom_releases_pv() -> TestRes {
     assert!(saw_oom, "expected OOM during Array->PVec promotion/push");
     Ok(())
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercises C-ABI array_any_* TagMismatch error arms on non-array heap object"
+)]
+fn array_any_tag_mismatch_guards() -> TestRes {
+    use zed_rt::abi_objects::{
+        zed_rt_array_get, zed_rt_array_len, zed_rt_array_set_reuse, zed_rt_array_slice,
+    };
+    let mut ctx = RtContext::new(256);
+    let s = ctx.heap.alloc_str("not_an_array")?;
+    // SAFETY: `ctx` is exclusively owned and `s` is a valid live heap string.
+    unsafe {
+        assert_eq!(zed_rt_array_len(&raw const ctx, s), -1);
+        assert!(zed_rt_array_get(&raw const ctx, s, 0).is_atom());
+        assert!(zed_rt_array_set_reuse(&raw mut ctx, s, 0, Word::int(1)).is_atom());
+        assert!(zed_rt_array_push(&raw mut ctx, s, Word::int(1)).is_atom());
+        assert!(zed_rt_array_slice(&raw mut ctx, s, 0, 1).is_atom());
+        ctx.heap.dec_rc(s)?;
+    }
+    assert_eq!(ctx.heap.stats().live_objects, 0);
+    Ok(())
+}
