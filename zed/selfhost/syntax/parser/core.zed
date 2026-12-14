@@ -314,14 +314,15 @@ precompute_matching_close(tokens: [Token]) -> [int] {
         stack' = stack.push((i, closer));
       } else if tok_kind_eq(kind, #rParen) || tok_kind_eq(kind, #rBracket) || tok_kind_eq(kind, #rBrace) {
         top = stack[stack.len - 1] else #outOfBounds -> #none;
-        if top is not #none {
-          (open_idx, expected) = top;
-          if tok_kind_eq(expected, kind) {
-            (rest, _top) = stack.pop() else #empty -> ([], (0, #eof));
-            slot = if i > u32_max() then u32_max() else i;
-            close' = close.set(open_idx, slot) else #outOfBounds -> [];
-            stack' = rest;
-          };
+        matched_open = match top {
+          (open_idx, expected) -> if tok_kind_eq(expected, kind) then open_idx else -1,
+          _ -> -1,
+        };
+        if matched_open >= 0 {
+          (rest, _top) = stack.pop() else #empty -> ([], (0, #eof));
+          slot = if i > u32_max() then u32_max() else i;
+          close' = close.set(matched_open, slot) else #outOfBounds -> [];
+          stack' = rest;
         };
       };
     };
