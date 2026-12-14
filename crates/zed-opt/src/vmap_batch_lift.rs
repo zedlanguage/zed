@@ -18,6 +18,8 @@
 //! dimension is invariant across steps and the gradient dimension is
 //! `objective / parameter`.
 
+#![forbid(unsafe_code)]
+
 mod kernel;
 
 pub use self::kernel::{
@@ -101,6 +103,9 @@ pub fn plan_batch_lifts(
     let thetas = view.thetas();
     let mut plans = Vec::new();
     for &(inner, ibody) in &thetas {
+        if view.in_cryptosafe(ibody) {
+            continue;
+        }
         let Some((outer, obody)) = enclosing_theta(&view, inner) else {
             continue;
         };
@@ -258,7 +263,10 @@ pub fn plan_scan_checkpoints(
     let view = MlView::new(module);
     let mut plans = Vec::new();
     for site in &module.ad_sites {
-        if !matches!(site.kind, ZirAdKind::Vjp | ZirAdKind::Grad) {
+        if !matches!(site.kind, ZirAdKind::Vjp | ZirAdKind::Grad)
+            || module.is_cryptosafe_func(site.func)
+            || module.is_cryptosafe_func(site.primal_func)
+        {
             continue;
         }
         let Some(body) = module.funcs.get(site.primal_func).map(|f| f.body) else {

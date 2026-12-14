@@ -16,8 +16,8 @@ use zed_zir::{
 };
 
 use crate::theta_iv_eval::{
-    eval_prim_interval, extract_asc_step, find_upper_bound, fits_i64, is_nonneg_shrinking,
-    update_bound,
+    NonNegShrinkKind, eval_prim_interval, extract_asc_step, find_upper_bound, fits_i64,
+    nonneg_shrink_kind, update_bound,
 };
 use crate::wave_o8_util::{
     compute_region_preorder_and_crypto, domain_i128_bounds_of, domain_singleton,
@@ -288,12 +288,16 @@ fn refine_theta(
                 continue;
             }
         }
-        if ilo >= 0 && is_nonneg_shrinking(module, pvid, next_v, cont_cond, bounds) {
+        if ilo >= 0
+            && let Some(kind) = nonneg_shrink_kind(module, pvid, next_v, cont_cond, bounds)
+        {
             if update_bound(bounds, pvid, (0, ihi)) {
                 report.ivs_refined += 1;
                 changed = true;
             }
-            if let Some(&out_v) = outputs.get(slot) {
+            if kind == NonNegShrinkKind::AlwaysNonNeg
+                && let Some(&out_v) = outputs.get(slot)
+            {
                 changed |= update_bound(bounds, out_v, (0, ihi));
             }
         }

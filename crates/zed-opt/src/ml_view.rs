@@ -7,6 +7,8 @@
 //! variables, loop-carried accumulators, loop-result provenance) in `O(1)` or
 //! `O(depth)` time.
 
+#![forbid(unsafe_code)]
+
 use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 /// One loop-carried accumulator recognized in a `Theta` body.
@@ -116,6 +118,16 @@ impl<'m> MlView<'m> {
     /// `true` iff `v` is defined strictly outside `body` (loop invariant w.r.t. it).
     pub(crate) fn invariant(&self, v: ValueId, body: RegionId) -> bool {
         self.region_of(v).is_some_and(|r| !self.inside(r, body))
+    }
+
+    /// `true` iff `region` belongs to any `@cryptosafe` function body.
+    pub(crate) fn in_cryptosafe(&self, region: RegionId) -> bool {
+        self.m.cryptosafe_funcs.iter().any(|&fid| {
+            self.m
+                .funcs
+                .get(fid)
+                .is_some_and(|f| self.inside(region, f.body))
+        })
     }
 
     /// Number of `Theta` nodes strictly enclosing `node`.

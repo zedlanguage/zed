@@ -14,7 +14,10 @@ import verify.law_replay.prim_eq.{prim_op_eq};
 
 import zir.arr.{OptInt, fill_opt_ints, get_int, set_opt_int};
 
+import span.types.{span_synthetic};
+
 import zir.ir.{
+  FuncDef,
   Node,
   Region,
   ValueDef,
@@ -373,3 +376,22 @@ ml_view_read(v: MlView, vid: ValueId) -> #none | #some((ValueId, ValueId)) = mat
     },
   },
 };
+
+/// `true` iff [region] belongs to any `@cryptosafe` function body (`MlView::in_cryptosafe`).
+///
+/// ## Params
+/// - [v]: Indexed [MlView].
+/// - [region]: Candidate region.
+///
+/// ## Returns
+/// `true` when [region] is inside a `@cryptosafe` function.
+ml_view_in_cryptosafe(v: MlView, region: RegionId) -> bool = loop i {
+  initial .hit = false;
+  while i < v.m.cryptosafe_funcs.len && !hit;
+  fid = get_int(v.m.cryptosafe_funcs, i, -1);
+  hit' = if fid >= 0 && fid < v.m.funcs.len {
+    fd = v.m.funcs[fid]
+      else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    ml_view_inside(v, region, fd.body)
+  } else { false };
+}.hit;

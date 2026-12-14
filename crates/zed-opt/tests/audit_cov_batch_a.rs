@@ -225,8 +225,11 @@ fn subdag_ac_tree_and_mixed_region_extraction() {
         .emit_prim(rid, PrimOp::Add, &[ps[2], s1], int_f(), sp())
         .expect("s3");
     let tup_f = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]));
+    let (_, s4) = b
+        .emit_prim(rid, PrimOp::Add, &[s2, ps[0]], int_f(), sp())
+        .expect("s4");
     let (_, tup) = b
-        .emit_prim(rid, PrimOp::TupleMake, &[s2, s3], tup_f, sp())
+        .emit_prim(rid, PrimOp::TupleMake, &[s4, s3], tup_f, sp())
         .expect("tup");
     let (tb, tps) = b
         .create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f())])

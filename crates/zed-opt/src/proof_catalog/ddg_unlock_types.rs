@@ -209,3 +209,25 @@ pub(super) fn is_theta_grounded_value(module: &ZirModule, value: ValueId) -> boo
         .get(vdef.region)
         .is_some_and(|reg| reg.kind == RegionKind::ThetaBody)
 }
+
+#[cfg(test)]
+mod ddg_unlock_unit_tests {
+    use super::*;
+    use zed_zir::{NodeId, RegionId, ValueDef};
+
+    #[test]
+    fn is_theta_grounded_value_handles_missing_value_and_node_ids() {
+        let mut module = ZirModule::new();
+        assert!(!is_theta_grounded_value(&module, ValueId(99_999)));
+
+        let vid = module.values.push(ValueDef {
+            name: None,
+            origin: ValueOrigin::NodeOutput {
+                node: NodeId(99_999),
+                index: 0,
+            },
+            region: RegionId(0),
+        });
+        assert!(!is_theta_grounded_value(&module, vid));
+    }
+}

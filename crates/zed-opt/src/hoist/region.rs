@@ -235,84 +235,95 @@ pub(super) fn region_dominates(
 /// Exhaustively classifies whether `kind` can emit a runtime failure atom or
 /// trap if executed speculatively (fail-closed allowlist of unconditionally
 /// total pure primitives; zero wildcard arms on [`PrimOp`]).
-pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
+const fn is_total_scalar_or_agg_prim(op: PrimOp) -> bool {
     use PrimOp as P;
+    matches!(
+        op,
+        P::Add
+            | P::Sub
+            | P::Mul
+            | P::Neg
+            | P::Abs
+            | P::Eq
+            | P::Ne
+            | P::Lt
+            | P::Le
+            | P::Gt
+            | P::Ge
+            | P::And
+            | P::Or
+            | P::Not
+            | P::Xor
+            | P::BitAnd
+            | P::BitOr
+            | P::BitXor
+            | P::BitNot
+            | P::TupleMake
+            | P::ArrayMake
+            | P::ArrayLen
+            | P::ArrayPush
+            | P::ArrayConcat
+            | P::AtomWrap(_)
+            | P::AtomIs(_)
+            | P::IsAnyAtom
+            | P::RecordMake
+            | P::CastToF64
+            | P::CastToF32
+            | P::CastFloatFormat
+            | P::CastToStr
+            | P::CastF32ToStr
+            | P::KeypathShow
+            | P::KeypathOrigin
+            | P::KeypathOriginShow
+            | P::KeypathShard
+            | P::TargetHasIntrinsic(_)
+    )
+}
+
+const fn is_total_coll_or_str_prim(op: PrimOp) -> bool {
+    use PrimOp as P;
+    matches!(
+        op,
+        P::MapMake
+            | P::MapSet
+            | P::MapRemove
+            | P::MapLen
+            | P::MapContains
+            | P::MapKeys
+            | P::MapValues
+            | P::MapImage
+            | P::SetMake
+            | P::SetInsert
+            | P::SetRemove
+            | P::SetContains
+            | P::SetLen
+            | P::SetUnion
+            | P::SetInter
+            | P::SetDiff
+            | P::BytesLen
+            | P::BytesConcat
+            | P::RangeMakeOpen
+            | P::RangeLen
+            | P::RangeContains
+            | P::SeqMake
+            | P::SeqConcat
+            | P::SeqOrderedValues
+            | P::StrLen
+            | P::StrByteLen
+            | P::StrBytes
+            | P::StrSlice
+            | P::StrCodepoints
+            | P::StrSplit
+            | P::StrLower
+            | P::StrUpper
+            | P::StrTrim
+    )
+}
+
+pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
     match kind {
         NodeKind::Const(_) => false,
-        NodeKind::Prim(op) => !matches!(
-            op,
-            P::Add
-                | P::Sub
-                | P::Mul
-                | P::Neg
-                | P::Abs
-                | P::Eq
-                | P::Ne
-                | P::Lt
-                | P::Le
-                | P::Gt
-                | P::Ge
-                | P::And
-                | P::Or
-                | P::Not
-                | P::Xor
-                | P::BitAnd
-                | P::BitOr
-                | P::BitXor
-                | P::BitNot
-                | P::TupleMake
-                | P::ArrayMake
-                | P::ArrayLen
-                | P::ArrayPush
-                | P::ArrayConcat
-                | P::AtomWrap(_)
-                | P::AtomIs(_)
-                | P::IsAnyAtom
-                | P::RecordMake
-                | P::MapMake
-                | P::MapSet
-                | P::MapRemove
-                | P::MapLen
-                | P::MapContains
-                | P::MapKeys
-                | P::MapValues
-                | P::MapImage
-                | P::SetMake
-                | P::SetInsert
-                | P::SetRemove
-                | P::SetContains
-                | P::SetLen
-                | P::SetUnion
-                | P::SetInter
-                | P::SetDiff
-                | P::BytesLen
-                | P::BytesConcat
-                | P::RangeMakeOpen
-                | P::RangeLen
-                | P::RangeContains
-                | P::SeqMake
-                | P::SeqConcat
-                | P::SeqOrderedValues
-                | P::StrLen
-                | P::StrByteLen
-                | P::StrBytes
-                | P::StrSlice
-                | P::StrCodepoints
-                | P::StrSplit
-                | P::StrLower
-                | P::StrUpper
-                | P::StrTrim
-                | P::CastToF64
-                | P::CastToF32
-                | P::CastFloatFormat
-                | P::CastToStr
-                | P::CastF32ToStr
-                | P::KeypathShow
-                | P::KeypathOrigin
-                | P::KeypathOriginShow
-                | P::KeypathShard
-                | P::TargetHasIntrinsic(_)
-        ),
+        NodeKind::Prim(op) => !(is_total_scalar_or_agg_prim(op) || is_total_coll_or_str_prim(op)),
         _ => true,
     }
 }

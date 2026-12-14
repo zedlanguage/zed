@@ -15,6 +15,8 @@
 //!
 //! The sweep is `O(V + E)` plus `O(C log C)` grouping over `C` consumers.
 
+#![forbid(unsafe_code)]
+
 mod kernel;
 
 pub use self::kernel::{
@@ -77,6 +79,9 @@ pub fn plan_reduce_fusion(
     let view = MlView::new(module);
     let mut groups: Vec<(ValueId, NodeId)> = Vec::new();
     for (theta, body) in view.thetas() {
+        if view.in_cryptosafe(body) {
+            continue;
+        }
         for buf in indexed_buffers(&view, body) {
             groups.push((buf, theta));
         }

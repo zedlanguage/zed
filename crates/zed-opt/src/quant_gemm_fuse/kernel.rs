@@ -3,6 +3,8 @@
 //! reference (full dequantization into an `O(rows * cols)` buffer followed by
 //! a scalar matrix-vector product).
 
+#![forbid(unsafe_code)]
+
 use zed_zir::ml_kernel::{QuantKernelPlan, ReductionOrder};
 
 use crate::fold_plan_exec::reduce_canonical_tree;
@@ -120,7 +122,7 @@ fn fused_row(plan: &QuantKernelPlan, op: &QuantOperand<'_>, x: &[f64], r: usize)
         block,
         lanes,
     };
-    let blocks = op.cols / block;
+    let blocks = op.cols.div_ceil(block);
     match plan.order {
         ReductionOrder::SequentialLeftToRight => {
             (0..blocks).fold(0.0, |acc, b| block_accumulate(plan, op, x, tile, b, acc))
@@ -156,16 +158,24 @@ fn block_accumulate(
     b: usize,
     init: f64,
 ) -> f64 {
-    let start = t.base + b * t.block;
-    let s = op.scale(plan, start);
+    let block_col = b * t.block;
+    let block_len = op.cols.saturating_sub(block_col).min(t.block);
+    let start = t.base + block_col;
+    let sb = plan.super_block as usize;
+    let hoisted = (plan.block == 0
+        || (t.base.is_multiple_of(t.block)
+            && (sb == 0 || (t.base.is_multiple_of(sb) && sb.is_multiple_of(t.block)))))
+    .then(|| op.scale(plan, start));
     let mut acc = init;
     let mut reg = [0.0f64; MAX_LANES];
-    for tile in (0..t.block).step_by(t.lanes) {
-        for (l, slot) in reg.iter_mut().take(t.lanes).enumerate() {
+    for tile in (0..block_len).step_by(t.lanes) {
+        let step = t.lanes.min(block_len - tile);
+        for (l, slot) in reg.iter_mut().take(step).enumerate() {
             *slot = op.decode(plan, start + tile + l);
         }
-        for (l, d) in reg.iter().take(t.lanes).enumerate() {
-            let xv = x.get(b * t.block + tile + l).copied().unwrap_or(0.0);
+        for (l, d) in reg.iter().take(step).enumerate() {
+            let s = hoisted.unwrap_or_else(|| op.scale(plan, start + tile + l));
+            let xv = x.get(block_col + tile + l).copied().unwrap_or(0.0);
             acc += s * d * xv;
         }
     }

@@ -79,23 +79,30 @@ local struct Tile { base: int, block: int, lanes: int }
 /// Accumulates scale block [b] onto [init] in exact source order (`acc = acc + s * d * x`), hoisting the
 /// block scale once and unpacking `lanes` codes per register tile.
 local block_accumulate(plan: QuantKernelPlan, op: QuantOperand, x: [f64], t: Tile, b: int, init: f64) -> f64 {
-  start = t.base + b * t.block;
-  s = operand_scale(op, plan, start);
+  block_col = b * t.block;
+  block_len = min(t.block, max(0, op.cols - block_col));
+  start = t.base + block_col;
+  sb = plan.super_block;
+  aligned = plan.block <= 0
+    || t.base mod t.block == 0 && (sb <= 0 || t.base mod sb == 0 && sb mod t.block == 0);
+  s_hoisted = if aligned then operand_scale(op, plan, start) else 0.0;
   loop {
     initial tile = 0;
     initial .acc = init;
     initial reg = fill_f64s(MAX_LANES, 0.0);
-    while tile < t.block;
+    while tile < block_len;
+    step = min(t.lanes, block_len - tile);
     reg_filled = loop l {
       initial .r = reg;
-      while l < t.lanes;
+      while l < step;
       r' = set_f64(r, l, operand_decode(op, plan, start + tile + l));
     }.r;
     next_acc = loop l {
       initial .a = acc;
-      while l < t.lanes;
+      while l < step;
+      s = if aligned then s_hoisted else operand_scale(op, plan, start + tile + l);
       d = get_f64(reg_filled, l, 0.0);
-      xv = get_f64(x, b * t.block + tile + l, 0.0);
+      xv = get_f64(x, block_col + tile + l, 0.0);
       a' = a + s * d * xv;
     }.a;
     reg' = reg_filled;
@@ -109,7 +116,7 @@ local fused_row(plan: QuantKernelPlan, op: QuantOperand, x: [f64], r: int) -> f6
   lanes = max(1, min(MAX_LANES, plan.lanes));
   block = max(1, if plan.block <= 0 then lanes else plan.block);
   t = Tile(base: r * op.cols, block:, lanes:);
-  blocks = op.cols div block;
+  blocks = if op.cols <= 0 then 0 else (op.cols + block - 1) div block;
   match plan.order {
     #sequentialLeftToRight -> loop b {
       initial .acc = 0.0;

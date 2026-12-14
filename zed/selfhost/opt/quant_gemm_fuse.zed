@@ -13,6 +13,7 @@ import opt.ml_view.{
   MlView,
   ml_view_binary,
   ml_view_const_int,
+  ml_view_in_cryptosafe,
   ml_view_invariant,
   ml_view_new,
   ml_view_prim,
@@ -311,7 +312,7 @@ plan_quant_kernels(module: ZirModule, config: QuantFuseConfig) -> #ok(QuantFuseR
       initial .digests: [Digest] = [];
       while i < thetas.len;
       (theta, body) = thetas[i] else #outOfBounds -> (-1, -1);
-      accs = ml_view_accumulators(view, body);
+      accs: [AccSlot] = if ml_view_in_cryptosafe(view, body) then [] else ml_view_accumulators(view, body);
       inner = loop j {
         initial .ks = kernels;
         initial .ds = digests;

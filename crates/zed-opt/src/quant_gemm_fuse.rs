@@ -16,6 +16,8 @@
 //! Analysis is a single `O(V + E)` sweep (each accumulator update inspects a
 //! bounded `<= 8`-leaf product tree).
 
+#![forbid(unsafe_code)]
+
 mod bound;
 mod kernel;
 
@@ -90,6 +92,9 @@ pub fn plan_quant_kernels(
     let view = MlView::new(module);
     let mut kernels = Vec::new();
     for (theta, body) in view.thetas() {
+        if view.in_cryptosafe(body) {
+            continue;
+        }
         for acc in view.accumulators(body) {
             let Some(plan) = recognize(&view, theta, body, acc.acc, acc.next, config) else {
                 continue;
