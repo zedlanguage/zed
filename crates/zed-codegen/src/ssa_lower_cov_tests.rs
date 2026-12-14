@@ -292,3 +292,158 @@ fn lower_node_edge_paths_dead_hole_oob_load_param_and_missing_ids() -> Res<()> {
     assert!(run_mod(Ctx(&z, &rc, &opt, atoms))?.funcs.get(fid).is_some());
     Ok(())
 }
+
+fn add_select_arm(
+    b: &mut ModuleBuilder,
+    op: PrimOp,
+    lhs: ValueId,
+    rhs: ValueId,
+    fact: &EdgeFact,
+    sp: Span,
+) -> Res<RegionId> {
+    let (r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, v) = b.emit_prim(r, op, &[lhs, rhs], fact.clone(), sp)?;
+    b.set_region_results(r, &[v])?;
+    Ok(r)
+}
+
+#[test]
+fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
+    let (mut int, sp) = (Interner::new(), Span::synthetic());
+    let (a_ok, a_no) = (int.intern("ok"), int.intern("no"));
+    let atoms = AtomTable::from_interner(&mut int);
+    let bf = EdgeFact::typed(ZirType::Bool);
+    let f64_f = EdgeFact::typed(ZirType::F64);
+    let f32_f = EdgeFact::typed(ZirType::F32);
+    let atom_f = EdgeFact::typed(ZirType::Atom(None));
+    let small_i = EdgeFact::from_domain(
+        ZirType::Int,
+        DomainSummary::from_int_interval(IntInterval::bounded(Int::from(0), Int::from(15))),
+    );
+    let p = ParamSpec::new;
+    let mut b = ModuleBuilder::new();
+    let p_s = [
+        p(bf.clone()),
+        p(f64_f.clone()),
+        p(f32_f.clone()),
+        p(small_i.clone()),
+    ];
+    let (fid, r, ps) = b.begin_function(int.intern("sel_edges"), &p_s, true, sp)?;
+    b.set_entry(fid);
+    let c2 = c_int(&mut b, r, 2, sp)?;
+    let (f64_f0, f64_f1) = (
+        add_select_arm(&mut b, PrimOp::Add, ps[1], ps[1], &f64_f, sp)?,
+        add_select_arm(&mut b, PrimOp::Sub, ps[1], ps[1], &f64_f, sp)?,
+    );
+    let _ = b.emit_gamma(
+        r,
+        ps[0],
+        &[],
+        &[f64_f0, f64_f1],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    let (f32_f0, f32_f1) = (
+        add_select_arm(&mut b, PrimOp::Add, ps[2], ps[2], &f32_f, sp)?,
+        add_select_arm(&mut b, PrimOp::Mul, ps[2], ps[2], &f32_f, sp)?,
+    );
+    let _ = b.emit_gamma(
+        r,
+        ps[0],
+        &[],
+        &[f32_f0, f32_f1],
+        std::slice::from_ref(&f32_f),
+        sp,
+    )?;
+    let (b0, b1) = (
+        add_select_arm(&mut b, PrimOp::And, ps[0], ps[0], &bf, sp)?,
+        add_select_arm(&mut b, PrimOp::Or, ps[0], ps[0], &bf, sp)?,
+    );
+    let _ = b.emit_gamma(r, ps[0], &[], &[b0, b1], std::slice::from_ref(&bf), sp)?;
+    let (at0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, av0) = b.emit_const(at0, ConstVal::Atom(a_ok), atom_f.clone(), sp)?;
+    b.set_region_results(at0, &[av0])?;
+    let (at1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, av1) = b.emit_const(at1, ConstVal::Atom(a_no), atom_f.clone(), sp)?;
+    b.set_region_results(at1, &[av1])?;
+    let _ = b.emit_gamma(
+        r,
+        ps[0],
+        &[],
+        &[at0, at1],
+        std::slice::from_ref(&atom_f),
+        sp,
+    )?;
+    let (sh0, sh1) = (
+        add_select_arm(&mut b, PrimOp::Shr, ps[3], c2, &small_i, sp)?,
+        add_select_arm(&mut b, PrimOp::Shl, ps[3], c2, &i64_f(), sp)?,
+    );
+    let (_, sh_out) = b.emit_gamma(r, ps[0], &[], &[sh0, sh1], &[i64_f()], sp)?;
+    let (dv0, dv1) = (
+        add_select_arm(&mut b, PrimOp::Div, ps[3], c2, &i64_f(), sp)?,
+        add_select_arm(&mut b, PrimOp::BitXor, ps[3], c2, &i64_f(), sp)?,
+    );
+    let (_, dv_out) = b.emit_gamma(r, ps[0], &[], &[dv0, dv1], &[i64_f()], sp)?;
+    let (_, sum) = b.emit_prim(r, PrimOp::Add, &[sh_out[0], dv_out[0]], i64_f(), sp)?;
+    b.set_region_results(r, &[sum])?;
+    let z = b.finish();
+    let rc = plan_module_rc(&z)?;
+    let opt = analyze_module_opts(&z, &rc, true);
+    assert!(run_mod(Ctx(&z, &rc, &opt, atoms))?.funcs.get(fid).is_some());
+    Ok(())
+}
+
+#[test]
+fn range_opt_covers_gamma_and_or_nonpure_and_non_bool_fallback_guards() -> Res<()> {
+    let (mut int, sp) = (Interner::new(), Span::synthetic());
+    let atoms = AtomTable::from_interner(&mut int);
+    let bf = EdgeFact::typed(ZirType::Bool);
+    let mut b = ModuleBuilder::new();
+    let (fid, r, ps) = b.begin_function(
+        int.intern("rng_edges"),
+        &[ParamSpec::new(i64_f())],
+        true,
+        sp,
+    )?;
+    b.set_entry(fid);
+    let c0 = c_int(&mut b, r, 0, sp)?;
+    let c10 = c_int(&mut b, r, 10, sp)?;
+    let (_, ge0) = b.emit_prim(r, PrimOp::Ge, &[ps[0], c0], bf.clone(), sp)?;
+    let (_, lt0) = b.emit_prim(r, PrimOp::Lt, &[ps[0], c0], bf.clone(), sp)?;
+    let (rf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, cf) = b.emit_const(rf, ConstVal::Bool(false), bf.clone(), sp)?;
+    b.set_region_results(rf, &[cf])?;
+    let (rt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, le10) = b.emit_prim(rt, PrimOp::Le, &[ps[0], c10], bf.clone(), sp)?;
+    b.set_region_results(rt, &[le10])?;
+    let (_, g_and) = b.emit_gamma(r, ge0, &[], &[rf, rt], std::slice::from_ref(&bf), sp)?;
+    let (ot, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, ct) = b.emit_const(ot, ConstVal::Bool(true), bf.clone(), sp)?;
+    b.set_region_results(ot, &[ct])?;
+    let (of, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, gt10) = b.emit_prim(of, PrimOp::Gt, &[ps[0], c10], bf.clone(), sp)?;
+    b.set_region_results(of, &[gt10])?;
+    let (_, g_or) = b.emit_gamma(r, lt0, &[], &[of, ot], std::slice::from_ref(&bf), sp)?;
+    let (nf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, nt_c) = b.emit_const(nf, ConstVal::Bool(true), bf.clone(), sp)?;
+    b.set_region_results(nf, &[nt_c])?;
+    let (nt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, nf_c) = b.emit_const(nt, ConstVal::Bool(false), bf.clone(), sp)?;
+    b.set_region_results(nt, &[nf_c])?;
+    let _ = b.emit_gamma(r, ge0, &[], &[nf, nt], std::slice::from_ref(&bf), sp)?;
+    let (imp0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, imp_add) = b.emit_prim(imp0, PrimOp::Add, &[ps[0], c10], i64_f(), sp)?;
+    let (_, imp_cmp) = b.emit_prim(imp0, PrimOp::Gt, &[imp_add, c0], bf.clone(), sp)?;
+    b.set_region_results(imp0, &[imp_cmp])?;
+    let (imp1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, imp_f) = b.emit_const(imp1, ConstVal::Bool(false), bf.clone(), sp)?;
+    b.set_region_results(imp1, &[imp_f])?;
+    let _ = b.emit_gamma(r, ge0, &[], &[imp1, imp0], std::slice::from_ref(&bf), sp)?;
+    let (_, res) = b.emit_prim(r, PrimOp::Or, &[g_and[0], g_or[0]], bf, sp)?;
+    b.set_region_results(r, &[res])?;
+    let z = b.finish();
+    let rc = plan_module_rc(&z)?;
+    let opt = analyze_module_opts(&z, &rc, true);
+    assert!(run_mod(Ctx(&z, &rc, &opt, atoms))?.funcs.get(fid).is_some());
+    Ok(())
+}
