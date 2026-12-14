@@ -11,7 +11,7 @@ import agent_review.interval_probe.{IntervalAtom, apply_interval_atom, default_i
 
 import doc_cover.cover_mutate.{mutant_suppression_hash};
 
-import doc_cover.test_shrink.{prop_gen_int, prop_rng_new, shrink_int_to_min};
+import doc_cover.test_shrink.{prop_gen_int, prop_rng_new, shrink_int_to_min, shrink_list_sum_gt};
 
 import doc_cover.verdict_cache.{compute_alpha_zir_hash};
 
@@ -162,4 +162,19 @@ test_audit_hash_mix_and_rpc_hex8_i64_min() -> bool {
     && m1.merged_digest != m2.merged_digest
     && rpc_hex8(i64_min) == "00000000"
     && rpc_hex8(255) == "000000ff"
+}
+
+/// Audit 11: Prelude `midpoint`, `gcd`, `int_to_dec`, and `bin_zigzag_decode` handle extreme `i64` bounds.
+test_audit_prelude_extreme_i64_bounds() -> bool {
+  i64_min = -9223372036854775807 - 1;
+  i64_max = 9223372036854775807;
+  ok_mid = midpoint(i64_max, i64_max) == i64_max
+    && midpoint(i64_min, i64_min) == i64_min
+    && midpoint(5000000000000000000, 5000000000000000000) == 5000000000000000000
+    && midpoint(-1, 0) == -1;
+  ok_gcd = gcd(6, i64_min) == 2 && gcd(i64_min, 6) == 2 && gcd(12, 18) == 6;
+  ok_dec = int_to_dec(i64_min) == "-9223372036854775808" && int_to_dec(0) == "0";
+  ok_zz = bin_zigzag_decode(i64_max) == -4611686018427387904 && bin_zigzag_decode(1) == -1;
+  sh = shrink_list_sum_gt([1, 2, 10, 3, 4], 9);
+  ok_mid && ok_gcd && ok_dec && ok_zz && sh.failed && sh.minimal == [10]
 }
