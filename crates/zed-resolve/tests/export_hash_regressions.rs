@@ -149,7 +149,7 @@ fn effect_only_foreign_annotations_skip_ungrantable_capability_demands() {
     assert!(p2.errors.is_empty(), "{:?}", p2.errors);
     let neg_caps: Vec<Capability> = scan_unit_direct_capabilities(&p2.arena, &p2.top_decls, &it2)
         .into_iter()
-        .map(|u| u.capability)
+        .map(|(_, u)| u.capability)
         .collect();
     assert_eq!(
         neg_caps,
