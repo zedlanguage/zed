@@ -154,7 +154,6 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
     let rep_eq = apply_fold_plans(&mut m_eq, Determinism::BitIdentical).expect("eq");
     assert_eq!(rep_eq.rewritten_thetas, 1);
 
-    // 3. F64 carrier (rejected at L226), bad cont `Le` (rejected at L383).
     let (mut m_f64, _, _, _) =
         build_theta_module(ZirType::F64, PrimOp::Add, 0, false, false, false);
     assert_eq!(
@@ -171,7 +170,6 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
         0
     );
 
-    // 4. Region-param predicate (L417) and 3-branch Gamma (L423).
     let (m_rp, b_rp, len_rp, str_vid) =
         build_theta_module(ZirType::Int, PrimOp::Add, 2, false, false, false);
     let idx_rp = ModuleIndex::build(&m_rp);
@@ -181,7 +179,6 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
     let idx_3b = ModuleIndex::build(&m_3b);
     assert!(!theta_region_guards_non_empty(&m_3b, &idx_3b, b_3b, len_3b));
 
-    // 5. Direct edge helpers: value_defined_in_region(OOB), const_i64(non-int), infer_par_fold_carrier, fact_or_unknown.
     assert!(!value_defined_in_region(&m_rp, ValueId(99_999), b_rp));
     assert_eq!(fact_or_unknown(&m_rp, ValueId(99_999)).ty, ZirType::Unknown);
     assert_eq!(
@@ -222,7 +219,6 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
     assert_eq!(const_i64(&mg, &idx_g, c_bool), None);
     assert_eq!(infer_par_fold_carrier(&mg, ps[0], ps[1]), None);
 
-    // 6. Direct rejection paths in `try_rewrite_theta_to_par_fold`, `match_array_reduce_theta`, and `match_lt_array_len`.
     let min_plan = FoldPlan::new(
         MonoidOp::Min,
         FoldCarrier::Int,
@@ -256,7 +252,6 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
         Determinism::BitIdentical,
     )
     .expect("add plan");
-    // Non-Theta node -> L296 None; missing node -> L294 None.
     let fake_ef_non_theta = ExtractedFold {
         theta: NodeId(0),
         slot: 0,
@@ -276,8 +271,6 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
     };
     assert!(match_array_reduce_theta(&m_rp, &idx_rp, &fake_ef_oob).is_none());
 
-    // Build malformed Theta modules hitting update-arity (L337), region-param elem (L339),
-    // 1-arg elem producer (L342), non-ArrayGet elem (L357), and match_lt_array_len (L371, L373, L381, L383).
     for variant in 0u8..5 {
         let mut bi = Interner::new();
         let mut bb = ModuleBuilder::new();
@@ -364,19 +357,12 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
             digest: z_dig,
         };
         assert!(match_array_reduce_theta(&mm, &ii, &ef).is_none());
-        // Also directly hit match_lt_array_len with region-param cont (L371) & 1-arg cont (L373).
         assert!(match_lt_array_len(&mm, &ii, tb, p_id[1], next_i, p_id[0]).is_none());
         if variant == 0 {
             assert!(match_lt_array_len(&mm, &ii, tb, next_a, next_i, p_id[0]).is_none());
         }
     }
 
-    // 7. Extra targeted region closures for `fold_plan_lower.rs`:
-    //    - L155 (`ParFold` combiner opcode out of range, `op = 99`),
-    //    - L231 (`prim_op_of(MonoidOp::Add, FoldCarrier::Bool) -> None` with `init_is_identity = false`),
-    //    - L303 (Theta pointing to missing `RegionId(999)`),
-    //    - L334 (`ef.update = NodeId(99_999)` missing inputs),
-    //    - L419 (3-branch Gamma in parent region guarding theta -> `brs.len() != 2`).
     {
         let mut bi = Interner::new();
         let mut bb = ModuleBuilder::new();
@@ -407,7 +393,6 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
         let mut bad_m = bb.finish();
         assert!(apply_fold_plans(&mut bad_m, Determinism::BitIdentical).is_err());
     }
-    // L231 (`prim_op_of` None when `init_is_identity = false` + incompatible op/carrier):
     let mut bad_prim_plan = FoldPlan::new(
         MonoidOp::And,
         FoldCarrier::Bool,
@@ -433,7 +418,6 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
         &mut batch_bp,
         &fake_ef_bad_prim
     ));
-    // L303 (missing theta body RegionId(999)) + L334 (missing ef.update NodeId(99_999)) + L419 (3-branch Gamma).
     {
         let mut bi = Interner::new();
         let mut bb = ModuleBuilder::new();
@@ -492,9 +476,7 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
         bb.set_entry(f_id);
         let mut gm = bb.finish();
         let gi = ModuleIndex::build(&gm);
-        // L419: 3-branch Gamma returns false in `theta_region_guards_non_empty`!
         assert!(!theta_region_guards_non_empty(&gm, &gi, b1, len_v));
-        // L334: `ef.update = NodeId(99_999)` returns None in `match_array_reduce_theta`!
         let ef_bad_upd = ExtractedFold {
             theta: th_nid,
             slot: 0,
@@ -504,7 +486,6 @@ fn fold_plan_lower_guard_theta_and_carrier_edges() {
             digest: z_dig,
         };
         assert!(match_array_reduce_theta(&gm, &gi, &ef_bad_upd).is_none());
-        // L303: mutate theta body to missing `RegionId(999)` -> returns None!
         if let Some(tn) = gm.nodes.get_mut(th_nid) {
             tn.kind = NodeKind::Theta {
                 body: zed_zir::RegionId(999),

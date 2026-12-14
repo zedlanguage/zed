@@ -181,9 +181,9 @@ fn lift_single_value(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "node lifting carries module, root/current regions, assumptions, memo map, arena, and math catalog"
+    reason = "node lifting threads module, regions, assumptions, memo map, arena, and math catalog"
 )]
-fn lift_node(
+pub(super) fn lift_node(
     module: &ZirModule,
     root_region: RegionId,
     region: RegionId,
@@ -442,33 +442,16 @@ fn lift_gamma_branch(
             continue;
         }
         if ready {
-            let sym = match module.values.get(vid).map(|v| v.origin) {
-                Some(ValueOrigin::RegionParam { region: pr, index }) if pr == outer_region => {
-                    let carrier = assumptions
-                        .get(index)
-                        .map_or(SymCarrier::Bool, |s| s.carrier);
-                    arena.var(index, carrier)
-                }
-                Some(ValueOrigin::NodeOutput { node, .. }) => {
-                    let node_reg = module.nodes.get(node).map_or(branch_rid, |n| n.region);
-                    lift_node(
-                        module,
-                        outer_region,
-                        node_reg,
-                        node,
-                        assumptions,
-                        &local_lifted,
-                        arena,
-                        math,
-                    )?
-                }
-                _ => {
-                    return Err(SymRefusal::UnsupportedZirRegion {
-                        region: branch_rid,
-                        reason: "unsupported value in boolean gamma branch",
-                    });
-                }
-            };
+            let sym = super::zir_lower::lift_gamma_val(
+                module,
+                outer_region,
+                branch_rid,
+                vid,
+                assumptions,
+                &local_lifted,
+                arena,
+                math,
+            )?;
             local_lifted.insert(vid, sym);
             continue;
         }

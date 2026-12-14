@@ -208,7 +208,7 @@ pub(crate) fn find_convergence_matches(
     let summary = ModuleSummary::build(module, interner);
     let mut matches = Vec::new();
     for (fid, fdef) in module.funcs.iter_enumerated() {
-        if is_already_canonical(module, &summary, fdef.body) {
+        if module.is_cryptosafe_func(fid) || is_already_canonical(module, &summary, fdef.body) {
             continue;
         }
         if let Some(m) = match_tail_rec_fixpoint(module, &summary, fid, fdef.body)

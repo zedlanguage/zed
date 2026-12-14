@@ -62,15 +62,7 @@ fn try_lookup_group_one(
     else {
         return;
     };
-    let key_float = module
-        .edge_fact(inputs[1])
-        .is_some_and(|f| type_may_contain_float(&f.ty))
-        || module.edge_fact(g_in[1]).is_some_and(|f| match &f.ty {
-            ZirType::Function { results, .. } => {
-                results.first().is_some_and(type_may_contain_float)
-            }
-            _ => false,
-        });
+    let key_float = group_key_may_be_float(module, inputs[1], g_in[1]);
     let eligible = !batch.is_dead(grp_nid)
         && !key_float
         && module
@@ -293,4 +285,16 @@ fn type_may_contain_float(ty: &ZirType) -> bool {
         }
     }
     false
+}
+
+fn group_key_may_be_float(module: &ZirModule, key: ValueId, lam: ValueId) -> bool {
+    module
+        .edge_fact(key)
+        .is_some_and(|f| type_may_contain_float(&f.ty))
+        || module.edge_fact(lam).is_some_and(|f| match &f.ty {
+            ZirType::Function { results, .. } => {
+                results.first().is_some_and(type_may_contain_float)
+            }
+            _ => false,
+        })
 }

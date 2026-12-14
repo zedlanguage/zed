@@ -192,27 +192,30 @@ impl CloneCtx<'_> {
                 fork_mode,
                 chunks,
                 schedule_idx,
-            } => {
-                let new_chunks = self.clone_branch_list(
-                    self.module
-                        .dag_schedule_chunks(chunks)
-                        .unwrap_or(&[])
-                        .to_vec(),
-                    RegionKind::DagChunk,
-                    val_map,
-                );
-                let new_idx = super::compact_plans::clone_dag_schedule_plan(
-                    self.module,
-                    schedule_idx,
-                    new_chunks,
-                );
-                NodeKind::DagSchedule {
-                    fork_mode,
-                    chunks: new_chunks,
-                    schedule_idx: new_idx,
-                }
-            }
+            } => self.clone_dag_schedule_kind(fork_mode, chunks, schedule_idx, val_map),
             other => other,
+        }
+    }
+
+    fn clone_dag_schedule_kind(
+        &mut self,
+        fork_mode: zed_zir::ForkMode,
+        chunks: IdSpan,
+        schedule_idx: u32,
+        val_map: &FxHashMap<ValueId, ValueId>,
+    ) -> NodeKind {
+        let old = self
+            .module
+            .dag_schedule_chunks(chunks)
+            .unwrap_or(&[])
+            .to_vec();
+        let new_chunks = self.clone_branch_list(old, RegionKind::DagChunk, val_map);
+        let new_idx =
+            super::compact_plans::clone_dag_schedule_plan(self.module, schedule_idx, new_chunks);
+        NodeKind::DagSchedule {
+            fork_mode,
+            chunks: new_chunks,
+            schedule_idx: new_idx,
         }
     }
 
@@ -328,7 +331,7 @@ pub(crate) fn inline_region_into(
 /// and returns mapped values for `query_vals`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "filtered region inliner needs batch, module, index, regions, anchor, param args, extra mappings, skip list, and query values"
+    reason = "filtered region inliner threads batch, module, index, regions, mappings, and skip list"
 )]
 pub(crate) fn inline_region_filtered(
     batch: &mut RewriteBatch,

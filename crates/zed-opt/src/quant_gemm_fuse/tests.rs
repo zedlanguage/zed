@@ -227,7 +227,6 @@ fn ml_view_edge_queries_are_total() {
         ),
         vec![lbody]
     );
-    // Corrupt/unvalidated handles must never panic inside `MlView`.
     let mut bad = ZirModule::new();
     let span = IdSpan { start: 99, len: 2 };
     let bad_node = |kind| Node {
@@ -280,8 +279,6 @@ fn ml_view_edge_queries_are_total() {
     assert!(!bv.inside(RegionId(99), r_bad));
     assert!(bv.free_uses(r_bad).is_empty());
 
-    // Valid-arena edge shapes: empty ElseHandle body, swapped `1 + p` induction, short `nexts`,
-    // out-of-range accumulator slot, Gamma with OOB branch, empty-input TupleGet, all-const RecordMake.
     let mut e = ZirModule::new();
     let empty_sp = IdSpan { start: 0, len: 0 };
     let r_empty = e.regions.push(Region {
@@ -469,7 +466,6 @@ fn ml_view_edge_queries_are_total() {
     assert!(ev.loop_of(v_g_oob).is_none() && ev.loop_of(v_tg_empty).is_none());
     assert!(ev.loop_of(v_rm_const).is_none() && ev.accumulators(RegionId(99_999)).is_empty());
     assert!(ev.loop_of(v_p).is_none() && ev.free_uses(RegionId(99_999)).is_empty());
-    // Cover split_mul + strip_offset (both non-invariant) + code_codec BitAnd non-const.
     let mut bmul = ModuleBuilder::new();
     let ifact = EdgeFact::typed(ZirType::Int);
     let ps = [ParamSpec::new(ifact.clone()), ParamSpec::new(ifact.clone())];

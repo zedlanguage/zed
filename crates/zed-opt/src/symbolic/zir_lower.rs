@@ -9,7 +9,7 @@ use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, FuncId, JvpMathCatalog, JvpMathOp, ModuleBuilder, NodeId,
-    ParamSpec, PrimOp, RegionId, ValueId, ZirModule, ZirType,
+    ParamSpec, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 use super::arena::{SymArena, SymNode};
@@ -194,7 +194,7 @@ fn collect_var_carriers(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "ZIR node lowering threads builder, region, carrier, edge fact, params, memo table, math catalog, and span"
+    reason = "ZIR node lowering threads builder, region, carrier, fact, params, memo, catalog, and span"
 )]
 fn emit_sym_node(
     builder: &mut ModuleBuilder,
@@ -263,7 +263,7 @@ fn emit_sym_node(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "transcendental symbolic stub emission threads builder, region, node, operand, fact, tables, and span"
+    reason = "transcendental stub emission threads builder, region, node, operand, fact, tables, and span"
 )]
 fn emit_transcendental_node(
     builder: &mut ModuleBuilder,
@@ -433,5 +433,46 @@ const fn binary_prim_op(node: &SymNode, bit_mode: bool) -> PrimOp {
                 PrimOp::Xor
             }
         }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lifts one value inside a boolean Gamma branch"
+)]
+pub(super) fn lift_gamma_val(
+    module: &ZirModule,
+    outer_region: RegionId,
+    branch_rid: RegionId,
+    vid: ValueId,
+    assumptions: &mut BinderAssumptions,
+    local_lifted: &FastHashMap<ValueId, SymId>,
+    arena: &mut SymArena,
+    math: &JvpMathCatalog,
+) -> Result<SymId, SymRefusal> {
+    match module.values.get(vid).map(|v| v.origin) {
+        Some(ValueOrigin::RegionParam { region: pr, index }) if pr == outer_region => {
+            let carrier = assumptions
+                .get(index)
+                .map_or(SymCarrier::Bool, |s| s.carrier);
+            Ok(arena.var(index, carrier))
+        }
+        Some(ValueOrigin::NodeOutput { node, .. }) => {
+            let node_reg = module.nodes.get(node).map_or(branch_rid, |n| n.region);
+            super::zir::lift_node(
+                module,
+                outer_region,
+                node_reg,
+                node,
+                assumptions,
+                local_lifted,
+                arena,
+                math,
+            )
+        }
+        _ => Err(SymRefusal::UnsupportedZirRegion {
+            region: branch_rid,
+            reason: "unsupported value in boolean gamma branch",
+        }),
     }
 }

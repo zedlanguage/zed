@@ -1,0 +1,181 @@
+//! Low-level ZIR traversal and protection helpers for [opt.contify_scc].
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_analyze.rs
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.ir.{
+  ZirModule,
+  zir_else_arms,
+  zir_has_attached_plans,
+  zir_has_par_fork_plans,
+  zir_is_cryptosafe_func,
+  zir_is_memoized_func,
+  zir_node_inputs,
+  zir_region_pool_slice,
+};
+
+/// Returns `true` iff [xs] contains [target].
+int_list_contains(xs: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  found' = match xs[i] { #outOfBounds -> false, x -> x == target };
+}.found;
+
+/// Returns `true` iff [a] and [b] have equal lengths and identical `ValueId` elements.
+val_slices_eq(a: [ValueId], b: [ValueId]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    eq' = match a[i] { #outOfBounds -> false, va -> match b[i] { #outOfBounds -> false, vb -> va == vb } };
+  }.eq
+};
+
+/// Returns `true` when [m] carries attached plans, ranks, remaps, or tier metadata.
+has_blocking_tables(m: ZirModule) -> bool = zir_has_attached_plans(m)
+  || zir_has_par_fork_plans(m)
+  || m.ddg_ranks.len > 0
+  || m.keypaths.len > 0
+  || m.remaps.len > 0
+  || m.cpu_tiers.len > 0
+  || m.tier_variants.len > 0;
+
+/// Returns `true` when [fid] is `@cryptosafe`, memoized, intrinsic, FFI, linalg, or AD-tagged.
+is_protected_func(m: ZirModule, fid: FuncId) -> bool = if zir_is_cryptosafe_func(m, fid)
+  || zir_is_memoized_func(m, fid) { true } else {
+  lim = max(
+    max(m.intrinsics.len, m.c_exports.len),
+    max(m.foreign_imports.len, max(m.linalg_tags.len, m.ad_sites.len)),
+  );
+  loop i {
+    initial .f = false;
+    while i < lim && !f;
+    f' = match m.intrinsics[i] { #outOfBounds -> false, t -> t.func == fid }
+      || match m.c_exports[i] { #outOfBounds -> false, e -> e.func == fid }
+      || match m.foreign_imports[i] { #outOfBounds -> false, im -> im.func == fid }
+      || match m.linalg_tags[i] { #outOfBounds -> false, lt -> lt.func == fid }
+      || match m.ad_sites[i] { #outOfBounds -> false, ad -> ad.func == fid };
+  }.f
+};
+
+/// Appends every branch `RegionId` in [brs] onto [st].
+push_brs(m: ZirModule, brs: IdSpan, st: [RegionId]) -> [RegionId] = match zir_region_pool_slice(m, brs) {
+  #none -> st,
+  #some(bs) -> st.concat(bs),
+};
+
+/// Appends all direct child regions of [nid] in [m] onto [st].
+push_child_regs(m: ZirModule, nid: NodeId, st: [RegionId]) -> [RegionId] = match m.nodes[nid] {
+  #outOfBounds -> st,
+  nd -> match nd.kind {
+    #theta(b) -> st.push(b),
+    #lambda(b, _, _) -> st.push(b),
+    #gamma(brs) -> push_brs(m, brs, st),
+    #parBool(_, _, brs) -> push_brs(m, brs, st),
+    #parFork(_, _, _, brs) -> push_brs(m, brs, st),
+    #dagSchedule(_, brs, _) -> push_brs(m, brs, st),
+    #elseHandle(b, arms, def_arm) -> {
+      s1 = match def_arm { #none -> st.push(b), #some(d) -> st.push(b).push(d) };
+      match zir_else_arms(m, arms) {
+        #none -> s1,
+        #some(al) -> loop k {
+          initial .a = s1;
+          while k < al.len;
+          a' = match al[k] { #outOfBounds -> a, x -> a.push(x.handler) };
+        }.a,
+      }
+    },
+    _ -> st,
+  },
+};
+
+/// Collects all direct callees invoked from inside any `Lambda` body in [m].
+collect_lambda_called_funcs(m: ZirModule) -> [FuncId] {
+  init_stack = loop i {
+    initial .st: [(RegionId, bool)] = [];
+    while i < m.funcs.len;
+    st' = match m.funcs[i] { #outOfBounds -> st, f -> st.push((f.body, false)) };
+  }.st;
+  loop {
+    initial stack = init_stack;
+    initial .escaped: [FuncId] = [];
+    while stack.len > 0;
+    (stack', escaped') = match stack.pop() {
+      #empty -> (stack, escaped),
+      (rest, (rid, in_lam)) -> match m.regions[rid] {
+        #outOfBounds -> (rest, escaped),
+        reg -> {
+          inner = loop i {
+            initial .st = rest;
+            initial .esc = escaped;
+            while i < reg.nodes.len;
+            (st', esc') = match reg.nodes[i] {
+              #outOfBounds -> (st, esc),
+              nid -> match m.nodes[nid] {
+                #outOfBounds -> (st, esc),
+                nd -> match nd.kind {
+                  #lambda(body, _, _) -> (st.push((body, true)), esc),
+                  #apply(#direct(c)) -> if in_lam && !int_list_contains(esc, c) { (st, esc.push(c)) } else {
+                    (st, esc)
+                  },
+                  _ -> {
+                    cs = push_child_regs(m, nid, []);
+                    st2 = loop k {
+                      initial .a = st;
+                      while k < cs.len;
+                      a' = match cs[k] { #outOfBounds -> a, r -> a.push((r, in_lam)) };
+                    }.a;
+                    (st2, esc)
+                  },
+                },
+              },
+            };
+          };
+          (inner.st, inner.esc)
+        },
+      },
+    };
+  }.escaped
+}
+
+/// Returns `true` iff any `ValueId` in [vs] occurs in [targets].
+any_in(vs: [ValueId], targets: [ValueId]) -> bool = loop j {
+  initial .hit = false;
+  while j < vs.len && !hit;
+  hit' = match vs[j] { #outOfBounds -> false, v -> int_list_contains(targets, v) };
+}.hit;
+
+/// Returns `true` iff [root] or any descendant region/node uses a `ValueId` in [targets].
+node_or_children_use_any(m: ZirModule, root: NodeId, targets: [ValueId]) -> bool {
+  direct = match zir_node_inputs(m, root) { #none -> false, #some(ins) -> any_in(ins, targets) };
+  if direct { true } else {
+    loop {
+      initial st = push_child_regs(m, root, []);
+      initial .found = false;
+      while st.len > 0 && !found;
+      (st', found') = match st.pop() {
+        #empty -> (st, found),
+        (rest, rid) -> match m.regions[rid] {
+          #outOfBounds -> (rest, false),
+          reg -> if any_in(reg.results, targets) { (rest, true) } else {
+            inner = loop i {
+              initial .s = rest;
+              initial .hit = false;
+              while i < reg.nodes.len && !hit;
+              (s', hit') = match reg.nodes[i] {
+                #outOfBounds -> (s, false),
+                cn -> {
+                  used = match zir_node_inputs(m, cn) { #none -> false, #some(ins) -> any_in(ins, targets) };
+                  if used { (s, true) } else { (push_child_regs(m, cn, s), false) }
+                },
+              };
+            };
+            (inner.s, inner.hit)
+          },
+        },
+      };
+    }.found
+  }
+}

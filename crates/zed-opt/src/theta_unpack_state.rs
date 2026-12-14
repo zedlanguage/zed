@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::Id;
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_zir::{
@@ -83,8 +84,11 @@ pub fn unpack_theta_aggregate_state_validated(module: &mut ZirModule) -> ThetaUn
     let mut report = ThetaUnpackReport::default();
     for pass in 0..MAX_UNPACK_PASSES {
         let prev_unpacked = report.slots_unpacked;
-        let (preorder, _) = compute_region_preorder_and_crypto(module);
+        let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
         for &parent_rid in &preorder {
+            if in_crypto.get(parent_rid.index()).copied().unwrap_or(false) {
+                continue;
+            }
             let node_ids = module
                 .regions
                 .get(parent_rid)

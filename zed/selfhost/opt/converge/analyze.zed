@@ -50,7 +50,7 @@ import zir.arr.{get_bool, get_int};
 
 import zir.hash.util.{default_func_def, default_value_def};
 
-import zir.ir.{FuncDef, ValueDef, ZirModule};
+import zir.ir.{zir_is_cryptosafe_func, FuncDef, ValueDef, ZirModule};
 
 import zir.ir_ops.{ConstVal, ElseArm};
 
@@ -274,7 +274,7 @@ find_convergence_matches(module: ZirModule, interner: StringInterner) -> [Fixpoi
     initial .matches: [FixpointMatch] = [];
     while fid < module.funcs.len;
     fdef: FuncDef = module.funcs[fid] else #outOfBounds -> default_func_def();
-    if !is_already_canonical(module, summary, fdef.body) {
+    if !zir_is_cryptosafe_func(module, fid) && !is_already_canonical(module, summary, fdef.body) {
       m1 = match_tail_rec_fixpoint(module, summary, fid, fdef.body);
       m2 = if m1.found then m1 else match_loop_until_fixpoint(module, summary, fid, fdef.body);
       m3 = if m2.found then m2 else match_loop_break_fixpoint(module, summary, fid, fdef.body);
