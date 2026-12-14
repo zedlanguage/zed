@@ -8,7 +8,7 @@
 //! - 2-element [`ObjTag::Tuple`] objects allocated via [`RtHeap::alloc_tuple_pair_owned`]
 //!   carry [`TUPLE2_SLAB_FLAG`] in `RcHeader::flags` and recycle in `O(1)` onto the slab
 //!   freelist (including lock-free atomic worker returns via `atomic_tuple2_free`).
-//! - Dropping [`PairSlab`] deterministically frees every chunk (`live_objects() == 0` on
+//! - Dropping `PairSlab` deterministically frees every chunk (`live_objects() == 0` on
 //!   full teardown, zero OS memory leaks).
 
 use std::alloc::{Layout, alloc, dealloc};
@@ -26,7 +26,7 @@ pub const NICHED_PAIR_NODE_BYTES: usize = std::mem::size_of::<NichedPairNode>();
 /// Exact byte size of a slab-backed 2-element [`ObjTag::Tuple`] (`24 B` header + `32 B` payload).
 pub const TUPLE2_SLOT_BYTES: usize = HEADER_SIZE + 2 * std::mem::size_of::<Word>();
 
-/// Flag stored in [`RcHeader::flags`] marking a 2-element [`ObjTag::Tuple`] owned by [`PairSlab`].
+/// Flag stored in [`RcHeader::flags`] marking a 2-element [`ObjTag::Tuple`] owned by `PairSlab`.
 pub const TUPLE2_SLAB_FLAG: u16 = 0x8000;
 
 const NICHED_CHUNK_CAP: usize = 4096;
