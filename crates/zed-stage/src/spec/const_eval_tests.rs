@@ -259,7 +259,7 @@ c_un_mem = -1;
     );
     let e_bad_str = parsed
         .arena
-        .alloc_expr(Expr::String(interner.intern("\"\\q\"")), sp);
+        .alloc_expr(Expr::String(interner.intern("\\")), sp);
     let prelude = standard_prelude_with_collections(&mut interner);
     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
     let binders = crate::spec::mask::index_binders(&resolved);
