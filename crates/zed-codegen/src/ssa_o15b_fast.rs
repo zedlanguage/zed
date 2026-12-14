@@ -299,7 +299,7 @@ pub(crate) fn collect_borrowed_tuple_gets(
     }
     candidates
         .into_iter()
-        .filter(|(v, &(_, tup))| !bad.contains(v) && !tup_dropped_in_node(rc_plan, &regions, tup))
+        .filter(|(v, (_, tup))| !bad.contains(v) && !tup_dropped_in_node(rc_plan, &regions, *tup))
         .map(|(v, _)| v)
         .collect()
 }
