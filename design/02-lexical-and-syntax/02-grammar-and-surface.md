@@ -157,7 +157,7 @@ An expression annotation (`@timeout(d) fetch(u)`, `@approx(relErr: 1e-4) f(x)`, 
 
 ## 4. Type-Expression Precedence Ladder
 
-Type expressions follow their own precedence ladder (`syntax.peg:334-411`), tightest first:
+Type expressions follow their own precedence ladder (`syntax.peg:356-434`), tightest first:
 
 | Tier | PEG Rule | Forms | Assoc / Rules |
 |---:|---|---|---|

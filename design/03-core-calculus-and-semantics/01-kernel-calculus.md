@@ -177,7 +177,7 @@ specified below.
 | Recursive function / mutual / multi-D recurrence | `fix(∅, step, Definedness { key_var, domain })` | Graph-inclusion lattice over keypaths |
 | `m with store(...)` | `port` (`Lookup` / `Push`) | Fusion and erasure stop at store boundary |
 | `s.via(c)` / `c1.then(c2)` | Composed stream `fam`/`gen` over `port` base bytes (`::bytes`) | Preserves base byte offset provenance |
-| `e else #a -> d1, #b -> d2` | `else(e, [#a -> d1, #b -> d2])` | Single `else` clause with explicit atom patterns or atom wildcard `#_`; bare `else d` (`E_SYN_BARE_ELSE`) and chained `else` (`E_SYN_CHAINED_ELSE`) are illegal |
+| `e else #a -> d1, #b -> d2` | `else(e, [#a -> d1, #b -> d2])` | Single `else` clause with explicit atom patterns or atom wildcard `#_`; bare `else d` (`E_SYN_BARE_ELSE`) and chained `else` (`E_SYNTAX_CHAINED_ELSE`) are illegal |
 
 ---
 
