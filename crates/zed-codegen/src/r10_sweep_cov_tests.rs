@@ -22,7 +22,7 @@ use zed_zir::NodeKind::{Apply, Gamma, Theta};
 use zed_zir::RegionKind::{ElseBody, ElseHandler, GammaBranch, ThetaBody};
 use zed_zir::{
     ApplyTarget::Direct, ConstVal, DomainSummary, EdgeFact, ElseArm, FuncId, IdSpan, IntInterval,
-    ModuleBuilder, ModuleRcPlan, NodeId, ParamSpec, PrimOp, RegionId, ShareRoots, ValueId,
+    ModuleBuilder, ModuleRcPlan, NodeId, ParamSpec, PrimOp, RcOp, RegionId, ShareRoots, ValueId,
     ZirError, ZirModule, ZirType, plan_module_rc,
 };
 
@@ -275,5 +275,103 @@ fn ssa_ctrl_gamma_theta_apply_and_else_handle_edges() -> TestRes {
     chk(lower_obj(&m_es, &rc_es, false), "BoxAllocZeroed");
     let (m_et, rc_et) = build_else(&[t0], 4)?;
     lower_obj(&m_et, &rc_et, true)?;
+    Ok(())
+}
+
+fn build_record_mod(extra_fns: usize, cryptosafe: bool, with_range: bool) -> ModRc {
+    let (mut b, unk) = (ModuleBuilder::new(), EdgeFact::unknown());
+    let bf = EdgeFact::typed(ZirType::Bool);
+    let inf = bint(0, 100);
+    for i in 0..extra_fns {
+        let (_, dr, _) = b.begin_function(SymId(200 + i as u32), &[], true, SP)?;
+        let z = ci(&mut b, dr, i as i64, &inf)?;
+        b.set_region_results(dr, &[z])?;
+    }
+    let (fid, r, ps) = b.begin_function(
+        SymId(10),
+        &[ParamSpec::new(unk.clone()), ParamSpec::new(inf.clone())],
+        true,
+        SP,
+    )?;
+    b.set_entry(fid);
+    if with_range {
+        let _ = b.emit_prim(r, PrimOp::RangeContains, &[ps[0], ps[1]], bf, SP)?;
+    }
+    let c1 = ci(&mut b, r, 1, &inf)?;
+    let (_, got) = b.emit_prim(r, PrimOp::RecordGet(SymId(1)), &[ps[0]], unk.clone(), SP)?;
+    let (_, upd) = b.emit_prim(
+        r,
+        PrimOp::RecordWith(SymId(1)),
+        &[ps[0], c1],
+        unk.clone(),
+        SP,
+    )?;
+    let (_, tup) = b.emit_prim(r, PrimOp::TupleMake, &[got, upd], unk, SP)?;
+    b.set_region_results(r, &[tup])?;
+    let mut m = b.finish();
+    if cryptosafe {
+        m.cryptosafe_funcs.push(fid);
+    }
+    let rc = plan_module_rc(&m)?;
+    Ok((m, rc))
+}
+
+#[test]
+fn ssa_flat_mut_large_module_cryptosafe_and_range_ct_fallbacks() -> TestRes {
+    for (extra, ct, rng) in [(65, false, false), (0, true, false), (0, false, true)] {
+        let (m, rc) = build_record_mod(extra, ct, rng)?;
+        lower_obj(&m, &rc, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn match_plan_lhs_const_dup_or_tuple_scrut_and_restitute_edges() -> TestRes {
+    let (mut b, inf, unk) = (ModuleBuilder::new(), bint(0, 100), EdgeFact::unknown());
+    let bf = EdgeFact::typed(ZirType::Bool);
+    let (fid, root, ps) = b.begin_function(SymId(11), &[ParamSpec::new(unk.clone())], true, SP)?;
+    b.set_entry(fid);
+    let (_, t0) = b.emit_prim(root, PrimOp::TupleGet(0), &[ps[0]], inf.clone(), SP)?;
+    let c1 = ci(&mut b, root, 1, &bint(1, 1))?;
+    let (_, p1) = b.emit_prim(root, PrimOp::Eq, &[c1, t0], bf.clone(), SP)?;
+    let (_, p1_dup) = b.emit_prim(root, PrimOp::Or, &[p1, p1], bf.clone(), SP)?;
+    let (th1, _) = b.create_region(GammaBranch, &[])?;
+    let r1 = ci(&mut b, th1, 10, &inf)?;
+    b.set_region_results(th1, &[r1])?;
+    let (el1, _) = b.create_region(GammaBranch, &[])?;
+    let (_, t0b) = b.emit_prim(el1, PrimOp::TupleGet(0), &[ps[0]], inf.clone(), SP)?;
+    let c2 = ci(&mut b, el1, 2, &bint(2, 2))?;
+    let (_, p2) = b.emit_prim(el1, PrimOp::Eq, &[c2, t0b], bf.clone(), SP)?;
+    let (th2, _) = b.create_region(GammaBranch, &[])?;
+    let r2 = ci(&mut b, th2, 20, &inf)?;
+    b.set_region_results(th2, &[r2])?;
+    let (el2, _) = b.create_region(GammaBranch, &[])?;
+    let (_, cb) = b.emit_const(el2, ConstVal::Bool(true), bf.clone(), SP)?;
+    let (_, pb) = b.emit_prim(el2, PrimOp::Eq, &[ps[0], cb], bf, SP)?;
+    let (th3, _) = b.create_region(GammaBranch, &[])?;
+    let r3 = ci(&mut b, th3, 30, &inf)?;
+    b.set_region_results(th3, &[r3])?;
+    let (el3, _) = b.create_region(GammaBranch, &[])?;
+    let r4 = ci(&mut b, el3, 40, &inf)?;
+    b.set_region_results(el3, &[r4])?;
+    let (_, g3) = b.emit_gamma(el2, pb, &[], &[el3, th3], from_ref(&inf), SP)?;
+    b.set_region_results(el2, &g3)?;
+    let (_, g2) = b.emit_gamma(el1, p2, &[], &[el2, th2], from_ref(&inf), SP)?;
+    b.set_region_results(el1, &g2)?;
+    let (_, g1) = b.emit_gamma(root, p1_dup, &[], &[el1, th1], from_ref(&inf), SP)?;
+    b.set_region_results(root, &g1)?;
+    let m = b.finish();
+    let mut rc = plan_module_rc(&m)?;
+    let opt = analyze_module_opts(&m, &rc, true);
+    assert_eq!(analyze_module_switch_plans(&m, &rc, &opt).len(), 1);
+    lower_obj(&m, &rc, true)?;
+    if let Some(rp) = rc.regions.get_mut(el1) {
+        rp.entry_ops.push(RcOp::Restitute {
+            value: ps[0],
+            source_node: NodeId(0),
+            tag: SymId(1),
+        });
+    }
+    assert!(analyze_module_switch_plans(&m, &rc, &opt).is_empty());
     Ok(())
 }
