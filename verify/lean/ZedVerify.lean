@@ -1,19 +1,29 @@
 /-
-  ZedVerify — Lean 4 soundness audit of the 3-opcode Farkas / Gomory–Chvátal
-  linear contradiction replayer implemented in `crates/zed-verify/src/farkas.rs`.
+  ZedVerify — Machine-checked Lean 4 soundness suite for the Zed language,
+  compiler, runtime, and proof-certificate verifiers.
 
   Check with:  lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean
 
-  Model correspondence (Rust `farkas.rs` ↔ Lean):
-  * `VarDomain::{Int, Rat}` ↔ `VarDomain.{int, rat}` (missing indices fail closed to `.rat`).
-  * `LinearIneq` (sparse, canonical) ↔ `Row` (dense coefficient list); both
-    denote `Σ cᵢ · xᵢ ≤ bound` over exact rational assignments `σ : Nat → RatVal`
-    respecting `VarDomain::Int` integrality (`Admissible p σ`).
-  * `FarkasStep::{Premise, NegatedGoal, Combine}` ↔ `Step.{premise, negGoal, combine}`.
-  * `verify_farkas` ↔ `verifyCert`: replay every step in order, citing only
-    strictly earlier rows, enforcing integer-only nonzero variables on `negGoal`
-    and `combine { divisor := some d }`, then requiring the final row `0 ≤ b`
-    with `b < 0`.
+  Verified subsystems:
+  * 3-opcode Farkas / Gomory–Chvátal linear & integer contradiction replayer
+    (`crates/zed-verify/src/farkas.rs`): `VarDomain.{int, rat}`, dense `Row`,
+    `Step.{premise, negGoal, combine}`, and `verifyCert` (`sound_farkas_cert`,
+    `sound_infeasible`, `sound_farkas_cert_int`).
+  * Unified algebraic DDG `TraceOrderCert` 3-tier stratification, bilinear
+    rational certificate verification, and `ZedProof` replay soundness.
+  * Lexical scope specificity, local shadowing, and collision-free closed-export
+    incremental cutoff fingerprints (`crates/zed-resolve/`).
+  * Boundary-only IEEE-754 NaN canonicalization and DBSP incremental stream
+    bilinear lift soundness.
+  * Abstract-domain interval/congruence transfers, `BitVec 64` peepholes,
+    ISA-generic `MOp` safety & constant-time trace equivalence, and Z3-verified
+    superoptimization & Euclidean division rewrites.
+  * Pre-`v0.0.1` language & runtime semantics:
+    - Single-`else` multi-arm simultaneous dispatch & non-recatch (`SingleElseSemantics`).
+    - Left-recursive PEG memo `ACTIVE_GEN` & `IMMORTAL_GEN` invariance (`LrMemoGen`).
+    - 15-float format `OverflowMode::Saturate` vs `IEEE` clamping bounds (`Float15Overflow`).
+    - Anti-diagonal tiled wavefront schedule soundness & parallel/serial equivalence (`TiledWavefront`).
+
   All proofs use Lean 4 core only and introduce zero custom axioms.
 -/
 
@@ -717,7 +727,7 @@ def v12cert : List Step := [.premise 0, .negGoal, .combine 1 0 1 1 none]
 #guard verifyCert v12 v12cert = false
 
 /-!
-## Unified Algebraic DDG `TraceOrderCert` Soundness (`R5-03/ddg-trace-cert`)
+## Unified Algebraic DDG `TraceOrderCert` Soundness
 
 Machine-checked soundness proof for the tiny-TCB `TraceOrderCert` verifier
 across all three DDG stratification tiers (`design/01-01`, `design/03-01`,
@@ -1621,7 +1631,7 @@ def t8ErasedInnerDelay : TraceOrderCertModel :=
         [[0, 1, 2], [0, 1, 2]]⟩] }
 #guard verifyTraceOrderCert t8ErasedInnerDelay = false
 
-/-- T9 (reject): unranked source index on declared rank edge or versioned read (`R5-U1(c)`). -/
+/-- T9 (reject): unranked source index on declared rank edge or versioned read. -/
 def t9UnrankedSource : TraceOrderCertModel :=
   { t1Cert with rankEdges := [⟨99, 1⟩] }
 #guard verifyTraceOrderCert t9UnrankedSource = false
@@ -1630,18 +1640,18 @@ def t9bUnrankedVersionedRead : TraceOrderCertModel :=
   { t1Cert with versionedReads := [⟨99, 2, 0⟩] }
 #guard verifyTraceOrderCert t9bUnrankedVersionedRead = false
 
-/-- T10 (reject): direct SSA operand ranked after its consumer (`R5-U1(b)`). -/
+/-- T10 (reject): direct SSA operand ranked after its consumer. -/
 def t10BadOperandOrder : TraceOrderCertModel :=
   { t1Cert with operandEdges := [⟨3, 1⟩] }
 #guard verifyTraceOrderCert t10BadOperandOrder = false
 
-/-- T11 (reject): uncertified recursive self-loop `inf_rec -> inf_rec` (`R5-U1(a)`). -/
+/-- T11 (reject): uncertified recursive self-loop `inf_rec -> inf_rec`. -/
 def t11UncertifiedInfRec : TraceOrderCertModel :=
   { t1Cert with moduleCallEdges := [⟨0, 0⟩] }
 #guard verifyTraceOrderCert t11UncertifiedInfRec = false
 
 /-- T12 (reject): upward stream scope jump `0 -> 5` without `EnterScope`, and vacuous
-    empty `versionRanks` on a non-empty module (`R5-U1(d,e)`). -/
+    empty `versionRanks` on a non-empty module. -/
 def t12UpwardScopeJump : TraceOrderCertModel :=
   { t1Cert with
     streamPlans := [⟨5, [⟨0, 1, .sameScope, 0, 5, none⟩], [[0, 1]]⟩] }
@@ -1651,7 +1661,7 @@ def t12bVacuousEmptyRanks : TraceOrderCertModel :=
   { t1Cert with nodeCount := 2, versionRanks := [], rankEdges := [], operandEdges := [], versionedReads := [] }
 #guard verifyTraceOrderCert t12bVacuousEmptyRanks = false
 
-/-- T13 (`R5-R2-U4` + `R5-R2-U5`): strict unranked operand intermediate rejection,
+/-- T13: strict unranked operand intermediate rejection,
     unresolved indirect omega `(λx. x x)(λx. x x)` refused `Grade::Proved`, resolved
     `FuncId -> Lambda -> FuncId` cycle rejected, and resolved non-recursive `map`-style
     lambda certified `Grade::Proved`. -/
@@ -2598,7 +2608,7 @@ private def sgDownstreamQueries : List SymbolQueryModel :=
 #guard resolveQueriedBindings sgOldExports sgDownstreamQueries !=
        resolveQueriedBindings sgNewExportsQueriedEdit sgDownstreamQueries
 
-/-! ### Reference-Closure Soundness for `compute_closed_export_summaries` (`B2` / `N5`) -/
+/-! ### Reference-Closure Soundness for `compute_closed_export_summaries` -/
 
 /-- Same-unit declaration graph `(ownDigest, directRefs)` backing
     `compute_closed_export_summaries` (`crates/zed-resolve/src/export_hash_symbol.rs`). -/
@@ -2680,7 +2690,7 @@ private def refGraphEditT : UnitDeclGraph :=
 #guard closedSummaryBounded refGraphBase 4 1 == closedSummaryBounded refGraphEditBar 4 1
 #guard closedSummaryBounded refGraphBase 4 1 != closedSummaryBounded refGraphEditT 4 1
 
-/-! ### Closed-Fingerprint Soundness: equal collision-free unfoldings imply `ClosedAgreement` (`I2.11`) -/
+/-! ### Closed-Fingerprint Soundness: equal collision-free unfoldings imply `ClosedAgreement` -/
 
 /-- Collision-free closed reference-graph unfolding to depth `k` from root `u`,
     carrying each declaration's identifier and own digest along every path. -/
@@ -2797,7 +2807,7 @@ info: 'ZedVerify.closed_digest_sound' does not depend on any axioms
 
 
 /-!
-## Boundary-Only IEEE-754 NaN Canonicalization Soundness (Track 2 Phase 1)
+## Boundary-Only IEEE-754 NaN Canonicalization Soundness
 
 Proves that eliding per-op NaN canonicalization on interior unboxed `f32`/`f64`
 SSA operations (`fneg`, `fabs`, `fadd`, `fsub`, `fmul`, `fdiv`, `sqrt`, `floor`,
@@ -2939,7 +2949,7 @@ theorem evalBoundary_nanEquiv_evalPerOp (ops : FloatOps) (e : FloatExpr) :
       rw [canonNan_idem, ← hy]
       exact h1
 
-/-- Master Track 2 Phase 1 soundness theorem: canonicalizing once at an observable boundary
+/-- Master NaN-canonicalization soundness theorem: canonicalizing once at an observable boundary
     (`box_to_word`, `abi_dual`, SIMD scalar return) yields bit-for-bit identical output to
     canonicalizing after every floating-point instruction. -/
 theorem boundary_only_nan_canon_sound (ops : FloatOps) (e : FloatExpr) :
@@ -3251,9 +3261,9 @@ end DbspBilinear
 
 
 /-!
-## Step 9C — offline SMT / self-certifying machine-code verification layer
+## Offline SMT & Self-Certifying Machine-Code Verification Layer
 
-Rust / pure-Zed correspondence for the material below (see `docs/TODO.md` §6.2, §11.3):
+Rust / pure-Zed correspondence for the material below:
 
 * `crates/zed-domains/src/product_ops.rs` — congruence transfer functions
   (`rem_euclid_congruence`, `div_euclid_congruence`) ↔ A1/A2
@@ -3278,7 +3288,7 @@ Lines tagged `-- ablation:<name>` are the load-bearing hypotheses mutated by the
 negative-ablation test (each mutation must make this file fail to check).
 -/
 
-section Step9CDomains
+section OfflineMOpDomains
 
 /-! ### A. Congruence rules (`crates/zed-domains/src/product_ops.rs`) -/
 
@@ -3525,7 +3535,7 @@ theorem peep_abs_int_min_negative :
 theorem peep_sdiv_ne_sar_refuted : ∃ x : BitVec 64, x.sdiv (1#64 <<< 1) ≠ x.sshiftRight 1 :=
   ⟨-1, by decide⟩
 
-/-! ### Axiom audit (Step 9C domain and peephole theorems) -/
+/-! ### Axiom audit (abstract domain and bitvector peephole theorems) -/
 
 /--
 info: 'ZedVerify.cong_divisor_step_dvd' depends on axioms: [propext, Quot.sound]
@@ -4097,7 +4107,7 @@ theorem peep_clear_lowest_set_bit (x : BitVec 64) :
 #print axioms peep_ct_ne_zero_mask
 #print axioms peep_clear_lowest_set_bit
 
-end Step9CDomains
+end OfflineMOpDomains
 
 namespace MOpLayer
 
@@ -5716,14 +5726,14 @@ info: 'ZedVerify.MOpLayer.ctSelect_trace_equiv' depends on axioms: [propext, Cla
 end MOpLayer
 
 /-!
-## Part D: Z3/SMT-Verified ISA Superoptimization Bitvector Theorems
+## Z3/SMT-Verified ISA Superoptimization Bitvector Theorems
 
 Pure `BitVec 64` algebraic identities backing `zed/backend/{x64_full,arm64_full,wasm_full}/superopt.zed`
-and the Part C `OP_MOV_EAX_IMM32` unsigned zero-extension fix. Zero `sorry`, `axiom`, or `admit`.
+and `OP_MOV_EAX_IMM32` unsigned zero-extension. Zero `sorry`, `axiom`, or `admit`.
 -/
 namespace IsaSuperopt
 
-/-- Part C: 32-bit `mov eax, imm32` zero-extension equals exact 64-bit value iff `n < 2^32`. -/
+/-- 32-bit `mov eax, imm32` zero-extension equals exact 64-bit value iff `n < 2^32`. -/
 theorem x64_mov_eax_imm32_zext (n : Nat) (hn : n < 2 ^ 32) :
     BitVec.zeroExtend 64 (BitVec.ofNat 32 n) = BitVec.ofNat 64 n := by
   apply BitVec.eq_of_toNat_eq
@@ -6202,7 +6212,7 @@ info: 'ZedVerify.Z3OptPass2.egraph_max_self' depends on axioms: [propext]
 end Z3OptPass2
 
 
-/-! ## Wave O13: Z3-Mined Range-Check Fusion, Branchless Select & Bit-Manipulation Proofs -/
+/-! ## Z3-Mined Range-Check Fusion, Branchless Select & Bit-Manipulation Proofs -/
 
 namespace Z3OptPass3
 
@@ -6975,5 +6985,1969 @@ info: 'ZedVerify.Z3OptPass5.zed_euclid_div_neg_const_in_i64' depends on axioms: 
 #print axioms zed_euclid_div_neg_const_in_i64
 
 end Z3OptPass5
+
+
+
+/-!
+## Single-`else` Multi-Arm Non-Recatch Semantics (`SingleElseSemantics`)
+
+Formalization of Zed's single-`else` multi-arm failure-atom handler dispatch
+(`expr else #a -> h_a, #b -> h_b, #_ -> h_d`):
+* Normal non-atom values (`.ok v`) bypass every arm untouched.
+* Failure atoms (`.atom tag payload`) dispatch simultaneously to the first
+  matching arm in source order; the selected handler's result is returned
+  directly and is never re-caught by any subsequent sibling arm.
+* The atom wildcard pattern `#_` (`.wildAtom`) matches any remaining failure
+  atom while never intercepting `.ok v`, making trailing arms unreachable.
+* Tag deduplication across multi-arm `else` clauses (`seen_atoms` / `seen_tags`
+  in ZIR and kernel lowering) preserves exact evaluation semantics.
+-/
+namespace SingleElseSemantics
+
+/-- Runtime value entering or leaving an `else` expression:
+    either a normal non-atom value `.ok v` or a failure atom `.atom tag payload`. -/
+inductive ElseVal where
+  | ok (v : Int)
+  | atom (tag : Nat) (payload : Int)
+  deriving Repr, DecidableEq
+
+/-- Failure-atom pattern in a single-`else` arm:
+    `.tags ts` matches `#t` for `t ∈ ts` (single tag `#a` or grouped `(#a | #b)`),
+    while `.wildAtom` models `#_` (and `_` atom catch-all in `else`). -/
+inductive ElsePat where
+  | tags (ts : List Nat)
+  | wildAtom
+  deriving Repr, DecidableEq
+
+/-- Returns `true` iff pattern `p` matches failure atom `tag`. -/
+def ElsePat.matchesAtom : ElsePat → Nat → Bool
+  | .tags ts, tag => ts.contains tag
+  | .wildAtom, _ => true
+
+/-- One arm `pat -> handler` of a multi-arm `else` expression. -/
+structure ElseArmSpec where
+  pat : ElsePat
+  handler : Nat → Int → ElseVal
+
+/-- Simultaneous first-match atom dispatch over `arms`: invokes at most one handler
+    and never feeds that handler's output into remaining sibling arms. -/
+def dispatchAtom (tag : Nat) (payload : Int) : List ElseArmSpec → ElseVal
+  | [] => .atom tag payload
+  | a :: rest =>
+      if a.pat.matchesAtom tag then
+        a.handler tag payload
+      else
+        dispatchAtom tag payload rest
+
+/-- Normative single-`else` multi-arm evaluator (`expr else arm_1, arm_2, ...`). -/
+def evalSingleElse (scrut : ElseVal) (arms : List ElseArmSpec) : ElseVal :=
+  match scrut with
+  | .ok v => .ok v
+  | .atom tag payload => dispatchAtom tag payload arms
+
+/-- Contrast model: sequential left-associated chained `else`
+    (`((expr else arm_1) else arm_2) ...`), which re-catches failure atoms
+    emitted by earlier handlers. -/
+def evalChainedElse : ElseVal → List ElseArmSpec → ElseVal
+  | scrut, [] => scrut
+  | scrut, a :: rest => evalChainedElse (evalSingleElse scrut [a]) rest
+
+/-- Normal non-atom values bypass every `else` arm (including `#_`) under both
+    simultaneous single-`else` and sequential chained evaluation. -/
+theorem single_else_ok_passthrough (v : Int) (arms : List ElseArmSpec) :
+    evalSingleElse (.ok v) arms = .ok v ∧ evalChainedElse (.ok v) arms = .ok v := by
+  refine ⟨rfl, ?_⟩
+  induction arms with
+  | nil => rfl
+  | cons _ _ ih => exact ih
+
+/-- Simultaneous first-match dispatch: the first arm matching `tag` handles the
+    atom and returns `matched.handler tag payload` directly, independent of all
+    trailing sibling arms `suffixArms`. -/
+theorem single_else_first_match_non_recatch
+    (prefixArms suffixArms : List ElseArmSpec)
+    (matched : ElseArmSpec)
+    (tag : Nat) (payload : Int)
+    (hMiss : ∀ a ∈ prefixArms, a.pat.matchesAtom tag = false)
+    (hHit : matched.pat.matchesAtom tag = true) :
+    evalSingleElse (.atom tag payload) (prefixArms ++ matched :: suffixArms) =
+      matched.handler tag payload := by
+  induction prefixArms with
+  | nil =>
+      simp [evalSingleElse, dispatchAtom, hHit]
+  | cons x xs ih =>
+      have hx : x.pat.matchesAtom tag = false := hMiss x (List.Mem.head _)
+      have hTail : ∀ a ∈ xs, a.pat.matchesAtom tag = false :=
+        fun a ha => hMiss a (List.Mem.tail _ ha)
+      simp only [List.cons_append, evalSingleElse, dispatchAtom, hx, Bool.false_eq_true, ↓reduceIte]
+      exact ih hTail
+
+/-- General non-recatch vs chained-recatch theorem: when the first matching arm
+    `matched` handles `tag1` by emitting `.atom tag2 payload2` and a later sibling
+    arm `sibling` matches `tag2`, `evalSingleElse` returns `.atom tag2 payload2`
+    unchanged whereas `evalChainedElse` re-catches `.atom tag2 payload2` in `sibling`. -/
+theorem single_else_handler_atom_not_recaught
+    (prefixArms midArms tailArms : List ElseArmSpec)
+    (matched sibling : ElseArmSpec)
+    (tag1 tag2 : Nat) (payload1 payload2 : Int)
+    (hMiss1 : ∀ a ∈ prefixArms, a.pat.matchesAtom tag1 = false)
+    (hHit1 : matched.pat.matchesAtom tag1 = true)
+    (hEmit : matched.handler tag1 payload1 = .atom tag2 payload2)
+    (hMiss2 : ∀ m ∈ midArms, m.pat.matchesAtom tag2 = false)
+    (hHit2 : sibling.pat.matchesAtom tag2 = true) :
+    evalSingleElse (.atom tag1 payload1)
+      (prefixArms ++ matched :: (midArms ++ sibling :: tailArms)) = .atom tag2 payload2 ∧
+    evalChainedElse (.atom tag1 payload1)
+      (prefixArms ++ [matched] ++ midArms ++ [sibling]) = sibling.handler tag2 payload2 := by
+  have hChainedAppend : ∀ (xs ys : List ElseArmSpec) (v : ElseVal),
+      evalChainedElse v (xs ++ ys) = evalChainedElse (evalChainedElse v xs) ys := by
+    intro xs ys v
+    induction xs generalizing v with
+    | nil => rfl
+    | cons x rest ih => exact ih (evalSingleElse v [x])
+  have hChainedMiss : ∀ (xs : List ElseArmSpec) (t : Nat) (p : Int),
+      (∀ a ∈ xs, a.pat.matchesAtom t = false) →
+      evalChainedElse (.atom t p) xs = .atom t p := by
+    intro xs t p hM
+    induction xs with
+    | nil => rfl
+    | cons a rest ih =>
+        have ha : a.pat.matchesAtom t = false := hM a (List.Mem.head _)
+        simp only [evalChainedElse, evalSingleElse, dispatchAtom, ha, Bool.false_eq_true, ↓reduceIte]
+        exact ih (fun b hb => hM b (List.Mem.tail _ hb))
+  refine ⟨?_, ?_⟩
+  · rw [single_else_first_match_non_recatch prefixArms (midArms ++ sibling :: tailArms)
+      matched tag1 payload1 hMiss1 hHit1]
+    exact hEmit
+  · rw [hChainedAppend, hChainedAppend, hChainedAppend]
+    rw [hChainedMiss prefixArms tag1 payload1 hMiss1]
+    simp only [evalChainedElse, evalSingleElse, dispatchAtom, hHit1, ↓reduceIte, hEmit]
+    rw [hChainedMiss midArms tag2 payload2 hMiss2]
+    simp only [hHit2, ↓reduceIte]
+
+/-- Unhandled failure atoms bubble unchanged when no arm pattern matches `tag`. -/
+theorem single_else_unhandled_atom_bubbles
+    (arms : List ElseArmSpec) (tag : Nat) (payload : Int)
+    (hNone : ∀ a ∈ arms, a.pat.matchesAtom tag = false) :
+    evalSingleElse (.atom tag payload) arms = .atom tag payload := by
+  induction arms with
+  | nil => rfl
+  | cons a rest ih =>
+      have ha : a.pat.matchesAtom tag = false := hNone a (List.Mem.head _)
+      simp only [evalSingleElse, dispatchAtom, ha, Bool.false_eq_true, ↓reduceIte]
+      exact ih (fun x hx => hNone x (List.Mem.tail _ hx))
+
+/-- Wildcard `#_` exhaustiveness: if `arms` contains `.wildAtom` and every arm's
+    handler produces a non-atom `.ok` value, then `evalSingleElse` eliminates
+    all failure atoms for every input `scrut`. -/
+theorem single_else_wild_atom_exhaustive
+    (arms : List ElseArmSpec)
+    (hWild : ∃ a ∈ arms, a.pat = .wildAtom)
+    (hHandlersOk : ∀ a ∈ arms, ∀ t p, ∃ v, a.handler t p = .ok v)
+    (scrut : ElseVal) :
+    ∃ v : Int, evalSingleElse scrut arms = .ok v := by
+  cases scrut with
+  | ok v => exact ⟨v, rfl⟩
+  | atom tag payload =>
+      induction arms with
+      | nil =>
+          rcases hWild with ⟨_, hMem, _⟩
+          cases hMem
+      | cons a rest ih =>
+          simp only [evalSingleElse, dispatchAtom]
+          by_cases hm : a.pat.matchesAtom tag = true
+          · simp only [hm, ↓reduceIte]
+            exact hHandlersOk a (List.Mem.head _) tag payload
+          · have hmf : a.pat.matchesAtom tag = false := Bool.eq_false_iff.mpr hm
+            simp only [hmf, Bool.false_eq_true, ↓reduceIte]
+            have hRestWild : ∃ b ∈ rest, b.pat = .wildAtom := by
+              rcases hWild with ⟨b, hbMem, hbPat⟩
+              cases hbMem with
+              | head =>
+                  rw [hbPat] at hmf
+                  cases hmf
+              | tail _ hIn => exact ⟨b, hIn, hbPat⟩
+            exact ih hRestWild (fun b hb => hHandlersOk b (List.Mem.tail _ hb))
+
+/-- Post-`#_` dead-arm pruning soundness: any arms placed after a `.wildAtom`
+    arm are dead and pruning them preserves `evalSingleElse` on all inputs. -/
+theorem single_else_post_wild_arms_dead
+    (prefixArms deadArms : List ElseArmSpec)
+    (wildHandler : Nat → Int → ElseVal)
+    (scrut : ElseVal) :
+    evalSingleElse scrut (prefixArms ++ ({ pat := .wildAtom, handler := wildHandler } :: deadArms)) =
+      evalSingleElse scrut (prefixArms ++ [{ pat := .wildAtom, handler := wildHandler }]) := by
+  cases scrut with
+  | ok _ => rfl
+  | atom tag payload =>
+      induction prefixArms with
+      | nil => rfl
+      | cons _ _ ih =>
+          simp only [List.cons_append, evalSingleElse, dispatchAtom]
+          split
+          · rfl
+          · exact ih
+
+/-- Strips already-handled atom tags `seen` from one arm, dropping the arm when
+    all of its tags were already covered by earlier arms (`lower_expr_else.rs`). -/
+def stripSeenTagsArm (seen : List Nat) (a : ElseArmSpec) : Option (List Nat × ElseArmSpec) :=
+  match a.pat with
+  | .tags ts =>
+      let fresh := ts.filter (fun t => !seen.contains t)
+      if fresh.isEmpty then none
+      else some (seen ++ fresh, { pat := .tags fresh, handler := a.handler })
+  | .wildAtom => some (seen, a)
+
+/-- Deduplicates shadowed tags across an entire single-`else` arm list. -/
+def dedupElseArms : List Nat → List ElseArmSpec → List ElseArmSpec
+  | _, [] => []
+  | seen, a :: rest =>
+      match stripSeenTagsArm seen a with
+      | none => dedupElseArms seen rest
+      | some (seen', a') => a' :: dedupElseArms seen' rest
+
+private theorem dispatchAtom_dedup_eq
+    (tag : Nat) (payload : Int) :
+    ∀ (arms : List ElseArmSpec) (seen : List Nat),
+      seen.contains tag = false →
+      dispatchAtom tag payload (dedupElseArms seen arms) = dispatchAtom tag payload arms
+  | [], _, _ => rfl
+  | a :: rest, seen, hNotSeen => by
+      rcases a with ⟨pat, handler⟩
+      cases pat with
+      | wildAtom =>
+          simp [dedupElseArms, stripSeenTagsArm, dispatchAtom, ElsePat.matchesAtom]
+      | tags ts =>
+          have hFreshMatch :
+              (ts.filter (fun t => !seen.contains t)).contains tag = ts.contains tag := by
+            by_cases hIn : ts.contains tag = true
+            · have hMem : tag ∈ ts := List.contains_iff_mem.mp hIn
+              have hPred : (!seen.contains tag) = true := by rw [hNotSeen]; rfl
+              have hMemF : tag ∈ ts.filter (fun t => !seen.contains t) :=
+                List.mem_filter.mpr ⟨hMem, hPred⟩
+              rw [hIn, List.contains_iff_mem.mpr hMemF]
+            · have hInF : ts.contains tag = false := Bool.eq_false_iff.mpr hIn
+              rw [hInF]
+              apply Bool.eq_false_iff.mpr
+              intro hCon
+              have hMemF : tag ∈ ts.filter (fun t => !seen.contains t) :=
+                List.contains_iff_mem.mp hCon
+              have hMem : tag ∈ ts := (List.mem_filter.mp hMemF).1
+              rw [List.contains_iff_mem.mpr hMem] at hInF
+              cases hInF
+          unfold dedupElseArms stripSeenTagsArm
+          dsimp only
+          cases hEmpty : (ts.filter (fun t => !seen.contains t)).isEmpty with
+          | true =>
+              have hTsFalse : ts.contains tag = false := by
+                have hNil : ts.filter (fun t => !seen.contains t) = [] :=
+                  List.isEmpty_iff.mp hEmpty
+                rw [← hFreshMatch, hNil]
+                rfl
+              simp only [↓reduceIte, dispatchAtom, ElsePat.matchesAtom, hTsFalse, Bool.false_eq_true]
+              exact dispatchAtom_dedup_eq tag payload rest seen hNotSeen
+          | false =>
+              simp only [Bool.false_eq_true, ↓reduceIte]
+              unfold dispatchAtom
+              simp only [ElsePat.matchesAtom, hFreshMatch]
+              by_cases hHit : ts.contains tag = true
+              · simp only [hHit, ↓reduceIte]
+              · have hHitF : ts.contains tag = false := Bool.eq_false_iff.mpr hHit
+                simp only [hHitF, Bool.false_eq_true, ↓reduceIte]
+                have hFreshF : (ts.filter (fun t => !seen.contains t)).contains tag = false :=
+                  hFreshMatch.trans hHitF
+                have hNotSeen' :
+                    (seen ++ ts.filter (fun t => !seen.contains t)).contains tag = false := by
+                  rw [List.contains_append, hNotSeen, hFreshF]
+                  rfl
+                exact dispatchAtom_dedup_eq tag payload rest
+                  (seen ++ ts.filter (fun t => !seen.contains t)) hNotSeen'
+
+/-- Soundness of multi-arm `else` tag deduplication (`seen_atoms` / `seen_tags`):
+    stripping shadowed duplicate tags preserves `evalSingleElse` on all inputs. -/
+theorem single_else_dedup_arms_sound (arms : List ElseArmSpec) (scrut : ElseVal) :
+    evalSingleElse scrut (dedupElseArms [] arms) = evalSingleElse scrut arms := by
+  cases scrut with
+  | ok _ => rfl
+  | atom tag payload =>
+      exact dispatchAtom_dedup_eq tag payload arms [] rfl
+
+/-- Exact agreement condition: when every arm's handler returns a non-atom `.ok`
+    value, simultaneous `evalSingleElse` agrees with sequential `evalChainedElse`. -/
+theorem single_else_eq_chained_of_ok_handlers
+    (arms : List ElseArmSpec)
+    (hOk : ∀ a ∈ arms, ∀ t p, ∃ v, a.handler t p = .ok v)
+    (scrut : ElseVal) :
+    evalSingleElse scrut arms = evalChainedElse scrut arms := by
+  induction arms generalizing scrut with
+  | nil =>
+      cases scrut <;> rfl
+  | cons a rest ih =>
+      cases scrut with
+      | ok v =>
+          exact (single_else_ok_passthrough v (a :: rest)).2.symm
+      | atom tag payload =>
+          simp only [evalChainedElse, evalSingleElse, dispatchAtom]
+          by_cases hm : a.pat.matchesAtom tag = true
+          · simp only [hm, ↓reduceIte]
+            rcases hOk a (List.Mem.head _) tag payload with ⟨v, hv⟩
+            rw [hv]
+            exact (single_else_ok_passthrough v rest).2.symm
+          · have hmf : a.pat.matchesAtom tag = false := Bool.eq_false_iff.mpr hm
+            simp only [hmf, Bool.false_eq_true, ↓reduceIte]
+            exact ih (fun b hb => hOk b (List.Mem.tail _ hb)) (.atom tag payload)
+
+/-- Constructive separation witness (`#a -> #b, #b -> 99`): single-`else`
+    evaluates `#a` to `#b`, whereas sequential chained `else` re-catches `#b`
+    and evaluates to `99`. -/
+def nonRecatchDemoArms : List ElseArmSpec :=
+  [ { pat := .tags [1], handler := fun _ _ => .atom 2 0 }
+  , { pat := .tags [2], handler := fun _ _ => .ok 99 } ]
+
+theorem single_else_non_recatch_diverges_from_chained :
+    evalSingleElse (.atom 1 0) nonRecatchDemoArms = .atom 2 0 ∧
+    evalChainedElse (.atom 1 0) nonRecatchDemoArms = .ok 99 ∧
+    evalSingleElse (.atom 1 0) nonRecatchDemoArms ≠
+      evalChainedElse (.atom 1 0) nonRecatchDemoArms := by
+  decide
+
+/--
+info: 'ZedVerify.SingleElseSemantics.single_else_ok_passthrough' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms single_else_ok_passthrough
+
+/--
+info: 'ZedVerify.SingleElseSemantics.single_else_first_match_non_recatch' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms single_else_first_match_non_recatch
+
+/--
+info: 'ZedVerify.SingleElseSemantics.single_else_handler_atom_not_recaught' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms single_else_handler_atom_not_recaught
+
+/--
+info: 'ZedVerify.SingleElseSemantics.single_else_unhandled_atom_bubbles' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms single_else_unhandled_atom_bubbles
+
+/--
+info: 'ZedVerify.SingleElseSemantics.single_else_wild_atom_exhaustive' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms single_else_wild_atom_exhaustive
+
+/--
+info: 'ZedVerify.SingleElseSemantics.single_else_post_wild_arms_dead' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms single_else_post_wild_arms_dead
+
+/--
+info: 'ZedVerify.SingleElseSemantics.single_else_dedup_arms_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms single_else_dedup_arms_sound
+
+/--
+info: 'ZedVerify.SingleElseSemantics.single_else_eq_chained_of_ok_handlers' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms single_else_eq_chained_of_ok_handlers
+
+/--
+info: 'ZedVerify.SingleElseSemantics.single_else_non_recatch_diverges_from_chained' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms single_else_non_recatch_diverges_from_chained
+
+-- Conformance vectors mirroring `t01_else_multiarm_and_wildcard.zed`
+private def variedDemoArms : List ElseArmSpec :=
+  [ { pat := .tags [10, 11], handler := fun _ _ => .ok 11 }
+  , { pat := .tags [12], handler := fun _ p => .ok p }
+  , { pat := .wildAtom, handler := fun _ _ => .ok 77 } ]
+
+#guard evalSingleElse (.ok 60) variedDemoArms == .ok 60
+#guard evalSingleElse (.atom 10 0) variedDemoArms == .ok 11
+#guard evalSingleElse (.atom 11 0) variedDemoArms == .ok 11
+#guard evalSingleElse (.atom 12 45) variedDemoArms == .ok 45
+#guard evalSingleElse (.atom 99 0) variedDemoArms == .ok 77
+#guard evalSingleElse (.atom 1 0) nonRecatchDemoArms == .atom 2 0
+#guard evalChainedElse (.atom 1 0) nonRecatchDemoArms == .ok 99
+
+end SingleElseSemantics
+
+
+/-!
+## Left-Recursive Memo `ACTIVE_GEN` & `IMMORTAL_GEN` Invariance (`LrMemoGen`)
+
+Formalization of the `O(1)` generation-invalidated packrat + left-recursive PEG
+memoization table (`crates/zed-rt/src/user_grammar_rt/memo.rs`):
+* `IMMORTAL_GEN = 0xFFFF_FFFF` (`u32::MAX`) tags completed non-LR packrat entries.
+* `ACTIVE_GEN = 0xFFFF_FFFE` (`u32::MAX - 1`) tags active evaluation stack frames.
+* Per-position generation counters `lrGen[pos]` live strictly in `0 ..< ACTIVE_GEN`
+  and wrap cleanly from `ACTIVE_GEN - 1` back to `0`, never colliding with
+  `ACTIVE_GEN` or `IMMORTAL_GEN`.
+* Bumping `lrGen` at position `p` invalidates completed LR entries at `p` in `O(1)`
+  while preserving all entries at positions `q ≠ p`, all `IMMORTAL_GEN` non-LR
+  entries, and all `ACTIVE_GEN` active stack frames (so nested or mutual left
+  recursion at `p` can never evict an active outer head).
+-/
+namespace LrMemoGen
+
+/-- `u32::MAX` generation tag marking immortal non-left-recursive packrat entries. -/
+def IMMORTAL_GEN : Nat := 0xFFFF_FFFF
+
+/-- `u32::MAX - 1` generation tag marking active recursion stack frames. -/
+def ACTIVE_GEN : Nat := 0xFFFF_FFFE
+
+/-- Advances a per-position LR generation counter modulo `ACTIVE_GEN`,
+    matching `*g = if next >= ACTIVE_GEN { 0 } else { next }`. -/
+def bumpLrGenScalar (g : Nat) : Nat :=
+  if ACTIVE_GEN ≤ g + 1 then 0 else g + 1
+
+/-- Slot generation validity check matching `RtMemoTable::get` and `RtMemoTable::grow`. -/
+def slotGenValid (curGen genTag : Nat) : Bool :=
+  (genTag == IMMORTAL_GEN) || (genTag == ACTIVE_GEN) || (genTag == curGen)
+
+/-- Cached rule evaluation state at `(rule, pos)`. -/
+inductive MemoVal where
+  | active
+  | done (endPos : Option Nat)
+  deriving Repr, DecidableEq
+
+/-- One occupied `(rule, pos)` slot in the sparse open-addressed memo table. -/
+structure MemoSlot where
+  rule : Nat
+  pos : Nat
+  genTag : Nat
+  entry : MemoVal
+  deriving Repr, DecidableEq
+
+/-- Sparse packrat + left-recursive memo table state. -/
+structure LrMemoTable where
+  lrGen : Nat → Nat
+  slots : List MemoSlot
+
+/-- Well-formedness invariant: every position's generation counter lies in `0 ..< ACTIVE_GEN`. -/
+def TableGenWf (t : LrMemoTable) : Prop :=
+  ∀ p : Nat, t.lrGen p < ACTIVE_GEN
+
+/-- Pairwise key uniqueness invariant maintained by `upsertSlot` (`insert_raw`). -/
+def UniqueSlotKeys : List MemoSlot → Prop
+  | [] => True
+  | s :: rest => (∀ x ∈ rest, ¬(x.rule = s.rule ∧ x.pos = s.pos)) ∧ UniqueSlotKeys rest
+
+/-- Fresh empty memo table with all position generations initialized to `0`. -/
+def emptyLrMemoTable : LrMemoTable :=
+  { lrGen := fun _ => 0, slots := [] }
+
+/-- Finds the unique slot for `(rule, pos)`, if present. -/
+def findSlot (rule pos : Nat) : List MemoSlot → Option MemoSlot
+  | [] => none
+  | s :: rest =>
+      if s.rule == rule && s.pos == pos then some s else findSlot rule pos rest
+
+/-- Looks up `(rule, pos)` validating `slotGenValid` against `t.lrGen pos`. -/
+def lookup (t : LrMemoTable) (rule pos : Nat) : Option MemoVal :=
+  match findSlot rule pos t.slots with
+  | none => none
+  | some s =>
+      if slotGenValid (t.lrGen pos) s.genTag then some s.entry else none
+
+/-- Inserts or overwrites the slot for `(s.rule, s.pos)`. -/
+def upsertSlot (s : MemoSlot) (slots : List MemoSlot) : List MemoSlot :=
+  s :: slots.filter (fun x => !(x.rule == s.rule && x.pos == s.pos))
+
+/-- Marks `(rule, pos)` active on the evaluation stack with `ACTIVE_GEN` (`insert_active`). -/
+def insertActive (t : LrMemoTable) (rule pos : Nat) : LrMemoTable :=
+  { t with slots := upsertSlot ⟨rule, pos, ACTIVE_GEN, .active⟩ t.slots }
+
+/-- Records a completed parse outcome for `(rule, pos)`:
+    LR rules receive `t.lrGen pos`; non-LR rules receive `IMMORTAL_GEN` (`insert`). -/
+def insertDone (t : LrMemoTable) (rule pos : Nat) (isLr : Bool) (res : Option Nat) : LrMemoTable :=
+  let tag := if isLr then t.lrGen pos else IMMORTAL_GEN
+  { t with slots := upsertSlot ⟨rule, pos, tag, .done res⟩ t.slots }
+
+/-- Bumps the LR generation counter at byte position `p` in `O(1)` (`bump_lr_gen`). -/
+def bumpPosGen (t : LrMemoTable) (p : Nat) : LrMemoTable :=
+  { t with lrGen := fun q => if q = p then bumpLrGenScalar (t.lrGen p) else t.lrGen q }
+
+/-- Applies a sequence of position generation bumps. -/
+def bumpMany : LrMemoTable → List Nat → LrMemoTable
+  | t, [] => t
+  | t, p :: ps => bumpMany (bumpPosGen t p) ps
+
+/-- Evicts generation-invalid slots during table doubling (`RtMemoTable::grow`). -/
+def compactOnGrow (t : LrMemoTable) : LrMemoTable :=
+  { t with slots := t.slots.filter (fun s => slotGenValid (t.lrGen s.pos) s.genTag) }
+
+/-- Scalar `bumpLrGenScalar` stays strictly below `ACTIVE_GEN`, never equals `g`
+    (even across wraparound `ACTIVE_GEN - 1 ↦ 0`), and never collides with
+    `ACTIVE_GEN` or `IMMORTAL_GEN`. -/
+theorem bumpLrGenScalar_bounds_and_ne (g : Nat) (hg : g < ACTIVE_GEN) :
+    bumpLrGenScalar g < ACTIVE_GEN ∧
+    bumpLrGenScalar g ≠ g ∧
+    bumpLrGenScalar g ≠ ACTIVE_GEN ∧
+    bumpLrGenScalar g ≠ IMMORTAL_GEN := by
+  unfold bumpLrGenScalar ACTIVE_GEN IMMORTAL_GEN at *
+  split <;> omega
+
+/-- `emptyLrMemoTable` satisfies `TableGenWf`, and arbitrary sequences of
+    `bumpPosGen` preserve `TableGenWf`. -/
+theorem bumpMany_preserves_wf (t : LrMemoTable) (ps : List Nat) (hwf : TableGenWf t) :
+    TableGenWf emptyLrMemoTable ∧ TableGenWf (bumpMany t ps) := by
+  have hEmpty : TableGenWf emptyLrMemoTable := by
+    intro _
+    dsimp [emptyLrMemoTable, ACTIVE_GEN]
+    omega
+  refine ⟨hEmpty, ?_⟩
+  induction ps generalizing t with
+  | nil => exact hwf
+  | cons p rest ih =>
+      apply ih
+      intro q
+      unfold bumpPosGen
+      dsimp only
+      split
+      · exact (bumpLrGenScalar_bounds_and_ne (t.lrGen p) (hwf p)).1
+      · exact hwf q
+
+private theorem findSlot_upsert_same (s : MemoSlot) (slots : List MemoSlot) :
+    findSlot s.rule s.pos (upsertSlot s slots) = some s := by
+  simp [upsertSlot, findSlot]
+
+private theorem findSlot_upsert_other (s : MemoSlot) (rule pos : Nat)
+    (hNe : ¬(s.rule = rule ∧ s.pos = pos)) :
+    ∀ (slots : List MemoSlot),
+      findSlot rule pos (upsertSlot s slots) = findSlot rule pos slots := by
+  intro slots
+  have hHeadF : (s.rule == rule && s.pos == pos) = false := by
+    cases hr : (s.rule == rule) with
+    | false => rfl
+    | true =>
+        cases hp : (s.pos == pos) with
+        | false => rfl
+        | true =>
+            exfalso
+            exact hNe ⟨beq_iff_eq.mp hr, beq_iff_eq.mp hp⟩
+  simp only [upsertSlot, findSlot, hHeadF, Bool.false_eq_true, ↓reduceIte]
+  induction slots with
+  | nil => rfl
+  | cons x xs ih =>
+      simp only [List.filter]
+      by_cases hx : (x.rule == s.rule && x.pos == s.pos) = true
+      · simp only [hx, Bool.not_true, findSlot]
+        have hxNe : (x.rule == rule && x.pos == pos) = false := by
+          simp only [Bool.and_eq_true, beq_iff_eq] at hx
+          rw [hx.1, hx.2]
+          exact hHeadF
+        simp only [hxNe, Bool.false_eq_true, ↓reduceIte]
+        exact ih
+      · have hxF : (x.rule == s.rule && x.pos == s.pos) = false := Bool.eq_false_iff.mpr hx
+        simp only [hxF, Bool.not_false, findSlot]
+        split
+        · rfl
+        · exact ih
+
+/-- Bumping position `p`'s generation invalidates completed LR entries at `p` in `O(1)`. -/
+theorem bumpPosGen_invalidates_lr_at_pos
+    (t : LrMemoTable) (hwf : TableGenWf t) (rule p : Nat) (res : Option Nat) :
+    lookup (insertDone t rule p true res) rule p = some (.done res) ∧
+    lookup (bumpPosGen (insertDone t rule p true res) p) rule p = none := by
+  have hb := bumpLrGenScalar_bounds_and_ne (t.lrGen p) (hwf p)
+  have hLtImm : t.lrGen p ≠ IMMORTAL_GEN := by
+    have := hwf p
+    unfold ACTIVE_GEN IMMORTAL_GEN at *
+    omega
+  have hLtAct : t.lrGen p ≠ ACTIVE_GEN := Nat.ne_of_lt (hwf p)
+  let slot : MemoSlot := ⟨rule, p, t.lrGen p, .done res⟩
+  have hFind : findSlot rule p (upsertSlot slot t.slots) = some slot :=
+    findSlot_upsert_same slot t.slots
+  constructor
+  · unfold lookup insertDone
+    simp only [↓reduceIte]
+    rw [hFind]
+    simp [slot, slotGenValid]
+  · unfold lookup bumpPosGen insertDone
+    simp only [↓reduceIte]
+    rw [hFind]
+    have hInv : slotGenValid (bumpLrGenScalar (t.lrGen p)) slot.genTag = false := by
+      simp only [slot, slotGenValid]
+      rw [beq_false_of_ne hLtImm, beq_false_of_ne hLtAct, beq_false_of_ne hb.2.1.symm]
+      rfl
+    simp [hInv]
+
+/-- Bumping position `p`'s generation preserves all memo lookups at every other
+    byte position `q ≠ p` (both LR and non-LR entries). -/
+theorem bumpPosGen_preserves_other_positions
+    (t : LrMemoTable) (p q rule : Nat) (hne : q ≠ p) :
+    lookup (bumpPosGen t p) rule q = lookup t rule q := by
+  simp [lookup, bumpPosGen, hne]
+
+private theorem lookup_slot_of_immortal
+    (t : LrMemoTable) (rule pos : Nat) (s : MemoSlot)
+    (hFind : findSlot rule pos t.slots = some s)
+    (hImm : s.genTag = IMMORTAL_GEN) :
+    ∀ ps : List Nat, lookup (bumpMany t ps) rule pos = some s.entry := by
+  intro ps
+  induction ps generalizing t with
+  | nil =>
+      simp [bumpMany, lookup, hFind, slotGenValid, hImm]
+  | cons q _ ih =>
+      exact ih (bumpPosGen t q) hFind
+
+/-- `IMMORTAL_GEN` invariance: completed non-LR packrat entries survive arbitrarily
+    many LR generation bumps at `p` or any other positions. -/
+theorem immortal_non_lr_survives_all_bumps
+    (t : LrMemoTable) (rule p : Nat) (res : Option Nat) (ps : List Nat) :
+    lookup (bumpMany (insertDone t rule p false res) ps) rule p = some (.done res) := by
+  apply lookup_slot_of_immortal (insertDone t rule p false res) rule p
+    ⟨rule, p, IMMORTAL_GEN, .done res⟩
+  · exact findSlot_upsert_same ⟨rule, p, IMMORTAL_GEN, .done res⟩ t.slots
+  · rfl
+
+private theorem lookup_slot_of_active
+    (t : LrMemoTable) (rule pos : Nat) (s : MemoSlot)
+    (hFind : findSlot rule pos t.slots = some s)
+    (hAct : s.genTag = ACTIVE_GEN) :
+    ∀ ps : List Nat, lookup (bumpMany t ps) rule pos = some s.entry := by
+  intro ps
+  induction ps generalizing t with
+  | nil =>
+      simp [bumpMany, lookup, hFind, slotGenValid, hAct]
+  | cons q _ ih =>
+      exact ih (bumpPosGen t q) hFind
+
+/-- `ACTIVE_GEN` stack-frame invariance: an active head `(headRule, p)` survives
+    arbitrarily many LR generation bumps (including bumps at the same position `p`)
+    and interleaved inner-rule memo writes + invalidations (`innerRule ≠ headRule`),
+    so nested/mutual left recursion can never evict an active head. -/
+theorem active_gen_survives_nested_lr_cycle
+    (t : LrMemoTable) (hwf : TableGenWf t)
+    (headRule innerRule p : Nat) (hDistinct : innerRule ≠ headRule)
+    (innerRes : Option Nat) (ps : List Nat) :
+    let t1 := insertActive t headRule p
+    let t2 := insertDone t1 innerRule p true innerRes
+    let t3 := bumpPosGen t2 p
+    lookup t3 innerRule p = none ∧
+    lookup t3 headRule p = some .active ∧
+    lookup (bumpMany t3 ps) headRule p = some .active := by
+  dsimp only
+  have hwf1 : TableGenWf (insertActive t headRule p) := hwf
+  have hInv :=
+    (bumpPosGen_invalidates_lr_at_pos
+      (insertActive t headRule p) hwf1 innerRule p innerRes).2
+  have hNePair : ¬(innerRule = headRule ∧ p = p) := fun h => hDistinct h.1
+  have hFindHead :
+      findSlot headRule p
+        (bumpPosGen (insertDone (insertActive t headRule p) innerRule p true innerRes) p).slots =
+      some ⟨headRule, p, ACTIVE_GEN, .active⟩ := by
+    simp only [bumpPosGen, insertDone]
+    rw [findSlot_upsert_other _ headRule p hNePair]
+    exact findSlot_upsert_same ⟨headRule, p, ACTIVE_GEN, .active⟩ t.slots
+  refine ⟨hInv, ?_, ?_⟩
+  · exact lookup_slot_of_active _ headRule p _ hFindHead rfl []
+  · exact lookup_slot_of_active _ headRule p _ hFindHead rfl ps
+
+/-- `upsertSlot` preserves pairwise key uniqueness `UniqueSlotKeys`. -/
+theorem upsertSlot_preserves_unique_keys (s : MemoSlot) (slots : List MemoSlot)
+    (hUniq : UniqueSlotKeys slots) :
+    UniqueSlotKeys (upsertSlot s slots) := by
+  refine ⟨?_, ?_⟩
+  · intro x hx
+    have hPred := (List.mem_filter.mp hx).2
+    intro hSame
+    rw [hSame.1, hSame.2] at hPred
+    simp at hPred
+  · induction slots with
+    | nil => trivial
+    | cons y ys ih =>
+        rcases hUniq with ⟨hyNotIn, hYsUniq⟩
+        simp only [List.filter]
+        split
+        · refine ⟨?_, ih hYsUniq⟩
+          intro z hz
+          exact hyNotIn z (List.mem_filter.mp hz).1
+        · exact ih hYsUniq
+
+private theorem findSlot_mem :
+    ∀ {rule pos : Nat} {slots : List MemoSlot} {s : MemoSlot},
+      findSlot rule pos slots = some s → s ∈ slots ∧ s.rule = rule ∧ s.pos = pos
+  | _, _, [], _, h => by cases h
+  | rule, pos, x :: xs, s, h => by
+      simp only [findSlot] at h
+      by_cases hx : (x.rule == rule && x.pos == pos) = true
+      · simp only [hx, ↓reduceIte, Option.some.injEq] at h
+        subst h
+        simp only [Bool.and_eq_true, beq_iff_eq] at hx
+        exact ⟨List.Mem.head _, hx.1, hx.2⟩
+      · have hxF : (x.rule == rule && x.pos == pos) = false := Bool.eq_false_iff.mpr hx
+        simp only [hxF, Bool.false_eq_true, ↓reduceIte] at h
+        rcases findSlot_mem h with ⟨hMem, hr, hp⟩
+        exact ⟨List.Mem.tail _ hMem, hr, hp⟩
+
+private theorem lookup_slots_filter_eq (lrGen : Nat → Nat) (rule pos : Nat) :
+    ∀ (slots : List MemoSlot),
+      UniqueSlotKeys slots →
+      lookup { lrGen := lrGen, slots := slots.filter (fun s => slotGenValid (lrGen s.pos) s.genTag) } rule pos =
+        lookup { lrGen := lrGen, slots := slots } rule pos
+  | [], _ => rfl
+  | s :: rest, ⟨hNotInRest, hRestUniq⟩ => by
+      simp only [List.filter]
+      by_cases hKey : (s.rule == rule && s.pos == pos) = true
+      · have hKeyEq : s.rule = rule ∧ s.pos = pos := by
+          simpa [Bool.and_eq_true, beq_iff_eq] using hKey
+        cases hVal : slotGenValid (lrGen s.pos) s.genTag with
+        | true =>
+            unfold lookup
+            dsimp only
+            simp only [findSlot, hKey, ↓reduceIte]
+        | false =>
+            unfold lookup
+            dsimp only
+            simp only [findSlot, hKey, ↓reduceIte]
+            rw [hKeyEq.2] at hVal
+            rw [hVal]
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            cases hFindF : findSlot rule pos (rest.filter (fun x => slotGenValid (lrGen x.pos) x.genTag)) with
+            | none => rfl
+            | some s2 =>
+                rcases findSlot_mem hFindF with ⟨hMemF, hr2, hp2⟩
+                have hMemRest : s2 ∈ rest := (List.mem_filter.mp hMemF).1
+                exfalso
+                exact hNotInRest s2 hMemRest ⟨hr2.trans hKeyEq.1.symm, hp2.trans hKeyEq.2.symm⟩
+      · have hKeyF : (s.rule == rule && s.pos == pos) = false := Bool.eq_false_iff.mpr hKey
+        cases hVal : slotGenValid (lrGen s.pos) s.genTag with
+        | true =>
+            have hLhs :
+                lookup { lrGen := lrGen, slots := s :: rest.filter (fun x => slotGenValid (lrGen x.pos) x.genTag) } rule pos =
+                lookup { lrGen := lrGen, slots := rest.filter (fun x => slotGenValid (lrGen x.pos) x.genTag) } rule pos := by
+              simp [lookup, findSlot, hKeyF]
+            have hRhs :
+                lookup { lrGen := lrGen, slots := s :: rest } rule pos =
+                lookup { lrGen := lrGen, slots := rest } rule pos := by
+              simp [lookup, findSlot, hKeyF]
+            rw [hLhs, hRhs]
+            exact lookup_slots_filter_eq lrGen rule pos rest hRestUniq
+        | false =>
+            have hRhs :
+                lookup { lrGen := lrGen, slots := s :: rest } rule pos =
+                lookup { lrGen := lrGen, slots := rest } rule pos := by
+              simp [lookup, findSlot, hKeyF]
+            rw [hRhs]
+            exact lookup_slots_filter_eq lrGen rule pos rest hRestUniq
+
+/-- Table growth compaction (`RtMemoTable::grow`) evicts stale LR entries while
+    preserving exact `lookup` results for every `(rule, pos)` under `UniqueSlotKeys`. -/
+theorem compactOnGrow_preserves_lookup
+    (t : LrMemoTable) (hUniq : UniqueSlotKeys t.slots) (rule pos : Nat) :
+    lookup (compactOnGrow t) rule pos = lookup t rule pos := by
+  rcases t with ⟨lrGen, slots⟩
+  exact lookup_slots_filter_eq lrGen rule pos slots hUniq
+
+/-- Necessity of `ACTIVE_GEN`: if an active frame at position `p` were tagged with
+    the ordinary position generation `t.lrGen p` instead of `ACTIVE_GEN`, a single
+    nested LR generation bump at `p` would mark the active frame invalid. -/
+theorem naive_pos_gen_active_evicted_by_bump
+    (t : LrMemoTable) (hwf : TableGenWf t) (p : Nat) :
+    slotGenValid ((bumpPosGen t p).lrGen p) (t.lrGen p) = false := by
+  have hb := bumpLrGenScalar_bounds_and_ne (t.lrGen p) (hwf p)
+  have hLtImm : t.lrGen p ≠ IMMORTAL_GEN := by
+    have := hwf p
+    unfold ACTIVE_GEN IMMORTAL_GEN at *
+    omega
+  have hLtAct : t.lrGen p ≠ ACTIVE_GEN := Nat.ne_of_lt (hwf p)
+  simp only [bumpPosGen, ↓reduceIte, slotGenValid]
+  rw [beq_false_of_ne hLtImm, beq_false_of_ne hLtAct, beq_false_of_ne hb.2.1.symm]
+  rfl
+
+/--
+info: 'ZedVerify.LrMemoGen.bumpLrGenScalar_bounds_and_ne' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms bumpLrGenScalar_bounds_and_ne
+
+/--
+info: 'ZedVerify.LrMemoGen.bumpMany_preserves_wf' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms bumpMany_preserves_wf
+
+/--
+info: 'ZedVerify.LrMemoGen.bumpPosGen_invalidates_lr_at_pos' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms bumpPosGen_invalidates_lr_at_pos
+
+/--
+info: 'ZedVerify.LrMemoGen.bumpPosGen_preserves_other_positions' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms bumpPosGen_preserves_other_positions
+
+/--
+info: 'ZedVerify.LrMemoGen.immortal_non_lr_survives_all_bumps' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms immortal_non_lr_survives_all_bumps
+
+/--
+info: 'ZedVerify.LrMemoGen.active_gen_survives_nested_lr_cycle' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms active_gen_survives_nested_lr_cycle
+
+/--
+info: 'ZedVerify.LrMemoGen.upsertSlot_preserves_unique_keys' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms upsertSlot_preserves_unique_keys
+
+/--
+info: 'ZedVerify.LrMemoGen.compactOnGrow_preserves_lookup' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms compactOnGrow_preserves_lookup
+
+/--
+info: 'ZedVerify.LrMemoGen.naive_pos_gen_active_evicted_by_bump' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms naive_pos_gen_active_evicted_by_bump
+
+-- Conformance vectors for `LrMemoGen`
+private def demoMemo0 : LrMemoTable :=
+  let t0 := emptyLrMemoTable
+  let t1 := insertActive t0 1 4        -- active outer LR head (rule 1, pos 4)
+  let t2 := insertDone t1 2 4 false (some 9) -- immortal non-LR rule 2 at pos 4
+  let t3 := insertDone t2 3 4 true (some 7)  -- completed inner LR rule 3 at pos 4
+  insertDone t3 3 8 true (some 12)     -- completed LR rule 3 at pos 8 != 4
+
+private def demoMemoAfterBump : LrMemoTable :=
+  compactOnGrow (bumpPosGen demoMemo0 4)
+
+#guard lookup demoMemo0 1 4 == some .active
+#guard lookup demoMemo0 2 4 == some (.done (some 9))
+#guard lookup demoMemo0 3 4 == some (.done (some 7))
+#guard lookup demoMemo0 3 8 == some (.done (some 12))
+#guard lookup demoMemoAfterBump 3 4 == none
+#guard lookup demoMemoAfterBump 1 4 == some .active
+#guard lookup demoMemoAfterBump 2 4 == some (.done (some 9))
+#guard lookup demoMemoAfterBump 3 8 == some (.done (some 12))
+#guard bumpLrGenScalar (ACTIVE_GEN - 1) == 0
+
+end LrMemoGen
+
+
+/-!
+## 15-Float Format `OverflowMode::Saturate` vs `IEEE` Clamping Bounds (`Float15Overflow`)
+
+Formalization of the complete 15-format CPU/GPU floating-point catalog
+(`f128`..`f4e2m1` + `e8m0` in `crates/zed-num/src/low_float/`):
+* Exact bit-partition layout (`signBits + expBits + mantBits = totalBits ≤ storageBits`)
+  and positive finite maxima across all 15 formats.
+* `OverflowMode.saturate` (`OverflowMode::Saturate` / OCP MX `satfinite`) strictly
+  maps all admissible out-of-range finite magnitudes to `±max_finite`, never `±Inf`
+  and never `NaN`.
+* `OverflowMode.ieee` (`OverflowMode::NonSaturate`) partitions the 15 formats into
+  three exact overflow regimes: `±Inf` on the 8 IEEE-infinity formats, `NaN` on the
+  4 NaN-only formats (`f8e4m3fn`, `f8e4m3fnuz`, `f8e5m2fnuz`, `e8m0`), and
+  `±max_finite` iff the format is finite-only (`f6e2m3`, `f6e3m2`, `f4e2m1`).
+* Signed saturating clamping `clampSigned M x` enforces closed bounds `[-M, +M]`,
+  strict `±M` saturation outside `[-M, +M]`, identity inside `[-M, +M]`,
+  monotonicity, and idempotence.
+-/
+namespace Float15Overflow
+
+/-- Complete 15-format floating-point catalog matching `zed_num::FloatFormat`. -/
+inductive FloatFormat15 where
+  | f128
+  | f64
+  | f32
+  | tf32
+  | f16
+  | bf16
+  | f8e4m3
+  | f8e4m3fn
+  | f8e4m3fnuz
+  | f8e5m2
+  | f8e5m2fnuz
+  | f6e2m3
+  | f6e3m2
+  | f4e2m1
+  | e8m0
+  deriving Repr, DecidableEq
+
+/-- Overflow rounding disposition matching `zed_num::OverflowMode`:
+    `.ieee` corresponds to `OverflowMode::NonSaturate` (IEEE / non-saturating),
+    and `.saturate` corresponds to `OverflowMode::Saturate` (`satfinite`). -/
+inductive OverflowMode where
+  | ieee
+  | saturate
+  deriving Repr, DecidableEq
+
+/-- Static layout, special-value capability, and dynamic-range descriptor for one format. -/
+structure FormatSpec15 where
+  totalBits : Nat
+  storageBits : Nat
+  signBits : Nat
+  expBits : Nat
+  mantBits : Nat
+  hasInf : Bool
+  hasNan : Bool
+  hasSignedZero : Bool
+  isFnuz : Bool
+  storageOnly : Bool
+  /-- Significand `S > 0` of `max_finite = S * 2^maxExp2`. -/
+  maxSig : Nat
+  /-- Binary exponent of `max_finite = S * 2^maxExp2`. -/
+  maxExp2 : Int
+  deriving Repr, DecidableEq
+
+/-- Exact 15-entry specification table mirroring `zed_num::low_float::spec_table::FORMAT_SPECS`. -/
+def specOf : FloatFormat15 → FormatSpec15
+  | .f128       => ⟨128, 128, 1, 15, 112, true,  true,  true,  false, false, 1, 16383⟩
+  | .f64        => ⟨64,  64,  1, 11, 52,  true,  true,  true,  false, false, 9007199254740991, 971⟩
+  | .f32        => ⟨32,  32,  1, 8,  23,  true,  true,  true,  false, false, 16777215, 104⟩
+  | .tf32       => ⟨19,  32,  1, 8,  10,  true,  true,  true,  false, false, 2047, 117⟩
+  | .f16        => ⟨16,  16,  1, 5,  10,  true,  true,  true,  false, false, 65504, 0⟩
+  | .bf16       => ⟨16,  16,  1, 8,  7,   true,  true,  true,  false, false, 255, 120⟩
+  | .f8e4m3     => ⟨8,   8,   1, 4,  3,   true,  true,  true,  false, false, 240, 0⟩
+  | .f8e4m3fn   => ⟨8,   8,   1, 4,  3,   false, true,  true,  false, false, 448, 0⟩
+  | .f8e4m3fnuz => ⟨8,   8,   1, 4,  3,   false, true,  false, true,  false, 240, 0⟩
+  | .f8e5m2     => ⟨8,   8,   1, 5,  2,   true,  true,  true,  false, false, 57344, 0⟩
+  | .f8e5m2fnuz => ⟨8,   8,   1, 5,  2,   false, true,  false, true,  false, 57344, 0⟩
+  | .f6e2m3     => ⟨6,   6,   1, 2,  3,   false, false, true,  false, true,  15, -1⟩
+  | .f6e3m2     => ⟨6,   6,   1, 3,  2,   false, false, true,  false, true,  28, 0⟩
+  | .f4e2m1     => ⟨4,   4,   1, 2,  1,   false, false, true,  false, true,  6, 0⟩
+  | .e8m0       => ⟨8,   8,   0, 8,  0,   false, true,  false, false, true,  1, 127⟩
+
+/-- Complete canonical list of all 15 floating-point formats. -/
+def allFormats15 : List FloatFormat15 :=
+  [ .f128, .f64, .f32, .tf32, .f16, .bf16, .f8e4m3, .f8e4m3fn,
+    .f8e4m3fnuz, .f8e5m2, .f8e5m2fnuz, .f6e2m3, .f6e3m2, .f4e2m1, .e8m0 ]
+
+/-- Admissible finite input sign for `fmt`: unsigned scale `e8m0` requires `neg = false`;
+    all 14 signed formats accept both `neg = false` and `neg = true`. -/
+def AdmissibleSign (fmt : FloatFormat15) (neg : Bool) : Prop :=
+  fmt ≠ .e8m0 ∨ neg = false
+
+/-- Classified carrier value produced by rounding/encoding a finite real input. -/
+inductive EncodedClass where
+  | inRangeFinite (neg : Bool) (magTwice : Nat)
+  | maxFinite (neg : Bool)
+  | inf (neg : Bool)
+  | nan
+  deriving Repr, DecidableEq
+
+/-- `true` iff the encoded result is a finite representable value (never `±Inf` or `NaN`). -/
+def EncodedClass.isFinite : EncodedClass → Bool
+  | .inRangeFinite _ _ => true
+  | .maxFinite _ => true
+  | .inf _ => false
+  | .nan => false
+
+/-- `true` iff the encoded result is `±Inf`. -/
+def EncodedClass.isInf : EncodedClass → Bool
+  | .inf _ => true
+  | _ => false
+
+/-- `true` iff the encoded result is `NaN`. -/
+def EncodedClass.isNan : EncodedClass → Bool
+  | .nan => true
+  | _ => false
+
+/-- Overflow disposition matching `encode_inf_overflow_u128` and `encode_e8m0_overflow`
+    in `crates/zed-num/src/low_float/ratio_encode.rs`. -/
+def encodeOverflow (fmt : FloatFormat15) (mode : OverflowMode) (neg : Bool) : EncodedClass :=
+  match fmt with
+  | .e8m0 =>
+      if neg then .nan
+      else match mode with
+        | .saturate => .maxFinite false
+        | .ieee => .nan
+  | _ =>
+      let s := specOf fmt
+      if mode == .saturate || (!s.hasInf && !s.hasNan) then
+        .maxFinite neg
+      else if s.hasInf then
+        .inf neg
+      else
+        .nan
+
+/-- Full finite-input encoder classifying zero sign canonicalization, in-range finite
+    values (`magTwice ≤ maxTwice`), and out-of-range overflow (`maxTwice < magTwice`). -/
+def encodeFiniteInput
+    (fmt : FloatFormat15) (mode : OverflowMode)
+    (neg : Bool) (magTwice maxTwice : Nat) : EncodedClass :=
+  if fmt == .e8m0 && neg then
+    .nan
+  else if fmt == .e8m0 && magTwice == 0 then
+    match mode with
+    | .saturate => .inRangeFinite false 0
+    | .ieee => .nan
+  else if magTwice == 0 then
+    let effNeg := neg && (specOf fmt).hasSignedZero
+    .inRangeFinite effNeg 0
+  else if maxTwice < magTwice then
+    encodeOverflow fmt mode neg
+  else if magTwice == maxTwice then
+    .maxFinite neg
+  else
+    .inRangeFinite neg magTwice
+
+/-- Exact signed clamping function onto `[-maxPos, +maxPos]` for `maxPos > 0`. -/
+def clampSigned (maxPos x : Int) : Int :=
+  if maxPos < x then maxPos
+  else if x < -maxPos then -maxPos
+  else x
+
+/-- `allFormats15` enumerates every `FloatFormat15` variant with exact count `15`. -/
+theorem all_15_formats_complete :
+    allFormats15.length = 15 ∧ ∀ fmt : FloatFormat15, fmt ∈ allFormats15 := by
+  refine ⟨rfl, ?_⟩
+  intro fmt
+  cases fmt <;> decide
+
+/-- Bit-layout partition soundness across all 15 formats:
+    `signBits + expBits + mantBits = totalBits ≤ storageBits` and `0 < maxSig`. -/
+theorem all_15_bit_layout_exact (fmt : FloatFormat15) :
+    (specOf fmt).signBits + (specOf fmt).expBits + (specOf fmt).mantBits = (specOf fmt).totalBits ∧
+    (specOf fmt).totalBits ≤ (specOf fmt).storageBits ∧
+    0 < (specOf fmt).maxSig := by
+  cases fmt <;> decide
+
+/-- Under `OverflowMode.saturate`, every admissible finite overflow maps strictly
+    to `.maxFinite neg` (`±max_finite`), never `±Inf` and never `NaN`, across all 15 formats. -/
+theorem saturate_overflow_always_max_finite
+    (fmt : FloatFormat15) (neg : Bool) (hSign : AdmissibleSign fmt neg) :
+    encodeOverflow fmt .saturate neg = .maxFinite neg ∧
+    (encodeOverflow fmt .saturate neg).isFinite = true ∧
+    (encodeOverflow fmt .saturate neg).isInf = false ∧
+    (encodeOverflow fmt .saturate neg).isNan = false := by
+  unfold AdmissibleSign at hSign
+  cases fmt <;> cases neg <;> simp_all [encodeOverflow, EncodedClass.isFinite, EncodedClass.isInf, EncodedClass.isNan]
+
+/-- Under `OverflowMode.saturate`, encoding any admissible finite input (zero,
+    in-range, boundary, or out-of-range) always produces a finite value and maps
+    every out-of-range magnitude `maxTwice < magTwice` (`0 < magTwice`) strictly
+    to `.maxFinite neg`, never `±Inf` or `NaN`. -/
+theorem saturate_finite_never_inf_nan
+    (fmt : FloatFormat15) (neg : Bool) (magTwice maxTwice : Nat)
+    (hSign : AdmissibleSign fmt neg) :
+    (encodeFiniteInput fmt .saturate neg magTwice maxTwice).isFinite = true ∧
+    (encodeFiniteInput fmt .saturate neg magTwice maxTwice).isInf = false ∧
+    (encodeFiniteInput fmt .saturate neg magTwice maxTwice).isNan = false ∧
+    (0 < magTwice → maxTwice < magTwice →
+      encodeFiniteInput fmt .saturate neg magTwice maxTwice = .maxFinite neg) := by
+  have hOvf := saturate_overflow_always_max_finite fmt neg hSign
+  unfold encodeFiniteInput
+  have hNotE8Neg : (fmt == .e8m0 && neg) = false := by
+    unfold AdmissibleSign at hSign
+    rcases hSign with hNe | hFalse
+    · simp [beq_false_of_ne hNe]
+    · simp [hFalse]
+  rw [hNotE8Neg]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  by_cases hZero : magTwice = 0
+  · subst hZero
+    cases (fmt == .e8m0) <;>
+      simp [EncodedClass.isFinite, EncodedClass.isInf, EncodedClass.isNan]
+  · have hZeroB : (magTwice == 0) = false := beq_false_of_ne hZero
+    have hE8Zero : (fmt == .e8m0 && (magTwice == 0)) = false := by simp [hZeroB]
+    rw [hE8Zero, hZeroB]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    split
+    · rename_i hGt
+      rw [hOvf.1]
+      exact ⟨rfl, rfl, rfl, fun _ _ => rfl⟩
+    · rename_i hNotGt
+      split <;> exact ⟨rfl, rfl, rfl, fun _ hLt => absurd hLt hNotGt⟩
+
+/-- Exact 3-way partition of `OverflowMode.ieee` (`NonSaturate`) across the 15 formats:
+    formats with `hasInf` yield `.inf neg`, formats without `hasInf` but with `hasNan`
+    yield `.nan`, and finite-only formats (`!hasInf && !hasNan`) yield `.maxFinite neg`. -/
+theorem ieee_overflow_trichotomy_15
+    (fmt : FloatFormat15) (neg : Bool) (hSign : AdmissibleSign fmt neg) :
+    ((specOf fmt).hasInf = true → encodeOverflow fmt .ieee neg = .inf neg) ∧
+    ((specOf fmt).hasInf = false ∧ (specOf fmt).hasNan = true →
+      encodeOverflow fmt .ieee neg = .nan) ∧
+    ((specOf fmt).hasInf = false ∧ (specOf fmt).hasNan = false →
+      encodeOverflow fmt .ieee neg = .maxFinite neg) := by
+  unfold AdmissibleSign at hSign
+  cases fmt <;> cases neg <;> simp_all [encodeOverflow, specOf]
+
+/-- `OverflowMode.ieee` and `OverflowMode.saturate` agree on finite overflow if and
+    only if the format is one of the 3 finite-only sub-byte formats (`f6e2m3`, `f6e3m2`, `f4e2m1`). -/
+theorem ieee_eq_saturate_overflow_iff_finite_only
+    (fmt : FloatFormat15) (neg : Bool) (hSign : AdmissibleSign fmt neg) :
+    encodeOverflow fmt .ieee neg = encodeOverflow fmt .saturate neg ↔
+      (fmt = .f6e2m3 ∨ fmt = .f6e3m2 ∨ fmt = .f4e2m1) := by
+  unfold AdmissibleSign at hSign
+  cases fmt <;> cases neg <;> simp_all [encodeOverflow, specOf]
+
+/-- Exact algebraic clamping laws for `clampSigned maxPos x` (`0 < maxPos`):
+    1. Closed interval bounds `-maxPos ≤ clampSigned maxPos x ≤ maxPos`.
+    2. Strict `±maxPos` saturation on out-of-range inputs (`maxPos < x` or `x < -maxPos`).
+    3. Identity on in-range inputs (`-maxPos ≤ x ≤ maxPos`).
+    4. Monotonicity (`x ≤ y → clampSigned maxPos x ≤ clampSigned maxPos y`).
+    5. Idempotence (`clampSigned maxPos (clampSigned maxPos x) = clampSigned maxPos x`). -/
+theorem clampSigned_bounds_mono_idem (maxPos : Int) (hPos : 0 < maxPos) :
+    (∀ x, -maxPos ≤ clampSigned maxPos x ∧ clampSigned maxPos x ≤ maxPos) ∧
+    (∀ x, (maxPos < x → clampSigned maxPos x = maxPos) ∧
+          (x < -maxPos → clampSigned maxPos x = -maxPos)) ∧
+    (∀ x, -maxPos ≤ x → x ≤ maxPos → clampSigned maxPos x = x) ∧
+    (∀ x y, x ≤ y → clampSigned maxPos x ≤ clampSigned maxPos y) ∧
+    (∀ x, clampSigned maxPos (clampSigned maxPos x) = clampSigned maxPos x) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro x
+    unfold clampSigned
+    split <;> (try split) <;> omega
+  · intro x
+    constructor
+    · intro hGt
+      unfold clampSigned
+      simp [hGt]
+    · intro hLt
+      unfold clampSigned
+      have hNotGt : ¬(maxPos < x) := by omega
+      simp [hNotGt, hLt]
+  · intro x hLo hHi
+    unfold clampSigned
+    have h1 : ¬(maxPos < x) := by omega
+    have h2 : ¬(x < -maxPos) := by omega
+    simp [h1, h2]
+  · intro x y hxy
+    unfold clampSigned
+    split <;> (try split) <;> (try split) <;> (try split) <;> omega
+  · intro x
+    unfold clampSigned
+    by_cases h1 : maxPos < x
+    · simp only [h1, ↓reduceIte]
+      have ha : ¬(maxPos < maxPos) := by omega
+      have hb : ¬(maxPos < -maxPos) := by omega
+      simp [ha, hb]
+    · simp only [h1, ↓reduceIte]
+      by_cases h2 : x < -maxPos
+      · simp only [h2, ↓reduceIte]
+        have ha : ¬(maxPos < -maxPos) := by omega
+        have hb : ¬(-maxPos < -maxPos) := by omega
+        simp [ha, hb]
+      · simp [h1, h2]
+
+/-- FNUZ unsigned-zero canonicalization (`f8e4m3fnuz`, `f8e5m2fnuz`): `-0.0`
+    encodes to `+0.0` (`.inRangeFinite false 0`) without colliding with `0x80` NaN. -/
+theorem fnuz_neg_zero_to_pos_zero
+    (fmt : FloatFormat15) (mode : OverflowMode) (maxTwice : Nat)
+    (hFnuz : (specOf fmt).isFnuz = true) :
+    (specOf fmt).hasSignedZero = false ∧
+    encodeFiniteInput fmt mode true 0 maxTwice = .inRangeFinite false 0 := by
+  cases fmt <;> simp_all [specOf, encodeFiniteInput]
+
+/--
+info: 'ZedVerify.Float15Overflow.all_15_formats_complete' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms all_15_formats_complete
+
+/--
+info: 'ZedVerify.Float15Overflow.all_15_bit_layout_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms all_15_bit_layout_exact
+
+/--
+info: 'ZedVerify.Float15Overflow.saturate_overflow_always_max_finite' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms saturate_overflow_always_max_finite
+
+/--
+info: 'ZedVerify.Float15Overflow.saturate_finite_never_inf_nan' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms saturate_finite_never_inf_nan
+
+/--
+info: 'ZedVerify.Float15Overflow.ieee_overflow_trichotomy_15' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ieee_overflow_trichotomy_15
+
+/--
+info: 'ZedVerify.Float15Overflow.ieee_eq_saturate_overflow_iff_finite_only' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ieee_eq_saturate_overflow_iff_finite_only
+
+/--
+info: 'ZedVerify.Float15Overflow.clampSigned_bounds_mono_idem' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms clampSigned_bounds_mono_idem
+
+/--
+info: 'ZedVerify.Float15Overflow.fnuz_neg_zero_to_pos_zero' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms fnuz_neg_zero_to_pos_zero
+
+-- Conformance vectors mirroring `t06_numerics_floats_subbyte_rat_decimal.zed`
+#guard encodeOverflow .f8e4m3fn .saturate false == .maxFinite false
+#guard encodeOverflow .f8e4m3fn .ieee false == .nan
+#guard encodeOverflow .f8e5m2 .saturate true == .maxFinite true
+#guard encodeOverflow .f8e5m2 .ieee true == .inf true
+#guard encodeOverflow .f4e2m1 .saturate false == .maxFinite false
+#guard encodeOverflow .f4e2m1 .ieee false == .maxFinite false
+#guard encodeOverflow .f6e2m3 .ieee true == .maxFinite true
+#guard encodeOverflow .e8m0 .saturate false == .maxFinite false
+#guard encodeOverflow .e8m0 .ieee false == .nan
+#guard encodeFiniteInput .f8e4m3fnuz .ieee true 0 480 == .inRangeFinite false 0
+#guard clampSigned 448 999 == 448
+#guard clampSigned 448 (-999) == -448
+#guard clampSigned 448 (-120) == -120
+
+end Float15Overflow
+
+
+/-!
+## Anti-Diagonal Tiled Wavefront Schedule & Serial/Parallel Equivalence (`TiledWavefront`)
+
+Formalization of 2D `R × C` anti-diagonal tiled wavefront execution
+(`crates/zed-rt/src/wavefront_tile.rs`, `crates/zed-rt/src/wavefront_tile/exec.rs`,
+and `crates/zed-codegen/src/wavefront_tiled/unswitch.rs`):
+* For any tile `(r, c)` on anti-diagonal wave `w = r + c`, all three predecessors
+  `(r - 1, c)`, `(r, c - 1)`, and `(r - 1, c - 1)` lie strictly on earlier waves
+  `w - 1 < w` and `w - 2 < w`.
+* All tiles sharing wave `w` are mutually independent (neither direct nor
+  transitive dependencies exist between them, and distinct tiles on wave `w` have
+  strictly distinct row and column indices).
+* Cell-level dependencies `(i - 1, j)`, `(i, j - 1)`, `(i - 1, j - 1)` under any
+  tile sizes `tileR ≥ 1, tileC ≥ 1` map either to the same tile `(i / tileR, j / tileC)`
+  or to a strict tile predecessor on wave `< w`.
+* Boundary-unswitched interior tiles (`classifyTileRegion r0 c0 = .interior`)
+  guarantee `1 ≤ r ∧ 1 ≤ c` for every cell in the tile without per-cell guards.
+* Executing waves `w = 0, 1, ...` sequentially while evaluating all tiles within
+  each wave concurrently against the frozen pre-wave state (under any arbitrary
+  worker count or work-stealing permutation) produces the exact bit-identical
+  grid output as row-major serial execution for every deterministic tile kernel.
+-/
+namespace TiledWavefront
+
+/-- 2D tile coordinate `(r, c)`. -/
+abbrev TileCoord := Nat × Nat
+
+/-- Anti-diagonal wave index `w(r, c) = r + c`. -/
+def tileWave (t : TileCoord) : Nat := t.1 + t.2
+
+/-- Direct 2D DP tile data dependence `p → q` (`north`, `west`, or `diag`). -/
+inductive IsTilePred : TileCoord → TileCoord → Prop where
+  | north (r c : Nat) : IsTilePred (r, c) (r + 1, c)
+  | west (r c : Nat) : IsTilePred (r, c) (r, c + 1)
+  | diag (r c : Nat) : IsTilePred (r, c) (r + 1, c + 1)
+
+/-- Non-empty transitive tile dependence path `p →⁺ q`. -/
+inductive TileReaches : TileCoord → TileCoord → Prop where
+  | single {p q : TileCoord} : IsTilePred p q → TileReaches p q
+  | step {p m q : TileCoord} : IsTilePred p m → TileReaches m q → TileReaches p q
+
+/-- Every direct predecessor `p` of `q` lies strictly on an earlier wave `tileWave p < tileWave q`. -/
+theorem tile_pred_wave_strict_lt {p q : TileCoord} (h : IsTilePred p q) :
+    tileWave p < tileWave q := by
+  cases h <;> (unfold tileWave; dsimp only; omega)
+
+/-- Explicit predecessor wave bounds for tile `(r, c)` on wave `w = r + c`:
+    `(r - 1, c)` and `(r, c - 1)` lie on wave `w - 1 < w`, and `(r - 1, c - 1)`
+    lies on wave `w - 2 < w`. -/
+theorem tile_preds_strict_earlier_wave (r c : Nat) :
+    (0 < r → tileWave (r - 1, c) = tileWave (r, c) - 1 ∧ tileWave (r - 1, c) < tileWave (r, c)) ∧
+    (0 < c → tileWave (r, c - 1) = tileWave (r, c) - 1 ∧ tileWave (r, c - 1) < tileWave (r, c)) ∧
+    (0 < r ∧ 0 < c →
+      tileWave (r - 1, c - 1) = tileWave (r, c) - 2 ∧ tileWave (r - 1, c - 1) < tileWave (r, c)) := by
+  unfold tileWave
+  dsimp only
+  refine ⟨fun _ => by omega, fun _ => by omega, fun _ => by omega⟩
+
+/-- Every non-empty transitive dependence path strictly increases `tileWave`. -/
+theorem tile_reaches_wave_strict_lt {p q : TileCoord} (h : TileReaches p q) :
+    tileWave p < tileWave q := by
+  induction h with
+  | single hp => exact tile_pred_wave_strict_lt hp
+  | step hp _ ih => exact Nat.lt_trans (tile_pred_wave_strict_lt hp) ih
+
+/-- Mutual independence of every anti-diagonal wave: any two tiles `p, q` with
+    `tileWave p = tileWave q` have zero direct or transitive dependencies in either
+    direction, and if `p ≠ q` then both their row and column coordinates are distinct
+    (guaranteeing disjoint horizontal and vertical frontier slice writes). -/
+theorem same_wave_mutually_independent {p q : TileCoord} (hw : tileWave p = tileWave q) :
+    ¬ IsTilePred p q ∧
+    ¬ IsTilePred q p ∧
+    ¬ TileReaches p q ∧
+    ¬ TileReaches q p ∧
+    (p ≠ q → p.1 ≠ q.1 ∧ p.2 ≠ q.2) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro h; have := tile_pred_wave_strict_lt h; omega
+  · intro h; have := tile_pred_wave_strict_lt h; omega
+  · intro h; have := tile_reaches_wave_strict_lt h; omega
+  · intro h; have := tile_reaches_wave_strict_lt h; omega
+  · intro hne
+    rcases p with ⟨r1, c1⟩
+    rcases q with ⟨r2, c2⟩
+    unfold tileWave at hw
+    dsimp only at hw ⊢
+    constructor
+    · intro hr
+      apply hne
+      have hc : c1 = c2 := by omega
+      rw [hr, hc]
+    · intro hc
+      apply hne
+      have hr : r1 = r2 := by omega
+      rw [hr, hc]
+
+private theorem nat_succ_div_eq_or_succ (i k : Nat) (hk : 0 < k) :
+    (i + 1) / k = i / k ∨ (i + 1) / k = i / k + 1 := by
+  have hle : i / k ≤ (i + 1) / k := Nat.div_le_div_right (Nat.le_succ i)
+  have h1 := Nat.div_add_mod i k
+  have h2 := Nat.div_add_mod (i + 1) k
+  have hm1 : i % k < k := Nat.mod_lt i hk
+  have hm2 : (i + 1) % k < k := Nat.mod_lt (i + 1) hk
+  by_cases hgt : i / k + 2 ≤ (i + 1) / k
+  · exfalso
+    have hmul : k * (i / k + 2) ≤ k * ((i + 1) / k) := Nat.mul_le_mul_left k hgt
+    rw [Nat.mul_add, Nat.mul_two] at hmul
+    omega
+  · omega
+
+/-- Cell-to-tile dependence lifting: for any positive tile dimensions `tileR, tileC ≥ 1`,
+    every cell-level 2D DP dependence `IsTilePred p q` maps either to the same tile
+    `(p.1 / tileR, p.2 / tileC) = (q.1 / tileR, q.2 / tileC)` or to a strict tile
+    predecessor `IsTilePred (p.1 / tileR, p.2 / tileC) (q.1 / tileR, q.2 / tileC)`. -/
+theorem cell_dep_lifts_to_tile_schedule
+    (tileR tileC : Nat) {p q : TileCoord}
+    (hR : 0 < tileR) (hC : 0 < tileC)
+    (hCell : IsTilePred p q) :
+    (p.1 / tileR, p.2 / tileC) = (q.1 / tileR, q.2 / tileC) ∨
+    IsTilePred (p.1 / tileR, p.2 / tileC) (q.1 / tileR, q.2 / tileC) := by
+  cases hCell with
+  | north r c =>
+      dsimp only
+      rcases nat_succ_div_eq_or_succ r tileR hR with hEq | hStep
+      · left; rw [hEq]
+      · right; rw [hStep]; exact IsTilePred.north (r / tileR) (c / tileC)
+  | west r c =>
+      dsimp only
+      rcases nat_succ_div_eq_or_succ c tileC hC with hEq | hStep
+      · left; rw [hEq]
+      · right; rw [hStep]; exact IsTilePred.west (r / tileR) (c / tileC)
+  | diag r c =>
+      dsimp only
+      rcases nat_succ_div_eq_or_succ r tileR hR with hEqR | hStepR <;>
+        rcases nat_succ_div_eq_or_succ c tileC hC with hEqC | hStepC
+      · left; rw [hEqR, hEqC]
+      · right; rw [hEqR, hStepC]; exact IsTilePred.west (r / tileR) (c / tileC)
+      · right; rw [hStepR, hEqC]; exact IsTilePred.north (r / tileR) (c / tileC)
+      · right; rw [hStepR, hStepC]; exact IsTilePred.diag (r / tileR) (c / tileC)
+
+/-- Active tile-row range `(tiLo, tiHi)` on anti-diagonal `w`, mirroring
+    `TileGridLayout::diag_tile_row_range` in `crates/zed-rt/src/wavefront_tile.rs`. -/
+def diagTileRowRange (tiCount tjCount w : Nat) : Nat × Nat :=
+  if tiCount == 0 || tjCount == 0 then
+    (1, 0)
+  else
+    (w - (tjCount - 1), min w (tiCount - 1))
+
+/-- Exact characterization of `diagTileRowRange`: for every valid diagonal
+    `w < tiCount + tjCount - 1`, `(r, c)` is an in-bounds tile on wave `w` iff
+    `tiLo ≤ r ≤ tiHi` and `c = w - r`, and the range is always non-empty (`tiLo ≤ tiHi`). -/
+theorem diagTileRowRange_exact
+    (tiCount tjCount w r c : Nat)
+    (hR : 0 < tiCount) (hC : 0 < tjCount)
+    (hw : w < tiCount + tjCount - 1) :
+    (diagTileRowRange tiCount tjCount w).1 ≤ (diagTileRowRange tiCount tjCount w).2 ∧
+    ((r < tiCount ∧ c < tjCount ∧ r + c = w) ↔
+      ((diagTileRowRange tiCount tjCount w).1 ≤ r ∧
+       r ≤ (diagTileRowRange tiCount tjCount w).2 ∧
+       c = w - r)) := by
+  have hRB : (tiCount == 0) = false := beq_false_of_ne (Nat.ne_of_gt hR)
+  have hCB : (tjCount == 0) = false := beq_false_of_ne (Nat.ne_of_gt hC)
+  simp only [diagTileRowRange, hRB, hCB, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+  omega
+
+/-- Tile region classification matching `zed_codegen::wavefront_tiled::WavefrontTileRegion`. -/
+inductive TileRegionKind where
+  | border
+  | interior
+  deriving Repr, DecidableEq
+
+/-- Classifies tile origin `(r0, c0)` matching `classify_tile_region`. -/
+def classifyTileRegion (r0 c0 : Nat) : TileRegionKind :=
+  if 0 < r0 && 0 < c0 then .interior else .border
+
+/-- Soundness of interior tile boundary unswitching: every cell `(r, c)` inside an
+    `.interior` tile (`r0 ≤ r < r1`, `c0 ≤ c < c1`) satisfies `1 ≤ r ∧ 1 ≤ c`,
+    so `r - 1` and `c - 1` never underflow. -/
+theorem interior_unswitch_bounds_safe
+    (r0 r1 c0 c1 r c : Nat)
+    (hInt : classifyTileRegion r0 c0 = .interior)
+    (hr : r0 ≤ r ∧ r < r1)
+    (hc : c0 ≤ c ∧ c < c1) :
+    1 ≤ r ∧ 1 ≤ c := by
+  unfold classifyTileRegion at hInt
+  split at hInt
+  · rename_i hPos
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hPos
+    omega
+  · cases hInt
+
+/-- Grid state mapping `(r, c)` tile coordinates to computed values `α`. -/
+abbrev GridState (α : Type) := Nat → Nat → α
+
+/-- Functional single-tile write updating `(t.1, t.2)` to `v`. -/
+def writeTile {α : Type} (st : GridState α) (t : TileCoord) (v : α) : GridState α :=
+  fun r c => if r = t.1 ∧ c = t.2 then v else st r c
+
+/-- Pure deterministic tile transition kernel reading only `(north, west, diag)`. -/
+abbrev TileKernel (α : Type) := TileCoord → Option α → Option α → Option α → α
+
+/-- Evaluates tile `t` against grid state `st` by reading only its immediate predecessors. -/
+def stepTile {α : Type} (k : TileKernel α) (st : GridState α) (t : TileCoord) : α :=
+  let north := if 0 < t.1 then some (st (t.1 - 1) t.2) else none
+  let west  := if 0 < t.2 then some (st t.1 (t.2 - 1)) else none
+  let diag  := if 0 < t.1 ∧ 0 < t.2 then some (st (t.1 - 1) (t.2 - 1)) else none
+  k t north west diag
+
+/-- Unique mathematical solution of the 2D tile recurrence DAG. -/
+def dagVal {α : Type} (k : TileKernel α) : Nat → Nat → α
+  | 0, 0 => k (0, 0) none none none
+  | 0, c + 1 => k (0, c + 1) none (some (dagVal k 0 c)) none
+  | r + 1, 0 => k (r + 1, 0) (some (dagVal k r 0)) none none
+  | r + 1, c + 1 =>
+      k (r + 1, c + 1) (some (dagVal k r (c + 1))) (some (dagVal k (r + 1) c)) (some (dagVal k r c))
+
+private theorem stepTile_dagVal {α : Type} (k : TileKernel α) (r c : Nat) :
+    stepTile k (dagVal k) (r, c) = dagVal k r c := by
+  cases r <;> cases c <;> simp [stepTile, dagVal]
+
+private theorem stepTile_congr {α : Type} (k : TileKernel α)
+    (st1 st2 : GridState α) (t : TileCoord)
+    (hPreds : ∀ p : TileCoord, IsTilePred p t → st1 p.1 p.2 = st2 p.1 p.2) :
+    stepTile k st1 t = stepTile k st2 t := by
+  rcases t with ⟨r, c⟩
+  unfold stepTile
+  dsimp only
+  have hN : (if 0 < r then some (st1 (r - 1) c) else none) =
+            (if 0 < r then some (st2 (r - 1) c) else none) := by
+    by_cases hr : 0 < r
+    · have hp : IsTilePred (r - 1, c) (r, c) := by
+        have hEq : r - 1 + 1 = r := by omega
+        rw [← hEq]; exact IsTilePred.north (r - 1) c
+      simp [hr, hPreds (r - 1, c) hp]
+    · simp [hr]
+  have hW : (if 0 < c then some (st1 r (c - 1)) else none) =
+            (if 0 < c then some (st2 r (c - 1)) else none) := by
+    by_cases hc : 0 < c
+    · have hp : IsTilePred (r, c - 1) (r, c) := by
+        have hEq : c - 1 + 1 = c := by omega
+        rw [← hEq]; exact IsTilePred.west r (c - 1)
+      simp [hc, hPreds (r, c - 1) hp]
+    · simp [hc]
+  have hD : (if 0 < r ∧ 0 < c then some (st1 (r - 1) (c - 1)) else none) =
+            (if 0 < r ∧ 0 < c then some (st2 (r - 1) (c - 1)) else none) := by
+    by_cases hrc : 0 < r ∧ 0 < c
+    · have hp : IsTilePred (r - 1, c - 1) (r, c) := by
+        have hr1 : r - 1 + 1 = r := by omega
+        have hc1 : c - 1 + 1 = c := by omega
+        rw [← hr1, ← hc1]; exact IsTilePred.diag (r - 1) (c - 1)
+      simp [hrc, hPreds (r - 1, c - 1) hp]
+    · simp [hrc]
+  rw [hN, hW, hD]
+
+/-- Sequential state-threading execution over a coordinate schedule. -/
+def execSeqSchedule {α : Type} (k : TileKernel α) : GridState α → List TileCoord → GridState α
+  | st, [] => st
+  | st, t :: ts => execSeqSchedule k (writeTile st t (stepTile k st t)) ts
+
+/-- Coordinates `(r, 0), (r, 1), ..., (r, numCols - 1)` of row `r`. -/
+def rowCoords (r numCols : Nat) : List TileCoord :=
+  (List.range numCols).map (fun c => (r, c))
+
+/-- Row-major coordinate schedule over `numRows × numCols`. -/
+def rowMajorCoords (numRows numCols : Nat) : List TileCoord :=
+  (List.range numRows).flatMap (fun r => rowCoords r numCols)
+
+/-- Serial row-major tile executor. -/
+def runSerialRowMajor {α : Type}
+    (k : TileKernel α) (numRows numCols : Nat) (init : GridState α) : GridState α :=
+  execSeqSchedule k init (rowMajorCoords numRows numCols)
+
+/-- Commits a batch of simultaneously computed `(coord, val)` updates from one wave. -/
+def commitBatch {α : Type} : GridState α → List (TileCoord × α) → GridState α
+  | st, [] => st
+  | st, (t, v) :: rest => commitBatch (writeTile st t v) rest
+
+/-- Parallel single-wave executor: every tile in `waveTiles` reads exclusively from
+    the frozen pre-wave snapshot `st` (zero intra-wave visibility between workers),
+    then all wave results are committed. -/
+def execParallelWave {α : Type}
+    (k : TileKernel α) (st : GridState α) (waveTiles : List TileCoord) : GridState α :=
+  commitBatch st (waveTiles.map (fun t => (t, stepTile k st t)))
+
+/-- Executes anti-diagonal waves `w0, w0 + 1, ..., w0 + cnt - 1` sequentially across
+    waves and concurrently within each wave according to `waveSchedule`. -/
+def execWaveRange {α : Type}
+    (k : TileKernel α) (waveSchedule : Nat → List TileCoord) :
+    Nat → Nat → GridState α → GridState α
+  | _, 0, st => st
+  | w0, cnt + 1, st =>
+      execWaveRange k waveSchedule (w0 + 1) cnt (execParallelWave k st (waveSchedule w0))
+
+/-- Parallel anti-diagonal tiled wavefront executor parameterized by any per-wave
+    worker-stealing schedule `waveSchedule`. -/
+def runParallelWaves {α : Type}
+    (k : TileKernel α) (numRows numCols : Nat)
+    (waveSchedule : Nat → List TileCoord) (init : GridState α) : GridState α :=
+  execWaveRange k waveSchedule 0 (numRows + numCols) init
+
+/-- Admissibility of a per-wave worker schedule: wave `w` visits every in-bounds
+    tile `(r, c)` with `r + c = w` (in any arbitrary worker permutation) and only
+    tiles lying on wave `w`. -/
+def ValidWaveSchedule (numRows numCols : Nat) (waveSchedule : Nat → List TileCoord) : Prop :=
+  (∀ w r c, r < numRows → c < numCols → (r + c = w ↔ (r, c) ∈ waveSchedule w)) ∧
+  (∀ w t, t ∈ waveSchedule w → tileWave t = w)
+
+/-- Canonical anti-diagonal wave enumeration (proving `ValidWaveSchedule` is always inhabited). -/
+def canonicalWaveSchedule (numRows numCols w : Nat) : List TileCoord :=
+  (List.range numRows).filterMap (fun r =>
+    if r ≤ w ∧ w - r < numCols then some (r, w - r) else none)
+
+/-- `canonicalWaveSchedule` satisfies `ValidWaveSchedule` for all `numRows, numCols`. -/
+theorem canonicalWaveSchedule_valid (numRows numCols : Nat) :
+    ValidWaveSchedule numRows numCols (canonicalWaveSchedule numRows numCols) := by
+  constructor
+  · intro w r c hr hc
+    simp only [canonicalWaveSchedule, List.mem_filterMap, List.mem_range]
+    constructor
+    · intro hEq
+      refine ⟨r, hr, ?_⟩
+      have hCond : r ≤ w ∧ w - r < numCols := by omega
+      have hSub : w - r = c := by omega
+      simp [hCond, hSub, hc]
+    · rintro ⟨r', _, hSome⟩
+      split at hSome
+      · simp only [Option.some.injEq, Prod.mk.injEq] at hSome
+        omega
+      · cases hSome
+  · intro w t ht
+    simp only [canonicalWaveSchedule, List.mem_filterMap] at ht
+    rcases ht with ⟨r, _, hSome⟩
+    split at hSome
+    · rename_i hCond
+      simp only [Option.some.injEq] at hSome
+      subst hSome
+      unfold tileWave
+      dsimp only
+      omega
+    · cases hSome
+
+private theorem execSeqSchedule_append {α : Type} (k : TileKernel α)
+    (l1 l2 : List TileCoord) (st : GridState α) :
+    execSeqSchedule k st (l1 ++ l2) = execSeqSchedule k (execSeqSchedule k st l1) l2 := by
+  induction l1 generalizing st with
+  | nil => rfl
+  | cons _ _ ih => exact ih _
+
+private theorem execSeq_rowCoords_inv {α : Type} (k : TileKernel α)
+    (r numCols : Nat) :
+    ∀ (c : Nat) (st : GridState α),
+      c ≤ numCols →
+      (∀ r' c', r' < r → c' < numCols → st r' c' = dagVal k r' c') →
+      ∀ r' c', ((r' < r ∧ c' < numCols) ∨ (r' = r ∧ c' < c)) →
+        execSeqSchedule k st (rowCoords r c) r' c' = dagVal k r' c' := by
+  intro c
+  induction c with
+  | zero =>
+      intro st _ hPrev r' c' hCond
+      rcases hCond with ⟨hr', hc'⟩ | ⟨_, hc'⟩
+      · exact hPrev r' c' hr' hc'
+      · omega
+  | succ c ih =>
+      intro st hcLe hPrev r' c' hCond
+      have hRowSucc : rowCoords r (c + 1) = rowCoords r c ++ [(r, c)] := by
+        simp [rowCoords, List.range_succ]
+      rw [hRowSucc, execSeqSchedule_append]
+      have hMid : ∀ r'' c'', ((r'' < r ∧ c'' < numCols) ∨ (r'' = r ∧ c'' < c)) →
+          execSeqSchedule k st (rowCoords r c) r'' c'' = dagVal k r'' c'' :=
+        ih st (by omega) hPrev
+      have hStep : stepTile k (execSeqSchedule k st (rowCoords r c)) (r, c) = dagVal k r c := by
+        rw [stepTile_congr k (execSeqSchedule k st (rowCoords r c)) (dagVal k) (r, c)]
+        · exact stepTile_dagVal k r c
+        · intro p hp
+          cases hp with
+          | north r0 c0 =>
+              exact hMid r0 c (Or.inl ⟨by omega, by omega⟩)
+          | west r0 c0 =>
+              exact hMid r c0 (Or.inr ⟨rfl, by omega⟩)
+          | diag r0 c0 =>
+              exact hMid r0 c0 (Or.inl ⟨by omega, by omega⟩)
+      simp only [execSeqSchedule, writeTile]
+      split
+      · rename_i hHit
+        rw [hHit.1, hHit.2]
+        exact hStep
+      · apply hMid
+        rcases hCond with h1 | ⟨hrEq, hcLt⟩
+        · exact Or.inl h1
+        · exact Or.inr ⟨hrEq, by omega⟩
+
+private theorem runSerialRowMajor_eq_dagVal {α : Type}
+    (k : TileKernel α) (numRows numCols : Nat) (init : GridState α) :
+    ∀ r c, r < numRows → c < numCols →
+      runSerialRowMajor k numRows numCols init r c = dagVal k r c := by
+  unfold runSerialRowMajor
+  induction numRows with
+  | zero =>
+      intro r _ hr
+      omega
+  | succ nr ih =>
+      intro r c hr hc
+      have hSplit : rowMajorCoords (nr + 1) numCols =
+          rowMajorCoords nr numCols ++ rowCoords nr numCols := by
+        simp [rowMajorCoords, List.range_succ]
+      rw [hSplit, execSeqSchedule_append]
+      exact execSeq_rowCoords_inv k nr numCols numCols
+        (execSeqSchedule k init (rowMajorCoords nr numCols))
+        (Nat.le_refl numCols)
+        ih
+        r c
+        (by
+          by_cases hLt : r < nr
+          · exact Or.inl ⟨hLt, hc⟩
+          · have hEq : r = nr := by omega
+            exact Or.inr ⟨hEq, hc⟩)
+
+private theorem commitBatch_preserves_other {α : Type}
+    (q : TileCoord) :
+    ∀ (pairs : List (TileCoord × α)) (st : GridState α),
+      (∀ p ∈ pairs, p.1 ≠ q) →
+      commitBatch st pairs q.1 q.2 = st q.1 q.2
+  | [], _, _ => rfl
+  | (t, v) :: rest, st, hNe => by
+      simp only [commitBatch]
+      rw [commitBatch_preserves_other q rest _ (fun p hp => hNe p (List.Mem.tail _ hp))]
+      have htNe : t ≠ q := hNe (t, v) (List.Mem.head _)
+      unfold writeTile
+      have hNot : ¬(q.1 = t.1 ∧ q.2 = t.2) := by
+        intro h
+        apply htNe
+        cases t; cases q
+        dsimp only at h
+        rw [h.1, h.2]
+      simp [hNot]
+
+private theorem commitBatch_writes_agree {α : Type}
+    (q : TileCoord) (v : α) :
+    ∀ (pairs : List (TileCoord × α)) (st : GridState α),
+      (q, v) ∈ pairs →
+      (∀ p ∈ pairs, p.1 = q → p.2 = v) →
+      commitBatch st pairs q.1 q.2 = v
+  | [], _, hMem, _ => by cases hMem
+  | (t, u) :: rest, st, hMem, hAgree => by
+      simp only [commitBatch]
+      by_cases hInRest : ∃ p ∈ rest, p.1 = q
+      · rcases hInRest with ⟨⟨t2, u2⟩, hpMem, hpEq⟩
+        dsimp only at hpEq
+        subst t2
+        have hu2 : u2 = v := hAgree (q, u2) (List.Mem.tail _ hpMem) rfl
+        subst u2
+        exact commitBatch_writes_agree q v rest (writeTile st t u) hpMem
+          (fun p hp => hAgree p (List.Mem.tail _ hp))
+      · have hAllNe : ∀ p ∈ rest, p.1 ≠ q := fun p hp hEq => hInRest ⟨p, hp, hEq⟩
+        cases hMem with
+        | head =>
+            rw [commitBatch_preserves_other q rest _ hAllNe]
+            simp [writeTile]
+        | tail _ hIn =>
+            exfalso
+            exact hAllNe (q, v) hIn rfl
+
+private theorem execWaveRange_step_last {α : Type}
+    (k : TileKernel α) (waveSchedule : Nat → List TileCoord) :
+    ∀ (cnt w0 : Nat) (st : GridState α),
+      execWaveRange k waveSchedule w0 (cnt + 1) st =
+        execParallelWave k (execWaveRange k waveSchedule w0 cnt st) (waveSchedule (w0 + cnt))
+  | 0, w0, st => by
+      simp [execWaveRange]
+  | n + 1, w0, st => by
+      change execWaveRange k waveSchedule (w0 + 1) (n + 1)
+        (execParallelWave k st (waveSchedule w0)) = _
+      rw [execWaveRange_step_last k waveSchedule n (w0 + 1)
+        (execParallelWave k st (waveSchedule w0))]
+      have hAdd : w0 + 1 + n = w0 + (n + 1) := by omega
+      rw [hAdd]
+      rfl
+
+private theorem execWaveRange_from_zero_inv {α : Type}
+    (k : TileKernel α) (numRows numCols : Nat)
+    (waveSchedule : Nat → List TileCoord)
+    (hSched : ValidWaveSchedule numRows numCols waveSchedule)
+    (init : GridState α) :
+    ∀ (w : Nat) (r c : Nat),
+      r < numRows → c < numCols → r + c < w →
+      execWaveRange k waveSchedule 0 w init r c = dagVal k r c := by
+  intro w
+  induction w with
+  | zero =>
+      intro r c _ _ hLt
+      omega
+  | succ w ih =>
+      intro r c hr hc hLt
+      rw [execWaveRange_step_last k waveSchedule w 0 init, Nat.zero_add]
+      let stPrev := execWaveRange k waveSchedule 0 w init
+      by_cases hEarlier : r + c < w
+      · unfold execParallelWave
+        rw [commitBatch_preserves_other (r, c)]
+        · exact ih r c hr hc hEarlier
+        · intro p hp
+          rcases List.mem_map.mp hp with ⟨t, htMem, rfl⟩
+          dsimp only
+          have htWave : tileWave t = w := hSched.2 w t htMem
+          intro hEq
+          rw [hEq] at htWave
+          unfold tileWave at htWave
+          dsimp only at htWave
+          omega
+      · have hOnWave : r + c = w := by omega
+        have hMemSched : (r, c) ∈ waveSchedule w := (hSched.1 w r c hr hc).mp hOnWave
+        have hEval : stepTile k stPrev (r, c) = dagVal k r c := by
+          rw [stepTile_congr k stPrev (dagVal k) (r, c)]
+          · exact stepTile_dagVal k r c
+          · intro p hp
+            have hpWave : tileWave p < tileWave (r, c) := tile_pred_wave_strict_lt hp
+            unfold tileWave at hpWave
+            dsimp only at hpWave
+            cases hp with
+            | north r0 c0 =>
+                exact ih r0 c (by omega) hc (by omega)
+            | west r0 c0 =>
+                exact ih r c0 hr (by omega) (by omega)
+            | diag r0 c0 =>
+                exact ih r0 c0 (by omega) (by omega) (by omega)
+        unfold execParallelWave
+        apply commitBatch_writes_agree (r, c) (dagVal k r c)
+        · rw [← hEval]
+          exact List.mem_map.mpr ⟨(r, c), hMemSched, rfl⟩
+        · intro p hp hpEq
+          rcases List.mem_map.mp hp with ⟨t, _, rfl⟩
+          dsimp only at hpEq ⊢
+          rw [hpEq, hEval]
+
+/-- **Master Tiled Wavefront Determinism Theorem:**
+    For any grid dimensions `numRows × numCols`, any deterministic tile recurrence
+    kernel `k`, any initial buffer `init`, and any per-wave worker-stealing schedule
+    `waveSchedule` satisfying `ValidWaveSchedule`, parallel anti-diagonal wave
+    execution produces the exact bit-for-bit identical grid values as row-major
+    serial execution at every in-bounds tile `(r, c)`. -/
+theorem parallel_antidiag_eq_serial {α : Type}
+    (k : TileKernel α) (numRows numCols : Nat)
+    (waveSchedule : Nat → List TileCoord)
+    (hSched : ValidWaveSchedule numRows numCols waveSchedule)
+    (init : GridState α) :
+    ∀ r c, r < numRows → c < numCols →
+      runParallelWaves k numRows numCols waveSchedule init r c =
+        runSerialRowMajor k numRows numCols init r c := by
+  intro r c hr hc
+  have hPar :=
+    execWaveRange_from_zero_inv k numRows numCols waveSchedule hSched init
+      (numRows + numCols) r c hr hc (by omega)
+  have hSer := runSerialRowMajor_eq_dagVal k numRows numCols init r c hr hc
+  exact hPar.trans hSer.symm
+
+/-- Failure record `(wave, ti, cellIdx, atomId)` reported by a failing tile in `SwarmFrontier`. -/
+structure WaveFailObs where
+  wave : Nat
+  ti : Nat
+  cellIdx : Nat
+  atomId : Nat
+  deriving Repr, DecidableEq
+
+/-- Strict lexicographic precedence on `(wave, ti, cellIdx)` matching `SwarmFrontier::record_failure`. -/
+def waveFailLt (a b : WaveFailObs) : Bool :=
+  decide (a.wave < b.wave) ||
+    ((a.wave == b.wave) && (decide (a.ti < b.ti) || ((a.ti == b.ti) && decide (a.cellIdx < b.cellIdx))))
+
+/-- Propositional lexicographic `<` on `(wave, ti, cellIdx)`. -/
+def WaveFailLtProp (a b : WaveFailObs) : Prop :=
+  a.wave < b.wave ∨
+    (a.wave = b.wave ∧ (a.ti < b.ti ∨ (a.ti = b.ti ∧ a.cellIdx < b.cellIdx)))
+
+private theorem waveFailLt_iff (a b : WaveFailObs) :
+    waveFailLt a b = true ↔ WaveFailLtProp a b := by
+  unfold waveFailLt WaveFailLtProp
+  simp [Bool.or_eq_true, Bool.and_eq_true]
+
+/-- Deterministic failure-atom merge operator across concurrent wavefront workers. -/
+def mergeWaveFail : Option WaveFailObs → Option WaveFailObs → Option WaveFailObs
+  | none, y => y
+  | x, none => x
+  | some a, some b => if waveFailLt b a then some b else some a
+
+/-- Deterministic failure-atom merge is associative for all observations and
+    commutative whenever distinct failures occur at distinct `(wave, ti, cellIdx)`
+    sites, guaranteeing worker-order-independent failure precedence. -/
+theorem mergeWaveFail_assoc_comm
+    (x y z : Option WaveFailObs) :
+    mergeWaveFail (mergeWaveFail x y) z = mergeWaveFail x (mergeWaveFail y z) ∧
+    (∀ a b : WaveFailObs,
+      (a.wave, a.ti, a.cellIdx) ≠ (b.wave, b.ti, b.cellIdx) →
+      mergeWaveFail (some a) (some b) = mergeWaveFail (some b) (some a)) := by
+  refine ⟨?_, ?_⟩
+  · cases x with
+    | none => rfl
+    | some a =>
+        cases y with
+        | none => rfl
+        | some b =>
+            cases z with
+            | none =>
+                change mergeWaveFail (if waveFailLt b a then some b else some a) none =
+                  if waveFailLt b a then some b else some a
+                cases waveFailLt b a <;> rfl
+            | some c =>
+                simp only [mergeWaveFail]
+                by_cases hba : waveFailLt b a = true
+                · have hbaP := (waveFailLt_iff b a).mp hba
+                  by_cases hcb : waveFailLt c b = true
+                  · have hcbP := (waveFailLt_iff c b).mp hcb
+                    have hcaP : WaveFailLtProp c a := by
+                      unfold WaveFailLtProp at *; omega
+                    have hca : waveFailLt c a = true := (waveFailLt_iff c a).mpr hcaP
+                    simp [hba, hcb, hca]
+                  · have hcbF : waveFailLt c b = false := Bool.eq_false_iff.mpr hcb
+                    simp [hba, hcbF]
+                · have hbaNP : ¬ WaveFailLtProp b a := fun h => hba ((waveFailLt_iff b a).mpr h)
+                  have hbaF : waveFailLt b a = false := Bool.eq_false_iff.mpr hba
+                  by_cases hcb : waveFailLt c b = true
+                  · simp only [hbaF, hcb, Bool.false_eq_true, ↓reduceIte]
+                  · have hcbNP : ¬ WaveFailLtProp c b := fun h => hcb ((waveFailLt_iff c b).mpr h)
+                    have hcbF : waveFailLt c b = false := Bool.eq_false_iff.mpr hcb
+                    have hcaNP : ¬ WaveFailLtProp c a := by
+                      unfold WaveFailLtProp at *; omega
+                    have hcaF : waveFailLt c a = false :=
+                      Bool.eq_false_iff.mpr (fun h => hcaNP ((waveFailLt_iff c a).mp h))
+                    simp [hbaF, hcbF, hcaF]
+  · intro a b hNe
+    have hNeCoords : ¬(a.wave = b.wave ∧ a.ti = b.ti ∧ a.cellIdx = b.cellIdx) := by
+      intro hEq
+      apply hNe
+      rw [hEq.1, hEq.2.1, hEq.2.2]
+    simp only [mergeWaveFail]
+    by_cases hba : waveFailLt b a = true
+    · have hbaP := (waveFailLt_iff b a).mp hba
+      have habNP : ¬ WaveFailLtProp a b := by
+        unfold WaveFailLtProp at *; omega
+      have habF : waveFailLt a b = false :=
+        Bool.eq_false_iff.mpr (fun h => habNP ((waveFailLt_iff a b).mp h))
+      simp [hba, habF]
+    · have hbaNP : ¬ WaveFailLtProp b a := fun h => hba ((waveFailLt_iff b a).mpr h)
+      have hbaF : waveFailLt b a = false := Bool.eq_false_iff.mpr hba
+      have habP : WaveFailLtProp a b := by
+        unfold WaveFailLtProp at *; omega
+      have habT : waveFailLt a b = true := (waveFailLt_iff a b).mpr habP
+      simp [hbaF, habT]
+
+/--
+info: 'ZedVerify.TiledWavefront.tile_pred_wave_strict_lt' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms tile_pred_wave_strict_lt
+
+/--
+info: 'ZedVerify.TiledWavefront.tile_preds_strict_earlier_wave' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms tile_preds_strict_earlier_wave
+
+/--
+info: 'ZedVerify.TiledWavefront.tile_reaches_wave_strict_lt' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms tile_reaches_wave_strict_lt
+
+/--
+info: 'ZedVerify.TiledWavefront.same_wave_mutually_independent' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms same_wave_mutually_independent
+
+/--
+info: 'ZedVerify.TiledWavefront.cell_dep_lifts_to_tile_schedule' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms cell_dep_lifts_to_tile_schedule
+
+/--
+info: 'ZedVerify.TiledWavefront.diagTileRowRange_exact' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms diagTileRowRange_exact
+
+/--
+info: 'ZedVerify.TiledWavefront.interior_unswitch_bounds_safe' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms interior_unswitch_bounds_safe
+
+/--
+info: 'ZedVerify.TiledWavefront.canonicalWaveSchedule_valid' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms canonicalWaveSchedule_valid
+
+/--
+info: 'ZedVerify.TiledWavefront.parallel_antidiag_eq_serial' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms parallel_antidiag_eq_serial
+
+/--
+info: 'ZedVerify.TiledWavefront.mergeWaveFail_assoc_comm' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms mergeWaveFail_assoc_comm
+
+-- Conformance vectors: 3x4 DP grid executed serially vs reversed anti-diagonal worker order
+private def demoDpKernel : TileKernel Int :=
+  fun (r, c) north west diag =>
+    let n := north.getD (Int.ofNat (c + 1))
+    let w := west.getD (Int.ofNat (r + 1))
+    let d := diag.getD 0
+    min (min (n + 1) (w + 1)) (d + Int.ofNat ((r + c) % 2))
+
+private def reversedWaveSchedule (numRows numCols w : Nat) : List TileCoord :=
+  (canonicalWaveSchedule numRows numCols w).reverse
+
+private def zeroGrid : GridState Int := fun _ _ => 0
+
+#guard (List.range 3).all (fun r =>
+  (List.range 4).all (fun c =>
+    runParallelWaves demoDpKernel 3 4 (canonicalWaveSchedule 3 4) zeroGrid r c ==
+    runSerialRowMajor demoDpKernel 3 4 zeroGrid r c)) = true
+
+#guard (List.range 3).all (fun r =>
+  (List.range 4).all (fun c =>
+    runParallelWaves demoDpKernel 3 4 (reversedWaveSchedule 3 4) zeroGrid r c ==
+    runSerialRowMajor demoDpKernel 3 4 zeroGrid r c)) = true
+
+#guard diagTileRowRange 3 4 4 == (1, 2)
+#guard classifyTileRegion 0 256 == .border
+#guard classifyTileRegion 256 256 == .interior
+
+end TiledWavefront
 
 end ZedVerify
